@@ -124,11 +124,12 @@ func newRedactor(environ, names []string) *redactor {
 
 // session is a program running in a pseudo-terminal, with an emulated screen that shows what it drew.
 type session struct {
-	cmd    *exec.Cmd
-	ptmx   *os.File
-	em     *vt.SafeEmulator
-	rd     *redactor
-	exited chan struct{}
+	cmd      *exec.Cmd
+	ptmx     *os.File
+	em       *vt.SafeEmulator
+	rd       *redactor
+	exited   chan struct{}
+	pumpDone chan struct{}
 
 	// screenMu orders the writers of the emulator (the pump, resize) and the copy of its cells that a reader takes. The
 	// emulator locks each call on its own, but hands out pointers to its cells, which a reader would use after the lock.
@@ -220,7 +221,7 @@ func startSession(argv, extraEnv []string, cols, rows int, rd *redactor) (*sessi
 	if err != nil {
 		return nil, err
 	}
-	s := &session{cmd: cmd, ptmx: ptmx, em: newEmulator(cols, rows), rd: rd, exited: make(chan struct{})}
+	s := &session{cmd: cmd, ptmx: ptmx, em: newEmulator(cols, rows), rd: rd, exited: make(chan struct{}), pumpDone: make(chan struct{})}
 	// What the emulator answers to the program's questions (cursor position, device attributes) goes back to the program.
 	go func() { _, _ = io.Copy(ptmx, s.em) }()
 	go s.pump()
@@ -393,6 +394,9 @@ func (s *session) pumpErr() error {
 }
 
 func (s *session) pumpFrom(r io.Reader) {
+	if s.pumpDone != nil {
+		defer close(s.pumpDone)
+	}
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := r.Read(buf)
@@ -614,12 +618,34 @@ func (r *runner) do(ctx context.Context, s step) error {
 		if err != nil {
 			return err
 		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
 		select {
 		case <-r.s.exited:
-		case <-time.After(d):
-			return fmt.Errorf("the program did not exit within %s", d)
-		case <-ctx.Done():
-			return ctx.Err()
+		default:
+			select {
+			case <-r.s.exited:
+			case <-timer.C:
+				return fmt.Errorf("the program did not exit within %s", d)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if r.s.pumpDone != nil {
+			select {
+			case <-r.s.pumpDone:
+			default:
+				select {
+				case <-r.s.pumpDone:
+				case <-timer.C:
+					return fmt.Errorf("the program output did not finish draining within %s", d)
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+		if err := r.s.pumpErr(); err != nil {
+			return err
 		}
 		r.s.mu.Lock()
 		code := r.s.exitCode

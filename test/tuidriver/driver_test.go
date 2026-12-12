@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -558,4 +559,80 @@ func TestDriveBubbleTeaBracketsFramesWithSynchronizedOutput(t *testing.T) {
 		t.Fatalf("Bubble Tea did not bracket frames with CSI ? 2026 h/l (sync frames = %d)", got)
 	}
 	_ = r.do(context.Background(), step{Keys: []string{"q"}})
+}
+
+func TestExpectExitWaitsForPumpFlushBeforeSnapshot(t *testing.T) {
+	zero := 0
+
+	t.Run("waits_for_pump_done", func(t *testing.T) {
+		exited := make(chan struct{})
+		close(exited)
+		gr := newGatedReader([]byte("\x1b[?2026h\x1b[1;1HHELD-UNTIL-EOF"))
+		s := &session{em: newEmulator(80, 24), rd: &redactor{}, exited: exited, pumpDone: make(chan struct{})}
+		t.Cleanup(func() {
+			gr.closeAll()
+			<-s.pumpDone
+			if c, ok := s.em.InputPipe().(io.Closer); ok {
+				_ = c.Close()
+			}
+		})
+		go s.pumpFrom(gr)
+		waitChan(t, gr.reached[0], "pump ready", gr.closeAll)
+
+		// While pumpDone is still open, expect_exit must not succeed just because exited closed.
+		outDir := t.TempDir()
+		r := &runner{s: s, out: outDir, rd: &redactor{}}
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := r.do(cancelledCtx, step{ExpectExit: &zero}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expect_exit with open pumpDone and cancelled ctx = %v, want context.Canceled", err)
+		}
+
+		// Once pump delivers the held bracketed output and drains to EOF, expect_exit
+		// succeeds and an immediate snapshot sees the final text.
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.do(context.Background(), step{ExpectExit: &zero})
+		}()
+		close(gr.release[0])
+		waitChan(t, gr.reached[1], "pump EOF gate", gr.closeAll)
+		close(gr.release[1])
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("expect_exit after pump flush: %v", err)
+			}
+		case <-timer.C:
+			gr.closeAll()
+			t.Fatal("timed out waiting for expect_exit")
+		}
+		if err := r.snapshot("after-exit"); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(t, filepath.Join(outDir, "after-exit.txt")); !strings.Contains(got, "HELD-UNTIL-EOF") {
+			t.Fatalf("snapshot after expect_exit lacks final flushed output:\n%s", got)
+		}
+	})
+
+	t.Run("subprocess_bracketed_final_frame", func(t *testing.T) {
+		dir := t.TempDir()
+		scriptPath := filepath.Join(dir, "steps.json")
+		if err := os.WriteFile(scriptPath, []byte(`[{"expect_exit": 0}, {"snapshot": "final"}]`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(dir, "out")
+		c := config{
+			command: `sh -c 'printf "\033[?2026h\033[1;1HLAST-BRACKETED-FRAME\033[?2026l"'`,
+			size:    "80x24", script: scriptPath, out: out, timeout: 15 * time.Second,
+		}
+		var stderr bytes.Buffer
+		if code := run(c, &stderr); code != 0 {
+			t.Fatalf("exit %d: %s", code, stderr.String())
+		}
+		if got := read(t, filepath.Join(out, "final.txt")); !strings.Contains(got, "LAST-BRACKETED-FRAME") {
+			t.Fatalf("final.txt lacks bracketed exit output:\n%s", got)
+		}
+	})
 }
