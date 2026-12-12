@@ -62,8 +62,28 @@ func TestDriftReportsARoleScaledWithKedgrScaleAsScaled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	editLive(t, f, func(spec, _ map[string]any) {
+		spec["Mode"] = map[string]any{"Replicated": map[string]any{"Replicas": 3}}
+		spec["Labels"].(map[string]any)["kedgr.operation"] = op.ID
+	})
+	got, err := c.Drift(context.Background(), "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Lines) != 0 || !reflect.DeepEqual(got.Scaled, []string{"web/web: scaled to 3 with kedgr scale"}) {
+		t.Fatalf("report %+v", got)
+	}
+}
+
+func TestDriftReportsARoleScaledByAnOlderAgentAsScaled(t *testing.T) {
+	c, f := driftController(t)
+	op, _, err := c.Store.Admit(context.Background(), state.Admission{RequestID: "scale", ActorID: "admin", Kind: "scale", App: "web", PublicRequest: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	editLive(t, f, func(spec, container map[string]any) {
 		spec["Mode"] = map[string]any{"Replicated": map[string]any{"Replicas": 3}}
+		spec["Labels"].(map[string]any)["kedgr.operation"] = op.ID
 		container["Labels"].(map[string]any)["kedgr.operation"] = op.ID
 	})
 	got, err := c.Drift(context.Background(), "web")
@@ -121,6 +141,7 @@ func TestDriftKeepsARoleScaledAfterARestartAsScaled(t *testing.T) {
 	// The restart keeps the scaled count and labels the service with its own operation.
 	editLive(t, f, func(spec, container map[string]any) {
 		spec["Mode"] = map[string]any{"Replicated": map[string]any{"Replicas": 3}}
+		spec["Labels"].(map[string]any)["kedgr.operation"] = restart.ID
 		container["Labels"].(map[string]any)["kedgr.operation"] = restart.ID
 	})
 	got, err := c.Drift(ctx, "web")

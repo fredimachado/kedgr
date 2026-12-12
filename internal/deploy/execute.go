@@ -515,6 +515,9 @@ func (c *Controller) restoreUpdate(ctx context.Context, app string, i state.Inte
 	if err := c.restoreBeforeSpec(ctx, app, i); err != nil {
 		return err
 	}
+	if !isGlobalSpec(i.Before) && sameTaskTemplate(i.Before, i.Desired) {
+		return c.waitCountRestored(ctx, i)
+	}
 	var before struct {
 		TaskTemplate struct {
 			ContainerSpec struct {
@@ -566,6 +569,21 @@ func (c *Controller) restoreUpdate(ctx context.Context, app string, i state.Inte
 	}
 	// Restoring is not a rollout of a new version: it has no attempt limit.
 	_, err = waitHealthyTarget(ctx, c.rollout(), taskMatch{serviceID: i.ServiceID, generation: generation}, targetForSpec(c.rollout(), i.ServiceID, i.Before, desired), startBudget{uptime: uptime}, rolloutTiming{})
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errors.New(compensationHealth)
+	}
+	return err
+}
+
+// waitCountRestored waits until the service has converged to the replica count of i.Before.
+func (c *Controller) waitCountRestored(ctx context.Context, i state.Intent) error {
+	count, err := replicatedDesiredTasks(i.Before)
+	generation := specGeneration(i.Before)
+	if err != nil || generation == "" {
+		return errors.New("prior service health unavailable")
+	}
+	match := taskMatch{serviceID: i.ServiceID, generation: generation}
+	err = waitScaleSettled(ctx, c.rollout(), match, count, i.Uptime)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return errors.New(compensationHealth)
 	}

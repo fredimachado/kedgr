@@ -366,10 +366,12 @@ check_runtime_slot_fixture() {
 }
 
 check_runtime_slots() {
-  local step=$1 count=$2 generation ids task_ids specs stamp started
+  local step=$1 count=$2 generation=${3:-} ids task_ids specs stamp started
   local -a containers tasks
   expect_contains "$step succeeds" "$out" 'state: succeeded'
-  generation=$(awk '/^id: / {print $2}' <<<"$out")
+  if [ -z "$generation" ]; then
+    generation=$(awk '/^id: / {print $2}' <<<"$out")
+  fi
   [ -n "$generation" ] || die "$step records an operation"
   ids=$(d ps -q --no-trunc --filter "label=com.docker.swarm.service.name=$service" --filter "label=kedgr.operation=$generation")
   [ -n "$ids" ] || die "$step has replacement containers"
@@ -391,10 +393,11 @@ check_runtime_slots() {
 check_runtime_slot_fixture
 out=$(adm restart "$app" 2>&1) || die 'restart of uptime worker succeeds' "$out"
 terminal=$(date +%s%N)
+restart_op=$(awk '/^id: / {print $2}' <<<"$out")
 check_runtime_slots restart 1
 out=$(adm scale "$app" --replicas 2 2>&1) || die 'scale of uptime worker succeeds' "$out"
 terminal=$(date +%s%N)
-check_runtime_slots scale 2
+check_runtime_slots scale 2 "$restart_op"
 out=$(adm wait "$app" --timeout 30s 2>&1) || die 'wait of uptime workers succeeds' "$out"
 pass 'wait verifies both uptime workers'
 out=$(adm exec "$app" -- /worker exec 2>&1) || die 'exec in an uptime worker succeeds' "$out"

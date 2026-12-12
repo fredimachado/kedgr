@@ -212,7 +212,7 @@ seed_slow() {
 }
 
 run_runtime() {
-  local kind count out code service before after
+  local kind count out code service before after label
   local -a args
   app="runtime-$nonce"
   service="$PROJECT-$ENVN-$app-main"
@@ -222,19 +222,25 @@ run_runtime() {
     before=$(live_generation "$service")
     args=("$kind" "$app")
     count=4
+    label="$kind waits for the replacement batches"
     if [ "$kind" = scale ]; then
       count=5
       args+=(--replicas "$count")
+      label="scale waits for the added replica"
     fi
     out=$(adm "${args[@]}" 2>&1); code=$?
     printf '%s\n' "$out" >"$LOG/$kind-operation.out"
-    expect_code "$kind waits for the replacement batches" 0 "$code" "$out"
+    expect_code "$label" 0 "$code" "$out"
     d service ps --no-trunc "$service" >"$LOG/$kind-tasks.txt"
     adm lock status --json >"$LOG/$kind-lock.json" 2>&1
     expect_contains "$kind releases the lock" "$(cat "$LOG/$kind-lock.json")" '"locked": false'
     if [ "$code" -ne 0 ]; then finish; fi
     after=$(live_generation "$service")
-    if [ -z "$after" ] || [ "$before" = "$after" ]; then fail "$kind starts a new task generation" "$before -> $after"; fi
+    if [ "$kind" = scale ]; then
+      if [ -z "$after" ] || [ "$before" != "$after" ]; then fail "scale keeps the task generation unchanged" "$before -> $after"; fi
+    elif [ -z "$after" ] || [ "$before" = "$after" ]; then
+      fail "$kind starts a new task generation" "$before -> $after"
+    fi
     assert_image_slots main "$WEB_V1_DIGEST" "$count"
   done
 }

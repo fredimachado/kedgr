@@ -980,3 +980,290 @@ func TestInheritedSettingsWithAValueAreStillRefused(t *testing.T) {
 		}
 	}
 }
+
+type containerHealthFake struct {
+	byContainer map[string]string
+	taskReads   int
+}
+
+func (h *containerHealthFake) ServiceTasks(context.Context, string) ([]engine.ServiceTask, error) {
+	h.taskReads++
+	return nil, errors.New("unexpected ServiceTasks call")
+}
+
+func (h *containerHealthFake) TaskHealth(_ context.Context, t engine.ServiceTask) (string, error) {
+	return h.byContainer[t.ContainerID], nil
+}
+
+func TestSurplusDrained(t *testing.T) {
+	task := func(serviceID, state, desired string) engine.ServiceTask {
+		return engine.ServiceTask{ServiceID: serviceID, State: state, DesiredState: desired}
+	}
+	tests := []struct {
+		name     string
+		tasks    []engine.ServiceTask
+		replicas int
+		want     bool
+	}{
+		{
+			name: "three running for one replica",
+			tasks: []engine.ServiceTask{
+				task("s", "running", "running"),
+				task("s", "running", "running"),
+				task("s", "running", "running"),
+			},
+			replicas: 1,
+			want:     false,
+		},
+		{
+			name: "one running and two shutdown",
+			tasks: []engine.ServiceTask{
+				task("s", "running", "running"),
+				task("s", "shutdown", "remove"),
+				task("s", "shutdown", "remove"),
+			},
+			replicas: 1,
+			want:     true,
+		},
+		{
+			name: "running task marked remove still counts",
+			tasks: []engine.ServiceTask{
+				task("s", "running", "running"),
+				task("s", "running", "remove"),
+			},
+			replicas: 1,
+			want:     false,
+		},
+		{
+			name: "other service ignored",
+			tasks: []engine.ServiceTask{
+				task("s", "running", "running"),
+				task("other", "running", "running"),
+			},
+			replicas: 1,
+			want:     true,
+		},
+		{
+			name:     "no tasks for zero replicas",
+			tasks:    nil,
+			replicas: 0,
+			want:     true,
+		},
+		{
+			name:     "one running for zero replicas",
+			tasks:    []engine.ServiceTask{task("s", "running", "remove")},
+			replicas: 0,
+			want:     false,
+		},
+		{
+			name: "orphaned counts as ended",
+			tasks: []engine.ServiceTask{
+				task("s", "running", "running"),
+				task("s", "orphaned", "remove"),
+			},
+			replicas: 1,
+			want:     true,
+		},
+		{
+			name:     "reaped orphaned listing",
+			tasks:    []engine.ServiceTask{task("s", "running", "running")},
+			replicas: 1,
+			want:     true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := surplusDrained(tt.tasks, "s", tt.replicas); got != tt.want {
+				t.Fatalf("surplusDrained() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestScaleSettledReadsOneListing(t *testing.T) {
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	match := taskMatch{serviceID: "s", generation: "gen1"}
+	slotTask := func(id string, slot uint64, state, desired, gen string) engine.ServiceTask {
+		return engine.ServiceTask{
+			ID:           id,
+			ServiceID:    "s",
+			ContainerID:  "c-" + id,
+			Slot:         slot,
+			State:        state,
+			DesiredState: desired,
+			Labels:       map[string]string{"kedgr.operation": gen},
+		}
+	}
+	maturing := slotTask("t1", 1, "running", "running", "gen1")
+	maturing.RunningSince = now.Add(-5 * time.Second)
+
+	tests := []struct {
+		name        string
+		tasks       []engine.ServiceTask
+		health      map[string]string
+		replicas    int
+		uptime      time.Duration
+		wantReady   bool
+		wantDrained bool
+		wantNext    time.Time
+	}{
+		{
+			name: "slot 1 starting slot 2 healthy",
+			tasks: []engine.ServiceTask{
+				slotTask("t1", 1, "running", "running", "gen1"),
+				slotTask("t2", 2, "running", "running", "gen1"),
+			},
+			health:      map[string]string{"c-t1": "starting", "c-t2": "healthy"},
+			replicas:    1,
+			wantReady:   true,
+			wantDrained: false,
+		},
+		{
+			name: "slot 1 starting slot 2 desired remove",
+			tasks: []engine.ServiceTask{
+				slotTask("t1", 1, "running", "running", "gen1"),
+				slotTask("t2", 2, "running", "remove", "gen1"),
+			},
+			health:      map[string]string{"c-t1": "starting", "c-t2": "healthy"},
+			replicas:    1,
+			wantReady:   false,
+			wantDrained: false,
+		},
+		{
+			name: "slot 1 starting slot 2 shutdown",
+			tasks: []engine.ServiceTask{
+				slotTask("t1", 1, "running", "running", "gen1"),
+				slotTask("t2", 2, "shutdown", "remove", "gen1"),
+			},
+			health:      map[string]string{"c-t1": "starting", "c-t2": "healthy"},
+			replicas:    1,
+			wantReady:   false,
+			wantDrained: true,
+		},
+		{
+			name: "slot 1 healthy slot 2 shutdown",
+			tasks: []engine.ServiceTask{
+				slotTask("t1", 1, "running", "running", "gen1"),
+				slotTask("t2", 2, "shutdown", "remove", "gen1"),
+			},
+			health:      map[string]string{"c-t1": "healthy", "c-t2": "healthy"},
+			replicas:    1,
+			wantReady:   true,
+			wantDrained: true,
+		},
+		{
+			name: "other generation healthy does not count",
+			tasks: []engine.ServiceTask{
+				slotTask("t1", 1, "running", "running", "other"),
+			},
+			health:      map[string]string{"c-t1": "healthy"},
+			replicas:    1,
+			wantReady:   false,
+			wantDrained: true,
+		},
+		{
+			name:        "zero replicas with no tasks",
+			tasks:       nil,
+			replicas:    0,
+			wantReady:   true,
+			wantDrained: true,
+		},
+		{
+			name:        "uptime task maturing",
+			tasks:       []engine.ServiceTask{maturing},
+			replicas:    1,
+			uptime:      20 * time.Second,
+			wantReady:   false,
+			wantDrained: true,
+			wantNext:    now.Add(15 * time.Second),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := &containerHealthFake{byContainer: tt.health}
+			ready, drained, next := scaleSettled(context.Background(), e, tt.tasks, match, tt.replicas, tt.uptime, now)
+			if ready != tt.wantReady || drained != tt.wantDrained || !next.Equal(tt.wantNext) {
+				t.Fatalf("scaleSettled() = (ready=%v, drained=%v, next=%v), want (ready=%v, drained=%v, next=%v)",
+					ready, drained, next, tt.wantReady, tt.wantDrained, tt.wantNext)
+			}
+			if e.taskReads != 0 {
+				t.Fatalf("scaleSettled called ServiceTasks %d time(s)", e.taskReads)
+			}
+		})
+	}
+}
+
+func TestScaleWaitNamesWhatIsMissing(t *testing.T) {
+	t.Run("surplus running", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			one, two := runningTask("one", "op"), runningTask("two", "op")
+			two.Slot = 2
+			e := &observedHealthFake{healthFake: healthFake{tasks: []engine.ServiceTask{one, two}, status: "healthy"}}
+			err := waitScaleSettled(ctx, e, taskMatch{serviceID: "s", generation: "op"}, 1, 0)
+			if !errors.Is(err, errSurplusRunning) {
+				t.Fatalf("scale wait error = %v, want errSurplusRunning", err)
+			}
+			if e.taskReads == 0 {
+				t.Fatal("scale wait never read tasks")
+			}
+			if elapsed := time.Since(start); elapsed != 3*time.Second {
+				t.Fatalf("scale wait ended after %v, want 3s", elapsed)
+			}
+		})
+	})
+	t.Run("unhealthy", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			e := &observedHealthFake{healthFake: healthFake{tasks: []engine.ServiceTask{runningTask("one", "op")}, status: "starting"}}
+			err := waitScaleSettled(ctx, e, taskMatch{serviceID: "s", generation: "op"}, 1, 0)
+			if err == nil || err.Error() != "service health deadline exceeded" {
+				t.Fatalf("scale wait error = %v, want service health deadline exceeded", err)
+			}
+			if e.taskReads == 0 {
+				t.Fatal("scale wait never read tasks")
+			}
+			if elapsed := time.Since(start); elapsed != 3*time.Second {
+				t.Fatalf("scale wait ended after %v, want 3s", elapsed)
+			}
+		})
+	})
+}
+
+func TestSameTaskTemplate(t *testing.T) {
+	base := json.RawMessage(`{"Name":"svc","Labels":{"kedgr.operation":"deploy1"},"Mode":{"Replicated":{"Replicas":2}},"TaskTemplate":{"ContainerSpec":{"Image":"img","Labels":{"kedgr.operation":"deploy1"}},"ForceUpdate":0}}`)
+	reScaled := json.RawMessage(`{"Name":"svc","Labels":{"kedgr.operation":"scale1"},"Mode":{"Replicated":{"Replicas":3}},"TaskTemplate":{"ContainerSpec":{"Image":"img","Labels":{"kedgr.operation":"deploy1"}}}}`)
+	addedLabel := json.RawMessage(`{"Name":"svc","Labels":{"kedgr.operation":"scale1"},"Mode":{"Replicated":{"Replicas":3}},"TaskTemplate":{"ContainerSpec":{"Image":"img","Labels":{"kedgr.operation":"deploy1","extra":"1"}}}}`)
+	forced := json.RawMessage(`{"Name":"svc","Labels":{"kedgr.operation":"deploy1"},"Mode":{"Replicated":{"Replicas":2}},"TaskTemplate":{"ContainerSpec":{"Image":"img","Labels":{"kedgr.operation":"deploy1"}},"ForceUpdate":1}}`)
+	noTemplate := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":2}}}`)
+	noLabel := json.RawMessage(`{"Name":"svc","TaskTemplate":{"ContainerSpec":{"Image":"img"}}}`)
+
+	if !sameTaskTemplate(base, reScaled) {
+		t.Fatal("same template with different replicas and service labels reported different")
+	}
+	if sameTaskTemplate(base, addedLabel) {
+		t.Fatal("added container label reported same template")
+	}
+	if sameTaskTemplate(base, forced) {
+		t.Fatal("ForceUpdate 0 vs 1 reported same template")
+	}
+	if sameTaskTemplate(base, json.RawMessage(`not json`)) || sameTaskTemplate(json.RawMessage(`not json`), base) {
+		t.Fatal("invalid JSON reported same template")
+	}
+	if sameTaskTemplate(base, noTemplate) || sameTaskTemplate(noTemplate, noTemplate) {
+		t.Fatal("missing TaskTemplate reported same template")
+	}
+	if got := specGeneration(base); got != "deploy1" {
+		t.Fatalf("specGeneration(base) = %q, want deploy1", got)
+	}
+	if got := specGeneration(noLabel); got != "" {
+		t.Fatalf("specGeneration(noLabel) = %q, want empty", got)
+	}
+	if got := specGeneration(json.RawMessage(`not json`)); got != "" {
+		t.Fatalf("specGeneration(invalid) = %q, want empty", got)
+	}
+}

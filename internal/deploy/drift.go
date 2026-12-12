@@ -131,19 +131,17 @@ func (c *Controller) imageDrift(ctx context.Context, release state.Release, m ma
 	return lines, scaled, nil
 }
 
-// scaledByOperation reports whether the operation that last edited the live service is a scale or a restart: its kedgr.operation
-// label names one. Both edit the live spec and carry its replica count forward, and a restart never changes the count, so a role
-// scaled and then restarted is still scaled.
+// scaledByOperation reports whether the operation that last wrote the live service is a scale or a restart: its
+// service label kedgr.operation names one. Both edit the live spec and carry its replica count forward, and a restart
+// never changes the count, so a role scaled and then restarted is still scaled.
 func (c *Controller) scaledByOperation(ctx context.Context, live json.RawMessage) bool {
 	var spec struct {
-		TaskTemplate struct {
-			ContainerSpec struct{ Labels map[string]string }
-		}
+		Labels map[string]string
 	}
 	if json.Unmarshal(live, &spec) != nil {
 		return false
 	}
-	id := spec.TaskTemplate.ContainerSpec.Labels["kedgr.operation"]
+	id := spec.Labels["kedgr.operation"]
 	if id == "" {
 		return false
 	}

@@ -45,16 +45,6 @@ func (f *uptimeRuntimeEngine) UpdateService(ctx context.Context, id string, vers
 	return f.runtimeEngine.UpdateService(ctx, id, version, spec, auth)
 }
 
-func (f *uptimeRuntimeEngine) generation() string {
-	var spec struct {
-		TaskTemplate struct {
-			ContainerSpec struct{ Labels map[string]string }
-		}
-	}
-	_ = json.Unmarshal(f.spec, &spec)
-	return spec.TaskTemplate.ContainerSpec.Labels["kedgr.operation"]
-}
-
 func (f *uptimeRuntimeEngine) ServiceTasks(context.Context, string) ([]engine.ServiceTask, error) {
 	f.taskReads++
 	if f.tasks != nil {
@@ -152,11 +142,12 @@ func TestUptimeRestartAllowsAllReplacementBatches(t *testing.T) {
 
 func TestCommandHealthOperationsAllowReplacementBatches(t *testing.T) {
 	for _, tc := range []struct {
-		kind  string
-		ready []time.Duration
+		kind      string
+		ready     []time.Duration
+		allowance time.Duration
 	}{
-		{"restart", []time.Duration{45 * time.Second, 90 * time.Second, 135 * time.Second}},
-		{"scale", []time.Duration{45 * time.Second, 90 * time.Second, 135 * time.Second, 45 * time.Second}},
+		{"restart", []time.Duration{45 * time.Second, 90 * time.Second, 135 * time.Second}, 5 * time.Minute},
+		{"scale", []time.Duration{0, 0, 0, 45 * time.Second}, 3 * time.Minute},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			s := openDurableStore(t)
@@ -180,9 +171,9 @@ func TestCommandHealthOperationsAllowReplacementBatches(t *testing.T) {
 				ctx := context.Background()
 				start := time.Now()
 				op, out := finishUptimeOperation(t, ctx, c, f, Request{DeployRequest: api.DeployRequest{Kind: tc.kind, App: "web", Replicas: &target}})
-				want := start.Add(5 * time.Minute)
+				want := start.Add(tc.allowance)
 				if out.State != "succeeded" || !f.deadline.Equal(want) {
-					t.Fatalf("%s %s (%s), deadline +%s, want succeeded with deadline +5m", tc.kind, out.State, out.Err, f.deadline.Sub(start))
+					t.Fatalf("%s %s (%s), deadline +%s, want succeeded with deadline +%s", tc.kind, out.State, out.Err, f.deadline.Sub(start), tc.allowance)
 				}
 				var live struct {
 					Mode struct{ Replicated struct{ Replicas int } }

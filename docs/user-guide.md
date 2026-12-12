@@ -1958,7 +1958,7 @@ role web: hostname "handmade" is not in the manifest; the first deploy drops it
 role web: env LEGACY_FLAG is not in the manifest; the first deploy drops it
 ```
 
-Read these lines before you deploy. To keep a setting, put it in the manifest (`user`, `entrypoint` and `placement` are role keys). Environment variables are listed by name, never by value. The same is true of every later deploy: a change made by hand to a running service, such as `docker service update --user`, does not survive the next deploy. A service with added capabilities, privileges, a host mount, a published port or another network is refused.
+Read these lines before you deploy. To keep a setting, put it in the manifest (`user`, `entrypoint` and `placement` are role keys). Environment variables are listed by name, never by value. The same is true of every later deploy: a change made by hand to a running service, such as `docker service update --user`, does not survive the next deploy. A service with added capabilities, privileges, a host mount, a published port or another network is refused. Before the first deploy or restart labels an adopted Swarm service, its first `scale` replaces its replicas once to add Kedgr's labels; later scales keep running replicas.
 
 The spec's [adoption checklist](spec-v1.md#adopting-an-existing-deployment) lists the steps.
 
@@ -2393,7 +2393,9 @@ kedgr scale api -e prod --replicas 0 --role web
 
 - `restart` restarts the tasks of an image app, one role at a time (pass `--role` when the app has several). It restarts a Compose app's containers without recreating them (`--role` does not apply to a Compose app).
 - A `restart` of a role at zero is refused. Scale it up first, or deploy.
-- `scale` sets the replica count. It needs `--replicas`, which can be 0 or more, and works only on image apps. `--replicas 0` stops the role: the command returns once its containers have stopped. `scale --replicas N`, or a `deploy`, brings it back. A `deploy` applies the manifest's `replicas`, so the manifest stays the source of truth: change it too if the count should change for good. While a role is at zero, its health checks keep running and fail like any outage, and its alerts are not muted. `ps` shows it at 0 running and 0 desired, and `wait` succeeds at once.
+- `scale` changes only the replica count: replicas that already run keep running, scaling up adds replicas, and scaling down stops the surplus (Swarm picks which ones stop). It needs `--replicas`, which can be 0 or more, and works only on image apps. The command returns once Swarm's managers report the removed replicas stopped; a replica on a server the cluster has lost or removed may still run there. `--replicas 0` stops the role, and `scale --replicas N` or a `deploy` brings it back. A `deploy` applies the manifest's `replicas`, so the manifest stays the source of truth: change it too if the count should change for good. While a role is at zero, its health checks keep running and fail like any outage, and its alerts are not muted. `ps` shows it at 0 running and 0 desired, and `wait` succeeds at once.
+- The first `scale` of a service whose containers do not carry Kedgr's labels yet, such as an adopted service, replaces its replicas once, as a `restart` does, to label them. Later scales keep running replicas.
+- For a service already labelled by Kedgr, a count-only `scale` is refused with `the service's last update is paused; deploy or restart the app before scaling` (or `the service's last rollback is paused; deploy or restart the app before scaling`) when a Swarm update of the service was left paused. A `deploy` or `restart` replaces the tasks and clears that state.
 - On a managed ingress connector with `every_server: true`, `scale ingress` is refused with `the connector runs on every matching server; change its placement instead`. `restart ingress` still restarts it in place.
 
 Both need a `deploy` token and accept `--dry-run`.

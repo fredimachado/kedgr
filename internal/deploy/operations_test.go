@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -95,6 +96,111 @@ func TestRuntimeRejectsAServiceOfAnotherProject(t *testing.T) {
 	}
 }
 
+func TestScaleLeavesALabelledTaskTemplateAlone(t *testing.T) {
+	in := json.RawMessage(`{"Name":"app-web","Labels":{"kedgr.project":"shop","kedgr.environment":"stage","kedgr.app":"app","kedgr.role":"web","kedgr.operation":"deploy1","custom":"keep"},"TaskTemplate":{"ForceUpdate":7,"ContainerSpec":{"Image":"image@sha256:aa","Env":["TOKEN=hidden"],"Labels":{"kedgr.project":"shop","kedgr.environment":"stage","kedgr.app":"app","kedgr.role":"web","kedgr.operation":"deploy1"}}},"Mode":{"Replicated":{"Replicas":2}}}`)
+	b := state.Binding{App: "app", Role: "web", Name: "app-web", ServiceID: "id"}
+	three := 3
+	out, n, err := runtimeSpec(in, b, "shop", "stage", "op", "scale", &three)
+	if err != nil || n != 3 {
+		t.Fatalf("scale: n=%d err=%v", n, err)
+	}
+	var inObj, outObj map[string]any
+	if json.Unmarshal(in, &inObj) != nil || json.Unmarshal(out, &outObj) != nil {
+		t.Fatal("invalid spec JSON")
+	}
+	if !reflect.DeepEqual(inObj["TaskTemplate"], outObj["TaskTemplate"]) {
+		t.Fatalf("scale changed TaskTemplate:\nwant %#v\ngot  %#v", inObj["TaskTemplate"], outObj["TaskTemplate"])
+	}
+	if !sameTaskTemplate(in, out) {
+		t.Fatal("sameTaskTemplate(in, out) = false, want true")
+	}
+	svcLabels := outObj["Labels"].(map[string]any)
+	if svcLabels["kedgr.operation"] != "op" || svcLabels["custom"] != "keep" {
+		t.Fatalf("service labels = %v", svcLabels)
+	}
+	if outObj["Mode"].(map[string]any)["Replicated"].(map[string]any)["Replicas"] != float64(3) {
+		t.Fatalf("replicas = %v, want 3", outObj["Mode"])
+	}
+
+	restarted, n, err := runtimeSpec(in, b, "shop", "stage", "op", "restart", nil)
+	if err != nil || n != 2 {
+		t.Fatalf("restart: n=%d err=%v", n, err)
+	}
+	var restartObj map[string]any
+	if json.Unmarshal(restarted, &restartObj) != nil {
+		t.Fatal("invalid restart JSON")
+	}
+	task := restartObj["TaskTemplate"].(map[string]any)
+	cLabels := task["ContainerSpec"].(map[string]any)["Labels"].(map[string]any)
+	if cLabels["kedgr.operation"] != "op" || task["ForceUpdate"] != float64(8) {
+		t.Fatalf("restart did not update container label and ForceUpdate: %s", restarted)
+	}
+}
+
+func TestScaleStampsATemplateThatLacksKedgrLabels(t *testing.T) {
+	b := state.Binding{App: "app", Role: "web", Name: "app-web", ServiceID: "id"}
+	wantLabels := map[string]string{
+		"kedgr.project":     "shop",
+		"kedgr.environment": "stage",
+		"kedgr.app":         "app",
+		"kedgr.role":        "web",
+		"kedgr.operation":   "op",
+	}
+	three := 3
+	for _, tc := range []struct {
+		name      string
+		container string
+	}{
+		{"no Labels key", `{"Image":"img"}`},
+		{"empty Labels", `{"Image":"img","Labels":{}}`},
+		{"only kedgr.operation", `{"Image":"img","Labels":{"kedgr.operation":"prior"}}`},
+		{"four ownership labels without kedgr.operation", `{"Image":"img","Labels":{"kedgr.project":"shop","kedgr.environment":"stage","kedgr.app":"app","kedgr.role":"web"}}`},
+		{"only project and environment", `{"Image":"img","Labels":{"kedgr.project":"shop","kedgr.environment":"stage"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":` + tc.container + `},"Mode":{"Replicated":{"Replicas":1}}}`)
+			out, n, err := runtimeSpec(in, b, "shop", "stage", "op", "scale", &three)
+			if err != nil || n != 3 {
+				t.Fatalf("scale: n=%d err=%v", n, err)
+			}
+			if sameTaskTemplate(in, out) {
+				t.Fatalf("unlabelled template was not stamped: %s", out)
+			}
+			var spec struct {
+				Labels       map[string]string
+				TaskTemplate struct {
+					ContainerSpec struct{ Labels map[string]string }
+				}
+			}
+			if err := json.Unmarshal(out, &spec); err != nil {
+				t.Fatal(err)
+			}
+			for k, want := range wantLabels {
+				if spec.TaskTemplate.ContainerSpec.Labels[k] != want {
+					t.Errorf("container label %s = %q, want %q", k, spec.TaskTemplate.ContainerSpec.Labels[k], want)
+				}
+				if spec.Labels[k] != want {
+					t.Errorf("service label %s = %q, want %q", k, spec.Labels[k], want)
+				}
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name      string
+		container string
+	}{
+		{"foreign project alone", `{"Image":"img","Labels":{"kedgr.project":"other"}}`},
+		{"foreign project with other labels", `{"Image":"img","Labels":{"kedgr.project":"other","kedgr.environment":"stage","kedgr.app":"app","kedgr.role":"web","kedgr.operation":"prior"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":` + tc.container + `},"Mode":{"Replicated":{"Replicas":1}}}`)
+			if _, _, err := runtimeSpec(in, b, "shop", "stage", "op", "scale", &three); err == nil || err.Error() != "service ownership mismatch" {
+				t.Fatalf("err = %v, want service ownership mismatch", err)
+			}
+		})
+	}
+}
+
 const runtimeTestManifest = `{"apps":{"app":{"kind":"image","roles":{"web":{}}}}}`
 
 type runtimeEngine struct {
@@ -154,6 +260,13 @@ func (f *runtimeEngine) CreateService(context.Context, json.RawMessage, *engine.
 func (f *runtimeEngine) DeleteService(context.Context, string) error {
 	return errors.New("unexpected delete")
 }
+func (f *runtimeEngine) generation() string {
+	if len(f.spec) == 0 {
+		return f.op
+	}
+	return specGeneration(f.spec)
+}
+
 func (f *runtimeEngine) ServiceTasks(context.Context, string) ([]engine.ServiceTask, error) {
 	var spec struct {
 		Mode struct{ Replicated *struct{ Replicas int } }
@@ -163,12 +276,13 @@ func (f *runtimeEngine) ServiceTasks(context.Context, string) ([]engine.ServiceT
 		replicas = spec.Mode.Replicated.Replicas
 	}
 	tasks := make([]engine.ServiceTask, replicas)
+	gen := f.generation()
 	for i := range tasks {
 		container := "container"
 		if i > 0 {
 			container = fmt.Sprintf("container%d", i+1)
 		}
-		tasks[i] = engine.ServiceTask{ServiceID: "id", DesiredState: "running", State: "running", Slot: uint64(i + 1), ContainerID: container, Labels: map[string]string{"kedgr.operation": f.op}}
+		tasks[i] = engine.ServiceTask{ServiceID: "id", DesiredState: "running", State: "running", Slot: uint64(i + 1), ContainerID: container, Labels: map[string]string{"kedgr.operation": gen}}
 	}
 	return tasks, nil
 }
@@ -290,6 +404,10 @@ func TestRuntimeFailsWithoutRecoveryWhenHandUpdateDoesNotSettle(t *testing.T) {
 				}
 				if !PublicMessage(want) {
 					t.Errorf("failure message %q is not public", want)
+				}
+				intents, err := f.store.Intents(ctx, op.ID)
+				if err != nil || len(intents) != 1 || intents[0].Phase != "intent" {
+					t.Errorf("intents = %+v, error %v, want one intent in phase intent", intents, err)
 				}
 				if err := c.finish(ctx, op, out, target{}); err != nil {
 					t.Fatal(err)

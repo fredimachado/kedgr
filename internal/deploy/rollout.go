@@ -50,6 +50,41 @@ func sameSpec(a, b json.RawMessage) bool {
 	return bytes.Equal(ax, by)
 }
 
+// sameTaskTemplate reports whether two service specs have the same TaskTemplate, compared as sameSpec compares.
+// False when either spec does not decode or has no TaskTemplate.
+func sameTaskTemplate(a, b json.RawMessage) bool {
+	ta, okA := taskTemplateRaw(a)
+	tb, okB := taskTemplateRaw(b)
+	return okA && okB && sameSpec(ta, tb)
+}
+
+func taskTemplateRaw(spec json.RawMessage) (json.RawMessage, bool) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(spec, &m) != nil {
+		return nil, false
+	}
+	t, ok := m["TaskTemplate"]
+	if !ok || len(t) == 0 || bytes.Equal(bytes.TrimSpace(t), []byte("null")) {
+		return nil, false
+	}
+	return t, true
+}
+
+// specGeneration is a service spec's generation: TaskTemplate.ContainerSpec.Labels["kedgr.operation"], or "".
+func specGeneration(spec json.RawMessage) string {
+	var s struct {
+		TaskTemplate struct {
+			ContainerSpec struct {
+				Labels map[string]string
+			}
+		}
+	}
+	if json.Unmarshal(spec, &s) != nil {
+		return ""
+	}
+	return s.TaskTemplate.ContainerSpec.Labels["kedgr.operation"]
+}
+
 // canonicalSpec drops every object field whose value is one Docker omits when it stores a service: null, false, 0, "", an
 // empty list, and an empty object, which includes an object whose own fields were all dropped. List elements are kept in
 // place, and so are the zero values inside lists, because a list is not omitted field by field.
@@ -145,6 +180,14 @@ func applyUpdateIntent(ctx context.Context, e serviceMutator, i state.Intent, au
 		live, err := inspectSettledUpdateTarget(ctx, e, i)
 		if err != nil {
 			return beforeServiceMutation{err}
+		}
+		if sameTaskTemplate(i.Before, i.Desired) {
+			switch live.UpdateStatus.State {
+			case "paused":
+				return beforeServiceMutation{errScaleUpdatePaused}
+			case "rollback_paused":
+				return beforeServiceMutation{errScaleRollbackPaused}
+			}
 		}
 		err = e.UpdateService(ctx, live.ID, live.Version, i.Desired, auth)
 		if err == nil {
@@ -734,18 +777,94 @@ func globalComplete(desired, healthy int, drained bool) bool {
 	return desired > 0 && healthy == desired && drained
 }
 
+// taskEnded reports whether a task's observed state is final, as Swarm's managers report it.
+// "orphaned" means the managers lost the task's server and cannot tell whether the container still runs.
+func taskEnded(state string) bool {
+	switch state {
+	case "complete", "failed", "rejected", "shutdown", "orphaned", "remove":
+		return true
+	}
+	return false
+}
+
 func tasksDrained(tasks []engine.ServiceTask, id string, current func(engine.ServiceTask) bool) bool {
 	for _, t := range tasks {
 		if t.ServiceID != id || current(t) {
 			continue
 		}
-		switch t.State {
-		case "complete", "failed", "rejected", "shutdown", "orphaned", "remove":
-		default:
+		if !taskEnded(t.State) {
 			return false
 		}
 	}
 	return true
+}
+
+// surplusDrained reports whether at most replicas tasks of service id have not ended.
+func surplusDrained(tasks []engine.ServiceTask, id string, replicas int) bool {
+	active := 0
+	for _, t := range tasks {
+		if t.ServiceID == id && !taskEnded(t.State) {
+			active++
+		}
+	}
+	return active <= replicas
+}
+
+// scaleSettled judges ONE task listing. ready reports whether at least replicas slots hold a task of match that is
+// ready by TaskReady; drained reports surplusDrained(tasks, match.serviceID, replicas); next is the earliest instant
+// an unready task matures, as readySlots returns it. It never calls ServiceTasks.
+func scaleSettled(ctx context.Context, e healthReader, tasks []engine.ServiceTask, match taskMatch, replicas int, uptime time.Duration, now time.Time) (ready, drained bool, next time.Time) {
+	slots, next := readySlots(ctx, e, tasks, match, uptime, now)
+	return len(slots) >= replicas, surplusDrained(tasks, match.serviceID, replicas), next
+}
+
+// errSurplusRunning reports that the last listing a scale wait read had its replicas healthy and still had surplus.
+var errSurplusRunning = errors.New("service drain deadline exceeded")
+
+// waitScaleSettled polls until one listing is both ready and drained. Each poll makes one ServiceTasks call and
+// passes that slice to scaleSettled. A failed listing is not settled; the wait polls again. When ctx ends it returns
+// errSurplusRunning if the last listing it read was ready and not drained, and otherwise an error with the text
+// "service health deadline exceeded".
+func waitScaleSettled(ctx context.Context, e healthReader, match taskMatch, replicas int, uptime time.Duration) error {
+	pace := newPacer(e, serviceEvents(match.serviceID))
+	defer pace.close()
+	expired := errors.New("service health deadline exceeded")
+	lastReadyUndrained := false
+	finish := func() error {
+		if lastReadyUndrained {
+			return errSurplusRunning
+		}
+		return expired
+	}
+	for {
+		if ctx.Err() != nil {
+			return finish()
+		}
+		pollStarted := time.Now()
+		tasks, err := e.ServiceTasks(ctx, match.serviceID)
+		if ctx.Err() != nil {
+			return finish()
+		}
+		var next time.Time
+		if err == nil {
+			ready, drained, eligible := scaleSettled(ctx, e, tasks, match, replicas, uptime, pollStarted)
+			if ctx.Err() != nil {
+				return finish()
+			}
+			if ready && drained {
+				return nil
+			}
+			lastReadyUndrained = ready && !drained
+			if !ready {
+				next = eligible
+			}
+		} else {
+			lastReadyUndrained = false
+		}
+		if !pace.waitUntil(ctx, next) {
+			return finish()
+		}
+	}
 }
 
 func waitDrain(ctx context.Context, e healthReader, id, generation string) error {

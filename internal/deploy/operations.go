@@ -22,7 +22,11 @@ import (
 	"kedgr/internal/state"
 )
 
-const errRuntimePreviousUpdateUnsettled Refusal = "deadline exceeded before the previous service update settled"
+const (
+	errRuntimePreviousUpdateUnsettled Refusal = "deadline exceeded before the previous service update settled"
+	errScaleUpdatePaused              Refusal = "the service's last update is paused; deploy or restart the app before scaling"
+	errScaleRollbackPaused            Refusal = "the service's last rollback is paused; deploy or restart the app before scaling"
+)
 
 func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, operation, kind string, count *int) (json.RawMessage, int, error) {
 	var spec map[string]any
@@ -63,7 +67,13 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 			return nil, 0, errors.New("invalid replica count")
 		}
 	}
-	for _, target := range []map[string]any{spec, container} {
+	owner := map[string]string{"kedgr.project": project, "kedgr.environment": environment, "kedgr.app": b.App, "kedgr.role": b.Role}
+	stamped := []map[string]any{spec, container}
+	if kind == "scale" && labelledBy(container, owner) {
+		// A scale leaves a labelled task template as it is: Swarm replaces every task of a service whose template changes.
+		stamped = stamped[:1]
+	}
+	for _, target := range stamped {
 		labels, ok := target["Labels"].(map[string]any)
 		if !ok {
 			if target["Labels"] != nil {
@@ -72,7 +82,7 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 			labels = map[string]any{}
 			target["Labels"] = labels
 		}
-		for key, value := range map[string]string{"kedgr.project": project, "kedgr.environment": environment, "kedgr.app": b.App, "kedgr.role": b.Role} {
+		for key, value := range owner {
 			if existing, ok := labels[key]; ok && existing != value {
 				return nil, 0, errors.New("service ownership mismatch")
 			}
@@ -111,6 +121,22 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 	}
 	out, err := json.Marshal(spec)
 	return out, n, err
+}
+
+// labelledBy reports whether holder's Labels hold every label of owner with that value and a non-empty string
+// kedgr.operation. False when Labels is absent or not an object.
+func labelledBy(holder map[string]any, owner map[string]string) bool {
+	labels, ok := holder["Labels"].(map[string]any)
+	if !ok {
+		return false
+	}
+	for key, value := range owner {
+		if existing, ok := labels[key].(string); !ok || existing != value {
+			return false
+		}
+	}
+	op, ok := labels["kedgr.operation"].(string)
+	return ok && op != ""
 }
 func (c *Controller) operationBinding(ctx context.Context, app, role string) (state.Binding, error) {
 	if c.Store == nil || c.engine() == nil || app == "" {
@@ -341,11 +367,20 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 	if json.Unmarshal(live.Spec, &replacement) != nil || err != nil {
 		return state.Outcome{State: "failed", Err: "operation preflight failed"}
 	}
+	countOnly := req.Kind == "scale" && sameTaskTemplate(live.Spec, desired)
+	match, replaced := taskMatch{serviceID: b.ServiceID, generation: op.ID}, fromDesired
+	if countOnly {
+		// A scale of a labelled service starts no generation: the tasks it keeps and the ones it adds carry the one it runs.
+		if match.generation = specGeneration(live.Spec); match.generation == "" {
+			return state.Outcome{State: "failed", Err: "operation preflight failed"}
+		}
+		replaced = 0
+	}
 	toBudget := n
 	if isGlobalSpec(live.Spec) {
 		toBudget = max(1, n)
 	}
-	budget, err := replacementBudget(m.Apps[req.App], fromDesired, toBudget, replacement.parallelism())
+	budget, err := replacementBudget(m.Apps[req.App], replaced, toBudget, replacement.parallelism())
 	if err != nil {
 		return state.Outcome{State: "failed", Err: "operation preflight failed"}
 	}
@@ -358,24 +393,38 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 	deadline, _ := ctx.Deadline()
 	i := state.Intent{Ordinal: 1, Kind: "update", Role: b.Role, Name: b.Name, ServiceID: b.ServiceID, SeenVersion: live.Version, Generation: op.ID, Deadline: deadline, Before: live.Spec, Desired: desired, Uptime: uptime}
 	if err = applyIntent(ctx, c.Store, c.engine(), op.ID, i, auth); err != nil {
-		if errors.Is(err, errPreviousUpdateUnsettled) {
+		switch {
+		case errors.Is(err, errPreviousUpdateUnsettled):
 			return state.Outcome{State: "failed", Err: string(errRuntimePreviousUpdateUnsettled)}
+		case errors.Is(err, errScaleUpdatePaused):
+			return state.Outcome{State: "failed", Err: string(errScaleUpdatePaused)}
+		case errors.Is(err, errScaleRollbackPaused):
+			return state.Outcome{State: "failed", Err: string(errScaleRollbackPaused)}
 		}
 		return c.runtimeRecovery(ctx, "update", "service update requires recovery", err)
 	}
-	if _, err = waitHealthyTarget(ctx, c.rollout(), taskMatch{serviceID: b.ServiceID, generation: op.ID}, targetForSpec(c.rollout(), b.ServiceID, desired, n), startBudget{uptime: i.Uptime}, rolloutTiming{}); err != nil {
-		return c.runtimeRecovery(ctx, "health", "service health requires recovery", err)
-	}
-	if !isGlobalSpec(desired) {
-		if err = waitDrain(ctx, c.rollout(), b.ServiceID, op.ID); err != nil {
-			return c.runtimeRecovery(ctx, "drain", "service drain requires recovery", err)
+	if countOnly {
+		if err = waitScaleSettled(ctx, c.rollout(), match, n, i.Uptime); err != nil {
+			if errors.Is(err, errSurplusRunning) {
+				return c.runtimeRecovery(ctx, "drain", "service drain requires recovery", err)
+			}
+			return c.runtimeRecovery(ctx, "health", "service health requires recovery", err)
 		}
-	}
-	// Scaling to or from zero leaves Swarm with no tasks to replace and no update status to wait for.
-	// Global updates finish on per-node health and old-task drain, never waiting for UpdateStatus "completed" (F3).
-	if !isGlobalSpec(desired) && n > 0 && updateHasTasks(i.Before) {
-		if err = waitUpdate(ctx, c.engine(), b.Name, b.ServiceID); err != nil {
-			return c.runtimeRecovery(ctx, "completion", "service update requires recovery", err)
+	} else {
+		if _, err = waitHealthyTarget(ctx, c.rollout(), match, targetForSpec(c.rollout(), b.ServiceID, desired, n), startBudget{uptime: i.Uptime}, rolloutTiming{}); err != nil {
+			return c.runtimeRecovery(ctx, "health", "service health requires recovery", err)
+		}
+		if !isGlobalSpec(desired) {
+			if err = waitDrain(ctx, c.rollout(), b.ServiceID, op.ID); err != nil {
+				return c.runtimeRecovery(ctx, "drain", "service drain requires recovery", err)
+			}
+		}
+		// Scaling to or from zero leaves Swarm with no tasks to replace and no update status to wait for.
+		// Global updates finish on per-node health and old-task drain, never waiting for UpdateStatus "completed" (F3).
+		if !isGlobalSpec(desired) && n > 0 && updateHasTasks(i.Before) {
+			if err = waitUpdate(ctx, c.engine(), b.Name, b.ServiceID); err != nil {
+				return c.runtimeRecovery(ctx, "completion", "service update requires recovery", err)
+			}
 		}
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, i.Ordinal, "verified", json.RawMessage(`{}`)); err != nil {

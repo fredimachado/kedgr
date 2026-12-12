@@ -486,3 +486,17 @@ func TestPublicMessageAcceptsDockerNameRefusals(t *testing.T) {
 		t.Fatal("space in name accepted")
 	}
 }
+
+func TestPublicMessageAcceptsPausedScaleRefusals(t *testing.T) {
+	for _, s := range []string{
+		"the service's last update is paused; deploy or restart the app before scaling",
+		"the service's last rollback is paused; deploy or restart the app before scaling",
+	} {
+		if !PublicMessage(s) {
+			t.Errorf("not public: %s", s)
+		}
+		if PublicMessage(s + " extra") {
+			t.Errorf("extra text accepted: %s", s)
+		}
+	}
+}
