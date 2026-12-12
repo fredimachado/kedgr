@@ -4,16 +4,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // fakeTUI is a small Bubble Tea program the tests drive: a counter moved by down, text typed in, the size of the terminal, a
@@ -307,4 +311,241 @@ func TestScreenReadWhileTheProgramDraws(t *testing.T) {
 		_ = s.screenText()
 		_ = s.html("x")
 	}
+}
+
+// gatedReader delivers chunks one at a time on Read. Before returning chunk i,
+// it closes reached[i] (which proves pump finished processing chunk i-1) and
+// waits for release[i] or stop.
+type gatedReader struct {
+	chunks  [][]byte
+	reached []chan struct{}
+	release []chan struct{}
+	stop    chan struct{}
+	once    sync.Once
+	idx     int
+	offset  int
+}
+
+func newGatedReader(chunks ...[]byte) *gatedReader {
+	n := len(chunks)
+	reached := make([]chan struct{}, n+1)
+	release := make([]chan struct{}, n+1)
+	for i := range n + 1 {
+		reached[i] = make(chan struct{})
+		release[i] = make(chan struct{})
+	}
+	return &gatedReader{chunks: chunks, reached: reached, release: release, stop: make(chan struct{})}
+}
+
+func (g *gatedReader) closeAll() {
+	g.once.Do(func() { close(g.stop) })
+}
+
+func (g *gatedReader) Read(p []byte) (int, error) {
+	if g.offset == 0 && g.idx < len(g.reached) {
+		close(g.reached[g.idx])
+		select {
+		case <-g.release[g.idx]:
+		case <-g.stop:
+			return 0, io.EOF
+		}
+	}
+	if g.idx >= len(g.chunks) {
+		return 0, io.EOF
+	}
+	n := copy(p, g.chunks[g.idx][g.offset:])
+	g.offset += n
+	if g.offset >= len(g.chunks[g.idx]) {
+		g.idx++
+		g.offset = 0
+	}
+	return n, nil
+}
+
+func waitChan(t *testing.T, ch <-chan struct{}, what string, onTimeout func()) {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		if onTimeout != nil {
+			onTimeout()
+		}
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func TestPumpHoldsSynchronizedFrameAcrossChunks(t *testing.T) {
+	gr := newGatedReader(
+		[]byte("READY\r\n"),
+		[]byte("\x1b[?20"),
+		[]byte("26h\x1b[2;1HHEADER\r\nROW-1\r\n"),
+		[]byte("ROW-2\r\nROW-3\r\n\x1b[?20"),
+		[]byte("26l"),
+	)
+	s := &session{em: newEmulator(80, 24), rd: &redactor{}, exited: make(chan struct{})}
+	pumpDone := make(chan struct{})
+	t.Cleanup(func() {
+		gr.closeAll()
+		<-pumpDone
+		if c, ok := s.em.InputPipe().(io.Closer); ok {
+			_ = c.Close()
+		}
+	})
+	go func() {
+		defer close(pumpDone)
+		s.pumpFrom(gr)
+	}()
+
+	advance := func(step int) {
+		t.Helper()
+		waitChan(t, gr.reached[step], fmt.Sprintf("read %d", step), gr.closeAll)
+		close(gr.release[step])
+		waitChan(t, gr.reached[step+1], fmt.Sprintf("pump after chunk %d", step), gr.closeAll)
+	}
+
+	// Chunk 0: unbracketed text appears immediately.
+	advance(0)
+	if got := s.screenText(); !strings.Contains(got, "READY") {
+		t.Fatalf("unbracketed chunk did not appear:\n%s", got)
+	}
+
+	// Chunks 1..3: inside CSI ? 2026 h … (with markers split across chunks),
+	// neither wait_text nor snapshot may see a partial frame.
+	outDir := t.TempDir()
+	r := &runner{s: s, out: outDir, rd: &redactor{}}
+	for _, step := range []int{1, 2, 3} {
+		advance(step)
+		txt := s.screenText()
+		for _, forbidden := range []string{"HEADER", "ROW-1", "ROW-2", "ROW-3"} {
+			if strings.Contains(txt, forbidden) {
+				t.Fatalf("after chunk %d, screen exposed partial frame containing %q:\n%s", step, forbidden, txt)
+			}
+		}
+		snapName := fmt.Sprintf("mid-%d", step)
+		if err := r.snapshot(snapName); err != nil {
+			t.Fatal(err)
+		}
+		if snap := read(t, filepath.Join(outDir, snapName+".txt")); strings.Contains(snap, "HEADER") || strings.Contains(snap, "ROW-1") {
+			t.Fatalf("snapshot %s exposed partial frame:\n%s", snapName, snap)
+		}
+	}
+
+	// Chunk 4: completes CSI ? 2026 l; the whole frame appears together.
+	advance(4)
+	if err := r.wait(context.Background(), 2*time.Second, "ROW-3", func(txt string) bool {
+		return strings.Contains(txt, "ROW-3")
+	}); err != nil {
+		t.Fatalf("wait after closing bracket: %v\n%s", err, s.screenText())
+	}
+	if err := r.snapshot("done"); err != nil {
+		t.Fatal(err)
+	}
+	doneSnap := read(t, filepath.Join(outDir, "done.txt"))
+	for _, want := range []string{"READY", "HEADER", "ROW-1", "ROW-2", "ROW-3"} {
+		if !strings.Contains(doneSnap, want) {
+			t.Fatalf("complete snapshot lacks %q:\n%s", want, doneSnap)
+		}
+	}
+}
+
+func TestPumpFlushesUnclosedSynchronizedFrameOnEOFAndCap(t *testing.T) {
+	t.Run("eof", func(t *testing.T) {
+		s := &session{em: newEmulator(80, 24), rd: &redactor{}, exited: make(chan struct{})}
+		t.Cleanup(func() {
+			if c, ok := s.em.InputPipe().(io.Closer); ok {
+				_ = c.Close()
+			}
+		})
+		s.pumpFrom(bytes.NewReader([]byte("\x1b[?2026h\x1b[1;1HBEFORE-EXIT")))
+		if got := s.screenText(); !strings.Contains(got, "BEFORE-EXIT") {
+			t.Fatalf("unclosed frame was not flushed on EOF:\n%s", got)
+		}
+	})
+
+	t.Run("cap", func(t *testing.T) {
+		pad := bytes.Repeat([]byte(" "), 64)
+		chunk := append([]byte("\x1b[?2026h"), pad...)
+		chunk = append(chunk, []byte("\x1b[1;1HOVERFLOW")...)
+		gr := newGatedReader(chunk)
+		s := &session{em: newEmulator(80, 24), rd: &redactor{}, exited: make(chan struct{}), framer: syncFramer{maxBytes: 64}}
+		pumpDone := make(chan struct{})
+		t.Cleanup(func() {
+			gr.closeAll()
+			<-pumpDone
+			if c, ok := s.em.InputPipe().(io.Closer); ok {
+				_ = c.Close()
+			}
+		})
+		go func() {
+			defer close(pumpDone)
+			s.pumpFrom(gr)
+		}()
+		waitChan(t, gr.reached[0], "cap read 0", gr.closeAll)
+		close(gr.release[0])
+		waitChan(t, gr.reached[1], "cap flush before EOF", gr.closeAll)
+		if got := s.screenText(); !strings.Contains(got, "OVERFLOW") {
+			t.Fatalf("unclosed frame exceeding cap was not flushed before EOF:\n%s", got)
+		}
+	})
+}
+
+func TestEmulatorAdvertisesSynchronizedOutput(t *testing.T) {
+	em := newEmulator(80, 24)
+	replyCh := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 64)
+		n, _ := em.Read(buf)
+		replyCh <- string(buf[:n])
+	}()
+	t.Cleanup(func() {
+		if c, ok := em.InputPipe().(io.Closer); ok {
+			_ = c.Close()
+		}
+	})
+	if _, err := em.Write([]byte(ansi.RequestModeSynchronizedOutput)); err != nil {
+		t.Fatal(err)
+	}
+	want := ansi.ReportMode(ansi.ModeSynchronizedOutput, ansi.ModeReset)
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case got := <-replyCh:
+		if got != want {
+			t.Fatalf("DECRQM ?2026 reply = %q, want %q", got, want)
+		}
+	case <-timer.C:
+		t.Fatal("timed out waiting for DECRQM ?2026 reply")
+	}
+}
+
+func TestDriveBubbleTeaBracketsFramesWithSynchronizedOutput(t *testing.T) {
+	// Even inside SSH or Apple Terminal, startSession's synthetic PTY must let
+	// Bubble Tea v2 query and enable synchronized output (?2026).
+	t.Setenv("SSH_TTY", "/dev/pts/0")
+	t.Setenv("TERM_PROGRAM", "Apple_Terminal")
+	s, err := startSession([]string{os.Args[0], "-test.run=^TestFakeTUIProcess$"}, []string{"TUIDRIVER_FAKE=1"}, 100, 30, &redactor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.stop()
+	r := &runner{s: s, out: t.TempDir(), rd: &redactor{}}
+	if err := r.wait(context.Background(), 10*time.Second, "FAKE TUI", func(txt string) bool {
+		return strings.Contains(txt, "FAKE TUI")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.do(context.Background(), step{Keys: []string{"down"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.wait(context.Background(), 10*time.Second, "cursor: 1", func(txt string) bool {
+		return strings.Contains(txt, "cursor: 1")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.framer.frames.Load(); got == 0 {
+		t.Fatalf("Bubble Tea did not bracket frames with CSI ? 2026 h/l (sync frames = %d)", got)
+	}
+	_ = r.do(context.Background(), step{Keys: []string{"q"}})
 }

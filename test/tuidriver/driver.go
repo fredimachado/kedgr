@@ -16,9 +16,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
 )
@@ -131,6 +133,7 @@ type session struct {
 	// screenMu orders the writers of the emulator (the pump, resize) and the copy of its cells that a reader takes. The
 	// emulator locks each call on its own, but hands out pointers to its cells, which a reader would use after the lock.
 	screenMu sync.Mutex
+	framer   syncFramer
 
 	mu       sync.Mutex
 	exitCode int
@@ -203,7 +206,8 @@ func startSession(argv, extraEnv []string, cols, rows int, rd *redactor) (*sessi
 	cmd := exec.Command(argv[0], argv[1:]...)
 	env := make([]string, 0, len(os.Environ())+len(extraEnv)+3)
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "TERM=") || strings.HasPrefix(kv, "COLORTERM=") || strings.HasPrefix(kv, "NO_COLOR=") {
+		if strings.HasPrefix(kv, "TERM=") || strings.HasPrefix(kv, "COLORTERM=") || strings.HasPrefix(kv, "NO_COLOR=") ||
+			strings.HasPrefix(kv, "SSH_TTY=") || strings.HasPrefix(kv, "TERM_PROGRAM=") {
 			continue
 		}
 		env = append(env, kv)
@@ -240,18 +244,138 @@ func startSession(argv, extraEnv []string, cols, rows int, rd *redactor) (*sessi
 	return s, nil
 }
 
+var (
+	syncStart = []byte(ansi.SetModeSynchronizedOutput)
+	syncEnd   = []byte(ansi.ResetModeSynchronizedOutput)
+)
+
+// defaultMaxSyncFrameBytes caps a buffered synchronized update so a program that
+// opens CSI ? 2026 h and never closes it cannot hide output or grow memory
+// without bound.
+const defaultMaxSyncFrameBytes = 1 << 20
+
+// syncFramer holds bytes between CSI ? 2026 h and CSI ? 2026 l so each
+// synchronized frame is written to the emulator in one step under screenMu.
+// Bytes outside a bracket are applied as they arrive.
+type syncFramer struct {
+	inSync     bool
+	buf        []byte
+	searchFrom int
+	carry      []byte
+	maxBytes   int
+	frames     atomic.Int64
+}
+
+func (f *syncFramer) limit() int {
+	if f.maxBytes > 0 {
+		return f.maxBytes
+	}
+	return defaultMaxSyncFrameBytes
+}
+
+func (f *syncFramer) feed(chunk []byte, apply func([]byte)) {
+	data := chunk
+	if !f.inSync && len(f.carry) > 0 {
+		data = append(append([]byte(nil), f.carry...), chunk...)
+		f.carry = f.carry[:0]
+	}
+	for len(data) > 0 {
+		if !f.inSync {
+			if i := bytes.Index(data, syncStart); i >= 0 {
+				if i > 0 {
+					apply(data[:i])
+				}
+				f.inSync = true
+				f.buf = append(f.buf[:0], syncStart...)
+				f.searchFrom = len(syncStart)
+				data = data[i+len(syncStart):]
+				continue
+			}
+			if keep := trailingPrefixLen(data, syncStart); keep > 0 {
+				if cut := len(data) - keep; cut > 0 {
+					apply(data[:cut])
+				}
+				f.carry = append(f.carry[:0], data[len(data)-keep:]...)
+			} else {
+				apply(data)
+			}
+			return
+		}
+
+		start := max(f.searchFrom-(len(syncEnd)-1), len(syncStart))
+		f.buf = append(f.buf, data...)
+		data = nil
+		if rel := bytes.Index(f.buf[start:], syncEnd); rel >= 0 {
+			end := start + rel + len(syncEnd)
+			apply(f.buf[:end])
+			f.frames.Add(1)
+			var rem []byte
+			if end < len(f.buf) {
+				rem = append([]byte(nil), f.buf[end:]...)
+			}
+			f.inSync = false
+			f.buf = f.buf[:0]
+			f.searchFrom = 0
+			data = rem
+			continue
+		}
+		f.searchFrom = len(f.buf)
+		if len(f.buf) >= f.limit() {
+			apply(f.buf)
+			f.inSync = false
+			f.buf = f.buf[:0]
+			f.searchFrom = 0
+		}
+	}
+}
+
+func (f *syncFramer) flush(apply func([]byte)) {
+	if len(f.carry) > 0 {
+		apply(f.carry)
+		f.carry = f.carry[:0]
+	}
+	if len(f.buf) > 0 {
+		apply(f.buf)
+		f.buf = f.buf[:0]
+	}
+	f.inSync = false
+	f.searchFrom = 0
+}
+
+// trailingPrefixLen returns the length of the longest proper suffix of data
+// that is a prefix of marker.
+func trailingPrefixLen(data, marker []byte) int {
+	limit := min(len(data), len(marker)-1)
+	for n := limit; n > 0; n-- {
+		if bytes.Equal(data[len(data)-n:], marker[:n]) {
+			return n
+		}
+	}
+	return 0
+}
+
+func (s *session) apply(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	s.screenMu.Lock()
+	_, _ = s.em.Write(data)
+	s.screenMu.Unlock()
+}
+
 // pump feeds what the program writes to the emulated screen and looks for secrets in it.
-func (s *session) pump() {
+func (s *session) pump() { s.pumpFrom(s.ptmx) }
+
+func (s *session) pumpFrom(r io.Reader) {
 	buf := make([]byte, 32<<10)
 	for {
-		n, err := s.ptmx.Read(buf)
+		n, err := r.Read(buf)
 		if n > 0 {
 			s.scan(buf[:n])
-			s.screenMu.Lock()
-			_, _ = s.em.Write(buf[:n])
-			s.screenMu.Unlock()
+			s.framer.feed(buf[:n], s.apply)
 		}
 		if err != nil {
+			s.framer.flush(s.apply)
 			return
 		}
 	}
@@ -354,11 +478,12 @@ func (r *runner) snapshot(name string) error {
 	if name == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") {
 		return fmt.Errorf("invalid snapshot name %q", name)
 	}
-	txt := strings.Join(r.s.text(), "\n") + "\n"
+	g := r.s.grab()
+	txt := strings.Join(plainText(g), "\n") + "\n"
 	if err := r.write(name+".txt", txt); err != nil {
 		return err
 	}
-	return r.write(name+".html", r.s.html(name))
+	return r.write(name+".html", renderHTML(g, name))
 }
 
 // wait polls the screen until cond holds.
