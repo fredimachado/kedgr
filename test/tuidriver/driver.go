@@ -16,9 +16,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
 )
@@ -122,20 +124,25 @@ func newRedactor(environ, names []string) *redactor {
 
 // session is a program running in a pseudo-terminal, with an emulated screen that shows what it drew.
 type session struct {
-	cmd    *exec.Cmd
-	ptmx   *os.File
-	em     *vt.SafeEmulator
-	rd     *redactor
-	exited chan struct{}
+	cmd      *exec.Cmd
+	ptmx     *os.File
+	em       *vt.SafeEmulator
+	rd       *redactor
+	exited   chan struct{}
+	pumpDone chan struct{}
+	screenCh chan struct{}
 
 	// screenMu orders the writers of the emulator (the pump, resize) and the copy of its cells that a reader takes. The
 	// emulator locks each call on its own, but hands out pointers to its cells, which a reader would use after the lock.
 	screenMu sync.Mutex
+	framer   syncFramer
 
 	mu       sync.Mutex
 	exitCode int
 	leaked   bool
+	err      error
 	tail     []byte
+	stopping atomic.Bool
 }
 
 // splitCommand splits a command line into words, with single and double quotes and backslashes as a shell does.
@@ -203,7 +210,8 @@ func startSession(argv, extraEnv []string, cols, rows int, rd *redactor) (*sessi
 	cmd := exec.Command(argv[0], argv[1:]...)
 	env := make([]string, 0, len(os.Environ())+len(extraEnv)+3)
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "TERM=") || strings.HasPrefix(kv, "COLORTERM=") || strings.HasPrefix(kv, "NO_COLOR=") {
+		if strings.HasPrefix(kv, "TERM=") || strings.HasPrefix(kv, "COLORTERM=") || strings.HasPrefix(kv, "NO_COLOR=") ||
+			strings.HasPrefix(kv, "SSH_TTY=") || strings.HasPrefix(kv, "TERM_PROGRAM=") || strings.HasPrefix(kv, "WT_SESSION=") {
 			continue
 		}
 		env = append(env, kv)
@@ -215,7 +223,12 @@ func startSession(argv, extraEnv []string, cols, rows int, rd *redactor) (*sessi
 	if err != nil {
 		return nil, err
 	}
-	s := &session{cmd: cmd, ptmx: ptmx, em: newEmulator(cols, rows), rd: rd, exited: make(chan struct{})}
+	s := &session{cmd: cmd, ptmx: ptmx, rd: rd, exited: make(chan struct{}), pumpDone: make(chan struct{}), screenCh: make(chan struct{}, 1)}
+	s.em = newSessionEmulator(cols, rows, func(err error) {
+		if !s.stopping.Load() {
+			s.setPumpErr(err)
+		}
+	})
 	// What the emulator answers to the program's questions (cursor position, device attributes) goes back to the program.
 	go func() { _, _ = io.Copy(ptmx, s.em) }()
 	go s.pump()
@@ -240,18 +253,184 @@ func startSession(argv, extraEnv []string, cols, rows int, rd *redactor) (*sessi
 	return s, nil
 }
 
+var (
+	syncStart = []byte(ansi.SetModeSynchronizedOutput)
+	syncEnd   = []byte(ansi.ResetModeSynchronizedOutput)
+)
+
+// defaultMaxSyncFrameBytes caps a buffered synchronized update so a program that
+// opens CSI ? 2026 h and never closes it cannot grow memory without bound.
+// parseSize allows at most 1000x1000 (1,000,000) cells; even worst-case per-cell
+// 24-bit fg+bg SGR styling (~50 bytes/cell) is ~50 MiB, so 64 MiB leaves headroom
+// above any valid frame.
+const defaultMaxSyncFrameBytes = 64 << 20
+
+// syncFramer holds bytes between CSI ? 2026 h and CSI ? 2026 l so each
+// synchronized frame is written to the emulator in one step under screenMu.
+// Bytes outside a bracket are applied as they arrive.
+type syncFramer struct {
+	inSync     bool
+	buf        []byte
+	searchFrom int
+	carry      []byte
+	maxBytes   int
+	frames     atomic.Int64
+}
+
+func (f *syncFramer) limit() int {
+	if f.maxBytes > 0 {
+		return f.maxBytes
+	}
+	return defaultMaxSyncFrameBytes
+}
+
+func (f *syncFramer) feed(chunk []byte, apply func([]byte)) error {
+	data := chunk
+	if !f.inSync && len(f.carry) > 0 {
+		data = append(append([]byte(nil), f.carry...), chunk...)
+		f.carry = f.carry[:0]
+	}
+	for len(data) > 0 {
+		if !f.inSync {
+			if i := bytes.Index(data, syncStart); i >= 0 {
+				if i > 0 {
+					apply(data[:i])
+				}
+				f.inSync = true
+				f.buf = append(f.buf[:0], syncStart...)
+				f.searchFrom = len(syncStart)
+				data = data[i+len(syncStart):]
+				continue
+			}
+			if keep := trailingPrefixLen(data, syncStart); keep > 0 {
+				if cut := len(data) - keep; cut > 0 {
+					apply(data[:cut])
+				}
+				f.carry = append(f.carry[:0], data[len(data)-keep:]...)
+			} else {
+				apply(data)
+			}
+			return nil
+		}
+
+		start := max(f.searchFrom-(len(syncEnd)-1), len(syncStart))
+		f.buf = append(f.buf, data...)
+		data = nil
+		if rel := bytes.Index(f.buf[start:], syncEnd); rel >= 0 {
+			end := start + rel + len(syncEnd)
+			f.frames.Add(1)
+			apply(f.buf[:end])
+			var rem []byte
+			if end < len(f.buf) {
+				rem = append([]byte(nil), f.buf[end:]...)
+			}
+			f.inSync = false
+			f.buf = f.buf[:0]
+			f.searchFrom = 0
+			data = rem
+			continue
+		}
+		f.searchFrom = len(f.buf)
+		if len(f.buf) > f.limit() {
+			f.inSync = false
+			f.buf = nil
+			f.searchFrom = 0
+			return fmt.Errorf("synchronized output frame exceeded %d bytes without closing", f.limit())
+		}
+	}
+	return nil
+}
+
+func (f *syncFramer) flush(apply func([]byte)) {
+	if len(f.carry) > 0 {
+		apply(f.carry)
+		f.carry = f.carry[:0]
+	}
+	if len(f.buf) > 0 {
+		apply(f.buf)
+		f.buf = f.buf[:0]
+	}
+	f.inSync = false
+	f.searchFrom = 0
+}
+
+// trailingPrefixLen returns the length of the longest proper suffix of data
+// that is a prefix of marker.
+func trailingPrefixLen(data, marker []byte) int {
+	limit := min(len(data), len(marker)-1)
+	for n := limit; n > 0; n-- {
+		if bytes.Equal(data[len(data)-n:], marker[:n]) {
+			return n
+		}
+	}
+	return 0
+}
+
+func (s *session) apply(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	s.screenMu.Lock()
+	_, err := s.em.Write(data)
+	s.screenMu.Unlock()
+	if err != nil && !s.stopping.Load() {
+		s.setPumpErr(fmt.Errorf("write emulator: %w", err))
+	}
+	if s.screenCh != nil {
+		select {
+		case s.screenCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // pump feeds what the program writes to the emulated screen and looks for secrets in it.
-func (s *session) pump() {
+// Output before the program enables Synchronized Output (?2026) is published as it arrives.
+// In Bubble Tea v2.0.9, the renderer starts with syncdUpdates false and writes the initial
+// view on the first render tick immediately after sending DECRQM ?2026 (tea.go:1426-1427),
+// before the terminal's reply can be read back by the event loop (tea.go:794-801); only
+// subsequent frames are bracketed in CSI ? 2026 h … CSI ? 2026 l.
+func (s *session) pump() { s.pumpFrom(s.ptmx) }
+
+func (s *session) setPumpErr(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.err == nil {
+		s.err = err
+	}
+	s.mu.Unlock()
+	if s.screenCh != nil {
+		select {
+		case s.screenCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (s *session) pumpErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
+func (s *session) pumpFrom(r io.Reader) {
+	if s.pumpDone != nil {
+		defer close(s.pumpDone)
+	}
 	buf := make([]byte, 32<<10)
 	for {
-		n, err := s.ptmx.Read(buf)
+		n, err := r.Read(buf)
 		if n > 0 {
 			s.scan(buf[:n])
-			s.screenMu.Lock()
-			_, _ = s.em.Write(buf[:n])
-			s.screenMu.Unlock()
+			if ferr := s.framer.feed(buf[:n], s.apply); ferr != nil {
+				s.setPumpErr(ferr)
+				return
+			}
 		}
 		if err != nil {
+			s.framer.flush(s.apply)
 			return
 		}
 	}
@@ -321,6 +500,7 @@ func (s *session) running() bool {
 
 // stop ends the program if it is still running and releases the terminal.
 func (s *session) stop() {
+	s.stopping.Store(true)
 	if s.running() {
 		_ = s.cmd.Process.Signal(syscall.SIGTERM)
 		select {
@@ -354,11 +534,15 @@ func (r *runner) snapshot(name string) error {
 	if name == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") {
 		return fmt.Errorf("invalid snapshot name %q", name)
 	}
-	txt := strings.Join(r.s.text(), "\n") + "\n"
+	if err := r.s.pumpErr(); err != nil {
+		return err
+	}
+	g := r.s.grab()
+	txt := strings.Join(plainText(g), "\n") + "\n"
 	if err := r.write(name+".txt", txt); err != nil {
 		return err
 	}
-	return r.write(name+".html", r.s.html(name))
+	return r.write(name+".html", renderHTML(g, name))
 }
 
 // wait polls the screen until cond holds.
@@ -367,6 +551,9 @@ func (r *runner) wait(ctx context.Context, timeout time.Duration, desc string, c
 	for {
 		if r.s.hasLeaked() {
 			return errors.New("a secret value appeared in the program's output")
+		}
+		if err := r.s.pumpErr(); err != nil {
+			return err
 		}
 		if cond(r.s.screenText()) {
 			return nil
@@ -454,12 +641,34 @@ func (r *runner) do(ctx context.Context, s step) error {
 		if err != nil {
 			return err
 		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
 		select {
 		case <-r.s.exited:
-		case <-time.After(d):
-			return fmt.Errorf("the program did not exit within %s", d)
-		case <-ctx.Done():
-			return ctx.Err()
+		default:
+			select {
+			case <-r.s.exited:
+			case <-timer.C:
+				return fmt.Errorf("the program did not exit within %s", d)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if r.s.pumpDone != nil {
+			select {
+			case <-r.s.pumpDone:
+			default:
+				select {
+				case <-r.s.pumpDone:
+				case <-timer.C:
+					return fmt.Errorf("the program output did not finish draining within %s", d)
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+		if err := r.s.pumpErr(); err != nil {
+			return err
 		}
 		r.s.mu.Lock()
 		code := r.s.exitCode
@@ -530,6 +739,9 @@ func run(c config, stderr io.Writer) int {
 		err := r.do(ctx, st)
 		if err == nil && s.hasLeaked() {
 			err = errors.New("a secret value appeared in the program's output")
+		}
+		if err == nil {
+			err = s.pumpErr()
 		}
 		res := stepResult{Index: i, Step: st.describe(), OK: err == nil, Elapsed: time.Since(start).Round(time.Millisecond).String()}
 		if err != nil {
