@@ -61,24 +61,21 @@ func (s styles) healthStyle(h health) lipgloss.Style {
 	return s.faint
 }
 
-// replicaHealth is the health of one replica, from its health check and its state.
-func replicaHealth(r api.Replica) health {
-	switch r.Health {
-	case "healthy":
+// healthOf is the health a HealthLabel word stands for.
+func healthOf(label string) health {
+	switch label {
+	case api.HealthHealthy:
 		return healthOK
-	case "starting":
+	case api.HealthStarting:
 		return healthStarting
-	case "unhealthy":
+	case api.HealthUnhealthy:
 		return healthBad
 	}
-	switch r.State {
-	case "running", "":
-		return healthNone
-	case "starting", "preparing", "assigned", "accepted", "pending", "new", "allocated", "ready", "created", "restarting":
-		return healthStarting
-	}
-	return healthBad
+	return healthNone
 }
+
+// replicaHealth is the health of one replica, from its health check and its state.
+func replicaHealth(r api.Replica) health { return healthOf(r.HealthLabel()) }
 
 // appSummary is what the apps table shows of an app.
 type appSummary struct {
