@@ -602,6 +602,33 @@ func TestDriveBubbleTeaBracketsFramesWithSynchronizedOutput(t *testing.T) {
 	waitChan(t, s.exited, "child exit after q", nil)
 }
 
+func TestEmulatorWriteAndReplyErrorsFailSession(t *testing.T) {
+	t.Run("reply_write_error", func(t *testing.T) {
+		s := &session{rd: &redactor{}, exited: make(chan struct{})}
+		s.em = newSessionEmulator(80, 24, s.setPumpErr)
+		if c, ok := s.em.InputPipe().(io.Closer); ok {
+			_ = c.Close()
+		}
+		s.apply([]byte(ansi.RequestModeSynchronizedOutput))
+		if err := s.pumpErr(); err == nil || !strings.Contains(err.Error(), "synchronized output") {
+			t.Fatalf("pumpErr = %v, want synchronized output reply error", err)
+		}
+		r := &runner{s: s, out: t.TempDir(), rd: &redactor{}}
+		if err := r.snapshot("broken-reply"); err == nil || !strings.Contains(err.Error(), "synchronized output") {
+			t.Fatalf("snapshot err = %v, want synchronized output reply error", err)
+		}
+	})
+
+	t.Run("emulator_write_error", func(t *testing.T) {
+		s := &session{em: newEmulator(80, 24), rd: &redactor{}, exited: make(chan struct{})}
+		_ = s.em.Close()
+		s.apply([]byte("HELLO"))
+		if err := s.pumpErr(); err == nil || !strings.Contains(err.Error(), "write emulator") {
+			t.Fatalf("pumpErr = %v, want write emulator error", err)
+		}
+	})
+}
+
 func TestExpectExitWaitsForPumpFlushBeforeSnapshot(t *testing.T) {
 	zero := 0
 

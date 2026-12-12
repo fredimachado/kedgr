@@ -142,6 +142,7 @@ type session struct {
 	leaked   bool
 	err      error
 	tail     []byte
+	stopping atomic.Bool
 }
 
 // splitCommand splits a command line into words, with single and double quotes and backslashes as a shell does.
@@ -222,7 +223,12 @@ func startSession(argv, extraEnv []string, cols, rows int, rd *redactor) (*sessi
 	if err != nil {
 		return nil, err
 	}
-	s := &session{cmd: cmd, ptmx: ptmx, em: newEmulator(cols, rows), rd: rd, exited: make(chan struct{}), pumpDone: make(chan struct{}), screenCh: make(chan struct{}, 1)}
+	s := &session{cmd: cmd, ptmx: ptmx, rd: rd, exited: make(chan struct{}), pumpDone: make(chan struct{}), screenCh: make(chan struct{}, 1)}
+	s.em = newSessionEmulator(cols, rows, func(err error) {
+		if !s.stopping.Load() {
+			s.setPumpErr(err)
+		}
+	})
 	// What the emulator answers to the program's questions (cursor position, device attributes) goes back to the program.
 	go func() { _, _ = io.Copy(ptmx, s.em) }()
 	go s.pump()
@@ -365,8 +371,11 @@ func (s *session) apply(data []byte) {
 		return
 	}
 	s.screenMu.Lock()
-	_, _ = s.em.Write(data)
+	_, err := s.em.Write(data)
 	s.screenMu.Unlock()
+	if err != nil && !s.stopping.Load() {
+		s.setPumpErr(fmt.Errorf("write emulator: %w", err))
+	}
 	if s.screenCh != nil {
 		select {
 		case s.screenCh <- struct{}{}:
@@ -392,6 +401,12 @@ func (s *session) setPumpErr(err error) {
 		s.err = err
 	}
 	s.mu.Unlock()
+	if s.screenCh != nil {
+		select {
+		case s.screenCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (s *session) pumpErr() error {
@@ -485,6 +500,7 @@ func (s *session) running() bool {
 
 // stop ends the program if it is still running and releases the terminal.
 func (s *session) stop() {
+	s.stopping.Store(true)
 	if s.running() {
 		_ = s.cmd.Process.Signal(syscall.SIGTERM)
 		select {

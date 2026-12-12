@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 
 	"github.com/charmbracelet/x/ansi"
@@ -10,6 +11,10 @@ import (
 )
 
 func newEmulator(cols, rows int) *vt.SafeEmulator {
+	return newSessionEmulator(cols, rows, nil)
+}
+
+func newSessionEmulator(cols, rows int, onReplyErr func(error)) *vt.SafeEmulator {
 	em := vt.NewSafeEmulator(cols, rows)
 	// vt v0.1.0 accepts margins outside the screen; stale frames can set them after a resize.
 	em.RegisterCsiHandler('r', func(params ansi.Params) bool {
@@ -27,7 +32,9 @@ func newEmulator(cols, rows int) *vt.SafeEmulator {
 	// would otherwise reply ModeNotRecognized (0).
 	em.RegisterCsiHandler(ansi.Command('?', '$', 'p'), func(params ansi.Params) bool {
 		if n, _, ok := params.Param(0, 0); ok && ansi.DECMode(n) == ansi.ModeSynchronizedOutput {
-			_, _ = io.WriteString(em.InputPipe(), ansi.ReportMode(ansi.ModeSynchronizedOutput, ansi.ModeReset))
+			if _, err := io.WriteString(em.InputPipe(), ansi.ReportMode(ansi.ModeSynchronizedOutput, ansi.ModeReset)); err != nil && onReplyErr != nil {
+				onReplyErr(fmt.Errorf("reply to synchronized output query: %w", err))
+			}
 			return true
 		}
 		return false
