@@ -138,6 +138,7 @@ type session struct {
 	mu       sync.Mutex
 	exitCode int
 	leaked   bool
+	err      error
 	tail     []byte
 }
 
@@ -250,9 +251,11 @@ var (
 )
 
 // defaultMaxSyncFrameBytes caps a buffered synchronized update so a program that
-// opens CSI ? 2026 h and never closes it cannot hide output or grow memory
-// without bound.
-const defaultMaxSyncFrameBytes = 1 << 20
+// opens CSI ? 2026 h and never closes it cannot grow memory without bound.
+// parseSize allows at most 1000x1000 (1,000,000) cells; even worst-case per-cell
+// 24-bit fg+bg SGR styling (~50 bytes/cell) is ~50 MiB, so 64 MiB leaves headroom
+// above any valid frame.
+const defaultMaxSyncFrameBytes = 64 << 20
 
 // syncFramer holds bytes between CSI ? 2026 h and CSI ? 2026 l so each
 // synchronized frame is written to the emulator in one step under screenMu.
@@ -273,7 +276,7 @@ func (f *syncFramer) limit() int {
 	return defaultMaxSyncFrameBytes
 }
 
-func (f *syncFramer) feed(chunk []byte, apply func([]byte)) {
+func (f *syncFramer) feed(chunk []byte, apply func([]byte)) error {
 	data := chunk
 	if !f.inSync && len(f.carry) > 0 {
 		data = append(append([]byte(nil), f.carry...), chunk...)
@@ -299,7 +302,7 @@ func (f *syncFramer) feed(chunk []byte, apply func([]byte)) {
 			} else {
 				apply(data)
 			}
-			return
+			return nil
 		}
 
 		start := max(f.searchFrom-(len(syncEnd)-1), len(syncStart))
@@ -320,13 +323,14 @@ func (f *syncFramer) feed(chunk []byte, apply func([]byte)) {
 			continue
 		}
 		f.searchFrom = len(f.buf)
-		if len(f.buf) >= f.limit() {
-			apply(f.buf)
+		if len(f.buf) > f.limit() {
 			f.inSync = false
-			f.buf = f.buf[:0]
+			f.buf = nil
 			f.searchFrom = 0
+			return fmt.Errorf("synchronized output frame exceeded %d bytes without closing", f.limit())
 		}
 	}
+	return nil
 }
 
 func (f *syncFramer) flush(apply func([]byte)) {
@@ -371,13 +375,33 @@ func (s *session) apply(data []byte) {
 // subsequent frames are bracketed in CSI ? 2026 h … CSI ? 2026 l.
 func (s *session) pump() { s.pumpFrom(s.ptmx) }
 
+func (s *session) setPumpErr(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.err == nil {
+		s.err = err
+	}
+	s.mu.Unlock()
+}
+
+func (s *session) pumpErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
 func (s *session) pumpFrom(r io.Reader) {
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
 			s.scan(buf[:n])
-			s.framer.feed(buf[:n], s.apply)
+			if ferr := s.framer.feed(buf[:n], s.apply); ferr != nil {
+				s.setPumpErr(ferr)
+				return
+			}
 		}
 		if err != nil {
 			s.framer.flush(s.apply)
@@ -483,6 +507,9 @@ func (r *runner) snapshot(name string) error {
 	if name == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") {
 		return fmt.Errorf("invalid snapshot name %q", name)
 	}
+	if err := r.s.pumpErr(); err != nil {
+		return err
+	}
 	g := r.s.grab()
 	txt := strings.Join(plainText(g), "\n") + "\n"
 	if err := r.write(name+".txt", txt); err != nil {
@@ -497,6 +524,9 @@ func (r *runner) wait(ctx context.Context, timeout time.Duration, desc string, c
 	for {
 		if r.s.hasLeaked() {
 			return errors.New("a secret value appeared in the program's output")
+		}
+		if err := r.s.pumpErr(); err != nil {
+			return err
 		}
 		if cond(r.s.screenText()) {
 			return nil
@@ -660,6 +690,9 @@ func run(c config, stderr io.Writer) int {
 		err := r.do(ctx, st)
 		if err == nil && s.hasLeaked() {
 			err = errors.New("a secret value appeared in the program's output")
+		}
+		if err == nil {
+			err = s.pumpErr()
 		}
 		res := stepResult{Index: i, Step: st.describe(), OK: err == nil, Elapsed: time.Since(start).Round(time.Millisecond).String()}
 		if err != nil {

@@ -484,9 +484,19 @@ func TestPumpFlushesUnclosedSynchronizedFrameOnEOFAndCap(t *testing.T) {
 		}()
 		waitChan(t, gr.reached[0], "cap read 0", gr.closeAll)
 		close(gr.release[0])
-		waitChan(t, gr.reached[1], "cap flush before EOF", gr.closeAll)
-		if got := s.screenText(); !strings.Contains(got, "OVERFLOW") {
-			t.Fatalf("unclosed frame exceeding cap was not flushed before EOF:\n%s", got)
+		waitChan(t, pumpDone, "pump stop on cap", gr.closeAll)
+		if got := s.screenText(); strings.Contains(got, "OVERFLOW") {
+			t.Fatalf("partial frame was published after hitting cap:\n%s", got)
+		}
+		r := &runner{s: s, out: t.TempDir(), rd: &redactor{}}
+		err := r.wait(context.Background(), 2*time.Second, "OVERFLOW", func(txt string) bool {
+			return strings.Contains(txt, "OVERFLOW")
+		})
+		if err == nil || !strings.Contains(err.Error(), "64 bytes") {
+			t.Fatalf("wait err = %v, want cap error naming 64 bytes", err)
+		}
+		if err := r.snapshot("after-cap"); err == nil || !strings.Contains(err.Error(), "64 bytes") {
+			t.Fatalf("snapshot err = %v, want cap error naming 64 bytes", err)
 		}
 	})
 }
