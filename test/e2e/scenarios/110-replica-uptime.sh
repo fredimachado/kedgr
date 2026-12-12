@@ -47,8 +47,8 @@ web_baseline() {
   jq -e '
     [.[] | select(.app_key == "web") | .roles[].replicas[]] as $r |
     ($r | length == 1) and
-    ($r[0].container_id | strings | length > 0) and
-    ($r[0].started_at | strings | length > 0)
+    ($r[0].container_id | type == "string" and length > 0) and
+    ($r[0].started_at | type == "string" and length > 0)
   ' <<<"$raw" >/dev/null || return 1
   obs_web_base=$raw
 }
@@ -71,8 +71,8 @@ web_restarted() {
   raw=$(adm ps --all --json 2>/dev/null) || return 1
   ts=$(jq -er --arg old "$web_before_id" '
     [.[] | select(.app_key == "web") | .roles[].replicas[]] as $r |
-    select(($r | length == 1) and ($r[0].container_id | strings | length > 0) and ($r[0].container_id != $old)) |
-    $r[0].started_at | strings | select(length > 0)
+    select(($r | length == 1) and ($r[0].container_id | type == "string" and length > 0) and ($r[0].container_id != $old)) |
+    $r[0].started_at | select(type == "string" and length > 0)
   ' <<<"$raw") || return 1
   tns=$(ns "$ts" 2>/dev/null) || return 1
   [ "$tns" -gt "$web_before_ns" ] || return 1
@@ -102,7 +102,11 @@ web_two_healthy() {
   jq -e '
     [.[] | select(.app_key == "web") | .roles[].replicas[]] as $r |
     ($r | length == 2) and
-    ($r | all(.health == "healthy" and (.container_id | strings | length > 0) and (.started_at | strings | length > 0))) and
+    ($r | all(
+      .health == "healthy" and
+      (.container_id | type == "string" and length > 0) and
+      (.started_at | type == "string" and length > 0)
+    )) and
     ($r[0].container_id != $r[1].container_id)
   ' <<<"$raw" >/dev/null || return 1
   obs_web_two=$raw
@@ -137,11 +141,12 @@ side_baseline() {
     ($apps[0].roles[0].name == "looper") and
     ($apps[0].roles[0].replicas | length == 2) and
     ($apps[0].roles[0].replicas | all(
-      (.container_id | strings | length > 0) and
+      (.container_id | type == "string" and length > 0) and
       .health == "healthy" and
       .restart_count == 0 and
-      (.started_at | strings | length > 0)
-    ))
+      (.started_at | type == "string" and length > 0)
+    )) and
+    ($apps[0].roles[0].replicas[0].container_id != $apps[0].roles[0].replicas[1].container_id)
   ' <<<"$raw" >/dev/null || return 1
   obs_side_base=$raw
 }
@@ -179,7 +184,7 @@ side_restarted() {
   ts=$(jq -er --arg id "$A" '
     .[] | select(.app_key == "side") | .roles[0].replicas[] |
     select(.container_id == $id and .restart_count == 1) |
-    .started_at | strings | select(length > 0)
+    .started_at | select(type == "string" and length > 0)
   ' <<<"$raw") || return 1
   tns=$(ns "$ts" 2>/dev/null) || return 1
   [ "$tns" -gt "$A_ns" ] || return 1
