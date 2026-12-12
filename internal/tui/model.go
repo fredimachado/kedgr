@@ -313,7 +313,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ok("apps")
 		m.lastRefresh = m.now()
 		m.apps.setApps(msg.apps, m.allApps)
-		m.server.setNames(msg.apps)
+		m.server.setReplicas(msg.apps)
 		add(m.logs.setApps(msg.apps, m.allApps, m.now()))
 		if d := m.detail; d != nil {
 			for _, a := range msg.apps {
@@ -1188,7 +1188,7 @@ func (m *Model) viewServer(w, h int) string {
 	tableH := max(remH-topH, 3)
 	cols := containerColumns(iw)
 	cursor := max(s.table.Cursor(), 0)
-	rows := s.containerRows(st)
+	rows := s.containerRows(st, m.now(), len(cols))
 	s.table.SetRows(nil)
 	s.table.SetColumns(cols)
 	s.table.SetRows(rows)

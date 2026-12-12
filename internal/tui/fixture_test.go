@@ -43,8 +43,8 @@ func fixtureApps() []api.App {
 		{
 			Ref: api.AppRef{Kind: "image", Name: "api"},
 			Roles: []api.Role{{Name: "web", Desired: u64(2), Running: 2, Replicas: []api.Replica{
-				{ContainerID: "aaaaaaaaaaaa1111", Image: digestA, State: "running", Health: "healthy", RestartCount: intp(0), OOMKilled: boolp(false)},
-				{ContainerID: "bbbbbbbbbbbb2222", Image: digestA, State: "running", Health: "healthy", RestartCount: intp(2), OOMKilled: boolp(false)},
+				{TaskID: "task-api-1", ContainerID: "aaaaaaaaaaaa1111", Image: digestA, State: "running", Health: "healthy", RestartCount: intp(0), OOMKilled: boolp(false), StartedAt: tptr(testNow.Add(-3 * time.Hour))},
+				{TaskID: "task-api-2", ContainerID: "bbbbbbbbbbbb2222", Image: digestA, State: "running", Health: "healthy", RestartCount: intp(2), OOMKilled: boolp(false), StartedAt: tptr(testNow.Add(-12 * time.Minute))},
 			}}},
 			Jobs: []api.JobStatus{{Name: "cleanup", App: "api", Target: "web", Schedule: "0 3 * * *", Timeout: "5m", Next: tptr(testNow.Add(15 * time.Hour)),
 				Last: &api.JobRun{Status: "succeeded", Started: testNow.Add(-9 * time.Hour), ExitCode: intp(0)}}},
@@ -53,15 +53,15 @@ func fixtureApps() []api.App {
 		{
 			Ref: api.AppRef{Kind: "image", Name: "worker"},
 			Roles: []api.Role{{Name: "run", Desired: u64(1), Running: 1, Replicas: []api.Replica{
-				{ContainerID: "cccccccccccc3333", Image: "registry.example/worker:v3", State: "running", Health: "starting", RestartCount: intp(1), OOMKilled: boolp(true)},
+				{TaskID: "task-worker-1", ContainerID: "cccccccccccc3333", Image: "registry.example/worker:v3", State: "running", Health: "starting", RestartCount: intp(1), OOMKilled: boolp(true), StartedAt: tptr(testNow.Add(-45 * time.Second))},
 			}}},
 			Backups: []api.BackupStatus{{Name: "queue", Volume: "q", LastSuccess: tptr(testNow.Add(-26 * time.Hour)), LastStatus: "failed", Detail: "object storage refused the upload"}},
 		},
 		{
 			Ref: api.AppRef{Kind: "compose", Name: "blog"},
 			Roles: []api.Role{
-				{Name: "web", Running: 1, Replicas: []api.Replica{{ContainerID: "dddddddddddd4444", Image: "ghost:5", State: "running", Health: "unhealthy"}}},
-				{Name: "db", Running: 1, Replicas: []api.Replica{{ContainerID: "eeeeeeeeeeee5555", Image: "mysql:8", State: "running", Health: "none"}}},
+				{Name: "web", Running: 1, Replicas: []api.Replica{{ContainerID: "dddddddddddd4444", Image: "ghost:5", State: "running", Health: "unhealthy", StartedAt: tptr(testNow.Add(-2 * time.Hour))}}},
+				{Name: "db", Running: 1, Replicas: []api.Replica{{ContainerID: "eeeeeeeeeeee5555", Image: "mysql:8", State: "running", Health: "none", StartedAt: tptr(testNow.Add(-6 * 24 * time.Hour))}}},
 			},
 		},
 	}

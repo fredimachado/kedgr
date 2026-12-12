@@ -15,10 +15,10 @@
 │ Uptime  3d                                                     ││                                                    │
 ╰────────────────────────────────────────────────────────────────╯╰────────────────────────────────────────────────────╯
 ╭─ Containers ──────────────────────────────────────────────────────────────────────────── 3 containers, busiest first ╮
-│    Container                                                   CPU     Memory         Net rx/tx      Block r/w       │
-│    worker/run                                                  71.2%   300M/∞         ↓100B ↑200B    r0B w0B         │
-│    api/web                                                     12.5%   120M/512M      ↓1.0M ↑2.0M    r4.0K w8.0K     │
-│    ffffffffffff                                                0.3%    20.0M/64.0M    ↓0B ↑0B        r0B w0B         │
+│    Container                    Uptime  Health       Restarts  CPU     Memory         Net rx/tx      Block r/w       │
+│    worker/run                   45s     ◐ starting   -         71.2%   300M/∞         ↓100B ↑200B    r0B w0B         │
+│    api/web                      3h      ● healthy    -         12.5%   120M/512M      ↓1.0M ↑2.0M    r4.0K w8.0K     │
+│    ffffffffffff                 -       -            -         0.3%    20.0M/64.0M    ↓0B ↑0B        r0B w0B         │
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
