@@ -78,3 +78,19 @@ func TestDetailShowsEachReplicasUptime(t *testing.T) {
 	keys(m80, "enter")
 	borderIntact(t, "detail 80x24", plain(m80), 80, 24)
 }
+
+func TestDetail80x24ShowsCompleteShortIDsAndUptime(t *testing.T) {
+	m := loadedModel(t, 80, 24)
+	keys(m, "enter")
+	if m.detail == nil || m.detail.app.Ref.Name != "api" {
+		t.Fatal("api detail not opened")
+	}
+	send(m, historyMsg{app: "api", rows: fixtureHistory()})
+	screen := plain(m)
+	borderIntact(t, "detail 80x24", screen, 80, 24)
+	for _, want := range []string{"aaaaaaaaaaaa", "bbbbbbbbbbbb", "up 3h", "up 12m"} {
+		if !strings.Contains(screen, want) {
+			t.Errorf("detail at 80x24 lacks %q:\n%s", want, screen)
+		}
+	}
+}
