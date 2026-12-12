@@ -506,6 +506,10 @@ func containerSteps() []contractStep {
 				t.Fatal(err)
 			}
 			c.run = id
+			created := &api.Replica{ContainerID: id}
+			if err := c.h.FillReplicaDetails(c.ctx, []*api.Replica{created}); err != nil || created.StartedAt != nil {
+				t.Errorf("FillReplicaDetails before start = %+v, %v, want nil StartedAt", created, err)
+			}
 			if err := c.h.StartContainer(c.ctx, id); err != nil {
 				t.Fatal(err)
 			}
@@ -550,7 +554,7 @@ func containerSteps() []contractStep {
 				t.Errorf("ReplicaInventory = %+v, %v, want %s's one replica", inv, err, c.project)
 			}
 			replica := &api.Replica{ContainerID: c.run}
-			if err := c.h.FillReplicaDetails(c.ctx, []*api.Replica{replica}); err != nil || replica.Health != "none" || replica.RestartCount == nil || *replica.RestartCount != 0 {
+			if err := c.h.FillReplicaDetails(c.ctx, []*api.Replica{replica}); err != nil || replica.Health != "none" || replica.RestartCount == nil || *replica.RestartCount != 0 || replica.StartedAt == nil || replica.StartedAt.IsZero() {
 				t.Errorf("FillReplicaDetails = %+v, %v", replica, err)
 			}
 			d, err := c.h.InspectContainerDetail(c.ctx, c.run)

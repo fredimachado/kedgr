@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"kedgr/internal/metrics"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -140,5 +142,63 @@ func TestCPUTempText(t *testing.T) {
 		if got := cpuTempText(st, tc.celsius); got != tc.want {
 			t.Errorf("cpuTempText(%g) = %q, want %q", tc.celsius, got, tc.want)
 		}
+	}
+}
+
+func TestServerContainersPaneDrawsAllFittingRowsAt200x50(t *testing.T) {
+	const total = 25
+	containers := make([]metrics.Container, total)
+	for i := range total {
+		containers[i] = metrics.Container{
+			ID:              fmt.Sprintf("c%02d0000000000000", i),
+			CPUPercent:      f64(float64(total - i)),
+			MemoryUsage:     6 << 20,
+			MemoryLimit:     16 << 30,
+			NetworkRXBytes:  4096,
+			NetworkTXBytes:  252,
+			BlockWriteBytes: 8192,
+		}
+	}
+	sample := metrics.Sample{
+		Time: testNow,
+		Host: metrics.Host{
+			CPUPercent: f64(38.2), MemoryTotal: u64(16 << 30), MemoryAvailable: u64(13 << 30),
+			SwapTotal: u64(4 << 30), SwapFree: u64(3800 << 20),
+			Load: []float64{4.93, 5.33, 6.05}, CPUCount: u64(6), UptimeSeconds: u64(132147),
+			Mounts: []metrics.Mount{
+				{Path: "/", Total: 250 << 30, Available: 190 << 30},
+				{Path: "/init", Total: 8 << 30, Available: 8 << 30},
+			},
+		},
+		Containers:      containers,
+		ContainersFresh: true,
+	}
+
+	m := newTestModel(t, 200, 50)
+	t.Cleanup(m.shutdown)
+	keys(m, "3")
+	_ = plain(m)
+	gen := m.server.gen
+	send(m, serversMsg{}, dfMsg{dfInfo: fixtureDF(), gen: gen},
+		batchMsg{kind: "stats", gen: gen, closed: true, msgs: []tea.Msg{
+			streamStateMsg{gen: gen, kind: "stats", state: streamLive},
+			statsMsg{gen: gen, sample: sample},
+		}},
+	)
+	screen := plain(m)
+	fit := m.server.table.Height()
+	want := min(total, fit)
+	drawn := 0
+	for i := range total {
+		if strings.Contains(screen, fmt.Sprintf("c%02d000000000", i)) {
+			drawn++
+		}
+	}
+	lastVisible := strings.Contains(screen, "c24000000000")
+	if drawn != want {
+		t.Errorf("drawn %d rows, want %d (fit=%d, total=%d)\n%s", drawn, want, fit, total, screen)
+	}
+	if total <= fit && !lastVisible {
+		t.Errorf("last container c24000000000 not visible though %d <= fit %d\n%s", total, fit, screen)
 	}
 }

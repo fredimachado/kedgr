@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"kedgr/internal/api"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStatsDecodesDockerCounters(t *testing.T) {
@@ -277,5 +279,97 @@ func TestLoggingDriverFailsWhenTheDaemonDoesNotSayOrFails(t *testing.T) {
 	})
 	if _, err := failing.LoggingDriver(context.Background()); err == nil {
 		t.Fatal("a failed /info was accepted")
+	}
+}
+
+func TestStartedAtAcceptsOnlyRFC3339(t *testing.T) {
+	accepted := []struct {
+		text string
+		want time.Time
+	}{
+		{"2026-12-01T10:00:00Z", time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)},
+		{"2026-12-01T10:00:00.123456789Z", time.Date(2026, 12, 1, 10, 0, 0, 123456789, time.UTC)},
+		{"2026-12-01T12:00:00.5+02:00", time.Date(2026, 12, 1, 10, 0, 0, 500000000, time.UTC)},
+	}
+	for _, tc := range accepted {
+		var d inspect
+		d.State.Running = true
+		d.State.StartedAt = tc.text
+		got := startedAt(&d)
+		if got == nil {
+			t.Errorf("startedAt(%q) = nil, want %v", tc.text, tc.want)
+			continue
+		}
+		if !got.Equal(tc.want) || got.Location() != time.UTC {
+			t.Errorf("startedAt(%q) = %v (%v), want %v (UTC)", tc.text, *got, got.Location(), tc.want)
+		}
+	}
+
+	rejected := []string{
+		"2026-12-01T10:00:00,123Z",
+		"2026-12-01T1:00:00Z",
+		"2026-12-01T10:00:00+24:00",
+		"2026-13-01T10:00:00Z",
+		"0001-01-01T00:00:00Z",
+		"yesterday",
+		"",
+	}
+	for _, text := range rejected {
+		var d inspect
+		d.State.Running = true
+		d.State.StartedAt = text
+		if got := startedAt(&d); got != nil {
+			t.Errorf("startedAt(%q) = %v, want nil", text, *got)
+		}
+	}
+}
+
+func TestAppsReportsWhenEachRunningContainerStarted(t *testing.T) {
+	bodies := map[string]string{
+		"/v1.44/containers/c0/json": `{"State":{"Running":true,"StartedAt":"2026-12-01T10:00:00.123456789Z"}}`,
+		"/v1.44/containers/c1/json": `{"State":{"Running":true}}`,
+		"/v1.44/containers/c2/json": `{"State":{"Running":false,"StartedAt":"2026-12-01T10:00:00Z"}}`,
+		"/v1.44/containers/c3/json": `{"State":{"Running":true,"Restarting":true,"StartedAt":"2026-12-01T10:00:00Z"}}`,
+		"/v1.44/containers/c4/json": `{"RestartCount":4,"State":{"Running":true,"StartedAt":"2026-12-01T10:00:00,123Z","Health":{"Status":"healthy"}}}`,
+		"/v1.44/containers/c5/json": `{"State":{"Running":true,"StartedAt":"2026-12-01T12:00:00.5+02:00"}}`,
+	}
+	e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/v1.44/containers/json":
+			return response(200, composeList(7)), nil
+		case "/v1.44/services":
+			return response(200, `[]`), nil
+		}
+		if body, ok := bodies[r.URL.Path]; ok {
+			return response(200, body), nil
+		}
+		return response(404, `{}`), nil
+	})
+	apps, err := e.Apps(context.Background())
+	if err != nil || len(apps) != 1 || len(apps[0].Roles) != 1 {
+		t.Fatalf("apps %#v err %v", apps, err)
+	}
+	byID := map[string]api.Replica{}
+	for _, rep := range apps[0].Roles[0].Replicas {
+		byID[rep.ContainerID] = rep
+	}
+	wantA := time.Date(2026, 12, 1, 10, 0, 0, 123456789, time.UTC)
+	if r := byID["c0"]; r.StartedAt == nil || !r.StartedAt.Equal(wantA) || r.StartedAt.Location() != time.UTC {
+		t.Errorf("c0 StartedAt = %v, want %v (UTC)", r.StartedAt, wantA)
+	}
+	for _, id := range []string{"c1", "c2", "c3", "c6"} {
+		if r := byID[id]; r.StartedAt != nil {
+			t.Errorf("%s StartedAt = %v, want nil", id, *r.StartedAt)
+		}
+	}
+	if r := byID["c4"]; r.StartedAt != nil || r.RestartCount == nil || *r.RestartCount != 4 || r.Health != "healthy" {
+		t.Errorf("c4 = %+v, want nil StartedAt with RestartCount 4 and Health healthy", r)
+	}
+	b, err := json.Marshal(byID["c5"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `"started_at":"2026-12-01T10:00:00.5Z"`; !strings.Contains(string(b), want) {
+		t.Errorf("c5 JSON = %s, want %s", b, want)
 	}
 }

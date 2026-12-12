@@ -67,12 +67,12 @@ type serverModel struct {
 	selected    string
 	serverTable table.Model
 
-	samples []metrics.Sample
-	df      *dfInfo
-	meters  map[string]*meter
-	colors  []color.Color
-	table   table.Model
-	names   map[string]string
+	samples  []metrics.Sample
+	df       *dfInfo
+	meters   map[string]*meter
+	colors   []color.Color
+	table    table.Model
+	replicas api.ReplicaIndex
 
 	gen    int
 	cancel context.CancelFunc
@@ -90,7 +90,6 @@ func newServerModel(st styles) serverModel {
 		meters:      map[string]*meter{},
 		colors:      ramp(st),
 		table:       tb,
-		names:       map[string]string{},
 	}
 }
 
@@ -405,44 +404,49 @@ func compactBytes(n uint64) string {
 	return fmt.Sprintf("%.1f%c", v, "KMGTP"[exp])
 }
 
-// label names a container by the app and role it belongs to.
-func (s *serverModel) label(id string) (string, bool) {
-	for known, name := range s.names {
-		if strings.HasPrefix(id, known) || strings.HasPrefix(known, id) {
-			return name, true
-		}
+// container names a container by the app and role it belongs to (or its short ID when unmatched) and returns its
+// uptime, health and restarts cells at now.
+func (s *serverModel) container(id string, now time.Time) (name string, cells api.ContainerCells, known bool) {
+	if c, ok := s.replicas.Container(id); ok {
+		return c.App + "/" + c.Role, c.Cells(now), true
 	}
-	return id[:min(len(id), 12)], false
+	return id[:min(len(id), 12)], api.NoContainerCells(), false
 }
 
-// setNames maps the containers of the apps to names.
-func (s *serverModel) setNames(apps []api.App) {
-	names := map[string]string{}
-	for _, a := range apps {
-		for _, r := range a.Roles {
-			for _, rep := range r.Replicas {
-				if rep.ContainerID != "" {
-					names[rep.ContainerID] = a.Ref.Name + "/" + r.Name
-				}
-			}
-		}
-	}
-	s.names = names
+// setReplicas indexes the apps' replicas by container ID.
+func (s *serverModel) setReplicas(apps []api.App) {
+	s.replicas = api.IndexReplicas(apps)
 }
 
-// containerColumns lays the containers table out for w cells.
+// containerColumns lays the containers table out for w cells, dropping metrics columns from the right when narrow.
 func containerColumns(w int) []table.Column {
-	cols := []table.Column{{Title: "", Width: 1}, {Title: "Container", Width: 0}, {Title: "CPU", Width: 6}, {Title: "Memory", Width: 13}, {Title: "Net rx/tx", Width: 13}, {Title: "Block r/w", Width: 13}}
-	used := 0
-	for _, c := range cols {
-		used += c.Width + 2
+	const kept = 5 // marker, Container, Uptime, Health, Restarts never drop
+	cols := []table.Column{
+		{Title: "", Width: 1},
+		{Title: "Container", Width: 0},
+		{Title: "Uptime", Width: 6},
+		{Title: "Health", Width: 11},
+		{Title: "Restarts", Width: 8},
+		{Title: "CPU", Width: 6},
+		{Title: "Memory", Width: 13},
+		{Title: "Net rx/tx", Width: 13},
+		{Title: "Block r/w", Width: 13},
 	}
-	cols[1].Width = max(w-used-2, 10)
+	used := func() (n int) {
+		for _, c := range cols {
+			n += c.Width + 2
+		}
+		return
+	}
+	for len(cols) > kept && w-used()-2 < 10 {
+		cols = cols[:len(cols)-1]
+	}
+	cols[1].Width = max(w-used()-2, 10)
 	return cols
 }
 
-// containerRows are the containers, busiest first.
-func (s *serverModel) containerRows(st styles) []table.Row {
+// containerRows are the containers, busiest first. Each row is the first columns cells of the canonical order.
+func (s *serverModel) containerRows(st styles, now time.Time, columns int) []table.Row {
 	sm, ok := s.latest()
 	if !ok {
 		return nil
@@ -468,10 +472,35 @@ func (s *serverModel) containerRows(st styles) []table.Row {
 		if n == s.table.Cursor() && !s.hasMultipleServers() {
 			marker = st.accent.Render(glyphCursor)
 		}
-		name, known := s.label(c.ID)
+		name, cells, known := s.container(c.ID, now)
 		nameStyle := st.text
 		if !known {
 			nameStyle = st.faint
+		}
+		uptimeText := sanitize(cells.Uptime)
+		uptime := st.text.Render(uptimeText)
+		if cells.Uptime == "-" {
+			uptime = st.faint.Render(uptimeText)
+		}
+		var healthCell string
+		switch cells.Health {
+		case api.HealthHealthy, api.HealthStarting, api.HealthUnhealthy:
+			h := healthOf(cells.Health)
+			healthCell = st.healthStyle(h).Render(sanitize(h.glyph() + " " + h.label()))
+		case "no check":
+			healthCell = st.faint.Render(sanitize(glyphNone + " no check"))
+		default:
+			healthCell = st.faint.Render(sanitize(cells.Health))
+		}
+		restartsText := sanitize(cells.Restarts)
+		var restarts string
+		switch {
+		case cells.Restarted:
+			restarts = st.warn.Render(restartsText)
+		case cells.Restarts == "-":
+			restarts = st.faint.Render(restartsText)
+		default:
+			restarts = st.muted.Render(restartsText)
 		}
 		cpu := st.faint.Render("-")
 		if c.CPUPercent != nil {
@@ -492,11 +521,12 @@ func (s *serverModel) containerRows(st styles) []table.Row {
 		if c.Error != "" {
 			mem = st.err.Render("error")
 		}
-		rows = append(rows, table.Row{
-			marker, nameStyle.Render(sanitize(name)), cpu, mem,
+		full := table.Row{
+			marker, nameStyle.Render(sanitize(name)), uptime, healthCell, restarts, cpu, mem,
 			st.muted.Render("↓" + compactBytes(c.NetworkRXBytes) + " ↑" + compactBytes(c.NetworkTXBytes)),
 			st.muted.Render("r" + compactBytes(c.BlockReadBytes) + " w" + compactBytes(c.BlockWriteBytes)),
-		})
+		}
+		rows = append(rows, full[:min(columns, len(full))])
 	}
 	return rows
 }

@@ -1,6 +1,9 @@
 package api
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // MaxDeployDiffResponse limits the complete opt-in deploy field preview.
 const MaxDeployDiffResponse = 64 << 20
@@ -91,6 +94,9 @@ type Replica struct {
 	// Server names the server that runs the replica. It is empty while Swarm has not placed the task on a node, or when the
 	// task's node has left the cluster.
 	Server string `json:"server,omitempty"`
+	// StartedAt is when the replica's container began its current run, as Docker reports it. Nil when no container was
+	// inspected, when the container is not running, and from an agent that does not report it.
+	StartedAt *time.Time `json:"started_at,omitempty"`
 }
 
 // FinishedOneShot reports whether r is a Compose container that exited with code 0: a one-shot that finished. Neither a

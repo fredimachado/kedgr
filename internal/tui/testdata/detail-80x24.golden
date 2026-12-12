@@ -5,8 +5,10 @@
 │                                                                              │
 │ Roles  1 role                                                                │
 │   web  2/2 running                                                           │
-│   ├── ● running · healthy · restarts 0 · sha256:abcdef01 · aaaaaaaaaaaa      │
-│   ╰── ● running · healthy · restarts 2 · sha256:abcdef01 · bbbbbbbbbbbb      │
+│   ├── ● running · healthy · up 3h · restarts 0 · sha256:abcdef01             │
+│   │     aaaaaaaaaaaa                                                         │
+│   ╰── ● running · healthy · up 12m · restarts 2 · sha256:abcdef01            │
+│         bbbbbbbbbbbb                                                         │
 │     Docker name: demo-prod-api-web                                           │
 │                                                                              │
 │ Recent deploys  last 3                                                       │
@@ -17,8 +19,6 @@
 │   ✔ 2h ago    sha256:01234567          commit c2                             │
 │                                                                              │
 │ Jobs  1 job                                                                  │
-│   cleanup  0 3 * * *  next in 15h                                            │
-│       ✔ succeeded 9h ago · exit 0                                            │
 ╰──────────────────────────────────────────────────────────────────────────────╯
  ● connected │ 🔒 locked by ci: migrating │ backup failed │ 1 pending           
 ↑/k up • R restart • b roll back • l logs • esc back • ? help • q quit          
