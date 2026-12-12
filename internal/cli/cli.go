@@ -564,9 +564,13 @@ func runReadRequest(ctx context.Context, client *http.Client, u *url.URL, token,
 		return 1
 	}
 	defer resp.Body.Close()
+	var status *containerStatus
+	if cmd == "stats" && !jsonOutput {
+		status = newContainerStatus(u, token, errout)
+	}
 	if stream && resp.StatusCode == 200 {
 		progress.Close()
-		return readStream(ctx, resp.Body, out, errout, jsonOutput)
+		return readStreamWith(ctx, resp.Body, out, errout, jsonOutput, status)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	progress.Close()
@@ -652,6 +656,11 @@ func runReadRequest(ctx context.Context, client *http.Client, u *url.URL, token,
 			shape = shapeStats
 			if u.Query().Get("since") != "" {
 				shape = shapeStatsSamples
+			} else {
+				status.decorate(ctx, v)
+				if isInterrupt(ctx) {
+					return 130
+				}
 			}
 		}
 		printStyledText(out, v, "", styleFor(out, true), shape)
@@ -946,6 +955,10 @@ func printLogLines(out, errout io.Writer, body []byte) int {
 }
 
 func readStream(ctx context.Context, r io.Reader, out, errout io.Writer, jsonOutput bool) int {
+	return readStreamWith(ctx, r, out, errout, jsonOutput, nil)
+}
+
+func readStreamWith(ctx context.Context, r io.Reader, out, errout io.Writer, jsonOutput bool, status *containerStatus) int {
 	failed := false
 	printedStats := false
 	s := styleFor(out, !jsonOutput)
@@ -990,6 +1003,12 @@ func readStream(ctx context.Context, r io.Reader, out, errout io.Writer, jsonOut
 			}
 			fmt.Fprintln(out, compact.String())
 		} else {
+			if event == "stats" {
+				status.decorate(ctx, v)
+				if isInterrupt(ctx) {
+					return ctx.Err()
+				}
+			}
 			if printedStats {
 				fmt.Fprintln(out)
 			}
