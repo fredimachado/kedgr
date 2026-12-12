@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -447,8 +448,10 @@ type inspect struct {
 	ID           string `json:"Id"`
 	RestartCount int
 	State        struct {
-		OOMKilled bool
-		Health    *struct{ Status string }
+		OOMKilled           bool
+		Running, Restarting bool
+		StartedAt           string
+		Health              *struct{ Status string }
 	}
 }
 
@@ -871,10 +874,29 @@ func (e *client) details(ctx context.Context, r *api.Replica) error {
 	return nil
 }
 
+// rfc3339Wire is the date-time syntax startedAt accepts. time.Parse alone also takes a comma before the fraction, a
+// one-digit hour and an offset hour above 23.
+var rfc3339Wire = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
+
+// startedAt is when the inspected container's current run began, or nil. Docker keeps the last start on a container
+// that stopped or waits to restart, and reports the zero time for one that never started.
+func startedAt(d *inspect) *time.Time {
+	if !d.State.Running || d.State.Restarting || !rfc3339Wire.MatchString(d.State.StartedAt) {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, d.State.StartedAt)
+	if err != nil || t.IsZero() {
+		return nil
+	}
+	t = t.UTC()
+	return &t
+}
+
 func applyInspect(r *api.Replica, d *inspect) {
 	restarts := d.RestartCount
 	r.RestartCount = &restarts
 	r.OOMKilled = &d.State.OOMKilled
+	r.StartedAt = startedAt(d)
 	if d.State.Health == nil {
 		r.Health = "none"
 	} else {

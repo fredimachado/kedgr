@@ -177,6 +177,49 @@ func TestAppsSurvivesAnUnreachableServer(t *testing.T) {
 	})
 }
 
+func TestAppsReportsStartsOnARegisteredServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := appsCluster()
+		e := d.engine()
+		l := newPipeListener()
+		base := api2Node("", `{"Id":"c2","RestartCount":4,"State":{"Running":true,"StartedAt":"2026-12-01T10:00:00Z","Health":{"Status":"healthy"}}}`)
+		serveOn(t, l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1.44/containers/k2/json" {
+				io.WriteString(w, `{"Id":"k2","State":{"Running":true,"StartedAt":"2026-12-01T11:30:00Z"}}`) //nolint:errcheck // The agent's decode determines the result.
+				return
+			}
+			base.ServeHTTP(w, r)
+		}))
+		remote := newRemoteHost(Remote{NodeID: "n2", Token: []byte("token")}, l.connect)
+		t.Cleanup(remote.http.CloseIdleConnections)
+		e.Hosts().remotes = map[string]*daemon{"n2": remote}
+		apps, err := e.Apps(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		byKey := map[string]api.Replica{}
+		for _, a := range apps {
+			for _, role := range a.Roles {
+				for _, r := range role.Replicas {
+					id := r.TaskID
+					if id == "" {
+						id = r.ContainerID
+					}
+					byKey[a.Ref.Name+"/"+id] = r
+				}
+			}
+		}
+		wantT2 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		if r := byKey["web/T2"]; r.StartedAt == nil || !r.StartedAt.Equal(wantT2) || r.StartedAt.Location() != time.UTC {
+			t.Errorf("web/T2 StartedAt = %v, want %v (UTC)", r.StartedAt, wantT2)
+		}
+		wantK2 := time.Date(2026, 12, 1, 11, 30, 0, 0, time.UTC)
+		if r := byKey["shop/k2"]; r.StartedAt == nil || !r.StartedAt.Equal(wantK2) || r.StartedAt.Location() != time.UTC {
+			t.Errorf("shop/k2 StartedAt = %v, want %v (UTC)", r.StartedAt, wantK2)
+		}
+	})
+}
+
 // Remote Compose ownership inspects are cached by container ID (evicting IDs absent from the latest list, never caching
 // failures), reused for ps details on the first read so no container is inspected twice, and bounded by Apps' remote
 // deadline when a node stalls.

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestNodesDecodeTheManagersList(t *testing.T) {
@@ -280,5 +281,31 @@ func TestServerOfNeverRoutesANodeWhoseNamesAreAllTaken(t *testing.T) {
 	}
 	if got, err := hs.ServerOf(context.Background(), "x00000000000000000000000x"); err != nil || got != w[:12] {
 		t.Fatalf("ServerOf(x) = %q, %v; want its label %s", got, err, w[:12])
+	}
+}
+
+func TestAppsReportsASwarmReplicasStart(t *testing.T) {
+	d := &recordedDocker{bodies: map[string]string{
+		"/v1.44/containers/json": `[{"Id":"c1","Labels":{"com.docker.swarm.task.id":"T1"}}]`,
+		"/v1.44/services":        `[{"ID":"web-id","Spec":{"Name":"web","Mode":{"Replicated":{"Replicas":2}}}}]`,
+		"/v1.44/tasks": `[{"ID":"T1","ServiceID":"web-id","NodeID":"n1","DesiredState":"running","Status":{"State":"running","ContainerStatus":{"ContainerID":"c1"}}},` +
+			`{"ID":"T2","ServiceID":"web-id","NodeID":"n1","DesiredState":"running","Status":{"State":"pending"}}]`,
+		"/v1.44/info":               `{"Swarm":{"NodeID":"n1"}}`,
+		"/v1.44/containers/c1/json": `{"RestartCount":0,"State":{"Running":true,"StartedAt":"2026-12-01T10:00:00Z","Health":{"Status":"healthy"}}}`,
+	}}
+	apps, err := d.engine().Apps(context.Background())
+	if err != nil || len(apps) != 1 || len(apps[0].Roles) != 1 || len(apps[0].Roles[0].Replicas) != 2 {
+		t.Fatalf("apps %+v, %v", apps, err)
+	}
+	byTask := map[string]api.Replica{}
+	for _, r := range apps[0].Roles[0].Replicas {
+		byTask[r.TaskID] = r
+	}
+	want := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if r := byTask["T1"]; r.StartedAt == nil || !r.StartedAt.Equal(want) || r.StartedAt.Location() != time.UTC {
+		t.Errorf("running task T1 StartedAt = %v, want %v (UTC)", r.StartedAt, want)
+	}
+	if r := byTask["T2"]; r.StartedAt != nil {
+		t.Errorf("pending task T2 StartedAt = %v, want nil", *r.StartedAt)
 	}
 }
