@@ -154,7 +154,7 @@ func (l *logsModel) setApps(apps []api.App, all bool, now time.Time) tea.Cmd {
 		}
 		items = append(items, appItem{
 			name: sanitize(name), docker: sanitize(docker), path: appRef(a),
-			desc: fmt.Sprintf("%s %s %d/%d %s %s", kind, glyphDot, sum.running, sum.desired, glyphDot, sum.health.glyph()+" "+sum.health.label()),
+			desc: fmt.Sprintf("%s %s %d/%d %s %s", kind, glyphDot, sum.running, sum.desired, glyphDot, sum.healthText()),
 		})
 	}
 	cmd := l.picker.SetItems(items)

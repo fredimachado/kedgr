@@ -4,10 +4,10 @@
 │                                                                                                                      │
 │ 3 apps                                                                                                               │
 ││ api                                                                                                                 │
-││ image · 2/2 · ● healthy                                                                                             │
+││ image · 2/2 · ● 2/2 healthy                                                                                         │
 │                                                                                                                      │
 │  blog                                                                                                                │
-│  compose · 2/2 · ✖ unhealthy                                                                                         │
+│  compose · 2/2 · ✖ 1/2 unhealthy                                                                                     │
 │                                                                                                                      │
 │  worker                                                                                                              │
 │  image · 1/1 · ◐ starting                                                                                            │

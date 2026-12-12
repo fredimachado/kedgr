@@ -82,12 +82,23 @@ type appSummary struct {
 	running, desired int
 	desiredKnown     bool
 	health           health
-	version          string
-	roles            string
+	// replicas is how many replicas the app lists; worst is how many of them are in the health the summary shows.
+	replicas, worst int
+	version         string
+	roles           string
 	// backupAge is the age of the oldest of the app's newest successful backups; zero when there is none.
 	backupAge    time.Duration
 	hasBackup    bool
 	backupFailed bool
+}
+
+// healthText is the app's health for a table cell: the glyph and the label, with the count when the app has more than
+// one replica and at least one of them is in that state: "✖ 1/3 unhealthy".
+func (s appSummary) healthText() string {
+	if s.replicas > 1 && s.worst > 0 && s.health != healthNone {
+		return fmt.Sprintf("%s %d/%d %s", s.health.glyph(), s.worst, s.replicas, s.health.label())
+	}
+	return s.health.glyph() + " " + s.health.label()
 }
 
 func summarize(app api.App, now time.Time) appSummary {
@@ -111,11 +122,19 @@ func summarize(app api.App, now time.Time) appSummary {
 			s.desired += role.Running
 		}
 		for _, r := range role.Replicas {
+			s.replicas++
 			s.health = max(s.health, replicaHealth(r))
 			v := shortImage(r.Image)
 			if !versions[v] {
 				versions[v] = true
 				order = append(order, v)
+			}
+		}
+	}
+	for _, role := range app.Roles {
+		for _, r := range role.Replicas {
+			if replicaHealth(r) == s.health {
+				s.worst++
 			}
 		}
 	}
@@ -242,7 +261,9 @@ func (a *appsModel) refilter(all bool) {
 
 // appColumns lays the columns out for a table w cells wide. A column is drawn with a space on each side of its text, and its
 // width counts both: the cells are padded here, not by the table, so that a highlighted row has no gaps.
-func appColumns(w, appNameWidth, roleNameWidth int) []table.Column {
+// healthWidth is the width in cells of the widest health text among the shown rows.
+func appColumns(w, appNameWidth, roleNameWidth, healthWidth int) []table.Column {
+	const healthBase, healthMax = 13, 19
 	wide := w >= 100
 	cols := []table.Column{{Title: "", Width: 3}, {Title: "App"}}
 	if wide {
@@ -250,20 +271,24 @@ func appColumns(w, appNameWidth, roleNameWidth int) []table.Column {
 	}
 	cols = append(cols,
 		table.Column{Title: "Replicas", Width: 10},
-		table.Column{Title: "Health", Width: 13},
+		table.Column{Title: "Health", Width: healthBase},
 		table.Column{Title: "Version", Width: 17},
 		table.Column{Title: "Backup", Width: 12},
 	)
-	// Preserve visible app and role names before using the remaining width for Docker names.
+	// Preserve visible app and role names before growing Health past its base width or giving the rest to Docker names.
 	fixed := 0
 	for _, c := range cols {
 		fixed += c.Width
 	}
 	free := max(w-fixed, 0)
-	appWidth, rolesWidth := 0, 0
+	want := min(max(healthWidth+2, healthBase), healthMax) - healthBase
+	appWidth, rolesWidth, extra := 0, 0, 0
 	if wide {
 		appWidth = min(max(appNameWidth+2, 5), free-8-13)
 		rolesWidth = min(max(roleNameWidth+2, 8), free-appWidth-13)
+		extra = max(min(want, free-appWidth-rolesWidth-13), 0)
+	} else {
+		extra = min(want, max(free-12, 0))
 	}
 	for i := range cols {
 		switch cols[i].Title {
@@ -271,12 +296,14 @@ func appColumns(w, appNameWidth, roleNameWidth int) []table.Column {
 			if wide {
 				cols[i].Width = appWidth
 			} else {
-				cols[i].Width = max(free, 12)
+				cols[i].Width = max(free-extra, 12)
 			}
 		case "Roles":
 			cols[i].Width = rolesWidth
 		case "Docker name":
-			cols[i].Width = free - appWidth - rolesWidth
+			cols[i].Width = free - appWidth - rolesWidth - extra
+		case "Health":
+			cols[i].Width = healthBase + extra
 		}
 		if cols[i].Title != "" {
 			cols[i].Title = " " + cols[i].Title
@@ -328,7 +355,7 @@ func (a *appsModel) rows(st styles, now time.Time, cols []table.Column) []table.
 		}
 		row = append(row,
 			cell(rs, replicas),
-			cell(st.healthStyle(sum.health), sum.health.glyph()+" "+sum.health.label()),
+			cell(st.healthStyle(sum.health), sum.healthText()),
 			cell(st.muted, sanitize(sum.version)),
 			cell(backupStyle, backupText),
 		)
@@ -346,13 +373,14 @@ func (a *appsModel) resize(w, h int) {
 
 // refresh redraws the table's rows for the current data, size and cursor.
 func (a *appsModel) refresh(st styles, now time.Time, w int) {
-	nameWidth, roleWidth := 0, 0
+	nameWidth, roleWidth, healthWidth := 0, 0, 0
 	for _, idx := range a.shown {
 		app := a.apps[idx]
 		nameWidth = max(nameWidth, lipgloss.Width(sanitize(app.DisplayName())))
 		roleWidth = max(roleWidth, lipgloss.Width(sanitize(roleLabel(app))))
+		healthWidth = max(healthWidth, lipgloss.Width(summarize(app, now).healthText()))
 	}
-	cols := appColumns(w, nameWidth, roleWidth)
+	cols := appColumns(w, nameWidth, roleWidth, healthWidth)
 	cursor := max(a.table.Cursor(), 0)
 	rows := a.rows(st, now, cols)
 	a.table.SetRows(nil)
