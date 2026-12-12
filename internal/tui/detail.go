@@ -85,7 +85,7 @@ func (d *detailModel) content(st styles, now time.Time, w int) string {
 		label := st.bold.Render(sanitize(role.Name)) + "  " + rs.Render(fmt.Sprintf("%d/%d running", role.Running, desired))
 		t := tree.Root(label).Enumerator(tree.RoundedEnumerator).EnumeratorStyle(st.faint).RootStyle(lipgloss.NewStyle())
 		for _, r := range role.Replicas {
-			t.Child(" " + replicaLine(st, r))
+			t.Child(" " + replicaLine(st, r, now))
 		}
 		for _, l := range strings.Split(t.String(), "\n") {
 			line("  " + l)
@@ -144,8 +144,8 @@ func (d *detailModel) content(st styles, now time.Time, w int) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// replicaLine is one replica of a role: its state, health, restarts and image.
-func replicaLine(st styles, r api.Replica) string {
+// replicaLine is one replica of a role: its state, health, uptime, restarts and image.
+func replicaLine(st styles, r api.Replica, now time.Time) string {
 	h := replicaHealth(r)
 	parts := []string{st.healthStyle(h).Render(h.glyph() + " " + sanitize(r.State))}
 	hl := r.Health
@@ -153,6 +153,9 @@ func replicaLine(st styles, r api.Replica) string {
 		hl = "no health check"
 	}
 	parts = append(parts, st.healthStyle(h).Render(sanitize(hl)))
+	if d, ok := r.Uptime(now); ok {
+		parts = append(parts, st.muted.Render("up "+api.HumanAge(d)))
+	}
 	if r.RestartCount != nil {
 		rc := fmt.Sprintf("restarts %d", *r.RestartCount)
 		if *r.RestartCount > 0 {

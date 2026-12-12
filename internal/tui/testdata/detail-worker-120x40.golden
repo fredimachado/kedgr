@@ -6,9 +6,9 @@
 │                                                                                                                      │
 │ Roles  2 roles                                                                                                       │
 │   web  1/1 running                                                                                                   │
-│   ╰── ✖ running · unhealthy · 5 · dddddddddddd                                                                       │
+│   ╰── ✖ running · unhealthy · up 2h · 5 · dddddddddddd                                                               │
 │   db  1/1 running                                                                                                    │
-│   ╰── ○ running · no health check · 8 · eeeeeeeeeeee                                                                 │
+│   ╰── ○ running · no health check · up 6d · 8 · eeeeeeeeeeee                                                         │
 │                                                                                                                      │
 │ Recent deploys  last 3                                                                                               │
 │   ✔ 10m ago   v1.0.2 · sha256:abcdef01 commit c3                                                                     │

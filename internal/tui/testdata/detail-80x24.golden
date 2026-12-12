@@ -5,8 +5,8 @@
 │                                                                              │
 │ Roles  1 role                                                                │
 │   web  2/2 running                                                           │
-│   ├── ● running · healthy · restarts 0 · sha256:abcdef01 · aaaaaaaaaaaa      │
-│   ╰── ● running · healthy · restarts 2 · sha256:abcdef01 · bbbbbbbbbbbb      │
+│   ├── ● running · healthy · up 3h · restarts 0 · sha256:abcdef01 · aaaaaaaaaa│
+│   ╰── ● running · healthy · up 12m · restarts 2 · sha256:abcdef01 · bbbbbbbbb│
 │     Docker name: demo-prod-api-web                                           │
 │                                                                              │
 │ Recent deploys  last 3                                                       │
