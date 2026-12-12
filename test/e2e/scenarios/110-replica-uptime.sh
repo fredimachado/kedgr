@@ -294,9 +294,9 @@ fi
 # 7. The TUI, driven by tuidriver against the same agent.
 # Size the terminal from the observed container count plus headroom so other
 # runs sharing the Docker daemon cannot push our rows out of the viewport.
-# Take three snapshots per tab, each after toggling full help (?) and waiting
-# for G/end on the bottom line to appear and disappear, and pass a tab only
-# when one complete snapshot satisfies all of its exact counts together.
+# One snapshot per tab is enough: tuidriver publishes whole synchronized frames
+# (#551), and the populated Apps and Server tabs are never the program's first
+# view (#553).
 n_containers=$(jq -r '.containers | length' <<<"$stats_json")
 tui_rows=$(( n_containers + 50 ))
 if [ "$tui_rows" -lt 60 ]; then tui_rows=60; fi
@@ -309,39 +309,13 @@ cat > "$tui_dir/script.json" <<'JSON'
   {"wait_text": "Apps ·", "timeout": "20s"},
   {"wait_text": "1/2 unhealthy", "timeout": "20s"},
   {"wait_text": "2/2 healthy", "timeout": "20s"},
-  {"keys": ["?"]},
-  {"wait_text": "G/end", "timeout": "20s"},
-  {"keys": ["?"]},
-  {"wait_gone": "G/end", "timeout": "20s"},
-  {"snapshot": "apps-1"},
-  {"keys": ["?"]},
-  {"wait_text": "G/end", "timeout": "20s"},
-  {"keys": ["?"]},
-  {"wait_gone": "G/end", "timeout": "20s"},
-  {"snapshot": "apps-2"},
-  {"keys": ["?"]},
-  {"wait_text": "G/end", "timeout": "20s"},
-  {"keys": ["?"]},
-  {"wait_gone": "G/end", "timeout": "20s"},
-  {"snapshot": "apps-3"},
+  {"snapshot": "apps"},
   {"keys": ["3"]},
   {"wait_text": "Restarts", "timeout": "20s"},
   {"wait_text": "✖ unhealthy", "timeout": "40s"},
-  {"keys": ["?"]},
-  {"wait_text": "G/end", "timeout": "20s"},
-  {"keys": ["?"]},
-  {"wait_gone": "G/end", "timeout": "20s"},
-  {"snapshot": "server-1"},
-  {"keys": ["?"]},
-  {"wait_text": "G/end", "timeout": "20s"},
-  {"keys": ["?"]},
-  {"wait_gone": "G/end", "timeout": "20s"},
-  {"snapshot": "server-2"},
-  {"keys": ["?"]},
-  {"wait_text": "G/end", "timeout": "20s"},
-  {"keys": ["?"]},
-  {"wait_gone": "G/end", "timeout": "20s"},
-  {"snapshot": "server-3"},
+  {"wait_text": "● healthy", "timeout": "40s"},
+  {"wait_text": "web/main", "timeout": "40s"},
+  {"snapshot": "server"},
   {"keys": ["q"]},
   {"expect_exit": 0}
 ]
@@ -351,44 +325,19 @@ out=$("$TUI_BIN" --command "\"$BIN\" ui -e \"$ENVN\" --project \"$PROJECT\" --co
 expect_code "TUI opens Apps and Server tabs cleanly" 0 "$code" "$out"
 if [ "$code" -ne 0 ]; then finish; fi
 
-apps_winner=
-apps_diag=
-for name in apps-1 apps-2 apps-3; do
-  snap=$(cat "$tui_dir/out/${name}.txt" 2>/dev/null || true)
-  c_apps_web=$(grep -Ec '│[[:space:]▌]+web[[:space:]].*● 2/2 healthy' <<<"$snap" || true)
-  c_apps_side=$(grep -Ec '│[[:space:]▌]+side[[:space:]].*✖ 1/2 unhealthy' <<<"$snap" || true)
-  apps_diag+="${name}: web=${c_apps_web} side=${c_apps_side}; "
-  if [ "$c_apps_web" -eq 1 ] && [ "$c_apps_side" -eq 1 ]; then
-    apps_winner=$name
-    break
-  fi
-done
-if [ -n "$apps_winner" ]; then
-  pass "Apps tab shows web with ● 2/2 healthy (snapshot $apps_winner)"
-  pass "Apps tab shows side with ✖ 1/2 unhealthy (snapshot $apps_winner)"
-else
-  fail "Apps tab shows web (● 2/2 healthy) and side (✖ 1/2 unhealthy) on one complete snapshot" "$apps_diag$(cat "$tui_dir/out/apps-3.txt" 2>/dev/null || true)"
-fi
+apps_snap=$(cat "$tui_dir/out/apps.txt" 2>/dev/null || true)
+server_snap=$(cat "$tui_dir/out/server.txt" 2>/dev/null || true)
 
-server_winner=
-server_diag=
-for name in server-1 server-2 server-3; do
-  snap=$(cat "$tui_dir/out/${name}.txt" 2>/dev/null || true)
-  c_side_ok=$(grep -Ec 'side/looper +[0-9]+[smhd] +● healthy +1 ' <<<"$snap" || true)
-  c_side_bad=$(grep -Ec 'side/looper +[0-9]+[smhd] +✖ unhealthy +0 ' <<<"$snap" || true)
-  c_web=$(grep -Ec 'web/main +[0-9]+[smhd] +● healthy +- ' <<<"$snap" || true)
-  server_diag+="${name}: side_ok=${c_side_ok} side_bad=${c_side_bad} web=${c_web}; "
-  if [ "$c_side_ok" -eq 1 ] && [ "$c_side_bad" -eq 1 ] && [ "$c_web" -eq 2 ]; then
-    server_winner=$name
-    break
-  fi
-done
-if [ -n "$server_winner" ]; then
-  pass "Server tab shows one healthy side/looper row with 1 restart (snapshot $server_winner)"
-  pass "Server tab shows one unhealthy side/looper row with 0 restarts (snapshot $server_winner)"
-  pass "Server tab shows two healthy web/main rows with restarts - (snapshot $server_winner)"
-else
-  fail "Server tab shows all four managed container rows on one complete snapshot" "$server_diag$(cat "$tui_dir/out/server-3.txt" 2>/dev/null || true)"
-fi
+c_apps_web=$(grep -Ec '│[[:space:]▌]+web[[:space:]].*● 2/2 healthy' <<<"$apps_snap" || true)
+expect_eq "Apps tab shows web with ● 2/2 healthy" "1" "$c_apps_web"
+c_apps_side=$(grep -Ec '│[[:space:]▌]+side[[:space:]].*✖ 1/2 unhealthy' <<<"$apps_snap" || true)
+expect_eq "Apps tab shows side with ✖ 1/2 unhealthy" "1" "$c_apps_side"
+
+c_side_ok=$(grep -Ec 'side/looper +[0-9]+[smhd] +● healthy +1 ' <<<"$server_snap" || true)
+expect_eq "Server tab shows one healthy side/looper row with 1 restart" "1" "$c_side_ok"
+c_side_bad=$(grep -Ec 'side/looper +[0-9]+[smhd] +✖ unhealthy +0 ' <<<"$server_snap" || true)
+expect_eq "Server tab shows one unhealthy side/looper row with 0 restarts" "1" "$c_side_bad"
+c_web=$(grep -Ec 'web/main +[0-9]+[smhd] +● healthy +- ' <<<"$server_snap" || true)
+expect_eq "Server tab shows two healthy web/main rows with restarts -" "2" "$c_web"
 
 finish
