@@ -364,6 +364,11 @@ func (s *session) apply(data []byte) {
 }
 
 // pump feeds what the program writes to the emulated screen and looks for secrets in it.
+// Output before the program enables Synchronized Output (?2026) is published as it arrives.
+// In Bubble Tea v2.0.9, the renderer starts with syncdUpdates false and writes the initial
+// view on the first render tick immediately after sending DECRQM ?2026 (tea.go:1426-1427),
+// before the terminal's reply can be read back by the event loop (tea.go:794-801); only
+// subsequent frames are bracketed in CSI ? 2026 h … CSI ? 2026 l.
 func (s *session) pump() { s.pumpFrom(s.ptmx) }
 
 func (s *session) pumpFrom(r io.Reader) {
