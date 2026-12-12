@@ -106,3 +106,45 @@ func (s *containerStatus) decorate(ctx context.Context, sample any) {
 		c["restarts"] = cells.Restarts
 	}
 }
+
+// addReplicaUptime adds to each replica of app, the decoded JSON of a describe answer, the uptime of its container at
+// now. A value of another shape is left as it is.
+func addReplicaUptime(app any, now time.Time) {
+	obj, ok := app.(map[string]any)
+	if !ok {
+		return
+	}
+	roles, ok := obj[api.JSONField[api.App]("Roles")].([]any)
+	if !ok {
+		return
+	}
+	replicasKey := api.JSONField[api.Role]("Replicas")
+	startedAtKey := api.JSONField[api.Replica]("StartedAt")
+	for _, roleItem := range roles {
+		role, ok := roleItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		replicas, ok := role[replicasKey].([]any)
+		if !ok {
+			continue
+		}
+		for _, repItem := range replicas {
+			rep, ok := repItem.(map[string]any)
+			if !ok {
+				continue
+			}
+			raw, ok := rep[startedAtKey].(string)
+			if !ok || raw == "" {
+				continue
+			}
+			t, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				continue
+			}
+			if d, ok := (api.Replica{StartedAt: &t}).Uptime(now); ok {
+				rep["uptime"] = api.HumanAge(d)
+			}
+		}
+	}
+}

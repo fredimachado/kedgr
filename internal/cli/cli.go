@@ -650,6 +650,7 @@ func runReadRequest(ctx context.Context, client *http.Client, u *url.URL, token,
 			shape = shapeDoctor
 		case "describe":
 			shape = shapeApp
+			addReplicaUptime(v, replicaNow())
 		case "df":
 			shape = shapeDF
 		case "stats":
