@@ -130,6 +130,7 @@ type session struct {
 	rd       *redactor
 	exited   chan struct{}
 	pumpDone chan struct{}
+	screenCh chan struct{}
 
 	// screenMu orders the writers of the emulator (the pump, resize) and the copy of its cells that a reader takes. The
 	// emulator locks each call on its own, but hands out pointers to its cells, which a reader would use after the lock.
@@ -209,7 +210,7 @@ func startSession(argv, extraEnv []string, cols, rows int, rd *redactor) (*sessi
 	env := make([]string, 0, len(os.Environ())+len(extraEnv)+3)
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "TERM=") || strings.HasPrefix(kv, "COLORTERM=") || strings.HasPrefix(kv, "NO_COLOR=") ||
-			strings.HasPrefix(kv, "SSH_TTY=") || strings.HasPrefix(kv, "TERM_PROGRAM=") {
+			strings.HasPrefix(kv, "SSH_TTY=") || strings.HasPrefix(kv, "TERM_PROGRAM=") || strings.HasPrefix(kv, "WT_SESSION=") {
 			continue
 		}
 		env = append(env, kv)
@@ -221,7 +222,7 @@ func startSession(argv, extraEnv []string, cols, rows int, rd *redactor) (*sessi
 	if err != nil {
 		return nil, err
 	}
-	s := &session{cmd: cmd, ptmx: ptmx, em: newEmulator(cols, rows), rd: rd, exited: make(chan struct{}), pumpDone: make(chan struct{})}
+	s := &session{cmd: cmd, ptmx: ptmx, em: newEmulator(cols, rows), rd: rd, exited: make(chan struct{}), pumpDone: make(chan struct{}), screenCh: make(chan struct{}, 1)}
 	// What the emulator answers to the program's questions (cursor position, device attributes) goes back to the program.
 	go func() { _, _ = io.Copy(ptmx, s.em) }()
 	go s.pump()
@@ -311,8 +312,8 @@ func (f *syncFramer) feed(chunk []byte, apply func([]byte)) error {
 		data = nil
 		if rel := bytes.Index(f.buf[start:], syncEnd); rel >= 0 {
 			end := start + rel + len(syncEnd)
-			apply(f.buf[:end])
 			f.frames.Add(1)
+			apply(f.buf[:end])
 			var rem []byte
 			if end < len(f.buf) {
 				rem = append([]byte(nil), f.buf[end:]...)
@@ -366,6 +367,12 @@ func (s *session) apply(data []byte) {
 	s.screenMu.Lock()
 	_, _ = s.em.Write(data)
 	s.screenMu.Unlock()
+	if s.screenCh != nil {
+		select {
+		case s.screenCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // pump feeds what the program writes to the emulated screen and looks for secrets in it.

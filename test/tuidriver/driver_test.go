@@ -531,9 +531,52 @@ func TestEmulatorAdvertisesSynchronizedOutput(t *testing.T) {
 	}
 }
 
+func TestSyncFramerCountsBeforeApply(t *testing.T) {
+	var f syncFramer
+	var seen int64
+	if err := f.feed([]byte("\x1b[?2026hFRAME\x1b[?2026l"), func([]byte) {
+		seen = f.frames.Load()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seen != 1 {
+		t.Fatalf("frames visible inside apply = %d, want 1", seen)
+	}
+}
+
+func waitScreen(t *testing.T, s *session, desc string, cond func(string) bool) {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		if err := s.pumpErr(); err != nil {
+			t.Fatalf("pump error while waiting for %s: %v", desc, err)
+		}
+		if cond(s.screenText()) {
+			return
+		}
+		select {
+		case <-s.screenCh:
+		case <-s.pumpDone:
+			if cond(s.screenText()) {
+				return
+			}
+			t.Fatalf("pump ended before %s appeared:\n%s", desc, s.screenText())
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s:\n%s", desc, s.screenText())
+		}
+	}
+}
+
 func TestDriveBubbleTeaBracketsFramesWithSynchronizedOutput(t *testing.T) {
-	// Even inside SSH or Apple Terminal, startSession's synthetic PTY must let
-	// Bubble Tea v2 query and enable synchronized output (?2026).
+	// Even inside SSH or Apple Terminal without WT_SESSION, startSession's
+	// synthetic PTY must let Bubble Tea v2 query and enable synchronized output (?2026).
+	if prev, had := os.LookupEnv("WT_SESSION"); had {
+		t.Cleanup(func() { _ = os.Setenv("WT_SESSION", prev) })
+	}
+	if err := os.Unsetenv("WT_SESSION"); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("SSH_TTY", "/dev/pts/0")
 	t.Setenv("TERM_PROGRAM", "Apple_Terminal")
 	s, err := startSession([]string{os.Args[0], "-test.run=^TestFakeTUIProcess$"}, []string{"TUIDRIVER_FAKE=1"}, 100, 30, &redactor{})
@@ -541,24 +584,22 @@ func TestDriveBubbleTeaBracketsFramesWithSynchronizedOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.stop()
-	r := &runner{s: s, out: t.TempDir(), rd: &redactor{}}
-	if err := r.wait(context.Background(), 10*time.Second, "FAKE TUI", func(txt string) bool {
+	waitScreen(t, s, "FAKE TUI", func(txt string) bool {
 		return strings.Contains(txt, "FAKE TUI")
-	}); err != nil {
+	})
+	if err := s.send([]byte("\x1b[B")); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.do(context.Background(), step{Keys: []string{"down"}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.wait(context.Background(), 10*time.Second, "cursor: 1", func(txt string) bool {
+	waitScreen(t, s, "cursor: 1", func(txt string) bool {
 		return strings.Contains(txt, "cursor: 1")
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	if got := s.framer.frames.Load(); got == 0 {
 		t.Fatalf("Bubble Tea did not bracket frames with CSI ? 2026 h/l (sync frames = %d)", got)
 	}
-	_ = r.do(context.Background(), step{Keys: []string{"q"}})
+	if err := s.send([]byte("q")); err != nil {
+		t.Fatal(err)
+	}
+	waitChan(t, s.exited, "child exit after q", nil)
 }
 
 func TestExpectExitWaitsForPumpFlushBeforeSnapshot(t *testing.T) {
