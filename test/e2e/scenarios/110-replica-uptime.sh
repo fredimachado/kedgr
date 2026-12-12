@@ -286,7 +286,15 @@ else
   fail "stats --json carries neither uptime nor restarts" "$stats_json"
 fi
 
-# 7. The TUI, driven by tuidriver against the same agent at 200x50.
+# 7. The TUI, driven by tuidriver against the same agent.
+# Size the terminal from the observed container count plus headroom so other
+# runs sharing the Docker daemon cannot push our rows out of the viewport.
+# Toggle full help (?) and wait for G/end on the bottom line to appear and
+# disappear before snapshotting so the whole frame has drained through the PTY.
+n_containers=$(jq -r '.containers | length' <<<"$stats_json")
+tui_rows=$(( n_containers + 50 ))
+if [ "$tui_rows" -lt 60 ]; then tui_rows=60; fi
+if [ "$tui_rows" -gt 900 ]; then tui_rows=900; fi
 tui_dir="$LOG/tui-replica-uptime"
 rm -rf "$tui_dir"
 mkdir -p "$tui_dir"
@@ -298,13 +306,17 @@ cat > "$tui_dir/script.json" <<'JSON'
   {"keys": ["3"]},
   {"wait_text": "Restarts", "timeout": "20s"},
   {"wait_text": "✖ unhealthy", "timeout": "40s"},
+  {"keys": ["?"]},
+  {"wait_text": "G/end", "timeout": "20s"},
+  {"keys": ["?"]},
+  {"wait_gone": "G/end", "timeout": "20s"},
   {"snapshot": "server"},
   {"keys": ["q"]},
   {"expect_exit": 0}
 ]
 JSON
 out=$("$TUI_BIN" --command "\"$BIN\" ui -e \"$ENVN\" --project \"$PROJECT\" --config \"$RUN/admin.json\"" \
-  --size 200x50 --script "$tui_dir/script.json" --out "$tui_dir/out" --timeout 90s --redact-env KEDGR_ADMIN_TOKEN 2>&1); code=$?
+  --size "200x${tui_rows}" --script "$tui_dir/script.json" --out "$tui_dir/out" --timeout 90s --redact-env KEDGR_ADMIN_TOKEN 2>&1); code=$?
 expect_code "TUI opens Apps and Server tabs cleanly" 0 "$code" "$out"
 if [ "$code" -ne 0 ]; then finish; fi
 
