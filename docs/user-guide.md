@@ -4635,9 +4635,33 @@ On 2026-12-07 the owner ran the released v2.0.0 on an arm64 server, a Raspberry 
 - Raspberry Pi OS starts the kernel with `cgroup_disable=memory`, so Docker cannot enforce memory limits there. Before setup, the owner turned the memory cgroup on by adding `cgroup_enable=memory cgroup_memory=1` to the end of the line in `/boot/firmware/cmdline.txt` and rebooting.
 - Compose deploys of PostgreSQL and Redis, and an image deploy of the API from a multi-architecture image (`v1.0.21`). The API answered its health check.
 
+On 2026-12-09 the owner ran v2.2.0-rc.1 on that Raspberry Pi and on two amd64 Ubuntu VMs on the same LAN:
+
+- `kedgr setup -e dev` upgraded the Pi's v2.0.0 agent in place, and the API was deployed at a newer version.
+- `kedgr migrate` moved the dev environment from the arm64 Pi to one of the VMs and back, with `--cleanup` after each move. The PostgreSQL data came along both ways.
+- A move to the other VM, which held volumes with the same names from another install, was refused.
+- The run found five problems in `kedgr migrate`, all fixed before v3.0.0.
+
+On 2026-12-12 and 2026-12-13 the owner ran a cluster of two VPS servers at one provider: Ubuntu 26.04 with one vCPU each, joined by the provider's private network (MTU 9000) and by a Tailscale tailnet. Swarm used the private network addresses.
+
+- With v3.0.0-rc.1, `kedgr setup` made the first server the Swarm manager and joined the second as a worker. PostgreSQL and Redis ran on the first server, with an API replica on each server. From the second server's API container, a round trip to PostgreSQL over the overlay took 0.54 ms, against 0.41 ms for a ping over the private network.
+- Managed ingress ran one connector on each server. Requests through the tunnel reached one replica at a time: they follow the connector's open connection and move to another replica when that one stops.
+- With `replicas: 2` and the default `start-first` order, deploys could put both API replicas on one server. Builds of `placement.every_server` and `placement.per_server` from before their merge kept one, then two, replicas on each server through deploys, restarts and a change of `per_server`. All 787 requests made through the tunnel during those runs returned 200.
+- An encrypted overlay made by hand moved 200 MB between containers on the two servers at about 107 MB/s, against 190 to 260 MB/s unencrypted. It needed ESP (IP protocol 50) allowed between the servers. With Ubuntu's `docker.io` 29.1.3 on one server and Docker CE 29.10.2 on the other, the encrypted overlay passed no traffic and Docker logged nothing; the same build on both servers fixed it. That is why `preflight` refuses a server whose Docker build differs from the agent server's.
+- With v3.0.0-rc.2, set up from scratch on both servers, the agent API and `kedgr node` listened only on the servers' Tailscale addresses (`kedgr_address`), while Swarm stayed on the private network. Setup created the shared network encrypted, and its `network` check passed when the second server joined. `doctor` reported the same Docker build on both servers. The API ran one replica on each server, and its migrations ran. A capture on the first server's private interface, while the second server's replica answered requests, held 215 ESP packets and no plain VXLAN packet. Managed ingress created a new tunnel with a connector on each server, and the app answered over HTTPS.
+- The second server's first rc.2 setup run stopped at the `node` step, because its firewall dropped port 7711 on the tailnet interface, and setup said that `kedgr-node` did not come up. v3.0.0 names the address and port to allow instead; that message has not been seen on a real server.
+
+On 2026-12-13 and 2026-12-14 `kedgr setup` upgraded two running installs in place to v3.0.0-rc.2: a single server whose agent serves two projects, and the Pi, from v2.2.0-rc.1. On the Pi the API was then deployed at a newer version; its migrations kept the existing rows, and a `kedgr dump` job ran.
+
+On 2026-12-14 the owner ran v3.0.0-rc.3, then the released v3.0.0:
+
+- `kedgr migrate` with `--host` moved the Pi's dev environment to an amd64 VM and back, with `--cleanup` after each move. After each move `doctor` reported no drift, the next plan kept the PostgreSQL container, and every row was still there.
+- `kedgr setup -e dev` from the released v3.0.0 CLI upgraded the Pi's agent in place. It downloaded the release and verified its checksum, kept the key and tokens, and `doctor` reported no drift.
+
 The items below were **not** run against real services. Expect to find your own edge cases the first time:
 
-- **Cloudflare:** token scopes, error codes, rate limits, `--replace-existing` and DNS conflict handling, a connector update, more than one connector, and traffic to several replicas through the tunnel. The tests used a fake Cloudflare API for these. The readiness command of the pinned connector image was not confirmed against a running, ready connector. Try managed ingress on a non-production tunnel first.
+- **Cloudflare:** token scopes, error codes, rate limits, `--replace-existing` and DNS conflict handling, and a connector update. The tests used a fake Cloudflare API for these. The readiness command of the pinned connector image was not confirmed against a running, ready connector. Try managed ingress on a non-production tunnel first.
+- **Clusters:** more than two servers, more than one manager, a manager that goes down, a server leaving with `kedgr setup --leave`, `kedgr server drain`, backups and restores of a cluster environment, and a Docker upgrade on the servers of a running cluster. The encrypted network on an underlay with the usual 1500-byte MTU ran only on the fake servers of the e2e tests.
 - **OpenTelemetry backends:** a real collector over `https`, and a backend's own authorization.
 - **S3:** providers other than Cloudflare R2, a `kill -9` during a snapshot, and large state databases.
 - **Scheduled runs on a rebuilt server:** scheduled backups and state snapshots. The run used manual commands.
