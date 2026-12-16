@@ -41,22 +41,24 @@ const requestedNetwork = "__requested_network__"
 
 // setupServer is a Runner for a server that is already set up, or lacks Docker or the agent.
 type setupServer struct {
-	key           []byte
-	keyAnswer     func(context.Context, []byte) (setup.Result, error)
-	labelAnswer   func(context.Context, []byte) (setup.Result, error)
-	probe         string
-	config        string // what reading the agent's configuration returns
-	onConfig      func()
-	handoffState  []byte // the installed moved state
-	stagedConfig  string // written to agent.json.new, promoted on activation
-	nodeConfig    string // what reading /etc/kedgr/node.json returns
-	nodeInstalled bool
-	nodes         []string
-	scripts       []string
-	stdins        [][]byte
-	target        string
-	waits         []int // exit codes of the restart-and-wait scripts
-	pendingRotate map[string]bool
+	serverIDsResult *setup.Result
+	serverIDsErr    error
+	key             []byte
+	keyAnswer       func(context.Context, []byte) (setup.Result, error)
+	labelAnswer     func(context.Context, []byte) (setup.Result, error)
+	probe           string
+	config          string // what reading the agent's configuration returns
+	onConfig        func()
+	handoffState    []byte // the installed moved state
+	stagedConfig    string // written to agent.json.new, promoted on activation
+	nodeConfig      string // what reading /etc/kedgr/node.json returns
+	nodeInstalled   bool
+	nodes           []string
+	scripts         []string
+	stdins          [][]byte
+	target          string
+	waits           []int // exit codes of the restart-and-wait scripts
+	pendingRotate   map[string]bool
 	// probes, when set, are the probe's answers in turn: the server changes as setup changes it. The last one repeats.
 	probes     []string
 	probeReads int
@@ -82,6 +84,11 @@ func (s *setupServer) Run(ctx context.Context, script string, stdin io.Reader) (
 	}
 	s.stdins = append(s.stdins, in)
 	switch {
+	case strings.Contains(script, " agent server-ids"):
+		if s.serverIDsResult != nil {
+			return *s.serverIDsResult, s.serverIDsErr
+		}
+		return setup.Result{Stdout: []byte("[]\n")}, s.serverIDsErr
 	case strings.Contains(script, "# record pending join token rotation"):
 		if s.pendingRotate == nil {
 			s.pendingRotate = map[string]bool{}

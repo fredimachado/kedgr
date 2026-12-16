@@ -85,6 +85,19 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 	}
 	h.mu.Lock()
 	switch {
+	case strings.Contains(script, " agent server-ids"):
+		if h.base.serverIDsResult != nil || h.base.serverIDsErr != nil {
+			h.mu.Unlock()
+			return h.base.Run(ctx, script, bytes.NewReader(in))
+		}
+		ids := []string{}
+		if h.isManager && h.serverDigest != "" {
+			ids = append(ids, h.fake.joinNodeID)
+		}
+		payload, err := json.Marshal(ids)
+		h.mu.Unlock()
+		return setup.Result{Stdout: append(payload, '\n')}, err
+
 	case script == "systemctl is-active --quiet kedgr-node":
 		code := 3
 		if h.nodeActive {

@@ -413,6 +413,7 @@ func TestNewNodeInheritsEnabledScanner(t *testing.T) {
 
 	pgBase := installedManagerBox(t, "ops@pg", "172.31.250.10")
 	pgBase.config = withAgentTrivy(t, pgBase.config, 5)
+	pgBase.serverIDsResult = &setup.Result{Code: 2, Stderr: []byte("agent requires --config\n")}
 	mgr := &nodeFakeHost{
 		joinFakeHost:   &joinFakeHost{base: pgBase, isManager: true, fake: fake, nodeID: "nodepg0000000000000000001"},
 		registerDigest: testNodeNewDigest,
@@ -459,6 +460,10 @@ func TestNewNodeInheritsEnabledScanner(t *testing.T) {
 	if cfg.Server != "api1" || cfg.Trivy == nil || cfg.Trivy.Hour != 5 {
 		t.Fatalf("node.json = %+v, want server=api1 trivy.hour=5", cfg)
 	}
+	if scriptIndex(rec["ops@pg"].scripts, " agent server-ids") >= 0 {
+		t.Error("node-only inheritance required registration inventory")
+	}
+
 }
 
 func TestNodeSettingsOnlyChangeRestartsWithoutRegistration(t *testing.T) {

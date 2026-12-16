@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"kedgr/internal/setup"
 )
 
 func goldenSetupHelp(t *testing.T) string {
@@ -56,9 +58,12 @@ func TestTrivySetupHelpAndGuide(t *testing.T) {
 		t.Fatal(err)
 	}
 	captures := map[string]string{
-		"help-setup.golden":    help,
-		"setup-servers.golden": goldenSetupServers(t),
-		"setup-trivy.golden":   goldenTrivySetup(t),
+		"setup-trivy-coverage.golden": goldenTrivyRefusal(t, "coverage"),
+		"setup-trivy-upgrade.golden":  goldenTrivyRefusal(t, "upgrade"),
+		"setup-trivy-identity.golden": goldenTrivyRefusal(t, "identity"),
+		"help-setup.golden":           help,
+		"setup-servers.golden":        goldenSetupServers(t),
+		"setup-trivy.golden":          goldenTrivySetup(t),
 	}
 	for name, capture := range captures {
 		checkGolden(t, filepath.Join("testdata", name), capture, *updateGolden)
@@ -73,4 +78,32 @@ func TestTrivySetupHelpAndGuide(t *testing.T) {
 			t.Errorf("docs/user-guide.md: no sample for %s", name)
 		}
 	}
+}
+
+func goldenTrivyRefusal(t *testing.T, kind string) string {
+	t.Helper()
+	t.Setenv("NO_COLOR", "1")
+	dir, mgr, box, _ := twoServerTrivyFixture(t, nil, nil)
+	want := coverageRefusal
+	switch kind {
+	case "coverage":
+		agentOnlyTrivyManifest(t, dir)
+	case "upgrade":
+		mgr.base.serverIDsResult = &setup.Result{Code: 2, Stderr: []byte("agent requires --config\n")}
+		want = inventoryRefusal
+	case "identity":
+		box.nodeID = ""
+		want = identityRefusal
+	}
+	code, out, errs := runSetupCtx(t.Context(), "-e", "p5", "--manifest-dir", dir, "--disable-trivy")
+	if code != 1 || errs != "" {
+		t.Fatalf("Trivy refusal exit=%d stderr=%q output=%s", code, errs, out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, want) {
+			return strings.TrimSpace(line) + "\n"
+		}
+	}
+	t.Fatalf("missing Trivy refusal %q in %s", want, out)
+	return ""
 }

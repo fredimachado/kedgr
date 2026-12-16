@@ -87,6 +87,9 @@ func appsOnTwoServers() []api.App {
 
 func TestCLIOutput(t *testing.T) {
 	cases := map[string]func(*testing.T) string{
+		"setup-trivy-coverage.golden":   func(t *testing.T) string { return goldenTrivyRefusal(t, "coverage") },
+		"setup-trivy-upgrade.golden":    func(t *testing.T) string { return goldenTrivyRefusal(t, "upgrade") },
+		"setup-trivy-identity.golden":   func(t *testing.T) string { return goldenTrivyRefusal(t, "identity") },
 		"setup-trivy.golden":            goldenTrivySetup,
 		"help-setup.golden":             goldenSetupHelp,
 		"setup-summary.golden":          goldenSetup,

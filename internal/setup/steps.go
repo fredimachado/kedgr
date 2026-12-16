@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/credstore"
 	"kedgr/internal/engine"
 	"kedgr/internal/keywrap"
+	"kedgr/internal/state"
 	"kedgr/internal/trivy"
 )
 
@@ -449,10 +450,20 @@ func checkStep(ctx context.Context, s *Session) (string, string, error) {
 }
 
 func (s *Session) checkNodeTargets(ctx context.Context) error {
-	if s.Opts.Binary.load == nil {
-		return nil
+	var remaining map[string]struct{}
+	explicit := s.Opts.Trivy.Enable || s.Opts.Trivy.Disable
+	if explicit && s.existing != nil && !s.clusterAdded {
+		var err error
+		remaining, err = readRegisteredNodeIDs(ctx, s.R)
+		if err != nil {
+			return err
+		}
 	}
+	custom := s.Opts.Binary.load != nil
 	for _, open := range s.Opts.NodeRunners {
+		if !custom && len(remaining) == 0 {
+			break
+		}
 		r, err := open()
 		if err != nil {
 			return err
@@ -467,13 +478,28 @@ func (s *Session) checkNodeTargets(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		arch := goArch(f.Arch)
-		if arch == "" {
-			return fmt.Errorf("unsupported CPU architecture %s: Kedgr supports x86_64 and aarch64", orUnknown(clean(f.Arch)))
+		if custom {
+			arch := goArch(f.Arch)
+			if arch == "" {
+				return fmt.Errorf("unsupported CPU architecture %s: Kedgr supports x86_64 and aarch64", orUnknown(clean(f.Arch)))
+			}
+			if _, err := s.Opts.Binary.selectFor(arch); err != nil {
+				return err
+			}
 		}
-		if _, err := s.Opts.Binary.selectFor(arch); err != nil {
-			return err
+		if len(remaining) != 0 && f.SwarmState == "active" {
+			id, err := readSwarmNodeID(ctx, r)
+			if err != nil {
+				return preserveTransport(err, trivyTargetUnavailable)
+			}
+			if !state.ValidNodeID(id) {
+				return errors.New(trivyTargetUnavailable)
+			}
+			delete(remaining, id)
 		}
+	}
+	if len(remaining) != 0 {
+		return errors.New(trivyCoverageUnavailable)
 	}
 	return nil
 }

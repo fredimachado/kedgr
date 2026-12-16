@@ -2,6 +2,7 @@ package setup
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -10,6 +11,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"kedgr/internal/state"
 	"kedgr/internal/trivy"
 )
 
@@ -403,4 +405,41 @@ func trivyStep(ctx context.Context, s *Session) (string, string, error) {
 	default:
 		return StatusChanged, fmt.Sprintf("prepared %s (trivy v%s, %s)", scannerDir, trivy.Version, scheduleSummary), nil
 	}
+}
+
+const (
+	trivyCoverageUnavailable  = "the manifest does not cover every registered node; use a manifest that includes every registered node to change Trivy settings"
+	trivyInventoryUnavailable = "could not verify all registered nodes; upgrade the agent with setup without Trivy flags and retry"
+	trivyTargetUnavailable    = "could not verify a setup target's Swarm node ID"
+)
+
+func readRegisteredNodeIDs(ctx context.Context, r Runner) (map[string]struct{}, error) {
+	script := "exec setpriv --reuid=kedgr --regid=kedgr --clear-groups " + shellQuote(binPath) + " agent server-ids"
+	res, err := r.Run(ctx, script, nil)
+	if err != nil {
+		return nil, preserveTransport(err, trivyInventoryUnavailable)
+	}
+	bad := errors.New(trivyInventoryUnavailable)
+	raw := res.Stdout
+	if res.Code != 0 || len(res.Stderr) != 0 || len(raw) >= maxCaptured || len(raw) < 3 || raw[len(raw)-1] != '\n' {
+		return nil, bad
+	}
+	body := raw[:len(raw)-1]
+	if body[0] != '[' || body[len(body)-1] != ']' {
+		return nil, bad
+	}
+	var ids []string
+	if err := json.Unmarshal(body, &ids); err != nil || ids == nil {
+		return nil, bad
+	}
+	out := make(map[string]struct{}, len(ids))
+	previous := ""
+	for _, id := range ids {
+		if !state.ValidNodeID(id) || id <= previous {
+			return nil, bad
+		}
+		out[id] = struct{}{}
+		previous = id
+	}
+	return out, nil
 }

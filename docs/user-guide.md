@@ -676,9 +676,9 @@ What you give up:
 | `--protected` | Mark the environment as protected, when the directory has no manifest. |
 | `--no-install-docker` | Stop if Docker is missing instead of installing it. |
 | `--cluster-alerts FILE\|none` | Replace the server's alert destinations from YAML, or clear them with `none`. Omitting the flag keeps the saved settings. |
-| `--enable-trivy` | Enable daily Trivy vulnerability scans (defaults to `02:00` local time on first enable, or preserves the saved hour). In a multi-server manifest, run setup without `--server`, `--host` or `--local` so every server updates together. |
+| `--enable-trivy` | Enable daily Trivy vulnerability scans (defaults to `02:00` local time on first enable, or preserves the saved hour). In a multi-server manifest, run setup without `--server`, `--host` or `--local` so every server updates together. Every registered node must be covered by the selected manifest. |
 | `--trivy-hour H` | Set the local hour (`0`–`23`) for daily Trivy scans. Requires `--enable-trivy`. |
-| `--disable-trivy` | Disable daily Trivy vulnerability scans while leaving the installed binary and cache inert. Omitting both `--enable-trivy` and `--disable-trivy` preserves the saved setting. |
+| `--disable-trivy` | Disable daily Trivy vulnerability scans while leaving the installed binary and cache inert. Omitting both `--enable-trivy` and `--disable-trivy` preserves the saved setting. Every registered node must be covered by the selected manifest. |
 | `--cluster-secret NAME` | Write one server alert credential on an installed agent. This maintenance command uses the setup host selector and briefly stops and starts `kedgr.service`. |
 | `--remove` | Remove one hosted environment after destroying its applied apps. The server must still host another environment. |
 | `--leave` | Drain and remove a non-agent server from the cluster. Select it with `--server NAME` or a `--host` matching exactly one listed server's `ssh`. Unmatched hosts and the agent's own server are refused; multiple SSH matches require `--server`. |
@@ -739,7 +739,30 @@ For two UTC servers, the scanner steps report the agent and node directories sep
   ✓ trivy       installed trivy v0.77.0 and prepared /var/lib/kedgr-node/trivy (daily at 02:00 UTC (+0000), next 2026-12-15 02:00 +0000 UTC)
 ```
 
-Ordinary setup reruns preserve the saved setting. While scanning remains enabled, rerunning setup with `--enable-trivy` keeps the hour unless you supply another. Disabling removes the saved scanner configuration; enabling after a disable defaults to 02:00 unless you give `--trivy-hour`. In a multi-server manifest, an explicit enable, hour change or disable requires full-cluster setup, without `--server`, `--host` or `--local`. A node-only setup without these flags inherits the agent's saved setting, including when adding a node. Upgrade the agent first, then nodes. Protocol 2 nodes still support Compose, but need an upgrade for scans; protocol 1 is unsupported.
+Ordinary setup reruns preserve the saved setting. While scanning remains enabled, rerunning setup with `--enable-trivy` keeps the hour unless you supply another. Disabling removes the saved scanner configuration; enabling after a disable defaults to 02:00 unless you give `--trivy-hour`. In a multi-server manifest, an explicit enable, hour change or disable requires full-cluster setup, without `--server`, `--host` or `--local`. Every explicit request, including a repeated enable or disable, checks the agent's authoritative registrations at `check`, in live runs and dry runs. The selected manifest must cover every registered node by its actual Swarm node ID, even if that node belongs to another hosted environment or is stopped. Names and addresses cannot establish coverage. An unlisted registration stops setup before configuration changes or scanner downloads. A stale registration may need the existing leave or removal workflow; setup never unregisters it automatically. A node-only setup without these flags inherits the agent's saved setting, including when adding a node. Upgrade the agent first, then nodes. Protocol 2 nodes still support Compose, but need an upgrade for scans; protocol 1 is unsupported.
+
+If the installed agent lacks the registration reader, first run setup without Trivy flags to upgrade it while preserving the saved settings and scanner state. Upgrade the agent before the nodes, then retry the explicit setting with a manifest covering all registered nodes. An ordinary no-flag upgrade and node-only inheritance do not require the new reader.
+
+An incomplete manifest is refused:
+
+<!-- kedgr-output: setup-trivy-coverage.golden -->
+```text
+✖ check       the manifest does not cover every registered node; use a manifest that includes every registered node to change Trivy settings
+```
+
+An older or unreadable registration inventory requires an ordinary upgrade first:
+
+<!-- kedgr-output: setup-trivy-upgrade.golden -->
+```text
+✖ check       could not verify all registered nodes; upgrade the agent with setup without Trivy flags and retry
+```
+
+A target whose Swarm identity cannot be verified is refused:
+
+<!-- kedgr-output: setup-trivy-identity.golden -->
+```text
+✖ check       could not verify a setup target's Swarm node ID
+```
 
 To stop scanning:
 
@@ -4042,7 +4065,7 @@ kedgr df --server api1 -e prod
 
 `kedgr doctor` includes the `servers` check (warning when a node is `behind`, critical on any node fault) and the `docker_versions` check (warning when ready nodes report different Docker versions). The cluster monitor checks `server:<name>` and `disk:<server>:<mount>` for each remote server plus `swarm_managers` and `docker_versions` every 30 seconds and alerts through the agent's cluster alert channels. In `kedgr ui`, the Server tab lists every server so you can switch meters between them; `kedgr mcp` exposes `list_servers`.
 
-Daily vulnerability scans use each server's own local clock and Docker Engine. Enable or disable them with full-cluster setup; ordinary node-only setup inherits the saved agent setting. Upgrade the agent before the nodes. A protocol 2 node can run Compose while its Trivy coverage warns until it is upgraded. The agent merges findings and sends one alert per affected workload, including remote-only Compose services. See [daily vulnerability scans](#daily-vulnerability-scans) and [coverage and findings](#vulnerabilities-in-running-images).
+Daily vulnerability scans use each server's own local clock and Docker Engine. Enable or disable them with a manifest covering every registered node, across all hosted environments; ordinary node-only setup inherits the saved agent setting. Explicit changes require a complete registration read from the installed agent. Upgrade an older agent with setup without Trivy flags before retrying. Upgrade the agent before the nodes. A protocol 2 node can run Compose while its Trivy coverage warns until it is upgraded. The agent merges findings and sends one alert per affected workload, including remote-only Compose services. See [daily vulnerability scans](#daily-vulnerability-scans) and [coverage and findings](#vulnerabilities-in-running-images).
 
 #### Place apps and the ingress connector
 

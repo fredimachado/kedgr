@@ -37,13 +37,15 @@ type call struct {
 
 // agentFake is a server for the agent's steps. It answers the scripts of setup by what they contain.
 type agentFake struct {
-	key         []byte
-	keyAnswer   func(context.Context, []byte) (Result, error)
-	probe       []string
-	config      string // what reading the agent's configuration returns
-	version     string // what the installed binary's version command prints
-	versionErr  error  // when set, the version probe fails with a transport error
-	versionCode int    // when non-zero, the version probe returns that exit code with a nil error
+	registeredIDs    *Result
+	registeredIDsErr error
+	key              []byte
+	keyAnswer        func(context.Context, []byte) (Result, error)
+	probe            []string
+	config           string // what reading the agent's configuration returns
+	version          string // what the installed binary's version command prints
+	versionErr       error  // when set, the version probe fails with a transport error
+	versionCode      int    // when non-zero, the version probe returns that exit code with a nil error
 
 	prevBin, prevCfg bool  // what the swap finds already installed
 	waits            []int // exit codes of the successive restart-and-wait scripts; the rest are 0
@@ -75,6 +77,11 @@ func (f *agentFake) Run(ctx context.Context, script string, stdin io.Reader) (Re
 	}
 	hash := func(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 	switch {
+	case strings.Contains(script, " agent server-ids"):
+		if f.registeredIDs != nil {
+			return *f.registeredIDs, f.registeredIDsErr
+		}
+		return Result{Stdout: []byte("[]\n")}, f.registeredIDsErr
 	case strings.HasPrefix(script, "# read handoff state"):
 		return Result{Stdout: f.handoff}, nil
 	case releaseScript.MatchString(script):
