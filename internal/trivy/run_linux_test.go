@@ -1223,3 +1223,31 @@ func TestUpdateDistinguishesExecFailureFromDatabaseFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestScannerCleanTempRefusesSymlinkRoot(t *testing.T) {
+	outside := t.TempDir()
+	files := map[string]string{
+		filepath.Join(outside, "tmp", "scan-abandoned", "export.tar"): "outside export",
+		filepath.Join(outside, "cache", "db", "trivy.db"):             "outside database",
+	}
+	for path, value := range files {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := filepath.Join(t.TempDir(), "scanner")
+	if err := os.Symlink(outside, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Runner{Dir: root}).CleanTemp(); !errors.Is(err, ErrStorage) {
+		t.Errorf("CleanTemp() = %v, want storage refusal", err)
+	}
+	for path, value := range files {
+		if data, err := os.ReadFile(path); err != nil || string(data) != value {
+			t.Errorf("outside file changed: %s: %q, %v", path, data, err)
+		}
+	}
+}

@@ -1530,6 +1530,20 @@ func TestWorkerScansUnchangedImageAgainTomorrow(t *testing.T) {
 }
 
 func TestWorkerReclaimsOnlyAbandonedScannerTemporaryFiles(t *testing.T) {
+	t.Run("missing_scanner_root_is_not_created", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "missing")
+		w, _ := defaultWorkerFixture(t.TempDir(), 2, time.UTC, trivy.Runner{Dir: root})
+		if err := w.Load(time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)); err != nil {
+			t.Fatal(err)
+		}
+		if got := w.Snapshot(); got.Status != trivy.Pending {
+			t.Fatalf("missing scanner root health = %s/%s, want pending", got.Status, got.Reason)
+		}
+		if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cleanup created missing root: %v", err)
+		}
+	})
+
 	t.Run("reclaims_only_private_tmp_root", func(t *testing.T) {
 		workerDir := t.TempDir()
 		runnerDir := t.TempDir()

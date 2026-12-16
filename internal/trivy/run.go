@@ -235,8 +235,15 @@ func (r Runner) CleanTemp() error {
 	if err != nil {
 		return err
 	}
+	info, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.IsDir() {
+		return ErrStorage
+	}
 	tmpRoot := filepath.Join(root, "tmp")
-	info, err := os.Lstat(tmpRoot)
+	info, err = os.Lstat(tmpRoot)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
