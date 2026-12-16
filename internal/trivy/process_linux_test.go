@@ -86,6 +86,7 @@ func TestMain(m *testing.M) {
 			case "getioprio_mismatch":
 				getIOPrioFunc = func() (uintptr, error) { return 0, nil }
 			}
+			installTestScannerExec()
 			if handled, code := Child(os.Args[1:]); handled {
 				os.Exit(code)
 			}
@@ -199,6 +200,7 @@ func TestScannerChildEffectivePriorities(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
+	root, invTmp := prepareTestChildLayout(t, dir)
 	readyPath, readyFile := makeTestFIFO(t, dir, "ready")
 	holdPath, holdFile := makeTestFIFO(t, dir, "hold")
 	t.Cleanup(func() { _ = holdFile.Close() })
@@ -220,8 +222,9 @@ func TestScannerChildEffectivePriorities(t *testing.T) {
 	}
 	defer statusR.Close()
 
-	args := append([]string{childSentinel}, validTestUpdateArgs(dir)...)
+	args := append([]string{childSentinel}, validTestUpdateArgs(root)...)
 	cmd := exec.Command(selfExe, args...)
+	cmd.Dir = invTmp
 	cmd.ExtraFiles = []*os.File{statusW}
 	cmd.Env = []string{
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -327,6 +330,7 @@ func TestScannerRefusesEitherPriorityFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
+	root, invTmp := prepareTestChildLayout(t, dir)
 	sentinelPath := filepath.Join(dir, "started")
 	sentinelBin := filepath.Join(dir, "sentinel-trivy.sh")
 	script := fmt.Sprintf("#!/bin/sh\n: > %q\nexit \"${KEDGR_TEST_SENTINEL_EXIT:-0}\"\n", sentinelPath)
@@ -344,6 +348,7 @@ func TestScannerRefusesEitherPriorityFailure(t *testing.T) {
 		defer statusR.Close()
 
 		cmd := exec.Command(selfExe, append([]string{childSentinel}, extraArgs...)...)
+		cmd.Dir = invTmp
 		cmd.ExtraFiles = []*os.File{statusW}
 		env := []string{
 			"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -382,7 +387,7 @@ func TestScannerRefusesEitherPriorityFailure(t *testing.T) {
 	}
 	for _, fault := range faults {
 		t.Run("fault_"+fault, func(t *testing.T) {
-			code, status := runChild(t, validTestUpdateArgs(dir), fault, "0")
+			code, status := runChild(t, validTestUpdateArgs(root), fault, "0")
 			if code != priorityFailure {
 				t.Fatalf("exit code=%d, want %d", code, priorityFailure)
 			}
@@ -396,7 +401,7 @@ func TestScannerRefusesEitherPriorityFailure(t *testing.T) {
 	}
 
 	t.Run("scanner_exit_125_is_not_priority_failure", func(t *testing.T) {
-		code, status := runChild(t, validTestUpdateArgs(dir), "", strconv.Itoa(priorityFailure))
+		code, status := runChild(t, validTestUpdateArgs(root), "", strconv.Itoa(priorityFailure))
 		if code != priorityFailure {
 			t.Fatalf("exit code=%d, want %d", code, priorityFailure)
 		}
@@ -412,7 +417,7 @@ func TestScannerRefusesEitherPriorityFailure(t *testing.T) {
 		for _, bad := range [][]string{
 			{"version"},
 			{"image", "postgres:17-alpine"},
-			append(validTestUpdateArgs(dir), "--extra-flag"),
+			append(validTestUpdateArgs(root), "--extra-flag"),
 		} {
 			code, status := runChild(t, bad, "", "0")
 			if code != argFailure {

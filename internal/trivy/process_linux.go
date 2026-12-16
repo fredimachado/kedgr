@@ -9,9 +9,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -67,7 +70,9 @@ func Child(args []string) (handled bool, code int) {
 	}
 	prepareStatusFD()
 	trivyArgs := args[1:]
-	if !validateChildArgs(trivyArgs) {
+	cwd, err := unix.Getwd()
+	paths, valid := childLayout(trivyArgs, cwd)
+	if err != nil || !valid {
 		writeChildStatus(statusInvalidArgs)
 		return true, argFailure
 	}
@@ -78,11 +83,55 @@ func Child(args []string) (handled bool, code int) {
 	argv := make([]string, 0, 1+len(trivyArgs))
 	argv = append(argv, scannerBinary)
 	argv = append(argv, trivyArgs...)
-	if err := execBinaryFunc(scannerBinary, argv, os.Environ()); err != nil {
+	if err := execBinaryFunc(scannerBinary, argv, scannerEnv(paths, cwd)); err != nil {
 		writeChildStatus(statusExecFailed)
 		return true, execFailure
 	}
 	return true, execFailure
+}
+
+func childLayout(args []string, cwd string) (privatePaths, bool) {
+	if !validateChildArgs(args) {
+		return privatePaths{}, false
+	}
+	cache, config, ignore := args[3], args[7], args[9]
+	if len(args) == 26 {
+		cache, config, ignore = args[12], args[16], args[18]
+	}
+	root := filepath.Dir(cache)
+	paths := scannerPaths(root)
+	if cache != paths.cache || config != paths.config || ignore != paths.ignore {
+		return privatePaths{}, false
+	}
+	name := filepath.Base(cwd)
+	if filepath.Dir(cwd) != paths.tmp || !strings.HasPrefix(name, "scan-") || len(name) <= len("scan-") {
+		return privatePaths{}, false
+	}
+	validPath := func(path string, directory bool) bool {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return false
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid != uint32(os.Geteuid()) {
+			return false
+		}
+		if directory {
+			return info.IsDir() && info.Mode().Perm() == 0o700
+		}
+		return info.Mode().IsRegular() && info.Mode().Perm() == 0o600 && info.Size() == 0
+	}
+	for _, dir := range []string{root, paths.cache, paths.tmp, paths.home, paths.dockerConfig, paths.xdg, cwd} {
+		if !validPath(dir, true) {
+			return privatePaths{}, false
+		}
+	}
+	for _, file := range []string{paths.config, paths.ignore} {
+		if !validPath(file, false) {
+			return privatePaths{}, false
+		}
+	}
+	return paths, true
 }
 
 func setScannerPriority() error {

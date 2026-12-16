@@ -96,7 +96,7 @@ func TestRealTrivySmoke(t *testing.T) {
 	r := Runner{
 		Socket:   "unix://" + proxyPath,
 		Dir:      filepath.Join(t.TempDir(), "scanner"),
-		extraEnv: []string{"KEDGR_TEST_TRIVY_BIN=" + bin},
+		extraEnv: []string{"KEDGR_TEST_TRIVY_BIN=" + bin, "KEDGR_TEST_REAL_TRIVY=1"},
 	}
 	r.runProc = func(ctx context.Context, spec procSpec) procResult {
 		ctx, cancel := context.WithCancel(ctx)

@@ -150,13 +150,14 @@ func (r Runner) Update(ctx context.Context) error {
 	invCtx, cancel, flagDur := deriveTimeout(ctx, budget)
 	defer cancel()
 
+	paths := scannerPaths(root)
 	args := []string{
 		"image",
 		"--download-db-only",
-		"--cache-dir", filepath.Join(root, "cache"),
+		"--cache-dir", paths.cache,
 		"--docker-host", dockerHost,
-		"--config", filepath.Join(root, "trivy.yaml"),
-		"--ignorefile", filepath.Join(root, ".trivyignore"),
+		"--config", paths.config,
+		"--ignorefile", paths.ignore,
 		"--parallel", "1",
 		"--skip-version-check",
 		"--disable-telemetry",
@@ -199,6 +200,7 @@ func (r Runner) Scan(ctx context.Context, id string) ([]Finding, error) {
 	invCtx, cancel, flagDur := deriveTimeout(ctx, budget)
 	defer cancel()
 
+	paths := scannerPaths(root)
 	args := []string{
 		"image",
 		"--image-src", "docker",
@@ -207,10 +209,10 @@ func (r Runner) Scan(ctx context.Context, id string) ([]Finding, error) {
 		"--exit-code", "0",
 		"--skip-db-update",
 		"--list-all-pkgs=false",
-		"--cache-dir", filepath.Join(root, "cache"),
+		"--cache-dir", paths.cache,
 		"--docker-host", dockerHost,
-		"--config", filepath.Join(root, "trivy.yaml"),
-		"--ignorefile", filepath.Join(root, ".trivyignore"),
+		"--config", paths.config,
+		"--ignorefile", paths.ignore,
 		"--parallel", "1",
 		"--skip-version-check",
 		"--disable-telemetry",
@@ -288,13 +290,7 @@ func (r Runner) invoke(ctx context.Context, args []string) ([]byte, error) {
 		return nil, ErrStorage
 	}
 
-	env := []string{
-		"PATH=" + scannerPath,
-		"HOME=" + paths.home,
-		"TMPDIR=" + invTmp,
-		"DOCKER_CONFIG=" + paths.dockerConfig,
-		"XDG_CONFIG_HOME=" + paths.xdg,
-	}
+	env := scannerEnv(paths, invTmp)
 	if len(r.extraEnv) > 0 {
 		env = append(env, r.extraEnv...)
 	}
@@ -361,19 +357,37 @@ type privatePaths struct {
 	home         string
 	dockerConfig string
 	xdg          string
+	config       string
+	ignore       string
+}
+
+func scannerPaths(root string) privatePaths {
+	return privatePaths{
+		cache:        filepath.Join(root, "cache"),
+		tmp:          filepath.Join(root, "tmp"),
+		home:         filepath.Join(root, "home"),
+		dockerConfig: filepath.Join(root, "docker-config"),
+		xdg:          filepath.Join(root, "xdg"),
+		config:       filepath.Join(root, "trivy.yaml"),
+		ignore:       filepath.Join(root, ".trivyignore"),
+	}
+}
+
+func scannerEnv(paths privatePaths, invTmp string) []string {
+	return []string{
+		"PATH=" + scannerPath,
+		"HOME=" + paths.home,
+		"TMPDIR=" + invTmp,
+		"DOCKER_CONFIG=" + paths.dockerConfig,
+		"XDG_CONFIG_HOME=" + paths.xdg,
+	}
 }
 
 func prepareInvocationStorage(root string) (privatePaths, string, error) {
 	if err := ensurePrivateDir(root, true); err != nil {
 		return privatePaths{}, "", err
 	}
-	paths := privatePaths{
-		cache:        filepath.Join(root, "cache"),
-		tmp:          filepath.Join(root, "tmp"),
-		home:         filepath.Join(root, "home"),
-		dockerConfig: filepath.Join(root, "docker-config"),
-		xdg:          filepath.Join(root, "xdg"),
-	}
+	paths := scannerPaths(root)
 	for _, d := range []string{paths.cache, paths.tmp, paths.home, paths.dockerConfig, paths.xdg} {
 		if err := ensurePrivateDir(d, false); err != nil {
 			return privatePaths{}, "", err
@@ -384,8 +398,8 @@ func prepareInvocationStorage(root string) (privatePaths, string, error) {
 	if err != nil || len(entries) > 0 {
 		return privatePaths{}, "", ErrStorage
 	}
-	for _, name := range []string{"trivy.yaml", ".trivyignore"} {
-		if err := writeEmptyPrivateFile(filepath.Join(root, name)); err != nil {
+	for _, path := range []string{paths.config, paths.ignore} {
+		if err := writeEmptyPrivateFile(path); err != nil {
 			return privatePaths{}, "", err
 		}
 	}
