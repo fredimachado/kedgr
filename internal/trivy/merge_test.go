@@ -2700,6 +2700,40 @@ func TestMergeRetainedReplacementSurvivesRepeatedCollections(t *testing.T) {
 	}
 }
 
+func TestMergeDisconnectedReplacementKeepsPredecessorBesideEqualSeverity(t *testing.T) {
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	alpha := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(30), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-6003")}}})
+	beta := makeReport("beta", "node-b", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(10), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-6001")}}})
+	ev := Evidence{Servers: []Observation{
+		{Server: "alpha", NodeID: "node-a", Report: alpha, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(30)})},
+		{Server: "beta", NodeID: "node-b", Report: beta, Inventory: makeInventory("beta", "node-b", now, RunningPair{Workload: w, ImageID: imageID(10)})},
+	}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+	cp, err := Merge(Checkpoint{}, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initial := findAssessment(t, cp, w); len(initial.Findings) != 2 || !initial.Complete {
+		t.Fatalf("initial assessment = %+v", initial)
+	}
+	ev.Servers[1] = Observation{Server: "beta", NodeID: "node-c", Reason: "disconnected"}
+	for attempt := range 2 {
+		cp, err = Merge(cp, ev, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp, err = DecodeCheckpoint(encoded(t, cp), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := findAssessment(t, cp, w)
+		if a.Retained == nil || a.Retained.Severity != "critical" || !slices.Equal(a.Retained.ImageIDs, []string{imageID(10)}) || len(a.PendingIDs) != 0 || len(a.Findings) != 1 || a.Findings[0].ImageID != imageID(30) || a.Complete || a.Severity() != "critical" {
+			t.Fatalf("collection %d lost the disconnected predecessor's incident: %+v", attempt, a)
+		}
+	}
+}
+
 func TestMergeRetainedImageKeepsItsOwnSeverity(t *testing.T) {
 	cp, ev, now := replacementBesideCurrentFinding(t, "warning")
 	cp, err := Merge(cp, ev, now)

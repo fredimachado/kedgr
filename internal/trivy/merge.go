@@ -718,7 +718,7 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 
 	var retained *RetainedIncident
 	if hasPrev {
-		retained = unresolvedIncident(prev, findings, pendingIDs, complete)
+		retained = unresolvedIncident(prev, findings, complete)
 	}
 
 	lastOwners := workloadOwners(w, ev.Owners)
@@ -750,15 +750,14 @@ func previousFindingOnServer(prev Assessment, server string, pair RunningPair, f
 	return false
 }
 
-func unresolvedIncident(prev Assessment, current []Affected, pending []string, complete bool) *RetainedIncident {
+func unresolvedIncident(prev Assessment, current []Affected, complete bool) *RetainedIncident {
 	if complete {
 		return nil
 	}
 	currentRank := checkSeverityRank(findingsSeverity(current))
 	lowered := checkSeverityRank(prev.Severity()) > currentRank
-	if !lowered && len(pending) == 0 && prev.Retained == nil {
-		return nil
-	}
+	// A disappeared image stays unresolved during incomplete coverage even
+	// when no replacement ID is known yet, as for a disconnected new node.
 	ids := retainedImageIDs(prev, current)
 	if lowered {
 		// A still-current image can retain a more severe unresolved assessment.
