@@ -141,3 +141,17 @@ func TestTrivyHealthUsesScannerClock(t *testing.T) {
 		}
 	})
 }
+
+func TestTrivyHealthReportsConflictWithoutDiagnostics(t *testing.T) {
+	now := time.Date(2026, 12, 15, 2, 10, 0, 0, time.UTC)
+	cov := trivy.Coverage{Server: "alpha", NodeID: "node-a", Status: trivy.Failed, Reason: "conflicting report", LastSuccess: now.Add(-time.Minute), Next: now.Add(time.Hour)}
+	got := trivyHealth(cov, now)
+	t.Logf("captured Trivy health: %s: %s", got.State, got.Detail)
+	if got.State != monitor.Warning || got.Detail != "conflicting report; last success 2026-12-15T02:09:00Z; next run 2026-12-15T03:10:00Z" {
+		t.Errorf("conflict warning = %+v", got)
+	}
+	cov.Reason = "conflicting report: raw-private-evidence"
+	if got := trivyHealth(cov, now); got.State != monitor.Warning || strings.Contains(got.Detail, "raw-private-evidence") {
+		t.Errorf("diagnostic exposed: %+v", got)
+	}
+}

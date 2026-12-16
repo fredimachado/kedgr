@@ -227,7 +227,7 @@ func trivyHealth(c trivy.Coverage, now time.Time) monitor.Result {
 		state, reason = monitor.Warning, "coverage unavailable"
 		switch c.Reason {
 		case trivyscan.ReasonInventory, trivyscan.ReasonOwnershipUnavailable, trivyscan.ReasonPriority, trivyscan.ReasonDatabase, trivyscan.ReasonTimeout, trivyscan.ReasonInvalidReport, trivyscan.ReasonOutputLimit, trivyscan.ReasonInterruptedRun, trivyscan.ReasonUnavailableStorage,
-			"disconnected", "refused", "mismatch", "incompatible node", "unregistered", "missing report", "stale inventory", "overdue", "fresh scan required", "stale report":
+			"disconnected", "refused", "mismatch", "incompatible node", "unregistered", "missing report", "stale inventory", "overdue", "fresh scan required", "stale report", "conflicting report":
 			reason = c.Reason
 		}
 	case c.Status == trivy.Succeeded && (c.LastSuccess.IsZero() || c.Next.IsZero()):

@@ -3,6 +3,8 @@ package trivy
 import (
 	"bytes"
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -51,6 +53,7 @@ type Coverage struct {
 	// Slot and Next describe the last valid report observed, including a running scan.
 	Slot           time.Time `json:"slot,omitzero"`
 	ObservedStatus Status    `json:"observed_status,omitempty"`
+	ReportHash     string    `json:"report_hash,omitempty"`
 	LastSuccess    time.Time `json:"last_success"`
 	Next           time.Time `json:"next"`
 	RequireAfter   time.Time `json:"require_after"`
@@ -280,6 +283,17 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 		st.prevServerName = prevC.Server
 	}
 
+	comparison := prevV
+	if hasPrevC && prevC.Report.Slot.After(comparison.Slot) {
+		comparison.Slot = prevC.Report.Slot
+		comparison.ObservedStatus = Succeeded
+		comparison.ReportHash = ""
+	}
+	if hasPrevC && comparison.Slot.Equal(prevC.Report.Slot) && comparison.ReportHash == "" &&
+		(comparison.ObservedStatus == "" || comparison.ObservedStatus == Succeeded) {
+		comparison.ObservedStatus = Succeeded
+		comparison.ReportHash, _ = reportHash(prevC.Report) //nolint:errcheck // Checkpoint validation already marshaled this contribution successfully.
+	}
 	reqAfter := time.Time{}
 	lastSuccess := time.Time{}
 	nextSlot := time.Time{}
@@ -304,9 +318,6 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	}
 	nextPassed := !nextSlot.IsZero() && !now.Before(nextSlot)
 	wasFailed := hasPrevV && prevV.Status == Failed
-	if wasFailed && (nextPassed || obs.Server != st.prevServerName) && observedSlot.After(reqAfter) {
-		reqAfter = observedSlot
-	}
 
 	if obs.Reason == "" && obs.Inventory != nil &&
 		obs.Inventory.NodeID == obs.NodeID && obs.Inventory.Server == obs.Server &&
@@ -340,6 +351,7 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 			Reason:         safeReason(reason, "disconnected"),
 			Slot:           observedSlot,
 			ObservedStatus: prevV.ObservedStatus,
+			ReportHash:     prevV.ReportHash,
 			LastSuccess:    lastSuccess,
 			Next:           next,
 			RequireAfter:   reqAfter,
@@ -355,12 +367,26 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	case obs.Report.NodeID != obs.NodeID || obs.Report.Server != obs.Server || ValidateReport(*obs.Report, now.Add(ClockSkew)) != nil:
 		disconnect("invalid report", nextSlot)
 	case !st.invValid:
-		disconnect("stale inventory", obs.Report.Next)
-		st.coverage.Slot = obs.Report.Slot
+		disconnect("stale inventory", nextSlot)
 	default:
-		st.coverage.ObservedStatus = prevV.ObservedStatus
-		applyValidReport(&st, *obs.Report, hasPrevC, prevC, observedSlot, wasFailed, reqAfter, lastSuccess, now)
-		st.coverage.Slot = obs.Report.Slot
+		hash, reason := acceptReport(comparison, *obs.Report)
+		if reason != "" {
+			barrier := reqAfter
+			disconnect(reason, nextSlot)
+			st.coverage.RequireAfter = barrier
+			st.invValid = false
+			st.currentPairs = map[Workload]map[string]bool{}
+		} else {
+			if wasFailed && (nextPassed || obs.Server != st.prevServerName) && observedSlot.After(reqAfter) {
+				reqAfter = observedSlot
+			}
+			applyValidReport(&st, *obs.Report, hasPrevC, prevC, observedSlot, wasFailed, reqAfter, lastSuccess, now)
+			st.coverage.Slot = obs.Report.Slot.UTC()
+			st.coverage.Next = obs.Report.Next.UTC()
+			st.coverage.LastSuccess = st.coverage.LastSuccess.UTC()
+			st.coverage.ObservedStatus = obs.Report.Status
+			st.coverage.ReportHash = hash
+		}
 	}
 
 	var evidenceImages []Image
@@ -379,6 +405,46 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	return st
 }
 
+func reportHash(r Report) (string, error) {
+	r.Server = ""
+	r.Slot, r.Finished, r.Next, r.LastSuccess = r.Slot.UTC(), r.Finished.UTC(), r.Next.UTC(), r.LastSuccess.UTC()
+	data, err := json.Marshal(r)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func acceptReport(previous Coverage, r Report) (string, string) {
+	hash, err := reportHash(r)
+	if err != nil {
+		return "", "invalid report"
+	}
+	if r.Status == Pending {
+		if !previous.Slot.IsZero() {
+			return "", "stale report"
+		}
+		return hash, ""
+	}
+	if r.Slot.Before(previous.Slot) {
+		return "", "stale report"
+	}
+	if !r.Slot.Equal(previous.Slot) {
+		return hash, ""
+	}
+	if previous.ReportHash == hash {
+		return hash, ""
+	}
+	if previous.ObservedStatus == Running && (r.Status == Succeeded || r.Status == Failed) {
+		return hash, ""
+	}
+	if previous.ReportHash == "" && (previous.ObservedStatus == "" || previous.ObservedStatus == r.Status) {
+		return hash, ""
+	}
+	return "", "conflicting report"
+}
+
 func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contribution, observedSlot time.Time, wasFailed bool, reqAfter, lastSuccess, now time.Time) {
 	if wasFailed && !r.Slot.Equal(observedSlot) && observedSlot.After(reqAfter) {
 		reqAfter = observedSlot
@@ -387,24 +453,22 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 	case Pending:
 		if now.After(r.Next.Add(RunBudget)) {
 			st.coverage = Coverage{
-				Server:         st.server,
-				NodeID:         st.nodeID,
-				Status:         Failed,
-				ObservedStatus: r.Status,
-				Reason:         "overdue",
-				LastSuccess:    lastSuccess,
-				Next:           r.Next,
-				RequireAfter:   reqAfter,
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Failed,
+				Reason:       "overdue",
+				LastSuccess:  lastSuccess,
+				Next:         r.Next,
+				RequireAfter: reqAfter,
 			}
 		} else {
 			st.coverage = Coverage{
-				Server:         st.server,
-				NodeID:         st.nodeID,
-				Status:         Pending,
-				ObservedStatus: r.Status,
-				LastSuccess:    lastSuccess,
-				Next:           r.Next,
-				RequireAfter:   reqAfter,
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Pending,
+				LastSuccess:  lastSuccess,
+				Next:         r.Next,
+				RequireAfter: reqAfter,
 			}
 		}
 		st.healthy = false
@@ -412,27 +476,26 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 	case Failed:
 		if !hasPrevC && !r.LastSuccess.IsZero() && len(r.Images) > 0 {
 			st.retainedImages = r.Images
-			st.retainedAt = r.LastSuccess
+			st.retainedAt = r.LastSuccess.UTC()
 		}
 		if r.LastSuccess.After(lastSuccess) {
 			lastSuccess = r.LastSuccess
 		}
 		st.coverage = Coverage{
-			Server:         st.server,
-			NodeID:         st.nodeID,
-			Status:         Failed,
-			ObservedStatus: r.Status,
-			Reason:         r.Reason,
-			LastSuccess:    lastSuccess,
-			Next:           r.Next,
-			RequireAfter:   reqAfter,
+			Server:       st.server,
+			NodeID:       st.nodeID,
+			Status:       Failed,
+			Reason:       r.Reason,
+			LastSuccess:  lastSuccess,
+			Next:         r.Next,
+			RequireAfter: reqAfter,
 		}
 		st.healthy = false
 
 	case Running:
 		if !hasPrevC && !r.LastSuccess.IsZero() && len(r.Images) > 0 {
 			st.retainedImages = r.Images
-			st.retainedAt = r.LastSuccess
+			st.retainedAt = r.LastSuccess.UTC()
 		}
 		if r.LastSuccess.After(lastSuccess) {
 			lastSuccess = r.LastSuccess
@@ -441,85 +504,68 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 		overdue := now.After(r.Slot.Add(RunBudget)) || (hasSuccess && now.After(prevC.Report.Next.Add(RunBudget)))
 		if overdue {
 			st.coverage = Coverage{
-				Server:         st.server,
-				NodeID:         st.nodeID,
-				Status:         Failed,
-				ObservedStatus: r.Status,
-				Reason:         "overdue",
-				LastSuccess:    lastSuccess,
-				Next:           r.Next,
-				RequireAfter:   reqAfter,
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Failed,
+				Reason:       "overdue",
+				LastSuccess:  lastSuccess,
+				Next:         r.Next,
+				RequireAfter: reqAfter,
 			}
 			st.healthy = false
 			return
 		}
 		st.coverage = Coverage{
-			Server:         st.server,
-			NodeID:         st.nodeID,
-			Status:         Running,
-			ObservedStatus: r.Status,
-			LastSuccess:    lastSuccess,
-			Next:           r.Next,
-			RequireAfter:   reqAfter,
+			Server:       st.server,
+			NodeID:       st.nodeID,
+			Status:       Running,
+			LastSuccess:  lastSuccess,
+			Next:         r.Next,
+			RequireAfter: reqAfter,
 		}
 		st.healthy = hasSuccess && (reqAfter.IsZero() || prevC.Report.Slot.After(reqAfter))
 
 	case Succeeded:
-		if hasPrevC && r.Slot.Before(prevC.Report.Slot) {
-			st.coverage = Coverage{
-				Server:         st.server,
-				NodeID:         st.nodeID,
-				Status:         Failed,
-				ObservedStatus: st.coverage.ObservedStatus,
-				Reason:         "stale report",
-				LastSuccess:    prevC.Report.LastSuccess,
-				Next:           prevC.Report.Next,
-				RequireAfter:   reqAfter,
-			}
-			st.healthy = false
-			return
-		}
 		if !reqAfter.IsZero() && !r.Slot.After(reqAfter) {
 			if r.LastSuccess.After(lastSuccess) {
 				lastSuccess = r.LastSuccess
 			}
 			st.coverage = Coverage{
-				Server:         st.server,
-				NodeID:         st.nodeID,
-				Status:         Failed,
-				ObservedStatus: r.Status,
-				Reason:         "fresh scan required",
-				LastSuccess:    lastSuccess,
-				Next:           r.Next,
-				RequireAfter:   reqAfter,
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Failed,
+				Reason:       "fresh scan required",
+				LastSuccess:  lastSuccess,
+				Next:         r.Next,
+				RequireAfter: reqAfter,
 			}
 			st.healthy = false
 			return
 		}
-		st.contrib = Contribution{Server: st.server, NodeID: st.nodeID, Report: cloneReport(r)}
+		if !hasPrevC || !r.Slot.Equal(prevC.Report.Slot) {
+			st.contrib = Contribution{Server: st.server, NodeID: st.nodeID, Report: cloneReport(r)}
+		}
 		st.hasContrib = true
 		if now.After(r.Next.Add(RunBudget)) {
 			st.coverage = Coverage{
-				Server:         st.server,
-				NodeID:         st.nodeID,
-				Status:         Failed,
-				ObservedStatus: r.Status,
-				Reason:         "overdue",
-				LastSuccess:    r.LastSuccess,
-				Next:           r.Next,
-				RequireAfter:   reqAfter,
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Failed,
+				Reason:       "overdue",
+				LastSuccess:  r.LastSuccess,
+				Next:         r.Next,
+				RequireAfter: reqAfter,
 			}
 			st.healthy = false
 			return
 		}
 		st.coverage = Coverage{
-			Server:         st.server,
-			NodeID:         st.nodeID,
-			Status:         Succeeded,
-			ObservedStatus: r.Status,
-			LastSuccess:    r.LastSuccess,
-			Next:           r.Next,
-			RequireAfter:   time.Time{},
+			Server:       st.server,
+			NodeID:       st.nodeID,
+			Status:       Succeeded,
+			LastSuccess:  r.LastSuccess,
+			Next:         r.Next,
+			RequireAfter: time.Time{},
 		}
 		st.healthy = true
 	}
@@ -958,7 +1004,7 @@ func validateCheckpoint(cp Checkpoint, now time.Time) error {
 	}
 	seenCov := make(map[string]bool, len(cp.Coverage))
 	for _, cov := range cp.Coverage {
-		if !validServer(cov.Server, cov.NodeID) || seenCov[cov.NodeID] || !validCoverageStatus(cov.Status) || (cov.ObservedStatus != "" && !validCoverageStatus(cov.ObservedStatus)) || !validText(cov.Reason, maxReasonBytes, true) || cov.Slot.After(now) || (!cov.Slot.IsZero() && !cov.Next.After(cov.Slot)) || cov.LastSuccess.After(now) || cov.RequireAfter.After(now) {
+		if !validServer(cov.Server, cov.NodeID) || seenCov[cov.NodeID] || !validCoverageStatus(cov.Status) || !validObservedIdentity(cov) || (cov.ObservedStatus != "" && !validCoverageStatus(cov.ObservedStatus)) || !validText(cov.Reason, maxReasonBytes, true) || cov.Slot.After(now) || (!cov.Slot.IsZero() && !cov.Next.After(cov.Slot)) || cov.LastSuccess.After(now) || cov.RequireAfter.After(now) {
 			return errCheckpoint
 		}
 		seenCov[cov.NodeID] = true
@@ -974,6 +1020,15 @@ func validateCheckpoint(cp Checkpoint, now time.Time) error {
 		}
 	}
 	return nil
+}
+
+func validObservedIdentity(cov Coverage) bool {
+	if cov.ReportHash == "" {
+		return true
+	}
+	hash, err := hex.DecodeString(cov.ReportHash)
+	return cov.ObservedStatus != "" && err == nil && len(hash) == sha256.Size &&
+		hex.EncodeToString(hash) == cov.ReportHash && (cov.ObservedStatus == Pending) == cov.Slot.IsZero()
 }
 
 func validCoverageStatus(s Status) bool {
