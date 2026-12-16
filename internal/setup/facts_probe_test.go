@@ -116,6 +116,10 @@ func localtimeFragment(t *testing.T, path string) string {
 }
 
 func TestProbeCopiesBoundedLocaltime(t *testing.T) {
+	// The server probe targets Linux and depends on GNU stat and base64 flags.
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux probe tools")
+	}
 	root, tools := shellFixture(t)
 	newYork := goZoneTZif(t, "America/New_York")
 	zoneinfo := filepath.Join(root, "zoneinfo", "America")

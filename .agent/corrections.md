@@ -664,3 +664,11 @@
 - Proven: Restoring scalar --binary selection fails the foreign-last setup on lane c. Skipping registration coverage passes native ELF selection, then fails the agent-only enable refusal on lane c.
 - Existing violations: 2 scenario coverage gaps fixed, 0 baselined.
 - Follow-up: none.
+## 2026-12-16: Run Linux probe commands only on Linux
+
+- Rule: Tests executing Linux server probe fragments run only on Linux because BSD stat does not accept GNU stat's -c formatting option.
+- Level: 2. The runtime platform guard keeps the Linux assertions intact and avoids unsupported host-tool execution on macOS.
+- Enforced by: TestProbeCopiesBoundedLocaltime, matching the metadata probe test's platform boundary.
+- Proven: A BSD-compatible stat rejection reproduces the empty-rules failure; Linux runs every original assertion, and an emulated Darwin guard skips before executing the fragment.
+- Existing violations: 1 Linux-only probe execution test fixed, 0 baselined. Portable shell-fragment tests keep their existing host coverage.
+- Follow-up: macOS CI confirms the platform skip.
