@@ -2,6 +2,8 @@ package trivy
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -248,5 +250,154 @@ func TestFindingDetailIsBoundedAndSafe(t *testing.T) {
 	}
 	if got := Detail(nil, false); got != "0 critical, 0 high" {
 		t.Errorf("clean detail = %q", got)
+	}
+}
+
+func scanWithResults(t *testing.T, results string) []byte {
+	t.Helper()
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(scanReport(t, scanRecord("HIGH", "2")), &root); err != nil {
+		t.Fatal(err)
+	}
+	root["Results"] = json.RawMessage(results)
+	data := encoded(t, root)
+	if len(data) > MaxStdoutBytes || !json.Valid(data) || !bytes.Contains(data, []byte(imageID(1))) {
+		t.Fatal("scanner fixture must fit the byte limit and retain valid JSON and image identity")
+	}
+	return data
+}
+
+func scanResult(records string) string {
+	return `{"Target":"alpine","Class":"os-pkgs","Vulnerabilities":` + records + `}`
+}
+
+func TestParseImageCountsRawVulnerabilities(t *testing.T) {
+	for _, tc := range []struct {
+		severity, fixed string
+		want            int
+	}{{"HIGH", "2", 1}, {"LOW", "", 0}, {"HIGH", "", 0}} {
+		record := string(encoded(t, scanRecord(tc.severity, tc.fixed)))
+		for _, split := range []bool{false, true} {
+			for _, count := range []int{MaxFindings, MaxFindings + 1} {
+				t.Run(fmt.Sprintf("%s/fix=%s/split=%t/count=%d", tc.severity, tc.fixed, split, count), func(t *testing.T) {
+					first := count
+					if split {
+						first = count / 2
+					}
+					results := "[" + scanResult(jsonArray(record, first))
+					if split {
+						results += "," + scanResult(jsonArray(record, count-first))
+					}
+					data := scanWithResults(t, results+"]")
+					if bytes.Count(data, []byte(`"VulnerabilityID"`)) != count {
+						t.Fatal("fixture does not contain the intended raw vulnerability count")
+					}
+					got, err := ParseImage(data, imageID(1))
+					if count > MaxFindings {
+						if !errors.Is(err, errImageReport) || got != nil {
+							t.Fatalf("overflow returned %d findings, %v; want nil and %v", len(got), err, errImageReport)
+						}
+						return
+					}
+					if err != nil || got == nil || len(got) != tc.want {
+						t.Fatalf("at the limit: %+v, %v; want %d findings", got, err, tc.want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// The unchanged parser allocated 17.9 MB staging Results. Keep this ceiling
+// separate from the vulnerability limit so either staging regression is caught.
+const resultAllocationCeiling = 8 << 20
+
+func TestParseImageStreamsResults(t *testing.T) {
+	const empty = `{"Target":"alpine","Class":"os-pkgs"}`
+	record := string(encoded(t, scanRecord("HIGH", "2")))
+	valid := scanWithResults(t, "["+strings.Repeat(empty+",", MaxFindings)+scanResult("["+record+"]")+"]")
+	got, err := ParseImage(valid, imageID(1))
+	if err != nil || len(got) != 1 || got[0].Advisory != "GHSA-1234-abcd-5678" {
+		t.Fatalf("finding in the final result: %+v, %v", got, err)
+	}
+	const count = 131072
+	data := scanWithResults(t, "[null,"+strings.Repeat("{},", count-2)+"{}]")
+	if bytes.Count(data, []byte("null")) != 1 || bytes.Count(data, []byte("{}")) != count-1 {
+		t.Fatal("fixture must have one malformed result followed by tiny results")
+	}
+	allocated := allocatedBytes(t, func() { got, err = ParseImage(data, imageID(1)) })
+	t.Logf("bytes=%d results=%d allocated=%d ceiling=%d", len(data), count, allocated, resultAllocationCeiling)
+	if !errors.Is(err, errImageReport) || got != nil {
+		t.Fatalf("malformed first result: %+v, %v", got, err)
+	}
+	if allocated > resultAllocationCeiling {
+		t.Errorf("allocated %d bytes before refusing the first result; ceiling %d", allocated, resultAllocationCeiling)
+	}
+}
+
+// This ceiling must catch vulnerability staging even when Results stays streamed.
+const vulnerabilityAllocationCeiling = 4 << 20
+
+func TestParseImageBoundsVulnerabilityAllocation(t *testing.T) {
+	const count = 131072
+	data := scanWithResults(t, "["+scanResult(jsonArray("null", count))+"]")
+	if bytes.Count(data, []byte("null")) != count || bytes.Count(data, []byte(`"Class":"os-pkgs"`)) != 1 {
+		t.Fatal("fixture must contain one valid result with the intended vulnerability count")
+	}
+	if _, err := ParseImage(scanReport(t, scanRecord("HIGH", "2")), imageID(1)); err != nil {
+		t.Fatalf("warm valid decode: %v", err)
+	}
+	var got []Finding
+	var err error
+	allocated := allocatedBytes(t, func() { got, err = ParseImage(data, imageID(1)) })
+	t.Logf("bytes=%d vulnerabilities=%d allocated=%d ceiling=%d", len(data), count, allocated, vulnerabilityAllocationCeiling)
+	if !errors.Is(err, errImageReport) || got != nil {
+		t.Fatalf("excess vulnerability records: %+v, %v", got, err)
+	}
+	if allocated > vulnerabilityAllocationCeiling {
+		t.Errorf("allocated %d bytes refusing vulnerabilities; ceiling %d", allocated, vulnerabilityAllocationCeiling)
+	}
+}
+
+func TestParseImageLimitsOnlyScannerRecords(t *testing.T) {
+	record := string(encoded(t, scanRecord("HIGH", "2")))
+	good := scanWithResults(t, "["+scanResult("["+record+"]")+"]")
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(good, &root); err != nil {
+		t.Fatal(err)
+	}
+	root["Vulnerabilities"] = json.RawMessage(jsonArray("null", MaxFindings+1))
+	root["Other"] = json.RawMessage(`{"Results":[{"Vulnerabilities":` + jsonArray("null", MaxFindings+1) + `}]}`)
+	unrelated := encoded(t, root)
+	delete(root, "Results")
+	missing := encoded(t, root)
+	escapeKeys := func(data []byte) []byte {
+		data = bytes.ReplaceAll(data, []byte(`"Results"`), []byte(`"\u0052esults"`))
+		return bytes.ReplaceAll(data, []byte(`"Vulnerabilities"`), []byte(`"\u0056ulnerabilities"`))
+	}
+	const empty = `{"Target":"alpine","Class":"os-pkgs"}`
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want int
+	}{
+		{"unrelated arrays", unrelated, 1},
+		{"missing results", missing, 0},
+		{"empty results", scanWithResults(t, "[]"), 0},
+		{"missing vulnerabilities", scanWithResults(t, "["+empty+"]"), 0},
+		{"empty vulnerabilities", scanWithResults(t, "["+scanResult("[]")+"]"), 0},
+		{"many empty results", scanWithResults(t, jsonArray(empty, MaxImages+1)), 0},
+		{"escaped at limit", escapeKeys(scanWithResults(t, "["+scanResult(jsonArray(record, MaxFindings))+"]")), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseImage(tc.data, imageID(1))
+			if err != nil || got == nil || len(got) != tc.want {
+				t.Fatalf("scanner metadata and array control: %d findings, %v; want %d", len(got), err, tc.want)
+			}
+		})
+	}
+	over := escapeKeys(scanWithResults(t, "["+scanResult(jsonArray(record, MaxFindings+1))+"]"))
+	if got, err := ParseImage(over, imageID(1)); !errors.Is(err, errImageReport) || got != nil {
+		t.Fatalf("escaped overflow: %d findings, %v; want nil and %v", len(got), err, errImageReport)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -27,8 +28,10 @@ func ParseImage(data []byte, expectedID string) ([]Finding, error) {
 	if len(data) > MaxStdoutBytes || !utf8.Valid(data) || !imageDigest.MatchString(expectedID) {
 		return nil, errImageReport
 	}
-	root, err := scanObject(data, "SchemaVersion", "ArtifactType", "Metadata", "Results")
-	if err != nil {
+	var root map[string]json.RawMessage
+	limit := strictjson.ArrayLimit{Path: []string{"Results", "Vulnerabilities"}, Max: MaxFindings}
+	if strictjson.UnmarshalWithLimits(data, &root, limit) != nil || root == nil ||
+		checkScanKeys(root, "SchemaVersion", "ArtifactType", "Metadata", "Results") != nil {
 		return nil, errImageReport
 	}
 	var schema int
@@ -47,42 +50,38 @@ func ParseImage(data []byte, expectedID string) ([]Finding, error) {
 	if err != nil || id != expectedID {
 		return nil, errImageReport
 	}
-	results, err := scanArray(root, "Results")
-	if err != nil {
-		return nil, errImageReport
-	}
 	byKey := map[[3]string]Finding{}
-	for _, data := range results {
+	err = scanArray(root["Results"], func(data json.RawMessage) error {
 		result, err := scanObject(data, "Target", "Class", "Vulnerabilities")
 		if err != nil {
-			return nil, errImageReport
+			return errImageReport
 		}
 		target, err := scanString(result, "Target", false)
 		if err != nil || !validText(target, MaxStdoutBytes, false) {
-			return nil, errImageReport
+			return errImageReport
 		}
 		class, err := scanString(result, "Class", false)
 		if err != nil || (class != "os-pkgs" && class != "lang-pkgs") {
-			return nil, errImageReport
+			return errImageReport
 		}
-		records, err := scanArray(result, "Vulnerabilities")
-		if err != nil {
-			return nil, errImageReport
-		}
-		for _, record := range records {
+		return scanArray(result["Vulnerabilities"], func(record json.RawMessage) error {
 			f, err := scanFinding(record)
 			if err != nil {
-				return nil, errImageReport
+				return errImageReport
 			}
 			key := [3]string{f.Advisory, f.Package, f.Installed}
 			if previous, ok := byKey[key]; ok {
 				f, err = combineFinding(previous, f)
 				if err != nil {
-					return nil, errImageReport
+					return errImageReport
 				}
 			}
 			byKey[key] = f
-		}
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, errImageReport
 	}
 	findings := make([]Finding, 0, len(byKey))
 	for _, f := range byKey {
@@ -90,28 +89,29 @@ func ParseImage(data []byte, expectedID string) ([]Finding, error) {
 			findings = append(findings, f)
 		}
 	}
-	if len(findings) > MaxFindings {
-		return nil, errImageReport
-	}
 	slices.SortFunc(findings, compareFinding)
 	return findings, nil
 }
 
-// scanObject checks the entire JSON tree for duplicates, while unrelated Trivy
-// members remain allowed. A case alias must not turn a finding array into absence.
+// scanObject reads a subtree already checked by ParseImage's strict walk.
+// A case alias must not turn a finding array into absence.
 func scanObject(data []byte, keys ...string) (map[string]json.RawMessage, error) {
 	var object map[string]json.RawMessage
-	if strictjson.Unmarshal(data, &object) != nil || object == nil || len(bytes.TrimSpace(data)) == 0 || bytes.TrimSpace(data)[0] != '{' {
+	if json.Unmarshal(data, &object) != nil || object == nil || checkScanKeys(object, keys...) != nil {
 		return nil, errImageReport
 	}
+	return object, nil
+}
+
+func checkScanKeys(object map[string]json.RawMessage, keys ...string) error {
 	for key := range object {
 		for _, known := range keys {
 			if key != known && strings.EqualFold(key, known) {
-				return nil, errImageReport
+				return errImageReport
 			}
 		}
 	}
-	return object, nil
+	return nil
 }
 func scanString(object map[string]json.RawMessage, key string, optional bool) (string, error) {
 	data, ok := object[key]
@@ -124,16 +124,32 @@ func scanString(object map[string]json.RawMessage, key string, optional bool) (s
 	}
 	return text, nil
 }
-func scanArray(object map[string]json.RawMessage, key string) ([]json.RawMessage, error) {
-	data, ok := object[key]
-	if !ok {
-		return nil, nil
+func scanArray(data json.RawMessage, visit func(json.RawMessage) error) error {
+	if len(data) == 0 {
+		return nil
 	}
-	var records []json.RawMessage
-	if json.Unmarshal(data, &records) != nil || records == nil {
-		return nil, errImageReport
+	dec := json.NewDecoder(bytes.NewReader(data))
+	start, err := dec.Token()
+	if err != nil || start != json.Delim('[') {
+		return errImageReport
 	}
-	return records, nil
+	var record json.RawMessage
+	for dec.More() {
+		if err := dec.Decode(&record); err != nil {
+			return errImageReport
+		}
+		if err := visit(record); err != nil {
+			return err
+		}
+	}
+	end, err := dec.Token()
+	if err != nil || end != json.Delim(']') {
+		return errImageReport
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errImageReport
+	}
+	return nil
 }
 func scanFinding(data []byte) (Finding, error) {
 	object, err := scanObject(data, "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Severity")
