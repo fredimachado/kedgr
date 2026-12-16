@@ -81,16 +81,45 @@ func (h *Host) trivySnapshot() trivy.Checkpoint {
 	return h.trivyCol.snapshot()
 }
 
+func emptyTrivyCheckpoint() trivy.Checkpoint {
+	return trivy.Checkpoint{Version: 1, Contributions: []trivy.Contribution{}, Assessments: []trivy.Assessment{}, Coverage: []trivy.Coverage{}}
+}
+
 func (h *Host) clearDisabledTrivyCheckpoint(ctx context.Context) {
 	if h == nil || h.cluster == nil || h.cluster.store == nil {
 		return
 	}
-	dctx, cancel := context.WithTimeout(ctx, trivyStoreTimeout)
-	defer cancel()
-	if err := h.cluster.store.DeleteTrivyCheckpoint(dctx); err != nil {
-		if h.log != nil {
-			h.log.WarnContext(ctx, "cannot clear trivy checkpoint")
+	for range 2 {
+		if ctx.Err() != nil {
+			return
 		}
+		dctx, cancel := context.WithTimeout(ctx, trivyStoreTimeout)
+		var err error
+		if h.trivyDeleteCheck != nil {
+			err = h.trivyDeleteCheck(dctx)
+		}
+		if err == nil {
+			err = h.cluster.store.DeleteTrivyCheckpoint(dctx)
+		}
+		cancel()
+		if err == nil {
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	encoded, err := json.Marshal(emptyTrivyCheckpoint())
+	if err == nil {
+		_, err = trivy.DecodeCheckpoint(encoded, trivyValidationNow(trivy.Now()))
+	}
+	if err == nil {
+		wctx, cancel := context.WithTimeout(ctx, trivyStoreTimeout)
+		err = h.cluster.store.PutTrivyCheckpoint(wctx, encoded)
+		cancel()
+	}
+	if err != nil && h.log != nil {
+		h.log.WarnContext(ctx, "cannot clear trivy checkpoint")
 	}
 }
 
@@ -118,8 +147,12 @@ func (h *Host) initTrivy(ctx context.Context) {
 		case err == nil:
 			cp, decErr := trivy.DecodeCheckpoint(data, trivyValidationNow(now))
 			if decErr == nil {
-				col.current = cloneCheckpoint(cp)
-				col.hasCurrent = true
+				if len(cp.Coverage) == 0 && len(cp.Contributions) == 0 && len(cp.Assessments) == 0 {
+					col.requireAfter = now
+				} else {
+					col.current = cloneCheckpoint(cp)
+					col.hasCurrent = true
+				}
 			} else {
 				col.storageFail = true
 				col.requireAfter = now
@@ -264,11 +297,7 @@ func (c *trivyCollector) startLocal(ctx context.Context) {
 }
 
 func (h *Host) startTrivy(ctx context.Context) {
-	if h == nil {
-		return
-	}
-	if h.trivyCfg == nil {
-		h.clearDisabledTrivyCheckpoint(ctx)
+	if h == nil || h.trivyCfg == nil {
 		return
 	}
 	if h.trivyCollectorDone != nil {

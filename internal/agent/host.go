@@ -42,6 +42,7 @@ type Host struct {
 	trivyScanner       trivyscan.Scanner
 	trivyLocation      *time.Location
 	trivyOnCollect     func()
+	trivyDeleteCheck   func(context.Context) error
 	trivyCol           *trivyCollector
 	trivyCancel        context.CancelFunc
 	trivyWorkerDone    chan struct{}

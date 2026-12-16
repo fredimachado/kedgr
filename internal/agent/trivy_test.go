@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -3537,4 +3539,220 @@ func TestCheckpointHistoricalOwnersRoundTrip(t *testing.T) {
 	}
 	h = reopen()
 	assertRetirement(t, h, w, false)
+}
+
+func trivyStartupFixture(t *testing.T) (func(bool) *Host, *sql.DB, trivy.Workload) {
+	t.Helper()
+	env := scope.ID{Project: "shop", Environment: "prod"}
+	sh, f := hostedFile(t, env)
+	f.Server = "box"
+	slot := trivy.Now().UTC().Add(-2 * time.Hour).Truncate(time.Hour)
+	cfg := &trivy.Config{Hour: trivy.Hour(slot.Hour())}
+	f.Cluster.Trivy = cfg
+	local := newTrivySyncHost("node1aaaaaaaaaaaaaaaaaaaa")
+	local.setRunning("web", trivyImgA, swarmLabels(env, "api", "web", "service1", "adopted-service", "task1"))
+	cl := &trivyTestCluster{nodes: []engine.Node{{ID: local.nodeID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}}, services: map[string]engine.ServiceSnapshot{"adopted-service": serviceSnap("service1", "adopted-service")}}
+	hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh.Engine = engine.Assemble(cl, hs)
+	scanner := newTrivyFakeScanner()
+	open := func(enabled bool) *Host {
+		selected := f
+		if !enabled {
+			selected.Cluster.Trivy = nil
+		}
+		h, err := Open(sh, selected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(h.Close)
+		h.trivyScanner = scanner
+		h.trivyLocation = time.UTC
+		return h
+	}
+	h := open(true)
+	recordStoredReleases(t, h.runtimes[env].deployment.Store, "seed", `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`, []state.Binding{{App: "api", Role: "web", Unit: 1, Name: "adopted-service", ServiceID: "service1"}})
+	w := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+	r := trivy.Report{Version: 1, Server: "box", NodeID: local.nodeID, Slot: slot, Finished: slot.Add(time.Minute), LastSuccess: slot.Add(time.Minute), Next: slot.Add(24 * time.Hour), Status: trivy.Succeeded, Images: []trivy.Image{{ID: trivyImgA, Owners: []trivy.Workload{w}, Findings: []trivy.Finding{}}}}
+	inv := trivy.InventorySnapshot{Server: "box", NodeID: local.nodeID, ObservedAt: trivy.Now().UTC(), Pairs: []trivy.RunningPair{{Workload: w, ImageID: trivyImgA}}}
+	cp, err := trivy.Merge(trivy.Checkpoint{}, trivy.Evidence{Servers: []trivy.Observation{{Server: "box", NodeID: local.nodeID, Report: &r, Inventory: &inv}}, Owners: []trivy.Owner{{Workload: w, ServiceID: "service1", ServiceName: "adopted-service"}}, OwnershipComplete: true}, trivy.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.cluster.store.PutTrivyCheckpoint(t.Context(), mustJSON(t, cp)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(h.trivyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.trivyDir, "state.json"), mustJSON(t, map[string]any{"version": 1, "claimed": slot, "report": r}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.Close()
+	db, err := sql.Open("sqlite", filepath.Join(f.Cluster.StateDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return open, db, w
+}
+
+func assertDisabledTrivyStartup(t *testing.T, h *Host) {
+	t.Helper()
+	synctest.Wait()
+	if h.trivyCol != nil || h.trivyWorkerDone != nil || h.trivyCollectorDone != nil || len(h.trivyScanner.(*trivyFakeScanner).scans()) != 0 {
+		t.Fatal("disabled startup initiated Trivy work")
+	}
+}
+
+func TestDisabledStartupRetriesTrivyCheckpointDeletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		open, _, _ := trivyStartupFixture(t)
+		h := open(false)
+		var attempts []context.Context
+		h.trivyDeleteCheck = func(ctx context.Context) error {
+			attempts = append(attempts, ctx)
+			deadline, ok := ctx.Deadline()
+			if !ok || deadline.Sub(trivy.Now()) != trivyStoreTimeout {
+				t.Error("delete attempt lacks fresh bounded context")
+			}
+			if len(attempts) == 1 {
+				return errors.New("transient private failure")
+			}
+			return nil
+		}
+		if err := h.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(attempts) != 2 {
+			t.Errorf("delete attempts = %d, want 2", len(attempts))
+		}
+		if len(attempts) == 2 && attempts[0] == attempts[1] {
+			t.Error("retry reused canceled context")
+		}
+		for _, ctx := range attempts {
+			if ctx.Err() != context.Canceled {
+				t.Error("attempt context not canceled promptly")
+			}
+		}
+		if _, err := h.cluster.store.TrivyCheckpoint(t.Context()); !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("checkpoint after retry = %v, want absent", err)
+		}
+		assertDisabledTrivyStartup(t, h)
+	})
+}
+
+func TestDisabledStartupInvalidatesWhenDeleteKeepsFailing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		open, db, w := trivyStartupFixture(t)
+		if _, err := db.Exec(`CREATE TRIGGER refuse_delete BEFORE DELETE ON trivy_checkpoint BEGIN SELECT RAISE(ABORT,'private delete diagnostic'); END`); err != nil {
+			t.Fatal(err)
+		}
+		disabled := open(false)
+		if err := disabled.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		assertDisabledTrivyStartup(t, disabled)
+		cp := persistedTrivyCheckpoint(t, disabled)
+		if len(cp.Contributions) != 0 || len(cp.Assessments) != 0 || len(cp.Coverage) != 0 {
+			t.Errorf("disabled fallback retained old evidence: %+v", cp)
+		}
+		disabled.Close()
+		h := open(true)
+		h.initTrivy(t.Context())
+		if h.trivyCol.requireAfter.IsZero() || h.trivyCol.hasCurrent {
+			t.Error("empty fallback did not establish fresh-success barrier")
+		}
+		h.trivyCol.collect(t.Context())
+		a, ok := findAssessment(h.trivyCol.snapshot(), w)
+		if !ok || a.Complete || a.Severity() == "ok" {
+			t.Errorf("old report trusted after fallback: %+v", a)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); h.trivyCol.local.Run(ctx) }()
+		t.Cleanup(func() { cancel(); waitEvent(t, done, "fresh worker shutdown") })
+		next := h.trivyCol.local.Snapshot().Next
+		if err := trivy.WaitUntil(t.Context(), next); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h.trivyCol.collect(t.Context())
+		a, ok = findAssessment(h.trivyCol.snapshot(), w)
+		if !ok || !a.Complete || a.Severity() != "ok" {
+			t.Errorf("fresh slot did not restore coverage: %+v", a)
+		}
+	})
+}
+
+func TestDisabledStartupContinuesWhenInvalidationFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		open, db, _ := trivyStartupFixture(t)
+		for _, action := range []string{"DELETE", "INSERT", "UPDATE"} {
+			if _, err := db.Exec(`CREATE TRIGGER refuse_` + action + ` BEFORE ` + action + ` ON trivy_checkpoint BEGIN SELECT RAISE(ABORT,'private invalidation diagnostic'); END`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h := open(false)
+		before, err := h.cluster.store.TrivyCheckpoint(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var output bytes.Buffer
+		h.log = slog.New(slog.NewJSONHandler(&output, nil))
+		if err := h.Start(t.Context()); err != nil {
+			t.Fatalf("disabled startup unavailable: %v", err)
+		}
+		assertDisabledTrivyStartup(t, h)
+		after, err := h.cluster.store.TrivyCheckpoint(t.Context())
+		if err != nil || !bytes.Equal(before, after) {
+			t.Errorf("failed invalidation changed old evidence: %v", err)
+		}
+		h.Close()
+		found := false
+		dec := json.NewDecoder(&output)
+		for {
+			var record map[string]any
+			err := dec.Decode(&record)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if record["msg"] == "cannot clear trivy checkpoint" {
+				found = true
+				t.Logf("captured disabled warning: %+v", record)
+			}
+		}
+		if !found || strings.Contains(output.String(), "private invalidation diagnostic") {
+			t.Errorf("fixed invalidation warning missing or leaked cause: %s", output.String())
+		}
+		for _, action := range []string{"DELETE", "INSERT", "UPDATE"} {
+			if _, err := db.Exec(`DROP TRIGGER refuse_` + action); err != nil {
+				t.Fatal(err)
+			}
+		}
+		next := open(false)
+		if err := next.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := next.cluster.store.TrivyCheckpoint(t.Context()); !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("later disabled startup did not clear old evidence: %v", err)
+		}
+	})
+}
+
+func TestEnabledRestartKeepsNonemptyTrivyCheckpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		open, _, w := trivyStartupFixture(t)
+		h := open(true)
+		h.initTrivy(t.Context())
+		a, ok := findAssessment(h.trivyCol.snapshot(), w)
+		if !ok || !a.Complete || a.Severity() != "ok" || !h.trivyCol.requireAfter.IsZero() {
+			t.Errorf("enabled restart invalidated successful evidence: %+v, requireAfter %v", a, h.trivyCol.requireAfter)
+		}
+	})
 }
