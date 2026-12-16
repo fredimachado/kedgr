@@ -1185,7 +1185,9 @@ func TestWorkerPreservesSuccessOnEveryFailure(t *testing.T) {
 				if err != nil {
 					t.Fatalf("loadRecord() = %v", err)
 				}
-				if !rec.Report.LastSuccess.Equal(priorSuccess) || rec.Report.Reason != tc.wantReason || len(rec.Report.Images) != 1 {
+				if rec.Report.Status != trivy.Failed || !rec.Claimed.Equal(day2) || !rec.Report.Slot.Equal(day2) ||
+					!rec.Report.LastSuccess.Equal(priorSuccess) || rec.Report.Reason != tc.wantReason || len(rec.Report.Images) != 1 ||
+					rec.Report.Images[0].ID != priorImages[0].ID || !slices.Equal(rec.Report.Images[0].Findings, priorImages[0].Findings) {
 					t.Fatalf("persisted record = %+v, want preserved success and reason %q", rec.Report, tc.wantReason)
 				}
 			})

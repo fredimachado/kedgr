@@ -296,14 +296,57 @@ func TestDatabaseAndImageUseSamePriorityPath(t *testing.T) {
 		t.Fatalf("invalid IDs launched %d extra invocations", len(after)-2)
 	}
 
-	// Verify mismatched Metadata.ImageID in report is rejected as invalid report.
-	rMismatch := r
-	rMismatch.extraEnv = append(slices.Clone(r.extraEnv),
-		fmt.Sprintf(`KEDGR_TEST_STDOUT_LITERAL={"SchemaVersion":2,"ArtifactType":"container_image","Metadata":{"ImageID":%q}}`, testImageID2),
-	)
-	if _, err := rMismatch.Scan(context.Background(), testImageID); !errors.Is(err, ErrInvalidReport) {
-		t.Fatalf("mismatched report ID: err=%v, want %v", err, ErrInvalidReport)
-	}
+	t.Run("refuses_actionable_report_for_another_image", func(t *testing.T) {
+		const other = "sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7"
+		data := pinnedReport(t, "vulnerable")
+		var fixture struct {
+			Metadata struct {
+				ImageID string `json:"ImageID"`
+			} `json:"Metadata"`
+		}
+		if err := json.Unmarshal(data, &fixture); err != nil {
+			t.Fatal(err)
+		}
+		if fixture.Metadata.ImageID != other || other == testImageID {
+			t.Fatalf("fixture image=%q, want distinct replacement %q", fixture.Metadata.ImageID, other)
+		}
+		accepted, ownErr := ParseImage(data, other)
+		want := []Finding{
+			{Advisory: "CVE-2025-68121", Package: "stdlib", Installed: "v1.24.6", Fixed: "1.24.13, 1.25.7, 1.26.0-rc.3", Severity: "CRITICAL"},
+			{Advisory: "CVE-2026-140044", Package: "busybox", Installed: "1.37.0-r31", Fixed: "1.37.0-r32", Severity: "HIGH"},
+		}
+		if ownErr != nil || !slices.Equal(accepted, want) {
+			t.Fatalf("fixture's own image: findings=%+v error=%v, want %+v", accepted, ownErr, want)
+		}
+
+		before := len(readRecords(t, recFile))
+		var scannerResult procResult
+		scannerRuns := 0
+		rMismatch := r
+		rMismatch.extraEnv = append(slices.Clone(r.extraEnv), "KEDGR_TEST_STDOUT_LITERAL="+string(data))
+		rMismatch.runProc = func(ctx context.Context, spec procSpec) procResult {
+			scannerRuns++
+			scannerResult = runOSProcess(ctx, spec)
+			return scannerResult
+		}
+		got, scanErr := rMismatch.Scan(context.Background(), testImageID)
+		if scannerRuns != 1 || scannerResult.waitErr != nil || scannerResult.exitCode != 0 ||
+			scannerResult.childStatus != 0 || scannerResult.overflow || scannerResult.pipeTimeout || !bytes.Equal(scannerResult.stdout, data) {
+			t.Fatalf("scanner did not return the complete fixture normally: runs=%d result=%+v", scannerRuns, scannerResult)
+		}
+		after := readRecords(t, recFile)
+		if len(after) != before+1 {
+			t.Fatalf("mismatch scan recorded %d invocations, want 1", len(after)-before)
+		}
+		args := after[before].Args
+		if len(args) != 26 || args[25] != testImageID {
+			t.Fatalf("mismatch scan requested args=%v, want original image %s", args, testImageID)
+		}
+		if got != nil || scanErr != ErrInvalidReport {
+			t.Fatalf("mismatched actionable report: findings=%+v error=%v, want nil, %v", got, scanErr, ErrInvalidReport)
+		}
+		t.Logf("scanner exited 0 for requested %s; report identifies %s with %d actionable findings; runner refused it", testImageID, other, len(accepted))
+	})
 
 	// Verify one-at-a-time execution on the same Runner.Dir.
 	t.Run("one_at_a_time", func(t *testing.T) {
