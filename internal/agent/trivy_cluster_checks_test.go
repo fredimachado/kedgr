@@ -356,6 +356,10 @@ func TestCollectorRestartDoesNotAlertBeforeScheduleRefresh(t *testing.T) {
 					want = monitor.Warning
 				}
 				assertTrivyJoinRow(t, h, checked, want)
+				row := cutoverCheck(t, h.cluster, "trivy:worker1")
+				if fail && (!strings.HasPrefix(row.Detail, "disconnected;") || !strings.Contains(row.Detail, remoteReport.Next.Format(time.RFC3339))) {
+					t.Errorf("failed startup refresh hid its reason in persisted monitor detail: %s", row.Detail)
+				}
 				// Changing collection health must remain visible even if the original deadline was overdue.
 				effective := h.trivyCol.snapshot()
 				cov, ok := findCoverage(effective, remote.nodeID)
@@ -371,6 +375,9 @@ func TestCollectorRestartDoesNotAlertBeforeScheduleRefresh(t *testing.T) {
 					if strings.Contains(delivery.text, "trivy:worker1") {
 						messages++
 						t.Logf("captured schedule delivery: %s", delivery.text)
+						if fail && (!strings.Contains(delivery.text, "trivy:worker1: disconnected;") || strings.Contains(delivery.text, "overdue")) {
+							t.Errorf("failed startup refresh notification hid its reason: %s", delivery.text)
+						}
 					}
 				}
 				if (!fail && messages != 0) || (fail && messages != 1) {

@@ -221,8 +221,6 @@ func (c *Cluster) trivyChecks() ([]monitor.Check, bool) {
 func trivyHealth(c trivy.Coverage, now time.Time) monitor.Result {
 	state, reason := monitor.Unknown, "pending"
 	switch {
-	case !c.Next.IsZero() && now.After(c.Next.Add(trivy.RunBudget)):
-		state, reason = monitor.Warning, "overdue"
 	case c.Status == trivy.Failed:
 		state, reason = monitor.Warning, "coverage unavailable"
 		switch c.Reason {
@@ -230,6 +228,8 @@ func trivyHealth(c trivy.Coverage, now time.Time) monitor.Result {
 			"disconnected", "refused", "mismatch", "incompatible node", "unregistered", "missing report", "stale inventory", "overdue", "fresh scan required", "stale report", "conflicting report":
 			reason = c.Reason
 		}
+	case !c.Next.IsZero() && now.After(c.Next.Add(trivy.RunBudget)):
+		state, reason = monitor.Warning, "overdue"
 	case c.Status == trivy.Succeeded && (c.LastSuccess.IsZero() || c.Next.IsZero()):
 		state, reason = monitor.Warning, "invalid report"
 	case c.Status == trivy.Succeeded && !c.RequireAfter.IsZero():

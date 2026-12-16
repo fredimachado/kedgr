@@ -681,3 +681,10 @@
 - Proven: Both tests failed with the original launcher, pass with build.Default.GOROOT, and fail when the launcher is restored. A Linux strace records the parent exiting before the sidecar creates telemetry/upload under the isolated config directory.
 - Existing violations: 2 fixture launches removed, 0 baselined; these were the only go env GOROOT test-helper commands found under internal.
 - Follow-up: macOS CI confirms the cleanup failure is resolved.
+## 2026-12-16: Show Trivy collection failures before expired schedules
+- Rule: In Trivy scanner health, preserve an established collection failure reason ahead of an expired next occurrence, because a failed startup refresh must show the actual failure to the operator.
+- Level: 2. Coverage status and schedule are runtime facts; changing their public shape is unnecessary, and the persisted monitor and notifier regression detects incorrect precedence.
+- Enforced by: TestCollectorRestartDoesNotAlertBeforeScheduleRefresh in internal/agent/trivy_cluster_checks_test.go.
+- Proven: The failed-refresh case showed overdue in both the stored monitor detail and notification before the fix. Restoring deadline-first ordering fails both assertions; failure-first ordering shows disconnected and passes.
+- Existing violations: 1 shared health decision fixed, 0 baselined. All Trivy cluster checks use that decision.
+- Follow-up: none.
