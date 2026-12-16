@@ -31,7 +31,7 @@ import (
 )
 
 const setupUsage = "usage: kedgr setup -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME] [--listen ADDRESS:PORT] [--network NAME] [--protected]\n" +
-	"                    [--manifest-dir DIR] [--binary PATH] [--key-file PATH] [--new-token] [--show-token] [--config PATH]\n" +
+	"                    [--manifest-dir DIR] [--binary PATH]... [--key-file PATH] [--new-token] [--show-token] [--config PATH]\n" +
 	"                    [--no-install-docker] [--cluster-alerts FILE|none] [--enable-trivy [--trivy-hour H] | --disable-trivy]\n" +
 	"                    [--dry-run] [--json] [--verbose]\n" +
 	"       kedgr setup --cluster-secret NAME -e ENV [--host USER@SERVER | --server NAME | --local]\n" +
@@ -214,6 +214,11 @@ func runSetupWithContext(ctx context.Context, args []string, out, errout io.Writ
 		return runSetupClusterSecret(ctx, f, from, os.Stdin, out, errout)
 	}
 	targets := setupTargets(f, from.manifest)
+	for _, target := range targets {
+		if target.isNode {
+			f.nodeTargets = append(f.nodeTargets, target)
+		}
+	}
 	where := "on " + targets[0].host
 	if targets[0].local {
 		where = "on this server"
@@ -322,10 +327,7 @@ func runSetupTarget(ctx context.Context, f setupFlags, from setupFrom, target se
 			opts.TrivyFromAgentGiven = true
 		}
 		opts.DefaultListenIP = target.defaultListenIP
-		opts.Binary, opts.NoInstallDocker = setup.BinarySet{}, f.noInstall
-		if f.binary != "" {
-			opts.Binary = setup.LocalBinaries(f.binary)
-		}
+		opts.Binary, opts.NoInstallDocker = f.binary, f.noInstall
 		opts.Build, opts.ReleaseURL = setupBuild(), os.Getenv("KEDGR_RELEASE_URL")
 	default:
 		if target.server != "" {
@@ -346,12 +348,12 @@ func runSetupTarget(ctx context.Context, f setupFlags, from setupFrom, target se
 		opts.ListenIP, opts.ListenPort, opts.DefaultListenIP = f.listenIP, f.listenPort, target.defaultListenIP
 		opts.Server = target.server
 		opts.Labels = target.labels
-		opts.Binary, opts.KeyFile, opts.NewToken, opts.NoInstallDocker = setup.BinarySet{}, f.keyFile, f.newToken, f.noInstall
-		if f.binary != "" {
-			opts.Binary = setup.LocalBinaries(f.binary)
-		}
+		opts.Binary, opts.KeyFile, opts.NewToken, opts.NoInstallDocker = f.binary, f.keyFile, f.newToken, f.noInstall
 		opts.Build, opts.ReleaseURL, opts.Doctor = setupBuild(), os.Getenv("KEDGR_RELEASE_URL"), setupDoctor
 		opts.Tokens = agentclient.Tokens(ctx)
+		for _, node := range f.nodeTargets {
+			opts.NodeRunners = append(opts.NodeRunners, func() (setup.Runner, error) { return newSetupRunner(node.host, node.local) })
+		}
 	}
 
 	report := setupReport{Project: from.project, Environment: f.env, Server: target.server, Target: target.host, DryRun: f.dry, Remove: f.remove, Leave: f.leave, Steps: []setup.StepResult{}}
@@ -494,7 +496,7 @@ func writeSetupReport(ctx context.Context, f setupFlags, from setupFrom, report 
 }
 
 type setupFlags struct {
-	env, host, dir, binary, keyFile, config                     string
+	env, host, dir, keyFile, config                             string
 	local, newToken, showToken, noInstall, dry, asJSON, verbose bool
 	remove, purge, leave                                        bool
 	envFromVariable, keyFileGiven, dirGiven                     bool
@@ -506,6 +508,8 @@ type setupFlags struct {
 	clusterAlertsGiven, clusterSecretGiven                      bool
 	clusterAlerts                                               *agent.ClusterAlerts
 	trivy                                                       setup.TrivyChoice
+	binary                                                      setup.BinarySet
+	nodeTargets                                                 []setupTarget
 }
 
 type trivyHourFlag struct {
@@ -527,6 +531,7 @@ type setupCLIFlags struct {
 	protected                                   bool
 	enableTrivy, disableTrivy                   bool
 	trivyHour                                   trivyHourFlag
+	binaryPaths                                 []string
 }
 
 func setupFlagSet(opts *setupCLIFlags, errout io.Writer) *flag.FlagSet {
@@ -547,7 +552,10 @@ func setupFlagSet(opts *setupCLIFlags, errout io.Writer) *flag.FlagSet {
 	fset.StringVar(&opts.network, "network", "", "")
 	fset.BoolVar(&opts.protected, "protected", false, "")
 	fset.StringVar(&opts.dir, "manifest-dir", manifest.DefaultDir(), "")
-	fset.StringVar(&opts.binary, "binary", "", "")
+	fset.Func("binary", "", func(value string) error {
+		opts.binaryPaths = append(opts.binaryPaths, value)
+		return nil
+	})
 	fset.StringVar(&opts.keyFile, "key-file", "", "")
 	fset.BoolVar(&opts.newToken, "new-token", false, "")
 	fset.BoolVar(&opts.showToken, "show-token", false, "")
@@ -650,6 +658,11 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 	case hostGiven && !sshhost.Valid(f.host):
 		return usage("invalid --host %q: use USER@SERVER or SERVER", f.host)
 	}
+	for _, path := range opts.binaryPaths {
+		if path == "" {
+			return usage("--binary requires a non-empty path")
+		}
+	}
 	if f.clusterSecretGiven {
 		if err := api.CheckSecretName(f.clusterSecret); err != nil {
 			return usage("--cluster-secret: %v", err)
@@ -741,6 +754,7 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 			return usage("--enable-trivy and --disable-trivy are cluster settings: run setup without --server, --host or --local")
 		}
 	}
+	f.binary = setup.LocalBinaries(opts.binaryPaths...)
 	f.hostGiven, f.serverGiven = hostGiven, serverGiven
 	return *f, from, 0
 }

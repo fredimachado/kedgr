@@ -106,7 +106,7 @@ func nodeCheckStep(ctx context.Context, s *Session) (string, string, error) {
 		return "", "", err
 	}
 	s.binary, s.binaryErr = s.prepareBinary(ctx, f, arch)
-	if s.binaryErr != nil && !s.DryRun {
+	if s.binaryErr != nil && (!s.DryRun || s.Opts.Binary.load != nil) {
 		return "", "", s.binaryErr
 	}
 	if err := checkAgentProtocol(ctx, s); err != nil {

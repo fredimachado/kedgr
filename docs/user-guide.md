@@ -411,11 +411,11 @@ Exit codes: `0` all steps fine, `1` a step failed (the output names it) or the m
 
 Setup installs the version of Kedgr that runs it. It picks the source in this order:
 
-1. `--binary <path>`, a Linux build for the server's architecture. Setup checks that it is an ELF executable of that architecture, and nothing else: you vouch for that file.
+1. `--binary <path>`, repeatable with one Linux ELF executable per architecture. Setup selects each server's build by its ELF machine, regardless of file order or basename. Duplicate architectures and invalid files are refused. You vouch for the builds; setup does not authenticate them.
 2. **This CLI**, when it is a Linux build for the server's architecture. It uploads itself.
 3. **The release download.** During the `check` step, the server fetches `checksums.txt` and `checksums.txt.sig` for the CLI's version from the release site. The CLI checks that the signature covers that `checksums.txt` for exactly its own version, made with a Kedgr release key built into the CLI. A CLI with no release key, a missing file or a signature that does not verify stops the `check` step, which names the check, before setup changes anything on the server. Later, in the `binary` step, the server downloads `kedgr-linux-<arch>` and compares it with the SHA-256 that the signed file lists. A mismatch stops setup with `checksum mismatch` before it stages or activates the agent. By then the earlier steps may already have installed Docker, initialized the Swarm, created the network and added the `kedgr` user. The base URL is GitHub's releases unless `KEDGR_RELEASE_URL` says otherwise (`https`, or `http` on a loopback or private address).
 
-A development build on macOS or Windows has no release to download, so give it `--binary`.
+A development build on macOS or Windows has no release to download, so give it `--binary`. For a mixed amd64/arm64 cluster, pass both builds in the same setup command. Every selected target needs a matching custom build, even if it already has that binary installed. Live runs and dry runs check the agent and all selected workers at the initial `check`, before provisioning changes. An invalid custom set never falls back to the CLI or a release. Automatic-source dry runs retain their existing deferred binary errors.
 
 #### Verifying a release
 
@@ -686,7 +686,7 @@ What you give up:
 | `--dry-run` | Check and report what would change, without changing anything. |
 | `--json` | Report as JSON. |
 | `--verbose` | Print each command setup sends, and its exit status, on standard error. With `--dry-run`, also the commands a real run would send. Standard output does not change. |
-| `--binary <path>` | Install this Linux build of Kedgr instead of this CLI or the release. |
+| `--binary <path>` | Repeat with one Linux build per architecture instead of this CLI or the release. Setup matches ELF machines to all selected targets at `check`. |
 | `--key-file <path>` | Install a saved encryption key (exactly 32 bytes) instead of generating one. Used when you [rebuild a server](#step-15-rebuild-a-server). It never replaces a different key that is already on the server. |
 | `--new-token` | Add another `admin` token, when the first one is lost. |
 | `--show-token` | Print the newly created admin token as well as saving it. |
@@ -726,7 +726,7 @@ First enable defaults to 02:00 on each server's local clock. The hour accepts de
 <!-- kedgr-output: help-setup.golden lines=1-4 -->
 ```text
 usage: kedgr setup -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME] [--listen ADDRESS:PORT] [--network NAME] [--protected]
-                    [--manifest-dir DIR] [--binary PATH] [--key-file PATH] [--new-token] [--show-token] [--config PATH]
+                    [--manifest-dir DIR] [--binary PATH]... [--key-file PATH] [--new-token] [--show-token] [--config PATH]
                     [--no-install-docker] [--cluster-alerts FILE|none] [--enable-trivy [--trivy-hour H] | --disable-trivy]
                     [--dry-run] [--json] [--verbose]
 ```
@@ -4246,7 +4246,7 @@ Flags that belong to one command only: `--detailed-exitcode` (`deploy`), `--reve
 
 | Command | Flags | What it does |
 | --- | --- | --- |
-| `setup` | `-e`, `--project`, `--host`, `--server`, `--local`, `--listen` (first run; optional when setup picks the server from the manifest and it has `address`), `--config`, `--manifest-dir`, `--network`, `--protected`, `--no-install-docker`, `--dry-run`, `--json`, `--verbose`, `--binary`, `--key-file`, `--new-token`, `--show-token`, `--cluster-alerts FILE\|none`, `--enable-trivy`, `--trivy-hour H` (with `--enable-trivy`), `--disable-trivy`, `--cluster-secret NAME`, `--remove`, `--purge` (with `--remove`) | Prepare a server, install or upgrade the agent, manage hosted environments, and configure server alerts over SSH or on the server. Exit 0 when setup succeeds, 1 when a step fails or the manifest could not be loaded before setup starts, 2 for invalid command-line usage, and 130 when interrupted with Ctrl-C. Run one setup at a time against a server. |
+| `setup` | `-e`, `--project`, `--host`, `--server`, `--local`, `--listen` (first run; optional when setup picks the server from the manifest and it has `address`), `--config`, `--manifest-dir`, `--network`, `--protected`, `--no-install-docker`, `--dry-run`, `--json`, `--verbose`, `--binary PATH` (repeatable), `--key-file`, `--new-token`, `--show-token`, `--cluster-alerts FILE\|none`, `--enable-trivy`, `--trivy-hour H` (with `--enable-trivy`), `--disable-trivy`, `--cluster-secret NAME`, `--remove`, `--purge` (with `--remove`) | Prepare a server, install or upgrade the agent, manage hosted environments, and configure server alerts over SSH or on the server. Exit 0 when setup succeeds, 1 when a step fails or the manifest could not be loaded before setup starts, 2 for invalid command-line usage, and 130 when interrupted with Ctrl-C. Run one setup at a time against a server. |
 | `server drain`, `activate`, `remove` | `-e`, `--project`, `--manifest-dir`, `--timeout` (`drain` only, default `10m`), `--dry-run`, `--json` | Drain, activate or remove a cluster server over SSH to the manifest's `agent: true` server ([Drain, activate and remove a server](#drain-activate-and-remove-a-server)). |
 | `migrate` | `-e`, `--project`, `--host`, `--server`, `--listen`, `--manifest-dir`, `--binary`, `--no-install-docker`, `--config`, `--dry-run`, `--abort`, `--cleanup`, `--json`, `--verbose` | Move a hosted environment to another server over SSH and through both agents ([Move an environment to another server](#move-an-environment-to-another-server)). `--abort` starts the old server again before the retire; `--cleanup` removes the old server's copy once the move has finished, or the new server's stopped copy once the move was given up. Exit 0 when the move, abort or cleanup succeeds or finds nothing to do, 1 when a step fails, 2 for invalid command-line usage. |
 | `context add` | `--project`, `-e`, `--url`, `--token-env`, `--host`, `--save-token`, `--config` | Add or replace one environment of one project in the CLI configuration. Prints `added`, `updated`, or `already`. With `--host LABEL`, sets the display label. With `--save-token`, reads the token and saves it in the credential store. Needs no agent. |
@@ -4673,7 +4673,7 @@ Besides these, Kedgr creates Docker objects: Swarm services named `<project>-<en
 - **Images are not built.** CI builds and pushes them.
 - **A Compose app has no automatic rollback, no `scale` and no `--version`.** `exec` works on a Compose app with `--service`. A Compose `build:` is refused.
 - **`hostnames` only on image apps.** Compose services are published by a rule you add in Cloudflare.
-- **Release downloads need a published release of that version.** The repository's release workflow publishes one when a version tag (`v*`) is pushed, with the `kedgr-<os>-<arch>` CLIs, `checksums.txt`, its signature `checksums.txt.sig` and a provenance attestation for each binary. A release publishes only a commit whose CI run succeeded, and the workflow can also be run by hand as a dry run that signs with a key made for that run and publishes nothing. A Linux CLI of the server's architecture uploads itself. A release CLI on another platform downloads its own version from the release site (`KEDGR_RELEASE_URL` overrides it) and installs it only when its signed checksum matches (see "Verifying a release"). A development build on another platform, or a version with no published release, uses `--binary <path>` instead.
+- **Release downloads need a published release of that version.** The repository's release workflow publishes one when a version tag (`v*`) is pushed, with the `kedgr-<os>-<arch>` CLIs, `checksums.txt`, its signature `checksums.txt.sig` and a provenance attestation for each binary. A release publishes only a commit whose CI run succeeded, and the workflow can also be run by hand as a dry run that signs with a key made for that run and publishes nothing. A Linux CLI of the server's architecture uploads itself. A release CLI on another platform downloads its own version from the release site (`KEDGR_RELEASE_URL` overrides it) and installs it only when its signed checksum matches (see "Verifying a release"). A development build on another platform, or a version with no published release, uses `--binary <path>` instead. Setup accepts one build per architecture by repeating that flag; migration keeps its single-path option.
 - **A move has downtime and moves only volumes the environment created that hold their own data.** `kedgr migrate` stops the apps for the copy; there is no read-only phase. A volume created outside the environment, a bind-backed volume and a volume of another driver stay on the old server; `--dry-run` lists them with the reason.
 - **A scheduled restore drill is not built.** You verify restores by hand (steps 10 and 15).
 

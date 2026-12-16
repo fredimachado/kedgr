@@ -47,6 +47,8 @@ func TestSetupTrivyUsageBeforeResolution(t *testing.T) {
 		args []string
 		want string
 	}{
+		{"empty first binary before manifest", []string{"-e", "p5", "--manifest-dir", t.TempDir(), "--binary", "", "--binary", "valid"}, "--binary requires a non-empty path"},
+		{"empty last binary before credentials", []string{"-e", "p5", "--host", "ops@s1", "--manifest-dir", singleDir, "--binary", "valid", "--binary", "", "--config", filepath.Join(t.TempDir(), "unreadable.json")}, "--binary requires a non-empty path"},
 		{"hour without enable", []string{"-e", "p5", "--host", "ops@s1", "--manifest-dir", singleDir, "--trivy-hour", "2"}, "--trivy-hour requires --enable-trivy"},
 		{"hour with disable", []string{"-e", "p5", "--host", "ops@s1", "--manifest-dir", singleDir, "--disable-trivy", "--trivy-hour", "2"}, "--trivy-hour requires --enable-trivy"},
 		{"enable and disable", []string{"-e", "p5", "--host", "ops@s1", "--manifest-dir", singleDir, "--enable-trivy", "--disable-trivy"}, "cannot combine --enable-trivy and --disable-trivy"},

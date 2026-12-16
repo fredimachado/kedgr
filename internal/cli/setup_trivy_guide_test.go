@@ -39,6 +39,9 @@ func goldenTrivySetup(t *testing.T) string {
 
 func TestTrivySetupHelpAndGuide(t *testing.T) {
 	help := goldenSetupHelp(t)
+	if !strings.Contains(help, "[--binary PATH]...") {
+		t.Error("setup help must show repeatable --binary")
+	}
 	for _, flag := range []string{"--enable-trivy", "--trivy-hour", "--disable-trivy"} {
 		if !strings.Contains(help, flag) {
 			t.Errorf("setup help missing %s", flag)

@@ -371,18 +371,23 @@ func TestSetupUsageErrors(t *testing.T) {
 	made := withSetupRunner(t, &setupServer{})
 	empty := t.TempDir()
 	tests := map[string][]string{
-		"no environment":         {"--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"bad environment":        {"-e", "Prod", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"neither host nor local": {"-e", "p5", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"both host and local":    {"-e", "p5", "--host", "ops@s1", "--local", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"host as an option":      {"-e", "p5", "--host", "-oProxyCommand=x", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"host with a space":      {"-e", "p5", "--host", "ops@s1 id", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"wildcard listen":        {"-e", "p5", "--host", "ops@s1", "--listen", "0.0.0.0:7710", "--network", "n"},
-		"listen without port":    {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1", "--network", "n"},
-		"no network":             {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710"},
-		"bad network":            {"-e", "p5", "--project", "shop", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "Bad Net"},
-		"unknown flag":           {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n", "--force"},
-		"positional":             {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n", "extra"},
+		"empty binary":                {"-e", "p5", "--project", "shop", "--host", "ops@s1", "--listen", "172.31.250.10:7710", "--binary", ""},
+		"empty first binary":          {"-e", "p5", "--project", "shop", "--host", "ops@s1", "--listen", "172.31.250.10:7710", "--binary", "", "--binary", "valid"},
+		"repeated binary with remove": {"-e", "p5", "--remove", "--binary", "one", "--binary", "two"},
+		"repeated binary with leave":  {"-e", "p5", "--leave", "--binary", "one", "--binary", "two"},
+		"repeated binary with secret": {"-e", "p5", "--cluster-secret", "HOOK", "--binary", "one", "--binary", "two"},
+		"no environment":              {"--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"bad environment":             {"-e", "Prod", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"neither host nor local":      {"-e", "p5", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"both host and local":         {"-e", "p5", "--host", "ops@s1", "--local", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"host as an option":           {"-e", "p5", "--host", "-oProxyCommand=x", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"host with a space":           {"-e", "p5", "--host", "ops@s1 id", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"wildcard listen":             {"-e", "p5", "--host", "ops@s1", "--listen", "0.0.0.0:7710", "--network", "n"},
+		"listen without port":         {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1", "--network", "n"},
+		"no network":                  {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710"},
+		"bad network":                 {"-e", "p5", "--project", "shop", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "Bad Net"},
+		"unknown flag":                {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n", "--force"},
+		"positional":                  {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n", "extra"},
 	}
 	for name, args := range tests {
 		t.Run(name, func(t *testing.T) {

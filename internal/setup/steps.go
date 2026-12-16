@@ -73,6 +73,8 @@ type Options struct {
 	AgentAddress string
 	// NewAgentRunner opens a second Runner to the cluster's agent server for a non-agent server's join steps.
 	NewAgentRunner func() (Runner, error)
+	// NodeRunners opens each selected worker for read-only custom-build coverage at check.
+	NodeRunners []func() (Runner, error)
 	// CheckAgentProtocol enforces that the agent's server speaks at least this CLI's nodeproto.Protocol before
 	// mutating a joining box (used by --server <node>).
 	CheckAgentProtocol  bool
@@ -422,7 +424,7 @@ func checkStep(ctx context.Context, s *Session) (string, string, error) {
 		return "", "", err
 	}
 	s.binary, s.binaryErr = s.prepareBinary(ctx, f, arch)
-	if s.binaryErr != nil && !s.DryRun {
+	if s.binaryErr != nil && (!s.DryRun || s.Opts.Binary.load != nil) {
 		return "", "", s.binaryErr
 	}
 	if s.Opts.KeyFile != "" {
@@ -436,11 +438,44 @@ func checkStep(ctx context.Context, s *Session) (string, string, error) {
 			return "", "", err
 		}
 	}
+	if err := s.checkNodeTargets(ctx); err != nil {
+		return "", "", err
+	}
 	assigned := s.Opts.ListenIP.String()
 	if s.Opts.SwarmIP != nil {
 		assigned += " and " + s.Opts.SwarmIP.String()
 	}
 	return StatusOK, fmt.Sprintf("linux %s, systemd, %s assigned", arch, assigned), nil
+}
+
+func (s *Session) checkNodeTargets(ctx context.Context) error {
+	if s.Opts.Binary.load == nil {
+		return nil
+	}
+	for _, open := range s.Opts.NodeRunners {
+		r, err := open()
+		if err != nil {
+			return err
+		}
+		if s.Log != nil {
+			r = Recording(r, s.Log)
+		}
+		if _, err := Connect(ctx, r); err != nil {
+			return err
+		}
+		f, err := Probe(ctx, r, s.Opts.Network)
+		if err != nil {
+			return err
+		}
+		arch := goArch(f.Arch)
+		if arch == "" {
+			return fmt.Errorf("unsupported CPU architecture %s: Kedgr supports x86_64 and aarch64", orUnknown(clean(f.Arch)))
+		}
+		if _, err := s.Opts.Binary.selectFor(arch); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkAssignedAddresses checks the API address before the Swarm address, naming the source of a missing API address.
