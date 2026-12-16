@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -90,6 +92,222 @@ func sampleEngineTrivyResponse(server, nodeID string, now time.Time) nodeproto.T
 				{Workload: wCompose, ImageID: trivyTestImgB},
 			},
 		},
+	}
+}
+
+func trivyJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func trivyResponseBody(t *testing.T, report, inventory []byte, reportFirst bool) []byte {
+	t.Helper()
+	data := []byte(`{"report":` + string(report) + `,"inventory":` + string(inventory) + `}`)
+	if !reportFirst {
+		data = []byte(`{"inventory":` + string(inventory) + `,"report":` + string(report) + `}`)
+	}
+	if !json.Valid(data) || len(data) > trivy.MaxNodeResponseBytes ||
+		bytes.Count(data, []byte(`"server":"api2"`)) != 2 || bytes.Count(data, []byte(`"node_id":"n2"`)) != 2 {
+		t.Fatal("response fixture must retain valid JSON, identity and the combined byte bound")
+	}
+	return data
+}
+
+func paddedTrivyResponse(t *testing.T, now time.Time, part string, extra int) []byte {
+	t.Helper()
+	wire := sampleEngineTrivyResponse("api2", "n2", now)
+	report, inventory := trivyJSON(t, wire.Report), trivyJSON(t, wire.Inventory)
+	pad := func(data []byte, limit int) []byte {
+		return append(append(bytes.Clone(data[:len(data)-1]), bytes.Repeat([]byte(" "), limit+extra-len(data))...), '}')
+	}
+	if part == "report" {
+		report = pad(report, trivy.MaxReportBytes)
+		if len(report) != trivy.MaxReportBytes+extra || len(inventory) >= trivy.MaxInventoryBytes {
+			t.Fatal("report padding changed the wrong dimension")
+		}
+	} else {
+		inventory = pad(inventory, trivy.MaxInventoryBytes)
+		if len(inventory) != trivy.MaxInventoryBytes+extra || len(report) >= trivy.MaxReportBytes {
+			t.Fatal("inventory padding changed the wrong dimension")
+		}
+	}
+	return trivyResponseBody(t, report, inventory, true)
+}
+
+func trivyResponseRecords(t *testing.T, now time.Time, dimension, element string, count int, reportFirst bool) []byte {
+	t.Helper()
+	wire := sampleEngineTrivyResponse("api2", "n2", now)
+	report, inventory := trivyJSON(t, wire.Report), trivyJSON(t, wire.Inventory)
+	array := func(n int) []byte { return []byte("[" + strings.Repeat(element+",", n-1) + element + "]") }
+	withArray := func(data []byte, key string, records []byte) []byte {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields[key] = records
+		return trivyJSON(t, fields)
+	}
+	switch dimension {
+	case "images":
+		report = withArray(report, "images", array(count))
+	case "owners", "findings":
+		first := withArray(trivyJSON(t, wire.Report.Images[0]), dimension, array(count/2))
+		wire.Report.Images[0].ID = trivyTestImgB
+		second := withArray(trivyJSON(t, wire.Report.Images[0]), dimension, array(count-count/2))
+		report = withArray(report, "images", []byte("["+string(first)+","+string(second)+"]"))
+	case "pairs":
+		inventory = withArray(inventory, "pairs", array(count))
+	default:
+		t.Fatal("unknown record fixture dimension")
+	}
+	if len(report) > trivy.MaxReportBytes || len(inventory) > trivy.MaxInventoryBytes {
+		t.Fatal("record fixture exceeds a raw member byte limit")
+	}
+	data := trivyResponseBody(t, report, inventory, reportFirst)
+	if bytes.Count(data, []byte(element)) != count {
+		t.Fatal("record fixture does not contain the intended element count")
+	}
+	return data
+}
+
+func allocatedBytes(t *testing.T, decode func()) uint64 {
+	t.Helper()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	decode()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+func TestTrivyResponseBoundsEachRawPart(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	wire := sampleEngineTrivyResponse("api2", "n2", now)
+	for _, part := range []string{"report", "inventory"} {
+		for _, extra := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s/extra=%d", part, extra), func(t *testing.T) {
+				data := paddedTrivyResponse(t, now, part, extra)
+				report, inventory, err := decodeTrivyResponse(data, "api2", "n2", now)
+				if extra == 0 {
+					if err != nil || !reflect.DeepEqual(report, trivyReportFromWire(wire.Report)) ||
+						!reflect.DeepEqual(inventory, trivyInventoryFromWire(wire.Inventory)) {
+						t.Fatalf("exact raw limit changed evidence: %v", err)
+					}
+					return
+				}
+				if !errors.Is(err, errInvalidTrivyResponse) || !reflect.DeepEqual(report, trivy.Report{}) ||
+					!reflect.DeepEqual(inventory, trivy.InventorySnapshot{}) {
+					t.Fatalf("padded overflow retained evidence or returned %v, want %v", err, errInvalidTrivyResponse)
+				}
+			})
+		}
+	}
+}
+
+func TestTrivyResponseBoundsWireRecords(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	if _, _, err := decodeTrivyResponse(trivyJSON(t, sampleEngineTrivyResponse("api2", "n2", now)), "api2", "n2", now); err != nil {
+		t.Fatalf("warm valid decode: %v", err)
+	}
+	const count, ceiling = 131072, 16 << 20
+	for _, dimension := range []string{"images", "owners", "findings", "pairs"} {
+		for _, element := range []string{"null", "{}"} {
+			for _, reportFirst := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/%s/report-first=%t", dimension, element, reportFirst), func(t *testing.T) {
+					data := trivyResponseRecords(t, now, dimension, element, count, reportFirst)
+					var report trivy.Report
+					var inventory trivy.InventorySnapshot
+					var err error
+					allocated := allocatedBytes(t, func() { report, inventory, err = decodeTrivyResponse(data, "api2", "n2", now) })
+					t.Logf("bytes=%d records=%d allocated=%d ceiling=%d", len(data), count, allocated, ceiling)
+					if !errors.Is(err, errInvalidTrivyResponse) || !reflect.DeepEqual(report, trivy.Report{}) ||
+						!reflect.DeepEqual(inventory, trivy.InventorySnapshot{}) {
+						t.Fatalf("over-count response retained evidence or returned %v", err)
+					}
+					if allocated > ceiling {
+						t.Errorf("allocated %d bytes refusing wire records; ceiling %d", allocated, ceiling)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestTrivyReportRefusesPaddedPeerEvidence(t *testing.T) {
+	type testCase struct {
+		name string
+		body func(*testing.T, time.Time) []byte
+		deny bool
+	}
+	cases := []testCase{
+		{"ordinary", func(t *testing.T, now time.Time) []byte {
+			return trivyJSON(t, sampleEngineTrivyResponse("api2", "n2", now))
+		}, false},
+	}
+	for _, part := range []string{"report", "inventory"} {
+		for _, extra := range []int{0, 1} {
+			cases = append(cases, testCase{fmt.Sprintf("%s/extra=%d", part, extra), func(t *testing.T, now time.Time) []byte { return paddedTrivyResponse(t, now, part, extra) }, extra != 0})
+		}
+	}
+	for _, dimension := range []string{"images", "owners", "findings", "pairs"} {
+		for _, element := range []string{"null", "{}"} {
+			cases = append(cases, testCase{dimension + "/" + element, func(t *testing.T, now time.Time) []byte {
+				return trivyResponseRecords(t, now, dimension, element, 131072, true)
+			}, true})
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				now := trivy.Now()
+				body := tc.body(t, now)
+				hs, listener := nodesDocker().engine().Hosts(), newPipeListener()
+				token := []byte("node token")
+				var mu sync.Mutex
+				var paths []string
+				authenticated := true
+				serveOn(t, listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					paths = append(paths, r.Method+" "+r.URL.Path)
+					authenticated = authenticated && r.Header.Get("Authorization") == bearer(token)
+					mu.Unlock()
+					switch r.URL.Path {
+					case nodeproto.HelloPath:
+						fmt.Fprintf(w, `{"protocol":%d,"node_id":"n2"}`, nodeproto.Protocol)
+					case nodeproto.TrivyPath:
+						w.Header().Set("Content-Type", "application/json")
+						w.Write(body) //nolint:errcheck // The client decode determines the asserted result.
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				remote := newRemoteHost(Remote{NodeID: "n2", Token: token}, listener.connect)
+				t.Cleanup(remote.http.CloseIdleConnections)
+				hs.remotes = map[string]*daemon{"n2": remote}
+				report, inventory, err := hs.TrivyReport(t.Context(), "n2", sampleEngineOwnership("api2", "n2"))
+				mu.Lock()
+				defer mu.Unlock()
+				if !authenticated || !slices.Equal(paths, []string{"GET " + nodeproto.HelloPath, "POST " + nodeproto.TrivyPath}) {
+					t.Fatalf("authenticated exchange paths = %v, auth=%t", paths, authenticated)
+				}
+				if tc.deny {
+					if !errors.Is(err, errInvalidTrivyResponse) || !reflect.DeepEqual(report, trivy.Report{}) ||
+						!reflect.DeepEqual(inventory, trivy.InventorySnapshot{}) {
+						t.Fatalf("peer overflow retained evidence or returned %v, want %v", err, errInvalidTrivyResponse)
+					}
+					return
+				}
+				wire := sampleEngineTrivyResponse("api2", "n2", now)
+				if err != nil || !reflect.DeepEqual(report, trivyReportFromWire(wire.Report)) ||
+					!reflect.DeepEqual(inventory, trivyInventoryFromWire(wire.Inventory)) {
+					t.Fatalf("peer positive control changed evidence: %v", err)
+				}
+			})
+		})
 	}
 }
 

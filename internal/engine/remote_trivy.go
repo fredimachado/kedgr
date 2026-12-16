@@ -105,7 +105,8 @@ func decodeTrivyResponse(data []byte, server, nodeID string, now time.Time) (tri
 		return trivy.Report{}, trivy.InventorySnapshot{}, errInvalidTrivyResponse
 	}
 	var wire nodeproto.TrivyResponse
-	if strictjson.Unmarshal(data, &wire) != nil {
+	limits := append(trivy.ReportArrayLimits("report"), trivy.InventoryArrayLimit("inventory"))
+	if strictjson.UnmarshalWithLimits(data, &wire, limits...) != nil {
 		return trivy.Report{}, trivy.InventorySnapshot{}, errInvalidTrivyResponse
 	}
 	report := trivyReportFromWire(wire.Report)
@@ -131,7 +132,8 @@ func checkTrivyResponseMembers(data []byte) bool {
 	}
 	repRaw, okRep := top["report"]
 	invRaw, okInv := top["inventory"]
-	if !okRep || !okInv || isJSONNull(repRaw) || isJSONNull(invRaw) {
+	if !okRep || !okInv || isJSONNull(repRaw) || isJSONNull(invRaw) ||
+		len(repRaw) > trivy.MaxReportBytes || len(invRaw) > trivy.MaxInventoryBytes {
 		return false
 	}
 	var repMembers map[string]json.RawMessage
