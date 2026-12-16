@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/metrics"
+	"kedgr/internal/monitor"
 	"kedgr/internal/node"
 	"kedgr/internal/nodeproto"
 	"kedgr/internal/scope"
@@ -793,19 +796,26 @@ func TestCollectorContinuesAfterNodeFailure(t *testing.T) {
 		if !okH || covHealthy.Status != trivy.Succeeded {
 			t.Fatalf("healthy remote coverage = %+v (ok=%t), want succeeded", covHealthy, okH)
 		}
-		if !okS || covStalled.Status != trivy.Failed {
-			t.Fatalf("stalled remote coverage = %+v (ok=%t), want failed", covStalled, okS)
+		if !okS || covStalled.Status != trivy.Pending {
+			t.Fatalf("stalled remote coverage = %+v (ok=%t), want pending", covStalled, okS)
 		}
 
 		// Both healthy servers still contributed their findings even though worker2 stalled.
 		wWeb := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
 		wWorker := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "worker", Kind: "image"}
-		if a, ok := findAssessment(snap, wWeb); !ok || a.Severity() != "critical" || len(a.Findings) != 1 {
+		if a, ok := findAssessment(snap, wWeb); !ok || a.Severity() != "critical" || len(a.Findings) != 1 || a.Complete {
 			t.Fatalf("web assessment = %+v (ok=%t), want critical finding", a, ok)
 		}
-		if a, ok := findAssessment(snap, wWorker); !ok || a.Severity() != "warning" || len(a.Findings) != 1 {
+		if a, ok := findAssessment(snap, wWorker); !ok || a.Severity() != "warning" || len(a.Findings) != 1 || a.Complete {
 			t.Fatalf("worker assessment = %+v (ok=%t), want warning finding", a, ok)
 		}
+		healthyNode.stop()
+		h.trivyCol.collect(t.Context())
+		established, _ := findCoverage(h.trivyCol.snapshot(), healthyID)
+		if established.Status != trivy.Failed || established.LastSuccess.IsZero() || trivyHealth(established, trivy.Now()).State != monitor.Warning {
+			t.Errorf("established outage hidden: %+v", established)
+		}
+
 	})
 }
 
@@ -896,8 +906,8 @@ func TestCollectorContinuesWithUnreachableRemoteCompose(t *testing.T) {
 			t.Fatalf("web assessment = %+v (ok=%t), want critical finding with incomplete cluster coverage", a, ok)
 		}
 		covRemote, okR := findCoverage(snap, remoteID)
-		if !okR || covRemote.Status != trivy.Failed {
-			t.Fatalf("remote coverage = %+v (ok=%t), want failed", covRemote, okR)
+		if !okR || covRemote.Status != trivy.Pending {
+			t.Fatalf("remote coverage = %+v (ok=%t), want pending", covRemote, okR)
 		}
 	})
 }
@@ -3753,6 +3763,275 @@ func TestEnabledRestartKeepsNonemptyTrivyCheckpoint(t *testing.T) {
 		a, ok := findAssessment(h.trivyCol.snapshot(), w)
 		if !ok || !a.Complete || a.Severity() != "ok" || !h.trivyCol.requireAfter.IsZero() {
 			t.Errorf("enabled restart invalidated successful evidence: %+v, requireAfter %v", a, h.trivyCol.requireAfter)
+		}
+	})
+}
+
+func trivyJoinHost(t *testing.T) (func() *Host, *Host, *trivyTestNode, *atomic.Bool, trivy.Workload) {
+	t.Helper()
+	open, _, w := trivyStartupFixture(t)
+	h := open(true)
+	h.initTrivy(t.Context())
+	remote := startTrivyTestNode(t, "worker1", "node2bbbbbbbbbbbbbbbbbbbb", *h.trivyCfg, time.UTC)
+	remote.docker.setRunning("remote-web", trivyImgB, swarmLabels(scope.ID{Project: "shop", Environment: "prod"}, "api", "web", "service1", "adopted-service", "remote-task"))
+	fail := &atomic.Bool{}
+	fail.Store(true)
+	hs := h.cluster.shared.Engine.Hosts()
+	hs.RegisterForTest(engine.Remote{NodeID: remote.nodeID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: remote.token}, func(ctx context.Context) (net.Conn, error) {
+		if fail.Load() {
+			return nil, errors.New("private refused connection")
+		}
+		return remote.dial(ctx)
+	})
+	cl := h.cluster.shared.Engine.Cluster().(*trivyTestCluster)
+	cl.nodes = append(cl.nodes, engine.Node{ID: remote.nodeID, Hostname: "worker1", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker1"}})
+	if err := h.cluster.store.PutServer(t.Context(), remote.nodeID, netip.MustParseAddrPort("127.0.0.1:7711"), remote.token); err != nil {
+		t.Fatal(err)
+	}
+	// A freshness barrier alone is not a scanner answer.
+	h.trivyCol.requireAfter = trivy.Now().UTC()
+	return func() *Host { next := open(true); next.initTrivy(t.Context()); return next }, h, remote, fail, w
+}
+
+func assertTrivyJoinPending(t *testing.T, h *Host, nodeID string, w trivy.Workload) {
+	t.Helper()
+	cp := persistedTrivyCheckpoint(t, h)
+	cov, ok := findCoverage(cp, nodeID)
+	if !ok || cov.Status != trivy.Pending || cov.Reason != "" || !cov.Next.IsZero() || !cov.Slot.IsZero() || !cov.LastSuccess.IsZero() || cov.ObservedStatus != "" || cov.ReportHash != "" {
+		t.Errorf("never-reporting coverage = %+v, want synthetic pending", cov)
+	}
+	for _, c := range cp.Contributions {
+		if c.NodeID == nodeID {
+			t.Error("never-reporting node acquired a contribution")
+		}
+	}
+	if a, ok := findAssessment(cp, w); !ok || a.Complete {
+		t.Errorf("missing remote coverage granted complete workload: %+v", a)
+	}
+}
+
+func advanceTrivyJoinSuccess(t *testing.T, h *Host, remote *trivyTestNode) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); h.trivyCol.local.Run(ctx) }()
+	t.Cleanup(func() { cancel(); waitEvent(t, done, "join local worker shutdown") })
+	if err := trivy.WaitUntil(t.Context(), remote.worker.Snapshot().Next); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+	h.trivyCol.collect(t.Context())
+	cov, ok := findCoverage(persistedTrivyCheckpoint(t, h), remote.nodeID)
+	if !ok || cov.Status != trivy.Succeeded || cov.LastSuccess.IsZero() {
+		t.Errorf("first successful report = %+v", cov)
+	}
+}
+
+func TestCollectorNewRegistrationWaitsForFirstReport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		open, h, remote, fail, w := trivyJoinHost(t)
+		h.trivyCol.collect(t.Context())
+		assertTrivyJoinPending(t, h, remote.nodeID, w)
+		cov, _ := findCoverage(persistedTrivyCheckpoint(t, h), remote.nodeID)
+		if cov.RequireAfter.IsZero() {
+			t.Error("freshness seed lost")
+		}
+		h.Close()
+		h = open()
+		h.trivyCol.collect(t.Context())
+		assertTrivyJoinPending(t, h, remote.nodeID, w)
+		fail.Store(false)
+		h.trivyCol.collect(t.Context())
+		cov, _ = findCoverage(persistedTrivyCheckpoint(t, h), remote.nodeID)
+		if cov.Status != trivy.Pending || cov.Next.IsZero() || cov.ObservedStatus != trivy.Pending || cov.ReportHash == "" || !cov.LastSuccess.IsZero() {
+			t.Errorf("accepted pending report = %+v", cov)
+		}
+		advanceTrivyJoinSuccess(t, h, remote)
+		if a, ok := findAssessment(persistedTrivyCheckpoint(t, h), w); !ok || !a.Complete {
+			t.Errorf("first complete cluster report stayed incomplete: %+v", a)
+		}
+	})
+}
+
+func TestTrivyJoinDoesNotHideExplicitFailure(t *testing.T) {
+	for _, kind := range []string{"malformed_hello", "identity_403", "token_refusal", "unsupported_protocol", "malformed_report", "http_failure"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, h, remote, _, _ := trivyJoinHost(t)
+				hs := h.cluster.shared.Engine.Hosts()
+				token := remote.token
+				dial := remote.dial
+				switch kind {
+				case "identity_403":
+					wrong := startTrivyTestNode(t, "different-worker", remote.nodeID, *h.trivyCfg, time.UTC)
+					dial = wrong.dial
+					token = wrong.token
+					original := wrong.srv.Handler
+					wrong.srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						recorded := httptest.NewRecorder()
+						original.ServeHTTP(recorded, r)
+						if r.URL.Path == nodeproto.TrivyPath {
+							t.Logf("captured identity refusal: HTTP %d %s", recorded.Code, recorded.Body.String())
+							if recorded.Code != http.StatusForbidden {
+								t.Error("identity fixture did not produce 403")
+							}
+						}
+						for k, v := range recorded.Header() {
+							w.Header()[k] = slices.Clone(v)
+						}
+						w.WriteHeader(recorded.Code)
+						_, _ = w.Write(recorded.Body.Bytes())
+					})
+				case "token_refusal":
+					token = []byte("wrong-token")
+				default:
+					ln := newPipeListener()
+					srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Authorization") != "Bearer "+base64.RawURLEncoding.EncodeToString(token) {
+							t.Error("fixture received unauthenticated exchange")
+						}
+						if r.URL.Path == nodeproto.HelloPath {
+							if kind == "malformed_hello" {
+								_, _ = io.WriteString(w, "private malformed hello")
+								return
+							}
+							protocol := nodeproto.Protocol
+							if kind == "unsupported_protocol" {
+								protocol = 0
+							}
+							_, _ = fmt.Fprintf(w, `{"protocol":%d,"node_id":%q}`, protocol, remote.nodeID)
+							return
+						}
+						if kind == "http_failure" {
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+						_, _ = io.WriteString(w, "private malformed report")
+					})}
+					done := make(chan struct{})
+					go func() { defer close(done); _ = srv.Serve(ln) }()
+					t.Cleanup(func() { _ = srv.Close(); waitEvent(t, done, "join fixture server shutdown") })
+					dial = ln.dial
+				}
+				hs.RegisterForTest(engine.Remote{NodeID: remote.nodeID, Token: token}, dial)
+				h.trivyCol.collect(t.Context())
+				cov, ok := findCoverage(persistedTrivyCheckpoint(t, h), remote.nodeID)
+				result := trivyHealth(cov, trivy.Now())
+				t.Logf("captured explicit failure: %s: %s", result.State, result.Detail)
+				if !ok || cov.Status != trivy.Failed || result.State != monitor.Warning || !cov.LastSuccess.IsZero() {
+					t.Errorf("explicit failure hidden: %+v; %+v", cov, result)
+				}
+			})
+		})
+	}
+}
+
+func TestTrivyJoinDoesNotHideLocalFailure(t *testing.T) {
+	for _, kind := range []string{"local_worker", "missing_ownership", "budget_before_request", "parent_canceled"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, h, remote, _, _ := trivyJoinHost(t)
+				localID := h.trivyCol.local.NodeID
+				h.trivyCol.current = trivy.Checkpoint{Version: 1, Contributions: []trivy.Contribution{}, Assessments: []trivy.Assessment{}, Coverage: []trivy.Coverage{{Server: "box", NodeID: localID, Status: trivy.Pending, RequireAfter: trivy.Now()}, {Server: "worker1", NodeID: remote.nodeID, Status: trivy.Pending, RequireAfter: trivy.Now()}}}
+				if err := h.cluster.store.PutTrivyCheckpoint(t.Context(), mustJSON(t, h.trivyCol.current)); err != nil {
+					t.Fatal(err)
+				}
+				var dials atomic.Int32
+				h.cluster.shared.Engine.Hosts().RegisterForTest(engine.Remote{NodeID: remote.nodeID, Token: remote.token}, func(ctx context.Context) (net.Conn, error) { dials.Add(1); return remote.dial(ctx) })
+				target := remote.nodeID
+				switch kind {
+				case "local_worker":
+					target = localID
+					local := h.trivyCol.local.Inventory.Docker.(*trivySyncHost)
+					local.nodeErr = errors.New("private local node unavailable")
+					hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+					if err != nil {
+						t.Fatal(err)
+					}
+					hs.RegisterForTest(engine.Remote{NodeID: remote.nodeID, Token: remote.token}, remote.dial)
+					h.cluster.shared.Engine = engine.Assemble(h.cluster.shared.Engine.Cluster(), hs)
+					h.trivyCol.local = nil
+				case "missing_ownership":
+					h.cluster.shared.Engine.Cluster().(*trivyTestCluster).nodesErr = errors.New("private manager error")
+				case "budget_before_request":
+					local := h.trivyCol.local.Inventory.Docker.(*trivySyncHost)
+					local.blockInv = make(chan struct{})
+					local.shouldBlockInv = func() bool { return true }
+					t.Cleanup(func() { close(local.blockInv) })
+					h.trivyCol.totalBudget = time.Minute
+				case "parent_canceled":
+					before := mustJSON(t, persistedTrivyCheckpoint(t, h))
+					ctx, cancel := context.WithCancel(t.Context())
+					cancel()
+					h.trivyCol.collect(ctx)
+					if !bytes.Equal(before, mustJSON(t, persistedTrivyCheckpoint(t, h))) || dials.Load() != 0 {
+						t.Error("canceled collection published evidence or dialed remote")
+					}
+					return
+				}
+				h.trivyCol.collect(t.Context())
+				cov, ok := findCoverage(persistedTrivyCheckpoint(t, h), target)
+				if !ok || cov.Status != trivy.Failed || trivyHealth(cov, trivy.Now()).State != monitor.Warning {
+					t.Errorf("local or pre-request failure hidden: %+v", cov)
+				}
+				if kind != "local_worker" && dials.Load() != 0 {
+					t.Errorf("pre-request failure still dialed remote %d times", dials.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestAwaitingFirstTrivyReportRequiresNoAnswerAndNoAcceptedEvidence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, h, remote, _, _ := trivyJoinHost(t)
+		_, _, noAnswer := h.cluster.shared.Engine.Hosts().TrivyReport(t.Context(), remote.nodeID, trivy.Ownership{Server: "worker1", NodeID: remote.nodeID, Owners: []trivy.Owner{}})
+		for _, name := range []string{"none", "seed", "failed_without_answer", "other_identity", "pending_next", "observed_status", "hash", "last_success", "contribution", "unmarked_unreachable", "unmarked_transport"} {
+			t.Logf("case %s", name)
+			cp := emptyTrivyCheckpoint()
+			cov := trivy.Coverage{Server: "worker1", NodeID: remote.nodeID, Status: trivy.Pending, RequireAfter: trivy.Now()}
+			err := fmt.Errorf("exchange: %w", noAnswer)
+			want := false
+			switch name {
+			case "none":
+				want = true
+			case "seed":
+				want = true
+				cp.Coverage = append(cp.Coverage, cov)
+			case "failed_without_answer":
+				want = true
+				cov.Status = trivy.Failed
+				cp.Coverage = append(cp.Coverage, cov)
+			case "other_identity":
+				want = true
+				cov.NodeID = "old-node"
+				cov.LastSuccess = trivy.Now().Add(-time.Hour)
+				cp.Coverage = append(cp.Coverage, cov)
+			case "pending_next":
+				cov.Next = trivy.Now().Add(time.Hour)
+				cp.Coverage = append(cp.Coverage, cov)
+			case "observed_status":
+				cov.ObservedStatus = trivy.Pending
+				cp.Coverage = append(cp.Coverage, cov)
+			case "hash":
+				cov.ReportHash = strings.Repeat("a", 64)
+				cp.Coverage = append(cp.Coverage, cov)
+			case "last_success":
+				cov.LastSuccess = trivy.Now().Add(-time.Hour)
+				cp.Coverage = append(cp.Coverage, cov)
+			case "contribution":
+				contribution := cloneCheckpoint(h.trivyCol.snapshot()).Contributions[0]
+				contribution.Server, contribution.NodeID = "worker1", remote.nodeID
+				contribution.Report.Server, contribution.Report.NodeID = "worker1", remote.nodeID
+				cp.Contributions = append(cp.Contributions, contribution)
+			case "unmarked_unreachable":
+				err = &engine.ServerError{Server: "worker1", Fault: engine.ServerUnreachable}
+			case "unmarked_transport":
+				err = engine.ErrTransport
+			}
+			if got := awaitingFirstTrivyReport(cp, remote.nodeID, err); got != want {
+				t.Errorf("%s initial grace = %t, want %t", name, got, want)
+			}
 		}
 	})
 }

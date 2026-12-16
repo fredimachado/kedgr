@@ -651,9 +651,10 @@ func (c *trivyCollector) collect(ctx context.Context) {
 				var obs trivy.Observation
 				if err != nil {
 					obs = trivy.Observation{
-						Server: t.server,
-						NodeID: t.nodeID,
-						Reason: trivyRemoteReason(reqCtx, err),
+						Server:              t.server,
+						NodeID:              t.nodeID,
+						Reason:              trivyRemoteReason(reqCtx, err),
+						AwaitingFirstReport: awaitingFirstTrivyReport(prev, t.nodeID, err),
 					}
 				} else {
 					repCopy, invCopy := rep, inv
@@ -984,4 +985,22 @@ func cloneTrivyReport(r trivy.Report) trivy.Report {
 		}
 	}
 	return out
+}
+
+func awaitingFirstTrivyReport(previous trivy.Checkpoint, nodeID string, err error) bool {
+	var noAnswer *engine.TrivyNoAnswerError
+	if !errors.As(err, &noAnswer) {
+		return false
+	}
+	for _, contribution := range previous.Contributions {
+		if contribution.NodeID == nodeID {
+			return false
+		}
+	}
+	for _, cov := range previous.Coverage {
+		if cov.NodeID == nodeID && (!cov.Next.IsZero() || !cov.Slot.IsZero() || !cov.LastSuccess.IsZero() || cov.ObservedStatus != "" || cov.ReportHash != "") {
+			return false
+		}
+	}
+	return true
 }

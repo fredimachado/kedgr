@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"kedgr/internal/engine"
+	"kedgr/internal/manifest"
 	"kedgr/internal/monitor"
+	"kedgr/internal/state"
 	"kedgr/internal/trivy"
 )
 
@@ -154,4 +156,120 @@ func TestTrivyHealthReportsConflictWithoutDiagnostics(t *testing.T) {
 	if got := trivyHealth(cov, now); got.State != monitor.Warning || strings.Contains(got.Detail, "raw-private-evidence") {
 		t.Errorf("diagnostic exposed: %+v", got)
 	}
+}
+
+func joinTrivyMonitor(t *testing.T, h *Host, deliveries chan clusterDelivery) (func(), <-chan struct{}) {
+	t.Helper()
+	checked := make(chan struct{}, 1)
+	c := h.cluster
+	c.trivySnapshot = h.trivyCol.snapshot
+	c.alerts = &ClusterAlerts{Reminder: "0s", Webhook: &manifest.Webhook{URLSecret: "HOOK"}}
+	if err := c.store.PutSecret(t.Context(), state.Actor{ID: "admin"}, state.SecretInfo{Name: "HOOK"}, []byte("http://fixture.example.test/hook")); err != nil {
+		t.Fatal(err)
+	}
+	c.alertConfig.dial = clusterTestDial(deliveries)
+	c.mon = &monitor.Monitor{Store: c.store, Server: c.hostname, ServerFor: func(name string) string { return clusterCheckServer(name, c.hostname) }, CheckSet: func(context.Context) ([]monitor.Check, bool) {
+		checks, complete := c.trivyChecks()
+		for i, check := range checks {
+			if check.Name() == "trivy:worker1" {
+				checks[i] = monitor.NewFunc(check.Name(), check.Interval(), check.Failures(), func(ctx context.Context) monitor.Result {
+					result := check.Run(ctx)
+					select {
+					case checked <- struct{}{}:
+					default:
+					}
+					return result
+				})
+			}
+		}
+		return checks, complete
+	}, Notifier: c.notifier}
+	return startVulnerabilityMonitor(t, &Monitoring{mon: c.mon}), checked
+}
+
+func assertTrivyJoinRow(t *testing.T, h *Host, checked <-chan struct{}, want string) {
+	t.Helper()
+	for {
+		select {
+		case <-checked:
+			continue
+		default:
+		}
+		break
+	}
+	h.cluster.mon.Kick("trivy:")
+	waitEvent(t, checked, "join check evaluated")
+	synctest.Wait()
+	row := cutoverCheck(t, h.cluster, "trivy:worker1")
+	t.Logf("captured join row: %s: %s", row.State, row.Detail)
+	if row.State != want {
+		t.Errorf("join row = %+v, want %s", row, want)
+	}
+}
+
+func TestTrivyJoinDoesNotNotifyOrRecover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, h, remote, fail, _ := trivyJoinHost(t)
+		deliveries := make(chan clusterDelivery, 16)
+		stop, checked := joinTrivyMonitor(t, h, deliveries)
+		h.trivyCol.collect(t.Context())
+		assertTrivyJoinRow(t, h, checked, monitor.Unknown)
+		fail.Store(false)
+		h.trivyCol.collect(t.Context())
+		assertTrivyJoinRow(t, h, checked, monitor.Unknown)
+		advanceTrivyJoinSuccess(t, h, remote)
+		assertTrivyJoinRow(t, h, checked, monitor.OK)
+		stop()
+		for _, delivery := range cutoverMessages(deliveries) {
+			if strings.Contains(delivery.text, "trivy:worker1") {
+				t.Errorf("join sent warning or recovery: %+v", delivery)
+			}
+		}
+	})
+}
+
+func TestTrivyFirstAnswerEndsJoinGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		open, h, remote, fail, _ := trivyJoinHost(t)
+		deliveries := make(chan clusterDelivery, 16)
+		stop, checked := joinTrivyMonitor(t, h, deliveries)
+		fail.Store(false)
+		h.trivyCol.collect(t.Context())
+		assertTrivyJoinRow(t, h, checked, monitor.Unknown)
+		cp := persistedTrivyCheckpoint(t, h)
+		cov, _ := findCoverage(cp, remote.nodeID)
+		if cov.Next.IsZero() || !cov.LastSuccess.IsZero() {
+			t.Fatal("fixture did not accept pending schedule before any success")
+		}
+		fail.Store(true)
+		_, _, err := h.cluster.shared.Engine.Hosts().TrivyReport(t.Context(), remote.nodeID, trivy.Ownership{Server: "worker1", NodeID: remote.nodeID, Owners: []trivy.Owner{}})
+		if awaitingFirstTrivyReport(cp, remote.nodeID, err) {
+			t.Error("accepted pending schedule still qualified for join grace")
+		}
+		h.trivyCol.collect(t.Context())
+		assertTrivyJoinRow(t, h, checked, monitor.Warning)
+		stop()
+		h.Close()
+		h = open()
+		stop, checked = joinTrivyMonitor(t, h, deliveries)
+		h.trivyCol.collect(t.Context())
+		cov, _ = findCoverage(persistedTrivyCheckpoint(t, h), remote.nodeID)
+		if cov.Status != trivy.Failed || cov.Next.IsZero() {
+			t.Errorf("restart forgot first answer: %+v", cov)
+		}
+		assertTrivyJoinRow(t, h, checked, monitor.Warning)
+		stop()
+		count := 0
+		for _, delivery := range cutoverMessages(deliveries) {
+			if strings.Contains(delivery.text, "trivy:worker1") {
+				count++
+				if strings.Contains(delivery.text, "recovered") {
+					t.Error("disconnect sent recovery")
+				}
+			}
+		}
+		if count != 1 {
+			t.Errorf("established disconnect deliveries = %d, want 1", count)
+		}
+	})
 }

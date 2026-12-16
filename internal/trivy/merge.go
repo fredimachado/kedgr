@@ -74,11 +74,12 @@ type Checkpoint struct {
 }
 
 type Observation struct {
-	Server    string
-	NodeID    string
-	Report    *Report
-	Inventory *InventorySnapshot
-	Reason    string
+	AwaitingFirstReport bool
+	Server              string
+	NodeID              string
+	Report              *Report
+	Inventory           *InventorySnapshot
+	Reason              string
 }
 
 type Gap struct {
@@ -366,6 +367,9 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	}
 
 	switch {
+	case obs.AwaitingFirstReport && !hasPrevC && observedSlot.IsZero() && nextSlot.IsZero() && lastSuccess.IsZero() && prevV.ObservedStatus == "" && prevV.ReportHash == "":
+		st.coverage = Coverage{Server: obs.Server, NodeID: obs.NodeID, Status: Pending, RequireAfter: reqAfter}
+		st.healthy = false
 	case obs.Reason != "":
 		disconnect(obs.Reason, nextSlot)
 	case obs.Report == nil:

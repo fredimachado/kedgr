@@ -2808,3 +2808,61 @@ func TestCheckpointHistoricalOwnersRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeAwaitingFirstReportDistinguishesEvidenceFromSeeds(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	for _, kind := range []string{"empty", "seed", "replacement", "pending_answer", "last_success", "observed_status", "hash", "contribution"} {
+		t.Run(kind, func(t *testing.T) {
+			previous := Checkpoint{Version: 1, Contributions: []Contribution{}, Assessments: []Assessment{}, Coverage: []Coverage{}}
+			cov := Coverage{Server: "worker", NodeID: "new-node", Status: Pending, RequireAfter: now.Add(-time.Hour)}
+			want := Pending
+			switch kind {
+			case "empty":
+			case "seed":
+				previous.Coverage = append(previous.Coverage, cov)
+			case "replacement":
+				cov.NodeID = "old-node"
+				cov.Status = Succeeded
+				cov.LastSuccess = now.Add(-2 * time.Hour)
+				cov.Slot = now.Add(-3 * time.Hour)
+				cov.Next = now.Add(time.Hour)
+				previous.Coverage = append(previous.Coverage, cov)
+			case "pending_answer":
+				want = Failed
+				cov.Next = now.Add(time.Hour)
+				previous.Coverage = append(previous.Coverage, cov)
+			case "last_success":
+				want = Failed
+				cov.LastSuccess = now.Add(-time.Hour)
+				previous.Coverage = append(previous.Coverage, cov)
+			case "observed_status":
+				want = Failed
+				cov.ObservedStatus = Pending
+				previous.Coverage = append(previous.Coverage, cov)
+			case "hash":
+				want = Failed
+				cov.ObservedStatus = Pending
+				cov.ReportHash = strings.Repeat("a", 64)
+				previous.Coverage = append(previous.Coverage, cov)
+			case "contribution":
+				want = Failed
+				r := makeReport("worker", "new-node", now.Add(-3*time.Hour), now.Add(-2*time.Hour), now.Add(time.Hour), Succeeded, "", []Image{})
+				previous.Contributions = append(previous.Contributions, Contribution{Server: "worker", NodeID: "new-node", Report: *r})
+			}
+			cp, err := Merge(previous, Evidence{Servers: []Observation{{Server: "worker", NodeID: "new-node", Reason: "disconnected", AwaitingFirstReport: true}}, Owners: []Owner{}, OwnershipComplete: true}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cp.Coverage) != 1 || cp.Coverage[0].Status != want {
+				t.Fatalf("%s coverage = %+v, want %s", kind, cp.Coverage, want)
+			}
+			got := cp.Coverage[0]
+			if want == Pending && (!got.Next.IsZero() || !got.Slot.IsZero() || !got.LastSuccess.IsZero() || got.ObservedStatus != "" || got.ReportHash != "" || got.Reason != "") {
+				t.Errorf("synthetic pending fabricated evidence: %+v", got)
+			}
+			if (kind == "seed" || kind == "replacement") && got.RequireAfter.IsZero() {
+				t.Error("pending dropped freshness barrier")
+			}
+		})
+	}
+}

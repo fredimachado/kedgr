@@ -1235,7 +1235,7 @@ Fresh owner-image pairs prevent a replacement image from inheriting its predeces
 
 During an image/Compose migration, assessments with the same workload check name share one check. It keeps the highest established severity and separates each kind's findings and retained incident in its details. Recovery requires both kinds to be complete and clean, or the old kind to be retired.
 
-Cluster checks `trivy:<server>` show scanner coverage, last success and next expected run for the agent and registered nodes. Pending and running are unknown, complete coverage is OK, and failed, overdue, incompatible or malformed evidence warns using fixed reasons. They carry no workload findings and use cluster alert destinations rather than environment destinations.
+Cluster checks `trivy:<server>` show scanner coverage, last success and next expected run for the agent and registered nodes. Pending and running are unknown, complete coverage is OK, and failed, overdue, incompatible or malformed evidence warns using fixed reasons. They carry no workload findings and use cluster alert destinations rather than environment destinations. A newly registered node stays unknown and pending through unanswered requests until its first valid scanner reply, without a Trivy warning or recovery. A valid pending reply supplies its schedule and ends this grace period. Invalid or refused replies warn immediately, and a previously reporting node warns when disconnected. The separate server connectivity check remains active.
 
 #### Drift
 
