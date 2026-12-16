@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -29,6 +30,20 @@ var (
 // exactly. Map keys are preserved. For custom unmarshalers and interface values only repeated keys are checked. Errors wrap
 // one of the exported errors and name key paths, never values.
 func Unmarshal(data []byte, v any) error {
+	return UnmarshalWithLimits(data, v)
+}
+
+// ArrayLimit bounds the elements of every array found at Path, the exact member names from the root with array
+// indices left out, so all images[].findings arrays share the path {"images", "findings"}. Max is inclusive and
+// shared by all of those arrays within one decode.
+type ArrayLimit struct {
+	Path []string
+	Max  int
+}
+
+// UnmarshalWithLimits is Unmarshal that also refuses, with ErrInvalid, an element beyond one of limits. Elements are
+// counted during the token walk, including in opaque subtrees, so a refused value never reaches v.
+func UnmarshalWithLimits(data []byte, v any, limits ...ArrayLimit) error {
 	if !json.Valid(data) {
 		return fmt.Errorf("$: %w", ErrInvalid)
 	}
@@ -42,7 +57,7 @@ func Unmarshal(data []byte, v any) error {
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	w := walker{dec: dec}
+	w := walker{dec: dec, limits: slices.Clone(limits)}
 	if err := w.walk(t); err != nil {
 		return err
 	}
@@ -107,8 +122,9 @@ func targetType(t reflect.Type) reflect.Type {
 }
 
 type walker struct {
-	dec  *json.Decoder
-	path []string
+	dec    *json.Decoder
+	path   []string
+	limits []ArrayLimit // this decode's own copy; only Max changes
 }
 
 func (w *walker) walk(typ reflect.Type) error {
@@ -164,7 +180,20 @@ func (w *walker) walk(typ reflect.Type) error {
 		if typ != nil && (typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array) {
 			child = typ.Elem()
 		}
+		var limit *ArrayLimit
+		for i := range w.limits {
+			if slices.Equal(w.limits[i].Path, w.path) {
+				limit = &w.limits[i]
+				break
+			}
+		}
 		for w.dec.More() {
+			if limit != nil {
+				if limit.Max <= 0 {
+					return fmt.Errorf("%s: %w", formatPath(w.path), ErrInvalid)
+				}
+				limit.Max--
+			}
 			if err := w.walk(child); err != nil {
 				return err
 			}

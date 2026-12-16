@@ -264,6 +264,129 @@ func TestUnmarshalRefusesAnEmbeddedStruct(t *testing.T) {
 	}
 }
 
+func TestArrayLimitsPrecedeTypedDecode(t *testing.T) {
+	type target struct {
+		Custom customJSON `json:"custom"`
+		Items  []int      `json:"items"`
+	}
+	limit := ArrayLimit{Path: []string{"items"}, Max: 3}
+	seed := func() target { return target{Custom: customJSON{Value: "seed"}, Items: []int{7}} }
+
+	got := seed()
+	if err := UnmarshalWithLimits([]byte(`{"custom":{"value":"decoded"},"items":[1,2,3]}`), &got, limit); err != nil {
+		t.Fatalf("at the limit: %v", err)
+	}
+	if got.Custom.Value != "decoded" || !reflect.DeepEqual(got.Items, []int{1, 2, 3}) {
+		t.Fatalf("at the limit decoded %+v", got)
+	}
+
+	got = seed()
+	err := UnmarshalWithLimits([]byte(`{"custom":{"value":"decoded"},"items":[1,2,3,4]}`), &got, limit)
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("over the limit: got %v, want invalid", err)
+	}
+	if !reflect.DeepEqual(got, seed()) {
+		t.Fatalf("a refused value reached the destination: %+v", got)
+	}
+}
+
+func TestArrayLimitsAccumulateByExactPath(t *testing.T) {
+	type child struct {
+		Tags  []string `json:"tags"`
+		Other []string `json:"other"`
+	}
+	type target struct {
+		Groups []child `json:"groups"`
+		Tags   []string `json:"tags"`
+		Nested struct {
+			Groups []child `json:"groups"`
+		} `json:"nested"`
+	}
+	limit := ArrayLimit{Path: []string{"groups", "tags"}, Max: 3}
+	// Root tags and nested.groups[].tags end in the same member name on other paths, and "other" is a
+	// sibling array under the same parent: none of them counts.
+	unrelated := `"tags":["x","y","z","w"],"nested":{"groups":[{"tags":["q","r","s","t"]}]}`
+	exact := `{"groups":[{"tags":["a"],"other":["1","2","3","4"]},{"tags":[]},{"\u0074ags":["b","c"]}],` + unrelated + `}`
+	var got target
+	if err := UnmarshalWithLimits([]byte(exact), &got, limit); err != nil {
+		t.Fatalf("at the limit: %v", err)
+	}
+	if len(got.Groups) != 3 || len(got.Groups[2].Tags) != 2 || len(got.Tags) != 4 || len(got.Nested.Groups[0].Tags) != 4 {
+		t.Fatalf("at the limit decoded %+v", got)
+	}
+	// One more element in an earlier, empty array crosses the limit shared across parents, counting the
+	// escaped spelling of the member as the same name.
+	over := `{"groups":[{"tags":["a"],"other":["1"]},{"tags":["d"]},{"\u0074ags":["b","c"]}],` + unrelated + `}`
+	if err := UnmarshalWithLimits([]byte(over), &got, limit); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("over the limit across parents: got %v, want invalid", err)
+	}
+}
+
+func TestArrayLimitsBelongToOneDecode(t *testing.T) {
+	limits := []ArrayLimit{{Path: []string{"outer", "items"}, Max: 2}}
+	before := []ArrayLimit{{Path: []string{"outer", "items"}, Max: 2}}
+	type target struct {
+		Outer struct {
+			Items []int `json:"items"`
+		} `json:"outer"`
+	}
+	for i, tc := range []struct {
+		body string
+		ok   bool
+	}{{`{"outer":{"items":[1,2]}}`, true}, {`{"outer":{"items":[1,2,3]}}`, false}, {`{"outer":{"items":[1,2]}}`, true}} {
+		var got target
+		err := UnmarshalWithLimits([]byte(tc.body), &got, limits...)
+		if (err == nil) != tc.ok {
+			t.Fatalf("decode %d: got %v, want accepted %v", i, err, tc.ok)
+		}
+		if !reflect.DeepEqual(limits, before) {
+			t.Fatalf("decode %d changed the caller's limits: %+v", i, limits)
+		}
+	}
+}
+
+func TestArrayLimitsKeepStrictJSONChecks(t *testing.T) {
+	type target struct {
+		Name  string          `json:"name"`
+		Items []int           `json:"items"`
+		Raw   json.RawMessage `json:"raw"`
+	}
+	limits := []ArrayLimit{{Path: []string{"items"}, Max: 2}, {Path: []string{"raw", "items"}, Max: 1}}
+	for _, tc := range []struct {
+		body string
+		want error
+	}{
+		{`{"name":"a","name":"b"}`, ErrRepeatedKey},
+		{`{"extra":1}`, ErrUnknownKey},
+		{`{"Name":"a"}`, ErrUnknownKey},
+		{`{"items":[1]} {}`, ErrInvalid},
+		{`{"items":[1]`, ErrInvalid},
+		{`{"raw":{"a":1,"a":2}}`, ErrRepeatedKey},
+		{`{"raw":{"items":[1,2]}}`, ErrInvalid},
+		{`[]`, ErrNotObject},
+	} {
+		var got target
+		if err := UnmarshalWithLimits([]byte(tc.body), &got, limits...); !errors.Is(err, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.body, err, tc.want)
+		}
+	}
+	var got target
+	if err := UnmarshalWithLimits([]byte(`{"name":"a","items":[1,2],"raw":{"items":[1],"other":[1,2,3]}}`), &got, limits...); err != nil {
+		t.Fatalf("opaque subtree at the limit: %v", err)
+	}
+	if string(got.Raw) != `{"items":[1],"other":[1,2,3]}` {
+		t.Fatalf("raw = %s", got.Raw)
+	}
+	dotted := []ArrayLimit{{Path: []string{"a", "b"}, Max: 1}}
+	var m map[string]any
+	if err := UnmarshalWithLimits([]byte(`{"a.b":[1,2,3],"a":{"b":[1]}}`), &m, dotted...); err != nil {
+		t.Fatalf("a key containing a dot counted as a path: %v", err)
+	}
+	if err := UnmarshalWithLimits([]byte(`{"a.b":[],"a":{"b":[1,2]}}`), &m, dotted...); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nested path over the limit: got %v, want invalid", err)
+	}
+}
+
 // validBodies are the destinations the agent decodes bodies into, with a body each accepts. The deploy and session
 // requests are the real ones; the others stand for opaque and custom values.
 var validBodies = []struct {
