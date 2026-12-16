@@ -3521,6 +3521,49 @@ func TestCollectorRetirementRejectsUnknownTaskState(t *testing.T) {
 	}
 }
 
+func TestCollectorRetirementWaitsForNonterminalTask(t *testing.T) {
+	for _, live := range []bool{true, false} {
+		t.Run(fmt.Sprintf("live_%t", live), func(t *testing.T) {
+			var state atomic.Value
+			state.Store("starting")
+			h, cl, _, w, _ := retirementTestHost(t, false)
+			cl.taskReader = unknownStateTasks(t, &state)
+			if live {
+				cl.services["adopted-service"] = serviceSnap("service1", "adopted-service")
+			}
+			assertRetirement(t, h, w, false)
+			state.Store("shutdown")
+			assertRetirement(t, h, w, true)
+		})
+	}
+}
+
+func TestCollectorRetirementWaitsForNonterminalContainer(t *testing.T) {
+	h, _, local, w, _ := retirementTestHost(t, true)
+	healthy := newTrivySyncHost(local.nodeID)
+	healthy.containers = []engine.InventoryContainer{}
+	h.trivyCol.local.Inventory.Docker = healthy
+	for _, tc := range []struct {
+		state   string
+		retired bool
+	}{{"restarting", false}, {"exited", true}} {
+		daemon, err := inventoryEngine(t, func(rw http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(rw, `[{"Id":"container1","State":%q,"Labels":{"com.docker.compose.project":"custom-project","com.docker.compose.service":"web"}}]`, tc.state)
+		}).Hosts().Host(context.Background(), "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		containers, err := daemon.InventoryContainers(ctx)
+		cancel()
+		if err != nil || len(containers) != 1 || containers[0].State != tc.state {
+			t.Fatalf("decoded containers = %#v, %v", containers, err)
+		}
+		local.containers = containers
+		assertRetirement(t, h, w, tc.retired)
+	}
+}
+
 func TestCollectorRetirementRejectsUnknownContainerState(t *testing.T) {
 	h, _, local, w, _ := retirementTestHost(t, true)
 	healthy := newTrivySyncHost(local.nodeID)

@@ -421,7 +421,7 @@ func (c *trivyCollector) retirementEvidence(ctx context.Context, previous trivy.
 					break
 				}
 				for _, task := range tasks {
-					if task.ServiceID != o.ServiceID || task.ID == "" || task.NodeID == "" || !knownTaskState(task.State) || task.State == "running" {
+					if task.ServiceID != o.ServiceID || task.ID == "" || task.NodeID == "" || !terminalTaskState(task.State) {
 						absent = false
 						break
 					}
@@ -460,7 +460,7 @@ func (c *trivyCollector) retirementEvidence(ctx context.Context, previous trivy.
 						continue
 					}
 					role := container.Labels["com.docker.compose.service"]
-					if role == "" || (role == a.Workload.Role && container.State == "running") {
+					if role == "" || (role == a.Workload.Role && !terminalContainerState(container.State)) {
 						absent = false
 						break
 					}
@@ -479,9 +479,9 @@ func (c *trivyCollector) retirementEvidence(ctx context.Context, previous trivy.
 	return checked, gaps
 }
 
-// knownTaskState and knownContainerState list Docker's states (API types
-// swarm.TaskState and container.ContainerState). Any other value is malformed
-// evidence: it proves neither that a workload runs nor that it stopped.
+// State lists follow Docker v28.5.2's api/types/swarm/task.go (TaskState) and
+// api/types/container/state.go (ContainerState). Only terminal states prove
+// absence; unknown states prove neither presence nor absence.
 func knownTaskState(state string) bool {
 	switch state {
 	case "new", "allocated", "pending", "assigned", "accepted", "preparing", "ready", "starting",
@@ -497,6 +497,18 @@ func knownContainerState(state string) bool {
 		return true
 	}
 	return false
+}
+
+func terminalTaskState(state string) bool {
+	switch state {
+	case "complete", "shutdown", "failed", "rejected", "remove", "orphaned":
+		return true
+	}
+	return false
+}
+
+func terminalContainerState(state string) bool {
+	return state == "exited" || state == "dead"
 }
 
 func trivyOwnerMatches(owner, workload trivy.Workload) bool {
