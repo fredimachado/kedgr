@@ -444,6 +444,12 @@ func (o *Ownership) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ValidTimestampSyntax checks the scanner wire grammar before time parsing can
+// normalize impossible zone offsets. Calendar validity still requires parsing.
+func ValidTimestampSyntax(data json.RawMessage) bool {
+	return validTimestamp(data)
+}
+
 func validTimestamp(data json.RawMessage) bool {
 	var text string
 	return json.Unmarshal(data, &text) == nil && timestampSyntax.MatchString(text)

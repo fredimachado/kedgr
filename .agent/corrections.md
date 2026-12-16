@@ -607,3 +607,12 @@
 - Proven: Before the fixes both default-root scenarios lost digests.env/src; a Telegram-only recovery counted zero; both isolated prerequisite selections omitted the build; the smoke selected an unowned image; ping-only Docker evidence was accepted. Each regression was observed before its corresponding fix.
 - Existing violations: 5 findings fixed, including both scenario callers; 0 baselined.
 - Follow-up: none.
+
+## 2026-12-16: Validate persisted Trivy claims before normalization
+
+- Rule: In persisted Trivy records, validate the raw outer claimed timestamp with the scanner timestamp grammar before parsing or UTC conversion, because an impossible offset can normalize into a future scheduling exclusion.
+- Level: 2. The version-1 record retains time.Time; runtime grammar validation and regression tests protect its wire boundary without changing the persisted shape.
+- Enforced by: TestRecordRejectsImpossibleClaimOffsets and TestWorkerRejectsImpossibleClaimOffsetsAtAdmission in internal/trivyscan.
+- Proven: All four impossible-offset cases were accepted and suppressed the next legitimate slot before the fix. The skip-raw-claim-grammar-check mutation restores both failures; valid offsets and legitimate future claims remain accepted and excluded appropriately.
+- Existing violations: 1 record claim boundary fixed; 0 baselined. Report, inventory and checkpoint timestamps already use the checker.
+- Follow-up: none.

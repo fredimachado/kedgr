@@ -45,6 +45,71 @@ func persistedWorkerRecord(t *testing.T, dir string) record {
 	return r
 }
 
+func TestWorkerRejectsImpossibleClaimOffsetsAtAdmission(t *testing.T) {
+	for _, claim := range append(impossibleClaimTimestamps(), "2026-12-17T02:00:00Z") {
+		t.Run(claim, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				slot := time.Date(2026, 12, 17, 2, 0, 0, 0, time.UTC)
+				if err := trivy.WaitUntil(context.Background(), slot.Add(-time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				data := recordWithClaimTimestamp(t, claim)
+				path := filepath.Join(dir, stateFileName)
+				if err := os.WriteFile(path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				scanner := newFakeScanner()
+				w, _ := defaultWorkerFixture(dir, 2, time.UTC, scanner)
+				if err := w.Load(trivy.Now()); err != nil {
+					t.Fatal(err)
+				}
+				if snap := w.Snapshot(); snap.Status != trivy.Failed || snap.Reason != ReasonUnavailableStorage || !snap.LastSuccess.IsZero() || len(snap.Images) != 0 {
+					t.Fatalf("startup exposed invalid or future evidence: %+v", snap)
+				}
+				if unchanged, err := os.ReadFile(path); err != nil || !bytes.Equal(unchanged, data) {
+					t.Fatalf("startup changed record: %v", err)
+				}
+				daily, err := trivy.Daily(2, time.UTC)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wake := newScriptedWake()
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan struct{})
+				go func() { defer close(done); w.runDaily(ctx, daily, wake.wait) }()
+				defer func() { cancel(); awaitDone(t, done, time.Hour, "scheduled worker exit") }()
+				if requested := awaitSignal(t, wake.requests, time.Hour, "scheduled slot"); !requested.Equal(slot) {
+					t.Fatalf("scheduled slot=%s, want %s", requested, slot)
+				}
+				wake.wakes <- slot
+				if next := awaitSignal(t, wake.requests, 48*time.Hour, "next scheduled slot"); !next.Equal(slot.Add(24 * time.Hour)) {
+					t.Fatalf("next slot=%s", next)
+				}
+				cancel()
+				awaitDone(t, done, time.Hour, "scheduled worker exit")
+				updates, scans := scanner.counts()
+				if claim == "2026-12-17T02:00:00Z" {
+					if updates != 0 || scans != 0 {
+						t.Fatalf("valid saved claim replayed: updates=%d scans=%d", updates, scans)
+					}
+					if unchanged, err := os.ReadFile(path); err != nil || !bytes.Equal(unchanged, data) {
+						t.Fatalf("valid saved claim changed: %v", err)
+					}
+					return
+				}
+				if updates != 1 || scans != 1 {
+					t.Fatalf("malformed claim suppressed legitimate slot: updates=%d scans=%d, want 1/1", updates, scans)
+				}
+				rec := persistedWorkerRecord(t, dir)
+				if !rec.Claimed.Equal(slot) || rec.Report.Status != trivy.Succeeded {
+					t.Fatalf("legitimate scheduled record=%+v", rec)
+				}
+			})
+		})
+	}
+}
+
 func failRecordWrite(at int, persistent bool) (func(string, record) error, *int) {
 	calls := 0
 	return func(dir string, r record) error {

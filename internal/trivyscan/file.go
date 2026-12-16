@@ -77,13 +77,17 @@ func readRecord(dir string) (record, error) {
 
 	var wire struct {
 		Version *int            `json:"version"`
-		Claimed *time.Time      `json:"claimed"`
+		Claimed json.RawMessage `json:"claimed"`
 		Report  json.RawMessage `json:"report"`
 	}
 	if err := strictjson.Unmarshal(data, &wire); err != nil {
 		return record{}, errInvalidRecord
 	}
-	if wire.Version == nil || *wire.Version != 1 || wire.Claimed == nil || len(wire.Report) == 0 {
+	if wire.Version == nil || *wire.Version != 1 || !trivy.ValidTimestampSyntax(wire.Claimed) || len(wire.Report) == 0 {
+		return record{}, errInvalidRecord
+	}
+	var claimed time.Time
+	if err := json.Unmarshal(wire.Claimed, &claimed); err != nil {
 		return record{}, errInvalidRecord
 	}
 
@@ -92,7 +96,7 @@ func readRecord(dir string) (record, error) {
 		return record{}, errInvalidRecord
 	}
 
-	claimed := wire.Claimed.UTC()
+	claimed = claimed.UTC()
 	if report.Status == trivy.Pending {
 		if !claimed.IsZero() {
 			return record{}, errInvalidRecord

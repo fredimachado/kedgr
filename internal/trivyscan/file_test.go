@@ -44,6 +44,65 @@ func successRecord(slot, finished, next time.Time) record {
 	}
 }
 
+func impossibleClaimTimestamps() []string {
+	return []string{
+		"2026-12-16T02:00:00-24:00",
+		"2026-12-18T02:00:00+24:00",
+		"2026-12-17T01:00:00-00:60",
+		"2026-12-17T03:00:00+00:60",
+	}
+}
+
+func recordWithClaimTimestamp(t *testing.T, claim string) []byte {
+	t.Helper()
+	slot := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	data, err := json.Marshal(successRecord(slot, slot.Add(5*time.Minute), slot.Add(24*time.Hour)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["claimed"], err = json.Marshal(claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err = json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestRecordRejectsImpossibleClaimOffsets(t *testing.T) {
+	for _, claim := range impossibleClaimTimestamps() {
+		t.Run(claim, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, stateFileName), recordWithClaimTimestamp(t, claim), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readRecord(dir)
+			if !errors.Is(err, errInvalidRecord) || !got.Claimed.IsZero() || len(got.Report.Images) != 0 {
+				t.Fatalf("impossible claim %q supplied scheduling evidence: claimed=%s images=%d error=%v", claim, got.Claimed, len(got.Report.Images), err)
+			}
+		})
+	}
+	for _, claim := range []string{"2026-12-17T02:00:00Z", "2026-12-18T01:59:00+23:59", "2026-12-16T02:01:00-23:59"} {
+		t.Run("valid/"+claim, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, stateFileName), recordWithClaimTimestamp(t, claim), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readRecord(dir)
+			want := time.Date(2026, 12, 17, 2, 0, 0, 0, time.UTC)
+			if err != nil || !got.Claimed.Equal(want) || len(got.Report.Images) != 1 {
+				t.Fatalf("valid claim %q: claimed=%s images=%d error=%v, want preserved record at %s", claim, got.Claimed, len(got.Report.Images), err, want)
+			}
+		})
+	}
+}
+
 func TestRecordSeparatesFutureEvidenceFromCorruption(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
