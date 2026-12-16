@@ -2507,3 +2507,172 @@ func TestCollectorTransientFailureDoesNotLeaveTrivyWarning(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectorUpgradeWhileRemoteScanIsRunning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		_, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+		const localID, remoteID = "node1aaaaaaaaaaaaaaaaaaaa", "node2bbbbbbbbbbbbbbbbbbbb"
+		local := newTrivySyncHost(localID)
+		local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+		remote := startTrivyTestNode(t, "worker1", remoteID, *f.Cluster.Trivy, time.UTC)
+		remote.docker.setRunning("ctr-remote", trivyImgB, swarmLabels(env, "api", "worker", "svc-worker", "shop-prod-api-worker", "task-2"))
+		cl := &trivyTestCluster{
+			nodes: []engine.Node{
+				{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}},
+				{ID: remoteID, Hostname: "worker1", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker1"}},
+			},
+			services: map[string]engine.ServiceSnapshot{
+				"shop-prod-api-web":    serviceSnap("svc-web", "shop-prod-api-web"),
+				"shop-prod-api-worker": serviceSnap("svc-worker", "shop-prod-api-worker"),
+			},
+		}
+		var failDial atomic.Bool
+		var failedDials atomic.Int32
+		openHost := func() *Host {
+			t.Helper()
+			hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hs.RegisterForTest(engine.Remote{NodeID: remoteID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: remote.token}, func(ctx context.Context) (net.Conn, error) {
+				if failDial.Load() {
+					failedDials.Add(1)
+					return nil, context.DeadlineExceeded
+				}
+				return remote.dial(ctx)
+			})
+			h, err := Open(Shared{Engine: engine.Assemble(cl, hs)}, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(h.Close)
+			h.trivyScanner = newTrivyFakeScanner()
+			h.trivyLocation = time.UTC
+			return h
+		}
+		h := openHost()
+		recordStoredReleases(t, h.runtimes[env].deployment.Store, "r1", `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+			{App: "api", Role: "worker", Unit: 1, Name: "shop-prod-api-worker", ServiceID: "svc-worker"},
+		})
+		h.initTrivy(ctx)
+		workerCtx, cancelWorker := context.WithCancel(ctx)
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			h.trivyCol.local.Run(workerCtx)
+		}()
+		defer func() { cancelWorker(); <-workerDone }()
+		h.trivyCol.collect(ctx)
+		slot, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(ctx, slot); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h.trivyCol.collect(ctx)
+		initial := h.trivyCol.snapshot()
+		cov, ok := findCoverage(initial, remoteID)
+		if !ok || cov.Status != trivy.Succeeded {
+			t.Fatalf("initial coverage = %+v, want succeeded", cov)
+		}
+		lastSuccess := cov.LastSuccess
+		gate, entered := make(chan struct{}), make(chan string, 1)
+		defer close(gate)
+		remote.scanner.mu.Lock()
+		remote.scanner.blockScan, remote.scanner.scanEntered = gate, entered
+		remote.scanner.mu.Unlock()
+		if err := trivy.WaitUntil(ctx, cov.Next); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(time.Minute):
+			t.Fatal("remote rescan did not enter scanner")
+		}
+		synctest.Wait()
+		h.trivyCol.collect(ctx)
+		running := remote.worker.Snapshot()
+		if running.Status != trivy.Running {
+			t.Fatalf("held remote report = %+v", running)
+		}
+		var wire map[string]json.RawMessage
+		data, err := json.Marshal(h.trivyCol.snapshot())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &wire); err != nil {
+			t.Fatal(err)
+		}
+		var coverage []map[string]json.RawMessage
+		if err := json.Unmarshal(wire["coverage"], &coverage); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range coverage {
+			delete(c, "slot")
+			delete(c, "observed_status")
+			delete(c, "report_hash")
+		}
+		wire["coverage"], err = json.Marshal(coverage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err = json.Marshal(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.cluster.store.PutTrivyCheckpoint(ctx, data); err != nil {
+			t.Fatal(err)
+		}
+		cancelWorker()
+		<-workerDone
+		h.Close()
+
+		h2 := openHost()
+		h2.initTrivy(ctx)
+		failDial.Store(true)
+		h2.trivyCol.collect(ctx)
+		cov, ok = findCoverage(h2.trivyCol.snapshot(), remoteID)
+		if failedDials.Load() == 0 || !ok || cov.Status != trivy.Failed || cov.ObservedStatus != trivy.Running || !cov.Slot.Equal(running.Slot) {
+			t.Fatalf("first failed collection lost the running observation: %+v, failed dials %d", cov, failedDials.Load())
+		}
+		persisted, err := h2.cluster.store.TrivyCheckpoint(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reloaded, err := trivy.DecodeCheckpoint(persisted, trivy.Now().Add(trivy.ClockSkew))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(mustJSON(t, reloaded), mustJSON(t, h2.trivyCol.snapshot())) {
+			t.Fatal("failed collection was not persisted")
+		}
+		h2.Close()
+		h3 := openHost()
+		h3.initTrivy(ctx)
+		failDial.Store(false)
+		h3.trivyCol.collect(ctx)
+		snap := h3.trivyCol.snapshot()
+		cov, ok = findCoverage(snap, remoteID)
+		if !ok || cov.Status != trivy.Running || !cov.Slot.Equal(running.Slot) || !cov.LastSuccess.Equal(lastSuccess) || !cov.RequireAfter.IsZero() {
+			t.Errorf("reconnected remote coverage = %+v, want unchanged running observation and previous success", cov)
+		}
+		w := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "worker", Kind: "image"}
+		if a, ok := findAssessment(snap, w); !ok || !a.Complete || a.Severity() != "ok" {
+			t.Errorf("reconnected worker assessment = %+v, want complete clean previous success", a)
+		}
+		if health := trivyHealth(cov, trivy.Now()); health.State != "unknown" || !strings.Contains(health.Detail, "running") {
+			t.Errorf("remote scan health = %+v, want running", health)
+		}
+		if after := remote.worker.Snapshot(); after.Status != trivy.Running || !after.Slot.Equal(running.Slot) {
+			t.Fatalf("remote scan completed before recovery: %+v", after)
+		}
+	})
+}

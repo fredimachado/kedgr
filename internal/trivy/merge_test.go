@@ -1934,3 +1934,176 @@ func TestMergeCollectionBlipsAroundDailySlot(t *testing.T) {
 		})
 	}
 }
+
+// legacyObservationCheckpoint removes fields absent before observed report tracking.
+func legacyObservationCheckpoint(t *testing.T, cp Checkpoint) []byte {
+	t.Helper()
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(encoded(t, cp), &wire); err != nil {
+		t.Fatal(err)
+	}
+	var coverage []map[string]json.RawMessage
+	if err := json.Unmarshal(wire["coverage"], &coverage); err != nil {
+		t.Fatal(err)
+	}
+	for _, cov := range coverage {
+		delete(cov, "slot")
+		delete(cov, "observed_status")
+		delete(cov, "report_hash")
+	}
+	wire["coverage"] = encoded(t, coverage)
+	return encoded(t, wire)
+}
+
+func TestDecodeCheckpointRestoresRunningObservationBeforeOutage(t *testing.T) {
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	runningSlot := slot.Add(24 * time.Hour)
+	now := runningSlot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	images := []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{}}}
+	success := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), runningSlot, Succeeded, "", images)
+	ev := Evidence{Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+	ev.Servers = []Observation{{Server: "alpha", NodeID: "node-a", Report: success, Inventory: makeInventory("alpha", "node-a", slot.Add(2*time.Minute), RunningPair{Workload: w, ImageID: imageID(1)})}}
+	cp, err := Merge(Checkpoint{}, ev, slot.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := makeReport("alpha", "node-a", runningSlot, time.Time{}, runningSlot.Add(24*time.Hour), Running, "", images)
+	running.LastSuccess = success.LastSuccess
+	ev.Servers[0].Report = running
+	ev.Servers[0].Inventory.ObservedAt = now
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err = DecodeCheckpoint(legacyObservationCheckpoint(t, cp), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cov := findCoverage(t, cp, "node-a"); !cov.Slot.Equal(runningSlot) {
+		t.Errorf("restored running slot = %s, want %s", cov.Slot, runningSlot)
+	}
+	ev.Servers[0].Reason = "disconnected"
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cov := findCoverage(t, cp, "node-a"); cov.Status != Failed || cov.ObservedStatus != Running || !cov.Slot.Equal(runningSlot) {
+		t.Errorf("outage coverage lost running observation: %+v", cov)
+	}
+	// An outage must survive ordinary persistence without becoming a scan failure.
+	for range 2 {
+		before := encoded(t, cp)
+		cp, err = DecodeCheckpoint(before, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after := encoded(t, cp); !bytes.Equal(before, after) {
+			t.Fatalf("checkpoint changed on reload: %s -> %s", before, after)
+		}
+	}
+	ev.Servers[0].Reason = ""
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cov := findCoverage(t, cp, "node-a")
+	if cov.Status != Running || cov.ObservedStatus != Running || !cov.Slot.Equal(runningSlot) || !cov.RequireAfter.IsZero() || !findAssessment(t, cp, w).Complete {
+		t.Errorf("reconnected coverage = %+v; assessment = %+v, want complete running coverage", cov, findAssessment(t, cp, w))
+	}
+	if !bytes.Equal(encoded(t, cp.Contributions[0].Report), encoded(t, success)) {
+		t.Errorf("previous success changed: %+v", cp.Contributions)
+	}
+}
+
+func TestDecodeCheckpointDoesNotInventAnObservedSlot(t *testing.T) {
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	candidate := slot.Add(23 * time.Hour)
+	now := candidate.Add(10 * time.Minute)
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), candidate, Succeeded, "", []Image{})
+	for _, name := range []string{"explicit_current_slot", "missing_contribution", "future_candidate", "inconsistent_next", "ambiguous_failed_health", "prior_freshness_barrier", "successful_observation", "failed_health_at_successful_slot", "explicit_status", "invalid_status"} {
+		t.Run(name, func(t *testing.T) {
+			cp := Checkpoint{Version: 1, Contributions: []Contribution{{Server: "alpha", NodeID: "node-a", Report: *r}}, Assessments: []Assessment{}, Coverage: []Coverage{{Server: "alpha", NodeID: "node-a", Status: Running, LastSuccess: r.LastSuccess, Next: candidate.Add(25 * time.Hour)}}}
+			wantSlot, wantStatus := candidate, Running
+			switch name {
+			case "explicit_current_slot":
+				cp.Coverage[0].Slot = candidate.Add(time.Minute)
+				wantSlot = cp.Coverage[0].Slot
+			case "missing_contribution":
+				cp.Contributions = []Contribution{}
+				wantSlot = time.Time{}
+			case "future_candidate":
+				cp.Contributions[0].Report.Next = now.Add(time.Minute)
+				wantSlot = time.Time{}
+			case "inconsistent_next":
+				cp.Coverage[0].Next = candidate
+				wantSlot = time.Time{}
+			case "ambiguous_failed_health":
+				cp.Coverage[0].Status = Failed
+				wantSlot, wantStatus = time.Time{}, ""
+			case "prior_freshness_barrier":
+				cp.Coverage[0].RequireAfter = slot
+			case "successful_observation":
+				cp.Coverage[0].Status = Succeeded
+				cp.Coverage[0].Next = candidate
+				wantSlot, wantStatus = slot, Succeeded
+			case "failed_health_at_successful_slot":
+				cp.Coverage[0].Status = Failed
+				cp.Coverage[0].Slot = slot
+				wantSlot, wantStatus = slot, Succeeded
+			case "explicit_status":
+				cp.Coverage[0].Status = Failed
+				wantSlot, wantStatus = time.Time{}, Failed
+			}
+			data := encoded(t, cp)
+			if name == "explicit_status" || name == "invalid_status" {
+				var wire map[string]json.RawMessage
+				if err := json.Unmarshal(data, &wire); err != nil {
+					t.Fatal(err)
+				}
+				var covs []map[string]json.RawMessage
+				if err := json.Unmarshal(wire["coverage"], &covs); err != nil {
+					t.Fatal(err)
+				}
+				status := "failed"
+				if name == "invalid_status" {
+					status = "invalid"
+				}
+				covs[0]["observed_status"] = encoded(t, status)
+				wire["coverage"] = encoded(t, covs)
+				data = encoded(t, wire)
+			}
+			got, err := DecodeCheckpoint(data, now)
+			if name == "invalid_status" {
+				if err == nil {
+					t.Fatal("accepted invalid observed status")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			cov := got.Coverage[0]
+			if !cov.Slot.Equal(wantSlot) || cov.ObservedStatus != wantStatus || !cov.RequireAfter.Equal(cp.Coverage[0].RequireAfter) {
+				t.Errorf("restored coverage = %+v, observed status %q; want slot %s, status %q, barrier %s", cov, cov.ObservedStatus, wantSlot, wantStatus, cp.Coverage[0].RequireAfter)
+			}
+			if wantSlot.IsZero() {
+				after, err := Merge(got, Evidence{Servers: []Observation{{Server: "alpha", NodeID: "node-a", Reason: "disconnected"}}}, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c := after.Coverage[0]; !c.Slot.IsZero() || c.ObservedStatus != wantStatus || !c.RequireAfter.Equal(cov.RequireAfter) {
+					t.Errorf("collection invented an observation: %+v", c)
+				}
+			}
+			// Repeated decoding preserves both proven fields and unknown observations.
+			canonical := encoded(t, got)
+			for range 2 {
+				got, err = DecodeCheckpoint(canonical, now)
+				if err != nil || !bytes.Equal(canonical, encoded(t, got)) {
+					t.Fatalf("unstable checkpoint reload: %+v, %v", got, err)
+				}
+			}
+		})
+	}
+}
