@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -1026,6 +1027,43 @@ func TestScannerStorageFailurePreservesPreviousAssessment(t *testing.T) {
 	helperDir := t.TempDir()
 	wrapper := writeFakeTrivyWrapper(t, helperDir)
 	sock := filepath.Join(helperDir, "docker.sock")
+
+	t.Run("cleanup_failure_overrides_process_failure", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores directory permissions")
+		}
+		for _, kind := range []string{"scanner_exit", "priority", "cancellation"} {
+			t.Run(kind, func(t *testing.T) {
+				root := filepath.Join(t.TempDir(), "scanner")
+				tmpRoot := filepath.Join(root, "tmp")
+				t.Cleanup(func() { _ = os.Chmod(tmpRoot, 0o700) })
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				r := Runner{Dir: root, Socket: sock,
+					availableBlocks: func(string) (uint64, error) { return 1, nil },
+					runProc: func(_ context.Context, spec procSpec) procResult {
+						if err := os.WriteFile(filepath.Join(spec.dir, "export-part.tar"), []byte("export"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Chmod(tmpRoot, 0o500); err != nil {
+							t.Fatal(err)
+						}
+						res := procResult{waitErr: &exec.ExitError{}, exitCode: 1}
+						if kind == "priority" {
+							res.childStatus = statusPriorityFailed
+						}
+						if kind == "cancellation" {
+							cancel()
+						}
+						return res
+					}}
+				findings, err := r.Scan(ctx, testImageID)
+				if err != ErrStorage || findings != nil {
+					t.Fatalf("cleanup precedence: findings=%v error=%v, want nil, %v", findings, err, ErrStorage)
+				}
+			})
+		}
+	})
 
 	t.Run("tmp_creation_failure", func(t *testing.T) {
 		scannerDir := filepath.Join(t.TempDir(), "scanner")

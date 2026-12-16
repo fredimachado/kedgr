@@ -6,6 +6,10 @@ import "context"
 
 const scannerSupported = false
 
+func scannerAvailableBlocks(string) (uint64, error) {
+	return 0, errLinuxOnly
+}
+
 // Child refuses scanner child execution off Linux.
 func Child(args []string) (handled bool, code int) {
 	if len(args) == 0 || args[0] != childSentinel {

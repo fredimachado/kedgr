@@ -60,6 +60,14 @@ var (
 	execBinaryFunc = unix.Exec
 )
 
+func scannerAvailableBlocks(root string) (uint64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(root, &st); err != nil {
+		return 0, err
+	}
+	return st.Bavail, nil
+}
+
 // Child handles the internal low-priority scanner child invocation. It accepts
 // only validated Trivy update and scan argument forms, sets and verifies CPU
 // nice 19 and idle I/O priority on the locked OS thread, and execs the fixed

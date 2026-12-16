@@ -57,14 +57,15 @@ type Runner struct {
 	Dir    string
 
 	// Test-only seams; zero values select production defaults.
-	extraEnv      []string
-	updateTimeout time.Duration
-	scanTimeout   time.Duration
-	maxStdout     int
-	maxStderr     int
-	waitDelay     time.Duration
-	onGateWait    func()
-	runProc       func(ctx context.Context, spec procSpec) procResult
+	extraEnv        []string
+	updateTimeout   time.Duration
+	scanTimeout     time.Duration
+	maxStdout       int
+	maxStderr       int
+	waitDelay       time.Duration
+	onGateWait      func()
+	runProc         func(ctx context.Context, spec procSpec) procResult
+	availableBlocks func(string) (uint64, error)
 }
 
 type procSpec struct {
@@ -322,33 +323,50 @@ func (r Runner) invoke(ctx context.Context, args []string) ([]byte, error) {
 	}
 	res := run(ctx, spec)
 
+	resultErr := scannerProcessError(ctx, res)
+	if errors.Is(resultErr, errScannerExit) {
+		available := r.availableBlocks
+		if available == nil {
+			available = scannerAvailableBlocks
+		}
+		if blocks, err := available(root); err == nil && blocks == 0 {
+			resultErr = ErrStorage
+		}
+	}
 	cleanupErr := fsretry.RemoveAll(invTmp)
 	if cleanupErr != nil {
 		return nil, ErrStorage
 	}
+	if resultErr != nil {
+		return nil, resultErr
+	}
+	return res.stdout, nil
+}
+
+func scannerProcessError(ctx context.Context, res procResult) error {
 	if res.childStatus == statusPriorityFailed {
-		return nil, ErrPriority
+		return ErrPriority
 	}
 	if res.childStatus == statusInvalidArgs {
-		return nil, ErrInvocation
+		return ErrInvocation
 	}
 	if res.overflow {
-		return nil, ErrOutputLimit
+		return ErrOutputLimit
 	}
 	if ctx.Err() != nil {
-		return nil, classifyContextError(ctx)
+		return classifyContextError(ctx)
 	}
 	if res.pipeTimeout || res.childStatus == statusExecFailed {
-		return nil, ErrInvocation
+		return ErrInvocation
 	}
 	if res.waitErr != nil {
 		var exitErr *exec.ExitError
 		if res.childStatus == 0 && errors.As(res.waitErr, &exitErr) {
-			return nil, errScannerExit
+			return errScannerExit
 		}
-		return nil, ErrInvocation
+		return ErrInvocation
 	}
-	return res.stdout, nil
+	return nil
 }
 
 type privatePaths struct {
