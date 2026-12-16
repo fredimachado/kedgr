@@ -145,6 +145,15 @@ func TestReadOnlyServerReadersWorkWhileOwned(t *testing.T) {
 	}
 }
 
+// registrationStateContents excludes SQLite's WAL index: readers update SHM read marks
+// by design, and SHM holds no database content. Database, WAL and ownership files stay checked.
+func registrationStateContents(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	files := dirContents(t, dir)
+	delete(files, "state.db-shm")
+	return files
+}
+
 func TestRegisteredNodeIDsWhileOwned(t *testing.T) {
 	ctx := t.Context()
 	s, dir, _ := testStoreEnv(t, ClusterEnvironment)

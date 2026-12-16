@@ -619,7 +619,7 @@
 
 - Rule: In live SQLite read-only tests, compare the database and WAL content and ownership evidence while excluding state.db-shm, because readers update the WAL index's read marks by design and SHM holds no database content.
 - Level: 2. SQLite's live file behavior needs a runtime assertion; the shared snapshot helper defines the compared evidence.
-- Enforced by: registrationStateContents, TestG4RegistrationPreflight and TestRegisteredNodeIDsWhileOwned.
+- Enforced by: registrationStateContents and TestRegisteredNodeIDsWhileOwned.
 - Proven: The original full-directory assertion failed on state.db-shm. The corrected preflight passes while checking database, WAL and ownership bytes and the held owning lock.
 - Existing violations: 1 fixed, 0 baselined. Other all-file comparisons inspected use stopped/killed-writer fixtures and remain unchanged.
 - Follow-up: none.
@@ -638,4 +638,12 @@
 - Enforced by: TestTrivyRepairsMatchingInstallation restrictive file and directory cases for 0, 77 and 700, on agent/node and live/dry runs.
 - Proven: The new cases failed with unverifiable metadata; restoring the three-digit minimum reproduces those failures.
 - Existing violations: 1 fixed, 0 baselined; no other three-digit octal matchers in internal/setup.
+- Follow-up: none.
+## 2026-12-16: Exercise the production registration reader
+
+- Rule: Registration-reader invariants call RegisteredNodeIDs because a duplicate query can stay green when production stops reading.
+- Level: 1. Delete the duplicate implementation and colocate its shared snapshot helper with the production-reader test.
+- Enforced by: TestRegisteredNodeIDsWhileOwned database/WAL/ownership bytes and held-lock assertions.
+- Proven: An empty-result production mutation passed the duplicate preflight and failed the production-reader test; it still fails after removing the duplicate.
+- Existing violations: 1 duplicate query removed, 0 baselined; other read-only reader tests call their production readers.
 - Follow-up: none.
