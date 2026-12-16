@@ -205,12 +205,17 @@ func (hs *Hosts) nodeHost(ctx context.Context, server string, names map[string]s
 // so a registration of the agent's own node is refused as a node answering as another, whatever a node there answers; an
 // agent that cannot read its own node cannot tell, and treats the server as unreachable.
 func (hs *Hosts) hello(ctx context.Context, nodeID string, d *daemon) (int, ServerFault) {
+	protocol, fault, _ := hs.helloResult(ctx, nodeID, d)
+	return protocol, fault
+}
+
+func (hs *Hosts) helloResult(ctx context.Context, nodeID string, d *daemon) (int, ServerFault, bool) {
 	own, err := hs.agentNodeID(ctx)
 	switch {
 	case err != nil:
-		return 0, ServerUnreachable
+		return 0, ServerUnreachable, false
 	case own == nodeID:
-		return 0, ServerMismatch
+		return 0, ServerMismatch, false
 	}
 	return d.hello(ctx, nodeID)
 }

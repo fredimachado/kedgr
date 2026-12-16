@@ -21,6 +21,12 @@ import (
 // older protocol (protocol 2) that lacks the Trivy exchange endpoint.
 var ErrTrivyUnsupported = errors.New("server runs an older kedgr node without Trivy support")
 
+// TrivyNoAnswerError marks an authenticated exchange that received no response head.
+type TrivyNoAnswerError struct{ cause error }
+
+func (e *TrivyNoAnswerError) Error() string { return e.cause.Error() }
+func (e *TrivyNoAnswerError) Unwrap() error { return e.cause }
+
 // trivyClockSkew is the single fixed clock-skew allowance between the agent and
 // a remote node when checking response timestamps against the scanner clock.
 const trivyClockSkew = trivy.ClockSkew
@@ -42,9 +48,13 @@ func (hs *Hosts) TrivyReport(ctx context.Context, nodeID string, ownership trivy
 	if remote == nil {
 		return trivy.Report{}, trivy.InventorySnapshot{}, &ServerError{Server: ownership.Server, Fault: ServerUnregistered}
 	}
-	protocol, fault := hs.hello(ctx, nodeID, remote)
+	protocol, fault, noAnswer := hs.helloResult(ctx, nodeID, remote)
 	if fault != 0 {
-		return trivy.Report{}, trivy.InventorySnapshot{}, &ServerError{Server: ownership.Server, Fault: fault}
+		var err error = &ServerError{Server: ownership.Server, Fault: fault}
+		if noAnswer && !errors.Is(ctx.Err(), context.Canceled) {
+			err = &TrivyNoAnswerError{cause: err}
+		}
+		return trivy.Report{}, trivy.InventorySnapshot{}, err
 	}
 	if protocol != nodeproto.Protocol {
 		return trivy.Report{}, trivy.InventorySnapshot{}, ErrTrivyUnsupported
@@ -55,6 +65,10 @@ func (hs *Hosts) TrivyReport(ctx context.Context, nodeID string, ownership trivy
 	}
 	resp, _, err := remote.sendRequest(ctx, nodeproto.TrivyPath[1:], http.MethodPost, "", body, nil, clientDeadline)
 	if err != nil {
+		var requestErr *RequestError
+		if errors.As(err, &requestErr) && !errors.Is(ctx.Err(), context.Canceled) {
+			err = &TrivyNoAnswerError{cause: err}
+		}
 		return trivy.Report{}, trivy.InventorySnapshot{}, err
 	}
 	defer resp.Body.Close() //nolint:errcheck // The decoded response determines the result.
@@ -62,6 +76,8 @@ func (hs *Hosts) TrivyReport(ctx context.Context, nodeID string, ownership trivy
 	case http.StatusOK:
 	case http.StatusUnauthorized:
 		return trivy.Report{}, trivy.InventorySnapshot{}, &ServerError{Server: ownership.Server, Fault: ServerRefused}
+	case http.StatusForbidden:
+		return trivy.Report{}, trivy.InventorySnapshot{}, &ServerError{Server: ownership.Server, Fault: ServerMismatch}
 	default:
 		return trivy.Report{}, trivy.InventorySnapshot{}, &remoteError{
 			message: fmt.Sprintf("kedgr node refused the Trivy request with status %d", resp.StatusCode),

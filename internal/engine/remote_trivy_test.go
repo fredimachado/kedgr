@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -879,6 +881,193 @@ func TestProtocolTwoKeepsComposeAndLocalNetwork(t *testing.T) {
 		}
 		if !slices.Equal(asked, want) {
 			t.Errorf("asked = %q, want %q", asked, want)
+		}
+	})
+}
+
+func trivyExchangeHosts(t *testing.T, dial func(context.Context) (net.Conn, error)) *Hosts {
+	t.Helper()
+	hs, err := HostsOf("box", map[string]Host{"box": onNode{id: "n1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.RegisterForTest(Remote{NodeID: "n2", Token: []byte("node token")}, dial)
+	return hs
+}
+
+func TestTrivyExchangeDistinguishesNoAnswerFromInvalidHello(t *testing.T) {
+	for _, name := range []string{"refused_connection", "unanswered_deadline", "malformed_hello", "missing_fields", "http_failure", "token_refusal", "identity_mismatch", "unsupported_protocol", "cut_body", "stalled_body"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newPipeListener()
+				release := make(chan struct{})
+				var authCalls atomic.Int32
+				var badAuth atomic.Bool
+				serveOn(t, l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					authCalls.Add(1)
+					if r.Header.Get("Authorization") != bearer([]byte("node token")) {
+						badAuth.Store(true)
+					}
+					if r.URL.Path != nodeproto.HelloPath || r.Method != http.MethodGet {
+						t.Error("unexpected request after invalid hello")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					switch name {
+					case "unanswered_deadline":
+						<-release
+					case "malformed_hello":
+						_, _ = io.WriteString(w, "private malformed hello")
+					case "missing_fields":
+						_, _ = io.WriteString(w, `{}`)
+					case "http_failure":
+						w.WriteHeader(http.StatusServiceUnavailable)
+					case "token_refusal":
+						w.WriteHeader(http.StatusUnauthorized)
+					case "identity_mismatch":
+						_, _ = fmt.Fprintf(w, `{"protocol":%d,"node_id":"n3"}`, nodeproto.Protocol)
+					case "unsupported_protocol":
+						_, _ = io.WriteString(w, `{"protocol":0,"node_id":"n2"}`)
+					case "cut_body":
+						w.Header().Set("Content-Length", "100")
+						_, _ = io.WriteString(w, `{"protocol":`)
+					case "stalled_body":
+						w.WriteHeader(http.StatusOK)
+						w.(http.Flusher).Flush()
+						<-release
+					}
+				}))
+				t.Cleanup(func() { close(release) })
+				dial := l.connect
+				if name == "refused_connection" {
+					dial = func(context.Context) (net.Conn, error) { return nil, errors.New("private refused connection") }
+				}
+				hs := trivyExchangeHosts(t, dial)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				start := time.Now()
+				_, _, err := hs.TrivyReport(ctx, "n2", sampleEngineOwnership("api2", "n2"))
+				elapsed := time.Since(start)
+				var marker *TrivyNoAnswerError
+				var server *ServerError
+				wantMarker := name == "refused_connection" || name == "unanswered_deadline"
+				if errors.As(err, &marker) != wantMarker {
+					t.Errorf("no-answer marker = %t, want %t; error %T: %v", marker != nil, wantMarker, err, err)
+				}
+				fault := ServerUnreachable
+				switch name {
+				case "token_refusal":
+					fault = ServerRefused
+				case "identity_mismatch":
+					fault = ServerMismatch
+				case "unsupported_protocol":
+					fault = ServerUnsupported
+				}
+				if !errors.As(err, &server) || server.Fault != fault {
+					t.Errorf("hello classification = %v, want %v", err, fault)
+				}
+				if strings.Contains(fmt.Sprint(err), "private") {
+					t.Errorf("hello leaked diagnostics: %v", err)
+				}
+				if badAuth.Load() || (name != "refused_connection" && authCalls.Load() != 1) {
+					t.Errorf("authenticated hello calls = %d, bad auth %t", authCalls.Load(), badAuth.Load())
+				}
+				if (name == "unanswered_deadline" || name == "stalled_body") && elapsed != 5*time.Second {
+					t.Errorf("hello deadline = %v, want 5s", elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestTrivyExchangeMarksOnlyUnansweredPost(t *testing.T) {
+	for _, name := range []string{"transport", "http_failure", "token_refusal", "malformed", "truncated", "stalled_body", "parent_canceled"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newPipeListener()
+				release := make(chan struct{})
+				var postCalls atomic.Int32
+				var badAuth atomic.Bool
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				serveOn(t, l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("Authorization") != bearer([]byte("node token")) {
+						badAuth.Store(true)
+					}
+					if r.URL.Path == nodeproto.HelloPath {
+						_, _ = fmt.Fprintf(w, `{"protocol":%d,"node_id":"n2"}`, nodeproto.Protocol)
+						return
+					}
+					if r.URL.Path != nodeproto.TrivyPath || r.Method != http.MethodPost {
+						t.Error("unexpected POST route")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					postCalls.Add(1)
+					switch name {
+					case "transport":
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						_ = conn.Close()
+					case "http_failure":
+						w.WriteHeader(http.StatusServiceUnavailable)
+					case "token_refusal":
+						w.WriteHeader(http.StatusUnauthorized)
+					case "malformed":
+						_, _ = io.WriteString(w, `{"private":`)
+					case "truncated":
+						w.Header().Set("Content-Length", "100")
+						_, _ = io.WriteString(w, `{"report":`)
+					case "stalled_body":
+						w.WriteHeader(http.StatusOK)
+						w.(http.Flusher).Flush()
+						<-release
+					case "parent_canceled":
+						cancel()
+						<-release
+					}
+				}))
+				t.Cleanup(func() { close(release) })
+				hs := trivyExchangeHosts(t, l.connect)
+				start := time.Now()
+				_, _, err := hs.TrivyReport(ctx, "n2", sampleEngineOwnership("api2", "n2"))
+				elapsed := time.Since(start)
+				var marker *TrivyNoAnswerError
+				if err == nil || errors.As(err, &marker) != (name == "transport") {
+					t.Errorf("POST no-answer marker = %t, want %t; error %T: %v", marker != nil, name == "transport", err, err)
+				}
+				if name == "transport" {
+					var request *RequestError
+					if !errors.As(err, &request) || !errors.Is(err, ErrTransport) {
+						t.Errorf("transport cause lost: %v", err)
+					}
+				}
+				if name == "stalled_body" && (!errors.Is(err, context.DeadlineExceeded) || elapsed != 5*time.Second) {
+					t.Errorf("body deadline = %v after %v", err, elapsed)
+				}
+				if strings.Contains(fmt.Sprint(err), "private") || badAuth.Load() || postCalls.Load() != 1 {
+					t.Errorf("POST boundary = %v; calls %d, bad auth %t", err, postCalls.Load(), badAuth.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestTrivyExchangeLocalIdentityFailureIsNotNoAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := nodesDocker()
+		d.bodies["/v1.44/info"] = "private malformed local identity"
+		hs := d.engine().Hosts()
+		var dials atomic.Int32
+		hs.RegisterForTest(Remote{NodeID: "n2", Token: []byte("node token")}, func(context.Context) (net.Conn, error) { dials.Add(1); return nil, errors.New("private dial") })
+		_, _, err := hs.TrivyReport(t.Context(), "n2", sampleEngineOwnership("api2", "n2"))
+		var marker *TrivyNoAnswerError
+		var server *ServerError
+		if errors.As(err, &marker) || !errors.As(err, &server) || server.Fault != ServerUnreachable || dials.Load() != 0 {
+			t.Errorf("local identity failure = %T: %v, dials %d", err, err, dials.Load())
 		}
 	})
 }

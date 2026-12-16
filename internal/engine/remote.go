@@ -64,18 +64,19 @@ const maxHello = 4096
 
 // hello asks the node for its hello and answers the protocol it names, or the fault when the node refuses the token or
 // the hello does not name nodeID and a protocol this agent speaks: nodeproto.Protocol, or the one before it.
-func (e *daemon) hello(ctx context.Context, nodeID string) (int, ServerFault) {
+func (e *daemon) hello(ctx context.Context, nodeID string) (int, ServerFault, bool) {
 	resp, _, err := e.sendRequest(ctx, nodeproto.HelloPath[1:], http.MethodGet, "", nil, nil, clientDeadline)
 	if err != nil {
-		return 0, ServerUnreachable
+		var requestErr *RequestError
+		return 0, ServerUnreachable, errors.As(err, &requestErr)
 	}
 	defer resp.Body.Close() //nolint:errcheck // The hello read determines the result.
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized:
-		return 0, ServerRefused
+		return 0, ServerRefused, false
 	default:
-		return 0, ServerUnreachable
+		return 0, ServerUnreachable, false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHello+1))
 	// Both fields are required: a hello without one, or with null, is not a hello, so a zero value cannot pass for a
@@ -85,16 +86,16 @@ func (e *daemon) hello(ctx context.Context, nodeID string) (int, ServerFault) {
 		NodeID   *string `json:"node_id"`
 	}
 	if err != nil || len(body) > maxHello || strictjson.Unmarshal(body, &h) != nil || h.Protocol == nil || h.NodeID == nil {
-		return 0, ServerUnreachable
+		return 0, ServerUnreachable, false
 	}
 	p := *h.Protocol
 	if p < 1 || p != nodeproto.Protocol && p != nodeproto.Protocol-1 {
-		return 0, ServerUnsupported
+		return 0, ServerUnsupported, false
 	}
 	if *h.NodeID != nodeID {
-		return 0, ServerMismatch
+		return 0, ServerMismatch, false
 	}
-	return p, 0
+	return p, 0, false
 }
 
 // remoteConnectTimeout bounds each connect to a registered server's node, so a dead node fails at once and never holds the

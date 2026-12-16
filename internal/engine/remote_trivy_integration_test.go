@@ -3,6 +3,7 @@ package engine_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -328,5 +329,55 @@ func TestTrivyLoopbackExchange(t *testing.T) {
 	p2Own := trivy.Ownership{Server: "worker-2", NodeID: "nodep2", Owners: []trivy.Owner{}}
 	if _, _, err := hs.TrivyReport(t.Context(), "nodep2", p2Own); !errors.Is(err, engine.ErrTrivyUnsupported) {
 		t.Fatalf("protocol 2 TrivyReport = %v, want ErrTrivyUnsupported", err)
+	}
+}
+
+func TestTrivyExchangeDoesNotTreatIdentityRefusalAsNoAnswer(t *testing.T) {
+	info := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `{"Swarm":{"NodeID":"n2"}}`) }))
+	t.Cleanup(info.Close)
+	token := []byte("authenticated identity test")
+	allow, err := nodeproto.NewAllowlist(nodeproto.Routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var owners node.TrivyOwnership
+	handler, err := node.Handler(node.File{Listen: "127.0.0.1:7711", DockerSocket: node.DefaultDockerSocket, TokenDigest: nodeproto.TokenDigest(token)}, allow, func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", info.Listener.Addr().String())
+	}, allowHostSample{}, engine.Compose{}, t.TempDir(), node.TrivyExchange{Server: "worker-1", NodeID: "n2", Owners: &owners, Report: func() trivy.Report { return trivy.Report{} }, Docker: &loopbackTrivyDocker{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status atomic.Int32
+	var response atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+base64.RawURLEncoding.EncodeToString(token) {
+			t.Error("exchange omitted node authorization")
+		}
+		recorded := httptest.NewRecorder()
+		handler.ServeHTTP(recorded, r)
+		if r.URL.Path == nodeproto.TrivyPath {
+			status.Store(int32(recorded.Code))
+			response.Store(recorded.Body.String())
+		}
+		for key, values := range recorded.Header() {
+			w.Header()[key] = slices.Clone(values)
+		}
+		w.WriteHeader(recorded.Code)
+		_, _ = w.Write(recorded.Body.Bytes())
+	}))
+	t.Cleanup(srv.Close)
+	hs, err := engine.HostsOf("agent", map[string]engine.Host{"agent": localNodeHost{nodeID: "n1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.RegisterForTest(engine.Remote{NodeID: "n2", Token: token}, func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	})
+	_, _, err = hs.TrivyReport(t.Context(), "n2", trivy.Ownership{Server: "wrong-name", NodeID: "n2", Owners: []trivy.Owner{}})
+	t.Logf("captured authenticated node response: HTTP %d %v", status.Load(), response.Load())
+	var marker *engine.TrivyNoAnswerError
+	var server *engine.ServerError
+	if status.Load() != http.StatusForbidden || errors.As(err, &marker) || !errors.As(err, &server) || server.Fault != engine.ServerMismatch {
+		t.Errorf("identity refusal = %T: %v, HTTP %d", err, err, status.Load())
 	}
 }
