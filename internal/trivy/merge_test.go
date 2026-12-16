@@ -2515,3 +2515,115 @@ func TestMergeReplacementDoesNotInheritServerEvidence(t *testing.T) {
 		t.Errorf("fresh replacement did not recover: %+v", assessment)
 	}
 }
+
+func TestMergeOfflineFindingUsesItsOwnContribution(t *testing.T) {
+	a := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	b := a.Add(24 * time.Hour)
+	w := mergeWorkload("prod", "web", "app")
+	for _, offline := range []string{"alpha", "beta"} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restart_%t", offline, restart), func(t *testing.T) {
+				low := highFinding("CVE-2026-5001", "1.2")
+				high := low
+				high.Severity, high.Fixed = "CRITICAL", "1.3"
+				reports := map[string]*Report{
+					"alpha": makeReport("alpha", "node-a", a, a.Add(time.Minute), b, Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{low}}}),
+					"beta":  makeReport("beta", "node-b", a, a.Add(time.Minute), b, Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{high}}}),
+				}
+				ev := Evidence{Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+				for _, server := range []string{"alpha", "beta"} {
+					r := reports[server]
+					ev.Servers = append(ev.Servers, Observation{Server: server, NodeID: r.NodeID, Report: r, Inventory: makeInventory(server, r.NodeID, a.Add(2*time.Minute), RunningPair{Workload: w, ImageID: imageID(1)})})
+				}
+				cp, err := Merge(Checkpoint{}, ev, a.Add(2*time.Minute))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if initial := findAssessment(t, cp, w); initial.Severity() != "critical" || !initial.Complete {
+					t.Fatalf("initial combined assessment = %+v", initial)
+				}
+				original := encoded(t, cp)
+				if restart {
+					cp, err = DecodeCheckpoint(original, b.Add(10*time.Minute))
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := range ev.Servers {
+					obs := &ev.Servers[i]
+					if obs.Server == offline {
+						obs.Reason = "disconnected"
+						obs.Report = nil
+						obs.Inventory = nil
+					} else {
+						obs.Report = makeReport(obs.Server, obs.NodeID, b, b.Add(time.Minute), b.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{}}})
+						obs.Inventory = makeInventory(obs.Server, obs.NodeID, b.Add(10*time.Minute), RunningPair{Workload: w, ImageID: imageID(1)})
+					}
+				}
+				for range 2 {
+					previous := cp
+					before := encoded(t, previous)
+					cp, err = Merge(cp, ev, b.Add(10*time.Minute))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(before, encoded(t, previous)) {
+						t.Fatal("offline reconstruction mutated published checkpoint")
+					}
+					assessment := findAssessment(t, cp, w)
+					want := low
+					if offline == "beta" {
+						want = high
+					}
+					if len(assessment.Findings) != 1 || assessment.Findings[0].Finding != want || !slices.Equal(assessment.Findings[0].Servers, []string{offline}) {
+						t.Errorf("offline finding copied aggregate details: %+v; want %+v on %s", assessment.Findings, want, offline)
+					}
+					if assessment.Complete || assessment.Severity() != "critical" {
+						t.Errorf("offline finding lowered established incident: %+v", assessment)
+					}
+					if offline == "alpha" && (assessment.Retained == nil || assessment.Retained.Severity != "critical") {
+						t.Errorf("prior critical incident not retained separately: %+v", assessment)
+					}
+					if restart {
+						cp, err = DecodeCheckpoint(encoded(t, cp), b.Add(10*time.Minute))
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMergeOfflineContributionDoesNotResurrectReplacedImage(t *testing.T) {
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-5002")}}})
+	cp := mergeReportCheckpoint(t, Checkpoint{}, r, now)
+	ev := Evidence{Servers: []Observation{{Server: "alpha", NodeID: "node-a", Report: r, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(2)})}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+	var err error
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assessment := findAssessment(t, cp, w); len(assessment.Findings) != 0 || assessment.Retained == nil {
+		t.Fatalf("replacement not established: %+v", assessment)
+	}
+	cp, err = DecodeCheckpoint(encoded(t, cp), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev.Servers[0] = Observation{Server: "alpha", NodeID: "node-a", Reason: "disconnected"}
+	for range 2 {
+		cp, err = Merge(cp, ev, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assessment := findAssessment(t, cp, w)
+		if len(assessment.Findings) != 0 || assessment.Retained == nil || !slices.Equal(assessment.Retained.ImageIDs, []string{imageID(1)}) || !slices.Equal(assessment.PendingIDs, []string{imageID(2)}) || assessment.Complete {
+			t.Errorf("offline contribution resurrected replaced image: %+v", assessment)
+		}
+	}
+}

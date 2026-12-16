@@ -449,3 +449,56 @@ func TestVulnerabilityChecksCombineKindsDuringMigration(t *testing.T) {
 		}
 	}
 }
+
+func TestVulnerabilityDetailSeparatesRetainedSeverityFromOfflineFinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
+		wload := vulnerabilityFixture(trivy.Finding{}).Assessments[0].Workload
+		next := trivy.Now().Add(2 * time.Minute)
+		slot := next.Add(-24 * time.Hour)
+		low := trivyHighFinding
+		low.Advisory, low.Fixed = "CVE-2026-5001", "1.2"
+		high := low
+		high.Severity, high.Fixed = "CRITICAL", "1.3"
+		ev := trivy.Evidence{Owners: []trivy.Owner{{Workload: wload, ServiceID: "svc-web", ServiceName: "demo-lab-api-web"}}, OwnershipComplete: true}
+		for i, server := range []string{"alpha", "beta"} {
+			finding := low
+			if i == 1 {
+				finding = high
+			}
+			nodeID := "node-" + server
+			r := &trivy.Report{Version: 1, Server: server, NodeID: nodeID, Slot: slot, Finished: slot.Add(time.Minute), Next: next, LastSuccess: slot.Add(time.Minute), Status: trivy.Succeeded, Images: []trivy.Image{{ID: trivyImgA, Owners: []trivy.Workload{wload}, Findings: []trivy.Finding{finding}}}}
+			ev.Servers = append(ev.Servers, trivy.Observation{Server: server, NodeID: nodeID, Report: r, Inventory: &trivy.InventorySnapshot{Server: server, NodeID: nodeID, ObservedAt: trivy.Now(), Pairs: []trivy.RunningPair{{Workload: wload, ImageID: trivyImgA}}}})
+		}
+		cp, err := trivy.Merge(trivy.Checkpoint{}, ev, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch := make(chan clusterDelivery, 16)
+		w, publish := vulnerabilityMonitor(t, s, &cp, ch)
+		stop := startVulnerabilityMonitor(t, w)
+		defer stop()
+		first := vulnerabilityRow(t, s)
+		vulnerabilityDeliveries(t, ch, 2, "CVE-2026-5001")
+		if err := trivy.WaitUntil(ctx, next.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		ev.Servers[0] = trivy.Observation{Server: "alpha", NodeID: "node-alpha", Reason: "disconnected"}
+		online := &ev.Servers[1]
+		online.Report = &trivy.Report{Version: 1, Server: online.Server, NodeID: online.NodeID, Slot: next, Finished: trivy.Now(), Next: next.Add(24 * time.Hour), LastSuccess: trivy.Now(), Status: trivy.Succeeded, Images: []trivy.Image{{ID: trivyImgA, Owners: []trivy.Workload{wload}, Findings: []trivy.Finding{}}}}
+		online.Inventory.ObservedAt = trivy.Now()
+		cp, err = trivy.Merge(cp, ev, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		vulnerabilityStep(publish, cp)
+		row := vulnerabilityRow(t, s)
+		t.Logf("captured offline finding detail: %s: %s", row.State, row.Detail)
+		if row.State != monitor.Critical || row.Since != first.Since || row.Notified != first.Notified || !strings.Contains(row.Detail, "incident still open") || !strings.Contains(row.Detail, "0 critical, 1 high") || !strings.Contains(row.Detail, "(fix 1.2) [alpha]") || strings.Contains(row.Detail, "1.3") {
+			t.Errorf("offline detail used aggregate evidence: %+v", row)
+		}
+		stop()
+		vulnerabilityDeliveries(t, ch, 0, "")
+	})
+}

@@ -660,20 +660,15 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 		}
 
 		anyInvUnavailable = true
-		if hasPrev && srv.hasContrib && srv.prevServerName != "" {
-			for _, af := range prev.Findings {
-				if slices.Contains(af.Servers, srv.prevServerName) {
-					addFinding(af.ImageID, af.Finding, srv.server)
-				}
+		for pair, repFindings := range srv.assessedPairs {
+			if pair.Workload != w {
+				continue
 			}
-		} else if !hasPrev && srv.hasContrib {
-			for pair, repFindings := range srv.assessedPairs {
-				if pair.Workload != w {
+			for _, f := range repFindings {
+				if hasPrev && (!srv.hasContrib || !previousFindingOnServer(prev, srv.prevServerName, pair, f)) {
 					continue
 				}
-				for _, f := range repFindings {
-					addFinding(pair.ImageID, f, srv.server)
-				}
+				addFinding(pair.ImageID, f, srv.server)
 			}
 		}
 	}
@@ -730,6 +725,20 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 		Complete:   complete,
 		AssessedAt: assessedAt,
 	}, true
+}
+
+func previousFindingOnServer(prev Assessment, server string, pair RunningPair, f Finding) bool {
+	if server == "" || prev.Workload != pair.Workload {
+		return false
+	}
+	for _, af := range prev.Findings {
+		if af.ImageID == pair.ImageID && af.Finding.Advisory == f.Advisory &&
+			af.Finding.Package == f.Package && af.Finding.Installed == f.Installed &&
+			slices.Contains(af.Servers, server) {
+			return true
+		}
+	}
+	return false
 }
 
 func retainedImageIDs(prev Assessment, current []Affected) []string {
