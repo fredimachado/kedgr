@@ -369,3 +369,116 @@ func compareGap(a, b trivy.Gap) int {
 		cmp.Compare(a.Reason, b.Reason),
 	)
 }
+
+// retirementEvidence proves absence independently of the scan ownership filter.
+// Historical owners are never added to a scanner's current authority.
+func (c *trivyCollector) retirementEvidence(ctx context.Context, previous trivy.Checkpoint, owners []trivy.Owner, read ownershipRead) (map[trivy.Workload]bool, []trivy.Gap) {
+	checked := map[trivy.Workload]bool{}
+	var gaps []trivy.Gap
+	type listing struct {
+		containers []engine.InventoryContainer
+		valid      bool
+	}
+	listings := map[string]listing{}
+	eng := c.host.cluster.shared.Engine
+	resolver := eng.Hosts().Resolver()
+	budget := c.remoteBudget
+	if budget <= 0 {
+		budget = trivyRemoteBudget
+	}
+	for _, a := range previous.Assessments {
+		owned := false
+		for _, o := range owners {
+			if trivyOwnerMatches(o.Workload, a.Workload) {
+				owned = true
+				break
+			}
+		}
+		if owned {
+			continue
+		}
+		absent := read.Complete && len(a.LastOwners) > 0 && ctx.Err() == nil
+		for _, o := range a.LastOwners {
+			if !absent {
+				break
+			}
+			if o.Workload.Kind == "image" {
+				live, err := eng.Cluster().InspectService(ctx, o.ServiceID)
+				var status *engine.StatusError
+				deleted := errors.As(err, &status) && status.Code == 404
+				if (err != nil && !deleted) || (!deleted && live.ID != o.ServiceID) {
+					absent = false
+					break
+				}
+				var tasks []engine.ServiceTask
+				if deleted {
+					tasks, err = eng.Cluster().RemovedServiceTasks(ctx, o.ServiceID)
+				} else {
+					tasks, err = eng.Cluster().ServiceTasks(ctx, o.ServiceID)
+				}
+				if err != nil {
+					absent = false
+					break
+				}
+				for _, task := range tasks {
+					if task.ServiceID != o.ServiceID || task.ID == "" || task.NodeID == "" || task.State == "" || task.State == "running" {
+						absent = false
+						break
+					}
+				}
+				continue
+			}
+			if len(read.Servers) == 0 {
+				absent = false
+			}
+			for nodeID, entry := range read.Servers {
+				if entry.Err != nil || entry.Ownership.Server == "" {
+					absent = false
+					break
+				}
+				raw, ok := listings[nodeID]
+				if !ok {
+					reqCtx, cancel := context.WithTimeout(ctx, budget)
+					host, err := resolver.Host(reqCtx, entry.Ownership.Server)
+					if err == nil {
+						raw.containers, err = host.InventoryContainers(reqCtx)
+					}
+					raw.valid = err == nil && raw.containers != nil && reqCtx.Err() == nil
+					cancel()
+					listings[nodeID] = raw
+				}
+				if !raw.valid {
+					absent = false
+					break
+				}
+				for _, container := range raw.containers {
+					if container.ID == "" || container.State == "" {
+						absent = false
+						break
+					}
+					if container.Labels["com.docker.compose.project"] != o.ComposeProject {
+						continue
+					}
+					role := container.Labels["com.docker.compose.service"]
+					if role == "" || (role == a.Workload.Role && container.State == "running") {
+						absent = false
+						break
+					}
+				}
+				if !absent {
+					break
+				}
+			}
+		}
+		if absent && ctx.Err() == nil {
+			checked[a.Workload] = true
+		} else {
+			gaps = append(gaps, trivy.Gap{Workload: a.Workload, Reason: "retirement unconfirmed"})
+		}
+	}
+	return checked, gaps
+}
+
+func trivyOwnerMatches(owner, workload trivy.Workload) bool {
+	return owner.Project == workload.Project && owner.Environment == workload.Environment && owner.App == workload.App && owner.Kind == workload.Kind && (owner.Role == workload.Role || (owner.Kind == "compose" && owner.Role == ""))
+}

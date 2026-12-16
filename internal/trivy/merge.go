@@ -37,6 +37,7 @@ type RetainedIncident struct {
 }
 
 type Assessment struct {
+	LastOwners []Owner           `json:"last_owners,omitempty"`
 	Workload   Workload          `json:"workload"`
 	Findings   []Affected        `json:"findings"`
 	PendingIDs []string          `json:"pending_ids"`
@@ -87,6 +88,7 @@ type Gap struct {
 }
 
 type Evidence struct {
+	RetirementChecked map[Workload]bool
 	Servers           []Observation
 	Owners            []Owner
 	Gaps              []Gap
@@ -140,19 +142,20 @@ func (a Assessment) Severity() string {
 }
 
 type serverState struct {
-	server         string
-	nodeID         string
-	prevServerName string
-	hasContrib     bool
-	contrib        Contribution
-	retainedImages []Image
-	retainedAt     time.Time
-	evidenceAt     time.Time
-	coverage       Coverage
-	invValid       bool
-	healthy        bool
-	currentPairs   map[Workload]map[string]bool
-	assessedPairs  map[RunningPair][]Finding
+	observedWorkloads map[Workload]bool
+	server            string
+	nodeID            string
+	prevServerName    string
+	hasContrib        bool
+	contrib           Contribution
+	retainedImages    []Image
+	retainedAt        time.Time
+	evidenceAt        time.Time
+	coverage          Coverage
+	invValid          bool
+	healthy           bool
+	currentPairs      map[Workload]map[string]bool
+	assessedPairs     map[RunningPair][]Finding
 }
 
 // Merge reconciles server reports, fresh current inventories, ownership, and
@@ -269,11 +272,12 @@ func validateEvidenceInputs(ev Evidence) error {
 
 func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Coverage, hasPrevV bool, identityReqAfter time.Time, owners []Owner, now time.Time) serverState {
 	st := serverState{
-		server:        obs.Server,
-		nodeID:        obs.NodeID,
-		hasContrib:    hasPrevC,
-		currentPairs:  map[Workload]map[string]bool{},
-		assessedPairs: map[RunningPair][]Finding{},
+		server:            obs.Server,
+		nodeID:            obs.NodeID,
+		hasContrib:        hasPrevC,
+		currentPairs:      map[Workload]map[string]bool{},
+		observedWorkloads: map[Workload]bool{},
+		assessedPairs:     map[RunningPair][]Finding{},
 	}
 	if hasPrevV {
 		st.prevServerName = prevV.Server
@@ -326,6 +330,7 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 		now.Sub(obs.Inventory.ObservedAt) <= MaxInventoryAge {
 		st.invValid = true
 		for _, pair := range obs.Inventory.Pairs {
+			st.observedWorkloads[pair.Workload] = true
 			if !admittedByOwners(pair.Workload, owners) {
 				continue
 			}
@@ -609,6 +614,7 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 	pendingSet := map[string]bool{}
 	assessedOnline := map[string]bool{}
 	runningCount := 0
+	observed := false
 	combineOverflow := false
 	anyInvUnavailable := false
 	assessedAt := time.Time{}
@@ -640,6 +646,7 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 	}
 
 	for _, srv := range servers {
+		observed = observed || srv.observedWorkloads[w]
 		if srv.invValid {
 			for imgID := range srv.currentPairs[w] {
 				runningCount++
@@ -681,7 +688,7 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 		}
 	}
 
-	if !owned && runningCount == 0 && !hasGap && allServersHealthy && ev.OwnershipComplete && !anyInvUnavailable {
+	if !owned && !observed && ev.RetirementChecked[w] && runningCount == 0 && !hasGap && allServersHealthy && ev.OwnershipComplete && !anyInvUnavailable {
 		return Assessment{}, false
 	}
 
@@ -699,7 +706,7 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 	}
 	slices.Sort(pendingIDs)
 
-	complete := allServersHealthy && ev.OwnershipComplete && !hasGap && len(pendingIDs) == 0 && !combineOverflow && runningCount > 0
+	complete := owned && allServersHealthy && ev.OwnershipComplete && !hasGap && len(pendingIDs) == 0 && !combineOverflow && runningCount > 0
 
 	if assessedAt.IsZero() && hasPrev {
 		assessedAt = prev.AssessedAt
@@ -710,7 +717,12 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 		retained = unresolvedIncident(prev, findings, pendingIDs, complete)
 	}
 
+	lastOwners := workloadOwners(w, ev.Owners)
+	if !owned {
+		lastOwners = slices.Clone(prev.LastOwners)
+	}
 	return Assessment{
+		LastOwners: lastOwners,
 		Workload:   w,
 		Findings:   findings,
 		PendingIDs: pendingIDs,
@@ -890,6 +902,7 @@ func cloneAssessment(a Assessment) Assessment {
 		}
 	}
 	out.PendingIDs = slices.Clone(a.PendingIDs)
+	out.LastOwners = slices.Clone(a.LastOwners)
 	if a.Retained != nil {
 		out.Retained = &RetainedIncident{
 			Severity: a.Retained.Severity,
@@ -917,6 +930,7 @@ func (c Checkpoint) MarshalJSON() ([]byte, error) {
 	}
 	for i, assess := range c.Assessments {
 		cp := cloneAssessment(assess)
+		slices.SortFunc(cp.LastOwners, compareHistoricalOwner)
 		if cp.Findings == nil {
 			cp.Findings = []Affected{}
 		}
@@ -1087,6 +1101,17 @@ func validCoverageStatus(s Status) bool {
 }
 
 func validateAssessmentBody(a Assessment) error {
+	if len(a.LastOwners) > 0 {
+		if ValidateOwnership(Ownership{Server: "history", NodeID: "history", Owners: a.LastOwners}) != nil {
+			return errCheckpoint
+		}
+		for _, o := range a.LastOwners {
+			if !matchesWorkloadScope(o.Workload, a.Workload) {
+				return errCheckpoint
+			}
+		}
+	}
+
 	if a.Complete && (len(a.PendingIDs) > 0 || a.Retained != nil) {
 		return errCheckpoint
 	}
@@ -1128,4 +1153,29 @@ func validateAssessmentBody(a Assessment) error {
 		}
 	}
 	return nil
+}
+
+// workloadOwners preserves physical identities, including wildcard Compose roles.
+func workloadOwners(w Workload, owners []Owner) []Owner {
+	var out []Owner
+	for _, o := range owners {
+		if matchesWorkloadScope(o.Workload, w) {
+			out = append(out, o)
+		}
+	}
+	slices.SortFunc(out, compareHistoricalOwner)
+	return slices.Compact(out)
+}
+
+func compareHistoricalOwner(a, b Owner) int {
+	if n := compareWorkload(a.Workload, b.Workload); n != 0 {
+		return n
+	}
+	if n := cmp.Compare(a.ServiceID, b.ServiceID); n != 0 {
+		return n
+	}
+	if n := cmp.Compare(a.ServiceName, b.ServiceName); n != 0 {
+		return n
+	}
+	return cmp.Compare(a.ComposeProject, b.ComposeProject)
 }

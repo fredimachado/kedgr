@@ -6,9 +6,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -133,6 +135,7 @@ type trivySyncHost struct {
 	snapshots      map[string]engine.ContainerSnapshot
 	images         map[string]engine.Image
 	invCalls       int
+	inventoryErr   error
 	shouldBlockInv func() bool
 	blockInv       chan struct{}
 	invEntered     chan struct{}
@@ -215,7 +218,7 @@ func (h *trivySyncHost) InventoryContainers(ctx context.Context) ([]engine.Inven
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return slices.Clone(h.containers), nil
+	return slices.Clone(h.containers), h.inventoryErr
 }
 
 func (h *trivySyncHost) InspectContainer(_ context.Context, id string) (engine.ContainerSnapshot, error) {
@@ -278,14 +281,16 @@ func (h *trivySyncHost) inventoryCalls() int {
 
 type trivyTestCluster struct {
 	engine.Cluster
-	mu          sync.Mutex
-	nodes       []engine.Node
-	nodesErr    error
-	services    map[string]engine.ServiceSnapshot
-	serviceErrs map[string]error
-	tasks       map[string][]engine.ServiceTask
-	taskErrs    map[string]error
-	taskCalls   []string
+	mu               sync.Mutex
+	nodes            []engine.Node
+	nodesErr         error
+	services         map[string]engine.ServiceSnapshot
+	serviceErrs      map[string]error
+	tasks            map[string][]engine.ServiceTask
+	taskErrs         map[string]error
+	taskCalls        []string
+	removedTaskCalls []string
+	taskReader       engine.Cluster
 }
 
 func (c *trivyTestCluster) Nodes(context.Context) ([]engine.Node, error) {
@@ -302,16 +307,38 @@ func (c *trivyTestCluster) InspectService(_ context.Context, name string) (engin
 	}
 	snap, ok := c.services[name]
 	if !ok {
+		for _, candidate := range c.services {
+			if candidate.ID == name {
+				return candidate, nil
+			}
+		}
 		return engine.ServiceSnapshot{}, &engine.StatusError{Code: 404}
 	}
 	return snap, nil
 }
 
-func (c *trivyTestCluster) ServiceTasks(_ context.Context, svcID string) ([]engine.ServiceTask, error) {
+func (c *trivyTestCluster) ServiceTasks(ctx context.Context, svcID string) ([]engine.ServiceTask, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.taskCalls = append(c.taskCalls, svcID)
-	return slices.Clone(c.tasks[svcID]), c.taskErrs[svcID]
+	reader := c.taskReader
+	tasks, err := slices.Clone(c.tasks[svcID]), c.taskErrs[svcID]
+	c.mu.Unlock()
+	if reader != nil {
+		return reader.ServiceTasks(ctx, svcID)
+	}
+	return tasks, err
+}
+
+func (c *trivyTestCluster) RemovedServiceTasks(ctx context.Context, svcID string) ([]engine.ServiceTask, error) {
+	c.mu.Lock()
+	c.removedTaskCalls = append(c.removedTaskCalls, svcID)
+	reader := c.taskReader
+	tasks, err := slices.Clone(c.tasks[svcID]), c.taskErrs[svcID]
+	c.mu.Unlock()
+	if reader != nil {
+		return reader.RemovedServiceTasks(ctx, svcID)
+	}
+	return tasks, err
 }
 
 func (c *trivyTestCluster) SwarmApps(context.Context) ([]api.App, map[string]string, error) {
@@ -452,6 +479,17 @@ func startTrivyTestNode(t *testing.T, server, nodeID string, cfg trivy.Config, l
 	dockerMux.HandleFunc("/v1.44/info", infoHandler)
 	dockerMux.HandleFunc("/v1.45/info", infoHandler)
 	dockerMux.HandleFunc("/info", infoHandler)
+	containersHandler := func(w http.ResponseWriter, r *http.Request) {
+		containers, err := docker.InventoryContainers(r.Context())
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(containers)
+	}
+	for _, path := range []string{"/v1.44/containers/json", "/v1.45/containers/json", "/containers/json"} {
+		dockerMux.HandleFunc(path, containersHandler)
+	}
 	dockerLn := newPipeListener()
 	dockerSrv := &http.Server{Handler: dockerMux}
 	go func() { _ = dockerSrv.Serve(dockerLn) }()
@@ -3201,6 +3239,9 @@ func TestCollectorIncompleteSecondReadCannotRetire(t *testing.T) {
 		cl.mu.Lock()
 		cl.nodesErr = nil
 		cl.mu.Unlock()
+		remote.docker.mu.Lock()
+		remote.docker.containers = []engine.InventoryContainer{}
+		remote.docker.mu.Unlock()
 		h.trivyCol.collect(context.Background())
 		if a, ok := findAssessment(persistedTrivyCheckpoint(t, h), worker); ok {
 			t.Errorf("stable absent workload did not retire: %+v", a)
@@ -3263,4 +3304,237 @@ func TestCollectorOwnershipRecheckDoesNotBlockDeploy(t *testing.T) {
 		release()
 		waitEvent(t, collectionDone, "collection after terminal write")
 	})
+}
+
+// retirementTestHost loads a successful scanner record without running a timer
+// or worker. The physical owner has already been removed from applied state.
+func retirementTestHost(t *testing.T, compose bool) (*Host, *trivyTestCluster, *trivySyncHost, trivy.Workload, func() *Host) {
+	t.Helper()
+	ctx := context.Background()
+	env := scope.ID{Project: "shop", Environment: "prod"}
+	sh, f := hostedFile(t, env)
+	f.Server = "box"
+	slot := trivy.Now().UTC().Add(-time.Hour).Truncate(time.Hour)
+	f.Cluster.Trivy = &trivy.Config{Hour: trivy.Hour(slot.Hour())}
+	local := newTrivySyncHost("node1aaaaaaaaaaaaaaaaaaaa")
+	local.containers = []engine.InventoryContainer{}
+	cl := &trivyTestCluster{nodes: []engine.Node{{ID: local.nodeID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}}, services: map[string]engine.ServiceSnapshot{}, tasks: map[string][]engine.ServiceTask{}, taskErrs: map[string]error{}}
+	hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh.Engine = engine.Assemble(cl, hs)
+	w := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+	owner := trivy.Owner{Workload: w, ServiceID: "service1", ServiceName: "adopted-service"}
+	if compose {
+		w.Kind = "compose"
+		owner = trivy.Owner{Workload: w, ComposeProject: "custom-project"}
+		owner.Workload.Role = ""
+	}
+	r := trivy.Report{Version: 1, Server: "box", NodeID: local.nodeID, Slot: slot, Finished: slot.Add(time.Minute), LastSuccess: slot.Add(time.Minute), Next: slot.Add(24 * time.Hour), Status: trivy.Succeeded, Images: []trivy.Image{{ID: trivyImgA, Owners: []trivy.Workload{w}, Findings: []trivy.Finding{trivyCritFinding}}}}
+	inv := trivy.InventorySnapshot{Server: "box", NodeID: local.nodeID, ObservedAt: trivy.Now().UTC(), Pairs: []trivy.RunningPair{{Workload: w, ImageID: trivyImgA}}}
+	cp, err := trivy.Merge(trivy.Checkpoint{}, trivy.Evidence{Servers: []trivy.Observation{{Server: "box", NodeID: local.nodeID, Report: &r, Inventory: &inv}}, Owners: []trivy.Owner{owner}, OwnershipComplete: true}, trivy.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), mustJSON(t, map[string]any{"version": 1, "claimed": slot, "report": r}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *Host {
+		h, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(h.Close)
+		h.trivyDir = dir
+		h.trivyLocation = time.UTC
+		h.trivyScanner = newTrivyFakeScanner()
+		return h
+	}
+	h := open()
+	if err := h.cluster.store.PutTrivyCheckpoint(ctx, mustJSON(t, cp)); err != nil {
+		t.Fatal(err)
+	}
+	h.initTrivy(ctx)
+	if h.trivyCol == nil {
+		t.Fatal("collector not initialized")
+	}
+	return h, cl, local, w, func() *Host { h.Close(); h = open(); h.initTrivy(ctx); return h }
+}
+
+func assertRetirement(t *testing.T, h *Host, w trivy.Workload, retired bool) {
+	t.Helper()
+	h.trivyCol.collect(context.Background())
+	a, ok := findAssessment(persistedTrivyCheckpoint(t, h), w)
+	if ok == retired {
+		t.Errorf("retired = %t, want %t; assessment %+v", !ok, retired, a)
+	}
+	if ok && (a.Complete || a.Severity() != "critical") {
+		t.Errorf("unresolved incident = %+v", a)
+	}
+}
+
+func TestCollectorRemovedSwarmOwnerWaitsForLastTask(t *testing.T) {
+	h, cl, _, w, _ := retirementTestHost(t, false)
+	for _, desired := range []string{"running", "shutdown"} {
+		cl.tasks["service1"] = []engine.ServiceTask{{ID: "task1", ServiceID: "service1", NodeID: "unregistered", State: "running", DesiredState: desired}}
+		assertRetirement(t, h, w, false)
+	}
+	cl.tasks["service1"] = nil
+	assertRetirement(t, h, w, true)
+	if len(cl.removedTaskCalls) != 3 {
+		t.Errorf("historical deleted-service reads = %v", cl.removedTaskCalls)
+	}
+}
+
+func TestCollectorRetirementAcceptsDecodedEmptyTaskLists(t *testing.T) {
+	for _, live := range []bool{true, false} {
+		for _, body := range []string{`[]`, `[{"ID":"foreign","ServiceID":"service2"}]`} {
+			t.Run(fmt.Sprintf("live_%t_%s", live, body), func(t *testing.T) {
+				var response atomic.Value
+				response.Store(`[{"ID":"task1","ServiceID":"service1","NodeID":"outside","DesiredState":"shutdown","Status":{"State":"running"},"Spec":{}}]`)
+				var filtered atomic.Bool
+				real := inventoryEngine(t, func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, "/tasks") {
+						filtered.Store(r.URL.Query().Get("filters") != "")
+						_, _ = w.Write([]byte(response.Load().(string)))
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+				}).Cluster()
+				h, cl, _, w, _ := retirementTestHost(t, false)
+				cl.taskReader = real
+				if live {
+					cl.services["adopted-service"] = serviceSnap("service1", "adopted-service")
+				}
+				assertRetirement(t, h, w, false)
+				response.Store(body)
+				readCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				var tasks []engine.ServiceTask
+				var err error
+				if live {
+					tasks, err = real.ServiceTasks(readCtx, "service1")
+				} else {
+					tasks, err = real.RemovedServiceTasks(readCtx, "service1")
+				}
+				if err != nil || len(tasks) != 0 || tasks != nil {
+					t.Fatalf("decoded empty tasks = %#v, %v", tasks, err)
+				}
+				if filtered.Load() != live {
+					t.Errorf("task query filtered = %t, want %t", filtered.Load(), live)
+				}
+				assertRetirement(t, h, w, true)
+			})
+		}
+	}
+}
+
+func TestCollectorRetirementRejectsMalformedTaskLists(t *testing.T) {
+	for _, live := range []bool{true, false} {
+		for _, body := range []string{`null`, `{}`, `[{`, `[{"ID":"task1","ServiceID":"service1","Spec":[]}]`, `[] trailing`} {
+			t.Run(fmt.Sprintf("live_%t_%s", live, body), func(t *testing.T) {
+				real := inventoryEngine(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }).Cluster()
+				readCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				var err error
+				if live {
+					_, err = real.ServiceTasks(readCtx, "service1")
+				} else {
+					_, err = real.RemovedServiceTasks(readCtx, "service1")
+				}
+				if err == nil {
+					t.Fatal("malformed task evidence accepted by engine")
+				}
+				h, cl, _, w, _ := retirementTestHost(t, false)
+				cl.taskReader = real
+				if live {
+					cl.services["adopted-service"] = serviceSnap("service1", "adopted-service")
+				}
+				assertRetirement(t, h, w, false)
+			})
+		}
+	}
+}
+
+func TestCollectorRemovedComposeOwnerWaitsForContainer(t *testing.T) {
+	h, _, local, w, reopen := retirementTestHost(t, true)
+	local.containers = []engine.InventoryContainer{{ID: "container1", State: "running", ImageID: trivyImgA, Labels: map[string]string{"com.docker.compose.project": "custom-project", "com.docker.compose.service": "web"}}}
+	assertRetirement(t, h, w, false)
+	h = reopen()
+	assertRetirement(t, h, w, false)
+	local.containers = []engine.InventoryContainer{}
+	assertRetirement(t, h, w, true)
+}
+
+func TestCollectorRemovedComposeOwnerWaitsForRemoteContainer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _, local, remote := trivyOwnershipExchangeHost(t, `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"},"db":{"kind":"compose","file":"compose.yml","project_name":"owned-ledger","placement":{"server":"worker1"}}}}`, true)
+		store := h.runtimes[scope.ID{Project: "shop", Environment: "prod"}].deployment.Store
+		forgetApp(t, store, "db")
+		w := trivy.Workload{Project: "shop", Environment: "prod", App: "db", Role: "database", Kind: "compose"}
+		// Non-nil empty local inventory permits independent absence on this server.
+		local.mu.Lock()
+		if local.containers == nil {
+			local.containers = []engine.InventoryContainer{}
+		}
+		local.mu.Unlock()
+		assertRetirement(t, h, w, false)
+		remote.docker.mu.Lock()
+		remote.docker.containers = []engine.InventoryContainer{}
+		remote.docker.mu.Unlock()
+		assertRetirement(t, h, w, true)
+	})
+}
+
+func TestCollectorRetirementRequiresCompleteListings(t *testing.T) {
+	for _, name := range []string{"error", "nil", "missing_id", "missing_state", "missing_role", "unavailable_node", "empty"} {
+		t.Run(name, func(t *testing.T) {
+			h, _, local, w, _ := retirementTestHost(t, true)
+			// Separate the valid scanner inventory from the independent raw listing.
+			healthy := newTrivySyncHost(local.nodeID)
+			healthy.containers = []engine.InventoryContainer{}
+			h.trivyCol.local.Inventory.Docker = healthy
+			local.containers = []engine.InventoryContainer{{ID: "container1", State: "exited", Labels: map[string]string{"com.docker.compose.project": "custom-project", "com.docker.compose.service": "web"}}}
+			switch name {
+			case "error":
+				local.inventoryErr = errors.New("private inventory diagnostic")
+			case "nil":
+				local.containers = nil
+			case "missing_id":
+				local.containers[0].ID = ""
+			case "missing_state":
+				local.containers[0].State = ""
+			case "missing_role":
+				delete(local.containers[0].Labels, "com.docker.compose.service")
+			case "unavailable_node":
+				h.cluster.shared.Engine.Hosts().RegisterForTest(engine.Remote{NodeID: "missing-node", Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: []byte("test-token")}, func(context.Context) (net.Conn, error) { return nil, errors.New("private node diagnostic") })
+			case "empty":
+				local.containers = []engine.InventoryContainer{}
+			}
+			assertRetirement(t, h, w, name == "empty")
+		})
+	}
+}
+
+func TestCheckpointHistoricalOwnersRoundTrip(t *testing.T) {
+	h, _, _, w, reopen := retirementTestHost(t, false)
+	first := h.trivyCol.snapshot()
+	if len(first.Assessments) != 1 || len(first.Assessments[0].LastOwners) != 1 {
+		t.Fatal("missing historical owner")
+	}
+	first.Assessments[0].LastOwners[0].ServiceID = "mutated"
+	again := h.trivyCol.snapshot()
+	if again.Assessments[0].LastOwners[0].ServiceID != "service1" {
+		t.Fatal("snapshot shares historical owners")
+	}
+	// Legacy unowned checkpoints cannot recover an adopted service identity.
+	legacy := persistedTrivyCheckpoint(t, h)
+	legacy.Assessments[0].LastOwners = nil
+	if err := h.cluster.store.PutTrivyCheckpoint(context.Background(), mustJSON(t, legacy)); err != nil {
+		t.Fatal(err)
+	}
+	h = reopen()
+	assertRetirement(t, h, w, false)
 }

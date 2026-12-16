@@ -616,3 +616,10 @@
 - Proven: All four impossible-offset cases were accepted and suppressed the next legitimate slot before the fix. The skip-raw-claim-grammar-check mutation restores both failures; valid offsets and legitimate future claims remain accepted and excluded appropriately.
 - Existing violations: 1 record claim boundary fixed; 0 baselined. Report, inventory and checkpoint timestamps already use the checker.
 - Follow-up: none.
+## 2026-12-16: Fail before waiting on a held mutex in synctest
+- Rule: In a synctest fixture that deliberately overlaps operations, check a potentially held mutex with TryLock before entering a path that waits on it, because a mutex wait is not durably blocked and prevents the virtual watchdog from advancing.
+- Level: 2 for the ownership regression, through its nonblocking precheck; a general static rule would need to distinguish ordinary short state locks from intentionally held gates.
+- Enforced by: TestCollectorOwnershipRecheckDoesNotBlockDeploy in internal/agent/trivy_test.go.
+- Proven: Holding claimsMu across remote collection fails the precheck with "collector held ownership lock during remote exchange" instead of hanging the bubble. Slice 9 uses loaded scanner records and synchronous decoder requests rather than new worker gates.
+- Existing violations: The overlapping ownership fixture already contains the precheck; 0 new deliberately held mutex waits added. Other fixture locks only protect short state copies.
+- Follow-up: none within slices 9 and 10.

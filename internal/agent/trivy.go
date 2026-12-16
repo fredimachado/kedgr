@@ -669,6 +669,8 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	gaps := append(slices.Clone(before.Gaps), after.Gaps...)
 	gaps = append(gaps, changedTrivyOwnership(before, after)...)
 	gaps = append(gaps, trivyTaskGaps(colCtx, eng.Cluster(), owners, after.Servers)...)
+	retirementChecked, retirementGaps := c.retirementEvidence(colCtx, prev, owners, after)
+	gaps = append(gaps, retirementGaps...)
 	prevForMerge := prev
 	if !hasPrev {
 		prevForMerge = trivy.Checkpoint{}
@@ -684,6 +686,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		Owners:            owners,
 		Gaps:              gaps,
 		OwnershipComplete: complete && colCtx.Err() == nil,
+		RetirementChecked: retirementChecked,
 	}, now)
 	if err != nil {
 		c.logWarn(ctx, "trivy merge failed")
@@ -927,6 +930,7 @@ func cloneCheckpoint(cp trivy.Checkpoint) trivy.Checkpoint {
 				}
 			}
 			cpA.PendingIDs = slices.Clone(a.PendingIDs)
+			cpA.LastOwners = slices.Clone(a.LastOwners)
 			if a.Retained != nil {
 				cpA.Retained = &trivy.RetainedIncident{
 					Severity: a.Retained.Severity,

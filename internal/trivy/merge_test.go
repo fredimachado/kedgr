@@ -1174,6 +1174,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 		},
 		Owners:            owners,
 		OwnershipComplete: true,
+		RetirementChecked: map[Workload]bool{w: true},
 	}, now1)
 	if err != nil {
 		t.Fatalf("initial merge: %v", err)
@@ -1187,6 +1188,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 			},
 			Owners:            []Owner{},
 			OwnershipComplete: true,
+			RetirementChecked: map[Workload]bool{w: true},
 		}, now2)
 		if err != nil {
 			t.Fatalf("Merge: %v", err)
@@ -1227,6 +1229,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 			},
 			Owners:            owners,
 			OwnershipComplete: true,
+			RetirementChecked: map[Workload]bool{w: true},
 		}, now2)
 		if err != nil {
 			t.Fatalf("Merge: %v", err)
@@ -1245,6 +1248,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 			},
 			Owners:            []Owner{},
 			OwnershipComplete: true,
+			RetirementChecked: map[Workload]bool{w: true},
 		}, now2)
 		if err != nil {
 			t.Fatalf("Merge: %v", err)
@@ -2705,5 +2709,102 @@ func TestMergeRetainedImageKeepsItsOwnSeverity(t *testing.T) {
 	a := findAssessment(t, cp, mergeWorkload("prod", "web", "app"))
 	if a.Retained == nil || a.Retained.Severity != "warning" || !slices.Equal(a.Retained.ImageIDs, []string{imageID(10)}) || a.Severity() != "critical" || len(a.Findings) != 1 || a.Findings[0].ImageID != imageID(30) {
 		t.Fatalf("replacement inherited another image's severity: retained=%+v; assessment=%+v", a.Retained, a)
+	}
+}
+
+func TestMergeRunningUnownedPairBlocksRetirement(t *testing.T) {
+	slot := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9001")}}})
+	cp := mergeReportCheckpoint(t, Checkpoint{}, r, now)
+	ev := Evidence{RetirementChecked: map[Workload]bool{w: true}, Servers: []Observation{{Server: "alpha", NodeID: "node-a", Report: r, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(1)})}}, Owners: []Owner{}, OwnershipComplete: true}
+	var err error
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasAssessment(cp, w) {
+		t.Error("retired an unowned running pair")
+	} else if a := findAssessment(t, cp, w); a.Complete || a.Severity() != "critical" || len(a.Findings) != 0 {
+		t.Errorf("unowned evidence granted coverage or lost incident: %+v", a)
+	}
+	ev.Servers[0].Inventory = makeInventory("alpha", "node-a", now)
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasAssessment(cp, w) {
+		t.Errorf("confirmed empty inventory did not retire workload: %+v", cp.Assessments)
+	}
+}
+
+func TestCheckpointHistoricalOwnersRoundTrip(t *testing.T) {
+	slot := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9002")}}})
+	cp := mergeReportCheckpoint(t, Checkpoint{}, r, now)
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(encoded(t, cp), &wire); err != nil {
+		t.Fatal(err)
+	}
+	var assessments []map[string]json.RawMessage
+	if err := json.Unmarshal(wire["assessments"], &assessments); err != nil {
+		t.Fatal(err)
+	}
+	delete(assessments[0], "last_owners")
+	wire["assessments"] = encoded(t, assessments)
+	if _, err := DecodeCheckpoint(encoded(t, wire), now); err != nil {
+		t.Fatalf("legacy checkpoint rejected: %v", err)
+	}
+	first, second := imageOwner(w, "service1", "service-one"), imageOwner(w, "service2", "service-two")
+	assessments[0]["last_owners"] = encoded(t, []Owner{second, first})
+	wire["assessments"] = encoded(t, assessments)
+	cp, err := DecodeCheckpoint(encoded(t, wire), now)
+	if err != nil {
+		t.Fatalf("historical owners rejected: %v", err)
+	}
+	cp.Assessments[0].LastOwners = []Owner{second, first}
+	before := encoded(t, cp.Assessments[0])
+	canonical := encoded(t, cp)
+	if !bytes.Equal(before, encoded(t, cp.Assessments[0])) {
+		t.Fatal("checkpoint serialization shared historical owner storage")
+	}
+	for range 2 {
+		cp, err = DecodeCheckpoint(canonical, now)
+		if err != nil || !bytes.Equal(canonical, encoded(t, cp)) {
+			t.Fatalf("unstable historical owners: %v", err)
+		}
+	}
+	for _, name := range []string{"wrong_scope", "wrong_role", "invalid_service", "duplicate_identity", "too_many", "wildcard_compose"} {
+		t.Run(name, func(t *testing.T) {
+			owners := []Owner{first}
+			valid := false
+			switch name {
+			case "wrong_scope":
+				owners[0].Workload.Environment = "other"
+			case "wrong_role":
+				owners[0].Workload.Role = "worker"
+			case "invalid_service":
+				owners[0].ServiceID = "../bad"
+			case "duplicate_identity":
+				owners = append(owners, first)
+			case "too_many":
+				owners = make([]Owner, MaxOwners+1)
+			case "wildcard_compose":
+				valid = true
+				cw := composeWorkload("prod", "db", "database")
+				owners = []Owner{composeOwner("prod", "db", "", "custom-project")}
+				assessments[0]["workload"] = encoded(t, cw)
+			}
+			assessments[0]["last_owners"] = encoded(t, owners)
+			wire["assessments"] = encoded(t, assessments)
+			_, err := DecodeCheckpoint(encoded(t, wire), now)
+			if (err == nil) != valid {
+				t.Errorf("historical owner %s: %v, want valid %t", name, err, valid)
+			}
+			assessments[0]["workload"] = encoded(t, w)
+		})
 	}
 }
