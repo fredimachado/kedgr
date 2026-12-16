@@ -162,6 +162,32 @@ for server in "$server_a" "$server_b"; do
   hash=$(inside "$server" sha256sum /usr/local/lib/kedgr/trivy) || die "cannot hash installed scanner"
   [ "${hash%% *}" = "$TRIVY_BINARY_SHA" ] || die "wrong installed scanner"
 done
+# The worker follows the same metadata repair path during an unflagged node-only run.
+worker_hash=$(inside "$server_b" sha256sum /usr/local/lib/kedgr/trivy) || die "cannot capture worker scanner hash"
+[ "${worker_hash%% *}" = "$TRIVY_BINARY_SHA" ] || die "unexpected worker scanner hash"
+worker_metadata=$(inside "$server_b" stat -c '%u:%g %a' /usr/local/lib/kedgr /usr/local/lib/kedgr/trivy) || die "cannot capture worker metadata"
+[ "$worker_metadata" = $'0:0 755\n0:0 755' ] || die "unexpected worker scanner metadata"
+downloads=$(trivy_clock_state | jq -er .downloads) || die "cannot count worker baseline downloads"
+[[ "$downloads" =~ ^[0-9]+$ ]] || die "invalid worker baseline download count"
+inside "$server_b" systemctl stop kedgr-node.service || die "cannot stop worker before metadata fixture"
+inside "$server_b" chown 1000:1000 /usr/local/lib/kedgr || die "cannot change worker install owner"
+inside "$server_b" chmod 2777 /usr/local/lib/kedgr || die "cannot change worker install mode"
+inside "$server_b" chmod 0644 /usr/local/lib/kedgr/trivy || die "cannot restrict worker scanner"
+for phase in repaired current; do
+  "$TRIVY_KEDGR" setup -e "$ENVN" --server worker --binary "$TRIVY_KEDGR" --no-install-docker \
+    --manifest-dir "$TRIVY_MANIFEST" --config "$TRIVY_CONFIG" --json </dev/null \
+    >"$LOG/trivy-worker-metadata-$phase.json" 2>"$LOG/trivy-worker-metadata-$phase.stderr" || die "unflagged worker metadata setup failed"
+  want=changed
+  [ "$phase" != current ] || want=ok
+  jq -e --arg want "$want" '.ok and any(.steps[]; .step == "trivy" and .status == $want)' "$LOG/trivy-worker-metadata-$phase.json" >/dev/null || die "worker metadata repair did not converge"
+  observed=$(inside "$server_b" stat -c '%u:%g %a' /usr/local/lib/kedgr /usr/local/lib/kedgr/trivy) || die "cannot inspect worker repair metadata"
+  [ "$observed" = "$worker_metadata" ] || die "worker scanner metadata was not repaired"
+  observed_hash=$(inside "$server_b" sha256sum /usr/local/lib/kedgr/trivy) || die "cannot hash repaired worker scanner"
+  current_downloads=$(trivy_clock_state | jq -er .downloads) || die "cannot count worker repair downloads"
+  [ "$observed_hash" = "$worker_hash" ] && [ "$current_downloads" = "$downloads" ] || die "worker repair changed scanner bytes or downloads"
+done
+pass "worker metadata repair preserves scanner bytes and downloads and converges"
+
 "$TRIVY_KEDGR" setup -e "$other_env" --server scanner --binary "$TRIVY_KEDGR" --no-install-docker \
   --manifest-dir "$TRIVY_MANIFEST" --config "$TRIVY_CONFIG" --json </dev/null \
   >"$LOG/trivy-cluster-other-setup.json" 2>"$LOG/trivy-cluster-other-setup.stderr" || die "cannot create comparison environment"

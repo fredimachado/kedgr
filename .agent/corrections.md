@@ -647,3 +647,12 @@
 - Proven: An empty-result production mutation passed the duplicate preflight and failed the production-reader test; it still fails after removing the duplicate.
 - Existing violations: 1 duplicate query removed, 0 baselined; other read-only reader tests call their production readers.
 - Follow-up: none.
+
+## 2026-12-16: Verify scanner setup metadata through real SSH
+
+- Rule: Scanner setup repair scenarios check numeric metadata, unchanged bytes and download counts, convergence and symlink refusal because matching hashes alone hide unusable installations.
+- Level: 2. Real setup behavior needs runtime scenarios rather than a structural guard.
+- Enforced by: 116-trivy agent repair and symlink phases; 117-trivy-cluster worker node-only repair phase.
+- Proven: The skip-metadata-repair mutation fails the new agent and worker phases on lane c; the link-following probe mutation passes real repair, then fails the symlink refusal on lane c.
+- Existing violations: 2 scenario coverage gaps fixed, 0 baselined.
+- Follow-up: none.
