@@ -76,7 +76,11 @@
   the peer and reads through it:
   echo can arrive in pieces, and a missing byte can block a fixed-size read.
   Wait for every child process before removing its temp directory, especially
-  on Windows.
+  on Windows. Never start the `go` command with HOME or the user config
+  directory in a temp directory: its telemetry child keeps writing there after
+  `go` exits, and cleanup fails on macOS. Read `build.Default.GOROOT` instead of
+  running `go env GOROOT` (`TestNewYorkTZifDoesNotRunGo`,
+  `TestGoZoneTZifDoesNotRunGo`).
 - A channel wait for success also has a generous failure-only watchdog. The
   event establishes success. If the watchdog fires, fail the test and release
   what the fixture holds unconditionally.
@@ -112,6 +116,10 @@
 - Windows and macOS file systems ignore case; Linux does not. A lookup that
   opens a file by a name the user typed, such as a time zone, can pass there
   and fail on Linux. Check the spelling against the canonical name instead.
+- A test that runs a shell fragment meant for a Linux server, such as a setup
+  probe or an installer script, runs only on Linux. Production runs them only
+  there, and on macOS BSD `stat` has no `-c` and other GNU options differ, so
+  the test fails misleadingly (`TestProbeCopiesBoundedLocaltime` skips).
 
 ## End-to-end harness (`test/e2e/`)
 
@@ -160,6 +168,10 @@
   as a frame barrier, can still combine two frames. `test/tuidriver` applies
   each synchronized-output frame whole; the program's first view is not
   bracketed yet (#553).
+- An assertion about a check's health after a clock change or another event
+  waits for a monitor evaluation that ran after the event: persisted check rows
+  can still hold the earlier result. No API field says when a check last ran,
+  so scenario 117 observes completed monitor runs through its fixture overlay.
 - Size a TUI scenario's terminal from what it lists, with a floor and a cap.
   Other runs on a shared daemon add their containers to the Server tab, and a
   fixed height can push the scenario's own rows out of view.
@@ -222,6 +234,8 @@
   the agent restart policy, keep the activation guard deciding candidate health
   over its observation window. With `Restart=always` and no start limit,
   systemd may never reach a terminal state.
+- `stat -c %a` prints mode 0000 as `0` and 0077 as `77`, so a parser of octal
+  modes accepts one to four digits.
 - Prefer Compose or Docker's own output when predicting what it will do.
   When a prediction is unsure, treat it as unchanged so an unchanged deploy
   can proceed. Put this rule in the design before the first review.
