@@ -706,15 +706,8 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 	}
 
 	var retained *RetainedIncident
-	if !complete && hasPrev {
-		prevSev := prev.Severity()
-		curSev := findingsSeverity(findings)
-		if checkSeverityRank(prevSev) > checkSeverityRank(curSev) {
-			retained = &RetainedIncident{
-				Severity: prevSev,
-				ImageIDs: retainedImageIDs(prev, findings),
-			}
-		}
+	if hasPrev {
+		retained = unresolvedIncident(prev, findings, pendingIDs, complete)
 	}
 
 	return Assessment{
@@ -741,6 +734,50 @@ func previousFindingOnServer(prev Assessment, server string, pair RunningPair, f
 	return false
 }
 
+func unresolvedIncident(prev Assessment, current []Affected, pending []string, complete bool) *RetainedIncident {
+	if complete {
+		return nil
+	}
+	currentRank := checkSeverityRank(findingsSeverity(current))
+	lowered := checkSeverityRank(prev.Severity()) > currentRank
+	if !lowered && len(pending) == 0 && prev.Retained == nil {
+		return nil
+	}
+	ids := retainedImageIDs(prev, current)
+	if lowered {
+		// A still-current image can retain a more severe unresolved assessment.
+		for _, af := range prev.Findings {
+			if checkSeverityRank(findingsSeverity([]Affected{af})) > currentRank {
+				ids = append(ids, af.ImageID)
+			}
+		}
+		if prev.Retained != nil && checkSeverityRank(prev.Retained.Severity) > currentRank {
+			ids = append(ids, prev.Retained.ImageIDs...)
+		}
+	}
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	if len(ids) == 0 {
+		return nil
+	}
+	var unresolved []Affected
+	for _, af := range prev.Findings {
+		if slices.Contains(ids, af.ImageID) {
+			unresolved = append(unresolved, af)
+		}
+	}
+	severity := findingsSeverity(unresolved)
+	if prev.Retained != nil && checkSeverityRank(prev.Retained.Severity) > checkSeverityRank(severity) {
+		for _, id := range prev.Retained.ImageIDs {
+			if slices.Contains(ids, id) {
+				severity = prev.Retained.Severity
+				break
+			}
+		}
+	}
+	return &RetainedIncident{Severity: severity, ImageIDs: ids}
+}
+
 func retainedImageIDs(prev Assessment, current []Affected) []string {
 	all := map[string]bool{}
 	for _, af := range prev.Findings {
@@ -761,16 +798,8 @@ func retainedImageIDs(prev Assessment, current []Affected) []string {
 			removed = append(removed, id)
 		}
 	}
-	if len(removed) > 0 {
-		slices.Sort(removed)
-		return removed
-	}
-	ids := make([]string, 0, len(all))
-	for id := range all {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	return ids
+	slices.Sort(removed)
+	return removed
 }
 
 func matchesWorkloadScope(pattern, target Workload) bool {

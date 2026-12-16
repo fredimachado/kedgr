@@ -2627,3 +2627,83 @@ func TestMergeOfflineContributionDoesNotResurrectReplacedImage(t *testing.T) {
 		}
 	}
 }
+
+func replacementBesideCurrentFinding(t *testing.T, severity string) (Checkpoint, Evidence, time.Time) {
+	t.Helper()
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	old := critFinding("CVE-2026-6001")
+	if severity == "warning" {
+		old = highFinding(old.Advisory, "1.2")
+	}
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{
+		{ID: imageID(10), Owners: []Workload{w}, Findings: []Finding{old}},
+		{ID: imageID(30), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-6003")}},
+	})
+	ev := Evidence{Servers: []Observation{{Server: "alpha", NodeID: "node-a", Report: r, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(10)}, RunningPair{Workload: w, ImageID: imageID(30)})}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+	cp, err := Merge(Checkpoint{}, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev.Servers[0].Inventory.Pairs = []RunningPair{{Workload: w, ImageID: imageID(20)}, {Workload: w, ImageID: imageID(30)}}
+	return cp, ev, now
+}
+
+func TestMergeRetainsReplacedImageBesideEqualSeverity(t *testing.T) {
+	cp, ev, now := replacementBesideCurrentFinding(t, "critical")
+	cp, err := Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := findAssessment(t, cp, mergeWorkload("prod", "web", "app"))
+	if a.Retained == nil || a.Retained.Severity != "critical" || !slices.Equal(a.Retained.ImageIDs, []string{imageID(10)}) || !slices.Equal(a.PendingIDs, []string{imageID(20)}) || len(a.Findings) != 1 || a.Findings[0].ImageID != imageID(30) || a.Complete || a.Severity() != "critical" {
+		t.Fatalf("equal-severity replacement lost unresolved identity: %+v", a)
+	}
+}
+
+func TestMergeRetainedReplacementSurvivesRepeatedCollections(t *testing.T) {
+	cp, ev, now := replacementBesideCurrentFinding(t, "critical")
+	w := mergeWorkload("prod", "web", "app")
+	for attempt := range 3 {
+		var err error
+		cp, err = Merge(cp, ev, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp, err = DecodeCheckpoint(encoded(t, cp), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := findAssessment(t, cp, w)
+		if a.Retained == nil || !slices.Equal(a.Retained.ImageIDs, []string{imageID(10)}) || !slices.Equal(a.PendingIDs, []string{imageID(20)}) || len(a.Findings) != 1 || a.Findings[0].ImageID != imageID(30) {
+			t.Fatalf("collection %d lost retained replacement: %+v", attempt, a)
+		}
+	}
+	slot := ev.Servers[0].Report.Next
+	ev.Servers[0].Report = makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{
+		{ID: imageID(20), Owners: []Workload{w}, Findings: []Finding{}},
+		{ID: imageID(30), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-6003")}},
+	})
+	ev.Servers[0].Inventory.ObservedAt = slot.Add(10 * time.Minute)
+	cp, err := Merge(cp, ev, slot.Add(10*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := findAssessment(t, cp, w)
+	if !a.Complete || a.Retained != nil || len(a.PendingIDs) != 0 || len(a.Findings) != 1 || a.Findings[0].ImageID != imageID(30) || a.Severity() != "critical" {
+		t.Errorf("complete scan did not resolve only the replacement: %+v", a)
+	}
+}
+
+func TestMergeRetainedImageKeepsItsOwnSeverity(t *testing.T) {
+	cp, ev, now := replacementBesideCurrentFinding(t, "warning")
+	cp, err := Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := findAssessment(t, cp, mergeWorkload("prod", "web", "app"))
+	if a.Retained == nil || a.Retained.Severity != "warning" || !slices.Equal(a.Retained.ImageIDs, []string{imageID(10)}) || a.Severity() != "critical" || len(a.Findings) != 1 || a.Findings[0].ImageID != imageID(30) {
+		t.Fatalf("replacement inherited another image's severity: retained=%+v; assessment=%+v", a.Retained, a)
+	}
+}
