@@ -1,12 +1,16 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -94,6 +98,7 @@ func sampleOwnershipRequest(server, nodeID string) nodeproto.TrivyRequest {
 }
 
 type mutableTrivyDocker struct {
+	calls      atomic.Int32
 	mu         sync.Mutex
 	listErr    error
 	containers []engine.InventoryContainer
@@ -102,6 +107,7 @@ type mutableTrivyDocker struct {
 }
 
 func (d *mutableTrivyDocker) InventoryContainers(context.Context) ([]engine.InventoryContainer, error) {
+	d.calls.Add(1)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.listErr != nil {
@@ -114,12 +120,14 @@ func (d *mutableTrivyDocker) InventoryContainers(context.Context) ([]engine.Inve
 }
 
 func (d *mutableTrivyDocker) InspectContainer(_ context.Context, id string) (engine.ContainerSnapshot, error) {
+	d.calls.Add(1)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.snapshots[id], nil
 }
 
 func (d *mutableTrivyDocker) InspectImage(_ context.Context, ref string) (engine.Image, error) {
+	d.calls.Add(1)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.images[ref], nil
@@ -722,5 +730,176 @@ func TestTrivyNodeRejectsWrongRequestIdentity(t *testing.T) {
 	got, err := owners.Get(t.Context())
 	if err != nil || got.Server != testTrivyServer || got.NodeID != testTrivyNodeID {
 		t.Fatalf("stored ownership after rejections = %+v, %v", got, err)
+	}
+}
+
+func trivyJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// allocatedBytes reports the bytes allocated while decode runs, including memory already reclaimed.
+func allocatedBytes(t *testing.T, decode func()) uint64 {
+	t.Helper()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	decode()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+func ownershipRequestAtCount(count int) nodeproto.TrivyRequest {
+	req := sampleOwnershipRequest(testTrivyServer, testTrivyNodeID)
+	owner := req.Owners[0]
+	req.Owners = make([]nodeproto.TrivyOwner, count)
+	for n := range req.Owners {
+		next := owner
+		next.Workload.App = fmt.Sprintf("app%d", n)
+		next.ServiceID = fmt.Sprintf("svc%d", n)
+		next.ServiceName = fmt.Sprintf("service%d", n)
+		req.Owners[n] = next
+	}
+	return req
+}
+
+func TestTrivyOwnershipRejectsExcessBeforeConversion(t *testing.T) {
+	const count, ceiling = 131072, 16 << 20
+	for _, element := range []string{"null", "{}"} {
+		t.Run(element, func(t *testing.T) {
+			records := "[" + strings.Repeat(element+",", count-1) + element + "]"
+			data := []byte(fmt.Sprintf(`{"server":%q,"node_id":%q,"owners":%s}`, testTrivyServer, testTrivyNodeID, records))
+			var header struct {
+				Server string          `json:"server"`
+				NodeID string          `json:"node_id"`
+				Owners json.RawMessage `json:"owners"`
+			}
+			if len(data) > trivy.MaxOwnershipBytes || json.Unmarshal(data, &header) != nil ||
+				header.Server != testTrivyServer || header.NodeID != testTrivyNodeID || bytes.Count(header.Owners, []byte(element)) != count {
+				t.Fatal("ownership fixture must fit the byte limit and retain valid JSON, identity and the intended count")
+			}
+			if _, err := decodeTrivyOwnership(trivyJSON(t, sampleOwnershipRequest(testTrivyServer, testTrivyNodeID))); err != nil {
+				t.Fatalf("warm valid decode: %v", err)
+			}
+			var got trivy.Ownership
+			var err error
+			allocated := allocatedBytes(t, func() { got, err = decodeTrivyOwnership(data) })
+			t.Logf("bytes=%d owners=%d allocated=%d ceiling=%d", len(data), count, allocated, ceiling)
+			if allocated > ceiling {
+				t.Errorf("allocated %d bytes refusing owners before conversion; ceiling %d", allocated, ceiling)
+			}
+			if !errors.Is(err, errTrivyBody) || !reflect.DeepEqual(got, trivy.Ownership{}) {
+				t.Errorf("over-count ownership retained state or returned %v, want %v", err, errTrivyBody)
+			}
+		})
+	}
+}
+
+func TestTrivyNodeKeepsOwnershipAfterExcessRequest(t *testing.T) {
+	docker := newFakeDocker(t)
+	trivyDocker := &mutableTrivyDocker{}
+	trivyDocker.setRunningImage("c1", testImageA)
+	report := sampleTrivyReport(testTrivyServer, testTrivyNodeID, trivy.Now(), testImageA)
+	var owners TrivyOwnership
+	root := t.TempDir()
+	reader := &countingTrivyReader{inner: TrivyExchange{
+		Server: testTrivyServer, NodeID: testTrivyNodeID, Owners: &owners,
+		Report: func() trivy.Report { return report }, Docker: trivyDocker, Committed: ComposeCommitted(root),
+	}}
+	handler := newTrivyTestHandler(t, docker.dial, root, reader)
+	req := sampleOwnershipRequest(testTrivyServer, testTrivyNodeID)
+	if w := serveBody(handler, http.MethodPost, nodeproto.TrivyPath, authorized(), trivyJSON(t, req)); w.Code != http.StatusOK {
+		t.Fatalf("seed exchange: %d %s", w.Code, w.Body)
+	}
+	accepted, err := owners.Get(t.Context())
+	if err != nil || len(accepted.Owners) != 1 || reader.exchanges.Load() != 1 || trivyDocker.calls.Load() == 0 || len(docker.requests()) == 0 {
+		t.Fatalf("seed did not exercise ownership installation, exchange and Docker: %v", err)
+	}
+	beforeExchange, beforeInventory, beforeDocker := reader.exchanges.Load(), trivyDocker.calls.Load(), len(docker.requests())
+	excess := ownershipRequestAtCount(trivy.MaxOwners + 1)
+	body := trivyJSON(t, excess)
+	if len(body) > trivy.MaxOwnershipBytes || len(excess.Owners) != trivy.MaxOwners+1 {
+		t.Fatal("excess request must change only the owner count")
+	}
+	for attempt := range 2 {
+		w := serveBody(handler, http.MethodPost, nodeproto.TrivyPath, authorized(), body)
+		if w.Code != http.StatusBadRequest || fault(t, w) != nodeproto.FaultBody {
+			t.Errorf("refusal %d: %d %s, want 400 body", attempt, w.Code, w.Body)
+		}
+		if reader.exchanges.Load() != beforeExchange || trivyDocker.calls.Load() != beforeInventory || len(docker.requests()) != beforeDocker {
+			t.Errorf("refusal %d reached exchange or Docker: exchanges=%d inventory=%d requests=%d; want %d/%d/%d",
+				attempt, reader.exchanges.Load(), trivyDocker.calls.Load(), len(docker.requests()), beforeExchange, beforeInventory, beforeDocker)
+		}
+		if got, err := owners.Get(t.Context()); err != nil || !reflect.DeepEqual(got, accepted) {
+			t.Errorf("refusal %d changed accepted ownership: %v", attempt, err)
+		}
+	}
+	next := req.Owners[0]
+	next.ServiceID, next.ServiceName, next.Workload.Role = "svc2", "shop_prod_api_worker", "worker"
+	req.Owners = append(req.Owners, next)
+	if w := serveBody(handler, http.MethodPost, nodeproto.TrivyPath, authorized(), trivyJSON(t, req)); w.Code != http.StatusOK {
+		t.Fatalf("valid request after refusals: %d %s", w.Code, w.Body)
+	}
+	want := accepted
+	want.Owners = slices.Clone(accepted.Owners)
+	extra := want.Owners[0]
+	extra.ServiceID, extra.ServiceName, extra.Workload.Role = "svc2", "shop_prod_api_worker", "worker"
+	want.Owners = append(want.Owners, extra)
+	if got, err := owners.Get(t.Context()); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("next valid request did not install fresh ownership: %v", err)
+	}
+	if reader.exchanges.Load() != beforeExchange+1 {
+		t.Fatalf("exchange count after recovery = %d, want %d", reader.exchanges.Load(), beforeExchange+1)
+	}
+}
+
+func TestTrivyOwnershipWireRoundTripAtLimit(t *testing.T) {
+	mixed := sampleOwnershipRequest(testTrivyServer, testTrivyNodeID)
+	mixed.Owners = append(mixed.Owners, nodeproto.TrivyOwner{
+		Workload: nodeproto.TrivyWorkload{Project: "shop", Environment: "prod", App: "db", Kind: "compose"}, ComposeProject: "shop-prod-db",
+	})
+	empty := nodeproto.TrivyRequest{Server: testTrivyServer, NodeID: testTrivyNodeID, Owners: []nodeproto.TrivyOwner{}}
+	for _, tc := range []struct {
+		name string
+		req  nodeproto.TrivyRequest
+	}{{"4096 owners", ownershipRequestAtCount(trivy.MaxOwners)}, {"service and compose", mixed}, {"empty owners", empty}} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := trivyJSON(t, tc.req)
+			if len(data) > trivy.MaxOwnershipBytes {
+				t.Fatal("valid request fixture exceeds the byte cap")
+			}
+			got, err := decodeTrivyOwnership(data)
+			if err != nil || got.Server != tc.req.Server || got.NodeID != tc.req.NodeID || got.Owners == nil || len(got.Owners) != len(tc.req.Owners) {
+				t.Fatalf("wire header, count or empty-array distinction lost: %v", err)
+			}
+			for n, ow := range tc.req.Owners {
+				want := trivy.Owner{
+					Workload:  trivy.Workload{Project: ow.Workload.Project, Environment: ow.Workload.Environment, App: ow.Workload.App, Role: ow.Workload.Role, Kind: ow.Workload.Kind},
+					ServiceID: ow.ServiceID, ServiceName: ow.ServiceName, ComposeProject: ow.ComposeProject,
+				}
+				if got.Owners[n] != want {
+					t.Fatalf("owner %d lost a domain field: got %+v, want %+v", n, got.Owners[n], want)
+				}
+			}
+		})
+	}
+	null := empty
+	null.Owners = nil
+	for _, data := range [][]byte{trivyJSON(t, null), []byte(fmt.Sprintf(`{"server":%q,"node_id":%q}`, testTrivyServer, testTrivyNodeID))} {
+		if got, err := decodeTrivyOwnership(data); err == nil || !reflect.DeepEqual(got, trivy.Ownership{}) {
+			t.Fatal("null or missing owners became an accepted empty array")
+		}
+	}
+	data := trivyJSON(t, empty)
+	data = append(data, bytes.Repeat([]byte(" "), trivy.MaxOwnershipBytes-len(data))...)
+	if got, err := decodeTrivyOwnership(data); err != nil || got.Owners == nil || len(got.Owners) != 0 {
+		t.Fatalf("exact raw byte limit: %v", err)
+	}
+	if got, err := decodeTrivyOwnership(append(data, ' ')); !errors.Is(err, errTrivyBody) || !reflect.DeepEqual(got, trivy.Ownership{}) {
+		t.Fatalf("original-data byte overflow retained ownership or returned %v", err)
 	}
 }

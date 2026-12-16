@@ -11,7 +11,6 @@ import (
 
 	"kedgr/internal/logctx"
 	"kedgr/internal/nodeproto"
-	"kedgr/internal/strictjson"
 	"kedgr/internal/trivy"
 	"kedgr/internal/trivyscan"
 )
@@ -137,27 +136,14 @@ func (n *node) trivyReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func decodeTrivyOwnership(data []byte) (trivy.Ownership, error) {
+	// json.Unmarshal trims surrounding whitespace before Ownership.UnmarshalJSON
+	// checks its byte limit, so the raw body is measured here.
 	if len(data) > trivy.MaxOwnershipBytes || !utf8.Valid(data) {
 		return trivy.Ownership{}, errTrivyBody
 	}
-	var wire nodeproto.TrivyRequest
-	if strictjson.Unmarshal(data, &wire) != nil {
+	var out trivy.Ownership
+	if json.Unmarshal(data, &out) != nil {
 		return trivy.Ownership{}, errTrivyBody
-	}
-	out := trivy.Ownership{
-		Server: wire.Server,
-		NodeID: wire.NodeID,
-	}
-	if wire.Owners != nil {
-		out.Owners = make([]trivy.Owner, len(wire.Owners))
-		for i, ow := range wire.Owners {
-			out.Owners[i] = trivy.Owner{
-				Workload:       trivyWorkloadFromWire(ow.Workload),
-				ServiceID:      ow.ServiceID,
-				ServiceName:    ow.ServiceName,
-				ComposeProject: ow.ComposeProject,
-			}
-		}
 	}
 	if err := trivy.ValidateOwnership(out); err != nil {
 		return trivy.Ownership{}, err
@@ -219,16 +205,6 @@ func trivyResponse(r trivy.Report, current trivy.InventorySnapshot) nodeproto.Tr
 	return nodeproto.TrivyResponse{
 		Report:    wireReport,
 		Inventory: wireInventory,
-	}
-}
-
-func trivyWorkloadFromWire(w nodeproto.TrivyWorkload) trivy.Workload {
-	return trivy.Workload{
-		Project:     w.Project,
-		Environment: w.Environment,
-		App:         w.App,
-		Role:        w.Role,
-		Kind:        w.Kind,
 	}
 }
 
