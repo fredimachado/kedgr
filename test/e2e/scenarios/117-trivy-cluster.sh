@@ -189,6 +189,33 @@ assert_cluster_hour() {
 
 # Both machines use the same pinned archive and controlled clock via real SSH setup.
 setup_cluster off || die "initial two-server setup failed"
+
+# Read registration identities independently of node readiness and without stopping the agent.
+worker_hostname=$(inside "$server_b" hostname) || die "cannot read worker hostname"
+[ -n "$worker_hostname" ] || die "empty worker hostname"
+worker_node_id=$(inside "$server_a" docker node inspect "$worker_hostname" --format '{{.ID}}') || die "cannot inspect worker Swarm node"
+[[ "$worker_node_id" =~ ^[a-z0-9]{25}$ ]] || die "expected exactly one worker Swarm node ID"
+printf '%s\n' "$worker_node_id" >"$LOG/trivy-registered-worker-id" || die "cannot save independent worker identity"
+agent_pid=$(inside "$server_a" systemctl show kedgr.service --property=MainPID --value) || die "cannot read running agent PID"
+[[ "$agent_pid" =~ ^[1-9][0-9]*$ ]] || die "agent is not running before registration reads"
+inside "$server_b" systemctl is-active --quiet kedgr-node.service || die "worker is not running before registration reads"
+for worker_state in running stopped; do
+  if [ "$worker_state" = stopped ]; then
+    inside "$server_b" systemctl stop kedgr-node.service || die "cannot stop worker for registration read"
+    active=$(inside "$server_b" systemctl show kedgr-node.service --property=ActiveState --value) || die "cannot inspect stopped worker service"
+    [ "$active" = inactive ] || die "worker service did not stop"
+  fi
+  ids=$(inside "$server_a" setpriv --reuid=kedgr --regid=kedgr --clear-groups /usr/local/bin/kedgr agent server-ids) || die "installed registration reader failed with worker $worker_state"
+  printf '%s\n' "$ids" >"$LOG/trivy-server-ids-$worker_state.json" || die "cannot save registration reply"
+  jq -se --arg id "$worker_node_id" 'length == 1 and .[0] == [$id]' <<<"$ids" >/dev/null || die "server-ids with worker $worker_state did not return exactly the independently captured worker ID"
+  current_pid=$(inside "$server_a" systemctl show kedgr.service --property=MainPID --value) || die "cannot inspect agent after registration read"
+  [ "$current_pid" = "$agent_pid" ] || die "registration read restarted or stopped the agent"
+  inside "$server_a" systemctl is-active --quiet kedgr.service || die "agent stopped during registration read"
+  pass "installed server-ids returns exactly the worker Swarm ID with worker $worker_state and the same live agent"
+done
+inside "$server_b" systemctl start kedgr-node.service || die "cannot restore worker after registration read"
+wait_trivy_state 'worker readiness after registration reads' worker_ready || die "worker did not recover after registration read"
+
 for server in "$server_a" "$server_b"; do
   install_trivy_fixture "$server" || die "cannot prepare scanner fixture"
   set_trivy_result "$server" clean || die "cannot initialize findings"
