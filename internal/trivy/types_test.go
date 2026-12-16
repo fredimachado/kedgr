@@ -784,3 +784,39 @@ func TestCheckpointReportLimitsArePerContribution(t *testing.T) {
 		t.Fatalf("checkpoint with an oversized report = %+v, %v", got, err)
 	}
 }
+
+func TestReportScheduleOverrideRoundTrip(t *testing.T) {
+	base := encoded(t, report())
+	if bytes.Contains(base, []byte(`"scheduled_next"`)) {
+		t.Fatal("old report gained an override")
+	}
+	old, err := DecodeReport(base, testNow)
+	if err != nil || !old.ScheduledNext.IsZero() || !old.EffectiveNext().Equal(old.Next) {
+		t.Fatalf("old report: %+v, %v", old, err)
+	}
+	revised := testNow.Add(48 * time.Hour)
+	withMember := func(raw []byte) []byte {
+		return append(append(bytes.Clone(base[:len(base)-1]), []byte(`,"scheduled_next":`)...), append(raw, '}')...)
+	}
+	fresh := withMember(encoded(t, revised))
+	got, err := DecodeReport(fresh, testNow)
+	if err != nil || !got.ScheduledNext.Equal(revised) || !got.EffectiveNext().Equal(revised) || !got.Next.Equal(old.Next) {
+		t.Fatalf("new report: %+v, %v", got, err)
+	}
+	again, err := DecodeReport(encoded(t, got), testNow)
+	if err != nil || !reflect.DeepEqual(got, again) {
+		t.Fatalf("round trip: %+v, %v", again, err)
+	}
+	for name, raw := range map[string][]byte{
+		"null": []byte(`null`), "offset minute": []byte(`"2026-12-17T12:00:00+00:60"`),
+		"offset hour": []byte(`"2026-12-17T12:00:00+24:00"`), "utf8": {'"', 0xff, '"'},
+		"zero": encoded(t, time.Time{}), "before slot": encoded(t, old.Slot.Add(-time.Second)),
+		"at slot": encoded(t, old.Slot), "before finish": encoded(t, old.Finished.Add(-time.Second)), "at finish": encoded(t, old.Finished),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := DecodeReport(withMember(raw), testNow); err == nil {
+				t.Fatalf("accepted scheduled_next %q", raw)
+			}
+		})
+	}
+}

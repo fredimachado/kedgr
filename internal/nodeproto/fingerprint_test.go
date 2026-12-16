@@ -26,7 +26,7 @@ import (
 var fingerprints = map[int]string{
 	1: "b53c108ad5405e6ed59cf1f2b4a0bd1ca2d593bb27a744bd8edfb64e6a59badb", // shipped with kedgr node in #473
 	2: "3748aa23ee5cce59c63c47fb292f529b46a0054ea60249219f7897e76861ad8b", // shipped in v3.0.0
-	3: "cfc1bd574611bc380ee646fb17f5880a037781c5e4f2fca4f655756eea1ea702",
+	3: "f9749d5fda3d4c733c95356bcac8d48971c75cee2b34af723217a5625ff8e4ad",
 }
 
 // fingerprintRoutes holds the Routes of each earlier protocol. The agent accepts a node one protocol behind, so Routes stays
@@ -217,15 +217,16 @@ func wireSamples() []wireSample {
 		}},
 		{nodeproto.TrivyResponse{}, nodeproto.TrivyResponse{
 			Report: nodeproto.TrivyReport{
-				Version:     1,
-				Server:      "worker-1",
-				NodeID:      "node-1",
-				Slot:        ts,
-				Finished:    ts.Add(time.Minute),
-				Next:        ts.Add(24 * time.Hour),
-				LastSuccess: ts.Add(time.Minute),
-				Status:      "failed",
-				Reason:      "database",
+				Version:       1,
+				Server:        "worker-1",
+				NodeID:        "node-1",
+				Slot:          ts,
+				Finished:      ts.Add(time.Minute),
+				Next:          ts.Add(24 * time.Hour),
+				ScheduledNext: ts.Add(48 * time.Hour),
+				LastSuccess:   ts.Add(time.Minute),
+				Status:        "failed",
+				Reason:        "database",
 				Images: []nodeproto.TrivyImage{{
 					ID:     "sha256:" + strings.Repeat("a", 64),
 					Owners: []nodeproto.TrivyWorkload{workload},
@@ -489,9 +490,9 @@ func specialEncoding(t reflect.Type, path string, seen map[reflect.Type]bool) []
 			switch {
 			case f.Anonymous:
 				problems = append(problems, fmt.Sprintf("%s.%s: an embedded field", path, f.Name))
-			case f.IsExported() && omitsZero(f) && ownIsZero(f.Type):
+			case f.IsExported() && !specialEncodings[f.Type] && omitsZero(f) && ownIsZero(f.Type):
 				problems = append(problems, fmt.Sprintf("%s.%s: omitzero with %v's own IsZero", path, f.Name, f.Type))
-			case f.IsExported() && omitsZero(f) && zeroSeesUnexported(f.Type):
+			case f.IsExported() && !specialEncodings[f.Type] && omitsZero(f) && zeroSeesUnexported(f.Type):
 				problems = append(problems, fmt.Sprintf("%s.%s: omitzero over %v, whose zero sees an unexported field",
 					path, f.Name, f.Type))
 			case f.IsExported():

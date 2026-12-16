@@ -317,7 +317,7 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 		lastSuccess = prevC.Report.LastSuccess
 	}
 	if hasPrevC && nextSlot.IsZero() {
-		nextSlot = prevC.Report.Next
+		nextSlot = prevC.Report.EffectiveNext()
 	}
 	if observedSlot.IsZero() && hasPrevC && (!hasPrevV || prevV.Status == Succeeded || prevV.ObservedStatus == Succeeded) {
 		observedSlot = prevC.Report.Slot
@@ -392,7 +392,7 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 			}
 			applyValidReport(&st, *obs.Report, hasPrevC, prevC, observedSlot, wasFailed, reqAfter, lastSuccess, now)
 			st.coverage.Slot = obs.Report.Slot.UTC()
-			st.coverage.Next = obs.Report.Next.UTC()
+			st.coverage.Next = obs.Report.EffectiveNext().UTC()
 			st.coverage.LastSuccess = st.coverage.LastSuccess.UTC()
 			st.coverage.ObservedStatus = obs.Report.Status
 			st.coverage.ReportHash = hash
@@ -417,6 +417,7 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 
 func reportHash(r Report) (string, error) {
 	r.Server = ""
+	r.ScheduledNext = time.Time{}
 	r.Slot, r.Finished, r.Next, r.LastSuccess = r.Slot.UTC(), r.Finished.UTC(), r.Next.UTC(), r.LastSuccess.UTC()
 	data, err := json.Marshal(r)
 	if err != nil {
@@ -461,14 +462,14 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 	}
 	switch r.Status {
 	case Pending:
-		if now.After(r.Next.Add(RunBudget)) {
+		if now.After(r.EffectiveNext().Add(RunBudget)) {
 			st.coverage = Coverage{
 				Server:       st.server,
 				NodeID:       st.nodeID,
 				Status:       Failed,
 				Reason:       "overdue",
 				LastSuccess:  lastSuccess,
-				Next:         r.Next,
+				Next:         r.EffectiveNext(),
 				RequireAfter: reqAfter,
 			}
 		} else {
@@ -477,7 +478,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 				NodeID:       st.nodeID,
 				Status:       Pending,
 				LastSuccess:  lastSuccess,
-				Next:         r.Next,
+				Next:         r.EffectiveNext(),
 				RequireAfter: reqAfter,
 			}
 		}
@@ -497,7 +498,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 			Status:       Failed,
 			Reason:       r.Reason,
 			LastSuccess:  lastSuccess,
-			Next:         r.Next,
+			Next:         r.EffectiveNext(),
 			RequireAfter: reqAfter,
 		}
 		st.healthy = false
@@ -511,7 +512,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 			lastSuccess = r.LastSuccess
 		}
 		hasSuccess := hasPrevC && prevC.Report.Status == Succeeded
-		overdue := now.After(r.Slot.Add(RunBudget)) || (hasSuccess && now.After(prevC.Report.Next.Add(RunBudget)))
+		overdue := now.After(r.Slot.Add(RunBudget)) || (hasSuccess && now.After(prevC.Report.EffectiveNext().Add(RunBudget)))
 		if overdue {
 			st.coverage = Coverage{
 				Server:       st.server,
@@ -519,7 +520,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 				Status:       Failed,
 				Reason:       "overdue",
 				LastSuccess:  lastSuccess,
-				Next:         r.Next,
+				Next:         r.EffectiveNext(),
 				RequireAfter: reqAfter,
 			}
 			st.healthy = false
@@ -530,7 +531,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 			NodeID:       st.nodeID,
 			Status:       Running,
 			LastSuccess:  lastSuccess,
-			Next:         r.Next,
+			Next:         r.EffectiveNext(),
 			RequireAfter: reqAfter,
 		}
 		st.healthy = hasSuccess && (reqAfter.IsZero() || prevC.Report.Slot.After(reqAfter))
@@ -546,7 +547,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 				Status:       Failed,
 				Reason:       "fresh scan required",
 				LastSuccess:  lastSuccess,
-				Next:         r.Next,
+				Next:         r.EffectiveNext(),
 				RequireAfter: reqAfter,
 			}
 			st.healthy = false
@@ -555,15 +556,16 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 		if !hasPrevC || !r.Slot.Equal(prevC.Report.Slot) {
 			st.contrib = Contribution{Server: st.server, NodeID: st.nodeID, Report: cloneReport(r)}
 		}
+		st.contrib.Report.ScheduledNext = r.ScheduledNext
 		st.hasContrib = true
-		if now.After(r.Next.Add(RunBudget)) {
+		if now.After(r.EffectiveNext().Add(RunBudget)) {
 			st.coverage = Coverage{
 				Server:       st.server,
 				NodeID:       st.nodeID,
 				Status:       Failed,
 				Reason:       "overdue",
 				LastSuccess:  r.LastSuccess,
-				Next:         r.Next,
+				Next:         r.EffectiveNext(),
 				RequireAfter: reqAfter,
 			}
 			st.healthy = false
@@ -574,7 +576,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 			NodeID:       st.nodeID,
 			Status:       Succeeded,
 			LastSuccess:  r.LastSuccess,
-			Next:         r.Next,
+			Next:         r.EffectiveNext(),
 			RequireAfter: time.Time{},
 		}
 		st.healthy = true
@@ -1042,8 +1044,8 @@ func restoreObservedSlots(cp *Checkpoint, now time.Time) {
 		// The successful report names the rescan occurrence; Next alone cannot
 		// reconstruct it across schedule changes or daylight saving.
 		if cov.Slot.IsZero() && cov.ObservedStatus == Running && hasContribution &&
-			c.Report.Next.After(c.Report.Slot) && !c.Report.Next.After(now) && cov.Next.After(c.Report.Next) {
-			cov.Slot = c.Report.Next
+			c.Report.EffectiveNext().After(c.Report.Slot) && !c.Report.EffectiveNext().After(now) && cov.Next.After(c.Report.EffectiveNext()) {
+			cov.Slot = c.Report.EffectiveNext()
 		}
 		if cov.Slot.IsZero() && cov.Status == Succeeded && hasContribution {
 			cov.Slot = c.Report.Slot

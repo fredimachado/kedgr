@@ -2,6 +2,11 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"kedgr/internal/node"
+	"kedgr/internal/nodeproto"
+	"net"
+	"net/http"
 	"net/netip"
 	"strings"
 	"testing"
@@ -270,6 +275,127 @@ func TestTrivyFirstAnswerEndsJoinGrace(t *testing.T) {
 		}
 		if count != 1 {
 			t.Errorf("established disconnect deliveries = %d, want 1", count)
+		}
+	})
+}
+
+func TestCollectorRestartDoesNotAlertBeforeScheduleRefresh(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		name := "revised schedule"
+		if fail {
+			name = "failed refresh"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				open, h, remote, _, w := trivyJoinHost(t)
+				remote.cancel()
+				waitEvent(t, remote.done, "unused remote worker stopped")
+				old := persistedTrivyCheckpoint(t, h)
+				localReport := old.Contributions[0].Report
+				remoteReport := localReport
+				remoteReport.Server, remoteReport.NodeID = remote.server, remote.nodeID
+				remoteReport.Images = []trivy.Image{{ID: trivyImgB, Owners: []trivy.Workload{w}, Findings: []trivy.Finding{}}}
+				localInv := trivy.InventorySnapshot{Server: localReport.Server, NodeID: localReport.NodeID, ObservedAt: trivy.Now(), Pairs: []trivy.RunningPair{{Workload: w, ImageID: trivyImgA}}}
+				remoteInv := trivy.InventorySnapshot{Server: remote.server, NodeID: remote.nodeID, ObservedAt: trivy.Now(), Pairs: []trivy.RunningPair{{Workload: w, ImageID: trivyImgB}}}
+				cp, err := trivy.Merge(old, trivy.Evidence{Servers: []trivy.Observation{{Server: localReport.Server, NodeID: localReport.NodeID, Report: &localReport, Inventory: &localInv}, {Server: remote.server, NodeID: remote.nodeID, Report: &remoteReport, Inventory: &remoteInv}}, Owners: []trivy.Owner{{Workload: w, ServiceID: "service1", ServiceName: "adopted-service"}}, OwnershipComplete: true}, trivy.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := h.cluster.store.PutTrivyCheckpoint(t.Context(), mustJSON(t, cp)); err != nil {
+					t.Fatal(err)
+				}
+				h.Close()
+				if err := trivy.WaitUntil(t.Context(), remoteReport.Next.Add(trivy.RunBudget+time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				remoteReport.ScheduledNext = trivy.Now().Add(12 * time.Hour)
+				if fail {
+					remoteReport.Version = 0
+				} // The actual node handler refuses invalid evidence after the gate.
+				dockerLn := newPipeListener()
+				dockerServer := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_ = json.NewEncoder(w).Encode(map[string]any{"Swarm": map[string]string{"NodeID": remote.nodeID}})
+				})}
+				dockerDone := make(chan struct{})
+				go func() { defer close(dockerDone); _ = dockerServer.Serve(dockerLn) }()
+				t.Cleanup(func() { _ = dockerServer.Close(); waitEvent(t, dockerDone, "schedule Docker server shutdown") })
+				allow, err := nodeproto.NewAllowlist(nodeproto.Routes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				handler, err := node.Handler(node.File{Listen: "127.0.0.1:7711", DockerSocket: node.DefaultDockerSocket, TokenDigest: nodeproto.TokenDigest(remote.token)}, allow, dockerLn.dial, fixedHost{}, engine.Compose{}, t.TempDir(), node.TrivyExchange{Server: remote.server, NodeID: remote.nodeID, Owners: remote.owners, Report: func() trivy.Report { return remoteReport }, Docker: remote.docker})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ln := newPipeListener()
+				srv := &http.Server{Handler: handler}
+				serverDone := make(chan struct{})
+				go func() { defer close(serverDone); _ = srv.Serve(ln) }()
+				t.Cleanup(func() { _ = srv.Close(); waitEvent(t, serverDone, "schedule node server shutdown") })
+				h = open()
+				hs := h.cluster.shared.Engine.Hosts()
+				hs.RegisterForTest(engine.Remote{NodeID: remote.nodeID, Token: remote.token}, func(ctx context.Context) (net.Conn, error) { return ln.dial(ctx) })
+				deliveries := make(chan clusterDelivery, 32)
+				stop, checked := joinTrivyMonitor(t, h, deliveries)
+				release, done := holdTrivyCollectionExchange(t, h, remote)
+				assertTrivyJoinRow(t, h, checked, monitor.Unknown)
+				for _, delivery := range cutoverMessages(deliveries) {
+					if strings.Contains(delivery.text, "trivy:worker1") {
+						t.Errorf("false startup delivery: %s", delivery.text)
+					}
+				}
+				// The transient presentation must not rewrite the persisted overdue evidence.
+				saved := persistedTrivyCheckpoint(t, h)
+				if cov, ok := findCoverage(saved, remote.nodeID); !ok || !cov.Next.Equal(remoteReport.Next) {
+					t.Errorf("startup rewrote checkpoint: %+v", cov)
+				}
+				release()
+				waitEvent(t, done, "first schedule refresh completed")
+				want := monitor.OK
+				if fail {
+					want = monitor.Warning
+				}
+				assertTrivyJoinRow(t, h, checked, want)
+				// Changing collection health must remain visible even if the original deadline was overdue.
+				effective := h.trivyCol.snapshot()
+				cov, ok := findCoverage(effective, remote.nodeID)
+				if !ok || (fail && (cov.Status != trivy.Failed || cov.Reason != "disconnected")) || (!fail && !cov.Next.Equal(remoteReport.ScheduledNext)) {
+					t.Errorf("resolved refresh: %+v", cov)
+				}
+				if h.trivyCol.initialScheduleRead {
+					t.Error("first schedule refresh remained suppressed")
+				}
+				stop()
+				messages := 0
+				for _, delivery := range cutoverMessages(deliveries) {
+					if strings.Contains(delivery.text, "trivy:worker1") {
+						messages++
+						t.Logf("captured schedule delivery: %s", delivery.text)
+					}
+				}
+				if (!fail && messages != 0) || (fail && messages != 1) {
+					t.Errorf("schedule deliveries = %d, failed refresh %t", messages, fail)
+				}
+			})
+		})
+	}
+}
+
+func TestCollectorInitialScheduleReadPreservesFailuresAndFindings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cp := vulnerabilityFixture(trivyCritFinding)
+		cp.Coverage[0].Next = trivy.Now().Add(-2 * trivy.RunBudget)
+		col := &trivyCollector{current: cp, hasCurrent: true, initialScheduleRead: true}
+		if got := vulnerabilityResult(col.snapshot().Assessments[0]); got.State != monitor.Critical {
+			t.Fatalf("startup hid findings: %+v", got)
+		}
+		col.current.Coverage[0].Status, col.current.Coverage[0].Reason = trivy.Failed, "database"
+		got := col.snapshot()
+		if got.Coverage[0].Status != trivy.Failed || !got.Coverage[0].Next.Equal(cp.Coverage[0].Next) {
+			t.Fatalf("startup hid established failure: %+v", got.Coverage[0])
+		}
+		if got := vulnerabilityResult(got.Assessments[0]); got.State != monitor.Critical {
+			t.Fatalf("failure hid findings: %+v", got)
 		}
 	})
 }

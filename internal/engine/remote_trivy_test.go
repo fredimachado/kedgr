@@ -1071,3 +1071,28 @@ func TestTrivyExchangeLocalIdentityFailureIsNotNoAnswer(t *testing.T) {
 		}
 	})
 }
+
+func TestTrivyResponseValidatesScheduleOverride(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	wire := sampleEngineTrivyResponse("api2", "n2", now)
+	base := trivyJSON(t, wire.Report)
+	inventory := trivyJSON(t, wire.Inventory)
+	for name, raw := range map[string][]byte{
+		"valid": trivyJSON(t, now.Add(48*time.Hour)), "null": []byte(`null`), "zero": trivyJSON(t, time.Time{}),
+		"offset": []byte(`"2026-12-17T12:00:00+00:60"`), "utf8": {'"', 0xff, '"'},
+		"slot": trivyJSON(t, wire.Report.Slot), "finish": trivyJSON(t, wire.Report.Finished),
+	} {
+		t.Run(name, func(t *testing.T) {
+			report := append(append(bytes.Clone(base[:len(base)-1]), []byte(`,"scheduled_next":`)...), append(raw, '}')...)
+			data := append(append([]byte(`{"report":`), report...), []byte(`,"inventory":`+string(inventory)+`}`)...)
+			got, _, err := decodeTrivyResponse(data, "api2", "n2", now)
+			if name == "valid" {
+				if err != nil || !got.ScheduledNext.Equal(now.Add(48*time.Hour)) {
+					t.Fatalf("valid schedule: %+v, %v", got, err)
+				}
+			} else if err == nil {
+				t.Fatalf("accepted scheduled_next %q", raw)
+			}
+		})
+	}
+}

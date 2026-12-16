@@ -85,16 +85,25 @@ const (
 )
 
 type Report struct {
-	Version     int       `json:"version"`
-	Server      string    `json:"server"`
-	NodeID      string    `json:"node_id"`
-	Slot        time.Time `json:"slot"`
-	Finished    time.Time `json:"finished"`
-	Next        time.Time `json:"next"`
-	LastSuccess time.Time `json:"last_success"`
-	Status      Status    `json:"status"`
-	Reason      string    `json:"reason,omitempty"`
-	Images      []Image   `json:"images"`
+	Version       int       `json:"version"`
+	Server        string    `json:"server"`
+	NodeID        string    `json:"node_id"`
+	Slot          time.Time `json:"slot"`
+	Finished      time.Time `json:"finished"`
+	Next          time.Time `json:"next"`
+	ScheduledNext time.Time `json:"scheduled_next,omitzero"`
+	LastSuccess   time.Time `json:"last_success"`
+	Status        Status    `json:"status"`
+	Reason        string    `json:"reason,omitempty"`
+	Images        []Image   `json:"images"`
+}
+
+// EffectiveNext returns the authoritative occurrence without changing scan evidence.
+func (r Report) EffectiveNext() time.Time {
+	if !r.ScheduledNext.IsZero() {
+		return r.ScheduledNext
+	}
+	return r.Next
 }
 
 // Limits bound complete assessments; exceeding one invalidates coverage.
@@ -297,6 +306,12 @@ func (r *Report) UnmarshalJSON(data []byte) error {
 			return errReport
 		}
 	}
+	if raw, present := members["scheduled_next"]; present {
+		var scheduled time.Time
+		if !validTimestamp(raw) || json.Unmarshal(raw, &scheduled) != nil || scheduled.IsZero() {
+			return errReport
+		}
+	}
 	if strictjson.UnmarshalWithLimits(data, &next, ReportArrayLimits()...) != nil {
 		return errReport
 	}
@@ -338,6 +353,10 @@ func validReportTimes(r Report, now time.Time) bool {
 		return false
 	}
 	if !r.Slot.IsZero() && !r.Next.After(r.Slot) {
+		return false
+	}
+	if !r.ScheduledNext.IsZero() && (!r.ScheduledNext.After(r.Slot) ||
+		((r.Status == Succeeded || r.Status == Failed) && !r.ScheduledNext.After(r.Finished))) {
 		return false
 	}
 	switch r.Status {

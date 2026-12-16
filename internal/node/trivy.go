@@ -153,15 +153,16 @@ func decodeTrivyOwnership(data []byte) (trivy.Ownership, error) {
 
 func trivyResponse(r trivy.Report, current trivy.InventorySnapshot) nodeproto.TrivyResponse {
 	wireReport := nodeproto.TrivyReport{
-		Version:     r.Version,
-		Server:      r.Server,
-		NodeID:      r.NodeID,
-		Slot:        r.Slot,
-		Finished:    r.Finished,
-		Next:        r.Next,
-		LastSuccess: r.LastSuccess,
-		Status:      string(r.Status),
-		Reason:      r.Reason,
+		Version:       r.Version,
+		Server:        r.Server,
+		NodeID:        r.NodeID,
+		Slot:          r.Slot,
+		Finished:      r.Finished,
+		Next:          r.Next,
+		ScheduledNext: r.ScheduledNext,
+		LastSuccess:   r.LastSuccess,
+		Status:        string(r.Status),
+		Reason:        r.Reason,
 	}
 	if r.Images != nil {
 		wireReport.Images = make([]nodeproto.TrivyImage, len(r.Images))

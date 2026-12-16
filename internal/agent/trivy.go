@@ -33,17 +33,18 @@ type trivyCollector struct {
 	host *Host
 	cfg  trivy.Config
 
-	localInitMu      sync.Mutex
-	mu               sync.RWMutex
-	local            *trivyscan.Worker
-	localUnavailable bool
-	workerCtx        context.Context
-	workerDone       chan struct{}
-	current          trivy.Checkpoint
-	hasCurrent       bool
-	storageFail      bool
-	requireAfter     time.Time
-	wake             chan struct{}
+	localInitMu         sync.Mutex
+	mu                  sync.RWMutex
+	local               *trivyscan.Worker
+	localUnavailable    bool
+	workerCtx           context.Context
+	workerDone          chan struct{}
+	current             trivy.Checkpoint
+	hasCurrent          bool
+	storageFail         bool
+	initialScheduleRead bool
+	requireAfter        time.Time
+	wake                chan struct{}
 
 	collectEvery time.Duration
 	remoteBudget time.Duration
@@ -152,6 +153,7 @@ func (h *Host) initTrivy(ctx context.Context) {
 				} else {
 					col.current = cloneCheckpoint(cp)
 					col.hasCurrent = true
+					col.initialScheduleRead = true
 				}
 			} else {
 				col.storageFail = true
@@ -404,6 +406,21 @@ func (c *trivyCollector) effectiveSnapshotLocked() trivy.Checkpoint {
 			Coverage:      []trivy.Coverage{},
 		}
 	}
+	if c.initialScheduleRead {
+		withheld := false
+		for i := range cp.Coverage {
+			cov := &cp.Coverage[i]
+			if cov.Status != trivy.Failed && cov.RequireAfter.IsZero() && !cov.Next.IsZero() && trivy.Now().After(cov.Next.Add(trivy.RunBudget)) {
+				cov.Status, cov.Next = trivy.Pending, time.Time{}
+				withheld = true
+			}
+		}
+		if withheld {
+			for i := range cp.Assessments {
+				cp.Assessments[i].Complete = false
+			}
+		}
+	}
 	localNodeID, localServer := c.localIdentityLocked()
 	if localServer == "" {
 		localServer = c.agentServerName()
@@ -464,6 +481,18 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	if ctx.Err() != nil || c.host == nil || c.host.cluster == nil || c.host.cluster.shared.Engine == nil {
 		return
 	}
+	defer func() {
+		c.mu.Lock()
+		if !c.initialScheduleRead {
+			c.mu.Unlock()
+			return
+		}
+		old := c.effectiveSnapshotLocked()
+		c.initialScheduleRead = false
+		next := c.effectiveSnapshotLocked()
+		c.mu.Unlock()
+		c.kickChanged(old, next)
+	}()
 	totalBudget := c.totalBudget
 	if totalBudget <= 0 {
 		totalBudget = trivyCollectionBudget

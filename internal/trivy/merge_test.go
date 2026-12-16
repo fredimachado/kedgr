@@ -2900,3 +2900,58 @@ func TestMergeAwaitingFirstReportDistinguishesEvidenceFromSeeds(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeScheduleChangeDoesNotRewriteScanIdentity(t *testing.T) {
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("alpha", "node-a", testNow.Add(-time.Hour), testNow, testNow.Add(time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-1001")}}})
+	cp := mergeReportCheckpoint(t, Checkpoint{}, r, testNow)
+	original, assessment, hash := cp.Contributions[0].Report, cp.Assessments[0], cp.Coverage[0].ReportHash
+	r.ScheduledNext = testNow.Add(48 * time.Hour)
+	for i := 0; i < 2; i++ {
+		cp = mergeReportCheckpoint(t, cp, r, testNow.Add(2*time.Hour))
+		cov := cp.Coverage[0]
+		if cov.Status != Succeeded || !cov.Next.Equal(r.ScheduledNext) || cov.ReportHash != hash {
+			t.Fatalf("schedule refresh %d: %+v", i, cov)
+		}
+		saved := cp.Contributions[0].Report
+		if !saved.ScheduledNext.Equal(r.ScheduledNext) {
+			t.Fatalf("contribution lost revised schedule: %+v", saved)
+		}
+		saved.ScheduledNext = time.Time{}
+		if !reflect.DeepEqual(saved, original) || !reflect.DeepEqual(cp.Assessments[0], assessment) {
+			t.Fatalf("schedule rewrote scan evidence: %+v; %+v", saved, cp.Assessments[0])
+		}
+		var err error
+		cp, err = DecodeCheckpoint(encoded(t, cp), testNow.Add(2*time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Older checkpoints can retain only the successful contribution's schedule.
+	legacy := cp
+	legacy.Coverage = []Coverage{}
+	offline, err := Merge(legacy, Evidence{Servers: []Observation{{Server: r.Server, NodeID: r.NodeID, Reason: "disconnected"}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}}, testNow.Add(2*time.Hour))
+	if err != nil || !offline.Coverage[0].Next.Equal(r.ScheduledNext) {
+		t.Fatalf("contribution schedule fallback: %+v, %v", offline.Coverage, err)
+	}
+	legacy = cp
+	legacy.Coverage = append([]Coverage(nil), cp.Coverage...)
+	legacy.Coverage[0].Slot, legacy.Coverage[0].Status, legacy.Coverage[0].ObservedStatus, legacy.Coverage[0].ReportHash = time.Time{}, Running, Running, ""
+	legacy.Coverage[0].Next = r.ScheduledNext.Add(24 * time.Hour)
+	restored, err := DecodeCheckpoint(encoded(t, legacy), r.ScheduledNext.Add(time.Minute))
+	if err != nil || !restored.Coverage[0].Slot.Equal(r.ScheduledNext) {
+		t.Fatalf("revised schedule upgrade: %+v, %v", restored.Coverage, err)
+	}
+	for _, change := range []string{"next", "findings"} {
+		changed := cloneReport(*r)
+		if change == "next" {
+			changed.Next = changed.Next.Add(time.Hour)
+		} else {
+			changed.Images[0].Findings[0].Fixed = "9.9"
+		}
+		rejected := mergeReportCheckpoint(t, cp, &changed, testNow.Add(2*time.Hour))
+		if rejected.Coverage[0].Reason != "conflicting report" {
+			t.Fatalf("accepted changed %s: %+v", change, rejected.Coverage[0])
+		}
+	}
+}

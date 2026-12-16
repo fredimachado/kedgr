@@ -162,6 +162,12 @@ func checkTrivyResponseMembers(data []byte) bool {
 			return false
 		}
 	}
+	if raw, present := repMembers["scheduled_next"]; present {
+		var scheduled time.Time
+		if !validTrivyTimestamp(raw) || json.Unmarshal(raw, &scheduled) != nil || scheduled.IsZero() {
+			return false
+		}
+	}
 	var invMembers map[string]json.RawMessage
 	if json.Unmarshal(invRaw, &invMembers) != nil {
 		return false
@@ -184,15 +190,16 @@ func validTrivyTimestamp(raw json.RawMessage) bool {
 
 func trivyReportFromWire(w nodeproto.TrivyReport) trivy.Report {
 	out := trivy.Report{
-		Version:     w.Version,
-		Server:      w.Server,
-		NodeID:      w.NodeID,
-		Slot:        w.Slot,
-		Finished:    w.Finished,
-		Next:        w.Next,
-		LastSuccess: w.LastSuccess,
-		Status:      trivy.Status(w.Status),
-		Reason:      w.Reason,
+		Version:       w.Version,
+		Server:        w.Server,
+		NodeID:        w.NodeID,
+		Slot:          w.Slot,
+		Finished:      w.Finished,
+		Next:          w.Next,
+		ScheduledNext: w.ScheduledNext,
+		LastSuccess:   w.LastSuccess,
+		Status:        trivy.Status(w.Status),
+		Reason:        w.Reason,
 	}
 	if w.Images != nil {
 		out.Images = make([]trivy.Image, len(w.Images))

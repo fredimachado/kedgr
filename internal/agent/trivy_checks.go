@@ -116,7 +116,7 @@ func trivyCoverageComplete(cp trivy.Checkpoint) bool {
 		if cov.Status == trivy.Running {
 			for _, contribution := range cp.Contributions {
 				if contribution.Server == cov.Server && contribution.NodeID == cov.NodeID && contribution.Report.Status == trivy.Succeeded &&
-					(cov.RequireAfter.IsZero() || contribution.Report.Slot.After(cov.RequireAfter)) && !now.After(contribution.Report.Next.Add(trivy.RunBudget)) {
+					(cov.RequireAfter.IsZero() || contribution.Report.Slot.After(cov.RequireAfter)) && !now.After(contribution.Report.EffectiveNext().Add(trivy.RunBudget)) {
 					covered = true
 					break
 				}

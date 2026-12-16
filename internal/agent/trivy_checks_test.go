@@ -560,3 +560,68 @@ func TestVulnerabilityDetailNamesReplacementAlongsideCurrentFinding(t *testing.T
 		vulnerabilityDeliveries(t, ch, 0, "")
 	})
 }
+
+func TestTrivyChecksUseRevisedScheduleDuringRescan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := trivy.Now().UTC()
+		w := vulnerabilityFixture(trivy.Finding{}).Assessments[0].Workload
+		r := trivy.Report{Version: 1, Server: "agent", NodeID: strings.Repeat("a", 25), Slot: now.Add(-24 * time.Hour), Finished: now.Add(-23 * time.Hour), LastSuccess: now.Add(-23 * time.Hour), Next: now.Add(-2 * time.Hour), ScheduledNext: now.Add(time.Hour), Status: trivy.Succeeded,
+			Images: []trivy.Image{{ID: trivyImgA, Owners: []trivy.Workload{w}, Findings: []trivy.Finding{}}}}
+		inv := trivy.InventorySnapshot{Server: r.Server, NodeID: r.NodeID, ObservedAt: now, Pairs: []trivy.RunningPair{{Workload: w, ImageID: trivyImgA}}}
+		evidence := trivy.Evidence{Servers: []trivy.Observation{{Server: r.Server, NodeID: r.NodeID, Report: &r, Inventory: &inv}}, Owners: []trivy.Owner{{Workload: w, ServiceID: "svc-web", ServiceName: "demo-lab-api-web"}}, OwnershipComplete: true}
+		cp, err := trivy.Merge(trivy.Checkpoint{}, evidence, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
+		deliveries := make(chan clusterDelivery, 16)
+		mon, publish := vulnerabilityMonitor(t, s, &cp, deliveries)
+		stop := startVulnerabilityMonitor(t, mon)
+		defer stop()
+		if row := vulnerabilityRow(t, s); row.State != monitor.OK {
+			t.Errorf("before revised slot: %+v", row)
+		}
+		if health := trivyHealth(cp.Coverage[0], now); health.State != monitor.OK || !strings.Contains(health.Detail, r.ScheduledNext.Format(time.RFC3339)) {
+			t.Errorf("revised scanner health: %+v", health)
+		}
+		if err := trivy.WaitUntil(t.Context(), r.ScheduledNext); err != nil {
+			t.Fatal(err)
+		}
+		now = trivy.Now()
+		r.Status, r.Slot, r.Finished, r.Next, r.ScheduledNext = trivy.Running, now, time.Time{}, now.Add(24*time.Hour), time.Time{}
+		inv.ObservedAt = now
+		cp, err = trivy.Merge(cp, evidence, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vulnerabilityStep(publish, cp)
+		if row := vulnerabilityRow(t, s); row.State != monitor.OK {
+			t.Errorf("revised running scan lost fresh success: %+v", row)
+		}
+		if health := trivyHealth(cp.Coverage[0], trivy.Now()); health.State != monitor.Unknown || !strings.Contains(health.Detail, "scan running") {
+			t.Errorf("running scanner: %+v", health)
+		}
+		// A missed revised occurrence still becomes overdue, including the equality boundary.
+		if err := trivy.WaitUntil(t.Context(), r.Slot.Add(trivy.RunBudget)); err != nil {
+			t.Fatal(err)
+		}
+		if !trivyCoverageComplete(cp) {
+			t.Error("coverage expired at the inclusive budget boundary")
+		}
+		if err := trivy.WaitUntil(t.Context(), r.Slot.Add(trivy.RunBudget+time.Nanosecond)); err != nil {
+			t.Fatal(err)
+		}
+		inv.ObservedAt = trivy.Now()
+		cp, err = trivy.Merge(cp, evidence, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		vulnerabilityStep(publish, cp)
+		if row := vulnerabilityRow(t, s); row.State != monitor.Unknown {
+			t.Errorf("genuinely missed revised slot: %+v", row)
+		}
+		if health := trivyHealth(cp.Coverage[0], trivy.Now()); health.State != monitor.Warning || !strings.Contains(health.Detail, "overdue") {
+			t.Errorf("missed scanner: %+v", health)
+		}
+	})
+}

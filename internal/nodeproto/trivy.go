@@ -41,16 +41,17 @@ type TrivyImage struct {
 }
 
 type TrivyReport struct {
-	Version     int          `json:"version"`
-	Server      string       `json:"server"`
-	NodeID      string       `json:"node_id"`
-	Slot        time.Time    `json:"slot"`
-	Finished    time.Time    `json:"finished"`
-	Next        time.Time    `json:"next"`
-	LastSuccess time.Time    `json:"last_success"`
-	Status      string       `json:"status"`
-	Reason      string       `json:"reason,omitempty"`
-	Images      []TrivyImage `json:"images"`
+	Version       int          `json:"version"`
+	Server        string       `json:"server"`
+	NodeID        string       `json:"node_id"`
+	Slot          time.Time    `json:"slot"`
+	Finished      time.Time    `json:"finished"`
+	Next          time.Time    `json:"next"`
+	ScheduledNext time.Time    `json:"scheduled_next,omitzero"`
+	LastSuccess   time.Time    `json:"last_success"`
+	Status        string       `json:"status"`
+	Reason        string       `json:"reason,omitempty"`
+	Images        []TrivyImage `json:"images"`
 }
 
 type TrivyPair struct {

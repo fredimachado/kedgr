@@ -381,3 +381,44 @@ func TestTrivyExchangeDoesNotTreatIdentityRefusalAsNoAnswer(t *testing.T) {
 		t.Errorf("identity refusal = %T: %v, HTTP %d", err, err, status.Load())
 	}
 }
+
+func TestTrivyExchangePreservesScheduleOverride(t *testing.T) {
+	now := trivy.Now().UTC().Truncate(time.Second)
+	report := trivy.Report{Version: 1, Server: "worker-1", NodeID: "nodeworker1", Slot: now.Add(-time.Hour), Finished: now,
+		LastSuccess: now, Next: now.Add(time.Hour), ScheduledNext: now.Add(25 * time.Hour), Status: trivy.Succeeded, Images: []trivy.Image{}}
+	dockerInfo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"Swarm":{"NodeID":"nodeworker1"}}`) // Test fake Docker response.
+	}))
+	t.Cleanup(dockerInfo.Close)
+	allow, err := nodeproto.NewAllowlist(nodeproto.Routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := []byte("schedule-test-token")
+	var owners node.TrivyOwnership
+	handler, err := node.Handler(node.File{Listen: "127.0.0.1:7711", DockerSocket: node.DefaultDockerSocket, TokenDigest: nodeproto.TokenDigest(token)},
+		allow, func(ctx context.Context) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", dockerInfo.Listener.Addr().String())
+		},
+		allowHostSample{}, engine.Compose{}, t.TempDir(), node.TrivyExchange{Server: report.Server, NodeID: report.NodeID, Owners: &owners, Report: func() trivy.Report { return report }, Docker: &loopbackTrivyDocker{containers: []engine.InventoryContainer{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	hs, err := engine.HostsOf("agent", map[string]engine.Host{"agent": localNodeHost{nodeID: "nodeagent1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.RegisterForTest(engine.Remote{NodeID: report.NodeID, Token: token}, func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+	})
+	got, inv, err := hs.TrivyReport(t.Context(), report.NodeID, trivy.Ownership{Server: report.Server, NodeID: report.NodeID, Owners: []trivy.Owner{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("authenticated exchange: original %s, revised %s, inventory %s", got.Next, got.ScheduledNext, inv.NodeID)
+	if !got.Next.Equal(report.Next) || !got.ScheduledNext.Equal(report.ScheduledNext) || !got.LastSuccess.Equal(report.LastSuccess) {
+		t.Fatalf("exchange lost schedule metadata: %+v", got)
+	}
+}
