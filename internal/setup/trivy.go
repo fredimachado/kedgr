@@ -20,6 +20,7 @@ const (
 	trivyAgentDataDir    = dataDir + "/trivy"
 	trivyNodeDataDir     = "/var/lib/kedgr-node/trivy"
 	trivyMaxArchiveBytes = 128 * 1024 * 1024
+	trivyDownloadSeconds = 300
 )
 
 // TrivyChoice captures the operator's scanner flags for one setup run.
@@ -129,7 +130,10 @@ func trivyInstallScript(asset trivy.Asset, fetch string) string {
 	maxBytes := strconv.Itoa(trivyMaxArchiveBytes)
 	var download string
 	if fetch == "wget" {
-		download = "wget --no-hsts --https-only --connect-timeout=30 --read-timeout=30 --timeout=300 --tries=1 -qO \"$archive\" " + shellQuote(asset.URL)
+		download = "command -v timeout >/dev/null 2>&1 && command -v prlimit >/dev/null 2>&1 || { echo 'wget requires timeout and prlimit' >&2; exit 1; }\n" +
+			"timeout --signal=KILL " + strconv.Itoa(trivyDownloadSeconds) + " prlimit --fsize=" + maxBytes + ":" + maxBytes + " -- " +
+			"wget --no-hsts --https-only --connect-timeout=30 --read-timeout=30 --tries=1 -qO \"$archive\" " + shellQuote(asset.URL) +
+			" || { echo 'trivy download failed' >&2; exit 1; }"
 	} else {
 		download = "curl --proto =https --proto-redir =https --connect-timeout 30 --max-time 300 --max-filesize " + maxBytes + " -fsSL " + shellQuote(asset.URL) + " -o \"$archive\""
 	}

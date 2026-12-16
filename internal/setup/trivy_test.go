@@ -428,13 +428,19 @@ func TestSetupTrivyVerifiesBothArchitectures(t *testing.T) {
 		writeTool("wget", `out=; while [ $# -gt 0 ]; do if [ "$1" = "-qO" ]; then out="$2"; shift 2; else shift; fi; done; cp `+shellQuote(servedFile)+` "$out"`)
 		writeTool("chown", `exit 0`)
 		writeTool("install", `mkdir -p "$7"`)
+		extracted := filepath.Join(root, "extracted")
+		writeTool("tar", `echo extracted > `+shellQuote(extracted)+`; exec /usr/bin/tar "$@"`)
 
+		var prelude string
 		runReal := func(asset trivy.Asset, fetch string, archive []byte) (string, error) {
 			t.Helper()
+			if err := os.Remove(extracted); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(servedFile, archive, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			script := strings.ReplaceAll(trivyInstallScript(asset, fetch), trivyLibDir, libDir)
+			script := prelude + strings.ReplaceAll(trivyInstallScript(asset, fetch), trivyLibDir, libDir)
 			cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
 			cmd.Env = append(os.Environ(), "PATH="+tools+":"+os.Getenv("PATH"))
 			out, err := cmd.CombinedOutput()
@@ -462,6 +468,40 @@ func TestSetupTrivyVerifiesBothArchitectures(t *testing.T) {
 			URL:           "https://example.invalid/trivy.tar.gz",
 			ArchiveSHA256: sha256Hex(goodArchive),
 			BinarySHA256:  sha256Hex(goodBin),
+		}
+		for _, missing := range []string{"timeout", "prlimit"} {
+			prelude = "command() { [ \"$*\" != '-v " + missing + "' ]; }\n"
+			if out, err := runReal(goodAsset, "wget", goodArchive); err == nil || !strings.Contains(out, "wget requires timeout and prlimit") {
+				t.Errorf("missing %s: err=%v output=%q", missing, err, out)
+			}
+			if got, _ := os.ReadFile(dest); !bytes.Equal(got, prev) {
+				t.Errorf("missing %s replaced previous binary", missing)
+			}
+			assertNoTemp()
+			if _, err := os.Stat(extracted); !os.IsNotExist(err) {
+				t.Errorf("missing %s reached extraction: %v", missing, err)
+			}
+			if err := os.WriteFile(dest, prev, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		prelude = ""
+		writeTool("prlimit", "exit 78")
+		if out, err := runReal(goodAsset, "wget", goodArchive); err == nil || !strings.Contains(out, "trivy download failed") {
+			t.Errorf("unusable limiter: err=%v output=%q", err, out)
+		}
+		if got, _ := os.ReadFile(dest); !bytes.Equal(got, prev) {
+			t.Error("unusable limiter replaced previous binary")
+		}
+		assertNoTemp()
+		if _, err := os.Stat(extracted); !os.IsNotExist(err) {
+			t.Errorf("unusable limiter reached extraction: %v", err)
+		}
+		if err := os.Remove(filepath.Join(tools, "prlimit")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dest, prev, 0o755); err != nil {
+			t.Fatal(err)
 		}
 
 		// Corrupt archive must fail and keep previous binary.
