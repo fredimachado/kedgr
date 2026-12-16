@@ -92,6 +92,7 @@ func TestNodeStepDiagnosesMissingRegistration(t *testing.T) {
 		reads                      string
 		cancelDuringDiagnosis      bool
 		recoveryFail, canceled     bool
+		restoreFail                bool
 		want                       string
 		events                     []string
 	}{
@@ -120,6 +121,7 @@ func TestNodeStepDiagnosesMissingRegistration(t *testing.T) {
 		{name: "server absent from listing", reads: "absent", want: unlisted + "; kedgr-node was stopped", events: []string{"active", "local", "remote", "stop"}},
 		{name: "cancel during diagnosis", cancelDuringDiagnosis: true, remoteCode: 1, remoteStderr: "reach: not reachable\n", want: unreachable + "; kedgr-node was stopped", events: []string{"active", "local", "remote", "stop"}},
 		{name: "cancel during upgrade diagnosis", path: "upgrade", cancelDuringDiagnosis: true, remoteCode: 1, remoteStderr: "reach: not reachable\n", want: unreachable + "; the previous kedgr node was put back", events: []string{"active", "local", "remote", "rollback"}},
+		{name: "configuration restore fails after canceled diagnosis", path: "upgrade", restoreFail: true, cancelDuringDiagnosis: true, remoteCode: 1, remoteStderr: "reach: not reachable\n", want: unreachable + "; restoring and restarting the previous one could not be confirmed", events: []string{"active", "local", "remote", "rollback"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := writeClusterManifest(t, kedgrAddressOverlay())
@@ -137,6 +139,10 @@ func TestNodeStepDiagnosesMissingRegistration(t *testing.T) {
 				}
 				box.base.probe += "addr=100.64.0.6\n"
 				box.nodeConfig = strings.ReplaceAll(box.nodeConfig, "172.31.250.11:7711", "100.64.0.6:7711")
+				if tc.restoreFail {
+					box.nodeConfig = strings.ReplaceAll(box.nodeConfig, `,"server":"api1"`, "")
+					box.failRestore = true
+				}
 				mgr.base.config = strings.ReplaceAll(mgr.base.config, "172.31.250.10:7710", "100.64.0.5:7710")
 				if tc.recoveryFail {
 					box.failStopCode = 1
@@ -203,7 +209,7 @@ func TestNodeStepDiagnosesMissingRegistration(t *testing.T) {
 				if len(contextErrors) > 0 {
 					t.Error(contextErrors)
 				}
-				if box.stoppedNode != (tc.path == "" && !tc.recoveryFail) || box.restoredPrev != (tc.path == "upgrade" && !tc.recoveryFail) {
+				if box.stoppedNode != (tc.path == "" && !tc.recoveryFail) || box.restoredPrev != (tc.path == "upgrade" && !tc.recoveryFail && !tc.restoreFail) {
 					t.Errorf("recovery: stopped=%v restored=%v", box.stoppedNode, box.restoredPrev)
 				}
 			})

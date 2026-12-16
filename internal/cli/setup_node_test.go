@@ -20,6 +20,7 @@ import (
 	"kedgr/internal/node"
 	"kedgr/internal/nodeproto"
 	"kedgr/internal/setup"
+	"kedgr/internal/trivy"
 )
 
 const (
@@ -49,6 +50,12 @@ type nodeFakeHost struct {
 
 	// Node-side state
 	nodeConfig       string // contents of /etc/kedgr/node.json
+	nodeConfigExists bool
+	nodeReadResult   *setup.Result
+	nodeConfigWrites int
+	restartConfigs   []string
+	restartOldBinary []bool
+	failRestore      bool
 	nodeConfigStat   string // e.g. "root:kedgr 640"
 	nodeUnitSHA      string
 	nodeUnitBody     string
@@ -133,7 +140,7 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 		} else {
 			b.WriteString("node_enabled=disabled\n")
 		}
-		if h.nodeConfig != "" {
+		if h.nodeConfigExists || h.nodeConfig != "" {
 			b.WriteString("node_config=yes\n")
 			b.WriteString("node_config_stat=" + h.nodeConfigStat + "\n")
 		} else {
@@ -145,8 +152,12 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 
 	case script == "cat /etc/kedgr/node.json":
 		cfg := h.nodeConfig
+		exists, reply := h.nodeConfigExists || cfg != "", h.nodeReadResult
 		h.mu.Unlock()
-		if cfg == "" {
+		if reply != nil {
+			return *reply, nil
+		}
+		if !exists {
 			return setup.Result{Code: 1, Stderr: []byte("No such file\n")}, nil
 		}
 		return setup.Result{Stdout: []byte(cfg)}, nil
@@ -164,9 +175,18 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 		h.recoveryCtxErr = ctx.Err()
 		_, h.recoveryDeadline = ctx.Deadline()
 		failErr, failCode := h.failRollbackErr, h.failRollbackCode
+		restoreAt := strings.Index(script, "mv -f \"$tmp\" /etc/kedgr/node.json")
+		if h.failRestore && restoreAt >= 0 {
+			failCode = 1
+		}
 		if failErr == nil && failCode == 0 && ctx.Err() == nil {
+			if restoreAt >= 0 && restoreAt < strings.Index(script, "systemctl restart kedgr-node") {
+				h.nodeConfig = string(in)
+			}
 			h.restoredPrev = true
 			if strings.Contains(script, "systemctl restart kedgr-node") {
+				h.restartConfigs = append(h.restartConfigs, h.nodeConfig)
+				h.restartOldBinary = append(h.restartOldBinary, true)
 				h.restartedNode = true
 				h.nodeActive = true
 			}
@@ -185,6 +205,8 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 
 	case strings.Contains(script, "/etc/kedgr/node.json") && strings.Contains(script, "chmod 0640"):
 		h.nodeConfig = string(in)
+		h.nodeConfigExists = true
+		h.nodeConfigWrites++
 		h.nodeConfigStat = "root:kedgr 640"
 		h.mu.Unlock()
 		return setup.Result{}, nil
@@ -208,6 +230,8 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 		return setup.Result{}, nil
 
 	case strings.Contains(script, "systemctl restart kedgr-node"):
+		h.restartConfigs = append(h.restartConfigs, h.nodeConfig)
+		h.restartOldBinary = append(h.restartOldBinary, false)
 		h.restartedNode = true
 		h.nodeActive = true
 		h.mu.Unlock()
@@ -458,6 +482,9 @@ func TestNodeStepRollsBackAFailedUpgrade(t *testing.T) {
 				serverDigest: testNodeDigest,
 			}
 			box := makeExistingNodeBox(t, fake, joinNodeID, strings.Repeat("a", 64))
+			previous := fmt.Sprintf("{\n  \"listen\": \"172.31.250.11:7711\", \"token_digest\": %q,\n  \"compose_command\": [\"podman\", \"compose\"]\n}\n", testNodeDigest)
+			box.nodeConfig = previous
+			mgr.base.config = withAgentTrivy(t, mgr.base.config, 5)
 			withRecordedRunners(t, map[string]setup.Runner{"ops@pg": mgr, "ops@api1": box})
 			t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
 
@@ -489,8 +516,62 @@ func TestNodeStepRollsBackAFailedUpgrade(t *testing.T) {
 			if !restored {
 				t.Fatal("failed upgrade did not restore /usr/local/bin/kedgr.prev")
 			}
+			if len(box.restartConfigs) != 2 || box.restartConfigs[1] != previous || box.nodeConfig != previous || !slices.Equal(box.restartOldBinary, []bool{false, true}) {
+				t.Fatalf("restart snapshots = %q, old binaries = %v; want candidate then exact prior config %q", box.restartConfigs, box.restartOldBinary, previous)
+			}
+			candidate, err := node.ParseFile([]byte(box.restartConfigs[0]))
+			if err != nil || candidate.Server != "api1" || candidate.Trivy == nil || candidate.Trivy.Hour != trivy.Hour(5) {
+				t.Fatalf("candidate configuration = %+v, %v", candidate, err)
+			}
 		})
 	})
+
+	for _, dryRun := range []bool{false, true} {
+		for _, unreadable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("existing snapshot dry=%v unreadable=%v", dryRun, unreadable), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					dir, mgr, box, _ := twoServerTrivyFixture(t, nil, nil)
+					box.base.probe = replaceProbeLine(box.base.probe, "bin_sha", strings.Repeat("a", 64))
+					box.nodeConfigExists = true
+					box.nodeConfig = ""
+					want := "cannot upgrade kedgr-node without a complete, nonempty copy of the existing node.json"
+					if unreadable {
+						box.nodeConfig = "previous unreadable contents"
+						box.nodeReadResult = &setup.Result{Code: 1, Stderr: []byte("read failed\n")}
+					}
+					previous := box.nodeConfig
+					args := []string{"-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json"}
+					if dryRun {
+						args = append(args, "--dry-run")
+					}
+					code, out, errs := runSetupCtx(t.Context(), args...)
+					reports := decodeSetupReports(t, out)
+					last := reports[0].Steps[len(reports[0].Steps)-1]
+					if code != 1 || errs != "" || last.Step != "node" || last.Status != setup.StatusFailed || last.Detail != want {
+						t.Errorf("exit=%d stderr=%q node=%+v; want refusal %q", code, errs, last, want)
+					}
+					if box.nodeConfig != previous || box.hasPrevBinary || box.nodeConfigWrites != 0 || box.restartedNode || box.startedNode || mgr.registerCount != 0 {
+						t.Errorf("refusal changed node: config=%q activated=%v writes=%d restart=%v start=%v register=%d", box.nodeConfig, box.hasPrevBinary, box.nodeConfigWrites, box.restartedNode, box.startedNode, mgr.registerCount)
+					}
+				})
+			})
+		}
+	}
+
+	for _, previous := range []string{"", "complete but invalid JSON"} {
+		t.Run("repair existing configuration "+previous, func(t *testing.T) {
+			dir, mgr, box, _ := twoServerTrivyFixture(t, nil, nil)
+			box.nodeConfigExists = true
+			box.nodeConfig = previous
+			if previous != "" {
+				box.base.probe = replaceProbeLine(box.base.probe, "bin_sha", strings.Repeat("a", 64))
+			}
+			code, out, errs := runSetupCtx(t.Context(), "-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
+			if code != 0 || errs != "" || box.nodeConfigWrites != 1 || mgr.registerCount != 1 {
+				t.Fatalf("complete repair exit=%d stderr=%q writes=%d registrations=%d\n%s", code, errs, box.nodeConfigWrites, mgr.registerCount, out)
+			}
+		})
+	}
 
 	t.Run("failed first install stops unit and keeps registration", func(t *testing.T) {
 		t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)

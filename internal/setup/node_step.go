@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -46,10 +47,13 @@ c=` + nodeConfigPath + `
 if [ -f "$c" ]; then
   echo "node_config=yes"
   echo "node_config_stat=$(stat -c '%U:%G %a' "$c" 2>/dev/null)"
-else
+elif [ ! -e "$c" ]; then
   echo "node_config="
   echo "node_config_stat="
+else
+  echo "node_config=unknown"
 fi
+exit 0
 `
 
 type nodeBoxState struct {
@@ -58,6 +62,7 @@ type nodeBoxState struct {
 	enabled    bool
 	hasConfig  bool
 	configStat string
+	configRaw  []byte
 	cfg        *node.File
 }
 
@@ -66,7 +71,11 @@ func probeNodeBox(ctx context.Context, r Runner) (nodeBoxState, error) {
 	if err != nil {
 		return nodeBoxState{}, err
 	}
+	if res.Code != 0 || len(res.Stderr) != 0 || len(res.Stdout) >= maxCaptured || !bytes.HasSuffix(res.Stdout, []byte("\n")) {
+		return nodeBoxState{}, errors.New("could not read the state of kedgr-node")
+	}
 	var st nodeBoxState
+	configKnown := false
 	for _, line := range nonEmptyLines(res.Stdout) {
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
@@ -80,17 +89,23 @@ func probeNodeBox(ctx context.Context, r Runner) (nodeBoxState, error) {
 		case "node_enabled":
 			st.enabled = strings.TrimSpace(v) == "enabled"
 		case "node_config":
-			st.hasConfig = strings.TrimSpace(v) == "yes"
+			value := strings.TrimSpace(v)
+			configKnown = value == "yes" || value == ""
+			st.hasConfig = value == "yes"
 		case "node_config_stat":
 			st.configStat = strings.TrimSpace(v)
 		}
+	}
+	if !configKnown {
+		return nodeBoxState{}, errors.New("could not read the state of kedgr-node")
 	}
 	if st.hasConfig {
 		cfgRes, err := r.Run(ctx, "cat "+nodeConfigPath, nil)
 		if err != nil {
 			return nodeBoxState{}, err
 		}
-		if cfgRes.Code == 0 {
+		if cfgRes.Code == 0 && len(cfgRes.Stderr) == 0 && len(cfgRes.Stdout) < maxCaptured {
+			st.configRaw = bytes.Clone(cfgRes.Stdout)
 			if parsed, err := node.ParseFile(cfgRes.Stdout); err == nil {
 				st.cfg = &parsed
 			}
@@ -229,19 +244,27 @@ func nodeActivateScript() string {
 		"echo \"prev_bin=$prev_bin\"\n"
 }
 
-func nodeRollbackScript() string {
-	return "set -e\n" +
+func nodeRollbackScript(configBytes int) string {
+	script := "set -e\n"
+	if configBytes != 0 {
+		script += nodeConfigWriteScript(configBytes)
+	}
+	return script +
 		"mv -f " + binPath + ".prev " + binPath + "\n" +
 		"systemctl restart " + nodeUnitName + " 2>&1\n"
 }
 
-func nodeConfigWriteScript() string {
-	return "set -e\n" +
+func nodeConfigWriteScript(expectedBytes int) string {
+	script := "set -e\n" +
 		"install -d -o root -g kedgr -m 0750 /etc/kedgr\n" +
 		"umask 027\n" +
 		"tmp=$(mktemp " + nodeConfigPath + ".XXXXXX)\n" +
 		"trap 'rm -f \"$tmp\"' EXIT\n" +
-		"cat > \"$tmp\"\n" +
+		"cat > \"$tmp\"\n"
+	if expectedBytes != 0 {
+		script += fmt.Sprintf("[ \"$(wc -c < \"$tmp\")\" -eq %d ]\n", expectedBytes)
+	}
+	return script +
 		"chown root:kedgr \"$tmp\"\n" +
 		"chmod 0640 \"$tmp\"\n" +
 		"mv -f \"$tmp\" " + nodeConfigPath + "\n"
@@ -468,6 +491,9 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 	unitChanged := box.unitSHA != sha256Hex(unit)
 	needEnable := !box.enabled || unitChanged
 	binaryChanged := s.staged.Binary
+	if binaryChanged && nodeConfigChanged && box.hasConfig && len(box.configRaw) == 0 {
+		return "", "", errors.New("cannot upgrade kedgr-node without a complete, nonempty copy of the existing node.json")
+	}
 
 	if !binaryChanged && !needRegister && !nodeConfigChanged && !unitChanged && !needEnable && box.active {
 		if s.DryRun {
@@ -521,9 +547,7 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 		if err != nil {
 			return "", "", err
 		}
-		if strings.Contains(string(res.Stdout), "prev_bin=yes") {
-			hadPrevBinary = true
-		}
+		hadPrevBinary = strings.Contains(string(res.Stdout), "prev_bin=yes")
 		s.staged.Binary = false
 	}
 
@@ -542,7 +566,7 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 		if err != nil {
 			return "", "", err
 		}
-		res, err := s.R.Run(ctx, nodeConfigWriteScript(), bytes.NewReader(cfgBytes))
+		res, err := s.R.Run(ctx, nodeConfigWriteScript(len(cfgBytes)), bytes.NewReader(cfgBytes))
 		if err != nil {
 			return "", "", fmt.Errorf("writing %s: %w", nodeConfigPath, err)
 		}
@@ -593,7 +617,15 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 			if !diagnosed {
 				message = "the new kedgr node did not come up"
 			}
-			res, err := s.R.Run(recoveryCtx, nodeRollbackScript(), nil)
+			var previous []byte
+			if nodeConfigChanged && box.hasConfig {
+				previous = box.configRaw
+			}
+			var input io.Reader
+			if len(previous) != 0 {
+				input = bytes.NewReader(previous)
+			}
+			res, err := s.R.Run(recoveryCtx, nodeRollbackScript(len(previous)), input)
 			if err != nil || res.Code != 0 {
 				return "", "", errors.New(message + "; restoring and restarting the previous one could not be confirmed")
 			}
@@ -631,7 +663,7 @@ func nodeStepDryRun(s *Session, binaryChanged, needRegister, nodeConfigChanged, 
 		s.Log.Would(nodeActivateScript())
 	}
 	if nodeConfigChanged {
-		s.Log.Would(nodeConfigWriteScript())
+		s.Log.Would(nodeConfigWriteScript(0))
 	}
 	if unitChanged {
 		s.Log.Would(nodeUnitWriteScript())
