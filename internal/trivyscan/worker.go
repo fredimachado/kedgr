@@ -377,41 +377,6 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 		return cause
 	}
 
-	finishSuccess := func(images []trivy.Image) error {
-		finished := trivy.Now().UTC()
-		if finished.Before(slot) {
-			finished = slot
-		}
-		if images == nil {
-			images = []trivy.Image{}
-		}
-		succeededReport := trivy.Report{
-			Version:     1,
-			Server:      w.Server,
-			NodeID:      w.NodeID,
-			Slot:        slot,
-			Finished:    finished,
-			Next:        daily.Next(finished),
-			LastSuccess: finished,
-			Status:      trivy.Succeeded,
-			Images:      images,
-		}
-		if valErr := trivy.ValidateReport(succeededReport, finished); valErr != nil {
-			return finishFailure(ReasonInvalidReport, valErr)
-		}
-		if saveErr := w.commit(record{Version: 1, Claimed: slot, Report: succeededReport}); saveErr != nil {
-			w.publishStorageFailure(daily, slot, finished)
-			if w.OnComplete != nil {
-				w.OnComplete()
-			}
-			return saveErr
-		}
-		if w.OnComplete != nil {
-			w.OnComplete()
-		}
-		return nil
-	}
-
 	// Claim and persist the running attempt before invoking inventory or scanner.
 	now := trivy.Now().UTC()
 	runningNext := daily.Next(now)
@@ -438,6 +403,44 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 
 	slotCtx, cancelSlot := context.WithTimeout(ctx, trivy.RunBudget)
 	defer cancelSlot()
+
+	finishSuccess := func(images []trivy.Image) error {
+		finished := trivy.Now().UTC()
+		if finished.Before(slot) {
+			finished = slot
+		}
+		if images == nil {
+			images = []trivy.Image{}
+		}
+		succeededReport := trivy.Report{
+			Version:     1,
+			Server:      w.Server,
+			NodeID:      w.NodeID,
+			Slot:        slot,
+			Finished:    finished,
+			Next:        daily.Next(finished),
+			LastSuccess: finished,
+			Status:      trivy.Succeeded,
+			Images:      images,
+		}
+		if valErr := trivy.ValidateReport(succeededReport, finished); valErr != nil {
+			return finishFailure(ReasonInvalidReport, valErr)
+		}
+		if err := slotCtx.Err(); err != nil {
+			return finishFailure(classifyContextError(err), err)
+		}
+		if saveErr := w.commit(record{Version: 1, Claimed: slot, Report: succeededReport}); saveErr != nil {
+			w.publishStorageFailure(daily, slot, finished)
+			if w.OnComplete != nil {
+				w.OnComplete()
+			}
+			return saveErr
+		}
+		if w.OnComplete != nil {
+			w.OnComplete()
+		}
+		return nil
+	}
 
 	before, err := w.Inventory.Current(slotCtx)
 	if err != nil {
