@@ -261,13 +261,6 @@ if at <= now:
 print(at.isoformat().replace("+00:00", "Z"))
 PYTIME
 }
-saved_trivy_hour() {
-  local server=$1 hour=$2 file=/etc/kedgr/agent.json config
-  [ "$server" = "$server_a" ] || file=/etc/kedgr/node.json
-  config=$(inside "$server" cat "$file") || return 1
-  jq -e --argjson hour "$hour" '(.cluster.trivy // .trivy).hour == $hour' <<<"$config" >/dev/null
-}
-
 # Both machines use the same pinned archive and controlled clock via real SSH setup.
 setup_cluster off || die "initial two-server setup failed"
 
@@ -598,7 +591,7 @@ for server in "$server_a" "$server_b"; do
   [ "$zone" = UTC ] || die "schedule propagation fixture requires UTC servers"
 done
 setup_cluster hour11 --enable-trivy --trivy-hour 11 || die "cannot set hour 11 across both servers"
-for server in "$server_a" "$server_b"; do saved_trivy_hour "$server" 11 || die "hour 11 was not saved on both servers"; done
+assert_cluster_hour 11
 # Setup restarts both processes. Complete an authenticated collection before the
 # daily boundary, because node ownership starts empty after a restart.
 collect_cluster || die "cannot refresh ownership after hour 11 setup"
@@ -638,8 +631,8 @@ read -r health_web health_tg <<<"$health_before"
 [[ "$health_web" =~ ^[0-9]+$ && "$health_tg" =~ ^[0-9]+$ ]] && [ "$health_web" -gt 0 ] && [ "$health_tg" -gt 0 ] || die "existing outage did not exercise both cluster receivers"
 advance_trivy_slot "$after23" || die "cannot move past today's 23:00"
 setup_cluster hour23 --enable-trivy --trivy-hour 23 || die "cannot change both saved hours to 23"
+assert_cluster_hour 23
 for server in "$server_a" "$server_b"; do
-  saved_trivy_hour "$server" 23 || die "hour 23 was not saved on both servers"
   wait_trivy_state 'worker subscribed at hour 23' trivy_clock_waiting "$server" "$next23" || die "worker did not use saved hour 23"
 done
 advance_trivy_slot "$expired" || die "cannot cross the old 11:00 deadline and grace"

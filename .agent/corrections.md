@@ -714,3 +714,12 @@
 - Proven: On lane d, an overlay-only health regression leaves valid hour-23 reports and coverage unchanged but returns overdue only for post-old-deadline monitor runs. Both captured completion records show warning/overdue at 2090-01-07T12:03:00Z with next run 23:00. The new completed-result assertion fails with "post-deadline scanner health evaluation failed" and run.sh exit 1.
 - Existing violations: 1 old-deadline assertion site fixed, 0 baselined. Other scenario waits assert changed findings or states rather than treating unchanged persisted rows as a new evaluation.
 - Follow-up: none; the production-logic positive run is part of final verification.
+
+
+## 2026-12-17: Share scanner-hour assertions across schedule phases
+- Rule: In the cluster schedule scenario, use assert_cluster_hour for every added hour assertion because duplicating the two-host configuration reader lets setup and schedule coverage drift.
+- Level: 1. Delete saved_trivy_hour and route its two call sites through the existing helper; there is only one implementation to maintain.
+- Enforced by: assert_cluster_hour 11 and assert_cluster_hour 23 in test/e2e/scenarios/117-trivy-cluster.sh, alongside the existing disabled/hour-4/hour-2 calls.
+- Proven: The duplicate definition and all code references are removed. Windows go test ./... and WSL scenario metadata/Bash syntax checks pass; final lane d verification exercises the shared calls.
+- Existing violations: 1 duplicate helper removed and 2 call sites switched, 0 baselined.
+- Follow-up: none.
