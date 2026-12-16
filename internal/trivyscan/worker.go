@@ -100,13 +100,18 @@ func (w *Worker) Run(ctx context.Context) {
 		return
 	}
 	w.ensureLoaded(daily, trivy.Now())
+	w.runDaily(ctx, daily, trivy.WaitUntil)
+}
 
+// runDaily takes waitUntil as a parameter only so tests can wake it early or
+// late; production passes trivy.WaitUntil.
+func (w *Worker) runDaily(ctx context.Context, daily schedule.Schedule, waitUntil func(context.Context, time.Time) error) {
 	for {
 		next := daily.Next(trivy.Now())
 		if next.IsZero() {
 			return
 		}
-		if err := trivy.WaitUntil(ctx, next); err != nil {
+		if err := waitUntil(ctx, next); err != nil {
 			return
 		}
 		now := trivy.Now()
