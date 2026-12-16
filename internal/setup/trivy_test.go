@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"go/build"
 	"io"
 	"io/fs"
 	"os"
@@ -109,14 +110,17 @@ func TestProbeFactsTrivyAndZone(t *testing.T) {
 	}
 }
 
+func TestGoZoneTZifDoesNotRunGo(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if _, err := time.LoadLocationFromTZData("America/New_York", goZoneTZif(t, "America/New_York")); err != nil {
+		t.Fatalf("zone fixture supplied invalid rules without the go command: %v", err)
+	}
+}
+
 // goZoneTZif reads a zone's TZif bytes from the Go distribution's zone archive.
 func goZoneTZif(t *testing.T, name string) []byte {
 	t.Helper()
-	goroot, err := exec.Command("go", "env", "GOROOT").Output()
-	if err != nil {
-		t.Fatalf("go env GOROOT: %v", err)
-	}
-	zr, err := zip.OpenReader(filepath.Join(strings.TrimSpace(string(goroot)), "lib", "time", "zoneinfo.zip"))
+	zr, err := zip.OpenReader(filepath.Join(build.Default.GOROOT, "lib", "time", "zoneinfo.zip"))
 	if err != nil {
 		t.Fatal(err)
 	}

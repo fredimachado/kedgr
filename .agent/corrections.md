@@ -672,3 +672,12 @@
 - Proven: A BSD-compatible stat rejection reproduces the empty-rules failure; Linux runs every original assertion, and an emulated Darwin guard skips before executing the fragment.
 - Existing violations: 1 Linux-only probe execution test fixed, 0 baselined. Portable shell-fragment tests keep their existing host coverage.
 - Follow-up: macOS CI confirms the platform skip.
+
+## 2026-12-16: Read timezone fixtures without launching Go
+
+- Rule: TZif fixtures read the running toolchain's archive directly because go env can leave a telemetry sidecar writing into a test's isolated HOME after the parent command exits.
+- Level: 1. Remove both unnecessary Go command launches; no subprocess or descendant remains for these helpers to join.
+- Enforced by: TestNewYorkTZifDoesNotRunGo and TestGoZoneTZifDoesNotRunGo, with Go absent from PATH.
+- Proven: Both tests failed with the original launcher, pass with build.Default.GOROOT, and fail when the launcher is restored. A Linux strace records the parent exiting before the sidecar creates telemetry/upload under the isolated config directory.
+- Existing violations: 2 fixture launches removed, 0 baselined; these were the only go env GOROOT test-helper commands found under internal.
+- Follow-up: macOS CI confirms the cleanup failure is resolved.

@@ -7,10 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"go/build"
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -387,14 +387,17 @@ func TestSetupTrivyUsesEachServersClock(t *testing.T) {
 	}
 }
 
+func TestNewYorkTZifDoesNotRunGo(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if f := setup.ParseFacts("zone_tzif=" + newYorkTZif(t)); f.ZoneLocation == nil {
+		t.Fatal("zone fixture supplied no valid rules without the go command")
+	}
+}
+
 // newYorkTZif is the zone_tzif probe value for the Go distribution's America/New_York.
 func newYorkTZif(t *testing.T) string {
 	t.Helper()
-	goroot, err := exec.Command("go", "env", "GOROOT").Output()
-	if err != nil {
-		t.Fatalf("go env GOROOT: %v", err)
-	}
-	zr, err := zip.OpenReader(filepath.Join(strings.TrimSpace(string(goroot)), "lib", "time", "zoneinfo.zip"))
+	zr, err := zip.OpenReader(filepath.Join(build.Default.GOROOT, "lib", "time", "zoneinfo.zip"))
 	if err != nil {
 		t.Fatal(err)
 	}
