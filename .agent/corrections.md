@@ -705,3 +705,12 @@
 - Proven: On lane d, restoring paired project/environment admission passes the real identity and independently scanned control checks, then fails with "matching environment-only adopted task was omitted despite a scanned control" (run.sh exit 1). The captured report contains the control advisory and omits the adopted image.
 - Existing violations: 1 missing scenario phase added, 0 baselined. The existing list/inspect tests retain matching and conflicting label-subset coverage.
 - Follow-up: none.
+
+
+## 2026-12-17: Wait for completed Trivy health evaluations
+- Rule: In the old-deadline schedule scenario, require completed monitor runs for both servers that started after the boundary before asserting health and receiver counts, because unchanged coverage need not kick the monitor and persisted OK rows can be stale.
+- Level: 2. This is a runtime ordering contract; a fixture-only completion overlay supplies event evidence without changing production APIs or health decisions.
+- Enforced by: trivy_health_evaluated_after and the completed-result assertions in test/e2e/scenarios/117-trivy-cluster.sh. Events are emitted after applying the result and completing notification delivery, with the scanner-clock time captured before execution.
+- Proven: On lane d, an overlay-only health regression leaves valid hour-23 reports and coverage unchanged but returns overdue only for post-old-deadline monitor runs. Both captured completion records show warning/overdue at 2090-01-07T12:03:00Z with next run 23:00. The new completed-result assertion fails with "post-deadline scanner health evaluation failed" and run.sh exit 1.
+- Existing violations: 1 old-deadline assertion site fixed, 0 baselined. Other scenario waits assert changed findings or states rather than treating unchanged persisted rows as a new evaluation.
+- Follow-up: none; the production-logic positive run is part of final verification.

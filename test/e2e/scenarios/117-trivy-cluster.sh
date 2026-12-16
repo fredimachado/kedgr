@@ -15,6 +15,52 @@ export HOME="$FS_HOME"
 TRIVY_LABEL=117-trivy-cluster
 trivy_begin || die "cannot prepare scanner fixture"
 TRIVY_STARTED=$scenario_started
+# Only this fixture records completed Trivy monitor runs; production stays unchanged.
+python3 - "$SRC" "$TRIVY_PRIVATE" <<'PYMONITOR' || die "cannot instrument monitor completion events"
+import json
+from pathlib import Path
+import sys
+src, dest = map(Path, sys.argv[1:])
+source = src / "internal/monitor/monitor.go"
+text = source.read_text(encoding="utf-8")
+changes = {
+    '"errors"': '"encoding/json"\n\t"errors"\n\t"os"\n\t"strings"',
+    '"kedgr/internal/state"': '"kedgr/internal/state"\n\t"kedgr/internal/trivy"',
+    '\tres := m.execute(ctx, check)': '''\tvar evaluatedAt time.Time
+\tif strings.HasPrefix(t.name, "trivy:") {
+\t\tevaluatedAt = trivy.Now()
+\t}
+\tres := m.execute(ctx, check)''',
+    '\t\tm.notify(ctx, t, now)\n': '''\t\tm.notify(ctx, t, now)
+\t\tif !evaluatedAt.IsZero() {
+\t\t\tf, err := os.OpenFile("/var/lib/kedgr-faketrivy/monitor.jsonl", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+\t\t\tif err != nil { panic(err) }
+\t\t\terr = json.NewEncoder(f).Encode(map[string]string{
+\t\t\t\t"name": t.name, "at": evaluatedAt.UTC().Format(time.RFC3339),
+\t\t\t\t"state": res.State, "detail": res.Detail,
+\t\t\t})
+\t\t\tcloseErr := f.Close()
+\t\t\tif err != nil { panic(err) }
+\t\t\tif closeErr != nil { panic(closeErr) }
+\t\t}
+''',
+}
+for before, after in changes.items():
+    assert text.count(before) == 1, before
+    text = text.replace(before, after)
+target = dest / "monitor.go"
+target.write_text(text, encoding="utf-8")
+path = dest / "overlay.json"
+overlay = json.loads(path.read_text(encoding="utf-8"))
+overlay["Replace"][str(source)] = str(target)
+path.write_text(json.dumps(overlay), encoding="utf-8")
+PYMONITOR
+build_home=$(getent passwd "$(id -u)" | cut -d: -f6) || die "cannot find monitor fixture build home"
+[ -n "$build_home" ] || die "empty monitor fixture build home"
+(
+  cd "$SRC" || exit 1
+  HOME="$build_home" CGO_ENABLED=0 "$GO" build -buildvcs=false -overlay "$TRIVY_PRIVATE/overlay.json" -o "$TRIVY_KEDGR" ./cmd/kedgr
+) >"$LOG/trivy-monitor-build.log" 2>&1 || die "cannot build monitor completion fixture"
 start_server "$server_b" || die "cannot start worker fixture"
 ip_a=$(bash "$fixture" ip "$server_a") || die "cannot read scanner address"
 ip_b=$(bash "$fixture" ip "$server_b") || die "cannot read worker address"
@@ -194,6 +240,12 @@ trivy_health_deliveries() {
   web=$(jq -er --arg path "/trivy-server/$PROJECT/$ENVN" '[.[] | select(.method == "POST" and .path == $path) | .body | fromjson | select(.kind == "check" and (.name == "trivy:scanner" or .name == "trivy:worker"))] | length' <<<"$requests") || return 1
   tg=$(jq -er '[.[] | select(.text | contains("trivy:scanner") or contains("trivy:worker"))] | length' <<<"$messages") || return 1
   printf '%s %s\n' "$web" "$tg"
+}
+trivy_health_evaluated_after() {
+  local events completed
+  events=$(inside "$server_a" cat /var/lib/kedgr-faketrivy/monitor.jsonl) || return 1
+  completed=$(jq -sce --arg after "$1" '[.[] | select(.at > $after and (.name == "trivy:scanner" or .name == "trivy:worker"))] | group_by(.name) | map(last) | select(length == 2)' <<<"$events") || return 1
+  printf '%s\n' "$completed" >"$LOG/trivy-schedule-old-deadline-evaluations.json"
 }
 next_eleven_slot() {
   local now
@@ -592,11 +644,15 @@ for server in "$server_a" "$server_b"; do
 done
 advance_trivy_slot "$expired" || die "cannot cross the old 11:00 deadline and grace"
 collect_cluster || die "cannot collect after the old deadline"
-if ! wait_trivy_state 'agent healthy past old deadline' trivy_cluster_is ok "$next23" scanner; then
+# Collection alone need not kick unchanged coverage. Require both completed runs.
+wait_trivy_state 'both monitor evaluations after the old deadline' trivy_health_evaluated_after "$expired" || die "no completed post-deadline scanner health evaluations"
+evaluations=$(cat "$LOG/trivy-schedule-old-deadline-evaluations.json") || die "cannot read completed scanner evaluations"
+jq -e --arg next "$next23" 'all(.state == "ok" and (.detail | contains($next)))' <<<"$evaluations" >/dev/null || die "post-deadline scanner health evaluation failed"
+if ! trivy_cluster_is ok "$next23" scanner; then
   trivy_cluster_checks >"$LOG/trivy-schedule-old-deadline-checks.json" || die "cannot capture failed agent schedule check"
   die "agent kept obsolete hour 11 coverage"
 fi
-if ! wait_trivy_state 'worker healthy past old deadline' trivy_cluster_is ok "$next23" worker; then
+if ! trivy_cluster_is ok "$next23" worker; then
   trivy_cluster_checks >"$LOG/trivy-schedule-old-deadline-checks.json" || die "cannot capture failed worker schedule check"
   die "worker kept obsolete hour 11 coverage"
 fi
