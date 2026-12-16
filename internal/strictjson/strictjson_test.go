@@ -296,7 +296,7 @@ func TestArrayLimitsAccumulateByExactPath(t *testing.T) {
 		Other []string `json:"other"`
 	}
 	type target struct {
-		Groups []child `json:"groups"`
+		Groups []child  `json:"groups"`
 		Tags   []string `json:"tags"`
 		Nested struct {
 			Groups []child `json:"groups"`
