@@ -198,7 +198,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Check shell scripts
-        run: shellcheck test/phase1/*.sh test/e2e/shard.sh test/e2e/tests/shard.sh test/e2e/ci-prepare.sh test/e2e/tests/ci-prepare.sh test/e2e/ci-images.sh test/e2e/tests/ci-images.sh test/e2e/changes.sh test/e2e/tests/changes.sh test/e2e/redact-journal.sh test/e2e/tests/swarm-probe.sh test/e2e/tests/volume-fixtures.sh test/e2e/tests/fakeserver-address.sh scripts/vault/kedgr-vault.sh scripts/release/previous-release-keys.sh
+        run: shellcheck test/phase1/*.sh test/e2e/shard.sh test/e2e/tests/shard.sh test/e2e/ci-prepare.sh test/e2e/tests/ci-prepare.sh test/e2e/ci-images.sh test/e2e/tests/ci-images.sh test/e2e/changes.sh test/e2e/tests/changes.sh test/e2e/redact-journal.sh test/e2e/tests/swarm-probe.sh test/e2e/tests/volume-fixtures.sh test/e2e/tests/fakeserver-address.sh test/e2e/tests/fakeserver-start.sh scripts/vault/kedgr-vault.sh scripts/release/previous-release-keys.sh
 
       - name: Check change classification
         run: bash test/e2e/tests/changes.sh
@@ -220,6 +220,7 @@ jobs:
           bash test/e2e/tests/lock-wait-names.sh
           bash test/e2e/tests/swarm-probe.sh
           bash test/e2e/tests/fakeserver-address.sh
+          bash test/e2e/tests/fakeserver-start.sh
 
       - name: Check repository agent ignore
         run: |

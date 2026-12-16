@@ -64,10 +64,11 @@ ensure_network() {
     --label "$LABEL" "$NETWORK" >/dev/null
 }
 
-# Lowest free address from .10 upward, so the first server is always .10.
+# Lowest free address from .10 upward, so the first server is always .10. Addresses given as arguments count as used.
 alloc_ip() {
-  local prefix="${SUBNET%.*}" used n
+  local prefix="${SUBNET%.*}" used n a
   used="$(d network inspect -f '{{range .Containers}}{{.IPv4Address}} {{end}}' "$NETWORK" 2>/dev/null || true)"
+  for a in "$@"; do used+=" $a/"; done
   for n in $(seq 10 250); do
     [[ " $used " == *" $prefix.$n/"* ]] || { echo "$prefix.$n"; return; }
   done
@@ -153,18 +154,31 @@ cmd_start() {
         die "volume $name-$v exists without the label $LABEL; refusing to use it"
       fi
     done
-    [[ -n "$ip" ]] || ip="$(alloc_ip)"
+    local given="$ip" tried=() err
     # Docker 29 keeps image layers under /var/lib/containerd; both must be off overlayfs.
     for v in docker containerd; do
       d volume create --label "$LABEL" "${owner_args[@]}" "$name-$v" >/dev/null
       volume_labelled "$name-$v" || die "volume $name-$v belongs to another fixture"
     done
-    # Non-root setup stages what it sends to sudo, the uploaded binary included, in /dev/shm; Docker's default is 64 MB.
-    d run -d --name "$name" --hostname "$name" --label "$LABEL" "${owner_args[@]}" \
-      --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock --shm-size=256m \
-      --network "$NETWORK" --ip "$ip" \
-      -v "$name-docker:/var/lib/docker" -v "$name-containerd:/var/lib/containerd" --label "berthy.fakeserver.name=$name" \
-      "$IMAGE" >/dev/null
+    # Another run on the network can take the address alloc_ip chose before docker run claims it. Docker then refuses
+    # with "Address already in use" and leaves the container created, so it is removed and the next free address
+    # tried. Letting Docker pick would avoid the race, but such an address is not kept when the server restarts.
+    while :; do
+      [[ -n "$given" ]] || ip="$(alloc_ip "${tried[@]}")"
+      # Non-root setup stages what it sends to sudo, the uploaded binary included, in /dev/shm; Docker's default is 64 MB.
+      err="$(d run -d --name "$name" --hostname "$name" --label "$LABEL" "${owner_args[@]}" \
+        --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock --shm-size=256m \
+        --network "$NETWORK" --ip "$ip" \
+        -v "$name-docker:/var/lib/docker" -v "$name-containerd:/var/lib/containerd" --label "berthy.fakeserver.name=$name" \
+        "$IMAGE" 2>&1 >/dev/null)" && break
+      printf '%s\n' "$err" >&2
+      [[ -z "$given" && "$err" == *"Address already in use"* ]] || die "$name: docker run failed"
+      tried+=("$ip")
+      [[ ${#tried[@]} -lt 5 ]] || die "$name: another run took each address tried (${tried[*]})"
+      echo "$name: $ip was taken by another run; trying the next free address" >&2
+      id="$(cid "$name")"
+      [[ -z "$id" ]] || d rm -f "$id" >/dev/null
+    done
     id="$(cid "$name")"
     [[ -n "$id" ]] || die "$name: created, but not found by its name and label"
     forget_host "$name" "$ip"
