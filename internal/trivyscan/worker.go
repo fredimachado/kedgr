@@ -103,6 +103,17 @@ func (w *Worker) Run(ctx context.Context) {
 		return
 	}
 	w.initMu.Lock()
+	owner, err := lockScannerDir(w.Dir)
+	if err != nil {
+		w.publishStorageFailure(daily, time.Time{}, trivy.Now())
+		w.initMu.Unlock()
+		return
+	}
+	if owner != nil {
+		defer func() {
+			_ = owner.Close() //nolint:errcheck // The worker's final published outcome determines the result; close releases ownership.
+		}()
+	}
 	if w.isInitialized() {
 		w.loadOwned(daily, trivy.Now(), false)
 	} else {
@@ -214,12 +225,18 @@ func (w *Worker) failedReport(daily schedule.Schedule, slot, finished time.Time,
 
 func (w *Worker) publishStorageFailure(daily schedule.Schedule, slot, finished time.Time) {
 	previous := w.committedState().Report
+	// An empty slot selects startup health rather than a scheduled attempt.
+	if slot.IsZero() {
+		slot = finished.UTC().Truncate(time.Minute)
+		if !previous.LastSuccess.IsZero() && !previous.LastSuccess.Before(slot) && previous.LastSuccess.Before(finished) {
+			slot = finished
+		}
+	}
 	r := w.failedReport(daily, slot, finished, previous, ReasonUnavailableStorage)
 	if err := trivy.ValidateReport(r, finished); err != nil {
 		r = w.failedReport(daily, slot, finished, trivy.Report{}, ReasonUnavailableStorage)
 	}
 	w.mu.Lock()
-	w.initialized = true
 	w.storageHealth = &r
 	w.mu.Unlock()
 }
@@ -229,6 +246,16 @@ func (w *Worker) ensureLoaded(daily schedule.Schedule, now time.Time) {
 	defer w.initMu.Unlock()
 	if w.isInitialized() {
 		return
+	}
+	owner, err := lockScannerDir(w.Dir)
+	if err != nil {
+		w.publishStorageFailure(daily, time.Time{}, now)
+		return
+	}
+	if owner != nil {
+		defer func() {
+			_ = owner.Close() //nolint:errcheck // Initialization has published its result; close releases directory ownership.
+		}()
 	}
 	w.init(daily, now)
 }
@@ -289,12 +316,7 @@ func (w *Worker) loadOwned(daily schedule.Schedule, now time.Time, reclaim bool)
 		return
 	}
 
-	slot := now.Truncate(time.Minute)
-	previous := w.committedState().Report
-	if !previous.LastSuccess.IsZero() && !previous.LastSuccess.Before(slot) && previous.LastSuccess.Before(now) {
-		slot = now
-	}
-	w.publishStorageFailure(daily, slot, now)
+	w.publishStorageFailure(daily, time.Time{}, now)
 }
 
 func (w *Worker) canClaim(daily schedule.Schedule, slot, now time.Time) bool {
