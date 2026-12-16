@@ -21,6 +21,7 @@ func NewProbeFacts(network string) ProbeFacts {
 		"service_enabled": {""}, "data_dir_stat": {""}, "agent_config": {""}, "agent_config_stat": {""},
 		"clock": {"1797296400 +0000 UTC"}, "zone_name": {"UTC"},
 		"trivy_sha": {""}, "trivy_dir_stat": {""}, "node_trivy_dir_stat": {""},
+		"trivy_lib_stat": {"absent"}, "trivy_bin_stat": {"absent"},
 	}
 }
 

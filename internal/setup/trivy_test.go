@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -220,12 +221,21 @@ type trivyScriptRunner struct {
 	scripts       []string
 	downloadCount int
 	extractCount  int
+	repairCount   int
+	failRepair    bool
 }
 
 func (r *trivyScriptRunner) Target() string { return r.target }
 
 func (r *trivyScriptRunner) Run(_ context.Context, script string, _ io.Reader) (Result, error) {
 	r.scripts = append(r.scripts, script)
+	if strings.Contains(script, "# repair trivy") {
+		r.repairCount++
+		if r.failRepair {
+			return Result{Code: 1}, nil
+		}
+		return Result{}, nil
+	}
 	if strings.Contains(script, "# install trivy") {
 		r.downloadCount++
 		if r.failDownload {
@@ -294,15 +304,17 @@ func TestSetupTrivyVerifiesBothArchitectures(t *testing.T) {
 
 			makeFacts := func() *Facts {
 				return &Facts{
-					OS:         "Linux",
-					Arch:       tc.uname,
-					Systemd:    true,
-					Curl:       tc.fetch == "curl",
-					Wget:       tc.fetch == "wget",
-					ZoneName:   "UTC",
-					ZoneOffset: "+0000",
-					ZoneAbbr:   "UTC",
-					ServerTime: time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC),
+					OS:           "Linux",
+					Arch:         tc.uname,
+					Systemd:      true,
+					Curl:         tc.fetch == "curl",
+					Wget:         tc.fetch == "wget",
+					ZoneName:     "UTC",
+					ZoneOffset:   "+0000",
+					ZoneAbbr:     "UTC",
+					ServerTime:   time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC),
+					TrivyLibStat: "absent",
+					TrivyBinStat: "absent",
 				}
 			}
 
@@ -351,7 +363,7 @@ func TestSetupTrivyVerifiesBothArchitectures(t *testing.T) {
 
 	t.Run("unsupported_arch_and_missing_fetcher", func(t *testing.T) {
 		r := &trivyScriptRunner{target: "ops@s1"}
-		f := &Facts{OS: "Linux", Arch: "riscv64", Curl: true, ZoneName: "UTC", ServerTime: time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)}
+		f := &Facts{OS: "Linux", Arch: "riscv64", Curl: true, ZoneName: "UTC", ServerTime: time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC), TrivyLibStat: "absent", TrivyBinStat: "absent"}
 		s := &Session{R: r, F: f, Opts: Options{Trivy: TrivyChoice{Enable: true}}, configRead: true}
 		if _, _, err := trivyStep(context.Background(), s); err == nil || len(r.scripts) != 0 {
 			t.Fatalf("unsupported arch: err=%v scripts=%d", err, len(r.scripts))
@@ -570,6 +582,95 @@ func TestSetupTrivyVerifiesBothArchitectures(t *testing.T) {
 			assertNoTemp()
 		}
 
+		t.Run("repair_metadata", func(t *testing.T) {
+			if os.Geteuid() != 0 {
+				t.Skip("requires owned root Linux fixture")
+			}
+			for _, tool := range []string{"chown", "install"} {
+				if err := os.Remove(filepath.Join(tools, tool)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			downloaded := filepath.Join(root, "downloaded-during-repair")
+			for _, tool := range []string{"curl", "wget"} {
+				writeTool(tool, "echo downloaded > "+shellQuote(downloaded)+"; exit 1")
+			}
+			if err := os.Chown(libDir, 65534, 65534); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(libDir, 0o777|os.ModeSetgid|os.ModeSticky); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chown(dest, 65534, 65534); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dest, 0o644|os.ModeSetuid); err != nil {
+				t.Fatal(err)
+			}
+			runRepair := func() (string, error) {
+				script := strings.ReplaceAll(trivyRepairScript(goodAsset), trivyLibDir, libDir)
+				cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
+				cmd.Env = append(os.Environ(), "PATH="+tools+":"+os.Getenv("PATH"))
+				out, err := cmd.CombinedOutput()
+				return string(out), err
+			}
+			if out, err := runRepair(); err != nil {
+				t.Fatalf("repair metadata: %v, %q", err, out)
+			}
+			out, err := exec.Command("stat", "-c", "%u:%g %a", libDir, dest).CombinedOutput()
+			if err != nil || string(out) != "0:0 755\n0:0 755\n" {
+				t.Errorf("repaired metadata = %q, %v", out, err)
+			}
+			t.Logf("repaired metadata = %q; pinned bytes retained without download", out)
+			if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, goodBin) {
+				t.Errorf("repair changed binary: %q, %v", got, err)
+			}
+			if _, err := os.Stat(downloaded); !os.IsNotExist(err) {
+				t.Errorf("repair downloaded: %v", err)
+			}
+			assertNoTemp()
+			if err := os.WriteFile(dest, []byte("changed after probe"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(libDir, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := runRepair(); err == nil || !strings.Contains(out, "binary checksum mismatch") {
+				t.Errorf("changed bytes accepted: %v, %q", err, out)
+			}
+			if got, _ := os.ReadFile(dest); string(got) != "changed after probe" {
+				t.Errorf("refusal replaced changed source: %q", got)
+			}
+			if info, err := os.Stat(libDir); err != nil || info.Mode().Perm() != 0o777 {
+				t.Errorf("hash refusal changed directory permissions: %v, %v", info, err)
+			}
+			assertNoTemp()
+			if err := os.WriteFile(dest, goodBin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeTool("cp", `/bin/cp "$@" || exit 1; for last do :; done; printf corrupted > "$last"`)
+			if out, err := runRepair(); err == nil || !strings.Contains(out, "binary checksum mismatch") {
+				t.Errorf("unchecked copy accepted: %v, %q", err, out)
+			}
+			if got, _ := os.ReadFile(dest); !bytes.Equal(got, goodBin) {
+				t.Errorf("unchecked copy published: %q", got)
+			}
+			assertNoTemp()
+		})
+
+		realLib := libDir
+		linkedLib := filepath.Join(root, "linked-lib")
+		if err := os.Symlink(realLib, linkedLib); err != nil {
+			t.Fatal(err)
+		}
+		libDir = linkedLib
+		out, linkErr := runReal(goodAsset, "curl", goodArchive)
+		libDir = realLib
+		if linkErr == nil || !strings.Contains(out, "trivy install directory is not a regular directory") {
+			t.Errorf("symlink directory accepted: %v, %q", linkErr, out)
+		}
+		assertNoTemp()
+
 		// Symlink destination is refused.
 		if err := os.Remove(dest); err != nil {
 			t.Fatal(err)
@@ -658,6 +759,8 @@ func TestNoFlagSetupRepairsEnabledScanner(t *testing.T) {
 	f2 := &agentFake{
 		probe: append(without(baseProbe, "trivy_sha=", "trivy_dir_stat="),
 			"trivy_sha="+asset.BinarySHA256,
+			"trivy_lib_stat=0:0 755",
+			"trivy_bin_stat=0:0 755",
 			"trivy_dir_stat=kedgr:kedgr 700",
 		),
 		config: savedCfg,
@@ -675,11 +778,24 @@ func TestNoFlagSetupRepairsEnabledScanner(t *testing.T) {
 			t.Errorf("steady detail %q missing %q", detail, want)
 		}
 	}
+	metadataDrift := &agentFake{probe: append(slices.Clone(f2.probe), "trivy_bin_stat=0:0 644"), config: savedCfg}
+	status, detail, err = trivyStep(t.Context(), &Session{R: metadataDrift, Opts: Options{Network: "p5net"}})
+	if err != nil || status != StatusChanged || !strings.Contains(detail, "permissions") || !strings.Contains(detail, "04:00") {
+		t.Errorf("unflagged metadata repair status=%q detail=%q err=%v", status, detail, err)
+	}
+	if _, ok := metadataDrift.find("# install trivy"); ok {
+		t.Error("unflagged permission repair downloaded")
+	}
+	if _, ok := metadataDrift.find("# repair trivy"); !ok {
+		t.Error("unflagged setup skipped permission repair")
+	}
 
 	// No readable zone rules: uses numeric offset and abbreviation from date and says zone name is unknown.
 	f3 := &agentFake{
 		probe: append(without(baseProbe, "zone_name=", "trivy_sha=", "trivy_dir_stat="),
 			"trivy_sha="+asset.BinarySHA256,
+			"trivy_lib_stat=0:0 755",
+			"trivy_bin_stat=0:0 755",
 			"trivy_dir_stat=kedgr:kedgr 700",
 		),
 		config: savedCfg,
@@ -701,6 +817,8 @@ func TestNoFlagSetupRepairsEnabledScanner(t *testing.T) {
 			fmt.Sprintf("clock=%d -0500 EST", time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC).Unix()),
 			tzifFact(goZoneTZif(t, "America/New_York")),
 			"trivy_sha="+asset.BinarySHA256,
+			"trivy_lib_stat=0:0 755",
+			"trivy_bin_stat=0:0 755",
 			"trivy_dir_stat=kedgr:kedgr 700",
 		),
 		config: savedCfg,
@@ -714,6 +832,8 @@ func TestNoFlagSetupRepairsEnabledScanner(t *testing.T) {
 	f4 := &agentFake{
 		probe: append(without(baseProbe, "clock=", "trivy_sha=", "trivy_dir_stat="),
 			"trivy_sha="+asset.BinarySHA256,
+			"trivy_lib_stat=0:0 755",
+			"trivy_bin_stat=0:0 755",
 			"trivy_dir_stat=kedgr:kedgr 700",
 		),
 		config: savedCfg,

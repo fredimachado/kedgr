@@ -301,10 +301,14 @@ func TestSetupTrivyUsesEachServersClock(t *testing.T) {
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "clock", instant+" +1000 AEST")
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "zone_name", "Australia/Brisbane")
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_sha", asset.BinarySHA256)
+		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_lib_stat", "0:0 755")
+		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_bin_stat", "0:0 755")
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_dir_stat", "kedgr:kedgr 700")
 		box.base.probe = replaceProbeLine(box.base.probe, "clock", instant+" -0500 EST")
 		box.base.probe = replaceProbeLine(box.base.probe, "zone_name", "America/New_York")
 		box.base.probe = replaceProbeLine(box.base.probe, "trivy_sha", asset.BinarySHA256)
+		box.base.probe = replaceProbeLine(box.base.probe, "trivy_lib_stat", "0:0 755")
+		box.base.probe = replaceProbeLine(box.base.probe, "trivy_bin_stat", "0:0 755")
 		box.base.probe = replaceProbeLine(box.base.probe, "node_trivy_dir_stat", "kedgr:kedgr 700")
 		return dir
 	}
@@ -464,6 +468,8 @@ func TestNodeSettingsOnlyChangeRestartsWithoutRegistration(t *testing.T) {
 	dir, mgr, box, rec := twoServerTrivyFixture(t, &trivy.Config{Hour: 3}, nil)
 	box.nodeConfig = fmt.Sprintf(`{"listen":"172.31.250.11:7711","docker_socket":"/run/custom-docker.sock","token_digest":%q,"compose_command":["podman","compose"],"server":"api1"}`+"\n", testNodeDigest)
 	box.base.probe = replaceProbeLine(box.base.probe, "trivy_sha", asset.BinarySHA256)
+	box.base.probe = replaceProbeLine(box.base.probe, "trivy_lib_stat", "0:0 755")
+	box.base.probe = replaceProbeLine(box.base.probe, "trivy_bin_stat", "0:0 755")
 	box.base.probe = replaceProbeLine(box.base.probe, "node_trivy_dir_stat", "kedgr:kedgr 700")
 
 	code, out, errout := runSetupCtx(t.Context(), "-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
@@ -596,8 +602,12 @@ func TestSetupTrivyDryRunCarriesDesiredAgentSetting(t *testing.T) {
 		}
 		dir, mgr, box, rec := twoServerTrivyFixture(t, &trivy.Config{Hour: 4}, &trivy.Config{Hour: 4})
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_sha", asset.BinarySHA256)
+		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_lib_stat", "0:0 755")
+		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_bin_stat", "0:0 755")
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_dir_stat", "kedgr:kedgr 700")
 		box.base.probe = replaceProbeLine(box.base.probe, "trivy_sha", asset.BinarySHA256)
+		box.base.probe = replaceProbeLine(box.base.probe, "trivy_lib_stat", "0:0 755")
+		box.base.probe = replaceProbeLine(box.base.probe, "trivy_bin_stat", "0:0 755")
 		box.base.probe = replaceProbeLine(box.base.probe, "node_trivy_dir_stat", "kedgr:kedgr 700")
 		origAgentCfg := mgr.base.config
 		origNodeCfg := box.nodeConfig

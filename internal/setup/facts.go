@@ -66,8 +66,10 @@ type Facts struct {
 	ZoneAbbr         string         // zone abbreviation from date +%Z, e.g. "AEST"
 	ServerTime       time.Time      // server's UTC clock observation from date +%s
 	TrivySHA         string         // /usr/local/lib/kedgr/trivy (regular file, not symlink)
-	TrivyDirStat     string         // /var/lib/kedgr/trivy: "OWNER:GROUP MODE"
-	NodeTrivyDirStat string         // /var/lib/kedgr-node/trivy: "OWNER:GROUP MODE"
+	TrivyLibStat     string
+	TrivyBinStat     string
+	TrivyDirStat     string // /var/lib/kedgr/trivy: "OWNER:GROUP MODE"
+	NodeTrivyDirStat string // /var/lib/kedgr-node/trivy: "OWNER:GROUP MODE"
 }
 
 // maxProbeTZifBytes bounds the copied /etc/localtime the probe sends. Bundled zone files are a few KiB.
@@ -176,8 +178,29 @@ elif [ -f "$lt" ]; then
     fi
   fi
 fi
-tb=/usr/local/lib/kedgr/trivy
-[ -f "$tb" ] && [ ! -L "$tb" ] && echo "trivy_sha=$(sha256sum "$tb" 2>/dev/null | cut -d' ' -f1)"
+tl=/usr/local/lib/kedgr
+tb="$tl/trivy"
+if [ -L "$tl" ] || { [ -e "$tl" ] && [ ! -d "$tl" ]; }; then
+  echo 'trivy_lib_stat=unsafe'
+  echo 'trivy_bin_stat=unknown'
+elif [ ! -e "$tl" ]; then
+  echo 'trivy_lib_stat=absent'
+  echo 'trivy_bin_stat=absent'
+else
+  tls=$(stat -c '%%u:%%g %%a' "$tl" 2>/dev/null) || tls=unknown
+  echo "trivy_lib_stat=$tls"
+  if [ "$tls" = unknown ]; then
+    echo 'trivy_bin_stat=unknown'
+  elif [ -L "$tb" ] || { [ -e "$tb" ] && [ ! -f "$tb" ]; }; then
+    echo 'trivy_bin_stat=unsafe'
+  elif [ ! -e "$tb" ]; then
+    echo 'trivy_bin_stat=absent'
+  else
+    tbs=$(stat -c '%%u:%%g %%a' "$tb" 2>/dev/null) || tbs=unknown
+    echo "trivy_bin_stat=$tbs"
+    [ "$tbs" = unknown ] || echo "trivy_sha=$(sha256sum "$tb" 2>/dev/null | cut -d' ' -f1)"
+  fi
+fi
 td=/var/lib/kedgr/trivy
 [ -d "$td" ] && [ ! -L "$td" ] && echo "trivy_dir_stat=$(stat -c '%%U:%%G %%a' "$td" 2>/dev/null)"
 ntd=/var/lib/kedgr-node/trivy
@@ -321,6 +344,10 @@ func ParseFacts(out string) *Facts {
 			if stateSHA256.MatchString(value) {
 				f.TrivySHA = value
 			}
+		case "trivy_lib_stat":
+			f.TrivyLibStat = value
+		case "trivy_bin_stat":
+			f.TrivyBinStat = value
 		case "trivy_dir_stat":
 			f.TrivyDirStat = value
 		case "node_trivy_dir_stat":

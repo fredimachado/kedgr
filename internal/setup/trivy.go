@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"regexp"
 	"strconv"
 	"time"
 	_ "time/tzdata"
@@ -21,7 +22,48 @@ const (
 	trivyNodeDataDir     = "/var/lib/kedgr-node/trivy"
 	trivyMaxArchiveBytes = 128 * 1024 * 1024
 	trivyDownloadSeconds = 300
+	wantTrivyInstallStat = "0:0 755"
 )
+
+type trivyInstallAction uint8
+
+const (
+	trivyCurrent trivyInstallAction = iota
+	trivyRepair
+	trivyDownload
+)
+
+var trivyInstallStat = regexp.MustCompile(`^[0-9]+:[0-9]+ [0-7]{3,4}$`)
+
+func trivyAction(f *Facts, asset trivy.Asset) (trivyInstallAction, error) {
+	for _, entry := range []struct{ stat, message string }{
+		{f.TrivyLibStat, "trivy install directory is not a regular directory"},
+		{f.TrivyBinStat, "trivy destination is not a regular file"},
+	} {
+		if entry.stat == "unsafe" {
+			return trivyCurrent, errors.New(entry.message)
+		}
+		if entry.stat != "absent" && !trivyInstallStat.MatchString(entry.stat) {
+			return trivyCurrent, errors.New("could not verify trivy installation metadata")
+		}
+	}
+	if f.TrivyLibStat == "absent" || f.TrivyBinStat == "absent" || f.TrivySHA != asset.BinarySHA256 {
+		return trivyDownload, nil
+	}
+	if f.TrivyLibStat != wantTrivyInstallStat || f.TrivyBinStat != wantTrivyInstallStat {
+		return trivyRepair, nil
+	}
+	return trivyCurrent, nil
+}
+
+func trivyInstallPaths() string {
+	return "dir=" + shellQuote(trivyLibDir) + "\n" +
+		"dest=" + shellQuote(trivyBinPath) + "\n" +
+		"if [ -L \"$dir\" ] || { [ -e \"$dir\" ] && [ ! -d \"$dir\" ]; }; then\n" +
+		"  echo 'trivy install directory is not a regular directory' >&2\n  exit 1\nfi\n" +
+		"if [ -L \"$dest\" ] || { [ -e \"$dest\" ] && [ ! -f \"$dest\" ]; }; then\n" +
+		"  echo 'trivy destination is not a regular file' >&2\n  exit 1\nfi\n"
+}
 
 // TrivyChoice captures the operator's scanner flags for one setup run.
 type TrivyChoice struct {
@@ -140,16 +182,7 @@ func trivyInstallScript(asset trivy.Asset, fetch string) string {
 	return "# install trivy\n" +
 		"set -eu\n" +
 		"umask 077\n" +
-		"dir=" + shellQuote(trivyLibDir) + "\n" +
-		"dest=" + shellQuote(trivyBinPath) + "\n" +
-		"if [ -L \"$dir\" ] || { [ -e \"$dir\" ] && [ ! -d \"$dir\" ]; }; then\n" +
-		"  echo 'trivy install directory is not a regular directory' >&2\n" +
-		"  exit 1\n" +
-		"fi\n" +
-		"if [ -L \"$dest\" ] || { [ -e \"$dest\" ] && [ ! -f \"$dest\" ]; }; then\n" +
-		"  echo 'trivy destination is not a regular file' >&2\n" +
-		"  exit 1\n" +
-		"fi\n" +
+		trivyInstallPaths() +
 		"install -d -o root -g root -m 0755 \"$dir\"\n" +
 		"tmp=$(mktemp -d \"$dir/.kedgr-trivy.XXXXXX\")\n" +
 		"trap 'rm -rf \"$tmp\"' EXIT\n" +
@@ -170,11 +203,21 @@ func trivyInstallScript(asset trivy.Asset, fetch string) string {
 		"printf '%s  %s\\n' " + shellQuote(asset.BinarySHA256) + " \"$tmp/extract/trivy\" | sha256sum -c - >/dev/null 2>&1 || { echo 'binary checksum mismatch' >&2; exit 1; }\n" +
 		"chown root:root \"$tmp/extract/trivy\"\n" +
 		"chmod 0755 \"$tmp/extract/trivy\"\n" +
-		"if [ -L \"$dest\" ] || { [ -e \"$dest\" ] && [ ! -f \"$dest\" ]; }; then\n" +
-		"  echo 'trivy destination is not a regular file' >&2\n" +
-		"  exit 1\n" +
-		"fi\n" +
+		trivyInstallPaths() +
 		"mv -fT -- \"$tmp/extract/trivy\" \"$dest\"\n"
+}
+
+func trivyRepairScript(asset trivy.Asset) string {
+	return "# repair trivy\nset -eu\numask 077\n" + trivyInstallPaths() +
+		"[ -f \"$dest\" ] || { echo 'trivy destination is not a regular file' >&2; exit 1; }\n" +
+		"printf '%s  %s\\n' " + shellQuote(asset.BinarySHA256) + " \"$dest\" | sha256sum -c - >/dev/null 2>&1 || { echo 'binary checksum mismatch' >&2; exit 1; }\n" +
+		"install -d -o root -g root -m 0755 \"$dir\"\nchmod 00755 \"$dir\"\n" +
+		"tmp=$(mktemp -d \"$dir/.kedgr-trivy.XXXXXX\")\ntrap 'rm -rf \"$tmp\"' EXIT\n" +
+		"cp -- \"$dest\" \"$tmp/trivy\"\n" +
+		"printf '%s  %s\\n' " + shellQuote(asset.BinarySHA256) + " \"$tmp/trivy\" | sha256sum -c - >/dev/null 2>&1 || { echo 'binary checksum mismatch' >&2; exit 1; }\n" +
+		"chown root:root \"$tmp/trivy\"\nchmod 0755 \"$tmp/trivy\"\n" + trivyInstallPaths() +
+		"mv -fT -- \"$tmp/trivy\" \"$dest\"\n" + trivyInstallPaths() +
+		"[ \"$(stat -c '%u:%g %a' \"$dir\")\" = '0:0 755' ] && [ \"$(stat -c '%u:%g %a' \"$dest\")\" = '0:0 755' ] || { echo 'could not verify trivy installation metadata' >&2; exit 1; }\n"
 }
 
 func trivyDirScript(dir string) string {
@@ -294,13 +337,22 @@ func trivyStep(ctx context.Context, s *Session) (string, string, error) {
 		scannerDir = trivyNodeDataDir
 		dirStat = f.NodeTrivyDirStat
 	}
-	needBinary := f.TrivySHA != asset.BinarySHA256
+	action, err := trivyAction(f, asset)
+	if err != nil {
+		return "", "", err
+	}
+	needBinary := action != trivyCurrent
 	needDir := dirStat != wantPrivateDir
 	if !needBinary && !needDir {
 		return StatusOK, fmt.Sprintf("trivy v%s, %s", trivy.Version, scheduleSummary), nil
 	}
 	var installCmd, dirCmd string
-	if needBinary {
+	verb, preview := "installed", "install"
+	switch action {
+	case trivyRepair:
+		installCmd = trivyRepairScript(asset)
+		verb, preview = "repaired permissions for", "repair permissions for"
+	case trivyDownload:
 		fetch, err := trivyFetchTool(f)
 		if err != nil {
 			return "", "", err
@@ -319,9 +371,9 @@ func trivyStep(ctx context.Context, s *Session) (string, string, error) {
 		}
 		switch {
 		case needBinary && needDir:
-			return StatusWouldChange, fmt.Sprintf("would install trivy v%s and prepare %s (%s)", trivy.Version, scannerDir, scheduleSummary), nil
+			return StatusWouldChange, fmt.Sprintf("would %s trivy v%s and prepare %s (%s)", preview, trivy.Version, scannerDir, scheduleSummary), nil
 		case needBinary:
-			return StatusWouldChange, fmt.Sprintf("would install trivy v%s (%s)", trivy.Version, scheduleSummary), nil
+			return StatusWouldChange, fmt.Sprintf("would %s trivy v%s (%s)", preview, trivy.Version, scheduleSummary), nil
 		default:
 			return StatusWouldChange, fmt.Sprintf("would prepare %s (trivy v%s, %s)", scannerDir, trivy.Version, scheduleSummary), nil
 		}
@@ -331,6 +383,7 @@ func trivyStep(ctx context.Context, s *Session) (string, string, error) {
 			return "", "", err
 		}
 		f.TrivySHA = asset.BinarySHA256
+		f.TrivyLibStat, f.TrivyBinStat = wantTrivyInstallStat, wantTrivyInstallStat
 	}
 	if needDir {
 		if _, err := s.change(ctx, "preparing "+scannerDir, dirCmd); err != nil {
@@ -344,9 +397,9 @@ func trivyStep(ctx context.Context, s *Session) (string, string, error) {
 	}
 	switch {
 	case needBinary && needDir:
-		return StatusChanged, fmt.Sprintf("installed trivy v%s and prepared %s (%s)", trivy.Version, scannerDir, scheduleSummary), nil
+		return StatusChanged, fmt.Sprintf("%s trivy v%s and prepared %s (%s)", verb, trivy.Version, scannerDir, scheduleSummary), nil
 	case needBinary:
-		return StatusChanged, fmt.Sprintf("installed trivy v%s (%s)", trivy.Version, scheduleSummary), nil
+		return StatusChanged, fmt.Sprintf("%s trivy v%s (%s)", verb, trivy.Version, scheduleSummary), nil
 	default:
 		return StatusChanged, fmt.Sprintf("prepared %s (trivy v%s, %s)", scannerDir, trivy.Version, scheduleSummary), nil
 	}
