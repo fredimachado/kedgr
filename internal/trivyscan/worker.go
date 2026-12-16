@@ -268,6 +268,14 @@ func (w *Worker) cleanScannerTemp() error {
 	return cleaner.CleanTemp()
 }
 
+func rescheduleReport(r trivy.Report, daily schedule.Schedule, now time.Time) (trivy.Report, bool) {
+	if daily.Matches(r.EffectiveNext()) {
+		return r, false
+	}
+	r.ScheduledNext = daily.Next(now)
+	return r, true
+}
+
 func (w *Worker) init(daily schedule.Schedule, now time.Time) {
 	w.loadOwned(daily, now, true)
 }
@@ -310,6 +318,15 @@ func (w *Worker) loadOwned(daily schedule.Schedule, now time.Time, reclaim bool)
 			return
 		}
 		if reclaimErr == nil {
+			if rec.Report.Status == trivy.Succeeded || rec.Report.Status == trivy.Failed {
+				revised, changed := rescheduleReport(rec.Report, daily, now)
+				if changed {
+					rec.Report = revised
+					if err := w.commit(rec); err != nil {
+						w.publishStorageFailure(daily, time.Time{}, now)
+					}
+				}
+			}
 			return
 		}
 	} else if errors.Is(loadErr, fs.ErrNotExist) && reclaimErr == nil {

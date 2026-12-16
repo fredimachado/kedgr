@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
@@ -2289,5 +2291,206 @@ func TestWorkerLoadPublishesPersistedSnapshotBeforeRun(t *testing.T) {
 					got.Status, got.Reason, got.Slot, ReasonInterruptedRun, day1)
 			}
 		})
+	})
+}
+
+func TestWorkerLoadMovesSavedHourLater(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slot := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+		now := slot.Add(12*time.Hour + 30*time.Minute)
+		if err := trivy.WaitUntil(t.Context(), now); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		prior := successRecord(slot, slot.Add(5*time.Minute), slot.Add(24*time.Hour))
+		if err := saveRecord(dir, prior); err != nil {
+			t.Fatal(err)
+		}
+		scanner := newFakeScanner()
+		w, _ := defaultWorkerFixture(dir, 23, time.UTC, scanner)
+		if err := w.Load(now); err != nil {
+			t.Fatal(err)
+		}
+		expected := time.Date(2026, 12, 17, 23, 0, 0, 0, time.UTC)
+		got := w.Snapshot()
+		if !got.EffectiveNext().Equal(expected) {
+			t.Fatalf("saved hour still controls next run: %s, want %s", got.EffectiveNext(), expected)
+		}
+		got.ScheduledNext = time.Time{}
+		if !reflect.DeepEqual(got, prior.Report) || !w.lastClaimed().Equal(prior.Claimed) {
+			t.Fatalf("rescheduling changed scan identity or claim: %+v", w.committedState())
+		}
+		saved, err := loadRecord(dir, now)
+		if err != nil || !reflect.DeepEqual(saved, w.committedState()) {
+			t.Fatalf("adjustment was not persisted: %+v, %v", saved, err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := startWorker(ctx, w)
+		defer func() { cancel(); awaitDone(t, done, time.Hour, "rescheduled worker exit") }()
+		synctest.Wait()
+		if err := trivy.WaitUntil(t.Context(), expected.Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if updates, scans := scanner.counts(); updates != 0 || scans != 0 {
+			t.Fatalf("schedule-only restart scanned early: %d/%d", updates, scans)
+		}
+		if err := trivy.WaitUntil(t.Context(), expected); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		got = w.Snapshot()
+		if updates, scans := scanner.counts(); updates != 1 || scans != 1 || got.Status != trivy.Succeeded || !got.Slot.Equal(expected) || !got.ScheduledNext.IsZero() {
+			t.Fatalf("new scheduled scan = %d/%d, %+v", updates, scans, got)
+		}
+	})
+}
+
+func TestWorkerLoadMovesSavedHourEarlierInServerZone(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		month    time.Month
+		day      int
+		expected time.Time
+	}{
+		{"skipped hour", time.March, 28, time.Date(2026, 3, 30, 0, 0, 0, 0, time.UTC)},
+		{"repeated hour", time.October, 24, time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slot := time.Date(2026, tc.month, tc.day, 11, 0, 0, 0, loc).UTC()
+			now := time.Date(2026, tc.month, tc.day, 23, 30, 0, 0, loc).UTC()
+			old, err := trivy.Daily(11, loc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			daily, err := trivy.Daily(2, loc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !daily.Next(now).Equal(tc.expected) {
+				t.Fatalf("zone fixture occurrence = %s, want %s", daily.Next(now), tc.expected)
+			}
+			dir := t.TempDir()
+			prior := successRecord(slot, slot.Add(5*time.Minute), old.Next(slot))
+			if err := saveRecord(dir, prior); err != nil {
+				t.Fatal(err)
+			}
+			scanner := newFakeScanner()
+			w, _ := defaultWorkerFixture(dir, 2, loc, scanner)
+			if err := w.Load(now); err != nil {
+				t.Fatal(err)
+			}
+			got := w.Snapshot()
+			if !got.EffectiveNext().Equal(tc.expected) {
+				t.Fatalf("server-zone next = %s, want %s", got.EffectiveNext(), tc.expected)
+			}
+			got.ScheduledNext = time.Time{}
+			if !reflect.DeepEqual(got, prior.Report) || !w.lastClaimed().Equal(prior.Claimed) {
+				t.Fatalf("zone adjustment changed evidence: %+v", w.committedState())
+			}
+			if updates, scans := scanner.counts(); updates != 0 || scans != 0 {
+				t.Fatalf("zone adjustment scanned: %d/%d", updates, scans)
+			}
+		})
+	}
+}
+
+func TestWorkerRestartCannotPostponeOverdueScan(t *testing.T) {
+	for _, hour := range []trivy.Hour{11, 23} {
+		t.Run(fmt.Sprint(hour), func(t *testing.T) {
+			slot := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+			now := slot.Add(12*time.Hour + 30*time.Minute)
+			dir := t.TempDir()
+			prior := successRecord(slot, slot.Add(5*time.Minute), slot.Add(24*time.Hour))
+			if err := saveRecord(dir, prior); err != nil {
+				t.Fatal(err)
+			}
+			scanner := newFakeScanner()
+			w, _ := defaultWorkerFixture(dir, hour, time.UTC, scanner)
+			if err := w.Load(now); err != nil {
+				t.Fatal(err)
+			}
+			daily, err := trivy.Daily(hour, time.UTC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deadline := daily.Next(now)
+			if got := w.Snapshot(); !got.EffectiveNext().Equal(deadline) {
+				t.Fatalf("initial schedule = %s, want %s", got.EffectiveNext(), deadline)
+			}
+			saved := w.committedState()
+			for _, late := range []time.Time{deadline.Add(trivy.RunBudget + time.Second), deadline.Add(48 * time.Hour)} {
+				restarted, _ := defaultWorkerFixture(dir, hour, time.UTC, scanner)
+				writes := 0
+				restarted.save = func(string, record) error { writes++; return errStorage }
+				if err := restarted.Load(late); err != nil {
+					t.Fatal(err)
+				}
+				if got := restarted.committedState(); !reflect.DeepEqual(got, saved) || writes != 0 {
+					t.Fatalf("unchanged restart postponed overdue scan: %+v, writes %d", got, writes)
+				}
+			}
+			if updates, scans := scanner.counts(); updates != 0 || scans != 0 {
+				t.Fatalf("overdue restart replayed scan: %d/%d", updates, scans)
+			}
+		})
+	}
+}
+
+func TestWorkerScheduleWriteFailureKeepsCommittedEvidence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slot := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+		now := slot.Add(12*time.Hour + 30*time.Minute)
+		if err := trivy.WaitUntil(t.Context(), now); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		prior := successRecord(slot, slot.Add(5*time.Minute), slot.Add(24*time.Hour))
+		if err := saveRecord(dir, prior); err != nil {
+			t.Fatal(err)
+		}
+		scanner := newFakeScanner()
+		w, _ := defaultWorkerFixture(dir, 23, time.UTC, scanner)
+		writes := 0
+		w.save = func(string, record) error {
+			writes++
+			if !reflect.DeepEqual(w.committedState(), prior) {
+				t.Error("schedule published before persistence")
+			}
+			return errStorage
+		}
+		if err := w.Load(now); err != nil {
+			t.Fatal(err)
+		}
+		if writes != 1 {
+			t.Errorf("reschedule writes = %d, want 1", writes)
+		}
+		assertStorageFailure(t, w, prior.Report)
+		if !reflect.DeepEqual(w.committedState(), prior) || !reflect.DeepEqual(persistedWorkerRecord(t, dir), prior) {
+			t.Fatal("failed schedule write changed committed evidence or claim")
+		}
+		retry, _ := defaultWorkerFixture(dir, 23, time.UTC, scanner)
+		retryWrites := 0
+		retry.save = func(dir string, r record) error { retryWrites++; return saveRecord(dir, r) }
+		if err := retry.Load(now); err != nil {
+			t.Fatal(err)
+		}
+		expected := time.Date(2026, 12, 17, 23, 0, 0, 0, time.UTC)
+		if got := retry.Snapshot(); retryWrites != 1 || got.Status != trivy.Succeeded || !got.EffectiveNext().Equal(expected) {
+			t.Fatalf("successful retry = writes %d, %+v", retryWrites, got)
+		}
+		if err := retry.Load(now.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if retryWrites != 1 {
+			t.Fatalf("adjustment repeated: %d writes", retryWrites)
+		}
+		if updates, scans := scanner.counts(); updates != 0 || scans != 0 {
+			t.Fatalf("schedule recovery scanned: %d/%d", updates, scans)
+		}
 	})
 }

@@ -449,7 +449,7 @@ type trivyTestNode struct {
 	done    chan struct{}
 }
 
-func startTrivyTestNode(t *testing.T, server, nodeID string, cfg trivy.Config, loc *time.Location) *trivyTestNode {
+func startTrivyTestNode(t *testing.T, server, nodeID string, cfg trivy.Config, loc *time.Location, prepare ...func(*trivyscan.Worker)) *trivyTestNode {
 	t.Helper()
 	token := []byte("node-token-" + server)
 	docker := newTrivySyncHost(nodeID)
@@ -468,6 +468,9 @@ func startTrivyTestNode(t *testing.T, server, nodeID string, cfg trivy.Config, l
 		},
 		Scanner: scanner,
 		Dir:     dir,
+	}
+	for _, setup := range prepare {
+		setup(worker)
 	}
 	if err := worker.Load(trivy.Now()); err != nil {
 		t.Fatal(err)
@@ -4152,6 +4155,156 @@ func TestAwaitingFirstTrivyReportRequiresNoAnswerAndNoAcceptedEvidence(t *testin
 			if got := awaitingFirstTrivyReport(cp, remote.nodeID, err); got != want {
 				t.Errorf("%s initial grace = %t, want %t", name, got, want)
 			}
+		}
+	})
+}
+
+func TestCollectorHourChangeUsesEachWorkersSchedule(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Date(2026, 12, 16, 23, 30, 0, 0, time.UTC)
+		if err := trivy.WaitUntil(t.Context(), now); err != nil {
+			t.Fatal(err)
+		}
+		open, _, w := trivyStartupFixture(t)
+		h := open(true)
+		h.trivyCfg.Hour = 23
+		old := persistedTrivyCheckpoint(t, h)
+		localReport := old.Contributions[0].Report
+		localReport.Slot = time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+		localReport.Finished = localReport.Slot.Add(time.Minute)
+		localReport.LastSuccess = localReport.Finished
+		localReport.Next = localReport.Slot.Add(24 * time.Hour)
+		remoteLoc, err := time.LoadLocation("Australia/Brisbane")
+		if err != nil {
+			t.Fatal(err)
+		}
+		remoteReport := localReport
+		remoteReport.Server, remoteReport.NodeID = "worker1", "node2bbbbbbbbbbbbbbbbbbbb"
+		remoteReport.Slot = time.Date(2026, 12, 16, 11, 0, 0, 0, remoteLoc).UTC()
+		remoteReport.Finished = remoteReport.Slot.Add(time.Minute)
+		remoteReport.LastSuccess = remoteReport.Finished
+		remoteReport.Next = remoteReport.Slot.Add(24 * time.Hour)
+		remoteReport.Images = []trivy.Image{{ID: trivyImgB, Owners: []trivy.Workload{w}, Findings: []trivy.Finding{}}}
+		remote := startTrivyTestNode(t, remoteReport.Server, remoteReport.NodeID, *h.trivyCfg, remoteLoc, func(worker *trivyscan.Worker) {
+			if err := os.MkdirAll(worker.Dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(worker.Dir, "state.json"), mustJSON(t, map[string]any{"version": 1, "claimed": remoteReport.Slot, "report": remoteReport}), 0600); err != nil {
+				t.Fatal(err)
+			}
+		})
+		remote.docker.setRunning("remote-web", trivyImgB, swarmLabels(scope.ID{Project: "shop", Environment: "prod"}, "api", "web", "service1", "adopted-service", "remote-task"))
+		hs := h.cluster.shared.Engine.Hosts()
+		hs.RegisterForTest(engine.Remote{NodeID: remote.nodeID, Token: remote.token}, remote.dial)
+		cl := h.cluster.shared.Engine.Cluster().(*trivyTestCluster)
+		cl.nodes = append(cl.nodes, engine.Node{ID: remote.nodeID, Hostname: remote.server, Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": remote.server}})
+		if err := h.cluster.store.PutServer(t.Context(), remote.nodeID, netip.MustParseAddrPort("127.0.0.1:7711"), remote.token); err != nil {
+			t.Fatal(err)
+		}
+		localInv := trivy.InventorySnapshot{Server: localReport.Server, NodeID: localReport.NodeID, ObservedAt: now, Pairs: []trivy.RunningPair{{Workload: w, ImageID: trivyImgA}}}
+		remoteInv := trivy.InventorySnapshot{Server: remote.server, NodeID: remote.nodeID, ObservedAt: now, Pairs: []trivy.RunningPair{{Workload: w, ImageID: trivyImgB}}}
+		cp, err := trivy.Merge(trivy.Checkpoint{}, trivy.Evidence{Servers: []trivy.Observation{{Server: localReport.Server, NodeID: localReport.NodeID, Report: &localReport, Inventory: &localInv}, {Server: remote.server, NodeID: remote.nodeID, Report: &remoteReport, Inventory: &remoteInv}}, Owners: []trivy.Owner{{Workload: w, ServiceID: "service1", ServiceName: "adopted-service"}}, OwnershipComplete: true}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.cluster.store.PutTrivyCheckpoint(t.Context(), mustJSON(t, cp)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(h.trivyDir, "state.json"), mustJSON(t, map[string]any{"version": 1, "claimed": localReport.Slot, "report": localReport}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		h.initTrivy(t.Context())
+		localCtx, cancelLocal := context.WithCancel(t.Context())
+		localDone := make(chan struct{})
+		go func() { defer close(localDone); h.trivyCol.local.Run(localCtx) }()
+		defer func() { cancelLocal(); waitEvent(t, localDone, "hour-change local worker shutdown") }()
+		synctest.Wait()
+		h.trivyCol.collect(t.Context())
+		localNext, err := trivy.Next(23, time.UTC, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		remoteNext, err := trivy.Next(23, remoteLoc, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp = persistedTrivyCheckpoint(t, h)
+		for _, expected := range []struct {
+			id   string
+			next time.Time
+		}{{localReport.NodeID, localNext}, {remote.nodeID, remoteNext}} {
+			if cov, ok := findCoverage(cp, expected.id); !ok || cov.Status != trivy.Succeeded || !cov.Next.Equal(expected.next) {
+				t.Fatalf("worker schedule %s = %+v, want %s", expected.id, cov, expected.next)
+			}
+		}
+		deliveries := make(chan clusterDelivery, 32)
+		stop, checked := joinTrivyMonitor(t, h, deliveries)
+		defer stop()
+		assertTrivyJoinRow(t, h, checked, monitor.OK)
+		if err := trivy.WaitUntil(t.Context(), localReport.Next.Add(trivy.RunBudget+time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h.trivyCol.collect(t.Context())
+		assertTrivyJoinRow(t, h, checked, monitor.OK)
+		row := cutoverCheck(t, h.cluster, "trivy:"+localReport.Server)
+		t.Logf("captured local schedule row: %s: %s", row.State, row.Detail)
+		if row.State != monitor.OK || !strings.Contains(row.Detail, localNext.Format(time.RFC3339)) {
+			t.Errorf("old deadline changed local health: %+v", row)
+		}
+		if len(remote.scanner.scans()) != 0 || len(h.trivyScanner.(*trivyFakeScanner).scans()) != 0 {
+			t.Fatal("workers scanned before revised occurrences")
+		}
+		for _, delivery := range cutoverMessages(deliveries) {
+			if strings.Contains(delivery.text, "trivy:") {
+				t.Errorf("false old-deadline delivery: %s", delivery.text)
+			}
+		}
+		if err := trivy.WaitUntil(t.Context(), remoteNext); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h.trivyCol.collect(t.Context())
+		assertTrivyJoinRow(t, h, checked, monitor.OK)
+		if got := remote.worker.Snapshot(); got.Status != trivy.Succeeded || !got.Slot.Equal(remoteNext) || !got.ScheduledNext.IsZero() || len(remote.scanner.scans()) != 1 {
+			t.Errorf("remote revised occurrence: %+v", got)
+		}
+		if err := trivy.WaitUntil(t.Context(), localNext); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h.trivyCol.collect(t.Context())
+		assertTrivyJoinRow(t, h, checked, monitor.OK)
+		if got := h.trivyCol.local.Snapshot(); got.Status != trivy.Succeeded || !got.Slot.Equal(localNext) || !got.ScheduledNext.IsZero() || len(h.trivyScanner.(*trivyFakeScanner).scans()) != 1 {
+			t.Errorf("local revised occurrence: %+v", got)
+		}
+		// Once workers stop, their genuinely missed next occurrences must still warn.
+		cancelLocal()
+		waitEvent(t, localDone, "local worker stopped for missed deadline")
+		remote.cancel()
+		waitEvent(t, remote.done, "remote worker stopped for missed deadline")
+		missed := h.trivyCol.local.Snapshot().EffectiveNext()
+		if err := trivy.WaitUntil(t.Context(), missed.Add(trivy.RunBudget+time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		h.trivyCol.collect(t.Context())
+		assertTrivyJoinRow(t, h, checked, monitor.Warning)
+		row = cutoverCheck(t, h.cluster, "trivy:"+localReport.Server)
+		if row.State != monitor.Warning {
+			t.Errorf("genuinely missed local deadline: %+v", row)
+		}
+		stop()
+		counts := map[string]int{}
+		for _, delivery := range cutoverMessages(deliveries) {
+			for _, server := range []string{localReport.Server, remote.server} {
+				if strings.Contains(delivery.text, "trivy:"+server) {
+					counts[server]++
+					t.Logf("captured missed-slot delivery: %s", delivery.text)
+				}
+			}
+		}
+		if counts[localReport.Server] != 1 || counts[remote.server] != 1 {
+			t.Errorf("missed-slot deliveries = %v", counts)
 		}
 	})
 }
