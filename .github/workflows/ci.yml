@@ -127,7 +127,34 @@ jobs:
 
       - name: Run tests
         if: runner.os != 'Linux'
+        env:
+          # Fuller stacks if a fatal runtime error returns (#605).
+          GOTRACEBACK: system
         run: go test -count=1 ./...
+
+  # #605: a Windows GC fault that Linux -race cannot see. Nightly/full only so
+  # pull request CI time stays unchanged.
+  race-windows:
+    needs: changes
+    if: needs.changes.outputs.scope == 'full' && needs.changes.outputs.go == 'true'
+    name: Race (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run race detector on SQLite-heavy packages
+        env:
+          CGO_ENABLED: '1'
+          GOTRACEBACK: system
+        shell: bash
+        run: go test -race -count=1 -timeout 900s ./internal/state ./internal/agent
 
   build:
     needs: changes
@@ -287,7 +314,7 @@ jobs:
 
   result:
     name: CI result
-    needs: [changes, lint, tests, build, harness, e2e, host-contract, lint-actions]
+    needs: [changes, lint, tests, race-windows, build, harness, e2e, host-contract, lint-actions]
     if: always()
     runs-on: ubuntu-latest
     steps:
