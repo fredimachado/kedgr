@@ -702,3 +702,83 @@ func TestInventoryRefusesMissingEvidence(t *testing.T) {
 		t.Fatal("unexpected newline in server")
 	}
 }
+
+func adoptedTaskInventory(labels map[string]string) (Inventory, *fakeDocker, trivy.Workload) {
+	w := trivy.Workload{Project: "shop", Environment: "prod", App: "legacy", Role: "web", Kind: "image"}
+	task := swarmLabels("svc-legacy", "legacy-web", "task-legacy-1", "", "", "", "")
+	for key, value := range labels {
+		task[key] = value
+	}
+	docker := &fakeDocker{}
+	docker.addRunning("ctr-adopted", "legacy/web:1.0", imgA, task)
+	inv := Inventory{Docker: docker, Ownership: func(context.Context) (trivy.Ownership, error) {
+		return trivy.Ownership{
+			Server: "agent", NodeID: "node-agent", Owners: []trivy.Owner{{Workload: w, ServiceID: "svc-legacy", ServiceName: "legacy-web"}},
+		}, nil
+	}}
+	return inv, docker, w
+}
+
+func TestInventoryAdoptedTaskChecksEachPresentLabel(t *testing.T) {
+	labels := [][2]string{{"kedgr.project", "shop"}, {"kedgr.environment", "prod"}, {"kedgr.app", "legacy"}, {"kedgr.role", "web"}}
+	for mask := 0; mask < 1<<len(labels); mask++ {
+		present := map[string]string{}
+		names := []string{}
+		for i, label := range labels {
+			if mask&(1<<i) != 0 {
+				present[label[0]] = label[1]
+				names = append(names, label[0])
+			}
+		}
+		name := strings.Join(names, "+")
+		if name == "" {
+			name = "no labels"
+		}
+		t.Run(name, func(t *testing.T) {
+			inv, docker, w := adoptedTaskInventory(present)
+			got, err := inv.Current(t.Context())
+			want := []trivy.RunningPair{{Workload: w, ImageID: imgA}}
+			if err != nil || !slices.Equal(got.Pairs, want) {
+				t.Fatalf("matching partial labels %v: pairs %+v, want %+v; error %v", present, got.Pairs, want, err)
+			}
+			if docker.inspectCalls != 1 || docker.imageCalls != 1 {
+				t.Fatalf("matching task was not independently inspected: %d containers, %d images", docker.inspectCalls, docker.imageCalls)
+			}
+		})
+	}
+}
+
+func TestInventoryAdoptedTaskRefusesConflictingPartialLabels(t *testing.T) {
+	for _, key := range []string{"kedgr.project", "kedgr.environment", "kedgr.app", "kedgr.role"} {
+		for _, value := range []string{"other", ""} {
+			t.Run(key+"="+value, func(t *testing.T) {
+				inv, docker, _ := adoptedTaskInventory(map[string]string{key: value})
+				got, err := inv.Current(t.Context())
+				if err != nil || got.Pairs == nil || len(got.Pairs) != 0 {
+					t.Fatalf("conflicting partial label %s=%q: pairs %+v, error %v", key, value, got.Pairs, err)
+				}
+				if docker.inspectCalls != 0 || docker.imageCalls != 0 {
+					t.Fatalf("conflicting task reached inspect: %d/%d", docker.inspectCalls, docker.imageCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestInventoryAdoptedTaskRechecksPartialLabelsOnInspect(t *testing.T) {
+	for _, label := range [][2]string{{"kedgr.project", "shop"}, {"kedgr.environment", "prod"}, {"kedgr.app", "legacy"}, {"kedgr.role", "web"}} {
+		for _, conflict := range []string{"other", ""} {
+			t.Run(label[0]+"="+conflict, func(t *testing.T) {
+				inv, docker, _ := adoptedTaskInventory(map[string]string{label[0]: label[1]})
+				inspected := docker.containers["ctr-adopted"]
+				inspected.Labels = swarmLabels("svc-legacy", "legacy-web", "task-legacy-1", "", "", "", "")
+				inspected.Labels[label[0]] = conflict
+				docker.containers["ctr-adopted"] = inspected
+				got, err := inv.Current(t.Context())
+				if !errors.Is(err, errInvalidInventory) || len(got.Pairs) != 0 || docker.inspectCalls != 1 {
+					t.Fatalf("conflicting inspect published success: pairs %+v, error %v, inspect calls %d", got.Pairs, err, docker.inspectCalls)
+				}
+			})
+		}
+	}
+}

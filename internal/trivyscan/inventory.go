@@ -280,10 +280,11 @@ func matchContainer(labels map[string]string, swarmByID, composeByProject map[st
 func consistentKedgrLabels(labels map[string]string, w trivy.Workload, checkRole bool) bool {
 	proj, hasProj := labels[scope.LabelProject]
 	env, hasEnv := labels[scope.LabelEnvironment]
-	if hasProj != hasEnv {
-		return false
-	}
-	if hasProj && (proj != w.Project || env != w.Environment) {
+	if checkRole {
+		if hasProj && proj != w.Project || hasEnv && env != w.Environment {
+			return false
+		}
+	} else if hasProj != hasEnv || hasProj && (proj != w.Project || env != w.Environment) {
 		return false
 	}
 	if app, hasApp := labels["kedgr.app"]; hasApp && app != w.App {
