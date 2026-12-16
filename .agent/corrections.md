@@ -688,3 +688,11 @@
 - Proven: The failed-refresh case showed overdue in both the stored monitor detail and notification before the fix. Restoring deadline-first ordering fails both assertions; failure-first ordering shows disconnected and passes.
 - Existing violations: 1 shared health decision fixed, 0 baselined. All Trivy cluster checks use that decision.
 - Follow-up: none.
+
+## 2026-12-16: Exercise schedule changes through real setup
+- Rule: In Trivy schedule integration coverage, change saved hours through setup on both servers and cross the old deadline with active alert receivers, because worker-only tests do not prove setup, restart and exchange propagation.
+- Level: 2. Setup, timers and notifications are runtime behavior, enforced by an end-to-end phase rather than a type or text-only source guard.
+- Enforced by: The hour-11-to-23 phase in test/e2e/scenarios/117-trivy-cluster.sh, including both persisted configs, worker subscriptions, reports, scan counts and independent receiver counts.
+- Proven: On lane d, bypassing saved-report rescheduling reaches the new old-deadline assertion and fails with both hosts warning, retaining next run 11:00 despite saved hour 23 (run.sh exit 1). The production branch passes scenario 117, including no extra scans or health notifications and both new 23:00 reports (run.sh exit 0).
+- Existing violations: 1 missing scenario phase added, 0 baselined. Existing deterministic earlier-hour, timezone and overdue restart controls remain in the worker tests.
+- Follow-up: none. The phase completes an authenticated ownership exchange after setup restarts the node before crossing the first scan boundary.
