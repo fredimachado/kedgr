@@ -362,6 +362,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			break
 		}
+		if msg.gen != m.detail.checksGen {
+			break
+		}
 		delete(m.status.inflight, "checks")
 		if msg.err != "" {
 			m.detail.checksErr = "checks unavailable"

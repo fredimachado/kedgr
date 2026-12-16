@@ -9,6 +9,7 @@ import (
 )
 
 type checksMsg struct {
+	gen    int
 	rows   []api.CheckState
 	target *detailModel
 	err    string
@@ -34,16 +35,18 @@ func (m *Model) detailChecks() tea.Cmd {
 	if _, managed := actionTarget(d.app); !managed || d.app.AppKey == "" {
 		return nil
 	}
+	d.checksGen++
+	gen := d.checksGen
 	fetch := m.c.fetchChecks()
 	return m.start("checks", func() tea.Msg {
 		switch msg := fetch().(type) {
 		case checksMsg:
-			msg.target = d
+			msg.target, msg.gen = d, gen
 			return msg
 		case errMsg:
-			return checksMsg{target: d, err: msg.text}
+			return checksMsg{target: d, gen: gen, err: msg.text}
 		}
-		return checksMsg{target: d, err: "checks unavailable"}
+		return checksMsg{target: d, gen: gen, err: "checks unavailable"}
 	})
 }
 

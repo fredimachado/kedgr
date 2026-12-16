@@ -23,6 +23,7 @@ type detailModel struct {
 	histErr    string
 	checks     []api.CheckState
 	checksErr  string
+	checksGen  int
 }
 
 func newDetail(app api.App) *detailModel {

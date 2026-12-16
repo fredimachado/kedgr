@@ -28,7 +28,7 @@ func TestDetailShowsOnlySelectedWorkloadFindings(t *testing.T) {
 					{Name: "vulnerabilities:custom-project/web", State: "critical", Detail: "DOCKER_NAME"},
 					{Name: "probe:api/web", State: "critical", Detail: "OTHER_CHECK"},
 				}
-				send(m, checksMsg{rows: rows, target: m.detail})
+				send(m, checksMsg{rows: rows, target: m.detail, gen: m.detail.checksGen})
 				screen := plain(m)
 				borderIntact(t, "vulnerabilities", screen, size.w, size.h)
 				lines := m.detail.vulnerabilityLines(m.st, size.w-4)
@@ -54,21 +54,21 @@ func TestDetailShowsOnlySelectedWorkloadFindings(t *testing.T) {
 				// The same app can be closed and reopened while its old request is in flight.
 				old := m.detail
 				keys(m, "esc", "enter")
-				send(m, checksMsg{rows: rows, target: m.detail})
-				send(m, checksMsg{rows: []api.CheckState{}, target: old})
+				send(m, checksMsg{rows: rows, target: m.detail, gen: m.detail.checksGen})
+				send(m, checksMsg{rows: []api.CheckState{}, target: old, gen: old.checksGen})
 				if len(m.detail.checks) != len(rows) {
 					t.Fatal("obsolete response cleared current findings")
 				}
-				send(m, checksMsg{target: old, err: "old failure"})
+				send(m, checksMsg{target: old, gen: old.checksGen, err: "old failure"})
 				if m.detail.checksErr != "" {
 					t.Fatal("obsolete failure applied to current detail")
 				}
-				send(m, checksMsg{target: m.detail, err: "unavailable"})
+				send(m, checksMsg{target: m.detail, gen: m.detail.checksGen, err: "unavailable"})
 				text = stripANSIForTest(strings.Join(m.detail.vulnerabilityLines(m.st, size.w-4), "\n"))
 				if !strings.Contains(text, "unavailable") || !strings.Contains(text, "CVE-2026-0001") {
 					t.Fatalf("failed fetch cleared findings: %s", text)
 				}
-				send(m, checksMsg{target: m.detail, rows: []api.CheckState{}})
+				send(m, checksMsg{target: m.detail, gen: m.detail.checksGen, rows: []api.CheckState{}})
 				if m.detail.checksErr != "" {
 					t.Fatal("successful fetch kept old failure")
 				}
@@ -127,4 +127,96 @@ func TestVulnerabilityCheckReadWire(t *testing.T) {
 			t.Fatalf("invalid wire accepted: %+v", got)
 		}
 	}
+}
+
+func checksOrderModel(t *testing.T) (*Model, *atomic.Value, <-chan time.Time) {
+	t.Helper()
+	payload := &atomic.Value{}
+	payload.Store(`[{"name":"vulnerabilities:api/web","state":"critical","detail":"CVE-2026-9000 previous finding"}]`)
+	c, _ := agentServer(t, map[string]http.HandlerFunc{
+		"/v1/projects/demo/environments/prod/checks":      func(w http.ResponseWriter, r *http.Request) { jsonReply(payload.Load().(string))(w, r) },
+		"/v1/projects/demo/environments/prod/apps":        jsonReply(`[]`),
+		"/v1/projects/demo/environments/prod/history/api": jsonReply(`[]`),
+		"/v1/projects/demo/environments/prod/lock":        jsonReply(`{"locked":false}`),
+		"/v1/projects/demo/environments/prod/approvals":   jsonReply(`[]`),
+		"/v1/projects/demo/environments/prod/agent":       jsonReply(`{}`),
+	})
+	m := loadedModel(t, 120, 40)
+	m.c = c
+	m.status.spinning = true
+	watchdog := time.NewTimer(time.Minute)
+	t.Cleanup(func() { watchdog.Stop() })
+	_, cmd := m.Update(keypress("enter"))
+	send(m, expand(t, cmd, watchdog.C)...)
+	assertOrderedChecks(t, m, "CVE-2026-9000", false)
+	return m, payload, watchdog.C
+}
+
+func assertOrderedChecks(t *testing.T, m *Model, advisory string, unavailable bool) {
+	t.Helper()
+	screen := plain(m)
+	t.Logf("captured detail after update: %s", strings.Join(m.detail.vulnerabilityLines(m.st, 116), "\n"))
+	if len(m.detail.checks) != 1 || !strings.Contains(m.detail.checks[0].Detail, advisory) || !strings.Contains(screen, advisory) {
+		t.Errorf("current finding %s lost: rows %+v; screen:\n%s", advisory, m.detail.checks, screen)
+	}
+	if (m.detail.checksErr != "") != unavailable || strings.Contains(screen, "unavailable") != unavailable {
+		t.Errorf("unavailable = %q, want %t; screen:\n%s", m.detail.checksErr, unavailable, screen)
+	}
+}
+
+func TestDetailChecksNewestRequestWins(t *testing.T) {
+	m, payload, watchdog := checksOrderModel(t)
+	older, newer := m.detailChecks(), m.detailChecks()
+	payload.Store(`[]`)
+	oldResult := expand(t, older, watchdog)
+	payload.Store(`[{"name":"vulnerabilities:api/web","state":"critical","detail":"CVE-2026-9001 newer finding"}]`)
+	newResult := expand(t, newer, watchdog)
+	send(m, newResult...)
+	assertOrderedChecks(t, m, "CVE-2026-9001", false)
+	send(m, oldResult...)
+	assertOrderedChecks(t, m, "CVE-2026-9001", false)
+}
+
+func TestDetailChecksObsoleteErrorCannotFinishRefresh(t *testing.T) {
+	m, payload, watchdog := checksOrderModel(t)
+	older, newer := m.detailChecks(), m.detailChecks()
+	payload.Store(`{"checks":[]}`)
+	oldResult := expand(t, older, watchdog)
+	send(m, oldResult...)
+	assertOrderedChecks(t, m, "CVE-2026-9000", false)
+	if !m.status.inflight["checks"] {
+		t.Error("obsolete error finished the newer refresh")
+	}
+	payload.Store(`[{"name":"vulnerabilities:api/web","state":"critical","detail":"CVE-2026-9001 newer finding"}]`)
+	send(m, expand(t, newer, watchdog)...)
+	assertOrderedChecks(t, m, "CVE-2026-9001", false)
+	if m.status.inflight["checks"] {
+		t.Error("newest response left refresh in flight")
+	}
+}
+
+func TestDetailChecksLateErrorCannotReplaceNewSuccess(t *testing.T) {
+	m, payload, watchdog := checksOrderModel(t)
+	older, newer := m.detailChecks(), m.detailChecks()
+	payload.Store(`{"checks":[]}`)
+	oldResult := expand(t, older, watchdog)
+	payload.Store(`[{"name":"vulnerabilities:api/web","state":"critical","detail":"CVE-2026-9001 newer finding"}]`)
+	newResult := expand(t, newer, watchdog)
+	send(m, newResult...)
+	assertOrderedChecks(t, m, "CVE-2026-9001", false)
+	send(m, oldResult...)
+	assertOrderedChecks(t, m, "CVE-2026-9001", false)
+}
+
+func TestDetailChecksNewestErrorPreservesRows(t *testing.T) {
+	m, payload, watchdog := checksOrderModel(t)
+	older, newer := m.detailChecks(), m.detailChecks()
+	payload.Store(`[]`)
+	oldResult := expand(t, older, watchdog)
+	payload.Store(`{"checks":[]}`)
+	newResult := expand(t, newer, watchdog)
+	send(m, newResult...)
+	assertOrderedChecks(t, m, "CVE-2026-9000", true)
+	send(m, oldResult...)
+	assertOrderedChecks(t, m, "CVE-2026-9000", true)
 }

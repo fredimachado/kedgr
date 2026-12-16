@@ -115,13 +115,13 @@ func TestDetailGolden(t *testing.T) {
 			t.Fatalf("detail not opened")
 		}
 		send(m, historyMsg{app: "api", rows: fixtureHistory()})
-		send(m, checksMsg{target: m.detail, rows: []api.CheckState{{Name: "vulnerabilities:api/web", State: "critical", Detail: "1 critical, 0 high; CVE-2026-0001 openssl 1.1.1 (fix 1.1.2) [worker]"}}})
+		send(m, checksMsg{target: m.detail, gen: m.detail.checksGen, rows: []api.CheckState{{Name: "vulnerabilities:api/web", State: "critical", Detail: "1 critical, 0 high; CVE-2026-0001 openssl 1.1.1 (fix 1.1.2) [worker]"}}})
 		golden(t, "detail-"+s.name, plain(m))
 	}
 	m := loadedModel(t, 120, 40)
 	keys(m, "down", "enter")
 	send(m, historyMsg{app: m.detail.path, rows: fixtureHistory()})
-	send(m, checksMsg{target: m.detail, rows: []api.CheckState{{Name: "vulnerabilities:blog/web", State: "warning", Detail: "0 critical, 1 high; CVE-2026-0002 zlib 1.2.1 (fix 1.2.2) [agent]"}}})
+	send(m, checksMsg{target: m.detail, gen: m.detail.checksGen, rows: []api.CheckState{{Name: "vulnerabilities:blog/web", State: "warning", Detail: "0 critical, 1 high; CVE-2026-0002 zlib 1.2.1 (fix 1.2.2) [agent]"}}})
 	golden(t, "detail-worker-120x40", plain(m))
 	keys(m, "esc")
 	if m.detail != nil {
