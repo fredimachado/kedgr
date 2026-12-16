@@ -655,6 +655,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	}
 
 	owners := mergeOwners(read.Servers)
+	gaps := append(slices.Clone(read.Gaps), trivyTaskGaps(colCtx, eng.Cluster(), owners, read.Servers)...)
 	prevForMerge := prev
 	if !hasPrev {
 		prevForMerge = trivy.Checkpoint{}
@@ -668,7 +669,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	next, err := trivy.Merge(prevForMerge, trivy.Evidence{
 		Servers:           observations,
 		Owners:            owners,
-		Gaps:              read.Gaps,
+		Gaps:              gaps,
 		OwnershipComplete: read.Complete,
 	}, now)
 	if err != nil {

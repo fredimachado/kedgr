@@ -200,6 +200,47 @@ func (h *Host) trivyOwnership(ctx context.Context) ownershipRead {
 	return read
 }
 
+func trivyTaskGaps(ctx context.Context, cl engine.Cluster, owners []trivy.Owner, servers map[string]serverOwnership) []trivy.Gap {
+	byService := map[string][]trivy.Owner{}
+	for _, owner := range owners {
+		if owner.Workload.Kind == "image" && owner.ServiceID != "" {
+			byService[owner.ServiceID] = append(byService[owner.ServiceID], owner)
+		}
+	}
+	serviceIDs := make([]string, 0, len(byService))
+	for id := range byService {
+		serviceIDs = append(serviceIDs, id)
+	}
+	slices.Sort(serviceIDs)
+	var gaps []trivy.Gap
+	for _, id := range serviceIDs {
+		addGap := func(nodeID, reason string) {
+			for _, owner := range byService[id] {
+				gaps = append(gaps, trivy.Gap{Workload: owner.Workload, NodeID: nodeID, Reason: reason})
+			}
+		}
+		tasks, err := cl.ServiceTasks(ctx, id)
+		if err != nil {
+			addGap("", "task inventory unavailable")
+			continue
+		}
+		for _, task := range tasks {
+			if task.ServiceID != id || task.ID == "" || task.State == "" || (task.State == "running" && task.NodeID == "") {
+				addGap("", "task inventory unavailable")
+				continue
+			}
+			if task.State != "running" {
+				continue
+			}
+			if _, registered := servers[task.NodeID]; !registered {
+				addGap(task.NodeID, "unregistered swarm node")
+			}
+		}
+	}
+	slices.SortFunc(gaps, compareGap)
+	return slices.CompactFunc(gaps, func(a, b trivy.Gap) bool { return compareGap(a, b) == 0 })
+}
+
 func resolveComposePlacement(
 	where manifest.Where,
 	w trivy.Workload,

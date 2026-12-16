@@ -283,6 +283,8 @@ type trivyTestCluster struct {
 	services    map[string]engine.ServiceSnapshot
 	serviceErrs map[string]error
 	tasks       map[string][]engine.ServiceTask
+	taskErrs    map[string]error
+	taskCalls   []string
 }
 
 func (c *trivyTestCluster) Nodes(context.Context) ([]engine.Node, error) {
@@ -307,7 +309,8 @@ func (c *trivyTestCluster) InspectService(_ context.Context, name string) (engin
 func (c *trivyTestCluster) ServiceTasks(_ context.Context, svcID string) ([]engine.ServiceTask, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return slices.Clone(c.tasks[svcID]), nil
+	c.taskCalls = append(c.taskCalls, svcID)
+	return slices.Clone(c.tasks[svcID]), c.taskErrs[svcID]
 }
 
 func (c *trivyTestCluster) SwarmApps(context.Context) ([]api.App, map[string]string, error) {
@@ -2802,5 +2805,200 @@ func TestCollectorUsesResolvedNameWithoutNewReport(t *testing.T) {
 		if !complete || !found {
 			t.Errorf("renamed cluster check missing: complete %t, found %t", complete, found)
 		}
+	})
+}
+
+func trivyTaskCoverageHost(t *testing.T, webRunning bool) (*Host, *trivyTestCluster, *trivySyncHost) {
+	t.Helper()
+	env := scope.ID{Project: "shop", Environment: "prod"}
+	sh, f := hostedFile(t, env)
+	hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+	f.Server = "box"
+	f.Cluster.Trivy = &trivy.Config{Hour: hour}
+	local := newTrivySyncHost("node1aaaaaaaaaaaaaaaaaaaa")
+	local.setRunning("control", trivyImgC, swarmLabels(env, "api", "control", "svc-control", "shop-prod-api-control", "task-control"))
+	if webRunning {
+		local.setRunning("web", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-web"))
+	}
+	cl := &trivyTestCluster{nodes: []engine.Node{
+		{ID: local.nodeID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}},
+		{ID: "node2bbbbbbbbbbbbbbbbbbbb", Hostname: "outside", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "outside"}},
+		{ID: "node3cccccccccccccccccccc", Hostname: "outside2", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "outside2"}},
+	}, services: map[string]engine.ServiceSnapshot{"shop-prod-api-web": serviceSnap("svc-web", "shop-prod-api-web"), "shop-prod-api-control": serviceSnap("svc-control", "shop-prod-api-control")}, tasks: map[string][]engine.ServiceTask{}, taskErrs: map[string]error{}}
+	hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh.Engine = engine.Assemble(cl, hs)
+	h, err := Open(sh, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Close)
+	recordStoredReleases(t, h.runtimes[env].deployment.Store, "r1", `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`, []state.Binding{
+		{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+		{App: "api", Role: "control", Unit: 1, Name: "shop-prod-api-control", ServiceID: "svc-control"},
+	})
+	h.trivyScanner = newTrivyFakeScanner()
+	h.trivyLocation = time.UTC
+	h.initTrivy(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); h.trivyCol.local.Run(ctx) }()
+	t.Cleanup(func() { cancel(); waitEvent(t, done, "task coverage worker shutdown") })
+	h.trivyCol.collect(context.Background())
+	next, err := trivy.Next(hour, time.UTC, trivy.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := trivy.WaitUntil(context.Background(), next); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+	h.trivyCol.collect(context.Background())
+	cl.mu.Lock()
+	cl.taskCalls = nil
+	cl.mu.Unlock()
+	return h, cl, local
+}
+
+func assertTrivyTaskCoverage(t *testing.T, h *Host, cl *trivyTestCluster, want string) {
+	t.Helper()
+	h.trivyCol.collect(context.Background())
+	snap := h.trivyCol.snapshot()
+	web := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+	a, ok := findAssessment(snap, web)
+	if !ok || a.Severity() != want || a.Complete != (want == "ok") {
+		t.Errorf("task coverage web = %+v, want %s", a, want)
+	}
+	web.Role = "control"
+	if control, ok := findAssessment(snap, web); !ok || !control.Complete || control.Severity() != "ok" {
+		t.Errorf("task gap affected control: %+v", control)
+	}
+	cl.mu.Lock()
+	calls := slices.Clone(cl.taskCalls)
+	cl.taskCalls = nil
+	cl.mu.Unlock()
+	slices.Sort(calls)
+	if !slices.Equal(calls, []string{"svc-control", "svc-web"}) {
+		t.Errorf("manager task reads = %v, want one per live service", calls)
+	}
+}
+
+func TestCollectorUnregisteredRunningTaskPreventsOK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, cl, local := trivyTaskCoverageHost(t, true)
+		cl.mu.Lock()
+		cl.tasks["svc-web"] = []engine.ServiceTask{
+			{ID: "local", ServiceID: "svc-web", NodeID: local.nodeID, State: "running", DesiredState: "running", Image: "example/api:v1@" + trivyImgA},
+			{ID: "outside", ServiceID: "svc-web", NodeID: "node2bbbbbbbbbbbbbbbbbbbb", State: "running", DesiredState: "running", Image: "example/api:v2@" + trivyImgB},
+		}
+		cl.mu.Unlock()
+		assertTrivyTaskCoverage(t, h, cl, "unknown")
+		data, err := h.cluster.store.TrivyCheckpoint(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp, err := trivy.DecodeCheckpoint(data, trivy.Now().Add(trivy.ClockSkew))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cp.Coverage) != 1 || cp.Coverage[0].Server != "box" {
+			t.Errorf("unregistered task invented scanner coverage: %+v", cp.Coverage)
+		}
+		// Equal manager references cannot prove equal immutable images on two hosts.
+		cl.mu.Lock()
+		cl.tasks["svc-web"][1].Image = cl.tasks["svc-web"][0].Image
+		cl.mu.Unlock()
+		read := h.trivyOwnership(context.Background())
+		gaps := trivyTaskGaps(context.Background(), cl, mergeOwners(read.Servers), read.Servers)
+		wantGap := trivy.Gap{Workload: trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}, NodeID: "node2bbbbbbbbbbbbbbbbbbbb", Reason: "unregistered swarm node"}
+		if len(gaps) != 1 || gaps[0] != wantGap {
+			t.Errorf("task gap lost exact node or workload identity: %+v", gaps)
+		}
+		w := h.runtimes[scope.ID{Project: "shop", Environment: "prod"}].monitoring
+		checks, err := w.vulnerabilityChecks(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, check := range checks {
+			if check.Name() == "vulnerabilities:api/web" {
+				r := check.Run(context.Background())
+				t.Logf("captured uncovered workload check: %s: %s", r.State, r.Detail)
+				if r.State != "unknown" {
+					t.Errorf("uncovered task check = %+v", r)
+				}
+			}
+		}
+	})
+}
+
+func TestTrivyTaskGapsUseActualRunningState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, cl, _ := trivyTaskCoverageHost(t, true)
+		for _, tc := range []struct{ state, desired, want string }{{"running", "shutdown", "unknown"}, {"complete", "running", "ok"}, {"shutdown", "shutdown", "ok"}} {
+			t.Logf("actual %s, desired %s", tc.state, tc.desired)
+			cl.mu.Lock()
+			cl.tasks["svc-web"] = []engine.ServiceTask{{ID: "old-task", ServiceID: "svc-web", NodeID: "node2bbbbbbbbbbbbbbbbbbbb", State: tc.state, DesiredState: tc.desired}}
+			cl.mu.Unlock()
+			assertTrivyTaskCoverage(t, h, cl, tc.want)
+		}
+	})
+}
+
+func TestTrivyTaskReadFailureIsScoped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, cl, local := trivyTaskCoverageHost(t, true)
+		for _, name := range []string{"read_error", "missing_node", "mismatched_service", "missing_id", "missing_state", "nil_success", "empty_success"} {
+			t.Logf("task result case %s", name)
+			task := engine.ServiceTask{ID: "task", ServiceID: "svc-web", NodeID: local.nodeID, State: "running"}
+			want := "unknown"
+			cl.mu.Lock()
+			delete(cl.taskErrs, "svc-web")
+			switch name {
+			case "read_error":
+				cl.taskErrs["svc-web"] = errors.New("private task diagnostic")
+			case "missing_node":
+				task.NodeID = ""
+			case "mismatched_service":
+				task.ServiceID = "svc-web-other"
+			case "missing_id":
+				task.ID = ""
+			case "missing_state":
+				task.State = ""
+			case "nil_success", "empty_success":
+				want = "ok"
+			}
+			cl.tasks["svc-web"] = []engine.ServiceTask{task}
+			if name == "nil_success" {
+				cl.tasks["svc-web"] = nil
+			}
+			if name == "empty_success" {
+				cl.tasks["svc-web"] = []engine.ServiceTask{}
+			}
+			cl.mu.Unlock()
+			assertTrivyTaskCoverage(t, h, cl, want)
+		}
+	})
+}
+
+func TestCollectorAllReplicasUnregisteredStayUnknown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, cl, local := trivyTaskCoverageHost(t, false)
+		cl.mu.Lock()
+		cl.tasks["svc-web"] = []engine.ServiceTask{{ID: "one", ServiceID: "svc-web", NodeID: "node2bbbbbbbbbbbbbbbbbbbb", State: "running"}, {ID: "two", ServiceID: "svc-web", NodeID: "node3cccccccccccccccccccc", State: "running"}}
+		cl.mu.Unlock()
+		assertTrivyTaskCoverage(t, h, cl, "unknown")
+		local.setRunning("web", trivyImgA, swarmLabels(scope.ID{Project: "shop", Environment: "prod"}, "api", "web", "svc-web", "shop-prod-api-web", "task-web"))
+		cl.mu.Lock()
+		cl.tasks["svc-web"][0].NodeID = local.nodeID
+		cl.taskCalls = nil
+		cl.mu.Unlock()
+		next := h.trivyCol.local.Snapshot().Next
+		if err := trivy.WaitUntil(context.Background(), next); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		assertTrivyTaskCoverage(t, h, cl, "unknown")
 	})
 }
