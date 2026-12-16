@@ -269,18 +269,19 @@ func validateEvidenceInputs(ev Evidence) error {
 
 func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Coverage, hasPrevV bool, identityReqAfter time.Time, owners []Owner, now time.Time) serverState {
 	st := serverState{
-		server:         obs.Server,
-		nodeID:         obs.NodeID,
-		prevServerName: obs.Server,
-		hasContrib:     hasPrevC,
-		contrib:        cloneContribution(prevC),
-		currentPairs:   map[Workload]map[string]bool{},
-		assessedPairs:  map[RunningPair][]Finding{},
+		server:        obs.Server,
+		nodeID:        obs.NodeID,
+		hasContrib:    hasPrevC,
+		currentPairs:  map[Workload]map[string]bool{},
+		assessedPairs: map[RunningPair][]Finding{},
 	}
 	if hasPrevV {
 		st.prevServerName = prevV.Server
 	} else if hasPrevC {
 		st.prevServerName = prevC.Server
+	}
+	if hasPrevC {
+		st.contrib = renamedContribution(prevC, obs.Server)
 	}
 
 	comparison := prevV
@@ -377,7 +378,7 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 			st.invValid = false
 			st.currentPairs = map[Workload]map[string]bool{}
 		} else {
-			if wasFailed && (nextPassed || obs.Server != st.prevServerName) && observedSlot.After(reqAfter) {
+			if wasFailed && nextPassed && observedSlot.After(reqAfter) {
 				reqAfter = observedSlot
 			}
 			applyValidReport(&st, *obs.Report, hasPrevC, prevC, observedSlot, wasFailed, reqAfter, lastSuccess, now)
@@ -659,13 +660,13 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 		}
 
 		anyInvUnavailable = true
-		if hasPrev {
+		if hasPrev && srv.hasContrib && srv.prevServerName != "" {
 			for _, af := range prev.Findings {
-				if slices.Contains(af.Servers, srv.prevServerName) || slices.Contains(af.Servers, srv.server) {
+				if slices.Contains(af.Servers, srv.prevServerName) {
 					addFinding(af.ImageID, af.Finding, srv.server)
 				}
 			}
-		} else if srv.hasContrib {
+		} else if !hasPrev && srv.hasContrib {
 			for pair, repFindings := range srv.assessedPairs {
 				if pair.Workload != w {
 					continue
@@ -831,6 +832,13 @@ func cloneReport(r Report) Report {
 
 func cloneContribution(c Contribution) Contribution {
 	c.Report = cloneReport(c.Report)
+	return c
+}
+
+func renamedContribution(c Contribution, server string) Contribution {
+	c = cloneContribution(c)
+	c.Server = server
+	c.Report.Server = server
 	return c
 }
 

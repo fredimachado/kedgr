@@ -2676,3 +2676,131 @@ func TestCollectorUpgradeWhileRemoteScanIsRunning(t *testing.T) {
 		}
 	})
 }
+
+func TestCollectorUsesResolvedNameWithoutNewReport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		_, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+		const localID, remoteID = "node1aaaaaaaaaaaaaaaaaaaa", "node2bbbbbbbbbbbbbbbbbbbb"
+		local := newTrivySyncHost(localID)
+		local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+		remote := startTrivyTestNode(t, "worker1", remoteID, *f.Cluster.Trivy, time.UTC)
+		remote.docker.setRunning("ctr-remote", trivyImgB, swarmLabels(env, "api", "worker", "svc-worker", "shop-prod-api-worker", "task-2"))
+		cl := &trivyTestCluster{
+			nodes: []engine.Node{
+				{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}},
+				{ID: remoteID, Hostname: "worker1", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker1"}},
+			},
+			services: map[string]engine.ServiceSnapshot{
+				"shop-prod-api-web":    serviceSnap("svc-web", "shop-prod-api-web"),
+				"shop-prod-api-worker": serviceSnap("svc-worker", "shop-prod-api-worker"),
+			},
+		}
+		var failDial atomic.Bool
+		openHost := func() *Host {
+			t.Helper()
+			hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hs.RegisterForTest(engine.Remote{NodeID: remoteID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: remote.token}, func(ctx context.Context) (net.Conn, error) {
+				if failDial.Load() {
+					return nil, context.DeadlineExceeded
+				}
+				return remote.dial(ctx)
+			})
+			h, err := Open(Shared{Engine: engine.Assemble(cl, hs)}, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(h.Close)
+			h.trivyScanner = newTrivyFakeScanner()
+			h.trivyLocation = time.UTC
+			return h
+		}
+		h := openHost()
+		recordStoredReleases(t, h.runtimes[env].deployment.Store, "r1", `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+			{App: "api", Role: "worker", Unit: 1, Name: "shop-prod-api-worker", ServiceID: "svc-worker"},
+		})
+		h.initTrivy(ctx)
+		workerCtx, cancelWorker := context.WithCancel(ctx)
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			h.trivyCol.local.Run(workerCtx)
+		}()
+		defer func() { cancelWorker(); <-workerDone }()
+		h.trivyCol.collect(ctx)
+		slot, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(ctx, slot); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h.trivyCol.collect(ctx)
+		initial := h.trivyCol.snapshot()
+		cov, ok := findCoverage(initial, remoteID)
+		if !ok || cov.Status != trivy.Succeeded {
+			t.Fatalf("initial coverage = %+v, want succeeded", cov)
+		}
+		if err := h.cluster.store.PutServer(ctx, remoteID, netip.MustParseAddrPort("127.0.0.1:7711"), remote.token); err != nil {
+			t.Fatal(err)
+		}
+		lastSuccess, previousHash := cov.LastSuccess, cov.ReportHash
+		cl.mu.Lock()
+		cl.nodes[1].Hostname = "renamed-worker"
+		cl.nodes[1].Labels = map[string]string{"kedgr.server": "renamed-worker"}
+		cl.mu.Unlock()
+		failDial.Store(true)
+		h.trivyCol.collect(ctx)
+		data, err := h.cluster.store.TrivyCheckpoint(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp, err := trivy.DecodeCheckpoint(data, trivy.Now().Add(trivy.ClockSkew))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cov, ok = findCoverage(cp, remoteID)
+		if !ok || cov.Server != "renamed-worker" || cov.Status != trivy.Failed || cov.ReportHash != previousHash || !cov.LastSuccess.Equal(lastSuccess) {
+			t.Errorf("stored resolved coverage = %+v", cov)
+		}
+		foundContribution := false
+		for _, c := range cp.Contributions {
+			if c.NodeID == remoteID {
+				foundContribution = true
+				if c.Server != "renamed-worker" || c.Report.Server != "renamed-worker" {
+					t.Errorf("stored contribution kept old name: %+v", c)
+				}
+			}
+		}
+		if !foundContribution {
+			t.Error("renamed contribution was lost")
+		}
+		checks, complete := h.cluster.trivyChecks()
+		found := false
+		for _, check := range checks {
+			if check.Name() == "trivy:worker1" {
+				t.Error("cluster check kept previous registration name")
+			}
+			if check.Name() == "trivy:renamed-worker" {
+				found = true
+				result := check.Run(ctx)
+				t.Logf("captured renamed cluster check: %s: %s", result.State, result.Detail)
+				if result.State != "warning" || !strings.Contains(result.Detail, cov.LastSuccess.UTC().Format(time.RFC3339)) {
+					t.Errorf("renamed cluster check lost same-node evidence: %+v", result)
+				}
+			}
+		}
+		if !complete || !found {
+			t.Errorf("renamed cluster check missing: complete %t, found %t", complete, found)
+		}
+	})
+}
