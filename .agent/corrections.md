@@ -656,3 +656,11 @@
 - Proven: The skip-metadata-repair mutation fails the new agent and worker phases on lane c; the link-following probe mutation passes real repair, then fails the symlink refusal on lane c.
 - Existing violations: 2 scenario coverage gaps fixed, 0 baselined.
 - Follow-up: none.
+## 2026-12-16: Exercise complete Trivy setup target coverage
+
+- Rule: Cluster setup scenarios prove repeated ELF selection and authoritative registration coverage because agent-only success can leave an omitted worker unchanged.
+- Level: 2. The installed-binary and remote-state contracts need real setup runs.
+- Enforced by: 117-trivy-cluster repeated native/foreign ELF setup and live/dry incomplete-manifest checks with configuration hashes and download counters.
+- Proven: Restoring scalar --binary selection fails the foreign-last setup on lane c. Skipping registration coverage passes native ELF selection, then fails the agent-only enable refusal on lane c.
+- Existing violations: 2 scenario coverage gaps fixed, 0 baselined.
+- Follow-up: none.
