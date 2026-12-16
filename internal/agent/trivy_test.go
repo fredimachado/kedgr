@@ -2987,7 +2987,7 @@ func TestCollectorUnregisteredRunningTaskPreventsOK(t *testing.T) {
 func TestTrivyTaskGapsUseActualRunningState(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, cl, _ := trivyTaskCoverageHost(t, true)
-		for _, tc := range []struct{ state, desired, want string }{{"running", "shutdown", "unknown"}, {"complete", "running", "ok"}, {"shutdown", "shutdown", "ok"}} {
+		for _, tc := range []struct{ state, desired, want string }{{"running", "shutdown", "unknown"}, {"invalid", "running", "unknown"}, {"complete", "running", "ok"}, {"shutdown", "shutdown", "ok"}} {
 			t.Logf("actual %s, desired %s", tc.state, tc.desired)
 			cl.mu.Lock()
 			cl.tasks["svc-web"] = []engine.ServiceTask{{ID: "old-task", ServiceID: "svc-web", NodeID: "node2bbbbbbbbbbbbbbbbbbbb", State: tc.state, DesiredState: tc.desired}}
@@ -3467,6 +3467,83 @@ func TestCollectorRetirementRejectsMalformedTaskLists(t *testing.T) {
 				assertRetirement(t, h, w, false)
 			})
 		}
+	}
+}
+
+// unknownStateTasks serves one matching task whose actual state is state.
+func unknownStateTasks(t *testing.T, state *atomic.Value) engine.Cluster {
+	t.Helper()
+	return inventoryEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/tasks") {
+			_, _ = fmt.Fprintf(w, `[{"ID":"task1","ServiceID":"service1","NodeID":"outside","DesiredState":"shutdown","Status":{"State":%q},"Spec":{}}]`, state.Load().(string))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}).Cluster()
+}
+
+func TestTrivyTaskGapsRejectUnknownTaskState(t *testing.T) {
+	var state atomic.Value
+	state.Store("invalid")
+	real := unknownStateTasks(t, &state)
+	w := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+	owners := []trivy.Owner{{Workload: w, ServiceID: "service1", ServiceName: "shop-prod-api-web"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	tasks, err := real.ServiceTasks(ctx, "service1")
+	if err != nil || len(tasks) != 1 || tasks[0].State != "invalid" {
+		t.Fatalf("decoded tasks = %#v, %v", tasks, err)
+	}
+	gaps := trivyTaskGaps(ctx, real, owners, map[string]serverOwnership{})
+	if want := []trivy.Gap{{Workload: w, Reason: "task inventory unavailable"}}; !slices.Equal(gaps, want) {
+		t.Errorf("unknown task state gaps = %+v, want %+v", gaps, want)
+	}
+	state.Store("shutdown")
+	if gaps := trivyTaskGaps(ctx, real, owners, map[string]serverOwnership{}); len(gaps) != 0 {
+		t.Errorf("known stopped task gaps = %+v", gaps)
+	}
+}
+
+func TestCollectorRetirementRejectsUnknownTaskState(t *testing.T) {
+	for _, live := range []bool{true, false} {
+		t.Run(fmt.Sprintf("live_%t", live), func(t *testing.T) {
+			var state atomic.Value
+			state.Store("invalid")
+			h, cl, _, w, _ := retirementTestHost(t, false)
+			cl.taskReader = unknownStateTasks(t, &state)
+			if live {
+				cl.services["adopted-service"] = serviceSnap("service1", "adopted-service")
+			}
+			assertRetirement(t, h, w, false)
+			state.Store("shutdown")
+			assertRetirement(t, h, w, true)
+		})
+	}
+}
+
+func TestCollectorRetirementRejectsUnknownContainerState(t *testing.T) {
+	h, _, local, w, _ := retirementTestHost(t, true)
+	healthy := newTrivySyncHost(local.nodeID)
+	healthy.containers = []engine.InventoryContainer{}
+	h.trivyCol.local.Inventory.Docker = healthy
+	for _, tc := range []struct {
+		state   string
+		retired bool
+	}{{"invalid", false}, {"exited", true}} {
+		daemon, err := inventoryEngine(t, func(rw http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(rw, `[{"Id":"container1","State":%q,"Labels":{"com.docker.compose.project":"custom-project","com.docker.compose.service":"web"}}]`, tc.state)
+		}).Hosts().Host(context.Background(), "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		containers, err := daemon.InventoryContainers(ctx)
+		cancel()
+		if err != nil || len(containers) != 1 || containers[0].State != tc.state {
+			t.Fatalf("decoded containers = %#v, %v", containers, err)
+		}
+		local.containers = containers
+		assertRetirement(t, h, w, tc.retired)
 	}
 }
 

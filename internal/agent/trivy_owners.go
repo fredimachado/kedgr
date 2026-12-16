@@ -225,7 +225,7 @@ func trivyTaskGaps(ctx context.Context, cl engine.Cluster, owners []trivy.Owner,
 			continue
 		}
 		for _, task := range tasks {
-			if task.ServiceID != id || task.ID == "" || task.State == "" || (task.State == "running" && task.NodeID == "") {
+			if task.ServiceID != id || task.ID == "" || !knownTaskState(task.State) || (task.State == "running" && task.NodeID == "") {
 				addGap("", "task inventory unavailable")
 				continue
 			}
@@ -421,7 +421,7 @@ func (c *trivyCollector) retirementEvidence(ctx context.Context, previous trivy.
 					break
 				}
 				for _, task := range tasks {
-					if task.ServiceID != o.ServiceID || task.ID == "" || task.NodeID == "" || task.State == "" || task.State == "running" {
+					if task.ServiceID != o.ServiceID || task.ID == "" || task.NodeID == "" || !knownTaskState(task.State) || task.State == "running" {
 						absent = false
 						break
 					}
@@ -452,7 +452,7 @@ func (c *trivyCollector) retirementEvidence(ctx context.Context, previous trivy.
 					break
 				}
 				for _, container := range raw.containers {
-					if container.ID == "" || container.State == "" {
+					if container.ID == "" || !knownContainerState(container.State) {
 						absent = false
 						break
 					}
@@ -477,6 +477,26 @@ func (c *trivyCollector) retirementEvidence(ctx context.Context, previous trivy.
 		}
 	}
 	return checked, gaps
+}
+
+// knownTaskState and knownContainerState list Docker's states (API types
+// swarm.TaskState and container.ContainerState). Any other value is malformed
+// evidence: it proves neither that a workload runs nor that it stopped.
+func knownTaskState(state string) bool {
+	switch state {
+	case "new", "allocated", "pending", "assigned", "accepted", "preparing", "ready", "starting",
+		"running", "complete", "shutdown", "failed", "rejected", "remove", "orphaned":
+		return true
+	}
+	return false
+}
+
+func knownContainerState(state string) bool {
+	switch state {
+	case "created", "running", "paused", "restarting", "removing", "exited", "dead":
+		return true
+	}
+	return false
 }
 
 func trivyOwnerMatches(owner, workload trivy.Workload) bool {
