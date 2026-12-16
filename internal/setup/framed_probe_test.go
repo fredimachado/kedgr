@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -115,6 +116,28 @@ func TestFramedProbeRefusesV1WithoutSendingToken(t *testing.T) {
 func TestFramedProbeInstallsCurrentProbeWhenMissing(t *testing.T) {
 	const tok = "bty.install-probe-secret"
 	bin := elfFile(t, emX86)
+	for _, arch := range []string{"x86_64", "aarch64"} {
+		t.Run("agent source from raw "+arch, func(t *testing.T) {
+			x86, arm := elfFile(t, emX86), elfFile(t, emArm)
+			want, worker := x86, "aarch64"
+			if arch == "aarch64" {
+				want, worker = arm, "x86_64"
+			}
+			r := &framedProbeRunner{installSucceed: true, installBecomesV2: true, serversOut: `[]`}
+			s := &Session{agentR: r, agentFacts: &Facts{Arch: arch}, F: &Facts{Arch: worker}, Opts: Options{Binary: LocalBinaries(x86, arm)}}
+			if _, err := s.serversOnAgent(t.Context(), "127.0.0.1:7710", tok); err != nil {
+				t.Fatal(err)
+			}
+			if len(r.calls) != 4 || !bytes.Equal(r.calls[1].stdin, mustRead(t, want)) || len(r.calls[0].stdin) != 0 || len(r.calls[2].stdin) != 0 || string(r.calls[3].stdin) != tok+"\n"+ClusterSecretEnd {
+				t.Fatalf("wrong probe source or token ordering: %+v", r.calls)
+			}
+			for i := 0; i < 3; i++ {
+				if bytes.Contains(r.calls[i].stdin, []byte(tok)) || strings.Contains(r.calls[i].script, tok) {
+					t.Fatal("token sent before probe was verified")
+				}
+			}
+		})
+	}
 
 	t.Run("serversOnAgent installs v2 probe then sends framed token", func(t *testing.T) {
 		r := &framedProbeRunner{
@@ -126,7 +149,7 @@ func TestFramedProbeInstallsCurrentProbeWhenMissing(t *testing.T) {
 		s := &Session{
 			agentR:     r,
 			agentFacts: &Facts{Arch: "amd64"},
-			Opts:       Options{Project: "shop", Env: "p5", Binary: bin},
+			Opts:       Options{Project: "shop", Env: "p5", Binary: LocalBinaries(bin)},
 		}
 		rows, err := s.serversOnAgent(t.Context(), "127.0.0.1:7710", tok)
 		if err != nil {
@@ -165,7 +188,7 @@ func TestFramedProbeInstallsCurrentProbeWhenMissing(t *testing.T) {
 		s := &Session{
 			R:    r,
 			F:    &Facts{Arch: "amd64"},
-			Opts: Options{Project: "shop", Env: "p5", ListenIP: net.ParseIP("127.0.0.1"), ListenPort: 7710, Binary: bin},
+			Opts: Options{Project: "shop", Env: "p5", ListenIP: net.ParseIP("127.0.0.1"), ListenPort: 7710, Binary: LocalBinaries(bin)},
 		}
 		_, err := s.doctorOnServer(t.Context(), "127.0.0.1:7710", tok)
 		if err == nil || !strings.Contains(err.Error(), "kedgr-setup-probe/2") {

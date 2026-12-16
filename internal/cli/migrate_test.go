@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -550,7 +551,7 @@ func TestMigrateSessionOptions(t *testing.T) {
 	o := migrateSessionOptions(cmd, scope.ID{Project: "shop", Environment: "dev"}, migrateSourceEntry{store: store},
 		api.HandoffStatus{Network: "custom-x", Protected: true}, "/home/op/key")
 	if o.Network != "custom-x" || !o.Protected || o.KeyFile != "/home/op/key" || o.Project != "shop" || o.Env != "dev" || o.CLIConfig != "/tmp/c.json" ||
-		o.ListenIP.String() != "10.0.0.2" || o.ListenPort != 7711 || o.Binary != "/tmp/kedgr" || !o.NoInstallDocker || o.Tokens != store || o.Local {
+		o.ListenIP.String() != "10.0.0.2" || o.ListenPort != 7711 || reflect.ValueOf(o.Binary).IsZero() || !o.NoInstallDocker || o.Tokens != store || o.Local {
 		t.Fatalf("options = %+v", o)
 	}
 	if cmd.host != "op@b" || cmd.selector != "--host" {

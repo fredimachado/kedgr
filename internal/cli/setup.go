@@ -322,7 +322,10 @@ func runSetupTarget(ctx context.Context, f setupFlags, from setupFrom, target se
 			opts.TrivyFromAgentGiven = true
 		}
 		opts.DefaultListenIP = target.defaultListenIP
-		opts.Binary, opts.NoInstallDocker = f.binary, f.noInstall
+		opts.Binary, opts.NoInstallDocker = setup.BinarySet{}, f.noInstall
+		if f.binary != "" {
+			opts.Binary = setup.LocalBinaries(f.binary)
+		}
 		opts.Build, opts.ReleaseURL = setupBuild(), os.Getenv("KEDGR_RELEASE_URL")
 	default:
 		if target.server != "" {
@@ -343,7 +346,10 @@ func runSetupTarget(ctx context.Context, f setupFlags, from setupFrom, target se
 		opts.ListenIP, opts.ListenPort, opts.DefaultListenIP = f.listenIP, f.listenPort, target.defaultListenIP
 		opts.Server = target.server
 		opts.Labels = target.labels
-		opts.Binary, opts.KeyFile, opts.NewToken, opts.NoInstallDocker = f.binary, f.keyFile, f.newToken, f.noInstall
+		opts.Binary, opts.KeyFile, opts.NewToken, opts.NoInstallDocker = setup.BinarySet{}, f.keyFile, f.newToken, f.noInstall
+		if f.binary != "" {
+			opts.Binary = setup.LocalBinaries(f.binary)
+		}
 		opts.Build, opts.ReleaseURL, opts.Doctor = setupBuild(), os.Getenv("KEDGR_RELEASE_URL"), setupDoctor
 		opts.Tokens = agentclient.Tokens(ctx)
 	}

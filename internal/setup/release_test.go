@@ -203,7 +203,7 @@ func TestBinaryFlagSkipsTheReleaseSignature(t *testing.T) {
 	f.release().missing = "checksums.txt.sig"
 	f.probe = without(f.probe, "bin_sha=")
 	s := agentSession(t, f, x86, false, func(o *Options) {
-		o.Binary = x86
+		o.Binary = LocalBinaries(x86)
 		o.Build = Build{OS: "windows", Arch: "amd64", Version: "v1.2.3", Release: true}
 	})
 	s.releaseKeys = []ed25519.PublicKey{}

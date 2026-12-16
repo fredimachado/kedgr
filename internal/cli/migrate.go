@@ -444,8 +444,12 @@ func migrateSummary(r migrateReport, selector string, s cliStyle) string {
 // migrateSessionOptions are the selected server's setup options: the environment's network, protected flag and key copy,
 // set before the probe so that check judges the source's network (R6-4), and the command's install flags.
 func migrateSessionOptions(cmd migrateCommand, id scope.ID, src migrateSourceEntry, c api.HandoffStatus, keyFile string) setup.Options {
+	binaries := setup.BinarySet{}
+	if cmd.f.binary != "" {
+		binaries = setup.LocalBinaries(cmd.f.binary)
+	}
 	opts := setup.Options{Env: id.Environment, Project: id.Project, CLIConfig: cmd.f.config, Network: c.Network, Protected: c.Protected,
-		KeyFile: keyFile, ListenIP: cmd.listenIP, ListenPort: cmd.listenPort, DefaultListenIP: cmd.defaultListenIP, SwarmIP: cmd.swarmIP, Server: cmd.agentServer, Binary: cmd.f.binary,
+		KeyFile: keyFile, ListenIP: cmd.listenIP, ListenPort: cmd.listenPort, DefaultListenIP: cmd.defaultListenIP, SwarmIP: cmd.swarmIP, Server: cmd.agentServer, Binary: binaries,
 		NoInstallDocker: cmd.f.noInstall, Build: setupBuild(), ReleaseURL: os.Getenv("KEDGR_RELEASE_URL"), Doctor: setupDoctor,
 		Tokens: src.store}
 	if cmd.f.abort {

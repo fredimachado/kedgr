@@ -84,8 +84,8 @@ type Options struct {
 	TrivyFromAgent      *trivy.Config
 	TrivyFromAgentGiven bool
 
-	Binary  string // --binary: the Linux build of Kedgr to install instead of this CLI or the release
-	KeyFile string // --key-file: the saved encryption key to install
+	Binary  BinarySet // --binary: the Linux build of Kedgr to install instead of this CLI or the release
+	KeyFile string    // --key-file: the saved encryption key to install
 	// State is a moved environment's state.db, read from the source, to install in place of a new one. It is never logged,
 	// and Run clears it when it ends, as it clears the supplied key. StateAttempt is the move it belongs to, StateSHA256
 	// its SHA-256 in hex, and StateKeyID the id of the key that seals it.

@@ -1206,11 +1206,14 @@ func TestBinaryStep(t *testing.T) {
 	}{
 		{"same hash is skipped", nil, nil, StatusOK, "this CLI (v0.0.1-test) is installed", nil},
 		{"another binary is replaced", func(f *agentFake) { f.probe = with(without(f.probe, "bin_sha="), "bin_sha="+strings.Repeat("9", 64)) }, nil, StatusChanged, "uploaded this CLI (v0.0.1-test), sha256 ", []string{"cat > /usr/local/bin/kedgr.new"}},
-		{"--binary of the right arch", func(f *agentFake) { f.probe = without(f.probe, "bin_sha=") }, func(o *Options) { o.Binary = x86; o.Build = Build{OS: "windows", Arch: "amd64", Version: "dev"} }, StatusChanged, "uploaded --binary kedgr, sha256 ", []string{"cat > /usr/local/bin/kedgr.new"}},
-		{"--binary of the wrong arch", nil, func(o *Options) { o.Binary = arm }, StatusFailed, "kedgr is built for arm64, but the server is amd64", nil},
-		{"--binary that is not an ELF", nil, func(o *Options) { o.Binary = text }, StatusFailed, "notelf is not a Linux executable", nil},
-		{"--binary that is missing", nil, func(o *Options) { o.Binary = filepath.Join(t.TempDir(), "nope") }, StatusFailed, "cannot read --binary", nil},
-		{"--binary wins over this CLI", func(f *agentFake) { f.probe = without(f.probe, "bin_sha=") }, func(o *Options) { o.Binary = x86 }, StatusChanged, "uploaded --binary kedgr", nil},
+		{"--binary of the right arch", func(f *agentFake) { f.probe = without(f.probe, "bin_sha=") }, func(o *Options) {
+			o.Binary = LocalBinaries(x86)
+			o.Build = Build{OS: "windows", Arch: "amd64", Version: "dev"}
+		}, StatusChanged, "uploaded --binary kedgr, sha256 ", []string{"cat > /usr/local/bin/kedgr.new"}},
+		{"--binary of the wrong arch", nil, func(o *Options) { o.Binary = LocalBinaries(arm) }, StatusFailed, "kedgr is built for arm64, but the server is amd64", nil},
+		{"--binary that is not an ELF", nil, func(o *Options) { o.Binary = LocalBinaries(text) }, StatusFailed, "notelf is not a Linux executable", nil},
+		{"--binary that is missing", nil, func(o *Options) { o.Binary = LocalBinaries(filepath.Join(t.TempDir(), "nope")) }, StatusFailed, "cannot read --binary", nil},
+		{"--binary wins over this CLI", func(f *agentFake) { f.probe = without(f.probe, "bin_sha=") }, func(o *Options) { o.Binary = LocalBinaries(x86) }, StatusChanged, "uploaded --binary kedgr", nil},
 		{"a Linux CLI of another arch downloads", func(f *agentFake) { f.probe = without(f.probe, "bin_sha=") }, func(o *Options) {
 			o.Build = Build{OS: "linux", Arch: "arm64", Path: arm, Version: "v1.2.3", Release: true}
 		}, StatusChanged, "downloaded v1.2.3 and verified its checksum", []string{"https://github.com/fredimachado/kedgr/releases/download/v1.2.3/kedgr-linux-amd64"}},
@@ -1234,7 +1237,7 @@ func TestBinaryStep(t *testing.T) {
 		{"--binary still replaces a newer server", func(f *agentFake) {
 			f.version = "kedgr v1.3.0 linux/amd64\n"
 			f.probe = with(without(f.probe, "bin_sha="), "bin_sha="+strings.Repeat("9", 64))
-		}, func(o *Options) { o.Binary = x86 }, StatusChanged, "uploaded --binary kedgr, sha256 ", []string{"cat > /usr/local/bin/kedgr.new"}},
+		}, func(o *Options) { o.Binary = LocalBinaries(x86) }, StatusChanged, "uploaded --binary kedgr, sha256 ", []string{"cat > /usr/local/bin/kedgr.new"}},
 		{"a newer build-metadata tag refuses a release download", func(f *agentFake) {
 			f.version = "kedgr v1.3.0+build.1 linux/amd64\n"
 		}, release, StatusFailed, "the server runs kedgr v1.3.0+build.1, newer than this CLI (v1.2.3): upgrade this CLI, or pass --binary to install another build", nil},

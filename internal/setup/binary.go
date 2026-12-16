@@ -13,7 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 
 	"kedgr/internal/releasesig"
 	"kedgr/internal/version"
@@ -60,34 +62,80 @@ type binarySource struct {
 	url     string // the release's directory
 }
 
-// checkELF checks that path is an executable ELF file for the server's architecture and returns its SHA-256.
-func checkELF(path, arch string) (string, error) {
+// BinarySet holds the custom Linux builds supplied to one setup invocation.
+type BinarySet struct {
+	load func() (map[string]binarySource, error)
+}
+
+// LocalBinaries defers inspection until setup knows the target architecture.
+func LocalBinaries(paths ...string) BinarySet {
+	if len(paths) == 0 {
+		return BinarySet{}
+	}
+	paths = slices.Clone(paths)
+	return BinarySet{load: sync.OnceValues(func() (map[string]binarySource, error) {
+		sources := make(map[string]binarySource, len(paths))
+		for _, path := range paths {
+			arch, sha, err := checkELF(path)
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := sources[arch]; exists {
+				return nil, fmt.Errorf("more than one --binary build for Linux %s: supply one build per architecture", arch)
+			}
+			sources[arch] = binarySource{local: path, sha: sha, desc: "--binary " + filepath.Base(path)}
+		}
+		return sources, nil
+	})}
+}
+
+func (b BinarySet) selectFor(arch string) (*binarySource, error) {
+	sources, err := b.load()
+	if err != nil {
+		return nil, err
+	}
+	if src, ok := sources[arch]; ok {
+		return &src, nil
+	}
+	if len(sources) == 1 {
+		for built, src := range sources {
+			return nil, fmt.Errorf("%s is built for %s, but the server is %s", filepath.Base(src.local), built, arch)
+		}
+	}
+	return nil, fmt.Errorf("no --binary build for Linux %s: supply a build for every target architecture", arch)
+}
+
+// checkELF identifies an executable's machine and hashes the same opened file.
+func checkELF(path string) (arch string, sha string, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", errors.New("cannot read --binary")
+		return "", "", errors.New("cannot read --binary")
 	}
 	defer f.Close()
 	e, err := elf.NewFile(f)
 	if err != nil {
-		return "", fmt.Errorf("%s is not a Linux executable", filepath.Base(path))
+		return "", "", fmt.Errorf("%s is not a Linux executable", filepath.Base(path))
 	}
 	defer e.Close()
 	if e.Type != elf.ET_EXEC && e.Type != elf.ET_DYN {
-		return "", fmt.Errorf("%s is not a Linux executable", filepath.Base(path))
+		return "", "", fmt.Errorf("%s is not a Linux executable", filepath.Base(path))
 	}
-	var built string
 	switch e.Machine {
 	case elf.EM_X86_64:
-		built = "amd64"
+		arch = "amd64"
 	case elf.EM_AARCH64:
-		built = "arm64"
+		arch = "arm64"
 	default:
-		built = e.Machine.String()
+		return "", "", errors.New("--binary has an unsupported ELF architecture")
 	}
-	if built != arch {
-		return "", fmt.Errorf("%s is built for %s, but the server is %s", filepath.Base(path), built, arch)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", "", errors.New("cannot read --binary")
 	}
-	return fileSHA(path)
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", "", errors.New("cannot read --binary")
+	}
+	return arch, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func fileSHA(path string) (string, error) {
@@ -108,12 +156,8 @@ func fileSHA(path string) (string, error) {
 func (s *Session) source(arch string) (*binarySource, error) {
 	o := s.Opts
 	switch {
-	case o.Binary != "":
-		sha, err := checkELF(o.Binary, arch)
-		if err != nil {
-			return nil, err
-		}
-		return &binarySource{local: o.Binary, sha: sha, desc: "--binary " + filepath.Base(o.Binary)}, nil
+	case o.Binary.load != nil:
+		return o.Binary.selectFor(arch)
 	case o.Build.OS == "linux" && o.Build.Arch == arch && o.Build.Path != "":
 		sha, err := fileSHA(o.Build.Path)
 		if err != nil {
@@ -422,10 +466,11 @@ func downloadBinary(ctx context.Context, s *Session, src *binarySource, script s
 
 // installFramedProbe installs the current binary as guardProbePath on r without replacing the live agent binary.
 func (s *Session) installFramedProbe(ctx context.Context, r Runner, f *Facts) error {
-	if f == nil || f.Arch == "" {
+	if f == nil || goArch(f.Arch) == "" {
 		return errors.New("server architecture is unknown")
 	}
-	src, err := s.source(f.Arch)
+	arch := goArch(f.Arch)
+	src, err := s.source(arch)
 	if err != nil {
 		return err
 	}
@@ -436,8 +481,8 @@ func (s *Session) installFramedProbe(ctx context.Context, r Runner, f *Facts) er
 	if err != nil {
 		return err
 	}
-	asset := "kedgr-linux-" + f.Arch
-	digest, err := s.checkReleaseOn(ctx, r, src, f.Arch, asset, fetch)
+	asset := "kedgr-linux-" + arch
+	digest, err := s.checkReleaseOn(ctx, r, src, arch, asset, fetch)
 	if err != nil {
 		return err
 	}
