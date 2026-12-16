@@ -127,9 +127,6 @@ jobs:
 
       - name: Run tests
         if: runner.os != 'Linux'
-        env:
-          # Fuller stacks if a fatal runtime error returns (#605).
-          GOTRACEBACK: system
         run: go test -count=1 ./...
 
   # #605: a Windows GC fault that Linux -race cannot see. Nightly/full only so
@@ -152,7 +149,6 @@ jobs:
       - name: Run race detector on SQLite-heavy packages
         env:
           CGO_ENABLED: '1'
-          GOTRACEBACK: system
         shell: bash
         run: go test -race -count=1 -timeout 900s ./internal/state ./internal/agent
 
