@@ -256,7 +256,7 @@ func (s *InventorySnapshot) UnmarshalJSON(data []byte) error {
 		return errInventory
 	}
 	var members map[string]json.RawMessage
-	if json.Unmarshal(data, &members) != nil || !validTimestamp(members["observed_at"]) || strictjson.Unmarshal(data, &next) != nil {
+	if json.Unmarshal(data, &members) != nil || !validTimestamp(members["observed_at"]) || strictjson.UnmarshalWithLimits(data, &next, InventoryArrayLimit()) != nil {
 		return errInventory
 	}
 	*s = InventorySnapshot(next)
@@ -297,12 +297,29 @@ func (r *Report) UnmarshalJSON(data []byte) error {
 			return errReport
 		}
 	}
-	if strictjson.Unmarshal(data, &next) != nil {
+	if strictjson.UnmarshalWithLimits(data, &next, ReportArrayLimits()...) != nil {
 		return errReport
 	}
 	*r = Report(next)
 	return nil
 }
+
+// ReportArrayLimits bounds a report's records while it is decoded, before any record slice is allocated. The prefix
+// is the report's member path when it is nested in another document.
+func ReportArrayLimits(prefix ...string) []strictjson.ArrayLimit {
+	return []strictjson.ArrayLimit{
+		{Path: slices.Concat(prefix, []string{"images"}), Max: MaxImages},
+		{Path: slices.Concat(prefix, []string{"images", "owners"}), Max: MaxAssociations},
+		{Path: slices.Concat(prefix, []string{"images", "findings"}), Max: MaxFindings},
+	}
+}
+
+// InventoryArrayLimit bounds an inventory's pairs while it is decoded. The prefix is the inventory's member path when
+// it is nested in another document.
+func InventoryArrayLimit(prefix ...string) strictjson.ArrayLimit {
+	return strictjson.ArrayLimit{Path: slices.Concat(prefix, []string{"pairs"}), Max: MaxRunningPairs}
+}
+
 func DecodeReport(data []byte, now time.Time) (Report, error) {
 	if len(data) > MaxReportBytes {
 		return Report{}, errReport
@@ -419,7 +436,8 @@ func validReason(reason string) bool {
 func (o *Ownership) UnmarshalJSON(data []byte) error {
 	type wire Ownership
 	var next wire
-	if len(data) > MaxOwnershipBytes || !utf8.Valid(data) || strictjson.Unmarshal(data, &next) != nil {
+	if len(data) > MaxOwnershipBytes || !utf8.Valid(data) ||
+		strictjson.UnmarshalWithLimits(data, &next, strictjson.ArrayLimit{Path: []string{"owners"}, Max: MaxOwners}) != nil {
 		return errOwnership
 	}
 	*o = Ownership(next)

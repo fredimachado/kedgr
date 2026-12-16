@@ -3,7 +3,10 @@ package trivy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -553,5 +556,231 @@ func TestReportRejectsInvalidUTF8Finding(t *testing.T) {
 				t.Errorf("accepted invalid raw UTF-8 in finding %s", field)
 			}
 		})
+	}
+}
+
+// allocatedBytes reports the bytes allocated while decode runs, including memory already reclaimed.
+func allocatedBytes(t *testing.T, decode func()) uint64 {
+	t.Helper()
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	decode()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// jsonArray writes a JSON array of n copies of elem.
+func jsonArray(elem string, n int) string {
+	if n == 0 {
+		return "[]"
+	}
+	return "[" + strings.Repeat(elem+",", n-1) + elem + "]"
+}
+
+// reportWithImages is report() with its empty images array replaced by images.
+func reportWithImages(t *testing.T, images string) []byte {
+	t.Helper()
+	b := encoded(t, report())
+	if bytes.Count(b, []byte(`"images":[]`)) != 1 {
+		t.Fatal("report fixture has no unique empty images array")
+	}
+	return bytes.Replace(b, []byte(`"images":[]`), []byte(`"images":`+images), 1)
+}
+
+func twoImages(owners1, owners2, findings1, findings2 string) string {
+	return `[{"id":"` + imageID(1) + `","owners":` + owners1 + `,"findings":` + findings1 + `},` +
+		`{"id":"` + imageID(2) + `","owners":` + owners2 + `,"findings":` + findings2 + `}]`
+}
+
+func inventoryWithPairs(pairs string) []byte {
+	return []byte(`{"server":"host","node_id":"node1","observed_at":"2026-12-15T12:00:00Z","pairs":` + pairs + `}`)
+}
+
+func ownershipWithOwners(owners string) []byte {
+	return []byte(`{"server":"host","node_id":"node1","owners":` + owners + `}`)
+}
+
+func TestReportUnmarshalBoundsRecordsBeforeValidation(t *testing.T) {
+	// Tiny records decode structurally but fail ValidateReport, so only the decoder's own limit can refuse them.
+	for _, tc := range []struct {
+		name        string
+		exact, over string
+		records     func(Report) int
+		want        int
+	}{
+		{"images", jsonArray("{}", MaxImages), jsonArray("{}", MaxImages+1), func(r Report) int { return len(r.Images) }, MaxImages},
+		{"owners", twoImages(jsonArray("{}", MaxAssociations/2), jsonArray("{}", MaxAssociations/2), "[]", "[]"),
+			twoImages(jsonArray("{}", MaxAssociations/2), jsonArray("{}", MaxAssociations/2+1), "[]", "[]"),
+			func(r Report) int { return len(r.Images[0].Owners) + len(r.Images[1].Owners) }, MaxAssociations},
+		{"findings", twoImages("[]", "[]", jsonArray("{}", MaxFindings/2), jsonArray("{}", MaxFindings/2)),
+			twoImages("[]", "[]", jsonArray("{}", MaxFindings/2), jsonArray("{}", MaxFindings/2+1)),
+			func(r Report) int { return len(r.Images[0].Findings) + len(r.Images[1].Findings) }, MaxFindings},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := func() Report {
+				r := report()
+				r.Images = []Image{{ID: imageID(9), Owners: []Workload{workload()}, Findings: []Finding{}}}
+				return r
+			}
+			got := seed()
+			if err := json.Unmarshal(reportWithImages(t, tc.exact), &got); err != nil {
+				t.Fatalf("at the limit: %v", err)
+			}
+			if n := tc.records(got); n != tc.want {
+				t.Fatalf("at the limit decoded %d records, want %d", n, tc.want)
+			}
+			got = seed()
+			if err := json.Unmarshal(reportWithImages(t, tc.over), &got); !errors.Is(err, errReport) {
+				t.Fatalf("over the limit: got %v, want %v", err, errReport)
+			}
+			if !reflect.DeepEqual(got, seed()) {
+				t.Fatal("a refused report changed the receiver")
+			}
+		})
+	}
+}
+
+func TestInventoryUnmarshalBoundsPairs(t *testing.T) {
+	seed := func() InventorySnapshot {
+		return InventorySnapshot{Server: "seed", NodeID: "seed", ObservedAt: testNow, Pairs: []RunningPair{{Workload: workload(), ImageID: imageID(9)}}}
+	}
+	got := seed()
+	if err := json.Unmarshal(inventoryWithPairs(jsonArray("{}", MaxRunningPairs)), &got); err != nil || len(got.Pairs) != MaxRunningPairs {
+		t.Fatalf("at the limit: %d pairs, %v", len(got.Pairs), err)
+	}
+	got = seed()
+	if err := json.Unmarshal(inventoryWithPairs(jsonArray("{}", MaxRunningPairs+1)), &got); !errors.Is(err, errInventory) {
+		t.Fatalf("over the limit: got %v, want %v", err, errInventory)
+	}
+	if !reflect.DeepEqual(got, seed()) {
+		t.Fatal("a refused inventory changed the receiver")
+	}
+}
+
+func TestOwnershipUnmarshalBoundsOwners(t *testing.T) {
+	seed := func() Ownership {
+		return Ownership{Server: "seed", NodeID: "seed", Owners: []Owner{{Workload: workload(), ServiceID: "s", ServiceName: "s"}}}
+	}
+	got := seed()
+	if err := json.Unmarshal(ownershipWithOwners(jsonArray("{}", MaxOwners)), &got); err != nil || len(got.Owners) != MaxOwners {
+		t.Fatalf("at the limit: %d owners, %v", len(got.Owners), err)
+	}
+	got = seed()
+	if err := json.Unmarshal(ownershipWithOwners(jsonArray("{}", MaxOwners+1)), &got); !errors.Is(err, errOwnership) {
+		t.Fatalf("over the limit: got %v, want %v", err, errOwnership)
+	}
+	if !reflect.DeepEqual(got, seed()) {
+		t.Fatal("a refused ownership changed the receiver")
+	}
+}
+
+// recordAllocationCeiling is the most a refused 131,072-record body may allocate at a public JSON entry point. On
+// go1.25.8 windows/amd64 the bounded walk allocated 0.4-5.9 MB, most of it walking the records it accepts up to the
+// limit; typed-decode-first mutations allocated at least 44 MB.
+const recordAllocationCeiling = 16 << 20
+
+func TestTrivyRecordAllocationBounds(t *testing.T) {
+	const count = 131072
+	single := func(owners, findings string) string {
+		return `[{"id":"` + imageID(1) + `","owners":` + owners + `,"findings":` + findings + `}]`
+	}
+	owner := `[{"project":"shop","environment":"prod","app":"web","role":"app","kind":"image"}]`
+	for _, elem := range []string{"null", "{}"} {
+		records := jsonArray(elem, count)
+		for _, tc := range []struct {
+			name string
+			data []byte
+			want error
+			seed func() any
+		}{
+			{"report images", reportWithImages(t, records), errReport, func() any { r := report(); return &r }},
+			{"report owners", reportWithImages(t, single(records, "[]")), errReport, func() any { r := report(); return &r }},
+			{"report findings", reportWithImages(t, single(owner, records)), errReport, func() any { r := report(); return &r }},
+			{"inventory pairs", inventoryWithPairs(records), errInventory, func() any {
+				return &InventorySnapshot{Server: "seed", NodeID: "seed", ObservedAt: testNow, Pairs: []RunningPair{}}
+			}},
+			{"ownership owners", ownershipWithOwners(records), errOwnership, func() any {
+				return &Ownership{Server: "seed", NodeID: "seed", Owners: []Owner{}}
+			}},
+		} {
+			t.Run(tc.name+"/"+elem, func(t *testing.T) {
+				if len(tc.data) > MaxOwnershipBytes {
+					t.Fatalf("fixture of %d bytes exceeds every byte limit", len(tc.data))
+				}
+				if !json.Valid(tc.data) || bytes.Count(tc.data, []byte(elem)) != count ||
+					!bytes.Contains(tc.data, []byte(`"server":"host"`)) || !bytes.Contains(tc.data, []byte(`"node_id":"node1"`)) {
+					t.Fatal("fixture must retain valid JSON, identity and the intended record count")
+				}
+				if err := json.Unmarshal(encoded(t, tc.seed()), tc.seed()); err != nil {
+					t.Fatalf("warm valid decode: %v", err)
+				}
+				got := tc.seed()
+				var err error
+				allocated := allocatedBytes(t, func() { err = json.Unmarshal(tc.data, got) })
+				t.Logf("bytes=%d records=%d allocated=%d", len(tc.data), count, allocated)
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+				if !reflect.DeepEqual(got, tc.seed()) {
+					t.Fatal("a refused body changed the receiver")
+				}
+				if allocated > recordAllocationCeiling {
+					t.Errorf("allocated %d bytes refusing %d records; ceiling %d", allocated, count, recordAllocationCeiling)
+				}
+				if tc.want != errReport {
+					return
+				}
+				var decoded Report
+				allocated = allocatedBytes(t, func() { decoded, err = DecodeReport(tc.data, testNow) })
+				t.Logf("DecodeReport allocated=%d", allocated)
+				if !errors.Is(err, errReport) || !reflect.DeepEqual(decoded, Report{}) {
+					t.Fatalf("DecodeReport = %+v, %v", decoded, err)
+				}
+				if allocated > recordAllocationCeiling {
+					t.Errorf("DecodeReport allocated %d bytes refusing %d records; ceiling %d", allocated, count, recordAllocationCeiling)
+				}
+			})
+		}
+	}
+}
+
+func TestCheckpointReportLimitsArePerContribution(t *testing.T) {
+	contribution := func(server, node string, base, images, findings int) Contribution {
+		r := report()
+		r.Server, r.NodeID = server, node
+		for n := range images {
+			r.Images = append(r.Images, Image{ID: imageID(base + n), Owners: []Workload{workload()}, Findings: []Finding{}})
+		}
+		for n := range findings {
+			r.Images[0].Findings = append(r.Images[0].Findings, Finding{Advisory: fmt.Sprintf("CVE-%d", n), Package: "lib", Installed: "1", Severity: "HIGH"})
+		}
+		return Contribution{Server: server, NodeID: node, Report: r}
+	}
+	// Together the two reports exceed one report's image and finding limits; each stays within them.
+	cp := Checkpoint{
+		Version: 1,
+		Contributions: []Contribution{
+			contribution("alpha", "node-a", 0, 300, 9000),
+			contribution("beta", "node-b", 1000, 300, 9000),
+		},
+		Assessments: []Assessment{},
+		Coverage:    []Coverage{},
+	}
+	raw := encoded(t, cp)
+	got, err := DecodeCheckpoint(raw, testNow)
+	if err != nil {
+		t.Fatalf("checkpoint within per-report limits: %v", err)
+	}
+	if !bytes.Equal(raw, encoded(t, got)) {
+		t.Fatal("checkpoint round trip changed canonical bytes")
+	}
+	if _, err := DecodeCheckpoint(encoded(t, got), testNow); err != nil {
+		t.Fatalf("repeated decode: %v", err)
+	}
+	cp.Contributions[1] = contribution("beta", "node-b", 1000, MaxImages+1, 0)
+	got, err = DecodeCheckpoint(encoded(t, cp), testNow)
+	if err == nil || !reflect.DeepEqual(got, Checkpoint{}) {
+		t.Fatalf("checkpoint with an oversized report = %+v, %v", got, err)
 	}
 }
