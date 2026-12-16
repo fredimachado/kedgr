@@ -2,6 +2,7 @@ package trivyscan
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/trivy"
@@ -40,6 +42,63 @@ func successRecord(slot, finished, next time.Time) record {
 			},
 		},
 	}
+}
+
+func TestRecordSeparatesFutureEvidenceFromCorruption(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		slot, err := trivy.Next(2, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), slot.Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		r := successRecord(slot, slot.Add(5*time.Minute), slot.Add(24*time.Hour))
+		if err := saveRecord(dir, r); err != nil {
+			t.Fatal(err)
+		}
+		for _, at := range []time.Time{slot.Add(-time.Minute), slot.Add(3 * time.Minute), slot.Add(5 * time.Minute)} {
+			got, err := loadRecord(dir, at)
+			if at.Before(r.Report.Finished) {
+				if !errors.Is(err, errInvalidRecord) {
+					t.Fatalf("loadRecord at %s = %+v, %v; want invalid future evidence", at, got, err)
+				}
+			} else if err != nil || !got.Claimed.Equal(slot) {
+				t.Fatalf("eligible loadRecord = %+v, %v", got, err)
+			}
+			stored, err := readRecord(dir)
+			if err != nil || !stored.Claimed.Equal(slot) || !recordVisibleAt(stored).Equal(r.Report.Finished) {
+				t.Fatalf("structural read discarded future evidence: %+v, %v; visibility=%s", stored, err, recordVisibleAt(stored))
+			}
+		}
+		for _, tc := range []struct {
+			name   string
+			damage func(*record)
+		}{
+			{"claim_relationship", func(r *record) { r.Claimed = r.Report.Slot.Add(-time.Minute) }},
+			{"report_timestamps", func(r *record) { r.Report.Finished = r.Report.Slot.Add(-time.Minute) }},
+			{"status", func(r *record) { r.Report.Status = "invalid" }},
+			{"finding", func(r *record) { r.Report.Images[0].Findings[0].Severity = "invalid" }},
+		} {
+			{
+				bad := successRecord(slot, r.Report.Finished, r.Report.Next)
+				tc.damage(&bad)
+				if err := saveRecord(dir, bad); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := readRecord(dir); !errors.Is(err, errInvalidRecord) || !got.Claimed.IsZero() || len(got.Report.Images) != 0 {
+					t.Fatalf("%s corruption supplied evidence: %+v, %v", tc.name, got, err)
+				}
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, stateFileName), []byte("{broken"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := readRecord(dir); !errors.Is(err, errInvalidRecord) || !got.Claimed.IsZero() {
+			t.Fatalf("invalid outer JSON supplied claim: %+v, %v", got, err)
+		}
+	})
 }
 
 // paddedRecord returns r's JSON followed by legal trailing whitespace up to

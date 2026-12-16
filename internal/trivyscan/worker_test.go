@@ -2175,7 +2175,7 @@ func TestWorkerLoadPublishesPersistedSnapshotBeforeRun(t *testing.T) {
 		Advisory: "CVE-2026-0001", Package: "openssl", Installed: "3.0.0", Fixed: "3.0.1", Severity: "CRITICAL",
 	}
 
-	t.Run("persisted_success_visible_before_run_and_not_reloaded", func(t *testing.T) {
+	t.Run("persisted_success_visible_before_run_without_repeated_cleanup", func(t *testing.T) {
 		dir := t.TempDir()
 		synctest.Test(t, func(t *testing.T) {
 			day1, err := trivy.Next(2, time.UTC, trivy.Now())
@@ -2224,7 +2224,7 @@ func TestWorkerLoadPublishesPersistedSnapshotBeforeRun(t *testing.T) {
 				t.Fatalf("CleanTemp calls after Load = %d, want 1", gotCalls)
 			}
 
-			// Starting Run on an already-loaded worker must not reload or clean again.
+			// Starting Run rechecks the saved record without repeating cleanup.
 			ctx, cancel := context.WithCancel(context.Background())
 			done := startWorker(ctx, w2)
 			synctest.Wait()
@@ -2232,7 +2232,7 @@ func TestWorkerLoadPublishesPersistedSnapshotBeforeRun(t *testing.T) {
 			awaitDone(t, done, time.Hour, "worker exit")
 
 			if gotCalls := cleanCalls.Load(); gotCalls != 1 {
-				t.Fatalf("CleanTemp calls after Run = %d, want 1 (Run must not reload)", gotCalls)
+				t.Fatalf("CleanTemp calls after Run = %d, want 1 (Run must not clean again)", gotCalls)
 			}
 		})
 	})

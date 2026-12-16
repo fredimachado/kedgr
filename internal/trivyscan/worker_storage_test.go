@@ -1,0 +1,481 @@
+package trivyscan
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"kedgr/internal/trivy"
+)
+
+func seedCommittedSuccess(t *testing.T, dir string, slot time.Time) record {
+	t.Helper()
+	previous := slot.Add(-24 * time.Hour)
+	r := successRecord(previous, previous.Add(5*time.Minute), slot)
+	if err := saveRecord(dir, r); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func nextWorkerSlot(t *testing.T) time.Time {
+	t.Helper()
+	slot, err := trivy.Next(2, time.UTC, trivy.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := trivy.WaitUntil(context.Background(), slot); err != nil {
+		t.Fatal(err)
+	}
+	return slot
+}
+
+func persistedWorkerRecord(t *testing.T, dir string) record {
+	t.Helper()
+	r, err := loadRecord(dir, trivy.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func failRecordWrite(at int, persistent bool) (func(string, record) error, *int) {
+	calls := 0
+	return func(dir string, r record) error {
+		calls++
+		if calls == at || (persistent && calls > at) {
+			return errStorage
+		}
+		return saveRecord(dir, r)
+	}, &calls
+}
+
+func assertStorageFailure(t *testing.T, w *Worker, prior trivy.Report) {
+	t.Helper()
+	r := w.Snapshot()
+	if r.Status != trivy.Failed || r.Reason != ReasonUnavailableStorage {
+		t.Fatalf("storage health = %s/%s, want failed/unavailable storage", r.Status, r.Reason)
+	}
+	if err := trivy.ValidateReport(r, trivy.Now()); err != nil {
+		t.Fatalf("storage health is invalid: %v", err)
+	}
+	if !r.LastSuccess.Equal(prior.LastSuccess) || !reflect.DeepEqual(r.Images, prior.Images) {
+		t.Fatalf("storage health lost prior assessment: %+v, want %+v", r, prior)
+	}
+}
+
+func TestWorkerClaimWriteFailureKeepsCommittedState(t *testing.T) {
+	for _, persistent := range []bool{false, true} {
+		t.Run(map[bool]string{false: "one_shot", true: "persistent"}[persistent], func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				slot := nextWorkerSlot(t)
+				prior := seedCommittedSuccess(t, dir, slot)
+				scanner := newFakeScanner()
+				w, docker := defaultWorkerFixture(dir, 2, time.UTC, scanner)
+				if err := w.Load(trivy.Now()); err != nil {
+					t.Fatal(err)
+				}
+				var writes *int
+				w.save, writes = failRecordWrite(1, persistent)
+				notifications := 0
+				w.OnComplete = func() { w.Snapshot(); w.committedState(); notifications++ }
+				if err := w.runSlot(context.Background(), slot); !errors.Is(err, errStorage) {
+					t.Fatalf("runSlot() = %v, want storage error", err)
+				}
+				if *writes != 1 {
+					t.Fatalf("write attempts = %d, want 1", *writes)
+				}
+				if got := w.committedState(); !reflect.DeepEqual(got, prior) {
+					t.Fatalf("committed state advanced after failed claim: %+v", got)
+				}
+				if got := persistedWorkerRecord(t, dir); !reflect.DeepEqual(got, prior) {
+					t.Fatalf("disk changed after failed claim: %+v", got)
+				}
+				if updates, scans := scanner.counts(); updates != 0 || scans != 0 || docker.listCalls != 0 {
+					t.Fatalf("failed claim performed work: inventory=%d updates=%d scans=%d", docker.listCalls, updates, scans)
+				}
+				assertStorageFailure(t, w, prior.Report)
+				if notifications != 1 {
+					t.Fatalf("notifications = %d, want 1", notifications)
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerCompletionWriteFailureKeepsRunningClaim(t *testing.T) {
+	for _, failedScan := range []bool{false, true} {
+		for _, persistent := range []bool{false, true} {
+			name := map[bool]string{false: "success", true: "scan_failure"}[failedScan] + "/" + map[bool]string{false: "one_shot", true: "persistent"}[persistent]
+			t.Run(name, func(t *testing.T) {
+				dir := t.TempDir()
+				synctest.Test(t, func(t *testing.T) {
+					slot := nextWorkerSlot(t)
+					prior := seedCommittedSuccess(t, dir, slot)
+					scanner := newFakeScanner()
+					if failedScan {
+						scanner.setErrors(nil, trivy.ErrInvalidReport)
+					}
+					w, _ := defaultWorkerFixture(dir, 2, time.UTC, scanner)
+					if err := w.Load(trivy.Now()); err != nil {
+						t.Fatal(err)
+					}
+					var writes *int
+					w.save, writes = failRecordWrite(2, persistent)
+					notifications := 0
+					w.OnComplete = func() { w.Snapshot(); w.committedState(); notifications++ }
+					if err := w.runSlot(context.Background(), slot); !errors.Is(err, errStorage) {
+						t.Fatalf("runSlot() = %v, want terminal storage error", err)
+					}
+					if *writes != 2 {
+						t.Fatalf("write attempts = %d, want running and one terminal write", *writes)
+					}
+					disk := persistedWorkerRecord(t, dir)
+					committed := w.committedState()
+					if disk.Report.Status != trivy.Running || !disk.Claimed.Equal(slot) || !reflect.DeepEqual(committed, disk) {
+						t.Fatalf("failed completion changed running claim: committed=%+v disk=%+v", committed, disk)
+					}
+					assertStorageFailure(t, w, prior.Report)
+					if notifications != 1 {
+						t.Fatalf("notifications = %d, want 1", notifications)
+					}
+					w2, _ := defaultWorkerFixture(dir, 2, time.UTC, scanner)
+					recoveryWrites := 0
+					w2.save = func(dir string, r record) error { recoveryWrites++; return saveRecord(dir, r) }
+					if err := w2.Load(trivy.Now()); err != nil {
+						t.Fatal(err)
+					}
+					if err := w2.Load(trivy.Now()); err != nil {
+						t.Fatal(err)
+					}
+					if err := w2.runSlot(context.Background(), slot); err != nil {
+						t.Fatal(err)
+					}
+					recovered := persistedWorkerRecord(t, dir)
+					if recoveryWrites != 1 || recovered.Report.Reason != ReasonInterruptedRun || !recovered.Claimed.Equal(slot) || !reflect.DeepEqual(recovered.Report.Images, prior.Report.Images) {
+						t.Fatalf("recovery = %+v, writes=%d; want one interrupted recovery with original claim and findings", recovered, recoveryWrites)
+					}
+					if updates, scans := scanner.counts(); updates != 1 || scans != 1 {
+						t.Fatalf("recovery replayed scan: updates=%d scans=%d", updates, scans)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestWorkerRecoveryWriteFailureKeepsRunningRecord(t *testing.T) {
+	for _, persistent := range []bool{false, true} {
+		t.Run(map[bool]string{false: "one_shot", true: "persistent"}[persistent], func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				slot := nextWorkerSlot(t)
+				prior := seedCommittedSuccess(t, dir, slot)
+				running := record{Version: 1, Claimed: slot, Report: prior.Report}
+				running.Report.Slot, running.Report.Finished, running.Report.Next, running.Report.Status = slot, time.Time{}, slot.Add(24*time.Hour), trivy.Running
+				if err := saveRecord(dir, running); err != nil {
+					t.Fatal(err)
+				}
+				w, _ := defaultWorkerFixture(dir, 2, time.UTC, newFakeScanner())
+				var writes *int
+				w.save, writes = failRecordWrite(1, persistent)
+				if err := w.Load(trivy.Now()); err != nil {
+					t.Fatal(err)
+				}
+				if got := w.committedState(); !reflect.DeepEqual(got, running) {
+					t.Fatalf("failed recovery published unsaved state: %+v", got)
+				}
+				if got := persistedWorkerRecord(t, dir); !reflect.DeepEqual(got, running) {
+					t.Fatalf("failed recovery changed disk: %+v", got)
+				}
+				assertStorageFailure(t, w, prior.Report)
+				if err := w.Load(trivy.Now()); err != nil {
+					t.Fatal(err)
+				}
+				if *writes != 1 {
+					t.Fatalf("repeated Load retried recovery: writes=%d", *writes)
+				}
+				w2, _ := defaultWorkerFixture(dir, 2, time.UTC, newFakeScanner())
+				recoveryWrites := 0
+				w2.save = func(dir string, r record) error { recoveryWrites++; return saveRecord(dir, r) }
+				if err := w2.Load(trivy.Now()); err != nil {
+					t.Fatal(err)
+				}
+				if err := w2.Load(trivy.Now()); err != nil {
+					t.Fatal(err)
+				}
+				recovered := w2.committedState()
+				if recoveryWrites != 1 || recovered.Report.Reason != ReasonInterruptedRun || !recovered.Claimed.Equal(slot) || !reflect.DeepEqual(recovered.Report.Images, prior.Report.Images) || !reflect.DeepEqual(recovered, persistedWorkerRecord(t, dir)) {
+					t.Fatalf("restart recovery = %+v, writes=%d", recovered, recoveryWrites)
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerStorageHealthClearsOnlyOnCommit(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		slot := nextWorkerSlot(t)
+		prior := seedCommittedSuccess(t, dir, slot)
+		w, _ := defaultWorkerFixture(dir, 2, time.UTC, newFakeScanner())
+		if err := w.Load(trivy.Now()); err != nil {
+			t.Fatal(err)
+		}
+		write, _ := failRecordWrite(1, false)
+		w.save = write
+		if err := w.runSlot(context.Background(), slot); !errors.Is(err, errStorage) {
+			t.Fatalf("failed claim = %v", err)
+		}
+		assertStorageFailure(t, w, prior.Report)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		w.Run(ctx)
+		assertStorageFailure(t, w, prior.Report)
+		snapshot := w.Snapshot()
+		snapshot.Images[0].Owners[0].App = "changed"
+		snapshot.Images[0].Findings[0].Package = "changed"
+		assertStorageFailure(t, w, prior.Report)
+		committed := w.committedState()
+		committed.Report.Images[0].Owners[0].App = "changed"
+		committed.Report.Images[0].Findings[0].Package = "changed"
+		if got := w.committedState(); !reflect.DeepEqual(got, prior) {
+			t.Fatalf("committed assessment changed after failed write or caller mutation: %+v", got)
+		}
+		tomorrow := slot.Add(24 * time.Hour)
+		if err := trivy.WaitUntil(context.Background(), tomorrow); err != nil {
+			t.Fatal(err)
+		}
+		atWrite := make(chan trivy.Report, 2)
+		w.save = func(dir string, r record) error {
+			select {
+			case atWrite <- w.Snapshot():
+			default:
+			}
+			return saveRecord(dir, r)
+		}
+		if err := w.runSlot(context.Background(), tomorrow); err != nil {
+			t.Fatal(err)
+		}
+		beforeClaim := awaitSignal(t, atWrite, time.Hour, "claim writer health")
+		if beforeClaim.Status != trivy.Failed || beforeClaim.Reason != ReasonUnavailableStorage {
+			t.Fatalf("health cleared before commit: %+v", beforeClaim)
+		}
+		if got := w.Snapshot(); got.Status != trivy.Succeeded || !got.Slot.Equal(tomorrow) || !reflect.DeepEqual(got, persistedWorkerRecord(t, dir).Report) {
+			t.Fatalf("successful persistence did not clear storage health: %+v", got)
+		}
+	})
+}
+
+func TestWorkerUnconfirmedReplacementReportsStorageFailure(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		slot := nextWorkerSlot(t)
+		prior := seedCommittedSuccess(t, dir, slot)
+		w, _ := defaultWorkerFixture(dir, 2, time.UTC, newFakeScanner())
+		if err := w.Load(trivy.Now()); err != nil {
+			t.Fatal(err)
+		}
+		writes := 0
+		w.save = func(dir string, r record) error {
+			writes++
+			if err := saveRecord(dir, r); err != nil {
+				return err
+			}
+			if writes == 2 {
+				return errStorage
+			}
+			return nil
+		}
+		if err := w.runSlot(context.Background(), slot); !errors.Is(err, errStorage) {
+			t.Fatalf("unconfirmed completion = %v", err)
+		}
+		if writes != 2 {
+			t.Fatalf("unconfirmed replacement triggered fallback: writes=%d", writes)
+		}
+		if got := w.committedState(); got.Report.Status != trivy.Running || !got.Claimed.Equal(slot) {
+			t.Fatalf("unconfirmed success published: %+v", got)
+		}
+		assertStorageFailure(t, w, prior.Report)
+		disk := persistedWorkerRecord(t, dir)
+		if disk.Report.Status != trivy.Succeeded {
+			t.Fatalf("replacement was rolled back: %+v", disk)
+		}
+		scanner := newFakeScanner()
+		w2, _ := defaultWorkerFixture(dir, 2, time.UTC, scanner)
+		w2.save = func(string, record) error { t.Error("already completed record was rewritten"); return errStorage }
+		if err := w2.Load(trivy.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := w2.runSlot(context.Background(), slot); err != nil {
+			t.Fatal(err)
+		}
+		if got := w2.committedState(); !reflect.DeepEqual(got, disk) {
+			t.Fatalf("restart did not honor replacement: %+v", got)
+		}
+		if updates, scans := scanner.counts(); updates != 0 || scans != 0 {
+			t.Fatalf("restart replayed replacement: updates=%d scans=%d", updates, scans)
+		}
+	})
+}
+
+func TestWorkerExcludesFutureSavedClaim(t *testing.T) {
+	for _, kind := range []string{"success", "running", "wrong_server", "wrong_node"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				slot, err := trivy.Next(2, time.UTC, trivy.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := trivy.WaitUntil(context.Background(), slot.Add(-time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				future := successRecord(slot, slot.Add(5*time.Minute), slot.Add(24*time.Hour))
+				if kind == "running" {
+					future.Report.Status, future.Report.Finished, future.Report.LastSuccess, future.Report.Images = trivy.Running, time.Time{}, time.Time{}, []trivy.Image{}
+				}
+				if kind == "wrong_server" {
+					future.Report.Server = "another"
+				}
+				if kind == "wrong_node" {
+					future.Report.NodeID = "another-node"
+				}
+				if err := saveRecord(dir, future); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, stateFileName)
+				before, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				scanner := newFakeScanner()
+				scanner.setErrors(nil, trivy.ErrInvalidReport)
+				w, docker := defaultWorkerFixture(dir, 2, time.UTC, scanner)
+				completed := make(chan struct{}, 2)
+				w.OnComplete = func() {
+					select {
+					case completed <- struct{}{}:
+					default:
+					}
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				done := startWorker(ctx, w)
+				defer func() { cancel(); awaitDone(t, done, time.Hour, "worker exit") }()
+				synctest.Wait()
+				assertStorageFailure(t, w, trivy.Report{Images: []trivy.Image{}})
+				if err := trivy.WaitUntil(context.Background(), slot); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				mismatch := kind == "wrong_server" || kind == "wrong_node"
+				if mismatch {
+					awaitSignal(t, completed, time.Hour, "mismatched identity supplied no exclusion")
+					if _, scans := scanner.counts(); scans != 1 {
+						t.Fatalf("identity mismatch blocked scan: scans=%d", scans)
+					}
+					return
+				}
+				if err := trivy.WaitUntil(context.Background(), slot.Add(5*time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if updates, scans := scanner.counts(); updates != 0 || scans != 0 || docker.listCalls != 0 {
+					t.Fatalf("future record replayed: inventory=%d updates=%d scans=%d", docker.listCalls, updates, scans)
+				}
+				if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
+					t.Fatalf("future record changed before eligibility: %v", err)
+				}
+				assertStorageFailure(t, w, trivy.Report{Images: []trivy.Image{}})
+				awaitSignal(t, completed, 48*time.Hour, "tomorrow's scan")
+				r := persistedWorkerRecord(t, dir)
+				if !r.Claimed.Equal(slot.Add(24*time.Hour)) || r.Report.Reason != ReasonInvalidReport {
+					t.Fatalf("next eligible attempt = %+v", r)
+				}
+				if !reflect.DeepEqual(r.Report.Images, future.Report.Images) || !r.Report.LastSuccess.Equal(future.Report.LastSuccess) {
+					t.Fatalf("eligible saved assessment was not adopted: %+v", r)
+				}
+				cancel()
+				awaitDone(t, done, time.Hour, "worker exit")
+				if updates, scans := scanner.counts(); updates != 1 || scans != 1 {
+					t.Fatalf("final scanner calls = %d/%d, want 1/1", updates, scans)
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerRechecksClaimAfterLoadHandoff(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		slot, err := trivy.Next(2, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), slot.Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		scanner := newFakeScanner()
+		scanner.setErrors(nil, trivy.ErrInvalidReport)
+		w, docker := defaultWorkerFixture(dir, 2, time.UTC, scanner)
+		if err := w.Load(trivy.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if !w.lastClaimed().IsZero() || w.Snapshot().Status != trivy.Pending {
+			t.Fatal("empty directory did not load pending baseline")
+		}
+		other := successRecord(slot, slot.Add(5*time.Minute), slot.Add(24*time.Hour))
+		if err := saveRecord(dir, other); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadRecord(dir, trivy.Now()); !errors.Is(err, errInvalidRecord) {
+			t.Fatalf("handoff record is not ahead of acquiring clock: %v", err)
+		}
+		path := filepath.Join(dir, stateFileName)
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		completed := make(chan struct{}, 1)
+		w.OnComplete = func() {
+			select {
+			case completed <- struct{}{}:
+			default:
+			}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := startWorker(ctx, w)
+		defer func() { cancel(); awaitDone(t, done, time.Hour, "handoff worker exit") }()
+		synctest.Wait()
+		for _, at := range []time.Time{slot, slot.Add(5 * time.Minute)} {
+			if err := trivy.WaitUntil(context.Background(), at); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if updates, scans := scanner.counts(); updates != 0 || scans != 0 || docker.listCalls != 0 {
+				t.Fatalf("handoff replayed saved claim: inventory=%d updates=%d scans=%d", docker.listCalls, updates, scans)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, before) {
+				t.Fatalf("handoff overwrote future record: %v", err)
+			}
+			assertStorageFailure(t, w, trivy.Report{Images: []trivy.Image{}})
+		}
+		awaitSignal(t, completed, 48*time.Hour, "handoff next daily attempt")
+		r := persistedWorkerRecord(t, dir)
+		if !r.Claimed.Equal(slot.Add(24*time.Hour)) || r.Report.Reason != ReasonInvalidReport || !reflect.DeepEqual(r.Report.Images, other.Report.Images) {
+			t.Fatalf("handoff next assessment = %+v", r)
+		}
+		cancel()
+		awaitDone(t, done, time.Hour, "handoff worker exit")
+		if updates, scans := scanner.counts(); updates != 1 || scans != 1 {
+			t.Fatalf("handoff scanner calls = %d/%d, want 1/1", updates, scans)
+		}
+	})
+}
