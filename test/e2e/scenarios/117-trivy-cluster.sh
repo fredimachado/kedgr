@@ -13,10 +13,9 @@ TWO_SERVERS_NAME=trivy-cluster
 export HOME="$FS_HOME"
 . "$REPO/test/e2e/trivy.sh"
 TRIVY_LABEL=117-trivy-cluster
-trivy_begin || die "cannot prepare scanner fixture"
-TRIVY_STARTED=$scenario_started
-# Only this fixture records completed Trivy monitor runs; production stays unchanged.
-python3 - "$SRC" "$TRIVY_PRIVATE" <<'PYMONITOR' || die "cannot instrument monitor completion events"
+trivy_monitor_overlay() {
+  # Only this fixture records completed Trivy monitor runs; production stays unchanged.
+  python3 - "$@" <<'PYMONITOR' || return 1
 import json
 from pathlib import Path
 import sys
@@ -55,12 +54,9 @@ overlay = json.loads(path.read_text(encoding="utf-8"))
 overlay["Replace"][str(source)] = str(target)
 path.write_text(json.dumps(overlay), encoding="utf-8")
 PYMONITOR
-build_home=$(getent passwd "$(id -u)" | cut -d: -f6) || die "cannot find monitor fixture build home"
-[ -n "$build_home" ] || die "empty monitor fixture build home"
-(
-  cd "$SRC" || exit 1
-  HOME="$build_home" CGO_ENABLED=0 "$GO" build -buildvcs=false -overlay "$TRIVY_PRIVATE/overlay.json" -o "$TRIVY_KEDGR" ./cmd/kedgr
-) >"$LOG/trivy-monitor-build.log" 2>&1 || die "cannot build monitor completion fixture"
+}
+trivy_begin trivy_monitor_overlay || die "cannot prepare scanner fixture"
+TRIVY_STARTED=$scenario_started
 start_server "$server_b" || die "cannot start worker fixture"
 ip_a=$(bash "$fixture" ip "$server_a") || die "cannot read scanner address"
 ip_b=$(bash "$fixture" ip "$server_b") || die "cannot read worker address"

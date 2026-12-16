@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -93,5 +94,101 @@ func main() { a, e := trivy.PinnedAsset("amd64"); if e != nil { panic(e) }; if e
 		} else if got.Now == fixtureTime || !strings.HasPrefix(got.Asset.URL, "https://github.com/aquasecurity/trivy/") || requests.Load() != before {
 			t.Fatalf("ordinary build accessed fixture: %s", out)
 		}
+	}
+}
+
+func TestFixtureBuildAppliesOptionalOverlayOnce(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the fixture builder runs in the Linux e2e harness")
+	}
+	root, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, extra := range []bool{false, true} {
+		t.Run(fmt.Sprintf("extra-%t", extra), func(t *testing.T) {
+			dir := t.TempDir()
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", `
+set -euo pipefail
+REPO=$1
+private=$2
+SRC=$private/src
+LOG=$private/log
+mkdir -p "$SRC" "$LOG"
+. "$REPO/test/e2e/trivy.sh"
+trap 'if [ -n "${TRIVY_CONTROLLER_PID:-}" ]; then wait "$TRIVY_CONTROLLER_PID"; fi' EXIT
+d() { printf '127.0.0.1\n'; }
+openssl() { :; }
+mkfifo() { printf '{"clock":"http://127.0.0.1/clock","asset":"https://127.0.0.1/asset","block":"127.0.0.1:1"}' >"$1"; }
+PYTHON=$(command -v python3)
+python3() {
+  if [[ "$1" = */controller.py ]]; then return 0; fi
+  "$PYTHON" "$@"
+}
+record_build() {
+  local output= overlay= target=${!#}
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -o) output=$2; shift ;;
+      -overlay) overlay=$2; shift ;;
+    esac
+    shift
+  done
+  printf 'fixture binary\n' >"$output"
+  if [ "$target" = ./cmd/kedgr ]; then
+    printf 'kedgr\n' >>"$private/builds"
+    cp "$overlay" "$private/built-overlay.json"
+  fi
+}
+GO=record_build
+extra_overlay() {
+  printf 'extra\n' >>"$private/hooks"
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+from pathlib import Path
+src, dest = map(Path, sys.argv[1:])
+path = dest / "overlay.json"
+overlay = json.loads(path.read_text())
+overlay["Replace"][str(src / "extra.go")] = str(dest / "extra.go")
+path.write_text(json.dumps(overlay))
+PY
+}
+if [ "$3" = true ]; then build_trivy_fixture extra_overlay; else build_trivy_fixture; fi
+`, "fixture-build", root, dir, strconv.FormatBool(extra))
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("fixture build: %v\n%s", err, out)
+			}
+			builds, err := os.ReadFile(filepath.Join(dir, "builds"))
+			if err != nil || string(builds) != "kedgr\n" {
+				t.Fatalf("native Kedgr builds = %q, %v; want exactly one", builds, err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "built-overlay.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var overlay struct{ Replace map[string]string }
+			if err := json.Unmarshal(data, &overlay); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"pin.go", "clock.go"} {
+				source := filepath.Join(dir, "src", "internal", "trivy", name)
+				if got := overlay.Replace[source]; got != filepath.Join(dir, "trivy", name) {
+					t.Fatalf("base overlay %s = %q", name, got)
+				}
+			}
+			want := 2
+			if extra {
+				want++
+				hooks, err := os.ReadFile(filepath.Join(dir, "hooks"))
+				if err != nil || string(hooks) != "extra\n" {
+					t.Fatalf("extra overlay calls = %q, %v; want exactly one", hooks, err)
+				}
+			} else if _, err := os.Stat(filepath.Join(dir, "hooks")); !os.IsNotExist(err) {
+				t.Fatalf("default fixture invoked an extra overlay: %v", err)
+			}
+			if len(overlay.Replace) != want {
+				t.Fatalf("overlay replacements at build = %d, want %d", len(overlay.Replace), want)
+			}
+		})
 	}
 }

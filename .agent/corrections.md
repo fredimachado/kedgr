@@ -723,3 +723,12 @@
 - Proven: The duplicate definition and all code references are removed. Windows go test ./... and WSL scenario metadata/Bash syntax checks pass; final lane d verification exercises the shared calls.
 - Existing violations: 1 duplicate helper removed and 2 call sites switched, 0 baselined.
 - Follow-up: none.
+
+
+## 2026-12-17: Apply fixture overlays before the shared build
+- Rule: In Trivy fixture setup, pass an optional overlay callback to the shared builder before its single native Kedgr build, because rebuilding in a scenario duplicates build selection and overwrites an unnecessary first binary.
+- Level: 1 with level-2 regression coverage. Delete 117's duplicate build/home lookup and keep the build decision in build_trivy_fixture; its optional callback is forwarded by trivy_begin.
+- Enforced by: TestFixtureBuildAppliesOptionalOverlayOnce in test/e2e/trivyfixture/fixture_test.go and the existing 116/117 scenarios. The test runs the actual shared shell builder with recorded compiler inputs, checks one native build in both modes, and requires the base-only overlay unless explicitly opted in.
+- Proven: Before the hook, extra-false passed and extra-true failed because the overlay callback never ran. Both modes now pass, including one callback before the opted-in build, preservation of pin/clock mappings, and no callback or extra mapping in the default build.
+- Existing violations: 1 duplicate native build removed, 0 baselined. G4's intentional foreign-architecture build remains separate.
+- Follow-up: none.

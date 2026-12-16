@@ -71,6 +71,9 @@ for name in ["pin.go", "clock.go"]:
 assert len(overlay) == 2
 (dest / "overlay.json").write_text(json.dumps({"Replace": overlay}), encoding="utf-8")
 PY
+  if [ -n "${1:-}" ]; then
+    "$1" "$SRC" "$TRIVY_PRIVATE" || return 1
+  fi
   TRIVY_KEDGR="$TRIVY_PRIVATE/kedgr"
   (
     cd "$SRC" || exit 1
@@ -204,7 +207,7 @@ trivy_begin() {
   TRIVY_CONTROLLER_PID=
   trap trivy_cleanup EXIT
   start_server "$server_a" || return 1
-  build_trivy_fixture || return 1
+  build_trivy_fixture "${1:-}" || return 1
   TRIVY_CONFIG="$private/cli.json"
   TRIVY_MANIFEST="$private/manifest"
   export KEDGR_CONFIG="$TRIVY_CONFIG" KEDGR_TOKEN_STORE=none
