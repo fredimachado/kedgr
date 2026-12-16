@@ -321,6 +321,111 @@ count=$(grep -Fc 'vulnerabilities:web/main ok' <<<"$snapshot") || die "clean che
 [ "$count" = 1 ] || die "TUI clean check was duplicated"
 pass "step 10: complete clean assessment recovers once per incident on both transports; one TUI snapshot shows web check"
 
+# Adopt a real service whose task supplies only the matching environment label.
+# Keep image A on independent bound workloads so exclusion of B has a positive control.
+trivy_deploy web "$WEB_V1_DIGEST" || die "cannot restore the independent control image"
+control_image=$(web_image) || die "cannot capture the independent control image"
+[ "$control_image" = "$image_a" ] || die "independent control is not image A"
+adopted_service="$PROJECT-$ENVN-adopted-main"
+listing=$(complete_listing inside "$server_a" docker service ls --format '{{.Name}}') || die "cannot check adopted service name"
+if grep -Fxq "$adopted_service" <<<"$listing"; then die "adopted fixture service name already exists"; fi
+control_spec=$(inside "$server_a" docker service inspect "$PROJECT-$ENVN-web-main") || die "cannot inspect control service network"
+control_network=$(jq -er '.[0].Spec.TaskTemplate.Networks | if length == 1 then .[0].Target else empty end' <<<"$control_spec") || die "control service must have exactly one network"
+[ -n "$control_network" ] || die "empty control network"
+inside "$server_a" docker service create --detach --name "$adopted_service" --network "$control_network" \
+  --label "kedgr.e2e.trivy=$PROJECT/$ENVN" --container-label "kedgr.environment=$ENVN" \
+  --health-cmd true --health-interval 2s --health-timeout 2s --health-start-period 1s --health-retries 3 \
+  "$REG/e2e/web@$WEB_V2_DIGEST" >"$LOG/trivy-adopted-create.out" 2>&1 || die "cannot create owned adopted service"
+adopted_id=$(inside "$server_a" docker service inspect "$adopted_service" --format '{{.ID}}') || die "cannot capture adopted service ID"
+[[ "$adopted_id" =~ ^[a-z0-9]{25}$ ]] || die "invalid adopted service ID"
+adopted_node=$(inside "$server_a" docker info --format '{{.Swarm.NodeID}}') || die "cannot capture adopted task node"
+[[ "$adopted_node" =~ ^[a-z0-9]{25}$ ]] || die "invalid adopted node ID"
+adopted_task_is() {
+  local environment=$1 phase=$2 ids container task_id task service
+  ids=$(complete_listing inside "$server_a" docker ps -q --no-trunc --filter "label=com.docker.swarm.service.name=$adopted_service") || return 1
+  [[ "$ids" =~ ^[a-f0-9]{64}$ ]] || return 1
+  container=$(inside "$server_a" docker inspect "$ids") || return 1
+  # The container inherits kedgr.test.version from the fixture image.
+  jq -e --arg id "$ids" --arg image "$image_b" --arg service "$adopted_service" --arg sid "$adopted_id" --arg env "$environment" '
+    length == 1 and all(.Id == $id and .Image == $image and .State.Running and .State.Health.Status == "healthy"
+      and .Config.Labels["com.docker.swarm.service.id"] == $sid
+      and .Config.Labels["com.docker.swarm.service.name"] == $service
+      and ((.Config.Labels | with_entries(select((.key | startswith("kedgr.")) and .key != "kedgr.test.version"))) == {"kedgr.environment":$env}))' <<<"$container" >/dev/null || return 1
+  task_id=$(jq -er '.[0].Config.Labels["com.docker.swarm.task.id"]' <<<"$container") || return 1
+  [[ "$task_id" =~ ^[a-z0-9]{25}$ ]] || return 1
+  task=$(inside "$server_a" docker inspect --type task "$task_id") || return 1
+  jq -e --arg task "$task_id" --arg sid "$adopted_id" --arg node "$adopted_node" --arg container "$ids" --arg env "$environment" '
+    length == 1 and all(.ID == $task and .ServiceID == $sid and .NodeID == $node
+      and .DesiredState == "running" and .Status.State == "running" and .Status.ContainerStatus.ContainerID == $container
+      and .Spec.ContainerSpec.Labels == {"kedgr.environment":$env})' <<<"$task" >/dev/null || return 1
+  service=$(inside "$server_a" docker service inspect "$adopted_service") || return 1
+  jq -e --arg id "$adopted_id" --arg env "$environment" --arg scope "$PROJECT/$ENVN" '
+    length == 1 and all(.ID == $id and .Spec.Labels["kedgr.e2e.trivy"] == $scope
+      and .Spec.TaskTemplate.ContainerSpec.Labels == {"kedgr.environment":$env})' <<<"$service" >/dev/null || return 1
+  printf '%s\n' "$container" >"$LOG/trivy-adopted-$phase-container.json" || return 1
+  printf '%s\n' "$task" >"$LOG/trivy-adopted-$phase-task.json" || return 1
+  printf '%s\n' "$service" >"$LOG/trivy-adopted-$phase-service.json"
+}
+wait_trivy_state 'healthy adopted task with only matching environment' adopted_task_is "$ENVN" before || die "adopted task identity or labels are wrong"
+cat >>"$TRIVY_MANIFEST/kedgr.yml" <<YML
+  adopted:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        service: $adopted_service
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+trivy_cli deploy adopted --adopt --version "$WEB_V2_DIGEST" --manifest-dir "$TRIVY_MANIFEST" \
+  >"$LOG/trivy-adopted-deploy.out" 2>&1 || die "cannot adopt matching partial-label service"
+grep -Fq 'state: succeeded' "$LOG/trivy-adopted-deploy.out" || die "adoption did not reach its terminal success"
+wait_trivy_state 'adopted identity and partial labels preserved' adopted_task_is "$ENVN" matching || die "adoption changed task identity or labels"
+for id in "$image_a" "$image_b"; do
+  advisory=CVE-2090-11601
+  [ "$id" = "$image_b" ] || advisory=CVE-2090-11602
+  jq -cn --arg advisory "$advisory" '{mode:"vulnerable",findings:[{advisory:$advisory,package:"openssl",installed:"1.0",fixed:"2.0",severity:"CRITICAL"}]}' |
+    inside "$server_a" sh -c 'cat > "$1" && chown kedgr:kedgr "$1"' sh "/var/lib/kedgr-faketrivy/image-${id#sha256:}.json" || die "cannot seed independent adopted and control findings"
+done
+collect_again || die "cannot collect adopted ownership"
+wait_trivy_state 'collected adopted binding before its scan' trivy_check_is vulnerabilities:adopted/main unknown || die "adopted binding was not collected before scanning"
+set_trivy_result "$server_a" clean || die "cannot start matching-label generation"
+advance_trivy_slot || die "cannot advance matching-label scan"
+wait_trivy_report "$server_a" succeeded "$TRIVY_SLOT" || die "matching-label scan did not succeed"
+report=$(trivy_report "$server_a") || die "cannot read matching-label report"
+jq -e --arg id "$image_a" '.images | any(.id == $id and any(.owners[]; .app == "web" and .role == "main") and any(.findings[]; .advisory == "CVE-2090-11602"))' <<<"$report" >/dev/null || die "independent control was not scanned"
+wait_trivy_state 'independent control finding' trivy_check_is vulnerabilities:web/main critical CVE-2090-11602 || die "independent control finding did not appear"
+printf '%s\n' "$report" >"$LOG/trivy-adopted-matching-report.json" || die "cannot save matching-label evidence"
+pass "adopted service and task identities verified; independent control advisory scanned"
+jq -e --arg id "$image_b" '.images | any(.id == $id and any(.owners[]; .app == "adopted" and .role == "main") and any(.findings[]; .advisory == "CVE-2090-11601"))' <<<"$report" >/dev/null || die "matching environment-only adopted task was omitted despite a scanned control"
+wait_trivy_state 'adopted advisory counted' trivy_check_is vulnerabilities:adopted/main critical '1 critical' || die "adopted finding was not counted"
+wait_trivy_state 'adopted advisory detail' trivy_check_is vulnerabilities:adopted/main critical CVE-2090-11601 || die "adopted advisory did not appear"
+records=$(trivy_invocations "$server_a") || die "cannot read matching-label invocations"
+jq -e --argjson generation "$TRIVY_GENERATION" --arg a "$image_a" --arg b "$image_b" '[.[] | select(.generation == $generation and .image_id != "") | .image_id] | sort == ([$a,$b] | sort)' <<<"$records" >/dev/null || die "matching-label scan did not include exactly the control and adopted IDs"
+old_adopted=$(jq -er '.[0].Id' "$LOG/trivy-adopted-matching-container.json") || die "cannot capture old adopted container"
+[[ "$old_adopted" =~ ^[a-f0-9]{64}$ ]] || die "invalid old adopted container"
+inside "$server_a" docker service update --detach --container-label-add "kedgr.environment=${ENVN}conflict" "$adopted_id" \
+  >"$LOG/trivy-adopted-conflict-update.out" 2>&1 || die "cannot set conflicting task label"
+wait_trivy_state 'replacement adopted task with conflicting environment' adopted_task_is "${ENVN}conflict" conflicting || die "conflicting replacement task did not become healthy"
+listing=$(complete_listing inside "$server_a" docker ps -q --no-trunc --filter "label=com.docker.swarm.service.name=$adopted_service") || die "cannot prove old adopted container stopped"
+if grep -Fxq "$old_adopted" <<<"$listing"; then die "old matching adopted container is still running"; fi
+collect_again || die "cannot collect conflicting-label ownership"
+set_trivy_result "$server_a" clean || die "cannot start conflicting-label generation"
+advance_trivy_slot || die "cannot advance conflicting-label scan"
+wait_trivy_report "$server_a" succeeded "$TRIVY_SLOT" || die "conflicting-label scan did not succeed"
+report=$(trivy_report "$server_a") || die "cannot read conflicting-label report"
+jq -e --arg a "$image_a" --arg b "$image_b" '(.images | all(.id != $b)) and (.images | any(.id == $a and any(.owners[]; .app == "web" and .role == "main") and any(.findings[]; .advisory == "CVE-2090-11602")))' <<<"$report" >/dev/null || die "conflicting task was included or independent control was omitted"
+wait_trivy_state 'control still scanned with conflicting adopted task' trivy_check_is vulnerabilities:web/main critical CVE-2090-11602 || die "conflicting-label phase lacks independent control"
+records=$(trivy_invocations "$server_a") || die "cannot read conflicting-label invocations"
+jq -e --argjson generation "$TRIVY_GENERATION" --arg a "$image_a" '[.[] | select(.generation == $generation and .image_id != "") | .image_id] == [$a]' <<<"$records" >/dev/null || die "conflicting-label scan did not scan only the control ID"
+printf '%s\n' "$report" >"$LOG/trivy-adopted-conflicting-report.json" || die "cannot save conflicting-label evidence"
+pass "adopted environment-only tasks are scanned and counted; conflicting tasks are excluded while independent control scans"
+
+
 # 11. Disable, restart, and advance with no workers, collection, checks or recoveries.
 trivy_setup disabled --disable-trivy || die "cannot disable Trivy"
 restart_scanner_agent || die "cannot restart disabled agent"

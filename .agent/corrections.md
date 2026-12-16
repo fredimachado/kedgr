@@ -696,3 +696,12 @@
 - Proven: On lane d, bypassing saved-report rescheduling reaches the new old-deadline assertion and fails with both hosts warning, retaining next run 11:00 despite saved hour 23 (run.sh exit 1). The production branch passes scenario 117, including no extra scans or health notifications and both new 23:00 reports (run.sh exit 0).
 - Existing violations: 1 missing scenario phase added, 0 baselined. Existing deterministic earlier-hour, timezone and overdue restart controls remain in the worker tests.
 - Follow-up: none. The phase completes an authenticated ownership exchange after setup restarts the node before crossing the first scan boundary.
+
+
+## 2026-12-16: Verify adopted task labels on a real Swarm
+- Rule: In Trivy adoption integration coverage, prove the service/task/container identity, scan a matching environment-only task, then exclude a conflicting task while an independently bound image still scans, because ordinary fully labelled services do not exercise partial-label admission.
+- Level: 2. Docker identity, labels, ownership collection and scan evidence are runtime facts; the end-to-end phase checks them directly without changing production types or adding a source-text guard.
+- Enforced by: The adopted-service phase in test/e2e/scenarios/116-trivy.sh, using distinct adopted and control image IDs and advisories, exact task labels, successful running-container listings, report ownership and scanner invocation evidence.
+- Proven: On lane d, restoring paired project/environment admission passes the real identity and independently scanned control checks, then fails with "matching environment-only adopted task was omitted despite a scanned control" (run.sh exit 1). The captured report contains the control advisory and omits the adopted image.
+- Existing violations: 1 missing scenario phase added, 0 baselined. The existing list/inspect tests retain matching and conflicting label-subset coverage.
+- Follow-up: none.
