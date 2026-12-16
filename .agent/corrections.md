@@ -732,3 +732,12 @@
 - Proven: Before the hook, extra-false passed and extra-true failed because the overlay callback never ran. Both modes now pass, including one callback before the opted-in build, preservation of pin/clock mappings, and no callback or extra mapping in the default build.
 - Existing violations: 1 duplicate native build removed, 0 baselined. G4's intentional foreign-architecture build remains separate.
 - Follow-up: none.
+
+
+## 2026-12-17: Retry a fake server address another run took
+- Rule: In fakeserver `start`, retry with the next free address when Docker reports the chosen one in use, because two runs sharing a network can list it as free before either claims it. A caller's address is never replaced, other errors stay fatal, and the retries stop after five addresses.
+- Level: 2. Docker's IPAM would allocate atomically, but on Docker 29.7.2 an address it picks is not kept across a stop and start, and fake servers must keep theirs; the harness test checks the retry, its bound and the fatal paths.
+- Enforced by: test/e2e/tests/fakeserver-start.sh (taken-first, explicit-taken, other-error, all-taken), run and shellchecked by CI's harness job.
+- Proven: On main, taken-first exited 125 with "Address already in use" and all-taken made one docker run instead of five. Two real `fakeserver.sh start` calls launched together in WSL with separate FS_HOME and owners failed the same way with main's script, and came up at .10 and .11 in four runs with the fix.
+- Existing violations: 1 check-then-act address choice fixed, 0 baselined. The second network's address reuses the first one's host part, which Docker keeps unique, so it needs no retry.
+- Follow-up: none.
