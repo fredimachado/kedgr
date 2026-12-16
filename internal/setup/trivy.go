@@ -35,7 +35,7 @@ const (
 	trivyDownload
 )
 
-var trivyInstallStat = regexp.MustCompile(`^[0-9]+:[0-9]+ [0-7]{3,4}$`)
+var trivyInstallStat = regexp.MustCompile(`^[0-9]+:[0-9]+ [0-7]{1,4}$`)
 
 func trivyAction(f *Facts, asset trivy.Asset) (trivyInstallAction, error) {
 	for _, entry := range []struct{ stat, message string }{

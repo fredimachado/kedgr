@@ -27,6 +27,12 @@ func TestTrivyRepairsMatchingInstallation(t *testing.T) {
 	for _, node := range []bool{false, true} {
 		for _, drift := range []struct{ name, lib, bin string }{
 			{"file mode", "0:0 755", "0:0 644"},
+			{"file mode 0", "0:0 755", "0:0 0"},
+			{"file mode 77", "0:0 755", "0:0 77"},
+			{"file mode 700", "0:0 755", "0:0 700"},
+			{"directory mode 0", "0:0 0", "0:0 755"},
+			{"directory mode 77", "0:0 77", "0:0 755"},
+			{"directory mode 700", "0:0 700", "0:0 755"},
 			{"file owner", "0:0 755", "1000:0 755"},
 			{"directory mode", "0:0 777", "0:0 755"},
 			{"directory owner", "1000:0 755", "0:0 755"},

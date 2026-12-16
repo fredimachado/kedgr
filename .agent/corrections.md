@@ -630,3 +630,12 @@
 - Proven: Holding claimsMu across remote collection fails the precheck with "collector held ownership lock during remote exchange" instead of hanging the bubble. Slice 9 uses loaded scanner records and synchronous decoder requests rather than new worker gates.
 - Existing violations: The overlapping ownership fixture already contains the precheck; 0 new deliberately held mutex waits added. Other fixture locks only protect short state copies.
 - Follow-up: none within slices 9 and 10.
+
+## 2026-12-16: Accept unpadded octal stat modes
+
+- Rule: In setup metadata, accept one to four octal mode digits because GNU stat omits leading zeroes.
+- Level: 2. The observation format needs behavioral regression cases, not a new type.
+- Enforced by: TestTrivyRepairsMatchingInstallation restrictive file and directory cases for 0, 77 and 700, on agent/node and live/dry runs.
+- Proven: The new cases failed with unverifiable metadata; restoring the three-digit minimum reproduces those failures.
+- Existing violations: 1 fixed, 0 baselined; no other three-digit octal matchers in internal/setup.
+- Follow-up: none.
