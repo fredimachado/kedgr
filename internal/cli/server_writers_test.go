@@ -139,6 +139,9 @@ func TestServerRegisterWritesOnlyTheDigest(t *testing.T) {
 // Each server command refuses a malformed line with its usage line and exit 2 before it looks at the user, the
 // configuration or any state: on a system other than Linux the next check would answer exit 1.
 func TestServerWritersRefuseUsageFirst(t *testing.T) {
+	if _, _, ok := serverCommandArgs("server-ids", nil); !ok {
+		t.Error("server-ids must accept zero arguments")
+	}
 	const (
 		register   = "server-register: expected a Swarm node ID and a private ADDRESS:PORT\n"
 		unregister = "server-unregister: expected a Swarm node ID\n"
@@ -148,6 +151,8 @@ func TestServerWritersRefuseUsageFirst(t *testing.T) {
 		args  []string
 		usage string
 	}{
+		{[]string{"server-ids", testNodeID}, "server-ids: expected no arguments\n"},
+		{[]string{"server-ids", "--", "x"}, "server-ids: expected no arguments\n"},
 		{[]string{"server-register"}, register},
 		{[]string{"server-register", testNodeID}, register},
 		{[]string{"server-register", strings.ToUpper(testNodeID), "10.0.0.5:7711"}, register},
@@ -171,6 +176,42 @@ func TestServerWritersRefuseUsageFirst(t *testing.T) {
 		if code != 2 || out != "" || errs != c.usage {
 			t.Errorf("%q: exit %d, stdout %q, stderr %q", c.args, code, out, errs)
 		}
+	}
+}
+
+func TestServerIDsPrintsOnlyCompleteRegistrationIDs(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the probe runs on the Linux server")
+	}
+	ctx := t.Context()
+	c := clusterState(t)
+	var out, errs bytes.Buffer
+	if code := printServerIDs(ctx, c.StateDir, &out, &errs); code != 0 || out.String() != "[]\n" || errs.Len() != 0 {
+		t.Errorf("empty IDs: exit %d stdout %q stderr %q", code, out.String(), errs.String())
+	}
+	for _, id := range []string{"zyxwvutsrqponmlkjihgfedcb", testNodeID} {
+		if err := agent.RegisterServer(ctx, c, id, netip.MustParseAddrPort("10.0.0.5:7711"), []byte("private registration token")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := state.Open(c.StateDir, c.KeyFile, state.ClusterEnvironment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close() //nolint:errcheck // The helper assertions determine the result; close releases ownership.
+	out.Reset()
+	errs.Reset()
+	if code := printServerIDs(ctx, c.StateDir, &out, &errs); code != 0 || out.String() != "[\"abcdefghijklmnopqrstuvwxy\",\"zyxwvutsrqponmlkjihgfedcb\"]\n" || errs.Len() != 0 {
+		t.Errorf("owned IDs: exit %d stdout %q stderr %q", code, out.String(), errs.String())
+	}
+	out.Reset()
+	errs.Reset()
+	if code := printServerIDs(ctx, filepath.Join(t.TempDir(), "absent"), &out, &errs); code != 1 || out.Len() != 0 || errs.String() != "server-ids: cannot read the cluster state\n" {
+		t.Errorf("failed IDs: exit %d stdout %q stderr %q", code, out.String(), errs.String())
+	}
+	errs.Reset()
+	if code := printServerIDs(ctx, c.StateDir, failingWriter{}, &errs); code != 1 || errs.String() != "server-ids: cannot write the answer\n" {
+		t.Errorf("write failure: exit %d stderr %q", code, errs.String())
 	}
 }
 

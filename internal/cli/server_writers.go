@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/netip"
@@ -21,11 +22,13 @@ const (
 	serverRegisterCommand   = "server-register"
 	serverUnregisterCommand = "server-unregister"
 	serverDigestCommand     = "server-digest"
+	serverIDsCommand        = "server-ids"
 )
 
-var serverCommands = []string{serverRegisterCommand, serverUnregisterCommand, serverDigestCommand}
+var serverCommands = []string{serverRegisterCommand, serverUnregisterCommand, serverDigestCommand, serverIDsCommand}
 
 var serverCommandUsage = map[string]string{
+	serverIDsCommand:        "server-ids: expected no arguments",
 	serverRegisterCommand:   "server-register: expected a Swarm node ID and a private ADDRESS:PORT",
 	serverUnregisterCommand: "server-unregister: expected a Swarm node ID",
 	serverDigestCommand:     "server-digest: expected a Swarm node ID",
@@ -64,6 +67,8 @@ func runServerCommand(name string, args []string, out, errout io.Writer) (code i
 			return h.NodeID(ctx)
 		}
 		return registerServer(ctx, f.Cluster, nodeID, address, self, out, errout)
+	case serverIDsCommand:
+		return printServerIDs(ctx, f.Cluster.StateDir, out, errout)
 	case serverUnregisterCommand:
 		return unregisterServer(ctx, f.Cluster, nodeID, out, errout)
 	}
@@ -73,6 +78,9 @@ func runServerCommand(name string, args []string, out, errout io.Writer) (code i
 // serverCommandArgs checks a server command's arguments: a Swarm node ID, and for server-register a private
 // ADDRESS:PORT the servers table stores. Anything else, -- included, is a usage error.
 func serverCommandArgs(name string, args []string) (string, netip.AddrPort, bool) {
+	if name == serverIDsCommand {
+		return "", netip.AddrPort{}, len(args) == 0
+	}
 	want := 1
 	if name == serverRegisterCommand {
 		want = 2
@@ -143,6 +151,20 @@ func printServerDigest(ctx context.Context, stateDir, nodeID string, out, errout
 	}
 	if _, err := io.WriteString(out, answer); err != nil {
 		fmt.Fprintln(errout, "server-digest: cannot write the answer")
+		return 1
+	}
+	return 0
+}
+
+// printServerIDs emits identities only after the whole owner-checked read succeeds.
+func printServerIDs(ctx context.Context, stateDir string, out, errout io.Writer) int {
+	ids, err := state.RegisteredNodeIDs(ctx, stateDir)
+	if err != nil {
+		fmt.Fprintln(errout, "server-ids: cannot read the cluster state")
+		return 1
+	}
+	if err := json.NewEncoder(out).Encode(ids); err != nil {
+		fmt.Fprintln(errout, "server-ids: cannot write the answer")
 		return 1
 	}
 	return 0

@@ -104,3 +104,33 @@ func hasServersTable(ctx context.Context, tx *sql.Tx) (bool, error) {
 	}
 	return false, errNoServersTable
 }
+
+// RegisteredNodeIDs reads registration identities without ownership or credentials.
+func RegisteredNodeIDs(ctx context.Context, stateDir string) ([]string, error) {
+	ids := []string{}
+	err := readHostedState(ctx, stateDir, clusterOwner, func(tx *sql.Tx) error {
+		if has, err := hasServersTable(ctx, tx); err != nil || !has {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT node_id FROM servers ORDER BY node_id`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			if !ValidNodeID(id) || len(ids) > 0 && ids[len(ids)-1] >= id {
+				return errors.New("invalid registered node IDs")
+			}
+			ids = append(ids, id)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
+}

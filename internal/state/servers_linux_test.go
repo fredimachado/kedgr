@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"database/sql"
 	"errors"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"kedgr/internal/nodeproto"
@@ -40,6 +42,9 @@ func TestServerReadersNeedTheTableFromSchema28(t *testing.T) {
 	if servers, err := ReadRegisteredServers(ctx, dir, key); err != nil || len(servers) != 0 {
 		t.Errorf("ReadRegisteredServers of a schema 27 state = %+v, %v", servers, err)
 	}
+	if ids, err := RegisteredNodeIDs(ctx, dir); err != nil || ids == nil || len(ids) != 0 {
+		t.Errorf("RegisteredNodeIDs schema 27=%v,%v", ids, err)
+	}
 
 	s, dir, keyFile := testStoreEnv(t, ClusterEnvironment)
 	if err := s.Claim(ctx, ClusterProject); err != nil {
@@ -49,6 +54,9 @@ func TestServerReadersNeedTheTableFromSchema28(t *testing.T) {
 		t.Fatal(err)
 	}
 	const want = "the cluster state has no servers table"
+	if ids, err := RegisteredNodeIDs(ctx, dir); err == nil || err.Error() != want || ids != nil {
+		t.Errorf("RegisteredNodeIDs missing table=%v,%v", ids, err)
+	}
 	if digest, ok, err := ServerDigest(ctx, dir, checkNodeID); err == nil || err.Error() != want || ok || digest != "" {
 		t.Errorf("ServerDigest without the table at schema %d = %q, %t, %v", schemaVersion, digest, ok, err)
 	}
@@ -122,6 +130,9 @@ func TestReadOnlyServerReadersWorkWhileOwned(t *testing.T) {
 		t.Fatal(err)
 	}
 	var owner *OwnerError
+	if ids, err := RegisteredNodeIDs(ctx, envDir); !errors.As(err, &owner) || ids != nil {
+		t.Errorf("RegisteredNodeIDs wrong owner=%v,%v", ids, err)
+	}
 	if _, _, err := ServerDigest(ctx, envDir, checkNodeID); !errors.As(err, &owner) {
 		t.Fatalf("ServerDigest of an environment's state: %v", err)
 	}
@@ -131,5 +142,57 @@ func TestReadOnlyServerReadersWorkWhileOwned(t *testing.T) {
 	}
 	if _, err := ReadRegisteredServers(ctx, envDir, key); !errors.As(err, &owner) {
 		t.Fatalf("ReadRegisteredServers of an environment's state: %v", err)
+	}
+}
+
+func TestRegisteredNodeIDsWhileOwned(t *testing.T) {
+	ctx := t.Context()
+	s, dir, _ := testStoreEnv(t, ClusterEnvironment)
+	if err := s.Claim(ctx, ClusterProject); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := RegisteredNodeIDs(ctx, dir); err != nil || ids == nil || len(ids) != 0 {
+		t.Errorf("empty IDs=%v,%v", ids, err)
+	}
+	want := []string{checkNodeID, "zyxwvutsrqponmlkjihgfedcb"}
+	for _, id := range []string{want[1], want[0]} {
+		if err := s.PutServer(ctx, id, netip.MustParseAddrPort("10.0.0.5:7711"), []byte("registration token")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := registrationStateContents(t, dir)
+	ids, err := RegisteredNodeIDs(ctx, dir)
+	if err != nil || !reflect.DeepEqual(ids, want) {
+		t.Errorf("owned IDs=%v,%v; want %v", ids, err, want)
+	}
+	if after := registrationStateContents(t, dir); !maps.Equal(before, after) {
+		t.Errorf("ID read changed database, WAL or ownership files: %v", changedFiles(before, after))
+	}
+	if lock, err := lockOwner(filepath.Join(dir, "owner.lock")); err == nil {
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+		t.Fatal("ID read lost the owning lock")
+	}
+	for _, bad := range []string{filepath.Join(t.TempDir(), "absent"), t.TempDir()} {
+		if ids, err := RegisteredNodeIDs(ctx, bad); err == nil || ids != nil {
+			t.Errorf("unavailable IDs=%v,%v", ids, err)
+		}
+	}
+	broken := t.TempDir()
+	if err := os.Chmod(broken, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(broken, "state.db"), []byte("not a database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := RegisteredNodeIDs(ctx, broken); err == nil || ids != nil {
+		t.Errorf("corrupt IDs=%v,%v", ids, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `PRAGMA ignore_check_constraints=ON; UPDATE servers SET node_id='zz' WHERE node_id='zyxwvutsrqponmlkjihgfedcb'`); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := RegisteredNodeIDs(ctx, dir); err == nil || ids != nil {
+		t.Errorf("invalid row returned a partial inventory: %v,%v", ids, err)
 	}
 }

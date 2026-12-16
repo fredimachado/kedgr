@@ -615,6 +615,13 @@
 - Enforced by: TestRecordRejectsImpossibleClaimOffsets and TestWorkerRejectsImpossibleClaimOffsetsAtAdmission in internal/trivyscan.
 - Proven: All four impossible-offset cases were accepted and suppressed the next legitimate slot before the fix. The skip-raw-claim-grammar-check mutation restores both failures; valid offsets and legitimate future claims remain accepted and excluded appropriately.
 - Existing violations: 1 record claim boundary fixed; 0 baselined. Report, inventory and checkpoint timestamps already use the checker.
+## 2026-12-16: Compare database content without WAL read marks
+
+- Rule: In live SQLite read-only tests, compare the database and WAL content and ownership evidence while excluding state.db-shm, because readers update the WAL index's read marks by design and SHM holds no database content.
+- Level: 2. SQLite's live file behavior needs a runtime assertion; the shared snapshot helper defines the compared evidence.
+- Enforced by: registrationStateContents, TestG4RegistrationPreflight and TestRegisteredNodeIDsWhileOwned.
+- Proven: The original full-directory assertion failed on state.db-shm. The corrected preflight passes while checking database, WAL and ownership bytes and the held owning lock.
+- Existing violations: 1 fixed, 0 baselined. Other all-file comparisons inspected use stopped/killed-writer fixtures and remain unchanged.
 - Follow-up: none.
 ## 2026-12-16: Fail before waiting on a held mutex in synctest
 - Rule: In a synctest fixture that deliberately overlaps operations, check a potentially held mutex with TryLock before entering a path that waits on it, because a mutex wait is not durably blocked and prevents the virtual watchdog from advancing.
