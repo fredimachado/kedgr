@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -195,17 +196,19 @@ func TestFindingDetailIsBoundedAndSafe(t *testing.T) {
 	duplicate := critical
 	duplicate.Servers = []string{"gamma", "alpha"}
 	duplicate.Finding.Fixed = "4"
-	detail := Detail([]Affected{high, critical, duplicate}, true)
-	if !strings.HasPrefix(detail, "1 critical, 1 high") || !strings.Contains(detail, "coverage incomplete") {
+	equal := critical
+	equal.Servers = []string{"delta", "alpha"}
+	detail := Detail([]Affected{high, critical, duplicate, equal}, true)
+	if !strings.HasPrefix(detail, "2 critical, 1 high") || !strings.Contains(detail, "coverage incomplete") {
 		t.Fatalf("missing counts or coverage: %q", detail)
 	}
 	if !strings.Contains(detail, "Z-CRITICAL") || strings.Index(detail, "Z-CRITICAL") > strings.Index(detail, "A-HIGH") {
 		t.Fatalf("critical is not the first sample: %q", detail)
 	}
-	if strings.Count(detail, "Z-CRITICAL") != 1 || !strings.Contains(detail, "2, 4") || !strings.Contains(detail, "alpha, beta, gamma") {
-		t.Fatalf("missing deduplicated fixes or servers: %q", detail)
+	if strings.Count(detail, "Z-CRITICAL") != 2 || !strings.Contains(detail, "(fix 2) [alpha, beta, delta]") || !strings.Contains(detail, "(fix 4) [alpha, gamma]") {
+		t.Fatalf("missing distinct fixes or deduplicated servers: %q", detail)
 	}
-	if detail != Detail([]Affected{duplicate, critical, high}, true) {
+	if detail != Detail([]Affected{equal, duplicate, critical, high}, true) {
 		t.Fatal("detail depends on input order")
 	}
 	many := []Affected{}
@@ -399,5 +402,65 @@ func TestParseImageLimitsOnlyScannerRecords(t *testing.T) {
 	over := escapeKeys(scanWithResults(t, "["+scanResult(jsonArray(record, MaxFindings+1))+"]"))
 	if got, err := ParseImage(over, imageID(1)); !errors.Is(err, errImageReport) || got != nil {
 		t.Fatalf("escaped overflow: %d findings, %v; want nil and %v", len(got), err, errImageReport)
+	}
+}
+
+func TestDetailDeduplicatesAcrossImageIDs(t *testing.T) {
+	f := Finding{Advisory: "CVE-2026-1601", Package: "lib", Installed: "1", Fixed: "2, 3", Severity: "CRITICAL"}
+	rows := []Affected{{ImageID: imageID(1), Finding: f, Servers: []string{"beta", "alpha"}}, {ImageID: imageID(2), Finding: f, Servers: []string{"gamma", "beta"}}, {ImageID: imageID(3), Finding: f, Servers: []string{"alpha"}}}
+	rows[1].Finding.Fixed = "3,2"
+	before := encoded(t, rows)
+	got := Detail(rows, false)
+	if !strings.HasPrefix(got, "1 critical, 0 high") || strings.Count(got, f.Advisory) != 1 || !strings.Contains(got, "[alpha, beta, gamma]") {
+		t.Fatalf("cross-image finding counted or sampled repeatedly: %q", got)
+	}
+	slices.Reverse(rows)
+	if reversed := Detail(rows, false); reversed != got {
+		t.Fatalf("reversed detail = %q, want %q", reversed, got)
+	}
+	slices.Reverse(rows)
+	if !bytes.Equal(before, encoded(t, rows)) {
+		t.Fatal("detail mutated source findings or server slices")
+	}
+}
+
+func TestDetailKeepsDifferentFindingVersionsSeparate(t *testing.T) {
+	base := Finding{Advisory: "CVE-A", Package: "lib", Installed: "1", Fixed: "2", Severity: "CRITICAL"}
+	for _, tc := range []struct {
+		name          string
+		changed       Finding
+		first, second string
+	}{
+		{"advisory", Finding{Advisory: "CVE-B", Package: "lib", Installed: "1", Fixed: "2", Severity: "CRITICAL"}, "CVE-A lib 1 (fix 2)", "CVE-B lib 1 (fix 2)"},
+		{"package", Finding{Advisory: "CVE-A", Package: "zlib", Installed: "1", Fixed: "2", Severity: "CRITICAL"}, "CVE-A lib 1 (fix 2)", "CVE-A zlib 1 (fix 2)"},
+		{"installed", Finding{Advisory: "CVE-A", Package: "lib", Installed: "2", Fixed: "2", Severity: "CRITICAL"}, "CVE-A lib 1 (fix 2)", "CVE-A lib 2 (fix 2)"},
+		{"fixed", Finding{Advisory: "CVE-A", Package: "lib", Installed: "1", Fixed: "3", Severity: "CRITICAL"}, "CVE-A lib 1 (fix 2)", "CVE-A lib 1 (fix 3)"},
+		{"no fix", Finding{Advisory: "CVE-A", Package: "lib", Installed: "1", Severity: "CRITICAL"}, "CVE-A lib 1 (no fix)", "CVE-A lib 1 (fix 2)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []Affected{{ImageID: imageID(1), Finding: base, Servers: []string{"alpha"}}, {ImageID: imageID(1), Finding: tc.changed, Servers: []string{"beta"}}}
+			got := Detail(rows, false)
+			if !strings.HasPrefix(got, "2 critical, 0 high") || !strings.Contains(got, tc.first) || !strings.Contains(got, tc.second) || strings.Index(got, tc.first) > strings.Index(got, tc.second) {
+				t.Fatalf("distinct %s findings lost or misordered: %q", tc.name, got)
+			}
+			slices.Reverse(rows)
+			if reversed := Detail(rows, false); reversed != got {
+				t.Fatalf("%s order changed detail: %q != %q", tc.name, reversed, got)
+			}
+		})
+	}
+}
+
+func TestDetailEqualFindingUsesHighestSeverity(t *testing.T) {
+	f := Finding{Advisory: "CVE-2026-1602", Package: "lib", Installed: "1", Fixed: "2", Severity: "HIGH"}
+	rows := []Affected{{ImageID: imageID(1), Finding: f, Servers: []string{"alpha"}}, {ImageID: imageID(2), Finding: f, Servers: []string{"beta"}}}
+	rows[1].Finding.Severity = "CRITICAL"
+	got := Detail(rows, false)
+	if !strings.HasPrefix(got, "1 critical, 0 high") || strings.Count(got, f.Advisory) != 1 || !strings.Contains(got, "[alpha, beta]") {
+		t.Fatalf("equal finding did not keep highest severity: %q", got)
+	}
+	slices.Reverse(rows)
+	if reversed := Detail(rows, false); reversed != got {
+		t.Fatalf("highest severity depends on arrival order: %q != %q", reversed, got)
 	}
 }

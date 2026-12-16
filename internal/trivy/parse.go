@@ -21,6 +21,22 @@ type Affected struct {
 	Servers []string `json:"servers"`
 }
 
+type findingIdentity struct {
+	Advisory  string
+	Package   string
+	Installed string
+	Fixed     string
+}
+
+func identityOfFinding(f Finding) findingIdentity {
+	return findingIdentity{Advisory: f.Advisory, Package: f.Package, Installed: f.Installed, Fixed: f.Fixed}
+}
+
+type imageFindingIdentity struct {
+	ImageID string
+	Finding findingIdentity
+}
+
 var errImageReport = errors.New("invalid trivy image report")
 
 // ParseImage accepts only a complete scan of the requested immutable local image.
@@ -233,7 +249,7 @@ func combineFinding(a, b Finding) (Finding, error) {
 
 // Detail formats validated contributions without exposing raw scanner fields.
 func Detail(findings []Affected, incomplete bool) string {
-	byKey := map[[4]string]Affected{}
+	byKey := map[findingIdentity]Affected{}
 	for _, affected := range findings {
 		if !imageDigest.MatchString(affected.ImageID) || !validFinding(affected.Finding) {
 			return "coverage incomplete; invalid findings"
@@ -243,23 +259,29 @@ func Detail(findings []Affected, incomplete bool) string {
 				return "coverage incomplete; invalid findings"
 			}
 		}
-		affected.Servers = slices.Clone(affected.Servers)
-		key := [4]string{affected.ImageID, affected.Finding.Advisory, affected.Finding.Package, affected.Finding.Installed}
-		if previous, ok := byKey[key]; ok {
-			combined, err := combineFinding(previous.Finding, affected.Finding)
-			if err != nil {
-				return "coverage incomplete; invalid findings"
-			}
-			affected.Finding = combined
-			affected.Servers = append(affected.Servers, previous.Servers...)
+		fixed, err := combineFixes(affected.Finding.Fixed, "")
+		if err != nil {
+			return "coverage incomplete; invalid findings"
 		}
-		slices.Sort(affected.Servers)
-		affected.Servers = slices.Compact(affected.Servers)
-		byKey[key] = affected
+		affected.Finding.Fixed = fixed
+		key := identityOfFinding(affected.Finding)
+		if previous, ok := byKey[key]; ok {
+			if severityOrder(affected.Finding.Severity) < severityOrder(previous.Finding.Severity) {
+				previous.Finding.Severity = affected.Finding.Severity
+			}
+			previous.Servers = append(previous.Servers, affected.Servers...)
+			byKey[key] = previous
+		} else {
+			affected.Servers = slices.Clone(affected.Servers)
+			byKey[key] = affected
+		}
 	}
+
 	ordered := make([]Affected, 0, len(byKey))
 	critical, high := 0, 0
 	for _, affected := range byKey {
+		slices.Sort(affected.Servers)
+		affected.Servers = slices.Compact(affected.Servers)
 		if !Actionable(affected.Finding.Severity, affected.Finding.Fixed) {
 			continue
 		}
@@ -271,7 +293,7 @@ func Detail(findings []Affected, incomplete bool) string {
 		ordered = append(ordered, affected)
 	}
 	slices.SortFunc(ordered, func(a, b Affected) int {
-		return cmp.Or(compareFinding(a.Finding, b.Finding), cmp.Compare(a.ImageID, b.ImageID))
+		return cmp.Or(compareFinding(a.Finding, b.Finding), cmp.Compare(a.Finding.Fixed, b.Finding.Fixed))
 	})
 	detail := fmt.Sprintf("%d critical, %d high", critical, high)
 	if incomplete {

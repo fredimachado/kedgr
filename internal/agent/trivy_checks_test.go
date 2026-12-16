@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -622,6 +624,72 @@ func TestTrivyChecksUseRevisedScheduleDuringRescan(t *testing.T) {
 		}
 		if health := trivyHealth(cp.Coverage[0], trivy.Now()); health.State != monitor.Warning || !strings.Contains(health.Detail, "overdue") {
 			t.Errorf("missed scanner: %+v", health)
+		}
+	})
+}
+
+func TestVulnerabilityMixedArchitectureCountsAndIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
+		cp := vulnerabilityFixture(trivy.Finding{})
+		deliveries := make(chan clusterDelivery, 32)
+		mon, publish := vulnerabilityMonitor(t, s, &cp, deliveries)
+		stop := startVulnerabilityMonitor(t, mon)
+		defer stop()
+		vulnerabilityDeliveries(t, deliveries, 0, "")
+		for _, image := range []struct{ id, server string }{{trivyImgA, "amd64"}, {trivyImgB, "arm64"}} {
+			for _, group := range []struct {
+				severity string
+				count    int
+			}{{"CRITICAL", 27}, {"HIGH", 107}} {
+				for i := 0; i < group.count; i++ {
+					f := trivy.Finding{Advisory: fmt.Sprintf("CVE-%s-%03d", group.severity, i), Package: "lib", Installed: "1", Fixed: "2", Severity: group.severity}
+					cp.Assessments[0].Findings = append(cp.Assessments[0].Findings, trivy.Affected{ImageID: image.id, Finding: f, Servers: []string{image.server}})
+				}
+			}
+		}
+		otherEnv := vulnerabilityFixture(trivyCritFinding).Assessments[0]
+		otherEnv.Workload.Environment = "prod"
+		otherEnv.Findings[0].Servers = []string{"foreign-environment"}
+		otherApp := vulnerabilityFixture(trivyCritFinding).Assessments[0]
+		otherApp.Workload.App = "other"
+		otherApp.Findings[0].Servers = []string{"foreign-workload"}
+		cp.Assessments = append(cp.Assessments, otherEnv, otherApp)
+		vulnerabilityStep(publish, cp)
+		first := vulnerabilityRow(t, s)
+		t.Logf("captured mixed-architecture row: %s: %s", first.State, first.Detail)
+		if first.State != monitor.Critical || !strings.HasPrefix(first.Detail, "27 critical, 107 high") || len(first.Detail) > trivy.MaxDetailBytes || strings.Count(first.Detail, "CVE-") != trivy.MaxSampleFindings || !strings.Contains(first.Detail, "[amd64, arm64]") || strings.Contains(first.Detail, "foreign-") {
+			t.Fatalf("mixed architecture counts or isolation failed: %+v", first)
+		}
+		apiMessages := func() []clusterDelivery {
+			var selected []clusterDelivery
+			for _, delivery := range cutoverMessages(deliveries) {
+				if strings.Contains(delivery.text, "vulnerabilities:api/web") {
+					selected = append(selected, delivery)
+				}
+			}
+			return selected
+		}
+		messages := apiMessages()
+		channels := map[string]int{}
+		for _, message := range messages {
+			channels[message.channel]++
+			if !strings.Contains(message.text, "27 critical, 107 high") || strings.Contains(message.text, "foreign-") {
+				t.Errorf("mixed-architecture delivery crossed scope: %+v", message)
+			}
+		}
+		if channels["webhook"] != 1 || channels["telegram"] != 1 || len(messages) != 2 {
+			t.Fatalf("initial transitions = %v, messages %+v", channels, messages)
+		}
+		slices.Reverse(cp.Assessments[0].Findings)
+		vulnerabilityStep(publish, cp)
+		after := vulnerabilityRow(t, s)
+		if after.Detail != first.Detail || !after.Since.Equal(first.Since) || !after.Notified.Equal(first.Notified) {
+			t.Fatalf("reordering changed incident: before %+v, after %+v", first, after)
+		}
+		stop()
+		if extra := apiMessages(); len(extra) != 0 {
+			t.Fatalf("identical findings sent another transition: %+v", extra)
 		}
 	})
 }

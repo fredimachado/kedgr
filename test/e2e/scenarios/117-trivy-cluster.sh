@@ -444,6 +444,57 @@ done
 other_environment_isolated || die "clean scan changed another environment's scope"
 pass "step 5: newer vulnerable reports reconcile both hosts; complete clean reports recover each logical workload once"
 
+# Hold a real rollout between its two tasks so one bound workload has distinct IDs.
+mixed_images_distinct() {
+  local a b
+  a=$(running_image "$server_a" "com.docker.swarm.service.name=$PROJECT-$ENVN-web-main") || return 1
+  b=$(running_image "$server_b" "com.docker.swarm.service.name=$PROJECT-$ENVN-web-main") || return 1
+  [ "$a" != "$b" ] || return 1
+  { [ "$a" = "$image_a" ] && [ "$b" = "$image_b" ]; } || { [ "$a" = "$image_b" ] && [ "$b" = "$image_a" ]; }
+}
+mixed_counts() {
+  local want=$1 rows
+  rows=$(trivy_checks) || return 1
+  jq -e --arg prefix "$want critical, 107 high" '
+    [.[] | select(.name == "vulnerabilities:web/main" and .state == "critical")] |
+    length == 1 and all(.detail | startswith($prefix) and contains("scanner") and contains("worker") and
+      ([scan("CVE-2090-MIX-")] | length == 3))' <<<"$rows" >/dev/null
+}
+mixed_service=$(inside "$server_a" docker service inspect --format '{{.ID}}' "$PROJECT-$ENVN-web-main") || die "cannot read bound rollout service"
+[[ "$mixed_service" =~ ^[a-z0-9]{25}$ ]] || die "invalid bound rollout service ID"
+inside "$server_a" docker service update --detach --update-parallelism 1 --update-delay 24h \
+  --image "$REG/e2e/web@$WEB_V2_DIGEST" "$mixed_service" >"$LOG/trivy-cluster-mixed-update.log" 2>&1 || die "cannot begin controlled distinct-image rollout"
+wait_trivy_state 'different immutable web images on the two hosts' mixed_images_distinct || die "rollout did not establish distinct image IDs"
+mixed_image_a=$(running_image "$server_a" "com.docker.swarm.service.name=$PROJECT-$ENVN-web-main") || die "cannot capture scanner rollout image"
+mixed_image_b=$(running_image "$server_b" "com.docker.swarm.service.name=$PROJECT-$ENVN-web-main") || die "cannot capture worker rollout image"
+[ "$mixed_image_a" != "$mixed_image_b" ] || die "distinct-image capture lost rollout separation"
+after_service=$(inside "$server_a" docker service inspect --format '{{.ID}}' "$PROJECT-$ENVN-web-main") || die "cannot confirm rollout binding"
+[ "$after_service" = "$mixed_service" ] || die "rollout replaced the bound service"
+jq -cn --arg scanner "$mixed_image_a" --arg worker "$mixed_image_b" '{scanner:$scanner,worker:$worker}' >"$LOG/trivy-cluster-mixed-images.json" || die "cannot save distinct image evidence"
+mixed_findings=$(jq -cn '
+  [range(0;27) | {advisory:("CVE-2090-MIX-C-" + tostring),package:"lib",installed:"1",fixed:"2",severity:"CRITICAL"}] +
+  [range(0;107) | {advisory:("CVE-2090-MIX-H-" + tostring),package:"lib",installed:"1",fixed:"2",severity:"HIGH"}]') || die "cannot prepare mixed-image findings"
+image_result "$server_a" "$mixed_image_a" "$mixed_findings" || die "cannot seed scanner mixed-image findings"
+image_result "$server_b" "$mixed_image_b" "$mixed_findings" || die "cannot seed worker mixed-image findings"
+for server in "$server_a" "$server_b"; do set_trivy_result "$server" clean || die "cannot advance mixed-image generation"; done
+collect_cluster || die "cannot publish mixed-image inventory"
+advance_trivy_slot || die "cannot advance mixed-image scan"
+cluster_scanned || die "mixed-image cluster scan failed"
+wait_trivy_state 'one finding set across distinct images' mixed_counts 27 || die "finding counts still depend on image ID"
+trivy_checks >"$LOG/trivy-cluster-mixed-counts.json" || die "cannot save mixed-image count evidence"
+assert_delivery web/main critical 2
+other_environment_isolated || die "mixed-image findings crossed environments"
+mixed_changed=$(jq -c '.[0].fixed="3"' <<<"$mixed_findings") || die "cannot prepare a distinct fixed version"
+image_result "$server_b" "$mixed_image_b" "$mixed_changed" || die "cannot change worker fixed version"
+set_trivy_result "$server_b" clean || die "cannot advance distinct-fix generation"
+advance_trivy_slot || die "cannot advance distinct-fix scan"
+cluster_scanned || die "distinct-fix cluster scan failed"
+wait_trivy_state 'different fixes remain separate findings' mixed_counts 28 || die "different fixed versions collapsed"
+trivy_checks >"$LOG/trivy-cluster-distinct-fix-counts.json" || die "cannot save distinct-fix evidence"
+assert_delivery web/main critical 2
+other_environment_isolated || die "distinct-fix findings crossed environments"
+pass "distinct images count 27 critical and 107 high once; a changed fix adds one finding without another transition"
+
 setup_cluster disabled --disable-trivy || die "cannot disable the cluster"
 wait_trivy_state 'removed cluster scanner checks' checks_absent || die "disabled checks remain"
 for server in "$server_a" "$server_b"; do

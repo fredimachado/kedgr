@@ -616,7 +616,7 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 	hasGap := workloadHasGap(w, ev.Gaps)
 	prev, hasPrev := prevAssess[w]
 
-	byKey := map[[4]string]Affected{}
+	byKey := map[imageFindingIdentity]Affected{}
 	pendingSet := map[string]bool{}
 	assessedOnline := map[string]bool{}
 	runningCount := 0
@@ -629,16 +629,15 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 		if !Actionable(f.Severity, f.Fixed) {
 			return
 		}
-		key := [4]string{imgID, f.Advisory, f.Package, f.Installed}
+		if fixed, err := combineFixes(f.Fixed, ""); err != nil {
+			combineOverflow = true
+		} else {
+			f.Fixed = fixed
+		}
+		key := imageFindingIdentity{ImageID: imgID, Finding: identityOfFinding(f)}
 		if cur, ok := byKey[key]; ok {
-			combined, err := combineFinding(cur.Finding, f)
-			if err != nil {
-				combineOverflow = true
-				if severityOrder(f.Severity) < severityOrder(cur.Finding.Severity) {
-					cur.Finding.Severity = f.Severity
-				}
-			} else {
-				cur.Finding = combined
+			if severityOrder(f.Severity) < severityOrder(cur.Finding.Severity) {
+				cur.Finding.Severity = f.Severity
 			}
 			cur.Servers = append(cur.Servers, server)
 			byKey[key] = cur
@@ -857,7 +856,7 @@ func safeReason(reason, fallback string) string {
 }
 
 func compareAffected(a, b Affected) int {
-	return cmp.Or(compareFinding(a.Finding, b.Finding), cmp.Compare(a.ImageID, b.ImageID))
+	return cmp.Or(compareFinding(a.Finding, b.Finding), cmp.Compare(a.Finding.Fixed, b.Finding.Fixed), cmp.Compare(a.ImageID, b.ImageID))
 }
 
 func sortCheckpoint(cp *Checkpoint) {
@@ -1120,12 +1119,18 @@ func validateAssessmentBody(a Assessment) error {
 	if a.Complete && (len(a.PendingIDs) > 0 || a.Retained != nil) {
 		return errCheckpoint
 	}
-	seenFindings := make(map[[4]string]bool, len(a.Findings))
+	seenFindings := make(map[imageFindingIdentity]bool, len(a.Findings))
 	for _, af := range a.Findings {
 		if !imageDigest.MatchString(af.ImageID) || !validFinding(af.Finding) || !Actionable(af.Finding.Severity, af.Finding.Fixed) || len(af.Servers) == 0 {
 			return errCheckpoint
 		}
-		key := [4]string{af.ImageID, af.Finding.Advisory, af.Finding.Package, af.Finding.Installed}
+		finding := af.Finding
+		fixed, err := combineFixes(finding.Fixed, "")
+		if err != nil {
+			return errCheckpoint
+		}
+		finding.Fixed = fixed
+		key := imageFindingIdentity{ImageID: af.ImageID, Finding: identityOfFinding(finding)}
 		if seenFindings[key] {
 			return errCheckpoint
 		}
