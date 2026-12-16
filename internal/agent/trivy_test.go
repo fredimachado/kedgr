@@ -280,6 +280,7 @@ type trivyTestCluster struct {
 	engine.Cluster
 	mu          sync.Mutex
 	nodes       []engine.Node
+	nodesErr    error
 	services    map[string]engine.ServiceSnapshot
 	serviceErrs map[string]error
 	tasks       map[string][]engine.ServiceTask
@@ -290,7 +291,7 @@ type trivyTestCluster struct {
 func (c *trivyTestCluster) Nodes(context.Context) ([]engine.Node, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return slices.Clone(c.nodes), nil
+	return slices.Clone(c.nodes), c.nodesErr
 }
 
 func (c *trivyTestCluster) InspectService(_ context.Context, name string) (engine.ServiceSnapshot, error) {
@@ -3000,5 +3001,266 @@ func TestCollectorAllReplicasUnregisteredStayUnknown(t *testing.T) {
 		}
 		synctest.Wait()
 		assertTrivyTaskCoverage(t, h, cl, "unknown")
+	})
+}
+
+func trivyOwnershipExchangeHost(t *testing.T, composeManifest string, critical bool) (*Host, *trivyTestCluster, *trivySyncHost, *trivyTestNode) {
+	t.Helper()
+	env := scope.ID{Project: "shop", Environment: "prod"}
+	sh, f := hostedFile(t, env)
+	hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+	f.Server = "box"
+	f.Cluster.Trivy = &trivy.Config{Hour: hour}
+	local := newTrivySyncHost("node1aaaaaaaaaaaaaaaaaaaa")
+	local.setRunning("control", trivyImgC, swarmLabels(env, "api", "control", "svc-control", "shop-prod-api-control", "control-task"))
+	remote := startTrivyTestNode(t, "worker1", "node2bbbbbbbbbbbbbbbbbbbb", *f.Cluster.Trivy, time.UTC)
+	bindings := []state.Binding{{App: "api", Role: "control", Unit: 1, Name: "shop-prod-api-control", ServiceID: "svc-control"}}
+	manifestJSON := composeManifest
+	if composeManifest == "" {
+		manifestJSON = `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`
+		bindings = append(bindings, state.Binding{App: "api", Role: "worker", Unit: 1, Name: "shop-prod-api-worker", ServiceID: "svc-worker"})
+		remote.docker.setRunning("worker", trivyImgB, swarmLabels(env, "api", "worker", "svc-worker", "shop-prod-api-worker", "worker-task"))
+	} else {
+		remote.docker.setRunning("database", trivyImgB, map[string]string{"com.docker.compose.project": "owned-ledger", "com.docker.compose.service": "database", "com.docker.compose.oneoff": "False"})
+		remote.docker.setRunning("cache", trivyImgA, map[string]string{"com.docker.compose.project": "owned-ledger", "com.docker.compose.service": "cache", "com.docker.compose.oneoff": "False"})
+	}
+	if critical {
+		remote.scanner.setFindings(trivyImgB, []trivy.Finding{trivyCritFinding})
+	}
+	cl := &trivyTestCluster{nodes: []engine.Node{
+		{ID: local.nodeID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}},
+		{ID: remote.nodeID, Hostname: "worker1", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker1"}},
+	}, services: map[string]engine.ServiceSnapshot{"shop-prod-api-control": serviceSnap("svc-control", "shop-prod-api-control"), "shop-prod-api-worker": serviceSnap("svc-worker", "shop-prod-api-worker")}}
+	hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.RegisterForTest(engine.Remote{NodeID: remote.nodeID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: remote.token}, remote.dial)
+	sh.Engine = engine.Assemble(cl, hs)
+	h, err := Open(sh, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Close)
+	recordStoredReleases(t, h.runtimes[env].deployment.Store, "r1", manifestJSON, bindings)
+	h.trivyScanner = newTrivyFakeScanner()
+	h.trivyLocation = time.UTC
+	h.initTrivy(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); h.trivyCol.local.Run(ctx) }()
+	t.Cleanup(func() { cancel(); waitEvent(t, done, "ownership fixture local worker shutdown") })
+	h.trivyCol.collect(context.Background())
+	next, err := trivy.Next(hour, time.UTC, trivy.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := trivy.WaitUntil(context.Background(), next); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+	h.trivyCol.collect(context.Background())
+	synctest.Wait()
+	for _, a := range h.trivyCol.snapshot().Assessments {
+		if !a.Complete {
+			t.Fatalf("baseline ownership incomplete: %+v", a)
+		}
+	}
+	return h, cl, local, remote
+}
+
+func holdTrivyCollectionExchange(t *testing.T, h *Host, remote *trivyTestNode) (func(), <-chan struct{}) {
+	t.Helper()
+	synctest.Wait()
+	gate, entered := make(chan struct{}), make(chan struct{}, 1)
+	release := sync.OnceFunc(func() { close(gate) })
+	remote.docker.mu.Lock()
+	remote.docker.invEntered, remote.docker.blockInv = entered, gate
+	remote.docker.shouldBlockInv = func() bool { return true }
+	remote.docker.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); h.trivyCol.collect(ctx) }()
+	t.Cleanup(func() { release(); cancel(); waitEvent(t, done, "held collection shutdown") })
+	waitEvent(t, entered, "remote exchange inventory entry")
+	return release, done
+}
+
+func persistedTrivyCheckpoint(t *testing.T, h *Host) trivy.Checkpoint {
+	t.Helper()
+	data, err := h.cluster.store.TrivyCheckpoint(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := trivy.DecodeCheckpoint(data, trivy.Now().Add(trivy.ClockSkew))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cp
+}
+
+func TestCollectorBindingChangesDuringExchange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, cl, _, remote := trivyOwnershipExchangeHost(t, "", false)
+		release, done := holdTrivyCollectionExchange(t, h, remote)
+		store := h.runtimes[scope.ID{Project: "shop", Environment: "prod"}].deployment.Store
+		recordStoredReleases(t, store, "r2", `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v2"}}}`, []state.Binding{
+			{App: "api", Role: "control", Unit: 1, Name: "shop-prod-api-control", ServiceID: "svc-control"},
+			{App: "api", Role: "worker", Unit: 1, Name: "shop-prod-api-worker", ServiceID: "svc-new-worker"},
+		})
+		cl.mu.Lock()
+		cl.services["shop-prod-api-worker"] = serviceSnap("svc-new-worker", "shop-prod-api-worker")
+		cl.mu.Unlock()
+		release()
+		waitEvent(t, done, "collection after binding change")
+		cp := persistedTrivyCheckpoint(t, h)
+		worker := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "worker", Kind: "image"}
+		if a, ok := findAssessment(cp, worker); !ok || a.Complete || a.Severity() != "unknown" {
+			t.Errorf("old binding completed new deployment: %+v", a)
+		}
+		worker.Role = "control"
+		if a, ok := findAssessment(cp, worker); !ok || !a.Complete || a.Severity() != "ok" {
+			t.Errorf("binding change affected control: %+v", a)
+		}
+		remote.docker.replaceContainers("new-worker", trivyImgB, swarmLabels(scope.ID{Project: "shop", Environment: "prod"}, "api", "worker", "svc-new-worker", "shop-prod-api-worker", "new-task"))
+		h.trivyCol.collect(context.Background())
+		worker.Role = "worker"
+		if a, ok := findAssessment(persistedTrivyCheckpoint(t, h), worker); !ok || !a.Complete || a.Severity() != "ok" {
+			t.Errorf("stable binding did not regain coverage: %+v", a)
+		}
+	})
+}
+
+func TestCollectorComposeOwnershipChangesDuringExchange(t *testing.T) {
+	for _, change := range []string{"project", "placement"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"},"db":{"kind":"compose","file":"compose.yml","project_name":"owned-ledger","placement":{"server":"worker1"}}}}`
+				h, _, local, remote := trivyOwnershipExchangeHost(t, manifestJSON, false)
+				release, done := holdTrivyCollectionExchange(t, h, remote)
+				updated := strings.Replace(manifestJSON, "owned-ledger", "new-ledger", 1)
+				if change == "placement" {
+					updated = strings.Replace(manifestJSON, `"server":"worker1"`, `"server":"box"`, 1)
+				}
+				recordStoredReleases(t, h.runtimes[scope.ID{Project: "shop", Environment: "prod"}].deployment.Store, "r2", updated, []state.Binding{{App: "api", Role: "control", Unit: 1, Name: "shop-prod-api-control", ServiceID: "svc-control"}})
+				release()
+				waitEvent(t, done, "collection after Compose ownership change")
+				cp := persistedTrivyCheckpoint(t, h)
+				for _, role := range []string{"database", "cache"} {
+					workload := trivy.Workload{Project: "shop", Environment: "prod", App: "db", Role: role, Kind: "compose"}
+					if a, ok := findAssessment(cp, workload); !ok || a.Complete || a.Severity() != "unknown" {
+						t.Errorf("changed Compose %s completed old physical owner: %+v", role, a)
+					}
+				}
+				control := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "control", Kind: "image"}
+				if a, ok := findAssessment(cp, control); !ok || !a.Complete {
+					t.Errorf("Compose change affected control: %+v", a)
+				}
+				if change == "project" {
+					remote.docker.replaceContainers("new-database", trivyImgB, map[string]string{"com.docker.compose.project": "new-ledger", "com.docker.compose.service": "database", "com.docker.compose.oneoff": "False"})
+					remote.docker.setRunning("new-cache", trivyImgA, map[string]string{"com.docker.compose.project": "new-ledger", "com.docker.compose.service": "cache", "com.docker.compose.oneoff": "False"})
+				} else {
+					local.setRunning("moved-database", trivyImgB, map[string]string{"com.docker.compose.project": "owned-ledger", "com.docker.compose.service": "database", "com.docker.compose.oneoff": "False"})
+					local.setRunning("moved-cache", trivyImgA, map[string]string{"com.docker.compose.project": "owned-ledger", "com.docker.compose.service": "cache", "com.docker.compose.oneoff": "False"})
+				}
+				h.trivyCol.collect(context.Background())
+				if err := trivy.WaitUntil(context.Background(), h.trivyCol.local.Snapshot().Next); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				h.trivyCol.collect(context.Background())
+				for _, a := range persistedTrivyCheckpoint(t, h).Assessments {
+					if !a.Complete {
+						t.Errorf("stable Compose owner stayed incomplete: %+v", a)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestCollectorIncompleteSecondReadCannotRetire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, cl, _, remote := trivyOwnershipExchangeHost(t, "", true)
+		worker := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "worker", Kind: "image"}
+		if a, ok := findAssessment(h.trivyCol.snapshot(), worker); !ok || a.Severity() != "critical" {
+			t.Fatalf("baseline incident missing: %+v", a)
+		}
+		cl.mu.Lock()
+		delete(cl.services, "shop-prod-api-worker")
+		cl.mu.Unlock()
+		release, done := holdTrivyCollectionExchange(t, h, remote)
+		cl.mu.Lock()
+		cl.nodesErr = errors.New("second ownership read unavailable")
+		cl.mu.Unlock()
+		release()
+		waitEvent(t, done, "collection with failed second read")
+		if a, ok := findAssessment(persistedTrivyCheckpoint(t, h), worker); !ok || a.Complete || a.Severity() != "critical" {
+			t.Errorf("failed second read retired incident: %+v, present %t", a, ok)
+		}
+		cl.mu.Lock()
+		cl.nodesErr = nil
+		cl.mu.Unlock()
+		h.trivyCol.collect(context.Background())
+		if a, ok := findAssessment(persistedTrivyCheckpoint(t, h), worker); ok {
+			t.Errorf("stable absent workload did not retire: %+v", a)
+		}
+	})
+}
+
+func TestCollectorOwnershipRecheckDoesNotBlockDeploy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _, _, remote := trivyOwnershipExchangeHost(t, "", false)
+		release, collectionDone := holdTrivyCollectionExchange(t, h, remote)
+		// A mutex wait cannot advance synctest's failure watchdog.
+		if !h.claimsMu.TryLock() {
+			release()
+			waitEvent(t, collectionDone, "collection after ownership-lock refusal")
+			t.Fatal("collector held ownership lock during remote exchange")
+		}
+		h.claimsMu.Unlock()
+		controller := h.runtimes[scope.ID{Project: "shop", Environment: "prod"}].deployment
+		type terminalResult struct {
+			operation string
+			err       error
+		}
+		result := make(chan terminalResult, 1)
+		deployDone := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(func() { release(); cancel(); waitEvent(t, deployDone, "terminal-write worker shutdown") })
+		go func() {
+			defer close(deployDone)
+			if _, err := controller.Foreign(ctx); err != nil {
+				result <- terminalResult{err: err}
+				return
+			}
+			op, _, err := controller.Store.Admit(ctx, state.Admission{RequestID: "deploy-during-trivy-exchange", ActorID: "admin", Kind: "deploy", App: "api", PublicRequest: []byte(`{}`)})
+			if err == nil {
+				err = controller.Store.Finish(ctx, op.ID, state.Outcome{State: "succeeded"})
+			}
+			result <- terminalResult{operation: op.ID, err: err}
+		}()
+		var got terminalResult
+		select {
+		case got = <-result:
+		case <-time.After(time.Minute):
+			t.Fatal("deployment terminal write blocked during collection")
+		}
+		waitEvent(t, deployDone, "deployment terminal write")
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		synctest.Wait()
+		select {
+		case <-collectionDone:
+			t.Error("deployment terminal write completed only after the held exchange ended")
+		default:
+		}
+		op, err := controller.Store.Operation(context.Background(), got.operation)
+		if err != nil || op.State != "succeeded" {
+			t.Errorf("terminal deployment not committed: %+v, %v", op, err)
+		}
+		release()
+		waitEvent(t, collectionDone, "collection after terminal write")
 	})
 }

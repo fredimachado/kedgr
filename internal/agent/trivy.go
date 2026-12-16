@@ -456,7 +456,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		return
 	}
 
-	read := c.host.trivyOwnership(colCtx)
+	before := c.host.trivyOwnership(colCtx)
 	if ctx.Err() != nil {
 		return
 	}
@@ -495,7 +495,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		}
 	}
 	if localNodeID == "" && localServer != "" {
-		for id, entry := range read.Servers {
+		for id, entry := range before.Servers {
 			if entry.Ownership.Server == localServer {
 				localNodeID = id
 				break
@@ -515,7 +515,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	if localNodeID != "" {
 		expectedSet[localNodeID] = true
 	}
-	for id := range read.Servers {
+	for id := range before.Servers {
 		expectedSet[id] = true
 	}
 	for id := range registeredSet {
@@ -552,7 +552,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	var remotes []remoteTask
 
 	for _, nodeID := range expectedIDs {
-		entry, hasEntry := read.Servers[nodeID]
+		entry, hasEntry := before.Servers[nodeID]
 		srvName := serverNameFor(nodeID, entry)
 		if srvName == "" {
 			continue
@@ -647,6 +647,17 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		return
 	}
 
+	after := c.host.trivyOwnership(colCtx)
+	if ctx.Err() != nil {
+		return
+	}
+	complete := before.Complete && after.Complete
+	for nodeID := range after.Servers {
+		if _, observed := obsByNode[nodeID]; !observed {
+			complete = false
+		}
+	}
+
 	observations := make([]trivy.Observation, 0, len(obsByNode))
 	for _, nodeID := range expectedIDs {
 		if obs, ok := obsByNode[nodeID]; ok {
@@ -654,8 +665,10 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		}
 	}
 
-	owners := mergeOwners(read.Servers)
-	gaps := append(slices.Clone(read.Gaps), trivyTaskGaps(colCtx, eng.Cluster(), owners, read.Servers)...)
+	owners := mergeOwners(after.Servers)
+	gaps := append(slices.Clone(before.Gaps), after.Gaps...)
+	gaps = append(gaps, changedTrivyOwnership(before, after)...)
+	gaps = append(gaps, trivyTaskGaps(colCtx, eng.Cluster(), owners, after.Servers)...)
 	prevForMerge := prev
 	if !hasPrev {
 		prevForMerge = trivy.Checkpoint{}
@@ -670,7 +683,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		Servers:           observations,
 		Owners:            owners,
 		Gaps:              gaps,
-		OwnershipComplete: read.Complete,
+		OwnershipComplete: complete && colCtx.Err() == nil,
 	}, now)
 	if err != nil {
 		c.logWarn(ctx, "trivy merge failed")

@@ -241,6 +241,40 @@ func trivyTaskGaps(ctx context.Context, cl engine.Cluster, owners []trivy.Owner,
 	return slices.CompactFunc(gaps, func(a, b trivy.Gap) bool { return compareGap(a, b) == 0 })
 }
 
+type placedTrivyOwner struct {
+	NodeID string
+	Owner  trivy.Owner
+}
+
+func changedTrivyOwnership(before, after ownershipRead) []trivy.Gap {
+	owners := func(read ownershipRead) map[placedTrivyOwner]bool {
+		set := map[placedTrivyOwner]bool{}
+		for nodeID, entry := range read.Servers {
+			if entry.Err != nil {
+				continue
+			}
+			for _, owner := range entry.Ownership.Owners {
+				set[placedTrivyOwner{NodeID: nodeID, Owner: owner}] = true
+			}
+		}
+		return set
+	}
+	oldOwners, newOwners := owners(before), owners(after)
+	var gaps []trivy.Gap
+	for owner := range oldOwners {
+		if !newOwners[owner] {
+			gaps = append(gaps, trivy.Gap{Workload: owner.Owner.Workload, NodeID: owner.NodeID, Reason: "ownership changed"})
+		}
+	}
+	for owner := range newOwners {
+		if !oldOwners[owner] {
+			gaps = append(gaps, trivy.Gap{Workload: owner.Owner.Workload, NodeID: owner.NodeID, Reason: "ownership changed"})
+		}
+	}
+	slices.SortFunc(gaps, compareGap)
+	return slices.CompactFunc(gaps, func(a, b trivy.Gap) bool { return compareGap(a, b) == 0 })
+}
+
 func resolveComposePlacement(
 	where manifest.Where,
 	w trivy.Workload,
