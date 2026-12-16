@@ -2,6 +2,7 @@ package setup
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -59,14 +60,18 @@ type Facts struct {
 	AgentConfigStat string // "OWNER:GROUP MODE"
 
 	// Server clock and time zone, plus installed Trivy binary and private scanner directory state.
-	ZoneName         string    // IANA zone from /etc/localtime symlink under zoneinfo, or "" when unknown
-	ZoneOffset       string    // numeric UTC offset from date +%z, e.g. "+1000"
-	ZoneAbbr         string    // zone abbreviation from date +%Z, e.g. "AEST"
-	ServerTime       time.Time // server's UTC clock observation from date +%s
-	TrivySHA         string    // /usr/local/lib/kedgr/trivy (regular file, not symlink)
-	TrivyDirStat     string    // /var/lib/kedgr/trivy: "OWNER:GROUP MODE"
-	NodeTrivyDirStat string    // /var/lib/kedgr-node/trivy: "OWNER:GROUP MODE"
+	ZoneName         string         // IANA zone from /etc/localtime symlink under zoneinfo, or "" when unknown
+	ZoneLocation     *time.Location // rules of a regular /etc/localtime copy, or nil when unknown
+	ZoneOffset       string         // numeric UTC offset from date +%z, e.g. "+1000"
+	ZoneAbbr         string         // zone abbreviation from date +%Z, e.g. "AEST"
+	ServerTime       time.Time      // server's UTC clock observation from date +%s
+	TrivySHA         string         // /usr/local/lib/kedgr/trivy (regular file, not symlink)
+	TrivyDirStat     string         // /var/lib/kedgr/trivy: "OWNER:GROUP MODE"
+	NodeTrivyDirStat string         // /var/lib/kedgr-node/trivy: "OWNER:GROUP MODE"
 }
+
+// maxProbeTZifBytes bounds the copied /etc/localtime the probe sends. Bundled zone files are a few KiB.
+const maxProbeTZifBytes = 64 << 10
 
 // probeScript prints the facts as key=value lines. It only reads, so a dry run can run it. Every command is silenced and
 // defaulted, so a missing tool gives an empty value and never a failed probe. Docker is asked only once systemd says it is
@@ -144,11 +149,32 @@ echo "service_enabled=$(systemctl is-enabled kedgr 2>/dev/null)"
 d=/var/lib/kedgr
 [ -d "$d" ] && echo "data_dir_stat=$(stat -c '%%U:%%G %%a' "$d" 2>/dev/null)"
 echo "clock=$(date '+%%s %%z %%Z' 2>/dev/null)"
-if [ -L /etc/localtime ]; then
-  tz=$(readlink -f /etc/localtime 2>/dev/null || readlink /etc/localtime 2>/dev/null)
+lt=/etc/localtime
+if [ -L "$lt" ]; then
+  tz=$(readlink -f "$lt" 2>/dev/null || readlink "$lt" 2>/dev/null)
   case "$tz" in
     */zoneinfo/*) printf 'zone_name=%%s\n' "${tz#*/zoneinfo/}" ;;
   esac
+elif [ -f "$lt" ]; then
+  if tzn=$(stat -c '%%s' "$lt" 2>/dev/null) && [ "$tzn" -gt 0 ] 2>/dev/null && [ "$tzn" -le %[2]d ] 2>/dev/null; then
+    # Keep binary bytes in the pipe and check both commands without requiring pipefail.
+    if tze=$(
+      { tzstatus=$(
+          { { head -c %[3]d "$lt" 2>/dev/null; printf '%%s ' "$?" >&3; } | base64 -w 0 2>/dev/null >&4
+            printf '%%s' "$?" >&3
+          } 3>&1
+        )
+        [ "$tzstatus" = '0 0' ]
+      } 4>&1
+    ); then
+      tzbytes=$((${#tze} / 4 * 3))
+      case "$tze" in
+        *==) tzbytes=$((tzbytes - 2)) ;;
+        *=) tzbytes=$((tzbytes - 1)) ;;
+      esac
+      [ "$tzbytes" -eq "$tzn" ] && printf 'zone_tzif=%%s %%s\n' "$tzn" "$tze"
+    fi
+  fi
 fi
 tb=/usr/local/lib/kedgr/trivy
 [ -f "$tb" ] && [ ! -L "$tb" ] && echo "trivy_sha=$(sha256sum "$tb" 2>/dev/null | cut -d' ' -f1)"
@@ -159,9 +185,14 @@ ntd=/var/lib/kedgr-node/trivy
 exit 0
 `
 
+// probeCommand is probeScript for the shared network.
+func probeCommand(network string) string {
+	return fmt.Sprintf(probeScript, shellQuote(network), maxProbeTZifBytes, maxProbeTZifBytes+1)
+}
+
 // Probe reads the facts of the server in one script. network is the shared network to look for.
 func Probe(ctx context.Context, r Runner, network string) (*Facts, error) {
-	res, err := r.Run(ctx, fmt.Sprintf(probeScript, shellQuote(network)), nil)
+	res, err := r.Run(ctx, probeCommand(network), nil)
 	if err != nil {
 		return nil, fmt.Errorf("could not read the state of %s: %w", r.Target(), err)
 	}
@@ -284,6 +315,8 @@ func ParseFacts(out string) *Facts {
 			if name, ok := parseProbeZoneName(value); ok {
 				f.ZoneName = name
 			}
+		case "zone_tzif":
+			f.ZoneLocation = parseProbeTZif(value)
 		case "trivy_sha":
 			if stateSHA256.MatchString(value) {
 				f.TrivySHA = value
@@ -310,6 +343,31 @@ func parseProbeZoneName(raw string) (string, bool) {
 		return "", false
 	}
 	return raw, true
+}
+
+// parseProbeTZif loads a copied /etc/localtime from its observed byte count and standard base64 bytes. Anything
+// incomplete, oversized or unparsable gives nil.
+func parseProbeTZif(raw string) *time.Location {
+	size, encoded, ok := strings.Cut(raw, " ")
+	if !ok || len(encoded) > base64.StdEncoding.EncodedLen(maxProbeTZifBytes) || strings.ContainsAny(encoded, " \t\r\n") {
+		return nil
+	}
+	if size == "" || strings.Trim(size, "0123456789") != "" {
+		return nil
+	}
+	n, err := strconv.Atoi(size)
+	if err != nil || n <= 0 || n > maxProbeTZifBytes {
+		return nil
+	}
+	data, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil || len(data) != n {
+		return nil
+	}
+	loc, err := time.LoadLocationFromTZData("localtime", data)
+	if err != nil {
+		return nil
+	}
+	return loc
 }
 
 func parseProbeClock(raw string) (time.Time, string, string, bool) {

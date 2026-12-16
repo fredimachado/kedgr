@@ -1,12 +1,15 @@
 package setup
 
 import (
-	"fmt"
+	"bytes"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProbeCapturesIngressInspectFailure(t *testing.T) {
@@ -25,7 +28,7 @@ func TestProbeCapturesIngressInspectFailure(t *testing.T) {
 				"network inspect") case "$*" in *ingress) `+tc.inspect+`;; *) echo 'overlay swarm true p5net [{"Subnet":"172.20.0.0/24"}]';; esac;;
 				*) echo 'Docker version 29.9.3, build test';;
 			esac`)
-			script, _, _ := strings.Cut(fmt.Sprintf(probeScript, shellQuote("p5net")), "f=/etc/kedgr/agent.json")
+			script, _, _ := strings.Cut(probeCommand("p5net"), "f=/etc/kedgr/agent.json")
 			cmd := exec.Command("sh", "-c", script+"\nexit 0\n")
 			cmd.Env = append(os.Environ(), "PATH="+tools+":"+os.Getenv("PATH"))
 			out, err := cmd.CombinedOutput()
@@ -48,7 +51,7 @@ func TestProbePreservesDockerBuildJSON(t *testing.T) {
 	}
 	const buildJSON = `"6a43e3d" "Docker Engine\\Community"`
 	var buildLine string
-	for _, line := range strings.Split(fmt.Sprintf(probeScript, shellQuote("p5net")), "\n") {
+	for _, line := range strings.Split(probeCommand("p5net"), "\n") {
 		if strings.Contains(line, "docker_build=") {
 			buildLine = line
 			break
@@ -77,7 +80,7 @@ func TestProbePreservesNetworkOptionsJSON(t *testing.T) {
 	}
 	const optionsJSON = `{"encrypted":"","other":"back\\slash"}`
 	var optionsLine string
-	for _, line := range strings.Split(fmt.Sprintf(probeScript, shellQuote("p5net")), "\n") {
+	for _, line := range strings.Split(probeCommand("p5net"), "\n") {
 		if strings.Contains(line, "network_options=") {
 			optionsLine = line
 			break
@@ -99,11 +102,143 @@ func TestProbePreservesNetworkOptionsJSON(t *testing.T) {
 	}
 }
 
+// localtimeFragment is the probe's /etc/localtime block, reading path instead.
+func localtimeFragment(t *testing.T, path string) string {
+	t.Helper()
+	script := probeCommand("p5net")
+	start := strings.Index(script, "/etc/localtime")
+	end := strings.Index(script, "\ntb=")
+	if start < 0 || end < start {
+		t.Fatal("probe localtime block missing")
+	}
+	start = strings.LastIndex(script[:start], "\n") + 1
+	return "set -f\n" + strings.ReplaceAll(script[start:end], "/etc/localtime", shellQuote(path)) + "\nexit 0\n"
+}
+
+func TestProbeCopiesBoundedLocaltime(t *testing.T) {
+	root, tools := shellFixture(t)
+	newYork := goZoneTZif(t, "America/New_York")
+	zoneinfo := filepath.Join(root, "zoneinfo", "America")
+	if err := os.MkdirAll(zoneinfo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(zoneinfo, "New_York"), newYork, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	copied := filepath.Join(root, "copied")
+	if err := os.WriteFile(copied, newYork, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(root, "linked")
+	if err := os.Symlink(filepath.Join(zoneinfo, "New_York"), linked); err != nil {
+		t.Fatal(err)
+	}
+	// A valid zone padded past the limit still parses, so only the remote cap keeps it out.
+	oversized := filepath.Join(root, "oversized")
+	if err := os.WriteFile(oversized, append(bytes.Clone(newYork), make([]byte, 64<<10)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := filepath.Join(root, "unreadable")
+	if err := os.WriteFile(unreadable, newYork, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	failingTools := filepath.Join(root, "failing")
+	if err := os.Mkdir(failingTools, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	shellTool(t, failingTools, "base64", "cat >/dev/null; exit 1")
+
+	run := func(t *testing.T, path, extraPath string) string {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", localtimeFragment(t, path))
+		cmd.Env = append(os.Environ(), "PATH="+extraPath+tools+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("probe: %v: %s", err, out)
+		}
+		return string(out)
+	}
+
+	t.Run("regular copy supplies its rules", func(t *testing.T) {
+		out := run(t, copied, "")
+		if strings.Contains(out, "zone_name=") {
+			t.Fatalf("copy claimed a zone name: %q", out)
+		}
+		f := ParseFacts(out)
+		if f.ZoneLocation == nil {
+			t.Fatalf("copy supplied no rules: %q", out)
+		}
+		summer := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC).In(f.ZoneLocation).Format("-0700 MST")
+		winter := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC).In(f.ZoneLocation).Format("-0700 MST")
+		if summer != "-0400 EDT" || winter != "-0500 EST" {
+			t.Fatalf("copied rules give %q and %q", summer, winter)
+		}
+	})
+	t.Run("symlink keeps its name", func(t *testing.T) {
+		out := run(t, linked, "")
+		if f := ParseFacts(out); f.ZoneName != "America/New_York" || strings.Contains(out, "zone_tzif=") {
+			t.Fatalf("symlink output = %q", out)
+		}
+	})
+	t.Run("oversized copy is not sent", func(t *testing.T) {
+		if out := run(t, oversized, ""); strings.Contains(out, "zone_tzif=") {
+			t.Fatalf("oversized copy sent %d bytes of output", len(out))
+		}
+	})
+	t.Run("unreadable copy is not sent", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads a mode 000 file")
+		}
+		if out := run(t, unreadable, ""); strings.Contains(out, "zone_tzif=") || strings.Contains(out, "zone_name=") {
+			t.Fatalf("unreadable copy output = %q", out)
+		}
+	})
+	t.Run("failed encoding is not sent", func(t *testing.T) {
+		if out := run(t, copied, failingTools+":"); strings.Contains(out, "zone_tzif=") {
+			t.Fatalf("failed encoding output = %q", out)
+		}
+	})
+	t.Run("failed read is not sent", func(t *testing.T) {
+		readTools := filepath.Join(root, "read-failure")
+		if err := os.Mkdir(readTools, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		shellTool(t, readTools, "head", `/usr/bin/head "$@"; exit 1`)
+		if out := run(t, copied, readTools+":"); strings.Contains(out, "zone_tzif=") {
+			t.Fatal("failed read emitted a zone fact")
+		}
+	})
+	t.Run("growth after size observation is bounded", func(t *testing.T) {
+		growthTools := filepath.Join(root, "growth")
+		if err := os.Mkdir(growthTools, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		readPath := filepath.Join(root, "read-bytes")
+		shellTool(t, growthTools, "stat", "echo "+strconv.Itoa(len(newYork)))
+		shellTool(t, growthTools, "head", `/usr/bin/head "$@" > `+shellQuote(readPath)+`; cat `+shellQuote(readPath))
+		if out := run(t, oversized, growthTools+":"); strings.Contains(out, "zone_tzif=") {
+			t.Fatal("growing copy emitted a zone fact")
+		}
+		info, err := os.Stat(readPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() != 65537 {
+			t.Fatalf("read %d bytes after growth, want 65537", info.Size())
+		}
+	})
+	t.Run("missing file sends nothing", func(t *testing.T) {
+		if out := run(t, filepath.Join(root, "absent"), ""); out != "" {
+			t.Fatalf("missing file output = %q", out)
+		}
+	})
+}
+
 func TestProbeEmitsClockAndZone(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires sh")
 	}
-	_, tail, ok := strings.Cut(fmt.Sprintf(probeScript, shellQuote("p5net")), "f=/etc/kedgr/agent.json")
+	_, tail, ok := strings.Cut(probeCommand("p5net"), "f=/etc/kedgr/agent.json")
 	if !ok {
 		t.Fatal("probe tail missing")
 	}

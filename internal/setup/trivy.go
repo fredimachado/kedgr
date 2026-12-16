@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path"
 	"strconv"
-	"strings"
 	"time"
 	_ "time/tzdata"
 
@@ -219,7 +218,13 @@ func trivyScheduleSummary(f *Facts, hour trivy.Hour) (string, error) {
 			zoneLabel = f.ZoneName
 		}
 	}
-	if loc == nil {
+	if loc == nil && f.ZoneLocation != nil {
+		// A copied /etc/localtime carries the rules but no IANA name.
+		loc = f.ZoneLocation
+		zoneLabel = "localtime"
+	}
+	fixed := loc == nil
+	if fixed {
 		sec, ok := parseZoneOffsetSeconds(f.ZoneOffset)
 		if !ok {
 			return "", errors.New("could not read the server's time zone")
@@ -236,10 +241,16 @@ func trivyScheduleSummary(f *Facts, hour trivy.Hour) (string, error) {
 		return "", err
 	}
 	nextLocal := next.In(loc)
-	if !strings.HasPrefix(zoneLabel, "unknown zone (") {
-		zoneLabel = fmt.Sprintf("%s (%s)", zoneLabel, nextLocal.Format("-0700"))
+	offset := nextLocal.Format("-0700")
+	if !fixed {
+		zoneLabel = fmt.Sprintf("%s (%s)", zoneLabel, offset)
 	}
-	return fmt.Sprintf("daily at %02d:00 %s, next %s", hour, zoneLabel, nextLocal.Format("2006-01-02 15:04 -0700 MST")), nil
+	// Abbreviations in a copied zone file are server data.
+	abbr, _ := nextLocal.Zone()
+	if !probeZoneAbbr.MatchString(abbr) {
+		abbr = "UTC" + offset
+	}
+	return fmt.Sprintf("daily at %02d:00 %s, next %s %s", hour, zoneLabel, nextLocal.Format("2006-01-02 15:04 -0700"), abbr), nil
 }
 
 func trivyFetchTool(f *Facts) (string, error) {

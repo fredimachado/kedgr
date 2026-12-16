@@ -2,12 +2,16 @@ package setup
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -101,6 +105,107 @@ func TestProbeFactsTrivyAndZone(t *testing.T) {
 		if bf.ZoneName != "" || !bf.ServerTime.IsZero() || bf.ZoneOffset != "" {
 			t.Errorf("accepted malformed %q: zone=%q time=%v off=%q", bad, bf.ZoneName, bf.ServerTime, bf.ZoneOffset)
 		}
+	}
+}
+
+// goZoneTZif reads a zone's TZif bytes from the Go distribution's zone archive.
+func goZoneTZif(t *testing.T, name string) []byte {
+	t.Helper()
+	goroot, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatalf("go env GOROOT: %v", err)
+	}
+	zr, err := zip.OpenReader(filepath.Join(strings.TrimSpace(string(goroot)), "lib", "time", "zoneinfo.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	data, err := fs.ReadFile(zr, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// tzifV1 is a version 1 TZif with no transitions and one zone type.
+func tzifV1(abbr string, offset int32) []byte {
+	var b bytes.Buffer
+	b.WriteString("TZif")
+	b.Write(make([]byte, 16))
+	// isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
+	for _, n := range []uint32{0, 0, 0, 0, 1, uint32(len(abbr) + 1)} {
+		b.Write(binary.BigEndian.AppendUint32(nil, n))
+	}
+	b.Write(binary.BigEndian.AppendUint32(nil, uint32(offset)))
+	b.Write([]byte{0, 0})
+	b.WriteString(abbr)
+	b.WriteByte(0)
+	return b.Bytes()
+}
+
+func tzifFact(data []byte) string {
+	return fmt.Sprintf("zone_tzif=%d %s", len(data), base64.StdEncoding.EncodeToString(data))
+}
+
+func TestCopiedZoneUsesNextOffset(t *testing.T) {
+	newYork := goZoneTZif(t, "America/New_York")
+	for _, tc := range []struct {
+		name  string
+		now   time.Time
+		clock string // what date +%z %Z prints at now
+		hour  trivy.Hour
+		want  string
+	}{
+		{"spring forward", time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC), "-0500 EST", 2, "daily at 02:00 localtime (-0400), next 2026-03-09 02:00 -0400 EDT"},
+		{"fall back", time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC), "-0400 EDT", 1, "daily at 01:00 localtime (-0500), next 2026-11-02 01:00 -0500 EST"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := ParseFacts(fmt.Sprintf("clock=%d %s\n%s\n", tc.now.Unix(), tc.clock, tzifFact(newYork)))
+			got, err := trivyScheduleSummary(f, tc.hour)
+			if err != nil || got != tc.want {
+				t.Fatalf("summary = %q, %v; want %q", got, err, tc.want)
+			}
+			named := ParseFacts(fmt.Sprintf("clock=%d %s\nzone_name=America/New_York\n", tc.now.Unix(), tc.clock))
+			fromName, err := trivyScheduleSummary(named, tc.hour)
+			if err != nil || strings.Replace(fromName, "America/New_York", "localtime", 1) != got {
+				t.Fatalf("named zone = %q, %v; copied = %q", fromName, err, got)
+			}
+		})
+	}
+}
+
+func TestProbeRejectsInvalidCopiedZone(t *testing.T) {
+	newYork := goZoneTZif(t, "America/New_York")
+	valid := base64.StdEncoding.EncodeToString(newYork)
+	const clock = "clock=1797296400 -0500 EST" // 2026-12-15T01:00:00Z
+	const fallback = "daily at 04:00 unknown zone (EST -0500), next 2026-12-15 04:00 -0500 EST"
+	padded := append(bytes.Clone(newYork), make([]byte, maxProbeTZifBytes)...)
+	for _, tc := range []struct {
+		name, fact, want string
+	}{
+		{"valid control", tzifFact(newYork), "daily at 04:00 localtime (-0500), next 2026-12-15 04:00 -0500 EST"},
+		{"malformed base64", fmt.Sprintf("zone_tzif=%d %s!", len(newYork), valid[:len(valid)-4]), fallback},
+		{"embedded line break", fmt.Sprintf("zone_tzif=%d %s\r%s", len(newYork), valid[:8], valid[8:]), fallback},
+		{"short read", fmt.Sprintf("zone_tzif=%d %s", len(newYork)+3, valid), fallback},
+		{"long read", fmt.Sprintf("zone_tzif=%d %s", len(newYork)-3, valid), fallback},
+		{"missing size", "zone_tzif=" + valid, fallback},
+		{"signed size", fmt.Sprintf("zone_tzif=+%d %s", len(newYork), valid), fallback},
+		{"over the limit", tzifFact(padded), fallback},
+		{"excessive encoded field", fmt.Sprintf("zone_tzif=%d %s", len(newYork), strings.Repeat("A", base64.StdEncoding.EncodedLen(maxProbeTZifBytes)+4)), fallback},
+		{"not a zone", tzifFact([]byte("not a time zone file")), fallback},
+		{"unsafe abbreviation", tzifFact(tzifV1("E\x1b[31mT", -5*3600)), "daily at 04:00 localtime (-0500), next 2026-12-15 04:00 -0500 UTC-0500"},
+		{"spaced abbreviation", tzifFact(tzifV1("E T", -5*3600)), "daily at 04:00 localtime (-0500), next 2026-12-15 04:00 -0500 UTC-0500"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := ParseFacts(clock + "\n" + tc.fact + "\nos=Linux\n")
+			if f.OS != "Linux" || f.ZoneOffset != "-0500" || f.ZoneAbbr != "EST" {
+				t.Fatalf("other facts lost: %+v", f)
+			}
+			got, err := trivyScheduleSummary(f, 4)
+			if err != nil || got != tc.want {
+				t.Fatalf("summary = %q, %v; want %q", got, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -531,7 +636,7 @@ func TestNoFlagSetupRepairsEnabledScanner(t *testing.T) {
 		}
 	}
 
-	// Copied (non-symlink) /etc/localtime: no zone_name, uses numeric offset and abbreviation from date and says zone name is unknown.
+	// No readable zone rules: uses numeric offset and abbreviation from date and says zone name is unknown.
 	f3 := &agentFake{
 		probe: append(without(baseProbe, "zone_name=", "trivy_sha=", "trivy_dir_stat="),
 			"trivy_sha="+asset.BinarySHA256,
@@ -548,6 +653,21 @@ func TestNoFlagSetupRepairsEnabledScanner(t *testing.T) {
 		if !strings.Contains(detail, want) {
 			t.Errorf("unknown zone detail %q missing %q", detail, want)
 		}
+	}
+
+	// Copied (non-symlink) /etc/localtime: the server's own rules, labelled without an IANA name.
+	copied := &agentFake{
+		probe: append(without(baseProbe, "clock=", "zone_name=", "trivy_sha=", "trivy_dir_stat="),
+			fmt.Sprintf("clock=%d -0500 EST", time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC).Unix()),
+			tzifFact(goZoneTZif(t, "America/New_York")),
+			"trivy_sha="+asset.BinarySHA256,
+			"trivy_dir_stat=kedgr:kedgr 700",
+		),
+		config: savedCfg,
+	}
+	status, detail, err = trivyStep(context.Background(), &Session{R: copied, Opts: Options{Network: "p5net"}})
+	if want := "trivy v" + trivy.Version + ", daily at 04:00 localtime (-0400), next 2026-03-08 04:00 -0400 EDT"; err != nil || status != StatusOK || detail != want {
+		t.Fatalf("copied zone: status=%q detail=%q err=%v; want %q", status, detail, err, want)
 	}
 
 	// Missing server clock is refused rather than substituting operator's workstation zone.

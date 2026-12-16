@@ -721,7 +721,7 @@ kedgr setup -e prod --enable-trivy
 kedgr setup -e prod --enable-trivy --trivy-hour 23
 ```
 
-First enable defaults to 02:00 on each server's local clock. The hour accepts decimal integers from 0 through 23 and requires `--enable-trivy`. Setup reports each server's time zone, numeric offset and next local run, so check the output on UTC hosts. There is no cron expression or manifest key. `kedgr help setup` includes:
+First enable defaults to 02:00 on each server's local clock. The hour accepts decimal integers from 0 through 23 and requires `--enable-trivy`. Setup reports each server's time zone, numeric offset and next local run, so check the output on UTC hosts. A copied `/etc/localtime` supplies its daylight-saving rules when readable and at most 64 KiB; setup labels it `localtime` and shows the next run's offset and abbreviation. If no usable zone rules are available, setup uses the observed numeric offset and labels the zone unknown. There is no cron expression or manifest key. `kedgr help setup` includes:
 
 <!-- kedgr-output: help-setup.golden lines=1-4 -->
 ```text

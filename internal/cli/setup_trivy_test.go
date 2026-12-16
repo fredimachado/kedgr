@@ -1,16 +1,21 @@
 package cli
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	_ "time/tzdata"
 
 	"kedgr/internal/agent"
@@ -354,6 +359,45 @@ func TestSetupTrivyUsesEachServersClock(t *testing.T) {
 	if api1Trivy.Status != setup.StatusWouldChange || !strings.Contains(api1Trivy.Detail, "Australia/Brisbane (+1000)") || !strings.Contains(api1Trivy.Detail, "2026-12-16 02:00 +1000 AEST") {
 		t.Errorf("api1 dry-run trivy = %+v", api1Trivy)
 	}
+
+	// A copied /etc/localtime on the worker: its own rules decide the next run across the spring change, not the
+	// offset date printed before it or the workstation's zone.
+	dir, mgr, box, _ = twoServerTrivyFixture(t, nil, nil)
+	springInstant := fmt.Sprint(time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC).Unix())
+	mgr.base.probe = replaceProbeLine(mgr.base.probe, "clock", springInstant+" +0000 UTC")
+	box.base.probe = replaceProbeLine(box.base.probe, "clock", springInstant+" -0500 EST")
+	box.base.probe = replaceProbeLine(box.base.probe, "zone_name", "")
+	box.base.probe = replaceProbeLine(box.base.probe, "zone_tzif", newYorkTZif(t))
+	code, out, errout = runSetupCtx(t.Context(), "-e", "p5", "--manifest-dir", dir, "--enable-trivy", "--trivy-hour", "2", "--dry-run", "--json")
+	if code != 0 || errout != "" {
+		t.Fatalf("copied zone exit %d stderr %q\n%s", code, errout, out)
+	}
+	reports = decodeSetupReports(t, out)
+	if got, want := findTrivyReportStep(t, reports[1], "trivy").Detail, "daily at 02:00 localtime (-0400), next 2026-03-09 02:00 -0400 EDT"; !strings.Contains(got, want) {
+		t.Errorf("api1 copied zone trivy detail = %q, want %q", got, want)
+	}
+	if got, want := findTrivyReportStep(t, reports[0], "trivy").Detail, "daily at 02:00 UTC (+0000), next 2026-03-09 02:00 +0000 UTC"; !strings.Contains(got, want) {
+		t.Errorf("pg trivy detail = %q, want %q", got, want)
+	}
+}
+
+// newYorkTZif is the zone_tzif probe value for the Go distribution's America/New_York.
+func newYorkTZif(t *testing.T) string {
+	t.Helper()
+	goroot, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatalf("go env GOROOT: %v", err)
+	}
+	zr, err := zip.OpenReader(filepath.Join(strings.TrimSpace(string(goroot)), "lib", "time", "zoneinfo.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	data, err := fs.ReadFile(zr, "America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%d %s", len(data), base64.StdEncoding.EncodeToString(data))
 }
 
 func TestNewNodeInheritsEnabledScanner(t *testing.T) {
