@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -82,9 +83,9 @@ func (m *Manifest) checkAccess(p *Problems) {
 	}
 }
 
-func accessDomain(s string) bool {
-	return len(s) <= 253 && hostnamePattern.MatchString(strings.ToLower(s))
-}
+var accessDomainPattern = regexp.MustCompile(strings.ReplaceAll(hostnamePattern.String(), "a-z", "a-zA-Z"))
+
+func accessDomain(s string) bool { return len(s) <= 253 && accessDomainPattern.MatchString(s) }
 
 func accessEmail(s string) string {
 	local, domain, _ := strings.Cut(s, "@")

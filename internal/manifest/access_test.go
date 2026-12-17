@@ -95,11 +95,11 @@ func TestCloudflareAccessValidation(t *testing.T) {
 		{"no role hostnames", `"hostnames":["api.example.com"],`, ``, "apps.api.roles.web.access", "Cloudflare Access requires role hostnames"},
 		{"unknown compose policy", `"port":80,"access":"family"`, `"port":80,"access":"typo"`, "apps.dashboard.hostnames.0.access", "unknown Cloudflare Access policy"},
 	}
-	for _, email := range []string{"alice", " Alice@example.com", "Alice@example.com ", "Alice <alice@example.com>", "alice(comment)@example.com", "alice@localhost", "alice@*.example.com", "alice@example.com\r\n"} {
+	for _, email := range []string{"alice", " Alice@example.com", "Alice@example.com ", "Alice <alice@example.com>", "alice(comment)@example.com", "alice@localhost", "alice@*.example.com", "alice@example.com\r\n", "alice@İ.example.com"} {
 		b, _ := json.Marshal(email)
 		cases = append(cases, testCase{"mailbox " + email, `"Alice@EXAMPLE.COM"`, string(b), "ingress.cloudflare.access.policies.family.emails.0", "invalid Cloudflare Access email"})
 	}
-	for _, domain := range []string{"*.example.org", "@example.org", "https://example.org", "example.org/", "localhost", " example.org", "example.org."} {
+	for _, domain := range []string{"*.example.org", "@example.org", "https://example.org", "example.org/", "localhost", " example.org", "example.org.", "İ.example.com"} {
 		b, _ := json.Marshal(domain)
 		cases = append(cases, testCase{"domain " + domain, `"EXAMPLE.ORG"`, string(b), "ingress.cloudflare.access.policies.family.email_domains.0", "invalid Cloudflare Access email domain"})
 	}
@@ -211,6 +211,24 @@ func TestCloudflareAccessSessionBounds(t *testing.T) {
 }
 
 func TestAccessNullsAndOverlayRemoval(t *testing.T) {
+	t.Run("overlay schema matches loading", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, overlay string
+			path          []string
+		}{
+			{"role map removal", "apps:\n  api:\n    roles:\n      web:\n        access: null\n", []string{"apps", "*", "roles", "*", "access"}},
+			{"Compose replacement entry", "apps:\n  dashboard:\n    hostnames:\n      - hostname: dashboard.example.com\n        service: web\n        port: 80\n        access: null\n", []string{"apps", "*", "hostnames", "[]", "access"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := writeFiles(t, map[string]string{"kedgr.yml": accessManifest, "kedgr.test.yml": tc.overlay})
+				_, err := Load(dir, "test")
+				nullable := acceptsNull(at(t, schemaOf(t, true), tc.path...))
+				if nullable != (err == nil) {
+					t.Fatalf("schema accepts null=%v, overlay loading error=%v", nullable, err)
+				}
+			})
+		}
+	})
 	dir := writeFiles(t, map[string]string{"kedgr.yml": accessManifest, "kedgr.test.yml": `apps:
   api:
     roles:
@@ -255,6 +273,15 @@ ingress:
 }
 
 func TestAccessKeysAndSchemas(t *testing.T) {
+	compose, ok := keyAt("apps.<name>.hostnames[].access")
+	if !ok || compose.Applies != "compose" {
+		t.Errorf("Compose Access applicability = %q", compose.Applies)
+	}
+	_, row, found := strings.Cut(ReferenceMarkdown(), "| `hostnames[].access` |")
+	row, _, _ = strings.Cut(row, "\n")
+	if !found || !strings.HasPrefix(strings.TrimSpace(row), "compose |") {
+		t.Errorf("Compose Access reference row lacks applicability: %s", row)
+	}
 	paths := []string{"ingress.cloudflare.access", "ingress.cloudflare.access.login", "ingress.cloudflare.access.session", "ingress.cloudflare.access.policies", "ingress.cloudflare.access.policies.<name>", "ingress.cloudflare.access.policies.<name>.emails", "ingress.cloudflare.access.policies.<name>.email_domains", "apps.<name>.roles.<role>.access", "apps.<name>.hostnames[].access"}
 	guide, err := os.ReadFile("../../docs/user-guide.md")
 	if err != nil {
@@ -281,7 +308,7 @@ func TestAccessKeysAndSchemas(t *testing.T) {
 		s := schemaOf(t, overlay)
 		for _, path := range [][]string{{"ingress", "cloudflare", "access"}, {"apps", "*", "roles", "*", "access"}, {"apps", "*", "hostnames", "[]", "access"}} {
 			n := at(t, s, path...)
-			if acceptsNull(n) != overlay {
+			if acceptsNull(n) != (overlay && !slices.Contains(path, "[]")) {
 				t.Errorf("nullable %v overlay=%v", path, overlay)
 			}
 		}

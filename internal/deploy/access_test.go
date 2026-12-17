@@ -15,6 +15,39 @@ import (
 
 func TestProtectedWantsCannotUsePublicWriter(t *testing.T) {
 	const refusal = "Cloudflare Access publication is not available in this build"
+	t.Run("first ingress apply", func(t *testing.T) {
+		f := newIngressFixture(t)
+		m := ingressManifest(t, `,"access":{"login":["onetimepin"],"policies":{"family":{"emails":["a@example.com"]}}}`)
+		app := m.Apps["api"]
+		role := app.Roles["web"]
+		policy := "family"
+		role.Access = &policy
+		app.Roles["web"] = role
+		m.Apps["api"] = app
+		seedDeployed(t, f.store, "api", apiBinding())
+		f.calls.reset()
+		op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "first-protected-apply", Kind: "ingress", Manifest: m}})
+		if op.State != "failed" || op.Err != refusal {
+			t.Errorf("first apply = %s: %s", op.State, op.Err)
+		}
+		if writes := f.cf.Snapshot().Writes; len(writes) != 0 {
+			t.Errorf("first protected apply changed fake write log: %+v", writes)
+		}
+		for _, call := range f.calls.all() {
+			if strings.HasPrefix(call, "cloudflare ") {
+				t.Errorf("first protected apply mutated Cloudflare: %s", call)
+			}
+		}
+		if !f.connectorMissing() {
+			t.Error("first protected apply left a connector")
+		}
+		if f.tunnel() != nil {
+			t.Error("first protected apply left a tunnel")
+		}
+		if _, err := f.store.Lock(t.Context()); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("failed first apply retained lock: %v", err)
+		}
+	})
 	for _, dns := range []bool{false, true} {
 		t.Run(map[bool]string{false: "DNS off", true: "DNS on"}[dns], func(t *testing.T) {
 			f := newIngressFixture(t)

@@ -567,6 +567,12 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	if err != nil {
 		return fail(err)
 	}
+	// The writer guard runs too late to prevent tunnel and connector creation.
+	for _, want := range wants {
+		if want.Access != "" {
+			return fail(errAccessPublicationUnavailable)
+		}
+	}
 	ing := c.newIngressSync(t, op.ID, tunnelIDOf(t.tunnel))
 	removable, notes, err := c.applyRemovable(ctx, m)
 	if err != nil {

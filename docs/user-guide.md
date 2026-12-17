@@ -4688,7 +4688,7 @@ The manifest is `kedgr.yml` plus `kedgr.<env>.yml`. Unknown keys are errors. "Re
 
 | Key | Applies to | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `hostnames[].access` | both | name | none | A policy from `ingress.cloudflare.access.policies` protecting this Compose hostname. Omit for public access; an empty reference is invalid. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `hostnames[].access` | compose | name | none | A policy from `ingress.cloudflare.access.policies` protecting this Compose hostname. Omit for public access; an empty reference is invalid. Not in a release yet: `min_version` can name the release that ships it once it is out. |
 | `kind` | both | string | required | The kind of app: an image app runs as Swarm services, a Compose app as a Docker Compose project. One of `image`, `compose`. |
 | `image` | image | string | required | The image's repository, with no tag or digest. |
 | `roles` | image | map | required | The app's roles, by name, at least one. A role is a set of containers that run the image with a command, replicas and health check of its own. |

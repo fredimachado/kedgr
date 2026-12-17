@@ -143,7 +143,7 @@ func (b schemaBuilder) object(t reflect.Type, path string) (map[string]any, erro
 		case "apps.<name>.hostnames[].port":
 			child["minimum"], child["maximum"] = 1, 65535
 		}
-		if b.overlay {
+		if b.overlay && p != "apps.<name>.hostnames[].access" {
 			child = nullable(child)
 		}
 		props[name] = child
