@@ -36,7 +36,7 @@ func (s contextTokenLookup) Get(key credstore.Key) (string, error) {
 
 const contextAddSyntax = "kedgr context add --project PROJECT -e ENV --url URL --token-env VAR [--host LABEL] [--save-token] [--config FILE]"
 const contextCurrentSyntax = "kedgr context current [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--json]"
-const contextListSyntax = "kedgr context list [--config FILE] [--check] [--json]"
+const contextListSyntax = "kedgr context list [--config FILE] [--check] [--tree | --json]"
 const contextRemoveSyntax = "kedgr context remove --project PROJECT -e ENV [--config FILE] [--delete-token]"
 
 const contextUsage = "usage: " + contextAddSyntax + "\n       " + contextCurrentSyntax + "\n       " + contextListSyntax + "\n       " + contextRemoveSyntax + "\n       " + contextLinkSyntax + "\n       " + contextUnlinkSyntax
@@ -73,6 +73,7 @@ func runContext(args []string, out, errout io.Writer) int {
 type contextCLIFlags struct {
 	project, env, rawURL, tokenEnv, host, config, dir string
 	saveToken, asJSON, check, deleteToken             bool
+	tree                                              bool
 	replace                                           bool
 }
 
@@ -100,6 +101,7 @@ func contextFlagSet(subcommand string, opts *contextCLIFlags, errout io.Writer) 
 		fset.StringVar(&opts.host, "host", "", "")
 		fset.BoolVar(&opts.saveToken, "save-token", false, "")
 	case "list":
+		fset.BoolVar(&opts.tree, "tree", false, "")
 		fset.BoolVar(&opts.asJSON, "json", false, "")
 		fset.BoolVar(&opts.check, "check", false, "")
 	case "remove":
@@ -328,6 +330,10 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 		fmt.Fprintln(errout, contextUsage)
 		return 2
 	}
+	if opts.tree && opts.asJSON {
+		fmt.Fprintln(errout, "--tree cannot be combined with --json")
+		return 2
+	}
 	path, err := agentclient.ConfigPath(opts.config)
 	if err != nil {
 		fmt.Fprintln(errout, err)
@@ -338,17 +344,16 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 		fmt.Fprintln(errout, err)
 		return 1
 	}
-	type row struct {
-		Project      string `json:"project"`
-		Environment  string `json:"environment"`
-		URL          string `json:"url"`
-		TokenEnv     string `json:"token_env"`
-		TokenSet     bool   `json:"token_set"`
-		TokenStored  bool   `json:"token_stored"`
-		Check        string `json:"check,omitempty"`
-		storedStatus string
+	var links agentclient.ProjectLinks
+	if opts.tree {
+		links, err = agentclient.ReadProjectLinks(path)
+		if err != nil {
+			fmt.Fprintln(errout, err)
+			return 1
+		}
 	}
-	rows := []row{}
+	rows := []contextListRow{}
+	anchors := map[scope.ID]checkedAnchor{}
 	ctx, stop := contextStoreContext()
 	defer finishInterrupt(ctx, stop, &code)
 	store := agentclient.Tokens(ctx)
@@ -376,7 +381,7 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 				status = "not stored"
 			}
 		}
-		r := row{TokenStored: stored, storedStatus: status, Project: project, Environment: env, TokenEnv: e.TokenEnv, TokenSet: os.Getenv(e.TokenEnv) != ""}
+		r := contextListRow{TokenStored: stored, storedStatus: status, Project: project, Environment: env, TokenEnv: e.TokenEnv, TokenSet: os.Getenv(e.TokenEnv) != ""}
 		if opts.check {
 			r.URL = "<invalid URL>"
 			u, urlErr := agentclient.ParseAgentURL(e.URL)
@@ -385,6 +390,9 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 			} else {
 				r.URL = u.String()
 				target, resolveErr := agentclient.ResolveWithStore(path, agentclient.Selector{Project: project, Environment: env}, entryStore)
+				if opts.tree {
+					anchors[id] = checkedAnchor{target: target, err: resolveErr}
+				}
 				var missing *agentclient.MissingTokenError
 				switch {
 				case errors.As(resolveErr, &missing):
@@ -416,6 +424,30 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 	}
 
 	progress.Close()
+	if opts.tree {
+		groups := contextGroups(c, rows)
+		if opts.check {
+			if err := discoverContextGroups(ctx, client, groups, anchors); err != nil {
+				if ctx.Err() != nil {
+					stop()
+					return credentialSignalStatus(ctx)
+				}
+				fmt.Fprintln(errout, err)
+				return 1
+			}
+		}
+		if stop() {
+			return credentialSignalStatus(ctx)
+		}
+		if err := printContextTree(out, groups, links, opts.check); err != nil {
+			fmt.Fprintln(errout, err)
+			return 1
+		}
+		if failed {
+			return 1
+		}
+		return 0
+	}
 	if stop() {
 		return credentialSignalStatus(ctx)
 	}

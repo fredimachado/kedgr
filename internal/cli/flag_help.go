@@ -15,6 +15,7 @@ var flagHelp = map[string]string{
 	"--bucket":            "Object storage bucket holding the snapshot",
 	"--bytes":             "Random bytes (hex/base64) or characters (alnum), 16–256, default 32",
 	"--check":             "Ask each agent to confirm its project and environment",
+	"--tree":              "Group contexts by agent URL and show linked directories",
 	"--cluster":           "Show the server's stored checks and hostname",
 	"--cluster-alerts":    "Replace server alert destinations from YAML, or clear with none",
 	"--cluster-secret":    "Store a server alert credential from hidden input or stdin",

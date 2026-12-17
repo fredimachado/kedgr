@@ -14,12 +14,19 @@ var ErrListingUnavailable = errors.New("hosted listing unavailable")
 
 // HostedEnvironments discovers names through the first eligible anchor that answers.
 func HostedEnvironments(ctx context.Context, c *http.Client, configPath string, anchors []scope.ID) ([]scope.ID, error) {
+	return HostedEnvironmentsWithResolver(ctx, c, anchors, func(id scope.ID) (*Target, error) {
+		return ResolveContext(ctx, configPath, Selector{Project: id.Project, Environment: id.Environment})
+	})
+}
+
+// HostedEnvironmentsWithResolver discovers names using each anchor's own resolution result.
+func HostedEnvironmentsWithResolver(ctx context.Context, c *http.Client, anchors []scope.ID, resolve func(scope.ID) (*Target, error)) ([]scope.ID, error) {
 	lastErr := errors.New("no eligible contexts")
 	for _, id := range anchors {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		target, resolveErr := ResolveContext(ctx, configPath, Selector{Project: id.Project, Environment: id.Environment})
+		target, resolveErr := resolve(id)
 		if resolveErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

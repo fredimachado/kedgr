@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -18,6 +19,14 @@ func TestContextListCheckReadsEachStoredTokenOnce(t *testing.T) {
 	var auth []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth = append(auth, r.Header.Get("Authorization"))
+		if strings.HasSuffix(r.URL.Path, "/cluster/environments") {
+			if r.Header.Get("Authorization") == "Bearer stored-shop" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			fmt.Fprint(w, `["shop/prod","todo/prod"]`)
+			return
+		}
 		parts := strings.Split(r.URL.Path, "/")
 		fmt.Fprintf(w, `{"project":%q,"environment":%q}`, parts[3], parts[5])
 	}))
@@ -37,14 +46,22 @@ func TestContextListCheckReadsEachStoredTokenOnce(t *testing.T) {
 	agentclient.TokenStore = store
 	t.Cleanup(func() { agentclient.TokenStore = old })
 	t.Setenv("SHOP_TOKEN", "")
-	for _, tc := range []struct{ envToken, todoBearer string }{{"", "Bearer stored-todo"}, {"env-todo", "Bearer env-todo"}} {
-		t.Setenv("TODO_TOKEN", tc.envToken)
-		auth = nil
-		before := store.Calls()
-		var out, errs bytes.Buffer
-		code := Run([]string{"context", "list", "--check", "--config", config}, &out, &errs)
-		if code != 0 || store.Calls()-before != 2 || len(auth) != 2 || auth[0] != "Bearer stored-shop" || auth[1] != tc.todoBearer {
-			t.Errorf("code %d out %q err %q calls %d auth %v", code, out.String(), errs.String(), store.Calls()-before, auth)
+	for _, tree := range []bool{false, true} {
+		for _, tc := range []struct{ envToken, todoBearer string }{{"", "Bearer stored-todo"}, {"env-todo", "Bearer env-todo"}} {
+			t.Setenv("TODO_TOKEN", tc.envToken)
+			auth = nil
+			before := store.Calls()
+			var out, errs bytes.Buffer
+			args := []string{"context", "list", "--check", "--config", config}
+			wantAuth := []string{"Bearer stored-shop", tc.todoBearer}
+			if tree {
+				args = append(args, "--tree")
+				wantAuth = append(wantAuth, "Bearer stored-shop", tc.todoBearer)
+			}
+			code := Run(args, &out, &errs)
+			if code != 0 || store.Calls()-before != 2 || !slices.Equal(auth, wantAuth) {
+				t.Errorf("code %d out %q err %q calls %d auth %v", code, out.String(), errs.String(), store.Calls()-before, auth)
+			}
 		}
 	}
 
