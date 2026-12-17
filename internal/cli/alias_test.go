@@ -118,7 +118,7 @@ func TestAliasContextWordsFollowTheExpandedCommand(t *testing.T) {
 			code, out, errs := runCLI("console", "-e", "dev", "--context", "shop/prod")
 			got := requests()
 			if definition == "ps" {
-				if code != 2 || len(got) != 0 || !strings.Contains(errs, "unknown flag --context") {
+				if code != 2 || len(got) != 0 || !strings.Contains(errs, "--context is not allowed for an alias") {
 					t.Fatalf("exit %d output %s %s requests %v", code, out, errs, got)
 				}
 				return

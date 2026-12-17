@@ -135,6 +135,20 @@ func TestContextLinkHelpUsesDirectoryMeaning(t *testing.T) {
 	}
 }
 
+func TestReadHelpLimitsContextToSelectedReads(t *testing.T) {
+	for _, cmd := range readCommandNames {
+		args := []string{cmd, "--help"}
+		if cmd == "server" {
+			args = []string{cmd, "list", "--help"}
+		}
+		code, out, errs := runCLI(args...)
+		want := slices.Contains([]string{"ps", "logs", "server"}, cmd)
+		if code != 0 || errs != "" || strings.Contains(out, "--context VALUE") != want {
+			t.Errorf("%v: exit %d stdout %q stderr %q, context help %t", args, code, out, errs, want)
+		}
+	}
+}
+
 func TestContextCurrentUsageSeparatesSelectionForms(t *testing.T) {
 	t.Setenv("KEDGR_TOKEN_STORE", "none")
 	t.Setenv(agentclient.ConfigEnv, filepath.Join(t.TempDir(), "missing.json"))

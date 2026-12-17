@@ -128,7 +128,7 @@ func isServerMutationAction(s string) bool {
 // serverSubcommand returns the first positional argument in a `kedgr server` invocation, skipping known flag values.
 // It returns hasDashDash=true when `--` appears anywhere, including as a flag value.
 func serverSubcommand(args []string) (sub string, hasDashDash bool) {
-	valueFlags := []string{"-e", "--project", "--config", "--manifest-dir", "--timeout"}
+	valueFlags := []string{"-e", "--project", "--context", "--config", "--manifest-dir", "--timeout"}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
