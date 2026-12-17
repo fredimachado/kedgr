@@ -1299,6 +1299,11 @@ func TestComposeIngressRemovalKeepsOtherEnvironment(t *testing.T) {
 		if !found {
 			t.Error("other environment's record was deleted")
 		}
+		for _, run := range downRuns(f.runner) {
+			if run.Project != "shop-test-db" {
+				t.Errorf("ComposeDown targeted %q, want only shop-test-db", run.Project)
+			}
+		}
 		got, err := docker.ComposeContainers(ctx, "other-prod-db")
 		if err != nil || !reflect.DeepEqual(got, []engine.ComposeContainer{peer}) {
 			t.Errorf("other project changed: %+v %v", got, err)
