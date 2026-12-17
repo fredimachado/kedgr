@@ -129,7 +129,7 @@ base_manifest > "$checkout/kedgr.yml" || exit 1
 printf '\naliases:\n  inspect-context: ps\n' >> "$checkout/kedgr.yml" || exit 1
 out=$("$BIN" inspect-context -e "$ENVN" --manifest-dir "$checkout" --context "$PROJECT/$ENVN" 2>&1); code=$?
 expect_code "alias refuses forwarded context selector" 2 "$code" "$out"
-expect_contains "alias parsed selector refusal" "$out" "unknown flag --context"
+expect_contains "alias parsed selector refusal" "$out" "--context is not allowed for an alias"
 out=$("$BIN" inspect-context -e "$ENVN" --manifest-dir "$checkout" 2>&1); code=$?
 expect_code "ordinary alias selection survives" 0 "$code" "$out"
 unset KEDGR_ENV
