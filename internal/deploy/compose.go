@@ -1046,7 +1046,18 @@ func (c *Controller) planCompose(ctx context.Context, actor Actor, req Request) 
 	if err != nil {
 		return Plan{}, err
 	}
-	return Plan{App: req.App, Roles: []string{}, Compose: &checked.Plan}, nil
+	plan := Plan{App: req.App, Roles: []string{}, Compose: &checked.Plan}
+	if req.DryRun {
+		wants, err := c.plannedComposeWants(ctx, req, checked)
+		if err != nil {
+			return Plan{}, err
+		}
+		if err = c.dryRunPublish(ctx, &plan, req.Manifest, req.App, wants, req.ReplaceExisting); err != nil {
+			return Plan{}, err
+		}
+		composeHostnameNotes(&plan, wants)
+	}
+	return plan, nil
 }
 
 // composePreflight is the check a Compose deploy runs before it stages anything, the same in its plan, an adoption's
@@ -1255,6 +1266,18 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 			return failPreflight(Refusal("adoption would change " + first + "; align the manifest first"))
 		}
 	}
+	// The check step of a publishing deploy confirms, before the project changes, that its routes and records can be
+	// published. A handoff start only restarts what park stopped, so it publishes nothing.
+	var ing *ingressPublish
+	if !handoff {
+		wants, err := c.plannedComposeWants(ctx, req, checked)
+		if err == nil {
+			ing, err = c.publishCheck(ctx, op.ID, req.Manifest, req.App, wants, req.ReplaceExisting)
+		}
+		if err != nil {
+			return state.Outcome{State: "failed", Err: ingressFailure(err, errIngressPublish)}
+		}
+	}
 	if handoff {
 		// Each pinned image is present before anything changes: on the target the pull put it there, on the source it never
 		// left, so this needs no registry (plan-39 a F1). Retagging runs after the pins are present and before up --pull never.
@@ -1307,7 +1330,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 				return failedWith(checked.Site.failure(err, errComposeFiles))
 			}
 		}
-		return state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: release, Settings: settings}
+		return c.finishComposePublish(ctx, op.ID, req, ing, state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: release, Settings: settings})
 	}
 	if handoff && len(req.handoffServices) == 0 {
 		// The app had no container at park, so its start starts nothing: a bare up would start every service (A6-2).
@@ -1383,7 +1406,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	if err = c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
 		return failedWith(errComposeJournal)
 	}
-	return state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: release, Settings: settings}
+	return c.finishComposePublish(ctx, op.ID, req, ing, state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: release, Settings: settings})
 }
 
 // composeContainer is one line of `compose ps --all --format json`, parsed where it enters.

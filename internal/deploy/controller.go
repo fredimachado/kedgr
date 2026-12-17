@@ -545,8 +545,11 @@ func (c *Controller) addDiff(ctx context.Context, p *Plan, req Request, image, t
 	return nil
 }
 
-// hasHostnames reports whether the app declares a public hostname on any role.
+// hasHostnames reports whether the app declares a public hostname, on any role or, for a Compose app, on the app.
 func hasHostnames(app manifest.App) bool {
+	if len(app.Hostnames) > 0 {
+		return true
+	}
 	for _, role := range app.Roles {
 		if len(role.Hostnames) > 0 {
 			return true

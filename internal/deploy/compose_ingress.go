@@ -7,6 +7,7 @@ import (
 
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/state"
 )
 
 const (
@@ -155,4 +156,54 @@ func composeRouteWants(app string, hosts []manifest.ComposeHostname, targets map
 		wants = append(wants, RouteWant{Hostname: h.Hostname, App: app, Role: h.Service, Service: fmt.Sprintf("http://%s:%d", targets[h.Service], h.Port)})
 	}
 	return sortedWants(wants)
+}
+
+// composeHostnameNotes name each route a Compose preview would publish when the plan holds no ingress changes, such as
+// before ingress is applied. They follow the wants' hostname order, so a re-plan yields the same notes.
+func composeHostnameNotes(plan *Plan, wants []RouteWant) {
+	if plan.Ingress != nil {
+		return
+	}
+	for _, w := range wants {
+		plan.Notes = append(plan.Notes, fmt.Sprintf("hostname %s: service %s, target %s", w.Hostname, w.Role, w.Service))
+	}
+}
+
+// finishComposePublish publishes the routes of a Compose release that is already running and recorded in out. The targets
+// are read again from the running project, as the planned names were a prediction. A failure here keeps the release: the
+// project runs, and the next deploy or ingress apply repairs its routes.
+func (c *Controller) finishComposePublish(ctx context.Context, opID string, req Request, ing *ingressPublish, out state.Outcome) state.Outcome {
+	if ing == nil {
+		return out
+	}
+	app := req.Manifest.Apps[req.App]
+	var err error
+	if len(app.Hostnames) > 0 {
+		ing.wants, err = c.liveComposeWants(ctx, req.Manifest, req.App, app.Hostnames)
+	}
+	if err == nil {
+		err = c.publishIngress(ctx, opID, ing, req.ReplaceExisting)
+	}
+	if err != nil {
+		out.State = "failed"
+		out.Err = ingressFailure(err, errIngressPublish)
+		return out
+	}
+	c.verifyComposeHostnames(ctx, opID, app)
+	return out
+}
+
+// verifyComposeHostnames asks each published hostname from outside, one group per service in name order, the hostnames of
+// a service in manifest order. Like an image deploy's checks, they warn and never change the outcome.
+func (c *Controller) verifyComposeHostnames(ctx context.Context, opID string, app manifest.App) {
+	if !app.Deploy.Verifies() {
+		return
+	}
+	byService := map[string][]string{}
+	for _, h := range app.Hostnames {
+		byService[h.Service] = append(byService[h.Service], h.Hostname)
+	}
+	for _, service := range sortedKeys(byService) {
+		c.verifyOutside(ctx, opID, service, byService[service])
+	}
 }
