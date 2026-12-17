@@ -109,9 +109,6 @@
 118-public-ports-accept 8
 120-compose-service-probe-target 480
 121-compose-hostnames 480
-120-context-link 1
-125-context-link 1
-126-context-tree 3
 125-context-link 2
 126-context-tree 3
 127-context-reads 16
