@@ -65,6 +65,75 @@ out=$("$BIN" context current --project "$PROJECT" -e "$ENVN" 2>&1); code=$?
 expect_code "context survives unlink" 0 "$code" "$out"
 expect_contains "configured project survives" "$out" "project: $PROJECT"
 
+cd "$outside" || exit 1
+export KEDGR_ENV='invalid/name'
+context_url=$(jq -er --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].environments[$e].url' "$profiles/config.json") || die "read context URL"
+out=$("$BIN" context current --context "$PROJECT/$ENVN" --json 2>&1); code=$?
+expect_code "explicit context outside checkout" 0 "$code" "$out"
+printf '%s' "$out" | jq -e --arg p "$PROJECT" --arg e "$ENVN" --arg u "$context_url" --arg c "$profiles/config.json" '
+  .project == {value:$p, from:"--context"} and
+  .environment == {value:$e, from:"--context"} and
+  .url == {value:$u, from:("projects."+$p+".environments."+$e+".url")} and
+  .config == {value:$c, from:"KEDGR_CONFIG"}' >/dev/null || die "explicit context sources differ"
+out=$("$BIN" context current --context "$PROJECT/$ENVN" 2>&1); code=$?
+expect_code "explicit context text" 0 "$code" "$out"
+expect_contains "explicit project source" "$out" "project: $PROJECT (--context)"
+expect_contains "explicit environment source" "$out" "environment: $ENVN (--context)"
+expect_contains "explicit context URL" "$out" "url: $context_url"
+expect_contains "explicit profile source" "$out" "config: $profiles/config.json (KEDGR_CONFIG)"
+printf 'broken\n' > "$profiles/config.links.json" || exit 1
+out=$("$BIN" context current --context "$PROJECT/$ENVN" --json 2>&1); code=$?
+expect_code "inspection ignores broken links" 0 "$code" "$out"
+printf '%s' "$out" | jq -e --arg p "$PROJECT" --arg e "$ENVN" '.project.value == $p and .environment.value == $e' >/dev/null || die "broken links changed selection"
+
+# A failed read proves that this profile reaches the recorder before inspection proves absence.
+recorder="$profiles/recorder.json"
+export KEDGR_CONTEXT_RECORDER_TOKEN='context-recorder-dummy'
+jq -n --arg p "$PROJECT" --arg e "$ENVN" --arg u "http://$HOOK_LISTEN" '{projects:{($p):{environments:{($e):{url:$u,token_env:"KEDGR_CONTEXT_RECORDER_TOKEN"}}}}}' > "$recorder" || exit 1
+hook_reset || die "reset context recorder"
+recorded=$(hook_requests) || die "list context recorder"
+printf '%s' "$recorded" | jq -e 'type == "array" and length == 0' >/dev/null || die "recorder not initially empty"
+out=$("$BIN" ps --project "$PROJECT" -e "$ENVN" --config "$recorder" 2>&1); code=$?
+expect_code "recorder read control" 1 "$code" "$out"
+expect_contains "recorder HTTP refusal" "$out" "agent returned HTTP 204"
+recorded=$(hook_requests) || die "list recorded read"
+printf '%s' "$recorded" | jq -e --arg path "/v1/projects/$PROJECT/environments/$ENVN/apps" 'length == 1 and .[0].method == "GET" and .[0].path == $path' >/dev/null || die "read control request differs"
+hook_reset || die "reset read control"
+recorded=$(hook_requests) || die "list reset recorder"
+printf '%s' "$recorded" | jq -e 'type == "array" and length == 0' >/dev/null || die "recorder reset failed"
+out=$("$BIN" context current --context "$PROJECT/$ENVN" --config "$recorder" --json 2>&1); code=$?
+expect_code "inspection makes no request" 0 "$code" "$out"
+printf '%s' "$out" | jq -e --arg u "http://$HOOK_LISTEN" --arg c "$recorder" '.url.value == $u and .config == {value:$c,from:"--config"}' >/dev/null || die "recorder inspection differs"
+recorded=$(hook_requests) || die "list after offline inspection"
+printf '%s' "$recorded" | jq -e 'type == "array" and length == 0' >/dev/null || die "inspection sent a request"
+
+for selector in environment project duplicate invalid extra-slash empty directory tail; do
+  case "$selector" in
+    environment) args=(--context "$PROJECT/$ENVN" -e "$ENVN");;
+    project) args=(--project "$PROJECT" --context "$PROJECT/$ENVN");;
+    duplicate) args=(--context "$PROJECT/$ENVN" --context "$PROJECT/$ENVN");;
+    invalid) args=(--context "$PROJECT");;
+    extra-slash) args=(--context "$PROJECT/$ENVN/extra");;
+    empty) args=(--context '');;
+    directory) args=(--context "$PROJECT/$ENVN" --manifest-dir "$checkout");;
+    tail) args=(--context "$PROJECT/$ENVN" -- extra);;
+  esac
+  out=$("$BIN" context current --config "$recorder" "${args[@]}" 2>&1); code=$?
+  expect_code "context refuses $selector" 2 "$code" "$out"
+  expect_contains "context $selector usage" "$out" "usage: kedgr context current"
+done
+recorded=$(hook_requests) || die "list after context usage errors"
+printf '%s' "$recorded" | jq -e 'type == "array" and length == 0' >/dev/null || die "usage error sent a request"
+
+base_manifest > "$checkout/kedgr.yml" || exit 1
+printf '\naliases:\n  inspect-context: ps\n' >> "$checkout/kedgr.yml" || exit 1
+out=$("$BIN" inspect-context -e "$ENVN" --manifest-dir "$checkout" --context "$PROJECT/$ENVN" 2>&1); code=$?
+expect_code "alias refuses forwarded context selector" 2 "$code" "$out"
+expect_contains "alias parsed selector refusal" "$out" "unknown flag --context"
+out=$("$BIN" inspect-context -e "$ENVN" --manifest-dir "$checkout" 2>&1); code=$?
+expect_code "ordinary alias selection survives" 0 "$code" "$out"
+unset KEDGR_ENV
+
 for command in link unlink; do
   out=$("$BIN" context "$command" -- extra 2>&1); code=$?
   expect_code "$command refuses positional tail" 2 "$code" "$out"

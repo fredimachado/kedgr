@@ -7,6 +7,7 @@ var flagHelp = map[string]string{
 	"-e":                  "Select the environment (defaults to KEDGR_ENV)",
 	"-h, --help":          "Show this help",
 	"--adopt":             "Take over an existing service or Compose project (admin)",
+	"--context":           "Select a configured project and environment as PROJECT/ENV",
 	"--agent":             "Mark the token as an AI agent token",
 	"--all":               "Include other visible workloads",
 	"--allow-recreate":    "Allow recreating, removing or scaling down stateful app containers (admin)",

@@ -13,8 +13,6 @@ import (
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/credstore"
-	"kedgr/internal/manifest"
-	"kedgr/internal/scope"
 )
 
 var contextStoreContext = commandContext
@@ -35,7 +33,7 @@ func (s contextTokenLookup) Get(key credstore.Key) (string, error) {
 }
 
 const contextAddSyntax = "kedgr context add --project PROJECT -e ENV --url URL --token-env VAR [--host LABEL] [--save-token] [--config FILE]"
-const contextCurrentSyntax = "kedgr context current [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--json]"
+const contextCurrentSyntax = "kedgr context current [--context PROJECT/ENV | -e ENV [--project PROJECT]] [--config FILE] [--manifest-dir DIR] [--json]"
 const contextListSyntax = "kedgr context list [--config FILE] [--check] [--tree | --json]"
 const contextRemoveSyntax = "kedgr context remove --project PROJECT -e ENV [--config FILE] [--delete-token]"
 
@@ -71,6 +69,7 @@ func runContext(args []string, out, errout io.Writer) int {
 }
 
 type contextCLIFlags struct {
+	contexts                                          []string
 	project, env, rawURL, tokenEnv, host, config, dir string
 	saveToken, asJSON, check, deleteToken             bool
 	tree                                              bool
@@ -93,7 +92,11 @@ func contextFlagSet(subcommand string, opts *contextCLIFlags, errout io.Writer) 
 	case "unlink":
 		fset.StringVar(&opts.project, "project", "", "")
 	case "current":
-		fset.StringVar(&opts.dir, "manifest-dir", manifest.DefaultDir(), "")
+		fset.Func("context", "", func(value string) error {
+			opts.contexts = append(opts.contexts, value)
+			return nil
+		})
+		fset.StringVar(&opts.dir, "manifest-dir", "", "")
 		fset.BoolVar(&opts.asJSON, "json", false, "")
 	case "add":
 		fset.StringVar(&opts.rawURL, "url", "", "")
@@ -119,34 +122,36 @@ func runContextCurrent(args []string, out, errout io.Writer) int {
 	if fset.Parse(args) != nil {
 		return 2
 	}
-	envGiven, projectGiven := false, false
+	in := selectionInput{contexts: opts.contexts, project: opts.project, env: opts.env, config: opts.config, dir: opts.dir}
 	fset.Visit(func(f *flag.Flag) {
-		if f.Name == "e" {
-			envGiven = true
-		}
-		if f.Name == "project" {
-			projectGiven = true
+		switch f.Name {
+		case "e":
+			in.envGiven = true
+		case "project":
+			in.projectGiven = true
+		case "manifest-dir":
+			in.dirGiven = true
+		case "config":
+			in.configGiven = true
 		}
 	})
-	name, fromVariable := agentclient.EnvironmentName(opts.env, envGiven)
-	if fromVariable && !scope.ValidEnvironment(name) {
-		fmt.Fprintln(errout, "KEDGR_ENV is not a valid environment")
+	if fset.NArg() != 0 {
+		fmt.Fprintln(errout, "usage: "+contextCurrentSyntax)
 		return 2
 	}
-	if fset.NArg() != 0 || !scope.ValidEnvironment(name) || (projectGiven && !scope.ValidProject(opts.project)) {
-		fmt.Fprintln(errout, "valid environment and project selectors required")
-		return 2
-	}
-	from := "-e"
-	if fromVariable {
-		from = "KEDGR_ENV"
-	}
-	location, err := agentclient.ConfigLocation(opts.config)
+	selection, err := resolveSelection("context current", in)
 	if err != nil {
-		fmt.Fprintln(errout, err)
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
+		var usage agentclient.UsageError
+		if errors.As(err, &usage) {
+			if len(opts.contexts) != 0 {
+				fmt.Fprintln(errout, "usage: "+contextCurrentSyntax)
+			}
+			return 2
+		}
 		return 1
 	}
-	details, err := agentclient.InspectTarget(location, agentclient.Selector{Project: opts.project, Environment: name, ManifestDir: opts.dir}, from)
+	details, err := selection.inspect()
 	if err != nil {
 		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
