@@ -27,6 +27,24 @@ func currentFixture(t *testing.T) string {
 	return p
 }
 
+func TestContextCurrentEmptyManifestDirectoryDisablesDiscovery(t *testing.T) {
+	t.Setenv("KEDGR_TOKEN_STORE", "none")
+	t.Chdir(writeAliasDir(t, "project: todo\n"))
+	config := filepath.Join(t.TempDir(), "config.json")
+	data := `{"projects":{"shop":{"environments":{"prod":{"url":"http://localhost:1234","token_env":"SHOP_TOKEN"}}}}}`
+	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := runCLI("context", "current", "-e", "prod", "--manifest-dir", "", "--config", config, "--json")
+	var details agentclient.TargetDetails
+	if code != 0 || errs != "" || json.Unmarshal([]byte(out), &details) != nil {
+		t.Fatalf("exit %d stdout %q stderr %q", code, out, errs)
+	}
+	if details.Project != (agentclient.ChoiceValue{Value: "shop", From: "projects.shop.environments.prod"}) || details.Environment.Value != "prod" {
+		t.Fatalf("empty directory should select the configured project despite the local manifest: %+v", details)
+	}
+}
+
 func TestContextCurrentReportsContextSources(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1) }))

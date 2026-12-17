@@ -73,7 +73,7 @@ func resolveSelection(command string, in selectionInput) (commandSelection, erro
 			s.envFrom = "KEDGR_ENV"
 		}
 	}
-	if in.dirGiven && in.dir == "" {
+	if explicit && in.dirGiven && in.dir == "" {
 		return s, agentclient.UsageError("--manifest-dir requires a directory")
 	}
 	if !explicit {

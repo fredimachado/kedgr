@@ -13,6 +13,7 @@ import (
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/credstore"
+	"kedgr/internal/scope"
 )
 
 var contextStoreContext = commandContext
@@ -33,7 +34,7 @@ func (s contextTokenLookup) Get(key credstore.Key) (string, error) {
 }
 
 const contextAddSyntax = "kedgr context add --project PROJECT -e ENV --url URL --token-env VAR [--host LABEL] [--save-token] [--config FILE]"
-const contextCurrentSyntax = "kedgr context current [--context PROJECT/ENV | -e ENV [--project PROJECT]] [--config FILE] [--manifest-dir DIR] [--json]"
+const contextCurrentSyntax = "kedgr context current --context PROJECT/ENV [--config FILE] [--json]\n       kedgr context current [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--json]"
 const contextListSyntax = "kedgr context list [--config FILE] [--check] [--tree | --json]"
 const contextRemoveSyntax = "kedgr context remove --project PROJECT -e ENV [--config FILE] [--delete-token]"
 

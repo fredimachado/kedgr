@@ -135,6 +135,27 @@ func TestContextLinkHelpUsesDirectoryMeaning(t *testing.T) {
 	}
 }
 
+func TestContextCurrentUsageSeparatesSelectionForms(t *testing.T) {
+	t.Setenv("KEDGR_TOKEN_STORE", "none")
+	t.Setenv(agentclient.ConfigEnv, filepath.Join(t.TempDir(), "missing.json"))
+	want := "usage: kedgr context current --context PROJECT/ENV [--config FILE] [--json]\n" +
+		"       kedgr context current [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--json]\n"
+	for _, args := range [][]string{
+		{"help", "context", "current"},
+		{"context", "current", "--help"},
+		{"context", "current", "--context", "shop/prod", "--manifest-dir", "."},
+	} {
+		code, out, errs := runCLI(args...)
+		if args[len(args)-1] == "." {
+			if code != 2 || !strings.Contains(errs, want) {
+				t.Errorf("%v: exit %d stdout %q stderr %q, want usage %q", args, code, out, errs, want)
+			}
+		} else if code != 0 || errs != "" || !strings.HasPrefix(out, want) {
+			t.Errorf("%v: exit %d stdout %q stderr %q, want usage %q", args, code, out, errs, want)
+		}
+	}
+}
+
 func commandHelpArgs() map[string][]string {
 	commands := make(map[string][]string)
 	for _, name := range publicCommands {
