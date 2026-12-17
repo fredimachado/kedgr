@@ -2489,7 +2489,7 @@ Kedgr does not know your migration tool. You give it three commands, which run i
 | Command | What it does | Runs from |
 | --- | --- | --- |
 | `version` | Prints one line that identifies the schema state, such as the last migration's name. Kedgr stores it and never interprets it. | the new image |
-| `apply` | Brings the schema to the latest state the image knows. | `--context`, the new image |
+| `apply` | Brings the schema to the latest state the image knows. | the new image |
 | `revert` | Brings the schema back to the state passed as `{target}`. Optional. | the image you roll back **from** |
 
 During a deploy: the pre-deploy hooks run, then `version` (the state before), then `apply`, then `version` (the state after). If `apply` fails, the deploy stops and the old version keeps running. If `apply` works but the new version fails its health check, the image rolls back and the schema stays where it is. `timeout` (default `5m`) limits each command. `retries` re-runs a failed `apply` only. Retry only a migration that is safe to run again.
