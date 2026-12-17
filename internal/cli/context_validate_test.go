@@ -185,6 +185,17 @@ func TestValidateContextNeverReadsCredentials(t *testing.T) {
 	}
 }
 
+func TestValidateContextPreservesMinimumVersionDiagnostic(t *testing.T) {
+	stampCLI(t, "v0.8.2")
+	cfg, dir, store, calls := validateContextFixture(t)
+	contextWrite(t, filepath.Join(dir, "kedgr.yml"), minVersionManifest)
+	code, out, errs := contextValidate(t, cfg, "demo/dev")
+	want := "this manifest needs Kedgr 0.9.0 or newer; this CLI is v0.8.2\n"
+	if code != 1 || out != "" || errs != want || store.Calls() != 0 || calls.Load() != 0 {
+		t.Fatalf("exit %d stdout %q stderr %q credentials %d requests %d", code, out, errs, store.Calls(), calls.Load())
+	}
+}
+
 func TestValidateContextFlagsAreScoped(t *testing.T) {
 	cfg, _, store, calls := validateContextFixture(t)
 	code, out, errs := runCLI("config", "validate", "--config", cfg)
@@ -229,6 +240,40 @@ func TestMalformedChangeCommandsRefuseContextBeforeResolution(t *testing.T) {
 			{[]string{"config", "validate", "extra"}, "config requires show or validate"},
 			{[]string{"lock", "unknown"}, "invalid lock command"},
 			{[]string{"secret", "unknown"}, "invalid secret command"},
+			{[]string{"cancel"}, "usage: cancel OPERATION_ID -e ENV [--dry-run] [--json]"},
+			{[]string{"cancel", ""}, "usage: cancel OPERATION_ID -e ENV [--dry-run] [--json]"},
+			{[]string{"cancel", "one", "two"}, "usage: cancel OPERATION_ID -e ENV [--dry-run] [--json]"},
+			{[]string{"versions"}, "versions requires one app"},
+			{[]string{"promote"}, "promote requires one app and one different valid --from environment"},
+			{[]string{"deploy", "one", "two"}, "command requires an app"},
+			{[]string{"apply", "extra"}, "usage: apply -e ENV [--manifest-dir DIR] [--dry-run] [--json]"},
+			{[]string{"rollback"}, "command requires an app"},
+			{[]string{"restart"}, "command requires an app"},
+			{[]string{"scale"}, "command requires an app"},
+			{[]string{"exec"}, "command requires an app"},
+			{[]string{"exec", "api"}, "exec requires a command after --"},
+			{[]string{"run"}, "command requires an app"},
+			{[]string{"run", "api"}, "run requires a command after --"},
+			{[]string{"prune", "extra"}, "command requires an app"},
+			{[]string{"remove"}, "command requires an app"},
+			{[]string{"destroy", "extra"}, "destroy takes no app, and --confirm must name the project and the environment, as project/environment"},
+			{[]string{"restore"}, restoreUsage},
+			{[]string{"restore", ""}, restoreUsage},
+			{[]string{"restore", "key", "--exec", "api"}, restoreUsage},
+			{[]string{"wait"}, "command requires an app"},
+			{[]string{"history"}, "command requires an app"},
+			{[]string{"history", "--diff", "2"}, historyDiffUsage},
+			{[]string{"history", "api", "--diff", "2", "bad"}, historyDiffUsage},
+			{[]string{"diagnostics"}, "usage: diagnostics OPERATION_ID -e ENV [--json]"},
+			{[]string{"diagnostics", ""}, "usage: diagnostics OPERATION_ID -e ENV [--json]"},
+			{[]string{"follow"}, "usage: follow REQUEST_ID -e ENV [--json]"},
+			{[]string{"audit", "extra"}, "usage: kedgr audit [flags]"},
+			{[]string{"state-backup", "extra"}, "state-backup takes no arguments"},
+			{[]string{"approvals", "extra"}, "usage: approvals [--all] | approve ID | reject ID [-m REASON]"},
+			{[]string{"approve"}, "usage: approvals [--all] | approve ID | reject ID [-m REASON]"},
+			{[]string{"approve", ""}, "usage: approvals [--all] | approve ID | reject ID [-m REASON]"},
+			{[]string{"reject"}, "usage: approvals [--all] | approve ID | reject ID [-m REASON]"},
+			{[]string{"reject", ""}, "usage: approvals [--all] | approve ID | reject ID [-m REASON]"},
 		} {
 			for _, env := range [][]string{nil, {"-e", "dev"}} {
 				args := append(append([]string{}, tc.args...), "--context", "shop/prod", "--config", profile)

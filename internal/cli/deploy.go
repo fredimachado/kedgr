@@ -478,16 +478,78 @@ func contextChangeKey(cmd string, f commandFlags) (string, error) {
 		}
 		return "", agentclient.UsageError(usage)
 	}
+	if usage := changePositionalUsage(key, f); usage != "" {
+		return "", agentclient.UsageError(usage)
+	}
 	if !slices.Contains(changeFlags[key], "--context") {
 		return "", agentclient.UsageError(fmt.Sprintf("--context is not a flag of %s", key))
 	}
-	if key == "deploy" && len(f.pos) > 1 {
-		return "", agentclient.UsageError("command requires an app")
-	}
-	if key == "apply" && len(f.pos) != 0 {
-		return "", agentclient.UsageError(argumentsAfterDashDashRefusal(cmd, f))
-	}
 	return key, nil
+}
+
+func changePositionalUsage(cmd string, f commandFlags) string {
+	switch cmd {
+	case "deploy":
+		if len(f.pos) > 1 {
+			return "command requires an app"
+		}
+	case "rollback", "restart", "scale", "exec", "run", "remove", "wait":
+		if len(f.pos) != 1 {
+			return "command requires an app"
+		}
+		if (cmd == "exec" || cmd == "run") && len(f.command) == 0 {
+			return cmd + " requires a command after --"
+		}
+	case "prune":
+		if len(f.pos) != 0 {
+			return "command requires an app"
+		}
+	case "destroy":
+		if len(f.pos) != 0 {
+			return "destroy takes no app, and --confirm must name the project and the environment, as project/environment"
+		}
+	case "apply", "approvals":
+		if len(f.pos) != 0 {
+			return argumentsAfterDashDashRefusal(cmd, f)
+		}
+	case "approve", "reject", "cancel", "diagnostics":
+		if len(f.pos) != 1 || f.pos[0] == "" {
+			return argumentsAfterDashDashRefusal(cmd, f)
+		}
+	case "follow":
+		if len(f.pos) != 1 {
+			return argumentsAfterDashDashRefusal(cmd, f)
+		}
+	case "restore":
+		if len(f.pos) != 1 || f.pos[0] == "" || f.exec != "" && len(f.command) == 0 {
+			return restoreUsage
+		}
+	case "history":
+		if f.diff != "" {
+			if len(f.pos) < 1 || len(f.pos) > 2 || !releaseNumber(f.diff) || len(f.pos) == 2 && !releaseNumber(f.pos[1]) {
+				return historyDiffUsage
+			}
+		} else if len(f.pos) != 1 {
+			return "command requires an app"
+		}
+	case "versions":
+		if len(f.pos) != 1 {
+			return "versions requires one app"
+		}
+	case "promote":
+		if len(f.pos) != 1 {
+			return "promote requires one app and one different valid --from environment"
+		}
+	case "state-backup":
+		if len(f.pos) != 0 {
+			return "state-backup takes no arguments"
+		}
+	case "audit":
+		if len(f.pos) != 0 {
+			return "usage: kedgr " + changeHelpUsage(cmd)
+		}
+	}
+	return ""
 }
 
 // captureDeployCheckout is the first checkout read for a single mutable-tag deploy.
@@ -529,11 +591,12 @@ func runLocalConfig(f commandFlags, out, errout io.Writer) int {
 	loaded, err := manifest.LoadDetailed(f.dir, f.env)
 	if err != nil {
 		var problems manifest.Problems
+		var access *os.PathError
 		if f.pos[0] == "validate" && errors.As(err, &problems) {
 			printProblems(errout, problems, !f.json)
 			return 1
 		}
-		if selected.envFrom == "--context" {
+		if selected.envFrom == "--context" && errors.As(err, &access) {
 			err = selected.fileError()
 		}
 		fmt.Fprintln(errout, err)
