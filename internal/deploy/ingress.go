@@ -19,7 +19,13 @@ import (
 )
 
 // RouteWant is one hostname the environment's tunnel should route to a role's service.
-type RouteWant struct{ Hostname, App, Role, Service string } // Service e.g. "http://myapp-api-web:8080"
+type RouteWant struct {
+	Hostname, App, Role, Service string // Service e.g. "http://myapp-api-web:8080"
+	Access                       string
+}
+
+// Slice 6 of #644 replaces this refusal with guarded Access publication.
+const errAccessPublicationUnavailable Refusal = "Cloudflare Access publication is not available in this build"
 
 type IngressChange = api.IngressChange
 type IngressPlan = api.IngressPlan
@@ -298,6 +304,11 @@ func (s *ingressSync) dnsRemoval(ctx context.Context, row state.IngressRoute) (d
 // apply writes a plan. It writes the tunnel configuration when it changed, then the DNS records and recorded routes of
 // the wanted hostnames, then the removals. It writes nothing when the plan has conflicts.
 func (s *ingressSync) apply(ctx context.Context, plan IngressPlan, cfg cloudflare.TunnelConfig, steps []dnsStep) error {
+	for _, step := range steps {
+		if step.Want.Access != "" {
+			return errAccessPublicationUnavailable
+		}
+	}
 	if len(plan.Conflicts) > 0 {
 		return errIngressConflict
 	}
@@ -484,7 +495,11 @@ func appRouteWants(m manifest.Manifest, environment, name string, bindings []sta
 			service = m.ServiceName(environment, name, role)
 		}
 		for _, host := range r.Hostnames {
-			out = append(out, RouteWant{Hostname: host, App: name, Role: role, Service: fmt.Sprintf("http://%s:%d", service, r.Port)})
+			w := RouteWant{Hostname: host, App: name, Role: role, Service: fmt.Sprintf("http://%s:%d", service, r.Port)}
+			if r.Access != nil {
+				w.Access = *r.Access
+			}
+			out = append(out, w)
 		}
 	}
 	return out

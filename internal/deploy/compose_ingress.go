@@ -153,7 +153,11 @@ func validComposeHostnameName(name, service string, ctr engine.ComposeContainer)
 func composeRouteWants(app string, hosts []manifest.ComposeHostname, targets map[string]string) []RouteWant {
 	var wants []RouteWant
 	for _, h := range hosts {
-		wants = append(wants, RouteWant{Hostname: h.Hostname, App: app, Role: h.Service, Service: fmt.Sprintf("http://%s:%d", targets[h.Service], h.Port)})
+		w := RouteWant{Hostname: h.Hostname, App: app, Role: h.Service, Service: fmt.Sprintf("http://%s:%d", targets[h.Service], h.Port)}
+		if h.Access != nil {
+			w.Access = *h.Access
+		}
+		wants = append(wants, w)
 	}
 	return sortedWants(wants)
 }

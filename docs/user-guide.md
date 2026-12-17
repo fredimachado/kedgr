@@ -4688,6 +4688,7 @@ The manifest is `kedgr.yml` plus `kedgr.<env>.yml`. Unknown keys are errors. "Re
 
 | Key | Applies to | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
+| `hostnames[].access` | both | name | none | A policy from `ingress.cloudflare.access.policies` protecting this Compose hostname. Omit for public access; an empty reference is invalid. Not in a release yet: `min_version` can name the release that ships it once it is out. |
 | `kind` | both | string | required | The kind of app: an image app runs as Swarm services, a Compose app as a Docker Compose project. One of `image`, `compose`. |
 | `image` | image | string | required | The image's repository, with no tag or digest. |
 | `roles` | image | map | required | The app's roles, by name, at least one. A role is a set of containers that run the image with a command, replicas and health check of its own. |
@@ -4729,6 +4730,7 @@ Roles belong to image apps.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `access` | name | none | A policy from `ingress.cloudflare.access.policies` protecting every hostname of this role. Requires role hostnames. Omit for public access; an empty reference is invalid. Not in a release yet: `min_version` can name the release that ships it once it is out. |
 | `service` | name | `<project>-<environment>-<app>-<role>` | The name of the role's Swarm service. Set it to adopt an existing service. |
 | `command` | list | the image's | The container's command, as a list. |
 | `entrypoint` | list | the image's | The container's entrypoint, as a list. `command` is passed to it as arguments. Needs 0.2.0 or later: set `min_version` to at least 0.2.0. |
@@ -4881,10 +4883,17 @@ A probe has exactly one of `http`, `tcp` and `service`.
 
 #### `ingress`
 
-Image roles publish with `apps.<name>.roles.<role>.hostnames`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service` and `port`.
+Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `cloudflare.access` | map | none | Cloudflare Access protection for hostname policy references. Requires a Zero Trust account with one-time PIN login. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `cloudflare.access.login` | list | required | The login methods: exactly `[onetimepin]`. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `cloudflare.access.session` | duration | `168h` | Application session duration from `0s` through `720h`, inclusive. Uses Go duration units, including compound durations. Kedgr does not change the global session. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `cloudflare.access.policies` | map | required | Named reusable allow policies. At least one policy is required. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `cloudflare.access.policies.<name>` | map | none | One allow policy. At least one email or email domain is required; the lists form a union. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `cloudflare.access.policies.<name>.emails` | list | none | Bare email addresses, without display names, comments or whitespace. Domains ignore case; mailbox local parts retain case. No duplicate addresses. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `cloudflare.access.policies.<name>.email_domains` | list | none | Email domains, without wildcards, URLs or an `@` prefix. Domains ignore case and must not repeat. Not in a release yet: `min_version` can name the release that ships it once it is out. |
 | `cloudflare` | map | required | Managed ingress: Kedgr owns the tunnel, the connector that runs on the server, the hostname routes and the DNS records. |
 | `cloudflare.account_id` | string | required | The Cloudflare account that owns the tunnel. |
 | `cloudflare.api_token_secret` | secret name | required | The secret that holds the Cloudflare API token. |

@@ -132,6 +132,9 @@ func (b schemaBuilder) object(t reflect.Type, path string) (map[string]any, erro
 			return nil, err
 		}
 		decorate(child, p)
+		if p == "ingress.cloudflare.access.policies" && !b.overlay {
+			child["minProperties"] = 1
+		}
 		switch p {
 		case "apps.<name>.hostnames[].hostname":
 			child["pattern"], child["maxLength"] = hostnamePattern.String(), 253
@@ -162,6 +165,12 @@ func (b schemaBuilder) object(t reflect.Type, path string) (map[string]any, erro
 		node["oneOf"] = []any{
 			map[string]any{"required": []string{"test"}, "not": map[string]any{"required": []string{"uptime"}}},
 			map[string]any{"required": []string{"uptime"}, "maxProperties": 1},
+		}
+	}
+	if t == reflect.TypeOf(AccessPolicy{}) {
+		node["anyOf"] = []any{
+			map[string]any{"required": []string{"emails"}, "properties": map[string]any{"emails": map[string]any{"minItems": 1}}},
+			map[string]any{"required": []string{"email_domains"}, "properties": map[string]any{"email_domains": map[string]any{"minItems": 1}}},
 		}
 	}
 	if len(required) > 0 {
@@ -217,6 +226,19 @@ func decorate(node map[string]any, path string) {
 	}
 	if k.Type == "secret name" {
 		node["pattern"] = envName.String()
+	}
+	switch path {
+	case "ingress.cloudflare.access.login":
+		node["minItems"], node["maxItems"] = 1, 1
+		node["items"] = map[string]any{"type": "string", "enum": []string{"onetimepin"}}
+	case "ingress.cloudflare.access.policies.<name>.emails":
+		node["uniqueItems"] = true
+		node["items"] = map[string]any{"type": "string", "format": "email", "pattern": `^[^\s()<>@]+@` + strings.TrimPrefix(strings.ReplaceAll(hostnamePattern.String(), "a-z", "a-zA-Z"), "^")}
+	case "ingress.cloudflare.access.policies.<name>.email_domains":
+		node["uniqueItems"] = true
+		node["items"] = map[string]any{"type": "string", "pattern": strings.ReplaceAll(hostnamePattern.String(), "a-z", "a-zA-Z"), "maxLength": 253}
+	case "apps.<name>.roles.<role>.access", "apps.<name>.hostnames[].access":
+		node["pattern"] = identifier.String()
 	}
 }
 

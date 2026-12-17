@@ -93,14 +93,26 @@ type Ingress struct {
 	Cloudflare *Cloudflare `json:"cloudflare,omitempty" yaml:"cloudflare,omitempty"`
 }
 type Cloudflare struct {
-	AccountID      string `json:"account_id" yaml:"account_id"`
-	APITokenSecret string `json:"api_token_secret" yaml:"api_token_secret"`
-	Image          string `json:"image" yaml:"image"`
-	Replicas       *int   `json:"replicas,omitempty" yaml:"replicas,omitempty"`
-	Tunnel         string `json:"tunnel,omitempty" yaml:"tunnel,omitempty"`
-	DNS            *bool  `json:"dns,omitempty" yaml:"dns,omitempty"`
+	Access         *CloudflareAccess `json:"access,omitempty" yaml:"access,omitempty"`
+	AccountID      string            `json:"account_id" yaml:"account_id"`
+	APITokenSecret string            `json:"api_token_secret" yaml:"api_token_secret"`
+	Image          string            `json:"image" yaml:"image"`
+	Replicas       *int              `json:"replicas,omitempty" yaml:"replicas,omitempty"`
+	Tunnel         string            `json:"tunnel,omitempty" yaml:"tunnel,omitempty"`
+	DNS            *bool             `json:"dns,omitempty" yaml:"dns,omitempty"`
 
 	Placement *ConnectorPlacement `json:"placement,omitempty" yaml:"placement,omitempty"`
+}
+
+type CloudflareAccess struct {
+	Login    []string                `json:"login" yaml:"login"`
+	Session  *string                 `json:"session,omitempty" yaml:"session,omitempty"`
+	Policies map[string]AccessPolicy `json:"policies" yaml:"policies"`
+}
+
+type AccessPolicy struct {
+	Emails       []string `json:"emails,omitempty" yaml:"emails,omitempty"`
+	EmailDomains []string `json:"email_domains,omitempty" yaml:"email_domains,omitempty"`
 }
 type Registry struct {
 	Username       string `json:"username" yaml:"username"`
@@ -124,12 +136,14 @@ type App struct {
 	DependsOn []string `json:"depends_on,omitempty" yaml:"depends_on,omitempty"`
 }
 type ComposeHostname struct {
-	Hostname string `json:"hostname" yaml:"hostname"`
-	Service  string `json:"service" yaml:"service"`
-	Port     int    `json:"port" yaml:"port"`
+	Access   *string `json:"access,omitempty" yaml:"access,omitempty"`
+	Hostname string  `json:"hostname" yaml:"hostname"`
+	Service  string  `json:"service" yaml:"service"`
+	Port     int     `json:"port" yaml:"port"`
 }
 
 type Role struct {
+	Access     *string    `json:"access,omitempty" yaml:"access,omitempty"`
 	Service    string     `json:"service,omitempty" yaml:"service,omitempty"`
 	Command    []string   `json:"command,omitempty" yaml:"command,omitempty"`
 	Entrypoint []string   `json:"entrypoint,omitempty" yaml:"entrypoint,omitempty"`
@@ -940,6 +954,7 @@ func (m Manifest) Defaulted() Manifest {
 }
 
 func (m *Manifest) defaults() {
+	m.defaultsAccess()
 	m.defaultsMonitoring()
 	if sb := m.StateBackup; sb != nil {
 		if sb.Schedule == "" {

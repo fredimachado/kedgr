@@ -53,6 +53,9 @@ func manifestPaths(t *testing.T) []string {
 				elem = elem.Elem()
 			}
 			if elem.Kind() == reflect.Struct {
+				if _, ok := keyAt(path + "." + ph); ok {
+					paths = append(paths, path+"."+ph)
+				}
 				walk(elem, path+"."+ph)
 			} else {
 				paths = append(paths, path+"."+ph)
@@ -192,6 +195,7 @@ apps:
           cpu: "0.5"
           memory: 512M
         hostnames: [web.example.com]
+        access: family
         readiness:
           path: /healthz
           status: 200
@@ -255,6 +259,7 @@ apps:
       - hostname: db.example.com
         service: postgres
         port: 5432
+        access: family
 secrets:
   API_KEY:
     generate:
@@ -348,6 +353,13 @@ ingress:
       server: pg
     tunnel: demo-prod
     dns: true
+    access:
+      login: [onetimepin]
+      session: 168h
+      policies:
+        family:
+          emails: [a@example.com]
+          email_domains: [example.org]
 aliases:
   weblogs: logs web
 `
@@ -506,37 +518,42 @@ func TestFullManifestIsValidAndSetsEveryKey(t *testing.T) {
 // exclusive are keys of which a manifest sets exactly one, or that others refer to, so a manifest without them is refused
 // although they are optional. Each says why.
 var exclusive = map[string]string{
-	"apps.<name>.roles.<role>.health.test":              "health has one of test and uptime",
-	"apps.<name>.roles.<role>.health.uptime":            "health has one of test and uptime",
-	"apps.<name>.hooks.pre_deploy[].backup":             "a hook is a backup or a run",
-	"apps.<name>.hooks.pre_deploy[].run":                "a hook is a backup or a run",
-	"apps.<name>.hooks.post_deploy[].backup":            "a hook is a backup or a run",
-	"apps.<name>.hooks.post_deploy[].run":               "a hook is a backup or a run",
-	"probes.<name>.http":                                "a probe has one of http, tcp and service",
-	"probes.<name>.tcp":                                 "a probe has one of http, tcp and service",
-	"probes.<name>.service":                             "a probe has one of http, tcp and service",
-	"destinations":                                      "backups and state_backup name a destination",
-	"backups":                                           "hooks name a backup",
-	"backups.<name>.volume":                             "a backup has one of volume and command",
-	"backups.<name>.command":                            "a backup has one of volume and command",
-	"apps.<name>.placement.server":                      "a placement has one of server and labels",
-	"apps.<name>.placement.labels":                      "a placement has one of server and labels",
-	"apps.<name>.placement.labels.<label>":              "the full manifest's labels have one label, and empty labels are no labels",
-	"apps.<name>.roles.<role>.placement.server":         "a placement has one of server and labels",
-	"apps.<name>.roles.<role>.placement.labels":         "a placement has one of server and labels",
-	"apps.<name>.roles.<role>.placement.labels.<label>": "the full manifest's labels have one label, and empty labels are no labels",
-	"ingress.cloudflare.placement.server":               "a placement has one of server and labels",
+	"ingress.cloudflare.access.policies.<name>":               "at least one policy is required",
+	"ingress.cloudflare.access.policies.<name>.emails":        "a policy has emails or email_domains",
+	"ingress.cloudflare.access.policies.<name>.email_domains": "a policy has emails or email_domains",
+	"apps.<name>.roles.<role>.health.test":                    "health has one of test and uptime",
+	"apps.<name>.roles.<role>.health.uptime":                  "health has one of test and uptime",
+	"apps.<name>.hooks.pre_deploy[].backup":                   "a hook is a backup or a run",
+	"apps.<name>.hooks.pre_deploy[].run":                      "a hook is a backup or a run",
+	"apps.<name>.hooks.post_deploy[].backup":                  "a hook is a backup or a run",
+	"apps.<name>.hooks.post_deploy[].run":                     "a hook is a backup or a run",
+	"probes.<name>.http":                                      "a probe has one of http, tcp and service",
+	"probes.<name>.tcp":                                       "a probe has one of http, tcp and service",
+	"probes.<name>.service":                                   "a probe has one of http, tcp and service",
+	"destinations":                                            "backups and state_backup name a destination",
+	"backups":                                                 "hooks name a backup",
+	"backups.<name>.volume":                                   "a backup has one of volume and command",
+	"backups.<name>.command":                                  "a backup has one of volume and command",
+	"apps.<name>.placement.server":                            "a placement has one of server and labels",
+	"apps.<name>.placement.labels":                            "a placement has one of server and labels",
+	"apps.<name>.placement.labels.<label>":                    "the full manifest's labels have one label, and empty labels are no labels",
+	"apps.<name>.roles.<role>.placement.server":               "a placement has one of server and labels",
+	"apps.<name>.roles.<role>.placement.labels":               "a placement has one of server and labels",
+	"apps.<name>.roles.<role>.placement.labels.<label>":       "the full manifest's labels have one label, and empty labels are no labels",
+	"ingress.cloudflare.placement.server":                     "a placement has one of server and labels",
 }
 
 // companions are keys that must go with another to leave a valid manifest: what refers to the key being removed.
 var companions = map[string][]string{
-	"jobs":                          {"backups.<name>.before"},
-	"ingress":                       {"apps.<name>.roles.<role>.hostnames", "apps.<name>.hostnames"},
-	"apps.<name>.roles.<role>.port": {"apps.<name>.roles.<role>.hostnames", "apps.<name>.roles.<role>.readiness"},
-	"apps.<name>.env":               {"secrets"},
-	"apps.<name>.env.secret":        {"secrets"},
-	"servers":                       {"apps.<name>.placement", "apps.<name>.roles.<role>.placement", "ingress.cloudflare.placement"},
-	"servers.<name>.address":        {"servers.<name>.kedgr_address"},
+	"ingress.cloudflare.access":          {"apps.<name>.roles.<role>.access", "apps.<name>.hostnames[].access"},
+	"jobs":                               {"backups.<name>.before"},
+	"ingress":                            {"apps.<name>.roles.<role>.hostnames", "apps.<name>.hostnames", "apps.<name>.roles.<role>.access"},
+	"apps.<name>.roles.<role>.port":      {"apps.<name>.roles.<role>.hostnames", "apps.<name>.roles.<role>.readiness", "apps.<name>.roles.<role>.access"},
+	"apps.<name>.roles.<role>.hostnames": {"apps.<name>.roles.<role>.access"},
+	"apps.<name>.env":                    {"secrets"},
+	"apps.<name>.env.secret":             {"secrets"},
+	"servers":                            {"apps.<name>.placement", "apps.<name>.roles.<role>.placement", "ingress.cloudflare.placement"},
+	"servers.<name>.address":             {"servers.<name>.kedgr_address"},
 }
 
 // TestRequiredKeysAgreeWithValidate removes each key from the full manifest. A manifest without a required key is refused,
