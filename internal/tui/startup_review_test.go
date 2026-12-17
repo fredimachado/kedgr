@@ -126,11 +126,12 @@ func TestStartupPickerSurvivesBrokenProjectLinks(t *testing.T) {
 		t.Run(broken, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.json")
 			links := filepath.Join(filepath.Dir(path), "config.links.json")
-			if broken == "malformed" {
+			switch broken {
+			case "malformed":
 				if err := os.WriteFile(links, []byte(`{"secret-token":`), 0600); err != nil {
 					t.Fatal(err)
 				}
-			} else if broken == "unreadable" {
+			case "unreadable":
 				if err := os.Mkdir(links, 0700); err != nil {
 					t.Fatal(err)
 				}
