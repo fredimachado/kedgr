@@ -199,12 +199,22 @@ func TestAccessFakeTargetsOnlyRequestedObjects(t *testing.T) {
 	if got := accessObject(t, accessRequest(t, f, "GET", accessPath+"policies/"+p1, "", 200)); got["name"] != "family" {
 		t.Fatalf("other policy changed: %v", got)
 	}
-	for _, w := range f.Snapshot().Writes[4:] {
-		if w.Target != id && w.Target != p2 {
-			t.Fatalf("wrong write target: %+v", w)
-		}
-		if !strings.HasPrefix(w.Path, accessPath) {
-			t.Fatalf("wrong account: %+v", w)
+	wantWrites := []struct{ kind, target, method, suffix string }{
+		{"app_create", id, "POST", "apps"},
+		{"app_update", id, "PUT", "apps/" + id},
+		{"policy_update", p2, "PUT", "policies/" + p2},
+		{"revoke_tokens", id, "POST", "apps/" + id + "/revoke_tokens"},
+		{"app_delete", id, "DELETE", "apps/" + id},
+		{"policy_delete", p2, "DELETE", "policies/" + p2},
+	}
+	writes := f.Snapshot().Writes[4:]
+	if len(writes) != len(wantWrites) {
+		t.Fatalf("targeted writes = %+v", writes)
+	}
+	for i, w := range writes {
+		want := wantWrites[i]
+		if w.Kind != want.kind || w.Target != want.target || w.Method != want.method || w.Path != accessPath+want.suffix {
+			t.Fatalf("wrong write target: %+v, want %+v", w, want)
 		}
 	}
 	for _, suffix := range []string{"apps/missing", "policies/missing"} {
