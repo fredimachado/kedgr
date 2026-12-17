@@ -367,11 +367,35 @@ second_head=$(git -C "$second" rev-parse HEAD) || die "read second revision"
 [ -n "$linked_head" ] && [ -n "$second_head" ] && [ "$linked_head" != "$second_head" ] || die "checkout revisions must differ"
 agent_url=$(jq -er --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].environments[$e].url' "$cfg") || die "read full agent URL"
 cd "$second" || exit 1
+apply_audit_json() {
+  local out
+  out=$("$BIN" audit --project "$PROJECT" -e "$ENVN" --config "$cfg" --json </dev/null) || return 1
+  [ -n "$out" ] || return 1
+  jq -ceS 'arrays | map(select(.action == "apply"))' <<< "$out"
+}
 checkout_banner() {
   local name=$1 source=$2 revision=$3 recorded=$4 code count banner want
+  local sample_before web_before sample_after web_after apply_before apply_after
   shift 4
+  sample_before=$(history_json sample) || die "$name: read sample history before dry run"
+  web_before=$(history_json web) || die "$name: read web history before dry run"
+  [ -n "$sample_before" ] && [ -n "$web_before" ] || die "$name: empty history before dry run"
+  if [ "$1" = apply ]; then
+    apply_before=$(apply_audit_json) || die "$name: read apply audit before dry run"
+    [ -n "$apply_before" ] || die "$name: empty apply audit before dry run"
+  fi
   "$BIN" "$@" --context "$PROJECT/$ENVN" --config "$cfg" >"$files/banner.out" 2>"$files/banner.err"; code=$?
   expect_code "$name" 0 "$code" "$(cat "$files/banner.err")"
+  sample_after=$(history_json sample) || die "$name: read sample history after dry run"
+  web_after=$(history_json web) || die "$name: read web history after dry run"
+  [ -n "$sample_after" ] && [ -n "$web_after" ] || die "$name: empty history after dry run"
+  expect_eq "$name records no sample operation" "$sample_before" "$sample_after"
+  expect_eq "$name records no web operation" "$web_before" "$web_after"
+  if [ "$1" = apply ]; then
+    apply_after=$(apply_audit_json) || die "$name: read apply audit after dry run"
+    [ -n "$apply_after" ] || die "$name: empty apply audit after dry run"
+    expect_eq "$name records no apply action" "$apply_before" "$apply_after"
+  fi
   count=$(awk '/^kedgr:/ {n++} END {print n+0}' "$files/banner.err") || die "count captured banners"
   expect_eq "$name prints exactly one banner" 1 "$count"
   banner=$(sed -n '/^kedgr:/p' "$files/banner.err") || die "read captured banner"
