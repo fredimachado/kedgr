@@ -151,7 +151,7 @@ cat > "$tui_dir/script.json" <<JSON
   {"wait_gone": "Choose a context", "timeout": "20s"},
   {"wait_gone": "/$PROJECT/$ENVN", "timeout": "20s"},
   {"wait_text": "$PROJECT/$ENVN", "timeout": "20s"},
-  {"wait_text": "No apps deployed yet.", "timeout": "30s"},
+  {"wait_text": "No managed apps deployed yet.", "timeout": "30s"},
   {"snapshot": "switched"},
   {"keys": ["c"]},
   {"wait_text": "Choose a context", "timeout": "20s"},
@@ -228,7 +228,7 @@ done
 expect_contains "returned picker resets the filter ($links_state)" "$screen" "Manifest directory: $first_detail"
 screen=$(cat "$tui_dir"/out/*switched*.txt 2>/dev/null) || die "read switched dashboard"
 expect_contains "switched dashboard names the first pair ($links_state)" "$screen" "$PROJECT/$ENVN"
-expect_contains "switched dashboard has its own inventory ($links_state)" "$screen" "No apps deployed yet."
+expect_contains "switched dashboard has its own inventory ($links_state)" "$screen" "No managed apps deployed yet."
 expect_eq "switched dashboard has no old pair ($links_state)" 0 "$(grep -Fc -- "$SECOND/$ENVN" <<<"$screen")"
 done
 
@@ -259,7 +259,7 @@ for ending in dismiss interrupt; do
   {"wait_gone": "Choose a context", "timeout": "20s"},
   {"wait_gone": "/$PROJECT/$ENVN", "timeout": "20s"},
   {"wait_text": "$PROJECT/$ENVN", "timeout": "20s"},
-  {"wait_text": "No apps deployed yet.", "timeout": "30s"},
+  {"wait_text": "No managed apps deployed yet.", "timeout": "30s"},
   {"snapshot": "fresh"},
   {"keys": ["c"]},
   {"wait_text": "Choose a context", "timeout": "20s"},
@@ -284,7 +284,7 @@ JSON
   if [ "$ending" = dismiss ]; then
     screen=$(cat "$tui_dir"/out/*fresh*.txt 2>/dev/null) || die "read direct switched dashboard"
     expect_contains "direct switch opens the other pair" "$screen" "$PROJECT/$ENVN"
-    expect_contains "direct switch resets the inventory" "$screen" "No apps deployed yet."
+    expect_contains "direct switch resets the inventory" "$screen" "No managed apps deployed yet."
   fi
 done
 
