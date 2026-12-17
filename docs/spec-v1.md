@@ -1000,10 +1000,17 @@ Exactly `context current`, `config validate`, `deploy`, `apply`, `ps`, `logs` an
 `server list` accept `--context PROJECT/ENV`. The pair must exist in the selected
 configuration. It supplies both names and wins over `KEDGR_ENV`, even an invalid
 value. Repeating it, mixing it with `-e` or `--project`, or giving an invalid pair
-exits 2 before configuration, credentials or agent access. Unsupported change
-commands report `--context is not a flag of KEY` and exit 2 before configuration
-or credentials. Positional usage and forbidden arguments after `--` are checked
-before target resolution. An alias cannot select a target with `--context`.
+exits 2 before configuration, credentials or agent access. Commands using the
+shared change-flag parser, such as `restart` and `config show`, report
+`--context is not a flag of KEY` for an unsupported selector and exit 2 before
+configuration or credentials. Other parsers also refuse it with exit 2, but the
+wording differs. The shared read parser reports `unknown flag --context` when
+the command does not support it, including `describe`, `stats`, `df` and
+`checks accept public_ports`. The last form also prints usage. Local commands
+can report `unknown flag --context`, `flag provided but not defined: -context`,
+or `unknown argument --context`, depending on the command. Positional usage and
+forbidden arguments after `--` are checked before target resolution. An alias
+cannot select a target with `--context`.
 Words after `--` in an expanded alias reach the remote command unchanged.
 
 `kedgr context link [--manifest-dir DIR] [--replace]` searches `kedgr.yml`, then
@@ -1102,7 +1109,7 @@ The scoped doctor response has `checks` and, when a store is available, an addit
 | `migrate (--host <user>@<server> \| --server <name>) [--listen <address>:<port>] [--dry-run]`, `migrate --abort`, `migrate --cleanup (--host \| --server) [--dry-run]` | Move an environment to another server: prepare the new server over SSH, stop the apps on the old one, copy the state, key, tokens and local volumes through this machine, and start the same releases on the new one. `--abort` gives a move up before the old server hands over; `--cleanup` removes the moved copy from the old server, or the new server's copy of a move given up, and retires its agent when it was the last environment (a person's `admin` token, never an agent token; see "Moving an environment") | Yes |
 | `context add --project <project> -e <env> --url URL --token-env VAR [--host LABEL] [--save-token]` | Write one project's environment into the CLI configuration. `--host LABEL` sets the display label and `--host ""` removes it. Omit the flag to keep the label. With `--save-token`, save the token in the local credential store. Needs no agent. | Yes |
 | `context current --context PROJECT/ENV [--config FILE] [--json]`, `context current [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--json]` | Show the effective target and sources offline, without credentials | No |
-| `context list [--tree] [--check]` | With `--check`, verify each configured agent identity and exit 1 if any fails. List the CLI configuration's contexts: project, environment, URL, token variable, whether the variable is set, and whether a token is stored, not stored, or unknown; never a token | No |
+| `context list [--tree] [--check]` | Flat text lists project, environment, URL, token variable, whether that variable is set, and stored-token status; it ignores links. With no contexts, flat text prints `no contexts configured` and JSON prints `[]`. Tree output groups pairs by full agent URL and shows linked directories or `unlinked`, credential status and any check result. Orphaned mappings appear under `Orphaned links`, including when no contexts exist. An empty tree prints `no contexts configured` only when neither contexts nor links exist. `--tree --json` exits 2. With `--check`, verify each configured identity using its own credential and exit 1 if any fails; checked trees also discover hosted names without local contexts at that URL. Never print a token value | No |
 | `context link [--manifest-dir DIR] [--replace]` | Save one local manifest directory per project beside the selected configuration | Yes |
 | `context unlink --project NAME` | Remove only the project link, keeping contexts and tokens; repeating succeeds | Yes |
 | `context remove --project <project> -e <env> [--delete-token]` | Remove one context from the CLI configuration; `--delete-token` deletes its stored token first | Yes |
