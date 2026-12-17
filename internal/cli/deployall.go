@@ -23,13 +23,17 @@ import (
 type allVersions map[string]string
 
 // splitAllVersions reads the --version values of a deploy without an app: one plain REF, or APP=REF values that each name a
-// different app and a version. It needs no manifest, so its refusals come before configuration or a manifest is read.
+// different app and a version. It needs no manifest, so its refusals come before configuration or a manifest is read. An
+// explicitly empty REF is refused, because an empty plain result means the flag was not given.
 func splitAllVersions(values []string) (plain string, named allVersions, err error) {
 	var plains []string
 	named = allVersions{}
 	for _, v := range values {
 		app, ref, isNamed := strings.Cut(v, "=")
 		if !isNamed {
+			if v == "" {
+				return "", nil, errors.New("--version requires a REF")
+			}
 			plains = append(plains, v)
 			continue
 		}

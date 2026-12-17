@@ -387,6 +387,7 @@ var contextUsageCases = []struct {
 	{[]string{"deploy", "--version", "=v1", "--context", "demo/dev"}, "--version =v1: an app is needed before ="},
 	{[]string{"deploy", "--version", "api=", "--context", "demo/dev"}, "--version api=: a version is needed after ="},
 	{[]string{"deploy", "--version", "api=v1", "--version", "api=v2", "--context", "demo/dev"}, "--version given twice for app api"},
+	{[]string{"deploy", "--version", "", "--context", "demo/dev"}, "--version requires a REF"},
 	{[]string{"deploy", "--adopt", "--context", "demo/dev"}, "--adopt needs an app: kedgr deploy APP --adopt"},
 	{[]string{"deploy", "--request-id", "r1", "--context", "demo/dev"}, "--request-id needs an app: kedgr deploy APP --request-id"},
 	{[]string{"deploy", "api", "--context", "demo/dev", "-e", "dev"}, "--context cannot be repeated or combined with --project or -e\n" + deployContextUsageText},
@@ -406,8 +407,13 @@ const (
 
 func TestContextDeploymentUsagePrecedesResolution(t *testing.T) {
 	cfg, _, store, calls := validateContextFixture(t)
+	// An explicitly empty plain version is refused before configuration in the ordinary form too, not taken as absent.
+	cases := append(slices.Clone(contextUsageCases), struct {
+		args []string
+		want string
+	}{[]string{"deploy", "-e", "dev", "--version", ""}, "--version requires a REF"})
 	for _, profile := range []string{t.TempDir(), cfg} {
-		for _, tc := range contextUsageCases {
+		for _, tc := range cases {
 			args := append(slices.Clone(tc.args), "--config", profile)
 			code, out, errs := runCLI(args...)
 			if code != 2 || out != "" || errs != tc.want+"\n" || store.Calls() != 0 || calls.Load() != 0 {
