@@ -13,12 +13,17 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"kedgr/internal/api"
+	"kedgr/internal/cloudflare"
+	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/deploy"
+	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/state"
 )
@@ -1320,6 +1325,121 @@ func TestGenerationPlanKeepsExistsValidation(t *testing.T) {
 				if json.Unmarshal(got, &plan) != nil || plan.Exists {
 					t.Fatalf("expected last false decision: %s", got)
 				}
+			}
+		})
+	}
+}
+
+// hostnameCompose is the Docker and Compose of a Compose app db whose web service runs as containers. Its up fails, so an
+// approved deploy ends at once: these tests judge the approval, not the rollout.
+type hostnameCompose struct {
+	generateComposeEngine
+	mu         sync.Mutex
+	containers []engine.ComposeContainer
+}
+
+func (e *hostnameCompose) ComposeContainers(context.Context, string) ([]engine.ComposeContainer, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.containers), nil
+}
+
+func (e *hostnameCompose) reverse() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	slices.Reverse(e.containers)
+}
+
+func (e *hostnameCompose) Run(_ context.Context, r engine.ComposeRun) ([]byte, []byte, error) {
+	switch strings.Join(r.Args(), " ") {
+	case "config --format json --no-env-resolution":
+		return []byte(`{"services":{"web":{"image":"alpine:3.20","networks":{"env":null}}},"networks":{"env":{"name":"overlay","external":true}}}`), nil, nil
+	case "config --hash *":
+		return []byte("web hash-web\n"), nil, nil
+	}
+	return nil, nil, fmt.Errorf("unexpected Compose arguments: %v", r.Args())
+}
+
+func TestComposeApprovalReplansIdentically(t *testing.T) {
+	const manifestJSON = `{"project":"demo","network":"overlay","ingress":{"cloudflare":{"account_id":"acct","api_token_secret":"CF_TOKEN","image":"cloudflare/cloudflared@sha256:` + "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" + `"}},"apps":{"db":{"kind":"compose","file":"compose.yaml","hostnames":[{"hostname":"web.example.com","service":"web","port":80},{"hostname":"a.example.com","service":"web","port":81}]}}}`
+	replica := func(n int) engine.ComposeContainer {
+		return engine.ComposeContainer{ID: fmt.Sprintf("web-%d", n), Name: fmt.Sprintf("demo-lab-db-web-%d", n), Service: "web", State: "running", Number: n, ConfigHash: "hash-web", Networks: []string{"net"}}
+	}
+	for _, tc := range []struct {
+		name    string
+		applied bool
+		change  func(e *hostnameCompose, fake *cftest.Fake, zone string)
+		want    int
+	}{
+		{"unchanged target", true, func(*hostnameCompose, *cftest.Fake, string) {}, http.StatusAccepted},
+		{"held before apply", false, func(*hostnameCompose, *cftest.Fake, string) {}, http.StatusAccepted},
+		{"changed target", true, func(e *hostnameCompose, _ *cftest.Fake, _ string) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			e.containers = slices.DeleteFunc(e.containers, func(c engine.ComposeContainer) bool { return c.Number == 2 })
+		}, http.StatusConflict},
+		{"new conflict", true, func(_ *hostnameCompose, fake *cftest.Fake, zone string) {
+			fake.AddRecord(zone, cloudflare.DNSRecord{Type: "A", Name: "web.example.com", Content: "203.0.113.7"})
+		}, http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newApprovalFixtureWithOpener(t, true, nil, state.Open)
+			f.ctrl.StateDir = f.dir
+			compose := &hostnameCompose{containers: []engine.ComposeContainer{replica(3), replica(2)}}
+			f.ctrl.Engine, f.ctrl.Compose = compose, compose
+			f.ctrl.Hosts = hostOf(compose)
+			t.Cleanup(func() { drainApprovalController(t, f.ctrl) })
+			ctx := context.Background()
+			if err := f.s.PutSecret(ctx, state.Actor{ID: "human", Name: "human"}, state.SecretInfo{Name: "CF_TOKEN"}, []byte(ingressTestCFToken)); err != nil {
+				t.Fatal(err)
+			}
+			fake := cftest.New(ingressTestCFToken, "acct")
+			zone := fake.AddZone("example.com")
+			srv := httptest.NewServer(fake.Handler())
+			t.Cleanup(srv.Close)
+			f.ctrl.CloudflareURL = srv.URL + "/client/v4"
+			if tc.applied {
+				op, _, err := f.s.Admit(ctx, state.Admission{RequestID: "seed-tunnel", ActorID: "human", Kind: "ingress", App: manifest.ConnectorAppName, PublicRequest: []byte(`{}`)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = f.s.SetIngress(ctx, op.ID, state.IngressState{AccountID: "acct", APITokenSecret: "CF_TOKEN", TunnelID: fake.AddTunnel("demo-lab", true), TunnelName: "demo-lab", DNS: true}); err != nil {
+					t.Fatal(err)
+				}
+				if err = f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded"}); err != nil {
+					t.Fatal(err)
+				}
+				recordAppRelease(t, f.s, "seed", manifest.ConnectorAppName, `{"project":"demo","network":"overlay","apps":{"ingress":{"kind":"image","image":"cloudflare/cloudflared","roles":{"connector":{}}}}}`)
+			}
+			body := `{"app":"db","request_id":"deploy-db","compose_file":"services:\n  web:\n    image: alpine:3.20\n","manifest":` + manifestJSON + `}`
+			dry := f.call(http.MethodPost, "/deploys", apAdminToken, strings.Replace(body, `{"app"`, `{"dry_run":true,"app"`, 1))
+			h := f.hold(http.MethodPost, "/deploys", apAgentDeploy, body)
+			if dry.Code != http.StatusOK || !sameJSON(t, h.Plan, dry.Body.Bytes()) {
+				t.Fatalf("held plan differs from the dry run: %d\n%s\n%s", dry.Code, h.Plan, dry.Body.String())
+			}
+			var plan api.DeployPlan
+			if err := json.Unmarshal(h.Plan, &plan); err != nil {
+				t.Fatal(err)
+			}
+			if tc.applied && (plan.Ingress == nil || len(plan.Ingress.Changes) != 2 || plan.Ingress.Changes[1].Target != "http://demo-lab-db-web-2:80") {
+				t.Fatalf("held plan has no Compose ingress decision: %s", h.Plan)
+			}
+			if !tc.applied && (plan.Ingress != nil || !slices.Contains(plan.Notes, "hostname web.example.com: service web, target http://demo-lab-db-web-2:80")) {
+				t.Fatalf("held plan does not name the held hostnames: %s", h.Plan)
+			}
+			// Docker lists the same containers in another order: the decision cannot depend on it.
+			compose.reverse()
+			again := f.call(http.MethodPost, "/deploys", apAdminToken, strings.Replace(body, `{"app"`, `{"dry_run":true,"app"`, 1))
+			if !bytes.Equal(again.Body.Bytes(), dry.Body.Bytes()) {
+				t.Fatalf("reversed inventory changed the plan:\n%s\n%s", dry.Body.String(), again.Body.String())
+			}
+			tc.change(compose, fake, zone)
+			w := f.call(http.MethodPost, "/approvals/"+h.ID+"/approve", apAdminToken, "")
+			if w.Code != tc.want {
+				t.Fatalf("approval %d %s, want %d", w.Code, w.Body.String(), tc.want)
+			}
+			if tc.want == http.StatusConflict && f.status(h.ID) != "failed" {
+				t.Fatalf("approval status %s, want failed", f.status(h.ID))
 			}
 		})
 	}
