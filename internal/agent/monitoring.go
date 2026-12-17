@@ -43,8 +43,8 @@ type Monitoring struct {
 	mon    *monitor.Monitor
 	// helper runs the service probes from the overlay network. It is never nil.
 	helper *helperManager
-	// composeServices lists the services of a Compose project that have containers.
-	composeServices func(ctx context.Context, project string) ([]string, error)
+	// composeContainers lists every container of a Compose app's project on the app's server, stopped ones included.
+	composeContainers func(ctx context.Context, m manifest.Manifest, app string) ([]engine.ComposeContainer, error)
 	// lastApp holds the restart and down checks of the last successful inventory, kept while Docker cannot be asked.
 	lastApp []monitor.Check
 	// read is the last inventory read, which the restart and down watches are shown again at each rebuild until the next read
@@ -70,7 +70,7 @@ func NewMonitoring(c Config, e *engine.Engine, d *deploy.Controller, log func(st
 		return nil
 	}
 	w := &Monitoring{cfg: c, store: d.Store, engine: e, deploy: d, watch: monitor.NewRestartWatch(nil), down: monitor.NewDownWatch(nil), helper: newHelperManager(c.ID(), e, log)}
-	w.composeServices = w.projectServices
+	w.composeContainers = d.AppComposeContainers
 	w.beat = &monitor.Heartbeat{Alive: w.dockerAnswers, Client: c.outboundHTTP()}
 	w.mon = &monitor.Monitor{Project: c.Project, Env: c.Environment, Store: d.Store, Checks: w.checks, Notifier: w.notifier, Log: log}
 	return w
@@ -350,8 +350,9 @@ func (w *Monitoring) serviceCheck(ctx context.Context, name string, m manifest.M
 	return monitor.ServiceProbe(name, interval, failures, w.helper, req)
 }
 
-// serviceTarget returns the name a service probe reaches on the overlay network: the Swarm service of an image app's role,
-// or the Compose service of a Compose app. The error is the check's detail when no name is known.
+// serviceTarget returns the Swarm service of an image app's role, or a running Compose service container on the app's server,
+// by its container name (<project>-<environment>-<app>-<service>-<n> by default, or container_name).
+// An unreadable Compose container list makes the probe unknown.
 func (w *Monitoring) serviceTarget(ctx context.Context, m manifest.Manifest, s manifest.ServiceProbe) (string, error) {
 	app, ok := m.Apps[s.App]
 	if !ok {
@@ -383,43 +384,69 @@ func (w *Monitoring) serviceTarget(ctx context.Context, m manifest.Manifest, s m
 		// Not deployed yet (or unit 1 unbound): the name the deploy gives unit 1's Swarm service.
 		return m.ServiceName(w.cfg.Environment, s.App, role), nil
 	case "compose":
-		if s.Role != "" {
-			return s.Role, nil
-		}
-		services, err := w.composeServices(ctx, m.ComposeProject(w.cfg.Environment, s.App))
+		project := m.ComposeProject(w.cfg.Environment, s.App)
+		containers, err := w.composeContainers(ctx, m, s.App)
 		if err != nil {
 			return "", errors.New("probe target unknown: Compose services unavailable")
 		}
-		if len(services) != 1 {
-			return "", errors.New("probe target unknown: name the Compose service as role")
+		service := s.Role
+		if service == "" {
+			services := composeServiceNames(containers)
+			if len(services) != 1 {
+				return "", errors.New("probe target unknown: name the Compose service as role")
+			}
+			service = services[0]
 		}
-		return services[0], nil
+		if name, ok := composeTarget(containers, service); ok {
+			return name, nil
+		}
+		// Not deployed yet: the name Compose gives replica 1 by default.
+		return project + "-" + service + "-1", nil
 	}
 	return "", errors.New("probe target unknown")
 }
 
-// projectServices returns the sorted names of the services of a Compose project that have containers, one-off runs
-// excepted.
-func (w *Monitoring) projectServices(ctx context.Context, project string) ([]string, error) {
-	h, err := agentHost(w.engine)
-	if err != nil {
-		return nil, err
-	}
-	containers, err := h.InventoryContainers(ctx)
-	if err != nil {
-		return nil, err
-	}
+// composeServiceNames returns the sorted, distinct services that have a container in containers, one-off runs excepted.
+func composeServiceNames(containers []engine.ComposeContainer) []string {
 	names := map[string]bool{}
 	for _, c := range containers {
-		oneOff := c.Labels["com.docker.compose.oneoff"]
-		if c.Labels["com.docker.compose.project"] != project || oneOff == "True" || oneOff == "true" {
-			continue
-		}
-		if svc := c.Labels["com.docker.compose.service"]; svc != "" {
-			names[svc] = true
+		if !c.OneOff && c.Service != "" {
+			names[c.Service] = true
 		}
 	}
-	return slices.Sorted(maps.Keys(names)), nil
+	return slices.Sorted(maps.Keys(names))
+}
+
+// composeTarget returns the canonical name of a non-one-off container of service, preferring running containers.
+// Within that group the lowest replica number wins, then the first name. With all replicas stopped, a stopped one is
+// returned so its probe fails. ok is false when service has no such container.
+func composeTarget(containers []engine.ComposeContainer, service string) (name string, ok bool) {
+	var best *engine.ComposeContainer
+	for i := range containers {
+		c := &containers[i]
+		if c.Service != service || c.OneOff {
+			continue
+		}
+		if best != nil {
+			switch {
+			case (c.State == "running") != (best.State == "running"):
+				if c.State != "running" {
+					continue
+				}
+			case c.Number != best.Number:
+				if c.Number > best.Number {
+					continue
+				}
+			case c.Name >= best.Name:
+				continue
+			}
+		}
+		best = c
+	}
+	if best == nil {
+		return "", false
+	}
+	return best.Name, true
 }
 
 // appChecks returns the restart check of every role of the apps Kedgr manages, and their down checks. Both are fed by the

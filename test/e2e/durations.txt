@@ -107,3 +107,4 @@
 117-trivy-cluster 167
 119-public-port-findings 60
 118-public-ports-accept 8
+120-compose-service-probe-target 480

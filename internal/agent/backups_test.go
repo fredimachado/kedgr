@@ -102,6 +102,8 @@ type fakeArchiveEngine struct {
 	archSeq     []string // the architectures successive /version reads report, each then kept as arch
 	// createdVolumes counts CreateVolume calls, which a removal afterwards does not undo.
 	createdVolumes int
+
+	composeContainers map[string][]engine.ComposeContainer
 }
 
 func (f *fakeArchiveEngine) unblock() {

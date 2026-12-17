@@ -72,6 +72,32 @@ func doctorDockerWithNodes(t *testing.T, networks map[string]string, containers,
 		case r.URL.Path == "/v1.44/info":
 			w.Write([]byte(info))
 		case r.URL.Path == "/v1.44/containers/json":
+			var filters struct{ Label []string }
+			var listed []json.RawMessage
+			if json.Unmarshal([]byte(r.URL.Query().Get("filters")), &filters) == nil && len(filters.Label) > 0 && json.Unmarshal([]byte(containers), &listed) == nil {
+				filtered := []json.RawMessage{}
+				for _, raw := range listed {
+					var c struct{ Labels map[string]string }
+					if err := json.Unmarshal(raw, &c); err != nil {
+						t.Error(err)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					matches := true
+					for _, label := range filters.Label {
+						key, value, hasValue := strings.Cut(label, "=")
+						got, exists := c.Labels[key]
+						matches = matches && exists && (!hasValue || got == value)
+					}
+					if matches {
+						filtered = append(filtered, raw)
+					}
+				}
+				if err := json.NewEncoder(w).Encode(filtered); err != nil {
+					t.Error(err)
+				}
+				return
+			}
 			w.Write([]byte(containers))
 		case r.URL.Path == "/v1.44/nodes":
 			if nodes == "" {

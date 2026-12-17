@@ -178,6 +178,22 @@ func (c *Controller) appHost(ctx context.Context, m manifest.Manifest, app strin
 	}, where)
 }
 
+// AppComposeContainers lists every container of app's Compose project, stopped ones included, on the server its
+// placement names (appHost's), so the agent reads a Compose app placed on another server there.
+func (c *Controller) AppComposeContainers(ctx context.Context, m manifest.Manifest, app string) ([]engine.ComposeContainer, error) {
+	h, _, err := c.appHost(ctx, m, app)
+	if err != nil {
+		return nil, err
+	}
+	ce, ok := h.(interface {
+		ComposeContainers(context.Context, string) ([]engine.ComposeContainer, error)
+	})
+	if !ok {
+		return nil, errComposeUnavailable
+	}
+	return ce.ComposeContainers(ctx, m.ComposeProject(c.Environment, app))
+}
+
 // localNetworker is a Host that inspects a network as its own daemon knows it.
 type localNetworker interface {
 	LocalNetwork(context.Context, string) (engine.Network, error)

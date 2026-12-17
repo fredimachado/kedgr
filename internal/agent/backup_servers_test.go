@@ -43,6 +43,12 @@ type archiveServer struct {
 	mu       *sync.Mutex
 }
 
+func (h archiveServer) ComposeContainers(_ context.Context, project string) ([]engine.ComposeContainer, error) {
+	h.fakeArchiveEngine.mu.Lock()
+	defer h.fakeArchiveEngine.mu.Unlock()
+	return slices.Clone(h.composeContainers[project]), nil
+}
+
 func (h archiveServer) RunCompose(ctx context.Context, r engine.ComposeRun) ([]byte, []byte, error) {
 	h.mu.Lock()
 	*h.composed = append(*h.composed, h.server+" "+r.Args()[0])

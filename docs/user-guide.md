@@ -2717,7 +2717,7 @@ Exactly one of `http`, `tcp` and `service` per probe:
 | `timeout` | Longest one run may take. Shorter than `interval`. A `service` probe: 1s to 25s. | `5s` |
 | `failures` | Failed runs in a row before the state changes. At least 1. | `3` |
 
-The agent runs on the host, where Docker service names do not resolve. It runs `http` and `tcp` probes itself. A `service` probe runs in the **overlay helper**: one small container per environment, built by the agent from its own binary (no registry, no internet), attached to the shared network and published on `127.0.0.1` only. A Compose service must join the shared network to be probed. If the helper is not running, the probe's state is `unknown` with the reason, and `doctor` shows a `probe_helper` check.
+The agent runs on the host, where Docker service names do not resolve. It runs `http` and `tcp` probes itself. A `service` probe runs in the **overlay helper**: one small container per environment, built by the agent from its own binary (no registry, no internet), attached to the shared network and published on `127.0.0.1` only. For an `image` app, the probe reaches the role's Swarm service name; for a `compose` app, it reaches a running container of the service on the app's server by its container name (`<project>-<environment>-<app>-<service>-<n>` by default, or its `container_name`). If the agent cannot list the app's containers, the probe is `unknown`. A Compose service must join the shared network to be probed. If the helper is not running, the probe's state is `unknown` with the reason, and `doctor` shows a `probe_helper` check.
 
 #### Alerts
 

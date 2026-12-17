@@ -11,9 +11,18 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/manifest"
 	"kedgr/internal/session"
 	"kedgr/internal/state"
 )
+
+func TestAppComposeContainersRequiresTheHostCapability(t *testing.T) {
+	c := &Controller{Engine: &runtimeEngine{}, Hosts: OneServer("a", &serverHost{}), Environment: "lab"}
+	m := manifest.Manifest{Project: "demo", Apps: map[string]manifest.App{"alpha": {Kind: "compose", File: "compose.yml"}}}
+	if _, err := c.AppComposeContainers(context.Background(), m, "alpha"); !errors.Is(err, errComposeUnavailable) {
+		t.Fatalf("containers: %v, want %v", err, errComposeUnavailable)
+	}
+}
 
 // serverHost is one server's Docker host. It runs every container it is asked about, of generation gen, with the health it
 // is set to; with no health it does not have the container and answers 404. It records the calls it gets.
