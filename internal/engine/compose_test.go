@@ -11,10 +11,19 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
 const composeStderrEnd = "final stderr error\xff\n"
+
+// exitHelper ends the fake Compose process without Go's exit hooks. Under
+// go test -cover, os.Exit would print a GOCOVERDIR warning on stderr after
+// the output these tests compare byte for byte; Compose strips GOCOVERDIR
+// from the child's environment on purpose.
+func exitHelper(code int) {
+	syscall.Exit(code)
+}
 
 // TestComposeHelperProcess is the fake Compose CLI the runner tests execute. It runs only when the sentinel argument is
 // present, and reports the arguments and environment it received as JSON.
@@ -35,16 +44,16 @@ func TestComposeHelperProcess(t *testing.T) {
 		os.Stdout.WriteString("Docker Compose version v9.9.9\nsecond line\n")
 	case contains(rest, "fail"):
 		os.Stderr.WriteString("password=SECRET-VALUE")
-		os.Exit(3)
+		exitHelper(3)
 	case contains(rest, "fail-with-stderr"):
 		size, err := strconv.Atoi(rest[len(rest)-1])
 		if err != nil || size < len(composeStderrEnd) {
-			os.Exit(2)
+			exitHelper(2)
 		}
 		os.Stdout.WriteString("stdout marker\n")
 		os.Stderr.WriteString(strings.Repeat("ab", size/2)[:size-len(composeStderrEnd)])
 		os.Stderr.WriteString(composeStderrEnd)
-		os.Exit(3)
+		exitHelper(3)
 	case contains(rest, "flood"):
 		os.Stdout.Write([]byte(strings.Repeat("a", 2<<20)))
 	default:
@@ -53,7 +62,7 @@ func TestComposeHelperProcess(t *testing.T) {
 			Env  []string `json:"env"`
 		}{rest, os.Environ()})
 	}
-	os.Exit(0)
+	exitHelper(0)
 }
 
 func contains(values []string, want string) bool {
