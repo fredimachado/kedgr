@@ -575,6 +575,8 @@ func TestComposePublishFailureKeepsRelease(t *testing.T) {
 			a := p.m.Apps["db"]
 			a.Deploy.Verify = nil
 			p.m.Apps["db"] = a
+			// The sticky protection flag is stored apart from the release, so it is checked on its own.
+			p.m.Protected = true
 			p.seedIngress(true)
 			tc.fail(p)
 			ctx := context.Background()
@@ -588,6 +590,9 @@ func TestComposePublishFailureKeepsRelease(t *testing.T) {
 			}
 			if _, stored, err := p.store.Settings(ctx); err != nil || !stored {
 				t.Fatalf("settings stored %v %v", stored, err)
+			}
+			if protected, err := p.store.Protected(ctx); err != nil || !protected {
+				t.Fatalf("protected %v %v, want the failed operation's protection kept", protected, err)
 			}
 			if _, err := p.store.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {
 				t.Fatalf("environment still locked: %v", err)
