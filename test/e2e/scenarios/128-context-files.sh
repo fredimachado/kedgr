@@ -114,8 +114,19 @@ history_json() {
   out=$("$BIN" history "$1" --project "$PROJECT" -e "$ENVN" --config "$cfg" --json </dev/null) || return 1
   jq -cS . <<< "$out"
 }
-# location prints the running app's LOCATION; exec reports its progress on stderr, which goes to a file.
-location() { "$BIN" exec sample --service sample --project "$PROJECT" -e "$ENVN" --config "$cfg" -- printenv LOCATION </dev/null 2>"$files/exec.err"; }
+# expect_location NAME WANT OTHER: the running app's LOCATION, read with ordinary selectors, is WANT and not OTHER. exec
+# prints the operation's summary after the command's own output, so the value is matched as a whole line.
+expect_location() {
+  local out code
+  out=$("$BIN" exec sample --service sample --project "$PROJECT" -e "$ENVN" --config "$cfg" -- printenv LOCATION </dev/null 2>&1); code=$?
+  expect_code "$1: exec succeeds" 0 "$code" "$out"
+  if printf '%s\n' "$out" | grep -Fxq -- "$2" && ! printf '%s\n' "$out" | grep -Fxq -- "$3"; then
+    pass "$1"
+  else
+    fail "$1" "LOCATION is not exactly $2"
+    detail_block "$out"
+  fi
+}
 cd "$outside" || exit 1
 before=$(history_json sample) || die "read sample history before the dry run"
 out=$("$BIN" deploy sample --context "$PROJECT/$ENVN" --config "$cfg" --dry-run --request-id "ctx-$ENVN-$(openssl rand -hex 6)" 2>&1); code=$?
@@ -127,9 +138,7 @@ record_deploy "$PROJECT" "$ENVN" sample --manifest-dir "$linked" || die "journal
 # deploy follows the operation to its terminal outcome and exits 0 only when it succeeded.
 out=$("$BIN" deploy sample --context "$PROJECT/$ENVN" --config "$cfg" 2>&1); code=$?
 expect_code "linked Compose deploy from an empty directory" 0 "$code" "$out"
-out=$(location); code=$?
-expect_code "read the deployed LOCATION" 0 "$code" "$out"
-expect_eq "the linked overlay reached the container" "hidden" "$out"
+expect_location "the linked overlay reached the container" hidden second
 out=$("$BIN" ps --context "$PROJECT/$ENVN" --config "$cfg" --json 2>&1); code=$?
 expect_code "ps through the link" 0 "$code" "$out"
 jq -e 'type == "array" and length == 1 and .[0].app_key == "sample"' <<< "$out" >/dev/null || die "ps does not show exactly the sample app: $out"
@@ -190,13 +199,11 @@ expect_eq "the dry runs left the sample history alone" "$sample_before" "$sample
 record_deploy "$PROJECT" "$ENVN" sample --manifest-dir "$second/.kedgr" || die "journal the override deploy's names"
 out=$("$BIN" deploy sample --context "$PROJECT/$ENVN" --config "$cfg" --manifest-dir "$second/.kedgr" 2>&1); code=$?
 expect_code "deploy from the matching override" 0 "$code" "$out"
-out=$(location)
-expect_eq "the override's overlay reached the container" "second" "$out"
+expect_location "the override's overlay reached the container" second hidden
 record_deploy "$PROJECT" "$ENVN" sample --manifest-dir "$linked" || die "journal the linked deploy's names again"
 out=$("$BIN" deploy sample --context "$PROJECT/$ENVN" --config "$cfg" 2>&1); code=$?
 expect_code "linked deploy from inside the second checkout" 0 "$code" "$out"
-out=$(location)
-expect_eq "the linked overlay wins over the working directory" "hidden" "$out"
+expect_location "the linked overlay wins over the working directory" hidden second
 cmp "$files/links.original" "$files/config.links.json" || die "a deploy changed the link"
 cd "$outside" || exit 1
 
@@ -341,7 +348,6 @@ expect_code "ordinary ps" 0 "$code" "$out"
 jq -e 'type == "array" and length == 1 and .[0].app_key == "sample"' <<< "$out" >/dev/null || die "ordinary ps differs: $out"
 out=$("$BIN" config validate -e "$ENVN" --manifest-dir "$linked" 2>&1); code=$?
 expect_code "ordinary validation of the checkout" 0 "$code" "$out"
-out=$(location)
-expect_eq "ordinary exec reads the app" "hidden" "$out"
+expect_location "ordinary exec reads the app" hidden second
 echo "context files duration: $((SECONDS - started))s"
 finish
