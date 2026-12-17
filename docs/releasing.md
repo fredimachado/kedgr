@@ -17,9 +17,9 @@ starting the next. Run commands from the repository root.
 3. Prepare one PR titled `Prepare Kedgr vX.Y.Z` on `chore/prepare-vX.Y.Z`
    with release note `NONE`.
    - [Stamp manifest keys and regenerate the reference](AGENTS.md#manifest-keys).
-   - Update the release link, `VERSION=` and `gh release download` in `README.md`.
-     Rewrite the first `## Status` paragraph to cover the latest release,
-     additions and required upgrade steps. Keep versions on dated records.
+   - Update the release link, `VERSION=` and `gh release download` in
+     [the installation guide](installation.md). Check that the release
+     notes cover upgrade steps. Keep versions on dated records.
    - Run `KEDGR_RELEASE_VERSION=vX.Y.Z go test ./internal/manifest -run '^TestReleaseKeyVersions$'`.
 
 ## Verify and tag
@@ -46,8 +46,9 @@ starting the next. Run commands from the repository root.
    `gh api -X POST repos/fredimachado/kedgr/actions/runs/RUN/pending_deployments -F 'environment_ids[]=ID' -f state=approved -f comment=TEXT`.
 2. Check the release status (Latest for stable releases) and all five
    binaries, `checksums.txt` and `checksums.txt.sig`.
-3. In a temporary folder in WSL, run the README install commands, skipping
-   the move to `/usr/local/bin`. Check the checksum and confirm that
+3. In a temporary folder in WSL, run the [manual installation
+   commands](installation.md#manual-installation). Skip the move to
+   `/usr/local/bin`. Check the checksum and confirm that
    `./kedgr-linux-amd64 version --json` shows the version and `release: true`.
 4. Verify a downloaded binary with
    `gh attestation verify FILE -R fredimachado/kedgr --signer-workflow fredimachado/kedgr/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z`.
