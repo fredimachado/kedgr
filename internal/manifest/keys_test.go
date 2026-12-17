@@ -251,6 +251,10 @@ apps:
     file: deploy/db.yml
     project_name: demo-db
     stateful: true
+    hostnames:
+      - hostname: db.example.com
+        service: postgres
+        port: 5432
 secrets:
   API_KEY:
     generate:
@@ -527,7 +531,7 @@ var exclusive = map[string]string{
 // companions are keys that must go with another to leave a valid manifest: what refers to the key being removed.
 var companions = map[string][]string{
 	"jobs":                          {"backups.<name>.before"},
-	"ingress":                       {"apps.<name>.roles.<role>.hostnames"},
+	"ingress":                       {"apps.<name>.roles.<role>.hostnames", "apps.<name>.hostnames"},
 	"apps.<name>.roles.<role>.port": {"apps.<name>.roles.<role>.hostnames", "apps.<name>.roles.<role>.readiness"},
 	"apps.<name>.env":               {"secrets"},
 	"apps.<name>.env.secret":        {"secrets"},

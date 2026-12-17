@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -922,5 +925,80 @@ func TestKeptPeerTunnelDoesNotDiscloseHostnames(t *testing.T) {
 	}
 	if f.tunnel() == nil {
 		t.Fatal("peer tunnel deleted")
+	}
+}
+
+func TestDestroyIncludesComposeIngressOnce(t *testing.T) {
+	f := newDestroyFixture(t, false)
+	ctx := context.Background()
+	const host = "compose.example.com"
+	target := "http://demo-test-db-database-1:80"
+	cfg := f.tunnelConfig(f.tunnelID)
+	cfg.Ingress = append(cfg.Ingress[:len(cfg.Ingress)-1], cloudflare.Rule{Hostname: host, Service: target}, cloudflare.Rule{Hostname: "unrelated.example.com", Service: "http://unrelated:80"}, cloudflare.Rule{Service: "http_status:404"})
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cf.SetConfig(f.tunnelID, raw)
+	record := f.cf.AddRecord(f.zone, cloudflare.DNSRecord{Type: "CNAME", Name: host, Content: cloudflare.TunnelTarget(f.tunnelID), Proxied: true, Comment: cloudflare.RecordComment(f.ctrl.id())})
+	seedOwnedRoute(t, f.ingressFixture, state.IngressRoute{Hostname: host, App: "db", Role: "database", Service: target, RouteCreated: true, DNSCreated: true, ZoneID: f.zone, DNSRecordID: record})
+	unrelated := cloudflare.DNSRecord{Type: "CNAME", Name: "unrelated.example.com", Content: cloudflare.TunnelTarget(f.tunnelID), Proxied: true, TTL: 1, Comment: teamComment}
+	unrelated.ID = f.cf.AddRecord(f.zone, unrelated)
+	var reads atomic.Int32
+	// The app plan and final environment reconciliation each read this DNS record once.
+	server := httptest.NewServer(logRequests(f.calls, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Query().Get("name") == host {
+			reads.Add(1)
+		}
+		f.cf.Handler().ServeHTTP(w, r)
+	})))
+	t.Cleanup(server.Close)
+	f.ctrl.CloudflareURL = server.URL + "/client/v4"
+	before := f.cf.Snapshot()
+	p := f.plan(func(r *Request) { r.Tunnel = true })
+	counts := map[string]int{}
+	for _, app := range p.Apps {
+		for _, ch := range app.Ingress {
+			counts[ch.Hostname]++
+			if app.App == "db" && (ch.Route != "remove" || ch.DNS != "remove") {
+				t.Errorf("Compose destroy actions %+v", ch)
+			}
+		}
+	}
+	for _, ch := range p.Ingress {
+		counts[ch.Hostname]++
+	}
+	for _, hostname := range []string{"api.example.com", "b.example.com", host} {
+		if counts[hostname] != 1 {
+			t.Errorf("destroy plans hostname %s %d times, want once", hostname, counts[hostname])
+		}
+	}
+	if counts["unrelated.example.com"] != 0 {
+		t.Errorf("destroy plans unrelated hostname: %v", counts)
+	}
+	if reads.Load() != 2 {
+		t.Errorf("Compose route planning read its DNS record %d times, want 2", reads.Load())
+	}
+	if p.Tunnel == nil || p.Tunnel.Delete || !slices.Equal(p.Tunnel.Reasons, []string{"a rule for unrelated.example.com remains", "a DNS record for unrelated.example.com points at the tunnel"}) {
+		t.Errorf("tunnel plan did not account for both app kinds: %+v", p.Tunnel)
+	}
+	if !reflect.DeepEqual(before, f.cf.Snapshot()) || len(downRuns(f.runner)) != 0 {
+		t.Error("destroy preview changed resources")
+	}
+	op := f.destroy("destroy-compose-ingress", func(r *Request) { r.Tunnel = true })
+	if op.State != "succeeded" {
+		t.Fatalf("destroy %s: %s", op.State, op.Err)
+	}
+	if got := describeRules(f.tunnelConfig(f.tunnelID)); !slices.Equal(got, []string{"unrelated.example.com||http://unrelated:80", "||http_status:404"}) {
+		t.Errorf("destroy changed unrelated rules or retained managed rules: %v", got)
+	}
+	if got := f.cf.Records(f.zone); !reflect.DeepEqual(got, []cloudflare.DNSRecord{unrelated}) {
+		t.Errorf("destroy DNS records %+v, want only unrelated record", got)
+	}
+	if rows, err := f.store.IngressRoutes(ctx, ""); err != nil || len(rows) != 0 {
+		t.Errorf("destroy retained route rows: %+v %v", rows, err)
+	}
+	if len(downRuns(f.runner)) != 1 {
+		t.Errorf("ComposeDown count %d, want 1", len(downRuns(f.runner)))
 	}
 }

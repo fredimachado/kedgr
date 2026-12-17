@@ -276,7 +276,7 @@ func batchPlan(data []byte, m *manifest.Manifest, env string, req api.DeployRequ
 	if m.Apps[req.App].Kind != "compose" {
 		return imagePlan(data, m, req, image, tag)
 	}
-	fields, err := exactFields(data, api.JSONField[api.DeployPlan]("App"), api.JSONField[api.DeployPlan]("Image"), api.JSONField[api.DeployPlan]("Tag"), api.JSONField[api.DeployPlan]("Roles"), api.JSONField[api.DeployPlan]("Blockers"), api.JSONField[api.DeployPlan]("Compose"), api.JSONField[api.DeployPlan]("Diff"), api.JSONField[api.DeployPlan]("Remove"), api.JSONField[api.DeployPlan]("Destroy"), api.JSONField[api.DeployPlan]("Restore"), api.JSONField[api.DeployPlan]("Exec"), api.JSONField[api.DeployPlan]("Command"))
+	fields, err := exactFields(data, api.JSONField[api.DeployPlan]("App"), api.JSONField[api.DeployPlan]("Image"), api.JSONField[api.DeployPlan]("Tag"), api.JSONField[api.DeployPlan]("Roles"), api.JSONField[api.DeployPlan]("Blockers"), api.JSONField[api.DeployPlan]("Compose"), api.JSONField[api.DeployPlan]("Diff"), api.JSONField[api.DeployPlan]("Ingress"), api.JSONField[api.DeployPlan]("Remove"), api.JSONField[api.DeployPlan]("Destroy"), api.JSONField[api.DeployPlan]("Restore"), api.JSONField[api.DeployPlan]("Exec"), api.JSONField[api.DeployPlan]("Command"))
 	if err != nil {
 		return invalid
 	}
@@ -338,6 +338,9 @@ func batchPlan(data []byte, m *manifest.Manifest, env string, req api.DeployRequ
 
 	top, err := readDeployBlockers(fields[api.JSONField[api.DeployPlan]("Blockers")])
 	if err != nil {
+		return invalid
+	}
+	if raw := fields[api.JSONField[api.DeployPlan]("Ingress")]; raw != nil && !validDeployIngress(raw, top) {
 		return invalid
 	}
 	compose, err := readDeployBlockers(cf[api.JSONField[api.ComposePlan]("Blockers")])

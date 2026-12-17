@@ -428,8 +428,10 @@ func (s *ingressSync) record(hostname, target string) cloudflare.DNSRecord {
 	return cloudflare.DNSRecord{Type: "CNAME", Name: hostname, Content: target, Proxied: true, TTL: 1, Comment: cloudflare.RecordComment(s.c.id())}
 }
 
-// routeWants lists the routes of the given image apps from their current bindings. An app that was never deployed has
-// none, so its first deploy can ask for its routes before its release is recorded.
+// routeWants lists the routes of the given apps. An image app's follow its current bindings; one that was never deployed
+// has none, so its first deploy can ask for its routes before its release is recorded. A Compose app's hostnames come from
+// m, and their targets from the project its applied release runs, on that release's server: a change to the file or the
+// placement that was never rolled out must not move a hostname. A failed lookup is an error, never an empty set.
 func (c *Controller) routeWants(ctx context.Context, m manifest.Manifest, apps []string) ([]RouteWant, error) {
 	if c.Store == nil {
 		return nil, errors.New("state unavailable")
@@ -437,14 +439,28 @@ func (c *Controller) routeWants(ctx context.Context, m manifest.Manifest, apps [
 	var out []RouteWant
 	for _, name := range apps {
 		app, ok := m.Apps[name]
-		if !ok || app.Kind != "image" {
-			continue
+		switch {
+		case !ok:
+		case app.Kind == "image":
+			bindings, err := c.Store.Bindings(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, appRouteWants(m, c.Environment, name, bindings)...)
+		case app.Kind == "compose" && len(app.Hostnames) > 0:
+			applied, compose, err := c.appliedCompose(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			if !compose || applied.NetworkName(c.Environment) != m.NetworkName(c.Environment) {
+				return nil, errComposeHostnameTarget
+			}
+			wants, err := c.liveComposeWants(ctx, applied, name, app.Hostnames)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, wants...)
 		}
-		bindings, err := c.Store.Bindings(ctx, name)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, appRouteWants(m, c.Environment, name, bindings)...)
 	}
 	return sortedWants(out), nil
 }
@@ -474,12 +490,12 @@ func appRouteWants(m manifest.Manifest, environment, name string, bindings []sta
 	return out
 }
 
-// deployedApps lists the image apps that have an applied release, in name order. An app that was never deployed is
-// published by its first deploy, not by an ingress apply.
+// deployedApps lists the image and Compose apps that have an applied release, in name order. An app that was never
+// deployed is published by its first deploy, not by an ingress apply.
 func (c *Controller) deployedApps(ctx context.Context, m manifest.Manifest) ([]string, error) {
 	var out []string
 	for _, name := range sortedKeys(m.Apps) {
-		if m.Apps[name].Kind != "image" {
+		if kind := m.Apps[name].Kind; kind != "image" && kind != "compose" {
 			continue
 		}
 		if _, err := c.Store.Applied(ctx, name); err != nil {
@@ -493,7 +509,7 @@ func (c *Controller) deployedApps(ctx context.Context, m manifest.Manifest) ([]s
 	return out, nil
 }
 
-// wantsFor lists the routes a manifest asks for: the hostnames of the deployed image apps.
+// wantsFor lists the routes a manifest asks for: the hostnames of the deployed image and Compose apps.
 func (c *Controller) wantsFor(ctx context.Context, m manifest.Manifest) ([]RouteWant, error) {
 	apps, err := c.deployedApps(ctx, m)
 	if err != nil {

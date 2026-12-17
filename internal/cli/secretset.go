@@ -119,10 +119,13 @@ func registryCheck(m *manifest.Manifest, registry string) func(context.Context, 
 	}
 }
 
-// roleHostnames returns the sorted, distinct hostnames that the manifest's roles publish.
-func roleHostnames(m *manifest.Manifest) []string {
+// publishedHostnames returns the sorted, distinct hostnames that the manifest's apps publish.
+func publishedHostnames(m *manifest.Manifest) []string {
 	var hosts []string
 	for _, app := range m.Apps {
+		for _, h := range app.Hostnames {
+			hosts = append(hosts, h.Hostname)
+		}
 		for _, role := range app.Roles {
 			hosts = append(hosts, role.Hostnames...)
 		}
@@ -138,7 +141,7 @@ func cloudflareCheck(m *manifest.Manifest, env string) func(context.Context, str
 	account := c.AccountID
 	tunnel := m.TunnelName(env)
 	dns := c.DNS == nil || *c.DNS
-	hosts := roleHostnames(m)
+	hosts := publishedHostnames(m)
 	return func(ctx context.Context, value string) checkResult {
 		base := os.Getenv(cloudflareURLEnv)
 		if base != "" {

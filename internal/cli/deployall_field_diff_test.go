@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"kedgr/internal/api"
+	"kedgr/internal/manifest"
 )
 
 const fieldProjectManifest = `project: demo
@@ -258,6 +262,48 @@ func TestProjectDeployDiffKeepsJSONContract(t *testing.T) {
 					t.Errorf("--diff changed JSON: %s\ncontrol: %s", raw, control)
 				}
 				control = raw
+			}
+		})
+	}
+}
+
+// A Compose plan's ingress decision is validated as an image plan's is: its members, its changes, and conflicts that the
+// top-level blockers also carry.
+func TestComposeBatchPlanValidatesIngress(t *testing.T) {
+	m := &manifest.Manifest{Project: "demo", Network: "demo", Apps: map[string]manifest.App{"zstack": {Kind: "compose", File: "compose.yml", Hostnames: []manifest.ComposeHostname{{Hostname: "web.example.com", Service: "web", Port: 80}}}}}
+	req := api.DeployRequest{App: "zstack", DryRun: true}
+	const change = `{"hostname":"web.example.com","app":"zstack","role":"web","route":"add","dns":"add","target":"http://demo-dev-zstack-web-1:80"}`
+	const conflict = "route web.example.com is used by another rule"
+	plan := func(blockers, ingress string) []byte {
+		return []byte(`{"app":"zstack","image":"","roles":[],"blockers":` + blockers + `,"compose":{"project":"demo-dev-zstack","services":[{"name":"web","action":"create"}],"volumes":[]},"ingress":` + ingress + `,"notes":["hostname web.example.com: service web, target http://demo-dev-zstack-web-1:80"]}`)
+	}
+	for _, tc := range []struct {
+		name, blockers, ingress string
+		valid                   bool
+		blocked                 []string
+	}{
+		{"valid", `[]`, `{"tunnel":"demo-dev","tunnel_id":"t1","dns":true,"changes":[` + change + `]}`, true, nil},
+		{"conflict among the blockers", `["` + conflict + `"]`, `{"tunnel":"demo-dev","dns":true,"changes":[],"conflicts":["` + conflict + `"]}`, true, []string{conflict}},
+		{"conflict missing from the blockers", `[]`, `{"tunnel":"demo-dev","dns":true,"changes":[],"conflicts":["` + conflict + `"]}`, false, nil},
+		{"unknown change member", `[]`, `{"tunnel":"demo-dev","dns":true,"changes":[` + strings.Replace(change, `"route"`, `"bogus":"x","route"`, 1) + `]}`, false, nil},
+		{"unknown route action", `[]`, `{"tunnel":"demo-dev","dns":true,"changes":[` + strings.Replace(change, `"route":"add"`, `"route":"publish"`, 1) + `]}`, false, nil},
+		{"missing tunnel", `[]`, `{"dns":true,"changes":[` + change + `]}`, false, nil},
+		{"connector decision", `[]`, `{"tunnel":"demo-dev","dns":true,"create_tunnel":true,"changes":[]}`, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := batchPlan(plan(tc.blockers, tc.ingress), m, "dev", req, "", "", "", false)
+			var blockers deployPlanBlockers
+			switch {
+			case !tc.valid:
+				if err == nil || err.Error() != "invalid agent deploy plan" {
+					t.Fatalf("batchPlan accepted a malformed ingress decision: %v", err)
+				}
+			case tc.blocked != nil:
+				if !errors.As(err, &blockers) || !slices.Equal([]string(blockers), tc.blocked) {
+					t.Fatalf("batchPlan %v, want blockers %q", err, tc.blocked)
+				}
+			case err != nil:
+				t.Fatalf("batchPlan refused a valid plan: %v", err)
 			}
 		})
 	}

@@ -1177,7 +1177,7 @@ services:
 | `drain_timeout` | Swarm's stop grace period for requests in flight. After Kedgr confirms candidate health, it allows this duration plus 15 seconds for Swarm to complete the update and the old tasks to drain. | `30s` |
 | `start_attempts` | How many failed task starts a rollout tolerates before it gives up (1 to 10). Does not apply to an update of a start-first role with a Docker health check, which gives up at the first failed start; applies to first deploys, updates from 0 replicas, stop-first roles and uptime roles. | `3` |
 | `retain` | How many recent releases and, separately, terminal operation journals to keep for the app. At least 1. The applied release is kept as well. | `5` |
-| `verify` | Whether the deploy checks, at its end, that each role's port and hostnames answer. A failed check warns and never fails the deploy. | `true` |
+| `verify` | Whether the deploy checks published hostnames from outside. Image apps also check each role's port on the shared network. Failed checks only warn. `false` does not disable role readiness, hostname preflight or the Compose readiness hold for deploys that run `up`. | `true` |
 
 With the example values, Docker marks a container that never becomes healthy as unhealthy after about 75 to 90 seconds, within one 120-second progress window.
 
@@ -1233,6 +1233,42 @@ These run during a deploy. [Step 6](#step-6-ship-a-new-version-of-the-api) expla
 | `stateful` | `true` means a command that would recreate or remove this app is refused unless it carries `--allow-recreate` and an admin token. Once a release with `stateful: true` is applied, a deploy that drops it or changes the app's kind is refused until an admin runs `kedgr stateful clear <app>`. |
 | `project_name` | The Compose project name. Default `<project>-<environment>-<app>`, so `todo-prod-postgres`. Compose names volumes after it, so **never change it** once the app holds data. Set it to the existing name when you adopt a running project. |
 | `placement` | Where the Compose app runs. Only `placement.server` is accepted (`a Compose app runs on one server; use placement.server`). Without it, the app runs on the agent's server. |
+| `hostnames` | Unreleased. Public routes with `hostname`, `service` and the service's container `port`. The published service must join the shared network and want at least one replica. |
+
+**Publishing a Compose service.** The Compose hostname keys are unreleased. Use a CLI and agent that include them; released binaries that do not know the keys refuse the manifest. With managed ingress configured as in [step 7](#step-7-put-it-on-the-internet), add the shared network to the service itself in `dashboard.compose.yml`:
+
+```yaml
+services:
+  web:
+    image: nginx:alpine
+    networks: [env]
+
+networks:
+  env:
+    external: true
+    name: ${KEDGR_NETWORK}
+```
+
+Then declare the hostname in the existing manifest:
+
+```yaml
+apps:
+  dashboard:
+    kind: compose
+    file: dashboard.compose.yml
+    hostnames:
+      - hostname: dashboard.example.com
+        service: web
+        port: 80
+```
+
+Each entry needs a hostname, a Compose service and its container port, from 1 to 65535. This does not require publishing a host port. Hostnames must be unique across image roles and Compose apps.
+
+Before `up`, preflight checks the rendered configuration. The named service must exist, want at least one replica and join the shared network by its resolved name. Both `scale: 0` and `deploy.replicas: 0` are refused for a published service. A private service beside a sibling that joins the shared network is still private and is refused.
+
+A route targets the service's canonical container name, normally `<project>-<service>-<n>`, or its explicit `container_name`. Here `<project>` is the Compose project name: `<project>-<environment>-<app>` by default, or the app's `project_name` override. Kedgr selects the lowest-numbered running replica on the app's placed server and confirms that it joins the shared network. It does not use the bare `web` alias, which can resolve to containers in several projects. **One selected running replica serves the hostname. Compose scaling does not load-balance it.**
+
+A Compose deploy that runs `up` publishes after the project's five-second readiness hold. `deploy --adopt` publishes an unchanged running project after its checks, without `up` or the hold. If publication fails, the project and its new applied release stay, but the operation fails. Fix the cause and redeploy or run `ingress apply`. Before managed ingress is applied, the deploy instead succeeds with a warning and keeps the hostname declarations for the next `ingress apply`.
 
 Compose rules to remember:
 
@@ -1759,11 +1795,14 @@ state: succeeded
 
 #### What a Compose deploy does
 
+The steps below describe a deploy that runs `up`. `deploy --adopt` checks an unchanged running project and publishes without `up` or the five-second hold.
+
 1. Takes the environment's deploy lock and checks the manifest.
-2. Works out which services would be recreated and which volumes created, and prints that plan.
+2. Renders the Compose configuration, checks each published service exists, wants at least one replica and joins the shared network, then works out which services would be recreated and which volumes created, and prints that plan.
 3. **Stops if a `stateful` app's service would be recreated** (because its configuration, image, networks or named volumes changed, or because a service whose volumes or namespace it shares through `volumes_from`, `network_mode`, `ipc` or `pid` is created, recreated or scaled), **removed or scaled down**, unless the command carries `--allow-recreate` (and an `admin` token), which lifts this for that one deploy. An existing service with references whose resolved configuration hash cannot be read (the extra `docker compose config --hash` run fails or answers anything but one SHA-256 digest per service) plans `recreate` too, in deploy previews and drift checks alike, so for a `stateful` app it counts as a planned recreate: the deploy stops unless it carries `--allow-recreate` with an `admin` token. A first deploy creates things, so it needs neither. Once a release with `stateful: true` is applied, a deploy that drops `stateful: true` or changes the app's kind is refused until an admin runs `kedgr stateful clear APP`, even after `remove` or `destroy`. While the app has an applied release, a deploy that moves it to another Compose project (`project_name`) is refused the same way. After `remove` or `destroy` the app has none, so it can return under another project name, with new, empty volumes beside the old ones.
 4. Writes the Compose file and the `.env` file, then runs `docker compose up -d --remove-orphans`. For a `stateful` app without `--allow-recreate`, it runs `docker compose up -d --no-recreate --remove-orphans=false` instead, then checks that every container is still there and matches the file. If not, the deploy fails and records no release.
-5. Waits for five seconds of ready observations, then confirms readiness with a fresh poll before recording the release and releasing the lock.
+5. Waits for five seconds of ready observations, then confirms readiness with a fresh poll.
+6. Keeps the release and publishes its hostnames to the selected running containers. A publication failure keeps the release, fails the operation and can be repaired by redeploying or running `ingress apply` after fixing the cause. Before ingress is applied, the deploy succeeds with a warning instead. Outside reachability checks follow successful publication when `deploy.verify` is enabled; they only warn. The operation then releases the lock.
 
 Compose creates a named volume once and never changes it afterwards. If you change an existing volume's `labels`, `driver` or `driver_opts` in the Compose file but keep its name, Compose would leave the volume as it is, so the deploy stops at step 2, before anything changes, whatever the token:
 
@@ -1843,7 +1882,7 @@ api
   ingress  + api.example.com
 ```
 
-Each line is one difference. What is compared is the image (digest and tag), each role's settings, the names of the variables and where each value comes from, the hooks, the migrations, the hostnames, and the app's jobs, backups and service probes. A first deploy says `new app`. A deploy that changes nothing says `no changes: the same release would be recorded`. A Compose app also lists the services the deploy would `create`, `recreate` or `remove`.
+Each line is one difference. What is compared is the image (digest and tag), each role's settings, the names of the variables and where each value comes from, the hooks, the migrations, the hostnames, and the app's jobs, backups and service probes. A first deploy says `new app`. A deploy that changes nothing says `no changes: the same release would be recorded`. A Compose app also lists the services the deploy would `create`, `recreate` or `remove`. Its hostname comparison maps `hostname: service:port`, so changing a service or its container port is an ingress change. Reordering the hostname entries alone changes nothing.
 
 **A secret value is never in it.** A plain variable shows by name, and its value only when it changes. A variable from a secret shows by its name and the name of its secret. A template variable shows by name and its template text, which holds secret names and no value. A change of the value stored under a secret name is not a difference of the manifest, so the diff does not show it.
 
@@ -1984,8 +2023,10 @@ Thirty seconds lets a web framework finish its requests. Docker alone would stop
 
 A role's health check runs inside its container, usually against `localhost`. It can pass while nothing else can reach the role: the app listens on `127.0.0.1` only, the `port` in the manifest is not the port the app listens on, or the public hostname does not lead to the app. So once the new version serves, the deploy makes two more checks. Both only warn. The new version is already running, so neither can fail the deploy or change its result.
 
-- **On the shared network.** For each role with a `port`, the overlay helper opens a TCP connection to `<service>:<port>`. If it answers, the deploy prints `role web: port 8080 answers on the network`. If not, it prints `role web: healthy, but port 8080 does not answer on the network; is the app listening on 127.0.0.1?`. If the helper cannot run (the agent is not a static Linux binary, or Docker does not answer), the line says the port could not be checked. A role scaled to zero is not checked.
-- **From outside.** For each hostname of a role that managed ingress published, the agent makes one HTTPS request to `https://<hostname>/`, with up to four tries about five seconds apart while DNS and the route settle. A status below 500 counts as an answer, and the deploy prints it: `role web: https://app.example.com answers with status 200 from outside`. If the last try got a 5xx status or nothing at all, it prints a warning that says so.
+- **On the shared network, for image apps.** For each role with a `port`, the overlay helper opens a TCP connection to `<service>:<port>`. If it answers, the deploy prints `role web: port 8080 answers on the network`. If not, it prints `role web: healthy, but port 8080 does not answer on the network; is the app listening on 127.0.0.1?`. If the helper cannot run (the agent is not a static Linux binary, or Docker does not answer), the line says the port could not be checked. A role scaled to zero is not checked.
+- **From outside.** For each image-role or Compose-service hostname that managed ingress published, the agent makes one HTTPS request to `https://<hostname>/`, with up to four tries about five seconds apart while DNS and the route settle. A status below 500 counts as an answer, and the deploy prints it: `role web: https://app.example.com answers with status 200 from outside`. If the last try got a 5xx status or nothing at all, it prints a warning that says so.
+
+A Compose deploy runs the outside check after publishing, grouped by Compose service. It has no additional per-role TCP check. For deploys that run `up`, Compose readiness uses the service's Docker health check when present and the five-second hold before publication. A running container without a health check can pass readiness while the declared port is not listening. `deploy --adopt` publishes after its checks, without `up` or the hold. A failed outside check only warns; a failed publication fails the operation while keeping the release.
 
 The lines are events of the operation. `kedgr deploy` and `kedgr rollback` print them as they arrive, `--json` carries them as `checks` in its one document, the terminal UI shows them, and the MCP `execute_resource_command` result lists them as `checks`. The overlay helper that the network check starts stays for five minutes after the last check, and longer while a service probe needs it.
 
@@ -2009,7 +2050,7 @@ A role that is not ready fails the deploy before the switch, and the previous ve
 
 The plan and the dry run list the check, such as `role web: readiness GET /healthz wants 200 within 30s`. Plans and events show the path, so it must not hold a secret. See [Manifest keys](#manifest-keys) for the release status of `readiness`.
 
-To turn the network and outside checks off for an app, set `deploy.verify: false`. It does not turn off `readiness`.
+To turn the network and outside checks off for an app, set `deploy.verify: false`. It does not turn off role `readiness`, the preflight checks of published Compose services or the readiness hold for Compose deploys that run `up`.
 
 #### Flags of `deploy`
 
@@ -2620,7 +2661,8 @@ apps:
 | `tunnel` | The tunnel's name in Cloudflare. | `<project>-<environment>` |
 | `dns` | Whether Kedgr creates DNS records. | `true` |
 | `placement` | Where the connectors run: `server`, `labels`, or `every_server` (with optional `labels`). `every_server: true` runs one connector on each matching server and replaces `replicas`. | any server |
-| `hostnames` (on a role) | Public hostnames that route to that role's `port`. Only on image apps, and the role needs a `port`. | none |
+| `hostnames` (on an image role) | Public hostnames that route to that role's `port`. The role needs a `port`. | none |
+| `hostnames` (on a Compose app) | Unreleased. Entries with `hostname`, `service` and `port` route to a selected running container of that service. | none |
 
 **Placing the connector.** `ingress.cloudflare.placement` controls which servers run the connector: `server` pins it to one named server, `labels` matches servers carrying all of those node labels, and `every_server: true` (with optional `labels`, replacing `replicas` and refusing `server`) deploys the connector in Swarm global mode so one connector runs on each eligible matching server. `kedgr ps` shows the running and desired count across matching servers (for example `2/2 (one per server)`, Swarm's current desired count). Because Swarm cannot switch a service between global and replicated mode in place, switching `ingress.cloudflare.placement` between `every_server: true` and a fixed replica count replaces the connector (removes the old service, waits for its tasks to stop, and creates the new one), which briefly interrupts the tunnel; the plan and dry run report `connector replaced: switching between every_server and a fixed replica count restarts it, so the tunnel is briefly down`. While `every_server: true` is active, `kedgr scale ingress` is refused with `the connector runs on every matching server; change its placement instead`.
 
@@ -2635,11 +2677,11 @@ kedgr ingress status -e prod
 
 When you set the token, Kedgr prints a link to Cloudflare's form for an account-owned token, with both permissions filled in and the name `kedgr-<project>-<env>`, and reminds you to limit the token to the zones that hold your hostnames. The form needs the Super Administrator role on the account; without that role, create a user token by hand with the same two permissions. Before it stores the token, Kedgr checks that Cloudflare accepts it, that it can read tunnels in the account and, when `dns` is on, that it sees the zone of each hostname. That check only reads, so `ingress apply --dry-run` is still the test of the edit rights. To replace the token later, see [rotating a secret](#rotating-a-secret).
 
-`ingress apply` creates or repairs the tunnel, deploys the connector, and brings every route and DNS record in line with the manifest. Run it once per environment, and again to change the connector's image, replicas or placement. It needs a `deploy` token. `ingress status` shows the tunnel's health as Cloudflare reports it, the connectors, and each hostname with its target and DNS record.
+`ingress apply` creates or repairs the tunnel, deploys the connector, and reconciles routes and DNS records for deployed apps with the manifest. An app without an applied release contributes no routes. Run it once per environment, and again to change the connector's image, replicas or placement. It needs a `deploy` token. `ingress status` shows the tunnel's health as Cloudflare reports it, the connectors, and each hostname with its target and DNS record.
 
-After that, **`kedgr deploy api` keeps the routes in step**: as the last step of a deploy, once the new version is healthy, it updates that app's routes and DNS records. A new hostname goes live only after the app can answer it. Before it changes anything, the deploy checks that the API token works, each hostname's zone is in the account, and no hostname is taken.
+After that, **a deploy keeps that app's routes in step**. Publication follows the image roles' rollout checks and any configured `readiness`, or the readiness hold for a Compose deploy that runs `up`. Compose `deploy --adopt` publishes after its checks, without `up` or the hold. Hostname reachability is checked afterwards when `deploy.verify` is on. Before changing the app, it checks that the API token works, each hostname's zone is in the account when DNS management is enabled, and no hostname is taken. Compose also checks the rendered service and shared-network attachment before `up`. If publication fails, the new version and its applied release stay, but the operation fails. Fix the cause and redeploy or run `ingress apply`.
 
-**Deploying before `ingress apply`.** You can deploy an app with `hostnames` before managed ingress is applied, for example before Cloudflare is set up or when a pipeline applies ingress in its own step. The deploy runs, records the release with its hostnames, publishes nothing, and prints `role web: hostnames not published: managed ingress is not applied; run ingress apply`. It exits 0, and `--dry-run` shows the same line under `notes`. For each app with an applied release, the next `ingress apply` publishes the hostnames in the manifest it receives. Until then the app is reachable only on the environment network.
+**Deploying before `ingress apply`.** You can deploy an app with `hostnames` before managed ingress is applied, for example before Cloudflare is set up or when a pipeline applies ingress in its own step. For image and Compose apps alike, the deploy runs, records the release with its hostnames, publishes nothing, and warns that publication is held until managed ingress is applied. It exits 0, and `--dry-run` shows the warning under `notes`. A Compose preview also lists each hostname, its service and its predicted container target. Compose hostname preflight still runs before `up`. For each app with an applied release, the next `ingress apply` publishes the hostnames in the manifest it receives. Until then Kedgr has not published those hostname declarations.
 
 #### What Kedgr creates
 
@@ -2647,8 +2689,9 @@ After that, **`kedgr deploy api` keeps the routes in step**: as the last step of
 | --- | --- |
 | Tunnel | Found by name, or created as a remotely managed tunnel. |
 | Connector | A Swarm service on the shared network, with the tunnel's token as a secret. It shows in `ps` as `ingress`, and `logs` and `restart` work on it. |
-| Routes | One rule per hostname in the tunnel's configuration. A hostname routes to `http://<project>-<environment>-<app>-<role>:<port>`, here `http://todo-prod-api-web:8080`. Swarm balances connections, not requests, across healthy replicas; a client that keeps its connection open, as the connector does, keeps reaching one replica. |
-| DNS | One proxied `CNAME` per hostname, pointing at the tunnel. |
+| Routes for image apps | One rule per hostname. The single-unit default target is `http://<project>-<environment>-<app>-<role>:<port>`. A single-unit role can keep an existing bound service name; multi-unit roles target the shared `http://<app>-<role>:<port>` alias instead. Swarm balances connections, not requests, across healthy replicas; a client that keeps its connection open, as the connector does, keeps reaching one replica. |
+| Routes for Compose apps | One rule per hostname, targeting `http://<compose-project>-<service>-<n>:<port>` for the lowest-numbered running replica, or `http://<container_name>:<port>`. One selected container serves the hostname; Compose scaling does not load-balance it. |
+| DNS | One proxied `CNAME` per hostname, pointing at the tunnel, unless `dns: false`. |
 
 The name `ingress` is reserved: you cannot name an app that.
 
@@ -2656,7 +2699,8 @@ The name `ingress` is reserved: you cannot name an app that.
 
 - **Kedgr only touches what it created.** It reads the tunnel's route document, changes its own rules, and writes it back with every other rule kept. It marks the DNS records it creates and never edits or deletes one without the mark.
 - **A conflict stops the run.** If a hostname is already routed elsewhere, or its DNS name is used by a record Kedgr did not create, the run stops and reports it. `--replace-existing` takes it over (it needs an `admin` token). A route or record that already matches is **adopted** with no change. Kedgr remembers the old comment on an adopted record and puts it back when the route goes away.
-- **Remove a hostname** from the manifest, and its route and DNS record are removed at the next `ingress apply` or deploy of that app.
+- **Remove a hostname** from the manifest, and its owned route and DNS record are removed at the next `ingress apply` or deploy of that app. Adopted rules stay and adopted records regain their prior comments.
+- **`remove` and `destroy` reconcile image and Compose routes.** They delete owned routes and DNS records before stopping the app, and release adopted ones. Unrelated manual rules and records stay. A matching manual rule or record is adopted only when its hostname is declared in the manifest; a conflicting one needs an explicit takeover.
 - **An app dropped from the manifest keeps its routes** while it is still deployed. The plan says `app <name> is deployed but not in the manifest; run kedgr remove <name>`, and `doctor` lists it as `orphan_apps`.
 - **Remove the `ingress` block** and Kedgr removes its routes and records and stops the connector. The tunnel stays; only `kedgr destroy --tunnel` deletes it (step 14).
 - Edit managed hostnames in the manifest, **not** in the dashboard. A dashboard edit to a managed route is overwritten at the next apply, and the dry run shows it first.
@@ -2667,7 +2711,7 @@ Set `tunnel` to its name and run `kedgr ingress apply --dry-run`. Routes and rec
 
 To avoid granting DNS edit, create one wildcard record by hand that points at the tunnel, set `dns: false`, and Kedgr manages routes only.
 
-Cloudflare's standard certificate covers one level of subdomain, such as `todo.example.com`. A name like `api.dev.example.com` needs an advanced certificate, which Kedgr does not order. Compose services cannot have `hostnames`; publish them with a rule you add in Cloudflare, which Kedgr keeps.
+For a zone using Cloudflare's full DNS setup, Universal SSL covers the zone apex and one level of subdomain, such as `dashboard.example.com`. A deeper name like `dashboard.dev.example.com` needs additional certificate coverage, such as an advanced certificate, which Kedgr does not order. The same certificate limits apply to image and Compose hostnames. Check [Cloudflare's hostname coverage rules](https://developers.cloudflare.com/ssl/edge-certificates/universal-ssl/limitations/#hostname-coverage) for your zone's setup.
 
 ---
 
@@ -4406,6 +4450,10 @@ The manifest is `kedgr.yml` plus `kedgr.<env>.yml`. Unknown keys are errors. "Re
 | `image` | image | string | required | The image's repository, with no tag or digest. |
 | `roles` | image | map | required | The app's roles, by name, at least one. A role is a set of containers that run the image with a command, replicas and health check of its own. |
 | `file` | compose | string | required | The Compose file's path, relative to the manifest directory. No `..`. |
+| `hostnames` | compose | list | none | Public hostnames of a Compose app. Each entry names the hostname, service and container port. Needs `ingress`. A hostname belongs to one app and service. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `hostnames[].hostname` | both | string | required | The public hostname, unique across image roles and Compose apps. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `hostnames[].service` | both | name | required | The Compose service to publish. It must join the environment's shared network and want at least one replica. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `hostnames[].port` | both | integer | required | The service's container port, from 1 to 65535. Not in a release yet: `min_version` can name the release that ships it once it is out. |
 | `project_name` | compose | name | `<project>-<environment>-<app>` | The Compose project name. Never change it once the app holds data. |
 | `stateful` | compose | boolean | `false` | Recreating, removing or scaling down the app's containers needs `--allow-recreate` and an `admin` token. Once a release with `stateful: true` is applied, a deploy, rollback or adoption that drops it or changes the app's kind is refused until an admin runs `kedgr stateful clear APP`. |
 | `depends_on` | both | list | none | The apps that `kedgr deploy` without an app deploys before this one. Each must be another app of the manifest, listed once, with no cycle. It orders nothing else. Needs 0.2.0 or later: set `min_version` to at least 0.2.0. |
@@ -4426,7 +4474,7 @@ The manifest is `kedgr.yml` plus `kedgr.<env>.yml`. Unknown keys are errors. "Re
 | `deploy.drain_timeout` | image | duration | `30s` | Time the old version gets to finish its requests. Once Kedgr confirms the new replicas are healthy, it allows this duration plus 15 seconds for Swarm to complete the update and the old tasks to drain. |
 | `deploy.start_attempts` | image | integer | `3` | Failed task starts that a rollout tolerates before it gives up, from 1 to 10. An update of a start-first role with a Docker health check that replaces running tasks ignores it: Kedgr stops waiting at the first failed start, captures diagnostics, then restores the previous version. |
 | `deploy.order` | image | string | none | How an update replaces each role's old version. `start-first` starts the new one beside the old one. `stop-first` stops the old one before the new one starts, so two versions never write a volume at once. Empty: `stop-first` for a role that mounts a read-write volume, and `start-first` for any other role. `config validate` warns about `start-first` on a role with a read-write volume, and about more than one replica of one. Needs 0.2.0 or later: set `min_version` to at least 0.2.0. One of `start-first`, `stop-first`. |
-| `deploy.verify` | image | boolean | `true` | Whether a deploy checks, once the new version serves, that each role with a `port` answers on the shared network and that each of its `hostnames` answers from outside. A check that fails only warns: the deploy still succeeds. `false` turns both off. It does not turn off a role's `readiness`. Needs 0.2.0 or later: set `min_version` to at least 0.2.0. |
+| `deploy.verify` | both | boolean | `true` | Whether a deploy checks, once the new version serves, that published hostnames answer from outside. Image apps also check that each role with a `port` answers on the shared network. A check that fails only warns: the deploy still succeeds. `false` turns these checks off. It does not turn off a role's `readiness`. Needs 0.2.0 or later: set `min_version` to at least 0.2.0. |
 | `deploy.retain` | both | integer | `5` | The number of recent releases and, separately, terminal operation journals kept per app, at least 1. The applied release is kept as well. A value of 1 leaves no previous release for an ordinary rollback. |
 | `hooks` | image | map | none | Steps that run around a deploy. An overlay's list replaces the base manifest's. |
 | `hooks.pre_deploy` | image | list | none | Steps that run in order before the new version starts. A failed step stops the deploy. |
@@ -4591,6 +4639,8 @@ A probe has exactly one of `http`, `tcp` and `service`.
 
 #### `ingress`
 
+Image roles publish with `apps.<name>.roles.<role>.hostnames`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service` and `port`.
+
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `cloudflare` | map | required | Managed ingress: Kedgr owns the tunnel, the connector that runs on the server, the hostname routes and the DNS records. |
@@ -4738,7 +4788,7 @@ Besides these, Kedgr creates Docker objects: Swarm services named `<project>-<en
 - **Telegram and one HTTP webhook are the only alert channels.** Email, Slack and the others are reached through the webhook.
 - **Images are not built.** CI builds and pushes them.
 - **A Compose app has no automatic rollback, no `scale` and no `--version`.** `exec` works on a Compose app with `--service`. A Compose `build:` is refused.
-- **`hostnames` only on image apps.** Compose services are published by a rule you add in Cloudflare.
+- **Compose hostnames serve one selected running replica.** They need the service itself on the shared network and at least one desired replica. Scaling the service does not load-balance its public hostname. The manifest keys are unreleased.
 - **Release downloads need a published release of that version.** The repository's release workflow publishes one when a version tag (`v*`) is pushed, with the `kedgr-<os>-<arch>` CLIs, `checksums.txt`, its signature `checksums.txt.sig` and a provenance attestation for each binary. A release publishes only a commit whose CI run succeeded, and the workflow can also be run by hand as a dry run that signs with a key made for that run and publishes nothing. A Linux CLI of the server's architecture uploads itself. A release CLI on another platform downloads its own version from the release site (`KEDGR_RELEASE_URL` overrides it) and installs it only when its signed checksum matches (see "Verifying a release"). A development build on another platform, or a version with no published release, uses `--binary <path>` instead. Setup accepts one build per architecture by repeating that flag; migration keeps its single-path option.
 - **A move has downtime and moves only volumes the environment created that hold their own data.** `kedgr migrate` stops the apps for the copy; there is no read-only phase. A volume created outside the environment, a bind-backed volume and a volume of another driver stay on the old server; `--dry-run` lists them with the reason.
 - **A scheduled restore drill is not built.** You verify restores by hand (steps 10 and 15).

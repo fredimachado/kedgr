@@ -132,6 +132,14 @@ func (b schemaBuilder) object(t reflect.Type, path string) (map[string]any, erro
 			return nil, err
 		}
 		decorate(child, p)
+		switch p {
+		case "apps.<name>.hostnames[].hostname":
+			child["pattern"], child["maxLength"] = hostnamePattern.String(), 253
+		case "apps.<name>.hostnames[].service":
+			child["pattern"] = identifier.String()
+		case "apps.<name>.hostnames[].port":
+			child["minimum"], child["maximum"] = 1, 65535
+		}
 		if b.overlay {
 			child = nullable(child)
 		}
@@ -166,6 +174,9 @@ func (b schemaBuilder) object(t reflect.Type, path string) (map[string]any, erro
 		var all []any
 		for _, kind := range slices.Sorted(maps.Keys(byKind)) {
 			then := map[string]any{"required": byKind[kind]}
+			if t == reflect.TypeOf(App{}) && kind == "image" {
+				then["not"] = map[string]any{"required": []string{"hostnames"}}
+			}
 			if t == reflect.TypeOf(App{}) && kind == "compose" {
 				variableNames := map[string]any{"propertyNames": map[string]any{"pattern": envName.String()}}
 				then["properties"] = map[string]any{"env": map[string]any{"properties": map[string]any{

@@ -1,10 +1,12 @@
 package manifest
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -578,5 +580,88 @@ func TestImageReferenceSeparatesShapeFromProtection(t *testing.T) {
 	}
 	if _, err := m.ImageReference("api", "ghcr.io/other/api:v1"); err == nil {
 		t.Fatal("accepted another repository")
+	}
+}
+
+const composeHostnameFixture = `{"project":"demo","network":"demo","ingress":{"cloudflare":{"account_id":"acct","api_token_secret":"CF_TOKEN","image":"cloudflare/cloudflared:2026.11.0"}},"apps":{"shop":{"kind":"compose","file":"compose.yml","hostnames":[{"hostname":"shop.example.com","service":"web","port":8080}]}}}`
+
+func TestComposeHostnamesRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	// JSON is also YAML; Load must preserve the list through the YAML boundary.
+	if err := os.WriteFile(filepath.Join(dir, "kedgr.yml"), []byte(composeHostnameFixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "compose.yml"), []byte("services:\n  web:\n    image: nginx:alpine\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Load(dir, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(m *Manifest, want string) {
+		t.Helper()
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(b, &doc); err != nil {
+			t.Fatal(err)
+		}
+		got := doc["apps"].(map[string]any)["shop"].(map[string]any)["hostnames"]
+		var expected any
+		if err := json.Unmarshal([]byte(want), &expected); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, expected) {
+			t.Fatalf("hostnames = %#v, want %#v", got, expected)
+		}
+	}
+	original := `[{"hostname":"shop.example.com","service":"web","port":8080}]`
+	check(m, original)
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeJSON(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(decoded, original)
+	stored, err := DecodeRelease(b, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(stored, original)
+	overlay := "apps:\n  shop:\n    hostnames:\n      - {hostname: other.example.com, service: api, port: 81}\n"
+	if err := os.WriteFile(filepath.Join(dir, "kedgr.dev.yml"), []byte(overlay), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m, err = Load(dir, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(m, `[{"hostname":"other.example.com","service":"api","port":81}]`)
+	if err := os.WriteFile(filepath.Join(dir, "kedgr.dev.yml"), []byte("apps:\n  shop:\n    hostnames: null\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m, err = Load(dir, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(m, `null`)
+	legacy := strings.Replace(composeHostnameFixture, `,"hostnames":`+original, "", 1)
+	m, err = DecodeRelease([]byte(legacy), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(m, `null`)
+	for _, bad := range []string{
+		strings.Replace(composeHostnameFixture, `"port":8080`, `"port":8080,"access":{}`, 1),
+		strings.Replace(composeHostnameFixture, `"port":8080`, `"port":"8080"`, 1),
+	} {
+		if _, err := DecodeJSON([]byte(bad)); err == nil {
+			t.Errorf("accepted unknown or mistyped entry: %s", bad)
+		}
 	}
 }

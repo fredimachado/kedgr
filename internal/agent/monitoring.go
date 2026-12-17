@@ -397,11 +397,11 @@ func (w *Monitoring) serviceTarget(ctx context.Context, m manifest.Manifest, s m
 			}
 			service = services[0]
 		}
-		if name, ok := composeTarget(containers, service); ok {
-			return name, nil
+		if target, ok := deploy.ComposeTarget(containers, service); ok {
+			return target.Name, nil
 		}
 		// Not deployed yet: the name Compose gives replica 1 by default.
-		return project + "-" + service + "-1", nil
+		return deploy.ComposeDefaultTarget(project, service), nil
 	}
 	return "", errors.New("probe target unknown")
 }
@@ -415,38 +415,6 @@ func composeServiceNames(containers []engine.ComposeContainer) []string {
 		}
 	}
 	return slices.Sorted(maps.Keys(names))
-}
-
-// composeTarget returns the canonical name of a non-one-off container of service, preferring running containers.
-// Within that group the lowest replica number wins, then the first name. With all replicas stopped, a stopped one is
-// returned so its probe fails. ok is false when service has no such container.
-func composeTarget(containers []engine.ComposeContainer, service string) (name string, ok bool) {
-	var best *engine.ComposeContainer
-	for i := range containers {
-		c := &containers[i]
-		if c.Service != service || c.OneOff {
-			continue
-		}
-		if best != nil {
-			switch {
-			case (c.State == "running") != (best.State == "running"):
-				if c.State != "running" {
-					continue
-				}
-			case c.Number != best.Number:
-				if c.Number > best.Number {
-					continue
-				}
-			case c.Name >= best.Name:
-				continue
-			}
-		}
-		best = c
-	}
-	if best == nil {
-		return "", false
-	}
-	return best.Name, true
 }
 
 // appChecks returns the restart check of every role of the apps Kedgr manages, and their down checks. Both are fed by the
