@@ -121,7 +121,6 @@ func discoverContextGroups(ctx context.Context, client *http.Client, groups []co
 				g.hosted = append(g.hosted, id)
 			}
 		}
-		slices.SortFunc(g.hosted, func(a, b scope.ID) int { return strings.Compare(a.String(), b.String()) })
 	}
 	return nil
 }
