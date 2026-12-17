@@ -239,3 +239,32 @@ func TestUserGuideReferenceIsCurrent(t *testing.T) {
 		t.Error("the manifest reference in docs/user-guide.md is stale: run go generate ./internal/manifest")
 	}
 }
+
+func TestIngressReferenceExplainsComposeHostnames(t *testing.T) {
+	ingress, err := ReferenceText("ingress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"apps.<name>.roles.<role>.hostnames", "apps.<name>.hostnames", "hostname", "service", "port"} {
+		if !strings.Contains(ingress, want) {
+			t.Errorf("docs ingress lacks %s", want)
+		}
+	}
+	apps, err := ReferenceText("apps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "[].hostname", "[].service", "[].port"} {
+		path := "apps.<name>.hostnames" + suffix
+		k, ok := keyAt(path)
+		if !ok || k.Since != "unreleased" {
+			t.Errorf("%s missing or not unreleased: %+v", path, k)
+		}
+		if !strings.Contains(apps, "hostnames"+suffix) {
+			t.Errorf("docs apps lacks hostnames%s", suffix)
+		}
+	}
+	if !strings.Contains(apps, "Not in a release yet") {
+		t.Error("docs apps lacks unreleased marker")
+	}
+}

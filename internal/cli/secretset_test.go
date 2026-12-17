@@ -1343,3 +1343,23 @@ func TestSecretSetPipedWithExplicitEmptyRegistrySkipsInference(t *testing.T) {
 		t.Fatalf("requests %q, want one POST with empty registry and no GET", bodies)
 	}
 }
+
+func TestCloudflareTokenChecksComposeHostnameZones(t *testing.T) {
+	fake, _ := fakeCloudflare(t, "right-token", "example.com")
+	var m manifest.Manifest
+	data := `{"project":"demo","ingress":{"cloudflare":{"account_id":"acct","api_token_secret":"CF_TOKEN","image":"cloudflare/cloudflared:2026.11.0"}},"apps":{"api":{"kind":"image","image":"nginx","roles":{"web":{"port":80,"hostnames":["api.example.com"]}}},"shop":{"kind":"compose","file":"compose.yml","hostnames":[{"hostname":"shop.other.com","service":"web","port":80}]}}}`
+	if err := json.Unmarshal([]byte(data), &m); err != nil {
+		t.Fatal(err)
+	}
+	result := cloudflareCheck(&m, "dev")(context.Background(), "right-token")
+	if !strings.Contains(result.refusal, "the token sees no zone for shop.other.com in account acct") {
+		t.Errorf("Compose zone refusal missing: %+v", result)
+	}
+	off := false
+	m.Ingress.Cloudflare.DNS = &off
+	fake.FailRequests("GET", "/zones", http.StatusForbidden)
+	result = cloudflareCheck(&m, "dev")(context.Background(), "right-token")
+	if result.refusal != "" {
+		t.Errorf("DNS off still checks zones: %+v", result)
+	}
+}

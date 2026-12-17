@@ -27,6 +27,15 @@ expect_contains "docs apps lists deploy.retain" "$out" "deploy.retain"
 expect_contains "docs apps lists env.secret" "$out" "env.secret"
 expect_not_contains "docs apps does not list a backups key" "$out" "retention.keep"
 
+for key in hostnames 'hostnames[].hostname' 'hostnames[].service' 'hostnames[].port'; do
+  expect_contains "docs apps lists Compose $key" "$out" "$key"
+done
+expect_contains 'Compose keys are unreleased' "$out" 'Not in a release yet'
+out=$("$BIN" docs ingress 2>&1) || { fail 'read ingress reference' "$out"; finish; }
+for key in 'apps.<name>.roles.<role>.hostnames' 'apps.<name>.hostnames' hostname service port; do
+  expect_contains "docs ingress explains $key" "$out" "$key"
+done
+
 out=$("$BIN" docs secrets 2>&1); code=$?
 expect_code "docs secrets prints the secrets section" 0 "$code" "$out"
 expect_contains "docs secrets lists generate.format" "$out" "generate.format"
@@ -82,6 +91,38 @@ rejects() {
   out=$(check "$3" "$2"); code=$?
   expect_code "$1" 1 "$code" "$out"
 }
+
+# Compose entry requirements are checked by the generated schema, not handwritten YAML checks.
+cat > compose-hostnames.yml <<YML
+project: $PROJECT
+ingress:
+  cloudflare:
+    account_id: acct
+    api_token_secret: CF_TOKEN
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  shop:
+    kind: compose
+    file: compose.yml
+    hostnames:
+      - {hostname: shop.example.com, service: web, port: 80}
+YML
+accepts 'schema accepts Compose hostnames' schema.json compose-hostnames.yml
+sed 's/, port: 80//' compose-hostnames.yml > compose-missing-port.yml
+rejects 'schema requires a Compose hostname port' schema.json compose-missing-port.yml
+sed 's/port: 80/port: "80"/' compose-hostnames.yml > compose-wrong-type.yml
+rejects 'schema refuses a mistyped Compose hostname port' schema.json compose-wrong-type.yml
+sed 's/port: 80/port: 80, access: true/' compose-hostnames.yml > compose-access.yml
+rejects 'schema refuses unknown access' schema.json compose-access.yml
+sed 's/kind: compose/kind: image\n    image: nginx\n    roles: {web: {}}/' compose-hostnames.yml > image-app-hostnames.yml
+rejects 'schema refuses app-level hostnames on images' schema.json image-app-hostnames.yml
+cat > compose-hostnames-overlay.yml <<'YML'
+apps:
+  shop:
+    hostnames:
+      - {port: 81}
+YML
+accepts 'overlay accepts partial Compose hostname entries' overlay.json compose-hostnames-overlay.yml
 
 # The harness's own manifest.
 base_manifest > base.yml

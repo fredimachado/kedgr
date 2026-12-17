@@ -437,3 +437,55 @@ func TestJSONSchemaIsStable(t *testing.T) {
 		t.Error("the schema is not indented and newline-terminated")
 	}
 }
+
+func TestComposeHostnameSchema(t *testing.T) {
+	s := schemaOf(t, false)
+	hosts := at(t, s, "apps", "*", "hostnames")
+	if hosts["type"] != "array" {
+		t.Fatalf("hostnames is not a list: %v", hosts)
+	}
+	item := at(t, s, "apps", "*", "hostnames", "[]")
+	if item["additionalProperties"] != false {
+		t.Errorf("entry admits unknown keys: %v", item)
+	}
+	required := stringsOf(item["required"])
+	slices.Sort(required)
+	if strings.Join(required, ",") != "hostname,port,service" {
+		t.Errorf("entry required=%v", required)
+	}
+	for name, want := range map[string]string{"hostname": hostnamePattern.String(), "service": identifier.String()} {
+		node := at(t, item, name)
+		if node["pattern"] != want {
+			t.Errorf("%s pattern=%v want %s", name, node["pattern"], want)
+		}
+	}
+	host := at(t, item, "hostname")
+	if host["maxLength"] != float64(253) {
+		t.Errorf("hostname maxLength=%v", host["maxLength"])
+	}
+	port := at(t, item, "port")
+	if port["type"] != "integer" || port["minimum"] != float64(1) || port["maximum"] != float64(65535) {
+		t.Errorf("port bounds=%v", port)
+	}
+	app := at(t, s, "apps", "*")
+	excluded := false
+	for _, branch := range app["allOf"].([]any) {
+		branch := branch.(map[string]any)
+		kind := branch["if"].(map[string]any)["properties"].(map[string]any)["kind"].(map[string]any)["const"]
+		if kind == "image" {
+			then := branch["then"].(map[string]any)
+			not, _ := then["not"].(map[string]any)
+			excluded = slices.Contains(stringsOf(not["required"]), "hostnames")
+		}
+	}
+	if !excluded {
+		t.Error("image branch accepts app-level hostnames")
+	}
+	overlay := schemaOf(t, true)
+	if !acceptsNull(at(t, overlay, "apps", "*", "hostnames")) {
+		t.Error("overlay cannot delete hostnames")
+	}
+	if req := at(t, overlay, "apps", "*", "hostnames", "[]")["required"]; req != nil {
+		t.Errorf("overlay entry requires %v", req)
+	}
+}

@@ -554,3 +554,40 @@ func TestReleaseDiffNamesABackupsEncryptChange(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseDiffComposeHostnames(t *testing.T) {
+	makeSide := func(entries string) *ReleaseSide {
+		t.Helper()
+		var m manifest.Manifest
+		raw := `{"project":"demo","network":"demo","apps":{"shop":{"kind":"compose","file":"compose.yml","hostnames":` + entries + `}}}`
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatal(err)
+		}
+		return side(m, oldDigest, "")
+	}
+	a := `{"hostname":"shop.example.com","service":"web","port":8080}`
+	b := `{"hostname":"other.example.com","service":"web","port":8080}`
+	cases := []struct{ name, before, after, change, fields string }{
+		{"add", `[]`, `[` + a + `]`, `ingress: + shop.example.com`, `[{"path":["ingress","shop.example.com"],"after":"web:8080"}]`},
+		{"remove", `[` + a + `]`, `[]`, `ingress: - shop.example.com`, `[{"path":["ingress","shop.example.com"],"before":"web:8080"}]`},
+		{"service", `[` + a + `]`, `[` + strings.Replace(a, `"web"`, `"api"`, 1) + `]`, `ingress: ~ shop.example.com service web:8080 -> api:8080`, `[{"path":["ingress","shop.example.com"],"before":"web:8080","after":"api:8080"}]`},
+		{"port", `[` + a + `]`, `[` + strings.Replace(a, `8080`, `8081`, 1) + `]`, `ingress: ~ shop.example.com service web:8080 -> web:8081`, `[{"path":["ingress","shop.example.com"],"before":"web:8080","after":"web:8081"}]`},
+		{"reordered", `[` + a + `,` + b + `]`, `[` + b + `,` + a + `]`, "", `null`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := ReleaseDiff("shop", makeSide(tc.before), makeSide(tc.after))
+			if d.Same != (tc.change == "") {
+				t.Errorf("Same=%v changes=%v", d.Same, changesOf(d))
+			}
+			if got := strings.Join(changesOf(d), "\n"); got != tc.change {
+				t.Errorf("changes=%q want %q", got, tc.change)
+			}
+			assertDiffJSON(t, d.Fields, tc.fields)
+		})
+	}
+	first := ReleaseDiff("shop", nil, makeSide(`[`+a+`]`))
+	if !first.New {
+		t.Error("first release lost New")
+	}
+}
