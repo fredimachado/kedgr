@@ -334,12 +334,14 @@ func (c *Controller) removalFor(ctx context.Context, actor Actor, req Request) (
 	if err != nil {
 		return nil, err
 	}
+	if err = c.planRemovalRoutes(ctx, req.App, r); err != nil {
+		return nil, err
+	}
 	r.plan.Blockers = slices.Compact(r.plan.Blockers)
 	return r, nil
 }
 
-// removalImage plans the removal of an image app: the bound services that still exist, the volumes its roles name, and its
-// routes and records.
+// removalImage plans the bound services and volumes of an image app.
 func (c *Controller) removalImage(ctx context.Context, req Request, r *removal) error {
 	r.plan.Kind = "image"
 	if c.engine() == nil {
@@ -384,7 +386,13 @@ func (c *Controller) removalImage(ctx context.Context, req Request, r *removal) 
 	} else {
 		r.plan.KeptVolumes = volumes
 	}
-	if r.routes, err = c.Store.IngressRoutes(ctx, req.App); err != nil {
+	return nil
+}
+
+// planRemovalRoutes plans removal or release of the app's stored routes and DNS records.
+func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *removal) error {
+	var err error
+	if r.routes, err = c.Store.IngressRoutes(ctx, app); err != nil {
 		return err
 	}
 	if len(r.routes) == 0 {
@@ -393,7 +401,7 @@ func (c *Controller) removalImage(ctx context.Context, req Request, r *removal) 
 	sy, err := c.publishSync(ctx, manifest.Manifest{}, "", false)
 	if err == nil {
 		var ip IngressPlan
-		if ip, _, _, err = sy.plan(ctx, nil, ownedBy(req.App), false); err == nil {
+		if ip, _, _, err = sy.plan(ctx, nil, ownedBy(app), false); err == nil {
 			r.plan.Ingress = ip.Changes
 			r.plan.Blockers = append(r.plan.Blockers, ip.Conflicts...)
 		}

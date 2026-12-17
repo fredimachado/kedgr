@@ -2,8 +2,10 @@ package deploy
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"reflect"
 	"slices"
@@ -17,6 +19,7 @@ import (
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
 
@@ -1041,4 +1044,292 @@ func TestRemoveFailsWhenPlannedVolumeHasNoRecordedHost(t *testing.T) {
 	if claims, err := f.store.Claims(ctx); err != nil || !slices.Contains(claims, claim) {
 		t.Fatalf("claim %+v was lost; claims=%+v err=%v", claim, claims, err)
 	}
+}
+
+const composeRemoveHost = "compose.example.com"
+const composeRemoveTarget = "http://shop-test-db-database-1:80"
+
+// The Compose release and Docker inventory are real removal fixtures; route rows describe an earlier publication.
+type composeIngressRemovalFixture struct {
+	*ingressFixture
+	c                  *Controller
+	runner             *fakeCompose
+	docker             *composeDocker
+	tunnelID, recordID string
+}
+
+func newComposeIngressRemovalFixture(t *testing.T, adopted bool) *composeIngressRemovalFixture {
+	t.Helper()
+	c, s, runner, docker := composeRemoveFixture(t, false)
+	f := newIngressFixtureWithStore(t, s)
+	c.Project = "shop"
+	c.CloudflareURL = f.ctrl.CloudflareURL
+	tunnel := f.cf.AddTunnel("shop-test", true)
+	cfg, err := json.Marshal(rulesOf(rule(composeRemoveHost, composeRemoveTarget), rule("", "http_status:404")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cf.SetConfig(tunnel, cfg)
+	record := f.cf.AddRecord(f.zone, cloudflare.DNSRecord{Type: "CNAME", Name: composeRemoveHost, Content: cloudflare.TunnelTarget(tunnel), Proxied: true, Comment: cloudflare.RecordComment(c.id())})
+	op, _, err := s.Admit(context.Background(), state.Admission{RequestID: "seed-compose-ingress", ActorID: "admin", Kind: "ingress", App: "ingress", PublicRequest: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetIngress(context.Background(), op.ID, state.IngressState{AccountID: ingressAccount, APITokenSecret: ingressSecret, TunnelID: tunnel, TunnelName: "shop-test", DNS: true}); err != nil {
+		t.Fatal(err)
+	}
+	prior := ""
+	if adopted {
+		prior = teamComment
+	}
+	row := state.IngressRoute{Hostname: composeRemoveHost, App: "db", Role: "database", Service: composeRemoveTarget, ZoneID: f.zone, DNSRecordID: record, RouteCreated: !adopted, DNSCreated: !adopted, DNSPriorComment: prior}
+	if err := s.SetIngressRoute(context.Background(), op.ID, row); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(context.Background(), op.ID, state.Outcome{State: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+	down := runner.onDown
+	runner.onDown = func(r engine.ComposeRun) { f.calls.add("compose down " + r.Project); down(r) }
+	f.calls.reset()
+	return &composeIngressRemovalFixture{ingressFixture: f, c: c, runner: runner, docker: docker, tunnelID: tunnel, recordID: record}
+}
+func (f *composeIngressRemovalFixture) plan() *RemovePlan {
+	f.t.Helper()
+	p, err := f.c.Plan(context.Background(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{RequestID: "remove-preview", Kind: "remove", App: "db", DryRun: true}})
+	if err != nil || p.Remove == nil {
+		f.t.Fatalf("remove preview %+v, %v", p, err)
+	}
+	return p.Remove
+}
+func TestRemoveComposePlansAndDeletesOwnedIngress(t *testing.T) {
+	f := newComposeIngressRemovalFixture(t, false)
+	ctx := context.Background()
+	rows, err := f.store.IngressRoutes(ctx, "db")
+	if err != nil || len(rows) != 1 || !rows[0].RouteCreated || !rows[0].DNSCreated {
+		t.Fatalf("owned route setup %+v, %v", rows, err)
+	}
+	history, err := f.store.History(ctx, "db")
+	if err != nil || len(history) != 1 || history[0].ID < 1 {
+		t.Fatalf("release setup %+v, %v", history, err)
+	}
+	before := f.cf.Snapshot()
+	p := f.plan()
+	t.Logf("removal preview ingress: %+v", p.Ingress)
+	want := []IngressChange{{Hostname: composeRemoveHost, App: "db", Role: "database", Route: "remove", DNS: "remove", Previous: composeRemoveTarget}}
+	if !reflect.DeepEqual(p.Ingress, want) {
+		t.Errorf("Compose dry run ingress %+v, want %+v", p.Ingress, want)
+	}
+	if len(p.Blockers) != 0 || !slices.Equal(p.KeptVolumes, []string{"shop-test-db_data"}) {
+		t.Errorf("Compose removal plan %+v", p)
+	}
+	if !reflect.DeepEqual(before, f.cf.Snapshot()) || len(downRuns(f.runner)) != 0 {
+		t.Error("dry run wrote Cloudflare or brought down the project")
+	}
+	if _, err := f.store.OperationForRequest(ctx, "remove-preview"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("preview recorded an operation: %v", err)
+	}
+	op := removeCompose(t, f.c, f.store, "remove-owned-compose", true, nil)
+	if op.State != "succeeded" {
+		t.Fatalf("remove %s: %s", op.State, op.Err)
+	}
+	if got := describeRules(f.tunnelConfig(f.tunnelID)); !slices.Equal(got, []string{"||http_status:404"}) {
+		t.Errorf("owned route survived Compose removal: %v", got)
+	}
+	if records := f.cf.Records(f.zone); len(records) != 0 {
+		t.Errorf("owned DNS survived Compose removal: %+v", records)
+	}
+	rows, err = f.store.IngressRoutes(ctx, "db")
+	if err != nil || len(rows) != 0 {
+		t.Errorf("stored route rows survived: %+v %v", rows, err)
+	}
+	calls := f.calls.all()
+	put, del, down := f.calls.index("cloudflare PUT /accounts/"), f.calls.index("cloudflare DELETE /zones/"), f.calls.index("compose down ")
+	if put < 0 || del < 0 || down < 0 || put >= down || del >= down {
+		t.Errorf("route and DNS must be deleted before ComposeDown: %v", calls)
+	}
+	if len(downRuns(f.runner)) != 1 || !slices.Equal(f.docker.projectVolumes, []string{"shop-test-db_data"}) {
+		t.Errorf("down/retained volumes: %+v / %v", downRuns(f.runner), f.docker.projectVolumes)
+	}
+	after, err := f.store.History(ctx, "db")
+	if err != nil || !reflect.DeepEqual(history, after) {
+		t.Errorf("removal changed release history: %+v %v", after, err)
+	}
+	if _, err := f.store.Applied(ctx, "db"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("removed app still applied: %v", err)
+	}
+}
+
+func TestRemoveComposeReleasesAdoptedIngress(t *testing.T) {
+	f := newComposeIngressRemovalFixture(t, true)
+	ctx := context.Background()
+	p := f.plan()
+	if len(p.Ingress) != 1 || p.Ingress[0].Route != "release" || p.Ingress[0].DNS != "release" {
+		t.Errorf("adopted Compose removal must release its resources: %+v", p.Ingress)
+	}
+	op := removeCompose(t, f.c, f.store, "release-compose", true, nil)
+	if op.State != "succeeded" {
+		t.Fatalf("remove %s: %s", op.State, op.Err)
+	}
+	if got := describeRules(f.tunnelConfig(f.tunnelID)); !slices.Equal(got, []string{composeRemoveHost + "||" + composeRemoveTarget, "||http_status:404"}) {
+		t.Errorf("adopted rule was deleted: %v", got)
+	}
+	records := f.cf.Records(f.zone)
+	if len(records) != 1 || records[0].ID != f.recordID || records[0].Comment != teamComment || !records[0].Proxied || records[0].Content != cloudflare.TunnelTarget(f.tunnelID) {
+		t.Errorf("adopted record was not restored: %+v", records)
+	}
+	if rows, err := f.store.IngressRoutes(ctx, "db"); err != nil || len(rows) != 0 {
+		t.Errorf("adopted route rows remain: %+v %v", rows, err)
+	}
+	if f.calls.count("cloudflare DELETE ") != 0 {
+		t.Errorf("adopted resources were deleted: %v", f.calls.all())
+	}
+}
+func TestRemoveComposeBlocksWhenIngressCannotBeRead(t *testing.T) {
+	for _, path := range []string{"config", "dns"} {
+		t.Run(path, func(t *testing.T) {
+			f := newComposeIngressRemovalFixture(t, false)
+			ctx := context.Background()
+			before := f.cf.Snapshot()
+			containers := slices.Clone(f.docker.containers)
+			rows, err := f.store.IngressRoutes(ctx, "db")
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("route setup %+v %v", rows, err)
+			}
+			release, err := f.store.Applied(ctx, "db")
+			if err != nil || release.ID < 1 {
+				t.Fatalf("release setup %+v %v", release, err)
+			}
+			prefix := "/accounts/" + ingressAccount + "/cfd_tunnel/" + f.tunnelID + "/configurations"
+			if path == "dns" {
+				prefix = "/zones/" + f.zone + "/dns_records"
+			}
+			f.cf.FailRequests("GET", prefix, http.StatusServiceUnavailable)
+			p := f.plan()
+			if !slices.Contains(p.Blockers, string(errCloudflareUnavailable)) {
+				t.Errorf("unreadable ingress did not block Compose removal: %+v", p)
+			}
+			op := removeCompose(t, f.c, f.store, "blocked-compose", true, nil)
+			if op.State != "failed" || op.Err != string(errCloudflareUnavailable) {
+				t.Errorf("unreadable ingress removal state=%s error=%q", op.State, op.Err)
+			}
+			if len(downRuns(f.runner)) != 0 || !reflect.DeepEqual(containers, f.docker.containers) {
+				t.Errorf("unreadable ingress brought the project down: %v", f.calls.all())
+			}
+			after, err := f.store.Applied(ctx, "db")
+			if err != nil || after.ID != release.ID {
+				t.Errorf("unreadable ingress forgot the release: %+v %v", after, err)
+			}
+			current, err := f.store.IngressRoutes(ctx, "db")
+			if err != nil || !reflect.DeepEqual(current, rows) {
+				t.Errorf("unreadable ingress forgot route rows: %+v %v", current, err)
+			}
+			snapshot := f.cf.Snapshot()
+			if snapshot.ConfigPuts != before.ConfigPuts || snapshot.RecordWrites != before.RecordWrites || !reflect.DeepEqual(snapshot.Configs, before.Configs) || !reflect.DeepEqual(snapshot.Records, before.Records) {
+				t.Error("unreadable ingress changed Cloudflare resources")
+			}
+			f.cf.ClearFailures()
+			op = removeCompose(t, f.c, f.store, "retry-compose", true, nil)
+			if op.State != "succeeded" {
+				t.Fatalf("retry %s: %s", op.State, op.Err)
+			}
+			if records := f.cf.Records(f.zone); len(records) != 0 {
+				t.Errorf("successful retry retained DNS: %+v", records)
+			}
+		})
+	}
+}
+
+// Other projects may use the same Compose service name on this daemon.
+type composeRemovalProjects struct {
+	*composeDocker
+	otherProject string
+	other        []engine.ComposeContainer
+}
+
+func (d composeRemovalProjects) ComposeContainers(ctx context.Context, project string) ([]engine.ComposeContainer, error) {
+	if project == d.otherProject {
+		return slices.Clone(d.other), nil
+	}
+	return d.composeDocker.ComposeContainers(ctx, project)
+}
+func TestComposeIngressRemovalKeepsOtherEnvironment(t *testing.T) {
+	t.Run("other app and project", func(t *testing.T) {
+		f := newComposeIngressRemovalFixture(t, false)
+		ctx := context.Background()
+		peer := engine.ComposeContainer{ID: "peer-container", Service: "database", Name: "other-prod-db-database-1", State: "running", Number: 1}
+		docker := composeRemovalProjects{f.docker, "other-prod-db", []engine.ComposeContainer{peer}}
+		f.c.Engine = docker
+		f.c.Hosts = hostOf(docker)
+		cfg := f.tunnelConfig(f.tunnelID)
+		cfg.Ingress = append(cfg.Ingress[:len(cfg.Ingress)-1], cloudflare.Rule{Hostname: "peer.example.com", Service: "http://other-prod-db-database-1:80"}, cloudflare.Rule{Service: "http_status:404"})
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.cf.SetConfig(f.tunnelID, raw)
+		peerMark := cloudflare.RecordComment(scope.ID{Project: "other", Environment: "prod"})
+		record := cloudflare.DNSRecord{Type: "CNAME", Name: "peer.example.com", Content: cloudflare.TunnelTarget(f.tunnelID), Proxied: true, Comment: peerMark}
+		peerID := f.cf.AddRecord(f.zone, record)
+		peerRow := state.IngressRoute{Hostname: "peer.example.com", App: "peer", Role: "database", Service: "http://other-prod-db-database-1:80", RouteCreated: true, DNSCreated: true, ZoneID: f.zone, DNSRecordID: peerID}
+		seedOwnedRoute(t, f.ingressFixture, peerRow)
+		if got := f.plan().Ingress; len(got) != 1 || got[0].Hostname != composeRemoveHost {
+			t.Errorf("removal plans another app's hostname: %+v", got)
+		}
+		op := removeCompose(t, f.c, f.store, "remove-with-peer", true, nil)
+		if op.State != "succeeded" {
+			t.Fatalf("remove %s: %s", op.State, op.Err)
+		}
+		if got := describeRules(f.tunnelConfig(f.tunnelID)); !slices.Equal(got, []string{"peer.example.com||http://other-prod-db-database-1:80", "||http_status:404"}) {
+			t.Errorf("other project's rule changed: %v", got)
+		}
+		rows, err := f.store.IngressRoutes(ctx, "peer")
+		if err != nil || !reflect.DeepEqual(rows, []state.IngressRoute{peerRow}) {
+			t.Errorf("other app's row changed: %+v %v", rows, err)
+		}
+		found := false
+		for _, r := range f.cf.Records(f.zone) {
+			if r.ID == peerID {
+				found = true
+				if r.Comment != peerMark || r.Content != record.Content {
+					t.Errorf("other environment's record changed: %+v", r)
+				}
+			}
+		}
+		if !found {
+			t.Error("other environment's record was deleted")
+		}
+		got, err := docker.ComposeContainers(ctx, "other-prod-db")
+		if err != nil || !reflect.DeepEqual(got, []engine.ComposeContainer{peer}) {
+			t.Errorf("other project changed: %+v %v", got, err)
+		}
+	})
+	t.Run("record now belongs to another environment", func(t *testing.T) {
+		f := newComposeIngressRemovalFixture(t, false)
+		ctx := context.Background()
+		records := f.cf.Records(f.zone)
+		if len(records) != 1 {
+			t.Fatal("expected one record")
+		}
+		record := records[0]
+		record.Comment = cloudflare.RecordComment(scope.ID{Project: "other", Environment: "prod"})
+		if _, err := f.api.UpdateDNSRecord(ctx, f.zone, record.ID, record); err != nil {
+			t.Fatal(err)
+		}
+		f.calls.reset()
+		p := f.plan()
+		if len(p.Ingress) != 1 || p.Ingress[0].Route != "remove" || p.Ingress[0].DNS != "" {
+			t.Errorf("foreign DNS must be left alone: %+v", p.Ingress)
+		}
+		op := removeCompose(t, f.c, f.store, "remove-foreign-dns", true, nil)
+		if op.State != "succeeded" {
+			t.Fatalf("remove %s: %s", op.State, op.Err)
+		}
+		if got := f.cf.Records(f.zone); !reflect.DeepEqual(got, []cloudflare.DNSRecord{record}) {
+			t.Errorf("foreign environment's DNS changed: %+v", got)
+		}
+		if f.calls.count("cloudflare DELETE /zones/") != 0 || f.calls.count("cloudflare PUT /zones/") != 0 {
+			t.Errorf("foreign DNS was written: %v", f.calls.all())
+		}
+	})
 }
