@@ -4,7 +4,7 @@ Flags:
   --project VALUE       Select the project
   --config VALUE        Use this CLI configuration file
   --json                Print output as JSON
-  --context VALUE       Select a configured project and environment as PROJECT/ENV
+  --context VALUE       Select PROJECT/ENV and its linked manifest directory; --manifest-dir overrides it
   --lock-wait VALUE     Time to wait for a deploy lock held by an operation or run
   --dry-run             Preview what would happen without making changes
   --diff                Compare the applied and planned fields

@@ -25,6 +25,65 @@ func TestConfigValidateContextHelpIsScoped(t *testing.T) {
 	}
 }
 
+func TestContextHelpDocumentsSupportedForms(t *testing.T) {
+	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	code, out, errs := runCLI("help", "context")
+	if code != 0 || errs != "" {
+		t.Fatalf("context help exit %d, stderr %q", code, errs)
+	}
+	for _, want := range []string{
+		"kedgr context link [--manifest-dir DIR] [--replace]",
+		"kedgr context unlink --project PROJECT",
+		"kedgr context list [--config FILE] [--check] [--tree | --json]",
+		"kedgr context current --context PROJECT/ENV",
+		"Replace the project's linked directory",
+		"config.json uses config.links.json",
+		"--tree --json is not supported",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("context help missing %q", want)
+		}
+	}
+	for _, sub := range []string{"link", "unlink", "list", "current"} {
+		code, named, errs := runCLI("help", "context", sub)
+		otherCode, direct, otherErrs := runCLI("context", sub, "--help")
+		if code != 0 || otherCode != 0 || errs != "" || otherErrs != "" || named != direct {
+			t.Errorf("%s help differs: %d %q %q; %d %q %q", sub, code, named, errs, otherCode, direct, otherErrs)
+		}
+	}
+}
+
+func TestContextHelpMatchesSelectorRollout(t *testing.T) {
+	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	commands := commandHelpArgs()
+	for _, key := range []string{"context", "config", "server"} {
+		delete(commands, key) // Parent help contains several command forms.
+	}
+	commands["server list"] = []string{"help", "server", "list"}
+	for _, sub := range []string{"drain", "activate", "remove"} {
+		commands["server "+sub] = []string{"help", "server", sub}
+	}
+	supported := []string{"context current", "config validate", "deploy", "apply", "ps", "logs", "server list"}
+	for _, key := range supported {
+		if _, ok := commands[key]; !ok {
+			t.Fatalf("missing help case %s", key)
+		}
+	}
+	for key, args := range commands {
+		code, out, errs := runCLI(args...)
+		if code != 0 || errs != "" {
+			t.Fatalf("%s help exit %d, stderr %q", key, code, errs)
+		}
+		got := strings.Contains(out, "--context")
+		if want := slices.Contains(supported, key); got != want {
+			t.Errorf("%s help advertises --context = %t, want %t", key, got, want)
+		}
+	}
+	if got := commandFlagDescriptions(t, []string{"help", "deploy"})["--context"]; !strings.Contains(got, "linked manifest directory") {
+		t.Errorf("deploy --context help does not explain linked manifest directory: %q", got)
+	}
+}
+
 func TestPublicCommandHelp(t *testing.T) {
 	var calls atomic.Int32
 	server := countingAgent(&calls)

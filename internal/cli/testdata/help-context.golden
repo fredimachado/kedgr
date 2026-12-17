@@ -1,0 +1,50 @@
+usage: kedgr context <subcommand> [flags]
+usage: kedgr context add --project PROJECT -e ENV --url URL --token-env VAR [--host LABEL] [--save-token] [--config FILE]
+Flags:
+  --config VALUE     Update this CLI configuration file
+  -e VALUE           Environment of the context to add (required)
+  --host VALUE       Display label for grouping this context in the UI
+  --project VALUE    Select the project
+  --save-token       Read the token and save it in the credential store
+  --token-env VALUE  Name of the environment variable that holds the token
+  --url VALUE        Agent URL for this context
+  -h, --help         Show this help
+usage: kedgr context current --context PROJECT/ENV [--config FILE] [--json]
+       kedgr context current [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--json]
+Flags:
+  --config VALUE        Use this CLI configuration file
+  --context VALUE       Select a configured project and environment as PROJECT/ENV
+  -e VALUE              Select the environment (defaults to KEDGR_ENV)
+  --json                Print output as JSON
+  --manifest-dir VALUE  Read the manifest from this directory
+  --project VALUE       Select the project
+  -h, --help            Show this help
+usage: kedgr context link [--manifest-dir DIR] [--replace] [--config FILE]
+Flags:
+  --config VALUE        Use this CLI configuration file
+  --manifest-dir VALUE  Find kedgr.yml here or in this directory's .kedgr folder
+  --replace             Replace the project's linked directory
+  -h, --help            Show this help
+usage: kedgr context list [--config FILE] [--check] [--tree | --json]
+Flags:
+  --check         Ask each agent to confirm its project and environment
+  --config VALUE  Use this CLI configuration file
+  --json          Print output as JSON
+  --tree          Group contexts by agent URL and show linked directories
+  -h, --help      Show this help
+usage: kedgr context remove --project PROJECT -e ENV [--config FILE] [--delete-token]
+Flags:
+  --config VALUE   Update this CLI configuration file
+  --delete-token   Delete the stored token before removing the context
+  -e VALUE         Environment of the context to remove (required)
+  --project VALUE  Select the project
+  -h, --help       Show this help
+usage: kedgr context unlink --project PROJECT [--config FILE]
+Flags:
+  --config VALUE   Use this CLI configuration file
+  --project VALUE  Select the project
+  -h, --help       Show this help
+Links remember one manifest directory per project beside the selected configuration.
+config.json uses config.links.json.
+--tree lists contexts by agent URL; --check also discovers hosted names.
+--tree --json is not supported.

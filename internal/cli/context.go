@@ -62,6 +62,7 @@ func runContext(args []string, out, errout io.Writer) int {
 					return code
 				}
 			}
+			fmt.Fprintln(out, "Links remember one manifest directory per project beside the selected configuration.\nconfig.json uses config.links.json.\n--tree lists contexts by agent URL; --check also discovers hosted names.\n--tree --json is not supported.")
 			return 0
 		}
 	}

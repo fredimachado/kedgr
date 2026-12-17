@@ -15,8 +15,8 @@ Three words come up in every command:
 
 - A **project** is one manifest (`project: todo`).
 - An **environment** is one target of it, such as `prod` or `dev`. Every command
-  that talks to an agent names one with `-e prod`, or reads `KEDGR_ENV`. There
-  is no default, and a missing `-e` exits `2`.
+  that talks to an agent selects one with `-e prod` or `KEDGR_ENV`, or uses
+  `--context shop/prod` on supported commands. There is no default environment.
 - An **app** is one thing Kedgr runs. `kind: image` is a Swarm service made from
   a registry image. `kind: compose` is a Compose project made from a Compose
   file in the repository.
@@ -130,6 +130,48 @@ token once. The person gives it to the agent process through the environment
 entry's token variable shown by `kedgr context list`. `kedgr mcp` reads only
 that variable. To request a deploy, use a `deploy`-scoped agent token. A
 `read`-scoped token can only inspect.
+
+## Selecting a context
+
+A context holds a project, environment, agent URL and token variable. A link
+remembers one local manifest directory for a project, shared by its environments.
+Run `kedgr context link` in the checkout, or give `--manifest-dir DIR` to start
+its search there. It reads `kedgr.yml`, else `.kedgr/kedgr.yml`, and saves the
+absolute directory containing the manifest. A bad root manifest stops the search.
+Repeat linking succeeds without rewriting; a different directory needs `--replace`.
+
+The selected configuration owns the links file beside it. `config.json` uses
+`config.links.json`; `work.json` uses `work.links.json`; `team.conf` uses
+`team.conf.links.json`. It contains project names and directories, never tokens.
+`kedgr context unlink --project shop` removes only that association. Contexts
+and tokens remain. A link can exist before a context does.
+
+Only `context current`, `config validate`, `deploy`, `apply`, `ps`, `logs` and `server list`
+accept `--context PROJECT/ENV`. It requires a configured pair and overrides
+`KEDGR_ENV`. Do not combine it with `-e` or `--project`, or repeat it.
+`config validate`, `deploy` and `apply` use the linked manifest directory even
+inside another checkout. `--manifest-dir DIR` overrides it for that invocation.
+The manifest must name the selected project. A stale link stops the command;
+relink from the right checkout with `--replace`. There is no local fallback.
+`config validate --config FILE` is allowed only with `--context`.
+
+`context current --context` needs no checkout or token and refuses `--manifest-dir`.
+Ordinary `context current` keeps that flag; `--manifest-dir ""` disables discovery.
+Remote reads need no checkout. A broken links file does not stop them.
+An alias cannot select a target with `--context`. Words after `--` in an expanded
+alias reach the remote command unchanged.
+
+`kedgr context list --tree` groups contexts by complete agent URL and shows
+linked directories or `unlinked`, plus orphaned links. It makes no requests.
+Add `--check` for identity checks and hosted discovery. A hosted name without a
+local context is `unconfigured`; it gets no status check with another credential.
+`--tree --json` exits 2. Flat text and JSON keep their existing formats.
+
+An explicit-context deploy or apply prints one banner on stderr before its first
+request, including when redirected. It names the pair, full agent URL, directory,
+checkout revision when available and recorded `--commit` when given. Read it
+before continuing. JSON stdout stays machine-readable. The UI picker shows the
+highlighted context's directory or `unlinked`; `c` on a dashboard returns to it.
 
 ## Writing the manifest
 
@@ -370,6 +412,11 @@ A deploy refused because the lock is held names the holder and the reason.
 Someone froze deploys on purpose. Report it and do not release the lock.
 
 ## MCP or CLI
+
+MCP selection requires an explicit `-e ENV` and its own token variable.
+MCP does not use project links or `--context`. Use `--manifest-dir DIR` for its
+local files. It never falls back to a saved admin token. Keep these selection
+rules separate from the CLI context workflow.
 
 Read tools such as `list_resources` and `describe_resource` identify the
 Kedgr MCP server. Prefer them for inspecting an environment. If
