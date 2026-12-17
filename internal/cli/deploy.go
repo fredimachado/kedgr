@@ -833,7 +833,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 	}
 	f.project = target.Project
 	u, token, prefix := target.Base, target.Token, target.Prefix
-	if key, ok := changeKey(cmd, f.pos); ok && !slices.Contains(readOnlyCommands, key) {
+	if key, ok := changeKey(cmd, f.pos); ok && !slices.Contains(readOnlyCommands, key) && len(f.contexts) == 0 {
 		printBanner(errout, scope.ID{Project: f.project, Environment: f.env}, "at "+u.String(), f.envFromVariable, !f.json)
 	}
 	if cmd == "destroy" && f.confirm != (scope.ID{Project: f.project, Environment: f.env}).String() {
@@ -991,6 +991,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			if !manifestMatchesTarget(errout, f.dir, req.Manifest.Project, target.Project) {
 				return 2
 			}
+			printCheckoutBanner(errout, f, target, co)
 			warnCheckout(errout, f.commit, co)
 			if e := refuseLocalChanges(ctx, client, target, req.Manifest.Protected, co); e != nil {
 				fmt.Fprintln(errout, e)
@@ -1031,6 +1032,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			fmt.Fprintln(errout, e)
 			return 1
 		}
+		printCheckoutBanner(errout, f, target, co)
 		warnCheckout(errout, f.commit, co)
 		if e := agentclient.CheckAgentVersion(ctx, client, target, *m); e != nil {
 			printRefusal(errout, terminalSafe(e.Error()), !f.json)

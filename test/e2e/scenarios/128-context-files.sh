@@ -36,6 +36,11 @@ services:
     image: $REG/e2e/web@$WEB_V1_DIGEST
     environment:
       LOCATION: \${LOCATION}
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: 2s
+      timeout: 2s
+      retries: 3
 YML
 cp "$checkout/.kedgr/kedgr.yml" "$files/base.yml" || exit 1
 cp "$checkout/.kedgr/compose/sample.yml" "$files/compose.yml" || exit 1
@@ -349,5 +354,118 @@ jq -e 'type == "array" and length == 1 and .[0].app_key == "sample"' <<< "$out" 
 out=$("$BIN" config validate -e "$ENVN" --manifest-dir "$linked" 2>&1); code=$?
 expect_code "ordinary validation of the checkout" 0 "$code" "$out"
 expect_location "ordinary exec reads the app" hidden second
+# The banner identifies the checkout supplying the files, independently of the commit recorded on the release.
+for repo in "$checkout" "$second"; do
+  git -C "$repo" init -q || die "initialize checkout"
+  git -C "$repo" config user.name fixture || die "configure checkout name"
+  git -C "$repo" config user.email fixture@example.com || die "configure checkout email"
+  git -C "$repo" add -A || die "stage checkout files"
+  git -C "$repo" commit -q -m "Commit context fixture" || die "commit checkout files"
+done
+linked_head=$(git -C "$checkout" rev-parse HEAD) || die "read linked revision"
+second_head=$(git -C "$second" rev-parse HEAD) || die "read second revision"
+[ -n "$linked_head" ] && [ -n "$second_head" ] && [ "$linked_head" != "$second_head" ] || die "checkout revisions must differ"
+agent_url=$(jq -er --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].environments[$e].url' "$cfg") || die "read full agent URL"
+cd "$second" || exit 1
+checkout_banner() {
+  local name=$1 source=$2 revision=$3 recorded=$4 code count banner want
+  shift 4
+  "$BIN" "$@" --context "$PROJECT/$ENVN" --config "$cfg" >"$files/banner.out" 2>"$files/banner.err"; code=$?
+  expect_code "$name" 0 "$code" "$(cat "$files/banner.err")"
+  count=$(awk '/^kedgr:/ {n++} END {print n+0}' "$files/banner.err") || die "count captured banners"
+  expect_eq "$name prints exactly one banner" 1 "$count"
+  banner=$(sed -n '/^kedgr:/p' "$files/banner.err") || die "read captured banner"
+  want="kedgr: $PROJECT/$ENVN at $agent_url from $source revision $revision"
+  [ -z "$recorded" ] || want="$want recording $recorded"
+  expect_eq "$name identifies the selected checkout" "$want" "$banner"
+  expect_not_contains "$name keeps the banner off stdout" "$(cat "$files/banner.out")" "kedgr:"
+}
+checkout_banner "linked banner from second checkout" "$linked" "$linked_head" "" deploy sample --dry-run
+checkout_banner "override banner" "$second/.kedgr" "$second_head" "" deploy sample --manifest-dir "$second/.kedgr" --dry-run
+checkout_banner "recorded commit banner" "$linked" "$linked_head" "$second_head" deploy sample --commit "$second_head" --dry-run
+expect_contains "different recorded commit warns once" "$(cat "$files/banner.err")" "warning: --commit $second_head is not HEAD ($linked_head)"
+expect_eq "one recorded commit warning" 1 "$(grep -c '^warning: --commit ' "$files/banner.err")"
+for form in tag digest compose batch apply; do
+  case $form in
+    tag) args=(deploy web --version v1) ;;
+    digest) args=(deploy web --version "$WEB_V1_DIGEST") ;;
+    compose) args=(deploy sample) ;;
+    batch) args=(deploy --version v1) ;;
+    apply) args=(apply) ;;
+  esac
+  checkout_banner "$form JSON banner" "$linked" "$linked_head" "" "${args[@]}" --dry-run --json
+  jq -e -s 'length == 1' "$files/banner.out" >/dev/null || die "$form stdout is not one JSON document"
+done
+
+# A valid source reaches an unreachable agent. The same profile with a missing source stops locally.
+unreachable="$files/unreachable.json"
+jq --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].environments[$e].url = "http://127.0.0.1:1"' "$cfg" > "$unreachable" || die "create unreachable profile"
+out=$("$BIN" context link --config "$unreachable" --manifest-dir "$linked" 2>&1); code=$?
+expect_code "link unreachable profile" 0 "$code" "$out"
+"$BIN" deploy sample --context "$PROJECT/$ENVN" --config "$unreachable" --dry-run >"$files/unreachable.out" 2>"$files/unreachable.err"; code=$?
+expect_code "valid source reports agent failure" 1 "$code" "$(cat "$files/unreachable.err")"
+expect_contains "agent failure diagnostic" "$(cat "$files/unreachable.err")" "agent connection failed"
+expect_eq "agent failure still prints one banner" 1 "$(awk '/^kedgr:/ {n++} END {print n+0}' "$files/unreachable.err")"
+
+# Recheck the recorder through its established link before proving absence for a missing checkout.
+hook_reset || die "reset recorder for missing checkout"
+out=$("$BIN" ps --context "$PROJECT/$ENVN" --config "$recorder" 2>&1); code=$?
+expect_code "banner recorder control refuses HTTP 204" 1 "$code" "$out"
+expect_contains "banner recorder control diagnostic" "$out" "HTTP 204"
+recorded=$(hook_requests) || die "list banner recorder control"
+jq -e --arg path "$prefix/apps" 'length == 1 and .[0].method == "GET" and .[0].path == $path' <<< "$recorded" >/dev/null || die "banner recorder control differs: $recorded"
+hook_reset || die "reset banner recorder control"
+empty_recorder
+mv "$linked" "$checkout/missing" || die "move linked checkout"
+for profile in "$unreachable" "$recorder"; do
+  "$BIN" deploy sample --context "$PROJECT/$ENVN" --config "$profile" --dry-run >"$files/missing.out" 2>"$files/missing.err"; code=$?
+  expect_code "missing checkout refuses locally" 1 "$code" "$(cat "$files/missing.err")"
+  expect_contains "missing checkout names local source" "$(cat "$files/missing.err")" "linked manifest directory $linked is unavailable"
+  expect_eq "missing checkout prints no prepared banner" 0 "$(awk '/^kedgr:/ {n++} END {print n+0}' "$files/missing.err")"
+done
+empty_recorder
+show_health() {
+  local state
+  state=$("$BIN" ps --context "$PROJECT/$ENVN" --config "$cfg" --json 2>"$files/health.err") || die "read actual app health"
+  jq -e '[.[] | select(.app_key == "sample") | .roles[].replicas[] | select(.state == "running" and .health == "healthy")] | length == 1' <<< "$state" >/dev/null || die "sample health is not visible: $state"
+  pass "$1"
+}
+show_health "app health is visible with a missing checkout"
+mv "$checkout/missing" "$linked" || die "restore linked checkout"
+show_health "app health is visible with the linked checkout restored"
+out=$("$BIN" context unlink --project "$PROJECT" --config "$cfg" 2>&1); code=$?
+expect_code "unlink before independent health check" 0 "$code" "$out"
+show_health "app health is visible without a project link"
+cp "$files/links.original" "$files/config.links.json" || die "restore fixture link"
+
+# Declining a protected batch after its field previews keeps the same single header and records no deployment.
+{ printf 'protected: true\n'; cat "$linked/kedgr.yml"; } > "$files/protected.yml" || die "prepare protected manifest"
+cp "$files/protected.yml" "$linked/kedgr.yml" || die "write protected manifest"
+git -C "$checkout" add -A || die "stage protected fixture"
+git -C "$checkout" commit -q -m "Protect context fixture" || die "commit protected fixture"
+protected_head=$(git -C "$checkout" rev-parse HEAD) || die "read protected revision"
+sample_before=$(history_json sample) || die "read sample history before confirmation"
+web_before=$(history_json web) || die "read web history before confirmation"
+cat > "$files/confirmation.json" <<'JSON'
+[
+  {"wait_text":"Proceed with this deploy? [y/N]","timeout":"90s"},
+  {"snapshot":"confirmation"},
+  {"type":"n"},
+  {"keys":["enter"]},
+  {"expect_exit":1}
+]
+JSON
+cat > "$files/confirmation.sh" <<SH
+exec "$BIN" deploy --context "$PROJECT/$ENVN" --config "$cfg" --version v1 --diff 2>"$files/confirmation.err"
+SH
+out=$("$TUI_BIN" --command "bash \"$files/confirmation.sh\"" \
+  --script "$files/confirmation.json" --out "$files/confirmation" --size 160x60 --timeout 120s --redact-env KEDGR_ADMIN_TOKEN 2>&1); code=$?
+expect_code "protected context batch reaches confirmation and declines" 0 "$code" "$out"
+expect_eq "protected confirmation prints one banner" 1 "$(awk '/^kedgr:/ {n++} END {print n+0}' "$files/confirmation.err")"
+expect_eq "protected confirmation keeps the prepared revision" "kedgr: $PROJECT/$ENVN at $agent_url from $linked revision $protected_head" "$(sed -n '/^kedgr:/p' "$files/confirmation.err")"
+sample_after=$(history_json sample) || die "read sample history after confirmation"
+web_after=$(history_json web) || die "read web history after confirmation"
+expect_eq "declining the batch records no sample deploy" "$sample_before" "$sample_after"
+expect_eq "declining the batch records no web deploy" "$web_before" "$web_after"
 echo "context files duration: $((SECONDS - started))s"
 finish

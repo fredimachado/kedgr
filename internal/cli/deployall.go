@@ -198,6 +198,7 @@ func runDeployAll(ctx context.Context, f commandFlags, target *agentclient.Targe
 		return 1
 	}
 	client := newDeploymentHTTPClient()
+	printCheckoutBanner(errout, f, target, co)
 	warnCheckout(errout, f.commit, co)
 	if len(tags) == 0 || m.Protected {
 		if e := refuseLocalChanges(ctx, client, target, m.Protected, co); e != nil {

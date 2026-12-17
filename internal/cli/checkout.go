@@ -12,7 +12,22 @@ import (
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
 	"kedgr/internal/gitcheck"
+	"kedgr/internal/scope"
 )
+
+func printCheckoutBanner(errout io.Writer, f commandFlags, target *agentclient.Target, co gitcheck.Checkout) {
+	if len(f.contexts) == 0 {
+		return
+	}
+	where := "at " + target.Base.String() + " from " + f.dir
+	if co.Head != "" {
+		where += " revision " + co.Head
+	}
+	if f.commit != "" {
+		where += " recording " + f.commit
+	}
+	writeBanner(errout, scope.ID{Project: target.Project, Environment: target.Env}, target.Redact(where), false, !f.json)
+}
 
 // warnCheckout tells the operator, before a deploy is sent, what the checkout says: which files have local changes, and that
 // --commit names another commit than HEAD. given is the --commit the operator gave, "" for none.

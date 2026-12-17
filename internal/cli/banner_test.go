@@ -8,12 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"kedgr/internal/agentclient"
+	"kedgr/internal/api"
 )
 
 // expectedReadOnlyCommands is the approved set that must print no banner. It is independent of production's
@@ -221,3 +223,186 @@ func (w writeCatch) Write(p []byte) (int, error) {
 
 // Ensure *os.File stays the type stderrTerminal recognises in production (compile-time reminder for tests).
 var _ = os.Stderr
+
+func requireCheckoutBanner(t *testing.T, errs, url, dir, head, commit string) {
+	t.Helper()
+	want := "kedgr: demo/dev at " + url + " from " + terminalSafe(dir)
+	if head != "" {
+		want += " revision " + head
+	}
+	if commit != "" {
+		want += " recording " + terminalSafe(commit)
+	}
+	var lines []string
+	for _, line := range strings.Split(errs, "\n") {
+		if strings.HasPrefix(line, "kedgr:") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 || lines[0] != want {
+		t.Fatalf("checkout banner lines %q, want exactly %q (stderr %q)", lines, want, errs)
+	}
+}
+
+func TestContextBannerPrecedesEveryAgentRequest(t *testing.T) {
+	stampCLI(t, "v1.0.0")
+	forceStderrTerminal(t, true)
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		protected bool
+	}{
+		{"tag", []string{"deploy", "api", "--version", "stable"}, false},
+		{"digest", []string{"deploy", "api", "--version", digest}, false},
+		{"compose", []string{"deploy", "web"}, false},
+		{"batch", []string{"deploy", "--version", "api=" + digest}, false},
+		{"apply", []string{"apply"}, false},
+		{"protected preview", []string{"deploy", "api", "--version", "v1"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var banners atomic.Int32
+			var calls atomic.Int32
+			agent := &fakeDeployAgent{protected: tc.protected, mixedPlans: true}
+			base := "min_version: 0.9.0\n" + contextCheckoutManifest
+			if tc.protected {
+				base = "protected: true\n" + base
+			}
+			cfg, dir, head := contextDeployFixture(t, contextCheckoutFiles(base, "linked"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if n := banners.Load(); n != 1 {
+					t.Errorf("request %s %s preceded the complete checkout banner: %d banners", r.Method, r.URL.Path, n)
+				}
+				if strings.HasSuffix(r.URL.Path, "/agent") {
+					fmt.Fprintf(w, `{"project":"demo","environment":"dev","version":"v1.0.0","protected":%t,"effective_protected":%t}`, tc.protected, tc.protected)
+				} else if strings.HasSuffix(r.URL.Path, "/apply") {
+					fmt.Fprint(w, `{"changes":[]}`)
+				} else {
+					agent.serve(w, r)
+				}
+			}))
+			info, err := agentclient.InspectTarget(agentclient.ChoiceValue{Value: cfg}, agentclient.Selector{Project: "demo", Environment: "dev"}, "--context")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "kedgr: demo/dev at " + info.URL.Value + " from " + dir + " revision " + head + "\n"
+			var out, errs bytes.Buffer
+			writer := writeCatch{Writer: &errs, onWrite: func(p []byte) {
+				if string(p) == want {
+					banners.Add(1)
+				}
+			}}
+			args := append(slices.Clone(tc.args), "--context", "demo/dev", "--config", cfg, "--dry-run")
+			if code := Run(args, &out, writer); code != 0 {
+				t.Fatalf("exit %d: %s", code, errs.String())
+			}
+			requireCheckoutBanner(t, errs.String(), info.URL.Value, dir, head, "")
+			if calls.Load() == 0 {
+				t.Fatal("positive control sent no requests")
+			}
+		})
+	}
+}
+
+func TestContextBannerDistinguishesCheckoutAndRecordedCommit(t *testing.T) {
+	agent := &fakeDeployAgent{}
+	cfg, dir, head := contextDeployFixture(t, contextCheckoutFiles(contextCheckoutManifest, "linked"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		agent.serve(w, r)
+	}))
+	const recorded = "1234567"
+	code, out, errs := contextRun(cfg, "deploy", "web", "--commit", recorded)
+	if code != 0 {
+		t.Fatalf("exit %d: %s %s", code, out, errs)
+	}
+	info, err := agentclient.InspectTarget(agentclient.ChoiceValue{Value: cfg}, agentclient.Selector{Project: "demo", Environment: "dev"}, "--context")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireCheckoutBanner(t, errs, info.URL.Value, dir, head, recorded)
+	if strings.Count(errs, "warning: --commit "+recorded+" is not HEAD ("+head+")") != 1 {
+		t.Fatalf("warning: %q", errs)
+	}
+	var sent api.DeployRequest
+	bodies := sentBodies(t, agent)
+	if len(bodies) != 1 || json.Unmarshal([]byte(bodies[0]), &sent) != nil || sent.Commit != recorded {
+		t.Fatalf("recorded commit: %v", bodies)
+	}
+}
+
+func TestContextBannerWorksWithoutARevision(t *testing.T) {
+	agent := &fakeDeployAgent{}
+	server := httptest.NewServer(http.HandlerFunc(agent.serve))
+	t.Cleanup(server.Close)
+	cfg := ingressCLIConfig(t, server.URL)
+	dir := writeAliasDir(t, versionsManifest)
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"demo": dir}); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := contextRun(cfg, "deploy", "api", "--version", digest, "--commit", "1234567", "--dry-run")
+	if code != 0 {
+		t.Fatalf("exit %d: %s %s", code, out, errs)
+	}
+	requireCheckoutBanner(t, errs, server.URL, dir, "", "1234567")
+}
+
+func TestContextBannerKeepsJSONAndSecretsSafe(t *testing.T) {
+	forceStderrTerminal(t, false)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answerCapablePolicy(w, r) {
+			return
+		}
+		fmt.Fprint(w, `{"app":"api","roles":["web"]}`)
+	}))
+	t.Cleanup(server.Close)
+	url := server.URL + "/test-token/prefix"
+	cfg := ingressCLIConfig(t, url)
+	dir := writeAliasDir(t, versionsManifest)
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"demo": dir}); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := contextRun(cfg, "deploy", "api", "--version", digest, "--commit", "record\x1b[2K\x85value", "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("exit %d: %s %s", code, out, errs)
+	}
+	requireCheckoutBanner(t, errs, server.URL+"/[redacted]/prefix", dir, "", "record\x1b[2K\x85value")
+	var document map[string]any
+	if err := json.Unmarshal([]byte(out), &document); err != nil {
+		t.Fatalf("stdout is not one JSON document: %v: %q", err, out)
+	}
+	if strings.Contains(out+errs, "test-token") || strings.Contains(out+errs, "\x1b") || strings.Contains(out+errs, "\x85") || strings.Contains(out, "kedgr:") {
+		t.Fatalf("unsafe output: %q %q", out, errs)
+	}
+}
+
+func TestContextBatchPrintsOneCheckoutBanner(t *testing.T) {
+	for _, protected := range []bool{false, true} {
+		for _, preview := range []bool{false, true} {
+			t.Run(fmt.Sprintf("protected=%t/fields=%t", protected, preview), func(t *testing.T) {
+				agent, original := fieldProjectFixture(t, protected)
+				dir, cfg := original[6], original[4]
+				if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"demo": dir}); err != nil {
+					t.Fatal(err)
+				}
+				args := []string{"deploy", "--version", "api=v1", "--dry-run"}
+				if preview {
+					args = append(args, "--diff")
+				}
+				code, out, errs := contextRun(cfg, args...)
+				if code != 0 {
+					t.Fatalf("exit %d: %s %s", code, out, errs)
+				}
+				data, err := os.ReadFile(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				parsed, err := agentclient.ParseConfig(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireCheckoutBanner(t, errs, parsed.Projects["demo"].Environments["dev"].URL, filepath.Clean(dir), "", "")
+				if len(sentBodies(t, agent)) < 3 {
+					t.Fatal("batch did not preview every app")
+				}
+			})
+		}
+	}
+}

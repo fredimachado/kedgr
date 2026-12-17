@@ -27,6 +27,10 @@ func printBanner(errout io.Writer, id scope.ID, where string, fromVariable, huma
 	if !stderrTerminal(errout) {
 		return
 	}
+	writeBanner(errout, id, where, fromVariable, human)
+}
+
+func writeBanner(errout io.Writer, id scope.ID, where string, fromVariable, human bool) {
 	s := styleFor(errout, human)
 	line := s.paint(toneAccent, "kedgr:") + " " + s.paint(toneBold, terminalSafe(id.String())) + " " + s.paint(toneMuted, terminalSafe(where))
 	if fromVariable {

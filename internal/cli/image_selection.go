@@ -530,6 +530,7 @@ func runSingleTagDeploy(ctx context.Context, client *http.Client, target *agentc
 		fmt.Fprintln(errout, err)
 		return 1
 	}
+	printCheckoutBanner(errout, f, target, co)
 	warnCheckout(errout, f.commit, co)
 	if m.Protected && len(co.Changed) != 0 {
 		fmt.Fprintf(errout, "the manifest has local changes: commit them first: %s\n", terminalSafe(strings.Join(co.Changed, ", ")))
