@@ -233,10 +233,10 @@ func decorate(node map[string]any, path string) {
 		node["items"] = map[string]any{"type": "string", "enum": []string{"onetimepin"}}
 	case "ingress.cloudflare.access.policies.<name>.emails":
 		node["uniqueItems"] = true
-		node["items"] = map[string]any{"type": "string", "format": "email", "pattern": `^[^\s()<>@]+@` + strings.TrimPrefix(strings.ReplaceAll(hostnamePattern.String(), "a-z", "a-zA-Z"), "^")}
+		node["items"] = map[string]any{"type": "string", "format": "email", "pattern": `^[^\s()<>@]+@` + strings.TrimPrefix(accessDomainPattern.String(), "^")}
 	case "ingress.cloudflare.access.policies.<name>.email_domains":
 		node["uniqueItems"] = true
-		node["items"] = map[string]any{"type": "string", "pattern": strings.ReplaceAll(hostnamePattern.String(), "a-z", "a-zA-Z"), "maxLength": 253}
+		node["items"] = map[string]any{"type": "string", "pattern": accessDomainPattern.String(), "maxLength": 253}
 	case "apps.<name>.roles.<role>.access", "apps.<name>.hostnames[].access":
 		node["pattern"] = identifier.String()
 	}
