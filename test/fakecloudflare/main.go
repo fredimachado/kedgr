@@ -179,6 +179,13 @@ func newMux(f *cftest.Fake, statePath string, logw io.Writer) http.Handler {
 // that sends it.
 func controlPlane(f *cftest.Fake) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("DELETE /_fake/access/apps/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !f.DeleteAccessApp(r.PathValue("id")) {
+			writeError(w, http.StatusNotFound, "unknown Access application")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"id": r.PathValue("id")})
+	})
 	mux.HandleFunc("GET /_fake/state", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, f.Snapshot())
 	})

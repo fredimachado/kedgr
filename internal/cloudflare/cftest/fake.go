@@ -32,17 +32,21 @@ type Fake struct {
 	ConfigPuts   int
 	RecordWrites int
 
-	mu          sync.Mutex
-	faults      []fault // checked in order before each request, under mu
-	seq         int
-	tunnels     map[string]cloudflare.Tunnel
-	tunnelOrder []string
-	configs     map[string]json.RawMessage
-	versions    map[string]int
-	zones       map[string]cloudflare.Zone
-	zoneOrder   []string
-	records     map[string][]cloudflare.DNSRecord // by zone id, in creation order
-	writes      []Write                           // successful API changes and refused requests, in order
+	mu           sync.Mutex
+	faults       []fault // checked in order before each request, under mu
+	seq          int
+	tunnels      map[string]cloudflare.Tunnel
+	tunnelOrder  []string
+	configs      map[string]json.RawMessage
+	versions     map[string]int
+	zones        map[string]cloudflare.Zone
+	zoneOrder    []string
+	records      map[string][]cloudflare.DNSRecord // by zone id, in creation order
+	writes       []Write                           // successful API changes and refused requests, in order
+	organization json.RawMessage
+	providers    map[string]json.RawMessage
+	apps         map[string]json.RawMessage
+	policies     map[string]json.RawMessage
 
 	// tokenExpires is when the verify endpoints say the token expires. The zero time means no expiry.
 	tokenExpires time.Time
@@ -51,8 +55,8 @@ type Fake struct {
 }
 
 // Write is one change the API made, or one request an injected fault refused, in the order they happened. Kind is
-// tunnel_create, config_put, record_create, record_update, record_delete or injected_failure. Target names the tunnel,
-// the record or the status the change concerns.
+// a tunnel, configuration, DNS or Access mutation, or injected_failure. Target names the affected object
+// (the name for tunnel and DNS creation), or the status of an injected failure. Path includes its exact account or zone.
 type Write struct {
 	Seq    int    `json:"seq"`
 	At     string `json:"at"`
@@ -71,18 +75,26 @@ type Snapshot struct {
 	ConfigPuts   int                               `json:"config_puts"`
 	RecordWrites int                               `json:"record_writes"`
 	Writes       []Write                           `json:"writes"`
+	Organization json.RawMessage                   `json:"organization"`
+	Providers    map[string]json.RawMessage        `json:"identity_providers"`
+	Apps         map[string]json.RawMessage        `json:"access_apps"`
+	Policies     map[string]json.RawMessage        `json:"access_policies"`
 }
 
 // New returns an empty account that accepts only token and belongs to accountID.
 func New(token, accountID string) *Fake {
 	return &Fake{
-		Token:     token,
-		AccountID: accountID,
-		tunnels:   map[string]cloudflare.Tunnel{},
-		configs:   map[string]json.RawMessage{},
-		versions:  map[string]int{},
-		zones:     map[string]cloudflare.Zone{},
-		records:   map[string][]cloudflare.DNSRecord{},
+		Token:        token,
+		AccountID:    accountID,
+		tunnels:      map[string]cloudflare.Tunnel{},
+		configs:      map[string]json.RawMessage{},
+		versions:     map[string]int{},
+		zones:        map[string]cloudflare.Zone{},
+		records:      map[string][]cloudflare.DNSRecord{},
+		organization: json.RawMessage(`{"auth_domain":"fixture.cloudflareaccess.com","session_duration":"24h"}`),
+		providers:    map[string]json.RawMessage{},
+		apps:         map[string]json.RawMessage{},
+		policies:     map[string]json.RawMessage{},
 	}
 }
 
@@ -276,9 +288,21 @@ func (f *Fake) Snapshot() Snapshot {
 		ConfigPuts:   f.ConfigPuts,
 		RecordWrites: f.RecordWrites,
 		Writes:       append([]Write{}, f.writes...),
+		Organization: append(json.RawMessage(nil), f.organization...),
+		Providers:    cloneAccess(f.providers),
+		Apps:         cloneAccess(f.apps),
+		Policies:     cloneAccess(f.policies),
 	}
 	for _, id := range f.tunnelOrder {
-		s.Tunnels = append(s.Tunnels, f.tunnels[id])
+		tunnel := f.tunnels[id]
+		if tunnel.Connections != nil {
+			tunnel.Connections = append([]cloudflare.Connection{}, tunnel.Connections...)
+		}
+		if tunnel.DeletedAt != nil {
+			deleted := *tunnel.DeletedAt
+			tunnel.DeletedAt = &deleted
+		}
+		s.Tunnels = append(s.Tunnels, tunnel)
 	}
 	for id, raw := range f.configs {
 		s.Configs[id] = append(json.RawMessage(nil), raw...)
@@ -349,6 +373,10 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	p := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/client/v4"), "/"), "/")
 	switch {
+	case len(p) >= 4 && p[0] == "accounts" && p[2] == "access":
+		if f.ownAccount(w, p[1]) {
+			f.access(w, r, p[3:])
+		}
 	case len(p) == 3 && p[0] == "user" && p[1] == "tokens" && p[2] == "verify":
 		if allow(w, r, http.MethodGet) {
 			f.writeVerify(w)
