@@ -209,7 +209,10 @@ What trips people up:
   `kedgr deploy APP -e ENV`. `kedgr apply -e ENV` changes environment
   settings only.
 - Kedgr does not publish a role's `port` on the host. For public traffic,
-  set the role's `hostnames` and `port` for managed ingress. See
+  an image role uses `hostnames` and `port`. A Compose app uses app-level
+  `hostnames` entries with `hostname`, `service` and the container `port`;
+  do not add a manual Cloudflare rule for a declared Compose hostname. The
+  Compose keys are unreleased, so both CLI and agent must include them. See
   `kedgr docs ingress` and run `kedgr ingress apply -e ENV` to set up the
   environment's connector.
 - **A new key needs `min_version`.** When the manifest uses a key that only a
@@ -223,6 +226,14 @@ For a Compose app's file:
 - Join the environment network yourself. Declare it as external with
   `name: ${KEDGR_NETWORK}` and give the service the alias other apps use.
   Kedgr does not add it.
+- For a published service, preflight checks the rendered service exists,
+  wants at least one replica and joins the shared network before `up`. A
+  sibling service on that network does not count.
+- A hostname routes to the lowest-numbered running replica's canonical name,
+  normally `<compose-project>-<service>-<n>`, or explicit `container_name`,
+  on the app's placed server. The Compose project defaults to
+  `<project>-<environment>-<app>` unless `project_name` overrides it. One
+  selected running replica serves the hostname; scaling does not load-balance.
 - Read manifest variables as `${NAME}`. Kedgr writes them to the project's
   `.env` file.
 - Do not publish a port on all interfaces, and do not use `build:`. Both are
@@ -340,6 +351,18 @@ When an image deploy ends `rolled_back`, Kedgr has put the previous release
 back and checked it. A Compose deploy has no automatic rollback. Tell the person the
 reason and the evidence, and propose the fix. To go back on purpose, use
 `kedgr rollback APP -e ENV --dry-run`, then without `--dry-run`.
+
+Compose hostnames publish after the readiness hold. Before `ingress apply`,
+a deploy keeps its release and warns that publication is held. If publication
+fails after readiness, the project and its applied release stay, but the
+operation fails. Read the failure, fix its cause, then redeploy or run
+`kedgr ingress apply -e ENV` to repair it. Outside reachability checks only
+warn; `deploy.verify: false` skips them, not the readiness hold or preflight.
+
+Managed ingress keeps unrelated manual rules and records. Matching declared
+routes are adopted and released when removed. With `dns: false`, supply DNS
+yourself. `remove` and `destroy` delete owned Compose routes and DNS before
+bringing the project down, and release adopted resources.
 
 A deploy refused because the lock is held names the holder and the reason.
 Someone froze deploys on purpose. Report it and do not release the lock.
