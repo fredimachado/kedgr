@@ -37,4 +37,4 @@
 │ 3 apps · 1 healthy · 1 unhealthy                                                                                     │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  ● connected │ 🔒 locked by ci: migrating │ backup failed │ 1 pending                                    updated 0s ago 
-↑/k up • enter open • R restart • b roll back • / filter • a scope • ? help • q quit                                    
+↑/k up • enter open • R restart • b roll back • / filter • a scope • ? help • q quit • c contexts                       

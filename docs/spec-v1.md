@@ -224,7 +224,7 @@ apps:
 
 An environment is one named target of a project, such as `dev` or `prod`, with its overlay, secrets and tokens. It is placed on exactly one agent as a **hosted environment** (`project/environment`). Two projects may both have `prod`; one project may have several environments on one agent. Each hosted environment owns its state, key, tokens, protected flag, network, every Docker object labelled with both names, and every Docker name it has claimed.
 
-- **No default environment.** Every command that needs an environment takes `-e <name>`, or else `$KEDGR_ENV` from the shell when `-e` is not given. A given `-e` wins, including an empty one. `context add` and `context remove`, `agent token`, `state-restore` and `mcp` do not read `KEDGR_ENV`. A command that needs an environment and has neither is rejected, except `ui`, which can choose a configured context at startup. The CLI picks the project with `--project`, else the `project` of `kedgr.yml` in the manifest directory, else the only project that has that environment; an environment several projects have is refused with a message that names them.
+- **No default environment.** Without `--context` on the supported commands listed in the CLI section, every command that needs an environment takes `-e <name>`, or else `$KEDGR_ENV` from the shell when `-e` is not given. A given `-e` wins, including an empty one. `context add` and `context remove`, `agent token`, `state-restore` and `mcp` do not read `KEDGR_ENV`. A command that needs an environment and has neither is rejected, except `ui`, which can choose a configured context at startup. The CLI picks the project with `--project`, else the `project` of `kedgr.yml` in the manifest directory, else the only project that has that environment; an environment several projects have is refused with a message that names them.
 - **Protected environments.** An overlay can set `protected: true`, typically for production. A protected environment admits only an image digest on deploy, and holds changes requested by AI agents until a person approves them. The human admin CLI may resolve a tag first and submit that digest. It refuses a deploy from a checkout whose manifest or Compose files have local changes.
 
 ```yaml
@@ -981,7 +981,7 @@ The CLI is the complete interface; the TUI and the MCP server are two other ways
 
 ### CLI
 
-Every command that targets one environment through a resolved CLI context needs `-e <env>`, or else `$KEDGR_ENV` when `-e` is not given, except that `ui` can choose a configured context at startup; most of those also take `--json`. A given `-e` wins, including an empty one. `setup` has its own flags and reads `KEDGR_ENV` the same way: it installs or upgrades the agent over SSH or on the server, creates or updates a CLI context, and contacts the agent to verify (`doctor` or `/healthz`). Other commands (`context`, `config schema`, `version`, `docs`, `agent token`, `state-restore`, `mcp`) each have their own flags; `context current` also reads `KEDGR_ENV` to inspect the selected target offline. `context list --check` instead checks every configured entry using its own URL and credential, and takes no environment selector. A command that talks to an agent reads the CLI configuration: the file `--config <file>` names, else the file `KEDGR_CONFIG` names, else `kedgr/config.json` in the user configuration directory (`os.UserConfigDir()`: `$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%AppData%` on Windows). The file is `projects.<project>.environments.<env>` with `url`, `token_env` and an optional display label, `host`. It never holds a token. A label starts with an ASCII letter or digit and has at most 63 characters. The remaining characters may also be dots, underscores or hyphens. Older CLIs refuse a file containing `host`. The project comes from `--project`, else the `project` of `kedgr.yml` in the manifest directory, else the only project that has the environment. An invalid `$KEDGR_ENV` is refused with `KEDGR_ENV is not a valid environment` and exit 2. A missing file fails a command that needs a context with exit 1 and says there is no context yet (`kedgr setup` writes one, or add it with `kedgr context add`). A file that exists but cannot be read fails with `cannot read config` and the path. Exit `0` indicates success. A command failure or a recorded `failed`, `rolled_back`, `interrupted`, or `recovery_required` operation exits `1`. Invalid usage exits `2`. An AI agent's change held for approval exits `3` (see "Approval for AI agents on protected environments"). An unknown outcome after admission exits `4`. A local Ctrl-C exits `130`. Interactive `exec -i` and `run -i` forward the remote command's exit code.
+Without `--context` on the supported commands below, every command that targets one environment through a resolved CLI context needs `-e <env>`, or else `$KEDGR_ENV` when `-e` is not given, except that `ui` can choose a configured context at startup; most of those also take `--json`. A given `-e` wins, including an empty one. `setup` has its own flags and reads `KEDGR_ENV` the same way: it installs or upgrades the agent over SSH or on the server, creates or updates a CLI context, and contacts the agent to verify (`doctor` or `/healthz`). Other commands (`context`, `config schema`, `version`, `docs`, `agent token`, `state-restore`, `mcp`) each have their own flags; `context current` also reads `KEDGR_ENV` to inspect the selected target offline. `context list --check` instead checks every configured entry using its own URL and credential, and takes no environment selector. A command that talks to an agent reads the CLI configuration: the file `--config <file>` names, else the file `KEDGR_CONFIG` names, else `kedgr/config.json` in the user configuration directory (`os.UserConfigDir()`: `$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%AppData%` on Windows). The file is `projects.<project>.environments.<env>` with `url`, `token_env` and an optional display label, `host`. It never holds a token. A label starts with an ASCII letter or digit and has at most 63 characters. The remaining characters may also be dots, underscores or hyphens. Older CLIs refuse a file containing `host`. The project comes from `--project`, else the `project` of `kedgr.yml` in the manifest directory, else the only project that has the environment. An invalid `$KEDGR_ENV` is refused with `KEDGR_ENV is not a valid environment` and exit 2. A missing file fails a command that needs a context with exit 1 and says there is no context yet (`kedgr setup` writes one, or add it with `kedgr context add`). A file that exists but cannot be read fails with `cannot read config` and the path. Exit `0` indicates success. A command failure or a recorded `failed`, `rolled_back`, `interrupted`, or `recovery_required` operation exits `1`. Invalid usage exits `2`. An AI agent's change held for approval exits `3` (see "Approval for AI agents on protected environments"). An unknown outcome after admission exits `4`. A local Ctrl-C exits `130`. Interactive `exec -i` and `run -i` forward the remote command's exit code.
 
 A `deploy --dry-run --detailed-exitcode` requests field comparisons for one app or the project. It cannot be combined with `--adopt`. Project previews continue after a comparison fails; failure takes precedence over changes. JSON retains the preview document shape, with `exit: 0` for each successfully planned app.
 
@@ -994,7 +994,79 @@ A `deploy --dry-run --detailed-exitcode` requests field comparisons for one app 
 | `4` | The outcome of an admitted operation is unknown. |
 | `5` | A detailed deploy preview succeeded and found a new or changed app. |
 
-On a terminal's stderr, a mutating remote command prints `kedgr: <project>/<environment> at <agent URL>` after the target is resolved and before any request, and `setup` prints `kedgr: <project>/<environment> on <host>` (or `on this server` with `--local`) after the command line and manifest are checked and before the first step. Dry runs print it too. When `$KEDGR_ENV` chose the environment, the line ends with ` (environment from KEDGR_ENV)`. With stderr not a terminal, nothing is printed; `--json` stdout is unchanged.
+#### Explicit context selection and local links
+
+Exactly `context current`, `config validate`, `deploy`, `apply`, `ps`, `logs` and
+`server list` accept `--context PROJECT/ENV`. The pair must exist in the selected
+configuration. It supplies both names and wins over `KEDGR_ENV`, even an invalid
+value. Repeating it, mixing it with `-e` or `--project`, or giving an invalid pair
+exits 2 before configuration, credentials or agent access. Commands using the
+shared change-flag parser, such as `restart` and `config show`, report
+`--context is not a flag of KEY` for an unsupported selector and exit 2 before
+configuration or credentials. Other parsers also refuse it with exit 2, but the
+wording differs. The shared read parser reports `unknown flag --context` when
+the command does not support it, including `describe`, `stats`, `df` and
+`checks accept public_ports`. The last form also prints usage. Local commands
+can report `unknown flag --context`, `flag provided but not defined: -context`,
+or `unknown argument --context`, depending on the command. Positional usage and
+forbidden arguments after `--` are checked before target resolution. An alias
+cannot select a target with `--context`.
+Words after `--` in an expanded alias reach the remote command unchanged.
+
+`kedgr context link [--manifest-dir DIR] [--replace]` searches `kedgr.yml`, then
+`.kedgr/kedgr.yml`, starting in the current directory or `DIR`. A present root
+manifest wins; an unreadable, malformed or invalid one stops the search. Two
+absent candidates produce an error naming both. It saves the absolute native
+directory containing the manifest, keyed by project. The same directory succeeds
+without rewriting. A different directory requires `--replace`; refusal names
+both paths. Every failed link preserves the previous file. A link can exist
+before a context and never makes a target eligible.
+
+The selected configuration determines the adjacent links file. Remove one final
+`.json` suffix without regard to case, then append `.links.json`. Thus
+`config.json` uses `config.links.json`, `work.json` uses `work.links.json`, and
+`team.conf` uses `team.conf.links.json`. Its entire contents map project names to
+absolute directories. Existing configuration, token, manifest and agent request
+formats are unchanged. `context unlink --project NAME` removes only that link;
+an absent link succeeds with an already-unlinked message. Contexts and tokens
+remain. Orphaned links can be removed with this command.
+
+`config validate`, `deploy` and `apply` with `--context` use the linked directory
+even inside another checkout. An explicit `--manifest-dir DIR` overrides it for
+that invocation only. Both sources require the selected manifest project.
+Missing, unreadable or mismatched inputs stop before the first agent request.
+There is no working-directory fallback. A stale link names the directory and
+gives relinking guidance. `config validate --config FILE` is allowed only with
+`--context`; ordinary validation remains independent of CLI configuration.
+
+`context current --context` needs neither checkout nor credentials and refuses
+`--manifest-dir`. Ordinary `context current` keeps that flag; an explicitly
+empty `--manifest-dir ""` disables discovery. The three supported remote reads
+need no checkout. A malformed or unreadable links file cannot break ordinary
+remote commands, explicit-context remote reads, `context current`, flat listing
+or dashboard access. Commands requiring links preserve a failed file.
+An unavailable checkout, an unreachable agent and an unhealthy app have separate
+diagnostics. Invalid usage exits 2; file or agent failures exit 1.
+
+`context list --tree [--check]` groups contexts by complete agent URL, preserving
+path prefixes, with host labels and a directory or `unlinked` per pair. Orphaned
+links appear separately. Offline tree output sends no requests. With `--check`,
+each configured entry uses its own credential for identity checks, read at most
+once for the whole listing including hosted discovery. Hosted names without a
+local context at that URL are `unconfigured`, never status-checked using another
+context's credential. `--tree --json` exits 2. Existing flat text and JSON formats
+are unchanged.
+
+An explicit-context `deploy` or `apply` prints one banner on stderr before its
+first request, even with redirected stderr. It identifies the selected pair,
+full agent URL, absolute directory, checkout revision when available and recorded
+`--commit` when given. Dry runs print it too. JSON stdout remains machine-readable.
+Checkout warnings, protection, previews and confirmation keep their meanings.
+Explicit-context forms include `kedgr deploy [APP] --context PROJECT/ENV
+[--manifest-dir DIR] [flags]` and `kedgr apply --context PROJECT/ENV
+[--manifest-dir DIR] [--commit COMMIT] [--dry-run] [--json]`.
+
+On a terminal's stderr, a mutating remote command prints `kedgr: <project>/<environment> at <agent URL>` after the target is resolved and before any request, and `setup` prints `kedgr: <project>/<environment> on <host>` (or `on this server` with `--local`) after the command line and manifest are checked and before the first step. Dry runs print it too. When `$KEDGR_ENV` chose the environment, the line ends with ` (environment from KEDGR_ENV)`. Without an explicit `--context`, redirected stderr gets no banner; `--json` stdout is unchanged.
 
 In human-readable mode, longer waits show a delayed spinner on stderr. These include non-streaming reads, selected agent requests and preflights, setup steps, credential and secret operations, backups, job runs, cancellation, approvals and operation followers. Animation requires a supported terminal at least 30 columns wide. Short waits stay quiet. Results, steps, tables and records go to stdout, so `kedgr deploy ... > result.txt` shows progress while the file receives plain text. The CLI decides colour independently for each stream. An eligible terminal can show colour at any width. `NO_COLOR` turns colour off while the spinner still animates. Status words stay readable on dumb or unsupported terminals. A redirected stream or a `--json` capture never receives a progress frame. Only deploy and rollback followers with terminal stderr may request `?progress=1` on the events URL for role rollout milestones. Pipe output keeps its existing event names. `--json` retains exactly one object per command shape without terminal controls. The agent stream reads operation state before each event batch, drains committed numbered rows to exhaustion, then writes the synthetic terminal frame. After a stream drop, the CLI retries status transport errors for up to two minutes starting at the first status GET, including the time spent on requests and backoff. A `running` response resumes the stream with `Last-Event-ID` set to the last complete numbered frame. After a terminal status, the CLI performs one bounded replay if delivery is incomplete. The recorded status still controls the result if replay fails. An expired budget, a refusal, or an invalid status response before a known terminal state exits `4`. Ctrl-C exits `130` and stops the local follower. Both paths print the operation ID and scoped `diagnostics` and `cancel` commands because the admitted operation may continue. Rollback scripts must inspect the exit code and confirm the recorded result. Shell `||` runs for every nonzero exit, including `4` and `130`.
 
@@ -1004,15 +1076,16 @@ Flags are checked before anything is sent. A read command refuses an unknown fla
 
 **Versions.** A manifest's `min_version` is checked three times: by the CLI when it loads the manifest (`config validate` too, with no server), by the CLI against the agent's version before it sends a request that carries the manifest, and by the agent. Each refuses a manifest that needs a newer release than the one doing the check. A development build on either side skips the check. A deploy or an ingress apply that an older agent refuses as invalid gets one more line when that agent runs an older release than the CLI: `the agent runs an older release than this CLI; upgrade it with kedgr setup`.
 
-Every command goes through the agent's API except `setup`, which runs over SSH or on the server, `migrate`, which prepares and cleans up servers over SSH besides calling both agents' APIs, neither of which has an MCP tool, and `context`, which edits the CLI configuration on this machine.
+Every command goes through the agent's API except `setup`, which runs over SSH or on the server, `migrate`, which prepares and cleans up servers over SSH besides calling both agents' APIs, neither of which has an MCP tool, and local `context` commands. Only `context list --check` contacts agents.
 
 The scoped doctor response has `checks` and, when a store is available, an additive `key_id` naming its active state key. An older agent may omit the ID. For a valid ID, the CLI checks the expected local key-copy filename and warns if it is absent; it does not read the file. In text mode the warning goes to stdout. With `--json`, stdout remains the agent's report and the warning goes to stderr. The warning does not change the exit code.
 
 | Command | Purpose | Changes things |
 | --- | --- | --- |
-| `ps` | Apps, roles, replicas, health, running version | No |
+| `ps [--context PROJECT/ENV]` | Apps, roles, replicas, health, running version | No |
+| `server list [--context PROJECT/ENV]` | List the agent's cluster servers with the selected context's credential; needs no checkout | No |
 | `describe <app>` | Full detail for one app, including its last deploys and job results, and how it differs from its applied release | No |
-| `logs <app>` | Tail or follow logs; `--tail N`, `--follow` (or `-f`), `--since`, `--grep`, `--role`, `--replica` | No |
+| `logs <app> [--context PROJECT/ENV]` | Tail or follow logs; `--tail N`, `--follow` (or `-f`), `--since`, `--grep`, `--role`, `--replica` | No |
 | `stats` | Server and container metrics (with uptime, health and restarts per managed container in current text output); `--server NAME` for one server of the cluster, `--watch` for live (takes precedence over `--since`), `--since DURATION` for the stored samples of that time (at most an hour) | No |
 | `df` | Disk space and Docker disk usage; `--server NAME` for one server of the cluster | No |
 | `history <app>` | Deploy records, with the reason of each failed deploy; a deploy from local changes is marked `(modified)` next to its commit. `--diff <release id> [<release id>]` prints what a release changes compared with another (see "Release diff") | No |
@@ -1021,7 +1094,7 @@ The scoped doctor response has `checks` and, when a store is available, an addit
 | `doctor` | Checks the agent and its version, the host, root disk, Docker and its API version, Swarm manager, the shared network, the managed tunnel when configured, Compose, each registry password that a deployed image app pulls with and the Cloudflare API token when managed ingress is set up (see Health checks), the deploy lock, each peer, the secrets of each alert channel (Telegram, webhook) when alerts need them, the heartbeat when it is configured, each backup, the overlay helper when a service probe needs it, apps that are deployed but no longer in the manifest, each deployed app's drift from its release (a warning), the Compose services whose logs have no size limit, telemetry when configured, whether Docker can enforce memory limits (`memory_limit`, shown only when it cannot), the TCP ports that listen on a public address and that containers publish (`public_ports`), a pending reboot (`reboot_required`), and each cluster server's `kedgr node` state (`servers`, warning on `behind` and critical on any fault). Drift, Compose log limits, `memory_limit`, `public_ports`, `reboot_required`, and a `behind` `servers` check only warn, and never make the doctor exit 1. It prints the CLI's version and the agent's, and a note when the agent runs a different release than the CLI | No |
 | `version` | Prints the CLI's version and platform; `--json` for JSON. It needs no agent | No |
 | `audit` | Who changed what and when | No |
-| `config show`, `config validate` | Print or check the merged manifest | No |
+| `config show`, `config validate [--context PROJECT/ENV]` | Print or check the merged manifest | No |
 | `config schema [--overlay]`, `docs [section]` | Print the manifest's JSON Schema (draft-07; with `--overlay`, the schema of an overlay, where no key is required), or the reference of the manifest keys. Both are built into the CLI: they need no agent, no manifest and no `-e` | No |
 | `backup list [--backup <name>]` | Backups in object storage: key, size, checksum and when each finished (`read` scope) | No |
 | `ingress status` | Tunnel health, connectors, hostnames and DNS records, with managed ingress | No |
@@ -1035,14 +1108,16 @@ The scoped doctor response has `checks` and, when a store is available, an addit
 | `setup` | Prepare a server and install or upgrade the agent, over SSH or locally | Yes |
 | `migrate (--host <user>@<server> \| --server <name>) [--listen <address>:<port>] [--dry-run]`, `migrate --abort`, `migrate --cleanup (--host \| --server) [--dry-run]` | Move an environment to another server: prepare the new server over SSH, stop the apps on the old one, copy the state, key, tokens and local volumes through this machine, and start the same releases on the new one. `--abort` gives a move up before the old server hands over; `--cleanup` removes the moved copy from the old server, or the new server's copy of a move given up, and retires its agent when it was the last environment (a person's `admin` token, never an agent token; see "Moving an environment") | Yes |
 | `context add --project <project> -e <env> --url URL --token-env VAR [--host LABEL] [--save-token]` | Write one project's environment into the CLI configuration. `--host LABEL` sets the display label and `--host ""` removes it. Omit the flag to keep the label. With `--save-token`, save the token in the local credential store. Needs no agent. | Yes |
-| `context current [-e <env>] [--project <project>] [--config <file>] [--manifest-dir <dir>] [--json]` | Show the effective target and sources offline, without credentials | No |
-| `context list [--check]` | With `--check`, verify each configured agent identity and exit 1 if any fails. List the CLI configuration's contexts: project, environment, URL, token variable, whether the variable is set, and whether a token is stored, not stored, or unknown; never a token | No |
+| `context current --context PROJECT/ENV [--config FILE] [--json]`, `context current [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--json]` | Show the effective target and sources offline, without credentials | No |
+| `context list [--tree] [--check]` | Flat text lists project, environment, URL, token variable, whether that variable is set, and stored-token status; it ignores links. With no contexts, flat text prints `no contexts configured` and JSON prints `[]`. Tree output groups pairs by full agent URL and shows linked directories or `unlinked`, credential status and any check result. Orphaned mappings appear under `Orphaned links`, including when no contexts exist. An empty tree prints `no contexts configured` only when neither contexts nor links exist. `--tree --json` exits 2. With `--check`, verify each configured identity using its own credential and exit 1 if any fails; checked trees also discover hosted names without local contexts at that URL. Never print a token value | No |
+| `context link [--manifest-dir DIR] [--replace]` | Save one local manifest directory per project beside the selected configuration | Yes |
+| `context unlink --project NAME` | Remove only the project link, keeping contexts and tokens; repeating succeeds | Yes |
 | `context remove --project <project> -e <env> [--delete-token]` | Remove one context from the CLI configuration; `--delete-token` deletes its stored token first | Yes |
 | `versions <app>` | List the image app's registry tags through `POST images/tags` (human admin, never an agent token). One tag per line, or one JSON document | No |
-| `deploy <app> --version <ref>` | Deploy an image app; a Compose app takes no `--version`. `--dry-run --detailed-exitcode` reports the comparison status. On a protected environment the agent admits only a digest. A human admin may give a tag. Checkout identity is captured before deploy files are read. A switched checkout is refused before resolution or mutation. The CLI then resolves that tag, shows the pinned digest and plan, and asks before admission (default no). CI and agent tokens still give a digest | Yes |
-| `deploy [--version <app>=<ref>]…` | Deploy every app in `depends_on` order and stop at the first failure; `--dry-run --detailed-exitcode` compares every app and reports the aggregate status; an image app given no version keeps the one it runs, and a plain `--version` is for a manifest with one image app (see Deploying every app). Checkout identity is captured once. An interactive protected selection checks every plan before one confirmation. A plain or digest batch submits in order after preflight | Yes |
+| `deploy <app> --version <ref> [--context PROJECT/ENV]` | Deploy an image app; a Compose app takes no `--version`. `--dry-run --detailed-exitcode` reports the comparison status. On a protected environment the agent admits only a digest. A human admin may give a tag. Checkout identity is captured before deploy files are read. A switched checkout is refused before resolution or mutation. The CLI then resolves that tag, shows the pinned digest and plan, and asks before admission (default no). CI and agent tokens still give a digest | Yes |
+| `deploy [--version <app>=<ref>]… [--context PROJECT/ENV]` | Deploy every app in `depends_on` order and stop at the first failure; `--dry-run --detailed-exitcode` compares every app and reports the aggregate status; an image app given no version keeps the one it runs, and a plain `--version` is for a manifest with one image app (see Deploying every app). Checkout identity is captured once. An interactive protected selection checks every plan before one confirmation. A plain or digest batch submits in order after preflight | Yes |
 | `promote <app> --from <env>` | Read the same project's applied source release (the applied pointer, even when a later source operation ended differently), show its id and full digest, and after confirmation submit an ordinary destination deploy of that snapshot with the destination applied id matched at admission. Each environment uses its own token. `--dry-run` and `--dry-run --json` preview without admission | Yes |
-| `apply` | Apply the environment settings of the manifest, such as probes, peers, alerts, destinations and telemetry, without deploying an app; `--dry-run` lists the changes | Yes |
+| `apply [--context PROJECT/ENV]` | Apply the environment settings of the manifest, such as probes, peers, alerts, destinations and telemetry, without deploying an app; `--dry-run` lists the changes | Yes |
 | `rollback <app>` | Return to a previous deploy | Yes |
 | `restart <app>`, `scale <app>` | Restart or change replica count; `scale` is for image apps, and a Compose app is refused (`scale` on an `every_server` image role is refused with `the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server`; `scale ingress` on an `every_server` connector is refused with `the connector runs on every matching server; change its placement instead`) | Yes |
 | `exec <app> [-i] -- <command>` | Run a command in a running container: the role's container for an image app (`--role`), or a service's container for a Compose app (`--service`, which may be left out when the app has one service); with `-i`, an interactive session (see "Interactive sessions"), and the exit code is the command's own | Yes |
@@ -1079,6 +1154,8 @@ Without `-e`, `ui` opens a single eligible configured context or offers a picker
 
 Configured rows are grouped by the `host` label or the validated agent URL with its path prefix. A row shows managed app health and the most recent operation named in the bounded audit history. A failed inventory read shows `health unknown`. An empty audit shows `no operations`, and an audit or operation read that cannot identify the latest outcome shows `last operation unavailable`. Context and identity failures appear as `no token`, `invalid context`, `unreachable`, `HTTP <status>`, or `invalid agent response`.
 
+The picker shows the highlighted context's linked directory or `unlinked`. A links-file failure leaves contexts selectable. Pressing `c` on a dashboard returns to the picker in the same UI invocation, with all contexts in the selected configuration, including after explicit-environment startup. The previous dashboard's requests and streams are cancelled. A newly selected dashboard starts with its own credentials and fresh state.
+
 The picker reads up to four configured contexts concurrently, with each context's own scoped URL and token. Remote-only names receive no status reads. Closing the picker cancels outstanding reads. The `/` filter matches the host or context ID without regard to case. Esc applies the filter while editing, and the query survives status updates and resizes.
 
 The header shows the environment, a badge when it is protected, and the host. Four tabs hold the views:
@@ -1099,6 +1176,7 @@ The status line shows the connection (a spinner while a request is under way; `a
 | `f` | Follow logs on or off |
 | `p` | In the logs, show one replica's lines, then the next, then all |
 | `l` | Logs of the selected app |
+| `c` | Return from the dashboard to the context picker |
 | `R` | Restart the selected managed app (a role picker first when an image app has several roles) |
 | `b` | Roll back the selected managed app (a picker of the earlier successful releases first) |
 | `a`, `x` | Approve, reject the selected pending request on the Approvals tab |

@@ -122,6 +122,9 @@ func checkAliases(aliases map[string]string) error {
 			if w == "--" {
 				break
 			}
+			if w == "--context" || strings.HasPrefix(w, "--context=") {
+				return fmt.Errorf("alias %s: --context is not allowed", name)
+			}
 			if w == "-e" || w == "--project" || w == "--config" || w == "--environment" {
 				return fmt.Errorf("alias %s: %s is not allowed; the environment is given on the command line or by KEDGR_ENV", name, w)
 			}

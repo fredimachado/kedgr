@@ -45,6 +45,23 @@ func TestSkillDrift(t *testing.T) {
 	}
 }
 
+func TestEmbeddedSkillExplainsContextSelection(t *testing.T) {
+	code, out, errs := runCLI("skill", "print")
+	if code != 0 || errs != "" {
+		t.Fatalf("skill print exit %d, stderr %q", code, errs)
+	}
+	for _, want := range []string{
+		"kedgr context link", "kedgr context unlink --project shop", "config.links.json",
+		"`context current`, `config validate`, `deploy`, `apply`, `ps`, `logs` and `server list`",
+		"MCP selection requires an explicit `-e ENV`", "MCP does not use project links or `--context`",
+		"linked manifest directory", "Words after `--`",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("embedded skill missing %q", want)
+		}
+	}
+}
+
 func skillCommandProblems(skill string) []string {
 	var problems []string
 	check := func(line int, code string) {

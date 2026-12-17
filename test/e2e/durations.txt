@@ -78,7 +78,7 @@
 89-deploy-run-lease 180
 90-encrypted-backup 180
 87-mcp-write-access 120
-91-fleet-picker 180
+91-fleet-picker 42
 92-resend-lost-answer 240
 93-stateful-protection 300
 94-release-skew 120
@@ -109,3 +109,7 @@
 118-public-ports-accept 8
 120-compose-service-probe-target 480
 121-compose-hostnames 480
+125-context-link 2
+126-context-tree 3
+127-context-reads 16
+128-context-files 69

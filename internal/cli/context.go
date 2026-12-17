@@ -13,7 +13,6 @@ import (
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/credstore"
-	"kedgr/internal/manifest"
 	"kedgr/internal/scope"
 )
 
@@ -35,17 +34,19 @@ func (s contextTokenLookup) Get(key credstore.Key) (string, error) {
 }
 
 const contextAddSyntax = "kedgr context add --project PROJECT -e ENV --url URL --token-env VAR [--host LABEL] [--save-token] [--config FILE]"
-const contextCurrentSyntax = "kedgr context current [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--json]"
-const contextListSyntax = "kedgr context list [--config FILE] [--check] [--json]"
+const contextCurrentSyntax = "kedgr context current --context PROJECT/ENV [--config FILE] [--json]\n       kedgr context current [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--json]"
+const contextListSyntax = "kedgr context list [--config FILE] [--check] [--tree | --json]"
 const contextRemoveSyntax = "kedgr context remove --project PROJECT -e ENV [--config FILE] [--delete-token]"
 
-const contextUsage = "usage: " + contextAddSyntax + "\n       " + contextCurrentSyntax + "\n       " + contextListSyntax + "\n       " + contextRemoveSyntax
+const contextUsage = "usage: " + contextAddSyntax + "\n       " + contextCurrentSyntax + "\n       " + contextListSyntax + "\n       " + contextRemoveSyntax + "\n       " + contextLinkSyntax + "\n       " + contextUnlinkSyntax
 
 var contextCommands = map[string]func([]string, io.Writer, io.Writer) int{
 	"current": runContextCurrent,
 	"add":     runContextAdd,
 	"list":    runContextList,
 	"remove":  runContextRemove,
+	"link":    runContextLink,
+	"unlink":  runContextUnlink,
 }
 
 // runContext runs commands that inspect or edit the CLI configuration.
@@ -61,6 +62,7 @@ func runContext(args []string, out, errout io.Writer) int {
 					return code
 				}
 			}
+			fmt.Fprintln(out, "Links remember one manifest directory per project beside the selected configuration.\nconfig.json uses config.links.json.\n--tree lists contexts by agent URL; --check also discovers hosted names.\n--tree --json is not supported.")
 			return 0
 		}
 	}
@@ -69,8 +71,11 @@ func runContext(args []string, out, errout io.Writer) int {
 }
 
 type contextCLIFlags struct {
+	contexts                                          []string
 	project, env, rawURL, tokenEnv, host, config, dir string
 	saveToken, asJSON, check, deleteToken             bool
+	tree                                              bool
+	replace                                           bool
 }
 
 func contextFlagSet(subcommand string, opts *contextCLIFlags, errout io.Writer) *flag.FlagSet {
@@ -78,13 +83,22 @@ func contextFlagSet(subcommand string, opts *contextCLIFlags, errout io.Writer) 
 	fset.SetOutput(errout)
 	fset.Usage = func() { fmt.Fprintln(errout, contextUsage) }
 	fset.StringVar(&opts.config, "config", "", "")
-	if subcommand != "list" {
+	if subcommand == "current" || subcommand == "add" || subcommand == "remove" {
 		fset.StringVar(&opts.env, "e", "", "")
 		fset.StringVar(&opts.project, "project", "", "")
 	}
 	switch subcommand {
+	case "link":
+		fset.StringVar(&opts.dir, "manifest-dir", ".", "")
+		fset.BoolVar(&opts.replace, "replace", false, "")
+	case "unlink":
+		fset.StringVar(&opts.project, "project", "", "")
 	case "current":
-		fset.StringVar(&opts.dir, "manifest-dir", manifest.DefaultDir(), "")
+		fset.Func("context", "", func(value string) error {
+			opts.contexts = append(opts.contexts, value)
+			return nil
+		})
+		fset.StringVar(&opts.dir, "manifest-dir", "", "")
 		fset.BoolVar(&opts.asJSON, "json", false, "")
 	case "add":
 		fset.StringVar(&opts.rawURL, "url", "", "")
@@ -92,6 +106,7 @@ func contextFlagSet(subcommand string, opts *contextCLIFlags, errout io.Writer) 
 		fset.StringVar(&opts.host, "host", "", "")
 		fset.BoolVar(&opts.saveToken, "save-token", false, "")
 	case "list":
+		fset.BoolVar(&opts.tree, "tree", false, "")
 		fset.BoolVar(&opts.asJSON, "json", false, "")
 		fset.BoolVar(&opts.check, "check", false, "")
 	case "remove":
@@ -109,34 +124,36 @@ func runContextCurrent(args []string, out, errout io.Writer) int {
 	if fset.Parse(args) != nil {
 		return 2
 	}
-	envGiven, projectGiven := false, false
+	in := selectionInput{contexts: opts.contexts, project: opts.project, env: opts.env, config: opts.config, dir: opts.dir}
 	fset.Visit(func(f *flag.Flag) {
-		if f.Name == "e" {
-			envGiven = true
-		}
-		if f.Name == "project" {
-			projectGiven = true
+		switch f.Name {
+		case "e":
+			in.envGiven = true
+		case "project":
+			in.projectGiven = true
+		case "manifest-dir":
+			in.dirGiven = true
+		case "config":
+			in.configGiven = true
 		}
 	})
-	name, fromVariable := agentclient.EnvironmentName(opts.env, envGiven)
-	if fromVariable && !scope.ValidEnvironment(name) {
-		fmt.Fprintln(errout, "KEDGR_ENV is not a valid environment")
+	if fset.NArg() != 0 {
+		fmt.Fprintln(errout, "usage: "+contextCurrentSyntax)
 		return 2
 	}
-	if fset.NArg() != 0 || !scope.ValidEnvironment(name) || (projectGiven && !scope.ValidProject(opts.project)) {
-		fmt.Fprintln(errout, "valid environment and project selectors required")
-		return 2
-	}
-	from := "-e"
-	if fromVariable {
-		from = "KEDGR_ENV"
-	}
-	location, err := agentclient.ConfigLocation(opts.config)
+	selection, err := resolveSelection("context current", in)
 	if err != nil {
-		fmt.Fprintln(errout, err)
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
+		var usage agentclient.UsageError
+		if errors.As(err, &usage) {
+			if len(opts.contexts) != 0 {
+				fmt.Fprintln(errout, "usage: "+contextCurrentSyntax)
+			}
+			return 2
+		}
 		return 1
 	}
-	details, err := agentclient.InspectTarget(location, agentclient.Selector{Project: opts.project, Environment: name, ManifestDir: opts.dir}, from)
+	details, err := selection.inspect()
 	if err != nil {
 		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
@@ -320,6 +337,10 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 		fmt.Fprintln(errout, contextUsage)
 		return 2
 	}
+	if opts.tree && opts.asJSON {
+		fmt.Fprintln(errout, "--tree cannot be combined with --json")
+		return 2
+	}
 	path, err := agentclient.ConfigPath(opts.config)
 	if err != nil {
 		fmt.Fprintln(errout, err)
@@ -330,17 +351,16 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 		fmt.Fprintln(errout, err)
 		return 1
 	}
-	type row struct {
-		Project      string `json:"project"`
-		Environment  string `json:"environment"`
-		URL          string `json:"url"`
-		TokenEnv     string `json:"token_env"`
-		TokenSet     bool   `json:"token_set"`
-		TokenStored  bool   `json:"token_stored"`
-		Check        string `json:"check,omitempty"`
-		storedStatus string
+	var links agentclient.ProjectLinks
+	if opts.tree {
+		links, err = agentclient.ReadProjectLinks(path)
+		if err != nil {
+			fmt.Fprintln(errout, err)
+			return 1
+		}
 	}
-	rows := []row{}
+	rows := []contextListRow{}
+	anchors := map[scope.ID]checkedAnchor{}
 	ctx, stop := contextStoreContext()
 	defer finishInterrupt(ctx, stop, &code)
 	store := agentclient.Tokens(ctx)
@@ -368,7 +388,7 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 				status = "not stored"
 			}
 		}
-		r := row{TokenStored: stored, storedStatus: status, Project: project, Environment: env, TokenEnv: e.TokenEnv, TokenSet: os.Getenv(e.TokenEnv) != ""}
+		r := contextListRow{TokenStored: stored, storedStatus: status, Project: project, Environment: env, TokenEnv: e.TokenEnv, TokenSet: os.Getenv(e.TokenEnv) != ""}
 		if opts.check {
 			r.URL = "<invalid URL>"
 			u, urlErr := agentclient.ParseAgentURL(e.URL)
@@ -377,6 +397,9 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 			} else {
 				r.URL = u.String()
 				target, resolveErr := agentclient.ResolveWithStore(path, agentclient.Selector{Project: project, Environment: env}, entryStore)
+				if opts.tree {
+					anchors[id] = checkedAnchor{target: target, err: resolveErr}
+				}
 				var missing *agentclient.MissingTokenError
 				switch {
 				case errors.As(resolveErr, &missing):
@@ -408,6 +431,30 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 	}
 
 	progress.Close()
+	if opts.tree {
+		groups := contextGroups(c, rows)
+		if opts.check {
+			if err := discoverContextGroups(ctx, client, groups, anchors); err != nil {
+				if ctx.Err() != nil {
+					stop()
+					return credentialSignalStatus(ctx)
+				}
+				fmt.Fprintln(errout, err)
+				return 1
+			}
+		}
+		if stop() {
+			return credentialSignalStatus(ctx)
+		}
+		if err := printContextTree(out, groups, links, opts.check); err != nil {
+			fmt.Fprintln(errout, err)
+			return 1
+		}
+		if failed {
+			return 1
+		}
+		return 0
+	}
 	if stop() {
 		return credentialSignalStatus(ctx)
 	}

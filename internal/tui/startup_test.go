@@ -92,10 +92,10 @@ func TestUIStartupUsesPickerOnlyForMultipleEligibleContexts(t *testing.T) {
 				picks++
 				return choices[len(choices)-1].id, true, nil
 			}
-			dashboard := func(_ context.Context, got *agentclient.Target, _ io.Reader, _, _ io.Writer) int {
+			dashboard := func(_ context.Context, got *agentclient.Target, _ io.Reader, _, _ io.Writer) dashboardResult {
 				dashboards++
 				target = got
-				return 0
+				return dashboardResult{}
 			}
 			var output, errors bytes.Buffer
 			args := append(append([]string{}, tc.args...), "--config", path)
@@ -125,9 +125,9 @@ func TestUIStartupUsesPickerOnlyForMultipleEligibleContexts(t *testing.T) {
 		return scope.ID{}, false, nil
 	}
 	var chosen *agentclient.Target
-	dashboard := func(_ context.Context, target *agentclient.Target, _ io.Reader, _, _ io.Writer) int {
+	dashboard := func(_ context.Context, target *agentclient.Target, _ io.Reader, _, _ io.Writer) dashboardResult {
 		chosen = target
-		return 0
+		return dashboardResult{}
 	}
 	var manifestOut, manifestErr bytes.Buffer
 	if code := runWithUI(t.Context(), []string{"--config", path}, strings.NewReader(""), &manifestOut, &manifestErr, func(any) bool { return true }, choose, dashboard); code != 0 || picks != 0 || chosen == nil || chosen.Project != "demo" {
@@ -374,9 +374,9 @@ func TestUIPickerKeepsDiscoveredNamesBoundToTheirAgent(t *testing.T) {
 	choose := func(context.Context, string, []targetChoice, string, string, io.Reader, io.Writer) (scope.ID, bool, error) {
 		return *selected, true, nil
 	}
-	dashboard := func(_ context.Context, got *agentclient.Target, _ io.Reader, _, _ io.Writer) int {
+	dashboard := func(_ context.Context, got *agentclient.Target, _ io.Reader, _, _ io.Writer) dashboardResult {
 		target = got
-		return 0
+		return dashboardResult{}
 	}
 	var out, errs bytes.Buffer
 	if code := runWithUI(t.Context(), []string{"--config", path}, strings.NewReader(""), &out, &errs, func(any) bool { return true }, choose, dashboard); code != 0 || target == nil || target.Project != "shop" || target.Token != "shop-token" {
@@ -474,7 +474,10 @@ func TestUIPickerDismissalDoesNotOpenDashboard(t *testing.T) {
 		choose := func(context.Context, string, []targetChoice, string, string, io.Reader, io.Writer) (scope.ID, bool, error) {
 			return scope.ID{}, false, tc.err
 		}
-		dashboard := func(context.Context, *agentclient.Target, io.Reader, io.Writer, io.Writer) int { calls++; return 0 }
+		dashboard := func(context.Context, *agentclient.Target, io.Reader, io.Writer, io.Writer) dashboardResult {
+			calls++
+			return dashboardResult{}
+		}
 		var out, errs bytes.Buffer
 		code := runWithUI(t.Context(), []string{"--config", path}, strings.NewReader(""), &out, &errs, func(any) bool { return true }, choose, dashboard)
 		if code != tc.code || calls != 0 {

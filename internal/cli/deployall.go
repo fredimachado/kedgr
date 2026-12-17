@@ -7,38 +7,63 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/distribution/reference"
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
 	"kedgr/internal/deploy"
-	"kedgr/internal/gitcheck"
 	"kedgr/internal/manifest"
 )
 
 // allVersions is the version REF given for each image app that has one.
 type allVersions map[string]string
 
-// parseAllVersions turns the --version values of a deploy without an app into one version per image app of m, or an error for
-// the operator. A plain REF is for a manifest with exactly one image app; otherwise each is APP=REF, at most once per app.
-func parseAllVersions(m *manifest.Manifest, values []string) (allVersions, error) {
-	var plain, named []string
+// splitAllVersions reads the --version values of a deploy without an app: one plain REF, or APP=REF values that each name a
+// different app and a version. It needs no manifest, so its refusals come before configuration or a manifest is read. An
+// explicitly empty REF is refused, because an empty plain result means the flag was not given.
+func splitAllVersions(values []string) (plain string, named allVersions, err error) {
+	var plains []string
+	named = allVersions{}
 	for _, v := range values {
-		if strings.Contains(v, "=") {
-			named = append(named, v)
-		} else {
-			plain = append(plain, v)
+		app, ref, isNamed := strings.Cut(v, "=")
+		if !isNamed {
+			if v == "" {
+				return "", nil, errors.New("--version requires a REF")
+			}
+			plains = append(plains, v)
+			continue
 		}
+		switch {
+		case app == "":
+			return "", nil, fmt.Errorf("--version %s: an app is needed before =", v)
+		case ref == "":
+			return "", nil, fmt.Errorf("--version %s: a version is needed after =", v)
+		}
+		if _, again := named[app]; again {
+			return "", nil, fmt.Errorf("--version given twice for app %s", app)
+		}
+		named[app] = ref
 	}
-	versions := allVersions{}
 	switch {
-	case len(plain) > 0 && len(named) > 0:
-		return nil, errors.New("--version REF cannot be combined with --version APP=REF")
-	case len(plain) > 1:
-		return nil, errors.New("--version given more than once: use --version APP=REF")
-	case len(plain) == 1:
+	case len(plains) > 0 && len(named) > 0:
+		return "", nil, errors.New("--version REF cannot be combined with --version APP=REF")
+	case len(plains) > 1:
+		return "", nil, errors.New("--version given more than once: use --version APP=REF")
+	case len(plains) == 1:
+		return plains[0], nil, nil
+	}
+	return "", named, nil
+}
+
+// parseAllVersions turns the versions splitAllVersions read into one version per image app of m, or an error for the
+// operator. A plain REF is for a manifest with exactly one image app; otherwise each APP=REF names an image app of m.
+func parseAllVersions(m *manifest.Manifest, plain string, named allVersions) (allVersions, error) {
+	versions := allVersions{}
+	if plain != "" {
 		var images []string
 		for name, app := range m.Apps {
 			if app.Kind == "image" {
@@ -48,22 +73,17 @@ func parseAllVersions(m *manifest.Manifest, values []string) (allVersions, error
 		if len(images) != 1 {
 			return nil, errors.New("--version REF needs a manifest with exactly one image app: use --version APP=REF")
 		}
-		versions[images[0]] = plain[0]
+		versions[images[0]] = plain
 	}
-	for _, v := range named {
-		app, ref, _ := strings.Cut(v, "=")
+	for _, app := range slices.Sorted(maps.Keys(named)) {
+		v := app + "=" + named[app]
 		switch {
 		case m.Apps[app].Kind == "":
 			return nil, fmt.Errorf("--version %s: unknown app %q", v, app)
 		case m.Apps[app].Kind != "image":
 			return nil, fmt.Errorf("--version %s: %s is a compose app and takes no version", v, app)
-		case ref == "":
-			return nil, fmt.Errorf("--version %s: a version is needed after =", v)
 		}
-		if _, again := versions[app]; again {
-			return nil, fmt.Errorf("--version given twice for app %s", app)
-		}
-		versions[app] = ref
+		versions[app] = named[app]
 	}
 	return versions, nil
 }
@@ -101,30 +121,30 @@ type appliedRelease = api.AppliedRelease
 // Execution stops at the first app that does not succeed. With --dry-run it plans every app and reports the ones that failed.
 func runDeployAll(ctx context.Context, f commandFlags, target *agentclient.Target, out, errout io.Writer) int {
 	base, prefix, token := target.Base, target.Prefix, target.Token
-	for _, needsApp := range []struct {
-		given bool
-		flag  string
-	}{{f.adopt, "--adopt"}, {f.replace, "--replace-existing"}, {f.allowRecreate, "--allow-recreate"}, {f.id != "", "--request-id"}} {
-		if needsApp.given {
-			fmt.Fprintf(errout, "%s needs an app: kedgr deploy APP %s\n", needsApp.flag, needsApp.flag)
-			return 2
-		}
+	plain, named, err := splitAllVersions(f.versions)
+	if err != nil {
+		fmt.Fprintln(errout, err)
+		return 2
 	}
-	before, err := gitcheck.Capture(ctx, f.dir)
+	before, err := captureDeployCheckout(ctx, f.dir)
 	if err != nil {
 		fmt.Fprintln(errout, err)
 		return 1
 	}
 	loaded, err := loadDeployManifest(f.dir, f.env)
 	if err != nil {
-		fmt.Fprintln(errout, err)
+		fmt.Fprintln(errout, localSourceError(f.selection, err))
 		return 1
 	}
 	m := loaded.Manifest
+	if err := checkSelectedProject(f.selection, m.Project); err != nil {
+		fmt.Fprintln(errout, err)
+		return 1
+	}
 	if !manifestMatchesTarget(errout, f.dir, m.Project, target.Project) {
 		return 2
 	}
-	versions, err := parseAllVersions(m, f.versions)
+	versions, err := parseAllVersions(m, plain, named)
 	if err != nil {
 		fmt.Fprintln(errout, err)
 		return 2
@@ -178,6 +198,7 @@ func runDeployAll(ctx context.Context, f commandFlags, target *agentclient.Targe
 		return 1
 	}
 	client := newDeploymentHTTPClient()
+	printCheckoutBanner(errout, f, target, co)
 	warnCheckout(errout, f.commit, co)
 	if len(tags) == 0 || m.Protected {
 		if e := refuseLocalChanges(ctx, client, target, m.Protected, co); e != nil {

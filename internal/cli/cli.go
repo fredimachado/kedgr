@@ -203,6 +203,8 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		}
 	}
 	var config, env, project string
+	var contexts []string
+	var parsedFlags []string
 	var jsonOutput, watch, projectGiven, configGiven, envGiven, serverGiven bool
 	var since, tail, grep, role, replica, server string
 	var follow, cluster, all bool
@@ -232,6 +234,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 			positional = append(positional, name)
 			continue
 		}
+		parsedFlags = append(parsedFlags, name)
 		var value string
 		if option.takesValue {
 			if i+1 == len(args) {
@@ -254,6 +257,8 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 			}
 		}
 		switch name {
+		case "--context":
+			contexts = append(contexts, value)
 		case "--config":
 			config, configGiven = value, true
 		case "--project":
@@ -284,6 +289,14 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 			server, serverGiven = value, true
 		}
 	}
+	if len(contexts) != 0 {
+		for _, name := range parsedFlags {
+			if name != "--context" && !readFlags[name].appliesTo(cmd) {
+				fmt.Fprintf(errout, "unknown flag %s\n", name)
+				return 2
+			}
+		}
+	}
 	if help {
 		printReadHelp(out, cmd)
 		return 0
@@ -299,6 +312,11 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 	}
 	if cmd == "server" && (len(positional) != 1 || positional[0] != "list") {
 		printRefusal(errout, serverUsage, !jsonOutput)
+		return 2
+	}
+	invalidReadPositionals := (cmd == "ps" && len(positional) != 0) || (cmd == "logs" && len(positional) != 1)
+	if len(contexts) != 0 && invalidReadPositionals {
+		printRefusal(errout, readUsage(cmd), !jsonOutput)
 		return 2
 	}
 	if cmd == "agent" {
@@ -410,37 +428,62 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		<-shutdown
 		return 0
 	}
-	if intent == nil {
-		dir = manifest.DefaultDir()
-	}
-	env, envFromVariable := agentclient.EnvironmentName(env, envGiven)
-	if env == "" {
-		printRefusal(errout, "remote commands require -e", !jsonOutput)
-		return 2
-	}
-	if !scope.ValidEnvironment(env) {
-		if envFromVariable {
-			printRefusal(errout, "KEDGR_ENV is not a valid environment", !jsonOutput)
+	var selected commandSelection
+	if len(contexts) != 0 {
+		key := cmd
+		if cmd == "server" {
+			key = "server list"
+		}
+		var err error
+		selected, err = resolveSelection(key, selectionInput{contexts: contexts, project: project, env: env, config: config,
+			projectGiven: projectGiven, envGiven: envGiven, configGiven: configGiven, aliasDir: dir, intent: intent})
+		if err != nil {
+			fmt.Fprintln(errout, terminalSafe(err.Error()))
+			var usage agentclient.UsageError
+			if errors.As(err, &usage) {
+				fmt.Fprintln(errout, readUsage(cmd))
+				return 2
+			}
+			return 1
+		}
+	} else {
+		if intent == nil {
+			dir = manifest.DefaultDir()
+		}
+		env, envFromVariable := agentclient.EnvironmentName(env, envGiven)
+		if env == "" {
+			printRefusal(errout, "remote commands require -e", !jsonOutput)
 			return 2
 		}
-		printRefusal(errout, "valid -e environment required", !jsonOutput)
-		return 2
-	}
-	if projectGiven && !scope.ValidProject(project) {
-		printRefusal(errout, "valid --project required", !jsonOutput)
-		return 2
-	}
-	if code := checkAliasIntent(errout, intent, env, project, config, dir, projectGiven, configGiven, false); code != 0 {
-		return code
-	}
-	path, err := agentclient.ConfigPath(config)
-	if err != nil {
-		fmt.Fprintln(errout, err)
-		return 1
+		if !scope.ValidEnvironment(env) {
+			if envFromVariable {
+				printRefusal(errout, "KEDGR_ENV is not a valid environment", !jsonOutput)
+				return 2
+			}
+			printRefusal(errout, "valid -e environment required", !jsonOutput)
+			return 2
+		}
+		if projectGiven && !scope.ValidProject(project) {
+			printRefusal(errout, "valid --project required", !jsonOutput)
+			return 2
+		}
+		if invalidReadPositionals {
+			printRefusal(errout, readUsage(cmd), !jsonOutput)
+			return 2
+		}
+		if code := checkAliasIntent(errout, intent, env, project, config, dir, projectGiven, configGiven, false); code != 0 {
+			return code
+		}
+		path, err := agentclient.ConfigPath(config)
+		if err != nil {
+			fmt.Fprintln(errout, err)
+			return 1
+		}
+		selected = commandSelection{location: agentclient.ChoiceValue{Value: path}, selector: agentclient.Selector{Project: project, Environment: env, ManifestDir: dir}}
 	}
 	ctx, stop := commandContext()
 	defer finishInterrupt(ctx, stop, &code)
-	target, err := agentclient.ResolveContext(ctx, path, agentclient.Selector{Project: project, Environment: env, ManifestDir: dir})
+	target, err := selected.target(ctx)
 	if err != nil {
 		fmt.Fprintln(errout, err)
 		return 1
@@ -462,10 +505,6 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 	case "stats":
 		endpoint = "stats"
 	case "logs":
-		if len(positional) != 1 {
-			printRefusal(errout, "logs requires an app", !jsonOutput)
-			return 2
-		}
 		endpoint = "apps/" + url.PathEscape(positional[0]) + "/logs"
 	case "df", "doctor":
 		endpoint = cmd

@@ -25,6 +25,28 @@ type targetChoice struct {
 	url        string
 	group      string // Display and filter only.
 	configured bool
+	directory  string
+}
+
+func addLinkDetails(path string, choices []targetChoice) ([]targetChoice, string) {
+	links, err := agentclient.ReadProjectLinks(path)
+	for i := range choices {
+		if !choices[i].configured {
+			continue
+		}
+		switch {
+		case err != nil:
+			choices[i].directory = "link unavailable"
+		case links[choices[i].id.Project] != "":
+			choices[i].directory = links[choices[i].id.Project]
+		default:
+			choices[i].directory = "unlinked"
+		}
+	}
+	if err != nil {
+		return choices, err.Error()
+	}
+	return choices, ""
 }
 
 func startupChoices(c agentclient.Config, project, env string) []targetChoice {
@@ -82,6 +104,10 @@ func chooseFilteredContext(ctx context.Context, path string, choices []targetCho
 	choices, notices, err := discoverChoices(ctx, path, choices, project, env)
 	if err != nil {
 		return scope.ID{}, false, err
+	}
+	choices, notice := addLinkDetails(path, choices)
+	if notice != "" {
+		notices = append(notices, notice)
 	}
 	client := agentclient.NewHTTPClient()
 	defer client.CloseIdleConnections()
@@ -378,7 +404,7 @@ func (m *startupPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = event.Width, event.Height
 		m.notices.SetWidth(event.Width)
-		m.form.WithWidth(event.Width).WithHeight(min(max(event.Height-5, 4), 12))
+		m.form.WithWidth(event.Width).WithHeight(min(max(event.Height-6, 4), 12))
 		m.refresh()
 	}
 	_, cmd := m.form.Update(msg)
@@ -395,6 +421,7 @@ func (m *startupPicker) pickerView() string {
 	} else {
 		view = m.form.View()
 	}
+	view += "\n" + m.directoryLine()
 	if query := m.query.Value(); m.filtering || query != "" {
 		view += "\n" + m.filterLine(query)
 	}
@@ -402,6 +429,19 @@ func (m *startupPicker) pickerView() string {
 		return view + "\nesc apply"
 	}
 	return view + "\n/ filter"
+}
+
+func (m *startupPicker) directoryLine() string {
+	id, ok := m.field.Hovered()
+	if !ok {
+		return ""
+	}
+	for _, row := range m.visibleRows() {
+		if row.id == id {
+			return clip("Manifest directory: "+sanitize(row.directory), m.width)
+		}
+	}
+	return ""
 }
 
 func (m *startupPicker) filterLine(query string) string {

@@ -46,73 +46,85 @@ func TestHostedEnvironmentsDistinguishesMissingDeniedAndInvalid(t *testing.T) {
 		{name: "oversized", firstBody: good + strings.Repeat(" ", 1<<20)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.firstStatus == 0 && tc.firstBody != "" {
-				tc.firstStatus, tc.firstToken, tc.secondToken, tc.invalid = 200, "first-secret", "second-secret", true
-				tc.wantCalls = []string{"demo:first-secret"}
-			}
-			t.Setenv("HOSTED_FIRST_TOKEN", tc.firstToken)
-			t.Setenv("HOSTED_SECOND_TOKEN", tc.secondToken)
-			var mu sync.Mutex
-			var calls []string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if strings.Contains(r.URL.Path, "/v1/environments/") {
-					w.WriteHeader(http.StatusNotFound)
-					return
-				}
-				var project string
-				var status int
-				var body string
-				switch r.URL.Path {
-				case "/prefix/v1/projects/demo/environments/prod/cluster/environments":
-					project, status, body = "demo", tc.firstStatus, tc.firstBody
-				case "/prefix/v1/projects/shop/environments/prod/cluster/environments":
-					project, status, body = "shop", tc.secondStatus, tc.secondBody
-				default:
-					w.WriteHeader(http.StatusNotFound)
-					return
-				}
-				mu.Lock()
-				calls = append(calls, project+":"+strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-				mu.Unlock()
-				if status == 0 {
-					status = 500
-				}
-				w.WriteHeader(status)
-				fmt.Fprint(w, body)
-			}))
-			defer server.Close()
-			config := writeConfig(t, fmt.Sprintf(`{"projects":{"demo":{"environments":{"prod":{"url":%q,"token_env":"HOSTED_FIRST_TOKEN"}}},"shop":{"environments":{"prod":{"url":%q,"token_env":"HOSTED_SECOND_TOKEN"}}}}}`, server.URL+"/prefix", server.URL+"/prefix"))
-			got, err := HostedEnvironments(context.Background(), server.Client(), config, ids)
-			mu.Lock()
-			actualCalls := append([]string(nil), calls...)
-			mu.Unlock()
-			if !reflect.DeepEqual(actualCalls, tc.wantCalls) {
-				t.Errorf("calls = %v, want %v", actualCalls, tc.wantCalls)
-			}
-			switch {
-			case tc.invalid:
-				if !errors.Is(err, ErrInvalidResponse) {
-					t.Errorf("error = %v, want invalid response", err)
-				}
-			case tc.unavailable:
-				if !errors.Is(err, ErrListingUnavailable) {
-					t.Errorf("error = %v, want unavailable", err)
-				}
-			case tc.wantErr != "":
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Errorf("error = %v, want %q", err, tc.wantErr)
-				}
-			case tc.empty:
-				if err != nil || got == nil || len(got) != 0 {
-					t.Errorf("empty listing: %v, %v", got, err)
-				}
-			default:
-				if err != nil || !reflect.DeepEqual(got, want) {
-					t.Errorf("got %v, %v; want %v", got, err, want)
-				}
-			}
-			if err != nil && (strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), tc.firstBody) && tc.firstBody != "") {
-				t.Errorf("error exposed response or credential: %v", err)
+			for _, resolver := range []bool{false, true} {
+				t.Run(fmt.Sprintf("resolver=%v", resolver), func(t *testing.T) {
+					if tc.firstStatus == 0 && tc.firstBody != "" {
+						tc.firstStatus, tc.firstToken, tc.secondToken, tc.invalid = 200, "first-secret", "second-secret", true
+						tc.wantCalls = []string{"demo:first-secret"}
+					}
+					t.Setenv("HOSTED_FIRST_TOKEN", tc.firstToken)
+					t.Setenv("HOSTED_SECOND_TOKEN", tc.secondToken)
+					var mu sync.Mutex
+					var calls []string
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if strings.Contains(r.URL.Path, "/v1/environments/") {
+							w.WriteHeader(http.StatusNotFound)
+							return
+						}
+						var project string
+						var status int
+						var body string
+						switch r.URL.Path {
+						case "/prefix/v1/projects/demo/environments/prod/cluster/environments":
+							project, status, body = "demo", tc.firstStatus, tc.firstBody
+						case "/prefix/v1/projects/shop/environments/prod/cluster/environments":
+							project, status, body = "shop", tc.secondStatus, tc.secondBody
+						default:
+							w.WriteHeader(http.StatusNotFound)
+							return
+						}
+						mu.Lock()
+						calls = append(calls, project+":"+strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+						mu.Unlock()
+						if status == 0 {
+							status = 500
+						}
+						w.WriteHeader(status)
+						fmt.Fprint(w, body)
+					}))
+					defer server.Close()
+					config := writeConfig(t, fmt.Sprintf(`{"projects":{"demo":{"environments":{"prod":{"url":%q,"token_env":"HOSTED_FIRST_TOKEN"}}},"shop":{"environments":{"prod":{"url":%q,"token_env":"HOSTED_SECOND_TOKEN"}}}}}`, server.URL+"/prefix", server.URL+"/prefix"))
+					var got []scope.ID
+					var err error
+					if resolver {
+						got, err = HostedEnvironmentsWithResolver(context.Background(), server.Client(), ids, func(id scope.ID) (*Target, error) {
+							return ResolveContext(context.Background(), config, Selector{Project: id.Project, Environment: id.Environment})
+						})
+					} else {
+						got, err = HostedEnvironments(context.Background(), server.Client(), config, ids)
+					}
+					mu.Lock()
+					actualCalls := append([]string(nil), calls...)
+					mu.Unlock()
+					if !reflect.DeepEqual(actualCalls, tc.wantCalls) {
+						t.Errorf("calls = %v, want %v", actualCalls, tc.wantCalls)
+					}
+					switch {
+					case tc.invalid:
+						if !errors.Is(err, ErrInvalidResponse) {
+							t.Errorf("error = %v, want invalid response", err)
+						}
+					case tc.unavailable:
+						if !errors.Is(err, ErrListingUnavailable) {
+							t.Errorf("error = %v, want unavailable", err)
+						}
+					case tc.wantErr != "":
+						if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+							t.Errorf("error = %v, want %q", err, tc.wantErr)
+						}
+					case tc.empty:
+						if err != nil || got == nil || len(got) != 0 {
+							t.Errorf("empty listing: %v, %v", got, err)
+						}
+					default:
+						if err != nil || !reflect.DeepEqual(got, want) {
+							t.Errorf("got %v, %v; want %v", got, err, want)
+						}
+					}
+					if err != nil && (strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), tc.firstBody) && tc.firstBody != "") {
+						t.Errorf("error exposed response or credential: %v", err)
+					}
+				})
 			}
 		})
 	}

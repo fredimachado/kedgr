@@ -13,6 +13,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"kedgr/internal/agentclient"
+	"kedgr/internal/credstore/credtest"
 )
 
 // tabKeyBase is a valid image app plus a double-quoted key whose name carries a tab (YAML
@@ -623,6 +626,29 @@ func TestChangeCommandsRefuseArgumentsAfterDashes(t *testing.T) {
 		code := Run(args, &out, &errout)
 		if calls.Load() == 0 {
 			t.Errorf("%v: no request reached the agent (exit %d, err %q)", args, code, errout.String())
+		}
+	}
+	// With --context the refusal is that form's usage, and nothing reads the configuration or a credential first.
+	t.Setenv("KEDGR_TEST_TOKEN", "")
+	store := credtest.NewMemory()
+	oldStore := agentclient.TokenStore
+	agentclient.TokenStore = store
+	t.Cleanup(func() { agentclient.TokenStore = oldStore })
+	for _, tc := range []struct {
+		cc   changeCommand
+		want string
+	}{
+		{changeCommand{pos: []string{"deploy", "api"}}, "usage: kedgr deploy [APP] --context PROJECT/ENV [flags]\n"},
+		{changeCommand{pos: []string{"deploy"}}, "usage: kedgr deploy [APP] --context PROJECT/ENV [flags]\n"},
+		{changeCommand{pos: []string{"apply"}}, "usage: kedgr apply --context PROJECT/ENV [--config FILE] [--manifest-dir DIR] [--commit COMMIT] [--dry-run] [--json]\n"},
+	} {
+		for _, tail := range [][]string{{"--", "--dry-run"}, {"--", "--help"}} {
+			calls.Store(0)
+			args := append(tc.cc.contextArgv(cfg, ""), tail...)
+			code, out, errs := runCLI(args...)
+			if code != 2 || out != "" || errs != tc.want || store.Calls() != 0 || calls.Load() != 0 {
+				t.Errorf("%v: exit %d stdout %q stderr %q credentials %d requests %d", args, code, out, errs, store.Calls(), calls.Load())
+			}
 		}
 	}
 }

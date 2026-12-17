@@ -77,6 +77,7 @@ type readFlag struct {
 }
 
 var readFlags = map[string]readFlag{
+	"--context": {takesValue: true, commands: []string{"ps", "logs", "server"}},
 	"--config":  {takesValue: true},
 	"-e":        {takesValue: true, commands: readCommandNames, shared: true},
 	"--project": {takesValue: true, commands: readCommandNames, shared: true},

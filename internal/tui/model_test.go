@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"image/color"
 	"net/http"
 	"strings"
@@ -180,6 +183,123 @@ func TestQuit(t *testing.T) {
 			t.Errorf("%s set interrupted=%t", k, m.interrupted)
 		}
 	}
+}
+
+// quits runs a command the dashboard returned for a key and reports whether it ends the program.
+func quits(cmd tea.Cmd) bool {
+	if cmd == nil {
+		return false
+	}
+	_, ok := cmd().(tea.QuitMsg)
+	return ok
+}
+
+// TestDashboardContextKeyReturnsToPicker: c ends the dashboard with its streams stopped and asks for the picker; q and
+// an interrupt keep their own results, and an interrupt or a failure wins over a pending switch.
+func TestDashboardContextKeyReturnsToPicker(t *testing.T) {
+	m := loadedModel(t, 120, 40)
+	keys(m, "3")
+	if m.server.cancel == nil {
+		t.Fatal("the server tab started no stats stream")
+	}
+	if !quits(m.key(keypress("c").(tea.KeyPressMsg))) {
+		t.Fatal("c did not end the dashboard")
+	}
+	if m.server.cancel != nil {
+		t.Fatal("c left the stats stream running")
+	}
+	var errs bytes.Buffer
+	if got := m.exitResult(nil, &errs); got != (dashboardResult{pickAgain: true}) || errs.Len() != 0 {
+		t.Fatalf("c: %+v, stderr %q", got, errs.String())
+	}
+
+	for _, tc := range []struct {
+		name  string
+		keys  []string
+		err   error
+		want  dashboardResult
+		print string
+	}{
+		{"quit", []string{"q"}, nil, dashboardResult{}, ""},
+		{"interrupt", []string{"ctrl+c"}, nil, dashboardResult{code: 130}, ""},
+		{"interrupt after c", []string{"c", "ctrl+c"}, nil, dashboardResult{code: 130}, ""},
+		{"failure after c", []string{"c"}, errors.New("renderer broke with secret-token-value"), dashboardResult{code: 1}, "ui stopped: renderer broke with [redacted]\n"},
+		{"stopped by its context after c", []string{"c"}, context.Canceled, dashboardResult{code: 130}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := loadedModel(t, 120, 40)
+			keys(m, tc.keys...)
+			var errs bytes.Buffer
+			if got := m.exitResult(tc.err, &errs); got != tc.want || errs.String() != tc.print {
+				t.Fatalf("got %+v, stderr %q", got, errs.String())
+			}
+		})
+	}
+}
+
+// TestContextKeyDoesNotInterruptInputOrActions: c is a letter while a filter has the keyboard, and an open action keeps
+// it; neither asks for the picker.
+func TestContextKeyDoesNotInterruptInputOrActions(t *testing.T) {
+	m := loadedModel(t, 120, 40)
+	keys(m, "/", "c")
+	if m.pickAgain || !m.apps.filtering {
+		t.Fatalf("c while filtering apps: pickAgain %t, filtering %t", m.pickAgain, m.apps.filtering)
+	}
+	keys(m, "enter")
+	if m.apps.query != "c" {
+		t.Fatalf("the apps filter lost the c: %q", m.apps.query)
+	}
+
+	m = loadedModel(t, 120, 40)
+	keys(m, "2", "/", "c")
+	if m.pickAgain || !m.typing() || m.active != tabLogs {
+		t.Fatalf("c while filtering the logs picker: pickAgain %t, typing %t, tab %v", m.pickAgain, m.typing(), m.active)
+	}
+
+	m, _ = actionModel(t, 120, 40)
+	press(t, m, stageIs(m, stageConfirm), "R")
+	step(t, m, "c")
+	if m.pickAgain || m.overlay == nil {
+		t.Fatalf("c in a confirmation: pickAgain %t, overlay %v", m.pickAgain, m.overlay)
+	}
+
+	m, _, o := followingARollback(t)
+	step(t, m, "c")
+	if m.pickAgain || m.overlay == nil || o.form == nil {
+		t.Fatalf("c while following an operation must ask to cancel it: pickAgain %t, overlay %v", m.pickAgain, m.overlay)
+	}
+
+	for _, k := range []string{"q", "ctrl+c"} {
+		m := loadedModel(t, 120, 40)
+		if !quits(m.key(keypress(k).(tea.KeyPressMsg))) || m.pickAgain || m.interrupted != (k == "ctrl+c") {
+			t.Fatalf("%s: pickAgain %t, interrupted %t", k, m.pickAgain, m.interrupted)
+		}
+	}
+}
+
+// TestContextKeyAppearsInHelp: the full help lists c, and the Apps footer shows it after help and quit, so it hides
+// neither of them at the narrow width.
+func TestContextKeyAppearsInHelp(t *testing.T) {
+	m := loadedModel(t, 120, 40)
+	if out := plain(m); !strings.Contains(out, "? help • q quit • c contexts") {
+		t.Fatalf("the Apps footer lacks the contexts key:\n%s", out)
+	}
+	keys(m, "?")
+	full := plain(m)
+	for _, want := range []string{"c         contexts", "?         help", "q         quit"} {
+		if !strings.Contains(full, want) {
+			t.Fatalf("full help lacks %q:\n%s", want, full)
+		}
+	}
+	narrow := loadedModel(t, 80, 24)
+	if out := plain(narrow); !strings.Contains(out, "/ filter • a scope • ? help") {
+		t.Fatalf("the contexts key pushed help out of the 80-column footer:\n%s", out)
+	}
+	keys(narrow, "3")
+	if out := plain(narrow); !strings.Contains(out, "? help • q quit") {
+		t.Fatalf("the server footer lost help or quit at 80 columns:\n%s", out)
+	}
+	narrow.shutdown()
 }
 
 func TestHelpToggle(t *testing.T) {

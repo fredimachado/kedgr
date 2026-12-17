@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -32,6 +33,164 @@ func reviewPicker(t *testing.T, choices []targetChoice, notices []string) (*star
 	m.Init()
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	return m, selected
+}
+
+func linkedPickerChoices(t *testing.T) ([]targetChoice, string, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	root := filepath.VolumeName(path) + string(filepath.Separator)
+	demo, shop := filepath.Join(root, "demo"), filepath.Join(root, "shop")
+	if err := agentclient.WriteProjectLinks(path, agentclient.ProjectLinks{"demo": demo, "shop": shop, "remote": shop}); err != nil {
+		t.Fatal(err)
+	}
+	choices, notice := addLinkDetails(path, []targetChoice{
+		{id: scope.ID{Project: "demo", Environment: "dev"}, configured: true},
+		{id: scope.ID{Project: "demo", Environment: "prod"}, configured: true},
+		{id: scope.ID{Project: "shop", Environment: "prod"}, configured: true},
+		{id: scope.ID{Project: "remote", Environment: "prod"}},
+	})
+	if notice != "" {
+		t.Fatal(notice)
+	}
+	return choices, demo, shop
+}
+
+func assertPickerDirectory(t *testing.T, m *startupPicker, want string) {
+	t.Helper()
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "Manifest directory: "+want) {
+		t.Fatalf("missing directory %q: %q", want, view)
+	}
+}
+
+func TestStartupPickerShowsHoveredManifestDirectory(t *testing.T) {
+	choices, demo, shop := linkedPickerChoices(t)
+	m, _ := reviewPicker(t, choices, nil)
+	assertPickerDirectory(t, m, demo)
+	m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	assertPickerDirectory(t, m, demo)
+	m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	assertPickerDirectory(t, m, shop)
+	if len(m.rows) != 3 || choices[3].directory != "" {
+		t.Fatal("a link made the remote-only pair selectable")
+	}
+}
+
+func TestStartupPickerKeepsDirectoryThroughRefreshAndFilter(t *testing.T) {
+	choices, _, shop := linkedPickerChoices(t)
+	m, selected := reviewPicker(t, choices, nil)
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnd})
+	assertPickerDirectory(t, m, shop)
+	m.Update(fleetMsg{id: choices[2].id, status: fleetStatus{failure: "no token"}})
+	assertPickerDirectory(t, m, shop)
+	m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	m.Update(tea.PasteMsg{Content: "shop"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	assertPickerDirectory(t, m, shop)
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	drivePicker(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.form.State != huh.StateCompleted || *selected != choices[2].id {
+		t.Fatalf("selected %v in state %v", *selected, m.form.State)
+	}
+}
+
+func TestStartupPickerKeepsHealthSeparateFromLinks(t *testing.T) {
+	for _, directory := range []string{filepath.Join(filepath.VolumeName(t.TempDir())+string(filepath.Separator), "demo"), "unlinked", "link unavailable"} {
+		choices := []targetChoice{
+			{id: scope.ID{Project: "healthy", Environment: "prod"}, configured: true, directory: directory},
+			{id: scope.ID{Project: "unhealthy", Environment: "prod"}, configured: true, directory: directory},
+			{id: scope.ID{Project: "offline", Environment: "prod"}, configured: true, directory: directory},
+			{id: scope.ID{Project: "missing", Environment: "prod"}, configured: true, directory: directory},
+		}
+		m, _ := reviewPicker(t, choices, nil)
+		for i, health := range []string{"healthy", "unhealthy"} {
+			m.Update(fleetMsg{id: choices[i].id, status: newFleetStatus(agentclient.ContextStatus{
+				Apps:      []api.App{fleetTestApp(health, nil)},
+				Operation: &api.Operation{Kind: "deploy", App: "web", State: "rolled_back"},
+			}, nil)})
+		}
+		m.Update(fleetMsg{id: choices[2].id, status: fleetStatus{failure: "unreachable"}})
+		m.Update(fleetMsg{id: choices[3].id, status: fleetStatus{failure: "no token"}})
+		view := ansi.Strip(m.View().Content)
+		for _, want := range []string{"● healthy", "✖ unhealthy", "unreachable", "no token", "web: rolled back"} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("missing %q: %q", want, view)
+			}
+		}
+		assertPickerDirectory(t, m, directory)
+	}
+}
+
+func TestStartupPickerSurvivesBrokenProjectLinks(t *testing.T) {
+	for _, broken := range []string{"malformed", "unreadable", "missing"} {
+		t.Run(broken, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			links := filepath.Join(filepath.Dir(path), "config.links.json")
+			switch broken {
+			case "malformed":
+				if err := os.WriteFile(links, []byte(`{"secret-token":`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "unreadable":
+				if err := os.Mkdir(links, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			choices, notice := addLinkDetails(path, []targetChoice{{id: scope.ID{Project: "demo", Environment: "prod"}, configured: true}})
+			want := "link unavailable"
+			var notices []string
+			if broken == "missing" {
+				want = "unlinked"
+			} else {
+				if notice == "" || strings.Contains(notice, "secret-token") {
+					t.Fatalf("unsafe or absent notice: %q", notice)
+				}
+				notices = append(notices, notice)
+			}
+			m, selected := reviewPicker(t, choices, notices)
+			assertPickerDirectory(t, m, want)
+			drivePicker(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+			if m.form.State != huh.StateCompleted || *selected != choices[0].id {
+				t.Fatal("broken links prevented selection")
+			}
+			_, _, err := chooseFilteredContext(t.Context(), path, choices, "", "", strings.NewReader("q"), io.Discard)
+			if err != nil && strings.Contains(err.Error(), "project links") {
+				t.Fatalf("links error aborted the picker: %v", err)
+			}
+		})
+	}
+}
+
+func TestStartupPickerFitsDirectoryAndNotices(t *testing.T) {
+	choices, _, _ := linkedPickerChoices(t)
+	for i := range choices {
+		choices[i].directory = "/safe/\x1b[31m\n\t" + strings.Repeat("界", 100) + "TAIL"
+	}
+	var notices []string
+	for range 20 {
+		notices = append(notices, "Hosted listing unavailable; showing configured contexts.")
+	}
+	m, _ := reviewPicker(t, choices, notices)
+	for _, size := range []tea.WindowSizeMsg{{Width: 80, Height: 24}, {Width: 120, Height: 40}} {
+		m.Update(size)
+		view := ansi.Strip(m.View().Content)
+		if len(strings.Split(view, "\n")) >= size.Height {
+			t.Fatalf("view leaves no spare row at height %d: %q", size.Height, view)
+		}
+		for _, line := range strings.Split(view, "\n") {
+			if lipgloss.Width(line) > size.Width {
+				t.Fatalf("line exceeds %d cells: %q", size.Width, line)
+			}
+		}
+		if !strings.Contains(view, "Manifest directory: /safe/") || strings.ContainsAny(m.directoryLine(), "\x1b\n\t") {
+			t.Fatalf("unsafe or missing detail: %q", view)
+		}
+	}
+	m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	m.Update(tea.PasteMsg{Content: "no-such-project"})
+	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "no match") || strings.Contains(view, "/safe/") {
+		t.Fatalf("stale no-match detail: %q", view)
+	}
 }
 
 func TestStartupPickerCancelsReadsWhenItCloses(t *testing.T) {

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -83,6 +84,66 @@ func TestCheckAliasesAcceptsWhatTheGuideShows(t *testing.T) {
 		if err := checkAliases(map[string]string{name: value}); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestAliasesRefuseContextSelectors(t *testing.T) {
+	t.Run("expanded deployment selector", func(t *testing.T) {
+		cfg, dir, store, calls := validateContextFixture(t)
+		var errs bytes.Buffer
+		code := runDeployment("deploy", []string{"api", "-e", "dev", "--context", "demo/dev", "--config", cfg}, io.Discard, &errs, dir, &aliasIntent{name: "ship", env: "dev", config: cfg})
+		if code != 2 || !strings.Contains(errs.String(), "--context is not allowed for an alias") || store.Calls() != 0 || calls.Load() != 0 {
+			t.Fatalf("exit %d stderr %q credentials %d requests %d", code, errs.String(), store.Calls(), calls.Load())
+		}
+	})
+	for _, definition := range []string{"ps --context shop/prod", "ps --context=shop/prod", "exec api --role -- --context shop/prod"} {
+		if err := checkAliases(map[string]string{"console": definition}); err == nil || !strings.Contains(err.Error(), "--context is not allowed") {
+			t.Errorf("definition %q: %v", definition, err)
+		}
+	}
+	for _, definition := range []string{"exec api -- bin/console --context shop/prod", "logs api --grep --context"} {
+		if err := checkAliases(map[string]string{"console": definition}); err != nil {
+			t.Errorf("literal %q: %v", definition, err)
+		}
+	}
+	_, err := resolveSelection("ps", selectionInput{contexts: []string{"shop/prod"}, env: "dev", envGiven: true, intent: &aliasIntent{name: "console", env: "dev"}, config: t.TempDir()})
+	var usage agentclient.UsageError
+	if !errors.As(err, &usage) || err.Error() != "--context is not allowed for an alias" {
+		t.Fatalf("forwarded selector: %v", err)
+	}
+	_, err = resolveSelection("ps", selectionInput{env: "dev", envGiven: true, intent: &aliasIntent{name: "console", env: "prod"}})
+	if err == nil || err.Error() != "alias console targets environment dev but was loaded for environment prod" {
+		t.Fatalf("ordinary alias refusal: %q", err)
+	}
+}
+
+func TestAliasContextWordsFollowTheExpandedCommand(t *testing.T) {
+	for _, definition := range []string{"exec api -- bin/console", "ps"} {
+		t.Run(definition, func(t *testing.T) {
+			srv, requests := aliasAgent(t)
+			t.Setenv("KEDGR_CONFIG", ingressCLIConfig(t, srv.URL))
+			t.Chdir(writeAliasDir(t, strings.Replace(aliasManifest, "exec api --role web -- bin/console", definition, 1)))
+			code, out, errs := runCLI("console", "-e", "dev", "--context", "shop/prod")
+			got := requests()
+			if definition == "ps" {
+				if code != 2 || len(got) != 0 || !strings.Contains(errs, "--context is not allowed for an alias") {
+					t.Fatalf("exit %d output %s %s requests %v", code, out, errs, got)
+				}
+				return
+			}
+			if code != 0 || len(got) != 1 {
+				t.Fatalf("exit %d output %s %s requests %v", code, out, errs, got)
+			}
+			var body struct {
+				Command []string `json:"command"`
+			}
+			if err := json.Unmarshal(got[0].body, &body); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(body.Command, []string{"bin/console", "--context", "shop/prod"}) || got[0].path != "/v1/projects/demo/environments/dev/exec" {
+				t.Fatalf("command %q path %s", body.Command, got[0].path)
+			}
+		})
 	}
 }
 

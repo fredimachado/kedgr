@@ -119,6 +119,14 @@ func TestCLIOutput(t *testing.T) {
 			}
 			return out
 		},
+		"help-context.golden": func(t *testing.T) string {
+			t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+			code, out, errs := runCLI("help", "context")
+			if code != 0 || errs != "" {
+				t.Fatalf("context help exit %d, stderr %q", code, errs)
+			}
+			return out
+		},
 		"backup-list.golden": func(t *testing.T) string {
 			var out, errs bytes.Buffer
 			if code := printBackups(&out, &errs, []byte(backupEntries), false); code != 0 || errs.Len() != 0 {

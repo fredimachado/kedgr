@@ -27,6 +27,100 @@ func currentFixture(t *testing.T) string {
 	return p
 }
 
+func TestContextCurrentEmptyManifestDirectoryDisablesDiscovery(t *testing.T) {
+	t.Setenv("KEDGR_TOKEN_STORE", "none")
+	t.Chdir(writeAliasDir(t, "project: todo\n"))
+	config := filepath.Join(t.TempDir(), "config.json")
+	data := `{"projects":{"shop":{"environments":{"prod":{"url":"http://localhost:1234","token_env":"SHOP_TOKEN"}}}}}`
+	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := runCLI("context", "current", "-e", "prod", "--manifest-dir", "", "--config", config, "--json")
+	var details agentclient.TargetDetails
+	if code != 0 || errs != "" || json.Unmarshal([]byte(out), &details) != nil {
+		t.Fatalf("exit %d stdout %q stderr %q", code, out, errs)
+	}
+	if details.Project != (agentclient.ChoiceValue{Value: "shop", From: "projects.shop.environments.prod"}) || details.Environment.Value != "prod" {
+		t.Fatalf("empty directory should select the configured project despite the local manifest: %+v", details)
+	}
+}
+
+func TestContextCurrentReportsContextSources(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1) }))
+	defer server.Close()
+	config := currentFixture(t)
+	data := fmt.Sprintf(`{"projects":{"shop":{"environments":{"prod":{"url":%q,"token_env":"SHOP_TOKEN"}}}}}`, server.URL)
+	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(config), "config.links.json"), []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	t.Setenv("KEDGR_ENV", "invalid/name")
+	t.Setenv("KEDGR_CONFIG", config)
+	t.Setenv("SHOP_TOKEN", "secret-sentinel")
+	store := credtest.NewMemory()
+	old := agentclient.TokenStore
+	agentclient.TokenStore = store
+	t.Cleanup(func() { agentclient.TokenStore = old })
+	for _, explicit := range []bool{false, true} {
+		for _, asJSON := range []bool{false, true} {
+			args := []string{"context", "current", "--context", "shop/prod"}
+			from := "KEDGR_CONFIG"
+			if explicit {
+				args = append(args, "--config", config)
+				from = "--config"
+			}
+			if asJSON {
+				args = append(args, "--json")
+			}
+			code, out, errs := runCLI(args...)
+			want := agentclient.TargetDetails{Project: agentclient.ChoiceValue{Value: "shop", From: "--context"}, Environment: agentclient.ChoiceValue{Value: "prod", From: "--context"}, URL: agentclient.ChoiceValue{Value: server.URL, From: "projects.shop.environments.prod.url"}, Config: agentclient.ChoiceValue{Value: config, From: from}}
+			if code != 0 || errs != "" {
+				t.Fatalf("exit %d: %s %s", code, out, errs)
+			}
+			if asJSON {
+				var got agentclient.TargetDetails
+				if err := json.Unmarshal([]byte(out), &got); err != nil || got != want {
+					t.Fatalf("details %+v error %v want %+v", got, err, want)
+				}
+			} else {
+				expected := fmt.Sprintf("project: shop (--context)\nenvironment: prod (--context)\nurl: %s (projects.shop.environments.prod.url)\nconfig: %s (%s)\n", server.URL, config, from)
+				if out != expected {
+					t.Fatalf("output %q want %q", out, expected)
+				}
+			}
+			if store.Calls() != 0 || requests.Load() != 0 || strings.Contains(out+errs, "secret-sentinel") {
+				t.Fatalf("store %d requests %d output %q %q", store.Calls(), requests.Load(), out, errs)
+			}
+		}
+	}
+}
+
+func TestContextSelectionUsageComesFirst(t *testing.T) {
+	for _, name := range []string{"APPDATA", "HOME", "XDG_CONFIG_HOME", "KEDGR_CONFIG"} {
+		t.Setenv(name, "")
+	}
+	t.Chdir(t.TempDir())
+	for _, tail := range [][]string{
+		{"--context", "shop/prod", "-e", "prod"},
+		{"-e", "prod", "--context", "shop/prod"},
+		{"--context", "shop/prod", "--project", "shop"},
+		{"--project", "shop", "--context", "shop/prod"},
+		{"--context", "shop/prod", "--context", "shop/prod"},
+		{"--context", ""}, {"--context", "shop"}, {"--context", "shop/prod/extra"},
+		{"--context", "shop/prod", "--manifest-dir", "missing"},
+		{"--context", "shop/prod", "--", "extra"},
+	} {
+		code, out, errs := runCLI(append([]string{"context", "current"}, tail...)...)
+		if code != 2 || out != "" || !strings.Contains(errs, "usage: kedgr context current") || strings.Contains(errs, "no CLI configuration") {
+			t.Errorf("%q exit %d stdout %q stderr %q", tail, code, out, errs)
+		}
+	}
+}
+
 func TestContextCurrentSelectsTheSameProdAsAgentInfo(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(r.URL.Path, "/")
