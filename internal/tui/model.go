@@ -88,6 +88,7 @@ type Model struct {
 
 	lastRefresh time.Time
 	interrupted bool
+	pickAgain   bool
 }
 
 // NewModel makes the interface for an agent. now is the clock, which the tests fix.
@@ -767,6 +768,10 @@ func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	if !m.typing() {
 		switch {
+		case key.Matches(msg, k.Contexts):
+			m.pickAgain = true
+			m.shutdown()
+			return tea.Quit
 		case key.Matches(msg, k.Quit):
 			m.shutdown()
 			return tea.Quit

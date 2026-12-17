@@ -29,7 +29,12 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	return runWithUI(ctx, args, stdin, stdout, stderr, isTerminal, chooseFilteredContext, runDashboard)
 }
 
-func runWithUI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, terminal func(any) bool, choose func(context.Context, string, []targetChoice, string, string, io.Reader, io.Writer) (scope.ID, bool, error), dashboard func(context.Context, *agentclient.Target, io.Reader, io.Writer, io.Writer) int) int {
+type dashboardResult struct {
+	code      int
+	pickAgain bool
+}
+
+func runWithUI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, terminal func(any) bool, choose func(context.Context, string, []targetChoice, string, string, io.Reader, io.Writer) (scope.ID, bool, error), dashboard func(context.Context, *agentclient.Target, io.Reader, io.Writer, io.Writer) dashboardResult) int {
 	var env, config, project string
 	var projectGiven, envGiven bool
 	flags := ValueFlags()
@@ -73,77 +78,97 @@ func runWithUI(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	if !envGiven {
-		config, err := agentclient.ReadConfig(path)
+	pickAgain := false
+	for {
+		if !envGiven || pickAgain {
+			config, err := agentclient.ReadConfig(path)
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			if len(config.SortedIDs()) == 0 {
+				fmt.Fprintln(stderr, "no contexts configured")
+				return 1
+			}
+			if !pickAgain && envFromVariable && !projectGiven {
+				name, ok, err := manifest.ProjectName(manifest.DefaultDir())
+				if err != nil {
+					fmt.Fprintln(stderr, "cannot read the project from the manifest")
+					return 1
+				}
+				if ok {
+					project = name
+				}
+			}
+			choices := startupChoices(config, project, env)
+			if len(choices) == 0 {
+				fmt.Fprintln(stderr, "no contexts match the selected filters")
+				return 1
+			}
+			id := choices[0].id
+			if len(choices) > 1 || pickAgain {
+				if !terminal(stdin) || !terminal(stdout) {
+					fmt.Fprintln(stderr, "kedgr ui needs a terminal")
+					return 1
+				}
+				var selected bool
+				id, selected, err = choose(ctx, path, choices, project, env, stdin, stdout)
+				if errors.Is(err, context.Canceled) {
+					return 130
+				}
+				if err != nil {
+					fmt.Fprintln(stderr, "ui stopped:", err)
+					return 1
+				}
+				if !selected {
+					return 0
+				}
+			}
+			project, env = id.Project, id.Environment
+		}
+		target, err := agentclient.ResolveContext(ctx, path, agentclient.Selector{Project: project, Environment: env, ManifestDir: manifest.DefaultDir()})
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		if len(config.SortedIDs()) == 0 {
-			fmt.Fprintln(stderr, "no contexts configured")
+		if !terminal(stdin) || !terminal(stdout) {
+			fmt.Fprintln(stderr, "kedgr ui needs a terminal")
 			return 1
 		}
-		if envFromVariable && !projectGiven {
-			name, ok, err := manifest.ProjectName(manifest.DefaultDir())
-			if err != nil {
-				fmt.Fprintln(stderr, "cannot read the project from the manifest")
-				return 1
-			}
-			if ok {
-				project = name
-			}
+		dashboardCtx, cancel := context.WithCancel(ctx)
+		result := dashboard(dashboardCtx, target, stdin, stdout, stderr)
+		cancel()
+		if ctx.Err() != nil {
+			return 130
 		}
-		choices := startupChoices(config, project, env)
-		if len(choices) == 0 {
-			fmt.Fprintln(stderr, "no contexts match the selected filters")
-			return 1
+		if result.code != 0 || !result.pickAgain {
+			return result.code
 		}
-		id := choices[0].id
-		if len(choices) > 1 {
-			if !terminal(stdin) || !terminal(stdout) {
-				fmt.Fprintln(stderr, "kedgr ui needs a terminal")
-				return 1
-			}
-			var selected bool
-			id, selected, err = choose(ctx, path, choices, project, env, stdin, stdout)
-			if errors.Is(err, context.Canceled) {
-				return 130
-			}
-			if err != nil {
-				fmt.Fprintln(stderr, "ui stopped:", err)
-				return 1
-			}
-			if !selected {
-				return 0
-			}
-		}
-		project, env = id.Project, id.Environment
+		pickAgain = true
+		project, env = "", ""
 	}
-	target, err := agentclient.ResolveContext(ctx, path, agentclient.Selector{Project: project, Environment: env, ManifestDir: manifest.DefaultDir()})
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	if !terminal(stdin) || !terminal(stdout) {
-		fmt.Fprintln(stderr, "kedgr ui needs a terminal")
-		return 1
-	}
-	return dashboard(ctx, target, stdin, stdout, stderr)
 }
 
-func runDashboard(ctx context.Context, target *agentclient.Target, stdin io.Reader, stdout, stderr io.Writer) int {
+func runDashboard(ctx context.Context, target *agentclient.Target, stdin io.Reader, stdout, stderr io.Writer) dashboardResult {
 	model := NewModel(newClient(ctx, target), target.Env, time.Now)
 	program := tea.NewProgram(model, tea.WithContext(ctx), tea.WithoutSignalHandler(), tea.WithInput(stdin), tea.WithOutput(stdout))
 	_, err := program.Run()
 	model.shutdown()
+	return model.exitResult(err, stderr)
+}
+
+func (model *Model) exitResult(err error, stderr io.Writer) dashboardResult {
 	if model.interrupted {
-		return 130
+		return dashboardResult{code: 130}
 	}
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, tea.ErrProgramKilled) {
-		fmt.Fprintln(stderr, "ui stopped:", target.Redact(err.Error()))
-		return 1
+		fmt.Fprintln(stderr, "ui stopped:", model.c.target.Redact(err.Error()))
+		return dashboardResult{code: 1}
 	}
-	return 0
+	if errors.Is(err, context.Canceled) || errors.Is(err, tea.ErrProgramKilled) {
+		return dashboardResult{code: 130}
+	}
+	return dashboardResult{pickAgain: model.pickAgain}
 }
 
 // isTerminal reports whether a stream is a terminal.

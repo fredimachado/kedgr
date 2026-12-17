@@ -1,5 +1,5 @@
 #!/bin/bash
-# The startup picker shows linked directories, hosted health and the last operation.
+# The picker shows linked directories and returns from fresh dashboards.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 
@@ -123,7 +123,38 @@ cat > "$tui_dir/script.json" <<JSON
   {"wait_gone": "Choose a context", "timeout": "20s"},
   {"wait_gone": "/$SECOND/$ENVN", "timeout": "20s"},
   {"wait_text": "$SECOND/$ENVN", "timeout": "20s"},
+  {"wait_text": "v1", "timeout": "30s"},
   {"snapshot": "dashboard"},
+  {"keys": ["?"]},
+  {"wait_text": "contexts", "timeout": "20s"},
+  {"wait_text": "shift+tab", "timeout": "20s"},
+  {"snapshot": "help"},
+  {"keys": ["?"]},
+  {"wait_gone": "shift+tab", "timeout": "20s"},
+  {"keys": ["3"]},
+  {"wait_text": "CPU", "timeout": "30s"},
+  {"keys": ["c"]},
+  {"wait_text": "Choose a context", "timeout": "20s"},
+  {"wait_text": "$PROJECT/$ENVN", "timeout": "20s"},
+  {"wait_text": "$SECOND/$ENVN", "timeout": "20s"},
+  {"wait_text": "Manifest directory: $first_detail", "timeout": "20s"},
+  {"wait_text": "no token", "timeout": "30s"},
+  {"wait_text": "web: $outcome", "timeout": "30s"},
+  {"wait_gone": "checking…", "timeout": "30s"},
+  {"snapshot": "returned"},
+  {"keys": ["/"]},
+  {"wait_text": "esc apply", "timeout": "20s"},
+  {"type": "$PROJECT/$ENVN"},
+  {"wait_text": "/$PROJECT/$ENVN", "timeout": "20s"},
+  {"wait_text": "Manifest directory: $first_detail", "timeout": "20s"},
+  {"keys": ["enter"]},
+  {"wait_gone": "Choose a context", "timeout": "20s"},
+  {"wait_gone": "/$PROJECT/$ENVN", "timeout": "20s"},
+  {"wait_text": "$PROJECT/$ENVN", "timeout": "20s"},
+  {"wait_text": "No apps deployed yet.", "timeout": "30s"},
+  {"snapshot": "switched"},
+  {"keys": ["c"]},
+  {"wait_text": "Choose a context", "timeout": "20s"},
   {"keys": ["q"]},
   {"expect_exit": 0}
 ]
@@ -134,7 +165,7 @@ if [ "$links_state" = malformed ]; then
   mv "$tui_dir/with-notice.json" "$tui_dir/script.json" || die "save links notice wait"
 fi
 out=$("$TUI_BIN" --command "\"$BIN\" ui --config \"$picker_config\"" --env KEDGR_ENV= --size "${cols}x${rows}" \
-  --script "$tui_dir/script.json" --out "$tui_dir/out" --timeout 90s --redact-env KEDGR_ADMIN_TOKEN \
+  --script "$tui_dir/script.json" --out "$tui_dir/out" --timeout 180s --redact-env KEDGR_ADMIN_TOKEN \
   --redact-env "$second_var" --redact-env "$(env_var "$THIRD" "$ENVN")" 2>&1); code=$?
 expect_code "picker opens the filtered dashboard" 0 "$code" "$out"
 if [ "$code" -ne 0 ]; then finish; fi
@@ -184,6 +215,77 @@ else
 fi
 screen=$(cat "$tui_dir"/out/*dashboard*.txt 2>/dev/null)
 expect_contains "dashboard names the second pair" "$screen" "$SECOND/$ENVN"
+screen=$(cat "$tui_dir"/out/*help*.txt 2>/dev/null) || die "read dashboard help"
+if grep -Eq 'c +contexts' <<<"$screen"; then
+  pass "dashboard help shows the context key ($links_state)"
+else
+  fail "dashboard help shows the context key ($links_state)" "missing c contexts"
+fi
+screen=$(cat "$tui_dir"/out/*returned*.txt 2>/dev/null) || die "read returned picker"
+for pair in "$PROJECT/$ENVN" "$SECOND/$ENVN" "$NOCRED/$ENVN"; do
+  expect_eq "returned picker shows $pair once ($links_state)" 1 "$(grep -Fc -- "$pair" <<<"$screen")"
+done
+expect_contains "returned picker resets the filter ($links_state)" "$screen" "Manifest directory: $first_detail"
+screen=$(cat "$tui_dir"/out/*switched*.txt 2>/dev/null) || die "read switched dashboard"
+expect_contains "switched dashboard names the first pair ($links_state)" "$screen" "$PROJECT/$ENVN"
+expect_contains "switched dashboard has its own inventory ($links_state)" "$screen" "No apps deployed yet."
+expect_eq "switched dashboard has no old pair ($links_state)" 0 "$(grep -Fc -- "$SECOND/$ENVN" <<<"$screen")"
+done
+
+# An explicit startup selection also returns to the complete picker. Restore valid links first.
+cat > "$RUN/fleet-picker/config.links.json" <<JSON || die "restore project link"
+{"$SECOND": "$linked_dir"}
+JSON
+for ending in dismiss interrupt; do
+  tui_dir=$LOG/tui-fleet-direct-$ending
+  mkdir -p "$tui_dir" || die "create direct driver directory"
+  cat > "$tui_dir/script.json" <<JSON || die "write direct driver script"
+[
+  {"wait_text": "$SECOND/$ENVN", "timeout": "20s"},
+  {"wait_text": "v1", "timeout": "30s"},
+  {"keys": ["c"]},
+  {"wait_text": "Choose a context", "timeout": "20s"},
+  {"wait_text": "$PROJECT/$ENVN", "timeout": "20s"},
+  {"wait_text": "$SECOND/$ENVN", "timeout": "20s"},
+  {"wait_text": "Manifest directory: unlinked", "timeout": "20s"},
+  {"wait_gone": "checking…", "timeout": "30s"},
+  {"snapshot": "direct"},
+  {"keys": ["/"]},
+  {"wait_text": "esc apply", "timeout": "20s"},
+  {"type": "$PROJECT/$ENVN"},
+  {"wait_text": "/$PROJECT/$ENVN", "timeout": "20s"},
+  {"wait_text": "Manifest directory: unlinked", "timeout": "20s"},
+  {"keys": ["enter"]},
+  {"wait_gone": "Choose a context", "timeout": "20s"},
+  {"wait_gone": "/$PROJECT/$ENVN", "timeout": "20s"},
+  {"wait_text": "$PROJECT/$ENVN", "timeout": "20s"},
+  {"wait_text": "No apps deployed yet.", "timeout": "30s"},
+  {"snapshot": "fresh"},
+  {"keys": ["c"]},
+  {"wait_text": "Choose a context", "timeout": "20s"},
+  {"keys": ["q"]},
+  {"expect_exit": 0}
+]
+JSON
+  if [ "$ending" = interrupt ]; then
+    jq '.[0:9] + [{keys: ["ctrl+c"]}, {expect_exit: 130}]' "$tui_dir/script.json" > "$tui_dir/interrupt.json" || die "write interruption script"
+    mv "$tui_dir/interrupt.json" "$tui_dir/script.json" || die "save interruption script"
+  fi
+  out=$("$TUI_BIN" --command "\"$BIN\" ui -e \"$ENVN\" --project \"$SECOND\" --config \"$picker_config\"" \
+    --env KEDGR_ENV= --size "${cols}x${rows}" --script "$tui_dir/script.json" --out "$tui_dir/out" \
+    --timeout 120s --redact-env KEDGR_ADMIN_TOKEN --redact-env "$second_var" \
+    --redact-env "$(env_var "$THIRD" "$ENVN")" 2>&1); code=$?
+  expect_code "direct dashboard returns and $ending exits correctly" 0 "$code" "$out"
+  if [ "$code" -ne 0 ]; then finish; fi
+  screen=$(cat "$tui_dir"/out/*direct*.txt 2>/dev/null) || die "read direct picker"
+  for pair in "$PROJECT/$ENVN" "$SECOND/$ENVN"; do
+    expect_eq "direct return shows $pair once ($ending)" 1 "$(grep -Fc -- "$pair" <<<"$screen")"
+  done
+  if [ "$ending" = dismiss ]; then
+    screen=$(cat "$tui_dir"/out/*fresh*.txt 2>/dev/null) || die "read direct switched dashboard"
+    expect_contains "direct switch opens the other pair" "$screen" "$PROJECT/$ENVN"
+    expect_contains "direct switch resets the inventory" "$screen" "No apps deployed yet."
+  fi
 done
 
 finish

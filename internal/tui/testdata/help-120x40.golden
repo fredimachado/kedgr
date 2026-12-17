@@ -37,4 +37,4 @@ shift+tab previous tab    ↓/j    down         esc   back      p replica    b r
 1-4       go to tab       pgup   page up      /     filter    r refresh    a approve                                    
 ?         help            pgdn   page down    l     logs      a scope      x reject                                     
 q         quit            g/home top                                                                                    
-                          G/end  bottom                                                                                 
+c         contexts        G/end  bottom                                                                                 

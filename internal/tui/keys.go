@@ -14,6 +14,7 @@ type keyMap struct {
 	Follow, Replica, Refresh key.Binding
 	Logs                     key.Binding
 	Help, Quit               key.Binding
+	Contexts                 key.Binding
 	// The actions: they are shown only in the views where they apply.
 	Restart, Rollback, Approve, Reject key.Binding
 }
@@ -41,6 +42,7 @@ func newKeyMap() keyMap {
 		Logs:        key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "logs")),
 		Help:        key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
 		Quit:        key.NewBinding(key.WithKeys("q", "ctrl+c"), key.WithHelp("q", "quit")),
+		Contexts:    key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "contexts")),
 		Restart:     key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "restart")),
 		Rollback:    key.NewBinding(key.WithKeys("b"), key.WithHelp("b", "roll back")),
 		Approve:     key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "approve")),
@@ -90,7 +92,7 @@ func (c contextKeys) ShortHelp() []key.Binding {
 	case helpApprovalDetail:
 		return []key.Binding{k.Up, k.Approve, k.Reject, k.Back, k.Help, k.Quit}
 	}
-	return []key.Binding{k.Up, k.Open, k.Restart, k.Rollback, k.Filter, k.ToggleScope, k.Help, k.Quit}
+	return []key.Binding{k.Up, k.Open, k.Restart, k.Rollback, k.Filter, k.ToggleScope, k.Help, k.Quit, k.Contexts}
 }
 
 func (c contextKeys) FullHelp() [][]key.Binding {
@@ -100,7 +102,7 @@ func (c contextKeys) FullHelp() [][]key.Binding {
 		b.SetEnabled(true)
 	}
 	return [][]key.Binding{
-		{k.NextTab, k.PrevTab, k.GoTab, k.Help, k.Quit},
+		{k.NextTab, k.PrevTab, k.GoTab, k.Help, k.Quit, k.Contexts},
 		{k.Up, k.Down, k.PageUp, k.PageDn, k.Top, k.Bottom},
 		{k.Open, k.Back, k.Filter, k.Logs},
 		{k.Follow, k.Replica, k.Refresh, k.ToggleScope},
