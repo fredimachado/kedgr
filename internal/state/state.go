@@ -173,7 +173,10 @@ type Audit struct {
 type IngressState struct {
 	AccountID, APITokenSecret, TunnelID, TunnelName string
 	DNS                                             bool
-	Updated                                         time.Time
+	// AccessSession is the application session of the applied ingress.cloudflare.access, such as "168h". It is empty
+	// when Access is not configured.
+	AccessSession string
+	Updated       time.Time
 }
 
 // IngressRoute is one hostname that routes through the environment's tunnel.
@@ -1435,7 +1438,7 @@ func (s *Store) Ingress(ctx context.Context) (IngressState, error) {
 	var st IngressState
 	var dns int
 	var ms int64
-	err := s.queryRow(ctx, `SELECT account_id,api_token_secret,tunnel_id,tunnel_name,dns,updated FROM ingress WHERE environment=?`, s.env).Scan(&st.AccountID, &st.APITokenSecret, &st.TunnelID, &st.TunnelName, &dns, &ms)
+	err := s.queryRow(ctx, `SELECT account_id,api_token_secret,tunnel_id,tunnel_name,dns,updated,access_session FROM ingress WHERE environment=?`, s.env).Scan(&st.AccountID, &st.APITokenSecret, &st.TunnelID, &st.TunnelName, &dns, &ms, &st.AccessSession)
 	if err != nil {
 		return IngressState{}, err
 	}
@@ -1466,7 +1469,7 @@ func (s *Store) SetIngress(ctx context.Context, opID string, st IngressState) er
 	if err = owned(ctx, tx, s.env, opID); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO ingress VALUES(?,?,?,?,?,?,?) ON CONFLICT(environment) DO UPDATE SET account_id=excluded.account_id,api_token_secret=excluded.api_token_secret,tunnel_id=excluded.tunnel_id,tunnel_name=excluded.tunnel_name,dns=excluded.dns,updated=excluded.updated`, s.env, st.AccountID, st.APITokenSecret, st.TunnelID, st.TunnelName, dns, updated)
+	_, err = tx.ExecContext(ctx, `INSERT INTO ingress(environment,account_id,api_token_secret,tunnel_id,tunnel_name,dns,updated,access_session) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(environment) DO UPDATE SET account_id=excluded.account_id,api_token_secret=excluded.api_token_secret,tunnel_id=excluded.tunnel_id,tunnel_name=excluded.tunnel_name,dns=excluded.dns,updated=excluded.updated,access_session=excluded.access_session`, s.env, st.AccountID, st.APITokenSecret, st.TunnelID, st.TunnelName, dns, updated, st.AccessSession)
 	if err != nil {
 		return err
 	}
@@ -1534,8 +1537,9 @@ func (s *Store) ClearKeptTunnel(ctx context.Context, opID string) error {
 	return tx.Commit()
 }
 
-// ClearIngress removes the environment's managed ingress configuration and every route in it.
-// It requires the environment lock to be held by opID.
+// ClearIngress removes the environment's managed ingress configuration, every route in it and its remaining public
+// Access intents. It refuses while an Access application, policy or protected intent is outstanding: cleanup settles
+// those first, and clearing them here would lose what a retry needs. It requires the environment lock to be held by opID.
 func (s *Store) ClearIngress(ctx context.Context, opID string) error {
 	tx, err := s.begin(ctx)
 	if err != nil {
@@ -1545,7 +1549,13 @@ func (s *Store) ClearIngress(ctx context.Context, opID string) error {
 	if err = owned(ctx, tx, s.env, opID); err != nil {
 		return err
 	}
+	if err = accessOutstanding(ctx, tx, s.env); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM ingress_routes WHERE environment=?`, s.env); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM ingress_access_intents WHERE environment=?`, s.env); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM ingress WHERE environment=?`, s.env); err != nil {

@@ -1,0 +1,573 @@
+package state
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+)
+
+func protectedApp(host, app, policy string) AccessApplication {
+	return AccessApplication{Hostname: host, App: app, Role: "web", AccountID: "acct", AppID: "app-" + host, Policy: policy,
+		PolicyID: "policy-" + policy, Audience: "aud-" + host, TeamName: "team", Session: "168h", Created: true}
+}
+
+// accessRows reads every Access row of the store's environment.
+func accessRows(t *testing.T, s *Store) ([]AccessIntent, []AccessApplication, []AccessPolicy) {
+	t.Helper()
+	intents, err := s.AccessIntents(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apps, err := s.AccessApplications(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policies, err := s.AccessPolicies(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return intents, apps, policies
+}
+
+func wantAccessRows(t *testing.T, s *Store, intents []AccessIntent, apps []AccessApplication, policies []AccessPolicy) {
+	t.Helper()
+	gotIntents, gotApps, gotPolicies := accessRows(t, s)
+	if !reflect.DeepEqual(gotIntents, intents) {
+		t.Errorf("intents = %+v, want %+v", gotIntents, intents)
+	}
+	if !reflect.DeepEqual(gotApps, apps) {
+		t.Errorf("applications = %+v, want %+v", gotApps, apps)
+	}
+	if !reflect.DeepEqual(gotPolicies, policies) {
+		t.Errorf("policies = %+v, want %+v", gotPolicies, policies)
+	}
+}
+
+// A v33 store with managed ingress, one owned and one adopted route, upgrades with every value intact, no Access
+// configured, and no Access inventory or intent.
+func TestSchema34PreservesManagedIngress(t *testing.T) {
+	dir, keyFile := frozenState(t, "testdata/schema-v33.sql")
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err = db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err == nil && version != 33 {
+		err = fmt.Errorf("fixture schema %d, want 33", version)
+	}
+	if err == nil {
+		_, err = db.ExecContext(ctx, `INSERT INTO ingress VALUES('test','acct','CF_API_TOKEN','tunnel-1','demo-test',1,5000),('other','acct','CF_API_TOKEN','tunnel-2','demo-other',0,6000)`)
+	}
+	if err == nil {
+		_, err = db.ExecContext(ctx, `INSERT INTO ingress_routes VALUES
+			('test','api.example.com','api','web','http://demo-test-api-web:8080','zone-1','record-1',1,1,''),
+			('test','docs.example.com','docs','web','http://demo-test-docs-web:80','zone-1','record-2',0,0,'the team''s record')`)
+	}
+	if closeErr := db.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(dir, keyFile, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got, err := s.SchemaVersion(ctx); err != nil || got != schemaVersion {
+		t.Fatalf("schema = %d, error %v, want %d", got, err, schemaVersion)
+	}
+	want := IngressState{AccountID: "acct", APITokenSecret: "CF_API_TOKEN", TunnelID: "tunnel-1", TunnelName: "demo-test", DNS: true, Updated: time.UnixMilli(5000).UTC()}
+	if got, err := s.Ingress(ctx); err != nil || got != want {
+		t.Fatalf("ingress after the upgrade = %+v, error %v, want %+v", got, err, want)
+	}
+	wantRoutes := []IngressRoute{
+		{Hostname: "api.example.com", App: "api", Role: "web", Service: "http://demo-test-api-web:8080", ZoneID: "zone-1", DNSRecordID: "record-1", RouteCreated: true, DNSCreated: true},
+		{Hostname: "docs.example.com", App: "docs", Role: "web", Service: "http://demo-test-docs-web:80", ZoneID: "zone-1", DNSRecordID: "record-2", DNSPriorComment: "the team's record"},
+	}
+	if routes, err := s.IngressRoutes(ctx, ""); err != nil || !reflect.DeepEqual(routes, wantRoutes) {
+		t.Fatalf("routes after the upgrade = %+v, error %v, want %+v", routes, err, wantRoutes)
+	}
+	wantAccessRows(t, s, nil, nil, nil)
+	fresh, _, _ := testStoreWithSchema(t, "test", true)
+	for _, table := range []string{"ingress", "ingress_access_intents", "ingress_access_apps", "ingress_access_policies"} {
+		upgraded, created := columnInfo(t, s.db, table), columnInfo(t, fresh.db, table)
+		if len(upgraded) == 0 || !slices.Equal(upgraded, created) {
+			t.Errorf("%s columns: upgraded %q, fresh %q", table, upgraded, created)
+		}
+	}
+	if got := columnInfo(t, s.db, "ingress"); len(got) == 0 || got[len(got)-1] != "access_session,TEXT,1,'',0" {
+		t.Errorf("ingress columns %q, want access_session TEXT NOT NULL DEFAULT '' last", got)
+	}
+}
+
+func TestAccessStateRequiresOperationLock(t *testing.T) {
+	s, _, _ := testStore(t)
+	ctx := t.Context()
+	finished := openIngressOp(t, s, "earlier")
+	if err := s.Finish(ctx, finished.ID, Outcome{State: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+	op := openIngressOp(t, s, "apply")
+	intent := AccessIntent{Hostname: "api.example.com", App: "api", Role: "web", Policy: "family"}
+	app := protectedApp("api.example.com", "api", "family")
+	policy := AccessPolicy{AccountID: "acct", Name: "family", PolicyID: "policy-family", Created: true}
+	writes := []struct {
+		name  string
+		write func(opID string) error
+	}{
+		{"SetAccessIntents", func(id string) error { return s.SetAccessIntents(ctx, id, []AccessIntent{intent}) }},
+		{"SetAccessIntents with no wants", func(id string) error { return s.SetAccessIntents(ctx, id, nil) }},
+		{"SetAccessApplication", func(id string) error { return s.SetAccessApplication(ctx, id, app) }},
+		{"SetAccessPolicy", func(id string) error { return s.SetAccessPolicy(ctx, id, policy) }},
+		{"DeleteAccessIntent", func(id string) error { return s.DeleteAccessIntent(ctx, id, intent.Hostname) }},
+		{"DeleteAccessApplication", func(id string) error { return s.DeleteAccessApplication(ctx, id, app.Hostname) }},
+		{"DeleteAccessPolicy", func(id string) error { return s.DeleteAccessPolicy(ctx, id, policy.Name) }},
+	}
+	refused := func() {
+		t.Helper()
+		for _, w := range writes {
+			for _, id := range []string{"", "missing", finished.ID} {
+				if err := w.write(id); !errors.Is(err, ErrConflict) {
+					t.Errorf("%s by operation %q: error %v, want ErrConflict", w.name, id, err)
+				}
+			}
+		}
+	}
+	refused()
+	wantAccessRows(t, s, nil, nil, nil)
+
+	for _, w := range writes[:4] {
+		if err := w.write(op.ID); err != nil {
+			t.Fatalf("%s by the lock holder: %v", w.name, err)
+		}
+	}
+	all := func() {
+		t.Helper()
+		wantAccessRows(t, s, []AccessIntent{intent}, []AccessApplication{app}, []AccessPolicy{policy})
+	}
+	all()
+	refused()
+	all()
+	for _, w := range writes[4:] {
+		if err := w.write(op.ID); err != nil {
+			t.Fatalf("%s by the lock holder: %v", w.name, err)
+		}
+	}
+	wantAccessRows(t, s, nil, nil, nil)
+}
+
+func TestAccessStateRefusesIncompleteRows(t *testing.T) {
+	s, _, _ := testStore(t)
+	ctx := t.Context()
+	op := openIngressOp(t, s, "apply")
+	valid := AccessIntent{Hostname: "api.example.com", App: "api", Role: "web", Policy: "family"}
+	for _, bad := range []AccessIntent{
+		{App: "api", Role: "web", Policy: "family"},
+		{Hostname: "api.example.com", Role: "web"},
+		{Hostname: "api.example.com", App: "api"},
+	} {
+		// The batch is written together or not at all.
+		if err := s.SetAccessIntents(ctx, op.ID, []AccessIntent{valid, bad}); err == nil {
+			t.Errorf("intent %+v accepted", bad)
+		}
+	}
+	if err := s.SetAccessIntents(ctx, op.ID, []AccessIntent{valid, {Hostname: valid.Hostname, App: "api", Role: "web"}}); err == nil {
+		t.Error("two intents for one hostname accepted")
+	}
+	complete := protectedApp("api.example.com", "api", "family")
+	for _, blank := range []func(*AccessApplication){
+		func(a *AccessApplication) { a.Hostname = "" }, func(a *AccessApplication) { a.App = "" },
+		func(a *AccessApplication) { a.Role = "" }, func(a *AccessApplication) { a.AccountID = "" },
+		func(a *AccessApplication) { a.AppID = "" }, func(a *AccessApplication) { a.Policy = "" },
+		func(a *AccessApplication) { a.PolicyID = "" }, func(a *AccessApplication) { a.Audience = "" },
+		func(a *AccessApplication) { a.TeamName = "" }, func(a *AccessApplication) { a.Session = "" },
+	} {
+		a := complete
+		blank(&a)
+		if err := s.SetAccessApplication(ctx, op.ID, a); err == nil {
+			t.Errorf("application %+v accepted", a)
+		}
+	}
+	for _, p := range []AccessPolicy{{Name: "family", PolicyID: "p"}, {AccountID: "acct", PolicyID: "p"}, {AccountID: "acct", Name: "family"}} {
+		if err := s.SetAccessPolicy(ctx, op.ID, p); err == nil {
+			t.Errorf("policy %+v accepted", p)
+		}
+	}
+	wantAccessRows(t, s, nil, nil, nil)
+}
+
+// Two environments in one state file each keep their own Access rows for the same hostname and policy name. One store
+// holds the state directory at a time, so the test switches between them.
+func TestAccessStateSeparatesEnvironments(t *testing.T) {
+	s, dir, key := testStore(t)
+	ctx := t.Context()
+	reopen := func(env string) *Store {
+		t.Helper()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		next, err := Open(dir, key, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { next.Close() })
+		return next
+	}
+	host := "api.example.com"
+	ownIntent := AccessIntent{Hostname: host, App: "api", Role: "web", Policy: "family"}
+	ownApp := protectedApp(host, "api", "family")
+	ownPolicy := AccessPolicy{AccountID: "acct", Name: "family", PolicyID: "policy-test", Created: true}
+	otherIntent := AccessIntent{Hostname: host, App: "site", Role: "front", Policy: "family"}
+	otherApp := AccessApplication{Hostname: host, App: "site", Role: "front", AccountID: "acct-2", AppID: "app-other", Policy: "family",
+		PolicyID: "policy-other", Audience: "aud-other", TeamName: "other-team", Session: "24h"}
+	otherPolicy := AccessPolicy{AccountID: "acct-2", Name: "family", PolicyID: "policy-other"}
+	write := func(opID string, st IngressState, intent AccessIntent, app AccessApplication, policy AccessPolicy) {
+		t.Helper()
+		if err := s.SetIngress(ctx, opID, st); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAccessIntents(ctx, opID, []AccessIntent{intent}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAccessPolicy(ctx, opID, policy); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAccessApplication(ctx, opID, app); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ours := func() {
+		t.Helper()
+		wantAccessRows(t, s, []AccessIntent{ownIntent}, []AccessApplication{ownApp}, []AccessPolicy{ownPolicy})
+		if st, err := s.Ingress(ctx); err != nil || st.AccessSession != "168h" {
+			t.Errorf("ingress %+v, error %v, want session 168h", st, err)
+		}
+	}
+	op := openIngressOp(t, s, "apply")
+	write(op.ID, IngressState{AccountID: "acct", APITokenSecret: "CF", TunnelID: "t1", TunnelName: "demo-test", AccessSession: "168h"}, ownIntent, ownApp, ownPolicy)
+	ours()
+
+	s = reopen("other")
+	wantAccessRows(t, s, nil, nil, nil)
+	// This environment's operation holds no lock in the other one.
+	if err := s.SetAccessApplication(ctx, op.ID, otherApp); !errors.Is(err, ErrConflict) {
+		t.Fatalf("a write under another environment's operation: error %v, want ErrConflict", err)
+	}
+	otherOp := openIngressOp(t, s, "apply")
+	write(otherOp.ID, IngressState{AccountID: "acct-2", APITokenSecret: "CF", TunnelID: "t2", TunnelName: "demo-other", AccessSession: "24h"}, otherIntent, otherApp, otherPolicy)
+	wantAccessRows(t, s, []AccessIntent{otherIntent}, []AccessApplication{otherApp}, []AccessPolicy{otherPolicy})
+	if st, err := s.Ingress(ctx); err != nil || st.AccessSession != "24h" {
+		t.Errorf("other ingress %+v, error %v, want session 24h", st, err)
+	}
+	// The other environment cleans up and clears its ingress while the first keeps outstanding Access work.
+	if err := s.DeleteAccessApplication(ctx, otherOp.ID, host); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteAccessPolicy(ctx, otherOp.ID, "family"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteAccessIntent(ctx, otherOp.ID, host); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearIngress(ctx, otherOp.ID); err != nil {
+		t.Fatalf("clearing the other environment: %v", err)
+	}
+	wantAccessRows(t, s, nil, nil, nil)
+
+	s = reopen("test")
+	ours()
+	if err := s.ClearIngress(ctx, op.ID); err == nil {
+		t.Fatal("this environment's ingress cleared with outstanding Access work")
+	}
+	ours()
+}
+
+// A publication that turns a public hostname protected records the protected intent before its Access writes. When it
+// fails before any application exists, the intent outlives the operation and a restart even though the previous public
+// route row still stands.
+func TestAccessIntentSurvivesFailedPublication(t *testing.T) {
+	s, dir, key := testStore(t)
+	ctx := t.Context()
+	route := IngressRoute{Hostname: "api.example.com", App: "api", Role: "web", Service: "http://demo-test-api-web:8080", ZoneID: "zone-1", DNSRecordID: "record-1", RouteCreated: true, DNSCreated: true}
+	public := openIngressOp(t, s, "public")
+	if err := s.SetIngress(ctx, public.ID, IngressState{AccountID: "acct", APITokenSecret: "CF", TunnelID: "t", TunnelName: "demo-test", DNS: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAccessIntents(ctx, public.ID, []AccessIntent{{Hostname: route.Hostname, App: "api", Role: "web"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetIngressRoute(ctx, public.ID, route); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(ctx, public.ID, Outcome{State: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+
+	protect, _, err := s.Admit(ctx, Admission{RequestID: "protect", ActorID: "admin", ActorName: "ops", Remote: "192.0.2.7", Kind: "deploy", App: "api", PublicRequest: []byte(`{"app":"api"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	protected := AccessIntent{Hostname: route.Hostname, App: "api", Role: "web", Policy: "family"}
+	if err = s.SetAccessIntents(ctx, protect.ID, []AccessIntent{protected}); err != nil {
+		t.Fatal(err)
+	}
+	// The application create failed: the release stays, the environment stays protected, and no Access row was written.
+	if err = s.Finish(ctx, protect.ID, Outcome{State: "failed", Protected: true, Err: "access application create failed", Reason: "Cloudflare refused the Access application",
+		Release: &Release{App: "api", Manifest: []byte(`{}`)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir, key, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	wantAccessRows(t, reopened, []AccessIntent{protected}, nil, nil)
+	if routes, err := reopened.IngressRoutes(ctx, ""); err != nil || !reflect.DeepEqual(routes, []IngressRoute{route}) {
+		t.Errorf("routes = %+v, error %v, want the previous public route", routes, err)
+	}
+	if p, err := reopened.Protected(ctx); err != nil || !p {
+		t.Errorf("protected = %v, error %v, want the failed release's protection kept", p, err)
+	}
+	if r, err := reopened.Applied(ctx, "api"); err != nil || r.OperationID != protect.ID {
+		t.Errorf("applied release %+v, error %v, want the failed operation's release", r, err)
+	}
+}
+
+func TestAccessIntentChangesOnlyPlannedHosts(t *testing.T) {
+	s, _, _ := testStore(t)
+	ctx := t.Context()
+	op := openIngressOp(t, s, "apply")
+	a := AccessIntent{Hostname: "a.example.com", App: "api", Role: "web", Policy: "family"}
+	b := AccessIntent{Hostname: "b.example.com", App: "api", Role: "web", Policy: "friends"}
+	c := AccessIntent{Hostname: "c.example.com", App: "admin", Role: "web", Policy: "family"}
+	if err := s.SetAccessIntents(ctx, op.ID, []AccessIntent{c, a, b}); err != nil {
+		t.Fatal(err)
+	}
+	// A deployment of api that makes a public plans only a.
+	publicA := AccessIntent{Hostname: a.Hostname, App: a.App, Role: a.Role}
+	if err := s.SetAccessIntents(ctx, op.ID, []AccessIntent{publicA}); err != nil {
+		t.Fatal(err)
+	}
+	wantAccessRows(t, s, []AccessIntent{publicA, b, c}, nil, nil)
+	if got, err := s.AccessIntents(ctx, "api"); err != nil || !reflect.DeepEqual(got, []AccessIntent{publicA, b}) {
+		t.Errorf("api intents = %+v, error %v", got, err)
+	}
+	if got, err := s.AccessIntents(ctx, "admin"); err != nil || !reflect.DeepEqual(got, []AccessIntent{c}) {
+		t.Errorf("admin intents = %+v, error %v", got, err)
+	}
+	// Omission removes nothing. Removing a hostname takes its own deletion, which touches no other hostname.
+	if err := s.SetAccessIntents(ctx, op.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantAccessRows(t, s, []AccessIntent{publicA, b, c}, nil, nil)
+	for range 2 {
+		if err := s.DeleteAccessIntent(ctx, op.ID, b.Hostname); err != nil {
+			t.Fatal(err)
+		}
+		wantAccessRows(t, s, []AccessIntent{publicA, c}, nil, nil)
+	}
+}
+
+// Deleting route rows leaves the Access rows that cleanup still needs. ClearIngress refuses to drop outstanding Access
+// work and, once cleanup is done, clears the remaining public intents with the ingress.
+func TestAccessStateSurvivesRouteRemoval(t *testing.T) {
+	s, _, _ := testStore(t)
+	ctx := t.Context()
+	op := openIngressOp(t, s, "apply")
+	if err := s.SetIngress(ctx, op.ID, IngressState{AccountID: "acct", APITokenSecret: "CF", TunnelID: "t", TunnelName: "demo-test", AccessSession: "168h"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []IngressRoute{
+		{Hostname: "api.example.com", App: "api", Role: "web", Service: "http://svc:8080", ZoneID: "z", RouteCreated: true},
+		{Hostname: "admin.example.com", App: "admin", Role: "web", Service: "http://svc:9000", ZoneID: "z", RouteCreated: true},
+		{Hostname: "public.example.com", App: "api", Role: "web", Service: "http://svc:8080", ZoneID: "z", RouteCreated: true},
+	} {
+		if err := s.SetIngressRoute(ctx, op.ID, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := AccessPolicy{AccountID: "acct", Name: "family", PolicyID: "policy-family", Created: true}
+	apiApp, adminApp := protectedApp("api.example.com", "api", "family"), protectedApp("admin.example.com", "admin", "family")
+	apiIntent := AccessIntent{Hostname: "api.example.com", App: "api", Role: "web", Policy: "family"}
+	adminIntent := AccessIntent{Hostname: "admin.example.com", App: "admin", Role: "web", Policy: "family"}
+	publicIntent := AccessIntent{Hostname: "public.example.com", App: "api", Role: "web"}
+	if err := s.SetAccessPolicy(ctx, op.ID, policy); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []AccessApplication{apiApp, adminApp} {
+		if err := s.SetAccessApplication(ctx, op.ID, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SetAccessIntents(ctx, op.ID, []AccessIntent{apiIntent, adminIntent, publicIntent}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteIngressRoute(ctx, op.ID, "api.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ForgetIngressRoutes(ctx, op.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	intents := []AccessIntent{adminIntent, apiIntent, publicIntent}
+	wantAccessRows(t, s, intents, []AccessApplication{adminApp, apiApp}, []AccessPolicy{policy})
+
+	refuses := func(step string) {
+		t.Helper()
+		if err := s.ClearIngress(ctx, op.ID); err == nil {
+			t.Fatalf("%s: ClearIngress accepted outstanding Access work", step)
+		}
+		if st, err := s.Ingress(ctx); err != nil || st.AccessSession != "168h" {
+			t.Fatalf("%s: ingress after a refused clear %+v, error %v", step, st, err)
+		}
+	}
+	refuses("two applications, a policy and two protected intents")
+	wantAccessRows(t, s, intents, []AccessApplication{adminApp, apiApp}, []AccessPolicy{policy})
+	for _, step := range []struct {
+		name   string
+		delete func() error
+	}{
+		{"api application deleted", func() error { return s.DeleteAccessApplication(ctx, op.ID, apiApp.Hostname) }},
+		{"admin application deleted", func() error { return s.DeleteAccessApplication(ctx, op.ID, adminApp.Hostname) }},
+		{"policy deleted", func() error { return s.DeleteAccessPolicy(ctx, op.ID, policy.Name) }},
+		{"api intent settled", func() error { return s.DeleteAccessIntent(ctx, op.ID, apiIntent.Hostname) }},
+	} {
+		if err := step.delete(); err != nil {
+			t.Fatal(err)
+		}
+		refuses(step.name)
+	}
+	if err := s.DeleteAccessIntent(ctx, op.ID, adminIntent.Hostname); err != nil {
+		t.Fatal(err)
+	}
+	wantAccessRows(t, s, []AccessIntent{publicIntent}, nil, nil)
+	if err := s.ClearIngress(ctx, op.ID); err != nil {
+		t.Fatalf("clear after cleanup: %v", err)
+	}
+	if _, err := s.Ingress(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("ingress after clear: %v", err)
+	}
+	wantAccessRows(t, s, nil, nil, nil)
+}
+
+// Access rows written to an upgraded store survive reopening, and writing them again changes nothing. A failed upgrade
+// leaves the v33 state as it was, and a later open completes it.
+func TestAccessStateSurvivesReopenAndRetry(t *testing.T) {
+	dir, keyFile := frozenState(t, "testdata/schema-v33.sql")
+	ctx := t.Context()
+	raw := func(q string) {
+		t.Helper()
+		db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.ExecContext(ctx, q)
+		if closeErr := db.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	inspect := func() (version int, schema []string) {
+		t.Helper()
+		db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err = db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := db.QueryContext(ctx, `SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var q string
+			if err = rows.Scan(&q); err != nil {
+				t.Fatal(err)
+			}
+			schema = append(schema, q)
+		}
+		if err = rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return version, schema
+	}
+	raw(`INSERT INTO ingress_routes VALUES('test','api.example.com','api','web','http://svc:8080','z','r',1,1,'')`)
+	// SQLite cannot add a column to a view, so step 34 fails on this ingress after bootstrap and the earlier steps ran.
+	raw(`DROP TABLE ingress; CREATE VIEW ingress AS SELECT 'test' AS environment`)
+	beforeVersion, beforeSchema := inspect()
+	if s, err := Open(dir, keyFile, "test"); err == nil {
+		s.Close()
+		t.Fatal("the upgrade succeeded over an ingress view")
+	}
+	if version, schema := inspect(); version != 33 || !slices.Equal(schema, beforeSchema) || beforeVersion != 33 {
+		t.Fatalf("after a failed upgrade: schema %d and objects changed %v, want the v33 state untouched", version, !slices.Equal(schema, beforeSchema))
+	}
+	raw(`DROP VIEW ingress; CREATE TABLE ingress (environment TEXT PRIMARY KEY, account_id TEXT NOT NULL, api_token_secret TEXT NOT NULL, tunnel_id TEXT NOT NULL, tunnel_name TEXT NOT NULL, dns INTEGER NOT NULL, updated INTEGER NOT NULL);
+		INSERT INTO ingress VALUES('test','acct','CF','t','demo-test',1,5000)`)
+
+	s, err := Open(dir, keyFile, "test")
+	if err != nil {
+		t.Fatalf("retrying the upgrade: %v", err)
+	}
+	op := openIngressOp(t, s, "apply")
+	st := IngressState{AccountID: "acct", APITokenSecret: "CF", TunnelID: "t", TunnelName: "demo-test", DNS: true, AccessSession: "0s", Updated: time.UnixMilli(7000).UTC()}
+	policy := AccessPolicy{AccountID: "acct", Name: "family", PolicyID: "policy-family", Created: true}
+	adopted := AccessPolicy{AccountID: "acct", Name: "team", PolicyID: "policy-team"}
+	app := protectedApp("api.example.com", "api", "family")
+	intents := []AccessIntent{{Hostname: "api.example.com", App: "api", Role: "web", Policy: "family"}, {Hostname: "www.example.com", App: "site", Role: "web"}}
+	for range 2 {
+		if err = s.SetIngress(ctx, op.ID, st); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []AccessPolicy{policy, adopted} {
+			if err = s.SetAccessPolicy(ctx, op.ID, p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = s.SetAccessApplication(ctx, op.ID, app); err != nil {
+			t.Fatal(err)
+		}
+		if err = s.SetAccessIntents(ctx, op.ID, intents); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = s.Finish(ctx, op.ID, Outcome{State: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgradedVersion, upgradedSchema := inspect()
+	if upgradedVersion != schemaVersion {
+		t.Fatalf("upgraded schema %d, want %d", upgradedVersion, schemaVersion)
+	}
+	reopened, err := Open(dir, keyFile, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if version, schema := inspect(); version != upgradedVersion || !slices.Equal(schema, upgradedSchema) {
+		t.Errorf("reopening changed the schema: version %d, objects changed %v", version, !slices.Equal(schema, upgradedSchema))
+	}
+	wantAccessRows(t, reopened, intents, []AccessApplication{app}, []AccessPolicy{policy, adopted})
+	if got, err := reopened.Ingress(ctx); err != nil || got != st {
+		t.Errorf("ingress = %+v, error %v, want %+v", got, err, st)
+	}
+	if routes, err := reopened.IngressRoutes(ctx, ""); err != nil || len(routes) != 1 || routes[0].Hostname != "api.example.com" {
+		t.Errorf("routes = %+v, error %v, want the route from before the failed upgrade", routes, err)
+	}
+}
