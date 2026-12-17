@@ -78,7 +78,7 @@
 89-deploy-run-lease 180
 90-encrypted-backup 180
 87-mcp-write-access 120
-91-fleet-picker 40
+91-fleet-picker 42
 92-resend-lost-answer 240
 93-stateful-protection 300
 94-release-skew 120
