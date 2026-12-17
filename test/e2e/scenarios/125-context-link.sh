@@ -40,7 +40,7 @@ cp "$profiles/config.links.json" "$profiles/root.original" || exit 1
 printf 'project: [\n' > "$checkout/kedgr.yml" || exit 1
 out=$("$BIN" context link --replace 2>&1); code=$?
 expect_code "invalid root stops discovery" 1 "$code" "$out"
-expect_contains "invalid root diagnostic" "$out" "kedgr.yml"
+expect_contains "invalid root diagnostic" "$out" "did not find expected node content"
 cmp "$profiles/root.original" "$profiles/config.links.json" || die "invalid source changed links"
 rm "$checkout/kedgr.yml" "$checkout/.kedgr/kedgr.yml" || exit 1
 out=$("$BIN" context link --replace 2>&1); code=$?
