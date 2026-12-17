@@ -3,6 +3,7 @@
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 started=$SECONDS
+die() { fail "context tree fixture" "$1"; finish; }
 
 SECOND=$PROJECT-two
 THIRD=$PROJECT-three
@@ -54,8 +55,9 @@ done
 
 # The recorder uses a dummy token and a separate profile.
 export KEDGR_TREE_RECORDER_TOKEN=tree-recorder-dummy
+export KEDGR_TREE_RECORDER_SECOND_TOKEN=tree-recorder-second-dummy
 "$BIN" context add --project "$PROJECT" -e "$ENVN" --url "http://$HOOK_LISTEN/one" --token-env KEDGR_TREE_RECORDER_TOKEN --host "$PROJECT-rack" --config "$offline" >/dev/null || die "could not add first recorder context"
-"$BIN" context add --project "$SECOND" -e "$ENVN" --url "http://$HOOK_LISTEN/two" --token-env KEDGR_TREE_RECORDER_TOKEN --host "$PROJECT-rack" --config "$offline" >/dev/null || die "could not add second recorder context"
+"$BIN" context add --project "$SECOND" -e "$ENVN" --url "http://$HOOK_LISTEN/two" --token-env KEDGR_TREE_RECORDER_SECOND_TOKEN --host "$PROJECT-rack" --config "$offline" >/dev/null || die "could not add second recorder context"
 hook_reset || die "could not reset recorder"
 requests=$(hook_requests) || die "could not read recorder"
 jq -e 'type == "array" and length == 0' <<< "$requests" >/dev/null || die "recorder is not empty"
