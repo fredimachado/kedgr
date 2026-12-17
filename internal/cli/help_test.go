@@ -120,6 +120,21 @@ func TestFlagHelpTableHasNoUnusedEntries(t *testing.T) {
 	}
 }
 
+func TestContextLinkHelpUsesDirectoryMeaning(t *testing.T) {
+	for _, args := range [][]string{{"help", "context", "link"}, {"context", "link", "--help"}} {
+		code, out, errs := runCLI(args...)
+		if code != 0 || errs != "" || !strings.Contains(out, "Replace the project's linked directory") || !strings.Contains(out, "--manifest-dir") || strings.Contains(out, "--token-env") || strings.Contains(out, "--project") || strings.Contains(out, "stored secret") {
+			t.Fatalf("%v: exit %d stdout %q stderr %q", args, code, out, errs)
+		}
+	}
+	for _, args := range [][]string{{"help", "context", "unlink"}, {"context", "unlink", "--help"}} {
+		code, out, errs := runCLI(args...)
+		if code != 0 || errs != "" || !strings.Contains(out, "--project") || strings.Contains(out, "--replace") || strings.Contains(out, "--manifest-dir") {
+			t.Fatalf("%v: %d %q %q", args, code, out, errs)
+		}
+	}
+}
+
 func commandHelpArgs() map[string][]string {
 	commands := make(map[string][]string)
 	for _, name := range publicCommands {

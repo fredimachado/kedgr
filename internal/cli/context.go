@@ -39,13 +39,15 @@ const contextCurrentSyntax = "kedgr context current [-e ENV] [--project PROJECT]
 const contextListSyntax = "kedgr context list [--config FILE] [--check] [--json]"
 const contextRemoveSyntax = "kedgr context remove --project PROJECT -e ENV [--config FILE] [--delete-token]"
 
-const contextUsage = "usage: " + contextAddSyntax + "\n       " + contextCurrentSyntax + "\n       " + contextListSyntax + "\n       " + contextRemoveSyntax
+const contextUsage = "usage: " + contextAddSyntax + "\n       " + contextCurrentSyntax + "\n       " + contextListSyntax + "\n       " + contextRemoveSyntax + "\n       " + contextLinkSyntax + "\n       " + contextUnlinkSyntax
 
 var contextCommands = map[string]func([]string, io.Writer, io.Writer) int{
 	"current": runContextCurrent,
 	"add":     runContextAdd,
 	"list":    runContextList,
 	"remove":  runContextRemove,
+	"link":    runContextLink,
+	"unlink":  runContextUnlink,
 }
 
 // runContext runs commands that inspect or edit the CLI configuration.
@@ -71,6 +73,7 @@ func runContext(args []string, out, errout io.Writer) int {
 type contextCLIFlags struct {
 	project, env, rawURL, tokenEnv, host, config, dir string
 	saveToken, asJSON, check, deleteToken             bool
+	replace                                           bool
 }
 
 func contextFlagSet(subcommand string, opts *contextCLIFlags, errout io.Writer) *flag.FlagSet {
@@ -78,11 +81,16 @@ func contextFlagSet(subcommand string, opts *contextCLIFlags, errout io.Writer) 
 	fset.SetOutput(errout)
 	fset.Usage = func() { fmt.Fprintln(errout, contextUsage) }
 	fset.StringVar(&opts.config, "config", "", "")
-	if subcommand != "list" {
+	if subcommand == "current" || subcommand == "add" || subcommand == "remove" {
 		fset.StringVar(&opts.env, "e", "", "")
 		fset.StringVar(&opts.project, "project", "", "")
 	}
 	switch subcommand {
+	case "link":
+		fset.StringVar(&opts.dir, "manifest-dir", ".", "")
+		fset.BoolVar(&opts.replace, "replace", false, "")
+	case "unlink":
+		fset.StringVar(&opts.project, "project", "", "")
 	case "current":
 		fset.StringVar(&opts.dir, "manifest-dir", manifest.DefaultDir(), "")
 		fset.BoolVar(&opts.asJSON, "json", false, "")

@@ -98,6 +98,8 @@ var flagHelp = map[string]string{
 	"authorization deploy --allow-recreate":   "Check permission to override stateful app protections in a deploy",
 	"authorization deploy --replace-existing": "Check permission to take over an ingress route or DNS record",
 	"context add -e":                          "Environment of the context to add (required)",
+	"context link --replace":                  "Replace the project's linked directory",
+	"context link --manifest-dir":             "Find kedgr.yml here or in this directory's .kedgr folder",
 	"context add --config":                    "Update this CLI configuration file",
 	"context add --host":                      "Display label for grouping this context in the UI",
 	"context remove -e":                       "Environment of the context to remove (required)",

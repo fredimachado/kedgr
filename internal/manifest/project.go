@@ -2,15 +2,61 @@ package manifest
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	"kedgr/internal/scope"
 
 	"go.yaml.in/yaml/v3"
 )
+
+// LinkSource identifies the base manifest's project and native directory.
+type LinkSource struct {
+	Project string
+	Dir     string
+}
+
+// DiscoverLink selects a base manifest without loading environment overlays.
+func DiscoverLink(start string) (LinkSource, error) {
+	root, err := filepath.Abs(start)
+	if err != nil {
+		return LinkSource{}, err
+	}
+	for _, dir := range []string{root, filepath.Join(root, ".kedgr")} {
+		path := filepath.Join(dir, "kedgr.yml")
+		_, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return LinkSource{}, err
+		}
+		var captured CapturedFile
+		node, err := readYAML(path, false, &captured)
+		if err != nil {
+			return LinkSource{}, err
+		}
+		var w shapeWalk
+		w.walk(node, reflect.TypeOf(Manifest{}), "", "", "")
+		if problems := w.found(); len(problems) > 0 {
+			return LinkSource{}, problems
+		}
+		i := keyIndex(node, "project")
+		if i < 0 {
+			return LinkSource{}, errors.New("kedgr.yml has no valid project")
+		}
+		project := node.Content[i+1]
+		if project.Kind != yaml.ScalarNode || project.Tag != "!!str" || !scope.ValidProject(project.Value) {
+			return LinkSource{}, errors.New("kedgr.yml has no valid project")
+		}
+		return LinkSource{Project: project.Value, Dir: dir}, nil
+	}
+	return LinkSource{}, fmt.Errorf("no manifest at %s or %s", filepath.Join(root, "kedgr.yml"), filepath.Join(root, ".kedgr", "kedgr.yml"))
+}
 
 // DefaultDir prefers the working directory's base manifest. Only a missing base
 // permits the .kedgr fallback. Callers that have an explicit directory use it directly.
