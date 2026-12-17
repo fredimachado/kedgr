@@ -1,6 +1,6 @@
 # Agent instructions
 
-## Commit messages
+## Commit messages and pull requests
 
 - The first line is a short summary of what the commit does, in a few words
   (aim for 50 characters, never more than 72), in the imperative mood:
@@ -8,6 +8,8 @@
 - Leave a blank line after it.
 - Put the details in the body below: why the change was made, how it works,
   what proves it. The body can be as long as it needs to be.
+- Use `.github/pull_request_template.md` even when opening a PR from the
+  command line. Keep both release blocks as described in CONTRIBUTING.md.
 
 ## Before and after a push
 
@@ -54,6 +56,9 @@
   goroutine that outlives a request belongs to the controller, which drains it
   on shutdown.
 - Write the failing test first, and check that it fails without the change.
+- Test Compose target selection with a fake Docker inventory. Give two
+  projects the same service name and one a custom `container_name`. Assert
+  which host and container the caller uses. Test any fallback separately.
 - A dry-run test proves that no operation was recorded: no operation exists
   for its request ID, or the history is unchanged. Checking only that no
   operation is active misses a dry run that records a failed operation and
@@ -236,6 +241,13 @@
   systemd may never reach a terminal state.
 - `stat -c %a` prints mode 0000 as `0` and 0077 as `77`, so a parser of octal
   modes accepts one to four digits.
+- Resolve a Compose app's host from its placement for both discovery and
+  use. Test local and remote placement. If the remote host cannot be read,
+  report the lookup failure instead of consulting the agent's daemon.
+- For a live Compose target, reuse the host's `ComposeContainers` for the
+  project's canonical names, replica numbers and states. `Names[0]` can be a
+  link alias. Exclude one-offs and stopped containers, and select among
+  running replicas deterministically even when Docker changes list order.
 - Prefer Compose or Docker's own output when predicting what it will do.
   When a prediction is unsure, treat it as unchanged so an unchanged deploy
   can proceed. Put this rule in the design before the first review.
