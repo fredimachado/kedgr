@@ -114,7 +114,8 @@ history_json() {
   out=$("$BIN" history "$1" --project "$PROJECT" -e "$ENVN" --config "$cfg" --json </dev/null) || return 1
   jq -cS . <<< "$out"
 }
-location() { "$BIN" exec sample --service sample --project "$PROJECT" -e "$ENVN" --config "$cfg" -- printenv LOCATION </dev/null 2>&1; }
+# location prints the running app's LOCATION; exec reports its progress on stderr, which goes to a file.
+location() { "$BIN" exec sample --service sample --project "$PROJECT" -e "$ENVN" --config "$cfg" -- printenv LOCATION </dev/null 2>"$files/exec.err"; }
 cd "$outside" || exit 1
 before=$(history_json sample) || die "read sample history before the dry run"
 out=$("$BIN" deploy sample --context "$PROJECT/$ENVN" --config "$cfg" --dry-run --request-id "ctx-$ENVN-$(openssl rand -hex 6)" 2>&1); code=$?
@@ -338,7 +339,7 @@ validate_link "$recorder" "$stamped_cli"
 out=$("$BIN" ps --project "$PROJECT" -e "$ENVN" --config "$cfg" --json 2>&1); code=$?
 expect_code "ordinary ps" 0 "$code" "$out"
 jq -e 'type == "array" and length == 1 and .[0].app_key == "sample"' <<< "$out" >/dev/null || die "ordinary ps differs: $out"
-out=$("$BIN" config validate -e "$ENVN" --config "$cfg" --manifest-dir "$linked" 2>&1); code=$?
+out=$("$BIN" config validate -e "$ENVN" --manifest-dir "$linked" 2>&1); code=$?
 expect_code "ordinary validation of the checkout" 0 "$code" "$out"
 out=$(location)
 expect_eq "ordinary exec reads the app" "hidden" "$out"
