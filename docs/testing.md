@@ -1,0 +1,75 @@
+# Testing Kedgr
+
+## Isolation and state
+
+- Keep key copies out of the real home directory. `cli.KeyHome` finds no
+  folder unless `cmd/kedgr` sets it. E2E scenarios running `kedgr setup`
+  must export `HOME=$FS_HOME`.
+- Pass `--config` or set `KEDGR_CONFIG` to a temporary file. Leave the user's
+  config and OS credentials alone. `agentclient.TokenStore` defaults to
+  `credstore.None()` and the e2e harness exports `KEDGR_TOKEN_STORE=none`.
+  Only the dedicated store test may use the OS store, with
+  `KEDGR_TEST_OS_STORE=1` and a random service name it deletes.
+- Use `state.CopyTestDatabase` for an empty migrated store. Only schema,
+  migration and opener tests opt into fresh databases through the `state.Open`
+  guard. Keep each package's race run under 300 s, half the CI timeout.
+  Profile before raising that limit.
+- Register SQLite hooks once per process and remove fixture subscriptions
+  during cleanup. The pinned driver installs every registered function on
+  every new connection, so repeated registrations slow store opens.
+
+## Time and events
+
+- Avoid sleeps, schedules firing every minute and short real deadlines.
+  Use `testing/synctest` for timeout behavior and `synctest.Wait()` to let
+  work settle. Even a 1 ms real timer races the runner. Remove incidental
+  `deploy_timeout` settings or control their clock so they cannot beat the
+  intended result, such as a task exit.
+- When replacing a sleep, preserve the original bounds. Record virtual time
+  when releasing the gate, then assert both the event and elapsed virtual time.
+- Clear the fake before acting. Signal the phase from the fake that observes
+  it, count deliveries only after sends finish and check final counts after
+  joining the worker. Signal only events the test reads. A nonblocking
+  one-shot avoids stalling a worker during teardown.
+- Give every channel wait for success a generous failure-only watchdog.
+  The event proves success. On timeout fail the test and always release
+  anything the fixture holds.
+- For pseudo-terminals, write a marker from the peer and read through it.
+  Echo can arrive in pieces and a missing byte can block a fixed-size read.
+- Investigate flaky tests before rerunning them. Run `go test -race ./...`
+  in WSL because some races only surface there.
+
+## Cleanup
+
+- Wait for operations before closing their store. The controller owns
+  goroutines that outlive requests and drains them at shutdown.
+- Assert expected events in the test body. Cleanup must release fixtures
+  even if an event never arrives, or a regression hangs the package.
+- Test goroutines send results on a channel. Never call `t.Fatal` or a
+  helper such as `send(t, ...)` that calls it from a worker. During teardown,
+  release resources, close them and join the worker.
+- Cancel outstanding client requests before closing a fake server. Otherwise
+  an object-store client can retry a cut request with real backoff.
+- Wait for every child process before removing its temporary directory,
+  especially on Windows. Never start `go` with a temporary `HOME` or user
+  config directory. Its telemetry child may still write after `go` exits,
+  breaking cleanup on macOS. Use `build.Default.GOROOT` instead of
+  `go env GOROOT` (see `TestNewYorkTZifDoesNotRunGo` and
+  `TestGoZoneTZifDoesNotRunGo`).
+
+## Assertions and platforms
+
+- Test [Compose target selection](../internal/AGENTS.md#docker-and-compose)
+  locally and remotely with a fake Docker inventory. Give two projects the
+  same service name and one a custom `container_name`. Assert both host and
+  container. Test any fallback separately.
+- For dry runs, prove that no operation exists for the request ID or that
+  history is unchanged. An active-operation check misses failures that were
+  recorded and released the lock.
+- Decode JSON logs into a struct or `map[string]any` because slog attributes
+  can be numbers or booleans.
+- Check user input such as time zone spelling against the canonical name.
+  Opening a file can succeed with the wrong case on Windows or macOS and
+  fail on Linux.
+- Run tests of Linux server shell fragments only on Linux. For example,
+  macOS BSD `stat` lacks `-c`. See `TestProbeCopiesBoundedLocaltime`.

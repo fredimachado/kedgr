@@ -1,0 +1,71 @@
+# Shared implementation rules
+
+## Secrets and diagnostics
+
+- Read a key leaving the server with `state.ReadSettledKey`. While
+  `<key>.next` exists the key file may be stale.
+- Write secrets on the operator's machine through `internal/keycopy`. Pin
+  directories, check the opened handle and never replace an existing file.
+- A repair copies a secret file aside with `O_EXCL` and syncs the copy before
+  replacing the original atomically. The original stays in place until replacement.
+- Agent connection diagnostics use fixed text for transport and parser
+  failures. Validate a URL segment against its domain grammar before including
+  it in a public message. Malformed input gets a fixed message.
+- The agent journal, OTLP records and public API errors use fixed categories
+  for external failures. Keep the action, scope and available numeric status.
+  SQLite and Docker errors, helper stderr, collector responses and SDK logs can
+  carry data. Configure both `otel.SetLogger` and `otel.SetErrorHandler`.
+- A helper container whose output holds backup data or secrets sets its log
+  driver to `none`, so Docker does not keep a copy of that output on disk.
+  The archive and restore tests check volume helper specs. The two streamed
+  image command tests check backup and restore helper specs.
+- A token the CLI finds in the OS credential store is the person's admin
+  token. It is filed under the configuration entry's own `token_env`, and
+  `kedgr mcp` never reads it. The agent's approval gate holds only tokens
+  marked `agent`, so an MCP server or a script's entry that fell back to it
+  would bypass approvals.
+  Blocking depguard restricts direct keyring imports to `internal/credstore`.
+- Redact the active bearer token and any entered secret before displaying
+  agent or registry diagnostics, including preflight errors. Exercise
+  version preflight with a release-stamped CLI because dev builds skip it.
+
+## Input and output
+
+- Give fixed UI guidance. Avoid generated shell commands because shells
+  quote differently, trailing text breaks a copy, and a generated command can
+  replace a working entry.
+- Classify SSH exit 255 as a transport failure in one place. Decode exit codes
+  as `*int` to distinguish absence from success. Merge redaction spans on the
+  original bytes before truncation or UTF-8 repair.
+- A reader never returns `(0, nil)` at the end of its input, which makes its
+  caller loop forever. A stream cut inside a frame ends with
+  `io.ErrUnexpectedEOF`.
+  `TestAttachEndsCleanlyBetweenFrames` and
+  `TestAttachReportsAStreamCutInsideAPayload` check those two endings.
+
+## Docker and Compose
+
+- Collapse repeated identical Docker inspect entries before judging the
+  result. Docker 28 can report the same published binding twice.
+- Resolve a Compose app's host from its placement for both discovery and
+  use. Test local and remote placement. If the remote host cannot be read,
+  report the lookup failure instead of consulting the agent's daemon.
+- For a live Compose target, reuse the host's `ComposeContainers` for the
+  project's canonical names, replica numbers and states. `Names[0]` can be a
+  link alias. Exclude one-offs and stopped containers, and select among
+  running replicas deterministically even when Docker changes list order.
+- A Docker call that waits on the server, such as a stop with a grace period,
+  needs a deadline longer than that wait. Override the client's short default.
+- Require a complete, valid response before treating a resource or secret as
+  absent. A Docker volume list with warnings cannot establish absence. The
+  secret guide needs one decision per declared secret and a valid inventory
+  before it prompts.
+- Read a mode or state from Docker only with positive evidence. Each answer
+  needs the field that proves it. A successful inspect that proves neither,
+  such as `"Mode":{}`, is refused with a fixed reason before any reservation
+  or pull.
+- Count healthy replicas. After manual scaling a single Swarm replica can
+  keep slot 2, so slots need not be numbered 1..N.
+- A container counts as healthy only when one inspect shows
+  `State.Running` and `State.Health.Status` "healthy". Docker keeps the last
+  probe status on a stopped container.

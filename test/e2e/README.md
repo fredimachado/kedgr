@@ -18,7 +18,8 @@ CI runs the smoke scenarios in `smoke.txt` in two shards for relevant changes on
 on every push to `main`. The full suite runs in seven shards nightly at 03:00 UTC on `main` and before a release.
 Add the `full-e2e` label to a ready pull request to run the full suite, even for changes outside the usual e2e paths.
 Dispatch `ci.yml` with scope `full` (the default) or `smoke` for an on-demand run. Nightly and dispatched runs run every CI job.
-Release publishing and dry-run signing require a fresh full run on the exact release commit as well as successful CI.
+See the [release procedure](../../docs/releasing.md#verify-and-tag) for the checks on dry runs and tags.
+
 Run one smoke shard locally against the configured fixture:
 
 ```bash
@@ -97,6 +98,8 @@ under PREFIX, as JSON, and a request to `/_fake/fail` makes the next one fail (s
   `100-deploy-before-ingress.sh` deploys an app with hostnames before ingress is configured, then checks that the first apply publishes them.
 
 ## Add a scenario
+
+Follow the [scenario rules](AGENTS.md) for fixture ownership, assertions and cleanup.
 
 A scenario that runs `kedgr setup` exports `HOME=$FS_HOME`, so the key copy lands in the fixture home. `run.sh` refuses to start otherwise. A snapshot or log that could hold a key or token is written to a private temporary directory first and archived only after it was checked.
 

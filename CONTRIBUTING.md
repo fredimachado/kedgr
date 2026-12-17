@@ -2,6 +2,28 @@
 
 Agents and people changing the code follow [AGENTS.md](AGENTS.md): how to test, commit and push.
 
+For test fixtures and timing, see [Testing Kedgr](docs/testing.md).
+Maintainers follow the [release procedure](docs/releasing.md).
+
+## Blocking lint
+
+Before pushing, run the same targets as the "Check blocking lint rules" step
+in [CI](.github/workflows/ci.yml). From Bash with `golangci-lint` on `PATH`, run
+
+```bash
+(
+  set -e
+  for target in linux/amd64 linux/arm64 windows/amd64 darwin/arm64; do
+    GOOS=${target%/*} GOARCH=${target#*/} golangci-lint run --config .golangci.yml ./...
+  done
+)
+```
+
+Check that all four targets pass. `go test` misses ST1008 and the 580-line
+`funlen` limit. CI also blocks `errcheck` and `staticcheck` findings. Explain
+intentional error discards at the call. An `errcheck` suppression must name
+the step or earlier error that determines the result the caller sees.
+
 ## Release notes
 
 Use the `release-note` fence in the pull request template to describe what changes for operators. Cover CLI, API, manifest, or automation behavior as applicable. Use `NONE` as the entire block for internal-only changes.
