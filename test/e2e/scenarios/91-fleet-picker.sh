@@ -123,7 +123,7 @@ cat > "$tui_dir/script.json" <<JSON
   {"wait_gone": "Choose a context", "timeout": "20s"},
   {"wait_gone": "/$SECOND/$ENVN", "timeout": "20s"},
   {"wait_text": "$SECOND/$ENVN", "timeout": "20s"},
-  {"wait_text": "v1", "timeout": "30s"},
+  {"wait_text": "$SECOND-$ENVN-web-main", "timeout": "30s"},
   {"snapshot": "dashboard"},
   {"keys": ["?"]},
   {"wait_text": "contexts", "timeout": "20s"},
@@ -242,7 +242,7 @@ for ending in dismiss interrupt; do
   cat > "$tui_dir/script.json" <<JSON || die "write direct driver script"
 [
   {"wait_text": "$SECOND/$ENVN", "timeout": "20s"},
-  {"wait_text": "v1", "timeout": "30s"},
+  {"wait_text": "$SECOND-$ENVN-web-main", "timeout": "30s"},
   {"keys": ["c"]},
   {"wait_text": "Choose a context", "timeout": "20s"},
   {"wait_text": "$PROJECT/$ENVN", "timeout": "20s"},
