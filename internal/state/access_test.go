@@ -450,6 +450,24 @@ func TestAccessStateSurvivesRouteRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantAccessRows(t, s, []AccessIntent{publicIntent}, nil, nil)
+	// With no protected intent left, an application or a policy alone still blocks the clear.
+	strayApp := protectedApp("gone.example.com", "api", "family")
+	if err := s.SetAccessApplication(ctx, op.ID, strayApp); err != nil {
+		t.Fatal(err)
+	}
+	refuses("only an application, with public intents")
+	wantAccessRows(t, s, []AccessIntent{publicIntent}, []AccessApplication{strayApp}, nil)
+	if err := s.DeleteAccessApplication(ctx, op.ID, strayApp.Hostname); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAccessPolicy(ctx, op.ID, policy); err != nil {
+		t.Fatal(err)
+	}
+	refuses("only a policy, with public intents")
+	wantAccessRows(t, s, []AccessIntent{publicIntent}, nil, []AccessPolicy{policy})
+	if err := s.DeleteAccessPolicy(ctx, op.ID, policy.Name); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.ClearIngress(ctx, op.ID); err != nil {
 		t.Fatalf("clear after cleanup: %v", err)
 	}
@@ -459,8 +477,8 @@ func TestAccessStateSurvivesRouteRemoval(t *testing.T) {
 	wantAccessRows(t, s, nil, nil, nil)
 }
 
-// Access rows written to an upgraded store survive reopening, and writing them again changes nothing. A failed upgrade
-// leaves the v33 state as it was, and a later open completes it.
+// Access rows written to an upgraded store replace earlier rows for the same keys, survive reopening, and writing them
+// again changes nothing. A failed upgrade leaves the v33 state as it was, and a later open completes it.
 func TestAccessStateSurvivesReopenAndRetry(t *testing.T) {
 	dir, keyFile := frozenState(t, "testdata/schema-v33.sql")
 	ctx := t.Context()
@@ -529,6 +547,17 @@ func TestAccessStateSurvivesReopenAndRetry(t *testing.T) {
 	adopted := AccessPolicy{AccountID: "acct", Name: "team", PolicyID: "policy-team"}
 	app := protectedApp("api.example.com", "api", "family")
 	intents := []AccessIntent{{Hostname: "api.example.com", App: "api", Role: "web", Policy: "family"}, {Hostname: "www.example.com", App: "site", Role: "web"}}
+	// The same keys first hold an adopted application and an earlier policy; the writes below replace every value.
+	earlierApp := app
+	earlierApp.AppID, earlierApp.Audience, earlierApp.Created = "app-adopted", "aud-adopted", false
+	earlierPolicy := AccessPolicy{AccountID: "acct", Name: "family", PolicyID: "policy-earlier"}
+	if err = s.SetAccessApplication(ctx, op.ID, earlierApp); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SetAccessPolicy(ctx, op.ID, earlierPolicy); err != nil {
+		t.Fatal(err)
+	}
+	wantAccessRows(t, s, nil, []AccessApplication{earlierApp}, []AccessPolicy{earlierPolicy})
 	for range 2 {
 		if err = s.SetIngress(ctx, op.ID, st); err != nil {
 			t.Fatal(err)
@@ -570,4 +599,13 @@ func TestAccessStateSurvivesReopenAndRetry(t *testing.T) {
 	if routes, err := reopened.IngressRoutes(ctx, ""); err != nil || len(routes) != 1 || routes[0].Hostname != "api.example.com" {
 		t.Errorf("routes = %+v, error %v, want the route from before the failed upgrade", routes, err)
 	}
+	// An identical retry after the restart keeps the replacement values.
+	retry := openIngressOp(t, reopened, "retry")
+	if err = reopened.SetAccessApplication(ctx, retry.ID, app); err != nil {
+		t.Fatal(err)
+	}
+	if err = reopened.SetAccessPolicy(ctx, retry.ID, policy); err != nil {
+		t.Fatal(err)
+	}
+	wantAccessRows(t, reopened, intents, []AccessApplication{app}, []AccessPolicy{policy, adopted})
 }
