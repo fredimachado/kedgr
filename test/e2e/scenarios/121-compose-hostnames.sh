@@ -356,7 +356,7 @@ no_writes
 # 4. Preview and apply only the deployed app's route.
 out=$(adm ingress apply --dry-run --manifest-dir "$MAN" --json) || die 'preview ingress apply'
 jq -e --arg host "$alpha_host" --arg target "http://$alpha_project-web-1:80" '
-  [.changes[] | select(.hostname == $host)] | length == 1 and .[0].target == $target and .[0].route == "add" and .[0].dns == "add"' <<<"$out" >/dev/null || die 'preview adds canonical route and DNS' "$out"
+  [.ingress.changes[] | select(.hostname == $host)] | length == 1 and .[0].target == $target and .[0].route == "add" and .[0].dns == "add"' <<<"$out" >/dev/null || die 'preview adds canonical route and DNS' "$out"
 no_writes
 apply_attempted=1
 out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply ingress' "$out"
