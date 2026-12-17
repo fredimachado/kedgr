@@ -23,26 +23,24 @@ var contextReadCommands = [][]string{{"ps", "--json"}, {"logs", "api"}, {"server
 func TestContextReadsUseTheSelectedCredential(t *testing.T) {
 	store := credtest.NewMemory()
 	treeStore(t, store)
-	var calls atomic.Int32
-	var endpoint atomic.Value
-	serve := func(prefix, project, env, token string) *httptest.Server {
+	type requestExpectation struct{ url, bearer string }
+	var expected atomic.Value
+	var calls [3]atomic.Int32
+	serve := func(agent int) *httptest.Server {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			calls.Add(1)
-			if env == "dev" {
-				t.Error("selected read reached the environment-default agent")
-			}
-			base := prefix + "/v1/projects/" + project + "/environments/" + env + "/"
-			if r.Method != "GET" || r.URL.Path != base+endpoint.Load().(string) || r.Header.Get("Authorization") != "Bearer "+token {
-				t.Errorf("request %s %s bearer %q, want %s and selected credential", r.Method, r.URL.Path, r.Header.Get("Authorization"), base)
+			calls[agent].Add(1)
+			want := expected.Load().(requestExpectation)
+			gotURL := "http://" + r.Host + r.URL.Path
+			if r.Method != "GET" || gotURL != want.url || r.Header.Get("Authorization") != want.bearer {
+				t.Errorf("request %s %s bearer %q, want GET %s bearer %q", r.Method, gotURL, r.Header.Get("Authorization"), want.url, want.bearer)
 			}
 			fmt.Fprint(w, `[]`)
 		}))
 		t.Cleanup(srv.Close)
 		return srv
 	}
-	a := serve("/default", "shop", "dev", "default-token")
-	b := serve("/selected", "shop", "prod", "selected-token")
-	c := serve("/other", "other", "prod", "stored-token")
+	a, b, c := serve(0), serve(1), serve(2)
+	agents := []*httptest.Server{a, b, c}
 	cfg := treeConfig(t,
 		treeEntry{"shop", "dev", a.URL + "/default", "READ_DEFAULT_TOKEN", ""},
 		treeEntry{"shop", "prod", b.URL + "/selected", "READ_SELECTED_TOKEN", ""},
@@ -57,28 +55,47 @@ func TestContextReadsUseTheSelectedCredential(t *testing.T) {
 	t.Chdir(t.TempDir())
 	for _, variable := range []string{"dev", "bad/name"} {
 		t.Setenv("KEDGR_ENV", variable)
-		for _, pair := range []string{"shop/prod", "other/prod"} {
+		for _, selected := range []struct {
+			pair, prefix, token string
+			agent               int
+		}{
+			{"shop/prod", "/selected", "selected-token", 1},
+			{"other/prod", "/other", "stored-token", 2},
+		} {
+			pair := selected.pair
+			project, env, _ := strings.Cut(pair, "/")
 			for _, command := range contextReadCommands {
-				endpoint.Store(map[string]string{"ps": "apps", "logs": "apps/api/logs", "server": "servers"}[command[0]])
+				endpoint := map[string]string{"ps": "apps", "logs": "apps/api/logs", "server": "servers"}[command[0]]
+				expected.Store(requestExpectation{
+					url:    agents[selected.agent].URL + selected.prefix + "/v1/projects/" + project + "/environments/" + env + "/" + endpoint,
+					bearer: "Bearer " + selected.token,
+				})
+				before := [3]int32{calls[0].Load(), calls[1].Load(), calls[2].Load()}
 				args := append(slices.Clone(command), "--context", pair)
 				if code, out, errs := runCLI(args...); code != 0 {
 					t.Errorf("%v: exit %d out %s err %s", args, code, out, errs)
 				}
+				for agent := range agents {
+					var want int32
+					if agent == selected.agent {
+						want = 1
+					}
+					if got := calls[agent].Load() - before[agent]; got != want {
+						t.Errorf("%v: agent %s received %d requests, want %d", args, agents[agent].URL, got, want)
+					}
+				}
 			}
 		}
-	}
-	if calls.Load() != 12 {
-		t.Fatalf("requests %d, want 12", calls.Load())
 	}
 }
 
 func TestContextReadsIgnoreCheckoutAndBrokenLinks(t *testing.T) {
-	srv, requests := pathLoggingAgent(t)
-	cfg := ingressCLIConfig(t, srv.URL)
-	t.Setenv("KEDGR_CONFIG", cfg)
-	t.Setenv("KEDGR_ENV", "bad/name")
 	for _, state := range []string{"no link", "missing directory", "malformed links", "unreadable links", "malformed manifest", "different project"} {
 		t.Run(state, func(t *testing.T) {
+			srv, requests := pathLoggingAgent(t)
+			cfg := ingressCLIConfig(t, srv.URL)
+			t.Setenv("KEDGR_CONFIG", cfg)
+			t.Setenv("KEDGR_ENV", "bad/name")
 			t.Chdir(t.TempDir())
 			links := filepath.Join(filepath.Dir(cfg), "config.links.json")
 			switch state {
@@ -91,9 +108,6 @@ func TestContextReadsIgnoreCheckoutAndBrokenLinks(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "unreadable links":
-				if err := os.Remove(links); err != nil {
-					t.Fatal(err)
-				}
 				if err := os.Mkdir(links, 0700); err != nil {
 					t.Fatal(err)
 				}
