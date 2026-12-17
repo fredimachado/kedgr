@@ -429,7 +429,7 @@ port=81
 manifest 1 | write_manifest || die 'write port change'
 before=$(history "$alpha") || die 'read history before port preview'
 out=$(adm deploy "$alpha" --dry-run --diff --manifest-dir "$MAN" 2>&1) || die 'preview hostname port diff' "$out"
-expect_contains 'port diff identifies the hostname and service change' "$out" "~ $alpha_host service web:80 -> web:81"
+expect_contains 'port diff identifies the hostname and service change' "$out" "- $alpha_host: web:80"$'\n'"    + $alpha_host: web:81"
 after=$(history "$alpha") || die 'read history after port preview'
 expect_eq 'port preview preserves release history' "$before" "$after"
 port=80
