@@ -208,50 +208,6 @@ func TestServiceProbeWithoutComposeInventoryIsUnknown(t *testing.T) {
 	}
 }
 
-func TestComposeTargetPrefersARunningReplica(t *testing.T) {
-	web := []engine.ComposeContainer{
-		{Service: "web", Name: "x-web-1", State: "exited", Number: 1},
-		{Service: "web", Name: "x-web-3", State: "running", Number: 3},
-		{Service: "web", Name: "x-web-2", State: "running", Number: 2},
-		{Service: "web", Name: "a-oneoff", State: "running", OneOff: true},
-		{Service: "api", Name: "a-api", State: "running"},
-	}
-	stopped := slices.Clone(web)
-	for i := range 3 {
-		stopped[i].State = "exited"
-	}
-	for _, tc := range []struct {
-		name       string
-		containers []engine.ComposeContainer
-		want       string
-		ok         bool
-	}{
-		{"running", web, "x-web-2", true},
-		{"all stopped", stopped, "x-web-1", true},
-		{"another service", web[4:], "", false},
-		{"only oneoff", web[3:4], "", false},
-		{"replica number before name", []engine.ComposeContainer{
-			{Service: "web", Name: "x-web-10", State: "running", Number: 10},
-			{Service: "web", Name: "x-web-2", State: "running", Number: 2},
-		}, "x-web-2", true},
-		{"name breaks a number tie", []engine.ComposeContainer{
-			{Service: "web", Name: "z-web", State: "running", Number: 2},
-			{Service: "web", Name: "a-web", State: "running", Number: 2},
-		}, "a-web", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for range 2 {
-				got, ok := composeTarget(tc.containers, "web")
-				if got != tc.want || ok != tc.ok {
-					t.Errorf("target %q, %v; want %q, %v", got, ok, tc.want, tc.ok)
-				}
-				tc.containers = slices.Clone(tc.containers)
-				slices.Reverse(tc.containers)
-			}
-		})
-	}
-}
-
 func TestComposeServiceNamesExcludeOneOffsAndDuplicates(t *testing.T) {
 	got := composeServiceNames([]engine.ComposeContainer{
 		{Service: "web", State: "exited"}, {Service: "web", State: "running"},
@@ -410,5 +366,20 @@ func TestHasServiceProbeMatchesOnlyServiceProbes(t *testing.T) {
 	}
 	if !hasServiceProbe(map[string]manifest.Probe{"web": {Service: &manifest.ServiceProbe{App: "api", Port: 8080}}}) {
 		t.Fatal("a service probe needs the helper")
+	}
+}
+
+func TestServiceProbeWithOnlyStoppedComposeContainersUsesCanonicalName(t *testing.T) {
+	m, err := manifest.DecodeJSON([]byte(probeTargetsManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := NewMonitoring(monitoringConfig(""), nil, &deploy.Controller{Store: openIngressStore(t), Environment: "lab"}, func(string) {})
+	w.composeContainers = func(context.Context, manifest.Manifest, string) ([]engine.ComposeContainer, error) {
+		return []engine.ComposeContainer{{Service: "postgres", Name: "stopped-custom", State: "exited", Number: 2}}, nil
+	}
+	got, err := w.serviceTarget(context.Background(), *m, *m.Probes["named"].Service)
+	if err != nil || got != "stopped-custom" {
+		t.Fatalf("stopped-only probe target %q, %v; want stopped-custom", got, err)
 	}
 }

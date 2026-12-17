@@ -253,11 +253,12 @@ type composeConfigMount struct {
 // unless it comes from an administrator, or is a fixed rule of its own. Image, Platform, Networks, Scale and Deploy are
 // what Compose compares a container with, and the number of containers it keeps.
 type composeConfigService struct {
-	Image    string                     `json:"image,omitempty"`
-	Platform string                     `json:"platform,omitempty"`
-	Networks map[string]json.RawMessage `json:"networks,omitempty"`
-	Scale    *int                       `json:"scale,omitempty"`
-	Deploy   *struct {
+	ContainerName string                     `json:"container_name,omitempty"`
+	Image         string                     `json:"image,omitempty"`
+	Platform      string                     `json:"platform,omitempty"`
+	Networks      map[string]json.RawMessage `json:"networks,omitempty"`
+	Scale         *int                       `json:"scale,omitempty"`
+	Deploy        *struct {
 		Replicas *int `json:"replicas,omitempty"`
 	} `json:"deploy,omitempty"`
 	Build             json.RawMessage      `json:"build,omitempty"`
@@ -836,6 +837,10 @@ func (c *Controller) composePlanIn(ctx context.Context, dir string, actor Actor,
 	// A deploy checked the overlay on the Cluster above; a rollback, which may not use its old overlay, checks it there only
 	// when its configuration does.
 	if err := c.checkComposeNetworkModes(ctx, req.Manifest, req.App, cfg, !req.rollback); err != nil {
+		return composeChecked{}, err
+	}
+	check = "compose hostnames"
+	if err := checkComposeHostnames(app, cfg, req.Manifest.NetworkName(c.Environment)); err != nil {
 		return composeChecked{}, err
 	}
 	check = "compose name reservation"
