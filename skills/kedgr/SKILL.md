@@ -352,12 +352,14 @@ back and checked it. A Compose deploy has no automatic rollback. Tell the person
 reason and the evidence, and propose the fix. To go back on purpose, use
 `kedgr rollback APP -e ENV --dry-run`, then without `--dry-run`.
 
-Compose hostnames publish after the readiness hold. Before `ingress apply`,
-a deploy keeps its release and warns that publication is held. If publication
-fails after readiness, the project and its applied release stay, but the
-operation fails. Read the failure, fix its cause, then redeploy or run
-`kedgr ingress apply -e ENV` to repair it. Outside reachability checks only
-warn; `deploy.verify: false` skips them, not the readiness hold or preflight.
+Compose deploys that run `up` publish hostnames after the readiness hold.
+`deploy --adopt` publishes an unchanged running project after its checks,
+without `up` or the hold. Before `ingress apply`, a deploy keeps its release
+and warns that publication is held. If publication fails, the project and
+its applied release stay, but the operation fails. Read the failure, fix its
+cause, then redeploy or run `kedgr ingress apply -e ENV` to repair it. Outside
+reachability checks only warn; `deploy.verify: false` skips them, not preflight
+or the readiness hold for deploys that run `up`.
 
 Managed ingress keeps unrelated manual rules and records. Matching declared
 routes are adopted and released when removed. With `dns: false`, supply DNS

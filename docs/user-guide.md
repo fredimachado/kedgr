@@ -1177,7 +1177,7 @@ services:
 | `drain_timeout` | Swarm's stop grace period for requests in flight. After Kedgr confirms candidate health, it allows this duration plus 15 seconds for Swarm to complete the update and the old tasks to drain. | `30s` |
 | `start_attempts` | How many failed task starts a rollout tolerates before it gives up (1 to 10). Does not apply to an update of a start-first role with a Docker health check, which gives up at the first failed start; applies to first deploys, updates from 0 replicas, stop-first roles and uptime roles. | `3` |
 | `retain` | How many recent releases and, separately, terminal operation journals to keep for the app. At least 1. The applied release is kept as well. | `5` |
-| `verify` | Whether the deploy checks published hostnames from outside. Image apps also check each role's port on the shared network. Failed checks only warn. `false` does not disable role readiness or the Compose readiness hold and hostname preflight. | `true` |
+| `verify` | Whether the deploy checks published hostnames from outside. Image apps also check each role's port on the shared network. Failed checks only warn. `false` does not disable role readiness, hostname preflight or the Compose readiness hold for deploys that run `up`. | `true` |
 
 With the example values, Docker marks a container that never becomes healthy as unhealthy after about 75 to 90 seconds, within one 120-second progress window.
 
@@ -1268,7 +1268,7 @@ Before `up`, preflight checks the rendered configuration. The named service must
 
 A route targets the service's canonical container name, normally `<project>-<service>-<n>`, or its explicit `container_name`. Here `<project>` is the Compose project name: `<project>-<environment>-<app>` by default, or the app's `project_name` override. Kedgr selects the lowest-numbered running replica on the app's placed server and confirms that it joins the shared network. It does not use the bare `web` alias, which can resolve to containers in several projects. **One selected running replica serves the hostname. Compose scaling does not load-balance it.**
 
-The deploy publishes after the project's five-second readiness hold. If publication fails, the project and its new applied release stay, but the operation fails. Fix the cause and redeploy or run `ingress apply`. Before managed ingress is applied, the deploy instead succeeds with a warning and keeps the hostname declarations for the next `ingress apply`.
+A Compose deploy that runs `up` publishes after the project's five-second readiness hold. `deploy --adopt` publishes an unchanged running project after its checks, without `up` or the hold. If publication fails, the project and its new applied release stay, but the operation fails. Fix the cause and redeploy or run `ingress apply`. Before managed ingress is applied, the deploy instead succeeds with a warning and keeps the hostname declarations for the next `ingress apply`.
 
 Compose rules to remember:
 
@@ -1795,6 +1795,8 @@ state: succeeded
 
 #### What a Compose deploy does
 
+The steps below describe a deploy that runs `up`. `deploy --adopt` checks an unchanged running project and publishes without `up` or the five-second hold.
+
 1. Takes the environment's deploy lock and checks the manifest.
 2. Renders the Compose configuration, checks each published service exists, wants at least one replica and joins the shared network, then works out which services would be recreated and which volumes created, and prints that plan.
 3. **Stops if a `stateful` app's service would be recreated** (because its configuration, image, networks or named volumes changed, or because a service whose volumes or namespace it shares through `volumes_from`, `network_mode`, `ipc` or `pid` is created, recreated or scaled), **removed or scaled down**, unless the command carries `--allow-recreate` (and an `admin` token), which lifts this for that one deploy. An existing service with references whose resolved configuration hash cannot be read (the extra `docker compose config --hash` run fails or answers anything but one SHA-256 digest per service) plans `recreate` too, in deploy previews and drift checks alike, so for a `stateful` app it counts as a planned recreate: the deploy stops unless it carries `--allow-recreate` with an `admin` token. A first deploy creates things, so it needs neither. Once a release with `stateful: true` is applied, a deploy that drops `stateful: true` or changes the app's kind is refused until an admin runs `kedgr stateful clear APP`, even after `remove` or `destroy`. While the app has an applied release, a deploy that moves it to another Compose project (`project_name`) is refused the same way. After `remove` or `destroy` the app has none, so it can return under another project name, with new, empty volumes beside the old ones.
@@ -2024,7 +2026,7 @@ A role's health check runs inside its container, usually against `localhost`. It
 - **On the shared network, for image apps.** For each role with a `port`, the overlay helper opens a TCP connection to `<service>:<port>`. If it answers, the deploy prints `role web: port 8080 answers on the network`. If not, it prints `role web: healthy, but port 8080 does not answer on the network; is the app listening on 127.0.0.1?`. If the helper cannot run (the agent is not a static Linux binary, or Docker does not answer), the line says the port could not be checked. A role scaled to zero is not checked.
 - **From outside.** For each image-role or Compose-service hostname that managed ingress published, the agent makes one HTTPS request to `https://<hostname>/`, with up to four tries about five seconds apart while DNS and the route settle. A status below 500 counts as an answer, and the deploy prints it: `role web: https://app.example.com answers with status 200 from outside`. If the last try got a 5xx status or nothing at all, it prints a warning that says so.
 
-A Compose deploy runs the outside check after publishing, grouped by Compose service. It has no additional per-role TCP check. Compose readiness still uses the service's Docker health check when present and the five-second hold before publication. A failed outside check only warns; a failed publication fails the operation while keeping the release.
+A Compose deploy runs the outside check after publishing, grouped by Compose service. It has no additional per-role TCP check. For deploys that run `up`, Compose readiness uses the service's Docker health check when present and the five-second hold before publication. A running container without a health check can pass readiness while the declared port is not listening. `deploy --adopt` publishes after its checks, without `up` or the hold. A failed outside check only warns; a failed publication fails the operation while keeping the release.
 
 The lines are events of the operation. `kedgr deploy` and `kedgr rollback` print them as they arrive, `--json` carries them as `checks` in its one document, the terminal UI shows them, and the MCP `execute_resource_command` result lists them as `checks`. The overlay helper that the network check starts stays for five minutes after the last check, and longer while a service probe needs it.
 
@@ -2048,7 +2050,7 @@ A role that is not ready fails the deploy before the switch, and the previous ve
 
 The plan and the dry run list the check, such as `role web: readiness GET /healthz wants 200 within 30s`. Plans and events show the path, so it must not hold a secret. See [Manifest keys](#manifest-keys) for the release status of `readiness`.
 
-To turn the network and outside checks off for an app, set `deploy.verify: false`. It does not turn off role `readiness`, the Compose readiness hold or the preflight checks of published Compose services.
+To turn the network and outside checks off for an app, set `deploy.verify: false`. It does not turn off role `readiness`, the preflight checks of published Compose services or the readiness hold for Compose deploys that run `up`.
 
 #### Flags of `deploy`
 
@@ -2677,7 +2679,7 @@ When you set the token, Kedgr prints a link to Cloudflare's form for an account-
 
 `ingress apply` creates or repairs the tunnel, deploys the connector, and reconciles routes and DNS records for deployed apps with the manifest. An app without an applied release contributes no routes. Run it once per environment, and again to change the connector's image, replicas or placement. It needs a `deploy` token. `ingress status` shows the tunnel's health as Cloudflare reports it, the connectors, and each hostname with its target and DNS record.
 
-After that, **a deploy keeps that app's routes in step**. Once the new version is healthy, including the readiness hold for Compose, it updates the app's routes and DNS records. Before changing the app, it checks that the API token works, each hostname's zone is in the account when DNS management is enabled, and no hostname is taken. Compose also checks the rendered service and shared-network attachment before `up`. If publication fails after readiness, the new version and its applied release stay, but the operation fails. Fix the cause and redeploy or run `ingress apply`.
+After that, **a deploy keeps that app's routes in step**. Publication follows the image roles' rollout checks and any configured `readiness`, or the readiness hold for a Compose deploy that runs `up`. Compose `deploy --adopt` publishes after its checks, without `up` or the hold. Hostname reachability is checked afterwards when `deploy.verify` is on. Before changing the app, it checks that the API token works, each hostname's zone is in the account when DNS management is enabled, and no hostname is taken. Compose also checks the rendered service and shared-network attachment before `up`. If publication fails, the new version and its applied release stay, but the operation fails. Fix the cause and redeploy or run `ingress apply`.
 
 **Deploying before `ingress apply`.** You can deploy an app with `hostnames` before managed ingress is applied, for example before Cloudflare is set up or when a pipeline applies ingress in its own step. For image and Compose apps alike, the deploy runs, records the release with its hostnames, publishes nothing, and warns that publication is held until managed ingress is applied. It exits 0, and `--dry-run` shows the warning under `notes`. A Compose preview also lists each hostname, its service and its predicted container target. Compose hostname preflight still runs before `up`. For each app with an applied release, the next `ingress apply` publishes the hostnames in the manifest it receives. Until then Kedgr has not published those hostname declarations.
 
@@ -2687,7 +2689,7 @@ After that, **a deploy keeps that app's routes in step**. Once the new version i
 | --- | --- |
 | Tunnel | Found by name, or created as a remotely managed tunnel. |
 | Connector | A Swarm service on the shared network, with the tunnel's token as a secret. It shows in `ps` as `ingress`, and `logs` and `restart` work on it. |
-| Routes for image apps | One rule per hostname, targeting `http://<project>-<environment>-<app>-<role>:<port>`. Swarm balances connections, not requests, across healthy replicas; a client that keeps its connection open, as the connector does, keeps reaching one replica. |
+| Routes for image apps | One rule per hostname. The single-unit default target is `http://<project>-<environment>-<app>-<role>:<port>`. A single-unit role can keep an existing bound service name; multi-unit roles target the shared `http://<app>-<role>:<port>` alias instead. Swarm balances connections, not requests, across healthy replicas; a client that keeps its connection open, as the connector does, keeps reaching one replica. |
 | Routes for Compose apps | One rule per hostname, targeting `http://<compose-project>-<service>-<n>:<port>` for the lowest-numbered running replica, or `http://<container_name>:<port>`. One selected container serves the hostname; Compose scaling does not load-balance it. |
 | DNS | One proxied `CNAME` per hostname, pointing at the tunnel, unless `dns: false`. |
 
