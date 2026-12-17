@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -143,9 +144,17 @@ func checkSelectedProject(s commandSelection, have string) error {
 	return errors.New(message)
 }
 
-func (s commandSelection) fileError() error {
-	if s.linked {
-		return fmt.Errorf("linked manifest directory %s is unavailable; use context link from its checkout", terminalSafe(s.selector.ManifestDir))
+// localSourceError names the directory of an explicit --context selection when its manifest directory or a file in it
+// cannot be read, and adds relinking guidance for a linked directory. It keeps the access error's own text. Any other error,
+// and every error of a selection without --context, is returned unchanged: a manifest's problems and Kedgr's own refusals
+// already say what is wrong.
+func localSourceError(s commandSelection, err error) error {
+	var access *fs.PathError
+	if s.envFrom != "--context" || !errors.As(err, &access) {
+		return err
 	}
-	return fmt.Errorf("manifest directory %s is unavailable", terminalSafe(s.selector.ManifestDir))
+	if s.linked {
+		return fmt.Errorf("linked manifest directory %s is unavailable: %s; use context link from its checkout", terminalSafe(s.selector.ManifestDir), terminalSafe(err.Error()))
+	}
+	return fmt.Errorf("manifest directory %s is unavailable: %s", terminalSafe(s.selector.ManifestDir), terminalSafe(err.Error()))
 }

@@ -205,8 +205,6 @@ func TestValidateContextFlagsAreScoped(t *testing.T) {
 	for _, args := range [][]string{
 		{"config", "show", "--context", "demo/dev"},
 		{"config", "schema", "--context", "demo/dev"},
-		{"deploy", "api", "--context", "demo/dev"},
-		{"apply", "--context", "demo/dev"},
 		{"config", "validate", "--config", cfg},
 		{"config", "validate", "--context", "--"},
 		{"config", "validate", "--context", "demo/dev", "--context", "demo/dev"},

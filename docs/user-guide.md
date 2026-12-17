@@ -4263,8 +4263,8 @@ Flags:
   --project VALUE       Select the project
   --config VALUE        Use this CLI configuration file
   --json                Print output as JSON
+  --context VALUE       Select a configured project and environment as PROJECT/ENV
   --lock-wait VALUE     Time to wait for a deploy lock held by an operation or run
-  --dry-run             Preview what would happen without making changes
 ```
 
 Commands that target one environment need `-e <env>`, or else `$KEDGR_ENV` when `-e` is not given; `ui` can also choose a configured context at startup. A given `-e` wins. It picks the project with `--project`, else from the manifest directory, else the only project that has that environment. It reads the CLI configuration file that [How to read the commands](#how-to-read-the-commands) describes; `--config <file>` names another. The tables list only the other flags. Most commands take `--json`. `context current` uses the same environment and project selection offline. `context list --check` checks every configured entry with that entry's own URL and credential; it takes no environment selector.
