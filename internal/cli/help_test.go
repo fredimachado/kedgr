@@ -15,6 +15,16 @@ import (
 	"kedgr/internal/tui"
 )
 
+func TestConfigValidateContextHelpIsScoped(t *testing.T) {
+	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	for _, sub := range []string{"validate", "show", "schema"} {
+		code, out, errs := runCLI("config", sub, "--help")
+		if code != 0 || errs != "" || strings.Contains(out, "--context") != (sub == "validate") || strings.Contains(out, "--config") != (sub == "validate") {
+			t.Errorf("%s exit %d stdout %q stderr %q", sub, code, out, errs)
+		}
+	}
+}
+
 func TestPublicCommandHelp(t *testing.T) {
 	var calls atomic.Int32
 	server := countingAgent(&calls)

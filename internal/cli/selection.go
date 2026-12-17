@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -125,4 +126,26 @@ func (s commandSelection) inspect() (agentclient.TargetDetails, error) {
 
 func (s commandSelection) target(ctx context.Context) (*agentclient.Target, error) {
 	return agentclient.ResolveContext(ctx, s.location.Value, s.selector)
+}
+
+func checkSelectedProject(s commandSelection, have string) error {
+	if s.envFrom != "--context" {
+		return nil
+	}
+	err := agentclient.CheckManifestProject(s.selector.ManifestDir, have, s.selector.Project)
+	if err == nil {
+		return nil
+	}
+	message := terminalSafe(err.Error())
+	if s.linked {
+		message += "; use context link from its checkout"
+	}
+	return errors.New(message)
+}
+
+func (s commandSelection) fileError() error {
+	if s.linked {
+		return fmt.Errorf("linked manifest directory %s is unavailable; use context link from its checkout", terminalSafe(s.selector.ManifestDir))
+	}
+	return fmt.Errorf("manifest directory %s is unavailable", terminalSafe(s.selector.ManifestDir))
 }

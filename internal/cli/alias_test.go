@@ -88,6 +88,14 @@ func TestCheckAliasesAcceptsWhatTheGuideShows(t *testing.T) {
 }
 
 func TestAliasesRefuseContextSelectors(t *testing.T) {
+	t.Run("expanded deployment selector", func(t *testing.T) {
+		cfg, dir, store, calls := validateContextFixture(t)
+		var errs bytes.Buffer
+		code := runDeployment("deploy", []string{"api", "-e", "dev", "--context", "demo/dev", "--config", cfg}, io.Discard, &errs, dir, &aliasIntent{name: "ship", env: "dev", config: cfg})
+		if code != 2 || !strings.Contains(errs.String(), "--context is not allowed for an alias") || store.Calls() != 0 || calls.Load() != 0 {
+			t.Fatalf("exit %d stderr %q credentials %d requests %d", code, errs.String(), store.Calls(), calls.Load())
+		}
+	})
 	for _, definition := range []string{"ps --context shop/prod", "ps --context=shop/prod", "exec api --role -- --context shop/prod"} {
 		if err := checkAliases(map[string]string{"console": definition}); err == nil || !strings.Contains(err.Error(), "--context is not allowed") {
 			t.Errorf("definition %q: %v", definition, err)

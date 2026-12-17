@@ -163,7 +163,7 @@ var changeFlags = map[string][]string{
 	"token revoke":             withRemoteFlags("--dry-run"),
 	"authorization deploy":     withRemoteFlags("--manifest-dir", "--adopt", "--replace-existing", "--allow-recreate"),
 	"config show":              {"-e", "--manifest-dir", "--json", "--origin"},
-	"config validate":          {"-e", "--manifest-dir", "--json"},
+	"config validate":          {"-e", "--manifest-dir", "--json", "--context", "--config"},
 }
 
 type commandFlags struct {
@@ -182,6 +182,7 @@ type commandFlags struct {
 	// flag name was seen, including when parsing stops with a later missing-value error.
 	dirSet                        bool
 	pos, command, given, versions []string
+	contexts                      []string
 	help                          bool
 }
 
@@ -252,7 +253,12 @@ func parseDeploymentArgs(cmd string, args []string) (commandFlags, error) {
 			}
 			i++
 			v := args[i]
+			if a == "--context" && v == "--" {
+				return f, agentclient.UsageError("--context requires PROJECT/ENV")
+			}
 			switch a {
+			case "--context":
+				f.contexts = append(f.contexts, v)
 			case "--from":
 				f.from = v
 			case "--bytes":
@@ -323,7 +329,7 @@ func deploymentFlagTakesValue(cmd, flag string) bool {
 	switch flag {
 	case "--diff":
 		return cmd != "deploy"
-	case "--from", "-e", "--project", "--config", "--confirm", "--backup", "--into", "--exec", "--manifest-dir", "--version", "--commit", "--request-id", "--role", "--service", "--timeout", "--lock-wait", "--registry", messageShortFlag, "--message", "--to", "--replicas", "--bytes", "--format", "--scope", "--expires", "--run":
+	case "--context", "--from", "-e", "--project", "--config", "--confirm", "--backup", "--into", "--exec", "--manifest-dir", "--version", "--commit", "--request-id", "--role", "--service", "--timeout", "--lock-wait", "--registry", messageShortFlag, "--message", "--to", "--replicas", "--bytes", "--format", "--scope", "--expires", "--run":
 		return true
 	}
 	return false
@@ -455,6 +461,35 @@ func refusedFlag(cmd string, f commandFlags) (flag, key string) {
 	return "", key
 }
 
+func contextChangeKey(cmd string, f commandFlags) (string, error) {
+	key, known := changeKey(cmd, f.pos)
+	if !known {
+		usage := argumentsAfterDashDashRefusal(cmd, f)
+		switch cmd {
+		case "config":
+			usage = "config requires show or validate"
+		case "lock":
+			usage = "invalid lock command"
+		case "secret":
+			usage = "invalid secret command"
+		}
+		if specific := subcommandUsage(cmd, f.pos); specific != "" {
+			usage = specific
+		}
+		return "", agentclient.UsageError(usage)
+	}
+	if !slices.Contains(changeFlags[key], "--context") {
+		return "", agentclient.UsageError(fmt.Sprintf("--context is not a flag of %s", key))
+	}
+	if key == "deploy" && len(f.pos) > 1 {
+		return "", agentclient.UsageError("command requires an app")
+	}
+	if key == "apply" && len(f.pos) != 0 {
+		return "", agentclient.UsageError(argumentsAfterDashDashRefusal(cmd, f))
+	}
+	return key, nil
+}
+
 // captureDeployCheckout is the first checkout read for a single mutable-tag deploy.
 var captureDeployCheckout = gitcheck.Capture
 
@@ -472,6 +507,61 @@ func deployDiffFlagError(f commandFlags) string {
 }
 
 var newDeploymentHTTPClient = agentclient.NewHTTPClient
+
+func runLocalConfig(f commandFlags, out, errout io.Writer) int {
+	var selected commandSelection
+	if len(f.contexts) != 0 {
+		var err error
+		selected, err = resolveSelection("config validate", selectionInput{
+			contexts: f.contexts, project: f.project, env: f.env, config: f.config, dir: f.dir,
+			projectGiven: slices.Contains(f.given, "--project"), envGiven: slices.Contains(f.given, "-e"), dirGiven: f.dirSet,
+		})
+		if err != nil {
+			fmt.Fprintln(errout, err)
+			var usage agentclient.UsageError
+			if errors.As(err, &usage) {
+				return 2
+			}
+			return 1
+		}
+		f.dir, f.env = selected.selector.ManifestDir, selected.selector.Environment
+	}
+	loaded, err := manifest.LoadDetailed(f.dir, f.env)
+	if err != nil {
+		var problems manifest.Problems
+		if f.pos[0] == "validate" && errors.As(err, &problems) {
+			printProblems(errout, problems, !f.json)
+			return 1
+		}
+		if selected.envFrom == "--context" {
+			err = selected.fileError()
+		}
+		fmt.Fprintln(errout, err)
+		return 1
+	}
+	if err := checkSelectedProject(selected, loaded.Manifest.Project); err != nil {
+		fmt.Fprintln(errout, err)
+		return 1
+	}
+	if f.pos[0] == "validate" {
+		return validateConfig(out, errout, f.dir, f.env, f.json, loaded)
+	}
+	if f.origin {
+		origins, err := loaded.Origins()
+		if err != nil {
+			fmt.Fprintln(errout, err)
+			return 1
+		}
+		if f.json {
+			b, _ := json.Marshal(origins) //nolint:errcheck // Origins decodes these values from the successfully marshaled manifest.
+			return printResponse(out, errout, b, true)
+		}
+		printOrigins(out, origins)
+		return 0
+	}
+	b, _ := json.Marshal(loaded.Manifest) //nolint:errcheck // Manifest loading validates retention.keep as an integer or string.
+	return printResponse(out, errout, b, f.json)
+}
 
 // subcommandUsage is the usage that a command taking exactly one subcommand and nothing else prints when pos is not that
 // subcommand. It is "" for any other command, or when pos is right.
@@ -506,14 +596,34 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 	if f.help {
 		return printChangeHelp(cmd, f, out, errout)
 	}
-	f.env, f.envFromVariable = agentclient.EnvironmentName(f.env, slices.Contains(f.given, "-e"))
-	if !scope.ValidEnvironment(f.env) {
-		if f.envFromVariable {
-			printRefusal(errout, "KEDGR_ENV is not a valid environment", !f.json)
+	if len(f.contexts) > 0 {
+		if intent != nil {
+			printRefusal(errout, "--context is not allowed for an alias", !f.json)
 			return 2
 		}
-		printRefusal(errout, "valid -e environment required", !f.json)
+		if _, err := contextChangeKey(cmd, f); err != nil {
+			printRefusal(errout, err.Error(), !f.json)
+			return 2
+		}
+	}
+	if cmd == "config" && len(f.pos) == 1 && f.pos[0] == "validate" && len(f.contexts) == 0 && slices.Contains(f.given, "--config") {
+		printRefusal(errout, "--config requires --context for config validate", !f.json)
 		return 2
+	}
+	if cmd == "config" && len(f.contexts) > 0 && slices.Contains(args, "--") {
+		printRefusal(errout, argumentsAfterDashDashRefusal(cmd, f), !f.json)
+		return 2
+	}
+	if len(f.contexts) == 0 {
+		f.env, f.envFromVariable = agentclient.EnvironmentName(f.env, slices.Contains(f.given, "-e"))
+		if !scope.ValidEnvironment(f.env) {
+			if f.envFromVariable {
+				printRefusal(errout, "KEDGR_ENV is not a valid environment", !f.json)
+				return 2
+			}
+			printRefusal(errout, "valid -e environment required", !f.json)
+			return 2
+		}
 	}
 	projectGiven := slices.Contains(f.given, "--project")
 	if projectGiven && !scope.ValidProject(f.project) {
@@ -579,7 +689,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 	if code := checkAliasIntent(errout, intent, f.env, f.project, f.config, f.dir, projectGiven, configGiven, f.dirSet); code != 0 {
 		return code
 	}
-	if !f.dirSet {
+	if !f.dirSet && len(f.contexts) == 0 {
 		if intent == nil {
 			dir = manifest.DefaultDir()
 		}
@@ -590,34 +700,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			printRefusal(errout, "config requires show or validate", !f.json)
 			return 2
 		}
-		loaded, err := manifest.LoadDetailed(f.dir, f.env)
-		if err != nil {
-			var problems manifest.Problems
-			if f.pos[0] == "validate" && errors.As(err, &problems) {
-				printProblems(errout, problems, !f.json)
-				return 1
-			}
-			fmt.Fprintln(errout, err)
-			return 1
-		}
-		if f.pos[0] == "validate" {
-			return validateConfig(out, errout, f.dir, f.env, f.json, loaded)
-		}
-		if f.origin {
-			origins, err := loaded.Origins()
-			if err != nil {
-				fmt.Fprintln(errout, err)
-				return 1
-			}
-			if f.json {
-				b, _ := json.Marshal(origins) //nolint:errcheck // Origins decodes these values from the successfully marshaled manifest.
-				return printResponse(out, errout, b, true)
-			}
-			printOrigins(out, origins)
-			return 0
-		}
-		b, _ := json.Marshal(loaded.Manifest) //nolint:errcheck // Manifest loading validates retention.keep as an integer or string.
-		return printResponse(out, errout, b, f.json)
+		return runLocalConfig(f, out, errout)
 	}
 	ctx, stop := commandContext()
 	defer finishInterrupt(ctx, stop, &code)

@@ -7,10 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"kedgr/internal/agentclient"
+	"kedgr/internal/credstore/credtest"
 )
 
 // changeCommand is one change command, or one subcommand of one, under the name changeFlags uses. pos is the command's
@@ -32,6 +36,16 @@ func (cc changeCommand) argv(cfg string, extra ...string) []string {
 		args = append(args, "--config", cfg)
 	}
 	args = append(args, extra...)
+	return append(args, cc.tail...)
+}
+
+func (cc changeCommand) contextArgv(cfg, dir string) []string {
+	args := append([]string{}, cc.pos...)
+	args = append(args, cc.fixed...)
+	args = append(args, "--context", "demo/dev", "--config", cfg)
+	if dir != "" {
+		args = append(args, "--manifest-dir", dir)
+	}
 	return append(args, cc.tail...)
 }
 
@@ -88,6 +102,7 @@ var changeCommands = []changeCommand{
 
 // changeFlagArgs is every flag a change command can be given, with the value it takes. -e is left out: every command reads it.
 var changeFlagArgs = [][]string{
+	{"--context", "demo/dev"},
 	{"--config", "cfg.json"}, {"--detailed-exitcode"}, {"--json"}, {"--dry-run"}, {"--adopt"}, {"--healthy"}, {"--replace-existing"},
 	{"--allow-recreate"}, {"--volumes"}, {"--tunnel"}, {"--all"}, {"--revert-schema"},
 	{"--confirm", "demo/dev"}, {"--backup", "main-db"}, {"--into", "volume"}, {"--exec", "db"}, {"--manifest-dir", "dir"},
@@ -178,8 +193,31 @@ func TestChangeCommandsStillAcceptTheFlagsTheyUse(t *testing.T) {
 	defer server.Close()
 	cfg := ingressCLIConfig(t, server.URL)
 	withStdin(t, "postgres://db\n")
+	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	dir := validateDir(t, aliasManifest, "")
+	store := credtest.NewMemory()
+	old := agentclient.TokenStore
+	agentclient.TokenStore = store
+	t.Cleanup(func() { agentclient.TokenStore = old })
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"demo": dir}); err != nil {
+		t.Fatal(err)
+	}
 	for _, cc := range changeCommands {
 		for _, fl := range changeFlagArgs {
+			if cc.name == "config validate" && fl[0] == "--context" {
+				t.Run("context validation", func(t *testing.T) {
+					t.Setenv("KEDGR_TEST_TOKEN", "")
+					for _, selectedDir := range []string{dir, ""} {
+						calls.Store(0)
+						before := store.Calls()
+						code, out, errs := runCLI(cc.contextArgv(cfg, selectedDir)...)
+						if code != 0 || out != "manifest valid\n" || errs != "" || calls.Load() != 0 || store.Calls() != before {
+							t.Fatalf("exit %d stdout %q stderr %q requests %d credentials %d", code, out, errs, calls.Load(), store.Calls()-before)
+						}
+					}
+				})
+				continue
+			}
 			if !slices.Contains(changeFlags[cc.name], canonicalFlag(fl[0])) || fl[0] == "--config" {
 				// --config is in every remote command's arguments already, so it is not added again.
 				continue
