@@ -4406,6 +4406,10 @@ The manifest is `kedgr.yml` plus `kedgr.<env>.yml`. Unknown keys are errors. "Re
 | `image` | image | string | required | The image's repository, with no tag or digest. |
 | `roles` | image | map | required | The app's roles, by name, at least one. A role is a set of containers that run the image with a command, replicas and health check of its own. |
 | `file` | compose | string | required | The Compose file's path, relative to the manifest directory. No `..`. |
+| `hostnames` | compose | list | none | Public hostnames of a Compose app. Each entry names the hostname, service and container port. Needs `ingress`. A hostname belongs to one app and service. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `hostnames[].hostname` | both | string | required | The public hostname, unique across image roles and Compose apps. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `hostnames[].service` | both | name | required | The Compose service to publish. It must join the environment's shared network and want at least one replica. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `hostnames[].port` | both | integer | required | The service's container port, from 1 to 65535. Not in a release yet: `min_version` can name the release that ships it once it is out. |
 | `project_name` | compose | name | `<project>-<environment>-<app>` | The Compose project name. Never change it once the app holds data. |
 | `stateful` | compose | boolean | `false` | Recreating, removing or scaling down the app's containers needs `--allow-recreate` and an `admin` token. Once a release with `stateful: true` is applied, a deploy, rollback or adoption that drops it or changes the app's kind is refused until an admin runs `kedgr stateful clear APP`. |
 | `depends_on` | both | list | none | The apps that `kedgr deploy` without an app deploys before this one. Each must be another app of the manifest, listed once, with no cycle. It orders nothing else. Needs 0.2.0 or later: set `min_version` to at least 0.2.0. |
@@ -4426,7 +4430,7 @@ The manifest is `kedgr.yml` plus `kedgr.<env>.yml`. Unknown keys are errors. "Re
 | `deploy.drain_timeout` | image | duration | `30s` | Time the old version gets to finish its requests. Once Kedgr confirms the new replicas are healthy, it allows this duration plus 15 seconds for Swarm to complete the update and the old tasks to drain. |
 | `deploy.start_attempts` | image | integer | `3` | Failed task starts that a rollout tolerates before it gives up, from 1 to 10. An update of a start-first role with a Docker health check that replaces running tasks ignores it: Kedgr stops waiting at the first failed start, captures diagnostics, then restores the previous version. |
 | `deploy.order` | image | string | none | How an update replaces each role's old version. `start-first` starts the new one beside the old one. `stop-first` stops the old one before the new one starts, so two versions never write a volume at once. Empty: `stop-first` for a role that mounts a read-write volume, and `start-first` for any other role. `config validate` warns about `start-first` on a role with a read-write volume, and about more than one replica of one. Needs 0.2.0 or later: set `min_version` to at least 0.2.0. One of `start-first`, `stop-first`. |
-| `deploy.verify` | image | boolean | `true` | Whether a deploy checks, once the new version serves, that each role with a `port` answers on the shared network and that each of its `hostnames` answers from outside. A check that fails only warns: the deploy still succeeds. `false` turns both off. It does not turn off a role's `readiness`. Needs 0.2.0 or later: set `min_version` to at least 0.2.0. |
+| `deploy.verify` | both | boolean | `true` | Whether a deploy checks, once the new version serves, that published hostnames answer from outside. Image apps also check that each role with a `port` answers on the shared network. A check that fails only warns: the deploy still succeeds. `false` turns these checks off. It does not turn off a role's `readiness`. Needs 0.2.0 or later: set `min_version` to at least 0.2.0. |
 | `deploy.retain` | both | integer | `5` | The number of recent releases and, separately, terminal operation journals kept per app, at least 1. The applied release is kept as well. A value of 1 leaves no previous release for an ordinary rollback. |
 | `hooks` | image | map | none | Steps that run around a deploy. An overlay's list replaces the base manifest's. |
 | `hooks.pre_deploy` | image | list | none | Steps that run in order before the new version starts. A failed step stops the deploy. |
@@ -4590,6 +4594,8 @@ A probe has exactly one of `http`, `tcp` and `service`.
 | `headers_secret` | secret name | none | The secret that holds request headers in the `OTEL_EXPORTER_OTLP_HEADERS` form, `name=value,name=value`, for backends that need authorization. |
 
 #### `ingress`
+
+Image roles publish with `apps.<name>.roles.<role>.hostnames`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service` and `port`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |

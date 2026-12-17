@@ -107,21 +107,28 @@ type Registry struct {
 	PasswordSecret string `json:"password_secret" yaml:"password_secret"`
 }
 type App struct {
-	Kind        string          `json:"kind" yaml:"kind"`
-	Image       string          `json:"image,omitempty" yaml:"image,omitempty"`
-	File        string          `json:"file,omitempty" yaml:"file,omitempty"`
-	ProjectName string          `json:"project_name,omitempty" yaml:"project_name,omitempty"`
-	Stateful    bool            `json:"stateful,omitempty" yaml:"stateful,omitempty"`
-	Placement   *Placement      `json:"placement,omitempty" yaml:"placement,omitempty"`
-	Roles       map[string]Role `json:"roles,omitempty" yaml:"roles,omitempty"`
-	Env         Env             `json:"env,omitempty" yaml:"env,omitempty"`
-	Deploy      Deploy          `json:"deploy,omitempty" yaml:"deploy,omitempty"`
-	Hooks       Hooks           `json:"hooks,omitempty" yaml:"hooks,omitempty"`
-	Migrations  *Migrations     `json:"migrations,omitempty" yaml:"migrations,omitempty"`
+	Kind        string            `json:"kind" yaml:"kind"`
+	Image       string            `json:"image,omitempty" yaml:"image,omitempty"`
+	File        string            `json:"file,omitempty" yaml:"file,omitempty"`
+	Hostnames   []ComposeHostname `json:"hostnames,omitempty" yaml:"hostnames,omitempty"`
+	ProjectName string            `json:"project_name,omitempty" yaml:"project_name,omitempty"`
+	Stateful    bool              `json:"stateful,omitempty" yaml:"stateful,omitempty"`
+	Placement   *Placement        `json:"placement,omitempty" yaml:"placement,omitempty"`
+	Roles       map[string]Role   `json:"roles,omitempty" yaml:"roles,omitempty"`
+	Env         Env               `json:"env,omitempty" yaml:"env,omitempty"`
+	Deploy      Deploy            `json:"deploy,omitempty" yaml:"deploy,omitempty"`
+	Hooks       Hooks             `json:"hooks,omitempty" yaml:"hooks,omitempty"`
+	Migrations  *Migrations       `json:"migrations,omitempty" yaml:"migrations,omitempty"`
 	// DependsOn names the apps that a deploy of every app runs before this one. It orders `kedgr deploy` without an app
 	// and nothing else: a deploy of one app does not deploy or check its dependencies.
 	DependsOn []string `json:"depends_on,omitempty" yaml:"depends_on,omitempty"`
 }
+type ComposeHostname struct {
+	Hostname string `json:"hostname" yaml:"hostname"`
+	Service  string `json:"service" yaml:"service"`
+	Port     int    `json:"port" yaml:"port"`
+}
+
 type Role struct {
 	Service    string     `json:"service,omitempty" yaml:"service,omitempty"`
 	Command    []string   `json:"command,omitempty" yaml:"command,omitempty"`

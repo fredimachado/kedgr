@@ -531,9 +531,9 @@ func (d *differ) migrations(p, n *manifest.Migrations) {
 	}
 }
 
-// ingress notes the hostnames that are added, removed or moved to another role.
+// ingress notes hostnames that are added, removed or retargeted.
 func (d *differ) ingress(p, n manifest.App) {
-	ph, nh := hostRoles(p), hostRoles(n)
+	ph, nh := hostnameTargets(p), hostnameTargets(n)
 	for _, host := range union(ph, nh) {
 		pr, hadP := ph[host]
 		nr, hasN := nh[host]
@@ -546,14 +546,21 @@ func (d *differ) ingress(p, n manifest.App) {
 		case !hasN:
 			d.add("ingress", "- %s", host)
 		case pr != nr:
-			d.add("ingress", "~ %s role %s -> %s", host, pr, nr)
+			target := "role"
+			if n.Kind == "compose" {
+				target = "service"
+			}
+			d.add("ingress", "~ %s %s %s -> %s", host, target, pr, nr)
 		}
 	}
 }
 
-// hostRoles maps each public hostname of the app to the role that serves it.
-func hostRoles(a manifest.App) map[string]string {
+// hostnameTargets maps each hostname to its image role or Compose service and port.
+func hostnameTargets(a manifest.App) map[string]string {
 	out := map[string]string{}
+	for _, h := range a.Hostnames {
+		out[h.Hostname] = fmt.Sprintf("%s:%d", h.Service, h.Port)
+	}
 	for role, r := range a.Roles {
 		for _, host := range r.Hostnames {
 			out[host] = role

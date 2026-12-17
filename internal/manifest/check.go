@@ -254,6 +254,22 @@ func (m *Manifest) checkApp(p *Problems, name string, a App, hostnames map[strin
 	if o := a.Deploy.Order; o != "" && o != StartFirst && o != StopFirst {
 		p.add(path+".deploy.order", "app %s: invalid deploy order", name)
 	}
+	if a.Kind == "image" && a.Hostnames != nil {
+		p.add(path+".hostnames", "app %s: app-level hostnames are for Compose apps", name)
+	} else if a.Kind == "compose" {
+		for i, h := range a.Hostnames {
+			hp := path + ".hostnames." + strconv.Itoa(i)
+			if m.Ingress == nil || !claimHostname(h.Hostname, hostnames) {
+				p.add(hp+".hostname", "app %s: invalid or duplicate hostname", name)
+			}
+			if !identifier.MatchString(h.Service) {
+				p.add(hp+".service", "app %s: invalid Compose hostname service", name)
+			}
+			if h.Port < 1 || h.Port > 65535 {
+				p.add(hp+".port", "app %s: Compose hostname port must be from 1 to 65535", name)
+			}
+		}
+	}
 	for _, rn := range sortedKeys(a.Roles) {
 		m.checkRole(p, name, a, rn, a.Roles[rn], known, hostnames)
 	}
@@ -364,6 +380,15 @@ func (m *Manifest) checkEnv(p *Problems, name string, a App) {
 	}
 }
 
+// claimHostname reserves a syntactically valid hostname once across both app kinds.
+func claimHostname(host string, seen map[string]bool) bool {
+	if len(host) > 253 || !hostnamePattern.MatchString(host) || seen[host] {
+		return false
+	}
+	seen[host] = true
+	return true
+}
+
 // checkRole checks one role of an app. known is whether the app's kind is one of the two, which the hostname and logging rules
 // need.
 func (m *Manifest) checkRole(p *Problems, name string, a App, rn string, r Role, known bool, hostnames map[string]bool) {
@@ -382,11 +407,10 @@ func (m *Manifest) checkRole(p *Problems, name string, a App, rn string, r Role,
 	}
 	if known {
 		for i, host := range r.Hostnames {
-			if a.Kind != "image" || m.Ingress == nil || r.Port == 0 || len(host) > 253 || !hostnamePattern.MatchString(host) || hostnames[host] {
+			if a.Kind != "image" || m.Ingress == nil || r.Port == 0 || !claimHostname(host, hostnames) {
 				p.add(path+".hostnames."+strconv.Itoa(i), "%s: invalid or duplicate hostname", where)
 				continue
 			}
-			hostnames[host] = true
 		}
 	}
 	for i, v := range r.Volumes {
