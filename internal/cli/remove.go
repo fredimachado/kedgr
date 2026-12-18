@@ -12,7 +12,7 @@ import (
 // is printed with control characters made visible.
 func printRemovePlan(out, errout io.Writer, data []byte) int {
 	var plan api.DeployPlan
-	if json.Unmarshal(data, &plan) != nil || plan.Remove == nil {
+	if json.Unmarshal(data, &plan) != nil || plan.Remove == nil || !validRemovalAccess(data, api.JSONField[api.DeployPlan]("Remove")) {
 		fmt.Fprintln(errout, "invalid agent response")
 		return 1
 	}
@@ -47,6 +47,7 @@ func printRemovePlan(out, errout io.Writer, data []byte) int {
 		routes = append(routes, routeLine(ch))
 	}
 	section("routes and DNS records:", routes)
+	section("notes:", r.Notes)
 	section("volumes to delete:", r.Volumes)
 	section("volumes kept (use --volumes to delete them):", r.KeptVolumes)
 	section("blockers:", r.Blockers)
@@ -57,7 +58,7 @@ func printRemovePlan(out, errout io.Writer, data []byte) int {
 // agent, so it is printed with control characters made visible.
 func printDestroyPlan(out, errout io.Writer, data []byte, env string) int {
 	var plan api.DeployPlan
-	if json.Unmarshal(data, &plan) != nil || plan.Destroy == nil {
+	if json.Unmarshal(data, &plan) != nil || plan.Destroy == nil || !validRemovalAccess(data, api.JSONField[api.DeployPlan]("Destroy")) {
 		fmt.Fprintln(errout, "invalid agent response")
 		return 1
 	}
@@ -89,6 +90,9 @@ func printDestroyPlan(out, errout io.Writer, data []byte, env string) int {
 		for _, ch := range a.Ingress {
 			fmt.Fprintln(out, "  "+terminalSafe(routeLine(ch)))
 		}
+		for _, n := range a.Notes {
+			fmt.Fprintln(out, "  note: "+terminalSafe(n))
+		}
 		for _, v := range a.Volumes {
 			fmt.Fprintln(out, "  "+styleFor(out, true).paint(toneError, "volume to delete:")+" "+terminalSafe(v))
 		}
@@ -96,13 +100,16 @@ func printDestroyPlan(out, errout io.Writer, data []byte, env string) int {
 			fmt.Fprintln(out, "  volume kept: "+terminalSafe(v))
 		}
 	}
-	if d.RemoveConnector || len(d.Ingress) > 0 {
+	if d.RemoveConnector || len(d.Ingress) > 0 || len(d.Notes) > 0 {
 		fmt.Fprintln(out, "managed ingress")
 		if d.RemoveConnector {
 			fmt.Fprintln(out, "  the connector and the stored ingress state")
 		}
 		for _, ch := range d.Ingress {
 			fmt.Fprintln(out, "  "+terminalSafe(routeLine(ch)))
+		}
+		for _, n := range d.Notes {
+			fmt.Fprintln(out, "  note: "+terminalSafe(n))
 		}
 	}
 	section("helper containers to remove:", d.Helpers)
@@ -122,6 +129,44 @@ func printDestroyPlan(out, errout io.Writer, data []byte, env string) int {
 	fmt.Fprintln(out, "kept: secrets, the state database and history, the shared network, Docker objects Kedgr did not create")
 	section("blockers:", d.Blockers)
 	return 0
+}
+
+// validRemovalAccess checks the Access members of the removal or destroy plan under key in data, and of each app's
+// removal in a destroy, as validDeployIngress checks an ingress plan's: the notes are a list of strings and the digest,
+// when present, has its form. The digest is never shown.
+func validRemovalAccess(data []byte, key string) bool {
+	var plan map[string]json.RawMessage
+	if json.Unmarshal(data, &plan) != nil {
+		return false
+	}
+	parts := []json.RawMessage{plan[key]}
+	if key == api.JSONField[api.DeployPlan]("Destroy") {
+		var fields map[string]json.RawMessage
+		var apps []json.RawMessage
+		if json.Unmarshal(plan[key], &fields) != nil {
+			return false
+		}
+		if raw, ok := fields[api.JSONField[api.DestroyPlan]("Apps")]; ok && json.Unmarshal(raw, &apps) != nil {
+			return false
+		}
+		parts = append(parts, apps...)
+	}
+	for _, part := range parts {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(part, &fields) != nil {
+			return false
+		}
+		if raw, ok := fields[api.JSONField[api.RemovePlan]("Notes")]; ok && !validStringList(raw) {
+			return false
+		}
+		if raw, ok := fields[api.JSONField[api.RemovePlan]("AccessDigest")]; ok {
+			var digest *string
+			if json.Unmarshal(raw, &digest) != nil || digest == nil || !accessDigestPattern.MatchString(*digest) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func routeLine(ch api.IngressChange) string {

@@ -163,6 +163,7 @@ func printNamedPlanMarkers(out io.Writer, plan json.RawMessage, markers []cliTon
 	if len(plan) == 0 || dec.Decode(&v) != nil {
 		return
 	}
+	dropAccessDigests(v)
 	fmt.Fprintln(out, heading)
 	if m, ok := v.(map[string]any); ok {
 		if diff, ok := takeDiff(m); ok {
@@ -171,6 +172,22 @@ func printNamedPlanMarkers(out io.Writer, plan json.RawMessage, markers []cliTon
 		}
 	}
 	printText(out, v, "  ")
+}
+
+// dropAccessDigests removes the Access digests from a decoded plan, at any depth: they fingerprint what an approval
+// compares and mean nothing to a reader.
+func dropAccessDigests(v any) {
+	switch x := v.(type) {
+	case map[string]any:
+		delete(x, api.JSONField[api.IngressPlan]("AccessDigest"))
+		for _, child := range x {
+			dropAccessDigests(child)
+		}
+	case []any:
+		for _, child := range x {
+			dropAccessDigests(child)
+		}
+	}
 }
 
 type approvalRow = api.ApprovalInfo

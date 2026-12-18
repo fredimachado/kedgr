@@ -392,6 +392,8 @@ func (c *Controller) removalImage(ctx context.Context, req Request, r *removal) 
 
 // planRemovalRoutes plans removal or release of the app's stored routes and DNS records, and the end of its Access
 // applications and of the policies only they used. An app whose routes are gone still plans while it has Access state.
+// The plan carries the ingress notes and Access digest, so Access work without a route change of its own is shown and an
+// approval refuses a removal whose live Access objects changed.
 func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *removal) error {
 	var err error
 	if r.routes, err = c.Store.IngressRoutes(ctx, app); err != nil {
@@ -409,6 +411,7 @@ func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *remov
 		if work, err = sy.plan(ctx, nil, ownedBy(app), false); err == nil {
 			r.plan.Ingress = work.Plan.Changes
 			r.plan.Blockers = append(r.plan.Blockers, work.Plan.Conflicts...)
+			r.plan.Notes, r.plan.AccessDigest = work.Plan.Notes, work.Plan.AccessDigest
 		}
 	}
 	var refusal Refusal
