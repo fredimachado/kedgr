@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/api"
@@ -154,7 +156,12 @@ func TestCloudflareGuideOffersThreeChoices(t *testing.T) {
 				}
 			}
 			if choice == "1-store-unavailable" {
-				f.mem.SetErr = credstore.ErrUnavailable
+				provider := cloudflareRuntimeProvider
+				cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+					rt, err := provider()
+					rt.SessionStore = func(string) (credstore.Store, error) { return unavailableTestStore{}, nil }
+					return rt, err
+				}
 			}
 			reads := fakeTerminalLines(t, answer, "manual-token")
 			code, out, errs := f.run()
@@ -184,6 +191,83 @@ func TestCloudflareGuideOffersThreeChoices(t *testing.T) {
 				}
 			}
 			assertNotPrinted(t, "manual-token", out, errs)
+		})
+	}
+}
+
+func TestCloudflareGuideLoginFailures(t *testing.T) {
+	for _, tc := range []struct{ name, message string }{
+		{"denied", "Cloudflare authorization was denied"},
+		{"timeout", "Cloudflare login timed out"},
+		{"callback-busy", "Cloudflare login callback port is already in use"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(t *testing.T) {
+				f := newCloudflareGuideFixture(t, false)
+				fakeTerminalLines(t, "1")
+				switch tc.name {
+				case "denied":
+					cloudflareBrowserOpener = func(_ context.Context, link string) error {
+						f.browsers.Add(1)
+						client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+						res, err := client.Get(link)
+						if err != nil {
+							t.Fatal("could not open local start link")
+						}
+						res.Body.Close()
+						authorize, err := url.Parse(res.Header.Get("Location"))
+						if err != nil {
+							t.Fatal("could not parse authorization redirect")
+						}
+						callback, err := url.Parse(authorize.Query().Get("redirect_uri"))
+						if err != nil {
+							t.Fatal("could not parse callback")
+						}
+						callback.RawQuery = url.Values{"state": {authorize.Query().Get("state")}, "error": {"access_denied"}}.Encode()
+						res, err = client.Get(callback.String())
+						if err != nil {
+							t.Fatal("could not deny local authorization")
+						}
+						res.Body.Close()
+						return nil
+					}
+				case "timeout":
+					previous := cloudflareLoginTimeout
+					t.Cleanup(func() { cloudflareLoginTimeout = previous })
+					cloudflareLoginTimeout = 0
+				case "callback-busy":
+					listener, err := net.Listen("tcp4", "127.0.0.1:0")
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { listener.Close() })
+					provider := cloudflareRuntimeProvider
+					cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+						rt, err := provider()
+						rt.CallbackURL = "http://" + listener.Addr().String() + "/oauth/callback"
+						return rt, err
+					}
+				}
+				code, out, errs := f.run()
+				if code != 1 || !strings.Contains(errs, tc.message) || strings.Contains(errs, "renewal") {
+					t.Fatalf("wrong login failure: exit %d, %s%s", code, out, errs)
+				}
+				f.agent.mu.Lock()
+				posts := len(f.agent.secretPosts)
+				f.agent.mu.Unlock()
+				wantBrowsers := int32(0)
+				if tc.name == "denied" {
+					wantBrowsers = 1
+				}
+				if posts != 0 || f.browsers.Load() != wantBrowsers || len(f.fake.Calls()) != 0 {
+					t.Fatal("failed login provisioned or made unexpected OAuth calls")
+				}
+			}
+			if tc.name == "timeout" {
+				synctest.Test(t, run)
+			} else {
+				run(t)
+			}
 		})
 	}
 }

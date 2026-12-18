@@ -161,7 +161,8 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 		return guideFailed, err
 	}
 	if plan.incomplete {
-		if plan.sessionErr != nil && !errors.Is(plan.sessionErr, cfoauth.ErrNotSignedIn) && !errors.Is(plan.sessionErr, cfoauth.ErrInvalidGrant) {
+		canLogin := plan.sessionErr == nil || errors.Is(plan.sessionErr, cfoauth.ErrNotSignedIn) || errors.Is(plan.sessionErr, cfoauth.ErrInvalidGrant) || errors.Is(plan.sessionErr, cfoauth.ErrStoreUnavailable)
+		if errors.Is(plan.sessionErr, cfoauth.ErrPersistenceFailed) || !canLogin {
 			return guideFailed, errors.New(plan.incompleteReason)
 		}
 		scopes := append(slices.Clone(plan.sessionScopes), plan.missingScopes...)
@@ -180,7 +181,11 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 		}})
 		if loginErr != nil {
 			if info.State != cfoauth.StateSessionOnly || (!errors.Is(loginErr, cfoauth.ErrStoreUnavailable) && !errors.Is(loginErr, cfoauth.ErrSessionTooLarge)) {
-				return guideFailed, errors.New(cloudflareIncompleteSessionMessage(loginErr))
+				message := cloudflareLoginErrorMessage(loginErr)
+				if message == "" {
+					message = "Cloudflare login failed; try again or run kedgr cloudflare login."
+				}
+				return guideFailed, errors.New(message)
 			}
 		}
 		if info.State == cfoauth.StateSessionOnly {

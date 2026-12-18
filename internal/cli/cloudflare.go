@@ -132,6 +132,23 @@ func cloudflareFlagSet(subcommand string, f *cloudflareFlags, errout io.Writer) 
 	return fset
 }
 
+func cloudflareLoginErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, cfoauth.ErrCorruptSession):
+		return "saved Cloudflare session is unreadable; run kedgr cloudflare logout before signing in again"
+	case errors.Is(err, cfoauth.ErrSessionChanged):
+		return "a newer Cloudflare session was saved while signing in; run kedgr cloudflare status"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "Cloudflare login timed out"
+	case errors.Is(err, cfoauth.ErrAccessDenied):
+		return "Cloudflare authorization was denied"
+	case errors.Is(err, cfoauth.ErrCallbackPortUnavailable):
+		return "Cloudflare login callback port is already in use"
+	default:
+		return ""
+	}
+}
+
 func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 	var opts cloudflareFlags
 	fset := cloudflareFlagSet("login", &opts, errout)
@@ -211,23 +228,12 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 			persistWarning = "Session exceeds portable credential store size limit; keeping session-only authentication."
 		case errors.Is(err, cfoauth.ErrStoreUnavailable) && info.State == cfoauth.StateSessionOnly:
 			persistWarning = "Credential store is unavailable; keeping session-only authentication."
-		case errors.Is(err, cfoauth.ErrCorruptSession):
-			fmt.Fprintln(errout, "saved Cloudflare session is unreadable; run kedgr cloudflare logout before signing in again")
-			return 1
-		case errors.Is(err, cfoauth.ErrSessionChanged):
-			fmt.Fprintln(errout, "a newer Cloudflare session was saved while signing in; run kedgr cloudflare status")
-			return 1
-		case errors.Is(err, context.DeadlineExceeded):
-			fmt.Fprintln(errout, "Cloudflare login timed out")
-			return 1
-		case errors.Is(err, cfoauth.ErrAccessDenied):
-			fmt.Fprintln(errout, "Cloudflare authorization was denied")
-			return 1
-		case errors.Is(err, cfoauth.ErrCallbackPortUnavailable):
-			fmt.Fprintln(errout, "Cloudflare login callback port is already in use")
-			return 1
 		default:
-			fmt.Fprintln(errout, err)
+			message := cloudflareLoginErrorMessage(err)
+			if message == "" {
+				message = err.Error()
+			}
+			fmt.Fprintln(errout, message)
 			return 1
 		}
 	}
