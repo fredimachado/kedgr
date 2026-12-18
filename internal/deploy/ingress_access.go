@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"slices"
@@ -82,13 +83,13 @@ func (w accessWork) app(hostname string) (accessAppStep, bool) {
 
 // guardWrite reports whether publishing want needs a write to the Access guard of its existing rule. A protected want
 // needs one unless the rule already requires exactly the audience of the application this work keeps for it; an
-// application it creates has no audience yet. A public want needs one only to remove the guard of an application
-// Kedgr recorded for the hostname. A guard Kedgr never recorded is left alone.
+// application it creates has no audience yet. A public want needs one only to remove a guard that requires the audience
+// of the application Kedgr recorded for the hostname. Any other guard on a public rule is left alone.
 func (w accessWork) guardWrite(want RouteWant, rule cloudflare.Rule) bool {
 	current, err := rule.AccessGuard()
 	step, ok := w.app(want.Hostname)
 	if want.Access == "" {
-		return ok && (step.Action == accessDelete || step.Action == accessRelease) && (err != nil || current != nil)
+		return ok && err == nil && (step.Action == accessDelete || step.Action == accessRelease) && ownGuard(current, step)
 	}
 	if err != nil || current == nil || !ok || step.Live == nil || step.Action == accessCreate {
 		return true
@@ -122,8 +123,8 @@ type accessPlanner struct {
 	appRows    map[string]state.AccessApplication
 	work       accessWork
 	conflicts  accessConflicts
-	// settings is the Access block of the environment's current settings. A rollback reads it only once a policy it
-	// needs is absent.
+	// settings is the Access block of the environment's current settings. A rollback reads it only for a policy that
+	// is absent, or for the session when none is stored.
 	settings     *manifest.CloudflareAccess
 	settingsRead bool
 }
@@ -136,10 +137,17 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 	if err != nil || inv == nil {
 		return accessWork{}, err
 	}
-	p := &accessPlanner{s: s, id: s.c.id(), inv: *inv, replace: replace, session: manifest.DefaultAccessSession,
+	p := &accessPlanner{s: s, id: s.c.id(), inv: *inv, replace: replace, session: accessSession(s.access),
 		policyRows: map[string]state.AccessPolicy{}, appRows: map[string]state.AccessApplication{}}
-	if s.access != nil && s.access.Session != nil {
-		p.session = *s.access.Session
+	if s.rollback {
+		// The session is environment-wide, so a rollback keeps the applied one rather than its release's (D7).
+		if p.session = s.st.AccessSession; p.session == "" {
+			current, err := p.current(ctx)
+			if err != nil {
+				return accessWork{}, err
+			}
+			p.session = accessSession(current)
+		}
 	}
 	if p.work.TeamName, err = inv.Organization.TeamName(); err != nil {
 		return accessWork{}, errAccessUnavailable
@@ -325,19 +333,10 @@ func (p *accessPlanner) definition(ctx context.Context, key string) (manifest.Ac
 	where := "ingress.cloudflare.access"
 	if p.s.rollback {
 		where = "the environment's settings"
-		if !p.settingsRead {
-			p.settingsRead = true
-			st, ok, err := p.s.c.Store.Settings(ctx)
-			if err != nil {
-				return manifest.AccessPolicy{}, false, err
-			}
-			if ok {
-				if m, err := manifest.DecodeSettings(st.Manifest); err == nil && m.Ingress != nil && m.Ingress.Cloudflare != nil {
-					p.settings = m.Ingress.Cloudflare.Access
-				}
-			}
+		var err error
+		if block, err = p.current(ctx); err != nil {
+			return manifest.AccessPolicy{}, false, err
 		}
-		block = p.settings
 	}
 	if block != nil {
 		if def, ok := block.Policies[key]; ok && len(def.Emails)+len(def.EmailDomains) > 0 {
@@ -346,6 +345,32 @@ func (p *accessPlanner) definition(ctx context.Context, key string) (manifest.Ac
 	}
 	p.conflict("access policy " + key + " is not defined in " + where)
 	return manifest.AccessPolicy{}, false, nil
+}
+
+// current is the Access block of the environment's current settings, read once per pass. It is nil when the settings
+// hold none or cannot be decoded.
+func (p *accessPlanner) current(ctx context.Context) (*manifest.CloudflareAccess, error) {
+	if !p.settingsRead {
+		p.settingsRead = true
+		st, ok, err := p.s.c.Store.Settings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			if m, err := manifest.DecodeSettings(st.Manifest); err == nil && m.Ingress != nil && m.Ingress.Cloudflare != nil {
+				p.settings = m.Ingress.Cloudflare.Access
+			}
+		}
+	}
+	return p.settings, nil
+}
+
+// accessSession is the application session a declared Access block asks for, the default when it names none.
+func accessSession(a *manifest.CloudflareAccess) string {
+	if a != nil && a.Session != nil {
+		return *a.Session
+	}
+	return manifest.DefaultAccessSession
 }
 
 // accessIncludes is the include list of a declared policy: its emails, then its domains, in declaration order.
@@ -626,4 +651,243 @@ func removedAccessMembers(before, after []cloudflare.AccessRule) bool {
 // sameAccessMembers reports whether two include lists name the same members, in any order.
 func sameAccessMembers(a, b []cloudflare.AccessRule) bool {
 	return !removedAccessMembers(a, b) && !removedAccessMembers(b, a)
+}
+
+// ownGuard reports whether guard requires the audience of the application step recorded or found for its hostname, so
+// the guard is Kedgr's to replace or remove. A nil guard is nobody's.
+func ownGuard(guard *cloudflare.AccessGuard, step accessAppStep) bool {
+	if guard == nil {
+		return false
+	}
+	if step.Previous != nil && slices.Contains(guard.AudTag, step.Previous.Audience) {
+		return true
+	}
+	return step.Live != nil && slices.Contains(guard.AudTag, step.Live.AUD)
+}
+
+// foreignGuard reports whether one of rules, the existing rules of a protected want's hostname, carries an Access guard
+// that does not belong to the want's application step. Publishing would overwrite it.
+func (w accessWork) foreignGuard(want RouteWant, rules []cloudflare.Rule) bool {
+	step, _ := w.app(want.Hostname)
+	for _, r := range rules {
+		guard, err := r.AccessGuard()
+		if err != nil || (guard != nil && !ownGuard(guard, step)) {
+			return true
+		}
+	}
+	return false
+}
+
+// recordAccessIntents records the Access decision of every want under the operation's lock: its policy, or an empty
+// policy for a public hostname. A pass whose wants are all public and none of whose hostnames has an intent records
+// nothing, so an environment that never used Access keeps no rows. Hostnames that are not wanted keep their intents.
+func (s *ingressSync) recordAccessIntents(ctx context.Context, wants []RouteWant) error {
+	known, err := s.c.Store.AccessIntents(ctx, "")
+	if err != nil {
+		return errIngressState
+	}
+	recorded := map[string]bool{}
+	for _, i := range known {
+		recorded[i.Hostname] = true
+	}
+	need := false
+	intents := make([]state.AccessIntent, 0, len(wants))
+	for _, w := range sortedWants(wants) {
+		need = need || w.Access != "" || recorded[w.Hostname]
+		intents = append(intents, state.AccessIntent{Hostname: w.Hostname, App: w.App, Role: w.Role, Policy: w.Access})
+	}
+	if !need {
+		return nil
+	}
+	if err = s.c.Store.SetAccessIntents(ctx, s.opID, intents); err != nil {
+		return errIngressState
+	}
+	return nil
+}
+
+// prepareAccess makes the Access objects of work exist before any route is published: the one-time PIN login method,
+// then the policies, then the applications, recording each as it is written. A narrowed policy's applications have their
+// tokens revoked after the policy phase; a rebound application's after it is attached to its new policy. It fills in
+// the IDs and audiences the guards need. The first failure stops it with a fixed refusal; nothing is published, and
+// what it already prepared stays recorded for the next run.
+func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error {
+	account := s.st.AccountID
+	if work.CreateProvider {
+		idp, err := s.cf.CreateOneTimePIN(ctx, account)
+		if err != nil || idp.ID == "" {
+			return accessWriteRefusal(accessOrganizations, accessResultError(err))
+		}
+		work.ProviderID, work.CreateProvider = idp.ID, false
+	}
+	policyIDs := map[string]string{}
+	for i := range work.Policies {
+		step := &work.Policies[i]
+		created := step.Previous == nil || step.Previous.Created
+		var live cloudflare.AccessPolicy
+		var err error
+		switch step.Action {
+		case accessCreate:
+			live, err = s.cf.CreateAccessPolicy(ctx, account, step.Desired)
+			step.Live, created = &live, true
+		case accessUpdate:
+			live, err = s.cf.UpdateAccessPolicy(ctx, account, step.Live.ID, step.Desired)
+			step.Live, created = &live, true
+		case accessAdopt:
+			created = false
+		}
+		if err != nil || step.Live == nil || step.Live.ID == "" {
+			return accessWriteRefusal(accessApps, accessResultError(err))
+		}
+		policyIDs[step.Name] = step.Live.ID
+		row := state.AccessPolicy{AccountID: account, Name: step.Name, PolicyID: step.Live.ID, Created: created}
+		if step.Previous == nil || *step.Previous != row {
+			if err = s.c.Store.SetAccessPolicy(ctx, s.opID, row); err != nil {
+				return errIngressState
+			}
+		}
+	}
+	// An application that moves to another policy is revoked once attached to it; the others now.
+	rebound := map[string]bool{}
+	for _, a := range work.Apps {
+		if a.Live != nil && (a.Action == accessUpdate || a.Action == accessTakeOver) {
+			id := policyIDs[a.Policy]
+			rebound[a.Live.ID] = len(a.Live.Policies) != 1 || a.Live.Policies[0].ID != id
+		}
+	}
+	if err := s.revoke(ctx, work.Revoke, func(id string) bool { return !rebound[id] }); err != nil {
+		return err
+	}
+	id := s.c.id()
+	for i := range work.Apps {
+		step := &work.Apps[i]
+		if step.Want.Access == "" {
+			continue // Removing protection from a public hostname is the cleanup's work.
+		}
+		spec := cloudflare.AccessAppSpec{Name: cloudflare.AccessName(id, "app", step.Want.Hostname), Type: "self_hosted",
+			Destinations: []cloudflare.AccessDestination{{Type: "public", URI: step.Want.Hostname}}, AllowedIDPs: []string{work.ProviderID},
+			AutoRedirectToIdentity: true, SessionDuration: step.Session, Policies: []cloudflare.AccessPolicyLink{{ID: policyIDs[step.Policy], Precedence: 1}}}
+		created := step.Previous == nil || step.Previous.Created
+		var live cloudflare.AccessApp
+		var err error
+		switch step.Action {
+		case accessCreate:
+			live, err = s.cf.CreateAccessApp(ctx, account, spec)
+			step.Live, created = &live, true
+		case accessUpdate, accessTakeOver:
+			live, err = s.cf.UpdateAccessApp(ctx, account, step.Live.ID, spec)
+			step.Live, created = &live, true
+		case accessAdopt:
+			created = false
+		}
+		if err == nil && step.Live != nil && step.Live.ID != "" && step.Live.AUD == "" {
+			// A write answer without the audience is read back before the guard needs it.
+			live, err = s.cf.AccessApp(ctx, account, step.Live.ID)
+			step.Live = &live
+		}
+		if err != nil || step.Live == nil || step.Live.ID == "" || step.Live.AUD == "" {
+			return accessWriteRefusal(accessApps, accessResultError(err))
+		}
+		row := state.AccessApplication{Hostname: step.Want.Hostname, App: step.Want.App, Role: step.Want.Role, AccountID: account, AppID: step.Live.ID,
+			Policy: step.Policy, PolicyID: policyIDs[step.Policy], Audience: step.Live.AUD, TeamName: work.TeamName, Session: step.Session, Created: created}
+		if step.Previous == nil || *step.Previous != row {
+			if err = s.c.Store.SetAccessApplication(ctx, s.opID, row); err != nil {
+				return errIngressState
+			}
+		}
+	}
+	return s.revoke(ctx, work.Revoke, func(id string) bool { return rebound[id] })
+}
+
+// accessResultError stands for a write that answered without the object Kedgr needs.
+func accessResultError(err error) error {
+	if err == nil {
+		return errAccessUpdate
+	}
+	return err
+}
+
+// revoke revokes the tokens of the revocations that pick selects. A refused revocation names the missing permission;
+// any other failure stops publication with the revocation refusal.
+func (s *ingressSync) revoke(ctx context.Context, revocations []accessRevocation, pick func(appID string) bool) error {
+	for _, r := range revocations {
+		if !pick(r.AppID) {
+			continue
+		}
+		if err := s.cf.RevokeAccessTokens(ctx, s.st.AccountID, r.AppID); err != nil {
+			if cloudflare.AccessDenied(err) {
+				return errAccessAppsPermission
+			}
+			return errAccessRevoke
+		}
+	}
+	return nil
+}
+
+// guardedConfig is cfg with the connector guard of every Access decision in place: a protected hostname's rule requires
+// its application's audience, and a public hostname's rule loses a guard that required its recorded application's
+// audience. Other rules and fields are unchanged.
+func (w accessWork) guardedConfig(cfg cloudflare.TunnelConfig) (cloudflare.TunnelConfig, error) {
+	out := cloudflare.TunnelConfig{Ingress: slices.Clone(cfg.Ingress), Extra: cfg.Extra}
+	for i, r := range out.Ingress {
+		step, ok := w.app(r.Hostname)
+		if r.Hostname == "" || r.Path != "" || !ok {
+			continue
+		}
+		var guard *cloudflare.AccessGuard
+		if step.Want.Access != "" {
+			if step.Live == nil || step.Live.AUD == "" {
+				return cfg, errAccessUpdate
+			}
+			guard = &cloudflare.AccessGuard{Required: true, TeamName: w.TeamName, AudTag: []string{step.Live.AUD}}
+		} else if current, err := r.AccessGuard(); err != nil || !ownGuard(current, step) {
+			continue
+		}
+		guarded, err := r.WithAccessGuard(guard)
+		if err != nil {
+			return cfg, errIngressPublish
+		}
+		out.Ingress[i] = guarded
+	}
+	return out, nil
+}
+
+// putRoutes writes cfg as the tunnel's configuration when it differs from the one the plan read.
+func (s *ingressSync) putRoutes(ctx context.Context, cfg cloudflare.TunnelConfig) error {
+	if s.st.TunnelID == "" {
+		return nil
+	}
+	before, err := json.Marshal(s.base)
+	if err != nil {
+		return errIngressPublish
+	}
+	after, err := json.Marshal(cfg)
+	if err != nil {
+		return errIngressPublish
+	}
+	if bytes.Equal(before, after) {
+		return nil
+	}
+	if err = s.cf.PutConfig(ctx, s.st.AccountID, s.st.TunnelID, cfg); err != nil {
+		return errIngressPublish
+	}
+	return nil
+}
+
+// recordSession stores the application session of the pass's Access block with the environment's ingress, so a later
+// rollback keeps it (D7). A rollback, and a pass without an Access block, leave the stored session as it is.
+func (s *ingressSync) recordSession(ctx context.Context) error {
+	if s.access == nil || s.rollback || s.st.TunnelID == "" {
+		return nil
+	}
+	session := accessSession(s.access)
+	if session == s.st.AccessSession {
+		return nil
+	}
+	st := s.st
+	st.AccessSession = session
+	if err := s.c.Store.SetIngress(ctx, s.opID, st); err != nil {
+		return errIngressState
+	}
+	s.st = st
+	return nil
 }

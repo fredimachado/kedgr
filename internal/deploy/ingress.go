@@ -1,10 +1,8 @@
 package deploy
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"kedgr/internal/api"
@@ -24,9 +22,6 @@ type RouteWant struct {
 	Hostname, App, Role, Service string // Service e.g. "http://myapp-api-web:8080"
 	Access                       string
 }
-
-// Slice 6 of #644 replaces this refusal with guarded Access publication.
-const errAccessPublicationUnavailable Refusal = "Cloudflare Access publication is not available in this build"
 
 // accessFamily is the Cloudflare permission group an Access request needs.
 type accessFamily uint8
@@ -240,6 +235,12 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 	s.base = cfg
 	merged, changes, conflicts := mergeRoutes(cfg, wants, owned, removables, replace)
 	conflicts = append(conflicts, accessConflict...)
+	for _, w := range sortedWants(wants) {
+		// Protection never silently replaces an Access guard someone else put on the hostname's rule.
+		if w.Access != "" && !replace && work.Access.foreignGuard(w, rulesFor(cfg.Ingress, w.Hostname)) {
+			conflicts = append(conflicts, "route "+w.Hostname+" has an Access guard Kedgr does not manage")
+		}
+	}
 	wanted := map[string]bool{}
 	dnsConflict := map[string]bool{}
 	var steps []dnsStep
@@ -395,32 +396,24 @@ func (s *ingressSync) dnsRemoval(ctx context.Context, row state.IngressRoute) (d
 	return step, nil
 }
 
-// apply writes the work of a plan. It writes the tunnel configuration when it changed, then the DNS records and recorded
-// routes of the wanted hostnames, then the removals. It writes nothing when the plan has conflicts.
+// apply writes the work of a plan. It prepares the Access objects of protected hostnames first, then writes the tunnel
+// configuration, with every guard in place, when it changed, then the DNS records and recorded routes of the wanted
+// hostnames, then the removals. It writes nothing when the plan has conflicts, and no route or record when Access
+// preparation fails.
 func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
-	plan, cfg, steps := work.Plan, work.Config, work.DNS
-	for _, step := range steps {
-		if step.Want.Access != "" {
-			return errAccessPublicationUnavailable
-		}
-	}
+	plan, steps := work.Plan, work.DNS
 	if len(plan.Conflicts) > 0 {
 		return errIngressConflict
 	}
-	if s.st.TunnelID != "" {
-		before, err := json.Marshal(s.base)
-		if err != nil {
-			return errIngressPublish
-		}
-		after, err := json.Marshal(cfg)
-		if err != nil {
-			return errIngressPublish
-		}
-		if !bytes.Equal(before, after) {
-			if err = s.cf.PutConfig(ctx, s.st.AccountID, s.st.TunnelID, cfg); err != nil {
-				return errIngressPublish
-			}
-		}
+	if err := s.prepareAccess(ctx, &work.Access); err != nil {
+		return err
+	}
+	cfg, err := work.Access.guardedConfig(work.Config)
+	if err != nil {
+		return err
+	}
+	if err = s.putRoutes(ctx, cfg); err != nil {
+		return err
 	}
 	target := cloudflare.TunnelTarget(s.st.TunnelID)
 	for i := range steps {
@@ -505,7 +498,7 @@ func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
 			return errIngressState
 		}
 	}
-	return nil
+	return s.recordSession(ctx)
 }
 
 // ownership decides what Kedgr created for one wanted hostname: the rule, the record, and the comment the record had

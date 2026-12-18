@@ -75,7 +75,7 @@ var serverMessage = regexp.MustCompile(`^server [A-Za-z0-9][A-Za-z0-9._-]{0,252}
 // PublicMessage reports whether s is a refusal text that may be shown to clients.
 func PublicMessage(s string) bool {
 	switch Refusal(s) {
-	case errAccessPublicationUnavailable, errAccessTeam, errAccessAppsPermission, errAccessOrganizationsPermission, errAccessUnavailable, errAccessConflict, errAccessUpdate, errAccessRevoke:
+	case errAccessTeam, errAccessAppsPermission, errAccessOrganizationsPermission, errAccessUnavailable, errAccessConflict, errAccessUpdate, errAccessRevoke:
 		return true
 	case compensationIntents, compensationChanged, compensationUpdate, compensationHealth, compensationRemove, compensationFailed, "invalid project or network", errNoMigration, errSourceMissing, errNoRevertCommand, errSourceImage, errSourceNotPinned, errTargetMissing, errNoEarlierRelease, errRevertCompose, errReleaseRetired, errNewerRelease, errBadRevertCommand, errAdminRequired, errNotRecovering, errResolveAdmin,
 		errReplaceAdmin, errCloudflareSecret, errCloudflareToken, errCloudflareUnavailable, errTunnelNotRemote, errTunnelForeign, errIngressConflict, errIngressPublish, errIngressNotConfigured, errTunnelToken, errTunnelTokenRemoval, errConnectorRemoval, errIngressState,

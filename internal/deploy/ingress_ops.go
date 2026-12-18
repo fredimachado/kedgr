@@ -440,11 +440,16 @@ func (c *Controller) publishCheck(ctx context.Context, opID string, req Request,
 	return ing, nil
 }
 
-// publishIngress is the publish step of a deploy. It runs once the new version is healthy. It plans again from fresh
-// reads, then writes the routes and records. A nil publish does nothing.
+// publishIngress is the publish step of a deploy. It runs once the new version is healthy. It records the intended
+// Access protection of its routes, plans again from fresh reads, then writes the routes and records. A nil publish does
+// nothing.
 func (c *Controller) publishIngress(ctx context.Context, opID string, ing *ingressPublish, replace bool) error {
 	if ing == nil {
 		return nil
+	}
+	// The release has reached its publication boundary: its intended protection is recorded before the fresh reads.
+	if err := ing.sync.recordAccessIntents(ctx, ing.wants); err != nil {
+		return err
 	}
 	work, err := ing.sync.plan(ctx, ing.wants, ing.removable, replace)
 	if err != nil {
@@ -596,12 +601,6 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 		c.recordConflicts(ctx, op.ID, first.Plan.Conflicts)
 		return fail(errIngressConflict)
 	}
-	// The first plan has checked the Access reads. The writer guard runs too late to prevent tunnel and connector creation.
-	for _, want := range wants {
-		if want.Access != "" {
-			return fail(errAccessPublicationUnavailable)
-		}
-	}
 	// The connector must be deployable before anything is created in Cloudflare.
 	preflight, err := connectorRequest(m, req, c.Environment, c.tokenStored(ctx))
 	if err != nil {
@@ -616,6 +615,11 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 		}
 		return state.Outcome{State: "failed", Err: "deployment preflight failed"}
 	}
+	// The intended protection is recorded before the tunnel, the connector or any Access object changes, so a run that
+	// fails later still leaves it for status and health checks.
+	if err = ing.recordAccessIntents(ctx, wants); err != nil {
+		return fail(err)
+	}
 	tunnel := t.tunnel
 	if tunnel == nil {
 		created, err := t.cf.CreateTunnel(ctx, t.account, t.tunnelName)
@@ -628,6 +632,9 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 		return fail(err)
 	}
 	st := state.IngressState{AccountID: t.account, APITokenSecret: t.secret, TunnelID: tunnel.ID, TunnelName: t.tunnelName, DNS: t.dns}
+	if t.access != nil {
+		st.AccessSession = accessSession(t.access)
+	}
 	if err = c.Store.SetIngress(ctx, op.ID, st); err != nil {
 		return fail(errIngressState)
 	}

@@ -206,18 +206,6 @@ func TestAccessPreflightStopsBeforePublication(t *testing.T) {
 			}
 		}
 	})
-	t.Run("passing preflight reaches the temporary refusal", func(t *testing.T) {
-		f := newIngressFixture(t)
-		seedDeployed(t, f.store, "api", apiBinding())
-		f.calls.reset()
-		op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "protected-apply", Kind: "ingress", Manifest: accessManifest(t)}})
-		if op.State != "failed" || op.Err != string(errAccessPublicationUnavailable) {
-			t.Fatalf("apply = %s: %q", op.State, op.Err)
-		}
-		if writes := cloudflareMutations(f); len(writes) != 0 || f.tunnel() != nil {
-			t.Errorf("refused apply changed Cloudflare: %v", writes)
-		}
-	})
 }
 
 // TestAccessWritePermissionRefusals checks the D2 mapping slice 6's Access preparation applies to its first real write.

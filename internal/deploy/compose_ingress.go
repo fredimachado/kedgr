@@ -181,8 +181,10 @@ func (c *Controller) finishComposePublish(ctx context.Context, opID string, req 
 		return out
 	}
 	app := req.Manifest.Apps[req.App]
-	var err error
-	if len(app.Hostnames) > 0 {
+	// The planned wants carry the intended policies. The live lookup below only replaces targets, and may fail, so the
+	// protection is recorded first.
+	err := ing.sync.recordAccessIntents(ctx, ing.wants)
+	if err == nil && len(app.Hostnames) > 0 {
 		ing.wants, err = c.liveComposeWants(ctx, req.Manifest, req.App, app.Hostnames)
 	}
 	if err == nil {

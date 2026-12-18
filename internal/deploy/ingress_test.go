@@ -58,12 +58,25 @@ func (f updatableFake) UpdateService(_ context.Context, id string, _ uint64, spe
 type callLog struct {
 	mu      sync.Mutex
 	entries []string
+	// observe, when set, sees each entry before the write it names reaches Docker or Cloudflare.
+	observe func(entry string)
 }
 
 func (l *callLog) add(entry string) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.entries = append(l.entries, entry)
+	observe := l.observe
+	l.mu.Unlock()
+	if observe != nil {
+		observe(entry)
+	}
+}
+
+// watch sets the observer of later entries.
+func (l *callLog) watch(observe func(entry string)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.observe = observe
 }
 
 func (l *callLog) all() []string {

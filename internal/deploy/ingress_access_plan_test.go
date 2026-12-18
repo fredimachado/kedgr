@@ -2,7 +2,6 @@ package deploy
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -198,6 +197,7 @@ func revoked(w accessWork) []string {
 }
 
 func TestAccessAdoptionAndReplacement(t *testing.T) {
+	t.Run("execution", adoptionWrites)
 	family := map[string]manifest.AccessPolicy{"family": {Emails: []string{"a@example.com", "b@example.com"}}}
 	want := []RouteWant{protectedWant(accessHost, "api", "family")}
 	foreign := scope.ID{Project: "demo", Environment: "other"}
@@ -327,6 +327,7 @@ func sharedFamily(t *testing.T, includes ...cloudflare.AccessRule) (w *accessWor
 }
 
 func TestAccessMembershipRemovalRevokesAllUsers(t *testing.T) {
+	t.Run("execution", membershipWrites)
 	want := []RouteWant{protectedWant(accessHost, "api", "family")}
 	for _, tc := range []struct {
 		name     string
@@ -394,70 +395,7 @@ func TestAccessMembershipRemovalRevokesAllUsers(t *testing.T) {
 	})
 }
 
-// accessDeployManifest is a manifest whose api role publishes api.example.com under policy ref, with the given policies
-// as JSON.
-func accessDeployManifest(t *testing.T, policies, ref string) manifest.Manifest {
-	t.Helper()
-	input := `{"project":"demo","network":"overlay","ingress":{"cloudflare":{"account_id":"acct","api_token_secret":"CF_TOKEN","image":"cloudflare/cloudflared@sha256:` +
-		strings.Repeat("c", 64) + `","access":{"login":["onetimepin"],"policies":` + policies + `}}},` +
-		apiApps(`{"port":8080,"health":{"test":["CMD","true"]},"hostnames":["`+accessHost+`"],"access":"`+ref+`"}`, "") + `}`
-	m, err := manifest.DecodeJSON([]byte(input))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return *m
-}
-
-// rollbackHistory deploys api twice, from first and then from second. The writer does not publish protected hostnames
-// yet, so each deploy keeps its release and settings and fails at publication.
-func rollbackHistory(t *testing.T, w *accessWorld, first, second manifest.Manifest) {
-	t.Helper()
-	w.f.applyIngress("ingress", ingressManifest(t, ""))
-	w.tid = w.f.tunnel().ID
-	for i, m := range []manifest.Manifest{first, second} {
-		version := []string{apiFirst, apiSecond}[i]
-		op := w.f.deploy("release-"+version, "api", version, m)
-		if release, err := w.f.store.Applied(t.Context(), "api"); err != nil || release.OperationID != op.ID {
-			t.Fatalf("release %d not applied: %s %s, %v", i+1, op.State, op.Err, err)
-		}
-	}
-}
-
-// rollbackWork plans the publication of a rollback of api the way a deploy's check step does, through the resolved
-// rollback request.
-func rollbackWork(t *testing.T, w *accessWorld) ingressWork {
-	t.Helper()
-	ctx := t.Context()
-	resolved, wants := rollbackWants(t, w)
-	w.markWrites()
-	ing, err := w.f.ctrl.publishCheck(ctx, "", resolved, wants)
-	if err != nil || ing == nil {
-		t.Fatalf("publish check: %v", err)
-	}
-	work, err := ing.sync.plan(ctx, ing.wants, ing.removable, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if writes := w.writesSince(); len(writes) != 0 {
-		t.Fatalf("planning the rollback wrote to Cloudflare: %v", writes)
-	}
-	return work
-}
-
-// rollbackWants resolves a rollback of api to its previous release, as execution does, and lists that release's routes.
-func rollbackWants(t *testing.T, w *accessWorld) (Request, []RouteWant) {
-	t.Helper()
-	resolved, err := w.f.ctrl.rollbackRequest(t.Context(), Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "api"}})
-	if err != nil || !resolved.rollback {
-		t.Fatalf("rollback request %v, rollback %v", err, resolved.rollback)
-	}
-	wants, err := w.f.ctrl.routeWants(t.Context(), resolved.Manifest, []string{"api"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resolved, wants
-}
-
+// storedFamily is the members of the family policy in the environment's stored settings.
 func storedFamily(t *testing.T, s *state.Store) []string {
 	t.Helper()
 	st, ok, err := s.Settings(t.Context())
@@ -471,113 +409,166 @@ func storedFamily(t *testing.T, s *state.Store) []string {
 	return m.Ingress.Cloudflare.Access.Policies["family"].Emails
 }
 
-func TestAccessRollbackPreservesLivePolicyAfterIngressApply(t *testing.T) {
-	both := `{"family":{"emails":["a@example.com","b@example.com"]}}`
-	w := newAccessWorld(t)
-	rollbackHistory(t, w, accessDeployManifest(t, both, "family"), accessDeployManifest(t, both, "family"))
-	// An ingress apply removed b from the shared policy without a settings-writing deploy.
-	w.otp()
-	family := w.policy(cloudflare.AccessName(ingressID, "policy", "family"), emailRule("a@example.com"))
-	apiApp := w.app(cloudflare.AccessName(ingressID, "app", accessHost), accessHost, "168h", family.ID)
-	webApp := w.app(cloudflare.AccessName(ingressID, "app", accessSibling), accessSibling, "168h", family.ID)
-	w.record([]state.AccessPolicy{{AccountID: ingressAccount, Name: "family", PolicyID: family.ID, Created: true}},
-		[]state.AccessApplication{ownedApp("api", apiApp, accessHost, "family", family.ID), ownedApp("web", webApp, accessSibling, "family", family.ID)})
-	if got := storedFamily(t, w.f.store); !reflect.DeepEqual(got, []string{"a@example.com", "b@example.com"}) {
-		t.Fatalf("stored settings %q, want both members", got)
-	}
+// restart replaces the fixture's controller with a new one on the same store, engine and Cloudflare account, as an agent
+// restart does. Nothing the old controller held in memory carries over.
+func (f *ingressFixture) restart() {
+	old := f.ctrl
+	f.ctrl = &Controller{Engine: old.Engine, Hosts: old.Hosts, Store: old.Store, Project: old.Project, Environment: old.Environment,
+		CloudflareURL: old.CloudflareURL, rolloutHold: old.rolloutHold, Outside: old.Outside, outsidePause: old.outsidePause}
+}
 
-	work := rollbackWork(t, w)
-	if len(work.Plan.Conflicts) != 0 {
-		t.Fatalf("conflicts %q", work.Plan.Conflicts)
-	}
-	s := policyStep(t, work.Access, "family")
-	if s.Action != accessKeep || s.Live == nil || s.Live.ID != family.ID || !reflect.DeepEqual(describeIncludes(s.Desired.Include), []string{"email:a@example.com"}) {
-		t.Errorf("rollback policy step %+v, want the live policy kept with a only", s)
-	}
-	if a := appStep(t, work.Access, accessHost); a.Action != accessKeep || a.Live == nil || a.Live.ID != apiApp.ID {
-		t.Errorf("rollback application step %+v", a)
-	}
-	if len(work.Access.Revoke) != 0 {
-		t.Errorf("rollback revokes %q", revoked(work.Access))
-	}
-
-	// An ordinary deploy of the same declaration restores b, which is an addition.
-	sy := &ingressSync{c: w.f.ctrl, cf: w.f.api, access: accessDeployManifest(t, both, "family").Ingress.Cloudflare.Access, st: state.IngressState{AccountID: ingressAccount, TunnelID: w.tid, DNS: true}}
-	deploy, err := sy.plan(t.Context(), []RouteWant{protectedWant(accessHost, "api", "family")}, ownedBy("api"), false)
+// previewRollback plans a rollback of api as a dry run and fails unless it has no blocker and writes nothing.
+func previewRollback(t *testing.T, f *ingressFixture) Plan {
+	t.Helper()
+	n := writeCount(f)
+	p, err := f.ctrl.Plan(t.Context(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "api", DryRun: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := policyStep(t, deploy.Access, "family"); s.Action != accessUpdate || !reflect.DeepEqual(describeIncludes(s.Desired.Include), []string{"email:a@example.com", "email:b@example.com"}) {
-		t.Errorf("deploy policy step %+v", s)
+	if got := writesSince(f, n); len(got) != 0 {
+		t.Fatalf("rollback preview wrote %q", got)
+	}
+	return p
+}
+
+// sharedManifest is api and web protected by one family policy with the given emails, JSON strings, and session.
+func sharedManifest(t *testing.T, emails, session string) manifest.Manifest {
+	return protectedManifest(t, accessDecl(`{"family":{"emails":[`+emails+`]}}`, session), imageApp("api", "family", accessHost), imageApp("web", "family", accessSibling))
+}
+
+func TestAccessRollbackPreservesLivePolicyAfterIngressApply(t *testing.T) {
+	f := newIngressFixture(t)
+	seedApps(t, f.store, "web")
+	both := sharedManifest(t, `"a@example.com","b@example.com"`, "")
+	f.applyIngress("apply", both)
+	for i, version := range []string{apiFirst, apiSecond} {
+		if op := f.deploy(fmt.Sprintf("release-%d", i+1), "api", version, both); op.State != "succeeded" {
+			t.Fatalf("release %d: %s: %s", i+1, op.State, op.Err)
+		}
+	}
+	// An ingress apply removes b and shortens the session. No deploy writes the settings afterwards.
+	f.applyIngress("narrow", sharedManifest(t, `"a@example.com"`, "24h"))
+	if got := storedFamily(t, f.store); !reflect.DeepEqual(got, []string{"a@example.com", "b@example.com"}) {
+		t.Fatalf("stored settings %q, want both members", got)
+	}
+	policy := livePolicy(t, f, "family")
+	f.restart()
+	if p := previewRollback(t, f); len(p.Blockers) != 0 {
+		t.Fatalf("rollback preview blockers %q", p.Blockers)
+	}
+	n := writeCount(f)
+	if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "rollback", Kind: "rollback", App: "api"}}); op.State != "succeeded" {
+		t.Fatalf("rollback %s: %s", op.State, op.Err)
+	}
+	if got := writesSince(f, n); len(got) != 0 {
+		t.Errorf("rollback wrote %q", got)
+	}
+	after := livePolicy(t, f, "family")
+	if after.ID != policy.ID || !reflect.DeepEqual(describeIncludes(after.Include), []string{"email:a@example.com"}) {
+		t.Errorf("policy after rollback %s %q, was %s", after.ID, describeIncludes(after.Include), policy.ID)
+	}
+	cfg := f.tunnelConfig(f.tunnel().ID)
+	for _, host := range []string{accessHost, accessSibling} {
+		checkProtected(t, f, cfg, host, "family", "24h")
 	}
 }
 
 func TestAccessRollbackCreatesOnlyMissingPolicy(t *testing.T) {
-	both := `{"family":{"emails":["a@example.com","b@example.com"]}}`
-	onlyA := `{"family":{"emails":["a@example.com"]}}`
+	// history deploys r1 and then r2 of api before managed ingress, then applies ingress with r2, so only r2's policy exists.
+	history := func(t *testing.T, r1, r2 manifest.Manifest) *ingressFixture {
+		f := newIngressFixture(t)
+		for i, m := range []manifest.Manifest{r1, r2} {
+			if op := f.deploy(fmt.Sprintf("release-%d", i+1), "api", []string{apiFirst, apiSecond}[i], m); op.State != "succeeded" {
+				t.Fatalf("release %d: %s: %s", i+1, op.State, op.Err)
+			}
+		}
+		f.applyIngress("apply", r2)
+		return f
+	}
+	opsRelease := protectedManifest(t, accessDecl(`{"ops":{"emails":["c@example.com"]}}`, ""), imageApp("api", "ops", accessHost))
 	t.Run("an absent policy is created from the current settings", func(t *testing.T) {
-		w := newAccessWorld(t)
-		rollbackHistory(t, w, accessDeployManifest(t, both, "family"), accessDeployManifest(t, onlyA, "family"))
-		work := rollbackWork(t, w)
-		if len(work.Plan.Conflicts) != 0 {
-			t.Fatalf("conflicts %q", work.Plan.Conflicts)
+		f := history(t, opsRelease, protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com"]},"ops":{"emails":["c@example.com","d@example.com"]}}`, ""), imageApp("api", "family", accessHost)))
+		if p := previewRollback(t, f); len(p.Blockers) != 0 {
+			t.Fatalf("rollback preview blockers %q", p.Blockers)
 		}
-		s := policyStep(t, work.Access, "family")
-		if s.Action != accessCreate || s.Live != nil || s.Desired.Name != cloudflare.AccessName(ingressID, "policy", "family") ||
-			!reflect.DeepEqual(describeIncludes(s.Desired.Include), []string{"email:a@example.com"}) {
-			t.Errorf("policy step %+v, want creation from the settings' definition", s)
+		n := writeCount(f)
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "rollback", Kind: "rollback", App: "api"}}); op.State != "succeeded" {
+			t.Fatalf("rollback %s: %s", op.State, op.Err)
 		}
+		// The rebind from family {a} to ops removes a, so the application's users log in again.
+		if got := writesSince(f, n); !slices.Equal(got, []string{"policy_create", "app_update", "revoke_tokens"}) {
+			t.Errorf("rollback wrote %q", got)
+		}
+		if ops := livePolicy(t, f, "ops"); !reflect.DeepEqual(describeIncludes(ops.Include), []string{"email:c@example.com", "email:d@example.com"}) {
+			t.Errorf("created ops %q, want the settings' definition", describeIncludes(ops.Include))
+		}
+		checkProtected(t, f, f.tunnelConfig(f.tunnel().ID), accessHost, "ops", "168h")
 	})
 	t.Run("a policy the settings do not define refuses publication", func(t *testing.T) {
-		w := newAccessWorld(t)
-		rollbackHistory(t, w, accessDeployManifest(t, both, "family"), accessDeployManifest(t, `{"ops":{"emails":["c@example.com"]}}`, "ops"))
-		resolved, wants := rollbackWants(t, w)
-		var preview Plan
-		w.markWrites()
-		if err := w.f.ctrl.dryRunPublish(t.Context(), &preview, resolved, wants); err != nil {
-			t.Fatal(err)
+		f := history(t, opsRelease, protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com"]}}`, ""), imageApp("api", "family", accessHost)))
+		const reason = "access policy ops is not defined in the environment's settings"
+		if p := previewRollback(t, f); !slices.Contains(p.Blockers, reason) {
+			t.Errorf("rollback preview blockers %q", p.Blockers)
 		}
-		if !slices.Contains(preview.Blockers, "access policy family is not defined in the environment's settings") || len(w.writesSince()) != 0 {
-			t.Errorf("blockers %q, writes %q", preview.Blockers, w.writesSince())
+		n := writeCount(f)
+		op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "rollback", Kind: "rollback", App: "api"}})
+		if op.State != "failed" || op.Err != string(errIngressConflict) || !slices.Contains(conflictReasons(t, f.store, op.ID), reason) {
+			t.Errorf("rollback %s: %s", op.State, op.Err)
 		}
-		if _, err := w.f.ctrl.publishCheck(t.Context(), "", resolved, wants); !errors.Is(err, errIngressConflict) {
-			t.Errorf("publish check = %v, want the conflict", err)
+		if got := writesSince(f, n); len(got) != 0 {
+			t.Errorf("refused rollback wrote %q", got)
+		}
+		if release, err := f.store.Applied(t.Context(), "api"); err != nil || release.Digest != "ghcr.io/acme/api@"+apiSecond {
+			t.Errorf("refused rollback changed the release: %+v %v", release, err)
 		}
 	})
 	t.Run("an existing policy is never updated", func(t *testing.T) {
-		w := newAccessWorld(t)
-		rollbackHistory(t, w, accessDeployManifest(t, both, "family"), accessDeployManifest(t, onlyA, "family"))
-		w.otp()
-		family := w.policy(cloudflare.AccessName(ingressID, "policy", "family"), emailRule("z@example.com"))
-		w.record([]state.AccessPolicy{{AccountID: ingressAccount, Name: "family", PolicyID: family.ID, Created: true}}, nil)
-		work := rollbackWork(t, w)
-		s := policyStep(t, work.Access, "family")
-		if s.Action != accessKeep || s.Live == nil || s.Live.ID != family.ID || !reflect.DeepEqual(describeIncludes(s.Desired.Include), []string{"email:z@example.com"}) {
-			t.Errorf("policy step %+v, want the live policy kept", s)
+		f := history(t, sharedManifest(t, `"a@example.com","b@example.com"`, ""), sharedManifest(t, `"a@example.com"`, ""))
+		policy := livePolicy(t, f, "family")
+		n := writeCount(f)
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "rollback", Kind: "rollback", App: "api"}}); op.State != "succeeded" {
+			t.Fatalf("rollback %s: %s", op.State, op.Err)
+		}
+		if got := writesSince(f, n); len(got) != 0 {
+			t.Errorf("rollback wrote %q", got)
+		}
+		if after := livePolicy(t, f, "family"); after.ID != policy.ID || !reflect.DeepEqual(describeIncludes(after.Include), []string{"email:a@example.com"}) {
+			t.Errorf("policy after rollback %s %q", after.ID, describeIncludes(after.Include))
 		}
 	})
 }
 
 // TestAccessGuardDecidesRouteChange checks that a kept route previews as a change exactly when its connector guard
-// must be written: a protected rule whose guard already requires its application's audience stays kept, a stale
-// audience changes, a public rule loses only the guard of an application Kedgr recorded, and a manual guard on a public
-// rule stays.
+// must be written, and that a guard Kedgr does not own is never overwritten or stripped silently: a protected rule whose
+// guard already requires its application's audience stays kept, the guard of a recreated application changes, a public
+// rule loses only the guard of an application Kedgr recorded, and a protected want over someone else's guard conflicts
+// unless an admin replaces it.
 func TestAccessGuardDecidesRouteChange(t *testing.T) {
 	block := accessBlock(map[string]manifest.AccessPolicy{"family": {Emails: []string{"a@example.com"}}})
 	guarded := func(aud string) string {
 		return `{"hostname":"` + accessHost + `","service":"http://api:80","originRequest":{"noTLSVerify":true,"access":{"required":true,"teamName":"fixture","audTag":["` + aud + `"]}}},`
 	}
+	const foreignGuard = "route " + accessHost + " has an Access guard Kedgr does not manage"
+	live := func(a cloudflare.AccessApp) string { return a.AUD }
+	fixed := func(aud string) func(cloudflare.AccessApp) string {
+		return func(cloudflare.AccessApp) string { return aud }
+	}
 	for _, tc := range []struct {
 		name     string
-		policy   string // the want's reference
-		record   bool   // Kedgr recorded the application
-		audience func(app cloudflare.AccessApp) string
+		policy   string                            // the want's reference
+		recorded func(cloudflare.AccessApp) string // the recorded application's audience; nil when none is recorded
+		guard    func(cloudflare.AccessApp) string // the audience the rule's guard requires
+		replace  bool
 		route    string
+		conflict string
 	}{
-		{"protected guard is current", "family", true, func(a cloudflare.AccessApp) string { return a.AUD }, "keep"},
-		{"protected guard has a stale audience", "family", true, func(cloudflare.AccessApp) string { return "old-audience" }, "change"},
-		{"public rule keeps a guard Kedgr did not record", "", false, func(a cloudflare.AccessApp) string { return a.AUD }, "keep"},
-		{"public rule loses Kedgr's guard", "", true, func(a cloudflare.AccessApp) string { return a.AUD }, "change"},
+		{"protected guard is current", "family", live, live, false, "keep", ""},
+		{"protected guard of a recreated application", "family", fixed("old-audience"), fixed("old-audience"), false, "change", ""},
+		{"protected want over a manual guard", "family", live, fixed("manual-audience"), false, "", foreignGuard},
+		{"admin replaces a manual guard", "family", live, fixed("manual-audience"), true, "change", ""},
+		{"public rule keeps a guard Kedgr did not record", "", nil, live, false, "keep", ""},
+		{"public rule keeps a manual guard", "", live, fixed("manual-audience"), false, "keep", ""},
+		{"public rule loses Kedgr's guard", "", live, live, false, "change", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newAccessWorld(t)
@@ -585,17 +576,127 @@ func TestAccessGuardDecidesRouteChange(t *testing.T) {
 			family := w.policy(cloudflare.AccessName(ingressID, "policy", "family"), emailRule("a@example.com"))
 			app := w.app(cloudflare.AccessName(ingressID, "app", accessHost), accessHost, "168h", family.ID)
 			var apps []state.AccessApplication
-			if tc.record {
-				apps = append(apps, ownedApp("api", app, accessHost, "family", family.ID))
+			if tc.recorded != nil {
+				row := ownedApp("api", app, accessHost, "family", family.ID)
+				row.Audience = tc.recorded(app)
+				apps = append(apps, row)
 			}
 			w.record([]state.AccessPolicy{{AccountID: ingressAccount, Name: "family", PolicyID: family.ID, Created: true}}, apps)
-			w.f.cf.SetConfig(w.tid, json.RawMessage(`{"ingress":[`+guarded(tc.audience(app))+`{"service":"http_status:404"}]}`))
+			w.f.cf.SetConfig(w.tid, json.RawMessage(`{"ingress":[`+guarded(tc.guard(app))+`{"service":"http_status:404"}]}`))
 			seedOwnedRoute(t, w.f, state.IngressRoute{Hostname: accessHost, App: "api", Role: "web", Service: "http://api:80", RouteCreated: true})
 			wants := []RouteWant{{Hostname: accessHost, App: "api", Role: "web", Service: "http://api:80", Access: tc.policy}}
-			work := w.plan(block, wants, false, false)
+			work := w.plan(block, wants, tc.replace, false)
+			if tc.conflict != "" {
+				if !slices.Contains(work.Plan.Conflicts, tc.conflict) {
+					t.Errorf("conflicts %q, want %q", work.Plan.Conflicts, tc.conflict)
+				}
+				return
+			}
 			if len(work.Plan.Conflicts) != 0 || len(work.Plan.Changes) != 1 || work.Plan.Changes[0].Route != tc.route {
 				t.Errorf("changes %+v conflicts %q, want route %s", work.Plan.Changes, work.Plan.Conflicts, tc.route)
 			}
 		})
+	}
+}
+
+// writeLog lists the fake account's writes after the first n as kind:target, injected failures included.
+func writeLog(f *ingressFixture, n int) []string {
+	var out []string
+	for _, w := range f.cf.Snapshot().Writes[n:] {
+		out = append(out, w.Kind+":"+w.Target)
+	}
+	return out
+}
+
+// adoptionWrites executes adoption and takeover through ingress apply.
+func adoptionWrites(t *testing.T) {
+	m := protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com","b@example.com"]}}`, ""), imageApp("api", "family", accessHost))
+	seed := func(t *testing.T, session string) (*ingressFixture, cloudflare.AccessPolicy, cloudflare.AccessApp) {
+		w := newAccessWorld(t)
+		w.f.cf.DeleteTunnel(w.tid)
+		seedApps(t, w.f.store, "api")
+		w.otp()
+		p := w.policy("family-manual", emailRule("b@example.com"), emailRule("a@example.com"))
+		return w.f, p, w.app("manual", accessHost, session, p.ID)
+	}
+	t.Run("an exact unmarked application and policy are adopted without Access writes", func(t *testing.T) {
+		f, p, a := seed(t, "168h")
+		policyBefore := f.cf.Snapshot().Policies[p.ID]
+		n := writeCount(f)
+		f.applyIngress("adopt", m)
+		if got := writesSince(f, n); !slices.Equal(got, []string{"tunnel_create", "config_put", "record_create"}) {
+			t.Errorf("writes %q", got)
+		}
+		policies, err := f.store.AccessPolicies(t.Context())
+		if err != nil || !reflect.DeepEqual(policies, []state.AccessPolicy{{AccountID: ingressAccount, Name: "family", PolicyID: p.ID}}) {
+			t.Errorf("policy rows %+v: %v", policies, err)
+		}
+		row := ownedApp("api", a, accessHost, "family", p.ID)
+		row.Created = false
+		if apps, err := f.store.AccessApplications(t.Context(), ""); err != nil || !reflect.DeepEqual(apps, []state.AccessApplication{row}) {
+			t.Errorf("application rows %+v: %v", apps, err)
+		}
+		if guard := guardOf(t, f.tunnelConfig(f.tunnel().ID), accessHost); guard == nil || !slices.Equal(guard.AudTag, []string{a.AUD}) {
+			t.Errorf("guard %+v, want the adopted audience %s", guard, a.AUD)
+		}
+		if string(f.cf.Snapshot().Policies[p.ID]) != string(policyBefore) {
+			t.Error("adopted policy changed")
+		}
+	})
+	t.Run("an admin replacement takes over the same application", func(t *testing.T) {
+		f, p, a := seed(t, "24h")
+		policyBefore := f.cf.Snapshot().Policies[p.ID]
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "plain", Kind: "ingress", Manifest: m}}); op.State != "failed" || op.Err != string(errIngressConflict) {
+			t.Fatalf("apply without replacement %s: %s", op.State, op.Err)
+		}
+		n := writeCount(f)
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "replace", Kind: "ingress", Manifest: m, ReplaceExisting: true}}); op.State != "succeeded" {
+			t.Fatalf("replacement %s: %s", op.State, op.Err)
+		}
+		log := writeLog(f, n)
+		if !slices.Contains(log, "app_update:"+a.ID) || slices.ContainsFunc(log, func(w string) bool { return strings.HasPrefix(w, "app_delete") || strings.HasPrefix(w, "app_create") }) {
+			t.Errorf("writes %q, want an update of %s and no deletion or creation", log, a.ID)
+		}
+		taken := checkProtected(t, f, f.tunnelConfig(f.tunnel().ID), accessHost, "family", "168h")
+		if taken.ID != a.ID || taken.AUD != a.AUD {
+			t.Errorf("taken over application %s %s, was %s %s", taken.ID, taken.AUD, a.ID, a.AUD)
+		}
+		apps, err := f.store.AccessApplications(t.Context(), "")
+		if err != nil || len(apps) != 1 || apps[0].AppID != a.ID || !apps[0].Created {
+			t.Errorf("application rows %+v: %v", apps, err)
+		}
+		if string(f.cf.Snapshot().Policies[p.ID]) != string(policyBefore) {
+			t.Error("the unmarked policy changed")
+		}
+	})
+}
+
+// membershipWrites executes membership removal and rebinding through deploys of api, whose policy web shares.
+func membershipWrites(t *testing.T) {
+	declare := func(t *testing.T, apiPolicy, policies string) manifest.Manifest {
+		return protectedManifest(t, accessDecl(policies, ""), imageApp("api", apiPolicy, accessHost), imageApp("web", "family", accessSibling), imageApp("other", "other", accessUnrelated))
+	}
+	const other = `"other":{"emails":["x@example.com"]}`
+	f := newIngressFixture(t)
+	seedApps(t, f.store, "api", "web", "other")
+	f.applyIngress("apply", declare(t, "family", `{"family":{"emails":["a@example.com","b@example.com"]},`+other+`}`))
+	apps := liveApps(t, f)
+	n := writeCount(f)
+	if op := f.deploy("narrow", "api", apiFirst, declare(t, "family", `{"family":{"emails":["a@example.com"]},`+other+`}`)); op.State != "succeeded" {
+		t.Fatalf("deploy %s: %s", op.State, op.Err)
+	}
+	family := livePolicy(t, f, "family")
+	want := []string{"policy_update:" + family.ID, "revoke_tokens:" + apps[accessHost].ID, "revoke_tokens:" + apps[accessSibling].ID}
+	if got := writeLog(f, n); !slices.Equal(got, want) {
+		t.Errorf("narrowing wrote %q, want %q", got, want)
+	}
+	n = writeCount(f)
+	if op := f.deploy("rebind", "api", apiSecond, declare(t, "ops", `{"family":{"emails":["a@example.com"]},"ops":{"emails":["c@example.com"]},`+other+`}`)); op.State != "succeeded" {
+		t.Fatalf("rebind %s: %s", op.State, op.Err)
+	}
+	ops := livePolicy(t, f, "ops")
+	want = []string{"policy_create:" + ops.ID, "app_update:" + apps[accessHost].ID, "revoke_tokens:" + apps[accessHost].ID}
+	if got := writeLog(f, n); !slices.Equal(got, want) {
+		t.Errorf("rebind wrote %q, want %q", got, want)
 	}
 }
