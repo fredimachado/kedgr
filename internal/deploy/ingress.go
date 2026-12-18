@@ -214,11 +214,15 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 	if err != nil {
 		return ingressWork{}, err
 	}
-	// Slice 6 of #644 plans Access work from this inventory; until then a failed read stops the pass with its reason.
-	if _, err := s.accessInventory(ctx, wants, removable); err != nil {
+	var work ingressWork
+	var accessConflict accessConflicts
+	work.Access, err = s.planAccess(ctx, wants, removable, replace)
+	if errors.As(err, &accessConflict) {
+		err = nil
+	}
+	if err != nil {
 		return ingressWork{}, err
 	}
-	var work ingressWork
 	owned := map[string]state.IngressRoute{}
 	removables := map[string]bool{}
 	for _, r := range routes {
@@ -235,6 +239,7 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 	}
 	s.base = cfg
 	merged, changes, conflicts := mergeRoutes(cfg, wants, owned, removables, replace)
+	conflicts = append(conflicts, accessConflict...)
 	wanted := map[string]bool{}
 	dnsConflict := map[string]bool{}
 	var steps []dnsStep
@@ -282,7 +287,11 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 		}
 		ch.DNS = actions[ch.Hostname]
 		// mergeRoutes compares targets only. A kept rule whose guard needs a write changes, though its service does not.
-		if w, ok := wantOf[ch.Hostname]; ok && ch.Route == "keep" && work.Access.guardWrite(w) {
+		var rule cloudflare.Rule
+		if existing := rulesFor(cfg.Ingress, ch.Hostname); len(existing) > 0 {
+			rule = existing[0]
+		}
+		if w, ok := wantOf[ch.Hostname]; ok && ch.Route == "keep" && work.Access.guardWrite(w, rule) {
 			ch.Route, ch.Previous = "change", ch.Target
 		}
 		kept = append(kept, ch)

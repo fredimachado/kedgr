@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"kedgr/internal/cloudflare"
+	"kedgr/internal/manifest"
 	"kedgr/internal/state"
 )
 
@@ -225,7 +226,7 @@ func TestIngressWorkPreservesExistingPlans(t *testing.T) {
 				}
 			}
 			op := openIngressPlan(t, f.store)
-			sy := &ingressSync{c: f.ctrl, cf: f.api, opID: op.ID, st: state.IngressState{AccountID: ingressAccount, APITokenSecret: ingressSecret, TunnelID: tid, TunnelName: ingressTunnel, DNS: tc.dns}}
+			sy := &ingressSync{c: f.ctrl, cf: f.api, opID: op.ID, access: accessBlock(map[string]manifest.AccessPolicy{"family": {Emails: []string{"a@example.com"}}}), st: state.IngressState{AccountID: ingressAccount, APITokenSecret: ingressSecret, TunnelID: tid, TunnelName: ingressTunnel, DNS: tc.dns}}
 			work, err := sy.plan(t.Context(), tc.wants, everyRoute, tc.replace)
 			plan, cfg, steps := work.Plan, work.Config, work.DNS
 			if err != nil {
