@@ -490,7 +490,8 @@ type envelope struct {
 	Errors  []struct {
 		Code int `json:"code"`
 	} `json:"errors"`
-	Result json.RawMessage `json:"result"`
+	Result     json.RawMessage `json:"result"`
+	ResultInfo json.RawMessage `json:"result_info"`
 }
 
 func (e envelope) codes() []int {
@@ -560,6 +561,9 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 	}
 	if !env.Success {
 		return &APIError{Status: resp.StatusCode, Codes: env.codes(), failed: true}
+	}
+	if receiver, ok := result.(interface{ receiveCloudflare(envelope) error }); ok {
+		return receiver.receiveCloudflare(env)
 	}
 	if result != nil && len(env.Result) > 0 {
 		if err := json.Unmarshal(env.Result, result); err != nil {
