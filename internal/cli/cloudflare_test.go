@@ -525,6 +525,63 @@ func TestCloudflareBrowserLauncherValidation(t *testing.T) {
 	}
 }
 
+func runCloudflareLoginWithRedirectSim(t *testing.T, args []string) (string, string) {
+	t.Helper()
+	var (
+		out     bytes.Buffer
+		once    sync.Once
+		started atomic.Bool
+	)
+	simErr := make(chan error, 1)
+	errout := &lineNotifyWriter{
+		onWrite: func(s string) {
+			if link := extractLocalStartURL(s); link != "" {
+				once.Do(func() {
+					started.Store(true)
+					go func() {
+						hc := &http.Client{
+							CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+						}
+						r1, err := hc.Get(link)
+						if err != nil {
+							simErr <- err
+							return
+						}
+						r1.Body.Close()
+						r2, err := hc.Get(r1.Header.Get("Location"))
+						if err != nil {
+							simErr <- err
+							return
+						}
+						r2.Body.Close()
+						r3, err := hc.Get(r2.Header.Get("Location"))
+						if err != nil {
+							simErr <- err
+							return
+						}
+						r3.Body.Close()
+						simErr <- nil
+					}()
+				})
+			}
+		},
+	}
+	code := runCloudflare(args, &out, errout)
+	if code != 0 {
+		if started.Load() {
+			<-simErr
+		}
+		t.Fatalf("%v exit %d stdout=%q stderr=%q", args, code, out.String(), errout.String())
+	}
+	if !started.Load() {
+		t.Fatalf("%v exited 0 without emitting a local start URL: stdout=%q stderr=%q", args, out.String(), errout.String())
+	}
+	if err := <-simErr; err != nil {
+		t.Fatalf("sim %v: %v", args, err)
+	}
+	return out.String(), errout.String()
+}
+
 func TestCloudflareOutputDropsUnknownProviderScopes(t *testing.T) {
 	const (
 		sentinelSecret = "secret-scope-leak-123"
@@ -576,57 +633,10 @@ func TestCloudflareOutputDropsUnknownProviderScopes(t *testing.T) {
 	}
 	cloudflareSessionProvider = cloudflareSession
 
-	runLogin := func(t *testing.T, args ...string) (string, string) {
-		t.Helper()
-		var out bytes.Buffer
-		var once sync.Once
-		simErr := make(chan error, 1)
-		errout := &lineNotifyWriter{
-			onWrite: func(s string) {
-				if link := extractLocalStartURL(s); link != "" {
-					once.Do(func() {
-						go func() {
-							hc := &http.Client{
-								CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-							}
-							r1, err := hc.Get(link)
-							if err != nil {
-								simErr <- err
-								return
-							}
-							r1.Body.Close()
-							r2, err := hc.Get(r1.Header.Get("Location"))
-							if err != nil {
-								simErr <- err
-								return
-							}
-							r2.Body.Close()
-							r3, err := hc.Get(r2.Header.Get("Location"))
-							if err != nil {
-								simErr <- err
-								return
-							}
-							r3.Body.Close()
-							simErr <- nil
-						}()
-					})
-				}
-			},
-		}
-		code := runCloudflare(args, &out, errout)
-		if err := <-simErr; err != nil {
-			t.Fatalf("sim %v: %v", args, err)
-		}
-		if code != 0 {
-			t.Fatalf("%v exit %d stdout=%q stderr=%q", args, code, out.String(), errout.String())
-		}
-		return out.String(), errout.String()
-	}
-
 	wantKnown := []string{cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeOfflineAccess}
 
 	// JSON login
-	outJSON, errJSON := runLogin(t, "login", "--no-browser", "--permissions", "discovery", "--json")
+	outJSON, errJSON := runCloudflareLoginWithRedirectSim(t, []string{"login", "--no-browser", "--permissions", "discovery", "--json"})
 	for _, forbidden := range []string{sentinelSecret, unknownScope} {
 		if strings.Contains(outJSON, forbidden) || strings.Contains(errJSON, forbidden) {
 			t.Fatalf("login --json leaked %q: stdout=%q stderr=%q", forbidden, outJSON, errJSON)
@@ -641,7 +651,7 @@ func TestCloudflareOutputDropsUnknownProviderScopes(t *testing.T) {
 	}
 
 	// Text login
-	outText, errText := runLogin(t, "login", "--no-browser", "--permissions", "discovery")
+	outText, errText := runCloudflareLoginWithRedirectSim(t, []string{"login", "--no-browser", "--permissions", "discovery"})
 	for _, forbidden := range []string{sentinelSecret, unknownScope} {
 		if strings.Contains(outText, forbidden) || strings.Contains(errText, forbidden) {
 			t.Fatalf("login text leaked %q: stdout=%q stderr=%q", forbidden, outText, errText)
@@ -794,48 +804,7 @@ func TestCloudflareLoginPermissionProfiles(t *testing.T) {
 			mu.Lock()
 			capturedScopes = nil
 			mu.Unlock()
-			var out bytes.Buffer
-			var once sync.Once
-			simErr := make(chan error, 1)
-			errout := &lineNotifyWriter{
-				onWrite: func(s string) {
-					if link := extractLocalStartURL(s); link != "" {
-						once.Do(func() {
-							go func() {
-								hc := &http.Client{
-									CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-								}
-								r1, err := hc.Get(link)
-								if err != nil {
-									simErr <- err
-									return
-								}
-								r1.Body.Close()
-								r2, err := hc.Get(r1.Header.Get("Location"))
-								if err != nil {
-									simErr <- err
-									return
-								}
-								r2.Body.Close()
-								r3, err := hc.Get(r2.Header.Get("Location"))
-								if err != nil {
-									simErr <- err
-									return
-								}
-								r3.Body.Close()
-								simErr <- nil
-							}()
-						})
-					}
-				},
-			}
-			code := runCloudflare(tc.args, &out, errout)
-			if err := <-simErr; err != nil {
-				t.Fatalf("sim: %v", err)
-			}
-			if code != 0 {
-				t.Fatalf("exit %d stdout=%q stderr=%q", code, out.String(), errout.String())
-			}
+			_, _ = runCloudflareLoginWithRedirectSim(t, tc.args)
 			mu.Lock()
 			got := slices.Clone(capturedScopes)
 			mu.Unlock()
