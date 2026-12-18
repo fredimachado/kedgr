@@ -264,6 +264,12 @@ expect_code "single headless OAuth login succeeds" 0 "$code" "$(cat "$work/login
 
 # 3. From an empty directory connect shop/prod, blog/prod and api/staging.
 #    Inspect three different child IDs, one authorization and exact policies.
+zones_inv=$("$CF_CLI_BIN" cloudflare zones --json) || die "read zone inventory"
+z_shop=$(jq -er --arg a "$acct_main" '.zones[] | select(.account_id == $a and .name == "example.com") | .id' <<<"$zones_inv") || die "resolve example.com zone ID"
+z_blog=$(jq -er --arg a "$acct_main" '.zones[] | select(.account_id == $a and .name == "blog.test") | .id' <<<"$zones_inv") || die "resolve blog.test zone ID"
+z_api=$(jq -er --arg a "$acct_second" '.zones[] | select(.account_id == $a and .name == "other.test") | .id' <<<"$zones_inv") || die "resolve other.test zone ID"
+[ "$z_shop" != "$z_blog" ] || die "shop and blog zones must be distinct"
+
 cd "$empty_dir" || die "enter empty directory"
 for ctx in "$shop_proj/prod" "$blog_proj/prod" "$api_proj/staging"; do
   out=$("$CF_CLI_BIN" cloudflare connect --context "$ctx" --config "$cfg" --confirm "$ctx" --json 2>"$work/conn.err"); code=$?
@@ -286,13 +292,26 @@ if [ "$id_shop" != "$id_blog" ] && [ "$id_shop" != "$id_api" ] && [ "$id_blog" !
 else
   fail "child token IDs must be distinct" "shop=$id_shop blog=$id_blog api=$id_api"
 fi
-if jq -e --arg a "$acct_main" '.mode=="managed" and .current.account_id==$a and (.current.zone_ids|length==1)' <<<"$st_shop" >/dev/null &&
-   jq -e --arg a "$acct_main" '.mode=="managed" and .current.account_id==$a and (.current.zone_ids|length==1)' <<<"$st_blog" >/dev/null &&
-   jq -e --arg a "$acct_second" '.mode=="managed" and .current.account_id==$a and (.current.zone_ids|length==1)' <<<"$st_api" >/dev/null; then
-  pass "each environment status carries exact account and single-zone policy"
-else
-  fail "environment policy check" "$st_shop $st_blog $st_api"
-fi
+assert_exact_policy() {
+  local label=$1 doc=$2 acct=$3 zone=$4
+  if jq -e --arg a "$acct" --arg z "$zone" '
+    .mode == "managed" and
+    .current.account_id == $a and
+    .current.zone_ids == [$z] and
+    .current.policy.account_id == $a and
+    (.current.policy.policies | sort_by(.resource)) == ([
+      {resource: ("com.cloudflare.api.account." + $a), group_ids: ["10000000000000000000000000000001"]},
+      {resource: ("com.cloudflare.api.account.zone." + $z), group_ids: ["10000000000000000000000000000002", "10000000000000000000000000000003"]}
+    ] | sort_by(.resource))
+  ' <<<"$doc" >/dev/null; then
+    pass "$label carries exact account, zone ID, and permission groups"
+  else
+    fail "$label exact policy check" "$doc"
+  fi
+}
+assert_exact_policy "shop/prod" "$st_shop" "$acct_main" "$z_shop"
+assert_exact_policy "blog/prod" "$st_blog" "$acct_main" "$z_blog"
+assert_exact_policy "api/staging" "$st_api" "$acct_second" "$z_api"
 calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after 3 connects"
 if jq -e '([.[] | select(.Operation == "authorize")] | length == 1) and ([.[] | select(.Operation == "tokens_create")] | length == 3)' <<<"$calls" >/dev/null; then
   pass "three connects used one OAuth authorization and three token creations"
