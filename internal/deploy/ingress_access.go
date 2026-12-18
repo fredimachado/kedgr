@@ -1517,3 +1517,154 @@ func appAnswerMatches(a cloudflare.AccessApp, spec cloudflare.AccessAppSpec) boo
 		len(a.Destinations[0].Overrides) == 0 && slices.Equal(a.AllowedIDPs, spec.AllowedIDPs) &&
 		err == nil && werr == nil && have == want
 }
+
+// AccessHealth is one confirmed reason a hostname meant to be protected is not: Problem is one of the fixed
+// accessProblem texts.
+type AccessHealth struct {
+	Hostname string
+	Problem  string
+}
+
+// The problems AccessHealth confirms, in the order it reports them for one hostname.
+const (
+	accessProblemNoApp       = "no Access application"
+	accessProblemDestination = "Access application does not protect it"
+	accessProblemDetached    = "Access policy not attached"
+	accessProblemPolicyGone  = "Access policy missing"
+	accessProblemNoGuard     = "no connector guard"
+	accessProblemGuard       = "connector guard does not match"
+)
+
+// The reasons AccessHealth could not check. Their texts are fixed, so they can be shown as they are.
+var (
+	errAccessHealthState = errors.New("state unavailable")
+	errAccessHealthBusy  = errors.New("an operation is running")
+	errAccessHealthCF    = errors.New("Cloudflare Access unavailable") //nolint:staticcheck // Cloudflare is a proper name.
+)
+
+// AccessHealth reports, sorted by hostname, every confirmed reason a hostname whose protection intent names an Access
+// policy is not protected. The intent decides, not the route, the release or the settings: a failed publication that
+// would have protected a public hostname is reported until a later run protects it, and an ingress apply that made it
+// public removes it from the check. A hostname without a recorded application is reported from state alone; the others
+// need one read of the account's Access inventory and the tunnel configuration. An error says the check could not
+// finish, with fixed text; the rows confirmed before it are returned with it. An environment without a protected
+// hostname makes no request, and one whose lock is held is not judged while the operation may still be writing.
+func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
+	if c.Store == nil {
+		return nil, errAccessHealthState
+	}
+	intents, err := c.Store.AccessIntents(ctx, "")
+	if err != nil {
+		return nil, errAccessHealthState
+	}
+	intents = slices.DeleteFunc(intents, func(i state.AccessIntent) bool { return i.Policy == "" })
+	if len(intents) == 0 {
+		return nil, nil
+	}
+	if _, err = c.Store.Lock(ctx); err == nil {
+		return nil, errAccessHealthBusy
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, errAccessHealthState
+	}
+	recorded, err := c.Store.AccessApplications(ctx, "")
+	if err != nil {
+		return nil, errAccessHealthState
+	}
+	apps := map[string]state.AccessApplication{}
+	for _, a := range recorded {
+		apps[a.Hostname] = a
+	}
+	var out []AccessHealth
+	var remote []state.AccessApplication
+	for _, i := range intents {
+		app, ok := apps[i.Hostname]
+		switch {
+		case !ok:
+			out = append(out, AccessHealth{i.Hostname, accessProblemNoApp})
+		case app.Policy != i.Policy:
+			out = append(out, AccessHealth{i.Hostname, accessProblemDetached})
+		default:
+			remote = append(remote, app)
+		}
+	}
+	if len(remote) == 0 {
+		return out, nil
+	}
+	inv, team, cfg, err := c.accessEvidence(ctx)
+	if err != nil {
+		return out, err
+	}
+	for _, app := range remote {
+		for _, problem := range accessProblems(app, inv, team, cfg) {
+			out = append(out, AccessHealth{app.Hostname, problem})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
+	return out, nil
+}
+
+// accessEvidence reads what AccessHealth compares the recorded applications with: the account's Access inventory, its
+// team name and the tunnel's configuration.
+func (c *Controller) accessEvidence(ctx context.Context) (cloudflare.AccessInventory, string, cloudflare.TunnelConfig, error) {
+	st, err := c.Store.Ingress(ctx)
+	if err != nil {
+		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthState
+	}
+	cf, err := c.cloudflareClient(ctx, st.APITokenSecret)
+	if err != nil {
+		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
+	}
+	inv, err := cf.AccessInventory(ctx, st.AccountID)
+	if err != nil {
+		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
+	}
+	team, err := inv.Organization.TeamName()
+	if err != nil {
+		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
+	}
+	cfg, err := cf.GetConfig(ctx, st.AccountID, st.TunnelID)
+	if err != nil {
+		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
+	}
+	return inv, team, cfg, nil
+}
+
+// accessProblems compares the recorded application of one protected hostname with Cloudflare: the application at the
+// recorded ID protects exactly that hostname, uses exactly the recorded policy, which exists, and the hostname's one
+// tunnel rule requires the team and that application's current audience.
+func accessProblems(app state.AccessApplication, inv cloudflare.AccessInventory, team string, cfg cloudflare.TunnelConfig) []string {
+	var live *cloudflare.AccessApp
+	for i := range inv.Apps {
+		if inv.Apps[i].ID == app.AppID {
+			live = &inv.Apps[i]
+		}
+	}
+	var out []string
+	if live == nil {
+		out = append(out, accessProblemNoApp)
+	} else {
+		dest := live.Destinations
+		if live.Type != "self_hosted" || len(dest) != 1 || dest[0].Type != "public" || dest[0].URI != app.Hostname || len(dest[0].Overrides) > 0 {
+			out = append(out, accessProblemDestination)
+		}
+		if len(live.Policies) != 1 || live.Policies[0].ID != app.PolicyID {
+			out = append(out, accessProblemDetached)
+		}
+	}
+	if !slices.ContainsFunc(inv.Policies, func(p cloudflare.AccessPolicy) bool { return p.ID == app.PolicyID }) {
+		out = append(out, accessProblemPolicyGone)
+	}
+	rules := rulesFor(cfg.Ingress, app.Hostname)
+	var guard *cloudflare.AccessGuard
+	var err error
+	if len(rules) == 1 {
+		guard, err = rules[0].AccessGuard()
+	}
+	switch {
+	case len(rules) != 1 || err != nil || guard == nil:
+		out = append(out, accessProblemNoGuard)
+	case !guard.Required || guard.TeamName != team || live != nil && !slices.Equal(guard.AudTag, []string{live.AUD}):
+		out = append(out, accessProblemGuard)
+	}
+	return out
+}

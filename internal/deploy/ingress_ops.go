@@ -840,6 +840,14 @@ func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
 	if err != nil {
 		return IngressStatus{}, err
 	}
+	apps, err := c.Store.AccessApplications(ctx, "")
+	if err != nil {
+		return IngressStatus{}, err
+	}
+	bound := make(map[string]state.AccessApplication, len(apps))
+	for _, a := range apps {
+		bound[a.Hostname] = a
+	}
 	for _, r := range routes {
 		row := RouteStatus{Hostname: r.Hostname, App: r.App, Role: r.Role, Target: r.Service}
 		switch {
@@ -848,9 +856,34 @@ func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
 		case clientErr == nil:
 			row.DNS = c.recordState(ctx, cf, r)
 		}
+		if a, ok := bound[r.Hostname]; ok {
+			row.Access, row.AccessSession = a.Policy, a.Session
+		}
 		out.Routes = append(out.Routes, row)
 	}
+	intents, err := c.Store.AccessIntents(ctx, "")
+	if err != nil {
+		return IngressStatus{}, err
+	}
+	if slices.ContainsFunc(intents, func(i state.AccessIntent) bool { return i.Policy != "" }) {
+		out.AccessSession, out.GlobalSession = st.AccessSession, "unavailable"
+		if reachable {
+			out.GlobalSession, out.GlobalSessionShorter = globalSession(ctx, cf, st)
+		}
+	}
 	return out, nil
+}
+
+// globalSession reads the account's global session and reports whether it ends before the applied application session.
+// A session Cloudflare does not report is "unavailable": its default is never assumed.
+func globalSession(ctx context.Context, cf *cloudflare.Client, st state.IngressState) (string, bool) {
+	org, err := cf.Organization(ctx, st.AccountID)
+	if err != nil || org.SessionDuration == "" {
+		return "unavailable", false
+	}
+	global, gerr := time.ParseDuration(org.SessionDuration)
+	app, aerr := time.ParseDuration(st.AccessSession)
+	return org.SessionDuration, gerr == nil && aerr == nil && global < app
 }
 
 // recordState reports whether the DNS record of a route is still there: managed, or missing. It is empty when

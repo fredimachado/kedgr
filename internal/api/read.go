@@ -105,6 +105,10 @@ type RouteStatus struct {
 	Role     string `json:"role"`
 	Target   string `json:"target"`
 	DNS      string `json:"dns,omitempty"`
+	// Access is the Access policy of the route's recorded application, and AccessSession the session it was given. Both are
+	// empty for a public route.
+	Access        string `json:"access,omitempty"`
+	AccessSession string `json:"access_session,omitempty"`
 }
 type IngressStatus struct {
 	Configured bool          `json:"configured"`
@@ -113,6 +117,12 @@ type IngressStatus struct {
 	Connector  []RoleStatus  `json:"connector"`
 	Routes     []RouteStatus `json:"routes"`
 	Problems   []string      `json:"problems,omitempty"`
+	// While a hostname is meant to be protected, AccessSession is the configured application session and GlobalSession
+	// the account's global session as Cloudflare reports it, or "unavailable" when it cannot be read.
+	// GlobalSessionShorter says the global session ends first. All three are empty otherwise.
+	AccessSession        string `json:"access_session,omitempty"`
+	GlobalSession        string `json:"global_session,omitempty"`
+	GlobalSessionShorter bool   `json:"global_session_shorter,omitempty"`
 }
 type SessionRequest = session.Request
 type StatsSample = metrics.Sample
