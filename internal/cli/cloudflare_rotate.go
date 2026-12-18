@@ -252,15 +252,11 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	secrets := []string{grant.AccessToken, target.agent.Token, f.confirm}
 
 	needsDNS := len(cur.ZoneIDs) > 0
-	needsAccess := cur.Policy.HasAccessPermissions()
-	requiredScopes := []string{"account-settings.read", "account-api-tokens.write", "argotunnel.write"}
+	baseScopes := []string{"account-settings.read", "account-api-tokens.write"}
 	if needsDNS {
-		requiredScopes = append(requiredScopes, "zone.read", "dns.write")
+		baseScopes = append(baseScopes, "zone.read")
 	}
-	if needsAccess {
-		requiredScopes = append(requiredScopes, "access.write", "access-acct.write")
-	}
-	for _, sc := range requiredScopes {
+	for _, sc := range baseScopes {
 		if !slices.Contains(grant.Scopes, sc) {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare login", cloudflareOutcome{}),
 				fmt.Errorf("Cloudflare session is missing required scope %s; run kedgr cloudflare login", sc) //nolint:staticcheck // Cloudflare is a proper name.
@@ -293,11 +289,19 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		}
 	}
 
-	// Step 3: Re-resolve permission-group IDs and reproduce the exact recorded policy.
+	// Step 3: Re-resolve permission-group IDs from the live catalog and reproduce the exact recorded policy.
 	groups, err := opClient.PermissionGroups(ctx, cur.AccountID)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "failed", "", cloudflareOutcome{}),
 			errors.New(redactCloudflareText("Cloudflare permission-group lookup failed: "+err.Error(), secrets...))
+	}
+	needsAccess := cur.Policy.HasAccessPermissions(groups)
+	requiredScopes := requiredCloudflareOAuthScopes(needsDNS, needsAccess)
+	for _, sc := range requiredScopes {
+		if !slices.Contains(grant.Scopes, sc) {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare login", cloudflareOutcome{}),
+				fmt.Errorf("Cloudflare session is missing required scope %s; run kedgr cloudflare login", sc) //nolint:staticcheck // Cloudflare is a proper name.
+		}
 	}
 	reproduced, err := cloudflare.ResolvePolicy(cur.AccountID, cloudflare.Requirements{
 		DNS:     needsDNS,
@@ -313,6 +317,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 			errors.New("recorded Cloudflare policy differs from current permission requirements; run kedgr cloudflare connect for a policy change")
 	}
 	plan.Policy = reproduced
+	plan.accessPermissions = reproduced.HasAccessPermissions(groups)
 	plan.ExpiresAt = nil
 
 	// Step 4: Show intended replacement and confirm.
@@ -375,10 +380,11 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	attempt, installOutcome, installErr := issueAndInstallCloudflareCredential(ctx, rt, grant.AccessToken, agentHTTP, target, targetKey, attemptDir, cloudflareIssueRequest{
 		action:           "rotate",
 		resumeCmd:        "kedgr cloudflare rotate --context " + wantConfirm + " --resume",
-		secretName:       st.SecretName,
-		accountID:        cur.AccountID,
-		zoneIDs:          slices.Clone(cur.ZoneIDs),
-		policy:           reproduced,
+		secretName:        st.SecretName,
+		accountID:         cur.AccountID,
+		zoneIDs:           slices.Clone(cur.ZoneIDs),
+		accessPermissions: plan.accessPermissions,
+		policy:            reproduced,
 		expiresAt:        nil,
 		expectedRevision: freshStatus.Revision,
 		previousTokenID:  cur.ID,
@@ -810,7 +816,7 @@ func retireCloudflareTokenForCmd(
 					cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true}),
 				errors.New("active Cloudflare credential identity changed before previous-token deletion")
 		}
-		if !validateInstallChecksOK(freshStatus.Current.ID, freshStatus.Current.AccountID, freshStatus.Current.ZoneIDs, freshStatus.Current.Policy.HasAccessPermissions(), freshStatus.Checks) {
+		if !validateInstallChecksOK(freshStatus.Current.ID, freshStatus.Current.AccountID, freshStatus.Current.ZoneIDs, freshStatus.Current.AccessPermissions, freshStatus.Checks) {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "verification_failed",
 					"verify replacement credential before retiring "+prev.ID,
 					cloudflareOutcome{Installed: true, RetirementPending: true}),
@@ -945,7 +951,7 @@ func markCloudflareRetiredForCmd(
 			errors.New("token ID does not match the environment's previous Cloudflare credential")
 	}
 	if freshStatus.Mode == "managed" {
-		if freshStatus.Current == nil || !validateInstallChecksOK(freshStatus.Current.ID, freshStatus.Current.AccountID, freshStatus.Current.ZoneIDs, freshStatus.Current.Policy.HasAccessPermissions(), freshStatus.Checks) {
+		if freshStatus.Current == nil || !validateInstallChecksOK(freshStatus.Current.ID, freshStatus.Current.AccountID, freshStatus.Current.ZoneIDs, freshStatus.Current.AccessPermissions, freshStatus.Checks) {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "mark_retired", "verification_failed",
 					"verify replacement credential before clearing previous credential",
 					cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true}),

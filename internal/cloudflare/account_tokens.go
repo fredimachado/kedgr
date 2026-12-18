@@ -311,6 +311,13 @@ func (c *Client) VerifyAccountToken(ctx context.Context, accountID, tokenID stri
 // CheckCredential runs read-only capability probes for the account's tunnels
 // and each exact required zone using the child credential.
 func (c *Client) CheckCredential(ctx context.Context, policy CredentialPolicy, tunnel string) ([]CapabilityCheck, error) {
+	return c.CheckCredentialWithAccess(ctx, policy, tunnel, false)
+}
+
+// CheckCredentialWithAccess runs read-only capability probes for the account's
+// tunnels, each exact required zone, and (when checkAccess is true) Cloudflare
+// Access inventory endpoints using the child credential.
+func (c *Client) CheckCredentialWithAccess(ctx context.Context, policy CredentialPolicy, tunnel string, checkAccess bool) ([]CapabilityCheck, error) {
 	accountID := policy.AccountID
 	if !validResourceID(accountID) {
 		return nil, errors.New("invalid cloudflare account ID")
@@ -373,7 +380,7 @@ func (c *Client) CheckCredential(ctx context.Context, policy CredentialPolicy, t
 		}
 	}
 
-	if canon.HasAccessPermissions() {
+	if checkAccess {
 		_, accessErr := c.AccessInventory(callCtx, accountID)
 		switch {
 		case accessErr == nil:

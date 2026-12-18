@@ -1751,6 +1751,16 @@ func TestCloudflareAgentAccessProjectionAndInstallGuard(t *testing.T) {
 
 		exp := time.Now().UTC().Add(time.Hour)
 		cand, candMeta := e.issueChild("kedgr-access-allowed", accessPolicy, &exp)
+
+		// Negative guard test: even with 3 account groups in policy, omitting access_permissions is refused.
+		candMetaWithoutBit := candMeta
+		candMetaWithoutBit.AccessPermissions = false
+		wNoBit := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", cand.Value, 0, "att-access-no-bit", candMetaWithoutBit, false))
+		if wNoBit.Code != http.StatusConflict {
+			t.Fatalf("candidate without access_permissions bit = %d %s, want 409", wNoBit.Code, wNoBit.Body.String())
+		}
+
+		candMeta.AccessPermissions = true
 		w := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", cand.Value, 0, "att-access-ok", candMeta, false))
 		if w.Code != http.StatusOK {
 			t.Fatalf("Access-capable install with Access state = %d %s, want 200", w.Code, w.Body.String())
@@ -1835,6 +1845,7 @@ func TestCloudflareAgentAccessProjectionAndInstallGuard(t *testing.T) {
 				e, accessPolicy := newAccessEnv(t)
 				exp := time.Now().UTC().Add(time.Hour)
 				cand, candMeta := e.issueChild("kedgr-access-inv-fail", accessPolicy, &exp)
+				candMeta.AccessPermissions = true
 				tc.fault(e)
 
 				w := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", cand.Value, 0, "att-inv-fail", candMeta, false))

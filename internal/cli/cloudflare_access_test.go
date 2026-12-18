@@ -13,10 +13,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
 	"kedgr/internal/cfoauth"
+	"kedgr/internal/cloudflare"
 	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/manifest"
 )
@@ -276,7 +278,7 @@ func TestCloudflareAccessIncrementalConsentOnce(t *testing.T) {
 		t.Fatalf("public connect unexpectedly opened browser %d time(s)", browserOpens.Load())
 	}
 	firstTokenID := agent.credential.Current.ID
-	if agent.credential.Current.Policy.HasAccessPermissions() {
+	if agent.credential.Current.AccessPermissions || agent.credential.Current.Policy.HasAccessPermissions(cftestDefaultAccessGroups()) {
 		t.Fatalf("public connect token unexpectedly granted Access permissions: %+v", agent.credential.Current.Policy)
 	}
 
@@ -370,7 +372,7 @@ func TestCloudflareAccessIncrementalConsentOnce(t *testing.T) {
 	if !slices.Contains(authScopes, "access.write") || !slices.Contains(authScopes, "access-acct.write") || slices.Contains(authScopes, "zone-access.write") {
 		t.Fatalf("incremental authorize scopes = %v, want access.write + access-acct.write and no zone-access.write", authScopes)
 	}
-	if agent.credential.Current == nil || agent.credential.Current.ID == firstTokenID || !agent.credential.Current.Policy.HasAccessPermissions() {
+	if agent.credential.Current == nil || agent.credential.Current.ID == firstTokenID || !agent.credential.Current.AccessPermissions || !agent.credential.Current.Policy.HasAccessPermissions(cftestDefaultAccessGroups()) {
 		t.Fatalf("expected replaced Access-capable credential, got %+v", agent.credential)
 	}
 	if agent.credential.Previous != nil {
@@ -506,4 +508,143 @@ func TestCloudflareAccessInventoryFailurePreventsInstall(t *testing.T) {
 			}
 		})
 	}
+}
+
+func cftestDefaultAccessGroups() []cloudflare.PermissionGroup {
+	return []cloudflare.PermissionGroup{
+		{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write", Scopes: []string{"com.cloudflare.api.account"}},
+		{ID: cftest.DNSWriteGroupID, Name: "DNS Write", Scopes: []string{"com.cloudflare.api.account.zone"}},
+		{ID: cftest.ZoneReadGroupID, Name: "Zone Read", Scopes: []string{"com.cloudflare.api.account.zone"}},
+		{ID: cftest.AccessAccountWriteGroupID, Name: "Access: Apps and Policies Write", Scopes: []string{"com.cloudflare.api.account"}},
+		{ID: cftest.AccessZoneWriteGroupID, Name: "Access: Apps and Policies Write", Scopes: []string{"com.cloudflare.api.account.zone"}},
+		{ID: cftest.AccessOrganizationsWriteGroupID, Name: "Access: Organizations, Identity Providers, and Groups Write", Scopes: []string{"com.cloudflare.api.account"}},
+	}
+}
+
+func TestCloudflareStatusRefusesReadOnlyAccessGroups(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+
+	const (
+		readAppsID = "20000000000000000000000000000004"
+		readOrgsID = "20000000000000000000000000000006"
+		tokID      = "tok-readonly-access-1"
+	)
+	readOnlyPolicy := cloudflare.CredentialPolicy{
+		AccountID: "acct-shop",
+		Policies: []cloudflare.Policy{{
+			Resource: "com.cloudflare.api.account.acct-shop",
+			GroupIDs: []string{cftest.TunnelWriteGroupID, readAppsID, readOrgsID},
+		}},
+	}
+
+	allScopes := []string{
+		cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeAccountAPITokensWrite,
+		cfoauth.ScopeArgoTunnelWrite, cfoauth.ScopeDNSWrite,
+		cfoauth.ScopeAccessWrite, cfoauth.ScopeAccessAcctWrite, cfoauth.ScopeOfflineAccess,
+	}
+
+	t.Run("OAuth status marks three read-only account groups as missing edit permissions even when stored policy matches", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		setupCloudflareOAuthFixture(t, allScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+			if _, ok := f.SeedAccountToken(cftest.SeedTokenFixture{
+				AccountID: "acct-shop",
+				ID:        tokID,
+				Name:      "kedgr-shop-prod-ro",
+				Status:    "active",
+				Policies: []cftest.TokenPolicy{{
+					Effect:           "allow",
+					Resources:        map[string]string{"com.cloudflare.api.account.acct-shop": "*"},
+					PermissionGroups: []cftest.PermissionGroup{{ID: cftest.TunnelWriteGroupID}, {ID: readAppsID}, {ID: readOrgsID}},
+				}},
+			}); !ok {
+				t.Fatal("failed to seed read-only Access token")
+			}
+		})
+
+		agent.credential.Mode = "managed"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = "att-ro-status-1"
+		agent.credential.AccessRequired = true
+		agent.credential.AccessOutstanding = true
+		agent.credential.Dependencies = []string{"access", "ingress"}
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID:                tokID,
+			Name:              "kedgr-shop-prod-ro",
+			AccountID:         "acct-shop",
+			ClientID:          "000000000000000000000000000000a1",
+			AccessPermissions: true, // Even if stored metadata claimed true, OAuth must verify against live catalog.
+			Policy:            readOnlyPolicy,
+			CreatedAt:         time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: tokID, State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_organizations", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_apps", ResourceID: "acct-shop", State: "ok"},
+		}
+
+		var out, errs bytes.Buffer
+		code := runCloudflareStatus([]string{"--context", "shop/prod", "--config", cfg, "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("status exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		var doc cloudflareEnvironmentStatusJSON
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("decode status JSON: %v\n%s", err, out.String())
+		}
+		if doc.Management != "policy_mismatch" {
+			t.Fatalf("management = %q, want policy_mismatch (doc=%+v)", doc.Management, doc)
+		}
+		if slices.Contains(doc.VerifiedPermissions, "access_apps:write") || slices.Contains(doc.VerifiedPermissions, "access_organizations:write") {
+			t.Fatalf("read-only groups must never report Access edit rights as verified: %+v", doc.VerifiedPermissions)
+		}
+		if !slices.Contains(doc.MissingPermissions, "access_apps:write") || !slices.Contains(doc.MissingPermissions, "access_organizations:write") {
+			t.Fatalf("expected both Access edit rights missing, got %+v", doc.MissingPermissions)
+		}
+	})
+
+	t.Run("offline status reports Access permissions from bit as recorded and unchecked", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		setupCloudflareOAuthFixture(t, nil, nil, nil) // signed out
+
+		agent.credential.Mode = "managed"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = "att-offline-access"
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID:                tokID,
+			Name:              "kedgr-shop-prod-off",
+			AccountID:         "acct-shop",
+			ClientID:          "000000000000000000000000000000a1",
+			AccessPermissions: true,
+			Policy:            readOnlyPolicy,
+			CreatedAt:         time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: tokID, State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_organizations", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_apps", ResourceID: "acct-shop", State: "ok"},
+		}
+
+		var out, errs bytes.Buffer
+		code := runCloudflareStatus([]string{"--context", "shop/prod", "--config", cfg, "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("offline status exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		var doc cloudflareEnvironmentStatusJSON
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("decode offline status JSON: %v\n%s", err, out.String())
+		}
+		if slices.Contains(doc.VerifiedPermissions, "access_apps:write") || slices.Contains(doc.VerifiedPermissions, "access_organizations:write") {
+			t.Fatalf("offline status must never report Access write rights as verified: %+v", doc.VerifiedPermissions)
+		}
+		if !slices.Contains(doc.UncheckedPermissions, "access_apps:write") || !slices.Contains(doc.UncheckedPermissions, "access_organizations:write") {
+			t.Fatalf("offline status must list Access write rights as unchecked: %+v", doc.UncheckedPermissions)
+		}
+	})
 }

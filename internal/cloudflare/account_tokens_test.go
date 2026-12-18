@@ -175,8 +175,6 @@ func TestIssueAccountTokenExactPolicyAndIdentity(t *testing.T) {
 			{Kind: "tunnel", ResourceID: env.account0, State: "ok"},
 			{Kind: "zone", ResourceID: min(env.zoneA, env.zoneB), State: "ok"},
 			{Kind: "zone", ResourceID: max(env.zoneA, env.zoneB), State: "ok"},
-			{Kind: "access_organizations", ResourceID: env.account0, State: "ok"},
-			{Kind: "access_apps", ResourceID: env.account0, State: "ok"},
 		}
 		if !slices.Equal(checks, wantChecks) {
 			t.Fatalf("checks = %+v, want %+v", checks, wantChecks)
@@ -1303,8 +1301,12 @@ func TestCheckCredentialRunsAccessInventoryAndPreservesCategories(t *testing.T) 
 
 	t.Run("healthy DNS-off Access token passes tunnel and Access inventory checks", func(t *testing.T) {
 		env := newAccountTokenEnv(t, nil)
+		groups, err := env.oauthClient.PermissionGroups(ctx, env.account0)
+		if err != nil {
+			t.Fatalf("PermissionGroups: %v", err)
+		}
 		policy := env.resolvePolicy(t, env.account0, cloudflare.Requirements{DNS: false, Access: true})
-		if !policy.HasAccessPermissions() {
+		if !policy.HasAccessPermissions(groups) {
 			t.Fatalf("expected HasAccessPermissions=true for %+v", policy)
 		}
 		if zones, err := policy.Zones(); err != nil || len(zones) != 0 {
@@ -1315,7 +1317,7 @@ func TestCheckCredentialRunsAccessInventoryAndPreservesCategories(t *testing.T) 
 			t.Fatalf("create: %v", err)
 		}
 		child := env.childClient(issued.Value)
-		checks, err := child.CheckCredential(ctx, policy, "")
+		checks, err := child.CheckCredentialWithAccess(ctx, policy, "", true)
 		if err != nil {
 			t.Fatalf("CheckCredential: %v (checks=%+v)", err, checks)
 		}
@@ -1406,7 +1408,7 @@ func TestCheckCredentialRunsAccessInventoryAndPreservesCategories(t *testing.T) 
 				t.Fatalf("create: %v", err)
 			}
 			tc.setup(env)
-			checks, err := env.childClient(issued.Value).CheckCredential(ctx, policy, "")
+			checks, err := env.childClient(issued.Value).CheckCredentialWithAccess(ctx, policy, "", true)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("CheckCredential err=%v, want %v (checks=%+v)", err, tc.wantErr, checks)
 			}

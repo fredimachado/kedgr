@@ -623,3 +623,87 @@ func TestEnvironmentPolicyCannotManageTokens(t *testing.T) {
 		}
 	})
 }
+
+func TestCredentialPolicyHasAccessPermissions(t *testing.T) {
+	const (
+		readAppsID = "88888888888888888888888888888888"
+		readOrgsID = "99999999999999999999999999999999"
+	)
+	catalog := append(testCatalog(false),
+		PermissionGroup{ID: readAppsID, Name: "Access: Apps and Policies Read", Scopes: []string{"com.cloudflare.api.account"}},
+		PermissionGroup{ID: readOrgsID, Name: "Access: Organizations, Identity Providers, and Groups Read", Scopes: []string{"com.cloudflare.api.account"}},
+	)
+	acctRes := "com.cloudflare.api.account." + testAccountID
+
+	valid, err := ResolvePolicy(testAccountID, Requirements{Access: true}, catalog)
+	if err != nil {
+		t.Fatalf("ResolvePolicy(Access=true): %v", err)
+	}
+	if !valid.HasAccessPermissions(catalog) {
+		t.Fatalf("expected HasAccessPermissions=true for resolved Access policy %+v", valid)
+	}
+
+	cases := []struct {
+		name   string
+		policy CredentialPolicy
+		groups []PermissionGroup
+	}{
+		{
+			name: "three_account_groups_with_access_read_only",
+			policy: CredentialPolicy{
+				AccountID: testAccountID,
+				Policies: []Policy{{
+					Resource: acctRes,
+					GroupIDs: []string{testTunnelGroupID, readAppsID, readOrgsID},
+				}},
+			},
+			groups: catalog,
+		},
+		{
+			name: "three_account_groups_with_unrelated_permissions",
+			policy: CredentialPolicy{
+				AccountID: testAccountID,
+				Policies: []Policy{{
+					Resource: acctRes,
+					GroupIDs: []string{testTunnelGroupID, testBillingWriteID, testRegistrarWriteID},
+				}},
+			},
+			groups: catalog,
+		},
+		{
+			name: "three_account_groups_with_zone_homonym_id",
+			policy: CredentialPolicy{
+				AccountID: testAccountID,
+				Policies: []Policy{{
+					Resource: acctRes,
+					GroupIDs: []string{testTunnelGroupID, testAccessZoneAppsID, testAccessIdentityID},
+				}},
+			},
+			groups: catalog,
+		},
+		{
+			name: "only_one_access_write_group_plus_read",
+			policy: CredentialPolicy{
+				AccountID: testAccountID,
+				Policies: []Policy{{
+					Resource: acctRes,
+					GroupIDs: []string{testTunnelGroupID, testAccessAcctAppsID, readOrgsID},
+				}},
+			},
+			groups: catalog,
+		},
+		{
+			name:   "missing_catalog",
+			policy: valid,
+			groups: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.policy.HasAccessPermissions(tc.groups) {
+				t.Fatalf("HasAccessPermissions(%s) = true, want false", tc.name)
+			}
+		})
+	}
+}

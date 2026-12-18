@@ -349,7 +349,7 @@ func validateManagedChecks(cur *api.CloudflareTokenMetadata, checks []cloudflare
 	if allOK && (!hasVerify || !hasTunnel || len(seenZones) != len(cur.ZoneIDs)) {
 		return ErrInvalidResponse
 	}
-	if allOK && cur.Policy.HasAccessPermissions() && (!hasAccessOrgs || !hasAccessApps) {
+	if allOK && cur.AccessPermissions && (!hasAccessOrgs || !hasAccessApps) {
 		return ErrInvalidResponse
 	}
 	return nil

@@ -125,7 +125,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	// Build required permissions list: live agent GETs can prove read access only;
 	// write permissions require independent OAuth provider policy verification.
 	needsDNS := len(zones) > 0 || len(st.RequiredZoneIDs) > 0
-	needsAccess := cur.Policy.HasAccessPermissions() || st.AccessRequired || st.AccessOutstanding || slices.Contains(st.Dependencies, "access")
+	needsAccess := cur.AccessPermissions || st.AccessRequired || st.AccessOutstanding || slices.Contains(st.Dependencies, "access")
 	required := []string{"token:verify", "tunnel:read", "tunnel:write"}
 	for _, z := range zones {
 		required = append(required, "zone:"+z+":read")
@@ -205,7 +205,11 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	if needsAccess {
 		writePerms = append(writePerms, "access_organizations:write", "access_apps:write")
 	}
-	res.recordedSummary = fmt.Sprintf("policy recorded %s (token %s, account %s, %d zone(s))", cur.CreatedAt.UTC().Format(time.RFC3339), cur.ID, cur.AccountID, len(zones))
+	recordedAccess := ""
+	if cur.AccessPermissions {
+		recordedAccess = ", access permissions recorded"
+	}
+	res.recordedSummary = fmt.Sprintf("policy recorded %s (token %s, account %s, %d zone(s)%s)", cur.CreatedAt.UTC().Format(time.RFC3339), cur.ID, cur.AccountID, len(zones), recordedAccess)
 
 	prov := verifyManagedTokenWithOAuth(ctx, localAuth, cur, st.RequiredZoneIDs, needsDNS, needsAccess)
 	res.providerVerification = prov.state
@@ -392,12 +396,36 @@ func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareA
 			}
 		}
 		if needsAccess {
-			if cur.Policy.HasAccessPermissions() {
+			// Never trust stored metadata for OAuth verification: resolve both exact
+			// account-scoped Access write groups from the live catalog.
+			groups, gErr := opClient.PermissionGroups(ctx, cur.AccountID)
+			switch {
+			case gErr != nil:
+				out.rights["access_organizations:write"] = rightUnchecked
+				out.rights["access_apps:write"] = rightUnchecked
+			case liveTok.Policy.HasAccessPermissions(groups):
 				out.rights["access_organizations:write"] = rightPresent
 				out.rights["access_apps:write"] = rightPresent
-			} else {
-				out.rights["access_organizations:write"] = rightAbsent
-				out.rights["access_apps:write"] = rightAbsent
+			default:
+				liveAcct := liveByRes[acctRes]
+				accessAppsGroupID, hasAccessAppsGroup := uniqueScopedPermissionGroupID(groups, "Access: Apps and Policies Write", "com.cloudflare.api.account")
+				accessOrgsGroupID, hasAccessOrgsGroup := uniqueScopedPermissionGroupID(groups, "Access: Organizations, Identity Providers, and Groups Write", "com.cloudflare.api.account")
+				switch {
+				case hasAccessOrgsGroup && slices.Contains(liveAcct, accessOrgsGroupID):
+					out.rights["access_organizations:write"] = rightPresent
+				case hasAccessOrgsGroup || len(liveAcct) == 0:
+					out.rights["access_organizations:write"] = rightAbsent
+				default:
+					out.rights["access_organizations:write"] = rightUnchecked
+				}
+				switch {
+				case hasAccessAppsGroup && slices.Contains(liveAcct, accessAppsGroupID):
+					out.rights["access_apps:write"] = rightPresent
+				case hasAccessAppsGroup || len(liveAcct) == 0:
+					out.rights["access_apps:write"] = rightAbsent
+				default:
+					out.rights["access_apps:write"] = rightUnchecked
+				}
 				out.policyMismatch = true
 			}
 		}

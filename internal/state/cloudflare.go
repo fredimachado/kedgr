@@ -33,6 +33,7 @@ type CloudflareToken struct {
 	ID, Name, AccountID, ClientID string
 	CreatedByKedgr                bool
 	ZoneIDs                       []string
+	AccessPermissions             bool
 	Policy                        cloudflare.CredentialPolicy
 	PolicyHash                    string
 	ExpiresAt                     *time.Time
@@ -67,17 +68,18 @@ type CloudflareSecretError struct{ Name string }
 func (e CloudflareSecretError) Error() string { return e.Name + " is a managed Cloudflare credential" }
 
 type storedCloudflareToken struct {
-	Version        int                         `json:"version"`
-	ID             string                      `json:"id"`
-	Name           string                      `json:"name"`
-	AccountID      string                      `json:"account_id"`
-	ClientID       string                      `json:"client_id"`
-	CreatedByKedgr bool                        `json:"created_by_kedgr"`
-	ZoneIDs        []string                    `json:"zone_ids,omitempty"`
-	Policy         cloudflare.CredentialPolicy `json:"policy"`
-	PolicyHash     string                      `json:"policy_hash"`
-	ExpiresAt      *time.Time                  `json:"expires_at,omitempty"`
-	CreatedAt      time.Time                   `json:"created_at"`
+	Version           int                         `json:"version"`
+	ID                string                      `json:"id"`
+	Name              string                      `json:"name"`
+	AccountID         string                      `json:"account_id"`
+	ClientID          string                      `json:"client_id"`
+	CreatedByKedgr    bool                        `json:"created_by_kedgr"`
+	ZoneIDs           []string                    `json:"zone_ids,omitempty"`
+	AccessPermissions bool                        `json:"access_permissions,omitempty"`
+	Policy            cloudflare.CredentialPolicy `json:"policy"`
+	PolicyHash        string                      `json:"policy_hash"`
+	ExpiresAt         *time.Time                  `json:"expires_at,omitempty"`
+	CreatedAt         time.Time                   `json:"created_at"`
 }
 
 func validCloudflareText(s string, maxLen int) bool {
@@ -170,16 +172,17 @@ func normalizeCloudflareToken(tok CloudflareToken, requireManaged bool) (Cloudfl
 	}
 
 	return CloudflareToken{
-		ID:             tok.ID,
-		Name:           tok.Name,
-		AccountID:      tok.AccountID,
-		ClientID:       tok.ClientID,
-		CreatedByKedgr: true,
-		ZoneIDs:        policyZoneIDs,
-		Policy:         policy,
-		PolicyHash:     tok.PolicyHash,
-		ExpiresAt:      expiresAt,
-		CreatedAt:      tok.CreatedAt.UTC().Round(0),
+		ID:                tok.ID,
+		Name:              tok.Name,
+		AccountID:         tok.AccountID,
+		ClientID:          tok.ClientID,
+		CreatedByKedgr:    true,
+		ZoneIDs:           policyZoneIDs,
+		AccessPermissions: tok.AccessPermissions,
+		Policy:            policy,
+		PolicyHash:        tok.PolicyHash,
+		ExpiresAt:         expiresAt,
+		CreatedAt:         tok.CreatedAt.UTC().Round(0),
 	}, nil
 }
 
@@ -189,17 +192,18 @@ func encodeCloudflareToken(tok CloudflareToken) ([]byte, error) {
 		return nil, err
 	}
 	raw, err := json.Marshal(storedCloudflareToken{
-		Version:        cloudflareMetadataVersion,
-		ID:             norm.ID,
-		Name:           norm.Name,
-		AccountID:      norm.AccountID,
-		ClientID:       norm.ClientID,
-		CreatedByKedgr: norm.CreatedByKedgr,
-		ZoneIDs:        norm.ZoneIDs,
-		Policy:         norm.Policy,
-		PolicyHash:     norm.PolicyHash,
-		ExpiresAt:      norm.ExpiresAt,
-		CreatedAt:      norm.CreatedAt,
+		Version:           cloudflareMetadataVersion,
+		ID:                norm.ID,
+		Name:              norm.Name,
+		AccountID:         norm.AccountID,
+		ClientID:          norm.ClientID,
+		CreatedByKedgr:    norm.CreatedByKedgr,
+		ZoneIDs:           norm.ZoneIDs,
+		AccessPermissions: norm.AccessPermissions,
+		Policy:            norm.Policy,
+		PolicyHash:        norm.PolicyHash,
+		ExpiresAt:         norm.ExpiresAt,
+		CreatedAt:         norm.CreatedAt,
 	})
 	if err != nil {
 		return nil, err
@@ -222,16 +226,17 @@ func decodeCloudflareToken(raw []byte) (*CloudflareToken, error) {
 		return nil, fmt.Errorf("unsupported cloudflare credential metadata version %d", stored.Version)
 	}
 	norm, err := normalizeCloudflareToken(CloudflareToken{
-		ID:             stored.ID,
-		Name:           stored.Name,
-		AccountID:      stored.AccountID,
-		ClientID:       stored.ClientID,
-		CreatedByKedgr: stored.CreatedByKedgr,
-		ZoneIDs:        stored.ZoneIDs,
-		Policy:         stored.Policy,
-		PolicyHash:     stored.PolicyHash,
-		ExpiresAt:      stored.ExpiresAt,
-		CreatedAt:      stored.CreatedAt,
+		ID:                stored.ID,
+		Name:              stored.Name,
+		AccountID:         stored.AccountID,
+		ClientID:          stored.ClientID,
+		CreatedByKedgr:    stored.CreatedByKedgr,
+		ZoneIDs:           stored.ZoneIDs,
+		AccessPermissions: stored.AccessPermissions,
+		Policy:            stored.Policy,
+		PolicyHash:        stored.PolicyHash,
+		ExpiresAt:         stored.ExpiresAt,
+		CreatedAt:         stored.CreatedAt,
 	}, true)
 	if err != nil {
 		return nil, err
@@ -241,7 +246,7 @@ func decodeCloudflareToken(raw []byte) (*CloudflareToken, error) {
 
 func cloudflareTokensEqual(a, b CloudflareToken) bool {
 	if a.ID != b.ID || a.Name != b.Name || a.AccountID != b.AccountID || a.ClientID != b.ClientID ||
-		a.CreatedByKedgr != b.CreatedByKedgr || a.PolicyHash != b.PolicyHash ||
+		a.CreatedByKedgr != b.CreatedByKedgr || a.AccessPermissions != b.AccessPermissions || a.PolicyHash != b.PolicyHash ||
 		!a.CreatedAt.Equal(b.CreatedAt) || !slices.Equal(a.ZoneIDs, b.ZoneIDs) ||
 		a.Policy.AccountID != b.Policy.AccountID || len(a.Policy.Policies) != len(b.Policy.Policies) {
 		return false
@@ -460,7 +465,7 @@ func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sq
 	if err != nil {
 		return err
 	}
-	if hasAccess && !candidate.Policy.HasAccessPermissions() {
+	if hasAccess && !candidate.AccessPermissions {
 		return fmt.Errorf("%w: %w", ErrConflict, ErrCloudflareAccessUnsupported)
 	}
 	var accountID, apiTokenSecret string

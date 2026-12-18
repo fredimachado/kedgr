@@ -9,14 +9,15 @@ import (
 // CloudflareTokenMetadata is the non-secret identity and normalized policy of
 // a managed Cloudflare account API token.
 type CloudflareTokenMetadata struct {
-	ID        string                      `json:"id"`
-	Name      string                      `json:"name"`
-	AccountID string                      `json:"account_id"`
-	ClientID  string                      `json:"client_id"`
-	ZoneIDs   []string                    `json:"zone_ids,omitempty"`
-	Policy    cloudflare.CredentialPolicy `json:"policy"`
-	ExpiresAt *time.Time                  `json:"expires_at,omitempty"`
-	CreatedAt time.Time                   `json:"created_at"`
+	ID                string                      `json:"id"`
+	Name              string                      `json:"name"`
+	AccountID         string                      `json:"account_id"`
+	ClientID          string                      `json:"client_id"`
+	ZoneIDs           []string                    `json:"zone_ids,omitempty"`
+	AccessPermissions bool                        `json:"access_permissions,omitempty"`
+	Policy            cloudflare.CredentialPolicy `json:"policy"`
+	ExpiresAt         *time.Time                  `json:"expires_at,omitempty"`
+	CreatedAt         time.Time                   `json:"created_at"`
 }
 
 // CloudflareSecretChange is the managed Cloudflare lifecycle change carried on

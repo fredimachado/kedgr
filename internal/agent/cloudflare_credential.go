@@ -308,7 +308,7 @@ func (rt *routeRuntime) handleCloudflareInstall(
 		checkCtx, cancel := context.WithTimeout(ctx, cloudflareCheckTimeout)
 		err = cfClient.VerifyAccountToken(checkCtx, req.candidate.AccountID, req.candidate.ID, req.candidate.ExpiresAt)
 		if err == nil {
-			_, err = cfClient.CheckCredential(checkCtx, req.candidate.Policy, tunnelName)
+			_, err = cfClient.CheckCredentialWithAccess(checkCtx, req.candidate.Policy, tunnelName, req.candidate.AccessPermissions)
 		}
 		cancel()
 		if err != nil {
@@ -356,7 +356,7 @@ func (rt *routeRuntime) handleCloudflareInstall(
 	var capChecks []cloudflare.CapabilityCheck
 	var capErr error
 	if verifyErr == nil {
-		capChecks, capErr = readbackClient.CheckCredential(checkCtx, committed.Current.Policy, tunnelName)
+		capChecks, capErr = readbackClient.CheckCredentialWithAccess(checkCtx, committed.Current.Policy, tunnelName, committed.Current.AccessPermissions)
 	}
 	cancel()
 	if verifyErr != nil || capErr != nil {
@@ -540,7 +540,7 @@ func checkInstallPreconditions(
 	existingSecret state.SecretInfo,
 	exists bool,
 ) string {
-	if slices.Contains(deps, "access") && !req.candidate.Policy.HasAccessPermissions() {
+	if slices.Contains(deps, "access") && !req.candidate.AccessPermissions {
 		return cloudflareAccessInstallRefusal
 	}
 	if cred.Revision != req.expectedRevision {
@@ -629,7 +629,7 @@ func (rt *routeRuntime) probeStoredManagedCredential(
 		State:      verifyState,
 	})
 
-	capChecks, capErr := cfClient.CheckCredential(checkCtx, cur.Policy, tunnelName)
+	capChecks, capErr := cfClient.CheckCredentialWithAccess(checkCtx, cur.Policy, tunnelName, cur.AccessPermissions)
 	checks = append(checks, capChecks...)
 	if capErr != nil {
 		allOK = false
@@ -898,30 +898,32 @@ func validateCandidateMetadata(meta api.CloudflareTokenMetadata) (state.Cloudfla
 
 	createdAt := meta.CreatedAt.UTC().Round(0)
 	normMeta := &api.CloudflareTokenMetadata{
-		ID:        meta.ID,
-		Name:      meta.Name,
-		AccountID: meta.AccountID,
-		ClientID:  meta.ClientID,
-		ZoneIDs:   policyZones,
-		Policy:    policy,
-		ExpiresAt: expiresAt,
-		CreatedAt: createdAt,
+		ID:                meta.ID,
+		Name:              meta.Name,
+		AccountID:         meta.AccountID,
+		ClientID:          meta.ClientID,
+		ZoneIDs:           policyZones,
+		AccessPermissions: meta.AccessPermissions,
+		Policy:            policy,
+		ExpiresAt:         expiresAt,
+		CreatedAt:         createdAt,
 	}
 	encoded, err := json.Marshal(normMeta)
 	if err != nil || len(encoded) > maxCloudflareMetadataBytes {
 		return state.CloudflareToken{}, nil, errors.New("candidate metadata exceeds size limit")
 	}
 	tok := state.CloudflareToken{
-		ID:             normMeta.ID,
-		Name:           normMeta.Name,
-		AccountID:      normMeta.AccountID,
-		ClientID:       normMeta.ClientID,
-		CreatedByKedgr: true,
-		ZoneIDs:        policyZones,
-		Policy:         policy,
-		PolicyHash:     policy.Hash(),
-		ExpiresAt:      expiresAt,
-		CreatedAt:      createdAt,
+		ID:                normMeta.ID,
+		Name:              normMeta.Name,
+		AccountID:         normMeta.AccountID,
+		ClientID:          normMeta.ClientID,
+		CreatedByKedgr:    true,
+		ZoneIDs:           policyZones,
+		AccessPermissions: normMeta.AccessPermissions,
+		Policy:            policy,
+		PolicyHash:        policy.Hash(),
+		ExpiresAt:         expiresAt,
+		CreatedAt:         createdAt,
 	}
 	return tok, normMeta, nil
 }
@@ -936,20 +938,21 @@ func tokenMetadataFromState(tok *state.CloudflareToken) *api.CloudflareTokenMeta
 		exp = &t
 	}
 	return &api.CloudflareTokenMetadata{
-		ID:        tok.ID,
-		Name:      tok.Name,
-		AccountID: tok.AccountID,
-		ClientID:  tok.ClientID,
-		ZoneIDs:   slices.Clone(tok.ZoneIDs),
-		Policy:    tok.Policy,
-		ExpiresAt: exp,
-		CreatedAt: tok.CreatedAt.UTC().Round(0),
+		ID:                tok.ID,
+		Name:              tok.Name,
+		AccountID:         tok.AccountID,
+		ClientID:          tok.ClientID,
+		ZoneIDs:           slices.Clone(tok.ZoneIDs),
+		AccessPermissions: tok.AccessPermissions,
+		Policy:            tok.Policy,
+		ExpiresAt:         exp,
+		CreatedAt:         tok.CreatedAt.UTC().Round(0),
 	}
 }
 
 func stateTokensEqual(a, b state.CloudflareToken) bool {
 	if a.ID != b.ID || a.Name != b.Name || a.AccountID != b.AccountID || a.ClientID != b.ClientID ||
-		a.PolicyHash != b.PolicyHash || !a.CreatedAt.Equal(b.CreatedAt) ||
+		a.AccessPermissions != b.AccessPermissions || a.PolicyHash != b.PolicyHash || !a.CreatedAt.Equal(b.CreatedAt) ||
 		!slices.Equal(a.ZoneIDs, b.ZoneIDs) || !a.Policy.Equal(b.Policy) {
 		return false
 	}

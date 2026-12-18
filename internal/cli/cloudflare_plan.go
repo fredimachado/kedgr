@@ -37,6 +37,7 @@ type cloudflarePlan struct {
 	incompleteReason  string
 	missingScopes     []string
 	additionalConsent bool
+	accessPermissions bool
 	preparation       *manifest.CloudflarePreparation
 	snippet           string
 	existingMode      string
@@ -285,6 +286,7 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 		return cloudflarePlan{}, fmt.Errorf("Cloudflare policy calculation failed: %w", err) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	plan.Policy = policy
+	plan.accessPermissions = policy.HasAccessPermissions(groups)
 
 	groupNames := make(map[string]string, len(groups))
 	for _, g := range groups {

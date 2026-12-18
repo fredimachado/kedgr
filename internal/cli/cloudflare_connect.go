@@ -269,10 +269,11 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	attempt, outcome, err := issueAndInstallCloudflareCredential(ctx, rt, grant.AccessToken, agentHTTP, target, targetKey, attemptDir, cloudflareIssueRequest{
 		action:           plan.Action,
 		resumeCmd:        connectResumeCmd,
-		secretName:       plan.SecretName,
-		accountID:        plan.Account.ID,
-		zoneIDs:          slices.Clone(plan.Required.ZoneIDs),
-		policy:           plan.Policy,
+		secretName:        plan.SecretName,
+		accountID:         plan.Account.ID,
+		zoneIDs:           slices.Clone(plan.Required.ZoneIDs),
+		accessPermissions: plan.accessPermissions,
+		policy:            plan.Policy,
 		expiresAt:        plan.ExpiresAt,
 		expectedRevision: freshStatus.Revision,
 		previousTokenID:  prevTokenID,
@@ -295,17 +296,18 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 }
 
 type cloudflareIssueRequest struct {
-	action           string
-	resumeCmd        string
-	secretName       string
-	accountID        string
-	zoneIDs          []string
-	policy           cloudflare.CredentialPolicy
-	expiresAt        *time.Time
-	expectedRevision int64
-	tunnelName       string
-	previousTokenID  string
-	keepAttemptOnOK  bool
+	action            string
+	resumeCmd         string
+	secretName        string
+	accountID         string
+	zoneIDs           []string
+	accessPermissions bool
+	policy            cloudflare.CredentialPolicy
+	expiresAt         *time.Time
+	expectedRevision  int64
+	tunnelName        string
+	previousTokenID   string
+	keepAttemptOnOK   bool
 }
 
 func issueAndInstallCloudflareCredential(
@@ -339,8 +341,9 @@ func issueAndInstallCloudflareCredential(
 		SecretName:       req.secretName,
 		Name:             tokenName,
 		AccountID:        req.accountID,
-		ExpectedRevision: req.expectedRevision,
-		Policy:           req.policy,
+		ExpectedRevision:  req.expectedRevision,
+		AccessPermissions: req.accessPermissions,
+		Policy:            req.policy,
 		StartedAt:        time.Now().UTC(),
 		ExpiresAt:        req.expiresAt,
 		PreviousTokenID:  req.previousTokenID,
@@ -388,7 +391,7 @@ func issueAndInstallCloudflareCredential(
 		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "verification_failed", "run "+resumeCmd+" to reconcile candidate "+issued.Token.ID, cloudflareOutcome{}),
 			errors.New(redactCloudflareText("new Cloudflare credential verification failed: "+err.Error(), secrets...))
 	}
-	if _, err := childClient.CheckCredential(ctx, req.policy, req.tunnelName); err != nil {
+	if _, err := childClient.CheckCredentialWithAccess(ctx, req.policy, req.tunnelName, req.accessPermissions); err != nil {
 		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "verification_failed", "run "+resumeCmd+" to reconcile candidate "+issued.Token.ID, cloudflareOutcome{}),
 			errors.New(redactCloudflareText(cloudflareCandidateCheckErrorMessage(err), secrets...))
 	}
@@ -417,14 +420,15 @@ func issueAndInstallCloudflareCredential(
 			ExpectedRevision: &expectedRev,
 			AttemptID:        attempt.ID,
 			Candidate: &api.CloudflareTokenMetadata{
-				ID:        issued.Token.ID,
-				Name:      issued.Token.Name,
-				AccountID: req.accountID,
-				ClientID:  rt.ClientID,
-				ZoneIDs:   slices.Clone(req.zoneIDs),
-				Policy:    issued.Token.Policy,
-				ExpiresAt: issued.Token.ExpiresAt,
-				CreatedAt: createdAt.UTC(),
+				ID:                issued.Token.ID,
+				Name:              issued.Token.Name,
+				AccountID:         req.accountID,
+				ClientID:          rt.ClientID,
+				ZoneIDs:           slices.Clone(req.zoneIDs),
+				AccessPermissions: req.accessPermissions,
+				Policy:            issued.Token.Policy,
+				ExpiresAt:         issued.Token.ExpiresAt,
+				CreatedAt:         createdAt.UTC(),
 			},
 		},
 	}
@@ -463,7 +467,7 @@ func issueAndInstallCloudflareCredential(
 		}, nil
 
 	case http.StatusOK:
-		if validCloudflareInstallReceipt(agentRes.Data, attempt.ID, issued.Token.ID, req.accountID, req.zoneIDs, req.policy.HasAccessPermissions(), req.expectedRevision) {
+		if validCloudflareInstallReceipt(agentRes.Data, attempt.ID, issued.Token.ID, req.accountID, req.zoneIDs, req.accessPermissions, req.expectedRevision) {
 			if req.keepAttemptOnOK {
 				attempt.Phase = cloudflareAttemptPhaseInstalled
 				if err := cloudflareWriteAttempt(attemptDir, attempt); err != nil {
@@ -541,7 +545,7 @@ func statusMatchesCloudflareInstall(st api.CloudflareCredentialStatus, target cl
 
 func statusConfirmsCloudflareInstall(st api.CloudflareCredentialStatus, target cloudflareTarget, accountID string, zoneIDs []string, attempt cloudflareAttempt, tokenID string) bool {
 	return statusMatchesCloudflareInstall(st, target, attempt, tokenID) &&
-		validateInstallChecksOK(tokenID, accountID, zoneIDs, attempt.Policy.HasAccessPermissions(), st.Checks)
+		validateInstallChecksOK(tokenID, accountID, zoneIDs, attempt.AccessPermissions, st.Checks)
 }
 
 func settleLostCloudflareInstall(

@@ -237,7 +237,7 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 				for _, z := range cand.ZoneIDs {
 					checks = append(checks, cloudflare.CapabilityCheck{Kind: "zone", ResourceID: z, State: "ok"})
 				}
-				if cand.Policy.HasAccessPermissions() {
+				if cand.AccessPermissions {
 					checks = append(checks,
 						cloudflare.CapabilityCheck{Kind: "access_organizations", ResourceID: cand.AccountID, State: "ok"},
 						cloudflare.CapabilityCheck{Kind: "access_apps", ResourceID: cand.AccountID, State: "ok"},
@@ -1679,7 +1679,7 @@ apps:
 		if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
 			t.Fatalf("decode preview JSON: %v\n%s", err, out.String())
 		}
-		if !preview.CloudflareAccess || !preview.AdditionalConsent || preview.CredentialPolicy == nil || !preview.CredentialPolicy.HasAccessPermissions() {
+		if !preview.CloudflareAccess || !preview.AdditionalConsent || preview.CredentialPolicy == nil || !preview.CredentialPolicy.HasAccessPermissions(cftestDefaultAccessGroups()) {
 			t.Fatalf("expected Access-capable preview requiring additional consent, got %+v", preview)
 		}
 		if len(agent.secretPosts) != 0 || countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 {
@@ -1732,7 +1732,7 @@ apps:
 		if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
 			t.Fatalf("decode preview JSON: %v\n%s", err, out.String())
 		}
-		if !preview.CloudflareAccess || preview.CredentialPolicy == nil || !preview.CredentialPolicy.HasAccessPermissions() {
+		if !preview.CloudflareAccess || preview.CredentialPolicy == nil || !preview.CredentialPolicy.HasAccessPermissions(cftestDefaultAccessGroups()) {
 			t.Fatalf("outstanding access dependency must retain both Access permissions in planned policy, got %+v", preview)
 		}
 		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
