@@ -59,6 +59,11 @@ extra_policy=''
 protected_line=''
 app_access='        access: family'
 comp_access=', access: family'
+# sib_access protects the public sibling Compose hostname. alert_lines sends alerts to this run's webhook path through the
+# alert_secret secret, which alert_set says this run set.
+sib_access='' alert_lines='' alert_set=''
+alert_secret=ACCESS_ALERT_URL
+hook_path="/access/$PROJECT/$ENVN/$nonce"
 pinned=''
 die() { fail "$1" "${2:-}"; finish; }
 fake_state() { curl_local -fsS "http://$addr/_fake/state"; }
@@ -96,6 +101,7 @@ ingress:
       policies:
         family: $family
 $extra_policy
+$alert_lines
 apps:
   $app:
     kind: image
@@ -112,7 +118,7 @@ $app_access
     deploy: {verify: false}
     hostnames:
       - {hostname: $comp_host, service: web, port: 80$comp_access}
-      - {hostname: $sib_host, service: web, port: 80}
+      - {hostname: $sib_host, service: web, port: 80$sib_access}
 YML
   [ -n "$late_hosts" ] || return 0
   cat <<YML
@@ -192,6 +198,7 @@ cleanup() {
     fi
     stop_proc "$cf_pid" "$CF_BIN" || cleanup_fail 'stop fake Cloudflare'
   fi
+  if [ -n "$alert_set" ]; then adm secret rm "$alert_secret" >/dev/null || cleanup_fail 'remove the alert webhook secret'; fi
   if [ -n "$token_set" ]; then adm secret rm CF_API_TOKEN >/dev/null || cleanup_fail 'remove fixture token'; fi
   if [ -n "$agent_changed" ]; then
     if ! stop_agent || ! write_agent_config || ! start_agent; then cleanup_fail 'restore agent configuration'; fi
@@ -203,7 +210,7 @@ cleanup() {
       else cleanup_fail 'wait for connector task containers'; fi
     else cleanup_fail 'confirm connector image ownership'; fi
   fi
-  rm -f "$token_file" "$auth_file" "$cf_pid" "$guide_script" "$guide_steps" "$guide_err" "$work/listing.err" \
+  rm -f "$token_file" "$auth_file" "$cf_pid" "$guide_script" "$guide_steps" "$guide_err" "$work/listing.err" "$work/doctor.err" \
     "$work/connector.tar" "$work/stage/usr/local/bin/cloudflared" || cleanup_fail 'remove private fixture files'
   if [ -d "$work/stage" ]; then
     rmdir "$work/stage/usr/local/bin" "$work/stage/usr/local" "$work/stage/usr" "$work/stage" || cleanup_fail 'remove staging directories'
@@ -228,7 +235,7 @@ apps_reserved=1
 images=$(listing d images --format '{{.Repository}}:{{.Tag}}') || die 'list existing images'
 if grep -Fxq -- "$tag" <<<"$images"; then die 'reserve connector image tag'; fi
 secrets=$(adm secret list --json) || die 'list existing secrets'
-jq -e 'type == "array" and all(.[]; .name != "CF_API_TOKEN" and .name != "TUNNEL_TOKEN")' <<<"$secrets" >/dev/null || die 'reserve fixture token names'
+jq -e --arg alert "$alert_secret" 'type == "array" and all(.[]; .name != "CF_API_TOKEN" and .name != "TUNNEL_TOKEN" and .name != $alert)' <<<"$secrets" >/dev/null || die 'reserve fixture token names'
 
 mkdir -p "$work/stage/usr/local/bin" || die 'make connector staging directory'
 install -m 755 "$CFD_BIN" "$work/stage/usr/local/bin/cloudflared" || die 'stage connector'
@@ -586,6 +593,156 @@ for host in "$hostname" "$comp_host"; do
 done
 body=$(reach) || die 'read the Compose origin body'
 expect_eq 'the Compose route reaches the Compose app' "$comp" "$body"
+
+# 8a. ingress status reports the application and global sessions. A hostname meant to be protected that is not fails the
+# doctor and alerts through the monitor: after a failed protection, across a restart and after its application is deleted
+# in Cloudflare. An ingress apply repairs it, and an ingress apply that makes it public stops expecting protection. An agent
+# start evaluates the monitor's checks at once, so each monitor result below follows a restart instead of a wait.
+status=$(adm ingress status --json) || die 'read ingress status'
+jq -e --arg host "$comp_host" --arg sib "$sib_host" '
+  .access_session == "168h" and .global_session == "24h" and .global_session_shorter == true and
+  ([.routes[] | select(.hostname == $host) | [.access, .access_session]] | unique == [["family","168h"]]) and
+  all(.routes[] | select(.hostname == $sib); .access == null and .access_session == null)' <<<"$status" >/dev/null ||
+  die 'ingress status reports the application and global sessions' "$status"
+pass 'ingress status reports the application and global sessions'
+out=$(adm ingress status 2>&1) || die 'read ingress status text' "$out"
+expect_contains 'ingress status explains the shorter global login' "$out" \
+  'Global login lasts 24h. Opening another protected app may require a new login before the 168h application session ends.'
+expect_eq 'ingress status keeps the redirect and token out' '' "$(grep -iE 'cloudflareaccess|kid=|meta=|bearer' <<<"$out")"
+
+# doctor_access: the doctor's exit code and its ingress_access checks, as "CODE JSON".
+doctor_access() {
+  local out code=0
+  out=$(adm doctor --json 2>"$work/doctor.err") || code=$?
+  printf '%s %s\n' "$code" "$(jq -c '[.checks[] | select(.name == "ingress_access")]' <<<"$out")"
+}
+healthy_access='[{"name":"ingress_access","ok":true,"critical":true,"detail":"every protected hostname has its Access application, policy and connector guard"}]'
+missing_sib="[{\"name\":\"ingress_access\",\"ok\":false,\"critical\":true,\"detail\":\"$sib_host: no Access application\"}]"
+# monitor_access STATE: the monitor's one stored ingress_access check is in STATE.
+monitor_access() { adm checks --json | jq -e --arg state "$1" '[.. | objects | select(.name? == "ingress_access")] | length == 1 and .[0].state == $state' >/dev/null; }
+# access_alerts: the ingress_access alerts of this environment the run's webhook path received, as [state, detail] pairs.
+access_alerts() {
+  hook_requests | jq -c --arg path "$hook_path" --arg project "$PROJECT" --arg env "$ENVN" '
+    [.[] | select(.method == "POST" and .path == $path) | .body | fromjson |
+      select(.kind == "check" and .name == "ingress_access" and .project == $project and .environment == $env) | [.state, .detail]]'
+}
+alerts_are() { [ "$(access_alerts)" = "$1" ]; }
+restart_agent() { stop_agent && start_agent; }
+# sib_app STATE: the applications that protect the sibling hostname, as [id, aud, policy IDs] rows.
+sib_app() { jq -c --arg host "$sib_host" '[.access_apps[] | select(.destinations[0].uri == $host) | [.id, .aud, [.policies[].id]]]' <<<"$1"; }
+sib_rule() { jq -c --arg host "$sib_host" '[.configs[.tunnels[0].id].ingress[] | select(.hostname == $host)]' <<<"$1"; }
+sib_record() { jq -c --arg host "$sib_host" '[.records["example.com"][] | select(.name == $host)]' <<<"$1"; }
+read -r code checks < <(doctor_access) || die 'run the doctor'
+expect_eq 'the doctor finds every protected hostname guarded' "$healthy_access" "$checks"
+expect_code 'the doctor passes while every protected hostname is guarded' 0 "$code" "$checks"
+
+# 1. The public sibling hostname is deployed, with alerts to this run's webhook path.
+printf '%s' "http://$HOOK_LISTEN$hook_path" | adm secret set "$alert_secret" >/dev/null || die 'set the alert webhook secret'
+alert_set=1
+alert_lines="alerts:
+  webhook:
+    url_secret: $alert_secret"
+manifest | write_manifest || die 'add alerts to the manifest'
+out=$(adm deploy "$comp" --manifest-dir "$MAN" 2>&1) || die 'deploy the Compose app with alerts' "$out"
+state=$(fake_state) || die 'read fake state before the protection'
+rule=$(sib_rule "$state") && record=$(sib_record "$state") || die 'capture the sibling rule and record'
+jq -e 'length == 1 and .[0].originRequest.access == null' <<<"$rule" >/dev/null || die 'the sibling has one public rule' "$rule"
+jq -e 'length == 1' <<<"$record" >/dev/null || die 'the sibling has one DNS record' "$record"
+
+# 2. Protecting it under a new policy fails at the policy creation. The release stays, and so do the public rule and record.
+extra_policy='        guard: {emails: [a@example.com]}'
+sib_access=', access: guard'
+manifest | write_manifest || die 'protect the sibling hostname with a new policy'
+fault POST policies 500 || die 'inject a failed policy creation'
+code=0
+out=$(adm deploy "$comp" --manifest-dir "$MAN" 2>&1) || code=$?
+if [ "$code" -eq 0 ]; then fail 'the failed policy creation fails the deploy' "$out"; else pass 'the failed policy creation fails the deploy'; fi
+expect_contains 'the deploy names the Access failure' "$out" 'Cloudflare Access update failed'
+state=$(fake_state) || die 'read fake state after the failed protection'
+expect_eq 'the failed protection keeps the public rule' "$rule" "$(sib_rule "$state")"
+expect_eq 'the failed protection keeps the DNS record' "$record" "$(sib_record "$state")"
+expect_eq 'the failed protection creates no application' '[]' "$(sib_app "$state")"
+
+# 3. After a restart on the same store and account, the doctor fails and names the hostname, and the monitor alerts.
+restart_agent || die 'restart the agent after the failed protection'
+read -r code checks < <(doctor_access) || die 'run the doctor after the restart'
+expect_eq 'the doctor names the unprotected hostname' "$missing_sib" "$checks"
+if [ "$code" -eq 0 ]; then fail 'the doctor exits nonzero' "$checks"; else pass 'the doctor exits nonzero'; fi
+code=0
+out=$(adm doctor 2>&1) || code=$?
+if [ "$code" -eq 0 ]; then fail 'the doctor text exits nonzero' "$out"; else pass 'the doctor text exits nonzero'; fi
+expect_contains 'the doctor text names the hostname' "$out" "$sib_host: no Access application"
+wait_for 'the monitor finds the hostname unprotected' monitor_access critical || fail 'the monitor finds the hostname unprotected' "$(adm checks --json)"
+critical_sib="[\"critical\",\"$sib_host: no Access application\"]"
+wait_for 'the critical alert' alerts_are "[$critical_sib]" || fail 'the webhook gets one critical alert' "$(access_alerts)"
+
+# 4. With the fault cleared, ingress apply protects the hostname. The doctor passes, and the monitor sends the recovery.
+clear_faults || die 'clear the failed policy creation'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the protection' "$out"
+state=$(fake_state) || die 'read fake state after the protection'
+guard_id=$(jq -er --arg name "$scope:policy:guard" '[.access_policies[] | select(.name == $name)] | select(length == 1) | .[0].id' <<<"$state") ||
+  die 'one guard policy' "$state"
+first=$(sib_app "$state") || die 'read the sibling application'
+jq -e --arg policy "$guard_id" 'length == 1 and .[0][2] == [$policy]' <<<"$first" >/dev/null || die 'the guard policy protects the sibling' "$first"
+expect_eq 'the sibling rule requires its application' "$(jq -c '.[0][1]' <<<"$first")" "$(sib_rule "$state" | jq -c '.[0].originRequest.access.audTag[0]')"
+read -r code checks < <(doctor_access) || die 'run the doctor after the protection'
+expect_eq 'the doctor passes after the protection' "$healthy_access" "$checks"
+expect_code 'the doctor exits 0 after the protection' 0 "$code" "$checks"
+restart_agent || die 'restart the agent after the protection'
+wait_for 'the monitor finds the hostname protected' monitor_access ok || fail 'the monitor finds the hostname protected' "$(adm checks --json)"
+recovered='["ok","every protected hostname has its Access application, policy and connector guard"]'
+wait_for 'the recovery alert' alerts_are "[$critical_sib,$recovered]" || fail 'the webhook gets the recovery' "$(access_alerts)"
+
+# 5. Deleting the application in Cloudflare leaves the guard unchanged, and the doctor and the monitor report it again.
+rule=$(sib_rule "$state")
+curl_local -fsS -X DELETE "http://$addr/_fake/access/apps/$(jq -r '.[0][0]' <<<"$first")" >/dev/null || die 'delete the sibling application in Cloudflare'
+state=$(fake_state) || die 'read fake state after the deletion'
+expect_eq 'the deletion keeps the guard' "$rule" "$(sib_rule "$state")"
+read -r code checks < <(doctor_access) || die 'run the doctor after the deletion'
+expect_eq 'the doctor names the hostname again' "$missing_sib" "$checks"
+if [ "$code" -eq 0 ]; then fail 'the doctor exits nonzero again' "$checks"; else pass 'the doctor exits nonzero again'; fi
+restart_agent || die 'restart the agent after the deletion'
+wait_for 'the second critical alert' alerts_are "[$critical_sib,$recovered,$critical_sib]" || fail 'the webhook gets a second critical alert' "$(access_alerts)"
+
+# 6. ingress apply creates a new application, and the guard follows its audience.
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'repair the protection' "$out"
+state=$(fake_state) || die 'read fake state after the repair'
+second=$(sib_app "$state") || die 'read the new sibling application'
+jq -e --argjson first "$first" --arg policy "$guard_id" 'length == 1 and .[0][0] != $first[0][0] and .[0][2] == [$policy]' <<<"$second" >/dev/null ||
+  die 'the repair creates a new application' "$second"
+expect_eq 'the guard requires the new audience' "$(jq -c '.[0][1]' <<<"$second")" "$(sib_rule "$state" | jq -c '.[0].originRequest.access.audTag[0]')"
+read -r code checks < <(doctor_access) || die 'run the doctor after the repair'
+expect_eq 'the doctor passes after the repair' "$healthy_access" "$checks"
+expect_code 'the doctor exits 0 after the repair' 0 "$code" "$checks"
+restart_agent || die 'restart the agent after the repair'
+wait_for 'the second recovery alert' alerts_are "[$critical_sib,$recovered,$critical_sib,$recovered]" || fail 'the webhook gets a second recovery' "$(access_alerts)"
+
+# 7. ingress apply without the access reference makes the hostname public while the protected release stays. After a
+# restart, neither the doctor nor the monitor expects it to be protected.
+sib_access=''
+manifest | write_manifest || die 'make the sibling public'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the sibling unprotection' "$out"
+state=$(fake_state) || die 'read fake state after the unprotection'
+expect_eq 'the unprotection deletes the sibling application' '[]' "$(sib_app "$state")"
+jq -e 'length == 1 and .[0].originRequest.access == null' <<<"$(sib_rule "$state")" >/dev/null || die 'the sibling rule is public again' "$(sib_rule "$state")"
+restart_agent || die 'restart the agent after the unprotection'
+read -r code checks < <(doctor_access) || die 'run the doctor after the unprotection'
+expect_eq 'the doctor no longer expects the sibling protected' "$healthy_access" "$checks"
+expect_code 'the doctor exits 0 after the unprotection' 0 "$code" "$checks"
+wait_for 'the monitor after the unprotection' monitor_access ok || fail 'the monitor no longer expects the sibling protected' "$(adm checks --json)"
+expect_eq 'the unprotection sends no alert' "[$critical_sib,$recovered,$critical_sib,$recovered]" "$(access_alerts)"
+expect_eq 'no alert shows a redirect or token' '' "$(hook_requests | grep -ioE 'cloudflareaccess|kid=|meta=|bearer' | head -n 1)"
+
+# The rest of the scenario starts from the state before this section: no guard policy, no alerts and a Compose release
+# without the sibling's protection.
+extra_policy='' alert_lines=''
+manifest | write_manifest || die 'drop the guard policy and the alerts'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply without the guard policy' "$out"
+out=$(adm deploy "$comp" --manifest-dir "$MAN" 2>&1) || die 'redeploy the Compose app without alerts' "$out"
+state=$(fake_state) || die 'read fake state after the restore'
+expect_eq 'the guard policy is gone' 'null' "$(jq -c --arg id "$guard_id" '.access_policies[$id]' <<<"$state")"
+adm secret rm "$alert_secret" >/dev/null || die 'remove the alert webhook secret'
+alert_set=''
 
 # 9. On a protected environment every preview shows each hostname's Access decision before anything changes.
 history_all() { local a; for a in "$app" "$comp" "$late"; do adm history "$a" --json || return 1; done; }
