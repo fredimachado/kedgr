@@ -1,6 +1,9 @@
 package deploy
 
 import (
+	"database/sql"
+	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -8,6 +11,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/manifest"
+	"kedgr/internal/state"
 )
 
 // dryDeploy previews a deploy of app at version as an admin and fails unless the plan carries an ingress decision.
@@ -169,4 +173,117 @@ func TestAccessDryRunExplainsLiveChanges(t *testing.T) {
 			t.Errorf("adoption decision %q, want %q", got, want)
 		}
 	})
+}
+
+// previewState is everything a preview must leave as it was: the operation history and releases, the stored ingress,
+// routes, protection intents and Access rows, and the fake account's write log, login methods, policies, applications and
+// tunnel configuration.
+type previewState struct {
+	History   []state.HistoryOperation
+	Releases  []state.Release
+	Ingress   state.IngressState
+	Routes    []state.IngressRoute
+	Intents   []state.AccessIntent
+	Apps      []state.AccessApplication
+	Policies  []state.AccessPolicy
+	Writes    int
+	Providers []cloudflare.IdentityProvider
+	Live      []cloudflare.AccessPolicy
+	LiveApps  []cloudflare.AccessApp
+	Config    cloudflare.TunnelConfig
+}
+
+func capturePreviewState(t *testing.T, f *ingressFixture) previewState {
+	t.Helper()
+	ctx := t.Context()
+	var s previewState
+	var err error
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	s.History, err = f.store.DeployHistory(ctx, "api")
+	check(err)
+	s.Releases, err = f.store.Releases(ctx)
+	check(err)
+	s.Ingress, err = f.store.Ingress(ctx)
+	check(err)
+	s.Routes, err = f.store.IngressRoutes(ctx, "")
+	check(err)
+	s.Intents, err = f.store.AccessIntents(ctx, "")
+	check(err)
+	s.Apps, err = f.store.AccessApplications(ctx, "")
+	check(err)
+	s.Policies, err = f.store.AccessPolicies(ctx)
+	check(err)
+	s.Writes = writeCount(f)
+	s.Providers, err = f.api.IdentityProviders(ctx, ingressAccount)
+	check(err)
+	s.Live, err = f.api.AccessPolicies(ctx, ingressAccount)
+	check(err)
+	s.LiveApps, err = f.api.AccessApps(ctx, ingressAccount)
+	check(err)
+	s.Config = f.tunnelConfig(f.tunnel().ID)
+	return s
+}
+
+func TestAccessDryRunHasNoSideEffects(t *testing.T) {
+	f := newIngressFixture(t)
+	seedApps(t, f.store, "web")
+	both := accessDecl(`{"family":{"emails":["a@example.com","b@example.com"]}}`, "")
+	narrowed := accessDecl(`{"family":{"emails":["a@example.com"]}}`, "24h")
+	public := protectedManifest(t, both, imageApp("api", "", accessHost), imageApp("web", "", accessSibling))
+	protected := protectedManifest(t, both, imageApp("api", "family", accessHost), imageApp("web", "family", accessSibling))
+	f.applyIngress("public", public)
+	if op := f.deploy("first", "api", apiFirst, public); op.State != "succeeded" {
+		t.Fatalf("deploy %s: %s", op.State, op.Err)
+	}
+	admin := Actor{ID: "admin", Admin: true}
+	preview := func(name string, req Request, check func(Plan)) {
+		t.Helper()
+		before := capturePreviewState(t, f)
+		req.RequestID, req.DryRun = "preview-"+strings.ReplaceAll(name, " ", "-"), true
+		p, err := f.ctrl.Plan(t.Context(), admin, req)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		check(p)
+		if after := capturePreviewState(t, f); !reflect.DeepEqual(after, before) {
+			t.Errorf("%s changed state:\nbefore %+v\nafter  %+v", name, before, after)
+		}
+		if _, err := f.store.OperationForRequest(t.Context(), req.RequestID); !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("%s: operation for the preview: %v", name, err)
+		}
+	}
+	planned := func(name, host, want string) func(Plan) {
+		return func(p Plan) {
+			t.Helper()
+			if p.Ingress == nil || len(p.Blockers) != 0 {
+				t.Fatalf("%s: plan %+v", name, p)
+			}
+			if got := accessDecision(t, p, host); !strings.Contains(got, want) {
+				t.Errorf("%s: decision %q lacks %q", name, got, want)
+			}
+		}
+	}
+
+	// No login method, policy or application exists yet: the previews plan them all and create none.
+	preview("first protection", Request{DeployRequest: api.DeployRequest{App: "api", Version: apiSecond, Manifest: protected}},
+		planned("first protection", accessHost, "Kedgr creates its Access application"))
+	preview("protecting apply", Request{DeployRequest: api.DeployRequest{Kind: "ingress", Manifest: protected}},
+		planned("protecting apply", accessSibling, "Kedgr creates its Access application"))
+
+	f.applyIngress("protect", protected)
+	if op := f.deploy("second", "api", apiSecond, protected); op.State != "succeeded" {
+		t.Fatalf("deploy %s: %s", op.State, op.Err)
+	}
+	// A narrowing that would revoke sessions, a removal of protection and a rollback to the public release.
+	preview("narrowing", Request{DeployRequest: api.DeployRequest{App: "api", Version: apiFirst, Manifest: protectedManifest(t, narrowed, imageApp("api", "family", accessHost), imageApp("web", "family", accessSibling))}},
+		planned("narrowing", accessHost, "Kedgr updates its Access application"))
+	preview("unprotecting apply", Request{DeployRequest: api.DeployRequest{Kind: "ingress", Manifest: public}},
+		planned("unprotecting apply", accessSibling, accessSibling+" becomes public"))
+	preview("rollback", Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "api"}},
+		planned("rollback", accessHost, accessHost+" becomes public"))
 }
