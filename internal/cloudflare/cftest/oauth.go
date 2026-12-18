@@ -586,7 +586,7 @@ func (f *OAuthFake) oauth(w http.ResponseWriter, r *http.Request) {
 		}
 		v := r.PostForm
 		g := f.refresh[single(v, "token")].grant
-		if single(v, "client_id") == "" {
+		if single(v, "client_id") == "" || single(v, "token") == "" {
 			invalid("invalid_request")
 			return
 		}

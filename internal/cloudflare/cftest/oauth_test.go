@@ -653,3 +653,32 @@ func TestOAuthFakeRejectsInvalidVerifierWithMatchingChallenge(t *testing.T) {
 		t.Fatal("unreserved verifier refused")
 	}
 }
+
+func TestOAuthFakeRevokeRequiresOneNonemptyToken(t *testing.T) {
+	for _, kind := range []string{"missing", "empty", "misspelled", "repeated"} {
+		t.Run(kind, func(t *testing.T) {
+			f, srv := oauthFixture(t)
+			login := loginFake(t, f, srv, "grant-a")
+			refresh := login["refresh_token"].(string)
+			values := url.Values{"client_id": {"client-a"}}
+			switch kind {
+			case "empty":
+				values["token"] = []string{""}
+			case "misspelled":
+				values["refresh_token"] = []string{refresh}
+			case "repeated":
+				values["token"] = []string{refresh, refresh}
+			}
+			status, body := oauthForm(t, srv, "/oauth2/revoke", values)
+			if status != 400 || body["error"] != "invalid_request" {
+				t.Errorf("malformed revoke request accepted: HTTP %d", status)
+			}
+			if status, _ := refreshFake(t, srv, "client-a", refresh); status != 200 {
+				t.Fatal("malformed revoke changed grant")
+			}
+			if status, _ := oauthForm(t, srv, "/oauth2/revoke", url.Values{"client_id": {"client-a"}, "token": {"unknown-token"}}); status != 200 {
+				t.Fatal("well-formed unknown revocation refused")
+			}
+		})
+	}
+}
