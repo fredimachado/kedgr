@@ -56,7 +56,7 @@ func TestContextHelpDocumentsSupportedForms(t *testing.T) {
 func TestContextHelpMatchesSelectorRollout(t *testing.T) {
 	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
 	commands := commandHelpArgs()
-	for _, key := range []string{"context", "config", "server"} {
+	for _, key := range []string{"context", "cloudflare", "config", "server"} {
 		delete(commands, key) // Parent help contains several command forms.
 	}
 	commands["server list"] = []string{"help", "server", "list"}
@@ -174,7 +174,7 @@ func TestFlagHelpTableHasNoUnusedEntries(t *testing.T) {
 			}
 			printed[name] = true
 			// Parent help can print several subcommands, including both forms of secret set and generate.
-			if key == "context" || (!change && len(changeHelpKeys(key, nil)) > 0) {
+			if key == "context" || key == "cloudflare" || (!change && len(changeHelpKeys(key, nil)) > 0) {
 				continue
 			}
 			if !change || name == "-h, --help" || slices.Contains(flags, name) {
@@ -257,6 +257,9 @@ func commandHelpArgs() map[string][]string {
 	}
 	for name := range contextCommands {
 		commands["context "+name] = []string{"help", "context", name}
+	}
+	for name := range cloudflareCommands {
+		commands["cloudflare "+name] = []string{"help", "cloudflare", name}
 	}
 	commands["config "+configSchemaSubcommand] = []string{"help", "config", configSchemaSubcommand}
 	commands["agent "+agentTokenSubcommand] = []string{"help", "agent", agentTokenSubcommand}
@@ -354,6 +357,9 @@ func TestReadAndLocalHelpListsParserFlags(t *testing.T) {
 	}
 	for name := range contextCommands {
 		sets = append(sets, contextFlagSet(name, &contextCLIFlags{}, io.Discard))
+	}
+	for name := range cloudflareCommands {
+		sets = append(sets, cloudflareFlagSet(name, &cloudflareFlags{}, io.Discard))
 	}
 	for _, set := range sets {
 		var flags []string
