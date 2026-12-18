@@ -461,12 +461,12 @@ func (s *Store) InstallCloudflareCredential(ctx context.Context, actor Actor, ch
 }
 
 func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sql.Tx, secretName string, candidate CloudflareToken) error {
-	accessSummary, err := accessOutstandingSummaryTx(ctx, tx, s.env)
+	accessCounts, err := accessOutstandingCountsTx(ctx, tx, s.env)
 	if err != nil {
 		return err
 	}
-	if accessSummary != "" && !candidate.AccessPermissions {
-		return fmt.Errorf("%w: %w (%s)", ErrConflict, ErrCloudflareAccessUnsupported, accessSummary)
+	if accessCounts.any() && !candidate.AccessPermissions {
+		return fmt.Errorf("%w: %w (%s)", ErrConflict, ErrCloudflareAccessUnsupported, accessCounts.summary())
 	}
 	var accountID, apiTokenSecret string
 	err = tx.QueryRowContext(ctx, `SELECT account_id, api_token_secret FROM ingress WHERE environment=?`, s.env).Scan(&accountID, &apiTokenSecret)
@@ -535,12 +535,12 @@ func (s *Store) checkCloudflareDetachDependenciesTx(ctx context.Context, tx *sql
 	if count > 0 {
 		return fmt.Errorf("%w: managed ingress tunnel token secret remains", ErrConflict)
 	}
-	accessSummary, err := accessOutstandingSummaryTx(ctx, tx, s.env)
+	accessCounts, err := accessOutstandingCountsTx(ctx, tx, s.env)
 	if err != nil {
 		return err
 	}
-	if accessSummary != "" {
-		return fmt.Errorf("%w: Cloudflare Access resources remain (%s)", ErrConflict, accessSummary)
+	if accessCounts.any() {
+		return fmt.Errorf("%w: Cloudflare Access resources remain (%s)", ErrConflict, accessCounts.summary())
 	}
 	return nil
 }

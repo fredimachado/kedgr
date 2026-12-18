@@ -810,3 +810,96 @@ func TestCloudflareAccessDisconnectProtectsOutstandingState(t *testing.T) {
 		}
 	})
 }
+
+func TestAccessOutstandingSharedAcrossClearIngressInstallDetachAndStatus(t *testing.T) {
+	ctx := t.Context()
+
+	cases := []struct {
+		name      string
+		seed      func(t *testing.T, s *Store, opID string)
+		wantBlock bool
+		wantSum   string
+	}{
+		{
+			name: "empty public intent only allows all operations",
+			seed: func(t *testing.T, s *Store, opID string) {
+				_ = s.SetAccessIntents(ctx, opID, []AccessIntent{{Hostname: "pub.example.com", App: "web", Role: "web", Policy: ""}})
+			},
+			wantBlock: false,
+			wantSum:   "",
+		},
+		{
+			name: "protected intent blocks all operations consistently",
+			seed: func(t *testing.T, s *Store, opID string) {
+				_ = s.SetAccessIntents(ctx, opID, []AccessIntent{{Hostname: "priv.example.com", App: "web", Role: "web", Policy: "team"}})
+			},
+			wantBlock: true,
+			wantSum:   "1 protected Access intent",
+		},
+		{
+			name: "owned app and policy block all operations consistently",
+			seed: func(t *testing.T, s *Store, opID string) {
+				_ = s.SetAccessApplication(ctx, opID, protectedApp("priv.example.com", "web", "team"))
+				_ = s.SetAccessPolicy(ctx, opID, AccessPolicy{AccountID: "acct-1", Name: "team", PolicyID: "pol-1", Created: true})
+			},
+			wantBlock: true,
+			wantSum:   "1 Access application, 1 Access policy",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := testStore(t)
+			pol := cloudflare.CredentialPolicy{
+				AccountID: "acct-1",
+				Policies:  []cloudflare.Policy{{Resource: "com.cloudflare.api.account.acct-1", GroupIDs: []string{"10000000000000000000000000000001"}}},
+			}
+			if err := s.InstallCloudflareCredential(ctx, Actor{ID: "admin", Name: "Alice"}, CloudflareChange{
+				SecretName: "CF_TOKEN", ExpectedRevision: 0, AttemptID: "att-shared-init",
+				Candidate: CloudflareToken{ID: "tok-1", Name: "kedgr-1", AccountID: "acct-1", ClientID: "c1", CreatedByKedgr: true, AccessPermissions: true, Policy: pol, PolicyHash: pol.Hash(), CreatedAt: time.Now().UTC()},
+			}, []byte("secret-1")); err != nil {
+				t.Fatal(err)
+			}
+
+			op := openIngressOp(t, s, "seed-shared")
+			if err := s.SetIngress(ctx, op.ID, IngressState{AccountID: "acct-1", APITokenSecret: "CF_TOKEN", TunnelID: "tun-1", TunnelName: "demo"}); err != nil {
+				t.Fatal(err)
+			}
+			tc.seed(t, s, op.ID)
+
+			// 1. ClearIngress uses accessOutstanding -> same decision.
+			clearErr := s.ClearIngress(ctx, op.ID)
+			if tc.wantBlock && !errors.Is(clearErr, errAccessOutstanding) {
+				t.Fatalf("ClearIngress = %v, want errAccessOutstanding", clearErr)
+			}
+			if !tc.wantBlock && clearErr != nil {
+				t.Fatalf("ClearIngress = %v, want nil", clearErr)
+			}
+			if err := s.Finish(ctx, op.ID, Outcome{State: "succeeded"}); err != nil {
+				t.Fatal(err)
+			}
+
+			// 2. Status helpers agree.
+			outBool, err := s.CloudflareAccessOutstanding(ctx)
+			if err != nil || outBool != tc.wantBlock {
+				t.Fatalf("CloudflareAccessOutstanding = %v (%v), want %v", outBool, err, tc.wantBlock)
+			}
+			outSum, err := s.CloudflareAccessOutstandingSummary(ctx)
+			if err != nil || outSum != tc.wantSum {
+				t.Fatalf("CloudflareAccessOutstandingSummary = %q (%v), want %q", outSum, err, tc.wantSum)
+			}
+
+			// 3. Permission reduction agrees.
+			redErr := s.InstallCloudflareCredential(ctx, Actor{ID: "admin", Name: "Alice"}, CloudflareChange{
+				SecretName: "CF_TOKEN", ExpectedRevision: 1, AttemptID: "att-shared-red",
+				Candidate: CloudflareToken{ID: "tok-2", Name: "kedgr-2", AccountID: "acct-1", ClientID: "c1", CreatedByKedgr: true, AccessPermissions: false, Policy: pol, PolicyHash: pol.Hash(), CreatedAt: time.Now().UTC()},
+			}, []byte("secret-2"))
+			if tc.wantBlock && (!errors.Is(redErr, ErrCloudflareAccessUnsupported) || !strings.Contains(redErr.Error(), tc.wantSum)) {
+				t.Fatalf("reduction = %v, want ErrCloudflareAccessUnsupported with %q", redErr, tc.wantSum)
+			}
+			if !tc.wantBlock && redErr != nil {
+				t.Fatalf("reduction = %v, want nil", redErr)
+			}
+		})
+	}
+}
