@@ -23,18 +23,84 @@ empty_dir="$work/empty"
 checkout="$work/checkout"
 mkdir -p "$empty_dir" "$checkout/.kedgr" || exit 1
 manual_file="$work/manual-token"
+mon_bin="$work/kedgr-mon"
+mon_events="$work/monitor-events.jsonl"
 cf_pid="$RUN/fakecloudflare-138.pid"
 cf_log="$LOG/fakecloudflare-138.log"
 
 login_pid=""
 fake_started=""
 agent_changed=""
+mon_agent_started=""
 state_moved=""
 web_deployed=""
 ingress_applied=""
 image_imported=""
 
 die() { fail "$1" "${2:-}"; finish; }
+
+start_mon_agent() { BIN="$mon_bin" start_agent; }
+stop_mon_agent() { BIN="$mon_bin" stop_agent; }
+
+build_monitor_overlay_agent() {
+  local build_home
+  build_home=$(getent passwd "$(id -u)" | cut -d: -f6) || return 1
+  [ -n "$build_home" ] || return 1
+  python3 - "$SRC" "$work" "$mon_events" <<'PYMON' || return 1
+import json
+from pathlib import Path
+import sys
+
+src, work_dir, events_path = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+overlay = {}
+
+cred_src = src / "internal/agent/credentialchecks.go"
+cred_text = cred_src.read_text(encoding="utf-8")
+before_interval = "\tcredentialInterval = 10 * time.Minute"
+after_interval = "\tcredentialInterval = time.Second"
+assert cred_text.count(before_interval) == 1, "credentialInterval not found"
+cred_dst = work_dir / "credentialchecks.go"
+cred_dst.write_text(cred_text.replace(before_interval, after_interval, 1), encoding="utf-8")
+overlay[str(cred_src)] = str(cred_dst)
+
+mon_src = src / "internal/monitor/monitor.go"
+mon_text = mon_src.read_text(encoding="utf-8")
+changes = {
+    '"errors"': '"encoding/json"\n\t"errors"\n\t"os"',
+    '\t\tm.notify(ctx, t, now, changes)\n': f'''\t\tm.notify(ctx, t, now, changes)
+\t\tif t.name == "cloudflare_token" {{
+\t\t\tm.mu.Lock()
+\t\t\tcurState, curDetail, curStreak := t.cur.State, t.cur.Detail, t.streak
+\t\t\tm.mu.Unlock()
+\t\t\tf, err := os.OpenFile({json.dumps(events_path)}, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+\t\t\tif err != nil {{ panic(err) }}
+\t\t\tencErr := json.NewEncoder(f).Encode(map[string]any{{
+\t\t\t\t"name": t.name,
+\t\t\t\t"raw_state": res.State,
+\t\t\t\t"stored_state": curState,
+\t\t\t\t"stored_detail": curDetail,
+\t\t\t\t"streak": curStreak,
+\t\t\t}})
+\t\t\tcloseErr := f.Close()
+\t\t\tif encErr != nil {{ panic(encErr) }}
+\t\t\tif closeErr != nil {{ panic(closeErr) }}
+\t\t}}
+''',
+}
+for before, after in changes.items():
+    assert mon_text.count(before) == 1, before
+    mon_text = mon_text.replace(before, after, 1)
+mon_dst = work_dir / "monitor.go"
+mon_dst.write_text(mon_text, encoding="utf-8")
+overlay[str(mon_src)] = str(mon_dst)
+
+(work_dir / "overlay.json").write_text(json.dumps({"Replace": overlay}), encoding="utf-8")
+PYMON
+  (
+    cd "$SRC" || exit 1
+    HOME="$build_home" CGO_ENABLED=0 "$GO" build -buildvcs=false -overlay "$work/overlay.json" -o "$mon_bin" ./cmd/kedgr
+  )
+}
 
 connector_tasks_gone() {
   local inventory
@@ -54,6 +120,9 @@ cleanup() {
   fi
   if [ -n "$web_deployed" ]; then
     adm remove "$app" >/dev/null 2>&1 || :
+  fi
+  if [ -n "$mon_agent_started" ]; then
+    stop_mon_agent >/dev/null 2>&1 || :
   fi
   if [ -n "$state_moved" ] && [ -d "$RUN/state.live" ]; then
     stop_agent >/dev/null 2>&1 || :
@@ -109,6 +178,8 @@ addr=$(sed -En "s/$serving/\1/p" "$cf_log" | head -n 1)
 
 cloudflare_oauth_runtime "http://$addr" files "http://127.0.0.1:0/oauth/callback" || die "configure lifecycle OAuth runtime"
 
+build_monitor_overlay_agent || die "build monitor overlay agent"
+
 stop_agent || die "stop agent before configuring fake Cloudflare"
 cp -a "$RUN/state" "$RUN/state.live" || die "backup live state"
 state_moved=1
@@ -116,7 +187,8 @@ agent_changed=1
 jq --arg url "http://$addr/client/v4" '.cloudflare_api_url = $url' "$RUN/agent.json" >"$RUN/agent.json.new" || die "update agent.json"
 chmod 600 "$RUN/agent.json.new"
 mv -f "$RUN/agent.json.new" "$RUN/agent.json"
-start_agent >/dev/null || die "start agent with fake Cloudflare"
+start_mon_agent >/dev/null || die "start agent with fake Cloudflare"
+mon_agent_started=1
 pass "agent running with fake Cloudflare"
 
 cfg="$work/config.json"
@@ -223,6 +295,20 @@ fi
 
 # 10. Doctor and monitoring against active, near-expiry, disabled, and unavailable
 #     fixture credentials, waiting for observed check events (never sleeps).
+monitor_eval_count() {
+  if [ -f "$mon_events" ]; then
+    wc -l <"$mon_events" | tr -d ' '
+  else
+    echo 0
+  fi
+}
+
+monitor_events_after() {
+  local start=$1
+  [ -f "$mon_events" ] || return 1
+  tail -n "+$((start + 1))" "$mon_events" | jq -s '.'
+}
+
 check_monitor_state() {
   local want_state=$1 want_substr=${2:-} rows
   rows=$(adm checks --json 2>/dev/null) || return 1
@@ -231,7 +317,54 @@ check_monitor_state() {
   ' <<<"$rows" >/dev/null
 }
 
-wait_for "monitor observes active cloudflare_token check" check_monitor_state "ok" "accepted" || die "monitor did not observe ok cloudflare_token"
+monitor_eval_reached() {
+  local start=$1 want_state=$2 want_substr=${3:-} evs
+  evs=$(monitor_events_after "$start") || return 1
+  jq -e --arg st "$want_state" --arg sub "$want_substr" '
+    any(.[]; .stored_state == $st and ($sub == "" or (.stored_detail | contains($sub))))
+  ' <<<"$evs" >/dev/null || return 1
+  check_monitor_state "$want_state" "$want_substr"
+}
+
+assert_two_failure_threshold() {
+  local label=$1 start=$2 want_raw=$3 evs
+  evs=$(monitor_events_after "$start") || { fail "$label two-failure threshold" "no monitor events"; return 1; }
+  if jq -e --arg raw "$want_raw" '
+    ([to_entries[] | select(.value.raw_state == $raw and .value.streak == 1 and .value.stored_state == "ok") | .key] | first) as $first_ok |
+    ([to_entries[] | select(.value.raw_state == $raw and .value.streak >= 2 and .value.stored_state == $raw) | .key] | first) as $second_changed |
+    ($first_ok != null and $second_changed != null and $first_ok < $second_changed)
+  ' <<<"$evs" >/dev/null; then
+    pass "$label respected two-failure monitor threshold"
+  else
+    fail "$label two-failure threshold" "$evs"
+  fi
+}
+
+patch_managed_token() {
+  local status=$1 exp=${2:-} body
+  if [ -n "$exp" ]; then
+    body=$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback" --arg a "$acct_id" --arg id "$child_id" --arg st "$status" --arg exp "$exp" '{
+      client_id: $cid,
+      grant_id: "grant-138-patch",
+      redirect_uri: $cb,
+      scopes: ["account-settings.read","zone.read","account-api-tokens.write","argotunnel.write","dns.write","offline_access"],
+      accounts: [$a],
+      token_fixtures: [{account_id: $a, id: $id, status: $st, expires_on: $exp}]
+    }') || return 1
+  else
+    body=$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback" --arg a "$acct_id" --arg id "$child_id" --arg st "$status" '{
+      client_id: $cid,
+      grant_id: "grant-138-patch",
+      redirect_uri: $cb,
+      scopes: ["account-settings.read","zone.read","account-api-tokens.write","argotunnel.write","dns.write","offline_access"],
+      accounts: [$a],
+      token_fixtures: [{account_id: $a, id: $id, status: $st, expires_on: ""}]
+    }') || return 1
+  fi
+  curl_local -f -X POST -H 'Content-Type: application/json' -d "$body" "http://$addr/_fake/oauth" >/dev/null
+}
+
+wait_for "monitor observes active cloudflare_token check" monitor_eval_reached 0 "ok" "accepted" || die "monitor did not observe ok cloudflare_token"
 pass "monitoring observed active managed cloudflare_token check"
 
 doc_active=$(adm doctor --json 2>"$work/doc-active.err"); code=$?
@@ -242,17 +375,14 @@ else
   fail "doctor active managed credential" "$doc_active"
 fi
 
-# Near-expiry (5 days out): doctor warns with managed rotate guidance.
+# Near-expiry (5 days out): monitor (after 2 evaluations) and doctor warn with managed rotate guidance.
 near_exp=$(date -u -d '+5 days' '+%Y-%m-%dT%H:%M:%SZ')
-curl_local -f -X POST -H 'Content-Type: application/json' \
-  -d "$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback" --arg a "$acct_id" --arg id "$child_id" --arg exp "$near_exp" '{
-    client_id: $cid,
-    grant_id: "grant-138-patch",
-    redirect_uri: $cb,
-    scopes: ["account-settings.read","zone.read","account-api-tokens.write","argotunnel.write","dns.write","offline_access"],
-    accounts: [$a],
-    token_fixtures: [{account_id: $a, id: $id, status: "active", expires_on: $exp}]
-  }')" "http://$addr/_fake/oauth" >/dev/null || die "set near expiry on managed token"
+eval_before=$(monitor_eval_count)
+patch_managed_token "active" "$near_exp" || die "set near expiry on managed token"
+
+wait_for "monitor observes near-expiry warning" monitor_eval_reached "$eval_before" "warning" "kedgr cloudflare rotate --context $PROJECT/$ENVN" || die "monitor did not transition to near-expiry warning"
+assert_two_failure_threshold "near-expiry" "$eval_before" "warning"
+pass "monitoring observed near-expiry warning with rotate --context guidance"
 
 doc_near=$(adm doctor --json 2>"$work/doc-near.err"); code=$?
 expect_code "doctor --json with near-expiry managed credential" 0 "$code" "$doc_near$(cat "$work/doc-near.err")"
@@ -266,16 +396,18 @@ else
   fail "doctor near-expiry managed credential" "$doc_near"
 fi
 
-# Disabled credential: doctor reports refusal with managed rotate guidance.
-curl_local -f -X POST -H 'Content-Type: application/json' \
-  -d "$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback" --arg a "$acct_id" --arg id "$child_id" '{
-    client_id: $cid,
-    grant_id: "grant-138-patch",
-    redirect_uri: $cb,
-    scopes: ["account-settings.read","zone.read","account-api-tokens.write","argotunnel.write","dns.write","offline_access"],
-    accounts: [$a],
-    token_fixtures: [{account_id: $a, id: $id, status: "disabled"}]
-  }')" "http://$addr/_fake/oauth" >/dev/null || die "disable managed token"
+# Recover to active before testing disabled so the two-failure threshold starts cleanly from ok.
+eval_before=$(monitor_eval_count)
+patch_managed_token "active" "" || die "restore active before disabled test"
+wait_for "monitor recovers to ok before disabled test" monitor_eval_reached "$eval_before" "ok" "accepted" || die "monitor did not recover to ok before disabled test"
+
+# Disabled credential: monitor (after 2 evaluations) and doctor report refusal with managed rotate guidance.
+eval_before=$(monitor_eval_count)
+patch_managed_token "disabled" "" || die "disable managed token"
+
+wait_for "monitor observes disabled critical state" monitor_eval_reached "$eval_before" "critical" "kedgr cloudflare rotate --context $PROJECT/$ENVN" || die "monitor did not transition to disabled critical"
+assert_two_failure_threshold "disabled" "$eval_before" "critical"
+pass "monitoring observed disabled credential refusal with rotate --context guidance"
 
 doc_dis=$(adm doctor --json 2>"$work/doc-dis.err"); code=$?
 expect_code "doctor --json with disabled managed credential" 0 "$code" "$doc_dis$(cat "$work/doc-dis.err")"
@@ -289,20 +421,20 @@ else
   fail "doctor disabled managed credential" "$doc_dis"
 fi
 
-# Restore active unlimited credential and arm 503 outage on tokens_verify.
-curl_local -f -X POST -H 'Content-Type: application/json' \
-  -d "$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback" --arg a "$acct_id" --arg id "$child_id" '{
-    client_id: $cid,
-    grant_id: "grant-138-patch",
-    redirect_uri: $cb,
-    scopes: ["account-settings.read","zone.read","account-api-tokens.write","argotunnel.write","dns.write","offline_access"],
-    accounts: [$a],
-    token_fixtures: [{account_id: $a, id: $id, status: "active", expires_on: ""}]
-  }')" "http://$addr/_fake/oauth" >/dev/null || die "restore active managed token"
+# Restore active unlimited credential, wait for monitor recovery, then arm sustained 503 outage on tokens_verify.
+eval_before=$(monitor_eval_count)
+patch_managed_token "active" "" || die "restore active managed token"
+wait_for "monitor recovers to ok before outage test" monitor_eval_reached "$eval_before" "ok" "accepted" || die "monitor did not recover to ok before outage"
 
-curl_local -f -X POST -H 'Content-Type: application/json' \
-  -d "$(jq -cn --arg a "$acct_id" '{operation:"tokens_verify", account_id:$a, phase:"before", mode:"status", status:503}')" \
-  "http://$addr/_fake/faults" >/dev/null || die "arm 503 verify outage"
+eval_before=$(monitor_eval_count)
+outage_fault=$(jq -cn --arg a "$acct_id" '{operation:"tokens_verify", account_id:$a, phase:"before", mode:"status", status:503}') || die "build outage fault"
+for _ in $(seq 1 20); do
+  curl_local -f -X POST -H 'Content-Type: application/json' -d "$outage_fault" "http://$addr/_fake/faults" >/dev/null || die "arm 503 verify outage"
+done
+
+wait_for "monitor observes unavailable unknown state" monitor_eval_reached "$eval_before" "unknown" "could not be asked:" || die "monitor did not transition to unavailable unknown"
+assert_two_failure_threshold "unavailable" "$eval_before" "unknown"
+pass "monitoring observed unavailable verify as unknown without treating it as refusal"
 
 doc_unavail=$(adm doctor --json 2>"$work/doc-unavail.err"); code=$?
 expect_code "doctor --json with unavailable Cloudflare verify" 0 "$code" "$doc_unavail$(cat "$work/doc-unavail.err")"
@@ -315,6 +447,12 @@ if jq -e '
 else
   fail "doctor unavailable verify" "$doc_unavail"
 fi
+
+# Clear remaining outage faults and verify both monitor and doctor recover to accepted.
+eval_before=$(monitor_eval_count)
+curl_local -f -X DELETE "http://$addr/_fake/faults" >/dev/null || die "clear verify outage faults"
+wait_for "monitor recovers to accepted after outage" monitor_eval_reached "$eval_before" "ok" "accepted" || die "monitor did not recover after outage"
+pass "monitoring recovered to ok after Cloudflare verify outage cleared"
 
 doc_ok=$(adm doctor --json 2>"$work/doc-ok.err"); code=$?
 expect_code "doctor --json recovers after outage clears" 0 "$code" "$doc_ok$(cat "$work/doc-ok.err")"
@@ -383,6 +521,10 @@ if jq -e 'any(.checks[]; .name == "cloudflare_token" and .ok == true and .detail
 else
   fail "post-logout doctor check" "$doc_post"
 fi
+
+eval_before=$(monitor_eval_count)
+wait_for "monitor evaluates cloudflare_token after local OAuth logout" monitor_eval_reached "$eval_before" "ok" "accepted" || die "monitor did not evaluate cloudflare_token after logout"
+pass "monitoring continues evaluating cloudflare_token after local OAuth logout"
 
 calls=$(curl_local -f "http://$addr/_fake/calls") || die "read fake calls after post-logout checks"
 if jq -e '[.[] | select(.Operation == "authorize" or .Operation == "exchange" or .Operation == "refresh" or .Operation == "revoke")] | length == 0' <<<"$calls" >/dev/null; then
