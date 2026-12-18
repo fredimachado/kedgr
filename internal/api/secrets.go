@@ -11,10 +11,11 @@ import (
 )
 
 type SecretRequest struct {
-	DryRun   *bool   `json:"dry_run,omitempty"`
-	Name     *string `json:"name,omitempty"`
-	Registry *string `json:"registry,omitempty"`
-	Value    *string `json:"value,omitempty"`
+	DryRun     *bool                   `json:"dry_run,omitempty"`
+	Name       *string                 `json:"name,omitempty"`
+	Registry   *string                 `json:"registry,omitempty"`
+	Value      *string                 `json:"value,omitempty"`
+	Cloudflare *CloudflareSecretChange `json:"cloudflare,omitempty"`
 }
 
 type SecretInfo struct {
@@ -23,12 +24,13 @@ type SecretInfo struct {
 }
 
 type SecretPlan struct {
-	Action        string    `json:"action"`
-	Exists        bool      `json:"exists"`
-	Name          string    `json:"name"`
-	Registry      *string   `json:"registry,omitempty"`
-	Services      *[]string `json:"services,omitempty"`
-	ServicesError string    `json:"services_error,omitempty"`
+	Action        string                `json:"action"`
+	Exists        bool                  `json:"exists"`
+	Name          string                `json:"name"`
+	Registry      *string               `json:"registry,omitempty"`
+	Services      *[]string             `json:"services,omitempty"`
+	ServicesError string                `json:"services_error,omitempty"`
+	Cloudflare    *CloudflareSecretPlan `json:"cloudflare,omitempty"`
 }
 
 type SecretSetResult struct {
@@ -36,6 +38,7 @@ type SecretSetResult struct {
 	Registry      string             `json:"registry,omitempty"`
 	Services      *[]RegistryRefresh `json:"services,omitempty"`
 	ServicesError string             `json:"services_error,omitempty"`
+	Cloudflare    *CloudflareReceipt `json:"cloudflare,omitempty"`
 }
 
 // RegistryRefresh says what happened to one service when a registry password was replaced.

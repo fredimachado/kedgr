@@ -74,6 +74,7 @@ func TestAgentJSONMemberOwnership(t *testing.T) {
 		"cli/deployall.go:deployAllEntry:tag:state":                1,
 		"cli/update.go:updateReport:tag:ok":                        1,
 		"cli/update.go:updateReport:tag:status":                    1,
+		"cli/update.go:updateReport:tag:current":                   1,
 		"cli/update.go:updateReport:tag:version":                   1,
 		"cli/update.go:updateReport:tag:path":                      1,
 		"cli/update.go:updateReport:tag:previous":                  1,
@@ -140,6 +141,7 @@ func TestAgentJSONMemberOwnership(t *testing.T) {
 		"cli/alias.go:commandSummaries:map key:token":       1,
 		"cli/alias.go:commandSummaries:map key:version":     1,
 		// CLI subcommands and operation state values.
+		"cli/context.go:contextCommands:map key:current":           1,
 		"cli/context.go:contextCommands:map key:remove":            1,
 		"cli/cloudflare.go:cloudflareCommands:map key:status":      1,
 		"cli/deploy.go:changeKey:switch:ingress":                   1,
