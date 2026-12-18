@@ -982,5 +982,36 @@ func TestCloudflareStatusReportsLocalAuthProviderCheckAndRequiredPermissions(t *
 		if docRen["local_authentication"] != "renewal_failed" || docRen["provider_verification"] != "unchecked_offline" {
 			t.Fatalf("renewal failed JSON = %v, want local_authentication=renewal_failed provider_verification=unchecked_offline", docRen)
 		}
+
+		// 4. Discovery-only login (signed in without account-api-tokens.write): distinct from offline in text and JSON.
+		discScopes, err := cfoauth.ProfileScopes("discovery")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = setupCloudflareOAuthFixture(t, discScopes, []string{accountID}, func(f *cftest.OAuthFake) {
+			f.AddAccount(accountID, "Shop").AddZone("example.com")
+		})
+		_, cfgDisc := makeManagedAgent(t, "zone-shop-1", "tok-disc-1")
+		code, txtDisc, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfgDisc)
+		if code != 0 || errs != "" {
+			t.Fatalf("discovery-only text exit=%d err=%q", code, errs)
+		}
+		if strings.Contains(txtDisc, "offline") ||
+			!strings.Contains(txtDisc, "Local auth     signed in (missing scope to verify tokens: run kedgr cloudflare login again)") ||
+			!strings.Contains(txtDisc, "Provider check unchecked (missing account-api-tokens.write scope") {
+			t.Fatalf("discovery-only text must distinguish missing scope from offline:\n%s", txtDisc)
+		}
+
+		code, jsDisc, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfgDisc, "--json")
+		if code != 0 || errs != "" {
+			t.Fatalf("discovery-only json exit=%d err=%q", code, errs)
+		}
+		var docDisc map[string]any
+		if err := json.Unmarshal([]byte(jsDisc), &docDisc); err != nil {
+			t.Fatalf("decode discovery JSON: %v", err)
+		}
+		if docDisc["local_authentication"] != "signed_in_missing_scope" || docDisc["provider_verification"] != "unchecked_missing_scope" {
+			t.Fatalf("discovery-only JSON local_authentication=%v provider_verification=%v, want signed_in_missing_scope / unchecked_missing_scope", docDisc["local_authentication"], docDisc["provider_verification"])
+		}
 	})
 }

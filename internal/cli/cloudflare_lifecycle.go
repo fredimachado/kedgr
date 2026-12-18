@@ -195,6 +195,9 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 
 	prov := verifyManagedTokenWithOAuth(ctx, localAuth, cur, st.RequiredZoneIDs, needsDNS)
 	res.providerVerification = prov.state
+	if prov.state == "unchecked_missing_scope" {
+		res.localAuth = "signed_in_missing_scope"
+	}
 	res.metadataDiscrepancies = append(res.metadataDiscrepancies, prov.metadataDiscrepancies...)
 	for _, perm := range writePerms {
 		switch prov.rights[perm] {
@@ -323,8 +326,11 @@ func inspectLocalCloudflareAuth(ctx context.Context, acquireGrant bool) (localCl
 }
 
 func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareAuth, cur *api.CloudflareTokenMetadata, requiredZones []string, needsDNS bool) providerTokenComparison {
-	if !localAuth.ok || !slices.Contains(localAuth.grant.Scopes, "account-api-tokens.write") {
+	if !localAuth.ok {
 		return providerTokenComparison{state: "unchecked_offline"}
+	}
+	if !slices.Contains(localAuth.grant.Scopes, "account-api-tokens.write") {
+		return providerTokenComparison{state: "unchecked_missing_scope"}
 	}
 	opClient := cloudflareAPIClient(localAuth.rt, localAuth.grant.AccessToken)
 	liveTok, err := opClient.AccountToken(ctx, cur.AccountID, cur.ID)
@@ -713,6 +719,8 @@ func formatLocalCloudflareAuth(state string) string {
 	switch state {
 	case "signed_in":
 		return "signed in"
+	case "signed_in_missing_scope":
+		return "signed in (missing scope to verify tokens: run kedgr cloudflare login again)"
 	case "signed_out":
 		return "signed out"
 	case "store_unavailable":
@@ -734,6 +742,8 @@ func formatProviderVerification(state string) string {
 		return "metadata mismatch"
 	case "unchecked_offline":
 		return "unchecked (offline)"
+	case "unchecked_missing_scope":
+		return "unchecked (missing account-api-tokens.write scope: run kedgr cloudflare login again)"
 	case "unavailable":
 		return "unavailable (provider readback failed)"
 	default:
