@@ -108,10 +108,10 @@ login_pid=""
 out1=$(cat "$work/out1")
 err1=$(cat "$work/err1")
 expect_code "headless JSON login succeeds" 0 "$code" "$out1$err1"
-if jq -e '.state == "session_only" and .persistent == false and (.granted | length == 6) and (.account_count == null)' <<<"$out1" >/dev/null; then
-  pass "JSON result reports session-only login without account count"
+if jq -e '.state == "signed_in" and .persistent == true and .storage == "test file store" and (.granted | length == 6) and (.account_count == null)' <<<"$out1" >/dev/null; then
+  pass "JSON result reports saved login without account count"
 else
-  fail "JSON result reports session-only login without account count" "$out1"
+  fail "JSON result reports saved login without account count" "$out1"
 fi
 expect_not_contains "stdout contains no access token" "$out1" "fake-access-"
 expect_not_contains "stdout contains no refresh token" "$out1" "fake-refresh-"
@@ -153,7 +153,7 @@ code=$?
 login_pid=""
 out2=$(cat "$work/out2")
 expect_code "login succeeds after invalid callbacks" 0 "$code" "$out2"
-expect_contains "text login reports session-only mode" "$out2" "Session-only authentication"
+expect_contains "text login reports persistent storage" "$out2" "Session saved in test file store."
 exchanges=$(count_exchanges) || die "count exchanges after step 4a"
 expect_eq "exactly one exchange after invalid callbacks" "1" "$exchanges"
 
