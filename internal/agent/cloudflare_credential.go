@@ -64,17 +64,19 @@ func (rt *routeRuntime) handleCloudflareCredential(call routeCall) {
 	case cred.Current != nil:
 		status.Mode = "managed"
 		status.SecretName = cred.SecretName
-		if cred.Previous != nil {
-			status.ActionRequired = "retire_previous"
-		}
 		tunnelName := ""
 		if ingress != nil {
 			tunnelName = ingress.TunnelName
 		}
 		checks, allOK, hardFail := rt.probeStoredManagedCredential(ctx, cred.SecretName, *cred.Current, tunnelName)
 		status.Checks = checks
-		if !allOK && hardFail && status.ActionRequired == "" {
+		switch {
+		case allOK && cred.Previous != nil:
+			status.ActionRequired = "retire_previous"
+		case !allOK && hardFail:
 			status.ActionRequired = "reinstall"
+		case !allOK && cred.Previous != nil:
+			status.ActionRequired = "verify_replacement"
 		}
 	case cred.Previous != nil:
 		status.Mode = "pending"

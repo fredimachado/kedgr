@@ -939,3 +939,95 @@ func TestCloudflareFailurePreservesStickyState(t *testing.T) {
 		t.Fatalf("sticky routes changed: %+v %v", routes, err)
 	}
 }
+
+func TestCloudflareStatusWithholdsRetirementWhenReplacementUnverified(t *testing.T) {
+	e := newCFTestEnv(t, false)
+	exp := time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)
+
+	first, firstMeta := e.issueChild("kedgr-f3-1", e.policy, &exp)
+	if w := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", first.Value, 0, "att-f3-1", firstMeta, false)); w.Code != http.StatusOK {
+		t.Fatalf("initial install: %d %s", w.Code, w.Body.String())
+	}
+
+	second, secondMeta := e.issueChild("kedgr-f3-2", e.policy, &exp)
+
+	var mode string // "", "fail-2nd-verify", "unavailable", "refused"
+	verifySeen := 0
+	var baseMux http.ServeMux
+	e.fake.Register(&baseMux)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens/verify") && r.Header.Get("Authorization") == "Bearer "+second.Value {
+			switch mode {
+			case "fail-2nd-verify":
+				verifySeen++
+				if verifySeen == 2 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":503,"message":"readback unavailable"}]}`))
+					return
+				}
+			case "unavailable":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":503,"message":"provider unavailable"}]}`))
+				return
+			case "refused":
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":1000,"message":"invalid token"}]}`))
+				return
+			}
+		}
+		baseMux.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+	e.f.cfg.CloudflareAPIURL = proxy.URL + "/client/v4"
+	e.f.ctrl.CloudflareURL = e.f.cfg.CloudflareAPIURL
+	e.f.h = NewDeploymentHandler(e.f.cfg, nil, nil, e.f.ctrl)
+
+	// Commit replacement whose post-commit readback fails, leaving Current=second and Previous=first.
+	mode = "fail-2nd-verify"
+	wInst := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", second.Value, 1, "att-f3-2", secondMeta, false))
+	if wInst.Code != http.StatusBadGateway {
+		t.Fatalf("install with readback failure: got %d %s, want 502", wInst.Code, wInst.Body.String())
+	}
+
+	// 1. Replacement fails fresh verification (401 refused): must NOT instruct retire_previous.
+	mode = "refused"
+	wRefused := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
+	if wRefused.Code != http.StatusOK {
+		t.Fatalf("status when refused: %d %s", wRefused.Code, wRefused.Body.String())
+	}
+	var stRefused api.CloudflareCredentialStatus
+	if err := strictjson.Unmarshal(wRefused.Body.Bytes(), &stRefused); err != nil {
+		t.Fatal(err)
+	}
+	if stRefused.ActionRequired == "retire_previous" || stRefused.ActionRequired != "reinstall" {
+		t.Fatalf("action_required when replacement refused = %q, want reinstall (never retire_previous)", stRefused.ActionRequired)
+	}
+
+	// 2. Provider unavailable (503): must NOT instruct retire_previous.
+	mode = "unavailable"
+	wUnavail := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
+	if wUnavail.Code != http.StatusOK {
+		t.Fatalf("status when unavailable: %d %s", wUnavail.Code, wUnavail.Body.String())
+	}
+	var stUnavail api.CloudflareCredentialStatus
+	if err := strictjson.Unmarshal(wUnavail.Body.Bytes(), &stUnavail); err != nil {
+		t.Fatal(err)
+	}
+	if stUnavail.ActionRequired == "retire_previous" || stUnavail.ActionRequired != "verify_replacement" {
+		t.Fatalf("action_required when provider unavailable = %q, want verify_replacement (never retire_previous)", stUnavail.ActionRequired)
+	}
+
+	// 3. Once every fresh check succeeds, status recommends retire_previous.
+	mode = ""
+	wOK := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("status when healthy: %d %s", wOK.Code, wOK.Body.String())
+	}
+	var stOK api.CloudflareCredentialStatus
+	if err := strictjson.Unmarshal(wOK.Body.Bytes(), &stOK); err != nil {
+		t.Fatal(err)
+	}
+	if stOK.ActionRequired != "retire_previous" {
+		t.Fatalf("action_required when all checks ok = %q, want retire_previous", stOK.ActionRequired)
+	}
+}
