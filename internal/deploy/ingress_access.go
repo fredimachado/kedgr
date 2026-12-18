@@ -1453,9 +1453,13 @@ func (s *ingressSync) finishAccess(ctx context.Context, work accessWork) error {
 	return nil
 }
 
-// protectsHost reports whether a covers the whole of hostname, by a destination or an older domain field.
+// protectsHost reports whether a, a self-hosted application, covers the whole of hostname, by a public destination or an
+// older domain field. A private destination guards a network target, not the hostname's public route.
 func protectsHost(a cloudflare.AccessApp, hostname string) bool {
-	return slices.ContainsFunc(a.Destinations, func(d cloudflare.AccessDestination) bool { return d.URI == hostname }) ||
+	if a.Type != "self_hosted" {
+		return false
+	}
+	return slices.ContainsFunc(a.Destinations, func(d cloudflare.AccessDestination) bool { return d.Type == "public" && d.URI == hostname }) ||
 		a.Domain == hostname || slices.Contains(a.SelfHostedDomains, hostname)
 }
 
