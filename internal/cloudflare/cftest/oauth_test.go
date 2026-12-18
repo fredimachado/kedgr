@@ -884,4 +884,15 @@ func TestOAuthFakeRoutesAccessWithChildPermissions(t *testing.T) {
 			t.Fatalf("apps-only child GET access/%s = %d, want 200", ep, st)
 		}
 	}
+
+	// Account-level FailRequests applies to child requests (method-specific) without breaking reads.
+	acct := f.AddAccount("account-a", "Account A")
+	acct.FailRequests("POST", "/accounts/account-a/access/policies", 403)
+	if st, _ := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/access/policies", bothVal, ""); st != 200 {
+		t.Fatalf("child GET access/policies under POST fault = %d, want 200", st)
+	}
+	if st, _ := oauthRequest(t, srv, "POST", "/client/v4/accounts/account-a/access/policies", bothVal, `{"name":"p","decision":"allow","include":[]}`); st != 403 {
+		t.Fatalf("child POST access/policies under POST fault = %d, want 403", st)
+	}
+	acct.ClearFailures()
 }

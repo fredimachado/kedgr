@@ -851,6 +851,11 @@ func (f *OAuthFake) api(w http.ResponseWriter, r *http.Request, t oauthTarget) {
 	request.Header.Set("Authorization", "Bearer "+a.resources.Token)
 	a.resources.mu.Lock()
 	defer a.resources.mu.Unlock()
+	if status := a.resources.faulted(request); status != 0 {
+		a.resources.note(request, "injected_failure", fmt.Sprintf("HTTP %d", status))
+		writeFailure(w, status, 1000, "injected failure")
+		return
+	}
 	a.resources.serve(w, request)
 }
 
