@@ -593,3 +593,108 @@ func TestCloudflareDisconnectResumeRetriesDroppedDetach(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareDisconnectSanitizesHostileAgentResponses(t *testing.T) {
+	const (
+		msgCanary  = "SECRET_CANARY_DETACH_MSG"
+		depCanary  = "SECRET_CANARY_DEP_LABEL"
+		apIDCanary = "SECRET_CANARY_APPROVAL_ID"
+		kindCanary = "SECRET_CANARY_APPROVAL_KIND"
+	)
+
+	formats := []struct {
+		name string
+		args []string
+	}{
+		{name: "text", args: nil},
+		{name: "json", args: []string{"--json"}},
+	}
+
+	t.Run("detach refusal does not echo agent message", func(t *testing.T) {
+		for _, fmtCase := range formats {
+			t.Run(fmtCase.name, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				cfg, _, _, _, _, _ := rotateFixture(t, agent)
+				agent.credential.Dependencies = nil
+				agent.credential.RequiredZoneIDs = nil
+				agent.detachHook = func(_ string, _ api.SecretRequest, _ []byte) (int, []byte) {
+					b, _ := json.Marshal(api.Error{Code: "conflict", Message: msgCanary})
+					return http.StatusConflict, b
+				}
+
+				args := append([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, fmtCase.args...)
+				var out, errs bytes.Buffer
+				code := runCloudflareDisconnect(args, &out, &errs)
+				if code != 1 {
+					t.Fatalf("exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+				}
+				combined := out.String() + "\n" + errs.String()
+				if strings.Contains(combined, msgCanary) {
+					t.Fatalf("detach refusal echoed sensitive message %q:\n%s", msgCanary, combined)
+				}
+			})
+		}
+	})
+
+	t.Run("unknown dependency label is replaced by allowlisted fallback", func(t *testing.T) {
+		for _, fmtCase := range formats {
+			t.Run(fmtCase.name, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				cfg, _, _, _, _, _ := rotateFixture(t, agent)
+				agent.credential.Dependencies = []string{"ingress", depCanary}
+
+				args := append([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, fmtCase.args...)
+				var out, errs bytes.Buffer
+				code := runCloudflareDisconnect(args, &out, &errs)
+				if code != 1 {
+					t.Fatalf("exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+				}
+				combined := out.String() + "\n" + errs.String()
+				if strings.Contains(combined, depCanary) {
+					t.Fatalf("dependency refusal echoed hostile label %q:\n%s", depCanary, combined)
+				}
+				if !strings.Contains(combined, "another dependency") || !strings.Contains(combined, "ingress") {
+					t.Fatalf("expected allowlisted ingress and fallback label, got:\n%s", combined)
+				}
+			})
+		}
+	})
+
+	t.Run("hostile pending approval ID and kind are never echoed", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			approval api.ApprovalInfo
+		}{
+			{
+				name:     "hostile ID and kind",
+				approval: api.ApprovalInfo{ID: apIDCanary, Kind: kindCanary, Status: "pending"},
+			},
+			{
+				name:     "valid ID with hostile kind",
+				approval: api.ApprovalInfo{ID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: kindCanary, Status: "pending"},
+			},
+		}
+		for _, tc := range cases {
+			for _, fmtCase := range formats {
+				t.Run(tc.name+"/"+fmtCase.name, func(t *testing.T) {
+					agent := newFakeConnectAgent(t, "shop", "prod")
+					cfg, _, _, _, _, _ := rotateFixture(t, agent)
+					agent.credential.Dependencies = nil
+					agent.credential.RequiredZoneIDs = nil
+					agent.approvals = []api.ApprovalInfo{tc.approval}
+
+					args := append([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, fmtCase.args...)
+					var out, errs bytes.Buffer
+					code := runCloudflareDisconnect(args, &out, &errs)
+					if code != 1 {
+						t.Fatalf("exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+					}
+					combined := out.String() + "\n" + errs.String()
+					if strings.Contains(combined, apIDCanary) || strings.Contains(combined, kindCanary) {
+						t.Fatalf("pending approval refusal echoed hostile text:\n%s", combined)
+					}
+				})
+			}
+		}
+	})
+}

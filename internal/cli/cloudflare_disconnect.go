@@ -201,13 +201,16 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 			errors.New("an unfinished Cloudflare credential attempt exists for this environment; run with --resume first")
 	}
 
+	secrets := []string{target.agent.Token, f.confirm}
+
 	// Live dependency gate: refuse applied ingress, managed routes / adopted DNS cleanup,
 	// active connector dependencies, and tunnel token secret. Never invoke destroy or ingress.
 	if len(st.Dependencies) > 0 {
+		safeDeps := safeCloudflareDependencies(st.Dependencies)
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "blocked",
-				fmt.Sprintf("remove managed ingress and clean up dependencies (%s) before disconnecting %s", strings.Join(st.Dependencies, ", "), wantConfirm),
+				fmt.Sprintf("remove managed ingress and clean up dependencies (%s) before disconnecting %s", strings.Join(safeDeps, ", "), wantConfirm),
 				cloudflareOutcome{Installed: true}),
-			fmt.Errorf("cannot disconnect managed Cloudflare credential while dependencies remain: %s", strings.Join(st.Dependencies, ", "))
+			fmt.Errorf("cannot disconnect managed Cloudflare credential while dependencies remain: %s", strings.Join(safeDeps, ", "))
 	}
 
 	// Refuse unresolved protected-resource work (any pending approval on this environment).
@@ -227,10 +230,7 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 			apStateErr
 	}
 	if pending != nil {
-		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "blocked",
-				fmt.Sprintf("resolve pending approval %s (%s) before disconnecting %s", terminalSafe(pending.ID), terminalSafe(pending.Kind), wantConfirm),
-				cloudflareOutcome{Installed: true}),
-			fmt.Errorf("cannot disconnect managed Cloudflare credential while a pending approval remains (%s)", terminalSafe(pending.Kind))
+		return blockedPendingApprovalDisconnect(plan, wantConfirm, pending, secrets)
 	}
 
 	// Preview active credential, dependencies (none), and any kept tunnel record.
@@ -296,10 +296,7 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 			apStateErr
 	}
 	if pending != nil {
-		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "blocked",
-				fmt.Sprintf("resolve pending approval %s before disconnecting %s", terminalSafe(pending.ID), wantConfirm),
-				cloudflareOutcome{Installed: true}),
-			errors.New("cannot disconnect managed Cloudflare credential while a pending approval remains")
+		return blockedPendingApprovalDisconnect(plan, wantConfirm, pending, secrets)
 	}
 
 	// Persist durable local attempt synchronously BEFORE sending DELETE secrets/{name}.
@@ -330,7 +327,6 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 			errors.New("save local disconnect attempt before detaching credential")
 	}
 
-	secrets := []string{target.agent.Token, f.confirm}
 	return sendCloudflareDetach(ctx, agentHTTP, target, freshStatus, attemptDir, &attempt, f, out, secrets)
 }
 
@@ -481,10 +477,12 @@ func settleLostDetach(
 		target.status = fresh
 		return retireCloudflareTokenForCmd(ctx, target, fresh, attempt, f, out, "disconnect")
 	}
+	_ = cause
+	_ = secrets
 	return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
 			"run kedgr cloudflare disconnect --context "+wantConfirm+" --resume to reconcile detachment",
 			cloudflareOutcome{Installed: preDetachStatus.Current != nil}),
-		errors.New(redactCloudflareText("Cloudflare credential detachment outcome is uncertain: "+cause.Error(), secrets...))
+		errors.New("Cloudflare credential detachment outcome is uncertain") //nolint:staticcheck // Cloudflare is a proper name.
 }
 
 func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f cloudflareFlags, out, errout io.Writer) (cloudflarePlan, cloudflareOutcome, error) {
@@ -658,6 +656,39 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 		Installed: freshStatus.Current != nil,
 		Confirmed: freshStatus.Current != nil && allCloudflareChecksOK(freshStatus.Checks),
 	}, nil
+}
+
+func safeCloudflareDependencies(deps []string) []string {
+	if len(deps) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(deps))
+	seenUnknown := false
+	for _, dep := range deps {
+		switch dep {
+		case "ingress", "routes", "connector", "tunnel_token":
+			out = append(out, dep)
+		default:
+			if !seenUnknown {
+				out = append(out, "another dependency")
+				seenUnknown = true
+			}
+		}
+	}
+	return out
+}
+
+func blockedPendingApprovalDisconnect(plan cloudflarePlan, wantConfirm string, pending *api.ApprovalInfo, secrets []string) (cloudflarePlan, cloudflareOutcome, error) {
+	if !validSafeApprovalID(pending.ID, secrets) {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
+				"inspect approvals for "+wantConfirm+" before retrying kedgr cloudflare disconnect --context "+wantConfirm,
+				cloudflareOutcome{Installed: true}),
+			errors.New("agent approval inventory returned an invalid pending approval ID")
+	}
+	return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "blocked",
+			fmt.Sprintf("resolve pending approval %s before disconnecting %s", pending.ID, wantConfirm),
+			cloudflareOutcome{Installed: true}),
+		errors.New("cannot disconnect managed Cloudflare credential while a pending approval remains")
 }
 
 func firstPendingEnvironmentApproval(approvals []api.ApprovalInfo) (*api.ApprovalInfo, error) {
