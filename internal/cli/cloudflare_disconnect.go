@@ -219,7 +219,14 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 				cloudflareOutcome{Installed: true}),
 			errors.New("agent approval inventory could not be read before disconnect")
 	}
-	if pending := firstPendingEnvironmentApproval(approvals); pending != nil {
+	pending, apStateErr := firstPendingEnvironmentApproval(approvals)
+	if apStateErr != nil {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
+				"inspect approvals for "+wantConfirm+" before retrying kedgr cloudflare disconnect --context "+wantConfirm,
+				cloudflareOutcome{Installed: true}),
+			apStateErr
+	}
+	if pending != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "blocked",
 				fmt.Sprintf("resolve pending approval %s (%s) before disconnecting %s", terminalSafe(pending.ID), terminalSafe(pending.Kind), wantConfirm),
 				cloudflareOutcome{Installed: true}),
@@ -281,7 +288,14 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 				cloudflareOutcome{Installed: true}),
 			errors.New("agent approval inventory could not be read after confirmation")
 	}
-	if pending := firstPendingEnvironmentApproval(freshApprovals); pending != nil {
+	pending, apStateErr = firstPendingEnvironmentApproval(freshApprovals)
+	if apStateErr != nil {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
+				"inspect approvals for "+wantConfirm+" before retrying kedgr cloudflare disconnect --context "+wantConfirm,
+				cloudflareOutcome{Installed: true}),
+			apStateErr
+	}
+	if pending != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "blocked",
 				fmt.Sprintf("resolve pending approval %s before disconnecting %s", terminalSafe(pending.ID), wantConfirm),
 				cloudflareOutcome{Installed: true}),
@@ -616,13 +630,17 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 	}, nil
 }
 
-func firstPendingEnvironmentApproval(approvals []api.ApprovalInfo) *api.ApprovalInfo {
+func firstPendingEnvironmentApproval(approvals []api.ApprovalInfo) (*api.ApprovalInfo, error) {
+	var firstPending *api.ApprovalInfo
 	for i := range approvals {
-		if approvals[i].Status == "pending" {
-			return &approvals[i]
+		if !validApprovalStatus(approvals[i].Status) {
+			return nil, errors.New("agent approval inventory returned an unrecognized approval status")
+		}
+		if firstPending == nil && approvals[i].Status == "pending" {
+			firstPending = &approvals[i]
 		}
 	}
-	return nil
+	return firstPending, nil
 }
 
 func approvalCanCarryCloudflareDetach(kind string) bool {
@@ -639,6 +657,9 @@ func findDetachApproval(approvals []api.ApprovalInfo, secretName, attemptID, kno
 	)
 	for i := range approvals {
 		row := &approvals[i]
+		if !validApprovalStatus(row.Status) {
+			return nil, true
+		}
 		canCarry := approvalCanCarryCloudflareDetach(row.Kind)
 		if knownApID != "" && row.ID == knownApID {
 			if knownRow != nil || !canCarry {

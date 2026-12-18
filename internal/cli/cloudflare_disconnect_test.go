@@ -339,3 +339,57 @@ func TestCloudflareDisconnectNeverRetiresExternal(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareDisconnectRefusesInvalidApprovalInventory(t *testing.T) {
+	cases := []struct {
+		name      string
+		approvals []api.ApprovalInfo
+	}{
+		{
+			name: "missing approval status refuses detach",
+			approvals: []api.ApprovalInfo{
+				{ID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Kind: "ingress apply", Status: ""},
+			},
+		},
+		{
+			name: "unknown approval status refuses detach",
+			approvals: []api.ApprovalInfo{
+				{ID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Kind: "deploy", Status: "queued_unknown"},
+			},
+		},
+		{
+			name: "invalid status alongside decided row refuses detach",
+			approvals: []api.ApprovalInfo{
+				{ID: "cccccccccccccccccccccccccccccccc", Kind: "deploy", Status: "approved"},
+				{ID: "dddddddddddddddddddddddddddddddd", Kind: "ingress apply", Status: "corrupt"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			cfg, fake, _, _, oldTokID, _ := rotateFixture(t, agent)
+			agent.credential.Dependencies = nil
+			agent.credential.RequiredZoneIDs = nil
+			agent.approvals = tc.approvals
+
+			beforeCalls := len(fake.Calls())
+			var out, errs bytes.Buffer
+			code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+			if code != 1 {
+				t.Fatalf("%s: exit=%d, want 1 (out=%q err=%q)", tc.name, code, out.String(), errs.String())
+			}
+			if len(agent.secretDeletes) != 0 || len(agent.secretPosts) != 0 {
+				t.Fatalf("%s: invalid approval inventory sent agent mutations: deletes=%d posts=%d",
+					tc.name, len(agent.secretDeletes), len(agent.secretPosts))
+			}
+			if len(fake.Calls()[beforeCalls:]) != 0 {
+				t.Fatalf("%s: invalid approval inventory made Cloudflare calls: %+v", tc.name, fake.Calls()[beforeCalls:])
+			}
+			if agent.credential.Current == nil || agent.credential.Current.ID != oldTokID {
+				t.Fatalf("%s: active credential changed after invalid inventory refusal", tc.name)
+			}
+		})
+	}
+}
