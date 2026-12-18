@@ -686,7 +686,7 @@ expect_code "apply ingress adopting pre-existing DNS record" 0 "$code" "$out"
 
 # Fail DNS comment restoration during destroy so adopted DNS cleanup stays outstanding.
 curl_local -f -X POST -H 'Content-Type: application/json' \
-  -d '{"method":"PUT","prefix":"/client/v4/zones/","status":503}' \
+  -d '{"method":"PUT","prefix":"/zones/","status":503}' \
   "http://$addr/_fake/fail" >/dev/null || die "arm 503 failure on DNS PUT"
 out=$("$BIN" destroy --project "$adopt_proj" -e adopt --config "$cfg" --confirm "$adopt_proj/adopt" --tunnel 2>&1); code=$?
 if [ "$code" -eq 0 ]; then
