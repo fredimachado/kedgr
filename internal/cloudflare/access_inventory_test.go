@@ -86,7 +86,7 @@ func TestAccessInventoryClassifiesFailures(t *testing.T) {
 			}
 			for _, kind := range kinds {
 				if errors.Is(err, kind) != (kind == tc.want) {
-					t.Errorf("errors.Is(%v, %v) = %v", err, kind, !(kind == tc.want))
+					t.Errorf("errors.Is(%v, %v) = %v", err, kind, kind != tc.want)
 				}
 			}
 			var api *cloudflare.APIError

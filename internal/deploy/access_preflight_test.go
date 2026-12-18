@@ -239,9 +239,15 @@ func TestAccessWritePermissionRefusals(t *testing.T) {
 		want   Refusal
 	}{
 		{"one-time PIN creation", accessOrganizations, "POST", func(seeded) string { return "/identity_providers" },
-			func(c *cloudflare.Client, _ seeded) error { _, err := c.CreateOneTimePIN(ctx, ingressAccount); return err }, errAccessOrganizationsPermission},
+			func(c *cloudflare.Client, _ seeded) error {
+				_, err := c.CreateOneTimePIN(ctx, ingressAccount)
+				return err
+			}, errAccessOrganizationsPermission},
 		{"policy creation", accessApps, "POST", func(seeded) string { return "/policies" },
-			func(c *cloudflare.Client, _ seeded) error { _, err := c.CreateAccessPolicy(ctx, ingressAccount, spec); return err }, errAccessAppsPermission},
+			func(c *cloudflare.Client, _ seeded) error {
+				_, err := c.CreateAccessPolicy(ctx, ingressAccount, spec)
+				return err
+			}, errAccessAppsPermission},
 		{"policy update", accessApps, "PUT", func(s seeded) string { return "/policies/" + s.policy },
 			func(c *cloudflare.Client, s seeded) error {
 				_, err := c.UpdateAccessPolicy(ctx, ingressAccount, s.policy, spec)

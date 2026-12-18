@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -222,8 +221,12 @@ func TestAccessSecretPreflightReadsOnly(t *testing.T) {
 	}{
 		{"missing organization", func(f *cftest.Fake) { f.SetOrganization("", "") }, "not ready: account acct has no Cloudflare Zero Trust team name; set up Zero Trust before publishing a protected hostname"},
 		{"malformed organization", func(f *cftest.Fake) { f.SetOrganization("example.com", "24h") }, "not checked: Cloudflare could not be asked from this machine"},
-		{"server error", func(f *cftest.Fake) { f.FailRequests("GET", "/accounts/acct/access/apps", http.StatusInternalServerError) }, "not checked: Cloudflare could not be asked from this machine"},
-		{"rate limit", func(f *cftest.Fake) { f.FailRequests("GET", "/accounts/acct/access/policies", http.StatusTooManyRequests) }, "not checked: Cloudflare could not be asked from this machine"},
+		{"server error", func(f *cftest.Fake) {
+			f.FailRequests("GET", "/accounts/acct/access/apps", http.StatusInternalServerError)
+		}, "not checked: Cloudflare could not be asked from this machine"},
+		{"rate limit", func(f *cftest.Fake) {
+			f.FailRequests("GET", "/accounts/acct/access/policies", http.StatusTooManyRequests)
+		}, "not checked: Cloudflare could not be asked from this machine"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake, _, _ := loggedCloudflare(t, "right-token", "example.com")
@@ -254,7 +257,7 @@ func TestAccessCredentialsNeverEscape(t *testing.T) {
 	hijack := func(w http.ResponseWriter) {
 		conn, _, err := http.NewResponseController(w).Hijack()
 		if err == nil {
-			_ = conn.(net.Conn).Close()
+			_ = conn.Close()
 		}
 	}
 	for _, tc := range []struct {

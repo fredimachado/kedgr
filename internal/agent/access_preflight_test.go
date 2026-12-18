@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -55,7 +54,7 @@ func TestAccessCredentialsNeverEscape(t *testing.T) {
 		{"transport failure", "Cloudflare Access is unavailable", func(w http.ResponseWriter) {
 			conn, _, err := http.NewResponseController(w).Hijack()
 			if err == nil {
-				_ = conn.(net.Conn).Close()
+				_ = conn.Close()
 			}
 		}},
 	} {
