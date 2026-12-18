@@ -17,6 +17,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/deploy"
+	"kedgr/internal/manifest"
 	"kedgr/internal/state"
 )
 
@@ -160,7 +161,7 @@ func (g *approvalGate) plan(r *http.Request, actor deploy.Actor, rest []string, 
 	}
 	// A plan can repeat what the request holds, such as an exec command line, so a managed secret value is replaced before the
 	// plan is stored, compared or shown. When the secrets cannot be read nothing that might hold one is kept.
-	redact, ok := g.d.Redactor(r.Context())
+	redact, ok := g.redactor(r.Context())
 	if !ok {
 		failure := newCapture()
 		writeError(failure, 503, "unavailable", "plan unavailable")
@@ -187,6 +188,15 @@ func redactApprovalPlan(rest []string, method string, plan []byte, redact func(s
 			return nil, errors.New("image selection unavailable")
 		}
 		return redactDeployPlan(plan, redact)
+	}
+	if kind == "secret set" || kind == "secret delete" {
+		cfKey := api.JSONField[api.SecretPlan]("Cloudflare")
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(plan, &fields) == nil {
+			if raw, ok := fields[cfKey]; ok && string(bytes.TrimSpace(raw)) != "null" {
+				return redactCloudflareSecretPlan(kind, plan, redact)
+			}
+		}
 	}
 	if kind != "secret generate" && kind != "secret generate declared" {
 		return redactPlan(plan, redact)
@@ -336,6 +346,85 @@ func redactDeployPlan(plan []byte, redact func(string) string) (json.RawMessage,
 	return json.Marshal(redacted)
 }
 
+// redactor returns the approval-plan redactor from the deployment controller,
+// falling back to reading stored secrets via CloudflareSecret only when the
+// controller's redactor has not yet switched to CloudflareSecret while a
+// managed Cloudflare credential exists. Fails closed on any store error.
+func (g *approvalGate) redactor(ctx context.Context) (func(string) string, bool) {
+	if redact, ok := g.d.Redactor(ctx); ok {
+		return redact, true
+	}
+	if g.d == nil || g.d.Store == nil {
+		return nil, false
+	}
+	cred, err := g.d.Store.CloudflareCredential(ctx)
+	if err != nil || (cred.Current == nil && cred.Previous == nil) {
+		return nil, false
+	}
+	infos, err := g.d.Store.Secrets(ctx)
+	if err != nil {
+		return nil, false
+	}
+	stored := make(map[string][]byte, len(infos))
+	values := make([]string, 0, len(infos))
+	for _, info := range infos {
+		_, value, readErr := g.d.Store.CloudflareSecret(ctx, info.Name)
+		if readErr != nil {
+			return nil, false
+		}
+		stored[info.Name] = value
+		if len(value) > 0 {
+			values = append(values, string(value))
+		}
+	}
+	get := func(name string) ([]byte, error) {
+		if v, ok := stored[name]; ok {
+			return v, nil
+		}
+		return nil, errors.New("not stored")
+	}
+	history, err := g.d.Store.History(ctx, "")
+	if err != nil {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	addTemplate := func(tpl string) {
+		if seen[tpl] {
+			return
+		}
+		seen[tpl] = true
+		vars, resErr := manifest.Env{Template: map[string]string{"TEMPLATE_VALUE": tpl}}.Resolve(get)
+		if resErr == nil && len(vars) == 1 && vars[0].Value != "" {
+			values = append(values, vars[0].Value)
+		}
+	}
+	for _, rel := range history {
+		m, decErr := manifest.DecodeRelease(rel.Manifest, rel.App == manifest.ConnectorAppName)
+		if decErr != nil {
+			continue
+		}
+		for _, app := range m.Apps {
+			for _, tpl := range app.Env.Template {
+				addTemplate(tpl)
+			}
+		}
+	}
+	templates, err := g.d.Store.HistoricalTemplates(ctx)
+	if err != nil {
+		return nil, false
+	}
+	for _, tpl := range templates {
+		addTemplate(tpl)
+	}
+	slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
+	return func(s string) string {
+		for _, secret := range values {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+		return s
+	}, true
+}
+
 // protected reports whether the environment is protected, by the agent's configuration or by a protected deploy.
 func (g *approvalGate) protected(ctx context.Context) (bool, error) {
 	if g.c.Protected || g.d.Protected {
@@ -440,7 +529,7 @@ func (rt *routeRuntime) handleApprovals(call routeCall) {
 	var redact func(string) string
 	if seesPlan {
 		var ok bool
-		if redact, ok = g.d.Redactor(ctx); !ok {
+		if redact, ok = g.redactor(ctx); !ok {
 			writeError(w, 503, "state_unavailable", "state unavailable")
 			return
 		}
@@ -620,7 +709,7 @@ func (g *approvalGate) approve(w http.ResponseWriter, r *http.Request, decider s
 		return
 	}
 	stored, err := canonicalJSON(a.Plan)
-	if kind := routeKind(rest, a.Method); err == nil && (kind == "secret generate" || kind == "secret generate declared") {
+	if kind := routeKind(rest, a.Method); err == nil && (kind == "secret generate" || kind == "secret generate declared" || kind == "secret set" || kind == "secret delete") {
 		_, err = redactApprovalPlan(rest, a.Method, a.Plan, func(s string) string { return s })
 	}
 	if err != nil || !bytes.Equal(stored, plan) {

@@ -56,6 +56,9 @@ func readRequest(w http.ResponseWriter, r *http.Request, v any, optional bool) e
 	if err := refusePlacementNulls(b, v); err != nil {
 		return err
 	}
+	if err := refuseCloudflareSecretNulls(b, v); err != nil {
+		return err
+	}
 	if planning(r) && !setDryRun(v) {
 		return errNoDryRun
 	}
@@ -84,6 +87,34 @@ func refusePlacementNulls(body []byte, v any) error {
 		}
 		if problems := manifest.AccessNulls(fields[name]); len(problems) > 0 {
 			return problems
+		}
+	}
+	return nil
+}
+
+// refuseCloudflareSecretNulls refuses explicit JSON null values on managed
+// Cloudflare secret requests, including {"cloudflare": null} and null nested
+// fields that encoding/json would otherwise treat as omitted.
+func refuseCloudflareSecretNulls(body []byte, v any) error {
+	if _, ok := v.(*api.SecretRequest); !ok {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
+		return nil
+	}
+	cfKey := api.JSONField[api.SecretRequest]("Cloudflare")
+	if _, hasCF := fields[cfKey]; !hasCF {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		if tok == nil {
+			return errors.New("null is not allowed in a managed Cloudflare secret request")
 		}
 	}
 	return nil

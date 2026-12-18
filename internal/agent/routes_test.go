@@ -130,6 +130,8 @@ func TestRouteLookupCompatibility(t *testing.T) {
 		{path: "secrets/generate-declared", method: "DELETE", scope: "admin", wantMethod: "DELETE", kind: "secret delete", summary: "secret delete generate-declared", dryRun: true},
 		{path: "secrets/generate-declared", method: "GET", scope: "admin", wantMethod: "DELETE", kind: "secret delete", summary: "secret delete generate-declared", dryRun: true},
 		{path: "secrets/OLD", method: "POST", scope: "admin", wantMethod: "DELETE", kind: "secret delete", summary: "secret delete OLD", dryRun: true},
+		{path: "cloudflare/credential", method: "GET", scope: "admin", wantMethod: "GET"},
+		{path: "cloudflare/credential", method: "POST", scope: "admin", wantMethod: "GET"},
 		{path: "operations//cancel", method: "POST", scope: "deploy", wantMethod: "POST", kind: "cancel", summary: "cancel ", dryRun: true},
 		{path: "jobs/line\nbreak/run", method: "POST", scope: "deploy", wantMethod: "POST", kind: "job run", summary: "job run line?break", target: "line\nbreak"},
 		{path: "authorization", method: "POST", scope: "read", wantMethod: "POST"},
