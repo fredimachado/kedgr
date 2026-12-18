@@ -872,3 +872,54 @@ apps:
 		}
 	})
 }
+
+func TestCloudflareConnectValidatesAccountIDFlagEarly(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	agent := newFakeCloudflareAgent(t, "shop", "prod")
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+		"shop": {"prod": agent.server.URL},
+	})
+	manifestDir := writeManifestFixture(t, t.TempDir(), `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+`, nil)
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+		t.Fatal(err)
+	}
+	scopes, _ := cfoauth.ProfileScopes("dns")
+	fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+	beforeCalls := len(fake.Calls())
+
+	for _, args := range [][]string{
+		{"cloudflare", "connect", "--context", "shop/prod", "--config", cfg, "--dry-run", "--account-id="},
+		{"cloudflare", "connect", "--context", "shop/prod", "--config", cfg, "--dry-run", "--account-id", "bad/id"},
+	} {
+		code, out, errs := runCLI(args...)
+		if code != 2 || out != "" {
+			t.Fatalf("%v: exit=%d out=%q err=%q, want exit 2 with empty stdout", args, code, out, errs)
+		}
+		if agent.requestCount() != 0 {
+			t.Fatalf("%v: contacted agent before rejecting invalid --account-id (%d calls)", args, agent.requestCount())
+		}
+		if len(fake.Calls()) != beforeCalls {
+			t.Fatalf("%v: contacted Cloudflare before rejecting invalid --account-id", args)
+		}
+	}
+}

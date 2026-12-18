@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -586,7 +587,17 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 		return 2
 	}
 	recordSelectionVisits(fset, &opts.selection)
+	accountIDGiven := false
+	fset.Visit(func(fl *flag.Flag) {
+		if fl.Name == "account-id" {
+			accountIDGiven = true
+		}
+	})
 	if fset.NArg() != 0 {
+		fmt.Fprintln(errout, usageLine)
+		return 2
+	}
+	if accountIDGiven && !validCloudflareDiscoveryID(opts.accountID) {
 		fmt.Fprintln(errout, usageLine)
 		return 2
 	}
@@ -596,7 +607,7 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 			fmt.Fprintln(errout, usageLine)
 			return 2
 		}
-		if opts.accountID != "" {
+		if accountIDGiven {
 			fmt.Fprintln(errout, "--resume cannot be combined with --account-id")
 			fmt.Fprintln(errout, usageLine)
 			return 2
