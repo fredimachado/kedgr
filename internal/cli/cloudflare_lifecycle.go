@@ -81,8 +81,8 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 		}
 	}
 	agentHTTP := agentclient.NewHTTPClient()
-	pendingApprovalID := findPendingCloudflareApprovalID(ctx, agentHTTP, target.agent, attempts)
-	res.pendingApprovalID = pendingApprovalID
+	pendingApproval := findPendingCloudflareApproval(ctx, agentHTTP, target.agent, attempts, st)
+	res.pendingApprovalID = pendingApproval.id
 
 	localAuth, err := inspectLocalCloudflareAuth(ctx, st.Mode == "managed" && st.Current != nil)
 	if err != nil {
@@ -92,19 +92,19 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 
 	switch st.Mode {
 	case "managed":
-		populateManagedEnvironmentStatus(ctx, localAuth, &res, st, targetRef, pendingApprovalID)
+		populateManagedEnvironmentStatus(ctx, localAuth, &res, st, targetRef, pendingApproval)
 	case "pending":
-		populatePendingEnvironmentStatus(&res, st, targetRef, pendingApprovalID)
+		populatePendingEnvironmentStatus(&res, st, targetRef, pendingApproval)
 	case "manual":
-		populateManualEnvironmentStatus(ctx, agentHTTP, target.agent, &res, st, targetRef, pendingApprovalID)
+		populateManualEnvironmentStatus(ctx, agentHTTP, target.agent, &res, st, targetRef, pendingApproval)
 	default:
-		populateMissingEnvironmentStatus(&res, st, targetRef, pendingApprovalID, len(attempts))
+		populateMissingEnvironmentStatus(&res, st, targetRef, pendingApproval, len(attempts))
 	}
 
 	return res, nil
 }
 
-func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudflareAuth, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string) {
+func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudflareAuth, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef string, pending pendingCloudflareApproval) {
 	cur := st.Current
 	if cur == nil {
 		res.Authentication = "managed"
@@ -230,10 +230,10 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		res.Management = "active_replacement_awaiting_retirement"
 		res.status.ActionRequired = "retire_previous"
 		res.Recovery = append(res.Recovery, fmt.Sprintf("retire previous Cloudflare credential %s (kedgr cloudflare rotate --context %s --resume)", st.Previous.ID, targetRef))
-	case pendingApprovalID != "":
+	case pending.id != "":
 		res.Management = "pending_approval"
 		res.status.ActionRequired = ""
-		res.Recovery = append(res.Recovery, fmt.Sprintf("approve %s and run kedgr cloudflare connect --context %s --resume", pendingApprovalID, targetRef))
+		res.Recovery = append(res.Recovery, pendingApprovalRecoveryStep(pending, targetRef))
 	case hasMissing:
 		res.Management = "credential_missing_on_agent"
 		res.status.ActionRequired = "reinstall"
@@ -520,7 +520,7 @@ func unionSortedStrings(a, b []string) []string {
 	return out
 }
 
-func populatePendingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string) {
+func populatePendingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef string, pending pendingCloudflareApproval) {
 	res.Authentication = "pending_retirement"
 	res.Management = "detached_awaiting_retirement"
 	if st.Previous != nil {
@@ -528,33 +528,33 @@ func populatePendingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.C
 		res.PreviousTokenID = st.Previous.ID
 		res.Recovery = append(res.Recovery, fmt.Sprintf("retire detached Cloudflare credential %s (kedgr cloudflare disconnect --context %s --resume)", st.Previous.ID, targetRef))
 	}
-	if pendingApprovalID != "" {
-		res.Recovery = append(res.Recovery, fmt.Sprintf("pending approval %s awaits decision", pendingApprovalID))
+	if pending.id != "" {
+		res.Recovery = append(res.Recovery, pendingApprovalRecoveryStep(pending, targetRef))
 	}
 }
 
-func populateManualEnvironmentStatus(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string) {
+func populateManualEnvironmentStatus(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef string, pending pendingCloudflareApproval) {
 	res.Authentication = "manual"
 	res.Management = "manual"
 	res.AccountID = st.AppliedAccountID
 	// Never invent token name, expiry, or provider ID for a manual credential.
 	res.Unchecked = []string{"manual_token_permissions"}
 	res.agentHealth = probeManualAgentHealth(ctx, agentHTTP, target, st.SecretName)
-	if pendingApprovalID != "" {
+	if pending.id != "" {
 		res.Management = "pending_approval"
-		res.Recovery = append(res.Recovery, fmt.Sprintf("approve %s and run kedgr cloudflare connect --context %s --resume", pendingApprovalID, targetRef))
+		res.Recovery = append(res.Recovery, pendingApprovalRecoveryStep(pending, targetRef))
 	} else {
 		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef)
 	}
 }
 
-func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string, attemptCount int) {
+func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef string, pending pendingCloudflareApproval, attemptCount int) {
 	res.Authentication = "none"
 	res.AccountID = st.AppliedAccountID
 	switch {
-	case pendingApprovalID != "":
+	case pending.id != "":
 		res.Management = "pending_approval"
-		res.Recovery = append(res.Recovery, fmt.Sprintf("approve %s and run kedgr cloudflare connect --context %s --resume", pendingApprovalID, targetRef))
+		res.Recovery = append(res.Recovery, pendingApprovalRecoveryStep(pending, targetRef))
 	case attemptCount > 0:
 		res.Management = "unfinished_attempt"
 		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef+" --resume")
@@ -567,33 +567,95 @@ func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.C
 	}
 }
 
-func findPendingCloudflareApprovalID(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target, attempts []cloudflareAttempt) string {
+type pendingCloudflareApproval struct {
+	id        string
+	action    string
+	resumeCmd string
+}
+
+func pendingApprovalRecoveryStep(pending pendingCloudflareApproval, targetRef string) string {
+	cmd := pending.resumeCmd
+	if cmd == "" {
+		cmd = "connect"
+	}
+	return fmt.Sprintf("approve %s and run kedgr cloudflare %s --context %s --resume", pending.id, cmd, targetRef)
+}
+
+func resumeCmdForAttempt(a cloudflareAttempt) string {
+	switch {
+	case isDisconnectAttempt(a):
+		return "disconnect"
+	case isRotationAttempt(a):
+		return "rotate"
+	default:
+		return "connect"
+	}
+}
+
+func findPendingCloudflareApproval(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target, attempts []cloudflareAttempt, st api.CloudflareCredentialStatus) pendingCloudflareApproval {
+	secrets := []string{target.Token}
 	rows, err := fetchCloudflareApprovals(ctx, agentHTTP, target)
 	if err != nil {
 		for _, a := range attempts {
-			if a.ApprovalID != "" && a.Phase == cloudflareAttemptPhaseHeld {
-				return a.ApprovalID
+			switch a.Phase {
+			case cloudflareAttemptPhaseHeld, cloudflareAttemptPhaseDetachHeld:
+				if validSafeApprovalID(a.ApprovalID, secrets) {
+					return pendingCloudflareApproval{id: a.ApprovalID, action: a.Action, resumeCmd: resumeCmdForAttempt(a)}
+				}
+			case cloudflareAttemptPhaseRetireHeld:
+				if validSafeApprovalID(a.RetireApprovalID, secrets) {
+					return pendingCloudflareApproval{id: a.RetireApprovalID, action: "finish_retirement", resumeCmd: resumeCmdForAttempt(a)}
+				}
 			}
 		}
-		return ""
+		return pendingCloudflareApproval{}
 	}
 	for _, row := range rows {
-		if row.Status != "pending" {
+		if row.Status != "pending" || !validSafeApprovalID(row.ID, secrets) {
 			continue
 		}
 		if len(row.Plan) > 0 {
 			var sp api.SecretPlan
 			if strictjson.Unmarshal(row.Plan, &sp) == nil && sp.Cloudflare != nil {
-				return row.ID
+				var matched *cloudflareAttempt
+				for i := range attempts {
+					a := &attempts[i]
+					if (a.ApprovalID != "" && a.ApprovalID == row.ID) ||
+						(a.RetireApprovalID != "" && a.RetireApprovalID == row.ID) ||
+						(sp.Cloudflare.AttemptID != "" && a.ID == sp.Cloudflare.AttemptID) {
+						matched = a
+						break
+					}
+				}
+				cmd := "connect"
+				switch sp.Cloudflare.Action {
+				case "detach":
+					cmd = "disconnect"
+				case "install":
+					if matched != nil {
+						cmd = resumeCmdForAttempt(*matched)
+					} else if sp.Cloudflare.Current != nil {
+						cmd = "rotate"
+					}
+				case "finish_retirement":
+					if matched != nil {
+						cmd = resumeCmdForAttempt(*matched)
+					} else if st.Mode == "pending" {
+						cmd = "disconnect"
+					} else {
+						cmd = "rotate"
+					}
+				}
+				return pendingCloudflareApproval{id: row.ID, action: sp.Cloudflare.Action, resumeCmd: cmd}
 			}
 		}
 		for _, a := range attempts {
-			if a.ApprovalID != "" && a.ApprovalID == row.ID {
-				return row.ID
+			if (a.ApprovalID != "" && a.ApprovalID == row.ID) || (a.RetireApprovalID != "" && a.RetireApprovalID == row.ID) {
+				return pendingCloudflareApproval{id: row.ID, action: a.Action, resumeCmd: resumeCmdForAttempt(a)}
 			}
 		}
 	}
-	return ""
+	return pendingCloudflareApproval{}
 }
 
 func probeManualAgentHealth(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target, secretName string) string {

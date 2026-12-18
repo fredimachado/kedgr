@@ -1226,3 +1226,175 @@ func TestCloudflareStatusClassifiesAllAgentCheckStates(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareStatusPendingApprovalGuidanceByAction(t *testing.T) {
+	const (
+		accountID  = "acct-shop"
+		zoneID     = "zone-shop-1"
+		approvalID = "0123456789abcdef0123456789abcdef"
+		attemptID  = "fedcba9876543210fedcba9876543210"
+	)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	policy := cloudflare.CredentialPolicy{
+		AccountID: accountID,
+		Policies: []cloudflare.Policy{
+			{Resource: "com.cloudflare.api.account." + accountID, GroupIDs: []string{cftest.TunnelWriteGroupID}},
+			{Resource: "com.cloudflare.api.account.zone." + zoneID, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+		},
+	}
+	curMeta := &api.CloudflareTokenMetadata{
+		ID:        "tok-managed-1",
+		Name:      "kedgr-shop-prod-1",
+		AccountID: accountID,
+		ClientID:  "000000000000000000000000000000b5",
+		ZoneIDs:   []string{zoneID},
+		Policy:    policy,
+		CreatedAt: now,
+	}
+
+	setup := func(t *testing.T, agent *fakeConnectAgent) string {
+		t.Helper()
+		t.Setenv("KEDGR_ENV", "")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": agent.server.URL},
+		})
+		t.Setenv("KEDGR_CONFIG", cfg)
+		_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+		t.Chdir(t.TempDir())
+		return cfg
+	}
+
+	t.Run("held detach approval recommends disconnect --resume", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:     "shop",
+			Environment: "prod",
+			Mode:        "managed",
+			SecretName:  "CF_TOKEN",
+			Revision:    1,
+			AttemptID:   attemptID,
+			Current:     curMeta,
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: curMeta.ID, State: "ok"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			},
+		}
+		planBytes, _ := json.Marshal(api.SecretPlan{
+			Action: "secret delete",
+			Exists: true,
+			Name:   "CF_TOKEN",
+			Cloudflare: &api.CloudflareSecretPlan{
+				Action:           "detach",
+				ExpectedRevision: 1,
+				AccountID:        accountID,
+				AttemptID:        attemptID,
+				Current:          curMeta,
+			},
+		})
+		agent.approvals = []api.ApprovalInfo{{
+			ID:      approvalID,
+			Kind:    "secret delete",
+			Status:  "pending",
+			Plan:    planBytes,
+			Created: now,
+			Expires: now.Add(time.Hour),
+		}}
+		cfg := setup(t, agent)
+
+		code, out, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+		if code != 0 || errs != "" {
+			t.Fatalf("status --json exit=%d err=%q", code, errs)
+		}
+		if !strings.Contains(out, "kedgr cloudflare disconnect --context shop/prod --resume") {
+			t.Fatalf("held detach status must recommend disconnect --resume, got:\n%s", out)
+		}
+		if strings.Contains(out, "cloudflare connect --context shop/prod --resume") {
+			t.Fatalf("held detach status must not recommend connect --resume, got:\n%s", out)
+		}
+	})
+
+	t.Run("held rotation install approval recommends rotate --resume", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:     "shop",
+			Environment: "prod",
+			Mode:        "managed",
+			SecretName:  "CF_TOKEN",
+			Revision:    1,
+			AttemptID:   attemptID,
+			Current:     curMeta,
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: curMeta.ID, State: "ok"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			},
+		}
+		planBytes, _ := json.Marshal(api.SecretPlan{
+			Action: "secret set",
+			Exists: true,
+			Name:   "CF_TOKEN",
+			Cloudflare: &api.CloudflareSecretPlan{
+				Action:           "install",
+				ExpectedRevision: 1,
+				AccountID:        accountID,
+				AttemptID:        attemptID,
+				Current:          curMeta,
+			},
+		})
+		agent.approvals = []api.ApprovalInfo{{
+			ID:      approvalID,
+			Kind:    "secret set",
+			Status:  "pending",
+			Plan:    planBytes,
+			Created: now,
+			Expires: now.Add(time.Hour),
+		}}
+		cfg := setup(t, agent)
+
+		code, out, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+		if code != 0 || errs != "" {
+			t.Fatalf("status --json exit=%d err=%q", code, errs)
+		}
+		if !strings.Contains(out, "kedgr cloudflare rotate --context shop/prod --resume") {
+			t.Fatalf("held rotation install status must recommend rotate --resume, got:\n%s", out)
+		}
+	})
+
+	t.Run("held initial connect install approval recommends connect --resume", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:     "shop",
+			Environment: "prod",
+			Mode:        "missing",
+		}
+		planBytes, _ := json.Marshal(api.SecretPlan{
+			Action: "secret set",
+			Exists: false,
+			Name:   "CF_TOKEN",
+			Cloudflare: &api.CloudflareSecretPlan{
+				Action:           "install",
+				ExpectedRevision: 0,
+				AccountID:        accountID,
+				AttemptID:        attemptID,
+			},
+		})
+		agent.approvals = []api.ApprovalInfo{{
+			ID:      approvalID,
+			Kind:    "secret set",
+			Status:  "pending",
+			Plan:    planBytes,
+			Created: now,
+			Expires: now.Add(time.Hour),
+		}}
+		cfg := setup(t, agent)
+
+		code, out, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+		if code != 0 || errs != "" {
+			t.Fatalf("status --json exit=%d err=%q", code, errs)
+		}
+		if !strings.Contains(out, "kedgr cloudflare connect --context shop/prod --resume") {
+			t.Fatalf("held connect install status must recommend connect --resume, got:\n%s", out)
+		}
+	})
+}
