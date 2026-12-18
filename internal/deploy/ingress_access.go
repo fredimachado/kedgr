@@ -687,6 +687,10 @@ func (w accessWork) decision(host string) string {
 		before = step.Previous.Policy
 	}
 	if step.Want.Access == "" {
+		if step.Action == accessRelease && step.Live == nil {
+			// The complete inventory lacks the adopted application: nothing guards the hostname once its rule is public.
+			return host + " becomes public; its adopted Access application is no longer in Cloudflare"
+		}
 		if step.Action == accessRelease {
 			return host + ": Kedgr releases the existing Access application; it stays in Cloudflare and still controls access, and deleting it there would make " + host + " public"
 		}

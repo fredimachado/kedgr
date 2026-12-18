@@ -173,6 +173,30 @@ func TestAccessDryRunExplainsLiveChanges(t *testing.T) {
 			t.Errorf("adoption decision %q, want %q", got, want)
 		}
 	})
+
+	t.Run("an adopted application already gone leaves the hostname public", func(t *testing.T) {
+		f := takeoverFixture(t, "168h")
+		seedApps(t, f.store, "api")
+		protected := protectedManifest(t, family, imageApp("api", "family", accessHost))
+		f.applyIngress("adopt", protected)
+		rows, err := f.store.AccessApplications(t.Context(), "api")
+		if err != nil || len(rows) != 1 || rows[0].Created {
+			t.Fatalf("adopted rows %+v: %v", rows, err)
+		}
+		public := protectedManifest(t, family, imageApp("api", "", accessHost))
+		release := accessHost + ": Kedgr releases the existing Access application; it stays in Cloudflare and still controls access, and deleting it there would make " + accessHost + " public"
+		if got := accessDecision(t, dryApply(t, f, public), accessHost); got != release {
+			t.Errorf("release decision %q, want %q", got, release)
+		}
+		// Someone deletes the adopted application in Cloudflare: nothing guards the hostname once its rule is public.
+		if err = f.api.DeleteAccessApp(t.Context(), ingressAccount, rows[0].AppID); err != nil {
+			t.Fatal(err)
+		}
+		want := accessHost + " becomes public; its adopted Access application is no longer in Cloudflare"
+		if got := accessDecision(t, dryApply(t, f, public), accessHost); got != want {
+			t.Errorf("decision without the adopted application %q, want %q", got, want)
+		}
+	})
 }
 
 // previewState is everything a preview must leave as it was: the operation history and releases, the stored ingress,
