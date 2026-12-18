@@ -29,7 +29,7 @@ type cloudflareGuideInput struct {
 	Out, Errout io.Writer
 }
 
-// The capture keeps the nameless guide on its selected configuration and source snapshot.
+// The capture keeps the secret guide on its selected configuration and source snapshot.
 type cloudflareGuideContextKey struct{}
 type cloudflareGuideContext struct {
 	loaded   *manifest.Loaded
@@ -37,6 +37,64 @@ type cloudflareGuideContext struct {
 }
 
 var cloudflareGuideReadChoice = readTerminalConfirmation
+
+// guideNamedCloudflareCredential leaves ordinary named writes on secretValue's path.
+func guideNamedCloudflareCredential(ctx context.Context, f commandFlags, target *agentclient.Target, stored func() ([]storedSecret, bool), out, errout io.Writer) (bool, int) {
+	if f.json || f.dry || slices.Contains(f.given, "--registry") || !cloudflareGuideInteractive(out) {
+		return false, 0
+	}
+	loaded, err := manifest.LoadDetailed(f.dir, f.env)
+	if err != nil {
+		return false, 0
+	}
+	m := loaded.Manifest
+	name := f.pos[1]
+	if m.Project != target.Project || m.Ingress == nil || m.Ingress.Cloudflare == nil || m.Ingress.Cloudflare.APITokenSecret != name {
+		return false, 0
+	}
+	for _, need := range unmetSecrets(m, nil) {
+		if need.Name == name && (need.Kind != unmetMissing || need.Registry != "") {
+			return false, 0
+		}
+	}
+	held, ok := stored()
+	if !ok {
+		return true, 1
+	}
+	if findStoredSecret(held, name) != nil {
+		return false, 0
+	}
+	in := cloudflareGuideInput{Target: target, Loaded: loaded, Dir: f.dir, Env: f.env, Out: out, Errout: errout}
+	choice, err := chooseCloudflareCredential(ctx, in)
+	if err != nil {
+		fmt.Fprintln(errout, "Cloudflare credential choice was not completed")
+		return true, 1
+	}
+	if choice == cloudflareManual {
+		return false, 0
+	}
+	if choice == cloudflareLater {
+		fmt.Fprintf(out, "skipped %s\n", name)
+		return true, 1
+	}
+	location, err := agentclient.ConfigLocation(f.config)
+	if err != nil {
+		fmt.Fprintln(errout, "CLI configuration location is unavailable")
+		return true, 1
+	}
+	ctx = context.WithValue(ctx, cloudflareGuideContextKey{}, cloudflareGuideContext{loaded: loaded, location: location})
+	result, err := configureCloudflareCredential(ctx, in)
+	if err != nil {
+		fmt.Fprintln(errout, safeSecretText(err.Error(), target.Token))
+	}
+	if result == guideHeld {
+		return true, exitHeld
+	}
+	if result != guideDone {
+		return true, 1
+	}
+	return true, 0
+}
 
 func cloudflareGuideInteractive(out io.Writer) bool {
 	return !isCIEnv() && cloudflareIsTTY(os.Stdin) && cloudflareIsTTY(out)

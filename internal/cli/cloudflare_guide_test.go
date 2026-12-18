@@ -31,6 +31,7 @@ type cloudflareGuideFixture struct {
 	inventory       string
 	inventoryStatus int
 	afterInventory  func()
+	manualHook      func(api.SecretRequest) (int, string)
 	browsers        atomic.Int32
 }
 
@@ -63,11 +64,16 @@ func newCloudflareGuideFixture(t *testing.T, saved bool) *cloudflareGuideFixture
 				return
 			}
 			if req.Cloudflare == nil {
+				status, reply := http.StatusOK, `{"ok":true}`
+				if f.manualHook != nil {
+					status, reply = f.manualHook(req)
+				}
 				req.Value = nil
 				f.agent.mu.Lock()
 				f.agent.secretPosts = append(f.agent.secretPosts, req)
 				f.agent.mu.Unlock()
-				fmt.Fprint(w, `{"ok":true}`)
+				w.WriteHeader(status)
+				fmt.Fprint(w, reply)
 				return
 			}
 			data, _ := json.Marshal(req)

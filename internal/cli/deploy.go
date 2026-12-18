@@ -1187,6 +1187,9 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 				stored := func() ([]storedSecret, bool) {
 					return storedSecrets(ctx, client, agentURL(u, prefix, "secrets"), token, out, errout, !f.json)
 				}
+				if handled, code := guideNamedCloudflareCredential(ctx, f, target, stored, out, errout); handled {
+					return code
+				}
 				value, registry, code := secretValue(ctx, f, errout, stored, token)
 				if code != 0 {
 					return code
@@ -1417,6 +1420,12 @@ func sendCommand(ctx context.Context, client *http.Client, base *url.URL, prefix
 	if status != http.StatusOK {
 		values := append([]string{token, f.redactToken}, enteredValues...)
 		printAgentRefusal(errout, safeSecretText(agentclient.Message(status, data), values...), !f.json, older)
+		if cmd == "secret" && len(f.pos) == 2 && f.pos[0] == "set" && status == http.StatusConflict {
+			var refusal api.Error
+			if json.Unmarshal(data, &refusal) == nil && refusal.Code == "conflict" {
+				fmt.Fprintln(errout, "For a managed Cloudflare credential, use kedgr cloudflare rotate or kedgr cloudflare disconnect before setting an ordinary secret.")
+			}
+		}
 		if status == http.StatusConflict && cmd == "deploy" {
 			printLockHolder(ctx, client, target, errout, !f.json, values...)
 		}
