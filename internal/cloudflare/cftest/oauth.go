@@ -419,7 +419,7 @@ func (f *OAuthFake) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	t := f.target(r)
-	if access, ok := f.access[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]; ok {
+	if access, ok := f.access[oauthBearer(r)]; ok {
 		t.client, t.grant = access.grant.ClientID, access.grant.id
 	}
 	if strings.HasPrefix(r.URL.Path, "/oauth2/") {
@@ -463,7 +463,7 @@ func (f *OAuthFake) handle(w http.ResponseWriter, r *http.Request) {
 	if !knownToken {
 		call.TokenID = ""
 	}
-	if child := f.children[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]; child != nil && t.Operation == "tokens_verify" {
+	if child := f.children[oauthBearer(r)]; child != nil && t.Operation == "tokens_verify" {
 		call.TokenID = child.ID
 		t.TokenID = child.ID
 	}
@@ -608,8 +608,16 @@ func (f *OAuthFake) issue(w http.ResponseWriter, g *fakeGrant, scopes []string, 
 	writeJSON(w, 200, response)
 }
 
+func oauthBearer(r *http.Request) string {
+	fields := strings.Fields(r.Header.Get("Authorization"))
+	if len(r.Header.Values("Authorization")) != 1 || len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
+		return ""
+	}
+	return fields[1]
+}
+
 func (f *OAuthFake) api(w http.ResponseWriter, r *http.Request, t oauthTarget) {
-	bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	bearer := oauthBearer(r)
 	access, operator := f.access[bearer]
 	operator = operator && validGrant(access.grant) && time.Now().Before(access.expires)
 	child := f.children[bearer]

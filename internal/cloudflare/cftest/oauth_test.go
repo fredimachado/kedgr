@@ -560,3 +560,33 @@ func TestOAuthFakeConsumedRefreshCannotTargetAnotherGrant(t *testing.T) {
 		})
 	}
 }
+
+func TestOAuthFakeRequiresBearerScheme(t *testing.T) {
+	f, srv := oauthFixture(t)
+	zone := f.AddAccount("account-a", "Same name").AddZone("example.com")
+	access := loginFake(t, f, srv, "grant-a")["access_token"].(string)
+	child := createChild(t, srv, access, zone)["value"].(string)
+	for _, tc := range []struct{ name, method, path, credential, body string }{
+		{"access", "GET", "/client/v4/accounts", access, ""},
+		{"child_verify", "GET", "/client/v4/accounts/account-a/tokens/verify", child, ""},
+		{"child_write", "POST", "/client/v4/zones/" + zone + "/dns_records", child, `{"type":"TXT","name":"test.example.com","content":"value"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, prefix := range []string{"", "Basic "} {
+				req, _ := http.NewRequest(tc.method, srv.URL+tc.path, strings.NewReader(tc.body))
+				req.Header.Set("Authorization", prefix+tc.credential)
+				resp, err := srv.Client().Do(req)
+				if err != nil {
+					t.Fatal("request failed")
+				}
+				resp.Body.Close()
+				if resp.StatusCode != 403 {
+					t.Errorf("credential without Bearer scheme authenticated: HTTP %d", resp.StatusCode)
+				}
+			}
+		})
+	}
+	if len(f.AddAccount("account-a", "Same name").Records(zone)) != 0 {
+		t.Fatal("invalid authorization wrote a record")
+	}
+}
