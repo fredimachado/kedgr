@@ -652,7 +652,13 @@ fi
 #    Each refusal must leave provider and agent state unchanged.
 curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 7a active ingress disconnect"
 d_active=$("$CF_CLI_BIN" cloudflare disconnect --context "$PROJECT/$ENVN" --config "$cfg" --confirm "$PROJECT/$ENVN" --json 2>"$work/d-active.err"); code=$?
-expect_code "disconnect refused with active ingress" 1 "$code" "$d_active$(cat "$work/d-active.err")"
+d_active_err=$(cat "$work/d-active.err")
+expect_code "disconnect refused with active ingress" 1 "$code" "$d_active$d_active_err"
+if jq -e '.outcome_state == "blocked"' <<<"$d_active" >/dev/null && grep -q "cannot disconnect managed Cloudflare credential while dependencies remain" <<<"$d_active_err" && grep -q "ingress" <<<"$d_active_err"; then
+  pass "active ingress disconnect refusal reported blocked ingress dependency diagnostic"
+else
+  fail "active ingress disconnect refusal missing expected dependency diagnostic" "$d_active$d_active_err"
+fi
 calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after step 7a refusal"
 if jq -e '([.[] | select(.Operation == "tokens_delete")] | length == 0) and ([.[] | select(.Operation == "tokens_create")] | length == 0)' <<<"$calls" >/dev/null; then
   pass "active ingress disconnect refusal left Cloudflare provider state unchanged"
@@ -692,14 +698,22 @@ curl_local -f -X POST -H 'Content-Type: application/json' \
 out=$("$BIN" destroy --project "$adopt_proj" -e adopt --config "$cfg" --confirm "$adopt_proj/adopt" --tunnel 2>&1); code=$?
 if [ "$code" -eq 0 ]; then
   fail "destroy with failing adopted DNS release unexpectedly succeeded" "$out"
+elif grep -Eq "Cloudflare unavailable|ingress publish failed" <<<"$out"; then
+  pass "destroy stopped with Cloudflare DNS cleanup failure diagnostic"
 else
-  pass "destroy stopped with outstanding adopted DNS cleanup on dns_records failure"
+  fail "destroy failed without expected Cloudflare DNS diagnostic" "$out"
 fi
 curl_local -f -X DELETE "http://$addr/_fake/faults" >/dev/null || die "clear dns_records fault"
 
 curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 7b disconnect"
 d_adopt=$("$CF_CLI_BIN" cloudflare disconnect --context "$adopt_proj/adopt" --config "$cfg" --confirm "$adopt_proj/adopt" --json 2>"$work/d-adopt.err"); code=$?
-expect_code "disconnect refused while adopted DNS cleanup remains" 1 "$code" "$d_adopt$(cat "$work/d-adopt.err")"
+d_adopt_err=$(cat "$work/d-adopt.err")
+expect_code "disconnect refused while adopted DNS cleanup remains" 1 "$code" "$d_adopt$d_adopt_err"
+if jq -e '.outcome_state == "blocked"' <<<"$d_adopt" >/dev/null && grep -q "cannot disconnect managed Cloudflare credential while dependencies remain" <<<"$d_adopt_err" && grep -q "routes" <<<"$d_adopt_err"; then
+  pass "outstanding adopted DNS disconnect refusal reported blocked routes dependency diagnostic"
+else
+  fail "outstanding adopted DNS disconnect refusal missing expected routes dependency diagnostic" "$d_adopt$d_adopt_err"
+fi
 calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after step 7b refusal"
 if jq -e '([.[] | select(.Operation == "tokens_delete")] | length == 0) and ([.[] | select(.Operation == "tokens_create")] | length == 0)' <<<"$calls" >/dev/null; then
   pass "outstanding adopted DNS disconnect refusal left provider unchanged"
