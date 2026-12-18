@@ -497,7 +497,7 @@ func TestCloudflareNullableCredentialTransitions(t *testing.T) {
 		t.Fatalf("after reconnect: %+v %v", cred, err)
 	}
 
-	// Corrupt stored metadata (identical current/previous IDs, unknown keys, wrong version, created_by_kedgr=false) is rejected on read.
+	// Corrupt stored metadata: mutate one field at a time on the valid stored curRaw so each check is tested independently.
 	var curRaw []byte
 	if err := s.db.QueryRowContext(ctx, `SELECT current_metadata FROM cloudflare_credentials WHERE env='prod'`).Scan(&curRaw); err != nil {
 		t.Fatal(err)
@@ -508,17 +508,34 @@ func TestCloudflareNullableCredentialTransitions(t *testing.T) {
 	if _, err := s.CloudflareCredential(ctx); err == nil {
 		t.Fatal("accepted identical current and previous token IDs")
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE cloudflare_credentials SET previous_metadata=NULL, current_metadata=? WHERE env='prod'`, []byte(`{"version":2,"id":"x"}`)); err != nil {
-		t.Fatal(err)
+	mutateStored := func(t *testing.T, mutate func(map[string]any)) []byte {
+		t.Helper()
+		var fields map[string]any
+		if err := json.Unmarshal(curRaw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		mutate(fields)
+		out, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
 	}
-	if _, err := s.CloudflareCredential(ctx); err == nil {
-		t.Fatal("accepted unsupported metadata version")
-	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE cloudflare_credentials SET current_metadata=? WHERE env='prod'`, []byte(`{"version":1,"id":"x","extra":"bad"}`)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.CloudflareCredential(ctx); err == nil {
-		t.Fatal("accepted metadata with unknown field")
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"unsupported version", func(m map[string]any) { m["version"] = 2 }},
+		{"unknown field", func(m map[string]any) { m["extra"] = "bad" }},
+		{"created_by_kedgr false", func(m map[string]any) { m["created_by_kedgr"] = false }},
+	} {
+		raw := mutateStored(t, tc.mutate)
+		if _, err := s.db.ExecContext(ctx, `UPDATE cloudflare_credentials SET previous_metadata=NULL, current_metadata=? WHERE env='prod'`, raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CloudflareCredential(ctx); err == nil {
+			t.Fatalf("accepted stored metadata with %s", tc.name)
+		}
 	}
 }
 
