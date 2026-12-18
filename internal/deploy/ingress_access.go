@@ -784,6 +784,16 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 		case accessAdopt:
 			created = false
 		}
+		if wrote := step.Action == accessCreate || step.Action == accessUpdate; wrote && err == nil && live.ID != "" {
+			// The answer must be the policy Kedgr asked for; a field it leaves out is read back.
+			if live.Decision == "" || live.Include == nil {
+				live, err = s.cf.AccessPolicy(ctx, account, live.ID)
+				step.Live = &live
+			}
+			if err == nil && (live.Decision != step.Desired.Decision || !sameAccessMembers(live.Include, step.Desired.Include)) {
+				return errAccessUpdate
+			}
+		}
 		if err != nil || step.Live == nil || step.Live.ID == "" {
 			return accessWriteRefusal(accessApps, accessResultError(err))
 		}
@@ -821,10 +831,15 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 		case accessAdopt:
 			created = false
 		}
-		if err == nil && step.Live != nil && step.Live.ID != "" && step.Live.AUD == "" {
-			// A write answer without the audience is read back before the guard needs it.
+		wrote := step.Action == accessCreate || step.Action == accessUpdate || step.Action == accessTakeOver
+		if err == nil && step.Live != nil && step.Live.ID != "" && (step.Live.AUD == "" || wrote && appAnswerIncomplete(*step.Live)) {
+			// A write answer without the audience, or without a field the check below needs, is read back.
 			live, err = s.cf.AccessApp(ctx, account, step.Live.ID)
 			step.Live = &live
+		}
+		if wrote && err == nil && step.Live.ID != "" && !appAnswerMatches(*step.Live, spec) {
+			// The guard goes up only for the application Kedgr asked for.
+			return errAccessUpdate
 		}
 		if err != nil || step.Live == nil || step.Live.ID == "" || step.Live.AUD == "" {
 			return accessWriteRefusal(accessApps, accessResultError(err))
@@ -974,4 +989,21 @@ func (w accessWork) sharedApplications() []string {
 		}
 	}
 	return out
+}
+
+// appAnswerIncomplete reports whether an application write's answer leaves out a field appAnswerMatches checks.
+func appAnswerIncomplete(a cloudflare.AccessApp) bool {
+	return a.Policies == nil || a.Destinations == nil || a.AllowedIDPs == nil || a.SessionDuration == ""
+}
+
+// appAnswerMatches reports whether a is the application spec asked for in what decides who gets in: its one policy link,
+// its one public destination, the one-time PIN login only and the session. Cloudflare may leave out
+// allow_authenticate_via_warp, which Kedgr sends as false, so it is not checked.
+func appAnswerMatches(a cloudflare.AccessApp, spec cloudflare.AccessAppSpec) bool {
+	have, err := time.ParseDuration(a.SessionDuration)
+	want, werr := time.ParseDuration(spec.SessionDuration)
+	return len(a.Policies) == 1 && len(spec.Policies) == 1 && a.Policies[0].ID == spec.Policies[0].ID &&
+		len(a.Destinations) == 1 && a.Destinations[0].Type == "public" && a.Destinations[0].URI == spec.Destinations[0].URI &&
+		len(a.Destinations[0].Overrides) == 0 && slices.Equal(a.AllowedIDPs, spec.AllowedIDPs) &&
+		err == nil && werr == nil && have == want
 }

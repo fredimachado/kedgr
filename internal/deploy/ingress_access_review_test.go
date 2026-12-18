@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -341,6 +342,77 @@ func TestAccessGuardOwnershipIsExact(t *testing.T) {
 			if tc.policy == "" && (got == nil || got.TeamName != tc.team || !slices.Equal(got.AudTag, auds)) {
 				t.Errorf("public rule's foreign guard became %+v", got)
 			}
+		})
+	}
+}
+
+// TestAccessWriteAnswersAreVerified checks that the policy and application an Access write answers with are what Kedgr
+// asked for before any route is published. A missing field is read back; a differing one stops the run.
+func TestAccessWriteAnswersAreVerified(t *testing.T) {
+	m := protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com"]}}`, ""), imageApp("api", "family", accessHost))
+	// edit rewrites the answer to the first write of method under prefix with change, applied to its result object.
+	edit := func(f *ingressFixture, method, prefix string, change func(result map[string]json.RawMessage)) {
+		done := false
+		f.calls.rewrite(func(m, path string, body []byte) []byte {
+			if done || m != method || !strings.HasPrefix(path, prefix) {
+				return body
+			}
+			done = true
+			var answer map[string]json.RawMessage
+			var result map[string]json.RawMessage
+			if json.Unmarshal(body, &answer) != nil || json.Unmarshal(answer["result"], &result) != nil {
+				return body
+			}
+			change(result)
+			raw, _ := json.Marshal(result) //nolint:errcheck // A map of raw messages always encodes.
+			answer["result"] = raw
+			out, _ := json.Marshal(answer) //nolint:errcheck // As above.
+			return out
+		})
+	}
+	prefix := "/accounts/" + ingressAccount + "/access/"
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		change func(result map[string]json.RawMessage)
+		ok     bool
+	}{
+		{"application answer without its policy link", "POST", prefix + "apps", func(r map[string]json.RawMessage) { delete(r, "policies") }, true},
+		{"application answer with another policy link", "POST", prefix + "apps", func(r map[string]json.RawMessage) {
+			r["policies"] = json.RawMessage(`[{"id":"0000ffff-0000-4000-8000-00000000ffff","precedence":1}]`)
+		}, false},
+		{"application answer with another login method", "POST", prefix + "apps", func(r map[string]json.RawMessage) {
+			r["allowed_idps"] = json.RawMessage(`["0000ffff-0000-4000-8000-00000000ffff"]`)
+		}, false},
+		{"application answer without its session", "POST", prefix + "apps", func(r map[string]json.RawMessage) { delete(r, "session_duration") }, true},
+		{"application answer without the warp setting", "POST", prefix + "apps", func(r map[string]json.RawMessage) { delete(r, "allow_authenticate_via_warp") }, true},
+		{"policy answer without its members", "POST", prefix + "policies", func(r map[string]json.RawMessage) { delete(r, "include") }, true},
+		{"policy answer with another decision", "POST", prefix + "policies", func(r map[string]json.RawMessage) { r["decision"] = json.RawMessage(`"bypass"`) }, false},
+		{"policy answer with other members", "POST", prefix + "policies", func(r map[string]json.RawMessage) {
+			r["include"] = json.RawMessage(`[{"email":{"email":"x@example.com"}}]`)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIngressFixture(t)
+			seedApps(t, f.store, "api")
+			f.applyIngress("public", protectedManifest(t, "", imageApp("api", "", accessHost)))
+			config := f.cf.Config(f.tunnel().ID)
+			edit(f, tc.method, tc.path, tc.change)
+			op := applyAccess(f, "protect", m, false)
+			if !tc.ok {
+				if op.State != "failed" || op.Err != string(errAccessUpdate) {
+					t.Fatalf("apply %s: %s, want the Access update refusal", op.State, op.Err)
+				}
+				if got := f.cf.Config(f.tunnel().ID); !bytes.Equal(got, config) {
+					t.Errorf("a differing answer published routes: %s", got)
+				}
+				return
+			}
+			if op.State != "succeeded" {
+				t.Fatalf("apply %s: %s", op.State, op.Err)
+			}
+			checkProtected(t, f, f.tunnelConfig(f.tunnel().ID), accessHost, "family", "168h")
 		})
 	}
 }
