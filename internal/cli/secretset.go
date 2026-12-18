@@ -29,19 +29,6 @@ import (
 // reads the rest of the link as the token's permission groups and name.
 const cloudflareTokenTemplate = "https://dash.cloudflare.com/?to=/:account/api-tokens&permissionGroupKeys="
 
-// cloudflareTunnelWritePermission is Cloudflare's permission group ID for "Cloudflare Tunnel Write".
-const cloudflareTunnelWritePermission = "c07321b023e944ff818fec44d8203567"
-
-// cloudflareDNSPermission is Cloudflare's documented short key for the DNS permission.
-const cloudflareDNSPermission = "dns"
-
-// Cloudflare's documented account-token short keys for "Access: Apps and Policies" and "Access: Organizations, Identity
-// Providers, and Groups".
-const (
-	cloudflareAccessPermission        = "access"
-	cloudflareAccessAccountPermission = "access_acct"
-)
-
 // cloudflareURLEnv overrides the Cloudflare API base URL that the check asks. Tests and the end-to-end fixture set it.
 const cloudflareURLEnv = "KEDGR_CLOUDFLARE_API_URL"
 
@@ -219,14 +206,19 @@ func cloudflareCheck(m *manifest.Manifest, env string) func(context.Context, str
 // permissions the token needs filled in. The DNS permission is in the link only when the manifest keeps DNS on, and the
 // two Access permissions only when it configures Access. token is the name proposed for the new token.
 func cloudflareGuide(name, token string, dns, access bool) secretGuide {
-	perms := []cloudflarePermission{{Key: cloudflareTunnelWritePermission, Type: "edit"}}
+	// The link fills in the token template entries of the permissions managed ingress needs. Zone Read has none: only
+	// provisioning grants it.
+	var perms []cloudflarePermission
+	for _, p := range cloudflare.Permissions(dns, access) {
+		if p.TemplateKey != "" {
+			perms = append(perms, cloudflarePermission{Key: p.TemplateKey, Type: p.TemplateType})
+		}
+	}
 	labels := []string{"Account > Cloudflare Tunnel > Edit"}
 	if dns {
-		perms = append(perms, cloudflarePermission{Key: cloudflareDNSPermission, Type: "edit"})
 		labels = append(labels, "Zone > DNS > Edit")
 	}
 	if access {
-		perms = append(perms, cloudflarePermission{Key: cloudflareAccessPermission, Type: "edit"}, cloudflarePermission{Key: cloudflareAccessAccountPermission, Type: "edit"})
 		labels = append(labels, "Account > Access: Apps and Policies > Edit", "Account > Access: Organizations, Identity Providers, and Groups > Edit")
 	}
 	keys, _ := json.Marshal(perms) //nolint:errcheck // Each permission has only the string fields Key and Type.

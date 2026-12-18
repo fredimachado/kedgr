@@ -3,8 +3,10 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -130,6 +132,41 @@ func TestAccessTokenTemplatePermissions(t *testing.T) {
 				t.Errorf("zone advice with DNS %v:\n%s", tc.dns, text)
 			}
 		})
+	}
+}
+
+// TestCloudflareGuideMatchesPermissionTemplates keeps the guide's link and cloudflare.Permissions' token template entries
+// one list: both must equal the pinned groups, and the link must stay byte for byte what Cloudflare's form reads.
+func TestCloudflareGuideMatchesPermissionTemplates(t *testing.T) {
+	const tunnel = `{"key":"c07321b023e944ff818fec44d8203567","type":"edit"}`
+	const dnsEdit, apps, organizations = `{"key":"dns","type":"edit"}`, `{"key":"access","type":"edit"}`, `{"key":"access_acct","type":"edit"}`
+	for _, tc := range []struct {
+		dns, access bool
+		want        []string
+	}{
+		{false, false, []string{tunnel}},
+		{true, false, []string{tunnel, dnsEdit}},
+		{false, true, []string{tunnel, apps, organizations}},
+		{true, true, []string{tunnel, dnsEdit, apps, organizations}},
+	} {
+		want := "[" + strings.Join(tc.want, ",") + "]"
+		var templates []permissionGroup
+		for _, p := range cloudflare.Permissions(tc.dns, tc.access) {
+			if p.TemplateKey != "" {
+				templates = append(templates, permissionGroup{p.TemplateKey, p.TemplateType})
+			}
+		}
+		got, err := json.Marshal(templates)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("dns %v, access %v: cloudflare.Permissions template entries %s, want %s", tc.dns, tc.access, got, want)
+		}
+		link := urlLine(t, guideText(cloudflareGuide("CF_TOKEN", "kedgr-demo-prod", tc.dns, tc.access)))
+		if wantLink := "https://dash.cloudflare.com/?to=/:account/api-tokens&permissionGroupKeys=" + url.QueryEscape(want) + "&name=kedgr-demo-prod"; link != wantLink {
+			t.Errorf("dns %v, access %v: link\n%s\nwant\n%s", tc.dns, tc.access, link, wantLink)
+		}
 	}
 }
 
