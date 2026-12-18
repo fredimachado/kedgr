@@ -89,6 +89,7 @@ image_imported=1
 d push "$tag" >/dev/null || die "push fakecloudflared image"
 pinned=$(d image inspect "$tag" | jq -er --arg prefix "$repo@sha256:" '.[0].RepoDigests | map(select(startswith($prefix))) | select(length == 1) | .[0]') || die "read fakecloudflared digest"
 [ -n "$pinned" ] || die "empty fakecloudflared digest"
+web_repo="$REG/e2e/web"
 web_img="$REG/e2e/web@$WEB_V1_DIGEST"
 
 # Start fakecloudflare with OAuth and Access endpoints.
@@ -219,14 +220,20 @@ ingress:
 apps:
   web:
     kind: image
-    image: $web_img
+    image: $web_repo
     roles:
       main:
         port: 80
         hostnames: [$pub_host]
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
 YML
 
-"$CF_CLI_BIN" context link "$dns_proj" "$dns_dir/.kedgr" --config "$cfg" >/dev/null || die "link dns project"
+"$CF_CLI_BIN" context link --manifest-dir "$dns_dir/.kedgr" --config "$cfg" >/dev/null || die "link dns project"
 step1_out=$("$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" --json 2>"$work/step1.err") || die "step 1 public connect failed" "$(cat "$work/step1.err")"
 jq -e '.outcome_state=="connected" and .credential_installed==true and .credential_confirmed==true' <<<"$step1_out" >/dev/null || die "step 1 unexpected outcome" "$step1_out"
 [ ! -e "$work/browser.events" ] || die "step 1 public connect unexpectedly reauthorized"
@@ -241,9 +248,9 @@ jq -e --arg acct "com.cloudflare.api.account.$acct_id" '
 pass "step 1: public DNS environment connected with standard profile and no Access scopes"
 
 # Deploy web and apply public ingress so live service availability is established before step 2/6.
-"$BIN" deploy web --context "$dns_proj/$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/deploy1.err" || die "deploy web in step 1" "$(cat "$work/deploy1.err")"
+"$BIN" deploy web --version "$WEB_V1_DIGEST" --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/deploy1.err" || die "deploy web in step 1" "$(cat "$work/deploy1.err")"
 dns_deployed=1
-"$BIN" ingress apply --context "$dns_proj/$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/ingress1.err" || die "apply public ingress in step 1" "$(cat "$work/ingress1.err")"
+"$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/ingress1.err" || die "apply public ingress in step 1" "$(cat "$work/ingress1.err")"
 pass "step 1: public web service and ingress applied"
 
 # ---------------------------------------------------------------------------
@@ -379,7 +386,7 @@ apps:
         hostnames: [$nodns_host]
         access: team
 YML
-"$CF_CLI_BIN" context link "$nodns_proj" "$nodns_dir/.kedgr" --config "$cfg" >/dev/null || die "link nodns project"
+"$CF_CLI_BIN" context link --manifest-dir "$nodns_dir/.kedgr" --config "$cfg" >/dev/null || die "link nodns project"
 step5_out=$(CI= PATH="$work/browser-bin:$PATH" "$CF_CLI_BIN" cloudflare connect --context "$nodns_proj/$nodns_env" --config "$cfg" --confirm "$nodns_proj/$nodns_env" --json 2>"$work/step5.err") || die "step 5 DNS-off connect failed" "$(cat "$work/step5.err")"
 jq -e '.outcome_state=="connected" and .credential_confirmed==true' <<<"$step5_out" >/dev/null || die "step 5 unexpected outcome" "$step5_out"
 st5=$("$CF_CLI_BIN" cloudflare status --context "$nodns_proj/$nodns_env" --config "$cfg" --json) || die "read step 5 status"
@@ -429,8 +436,8 @@ apps:
         hostnames: [$inv_host]
         access: team
 YML
-"$CF_CLI_BIN" context link "$inv_proj" "$inv_dir/.kedgr" --config "$cfg" >/dev/null || die "link inv project"
-"$BIN" secret set CF_TOKEN --value-file "$manual_file" --context "$inv_proj/$inv_env" --config "$cfg" >/dev/null || die "seed manual secret for step 6"
+"$CF_CLI_BIN" context link --manifest-dir "$inv_dir/.kedgr" --config "$cfg" >/dev/null || die "link inv project"
+"$BIN" secret set CF_TOKEN --project "$inv_proj" -e "$inv_env" --config "$cfg" <"$manual_file" >/dev/null || die "seed manual secret for step 6"
 
 # 6a. Refused identity-provider reads stop migration and keep manual secret intact.
 curl_local -fsS -X POST -H 'Content-Type: application/json' \
@@ -467,7 +474,7 @@ curl_local -fsS -X POST -H 'Content-Type: application/json' \
   --data-binary "$(jq -nc --arg p "/accounts/$acct_id/access/policies" '{method:"POST",prefix:$p,status:403}')" \
   "http://$addr/_fake/fail" >/dev/null || die "inject Access policy POST 403"
 code=0
-out6c=$("$BIN" ingress apply --context "$dns_proj/$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || code=$?
+out6c=$("$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || code=$?
 [ "$code" -ne 0 ] || die "6c refused first Access write must fail ingress apply" "$out6c"
 grep -Fq "Cloudflare Access needs Apps and Policies Edit permission" <<<"$out6c" || die "6c missing fixed Access write refusal" "$out6c"
 
@@ -481,8 +488,8 @@ jq -e --arg priv "$priv_host" --arg adm "$admin_host" --arg pub "$pub_host" '
 
 # Clear write fault and confirm real protected publication succeeds with the managed Access credential.
 curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die "clear 6c fault"
-"$BIN" deploy admin --context "$dns_proj/$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/deploy-admin.err" || die "deploy protected admin after clearing fault failed" "$(cat "$work/deploy-admin.err")"
-"$BIN" ingress apply --context "$dns_proj/$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/ingress6c-ok.err" || die "protected ingress apply after clearing fault failed" "$(cat "$work/ingress6c-ok.err")"
+"$BIN" deploy admin --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/deploy-admin.err" || die "deploy protected admin after clearing fault failed" "$(cat "$work/deploy-admin.err")"
+"$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/ingress6c-ok.err" || die "protected ingress apply after clearing fault failed" "$(cat "$work/ingress6c-ok.err")"
 state_ok=$(curl_local -fsS "http://$addr/_fake/state") || die "read fake state after protected apply"
 jq -e --arg priv "$priv_host" --arg adm "$admin_host" '
   ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$priv and .originRequest.access.required==true)] | length) == 1
