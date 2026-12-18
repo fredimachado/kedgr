@@ -33,6 +33,7 @@ cf_pid="$RUN/fakecloudflare-137.pid"
 cf_log="$LOG/fakecloudflare-137.log"
 
 login_pid=""
+proxy_pid=""
 fake_started=""
 agent_changed=""
 state_moved=""
@@ -53,6 +54,10 @@ cleanup() {
   if [ -n "$login_pid" ] && kill -0 "$login_pid" 2>/dev/null; then
     kill -TERM "$login_pid" 2>/dev/null || :
     wait "$login_pid" 2>/dev/null || :
+  fi
+  if [ -n "$proxy_pid" ] && kill -0 "$proxy_pid" 2>/dev/null; then
+    kill -TERM "$proxy_pid" 2>/dev/null || :
+    wait "$proxy_pid" 2>/dev/null || :
   fi
   if [ -n "$ingress_applied" ]; then
     base_manifest | write_manifest >/dev/null 2>&1 || :
@@ -164,7 +169,11 @@ rec_rej_agent_gen=$(gen_agent_token "$rec_proj" rej bot --agent) || die "generat
 export KEDGR_CF137_REC_REJ_AGENT=$(printf '%s\n' "$rec_rej_agent_gen" | sed -n '1p')
 rec_rej_agent_entry=$(printf '%s\n' "$rec_rej_agent_gen" | sed -n '2p')
 
-for sub in shop blog api prot reccut recrej; do
+rec_lost_gen=$(gen_agent_token "$rec_proj" lost admin) || die "generate rec lost token"
+export KEDGR_CF137_REC_LOST=$(printf '%s\n' "$rec_lost_gen" | sed -n '1p')
+rec_lost_entry=$(printf '%s\n' "$rec_lost_gen" | sed -n '2p')
+
+for sub in shop blog api prot reccut recrej reclost; do
   mkdir -p "$work/state-$sub" || die "mkdir state-$sub"
   openssl rand 32 >"$work/key-$sub" || die "generate key-$sub"
   chmod 600 "$work/key-$sub"
@@ -177,7 +186,8 @@ jq --arg url "http://$addr/client/v4" \
   --arg ap "$api_proj" --argjson ae "$api_entry" --arg ad "$work/state-api" --arg ak "$work/key-api" \
   --arg pp "$prot_proj" --argjson ph "$prot_human_entry" --argjson pa "$prot_agent_entry" --arg pd "$work/state-prot" --arg pk "$work/key-prot" \
   --arg rp "$rec_proj" --argjson rc "$rec_cut_entry" --arg rcd "$work/state-reccut" --arg rck "$work/key-reccut" \
-  --argjson rrh "$rec_rej_human_entry" --argjson rra "$rec_rej_agent_entry" --arg rrd "$work/state-recrej" --arg rrk "$work/key-recrej" '
+  --argjson rrh "$rec_rej_human_entry" --argjson rra "$rec_rej_agent_entry" --arg rrd "$work/state-recrej" --arg rrk "$work/key-recrej" \
+  --argjson rl "$rec_lost_entry" --arg rld "$work/state-reclost" --arg rlk "$work/key-reclost" '
   .cloudflare_api_url = $url |
   .environments += [
     {project:$sp, environment:"prod", state_dir:$sd, key_file:$sk, tokens:[$se]},
@@ -185,7 +195,8 @@ jq --arg url "http://$addr/client/v4" \
     {project:$ap, environment:"staging", state_dir:$ad, key_file:$ak, tokens:[$ae]},
     {project:$pp, environment:"prot", protected:true, state_dir:$pd, key_file:$pk, tokens:[$ph, $pa]},
     {project:$rp, environment:"cut", state_dir:$rcd, key_file:$rck, tokens:[$rc]},
-    {project:$rp, environment:"rej", protected:true, state_dir:$rrd, key_file:$rrk, tokens:[$rrh, $rra]}
+    {project:$rp, environment:"rej", protected:true, state_dir:$rrd, key_file:$rrk, tokens:[$rrh, $rra]},
+    {project:$rp, environment:"lost", state_dir:$rld, key_file:$rlk, tokens:[$rl]}
   ]
 ' "$RUN/agent.json" >"$RUN/agent.json.new" || die "update agent.json"
 chmod 600 "$RUN/agent.json.new"
@@ -590,6 +601,117 @@ if jq -e --arg win "$winner_id" '.mode == "managed" and .current.id == $win and 
   pass "concurrent winner remains installed and healthy after loser cleanup"
 else
   fail "winner unhealthy after loser cleanup" "$st_winner_after"
+fi
+
+# 7e. Real lost agent installation response after commit: forward POST /secrets to the
+#     real agent, verify HTTP 200 commit, drop the response (plus the immediate follow-up
+#     status probe), then reconcile via --resume and assert revision == 1 and zero extra writes.
+lost_status_file="$work/lost-proxy.status"
+rm -f "$lost_status_file"
+coproc LOST_PROXY { exec python3 - "$agent_url" "$lost_status_file" 2>"$work/lost-proxy.log" <<'PY'
+import http.server, sys, urllib.request, urllib.error
+
+upstream_base, status_path = sys.argv[1].rstrip("/"), sys.argv[2]
+state = {"cut_post": True, "cut_next_status": False}
+
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _forward(self):
+        path_only = self.path.split("?", 1)[0]
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(length) if length > 0 else None
+        if self.command == "GET" and path_only.endswith("/cloudflare/credential") and state["cut_next_status"]:
+            state["cut_next_status"] = False
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            msg = b'{"code":"unavailable","message":"transient status loss"}'
+            self.send_header("Content-Length", str(len(msg)))
+            self.end_headers()
+            self.wfile.write(msg)
+            return
+
+        req = urllib.request.Request(upstream_base + self.path, data=body, method=self.command)
+        for k, v in self.headers.items():
+            if k.lower() not in ("host", "content-length", "connection"):
+                req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                code, resp_body, ctype = resp.status, resp.read(), resp.headers.get("Content-Type", "application/json")
+        except urllib.error.HTTPError as exc:
+            code, resp_body, ctype = exc.code, exc.read(), exc.headers.get("Content-Type", "application/json")
+
+        if self.command == "POST" and self.path.endswith("/secrets") and state["cut_post"]:
+            state["cut_post"] = False
+            state["cut_next_status"] = True
+            with open(status_path, "w") as fh:
+                fh.write(str(code))
+            # Drop the response after the real agent has already committed.
+            self.close_connection = True
+            return
+
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        self.wfile.write(resp_body)
+
+    def do_GET(self):
+        self._forward()
+
+    def do_POST(self):
+        self._forward()
+
+    def do_DELETE(self):
+        self._forward()
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+print(srv.server_port, flush=True)
+srv.serve_forever()
+PY
+}
+proxy_pid=$LOST_PROXY_PID
+IFS= read -r proxy_port <&"${LOST_PROXY[0]}" || die "start lost-response proxy"
+cfg_lost="$work/config-lost.json"
+jq -n --arg rp "$rec_proj" --arg u "http://127.0.0.1:$proxy_port" '{
+  projects: {
+    ($rp): {environments: {"lost": {url: $u, token_env: "KEDGR_CF137_REC_LOST"}}}
+  }
+}' >"$cfg_lost" || die "write lost-response CLI config"
+out=$("$CF_CLI_BIN" context link --config "$cfg_lost" --manifest-dir "$work/rec" 2>&1); code=$?
+expect_code "link lost-response checkout" 0 "$code" "$out"
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before lost agent response"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$rec_proj/lost" --config "$cfg_lost" --confirm "$rec_proj/lost" --json 2>"$work/lost-conn.err"); code=$?
+expect_code "lost agent installation response returns uncertain error (exit 1)" 1 "$code" "$out$(cat "$work/lost-conn.err")"
+expect_eq "real agent committed HTTP 200 before response was cut" "200" "$(cat "$lost_status_file" 2>/dev/null || true)"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after lost agent response"
+if jq -e '([.[] | select(.Operation == "tokens_create")] | length == 1) and ([.[] | select(.Operation == "tokens_delete")] | length == 0)' <<<"$calls" >/dev/null; then
+  pass "lost agent response left one created token and zero deletes"
+else
+  fail "unexpected calls on lost agent response" "$calls"
+fi
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before lost-response resume"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$rec_proj/lost" --config "$cfg_lost" --resume --json 2>"$work/lost-res.err"); code=$?
+expect_code "resume settles committed lost agent installation cleanly" 0 "$code" "$out$(cat "$work/lost-res.err")"
+if jq -e '.outcome_state == "connected" and .credential_installed == true and .credential_confirmed == true' <<<"$out" >/dev/null; then
+  pass "resume confirmed lost agent installation from authoritative status"
+else
+  fail "lost-response resume JSON" "$out"
+fi
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after lost-response resume"
+if jq -e '([.[] | select(.Operation == "tokens_create")] | length == 0) and ([.[] | select(.Operation == "tokens_delete")] | length == 0)' <<<"$calls" >/dev/null; then
+  pass "lost-response resume performed zero unintended provider token mutations"
+else
+  fail "unexpected provider mutations during lost-response resume" "$calls"
+fi
+st_lost=$("$CF_CLI_BIN" cloudflare status --context "$rec_proj/lost" --config "$cfg_lost" --json) || die "status after lost-response resume"
+if jq -e '.mode == "managed" and .revision == 1 and all(.checks[]; .state == "ok")' <<<"$st_lost" >/dev/null; then
+  pass "lost-response installation remained at revision 1 with healthy checks"
+else
+  fail "status after lost-response resume" "$st_lost"
 fi
 
 # 9. Log out locally and perform a deployment and ingress operation through the ordinary agent.
