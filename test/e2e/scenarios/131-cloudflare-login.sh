@@ -108,10 +108,10 @@ login_pid=""
 out1=$(cat "$work/out1")
 err1=$(cat "$work/err1")
 expect_code "headless JSON login succeeds" 0 "$code" "$out1$err1"
-if jq -e '.state == "signed_in" and .persistent == true and .storage == "test file store" and (.granted | length == 6) and (.account_count == null)' <<<"$out1" >/dev/null; then
-  pass "JSON result reports saved login without account count"
+if jq -e '.state == "signed_in" and .persistent == true and .storage == "test file store" and (.granted | length == 6) and (.account_count == 1)' <<<"$out1" >/dev/null; then
+  pass "JSON result reports saved login and accessible account count"
 else
-  fail "JSON result reports saved login without account count" "$out1"
+  fail "JSON result reports saved login and accessible account count" "$out1"
 fi
 expect_not_contains "stdout contains no access token" "$out1" "fake-access-"
 expect_not_contains "stdout contains no refresh token" "$out1" "fake-refresh-"
@@ -321,5 +321,25 @@ else
 fi
 exchanges=$(count_exchanges) || die "count exchanges after interrupt"
 expect_eq "interrupted login triggers zero exchanges" "0" "$exchanges"
+
+# Discovery failure leaves a successful saved login intact and its count unknown.
+export KEDGR_E2E_CLOUDFLARE_CALLBACK_URL="http://127.0.0.1:0/oauth/callback"
+curl_local -f -X POST -H 'Content-Type: application/json' -d '{"operation":"accounts_list","phase":"before","mode":"status","status":503}' "http://$addr/_fake/faults" >/dev/null || die "inject login discovery outage"
+"$CF_CLI_BIN" cloudflare login --no-browser --json >"$work/out-unavailable" 2>"$work/err-unavailable" </dev/null &
+login_pid=$!
+wait_for "login discovery outage start link" grep -Eq 'http://127\.0\.0\.1:[0-9]+/oauth/start/' "$work/err-unavailable" || die "capture outage login start link"
+start_url=$(extract_start_url "$work/err-unavailable")
+cb_host=${start_url#http://}; cb_host=${cb_host%%/*}
+configure_fake_oauth "http://$cb_host/oauth/callback" || die "configure outage login"
+loc=$(fetch_location "$start_url") || die "open outage start link"
+cb_url=$(fetch_location "$loc") || die "authorize outage login"
+curl_local -f "$cb_url" >/dev/null || die "complete outage callback"
+wait "$login_pid"; code=$?; login_pid=""
+expect_code "login succeeds despite discovery outage" 0 "$code" "$(cat "$work/out-unavailable")"
+if jq -e '.state=="signed_in" and .persistent and .account_count==null' "$work/out-unavailable" >/dev/null; then pass "unavailable discovery leaves account count unknown"; else fail "unavailable discovery leaves account count unknown"; fi
+expect_contains "login explains unavailable discovery" "$(cat "$work/err-unavailable")" "account discovery is unavailable"
+saved=$("$CF_CLI_BIN" cloudflare status --json 2>"$work/saved-err"); code=$?
+expect_code "login remains saved after discovery outage" 0 "$code" "$saved"
+if jq -e '.state=="signed_in" and .persistent' <<<"$saved" >/dev/null; then pass "discovery outage did not erase saved login"; else fail "discovery outage did not erase saved login" "$saved"; fi
 
 finish

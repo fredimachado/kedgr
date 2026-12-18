@@ -1,0 +1,346 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"kedgr/internal/cfoauth"
+	"kedgr/internal/cloudflare/cftest"
+	"kedgr/internal/credstore"
+	"kedgr/internal/credstore/credtest"
+)
+
+type discoveryMemory struct {
+	*credtest.Memory
+	key credstore.Key
+}
+
+func (s *discoveryMemory) Set(key credstore.Key, value string) error {
+	s.key = key
+	return s.Memory.Set(key, value)
+}
+func (s *discoveryMemory) expire(t *testing.T) {
+	t.Helper()
+	raw, err := s.Get(s.key)
+	if err != nil {
+		t.Fatal("read test session")
+	}
+	var wire map[string]any
+	if json.Unmarshal([]byte(raw), &wire) != nil {
+		t.Fatal("decode test session")
+	}
+	wire["i"] = time.Now().Add(-2 * time.Hour).Unix()
+	wire["e"] = time.Now().Add(-time.Hour).Unix()
+	wire["a"] = "expired-test-access"
+	b, err := json.Marshal(wire)
+	if err != nil || s.Set(s.key, string(b)) != nil {
+		t.Fatal("expire test session")
+	}
+}
+
+func discoveryCLI(t *testing.T, signedIn bool) (*cftest.OAuthFake, *discoveryMemory) {
+	t.Helper()
+	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	t.Setenv("KEDGR_ENV", "")
+	t.Chdir(t.TempDir())
+	fake := cftest.NewOAuthFake()
+	fake.AddAccount("account-a", "Same name").AddZone("example.com")
+	fake.AddAccount("account-b", "Same name").AddZone("shop.example.com")
+	mux := http.NewServeMux()
+	fake.Register(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	mem := &discoveryMemory{Memory: credtest.NewMemory()}
+	dir := t.TempDir()
+	oldRT, oldSession, oldBrowser := cloudflareRuntimeProvider, cloudflareSessionProvider, cloudflareBrowserOpener
+	t.Cleanup(func() {
+		cloudflareRuntimeProvider = oldRT
+		cloudflareSessionProvider = oldSession
+		cloudflareBrowserOpener = oldBrowser
+	})
+	cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+		return cloudflareRuntime{ClientID: "000000000000000000000000000000d4", Namespace: "kedgr-discovery-test", AuthorizeURL: srv.URL + "/oauth2/auth", TokenURL: srv.URL + "/oauth2/token", RevokeURL: srv.URL + "/oauth2/revoke", CallbackURL: "http://127.0.0.1:0/oauth/callback", APIBase: srv.URL + "/client/v4", StateDir: dir, SessionStore: func(string) (credstore.Store, error) { return mem, nil }}, nil
+	}
+	cloudflareSessionProvider = cloudflareSession
+	cloudflareBrowserOpener = func(context.Context, string) error {
+		t.Error("discovery opened a browser")
+		return errors.New("unexpected browser")
+	}
+	if signedIn {
+		mgr, err := cloudflareSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		scopes, _ := cfoauth.ProfileScopes("discovery")
+		_, err = mgr.Login(context.Background(), cfoauth.Authorization{Scopes: scopes, Start: func(link string) error { return discoveryCompleteLogin(link, fake, scopes) }})
+		if err != nil {
+			t.Fatal("fixture login failed")
+		}
+	}
+	return fake, mem
+}
+
+func discoveryCompleteLogin(link string, fake *cftest.OAuthFake, scopes []string) error {
+	const clientID = "000000000000000000000000000000d4"
+	if err := completeFakeStartURL(link, fake, clientID, scopes); err != nil {
+		return err
+	}
+	u, err := url.Parse(link)
+	if err != nil {
+		return err
+	}
+	fake.Configure(cftest.OAuthConfig{ClientID: clientID, GrantID: "grant-cli", RedirectURI: "http://" + u.Host + "/oauth/callback", Scopes: scopes, Accounts: []string{"account-a", "account-b"}})
+	return nil
+}
+
+func TestCloudflareDiscoveryUsesIsolatedAPIBase(t *testing.T) {
+	fake, _ := discoveryCLI(t, true)
+	var otherCalls atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { otherCalls.Add(1); w.WriteHeader(403) }))
+	defer other.Close()
+	t.Setenv(cloudflareURLEnv, other.URL+"/client/v4")
+	code, out, errs := runCLI("cloudflare", "accounts", "--json")
+	if code != 0 || errs != "" || !strings.Contains(out, "account-a") {
+		t.Fatalf("isolated discovery: exit=%d out=%q err=%q", code, out, errs)
+	}
+	var result map[string]json.RawMessage
+	if json.Unmarshal([]byte(out), &result) != nil || len(result) != 1 || result["accounts"] == nil {
+		t.Fatalf("unexpected accounts JSON shape: %q", out)
+	}
+	if otherCalls.Load() != 0 {
+		t.Fatal("OAuth credential reached manual API override")
+	}
+	calls := fake.Calls()
+	if calls[len(calls)-1].Operation != "accounts_list" {
+		t.Fatal("validated runtime was not used")
+	}
+}
+
+func TestCloudflareCommandsRefreshBeforeDiscovery(t *testing.T) {
+	for _, cmd := range []string{"accounts", "zones"} {
+		for _, expired := range []bool{false, true} {
+			t.Run(cmd+"/"+map[bool]string{false: "fresh", true: "expired"}[expired], func(t *testing.T) {
+				fake, mem := discoveryCLI(t, true)
+				if expired {
+					mem.expire(t)
+				}
+				before := len(fake.Calls())
+				code, out, errs := runCLI("cloudflare", cmd, "--json")
+				if code != 0 || errs != "" || !strings.Contains(out, "account-a") {
+					t.Fatalf("discovery exit=%d out=%q err=%q", code, out, errs)
+				}
+				calls := fake.Calls()[before:]
+				refreshes := 0
+				for i, call := range calls {
+					if call.Operation == "refresh" {
+						refreshes++
+						if i != 0 {
+							t.Fatal("discovery preceded refresh")
+						}
+					}
+					if call.Operation == "authorize" || call.Operation == "exchange" {
+						t.Fatal("discovery authorized again")
+					}
+				}
+				want := 0
+				if expired {
+					want = 1
+				}
+				if refreshes != want {
+					t.Fatalf("refreshes=%d want=%d", refreshes, want)
+				}
+			})
+		}
+	}
+}
+
+func TestCloudflareDiscoveryRefusesRedirects(t *testing.T) {
+	var targetCalls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { targetCalls.Add(1); w.WriteHeader(403) }))
+	defer target.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer synthetic-discovery-token" {
+			t.Error("missing first request credential")
+		}
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer origin.Close()
+	c := cloudflareAPIClient(cloudflareRuntime{APIBase: origin.URL}, "synthetic-discovery-token")
+	if c.HTTP == nil || c.HTTP.Timeout <= 0 {
+		t.Error("API client is unbounded")
+	}
+	if _, err := c.Accounts(context.Background()); err == nil {
+		t.Fatal("redirect accepted")
+	}
+	if targetCalls.Load() != 0 {
+		t.Fatal("redirect target received a second request")
+	}
+}
+
+func TestCloudflareDiscoveryUsageAndAuthentication(t *testing.T) {
+	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	for _, args := range [][]string{{"accounts", "extra"}, {"accounts", "--", "x"}, {"accounts", "--account-id", "a"}, {"zones", "--account-id", "bad/id"}, {"zones", "--account-id", ""}, {"zones", "--json", "extra"}, {"accounts", "--help"}, {"zones", "--help"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			old := cloudflareRuntimeProvider
+			t.Cleanup(func() { cloudflareRuntimeProvider = old })
+			cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+				t.Error("usage reached runtime")
+				return cloudflareRuntime{}, errors.New("unexpected runtime")
+			}
+			code, _, _ := runCLI(append([]string{"cloudflare"}, args...)...)
+			want := 2
+			if args[len(args)-1] == "--help" {
+				want = 0
+			}
+			if code != want {
+				t.Fatalf("exit=%d want=%d", code, want)
+			}
+		})
+	}
+	fake, _ := discoveryCLI(t, false)
+	for _, cmd := range []string{"accounts", "zones"} {
+		code, out, errs := runCLI("cloudflare", cmd, "--json")
+		if code != 1 || out != "" || !strings.Contains(errs, "kedgr cloudflare login") {
+			t.Fatalf("signed out: %d %q %q", code, out, errs)
+		}
+	}
+	if len(fake.Calls()) != 0 {
+		t.Fatal("signed-out discovery contacted provider")
+	}
+}
+
+func TestCloudflareDiscoveryJSONAndFailures(t *testing.T) {
+	t.Run("shape-and-filter", func(t *testing.T) {
+		fake, _ := discoveryCLI(t, true)
+		code, out, errs := runCLI("cloudflare", "zones", "--account-id", "account-b", "--json")
+		if code != 0 || errs != "" {
+			t.Fatalf("%d %q", code, errs)
+		}
+		var result struct {
+			Accounts []struct{ ID, Name string }
+			Zones    []struct {
+				AccountID        string `json:"account_id"`
+				ID, Name, Status string
+			}
+		}
+		if json.Unmarshal([]byte(out), &result) != nil || len(result.Accounts) != 1 || result.Accounts[0].ID != "account-b" || len(result.Zones) != 1 || result.Zones[0].Name != "shop.example.com" || result.Zones[0].AccountID != "account-b" {
+			t.Fatalf("unexpected JSON %q", out)
+		}
+		var wire map[string]json.RawMessage
+		if json.Unmarshal([]byte(out), &wire) != nil || len(wire) != 2 || wire["accounts"] == nil || wire["zones"] == nil {
+			t.Fatalf("unexpected zone JSON shape: %q", out)
+		}
+		for _, call := range fake.Calls() {
+			if call.Operation == "zones_list" && call.AccountID != "account-b" {
+				t.Fatal("wrong zone target")
+			}
+		}
+		code, out, errs = runCLI("cloudflare", "zones", "--account-id", "missing", "--json")
+		if code != 1 || out != "" || !strings.Contains(errs, "not accessible") {
+			t.Fatalf("missing account: %d %q %q", code, out, errs)
+		}
+	})
+	for _, mode := range []string{"refused", "outage"} {
+		t.Run(mode, func(t *testing.T) {
+			fake, mem := discoveryCLI(t, true)
+			mem.expire(t)
+			if mode == "refused" {
+				fake.Configure(cftest.OAuthConfig{ClientID: "000000000000000000000000000000d4", GrantID: "grant-cli", Revoked: true})
+			} else {
+				fake.SetFault(cftest.OAuthFault{Operation: "refresh", Phase: "before", Mode: "status", Status: 503})
+			}
+			before := len(fake.Calls())
+			code, out, errs := runCLI("cloudflare", "accounts", "--json")
+			want := "unavailable"
+			if mode == "refused" {
+				want = "kedgr cloudflare login"
+			}
+			if code != 1 || out != "" || !strings.Contains(errs, want) {
+				t.Fatalf("%s: %d %q %q", mode, code, out, errs)
+			}
+			for _, call := range fake.Calls()[before:] {
+				if call.Operation != "refresh" {
+					t.Fatal("discovery ran after failed refresh")
+				}
+			}
+		})
+	}
+}
+
+func TestCloudflareLoginReportsDiscoveryCount(t *testing.T) {
+	for _, unavailable := range []bool{false, true} {
+		t.Run(map[bool]string{false: "available", true: "unavailable"}[unavailable], func(t *testing.T) {
+			fake, mem := discoveryCLI(t, false)
+			if unavailable {
+				fake.SetFault(cftest.OAuthFault{Operation: "accounts_list", Phase: "before", Mode: "status", Status: 503})
+			}
+			scopes, _ := cfoauth.ProfileScopes("discovery")
+			var once sync.Once
+			done := make(chan error, 1)
+			var out bytes.Buffer
+			errs := &lineNotifyWriter{onWrite: func(s string) {
+				if link := extractLocalStartURL(s); link != "" {
+					once.Do(func() { go func() { done <- discoveryCompleteLogin(link, fake, scopes) }() })
+				}
+			}}
+			code := runCloudflare([]string{"login", "--no-browser", "--permissions", "discovery", "--json"}, &out, errs)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			var result cloudflareLoginResult
+			if code != 0 || json.Unmarshal(out.Bytes(), &result) != nil || !result.Persistent || mem.Len() != 1 || result.State != cfoauth.StateSignedIn || result.Storage != mem.Name() || result.ExpiresAt == nil || !slices.Equal(result.Granted, scopes) || len(result.Missing) != 0 {
+				t.Fatalf("login not saved: %d %q", code, out.String())
+			}
+			if unavailable {
+				if result.AccountCount != nil || !strings.Contains(errs.String(), "account discovery is unavailable") {
+					t.Fatalf("discovery failure misreported: %q %q", out.String(), errs.String())
+				}
+			} else if result.AccountCount == nil || *result.AccountCount != 2 {
+				t.Fatalf("missing account count: %q", out.String())
+			}
+		})
+	}
+}
+
+func TestCloudflareDiscoveryHelp(t *testing.T) {
+	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	for _, command := range []string{"accounts", "zones"} {
+		t.Run(command, func(t *testing.T) {
+			code, out, errs := runCLI("help", "cloudflare", command)
+			if code != 0 || errs != "" {
+				t.Fatalf("help exit=%d err=%q", code, errs)
+			}
+			checkGolden(t, filepath.Join("testdata", "help-cloudflare-"+command+".golden"), out, *updateGolden)
+		})
+	}
+}
+
+func TestCloudflareDiscoveryRefusesPartialZones(t *testing.T) {
+	for _, mode := range []string{"foreign_account", "incomplete"} {
+		t.Run(mode, func(t *testing.T) {
+			fake, _ := discoveryCLI(t, true)
+			fake.SetFault(cftest.OAuthFault{Operation: "zones_list", AccountID: "account-b", Phase: "after", Mode: mode})
+			code, out, errs := runCLI("cloudflare", "zones", "--json")
+			if code != 1 || out != "" || !strings.Contains(errs, "zone discovery is unavailable") {
+				t.Fatalf("partial inventory accepted: %d %q %q", code, out, errs)
+			}
+			calls := fake.Calls()
+			last := calls[len(calls)-1]
+			if last.Operation != "zones_list" || last.AccountID != "account-b" || last.Status != 200 {
+				t.Fatalf("wrong malformed inventory target or status: %+v", last)
+			}
+		})
+	}
+}

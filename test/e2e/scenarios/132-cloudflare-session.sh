@@ -11,11 +11,18 @@ cf_pid="$RUN/fakecloudflare-132.pid"
 cf_log="$LOG/fakecloudflare-132.log"
 client_id="000000000000000000000000000000a1"
 login_pid=""
+reader1=""
+reader2=""
+barrier=""
 fake_started=""
 
 die() { fail "$1" "${2:-}"; finish; }
 
 cleanup() {
+  if [ -n "$barrier" ]; then curl_local -X DELETE "http://$addr/_fake/barriers?id=$barrier" >/dev/null 2>&1 || :; fi
+  for pid in "$reader1" "$reader2"; do
+    if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :; fi
+  done
   if [ -n "$login_pid" ] && kill -0 "$login_pid" 2>/dev/null; then
     kill -TERM "$login_pid" 2>/dev/null || :
     wait "$login_pid" 2>/dev/null || :
@@ -213,7 +220,67 @@ else
   fail "subsequent process under disabled store is signed_out" "$out_status5"
 fi
 
-# 7. MCP never opens or calls the Cloudflare OAuth runtime even when isolated env vars are present.
+# 6-8. Independent readers serialize refresh and use the persisted replacement twice.
+cloudflare_oauth_runtime "http://$addr" files "http://127.0.0.1:0/oauth/callback" || die "restore persistent discovery store"
+complete_headless_login refresh --json; code=$?
+expect_code "login before concurrent discovery succeeds" 0 "$code" "$(cat "$work/out-refresh")"
+expire_session() {
+  python3 - "$KEDGR_E2E_CLOUDFLARE_STATE_DIR" <<'PY'
+import json, os, pathlib, sys, time
+files = list(pathlib.Path(sys.argv[1]).rglob("*.credential"))
+assert len(files) == 1, "expected one isolated test session"
+path = files[0]
+session = json.loads(path.read_text())
+now = int(time.time())
+session["i"], session["e"], session["a"] = now - 7200, now - 3600, "expired-test-access"
+temporary = path.with_suffix(".expiring")
+with open(temporary, "w", opener=lambda p, f: os.open(p, f, 0o600)) as output:
+    json.dump(session, output)
+os.replace(temporary, path)
+PY
+}
+second_reader_started() {
+  [ "$(readlink "/proc/$reader2/exe" 2>/dev/null)" = "$(readlink -f "$CF_CLI_BIN")" ]
+}
+for round in 1 2; do
+  expire_session || die "expire isolated session"
+  reset_calls || die "reset concurrent discovery calls"
+  armed=$(curl_local -f -X POST -H 'Content-Type: application/json' -d '{"operation":"refresh","client_id":"000000000000000000000000000000a1","grant_id":"grant-132","phase":"before"}' "http://$addr/_fake/barriers") || die "arm refresh barrier"
+  barrier=$(jq -er '.id' <<<"$armed") || die "read refresh barrier"
+  "$CF_CLI_BIN" cloudflare accounts --json >"$work/reader1-$round" 2>"$work/reader1-err-$round" &
+  reader1=$!
+  curl_local -f "http://$addr/_fake/barriers?id=$barrier&wait=true" >/dev/null || die "wait for first refresh arrival"
+  "$CF_CLI_BIN" cloudflare accounts --json >"$work/reader2-$round" 2>"$work/reader2-err-$round" &
+  reader2=$!
+  wait_for "second discovery process started" second_reader_started || die "observe second discovery start"
+  curl_local -f -X DELETE "http://$addr/_fake/barriers?id=$barrier" >/dev/null || die "release refresh barrier"
+  barrier=""
+  wait "$reader1"; code1=$?; reader1=""
+  wait "$reader2"; code2=$?; reader2=""
+  expect_code "round $round first reader succeeds" 0 "$code1" "$(cat "$work/reader1-err-$round")"
+  expect_code "round $round second reader succeeds" 0 "$code2" "$(cat "$work/reader2-err-$round")"
+  for output in "$work/reader1-$round" "$work/reader2-$round"; do
+    if jq -e '(.accounts|length)==1 and .accounts[0].id=="acct-132"' "$output" >/dev/null; then pass "round $round reader returns requested account"; else fail "round $round reader returns requested account"; fi
+  done
+  calls=$(get_calls) || die "read concurrent discovery calls"
+  if jq -e '([.[]|select(.Operation=="refresh" and .Status==200)]|length)==1 and ([.[]|select(.Operation=="accounts_list" and .Status==200)]|length)==2 and length==3' <<<"$calls" >/dev/null; then pass "round $round uses one refresh and two listings"; else fail "round $round uses one refresh and two listings" "$calls"; fi
+done
+expire_session || die "expire before unavailable refresh"
+reset_calls || die "reset calls before refresh failures"
+curl_local -f -X POST -H 'Content-Type: application/json' -d '{"operation":"refresh","phase":"before","mode":"status","status":503}' "http://$addr/_fake/faults" >/dev/null || die "inject refresh outage"
+out=$("$CF_CLI_BIN" cloudflare accounts --json 2>"$work/refresh-outage"); code=$?
+expect_code "refresh outage refuses discovery" 1 "$code" "$out"
+expect_contains "refresh outage reports unavailable" "$(cat "$work/refresh-outage")" "unavailable"
+expect_not_contains "outage does not demand reauthentication" "$(cat "$work/refresh-outage")" "kedgr cloudflare login"
+configure_fake_oauth "http://127.0.0.1:8976/oauth/callback" || die "retain grant before revoking"
+curl_local -f -X POST -H 'Content-Type: application/json' -d '{"client_id":"000000000000000000000000000000a1","grant_id":"grant-132","redirect_uri":"http://127.0.0.1:8976/oauth/callback","revoked":true}' "http://$addr/_fake/oauth" >/dev/null || die "revoke test grant"
+out=$("$CF_CLI_BIN" cloudflare accounts --json 2>"$work/refresh-refused"); code=$?
+expect_code "refused refresh refuses discovery" 1 "$code" "$out"
+expect_contains "refused refresh requests reauthentication" "$(cat "$work/refresh-refused")" "kedgr cloudflare login"
+calls=$(get_calls) || die "read refresh failure calls"
+if jq -e 'length==2 and all(.[];.Operation=="refresh")' <<<"$calls" >/dev/null; then pass "failed refreshes never list accounts"; else fail "failed refreshes never list accounts" "$calls"; fi
+
+# MCP never opens or calls the Cloudflare OAuth runtime even when isolated env vars are present.
 cloudflare_oauth_runtime "http://$addr" files "http://127.0.0.1:0/oauth/callback" || die "restore files store for MCP check"
 reset_calls || die "reset calls before MCP check"
 mcp_cfg="$work/mcp.json"

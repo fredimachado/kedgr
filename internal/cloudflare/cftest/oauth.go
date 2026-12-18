@@ -58,7 +58,8 @@ type OAuthConfig struct {
 }
 
 // OAuthFault is a one-shot fault at an exact operation and optional target.
-// Phase is before or after provider commit. Mode is cut, status, malformed or incomplete.
+// Phase is before or after provider commit. Mode is cut, status, malformed,
+// incomplete, or foreign_account for zone listings.
 type OAuthFault struct {
 	Operation string `json:"operation"`
 	AccountID string `json:"account_id"`
@@ -401,7 +402,7 @@ func faultStatus(ft *OAuthFault) int {
 	if ft.Mode == "cut" {
 		return 0
 	}
-	if ft.Mode == "malformed" || ft.Mode == "incomplete" {
+	if ft.Mode == "malformed" || ft.Mode == "incomplete" || ft.Mode == "foreign_account" {
 		return 200
 	}
 	if ft.Status == 0 {
@@ -491,6 +492,18 @@ func (f *OAuthFake) handle(w http.ResponseWriter, r *http.Request) {
 	status = rec.Code
 	if ft := f.phase(r, t, "after"); ft != nil {
 		status = faultStatus(ft)
+		if ft.Mode == "foreign_account" {
+			var body map[string]any
+			if json.Unmarshal(rec.Body.Bytes(), &body) != nil {
+				writeFailure(w, 500, 1000, "invalid fixture response")
+				return
+			}
+			if rows, ok := body["result"].([]any); ok && len(rows) > 0 {
+				rows[0].(map[string]any)["account"] = map[string]string{"id": t.AccountID + "-foreign"}
+			}
+			writeJSON(w, rec.Code, body)
+			return
+		}
 		applyOAuthFault(w, ft)
 		return
 	}
@@ -952,7 +965,7 @@ func (f *OAuthFake) controlOAuth(w http.ResponseWriter, r *http.Request) {
 }
 
 func validFault(ft OAuthFault) bool {
-	return slices.Contains([]string{"authorize", "exchange", "refresh", "revoke", "accounts_list", "zones_list", "tokens_create", "tokens_list", "tokens_get", "tokens_verify", "tokens_delete", "permission_groups", "tunnels", "dns_records", "tunnel_config", "tunnel_token"}, ft.Operation) && (ft.Phase == "before" || ft.Phase == "after") && slices.Contains([]string{"cut", "status", "malformed", "incomplete"}, ft.Mode) && (ft.Status == 0 || ft.Status >= 400 && ft.Status <= 599) && ft.Page >= 0
+	return slices.Contains([]string{"authorize", "exchange", "refresh", "revoke", "accounts_list", "zones_list", "tokens_create", "tokens_list", "tokens_get", "tokens_verify", "tokens_delete", "permission_groups", "tunnels", "dns_records", "tunnel_config", "tunnel_token"}, ft.Operation) && (ft.Phase == "before" || ft.Phase == "after") && (slices.Contains([]string{"cut", "status", "malformed", "incomplete"}, ft.Mode) || ft.Mode == "foreign_account" && ft.Operation == "zones_list" && ft.Phase == "after") && (ft.Status == 0 || ft.Status >= 400 && ft.Status <= 599) && ft.Page >= 0
 }
 
 func (f *OAuthFake) controlFaults(w http.ResponseWriter, r *http.Request) {

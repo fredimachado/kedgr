@@ -1,0 +1,5 @@
+usage: kedgr cloudflare zones [--account-id ID] [--json]
+Flags:
+  --account-id VALUE  List zones in this accessible Cloudflare account
+  --json              Print output as JSON
+  -h, --help          Show this help

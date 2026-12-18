@@ -21,10 +21,12 @@ import (
 )
 
 const (
-	cloudflareLoginSyntax  = "kedgr cloudflare login [--permissions discovery|tunnel|dns] [--no-browser] [--json]"
-	cloudflareStatusSyntax = "kedgr cloudflare status [--json]"
-	cloudflareLogoutSyntax = "kedgr cloudflare logout [--revoke] [--json]"
-	cloudflareUsage        = "usage: " + cloudflareLoginSyntax + "\n       " + cloudflareStatusSyntax + "\n       " + cloudflareLogoutSyntax
+	cloudflareLoginSyntax    = "kedgr cloudflare login [--permissions discovery|tunnel|dns] [--no-browser] [--json]"
+	cloudflareStatusSyntax   = "kedgr cloudflare status [--json]"
+	cloudflareLogoutSyntax   = "kedgr cloudflare logout [--revoke] [--json]"
+	cloudflareAccountsSyntax = "kedgr cloudflare accounts [--json]"
+	cloudflareZonesSyntax    = "kedgr cloudflare zones [--account-id ID] [--json]"
+	cloudflareUsage          = "usage: " + cloudflareLoginSyntax + "\n       " + cloudflareStatusSyntax + "\n       " + cloudflareLogoutSyntax + "\n       " + cloudflareAccountsSyntax + "\n       " + cloudflareZonesSyntax
 )
 
 type cloudflareFlags struct {
@@ -52,9 +54,11 @@ var (
 )
 
 var cloudflareCommands = map[string]func([]string, io.Writer, io.Writer) int{
-	"login":  runCloudflareLogin,
-	"status": runCloudflareStatus,
-	"logout": runCloudflareLogout,
+	"login":    runCloudflareLogin,
+	"status":   runCloudflareStatus,
+	"logout":   runCloudflareLogout,
+	"accounts": runCloudflareAccounts,
+	"zones":    runCloudflareZones,
 }
 
 func runCloudflare(args []string, out, errout io.Writer) int {
@@ -87,6 +91,11 @@ func cloudflareFlagSet(subcommand string, f *cloudflareFlags, errout io.Writer) 
 		fset.BoolVar(&f.asJSON, "json", false, "")
 	case "status":
 		fset.BoolVar(&f.asJSON, "json", false, "")
+	case "accounts":
+		fset.BoolVar(&f.asJSON, "json", false, "")
+	case "zones":
+		fset.BoolVar(&f.asJSON, "json", false, "")
+		fset.StringVar(&f.accountID, "account-id", "", "")
 	case "logout":
 		fset.BoolVar(&f.revoke, "revoke", false, "")
 		fset.BoolVar(&f.asJSON, "json", false, "")
@@ -205,6 +214,23 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 		Missing:    missing,
 		ExpiresAt:  &expiresAt,
 	}
+	// The login is already saved; discovery failure cannot change its outcome.
+	rt, discoveryErr := cloudflareRuntimeProvider()
+	if discoveryErr == nil {
+		grant, accessErr := mgr.Access(loginCtx)
+		discoveryErr = accessErr
+		if discoveryErr == nil {
+			accounts, listErr := cloudflareAPIClient(rt, grant.AccessToken).Accounts(loginCtx)
+			discoveryErr = listErr
+			if discoveryErr == nil {
+				count := len(accounts)
+				res.AccountCount = &count
+			}
+		}
+	}
+	if discoveryErr != nil {
+		fmt.Fprintln(errout, "Cloudflare account discovery is unavailable; your login remains authenticated.")
+	}
 	if opts.asJSON {
 		if persistWarning != "" {
 			fmt.Fprintln(errout, persistWarning)
@@ -219,6 +245,9 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 	}
 
 	fmt.Fprintln(out, "Authenticated with Cloudflare.")
+	if res.AccountCount != nil {
+		fmt.Fprintf(out, "%d accessible accounts.\n", *res.AccountCount)
+	}
 	if info.Persistent {
 		fmt.Fprintf(out, "Session saved in %s.\n", info.Storage)
 	} else if persistWarning != "" {
