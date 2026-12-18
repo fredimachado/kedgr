@@ -7,12 +7,15 @@ import (
 	"os"
 	"path/filepath"
 
+	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/credstore"
 )
 
-// cloudflareRuntime is resolved by future Cloudflare commands after parsing arguments.
-// Empty identity overrides leave normal client and namespace selection to BuildIdentity in A5.
+// Interim development public client ID until A5 wires BuildIdentity.
+const cloudflareInterimDevClientID = "4d57d89324b4ae9ba33877926986badf"
+
+// cloudflareRuntime is resolved by Cloudflare commands after parsing arguments.
 type cloudflareRuntime struct {
 	AuthorizeURL, TokenURL, RevokeURL string
 	CallbackURL, APIBase, StateDir    string
@@ -40,6 +43,8 @@ func cloudflareRuntimeForCLI() (cloudflareRuntime, error) {
 		CallbackURL:  "http://127.0.0.1:18763/oauth/callback",
 		APIBase:      cloudflare.DefaultBaseURL,
 		StateDir:     filepath.Join(dir, "kedgr", "cloudflare"),
+		ClientID:     cloudflareInterimDevClientID,
+		Namespace:    cfoauth.ServiceName("dev", cloudflareInterimDevClientID),
 		SessionStore: func(service string) (credstore.Store, error) {
 			if disabled {
 				return credstore.None(), nil

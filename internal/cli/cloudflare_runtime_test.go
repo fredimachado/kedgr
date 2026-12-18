@@ -33,8 +33,8 @@ func TestCloudflareRuntimeIgnoresEveryHarnessOverride(t *testing.T) {
 	if runtime.AuthorizeURL != "https://dash.cloudflare.com/oauth2/auth" || runtime.TokenURL != "https://dash.cloudflare.com/oauth2/token" || runtime.RevokeURL != "https://dash.cloudflare.com/oauth2/revoke" || runtime.CallbackURL != "http://127.0.0.1:18763/oauth/callback" || runtime.APIBase != cloudflare.DefaultBaseURL {
 		t.Fatal("ordinary runtime selected a test endpoint")
 	}
-	if runtime.StateDir != filepath.Join(config, "kedgr", "cloudflare") || runtime.ClientID != "" || runtime.Namespace != "" {
-		t.Fatal("ordinary runtime selected a test state path or identity")
+	if runtime.StateDir != filepath.Join(config, "kedgr", "cloudflare") || runtime.ClientID != "4d57d89324b4ae9ba33877926986badf" || runtime.Namespace != "kedgr-cloudflare-dev-4d57d89324b4ae9ba33877926986badf" {
+		t.Fatalf("ordinary runtime selected unexpected state path or identity: dir=%q client=%q namespace=%q", runtime.StateDir, runtime.ClientID, runtime.Namespace)
 	}
 	if runtime.SessionStore == nil {
 		t.Fatal("ordinary runtime missing store factory")

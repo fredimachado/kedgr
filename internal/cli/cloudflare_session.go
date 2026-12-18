@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"time"
 
 	"kedgr/internal/cfoauth"
@@ -19,20 +18,15 @@ type cloudflareLogoutResult struct {
 
 var cloudflareSessionProvider = cloudflareSession
 
-func cloudflareNamespace(rt cloudflareRuntime) string {
-	if rt.Namespace != "" {
-		return rt.Namespace
-	}
-	return cfoauth.ServiceName("dev", cloudflareClientID(rt))
-}
-
 func cloudflareSession() (*cfoauth.Manager, error) {
 	rt, err := cloudflareRuntimeProvider()
 	if err != nil {
 		return nil, err
 	}
-	clientID := cloudflareClientID(rt)
-	client, err := cfoauth.New(clientID, cfoauth.Endpoints{
+	if rt.ClientID == "" || rt.Namespace == "" {
+		return nil, errors.New("Cloudflare runtime client identity is unavailable")
+	}
+	client, err := cfoauth.New(rt.ClientID, cfoauth.Endpoints{
 		AuthorizeURL: rt.AuthorizeURL,
 		TokenURL:     rt.TokenURL,
 		RevokeURL:    rt.RevokeURL,
@@ -41,7 +35,7 @@ func cloudflareSession() (*cfoauth.Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	store, err := rt.SessionStore(cloudflareNamespace(rt))
+	store, err := rt.SessionStore(rt.Namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -95,10 +89,7 @@ func runCloudflareStatus(args []string, out, errout io.Writer) (code int) {
 		exp := info.ExpiresAt.UTC()
 		expiresPtr = &exp
 	}
-	granted := slices.Clone(info.Scopes)
-	if granted == nil {
-		granted = []string{}
-	}
+	granted := cfoauth.KnownScopes(info.Scopes)
 	res := cloudflareLoginResult{
 		State:      info.State,
 		Storage:    info.Storage,
@@ -123,8 +114,8 @@ func runCloudflareStatus(args []string, out, errout io.Writer) (code int) {
 	if !info.ExpiresAt.IsZero() {
 		fmt.Fprintf(out, "Access token  %s\n", formatCloudflareExpiry(info.ExpiresAt))
 	}
-	if len(info.Scopes) > 0 {
-		fmt.Fprintf(out, "Granted       %s\n", formatCloudflareScopes(info.Scopes))
+	if len(granted) > 0 {
+		fmt.Fprintf(out, "Granted       %s\n", formatCloudflareScopes(granted))
 	}
 	return 0
 }

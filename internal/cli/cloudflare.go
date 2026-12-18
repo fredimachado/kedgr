@@ -21,9 +21,6 @@ import (
 )
 
 const (
-	// Interim development public client ID until A5 wires release-stamped build identity.
-	cloudflareDevClientID = "4d57d89324b4ae9ba33877926986badf"
-
 	cloudflareLoginSyntax  = "kedgr cloudflare login [--permissions discovery|tunnel|dns] [--no-browser] [--json]"
 	cloudflareStatusSyntax = "kedgr cloudflare status [--json]"
 	cloudflareLogoutSyntax = "kedgr cloudflare logout [--revoke] [--json]"
@@ -199,10 +196,7 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 
 	missing := cfoauth.MissingScopes(info.Scopes, scopes)
 	expiresAt := info.ExpiresAt.UTC()
-	granted := slices.Clone(info.Scopes)
-	if granted == nil {
-		granted = []string{}
-	}
+	granted := cfoauth.KnownScopes(info.Scopes)
 	res := cloudflareLoginResult{
 		State:      info.State,
 		Storage:    info.Storage,
@@ -238,13 +232,6 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 		fmt.Fprintf(out, "Missing       %s\n", formatCloudflareScopes(res.Missing))
 	}
 	return 0
-}
-
-func cloudflareClientID(rt cloudflareRuntime) string {
-	if rt.ClientID != "" {
-		return rt.ClientID
-	}
-	return cloudflareDevClientID
 }
 
 // flagSetHasDashDash detects a bare "--" token in flag position while respecting value flags.
@@ -295,8 +282,6 @@ func formatCloudflareScopes(scopes []string) string {
 			labels = append(labels, "Access organizations and groups")
 		case cfoauth.ScopeOfflineAccess:
 			labels = append(labels, "offline access")
-		default:
-			labels = append(labels, s)
 		}
 	}
 	return strings.Join(labels, ", ")

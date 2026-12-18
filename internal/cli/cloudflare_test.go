@@ -20,6 +20,7 @@ import (
 	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/credstore"
+	"kedgr/internal/credstore/credtest"
 )
 
 type lineNotifyWriter struct {
@@ -521,5 +522,377 @@ func TestCloudflareBrowserLauncherValidation(t *testing.T) {
 	want := []string{"PATH=/usr/bin", "HOME=/home/op", "LC_ALL=C.UTF-8"}
 	if !slices.Equal(filtered, want) {
 		t.Fatalf("sanitizedBrowserEnv = %v, want %v", filtered, want)
+	}
+}
+
+func TestCloudflareOutputDropsUnknownProviderScopes(t *testing.T) {
+	const (
+		sentinelSecret = "secret-scope-leak-123"
+		unknownScope   = "unknown-provider-scope.write"
+		clientID       = "000000000000000000000000000000f1"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/auth":
+			cb, _ := url.Parse(r.URL.Query().Get("redirect_uri"))
+			q := cb.Query()
+			q.Set("code", "code-f1")
+			q.Set("state", r.URL.Query().Get("state"))
+			cb.RawQuery = q.Encode()
+			http.Redirect(w, r, cb.String(), http.StatusFound)
+		case "/oauth2/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  sentinelSecret,
+				"refresh_token": "refresh-f1",
+				"token_type":    "bearer",
+				"expires_in":    3600,
+				"scope":         "account-settings.read zone.read " + sentinelSecret + " " + unknownScope + " offline_access",
+			})
+		}
+	}))
+	defer srv.Close()
+
+	mem := credtest.NewMemory()
+	stateDir := t.TempDir()
+	prevRuntime := cloudflareRuntimeProvider
+	prevSession := cloudflareSessionProvider
+	t.Cleanup(func() {
+		cloudflareRuntimeProvider = prevRuntime
+		cloudflareSessionProvider = prevSession
+	})
+	cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+		return cloudflareRuntime{
+			AuthorizeURL: srv.URL + "/oauth2/auth",
+			TokenURL:     srv.URL + "/oauth2/token",
+			RevokeURL:    srv.URL + "/oauth2/revoke",
+			CallbackURL:  "http://127.0.0.1:0/oauth/callback",
+			APIBase:      srv.URL + "/client/v4",
+			StateDir:     stateDir,
+			ClientID:     clientID,
+			Namespace:    "kedgr-cloudflare-e2e-" + clientID,
+			SessionStore: func(string) (credstore.Store, error) { return mem, nil },
+		}, nil
+	}
+	cloudflareSessionProvider = cloudflareSession
+
+	runLogin := func(t *testing.T, args ...string) (string, string) {
+		t.Helper()
+		var out bytes.Buffer
+		var once sync.Once
+		simErr := make(chan error, 1)
+		errout := &lineNotifyWriter{
+			onWrite: func(s string) {
+				if link := extractLocalStartURL(s); link != "" {
+					once.Do(func() {
+						go func() {
+							hc := &http.Client{
+								CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+							}
+							r1, err := hc.Get(link)
+							if err != nil {
+								simErr <- err
+								return
+							}
+							r1.Body.Close()
+							r2, err := hc.Get(r1.Header.Get("Location"))
+							if err != nil {
+								simErr <- err
+								return
+							}
+							r2.Body.Close()
+							r3, err := hc.Get(r2.Header.Get("Location"))
+							if err != nil {
+								simErr <- err
+								return
+							}
+							r3.Body.Close()
+							simErr <- nil
+						}()
+					})
+				}
+			},
+		}
+		code := runCloudflare(args, &out, errout)
+		if err := <-simErr; err != nil {
+			t.Fatalf("sim %v: %v", args, err)
+		}
+		if code != 0 {
+			t.Fatalf("%v exit %d stdout=%q stderr=%q", args, code, out.String(), errout.String())
+		}
+		return out.String(), errout.String()
+	}
+
+	wantKnown := []string{cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeOfflineAccess}
+
+	// JSON login
+	outJSON, errJSON := runLogin(t, "login", "--no-browser", "--permissions", "discovery", "--json")
+	for _, forbidden := range []string{sentinelSecret, unknownScope} {
+		if strings.Contains(outJSON, forbidden) || strings.Contains(errJSON, forbidden) {
+			t.Fatalf("login --json leaked %q: stdout=%q stderr=%q", forbidden, outJSON, errJSON)
+		}
+	}
+	var loginRes cloudflareLoginResult
+	if err := json.Unmarshal([]byte(outJSON), &loginRes); err != nil {
+		t.Fatalf("decode login JSON: %v", err)
+	}
+	if !slices.Equal(loginRes.Granted, wantKnown) {
+		t.Fatalf("login JSON granted = %v, want %v", loginRes.Granted, wantKnown)
+	}
+
+	// Text login
+	outText, errText := runLogin(t, "login", "--no-browser", "--permissions", "discovery")
+	for _, forbidden := range []string{sentinelSecret, unknownScope} {
+		if strings.Contains(outText, forbidden) || strings.Contains(errText, forbidden) {
+			t.Fatalf("login text leaked %q: stdout=%q stderr=%q", forbidden, outText, errText)
+		}
+	}
+
+	// JSON and text status
+	code, stJSON, stErr := runCLI("cloudflare", "status", "--json")
+	if code != 0 || stErr != "" {
+		t.Fatalf("status --json exit %d stderr=%q", code, stErr)
+	}
+	for _, forbidden := range []string{sentinelSecret, unknownScope} {
+		if strings.Contains(stJSON, forbidden) {
+			t.Fatalf("status --json leaked %q: %q", forbidden, stJSON)
+		}
+	}
+	var statusRes cloudflareLoginResult
+	if err := json.Unmarshal([]byte(stJSON), &statusRes); err != nil {
+		t.Fatalf("decode status JSON: %v", err)
+	}
+	if !slices.Equal(statusRes.Granted, wantKnown) {
+		t.Fatalf("status JSON granted = %v, want %v", statusRes.Granted, wantKnown)
+	}
+
+	code, stText, stErr := runCLI("cloudflare", "status")
+	if code != 0 || stErr != "" {
+		t.Fatalf("status text exit %d stderr=%q", code, stErr)
+	}
+	for _, forbidden := range []string{sentinelSecret, unknownScope} {
+		if strings.Contains(stText, forbidden) {
+			t.Fatalf("status text leaked %q: %q", forbidden, stText)
+		}
+	}
+}
+
+func TestCloudflareLoginPermissionProfiles(t *testing.T) {
+	const clientID = "000000000000000000000000000000f3"
+	var (
+		mu             sync.Mutex
+		capturedScopes []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/auth":
+			scopes := strings.Fields(r.URL.Query().Get("scope"))
+			mu.Lock()
+			capturedScopes = scopes
+			mu.Unlock()
+			cb, _ := url.Parse(r.URL.Query().Get("redirect_uri"))
+			q := cb.Query()
+			q.Set("code", "code-profile")
+			q.Set("state", r.URL.Query().Get("state"))
+			cb.RawQuery = q.Encode()
+			http.Redirect(w, r, cb.String(), http.StatusFound)
+		case "/oauth2/token":
+			mu.Lock()
+			granted := strings.Join(capturedScopes, " ")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "access-profile",
+				"refresh_token": "refresh-profile",
+				"token_type":    "bearer",
+				"expires_in":    3600,
+				"scope":         granted,
+			})
+		}
+	}))
+	defer srv.Close()
+	stubCloudflareRuntime(t, srv.URL, clientID)
+
+	cases := []struct {
+		name      string
+		args      []string
+		want      []string
+		forbidden []string
+	}{
+		{
+			name: "discovery",
+			args: []string{"login", "--no-browser", "--permissions", "discovery", "--json"},
+			want: []string{
+				cfoauth.ScopeAccountSettingsRead,
+				cfoauth.ScopeZoneRead,
+				cfoauth.ScopeOfflineAccess,
+			},
+			forbidden: []string{
+				cfoauth.ScopeAccountAPITokensWrite,
+				cfoauth.ScopeArgoTunnelWrite,
+				cfoauth.ScopeDNSWrite,
+				cfoauth.ScopeAccessWrite,
+				cfoauth.ScopeAccessAcctWrite,
+				"zone-access.write",
+			},
+		},
+		{
+			name: "tunnel",
+			args: []string{"login", "--no-browser", "--permissions", "tunnel", "--json"},
+			want: []string{
+				cfoauth.ScopeAccountSettingsRead,
+				cfoauth.ScopeZoneRead,
+				cfoauth.ScopeAccountAPITokensWrite,
+				cfoauth.ScopeArgoTunnelWrite,
+				cfoauth.ScopeOfflineAccess,
+			},
+			forbidden: []string{
+				cfoauth.ScopeDNSWrite,
+				cfoauth.ScopeAccessWrite,
+				cfoauth.ScopeAccessAcctWrite,
+				"zone-access.write",
+			},
+		},
+		{
+			name: "dns-explicit",
+			args: []string{"login", "--no-browser", "--permissions", "dns", "--json"},
+			want: []string{
+				cfoauth.ScopeAccountSettingsRead,
+				cfoauth.ScopeZoneRead,
+				cfoauth.ScopeAccountAPITokensWrite,
+				cfoauth.ScopeArgoTunnelWrite,
+				cfoauth.ScopeDNSWrite,
+				cfoauth.ScopeOfflineAccess,
+			},
+			forbidden: []string{
+				cfoauth.ScopeAccessWrite,
+				cfoauth.ScopeAccessAcctWrite,
+				"zone-access.write",
+			},
+		},
+		{
+			name: "dns-default",
+			args: []string{"login", "--no-browser", "--json"},
+			want: []string{
+				cfoauth.ScopeAccountSettingsRead,
+				cfoauth.ScopeZoneRead,
+				cfoauth.ScopeAccountAPITokensWrite,
+				cfoauth.ScopeArgoTunnelWrite,
+				cfoauth.ScopeDNSWrite,
+				cfoauth.ScopeOfflineAccess,
+			},
+			forbidden: []string{
+				cfoauth.ScopeAccessWrite,
+				cfoauth.ScopeAccessAcctWrite,
+				"zone-access.write",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			capturedScopes = nil
+			mu.Unlock()
+			var out bytes.Buffer
+			var once sync.Once
+			simErr := make(chan error, 1)
+			errout := &lineNotifyWriter{
+				onWrite: func(s string) {
+					if link := extractLocalStartURL(s); link != "" {
+						once.Do(func() {
+							go func() {
+								hc := &http.Client{
+									CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+								}
+								r1, err := hc.Get(link)
+								if err != nil {
+									simErr <- err
+									return
+								}
+								r1.Body.Close()
+								r2, err := hc.Get(r1.Header.Get("Location"))
+								if err != nil {
+									simErr <- err
+									return
+								}
+								r2.Body.Close()
+								r3, err := hc.Get(r2.Header.Get("Location"))
+								if err != nil {
+									simErr <- err
+									return
+								}
+								r3.Body.Close()
+								simErr <- nil
+							}()
+						})
+					}
+				},
+			}
+			code := runCloudflare(tc.args, &out, errout)
+			if err := <-simErr; err != nil {
+				t.Fatalf("sim: %v", err)
+			}
+			if code != 0 {
+				t.Fatalf("exit %d stdout=%q stderr=%q", code, out.String(), errout.String())
+			}
+			mu.Lock()
+			got := slices.Clone(capturedScopes)
+			mu.Unlock()
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("requested scopes = %v, want %v", got, tc.want)
+			}
+			for _, f := range tc.forbidden {
+				if slices.Contains(got, f) {
+					t.Fatalf("profile %s unexpectedly requested %q", tc.name, f)
+				}
+			}
+		})
+	}
+}
+
+func TestCloudflareSessionRefusesEmptyRuntimeIdentity(t *testing.T) {
+	prevRuntime := cloudflareRuntimeProvider
+	prevSession := cloudflareSessionProvider
+	t.Cleanup(func() {
+		cloudflareRuntimeProvider = prevRuntime
+		cloudflareSessionProvider = prevSession
+	})
+	cloudflareSessionProvider = cloudflareSession
+
+	for _, tc := range []struct {
+		name      string
+		clientID  string
+		namespace string
+	}{
+		{"empty-client-id", "", "kedgr-cloudflare-e2e-test"},
+		{"empty-namespace", "000000000000000000000000000000f5", ""},
+		{"both-empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var storeCalled atomic.Bool
+			cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+				return cloudflareRuntime{
+					AuthorizeURL: "http://127.0.0.1:18787/oauth2/auth",
+					TokenURL:     "http://127.0.0.1:18787/oauth2/token",
+					RevokeURL:    "http://127.0.0.1:18787/oauth2/revoke",
+					CallbackURL:  "http://127.0.0.1:0/oauth/callback",
+					APIBase:      "http://127.0.0.1:18787/client/v4",
+					StateDir:     t.TempDir(),
+					ClientID:     tc.clientID,
+					Namespace:    tc.namespace,
+					SessionStore: func(string) (credstore.Store, error) {
+						storeCalled.Store(true)
+						return credstore.None(), nil
+					},
+				}, nil
+			}
+			if _, err := cloudflareSession(); err == nil {
+				t.Fatalf("%s: cloudflareSession() succeeded without runtime identity", tc.name)
+			}
+			if storeCalled.Load() {
+				t.Fatalf("%s: SessionStore was called despite missing runtime identity", tc.name)
+			}
+		})
 	}
 }

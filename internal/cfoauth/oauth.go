@@ -59,6 +59,28 @@ var (
 
 var requiredScopes = []string{ScopeAccountSettingsRead, ScopeZoneRead}
 
+var knownScopes = []string{
+	ScopeAccountSettingsRead,
+	ScopeZoneRead,
+	ScopeAccountAPITokensWrite,
+	ScopeArgoTunnelWrite,
+	ScopeDNSWrite,
+	ScopeAccessWrite,
+	ScopeAccessAcctWrite,
+	ScopeOfflineAccess,
+}
+
+// KnownScopes returns only the recognized Cloudflare OAuth scopes from scopes, preserving order.
+func KnownScopes(scopes []string) []string {
+	out := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		if slices.Contains(knownScopes, s) && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // RequiredScopes returns the OAuth scopes required for every Cloudflare login.
 func RequiredScopes() []string {
 	return slices.Clone(requiredScopes)
