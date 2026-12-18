@@ -103,6 +103,13 @@ func cloudflareFlagSet(subcommand string, f *cloudflareFlags, errout io.Writer) 
 	case "logout":
 		fset.BoolVar(&f.revoke, "revoke", false, "")
 		fset.BoolVar(&f.asJSON, "json", false, "")
+	case "connect":
+		bindSelectionFlags(fset, &f.selection, true)
+		fset.StringVar(&f.accountID, "account-id", "", "")
+		fset.BoolVar(&f.dryRun, "dry-run", false, "")
+		fset.StringVar(&f.confirm, "confirm", "", "")
+		fset.BoolVar(&f.resume, "resume", false, "")
+		fset.BoolVar(&f.asJSON, "json", false, "")
 	}
 	return fset
 }

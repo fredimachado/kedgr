@@ -1,0 +1,604 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"kedgr/internal/agentclient"
+	"kedgr/internal/api"
+	"kedgr/internal/cfoauth"
+	"kedgr/internal/cloudflare"
+	"kedgr/internal/cloudflare/cftest"
+)
+
+func TestCloudflareConnectPrintsMissingManifestFields(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	agent := newFakeCloudflareAgent(t, "shop", "prod")
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+		"shop": {"prod": agent.server.URL},
+	})
+
+	baseYAML := `project: shop
+network: shop
+ingress:
+  cloudflare:
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - shop.example.com
+`
+	overlayYAML := "{}\n"
+	manifestDir := writeManifestFixture(t, t.TempDir(), baseYAML, map[string]string{"prod": overlayYAML})
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	scopes, _ := cfoauth.ProfileScopes("dns")
+	fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop", "acct-other"}, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		f.AddAccount("acct-other", "Other").AddZone("other.test")
+	})
+	beforeCalls := len(fake.Calls())
+
+	t.Chdir(t.TempDir())
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run"}, &out, &errs)
+	if code != 1 {
+		t.Fatalf("expected exit 1 for missing manifest fields, got %d (out=%q err=%q)", code, out.String(), errs.String())
+	}
+	combined := out.String() + "\n" + errs.String()
+	for _, want := range []string{"kedgr.prod.yml", "account_id: acct-shop", "api_token_secret: CLOUDFLARE_API_TOKEN"} {
+		if !strings.Contains(combined, want) {
+			t.Errorf("missing %q in guidance output:\n%s", want, combined)
+		}
+	}
+
+	// Source files must remain byte-identical.
+	gotBase, err := os.ReadFile(filepath.Join(manifestDir, "kedgr.yml"))
+	if err != nil || string(gotBase) != baseYAML {
+		t.Fatalf("base manifest changed: %q err=%v", gotBase, err)
+	}
+	gotOverlay, err := os.ReadFile(filepath.Join(manifestDir, "kedgr.prod.yml"))
+	if err != nil || string(gotOverlay) != overlayYAML {
+		t.Fatalf("overlay manifest changed: %q err=%v", gotOverlay, err)
+	}
+
+	// No token creation or agent mutations may occur.
+	for _, call := range fake.Calls()[beforeCalls:] {
+		if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
+			t.Fatalf("unexpected provider mutation %+v when manifest fields are missing", call)
+		}
+	}
+	if agent.mutationCount() != 0 {
+		t.Fatalf("agent received %d mutations when manifest fields are missing", agent.mutationCount())
+	}
+}
+
+func TestCloudflareEffectiveHostsAndAccounts(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	agent := newFakeCloudflareAgent(t, "shop", "prod")
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+		"shop": {"prod": agent.server.URL},
+	})
+
+	baseYAML := `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  api:
+    kind: image
+    image: ghcr.io/example/api
+    roles:
+      web:
+        port: 8080
+        hostnames:
+          - api.example.com
+`
+	overlayYAML := `apps:
+  storefront:
+    kind: compose
+    file: compose.yml
+    hostnames:
+      - {hostname: www.shop.test, service: web, port: 80}
+`
+	manifestDir := writeManifestFixture(t, t.TempDir(), baseYAML, map[string]string{"prod": overlayYAML})
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	var zExample, zShopTest string
+	scopes, _ := cfoauth.ProfileScopes("dns")
+	_, _ = setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop", "acct-delegated"}, func(f *cftest.OAuthFake) {
+		a1 := f.AddAccount("acct-shop", "Shop")
+		zExample = a1.AddZone("example.com")
+		zShopTest = a1.AddZone("shop.test")
+		a2 := f.AddAccount("acct-delegated", "Delegated")
+		a2.AddZone("sub.example.com")
+		a2.AddZone("other.net")
+	})
+
+	t.Chdir(t.TempDir())
+	flags := cloudflareFlags{
+		selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		dryRun:    true,
+	}
+	target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+	if err != nil {
+		t.Fatalf("resolveCloudflareTarget: %v", err)
+	}
+	plan, err := planCloudflareConnection(context.Background(), target, flags)
+	if err != nil {
+		t.Fatalf("planCloudflareConnection: %v", err)
+	}
+
+	wantHosts := []string{"api.example.com", "www.shop.test"}
+	if !slices.Equal(plan.Hosts, wantHosts) {
+		t.Fatalf("plan.Hosts = %v, want %v", plan.Hosts, wantHosts)
+	}
+	if plan.Account.ID != "acct-shop" {
+		t.Fatalf("plan.Account.ID = %q, want acct-shop", plan.Account.ID)
+	}
+	gotZones, err := plan.Policy.Zones()
+	if err != nil {
+		t.Fatalf("plan.Policy.Zones: %v", err)
+	}
+	wantZones := []string{zExample, zShopTest}
+	slices.Sort(wantZones)
+	if !slices.Equal(gotZones, wantZones) {
+		t.Fatalf("plan.Policy.Zones() = %v, want %v", gotZones, wantZones)
+	}
+
+	// Delegated subzone owned by another account must be refused instead of falling back to parent zone.
+	delegatedOverlay := `apps:
+  api:
+    roles:
+      web:
+        hostnames:
+          - app.sub.example.com
+`
+	delegatedDir := writeManifestFixture(t, t.TempDir(), baseYAML, map[string]string{"prod": delegatedOverlay})
+	delegatedFlags := cloudflareFlags{
+		selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg, dir: delegatedDir, dirGiven: true},
+		dryRun:    true,
+	}
+	delegatedTarget, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", delegatedFlags)
+	if err != nil {
+		t.Fatalf("delegated target: %v", err)
+	}
+	if _, err := planCloudflareConnection(context.Background(), delegatedTarget, delegatedFlags); err == nil {
+		t.Fatal("expected refusal when hostname matches delegated subzone in another account")
+	}
+
+	// Multi-host plan whose hosts require different accounts must be refused.
+	splitBase := `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  api:
+    kind: image
+    image: ghcr.io/example/api
+    roles:
+      web:
+        port: 8080
+        hostnames:
+          - api.example.com
+          - app.other.net
+`
+	splitDir := writeManifestFixture(t, t.TempDir(), splitBase, nil)
+	splitFlags := cloudflareFlags{
+		selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg, dir: splitDir, dirGiven: true},
+		dryRun:    true,
+	}
+	splitTarget, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", splitFlags)
+	if err != nil {
+		t.Fatalf("split target: %v", err)
+	}
+	if _, err := planCloudflareConnection(context.Background(), splitTarget, splitFlags); err == nil {
+		t.Fatal("expected refusal when hostnames require different Cloudflare accounts")
+	}
+
+	// Without a fixed account ID, hosts requiring different accounts must also be refused.
+	if _, _, err := resolveCloudflareAccountAndZones(cloudflare.Discovery{
+		Accounts: []cloudflare.Account{{ID: "acct-shop", Name: "Shop"}, {ID: "acct-delegated", Name: "Delegated"}},
+		Zones: []cloudflare.AccountZone{
+			{AccountID: "acct-shop", Zone: cloudflare.Zone{ID: zExample, Name: "example.com", Status: "active"}},
+			{AccountID: "acct-delegated", Zone: cloudflare.Zone{ID: "zone-other-net", Name: "other.net", Status: "active"}},
+		},
+	}, "", true, []string{"api.example.com", "app.other.net"}); err == nil || !strings.Contains(err.Error(), "different Cloudflare accounts") {
+		t.Fatalf("expected multi-host cross-account refusal without fixed account, got %v", err)
+	}
+}
+
+func TestCloudflareCleanupRetainsRequiredZones(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	var zCurrent, zRemoved, zAdopted string
+	scopes, _ := cfoauth.ProfileScopes("dns")
+	_, _ = setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		a := f.AddAccount("acct-shop", "Shop")
+		zCurrent = a.AddZone("current.example.com")
+		zRemoved = a.AddZone("removed.example.com")
+		zAdopted = a.AddZone("adopted.example.com")
+	})
+
+	baseYAML := `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  api:
+    kind: image
+    image: ghcr.io/example/api
+    roles:
+      web:
+        port: 8080
+        hostnames:
+          - app.current.example.com
+`
+	dnsOffOverlay := `ingress:
+  cloudflare:
+    dns: false
+`
+	manifestDir := writeManifestFixture(t, t.TempDir(), baseYAML, nil)
+	dnsOffDir := writeManifestFixture(t, t.TempDir(), baseYAML, map[string]string{"prod": dnsOffOverlay})
+
+	t.Run("removed and adopted routes stay in policy and Retained", func(t *testing.T) {
+		agent := newFakeCloudflareAgent(t, "shop", "prod")
+		agent.credential.Dependencies = []string{"ingress", "routes"}
+		agent.credential.RequiredZoneIDs = []string{zRemoved, zAdopted}
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": agent.server.URL},
+		})
+		flags := cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg, dir: manifestDir, dirGiven: true},
+			dryRun:    true,
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+		if err != nil {
+			t.Fatalf("resolveCloudflareTarget: %v", err)
+		}
+		plan, err := planCloudflareConnection(context.Background(), target, flags)
+		if err != nil {
+			t.Fatalf("planCloudflareConnection: %v", err)
+		}
+		gotZones, err := plan.Policy.Zones()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantZones := []string{zCurrent, zRemoved, zAdopted}
+		slices.Sort(wantZones)
+		if !slices.Equal(gotZones, wantZones) {
+			t.Fatalf("plan.Policy.Zones() = %v, want %v", gotZones, wantZones)
+		}
+		joinedRetained := strings.Join(plan.Retained, "\n")
+		if !strings.Contains(joinedRetained, zRemoved) || !strings.Contains(joinedRetained, zAdopted) {
+			t.Fatalf("plan.Retained = %v, want retained entries for %s and %s", plan.Retained, zRemoved, zAdopted)
+		}
+	})
+
+	t.Run("DNS disabled overlay retains only cleanup zones until confirmed", func(t *testing.T) {
+		agent := newFakeCloudflareAgent(t, "shop", "prod")
+		agent.credential.Dependencies = []string{"ingress", "routes"}
+		agent.credential.RequiredZoneIDs = []string{zRemoved}
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": agent.server.URL},
+		})
+		flags := cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg, dir: dnsOffDir, dirGiven: true},
+			dryRun:    true,
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+		if err != nil {
+			t.Fatalf("resolveCloudflareTarget: %v", err)
+		}
+		plan, err := planCloudflareConnection(context.Background(), target, flags)
+		if err != nil {
+			t.Fatalf("planCloudflareConnection: %v", err)
+		}
+		gotZones, err := plan.Policy.Zones()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(gotZones, []string{zRemoved}) {
+			t.Fatalf("DNS-off with cleanup: got zones %v, want [%s]", gotZones, zRemoved)
+		}
+		if len(plan.Retained) == 0 || !strings.Contains(strings.Join(plan.Retained, "\n"), zRemoved) {
+			t.Fatalf("DNS-off with cleanup: expected Retained to name %s, got %v", zRemoved, plan.Retained)
+		}
+	})
+
+	t.Run("DNS disabled overlay with no cleanup dependencies omits all zone permissions", func(t *testing.T) {
+		agent := newFakeCloudflareAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": agent.server.URL},
+		})
+		flags := cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg, dir: dnsOffDir, dirGiven: true},
+			dryRun:    true,
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+		if err != nil {
+			t.Fatalf("resolveCloudflareTarget: %v", err)
+		}
+		plan, err := planCloudflareConnection(context.Background(), target, flags)
+		if err != nil {
+			t.Fatalf("planCloudflareConnection: %v", err)
+		}
+		gotZones, err := plan.Policy.Zones()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(gotZones) != 0 {
+			t.Fatalf("DNS-off without cleanup: got zones %v, want none", gotZones)
+		}
+	})
+}
+
+func TestCloudflareDryRunHasNoSideEffects(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	agent := newFakeCloudflareAgent(t, "shop", "prod")
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+		"shop": {"prod": agent.server.URL},
+	})
+	baseYAML := `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  api:
+    kind: image
+    image: ghcr.io/example/api
+    roles:
+      web:
+        port: 8080
+        hostnames:
+          - api.example.com
+`
+	manifestDir := writeManifestFixture(t, t.TempDir(), baseYAML, nil)
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("expired session refreshes once and produces complete preview with zero mutations", func(t *testing.T) {
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		fake, mem := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		mem.expire(t)
+		beforeCalls := len(fake.Calls())
+
+		t.Chdir(t.TempDir())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run"}, &out, &errs)
+		if code != 0 {
+			t.Fatalf("dry-run exit=%d out=%q err=%q", code, out.String(), errs.String())
+		}
+		refreshes := 0
+		for _, call := range fake.Calls()[beforeCalls:] {
+			switch call.Operation {
+			case "refresh":
+				refreshes++
+			case "authorize", "exchange", "tokens_create", "tokens_delete":
+				t.Fatalf("unexpected side-effect operation during dry run: %+v", call)
+			}
+		}
+		if refreshes != 1 {
+			t.Fatalf("expected exactly 1 refresh during dry run, got %d", refreshes)
+		}
+		if agent.mutationCount() != 0 {
+			t.Fatalf("agent received %d mutations during dry run", agent.mutationCount())
+		}
+		gotBase, err := os.ReadFile(filepath.Join(manifestDir, "kedgr.yml"))
+		if err != nil || string(gotBase) != baseYAML {
+			t.Fatalf("manifest changed during dry run")
+		}
+		if !strings.Contains(out.String(), "api.example.com") || !strings.Contains(out.String(), "acct-shop") {
+			t.Fatalf("dry-run output missing preview details:\n%s", out.String())
+		}
+	})
+
+	t.Run("missing session yields clearly incomplete preview without browser", func(t *testing.T) {
+		_, _ = setupCloudflareOAuthFixture(t, nil, nil, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		t.Chdir(t.TempDir())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("expected exit 1 for incomplete signed-out preview, got %d (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if !strings.Contains(strings.ToLower(out.String()+errs.String()), "incomplete") {
+			t.Fatalf("expected incomplete preview notice, got out=%q err=%q", out.String(), errs.String())
+		}
+	})
+
+	t.Run("unavailable provider probe does not plan replacement", func(t *testing.T) {
+		var zID string
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			zID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		policy := cloudflare.CredentialPolicy{
+			AccountID: "acct-shop",
+			Policies: []cloudflare.Policy{
+				{Resource: "com.cloudflare.api.account.acct-shop", GroupIDs: []string{cftest.TunnelWriteGroupID}},
+				{Resource: "com.cloudflare.api.account.zone." + zID, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+			},
+		}
+		managedAgent := newFakeCloudflareAgent(t, "shop", "prod")
+		managedAgent.credential = api.CloudflareCredentialStatus{
+			Project:     "shop",
+			Environment: "prod",
+			Mode:        "managed",
+			SecretName:  "CF_TOKEN",
+			Revision:    2,
+			AttemptID:   "att-2",
+			Current: &api.CloudflareTokenMetadata{
+				ID:        "tok-existing",
+				Name:      "kedgr-shop-prod-1",
+				AccountID: "acct-shop",
+				ClientID:  "000000000000000000000000000000b5",
+				ZoneIDs:   []string{zID},
+				Policy:    policy,
+				CreatedAt: time.Now().UTC(),
+			},
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: "tok-existing", State: "ok"},
+				{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+				{Kind: "zone", ResourceID: zID, State: "ok"},
+			},
+		}
+		managedCfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": managedAgent.server.URL},
+		})
+		if err := agentclient.WriteProjectLinks(managedCfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+			t.Fatal(err)
+		}
+		fake.SetFault(cftest.OAuthFault{
+			Operation: "tokens_get",
+			AccountID: "acct-shop",
+			TokenID:   "tok-existing",
+			Phase:     "before",
+			Mode:      "status",
+			Status:    http.StatusServiceUnavailable,
+		})
+		flags := cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: managedCfg},
+			dryRun:    true,
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+		if err != nil {
+			t.Fatalf("resolveCloudflareTarget: %v", err)
+		}
+		plan, err := planCloudflareConnection(context.Background(), target, flags)
+		if err != nil {
+			t.Fatalf("planCloudflareConnection: %v", err)
+		}
+		if plan.Action == "replace" || plan.Action == "create" {
+			t.Fatalf("unavailable provider check must not plan replacement, got Action=%q", plan.Action)
+		}
+		if plan.Action != "unknown" {
+			t.Fatalf("expected Action=unknown on unavailable provider check, got %q", plan.Action)
+		}
+	})
+
+	t.Run("healthy matching managed credential plans noop", func(t *testing.T) {
+		var zID string
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			zID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		policy := cloudflare.CredentialPolicy{
+			AccountID: "acct-shop",
+			Policies: []cloudflare.Policy{
+				{Resource: "com.cloudflare.api.account.acct-shop", GroupIDs: []string{cftest.TunnelWriteGroupID}},
+				{Resource: "com.cloudflare.api.account.zone." + zID, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+			},
+		}
+		rt, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := cloudflareSessionProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		grant, err := mgr.Access(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued, err := cloudflareAPIClient(rt, grant.AccessToken).CreateAccountToken(context.Background(), cloudflare.TokenSpec{
+			Name:   "kedgr-shop-prod-1",
+			Policy: policy,
+		})
+		if err != nil {
+			t.Fatalf("seed child token: %v", err)
+		}
+		managedAgent := newFakeCloudflareAgent(t, "shop", "prod")
+		managedAgent.credential = api.CloudflareCredentialStatus{
+			Project:     "shop",
+			Environment: "prod",
+			Mode:        "managed",
+			SecretName:  "CF_TOKEN",
+			Revision:    2,
+			AttemptID:   "att-2",
+			Current: &api.CloudflareTokenMetadata{
+				ID:        issued.Token.ID,
+				Name:      issued.Token.Name,
+				AccountID: "acct-shop",
+				ClientID:  rt.ClientID,
+				ZoneIDs:   []string{zID},
+				Policy:    policy,
+				CreatedAt: time.Now().UTC(),
+			},
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: issued.Token.ID, State: "ok"},
+				{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+				{Kind: "zone", ResourceID: zID, State: "ok"},
+			},
+		}
+		managedCfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": managedAgent.server.URL},
+		})
+		if err := agentclient.WriteProjectLinks(managedCfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+			t.Fatal(err)
+		}
+		before := len(fake.Calls())
+		flags := cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: managedCfg},
+			dryRun:    true,
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+		if err != nil {
+			t.Fatalf("resolveCloudflareTarget: %v", err)
+		}
+		plan, err := planCloudflareConnection(context.Background(), target, flags)
+		if err != nil {
+			t.Fatalf("planCloudflareConnection: %v", err)
+		}
+		if plan.Action != "noop" {
+			t.Fatalf("healthy matching credential: got Action=%q, want noop", plan.Action)
+		}
+		for _, call := range fake.Calls()[before:] {
+			if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
+				t.Fatalf("unexpected mutation on noop dry-run: %+v", call)
+			}
+		}
+	})
+}
