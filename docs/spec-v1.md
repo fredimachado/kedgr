@@ -35,7 +35,7 @@ v1 is deliberately small. It covers what it takes to run a web application and i
 **Out of scope for v1**
 
 - A reverse proxy and certificates. Kedgr ships no proxy; public traffic enters through a tunnel connector or proxy that runs as an app. Kedgr can manage a Cloudflare Tunnel for this, and Cloudflare serves the certificates. Any other ingress is an ordinary app you configure yourself.
-- Cloudflare settings beyond the tunnel, its hostnames and their DNS records, such as access policies and firewall rules.
+- Cloudflare settings beyond the tunnel, its hostnames, their DNS records and the Access protection described below, such as firewall rules.
 - Building and pushing images. CI does both; Kedgr deploys only images that already exist in a registry.
 - Database provisioning and Postgres high availability.
 - Users, teams and roles beyond token scopes.
@@ -504,6 +504,24 @@ Without it, publishing a new app means creating a tunnel in Cloudflare's dashboa
 
 ### Configuration
 
+Cloudflare Access is unreleased. The complete image and Compose examples in
+the [guide](user-guide.md#what-kedgr-creates) show its manifest contract.
+`ingress.cloudflare.access` requires `login: [onetimepin]` and a nonempty
+`policies` map. Each named policy needs `emails`, `email_domains` or both;
+the selectors form a union. Addresses must be bare mailboxes; domains must
+have no wildcard, URL or `@` prefix. Domain comparison ignores case while
+mailbox local parts retain case, and duplicate selectors are refused.
+An image role's `access: <policy>` protects all its `hostnames`. Each Compose
+`hostnames` entry independently accepts `access: <policy>`. Omission means
+public; an empty or unknown reference is invalid, as is protection on an
+image role without hostnames. Overlay removal uses the existing overlay
+semantics; direct JSON null cannot silently clear protection.
+
+The application `session` defaults to `168h` and accepts Go durations from
+`0s` through `720h` inclusive. There is no policy duration override. Kedgr
+does not change the account's global login duration. Rollback uses the stored
+environment ingress session, falling back to current settings, then `168h`.
+
 The base manifest turns managed ingress on. Hostnames usually differ by environment, so they go in the overlays.
 
 ```yaml
@@ -539,6 +557,18 @@ The fields are `account_id`, `api_token_secret` and `image` (required), and `rep
 
 ### What Kedgr manages
 
+With Access configured, Kedgr reads the Zero Trust organization and derives
+the team name from its authenticating domain. Missing setup stops publication
+with fixed guidance. It finds or creates an `onetimepin` provider with empty
+configuration, without changing the organization or deleting that provider.
+A named reusable allow policy is created on first use by a deployed protected
+hostname. Each protected hostname gets one `self_hosted` application with
+its public destination, only that OTP provider, automatic identity selection,
+the application session and the reusable policy attached. Unchanged effective
+Access configuration needs no Access writes. Each protected tunnel rule has
+`originRequest.access` requiring exactly the application's audience and team.
+Unrelated configuration survives.
+
 | Item | How |
 | --- | --- |
 | Tunnel | Found by name, or created as a remotely managed tunnel |
@@ -550,6 +580,35 @@ The connector publishes no port. It makes outbound connections to Cloudflare onl
 
 ### When changes are applied
 
+Within each publication, all required Access preparation precedes any tunnel
+configuration PUT or DNS mutation, including mixed public and protected
+hostnames. An Access preparation failure leaves prior routes and DNS intact.
+The boundary is per entry path: normal image deploy follows the verified
+release barrier and applicable rollout/readiness checks; normal Compose
+deploy follows `up` and its readiness hold, which without a health check
+does not prove the port answers. Image and Compose adoption publish after
+adoption checks and bindings, without an ordinary rollout or Compose hold.
+Before ingress is applied, deploy records the release and warns but publishes
+nothing. `ingress apply` reconciles deployed apps from its supplied manifest
+and current targets without an app redeploy. All-app `kedgr deploy` follows
+dependency order and each app's boundary, with no environment-wide atomic
+commit. Holding or re-planning an approval writes nothing, including no
+protection intent; approved execution follows the underlying path. Compose
+handoff start skips publication and does not reconcile Access. Rollback
+reconciles the selected release's routes but never updates an existing
+reusable policy: it uses live membership, and current settings only to create
+a missing policy.
+
+An executing publication records protection intent before Access or tunnel
+mutations. It survives restart independently of completed routes and the app
+release, including after `ingress apply`. A failed public-to-protected
+publication can leave the old public route serving with the new release
+deployed. It needs immediate attention: fix the cause and redeploy or apply
+ingress. Dry runs, field diffs and approvals warn when a hostname becomes
+public, when takeover is required and when users must log in again. Ingress,
+remove and destroy plans retain `notes` and an `access_digest`;
+changed Access decisions invalidate held approvals.
+
 - **`kedgr ingress apply -e prod`** creates or repairs the tunnel, deploys the connector, and reconciles routes and DNS records for deployed apps with the manifest. An app without an applied release contributes no routes. Run it once per environment, and again to change the connector's image, replicas or placement. Switching between `every_server: true` and a fixed replica count (in either direction) cannot update the Swarm service in place, so `ingress apply` replaces the connector (removes the old service, waits for its tasks to stop, forgets its binding and creates the new service), leaving the tunnel briefly down; the plan and dry run report `connector replaced: switching between every_server and a fixed replica count restarts it, so the tunnel is briefly down`.
 - **`kedgr deploy <app>`** updates that app's routes and DNS records after the image roles pass their rollout checks and any configured `readiness`, or after the readiness hold for a Compose deploy that runs `up`. Compose `deploy --adopt` publishes after its checks, without `up` or the hold. Hostname reachability is checked after publication when `deploy.verify` is on; Compose readiness does not prove that the declared port is listening. Before `ingress apply` has run, or while the connector has no applied release, a deploy of an app with `hostnames` still runs and records its release, hostnames included. It publishes no route or DNS record and exits 0. Each image role or Compose service with hostnames gets one `verify` event with check `ingress` and status `warn`, saying that publication is held until managed ingress is applied. The plan and dry run carry the same warnings as notes. A Compose preview also names each hostname, its service and its predicted container target. For each app with an applied release, the next `ingress apply` publishes the hostnames in the manifest it receives. A manifest whose `account_id` differs from the applied one is still refused with `managed ingress changed; run ingress apply`, even while no connector runs.
 - **`kedgr ingress status -e prod`** shows the tunnel's health as Cloudflare reports it, the connectors, and each hostname with its target and DNS record.
@@ -559,6 +618,30 @@ The connector publishes no port. It makes outbound connections to Cloudflare onl
 - **Dry run.** `--dry-run` prints the routes and DNS records that would be added, changed or removed.
 
 ### Rules
+
+Matching unmarked Access applications and reusable policies are adopted
+read-only. A later membership change to an adopted policy conflicts. Admin
+`--replace-existing` takes over a differing unmarked application in place,
+marks it and records it as owned; it is then deleted on removal. A takeover
+cannot discard additional destinations. Another environment's mark always
+blocks replacement, and unmarked reusable policies are never edited or deleted.
+
+Removing any existing email, domain or live group include from a managed
+policy revokes every using application's tokens, including applications
+outside the current deployment. A rebind revokes that application's tokens
+when any old include is absent from the new policy. Previews name affected
+hostnames and say their users will log in again. Pure additions, reordering
+and unchanged membership do not revoke. Defining groups is not supported.
+
+When a retained hostname loses `access`, its rule is updated before its owned
+application is deleted. Failed route updates leave that application intact.
+Adopted applications are released with an explanation of remaining protection.
+For dropped hostnames, app removal, destroy and removing managed ingress,
+owned route and DNS work precedes Access cleanup. Created and taken-over
+applications are deleted, then unused owned policies. Adopted objects and the
+shared OTP provider survive. Retained or external policy users, deployed apps
+omitted from the manifest and other environments are preserved. Cleanup left
+after a failed deletion remains retryable even when no route rows remain.
 
 - **Kedgr only touches what it created.** A tunnel's routes are stored as one document, so Kedgr reads it, changes its own rules and writes it back with every other rule kept. It marks the DNS records it creates and never edits or deletes one without that mark. A rule or record that already matched is adopted, not created: Kedgr marks an adopted record so it can tell it from others, but remembers its old comment, and when the route goes away it releases what it adopted instead of deleting it. The adopted rule stays in the tunnel, and the adopted record stays in the zone with its old comment back. A rule or record that `--replace-existing` took over counts as Kedgr's own, because Kedgr replaced it with one it wrote.
 - **An existing route or record stops the run.** If a hostname is already routed to a different target, or its DNS name is already used by a record Kedgr did not create, the run stops and reports it. `--replace-existing` takes it over and needs an `admin` token. A route or record that already matches is adopted with no change.
@@ -571,6 +654,15 @@ The connector publishes no port. It makes outbound connections to Cloudflare onl
 
 ### Credentials
 
+Access additionally requires account *Access: Apps and Policies Edit* and
+*Access: Organizations, Identity Providers, and Groups Edit*, including with
+`dns: false`. Interactive `secret set` adds both to the token-form link when
+Access is configured. CLI and agent GET preflight prove readability, not Edit
+rights. A 401/403 on a required Access write gives the corresponding fixed
+permission refusal before tunnel configuration or DNS publication.
+Environments using Access currently need a manual token through `secret set`;
+Cloudflare sign-in does not request these permissions.
+
 - The API token needs two permissions: Cloudflare Tunnel edit on the account, and DNS edit on the zones that hold the hostnames. Limit it to those zones.
 - It is stored in the agent's secret store like any other secret, and set with `kedgr secret set CLOUDFLARE_API_TOKEN -e prod`.
 - At a terminal, `secret set` for this token prints a link to Cloudflare's account token form with the permissions filled in: Cloudflare Tunnel edit, and DNS edit unless `dns: false`. Before it stores the token, the CLI checks that Cloudflare accepts it, that it can read tunnels in the account and, when DNS is on, that it sees the zone of each hostname. The check only reads.
@@ -581,6 +673,22 @@ The connector publishes no port. It makes outbound connections to Cloudflare onl
 - **Operator Cloudflare OAuth sign-in.** `kedgr cloudflare login`, `status`, `accounts`, `zones`, and `logout` run locally on the operator's machine without a project checkout, manifest, `-e`, or agent configuration (`accounts` and `zones` require a saved Cloudflare session). Sign-in uses PKCE S256 with a fixed loopback callback (`http://127.0.0.1:18763/oauth/callback`) and no client secret. Release builds (including release candidates) select the embedded public production client and OS credential store namespace `kedgr-cloudflare-prod-<client-id>`; development builds select the embedded public development client and `kedgr-cloudflare-dev-<client-id>`, with no environment override. Both namespaces are separate from agent tokens. With `KEDGR_TOKEN_STORE=none`, `login` lasts only for that process in memory without a plaintext file fallback. `logout` removes only the local session (`--revoke` also asks Cloudflare to revoke the refresh grant); neither removes environment API tokens. The OAuth session (access and refresh tokens) is stored only on the operator's machine and is sent only to Cloudflare; the authorization code and PKCE verifier go only to Cloudflare's token endpoint; none of them is ever sent to a Kedgr agent or server, written to a manifest, printed, logged, or available to `kedgr mcp`.
 
 ### Health
+
+While protected intent exists, `ingress status` reads the global session and
+reports `access_session`, `global_session`, `global_session_shorter` and each
+route's `access` and `access_session`. Text output notes a shorter global login,
+which can require another login when opening a different app. Unavailable
+Cloudflare data is reported as unavailable, without inventing a duration.
+
+The built-in `ingress_access` doctor and monitor check is critical for a
+missing matching application, required policy attachment or connector guard.
+Unavailable evidence is unknown; a running operation also makes it unknown,
+but a manual lock does not suspend evaluation. Persisted intent detects a
+failed public-to-protected transition across restart. Successful unprotection
+through `ingress apply` clears that expectation. Reconciliation repairs a
+missing app and updates its guard audience. The outside check recognizes an
+expected HTTPS Access team-domain redirect as protected, without following
+the redirect or printing its query.
 
 - The connector's health check runs the connector's own readiness command, so its rolling update is gated like any other image app. Confirm the command against the pinned connector version.
 - A second connector can run beside the first, so a connector update starts the new one before it stops the old one.
@@ -594,6 +702,15 @@ The connector publishes no port. It makes outbound connections to Cloudflare onl
 - A connector started by hand keeps working next to Kedgr's. Remove it once `ingress status` shows Kedgr's connector as healthy, so traffic never drops.
 
 ### Limits
+
+Kedgr's tests have not verified real Cloudflare email delivery, allowed-address
+admission, unlisted-address rejection, session expiry or connector rejection
+without a suitable Access token, including after application deletion. The
+owner must verify these against real Cloudflare and the intended connector
+image. The fake covers the control plane; `test/fakecloudflared` does not proxy
+requests or validate JWTs. The configured guard is intended to keep connector
+enforcement in place after an Access app is deleted; fake tests cannot prove
+that runtime enforcement.
 
 - Cloudflare's standard certificate covers one level of subdomain, such as `api.example.com`. A deeper name such as `api.dev.example.com` needs an advanced certificate, which Kedgr does not order.
 - Rotating the tunnel's token is done in Cloudflare's dashboard, followed by `ingress apply` to pick up the new one.
