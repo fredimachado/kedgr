@@ -678,3 +678,101 @@ func TestCloudflareRemoteStatusAndFlagValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCloudflarePlanMalformedTokenLookupReturnsUnknown(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	var zID string
+	scopes, _ := cfoauth.ProfileScopes("dns")
+	fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		zID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+	policy := cloudflare.CredentialPolicy{
+		AccountID: "acct-shop",
+		Policies: []cloudflare.Policy{
+			{Resource: "com.cloudflare.api.account.acct-shop", GroupIDs: []string{cftest.TunnelWriteGroupID}},
+			{Resource: "com.cloudflare.api.account.zone." + zID, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+		},
+	}
+	baseYAML := `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  api:
+    kind: image
+    image: ghcr.io/example/api
+    roles:
+      web:
+        port: 8080
+        hostnames:
+          - api.example.com
+`
+	manifestDir := writeManifestFixture(t, t.TempDir(), baseYAML, nil)
+	managedAgent := newFakeCloudflareAgent(t, "shop", "prod")
+	managedAgent.credential = api.CloudflareCredentialStatus{
+		Project:     "shop",
+		Environment: "prod",
+		Mode:        "managed",
+		SecretName:  "CF_TOKEN",
+		Revision:    2,
+		AttemptID:   "att-2",
+		Current: &api.CloudflareTokenMetadata{
+			ID:        "tok-existing",
+			Name:      "kedgr-shop-prod-1",
+			AccountID: "acct-shop",
+			ClientID:  "000000000000000000000000000000b5",
+			ZoneIDs:   []string{zID},
+			Policy:    policy,
+			CreatedAt: time.Now().UTC(),
+		},
+		Checks: []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: "tok-existing", State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "zone", ResourceID: zID, State: "ok"},
+		},
+	}
+	managedCfg := writeCLIConfigEntries(t, map[string]map[string]string{
+		"shop": {"prod": managedAgent.server.URL},
+	})
+	if err := agentclient.WriteProjectLinks(managedCfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Malformed 200 token lookup returns ErrInvalidProviderData and must yield Action=unknown, never replace.
+	fake.SetFault(cftest.OAuthFault{
+		Operation: "tokens_get",
+		AccountID: "acct-shop",
+		TokenID:   "tok-existing",
+		Phase:     "before",
+		Mode:      "malformed",
+	})
+	flags := cloudflareFlags{
+		selection: selectionInput{contexts: []string{"shop/prod"}, config: managedCfg},
+		dryRun:    true,
+	}
+	target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+	if err != nil {
+		t.Fatalf("resolveCloudflareTarget: %v", err)
+	}
+	plan, err := planCloudflareConnection(context.Background(), target, flags)
+	if err != nil {
+		t.Fatalf("planCloudflareConnection: %v", err)
+	}
+	if plan.Action != "unknown" {
+		t.Fatalf("malformed provider token lookup: got Action=%q, want unknown", plan.Action)
+	}
+
+	// Affirmative 404 (token absent on provider) still recommends replace.
+	plan2, err := planCloudflareConnection(context.Background(), target, flags)
+	if err != nil {
+		t.Fatalf("planCloudflareConnection (absent): %v", err)
+	}
+	if plan2.Action != "replace" {
+		t.Fatalf("absent provider token (404): got Action=%q, want replace", plan2.Action)
+	}
+}

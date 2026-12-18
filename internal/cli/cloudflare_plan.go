@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -537,16 +538,21 @@ func decideManagedCloudflareAction(ctx context.Context, client *cloudflare.Clien
 	recordedMatches := cur.Policy.Equal(planned)
 	liveTok, err := client.AccountToken(ctx, accountID, cur.ID)
 	if err != nil {
-		if errors.Is(err, cloudflare.ErrProviderUnavailable) {
-			if !recordedMatches || agentHardFail {
-				return "replace", nil
-			}
-			return "unknown", nil
-		}
 		if errors.Is(err, cloudflare.ErrAuthRejected) || errors.Is(err, cloudflare.ErrPermissionRefused) {
 			return "", fmt.Errorf("Cloudflare token inspection failed: %w", err)
 		}
-		return "replace", nil
+		var apiErr *cloudflare.APIError
+		isNotFound := errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
+		if isNotFound || !recordedMatches || agentHardFail {
+			return "replace", nil
+		}
+		return "unknown", nil
+	}
+	if liveTok.ID != cur.ID {
+		if !recordedMatches || agentHardFail {
+			return "replace", nil
+		}
+		return "unknown", nil
 	}
 
 	liveActive := strings.EqualFold(liveTok.Status, "active") && (liveTok.ExpiresAt == nil || time.Now().Before(*liveTok.ExpiresAt))
