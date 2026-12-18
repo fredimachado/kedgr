@@ -86,7 +86,7 @@ api_call() {
 }
 
 # 1. Start fake Cloudflare (with an authorized zone example.com and an unauthorized zone unauth.example),
-#    seed a manual secret, downgrade isolated state to preceding schema v33, configure validated loopback
+#    seed a manual secret, downgrade isolated state to preceding schema v34, configure validated loopback
 #    cloudflare_api_url + protected environment, and restart the ordinary agent.
 openssl rand -hex 24 > "$manual_file"
 manual_secret=$(cat "$manual_file")
@@ -125,19 +125,19 @@ web_deployed=1
 out=$(adm deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "deploy web v1 while CF_TOKEN is still manual" 0 "$code" "$out"
 
-stop_agent || die "stop agent before schema v33 setup"
-python3 - "$RUN/state/state.db" <<'PY' || die "downgrade isolated state to schema v33"
+stop_agent || die "stop agent before schema v34 setup"
+python3 - "$RUN/state/state.db" <<'PY' || die "downgrade isolated state to schema v34"
 import sqlite3, sys
 con = sqlite3.connect(sys.argv[1])
 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 con.execute("DROP TABLE IF EXISTS cloudflare_credentials")
-con.execute("PRAGMA user_version = 33")
+con.execute("PRAGMA user_version = 34")
 con.commit()
 v = con.execute("PRAGMA user_version").fetchone()[0]
 con.close()
-assert v == 33, f"expected user_version 33, got {v}"
+assert v == 34, f"expected user_version 34, got {v}"
 PY
-pass "isolated state prepared at preceding schema v33 with manual CF_TOKEN"
+pass "isolated state prepared at preceding schema v34 with manual CF_TOKEN"
 
 agent_changed=1
 jq --arg url "http://$addr/client/v4" --arg p "$PROJECT" --arg e "$ENVN" \
@@ -145,7 +145,7 @@ jq --arg url "http://$addr/client/v4" --arg p "$PROJECT" --arg e "$ENVN" \
   "$RUN/agent.json" > "$RUN/agent.json.new" || die "update agent.json"
 chmod 600 "$RUN/agent.json.new"
 mv -f "$RUN/agent.json.new" "$RUN/agent.json"
-start_agent >/dev/null 2>&1 || die "start ordinary agent on v33 state"
+start_agent >/dev/null 2>&1 || die "start ordinary agent on v34 state"
 
 migrated_ver=$(python3 - "$RUN/state/state.db" <<'PY'
 import sqlite3, sys
@@ -155,7 +155,7 @@ con.close()
 print(v)
 PY
 )
-expect_eq "agent migrated isolated state to schema v34" "34" "$migrated_ver"
+expect_eq "agent migrated isolated state to schema v35" "35" "$migrated_ver"
 
 # 2. Query GET cloudflare/credential with read, deploy and admin tokens. Only admin succeeds; original secret stays manual.
 read_token=$(api_token cf-read --scope read) || die "create read token"
