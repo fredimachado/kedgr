@@ -574,6 +574,14 @@ unchanged() {
 # decision JSON HOST: the Access decisions for HOST in a JSON preview.
 decision() { jq -r --arg host "$2" '[.. | objects | select(.hostname? == $host and has("access")) | .access] | unique | .[]' <<<"$1"; }
 held_id() { sed -n 's/^held for approval: \([^ ]*\) .*/\1/p' <<<"$1" | head -n 1; }
+# note TEXT keeps TEXT in the scenario log for review.
+note() { printf '%s\n' "$1" >>"$LOG/access-previews.log"; }
+# audit_mark: the newest audit entry. accepted_since MARK: the number of operations admitted after MARK. The agent lists the
+# newest 100 entries, so counting all of them would stop growing.
+audit_mark() { adm audit --json | jq -ce '.[0]'; }
+accepted_since() {
+  adm audit --json | jq -e --argjson mark "$1" '(indices([$mark]) | select(length == 1) | .[0]) as $i | .[0:$i] | [.[] | select(.outcome == "accepted") | .operation_id] | unique | length'
+}
 protected_line='protected: true'
 family='{emails: [a@example.com, c@example.com]}'
 manifest | write_manifest || die 'protect the environment'
@@ -607,7 +615,9 @@ for target in "$app --version $WEB_V2_DIGEST" "$comp"; do
   [ -n "$id" ] || die 'the held answer names its approval' "$out"
   if [ "${target%% *}" = "$app" ]; then want=$public; else want=$comp_public; fi
   expect_contains "the held answer for ${target%% *} carries the warning" "$out" "$want"
-  expect_contains "approvals show the warning for ${target%% *}" "$(adm approvals 2>&1)" "$want"
+  expect_contains "approvals list the change for ${target%% *}" "$(adm approvals 2>&1)" "~ ${want%%;*}"
+  expect_eq "the approval plan carries the warning for ${target%% *}" "$want" \
+    "$(decision "$(adm approvals --json | jq -c --arg id "$id" '.[] | select(.id == $id) | .plan')" "${want%% *}")"
   adm reject "$id" -m 'the hostname stays protected' >/dev/null || die 'reject the held request' "$id"
 done
 # A person deploying a tag reads the warning before the confirmation, and declines.
@@ -652,18 +662,18 @@ note "$out"
 expect_contains 'the held narrowing names the re-login' "$out" "$late_host$relogin"
 id=$(held_id "$out")
 [ -n "$id" ] || die 'the held narrowing names its approval' "$out"
-runs=$(adm history "$late" --json | jq length) || die 'count the late releases'
+mark=$(audit_mark) || die 'read the newest audit entry'
 n=$(fake_state | jq '.writes | length') || die 'count writes'
 out=$(adm approve "$id" 2>&1) || die 'approve the unchanged narrowing' "$out"
 note "$out"
 state=$(fake_state) || die 'read fake state after the approval'
 revoked "$state" "$n" 5 || die 'the approved narrowing revokes every application of the policy' "$(jq -c --argjson n "$n" '.writes[$n:]' <<<"$state")"
 pass 'the approved narrowing revokes every application of the policy'
-expect_eq 'the approved request ran once' "$((runs + 1))" "$(adm history "$late" --json | jq length)"
+expect_eq 'the approved request ran once' 1 "$(accepted_since "$mark")"
 code=0
 out=$(adm approve "$id" 2>&1) || code=$?
 if [ "$code" -eq 0 ]; then fail 'a second approval runs nothing' "$out"; else pass 'a second approval runs nothing'; fi
-expect_eq 'the request still ran once' "$((runs + 1))" "$(adm history "$late" --json | jq length)"
+expect_eq 'the request still ran once' 1 "$(accepted_since "$mark")"
 
 # 9.4 A live change between the hold and the approval fails the approval with the changed-plan refusal.
 family='{emails: [a@example.com, c@example.com]}'
@@ -679,12 +689,12 @@ id=$(held_id "$out")
 payload=$(fake_state | jq -c --arg p "$family_id" '.access_policies[$p] | {name, decision, include: [{email: {email: "a@example.com"}}, {email: {email: "c@example.com"}}]}') ||
   die 'encode the live change'
 api PUT "policies/$family_id" "$payload" >/dev/null || die 'change the family policy in Cloudflare'
-runs=$(adm history "$late" --json | jq length) || die 'count the late releases'
+mark=$(audit_mark) || die 'read the newest audit entry'
 code=0
 out=$(adm approve "$id" 2>&1) || code=$?
 note "$out"
 if [ "$code" -eq 0 ]; then fail 'the changed plan is not approved' "$out"; else pass 'the changed plan is not approved'; fi
 expect_contains 'the refusal names the changed plan' "$out" 'the plan changed since it was requested'
 expect_eq 'the changed approval failed' failed "$(adm approvals --all --json | jq -r --arg id "$id" '.[] | select(.id == $id) | .status')"
-expect_eq 'the changed plan ran nothing' "$runs" "$(adm history "$late" --json | jq length)"
+expect_eq 'the changed plan ran nothing' 0 "$(accepted_since "$mark")"
 finish
