@@ -26,31 +26,33 @@ type cloudflareEnvironmentResult struct {
 	Checks                               []cloudflare.CapabilityCheck
 	PreviousTokenID                      string
 
-	status               api.CloudflareCredentialStatus
-	agentURL             string
-	providerVerification string
-	pendingApprovalID    string
-	recordedSummary      string
-	agentHealth          string
+	status                api.CloudflareCredentialStatus
+	agentURL              string
+	providerVerification  string
+	metadataDiscrepancies []string
+	pendingApprovalID     string
+	recordedSummary       string
+	agentHealth           string
 }
 
 type cloudflareEnvironmentStatusJSON struct {
 	api.CloudflareCredentialStatus
-	Authentication       string     `json:"authentication"`
-	Management           string     `json:"management"`
-	TokenName            string     `json:"token_name,omitempty"`
-	TokenExpiry          *time.Time `json:"token_expiry,omitempty"`
-	CredentialZones      []string   `json:"credential_zones,omitempty"`
-	RequiredPermissions  []string   `json:"required_permissions,omitempty"`
-	VerifiedPermissions  []string   `json:"verified_permissions,omitempty"`
-	MissingPermissions   []string   `json:"missing_permissions,omitempty"`
-	UncheckedPermissions []string   `json:"unchecked_permissions,omitempty"`
-	RecoverySteps        []string   `json:"recovery_steps,omitempty"`
-	PreviousTokenID      string     `json:"previous_token_id,omitempty"`
-	ProviderVerification string     `json:"provider_verification,omitempty"`
-	PendingApprovalID    string     `json:"pending_approval_id,omitempty"`
-	RecordedSummary      string     `json:"recorded_summary,omitempty"`
-	AgentHealth          string     `json:"agent_health,omitempty"`
+	Authentication        string     `json:"authentication"`
+	Management            string     `json:"management"`
+	TokenName             string     `json:"token_name,omitempty"`
+	TokenExpiry           *time.Time `json:"token_expiry,omitempty"`
+	CredentialZones       []string   `json:"credential_zones,omitempty"`
+	RequiredPermissions   []string   `json:"required_permissions,omitempty"`
+	VerifiedPermissions   []string   `json:"verified_permissions,omitempty"`
+	MissingPermissions    []string   `json:"missing_permissions,omitempty"`
+	UncheckedPermissions  []string   `json:"unchecked_permissions,omitempty"`
+	MetadataDiscrepancies []string   `json:"metadata_discrepancies,omitempty"`
+	RecoverySteps         []string   `json:"recovery_steps,omitempty"`
+	PreviousTokenID       string     `json:"previous_token_id,omitempty"`
+	ProviderVerification  string     `json:"provider_verification,omitempty"`
+	PendingApprovalID     string     `json:"pending_approval_id,omitempty"`
+	RecordedSummary       string     `json:"recorded_summary,omitempty"`
+	AgentHealth           string     `json:"agent_health,omitempty"`
 }
 
 func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (cloudflareEnvironmentResult, error) {
@@ -174,16 +176,19 @@ func populateManagedEnvironmentStatus(ctx context.Context, res *cloudflareEnviro
 	}
 	res.recordedSummary = fmt.Sprintf("policy recorded %s (token %s, account %s, %d zone(s))", cur.CreatedAt.UTC().Format(time.RFC3339), cur.ID, cur.AccountID, len(zones))
 
-	provState := verifyManagedTokenWithOAuth(ctx, cur)
-	res.providerVerification = provState
-	switch provState {
-	case "verified":
-		res.Verified = append(res.Verified, writePerms...)
-	case "mismatch":
-		res.Missing = append(res.Missing, writePerms...)
-	default:
-		// Without usable OAuth (or when provider lookup is unavailable), never mark write permissions verified.
-		res.Unchecked = append(res.Unchecked, writePerms...)
+	prov := verifyManagedTokenWithOAuth(ctx, cur, st.RequiredZoneIDs, needsDNS)
+	res.providerVerification = prov.state
+	res.metadataDiscrepancies = prov.metadataDiscrepancies
+	for _, perm := range writePerms {
+		switch prov.rights[perm] {
+		case rightPresent:
+			res.Verified = append(res.Verified, perm)
+		case rightAbsent:
+			res.Missing = append(res.Missing, perm)
+		default:
+			// Without usable OAuth or demonstrable policy evidence, never mark write permissions verified or missing.
+			res.Unchecked = append(res.Unchecked, perm)
+		}
 	}
 
 	// Derive distinct management state and recovery steps.
@@ -206,39 +211,232 @@ func populateManagedEnvironmentStatus(ctx context.Context, res *cloudflareEnviro
 	case hasUnavailable:
 		res.Management = "unavailable_readback"
 		res.Recovery = append(res.Recovery, "retry kedgr cloudflare status --context "+targetRef+" when Cloudflare is reachable")
-	case provState == "mismatch":
+	case prov.policyMismatch:
 		res.Management = "policy_mismatch"
 		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef)
+	case len(prov.metadataDiscrepancies) > 0:
+		res.Management = "metadata_mismatch"
+		if prov.statusNotActive {
+			res.Recovery = append(res.Recovery, "kedgr cloudflare rotate --context "+targetRef)
+		} else {
+			res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef)
+		}
 	default:
 		res.Management = "managed"
 	}
 }
 
-func verifyManagedTokenWithOAuth(ctx context.Context, cur *api.CloudflareTokenMetadata) string {
+type rightVerification int
+
+const (
+	rightUnchecked rightVerification = iota
+	rightPresent
+	rightAbsent
+)
+
+type providerTokenComparison struct {
+	state                 string
+	rights                map[string]rightVerification
+	metadataDiscrepancies []string
+	policyMismatch        bool
+	statusNotActive       bool
+}
+
+func verifyManagedTokenWithOAuth(ctx context.Context, cur *api.CloudflareTokenMetadata, requiredZones []string, needsDNS bool) providerTokenComparison {
 	rt, err := cloudflareRuntimeProvider()
 	if err != nil {
-		return "unchecked_offline"
+		return providerTokenComparison{state: "unchecked_offline"}
 	}
 	mgr, err := cloudflareSessionProvider()
 	if err != nil {
-		return "unchecked_offline"
+		return providerTokenComparison{state: "unchecked_offline"}
 	}
 	grant, err := mgr.Access(ctx)
 	if err != nil {
-		return "unchecked_offline"
+		return providerTokenComparison{state: "unchecked_offline"}
 	}
 	if !slices.Contains(grant.Scopes, "account-api-tokens.write") {
-		return "unchecked_offline"
+		return providerTokenComparison{state: "unchecked_offline"}
 	}
 	opClient := cloudflareAPIClient(rt, grant.AccessToken)
 	liveTok, err := opClient.AccountToken(ctx, cur.AccountID, cur.ID)
-	if err != nil {
-		return "unavailable"
+	if err != nil || liveTok.ID != cur.ID {
+		return providerTokenComparison{state: "unavailable"}
 	}
-	if liveTok.ID != cur.ID || liveTok.Status != "active" || !liveTok.Policy.Equal(cur.Policy) || !sameOptionalCloudflareTime(liveTok.ExpiresAt, cur.ExpiresAt) {
-		return "mismatch"
+
+	out := providerTokenComparison{
+		rights: make(map[string]rightVerification, 2),
 	}
-	return "verified"
+	if liveTok.Status != "active" {
+		out.statusNotActive = true
+		out.metadataDiscrepancies = append(out.metadataDiscrepancies, "status_not_active")
+	}
+	if !sameOptionalCloudflareTime(liveTok.ExpiresAt, cur.ExpiresAt) {
+		out.metadataDiscrepancies = append(out.metadataDiscrepancies, "expiry_mismatch")
+	}
+
+	checkZones := unionSortedStrings(cur.ZoneIDs, requiredZones)
+	liveByRes := policyGroupsByResource(liveTok.Policy)
+	recByRes := policyGroupsByResource(cur.Policy)
+	acctRes := "com.cloudflare.api.account." + cur.AccountID
+
+	if liveTok.Policy.Equal(cur.Policy) {
+		if len(recByRes[acctRes]) > 0 {
+			out.rights["tunnel:write"] = rightPresent
+		}
+		if needsDNS {
+			allZonesCovered := len(checkZones) > 0
+			for _, z := range checkZones {
+				if len(recByRes["com.cloudflare.api.account.zone."+z]) == 0 {
+					allZonesCovered = false
+					break
+				}
+			}
+			if allZonesCovered {
+				out.rights["dns:write"] = rightPresent
+			} else {
+				out.rights["dns:write"] = rightAbsent
+				out.policyMismatch = true
+			}
+		}
+	} else {
+		groups, gErr := opClient.PermissionGroups(ctx, cur.AccountID)
+		tunnelGroupID, hasTunnelGroup := "", false
+		dnsGroupID, hasDNSGroup := "", false
+		if gErr == nil {
+			tunnelGroupID, hasTunnelGroup = uniqueScopedPermissionGroupID(groups, "Cloudflare Tunnel Write", "com.cloudflare.api.account")
+			dnsGroupID, hasDNSGroup = uniqueScopedPermissionGroupID(groups, "DNS Write", "com.cloudflare.api.account.zone")
+		}
+
+		// Evaluate tunnel:write on the exact account resource.
+		liveAcct := liveByRes[acctRes]
+		recAcct := recByRes[acctRes]
+		switch {
+		case hasTunnelGroup:
+			if slices.Contains(liveAcct, tunnelGroupID) {
+				out.rights["tunnel:write"] = rightPresent
+			} else {
+				out.rights["tunnel:write"] = rightAbsent
+			}
+		case len(recAcct) > 0 && containsAllStrings(liveAcct, recAcct):
+			out.rights["tunnel:write"] = rightPresent
+		case len(liveAcct) == 0 || (len(recAcct) == 1 && !slices.Contains(liveAcct, recAcct[0])):
+			out.rights["tunnel:write"] = rightAbsent
+		default:
+			out.rights["tunnel:write"] = rightUnchecked
+		}
+
+		// Evaluate dns:write across all required zones.
+		if needsDNS {
+			switch {
+			case hasDNSGroup:
+				allPresent := len(checkZones) > 0
+				for _, z := range checkZones {
+					if !slices.Contains(liveByRes["com.cloudflare.api.account.zone."+z], dnsGroupID) {
+						allPresent = false
+						break
+					}
+				}
+				if allPresent {
+					out.rights["dns:write"] = rightPresent
+				} else {
+					out.rights["dns:write"] = rightAbsent
+				}
+			default:
+				anyAbsent := len(checkZones) == 0
+				anyUnresolved := false
+				for _, z := range checkZones {
+					zRes := "com.cloudflare.api.account.zone." + z
+					liveZ := liveByRes[zRes]
+					recZ := recByRes[zRes]
+					switch {
+					case len(liveZ) == 0:
+						anyAbsent = true
+					case len(recZ) > 0 && containsAllStrings(liveZ, recZ):
+					default:
+						anyUnresolved = true
+					}
+				}
+				switch {
+				case anyAbsent:
+					out.rights["dns:write"] = rightAbsent
+				case anyUnresolved:
+					out.rights["dns:write"] = rightUnchecked
+				default:
+					out.rights["dns:write"] = rightPresent
+				}
+			}
+		}
+
+		out.policyMismatch = true
+		if out.rights["tunnel:write"] != rightAbsent && out.rights["dns:write"] != rightAbsent {
+			out.metadataDiscrepancies = append(out.metadataDiscrepancies, "policy_drift")
+		}
+	}
+
+	switch {
+	case out.policyMismatch:
+		out.state = "mismatch"
+	case len(out.metadataDiscrepancies) > 0:
+		out.state = "metadata_mismatch"
+	default:
+		out.state = "verified"
+	}
+	return out
+}
+
+func policyGroupsByResource(p cloudflare.CredentialPolicy) map[string][]string {
+	m := make(map[string][]string, len(p.Policies))
+	for _, pol := range p.Policies {
+		m[pol.Resource] = append(m[pol.Resource], pol.GroupIDs...)
+	}
+	return m
+}
+
+func uniqueScopedPermissionGroupID(groups []cloudflare.PermissionGroup, name, scope string) (string, bool) {
+	wantName := strings.ToLower(strings.TrimSpace(name))
+	found := ""
+	for _, g := range groups {
+		if strings.ToLower(strings.TrimSpace(g.Name)) != wantName {
+			continue
+		}
+		if !slices.Contains(g.Scopes, scope) {
+			continue
+		}
+		if found != "" && found != g.ID {
+			return "", false
+		}
+		found = g.ID
+	}
+	return found, found != ""
+}
+
+func containsAllStrings(haystack, needles []string) bool {
+	for _, n := range needles {
+		if !slices.Contains(haystack, n) {
+			return false
+		}
+	}
+	return true
+}
+
+func unionSortedStrings(a, b []string) []string {
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func populatePendingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string) {
@@ -350,6 +548,7 @@ func writeCloudflareEnvironmentStatusJSON(out io.Writer, res cloudflareEnvironme
 		VerifiedPermissions:        res.Verified,
 		MissingPermissions:         res.Missing,
 		UncheckedPermissions:       res.Unchecked,
+		MetadataDiscrepancies:      res.metadataDiscrepancies,
 		RecoverySteps:              res.Recovery,
 		PreviousTokenID:            res.PreviousTokenID,
 		ProviderVerification:       res.providerVerification,
@@ -423,6 +622,9 @@ func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironme
 	}
 	if len(res.Unchecked) > 0 {
 		fmt.Fprintf(out, "Unchecked      %s\n", strings.Join(res.Unchecked, ", "))
+	}
+	if len(res.metadataDiscrepancies) > 0 {
+		fmt.Fprintf(out, "Discrepancies  %s\n", strings.Join(res.metadataDiscrepancies, ", "))
 	}
 	if len(res.Recovery) > 0 {
 		fmt.Fprintf(out, "Recovery       %s\n", strings.Join(res.Recovery, "; "))

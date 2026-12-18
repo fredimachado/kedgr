@@ -446,3 +446,181 @@ func TestCloudflareManualStatusReportsAppliedAccountID(t *testing.T) {
 		t.Fatalf("expected applied_account_id=acct-manual-1 in manual JSON, got %v", doc)
 	}
 }
+
+func TestCloudflareStatusSeparatesPerRightDriftFromMetadataDiscrepancies(t *testing.T) {
+	const accountID = "acct-shop"
+
+	setupLive := func(t *testing.T, livePolicies []cftest.TokenPolicy, liveStatus string, liveExpiry *time.Time, recordedExpiry *time.Time, catalogFault bool) (string, *fakeConnectAgent, cloudflareEnvironmentResult) {
+		t.Helper()
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		t.Setenv("KEDGR_ENV", "")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": agent.server.URL},
+		})
+		t.Setenv("KEDGR_CONFIG", cfg)
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{accountID}, func(f *cftest.OAuthFake) {
+			f.AddAccount(accountID, "Shop").AddZone("example.com")
+		})
+		t.Chdir(t.TempDir())
+		realZone := firstZoneID(t, fake, accountID)
+		recordedPolicy := cloudflare.CredentialPolicy{
+			AccountID: accountID,
+			Policies: []cloudflare.Policy{
+				{Resource: "com.cloudflare.api.account." + accountID, GroupIDs: []string{cftest.TunnelWriteGroupID}},
+				{Resource: "com.cloudflare.api.account.zone." + realZone, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+			},
+		}
+		// Replace placeholder zone resource with realZone.
+		resolvedPolicies := make([]cftest.TokenPolicy, len(livePolicies))
+		for i, p := range livePolicies {
+			res := make(map[string]string, len(p.Resources))
+			for k, v := range p.Resources {
+				res[strings.ReplaceAll(k, "<ZONE>", realZone)] = v
+			}
+			p.Resources = res
+			resolvedPolicies[i] = p
+		}
+		liveExpiryStr := ""
+		if liveExpiry != nil {
+			liveExpiryStr = liveExpiry.UTC().Format(time.RFC3339)
+		}
+		tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID:     accountID,
+			Name:          "kedgr-shop-prod-live",
+			Status:        liveStatus,
+			ExpiresOn:     liveExpiryStr,
+			ProvisionerID: "000000000000000000000000000000b5",
+			Policies:      resolvedPolicies,
+		})
+		if catalogFault {
+			fake.SetFault(cftest.OAuthFault{
+				Operation: "permission_groups",
+				AccountID: accountID,
+				Phase:     "before",
+				Mode:      "status",
+				Status:    http.StatusServiceUnavailable,
+			})
+		}
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:          "shop",
+			Environment:      "prod",
+			Mode:             "managed",
+			SecretName:       "CF_TOKEN",
+			AppliedAccountID: accountID,
+			Revision:         1,
+			AttemptID:        "0123456789abcdef0123456789abcdef",
+			Current: &api.CloudflareTokenMetadata{
+				ID:        tokID,
+				Name:      "kedgr-shop-prod-live",
+				AccountID: accountID,
+				ClientID:  "000000000000000000000000000000b5",
+				ZoneIDs:   []string{realZone},
+				Policy:    recordedPolicy,
+				ExpiresAt: recordedExpiry,
+				CreatedAt: time.Now().UTC(),
+			},
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: tokID, State: "ok"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: realZone, State: "ok"},
+			},
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := cloudflareEnvironmentStatus(context.Background(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg, agent, res
+	}
+
+	t.Run("partial policy drift marks only absent DNS Write missing and keeps Tunnel Write verified", func(t *testing.T) {
+		_, _, res := setupLive(t, []cftest.TokenPolicy{
+			{
+				Effect:           "allow",
+				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write"}},
+				Resources:        map[string]string{"com.cloudflare.api.account." + accountID: "*"},
+			},
+			{
+				Effect:           "allow",
+				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.ZoneReadGroupID, Name: "Zone Read"}},
+				Resources:        map[string]string{"com.cloudflare.api.account.zone.<ZONE>": "*"},
+			},
+		}, "active", nil, nil, false)
+
+		if !slices.Contains(res.Verified, "tunnel:write") {
+			t.Fatalf("expected intact tunnel:write in Verified, got verified=%v missing=%v unchecked=%v", res.Verified, res.Missing, res.Unchecked)
+		}
+		if slices.Contains(res.Missing, "tunnel:write") {
+			t.Fatalf("intact tunnel:write must not be marked missing: %v", res.Missing)
+		}
+		if !slices.Contains(res.Missing, "dns:write") {
+			t.Fatalf("expected absent dns:write in Missing, got missing=%v verified=%v unchecked=%v", res.Missing, res.Verified, res.Unchecked)
+		}
+	})
+
+	t.Run("expiry-only change keeps all write permissions verified and reports metadata discrepancy", func(t *testing.T) {
+		future := time.Now().UTC().Add(30 * 24 * time.Hour).Truncate(time.Second)
+		cfg, _, res := setupLive(t, []cftest.TokenPolicy{
+			{
+				Effect:           "allow",
+				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write"}},
+				Resources:        map[string]string{"com.cloudflare.api.account." + accountID: "*"},
+			},
+			{
+				Effect: "allow",
+				PermissionGroups: []cftest.PermissionGroup{
+					{ID: cftest.DNSWriteGroupID, Name: "DNS Write"},
+					{ID: cftest.ZoneReadGroupID, Name: "Zone Read"},
+				},
+				Resources: map[string]string{"com.cloudflare.api.account.zone.<ZONE>": "*"},
+			},
+		}, "active", &future, nil, false)
+
+		if !slices.Contains(res.Verified, "tunnel:write") || !slices.Contains(res.Verified, "dns:write") {
+			t.Fatalf("expiry-only change must keep write permissions verified: verified=%v missing=%v unchecked=%v", res.Verified, res.Missing, res.Unchecked)
+		}
+		if len(res.Missing) != 0 {
+			t.Fatalf("expiry-only change must not mark permissions missing: %v", res.Missing)
+		}
+		code, js, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+		if code != 0 || errs != "" {
+			t.Fatalf("status --json exit=%d err=%q", code, errs)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(js), &doc); err != nil {
+			t.Fatalf("decode JSON: %v", err)
+		}
+		rawDisc, ok := doc["metadata_discrepancies"].([]any)
+		if !ok || len(rawDisc) == 0 || rawDisc[0] != "expiry_mismatch" {
+			t.Fatalf("expected metadata_discrepancies=[expiry_mismatch], got %v", doc["metadata_discrepancies"])
+		}
+	})
+
+	t.Run("unresolved zone right when permission catalog is unavailable stays unchecked", func(t *testing.T) {
+		_, _, res := setupLive(t, []cftest.TokenPolicy{
+			{
+				Effect:           "allow",
+				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write"}},
+				Resources:        map[string]string{"com.cloudflare.api.account." + accountID: "*"},
+			},
+			{
+				Effect:           "allow",
+				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.ZoneReadGroupID, Name: "Zone Read"}},
+				Resources:        map[string]string{"com.cloudflare.api.account.zone.<ZONE>": "*"},
+			},
+		}, "active", nil, nil, true)
+
+		if !slices.Contains(res.Verified, "tunnel:write") {
+			t.Fatalf("expected intact account right tunnel:write verified even without catalog, got verified=%v missing=%v unchecked=%v", res.Verified, res.Missing, res.Unchecked)
+		}
+		if slices.Contains(res.Missing, "dns:write") || slices.Contains(res.Verified, "dns:write") || !slices.Contains(res.Unchecked, "dns:write") {
+			t.Fatalf("expected unresolved dns:write to stay unchecked when catalog is unavailable: verified=%v missing=%v unchecked=%v", res.Verified, res.Missing, res.Unchecked)
+		}
+	})
+}
