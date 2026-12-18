@@ -1638,3 +1638,223 @@ func TestCloudflareInstallRejectsSecretInMetadataFields(t *testing.T) {
 		t.Fatalf("normal install failed: %d %s", wOK.Code, wOK.Body.String())
 	}
 }
+
+func TestCloudflareAgentAccessProjectionAndInstallGuard(t *testing.T) {
+	newAccessEnv := func(t *testing.T) (*cfTestEnv, cloudflare.CredentialPolicy) {
+		t.Helper()
+		e := newCFTestEnv(t, false)
+		scopes := []string{
+			"account-settings.read", "zone.read", "account-api-tokens.write",
+			"argotunnel.write", "dns.write", "access.write", "access-acct.write", "offline_access",
+		}
+		e.fake.Configure(cftest.OAuthConfig{
+			ClientID:    e.clientID,
+			RedirectURI: "http://127.0.0.1:43210/callback",
+			GrantID:     "grant-access",
+			Scopes:      scopes,
+			Accounts:    []string{e.accountID},
+		})
+		e.oauthClient = authorizeFakeOAuth(t, e.srv, e.clientID, "http://127.0.0.1:43210/callback", scopes)
+		groups, err := e.oauthClient.PermissionGroups(context.Background(), e.accountID)
+		if err != nil {
+			t.Fatalf("permission groups: %v", err)
+		}
+		accessPolicy, err := cloudflare.ResolvePolicy(e.accountID, cloudflare.Requirements{
+			DNS:     true,
+			Access:  true,
+			ZoneIDs: []string{e.zoneID},
+		}, groups)
+		if err != nil {
+			t.Fatalf("resolve access policy: %v", err)
+		}
+		return e, accessPolicy
+	}
+
+	t.Run("status projects access_required and access_outstanding accurately", func(t *testing.T) {
+		e, _ := newAccessEnv(t)
+		ctx := context.Background()
+
+		getStatus := func() api.CloudflareCredentialStatus {
+			t.Helper()
+			w := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET status = %d %s", w.Code, w.Body.String())
+			}
+			var st api.CloudflareCredentialStatus
+			if err := strictjson.Unmarshal(w.Body.Bytes(), &st); err != nil {
+				t.Fatalf("decode status: %v", err)
+			}
+			return st
+		}
+
+		if st := getStatus(); st.AccessRequired || st.AccessOutstanding {
+			t.Fatalf("empty env should report access_required=false access_outstanding=false, got %+v", st)
+		}
+
+		// Empty public intent must not mark Access outstanding.
+		op, _, err := e.f.s.Admit(ctx, state.Admission{
+			RequestID: "pub-intent", ActorID: "admin", ActorName: "human", Kind: "ingress", PublicRequest: []byte(`{}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.f.s.SetAccessIntents(ctx, op.ID, []state.AccessIntent{
+			{Hostname: "pub.example.com", App: "web", Role: "main", Policy: ""},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded"}); err != nil {
+			t.Fatal(err)
+		}
+		if st := getStatus(); st.AccessRequired || st.AccessOutstanding {
+			t.Fatalf("empty public intent should not report Access outstanding, got %+v", st)
+		}
+
+		// Protected intent marks both access_required and access_outstanding true.
+		op2, _, err := e.f.s.Admit(ctx, state.Admission{
+			RequestID: "prot-intent", ActorID: "admin", ActorName: "human", Kind: "ingress", PublicRequest: []byte(`{}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.f.s.SetAccessIntents(ctx, op2.ID, []state.AccessIntent{
+			{Hostname: "priv.example.com", App: "web", Role: "main", Policy: "team"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.f.s.Finish(ctx, op2.ID, state.Outcome{State: "succeeded"}); err != nil {
+			t.Fatal(err)
+		}
+		if st := getStatus(); !st.AccessRequired || !st.AccessOutstanding {
+			t.Fatalf("protected intent must set access_required and access_outstanding true, got %+v", st)
+		}
+	})
+
+	t.Run("Access-capable candidate installs cleanly while Access state exists", func(t *testing.T) {
+		e, accessPolicy := newAccessEnv(t)
+		ctx := context.Background()
+
+		op, _, err := e.f.s.Admit(ctx, state.Admission{
+			RequestID: "seed-access-ok", ActorID: "admin", ActorName: "human", Kind: "ingress", PublicRequest: []byte(`{}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.f.s.SetAccessIntents(ctx, op.ID, []state.AccessIntent{
+			{Hostname: "priv.example.com", App: "web", Role: "main", Policy: "team"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded"}); err != nil {
+			t.Fatal(err)
+		}
+
+		exp := time.Now().UTC().Add(time.Hour)
+		cand, candMeta := e.issueChild("kedgr-access-allowed", accessPolicy, &exp)
+		w := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", cand.Value, 0, "att-access-ok", candMeta, false))
+		if w.Code != http.StatusOK {
+			t.Fatalf("Access-capable install with Access state = %d %s, want 200", w.Code, w.Body.String())
+		}
+		var res api.SecretSetResult
+		if err := strictjson.Unmarshal(w.Body.Bytes(), &res); err != nil {
+			t.Fatalf("decode install receipt: %v", err)
+		}
+		if !res.OK || res.Cloudflare == nil || res.Cloudflare.TokenID != cand.Token.ID {
+			t.Fatalf("unexpected receipt: %+v", res)
+		}
+		gotKinds := make(map[string]string, len(res.Cloudflare.Checks))
+		for _, ch := range res.Cloudflare.Checks {
+			gotKinds[ch.Kind] = ch.State
+		}
+		if gotKinds["access_organizations"] != "ok" || gotKinds["access_apps"] != "ok" {
+			t.Fatalf("receipt missing Access readback checks: %+v", res.Cloudflare.Checks)
+		}
+	})
+
+	t.Run("Access inventory failures block install with distinct fixed error codes", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			fault    func(e *cfTestEnv)
+			wantHTTP int
+			wantCode string
+		}{
+			{
+				name: "missing Zero Trust organization",
+				fault: func(e *cfTestEnv) {
+					e.fake.AddAccount(e.accountID, "Primary Account").SetOrganization("", "")
+				},
+				wantHTTP: http.StatusConflict,
+				wantCode: "cloudflare_access_organization_missing",
+			},
+			{
+				name: "refused identity provider read",
+				fault: func(e *cfTestEnv) {
+					e.fake.SetFault(cftest.OAuthFault{
+						Operation: "access_identity_providers",
+						AccountID: e.accountID,
+						Phase:     "before",
+						Mode:      "status",
+						Status:    http.StatusForbidden,
+					})
+				},
+				wantHTTP: http.StatusBadRequest,
+				wantCode: "cloudflare_access_organizations_refused",
+			},
+			{
+				name: "refused Access apps read",
+				fault: func(e *cfTestEnv) {
+					e.fake.SetFault(cftest.OAuthFault{
+						Operation: "access_apps",
+						AccountID: e.accountID,
+						Phase:     "before",
+						Mode:      "status",
+						Status:    http.StatusForbidden,
+					})
+				},
+				wantHTTP: http.StatusBadRequest,
+				wantCode: "cloudflare_access_apps_refused",
+			},
+			{
+				name: "unavailable Access API",
+				fault: func(e *cfTestEnv) {
+					e.fake.SetFault(cftest.OAuthFault{
+						Operation: "access_policies",
+						AccountID: e.accountID,
+						Phase:     "before",
+						Mode:      "status",
+						Status:    http.StatusServiceUnavailable,
+					})
+				},
+				wantHTTP: http.StatusServiceUnavailable,
+				wantCode: "cloudflare_access_unavailable",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				e, accessPolicy := newAccessEnv(t)
+				exp := time.Now().UTC().Add(time.Hour)
+				cand, candMeta := e.issueChild("kedgr-access-inv-fail", accessPolicy, &exp)
+				tc.fault(e)
+
+				w := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", cand.Value, 0, "att-inv-fail", candMeta, false))
+				if w.Code != tc.wantHTTP {
+					t.Fatalf("status = %d body=%s, want %d", w.Code, w.Body.String(), tc.wantHTTP)
+				}
+				var apiErr api.Error
+				if err := strictjson.Unmarshal(w.Body.Bytes(), &apiErr); err != nil {
+					t.Fatalf("decode error: %v (%s)", err, w.Body.String())
+				}
+				if string(apiErr.Code) != tc.wantCode {
+					t.Fatalf("error code = %q, want %q (body=%s)", apiErr.Code, tc.wantCode, w.Body.String())
+				}
+				if strings.Contains(w.Body.String(), cand.Value) {
+					t.Fatalf("error leaked candidate secret")
+				}
+				if cred, err := e.f.s.CloudflareCredential(context.Background()); err != nil || cred.Revision != 0 || cred.Current != nil {
+					t.Fatalf("inventory failure mutated credential state: %+v err=%v", cred, err)
+				}
+			})
+		}
+	})
+}

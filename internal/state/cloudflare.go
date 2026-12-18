@@ -460,7 +460,7 @@ func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sq
 	if err != nil {
 		return err
 	}
-	if hasAccess {
+	if hasAccess && !candidate.Policy.HasAccessPermissions() {
 		return fmt.Errorf("%w: %w", ErrConflict, ErrCloudflareAccessUnsupported)
 	}
 	var accountID, apiTokenSecret string
@@ -494,23 +494,14 @@ func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sq
 }
 
 func (s *Store) hasCloudflareAccessTx(ctx context.Context, tx *sql.Tx) (bool, error) {
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ingress_access_intents WHERE environment=? AND policy<>'')`, s.env).Scan(&exists); err != nil {
-		return false, err
-	}
-	if exists {
+	err := accessOutstanding(ctx, tx, s.env)
+	if errors.Is(err, errAccessOutstanding) {
 		return true, nil
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ingress_access_apps WHERE environment=?)`, s.env).Scan(&exists); err != nil {
+	if err != nil {
 		return false, err
 	}
-	if exists {
-		return true, nil
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ingress_access_policies WHERE environment=?)`, s.env).Scan(&exists); err != nil {
-		return false, err
-	}
-	return exists, nil
+	return false, nil
 }
 
 func (s *Store) checkCloudflareDetachDependenciesTx(ctx context.Context, tx *sql.Tx) error {
