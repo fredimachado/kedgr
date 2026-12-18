@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"kedgr/internal/api"
+	"kedgr/internal/cloudflare"
 	"kedgr/internal/cloudflare/cftest"
 )
 
@@ -338,6 +339,69 @@ func TestCloudflareDisconnectNeverRetiresExternal(t *testing.T) {
 		}
 		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
 			t.Fatalf("disconnect resume deleted mismatched token %v (recorded=%s, reported=%s)", deletes, oldTokID, otherID)
+		}
+	})
+
+	t.Run("disconnect attempt refuses managed readback with active current and zero DELETE", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, accountID, zoneID, oldTokID, policy := rotateFixture(t, agent)
+		agent.credential.Dependencies = nil
+		agent.credential.RequiredZoneIDs = nil
+		rt, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID: accountID, Name: "kedgr-shop-prod-other", ProvisionerID: rt.ClientID,
+		})
+
+		// Arm a 403 DELETE fault so disconnect confirms detach and persists a detached attempt.
+		fake.SetFault(cftest.OAuthFault{
+			Operation: "tokens_delete",
+			AccountID: accountID,
+			Phase:     "before",
+			Mode:      "status",
+			Status:    http.StatusForbidden,
+		})
+		var out, errs bytes.Buffer
+		if code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs); code != 1 {
+			t.Fatalf("initial disconnect with delete refusal exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		fake.SetFault(cftest.OAuthFault{})
+
+		// Corrupt/flip agent status back to managed mode with Previous=oldTokID and Current=otherID.
+		agent.mu.Lock()
+		agent.credential.Mode = "managed"
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID: otherID, Name: "kedgr-shop-prod-other", AccountID: accountID, ClientID: rt.ClientID,
+			ZoneIDs: []string{zoneID}, Policy: policy, CreatedAt: time.Now().UTC(),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: otherID, State: "ok"},
+			{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+			{Kind: "zone", ResourceID: zoneID, State: "ok"},
+		}
+		agent.mu.Unlock()
+
+		beforeCalls := len(fake.Calls())
+		out.Reset()
+		errs.Reset()
+		code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("disconnect resume with managed readback exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("disconnect resume with managed readback deleted token(s) %v (old=%s)", deletes, oldTokID)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("invalid JSON %q: %v", out.String(), err)
+		}
+		if doc["outcome_state"] != "uncertain" {
+			t.Fatalf("outcome_state = %v, want uncertain (out=%s)", doc["outcome_state"], out.String())
+		}
+		if !strings.Contains(errs.String(), "does not match disconnect attempt") {
+			t.Fatalf("expected disconnect-mode mismatch diagnostic, got err=%q", errs.String())
 		}
 	})
 }

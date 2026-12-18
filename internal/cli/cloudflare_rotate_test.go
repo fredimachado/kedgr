@@ -1301,6 +1301,66 @@ func TestCloudflareRotateRefusesReversedIdentityReadback(t *testing.T) {
 			t.Fatalf("held-install resume deleted unexpected previous token %v (recorded=%s, reported=%s)", deletes, oldTokID, otherID)
 		}
 	})
+
+	t.Run("rotation attempt refuses detached pending readback with nil current and zero DELETE", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, accountID, zoneID, oldTokID, _ := rotateFixture(t, agent)
+
+		var issuedNewID string
+		agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
+			if req.Cloudflare == nil || req.Cloudflare.Action != "install" {
+				return http.StatusBadRequest, []byte(`{"error":"unexpected post"}`)
+			}
+			cand := req.Cloudflare.Candidate
+			issuedNewID = cand.ID
+			agent.mu.Lock()
+			// Malicious/corrupted readback claims detached Mode:"pending", Current:nil, Previous:A.
+			origCur := *agent.credential.Current
+			agent.credential.Mode = "pending"
+			agent.credential.Current = nil
+			agent.credential.Previous = &origCur
+			agent.credential.Revision++
+			agent.credential.AttemptID = req.Cloudflare.AttemptID
+			agent.credential.ActionRequired = "retire_previous"
+			agent.credential.Checks = nil
+			rev := agent.credential.Revision
+			agent.mu.Unlock()
+			b, _ := json.Marshal(api.SecretSetResult{
+				OK: true,
+				Cloudflare: &api.CloudflareReceipt{
+					Revision:  rev,
+					AttemptID: req.Cloudflare.AttemptID,
+					TokenID:   cand.ID,
+					Checks: []cloudflare.CapabilityCheck{
+						{Kind: "verify", ResourceID: cand.ID, State: "ok"},
+						{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+						{Kind: "zone", ResourceID: zoneID, State: "ok"},
+					},
+				},
+			})
+			return http.StatusOK, b
+		}
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("detached readback during rotation exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if issuedNewID == "" || issuedNewID == oldTokID {
+			t.Fatalf("expected distinct issued replacement ID, got %q", issuedNewID)
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("rotation with pending/nil-current readback deleted token(s) %v (old=%s new=%s)", deletes, oldTokID, issuedNewID)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("invalid JSON %q: %v", out.String(), err)
+		}
+		if doc["outcome_state"] != "uncertain" {
+			t.Fatalf("outcome_state = %v, want uncertain (out=%s)", doc["outcome_state"], out.String())
+		}
+	})
 }
 
 func TestCloudflareRefusedAgentResponsesUseFixedDiagnostics(t *testing.T) {

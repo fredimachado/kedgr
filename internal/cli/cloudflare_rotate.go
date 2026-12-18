@@ -132,13 +132,26 @@ func checkAttemptRetirementBinding(status api.CloudflareCredentialStatus, attemp
 	if attempt == nil || status.Previous == nil {
 		return nil
 	}
+	if isDisconnectAttempt(*attempt) {
+		if status.Mode != "pending" || status.Current != nil {
+			return errors.New("agent Cloudflare credential state does not match disconnect attempt")
+		}
+		if attempt.PreviousTokenID == "" || status.Previous.ID != attempt.PreviousTokenID {
+			return errors.New("agent previous Cloudflare credential identity does not match recorded attempt")
+		}
+		return nil
+	}
+	if status.Mode != "managed" || status.Current == nil {
+		return errors.New("agent Cloudflare credential state does not match rotation attempt")
+	}
+	if attempt.TokenID == "" || status.Current.ID != attempt.TokenID {
+		return errors.New("agent current Cloudflare credential identity does not match issued replacement attempt")
+	}
 	if attempt.PreviousTokenID != "" && status.Previous.ID != attempt.PreviousTokenID {
 		return errors.New("agent previous Cloudflare credential identity does not match recorded attempt")
 	}
-	if status.Mode == "managed" && attempt.TokenID != "" {
-		if status.Current == nil || status.Current.ID != attempt.TokenID {
-			return errors.New("agent current Cloudflare credential identity does not match issued replacement attempt")
-		}
+	if status.Current.ID == status.Previous.ID {
+		return errors.New("agent current and previous Cloudflare credential identities match")
 	}
 	return nil
 }
@@ -542,8 +555,21 @@ func retireCloudflareTokenForCmd(
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "failed", "", cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 			errors.New("agent reported invalid previous Cloudflare credential identity")
 	}
-	if status.Mode == "managed" {
-		if status.Current == nil || !cloudflare.ValidResourceID(status.Current.ID) {
+	if cmdName == "disconnect" {
+		if status.Mode != "pending" || status.Current != nil {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "uncertain",
+					"inspect status and Cloudflare account before retrying "+resumeCmd,
+					cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
+				errors.New("agent Cloudflare credential state does not match disconnect attempt")
+		}
+	} else {
+		if status.Mode != "managed" || status.Current == nil {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "uncertain",
+					"inspect status and Cloudflare account before retrying "+resumeCmd,
+					cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
+				errors.New("agent Cloudflare credential state does not match rotation attempt")
+		}
+		if !cloudflare.ValidResourceID(status.Current.ID) {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "failed", "", cloudflareOutcome{RetirementPending: true}),
 				errors.New("agent reported invalid current Cloudflare credential identity")
 		}
