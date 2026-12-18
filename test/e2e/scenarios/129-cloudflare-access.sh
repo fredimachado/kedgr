@@ -809,12 +809,13 @@ protected "$state" "$comp_host" 168h || die 'the Compose hostname keeps the fami
 pass 'the Compose hostname keeps the family policy'
 refuse_existing_fixture_name service "$late_service" || die 'the late service is gone'
 
-# 10.4 An application and policy Kedgr adopted are released unchanged when the app goes.
+# 10.4 An application and policy Kedgr adopted are released unchanged when the app goes. The application states the WARP
+# setting, as Kedgr adopts only one whose settings it knows.
 payload=$(jq -nc --arg name "manual-crew-$nonce" '{name:$name,decision:"allow",include:[{email:{email:"d@example.com"}}]}') || die 'encode the crew policy'
 out=$(api POST policies "$payload") || die 'create the crew policy'
 adopt_policy=$(jq -er '.result.id | select(length > 0)' <<<"$out") || die 'read the crew policy ID'
 payload=$(jq -nc --arg name "manual-adopt-$nonce" --arg host "$adopt_host" --arg idp "$idp" --arg policy "$adopt_policy" \
-  '{name:$name,type:"self_hosted",destinations:[{type:"public",uri:$host}],allowed_idps:[$idp],auto_redirect_to_identity:true,session_duration:"168h",policies:[{id:$policy,precedence:1}]}') ||
+  '{name:$name,type:"self_hosted",destinations:[{type:"public",uri:$host}],allowed_idps:[$idp],auto_redirect_to_identity:true,allow_authenticate_via_warp:false,session_duration:"168h",policies:[{id:$policy,precedence:1}]}') ||
   die 'encode the adopted application'
 out=$(api POST apps "$payload") || die 'create the adopted application'
 adopt_app=$(jq -er '.result.id | select(length > 0)' <<<"$out") || die 'read the adopted application ID'
