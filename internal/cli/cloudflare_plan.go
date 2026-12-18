@@ -291,7 +291,7 @@ func planCloudflarePreparation(ctx context.Context, target cloudflareTarget, f c
 	if rtErr == nil && mgrErr == nil {
 		if grant, err := mgr.Access(ctx); err == nil {
 			c := cloudflareAPIClient(rt, grant.AccessToken)
-			if accounts, err := c.Accounts(ctx); err == nil && len(accounts) > 0 {
+			if accounts, err := c.Accounts(ctx); err == nil {
 				var allZones []cloudflare.AccountZone
 				zonesOK := true
 				if prep.DNS && len(prep.Hosts) > 0 {

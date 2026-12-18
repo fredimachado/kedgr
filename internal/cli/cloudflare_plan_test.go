@@ -895,6 +895,48 @@ apps:
 			t.Fatalf("expected concrete account_id: acct-shop for dns:false single account, got:\n%s", plan.snippet)
 		}
 	})
+
+	t.Run("empty successful account inventory refuses explicit --account-id as inaccessible", func(t *testing.T) {
+		agent := newFakeCloudflareAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": agent.server.URL},
+		})
+		baseYAML := `project: shop
+network: shop
+ingress:
+  cloudflare:
+    dns: false
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+`
+		manifestDir := writeManifestFixture(t, t.TempDir(), baseYAML, map[string]string{"prod": "{}\n"})
+		if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+			t.Fatal(err)
+		}
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		_, _ = setupCloudflareOAuthFixture(t, scopes, []string{}, func(f *cftest.OAuthFake) {
+			// Session has zero accessible accounts: GET /accounts succeeds with [].
+		})
+		flags := cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			accountID: "acct-shop",
+			dryRun:    true,
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+		if err != nil {
+			t.Fatalf("resolveCloudflareTarget: %v", err)
+		}
+		if plan, err := planCloudflareConnection(context.Background(), target, flags); err == nil || !strings.Contains(err.Error(), "not accessible") {
+			t.Fatalf("expected inaccessible account error for empty inventory + --account-id acct-shop, got err=%v snippet=%q", err, plan.snippet)
+		}
+	})
 }
 
 func TestCloudflareConnectValidatesAccountIDFlagEarly(t *testing.T) {
