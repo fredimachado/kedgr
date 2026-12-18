@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func readDeployConfirmation(ctx context.Context, in *os.File, out io.Writer) (string, error) {
+func readTerminalConfirmation(ctx context.Context, in *os.File, out io.Writer, prompt string) (string, error) {
 	state, err := term.MakeRaw(in.Fd())
 	if err != nil {
 		return "", err
@@ -30,7 +30,7 @@ func readDeployConfirmation(ctx context.Context, in *os.File, out io.Writer) (st
 		unix.Close(p[0]) //nolint:errcheck // The poll and input result is already known before releasing this read handle.
 		unix.Close(p[1]) //nolint:errcheck // The callback has finished and the poll result is already known.
 	}()
-	if err := writeDeployPrompt(ctx, out); err != nil {
+	if err := writeConfirmationPrompt(ctx, out, prompt); err != nil {
 		return "", err
 	}
 	fds := []unix.PollFd{{Fd: int32(in.Fd()), Events: unix.POLLIN}, {Fd: int32(p[0]), Events: unix.POLLIN}}

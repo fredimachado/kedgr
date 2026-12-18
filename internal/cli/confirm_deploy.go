@@ -14,14 +14,18 @@ import (
 var errConfirmInterrupted = errors.New("deploy confirmation interrupted")
 
 func confirmDeploy(ctx context.Context, in *os.File, out io.Writer) (bool, error) {
+	return confirmPrompt(ctx, in, out, "Proceed with this deploy? [y/N] ", "deploy confirmation requires terminal input and preview output; run interactively or deploy an explicit digest")
+}
+
+func confirmPrompt(ctx context.Context, in *os.File, out io.Writer, prompt, nonTTYErr string) (bool, error) {
 	screen, ok := out.(*os.File)
 	if in == nil || !ok || screen == nil || !term.IsTerminal(in.Fd()) || !term.IsTerminal(screen.Fd()) {
-		return false, errors.New("deploy confirmation requires terminal input and preview output; run interactively or deploy an explicit digest")
+		return false, errors.New(nonTTYErr)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	answer, err := readDeployConfirmation(ctx, in, out)
+	answer, err := readTerminalConfirmation(ctx, in, out, prompt)
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
@@ -33,16 +37,19 @@ func confirmDeploy(ctx context.Context, in *os.File, out io.Writer) (bool, error
 }
 
 func writeDeployPrompt(ctx context.Context, out io.Writer) error {
+	return writeConfirmationPrompt(ctx, out, "Proceed with this deploy? [y/N] ")
+}
+
+func writeConfirmationPrompt(ctx context.Context, out io.Writer, prompt string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	const prompt = "Proceed with this deploy? [y/N] "
 	n, err := io.WriteString(out, prompt)
 	if err == nil && n != len(prompt) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
-		return fmt.Errorf("write deploy confirmation: %w", err)
+		return fmt.Errorf("write confirmation: %w", err)
 	}
 	return nil
 }

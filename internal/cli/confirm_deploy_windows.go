@@ -27,7 +27,7 @@ type deployKeyEvent struct {
 	control uint32
 }
 
-func readDeployConfirmation(ctx context.Context, in *os.File, out io.Writer) (string, error) {
+func readTerminalConfirmation(ctx context.Context, in *os.File, out io.Writer, prompt string) (string, error) {
 	h := windows.Handle(in.Fd())
 	var mode uint32
 	if err := windows.GetConsoleMode(h, &mode); err != nil {
@@ -49,7 +49,7 @@ func readDeployConfirmation(ctx context.Context, in *os.File, out io.Writer) (st
 		}
 		windows.CloseHandle(event) //nolint:errcheck // The callback has finished and the wait result is already known.
 	}()
-	if err := writeDeployPrompt(ctx, out); err != nil {
+	if err := writeConfirmationPrompt(ctx, out, prompt); err != nil {
 		return "", err
 	}
 	var line confirmationLine
