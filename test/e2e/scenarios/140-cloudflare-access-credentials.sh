@@ -510,8 +510,8 @@ curl_local -fsS -X POST -H 'Content-Type: application/json' \
   --data-binary "$(jq -nc --arg p "/accounts/$acct_id/access/policies" '{method:"POST",prefix:$p,status:403}')" \
   "http://$addr/_fake/fail" >/dev/null || die "inject Access policy POST 403"
 code=0
-out6c=$("$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || code=$?
-[ "$code" -ne 0 ] || die "6c refused first Access write must fail ingress apply" "$out6c"
+out6c=$("$BIN" deploy web --version v1 --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || code=$?
+[ "$code" -ne 0 ] || die "6c refused first Access write must fail protected deploy" "$out6c"
 grep -Fq "Cloudflare Access needs Apps and Policies Edit permission" <<<"$out6c" || die "6c missing fixed Access write refusal" "$out6c"
 
 # Confirm no unprotected/public route or DNS record was created for priv_host or admin_host, and existing pub_host remains intact.
@@ -522,16 +522,16 @@ jq -e --arg priv "$priv_host" --arg adm "$admin_host" --arg pub "$pub_host" '
   and ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$pub)] | length) == 1
 ' <<<"$state6c" >/dev/null || die "6c leaked unprotected route/DNS or broke existing public route" "$state6c"
 
-# Clear write fault and confirm real protected publication succeeds with the managed Access credential.
+# Clear write fault and confirm real protected publication succeeds for both image and Compose apps.
 curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die "clear 6c fault"
+out=$("$BIN" deploy web --version v1 --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || die "deploy protected web after clearing fault failed" "$out"
 out=$("$BIN" deploy admin --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || die "deploy protected admin after clearing fault failed" "$out"
-out=$("$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || die "protected ingress apply after clearing fault failed" "$out"
 state_ok=$(curl_local -fsS "http://$addr/_fake/state") || die "read fake state after protected apply"
 jq -e --arg priv "$priv_host" --arg adm "$admin_host" '
   ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$priv and .originRequest.access.required==true)] | length) == 1
   and ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$adm and .originRequest.access.required==true)] | length) == 1
   and ([.access_apps[]? | select(.destinations[0].uri==$priv or .destinations[0].uri==$adm)] | length) == 2
-' <<<"$state_ok" >/dev/null || die "protected ingress apply did not create guarded rules and Access apps" "$state_ok"
+' <<<"$state_ok" >/dev/null || die "protected deploy did not create guarded rules and Access apps" "$state_ok"
 pass "step 6c: refused first Access write failed safely without public fallback, preserved service, and recovery applied protected routes"
 
 finish
