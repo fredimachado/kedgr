@@ -1,4 +1,4 @@
-package strictjson
+package strictjson_test
 
 import (
 	"encoding/json"
@@ -12,6 +12,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/session"
+	"kedgr/internal/strictjson"
 )
 
 func TestDeepBodiesUseLinearMemory(t *testing.T) {
@@ -26,7 +27,7 @@ func TestDeepBodiesUseLinearMemory(t *testing.T) {
 	}{
 		{"string", &struct {
 			Value string `json:"value"`
-		}{}, ErrInvalid},
+		}{}, strictjson.ErrInvalid},
 		{"any", &struct {
 			Value any `json:"value"`
 		}{}, nil},
@@ -35,7 +36,7 @@ func TestDeepBodiesUseLinearMemory(t *testing.T) {
 			runtime.GC()
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
-			err := Unmarshal(body, tc.value)
+			err := strictjson.Unmarshal(body, tc.value)
 			runtime.ReadMemStats(&after)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("error: %v, want %v", err, tc.want)
@@ -82,9 +83,9 @@ func TestDeepSiblingObjectsUseLinearMemory(t *testing.T) {
 				runtime.GC()
 				var before, after runtime.MemStats
 				runtime.ReadMemStats(&before)
-				err := Unmarshal(body, &got)
+				err := strictjson.Unmarshal(body, &got)
 				runtime.ReadMemStats(&after)
-				if !errors.Is(err, ErrInvalid) {
+				if !errors.Is(err, strictjson.ErrInvalid) {
 					t.Fatalf("depth %d: got %v", depth, err)
 				}
 				allocated := after.TotalAlloc - before.TotalAlloc
@@ -111,15 +112,15 @@ func TestDeepRepeatedKeyNamesTheFullPath(t *testing.T) {
 	var got struct {
 		Value any `json:"value"`
 	}
-	err := Unmarshal([]byte(body), &got)
-	want := `$["value"]` + strings.Repeat("["+quoted+"]", depth) + `["duplicate"]: ` + ErrRepeatedKey.Error()
-	if !errors.Is(err, ErrRepeatedKey) || err.Error() != want {
+	err := strictjson.Unmarshal([]byte(body), &got)
+	want := `$["value"]` + strings.Repeat("["+quoted+"]", depth) + `["duplicate"]: ` + strictjson.ErrRepeatedKey.Error()
+	if !errors.Is(err, strictjson.ErrRepeatedKey) || err.Error() != want {
 		t.Fatalf("wrong error path: %v", err)
 	}
 	body = `{"value":{"first":{"inside":1},"second":{"nested":{"x":2}},"target":{"before":{"leaf":3},"dup":1,"dup":2}}}`
-	err = Unmarshal([]byte(body), &got)
-	want = `$["value"]["target"]["dup"]: ` + ErrRepeatedKey.Error()
-	if !errors.Is(err, ErrRepeatedKey) || err.Error() != want {
+	err = strictjson.Unmarshal([]byte(body), &got)
+	want = `$["value"]["target"]["dup"]: ` + strictjson.ErrRepeatedKey.Error()
+	if !errors.Is(err, strictjson.ErrRepeatedKey) || err.Error() != want {
 		t.Fatalf("wrong sibling path: %v", err)
 	}
 }
@@ -149,7 +150,7 @@ func (c *customJSON) UnmarshalJSON(b []byte) error {
 func TestUnmarshalRefusesARepeatedKey(t *testing.T) {
 	for _, body := range []string{`{"a":1,"a":2}`, `{"a":1,"\u0061":2}`} {
 		var got map[string]int
-		if err := Unmarshal([]byte(body), &got); !errors.Is(err, ErrRepeatedKey) {
+		if err := strictjson.Unmarshal([]byte(body), &got); !errors.Is(err, strictjson.ErrRepeatedKey) {
 			t.Errorf("%s: got %v, want repeated key", body, err)
 		}
 	}
@@ -164,13 +165,13 @@ func TestUnmarshalMatchesFieldsOnlyByTheirExactName(t *testing.T) {
 		hidden     string
 	}
 	var good target
-	if err := Unmarshal([]byte(`{"dry_run":true,"Rows":2,"Cols":3,"-":"yes"}`), &good); err != nil || !good.DryRun || good.Rows != 2 || good.Cols != 3 || good.Dash != "yes" {
+	if err := strictjson.Unmarshal([]byte(`{"dry_run":true,"Rows":2,"Cols":3,"-":"yes"}`), &good); err != nil || !good.DryRun || good.Rows != 2 || good.Cols != 3 || good.Dash != "yes" {
 		t.Fatalf("exact fields: %+v %v", good, err)
 	}
 	for _, key := range []string{"DRY_RUN", "Dry_Run", "rows", "cols", "hidden", "Ignored", "extra"} {
 		var got target
-		err := Unmarshal([]byte(`{"`+key+`":1}`), &got)
-		if !errors.Is(err, ErrUnknownKey) {
+		err := strictjson.Unmarshal([]byte(`{"`+key+`":1}`), &got)
+		if !errors.Is(err, strictjson.ErrUnknownKey) {
 			t.Errorf("%s: got %v, want unknown key", key, err)
 		}
 	}
@@ -200,7 +201,7 @@ func TestUnmarshalRefusesRepeatedKeysAtEveryDepth(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var v target
-			if err := Unmarshal([]byte(body), &v); !errors.Is(err, ErrRepeatedKey) {
+			if err := strictjson.Unmarshal([]byte(body), &v); !errors.Is(err, strictjson.ErrRepeatedKey) {
 				t.Fatalf("got %v, want repeated key", err)
 			}
 		})
@@ -211,11 +212,11 @@ func TestUnmarshalKeepsMapKeysAsWritten(t *testing.T) {
 	var got map[string]struct {
 		Value int `json:"value"`
 	}
-	err := Unmarshal([]byte(`{"a":{"value":1},"A":{"value":2}}`), &got)
+	err := strictjson.Unmarshal([]byte(`{"a":{"value":1},"A":{"value":2}}`), &got)
 	if err != nil || len(got) != 2 || got["a"].Value != 1 || got["A"].Value != 2 {
 		t.Fatalf("map: %+v %v", got, err)
 	}
-	if err := Unmarshal([]byte(`{"a":{"Value":1}}`), &got); !errors.Is(err, ErrUnknownKey) {
+	if err := strictjson.Unmarshal([]byte(`{"a":{"Value":1}}`), &got); !errors.Is(err, strictjson.ErrUnknownKey) {
 		t.Fatalf("map value: %v", err)
 	}
 }
@@ -225,25 +226,25 @@ func TestUnmarshalNeedsAnObjectForAStruct(t *testing.T) {
 		var got struct {
 			Child *struct{} `json:"child"`
 		}
-		want := ErrNotObject
+		want := strictjson.ErrNotObject
 		if body == "" {
-			want = ErrInvalid
+			want = strictjson.ErrInvalid
 		}
-		if err := Unmarshal([]byte(body), &got); !errors.Is(err, want) {
+		if err := strictjson.Unmarshal([]byte(body), &got); !errors.Is(err, want) {
 			t.Errorf("%q: got %v, want %v", body, err, want)
 		}
 	}
 	var got struct {
 		Child *struct{} `json:"child"`
 	}
-	if err := Unmarshal([]byte(`{"child":null}`), &got); err != nil || got.Child != nil {
+	if err := strictjson.Unmarshal([]byte(`{"child":null}`), &got); err != nil || got.Child != nil {
 		t.Fatalf("nested null: %+v %v", got, err)
 	}
 }
 
 func TestUnmarshalRefusesTrailingData(t *testing.T) {
 	var v struct{}
-	if err := Unmarshal([]byte(`{} {}`), &v); !errors.Is(err, ErrInvalid) {
+	if err := strictjson.Unmarshal([]byte(`{} {}`), &v); !errors.Is(err, strictjson.ErrInvalid) {
 		t.Fatalf("got %v, want invalid", err)
 	}
 }
@@ -253,13 +254,13 @@ type Exported struct{ A int }
 
 func TestUnmarshalRefusesAnEmbeddedStruct(t *testing.T) {
 	var v struct{ embedded }
-	if err := Unmarshal([]byte(`{"A":1}`), &v); !errors.Is(err, ErrEmbedded) {
+	if err := strictjson.Unmarshal([]byte(`{"A":1}`), &v); !errors.Is(err, strictjson.ErrEmbedded) {
 		t.Fatalf("got %v, want embedded", err)
 	}
 	var named struct {
 		Exported `json:"named"`
 	}
-	if err := Unmarshal([]byte(`{"named":{"A":1}}`), &named); !errors.Is(err, ErrUnknownKey) {
+	if err := strictjson.Unmarshal([]byte(`{"named":{"A":1}}`), &named); !errors.Is(err, strictjson.ErrUnknownKey) {
 		t.Fatalf("tagged anonymous field: %v", err)
 	}
 }
@@ -269,11 +270,11 @@ func TestArrayLimitsPrecedeTypedDecode(t *testing.T) {
 		Custom customJSON `json:"custom"`
 		Items  []int      `json:"items"`
 	}
-	limit := ArrayLimit{Path: []string{"items"}, Max: 3}
+	limit := strictjson.ArrayLimit{Path: []string{"items"}, Max: 3}
 	seed := func() target { return target{Custom: customJSON{Value: "seed"}, Items: []int{7}} }
 
 	got := seed()
-	if err := UnmarshalWithLimits([]byte(`{"custom":{"value":"decoded"},"items":[1,2,3]}`), &got, limit); err != nil {
+	if err := strictjson.UnmarshalWithLimits([]byte(`{"custom":{"value":"decoded"},"items":[1,2,3]}`), &got, limit); err != nil {
 		t.Fatalf("at the limit: %v", err)
 	}
 	if got.Custom.Value != "decoded" || !reflect.DeepEqual(got.Items, []int{1, 2, 3}) {
@@ -281,8 +282,8 @@ func TestArrayLimitsPrecedeTypedDecode(t *testing.T) {
 	}
 
 	got = seed()
-	err := UnmarshalWithLimits([]byte(`{"custom":{"value":"decoded"},"items":[1,2,3,4]}`), &got, limit)
-	if !errors.Is(err, ErrInvalid) {
+	err := strictjson.UnmarshalWithLimits([]byte(`{"custom":{"value":"decoded"},"items":[1,2,3,4]}`), &got, limit)
+	if !errors.Is(err, strictjson.ErrInvalid) {
 		t.Fatalf("over the limit: got %v, want invalid", err)
 	}
 	if !reflect.DeepEqual(got, seed()) {
@@ -302,13 +303,13 @@ func TestArrayLimitsAccumulateByExactPath(t *testing.T) {
 			Groups []child `json:"groups"`
 		} `json:"nested"`
 	}
-	limit := ArrayLimit{Path: []string{"groups", "tags"}, Max: 3}
+	limit := strictjson.ArrayLimit{Path: []string{"groups", "tags"}, Max: 3}
 	// Root tags and nested.groups[].tags end in the same member name on other paths, and "other" is a
 	// sibling array under the same parent: none of them counts.
 	unrelated := `"tags":["x","y","z","w"],"nested":{"groups":[{"tags":["q","r","s","t"]}]}`
 	exact := `{"groups":[{"tags":["a"],"other":["1","2","3","4"]},{"tags":[]},{"\u0074ags":["b","c"]}],` + unrelated + `}`
 	var got target
-	if err := UnmarshalWithLimits([]byte(exact), &got, limit); err != nil {
+	if err := strictjson.UnmarshalWithLimits([]byte(exact), &got, limit); err != nil {
 		t.Fatalf("at the limit: %v", err)
 	}
 	if len(got.Groups) != 3 || len(got.Groups[2].Tags) != 2 || len(got.Tags) != 4 || len(got.Nested.Groups[0].Tags) != 4 {
@@ -317,14 +318,14 @@ func TestArrayLimitsAccumulateByExactPath(t *testing.T) {
 	// One more element in an earlier, empty array crosses the limit shared across parents, counting the
 	// escaped spelling of the member as the same name.
 	over := `{"groups":[{"tags":["a"],"other":["1"]},{"tags":["d"]},{"\u0074ags":["b","c"]}],` + unrelated + `}`
-	if err := UnmarshalWithLimits([]byte(over), &got, limit); !errors.Is(err, ErrInvalid) {
+	if err := strictjson.UnmarshalWithLimits([]byte(over), &got, limit); !errors.Is(err, strictjson.ErrInvalid) {
 		t.Fatalf("over the limit across parents: got %v, want invalid", err)
 	}
 }
 
 func TestArrayLimitsBelongToOneDecode(t *testing.T) {
-	limits := []ArrayLimit{{Path: []string{"outer", "items"}, Max: 2}}
-	before := []ArrayLimit{{Path: []string{"outer", "items"}, Max: 2}}
+	limits := []strictjson.ArrayLimit{{Path: []string{"outer", "items"}, Max: 2}}
+	before := []strictjson.ArrayLimit{{Path: []string{"outer", "items"}, Max: 2}}
 	type target struct {
 		Outer struct {
 			Items []int `json:"items"`
@@ -335,7 +336,7 @@ func TestArrayLimitsBelongToOneDecode(t *testing.T) {
 		ok   bool
 	}{{`{"outer":{"items":[1,2]}}`, true}, {`{"outer":{"items":[1,2,3]}}`, false}, {`{"outer":{"items":[1,2]}}`, true}} {
 		var got target
-		err := UnmarshalWithLimits([]byte(tc.body), &got, limits...)
+		err := strictjson.UnmarshalWithLimits([]byte(tc.body), &got, limits...)
 		if (err == nil) != tc.ok {
 			t.Fatalf("decode %d: got %v, want accepted %v", i, err, tc.ok)
 		}
@@ -351,38 +352,38 @@ func TestArrayLimitsKeepStrictJSONChecks(t *testing.T) {
 		Items []int           `json:"items"`
 		Raw   json.RawMessage `json:"raw"`
 	}
-	limits := []ArrayLimit{{Path: []string{"items"}, Max: 2}, {Path: []string{"raw", "items"}, Max: 1}}
+	limits := []strictjson.ArrayLimit{{Path: []string{"items"}, Max: 2}, {Path: []string{"raw", "items"}, Max: 1}}
 	for _, tc := range []struct {
 		body string
 		want error
 	}{
-		{`{"name":"a","name":"b"}`, ErrRepeatedKey},
-		{`{"extra":1}`, ErrUnknownKey},
-		{`{"Name":"a"}`, ErrUnknownKey},
-		{`{"items":[1]} {}`, ErrInvalid},
-		{`{"items":[1]`, ErrInvalid},
-		{`{"raw":{"a":1,"a":2}}`, ErrRepeatedKey},
-		{`{"raw":{"items":[1,2]}}`, ErrInvalid},
-		{`[]`, ErrNotObject},
+		{`{"name":"a","name":"b"}`, strictjson.ErrRepeatedKey},
+		{`{"extra":1}`, strictjson.ErrUnknownKey},
+		{`{"Name":"a"}`, strictjson.ErrUnknownKey},
+		{`{"items":[1]} {}`, strictjson.ErrInvalid},
+		{`{"items":[1]`, strictjson.ErrInvalid},
+		{`{"raw":{"a":1,"a":2}}`, strictjson.ErrRepeatedKey},
+		{`{"raw":{"items":[1,2]}}`, strictjson.ErrInvalid},
+		{`[]`, strictjson.ErrNotObject},
 	} {
 		var got target
-		if err := UnmarshalWithLimits([]byte(tc.body), &got, limits...); !errors.Is(err, tc.want) {
+		if err := strictjson.UnmarshalWithLimits([]byte(tc.body), &got, limits...); !errors.Is(err, tc.want) {
 			t.Errorf("%s: got %v, want %v", tc.body, err, tc.want)
 		}
 	}
 	var got target
-	if err := UnmarshalWithLimits([]byte(`{"name":"a","items":[1,2],"raw":{"items":[1],"other":[1,2,3]}}`), &got, limits...); err != nil {
+	if err := strictjson.UnmarshalWithLimits([]byte(`{"name":"a","items":[1,2],"raw":{"items":[1],"other":[1,2,3]}}`), &got, limits...); err != nil {
 		t.Fatalf("opaque subtree at the limit: %v", err)
 	}
 	if string(got.Raw) != `{"items":[1],"other":[1,2,3]}` {
 		t.Fatalf("raw = %s", got.Raw)
 	}
-	dotted := []ArrayLimit{{Path: []string{"a", "b"}, Max: 1}}
+	dotted := []strictjson.ArrayLimit{{Path: []string{"a", "b"}, Max: 1}}
 	var m map[string]any
-	if err := UnmarshalWithLimits([]byte(`{"a.b":[1,2,3],"a":{"b":[1]}}`), &m, dotted...); err != nil {
+	if err := strictjson.UnmarshalWithLimits([]byte(`{"a.b":[1,2,3],"a":{"b":[1]}}`), &m, dotted...); err != nil {
 		t.Fatalf("a key containing a dot counted as a path: %v", err)
 	}
-	if err := UnmarshalWithLimits([]byte(`{"a.b":[],"a":{"b":[1,2]}}`), &m, dotted...); !errors.Is(err, ErrInvalid) {
+	if err := strictjson.UnmarshalWithLimits([]byte(`{"a.b":[],"a":{"b":[1,2]}}`), &m, dotted...); !errors.Is(err, strictjson.ErrInvalid) {
 		t.Fatalf("nested path over the limit: got %v, want invalid", err)
 	}
 }
@@ -416,7 +417,7 @@ func TestUnmarshalDecodesWhatEncodingJSONDecodes(t *testing.T) {
 			if err := json.Unmarshal([]byte(tc.body), want); err != nil {
 				t.Fatal(err)
 			}
-			if err := Unmarshal([]byte(tc.body), got); err != nil || !reflect.DeepEqual(got, want) {
+			if err := strictjson.Unmarshal([]byte(tc.body), got); err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("got %#v, want %#v: %v", got, want, err)
 			}
 		})
@@ -429,15 +430,15 @@ func TestUnmarshalErrorsNameKeysNotValues(t *testing.T) {
 			Name string `json:"name"`
 		} `json:"outer"`
 	}
-	err := Unmarshal([]byte(`{"outer":{"name":"private-value","name":"other-secret"}}`), &v)
-	if !errors.Is(err, ErrRepeatedKey) || !strings.Contains(err.Error(), "outer") || !strings.Contains(err.Error(), "name") || strings.Contains(err.Error(), "private-value") || strings.Contains(err.Error(), "other-secret") {
+	err := strictjson.Unmarshal([]byte(`{"outer":{"name":"private-value","name":"other-secret"}}`), &v)
+	if !errors.Is(err, strictjson.ErrRepeatedKey) || !strings.Contains(err.Error(), "outer") || !strings.Contains(err.Error(), "name") || strings.Contains(err.Error(), "private-value") || strings.Contains(err.Error(), "other-secret") {
 		t.Errorf("unsafe or missing path: %v", err)
 	}
 	var bad struct {
 		Custom failingJSON `json:"custom"`
 	}
-	err = Unmarshal([]byte(`{"custom":{"value":"private-value"}}`), &bad)
-	if !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "private-value") {
+	err = strictjson.Unmarshal([]byte(`{"custom":{"value":"private-value"}}`), &bad)
+	if !errors.Is(err, strictjson.ErrInvalid) || strings.Contains(err.Error(), "private-value") {
 		t.Fatalf("custom error disclosed a value: %v", err)
 	}
 	var mismatch struct {
@@ -445,8 +446,8 @@ func TestUnmarshalErrorsNameKeysNotValues(t *testing.T) {
 			Number int `json:"number"`
 		} `json:"outer"`
 	}
-	err = Unmarshal([]byte(`{"outer":{"number":"private-value"}}`), &mismatch)
-	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "outer") || !strings.Contains(err.Error(), "number") || strings.Contains(err.Error(), "private-value") {
+	err = strictjson.Unmarshal([]byte(`{"outer":{"number":"private-value"}}`), &mismatch)
+	if !errors.Is(err, strictjson.ErrInvalid) || !strings.Contains(err.Error(), "outer") || !strings.Contains(err.Error(), "number") || strings.Contains(err.Error(), "private-value") {
 		t.Fatalf("type error lacks a safe key path: %v", err)
 	}
 }
@@ -474,7 +475,7 @@ func bodyShapes() []func() any {
 
 // isStrictError reports whether err wraps one of the exported errors, as every refusal does.
 func isStrictError(err error) bool {
-	for _, e := range []error{ErrInvalid, ErrNotObject, ErrRepeatedKey, ErrUnknownKey, ErrEmbedded} {
+	for _, e := range []error{strictjson.ErrInvalid, strictjson.ErrNotObject, strictjson.ErrRepeatedKey, strictjson.ErrUnknownKey, strictjson.ErrEmbedded} {
 		if errors.Is(err, e) {
 			return true
 		}
@@ -491,7 +492,7 @@ func checkStrictControls(t *testing.T) {
 		if err := json.Unmarshal([]byte(c.body), want); err != nil {
 			t.Fatal(err)
 		}
-		if err := Unmarshal([]byte(c.body), got); err != nil || !reflect.DeepEqual(got, want) {
+		if err := strictjson.Unmarshal([]byte(c.body), got); err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("valid %s body: %v", c.name, err)
 		}
 	}
@@ -508,13 +509,13 @@ func checkStrictControls(t *testing.T) {
 			body string
 			want error
 		}{
-			{`{"` + r.key + `":"x","` + r.key + `":"y"}`, ErrRepeatedKey},
-			{`{"` + r.key + `":"x","` + escaped + `":"y"}`, ErrRepeatedKey},
-			{`{"` + wrongCase + `":"x"}`, ErrUnknownKey},
-			{`[]`, ErrNotObject}, {`"x"`, ErrNotObject}, {`null`, ErrNotObject}, {`1`, ErrNotObject},
-			{`{} {}`, ErrInvalid}, {`{"` + r.key + `":"x"} 1`, ErrInvalid}, {`{"` + r.key + `":`, ErrInvalid},
+			{`{"` + r.key + `":"x","` + r.key + `":"y"}`, strictjson.ErrRepeatedKey},
+			{`{"` + r.key + `":"x","` + escaped + `":"y"}`, strictjson.ErrRepeatedKey},
+			{`{"` + wrongCase + `":"x"}`, strictjson.ErrUnknownKey},
+			{`[]`, strictjson.ErrNotObject}, {`"x"`, strictjson.ErrNotObject}, {`null`, strictjson.ErrNotObject}, {`1`, strictjson.ErrNotObject},
+			{`{} {}`, strictjson.ErrInvalid}, {`{"` + r.key + `":"x"} 1`, strictjson.ErrInvalid}, {`{"` + r.key + `":`, strictjson.ErrInvalid},
 		} {
-			if err := Unmarshal([]byte(c.body), r.newValue()); !errors.Is(err, c.want) {
+			if err := strictjson.Unmarshal([]byte(c.body), r.newValue()); !errors.Is(err, c.want) {
 				t.Fatalf("%T %s: got %v, want %v", r.newValue(), c.body, err, c.want)
 			}
 		}
@@ -536,7 +537,7 @@ func checkStrictControls(t *testing.T) {
 		{`{"kind":"exec","app":"web","command":["sh"],"tty":true,"size":{"rows":24,"Cols":80}}`, false, false},
 	} {
 		var r session.Request
-		err := Unmarshal([]byte(c.body), &r)
+		err := strictjson.Unmarshal([]byte(c.body), &r)
 		if (err == nil) != c.wire {
 			t.Fatalf("%s: wire error %v, want accepted %v", c.body, err, c.wire)
 		}
@@ -575,7 +576,7 @@ func FuzzStrictRequestBody(f *testing.F) {
 	f.Fuzz(func(t *testing.T, shape uint8, body []byte) {
 		checkStrictControls(t)
 		got, want := shapes[int(shape)%len(shapes)](), shapes[int(shape)%len(shapes)]()
-		err := Unmarshal(body, got)
+		err := strictjson.Unmarshal(body, got)
 		if err != nil {
 			if !isStrictError(err) {
 				t.Fatalf("refusal wraps no exported error: %v", err)
