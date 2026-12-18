@@ -20,6 +20,7 @@ E2E_ROOT=${E2E_ROOT:-$HOME/berthy-e2e/harness}
 FIXTURE_ID=$(printf '%s' "$(realpath -m "$E2E_ROOT")" | sha256sum | cut -d' ' -f1)
 SRC=$E2E_ROOT/src            # rsynced copy of the repo (native fs)
 BIN=$E2E_ROOT/bin/kedgr
+CF_CLI_BIN=$E2E_ROOT/bin/kedgr-cloudflare-e2e # scenario CLI only; agents continue using BIN
 TG_BIN=$E2E_ROOT/bin/faketelegram
 OTLP_BIN=$E2E_ROOT/bin/fakeotlp
 HOOK_BIN=$E2E_ROOT/bin/fakewebhook
@@ -55,6 +56,22 @@ REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 
 # The tokens that setup.sh wrote. Before setup has run there are none, and the CLI says so.
 if [ -f "$RUN/env.sh" ]; then . "$RUN/env.sh"; fi
+
+# cloudflare_oauth_runtime ORIGIN [files|none] [CALLBACK]: opt a scenario into the tagged CLI's isolated OAuth runtime.
+# Call after setup and after starting the fake; ordinary CLI and agent entry paths do not use these overrides.
+cloudflare_oauth_runtime() {
+  local origin=${1%/} mode=${2:-files} callback=${3:-http://127.0.0.1:0/oauth/callback}
+  case $mode in files|none) ;; *) echo 'OAuth fixture store must be files or none' >&2; return 1 ;; esac
+  (umask 077; mkdir -p "$RUN/cloudflare-oauth") || return 1
+  chmod 700 "$RUN/cloudflare-oauth" || return 1
+  export KEDGR_E2E_CLOUDFLARE_STATE_DIR="$RUN/cloudflare-oauth"
+  export KEDGR_E2E_CLOUDFLARE_STORE="$mode"
+  export KEDGR_E2E_CLOUDFLARE_AUTHORIZE_URL="$origin/oauth2/auth"
+  export KEDGR_E2E_CLOUDFLARE_TOKEN_URL="$origin/oauth2/token"
+  export KEDGR_E2E_CLOUDFLARE_REVOKE_URL="$origin/oauth2/revoke"
+  export KEDGR_E2E_CLOUDFLARE_API_BASE="$origin/client/v4"
+  export KEDGR_E2E_CLOUDFLARE_CALLBACK_URL="$callback"
+}
 
 # d ARGS: the docker CLI against the isolated daemon. DOCKER_CONFIG is the harness's own (empty) config, so the CLI never
 # asks the credential helper that the user's Windows-side config names, which does not exist in WSL.

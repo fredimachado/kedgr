@@ -33,6 +33,9 @@ func hasHelpSubcommand(cmd, sub string) bool {
 	case "context":
 		_, ok := contextCommands[sub]
 		return ok
+	case "cloudflare":
+		_, ok := cloudflareCommands[sub]
+		return ok
 	case "agent":
 		return sub == agentTokenSubcommand
 	case "config":

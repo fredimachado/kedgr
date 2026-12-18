@@ -110,10 +110,20 @@ func TestAgentJSONMemberOwnership(t *testing.T) {
 		"cli/secretset.go:cloudflarePermission:tag:type":           1,
 		"cli/secretimport.go:runSecretList:tag:secrets":            1,
 		"cli/secretimport.go:runSecretList:tag:missing":            1,
+		"cli/cloudflare.go:cloudflareLoginResult:tag:state":        1,
+
+		// Cloudflare discovery uses a local CLI projection, not agent JSON.
+		"cli/cloudflare_discovery.go:cloudflareDiscoveryAccount:tag:id":   1,
+		"cli/cloudflare_discovery.go:cloudflareDiscoveryAccount:tag:name": 1,
+		"cli/cloudflare_discovery.go:cloudflareDiscoveryZone:tag:id":      1,
+		"cli/cloudflare_discovery.go:cloudflareDiscoveryZone:tag:name":    1,
+		"cli/cloudflare_discovery.go:cloudflareDiscoveryZone:tag:status":  1,
+
 		// Top-level CLI command names used in help output.
 		"cli/alias.go:commandSummaries:map key:agent":       1,
 		"cli/alias.go:commandSummaries:map key:backup":      1,
 		"cli/alias.go:commandSummaries:map key:checks":      1,
+		"cli/alias.go:commandSummaries:map key:cloudflare":  1,
 		"cli/alias.go:commandSummaries:map key:destroy":     1,
 		"cli/alias.go:commandSummaries:map key:diagnostics": 1,
 		"cli/alias.go:commandSummaries:map key:exec":        1,
@@ -131,6 +141,7 @@ func TestAgentJSONMemberOwnership(t *testing.T) {
 		"cli/alias.go:commandSummaries:map key:version":     1,
 		// CLI subcommands and operation state values.
 		"cli/context.go:contextCommands:map key:remove":            1,
+		"cli/cloudflare.go:cloudflareCommands:map key:status":      1,
 		"cli/deploy.go:changeKey:switch:ingress":                   1,
 		"cli/deploy.go:changeKey:switch:key":                       1,
 		"cli/deploy.go:changeKey:switch:job":                       1,

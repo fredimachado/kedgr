@@ -1,0 +1,4 @@
+usage: kedgr cloudflare accounts [--json]
+Flags:
+  --json      Print output as JSON
+  -h, --help  Show this help
