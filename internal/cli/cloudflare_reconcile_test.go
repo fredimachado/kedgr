@@ -1898,6 +1898,52 @@ func TestConnectReconcileKnownApprovalScansFullInventoryAndValidatesPlan(t *test
 				}}
 			},
 		},
+		{
+			name: "known rejected approval plus pending secret set with omitted plan",
+			approvals: func(t *testing.T, attempt cloudflareAttempt, tokID string) []api.ApprovalInfo {
+				return []api.ApprovalInfo{
+					{
+						ID:      knownApprovalID,
+						Kind:    "secret set",
+						Status:  "rejected",
+						Plan:    makeApprovalPlanJSON(t, attempt, tokID),
+						Created: attempt.StartedAt,
+						Expires: attempt.StartedAt.Add(time.Hour),
+					},
+					{
+						ID:      otherApprovalID,
+						Kind:    "secret set",
+						Status:  "pending",
+						Plan:    nil, // omitted when redaction failed
+						Created: attempt.StartedAt,
+						Expires: attempt.StartedAt.Add(time.Hour),
+					},
+				}
+			},
+		},
+		{
+			name: "known rejected approval plus pending secret set with undecodable plan carrying attempt and candidate IDs",
+			approvals: func(t *testing.T, attempt cloudflareAttempt, tokID string) []api.ApprovalInfo {
+				return []api.ApprovalInfo{
+					{
+						ID:      knownApprovalID,
+						Kind:    "secret set",
+						Status:  "rejected",
+						Plan:    makeApprovalPlanJSON(t, attempt, tokID),
+						Created: attempt.StartedAt,
+						Expires: attempt.StartedAt.Add(time.Hour),
+					},
+					{
+						ID:      otherApprovalID,
+						Kind:    "secret set",
+						Status:  "pending",
+						Plan:    json.RawMessage(`{"unexpected":true,"attempt_id":"` + attempt.ID + `","candidate_id":"` + tokID + `"}`),
+						Created: attempt.StartedAt,
+						Expires: attempt.StartedAt.Add(time.Hour),
+					},
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
