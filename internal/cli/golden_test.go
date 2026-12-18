@@ -87,11 +87,19 @@ func appsOnTwoServers() []api.App {
 
 func TestCLIOutput(t *testing.T) {
 	cases := map[string]func(*testing.T) string{
-		"setup-trivy-coverage.golden":   func(t *testing.T) string { return goldenTrivyRefusal(t, "coverage") },
-		"setup-trivy-upgrade.golden":    func(t *testing.T) string { return goldenTrivyRefusal(t, "upgrade") },
-		"setup-trivy-identity.golden":   func(t *testing.T) string { return goldenTrivyRefusal(t, "identity") },
-		"setup-trivy.golden":            goldenTrivySetup,
-		"help-setup.golden":             goldenSetupHelp,
+		"setup-trivy-coverage.golden": func(t *testing.T) string { return goldenTrivyRefusal(t, "coverage") },
+		"setup-trivy-upgrade.golden":  func(t *testing.T) string { return goldenTrivyRefusal(t, "upgrade") },
+		"setup-trivy-identity.golden": func(t *testing.T) string { return goldenTrivyRefusal(t, "identity") },
+		"setup-trivy.golden":          goldenTrivySetup,
+		"help-setup.golden":           goldenSetupHelp,
+		"help-secret-set.golden": func(t *testing.T) string {
+			t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+			code, out, errs := runCLI("secret", "set", "--help")
+			if code != 0 || errs != "" {
+				t.Fatalf("secret set help exit %d, stderr %q", code, errs)
+			}
+			return out
+		},
 		"setup-summary.golden":          goldenSetup,
 		"setup-servers.golden":          goldenSetupServers,
 		"doctor.golden":                 goldenDoctor,

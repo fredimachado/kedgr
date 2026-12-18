@@ -269,7 +269,40 @@ func printFlagSetHelp(fs *flag.FlagSet, out io.Writer, usage string) {
 	})
 	fmt.Fprintln(out, usage)
 	printHelpFlags(out, fs.Name(), flags, func(name string) bool { return flagTakesValue(fs.Lookup(strings.TrimLeft(name, "-"))) })
+	if fs.Name() == "setup" {
+		fmt.Fprintln(out, setupCloudflareHelp)
+	}
 }
+
+const setupCloudflareHelp = `
+Missing Cloudflare account or API-token-secret fields print the overlay file
+and a manifest snippet, then stop before activation. Fix the manifest and retry.
+After successful activation, an interactive Cloudflare secrets guide uses the
+newly activated server. It offers Sign in with Cloudflare, Enter an existing
+API token, or Configure later. Sign-in uses cloudflare connect's preview,
+consent and approval; a usable saved session skips the browser.
+CI, --json, --dry-run, redirected output and nonterminal input suppress these
+choices and browser authorization. --remove and failed activation skip the guide.
+Configure later leaves missing-secret next steps. A held or uncertain install
+keeps setup successful and prints recovery instructions, retaining an explicit
+--config, followed by the other missing secrets. Resume does not take --manifest-dir.`
+
+const secretCloudflareHelp = `
+Without NAME, secret set guides you through the manifest's missing secrets.
+For the missing ingress.cloudflare.api_token_secret, an interactive terminal
+offers Sign in with Cloudflare, Enter an existing API token, or Configure later.
+The same choices apply with NAME when it names that missing ingress secret.
+A manifest and verified agent inventory are required; registry flags, conflicts
+and incompatible declared-secret decisions keep their existing flow.
+Sign-in uses cloudflare connect's preview, consent and approval. A usable saved
+session skips the browser. Configure later leaves the secret missing; exit is 1.
+CI, --json, --dry-run, redirected output and nonterminal input suppress the
+Cloudflare choices and browser authorization. Named writes retain their hidden
+token prompt when stdin is a terminal. For unattended writes, pipe a one-line
+token into secret set NAME, or use cloudflare connect with a saved login.
+To replace a managed credential, use cloudflare rotate. To manage it by hand,
+remove its ingress dependencies, cloudflare disconnect it, then set the secret.
+Disconnect refuses while ingress still depends on it.`
 
 func flagTakesValue(f *flag.Flag) bool {
 	b, ok := f.Value.(interface{ IsBoolFlag() bool })
@@ -327,6 +360,9 @@ func printChangeHelp(cmd string, f commandFlags, out, errout io.Writer) int {
 	}
 	if cmd == "config" && len(f.pos) == 0 {
 		return runConfigSchema([]string{"--help"}, out, errout)
+	}
+	if cmd == "secret" && (len(f.pos) == 0 || f.pos[0] == "set") {
+		fmt.Fprintln(out, secretCloudflareHelp)
 	}
 	return 0
 }

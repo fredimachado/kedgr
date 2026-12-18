@@ -36,3 +36,15 @@ Flags:
   --trivy-hour VALUE      Local hour (0-23) for daily Trivy scans (with --enable-trivy)
   --verbose               Print setup commands and exit statuses to stderr
   -h, --help              Show this help
+
+Missing Cloudflare account or API-token-secret fields print the overlay file
+and a manifest snippet, then stop before activation. Fix the manifest and retry.
+After successful activation, an interactive Cloudflare secrets guide uses the
+newly activated server. It offers Sign in with Cloudflare, Enter an existing
+API token, or Configure later. Sign-in uses cloudflare connect's preview,
+consent and approval; a usable saved session skips the browser.
+CI, --json, --dry-run, redirected output and nonterminal input suppress these
+choices and browser authorization. --remove and failed activation skip the guide.
+Configure later leaves missing-secret next steps. A held or uncertain install
+keeps setup successful and prints recovery instructions, retaining an explicit
+--config, followed by the other missing secrets. Resume does not take --manifest-dir.
