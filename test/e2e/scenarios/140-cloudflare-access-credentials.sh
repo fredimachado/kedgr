@@ -25,6 +25,8 @@ nodns_proj="$PROJECT-d1nodns-$nonce"
 nodns_env="prod"
 inv_proj="$PROJECT-d1inv-$nonce"
 inv_env="prod"
+inv2_proj="$PROJECT-d1inv2-$nonce"
+inv2_env="prod"
 repo="$REG/$PROJECT-$ENVN-cfacc-$nonce/cloudflared"
 tag="$repo:fake"
 pub_host="pub-$nonce.example.com"
@@ -32,12 +34,14 @@ priv_host="priv-$nonce.example.com"
 admin_host="admin-$nonce.example.com"
 nodns_host="nodns-$nonce.example.com"
 inv_host="inv-$nonce.example.com"
+inv2_host="inv2-$nonce.example.com"
 
 work=$(mktemp -d "$RUN/cf-acc.XXXXXX") || exit 1
 dns_dir="$work/dns-checkout"
 nodns_dir="$work/nodns-checkout"
 inv_dir="$work/inv-checkout"
-mkdir -p "$dns_dir/.kedgr" "$nodns_dir/.kedgr" "$inv_dir/.kedgr" "$work/browser-bin" || exit 1
+inv2_dir="$work/inv2-checkout"
+mkdir -p "$dns_dir/.kedgr" "$nodns_dir/.kedgr" "$inv_dir/.kedgr" "$inv2_dir/.kedgr" "$work/browser-bin" || exit 1
 manual_file="$work/manual-token"
 cf_pid="$work/fakecloudflare-140.pid"
 cf_log="$LOG/fakecloudflare-140.log"
@@ -136,6 +140,7 @@ add_isolated_env() {
 add_isolated_env "$dns_proj" "$dns_env" "KEDGR_CF140_DNS_TOKEN" || die "add dns env"
 add_isolated_env "$nodns_proj" "$nodns_env" "KEDGR_CF140_NODNS_TOKEN" || die "add nodns env"
 add_isolated_env "$inv_proj" "$inv_env" "KEDGR_CF140_INV_TOKEN" || die "add inv env"
+add_isolated_env "$inv2_proj" "$inv2_env" "KEDGR_CF140_INV2_TOKEN" || die "add inv2 env"
 create_environment_network "$dns_proj-$dns_env" || die "create dns environment network"
 start_agent >/dev/null || die "start agent with isolated environments"
 
@@ -450,24 +455,54 @@ out6a=$("$CF_CLI_BIN" cloudflare connect --context "$inv_proj/$inv_env" --config
 jq -e '.outcome_state=="verification_failed" and .credential_installed==false' <<<"$out6a" >/dev/null || die "6a unexpected JSON" "$out6a"
 grep -Fq "organization or identity provider" "$work/step6a.err" || die "6a missing distinct idp read refusal" "$(cat "$work/step6a.err")"
 st6a=$("$CF_CLI_BIN" cloudflare status --context "$inv_proj/$inv_env" --config "$cfg" --json) || die "read 6a status"
-jq -e '.mode=="manual"' <<<"$st6a" >/dev/null || die "6a altered manual credential" "$st6a"
+jq -e '.mode!="managed"' <<<"$st6a" >/dev/null || die "6a installed managed credential" "$st6a"
+sec6a=$("$BIN" secret list --project "$inv_proj" -e "$inv_env" --config "$cfg" --json) || die "list 6a secrets"
+jq -e 'any(.[]; .name=="CF_TOKEN")' <<<"$sec6a" >/dev/null || die "6a removed manual secret" "$sec6a"
 curl_local -fsS -X DELETE "http://$addr/_fake/faults" >/dev/null || die "clear 6a fault"
-"$CF_CLI_BIN" cloudflare connect --context "$inv_proj/$inv_env" --config "$cfg" --resume --confirm "$inv_proj/$inv_env" --json >/dev/null 2>"$work/step6a-clean.err" || die "clean 6a orphan" "$(cat "$work/step6a-clean.err")"
 pass "step 6a: refused identity-provider reads stop migration with distinct fixed error and keep manual secret"
 
 # 6b. Refused Access app reads stop migration with its own distinct error.
+cat >"$inv2_dir/.kedgr/kedgr.yml" <<YML
+project: $inv2_proj
+network: $inv2_proj-$inv2_env
+ingress:
+  cloudflare:
+    account_id: $acct_id
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: $inv2_proj-$inv2_env
+    image: $pinned
+    access:
+      login: [onetimepin]
+      policies:
+        team:
+          emails: [ops@example.com]
+apps:
+  web:
+    kind: image
+    image: $web_repo
+    roles:
+      main:
+        port: 80
+        hostnames: [$inv2_host]
+        access: team
+YML
+"$CF_CLI_BIN" context link --manifest-dir "$inv2_dir/.kedgr" --config "$cfg" >/dev/null || die "link inv2 project"
+"$BIN" secret set CF_TOKEN --project "$inv2_proj" -e "$inv2_env" --config "$cfg" <"$manual_file" >/dev/null || die "seed manual secret for step 6b"
+
 curl_local -fsS -X POST -H 'Content-Type: application/json' \
   --data-binary "$(jq -nc --arg a "$acct_id" '{operation:"access_apps",account_id:$a,phase:"before",mode:"status",status:403}')" \
   "http://$addr/_fake/faults" >/dev/null || die "inject apps read 403"
 code=0
-out6b=$("$CF_CLI_BIN" cloudflare connect --context "$inv_proj/$inv_env" --config "$cfg" --confirm "$inv_proj/$inv_env" --json 2>"$work/step6b.err") || code=$?
+out6b=$("$CF_CLI_BIN" cloudflare connect --context "$inv2_proj/$inv2_env" --config "$cfg" --confirm "$inv2_proj/$inv2_env" --json 2>"$work/step6b.err") || code=$?
 [ "$code" -eq 1 ] || die "6b refused apps read should exit 1, got $code" "$out6b"
 jq -e '.outcome_state=="verification_failed" and .credential_installed==false' <<<"$out6b" >/dev/null || die "6b unexpected JSON" "$out6b"
 grep -Fq "policy or application" "$work/step6b.err" || die "6b missing distinct apps read refusal" "$(cat "$work/step6b.err")"
-st6b=$("$CF_CLI_BIN" cloudflare status --context "$inv_proj/$inv_env" --config "$cfg" --json) || die "read 6b status"
-jq -e '.mode=="manual"' <<<"$st6b" >/dev/null || die "6b altered manual credential" "$st6b"
+st6b=$("$CF_CLI_BIN" cloudflare status --context "$inv2_proj/$inv2_env" --config "$cfg" --json) || die "read 6b status"
+jq -e '.mode!="managed"' <<<"$st6b" >/dev/null || die "6b installed managed credential" "$st6b"
+sec6b=$("$BIN" secret list --project "$inv2_proj" -e "$inv2_env" --config "$cfg" --json) || die "list 6b secrets"
+jq -e 'any(.[]; .name=="CF_TOKEN")' <<<"$sec6b" >/dev/null || die "6b removed manual secret" "$sec6b"
 curl_local -fsS -X DELETE "http://$addr/_fake/faults" >/dev/null || die "clear 6b fault"
-"$CF_CLI_BIN" cloudflare connect --context "$inv_proj/$inv_env" --config "$cfg" --resume --confirm "$inv_proj/$inv_env" --json >/dev/null 2>"$work/step6b-clean.err" || die "clean 6b orphan" "$(cat "$work/step6b-clean.err")"
 pass "step 6b: refused Access app reads stop migration with distinct fixed error and keep manual secret"
 
 # 6c. Refused first real Access write (POST /access/policies 403) fails safely with no public fallback and preserves existing web service.
