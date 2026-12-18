@@ -37,6 +37,7 @@ func (c *Controller) cloudflareClient(ctx context.Context, tokenSecret string) (
 // When managed is false, the credential is external/manual and no managed-policy boundary applies.
 type managedCloudflareScope struct {
 	managed   bool
+	access    bool
 	accountID string
 	zones     map[string]bool
 }
@@ -62,6 +63,7 @@ func (c *Controller) managedCloudflareScopeFor(ctx context.Context, secretName s
 	}
 	return managedCloudflareScope{
 		managed:   true,
+		access:    cred.Current.AccessPermissions,
 		accountID: cred.Current.AccountID,
 		zones:     zones,
 	}, nil

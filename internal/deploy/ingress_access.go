@@ -238,9 +238,12 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 	if !need {
 		return accessWork{Forget: forget}, nil
 	}
+	if s.managed.managed && !s.managed.access {
+		return accessWork{}, errManagedAccessAppsPermission
+	}
 	inv, err := s.cf.AccessInventory(ctx, s.st.AccountID)
 	if err != nil {
-		return accessWork{}, accessReadRefusal(err)
+		return accessWork{}, s.accessReadError(err)
 	}
 	p := &accessPlanner{s: s, id: s.c.id(), inv: inv, replace: replace, session: accessSession(s.access),
 		policyRows: map[string]state.AccessPolicy{}, appRows: map[string]state.AccessApplication{}}
@@ -1154,7 +1157,7 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 	if work.CreateProvider {
 		idp, err := s.cf.CreateOneTimePIN(ctx, account)
 		if err != nil || idp.ID == "" {
-			return accessWriteRefusal(accessOrganizations, accessResultError(err))
+			return s.accessWriteError(accessOrganizations, accessResultError(err))
 		}
 		work.ProviderID, work.CreateProvider = idp.ID, false
 	}
@@ -1195,7 +1198,7 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 			}
 		}
 		if err != nil || step.Live == nil || step.Live.ID == "" {
-			return accessWriteRefusal(accessApps, accessResultError(err))
+			return s.accessWriteError(accessApps, accessResultError(err))
 		}
 		policyIDs[step.Name] = step.Live.ID
 		row := state.AccessPolicy{AccountID: account, Name: step.Name, PolicyID: step.Live.ID, Created: created}
@@ -1250,7 +1253,7 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 			return errAccessUpdate
 		}
 		if err != nil || step.Live == nil || step.Live.ID == "" || step.Live.AUD == "" {
-			return accessWriteRefusal(accessApps, accessResultError(err))
+			return s.accessWriteError(accessApps, accessResultError(err))
 		}
 		row := state.AccessApplication{Hostname: step.Want.Hostname, App: step.Want.App, Role: step.Want.Role, AccountID: account, AppID: step.Live.ID,
 			Policy: step.Policy, PolicyID: policyIDs[step.Policy], Audience: step.Live.AUD, TeamName: work.TeamName, Session: step.Session, Created: created}
@@ -1280,7 +1283,7 @@ func (s *ingressSync) revoke(ctx context.Context, revocations []accessRevocation
 		}
 		if err := s.cf.RevokeAccessTokens(ctx, s.st.AccountID, r.AppID); err != nil {
 			if cloudflare.AccessDenied(err) {
-				return errAccessAppsPermission
+				return s.managedAccessRefusal(errAccessAppsPermission)
 			}
 			return errAccessRevoke
 		}
@@ -1385,7 +1388,7 @@ func (s *ingressSync) finishAccess(ctx context.Context, work accessWork) error {
 		}
 		if step.Action == accessDelete {
 			if err := s.cf.DeleteAccessApp(ctx, account, step.Live.ID); err != nil && !notFound(err) {
-				return accessWriteRefusal(accessApps, err)
+				return s.accessWriteError(accessApps, err)
 			}
 		}
 		if err := s.c.Store.DeleteAccessApplication(ctx, s.opID, step.Want.Hostname); err != nil {
@@ -1398,7 +1401,7 @@ func (s *ingressSync) finishAccess(ctx context.Context, work accessWork) error {
 		}
 		if step.Action == accessDelete {
 			if err := s.cf.DeleteAccessPolicy(ctx, account, step.Live.ID); err != nil && !notFound(err) {
-				return accessWriteRefusal(accessApps, err)
+				return s.accessWriteError(accessApps, err)
 			}
 		}
 		if err := s.c.Store.DeleteAccessPolicy(ctx, s.opID, step.Name); err != nil {
