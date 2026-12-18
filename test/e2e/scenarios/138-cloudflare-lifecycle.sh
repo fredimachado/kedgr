@@ -446,7 +446,7 @@ child_id="$step3_new_id"
 #    holds separate retirement acknowledgement -> approve -> verify exact 2 approvals for rotation.
 prot_st0=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json) || die "initial protected status"
 prot_old_id=$(jq -er '.current.id' <<<"$prot_st0") || die "read protected initial token ID"
-ap_before=$("$BIN" approvals --project "$prot_proj" -e prot --config "$cfg" --json | jq 'length') || die "count approvals before protected rotate"
+ap_before=$("$BIN" approvals --all --project "$prot_proj" -e prot --config "$cfg" --json | jq 'length') || die "count approvals before protected rotate"
 
 curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 4 protected rotate"
 p_rot=$("$CF_CLI_BIN" cloudflare rotate --context "$prot_proj/prot" --config "$cfg_bot" --confirm "$prot_proj/prot" --json 2>"$work/prot-rot.err"); code=$?
@@ -492,7 +492,7 @@ expect_code "approve protected retirement acknowledgement" 0 "$code" "$out"
 p_res2=$("$CF_CLI_BIN" cloudflare rotate --context "$prot_proj/prot" --config "$cfg_bot" --resume --json 2>"$work/prot-res2.err"); code=$?
 expect_code "protected rotate final resume succeeds" 0 "$code" "$p_res2$(cat "$work/prot-res2.err")"
 prot_st_done=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json) || die "protected status after rotation"
-ap_after=$("$BIN" approvals --project "$prot_proj" -e prot --config "$cfg" --json | jq 'length') || die "count approvals after protected rotate"
+ap_after=$("$BIN" approvals --all --project "$prot_proj" -e prot --config "$cfg" --json | jq 'length') || die "count approvals after protected rotate"
 expect_eq "protected rotation created exactly two approvals" "$((ap_before + 2))" "$ap_after"
 if jq -e '.previous == null and .management == "managed"' <<<"$prot_st_done" >/dev/null; then
   pass "protected rotation completed cleanly with exact two-approval count"
