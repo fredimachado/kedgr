@@ -672,9 +672,9 @@ code=0
 out=$(adm doctor 2>&1) || code=$?
 if [ "$code" -eq 0 ]; then fail 'the doctor text exits nonzero' "$out"; else pass 'the doctor text exits nonzero'; fi
 expect_contains 'the doctor text names the hostname' "$out" "$sib_host: no Access application"
-wait_for 'the monitor finds the hostname unprotected' monitor_access critical || fail 'the monitor finds the hostname unprotected' "$(adm checks --json)"
+if wait_for 'the monitor finds the hostname unprotected' monitor_access critical; then pass 'the monitor finds the hostname unprotected'; else fail 'the monitor finds the hostname unprotected' "$(adm checks --json)"; fi
 critical_sib="[\"critical\",\"$sib_host: no Access application\"]"
-wait_for 'the critical alert' alerts_are "[$critical_sib]" || fail 'the webhook gets one critical alert' "$(access_alerts)"
+if wait_for 'the critical alert' alerts_are "[$critical_sib]"; then pass 'the webhook gets one critical alert'; else fail 'the webhook gets one critical alert' "$(access_alerts)"; fi
 
 # 4. With the fault cleared, ingress apply protects the hostname. The doctor passes, and the monitor sends the recovery.
 clear_faults || die 'clear the failed policy creation'
@@ -689,9 +689,9 @@ read -r code checks < <(doctor_access) || die 'run the doctor after the protecti
 expect_eq 'the doctor passes after the protection' "$healthy_access" "$checks"
 expect_code 'the doctor exits 0 after the protection' 0 "$code" "$checks"
 restart_agent || die 'restart the agent after the protection'
-wait_for 'the monitor finds the hostname protected' monitor_access ok || fail 'the monitor finds the hostname protected' "$(adm checks --json)"
+if wait_for 'the monitor finds the hostname protected' monitor_access ok; then pass 'the monitor finds the hostname protected'; else fail 'the monitor finds the hostname protected' "$(adm checks --json)"; fi
 recovered='["ok","every protected hostname has its Access application, policy and connector guard"]'
-wait_for 'the recovery alert' alerts_are "[$critical_sib,$recovered]" || fail 'the webhook gets the recovery' "$(access_alerts)"
+if wait_for 'the recovery alert' alerts_are "[$critical_sib,$recovered]"; then pass 'the webhook gets the recovery'; else fail 'the webhook gets the recovery' "$(access_alerts)"; fi
 
 # 5. Deleting the application in Cloudflare leaves the guard unchanged, and the doctor and the monitor report it again.
 rule=$(sib_rule "$state")
@@ -702,7 +702,7 @@ read -r code checks < <(doctor_access) || die 'run the doctor after the deletion
 expect_eq 'the doctor names the hostname again' "$missing_sib" "$checks"
 if [ "$code" -eq 0 ]; then fail 'the doctor exits nonzero again' "$checks"; else pass 'the doctor exits nonzero again'; fi
 restart_agent || die 'restart the agent after the deletion'
-wait_for 'the second critical alert' alerts_are "[$critical_sib,$recovered,$critical_sib]" || fail 'the webhook gets a second critical alert' "$(access_alerts)"
+if wait_for 'the second critical alert' alerts_are "[$critical_sib,$recovered,$critical_sib]"; then pass 'the webhook gets a second critical alert'; else fail 'the webhook gets a second critical alert' "$(access_alerts)"; fi
 
 # 6. ingress apply creates a new application, and the guard follows its audience.
 out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'repair the protection' "$out"
@@ -715,7 +715,7 @@ read -r code checks < <(doctor_access) || die 'run the doctor after the repair'
 expect_eq 'the doctor passes after the repair' "$healthy_access" "$checks"
 expect_code 'the doctor exits 0 after the repair' 0 "$code" "$checks"
 restart_agent || die 'restart the agent after the repair'
-wait_for 'the second recovery alert' alerts_are "[$critical_sib,$recovered,$critical_sib,$recovered]" || fail 'the webhook gets a second recovery' "$(access_alerts)"
+if wait_for 'the second recovery alert' alerts_are "[$critical_sib,$recovered,$critical_sib,$recovered]"; then pass 'the webhook gets a second recovery'; else fail 'the webhook gets a second recovery' "$(access_alerts)"; fi
 
 # 7. ingress apply without the access reference makes the hostname public while the protected release stays. After a
 # restart, neither the doctor nor the monitor expects it to be protected.
@@ -729,7 +729,7 @@ restart_agent || die 'restart the agent after the unprotection'
 read -r code checks < <(doctor_access) || die 'run the doctor after the unprotection'
 expect_eq 'the doctor no longer expects the sibling protected' "$healthy_access" "$checks"
 expect_code 'the doctor exits 0 after the unprotection' 0 "$code" "$checks"
-wait_for 'the monitor after the unprotection' monitor_access ok || fail 'the monitor no longer expects the sibling protected' "$(adm checks --json)"
+if wait_for 'the monitor after the unprotection' monitor_access ok; then pass 'the monitor no longer expects the sibling protected'; else fail 'the monitor no longer expects the sibling protected' "$(adm checks --json)"; fi
 expect_eq 'the unprotection sends no alert' "[$critical_sib,$recovered,$critical_sib,$recovered]" "$(access_alerts)"
 expect_eq 'no alert shows a redirect or token' '' "$(hook_requests | grep -ioE 'cloudflareaccess|kid=|meta=|bearer' | head -n 1)"
 
