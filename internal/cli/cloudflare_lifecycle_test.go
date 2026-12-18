@@ -13,6 +13,7 @@ import (
 	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/cloudflare/cftest"
+	"kedgr/internal/credstore"
 )
 
 func TestCloudflareStatusWithoutCheckoutOrOAuth(t *testing.T) {
@@ -745,6 +746,205 @@ func TestCloudflareReplacementProviderMismatchBlocksRetirementGuidance(t *testin
 		joined := strings.Join(res.Recovery, " ")
 		if strings.Contains(joined, "retire previous") || strings.Contains(joined, "--resume") {
 			t.Fatalf("must not instruct retiring previous credential when replacement is disabled: %v", res.Recovery)
+		}
+	})
+}
+
+func TestCloudflareStatusReportsLocalAuthProviderCheckAndRequiredPermissions(t *testing.T) {
+	const accountID = "acct-shop"
+
+	t.Run("manual environment reports local sign-in state separately from manual credential mode", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			setupAuth   func(t *testing.T)
+			wantJSON    string
+			wantTextSub string
+		}{
+			{
+				name: "signed in",
+				setupAuth: func(t *testing.T) {
+					scopes, _ := cfoauth.ProfileScopes("discovery")
+					_, _ = setupCloudflareOAuthFixture(t, scopes, []string{accountID}, func(f *cftest.OAuthFake) {
+						f.AddAccount(accountID, "Shop")
+					})
+				},
+				wantJSON:    "signed_in",
+				wantTextSub: "Local auth     signed in",
+			},
+			{
+				name: "signed out",
+				setupAuth: func(t *testing.T) {
+					_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+				},
+				wantJSON:    "signed_out",
+				wantTextSub: "Local auth     signed out",
+			},
+			{
+				name: "unavailable store",
+				setupAuth: func(t *testing.T) {
+					_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+					prevRT := cloudflareRuntimeProvider
+					cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+						rt, err := prevRT()
+						if err != nil {
+							return rt, err
+						}
+						rt.SessionStore = func(string) (credstore.Store, error) { return unavailableTestStore{}, nil }
+						return rt, nil
+					}
+				},
+				wantJSON:    "store_unavailable",
+				wantTextSub: "Local auth     unavailable store",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				agent.credential = api.CloudflareCredentialStatus{
+					Project:          "shop",
+					Environment:      "prod",
+					Mode:             "manual",
+					SecretName:       "CF_TOKEN",
+					AppliedAccountID: accountID,
+					Dependencies:     []string{"ingress"},
+				}
+				agent.ingress = &api.IngressStatus{Configured: true, Cloudflare: "available"}
+				t.Setenv("KEDGR_ENV", "")
+				cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+					"shop": {"prod": agent.server.URL},
+				})
+				t.Setenv("KEDGR_CONFIG", cfg)
+				tc.setupAuth(t)
+				t.Chdir(t.TempDir())
+
+				code, txt, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg)
+				if code != 0 || errs != "" {
+					t.Fatalf("text exit=%d err=%q", code, errs)
+				}
+				if !strings.Contains(txt, "Authentication manual") || !strings.Contains(txt, tc.wantTextSub) {
+					t.Fatalf("expected manual credential mode and %q in text:\n%s", tc.wantTextSub, txt)
+				}
+
+				code, js, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+				if code != 0 || errs != "" {
+					t.Fatalf("json exit=%d err=%q", code, errs)
+				}
+				var doc map[string]any
+				if err := json.Unmarshal([]byte(js), &doc); err != nil {
+					t.Fatalf("decode JSON: %v", err)
+				}
+				if doc["authentication"] != "manual" || doc["local_authentication"] != tc.wantJSON {
+					t.Fatalf("JSON authentication=%v local_authentication=%v, want manual / %s", doc["authentication"], doc["local_authentication"], tc.wantJSON)
+				}
+			})
+		}
+	})
+
+	t.Run("managed status distinguishes offline, renewal failure, and unavailable provider readback and prints Required in text", func(t *testing.T) {
+		makeManagedAgent := func(t *testing.T, realZone, tokID string) (*fakeConnectAgent, string) {
+			t.Helper()
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			policy := cloudflare.CredentialPolicy{
+				AccountID: accountID,
+				Policies: []cloudflare.Policy{
+					{Resource: "com.cloudflare.api.account." + accountID, GroupIDs: []string{cftest.TunnelWriteGroupID}},
+					{Resource: "com.cloudflare.api.account.zone." + realZone, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+				},
+			}
+			agent.credential = api.CloudflareCredentialStatus{
+				Project:          "shop",
+				Environment:      "prod",
+				Mode:             "managed",
+				SecretName:       "CF_TOKEN",
+				AppliedAccountID: accountID,
+				Revision:         1,
+				AttemptID:        "0123456789abcdef0123456789abcdef",
+				Current: &api.CloudflareTokenMetadata{
+					ID: tokID, Name: "kedgr-shop-prod-1", AccountID: accountID, ClientID: "000000000000000000000000000000b5",
+					ZoneIDs: []string{realZone}, Policy: policy, CreatedAt: time.Now().UTC(),
+				},
+				Checks: []cloudflare.CapabilityCheck{
+					{Kind: "verify", ResourceID: tokID, State: "ok"},
+					{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+					{Kind: "zone", ResourceID: realZone, State: "ok"},
+				},
+			}
+			t.Setenv("KEDGR_ENV", "")
+			cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+				"shop": {"prod": agent.server.URL},
+			})
+			t.Setenv("KEDGR_CONFIG", cfg)
+			t.Chdir(t.TempDir())
+			return agent, cfg
+		}
+
+		// 1. Logged out (offline).
+		_, cfgOff := makeManagedAgent(t, "zone-shop-1", "tok-off-1")
+		_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+		code, txtOff, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfgOff)
+		if code != 0 || errs != "" {
+			t.Fatalf("offline text exit=%d err=%q", code, errs)
+		}
+		if !strings.Contains(txtOff, "Local auth     signed out") ||
+			!strings.Contains(txtOff, "Provider check unchecked (offline)") ||
+			!strings.Contains(txtOff, "Required       token:verify, tunnel:read, tunnel:write, zone:zone-shop-1:read, dns:write") {
+			t.Fatalf("offline text must distinguish signed out / unchecked (offline) and include Required:\n%s", txtOff)
+		}
+
+		// 2. Signed in, but provider token lookup fails (503).
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{accountID}, func(f *cftest.OAuthFake) {
+			f.AddAccount(accountID, "Shop").AddZone("example.com")
+		})
+		realZone := firstZoneID(t, fake, accountID)
+		tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID:     accountID,
+			Name:          "kedgr-shop-prod-1",
+			ProvisionerID: "000000000000000000000000000000b5",
+		})
+		_, cfgUnavail := makeManagedAgent(t, realZone, tokID)
+		fake.SetFault(cftest.OAuthFault{
+			Operation: "tokens_get",
+			AccountID: accountID,
+			TokenID:   tokID,
+			Phase:     "before",
+			Mode:      "status",
+			Status:    http.StatusServiceUnavailable,
+		})
+		code, txtUnavail, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfgUnavail)
+		if code != 0 || errs != "" {
+			t.Fatalf("unavailable text exit=%d err=%q", code, errs)
+		}
+		if !strings.Contains(txtUnavail, "Local auth     signed in") ||
+			!strings.Contains(txtUnavail, "Provider check unavailable") ||
+			!strings.Contains(txtUnavail, "Required       ") {
+			t.Fatalf("provider-unavailable text must distinguish signed in / unavailable from offline:\n%s", txtUnavail)
+		}
+		if txtOff == txtUnavail {
+			t.Fatalf("signed-out and provider-unavailable outputs must differ")
+		}
+
+		// 3. Expired session with failed renewal (503 on refresh).
+		fakeRen, memRen := setupCloudflareOAuthFixture(t, scopes, []string{accountID}, func(f *cftest.OAuthFake) {
+			f.AddAccount(accountID, "Shop").AddZone("example.com")
+		})
+		memRen.expire(t)
+		fakeRen.SetFault(cftest.OAuthFault{
+			Operation: "refresh",
+			Phase:     "before",
+			Mode:      "status",
+			Status:    http.StatusServiceUnavailable,
+		})
+		_, cfgRen := makeManagedAgent(t, "zone-shop-1", "tok-ren-1")
+		code, jsRen, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfgRen, "--json")
+		if code != 0 || errs != "" {
+			t.Fatalf("renewal failed json exit=%d err=%q", code, errs)
+		}
+		var docRen map[string]any
+		if err := json.Unmarshal([]byte(jsRen), &docRen); err != nil {
+			t.Fatalf("decode renewal JSON: %v", err)
+		}
+		if docRen["local_authentication"] != "renewal_failed" || docRen["provider_verification"] != "unchecked_offline" {
+			t.Fatalf("renewal failed JSON = %v, want local_authentication=renewal_failed provider_verification=unchecked_offline", docRen)
 		}
 	})
 }

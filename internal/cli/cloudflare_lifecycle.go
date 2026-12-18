@@ -13,6 +13,7 @@ import (
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
+	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/strictjson"
 )
@@ -28,6 +29,7 @@ type cloudflareEnvironmentResult struct {
 
 	status                api.CloudflareCredentialStatus
 	agentURL              string
+	localAuth             string
 	providerVerification  string
 	metadataDiscrepancies []string
 	pendingApprovalID     string
@@ -38,6 +40,7 @@ type cloudflareEnvironmentResult struct {
 type cloudflareEnvironmentStatusJSON struct {
 	api.CloudflareCredentialStatus
 	Authentication        string     `json:"authentication"`
+	LocalAuthentication   string     `json:"local_authentication"`
 	Management            string     `json:"management"`
 	TokenName             string     `json:"token_name,omitempty"`
 	TokenExpiry           *time.Time `json:"token_expiry,omitempty"`
@@ -81,9 +84,15 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 	pendingApprovalID := findPendingCloudflareApprovalID(ctx, agentHTTP, target.agent, attempts)
 	res.pendingApprovalID = pendingApprovalID
 
+	localAuth, err := inspectLocalCloudflareAuth(ctx, st.Mode == "managed" && st.Current != nil)
+	if err != nil {
+		return cloudflareEnvironmentResult{}, err
+	}
+	res.localAuth = localAuth.state
+
 	switch st.Mode {
 	case "managed":
-		populateManagedEnvironmentStatus(ctx, &res, st, targetRef, pendingApprovalID)
+		populateManagedEnvironmentStatus(ctx, localAuth, &res, st, targetRef, pendingApprovalID)
 	case "pending":
 		populatePendingEnvironmentStatus(&res, st, targetRef, pendingApprovalID)
 	case "manual":
@@ -95,7 +104,7 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 	return res, nil
 }
 
-func populateManagedEnvironmentStatus(ctx context.Context, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string) {
+func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudflareAuth, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string) {
 	cur := st.Current
 	if cur == nil {
 		res.Authentication = "managed"
@@ -176,7 +185,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, res *cloudflareEnviro
 	}
 	res.recordedSummary = fmt.Sprintf("policy recorded %s (token %s, account %s, %d zone(s))", cur.CreatedAt.UTC().Format(time.RFC3339), cur.ID, cur.AccountID, len(zones))
 
-	prov := verifyManagedTokenWithOAuth(ctx, cur, st.RequiredZoneIDs, needsDNS)
+	prov := verifyManagedTokenWithOAuth(ctx, localAuth, cur, st.RequiredZoneIDs, needsDNS)
 	res.providerVerification = prov.state
 	res.metadataDiscrepancies = prov.metadataDiscrepancies
 	for _, perm := range writePerms {
@@ -244,23 +253,62 @@ type providerTokenComparison struct {
 	statusNotActive       bool
 }
 
-func verifyManagedTokenWithOAuth(ctx context.Context, cur *api.CloudflareTokenMetadata, requiredZones []string, needsDNS bool) providerTokenComparison {
+type localCloudflareAuth struct {
+	state string
+	rt    cloudflareRuntime
+	grant cfoauth.Grant
+	ok    bool
+}
+
+func inspectLocalCloudflareAuth(ctx context.Context, acquireGrant bool) (localCloudflareAuth, error) {
 	rt, err := cloudflareRuntimeProvider()
 	if err != nil {
-		return providerTokenComparison{state: "unchecked_offline"}
+		return localCloudflareAuth{state: "store_unavailable"}, nil
 	}
 	mgr, err := cloudflareSessionProvider()
 	if err != nil {
-		return providerTokenComparison{state: "unchecked_offline"}
+		return localCloudflareAuth{state: "store_unavailable"}, nil
 	}
-	grant, err := mgr.Access(ctx)
+	if acquireGrant {
+		grant, err := mgr.Access(ctx)
+		if err == nil {
+			return localCloudflareAuth{state: "signed_in", rt: rt, grant: grant, ok: true}, nil
+		}
+		if ctx.Err() != nil && isInterrupt(ctx) {
+			return localCloudflareAuth{}, ctx.Err()
+		}
+		switch {
+		case errors.Is(err, cfoauth.ErrNotSignedIn):
+			return localCloudflareAuth{state: "signed_out"}, nil
+		case errors.Is(err, cfoauth.ErrStoreUnavailable), errors.Is(err, cfoauth.ErrCorruptSession):
+			return localCloudflareAuth{state: "store_unavailable"}, nil
+		default:
+			return localCloudflareAuth{state: "renewal_failed"}, nil
+		}
+	}
+	info, err := mgr.Inspect(ctx)
 	if err != nil {
+		return localCloudflareAuth{state: "store_unavailable"}, nil
+	}
+	switch info.State {
+	case cfoauth.StateSignedIn, cfoauth.StateSessionOnly:
+		return localCloudflareAuth{state: "signed_in", rt: rt}, nil
+	case cfoauth.StateSignedOut:
+		return localCloudflareAuth{state: "signed_out"}, nil
+	case cfoauth.StateExpired:
+		return localCloudflareAuth{state: "renewal_failed"}, nil
+	case cfoauth.StateUnavailable, cfoauth.StateUnreadable:
+		return localCloudflareAuth{state: "store_unavailable"}, nil
+	default:
+		return localCloudflareAuth{state: "signed_out"}, nil
+	}
+}
+
+func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareAuth, cur *api.CloudflareTokenMetadata, requiredZones []string, needsDNS bool) providerTokenComparison {
+	if !localAuth.ok || !slices.Contains(localAuth.grant.Scopes, "account-api-tokens.write") {
 		return providerTokenComparison{state: "unchecked_offline"}
 	}
-	if !slices.Contains(grant.Scopes, "account-api-tokens.write") {
-		return providerTokenComparison{state: "unchecked_offline"}
-	}
-	opClient := cloudflareAPIClient(rt, grant.AccessToken)
+	opClient := cloudflareAPIClient(localAuth.rt, localAuth.grant.AccessToken)
 	liveTok, err := opClient.AccountToken(ctx, cur.AccountID, cur.ID)
 	if err != nil || liveTok.ID != cur.ID {
 		return providerTokenComparison{state: "unavailable"}
@@ -542,6 +590,7 @@ func writeCloudflareEnvironmentStatusJSON(out io.Writer, res cloudflareEnvironme
 	doc := cloudflareEnvironmentStatusJSON{
 		CloudflareCredentialStatus: res.status,
 		Authentication:             res.Authentication,
+		LocalAuthentication:        res.localAuth,
 		Management:                 res.Management,
 		TokenName:                  res.Name,
 		TokenExpiry:                res.ExpiresAt,
@@ -573,6 +622,9 @@ func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironme
 		fmt.Fprintf(out, "Agent          %s\n", res.agentURL)
 	}
 	fmt.Fprintf(out, "Authentication %s\n", res.Authentication)
+	if res.localAuth != "" {
+		fmt.Fprintf(out, "Local auth     %s\n", formatLocalCloudflareAuth(res.localAuth))
+	}
 	fmt.Fprintf(out, "Management     %s\n", res.Management)
 	if st.SecretName != "" {
 		fmt.Fprintf(out, "Secret         %s\n", st.SecretName)
@@ -603,6 +655,9 @@ func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironme
 	if res.recordedSummary != "" {
 		fmt.Fprintf(out, "Recorded       %s\n", res.recordedSummary)
 	}
+	if res.providerVerification != "" {
+		fmt.Fprintf(out, "Provider check %s\n", formatProviderVerification(res.providerVerification))
+	}
 	if res.agentHealth != "" {
 		fmt.Fprintf(out, "Agent health   %s\n", res.agentHealth)
 	}
@@ -615,6 +670,9 @@ func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironme
 	}
 	if len(res.Zones) > 0 {
 		fmt.Fprintf(out, "Zones          %s\n", strings.Join(res.Zones, ", "))
+	}
+	if len(res.Required) > 0 {
+		fmt.Fprintf(out, "Required       %s\n", strings.Join(res.Required, ", "))
 	}
 	if len(res.Verified) > 0 {
 		fmt.Fprintf(out, "Verified       %s\n", strings.Join(res.Verified, ", "))
@@ -630,5 +688,37 @@ func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironme
 	}
 	if len(res.Recovery) > 0 {
 		fmt.Fprintf(out, "Recovery       %s\n", strings.Join(res.Recovery, "; "))
+	}
+}
+
+func formatLocalCloudflareAuth(state string) string {
+	switch state {
+	case "signed_in":
+		return "signed in"
+	case "signed_out":
+		return "signed out"
+	case "store_unavailable":
+		return "unavailable store"
+	case "renewal_failed":
+		return "renewal failed"
+	default:
+		return state
+	}
+}
+
+func formatProviderVerification(state string) string {
+	switch state {
+	case "verified":
+		return "verified"
+	case "mismatch":
+		return "policy mismatch"
+	case "metadata_mismatch":
+		return "metadata mismatch"
+	case "unchecked_offline":
+		return "unchecked (offline)"
+	case "unavailable":
+		return "unavailable (provider readback failed)"
+	default:
+		return state
 	}
 }
