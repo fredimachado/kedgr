@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"image/color"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"charm.land/glamour/v2"
 	"charm.land/glamour/v2/ansi"
@@ -91,6 +93,7 @@ func planFacts(raw []byte) []planFact {
 		api.JSONField[api.SecretPlan]("Name"),
 		api.JSONField[api.SecretPlan]("Registry"),
 		api.JSONField[api.SecretPlan]("Exists"),
+		api.JSONField[api.SecretPlan]("Cloudflare"),
 		api.JSONField[api.DeployPlan]("Blockers"),
 	}
 	rank := map[string]int{}
@@ -157,10 +160,61 @@ func planFacts(raw []byte) []planFact {
 		case json.Unmarshal(v, &num) == nil:
 			out = append(out, planFact{label: label, md: mdText(num.String())})
 		default:
+			if k == api.JSONField[api.SecretPlan]("Cloudflare") {
+				if cfFacts := cloudflarePlanFacts(v); len(cfFacts) > 0 {
+					out = append(out, cfFacts...)
+					continue
+				}
+			}
 			out = append(out, planFact{label: label, md: "*see the full plan below*"})
 		}
 	}
 	return out
+}
+
+// cloudflarePlanFacts projects the non-secret decision fields of a managed
+// Cloudflare credential plan into readable approval facts.
+func cloudflarePlanFacts(raw []byte) []planFact {
+	var cf api.CloudflareSecretPlan
+	if json.Unmarshal(raw, &cf) != nil || cf.Action == "" {
+		return nil
+	}
+	facts := []planFact{
+		{label: "Cloudflare action", md: mdText(cf.Action)},
+		{label: "Expected revision", md: mdText(strconv.FormatInt(cf.ExpectedRevision, 10))},
+	}
+	if cf.AccountID != "" {
+		facts = append(facts, planFact{label: "Account", md: mdText(cf.AccountID)})
+	}
+	if cf.Candidate != nil {
+		facts = append(facts, planFact{label: "Candidate token", md: mdText(cf.Candidate.ID)})
+	}
+	if cf.Current != nil {
+		facts = append(facts, planFact{label: "Current token", md: mdText(cf.Current.ID)})
+	}
+	if cf.Previous != nil {
+		facts = append(facts, planFact{label: "Previous token", md: mdText(cf.Previous.ID)})
+	}
+	if cf.PolicyDiff != nil {
+		facts = append(facts, planFact{label: "Policy changed", md: fmt.Sprintf("%t", cf.PolicyDiff.Changed)})
+	}
+	if cf.ExpiresAt != nil {
+		facts = append(facts, planFact{label: "Expires", md: mdText(cf.ExpiresAt.UTC().Format(time.RFC3339))})
+	}
+	if cf.RetireID != "" {
+		facts = append(facts, planFact{label: "Retire token", md: mdText(cf.RetireID)})
+	}
+	if cf.MarkRetired != nil {
+		facts = append(facts, planFact{label: "Operator acknowledgement", md: fmt.Sprintf("%t", *cf.MarkRetired)})
+	}
+	if len(cf.Dependencies) > 0 {
+		parts := make([]string, len(cf.Dependencies))
+		for i, dep := range cf.Dependencies {
+			parts[i] = mdText(dep)
+		}
+		facts = append(facts, planFact{label: "Dependencies", md: strings.Join(parts, ", ")})
+	}
+	return facts
 }
 
 // imageFacts is an image as the plan names it: the repository (with its tag when it has one), and the whole digest on its own line

@@ -38,11 +38,24 @@ func TestSharedTUIPlanDisplay(t *testing.T) {
 		t.Errorf("plan facts %q, want %q", values, want)
 	}
 	registry := "registry.example"
+	markRetired := true
 	for _, tc := range []struct {
 		plan any
 		want []string
 	}{
 		{api.SecretPlan{Action: "secret set", Name: "NAME", Registry: &registry}, []string{"`NAME`", "`registry.example`", "false"}},
+		{api.SecretPlan{
+			Action: "secret set",
+			Name:   "CF_TOKEN",
+			Exists: true,
+			Cloudflare: &api.CloudflareSecretPlan{
+				Action:           "finish_retirement",
+				ExpectedRevision: 2,
+				AccountID:        "acct-1",
+				RetireID:         "tok-old",
+				MarkRetired:      &markRetired,
+			},
+		}, []string{"`CF_TOKEN`", "true", "`finish_retirement`", "`2`", "`acct-1`", "`tok-old`", "true"}},
 		{api.ActionPlan{Action: "job run", Target: "job-name"}, []string{"`job-name`"}},
 		{struct {
 			api.LegacyPlan
