@@ -49,6 +49,7 @@ var flagHelp = map[string]string{
 	"--local":             "Set up the server this command runs on",
 	"--lock-wait":         "Time to wait for a deploy lock held by an operation or run",
 	"--manifest-dir":      "Read the manifest from this directory",
+	"--mark-retired":      "Confirm that this absent previous Cloudflare token ID is already retired",
 	"--message":           "Record why the deploy lock is being acquired",
 	"--name":              "Token label for the audit log and token list",
 	"--network":           "Shared network to use when there is no manifest",

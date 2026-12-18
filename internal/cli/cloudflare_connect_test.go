@@ -44,6 +44,7 @@ type fakeConnectAgent struct {
 	installBody      []byte
 	installErr       bool
 	installHook      func(req api.SecretRequest, raw []byte) (status int, body []byte)
+	onRequest        func(method, path string)
 	requests         []string
 	secretPosts      []api.SecretRequest
 	ingressMutations int
@@ -68,6 +69,7 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 	fa.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fa.mu.Lock()
 		fa.requests = append(fa.requests, r.Method+" "+r.URL.Path)
+		onReq := fa.onRequest
 		if strings.Contains(r.URL.Path, "/ingress") && r.Method != http.MethodGet {
 			fa.ingressMutations++
 		}
@@ -89,6 +91,9 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 		installBody := fa.installBody
 		installErr := fa.installErr
 		fa.mu.Unlock()
+		if onReq != nil {
+			onReq(r.Method, r.URL.Path)
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -190,7 +195,34 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 				_, _ = w.Write(installBody)
 				return
 			}
-			// Default: accept install, update status to managed, return verified receipt.
+			// Default: accept install (preserving previous on rotation) or finish_retirement.
+			if req.Cloudflare != nil && req.Cloudflare.Action == "finish_retirement" && req.Name != nil {
+				fa.mu.Lock()
+				prev := fa.credential.Previous
+				rev := fa.credential.Revision
+				if prev == nil || prev.ID != req.Cloudflare.RetireID || req.Cloudflare.ExpectedRevision == nil || *req.Cloudflare.ExpectedRevision != rev {
+					fa.mu.Unlock()
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(api.Error{Code: "conflict", Message: "stale Cloudflare credential retirement state"})
+					return
+				}
+				newRev := rev + 1
+				fa.credential.Revision = newRev
+				fa.credential.Previous = nil
+				fa.credential.ActionRequired = ""
+				if fa.credential.Current == nil {
+					fa.credential.Mode = "missing"
+				}
+				fa.mu.Unlock()
+				_ = json.NewEncoder(w).Encode(api.SecretSetResult{
+					OK: true,
+					Cloudflare: &api.CloudflareReceipt{
+						Revision: newRev,
+						TokenID:  req.Cloudflare.RetireID,
+					},
+				})
+				return
+			}
 			if req.Cloudflare != nil && req.Cloudflare.Candidate != nil && req.Name != nil {
 				cand := req.Cloudflare.Candidate
 				checks := []cloudflare.CapabilityCheck{
@@ -202,6 +234,11 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 				}
 				fa.mu.Lock()
 				newRev := fa.credential.Revision + 1
+				if fa.credential.Current != nil {
+					prevCopy := *fa.credential.Current
+					fa.credential.Previous = &prevCopy
+					fa.credential.ActionRequired = "retire_previous"
+				}
 				fa.credential.Mode = "managed"
 				fa.credential.SecretName = *req.Name
 				fa.credential.Revision = newRev

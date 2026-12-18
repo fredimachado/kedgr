@@ -65,6 +65,7 @@ func TestCloudflareHelpDocumentsSupportedForms(t *testing.T) {
 		cloudflareAccountsSyntax,
 		cloudflareLoginSyntax,
 		cloudflareLogoutSyntax,
+		cloudflareRotateSyntax,
 		cloudflareStatusSyntax,
 		cloudflareZonesSyntax,
 		"Local commands: no project checkout or agent configuration is required.",
@@ -74,7 +75,7 @@ func TestCloudflareHelpDocumentsSupportedForms(t *testing.T) {
 			t.Errorf("cloudflare help missing %q", want)
 		}
 	}
-	for _, sub := range []string{"login", "status", "logout", "accounts", "zones"} {
+	for _, sub := range []string{"login", "status", "logout", "accounts", "zones", "connect", "rotate"} {
 		code, named, errs := runCLI("help", "cloudflare", sub)
 		otherCode, direct, otherErrs := runCLI("cloudflare", sub, "--help")
 		shortCode, short, shortErrs := runCLI("cloudflare", sub, "-h")
@@ -94,7 +95,7 @@ func TestContextHelpMatchesSelectorRollout(t *testing.T) {
 	for _, sub := range []string{"drain", "activate", "remove"} {
 		commands["server "+sub] = []string{"help", "server", sub}
 	}
-	supported := []string{"context current", "config validate", "deploy", "apply", "ps", "logs", "server list", "cloudflare connect", "cloudflare status"}
+	supported := []string{"context current", "config validate", "deploy", "apply", "ps", "logs", "server list", "cloudflare connect", "cloudflare rotate", "cloudflare status"}
 	for _, key := range supported {
 		if _, ok := commands[key]; !ok {
 			t.Fatalf("missing help case %s", key)
