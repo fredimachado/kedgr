@@ -43,7 +43,11 @@ func TestCloudflareCredentialClientStrictDecodingAndOlderAgent(t *testing.T) {
 		},
 		Dependencies:    []string{"ingress"},
 		RequiredZoneIDs: []string{"zone-1"},
-		Checks:          []cloudflare.CapabilityCheck{{Kind: "verify", ResourceID: "tok-1", State: "ok"}},
+		Checks: []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: "tok-1", State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-1", State: "ok"},
+			{Kind: "zone", ResourceID: "zone-1", State: "ok"},
+		},
 	}
 	validBody, err := json.Marshal(validStatus)
 	if err != nil {
@@ -123,6 +127,38 @@ func TestCloudflareCredentialClientStrictDecodingAndOlderAgent(t *testing.T) {
 	}
 	redirectTo = ""
 
+	// Explicit failure states on a managed credential still decode cleanly so callers can recover.
+	for _, tc := range []struct {
+		name   string
+		checks []cloudflare.CapabilityCheck
+	}{
+		{"missing secret", []cloudflare.CapabilityCheck{{Kind: "verify", ResourceID: "tok-1", State: "missing"}}},
+		{"provider unavailable", []cloudflare.CapabilityCheck{{Kind: "verify", ResourceID: "tok-1", State: "unavailable"}}},
+		{"verify refused", []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: "tok-1", State: "refused"},
+			{Kind: "tunnel", ResourceID: "acct-1", State: "refused"},
+			{Kind: "zone", ResourceID: "zone-1", State: "refused"},
+		}},
+	} {
+		t.Run("failure_state/"+tc.name, func(t *testing.T) {
+			stCopy := validStatus
+			stCopy.Checks = tc.checks
+			b, err := json.Marshal(stCopy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			responseStatus = http.StatusOK
+			responseBody = b
+			got, err := CloudflareCredential(context.Background(), srv.Client(), target, "")
+			if err != nil {
+				t.Fatalf("explicit failure state %s refused: %v", tc.name, err)
+			}
+			if len(got.Checks) != len(tc.checks) || got.Checks[0].State != tc.checks[0].State {
+				t.Fatalf("decoded checks = %+v, want %+v", got.Checks, tc.checks)
+			}
+		})
+	}
+
 	// Invalid response bodies are rejected with ErrInvalidResponse.
 	responseStatus = http.StatusOK
 	badBodies := []struct {
@@ -132,14 +168,20 @@ func TestCloudflareCredentialClientStrictDecodingAndOlderAgent(t *testing.T) {
 		{"wrong project echo", `{"project":"other","environment":"lab","mode":"missing","revision":0}`},
 		{"wrong environment echo", `{"project":"demo","environment":"prod","mode":"missing","revision":0}`},
 		{"unknown mode", `{"project":"demo","environment":"lab","mode":"weird","revision":0}`},
-		{"managed without current", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":1}`},
+		{"managed without current", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":1,"attempt_id":"att-1"}`},
+		{"managed without attempt_id", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":1,"current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"},"checks":[{"kind":"verify","resource_id":"tok-1","state":"ok"},{"kind":"tunnel","resource_id":"acct-1","state":"ok"}]}`},
+		{"pending without attempt_id", `{"project":"demo","environment":"lab","mode":"pending","secret_name":"CF_TOKEN","revision":1,"previous":{"id":"tok-old","name":"n","account_id":"acct-1","client_id":"c1","policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"}}`},
+		{"managed verify ok for wrong token ID", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":1,"attempt_id":"att-1","current":{"id":"tok-new","name":"n","account_id":"acct-1","client_id":"c1","policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"},"checks":[{"kind":"verify","resource_id":"tok-old","state":"ok"},{"kind":"tunnel","resource_id":"acct-1","state":"ok"}]}`},
+		{"managed tunnel ok for wrong account ID", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":1,"attempt_id":"att-1","current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"},"checks":[{"kind":"verify","resource_id":"tok-1","state":"ok"},{"kind":"tunnel","resource_id":"acct-other","state":"ok"}]}`},
+		{"managed zone ok for wrong zone ID", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":1,"attempt_id":"att-1","current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","zone_ids":["zone-1"],"policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]},{"resource":"com.cloudflare.api.account.zone.zone-1","group_ids":["g2"]}]},"created_at":"2026-12-18T12:00:00Z"},"checks":[{"kind":"verify","resource_id":"tok-1","state":"ok"},{"kind":"tunnel","resource_id":"acct-1","state":"ok"},{"kind":"zone","resource_id":"zone-other","state":"ok"}]}`},
+		{"managed incomplete ok checks", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":1,"attempt_id":"att-1","current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","zone_ids":["zone-1"],"policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]},{"resource":"com.cloudflare.api.account.zone.zone-1","group_ids":["g2"]}]},"created_at":"2026-12-18T12:00:00Z"},"checks":[{"kind":"verify","resource_id":"tok-1","state":"ok"}]}`},
 		{"manual with current", `{"project":"demo","environment":"lab","mode":"manual","secret_name":"CF_TOKEN","revision":0,"current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"}}`},
-		{"pending without previous", `{"project":"demo","environment":"lab","mode":"pending","secret_name":"CF_TOKEN","revision":1}`},
+		{"pending without previous", `{"project":"demo","environment":"lab","mode":"pending","secret_name":"CF_TOKEN","revision":1,"attempt_id":"att-1"}`},
 		{"negative revision", `{"project":"demo","environment":"lab","mode":"missing","revision":-1}`},
 		{"duplicate key", `{"project":"demo","project":"demo","environment":"lab","mode":"missing","revision":0}`},
 		{"case variant key", `{"project":"demo","Project":"demo","environment":"lab","mode":"missing","revision":0}`},
-		{"current and previous same ID", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":2,"current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"},"previous":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"}}`},
-		{"zone_ids mismatch policy", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":1,"current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","zone_ids":["zone-9"],"policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"}}`},
+		{"current and previous same ID", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":2,"attempt_id":"att-1","current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"},"previous":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"}}`},
+		{"zone_ids mismatch policy", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":1,"attempt_id":"att-1","current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","zone_ids":["zone-9"],"policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"}}`},
 		{"invalid check state", `{"project":"demo","environment":"lab","mode":"missing","revision":0,"checks":[{"kind":"verify","state":"bogus"}]}`},
 	}
 	for _, tc := range badBodies {

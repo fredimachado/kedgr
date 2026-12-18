@@ -127,11 +127,14 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 	// Enforce ownership mode and nullable record invariants.
 	switch out.Mode {
 	case "managed":
-		if out.Current == nil || out.SecretName == "" || out.Revision <= 0 {
+		if out.Current == nil || out.SecretName == "" || out.Revision <= 0 || !validStatusID(out.AttemptID) {
+			return api.CloudflareCredentialStatus{}, ErrInvalidResponse
+		}
+		if err := validateManagedChecks(out.Current, out.Checks); err != nil {
 			return api.CloudflareCredentialStatus{}, ErrInvalidResponse
 		}
 	case "pending":
-		if out.Current != nil || out.Previous == nil || out.SecretName == "" || out.Revision <= 0 {
+		if out.Current != nil || out.Previous == nil || out.SecretName == "" || out.Revision <= 0 || !validStatusID(out.AttemptID) {
 			return api.CloudflareCredentialStatus{}, ErrInvalidResponse
 		}
 	case "manual":
@@ -248,6 +251,43 @@ func parseOptionalCapabilityChecks(raw json.RawMessage) ([]cloudflare.Capability
 		out = append(out, ch)
 	}
 	return out, nil
+}
+
+func validateManagedChecks(cur *api.CloudflareTokenMetadata, checks []cloudflare.CapabilityCheck) error {
+	if len(checks) == 0 {
+		return nil
+	}
+	var hasVerify, hasTunnel bool
+	seenZones := make(map[string]bool, len(cur.ZoneIDs))
+	allOK := true
+	for _, ch := range checks {
+		if ch.State != "ok" {
+			allOK = false
+		}
+		switch ch.Kind {
+		case "verify":
+			if hasVerify || ch.ResourceID != cur.ID {
+				return ErrInvalidResponse
+			}
+			hasVerify = true
+		case "tunnel":
+			if hasTunnel || ch.ResourceID != cur.AccountID {
+				return ErrInvalidResponse
+			}
+			hasTunnel = true
+		case "zone":
+			if !slices.Contains(cur.ZoneIDs, ch.ResourceID) || seenZones[ch.ResourceID] {
+				return ErrInvalidResponse
+			}
+			seenZones[ch.ResourceID] = true
+		default:
+			return ErrInvalidResponse
+		}
+	}
+	if allOK && (!hasVerify || !hasTunnel || len(seenZones) != len(cur.ZoneIDs)) {
+		return ErrInvalidResponse
+	}
+	return nil
 }
 
 func validStatusID(s string) bool {
