@@ -1548,7 +1548,8 @@ var (
 // public removes it from the check. A hostname without a recorded application is reported from state alone; the others
 // need one read of the account's Access inventory and the tunnel configuration. An error says the check could not
 // finish, with fixed text; the rows confirmed before it are returned with it. An environment without a protected
-// hostname makes no request, and one whose lock is held is not judged while the operation may still be writing.
+// hostname makes no request. While an operation holds the lock it may still be writing, so nothing is judged; a manual
+// lock, which can last for days, does not stop the check.
 func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 	if c.Store == nil {
 		return nil, errAccessHealthState
@@ -1561,9 +1562,9 @@ func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 	if len(intents) == 0 {
 		return nil, nil
 	}
-	if _, err = c.Store.Lock(ctx); err == nil {
+	if lock, lerr := c.Store.Lock(ctx); lerr == nil && lock.OperationID != "" {
 		return nil, errAccessHealthBusy
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	} else if lerr != nil && !errors.Is(lerr, sql.ErrNoRows) {
 		return nil, errAccessHealthState
 	}
 	recorded, err := c.Store.AccessApplications(ctx, "")

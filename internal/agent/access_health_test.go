@@ -18,6 +18,7 @@ import (
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/deploy"
+	"kedgr/internal/dialtest"
 	"kedgr/internal/monitor"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
@@ -192,10 +193,19 @@ func (f *accessFixture) setRules(rules []map[string]any) {
 	f.cf.SetConfig(f.tunnel, raw)
 }
 
+// accessConfig is the agent configuration of the fixture. Its own Cloudflare checks, such as the API token check, are
+// refused without touching the network; the Access check reaches the fake through the controller.
+func accessConfig() Config {
+	cfg := monitoringConfig("")
+	cfg.CloudflareAPIURL = "http://" + dialtest.Refused
+	cfg.dial = dialtest.Dial
+	return cfg
+}
+
 // doctorCheck runs the doctor of a newly started agent on the fixture's state and returns its ingress_access check, if any.
 func (f *accessFixture) doctorCheck() (api.Check, bool) {
 	f.t.Helper()
-	h := NewDeploymentHandler(monitoringConfig(""), nil, nil, f.ctrl)
+	h := NewDeploymentHandler(accessConfig(), nil, nil, f.ctrl)
 	w := serveRequest(f.t, h, http.MethodGet, "/v1/projects/demo/environments/lab/doctor", monitoringToken("a"))
 	if w.Code != http.StatusOK {
 		f.t.Fatalf("doctor: %d %s", w.Code, w.Body.String())
@@ -222,7 +232,7 @@ func accessChecks(w *Monitoring) func(context.Context) []monitor.Check {
 // evaluate starts a monitor on the fixture's state, as an agent start does, lets its first round of checks finish and
 // returns the alerts it sent. Call it in a synctest bubble.
 func (f *accessFixture) evaluate() []monitor.Alert {
-	w := NewMonitoring(monitoringConfig(""), nil, f.ctrl, func(string) {})
+	w := NewMonitoring(accessConfig(), nil, f.ctrl, func(string) {})
 	recorder := &hostedAlertRecorder{}
 	w.mon.Checks = accessChecks(w)
 	w.mon.Notifier = func(context.Context) (monitor.Notifier, time.Duration, error) { return recorder, 0, nil }
@@ -399,7 +409,7 @@ func TestIngressApplyUnprotectionSurvivesRestart(t *testing.T) {
 func TestAccessMonitorAlertsAndRecovers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newAccessFixture(t, "api.example.com", "web.example.com")
-		w := NewMonitoring(monitoringConfig(""), nil, f.ctrl, func(string) {})
+		w := NewMonitoring(accessConfig(), nil, f.ctrl, func(string) {})
 		checks := accessChecks(w)(context.Background())
 		if len(checks) != 1 || checks[0].Interval() != 2*time.Minute || checks[0].Failures() != 1 {
 			t.Fatalf("ingress_access checks %+v", checks)
@@ -434,7 +444,7 @@ func TestAccessMonitorAlertsAndRecovers(t *testing.T) {
 	t.Run("public only", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			f := newAccessFixture(t)
-			w := NewMonitoring(monitoringConfig(""), nil, f.ctrl, func(string) {})
+			w := NewMonitoring(accessConfig(), nil, f.ctrl, func(string) {})
 			if checks := accessChecks(w)(context.Background()); len(checks) != 0 {
 				t.Errorf("ingress_access checks without a protected hostname %+v", checks)
 			}
@@ -471,4 +481,46 @@ func TestAccessDoctorTimeout(t *testing.T) {
 			t.Errorf("checks %+v, want %+v", checks, want)
 		}
 	})
+}
+
+// TestAccessHealthUnderLocks deletes a protected hostname's application while the environment is locked. A manual lock
+// (kedgr lock acquire) can last for days, so the check still judges under it; only an operation's lock, held while it may
+// be writing Access state, makes the result unknown.
+func TestAccessHealthUnderLocks(t *testing.T) {
+	missing := "api.example.com: no Access application"
+	for _, tc := range []struct {
+		name   string
+		lock   func(f *accessFixture)
+		doctor api.Check
+		alerts []string
+	}{
+		{"manual lock", func(f *accessFixture) {
+			if err := f.s.AcquireManual(context.Background(), state.Actor{ID: "admin"}, "ops", "freeze"); err != nil {
+				t.Fatal(err)
+			}
+		}, api.Check{Name: "ingress_access", Critical: true, Detail: missing}, []string{monitor.Critical + " " + missing}},
+		{"operation running", func(f *accessFixture) {
+			if _, _, err := f.s.Admit(context.Background(), state.Admission{RequestID: "running", ActorID: "admin", Kind: "deploy", App: "api", PublicRequest: []byte(`{}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}, api.Check{Name: "ingress_access", Detail: "an operation is running"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newAccessFixture(t, "api.example.com")
+				tc.lock(f)
+				f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
+				if got, ok := f.doctorCheck(); !ok || got != tc.doctor {
+					t.Errorf("doctor ingress_access %+v (present %v), want %+v", got, ok, tc.doctor)
+				}
+				var alerts []string
+				for _, a := range f.evaluate() {
+					alerts = append(alerts, a.State+" "+a.Detail)
+				}
+				if !slices.Equal(alerts, tc.alerts) {
+					t.Errorf("monitor alerts %q, want %q", alerts, tc.alerts)
+				}
+			})
+		})
+	}
 }
