@@ -1890,3 +1890,174 @@ func TestCloudflareAgentAccessProjectionAndInstallGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareAccessCleanupRetainsPermissions(t *testing.T) {
+	ctx := context.Background()
+
+	newInstalledAccessEnv := func(t *testing.T) (*cfTestEnv, cloudflare.CredentialPolicy) {
+		t.Helper()
+		e := newCFTestEnv(t, false)
+		scopes := []string{
+			"account-settings.read", "zone.read", "account-api-tokens.write",
+			"argotunnel.write", "dns.write", "access.write", "access-acct.write", "offline_access",
+		}
+		e.fake.Configure(cftest.OAuthConfig{
+			ClientID:    e.clientID,
+			RedirectURI: "http://127.0.0.1:43210/callback",
+			GrantID:     "grant-cleanup-access",
+			Scopes:      scopes,
+			Accounts:    []string{e.accountID},
+		})
+		e.oauthClient = authorizeFakeOAuth(t, e.srv, e.clientID, "http://127.0.0.1:43210/callback", scopes)
+		groups, err := e.oauthClient.PermissionGroups(ctx, e.accountID)
+		if err != nil {
+			t.Fatalf("PermissionGroups: %v", err)
+		}
+		accessPolicy, err := cloudflare.ResolvePolicy(e.accountID, cloudflare.Requirements{
+			DNS:     true,
+			Access:  true,
+			ZoneIDs: []string{e.zoneID},
+		}, groups)
+		if err != nil {
+			t.Fatalf("ResolvePolicy(Access): %v", err)
+		}
+		exp := time.Now().UTC().Add(time.Hour)
+		cand, candMeta := e.issueChild("kedgr-access-cur", accessPolicy, &exp)
+		candMeta.AccessPermissions = true
+		w := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", cand.Value, 0, "att-init-access", candMeta, false))
+		if w.Code != http.StatusOK {
+			t.Fatalf("initial Access install = %d %s", w.Code, w.Body.String())
+		}
+		return e, accessPolicy
+	}
+
+	cases := []struct {
+		name     string
+		seed     func(t *testing.T, e *cfTestEnv, opID string)
+		wantPart string
+		forbid   string
+	}{
+		{
+			name: "protected intent without committed routes blocks permission reduction and detach",
+			seed: func(t *testing.T, e *cfTestEnv, opID string) {
+				if err := e.f.s.SetAccessIntents(ctx, opID, []state.AccessIntent{
+					{Hostname: "priv-only.example.com", App: "web", Role: "main", Policy: "ops-team"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantPart: "1 protected Access intent",
+			forbid:   "priv-only.example.com",
+		},
+		{
+			name: "owned application without committed routes blocks permission reduction and detach",
+			seed: func(t *testing.T, e *cfTestEnv, opID string) {
+				if err := e.f.s.SetAccessApplication(ctx, opID, state.AccessApplication{
+					Hostname: "priv-app.example.com", App: "web", Role: "main",
+					AccountID: e.accountID, AppID: "app-owned-1", Policy: "ops-team", PolicyID: "pol-owned-1",
+					Audience: "aud-owned-1", TeamName: "acme", Session: "24h", Created: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantPart: "1 Access application",
+			forbid:   "priv-app.example.com",
+		},
+		{
+			name: "owned policy alone blocks permission reduction and detach",
+			seed: func(t *testing.T, e *cfTestEnv, opID string) {
+				if err := e.f.s.SetAccessPolicy(ctx, opID, state.AccessPolicy{
+					AccountID: e.accountID, Name: "ops-policy-only", PolicyID: "pol-only-1", Created: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantPart: "1 Access policy",
+			forbid:   "ops-policy-only",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _ := newInstalledAccessEnv(t)
+			op, _, err := e.f.s.Admit(ctx, state.Admission{
+				RequestID: "seed-cleanup-" + tc.name, ActorID: "admin", ActorName: "human",
+				Kind: "ingress", PublicRequest: []byte(`{}`),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.seed(t, e, op.ID)
+			if err := e.f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded"}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Attempt permission reduction to Tunnel+DNS-only token (AccessPermissions: false).
+			exp := time.Now().UTC().Add(time.Hour)
+			smaller, smallerMeta := e.issueChild("kedgr-reduced-blocked", e.policy, &exp)
+			smallerMeta.AccessPermissions = false
+			beforeCalls := len(e.fake.Calls())
+
+			wRed := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", smaller.Value, 1, "att-reduce-blocked", smallerMeta, false))
+			if wRed.Code != http.StatusConflict {
+				t.Fatalf("permission reduction = %d %s, want 409", wRed.Code, wRed.Body.String())
+			}
+			if !strings.Contains(wRed.Body.String(), tc.wantPart) {
+				t.Fatalf("reduction refusal %q missing %q", wRed.Body.String(), tc.wantPart)
+			}
+			if strings.Contains(wRed.Body.String(), tc.forbid) {
+				t.Fatalf("reduction refusal %q leaked provider/hostname value %q", wRed.Body.String(), tc.forbid)
+			}
+			if got := len(e.fake.Calls()) - beforeCalls; got != 0 {
+				t.Fatalf("blocked reduction made %d provider calls, want 0", got)
+			}
+
+			// Detach must also refuse with fixed text naming outstanding counts/kinds.
+			rev := int64(1)
+			detachPayload, _ := json.Marshal(api.SecretRequest{
+				Cloudflare: &api.CloudflareSecretChange{
+					Action:           "detach",
+					ExpectedRevision: &rev,
+					AttemptID:        "att-detach-blocked",
+				},
+			})
+			wDet := e.f.call("DELETE", "/secrets/CF_TOKEN", apAdminToken, string(detachPayload))
+			if wDet.Code != http.StatusConflict {
+				t.Fatalf("detach = %d %s, want 409", wDet.Code, wDet.Body.String())
+			}
+			if !strings.Contains(wDet.Body.String(), tc.wantPart) {
+				t.Fatalf("detach refusal %q missing %q", wDet.Body.String(), tc.wantPart)
+			}
+			if strings.Contains(wDet.Body.String(), tc.forbid) {
+				t.Fatalf("detach refusal %q leaked provider/hostname value %q", wDet.Body.String(), tc.forbid)
+			}
+		})
+	}
+
+	t.Run("empty public intent alone does not block permission reduction", func(t *testing.T) {
+		e, _ := newInstalledAccessEnv(t)
+		op, _, err := e.f.s.Admit(ctx, state.Admission{
+			RequestID: "seed-empty-public", ActorID: "admin", ActorName: "human",
+			Kind: "ingress", PublicRequest: []byte(`{}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.f.s.SetAccessIntents(ctx, op.ID, []state.AccessIntent{
+			{Hostname: "public.example.com", App: "web", Role: "main", Policy: ""},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded"}); err != nil {
+			t.Fatal(err)
+		}
+
+		exp := time.Now().UTC().Add(time.Hour)
+		smaller, smallerMeta := e.issueChild("kedgr-reduced-ok", e.policy, &exp)
+		smallerMeta.AccessPermissions = false
+		wRed := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", smaller.Value, 1, "att-reduce-ok", smallerMeta, false))
+		if wRed.Code != http.StatusOK {
+			t.Fatalf("permission reduction with empty public intent = %d %s, want 200", wRed.Code, wRed.Body.String())
+		}
+	})
+}

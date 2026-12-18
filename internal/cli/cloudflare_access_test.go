@@ -1134,3 +1134,187 @@ func TestCloudflareStatusMissingAccessOrganizationPrerequisite(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareAccessCleanupRetainsPermissions(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	allScopes := []string{
+		cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeAccountAPITokensWrite,
+		cfoauth.ScopeArgoTunnelWrite, cfoauth.ScopeDNSWrite,
+		cfoauth.ScopeAccessWrite, cfoauth.ScopeAccessAcctWrite, cfoauth.ScopeOfflineAccess,
+	}
+
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	root := t.TempDir()
+	// Manifest has removed ingress.cloudflare.access (public only).
+	dir := writeAccessManifestFixture(t, root, connectBaseManifest)
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+		t.Fatal(err)
+	}
+
+	var zoneID string
+	fake, _ := setupCloudflareOAuthFixture(t, allScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		zoneID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+	accessPolicy, err := cloudflare.ResolvePolicy("acct-shop", cloudflare.Requirements{
+		DNS:     true,
+		Access:  true,
+		ZoneIDs: []string{zoneID},
+	}, cftestDefaultAccessGroups())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const curTokID = "00000000000000000000000000000081"
+	if _, ok := fake.SeedAccountToken(cftest.SeedTokenFixture{
+		AccountID:     "acct-shop",
+		ID:            curTokID,
+		Name:          "kedgr-shop-prod-acc",
+		Status:        "active",
+		ProvisionerID: "000000000000000000000000000000a1",
+		Policies: []cftest.TokenPolicy{
+			{
+				Effect:    "allow",
+				Resources: map[string]string{"com.cloudflare.api.account.acct-shop": "*"},
+				PermissionGroups: []cftest.PermissionGroup{
+					{ID: cftest.TunnelWriteGroupID},
+					{ID: cftest.AccessAccountWriteGroupID},
+					{ID: cftest.AccessOrganizationsWriteGroupID},
+				},
+			},
+			{
+				Effect:    "allow",
+				Resources: map[string]string{"com.cloudflare.api.account.zone." + zoneID: "*"},
+				PermissionGroups: []cftest.PermissionGroup{
+					{ID: cftest.DNSWriteGroupID},
+					{ID: cftest.ZoneReadGroupID},
+				},
+			},
+		},
+	}); !ok {
+		t.Fatal("failed to seed Access token")
+	}
+
+	agent.credential.Mode = "managed"
+	agent.credential.SecretName = "CF_TOKEN"
+	agent.credential.AppliedAccountID = "acct-shop"
+	agent.credential.Revision = 2
+	agent.credential.AttemptID = "att-cleanup-retain-1"
+	agent.credential.RequiredZoneIDs = []string{zoneID}
+	agent.credential.AccessRequired = true
+	agent.credential.AccessOutstanding = true
+	agent.credential.Dependencies = []string{"access"} // Outstanding intent/app/policy with NO committed routes!
+	agent.credential.Current = &api.CloudflareTokenMetadata{
+		ID:                curTokID,
+		Name:              "kedgr-shop-prod-acc",
+		AccountID:         "acct-shop",
+		ClientID:          "000000000000000000000000000000a1",
+		ZoneIDs:           []string{zoneID},
+		AccessPermissions: true,
+		Policy:            accessPolicy,
+		CreatedAt:         time.Now().UTC().Add(-time.Hour),
+	}
+	agent.credential.Checks = []cloudflare.CapabilityCheck{
+		{Kind: "verify", ResourceID: curTokID, State: "ok"},
+		{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+		{Kind: "zone", ResourceID: zoneID, State: "ok"},
+		{Kind: "access_organizations", ResourceID: "acct-shop", State: "ok"},
+		{Kind: "access_apps", ResourceID: "acct-shop", State: "ok"},
+	}
+
+	// While Access state is outstanding (even with zero committed routes), connect retains both Access permissions (noop).
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
+	if code != 0 || errs.Len() != 0 {
+		t.Fatalf("dry-run while Access outstanding exit=%d err=%q out=%q", code, errs.String(), out.String())
+	}
+	var preview cloudflareConnectPreview
+	if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
+		t.Fatalf("decode preview: %v\n%s", err, out.String())
+	}
+	if !preview.CloudflareAccess || preview.PlannedAction != "noop" || len(preview.RemovedPermissions) != 0 {
+		t.Fatalf("outstanding Access state must retain permissions and block reduction, got %+v", preview)
+	}
+
+	// Once Access cleanup completes, connect previews reduction removing both account-wide Access write groups.
+	agent.credential.AccessRequired = false
+	agent.credential.AccessOutstanding = false
+	agent.credential.Dependencies = nil
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
+	if code != 0 || errs.Len() != 0 {
+		t.Fatalf("dry-run after cleanup exit=%d err=%q out=%q", code, errs.String(), out.String())
+	}
+	var reduced cloudflareConnectPreview
+	if err := json.Unmarshal(out.Bytes(), &reduced); err != nil {
+		t.Fatalf("decode reduced preview: %v\n%s", err, out.String())
+	}
+	if reduced.CloudflareAccess || reduced.PlannedAction != "replace" || len(reduced.RemovedPermissions) != 2 {
+		t.Fatalf("expected reduction preview removing 2 Access permissions, got %+v", reduced)
+	}
+	if reduced.CredentialPolicy == nil || reduced.CredentialPolicy.HasAccessPermissions(cftestDefaultAccessGroups()) {
+		t.Fatalf("reduced policy still has Access permissions: %+v", reduced.CredentialPolicy)
+	}
+}
+
+func TestCloudflareAccessDisconnectProtectsOutstandingState(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	allScopes := []string{
+		cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeAccountAPITokensWrite,
+		cfoauth.ScopeArgoTunnelWrite, cfoauth.ScopeDNSWrite,
+		cfoauth.ScopeAccessWrite, cfoauth.ScopeAccessAcctWrite, cfoauth.ScopeOfflineAccess,
+	}
+
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+	fake, _ := setupCloudflareOAuthFixture(t, allScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+	accessPolicy, err := cloudflare.ResolvePolicy("acct-shop", cloudflare.Requirements{
+		DNS:    false,
+		Access: true,
+	}, cftestDefaultAccessGroups())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const curTokID = "00000000000000000000000000000082"
+	agent.credential.Mode = "managed"
+	agent.credential.SecretName = "CF_TOKEN"
+	agent.credential.Revision = 2
+	agent.credential.AttemptID = "att-disc-acc-1"
+	agent.credential.AccessRequired = true
+	agent.credential.AccessOutstanding = true
+	agent.credential.Dependencies = []string{"access"} // Prepublication protected intent only; zero ingress/routes.
+	agent.credential.Current = &api.CloudflareTokenMetadata{
+		ID:                curTokID,
+		Name:              "kedgr-shop-prod-acc",
+		AccountID:         "acct-shop",
+		ClientID:          "000000000000000000000000000000a1",
+		AccessPermissions: true,
+		Policy:            accessPolicy,
+		CreatedAt:         time.Now().UTC().Add(-time.Hour),
+	}
+	agent.credential.Checks = []cloudflare.CapabilityCheck{
+		{Kind: "verify", ResourceID: curTokID, State: "ok"},
+		{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+		{Kind: "access_organizations", ResourceID: "acct-shop", State: "ok"},
+		{Kind: "access_apps", ResourceID: "acct-shop", State: "ok"},
+	}
+
+	beforeCalls := len(fake.Calls())
+	var out, errs bytes.Buffer
+	code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+	if code != 1 {
+		t.Fatalf("disconnect with outstanding Access exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+	}
+	var doc cloudflareConnectOutcomeJSON
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("decode disconnect JSON: %v\n%s", err, out.String())
+	}
+	if doc.OutcomeState != "blocked" || !strings.Contains(errs.String(), "access") {
+		t.Fatalf("expected blocked outcome naming access dependency, got doc=%+v err=%q", doc, errs.String())
+	}
+	if len(deletedTokenIDs(fake.Calls()[beforeCalls:])) != 0 || len(agent.secretPosts) != 0 {
+		t.Fatalf("blocked disconnect mutated provider or agent")
+	}
+}

@@ -268,7 +268,16 @@ func (rt *routeRuntime) handleCloudflareInstall(
 		stateTokensEqual(*cred.Current, req.candidate)
 
 	if !isReplay {
-		if msg := checkInstallPreconditions(req, cred, deps, requiredZones, ingress, existingSecret, exists); msg != "" {
+		accessSummary := ""
+		if slices.Contains(deps, "access") {
+			var sErr error
+			accessSummary, sErr = d.Store.CloudflareAccessOutstandingSummary(ctx)
+			if sErr != nil {
+				operationError(w, sErr)
+				return
+			}
+		}
+		if msg := checkInstallPreconditions(req, cred, deps, requiredZones, accessSummary, ingress, existingSecret, exists); msg != "" {
 			writeError(w, http.StatusConflict, "conflict", msg)
 			return
 		}
@@ -325,7 +334,8 @@ func (rt *routeRuntime) handleCloudflareInstall(
 		}
 		if err := d.Store.InstallCloudflareCredential(ctx, sa, change, []byte(req.value)); err != nil {
 			if errors.Is(err, state.ErrCloudflareAccessUnsupported) {
-				writeError(w, http.StatusConflict, "conflict", cloudflareAccessInstallRefusal)
+				accessSummary, _ := d.Store.CloudflareAccessOutstandingSummary(ctx) //nolint:errcheck // Fixed refusal still applies when summary cannot be re-read.
+				writeError(w, http.StatusConflict, "conflict", cloudflareAccessInstallRefusalMessage(cred, accessSummary))
 				return
 			}
 			operationError(w, err)
@@ -485,6 +495,12 @@ func (rt *routeRuntime) handleCloudflareDetach(
 			return
 		}
 		if len(deps) > 0 {
+			if slices.Contains(deps, "access") {
+				if summary, sErr := d.Store.CloudflareAccessOutstandingSummary(ctx); sErr == nil && summary != "" {
+					writeError(w, http.StatusConflict, "conflict", "managed Cloudflare credential is still in use: Cloudflare Access resources remain ("+summary+")")
+					return
+				}
+			}
 			writeError(w, http.StatusConflict, "conflict", "managed Cloudflare credential is still in use")
 			return
 		}
@@ -532,16 +548,30 @@ func (rt *routeRuntime) handleCloudflareDetach(
 
 const cloudflareAccessInstallRefusal = "this environment uses Cloudflare Access, which managed credentials do not cover yet"
 
+func cloudflareAccessInstallRefusalMessage(cred state.CloudflareCredential, accessSummary string) string {
+	if cred.Current != nil && cred.Current.AccessPermissions {
+		if accessSummary != "" {
+			return "cannot remove Cloudflare Access permissions while Access resources remain (" + accessSummary + ")"
+		}
+		return "cannot remove Cloudflare Access permissions while Access resources remain"
+	}
+	if accessSummary != "" {
+		return cloudflareAccessInstallRefusal + " (" + accessSummary + ")"
+	}
+	return cloudflareAccessInstallRefusal
+}
+
 func checkInstallPreconditions(
 	req validatedCloudflareRequest,
 	cred state.CloudflareCredential,
 	deps, requiredZones []string,
+	accessSummary string,
 	ingress *state.IngressState,
 	existingSecret state.SecretInfo,
 	exists bool,
 ) string {
 	if slices.Contains(deps, "access") && !req.candidate.AccessPermissions {
-		return cloudflareAccessInstallRefusal
+		return cloudflareAccessInstallRefusalMessage(cred, accessSummary)
 	}
 	if cred.Revision != req.expectedRevision {
 		return "stale Cloudflare credential revision"
