@@ -460,18 +460,48 @@ func TestAccessRemoveAndDestroyReleaseAdoptedObjects(t *testing.T) {
 		dns  bool
 		run  func(t *testing.T, f *ingressFixture) state.Operation
 		gone bool // the stored managed ingress goes too
+		// preview is the dry run's ingress changes for the run.
+		preview func(t *testing.T, f *ingressFixture) []api.IngressChange
 	}{
-		{"remove", true, func(t *testing.T, f *ingressFixture) state.Operation { return f.removeApp("remove", "api") }, false},
+		{"remove", true, func(t *testing.T, f *ingressFixture) state.Operation { return f.removeApp("remove", "api") }, false,
+			func(t *testing.T, f *ingressFixture) []api.IngressChange {
+				p, err := f.ctrl.Plan(t.Context(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "remove", App: "api", DryRun: true}})
+				if err != nil || p.Remove == nil {
+					t.Fatalf("remove preview %+v: %v", p, err)
+				}
+				return p.Remove.Ingress
+			}},
 		{"destroy", true, func(t *testing.T, f *ingressFixture) state.Operation {
 			return f.run(Request{DeployRequest: api.DeployRequest{RequestID: "destroy", Kind: "destroy", Confirm: f.ctrl.id().String()}})
-		}, true},
+		}, true, func(t *testing.T, f *ingressFixture) []api.IngressChange {
+			p, err := f.ctrl.Plan(t.Context(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "destroy", Confirm: f.ctrl.id().String(), DryRun: true}})
+			if err != nil || p.Destroy == nil || len(p.Destroy.Apps) != 1 || len(p.Destroy.Ingress) != 0 {
+				t.Fatalf("destroy preview %+v: %v", p.Destroy, err)
+			}
+			return p.Destroy.Apps[0].Ingress
+		}},
 		{"ingress removal without DNS", false, func(t *testing.T, f *ingressFixture) state.Operation {
 			return applyAccess(f, "remove-ingress", plainManifest(t), false)
-		}, true},
+		}, true, func(t *testing.T, f *ingressFixture) []api.IngressChange {
+			p, err := f.ctrl.Plan(t.Context(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "ingress", Manifest: plainManifest(t), DryRun: true}})
+			if err != nil || p.Ingress == nil {
+				t.Fatalf("ingress removal preview %+v: %v", p, err)
+			}
+			return p.Ingress.Changes
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := setup(t, tc.dns)
 			f := s.f
+			decisions := map[string]string{}
+			for _, ch := range tc.preview(t, f) {
+				decisions[ch.Hostname] = ch.Access
+			}
+			const release = ": Kedgr releases the existing Access application; it stays in Cloudflare and still controls access"
+			const deletion = ": Kedgr stops publishing it, then deletes its Access application"
+			if want := map[string]string{adoptHost: adoptHost + release, lostHost: lostHost + release, ownHost: ownHost + deletion, takeHost: takeHost + deletion}; !reflect.DeepEqual(decisions, want) {
+				t.Errorf("preview decisions %q, want %q", decisions, want)
+			}
 			before := f.cf.Snapshot()
 			n := writeCount(f)
 			if op := tc.run(t, f); op.State != "succeeded" {
