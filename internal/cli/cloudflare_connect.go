@@ -109,7 +109,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	if f.confirm != "" {
 		if f.confirm != wantConfirm {
 			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{}),
-				fmt.Errorf("--confirm %s does not match selected target %s", terminalSafe(f.confirm), wantConfirm)
+				fmt.Errorf("--confirm does not match selected target %s", wantConfirm)
 		}
 	} else {
 		if f.asJSON {

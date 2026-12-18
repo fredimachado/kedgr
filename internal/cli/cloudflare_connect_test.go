@@ -615,9 +615,13 @@ func TestConnectRejectsMismatchedConfirmBeforePost(t *testing.T) {
 
 	beforeCalls := len(fake.Calls())
 	var out, errs bytes.Buffer
-	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "blog/prod"}, &out, &errs)
-	if code != 1 || !strings.Contains(errs.String(), "does not match") {
-		t.Fatalf("mismatched --confirm exit=%d err=%q, want exit 1 with mismatch error", code, errs.String())
+	const secretConfirm = "test-admin-token-shop-prod-sentinel"
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", secretConfirm}, &out, &errs)
+	if code != 1 || !strings.Contains(errs.String(), "does not match") || !strings.Contains(errs.String(), "shop/prod") {
+		t.Fatalf("mismatched --confirm exit=%d err=%q, want exit 1 naming expected target shop/prod", code, errs.String())
+	}
+	if strings.Contains(out.String()+errs.String(), secretConfirm) {
+		t.Fatalf("mismatched --confirm echoed supplied credential sentinel %q:\n%s%s", secretConfirm, out.String(), errs.String())
 	}
 	for _, call := range fake.Calls()[beforeCalls:] {
 		if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
