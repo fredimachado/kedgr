@@ -1160,3 +1160,105 @@ func TestInventoryMalformedPaginationIsInvalidProviderData(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyTokenFallsBackWhenUserVerifyOmitsSuccess(t *testing.T) {
+	var userHits, accountHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/user/tokens/verify":
+			userHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case "/accounts/acct/tokens/verify":
+			accountHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"success":true,"result":{"status":"active"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := &cloudflare.Client{BaseURL: srv.URL, Token: "manual-account-token"}
+	if err := c.VerifyToken(context.Background(), "acct"); err != nil {
+		t.Fatalf("VerifyToken with HTTP 200 {} on user verify failed: %v (userHits=%d accountHits=%d)", err, userHits.Load(), accountHits.Load())
+	}
+	if userHits.Load() != 1 || accountHits.Load() != 1 {
+		t.Fatalf("hits user=%d account=%d, want 1 and 1", userHits.Load(), accountHits.Load())
+	}
+}
+
+func TestCreateAccountTokenPartialRecoveryNeverLeaksUntrustedName(t *testing.T) {
+	ctx := context.Background()
+	const childSecret = "child-secret-echoed-in-name-9911"
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(res map[string]any)
+	}{
+		{
+			name: "mismatched_name_holds_child_secret",
+			mutate: func(res map[string]any) {
+				res["name"] = childSecret
+				res["value"] = childSecret
+			},
+		},
+		{
+			name: "incomplete_object_name_holds_child_secret",
+			mutate: func(res map[string]any) {
+				id := res["id"]
+				for k := range res {
+					delete(res, k)
+				}
+				res["id"] = id
+				res["name"] = childSecret
+				res["value"] = childSecret
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newAccountTokenEnv(t, func(r *http.Request, body map[string]any) {
+				if r.Method == http.MethodPost && r.URL.Path == "/client/v4/accounts/account-0/tokens" {
+					if res, ok := body["result"].(map[string]any); ok {
+						tc.mutate(res)
+					}
+				}
+			})
+			policy := env.resolvePolicy(t, env.account0, cloudflare.Requirements{})
+			const wantName = "kedgr-safe-requested-name"
+			issued, err := env.oauthClient.CreateAccountToken(ctx, cloudflare.TokenSpec{
+				Name:   wantName,
+				Policy: policy,
+			})
+			if !errors.Is(err, cloudflare.ErrCreationUncertain) || !errors.Is(err, cloudflare.ErrInvalidProviderData) {
+				t.Fatalf("%s: got err=%v, want ErrCreationUncertain + ErrInvalidProviderData", tc.name, err)
+			}
+			if issued.Token.ID == "" {
+				t.Fatalf("%s: expected validated token ID to be preserved for recovery", tc.name)
+			}
+			if issued.Token.Name != wantName {
+				t.Fatalf("%s: got partial name %q, want requested name %q", tc.name, issued.Token.Name, wantName)
+			}
+			if issued.Value != childSecret {
+				t.Fatalf("%s: expected received value to be preserved on IssuedToken.Value", tc.name)
+			}
+			encoded, marshalErr := json.Marshal(issued)
+			if marshalErr != nil {
+				t.Fatalf("json.Marshal: %v", marshalErr)
+			}
+			for label, out := range map[string]string{
+				"error": err.Error(),
+				"json":  string(encoded),
+				"%v":    fmt.Sprintf("%v", issued),
+				"%+v":   fmt.Sprintf("%+v", issued),
+				"%#v":   fmt.Sprintf("%#v", issued),
+				"%s":    fmt.Sprintf("%s", issued),
+			} {
+				if strings.Contains(out, childSecret) || strings.Contains(out, env.oauthClient.Token) {
+					t.Fatalf("%s: %s leaked secret: %q", tc.name, label, out)
+				}
+			}
+		})
+	}
+}

@@ -486,7 +486,7 @@ func zonePath(zoneID string) string {
 
 // envelope is the common Cloudflare response wrapper.
 type envelope struct {
-	Success *bool `json:"success"`
+	Success bool `json:"success"`
 	Errors  []struct {
 		Code int `json:"code"`
 	} `json:"errors"`
@@ -561,12 +561,12 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 	var env envelope
 	parseErr := json.Unmarshal(raw, &env)
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return &APIError{Status: resp.StatusCode, Codes: env.codes(), failed: parseErr == nil && env.Success != nil && !*env.Success}
+		return &APIError{Status: resp.StatusCode, Codes: env.codes(), failed: parseErr == nil && !env.Success}
 	}
-	if parseErr != nil || env.Success == nil {
+	if parseErr != nil {
 		return errors.New("invalid cloudflare response")
 	}
-	if !*env.Success {
+	if !env.Success {
 		return &APIError{Status: resp.StatusCode, Codes: env.codes(), failed: true}
 	}
 	if receiver, ok := result.(interface{ receiveCloudflare(envelope) error }); ok {

@@ -147,7 +147,7 @@ func (c *Client) CreateAccountToken(ctx context.Context, spec TokenSpec) (Issued
 	if err := c.call(callCtx, http.MethodPost, accountPath(accountID)+"/tokens", nil, reqBody, &res); err != nil {
 		return IssuedToken{}, classifyCreateError(err)
 	}
-	partial, objErr := extractPartialIssued(res.raw, c.Token)
+	partial, objErr := extractPartialIssued(res.raw, spec.Name, c.Token)
 	if objErr != nil {
 		return IssuedToken{}, fmt.Errorf("%w: %w", ErrCreationUncertain, ErrInvalidProviderData)
 	}
@@ -156,19 +156,19 @@ func (c *Client) CreateAccountToken(ctx context.Context, spec TokenSpec) (Issued
 	if err != nil {
 		return partial, fmt.Errorf("%w: %w", ErrCreationUncertain, err)
 	}
-	if value != c.Token {
-		partial = IssuedToken{Token: created, Value: value}
-	} else {
-		partial = IssuedToken{Token: created}
-	}
 	if created.Name != spec.Name ||
 		created.Status != "active" ||
 		value == "" ||
 		value == c.Token ||
+		created.ID == value ||
+		created.ID == c.Token ||
+		created.ProvisionerID == value ||
+		created.ProvisionerID == c.Token ||
 		!sameOptionalTime(created.ExpiresAt, wantExpiry) ||
 		!created.Policy.Equal(wantPolicy) {
 		return partial, fmt.Errorf("%w: %w", ErrCreationUncertain, ErrInvalidProviderData)
 	}
+	partial = IssuedToken{Token: created, Value: value}
 
 	fetched, err := c.AccountToken(ctx, accountID, created.ID)
 	if err != nil {
@@ -403,26 +403,18 @@ func (c *Client) checkTunnelRead(ctx context.Context, accountID, tunnel string) 
 	return nil
 }
 
-func extractPartialIssued(raw json.RawMessage, operatorToken string) (IssuedToken, error) {
+func extractPartialIssued(raw json.RawMessage, requestedName, operatorToken string) (IssuedToken, error) {
 	fields, err := decodeStrictObject(raw)
 	if err != nil {
 		return IssuedToken{}, err
 	}
 	var out IssuedToken
-	if id, err := decodeRequiredString(fields, "id"); err == nil && validResourceID(id) {
-		out.Token.ID = id
-	}
-	if name, err := decodeRequiredString(fields, "name"); err == nil && strings.TrimSpace(name) != "" {
-		out.Token.Name = name
-	}
-	if status, err := decodeTokenStatus(fields); err == nil {
-		out.Token.Status = status
-	}
-	if prov, err := decodeOptionalString(fields, "provisioner_id"); err == nil {
-		out.Token.ProvisionerID = prov
-	}
 	if value, err := decodeRequiredString(fields, "value"); err == nil && value != "" && value != operatorToken {
 		out.Value = value
+	}
+	if id, err := decodeRequiredString(fields, "id"); err == nil && validResourceID(id) && id != operatorToken && id != out.Value {
+		out.Token.ID = id
+		out.Token.Name = requestedName
 	}
 	return out, nil
 }
