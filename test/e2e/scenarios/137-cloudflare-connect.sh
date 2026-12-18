@@ -1,8 +1,9 @@
 #!/bin/bash
 # 137-cloudflare-connect exercises end-to-end Cloudflare connect across multiple
 # linked contexts and accounts, no-op repeat connects, manual-to-managed migration
-# preserving ingress identities, protected agent-token hold and approval, and
-# post-logout agent independence. (Steps 7-8 reconciliation/orphan checks come in part 2.)
+# preserving ingress identities, protected agent-token hold and approval,
+# interrupted creation/transfer --resume reconciliation with orphan safety, and
+# post-logout agent independence.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -17,6 +18,7 @@ shop_proj="${PROJECT}-s"
 blog_proj="${PROJECT}-b"
 api_proj="${PROJECT}-a"
 prot_proj="${PROJECT}-p"
+rec_proj="${PROJECT}-r"
 app="web"
 service="$PROJECT-$ENVN-$app-main"
 connector="$PROJECT-$ENVN-ingress-connector"
@@ -150,7 +152,19 @@ prot_agent_gen=$(gen_agent_token "$prot_proj" prot bot --agent) || die "generate
 export KEDGR_CF137_PROT_AGENT=$(printf '%s\n' "$prot_agent_gen" | sed -n '1p')
 prot_agent_entry=$(printf '%s\n' "$prot_agent_gen" | sed -n '2p')
 
-for sub in shop blog api prot; do
+rec_cut_gen=$(gen_agent_token "$rec_proj" cut admin) || die "generate rec cut token"
+export KEDGR_CF137_REC_CUT=$(printf '%s\n' "$rec_cut_gen" | sed -n '1p')
+rec_cut_entry=$(printf '%s\n' "$rec_cut_gen" | sed -n '2p')
+
+rec_rej_human_gen=$(gen_agent_token "$rec_proj" rej human) || die "generate rec rej human token"
+export KEDGR_CF137_REC_REJ_HUMAN=$(printf '%s\n' "$rec_rej_human_gen" | sed -n '1p')
+rec_rej_human_entry=$(printf '%s\n' "$rec_rej_human_gen" | sed -n '2p')
+
+rec_rej_agent_gen=$(gen_agent_token "$rec_proj" rej bot --agent) || die "generate rec rej agent token"
+export KEDGR_CF137_REC_REJ_AGENT=$(printf '%s\n' "$rec_rej_agent_gen" | sed -n '1p')
+rec_rej_agent_entry=$(printf '%s\n' "$rec_rej_agent_gen" | sed -n '2p')
+
+for sub in shop blog api prot reccut recrej; do
   mkdir -p "$work/state-$sub" || die "mkdir state-$sub"
   openssl rand 32 >"$work/key-$sub" || die "generate key-$sub"
   chmod 600 "$work/key-$sub"
@@ -161,13 +175,17 @@ jq --arg url "http://$addr/client/v4" \
   --arg sp "$shop_proj" --argjson se "$shop_entry" --arg sd "$work/state-shop" --arg sk "$work/key-shop" \
   --arg bp "$blog_proj" --argjson be "$blog_entry" --arg bd "$work/state-blog" --arg bk "$work/key-blog" \
   --arg ap "$api_proj" --argjson ae "$api_entry" --arg ad "$work/state-api" --arg ak "$work/key-api" \
-  --arg pp "$prot_proj" --argjson ph "$prot_human_entry" --argjson pa "$prot_agent_entry" --arg pd "$work/state-prot" --arg pk "$work/key-prot" '
+  --arg pp "$prot_proj" --argjson ph "$prot_human_entry" --argjson pa "$prot_agent_entry" --arg pd "$work/state-prot" --arg pk "$work/key-prot" \
+  --arg rp "$rec_proj" --argjson rc "$rec_cut_entry" --arg rcd "$work/state-reccut" --arg rck "$work/key-reccut" \
+  --argjson rrh "$rec_rej_human_entry" --argjson rra "$rec_rej_agent_entry" --arg rrd "$work/state-recrej" --arg rrk "$work/key-recrej" '
   .cloudflare_api_url = $url |
   .environments += [
     {project:$sp, environment:"prod", state_dir:$sd, key_file:$sk, tokens:[$se]},
     {project:$bp, environment:"prod", state_dir:$bd, key_file:$bk, tokens:[$be]},
     {project:$ap, environment:"staging", state_dir:$ad, key_file:$ak, tokens:[$ae]},
-    {project:$pp, environment:"prot", protected:true, state_dir:$pd, key_file:$pk, tokens:[$ph, $pa]}
+    {project:$pp, environment:"prot", protected:true, state_dir:$pd, key_file:$pk, tokens:[$ph, $pa]},
+    {project:$rp, environment:"cut", state_dir:$rcd, key_file:$rck, tokens:[$rc]},
+    {project:$rp, environment:"rej", protected:true, state_dir:$rrd, key_file:$rrk, tokens:[$rrh, $rra]}
   ]
 ' "$RUN/agent.json" >"$RUN/agent.json.new" || die "update agent.json"
 chmod 600 "$RUN/agent.json.new"
@@ -183,18 +201,23 @@ main_token_env=$(jq -er --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].enviro
 cfg="$work/config.json"
 cfg_bot="$work/config-bot.json"
 jq -n --arg mp "$PROJECT" --arg me "$ENVN" --arg mte "$main_token_env" \
-  --arg sp "$shop_proj" --arg bp "$blog_proj" --arg ap "$api_proj" --arg pp "$prot_proj" --arg u "$agent_url" '{
+  --arg sp "$shop_proj" --arg bp "$blog_proj" --arg ap "$api_proj" --arg pp "$prot_proj" --arg rp "$rec_proj" --arg u "$agent_url" '{
   projects: {
     ($mp): {environments: {($me): {url: $u, token_env: $mte}}},
     ($sp): {environments: {"prod": {url: $u, token_env: "KEDGR_CF137_SHOP_TOKEN"}}},
     ($bp): {environments: {"prod": {url: $u, token_env: "KEDGR_CF137_BLOG_TOKEN"}}},
     ($ap): {environments: {"staging": {url: $u, token_env: "KEDGR_CF137_API_TOKEN"}}},
-    ($pp): {environments: {"prot": {url: $u, token_env: "KEDGR_CF137_PROT_HUMAN"}}}
+    ($pp): {environments: {"prot": {url: $u, token_env: "KEDGR_CF137_PROT_HUMAN"}}},
+    ($rp): {environments: {
+      "cut": {url: $u, token_env: "KEDGR_CF137_REC_CUT"},
+      "rej": {url: $u, token_env: "KEDGR_CF137_REC_REJ_HUMAN"}
+    }}
   }
 }' >"$cfg" || die "write CLI config"
-jq -n --arg pp "$prot_proj" --arg u "$agent_url" '{
+jq -n --arg pp "$prot_proj" --arg rp "$rec_proj" --arg u "$agent_url" '{
   projects: {
-    ($pp): {environments: {"prot": {url: $u, token_env: "KEDGR_CF137_PROT_AGENT"}}}
+    ($pp): {environments: {"prot": {url: $u, token_env: "KEDGR_CF137_PROT_AGENT"}}},
+    ($rp): {environments: {"rej": {url: $u, token_env: "KEDGR_CF137_REC_REJ_AGENT"}}}
   }
 }' >"$cfg_bot" || die "write bot CLI config"
 
@@ -228,8 +251,9 @@ write_env_checkout "$work/shop" "$shop_proj" "$acct_main" "shop.example.com" || 
 write_env_checkout "$work/blog" "$blog_proj" "$acct_main" "blog.blog.test" || die "write blog checkout"
 write_env_checkout "$work/api" "$api_proj" "$acct_second" "api.other.test" || die "write api checkout"
 write_env_checkout "$work/prot" "$prot_proj" "$acct_second" "prot.other.test" || die "write prot checkout"
+write_env_checkout "$work/rec" "$rec_proj" "$acct_main" "shop.example.com" || die "write rec checkout"
 
-for pair in "shop:$cfg" "blog:$cfg" "api:$cfg" "prot:$cfg" "prot:$cfg_bot"; do
+for pair in "shop:$cfg" "blog:$cfg" "api:$cfg" "prot:$cfg" "prot:$cfg_bot" "rec:$cfg" "rec:$cfg_bot"; do
   name=${pair%%:*}
   cfile=${pair#*:}
   out=$("$CF_CLI_BIN" context link --config "$cfile" --manifest-dir "$work/$name" 2>&1); code=$?
@@ -421,6 +445,14 @@ fi
 out=$("$BIN" approve "$approval_id" --project "$prot_proj" -e prot --config "$cfg" 2>&1); code=$?
 expect_code "human admin approves held Cloudflare installation" 0 "$code" "$out"
 
+out=$("$CF_CLI_BIN" cloudflare connect --context "$prot_proj/prot" --config "$cfg_bot" --resume --json 2>"$work/prot-res.err"); code=$?
+expect_code "resume after approval confirms installation" 0 "$code" "$out$(cat "$work/prot-res.err")"
+if jq -e '.outcome_state == "connected" and .credential_installed == true and .credential_confirmed == true' <<<"$out" >/dev/null; then
+  pass "resume settled approved installation cleanly"
+else
+  fail "resume outcome after approval" "$out"
+fi
+
 st_prot=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json 2>"$work/prot-st.err"); code=$?
 expect_code "protected status after approval succeeds" 0 "$code" "$st_prot$(cat "$work/prot-st.err")"
 if jq -e '.mode == "managed" and .revision == 1 and .current != null and (.checks | length >= 3) and all(.checks[]; .state == "ok")' <<<"$st_prot" >/dev/null; then
@@ -429,14 +461,136 @@ else
   fail "protected status after approval" "$st_prot"
 fi
 calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after approval"
-if jq -e '[.[] | select(.Operation == "tokens_create")] | length == 1' <<<"$calls" >/dev/null; then
-  pass "approval completed installation with zero second token creation"
+if jq -e '([.[] | select(.Operation == "tokens_create")] | length == 1) and ([.[] | select(.Operation == "tokens_delete")] | length == 0)' <<<"$calls" >/dev/null; then
+  pass "approval and resume completed installation with zero second token creation"
 else
-  fail "unexpected extra token creation after approval" "$calls"
+  fail "unexpected extra token mutation after approval/resume" "$calls"
 fi
 
-# 7-8. Interrupted create/transfer --resume reconciliation and orphan safety checks
-#      will be added here in Slice B6 part 2.
+# 7. Exercise committed creation cut, mismatched candidate, lost/approved transfer,
+#    rejected approval, and concurrent operator conflict with --resume and call-order checks.
+
+# 7a. Committed creation cut -> unconfirmed --resume refuses deletion -> confirmed --resume deletes orphan.
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before committed cut"
+curl_local -f -X POST -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg a "$acct_main" '{operation:"tokens_create", account_id:$a, phase:"after", mode:"cut"}')" \
+  "http://$addr/_fake/faults" >/dev/null || die "arm committed create cut"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$rec_proj/cut" --config "$cfg" --confirm "$rec_proj/cut" --json 2>"$work/cut.err"); code=$?
+expect_code "committed create cut returns uncertain error (exit 1)" 1 "$code" "$out$(cat "$work/cut.err")"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after committed cut"
+if jq -e '([.[] | select(.Operation == "tokens_create")] | length == 1) and ([.[] | select(.Operation == "tokens_delete")] | length == 0)' <<<"$calls" >/dev/null; then
+  pass "committed create cut sent exactly one create POST and zero deletes"
+else
+  fail "unexpected calls on committed create cut" "$calls"
+fi
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before unconfirmed resume"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$rec_proj/cut" --config "$cfg" --resume --json 2>"$work/cut-unconf.err"); code=$?
+expect_code "unconfirmed --resume refuses automatic orphan deletion" 1 "$code" "$out$(cat "$work/cut-unconf.err")"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after unconfirmed resume"
+if jq -e '[.[] | select(.Operation == "tokens_delete")] | length == 0' <<<"$calls" >/dev/null; then
+  pass "unconfirmed --resume performed zero token deletions"
+else
+  fail "unconfirmed --resume deleted a token" "$calls"
+fi
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before confirmed orphan resume"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$rec_proj/cut" --config "$cfg" --resume --confirm "$rec_proj/cut" --json 2>"$work/cut-res.err"); code=$?
+expect_code "confirmed --resume cleans up uniquely proven orphan" 0 "$code" "$out$(cat "$work/cut-res.err")"
+if jq -e '.outcome_state == "cleaned" and .credential_installed == false and .credential_confirmed == false' <<<"$out" >/dev/null; then
+  pass "confirmed orphan cleanup reported cleaned state without claiming value recovery"
+else
+  fail "unexpected orphan cleanup JSON" "$out"
+fi
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after orphan cleanup"
+if jq -e '([.[] | select(.Operation == "tokens_create")] | length == 0) and ([.[] | select(.Operation == "tokens_list" or .Operation == "tokens_get" or .Operation == "tokens_delete") | .Operation] == ["tokens_list", "tokens_get", "tokens_delete"])' <<<"$calls" >/dev/null; then
+  pass "orphan recovery followed exact tokens_list -> tokens_get -> tokens_delete call order"
+else
+  fail "unexpected orphan recovery call order" "$calls"
+fi
+
+# 7b & 8. Mismatched/insufficiently proven same-name token is never deleted.
+rm -rf "$KEDGR_E2E_CLOUDFLARE_STATE_DIR/attempts"
+curl_local -f -X POST -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg a "$acct_main" '{operation:"tokens_create", account_id:$a, phase:"before", mode:"cut"}')" \
+  "http://$addr/_fake/faults" >/dev/null || die "arm before-create cut"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$rec_proj/cut" --config "$cfg" --confirm "$rec_proj/cut" --json 2>"$work/precut.err"); code=$?
+expect_code "before-create cut leaves saved attempt" 1 "$code" "$out$(cat "$work/precut.err")"
+attempt_file=$(find "$KEDGR_E2E_CLOUDFLARE_STATE_DIR/attempts" -name '*.json' | head -n 1)
+[ -n "$attempt_file" ] || die "expected saved attempt file after before-create cut"
+attempt_name=$(jq -er '.Name' "$attempt_file") || die "read attempt token name"
+ext_tok_id="ext-same-name-$nonce"
+curl_local -f -X POST -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback" --arg a1 "$acct_main" --arg a2 "$acct_second" --arg id "$ext_tok_id" --arg name "$attempt_name" '{
+    client_id: $cid,
+    grant_id: "grant-137-seed",
+    redirect_uri: $cb,
+    scopes: ["account-settings.read", "zone.read", "account-api-tokens.write", "argotunnel.write", "dns.write", "offline_access"],
+    accounts: [$a1, $a2],
+    token_fixtures: [{account_id: $a1, id: $id, name: $name, provisioner_id: "000000000000000000000000000000ff"}]
+  }')" \
+  "http://$addr/_fake/oauth" >/dev/null || die "seed same-name external token"
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before mismatched candidate resume"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$rec_proj/cut" --config "$cfg" --resume --confirm "$rec_proj/cut" --json 2>"$work/mismatch.err"); code=$?
+expect_code "insufficiently proven same-name token blocks automatic cleanup" 1 "$code" "$out$(cat "$work/mismatch.err")"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after mismatched candidate resume"
+if jq -e '([.[] | select(.Operation == "tokens_delete")] | length == 0) and ([.[] | select(.Operation == "tokens_list" or .Operation == "tokens_get") | .Operation] == ["tokens_list", "tokens_get"])' <<<"$calls" >/dev/null; then
+  pass "insufficiently proven same-name token was inspected and never deleted"
+else
+  fail "mismatched candidate calls" "$calls"
+fi
+rm -f "$attempt_file"
+
+# 7c. Rejected approval -> confirmed --resume deletes unused candidate.
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before rejected approval flow"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$rec_proj/rej" --config "$cfg_bot" --confirm "$rec_proj/rej" --json 2>"$work/rej-hold.err"); code=$?
+expect_code "protected connect for rejection flow returns exitHeld (3)" 3 "$code" "$out$(cat "$work/rej-hold.err")"
+rej_approval_id=$(jq -er '.held_approval_id' <<<"$out") || die "read rejection flow approval ID"
+out=$("$BIN" reject "$rej_approval_id" --project "$rec_proj" -e rej --config "$cfg" 2>&1); code=$?
+expect_code "human admin rejects held Cloudflare installation" 0 "$code" "$out"
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before rejected resume"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$rec_proj/rej" --config "$cfg_bot" --resume --confirm "$rec_proj/rej" --json 2>"$work/rej-res.err"); code=$?
+expect_code "confirmed --resume after rejected approval cleans up candidate" 0 "$code" "$out$(cat "$work/rej-res.err")"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after rejected resume"
+if jq -e '([.[] | select(.Operation == "tokens_create")] | length == 0) and ([.[] | select(.Operation == "tokens_get" or .Operation == "tokens_delete") | .Operation] == ["tokens_get", "tokens_delete"])' <<<"$calls" >/dev/null; then
+  pass "rejected approval --resume verified candidate and deleted it without creating another"
+else
+  fail "unexpected calls on rejected approval resume" "$calls"
+fi
+
+# 7d. Concurrent operator conflict: Operator B commits a candidate at rev 0 while
+#     Operator A wins rev 0->1; Operator B --resume deletes ONLY loser B and preserves winner A.
+op_b_state="$work/state-op-b"
+cp -a "$KEDGR_E2E_CLOUDFLARE_STATE_DIR" "$op_b_state" || die "copy OAuth state for operator B"
+rm -rf "$op_b_state/attempts"
+curl_local -f -X POST -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg a "$acct_main" '{operation:"tokens_create", account_id:$a, phase:"after", mode:"cut"}')" \
+  "http://$addr/_fake/faults" >/dev/null || die "arm operator B create cut"
+out=$(KEDGR_E2E_CLOUDFLARE_STATE_DIR="$op_b_state" "$CF_CLI_BIN" cloudflare connect --context "$rec_proj/cut" --config "$cfg" --confirm "$rec_proj/cut" --json 2>"$work/opb-cut.err"); code=$?
+expect_code "operator B leaves candidate attempt at revision 0" 1 "$code" "$out$(cat "$work/opb-cut.err")"
+
+out=$("$CF_CLI_BIN" cloudflare connect --context "$rec_proj/cut" --config "$cfg" --confirm "$rec_proj/cut" --json 2>"$work/opa-win.err"); code=$?
+expect_code "operator A wins installation at revision 1" 0 "$code" "$out$(cat "$work/opa-win.err")"
+st_winner=$("$CF_CLI_BIN" cloudflare status --context "$rec_proj/cut" --config "$cfg" --json) || die "read winner status"
+winner_id=$(jq -er '.current.id' <<<"$st_winner") || die "read winner token ID"
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before operator B resume"
+out=$(KEDGR_E2E_CLOUDFLARE_STATE_DIR="$op_b_state" "$CF_CLI_BIN" cloudflare connect --context "$rec_proj/cut" --config "$cfg" --resume --confirm "$rec_proj/cut" --json 2>"$work/opb-res.err"); code=$?
+expect_code "operator B --resume cleans up losing candidate only" 0 "$code" "$out$(cat "$work/opb-res.err")"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after operator B resume"
+if jq -e --arg win "$winner_id" '([.[] | select(.Operation == "tokens_delete")] | length == 1) and ([.[] | select(.Operation == "tokens_delete") | .TokenID] | .[0] != $win)' <<<"$calls" >/dev/null; then
+  pass "concurrent loser --resume deleted only its own losing token and preserved winner"
+else
+  fail "concurrent loser resume calls" "$calls"
+fi
+st_winner_after=$("$CF_CLI_BIN" cloudflare status --context "$rec_proj/cut" --config "$cfg" --json) || die "re-read winner status"
+if jq -e --arg win "$winner_id" '.mode == "managed" and .current.id == $win and all(.checks[]; .state == "ok")' <<<"$st_winner_after" >/dev/null; then
+  pass "concurrent winner remains installed and healthy after loser cleanup"
+else
+  fail "winner unhealthy after loser cleanup" "$st_winner_after"
+fi
 
 # 9. Log out locally and perform a deployment and ingress operation through the ordinary agent.
 #    Observe continued service, working connector, and zero OAuth requests from the agent.
