@@ -7,13 +7,43 @@ import (
 	"testing"
 
 	"kedgr/internal/api"
+	"kedgr/internal/cloudflare"
 	"kedgr/internal/manifest"
+	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
+
+// otherEnvironment is a second hosted environment of the same project that shares the Cloudflare account.
+var otherEnvironment = scope.ID{Project: ingressID.Project, Environment: "other"}
 
 // applyAccess runs an ingress apply of m and returns the operation.
 func applyAccess(f *ingressFixture, id string, m manifest.Manifest, replace bool) state.Operation {
 	return f.run(Request{DeployRequest: api.DeployRequest{RequestID: id, Kind: "ingress", Manifest: m, ReplaceExisting: replace}})
+}
+
+// expectConflict fails unless op stopped on the hostname conflict refusal with reason, and the account saw no write
+// after the first n.
+func expectConflict(t *testing.T, f *ingressFixture, op state.Operation, n int, reason string) {
+	t.Helper()
+	if op.State != "failed" || op.Err != string(errIngressConflict) {
+		t.Fatalf("operation %s: %s, want the hostname conflict", op.State, op.Err)
+	}
+	if reasons := conflictReasons(t, f.store, op.ID); !slices.Contains(reasons, reason) {
+		t.Errorf("conflicts %q, want %q", reasons, reason)
+	}
+	if got := writeLog(f, n); len(got) != 0 {
+		t.Errorf("a refused run wrote %q", got)
+	}
+}
+
+// takeOverAs simulates another environment taking over a: it puts that environment's mark on a, with session.
+func takeOverAs(t *testing.T, f *ingressFixture, env scope.ID, a cloudflare.AccessApp, session string) {
+	t.Helper()
+	spec := a.AccessAppSpec
+	spec.Name, spec.SessionDuration = cloudflare.AccessName(env, "app", a.Destinations[0].URI), session
+	if _, err := f.api.UpdateAccessApp(t.Context(), ingressAccount, a.ID, spec); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func revocationsOf(log []string) []string {
@@ -90,5 +120,59 @@ func TestAccessRevocationFollowsEachWrite(t *testing.T) {
 		if all := revocationsOf(writeLog(f, n)); !slices.Equal(all, []string{"revoke_tokens:" + apps[accessHost].ID}) {
 			t.Errorf("revocations over both runs %q, want the rebound application once", all)
 		}
+	})
+}
+
+// TestAccessRecordedApplicationMustStillBeOurs checks D1 for recorded applications: one that another environment has
+// since marked is never trusted by its recorded ID, replaced, or counted as this environment's user of a policy.
+func TestAccessRecordedApplicationMustStillBeOurs(t *testing.T) {
+	const managed = "Access application for " + accessHost + " is managed by another hosted environment"
+	m := protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com","b@example.com"]}}`, ""), imageApp("api", "family", accessHost))
+	adopted := func(t *testing.T) (*ingressFixture, cloudflare.AccessApp) {
+		w := newAccessWorld(t)
+		w.f.cf.DeleteTunnel(w.tid)
+		seedApps(t, w.f.store, "api")
+		w.otp()
+		p := w.policy("family-manual", emailRule("a@example.com"), emailRule("b@example.com"))
+		a := w.app("manual", accessHost, "168h", p.ID)
+		w.f.applyIngress("adopt", m)
+		if apps, err := w.f.store.AccessApplications(t.Context(), ""); err != nil || len(apps) != 1 || apps[0].Created {
+			t.Fatalf("adoption rows %+v: %v", apps, err)
+		}
+		return w.f, a
+	}
+	for _, tc := range []struct {
+		name    string
+		seed    func(t *testing.T) (*ingressFixture, cloudflare.AccessApp)
+		session string // the other environment's session
+		replace bool
+	}{
+		{"adopted, then marked by another environment with the same settings", adopted, "168h", false},
+		{"adopted, then taken over by another environment, replaced here", adopted, "24h", true},
+		{"created, then taken over by another environment, replaced here", func(t *testing.T) (*ingressFixture, cloudflare.AccessApp) {
+			f := newIngressFixture(t)
+			seedApps(t, f.store, "api")
+			f.applyIngress("create", m)
+			return f, liveApps(t, f)[accessHost]
+		}, "24h", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, a := tc.seed(t)
+			takeOverAs(t, f, otherEnvironment, a, tc.session)
+			n := writeCount(f)
+			expectConflict(t, f, applyAccess(f, "again", m, tc.replace), n, managed)
+		})
+	}
+	t.Run("a recorded sibling marked by another environment is not an own user", func(t *testing.T) {
+		f := newIngressFixture(t)
+		seedApps(t, f.store, "api", "web")
+		both := func(emails string) manifest.Manifest {
+			return protectedManifest(t, accessDecl(`{"family":{"emails":[`+emails+`]}}`, ""), imageApp("api", "family", accessHost), imageApp("web", "family", accessSibling))
+		}
+		f.applyIngress("apply", both(`"a@example.com","b@example.com"`))
+		takeOverAs(t, f, otherEnvironment, liveApps(t, f)[accessSibling], "168h")
+		n := writeCount(f)
+		op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "narrow", App: "api", Version: apiFirst, Manifest: both(`"a@example.com"`)}})
+		expectConflict(t, f, op, n, "access policy family is shared with an application Kedgr does not manage")
 	})
 }

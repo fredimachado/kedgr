@@ -408,19 +408,50 @@ func (p *accessPlanner) adoptablePolicy(wants []RouteWant, desired cloudflare.Ac
 // onlyOwnUsers reports whether every live application using policy id is one this environment recorded or marked, so
 // changing the policy changes no one else's authorization.
 func (p *accessPlanner) onlyOwnUsers(id string) bool {
-	recorded := map[string]bool{}
+	recorded := map[string]state.AccessApplication{}
 	for _, row := range p.appRows {
-		recorded[row.AppID] = true
+		recorded[row.AppID] = row
 	}
 	for _, a := range p.inv.Apps {
 		if !usesPolicy(a, id) {
 			continue
 		}
-		if other, ok := cloudflare.AccessManagedBy(a.Name); !recorded[a.ID] && (!ok || other != p.id) {
+		if row, ok := recorded[a.ID]; ok {
+			if !p.stillOurs(row, &a) {
+				return false
+			}
+			continue
+		}
+		if other, ok := cloudflare.AccessManagedBy(a.Name); !ok || other != p.id {
 			return false
 		}
 	}
 	return true
+}
+
+// stillOurs reports whether live is still the application row records: the recorded ID, carrying exactly this
+// environment's mark for the hostname when Kedgr created or took it over, and no Kedgr mark when Kedgr adopted it. Another
+// environment may have marked it since (D1); then it is never trusted by its recorded ID.
+func (p *accessPlanner) stillOurs(row state.AccessApplication, live *cloudflare.AccessApp) bool {
+	if live == nil || live.ID != row.AppID {
+		return false
+	}
+	if row.Created {
+		return live.Name == cloudflare.AccessName(p.id, "app", row.Hostname)
+	}
+	return unmarked(live.Name)
+}
+
+// notOurs is the conflict of a recorded application that is no longer this environment's.
+func (p *accessPlanner) notOurs(row state.AccessApplication, live cloudflare.AccessApp) string {
+	subject := "Access application for " + row.Hostname
+	if other, ok := cloudflare.AccessManagedBy(live.Name); ok && other != p.id {
+		return subject + " is managed by another hosted environment"
+	}
+	if row.Created {
+		return subject + " no longer carries Kedgr's name"
+	}
+	return subject + " was adopted and now carries a Kedgr name"
 }
 
 func usesPolicy(a cloudflare.AccessApp, id string) bool {
@@ -493,8 +524,8 @@ func (p *accessPlanner) app(w RouteWant, policy accessPolicyStep) {
 		step.Previous = &row
 		if step.Live = p.liveApp(row.AppID); step.Live != nil {
 			switch {
-			case row.Created && step.Live.Name != mark:
-				p.conflict("Access application for " + host + " no longer carries Kedgr's name")
+			case !p.stillOurs(row, step.Live):
+				p.conflict(p.notOurs(row, *step.Live))
 			case row.Created:
 				owned()
 			case p.appMatches(*step.Live, host, policyID):
