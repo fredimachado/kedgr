@@ -1295,3 +1295,130 @@ func TestConnectLostAnswerAndFailureRequireSecretNameAndRevision(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareConnectRefusesAccessManifestAndState(t *testing.T) {
+	const accessManifest = `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+    access:
+      login: [onetimepin]
+      policies:
+        team:
+          emails: [ops@example.com]
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+        access: team
+`
+	const accessPrepManifest = `project: shop
+network: shop
+ingress:
+  cloudflare:
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+    access:
+      login: [onetimepin]
+      policies:
+        team:
+          emails: [ops@example.com]
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+        access: team
+`
+
+	t.Run("manifest with ingress.cloudflare.access fails closed at preflight in dry-run and real connect", func(t *testing.T) {
+		for _, mode := range []struct {
+			name string
+			args []string
+		}{
+			{name: "dry-run", args: []string{"--dry-run", "--json"}},
+			{name: "connect", args: []string{"--confirm", "shop/prod", "--json"}},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				cfg, fake, _ := connectFixture(t, agent, accessManifest, func(f *cftest.OAuthFake) {
+					f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+				})
+				beforeCalls := len(fake.Calls())
+				args := append([]string{"--context", "shop/prod", "--config", cfg}, mode.args...)
+				var out, errs bytes.Buffer
+				code := runCloudflareConnect(args, &out, &errs)
+				if code != 1 {
+					t.Fatalf("%s with Access manifest exit=%d, want 1 (out=%q err=%q)", mode.name, code, out.String(), errs.String())
+				}
+				if !strings.Contains(errs.String(), "Cloudflare Access") {
+					t.Fatalf("%s expected Cloudflare Access refusal diagnostic, got err=%q", mode.name, errs.String())
+				}
+				if len(fake.Calls()[beforeCalls:]) != 0 || len(agent.secretPosts) != 0 {
+					t.Fatalf("%s with Access manifest sent provider/install calls: cf=%d posts=%d",
+						mode.name, len(fake.Calls()[beforeCalls:]), len(agent.secretPosts))
+				}
+			})
+		}
+	})
+
+	t.Run("manifest with ingress.cloudflare.access and omitted account_id fails closed at preflight", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, accessPrepManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("Access prep dry-run exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if !strings.Contains(errs.String(), "Cloudflare Access") {
+			t.Fatalf("expected Cloudflare Access refusal diagnostic, got err=%q", errs.String())
+		}
+		if len(fake.Calls()[beforeCalls:]) != 0 || len(agent.secretPosts) != 0 {
+			t.Fatalf("Access prep dry-run sent provider/install calls: cf=%d posts=%d",
+				len(fake.Calls()[beforeCalls:]), len(agent.secretPosts))
+		}
+	})
+
+	t.Run("environment with outstanding access dependency refuses connect to prevent downgrade", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		agent.credential.Mode = "manual"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.AppliedAccountID = "acct-shop"
+		agent.credential.Dependencies = []string{"access", "ingress"}
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("connect with access dependency exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if !strings.Contains(errs.String(), "Cloudflare Access") {
+			t.Fatalf("expected Cloudflare Access refusal diagnostic, got err=%q", errs.String())
+		}
+		if len(fake.Calls()[beforeCalls:]) != 0 || len(agent.secretPosts) != 0 {
+			t.Fatalf("connect with access dependency sent provider/install calls: cf=%d posts=%d",
+				len(fake.Calls()[beforeCalls:]), len(agent.secretPosts))
+		}
+	})
+}

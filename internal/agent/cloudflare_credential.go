@@ -745,8 +745,39 @@ func cloudflareDependencies(ctx context.Context, s *state.Store) (deps []string,
 	if _, hasTunnelToken := secretMap[manifest.TunnelTokenSecret]; hasTunnelToken {
 		deps = append(deps, "tunnel_token")
 	}
+	hasAccess, err := hasOutstandingCloudflareAccess(ctx, s)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if hasAccess {
+		deps = append(deps, "access")
+	}
 	slices.Sort(deps)
 	return deps, requiredZones, ingress, secretMap, nil
+}
+
+func hasOutstandingCloudflareAccess(ctx context.Context, s *state.Store) (bool, error) {
+	intents, err := s.AccessIntents(ctx, "")
+	if err != nil {
+		return false, err
+	}
+	for _, intent := range intents {
+		if intent.Policy != "" {
+			return true, nil
+		}
+	}
+	apps, err := s.AccessApplications(ctx, "")
+	if err != nil {
+		return false, err
+	}
+	if len(apps) > 0 {
+		return true, nil
+	}
+	policies, err := s.AccessPolicies(ctx)
+	if err != nil {
+		return false, err
+	}
+	return len(policies) > 0, nil
 }
 
 func validateCandidateMetadata(meta api.CloudflareTokenMetadata, secretValue string) (state.CloudflareToken, *api.CloudflareTokenMetadata, error) {

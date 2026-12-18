@@ -1161,3 +1161,54 @@ func TestCloudflareCredentialStatusKeptTunnel(t *testing.T) {
 		t.Fatalf("Dependencies = %v, want empty when only kept_tunnel is present", stPresent.Dependencies)
 	}
 }
+
+func TestCloudflareCredentialReportsAccessDependency(t *testing.T) {
+	e := newCFTestEnv(t, false)
+	ctx := context.Background()
+
+	op, _, err := e.f.s.Admit(ctx, state.Admission{
+		RequestID:     "access-dep-test",
+		ActorID:       "admin",
+		ActorName:     "human",
+		Kind:          "ingress",
+		PublicRequest: []byte(`{}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Public (empty-policy) intent alone does not count as an Access dependency.
+	if err := e.f.s.SetAccessIntents(ctx, op.ID, []state.AccessIntent{
+		{Hostname: "public.example.com", App: "web", Role: "main", Policy: ""},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wPublic := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
+	if wPublic.Code != http.StatusOK {
+		t.Fatalf("GET cloudflare/credential: %d %s", wPublic.Code, wPublic.Body.String())
+	}
+	var stPublic api.CloudflareCredentialStatus
+	if err := strictjson.Unmarshal(wPublic.Body.Bytes(), &stPublic); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(stPublic.Dependencies, "access") {
+		t.Fatalf("empty public Access intent must not report access dependency: %v", stPublic.Dependencies)
+	}
+
+	// Protected Access intent reports "access" dependency.
+	if err := e.f.s.SetAccessIntents(ctx, op.ID, []state.AccessIntent{
+		{Hostname: "priv.example.com", App: "web", Role: "main", Policy: "team"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wProtected := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
+	if wProtected.Code != http.StatusOK {
+		t.Fatalf("GET cloudflare/credential: %d %s", wProtected.Code, wProtected.Body.String())
+	}
+	var stProtected api.CloudflareCredentialStatus
+	if err := strictjson.Unmarshal(wProtected.Body.Bytes(), &stProtected); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(stProtected.Dependencies, "access") {
+		t.Fatalf("protected Access intent must report access dependency, got %v", stProtected.Dependencies)
+	}
+}

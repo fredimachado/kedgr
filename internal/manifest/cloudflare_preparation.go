@@ -17,6 +17,7 @@ type CloudflarePreparation struct {
 	Overlay        string
 	Hosts          []string
 	DNS            bool
+	Access         bool
 }
 
 // PrepareCloudflare validates an effective manifest with placeholders only for
@@ -66,6 +67,7 @@ func PrepareCloudflare(dir, env string) (CloudflarePreparation, error) {
 		prep.AccountID = m.Ingress.Cloudflare.AccountID
 	}
 	prep.DNS = m.Ingress.Cloudflare.DNS == nil || *m.Ingress.Cloudflare.DNS
+	prep.Access = m.Ingress.Cloudflare.Access != nil
 	prep.Hosts = PublishedHostnames(m)
 	return prep, nil
 }

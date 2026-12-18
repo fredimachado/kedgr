@@ -81,6 +81,14 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 		plan.existingTokenID = target.status.Current.ID
 	}
 
+	// Temporary compatibility guard until PR D adds Cloudflare Access token provisioning:
+	// fail closed before OAuth lookup or token creation when Access is configured or active.
+	if (target.prep != nil && target.prep.Access) ||
+		(target.loaded != nil && target.loaded.Manifest.Ingress != nil && target.loaded.Manifest.Ingress.Cloudflare != nil && target.loaded.Manifest.Ingress.Cloudflare.Access != nil) ||
+		slices.Contains(target.status.Dependencies, "access") {
+		return cloudflarePlan{}, errors.New("environments that use Cloudflare Access are not yet supported by kedgr cloudflare connect; use kedgr secret set with a manual token until Access provisioning is supported")
+	}
+
 	if target.prep != nil {
 		return planCloudflarePreparation(ctx, target, f, plan)
 	}

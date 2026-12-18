@@ -668,7 +668,7 @@ func safeCloudflareDependencies(deps []string) []string {
 	seenUnknown := false
 	for _, dep := range deps {
 		switch dep {
-		case "ingress", "routes", "connector", "tunnel_token":
+		case "ingress", "routes", "connector", "tunnel_token", "access":
 			out = append(out, dep)
 		default:
 			if !seenUnknown {
