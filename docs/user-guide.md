@@ -2873,19 +2873,26 @@ provider, automatic identity selection and the reusable policy attached.
 Use Go duration units, such as `1h30m`, not days. This sets each application's
 session, without a policy duration override. The global login session covers
 opening another protected app and can be shorter; Kedgr never changes it.
-`ingress status` reports `access_session`, `global_session` and
-`global_session_shorter`, plus each route's `access` and `access_session`.
+`ingress status` reads session data only while a protected intent exists.
+Its top-level `access_session` and `global_session` describe the application
+and global sessions; `global_session_shorter` appears only when true.
+All three are empty and omitted from JSON with no protected intent.
+A route includes `access` and `access_session` only when it has a recorded
+Access application; public routes omit both.
 Text output notes when the global login is shorter. Unavailable Cloudflare
-data is reported as unavailable, not a guessed duration. Session reads occur
-only while a protected intent exists.
+data is reported as unavailable, not a guessed duration.
 
 The API token additionally needs *Access: Apps and Policies: Edit* and
 *Access: Organizations, Identity Providers, and Groups: Edit* on the account,
 even with `dns: false`. Interactive `kedgr secret set CF_API_TOKEN -e <env>`
 includes these permissions in its token-form link when Access is configured.
 CLI and agent preflight use GET requests to check readability. They cannot
-prove Edit rights. A 401/403 on a required Access write produces a fixed
+prove Edit rights. A 401/403 while creating the identity provider or creating
+or updating a policy or application stops Access preparation with a fixed
 permission refusal before any tunnel configuration PUT or DNS mutation.
+A refused cleanup delete during unprotection or removal leaves completed
+rule and DNS changes in place. The application or policy stays recorded,
+so the next run retries its deletion after the token is fixed.
 
 Within a publication, Kedgr prepares all required Access resources before
 writing tunnel configuration or DNS, including a mix of public and protected
@@ -2909,10 +2916,11 @@ The publication boundary depends on the entry path:
 | Compose handoff start | Skips publication. Do not rely on handoff to reconcile Access. |
 | Rollback | Reconciles the selected release's routes with current live policy membership. It never updates an existing policy. A missing policy uses the current settings definition. The session comes from stored environment ingress, falling back to current settings, then `168h`. |
 
-Dry runs, release field diffs and approval previews say `<hostname> becomes
-public` when protection is removed. Takeover and re-login decisions also
-appear in previews. Ingress, remove and destroy plans carry `notes` and an
-`access_digest`, used to compare Access decisions. A held approval is refused
+Release field diffs show declared protection changes, such as a hostname
+becoming public or changing policy. Dry-run and approval previews show those
+changes plus takeover and re-login decisions from live planning.
+Ingress, remove and destroy plans carry `notes` and an `access_digest`, used
+to compare Access decisions. A held approval is refused
 when its Access decisions change.
 
 Removing an email, domain or live group include from a managed policy

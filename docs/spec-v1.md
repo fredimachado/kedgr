@@ -604,9 +604,10 @@ mutations. It survives restart independently of completed routes and the app
 release, including after `ingress apply`. A failed public-to-protected
 publication can leave the old public route serving with the new release
 deployed. It needs immediate attention: fix the cause and redeploy or apply
-ingress. Dry runs, field diffs and approvals warn when a hostname becomes
-public, when takeover is required and when users must log in again. Ingress,
-remove and destroy plans retain `notes` and an `access_digest`;
+ingress. Release field diffs show declared protection changes, such as a
+hostname becoming public or changing policy. Dry-run and approval previews
+show those changes plus takeover and re-login decisions from live planning.
+Ingress, remove and destroy plans retain `notes` and an `access_digest`;
 changed Access decisions invalidate held approvals.
 
 - **`kedgr ingress apply -e prod`** creates or repairs the tunnel, deploys the connector, and reconciles routes and DNS records for deployed apps with the manifest. An app without an applied release contributes no routes. Run it once per environment, and again to change the connector's image, replicas or placement. Switching between `every_server: true` and a fixed replica count (in either direction) cannot update the Swarm service in place, so `ingress apply` replaces the connector (removes the old service, waits for its tasks to stop, forgets its binding and creates the new service), leaving the tunnel briefly down; the plan and dry run report `connector replaced: switching between every_server and a fixed replica count restarts it, so the tunnel is briefly down`.
@@ -658,8 +659,12 @@ Access additionally requires account *Access: Apps and Policies Edit* and
 *Access: Organizations, Identity Providers, and Groups Edit*, including with
 `dns: false`. Interactive `secret set` adds both to the token-form link when
 Access is configured. CLI and agent GET preflight prove readability, not Edit
-rights. A 401/403 on a required Access write gives the corresponding fixed
-permission refusal before tunnel configuration or DNS publication.
+rights. A 401/403 while creating the identity provider or creating
+or updating a policy or application stops Access preparation with a fixed
+permission refusal before any tunnel configuration PUT or DNS mutation.
+A refused cleanup delete during unprotection or removal leaves completed
+rule and DNS changes in place. The application or policy stays recorded,
+so the next run retries its deletion after the token is fixed.
 Environments using Access currently need a manual token through `secret set`;
 Cloudflare sign-in does not request these permissions.
 
@@ -674,10 +679,13 @@ Cloudflare sign-in does not request these permissions.
 
 ### Health
 
-While protected intent exists, `ingress status` reads the global session and
-reports `access_session`, `global_session`, `global_session_shorter` and each
-route's `access` and `access_session`. Text output notes a shorter global login,
-which can require another login when opening a different app. Unavailable
+`ingress status` reads session data only while a protected intent exists.
+Its top-level `access_session` and `global_session` describe the application
+and global sessions; `global_session_shorter` appears only when true.
+All three are empty and omitted from JSON with no protected intent.
+A route includes `access` and `access_session` only when it has a recorded
+Access application; public routes omit both. Text output notes a shorter global
+login, which can require another login when opening a different app. Unavailable
 Cloudflare data is reported as unavailable, without inventing a duration.
 
 The built-in `ingress_access` doctor and monitor check is critical for a

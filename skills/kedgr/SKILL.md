@@ -425,7 +425,13 @@ successful unprotection through `ingress apply` clears it. During a running
 operation health is unknown; a manual lock does not suspend it.
 
 Within a publication, Access preparation precedes tunnel configuration and
-DNS writes. Normal image deploy publishes after its verified release barrier
+DNS writes. A 401/403 while creating the identity provider or creating
+or updating a policy or application stops Access preparation with a fixed
+permission refusal before any tunnel configuration PUT or DNS mutation.
+A refused cleanup delete during unprotection or removal leaves completed
+rule and DNS changes in place. The application or policy stays recorded,
+so the next run retries its deletion after the token is fixed.
+Normal image deploy publishes after its verified release barrier
 and rollout/readiness checks. Normal Compose deploy publishes after `up`
 and its readiness hold, which without a health check does not prove the port
 answers. Image and Compose adoption publish after checks and bindings,
@@ -440,8 +446,10 @@ Rollback uses current live policy membership without updating an existing
 policy. Missing policies use current settings. Its session comes from stored
 environment ingress, then current settings, then `168h`.
 
-Read public-transition, takeover and re-login notices in dry runs, field diffs
-and approvals. Removing an include revokes all applications using that policy,
+Release field diffs show declared protection changes, such as a hostname
+becoming public or changing policy. Dry-run and approval previews show those
+changes plus takeover and re-login decisions from live planning.
+Removing an include revokes all applications using that policy,
 including outside the deployment; a rebind missing any old include revokes
 that app. Pure additions and reordering do not revoke. Changed Access decisions
 invalidate held approvals; plans carry an `access_digest` for that comparison.
@@ -451,7 +459,8 @@ Editing an adopted policy conflicts. Admin `--replace-existing` takes over a
 differing unmarked application in place, making it owned and deletable; it
 cannot discard additional destinations or override another environment's mark.
 Unmarked reusable policies are never edited or deleted. Removing protection
-updates the rule before deleting an owned app; failure leaves the app intact.
+updates the rule before deleting an owned app; a failed rule update leaves
+the app intact.
 Dropped hostnames, `remove`, `destroy` and removing managed ingress settle
 owned route and DNS work before deleting owned apps, then unused owned policies.
 Adopted objects, policies still used by retained or external apps, other
