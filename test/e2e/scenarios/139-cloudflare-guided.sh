@@ -329,7 +329,7 @@ setup_failure() {
 for mode in signin saved manual later; do
   en="$ENVN-setup-$mode"
   mkdir -p "$work/$en" || die "create setup manifest directory"
-  cp "$work/$ENVN-later/kedgr.yml" "$work/$en/kedgr.yml" || die "prepare setup manifest"
+  sed "s/^network:.*/network: $PROJECT-$en/" "$work/$ENVN-later/kedgr.yml" >"$work/$en/kedgr.yml" || die "prepare setup manifest"
   script="$work/setup-$mode.json"; if [ "$mode" = saved ]; then script="$work/setup-signin.json"; fi
   CI= "$TUI_BIN" --command "$CF_CLI_BIN setup -e $en --host ops@$server --listen $ip:7710 --manifest-dir $work/$en --config $setup_cfg" \
     --size 300x100 --script "$script" --out "$work/setup-$mode" --timeout 180s \
@@ -364,7 +364,9 @@ cat >"$work/setup-redirected.json" <<'JSON'
 JSON
 CI= "$TUI_BIN" --command "$CF_CLI_BIN setup -e $ENVN --listen $ip:7710 --manifest-dir $work/manifest --config $setup_cfg > $work/setup-redirected.out" --size 300x100 --script "$work/setup-redirected.json" --out "$work/setup-redirected" --timeout 180s >"$work/setup-redirected-driver.log" 2>&1 || die "redirected setup prompted"
 d exec "$server" touch /run/cf139-fail-once || die "prepare single activation failure"
-"$CF_CLI_BIN" setup -e "$ENVN-setup-failed" --host "ops@$server" --listen "$ip:7710" --manifest-dir "$work/$ENVN-setup-later" --config "$setup_cfg" >"$work/setup-failed.out" 2>"$work/setup-failed.err" </dev/null
+mkdir -p "$work/setup-failed-manifest" || die "create failed activation manifest directory"
+sed "s/^network:.*/network: $PROJECT-$ENVN-setup-failed/" "$work/$ENVN-later/kedgr.yml" >"$work/setup-failed-manifest/kedgr.yml" || die "prepare failed activation manifest"
+"$CF_CLI_BIN" setup -e "$ENVN-setup-failed" --host "ops@$server" --listen "$ip:7710" --manifest-dir "$work/setup-failed-manifest" --config "$setup_cfg" >"$work/setup-failed.out" 2>"$work/setup-failed.err" </dev/null
 code=$?; expect_code "failed activation never signs in" 1 "$code" "setup did not report activation failure"
 grep -Eq 'failed.*service|service.*failed' "$work/setup-failed.out" || die "fixture did not fail at activation"
 calls_after=$(curl_local -f "http://$addr/_fake/calls" | jq '[.[]|select(.Operation=="authorize" or .Operation=="exchange" or .Operation=="refresh" or .Operation=="tokens_create")]') || die "read setup automation calls"
