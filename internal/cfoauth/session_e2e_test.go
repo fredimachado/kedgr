@@ -4,6 +4,7 @@ package cfoauth
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -108,7 +110,35 @@ func seedExpiredFileSession(t *testing.T, fake *cftest.OAuthFake, srvURL, dir, s
 	}
 }
 
-func startSessionHelper(t *testing.T, srvURL, dir, service, clientID string, interruptBeforeSave bool) (*exec.Cmd, *bufio.Reader, *strings.Builder) {
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type sessionHelper struct {
+	cmd    *exec.Cmd
+	lines  chan string
+	done   chan error
+	stderr *lockedBuffer
+
+	mu     sync.Mutex
+	waited bool
+	err    error
+}
+
+func startSessionHelper(t *testing.T, srvURL, dir, service, clientID string, interruptBeforeSave bool) *sessionHelper {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestCloudflareSessionHelperProcess$")
 	env := append(os.Environ(),
@@ -126,28 +156,101 @@ func startSessionHelper(t *testing.T, srvURL, dir, service, clientID string, int
 	if err != nil {
 		t.Fatalf("StdoutPipe: %v", err)
 	}
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
+	stderr := &lockedBuffer{}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start helper: %v", err)
 	}
-	return cmd, bufio.NewReader(stdout), &stderr
+
+	h := &sessionHelper{
+		cmd:    cmd,
+		lines:  make(chan string, 8),
+		done:   make(chan error, 1),
+		stderr: stderr,
+	}
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			h.lines <- strings.TrimSpace(sc.Text())
+		}
+		close(h.lines)
+		h.done <- cmd.Wait()
+	}()
+	t.Cleanup(func() { h.cleanup(t) })
+	return h
 }
 
-func readHelperLine(t *testing.T, r *bufio.Reader) string {
+func (h *sessionHelper) readLine(t *testing.T) string {
 	t.Helper()
-	ch := make(chan string, 1)
-	go func() {
-		line, _ := r.ReadString('\n')
-		ch <- strings.TrimSpace(line)
-	}()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
 	select {
-	case line := <-ch:
+	case line, ok := <-h.lines:
+		if !ok {
+			return ""
+		}
 		return line
-	case <-time.After(15 * time.Second):
-		t.Fatal("timed out waiting for helper output")
+	case <-timer.C:
+		t.Fatalf("timed out waiting for helper output (stderr %q)", h.stderr.String())
 		return ""
 	}
+}
+
+func (h *sessionHelper) wait(t *testing.T) error {
+	t.Helper()
+	h.mu.Lock()
+	if h.waited {
+		err := h.err
+		h.mu.Unlock()
+		return err
+	}
+	h.mu.Unlock()
+
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-h.done:
+		h.mu.Lock()
+		h.waited = true
+		h.err = err
+		h.mu.Unlock()
+		return err
+	case <-timer.C:
+		h.cleanup(t)
+		t.Fatalf("timed out waiting for helper exit (stderr %q)", h.stderr.String())
+		return errors.New("helper exit timeout")
+	}
+}
+
+func (h *sessionHelper) cleanup(t *testing.T) {
+	t.Helper()
+	h.mu.Lock()
+	if h.waited {
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+
+	select {
+	case err := <-h.done:
+		h.mu.Lock()
+		h.waited = true
+		h.err = err
+		h.mu.Unlock()
+		return
+	default:
+	}
+
+	if h.cmd.Process != nil {
+		if err := h.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Logf("kill helper: %v", err)
+		}
+	}
+	err := <-h.done
+	h.mu.Lock()
+	h.waited = true
+	h.err = err
+	h.mu.Unlock()
 }
 
 func TestCloudflareRefreshAcrossProcesses(t *testing.T) {
@@ -160,39 +263,38 @@ func TestCloudflareRefreshAcrossProcesses(t *testing.T) {
 	seedExpiredFileSession(t, fake, srv.URL, dir, service, clientID)
 
 	// Arm a fake barrier on refresh so Process 1 holds the session file lock while Process 2 starts and waits.
+	// defer runs before t.Cleanup so any failure releases the barrier before helpers are terminated and waited on.
 	_, barrier := fake.ArmBarrier(cftest.OAuthFault{Operation: "refresh", Phase: "before", ClientID: clientID})
 	defer barrier.Release()
 
 	beforeCalls := len(fake.Calls())
-	cmd1, r1, err1 := startSessionHelper(t, srv.URL, dir, service, clientID, false)
-	defer func() { _ = cmd1.Wait() }()
+	h1 := startSessionHelper(t, srv.URL, dir, service, clientID, false)
 
-	if line := readHelperLine(t, r1); line != "ACQUIRING_ACCESS" {
-		t.Fatalf("proc1 unexpected start line %q (stderr %q)", line, err1.String())
+	if line := h1.readLine(t); line != "ACQUIRING_ACCESS" {
+		t.Fatalf("proc1 unexpected start line %q (stderr %q)", line, h1.stderr.String())
 	}
 	select {
 	case <-barrier.Reached:
 	case <-time.After(15 * time.Second):
-		t.Fatalf("proc1 did not reach refresh barrier (stderr %q)", err1.String())
+		t.Fatalf("proc1 did not reach refresh barrier (stderr %q)", h1.stderr.String())
 	}
 
 	// Start Process 2 while Process 1 holds the lock at the refresh barrier.
-	cmd2, r2, err2 := startSessionHelper(t, srv.URL, dir, service, clientID, false)
-	defer func() { _ = cmd2.Wait() }()
-	if line := readHelperLine(t, r2); line != "ACQUIRING_ACCESS" {
-		t.Fatalf("proc2 unexpected start line %q (stderr %q)", line, err2.String())
+	h2 := startSessionHelper(t, srv.URL, dir, service, clientID, false)
+	if line := h2.readLine(t); line != "ACQUIRING_ACCESS" {
+		t.Fatalf("proc2 unexpected start line %q (stderr %q)", line, h2.stderr.String())
 	}
 
 	// Release Process 1's refresh; Process 1 saves replacement and unlocks; Process 2 reloads it without refreshing.
 	barrier.Release()
 
-	res1 := readHelperLine(t, r1)
-	res2 := readHelperLine(t, r2)
-	if err := cmd1.Wait(); err != nil {
-		t.Fatalf("proc1 failed: %v (out=%q stderr=%q)", err, res1, err1.String())
+	res1 := h1.readLine(t)
+	res2 := h2.readLine(t)
+	if err := h1.wait(t); err != nil {
+		t.Fatalf("proc1 failed: %v (out=%q stderr=%q)", err, res1, h1.stderr.String())
 	}
-	if err := cmd2.Wait(); err != nil {
-		t.Fatalf("proc2 failed: %v (out=%q stderr=%q)", err, res2, err2.String())
+	if err := h2.wait(t); err != nil {
+		t.Fatalf("proc2 failed: %v (out=%q stderr=%q)", err, res2, h2.stderr.String())
 	}
 	if !strings.HasPrefix(res1, "RESULT:OK:") || res1 != res2 {
 		t.Fatalf("subprocesses received different tokens: proc1=%q proc2=%q", res1, res2)
@@ -219,28 +321,25 @@ func TestCloudflareRefreshAfterInterruptedSave(t *testing.T) {
 	seedExpiredFileSession(t, fake, srv.URL, dir, service, clientID)
 
 	// Subprocess 1 exchanges the refresh token at the fake, then exits before writing the replacement to the store.
-	cmd1, r1, err1 := startSessionHelper(t, srv.URL, dir, service, clientID, true)
-	if line := readHelperLine(t, r1); line != "ACQUIRING_ACCESS" {
-		_ = cmd1.Wait()
-		t.Fatalf("proc1 start line %q (stderr %q)", line, err1.String())
+	h1 := startSessionHelper(t, srv.URL, dir, service, clientID, true)
+	if line := h1.readLine(t); line != "ACQUIRING_ACCESS" {
+		t.Fatalf("proc1 start line %q (stderr %q)", line, h1.stderr.String())
 	}
-	if line := readHelperLine(t, r1); line != "INTERRUPTED_BEFORE_SAVE" {
-		_ = cmd1.Wait()
-		t.Fatalf("proc1 did not interrupt before save: %q (stderr %q)", line, err1.String())
+	if line := h1.readLine(t); line != "INTERRUPTED_BEFORE_SAVE" {
+		t.Fatalf("proc1 did not interrupt before save: %q (stderr %q)", line, h1.stderr.String())
 	}
-	if err := cmd1.Wait(); err == nil {
+	if err := h1.wait(t); err == nil {
 		t.Fatal("expected proc1 to exit non-zero on simulated crash")
 	}
 
 	// Subprocess 2 reads the old still-saved session, attempts refresh with the consumed token, and gets ErrInvalidGrant.
-	cmd2, r2, err2 := startSessionHelper(t, srv.URL, dir, service, clientID, false)
-	if line := readHelperLine(t, r2); line != "ACQUIRING_ACCESS" {
-		_ = cmd2.Wait()
-		t.Fatalf("proc2 start line %q (stderr %q)", line, err2.String())
+	h2 := startSessionHelper(t, srv.URL, dir, service, clientID, false)
+	if line := h2.readLine(t); line != "ACQUIRING_ACCESS" {
+		t.Fatalf("proc2 start line %q (stderr %q)", line, h2.stderr.String())
 	}
-	res2 := readHelperLine(t, r2)
-	err := cmd2.Wait()
+	res2 := h2.readLine(t)
+	err := h2.wait(t)
 	if err == nil || res2 != "RESULT:INVALID_GRANT" {
-		t.Fatalf("proc2 result = %q err = %v (stderr %q), want RESULT:INVALID_GRANT", res2, err, err2.String())
+		t.Fatalf("proc2 result = %q err = %v (stderr %q), want RESULT:INVALID_GRANT", res2, err, h2.stderr.String())
 	}
 }
