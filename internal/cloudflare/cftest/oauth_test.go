@@ -590,3 +590,30 @@ func TestOAuthFakeRequiresBearerScheme(t *testing.T) {
 		t.Fatal("invalid authorization wrote a record")
 	}
 }
+
+func TestOAuthFakeStrictlyDecodesTokenCreation(t *testing.T) {
+	f, srv := oauthFixture(t)
+	zone := f.AddAccount("account-a", "Same name").AddZone("example.com")
+	access := loginFake(t, f, srv, "grant-a")["access_token"].(string)
+	policy := `{"effect":"allow","permission_groups":[{"id":"` + ZoneReadGroupID + `"}],"resources":{"com.cloudflare.api.account.zone.` + zone + `":"*"}}`
+	valid := `{"name":"expiry-test","expires_on":"2030-01-01T00:00:00Z","policies":[` + policy + `]}`
+	for _, body := range []string{
+		strings.Replace(valid, "expires_on", "expiresOn", 1),
+		strings.Replace(valid, `"effect":"allow"`, `"effect":"allow","efect":"allow"`, 1),
+		strings.Replace(valid, `"id":"`+ZoneReadGroupID+`"`, `"id":"`+ZoneReadGroupID+`","ID":"`+ZoneReadGroupID+`"`, 1),
+		strings.Replace(valid, `"name":"expiry-test"`, `"name":"expiry-test","name":"duplicate"`, 1),
+	} {
+		status, _ := oauthRequest(t, srv, "POST", "/client/v4/accounts/account-a/tokens", access, body)
+		if status != 400 {
+			t.Errorf("invalid token request was accepted: HTTP %d", status)
+		}
+	}
+	_, listed := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/tokens", access, "")
+	if len(listed["result"].([]any)) != 0 {
+		t.Fatal("invalid token request committed a credential")
+	}
+	status, created := oauthRequest(t, srv, "POST", "/client/v4/accounts/account-a/tokens", access, valid)
+	if status != 200 || created["result"].(map[string]any)["expires_on"] != "2030-01-01T00:00:00Z" {
+		t.Fatal("valid explicit expiry was not preserved")
+	}
+}

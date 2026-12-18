@@ -14,6 +14,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"kedgr/internal/strictjson"
 )
 
 // Synthetic permission IDs have Cloudflare's opaque 32-hex wire shape.
@@ -808,7 +811,9 @@ func (f *OAuthFake) accountTokens(w http.ResponseWriter, r *http.Request, t oaut
 			Policies  []tokenPolicy `json:"policies"`
 			ExpiresOn string        `json:"expires_on"`
 		}
-		if !decode(w, r, &body) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || !utf8.Valid(raw) || strictjson.Unmarshal(raw, &body) != nil {
+			writeFailure(w, 400, 1001, "Bad request body")
 			return
 		}
 		if body.Name == "" || len(body.Name) > 120 || len(body.Policies) == 0 {
