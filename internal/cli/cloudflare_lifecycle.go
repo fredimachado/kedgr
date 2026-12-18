@@ -125,12 +125,16 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	// Build required permissions list: live agent GETs can prove read access only;
 	// write permissions require independent OAuth provider policy verification.
 	needsDNS := len(zones) > 0 || len(st.RequiredZoneIDs) > 0
+	needsAccess := cur.Policy.HasAccessPermissions() || st.AccessRequired || st.AccessOutstanding || slices.Contains(st.Dependencies, "access")
 	required := []string{"token:verify", "tunnel:read", "tunnel:write"}
 	for _, z := range zones {
 		required = append(required, "zone:"+z+":read")
 	}
 	if needsDNS {
 		required = append(required, "dns:write")
+	}
+	if needsAccess {
+		required = append(required, "access_organizations:read", "access_apps:read", "access_organizations:write", "access_apps:write")
 	}
 	res.Required = required
 
@@ -183,6 +187,10 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	for _, z := range zones {
 		classifyRead("zone:"+z+":read", "zone:"+z)
 	}
+	if needsAccess {
+		classifyRead("access_organizations:read", "access_organizations")
+		classifyRead("access_apps:read", "access_apps")
+	}
 	for _, reqZ := range st.RequiredZoneIDs {
 		if !slices.Contains(zones, reqZ) {
 			res.Missing = append(res.Missing, "zone:"+reqZ)
@@ -194,9 +202,12 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	if needsDNS {
 		writePerms = append(writePerms, "dns:write")
 	}
+	if needsAccess {
+		writePerms = append(writePerms, "access_organizations:write", "access_apps:write")
+	}
 	res.recordedSummary = fmt.Sprintf("policy recorded %s (token %s, account %s, %d zone(s))", cur.CreatedAt.UTC().Format(time.RFC3339), cur.ID, cur.AccountID, len(zones))
 
-	prov := verifyManagedTokenWithOAuth(ctx, localAuth, cur, st.RequiredZoneIDs, needsDNS)
+	prov := verifyManagedTokenWithOAuth(ctx, localAuth, cur, st.RequiredZoneIDs, needsDNS, needsAccess)
 	res.providerVerification = prov.state
 	if prov.state == "unchecked_missing_scope" {
 		res.localAuth = "signed_in_missing_scope"
@@ -332,7 +343,7 @@ func inspectLocalCloudflareAuth(ctx context.Context, acquireGrant bool) (localCl
 	}
 }
 
-func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareAuth, cur *api.CloudflareTokenMetadata, requiredZones []string, needsDNS bool) providerTokenComparison {
+func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareAuth, cur *api.CloudflareTokenMetadata, requiredZones []string, needsDNS, needsAccess bool) providerTokenComparison {
 	if !localAuth.ok {
 		return providerTokenComparison{state: "unchecked_offline"}
 	}
@@ -346,7 +357,7 @@ func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareA
 	}
 
 	out := providerTokenComparison{
-		rights: make(map[string]rightVerification, 2),
+		rights: make(map[string]rightVerification, 4),
 	}
 	if liveTok.Status != "active" {
 		out.statusNotActive = true
@@ -380,13 +391,27 @@ func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareA
 				out.policyMismatch = true
 			}
 		}
+		if needsAccess {
+			if cur.Policy.HasAccessPermissions() {
+				out.rights["access_organizations:write"] = rightPresent
+				out.rights["access_apps:write"] = rightPresent
+			} else {
+				out.rights["access_organizations:write"] = rightAbsent
+				out.rights["access_apps:write"] = rightAbsent
+				out.policyMismatch = true
+			}
+		}
 	} else {
 		groups, gErr := opClient.PermissionGroups(ctx, cur.AccountID)
 		tunnelGroupID, hasTunnelGroup := "", false
 		dnsGroupID, hasDNSGroup := "", false
+		accessAppsGroupID, hasAccessAppsGroup := "", false
+		accessOrgsGroupID, hasAccessOrgsGroup := "", false
 		if gErr == nil {
 			tunnelGroupID, hasTunnelGroup = uniqueScopedPermissionGroupID(groups, "Cloudflare Tunnel Write", "com.cloudflare.api.account")
 			dnsGroupID, hasDNSGroup = uniqueScopedPermissionGroupID(groups, "DNS Write", "com.cloudflare.api.account.zone")
+			accessAppsGroupID, hasAccessAppsGroup = uniqueScopedPermissionGroupID(groups, "Access: Apps and Policies Write", "com.cloudflare.api.account")
+			accessOrgsGroupID, hasAccessOrgsGroup = uniqueScopedPermissionGroupID(groups, "Access: Organizations, Identity Providers, and Groups Write", "com.cloudflare.api.account")
 		}
 
 		// Evaluate tunnel:write on the exact account resource.
@@ -405,6 +430,33 @@ func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareA
 			out.rights["tunnel:write"] = rightAbsent
 		default:
 			out.rights["tunnel:write"] = rightUnchecked
+		}
+
+		if needsAccess {
+			switch {
+			case hasAccessOrgsGroup:
+				if slices.Contains(liveAcct, accessOrgsGroupID) {
+					out.rights["access_organizations:write"] = rightPresent
+				} else {
+					out.rights["access_organizations:write"] = rightAbsent
+				}
+			case len(liveAcct) == 0:
+				out.rights["access_organizations:write"] = rightAbsent
+			default:
+				out.rights["access_organizations:write"] = rightUnchecked
+			}
+			switch {
+			case hasAccessAppsGroup:
+				if slices.Contains(liveAcct, accessAppsGroupID) {
+					out.rights["access_apps:write"] = rightPresent
+				} else {
+					out.rights["access_apps:write"] = rightAbsent
+				}
+			case len(liveAcct) == 0:
+				out.rights["access_apps:write"] = rightAbsent
+			default:
+				out.rights["access_apps:write"] = rightUnchecked
+			}
 		}
 
 		// Evaluate dns:write across all required zones.

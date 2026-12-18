@@ -10,10 +10,12 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
+	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/strictjson"
 )
@@ -132,7 +134,11 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 			fmt.Fprintf(out, "\nMigrating existing manual secret %s to a managed Cloudflare credential leaves the external token at Cloudflare untouched and makes no ingress changes.\n", plan.SecretName)
 			prompt = fmt.Sprintf("Migrate %s to a managed Cloudflare credential? [y/N] ", plan.SecretName)
 		case "replace":
-			prompt = fmt.Sprintf("Replace managed Cloudflare credential %s and retire it after verification? [y/N] ", target.status.Current.ID)
+			if plan.additionalConsent {
+				prompt = "Update the managed credential? [y/N] "
+			} else {
+				prompt = fmt.Sprintf("Replace managed Cloudflare credential %s and retire it after verification? [y/N] ", target.status.Current.ID)
+			}
 		}
 		yes, err := cloudflareConfirmFunc(ctx, out, prompt, wantConfirm)
 		if err != nil {
@@ -170,6 +176,8 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		(target.status.SecretName != "" && freshStatus.SecretName != target.status.SecretName) ||
 		!sameSortedStrings(freshStatus.Dependencies, target.status.Dependencies) ||
 		!sameSortedStrings(freshStatus.RequiredZoneIDs, target.status.RequiredZoneIDs) ||
+		freshStatus.AccessOutstanding != target.status.AccessOutstanding ||
+		freshStatus.AccessRequired != target.status.AccessRequired ||
 		freshStatus.Previous != nil
 	if plan.Action == "replace" {
 		if freshStatus.Mode != "managed" || freshStatus.Current == nil || freshStatus.Current.ID != target.status.Current.ID {
@@ -230,14 +238,24 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		}, nil
 	}
 
-	// Step 3-7: Acquire OAuth credential, save attempt, issue once, verify, and install in one request.
+	// Step 3-7: Acquire OAuth credential (running incremental consent once when required),
+	// save attempt, issue once, verify, and install in one request.
 	mgr, err := f.sessionManager()
 	if err != nil {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
 	}
+	if plan.additionalConsent && len(plan.missingScopes) > 0 {
+		if err := authorizeAdditionalCloudflareScopes(ctx, mgr, plan, f, out, errout); err != nil {
+			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "run kedgr cloudflare connect again to authorize the required permissions", cloudflareOutcome{}), err
+		}
+	}
 	grant, err := mgr.Access(ctx)
 	if err != nil {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), errors.New(cloudflareIncompleteSessionMessage(err))
+	}
+	if stillMissing := missingCloudflareScopes(grant.Scopes, requiredCloudflareOAuthScopes(plan.Required.DNS, plan.Required.Access)); len(stillMissing) > 0 {
+		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "authorize the missing Cloudflare scopes ("+strings.Join(stillMissing, ", ")+") and retry", cloudflareOutcome{}),
+			fmt.Errorf("Cloudflare session is still missing required permissions (%s)", strings.Join(stillMissing, ", ")) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	secrets := []string{grant.AccessToken, target.agent.Token, f.confirm}
 
@@ -372,7 +390,7 @@ func issueAndInstallCloudflareCredential(
 	}
 	if _, err := childClient.CheckCredential(ctx, req.policy, req.tunnelName); err != nil {
 		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "verification_failed", "run "+resumeCmd+" to reconcile candidate "+issued.Token.ID, cloudflareOutcome{}),
-			errors.New(redactCloudflareText("new Cloudflare credential capability check failed: "+err.Error(), secrets...))
+			errors.New(redactCloudflareText(cloudflareCandidateCheckErrorMessage(err), secrets...))
 	}
 
 	// Deliver candidate to the agent via askAgent on POST secrets with typed body and redaction.
@@ -445,7 +463,7 @@ func issueAndInstallCloudflareCredential(
 		}, nil
 
 	case http.StatusOK:
-		if validCloudflareInstallReceipt(agentRes.Data, attempt.ID, issued.Token.ID, req.accountID, req.zoneIDs, req.expectedRevision) {
+		if validCloudflareInstallReceipt(agentRes.Data, attempt.ID, issued.Token.ID, req.accountID, req.zoneIDs, req.policy.HasAccessPermissions(), req.expectedRevision) {
 			if req.keepAttemptOnOK {
 				attempt.Phase = cloudflareAttemptPhaseInstalled
 				if err := cloudflareWriteAttempt(attemptDir, attempt); err != nil {
@@ -523,7 +541,7 @@ func statusMatchesCloudflareInstall(st api.CloudflareCredentialStatus, target cl
 
 func statusConfirmsCloudflareInstall(st api.CloudflareCredentialStatus, target cloudflareTarget, accountID string, zoneIDs []string, attempt cloudflareAttempt, tokenID string) bool {
 	return statusMatchesCloudflareInstall(st, target, attempt, tokenID) &&
-		validateInstallChecksOK(tokenID, accountID, zoneIDs, st.Checks)
+		validateInstallChecksOK(tokenID, accountID, zoneIDs, attempt.Policy.HasAccessPermissions(), st.Checks)
 }
 
 func settleLostCloudflareInstall(
@@ -611,7 +629,7 @@ func validCloudflareApprovalID(id string) bool {
 	return true
 }
 
-func validCloudflareInstallReceipt(data []byte, attemptID, tokenID, accountID string, zoneIDs []string, prevRevision int64) bool {
+func validCloudflareInstallReceipt(data []byte, attemptID, tokenID, accountID string, zoneIDs []string, wantAccess bool, prevRevision int64) bool {
 	var reply api.SecretSetResult
 	if err := strictjson.Unmarshal(data, &reply); err != nil {
 		return false
@@ -623,14 +641,14 @@ func validCloudflareInstallReceipt(data []byte, attemptID, tokenID, accountID st
 	if rcpt.TokenID != tokenID || rcpt.AttemptID != attemptID || rcpt.Revision <= prevRevision {
 		return false
 	}
-	return validateInstallChecksOK(tokenID, accountID, zoneIDs, rcpt.Checks)
+	return validateInstallChecksOK(tokenID, accountID, zoneIDs, wantAccess, rcpt.Checks)
 }
 
-func validateInstallChecksOK(tokenID, accountID string, zoneIDs []string, checks []cloudflare.CapabilityCheck) bool {
+func validateInstallChecksOK(tokenID, accountID string, zoneIDs []string, wantAccess bool, checks []cloudflare.CapabilityCheck) bool {
 	if len(checks) == 0 {
 		return false
 	}
-	var hasVerify, hasTunnel bool
+	var hasVerify, hasTunnel, hasAccessOrgs, hasAccessApps bool
 	seenZones := make(map[string]bool, len(zoneIDs))
 	for _, ch := range checks {
 		if ch.State != "ok" {
@@ -652,11 +670,79 @@ func validateInstallChecksOK(tokenID, accountID string, zoneIDs []string, checks
 				return false
 			}
 			seenZones[ch.ResourceID] = true
+		case "access_organizations":
+			if hasAccessOrgs || ch.ResourceID != accountID {
+				return false
+			}
+			hasAccessOrgs = true
+		case "access_apps":
+			if hasAccessApps || ch.ResourceID != accountID {
+				return false
+			}
+			hasAccessApps = true
 		default:
 			return false
 		}
 	}
-	return hasVerify && hasTunnel && len(seenZones) == len(zoneIDs)
+	if !hasVerify || !hasTunnel || len(seenZones) != len(zoneIDs) {
+		return false
+	}
+	if wantAccess && (!hasAccessOrgs || !hasAccessApps) {
+		return false
+	}
+	return true
+}
+
+func cloudflareCandidateCheckErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, cloudflare.ErrAccessOrganizationMissing):
+		return "new Cloudflare credential check failed: Cloudflare Zero Trust organization not found for this account"
+	case errors.Is(err, cloudflare.ErrAccessOrganizationsRefused):
+		return "new Cloudflare credential check failed: Cloudflare refused Access organization or identity provider reads"
+	case errors.Is(err, cloudflare.ErrAccessAppsRefused):
+		return "new Cloudflare credential check failed: Cloudflare refused Access policy or application reads"
+	case errors.Is(err, cloudflare.ErrAccessUnavailable):
+		return "new Cloudflare credential check failed: Cloudflare Access API unavailable"
+	default:
+		return "new Cloudflare credential capability check failed: " + err.Error()
+	}
+}
+
+func authorizeAdditionalCloudflareScopes(ctx context.Context, mgr *cfoauth.Manager, plan cloudflarePlan, f cloudflareFlags, out, errout io.Writer) error {
+	requested := append(slices.Clone(plan.sessionScopes), plan.missingScopes...)
+	requested = append(requested, cfoauth.ScopeOfflineAccess)
+	requested = cfoauth.KnownScopes(requested)
+	loginCtx, cancel := context.WithTimeout(ctx, cloudflareLoginTimeout)
+	defer cancel()
+	info, loginErr := mgr.Login(loginCtx, cfoauth.Authorization{
+		Scopes: requested,
+		Start: func(link string) error {
+			if f.noBrowser {
+				fmt.Fprintf(errout, "Open this link to authorize additional Cloudflare permissions:\n%s\n", link)
+				return nil
+			}
+			if !f.asJSON {
+				fmt.Fprintf(out, "Requested permissions: %s\n", formatCloudflareScopes(requested))
+				fmt.Fprintln(out, "Opening your browser to authorize additional Cloudflare permissions.")
+			}
+			if err := cloudflareBrowserOpener(loginCtx, link); err != nil {
+				fmt.Fprintf(errout, "Could not open your browser automatically. Open this link to continue:\n%s\n", link)
+			}
+			return nil
+		},
+	})
+	if loginErr != nil {
+		if info.State != cfoauth.StateSessionOnly || (!errors.Is(loginErr, cfoauth.ErrStoreUnavailable) && !errors.Is(loginErr, cfoauth.ErrSessionTooLarge)) {
+			if msg := cloudflareLoginErrorMessage(loginErr); msg != "" {
+				return errors.New(msg)
+			}
+			return errors.New("additional Cloudflare authorization failed; try again or run kedgr cloudflare login")
+		}
+	}
+	if missing := missingCloudflareScopes(info.Scopes, plan.missingScopes); len(missing) > 0 {
+		return fmt.Errorf("Cloudflare authorization did not grant required permissions (%s)", strings.Join(missing, ", ")) //nolint:staticcheck // Cloudflare is a proper name.
+	}
+	return nil
 }
 
 func sameSortedStrings(a, b []string) bool {

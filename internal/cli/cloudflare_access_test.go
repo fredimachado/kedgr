@@ -1,0 +1,509 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"kedgr/internal/agentclient"
+	"kedgr/internal/api"
+	"kedgr/internal/cfoauth"
+	"kedgr/internal/cloudflare/cftest"
+	"kedgr/internal/manifest"
+)
+
+const accessProtectedManifest = `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+    access:
+      login:
+        - onetimepin
+      policies:
+        team:
+          emails:
+            - ops@example.com
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+        access: team
+  admin:
+    kind: compose
+    file: admin.compose.yml
+    hostnames:
+      - hostname: admin.example.com
+        service: web
+        port: 80
+        access: team
+`
+
+const accessProtectedDNSOffManifest = `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: false
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+    access:
+      login:
+        - onetimepin
+      policies:
+        team:
+          emails:
+            - ops@example.com
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+        access: team
+`
+
+func writeAccessManifestFixture(t *testing.T, root, yml string) string {
+	t.Helper()
+	kedgrDir := writeManifestFixture(t, root, yml, nil)
+	if strings.Contains(yml, "admin.compose.yml") {
+		if err := os.WriteFile(filepath.Join(kedgrDir, "admin.compose.yml"), []byte("services:\n  web:\n    image: ghcr.io/example/admin\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return kedgrDir
+}
+
+func TestCloudflareProtectedPolicyUsesBothAccountGroups(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+
+	// 1. cloudflareRequirements derives Access from image/Compose manifest config or outstanding state, including DNS-off.
+	dirPublic := writeAccessManifestFixture(t, t.TempDir(), connectBaseManifest)
+	loadedPublic, err := manifest.LoadDetailed(dirPublic, "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirProtected := writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
+	loadedProtected, err := manifest.LoadDetailed(dirProtected, "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirDNSOff := writeAccessManifestFixture(t, t.TempDir(), accessProtectedDNSOffManifest)
+	loadedDNSOff, err := manifest.LoadDetailed(dirDNSOff, "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqPub := cloudflareRequirements(loadedPublic.Manifest, api.CloudflareCredentialStatus{})
+	if !reqPub.DNS || reqPub.Access {
+		t.Fatalf("public DNS manifest requirements = %+v, want DNS=true Access=false", reqPub)
+	}
+	reqProt := cloudflareRequirements(loadedProtected.Manifest, api.CloudflareCredentialStatus{})
+	if !reqProt.DNS || !reqProt.Access {
+		t.Fatalf("protected DNS manifest requirements = %+v, want DNS=true Access=true", reqProt)
+	}
+	reqDNSOff := cloudflareRequirements(loadedDNSOff.Manifest, api.CloudflareCredentialStatus{})
+	if reqDNSOff.DNS || !reqDNSOff.Access {
+		t.Fatalf("DNS-off protected manifest requirements = %+v, want DNS=false Access=true", reqDNSOff)
+	}
+	reqOutstanding := cloudflareRequirements(loadedPublic.Manifest, api.CloudflareCredentialStatus{AccessOutstanding: true})
+	if !reqOutstanding.Access {
+		t.Fatalf("outstanding Access state must retain Access=true, got %+v", reqOutstanding)
+	}
+	reqRequired := cloudflareRequirements(loadedPublic.Manifest, api.CloudflareCredentialStatus{AccessRequired: true})
+	if !reqRequired.Access {
+		t.Fatalf("AccessRequired status must retain Access=true, got %+v", reqRequired)
+	}
+	reqDep := cloudflareRequirements(loadedPublic.Manifest, api.CloudflareCredentialStatus{Dependencies: []string{"access"}})
+	if !reqDep.Access {
+		t.Fatalf("access dependency must retain Access=true, got %+v", reqDep)
+	}
+
+	// 2. OAuth scope derivation uses access.write and access-acct.write, never zone-access.write, and omits them for public envs.
+	pubScopes := requiredCloudflareOAuthScopes(true, false)
+	if slices.Contains(pubScopes, "access.write") || slices.Contains(pubScopes, "access-acct.write") || slices.Contains(pubScopes, "zone-access.write") {
+		t.Fatalf("public OAuth scopes unexpectedly include Access: %v", pubScopes)
+	}
+	protScopes := requiredCloudflareOAuthScopes(false, true)
+	if !slices.Contains(protScopes, "access.write") || !slices.Contains(protScopes, "access-acct.write") {
+		t.Fatalf("protected OAuth scopes missing Access scopes: %v", protScopes)
+	}
+	if slices.Contains(protScopes, "zone-access.write") {
+		t.Fatalf("protected OAuth scopes must never request zone-access.write: %v", protScopes)
+	}
+
+	// 3. Full connect dry-run on DNS-off protected environment resolves both account Access groups and zero zone grants.
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dirDNSOff}); err != nil {
+		t.Fatal(err)
+	}
+	allScopes := []string{
+		cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeAccountAPITokensWrite,
+		cfoauth.ScopeArgoTunnelWrite, cfoauth.ScopeDNSWrite, cfoauth.ScopeAccessWrite, cfoauth.ScopeAccessAcctWrite,
+		cfoauth.ScopeOfflineAccess,
+	}
+	_, _ = setupCloudflareOAuthFixture(t, allScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
+	if code != 0 || errs.Len() != 0 {
+		t.Fatalf("DNS-off protected dry-run exit=%d err=%q out=%q", code, errs.String(), out.String())
+	}
+	var preview cloudflareConnectPreview
+	if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
+		t.Fatalf("decode preview JSON: %v\n%s", err, out.String())
+	}
+	if preview.CredentialPolicy == nil {
+		t.Fatalf("missing credential_policy in preview: %+v", preview)
+	}
+	if len(preview.CredentialPolicy.Policies) != 1 {
+		t.Fatalf("DNS-off protected policy must have only the account policy (no zone grants), got %+v", preview.CredentialPolicy.Policies)
+	}
+	acctPol := preview.CredentialPolicy.Policies[0]
+	if acctPol.Resource != "com.cloudflare.api.account.acct-shop" {
+		t.Fatalf("unexpected policy resource %q", acctPol.Resource)
+	}
+	for _, wantGroup := range []string{cftest.TunnelWriteGroupID, cftest.AccessAccountWriteGroupID, cftest.AccessOrganizationsWriteGroupID} {
+		if !slices.Contains(acctPol.GroupIDs, wantGroup) {
+			t.Fatalf("DNS-off protected account policy missing group %s: %+v", wantGroup, acctPol.GroupIDs)
+		}
+	}
+	if slices.Contains(acctPol.GroupIDs, cftest.AccessZoneWriteGroupID) {
+		t.Fatalf("policy must never include zone-scoped Access homonym: %+v", acctPol.GroupIDs)
+	}
+}
+
+func TestCloudflareAccessIncrementalConsentOnce(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	t.Setenv("CI", "")
+
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	root := t.TempDir()
+	dir := writeAccessManifestFixture(t, root, connectBaseManifest)
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start signed in with standard DNS profile (NO Access scopes).
+	stdScopes, _ := cfoauth.ProfileScopes("dns")
+	fake, _ := setupCloudflareOAuthFixture(t, stdScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	var browserOpens atomic.Int32
+	authURLCh := make(chan string, 4)
+	origBrowser := cloudflareBrowserOpener
+	cloudflareBrowserOpener = func(_ context.Context, link string) error {
+		browserOpens.Add(1)
+		go func() {
+			hc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			r1, err := hc.Get(link)
+			if err != nil {
+				t.Errorf("start URL: %v", err)
+				return
+			}
+			r1.Body.Close()
+			authURL := r1.Header.Get("Location")
+			authURLCh <- authURL
+			parsed, err := url.Parse(authURL)
+			if err != nil {
+				t.Errorf("parse auth URL %q: %v", authURL, err)
+				return
+			}
+			reqScopes := strings.Fields(parsed.Query().Get("scope"))
+			if slices.Contains(reqScopes, "zone-access.write") {
+				t.Errorf("incremental consent requested forbidden zone-access.write: %v", reqScopes)
+			}
+			fake.Configure(cftest.OAuthConfig{
+				ClientID:    parsed.Query().Get("client_id"),
+				GrantID:     "grant-upgraded",
+				RedirectURI: parsed.Query().Get("redirect_uri"),
+				Scopes:      reqScopes,
+				Accounts:    []string{"acct-shop"},
+				ExpiresIn:   3600,
+			})
+			r2, err := hc.Get(authURL)
+			if err != nil {
+				t.Errorf("authorize URL: %v", err)
+				return
+			}
+			r2.Body.Close()
+			cbURL := r2.Header.Get("Location")
+			r3, err := http.Get(cbURL)
+			if err != nil {
+				t.Errorf("callback URL: %v", err)
+				return
+			}
+			r3.Body.Close()
+		}()
+		return nil
+	}
+	t.Cleanup(func() { cloudflareBrowserOpener = origBrowser })
+
+	// 1. Standard public DNS connection requires ZERO reauthorization and requests NO Access scopes.
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+	if code != 0 || errs.Len() != 0 {
+		t.Fatalf("public connect exit=%d err=%q out=%q", code, errs.String(), out.String())
+	}
+	if browserOpens.Load() != 0 {
+		t.Fatalf("public connect unexpectedly opened browser %d time(s)", browserOpens.Load())
+	}
+	firstTokenID := agent.credential.Current.ID
+	if agent.credential.Current.Policy.HasAccessPermissions() {
+		t.Fatalf("public connect token unexpectedly granted Access permissions: %+v", agent.credential.Current.Policy)
+	}
+
+	// 2. Switch manifest to add protected image and Compose hostnames.
+	// Preview must show precisely the two account-wide Access additions and additional consent, with zero mutations/browser opens.
+	writeAccessManifestFixture(t, root, accessProtectedManifest)
+	beforePreviewCalls := len(fake.Calls())
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run"}, &out, &errs)
+	if code != 0 || errs.Len() != 0 {
+		t.Fatalf("upgrade dry-run text exit=%d err=%q out=%q", code, errs.String(), out.String())
+	}
+	previewText := out.String()
+	for _, want := range []string{
+		"Cloudflare credentials need updating.",
+		"Add account-wide permissions",
+		"+ Access Apps and Policies Edit",
+		"+ Access Organizations, Identity Providers, and Groups Edit",
+		"Additional Cloudflare consent is required.",
+	} {
+		if !strings.Contains(previewText, want) {
+			t.Fatalf("upgrade preview missing %q:\n%s", want, previewText)
+		}
+	}
+	if browserOpens.Load() != 0 {
+		t.Fatalf("dry-run opened browser")
+	}
+	if countFakeOp(fake.Calls()[beforePreviewCalls:], "tokens_create") != 0 || len(deletedTokenIDs(fake.Calls()[beforePreviewCalls:])) != 0 {
+		t.Fatalf("dry-run mutated Cloudflare tokens")
+	}
+
+	// JSON preview reports additional_consent and exact missing scopes (never zone-access.write).
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
+	if code != 0 || errs.Len() != 0 {
+		t.Fatalf("upgrade dry-run JSON exit=%d err=%q out=%q", code, errs.String(), out.String())
+	}
+	var previewJSON cloudflareConnectPreview
+	if err := json.Unmarshal(out.Bytes(), &previewJSON); err != nil {
+		t.Fatalf("decode JSON preview: %v\n%s", err, out.String())
+	}
+	if previewJSON.PlannedAction != "replace" || !previewJSON.AdditionalConsent || !previewJSON.AccessRequired {
+		t.Fatalf("unexpected upgrade preview JSON: %+v", previewJSON)
+	}
+	if !slices.Contains(previewJSON.MissingScopes, "access.write") || !slices.Contains(previewJSON.MissingScopes, "access-acct.write") || slices.Contains(previewJSON.MissingScopes, "zone-access.write") {
+		t.Fatalf("unexpected missing_scopes: %v", previewJSON.MissingScopes)
+	}
+
+	// 3. Declining interactive consent opens no browser and changes nothing.
+	origConfirm := cloudflareConfirmFunc
+	t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+	var seenPrompt string
+	cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, want string) (bool, error) {
+		seenPrompt = prompt
+		return false, nil
+	}
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+	if code != 1 {
+		t.Fatalf("declined upgrade exit=%d, want 1", code)
+	}
+	if seenPrompt != "Update the managed credential? [y/N] " {
+		t.Fatalf("upgrade prompt = %q, want %q", seenPrompt, "Update the managed credential? [y/N] ")
+	}
+	if browserOpens.Load() != 0 {
+		t.Fatalf("declined upgrade opened browser")
+	}
+
+	// 4. Accepting consent authorizes ONCE with access.write + access-acct.write, replaces token, and retires old token.
+	cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, want string) (bool, error) {
+		return true, nil
+	}
+	beforeUpgradeCalls := len(fake.Calls())
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+	if code != 0 || errs.Len() != 0 {
+		t.Fatalf("confirmed upgrade exit=%d err=%q out=%q", code, errs.String(), out.String())
+	}
+	if browserOpens.Load() != 1 {
+		t.Fatalf("expected exactly 1 browser authorization for incremental consent, got %d", browserOpens.Load())
+	}
+	authParsed, err := url.Parse(<-authURLCh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authScopes := strings.Fields(authParsed.Query().Get("scope"))
+	if !slices.Contains(authScopes, "access.write") || !slices.Contains(authScopes, "access-acct.write") || slices.Contains(authScopes, "zone-access.write") {
+		t.Fatalf("incremental authorize scopes = %v, want access.write + access-acct.write and no zone-access.write", authScopes)
+	}
+	if agent.credential.Current == nil || agent.credential.Current.ID == firstTokenID || !agent.credential.Current.Policy.HasAccessPermissions() {
+		t.Fatalf("expected replaced Access-capable credential, got %+v", agent.credential)
+	}
+	if agent.credential.Previous != nil {
+		t.Fatalf("expected previous credential retired after verification, got %+v", agent.credential.Previous)
+	}
+	if deletes := deletedTokenIDs(fake.Calls()[beforeUpgradeCalls:]); len(deletes) != 1 || deletes[0] != firstTokenID {
+		t.Fatalf("expected 1 DELETE of previous token %s, got %v", firstTokenID, deletes)
+	}
+
+	// 5. Subsequent equivalent connection is a no-op and does NOT reauthorize.
+	beforeRepeatCalls := len(fake.Calls())
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+	if code != 0 || errs.Len() != 0 {
+		t.Fatalf("repeat equivalent connect exit=%d err=%q out=%q", code, errs.String(), out.String())
+	}
+	if browserOpens.Load() != 1 {
+		t.Fatalf("subsequent equivalent connection reauthorized (%d browser opens)", browserOpens.Load())
+	}
+	if countFakeOp(fake.Calls()[beforeRepeatCalls:], "tokens_create") != 0 {
+		t.Fatalf("subsequent equivalent connection created another token")
+	}
+	var repeatDoc cloudflareConnectOutcomeJSON
+	if err := json.Unmarshal(out.Bytes(), &repeatDoc); err != nil {
+		t.Fatal(err)
+	}
+	if repeatDoc.OutcomeState != "noop" {
+		t.Fatalf("repeat connect state=%q, want noop", repeatDoc.OutcomeState)
+	}
+}
+
+func TestCloudflareAccessInventoryFailurePreventsInstall(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+
+	allScopes := []string{
+		cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeAccountAPITokensWrite,
+		cfoauth.ScopeArgoTunnelWrite, cfoauth.ScopeDNSWrite, cfoauth.ScopeAccessWrite, cfoauth.ScopeAccessAcctWrite,
+		cfoauth.ScopeOfflineAccess,
+	}
+
+	cases := []struct {
+		name        string
+		fault       func(f *cftest.OAuthFake)
+		wantErrPart string
+	}{
+		{
+			name: "missing Zero Trust organization",
+			fault: func(f *cftest.OAuthFake) {
+				f.AddAccount("acct-shop", "Shop").SetOrganization("", "")
+			},
+			wantErrPart: "Zero Trust organization",
+		},
+		{
+			name: "refused organization or identity provider reads",
+			fault: func(f *cftest.OAuthFake) {
+				f.SetFault(cftest.OAuthFault{
+					Operation: "access_identity_providers",
+					AccountID: "acct-shop",
+					Phase:     "before",
+					Mode:      "status",
+					Status:    http.StatusForbidden,
+				})
+			},
+			wantErrPart: "organization or identity provider",
+		},
+		{
+			name: "refused Access policy or application reads",
+			fault: func(f *cftest.OAuthFake) {
+				f.SetFault(cftest.OAuthFault{
+					Operation: "access_apps",
+					AccountID: "acct-shop",
+					Phase:     "before",
+					Mode:      "status",
+					Status:    http.StatusForbidden,
+				})
+			},
+			wantErrPart: "policy or application",
+		},
+		{
+			name: "unavailable Access API",
+			fault: func(f *cftest.OAuthFake) {
+				f.SetFault(cftest.OAuthFault{
+					Operation: "access_policies",
+					AccountID: "acct-shop",
+					Phase:     "before",
+					Mode:      "status",
+					Status:    http.StatusServiceUnavailable,
+				})
+			},
+			wantErrPart: "Access API unavailable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			agent.credential.Mode = "manual"
+			agent.credential.SecretName = "CF_TOKEN"
+			agent.credential.AppliedAccountID = "acct-shop"
+
+			dir := writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
+			cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+			if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+				t.Fatal(err)
+			}
+			fake, _ := setupCloudflareOAuthFixture(t, allScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+				f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+			})
+			tc.fault(fake)
+
+			beforeCalls := len(fake.Calls())
+			var out, errs bytes.Buffer
+			code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+			if code != 1 {
+				t.Fatalf("%s: exit=%d, want 1 (out=%q err=%q)", tc.name, code, out.String(), errs.String())
+			}
+			var doc cloudflareConnectOutcomeJSON
+			if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+				t.Fatalf("%s: decode JSON: %v\n%s", tc.name, err, out.String())
+			}
+			if doc.OutcomeState != "verification_failed" || doc.CredentialInstalled {
+				t.Fatalf("%s: expected verification_failed and not installed, got %+v", tc.name, doc)
+			}
+			if !strings.Contains(errs.String(), tc.wantErrPart) {
+				t.Fatalf("%s: error %q missing distinct category %q", tc.name, errs.String(), tc.wantErrPart)
+			}
+			if len(agent.secretPosts) != 0 || agent.ingressMutations != 0 {
+				t.Fatalf("%s: inventory failure still mutated agent/ingress (posts=%d ingress=%d)", tc.name, len(agent.secretPosts), agent.ingressMutations)
+			}
+			if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+				t.Fatalf("%s: unexpectedly deleted tokens %v", tc.name, deletes)
+			}
+		})
+	}
+}

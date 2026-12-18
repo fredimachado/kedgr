@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"kedgr/internal/agentclient"
+	"kedgr/internal/api"
 	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/manifest"
@@ -32,14 +33,15 @@ type cloudflarePlan struct {
 	ExpiresAt                   *time.Time
 	Revision                    int64
 
-	incomplete       bool
-	incompleteReason string
-	missingScopes    []string
-	preparation      *manifest.CloudflarePreparation
-	snippet          string
-	existingMode     string
-	existingTokenID  string
-	expiryKnown      bool
+	incomplete        bool
+	incompleteReason  string
+	missingScopes     []string
+	additionalConsent bool
+	preparation       *manifest.CloudflarePreparation
+	snippet           string
+	existingMode      string
+	existingTokenID   string
+	expiryKnown       bool
 
 	// Preserve the first access decision without retaining credentials in the plan.
 	sessionErr    error
@@ -63,11 +65,60 @@ type cloudflareConnectPreview struct {
 	ExpiryState         string                       `json:"expiry_state,omitempty"`
 	CredentialRevision  int64                        `json:"credential_revision"`
 	CredentialMode      string                       `json:"credential_mode,omitempty"`
+	AccessRequired      bool                         `json:"access_required,omitempty"`
+	AdditionalConsent   bool                         `json:"additional_consent,omitempty"`
 	Incomplete          bool                         `json:"incomplete,omitempty"`
 	IncompleteReason    string                       `json:"incomplete_reason,omitempty"`
 	MissingScopes       []string                     `json:"missing_scopes,omitempty"`
 	ManifestOverlay     string                       `json:"manifest_overlay,omitempty"`
 	ManifestSnippet     string                       `json:"manifest_snippet,omitempty"`
+}
+
+func manifestHasCloudflareAccess(m *manifest.Manifest) bool {
+	if m == nil {
+		return false
+	}
+	if m.Ingress != nil && m.Ingress.Cloudflare != nil && m.Ingress.Cloudflare.Access != nil {
+		return true
+	}
+	for _, app := range m.Apps {
+		for _, h := range app.Hostnames {
+			if h.Access != nil && *h.Access != "" {
+				return true
+			}
+		}
+		for _, role := range app.Roles {
+			if role.Access != nil && *role.Access != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func cloudflareRequirements(m *manifest.Manifest, status api.CloudflareCredentialStatus) cloudflare.Requirements {
+	var cleanupZones []string
+	if len(status.RequiredZoneIDs) > 0 {
+		cleanupZones = slices.Clone(status.RequiredZoneIDs)
+		slices.Sort(cleanupZones)
+		cleanupZones = slices.Compact(cleanupZones)
+	}
+	dnsEnabled := m != nil && m.Ingress != nil && m.Ingress.Cloudflare != nil &&
+		(m.Ingress.Cloudflare.DNS == nil || *m.Ingress.Cloudflare.DNS)
+	var hosts []string
+	if m != nil {
+		hosts = manifest.PublishedHostnames(m)
+	}
+	needDNS := (dnsEnabled && len(hosts) > 0) || len(cleanupZones) > 0
+	needAccess := manifestHasCloudflareAccess(m) ||
+		status.AccessOutstanding ||
+		status.AccessRequired ||
+		slices.Contains(status.Dependencies, "access")
+	return cloudflare.Requirements{
+		DNS:     needDNS,
+		Access:  needAccess,
+		ZoneIDs: cleanupZones,
+	}
 }
 
 func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cloudflareFlags) (cloudflarePlan, error) {
@@ -83,14 +134,6 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 	}
 	if target.status.Current != nil {
 		plan.existingTokenID = target.status.Current.ID
-	}
-
-	// Temporary compatibility guard until PR D adds Cloudflare Access token provisioning:
-	// fail closed before OAuth lookup or token creation when Access is configured or active.
-	if (target.prep != nil && target.prep.Access) ||
-		(target.loaded != nil && target.loaded.Manifest.Ingress != nil && target.loaded.Manifest.Ingress.Cloudflare != nil && target.loaded.Manifest.Ingress.Cloudflare.Access != nil) ||
-		slices.Contains(target.status.Dependencies, "access") {
-		return cloudflarePlan{}, errors.New("environments that use Cloudflare Access are not yet supported by kedgr cloudflare connect; use kedgr secret set with a manual token until Access provisioning is supported")
 	}
 
 	if target.prep != nil {
@@ -109,12 +152,14 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 	plan.Hosts = hosts
 	plan.SecretName = cf.APITokenSecret
 
-	cleanupZoneIDs := slices.Clone(target.status.RequiredZoneIDs)
-	slices.Sort(cleanupZoneIDs)
-	cleanupZoneIDs = slices.Compact(cleanupZoneIDs)
-
-	needDNS := (dnsEnabled && len(hosts) > 0) || len(cleanupZoneIDs) > 0
-	requiredScopes := requiredCloudflareOAuthScopes(needDNS)
+	baseReq := cloudflareRequirements(target.loaded.Manifest, target.status)
+	cleanupZoneIDs := baseReq.ZoneIDs
+	requiredScopes := requiredCloudflareOAuthScopes(baseReq.DNS, baseReq.Access)
+	inspectionScopes := []string{
+		cfoauth.ScopeAccountSettingsRead,
+		cfoauth.ScopeZoneRead,
+		cfoauth.ScopeAccountAPITokensWrite,
+	}
 
 	rt, rtErr := cloudflareRuntimeProvider()
 	if rtErr != nil {
@@ -144,12 +189,13 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 		}
 		return cloudflarePlan{}, accessErr
 	}
-	if missing := missingCloudflareScopes(grant.Scopes, requiredScopes); len(missing) > 0 {
+	missingAll := missingCloudflareScopes(grant.Scopes, requiredScopes)
+	if missingInspect := missingCloudflareScopes(grant.Scopes, inspectionScopes); len(missingInspect) > 0 {
 		if f.dryRun {
-			reason := "Cloudflare session is missing required permissions (" + strings.Join(missing, ", ") + "); run kedgr cloudflare login."
-			return incompleteCloudflarePlan(plan, cf.AccountID, reason, missing), nil
+			reason := "Cloudflare session is missing required permissions (" + strings.Join(missingAll, ", ") + "); run kedgr cloudflare login."
+			return incompleteCloudflarePlan(plan, cf.AccountID, reason, missingAll), nil
 		}
-		return cloudflarePlan{}, fmt.Errorf("Cloudflare session is missing required permissions (%s); run kedgr cloudflare login", strings.Join(missing, ", ")) //nolint:staticcheck // Cloudflare is a proper name.
+		return cloudflarePlan{}, fmt.Errorf("Cloudflare session is missing required permissions (%s); run kedgr cloudflare login", strings.Join(missingAll, ", ")) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 
 	client := cloudflareAPIClient(rt, grant.AccessToken)
@@ -226,7 +272,7 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 
 	plan.Required = cloudflare.Requirements{
 		DNS:     len(allZoneIDs) > 0,
-		Access:  false,
+		Access:  baseReq.Access,
 		ZoneIDs: allZoneIDs,
 	}
 
@@ -272,6 +318,12 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 		plan.Action = "create"
 		plan.expiryKnown = true
 		plan.Added, plan.Retained = splitFreshGrants(plannedGrants, cleanupOnlySet)
+	}
+	finalRequiredScopes := requiredCloudflareOAuthScopes(plan.Required.DNS, plan.Required.Access)
+	if missing := missingCloudflareScopes(grant.Scopes, finalRequiredScopes); len(missing) > 0 &&
+		plan.Action != "noop" && plan.Action != "unknown" && plan.Action != "resume_required" {
+		plan.missingScopes = missing
+		plan.additionalConsent = true
 	}
 	return plan, nil
 }
@@ -353,9 +405,9 @@ func incompleteCloudflarePlan(plan cloudflarePlan, accountID, reason string, mis
 	return plan
 }
 
-func requiredCloudflareOAuthScopes(needDNS bool) []string {
+func requiredCloudflareOAuthScopes(needDNS, needAccess bool) []string {
 	scopes := []string{"account-settings.read", "zone.read", "account-api-tokens.write"}
-	for _, perm := range cloudflare.Permissions(needDNS, false) {
+	for _, perm := range cloudflare.Permissions(needDNS, needAccess) {
 		if perm.OAuthScope != "" && !slices.Contains(scopes, perm.OAuthScope) {
 			scopes = append(scopes, perm.OAuthScope)
 		}
@@ -742,6 +794,8 @@ func writeCloudflareConnectJSON(out io.Writer, plan cloudflarePlan) error {
 		PlannedExpiry:       plan.ExpiresAt,
 		CredentialRevision:  plan.Revision,
 		CredentialMode:      plan.existingMode,
+		AccessRequired:      plan.Required.Access,
+		AdditionalConsent:   plan.additionalConsent,
 		Incomplete:          plan.incomplete,
 		IncompleteReason:    plan.incompleteReason,
 		MissingScopes:       plan.missingScopes,
@@ -821,9 +875,19 @@ func writeCloudflareConnectText(out io.Writer, plan cloudflarePlan) {
 		fmt.Fprintf(out, "\nPreview incomplete: %s\n", plan.incompleteReason)
 		return
 	}
-	if len(plan.Added) > 0 {
+	if plan.Action == "replace" && plan.additionalConsent {
+		fmt.Fprintln(out, "\nCloudflare credentials need updating.")
+	}
+	accessAdded, otherAdded := splitAddedAccessPermissions(plan.Added)
+	if len(accessAdded) > 0 {
+		fmt.Fprintln(out, "\nAdd account-wide permissions")
+		for _, item := range accessAdded {
+			fmt.Fprintf(out, "  + %s\n", item)
+		}
+	}
+	if len(otherAdded) > 0 {
 		fmt.Fprintln(out, "\nAdded permissions:")
-		for _, item := range plan.Added {
+		for _, item := range otherAdded {
 			fmt.Fprintf(out, "  + %s\n", item)
 		}
 	}
@@ -838,6 +902,9 @@ func writeCloudflareConnectText(out io.Writer, plan cloudflarePlan) {
 		for _, item := range plan.Removed {
 			fmt.Fprintf(out, "  - %s\n", item)
 		}
+	}
+	if plan.additionalConsent {
+		fmt.Fprintln(out, "\nAdditional Cloudflare consent is required.")
 	}
 	switch {
 	case plan.ExpiresAt != nil:
@@ -869,4 +936,18 @@ func cloudflareActionDescription(action string) string {
 	default:
 		return action
 	}
+}
+
+func splitAddedAccessPermissions(added []string) (accessLabels, other []string) {
+	for _, item := range added {
+		switch item {
+		case "Access: Apps and Policies Write (account)":
+			accessLabels = append(accessLabels, "Access Apps and Policies Edit")
+		case "Access: Organizations, Identity Providers, and Groups Write (account)":
+			accessLabels = append(accessLabels, "Access Organizations, Identity Providers, and Groups Edit")
+		default:
+			other = append(other, item)
+		}
+	}
+	return accessLabels, other
 }

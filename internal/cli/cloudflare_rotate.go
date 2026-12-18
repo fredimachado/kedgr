@@ -252,9 +252,13 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	secrets := []string{grant.AccessToken, target.agent.Token, f.confirm}
 
 	needsDNS := len(cur.ZoneIDs) > 0
+	needsAccess := cur.Policy.HasAccessPermissions()
 	requiredScopes := []string{"account-settings.read", "account-api-tokens.write", "argotunnel.write"}
 	if needsDNS {
 		requiredScopes = append(requiredScopes, "zone.read", "dns.write")
+	}
+	if needsAccess {
+		requiredScopes = append(requiredScopes, "access.write", "access-acct.write")
 	}
 	for _, sc := range requiredScopes {
 		if !slices.Contains(grant.Scopes, sc) {
@@ -297,6 +301,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	}
 	reproduced, err := cloudflare.ResolvePolicy(cur.AccountID, cloudflare.Requirements{
 		DNS:     needsDNS,
+		Access:  needsAccess,
 		ZoneIDs: cur.ZoneIDs,
 	}, groups)
 	if err != nil {
@@ -805,7 +810,7 @@ func retireCloudflareTokenForCmd(
 					cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true}),
 				errors.New("active Cloudflare credential identity changed before previous-token deletion")
 		}
-		if !validateInstallChecksOK(freshStatus.Current.ID, freshStatus.Current.AccountID, freshStatus.Current.ZoneIDs, freshStatus.Checks) {
+		if !validateInstallChecksOK(freshStatus.Current.ID, freshStatus.Current.AccountID, freshStatus.Current.ZoneIDs, freshStatus.Current.Policy.HasAccessPermissions(), freshStatus.Checks) {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "verification_failed",
 					"verify replacement credential before retiring "+prev.ID,
 					cloudflareOutcome{Installed: true, RetirementPending: true}),
@@ -940,7 +945,7 @@ func markCloudflareRetiredForCmd(
 			errors.New("token ID does not match the environment's previous Cloudflare credential")
 	}
 	if freshStatus.Mode == "managed" {
-		if freshStatus.Current == nil || !validateInstallChecksOK(freshStatus.Current.ID, freshStatus.Current.AccountID, freshStatus.Current.ZoneIDs, freshStatus.Checks) {
+		if freshStatus.Current == nil || !validateInstallChecksOK(freshStatus.Current.ID, freshStatus.Current.AccountID, freshStatus.Current.ZoneIDs, freshStatus.Current.Policy.HasAccessPermissions(), freshStatus.Checks) {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "mark_retired", "verification_failed",
 					"verify replacement credential before clearing previous credential",
 					cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true}),
