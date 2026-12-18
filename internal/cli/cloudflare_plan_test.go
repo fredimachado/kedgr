@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/cloudflare/cftest"
+	"kedgr/internal/credstore"
 )
 
 func TestCloudflareConnectPrintsMissingManifestFields(t *testing.T) {
@@ -923,3 +924,113 @@ apps:
 		}
 	}
 }
+
+func TestCloudflareDryRunIncompletePreviewOnUnavailableStoreAndRenewal(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	agent := newFakeCloudflareAgent(t, "shop", "prod")
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+		"shop": {"prod": agent.server.URL},
+	})
+	manifestDir := writeManifestFixture(t, t.TempDir(), `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+`, nil)
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("unavailable credential store produces typed incomplete JSON preview", func(t *testing.T) {
+		_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+		prevRT := cloudflareRuntimeProvider
+		cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+			rt, err := prevRT()
+			if err != nil {
+				return rt, err
+			}
+			rt.SessionStore = func(string) (credstore.Store, error) { return unavailableTestStore{}, nil }
+			return rt, nil
+		}
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("unavailable store exit=%d, want 1", code)
+		}
+		var preview cloudflareConnectPreview
+		if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
+			t.Fatalf("expected typed incomplete JSON preview on stdout, got out=%q err=%q (unmarshal: %v)", out.String(), errs.String(), err)
+		}
+		if !preview.Incomplete || preview.PlannedAction != "incomplete" || preview.TargetProject != "shop" || preview.IncompleteReason == "" {
+			t.Fatalf("unexpected incomplete preview: %+v", preview)
+		}
+	})
+
+	t.Run("unavailable token renewal produces typed incomplete JSON preview", func(t *testing.T) {
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		fake, mem := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		mem.expire(t)
+		fake.SetFault(cftest.OAuthFault{
+			Operation: "refresh",
+			Phase:     "before",
+			Mode:      "status",
+			Status:    http.StatusServiceUnavailable,
+		})
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("renewal unavailable exit=%d, want 1", code)
+		}
+		var preview cloudflareConnectPreview
+		if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
+			t.Fatalf("expected typed incomplete JSON preview on stdout, got out=%q err=%q (unmarshal: %v)", out.String(), errs.String(), err)
+		}
+		if !preview.Incomplete || preview.PlannedAction != "incomplete" || preview.IncompleteReason == "" {
+			t.Fatalf("unexpected incomplete preview on renewal failure: %+v", preview)
+		}
+	})
+
+	t.Run("canceled context is preserved as error, not swallowed into incomplete preview", func(t *testing.T) {
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		_, mem := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		mem.expire(t)
+		flags := cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			dryRun:    true,
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := planCloudflareConnection(ctx, target, flags); err == nil {
+			t.Fatal("expected canceled context to return an error instead of an incomplete preview")
+		}
+	})
+}
+
+type unavailableTestStore struct{}
+
+func (unavailableTestStore) Get(credstore.Key) (string, error)    { return "", credstore.ErrUnavailable }
+func (unavailableTestStore) Set(credstore.Key, string) error      { return credstore.ErrUnavailable }
+func (unavailableTestStore) Delete(credstore.Key) (bool, error)   { return false, credstore.ErrUnavailable }
+func (unavailableTestStore) Name() string                         { return "unavailable test store" }
+func (unavailableTestStore) Persistent() bool                     { return false }

@@ -119,7 +119,10 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 	}
 	grant, accessErr := mgr.Access(ctx)
 	if accessErr != nil {
-		if f.dryRun && isCloudflareSessionIncompleteError(accessErr) {
+		if ctx.Err() != nil || errors.Is(accessErr, context.Canceled) {
+			return cloudflarePlan{}, accessErr
+		}
+		if f.dryRun {
 			return incompleteCloudflarePlan(plan, cf.AccountID, cloudflareIncompleteSessionMessage(accessErr), requiredScopes), nil
 		}
 		return cloudflarePlan{}, accessErr
@@ -351,19 +354,12 @@ func missingCloudflareScopes(granted, required []string) []string {
 	return missing
 }
 
-func isCloudflareSessionIncompleteError(err error) bool {
-	return errors.Is(err, cfoauth.ErrNotSignedIn) ||
-		errors.Is(err, cfoauth.ErrInvalidGrant) ||
-		errors.Is(err, cfoauth.ErrAuthorizationFailed) ||
-		errors.Is(err, cfoauth.ErrMissingRequiredScope) ||
-		errors.Is(err, cfoauth.ErrCorruptSession) ||
-		errors.Is(err, cfoauth.ErrPersistenceFailed)
-}
-
 func cloudflareIncompleteSessionMessage(err error) string {
 	switch {
 	case errors.Is(err, cfoauth.ErrNotSignedIn):
 		return "Not signed in to Cloudflare; run kedgr cloudflare login."
+	case errors.Is(err, cfoauth.ErrStoreUnavailable):
+		return "Cloudflare credential store is unavailable; sign in interactively or use manual secret setup."
 	case errors.Is(err, cfoauth.ErrInvalidGrant), errors.Is(err, cfoauth.ErrAuthorizationFailed), errors.Is(err, cfoauth.ErrMissingRequiredScope):
 		return "Cloudflare authorization expired or was refused; run kedgr cloudflare login."
 	case errors.Is(err, cfoauth.ErrCorruptSession):
@@ -371,7 +367,7 @@ func cloudflareIncompleteSessionMessage(err error) string {
 	case errors.Is(err, cfoauth.ErrPersistenceFailed):
 		return "Cloudflare renewed the session but could not save it; run kedgr cloudflare login."
 	default:
-		return "Cloudflare session is unavailable; run kedgr cloudflare login."
+		return "Cloudflare session renewal is unavailable; try again later or run kedgr cloudflare login."
 	}
 }
 
