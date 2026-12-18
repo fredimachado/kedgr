@@ -26,6 +26,10 @@ func cfToken(id, accountID string, zoneIDs []string, expiresAt *time.Time) Cloud
 			GroupIDs: []string{"grp-dns-write", "grp-zone-read"},
 		})
 	}
+	policy := cloudflare.CredentialPolicy{
+		AccountID: accountID,
+		Policies:  policies,
+	}
 	return CloudflareToken{
 		ID:             id,
 		Name:           "kedgr-shop-prod-" + id,
@@ -33,13 +37,10 @@ func cfToken(id, accountID string, zoneIDs []string, expiresAt *time.Time) Cloud
 		ClientID:       "client-test-1",
 		CreatedByKedgr: true,
 		ZoneIDs:        slices.Clone(zoneIDs),
-		Policy: cloudflare.CredentialPolicy{
-			AccountID: accountID,
-			Policies:  policies,
-		},
-		PolicyHash: "hash-" + id,
-		ExpiresAt:  expiresAt,
-		CreatedAt:  time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC),
+		Policy:         policy,
+		PolicyHash:     policy.Hash(),
+		ExpiresAt:      expiresAt,
+		CreatedAt:      time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC),
 	}
 }
 
@@ -941,5 +942,57 @@ func TestCloudflarePolicyMustMatchAccountAndZones(t *testing.T) {
 		Candidate:        validReplacement,
 	}, []byte("val-2")); err != nil {
 		t.Fatalf("valid replacement with matching policy and zones: %v", err)
+	}
+}
+
+func TestCloudflarePolicyHashMustMatchCanonicalPolicy(t *testing.T) {
+	ctx := t.Context()
+	s, _, _ := testStoreEnv(t, "prod")
+	actor := Actor{ID: "admin", Name: "Alice", Remote: "127.0.0.1:1"}
+
+	tok := cfToken("tok-hash", "acct-1", []string{"zone-1"}, nil)
+	otherTok := cfToken("tok-other", "acct-1", []string{"zone-2"}, nil)
+
+	// Install with otherwise valid metadata and a mismatched PolicyHash must fail.
+	badHash := tok
+	badHash.PolicyHash = otherTok.Policy.Hash()
+	if err := s.InstallCloudflareCredential(ctx, actor, CloudflareChange{
+		SecretName:       "CLOUDFLARE_API_TOKEN",
+		ExpectedRevision: 0,
+		AttemptID:        "att-bad-hash",
+		Candidate:        badHash,
+	}, []byte("val-bad-hash")); err == nil {
+		t.Fatal("accepted installation with PolicyHash belonging to a different policy")
+	}
+
+	// Install with the canonical Policy.Hash() succeeds.
+	if err := s.InstallCloudflareCredential(ctx, actor, CloudflareChange{
+		SecretName:       "CLOUDFLARE_API_TOKEN",
+		ExpectedRevision: 0,
+		AttemptID:        "att-good-hash",
+		Candidate:        tok,
+	}, []byte("val-good-hash")); err != nil {
+		t.Fatalf("install with canonical PolicyHash: %v", err)
+	}
+
+	// Tampering only policy_hash in the stored JSON must be rejected on decode.
+	var curRaw []byte
+	if err := s.db.QueryRowContext(ctx, `SELECT current_metadata FROM cloudflare_credentials WHERE env='prod'`).Scan(&curRaw); err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(curRaw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["policy_hash"] = otherTok.Policy.Hash()
+	tampered, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE cloudflare_credentials SET current_metadata=? WHERE env='prod'`, tampered); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CloudflareCredential(ctx); err == nil {
+		t.Fatal("decoded stored metadata whose policy_hash does not match policy")
 	}
 }

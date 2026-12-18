@@ -189,6 +189,13 @@ func normalizeCloudflareToken(tok CloudflareToken, requireManaged bool) (Cloudfl
 	slices.SortFunc(policies, func(a, b cloudflare.Policy) int {
 		return strings.Compare(a.Resource, b.Resource)
 	})
+	policy := cloudflare.CredentialPolicy{
+		AccountID: tok.Policy.AccountID,
+		Policies:  policies,
+	}
+	if tok.PolicyHash != policy.Hash() {
+		return CloudflareToken{}, errors.New("cloudflare credential policy_hash does not match policy")
+	}
 
 	return CloudflareToken{
 		ID:             tok.ID,
@@ -197,13 +204,10 @@ func normalizeCloudflareToken(tok CloudflareToken, requireManaged bool) (Cloudfl
 		ClientID:       tok.ClientID,
 		CreatedByKedgr: true,
 		ZoneIDs:        policyZoneIDs,
-		Policy: cloudflare.CredentialPolicy{
-			AccountID: tok.Policy.AccountID,
-			Policies:  policies,
-		},
-		PolicyHash: tok.PolicyHash,
-		ExpiresAt:  expiresAt,
-		CreatedAt:  tok.CreatedAt.UTC().Round(0),
+		Policy:         policy,
+		PolicyHash:     tok.PolicyHash,
+		ExpiresAt:      expiresAt,
+		CreatedAt:      tok.CreatedAt.UTC().Round(0),
 	}, nil
 }
 
