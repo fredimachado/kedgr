@@ -564,6 +564,9 @@ manifest | write_manifest || die 'add c to the family policy'
 n=$(jq '.writes | length' <<<"$state")
 out=$(adm deploy "$app" --version v2 --manifest-dir "$MAN" 2>&1) || die 'deploy with two addresses' "$out"
 state=$(fake_state) || die 'read fake state after adding a member'
+policy_after=$(jq -c --arg policy "$family_id" '.access_policies[$policy] | {id: .id, include: .include}' <<<"$state") || die 'read the widened family policy'
+expect_eq 'adding a member stores both intended emails' \
+  "{\"id\":\"$family_id\",\"include\":[{\"email\":{\"email\":\"a@example.com\"}},{\"email\":{\"email\":\"c@example.com\"}}]}" "$policy_after"
 jq -e --argjson n "$n" --arg policy "$family_id" '
   any(.writes[$n:][]; .kind == "policy_update" and .target == $policy) and
   all(.writes[$n:][]; .kind != "revoke_tokens")' <<<"$state" >/dev/null || die 'adding a member updates only its policy without revoking users' "$state"
@@ -992,6 +995,10 @@ out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || code=$?
 if [ "$code" -eq 0 ]; then fail 'a failed rule update refuses unprotection' "$out"; else pass 'a failed rule update refuses unprotection'; fi
 expect_contains 'the failed rule update names publication failure' "$out" 'ingress publish failed'
 state=$(fake_state) || die 'read fake state after the refused unprotection'
+jq -e --argjson n "$n" --arg path "/accounts/$account/cfd_tunnel/$tunnel_id/configurations" '
+  any(.writes[$n:][]; .kind == "injected_failure" and .method == "PUT" and .path == $path and .target == "HTTP 500")' <<<"$state" >/dev/null ||
+  die 'unprotection reaches the exact refused configuration PUT' "$state"
+pass 'unprotection reaches the exact refused configuration PUT'
 expect_eq 'the failed rule update keeps the Access application' "$saved_app" "$(jq -cS --arg id "$public_id" '.access_apps[$id]' <<<"$state")"
 expect_eq 'the failed rule update keeps the protected rule' "$rule" "$(rule_of "$state" "$hostname")"
 expect_eq 'the failed rule update keeps DNS' "$records" "$(jq -c '.records' <<<"$state")"
