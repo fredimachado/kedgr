@@ -838,7 +838,7 @@ func (f *OAuthFake) accountTokens(w http.ResponseWriter, r *http.Request, t oaut
 					return
 				}
 				known := a.groups[idx]
-				required := map[string]string{TunnelWriteGroupID: "argotunnel.write", DNSWriteGroupID: "dns.write", ZoneReadGroupID: "zone.read", AccessAccountWriteGroupID: "access.write", AccessZoneWriteGroupID: "access.write", AccessOrganizationsWriteGroupID: "access-acct.write"}[known.ID]
+				required := map[string]string{TunnelWriteGroupID: "argotunnel.write", DNSWriteGroupID: "dns.write", ZoneReadGroupID: "zone.read", AccessAccountWriteGroupID: "access.write", AccessZoneWriteGroupID: "zone-access.write", AccessOrganizationsWriteGroupID: "access-acct.write"}[known.ID]
 				if !slices.Contains(scopes, required) {
 					writeFailure(w, 403, 10000, "Authentication error")
 					return

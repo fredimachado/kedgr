@@ -682,3 +682,32 @@ func TestOAuthFakeRevokeRequiresOneNonemptyToken(t *testing.T) {
 		})
 	}
 }
+
+func TestOAuthFakeAccessHomonymsRequireTheirOwnOAuthScopes(t *testing.T) {
+	f, srv := oauthFixture(t)
+	zone := f.AddAccount("account-a", "Same name").AddZone("example.com")
+	status, login := authorizeAndExchangeFake(t, f, srv, []string{"account-api-tokens.write", "access.write"}, strings.Repeat("v", 43))
+	if status != 200 {
+		t.Fatal("login failed")
+	}
+	access := login["access_token"].(string)
+	zonePolicy := `{"name":"access-zone","policies":[{"effect":"allow","permission_groups":[{"id":"` + AccessZoneWriteGroupID + `"}],"resources":{"com.cloudflare.api.account.zone.` + zone + `":"*"}}]}`
+	if status, _ := oauthRequest(t, srv, "POST", "/client/v4/accounts/account-a/tokens", access, zonePolicy); status != 403 {
+		t.Errorf("account OAuth scope authorized the zone homonym: HTTP %d", status)
+	}
+	_, listed := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/tokens", access, "")
+	if len(listed["result"].([]any)) != 0 {
+		t.Error("refused zone homonym committed a token")
+	}
+	accountPolicy := `{"name":"access-account","policies":[{"effect":"allow","permission_groups":[{"id":"` + AccessAccountWriteGroupID + `"}],"resources":{"com.cloudflare.api.account.account-a":"*"}}]}`
+	if status, _ := oauthRequest(t, srv, "POST", "/client/v4/accounts/account-a/tokens", access, accountPolicy); status != 200 {
+		t.Fatal("account OAuth scope could not issue account group")
+	}
+	status, login = authorizeAndExchangeFake(t, f, srv, []string{"account-api-tokens.write", "zone-access.write"}, strings.Repeat("v", 43))
+	if status != 200 {
+		t.Fatal("zone grant failed")
+	}
+	if status, _ := oauthRequest(t, srv, "POST", "/client/v4/accounts/account-a/tokens", login["access_token"].(string), zonePolicy); status != 200 {
+		t.Fatal("zone-specific scope could not issue zone group")
+	}
+}
