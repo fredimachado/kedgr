@@ -451,10 +451,41 @@ func reconcileCloudflareOrphan(
 	}
 
 	opClient := cloudflareAPIClient(rt, grant.AccessToken)
-	candidate, reason, ok := identifyProvenCloudflareOrphan(ctx, opClient, attempt, secrets)
-	if !ok {
+	candidate, reason, lookupStatus := identifyProvenCloudflareOrphan(ctx, opClient, attempt, secrets)
+	resumeCmd := attemptResumeCommand(attempt, wantConfirm)
+	baseCmd := attemptBaseCommand(attempt)
+	switch lookupStatus {
+	case orphanUncertain:
 		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("inspect Cloudflare account %s for token %q before retrying", attempt.AccountID, attempt.Name), cloudflareOutcome{}),
 			errors.New(reason)
+	case orphanNoneVisible:
+		if !f.resume {
+			return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("inspect Cloudflare account %s for token %q, then run %s --confirm %s to close this attempt if no token exists", attempt.AccountID, attempt.Name, resumeCmd, wantConfirm), cloudflareOutcome{}),
+				errors.New(reason)
+		}
+		if f.confirm == "" {
+			if f.asJSON {
+				return cloudflareFailureOutcome(cloudflareOutcome{}, "close", "unconfirmed", fmt.Sprintf("Cloudflare may still hold a token it cannot list; after checking account %s, re-run %s --confirm %s to close this attempt", attempt.AccountID, resumeCmd, wantConfirm), cloudflareOutcome{}),
+					fmt.Errorf("closing attempt %s requires explicit confirmation via --confirm %s", attempt.ID, wantConfirm)
+			}
+			fmt.Fprintf(out, "No token named %q is visible in Cloudflare account %s.\n", attempt.Name, attempt.AccountID)
+			fmt.Fprintln(out, "Cloudflare may still hold a token it cannot list. Inspect the account before closing this attempt.")
+			prompt := fmt.Sprintf("Close unfinished Cloudflare attempt %s for %s without deleting a token? [y/N] ", attempt.ID, wantConfirm)
+			yes, cErr := cloudflareConfirmFunc(ctx, out, prompt, wantConfirm)
+			if cErr != nil {
+				return cloudflareFailureOutcome(cloudflareOutcome{}, "close", "unconfirmed", "", cloudflareOutcome{}), cErr
+			}
+			if !yes {
+				return cloudflareFailureOutcome(cloudflareOutcome{}, "close", "unconfirmed", "", cloudflareOutcome{}),
+					errors.New("Cloudflare attempt closure cancelled") //nolint:staticcheck // Cloudflare is a proper name.
+			}
+		}
+		removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Operator explicitly confirmed closing the attempt after complete empty inventory.
+		return cloudflareOutcome{
+			State:    "closed",
+			Action:   "close",
+			Recovery: "run " + baseCmd + " to create and install a fresh credential",
+		}, nil
 	}
 
 	// Re-verify candidate is neither installed nor retained as previous on the agent.
@@ -463,8 +494,6 @@ func reconcileCloudflareOrphan(
 			fmt.Errorf("refusing to delete Cloudflare credential %s because it is active or retained on the agent", candidate.ID)
 	}
 
-	resumeCmd := attemptResumeCommand(attempt, wantConfirm)
-	baseCmd := attemptBaseCommand(attempt)
 	if !f.resume {
 		if !f.asJSON {
 			fmt.Fprintf(out, "Unused Cloudflare candidate token found:\n  Token ID: %s\n  Name:     %s\n  Account:  %s\n", candidate.ID, candidate.Name, attempt.AccountID)
@@ -509,45 +538,53 @@ func reconcileCloudflareOrphan(
 	}, nil
 }
 
-func identifyProvenCloudflareOrphan(ctx context.Context, opClient *cloudflare.Client, attempt cloudflareAttempt, secrets []string) (cloudflare.AccountToken, string, bool) {
+type orphanLookupStatus int
+
+const (
+	orphanUncertain orphanLookupStatus = iota
+	orphanNoneVisible
+	orphanFound
+)
+
+func identifyProvenCloudflareOrphan(ctx context.Context, opClient *cloudflare.Client, attempt cloudflareAttempt, secrets []string) (cloudflare.AccountToken, string, orphanLookupStatus) {
 	// Always read the complete paginated inventory (including expired) so a partial ID
 	// from uncertain creation or a duplicate same-name token is never missed.
 	allTokens, err := opClient.AccountTokens(ctx, attempt.AccountID)
 	if err != nil {
-		return cloudflare.AccountToken{}, redactCloudflareText(fmt.Sprintf("unable to list tokens in Cloudflare account %s: %v", attempt.AccountID, err), secrets...), false
+		return cloudflare.AccountToken{}, redactCloudflareText(fmt.Sprintf("unable to list tokens in Cloudflare account %s: %v", attempt.AccountID, err), secrets...), orphanUncertain
 	}
 	var sameName []cloudflare.AccountToken
 	for _, tok := range allTokens {
-		if tok.Name == attempt.Name {
+		if tok.Name == attempt.Name || (attempt.TokenID != "" && tok.ID == attempt.TokenID) {
 			sameName = append(sameName, tok)
 		}
 	}
 	if len(sameName) == 0 {
-		return cloudflare.AccountToken{}, fmt.Sprintf("no token named %q is visible in Cloudflare account %s; account visibility may be restricted, so inspect account %s before retrying", attempt.Name, attempt.AccountID, attempt.AccountID), false
+		return cloudflare.AccountToken{}, fmt.Sprintf("no token named %q is visible in Cloudflare account %s; Cloudflare may still hold a token it cannot list, so inspect account %s before retrying", attempt.Name, attempt.AccountID, attempt.AccountID), orphanNoneVisible
 	}
 
 	fetched := make([]cloudflare.AccountToken, 0, len(sameName))
 	for _, cand := range sameName {
 		tok, fErr := opClient.AccountToken(ctx, attempt.AccountID, cand.ID)
 		if fErr != nil {
-			return cloudflare.AccountToken{}, redactCloudflareText(fmt.Sprintf("unable to verify candidate token %s in Cloudflare account %s: %v", cand.ID, attempt.AccountID, fErr), secrets...), false
+			return cloudflare.AccountToken{}, redactCloudflareText(fmt.Sprintf("unable to verify candidate token %s in Cloudflare account %s: %v", cand.ID, attempt.AccountID, fErr), secrets...), orphanUncertain
 		}
 		fetched = append(fetched, tok)
 	}
 	if len(fetched) > 1 {
-		return cloudflare.AccountToken{}, fmt.Sprintf("multiple tokens named %q exist in Cloudflare account %s; automatic cleanup stopped for manual review", attempt.Name, attempt.AccountID), false
+		return cloudflare.AccountToken{}, fmt.Sprintf("multiple tokens named %q exist in Cloudflare account %s; automatic cleanup stopped for manual review", attempt.Name, attempt.AccountID), orphanUncertain
 	}
 	cand := fetched[0]
 	if attempt.TokenID != "" && cand.ID != attempt.TokenID {
-		return cloudflare.AccountToken{}, fmt.Sprintf("token %s in Cloudflare account %s conflicts with recorded attempt token ID %s", cand.ID, attempt.AccountID, attempt.TokenID), false
+		return cloudflare.AccountToken{}, fmt.Sprintf("token %s in Cloudflare account %s conflicts with recorded attempt token ID %s", cand.ID, attempt.AccountID, attempt.TokenID), orphanUncertain
 	}
 	if ok, reason := cloudflareListingMatchesDetail(sameName[0], cand); !ok {
-		return cloudflare.AccountToken{}, fmt.Sprintf("refusing automatic cleanup of token %s in Cloudflare account %s: %s", cand.ID, attempt.AccountID, reason), false
+		return cloudflare.AccountToken{}, fmt.Sprintf("refusing automatic cleanup of token %s in Cloudflare account %s: %s", cand.ID, attempt.AccountID, reason), orphanUncertain
 	}
 	if ok, reason := verifyCloudflareOrphanEvidence(attempt, cand); !ok {
-		return cloudflare.AccountToken{}, fmt.Sprintf("refusing automatic cleanup of token %s in Cloudflare account %s: %s", cand.ID, attempt.AccountID, reason), false
+		return cloudflare.AccountToken{}, fmt.Sprintf("refusing automatic cleanup of token %s in Cloudflare account %s: %s", cand.ID, attempt.AccountID, reason), orphanUncertain
 	}
-	return cand, "", true
+	return cand, "", orphanFound
 }
 
 func cloudflareListingMatchesDetail(listed, detail cloudflare.AccountToken) (bool, string) {
@@ -809,6 +846,12 @@ func formatCloudflareResumeOutcome(out io.Writer, plan cloudflarePlan, outcome c
 		}
 	case "cleaned":
 		fmt.Fprintln(out, "Deleted unused Cloudflare candidate token. Run kedgr cloudflare connect to create and install a fresh credential.")
+		return
+	case "closed":
+		fmt.Fprintln(out, "Closed unfinished Cloudflare attempt without deleting any provider token.")
+		if outcome.Recovery != "" {
+			fmt.Fprintf(out, "Recovery: %s\n", terminalSafe(outcome.Recovery))
+		}
 		return
 	case "retirement_pending":
 		writeCloudflareRetirementPendingText(out, outcome)

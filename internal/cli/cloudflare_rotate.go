@@ -1449,6 +1449,11 @@ func writeCloudflareRotateOutcomeText(out io.Writer, plan cloudflarePlan, outcom
 		fmt.Fprintf(out, "Rotated Cloudflare credential %s for %s/%s and retired the previous token.\n", plan.SecretName, plan.Project, plan.Environment)
 	case "retired":
 		fmt.Fprintf(out, "Cleared previous Cloudflare credential retirement record for %s/%s.\n", plan.Project, plan.Environment)
+	case "closed":
+		fmt.Fprintln(out, "Closed unfinished Cloudflare attempt without deleting any provider token.")
+		if outcome.Recovery != "" {
+			fmt.Fprintf(out, "Recovery: %s\n", terminalSafe(outcome.Recovery))
+		}
 	case "held":
 		fmt.Fprintf(out, "held for approval: %s\n", terminalSafe(outcome.ApprovalID))
 		if outcome.Recovery != "" {

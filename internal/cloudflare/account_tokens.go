@@ -643,11 +643,11 @@ func classifyCreateError(err error) error {
 		case api.Status == http.StatusForbidden:
 			return fmt.Errorf("%w: %w: %w", ErrCreationRefused, ErrPermissionRefused, api)
 		case api.Status == http.StatusTooManyRequests:
-			return fmt.Errorf("%w: %w", ErrProviderUnavailable, api)
+			return fmt.Errorf("%w: %w: %w", ErrCreationRefused, ErrProviderUnavailable, api)
 		case api.Status >= 500:
 			return fmt.Errorf("%w: %w: %w", ErrCreationUncertain, ErrProviderUnavailable, api)
 		case api.Status >= 300 && api.Status < 400:
-			return fmt.Errorf("%w: %w", ErrInvalidProviderData, api)
+			return fmt.Errorf("%w: %w: %w", ErrCreationRefused, ErrInvalidProviderData, api)
 		case api.Status >= 200 && api.Status <= 299:
 			return fmt.Errorf("%w: %w: %w", ErrCreationUncertain, ErrInvalidProviderData, api)
 		default:

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -295,9 +296,14 @@ func TestConnectOrphanRequiresIndependentEvidence(t *testing.T) {
 			},
 		},
 		{
-			name: "empty token list after ambiguous create reports uncertainty",
+			name: "incomplete token inventory after ambiguous create reports uncertainty",
 			seed: func(t *testing.T, fake *cftest.OAuthFake, attempt cloudflareAttempt, zoneID, otherZoneID string, policies []cftest.TokenPolicy) {
-				// Seed nothing: empty list must not be treated as a failed create.
+				fake.SetFault(cftest.OAuthFault{
+					Operation: "tokens_list",
+					AccountID: attempt.AccountID,
+					Phase:     "before",
+					Mode:      "incomplete",
+				})
 			},
 		},
 	}
@@ -358,6 +364,59 @@ func TestConnectOrphanRequiresIndependentEvidence(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("empty token list never auto-closes without resume confirmation", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		rt, _ := cloudflareRuntimeProvider()
+		mgr, _ := cloudflareSessionProvider()
+		grant, _ := mgr.Access(context.Background())
+		zones, err := cloudflareAPIClient(rt, grant.AccessToken).Zones(context.Background(), "acct-shop")
+		if err != nil || len(zones) != 1 {
+			t.Fatalf("expected 1 zone, got %+v err=%v", zones, err)
+		}
+		_, dir, attempt, _ := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zones[0].ID)
+		if err := writeCloudflareAttempt(dir, attempt); err != nil {
+			t.Fatal(err)
+		}
+
+		beforeCalls := len(fake.Calls())
+		// Ordinary connect --confirm (without --resume) must stay uncertain and retain the attempt.
+		var out, errs bytes.Buffer
+		if code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs); code != 1 {
+			t.Fatalf("ordinary connect exit=%d, want 1", code)
+		}
+		var doc cloudflareConnectOutcomeJSON
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.OutcomeState != "uncertain" || !strings.Contains(doc.RecoveryGuidance, "--resume --confirm shop/prod") {
+			t.Fatalf("ordinary connect expected uncertain with resume guidance, got %+v", doc)
+		}
+
+		// Unconfirmed --resume (without --confirm) must stay unconfirmed and retain the attempt.
+		out.Reset()
+		errs.Reset()
+		if code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs); code != 1 {
+			t.Fatalf("unconfirmed resume exit=%d, want 1", code)
+		}
+		doc = cloudflareConnectOutcomeJSON{}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.OutcomeState != "unconfirmed" || doc.OutcomeAction != "close" || !strings.Contains(doc.RecoveryGuidance, "Cloudflare may still hold a token it cannot list") {
+			t.Fatalf("unconfirmed resume expected close warning, got %+v", doc)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(deletedTokenIDs(fake.Calls()[beforeCalls:])) != 0 {
+			t.Fatalf("unexpected provider mutations during unconfirmed empty-list reconcile")
+		}
+		remaining, err := readCloudflareAttempts(dir, attempt.TargetKey)
+		if err != nil || len(remaining) != 1 {
+			t.Fatalf("expected retained attempt, got %+v err=%v", remaining, err)
+		}
+	})
 
 	t.Run("candidate retained as agent previous credential is never deleted as orphan", func(t *testing.T) {
 		agent := newFakeConnectAgent(t, "shop", "prod")
@@ -2219,6 +2278,217 @@ func TestCloudflareInstallRefusalAllowsOrphanCleanupAndRetry(t *testing.T) {
 					t.Fatalf("%s resume deleted tokens: %v", tc.name, deletes)
 				}
 			})
+		}
+	})
+}
+
+func TestCloudflareCreate429And3xxCloseAttemptAndTransportCloseRequiresConfirmation(t *testing.T) {
+	t.Run("429 and 302 on create are definite non-creation and close the attempt immediately", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			redirect bool
+		}{
+			{name: "http_429"},
+			{name: "http_302", redirect: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+					f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+				})
+				redirectOnce := tc.redirect
+				if tc.redirect {
+					origRT := cloudflareRuntimeProvider
+					baseRT, err := origRT()
+					if err != nil {
+						t.Fatal(err)
+					}
+					upstream := strings.TrimSuffix(baseRT.APIBase, "/client/v4")
+					proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if redirectOnce && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens") {
+							redirectOnce = false
+							w.Header().Set("Location", "https://evil.example/redirect")
+							w.WriteHeader(http.StatusFound)
+							return
+						}
+						req, err := http.NewRequestWithContext(r.Context(), r.Method, upstream+r.URL.RequestURI(), r.Body)
+						if err != nil {
+							http.Error(w, err.Error(), http.StatusInternalServerError)
+							return
+						}
+						req.Header = r.Header.Clone()
+						resp, err := http.DefaultClient.Do(req)
+						if err != nil {
+							http.Error(w, err.Error(), http.StatusBadGateway)
+							return
+						}
+						defer resp.Body.Close()
+						for k, vals := range resp.Header {
+							for _, v := range vals {
+								w.Header().Add(k, v)
+							}
+						}
+						w.WriteHeader(resp.StatusCode)
+						_, _ = io.Copy(w, resp.Body)
+					}))
+					t.Cleanup(proxy.Close)
+					cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+						rt, err := origRT()
+						if err != nil {
+							return rt, err
+						}
+						rt.APIBase = proxy.URL + "/client/v4"
+						return rt, nil
+					}
+					t.Cleanup(func() { cloudflareRuntimeProvider = origRT })
+				} else {
+					fake.SetFault(cftest.OAuthFault{
+						Operation: "tokens_create",
+						AccountID: "acct-shop",
+						Phase:     "before",
+						Mode:      "status",
+						Status:    http.StatusTooManyRequests,
+					})
+				}
+
+				var out, errs bytes.Buffer
+				code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+				if code != 1 {
+					t.Fatalf("%s connect exit=%d, want 1 (out=%q err=%q)", tc.name, code, out.String(), errs.String())
+				}
+				target, tErr := resolveCloudflareTarget(context.Background(), "cloudflare connect", cloudflareFlags{
+					selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+					resume:    true,
+				})
+				if tErr != nil {
+					t.Fatal(tErr)
+				}
+				rt, _ := cloudflareRuntimeProvider()
+				targetKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+				attempts, err := readCloudflareAttempts(cloudflareAttemptDir(rt.StateDir, targetKey), targetKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(attempts) != 0 {
+					t.Fatalf("%s left unfinished attempt behind: %+v", tc.name, attempts)
+				}
+
+				// Clearing the fault lets a fresh connect succeed immediately.
+				fake.SetFault(cftest.OAuthFault{})
+				out.Reset()
+				errs.Reset()
+				code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+				if code != 0 || errs.Len() != 0 {
+					t.Fatalf("%s retry connect exit=%d err=%q out=%q", tc.name, code, errs.String(), out.String())
+				}
+			})
+		}
+	})
+
+	t.Run("transport failure before create allows operator-confirmed close after complete empty inventory", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		fake.SetFault(cftest.OAuthFault{
+			Operation: "tokens_create",
+			AccountID: "acct-shop",
+			Phase:     "before",
+			Mode:      "cut",
+		})
+		var out, errs bytes.Buffer
+		if code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs); code != 1 {
+			t.Fatalf("before-create cut exit=%d, want 1", code)
+		}
+		fake.SetFault(cftest.OAuthFault{})
+
+		// Unconfirmed --resume refuses to close and warns that Cloudflare may still hold an unlisted token.
+		beforeCalls := len(fake.Calls())
+		out.Reset()
+		errs.Reset()
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("unconfirmed close exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		var unconf cloudflareConnectOutcomeJSON
+		if err := json.Unmarshal(out.Bytes(), &unconf); err != nil {
+			t.Fatalf("decode JSON: %v\n%s", err, out.String())
+		}
+		if unconf.OutcomeState != "unconfirmed" || !strings.Contains(unconf.RecoveryGuidance, "Cloudflare may still hold a token") {
+			t.Fatalf("expected unconfirmed close warning, got %+v", unconf)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(deletedTokenIDs(fake.Calls()[beforeCalls:])) != 0 {
+			t.Fatalf("unconfirmed close mutated provider")
+		}
+
+		// Incomplete/unavailable inventory refuses even with --confirm and keeps the attempt.
+		fake.SetFault(cftest.OAuthFault{
+			Operation: "tokens_list",
+			AccountID: "acct-shop",
+			Phase:     "before",
+			Mode:      "status",
+			Status:    http.StatusServiceUnavailable,
+		})
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("close with unavailable inventory exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		var unavail cloudflareConnectOutcomeJSON
+		if err := json.Unmarshal(out.Bytes(), &unavail); err != nil {
+			t.Fatalf("decode JSON: %v\n%s", err, out.String())
+		}
+		if unavail.OutcomeState != "uncertain" {
+			t.Fatalf("unavailable inventory close state=%q, want uncertain", unavail.OutcomeState)
+		}
+		fake.SetFault(cftest.OAuthFault{})
+
+		// Interactive --resume prints warning and requires confirmation; declining keeps attempt.
+		origConfirm := cloudflareConfirmFunc
+		t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, want string) (bool, error) {
+			if want != "shop/prod" {
+				t.Errorf("confirm target=%q, want shop/prod (prompt=%q)", want, prompt)
+			}
+			return false, nil
+		}
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("cancelled interactive close exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if !strings.Contains(out.String(), "Cloudflare may still hold a token") {
+			t.Fatalf("interactive close missing warning:\n%s", out.String())
+		}
+
+		// Confirmed --resume closes the attempt with zero POST and zero DELETE, allowing a fresh connect.
+		beforeClose := len(fake.Calls())
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("confirmed close exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		var closed cloudflareConnectOutcomeJSON
+		if err := json.Unmarshal(out.Bytes(), &closed); err != nil {
+			t.Fatalf("decode JSON: %v\n%s", err, out.String())
+		}
+		if closed.OutcomeState != "closed" {
+			t.Fatalf("confirmed close state=%q, want closed", closed.OutcomeState)
+		}
+		if countFakeOp(fake.Calls()[beforeClose:], "tokens_create") != 0 || len(deletedTokenIDs(fake.Calls()[beforeClose:])) != 0 {
+			t.Fatalf("confirmed close mutated provider: creates=%d deletes=%v",
+				countFakeOp(fake.Calls()[beforeClose:], "tokens_create"), deletedTokenIDs(fake.Calls()[beforeClose:]))
+		}
+
+		// Fresh connect now succeeds.
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("fresh connect after confirmed close exit=%d err=%q out=%q", code, errs.String(), out.String())
 		}
 	})
 }

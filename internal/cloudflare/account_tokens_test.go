@@ -659,6 +659,7 @@ func TestAccountTokenCreationUncertainOnce(t *testing.T) {
 			{name: "bad_request_400", status: 400},
 			{name: "unauthorized_401", status: 401, wantAlso: cloudflare.ErrAuthRejected},
 			{name: "forbidden_403", status: 403, wantAlso: cloudflare.ErrPermissionRefused},
+			{name: "rate_limited_429", status: 429, wantAlso: cloudflare.ErrProviderUnavailable},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				env := newAccountTokenEnv(t, nil)
@@ -686,6 +687,38 @@ func TestAccountTokenCreationUncertainOnce(t *testing.T) {
 				}
 			})
 		}
+		t.Run("redirect_302", func(t *testing.T) {
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				posts.Add(1)
+				w.Header().Set("Location", "https://evil.example/redirect")
+				w.WriteHeader(http.StatusFound)
+			}))
+			t.Cleanup(srv.Close)
+			client := &cloudflare.Client{
+				BaseURL: srv.URL + "/client/v4",
+				Token:   "operator-sentinel-token",
+			}
+			policy := cloudflare.CredentialPolicy{
+				AccountID: "account-0",
+				Policies: []cloudflare.Policy{
+					{Resource: "com.cloudflare.api.account.account-0", GroupIDs: []string{cftest.TunnelWriteGroupID}},
+				},
+			}
+			_, err := client.CreateAccountToken(ctx, cloudflare.TokenSpec{
+				Name:   "kedgr-redirect",
+				Policy: policy,
+			})
+			if !errors.Is(err, cloudflare.ErrCreationRefused) || errors.Is(err, cloudflare.ErrCreationUncertain) {
+				t.Fatalf("status 302: got err=%v, want ErrCreationRefused (not uncertain)", err)
+			}
+			if !errors.Is(err, cloudflare.ErrInvalidProviderData) {
+				t.Fatalf("status 302: got err=%v, want also ErrInvalidProviderData", err)
+			}
+			if posts.Load() != 1 {
+				t.Fatalf("status 302: got %d POSTs, want 1", posts.Load())
+			}
+		})
 	})
 	t.Run("null_create_result_is_uncertain_and_sends_one_post", func(t *testing.T) {
 		env := newAccountTokenEnv(t, func(r *http.Request, body map[string]any) {
