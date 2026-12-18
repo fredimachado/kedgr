@@ -730,6 +730,22 @@ type Loaded struct {
 // LoadDetailed is Load, and also returns the warnings of a valid manifest, placed in its files like the problems, and the file
 // and line of every value (Origins). A manifest with problems returns them and no warnings.
 func LoadDetailed(dir, env string) (*Loaded, error) {
+	captured, err := captureManifest(dir, env)
+	if err != nil {
+		return nil, err
+	}
+	return captured.load(env)
+}
+
+type capturedManifest struct {
+	merged   *yaml.Node
+	files    map[string]CapturedFile
+	where    locator
+	warnings Problems
+	refused  Problems
+}
+
+func captureManifest(dir, env string) (*capturedManifest, error) {
 	if !scope.ValidEnvironment(env) {
 		return nil, fmt.Errorf("invalid environment %q", env)
 	}
@@ -768,6 +784,12 @@ func LoadDetailed(dir, env string) (*Loaded, error) {
 		o.merge(merged, overlay, "")
 		warnings, refused = o.warnings, o.problems
 	}
+	return &capturedManifest{merged: merged, files: files, where: where, warnings: warnings, refused: refused}, nil
+}
+
+func (c *capturedManifest) load(env string) (*Loaded, error) {
+	merged, files, where, warnings, refused := c.merged, c.files, c.where, c.warnings, c.refused
+	var err error
 	var value any
 	if err = merged.Decode(&value); err != nil {
 		return nil, err

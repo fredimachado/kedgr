@@ -116,17 +116,7 @@ func registryCheck(m *manifest.Manifest, registry string) func(context.Context, 
 
 // publishedHostnames returns the sorted, distinct hostnames that the manifest's apps publish.
 func publishedHostnames(m *manifest.Manifest) []string {
-	var hosts []string
-	for _, app := range m.Apps {
-		for _, h := range app.Hostnames {
-			hosts = append(hosts, h.Hostname)
-		}
-		for _, role := range app.Roles {
-			hosts = append(hosts, role.Hostnames...)
-		}
-	}
-	slices.Sort(hosts)
-	return slices.Compact(hosts)
+	return manifest.PublishedHostnames(m)
 }
 
 // cloudflareCheck returns the check for the managed ingress API token. Cloudflare must accept the token and let it read the
