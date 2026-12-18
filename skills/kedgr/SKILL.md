@@ -42,12 +42,13 @@ refuses a manifest with an unknown key.
 | Which environments this machine knows, and whether each token variable is set | `kedgr context list` |
 | Local Cloudflare OAuth sign-in state without contacting Cloudflare | `kedgr cloudflare status` |
 
-None of these needs a project checkout, an agent, or an agent token. To list
-accessible Cloudflare accounts or zones (`kedgr cloudflare accounts`,
+None of these needs an agent or an agent token (`config validate` and
+`config show` read the local manifest; the other commands above, and all
+`kedgr cloudflare` commands, need no project checkout). To list accessible
+Cloudflare accounts or zones (`kedgr cloudflare accounts`,
 `kedgr cloudflare zones`), you need a saved Cloudflare session from
-`kedgr cloudflare login` (still with no project checkout or agent
-configuration). Run `kedgr docs <section>` before you write that section of a
-manifest.
+`kedgr cloudflare login`. Run `kedgr docs <section>` before you write that
+section of a manifest.
 
 Run `kedgr help` to list commands and `kedgr help <command>` to see a
 command's usage and flags. A command also shows its help with `-h` or
