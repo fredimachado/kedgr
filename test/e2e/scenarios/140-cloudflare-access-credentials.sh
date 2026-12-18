@@ -380,7 +380,7 @@ ingress:
 apps:
   web:
     kind: image
-    image: $web_img
+    image: $web_repo
     roles:
       main:
         port: 80
@@ -430,7 +430,7 @@ ingress:
 apps:
   web:
     kind: image
-    image: $web_img
+    image: $web_repo
     roles:
       main:
         port: 80
