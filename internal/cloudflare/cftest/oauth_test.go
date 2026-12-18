@@ -617,3 +617,39 @@ func TestOAuthFakeStrictlyDecodesTokenCreation(t *testing.T) {
 		t.Fatal("valid explicit expiry was not preserved")
 	}
 }
+
+func authorizeAndExchangeFake(t *testing.T, f *OAuthFake, srv *httptest.Server, scopes []string, verifier string) (int, map[string]any) {
+	t.Helper()
+	redirect := "http://127.0.0.1:8976/callback"
+	f.Configure(OAuthConfig{ClientID: "client-a", GrantID: "grant-a", RedirectURI: redirect, Scopes: scopes, Accounts: []string{"account-a"}})
+	sum := sha256.Sum256([]byte(verifier))
+	query := url.Values{"response_type": {"code"}, "client_id": {"client-a"}, "redirect_uri": {redirect}, "state": {"state"}, "scope": {strings.Join(scopes, " ")}, "code_challenge_method": {"S256"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}}
+	client := *srv.Client()
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Get(srv.URL + "/oauth2/auth?" + query.Encode())
+	if err != nil {
+		t.Fatal("authorize failed")
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 302 {
+		t.Fatal("authorize was refused")
+	}
+	callback, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil {
+		t.Fatal("invalid callback")
+	}
+	return oauthForm(t, srv, "/oauth2/token", url.Values{"grant_type": {"authorization_code"}, "client_id": {"client-a"}, "redirect_uri": {redirect}, "code": {callback.Query().Get("code")}, "code_verifier": {verifier}})
+}
+
+func TestOAuthFakeRejectsInvalidVerifierWithMatchingChallenge(t *testing.T) {
+	f, srv := oauthFixture(t)
+	for _, verifier := range []string{strings.Repeat("+", 43), strings.Repeat("/", 43), strings.Repeat("=", 43), strings.Repeat("a", 42) + "é"} {
+		status, body := authorizeAndExchangeFake(t, f, srv, []string{"zone.read"}, verifier)
+		if status != 400 || body["error"] != "invalid_grant" {
+			t.Errorf("invalid PKCE verifier with matching digest accepted: HTTP %d", status)
+		}
+	}
+	if status, _ := authorizeAndExchangeFake(t, f, srv, []string{"zone.read"}, strings.Repeat("AZaz09-._~", 5)); status != 200 {
+		t.Fatal("unreserved verifier refused")
+	}
+}

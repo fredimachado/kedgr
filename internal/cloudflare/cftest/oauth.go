@@ -561,7 +561,7 @@ func (f *OAuthFake) oauth(w http.ResponseWriter, r *http.Request) {
 			}
 			verifier := single(v, "code_verifier")
 			sum := sha256.Sum256([]byte(verifier))
-			if len(verifier) < 43 || len(verifier) > 128 || base64.RawURLEncoding.EncodeToString(sum[:]) != code.challenge {
+			if len(verifier) < 43 || len(verifier) > 128 || strings.Trim(verifier, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~") != "" || base64.RawURLEncoding.EncodeToString(sum[:]) != code.challenge {
 				invalid("invalid_grant")
 				return
 			}
