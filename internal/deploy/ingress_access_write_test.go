@@ -567,9 +567,17 @@ func TestAccessLateFailureKeepsReleaseAndFlags(t *testing.T) {
 		f.applyIngress("public", ingressManifest(t, ""))
 		m := protectedManifest(t, family, imageApp("api", "family", "api.example.com"))
 		m.Protected = true
+		// The fixture's one-off containers all print v1, so the migration observes v1 before and after.
+		a := m.Apps["api"]
+		a.Migrations = &manifest.Migrations{Version: []string{"version"}, Apply: []string{"apply"}}
+		m.Apps["api"] = a
 		failPolicy(f)
 		op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "deploy", App: "api", Version: apiFirst, Manifest: m, Commit: "abc1234"}})
 		checkKeptRelease(t, f.store, op, "api", "ghcr.io/acme/api@"+apiFirst, true)
+		release, err := f.store.Applied(t.Context(), "api")
+		if err != nil || op.SchemaBefore != "v1" || op.SchemaAfter != "v1" || release.SchemaBefore != "v1" || release.SchemaAfter != "v1" {
+			t.Errorf("schema states: operation %q -> %q, release %q -> %q: %v", op.SchemaBefore, op.SchemaAfter, release.SchemaBefore, release.SchemaAfter, err)
+		}
 	})
 	t.Run("Compose deploy", func(t *testing.T) {
 		policy := "family"
