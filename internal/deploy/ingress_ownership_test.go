@@ -165,14 +165,14 @@ func removeAppRoutes(t *testing.T, f *ingressFixture, app string) IngressPlan {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, cfg, steps, err := sy.plan(ctx, nil, ownedBy(app), false)
+	work, err := sy.plan(ctx, nil, ownedBy(app), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = sy.apply(ctx, plan, cfg, steps); err != nil {
+	if err = sy.apply(ctx, work); err != nil {
 		t.Fatal(err)
 	}
-	return plan
+	return work.Plan
 }
 
 func TestRemovalDeletesWhatKedgrCreated(t *testing.T) {

@@ -575,7 +575,8 @@ func TestDNSPlanningDecidesEachRecord(t *testing.T) {
 				tc.seed(t, f, tid, op)
 			}
 			sy := &ingressSync{c: f.ctrl, cf: f.api, opID: op.ID, st: state.IngressState{AccountID: ingressAccount, APITokenSecret: ingressSecret, TunnelID: tid, TunnelName: ingressTunnel, DNS: true}}
-			plan, _, steps, err := sy.plan(context.Background(), tc.wants, everyRoute, tc.replace)
+			work, err := sy.plan(context.Background(), tc.wants, everyRoute, tc.replace)
+			plan, steps := work.Plan, work.DNS
 			if err != nil {
 				t.Fatal(err)
 			}

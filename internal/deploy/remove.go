@@ -400,10 +400,10 @@ func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *remov
 	}
 	sy, err := c.publishSync(ctx, manifest.Manifest{}, "", false)
 	if err == nil {
-		var ip IngressPlan
-		if ip, _, _, err = sy.plan(ctx, nil, ownedBy(app), false); err == nil {
-			r.plan.Ingress = ip.Changes
-			r.plan.Blockers = append(r.plan.Blockers, ip.Conflicts...)
+		var work ingressWork
+		if work, err = sy.plan(ctx, nil, ownedBy(app), false); err == nil {
+			r.plan.Ingress = work.Plan.Changes
+			r.plan.Blockers = append(r.plan.Blockers, work.Plan.Conflicts...)
 		}
 	}
 	var refusal Refusal
@@ -1083,18 +1083,18 @@ func (c *Controller) removeRoutes(ctx context.Context, opID, app string, step fu
 	if err != nil {
 		return err
 	}
-	plan, cfg, steps, err := sy.plan(ctx, nil, ownedBy(app), false)
+	work, err := sy.plan(ctx, nil, ownedBy(app), false)
 	if err != nil {
 		return err
 	}
-	if len(plan.Conflicts) > 0 {
-		c.recordConflicts(ctx, opID, plan.Conflicts)
+	if len(work.Plan.Conflicts) > 0 {
+		c.recordConflicts(ctx, opID, work.Plan.Conflicts)
 		return errIngressConflict
 	}
-	if err = sy.apply(ctx, plan, cfg, steps); err != nil {
+	if err = sy.apply(ctx, work); err != nil {
 		return err
 	}
-	for _, ch := range plan.Changes {
+	for _, ch := range work.Plan.Changes {
 		text := "route " + ch.Hostname + ": " + ch.Route
 		if ch.DNS != "" {
 			text += ", DNS " + ch.DNS

@@ -191,8 +191,9 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 		}
 		t, err := c.ingressTargetFor(ctx, manifest.Manifest{})
 		if err == nil {
-			var ip IngressPlan
-			if ip, _, _, err = c.newIngressSync(t, "", tunnelIDOf(t.tunnel)).plan(ctx, nil, everyRoute, false); err == nil {
+			var work ingressWork
+			if work, err = c.newIngressSync(t, "", tunnelIDOf(t.tunnel)).plan(ctx, nil, everyRoute, false); err == nil {
+				ip := work.Plan
 				for _, ch := range ip.Changes {
 					noteRemoved(ch, removedRoutes, removedRecords)
 					if !routeApps[ch.App] {

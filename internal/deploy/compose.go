@@ -1052,7 +1052,7 @@ func (c *Controller) planCompose(ctx context.Context, actor Actor, req Request) 
 		if err != nil {
 			return Plan{}, err
 		}
-		if err = c.dryRunPublish(ctx, &plan, req.Manifest, req.App, wants, req.ReplaceExisting); err != nil {
+		if err = c.dryRunPublish(ctx, &plan, req, wants); err != nil {
 			return Plan{}, err
 		}
 		composeHostnameNotes(&plan, wants)
@@ -1272,7 +1272,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	if !handoff {
 		wants, err := c.plannedComposeWants(ctx, req, checked)
 		if err == nil {
-			ing, err = c.publishCheck(ctx, op.ID, req.Manifest, req.App, wants, req.ReplaceExisting)
+			ing, err = c.publishCheck(ctx, op.ID, req, wants)
 		}
 		if err != nil {
 			return state.Outcome{State: "failed", Err: ingressFailure(err, errIngressPublish)}

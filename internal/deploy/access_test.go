@@ -58,13 +58,13 @@ func TestProtectedWantsCannotUsePublicWriter(t *testing.T) {
 			if err := json.Unmarshal([]byte(`[{"Hostname":"public.example.com","App":"api","Role":"web","Service":"http://api:80"},{"Hostname":"api.example.com","App":"api","Role":"web","Service":"http://api:80","Access":"family"}]`), &wants); err != nil {
 				t.Fatal(err)
 			}
-			plan, cfg, steps, err := sy.plan(t.Context(), wants, everyRoute, false)
+			work, err := sy.plan(t.Context(), wants, everyRoute, false)
 			if err != nil {
 				t.Fatal(err)
 			}
 			before := f.cf.Config(tid)
 			f.calls.reset()
-			err = sy.apply(t.Context(), plan, cfg, steps)
+			err = sy.apply(t.Context(), work)
 			if err == nil || err.Error() != refusal || !PublicMessage(err.Error()) {
 				t.Errorf("protected publication refusal = %v", err)
 			}

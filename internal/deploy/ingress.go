@@ -117,6 +117,10 @@ type ingressSync struct {
 	st   state.IngressState
 	opID string
 	base cloudflare.TunnelConfig // the configuration the last plan read; apply writes only when the new one differs
+	// access is the manifest's Access block; nil when it declares none and in the stored-only cleanup path.
+	access *manifest.CloudflareAccess
+	// rollback is set when the pass publishes a rollback, which never updates an existing Access policy.
+	rollback bool
 }
 
 // mergeRoutes builds the tunnel's new rule list. Kedgr's rules come first (sorted by hostname), every rule Kedgr does
@@ -203,17 +207,18 @@ func mergeRoutes(cfg cloudflare.TunnelConfig, wants []RouteWant, owned map[strin
 	return cloudflare.TunnelConfig{Ingress: out, Extra: cfg.Extra}, changes, conflicts
 }
 
-// plan reads Cloudflare and state and returns what an apply would do: the plan, the tunnel configuration it would
-// write, and the DNS steps. It changes nothing. removable decides which owned routes may be removed.
-func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable func(state.IngressRoute) bool, replace bool) (IngressPlan, cloudflare.TunnelConfig, []dnsStep, error) {
+// plan reads Cloudflare and state and returns what an apply would do. It changes nothing. removable decides which owned
+// routes may be removed.
+func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable func(state.IngressRoute) bool, replace bool) (ingressWork, error) {
 	routes, err := s.c.Store.IngressRoutes(ctx, "")
 	if err != nil {
-		return IngressPlan{}, cloudflare.TunnelConfig{}, nil, err
+		return ingressWork{}, err
 	}
 	// Slice 6 of #644 plans Access work from this inventory; until then a failed read stops the pass with its reason.
 	if _, err := s.accessInventory(ctx, wants, removable); err != nil {
-		return IngressPlan{}, cloudflare.TunnelConfig{}, nil, err
+		return ingressWork{}, err
 	}
+	var work ingressWork
 	owned := map[string]state.IngressRoute{}
 	removables := map[string]bool{}
 	for _, r := range routes {
@@ -224,7 +229,7 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 	target := ""
 	if s.st.TunnelID != "" {
 		if cfg, err = s.cf.GetConfig(ctx, s.st.AccountID, s.st.TunnelID); err != nil {
-			return IngressPlan{}, cloudflare.TunnelConfig{}, nil, errCloudflareUnavailable
+			return ingressWork{}, errCloudflareUnavailable
 		}
 		target = cloudflare.TunnelTarget(s.st.TunnelID)
 	}
@@ -243,7 +248,7 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 			}
 			var msg string
 			if step, msg, err = s.dnsFor(ctx, w, prev, target, replace); err != nil {
-				return IngressPlan{}, cloudflare.TunnelConfig{}, nil, err
+				return ingressWork{}, err
 			}
 			if msg != "" {
 				conflicts = append(conflicts, msg)
@@ -258,13 +263,17 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 		}
 		step, err := s.dnsRemoval(ctx, owned[h])
 		if err != nil {
-			return IngressPlan{}, cloudflare.TunnelConfig{}, nil, err
+			return ingressWork{}, err
 		}
 		steps = append(steps, step)
 	}
 	actions := map[string]string{}
+	wantOf := map[string]RouteWant{}
 	for _, step := range steps {
 		actions[step.Want.Hostname] = step.Action
+		if !step.remove {
+			wantOf[step.Want.Hostname] = step.Want
+		}
 	}
 	kept := []IngressChange{}
 	for _, ch := range changes {
@@ -272,10 +281,15 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 			continue
 		}
 		ch.DNS = actions[ch.Hostname]
+		// mergeRoutes compares targets only. A kept rule whose guard needs a write changes, though its service does not.
+		if w, ok := wantOf[ch.Hostname]; ok && ch.Route == "keep" && work.Access.guardWrite(w) {
+			ch.Route, ch.Previous = "change", ch.Target
+		}
 		kept = append(kept, ch)
 	}
-	plan := IngressPlan{Tunnel: s.st.TunnelName, TunnelID: s.st.TunnelID, DNS: s.st.DNS, Changes: kept, Conflicts: conflicts}
-	return plan, merged, steps, nil
+	work.Plan = IngressPlan{Tunnel: s.st.TunnelName, TunnelID: s.st.TunnelID, DNS: s.st.DNS, Changes: kept, Conflicts: conflicts}
+	work.Config, work.DNS = merged, steps
+	return work, nil
 }
 
 // dnsFor decides the DNS record of one wanted hostname: add, change, adopt or keep it, or report the conflict that
@@ -372,9 +386,10 @@ func (s *ingressSync) dnsRemoval(ctx context.Context, row state.IngressRoute) (d
 	return step, nil
 }
 
-// apply writes a plan. It writes the tunnel configuration when it changed, then the DNS records and recorded routes of
-// the wanted hostnames, then the removals. It writes nothing when the plan has conflicts.
-func (s *ingressSync) apply(ctx context.Context, plan IngressPlan, cfg cloudflare.TunnelConfig, steps []dnsStep) error {
+// apply writes the work of a plan. It writes the tunnel configuration when it changed, then the DNS records and recorded
+// routes of the wanted hostnames, then the removals. It writes nothing when the plan has conflicts.
+func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
+	plan, cfg, steps := work.Plan, work.Config, work.DNS
 	for _, step := range steps {
 		if step.Want.Access != "" {
 			return errAccessPublicationUnavailable
@@ -451,7 +466,11 @@ func (s *ingressSync) apply(ctx context.Context, plan IngressPlan, cfg cloudflar
 		if st.Record != nil {
 			route.DNSRecordID = st.Record.ID
 		}
-		route.RouteCreated, route.DNSCreated, route.DNSPriorComment = ownership(before[st.Want.Hostname], routeActions[st.Want.Hostname], st)
+		action := routeActions[st.Want.Hostname]
+		if action == "change" && guardOnly(s.base, st.Want) {
+			action = "keep"
+		}
+		route.RouteCreated, route.DNSCreated, route.DNSPriorComment = ownership(before[st.Want.Hostname], action, st)
 		if err := s.c.Store.SetIngressRoute(ctx, s.opID, route); err != nil {
 			return errIngressState
 		}

@@ -287,7 +287,7 @@ func TestAccessWritePermissionRefusals(t *testing.T) {
 				op := openIngressPlan(t, f.store)
 				sy := &ingressSync{c: f.ctrl, cf: f.api, opID: op.ID, st: state.IngressState{AccountID: ingressAccount, TunnelID: tid, DNS: true}}
 				wants := []RouteWant{{Hostname: "api.example.com", App: "api", Role: "web", Service: "http://api:80", Access: "family"}}
-				if _, _, _, err := sy.plan(ctx, wants, everyRoute, false); err != nil {
+				if _, err := sy.plan(ctx, wants, everyRoute, false); err != nil {
 					t.Fatalf("reads refused: %v", err)
 				}
 				f.cf.FailRequests(tc.method, "/accounts/"+ingressAccount+"/access"+tc.path(s), status)
