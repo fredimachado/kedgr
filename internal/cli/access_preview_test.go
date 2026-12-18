@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"kedgr/internal/api"
 	"kedgr/internal/manifest"
@@ -119,4 +122,59 @@ func TestAccessDecisionSurvivesCLIValidation(t *testing.T) {
 			t.Errorf("exit %d stderr %q, removal preview lost the decision:\n%s", code, errs.String(), out.String())
 		}
 	})
+}
+
+// heldAccessRows are two held requests as the agent lists them: a deploy whose release changes only the image while
+// api.example.com loses the protection an ingress apply put in place, and an ingress apply that narrows a shared policy,
+// which has no release diff at all.
+func heldAccessRows(t *testing.T) []byte {
+	t.Helper()
+	deployPlan, err := json.Marshal(api.DeployPlan{App: "api", Image: fieldDiffImage, Roles: []string{"web"},
+		Diff: &api.Diff{Changes: []api.DiffChange{{Area: "image", Change: "sha256:aaaaaaaaaaaa -> sha256:bbbbbbbbbbbb"}}},
+		Ingress: &api.IngressPlan{Tunnel: "demo-dev", TunnelID: "t1", DNS: true, AccessDigest: accessDigest, Changes: []api.IngressChange{
+			{Hostname: "api.example.com", App: "api", Role: "web", Route: "change", DNS: "keep", Target: "http://demo-dev-api-web:8080", Previous: "http://demo-dev-api-web:8080", Access: accessPublic}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyPlan, err := json.Marshal(api.DeployPlan{App: manifest.ConnectorAppName, Roles: []string{},
+		Ingress: &api.IngressPlan{Tunnel: "demo-dev", TunnelID: "t1", DNS: true, AccessDigest: accessDigest, Notes: []string{accessUpdated, accessRelogin}, Changes: []api.IngressChange{
+			{Hostname: "web.example.com", App: "web", Role: "web", Route: "keep", DNS: "keep", Target: "http://demo-dev-web-web:8080", Access: "web.example.com stays protected by access policy family (session 168h)"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := time.Date(2026, 11, 16, 11, 58, 30, 0, time.UTC)
+	rows, err := json.Marshal([]api.ApprovalInfo{
+		{ID: "ap1", Actor: "claude", Kind: "deploy", Summary: "deploy api", Plan: deployPlan, Created: created, Expires: created.Add(15 * time.Minute), Status: "pending"},
+		{ID: "ap2", Actor: "claude", Kind: "ingress apply", Summary: "ingress apply", Plan: applyPlan, Created: created, Expires: created.Add(15 * time.Minute), Status: "pending"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func TestApprovalsListShowsAccessDecisions(t *testing.T) {
+	approvalsNow = func() time.Time { return time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { approvalsNow = time.Now })
+	rows := heldAccessRows(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(rows) })) //nolint:errcheck // The test reads what arrives.
+	defer server.Close()
+	var out, errout bytes.Buffer
+	if code := Run([]string{"approvals", "-e", "dev", "--config", ingressCLIConfig(t, server.URL)}, &out, &errout); code != 0 {
+		t.Fatalf("exit %d: %s", code, errout.String())
+	}
+	// Each request's decisions and notes follow its release diff, in plan order.
+	want := "\nap1: changes of api\n" +
+		"  image    sha256:aaaaaaaaaaaa -> sha256:bbbbbbbbbbbb\n" +
+		"  access   " + accessPublic + "\n" +
+		"\nap2: changes of ingress\n" +
+		"  access   web.example.com stays protected by access policy family (session 168h)\n" +
+		"  ingress  " + accessUpdated + "\n" +
+		"  ingress  " + accessRelogin + "\n"
+	if !strings.HasSuffix(out.String(), want) {
+		t.Errorf("approvals lack the Access decisions; want the suffix\n%s\ngot\n%s", want, out.String())
+	}
+	if strings.Contains(out.String(), accessDigest) {
+		t.Errorf("approvals show the digest:\n%s", out.String())
+	}
 }

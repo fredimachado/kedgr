@@ -83,3 +83,38 @@ func TestRollbackConfirmationShowsWhatChanges(t *testing.T) {
 	}
 	golden(t, "action-rollback-diff-120x40", screen)
 }
+
+// accessApplyPlan is an ingress apply an agent asked for: it narrows a shared policy, so it has no release diff, and the
+// decision and notes say who logs in again.
+const accessApplyPlan = `{"app":"ingress","image":"","roles":[],"ingress":{"tunnel":"demo-dev","tunnel_id":"t1","dns":true,` +
+	`"changes":[{"hostname":"web.example.com","app":"web","role":"web","route":"keep","dns":"keep","target":"http://demo-dev-web-web:8080","access":"web.example.com stays protected by access policy family (session 168h)"}],` +
+	`"notes":["access policy family changes for every hostname that uses it","web.example.com: users will log in again after the access policy changes"],` +
+	`"access_digest":"sha256:5d41402abc4b2a76b9719d911017c592ae9c4f1e5d41402abc4b2a76b9719d91"}}`
+
+func TestApprovalDetailShowsAccessDecisions(t *testing.T) {
+	m := loadedModel(t, 160, 40)
+	keys(m, "4")
+	rows := fixtureApprovals()
+	rows[0].Plan = []byte(accessApplyPlan)
+	send(m, approvalsMsg{rows: rows})
+	keys(m, "enter")
+	if m.approvals.detail == nil {
+		t.Fatal("detail not opened")
+	}
+	screen := plain(m)
+	_, below, ok := strings.Cut(screen, "What changes")
+	if !ok {
+		t.Fatalf("the detail has no changes:\n%s", screen)
+	}
+	want := []string{"access   web.example.com stays protected by access policy family (session 168h)",
+		"ingress  access policy family changes for every hostname that uses it",
+		"ingress  web.example.com: users will log in again after the access policy changes"}
+	at := 0
+	for _, w := range want {
+		i := strings.Index(below[at:], w)
+		if i < 0 {
+			t.Fatalf("the changes lack %q after the earlier lines:\n%s", w, screen)
+		}
+		at += i + len(w)
+	}
+}

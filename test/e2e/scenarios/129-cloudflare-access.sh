@@ -615,7 +615,7 @@ for target in "$app --version $WEB_V2_DIGEST" "$comp"; do
   [ -n "$id" ] || die 'the held answer names its approval' "$out"
   if [ "${target%% *}" = "$app" ]; then want=$public; else want=$comp_public; fi
   expect_contains "the held answer for ${target%% *} carries the warning" "$out" "$want"
-  expect_contains "approvals list the change for ${target%% *}" "$(adm approvals 2>&1)" "~ ${want%%;*}"
+  expect_contains "approvals show the warning for ${target%% *}" "$(adm approvals 2>&1)" "access   $want"
   expect_eq "the approval plan carries the warning for ${target%% *}" "$want" \
     "$(decision "$(adm approvals --json | jq -c --arg id "$id" '.[] | select(.id == $id) | .plan')" "${want%% *}")"
   adm reject "$id" -m 'the hostname stays protected' >/dev/null || die 'reject the held request' "$id"
@@ -697,4 +697,23 @@ if [ "$code" -eq 0 ]; then fail 'the changed plan is not approved' "$out"; else 
 expect_contains 'the refusal names the changed plan' "$out" 'the plan changed since it was requested'
 expect_eq 'the changed approval failed' failed "$(adm approvals --all --json | jq -r --arg id "$id" '.[] | select(.id == $id) | .status')"
 expect_eq 'the changed plan ran nothing' 0 "$(accepted_since "$mark")"
+
+# 9.5 A held ingress apply that narrows the policy has no release diff; the approvals list still names the policy change
+# and who logs in again.
+make_ciadmin || die 'make an agent admin token'
+family='{emails: [a@example.com]}'
+manifest | write_manifest || die 'narrow the family policy for ingress apply'
+cf=$(cloudflare_all) || die 'read Cloudflare before the held ingress apply'
+code=0
+out=$(cia ingress apply --manifest-dir "$MAN" 2>&1) || code=$?
+expect_code "the agent's ingress apply is held" 3 "$code" "$out"
+note "$out"
+id=$(held_id "$out")
+[ -n "$id" ] || die 'the held ingress apply names its approval' "$out"
+out=$(adm approvals 2>&1) || die 'list the held ingress apply' "$out"
+note "$out"
+expect_contains 'approvals name the policy change' "$out" 'ingress  access policy family changes for every hostname that uses it'
+expect_contains 'approvals name the re-login' "$out" "ingress  $late_host$relogin"
+adm reject "$id" -m 'the policy stays' >/dev/null || die 'reject the held ingress apply' "$id"
+expect_eq 'the held ingress apply leaves Cloudflare unchanged' "$cf" "$(cloudflare_all)"
 finish

@@ -368,9 +368,20 @@ func printApprovals(out, errout io.Writer, data []byte, all, asJSON bool) int {
 			continue
 		}
 		app, _ := plan[api.JSONField[api.DeployPlan]("App")].(string)
-		if diff, ok := takeDiff(plan); ok {
-			fmt.Fprintf(out, "\n%s: changes of %s\n", terminalSafe(r.ID), terminalSafe(app))
+		diff, ok := takeDiff(plan)
+		// The Access decisions and notes follow the release diff: a request whose release does not change, such as an
+		// ingress apply or a hostname losing protection an ingress apply gave it, still warns here.
+		access := api.AccessLines(r.Plan)
+		if !ok && len(access) == 0 {
+			continue
+		}
+		fmt.Fprintf(out, "\n%s: changes of %s\n", terminalSafe(r.ID), terminalSafe(app))
+		if ok {
 			printStyledDiff(out, "  ", diff, s)
+		}
+		for _, line := range access {
+			area, text, _ := strings.Cut(line, " ")
+			fmt.Fprintln(out, "  "+s.paint(toneMuted, terminalSafe(area+" "))+terminalSafe(text))
 		}
 	}
 	return 0

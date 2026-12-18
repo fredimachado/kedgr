@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -265,4 +266,27 @@ type RestoreRequest struct {
 // LegacyPlan describes fields older plan renderers may encounter in opaque approvals.
 type LegacyPlan struct {
 	Version string `json:"version"`
+}
+
+// AccessLines are the lines a person reads next to a plan's diff about Access protection: each hostname's decision in
+// change order under "access", then each ingress note in plan order under "ingress", laid out like the diff's lines. A
+// held request whose release does not change, such as an ingress apply or a live protection change, warns through
+// them. A plan without ingress, or one that is not a JSON object, has none.
+func AccessLines(plan []byte) []string {
+	var p struct {
+		Ingress *IngressPlan `json:"ingress"`
+	}
+	if json.Unmarshal(plan, &p) != nil || p.Ingress == nil {
+		return nil
+	}
+	var out []string
+	for _, c := range p.Ingress.Changes {
+		if c.Access != "" {
+			out = append(out, fmt.Sprintf("%-*s %s", minAreaWidth, "access", c.Access))
+		}
+	}
+	for _, n := range p.Ingress.Notes {
+		out = append(out, fmt.Sprintf("%-*s %s", minAreaWidth, "ingress", n))
+	}
+	return out
 }
