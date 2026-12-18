@@ -354,7 +354,7 @@ func TestDoctorAccessProtection(t *testing.T) {
 		{"Access API unavailable", func(f *accessFixture) {
 			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/apps", http.StatusInternalServerError)
 		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}},
-		{"policy detail incomplete", func(f *accessFixture) { f.incomplete = f.family.ID }, api.Check{Name: "ingress_access", Detail: "Access policy detail incomplete"}},
+		{"policy detail incomplete", func(f *accessFixture) { f.incomplete = f.family.ID }, api.Check{Name: "ingress_access", Detail: "incomplete Access policy detail"}},
 		{"tunnel configuration unavailable", func(f *accessFixture) {
 			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/cfd_tunnel/"+f.tunnel+"/configurations", http.StatusInternalServerError)
 		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}},
@@ -471,7 +471,7 @@ func TestAccessMonitorAlertsAndRecovers(t *testing.T) {
 		if alerts := f.evaluate(); len(alerts) != 0 {
 			t.Fatalf("alerts while the policy detail is incomplete %+v", alerts)
 		}
-		if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.Detail != "Access policy detail incomplete" || stored.NotifiedState != monitor.Critical {
+		if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.Detail != "incomplete Access policy detail" || stored.NotifiedState != monitor.Critical {
 			t.Fatalf("stored state while the policy detail is incomplete %+v", stored)
 		}
 

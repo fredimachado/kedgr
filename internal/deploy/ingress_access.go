@@ -1540,7 +1540,7 @@ var (
 	errAccessHealthState  = errors.New("state unavailable")
 	errAccessHealthBusy   = errors.New("an operation is running")
 	errAccessHealthCF     = errors.New("Cloudflare Access unavailable") //nolint:staticcheck // Cloudflare is a proper name.
-	errAccessHealthPolicy = errors.New("Access policy detail incomplete")
+	errAccessHealthPolicy = errors.New("incomplete Access policy detail")
 )
 
 // AccessHealth reports, sorted by hostname, every confirmed reason a hostname whose protection intent names an Access
