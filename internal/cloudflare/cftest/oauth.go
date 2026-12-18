@@ -947,6 +947,10 @@ func (f *OAuthFake) controlOAuth(w http.ResponseWriter, r *http.Request) {
 			AccountID string `json:"account_id"`
 			Name      string `json:"name"`
 		} `json:"zone_fixtures"`
+		PermissionGroupFixtures []struct {
+			AccountID string            `json:"account_id"`
+			Groups    []PermissionGroup `json:"groups"`
+		} `json:"permission_group_fixtures"`
 	}
 	if !controlDecode(w, r, &body) {
 		return
@@ -972,6 +976,18 @@ func (f *OAuthFake) controlOAuth(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.resources.AddZone(z.Name)
+	}
+	for _, pg := range body.PermissionGroupFixtures {
+		f.mu.Lock()
+		a := f.accounts[pg.AccountID]
+		if a != nil {
+			a.groups = slices.Clone(pg.Groups)
+		}
+		f.mu.Unlock()
+		if a == nil {
+			writeJSON(w, 400, map[string]string{"error": "unknown account"})
+			return
+		}
 	}
 	f.Configure(body.OAuthConfig)
 	writeJSON(w, 200, map[string]bool{"configured": true})
