@@ -44,10 +44,10 @@ type cloudflareLoginResult struct {
 }
 
 var (
-	cloudflareRuntimeProvider = cloudflareRuntimeForCLI
-	cloudflareBrowserOpener   = openCloudflareBrowser
-	cloudflareLoginTimeout    = 5 * time.Minute
-	cloudflareCommandContext  = commandContext
+	cloudflareRuntimeProvider           = cloudflareRuntimeForCLI
+	cloudflareBrowserOpener             = openCloudflareBrowser
+	cloudflareLoginTimeout              = 5 * time.Minute
+	cloudflareCommandContext            = commandContext
 	cloudflareStdin           io.Reader = os.Stdin
 	cloudflareIsTTY                     = isCloudflareTTY
 )
