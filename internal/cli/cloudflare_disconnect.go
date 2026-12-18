@@ -371,9 +371,8 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 	default:
 		// Definite agent refusal before detach: remove local attempt since detach did not commit.
 		removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Agent refused detach before committing.
-		msg := redactCloudflareText(agentclient.Message(agentRes.Status, agentRes.Data), secrets...)
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "refused", "", cloudflareOutcome{Installed: true}),
-			errors.New(msg)
+			fmt.Errorf("the agent refused the Cloudflare credential detachment (HTTP %d)", agentRes.Status)
 	}
 }
 

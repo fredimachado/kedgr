@@ -1145,11 +1145,10 @@ func submitFinishRetirementForCmd(
 		return settleLostFinishRetirement(ctx, agentHTTP, target, status, attemptDir, attempt, action, errors.New("invalid agent finish_retirement receipt"), secrets, cmdName)
 
 	default:
-		msg := redactCloudflareText(agentclient.Message(agentRes.Status, agentRes.Data), secrets...)
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, action, "retirement_pending",
 				"run "+resumeCmd+" to retry retirement acknowledgement",
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
-			errors.New(msg)
+			fmt.Errorf("the agent refused the Cloudflare retirement acknowledgement (HTTP %d)", agentRes.Status)
 	}
 }
 

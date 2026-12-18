@@ -1300,3 +1300,87 @@ func TestCloudflareRotateRefusesReversedIdentityReadback(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareRefusedAgentResponsesUseFixedDiagnostics(t *testing.T) {
+	const sentinel = "sensitive-unrecognized-agent-secret-9999"
+	refusalBody := []byte(`{"error":"conflict","message":"` + sentinel + `"}`)
+
+	t.Run("refused installation uses fixed text and hides arbitrary agent message", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, _, _, _, _, _ := rotateFixture(t, agent)
+		agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
+			return http.StatusConflict, refusalBody
+		}
+		var out, errs bytes.Buffer
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("refused install exit=%d, want 1", code)
+		}
+		if strings.Contains(out.String()+errs.String(), sentinel) {
+			t.Fatalf("refused install echoed arbitrary agent message %q:\nout=%s\nerr=%s", sentinel, out.String(), errs.String())
+		}
+	})
+
+	t.Run("refused retirement acknowledgement uses fixed text and hides arbitrary agent message", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, _, accountID, zoneID, _, _ := rotateFixture(t, agent)
+		agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
+			if req.Cloudflare != nil && req.Cloudflare.Action == "finish_retirement" {
+				return http.StatusConflict, refusalBody
+			}
+			cand := req.Cloudflare.Candidate
+			agent.mu.Lock()
+			prevCopy := *agent.credential.Current
+			agent.credential.Previous = &prevCopy
+			agent.credential.Current = cand
+			agent.credential.Revision++
+			agent.credential.AttemptID = req.Cloudflare.AttemptID
+			agent.credential.ActionRequired = "retire_previous"
+			agent.credential.Checks = []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: cand.ID, State: "ok"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			}
+			rev := agent.credential.Revision
+			agent.mu.Unlock()
+			b, _ := json.Marshal(api.SecretSetResult{
+				OK: true,
+				Cloudflare: &api.CloudflareReceipt{
+					Revision: rev, AttemptID: req.Cloudflare.AttemptID, TokenID: cand.ID,
+					Checks: []cloudflare.CapabilityCheck{
+						{Kind: "verify", ResourceID: cand.ID, State: "ok"},
+						{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+						{Kind: "zone", ResourceID: zoneID, State: "ok"},
+					},
+				},
+			})
+			return http.StatusOK, b
+		}
+		var out, errs bytes.Buffer
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("refused retirement ack exit=%d, want 1", code)
+		}
+		if strings.Contains(out.String()+errs.String(), sentinel) {
+			t.Fatalf("refused retirement ack echoed arbitrary agent message %q:\nout=%s\nerr=%s", sentinel, out.String(), errs.String())
+		}
+	})
+
+	t.Run("refused detachment uses fixed text and hides arbitrary agent message", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, _, _, _, _, _ := rotateFixture(t, agent)
+		agent.credential.Dependencies = nil
+		agent.credential.RequiredZoneIDs = nil
+		agent.detachHook = func(_ string, _ api.SecretRequest, _ []byte) (int, []byte) {
+			return http.StatusConflict, refusalBody
+		}
+		var out, errs bytes.Buffer
+		code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("refused detach exit=%d, want 1", code)
+		}
+		if strings.Contains(out.String()+errs.String(), sentinel) {
+			t.Fatalf("refused detach echoed arbitrary agent message %q:\nout=%s\nerr=%s", sentinel, out.String(), errs.String())
+		}
+	})
+}

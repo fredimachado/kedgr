@@ -417,13 +417,12 @@ func issueAndInstallCloudflareCredential(
 		return settleLostCloudflareInstall(ctx, agentHTTP, target, req, attemptDir, attempt, issued.Token.ID, errors.New("invalid agent installation receipt"), secrets)
 
 	default:
-		msg := redactCloudflareText(agentclient.Message(agentRes.Status, agentRes.Data), secrets...)
 		installed := false
 		if st, stErr := agentclient.CloudflareCredential(ctx, agentHTTP, target.agent, req.secretName); stErr == nil {
 			installed = statusMatchesCloudflareInstall(st, target, attempt, issued.Token.ID)
 		}
 		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "failed", "run "+resumeCmd+" to reconcile attempt "+attempt.ID, cloudflareOutcome{Installed: installed}),
-			errors.New(msg)
+			fmt.Errorf("the agent refused the Cloudflare credential installation (HTTP %d)", agentRes.Status)
 	}
 }
 
