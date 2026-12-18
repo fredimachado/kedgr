@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/http"
 	"slices"
 	"time"
 
@@ -22,8 +21,7 @@ import (
 // maxConflictEvents bounds how many conflicts an operation records as events.
 const maxConflictEvents = 10
 
-// cloudflareClient builds an API client from the named Cloudflare secret, including managed credentials,
-// and refuses credential-bearing HTTP redirects.
+// cloudflareClient builds an API client from the named Cloudflare secret, including managed credentials.
 func (c *Controller) cloudflareClient(ctx context.Context, tokenSecret string) (*cloudflare.Client, error) {
 	if c.Store == nil {
 		return nil, errCloudflareSecret
@@ -32,20 +30,7 @@ func (c *Controller) cloudflareClient(ctx context.Context, tokenSecret string) (
 	if err != nil || info.Registry != "" || len(value) == 0 {
 		return nil, errCloudflareSecret
 	}
-	client := &http.Client{
-		Timeout:       30 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	if c.CloudflareHTTP != nil {
-		cp := *c.CloudflareHTTP
-		cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		client = &cp
-	}
-	return &cloudflare.Client{
-		BaseURL: c.CloudflareURL,
-		Token:   string(value),
-		HTTP:    client,
-	}, nil
+	return &cloudflare.Client{BaseURL: c.CloudflareURL, Token: string(value), HTTP: c.CloudflareHTTP}, nil
 }
 
 // managedCloudflareScope describes the account and exact zone set authorized for an active managed Cloudflare credential.
