@@ -321,11 +321,36 @@ after_preview_creates=$(curl_local -fsS "http://$addr/_fake/calls" | jq --argjso
 pass "step 2: protected image + Compose overlay previews precisely the two account-wide Access additions"
 
 # ---------------------------------------------------------------------------
-# Step 4: Authorize additional scopes through fake, replace credential, verify policy & retirement.
+# Step 4: Noninteractive consent refusal, interactive incremental consent, policy & agent-checked retirement.
 # ---------------------------------------------------------------------------
 curl_local -fsS -X DELETE "http://$addr/_fake/calls" >/dev/null || die "clear calls before step 4"
-step4_out=$(CI= PATH="$work/browser-bin:$PATH" "$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" --json 2>"$work/step4.err") || die "step 4 upgrade connect failed" "$(cat "$work/step4.err")"
-jq -e '.outcome_state=="connected" and .outcome_action=="retire" and .credential_installed==true and .credential_confirmed==true and .retirement_pending==false' <<<"$step4_out" >/dev/null || die "step 4 unexpected outcome" "$step4_out"
+
+# 4a. Noninteractive --json and CI=true must never open a browser or create tokens.
+code=0
+ni_json=$(CI= PATH="$work/browser-bin:$PATH" "$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" --json 2>"$work/step4-ni-json.err") || code=$?
+[ "$code" -eq 1 ] || die "step 4 noninteractive --json should exit 1, got $code" "$ni_json"
+jq -e '.outcome_state=="refused" and .credential_installed==false' <<<"$ni_json" >/dev/null || die "step 4 noninteractive --json unexpected outcome" "$ni_json"
+for want in "access.write" "access-acct.write" "kedgr cloudflare connect" "kedgr cloudflare login"; do
+  grep -Fq "$want" "$work/step4-ni-json.err" || die "step 4 noninteractive --json stderr missing $want" "$(cat "$work/step4-ni-json.err")"
+done
+code=0
+CI=true PATH="$work/browser-bin:$PATH" "$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" >"$work/step4-ni-ci.out" 2>"$work/step4-ni-ci.err" || code=$?
+[ "$code" -eq 1 ] || die "step 4 CI=true should exit 1, got $code" "$(cat "$work/step4-ni-ci.err")"
+[ ! -e "$work/browser.events" ] || die "step 4 noninteractive/CI connect opened browser"
+ni_creates=$(curl_local -fsS "http://$addr/_fake/calls" | jq '[.[] | select(.Operation=="tokens_create")] | length') || die "count noninteractive creates"
+[ "$ni_creates" -eq 0 ] || die "step 4 noninteractive/CI connect created tokens"
+pass "step 4a: noninteractive --json and CI=true refuse missing Access scopes without opening a browser"
+
+# 4b. Drive interactive incremental consent through the terminal driver with CI cleared.
+curl_local -fsS -X DELETE "http://$addr/_fake/calls" >/dev/null || die "clear calls before step 4b"
+cat >"$work/step4-upgrade.json" <<'JSON'
+[{"wait_text":"Update the managed credential?","timeout":"60s"},{"snapshot":"preview"},
+ {"type":"y"},{"keys":["enter"]},{"wait_text":"Cloudflare connected.","timeout":"60s"},
+ {"expect_exit":0},{"snapshot":"complete"}]
+JSON
+CI= "$TUI_BIN" --command "$CF_CLI_BIN cloudflare connect --context $dns_proj/$dns_env --config $cfg" \
+  --size 180x65 --script "$work/step4-upgrade.json" --out "$LOG/tui-cf140-upgrade" --timeout 120s \
+  --env "PATH=$work/browser-bin:$PATH" --redact-env KEDGR_CF140_DNS_TOKEN >"$work/step4-driver.log" 2>&1 || die "step 4 interactive upgrade failed" "$(cat "$work/step4-driver.log")"
 
 browser_count=$(wc -l <"$work/browser.events") || die "count browser events"
 [ "$browser_count" -eq 1 ] || die "expected 1 incremental browser authorization, got $browser_count"
@@ -339,6 +364,7 @@ token2_id=$(jq -er '.current.id' <<<"$st4") || die "read step 4 token ID"
 jq -e --arg acct "com.cloudflare.api.account.$acct_id" '
   .mode=="managed"
   and .previous==null
+  and .current.access_permissions==true
   and ([.current.policy.policies[] | select(.resource==$acct) | .group_ids[]] | sort) == [
     "10000000000000000000000000000001",
     "10000000000000000000000000000004",
@@ -348,21 +374,25 @@ jq -e --arg acct "com.cloudflare.api.account.$acct_id" '
   and ([.checks[] | select(.kind=="access_apps" and .state=="ok")] | length) == 1
 ' <<<"$st4" >/dev/null || die "step 4 token policy or checks unexpected" "$st4"
 
-# Confirm old token was deleted ONLY AFTER candidate verify + Access checks succeeded.
+# Confirm old token was deleted ONLY AFTER agent-side persisted credential verification and
+# Access checks succeeded (1=CLI check, 2=agent pre-install check, 3=agent persisted readback,
+# 4+=agent pre-retirement status checks, all strictly between tokens_create and tokens_delete).
 step4_calls=$(curl_local -fsS "http://$addr/_fake/calls") || die "read step 4 calls"
 jq -e --arg old "$token1_id" --arg new "$token2_id" '
-  (map(.Operation=="tokens_delete" and .TokenID==$old) | index(true)) as $del
-  | (map(.Operation=="tokens_verify" and .TokenID==$new and .Status==200) | index(true)) as $ver
-  | (map(.Operation=="access_apps" and .Status==200) | index(true)) as $acc
-  | ($del != null and $ver != null and $acc != null and $ver < $del and $acc < $del)
-' <<<"$step4_calls" >/dev/null || die "old token was not deleted after candidate verify and Access checks" "$step4_calls"
+  (map(.Operation=="tokens_create" and .Status==200) | index(true)) as $create
+  | (map(.Operation=="tokens_delete" and .TokenID==$old and .Status==200) | index(true)) as $del
+  | ($create != null and $del != null and $create < $del)
+  and (.[$create:$del] | [ .[] | select(.Operation=="tokens_verify" and .TokenID==$new and .Status==200) ] | length) >= 4
+  and (.[$create:$del] | [ .[] | select(.Operation=="access_organizations" and .Status==200) ] | length) >= 4
+  and (.[$create:$del] | [ .[] | select(.Operation=="access_apps" and .Status==200) ] | length) >= 4
+' <<<"$step4_calls" >/dev/null || die "old token was deleted before agent persisted verification and Access checks completed" "$step4_calls"
 
 # Repeat equivalent connect must be a no-op with zero reauthorization.
 repeat_out=$(CI= PATH="$work/browser-bin:$PATH" "$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" --json 2>"$work/repeat.err") || die "repeat connect failed" "$(cat "$work/repeat.err")"
 jq -e '.outcome_state=="noop"' <<<"$repeat_out" >/dev/null || die "repeat connect was not noop" "$repeat_out"
 browser_count2=$(wc -l <"$work/browser.events") || die "recount browser events"
 [ "$browser_count2" -eq 1 ] || die "repeat connect reauthorized ($browser_count2 opens)"
-pass "step 4: incremental consent replaced token with exact Access policy, retired old ID after checks, and repeat was no-op"
+pass "step 4: interactive incremental consent replaced token with exact Access policy, retired old ID only after agent readback checks, and repeat was no-op"
 
 # ---------------------------------------------------------------------------
 # Step 5: DNS-disabled protected environment (both Access rights, zero zone grants).
