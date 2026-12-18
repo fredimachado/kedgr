@@ -362,7 +362,12 @@ done
 cat >"$work/setup-redirected.json" <<'JSON'
 [{"expect_exit":0},{"snapshot":"complete"}]
 JSON
-CI= "$TUI_BIN" --command "$CF_CLI_BIN setup -e $ENVN --listen $ip:7710 --manifest-dir $work/manifest --config $setup_cfg > $work/setup-redirected.out" --size 300x100 --script "$work/setup-redirected.json" --out "$work/setup-redirected" --timeout 180s >"$work/setup-redirected-driver.log" 2>&1 || die "redirected setup prompted"
+cat >"$work/redirected-setup" <<SH
+#!/bin/sh
+exec "$CF_CLI_BIN" setup -e "$ENVN" --listen "$ip:7710" --manifest-dir "$work/manifest" --config "$setup_cfg" >"$work/setup-redirected.out"
+SH
+chmod 700 "$work/redirected-setup" || die "prepare redirected setup wrapper"
+CI= "$TUI_BIN" --command "$work/redirected-setup" --size 300x100 --script "$work/setup-redirected.json" --out "$work/setup-redirected" --timeout 180s >"$work/setup-redirected-driver.log" 2>&1 || setup_failure redirected
 d exec "$server" touch /run/cf139-fail-once || die "prepare single activation failure"
 mkdir -p "$work/setup-failed-manifest" || die "create failed activation manifest directory"
 sed "s/^network:.*/network: $PROJECT-$ENVN-setup-failed/" "$work/$ENVN-later/kedgr.yml" >"$work/setup-failed-manifest/kedgr.yml" || die "prepare failed activation manifest"
