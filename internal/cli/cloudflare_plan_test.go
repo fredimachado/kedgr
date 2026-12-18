@@ -1259,6 +1259,7 @@ func TestCloudflareLogoutNeverDispatchesRemoteStatus(t *testing.T) {
 	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
 		"shop": {"prod": agent.server.URL},
 	})
+	t.Setenv("KEDGR_CONFIG", cfg)
 	scopes, _ := cfoauth.ProfileScopes("discovery")
 	_, _ = setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
 		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
