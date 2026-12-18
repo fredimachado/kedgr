@@ -117,6 +117,10 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 
 	// Confirm before any target re-read, attempt write, or Cloudflare POST.
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
+	if plan.additionalConsent && len(plan.missingScopes) > 0 && !cloudflareCanIncrementalAuthorize(f, out) {
+		recovery, scopeErr := cloudflareMissingScopeGuidance("connect", wantConfirm, plan.missingScopes)
+		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", recovery, cloudflareOutcome{}), scopeErr
+	}
 	if f.confirm != "" {
 		if f.confirm != wantConfirm {
 			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{}),
@@ -245,7 +249,11 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
 	}
 	if plan.additionalConsent && len(plan.missingScopes) > 0 {
-		if err := authorizeAdditionalCloudflareScopes(ctx, mgr, plan, f, out, errout); err != nil {
+		if !cloudflareCanIncrementalAuthorize(f, out) {
+			recovery, scopeErr := cloudflareMissingScopeGuidance("connect", wantConfirm, plan.missingScopes)
+			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", recovery, cloudflareOutcome{}), scopeErr
+		}
+		if err := authorizeAdditionalCloudflareScopes(ctx, mgr, plan.sessionScopes, plan.missingScopes, f, out, errout); err != nil {
 			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "run kedgr cloudflare connect again to authorize the required permissions", cloudflareOutcome{}), err
 		}
 	}
@@ -712,8 +720,24 @@ func cloudflareCandidateCheckErrorMessage(err error) string {
 	}
 }
 
-func authorizeAdditionalCloudflareScopes(ctx context.Context, mgr *cfoauth.Manager, plan cloudflarePlan, f cloudflareFlags, out, errout io.Writer) error {
-	requested := append(slices.Clone(plan.sessionScopes), plan.missingScopes...)
+func cloudflareCanIncrementalAuthorize(f cloudflareFlags, out io.Writer) bool {
+	return !f.asJSON && !f.dryRun && cloudflareGuideInteractive(out)
+}
+
+func cloudflareMissingScopeGuidance(cmd, contextRef string, missing []string) (recovery string, err error) {
+	sorted := slices.Clone(missing)
+	slices.Sort(sorted)
+	scopeList := strings.Join(sorted, ", ")
+	recovery = fmt.Sprintf("run kedgr cloudflare %s --context %s interactively (or kedgr cloudflare login with %s)", cmd, contextRef, scopeList)
+	return recovery, fmt.Errorf("Cloudflare session is missing required scopes (%s) and cannot authorize interactively in noninteractive mode; %s", scopeList, recovery) //nolint:staticcheck // Cloudflare is a proper name.
+}
+
+func authorizeAdditionalCloudflareScopes(ctx context.Context, mgr *cfoauth.Manager, sessionScopes, missingScopes []string, f cloudflareFlags, out, errout io.Writer) error {
+	if !cloudflareCanIncrementalAuthorize(f, out) {
+		_, err := cloudflareMissingScopeGuidance("connect", "", missingScopes)
+		return err
+	}
+	requested := append(slices.Clone(sessionScopes), missingScopes...)
 	requested = append(requested, cfoauth.ScopeOfflineAccess)
 	requested = cfoauth.KnownScopes(requested)
 	loginCtx, cancel := context.WithTimeout(ctx, cloudflareLoginTimeout)
@@ -743,7 +767,7 @@ func authorizeAdditionalCloudflareScopes(ctx context.Context, mgr *cfoauth.Manag
 			return errors.New("additional Cloudflare authorization failed; try again or run kedgr cloudflare login")
 		}
 	}
-	if missing := missingCloudflareScopes(info.Scopes, plan.missingScopes); len(missing) > 0 {
+	if missing := missingCloudflareScopes(info.Scopes, missingScopes); len(missing) > 0 {
 		return fmt.Errorf("Cloudflare authorization did not grant required permissions (%s)", strings.Join(missing, ", ")) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	return nil

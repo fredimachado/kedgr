@@ -330,6 +330,11 @@ func TestCloudflareAccessIncrementalConsentOnce(t *testing.T) {
 	}
 
 	// 3. Declining interactive consent opens no browser and changes nothing.
+	t.Setenv("CI", "")
+	prevTTY := cloudflareIsTTY
+	cloudflareIsTTY = func(any) bool { return true }
+	t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
 	origConfirm := cloudflareConfirmFunc
 	t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
 	var seenPrompt string
@@ -647,4 +652,102 @@ func TestCloudflareStatusRefusesReadOnlyAccessGroups(t *testing.T) {
 			t.Fatalf("offline status must list Access write rights as unchecked: %+v", doc.UncheckedPermissions)
 		}
 	})
+}
+
+func TestCloudflareAccessIncrementalConsentRequiresInteractiveTerminal(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	standardScopes := []string{
+		cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeAccountAPITokensWrite,
+		cfoauth.ScopeArgoTunnelWrite, cfoauth.ScopeDNSWrite, cfoauth.ScopeOfflineAccess,
+	}
+
+	cases := []struct {
+		name   string
+		ci     string
+		tty    bool
+		args   []string
+		isJSON bool
+	}{
+		{
+			name:   "json_confirm_never_opens_browser",
+			ci:     "",
+			tty:    true,
+			args:   []string{"--confirm", "shop/prod", "--json"},
+			isJSON: true,
+		},
+		{
+			name: "ci_env_never_opens_browser",
+			ci:   "true",
+			tty:  true,
+			args: []string{"--confirm", "shop/prod"},
+		},
+		{
+			name: "non_tty_never_opens_browser",
+			ci:   "",
+			tty:  false,
+			args: []string{"--confirm", "shop/prod"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CI", tc.ci)
+			prevTTY := cloudflareIsTTY
+			cloudflareIsTTY = func(any) bool { return tc.tty }
+			t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			root := t.TempDir()
+			dir := writeAccessManifestFixture(t, root, accessProtectedManifest)
+			cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+			if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+				t.Fatal(err)
+			}
+			fake, _ := setupCloudflareOAuthFixture(t, standardScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+				f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+			})
+
+			var browserOpens atomic.Int32
+			origBrowser := cloudflareBrowserOpener
+			origTimeout := cloudflareLoginTimeout
+			cloudflareLoginTimeout = 50 * time.Millisecond
+			cloudflareBrowserOpener = func(ctx context.Context, link string) error {
+				browserOpens.Add(1)
+				return nil
+			}
+			t.Cleanup(func() {
+				cloudflareBrowserOpener = origBrowser
+				cloudflareLoginTimeout = origTimeout
+			})
+
+			beforeCalls := len(fake.Calls())
+			args := append([]string{"--context", "shop/prod", "--config", cfg}, tc.args...)
+			var out, errs bytes.Buffer
+			code := runCloudflareConnect(args, &out, &errs)
+			if code != 1 {
+				t.Fatalf("%s: exit=%d, want 1 (out=%q err=%q)", tc.name, code, out.String(), errs.String())
+			}
+			if browserOpens.Load() != 0 {
+				t.Fatalf("%s: opened browser %d time(s), want 0", tc.name, browserOpens.Load())
+			}
+			if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
+				t.Fatalf("%s: mutated tokens or agent", tc.name)
+			}
+			errText := errs.String()
+			for _, want := range []string{"access.write", "access-acct.write", "kedgr cloudflare connect", "kedgr cloudflare login"} {
+				if !strings.Contains(errText, want) {
+					t.Fatalf("%s: stderr %q missing %q", tc.name, errText, want)
+				}
+			}
+			if tc.isJSON {
+				var doc cloudflareConnectOutcomeJSON
+				if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+					t.Fatalf("%s: decode JSON: %v\n%s", tc.name, err, out.String())
+				}
+				if doc.OutcomeState != "refused" || doc.CredentialInstalled {
+					t.Fatalf("%s: unexpected JSON outcome %+v", tc.name, doc)
+				}
+			}
+		})
+	}
 }
