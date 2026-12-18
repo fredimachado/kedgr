@@ -196,7 +196,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		}, nil
 	}
 
-	// Step 3: Acquire OAuth credential and save the complete non-secret attempt BEFORE sending POST.
+	// Step 3-7: Acquire OAuth credential, save attempt, issue once, verify, and install in one request.
 	mgr, err := cloudflareSessionProvider()
 	if err != nil {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
@@ -207,39 +207,82 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	}
 	secrets := []string{grant.AccessToken, target.agent.Token, f.confirm}
 
+	_, outcome, err := issueAndInstallCloudflareCredential(ctx, rt, grant.AccessToken, agentHTTP, target, targetKey, attemptDir, cloudflareIssueRequest{
+		action:           plan.Action,
+		resumeCmd:        "kedgr cloudflare connect --resume",
+		secretName:       plan.SecretName,
+		accountID:        plan.Account.ID,
+		zoneIDs:          slices.Clone(plan.Required.ZoneIDs),
+		policy:           plan.Policy,
+		expiresAt:        plan.ExpiresAt,
+		expectedRevision: freshStatus.Revision,
+		tunnelName:       target.loaded.Manifest.TunnelName(target.agent.Env),
+	}, secrets)
+	return outcome, err
+}
+
+type cloudflareIssueRequest struct {
+	action           string
+	resumeCmd        string
+	secretName       string
+	accountID        string
+	zoneIDs          []string
+	policy           cloudflare.CredentialPolicy
+	expiresAt        *time.Time
+	expectedRevision int64
+	tunnelName       string
+	previousTokenID  string
+	keepAttemptOnOK  bool
+}
+
+func issueAndInstallCloudflareCredential(
+	ctx context.Context,
+	rt cloudflareRuntime,
+	accessToken string,
+	agentHTTP *http.Client,
+	target cloudflareTarget,
+	targetKey, attemptDir string,
+	req cloudflareIssueRequest,
+	secrets []string,
+) (cloudflareAttempt, cloudflareOutcome, error) {
+	resumeCmd := req.resumeCmd
+	if resumeCmd == "" {
+		resumeCmd = "kedgr cloudflare connect --resume"
+	}
 	attemptID, err := newCloudflareAttemptID()
 	if err != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
+		return cloudflareAttempt{}, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "failed", "", cloudflareOutcome{}), err
 	}
 	tokenName := cloudflareTokenName(target.agent.Project, target.agent.Env, attemptID)
 	attempt := cloudflareAttempt{
 		Version:          cloudflareAttemptVersion,
 		ID:               attemptID,
-		Action:           plan.Action,
+		Action:           req.action,
 		Phase:            cloudflareAttemptPhaseInit,
 		ClientID:         rt.ClientID,
 		TargetKey:        targetKey,
 		Project:          target.agent.Project,
 		Environment:      target.agent.Env,
-		SecretName:       plan.SecretName,
+		SecretName:       req.secretName,
 		Name:             tokenName,
-		AccountID:        plan.Account.ID,
-		ExpectedRevision: freshStatus.Revision,
-		Policy:           plan.Policy,
+		AccountID:        req.accountID,
+		ExpectedRevision: req.expectedRevision,
+		Policy:           req.policy,
 		StartedAt:        time.Now().UTC(),
-		ExpiresAt:        plan.ExpiresAt,
+		ExpiresAt:        req.expiresAt,
+		PreviousTokenID:  req.previousTokenID,
 	}
 	if err := cloudflareWriteAttempt(attemptDir, attempt); err != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}),
+		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "failed", "", cloudflareOutcome{}),
 			errors.New(redactCloudflareText("save Cloudflare attempt before creation: "+err.Error(), secrets...))
 	}
 
-	// Step 4: Create once (never retry), record returned ID immediately, verify policy and run child checks.
-	opClient := cloudflareAPIClient(rt, grant.AccessToken)
+	// Create once (never retry), record returned ID immediately, verify policy and run child checks.
+	opClient := cloudflareAPIClient(rt, accessToken)
 	issued, createErr := opClient.CreateAccountToken(ctx, cloudflare.TokenSpec{
 		Name:      tokenName,
-		Policy:    plan.Policy,
-		ExpiresAt: plan.ExpiresAt,
+		Policy:    req.policy,
+		ExpiresAt: req.expiresAt,
 	})
 	if issued.Value != "" {
 		secrets = append(secrets, issued.Value)
@@ -247,7 +290,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	if createErr != nil {
 		if errors.Is(createErr, cloudflare.ErrCreationRefused) && !errors.Is(createErr, cloudflare.ErrCreationUncertain) {
 			removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // The definite Cloudflare creation refusal determines the result.
-			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{}),
+			return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "refused", "", cloudflareOutcome{}),
 				errors.New(redactCloudflareText("Cloudflare refused account token creation: "+createErr.Error(), secrets...))
 		}
 		if issued.Token.ID != "" {
@@ -255,7 +298,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 			attempt.Phase = cloudflareAttemptPhaseUncertain
 			cloudflareWriteAttempt(attemptDir, attempt) //nolint:errcheck // The uncertain creation error determines the result; the pre-POST attempt record already exists.
 		}
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "uncertain", "run kedgr cloudflare connect --resume to reconcile attempt "+attempt.ID, cloudflareOutcome{}),
+		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "uncertain", "run "+resumeCmd+" to reconcile attempt "+attempt.ID, cloudflareOutcome{}),
 			errors.New(redactCloudflareText("Cloudflare account token creation outcome is uncertain: "+createErr.Error(), secrets...))
 	}
 
@@ -263,36 +306,35 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	attempt.Phase = cloudflareAttemptPhaseCreated
 	attempt.ExpiresAt = issued.Token.ExpiresAt
 	if err := cloudflareWriteAttempt(attemptDir, attempt); err != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "uncertain", "run kedgr cloudflare connect --resume to reconcile attempt "+attempt.ID, cloudflareOutcome{}),
+		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "uncertain", "run "+resumeCmd+" to reconcile attempt "+attempt.ID, cloudflareOutcome{}),
 			errors.New(redactCloudflareText("record issued Cloudflare token ID: "+err.Error(), secrets...))
 	}
 
 	childClient := cloudflareAPIClient(rt, issued.Value)
-	if err := childClient.VerifyAccountToken(ctx, plan.Account.ID, issued.Token.ID, issued.Token.ExpiresAt); err != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "verification_failed", "run kedgr cloudflare connect --resume to reconcile candidate "+issued.Token.ID, cloudflareOutcome{}),
+	if err := childClient.VerifyAccountToken(ctx, req.accountID, issued.Token.ID, issued.Token.ExpiresAt); err != nil {
+		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "verification_failed", "run "+resumeCmd+" to reconcile candidate "+issued.Token.ID, cloudflareOutcome{}),
 			errors.New(redactCloudflareText("new Cloudflare credential verification failed: "+err.Error(), secrets...))
 	}
-	tunnelName := target.loaded.Manifest.TunnelName(target.agent.Env)
-	if _, err := childClient.CheckCredential(ctx, plan.Policy, tunnelName); err != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "verification_failed", "run kedgr cloudflare connect --resume to reconcile candidate "+issued.Token.ID, cloudflareOutcome{}),
+	if _, err := childClient.CheckCredential(ctx, req.policy, req.tunnelName); err != nil {
+		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "verification_failed", "run "+resumeCmd+" to reconcile candidate "+issued.Token.ID, cloudflareOutcome{}),
 			errors.New(redactCloudflareText("new Cloudflare credential capability check failed: "+err.Error(), secrets...))
 	}
 
-	// Step 5: Deliver candidate to the agent via askAgent on POST secrets with typed body and redaction.
+	// Deliver candidate to the agent via askAgent on POST secrets with typed body and redaction.
 	// Persist the installing phase durably before sending the secret value so pre-install phases
 	// remain authoritative proof that the value never left this process.
 	attempt.Phase = cloudflareAttemptPhaseInstall
 	if err := cloudflareWriteAttempt(attemptDir, attempt); err != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "run kedgr cloudflare connect --resume to reconcile candidate "+issued.Token.ID, cloudflareOutcome{}),
+		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "failed", "run "+resumeCmd+" to reconcile candidate "+issued.Token.ID, cloudflareOutcome{}),
 			errors.New("record Cloudflare installation phase before delivery")
 	}
 
-	expectedRev := freshStatus.Revision
+	expectedRev := req.expectedRevision
 	createdAt := issued.Token.IssuedAt
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	secretName := plan.SecretName
+	secretName := req.secretName
 	secretValue := issued.Value
 	reqBody := api.SecretRequest{
 		Name:  &secretName,
@@ -304,9 +346,9 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 			Candidate: &api.CloudflareTokenMetadata{
 				ID:        issued.Token.ID,
 				Name:      issued.Token.Name,
-				AccountID: plan.Account.ID,
+				AccountID: req.accountID,
 				ClientID:  rt.ClientID,
-				ZoneIDs:   slices.Clone(plan.Required.ZoneIDs),
+				ZoneIDs:   slices.Clone(req.zoneIDs),
 				Policy:    issued.Token.Policy,
 				ExpiresAt: issued.Token.ExpiresAt,
 				CreatedAt: createdAt.UTC(),
@@ -315,58 +357,72 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	}
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "run kedgr cloudflare connect --resume to reconcile attempt "+attempt.ID, cloudflareOutcome{}),
+		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "failed", "run "+resumeCmd+" to reconcile attempt "+attempt.ID, cloudflareOutcome{}),
 			errors.New(redactCloudflareText("encode Cloudflare install request: "+err.Error(), secrets...))
 	}
 
 	endpoint := agentURL(target.agent.Base, target.agent.Prefix, "secrets")
 	agentRes, sendErr := askAgent(ctx, agentHTTP, endpoint, target.agent.Token, http.MethodPost, payload)
 
-	// Step 6 & 7: Handle lost answer, held approval, verified receipt, or agent failure.
+	// Handle lost answer, held approval, verified receipt, or agent failure.
 	if sendErr != nil {
-		return settleLostCloudflareInstall(ctx, agentHTTP, target, plan, attemptDir, attempt, issued.Token.ID, sendErr, secrets)
+		return settleLostCloudflareInstall(ctx, agentHTTP, target, req, attemptDir, attempt, issued.Token.ID, sendErr, secrets)
 	}
 
 	switch agentRes.Status {
 	case http.StatusAccepted:
-		held, ok := decodeCloudflareHeld(agentRes.Data, plan.SecretName, attempt.ID, issued.Token.ID, secrets)
+		held, ok := decodeCloudflareHeld(agentRes.Data, req.secretName, attempt.ID, issued.Token.ID, secrets)
 		if !ok {
-			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "uncertain", "run kedgr cloudflare connect --resume to reconcile attempt "+attempt.ID, cloudflareOutcome{}),
+			return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "uncertain", "run "+resumeCmd+" to reconcile attempt "+attempt.ID, cloudflareOutcome{}),
 				errors.New("invalid agent approval response")
 		}
 		attempt.ApprovalID = held.ID
 		attempt.Phase = cloudflareAttemptPhaseHeld
 		if err := cloudflareWriteAttempt(attemptDir, attempt); err != nil {
-			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "uncertain", "approve "+held.ID+" and run kedgr cloudflare connect --resume", cloudflareOutcome{ApprovalID: held.ID}),
+			return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "uncertain", "approve "+held.ID+" and run "+resumeCmd, cloudflareOutcome{ApprovalID: held.ID}),
 				errors.New(redactCloudflareText("record Cloudflare approval ID: "+err.Error(), secrets...))
 		}
-		return cloudflareOutcome{
+		return attempt, cloudflareOutcome{
 			State:      "held",
-			Action:     plan.Action,
+			Action:     req.action,
 			ApprovalID: held.ID,
-			Recovery:   "approve " + held.ID + " and run kedgr cloudflare connect --resume",
+			Recovery:   "approve " + held.ID + " and run " + resumeCmd,
 		}, nil
 
 	case http.StatusOK:
-		if validCloudflareInstallReceipt(agentRes.Data, attempt.ID, issued.Token.ID, plan.Account.ID, plan.Required.ZoneIDs, freshStatus.Revision) {
-			// Step 9: Remove completed attempt only after the authoritative outcome is checked.
+		if validCloudflareInstallReceipt(agentRes.Data, attempt.ID, issued.Token.ID, req.accountID, req.zoneIDs, req.expectedRevision) {
+			if req.keepAttemptOnOK {
+				attempt.Phase = cloudflareAttemptPhaseInstalled
+				if err := cloudflareWriteAttempt(attemptDir, attempt); err != nil {
+					return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "retirement_pending", "run "+resumeCmd+" to retire previous credential", cloudflareOutcome{Installed: true, RetirementPending: req.previousTokenID != ""}),
+						errors.New("record installed Cloudflare credential before retirement")
+				}
+				return attempt, cloudflareOutcome{
+					State:             "installed",
+					Action:            req.action,
+					Installed:         true,
+					Confirmed:         true,
+					RetirementPending: req.previousTokenID != "",
+				}, nil
+			}
+			// Remove completed attempt only after the authoritative outcome is checked.
 			removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // The verified installation receipt determines the connected outcome.
-			return cloudflareOutcome{
+			return attempt, cloudflareOutcome{
 				State:     "connected",
-				Action:    plan.Action,
+				Action:    req.action,
 				Installed: true,
 				Confirmed: true,
 			}, nil
 		}
-		return settleLostCloudflareInstall(ctx, agentHTTP, target, plan, attemptDir, attempt, issued.Token.ID, errors.New("invalid agent installation receipt"), secrets)
+		return settleLostCloudflareInstall(ctx, agentHTTP, target, req, attemptDir, attempt, issued.Token.ID, errors.New("invalid agent installation receipt"), secrets)
 
 	default:
 		msg := redactCloudflareText(agentclient.Message(agentRes.Status, agentRes.Data), secrets...)
 		installed := false
-		if st, stErr := agentclient.CloudflareCredential(ctx, agentHTTP, target.agent, plan.SecretName); stErr == nil {
+		if st, stErr := agentclient.CloudflareCredential(ctx, agentHTTP, target.agent, req.secretName); stErr == nil {
 			installed = statusMatchesCloudflareInstall(st, target, attempt, issued.Token.ID)
 		}
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "run kedgr cloudflare connect --resume to reconcile attempt "+attempt.ID, cloudflareOutcome{Installed: installed}),
+		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "failed", "run "+resumeCmd+" to reconcile attempt "+attempt.ID, cloudflareOutcome{Installed: installed}),
 			errors.New(msg)
 	}
 }
@@ -382,34 +438,52 @@ func statusMatchesCloudflareInstall(st api.CloudflareCredentialStatus, target cl
 		st.AttemptID == attempt.ID
 }
 
-func statusConfirmsCloudflareInstall(st api.CloudflareCredentialStatus, target cloudflareTarget, plan cloudflarePlan, attempt cloudflareAttempt, tokenID string) bool {
+func statusConfirmsCloudflareInstall(st api.CloudflareCredentialStatus, target cloudflareTarget, accountID string, zoneIDs []string, attempt cloudflareAttempt, tokenID string) bool {
 	return statusMatchesCloudflareInstall(st, target, attempt, tokenID) &&
-		validateInstallChecksOK(tokenID, plan.Account.ID, plan.Required.ZoneIDs, st.Checks)
+		validateInstallChecksOK(tokenID, accountID, zoneIDs, st.Checks)
 }
 
 func settleLostCloudflareInstall(
 	ctx context.Context,
 	agentHTTP *http.Client,
 	target cloudflareTarget,
-	plan cloudflarePlan,
+	req cloudflareIssueRequest,
 	attemptDir string,
 	attempt cloudflareAttempt,
 	tokenID string,
 	cause error,
 	secrets []string,
-) (cloudflareOutcome, error) {
-	fresh, err := agentclient.CloudflareCredential(ctx, agentHTTP, target.agent, plan.SecretName)
-	if err == nil && statusConfirmsCloudflareInstall(fresh, target, plan, attempt, tokenID) {
+) (cloudflareAttempt, cloudflareOutcome, error) {
+	resumeCmd := req.resumeCmd
+	if resumeCmd == "" {
+		resumeCmd = "kedgr cloudflare connect --resume"
+	}
+	fresh, err := agentclient.CloudflareCredential(ctx, agentHTTP, target.agent, req.secretName)
+	if err == nil && statusConfirmsCloudflareInstall(fresh, target, req.accountID, req.zoneIDs, attempt, tokenID) {
+		if req.keepAttemptOnOK {
+			attempt.Phase = cloudflareAttemptPhaseInstalled
+			if wErr := cloudflareWriteAttempt(attemptDir, attempt); wErr != nil {
+				return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "retirement_pending", "run "+resumeCmd+" to retire previous credential", cloudflareOutcome{Installed: true, RetirementPending: req.previousTokenID != ""}),
+					errors.New("record installed Cloudflare credential before retirement")
+			}
+			return attempt, cloudflareOutcome{
+				State:             "installed",
+				Action:            req.action,
+				Installed:         true,
+				Confirmed:         true,
+				RetirementPending: fresh.Previous != nil,
+			}, nil
+		}
 		removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // The verified agent credential status determines the connected outcome.
-		return cloudflareOutcome{
+		return attempt, cloudflareOutcome{
 			State:     "connected",
-			Action:    plan.Action,
+			Action:    req.action,
 			Installed: true,
 			Confirmed: true,
 		}, nil
 	}
 	installed := err == nil && statusMatchesCloudflareInstall(fresh, target, attempt, tokenID)
-	return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "uncertain", "run kedgr cloudflare connect --resume to reconcile attempt "+attempt.ID, cloudflareOutcome{Installed: installed}),
+	return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "uncertain", "run "+resumeCmd+" to reconcile attempt "+attempt.ID, cloudflareOutcome{Installed: installed}),
 		errors.New(redactCloudflareText("Cloudflare installation outcome is uncertain: "+cause.Error(), secrets...))
 }
 

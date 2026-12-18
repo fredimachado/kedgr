@@ -23,11 +23,14 @@ import (
 const (
 	cloudflareAttemptVersion        = 1
 	maxCloudflareTokenNameBytes     = 120
-	cloudflareAttemptPhaseInit      = "creating"
-	cloudflareAttemptPhaseUncertain = "create_uncertain"
-	cloudflareAttemptPhaseCreated   = "created"
-	cloudflareAttemptPhaseHeld      = "held"
-	cloudflareAttemptPhaseInstall   = "installing"
+	cloudflareAttemptPhaseInit       = "creating"
+	cloudflareAttemptPhaseUncertain  = "create_uncertain"
+	cloudflareAttemptPhaseCreated    = "created"
+	cloudflareAttemptPhaseHeld       = "held"
+	cloudflareAttemptPhaseInstall    = "installing"
+	cloudflareAttemptPhaseInstalled  = "installed"
+	cloudflareAttemptPhaseRetired    = "provider_deleted"
+	cloudflareAttemptPhaseRetireHeld = "retire_held"
 )
 
 var cloudflareSyncDir = syncAttemptDir
@@ -89,7 +92,9 @@ type cloudflareAttempt struct {
 	StartedAt            time.Time
 	ExpiresAt            *time.Time
 	ApprovalID           string
+	PreviousTokenID      string
 	DeletedTokenID       string
+	RetireApprovalID     string
 }
 
 type cloudflareOutcome struct {
