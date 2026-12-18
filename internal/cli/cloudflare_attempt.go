@@ -21,20 +21,20 @@ import (
 )
 
 const (
-	cloudflareAttemptVersion         = 1
-	maxCloudflareTokenNameBytes      = 120
-	cloudflareAttemptPhaseInit       = "creating"
-	cloudflareAttemptPhaseUncertain  = "create_uncertain"
-	cloudflareAttemptPhaseCreated    = "created"
+	cloudflareAttemptVersion             = 1
+	maxCloudflareTokenNameBytes          = 120
+	cloudflareAttemptPhaseInit           = "creating"
+	cloudflareAttemptPhaseUncertain      = "create_uncertain"
+	cloudflareAttemptPhaseCreated        = "created"
 	cloudflareAttemptPhaseHeld           = "held"
 	cloudflareAttemptPhaseInstall        = "installing"
 	cloudflareAttemptPhaseInstallRefused = "install_refused"
 	cloudflareAttemptPhaseInstalled      = "installed"
-	cloudflareAttemptPhaseDetaching  = "detaching"
-	cloudflareAttemptPhaseDetachHeld = "detach_held"
-	cloudflareAttemptPhaseDetached   = "detached"
-	cloudflareAttemptPhaseRetired    = "provider_deleted"
-	cloudflareAttemptPhaseRetireHeld = "retire_held"
+	cloudflareAttemptPhaseDetaching      = "detaching"
+	cloudflareAttemptPhaseDetachHeld     = "detach_held"
+	cloudflareAttemptPhaseDetached       = "detached"
+	cloudflareAttemptPhaseRetired        = "provider_deleted"
+	cloudflareAttemptPhaseRetireHeld     = "retire_held"
 )
 
 var cloudflareSyncDir = syncAttemptDir
