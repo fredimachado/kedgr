@@ -1,6 +1,8 @@
 #!/bin/bash
 # Exercise the Access fixture, the guided Access token, the Access preflight and protected publication: Access objects
-# before the guarded tunnel rule and DNS, membership revocation, rollback, takeover and denied writes.
+# before the guarded tunnel rule and DNS, membership revocation, rollback, takeover and denied writes. Then the cleanup:
+# removing protection, hostnames, apps, managed ingress and a disposable environment deletes what Kedgr owns, after its
+# rules and records, and releases what it adopted.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -38,10 +40,21 @@ guide_steps="$work/guide.json"
 guide_err="$work/guide.err"
 guide_out="$LOG/tui-access-$nonce"
 refusal='Cloudflare Access needs Apps and Policies Edit permission'
-app_a='' app_b='' policy=''
+app_a='' app_b='' policy='' adopt_app='' adopt_policy=''
+# The disposable hosted environment that section 10 destroys.
+ea="$ENVN-acc"
+dis="dis-$nonce"
+dis_service="$PROJECT-$ea-$dis-main"
+dis_host="$dis.example.com"
+ea_connector="$PROJECT-$ea-ingress-connector"
+ea_added='' ea_token_set='' ea_destroyed=''
+adopt_host="adopt-$nonce.example.com"
 # The manifest's family policy and the hostnames of the late app, which is absent while late_hosts is empty.
 family='{emails: [a@example.com, b@example.com], email_domains: [example.org]}'
 late_hosts=''
+# late_policy protects the late app's hostnames; extra_policy declares one more policy.
+late_policy=family
+extra_policy=''
 # protected_line protects the environment; app_access and comp_access protect the image hostname and the first Compose hostname.
 protected_line=''
 app_access='        access: family'
@@ -82,6 +95,7 @@ ingress:
       login: [onetimepin]
       policies:
         family: $family
+$extra_policy
 apps:
   $app:
     kind: image
@@ -110,7 +124,7 @@ YML
         port: 80
         health: {test: ["CMD", "true"], interval: 2s, timeout: 2s, start_period: 1s, retries: 3}
         hostnames: [$late_hosts]
-        access: family
+        access: $late_policy
 YML
 }
 
@@ -147,12 +161,20 @@ cleanup() {
     [ -z "${ids:-}" ] || cleanup_fail 'Compose containers remain' "$ids"
     refuse_existing_fixture_name network "${comp_project}_default" || cleanup_fail 'Compose network remains'
   fi
+  if [ -n "$ea_added" ]; then
+    # Only the disposable environment this run added is destroyed, by its exact project and environment.
+    if [ -z "$ea_destroyed" ] && ! out=$(env_cmd "$PROJECT" "$ea" destroy --confirm "$PROJECT/$ea" 2>&1); then
+      cleanup_fail 'destroy the disposable environment' "$out"
+    fi
+    refuse_existing_fixture_name service "$dis_service" || cleanup_fail 'confirm the disposable app service is gone'
+    refuse_existing_fixture_name service "$ea_connector" || cleanup_fail 'confirm the disposable connector is gone'
+    if [ -n "$ea_token_set" ]; then env_cmd "$PROJECT" "$ea" secret rm CF_API_TOKEN >/dev/null || cleanup_fail 'remove the disposable token'; fi
+  fi
   if [ -n "$apply_attempted" ]; then
-    # Removing managed ingress removes the connector. Kedgr keeps its Access records until Access cleanup exists, so
-    # the removal ends with the ingress state refusal after the connector is gone.
+    # Removing managed ingress deletes the Access objects Kedgr owns, then the connector.
     if ! base_manifest | write_manifest; then
       cleanup_fail 'write the manifest without ingress'
-    elif ! out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) && [[ "$out" != *'ingress state recording failed'* ]]; then
+    elif ! out=$(adm ingress apply --manifest-dir "$MAN" 2>&1); then
       cleanup_fail 'remove managed ingress' "$out"
     fi
     refuse_existing_fixture_name service "$connector" || cleanup_fail 'confirm the connector service is gone'
@@ -163,6 +185,8 @@ cleanup() {
       if [ -n "$app_a" ]; then api DELETE "apps/$app_a" >/dev/null || cleanup_fail 'delete first application'; fi
       if [ -n "$app_b" ]; then api DELETE "apps/$app_b" >/dev/null || cleanup_fail 'delete second application'; fi
       if [ -n "$policy" ]; then api DELETE "policies/$policy" >/dev/null || cleanup_fail 'delete reusable policy'; fi
+      if [ -n "$adopt_app" ]; then api DELETE "apps/$adopt_app" >/dev/null || cleanup_fail 'delete the adopted application'; fi
+      if [ -n "$adopt_policy" ]; then api DELETE "policies/$adopt_policy" >/dev/null || cleanup_fail 'delete the adopted policy'; fi
     else
       cleanup_fail 'refuse cleanup of a different account'
     fi
@@ -716,4 +740,232 @@ expect_contains 'approvals name the policy change' "$out" 'ingress  access polic
 expect_contains 'approvals name the re-login' "$out" "ingress  $late_host$relogin"
 adm reject "$id" -m 'the policy stays' >/dev/null || die 'reject the held ingress apply' "$id"
 expect_eq 'the held ingress apply leaves Cloudflare unchanged' "$cf" "$(cloudflare_all)"
+
+# 10. Cleanup. Kedgr deletes the Access objects it owns only after their rules and DNS records are settled, and releases
+# the ones it adopted. An ingress apply first settles the family policy that 9.4 changed in Cloudflare.
+manifest | write_manifest || die 'write the manifest for the cleanup'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'settle the family policy' "$out"
+tunnel_id=$(fake_state | jq -er '.tunnels[0].id') || die 'read the tunnel ID'
+# access_writes STATE N: the Access writes after the first N, as [kind, target] pairs.
+access_writes() {
+  jq -c --argjson n "$2" '[.writes[$n:][] | select(.kind | test("^(app|policy|idp)_|^revoke_tokens$")) | [.kind, .target]]' <<<"$1"
+}
+# settled_first STATE N: every configuration and DNS write after the first N comes before the first Access deletion.
+settled_first() {
+  jq -e --argjson n "$2" '.writes[$n:] as $w |
+    ([range(0; $w | length) | select($w[.].kind == "app_delete" or $w[.].kind == "policy_delete")] | min) as $first |
+    $first != null and all(range(0; $w | length); ($w[.].kind | test("^(config_put|record_)") | not) or . < $first)' <<<"$1" >/dev/null
+}
+# rule_of STATE HOST: HOST's rules in the tunnel configuration.
+rule_of() { jq -cS --arg host "$2" '[.configs[.tunnels[0].id].ingress[] | select(.hostname == $host)]' <<<"$1"; }
+# record_of STATE HOST: the ID of HOST's one DNS record.
+record_of() { jq -er --arg host "$2" '[.records["example.com"][] | select(.name == $host) | .id] | select(length == 1) | .[0]' <<<"$1"; }
+
+# 10.1 The image hostname becomes public: the PUT takes the guard off its rule, then its application is deleted. Its
+# record and service stay, and the Compose hostname stays protected.
+app_access=''
+manifest | write_manifest || die 'make the image hostname public'
+state=$(fake_state) || die 'read fake state before the public transition'
+n=$(jq '.writes | length' <<<"$state")
+public_id=$(app_id "$state" "$hostname") || die 'find the image hostname application' "$state"
+rule=$(rule_of "$state" "$hostname") && records=$(jq -c '.records' <<<"$state") || die 'snapshot the rule and records'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the public transition' "$out"
+state=$(fake_state) || die 'read fake state after the public transition'
+expect_eq 'the public transition writes the configuration, then deletes the application' \
+  "[[\"config_put\",\"$tunnel_id\"],[\"app_delete\",\"$public_id\"]]" \
+  "$(jq -c --argjson n "$n" '[.writes[$n:][] | [.kind, .target]]' <<<"$state")"
+expect_eq 'the public rule keeps its service and loses only the guard' \
+  "$(jq -cS 'map(.originRequest |= del(.access) | if .originRequest == {} then del(.originRequest) else . end)' <<<"$rule")" "$(rule_of "$state" "$hostname")"
+expect_eq 'the public transition keeps the DNS records' "$records" "$(jq -c '.records' <<<"$state")"
+protected "$state" "$comp_host" 168h || die 'the Compose hostname stays protected' "$state"
+pass 'the Compose hostname stays protected'
+
+# 10.2 A hostname the late app drops loses its rule and record before its application.
+late_hosts="$late_host, $take_host"
+manifest | write_manifest || die 'drop the second late hostname'
+n=$(jq '.writes | length' <<<"$state")
+late2_id=$(app_id "$state" "$late_host2") && late2_record=$(record_of "$state" "$late_host2") || die 'find the second late hostname' "$state"
+out=$(adm deploy "$late" --version "$WEB_V2_DIGEST" --manifest-dir "$MAN" 2>&1) || die 'deploy without the second hostname' "$out"
+state=$(fake_state) || die 'read fake state after the hostname removal'
+expect_eq 'the hostname removal writes the rule, the record and then the application' \
+  "[[\"config_put\",\"$tunnel_id\"],[\"record_delete\",\"$late2_record\"],[\"app_delete\",\"$late2_id\"]]" \
+  "$(jq -c --argjson n "$n" '[.writes[$n:][] | [.kind, .target]]' <<<"$state")"
+
+# 10.3 Removing the late app deletes its applications, the taken over one included, and keeps the family policy that
+# the Compose app still uses and the manual policy the taken over application had.
+late_id=$(app_id "$state" "$late_host") || die 'find the late application' "$state"
+out=$(adm remove "$late" --dry-run 2>&1) || die 'preview the removal of the late app' "$out"
+note "$out"
+expect_contains 'the removal preview says the taken over application goes' "$out" "$take_host: Kedgr stops publishing it, then deletes its Access application"
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm remove "$late" 2>&1) || die 'remove the late app' "$out"
+state=$(fake_state) || die 'read fake state after removing the late app'
+expect_eq 'removing the late app deletes its two applications and no policy' \
+  "$(jq -cn --arg a "$late_id" --arg b "$take_id" '[["app_delete",$a],["app_delete",$b]] | sort')" "$(access_writes "$state" "$n" | jq -c sort)"
+settled_first "$state" "$n" || die 'the late app rules and records go before its applications' "$(jq -c --argjson n "$n" '.writes[$n:]' <<<"$state")"
+pass 'the late app rules and records go before its applications'
+expect_eq 'the manual policy survives its application' "$manual_policy" "$(jq -c --arg policy "$policy" '.access_policies[$policy]' <<<"$state")"
+protected "$state" "$comp_host" 168h || die 'the Compose hostname keeps the family policy' "$state"
+pass 'the Compose hostname keeps the family policy'
+refuse_existing_fixture_name service "$late_service" || die 'the late service is gone'
+
+# 10.4 An application and policy Kedgr adopted are released unchanged when the app goes.
+payload=$(jq -nc --arg name "manual-crew-$nonce" '{name:$name,decision:"allow",include:[{email:{email:"d@example.com"}}]}') || die 'encode the crew policy'
+out=$(api POST policies "$payload") || die 'create the crew policy'
+adopt_policy=$(jq -er '.result.id | select(length > 0)' <<<"$out") || die 'read the crew policy ID'
+payload=$(jq -nc --arg name "manual-adopt-$nonce" --arg host "$adopt_host" --arg idp "$idp" --arg policy "$adopt_policy" \
+  '{name:$name,type:"self_hosted",destinations:[{type:"public",uri:$host}],allowed_idps:[$idp],auto_redirect_to_identity:true,session_duration:"168h",policies:[{id:$policy,precedence:1}]}') ||
+  die 'encode the adopted application'
+out=$(api POST apps "$payload") || die 'create the adopted application'
+adopt_app=$(jq -er '.result.id | select(length > 0)' <<<"$out") || die 'read the adopted application ID'
+extra_policy='        crew: {emails: [d@example.com]}'
+late_hosts="$adopt_host" late_policy=crew
+manifest | write_manifest || die 'publish the adopted hostname'
+state=$(fake_state) || die 'read the seeded objects'
+seeded() { jq -cS --arg a "$adopt_app" --arg p "$adopt_policy" '{app: .access_apps[$a], policy: .access_policies[$p]}' <<<"$1"; }
+before_adopt=$(seeded "$state")
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm deploy "$late" --version "$WEB_V2_DIGEST" --manifest-dir "$MAN" 2>&1) || die 'deploy the adopted hostname' "$out"
+state=$(fake_state) || die 'read fake state after the adoption'
+expect_eq 'the adoption writes no Access object' '[]' "$(access_writes "$state" "$n")"
+jq -e --arg host "$adopt_host" --arg app "$adopt_app" '
+  [.configs[.tunnels[0].id].ingress[] | select(.hostname == $host)] as $rules |
+  ($rules | length == 1) and $rules[0].originRequest.access.audTag == [.access_apps[$app].aud]' <<<"$state" >/dev/null ||
+  die 'the adopted application guards the hostname' "$state"
+pass 'the adopted application guards the hostname'
+out=$(adm remove "$late" --dry-run 2>&1) || die 'preview the release' "$out"
+note "$out"
+expect_contains 'the removal preview says the adopted application stays' "$out" \
+  "$adopt_host: Kedgr releases the existing Access application; it stays in Cloudflare and still controls access"
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm remove "$late" 2>&1) || die 'remove the app of the adopted hostname' "$out"
+state=$(fake_state) || die 'read fake state after the release'
+expect_eq 'the release writes no Access object' '[]' "$(access_writes "$state" "$n")"
+expect_eq 'the adopted application and policy are unchanged' "$before_adopt" "$(seeded "$state")"
+
+# 10.5 A failed application deletion stops the removal; after an agent restart and with the fault cleared, a retry deletes
+# exactly that application.
+late_hosts="$late_host" late_policy=family
+manifest | write_manifest || die 'protect the late hostname again'
+out=$(adm deploy "$late" --version "$WEB_V2_DIGEST" --manifest-dir "$MAN" 2>&1) || die 'deploy the late app again' "$out"
+state=$(fake_state) || die 'read fake state before the failed cleanup'
+late_id=$(app_id "$state" "$late_host") || die 'find the new late application' "$state"
+fault DELETE apps 500 || die 'inject a failed application deletion'
+code=0
+out=$(adm remove "$late" 2>&1) || code=$?
+if [ "$code" -eq 0 ]; then fail 'a failed application deletion fails the removal' "$out"; else pass 'a failed application deletion fails the removal'; fi
+expect_contains 'the removal names the Access failure' "$out" 'Cloudflare Access update failed'
+state=$(fake_state) || die 'read fake state after the failed cleanup'
+jq -e --arg app "$late_id" --arg host "$late_host" '.access_apps[$app] != null and
+  all(.configs[.tunnels[0].id].ingress[]; .hostname != $host) and all(.records["example.com"][]; .name != $host)' <<<"$state" >/dev/null ||
+  die 'the failed cleanup keeps the application after its rule and record are gone' "$state"
+pass 'the failed cleanup keeps the application after its rule and record are gone'
+stop_agent || die 'stop the agent after the failed cleanup'
+start_agent || die 'restart the agent after the failed cleanup'
+clear_faults || die 'clear the failed deletion'
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm remove "$late" 2>&1) || die 'retry the removal' "$out"
+state=$(fake_state) || die 'read fake state after the retry'
+expect_eq 'the retry deletes only the application left behind' "[[\"app_delete\",\"$late_id\"]]" \
+  "$(jq -c --argjson n "$n" '[.writes[$n:][] | [.kind, .target]]' <<<"$state")"
+refuse_existing_fixture_name service "$late_service" || die 'the late service is gone after the retry'
+
+# 10.6 Destroying a disposable hosted environment deletes its application and policy, and leaves this environment's
+# objects, the login method and its API token secret.
+ea_dir=$(env_dir "$PROJECT" "$ea")
+if [ -e "$ea_dir" ] || [ -e "$RUN/state-$PROJECT-$ea" ] || [ -e "$RUN/environments.d/$PROJECT-$ea.json" ]; then
+  die 'reserve the disposable environment' "$PROJECT/$ea"
+fi
+for name in "$dis_service" "$ea_connector"; do
+  refuse_existing_fixture_name service "$name" || die 'reserve a disposable service name' "$name"
+done
+ea_added=1
+add_environment "$PROJECT" "$ea" || die 'add the disposable environment'
+# add_environment rewrote the agent configuration, so point the agent at the fake again.
+stop_agent || die 'stop the agent'
+jq --arg url "http://$addr/client/v4" '.cloudflare_api_url = $url' "$RUN/agent.json" >"$RUN/agent.json.new" &&
+  chmod 600 "$RUN/agent.json.new" && mv -f "$RUN/agent.json.new" "$RUN/agent.json" || die 'configure fake API again'
+start_agent || die 'restart the agent with the disposable environment'
+cat >"$ea_dir/kedgr.yml" <<YML || die 'write the disposable manifest'
+project: $PROJECT
+network: $PROJECT-$ea
+ingress:
+  cloudflare:
+    account_id: $account
+    api_token_secret: CF_API_TOKEN
+    image: $pinned
+    access:
+      login: [onetimepin]
+      policies:
+        family: {emails: [a@example.com]}
+apps:
+  $dis:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        port: 80
+        health: {test: ["CMD", "true"], interval: 2s, timeout: 2s, start_period: 1s, retries: 3}
+        hostnames: [$dis_host]
+        access: family
+YML
+ea_token_set=1
+out=$(env_cmd "$PROJECT" "$ea" secret set CF_API_TOKEN <"$token_file" 2>&1) || die 'store the disposable token' "$out"
+out=$(env_cmd "$PROJECT" "$ea" ingress apply 2>&1) || die 'apply ingress in the disposable environment' "$out"
+out=$(env_cmd "$PROJECT" "$ea" deploy "$dis" --version v1 2>&1) || die 'deploy the disposable app' "$out"
+ea_scope="kedgr:$PROJECT/$ea"
+state=$(fake_state) || die 'read fake state in the disposable environment'
+dis_id=$(jq -er --arg name "$ea_scope:app:$dis_host" '[.access_apps[] | select(.name == $name) | .id] | select(length == 1) | .[0]' <<<"$state") ||
+  die 'the disposable hostname has its application' "$state"
+dis_policy=$(jq -er --arg name "$ea_scope:policy:family" '[.access_policies[] | select(.name == $name) | .id] | select(length == 1) | .[0]' <<<"$state") ||
+  die 'the disposable environment has its family policy' "$state"
+# others STATE: every Access object of the account outside the disposable environment.
+others() {
+  jq -cS --arg scope "$ea_scope:" '{apps: [.access_apps[] | select(.name | startswith($scope) | not)],
+    policies: [.access_policies[] | select(.name | startswith($scope) | not)], providers: .identity_providers}' <<<"$1"
+}
+kept=$(others "$state")
+out=$(env_cmd "$PROJECT" "$ea" destroy --confirm "$PROJECT/$ea" --dry-run 2>&1) || die 'preview the destroy' "$out"
+note "$out"
+expect_contains 'the destroy preview says the application goes' "$out" "$dis_host: Kedgr stops publishing it, then deletes its Access application"
+n=$(jq '.writes | length' <<<"$state")
+out=$(env_cmd "$PROJECT" "$ea" destroy --confirm "$PROJECT/$ea" 2>&1) || die 'destroy the disposable environment' "$out"
+ea_destroyed=1
+state=$(fake_state) || die 'read fake state after the destroy'
+expect_eq 'the destroy deletes the application, then the policy' "[[\"app_delete\",\"$dis_id\"],[\"policy_delete\",\"$dis_policy\"]]" "$(access_writes "$state" "$n")"
+settled_first "$state" "$n" || die 'the destroy settles the rule and record first' "$(jq -c --argjson n "$n" '.writes[$n:]' <<<"$state")"
+pass 'the destroy settles the rule and record first'
+expect_eq 'the destroy leaves the other Access objects and the login method' "$kept" "$(others "$state")"
+secrets=$(env_cmd "$PROJECT" "$ea" secret list --json) || die 'list the disposable secrets'
+jq -e 'any(.[]; .name == "CF_API_TOKEN")' <<<"$secrets" >/dev/null || die 'the destroy keeps the API token secret' "$secrets"
+pass 'the destroy keeps the API token secret'
+refuse_existing_fixture_name service "$dis_service" || die 'the disposable app service is gone'
+refuse_existing_fixture_name service "$ea_connector" || die 'the disposable connector is gone'
+
+# 10.7 Removing managed ingress deletes the last application and the family policy after the rules and records, and keeps
+# the login method, the released objects and the API token secret.
+base_manifest | write_manifest || die 'write the manifest without ingress'
+state=$(fake_state) || die 'read fake state before the ingress removal'
+comp_id=$(app_id "$state" "$comp_host") || die 'find the Compose application' "$state"
+out=$(adm ingress apply --dry-run --manifest-dir "$MAN" 2>&1) || die 'preview the ingress removal' "$out"
+note "$out"
+expect_contains 'the ingress removal preview says the Compose application goes' "$out" "$comp_host: Kedgr stops publishing it, then deletes its Access application"
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'remove managed ingress' "$out"
+apply_attempted=''
+state=$(fake_state) || die 'read fake state after the ingress removal'
+expect_eq 'the ingress removal deletes the application, then the family policy' \
+  "[[\"app_delete\",\"$comp_id\"],[\"policy_delete\",\"$family_id\"]]" "$(access_writes "$state" "$n")"
+settled_first "$state" "$n" || die 'the ingress removal settles rules and records first' "$(jq -c --argjson n "$n" '.writes[$n:]' <<<"$state")"
+pass 'the ingress removal settles rules and records first'
+jq -e --arg scope "$scope:" --arg idp "$idp" --arg app "$adopt_app" '
+  (.identity_providers | keys == [$idp]) and (.access_apps | keys == [$app]) and
+  all(.access_policies[]; .name | startswith($scope) | not)' <<<"$state" >/dev/null || die 'only the login method and released objects remain' "$state"
+pass 'only the login method and released objects remain'
+expect_eq 'the released objects are unchanged' "$before_adopt" "$(seeded "$state")"
+secrets=$(adm secret list --json) || die 'list secrets after the ingress removal'
+jq -e 'any(.[]; .name == "CF_API_TOKEN")' <<<"$secrets" >/dev/null || die 'the ingress removal keeps the API token secret' "$secrets"
+pass 'the ingress removal keeps the API token secret'
+refuse_existing_fixture_name service "$connector" || die 'the connector is gone'
+manifest | write_manifest || die 'restore the manifest for the cleanup'
 finish
