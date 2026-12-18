@@ -1,5 +1,5 @@
 #!/bin/bash
-# C2 step 5: missing manifest fields stop setup before SSH or Cloudflare.
+# Cloudflare choices in the secret guide, plus C2's read-only setup guidance.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 export FS_HOME="$RUN/cloudflare-guided-home" FS_DOCKER_HOST="unix://$SOCK" DOCKER_CONFIG="$E2E_ROOT/docker-config"
@@ -14,9 +14,14 @@ nonce=$(printf '%s' "$work" | sha256sum | cut -c1-16)
 server="g${scope}-${nonce}"
 cf_pid="$work/fake.pid"
 cf_log="$LOG/cloudflare-guided-fake.log"
-started=""; fake_started=""
+started=""; fake_started=""; agent_changed=""
 die() { fail "$1" "${2:-}"; exit 1; }
 cleanup() {
+	if [ -n "$agent_changed" ]; then
+	  stop_agent >/dev/null 2>&1 || :
+	  cp "$work/agent.before" "$RUN/agent.json" || echo "could not restore agent configuration" >&2
+	  start_agent >/dev/null 2>&1 || echo "could not restart restored agent" >&2
+	fi
   if [ -n "$fake_started" ]; then stop_proc "$cf_pid" "$CF_BIN" || :; fi
   if [ -n "$started" ]; then bash "$fixture" rm "$server" >/dev/null 2>&1 || echo "could not remove setup fixture" >&2; fi
   rm -rf "$work"
@@ -91,5 +96,154 @@ sed -n '/^    account_id: /p' "$work/err" | sed 's/<YOUR_CLOUDFLARE_ACCOUNT_ID>/
 "$CF_CLI_BIN" config validate -e "$ENVN" --manifest-dir "$work/manifest" >"$work/validate.out" 2>"$work/validate.err"
 code=$?
 expect_code "applying setup snippet passes strict validation" 0 "$code" "$(cat "$work/validate.err")"
-# C1/C2 later: activated-target sign-in, manual/later choices, held outcomes and rerun setup.
+# C1 steps 1-5 and 8. Each environment starts with its own empty encrypted state.
+umask 077
+cfg="$work/guide-config.json"
+agent_url=$(jq -er --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].environments[$e].url' "$RUN/admin.json") || die "read guide agent URL"
+printf '{"projects":{}}\n' >"$cfg" || die "create guide configuration"
+cp "$RUN/agent.json" "$work/agent.before" || die "capture agent configuration"
+stop_agent || die "stop agent before adding guide environments"
+agent_changed=1
+for mode in signin saved manual later held; do
+  en="$ENVN-$mode"
+  var="KEDGR_CF139_${mode^^}_TOKEN"
+  extra=()
+  if [ "$mode" = held ]; then extra=(--agent); fi
+  generated=$("$BIN" agent token --project "$PROJECT" -e "$en" --name guide --scope admin "${extra[@]}") || die "generate guide credential"
+  token=$(sed -n 's/^token: //p' <<<"$generated")
+  entry=$(sed -n '3p' <<<"$generated")
+  [[ $token == bty.* && $entry == \{* ]] || die "invalid generated guide credential"
+  export "$var=$token"
+  unset token generated
+  mkdir -p "$work/$en/state" || die "create guide state directory"
+  openssl rand 32 >"$work/$en/key" || die "create guide encryption key"
+  jq --arg p "$PROJECT" --arg e "$en" --arg d "$work/$en/state" --arg k "$work/$en/key" --argjson t "$entry" --arg mode "$mode" --arg url "http://$addr/client/v4" '
+    .cloudflare_api_url = $url | .environments += [{project:$p,environment:$e,state_dir:$d,key_file:$k,tokens:[$t],protected:($mode=="held")}]
+  ' "$RUN/agent.json" >"$work/agent.next" || die "add guide environment"
+  cp "$work/agent.next" "$RUN/agent.json" || die "write guide agent configuration"
+  jq --arg p "$PROJECT" --arg e "$en" --arg u "$agent_url" --arg v "$var" '.projects[$p].environments[$e]={url:$u,token_env:$v}' "$cfg" >"$work/config.next" || die "add guide target"
+  cp "$work/config.next" "$cfg" || die "write guide target"
+  cat >"$work/$en/kedgr.yml" <<YML
+project: $PROJECT
+network: $NETWORK
+ingress:
+  cloudflare:
+    account_id: acct-139
+    api_token_secret: CF_TOKEN
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: nginx
+    roles:
+      main:
+        port: 80
+        hostnames: [web.example.com]
+YML
+  if [ "$mode" = held ]; then
+    printf '    env:\n      secret: [Z_AFTER]\n' >>"$work/$en/kedgr.yml" || die "add held guide follow-up"
+  fi
+done
+start_agent >/dev/null || die "start isolated guide environments"
+
+# The fake browser completes redirects in memory, without putting authorization
+# codes in child arguments, logs, or captured terminal frames.
+mkdir -p "$work/browser-bin" || die "create fake browser"
+printf '{"origin":"http://%s"}\n' "$addr" >"$work/browser-config.json" || die "configure fake browser"
+cat >"$work/browser.py" <<'PY'
+import json, pathlib, sys, urllib.error, urllib.request
+root = pathlib.Path(__file__).parent
+origin = json.loads((root / "browser-config.json").read_text())["origin"]
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+opener = urllib.request.build_opener(NoRedirect)
+def location(url):
+    try:
+        with opener.open(url, timeout=30) as response:
+            return response.headers["Location"]
+    except urllib.error.HTTPError as response:
+        return response.headers["Location"]
+try:
+    start = sys.argv[1]
+    from urllib.parse import urlsplit
+    callback = "http://" + urlsplit(start).netloc + "/oauth/callback"
+    body = {"client_id":"000000000000000000000000000000a1", "grant_id":"grant-139", "redirect_uri":callback,
+            "scopes":["account-settings.read","zone.read","account-api-tokens.write","argotunnel.write","dns.write","offline_access"],
+            "accounts":["acct-139"], "account_fixtures":[{"id":"acct-139","name":"Guide account"}],
+            "zone_fixtures":[{"account_id":"acct-139","name":"example.com"}]}
+    request = urllib.request.Request(origin + "/_fake/oauth", data=json.dumps(body).encode(), headers={"Content-Type":"application/json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        response.read()
+    with urllib.request.urlopen(location(location(start)), timeout=30) as response:
+        response.read()
+    with (root / "browser.events").open("a") as events:
+        events.write("authorized\n")
+except Exception:
+    sys.stderr.write("fake browser could not complete authorization\n")
+    sys.exit(1)
+PY
+printf '#!/bin/sh\nexec /usr/bin/python3 "%s/browser.py" "$1"\n' "$work" >"$work/browser-bin/xdg-open" || die "write fake browser launcher"
+chmod 700 "$work/browser-bin/xdg-open" || die "make fake browser executable"
+cat >"$work/signin.json" <<'JSON'
+[{"wait_text":"Choose [1-3]:"},{"type":"1"},{"keys":["enter"]},
+ {"wait_text":"Create and install this credential?","timeout":"60s"},{"snapshot":"preview"},
+ {"type":"y"},{"keys":["enter"]},{"wait_text":"Cloudflare connected.","timeout":"60s"},
+ {"expect_exit":0},{"snapshot":"complete"}]
+JSON
+guide() {
+  local name=$1 mode=$2 script=$3 en="$ENVN-$2" var="KEDGR_CF139_${2^^}_TOKEN"
+  "$TUI_BIN" --command "$CF_CLI_BIN secret set -e $en --project $PROJECT --config $cfg --manifest-dir $work/$en" \
+    --size 180x65 --script "$script" --out "$LOG/tui-cloudflare-$name" --timeout 120s \
+    --env "PATH=$work/browser-bin:$PATH" --redact-env "$var" --redact-env KEDGR_CF139_MANUAL_VALUE >"$work/$name-driver.log" 2>&1
+}
+for mode in signin saved; do
+  guide "$mode" "$mode" "$work/signin.json" || die "$mode managed guide failed" "terminal driver did not complete"
+  status=$("$CF_CLI_BIN" cloudflare status --context "$PROJECT/$ENVN-$mode" --config "$cfg" --json) || die "read managed guide status"
+  jq -e '.mode=="managed" and .current.account_id=="acct-139" and .secret_name=="CF_TOKEN"' <<<"$status" >/dev/null || die "agent did not receive managed guide credential"
+done
+count=$(wc -l <"$work/browser.events") || die "read browser events"
+[ "$count" -eq 1 ] || die "saved session started another authorization"
+pass "guide signs in once and reuses the saved session on the selected targets"
+cat >"$work/healthy.json" <<'JSON'
+[{"wait_text":"every secret the manifest needs is stored"},{"expect_exit":0},{"snapshot":"complete"}]
+JSON
+guide healthy signin "$work/healthy.json" || die "healthy credential guide failed"
+if grep -Fq 'Sign in with Cloudflare' "$LOG/tui-cloudflare-healthy/complete.txt"; then die "healthy credential prompted"; fi
+pass "healthy stored credential skips the Cloudflare choice"
+export KEDGR_CF139_MANUAL_VALUE=$(cat "$work/token")
+jq -n --arg value "$KEDGR_CF139_MANUAL_VALUE" '[{wait_text:"Choose [1-3]:"},{type:"2"},{keys:["enter"]},
+ {wait_text:"Value of CF_TOKEN (hidden"},{type:$value},{keys:["enter"]},
+ {wait_text:"stored CF_TOKEN"},{expect_exit:0},{snapshot:"complete"}]' >"$work/manual.json" || die "prepare manual guide"
+guide manual manual "$work/manual.json" || die "manual credential guide failed"
+cat >"$work/later.json" <<'JSON'
+[{"wait_text":"Choose [1-3]:"},{"type":"3"},{"keys":["enter"]},
+ {"wait_text":"skipped CF_TOKEN"},{"expect_exit":1},{"snapshot":"complete"}]
+JSON
+guide later later "$work/later.json" || die "deferred credential guide failed"
+out=$("$BIN" secret list -e "$ENVN-later" --project "$PROJECT" --config "$cfg" --manifest-dir "$work/$ENVN-later" --json) || die "read deferred guide inventory"
+jq -e '.secrets|length==0' <<<"$out" >/dev/null || die "later stored a credential"
+pass "manual entry and configure later preserve their stored and unmet outcomes"
+cat >"$work/held.json" <<'JSON'
+[{"wait_text":"Choose [1-3]:"},{"type":"1"},{"keys":["enter"]},
+ {"wait_text":"Create and install this credential?","timeout":"60s"},{"type":"y"},{"keys":["enter"]},
+ {"wait_text":"held for approval:","timeout":"60s"},{"expect_exit":3},{"snapshot":"complete"}]
+JSON
+guide held held "$work/held.json" || die "held guide did not stop at exitHeld"
+out=$("$BIN" secret list -e "$ENVN-held" --project "$PROJECT" --config "$cfg" --manifest-dir "$work/$ENVN-held" --json) || die "read held guide inventory"
+jq -e '(.secrets|length==0) and any(.missing[];.name=="Z_AFTER")' <<<"$out" >/dev/null || die "held guide continued to another mutation"
+pass "held guide stops before configuring another secret"
+if ! python3 - "$LOG" "$work/token" <<'PY'
+import pathlib, re, sys
+token = pathlib.Path(sys.argv[2]).read_bytes().strip()
+pattern = re.compile(rb"fake-(?:access|refresh|code|child)-[0-9a-f]{32}")
+for path in pathlib.Path(sys.argv[1]).rglob("*"):
+    if path.is_file():
+        data = path.read_bytes()
+        if token in data or pattern.search(data):
+            sys.exit(1)
+PY
+then die "Cloudflare credential appeared in captured output"; fi
+pass "guide and SSH fixture artifacts contain no Cloudflare credential sentinels"
+# C2 later: activated-target choices, held next steps and rerun setup.
 finish
