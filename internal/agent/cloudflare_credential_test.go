@@ -989,7 +989,8 @@ func TestCloudflareStatusWithholdsRetirementWhenReplacementUnverified(t *testing
 		t.Fatalf("install with readback failure: got %d %s, want 502", wInst.Code, wInst.Body.String())
 	}
 
-	// 1. Replacement fails fresh verification (401 refused): must NOT instruct retire_previous.
+	// 1. Replacement fails fresh verification (401 refused) while Previous is pending:
+	// must NOT instruct retire_previous or reinstall (install is refused while Previous != nil).
 	mode = "refused"
 	wRefused := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
 	if wRefused.Code != http.StatusOK {
@@ -999,11 +1000,16 @@ func TestCloudflareStatusWithholdsRetirementWhenReplacementUnverified(t *testing
 	if err := strictjson.Unmarshal(wRefused.Body.Bytes(), &stRefused); err != nil {
 		t.Fatal(err)
 	}
-	if stRefused.ActionRequired == "retire_previous" || stRefused.ActionRequired != "reinstall" {
-		t.Fatalf("action_required when replacement refused = %q, want reinstall (never retire_previous)", stRefused.ActionRequired)
+	if stRefused.ActionRequired != "verify_replacement" {
+		t.Fatalf("action_required when replacement refused with pending previous = %q, want verify_replacement", stRefused.ActionRequired)
+	}
+	// Confirm the agent indeed refuses install while Previous is pending, and accepts GET status for verify_replacement.
+	third, thirdMeta := e.issueChild("kedgr-f5-3", e.policy, &exp)
+	if wBlocked := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", third.Value, 2, "att-f5-blocked", thirdMeta, true)); wBlocked.Code != http.StatusConflict {
+		t.Fatalf("install dry run while Previous pending = %d %s, want 409", wBlocked.Code, wBlocked.Body.String())
 	}
 
-	// 2. Provider unavailable (503): must NOT instruct retire_previous.
+	// 2. Provider unavailable (503) while Previous is pending: must return verify_replacement (never retire_previous).
 	mode = "unavailable"
 	wUnavail := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
 	if wUnavail.Code != http.StatusOK {
@@ -1013,11 +1019,11 @@ func TestCloudflareStatusWithholdsRetirementWhenReplacementUnverified(t *testing
 	if err := strictjson.Unmarshal(wUnavail.Body.Bytes(), &stUnavail); err != nil {
 		t.Fatal(err)
 	}
-	if stUnavail.ActionRequired == "retire_previous" || stUnavail.ActionRequired != "verify_replacement" {
+	if stUnavail.ActionRequired != "verify_replacement" {
 		t.Fatalf("action_required when provider unavailable = %q, want verify_replacement (never retire_previous)", stUnavail.ActionRequired)
 	}
 
-	// 3. Once every fresh check succeeds, status recommends retire_previous.
+	// 3. Once every fresh check succeeds, status recommends retire_previous, and finish_retirement is accepted.
 	mode = ""
 	wOK := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
 	if wOK.Code != http.StatusOK {
@@ -1029,5 +1035,26 @@ func TestCloudflareStatusWithholdsRetirementWhenReplacementUnverified(t *testing
 	}
 	if stOK.ActionRequired != "retire_previous" {
 		t.Fatalf("action_required when all checks ok = %q, want retire_previous", stOK.ActionRequired)
+	}
+	if wRetire := e.f.call("POST", "/secrets", apAdminToken, e.retireBody("CF_TOKEN", 2, first.Token.ID, true, false)); wRetire.Code != http.StatusOK {
+		t.Fatalf("finish_retirement when status recommends retire_previous: %d %s", wRetire.Code, wRetire.Body.String())
+	}
+
+	// 4. Now Previous is cleared (rev 3). If the active credential fails fresh verification (401),
+	// status recommends reinstall, and install is accepted in that state.
+	mode = "refused"
+	wReinstall := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
+	if wReinstall.Code != http.StatusOK {
+		t.Fatalf("status when active credential refused without pending previous: %d %s", wReinstall.Code, wReinstall.Body.String())
+	}
+	var stReinstall api.CloudflareCredentialStatus
+	if err := strictjson.Unmarshal(wReinstall.Body.Bytes(), &stReinstall); err != nil {
+		t.Fatal(err)
+	}
+	if stReinstall.ActionRequired != "reinstall" {
+		t.Fatalf("action_required when refused without pending previous = %q, want reinstall", stReinstall.ActionRequired)
+	}
+	if wInst3 := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", third.Value, 3, "att-f5-reinstall", thirdMeta, false)); wInst3.Code != http.StatusOK {
+		t.Fatalf("install when status recommends reinstall: %d %s", wInst3.Code, wInst3.Body.String())
 	}
 }

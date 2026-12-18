@@ -73,10 +73,10 @@ func (rt *routeRuntime) handleCloudflareCredential(call routeCall) {
 		switch {
 		case allOK && cred.Previous != nil:
 			status.ActionRequired = "retire_previous"
-		case !allOK && hardFail:
-			status.ActionRequired = "reinstall"
 		case !allOK && cred.Previous != nil:
 			status.ActionRequired = "verify_replacement"
+		case !allOK && hardFail:
+			status.ActionRequired = "reinstall"
 		}
 	case cred.Previous != nil:
 		status.Mode = "pending"
