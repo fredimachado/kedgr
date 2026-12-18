@@ -736,3 +736,36 @@ func TestOAuthFakeOmissionRetainsRefreshAndLostResponseConsumesIt(t *testing.T) 
 		t.Fatal("lost replacement left consumed refresh usable")
 	}
 }
+
+func TestOAuthFakeListMetadataMatchesEachEndpoint(t *testing.T) {
+	f, srv := oauthFixture(t)
+	zone := f.AddAccount("account-a", "Same name").AddZone("example.com")
+	f.AddAccount("account-a", "Same name").AddZone("shop.example.com")
+	access := loginFake(t, f, srv, "grant-a")["access_token"].(string)
+	createChild(t, srv, access, zone)
+	createChild(t, srv, access, zone)
+	for _, tc := range []struct {
+		path  string
+		total int
+		pages bool
+	}{
+		{"/accounts", 2, false}, {"/accounts/account-a/tokens/permission_groups", 6, false}, {"/accounts/account-a/tokens", 2, false}, {"/zones", 2, true},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			for page := 1; page <= 2; page++ {
+				status, body := oauthRequest(t, srv, "GET", "/client/v4"+tc.path+"?per_page=1&page="+string(rune('0'+page)), access, "")
+				if status != 200 {
+					t.Fatal("list failed")
+				}
+				info := body["result_info"].(map[string]any)
+				want := map[string]any{"page": float64(page), "per_page": float64(1), "count": float64(1), "total_count": float64(tc.total)}
+				if tc.pages {
+					want["total_pages"] = float64(tc.total)
+				}
+				if !reflect.DeepEqual(info, want) {
+					t.Errorf("unexpected list metadata: got %v, want %v", info, want)
+				}
+			}
+		})
+	}
+}

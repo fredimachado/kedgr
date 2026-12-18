@@ -786,7 +786,11 @@ func oauthList[T any](w http.ResponseWriter, r *http.Request, list []T) {
 	total := len(list)
 	start := min((n-1)*per, total)
 	end := min(start+per, total)
-	writeJSON(w, 200, map[string]any{"success": true, "errors": []any{}, "messages": []any{}, "result": list[start:end], "result_info": map[string]int{"page": n, "per_page": per, "count": end - start, "total_count": total, "total_pages": (total + per - 1) / per}})
+	info := map[string]int{"page": n, "per_page": per, "count": end - start, "total_count": total}
+	if strings.TrimPrefix(r.URL.Path, "/client/v4") == "/zones" {
+		info["total_pages"] = (total + per - 1) / per
+	}
+	writeJSON(w, 200, map[string]any{"success": true, "errors": []any{}, "messages": []any{}, "result": list[start:end], "result_info": info})
 }
 
 func (f *OAuthFake) accountTokens(w http.ResponseWriter, r *http.Request, t oauthTarget, a *oauthAccount, g *fakeGrant, scopes []string) {
