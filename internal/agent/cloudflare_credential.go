@@ -205,7 +205,10 @@ func validateCloudflareSecretRequest(call routeCall, wire api.SecretRequest, del
 		if len(val) == 0 || len(val) > api.MaxSecretValue || !utf8.ValidString(val) || strings.ContainsAny(val, "\x00\r\n") {
 			return validatedCloudflareRequest{}, errors.New("invalid secret value")
 		}
-		candState, candMeta, err := validateCandidateMetadata(*cf.Candidate, val)
+		if cloudflareInstallOverlapsSecret(val, cf.AttemptID, *cf.Candidate) {
+			return validatedCloudflareRequest{}, errors.New("candidate metadata cannot contain secret value")
+		}
+		candState, candMeta, err := validateCandidateMetadata(*cf.Candidate)
 		if err != nil {
 			return validatedCloudflareRequest{}, err
 		}
@@ -789,16 +792,49 @@ func hasOutstandingCloudflareAccess(ctx context.Context, s *state.Store) (bool, 
 	return len(policies) > 0, nil
 }
 
-func validateCandidateMetadata(meta api.CloudflareTokenMetadata, secretValue string) (state.CloudflareToken, *api.CloudflareTokenMetadata, error) {
+func cloudflareInstallOverlapsSecret(secretValue, attemptID string, meta api.CloudflareTokenMetadata) bool {
+	if secretValue == "" {
+		return false
+	}
+	overlaps := func(s string) bool {
+		return s != "" && (s == secretValue || strings.Contains(s, secretValue) || strings.Contains(secretValue, s))
+	}
+	if overlaps(attemptID) ||
+		overlaps(meta.ID) ||
+		overlaps(meta.Name) ||
+		overlaps(meta.AccountID) ||
+		overlaps(meta.ClientID) ||
+		overlaps(meta.Policy.AccountID) {
+		return true
+	}
+	for _, z := range meta.ZoneIDs {
+		if overlaps(z) {
+			return true
+		}
+	}
+	for _, p := range meta.Policy.Policies {
+		if overlaps(p.Resource) {
+			return true
+		}
+		if dot := strings.LastIndexByte(p.Resource, '.'); dot >= 0 && overlaps(p.Resource[dot+1:]) {
+			return true
+		}
+		for _, g := range p.GroupIDs {
+			if overlaps(g) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateCandidateMetadata(meta api.CloudflareTokenMetadata) (state.CloudflareToken, *api.CloudflareTokenMetadata, error) {
 	if !validCloudflareID(meta.ID) ||
 		!validCloudflareID(meta.AccountID) ||
 		!validCloudflareID(meta.ClientID) ||
 		!validPrintableText(meta.Name, maxCloudflareTokenNameLen) ||
 		meta.CreatedAt.IsZero() {
 		return state.CloudflareToken{}, nil, errors.New("invalid candidate metadata")
-	}
-	if secretValue != "" && (meta.ID == secretValue || meta.Name == secretValue || meta.AccountID == secretValue || meta.ClientID == secretValue) {
-		return state.CloudflareToken{}, nil, errors.New("candidate metadata cannot contain secret value")
 	}
 	var expiresAt *time.Time
 	if meta.ExpiresAt != nil {
@@ -1056,7 +1092,7 @@ func checkUnredactedCloudflarePlan(p api.SecretPlan, redact func(string) string)
 		if m == nil {
 			return nil
 		}
-		if _, _, err := validateCandidateMetadata(*m, ""); err != nil {
+		if _, _, err := validateCandidateMetadata(*m); err != nil {
 			return err
 		}
 		for _, s := range []string{m.ID, m.Name, m.AccountID, m.ClientID, m.Policy.AccountID} {

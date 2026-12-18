@@ -1351,3 +1351,259 @@ func TestCloudflareInstallRefusesAccessState(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareInstallRejectsSecretInMetadataFields(t *testing.T) {
+	e := newCFTestEnv(t, true)
+	ctx := context.Background()
+	exp := time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)
+	issued, baseMeta := e.issueChild("kedgr-secret-guard", e.policy, &exp)
+
+	cloneMeta := func() api.CloudflareTokenMetadata {
+		cp := *baseMeta
+		cp.ZoneIDs = slices.Clone(baseMeta.ZoneIDs)
+		cp.Policy = cloudflare.CredentialPolicy{
+			AccountID: baseMeta.Policy.AccountID,
+			Policies:  make([]cloudflare.Policy, len(baseMeta.Policy.Policies)),
+		}
+		for i, p := range baseMeta.Policy.Policies {
+			cp.Policy.Policies[i] = cloudflare.Policy{
+				Resource: p.Resource,
+				GroupIDs: slices.Clone(p.GroupIDs),
+			}
+		}
+		return cp
+	}
+
+	const sentinel = "cf_secret_val_9a8b7c6d"
+	const embedded = "pre_" + sentinel + "_post"
+
+	cases := []struct {
+		name  string
+		build func() (value, attemptID string, meta api.CloudflareTokenMetadata)
+	}{
+		{
+			name: "attempt_id equal to value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				return sentinel, sentinel, cloneMeta()
+			},
+		},
+		{
+			name: "attempt_id contains value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				return sentinel, embedded, cloneMeta()
+			},
+		},
+		{
+			name: "value contains attempt_id",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				return "tok-" + "att-embed-target" + "-end", "att-embed-target", cloneMeta()
+			},
+		},
+		{
+			name: "candidate id equal to value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.ID = sentinel
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "candidate id contains value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.ID = embedded
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "value contains candidate id",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				return "tok-" + m.ID + "-end", "att-1", m
+			},
+		},
+		{
+			name: "candidate name equal to value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.Name = sentinel
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "candidate name contains value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.Name = "kedgr " + sentinel + " prod"
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "value contains candidate name",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				return "tok-" + m.Name + "-end", "att-1", m
+			},
+		},
+		{
+			name: "account_id equal to value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.AccountID = sentinel
+				m.Policy.AccountID = sentinel
+				m.Policy.Policies[0].Resource = "com.cloudflare.api.account." + sentinel
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "account_id contains value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.AccountID = embedded
+				m.Policy.AccountID = embedded
+				m.Policy.Policies[0].Resource = "com.cloudflare.api.account." + embedded
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "value contains account_id",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				return "tok-" + m.AccountID + "-end", "att-1", m
+			},
+		},
+		{
+			name: "client_id equal to value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.ClientID = sentinel
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "client_id contains value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.ClientID = embedded
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "value contains client_id",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				return "tok-" + m.ClientID + "-end", "att-1", m
+			},
+		},
+		{
+			name: "permission group_id equal to value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.Policy.Policies[0].GroupIDs[0] = sentinel
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "permission group_id contains value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.Policy.Policies[0].GroupIDs[0] = embedded
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "value contains permission group_id",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				return "tok-" + m.Policy.Policies[0].GroupIDs[0] + "-end", "att-1", m
+			},
+		},
+		{
+			name: "zone_id equal to value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.ZoneIDs = []string{sentinel}
+				m.Policy.Policies[1].Resource = "com.cloudflare.api.account.zone." + sentinel
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "zone_id contains value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.ZoneIDs = []string{embedded}
+				m.Policy.Policies[1].Resource = "com.cloudflare.api.account.zone." + embedded
+				return sentinel, "att-1", m
+			},
+		},
+		{
+			name: "value contains zone_id",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				return "tok-" + m.ZoneIDs[0] + "-end", "att-1", m
+			},
+		},
+		{
+			name: "other policy resource embeds value",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				m := cloneMeta()
+				m.Policy.Policies = append(m.Policy.Policies, cloudflare.Policy{
+					Resource: "com.cloudflare.api.account.other." + embedded,
+					GroupIDs: []string{cftest.TunnelWriteGroupID},
+				})
+				return sentinel, "att-1", m
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			val, attID, meta := tc.build()
+			beforeCalls := len(e.fake.Calls())
+
+			for _, reqCase := range []struct {
+				label  string
+				token  string
+				dryRun bool
+			}{
+				{"dry_run", apAdminToken, true},
+				{"protected_agent", apAgentAdmin, false},
+				{"direct_admin", apAdminToken, false},
+			} {
+				body := e.installBody("CF_TOKEN", val, 0, attID, &meta, reqCase.dryRun)
+				w := e.f.call("POST", "/secrets", reqCase.token, body)
+				if w.Code != http.StatusBadRequest {
+					t.Fatalf("%s: status=%d body=%s, want 400", reqCase.label, w.Code, w.Body.String())
+				}
+				var apiErr api.Error
+				if err := strictjson.Unmarshal(w.Body.Bytes(), &apiErr); err != nil {
+					t.Fatalf("%s: decode error: %v (%s)", reqCase.label, err, w.Body.String())
+				}
+				if apiErr.Code != "bad_request" || apiErr.Message != "invalid request" {
+					t.Fatalf("%s: error=%+v, want fixed bad_request/invalid request", reqCase.label, apiErr)
+				}
+				if strings.Contains(w.Body.String(), val) || strings.Contains(w.Body.String(), sentinel) {
+					t.Fatalf("%s: error response leaked secret", reqCase.label)
+				}
+			}
+
+			if got := len(e.fake.Calls()) - beforeCalls; got != 0 {
+				t.Fatalf("expected 0 provider calls, got %d", got)
+			}
+			approvals, err := e.f.s.Approvals(ctx, "", e.f.now)
+			if err != nil || len(approvals) != 0 {
+				t.Fatalf("expected 0 held approvals, got %+v err=%v", approvals, err)
+			}
+			cred, err := e.f.s.CloudflareCredential(ctx)
+			if err != nil || cred.Revision != 0 || cred.Current != nil {
+				t.Fatalf("expected unchanged credential state, got %+v err=%v", cred, err)
+			}
+		})
+	}
+
+	// Normal install still passes (direct admin install succeeds and stores credential).
+	wOK := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", issued.Value, 0, "att-normal-ok", baseMeta, false))
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("normal install failed: %d %s", wOK.Code, wOK.Body.String())
+	}
+}
