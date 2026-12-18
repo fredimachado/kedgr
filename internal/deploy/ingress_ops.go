@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/engine"
+	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
 	"kedgr/internal/state"
 )
@@ -921,7 +923,7 @@ func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
 	if slices.ContainsFunc(intents, func(i state.AccessIntent) bool { return i.Policy != "" }) {
 		out.AccessSession, out.GlobalSession = st.AccessSession, "unavailable"
 		if reachable {
-			out.GlobalSession, out.GlobalSessionShorter = globalSession(ctx, cf, st)
+			out.GlobalSession, out.GlobalSessionShorter = c.globalSession(ctx, cf, st)
 		}
 	}
 	return out, nil
@@ -929,9 +931,15 @@ func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
 
 // globalSession reads the account's global session and reports whether it ends before the applied application session.
 // A session Cloudflare does not report is "unavailable": its default is never assumed.
-func globalSession(ctx context.Context, cf *cloudflare.Client, st state.IngressState) (string, bool) {
+func (c *Controller) globalSession(ctx context.Context, cf *cloudflare.Client, st state.IngressState) (string, bool) {
 	org, err := cf.Organization(ctx, st.AccountID)
-	if err != nil || org.SessionDuration == "" {
+	if err != nil {
+		attrs := append([]slog.Attr{slog.String("reason", "read_failed")}, accessFailureAttributes(err)...)
+		logctx.From(ctx, c.Log).LogAttrs(ctx, slog.LevelWarn, "global Access session unavailable", attrs...)
+		return "unavailable", false
+	}
+	if org.SessionDuration == "" {
+		logctx.From(ctx, c.Log).WarnContext(ctx, "global Access session unavailable", "reason", "session_duration_missing")
 		return "unavailable", false
 	}
 	global, gerr := time.ParseDuration(org.SessionDuration)

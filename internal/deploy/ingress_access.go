@@ -8,12 +8,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"kedgr/internal/cloudflare"
+	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
@@ -1576,27 +1578,61 @@ func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 // accessEvidence reads what AccessHealth compares the recorded applications with: the account's Access inventory, its
 // team name and the tunnel's configuration.
 func (c *Controller) accessEvidence(ctx context.Context) (cloudflare.AccessInventory, string, cloudflare.TunnelConfig, error) {
+	start := time.Now()
+	warn := func(step string, err error) {
+		attrs := []slog.Attr{slog.String("step", step), slog.Int64("elapsed_ms", time.Since(start).Milliseconds())}
+		if deadline, ok := ctx.Deadline(); ok {
+			attrs = append(attrs, slog.Int64("deadline_ms", time.Until(deadline).Milliseconds()))
+		}
+		if step == "inventory" {
+			if read := cloudflare.AccessRead(err); read != "" {
+				attrs = append(attrs, slog.String("read", read))
+			}
+		}
+		switch step {
+		case "client":
+			attrs = append(attrs, slog.String("failure", "secret"))
+		case "team_name":
+			attrs = append(attrs, slog.String("failure", "response"))
+		default:
+			attrs = append(attrs, accessFailureAttributes(err)...)
+		}
+		logctx.From(ctx, c.Log).LogAttrs(ctx, slog.LevelWarn, "Access health check could not read Cloudflare", attrs...)
+	}
 	st, err := c.Store.Ingress(ctx)
 	if err != nil {
 		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthState
 	}
 	cf, err := c.cloudflareClient(ctx, st.APITokenSecret)
 	if err != nil {
+		warn("client", err)
 		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
 	}
 	inv, err := cf.AccessInventory(ctx, st.AccountID)
 	if err != nil {
+		warn("inventory", err)
 		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
 	}
 	team, err := inv.Organization.TeamName()
 	if err != nil {
+		warn("team_name", err)
 		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
 	}
 	cfg, err := cf.GetConfig(ctx, st.AccountID, st.TunnelID)
 	if err != nil {
+		warn("tunnel_config", err)
 		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
 	}
 	return inv, team, cfg, nil
+}
+
+func accessFailureAttributes(err error) []slog.Attr {
+	f := cloudflare.ClassifyFailure(err)
+	attrs := []slog.Attr{slog.String("failure", f.Class)}
+	if f.Class == "status" {
+		attrs = append(attrs, slog.Int("status", f.Status), slog.Any("codes", f.Codes))
+	}
+	return attrs
 }
 
 // accessProblems compares the recorded application of one protected hostname with Cloudflare: the application at the
