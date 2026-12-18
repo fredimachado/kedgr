@@ -2,8 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -1612,4 +1614,77 @@ func TestCloudflareRotationAndDisconnectResumeRouting(t *testing.T) {
 			t.Fatalf("connect --resume discarded or altered disconnect receipt: %+v err=%v", remaining, rErr)
 		}
 	})
+}
+
+func TestCloudflareRotateOmitsExpiryAndPreviewsNoScheduledExpiry(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg, _, _, _, _, _ := rotateFixture(t, agent)
+	// Give the existing credential a finite 26-hour lifetime (previously reproduced with >1h cutoff).
+	exp := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+	agent.credential.Current.CreatedAt = time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+	agent.credential.Current.ExpiresAt = &exp
+
+	var createBody []byte
+	origRT, err := cloudflareRuntimeProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body bytes.Buffer
+		_, _ = body.ReadFrom(r.Body)
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens") {
+			createBody = append([]byte(nil), body.Bytes()...)
+		}
+		upstream := strings.TrimSuffix(origRT.APIBase, "/client/v4") + r.URL.RequestURI()
+		req, _ := http.NewRequestWithContext(r.Context(), r.Method, upstream, bytes.NewReader(body.Bytes()))
+		req.Header = r.Header.Clone()
+		resp, rErr := http.DefaultClient.Do(req)
+		if rErr != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		var respBody bytes.Buffer
+		_, _ = respBody.ReadFrom(resp.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(respBody.Bytes())
+	}))
+	t.Cleanup(cfProxy.Close)
+	prevRT := cloudflareRuntimeProvider
+	cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+		rt := origRT
+		rt.APIBase = cfProxy.URL + "/client/v4"
+		return rt, nil
+	}
+	t.Cleanup(func() { cloudflareRuntimeProvider = prevRT })
+
+	prevConfirm := cloudflareConfirmFunc
+	var previewText string
+	cloudflareConfirmFunc = func(_ context.Context, out io.Writer, _ string, _ string) (bool, error) {
+		if buf, ok := out.(*bytes.Buffer); ok {
+			previewText = buf.String()
+		}
+		return true, nil
+	}
+	t.Cleanup(func() { cloudflareConfirmFunc = prevConfirm })
+
+	var out, errs bytes.Buffer
+	code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+	if code != 0 || errs.Len() != 0 {
+		t.Fatalf("interactive rotate exit=%d err=%q out=%q", code, errs.String(), out.String())
+	}
+	if !strings.Contains(previewText, "No scheduled expiry") {
+		t.Fatalf("interactive rotation preview omitted expiry disclosure:\n%s", previewText)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(createBody, &payload); err != nil {
+		t.Fatalf("decode create POST body %q: %v", string(createBody), err)
+	}
+	if _, hasExpiry := payload["expires_on"]; hasExpiry {
+		t.Fatalf("rotation create POST unexpectedly sent expires_on: %s", string(createBody))
+	}
+	if agent.credential.Current == nil || agent.credential.Current.ExpiresAt != nil {
+		t.Fatalf("expected installed replacement to have nil ExpiresAt, got %+v", agent.credential.Current)
+	}
 }

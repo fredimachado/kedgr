@@ -295,15 +295,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 			errors.New("recorded Cloudflare policy differs from current permission requirements; run kedgr cloudflare connect for a policy change")
 	}
 	plan.Policy = reproduced
-
-	var newExpiresAt *time.Time
-	if cur.ExpiresAt != nil {
-		if lifetime := cur.ExpiresAt.Sub(cur.CreatedAt); lifetime > time.Hour {
-			t := time.Now().UTC().Add(lifetime).Truncate(time.Second)
-			newExpiresAt = &t
-		}
-	}
-	plan.ExpiresAt = newExpiresAt
+	plan.ExpiresAt = nil
 
 	// Step 4: Show intended replacement and confirm.
 	if f.confirm == "" {
@@ -318,6 +310,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		if len(cur.ZoneIDs) > 0 {
 			fmt.Fprintf(out, "  Zones:    %s\n", strings.Join(cur.ZoneIDs, ", "))
 		}
+		fmt.Fprintln(out, "  Expiry:   No scheduled expiry")
 		prompt := fmt.Sprintf("Create replacement credential and retire %s for %s? [y/N] ", cur.ID, wantConfirm)
 		yes, cErr := cloudflareConfirmFunc(ctx, out, prompt, wantConfirm)
 		if cErr != nil {
@@ -368,7 +361,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		accountID:        cur.AccountID,
 		zoneIDs:          slices.Clone(cur.ZoneIDs),
 		policy:           reproduced,
-		expiresAt:        newExpiresAt,
+		expiresAt:        nil,
 		expectedRevision: freshStatus.Revision,
 		previousTokenID:  cur.ID,
 		keepAttemptOnOK:  true,
