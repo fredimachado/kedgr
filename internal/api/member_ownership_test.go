@@ -133,6 +133,7 @@ func TestAgentJSONMemberOwnership(t *testing.T) {
 		"cli/alias.go:commandSummaries:map key:version":     1,
 		// CLI subcommands and operation state values.
 		"cli/context.go:contextCommands:map key:remove":            1,
+		"cli/cloudflare.go:cloudflareCommands:map key:status":      1,
 		"cli/deploy.go:changeKey:switch:ingress":                   1,
 		"cli/deploy.go:changeKey:switch:key":                       1,
 		"cli/deploy.go:changeKey:switch:job":                       1,

@@ -24,8 +24,10 @@ const (
 	// Interim development public client ID until A5 wires release-stamped build identity.
 	cloudflareDevClientID = "4d57d89324b4ae9ba33877926986badf"
 
-	cloudflareLoginSyntax = "kedgr cloudflare login [--permissions discovery|tunnel|dns] [--no-browser] [--json]"
-	cloudflareUsage       = "usage: " + cloudflareLoginSyntax
+	cloudflareLoginSyntax  = "kedgr cloudflare login [--permissions discovery|tunnel|dns] [--no-browser] [--json]"
+	cloudflareStatusSyntax = "kedgr cloudflare status [--json]"
+	cloudflareLogoutSyntax = "kedgr cloudflare logout [--revoke] [--json]"
+	cloudflareUsage        = "usage: " + cloudflareLoginSyntax + "\n       " + cloudflareStatusSyntax + "\n       " + cloudflareLogoutSyntax
 )
 
 type cloudflareFlags struct {
@@ -53,7 +55,9 @@ var (
 )
 
 var cloudflareCommands = map[string]func([]string, io.Writer, io.Writer) int{
-	"login": runCloudflareLogin,
+	"login":  runCloudflareLogin,
+	"status": runCloudflareStatus,
+	"logout": runCloudflareLogout,
 }
 
 func runCloudflare(args []string, out, errout io.Writer) int {
@@ -83,6 +87,11 @@ func cloudflareFlagSet(subcommand string, f *cloudflareFlags, errout io.Writer) 
 	case "login":
 		fset.StringVar(&f.permissions, "permissions", "dns", "")
 		fset.BoolVar(&f.noBrowser, "no-browser", false, "")
+		fset.BoolVar(&f.asJSON, "json", false, "")
+	case "status":
+		fset.BoolVar(&f.asJSON, "json", false, "")
+	case "logout":
+		fset.BoolVar(&f.revoke, "revoke", false, "")
 		fset.BoolVar(&f.asJSON, "json", false, "")
 	}
 	return fset
@@ -127,17 +136,7 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 		}
 	}
 
-	rt, err := cloudflareRuntimeProvider()
-	if err != nil {
-		fmt.Fprintln(errout, err)
-		return 1
-	}
-	client, err := cfoauth.New(cloudflareClientID(rt), cfoauth.Endpoints{
-		AuthorizeURL: rt.AuthorizeURL,
-		TokenURL:     rt.TokenURL,
-		RevokeURL:    rt.RevokeURL,
-		CallbackURL:  rt.CallbackURL,
-	})
+	mgr, err := cloudflareSessionProvider()
 	if err != nil {
 		fmt.Fprintln(errout, err)
 		return 1
@@ -148,7 +147,7 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 	loginCtx, cancel := context.WithTimeout(ctx, cloudflareLoginTimeout)
 	defer cancel()
 
-	grant, err := client.Authorize(loginCtx, cfoauth.Authorization{
+	info, err := mgr.Login(loginCtx, cfoauth.Authorization{
 		Scopes: scopes,
 		Start: func(startURL string) error {
 			if opts.noBrowser {
@@ -166,42 +165,56 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 			return nil
 		},
 	})
+	var persistWarning string
 	if err != nil {
 		if isInterrupt(ctx) {
 			fmt.Fprintln(errout, "interrupted")
 			return 130
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
+		switch {
+		case errors.Is(err, cfoauth.ErrSessionTooLarge) && info.State == cfoauth.StateSessionOnly:
+			persistWarning = "Session exceeds portable credential store size limit; keeping session-only authentication."
+		case errors.Is(err, cfoauth.ErrStoreUnavailable) && info.State == cfoauth.StateSessionOnly:
+			persistWarning = "Credential store is unavailable; keeping session-only authentication."
+		case errors.Is(err, cfoauth.ErrCorruptSession):
+			fmt.Fprintln(errout, "saved Cloudflare session is unreadable; run kedgr cloudflare logout before signing in again")
+			return 1
+		case errors.Is(err, cfoauth.ErrSessionChanged):
+			fmt.Fprintln(errout, "a newer Cloudflare session was saved while signing in; run kedgr cloudflare status")
+			return 1
+		case errors.Is(err, context.DeadlineExceeded):
 			fmt.Fprintln(errout, "Cloudflare login timed out")
 			return 1
-		}
-		if errors.Is(err, cfoauth.ErrAccessDenied) {
+		case errors.Is(err, cfoauth.ErrAccessDenied):
 			fmt.Fprintln(errout, "Cloudflare authorization was denied")
 			return 1
-		}
-		if errors.Is(err, cfoauth.ErrCallbackPortUnavailable) {
+		case errors.Is(err, cfoauth.ErrCallbackPortUnavailable):
 			fmt.Fprintln(errout, "Cloudflare login callback port is already in use")
 			return 1
+		default:
+			fmt.Fprintln(errout, err)
+			return 1
 		}
-		fmt.Fprintln(errout, err)
-		return 1
 	}
 
-	missing := cfoauth.MissingScopes(grant.Scopes, scopes)
-	expiresAt := grant.ExpiresAt.UTC()
-	granted := slices.Clone(grant.Scopes)
+	missing := cfoauth.MissingScopes(info.Scopes, scopes)
+	expiresAt := info.ExpiresAt.UTC()
+	granted := slices.Clone(info.Scopes)
 	if granted == nil {
 		granted = []string{}
 	}
 	res := cloudflareLoginResult{
-		State:      "session_only",
-		Storage:    "session only",
-		Persistent: false,
+		State:      info.State,
+		Storage:    info.Storage,
+		Persistent: info.Persistent,
 		Granted:    granted,
 		Missing:    missing,
 		ExpiresAt:  &expiresAt,
 	}
 	if opts.asJSON {
+		if persistWarning != "" {
+			fmt.Fprintln(errout, persistWarning)
+		}
 		b, err := json.MarshalIndent(res, "", "  ")
 		if err != nil {
 			fmt.Fprintln(errout, err)
@@ -212,7 +225,14 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 	}
 
 	fmt.Fprintln(out, "Authenticated with Cloudflare.")
-	fmt.Fprintln(out, "Session-only authentication: session was not saved to a credential store.")
+	if info.Persistent {
+		fmt.Fprintf(out, "Session saved in %s.\n", info.Storage)
+	} else if persistWarning != "" {
+		fmt.Fprintln(errout, persistWarning)
+		fmt.Fprintln(out, "Session-only authentication: session was not saved to a credential store.")
+	} else {
+		fmt.Fprintln(out, "Session-only authentication: credential storage is disabled, so the session was not saved.")
+	}
 	fmt.Fprintf(out, "Granted       %s\n", formatCloudflareScopes(res.Granted))
 	if len(res.Missing) > 0 {
 		fmt.Fprintf(out, "Missing       %s\n", formatCloudflareScopes(res.Missing))
