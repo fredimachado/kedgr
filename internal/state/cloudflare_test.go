@@ -920,17 +920,18 @@ func TestCloudflarePolicyMustMatchAccountAndZones(t *testing.T) {
 		t.Fatal("accepted candidate whose Policy account resource does not match AccountID")
 	}
 
-	// Wildcard zone resource must be refused.
+	// Wildcard zone resource must be refused even when all required DNS zones (zone-2) are also granted.
 	wildcardPolicy := cloudflare.CredentialPolicy{
 		AccountID: "acct-1",
 		Policies: []cloudflare.Policy{
 			{Resource: "com.cloudflare.api.account.acct-1", GroupIDs: []string{"grp-tunnel-write"}},
+			{Resource: "com.cloudflare.api.account.zone.zone-2", GroupIDs: []string{"grp-dns-write", "grp-zone-read"}},
 			{Resource: "com.cloudflare.api.account.zone.*", GroupIDs: []string{"grp-dns-write"}},
 		},
 	}
 	wildcard := contradictory
 	wildcard.ID = "tok-wildcard"
-	wildcard.ZoneIDs = []string{"*"}
+	wildcard.ZoneIDs = []string{"zone-2", "*"}
 	wildcard.Policy = wildcardPolicy
 	wildcard.PolicyHash = wildcardPolicy.Hash()
 	if err := s.InstallCloudflareCredential(ctx, actor, CloudflareChange{
