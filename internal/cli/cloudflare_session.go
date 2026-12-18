@@ -39,7 +39,7 @@ func cloudflareSession() (*cfoauth.Manager, error) {
 	}
 	store, err := rt.SessionStore(rt.Namespace)
 	if err != nil {
-		return nil, err
+		return nil, cfoauth.ErrStoreUnavailable
 	}
 	return cfoauth.NewManager(client, store, rt.StateDir)
 }
@@ -82,7 +82,11 @@ func runCloudflareStatus(args []string, out, errout io.Writer) (code int) {
 			fmt.Fprintln(errout, "saved Cloudflare session is unreadable; run kedgr cloudflare logout to clear it")
 			return 1
 		}
-		fmt.Fprintf(errout, "Cloudflare session status is unavailable: %v\n", err)
+		if errors.Is(err, cfoauth.ErrStoreUnavailable) {
+			fmt.Fprintln(errout, "Cloudflare session status is unavailable: credential store is unavailable.")
+			return 1
+		}
+		fmt.Fprintln(errout, "Cloudflare session status is unavailable.")
 		return 1
 	}
 
