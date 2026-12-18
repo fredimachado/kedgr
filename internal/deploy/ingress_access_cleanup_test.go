@@ -558,7 +558,7 @@ func TestAccessRemovalIsEnvironmentScoped(t *testing.T) {
 		}
 	})
 	t.Run("an application another environment took over", func(t *testing.T) {
-		f, peer := setup(t)
+		f, _ := setup(t)
 		mine := liveApps(t, f)[accessHost]
 		takeOverAs(t, f, otherEnvironment, mine, "24h")
 		taken := string(f.cf.Snapshot().Apps[mine.ID])
@@ -575,7 +575,25 @@ func TestAccessRemovalIsEnvironmentScoped(t *testing.T) {
 		if rows, policies, intents := accessRows(t, f.store); len(rows)+len(policies)+len(intents) != 0 {
 			t.Errorf("rows left: %+v %+v %+v", rows, policies, intents)
 		}
-		_ = peer
+	})
+	t.Run("a policy another environment marked", func(t *testing.T) {
+		f, _ := setup(t)
+		mine, policy := liveApps(t, f)[accessHost], livePolicy(t, f, "family")
+		putRawPolicy(t, f, policy.ID, `{"name":"`+cloudflare.AccessName(otherEnvironment, "policy", "taken")+`","decision":"allow","include":[{"email":{"email":"a@example.com"}}]}`)
+		marked := string(f.cf.Snapshot().Policies[policy.ID])
+		n := writeCount(f)
+		if op := applyAccess(f, "drop", dropped, true); op.State != "succeeded" {
+			t.Fatalf("apply %s: %s", op.State, op.Err)
+		}
+		if got := kindsOf(writeLog(f, n), "app_delete", "policy_delete", "app_update", "policy_update"); !slices.Equal(got, []string{"app_delete:" + mine.ID}) {
+			t.Errorf("writes %q, want only this environment's application deleted", got)
+		}
+		if got := string(f.cf.Snapshot().Policies[policy.ID]); got != marked {
+			t.Errorf("the policy the other environment marked changed: %s", got)
+		}
+		if rows, policies, intents := accessRows(t, f.store); len(rows)+len(policies)+len(intents) != 0 {
+			t.Errorf("rows left: %+v %+v %+v", rows, policies, intents)
+		}
 	})
 }
 
