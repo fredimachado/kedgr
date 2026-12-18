@@ -605,3 +605,35 @@ func TestAccessRefusesMovingProtection(t *testing.T) {
 		t.Errorf("tunnel elsewhere %+v: %v", tunnel, err)
 	}
 }
+
+// TestAccessReleasedRuleKeepsGuard checks that dropping a protected hostname whose rule Kedgr adopted releases the rule
+// unchanged, its guard still on so it fails closed, and deletes the application.
+func TestAccessReleasedRuleKeepsGuard(t *testing.T) {
+	f := newIngressFixture(t)
+	seedApps(t, f.store, "api", "web")
+	tid := f.cf.AddTunnel(ingressTunnel, true)
+	cfg, err := json.Marshal(cloudflare.TunnelConfig{Ingress: []cloudflare.Rule{{Hostname: accessSibling, Service: "http://demo-test-web-web:8080"}, {Service: "http_status:404"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cf.SetConfig(tid, cfg)
+	family := accessDecl(`{"family":{"emails":["a@example.com"]}}`, "")
+	f.applyIngress("protect", protectedManifest(t, family, imageApp("api", "family", accessHost), imageApp("web", "family", accessSibling)))
+	if routes, err := f.store.IngressRoutes(t.Context(), "web"); err != nil || len(routes) != 1 || routes[0].RouteCreated {
+		t.Fatalf("web's route %+v %v, want one Kedgr adopted", routes, err)
+	}
+	web := liveApps(t, f)[accessSibling]
+	guarded := rulesFor(f.tunnelConfig(tid).Ingress, accessSibling)
+	n := writeCount(f)
+	f.applyIngress("drop", protectedManifest(t, family, imageApp("api", "family", accessHost), unpublishedApp("web")))
+	if got := kindsOf(writeLog(f, n), "config_put", "app_delete", "policy_delete"); !slices.Equal(got, []string{"app_delete:" + web.ID}) {
+		t.Errorf("writes %q, want only the deletion of web's application", got)
+	}
+	after, err := json.Marshal(rulesFor(f.tunnelConfig(tid).Ingress, accessSibling))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want, _ := json.Marshal(guarded); len(guarded) != 1 || string(after) != string(want) {
+		t.Errorf("released rule %s, want %s with its guard", after, want)
+	}
+}
