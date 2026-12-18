@@ -57,7 +57,6 @@ type destruction struct {
 	containers    []engine.InventoryContainer // helper and one-off containers that go
 	services      []string                    // Swarm services the destroy deletes, whose task containers Docker removes a moment later
 	tunnel        *state.IngressState         // the tunnel of managed ingress, if there is one, or one left behind
-	forget        []state.AccessIntent        // intents a failed first ingress apply stranded, of apps no removal covers
 	foreignImages map[string]bool
 	images        bool // the destroy prunes images: Docker offers the inventories a prune reads
 }
@@ -228,19 +227,6 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 		d.tunnel = &kept
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
-	}
-	if !hasIngress {
-		// Intents a failed first ingress apply stranded, of apps no removal covers, are only forgotten.
-		stranded, err := c.strandedIntents(ctx, "")
-		if err != nil {
-			return nil, err
-		}
-		for _, i := range stranded {
-			if !routeApps[i.App] {
-				d.forget = append(d.forget, i)
-				d.plan.Notes = append(d.plan.Notes, strandedNote(i))
-			}
-		}
 	}
 	// Helpers, one-offs and images, on every server Kedgr may have used (4c).
 	hosts, err := c.destroyHosts(ctx)
@@ -435,9 +421,6 @@ func (c *Controller) runDestroy(ctx context.Context, op state.Operation, actor A
 		if out.State != "succeeded" {
 			return out
 		}
-	}
-	if err = c.forgetIntents(ctx, op.ID, d.forget); err != nil {
-		return state.Outcome{State: "failed", Err: ingressFailure(err, errIngressPublish)}
 	}
 	if d.plan.RemoveConnector {
 		for _, ch := range d.plan.Ingress {

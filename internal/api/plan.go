@@ -155,7 +155,7 @@ type DestroyPlan struct {
 	Tunnel          *TunnelPlan     `json:"tunnel,omitempty"`
 	Blockers        []string        `json:"blockers,omitempty"`
 	// Notes are the ingress notes of the cleanup no app's removal covers, such as the policies it deletes once the last
-	// application goes, and the Access protection a failed first ingress apply recorded.
+	// application goes.
 	Notes []string `json:"notes,omitempty"`
 	// AccessDigest fingerprints what that cleanup's Access decisions rest on, as IngressPlan's does.
 	AccessDigest string `json:"access_digest,omitempty"`
