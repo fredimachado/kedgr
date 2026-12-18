@@ -99,7 +99,7 @@ sed -n '/^    account_id: /p' "$work/err" | sed 's/<YOUR_CLOUDFLARE_ACCOUNT_ID>/
 "$CF_CLI_BIN" config validate -e "$ENVN" --manifest-dir "$work/manifest" >"$work/validate.out" 2>"$work/validate.err"
 code=$?
 expect_code "applying setup snippet passes strict validation" 0 "$code" "$(cat "$work/validate.err")"
-# C1 steps 1-5 and 8. Each environment starts with its own empty encrypted state.
+# C1 steps 1-5, 7 and 8. Each environment starts with its own empty encrypted state.
 umask 077
 cfg="$work/guide-config.json"
 agent_url=$(jq -er --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].environments[$e].url' "$RUN/admin.json") || die "read guide agent URL"
@@ -196,7 +196,7 @@ cat >"$work/signin.json" <<'JSON'
 JSON
 guide() {
   local name=$1 mode=$2 script=$3 en="$ENVN-$2" var="KEDGR_CF139_${2^^}_TOKEN"
-  CI= "$TUI_BIN" --command "$CF_CLI_BIN secret set -e $en --project $PROJECT --config $cfg --manifest-dir $work/$en" \
+  CI= "$TUI_BIN" --command "$CF_CLI_BIN secret set ${4:-} -e $en --project $PROJECT --config $cfg --manifest-dir $work/$en" \
     --size 180x65 --script "$script" --out "$LOG/tui-cloudflare-$name" --timeout 120s \
     --env "PATH=$work/browser-bin:$PATH" --redact-env "$var" --redact-env KEDGR_CF139_MANUAL_VALUE >"$work/$name-driver.log" 2>&1
 }
@@ -227,6 +227,28 @@ guide later later "$work/later.json" || die "deferred credential guide failed"
 out=$("$BIN" secret list -e "$ENVN-later" --project "$PROJECT" --config "$cfg" --manifest-dir "$work/$ENVN-later" --json) || die "read deferred guide inventory"
 jq -e '.secrets|length==0' <<<"$out" >/dev/null || die "later stored a credential"
 pass "manual entry and configure later preserve their stored and unmet outcomes"
+# C1 step 7: named interactive entry uses the choice; piped input keeps the legacy path.
+guide named-later later "$work/later.json" CF_TOKEN || die "named deferred credential guide failed"
+for text in 'Sign in with Cloudflare' 'Enter an existing API token' 'Configure later'; do
+  grep -Fq "$text" "$LOG/tui-cloudflare-named-later/complete.txt" || die "named choice missing" "$text"
+done
+out=$("$BIN" secret list -e "$ENVN-later" --project "$PROJECT" --config "$cfg" --manifest-dir "$work/$ENVN-later" --json) || die "read named deferred inventory"
+jq -e '.secrets|length==0' <<<"$out" >/dev/null || die "named later stored a credential"
+calls_before=$(curl_local -f "http://$addr/_fake/calls") || die "read calls before named pipes"
+printf '%s\r\n' "$KEDGR_CF139_MANUAL_VALUE" | "$CF_CLI_BIN" secret set CF_TOKEN -e "$ENVN-later" --project "$PROJECT" --config "$cfg" --manifest-dir "$work/$ENVN-later" >"$work/named.out" 2>"$work/named.err"
+code=$?
+expect_code "named CRLF pipe stores the manual token" 0 "$code" "$(cat "$work/named.err")"
+out=$("$BIN" secret list -e "$ENVN-later" --project "$PROJECT" --config "$cfg" --manifest-dir "$work/$ENVN-later" --json) || die "read named manual inventory"
+jq -e '(.secrets|length==1) and .secrets[0].name=="CF_TOKEN" and .secrets[0].registry==""' <<<"$out" >/dev/null || die "named pipe did not store a manual credential"
+printf '%s\nsecond\n' "$KEDGR_CF139_MANUAL_VALUE" | "$CF_CLI_BIN" secret set CF_TOKEN -e "$ENVN-later" --project "$PROJECT" --config "$cfg" --manifest-dir "$work/$ENVN-later" >"$work/multiline.out" 2>"$work/multiline.err"
+code=$?
+expect_code "named multiline pipe is refused" 1 "$code" "$(cat "$work/multiline.err")"
+grep -Fq 'the secret must be one line: a piped value may end with one LF or CRLF' "$work/multiline.err" || die "named pipe lost one-line guidance"
+calls_after=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after named pipes"
+[ "$calls_before" = "$calls_after" ] || die "named pipes contacted Cloudflare"
+count=$(wc -l <"$work/browser.events") || die "read named browser events"
+[ "$count" -eq 1 ] || die "named legacy or later flow opened a browser"
+pass "named choices defer without storage and CRLF and multiline pipes keep legacy behavior"
 cat >"$work/held.json" <<'JSON'
 [{"wait_text":"Choose [1-3]:"},{"type":"1"},{"keys":["enter"]},
  {"wait_text":"Create and install this credential?","timeout":"60s"},{"type":"y"},{"keys":["enter"]},
