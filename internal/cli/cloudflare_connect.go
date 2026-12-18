@@ -279,8 +279,13 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	}
 
 	// Step 5: Deliver candidate to the agent via askAgent on POST secrets with typed body and redaction.
+	// Persist the installing phase durably before sending the secret value so pre-install phases
+	// remain authoritative proof that the value never left this process.
 	attempt.Phase = cloudflareAttemptPhaseInstall
-	cloudflareWriteAttempt(attemptDir, attempt) //nolint:errcheck // The created attempt with TokenID is already durable; the install POST determines the result.
+	if err := cloudflareWriteAttempt(attemptDir, attempt); err != nil {
+		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "run kedgr cloudflare connect --resume to reconcile candidate "+issued.Token.ID, cloudflareOutcome{}),
+			errors.New("record Cloudflare installation phase before delivery")
+	}
 
 	expectedRev := freshStatus.Revision
 	createdAt := issued.Token.IssuedAt

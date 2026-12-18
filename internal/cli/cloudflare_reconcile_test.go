@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1615,4 +1616,108 @@ func TestConnectResumedMigrationReportsExternalTokenLeftAlone(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConnectFailsClosedWhenInstallingPhaseWriteFailsAndPreInstallCleanupAllowed(t *testing.T) {
+	t.Run("failed installing phase write sends no agent install POST and leaves created attempt recoverable", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		origWrite := cloudflareWriteAttempt
+		t.Cleanup(func() { cloudflareWriteAttempt = origWrite })
+		failedInstallWrite := false
+		cloudflareWriteAttempt = func(dir string, a cloudflareAttempt) error {
+			if a.Phase == cloudflareAttemptPhaseInstall {
+				failedInstallWrite = true
+				return errors.New("simulated disk full")
+			}
+			return origWrite(dir, a)
+		}
+
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if !failedInstallWrite {
+			t.Fatal("expected connect to attempt durable write of installing phase")
+		}
+		if code != 1 {
+			t.Fatalf("connect after failed installing write exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if len(agent.secretPosts) != 0 {
+			t.Fatalf("sent %d install POST(s) despite failed installing-phase write", len(agent.secretPosts))
+		}
+		if strings.Contains(out.String()+errs.String(), "simulated disk full") {
+			t.Fatalf("expected fixed diagnostic error without raw OS error details, got out=%q err=%q", out.String(), errs.String())
+		}
+
+		// Saved attempt must remain in durable "created" phase at unchanged revision 0.
+		rt, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			resume:    true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+		dir := cloudflareAttemptDir(rt.StateDir, tKey)
+		attempts, err := readCloudflareAttempts(dir, tKey)
+		if err != nil || len(attempts) != 1 || attempts[0].Phase != cloudflareAttemptPhaseCreated || attempts[0].TokenID == "" {
+			t.Fatalf("expected 1 durable created attempt with TokenID, got %+v err=%v", attempts, err)
+		}
+
+		// Restore writer: because the durable phase is "created", confirmed --resume cleans up the orphan at unchanged revision 0.
+		cloudflareWriteAttempt = origWrite
+		beforeCalls := len(fake.Calls())
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 0 {
+			t.Fatalf("confirmed resume of created attempt exit=%d, want 0 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 || deletes[0] != attempts[0].TokenID {
+			t.Fatalf("confirmed resume deleted=%v, want [%s]", deletes, attempts[0].TokenID)
+		}
+	})
+
+	t.Run("pre-install phases allow confirmed resume cleanup at unchanged revision", func(t *testing.T) {
+		for _, phase := range []string{cloudflareAttemptPhaseInit, cloudflareAttemptPhaseUncertain, cloudflareAttemptPhaseCreated} {
+			t.Run(phase, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+					f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+				})
+				zoneID := firstZoneID(t, fake, "acct-shop")
+				_, dir, attempt, policies := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zoneID)
+				tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+					AccountID:     attempt.AccountID,
+					Name:          attempt.Name,
+					ProvisionerID: attempt.ClientID,
+					IssuedOn:      attempt.StartedAt.Format(time.RFC3339),
+					Policies:      policies,
+				})
+				attempt.Phase = phase
+				if phase == cloudflareAttemptPhaseCreated {
+					attempt.TokenID = tokID
+				}
+				attempt.ExpectedRevision = 0
+				if err := writeCloudflareAttempt(dir, attempt); err != nil {
+					t.Fatal(err)
+				}
+
+				beforeCalls := len(fake.Calls())
+				var out, errs bytes.Buffer
+				code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+				if code != 0 {
+					t.Fatalf("phase %s confirmed resume exit=%d, want 0 (out=%q err=%q)", phase, code, out.String(), errs.String())
+				}
+				if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 || deletes[0] != tokID {
+					t.Fatalf("phase %s deleted=%v, want [%s]", phase, deletes, tokID)
+				}
+			})
+		}
+	})
 }

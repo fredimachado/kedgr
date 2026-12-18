@@ -165,11 +165,15 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 		}
 	}
 
-	// Once an installation POST may have been sent, require authoritative proof that
-	// installation cannot happen (a terminal approval decision or a superseding agent
-	// revision) before proposing orphan cleanup.
-	if (attempt.Phase == cloudflareAttemptPhaseInstall || attempt.Phase == cloudflareAttemptPhaseHeld) &&
-		!terminalApproval && status.Revision <= attempt.ExpectedRevision {
+	// Because the installing phase is durably written before the install POST, a durable
+	// pre-install phase (creating, create_uncertain, created) proves the candidate value
+	// never reached the agent. Once installation may have been sent (installing, held, or
+	// any unrecognized phase), require a terminal approval decision or a superseding agent
+	// revision before proposing orphan cleanup.
+	preInstallPhase := attempt.Phase == cloudflareAttemptPhaseInit ||
+		attempt.Phase == cloudflareAttemptPhaseUncertain ||
+		attempt.Phase == cloudflareAttemptPhaseCreated
+	if !preInstallPhase && !terminalApproval && status.Revision <= attempt.ExpectedRevision {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("installation outcome for %s is still uncertain at revision %d; inspect %s and Cloudflare account %s before retrying kedgr cloudflare connect --resume", wantConfirm, status.Revision, wantConfirm, attempt.AccountID), cloudflareOutcome{ApprovalID: attempt.ApprovalID}),
 			errors.New("installation outcome is uncertain: agent revision is unchanged and no terminal approval decision was found")
 	}
