@@ -1553,3 +1553,66 @@ func TestConnectReconcilePendingRetirementAlwaysExitsNonZeroAndAccurateText(t *t
 		}
 	})
 }
+
+func TestConnectResumedMigrationReportsExternalTokenLeftAlone(t *testing.T) {
+	for _, asJSON := range []bool{false, true} {
+		mode := "text"
+		if asJSON {
+			mode = "json"
+		}
+		t.Run(mode, func(t *testing.T) {
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+				f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+			})
+			zoneID := firstZoneID(t, fake, "acct-shop")
+			_, dir, attempt, policies := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zoneID)
+			tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+				AccountID: attempt.AccountID, Name: attempt.Name, ProvisionerID: attempt.ClientID,
+				IssuedOn: attempt.StartedAt.Format(time.RFC3339), Policies: policies,
+			})
+			attempt.TokenID = tokID
+			attempt.Action = "migrate"
+			attempt.Phase = cloudflareAttemptPhaseInstall
+			if err := writeCloudflareAttempt(dir, attempt); err != nil {
+				t.Fatal(err)
+			}
+			agent.credential = api.CloudflareCredentialStatus{
+				Project: "shop", Environment: "prod", Mode: "managed", SecretName: "CF_TOKEN",
+				Revision: 1, AttemptID: attempt.ID,
+				Current: &api.CloudflareTokenMetadata{
+					ID: tokID, Name: attempt.Name, AccountID: attempt.AccountID, ClientID: attempt.ClientID,
+					ZoneIDs: []string{zoneID}, Policy: attempt.Policy, CreatedAt: attempt.StartedAt,
+				},
+				Checks: []cloudflare.CapabilityCheck{
+					{Kind: "verify", ResourceID: tokID, State: "ok"},
+					{Kind: "tunnel", ResourceID: attempt.AccountID, State: "ok"},
+					{Kind: "zone", ResourceID: zoneID, State: "ok"},
+				},
+			}
+
+			args := []string{"--context", "shop/prod", "--config", cfg, "--resume"}
+			if asJSON {
+				args = append(args, "--json")
+			}
+			var out, errs bytes.Buffer
+			code := runCloudflareConnect(args, &out, &errs)
+			if code != 0 || errs.Len() != 0 {
+				t.Fatalf("resumed migration (%s) exit=%d err=%q", mode, code, errs.String())
+			}
+			if asJSON {
+				var doc cloudflareConnectOutcomeJSON
+				if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+					t.Fatalf("decode JSON: %v\n%s", err, out.String())
+				}
+				if doc.OutcomeAction != "migrate" || !doc.ExternalTokenLeftAlone || !doc.CredentialConfirmed {
+					t.Fatalf("resumed migration JSON lost migration reporting: %+v", doc)
+				}
+			} else {
+				if !strings.Contains(out.String(), "external token at Cloudflare was left alone") {
+					t.Fatalf("resumed migration text lost external-token explanation:\n%s", out.String())
+				}
+			}
+		})
+	}
+}

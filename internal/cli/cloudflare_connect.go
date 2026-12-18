@@ -535,7 +535,7 @@ func writeCloudflareConnectOutcomeJSON(out io.Writer, plan cloudflarePlan, outco
 		CredentialConfirmed:    outcome.Confirmed,
 		RetirementPending:      outcome.RetirementPending,
 		HeldApprovalID:         outcome.ApprovalID,
-		ExternalTokenLeftAlone: plan.Action == "migrate" && outcome.Confirmed,
+		ExternalTokenLeftAlone: (plan.Action == "migrate" || outcome.Action == "migrate") && outcome.Confirmed,
 	}
 	if plan.Account.ID != "" {
 		doc.CloudflareAccount = &cloudflareDiscoveryAccount{ID: plan.Account.ID, Name: plan.Account.Name}
@@ -557,7 +557,7 @@ func writeCloudflareConnectOutcomeText(out io.Writer, plan cloudflarePlan, outco
 		fmt.Fprintf(out, "The previous credential and Cloudflare tokens were left untouched. Approve %s, then check status or run kedgr cloudflare connect --resume.\n", terminalSafe(outcome.ApprovalID))
 	case "connected":
 		fmt.Fprintf(out, "The agent stored %s and verified its access.\n", plan.SecretName)
-		if plan.Action == "migrate" {
+		if plan.Action == "migrate" || outcome.Action == "migrate" {
 			fmt.Fprintln(out, "Cloudflare connected. The preexisting external token at Cloudflare was left alone and ingress resources were unchanged.")
 		} else {
 			fmt.Fprintln(out, "Cloudflare connected. Ingress resources were unchanged.")

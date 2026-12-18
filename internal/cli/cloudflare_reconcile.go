@@ -589,6 +589,7 @@ func runCloudflareResume(ctx context.Context, target cloudflareTarget, f cloudfl
 		outcome, recErr := reconcileCloudflareAttemptWithFlags(ctx, target, attempt, f, out, errout)
 		lastOutcome = outcome
 		if recErr != nil || outcome.State == "held" || outcome.State == "retirement_pending" {
+			plan.Action = outcome.Action
 			return plan, outcome, recErr
 		}
 		if outcome.State == "connected" && outcome.Confirmed {
@@ -597,8 +598,10 @@ func runCloudflareResume(ctx context.Context, target cloudflareTarget, f cloudfl
 		}
 	}
 	if confirmedOutcome != nil {
+		plan.Action = confirmedOutcome.Action
 		return plan, *confirmedOutcome, nil
 	}
+	plan.Action = lastOutcome.Action
 	return plan, lastOutcome, nil
 }
 
