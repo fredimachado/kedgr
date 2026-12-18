@@ -110,10 +110,12 @@ func TestAgentJSONMemberOwnership(t *testing.T) {
 		"cli/secretset.go:cloudflarePermission:tag:type":           1,
 		"cli/secretimport.go:runSecretList:tag:secrets":            1,
 		"cli/secretimport.go:runSecretList:tag:missing":            1,
+		"cli/cloudflare.go:cloudflareLoginResult:tag:state":        1,
 		// Top-level CLI command names used in help output.
 		"cli/alias.go:commandSummaries:map key:agent":       1,
 		"cli/alias.go:commandSummaries:map key:backup":      1,
 		"cli/alias.go:commandSummaries:map key:checks":      1,
+		"cli/alias.go:commandSummaries:map key:cloudflare":  1,
 		"cli/alias.go:commandSummaries:map key:destroy":     1,
 		"cli/alias.go:commandSummaries:map key:diagnostics": 1,
 		"cli/alias.go:commandSummaries:map key:exec":        1,
