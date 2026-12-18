@@ -1212,3 +1212,142 @@ func TestCloudflareCredentialReportsAccessDependency(t *testing.T) {
 		t.Fatalf("protected Access intent must report access dependency, got %v", stProtected.Dependencies)
 	}
 }
+
+func TestCloudflareInstallRefusesAccessState(t *testing.T) {
+	const wantMsg = "this environment uses Cloudflare Access, which managed credentials do not cover yet"
+	const manualVal = "manual-access-capable-token-secret"
+
+	cases := []struct {
+		name string
+		seed func(t *testing.T, ctx context.Context, s *state.Store, opID, acct string)
+	}{
+		{
+			name: "protected intent only",
+			seed: func(t *testing.T, ctx context.Context, s *state.Store, opID, _ string) {
+				if err := s.SetAccessIntents(ctx, opID, []state.AccessIntent{
+					{Hostname: "priv.example.com", App: "web", Role: "main", Policy: "team"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "application only",
+			seed: func(t *testing.T, ctx context.Context, s *state.Store, opID, acct string) {
+				if err := s.SetAccessApplication(ctx, opID, state.AccessApplication{
+					Hostname: "priv.example.com", App: "web", Role: "main",
+					AccountID: acct, AppID: "app-1", Policy: "team", PolicyID: "pol-1",
+					Audience: "aud-1", TeamName: "acme", Session: "24h", Created: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "policy only",
+			seed: func(t *testing.T, ctx context.Context, s *state.Store, opID, acct string) {
+				if err := s.SetAccessPolicy(ctx, opID, state.AccessPolicy{
+					AccountID: acct, Name: "team", PolicyID: "pol-1", Created: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCFTestEnv(t, false)
+			ctx := context.Background()
+
+			// Store an existing manual Access-capable credential.
+			if err := e.f.s.PutSecret(ctx, state.Actor{ID: "admin", Name: "human"}, state.SecretInfo{Name: "CF_TOKEN"}, []byte(manualVal)); err != nil {
+				t.Fatal(err)
+			}
+			op, _, err := e.f.s.Admit(ctx, state.Admission{
+				RequestID: "seed-access-" + tc.name, ActorID: "admin", ActorName: "human",
+				Kind: "ingress", PublicRequest: []byte(`{}`),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.seed(t, ctx, e.f.s, op.ID, e.accountID)
+			if err := e.f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded"}); err != nil {
+				t.Fatal(err)
+			}
+
+			exp := time.Now().UTC().Add(time.Hour)
+			cand, candMeta := e.issueChild("kedgr-access-blocked", e.policy, &exp)
+			beforeCalls := len(e.fake.Calls())
+
+			for _, dryRun := range []bool{true, false} {
+				w := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", cand.Value, 0, "att-access-blocked", candMeta, dryRun))
+				if w.Code != http.StatusConflict {
+					t.Fatalf("dryRun=%v: got HTTP %d %s, want 409", dryRun, w.Code, w.Body.String())
+				}
+				if !strings.Contains(w.Body.String(), wantMsg) {
+					t.Fatalf("dryRun=%v: body %q missing %q", dryRun, w.Body.String(), wantMsg)
+				}
+			}
+
+			// Zero Cloudflare provider verification calls occurred.
+			if got := len(e.fake.Calls()) - beforeCalls; got != 0 {
+				t.Fatalf("expected 0 provider calls on Access refusal, got %d: %+v", got, e.fake.Calls()[beforeCalls:])
+			}
+			// Original manual credential and empty managed metadata remained intact.
+			if _, val, err := e.f.s.Secret(ctx, "CF_TOKEN"); err != nil || string(val) != manualVal {
+				t.Fatalf("manual credential changed: val=%q err=%v", string(val), err)
+			}
+			if cred, err := e.f.s.CloudflareCredential(ctx); err != nil || cred.Revision != 0 || cred.Current != nil {
+				t.Fatalf("cloudflare_credentials mutated: %+v err=%v", cred, err)
+			}
+		})
+	}
+
+	t.Run("committed replay still answers after Access state is later recorded", func(t *testing.T) {
+		e := newCFTestEnv(t, false)
+		ctx := context.Background()
+		exp := time.Now().UTC().Add(time.Hour)
+		cand, candMeta := e.issueChild("kedgr-replay-ok", e.policy, &exp)
+
+		// First install with no Access state succeeds.
+		body := e.installBody("CF_TOKEN", cand.Value, 0, "att-replay-1", candMeta, false)
+		w1 := e.f.call("POST", "/secrets", apAdminToken, body)
+		if w1.Code != http.StatusOK {
+			t.Fatalf("initial install without Access = %d %s, want 200", w1.Code, w1.Body.String())
+		}
+
+		// Record Access state afterward, then replay the exact committed attempt.
+		op, _, err := e.f.s.Admit(ctx, state.Admission{
+			RequestID: "post-install-access", ActorID: "admin", ActorName: "human",
+			Kind: "ingress", PublicRequest: []byte(`{}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.f.s.SetAccessPolicy(ctx, op.ID, state.AccessPolicy{
+			AccountID: e.accountID, Name: "team", PolicyID: "pol-1", Created: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded"}); err != nil {
+			t.Fatal(err)
+		}
+
+		wReplay := e.f.call("POST", "/secrets", apAdminToken, body)
+		if wReplay.Code != http.StatusOK {
+			t.Fatalf("committed replay after Access recorded = %d %s, want 200", wReplay.Code, wReplay.Body.String())
+		}
+
+		// A new replacement install while Access exists is refused with zero provider calls.
+		cand2, cand2Meta := e.issueChild("kedgr-replace-blocked", e.policy, &exp)
+		beforeCalls := len(e.fake.Calls())
+		wReplace := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", cand2.Value, 1, "att-replace-blocked", cand2Meta, false))
+		if wReplace.Code != http.StatusConflict || !strings.Contains(wReplace.Body.String(), wantMsg) {
+			t.Fatalf("replacement install while Access exists = %d %s, want 409 %q", wReplace.Code, wReplace.Body.String(), wantMsg)
+		}
+		if got := len(e.fake.Calls()) - beforeCalls; got != 0 {
+			t.Fatalf("expected 0 provider calls on blocked replacement, got %d", got)
+		}
+	})
+}

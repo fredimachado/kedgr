@@ -23,6 +23,10 @@ const (
 	maxCloudflareTextBytes     = 256
 )
 
+// ErrCloudflareAccessUnsupported reports that a managed Cloudflare credential
+// installation cannot proceed while Cloudflare Access state exists.
+var ErrCloudflareAccessUnsupported = errors.New("this environment uses Cloudflare Access, which managed credentials do not cover yet")
+
 // CloudflareToken describes one Kedgr-managed Cloudflare account API token
 // without its secret value.
 type CloudflareToken struct {
@@ -452,8 +456,15 @@ func (s *Store) InstallCloudflareCredential(ctx context.Context, actor Actor, ch
 }
 
 func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sql.Tx, secretName string, candidate CloudflareToken) error {
+	hasAccess, err := s.hasCloudflareAccessTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if hasAccess {
+		return fmt.Errorf("%w: %w", ErrConflict, ErrCloudflareAccessUnsupported)
+	}
 	var accountID, apiTokenSecret string
-	err := tx.QueryRowContext(ctx, `SELECT account_id, api_token_secret FROM ingress WHERE environment=?`, s.env).Scan(&accountID, &apiTokenSecret)
+	err = tx.QueryRowContext(ctx, `SELECT account_id, api_token_secret FROM ingress WHERE environment=?`, s.env).Scan(&accountID, &apiTokenSecret)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -480,6 +491,26 @@ func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sq
 		}
 	}
 	return rows.Err()
+}
+
+func (s *Store) hasCloudflareAccessTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ingress_access_intents WHERE environment=? AND policy<>'')`, s.env).Scan(&exists); err != nil {
+		return false, err
+	}
+	if exists {
+		return true, nil
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ingress_access_apps WHERE environment=?)`, s.env).Scan(&exists); err != nil {
+		return false, err
+	}
+	if exists {
+		return true, nil
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ingress_access_policies WHERE environment=?)`, s.env).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
 }
 
 func (s *Store) checkCloudflareDetachDependenciesTx(ctx context.Context, tx *sql.Tx) error {

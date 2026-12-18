@@ -1014,3 +1014,121 @@ func TestCloudflarePolicyHashMustMatchCanonicalPolicy(t *testing.T) {
 		t.Fatal("decoded stored metadata whose policy_hash does not match policy")
 	}
 }
+
+func TestInstallCloudflareCredentialRefusesAccessStateTransactionally(t *testing.T) {
+	cases := []struct {
+		name string
+		seed func(t *testing.T, s *Store, opID string)
+	}{
+		{
+			name: "protected intent only",
+			seed: func(t *testing.T, s *Store, opID string) {
+				if err := s.SetAccessIntents(t.Context(), opID, []AccessIntent{
+					{Hostname: "priv.example.com", App: "web", Role: "main", Policy: "team"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "application only",
+			seed: func(t *testing.T, s *Store, opID string) {
+				if err := s.SetAccessApplication(t.Context(), opID, AccessApplication{
+					Hostname: "priv.example.com", App: "web", Role: "main",
+					AccountID: "acct-1", AppID: "app-1", Policy: "team", PolicyID: "pol-1",
+					Audience: "aud-1", TeamName: "acme", Session: "24h", Created: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "policy only",
+			seed: func(t *testing.T, s *Store, opID string) {
+				if err := s.SetAccessPolicy(t.Context(), opID, AccessPolicy{
+					AccountID: "acct-1", Name: "team", PolicyID: "pol-1", Created: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	ctx := t.Context()
+	actor := Actor{ID: "admin", Name: "Admin"}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := testStoreEnv(t, "prod")
+			if err := s.PutSecret(ctx, actor, SecretInfo{Name: "CLOUDFLARE_API_TOKEN"}, []byte("manual-secret")); err != nil {
+				t.Fatal(err)
+			}
+			op, _, err := s.Admit(ctx, Admission{RequestID: "op-" + tc.name, ActorID: "admin", Kind: "ingress", PublicRequest: json.RawMessage(`{}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.seed(t, s, op.ID)
+			if err := s.Finish(ctx, op.ID, Outcome{State: "succeeded"}); err != nil {
+				t.Fatal(err)
+			}
+
+			tok := cfToken("tok-1", "acct-1", []string{"zone-a"}, nil)
+			err = s.InstallCloudflareCredential(ctx, actor, CloudflareChange{
+				SecretName:       "CLOUDFLARE_API_TOKEN",
+				ExpectedRevision: 0,
+				AttemptID:        "att-access-tx",
+				Candidate:        tok,
+			}, []byte("managed-val"))
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("%s: err=%v, want ErrConflict", tc.name, err)
+			}
+			if _, val, sErr := s.Secret(ctx, "CLOUDFLARE_API_TOKEN"); sErr != nil || string(val) != "manual-secret" {
+				t.Fatalf("%s: manual secret mutated: %q %v", tc.name, string(val), sErr)
+			}
+			if cred, cErr := s.CloudflareCredential(ctx); cErr != nil || cred.Revision != 0 || cred.Current != nil {
+				t.Fatalf("%s: cloudflare_credentials mutated: %+v %v", tc.name, cred, cErr)
+			}
+		})
+	}
+
+	t.Run("empty public intent allows install and committed replay succeeds after Access appears", func(t *testing.T) {
+		s, _, _ := testStoreEnv(t, "prod")
+		op, _, err := s.Admit(ctx, Admission{RequestID: "op-public", ActorID: "admin", Kind: "ingress", PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAccessIntents(ctx, op.ID, []AccessIntent{
+			{Hostname: "pub.example.com", App: "web", Role: "main", Policy: ""},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Finish(ctx, op.ID, Outcome{State: "succeeded"}); err != nil {
+			t.Fatal(err)
+		}
+
+		tok := cfToken("tok-pub", "acct-1", []string{"zone-a"}, nil)
+		change := CloudflareChange{
+			SecretName:       "CLOUDFLARE_API_TOKEN",
+			ExpectedRevision: 0,
+			AttemptID:        "att-pub",
+			Candidate:        tok,
+		}
+		if err := s.InstallCloudflareCredential(ctx, actor, change, []byte("managed-val")); err != nil {
+			t.Fatalf("install with public-only intent: %v", err)
+		}
+
+		// Add Access policy afterward, then replay the exact committed attempt: must remain idempotent.
+		op2, _, err := s.Admit(ctx, Admission{RequestID: "op-pol", ActorID: "admin", Kind: "ingress", PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAccessPolicy(ctx, op2.ID, AccessPolicy{AccountID: "acct-1", Name: "team", PolicyID: "pol-1", Created: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Finish(ctx, op2.ID, Outcome{State: "succeeded"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.InstallCloudflareCredential(ctx, actor, change, []byte("managed-val")); err != nil {
+			t.Fatalf("committed replay after Access added: %v", err)
+		}
+	})
+}

@@ -262,7 +262,7 @@ func (rt *routeRuntime) handleCloudflareInstall(
 		stateTokensEqual(*cred.Current, req.candidate)
 
 	if !isReplay {
-		if msg := checkInstallPreconditions(req, cred, requiredZones, ingress, existingSecret, exists); msg != "" {
+		if msg := checkInstallPreconditions(req, cred, deps, requiredZones, ingress, existingSecret, exists); msg != "" {
 			writeError(w, http.StatusConflict, "conflict", msg)
 			return
 		}
@@ -318,6 +318,10 @@ func (rt *routeRuntime) handleCloudflareInstall(
 			Candidate:        req.candidate,
 		}
 		if err := d.Store.InstallCloudflareCredential(ctx, sa, change, []byte(req.value)); err != nil {
+			if errors.Is(err, state.ErrCloudflareAccessUnsupported) {
+				writeError(w, http.StatusConflict, "conflict", cloudflareAccessInstallRefusal)
+				return
+			}
 			operationError(w, err)
 			return
 		}
@@ -520,14 +524,19 @@ func (rt *routeRuntime) handleCloudflareDetach(
 	})
 }
 
+const cloudflareAccessInstallRefusal = "this environment uses Cloudflare Access, which managed credentials do not cover yet"
+
 func checkInstallPreconditions(
 	req validatedCloudflareRequest,
 	cred state.CloudflareCredential,
-	requiredZones []string,
+	deps, requiredZones []string,
 	ingress *state.IngressState,
 	existingSecret state.SecretInfo,
 	exists bool,
 ) string {
+	if slices.Contains(deps, "access") {
+		return cloudflareAccessInstallRefusal
+	}
 	if cred.Revision != req.expectedRevision {
 		return "stale Cloudflare credential revision"
 	}
