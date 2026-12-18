@@ -307,7 +307,7 @@ func (m *Manager) Inspect(ctx context.Context) (SessionInfo, error) {
 	}
 
 	state := StateSignedIn
-	if !m.now().Before(sess.Grant.ExpiresAt) {
+	if !m.now().Before(sess.Grant.ExpiresAt) && sess.Grant.RefreshToken == "" {
 		state = StateExpired
 	}
 	return SessionInfo{

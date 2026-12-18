@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/cfoauth"
@@ -368,4 +369,123 @@ func (s *failingGetStore) Get(k credstore.Key) (string, error) {
 		return "", s.getErr
 	}
 	return s.Memory.Get(k)
+}
+
+func TestCloudflareStatusDistinguishesRenewableAndExpiredSessions(t *testing.T) {
+	var providerCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		providerCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	const clientID = "000000000000000000000000000000c8"
+	sessionKey := credstore.Key{
+		URL:         "https://dash.cloudflare.com",
+		Project:     "cloudflare",
+		Environment: "operator",
+		Variable:    "oauth-session",
+	}
+
+	prevRuntime := cloudflareRuntimeProvider
+	prevSession := cloudflareSessionProvider
+	t.Cleanup(func() {
+		cloudflareRuntimeProvider = prevRuntime
+		cloudflareSessionProvider = prevSession
+	})
+	cloudflareSessionProvider = cloudflareSession
+
+	pastIssued := time.Now().UTC().Add(-2 * time.Hour).Unix()
+	pastExpired := time.Now().UTC().Add(-time.Hour).Unix()
+
+	cases := []struct {
+		name           string
+		refreshToken   string
+		wantState      string
+		wantHeading    string
+		wantExpiryLine string
+	}{
+		{
+			name:           "lapsed-access-with-refresh-token",
+			refreshToken:   "refresh-still-saved",
+			wantState:      cfoauth.StateSignedIn,
+			wantHeading:    "Signed in",
+			wantExpiryLine: "Access token  Expired (renews on next use)",
+		},
+		{
+			name:           "lapsed-access-without-refresh-token",
+			refreshToken:   "",
+			wantState:      cfoauth.StateExpired,
+			wantHeading:    "Expired",
+			wantExpiryLine: "Access token  Expired\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := credtest.NewMemory()
+			wire := map[string]any{
+				"v": 1,
+				"c": clientID,
+				"a": "access-lapsed",
+				"s": []string{cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeOfflineAccess},
+				"i": pastIssued,
+				"e": pastExpired,
+			}
+			if tc.refreshToken != "" {
+				wire["r"] = tc.refreshToken
+			}
+			raw, err := json.Marshal(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mem.Set(sessionKey, string(raw)); err != nil {
+				t.Fatal(err)
+			}
+
+			stateDir := t.TempDir()
+			cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+				return cloudflareRuntime{
+					AuthorizeURL: srv.URL + "/oauth2/auth",
+					TokenURL:     srv.URL + "/oauth2/token",
+					RevokeURL:    srv.URL + "/oauth2/revoke",
+					CallbackURL:  "http://127.0.0.1:0/oauth/callback",
+					APIBase:      srv.URL + "/client/v4",
+					StateDir:     stateDir,
+					ClientID:     clientID,
+					Namespace:    "kedgr-cloudflare-e2e-" + clientID,
+					SessionStore: func(string) (credstore.Store, error) { return mem, nil },
+				}, nil
+			}
+
+			// Text output
+			code, out, errs := runCLI("cloudflare", "status")
+			if code != 0 || errs != "" {
+				t.Fatalf("status text: exit %d stdout=%q stderr=%q", code, out, errs)
+			}
+			firstLine, _, _ := strings.Cut(out, "\n")
+			if firstLine != tc.wantHeading {
+				t.Fatalf("status heading = %q, want %q (full stdout=%q)", firstLine, tc.wantHeading, out)
+			}
+			if !strings.Contains(out, tc.wantExpiryLine) {
+				t.Fatalf("status text missing %q in:\n%s", tc.wantExpiryLine, out)
+			}
+
+			// JSON output
+			code, jout, jerrs := runCLI("cloudflare", "status", "--json")
+			if code != 0 || jerrs != "" {
+				t.Fatalf("status json: exit %d stdout=%q stderr=%q", code, jout, jerrs)
+			}
+			var res cloudflareLoginResult
+			if err := json.Unmarshal([]byte(jout), &res); err != nil {
+				t.Fatalf("decode status JSON %q: %v", jout, err)
+			}
+			if res.State != tc.wantState || !res.Persistent {
+				t.Fatalf("status JSON = %+v, want state=%q persistent=true", res, tc.wantState)
+			}
+		})
+	}
+	if n := providerCalls.Load(); n != 0 {
+		t.Fatalf("status made %d provider calls, want 0", n)
+	}
 }

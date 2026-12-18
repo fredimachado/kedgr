@@ -118,7 +118,7 @@ func runCloudflareStatus(args []string, out, errout io.Writer) (code int) {
 		fmt.Fprintf(out, "Storage       %s\n", info.Storage)
 	}
 	if !info.ExpiresAt.IsZero() {
-		fmt.Fprintf(out, "Access token  %s\n", formatCloudflareExpiry(info.ExpiresAt))
+		fmt.Fprintf(out, "Access token  %s\n", formatCloudflareExpiry(info.State, info.ExpiresAt))
 	}
 	if len(granted) > 0 {
 		fmt.Fprintf(out, "Granted       %s\n", formatCloudflareScopes(granted))
@@ -226,9 +226,12 @@ func cloudflareStateHeading(state string) string {
 	}
 }
 
-func formatCloudflareExpiry(expiresAt time.Time) string {
+func formatCloudflareExpiry(state string, expiresAt time.Time) string {
 	remaining := time.Until(expiresAt)
 	if remaining <= 0 {
+		if state == cfoauth.StateSignedIn {
+			return "Expired (renews on next use)"
+		}
 		return "Expired"
 	}
 	if remaining < time.Minute {
