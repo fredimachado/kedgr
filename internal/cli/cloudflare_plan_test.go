@@ -1034,3 +1034,157 @@ func (unavailableTestStore) Set(credstore.Key, string) error      { return creds
 func (unavailableTestStore) Delete(credstore.Key) (bool, error)   { return false, credstore.ErrUnavailable }
 func (unavailableTestStore) Name() string                         { return "unavailable test store" }
 func (unavailableTestStore) Persistent() bool                     { return false }
+
+func TestCloudflarePlanCarriesVerifiedExpiryAndDistinguishesUnknown(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	var zID string
+	scopes, _ := cfoauth.ProfileScopes("dns")
+	fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		zID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+	policy := cloudflare.CredentialPolicy{
+		AccountID: "acct-shop",
+		Policies: []cloudflare.Policy{
+			{Resource: "com.cloudflare.api.account.acct-shop", GroupIDs: []string{cftest.TunnelWriteGroupID}},
+			{Resource: "com.cloudflare.api.account.zone." + zID, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+		},
+	}
+	manifestDir := writeManifestFixture(t, t.TempDir(), `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  api:
+    kind: image
+    image: ghcr.io/example/api
+    roles:
+      web:
+        port: 8080
+        hostnames:
+          - api.example.com
+`, nil)
+
+	rt, err := cloudflareRuntimeProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := cloudflareSessionProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := mgr.Access(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	futureExpiry := time.Now().UTC().Add(30 * 24 * time.Hour).Truncate(time.Second)
+	issued, err := cloudflareAPIClient(rt, grant.AccessToken).CreateAccountToken(context.Background(), cloudflare.TokenSpec{
+		Name:      "kedgr-shop-prod-exp",
+		Policy:    policy,
+		ExpiresAt: &futureExpiry,
+	})
+	if err != nil {
+		t.Fatalf("seed expiring child token: %v", err)
+	}
+
+	managedAgent := newFakeCloudflareAgent(t, "shop", "prod")
+	managedAgent.credential = api.CloudflareCredentialStatus{
+		Project:     "shop",
+		Environment: "prod",
+		Mode:        "managed",
+		SecretName:  "CF_TOKEN",
+		Revision:    2,
+		AttemptID:   "att-exp",
+		Current: &api.CloudflareTokenMetadata{
+			ID:        issued.Token.ID,
+			Name:      issued.Token.Name,
+			AccountID: "acct-shop",
+			ClientID:  rt.ClientID,
+			ZoneIDs:   []string{zID},
+			Policy:    policy,
+			ExpiresAt: &futureExpiry,
+			CreatedAt: time.Now().UTC(),
+		},
+		Checks: []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: issued.Token.ID, State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "zone", ResourceID: zID, State: "ok"},
+		},
+	}
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+		"shop": {"prod": managedAgent.server.URL},
+	})
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Healthy matching token with future expiry carries the expiry into noop text and JSON.
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run"}, &out, &errs)
+	if code != 0 {
+		t.Fatalf("noop text preview exit=%d out=%q err=%q", code, out.String(), errs.String())
+	}
+	wantRFC := futureExpiry.Format(time.RFC3339)
+	if !strings.Contains(out.String(), wantRFC) || strings.Contains(out.String(), "No scheduled expiry") {
+		t.Fatalf("expected verified expiry %s in noop text output, got:\n%s", wantRFC, out.String())
+	}
+
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
+	if code != 0 {
+		t.Fatalf("noop JSON preview exit=%d out=%q err=%q", code, out.String(), errs.String())
+	}
+	var preview cloudflareConnectPreview
+	if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
+		t.Fatalf("decode noop JSON: %v", err)
+	}
+	if preview.PlannedExpiry == nil || !preview.PlannedExpiry.Equal(futureExpiry) || preview.ExpiryState != "scheduled" {
+		t.Fatalf("noop JSON expiry = %v state=%q, want %v state=scheduled", preview.PlannedExpiry, preview.ExpiryState, futureExpiry)
+	}
+
+	// 2. When provider lookup is unavailable (Action=unknown), text and JSON report unknown expiry, NOT "No scheduled expiry".
+	fake.SetFault(cftest.OAuthFault{
+		Operation: "tokens_get",
+		AccountID: "acct-shop",
+		TokenID:   issued.Token.ID,
+		Phase:     "before",
+		Mode:      "status",
+		Status:    http.StatusServiceUnavailable,
+	})
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run"}, &out, &errs)
+	if code != 0 {
+		t.Fatalf("unknown text preview exit=%d out=%q err=%q", code, out.String(), errs.String())
+	}
+	if strings.Contains(out.String(), "No scheduled expiry") || !strings.Contains(out.String(), "Unknown") {
+		t.Fatalf("unknown probe text must distinguish unknown expiry from no expiry:\n%s", out.String())
+	}
+
+	fake.SetFault(cftest.OAuthFault{
+		Operation: "tokens_get",
+		AccountID: "acct-shop",
+		TokenID:   issued.Token.ID,
+		Phase:     "before",
+		Mode:      "status",
+		Status:    http.StatusServiceUnavailable,
+	})
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
+	if code != 0 {
+		t.Fatalf("unknown JSON preview exit=%d out=%q err=%q", code, out.String(), errs.String())
+	}
+	preview = cloudflareConnectPreview{}
+	if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
+		t.Fatalf("decode unknown JSON: %v", err)
+	}
+	if preview.ExpiryState != "unknown" || preview.PlannedExpiry != nil {
+		t.Fatalf("unknown probe JSON expiry = %v state=%q, want nil state=unknown", preview.PlannedExpiry, preview.ExpiryState)
+	}
+}

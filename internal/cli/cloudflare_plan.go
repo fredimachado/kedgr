@@ -40,6 +40,7 @@ type cloudflarePlan struct {
 	snippet          string
 	existingMode     string
 	existingTokenID  string
+	expiryKnown      bool
 }
 
 type cloudflareConnectPreview struct {
@@ -56,6 +57,7 @@ type cloudflareConnectPreview struct {
 	PlannedAction       string                       `json:"planned_action"`
 	TargetSecret        string                       `json:"target_secret,omitempty"`
 	PlannedExpiry       *time.Time                   `json:"planned_expiry,omitempty"`
+	ExpiryState         string                       `json:"expiry_state,omitempty"`
 	CredentialRevision  int64                        `json:"credential_revision"`
 	CredentialMode      string                       `json:"credential_mode,omitempty"`
 	Incomplete          bool                         `json:"incomplete,omitempty"`
@@ -238,19 +240,22 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 	switch {
 	case target.status.Previous != nil:
 		plan.Action = "resume_required"
+		plan.expiryKnown = false
 		plan.Added, plan.Retained = splitFreshGrants(plannedGrants, cleanupOnlySet)
 	case target.status.Mode == "managed" && target.status.Current != nil:
 		existingGrants := formatPolicyGrants(target.status.Current.Policy, groupNames, zoneNames)
 		plan.Added, plan.Removed, plan.Retained = diffPolicyGrants(existingGrants, plannedGrants, cleanupOnlySet)
-		plan.Action, err = decideManagedCloudflareAction(ctx, client, account.ID, target, policy)
+		plan.Action, plan.ExpiresAt, plan.expiryKnown, err = decideManagedCloudflareAction(ctx, client, account.ID, target, policy)
 		if err != nil {
 			return cloudflarePlan{}, err
 		}
 	case target.status.Mode == "manual":
 		plan.Action = "migrate"
+		plan.expiryKnown = true
 		plan.Added, plan.Retained = splitFreshGrants(plannedGrants, cleanupOnlySet)
 	default:
 		plan.Action = "create"
+		plan.expiryKnown = true
 		plan.Added, plan.Retained = splitFreshGrants(plannedGrants, cleanupOnlySet)
 	}
 	return plan, nil
@@ -521,7 +526,7 @@ func diffPolicyGrants(existing, planned map[string]formattedGrant, cleanupOnlyZo
 	return added, removed, retained
 }
 
-func decideManagedCloudflareAction(ctx context.Context, client *cloudflare.Client, accountID string, target cloudflareTarget, planned cloudflare.CredentialPolicy) (string, error) {
+func decideManagedCloudflareAction(ctx context.Context, client *cloudflare.Client, accountID string, target cloudflareTarget, planned cloudflare.CredentialPolicy) (action string, expiresAt *time.Time, expiryKnown bool, err error) {
 	cur := target.status.Current
 	allAgentOK := len(target.status.Checks) > 0
 	agentHardFail := false
@@ -542,30 +547,35 @@ func decideManagedCloudflareAction(ctx context.Context, client *cloudflare.Clien
 	liveTok, err := client.AccountToken(ctx, accountID, cur.ID)
 	if err != nil {
 		if errors.Is(err, cloudflare.ErrAuthRejected) || errors.Is(err, cloudflare.ErrPermissionRefused) {
-			return "", fmt.Errorf("Cloudflare token inspection failed: %w", err)
+			return "", nil, false, fmt.Errorf("Cloudflare token inspection failed: %w", err)
 		}
 		var apiErr *cloudflare.APIError
 		isNotFound := errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
 		if isNotFound || !recordedMatches || agentHardFail {
-			return "replace", nil
+			return "replace", nil, true, nil
 		}
-		return "unknown", nil
+		return "unknown", nil, false, nil
 	}
 	if liveTok.ID != cur.ID {
 		if !recordedMatches || agentHardFail {
-			return "replace", nil
+			return "replace", nil, true, nil
 		}
-		return "unknown", nil
+		return "unknown", nil, false, nil
 	}
 
 	liveActive := strings.EqualFold(liveTok.Status, "active") && (liveTok.ExpiresAt == nil || time.Now().Before(*liveTok.ExpiresAt))
 	if !liveActive || !liveTok.Policy.Equal(planned) || !recordedMatches || agentHardFail {
-		return "replace", nil
+		return "replace", nil, true, nil
+	}
+	var verifiedExpiry *time.Time
+	if liveTok.ExpiresAt != nil {
+		t := liveTok.ExpiresAt.UTC()
+		verifiedExpiry = &t
 	}
 	if agentUnavailable || !allAgentOK {
-		return "unknown", nil
+		return "unknown", verifiedExpiry, true, nil
 	}
-	return "noop", nil
+	return "noop", verifiedExpiry, true, nil
 }
 
 func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
@@ -701,6 +711,16 @@ func writeCloudflareConnectJSON(out io.Writer, plan cloudflarePlan) error {
 		IncompleteReason:    plan.incompleteReason,
 		MissingScopes:       plan.missingScopes,
 	}
+	if plan.preparation == nil && !plan.incomplete {
+		switch {
+		case plan.ExpiresAt != nil:
+			preview.ExpiryState = "scheduled"
+		case plan.expiryKnown:
+			preview.ExpiryState = "none"
+		default:
+			preview.ExpiryState = "unknown"
+		}
+	}
 	if plan.Account.ID != "" {
 		preview.CloudflareAccount = &cloudflareDiscoveryAccount{ID: plan.Account.ID, Name: plan.Account.Name}
 	}
@@ -784,10 +804,13 @@ func writeCloudflareConnectText(out io.Writer, plan cloudflarePlan) {
 			fmt.Fprintf(out, "  - %s\n", item)
 		}
 	}
-	if plan.ExpiresAt != nil {
+	switch {
+	case plan.ExpiresAt != nil:
 		fmt.Fprintf(out, "\nExpiry        %s\n", plan.ExpiresAt.UTC().Format(time.RFC3339))
-	} else {
+	case plan.expiryKnown:
 		fmt.Fprintln(out, "\nExpiry        No scheduled expiry")
+	default:
+		fmt.Fprintln(out, "\nExpiry        Unknown")
 	}
 	fmt.Fprintf(out, "Action        %s\n", cloudflareActionDescription(plan.Action))
 }
