@@ -948,3 +948,120 @@ func TestCloudflareRotateAccessFromStandardSessionWithoutCheckout(t *testing.T) 
 		}
 	})
 }
+
+func TestCloudflareStatusMissingAccessOrganizationPrerequisite(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	const tokID = "tok-missing-org-1"
+	accessPolicy, err := cloudflare.ResolvePolicy("acct-shop", cloudflare.Requirements{
+		DNS:    false,
+		Access: true,
+	}, cftestDefaultAccessGroups())
+	if err != nil {
+		t.Fatalf("ResolvePolicy: %v", err)
+	}
+
+	t.Run("missing Zero Trust organization reports prerequisite instead of missing stored secret", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		setupCloudflareOAuthFixture(t, nil, nil, nil)
+
+		agent.credential.Mode = "managed"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = "att-missing-org-1"
+		agent.credential.AccessRequired = true
+		agent.credential.AccessOutstanding = true
+		agent.credential.Dependencies = []string{"access"}
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID:                tokID,
+			Name:              "kedgr-shop-prod-org",
+			AccountID:         "acct-shop",
+			ClientID:          "000000000000000000000000000000a1",
+			AccessPermissions: true,
+			Policy:            accessPolicy,
+			CreatedAt:         time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: tokID, State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_organizations", ResourceID: "acct-shop", State: "missing"},
+			{Kind: "access_apps", ResourceID: "acct-shop", State: "unchecked"},
+		}
+		// Even if an older agent sent ActionRequired:"reinstall", CLI reconciles it away.
+		agent.credential.ActionRequired = "reinstall"
+
+		var out, errs bytes.Buffer
+		code := runCloudflareStatus([]string{"--context", "shop/prod", "--config", cfg, "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("status exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		var doc cloudflareEnvironmentStatusJSON
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("decode status JSON: %v\n%s", err, out.String())
+		}
+		if doc.Management != "access_organization_missing" {
+			t.Fatalf("management = %q, want access_organization_missing (doc=%+v)", doc.Management, doc)
+		}
+		if doc.ActionRequired != "" {
+			t.Fatalf("action_required = %q, want empty (reinstalling cannot create Zero Trust org)", doc.ActionRequired)
+		}
+		joined := strings.Join(doc.RecoverySteps, "\n")
+		if !strings.Contains(joined, "Zero Trust organization") || strings.Contains(joined, "reinstall") {
+			t.Fatalf("unexpected recovery steps for missing Zero Trust org: %v", doc.RecoverySteps)
+		}
+		if !slices.Contains(doc.VerifiedPermissions, "token:verify") || !slices.Contains(doc.VerifiedPermissions, "tunnel:read") {
+			t.Fatalf("expected verify and tunnel read verified: %v", doc.VerifiedPermissions)
+		}
+		if slices.Contains(doc.VerifiedPermissions, "access_organizations:read") || !slices.Contains(doc.UncheckedPermissions, "access_organizations:read") {
+			t.Fatalf("access_organizations:read should be unchecked, got verified=%v unchecked=%v", doc.VerifiedPermissions, doc.UncheckedPermissions)
+		}
+	})
+
+	t.Run("missing Zero Trust org with pending previous credential blocks retirement", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		setupCloudflareOAuthFixture(t, nil, nil, nil)
+
+		agent.credential.Mode = "managed"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.Revision = 3
+		agent.credential.AttemptID = "att-missing-org-2"
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID:                tokID,
+			Name:              "kedgr-shop-prod-org",
+			AccountID:         "acct-shop",
+			ClientID:          "000000000000000000000000000000a1",
+			AccessPermissions: true,
+			Policy:            accessPolicy,
+			CreatedAt:         time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Previous = &api.CloudflareTokenMetadata{
+			ID:        "tok-prev-1",
+			Name:      "kedgr-shop-prod-prev",
+			AccountID: "acct-shop",
+			ClientID:  "000000000000000000000000000000a1",
+			Policy:    accessPolicy,
+			CreatedAt: time.Now().UTC().Add(-2 * time.Hour),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: tokID, State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_organizations", ResourceID: "acct-shop", State: "missing"},
+			{Kind: "access_apps", ResourceID: "acct-shop", State: "unchecked"},
+		}
+		agent.credential.ActionRequired = "verify_replacement"
+
+		var out, errs bytes.Buffer
+		code := runCloudflareStatus([]string{"--context", "shop/prod", "--config", cfg, "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("status exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		var doc cloudflareEnvironmentStatusJSON
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.Management != "active_replacement_verification_failed" || doc.ActionRequired != "verify_replacement" {
+			t.Fatalf("expected active_replacement_verification_failed / verify_replacement, got %q / %q", doc.Management, doc.ActionRequired)
+		}
+	})
+}

@@ -641,7 +641,7 @@ func (rt *routeRuntime) probeStoredManagedCredential(
 	for _, ch := range capChecks {
 		if ch.State != "ok" {
 			allOK = false
-			if ch.State == "refused" || ch.State == "invalid" || ch.State == "missing" {
+			if ch.State == "refused" || ch.State == "invalid" || (ch.State == "missing" && ch.Kind != "access_organizations") {
 				hardFail = true
 			}
 		}

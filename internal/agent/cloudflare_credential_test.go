@@ -1779,6 +1779,27 @@ func TestCloudflareAgentAccessProjectionAndInstallGuard(t *testing.T) {
 		if gotKinds["access_organizations"] != "ok" || gotKinds["access_apps"] != "ok" {
 			t.Fatalf("receipt missing Access readback checks: %+v", res.Cloudflare.Checks)
 		}
+
+		// Missing Zero Trust organization during subsequent status probe must not recommend reinstall.
+		e.fake.AddAccount(e.accountID, "Primary Account").SetOrganization("", "")
+		wMissingOrg := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
+		if wMissingOrg.Code != http.StatusOK {
+			t.Fatalf("GET status with missing Zero Trust org = %d %s", wMissingOrg.Code, wMissingOrg.Body.String())
+		}
+		var stMissingOrg api.CloudflareCredentialStatus
+		if err := strictjson.Unmarshal(wMissingOrg.Body.Bytes(), &stMissingOrg); err != nil {
+			t.Fatalf("decode missing-org status: %v", err)
+		}
+		if stMissingOrg.ActionRequired != "" {
+			t.Fatalf("missing Zero Trust org ActionRequired = %q, want empty", stMissingOrg.ActionRequired)
+		}
+		orgKinds := make(map[string]string, len(stMissingOrg.Checks))
+		for _, ch := range stMissingOrg.Checks {
+			orgKinds[ch.Kind] = ch.State
+		}
+		if orgKinds["verify"] != "ok" || orgKinds["access_organizations"] != "missing" {
+			t.Fatalf("unexpected checks for missing Zero Trust org: %+v", stMissingOrg.Checks)
+		}
 	})
 
 	t.Run("Access inventory failures block install with distinct fixed error codes", func(t *testing.T) {

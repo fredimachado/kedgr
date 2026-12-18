@@ -144,7 +144,8 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	checkByKey := make(map[string]cloudflare.CapabilityCheck, len(st.Checks))
 	hasUnavailable := false
 	hasInvalid := false
-	hasMissing := false
+	hasMissingSecret := false
+	hasMissingOrg := false
 	hasRefusal := false
 	for _, ch := range st.Checks {
 		key := ch.Kind
@@ -157,7 +158,11 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		case "refused":
 			hasRefusal = true
 		case "missing":
-			hasMissing = true
+			if ch.Kind == "access_organizations" {
+				hasMissingOrg = true
+			} else {
+				hasMissingSecret = true
+			}
 		case "invalid":
 			hasInvalid = true
 		default:
@@ -233,7 +238,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 
 	// Derive distinct management state, reconciled action_required, and recovery steps.
 	switch {
-	case st.Previous != nil && (hasRefusal || hasMissing || hasInvalid || providerFailed):
+	case st.Previous != nil && (hasRefusal || hasMissingSecret || hasMissingOrg || hasInvalid || providerFailed):
 		res.Management = "active_replacement_verification_failed"
 		res.status.ActionRequired = "verify_replacement"
 		res.Recovery = append(res.Recovery, "verify replacement credential before retiring "+st.Previous.ID)
@@ -249,7 +254,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		res.Management = "pending_approval"
 		res.status.ActionRequired = ""
 		res.Recovery = append(res.Recovery, pendingApprovalRecoveryStep(pending, targetRef))
-	case hasMissing:
+	case hasMissingSecret:
 		res.Management = "credential_missing_on_agent"
 		res.status.ActionRequired = "reinstall"
 		res.Recovery = append(res.Recovery, "reinstall missing Cloudflare credential on agent: kedgr cloudflare connect --context "+targetRef)
@@ -257,6 +262,10 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		res.Management = "credential_refused"
 		res.status.ActionRequired = "reinstall"
 		res.Recovery = append(res.Recovery, "kedgr cloudflare rotate --context "+targetRef)
+	case hasMissingOrg:
+		res.Management = "access_organization_missing"
+		res.status.ActionRequired = ""
+		res.Recovery = append(res.Recovery, fmt.Sprintf("set up a Cloudflare Zero Trust organization for account %s, then re-run kedgr cloudflare status --context %s", cur.AccountID, targetRef))
 	case hasUnavailable:
 		res.Management = "unavailable_readback"
 		res.status.ActionRequired = ""
