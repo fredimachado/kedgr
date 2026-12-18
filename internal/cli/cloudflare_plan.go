@@ -119,7 +119,7 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 		}
 		return cloudflarePlan{}, rtErr
 	}
-	mgr, mgrErr := cloudflareSessionProvider()
+	mgr, mgrErr := f.sessionManager()
 	if mgrErr != nil {
 		if f.dryRun {
 			return incompleteCloudflarePlan(plan, cf.AccountID, "Cloudflare session is unavailable; run kedgr cloudflare login.", requiredScopes), nil
@@ -295,7 +295,7 @@ func planCloudflarePreparation(ctx context.Context, target cloudflareTarget, f c
 
 	suggestedAccountID := fixedAccountID
 	rt, rtErr := cloudflareRuntimeProvider()
-	mgr, mgrErr := cloudflareSessionProvider()
+	mgr, mgrErr := f.sessionManager()
 	if rtErr == nil && mgrErr == nil {
 		if grant, err := mgr.Access(ctx); err == nil {
 			c := cloudflareAPIClient(rt, grant.AccessToken)

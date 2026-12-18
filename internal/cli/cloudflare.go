@@ -30,11 +30,19 @@ const (
 )
 
 type cloudflareFlags struct {
+	session                           *cfoauth.Manager
 	selection                         selectionInput
 	permissions, accountID            string
 	confirm, markRetired              string
 	noBrowser, revoke, dryRun, resume bool
 	asJSON                            bool
+}
+
+func (f cloudflareFlags) sessionManager() (*cfoauth.Manager, error) {
+	if f.session != nil {
+		return f.session, nil
+	}
+	return cloudflareSessionProvider()
 }
 
 type cloudflareLoginResult struct {

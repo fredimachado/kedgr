@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -333,14 +334,22 @@ func TestGuideInventoryFailureAndNothingMissingAskNothing(t *testing.T) {
 
 func TestGuideRetriesARefusedCloudflareToken(t *testing.T) {
 	fakeCloudflare(t, "right-token", "example.com")
-	reads := fakeTerminalLines(t, "wrong-token", "right-token")
+	reads := fakeTerminalLines(t, "2", "wrong-token", "right-token")
+	oldTTY, oldChoice := cloudflareIsTTY, cloudflareGuideReadChoice
+	t.Cleanup(func() { cloudflareIsTTY, cloudflareGuideReadChoice = oldTTY, oldChoice })
+	cloudflareIsTTY = func(any) bool { return true }
+	cloudflareGuideReadChoice = func(ctx context.Context, _ *os.File, _ io.Writer, _ string) (string, error) {
+		read, _ := hiddenInput()
+		line, err := read(ctx)
+		return string(line), err
+	}
 	var bodies []string
 	server := answeringAgent(&bodies, `[]`, `{"ok":true}`)
 	defer server.Close()
 	cfg := ingressCLIConfig(t, server.URL)
 	var out, errout bytes.Buffer
 	code := Run([]string{"secret", "set", "-e", "dev", "--config", cfg, "--manifest-dir", secretManifestDir(t, ingressKedgrYML)}, &out, &errout)
-	if code != 0 || reads.Load() != 2 || len(bodies) != 2 || !strings.Contains(errout.String(), "not stored: Cloudflare does not accept this token") || !strings.Contains(errout.String(), "checked: Cloudflare accepts the token") || !strings.Contains(out.String(), "stored CF_TOKEN") {
+	if code != 0 || reads.Load() != 3 || len(bodies) != 2 || !strings.Contains(errout.String(), "not stored: Cloudflare does not accept this token") || !strings.Contains(errout.String(), "checked: Cloudflare accepts the token") || !strings.Contains(out.String(), "stored CF_TOKEN") {
 		t.Fatalf("exit %d reads %d request count %d stdout %q stderr %q", code, reads.Load(), len(bodies), out.String(), errout.String())
 	}
 	assertNotPrinted(t, "wrong-token", out.String(), errout.String())
