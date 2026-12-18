@@ -44,9 +44,12 @@ type fakeConnectAgent struct {
 	installBody      []byte
 	installErr       bool
 	installHook      func(req api.SecretRequest, raw []byte) (status int, body []byte)
+	detachErr        bool
+	detachHook       func(secretName string, req api.SecretRequest, raw []byte) (status int, body []byte)
 	onRequest        func(method, path string)
 	requests         []string
 	secretPosts      []api.SecretRequest
+	secretDeletes    []api.SecretRequest
 	ingressMutations int
 	server           *httptest.Server
 }
@@ -90,6 +93,8 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 		installStatus := fa.installStatus
 		installBody := fa.installBody
 		installErr := fa.installErr
+		dHook := fa.detachHook
+		dErr := fa.detachErr
 		fa.mu.Unlock()
 		if onReq != nil {
 			onReq(r.Method, r.URL.Path)
@@ -258,6 +263,66 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 				return
 			}
 			w.WriteHeader(http.StatusBadRequest)
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/secrets/"):
+			secretName := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			var raw bytes.Buffer
+			_, _ = raw.ReadFrom(r.Body)
+			var req api.SecretRequest
+			_ = json.Unmarshal(raw.Bytes(), &req)
+			fa.mu.Lock()
+			fa.secretDeletes = append(fa.secretDeletes, req)
+			fa.mu.Unlock()
+			if dErr {
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if dHook != nil {
+				st, b := dHook(secretName, req, raw.Bytes())
+				w.WriteHeader(st)
+				_, _ = w.Write(b)
+				return
+			}
+			fa.mu.Lock()
+			if req.Cloudflare == nil || req.Cloudflare.Action != "detach" ||
+				fa.credential.Current == nil || fa.credential.Previous != nil ||
+				fa.credential.SecretName != secretName ||
+				req.Cloudflare.ExpectedRevision == nil || *req.Cloudflare.ExpectedRevision != fa.credential.Revision {
+				fa.mu.Unlock()
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(api.Error{Code: "conflict", Message: "stale or invalid detach state"})
+				return
+			}
+			if len(fa.credential.Dependencies) > 0 {
+				fa.mu.Unlock()
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(api.Error{Code: "conflict", Message: "managed Cloudflare credential is still in use"})
+				return
+			}
+			prevCopy := *fa.credential.Current
+			fa.credential.Previous = &prevCopy
+			fa.credential.Current = nil
+			fa.credential.Mode = "pending"
+			fa.credential.Revision++
+			fa.credential.AttemptID = req.Cloudflare.AttemptID
+			fa.credential.Checks = nil
+			fa.credential.ActionRequired = "retire_previous"
+			rev := fa.credential.Revision
+			fa.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(api.SecretSetResult{
+				OK: true,
+				Cloudflare: &api.CloudflareReceipt{
+					Revision:  rev,
+					AttemptID: req.Cloudflare.AttemptID,
+					TokenID:   prevCopy.ID,
+				},
+			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(api.Error{Code: "not_found", Message: "not found"})

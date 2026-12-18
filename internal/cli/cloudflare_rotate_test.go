@@ -630,6 +630,163 @@ func TestCloudflareProtectedLifecycleApprovalCounts(t *testing.T) {
 				countFakeOp(fake.Calls()[beforeCalls:], "tokens_create"), deletedTokenIDs(fake.Calls()[beforeCalls:]))
 		}
 	})
+
+	// Part 3: Eligible disconnection with a protected agent costs exactly 2 approvals (detach + finish_retirement).
+	t.Run("eligible disconnection costs exactly two approvals and held acknowledgement preserves previous without extra DELETE", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, accountID, _, oldTokID, _ := rotateFixture(t, agent)
+		agent.credential.Dependencies = nil
+		agent.credential.RequiredZoneIDs = nil
+
+		var approvalsCreated []string
+		var pendingDetachReq *api.SecretRequest
+		var pendingRetireReq *api.SecretRequest
+		const detachApID = "cccccccccccccccccccccccccccccccc"
+		const retireApID = "dddddddddddddddddddddddddddddddd"
+
+		agent.detachHook = func(secretName string, req api.SecretRequest, _ []byte) (int, []byte) {
+			approvalsCreated = append(approvalsCreated, "detach")
+			cp := req
+			pendingDetachReq = &cp
+			planBytes, _ := json.Marshal(api.SecretPlan{
+				Action: "secret delete",
+				Exists: true,
+				Name:   secretName,
+				Cloudflare: &api.CloudflareSecretPlan{
+					Action:           "detach",
+					ExpectedRevision: *req.Cloudflare.ExpectedRevision,
+					AccountID:        accountID,
+					AttemptID:        req.Cloudflare.AttemptID,
+					Current:          agent.credential.Current,
+				},
+			})
+			agent.mu.Lock()
+			agent.approvals = append(agent.approvals, api.ApprovalInfo{
+				ID:     detachApID,
+				Kind:   "secret delete",
+				Status: "pending",
+				Plan:   planBytes,
+			})
+			agent.mu.Unlock()
+			b, _ := json.Marshal(api.ApprovalHeld{
+				ID:      detachApID,
+				Expires: time.Now().UTC().Add(time.Hour),
+				Plan:    planBytes,
+			})
+			return http.StatusAccepted, b
+		}
+		agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
+			if req.Cloudflare == nil || req.Cloudflare.Action != "finish_retirement" {
+				return http.StatusBadRequest, []byte(`{"error":"unexpected post"}`)
+			}
+			approvalsCreated = append(approvalsCreated, "finish_retirement")
+			cp := req
+			pendingRetireReq = &cp
+			planBytes := makeRetireApprovalPlanJSON(t, *req.Name, accountID, req.Cloudflare.RetireID, *req.Cloudflare.ExpectedRevision, req.Cloudflare.MarkRetired)
+			agent.mu.Lock()
+			agent.approvals = append(agent.approvals, api.ApprovalInfo{
+				ID:     retireApID,
+				Kind:   "secret set",
+				Status: "pending",
+				Plan:   planBytes,
+			})
+			agent.mu.Unlock()
+			b, _ := json.Marshal(api.ApprovalHeld{
+				ID:      retireApID,
+				Expires: time.Now().UTC().Add(time.Hour),
+				Plan:    planBytes,
+			})
+			return http.StatusAccepted, b
+		}
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		// Step 1: disconnect -> held detach (Approval #1), active credential unchanged, zero provider DELETE.
+		code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != exitHeld {
+			t.Fatalf("protected disconnect detach exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("held detach deleted provider token %v", deletes)
+		}
+		if agent.credential.Current == nil || agent.credential.Current.ID != oldTokID || agent.credential.Previous != nil {
+			t.Fatalf("held detach altered credential state: %+v", agent.credential)
+		}
+
+		// Step 2: repeating --resume while detach is still pending stays held with zero provider DELETE.
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != exitHeld {
+			t.Fatalf("resume while detach pending exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("resume while detach pending deleted token %v", deletes)
+		}
+
+		// Step 3: approve detach -> agent moves Current to Previous (mode: pending).
+		if pendingDetachReq == nil || pendingDetachReq.Cloudflare.Action != "detach" {
+			t.Fatalf("missing pending detach request")
+		}
+		prevCopy := *agent.credential.Current
+		agent.credential.Previous = &prevCopy
+		agent.credential.Current = nil
+		agent.credential.Mode = "pending"
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = pendingDetachReq.Cloudflare.AttemptID
+		agent.credential.Checks = nil
+		agent.credential.ActionRequired = "retire_previous"
+		agent.approvals[0].Status = "approved"
+
+		// Step 4: disconnect --resume -> deletes proven token once, submits finish_retirement -> held (Approval #2).
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != exitHeld {
+			t.Fatalf("protected disconnect resume (retirement ack) exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 || deletes[0] != oldTokID {
+			t.Fatalf("expected 1 delete of %s, got %v", oldTokID, deletes)
+		}
+		if agent.credential.Previous == nil || agent.credential.Previous.ID != oldTokID {
+			t.Fatalf("held retirement acknowledgement must preserve Previous record")
+		}
+
+		// Step 5: repeating --resume while retirement ack is pending stays held with zero second DELETE.
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != exitHeld {
+			t.Fatalf("repeat resume while retirement ack pending exit=%d, want %d", code, exitHeld)
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 {
+			t.Fatalf("repeat resume issued second DELETE: %v", deletes)
+		}
+
+		// Step 6: approve retirement ack -> agent clears Previous; final --resume completes cleanly.
+		if pendingRetireReq == nil || pendingRetireReq.Cloudflare.RetireID != oldTokID || pendingRetireReq.Cloudflare.MarkRetired {
+			t.Fatalf("unexpected finish_retirement request: %+v", pendingRetireReq)
+		}
+		agent.credential.Previous = nil
+		agent.credential.Mode = "missing"
+		agent.credential.Revision = 3
+		agent.credential.ActionRequired = ""
+		agent.approvals[1].Status = "approved"
+
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("final disconnect resume exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if !slices.Equal(approvalsCreated, []string{"detach", "finish_retirement"}) {
+			t.Fatalf("disconnect approvals = %v, want exactly [detach finish_retirement]", approvalsCreated)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(deletedTokenIDs(fake.Calls()[beforeCalls:])) != 1 {
+			t.Fatalf("expected 0 creates and 1 delete across disconnect: creates=%d deletes=%v",
+				countFakeOp(fake.Calls()[beforeCalls:], "tokens_create"), deletedTokenIDs(fake.Calls()[beforeCalls:]))
+		}
+	})
 }
 
 func TestCloudflareResumeRetirementDoesNotReissue(t *testing.T) {

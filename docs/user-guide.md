@@ -4644,6 +4644,18 @@ Flags:
   --project VALUE       Select the project
   --resume              Reconcile an existing Cloudflare credential operation
   -h, --help            Show this help
+usage: kedgr cloudflare disconnect --context PROJECT/ENV [--config FILE] [--confirm PROJECT/ENV] [--resume] [--mark-retired TOKEN_ID] [--json]
+       kedgr cloudflare disconnect [-e ENV] [--project PROJECT] [--config FILE] [--confirm PROJECT/ENV] [--resume] [--mark-retired TOKEN_ID] [--json]
+Flags:
+  --config VALUE        Use this CLI configuration file
+  --confirm VALUE       Confirm the target as PROJECT/ENVIRONMENT
+  --context VALUE       Select a configured project and environment as PROJECT/ENV
+  -e VALUE              Select the environment (defaults to KEDGR_ENV)
+  --json                Print output as JSON
+  --mark-retired VALUE  Confirm that this absent previous Cloudflare token ID is already retired
+  --project VALUE       Select the project
+  --resume              Reconcile an existing Cloudflare credential operation
+  -h, --help            Show this help
 usage: kedgr cloudflare login [--permissions discovery|tunnel|dns] [--no-browser] [--json]
 Flags:
   --json               Print output as JSON

@@ -481,11 +481,34 @@ func retireCloudflareTokenWithFlags(
 	f cloudflareFlags,
 	out io.Writer,
 ) (cloudflarePlan, cloudflareOutcome, error) {
+	return retireCloudflareTokenForCmd(ctx, target, status, existingAttempt, f, out, "rotate")
+}
+
+func retireCloudflareTokenForCmd(
+	ctx context.Context,
+	target cloudflareTarget,
+	status api.CloudflareCredentialStatus,
+	existingAttempt *cloudflareAttempt,
+	f cloudflareFlags,
+	out io.Writer,
+	cmdName string,
+) (cloudflarePlan, cloudflareOutcome, error) {
+	if cmdName == "" {
+		cmdName = "rotate"
+		if status.Mode == "pending" {
+			cmdName = "disconnect"
+		}
+	}
+	doneState := "rotated"
+	if cmdName == "disconnect" {
+		doneState = "disconnected"
+	}
 	plan := baseRotatePlan(target)
 	if target.agent == nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "failed", "", cloudflareOutcome{}), errors.New("agent target required")
 	}
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
+	resumeCmd := "kedgr cloudflare " + cmdName + " --context " + wantConfirm + " --resume"
 	if status.Previous == nil {
 		return plan, cloudflareOutcome{
 			State:     "noop",
@@ -543,14 +566,14 @@ func retireCloudflareTokenWithFlags(
 	approvals, err := fetchCloudflareApprovals(ctx, agentHTTP, target.agent)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "uncertain",
-				"retry kedgr cloudflare rotate --context "+wantConfirm+" --resume when the agent approval inventory is available",
+				"retry "+resumeCmd+" when the agent approval inventory is available",
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true, ApprovalID: knownRetireApID}),
 			errors.New("agent approval inventory could not be read")
 	}
 	matchedAp, ambiguous := findRetireApproval(approvals, status.SecretName, prev.ID, knownRetireApID)
 	if ambiguous {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "uncertain",
-				fmt.Sprintf("inspect approvals for %s before retrying kedgr cloudflare rotate --context %s --resume", wantConfirm, wantConfirm),
+				fmt.Sprintf("inspect approvals for %s before retrying %s", wantConfirm, resumeCmd),
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true, ApprovalID: knownRetireApID}),
 			errors.New("agent approval inventory returned conflicting or unresolved retirement approval records")
 	}
@@ -576,13 +599,13 @@ func retireCloudflareTokenWithFlags(
 				Confirmed:         status.Current != nil && allCloudflareChecksOK(status.Checks),
 				RetirementPending: true,
 				ApprovalID:        matchedAp.ID,
-				Recovery:          fmt.Sprintf("approve %s and run kedgr cloudflare rotate --context %s --resume", matchedAp.ID, wantConfirm),
+				Recovery:          fmt.Sprintf("approve %s and run %s", matchedAp.ID, resumeCmd),
 			}, nil
 		case "approved":
 			reread, rErr := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, status.SecretName)
 			if rErr != nil {
 				return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "uncertain",
-						"retry kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+						"retry "+resumeCmd,
 						cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true, ApprovalID: matchedAp.ID}),
 					errors.New("Cloudflare credential status could not be confirmed after retirement approval") //nolint:staticcheck // Cloudflare is a proper name.
 			}
@@ -591,21 +614,21 @@ func retireCloudflareTokenWithFlags(
 					removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Authoritative status confirms retirement finished.
 				}
 				return plan, cloudflareOutcome{
-					State:     "rotated",
-					Action:    "rotate",
+					State:     doneState,
+					Action:    cmdName,
 					Installed: reread.Current != nil,
 					Confirmed: reread.Current != nil && allCloudflareChecksOK(reread.Checks),
 				}, nil
 			}
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "uncertain",
-					fmt.Sprintf("approval %s is marked approved but previous credential %s is still present; retry kedgr cloudflare rotate --context %s --resume", matchedAp.ID, prev.ID, wantConfirm),
+					fmt.Sprintf("approval %s is marked approved but previous credential %s is still present; retry %s", matchedAp.ID, prev.ID, resumeCmd),
 					cloudflareOutcome{Installed: reread.Current != nil, RetirementPending: true, ApprovalID: matchedAp.ID}),
 				errors.New("retirement approval is marked approved, but previous credential is still recorded on agent")
 		case "failed", "rejected", "expired":
 			reread, rErr := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, status.SecretName)
 			if rErr != nil {
 				return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "uncertain",
-						"retry kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+						"retry "+resumeCmd,
 						cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 					errors.New("Cloudflare credential status could not be confirmed after terminal retirement approval") //nolint:staticcheck // Cloudflare is a proper name.
 			}
@@ -614,8 +637,8 @@ func retireCloudflareTokenWithFlags(
 					removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Authoritative status confirms retirement finished.
 				}
 				return plan, cloudflareOutcome{
-					State:     "rotated",
-					Action:    "rotate",
+					State:     doneState,
+					Action:    cmdName,
 					Installed: reread.Current != nil,
 					Confirmed: reread.Current != nil && allCloudflareChecksOK(reread.Checks),
 				}, nil
@@ -627,14 +650,14 @@ func retireCloudflareTokenWithFlags(
 	// If a verified local provider deletion receipt already exists for this exact previous ID,
 	// NEVER issue another DELETE — submit finish_retirement directly using the receipt.
 	if attempt != nil && attempt.DeletedTokenID == prev.ID {
-		return submitFinishRetirement(ctx, agentHTTP, target, status, attemptDir, attempt, prev.ID, false, secrets)
+		return submitFinishRetirementForCmd(ctx, agentHTTP, target, status, attemptDir, attempt, prev.ID, false, secrets, cmdName)
 	}
 
 	// Step 6: Fetch the previous ID through the correct account, verify managed origin and provenance.
 	mgr, err := cloudflareSessionProvider()
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-			"sign in with kedgr cloudflare login and run kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+			"sign in with kedgr cloudflare login and run "+resumeCmd,
 			cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}), err
 	}
 	grant, err := mgr.Access(ctx)
@@ -646,7 +669,7 @@ func retireCloudflareTokenWithFlags(
 	secrets = append(secrets, grant.AccessToken)
 	if !slices.Contains(grant.Scopes, "account-api-tokens.write") {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-				"run kedgr cloudflare login with token provisioning permissions, then kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+				"run kedgr cloudflare login with token provisioning permissions, then "+resumeCmd,
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 			errors.New("Cloudflare session is missing account-api-tokens.write to retire previous token") //nolint:staticcheck // Cloudflare is a proper name.
 	}
@@ -654,7 +677,7 @@ func retireCloudflareTokenWithFlags(
 	opClient := cloudflareAPIClient(rt, grant.AccessToken)
 	if _, err := verifyAccessibleCloudflareAccount(ctx, opClient, prev.AccountID); err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-				"verify Cloudflare account access and retry kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+				"verify Cloudflare account access and retry "+resumeCmd,
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 			errors.New(redactCloudflareText(err.Error(), secrets...))
 	}
@@ -665,15 +688,15 @@ func retireCloudflareTokenWithFlags(
 				fmt.Fprintln(out, "The previous credential is no longer visible in this account.")
 				fmt.Fprintln(out, "Cloudflare may restrict which credentials you can see.")
 				fmt.Fprintln(out, "Verify its retirement in Cloudflare before clearing Kedgr's record.")
-				fmt.Fprintf(out, "Run: kedgr cloudflare rotate --context %s --resume --mark-retired %s\n", wantConfirm, prev.ID)
+				fmt.Fprintf(out, "Run: %s --mark-retired %s\n", resumeCmd, prev.ID)
 			}
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "previous_not_visible",
-					fmt.Sprintf("verify retirement in Cloudflare, then run kedgr cloudflare rotate --context %s --resume --mark-retired %s", wantConfirm, prev.ID),
+					fmt.Sprintf("verify retirement in Cloudflare, then run %s --mark-retired %s", resumeCmd, prev.ID),
 					cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 				errPreviousTokenNotVisible
 		}
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-				"inspect Cloudflare account "+prev.AccountID+" and retry kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+				"inspect Cloudflare account "+prev.AccountID+" and retry "+resumeCmd,
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 			errors.New(redactCloudflareText(err.Error(), secrets...))
 	}
@@ -683,7 +706,7 @@ func retireCloudflareTokenWithFlags(
 	freshStatus, err := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, status.SecretName)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-				"retry kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+				"retry "+resumeCmd,
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 			errors.New("Cloudflare credential status re-read failed before previous-token deletion") //nolint:staticcheck // Cloudflare is a proper name.
 	}
@@ -692,9 +715,17 @@ func retireCloudflareTokenWithFlags(
 		freshStatus.Previous.ID != prev.ID ||
 		freshStatus.Previous.AccountID != prev.AccountID {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "refused",
-				"inspect status and retry kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+				"inspect status and retry "+resumeCmd,
 				cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: freshStatus.Previous != nil}),
 			errors.New("agent credential state changed before previous-token deletion")
+	}
+	if status.Mode == "pending" {
+		if freshStatus.Mode != "pending" || freshStatus.Current != nil {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "refused",
+					"inspect status and retry "+resumeCmd,
+					cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true}),
+				errors.New("detached Cloudflare credential state changed before previous-token deletion")
+		}
 	}
 	if status.Mode == "managed" {
 		if freshStatus.Mode != "managed" ||
@@ -702,7 +733,7 @@ func retireCloudflareTokenWithFlags(
 			freshStatus.Current.ID != status.Current.ID ||
 			freshStatus.Current.ID == prev.ID {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "refused",
-					"inspect status and retry kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+					"inspect status and retry "+resumeCmd,
 					cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true}),
 				errors.New("active Cloudflare credential identity changed before previous-token deletion")
 		}
@@ -721,20 +752,23 @@ func retireCloudflareTokenWithFlags(
 		newID, idErr := newCloudflareAttemptID()
 		if idErr != nil {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-				"retry kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+				"retry "+resumeCmd,
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}), idErr
 		}
 		curID := ""
 		var curPolicy cloudflare.CredentialPolicy
+		phase := cloudflareAttemptPhaseInstalled
 		if status.Current != nil {
 			curID = status.Current.ID
 			curPolicy = status.Current.Policy
+		} else {
+			phase = cloudflareAttemptPhaseDetached
 		}
 		a := cloudflareAttempt{
 			Version:          cloudflareAttemptVersion,
 			ID:               newID,
-			Action:           "rotate",
-			Phase:            cloudflareAttemptPhaseInstalled,
+			Action:           cmdName,
+			Phase:            phase,
 			ClientID:         rt.ClientID,
 			TargetKey:        targetKey,
 			Project:          target.agent.Project,
@@ -750,7 +784,7 @@ func retireCloudflareTokenWithFlags(
 		}
 		if wErr := cloudflareWriteAttempt(attemptDir, a); wErr != nil {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-					"retry kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+					"retry "+resumeCmd,
 					cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 				errors.New("save local retirement attempt before deleting previous token")
 		}
@@ -760,7 +794,7 @@ func retireCloudflareTokenWithFlags(
 	// Step 8: Delete the previous token and synchronously persist its non-secret deletion receipt.
 	if err := opClient.DeleteAccountToken(ctx, prev.AccountID, prev.ID); err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-				"run kedgr cloudflare rotate --context "+wantConfirm+" --resume to retry retiring "+prev.ID,
+				"run "+resumeCmd+" to retry retiring "+prev.ID,
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 			errors.New(redactCloudflareText("delete previous Cloudflare token: "+err.Error(), secrets...))
 	}
@@ -770,13 +804,13 @@ func retireCloudflareTokenWithFlags(
 	attempt.Phase = cloudflareAttemptPhaseRetired
 	if err := cloudflareWriteAttempt(attemptDir, *attempt); err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-				"previous token deleted at Cloudflare; run kedgr cloudflare rotate --context "+wantConfirm+" --resume --mark-retired "+prev.ID+" to clear agent record",
+				"previous token deleted at Cloudflare; run "+resumeCmd+" --mark-retired "+prev.ID+" to clear agent record",
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 			errors.New("persist Cloudflare deletion receipt before finish_retirement")
 	}
 
 	// Step 9: Submit finish_retirement through the authorized secret route.
-	return submitFinishRetirement(ctx, agentHTTP, target, status, attemptDir, attempt, prev.ID, false, secrets)
+	return submitFinishRetirementForCmd(ctx, agentHTTP, target, status, attemptDir, attempt, prev.ID, false, secrets, cmdName)
 }
 
 func markCloudflareRetiredWithFlags(
@@ -786,6 +820,20 @@ func markCloudflareRetiredWithFlags(
 	f cloudflareFlags,
 	out, errout io.Writer,
 ) (cloudflarePlan, cloudflareOutcome, error) {
+	return markCloudflareRetiredForCmd(ctx, target, tokenID, f, out, errout, "rotate")
+}
+
+func markCloudflareRetiredForCmd(
+	ctx context.Context,
+	target cloudflareTarget,
+	tokenID string,
+	f cloudflareFlags,
+	out, errout io.Writer,
+	cmdName string,
+) (cloudflarePlan, cloudflareOutcome, error) {
+	if cmdName == "" {
+		cmdName = "rotate"
+	}
 	_ = errout
 	plan := baseRotatePlan(target)
 	if target.agent == nil {
@@ -956,10 +1004,10 @@ func markCloudflareRetiredWithFlags(
 		}
 	}
 
-	return submitFinishRetirement(ctx, agentHTTP, target, confirmedStatus, attemptDir, matchingAttempt, prev.ID, true, secrets)
+	return submitFinishRetirementForCmd(ctx, agentHTTP, target, confirmedStatus, attemptDir, matchingAttempt, prev.ID, true, secrets, cmdName)
 }
 
-func submitFinishRetirement(
+func submitFinishRetirementForCmd(
 	ctx context.Context,
 	agentHTTP *http.Client,
 	target cloudflareTarget,
@@ -969,9 +1017,14 @@ func submitFinishRetirement(
 	retireID string,
 	markRetired bool,
 	secrets []string,
+	cmdName string,
 ) (cloudflarePlan, cloudflareOutcome, error) {
+	if cmdName == "" {
+		cmdName = "rotate"
+	}
 	plan := baseRotatePlan(target)
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
+	resumeCmd := "kedgr cloudflare " + cmdName + " --context " + wantConfirm + " --resume"
 	action := "retire"
 	if markRetired {
 		action = "mark_retired"
@@ -997,7 +1050,7 @@ func submitFinishRetirement(
 	endpoint := agentURL(target.agent.Base, target.agent.Prefix, "secrets")
 	agentRes, sendErr := askAgent(ctx, agentHTTP, endpoint, target.agent.Token, http.MethodPost, payload)
 	if sendErr != nil {
-		return settleLostFinishRetirement(ctx, agentHTTP, target, status, attemptDir, attempt, action, sendErr, secrets)
+		return settleLostFinishRetirement(ctx, agentHTTP, target, status, attemptDir, attempt, action, sendErr, secrets, cmdName)
 	}
 
 	switch agentRes.Status {
@@ -1005,7 +1058,7 @@ func submitFinishRetirement(
 		held, ok := decodeCloudflareRetireHeld(agentRes.Data, secretName, retireID, markRetired, secrets)
 		if !ok {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, action, "uncertain",
-					"run kedgr cloudflare rotate --context "+wantConfirm+" --resume to reconcile retirement",
+					"run "+resumeCmd+" to reconcile retirement",
 					cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 				errors.New("invalid agent retirement approval response")
 		}
@@ -1014,7 +1067,7 @@ func submitFinishRetirement(
 			attempt.Phase = cloudflareAttemptPhaseRetireHeld
 			if wErr := cloudflareWriteAttempt(attemptDir, *attempt); wErr != nil {
 				return plan, cloudflareFailureOutcome(cloudflareOutcome{}, action, "uncertain",
-						fmt.Sprintf("approve %s and run kedgr cloudflare rotate --context %s --resume", held.ID, wantConfirm),
+						fmt.Sprintf("approve %s and run %s", held.ID, resumeCmd),
 						cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true, ApprovalID: held.ID}),
 					errors.New("record Cloudflare retirement approval ID")
 			}
@@ -1026,7 +1079,7 @@ func submitFinishRetirement(
 			Confirmed:         status.Current != nil && allCloudflareChecksOK(status.Checks),
 			RetirementPending: true,
 			ApprovalID:        held.ID,
-			Recovery:          fmt.Sprintf("approve %s and run kedgr cloudflare rotate --context %s --resume", held.ID, wantConfirm),
+			Recovery:          fmt.Sprintf("approve %s and run %s", held.ID, resumeCmd),
 		}, nil
 
 	case http.StatusOK:
@@ -1035,8 +1088,10 @@ func submitFinishRetirement(
 				removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Verified finish_retirement receipt determines completion.
 			}
 			doneState := "rotated"
-			if status.Current == nil || markRetired {
+			if markRetired {
 				doneState = "retired"
+			} else if status.Current == nil {
+				doneState = "disconnected"
 			}
 			return plan, cloudflareOutcome{
 				State:     doneState,
@@ -1045,12 +1100,12 @@ func submitFinishRetirement(
 				Confirmed: status.Current != nil && allCloudflareChecksOK(status.Checks),
 			}, nil
 		}
-		return settleLostFinishRetirement(ctx, agentHTTP, target, status, attemptDir, attempt, action, errors.New("invalid agent finish_retirement receipt"), secrets)
+		return settleLostFinishRetirement(ctx, agentHTTP, target, status, attemptDir, attempt, action, errors.New("invalid agent finish_retirement receipt"), secrets, cmdName)
 
 	default:
 		msg := redactCloudflareText(agentclient.Message(agentRes.Status, agentRes.Data), secrets...)
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, action, "retirement_pending",
-				"run kedgr cloudflare rotate --context "+wantConfirm+" --resume to retry retirement acknowledgement",
+				"run "+resumeCmd+" to retry retirement acknowledgement",
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 			errors.New(msg)
 	}
@@ -1066,9 +1121,14 @@ func settleLostFinishRetirement(
 	action string,
 	cause error,
 	secrets []string,
+	cmdName string,
 ) (cloudflarePlan, cloudflareOutcome, error) {
+	if cmdName == "" {
+		cmdName = "rotate"
+	}
 	plan := baseRotatePlan(target)
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
+	resumeCmd := "kedgr cloudflare " + cmdName + " --context " + wantConfirm + " --resume"
 	fresh, err := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, status.SecretName)
 	if err == nil && fresh.Previous == nil && fresh.Revision > status.Revision {
 		if status.Current == nil || (fresh.Current != nil && fresh.Current.ID == status.Current.ID) {
@@ -1076,8 +1136,10 @@ func settleLostFinishRetirement(
 				removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Authoritative status confirms Previous is cleared.
 			}
 			doneState := "rotated"
-			if fresh.Current == nil || action == "mark_retired" {
+			if action == "mark_retired" {
 				doneState = "retired"
+			} else if fresh.Current == nil {
+				doneState = "disconnected"
 			}
 			return plan, cloudflareOutcome{
 				State:     doneState,
@@ -1088,7 +1150,7 @@ func settleLostFinishRetirement(
 		}
 	}
 	return plan, cloudflareFailureOutcome(cloudflareOutcome{}, action, "uncertain",
-			"run kedgr cloudflare rotate --context "+wantConfirm+" --resume to reconcile retirement",
+			"run "+resumeCmd+" to reconcile retirement",
 			cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 		errors.New(redactCloudflareText("Cloudflare retirement acknowledgement outcome is uncertain: "+cause.Error(), secrets...))
 }

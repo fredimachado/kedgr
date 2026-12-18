@@ -29,6 +29,9 @@ const (
 	cloudflareAttemptPhaseHeld       = "held"
 	cloudflareAttemptPhaseInstall    = "installing"
 	cloudflareAttemptPhaseInstalled  = "installed"
+	cloudflareAttemptPhaseDetaching  = "detaching"
+	cloudflareAttemptPhaseDetachHeld = "detach_held"
+	cloudflareAttemptPhaseDetached   = "detached"
 	cloudflareAttemptPhaseRetired    = "provider_deleted"
 	cloudflareAttemptPhaseRetireHeld = "retire_held"
 )

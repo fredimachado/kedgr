@@ -26,7 +26,7 @@ const (
 	cloudflareLogoutSyntax   = "kedgr cloudflare logout [--revoke] [--json]"
 	cloudflareAccountsSyntax = "kedgr cloudflare accounts [--json]"
 	cloudflareZonesSyntax    = "kedgr cloudflare zones [--account-id ID] [--json]"
-	cloudflareUsage          = "usage: " + cloudflareLoginSyntax + "\n       " + cloudflareStatusSyntax + "\n       " + cloudflareLogoutSyntax + "\n       " + cloudflareAccountsSyntax + "\n       " + cloudflareZonesSyntax + "\n       " + cloudflareConnectSyntax + "\n       " + cloudflareRotateSyntax
+	cloudflareUsage          = "usage: " + cloudflareLoginSyntax + "\n       " + cloudflareStatusSyntax + "\n       " + cloudflareLogoutSyntax + "\n       " + cloudflareAccountsSyntax + "\n       " + cloudflareZonesSyntax + "\n       " + cloudflareConnectSyntax + "\n       " + cloudflareRotateSyntax + "\n       " + cloudflareDisconnectSyntax
 )
 
 type cloudflareFlags struct {
@@ -57,13 +57,14 @@ var (
 )
 
 var cloudflareCommands = map[string]func([]string, io.Writer, io.Writer) int{
-	"login":    runCloudflareLogin,
-	"status":   runCloudflareStatus,
-	"logout":   runCloudflareLogout,
-	"accounts": runCloudflareAccounts,
-	"zones":    runCloudflareZones,
-	"connect":  runCloudflareConnect,
-	"rotate":   runCloudflareRotate,
+	"login":      runCloudflareLogin,
+	"status":     runCloudflareStatus,
+	"logout":     runCloudflareLogout,
+	"accounts":   runCloudflareAccounts,
+	"zones":      runCloudflareZones,
+	"connect":    runCloudflareConnect,
+	"rotate":     runCloudflareRotate,
+	"disconnect": runCloudflareDisconnect,
 }
 
 func runCloudflare(args []string, out, errout io.Writer) int {
@@ -113,7 +114,7 @@ func cloudflareFlagSet(subcommand string, f *cloudflareFlags, errout io.Writer) 
 		fset.StringVar(&f.confirm, "confirm", "", "")
 		fset.BoolVar(&f.resume, "resume", false, "")
 		fset.BoolVar(&f.asJSON, "json", false, "")
-	case "rotate":
+	case "rotate", "disconnect":
 		bindSelectionFlags(fset, &f.selection, false)
 		fset.StringVar(&f.confirm, "confirm", "", "")
 		fset.BoolVar(&f.resume, "resume", false, "")
