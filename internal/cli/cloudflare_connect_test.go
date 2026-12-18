@@ -855,42 +855,93 @@ func TestConnectRefusesManualSecretNameMismatchBeforeConfirmation(t *testing.T) 
 }
 
 func TestConnectRejectsMalformedOrSecretEchoApprovalResponse(t *testing.T) {
+	const (
+		validApprovalID    = "0123456789abcdef0123456789abcdef"
+		hexAdminCredential = "abcdef0123456789abcdef0123456789"
+	)
+	validPlan := func(t *testing.T, req api.SecretRequest) json.RawMessage {
+		t.Helper()
+		planRaw, err := json.Marshal(api.SecretPlan{
+			Action: "set",
+			Name:   *req.Name,
+			Exists: false,
+			Cloudflare: &api.CloudflareSecretPlan{
+				Action:           "install",
+				ExpectedRevision: *req.Cloudflare.ExpectedRevision,
+				AccountID:        req.Cloudflare.Candidate.AccountID,
+				AttemptID:        req.Cloudflare.AttemptID,
+				Candidate:        req.Cloudflare.Candidate,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return planRaw
+	}
+
 	cases := []struct {
-		name  string
-		build func(req api.SecretRequest) []byte
+		name       string
+		adminToken string
+		build      func(t *testing.T, req api.SecretRequest) []byte
 	}{
 		{
 			name: "approval ID echoes child credential",
-			build: func(req api.SecretRequest) []byte {
+			build: func(t *testing.T, req api.SecretRequest) []byte {
 				b, _ := json.Marshal(api.ApprovalHeld{
 					ID:      *req.Value,
 					Expires: time.Now().UTC().Add(time.Hour),
-					Plan:    json.RawMessage(`{"action":"set","name":"CF_TOKEN","exists":false}`),
+					Plan:    validPlan(t, req),
+				})
+				return b
+			},
+		},
+		{
+			name:       "approval ID echoes 32-hex credential",
+			adminToken: hexAdminCredential,
+			build: func(t *testing.T, req api.SecretRequest) []byte {
+				b, _ := json.Marshal(api.ApprovalHeld{
+					ID:      hexAdminCredential,
+					Expires: time.Now().UTC().Add(time.Hour),
+					Plan:    validPlan(t, req),
 				})
 				return b
 			},
 		},
 		{
 			name: "approval ID is secret-bearing URL",
-			build: func(req api.SecretRequest) []byte {
+			build: func(t *testing.T, req api.SecretRequest) []byte {
 				b, _ := json.Marshal(api.ApprovalHeld{
 					ID:      "https://evil.example/cb?token=secret-url-sentinel",
 					Expires: time.Now().UTC().Add(time.Hour),
-					Plan:    json.RawMessage(`{"action":"set","name":"CF_TOKEN","exists":false}`),
+					Plan:    validPlan(t, req),
 				})
 				return b
 			},
 		},
 		{
 			name: "missing expires",
-			build: func(req api.SecretRequest) []byte {
-				return []byte(`{"approval_id":"0123456789abcdef0123456789abcdef","plan":{"action":"set","name":"CF_TOKEN","exists":false}}`)
+			build: func(t *testing.T, req api.SecretRequest) []byte {
+				b, _ := json.Marshal(struct {
+					ID   string          `json:"approval_id"`
+					Plan json.RawMessage `json:"plan"`
+				}{
+					ID:   validApprovalID,
+					Plan: validPlan(t, req),
+				})
+				return b
 			},
 		},
 		{
 			name: "missing plan",
-			build: func(req api.SecretRequest) []byte {
-				return []byte(`{"approval_id":"0123456789abcdef0123456789abcdef","expires":"2030-01-01T00:00:00Z"}`)
+			build: func(t *testing.T, req api.SecretRequest) []byte {
+				b, _ := json.Marshal(struct {
+					ID      string    `json:"approval_id"`
+					Expires time.Time `json:"expires"`
+				}{
+					ID:      validApprovalID,
+					Expires: time.Now().UTC().Add(time.Hour),
+				})
+				return b
 			},
 		},
 	}
@@ -908,11 +959,14 @@ func TestConnectRejectsMalformedOrSecretEchoApprovalResponse(t *testing.T) {
 					if req.Value != nil {
 						childVal = *req.Value
 					}
-					return http.StatusAccepted, tc.build(req)
+					return http.StatusAccepted, tc.build(t, req)
 				}
 				cfg, _, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
 					f.AddAccount("acct-shop", "Shop").AddZone("example.com")
 				})
+				if tc.adminToken != "" {
+					t.Setenv("KEDGR_TEST_TOKEN_SHOP_PROD", tc.adminToken)
+				}
 				args := []string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}
 				if asJSON {
 					args = append(args, "--json")
@@ -926,7 +980,7 @@ func TestConnectRejectsMalformedOrSecretEchoApprovalResponse(t *testing.T) {
 				if !strings.Contains(errs.String(), "invalid agent approval response") {
 					t.Fatalf("expected fixed diagnostic, got err=%q", errs.String())
 				}
-				for _, secret := range []string{childVal, "secret-url-sentinel", "evil.example"} {
+				for _, secret := range []string{childVal, tc.adminToken, "secret-url-sentinel", "evil.example"} {
 					if secret != "" && strings.Contains(combined, secret) {
 						t.Fatalf("output leaked %q:\n%s", secret, combined)
 					}
@@ -952,7 +1006,7 @@ func TestConnectRejectsMalformedOrSecretEchoApprovalResponse(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, secret := range []string{childVal, "secret-url-sentinel", "evil.example"} {
+				for _, secret := range []string{childVal, tc.adminToken, "secret-url-sentinel", "evil.example"} {
 					if secret != "" && strings.Contains(string(rawAttempt), secret) {
 						t.Fatalf("attempt file leaked %q:\n%s", secret, string(rawAttempt))
 					}
