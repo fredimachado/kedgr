@@ -724,11 +724,36 @@ func cloudflareCanIncrementalAuthorize(f cloudflareFlags, out io.Writer) bool {
 	return !f.asJSON && !f.dryRun && cloudflareGuideInteractive(out)
 }
 
+func cloudflareMissingBaseScopeGuidance(needsDNS bool, missing []string) (recovery string, err error) {
+	sorted := slices.Clone(missing)
+	slices.Sort(sorted)
+	scopeList := strings.Join(sorted, ", ")
+	profile := "tunnel"
+	if needsDNS || slices.Contains(sorted, cfoauth.ScopeDNSWrite) || slices.Contains(sorted, cfoauth.ScopeZoneRead) {
+		profile = "dns"
+	}
+	recovery = "run kedgr cloudflare login --permissions " + profile
+	return recovery, fmt.Errorf("Cloudflare session is missing required scopes (%s); %s", scopeList, recovery) //nolint:staticcheck // Cloudflare is a proper name.
+}
+
 func cloudflareMissingScopeGuidance(cmd, contextRef string, missing []string) (recovery string, err error) {
 	sorted := slices.Clone(missing)
 	slices.Sort(sorted)
 	scopeList := strings.Join(sorted, ", ")
-	recovery = fmt.Sprintf("run kedgr cloudflare %s --context %s interactively (or kedgr cloudflare login with %s)", cmd, contextRef, scopeList)
+	hasAccessScope := slices.Contains(sorted, cfoauth.ScopeAccessWrite) || slices.Contains(sorted, cfoauth.ScopeAccessAcctWrite)
+	if hasAccessScope {
+		target := "kedgr cloudflare " + cmd
+		if contextRef != "" {
+			target += " --context " + contextRef
+		}
+		recovery = fmt.Sprintf("run %s at an interactive terminal to authorize the additional Cloudflare permissions", target)
+		return recovery, fmt.Errorf("Cloudflare session is missing required scopes (%s) and cannot authorize interactively in noninteractive mode; %s", scopeList, recovery) //nolint:staticcheck // Cloudflare is a proper name.
+	}
+	profile := "tunnel"
+	if slices.Contains(sorted, cfoauth.ScopeDNSWrite) || slices.Contains(sorted, cfoauth.ScopeZoneRead) {
+		profile = "dns"
+	}
+	recovery = "run kedgr cloudflare login --permissions " + profile
 	return recovery, fmt.Errorf("Cloudflare session is missing required scopes (%s) and cannot authorize interactively in noninteractive mode; %s", scopeList, recovery) //nolint:staticcheck // Cloudflare is a proper name.
 }
 

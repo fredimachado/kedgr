@@ -734,10 +734,13 @@ func TestCloudflareAccessIncrementalConsentRequiresInteractiveTerminal(t *testin
 				t.Fatalf("%s: mutated tokens or agent", tc.name)
 			}
 			errText := errs.String()
-			for _, want := range []string{"access.write", "access-acct.write", "kedgr cloudflare connect", "kedgr cloudflare login"} {
+			for _, want := range []string{"access.write", "access-acct.write", "kedgr cloudflare connect --context shop/prod", "interactive terminal"} {
 				if !strings.Contains(errText, want) {
 					t.Fatalf("%s: stderr %q missing %q", tc.name, errText, want)
 				}
+			}
+			if strings.Contains(errText, "kedgr cloudflare login") {
+				t.Fatalf("%s: stderr %q must not recommend standalone cloudflare login for Access scopes", tc.name, errText)
 			}
 			if tc.isJSON {
 				var doc cloudflareConnectOutcomeJSON
@@ -746,6 +749,9 @@ func TestCloudflareAccessIncrementalConsentRequiresInteractiveTerminal(t *testin
 				}
 				if doc.OutcomeState != "refused" || doc.CredentialInstalled {
 					t.Fatalf("%s: unexpected JSON outcome %+v", tc.name, doc)
+				}
+				if strings.Contains(doc.RecoveryGuidance, "kedgr cloudflare login") {
+					t.Fatalf("%s: JSON recovery %q must not recommend standalone cloudflare login for Access scopes", tc.name, doc.RecoveryGuidance)
 				}
 			}
 		})
@@ -897,10 +903,73 @@ func TestCloudflareRotateAccessFromStandardSessionWithoutCheckout(t *testing.T) 
 		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
 			t.Fatalf("noninteractive rotate mutated tokens or agent")
 		}
-		for _, want := range []string{"access.write", "access-acct.write", "kedgr cloudflare rotate", "kedgr cloudflare login"} {
+		for _, want := range []string{"access.write", "access-acct.write", "kedgr cloudflare rotate --context shop/prod", "interactive terminal"} {
 			if !strings.Contains(errs.String(), want) {
 				t.Fatalf("stderr %q missing %q", errs.String(), want)
 			}
+		}
+		if strings.Contains(errs.String(), "kedgr cloudflare login") {
+			t.Fatalf("stderr %q must not recommend standalone cloudflare login for Access scopes", errs.String())
+		}
+	})
+
+	t.Run("interactive rotate with discovery-only session recommends login profile without claiming noninteractive", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		t.Chdir(t.TempDir())
+		discoveryScopes := []string{cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeOfflineAccess}
+		var zoneID string
+		setupCloudflareOAuthFixture(t, discoveryScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			zoneID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		policy, err := cloudflare.ResolvePolicy("acct-shop", cloudflare.Requirements{
+			DNS:     true,
+			Access:  true,
+			ZoneIDs: []string{zoneID},
+		}, cftestDefaultAccessGroups())
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent.credential.Mode = "managed"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.AppliedAccountID = "acct-shop"
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = "att-disc-rot-1"
+		agent.credential.RequiredZoneIDs = []string{zoneID}
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID:                "00000000000000000000000000000092",
+			Name:              "kedgr-shop-prod-orig",
+			AccountID:         "acct-shop",
+			ClientID:          "000000000000000000000000000000a1",
+			ZoneIDs:           []string{zoneID},
+			AccessPermissions: true,
+			Policy:            policy,
+			CreatedAt:         time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: agent.credential.Current.ID, State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			{Kind: "access_organizations", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_apps", ResourceID: "acct-shop", State: "ok"},
+		}
+
+		t.Setenv("CI", "")
+		prevTTY := cloudflareIsTTY
+		cloudflareIsTTY = func(any) bool { return true }
+		t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
+		var out, errs bytes.Buffer
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("discovery-only rotate exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		errText := errs.String()
+		if !strings.Contains(errText, "kedgr cloudflare login --permissions dns") {
+			t.Fatalf("stderr %q missing supported login profile guidance", errText)
+		}
+		if strings.Contains(strings.ToLower(errText), "noninteractive") {
+			t.Fatalf("interactive discovery-only rotation must not claim noninteractive mode: %q", errText)
 		}
 	})
 

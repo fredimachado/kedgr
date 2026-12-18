@@ -330,9 +330,10 @@ code=0
 ni_json=$(CI= PATH="$work/browser-bin:$PATH" "$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" --json 2>"$work/step4-ni-json.err") || code=$?
 [ "$code" -eq 1 ] || die "step 4 noninteractive --json should exit 1, got $code" "$ni_json"
 jq -e '.outcome_state=="refused" and .credential_installed==false' <<<"$ni_json" >/dev/null || die "step 4 noninteractive --json unexpected outcome" "$ni_json"
-for want in "access.write" "access-acct.write" "kedgr cloudflare connect" "kedgr cloudflare login"; do
+for want in "access.write" "access-acct.write" "kedgr cloudflare connect --context $dns_proj/$dns_env" "interactive terminal"; do
   grep -Fq "$want" "$work/step4-ni-json.err" || die "step 4 noninteractive --json stderr missing $want" "$(cat "$work/step4-ni-json.err")"
 done
+if grep -Fq "kedgr cloudflare login" "$work/step4-ni-json.err"; then die "step 4 noninteractive --json stderr must not recommend standalone cloudflare login" "$(cat "$work/step4-ni-json.err")"; fi
 code=0
 CI=true PATH="$work/browser-bin:$PATH" "$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" >"$work/step4-ni-ci.out" 2>"$work/step4-ni-ci.err" || code=$?
 [ "$code" -eq 1 ] || die "step 4 CI=true should exit 1, got $code" "$(cat "$work/step4-ni-ci.err")"

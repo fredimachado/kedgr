@@ -257,7 +257,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		baseScopes = append(baseScopes, "zone.read")
 	}
 	if missingBase := missingCloudflareScopes(grant.Scopes, baseScopes); len(missingBase) > 0 {
-		recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", wantConfirm, missingBase)
+		recovery, scopeErr := cloudflareMissingBaseScopeGuidance(needsDNS, missingBase)
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", recovery, cloudflareOutcome{}), scopeErr
 	}
 
