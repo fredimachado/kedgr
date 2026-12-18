@@ -22,11 +22,11 @@ import (
 
 const (
 	cloudflareLoginSyntax    = "kedgr cloudflare login [--permissions discovery|tunnel|dns] [--no-browser] [--json]"
-	cloudflareStatusSyntax   = "kedgr cloudflare status [--json]"
+	cloudflareStatusSyntax   = "kedgr cloudflare status [--json]\n       kedgr cloudflare status --context PROJECT/ENV [--config FILE] [--json]\n       kedgr cloudflare status -e ENV [--project PROJECT] [--config FILE] [--json]"
 	cloudflareLogoutSyntax   = "kedgr cloudflare logout [--revoke] [--json]"
 	cloudflareAccountsSyntax = "kedgr cloudflare accounts [--json]"
 	cloudflareZonesSyntax    = "kedgr cloudflare zones [--account-id ID] [--json]"
-	cloudflareUsage          = "usage: " + cloudflareLoginSyntax + "\n       " + cloudflareStatusSyntax + "\n       " + cloudflareLogoutSyntax + "\n       " + cloudflareAccountsSyntax + "\n       " + cloudflareZonesSyntax
+	cloudflareUsage          = "usage: " + cloudflareLoginSyntax + "\n       " + cloudflareStatusSyntax + "\n       " + cloudflareLogoutSyntax + "\n       " + cloudflareAccountsSyntax + "\n       " + cloudflareZonesSyntax + "\n       " + cloudflareConnectSyntax
 )
 
 type cloudflareFlags struct {
@@ -62,6 +62,7 @@ var cloudflareCommands = map[string]func([]string, io.Writer, io.Writer) int{
 	"logout":   runCloudflareLogout,
 	"accounts": runCloudflareAccounts,
 	"zones":    runCloudflareZones,
+	"connect":  runCloudflareConnect,
 }
 
 func runCloudflare(args []string, out, errout io.Writer) int {
@@ -94,6 +95,7 @@ func cloudflareFlagSet(subcommand string, f *cloudflareFlags, errout io.Writer) 
 		fset.BoolVar(&f.noBrowser, "no-browser", false, "")
 		fset.BoolVar(&f.asJSON, "json", false, "")
 	case "status":
+		bindSelectionFlags(fset, &f.selection, false)
 		fset.BoolVar(&f.asJSON, "json", false, "")
 	case "accounts":
 		fset.BoolVar(&f.asJSON, "json", false, "")

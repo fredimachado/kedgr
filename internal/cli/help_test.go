@@ -94,7 +94,7 @@ func TestContextHelpMatchesSelectorRollout(t *testing.T) {
 	for _, sub := range []string{"drain", "activate", "remove"} {
 		commands["server "+sub] = []string{"help", "server", sub}
 	}
-	supported := []string{"context current", "config validate", "deploy", "apply", "ps", "logs", "server list"}
+	supported := []string{"context current", "config validate", "deploy", "apply", "ps", "logs", "server list", "cloudflare connect", "cloudflare status"}
 	for _, key := range supported {
 		if _, ok := commands[key]; !ok {
 			t.Fatalf("missing help case %s", key)

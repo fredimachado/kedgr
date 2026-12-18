@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
+	"kedgr/internal/agentclient"
 	"kedgr/internal/cfoauth"
 )
 
@@ -58,9 +60,14 @@ func runCloudflareStatus(args []string, out, errout io.Writer) (code int) {
 	if fset.Parse(args) != nil {
 		return 2
 	}
+	recordSelectionVisits(fset, &opts.selection)
 	if fset.NArg() != 0 {
 		fmt.Fprintln(errout, usageLine)
 		return 2
+	}
+
+	if len(opts.selection.contexts) != 0 || opts.selection.envGiven || opts.selection.projectGiven {
+		return runCloudflareRemoteStatus(opts, usageLine, out, errout)
 	}
 
 	mgr, err := cloudflareSessionProvider()
@@ -126,6 +133,68 @@ func runCloudflareStatus(args []string, out, errout io.Writer) (code int) {
 	return 0
 }
 
+func runCloudflareRemoteStatus(opts cloudflareFlags, usageLine string, out, errout io.Writer) (code int) {
+	ctx, stop := cloudflareCommandContext()
+	defer finishInterrupt(ctx, stop, &code)
+
+	target, err := resolveCloudflareTarget(ctx, "cloudflare status", opts)
+	if err != nil {
+		if isInterrupt(ctx) {
+			fmt.Fprintln(errout, "interrupted")
+			return 130
+		}
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
+		var usage agentclient.UsageError
+		if errors.As(err, &usage) {
+			fmt.Fprintln(errout, usageLine)
+			return 2
+		}
+		return 1
+	}
+
+	st := target.status
+	if opts.asJSON {
+		b, err := json.MarshalIndent(st, "", "  ")
+		if err != nil {
+			fmt.Fprintln(errout, err)
+			return 1
+		}
+		fmt.Fprintln(out, string(b))
+		return 0
+	}
+
+	fmt.Fprintf(out, "Environment   %s/%s\n", st.Project, st.Environment)
+	fmt.Fprintf(out, "Agent         %s\n", target.agent.Base.String())
+	fmt.Fprintf(out, "Mode          %s\n", st.Mode)
+	if st.SecretName != "" {
+		fmt.Fprintf(out, "Secret        %s\n", st.SecretName)
+	}
+	fmt.Fprintf(out, "Revision      %d\n", st.Revision)
+	if st.Current != nil {
+		fmt.Fprintf(out, "Current       %s (%s, account %s)\n", st.Current.ID, st.Current.Name, st.Current.AccountID)
+	}
+	if st.Previous != nil {
+		fmt.Fprintf(out, "Previous      %s (%s, account %s)\n", st.Previous.ID, st.Previous.Name, st.Previous.AccountID)
+	}
+	if len(st.Dependencies) > 0 {
+		fmt.Fprintf(out, "Dependencies  %s\n", strings.Join(st.Dependencies, ", "))
+	}
+	if len(st.RequiredZoneIDs) > 0 {
+		fmt.Fprintf(out, "Cleanup zones %s\n", strings.Join(st.RequiredZoneIDs, ", "))
+	}
+	if len(st.Checks) > 0 {
+		parts := make([]string, 0, len(st.Checks))
+		for _, ch := range st.Checks {
+			parts = append(parts, ch.Kind+":"+ch.State)
+		}
+		fmt.Fprintf(out, "Checks        %s\n", strings.Join(parts, ", "))
+	}
+	if st.ActionRequired != "" {
+		fmt.Fprintf(out, "Action        %s\n", st.ActionRequired)
+	}
+	return 0
+}
+
 func runCloudflareLogout(args []string, out, errout io.Writer) (code int) {
 	var opts cloudflareFlags
 	fset := cloudflareFlagSet("logout", &opts, errout)
@@ -140,9 +209,14 @@ func runCloudflareLogout(args []string, out, errout io.Writer) (code int) {
 	if fset.Parse(args) != nil {
 		return 2
 	}
+	recordSelectionVisits(fset, &opts.selection)
 	if fset.NArg() != 0 {
 		fmt.Fprintln(errout, usageLine)
 		return 2
+	}
+
+	if len(opts.selection.contexts) != 0 || opts.selection.envGiven || opts.selection.projectGiven {
+		return runCloudflareRemoteStatus(opts, usageLine, out, errout)
 	}
 
 	mgr, err := cloudflareSessionProvider()

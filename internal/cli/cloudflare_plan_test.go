@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -601,4 +602,79 @@ apps:
 			}
 		}
 	})
+}
+
+func TestCloudflareConnectAndStatusHelp(t *testing.T) {
+	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	for _, command := range []string{"connect", "status"} {
+		t.Run(command, func(t *testing.T) {
+			code, out, errs := runCLI("help", "cloudflare", command)
+			if code != 0 || errs != "" {
+				t.Fatalf("help exit=%d err=%q", code, errs)
+			}
+			checkGolden(t, filepath.Join("testdata", "help-cloudflare-"+command+".golden"), out, *updateGolden)
+		})
+	}
+}
+
+func TestCloudflareRemoteStatusAndFlagValidation(t *testing.T) {
+	agent := newFakeCloudflareAgent(t, "shop", "prod")
+	agent.credential = api.CloudflareCredentialStatus{
+		Project:     "shop",
+		Environment: "prod",
+		Mode:        "manual",
+		SecretName:  "CF_TOKEN",
+		Revision:    0,
+	}
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+		"shop": {"prod": agent.server.URL},
+	})
+	_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+
+	// Bare status stays local even when KEDGR_ENV is set; --config alone stays local too.
+	t.Setenv("KEDGR_ENV", "prod")
+	t.Chdir(t.TempDir())
+	for _, args := range [][]string{
+		{"cloudflare", "status", "--json"},
+		{"cloudflare", "status", "--config", cfg, "--json"},
+	} {
+		code, out, errs := runCLI(args...)
+		if code != 0 || errs != "" || !strings.Contains(out, `"signed_out"`) {
+			t.Fatalf("%v should stay local: exit=%d out=%q err=%q", args, code, out, errs)
+		}
+		if agent.requestCount() != 0 {
+			t.Fatalf("%v contacted agent unexpectedly (%d calls)", args, agent.requestCount())
+		}
+	}
+
+	// Explicit --context enters remote mode without any checkout or manifest link.
+	code, out, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+	if code != 0 || errs != "" {
+		t.Fatalf("remote status exit=%d out=%q err=%q", code, out, errs)
+	}
+	var status api.CloudflareCredentialStatus
+	if err := json.Unmarshal([]byte(out), &status); err != nil {
+		t.Fatalf("decode remote status JSON: %v (%q)", err, out)
+	}
+	if status.Project != "shop" || status.Environment != "prod" || status.Mode != "manual" {
+		t.Fatalf("unexpected remote status: %+v", status)
+	}
+
+	// Remote status rejects --manifest-dir with exit 2.
+	code, _, _ = runCLI("cloudflare", "status", "--context", "shop/prod", "--manifest-dir", ".")
+	if code != 2 {
+		t.Fatalf("status --manifest-dir exit=%d, want 2", code)
+	}
+
+	// connect rejects invalid flag combinations with exit 2 before config/credential lookup.
+	for _, args := range [][]string{
+		{"cloudflare", "connect", "--resume", "--dry-run"},
+		{"cloudflare", "connect", "--resume", "--account-id", "acct-1"},
+		{"cloudflare", "connect", "--resume", "--manifest-dir", "."},
+	} {
+		code, _, _ = runCLI(args...)
+		if code != 2 {
+			t.Fatalf("%v exit=%d, want 2", args, code)
+		}
+	}
 }

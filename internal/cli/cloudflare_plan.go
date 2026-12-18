@@ -17,7 +17,7 @@ import (
 	"kedgr/internal/manifest"
 )
 
-const cloudflareConnectSyntax = "kedgr cloudflare connect --context PROJECT/ENV [--manifest-dir DIR] [--account-id ID] [--dry-run] [--confirm PROJECT/ENV] [--resume] [--json]\n       kedgr cloudflare connect [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--account-id ID] [--dry-run] [--confirm PROJECT/ENV] [--resume] [--json]"
+const cloudflareConnectSyntax = "kedgr cloudflare connect --context PROJECT/ENV [--config FILE] [--manifest-dir DIR] [--account-id ID] [--dry-run] [--confirm PROJECT/ENV] [--resume] [--json]\n       kedgr cloudflare connect [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--account-id ID] [--dry-run] [--confirm PROJECT/ENV] [--resume] [--json]"
 
 type cloudflarePlan struct {
 	Project, Environment, Agent string

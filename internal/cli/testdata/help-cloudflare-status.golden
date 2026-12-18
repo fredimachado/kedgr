@@ -1,0 +1,10 @@
+usage: kedgr cloudflare status [--json]
+       kedgr cloudflare status --context PROJECT/ENV [--config FILE] [--json]
+       kedgr cloudflare status -e ENV [--project PROJECT] [--config FILE] [--json]
+Flags:
+  --config VALUE   Use this CLI configuration file
+  --context VALUE  Select a configured project and environment as PROJECT/ENV
+  -e VALUE         Select the environment for remote status (bare status stays local)
+  --json           Print output as JSON
+  --project VALUE  Select the project
+  -h, --help       Show this help
