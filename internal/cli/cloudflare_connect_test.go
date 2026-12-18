@@ -1,0 +1,702 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"kedgr/internal/agentclient"
+	"kedgr/internal/api"
+	"kedgr/internal/cfoauth"
+	"kedgr/internal/cloudflare"
+	"kedgr/internal/cloudflare/cftest"
+)
+
+type fakeConnectAgent struct {
+	mu               sync.Mutex
+	project          string
+	env              string
+	version          string
+	scope            string
+	credential       api.CloudflareCredentialStatus
+	installStatus    int
+	installBody      []byte
+	installErr       bool
+	installHook      func(req api.SecretRequest, raw []byte) (status int, body []byte)
+	requests         []string
+	secretPosts      []api.SecretRequest
+	ingressMutations int
+	server           *httptest.Server
+}
+
+func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
+	t.Helper()
+	fa := &fakeConnectAgent{
+		project: project,
+		env:     env,
+		version: "v1.0.0",
+		scope:   "admin",
+		credential: api.CloudflareCredentialStatus{
+			Project:     project,
+			Environment: env,
+			Mode:        "missing",
+			Revision:    0,
+		},
+		installStatus: http.StatusOK,
+	}
+	fa.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fa.mu.Lock()
+		fa.requests = append(fa.requests, r.Method+" "+r.URL.Path)
+		if strings.Contains(r.URL.Path, "/ingress") && r.Method != http.MethodGet {
+			fa.ingressMutations++
+		}
+		info := api.AgentInfo{Project: fa.project, Environment: fa.env, Version: fa.version}
+		caller := api.CallerInfo{Scope: fa.scope, Agent: true}
+		cred := fa.credential
+		hook := fa.installHook
+		installStatus := fa.installStatus
+		installBody := fa.installBody
+		installErr := fa.installErr
+		fa.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/agent"):
+			_ = json.NewEncoder(w).Encode(info)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/whoami"):
+			_ = json.NewEncoder(w).Encode(caller)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/cloudflare/credential"):
+			_ = json.NewEncoder(w).Encode(cred)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/secrets"):
+			var raw bytes.Buffer
+			_, _ = raw.ReadFrom(r.Body)
+			var req api.SecretRequest
+			_ = json.Unmarshal(raw.Bytes(), &req)
+			fa.mu.Lock()
+			fa.secretPosts = append(fa.secretPosts, req)
+			fa.mu.Unlock()
+			if installErr {
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if hook != nil {
+				st, b := hook(req, raw.Bytes())
+				w.WriteHeader(st)
+				_, _ = w.Write(b)
+				return
+			}
+			if installBody != nil {
+				w.WriteHeader(installStatus)
+				_, _ = w.Write(installBody)
+				return
+			}
+			// Default: accept install, update status to managed, return verified receipt.
+			if req.Cloudflare != nil && req.Cloudflare.Candidate != nil && req.Name != nil {
+				cand := req.Cloudflare.Candidate
+				checks := []cloudflare.CapabilityCheck{
+					{Kind: "verify", ResourceID: cand.ID, State: "ok"},
+					{Kind: "tunnel", ResourceID: cand.AccountID, State: "ok"},
+				}
+				for _, z := range cand.ZoneIDs {
+					checks = append(checks, cloudflare.CapabilityCheck{Kind: "zone", ResourceID: z, State: "ok"})
+				}
+				fa.mu.Lock()
+				newRev := fa.credential.Revision + 1
+				fa.credential.Mode = "managed"
+				fa.credential.SecretName = *req.Name
+				fa.credential.Revision = newRev
+				fa.credential.AttemptID = req.Cloudflare.AttemptID
+				fa.credential.Current = cand
+				fa.credential.Checks = checks
+				fa.mu.Unlock()
+				_ = json.NewEncoder(w).Encode(api.SecretSetResult{
+					OK: true,
+					Cloudflare: &api.CloudflareReceipt{
+						Revision:  newRev,
+						AttemptID: req.Cloudflare.AttemptID,
+						TokenID:   cand.ID,
+						Checks:    checks,
+					},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(api.Error{Code: "not_found", Message: "not found"})
+		}
+	}))
+	t.Cleanup(fa.server.Close)
+	return fa
+}
+
+func connectFixture(t *testing.T, agent *fakeConnectAgent, manifestYAML string, configureFake func(*cftest.OAuthFake)) (cfg string, fake *cftest.OAuthFake, mem *discoveryMemory) {
+	t.Helper()
+	t.Setenv("KEDGR_ENV", "")
+	cfg = writeCLIConfigEntries(t, map[string]map[string]string{
+		agent.project: {agent.env: agent.server.URL},
+	})
+	dir := writeManifestFixture(t, t.TempDir(), manifestYAML, nil)
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{agent.project: dir}); err != nil {
+		t.Fatal(err)
+	}
+	scopes, _ := cfoauth.ProfileScopes("dns")
+	fake, mem = setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, configureFake)
+	t.Chdir(t.TempDir())
+	return cfg, fake, mem
+}
+
+const connectBaseManifest = `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+`
+
+func TestConnectRecordsAttemptBeforeCreate(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	// 1. Storage failure before POST must prevent any token creation POST.
+	oldWrite := cloudflareWriteAttempt
+	t.Cleanup(func() { cloudflareWriteAttempt = oldWrite })
+	cloudflareWriteAttempt = func(string, cloudflareAttempt) error {
+		return errors.New("disk full")
+	}
+	beforeCalls := len(fake.Calls())
+	flags := cloudflareFlags{
+		selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		confirm:   "shop/prod",
+	}
+	target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+	if err != nil {
+		t.Fatalf("resolveCloudflareTarget: %v", err)
+	}
+	plan, err := planCloudflareConnection(context.Background(), target, flags)
+	if err != nil {
+		t.Fatalf("planCloudflareConnection: %v", err)
+	}
+	var out, errs bytes.Buffer
+	outcome, err := connectCloudflare(context.Background(), target, plan, flags, &out, &errs)
+	if err == nil || outcome.Installed || outcome.Confirmed {
+		t.Fatalf("expected storage failure to abort before create, got outcome=%+v err=%v", outcome, err)
+	}
+	for _, call := range fake.Calls()[beforeCalls:] {
+		if call.Operation == "tokens_create" {
+			t.Fatalf("tokens_create POST was sent despite attempt storage failure")
+		}
+	}
+
+	// 2. Normal flow records the attempt BEFORE tokens_create, and the saved record contains no credentials.
+	var sawPreCreateAttempt bool
+	var capturedRaw []byte
+	cloudflareWriteAttempt = func(dir string, attempt cloudflareAttempt) error {
+		if err := writeCloudflareAttempt(dir, attempt); err != nil {
+			return err
+		}
+		if attempt.Phase == cloudflareAttemptPhaseInit {
+			// Verify no tokens_create call has occurred yet!
+			for _, call := range fake.Calls()[beforeCalls:] {
+				if call.Operation == "tokens_create" {
+					t.Errorf("attempt was written AFTER tokens_create POST")
+				}
+			}
+			sawPreCreateAttempt = true
+		}
+		raw, rerr := os.ReadFile(filepath.Join(dir, attempt.ID+".json"))
+		if rerr == nil {
+			capturedRaw = raw
+		}
+		return nil
+	}
+
+	out.Reset()
+	errs.Reset()
+	outcome, err = connectCloudflare(context.Background(), target, plan, flags, &out, &errs)
+	if err != nil || !outcome.Installed || !outcome.Confirmed {
+		t.Fatalf("connectCloudflare failed: outcome=%+v err=%v", outcome, err)
+	}
+	if !sawPreCreateAttempt {
+		t.Fatal("attempt record was not written before tokens_create")
+	}
+	for _, forbidden := range []string{"fake-access-", "fake-refresh-", "fake-child-", "test-admin-token-"} {
+		if strings.Contains(string(capturedRaw), forbidden) {
+			t.Fatalf("attempt record leaked credential marker %q:\n%s", forbidden, string(capturedRaw))
+		}
+	}
+	// Completed attempt must be cleaned up after authoritative confirmation.
+	rt, _ := cloudflareRuntimeProvider()
+	tKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+	remaining, err := readCloudflareAttempts(cloudflareAttemptDir(rt.StateDir, tKey), tKey)
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("expected completed attempt removed, got %+v err=%v", remaining, err)
+	}
+}
+
+func TestConnectAmbiguousCreateNeverRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault cftest.OAuthFault
+	}{
+		{
+			name: "cut after provider commit",
+			fault: cftest.OAuthFault{
+				Operation: "tokens_create",
+				AccountID: "acct-shop",
+				Phase:     "after",
+				Mode:      "cut",
+			},
+		},
+		{
+			name: "malformed success after commit",
+			fault: cftest.OAuthFault{
+				Operation: "tokens_create",
+				AccountID: "acct-shop",
+				Phase:     "after",
+				Mode:      "malformed",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+				f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+			})
+			fake.SetFault(tc.fault)
+			flags := cloudflareFlags{
+				selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+				confirm:   "shop/prod",
+			}
+			target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := planCloudflareConnection(context.Background(), target, flags)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeCalls := len(fake.Calls())
+			var out, errs bytes.Buffer
+			outcome, err := connectCloudflare(context.Background(), target, plan, flags, &out, &errs)
+			if err == nil {
+				t.Fatalf("expected uncertain error on %s, got nil (outcome=%+v)", tc.name, outcome)
+			}
+			if outcome.State != "uncertain" || outcome.Installed || outcome.Confirmed {
+				t.Fatalf("expected uncertain outcome, got %+v", outcome)
+			}
+			createPosts := 0
+			for _, call := range fake.Calls()[beforeCalls:] {
+				if call.Operation == "tokens_create" {
+					createPosts++
+				}
+			}
+			if createPosts != 1 {
+				t.Fatalf("expected exactly 1 tokens_create POST (never retry), got %d", createPosts)
+			}
+			// Attempt record MUST remain on disk for reconciliation.
+			rt, _ := cloudflareRuntimeProvider()
+			tKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+			attempts, rerr := readCloudflareAttempts(cloudflareAttemptDir(rt.StateDir, tKey), tKey)
+			if rerr != nil || len(attempts) != 1 {
+				t.Fatalf("expected 1 recoverable attempt record, got %+v err=%v", attempts, rerr)
+			}
+		})
+	}
+}
+
+func TestConnectManualMigrationPreservesIngress(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	agent.credential = api.CloudflareCredentialStatus{
+		Project:      "shop",
+		Environment:  "prod",
+		Mode:         "manual",
+		SecretName:   "CF_TOKEN",
+		Revision:     0,
+		Dependencies: []string{"ingress", "routes", "connector"},
+	}
+	cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	// 1. Without confirmation (non-TTY, no --confirm), migration must not run or create any token.
+	beforeCalls := len(fake.Calls())
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+	if code != 1 {
+		t.Fatalf("unconfirmed migration exit=%d, want 1", code)
+	}
+	for _, call := range fake.Calls()[beforeCalls:] {
+		if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
+			t.Fatalf("unconfirmed migration mutated provider: %+v", call)
+		}
+	}
+
+	// 2. Confirmed migration replaces secret CF_TOKEN with a managed credential, leaves external token untouched,
+	//    performs zero DELETEs at Cloudflare, and performs zero ingress mutations.
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+	if code != 0 {
+		t.Fatalf("confirmed migration exit=%d out=%q err=%q", code, out.String(), errs.String())
+	}
+	if !strings.Contains(strings.ToLower(out.String()), "external") && !strings.Contains(strings.ToLower(out.String()), "manual") {
+		t.Fatalf("migration output must state external token was left alone:\n%s", out.String())
+	}
+	for _, call := range fake.Calls()[beforeCalls:] {
+		if call.Operation == "tokens_delete" {
+			t.Fatalf("manual migration must never delete an external provider token: %+v", call)
+		}
+	}
+	agent.mu.Lock()
+	ingressMut := agent.ingressMutations
+	posts := len(agent.secretPosts)
+	secretName := ""
+	if posts > 0 && agent.secretPosts[0].Name != nil {
+		secretName = *agent.secretPosts[0].Name
+	}
+	agent.mu.Unlock()
+	if ingressMut != 0 {
+		t.Fatalf("manual migration mutated ingress %d times", ingressMut)
+	}
+	if posts != 1 || secretName != "CF_TOKEN" {
+		t.Fatalf("expected 1 secret install for CF_TOKEN, got posts=%d name=%q", posts, secretName)
+	}
+}
+
+func TestConnectEquivalentConfigurationIsNoOp(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	// First connection creates and installs one credential.
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+	if code != 0 {
+		t.Fatalf("first connect exit=%d out=%q err=%q", code, out.String(), errs.String())
+	}
+
+	// Second identical connection must be a no-op with zero token POSTs or agent mutations.
+	beforeCalls := len(fake.Calls())
+	agent.mu.Lock()
+	beforePosts := len(agent.secretPosts)
+	agent.mu.Unlock()
+
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+	if code != 0 {
+		t.Fatalf("second identical connect exit=%d out=%q err=%q", code, out.String(), errs.String())
+	}
+	for _, call := range fake.Calls()[beforeCalls:] {
+		if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
+			t.Fatalf("equivalent connect mutated provider: %+v", call)
+		}
+	}
+	agent.mu.Lock()
+	afterPosts := len(agent.secretPosts)
+	agent.mu.Unlock()
+	if afterPosts != beforePosts {
+		t.Fatalf("equivalent connect sent %d secret POSTs", afterPosts-beforePosts)
+	}
+
+	// Unknown provider verification must stay unknown and create no token.
+	agent.mu.Lock()
+	tokID := agent.credential.Current.ID
+	agent.mu.Unlock()
+	fake.SetFault(cftest.OAuthFault{
+		Operation: "tokens_get",
+		AccountID: "acct-shop",
+		TokenID:   tokID,
+		Phase:     "before",
+		Mode:      "status",
+		Status:    http.StatusServiceUnavailable,
+	})
+	beforeCalls = len(fake.Calls())
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+	if code != 1 {
+		t.Fatalf("unknown verification connect exit=%d, want 1", code)
+	}
+	for _, call := range fake.Calls()[beforeCalls:] {
+		if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
+			t.Fatalf("unknown verification minted or deleted token: %+v", call)
+		}
+	}
+}
+
+func TestCloudflareOutcomeFailureDoesNotInheritSuccess(t *testing.T) {
+	sticky := cloudflareOutcome{
+		State:             "connected",
+		Action:            "create",
+		Recovery:          "none",
+		Installed:         true,
+		Confirmed:         true,
+		RetirementPending: true,
+		ApprovalID:        "ap-previous",
+	}
+
+	// Unestablished failure clears every sticky flag.
+	failed := cloudflareFailureOutcome(sticky, "create", "failed", "retry later", cloudflareOutcome{})
+	if failed.Installed || failed.Confirmed || failed.RetirementPending || failed.ApprovalID != "" {
+		t.Fatalf("failure outcome inherited sticky flags: %+v", failed)
+	}
+	if failed.State != "failed" || failed.Action != "create" || failed.Recovery != "retry later" {
+		t.Fatalf("unexpected failure metadata: %+v", failed)
+	}
+
+	// Only explicitly established facts survive; Confirmed is always false on failure.
+	partial := cloudflareFailureOutcome(sticky, "create", "uncertain", "run --resume", cloudflareOutcome{
+		Installed:  true,
+		ApprovalID: "ap-real",
+	})
+	if !partial.Installed || partial.ApprovalID != "ap-real" || partial.Confirmed || partial.RetirementPending {
+		t.Fatalf("partial failure did not preserve exact established facts: %+v", partial)
+	}
+}
+
+func TestConnectRedactsAgentAndProviderFailures(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	// Capture the child value and admin token sent to the agent and echo raw + wire-escaped forms in a 500 body.
+	var capturedChild string
+	agent.installHook = func(req api.SecretRequest, raw []byte) (int, []byte) {
+		if req.Value != nil {
+			capturedChild = *req.Value
+		}
+		escaped := wireSecret(capturedChild)
+		body, _ := json.Marshal(api.Error{
+			Code:    "internal",
+			Message: "failed installing " + capturedChild + " wire=" + escaped + " admin=test-admin-token-shop-prod",
+		})
+		return http.StatusInternalServerError, body
+	}
+
+	// Capture the OAuth access token too for sentinel checking.
+	mgr, err := cloudflareSessionProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := mgr.Access(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauthAccess := grant.AccessToken
+
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+	if code != 1 {
+		t.Fatalf("expected failure exit 1, got %d", code)
+	}
+	if capturedChild == "" {
+		t.Fatal("agent never received child secret")
+	}
+	combined := out.String() + "\n" + errs.String()
+	for _, sentinel := range []string{
+		oauthAccess,
+		wireSecret(oauthAccess),
+		capturedChild,
+		wireSecret(capturedChild),
+		"test-admin-token-shop-prod",
+	} {
+		if sentinel != "" && strings.Contains(combined, sentinel) {
+			t.Fatalf("connect output leaked sentinel %q:\n%s", sentinel, combined)
+		}
+	}
+	_ = fake
+}
+
+func TestConnectHeldRecordsApprovalAndReturnsExitHeld(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	agent.installHook = func(req api.SecretRequest, raw []byte) (int, []byte) {
+		b, _ := json.Marshal(api.ApprovalHeld{
+			ID:      "ap-cf-1234",
+			Expires: time.Now().UTC().Add(time.Hour),
+			Plan:    json.RawMessage(`{"action":"set","name":"CF_TOKEN","exists":false}`),
+		})
+		return http.StatusAccepted, b
+	}
+	cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	beforeCalls := len(fake.Calls())
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+	if code != exitHeld {
+		t.Fatalf("held connect exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+	}
+	if !strings.Contains(out.String(), "ap-cf-1234") {
+		t.Fatalf("held connect output missing approval ID:\n%s", out.String())
+	}
+	// No provider deletion or second create POST may occur after hold.
+	creates := 0
+	for _, call := range fake.Calls()[beforeCalls:] {
+		if call.Operation == "tokens_create" {
+			creates++
+		}
+		if call.Operation == "tokens_delete" {
+			t.Fatalf("held connect deleted provider token: %+v", call)
+		}
+	}
+	if creates != 1 {
+		t.Fatalf("expected exactly 1 tokens_create, got %d", creates)
+	}
+	// Saved attempt record must carry ApprovalID = "ap-cf-1234".
+	rt, _ := cloudflareRuntimeProvider()
+	target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", cloudflareFlags{
+		selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+	attempts, err := readCloudflareAttempts(cloudflareAttemptDir(rt.StateDir, tKey), tKey)
+	if err != nil || len(attempts) != 1 || attempts[0].ApprovalID != "ap-cf-1234" || attempts[0].Phase != cloudflareAttemptPhaseHeld {
+		t.Fatalf("expected held attempt with approval ID ap-cf-1234, got %+v err=%v", attempts, err)
+	}
+}
+
+func TestConnectRejectsMismatchedConfirmBeforePost(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	beforeCalls := len(fake.Calls())
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "blog/prod"}, &out, &errs)
+	if code != 1 || !strings.Contains(errs.String(), "does not match") {
+		t.Fatalf("mismatched --confirm exit=%d err=%q, want exit 1 with mismatch error", code, errs.String())
+	}
+	for _, call := range fake.Calls()[beforeCalls:] {
+		if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
+			t.Fatalf("mismatched --confirm mutated provider: %+v", call)
+		}
+	}
+	agent.mu.Lock()
+	posts := len(agent.secretPosts)
+	agent.mu.Unlock()
+	if posts != 0 {
+		t.Fatalf("mismatched --confirm sent %d secret POSTs", posts)
+	}
+}
+
+func TestConnectRefusesManagedReplacementAndLostAnswerRecovers(t *testing.T) {
+	t.Run("managed replacement points to cloudflare rotate", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		var zOld string
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			a := f.AddAccount("acct-shop", "Shop")
+			a.AddZone("example.com")
+			zOld = a.AddZone("old.example.com")
+		})
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:     "shop",
+			Environment: "prod",
+			Mode:        "managed",
+			SecretName:  "CF_TOKEN",
+			Revision:    1,
+			AttemptID:   "att-prev",
+			Current: &api.CloudflareTokenMetadata{
+				ID:        "tok-prev",
+				Name:      "kedgr-shop-prod-prev",
+				AccountID: "acct-shop",
+				ClientID:  "000000000000000000000000000000b5",
+				ZoneIDs:   []string{zOld},
+				Policy: cloudflare.CredentialPolicy{
+					AccountID: "acct-shop",
+					Policies: []cloudflare.Policy{
+						{Resource: "com.cloudflare.api.account.acct-shop", GroupIDs: []string{cftest.TunnelWriteGroupID}},
+						{Resource: "com.cloudflare.api.account.zone." + zOld, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+					},
+				},
+				CreatedAt: time.Now().UTC(),
+			},
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: "tok-prev", State: "ok"},
+				{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+				{Kind: "zone", ResourceID: zOld, State: "ok"},
+			},
+		}
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+		if code != 1 || !strings.Contains(errs.String(), "kedgr cloudflare rotate") {
+			t.Fatalf("managed replacement exit=%d err=%q, want refusal naming kedgr cloudflare rotate", code, errs.String())
+		}
+		for _, call := range fake.Calls()[beforeCalls:] {
+			if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
+				t.Fatalf("managed replacement mutated provider: %+v", call)
+			}
+		}
+	})
+
+	t.Run("lost agent answer settles via fresh status when committed", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, _, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		// Commit state on the agent, then cut the HTTP response to simulate a lost receipt.
+		agent.installHook = func(req api.SecretRequest, raw []byte) (int, []byte) {
+			cand := req.Cloudflare.Candidate
+			checks := []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: cand.ID, State: "ok"},
+				{Kind: "tunnel", ResourceID: cand.AccountID, State: "ok"},
+			}
+			for _, z := range cand.ZoneIDs {
+				checks = append(checks, cloudflare.CapabilityCheck{Kind: "zone", ResourceID: z, State: "ok"})
+			}
+			agent.mu.Lock()
+			agent.credential.Mode = "managed"
+			agent.credential.SecretName = *req.Name
+			agent.credential.Revision = 1
+			agent.credential.AttemptID = req.Cloudflare.AttemptID
+			agent.credential.Current = cand
+			agent.credential.Checks = checks
+			agent.mu.Unlock()
+			// Return malformed 200 to trigger settleLostCloudflareInstall via fresh status GET.
+			return http.StatusOK, []byte(`{"ok":true}`)
+		}
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+		if code != 0 {
+			t.Fatalf("lost-answer confirmed via status exit=%d out=%q err=%q", code, out.String(), errs.String())
+		}
+	})
+}

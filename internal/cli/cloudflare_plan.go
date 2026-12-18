@@ -594,9 +594,7 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 			fmt.Fprintln(errout, usageLine)
 			return 2
 		}
-	}
-	if !opts.dryRun {
-		fmt.Fprintln(errout, "kedgr cloudflare connect without --dry-run is not available in this build yet; use --dry-run to preview the connection plan")
+		fmt.Fprintln(errout, "kedgr cloudflare connect --resume is not available in this build yet")
 		return 1
 	}
 
@@ -628,15 +626,39 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 		return 1
 	}
 
+	if opts.dryRun || plan.preparation != nil || plan.incomplete {
+		if opts.asJSON {
+			if err := writeCloudflareConnectJSON(out, plan); err != nil {
+				fmt.Fprintln(errout, err)
+				return 1
+			}
+		} else {
+			writeCloudflareConnectText(out, plan)
+		}
+		if plan.preparation != nil || plan.incomplete {
+			return 1
+		}
+		return 0
+	}
+
+	outcome, err := connectCloudflare(ctx, target, plan, opts, out, errout)
+	if isInterrupt(ctx) {
+		fmt.Fprintln(errout, "interrupted")
+		return 130
+	}
 	if opts.asJSON {
-		if err := writeCloudflareConnectJSON(out, plan); err != nil {
-			fmt.Fprintln(errout, err)
+		if encErr := writeCloudflareConnectOutcomeJSON(out, plan, outcome); encErr != nil {
+			fmt.Fprintln(errout, encErr)
 			return 1
 		}
 	} else {
-		writeCloudflareConnectText(out, plan)
+		writeCloudflareConnectOutcomeText(out, plan, outcome)
 	}
-	if plan.preparation != nil || plan.incomplete {
+	if outcome.State == "held" {
+		return exitHeld
+	}
+	if err != nil {
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
 	}
 	return 0
