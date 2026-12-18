@@ -95,11 +95,10 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 		return guideFailed, err
 	}
 	if plan.incomplete {
-		grant, accessErr := mgr.Access(ctx)
-		if accessErr != nil && !errors.Is(accessErr, cfoauth.ErrNotSignedIn) && !errors.Is(accessErr, cfoauth.ErrInvalidGrant) {
-			return guideFailed, errors.New(cloudflareIncompleteSessionMessage(accessErr))
+		if plan.sessionErr != nil && !errors.Is(plan.sessionErr, cfoauth.ErrNotSignedIn) && !errors.Is(plan.sessionErr, cfoauth.ErrInvalidGrant) {
+			return guideFailed, errors.New(plan.incompleteReason)
 		}
-		scopes := append(slices.Clone(grant.Scopes), plan.missingScopes...)
+		scopes := append(slices.Clone(plan.sessionScopes), plan.missingScopes...)
 		scopes = append(scopes, "offline_access")
 		slices.Sort(scopes)
 		scopes = slices.Compact(scopes)
@@ -117,7 +116,9 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 			if info.State != cfoauth.StateSessionOnly || (!errors.Is(loginErr, cfoauth.ErrStoreUnavailable) && !errors.Is(loginErr, cfoauth.ErrSessionTooLarge)) {
 				return guideFailed, errors.New(cloudflareIncompleteSessionMessage(loginErr))
 			}
-			fmt.Fprintln(in.Errout, "Cloudflare login is session-only; it will be used for this connection.")
+		}
+		if info.State == cfoauth.StateSessionOnly {
+			fmt.Fprintln(in.Errout, "Cloudflare login is session-only; it will be used for this connection and discarded when this command exits.")
 		}
 		plan, err = planCloudflareConnection(ctx, target, cloudflareFlags{session: mgr})
 		if err != nil {

@@ -26,6 +26,7 @@ import (
 type cloudflareGuideFixture struct {
 	agent           *fakeConnectAgent
 	fake            *cftest.OAuthFake
+	mem             *discoveryMemory
 	cfg, dir        string
 	inventory       string
 	inventoryStatus int
@@ -82,7 +83,7 @@ func newCloudflareGuideFixture(t *testing.T, saved bool) *cloudflareGuideFixture
 	if saved {
 		initial = scopes
 	}
-	f.fake, _ = setupCloudflareOAuthFixture(t, initial, []string{"acct-shop"}, func(fake *cftest.OAuthFake) {
+	f.fake, f.mem = setupCloudflareOAuthFixture(t, initial, []string{"acct-shop"}, func(fake *cftest.OAuthFake) {
 		fake.AddAccount("acct-shop", "Shop").AddZone("example.com")
 	})
 	runtime, err := cloudflareRuntimeProvider()
@@ -129,7 +130,7 @@ func (f *cloudflareGuideFixture) run(flags ...string) (int, string, string) {
 }
 
 func TestCloudflareGuideOffersThreeChoices(t *testing.T) {
-	for _, choice := range []string{"1", "1-session-only", "2", "3"} {
+	for _, choice := range []string{"1", "1-session-only", "1-store-unavailable", "2", "3"} {
 		t.Run(choice, func(t *testing.T) {
 			f := newCloudflareGuideFixture(t, false)
 			manual := cftest.New("manual-token", "acct-shop")
@@ -146,8 +147,14 @@ func TestCloudflareGuideOffersThreeChoices(t *testing.T) {
 					return rt, err
 				}
 			}
+			if choice == "1-store-unavailable" {
+				f.mem.SetErr = credstore.ErrUnavailable
+			}
 			reads := fakeTerminalLines(t, answer, "manual-token")
 			code, out, errs := f.run()
+			if strings.HasPrefix(choice, "1-") && strings.Count(errs, "discarded when this command exits") != 1 {
+				t.Fatalf("session-only login notice missing: %s%s", out, errs)
+			}
 			for _, text := range []string{"Sign in with Cloudflare", "Enter an existing API token", "Configure later"} {
 				if !strings.Contains(out+errs, text) {
 					t.Fatalf("missing choice %q: exit %d, %s%s", text, code, out, errs)
@@ -192,6 +199,51 @@ func TestCloudflareGuideReusesSessionAndHealthyCredential(t *testing.T) {
 	code, out, errs = f.run()
 	if code != 0 || reads.Load() != 1 || f.browsers.Load() != 0 || strings.Contains(out+errs, "Sign in with Cloudflare") || !strings.Contains(out, "every secret") {
 		t.Fatalf("healthy credential prompted: exit %d, %s%s", code, out, errs)
+	}
+}
+
+func TestCloudflareGuidePreservesFirstAccessFailure(t *testing.T) {
+	for _, failure := range []string{"outage", "persistence"} {
+		t.Run(failure, func(t *testing.T) {
+			f := newCloudflareGuideFixture(t, true)
+			f.mem.expire(t)
+			t.Cleanup(f.mem.Wait)
+			rt, err := cloudflareRuntimeProvider()
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantMessage := "Cloudflare renewed the session but could not save it; run kedgr cloudflare login."
+			if failure == "outage" {
+				f.fake.SetFault(cftest.OAuthFault{Operation: "refresh", ClientID: rt.ClientID, GrantID: "grant-cli", Phase: "before", Mode: "status", Status: 503})
+				wantMessage = "Cloudflare session renewal is unavailable; try again later or run kedgr cloudflare login."
+			} else {
+				f.mem.SetErr = credstore.ErrUnavailable
+			}
+			before := len(f.fake.Calls())
+			fakeTerminalLines(t, "1")
+			code, out, errs := f.run()
+			refreshes := 0
+			for _, call := range f.fake.Calls()[before:] {
+				if call.Operation == "refresh" {
+					refreshes++
+					if failure == "outage" && refreshes == 1 && call.Status != 503 {
+						t.Fatal("refresh did not hit the selected client and grant outage")
+					}
+				}
+				if call.Operation == "tokens_create" {
+					t.Error("failed access issued a credential")
+				}
+			}
+			if refreshes != 1 {
+				t.Errorf("refresh exchanges = %d, want 1", refreshes)
+			}
+			f.agent.mu.Lock()
+			posts := len(f.agent.secretPosts)
+			f.agent.mu.Unlock()
+			if code != 1 || f.browsers.Load() != 0 || posts != 0 || !strings.Contains(errs, wantMessage) {
+				t.Fatalf("first access failure was lost: exit %d browsers %d posts %d, %s%s", code, f.browsers.Load(), posts, out, errs)
+			}
+		})
 	}
 }
 
