@@ -1,0 +1,161 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"kedgr/internal/agentclient"
+	"kedgr/internal/api"
+	"kedgr/internal/manifest"
+)
+
+type cloudflareTarget struct {
+	selection commandSelection
+	agent     *agentclient.Target
+	loaded    *manifest.Loaded
+	status    api.CloudflareCredentialStatus
+	prep      *manifest.CloudflarePreparation
+}
+
+func resolveCloudflareTarget(ctx context.Context, command string, f cloudflareFlags) (cloudflareTarget, error) {
+	selectionCmd := command
+	if command == "cloudflare connect" && f.resume {
+		if f.selection.dirGiven {
+			return cloudflareTarget{}, agentclient.UsageError("--manifest-dir cannot be used with --resume")
+		}
+		// Recovery uses the remote selection path without requiring a manifest link.
+		selectionCmd = "cloudflare rotate"
+	}
+
+	sel, err := resolveSelection(selectionCmd, f.selection)
+	if err != nil {
+		return cloudflareTarget{}, err
+	}
+	if _, err := sel.inspect(); err != nil {
+		return cloudflareTarget{}, err
+	}
+	agentTarget, err := sel.target(ctx)
+	if err != nil {
+		return cloudflareTarget{}, err
+	}
+
+	var (
+		loaded     *manifest.Loaded
+		prep       *manifest.CloudflarePreparation
+		secretName string
+	)
+	if command == "cloudflare connect" && !f.resume {
+		l, loadErr := manifest.LoadDetailed(sel.selector.ManifestDir, sel.selector.Environment)
+		if loadErr != nil {
+			p, prepErr := manifest.PrepareCloudflare(sel.selector.ManifestDir, sel.selector.Environment)
+			if prepErr == nil && (p.MissingAccount || p.MissingSecret) {
+				if err := validateCloudflareManifestProject(sel, agentTarget, p.Project); err != nil {
+					return cloudflareTarget{}, err
+				}
+				prep = &p
+			} else {
+				return cloudflareTarget{}, localSourceError(sel, loadErr)
+			}
+		} else {
+			if err := validateCloudflareManifestProject(sel, agentTarget, l.Manifest.Project); err != nil {
+				return cloudflareTarget{}, err
+			}
+			if l.Manifest.Ingress == nil || l.Manifest.Ingress.Cloudflare == nil {
+				return cloudflareTarget{}, errors.New("manifest does not configure ingress.cloudflare")
+			}
+			loaded = l
+			secretName = l.Manifest.Ingress.Cloudflare.APITokenSecret
+		}
+	}
+
+	client := agentclient.NewHTTPClient()
+	if err := agentclient.CheckContext(ctx, client, agentTarget); err != nil {
+		return cloudflareTarget{}, fmt.Errorf("agent identity check failed for %s/%s: %w", agentTarget.Project, agentTarget.Env, sanitizeAgentError(agentTarget, err))
+	}
+	identity, err := agentclient.TokenIdentity(ctx, client, agentTarget)
+	if err != nil {
+		return cloudflareTarget{}, fmt.Errorf("agent authentication check failed for %s/%s: %w", agentTarget.Project, agentTarget.Env, sanitizeAgentError(agentTarget, err))
+	}
+	if identity.Scope != "admin" {
+		return cloudflareTarget{}, fmt.Errorf("Cloudflare credential management requires an admin token (current token has %s scope)", identity.Scope)
+	}
+	if loaded != nil {
+		if err := agentclient.CheckAgentVersion(ctx, client, agentTarget, *loaded.Manifest); err != nil {
+			return cloudflareTarget{}, err
+		}
+	}
+	status, err := agentclient.CloudflareCredential(ctx, client, agentTarget, secretName)
+	if err != nil {
+		return cloudflareTarget{}, sanitizeAgentError(agentTarget, err)
+	}
+	if status.Project != agentTarget.Project || status.Environment != agentTarget.Env {
+		return cloudflareTarget{}, agentclient.ErrInvalidResponse
+	}
+
+	if err := checkCloudflareTargetConsistency(loaded, prep, status, f.accountID); err != nil {
+		return cloudflareTarget{}, err
+	}
+
+	return cloudflareTarget{
+		selection: sel,
+		agent:     agentTarget,
+		loaded:    loaded,
+		status:    status,
+		prep:      prep,
+	}, nil
+}
+
+func validateCloudflareManifestProject(sel commandSelection, target *agentclient.Target, manifestProject string) error {
+	if err := checkSelectedProject(sel, manifestProject); err != nil {
+		return err
+	}
+	if sel.envFrom != "--context" {
+		if err := agentclient.CheckManifestProject(sel.selector.ManifestDir, manifestProject, target.Project); err != nil {
+			return errors.New(terminalSafe(err.Error()))
+		}
+	}
+	return nil
+}
+
+func checkCloudflareTargetConsistency(loaded *manifest.Loaded, prep *manifest.CloudflarePreparation, status api.CloudflareCredentialStatus, flagAccountID string) error {
+	appliedAccount := ""
+	switch {
+	case status.Current != nil:
+		appliedAccount = status.Current.AccountID
+	case status.Previous != nil:
+		appliedAccount = status.Previous.AccountID
+	}
+	manifestAccount := ""
+	manifestSecret := ""
+	if loaded != nil && loaded.Manifest.Ingress != nil && loaded.Manifest.Ingress.Cloudflare != nil {
+		manifestAccount = loaded.Manifest.Ingress.Cloudflare.AccountID
+		manifestSecret = loaded.Manifest.Ingress.Cloudflare.APITokenSecret
+	} else if prep != nil {
+		manifestAccount = prep.AccountID
+	}
+
+	if appliedAccount != "" && manifestAccount != "" && appliedAccount != manifestAccount {
+		return fmt.Errorf("changing the Cloudflare account of an installed credential (%s to %s) is not supported directly: remove ingress dependencies and disconnect the existing credential first", appliedAccount, manifestAccount)
+	}
+	if flagAccountID != "" && manifestAccount != "" && flagAccountID != manifestAccount {
+		return fmt.Errorf("--account-id %s conflicts with manifest account_id %s", flagAccountID, manifestAccount)
+	}
+	if flagAccountID != "" && appliedAccount != "" && flagAccountID != appliedAccount {
+		return fmt.Errorf("--account-id %s conflicts with installed credential account %s", flagAccountID, appliedAccount)
+	}
+	if (status.Mode == "managed" || status.Mode == "pending") && status.SecretName != "" && manifestSecret != "" && manifestSecret != status.SecretName {
+		return fmt.Errorf("renaming the managed Cloudflare secret from %s to %s is not supported directly: disconnect the existing credential or update the manifest to use %s", status.SecretName, manifestSecret, status.SecretName)
+	}
+	return nil
+}
+
+func sanitizeAgentError(target *agentclient.Target, err error) error {
+	if err == nil || target == nil {
+		return err
+	}
+	if errors.Is(err, agentclient.ErrCloudflareCredentialUnsupported) || errors.Is(err, agentclient.ErrInvalidResponse) {
+		return err
+	}
+	return errors.New(target.Redact(err.Error()))
+}

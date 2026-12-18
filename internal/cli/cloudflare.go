@@ -30,8 +30,11 @@ const (
 )
 
 type cloudflareFlags struct {
-	permissions, accountID    string
-	noBrowser, revoke, asJSON bool
+	selection                              selectionInput
+	permissions, accountID                 string
+	confirm, markRetired                   string
+	noBrowser, revoke, dryRun, resume      bool
+	asJSON                                 bool
 }
 
 type cloudflareLoginResult struct {
