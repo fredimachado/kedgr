@@ -567,12 +567,6 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	if err != nil {
 		return fail(err)
 	}
-	// The writer guard runs too late to prevent tunnel and connector creation.
-	for _, want := range wants {
-		if want.Access != "" {
-			return fail(errAccessPublicationUnavailable)
-		}
-	}
 	ing := c.newIngressSync(t, op.ID, tunnelIDOf(t.tunnel))
 	removable, notes, err := c.applyRemovable(ctx, m)
 	if err != nil {
@@ -590,6 +584,12 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	if len(plan.Conflicts) > 0 {
 		c.recordConflicts(ctx, op.ID, plan.Conflicts)
 		return fail(errIngressConflict)
+	}
+	// The first plan has checked the Access reads. The writer guard runs too late to prevent tunnel and connector creation.
+	for _, want := range wants {
+		if want.Access != "" {
+			return fail(errAccessPublicationUnavailable)
+		}
 	}
 	// The connector must be deployable before anything is created in Cloudflare.
 	preflight, err := connectorRequest(m, req, c.Environment, c.tokenStored(ctx))

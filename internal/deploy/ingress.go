@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"kedgr/internal/api"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 
@@ -26,6 +27,72 @@ type RouteWant struct {
 
 // Slice 6 of #644 replaces this refusal with guarded Access publication.
 const errAccessPublicationUnavailable Refusal = "Cloudflare Access publication is not available in this build"
+
+// accessFamily is the Cloudflare permission group an Access request needs.
+type accessFamily uint8
+
+const (
+	accessApps          accessFamily = iota // Access: Apps and Policies, including token revocation
+	accessOrganizations                     // Access: Organizations, Identity Providers, and Groups
+)
+
+// accessWriteRefusal is the public refusal for a failed Access write of family. Reads cannot show Edit permission (D2),
+// so Cloudflare's 401 or 403 on the first required write is what names the missing permission.
+func accessWriteRefusal(family accessFamily, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case !cloudflare.AccessDenied(err):
+		return errAccessUpdate
+	case family == accessOrganizations:
+		return errAccessOrganizationsPermission
+	}
+	return errAccessAppsPermission
+}
+
+// accessReadRefusal is the public refusal for a failed AccessInventory.
+func accessReadRefusal(err error) error {
+	switch {
+	case errors.Is(err, cloudflare.ErrAccessOrganizationMissing):
+		return errAccessTeam
+	case errors.Is(err, cloudflare.ErrAccessOrganizationsRefused):
+		return errAccessOrganizationsPermission
+	case errors.Is(err, cloudflare.ErrAccessAppsRefused):
+		return errAccessAppsPermission
+	}
+	return errAccessUnavailable
+}
+
+// accessInventory reads the account's Access configuration when this pass needs it: a wanted hostname references a
+// policy, or the store holds an Access application or a protected intent that the pass's removable scope covers. A
+// pass with neither makes no Access request and returns nil. It reads the stored account, so cleanup works after the
+// manifest drops its Access block. Every pass reads afresh; nothing is cached across passes or operations.
+func (s *ingressSync) accessInventory(ctx context.Context, wants []RouteWant, removable func(state.IngressRoute) bool) (*cloudflare.AccessInventory, error) {
+	need := slices.ContainsFunc(wants, func(w RouteWant) bool { return w.Access != "" })
+	if !need {
+		apps, err := s.c.Store.AccessApplications(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		intents, err := s.c.Store.AccessIntents(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		need = slices.ContainsFunc(apps, func(a state.AccessApplication) bool {
+			return removable(state.IngressRoute{Hostname: a.Hostname, App: a.App, Role: a.Role})
+		}) || slices.ContainsFunc(intents, func(i state.AccessIntent) bool {
+			return i.Policy != "" && removable(state.IngressRoute{Hostname: i.Hostname, App: i.App, Role: i.Role})
+		})
+	}
+	if !need {
+		return nil, nil
+	}
+	inv, err := s.cf.AccessInventory(ctx, s.st.AccountID)
+	if err != nil {
+		return nil, accessReadRefusal(err)
+	}
+	return &inv, nil
+}
 
 type IngressChange = api.IngressChange
 type IngressPlan = api.IngressPlan
@@ -141,6 +208,10 @@ func mergeRoutes(cfg cloudflare.TunnelConfig, wants []RouteWant, owned map[strin
 func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable func(state.IngressRoute) bool, replace bool) (IngressPlan, cloudflare.TunnelConfig, []dnsStep, error) {
 	routes, err := s.c.Store.IngressRoutes(ctx, "")
 	if err != nil {
+		return IngressPlan{}, cloudflare.TunnelConfig{}, nil, err
+	}
+	// Slice 6 of #644 plans Access work from this inventory; until then a failed read stops the pass with its reason.
+	if _, err := s.accessInventory(ctx, wants, removable); err != nil {
 		return IngressPlan{}, cloudflare.TunnelConfig{}, nil, err
 	}
 	owned := map[string]state.IngressRoute{}

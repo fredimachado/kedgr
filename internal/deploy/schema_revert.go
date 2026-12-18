@@ -47,6 +47,15 @@ const (
 	errIngressState          Refusal = "ingress state recording failed"
 	errIngressNotApplied     Refusal = "managed ingress is not applied; run ingress apply"
 	errIngressChanged        Refusal = "managed ingress changed; run ingress apply"
+
+	// A permission text names only Cloudflare's authorization refusal in that API family.
+	errAccessTeam                    Refusal = "Cloudflare Zero Trust needs a team name; set up Zero Trust for this account"
+	errAccessAppsPermission          Refusal = "Cloudflare Access needs Apps and Policies Edit permission"
+	errAccessOrganizationsPermission Refusal = "Cloudflare Access needs Organizations, Identity Providers, and Groups Edit permission"
+	errAccessUnavailable             Refusal = "Cloudflare Access is unavailable"
+	errAccessConflict                Refusal = "Cloudflare Access configuration conflicts with this hostname"
+	errAccessUpdate                  Refusal = "Cloudflare Access update failed"
+	errAccessRevoke                  Refusal = "Cloudflare Access token revocation failed"
 )
 
 var networkNameMessage = regexp.MustCompile(`^network name [a-z0-9][a-z0-9_-]{0,126} is shared by roles [a-z0-9][a-z0-9_-]{0,62}/[a-z0-9][a-z0-9_-]{0,62} and [a-z0-9][a-z0-9_-]{0,62}/[a-z0-9][a-z0-9_-]{0,62}$`)
@@ -66,7 +75,7 @@ var serverMessage = regexp.MustCompile(`^server [A-Za-z0-9][A-Za-z0-9._-]{0,252}
 // PublicMessage reports whether s is a refusal text that may be shown to clients.
 func PublicMessage(s string) bool {
 	switch Refusal(s) {
-	case errAccessPublicationUnavailable:
+	case errAccessPublicationUnavailable, errAccessTeam, errAccessAppsPermission, errAccessOrganizationsPermission, errAccessUnavailable, errAccessConflict, errAccessUpdate, errAccessRevoke:
 		return true
 	case compensationIntents, compensationChanged, compensationUpdate, compensationHealth, compensationRemove, compensationFailed, "invalid project or network", errNoMigration, errSourceMissing, errNoRevertCommand, errSourceImage, errSourceNotPinned, errTargetMissing, errNoEarlierRelease, errRevertCompose, errReleaseRetired, errNewerRelease, errBadRevertCommand, errAdminRequired, errNotRecovering, errResolveAdmin,
 		errReplaceAdmin, errCloudflareSecret, errCloudflareToken, errCloudflareUnavailable, errTunnelNotRemote, errTunnelForeign, errIngressConflict, errIngressPublish, errIngressNotConfigured, errTunnelToken, errTunnelTokenRemoval, errConnectorRemoval, errIngressState,
