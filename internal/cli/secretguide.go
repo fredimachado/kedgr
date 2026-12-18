@@ -29,14 +29,21 @@ func runSecretSetMissing(ctx context.Context, f commandFlags, target *agentclien
 		fmt.Fprintln(errout, "secret set without a NAME asks at a terminal: pipe a value to kedgr secret set NAME, or use kedgr secret import")
 		return 2
 	}
-	m, err := manifest.Load(dir, f.env)
+	loaded, err := manifest.LoadDetailed(dir, f.env)
 	if err != nil {
 		fmt.Fprintln(errout, err)
 		return 1
 	}
+	m := loaded.Manifest
 	if !manifestMatchesTarget(errout, dir, m.Project, target.Project) {
 		return 2
 	}
+	location, err := agentclient.ConfigLocation(f.config)
+	if err != nil {
+		fmt.Fprintln(errout, "CLI configuration location is unavailable")
+		return 1
+	}
+	ctx = context.WithValue(ctx, cloudflareGuideContextKey{}, cloudflareGuideContext{loaded: loaded, location: location})
 	unmet, result := guideSecrets(ctx, agentclient.NewHTTPClient(), target, m, dir, f.env, func() ([]byte, error) { return read(ctx) }, out, errout)
 	if result == guideHeld {
 		return exitHeld
@@ -80,7 +87,7 @@ func guideSecrets(ctx context.Context, client *http.Client, target *agentclient.
 		return needs, guideDone
 	}
 	var remaining []unmetNeed
-	for _, n := range needs {
+	for index, n := range needs {
 		if ctx.Err() != nil {
 			return remaining, guideFailed
 		}
@@ -111,6 +118,30 @@ func guideSecrets(ctx context.Context, client *http.Client, target *agentclient.
 				fmt.Fprintf(errout, "app %s was deployed here: enter the value it runs with\n", safeSecretText(s.App, target.Token))
 			} else {
 				fmt.Fprintf(errout, "the volume %s of app %s exists: enter the value it was created with\n", safeSecretText(s.Volume, target.Token), safeSecretText(s.App, target.Token))
+			}
+		}
+		_, declaredRefusal := refused[n.Name]
+		if capture, enabled := ctx.Value(cloudflareGuideContextKey{}).(cloudflareGuideContext); enabled && !declaredRefusal && n.Kind == unmetMissing && n.Registry == "" && m.Ingress != nil && m.Ingress.Cloudflare != nil && m.Ingress.Cloudflare.APITokenSecret == n.Name && cloudflareGuideInteractive(out) {
+			in := cloudflareGuideInput{Target: target, Loaded: capture.loaded, Dir: dir, Env: env, Out: out, Errout: errout}
+			choice, err := chooseCloudflareCredential(ctx, in)
+			if err != nil {
+				fmt.Fprintln(errout, "Cloudflare credential choice was not completed")
+				return remaining, guideFailed
+			}
+			switch choice {
+			case cloudflareSignIn:
+				result, err := configureCloudflareCredential(ctx, in)
+				if err != nil {
+					fmt.Fprintln(errout, safeSecretText(err.Error(), target.Token))
+				}
+				if result != guideDone {
+					return append(remaining, needs[index:]...), result
+				}
+				continue
+			case cloudflareLater:
+				fmt.Fprintf(out, "skipped %s\n", name)
+				remaining = append(remaining, n)
+				continue
 			}
 		}
 		g := guideFor(m, env, n.Name, n.Registry)

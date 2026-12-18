@@ -447,6 +447,7 @@ func writeSetupReport(ctx context.Context, f setupFlags, from setupFrom, report 
 		manifestDir = f.dir
 	}
 	var secretStep secretsStep
+	cloudflareIngress := from.manifest != nil && from.manifest.Ingress != nil && from.manifest.Ingress.Cloudflare != nil
 	if !f.remove && from.manifest != nil {
 		secretStep.declared = len(from.manifest.Secrets) > 0
 	}
@@ -455,16 +456,30 @@ func writeSetupReport(ctx context.Context, f setupFlags, from setupFrom, report 
 		if report.Token != "" {
 			fmt.Fprintf(out, "\nadmin token for %s (%s): %s\n", terminalSafe(from.project+"/"+f.env), styleFor(out, true).paint(toneWarning, "shown once, store it now"), report.Token)
 		}
-		if !f.remove && session != nil && report.OK && !f.dry && ctx.Err() == nil && from.manifest != nil && session.AdminToken() != "" {
+		if !f.remove && session != nil && report.OK && !f.dry && ctx.Err() == nil && from.manifest != nil && (!cloudflareIngress || cloudflareGuideInteractive(out)) && session.AdminToken() != "" {
 			if read, ok := hiddenInput(); ok {
 				id := scope.ID{Project: from.project, Environment: f.env}
 				base, _ := url.Parse(session.AgentURL()) //nolint:errcheck // AgentURL builds an HTTP URL from a parsed IP and numeric port.
 				target := &agentclient.Target{Project: id.Project, Env: id.Environment, Base: base, Prefix: id.APIPath(), Token: session.AdminToken()}
-				fmt.Fprintln(out, "\nsecrets:")
-				unmet, result := guideSecrets(ctx, agentclient.NewHTTPClient(), target, from.manifest, f.dir, f.env, func() ([]byte, error) { return read(ctx) }, out, errout)
-				secretStep.guided = result == guideDone
-				for _, need := range unmet {
-					secretStep.unmet = append(secretStep.unmet, need.Name)
+				location, err := agentclient.ConfigLocation(f.config)
+				if err != nil {
+					fmt.Fprintln(errout, "CLI configuration location is unavailable")
+				} else {
+					var outcome cloudflareOutcome
+					guideCtx := context.WithValue(ctx, cloudflareGuideContextKey{}, cloudflareGuideContext{loaded: &manifest.Loaded{Manifest: from.manifest}, location: location, outcome: &outcome})
+					fmt.Fprintln(out, "\nsecrets:")
+					unmet, result := guideSecrets(guideCtx, agentclient.NewHTTPClient(), target, from.manifest, f.dir, f.env, func() ([]byte, error) { return read(ctx) }, out, errout)
+					secretStep.guided = result == guideDone
+					for _, need := range unmet {
+						if outcome.Recovery != "" && cloudflareIngress && need.Name == from.manifest.Ingress.Cloudflare.APITokenSecret {
+							continue
+						}
+						secretStep.unmet = append(secretStep.unmet, need.Name)
+					}
+					secretStep.recovery = outcome.Recovery
+					if outcome.State == "held" || outcome.State == "uncertain" {
+						fmt.Fprintf(out, "Setup succeeded; Cloudflare credential installation is %s.\n", outcome.State)
+					}
 				}
 			}
 		}
@@ -709,6 +724,7 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 		var problems manifest.Problems
 		if errors.As(err, &problems) {
 			printProblems(errout, problems, !f.asJSON)
+			printSetupCloudflareGuidance(f.dir, f.env, errout)
 			return setupFlags{}, setupFrom{}, 1
 		}
 		printRefusal(errout, err.Error(), !f.asJSON)
@@ -872,6 +888,7 @@ type secretsStep struct {
 	guided   bool
 	unmet    []string
 	declared bool
+	recovery string
 }
 
 // nextSteps is what setup needs to describe what follows a successful run.
@@ -937,7 +954,10 @@ func setupNextSteps(n nextSteps) []string {
 	if n.storeToken {
 		steps = append(steps, fmt.Sprintf("store the admin token above, and set it in $%s when you run kedgr", n.tokenEnv))
 	}
-	if !n.secrets.guided {
+	if n.secrets.recovery != "" {
+		steps = append(steps, "finish Cloudflare credential configuration: "+n.secrets.recovery)
+	}
+	if n.secrets.recovery == "" && !n.secrets.guided {
 		if n.secrets.declared {
 			steps = append(steps, fmt.Sprintf("generate the secrets the manifest declares: kedgr secret generate -e %s%s", env, config))
 		}

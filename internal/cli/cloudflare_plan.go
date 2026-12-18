@@ -40,6 +40,10 @@ type cloudflarePlan struct {
 	existingMode     string
 	existingTokenID  string
 	expiryKnown      bool
+
+	// Preserve the first access decision without retaining credentials in the plan.
+	sessionErr    error
+	sessionScopes []string
 }
 
 type cloudflareConnectPreview struct {
@@ -114,19 +118,23 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 
 	rt, rtErr := cloudflareRuntimeProvider()
 	if rtErr != nil {
+		plan.sessionErr = rtErr
 		if f.dryRun {
 			return incompleteCloudflarePlan(plan, cf.AccountID, "Cloudflare runtime is unavailable: "+rtErr.Error(), requiredScopes), nil
 		}
 		return cloudflarePlan{}, rtErr
 	}
-	mgr, mgrErr := cloudflareSessionProvider()
+	mgr, mgrErr := f.sessionManager()
 	if mgrErr != nil {
+		plan.sessionErr = mgrErr
 		if f.dryRun {
 			return incompleteCloudflarePlan(plan, cf.AccountID, "Cloudflare session is unavailable; run kedgr cloudflare login.", requiredScopes), nil
 		}
 		return cloudflarePlan{}, mgrErr
 	}
 	grant, accessErr := mgr.Access(ctx)
+	plan.sessionErr = accessErr
+	plan.sessionScopes = slices.Clone(grant.Scopes)
 	if accessErr != nil {
 		if ctx.Err() != nil || errors.Is(accessErr, context.Canceled) {
 			return cloudflarePlan{}, accessErr
@@ -295,7 +303,7 @@ func planCloudflarePreparation(ctx context.Context, target cloudflareTarget, f c
 
 	suggestedAccountID := fixedAccountID
 	rt, rtErr := cloudflareRuntimeProvider()
-	mgr, mgrErr := cloudflareSessionProvider()
+	mgr, mgrErr := f.sessionManager()
 	if rtErr == nil && mgrErr == nil {
 		if grant, err := mgr.Access(ctx); err == nil {
 			c := cloudflareAPIClient(rt, grant.AccessToken)
@@ -330,7 +338,7 @@ func planCloudflarePreparation(ctx context.Context, target cloudflareTarget, f c
 	if err != nil {
 		return cloudflarePlan{}, err
 	}
-	plan.snippet = snippet
+	plan.snippet = snippet + "After editing the manifest, run kedgr cloudflare connect again.\n"
 	return plan, nil
 }
 
@@ -368,6 +376,8 @@ func missingCloudflareScopes(granted, required []string) []string {
 
 func cloudflareIncompleteSessionMessage(err error) string {
 	switch {
+	case errors.Is(err, cfoauth.ErrPersistenceFailed):
+		return "Cloudflare renewed the session but could not save it; run kedgr cloudflare login."
 	case errors.Is(err, cfoauth.ErrNotSignedIn):
 		return "Not signed in to Cloudflare; run kedgr cloudflare login."
 	case errors.Is(err, cfoauth.ErrStoreUnavailable):
@@ -376,8 +386,6 @@ func cloudflareIncompleteSessionMessage(err error) string {
 		return "Cloudflare authorization expired or was refused; run kedgr cloudflare login."
 	case errors.Is(err, cfoauth.ErrCorruptSession):
 		return "Saved Cloudflare session is unreadable; run kedgr cloudflare logout before signing in again."
-	case errors.Is(err, cfoauth.ErrPersistenceFailed):
-		return "Cloudflare renewed the session but could not save it; run kedgr cloudflare login."
 	default:
 		return "Cloudflare session renewal is unavailable; try again later or run kedgr cloudflare login."
 	}

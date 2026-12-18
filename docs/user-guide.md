@@ -345,7 +345,17 @@ This sample is a non-terminal run with no credential store, so the token comes *
 
 > **Good to know.** The next steps are written for the run you made. They name `--config` only when you gave it to setup; without it, the commands find the CLI configuration on their own. The secret, ingress and deploy commands name `--project` only when setup ran without a manifest. With one, each of those commands reads the project from `kedgr.yml` in the directory you run it from, or in `--manifest-dir`. Relative `--manifest-dir` and `--config` resolve from the directory where you ran setup, so return there before the other commands.
 
-After a successful text-mode setup with a loaded manifest, terminal input and an available admin token, setup runs the secrets guide after the summary and any token, before printing next steps. It generates declared secrets and asks for the remaining values without echoing them; Enter skips a value. When the guide finishes, next steps name any secrets still missing. If it cannot finish, setup keeps the manual secret commands. A pipe or `--json` skips the guide and prints those commands. A dry run also skips the guide. The guide does not change the setup exit status.
+After a successful text-mode setup with a loaded manifest, terminal input and an available admin token, setup runs the secrets guide after the summary and any token, before printing next steps. It generates declared secrets and asks for the remaining values without echoing them; Enter skips a value. When the guide finishes, next steps name any secrets still missing. If it cannot finish, setup prints recovery instructions when available, otherwise manual secret commands. A pipe or `--json` skips the guide and prints those manual commands. A dry run also skips the guide. The guide does not change the setup exit status.
+
+#### Cloudflare during setup
+
+If managed Cloudflare ingress is missing eligible manifest fields, such as `account_id` or `api_token_secret`, setup names the exact overlay file and prints the missing fields and a YAML snippet. An unknown account uses a clearly marked placeholder; `kedgr cloudflare login` and `kedgr cloudflare accounts` can discover the account ID. Setup then returns its validation failure before SSH or activation. It does not sign in, open a credential store or change source files. Fix the named overlay and retry. A missing or invalid connector image keeps the ordinary validation error rather than this guidance.
+
+After successful activation, the [Cloudflare choices](#cloudflare-choices-in-the-secrets-guide) use the newly activated server and the manifest captured by setup. They do not select another saved server or look up another admin credential. The Cloudflare guide requires terminal input and output and runs outside CI, JSON and dry-run modes. `--remove` and failed activation never run it.
+
+Choosing Configure later leaves the missing-secret next steps. A held or uncertain installation also leaves setup successful, but prints its outcome and recovery command before the other outstanding secrets, ingress and deploy steps. Follow that recovery command first, then finish the named missing secrets, including any skipped or not yet visited. The guide stops writing secrets while installation is pending. Recovery retains `--config <config-file>` when explicitly supplied to setup; `cloudflare connect --resume` does not accept `--manifest-dir`. Setup's admin-token reporting is unchanged. Cloudflare session and API-token values never appear in setup reports, SSH commands or session diagnostics.
+
+Other guide failures with recovery instructions, such as a failed candidate verification, also print recovery and outstanding ordinary-secret steps instead of generic manual secret commands. Failures without recovery instructions keep the manual next steps. Neither changes setup's successful exit status.
 
 A **second run** keeps the existing token and shows no new token. With a stored token it reports:
 
@@ -1567,9 +1577,9 @@ Secrets belong to one environment. `secret` commands need an `admin` token.
 
 #### Set the secrets the first deploy needs
 
-Setup runs this guide at a terminal when it has an admin token. Run `kedgr secret set -e prod` at a terminal to generate the declared secrets and enter each remaining value in turn. Enter skips a value; the command exits 1 while anything remains unmet. Add `--manifest-dir DIR` to choose the manifest.
+Setup runs this guide at a terminal when it has an admin token. Run `kedgr secret set -e prod` at a terminal to generate the declared secrets and enter each remaining value in turn. Enter skips a value. A completed traversal exits 1 if anything remains unmet; a held request stops the guide with exit 3. Add `--manifest-dir DIR` to choose the manifest.
 
-`kedgr secret set` takes the value in one of two ways. Typed at a terminal, Kedgr asks for the value without showing it, and for some secrets checks it first. Piped, the value is read from standard input: one trailing LF or CRLF is stripped, any other line break is refused, an empty value is refused with `no value entered`, and nothing else happens. Type the value yourself; pipe it in CI and scripts. [What Kedgr does at a terminal](#what-kedgr-does-at-a-terminal) lists each step.
+`kedgr secret set NAME` takes the value in one of two ways. Typed at a terminal, Kedgr asks for the value without showing it, and for some secrets checks it first. Piped, the value is read from standard input: one trailing LF or CRLF is stripped, any other line break is refused, and an empty value is refused with `no value entered`. Type the value yourself; pipe it in CI and scripts. A missing Cloudflare ingress token can first offer the choices below. [What Kedgr does at a terminal](#what-kedgr-does-at-a-terminal) describes the manual-input path.
 
 ```bash
 # The registry token: a GitHub token that can read packages. You can leave out --registry when running with the manifest that names the secret.
@@ -1586,6 +1596,41 @@ Two rules about `--registry`:
 - A secret listed in an app's `env.secret` **must not** have `--registry`. A secret is one or the other. To turn a registry password into a plain secret, remove it with `kedgr secret rm` first, then set it.
 
 Secrets are limited to 64 KiB. For a Compose app, a value cannot contain a line break.
+
+#### Cloudflare choices in the secrets guide
+
+Both `kedgr secret set -e <env>` and `kedgr secret set <ingress-secret> -e <env>` offer three choices for the secret named by `ingress.cloudflare.api_token_secret`:
+
+- **Sign in with Cloudflare** uses the same preview, consent, candidate checks, installation and agent approval as [managed Cloudflare connect](#managed-cloudflare-credentials). A usable [saved session](#signing-in-to-cloudflare) skips browser authorization.
+- **Enter an existing API token** keeps the existing token guidance, hidden prompt and Cloudflare checks.
+- **Configure later** leaves the secret missing. The nameless guide continues with other needs and exits 1 if traversal completes with unmet needs. A held request stops the guide with exit 3, even after an earlier Configure later choice. A named Configure later request exits 1 without storing a value.
+
+The choices require terminal input and output, a loaded manifest and an authenticated inventory proving that the ingress secret is missing. They do not appear in CI, with `--json` or `--dry-run`, with redirected output or nonterminal input. An inventory failure stops before prompting or provisioning. Existing credentials, explicit values, other names, registry flags or conflicts, and incompatible declared-secret decisions retain their existing flow. The guide preserves declared-secret generation and stops at a held request.
+
+For reference, the nameless command's help describes the choices:
+
+<!-- kedgr-output: help-secret-set.golden lines=19-29 -->
+```text
+Without NAME, secret set guides you through the manifest's missing secrets.
+For the missing ingress.cloudflare.api_token_secret, an interactive terminal
+offers Sign in with Cloudflare, Enter an existing API token, or Configure later.
+The same choices apply with NAME when it names that missing ingress secret.
+A manifest and verified agent inventory are required; registry flags, conflicts
+and incompatible declared-secret decisions keep their existing flow.
+Sign-in uses cloudflare connect's preview, consent and approval. A usable saved
+session skips the browser. Configure later leaves the secret missing.
+With NAME, Configure later exits 1 without storing a value. Without NAME, the
+guide continues and exits 1 if traversal completes with unmet needs.
+A held request stops the guide with exit 3, even after Configure later.
+```
+
+A managed credential cannot be overwritten with ordinary `secret set NAME`. Use `kedgr cloudflare rotate` to replace it while keeping it managed. To manage it by hand instead, remove its ingress dependencies, disconnect it with `kedgr cloudflare disconnect`, then set the secret. Disconnect refuses while ingress still depends on it. See the [managed-to-manual limitation](#managed-cloudflare-credentials) before changing it.
+
+#### Cloudflare credentials in unattended commands
+
+CI, `--json`, `--dry-run`, redirected output and nonterminal input suppress the Cloudflare choices and browser authorization. A named write with terminal stdin still has its existing hidden token prompt. For unattended named writes, pipe a one-line token from your secret source into `kedgr secret set <ingress-secret> -e <env>`. One trailing LF or CRLF is accepted; multiline input is refused. Piping bypasses the interactive guidance and provider check.
+
+Alternatively, use [kedgr cloudflare connect](#managed-cloudflare-credentials) with a saved login. Preview with `--dry-run`, review the plan, then supply `--confirm <project>/<env>` with the exact project and environment of the reviewed target. A script must not rely on the guide to start browser authorization. Setup leaves the manual next steps when its Cloudflare guide cannot run.
 
 #### Generate a random secret
 
@@ -1674,9 +1719,9 @@ Each `missing:` line identifies a secret the manifest needs that is absent or st
 
 #### What Kedgr does at a terminal
 
-With no name, `kedgr secret set -e prod` first generates declared secrets, then asks for each unmet secret with `Value of NAME (hidden, Enter skips):`. It checks registry passwords and Cloudflare tokens before storing them. A refused value is asked for again; an empty line prints `skipped NAME`. A held request stops the guide. If the agent redacted a required display field of a held secret store, the guide prints the approval ID and expiry with `plan details were redacted`; a held declared generation can still show a plan with masked values. A password stored for the wrong registry is replaced in one set; a registry password needed as a plain secret must first be removed.
+With no name, `kedgr secret set -e <env>` first generates declared secrets, then asks for each unmet secret with `Value of NAME (hidden, Enter skips):`, with the [Cloudflare choice](#cloudflare-choices-in-the-secrets-guide) for a missing ingress token. It checks registry passwords and manually entered Cloudflare tokens before storing them. A refused value is asked for again; an empty line prints `skipped NAME`. A held request stops the guide. If the agent redacted a required display field of a held secret store, the guide prints the approval ID and expiry with `plan details were redacted`; a held declared generation can still show a plan with masked values. A password stored for the wrong registry is replaced in one set; a registry password needed as a plain secret must first be removed.
 
-When given a name and standard input is a terminal, `kedgr secret set` does the steps below in this order. A piped value skips the guide, the prompt and the check. Without `--registry`, if the manifest names NAME as one registry's `password_secret` (and no app reads it as a plain secret), a pipe still checks whether NAME is already stored so the manifest's registry applies only on the first set; otherwise it makes one request, and a stored secret always keeps its stored registry.
+The steps below describe named manual input, including Enter an existing API token. They do not describe the nameless traversal, setup activation, Sign in with Cloudflare or Configure later. A piped value skips the guide, the prompt and the check. Without `--registry`, if the manifest names NAME as one registry's `password_secret` (and no app reads it as a plain secret), a pipe still checks whether NAME is already stored so the manifest's registry applies only on the first set; otherwise it makes one request, and a stored secret always keeps its stored registry.
 
 - **Agent.** First, Kedgr asks the agent which secrets it holds. If the agent cannot be reached (`agent connection failed at 192.168.50.5:7710: connection refused`) or refuses the agent token (for example `agent returned HTTP 401: unauthorized`), the command stops with exit code `1` before the prompt, so you never type a value for nothing.
 - **Replaces.** If NAME is already stored, Kedgr says so before the guide. For a registry password it prints `NAME is stored as the password for ghcr.io. The new value replaces it.` For any other secret it prints `NAME is already stored. The new value replaces it.` When `--registry` is omitted, a stored secret keeps its stored registry for the guide and the check; when NAME is not stored yet, Kedgr uses the manifest's registry instead.

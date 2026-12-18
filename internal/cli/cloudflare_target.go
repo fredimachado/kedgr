@@ -69,6 +69,11 @@ func resolveCloudflareTarget(ctx context.Context, command string, f cloudflareFl
 		}
 	}
 
+	return checkCloudflareConnectionTarget(ctx, sel, agentTarget, loaded, prep, secretName, f.accountID)
+}
+
+// checkCloudflareConnectionTarget validates an already selected target without resolving it again.
+func checkCloudflareConnectionTarget(ctx context.Context, sel commandSelection, agentTarget *agentclient.Target, loaded *manifest.Loaded, prep *manifest.CloudflarePreparation, secretName, accountID string) (cloudflareTarget, error) {
 	client := agentclient.NewHTTPClient()
 	if err := agentclient.CheckContext(ctx, client, agentTarget); err != nil {
 		return cloudflareTarget{}, fmt.Errorf("agent identity check failed for %s/%s: %w", agentTarget.Project, agentTarget.Env, sanitizeAgentError(agentTarget, err))
@@ -93,7 +98,7 @@ func resolveCloudflareTarget(ctx context.Context, command string, f cloudflareFl
 		return cloudflareTarget{}, agentclient.ErrInvalidResponse
 	}
 
-	if err := checkCloudflareTargetConsistency(loaded, prep, status, f.accountID); err != nil {
+	if err := checkCloudflareTargetConsistency(loaded, prep, status, accountID); err != nil {
 		return cloudflareTarget{}, err
 	}
 

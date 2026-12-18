@@ -231,7 +231,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	}
 
 	// Step 3-7: Acquire OAuth credential, save attempt, issue once, verify, and install in one request.
-	mgr, err := cloudflareSessionProvider()
+	mgr, err := f.sessionManager()
 	if err != nil {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
 	}

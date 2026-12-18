@@ -39,7 +39,7 @@ func cloudflareManifestSnippet(prep manifest.CloudflarePreparation, accountID st
 		doc.Ingress.Cloudflare.APITokenSecret = "CLOUDFLARE_API_TOKEN"
 	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "Cloudflare configuration is incomplete.\nAdd the following fields under the ingress.cloudflare mapping in %s and run connect again.\n", prep.Overlay)
+	fmt.Fprintf(&out, "Cloudflare configuration is incomplete.\nAdd the following fields under the ingress.cloudflare mapping in %s.\n", prep.Overlay)
 	if placeholder {
 		out.WriteString("Replace <YOUR_CLOUDFLARE_ACCOUNT_ID> with your Cloudflare account ID.\n")
 	}
