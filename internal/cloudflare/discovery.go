@@ -44,9 +44,23 @@ func (p *cloudflarePage) receiveCloudflare(env envelope) error {
 		strictjson.Unmarshal(env.ResultInfo, &info) != nil {
 		return errDiscoveryResponse
 	}
-	for key, value := range map[string]*int{"page": &p.page, "per_page": &p.perPage, "count": &p.count, "total_count": &p.total, "total_pages": &p.pages} {
+	for key, value := range map[string]*int{"page": &p.page, "per_page": &p.perPage, "count": &p.count, "total_count": &p.total} {
 		raw := info[key]
 		if len(raw) == 0 || string(raw) == "null" || json.Unmarshal(raw, value) != nil {
+			return errDiscoveryResponse
+		}
+	}
+	if p.perPage <= 0 || p.total < 0 {
+		return errDiscoveryResponse
+	}
+	// Accounts omits total_pages; other lists may supply it as corroborating metadata.
+	p.pages = p.total / p.perPage
+	if p.total%p.perPage != 0 {
+		p.pages++
+	}
+	if raw, present := info["total_pages"]; present {
+		var pages int
+		if string(raw) == "null" || json.Unmarshal(raw, &pages) != nil || pages != p.pages {
 			return errDiscoveryResponse
 		}
 	}

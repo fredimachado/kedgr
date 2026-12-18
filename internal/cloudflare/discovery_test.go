@@ -94,6 +94,58 @@ func discoveryFixture(t *testing.T, change func(*http.Request, map[string]any)) 
 	return f, &cloudflare.Client{BaseURL: srv.URL + "/client/v4", Token: session.AccessToken, HTTP: &hc}
 }
 
+func TestCloudflareDiscoveryDerivesPageCount(t *testing.T) {
+	t.Run("documented-accounts-shape", func(t *testing.T) {
+		_, c := discoveryFixture(t, func(r *http.Request, body map[string]any) {
+			if r.URL.Path != "/client/v4/accounts" {
+				return
+			}
+			body["result"] = body["result"].([]any)[:1]
+			body["result_info"] = map[string]any{"page": 1, "per_page": 50, "count": 1, "total_count": 1}
+		})
+		got, err := c.Accounts(context.Background())
+		if err != nil || len(got) != 1 || got[0].ID != "account-0" {
+			t.Fatalf("documented accounts response: got %v, err %v", got, err)
+		}
+	})
+	t.Run("multiple-pages-and-empty", func(t *testing.T) {
+		_, c := discoveryFixture(t, func(_ *http.Request, body map[string]any) {
+			delete(body["result_info"].(map[string]any), "total_pages")
+		})
+		accounts, err := c.Accounts(context.Background())
+		if err != nil || len(accounts) != 53 {
+			t.Fatalf("accounts=%d err=%v, want 53", len(accounts), err)
+		}
+		zones, err := c.AccountZones(context.Background(), "account-0")
+		if err != nil || len(zones) != 103 {
+			t.Fatalf("zones=%d err=%v, want 103", len(zones), err)
+		}
+		empty, err := c.AccountZones(context.Background(), "account-2")
+		if err != nil || len(empty) != 0 {
+			t.Fatalf("empty=%v err=%v", empty, err)
+		}
+	})
+	t.Run("permission-groups", func(t *testing.T) {
+		_, c, _ := permissionGroupsFixture(t, func(_ *http.Request, body map[string]any) {
+			delete(body["result_info"].(map[string]any), "total_pages")
+		})
+		groups, err := c.PermissionGroups(context.Background(), "account-0")
+		if err != nil || len(groups) != 6 {
+			t.Fatalf("permission groups=%d err=%v, want 6", len(groups), err)
+		}
+	})
+	for _, pages := range []any{nil, "1", 0, 1, 3} {
+		t.Run(fmt.Sprintf("invalid-explicit-pages-%v", pages), func(t *testing.T) {
+			_, c := discoveryFixture(t, func(_ *http.Request, body map[string]any) {
+				body["result_info"].(map[string]any)["total_pages"] = pages
+			})
+			if got, err := c.Accounts(context.Background()); err == nil || got != nil {
+				t.Fatalf("invalid total_pages accepted: %v %v", got, err)
+			}
+		})
+	}
+}
+
 func TestCloudflareDiscoveryCompletePages(t *testing.T) {
 	t.Run("inventory", func(t *testing.T) {
 		f, c := discoveryFixture(t, nil)
