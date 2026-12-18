@@ -251,13 +251,14 @@ func findAttemptApproval(approvals []api.ApprovalInfo, attempt cloudflareAttempt
 			}
 			if len(row.Plan) > 0 {
 				var sp api.SecretPlan
-				if err := strictjson.Unmarshal(row.Plan, &sp); err == nil && sp.Cloudflare != nil {
-					if sp.Cloudflare.AttemptID != "" && sp.Cloudflare.AttemptID != attempt.ID {
-						return nil, true, false
-					}
-					if attempt.TokenID != "" && sp.Cloudflare.Candidate != nil && sp.Cloudflare.Candidate.ID != "" && sp.Cloudflare.Candidate.ID != attempt.TokenID {
-						return nil, true, false
-					}
+				if err := strictjson.Unmarshal(row.Plan, &sp); err != nil || sp.Cloudflare == nil {
+					return nil, true, false
+				}
+				if sp.Cloudflare.AttemptID != "" && sp.Cloudflare.AttemptID != attempt.ID {
+					return nil, true, false
+				}
+				if attempt.TokenID != "" && sp.Cloudflare.Candidate != nil && sp.Cloudflare.Candidate.ID != "" && sp.Cloudflare.Candidate.ID != attempt.TokenID {
+					return nil, true, false
 				}
 			}
 			return row, false, false
@@ -265,29 +266,48 @@ func findAttemptApproval(approvals []api.ApprovalInfo, attempt cloudflareAttempt
 		return nil, false, true
 	}
 
-	var matches []*api.ApprovalInfo
+	var (
+		matches    []*api.ApprovalInfo
+		unresolved bool
+	)
 	for i := range approvals {
 		row := &approvals[i]
+		isSecretKind := row.Kind == "" || strings.HasPrefix(row.Kind, "secret")
 		if len(row.Plan) == 0 {
+			if isSecretKind {
+				unresolved = true
+			}
 			continue
 		}
 		var sp api.SecretPlan
 		if err := strictjson.Unmarshal(row.Plan, &sp); err != nil {
+			if isSecretKind {
+				unresolved = true
+			}
 			continue
 		}
-		if sp.Cloudflare == nil || sp.Cloudflare.Action != "install" || sp.Cloudflare.AttemptID != attempt.ID {
+		if sp.Cloudflare == nil {
 			continue
 		}
-		if attempt.TokenID != "" && (sp.Cloudflare.Candidate == nil || sp.Cloudflare.Candidate.ID != attempt.TokenID) {
+		if sp.Cloudflare.AttemptID == attempt.ID {
+			if sp.Cloudflare.Action != "install" || (attempt.TokenID != "" && (sp.Cloudflare.Candidate == nil || sp.Cloudflare.Candidate.ID != attempt.TokenID)) {
+				return nil, true, false
+			}
+			matches = append(matches, row)
 			continue
 		}
-		matches = append(matches, row)
+		if attempt.TokenID != "" && sp.Cloudflare.Candidate != nil && sp.Cloudflare.Candidate.ID == attempt.TokenID {
+			return nil, true, false
+		}
+		if sp.Cloudflare.Action == "install" && sp.Cloudflare.AttemptID == "" && (sp.Name == "" || sp.Name == attempt.SecretName) {
+			unresolved = true
+		}
+	}
+	if len(matches) > 1 || unresolved {
+		return nil, true, false
 	}
 	if len(matches) == 0 {
 		return nil, false, false
-	}
-	if len(matches) > 1 {
-		return nil, true, false
 	}
 	return matches[0], false, false
 }
