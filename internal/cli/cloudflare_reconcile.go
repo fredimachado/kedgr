@@ -271,46 +271,60 @@ func fetchCloudflareApprovals(ctx context.Context, agentHTTP *http.Client, targe
 	return rows, nil
 }
 
-func findAttemptApproval(approvals []api.ApprovalInfo, attempt cloudflareAttempt) (matched *api.ApprovalInfo, ambiguous bool, missingKnown bool) {
-	if attempt.ApprovalID != "" {
-		for i := range approvals {
-			row := &approvals[i]
-			if row.ID != attempt.ApprovalID {
-				continue
-			}
-			if len(row.Plan) > 0 {
-				var sp api.SecretPlan
-				if err := strictjson.Unmarshal(row.Plan, &sp); err != nil || sp.Cloudflare == nil {
-					return nil, true, false
-				}
-				if sp.Cloudflare.AttemptID != "" && sp.Cloudflare.AttemptID != attempt.ID {
-					return nil, true, false
-				}
-				if attempt.TokenID != "" && sp.Cloudflare.Candidate != nil && sp.Cloudflare.Candidate.ID != "" && sp.Cloudflare.Candidate.ID != attempt.TokenID {
-					return nil, true, false
-				}
-			}
-			return row, false, false
-		}
-		return nil, false, true
+func approvalPlanMatchesAttemptInstall(sp api.SecretPlan, attempt cloudflareAttempt) bool {
+	if sp.Cloudflare == nil {
+		return false
 	}
+	cf := sp.Cloudflare
+	if cf.Action != "install" || cf.AttemptID != attempt.ID {
+		return false
+	}
+	if cf.Candidate == nil || cf.Candidate.ID == "" {
+		return false
+	}
+	if attempt.TokenID != "" && cf.Candidate.ID != attempt.TokenID {
+		return false
+	}
+	if sp.Name != "" && attempt.SecretName != "" && sp.Name != attempt.SecretName {
+		return false
+	}
+	return true
+}
 
+func findAttemptApproval(approvals []api.ApprovalInfo, attempt cloudflareAttempt) (matched *api.ApprovalInfo, ambiguous bool, missingKnown bool) {
 	var (
+		knownRow   *api.ApprovalInfo
 		matches    []*api.ApprovalInfo
 		unresolved bool
 	)
 	for i := range approvals {
 		row := &approvals[i]
 		isSecretKind := row.Kind == "" || strings.HasPrefix(row.Kind, "secret")
+		if attempt.ApprovalID != "" && row.ID == attempt.ApprovalID {
+			if knownRow != nil {
+				return nil, true, false
+			}
+			if row.Kind != "" && !isSecretKind {
+				return nil, true, false
+			}
+			if len(row.Plan) > 0 {
+				var sp api.SecretPlan
+				if err := strictjson.Unmarshal(row.Plan, &sp); err != nil || !approvalPlanMatchesAttemptInstall(sp, attempt) {
+					return nil, true, false
+				}
+			}
+			knownRow = row
+			continue
+		}
 		if len(row.Plan) == 0 {
-			if isSecretKind {
+			if attempt.ApprovalID == "" && isSecretKind {
 				unresolved = true
 			}
 			continue
 		}
 		var sp api.SecretPlan
 		if err := strictjson.Unmarshal(row.Plan, &sp); err != nil {
-			if isSecretKind {
+			if attempt.ApprovalID == "" && isSecretKind {
 				unresolved = true
 			}
 			continue
@@ -319,7 +333,7 @@ func findAttemptApproval(approvals []api.ApprovalInfo, attempt cloudflareAttempt
 			continue
 		}
 		if sp.Cloudflare.AttemptID == attempt.ID {
-			if sp.Cloudflare.Action != "install" || (attempt.TokenID != "" && (sp.Cloudflare.Candidate == nil || sp.Cloudflare.Candidate.ID != attempt.TokenID)) {
+			if attempt.ApprovalID != "" || !approvalPlanMatchesAttemptInstall(sp, attempt) {
 				return nil, true, false
 			}
 			matches = append(matches, row)
@@ -328,9 +342,15 @@ func findAttemptApproval(approvals []api.ApprovalInfo, attempt cloudflareAttempt
 		if attempt.TokenID != "" && sp.Cloudflare.Candidate != nil && sp.Cloudflare.Candidate.ID == attempt.TokenID {
 			return nil, true, false
 		}
-		if sp.Cloudflare.Action == "install" && sp.Cloudflare.AttemptID == "" && (sp.Name == "" || sp.Name == attempt.SecretName) {
+		if attempt.ApprovalID == "" && sp.Cloudflare.Action == "install" && sp.Cloudflare.AttemptID == "" && (sp.Name == "" || sp.Name == attempt.SecretName) {
 			unresolved = true
 		}
+	}
+	if attempt.ApprovalID != "" {
+		if knownRow == nil {
+			return nil, false, true
+		}
+		return knownRow, false, false
 	}
 	if len(matches) > 1 || unresolved {
 		return nil, true, false

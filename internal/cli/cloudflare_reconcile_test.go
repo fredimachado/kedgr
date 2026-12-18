@@ -1721,3 +1721,156 @@ func TestConnectFailsClosedWhenInstallingPhaseWriteFailsAndPreInstallCleanupAllo
 		}
 	})
 }
+
+func TestConnectReconcileKnownApprovalScansFullInventoryAndValidatesPlan(t *testing.T) {
+	const (
+		knownApprovalID = "0123456789abcdef0123456789abcdef"
+		otherApprovalID = "fedcba9876543210fedcba9876543210"
+	)
+
+	makePlan := func(t *testing.T, sp api.SecretPlan) json.RawMessage {
+		t.Helper()
+		b, err := json.Marshal(sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	cases := []struct {
+		name      string
+		approvals func(t *testing.T, attempt cloudflareAttempt, tokID string) []api.ApprovalInfo
+	}{
+		{
+			name: "rejected known approval followed by conflicting pending row for same attempt",
+			approvals: func(t *testing.T, attempt cloudflareAttempt, tokID string) []api.ApprovalInfo {
+				return []api.ApprovalInfo{
+					{
+						ID:      knownApprovalID,
+						Kind:    "secret set",
+						Status:  "rejected",
+						Plan:    makeApprovalPlanJSON(t, attempt, tokID),
+						Created: attempt.StartedAt,
+						Expires: attempt.StartedAt.Add(time.Hour),
+					},
+					{
+						ID:      otherApprovalID,
+						Kind:    "secret set",
+						Status:  "pending",
+						Plan:    makeApprovalPlanJSON(t, attempt, tokID),
+						Created: attempt.StartedAt,
+						Expires: attempt.StartedAt.Add(time.Hour),
+					},
+				}
+			},
+		},
+		{
+			name: "known approval plan with empty attempt_id",
+			approvals: func(t *testing.T, attempt cloudflareAttempt, tokID string) []api.ApprovalInfo {
+				return []api.ApprovalInfo{{
+					ID:     knownApprovalID,
+					Kind:   "secret set",
+					Status: "rejected",
+					Plan: makePlan(t, api.SecretPlan{
+						Action: "secret set",
+						Name:   attempt.SecretName,
+						Cloudflare: &api.CloudflareSecretPlan{
+							Action:           "install",
+							ExpectedRevision: attempt.ExpectedRevision,
+							AccountID:        attempt.AccountID,
+							AttemptID:        "",
+							Candidate:        &api.CloudflareTokenMetadata{ID: tokID},
+						},
+					}),
+					Created: attempt.StartedAt,
+					Expires: attempt.StartedAt.Add(time.Hour),
+				}}
+			},
+		},
+		{
+			name: "known approval plan with missing candidate",
+			approvals: func(t *testing.T, attempt cloudflareAttempt, tokID string) []api.ApprovalInfo {
+				return []api.ApprovalInfo{{
+					ID:     knownApprovalID,
+					Kind:   "secret set",
+					Status: "rejected",
+					Plan: makePlan(t, api.SecretPlan{
+						Action: "secret set",
+						Name:   attempt.SecretName,
+						Cloudflare: &api.CloudflareSecretPlan{
+							Action:           "install",
+							ExpectedRevision: attempt.ExpectedRevision,
+							AccountID:        attempt.AccountID,
+							AttemptID:        attempt.ID,
+							Candidate:        nil,
+						},
+					}),
+					Created: attempt.StartedAt,
+					Expires: attempt.StartedAt.Add(time.Hour),
+				}}
+			},
+		},
+		{
+			name: "known approval plan with wrong action",
+			approvals: func(t *testing.T, attempt cloudflareAttempt, tokID string) []api.ApprovalInfo {
+				return []api.ApprovalInfo{{
+					ID:     knownApprovalID,
+					Kind:   "secret set",
+					Status: "rejected",
+					Plan: makePlan(t, api.SecretPlan{
+						Action: "secret set",
+						Name:   attempt.SecretName,
+						Cloudflare: &api.CloudflareSecretPlan{
+							Action:           "finish_retirement",
+							ExpectedRevision: attempt.ExpectedRevision,
+							AccountID:        attempt.AccountID,
+							AttemptID:        attempt.ID,
+							Candidate:        &api.CloudflareTokenMetadata{ID: tokID},
+						},
+					}),
+					Created: attempt.StartedAt,
+					Expires: attempt.StartedAt.Add(time.Hour),
+				}}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+				f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+			})
+			zoneID := firstZoneID(t, fake, "acct-shop")
+			_, dir, attempt, policies := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zoneID)
+			tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+				AccountID:     attempt.AccountID,
+				Name:          attempt.Name,
+				ProvisionerID: attempt.ClientID,
+				IssuedOn:      attempt.StartedAt.Format(time.RFC3339),
+				Policies:      policies,
+			})
+			attempt.TokenID = tokID
+			attempt.Phase = cloudflareAttemptPhaseHeld
+			attempt.ApprovalID = knownApprovalID
+			if err := writeCloudflareAttempt(dir, attempt); err != nil {
+				t.Fatal(err)
+			}
+			agent.approvals = tc.approvals(t, attempt, tokID)
+
+			beforeCalls := len(fake.Calls())
+			var out, errs bytes.Buffer
+			code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+			if code != 1 {
+				t.Fatalf("%s: exit=%d, want 1 (out=%q err=%q)", tc.name, code, out.String(), errs.String())
+			}
+			if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+				t.Fatalf("%s: deleted candidate %v despite conflicting/incomplete approval evidence", tc.name, deletes)
+			}
+			remaining, err := readCloudflareAttempts(dir, attempt.TargetKey)
+			if err != nil || len(remaining) != 1 {
+				t.Fatalf("%s: expected retained attempt, got %+v err=%v", tc.name, remaining, err)
+			}
+		})
+	}
+}
