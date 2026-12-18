@@ -320,8 +320,8 @@ func TestOAuthFakeControlsExpiryRevocationAndMissingReplacement(t *testing.T) {
 	if status != 200 || result["expires_in"] != float64(17) || result["refresh_token"] != nil {
 		t.Fatal("missing replacement or configured lifetime ignored")
 	}
-	if status, _ := refreshFake(t, srv, "client-a", a["refresh_token"].(string)); status != 400 {
-		t.Fatal("missing replacement left consumed refresh usable")
+	if status, _ := refreshFake(t, srv, "client-a", a["refresh_token"].(string)); status != 200 {
+		t.Fatal("omission without rotation consumed refresh")
 	}
 	oauthForm(t, srv, "/oauth2/revoke", url.Values{"client_id": {"wrong-client"}, "token": {b["refresh_token"].(string)}, "token_type_hint": {"refresh_token"}})
 	if status, _ := refreshFake(t, srv, "client-a", b["refresh_token"].(string)); status != 200 {
@@ -709,5 +709,30 @@ func TestOAuthFakeAccessHomonymsRequireTheirOwnOAuthScopes(t *testing.T) {
 	}
 	if status, _ := oauthRequest(t, srv, "POST", "/client/v4/accounts/account-a/tokens", login["access_token"].(string), zonePolicy); status != 200 {
 		t.Fatal("zone-specific scope could not issue zone group")
+	}
+}
+
+func TestOAuthFakeOmissionRetainsRefreshAndLostResponseConsumesIt(t *testing.T) {
+	f, srv := oauthFixture(t)
+	login := loginFake(t, f, srv, "grant-a")
+	refresh := login["refresh_token"].(string)
+	f.Configure(OAuthConfig{ClientID: "client-a", GrantID: "grant-a", RedirectURI: "http://127.0.0.1:8976/callback", Scopes: []string{"zone.read"}, Accounts: []string{"account-a"}, ExpiresIn: 17, OmitReplacement: true})
+	for i := 0; i < 2; i++ {
+		status, body := refreshFake(t, srv, "client-a", refresh)
+		if status != 200 || body["refresh_token"] != nil || body["expires_in"] != float64(17) {
+			t.Fatalf("omission did not retain refresh for renewal %d: HTTP %d", i+1, status)
+		}
+	}
+	f.Configure(OAuthConfig{ClientID: "client-a", GrantID: "grant-a", RedirectURI: "http://127.0.0.1:8976/callback", Scopes: []string{"zone.read"}, Accounts: []string{"account-a"}, ExpiresIn: 17})
+	f.SetFault(OAuthFault{Operation: "refresh", ClientID: "client-a", GrantID: "grant-a", Phase: "after", Mode: "cut"})
+	resp, err := srv.Client().PostForm(srv.URL+"/oauth2/token", url.Values{"grant_type": {"refresh_token"}, "client_id": {"client-a"}, "refresh_token": {refresh}})
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("replacement response was not lost")
+	}
+	if status, body := refreshFake(t, srv, "client-a", refresh); status != 400 || body["error"] != "invalid_grant" {
+		t.Fatal("lost replacement left consumed refresh usable")
 	}
 }

@@ -575,7 +575,9 @@ func (f *OAuthFake) oauth(w http.ResponseWriter, r *http.Request) {
 				invalid("invalid_grant")
 				return
 			}
-			delete(f.refresh, value)
+			if !g.omit {
+				delete(f.refresh, value)
+			}
 			f.issue(w, g, refresh.scopes, !g.omit)
 		default:
 			invalid("unsupported_grant_type")
