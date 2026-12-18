@@ -681,6 +681,9 @@ func (w accessWork) foreignGuard(want RouteWant, rules []cloudflare.Rule) bool {
 // recordAccessIntents records the Access decision of every want under the operation's lock: its policy, or an empty
 // policy for a public hostname. A pass whose wants are all public and none of whose hostnames has an intent records
 // nothing, so an environment that never used Access keeps no rows. Hostnames that are not wanted keep their intents.
+// Deploys, adoptions and rollbacks call it in publishIngress, Compose releases in finishComposePublish and ingress apply in
+// runIngress, each before its first Access or tunnel write. App removal (removeRoutes) and ingress removal
+// (runIngressRemoval) do not: they publish no protected hostname.
 func (s *ingressSync) recordAccessIntents(ctx context.Context, wants []RouteWant) error {
 	known, err := s.c.Store.AccessIntents(ctx, "")
 	if err != nil {
