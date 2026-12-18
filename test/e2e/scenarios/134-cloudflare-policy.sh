@@ -120,10 +120,9 @@ wait "$login_pid"; code=$?; login_pid=""
 expect_code "policy login succeeds" 0 "$code" "$(cat "$work/login.out")"
 
 # 2. Drive the existing manual guide and verify its unchanged creation link.
-guide_token=$(openssl rand -hex 16)
 out=$(drive cf-guide-134 "$BIN secret set -e $ENVN --config $work/config.json --manifest-dir $checkout/.kedgr" <<JSON
 [
- {"wait_text":"dash.cloudflare.com/profile/api-tokens", "timeout":"30s"},
+ {"wait_text":"Value of CF_TOKEN (hidden", "timeout":"30s"},
  {"snapshot":"manual-link"},
  {"keys":["ctrl+c"]},
  {"expect_exit":130}
@@ -132,11 +131,21 @@ JSON
 ); code=$?
 rm -f "$LOG/tui-cf-guide-134/script.json"
 expect_code "manual guide printed link" 0 "$code" "$out"
-link=$(tr -d '\r\n' <"$LOG/tui-cf-guide-134/manual-link.txt" | grep -Eo 'https://dash\.cloudflare\.com/profile/api-tokens\?[^ ]+' | head -n 1)
-[ -n "$link" ] || die "extract manual guide link" "$(cat "$LOG/tui-cf-guide-134/manual-link.txt")"
-python3 - "$link" <<'PY' || die "verify manual guide link entries"
-import json, sys, urllib.parse
-u = urllib.parse.urlparse(sys.argv[1])
+python3 - "$LOG/tui-cf-guide-134/out/manual-link.txt" <<'PY' || die "verify manual guide link entries"
+import json, re, sys, urllib.parse
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+lines = [line.strip() for line in text.splitlines()]
+start = next((i for i, l in enumerate(lines) if "https://dash.cloudflare.com/?to=/:account/api-tokens" in l), -1)
+assert start >= 0, f"missing Cloudflare link in snapshot:\n{text}"
+url_parts = []
+for l in lines[start:]:
+    if not l or l.startswith("Value of "):
+        break
+    url_parts.append(l)
+joined = "".join(url_parts)
+m = re.search(r"https://dash\.cloudflare\.com/\?to=/:account/api-tokens\S+", joined)
+assert m, f"could not extract URL from {joined!r}"
+u = urllib.parse.urlparse(m.group(0))
 qs = urllib.parse.parse_qs(u.query)
 entries = json.loads(qs["permissionGroupKeys"][0])
 keys = [(e["key"], e["type"]) for e in entries]
