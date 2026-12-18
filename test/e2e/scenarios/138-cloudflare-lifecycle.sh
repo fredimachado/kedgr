@@ -1,8 +1,10 @@
 #!/bin/bash
 # 138-cloudflare-lifecycle exercises environment status without checkout or OAuth,
+# rotation and ordered retirement (with deletion refusal, protected two-approval
+# flow, rejected acknowledgement receipt reuse, and cross-machine --mark-retired),
 # managed credential health in doctor and monitoring (active, near-expiry, disabled,
-# unavailable), and post-logout agent independence. (Steps 2-rotate through 9 for
-# rotation, retirement, --mark-retired and disconnect come in parts 2 and 3.)
+# unavailable), and post-logout agent independence. (Steps 7-9 for disconnect come
+# in part 3.)
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -11,6 +13,8 @@ umask 077
 nonce=$(openssl rand -hex 6)
 owner="$FIXTURE_ID.$nonce"
 acct_id="acct-life-$nonce"
+prot_proj="$PROJECT-lprot-$nonce"
+mark_proj="$PROJECT-lmark-$nonce"
 client_id="000000000000000000000000000000a1"
 app="web"
 service="$PROJECT-$ENVN-$app-main"
@@ -184,26 +188,85 @@ stop_agent || die "stop agent before configuring fake Cloudflare"
 cp -a "$RUN/state" "$RUN/state.live" || die "backup live state"
 state_moved=1
 agent_changed=1
-jq --arg url "http://$addr/client/v4" '.cloudflare_api_url = $url' "$RUN/agent.json" >"$RUN/agent.json.new" || die "update agent.json"
+
+gen_agent_token() {
+  local proj=$1 env=$2 name=$3 extra=${4:-} out tok ent
+  if [ -n "$extra" ]; then
+    out=$("$BIN" agent token --project "$proj" -e "$env" --name "$name" --scope admin "$extra") || return 1
+  else
+    out=$("$BIN" agent token --project "$proj" -e "$env" --name "$name" --scope admin) || return 1
+  fi
+  tok=$(printf '%s\n' "$out" | sed -n 's/^token: //p')
+  ent=$(printf '%s\n' "$out" | sed -n '3p')
+  printf '%s\n%s\n' "$tok" "$ent"
+}
+
+prot_human_gen=$(gen_agent_token "$prot_proj" prot human) || die "generate prot human token"
+export KEDGR_CF138_PROT_HUMAN=$(printf '%s\n' "$prot_human_gen" | sed -n '1p')
+prot_human_entry=$(printf '%s\n' "$prot_human_gen" | sed -n '2p')
+
+prot_agent_gen=$(gen_agent_token "$prot_proj" prot bot --agent) || die "generate prot agent token"
+export KEDGR_CF138_PROT_AGENT=$(printf '%s\n' "$prot_agent_gen" | sed -n '1p')
+prot_agent_entry=$(printf '%s\n' "$prot_agent_gen" | sed -n '2p')
+
+mark_gen=$(gen_agent_token "$mark_proj" mark admin) || die "generate mark token"
+export KEDGR_CF138_MARK_TOKEN=$(printf '%s\n' "$mark_gen" | sed -n '1p')
+mark_entry=$(printf '%s\n' "$mark_gen" | sed -n '2p')
+
+for sub in prot mark; do
+  mkdir -p "$work/state-$sub" || die "mkdir state-$sub"
+  openssl rand 32 >"$work/key-$sub" || die "generate key-$sub"
+  chmod 600 "$work/key-$sub"
+done
+
+jq --arg url "http://$addr/client/v4" \
+  --arg pp "$prot_proj" --argjson ph "$prot_human_entry" --argjson pa "$prot_agent_entry" --arg pd "$work/state-prot" --arg pk "$work/key-prot" \
+  --arg mp "$mark_proj" --argjson me "$mark_entry" --arg md "$work/state-mark" --arg mk "$work/key-mark" '
+  .cloudflare_api_url = $url |
+  .environments += [
+    {project:$pp, environment:"prot", protected:true, state_dir:$pd, key_file:$pk, tokens:[$ph, $pa]},
+    {project:$mp, environment:"mark", state_dir:$md, key_file:$mk, tokens:[$me]}
+  ]
+' "$RUN/agent.json" >"$RUN/agent.json.new" || die "update agent.json"
 chmod 600 "$RUN/agent.json.new"
 mv -f "$RUN/agent.json.new" "$RUN/agent.json"
 start_mon_agent >/dev/null || die "start agent with fake Cloudflare"
 mon_agent_started=1
 pass "agent running with fake Cloudflare"
 
-cfg="$work/config.json"
-cp "$RUN/admin.json" "$cfg" || die "copy CLI config"
-chmod 600 "$cfg"
+agent_url=$(jq -er --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].environments[$e].url' "$RUN/admin.json") || die "read agent URL"
+main_token_env=$(jq -er --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].environments[$e].token_env' "$RUN/admin.json") || die "read main token env"
 
-cat <<YML >"$checkout/.kedgr/kedgr.yml"
-project: $PROJECT
+cfg="$work/config.json"
+cfg_bot="$work/config-bot.json"
+jq -n --arg mp "$PROJECT" --arg me "$ENVN" --arg mte "$main_token_env" \
+  --arg pp "$prot_proj" --arg kp "$mark_proj" --arg u "$agent_url" '{
+  projects: {
+    ($mp): {environments: {($me): {url: $u, token_env: $mte}}},
+    ($pp): {environments: {"prot": {url: $u, token_env: "KEDGR_CF138_PROT_HUMAN"}}},
+    ($kp): {environments: {"mark": {url: $u, token_env: "KEDGR_CF138_MARK_TOKEN"}}}
+  }
+}' >"$cfg" || die "write CLI config"
+chmod 600 "$cfg"
+jq -n --arg pp "$prot_proj" --arg u "$agent_url" '{
+  projects: {
+    ($pp): {environments: {"prot": {url: $u, token_env: "KEDGR_CF138_PROT_AGENT"}}}
+  }
+}' >"$cfg_bot" || die "write bot CLI config"
+chmod 600 "$cfg_bot"
+
+write_life_checkout() {
+  local dir=$1 proj=$2 tun=$3
+  mkdir -p "$dir/.kedgr" || return 1
+  cat <<YML >"$dir/.kedgr/kedgr.yml"
+project: $proj
 network: $NETWORK
 ingress:
   cloudflare:
     account_id: $acct_id
     api_token_secret: CF_TOKEN
     dns: true
-    tunnel: $PROJECT-life-$nonce
+    tunnel: $tun
     image: $pinned
 apps:
   $app:
@@ -216,9 +279,18 @@ apps:
         hostnames:
           - app.life.example.com
 YML
+}
+
+write_life_checkout "$checkout" "$PROJECT" "$PROJECT-life-$nonce" || die "write main lifecycle checkout"
+write_life_checkout "$work/prot" "$prot_proj" "$prot_proj-tun-$nonce" || die "write prot lifecycle checkout"
+write_life_checkout "$work/mark" "$mark_proj" "$mark_proj-tun-$nonce" || die "write mark lifecycle checkout"
 
 out=$("$CF_CLI_BIN" context link --config "$cfg" --manifest-dir "$checkout" 2>&1); code=$?
 expect_code "link lifecycle checkout" 0 "$code" "$out"
+out=$("$CF_CLI_BIN" context link --config "$cfg_bot" --manifest-dir "$work/prot" 2>&1); code=$?
+expect_code "link protected bot checkout" 0 "$code" "$out"
+out=$("$CF_CLI_BIN" context link --config "$cfg" --manifest-dir "$work/mark" 2>&1); code=$?
+expect_code "link mark-retired checkout" 0 "$code" "$out"
 
 "$CF_CLI_BIN" cloudflare login --permissions dns --no-browser --json >"$work/login.out" 2>"$work/login.err" </dev/null &
 login_pid=$!
@@ -256,14 +328,28 @@ out=$(adm ingress apply --manifest-dir "$checkout/.kedgr" 2>&1); code=$?
 expect_code "apply managed ingress with managed credential" 0 "$code" "$out"
 
 ing_before=$(adm ingress status --json) || die "ingress status before checkout removal"
+fake_before=$(curl_local -f "http://$addr/_fake/state") || die "fake state before checkout removal"
 tun_id_before=$(jq -er '.tunnel.id' <<<"$ing_before") || die "tunnel ID before"
+dns_id_before=$(jq -er '.records["life.example.com"][] | select(.name == "app.life.example.com") | .id' <<<"$fake_before") || die "DNS record ID before"
 conn_svc_before=$(d service inspect "$connector" --format '{{.ID}}') || die "connector ID before"
 app_svc_before=$(d service inspect "$service" --format '{{.ID}}') || die "app service ID before"
-[ -n "$tun_id_before" ] && [ -n "$conn_svc_before" ] && [ -n "$app_svc_before" ] || die "missing recorded infrastructure IDs"
-pass "recorded stable tunnel, connector, and service identities"
+[ -n "$tun_id_before" ] && [ -n "$dns_id_before" ] && [ -n "$conn_svc_before" ] && [ -n "$app_svc_before" ] || die "missing recorded infrastructure IDs"
+pass "recorded stable tunnel, DNS, connector, and service identities"
 
-# 2 (status part). Remove checkout entirely; run status --context (text and JSON) from empty dir.
-rm -rf "$checkout"
+# Connect the isolated protected and mark-retired fixtures before removing all checkouts.
+out=$("$CF_CLI_BIN" cloudflare connect --context "$prot_proj/prot" --config "$cfg_bot" --confirm "$prot_proj/prot" --json 2>"$work/prot-conn.err"); code=$?
+expect_code "connect protected fixture returns exitHeld (3)" 3 "$code" "$out$(cat "$work/prot-conn.err")"
+prot_init_ap=$(jq -er '.held_approval_id' <<<"$out") || die "read initial protected approval ID"
+out=$("$BIN" approve "$prot_init_ap" --project "$prot_proj" -e prot --config "$cfg" 2>&1); code=$?
+expect_code "approve initial protected connect" 0 "$code" "$out"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$prot_proj/prot" --config "$cfg_bot" --resume --json 2>"$work/prot-conn-res.err"); code=$?
+expect_code "resume initial protected connect" 0 "$code" "$out$(cat "$work/prot-conn-res.err")"
+
+out=$("$CF_CLI_BIN" cloudflare connect --context "$mark_proj/mark" --config "$cfg" --confirm "$mark_proj/mark" --json 2>"$work/mark-conn.err"); code=$?
+expect_code "connect mark-retired fixture succeeds" 0 "$code" "$out$(cat "$work/mark-conn.err")"
+
+# 2. Remove checkouts entirely; run status --context, rotate --context, and status again.
+rm -rf "$checkout" "$work/prot" "$work/mark"
 cd "$empty_dir" || die "enter empty directory"
 
 st_json=$("$CF_CLI_BIN" cloudflare status --context "$PROJECT/$ENVN" --config "$cfg" --json 2>"$work/st-json.err"); code=$?
@@ -290,8 +376,246 @@ else
   fail "status --context text content" "$st_text"
 fi
 
-# 2 (rotate) through 9 (rotation, retirement failures, protected 2-approval flow,
-# --mark-retired, and disconnect) will be added here in Slice B7 parts 2 and 3.
+# 2 (rotate). Rotate without a checkout; verify new active ID, previous deletion, and unchanged infrastructure.
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset fake calls before step 2 rotate"
+rot_out=$("$CF_CLI_BIN" cloudflare rotate --context "$PROJECT/$ENVN" --config "$cfg" --confirm "$PROJECT/$ENVN" --json 2>"$work/rot2.err"); code=$?
+expect_code "rotate --context succeeds without checkout" 0 "$code" "$rot_out$(cat "$work/rot2.err")"
+if jq -e '.outcome_state == "rotated" and .credential_installed == true and .credential_confirmed == true and .retirement_pending == false' <<<"$rot_out" >/dev/null; then
+  pass "rotate --context reported completed rotation"
+else
+  fail "rotate --context outcome" "$rot_out"
+fi
+
+st_after2=$("$CF_CLI_BIN" cloudflare status --context "$PROJECT/$ENVN" --config "$cfg" --json 2>"$work/st-after2.err"); code=$?
+expect_code "status --context after rotate succeeds" 0 "$code" "$st_after2$(cat "$work/st-after2.err")"
+new_child_id=$(jq -er '.current.id' <<<"$st_after2") || die "read rotated token ID"
+if [ "$new_child_id" != "$child_id" ] && jq -e '.previous == null and .provider_verification == "verified" and .management == "managed"' <<<"$st_after2" >/dev/null; then
+  pass "status after rotate shows new verified active ID and cleared previous record"
+else
+  fail "status after rotate" "$st_after2"
+fi
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after step 2 rotate"
+if jq -e --arg old "$child_id" '([.[] | select(.Operation == "tokens_create")] | length == 1) and ([.[] | select(.Operation == "tokens_delete" and .TokenID == $old)] | length == 1)' <<<"$calls" >/dev/null; then
+  pass "rotate created one replacement token and deleted the previous token"
+else
+  fail "step 2 rotate calls" "$calls"
+fi
+
+ing_after2=$(adm ingress status --json) || die "ingress status after rotate"
+fake_after2=$(curl_local -f "http://$addr/_fake/state") || die "fake state after rotate"
+expect_eq "tunnel ID preserved across rotation" "$tun_id_before" "$(jq -er '.tunnel.id' <<<"$ing_after2")"
+expect_eq "DNS record ID preserved across rotation" "$dns_id_before" "$(jq -er '.records["life.example.com"][] | select(.name == "app.life.example.com") | .id' <<<"$fake_after2")"
+expect_eq "connector service ID preserved across rotation" "$conn_svc_before" "$(d service inspect "$connector" --format '{{.ID}}')"
+expect_eq "app service ID preserved across rotation" "$app_svc_before" "$(d service inspect "$service" --format '{{.ID}}')"
+child_id="$new_child_id"
+
+# 3. Inject a refusal on old-token deletion; confirm replacement works and old ID stays pending;
+#    resume and assert zero new token POST.
+curl_local -f -X POST -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg a "$acct_id" '{operation:"tokens_delete", account_id:$a, phase:"before", mode:"status", status:403}')" \
+  "http://$addr/_fake/faults" >/dev/null || die "arm 403 tokens_delete fault"
+
+rot3_out=$("$CF_CLI_BIN" cloudflare rotate --context "$PROJECT/$ENVN" --config "$cfg" --confirm "$PROJECT/$ENVN" --json 2>"$work/rot3.err"); code=$?
+expect_code "rotate with deletion refusal returns exit 1" 1 "$code" "$rot3_out$(cat "$work/rot3.err")"
+st3_pend=$("$CF_CLI_BIN" cloudflare status --context "$PROJECT/$ENVN" --config "$cfg" --json 2>"$work/st3-pend.err"); code=$?
+expect_code "status after deletion refusal succeeds" 0 "$code" "$st3_pend$(cat "$work/st3-pend.err")"
+step3_new_id=$(jq -er '.current.id' <<<"$st3_pend") || die "read step 3 replacement token ID"
+if [ "$step3_new_id" != "$child_id" ] && jq -e --arg old "$child_id" '.previous.id == $old and .management == "active_replacement_awaiting_retirement" and all(.checks[]; .state == "ok")' <<<"$st3_pend" >/dev/null; then
+  pass "deletion refusal kept working replacement active and previous ID pending"
+else
+  fail "status after deletion refusal" "$st3_pend"
+fi
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 3 resume"
+res3_out=$("$CF_CLI_BIN" cloudflare rotate --context "$PROJECT/$ENVN" --config "$cfg" --resume --json 2>"$work/res3.err"); code=$?
+expect_code "rotate --resume after deletion refusal succeeds" 0 "$code" "$res3_out$(cat "$work/res3.err")"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after step 3 resume"
+if jq -e --arg old "$child_id" '([.[] | select(.Operation == "tokens_create")] | length == 0) and ([.[] | select(.Operation == "tokens_delete" and .TokenID == $old)] | length == 1)' <<<"$calls" >/dev/null; then
+  pass "rotate --resume retired previous token with zero new token POST"
+else
+  fail "step 3 resume calls" "$calls"
+fi
+st3_done=$("$CF_CLI_BIN" cloudflare status --context "$PROJECT/$ENVN" --config "$cfg" --json) || die "status after step 3 resume"
+if jq -e --arg cur "$step3_new_id" '.current.id == $cur and .previous == null and .management == "managed"' <<<"$st3_done" >/dev/null; then
+  pass "step 3 resume cleared previous record and kept replacement active"
+else
+  fail "status after step 3 resume" "$st3_done"
+fi
+child_id="$step3_new_id"
+
+# 4. Rotate with a protected agent token: held install -> approve -> resume deletes old token and
+#    holds separate retirement acknowledgement -> approve -> verify exact 2 approvals for rotation.
+prot_st0=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json) || die "initial protected status"
+prot_old_id=$(jq -er '.current.id' <<<"$prot_st0") || die "read protected initial token ID"
+ap_before=$("$BIN" approvals --project "$prot_proj" -e prot --config "$cfg" --json | jq 'length') || die "count approvals before protected rotate"
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 4 protected rotate"
+p_rot=$("$CF_CLI_BIN" cloudflare rotate --context "$prot_proj/prot" --config "$cfg_bot" --confirm "$prot_proj/prot" --json 2>"$work/prot-rot.err"); code=$?
+expect_code "protected rotate installation returns exitHeld (3)" 3 "$code" "$p_rot$(cat "$work/prot-rot.err")"
+p_inst_ap=$(jq -er '.held_approval_id' <<<"$p_rot") || die "read protected rotate install approval ID"
+prot_st_held=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json) || die "protected status while install held"
+if jq -e --arg old "$prot_old_id" '.current.id == $old and .previous == null' <<<"$prot_st_held" >/dev/null; then
+  pass "held rotation installation preserved active credential unchanged"
+else
+  fail "protected status while install held" "$prot_st_held"
+fi
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "calls after held protected rotate"
+if jq -e '([.[] | select(.Operation == "tokens_create")] | length == 1) and ([.[] | select(.Operation == "tokens_delete")] | length == 0)' <<<"$calls" >/dev/null; then
+  pass "held rotation installation performed zero early deletions"
+else
+  fail "calls after held protected rotate" "$calls"
+fi
+
+out=$("$BIN" approve "$p_inst_ap" --project "$prot_proj" -e prot --config "$cfg" 2>&1); code=$?
+expect_code "approve protected rotation installation" 0 "$code" "$out"
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 4 resume"
+p_res1=$("$CF_CLI_BIN" cloudflare rotate --context "$prot_proj/prot" --config "$cfg_bot" --resume --json 2>"$work/prot-res1.err"); code=$?
+expect_code "protected rotate resume holds retirement acknowledgement (exit 3)" 3 "$code" "$p_res1$(cat "$work/prot-res1.err")"
+p_ret_ap=$(jq -er '.held_approval_id' <<<"$p_res1") || die "read protected retirement approval ID"
+[ "$p_ret_ap" != "$p_inst_ap" ] || die "retirement approval ID must differ from install approval ID"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "calls after step 4 resume"
+if jq -e --arg old "$prot_old_id" '([.[] | select(.Operation == "tokens_create")] | length == 0) and ([.[] | select(.Operation == "tokens_delete" and .TokenID == $old)] | length == 1)' <<<"$calls" >/dev/null; then
+  pass "protected resume verified replacement, deleted previous token once, and held acknowledgement"
+else
+  fail "calls after step 4 resume" "$calls"
+fi
+prot_st_ack=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json) || die "protected status while retirement ack held"
+if jq -e --arg old "$prot_old_id" '.previous.id == $old and .current.id != $old and all(.checks[]; .state == "ok")' <<<"$prot_st_ack" >/dev/null; then
+  pass "held retirement acknowledgement kept previous record until approved"
+else
+  fail "protected status while retirement ack held" "$prot_st_ack"
+fi
+
+out=$("$BIN" approve "$p_ret_ap" --project "$prot_proj" -e prot --config "$cfg" 2>&1); code=$?
+expect_code "approve protected retirement acknowledgement" 0 "$code" "$out"
+
+p_res2=$("$CF_CLI_BIN" cloudflare rotate --context "$prot_proj/prot" --config "$cfg_bot" --resume --json 2>"$work/prot-res2.err"); code=$?
+expect_code "protected rotate final resume succeeds" 0 "$code" "$p_res2$(cat "$work/prot-res2.err")"
+prot_st_done=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json) || die "protected status after rotation"
+ap_after=$("$BIN" approvals --project "$prot_proj" -e prot --config "$cfg" --json | jq 'length') || die "count approvals after protected rotate"
+expect_eq "protected rotation created exactly two approvals" "$((ap_before + 2))" "$ap_after"
+if jq -e '.previous == null and .management == "managed"' <<<"$prot_st_done" >/dev/null; then
+  pass "protected rotation completed cleanly with exact two-approval count"
+else
+  fail "protected status after rotation" "$prot_st_done"
+fi
+
+# 5. Reject another retirement acknowledgement after provider deletion; confirm Previous remains
+#    and active credential works; resume with verified receipt (zero DELETE, zero POST) and approve.
+s5_old_id=$(jq -er '.current.id' <<<"$prot_st_done") || die "read step 5 initial token ID"
+s5_rot=$("$CF_CLI_BIN" cloudflare rotate --context "$prot_proj/prot" --config "$cfg_bot" --confirm "$prot_proj/prot" --json 2>"$work/s5-rot.err"); code=$?
+expect_code "step 5 protected rotate install returns exitHeld (3)" 3 "$code" "$s5_rot$(cat "$work/s5-rot.err")"
+s5_inst_ap=$(jq -er '.held_approval_id' <<<"$s5_rot") || die "read step 5 install approval ID"
+out=$("$BIN" approve "$s5_inst_ap" --project "$prot_proj" -e prot --config "$cfg" 2>&1); code=$?
+expect_code "approve step 5 install" 0 "$code" "$out"
+
+s5_res1=$("$CF_CLI_BIN" cloudflare rotate --context "$prot_proj/prot" --config "$cfg_bot" --resume --json 2>"$work/s5-res1.err"); code=$?
+expect_code "step 5 resume holds first retirement acknowledgement (exit 3)" 3 "$code" "$s5_res1$(cat "$work/s5-res1.err")"
+s5_ret_ap1=$(jq -er '.held_approval_id' <<<"$s5_res1") || die "read step 5 first retirement approval ID"
+out=$("$BIN" reject "$s5_ret_ap1" --project "$prot_proj" -e prot --config "$cfg" 2>&1); code=$?
+expect_code "human admin rejects first retirement acknowledgement" 0 "$code" "$out"
+
+s5_st_rej=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json) || die "status after rejected retirement ack"
+if jq -e --arg old "$s5_old_id" '.previous.id == $old and .current.id != $old and all(.checks[]; .state == "ok")' <<<"$s5_st_rej" >/dev/null; then
+  pass "rejected retirement acknowledgement preserved Previous while replacement remained active"
+else
+  fail "status after rejected retirement ack" "$s5_st_rej"
+fi
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 5 receipt resume"
+s5_res2=$("$CF_CLI_BIN" cloudflare rotate --context "$prot_proj/prot" --config "$cfg_bot" --resume --json 2>"$work/s5-res2.err"); code=$?
+expect_code "step 5 resume submits replacement retirement acknowledgement (exit 3)" 3 "$code" "$s5_res2$(cat "$work/s5-res2.err")"
+s5_ret_ap2=$(jq -er '.held_approval_id' <<<"$s5_res2") || die "read step 5 replacement retirement approval ID"
+[ "$s5_ret_ap2" != "$s5_ret_ap1" ] || die "replacement retirement approval ID must be new"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "calls after step 5 receipt resume"
+if jq -e '([.[] | select(.Operation == "tokens_create")] | length == 0) and ([.[] | select(.Operation == "tokens_delete")] | length == 0)' <<<"$calls" >/dev/null; then
+  pass "rejected retirement resume reused verified local deletion receipt with zero provider DELETE or POST"
+else
+  fail "unexpected provider mutations on rejected retirement resume" "$calls"
+fi
+
+out=$("$BIN" approve "$s5_ret_ap2" --project "$prot_proj" -e prot --config "$cfg" 2>&1); code=$?
+expect_code "approve replacement retirement acknowledgement" 0 "$code" "$out"
+s5_res3=$("$CF_CLI_BIN" cloudflare rotate --context "$prot_proj/prot" --config "$cfg_bot" --resume --json 2>"$work/s5-res3.err"); code=$?
+expect_code "step 5 final resume succeeds" 0 "$code" "$s5_res3$(cat "$work/s5-res3.err")"
+s5_st_done=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json) || die "status after step 5 completion"
+if jq -e '.previous == null and .management == "managed"' <<<"$s5_st_done" >/dev/null; then
+  pass "step 5 replacement acknowledgement cleared Previous cleanly"
+else
+  fail "status after step 5 completion" "$s5_st_done"
+fi
+
+# 6. Separate isolated fixture with no local attempt evidence and an already-deleted previous token:
+#    resume from another CLI profile refuses automatic clear, --mark-retired clears only matching
+#    previous ID with zero provider DELETE, and a subsequent rotation succeeds.
+mark_st0=$("$CF_CLI_BIN" cloudflare status --context "$mark_proj/mark" --config "$cfg" --json) || die "initial mark fixture status"
+mark_old_id=$(jq -er '.current.id' <<<"$mark_st0") || die "read initial mark token ID"
+
+curl_local -f -X POST -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg a "$acct_id" '{operation:"tokens_delete", account_id:$a, phase:"before", mode:"status", status:403}')" \
+  "http://$addr/_fake/faults" >/dev/null || die "arm 403 delete fault for step 6 fixture"
+m_rot=$("$CF_CLI_BIN" cloudflare rotate --context "$mark_proj/mark" --config "$cfg" --confirm "$mark_proj/mark" --json 2>"$work/mark-rot.err"); code=$?
+expect_code "step 6 rotate stops with pending retirement on delete refusal" 1 "$code" "$m_rot$(cat "$work/mark-rot.err")"
+mark_st_pend=$("$CF_CLI_BIN" cloudflare status --context "$mark_proj/mark" --config "$cfg" --json) || die "mark status while pending"
+mark_cur_id=$(jq -er '.current.id' <<<"$mark_st_pend") || die "read mark current token ID"
+expect_eq "step 6 pending previous ID" "$mark_old_id" "$(jq -er '.previous.id' <<<"$mark_st_pend")"
+
+# Simulate out-of-band deletion of mark_old_id and a second machine/profile with no local attempt evidence.
+rm_payload=$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback" --arg a "$acct_id" --arg id "$mark_old_id" '{
+  client_id: $cid,
+  grant_id: "grant-138-rm",
+  redirect_uri: $cb,
+  scopes: ["account-settings.read","zone.read","account-api-tokens.write","argotunnel.write","dns.write","offline_access"],
+  accounts: [$a],
+  remove_token_fixtures: [{account_id: $a, id: $id}]
+}') || die "build remove_token_fixtures payload"
+curl_local -f -X POST -H 'Content-Type: application/json' -d "$rm_payload" "http://$addr/_fake/oauth" >/dev/null || die "remove previous token out-of-band"
+
+other_state="$work/state-other-profile"
+cp -a "$KEDGR_E2E_CLOUDFLARE_STATE_DIR" "$other_state" || die "copy OAuth session to second profile"
+rm -rf "$other_state/attempts" "$KEDGR_E2E_CLOUDFLARE_STATE_DIR/attempts"
+cfg_other="$work/config-other.json"
+cp "$cfg" "$cfg_other" || die "copy CLI config for second profile"
+chmod 600 "$cfg_other"
+
+other_plain=$(KEDGR_E2E_CLOUDFLARE_STATE_DIR="$other_state" "$CF_CLI_BIN" cloudflare rotate --context "$mark_proj/mark" --config "$cfg_other" --resume 2>"$work/other-plain.err"); code=$?
+expect_code "second-profile plain --resume refuses automatic clear of absent previous token" 1 "$code" "$other_plain$(cat "$work/other-plain.err")"
+if grep -q -- "--mark-retired $mark_old_id" <<<"$other_plain"; then
+  pass "second-profile plain --resume guided operator to explicit --mark-retired"
+else
+  fail "missing --mark-retired guidance in second-profile resume" "$other_plain"
+fi
+
+other_cur=$(KEDGR_E2E_CLOUDFLARE_STATE_DIR="$other_state" "$CF_CLI_BIN" cloudflare rotate --context "$mark_proj/mark" --config "$cfg_other" --resume --mark-retired "$mark_cur_id" --confirm "$mark_proj/mark" --json 2>"$work/other-cur.err"); code=$?
+expect_code "--mark-retired rejects active current token ID" 1 "$code" "$other_cur$(cat "$work/other-cur.err")"
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before --mark-retired"
+other_ack=$(KEDGR_E2E_CLOUDFLARE_STATE_DIR="$other_state" "$CF_CLI_BIN" cloudflare rotate --context "$mark_proj/mark" --config "$cfg_other" --resume --mark-retired "$mark_old_id" --confirm "$mark_proj/mark" --json 2>"$work/other-ack.err"); code=$?
+expect_code "explicit --mark-retired clears absent previous ID from another profile" 0 "$code" "$other_ack$(cat "$work/other-ack.err")"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after --mark-retired"
+if jq -e '([.[] | select(.Operation == "tokens_create")] | length == 0) and ([.[] | select(.Operation == "tokens_delete")] | length == 0)' <<<"$calls" >/dev/null; then
+  pass "explicit --mark-retired cleared previous record with zero provider DELETE or POST"
+else
+  fail "unexpected provider mutations during --mark-retired" "$calls"
+fi
+
+mark_st_cleared=$("$CF_CLI_BIN" cloudflare status --context "$mark_proj/mark" --config "$cfg" --json) || die "mark status after --mark-retired"
+if jq -e --arg cur "$mark_cur_id" '.current.id == $cur and .previous == null and .management == "managed"' <<<"$mark_st_cleared" >/dev/null; then
+  pass "previous record cleared while active credential stayed intact"
+else
+  fail "mark status after --mark-retired" "$mark_st_cleared"
+fi
+
+m_rot2=$("$CF_CLI_BIN" cloudflare rotate --context "$mark_proj/mark" --config "$cfg" --confirm "$mark_proj/mark" --json 2>"$work/mark-rot2.err"); code=$?
+expect_code "subsequent rotation succeeds after --mark-retired" 0 "$code" "$m_rot2$(cat "$work/mark-rot2.err")"
+if jq -e '.outcome_state == "rotated" and .retirement_pending == false' <<<"$m_rot2" >/dev/null; then
+  pass "fixture rotated again cleanly after --mark-retired"
+else
+  fail "subsequent rotation outcome after --mark-retired" "$m_rot2"
+fi
+
+# 7 through 9 (disconnect) will be added here in Slice B7 part 3.
 
 # 10. Doctor and monitoring against active, near-expiry, disabled, and unavailable
 #     fixture credentials, waiting for observed check events (never sleeps).
@@ -364,7 +688,8 @@ patch_managed_token() {
   curl_local -f -X POST -H 'Content-Type: application/json' -d "$body" "http://$addr/_fake/oauth" >/dev/null
 }
 
-wait_for "monitor observes active cloudflare_token check" monitor_eval_reached 0 "ok" "accepted" || die "monitor did not observe ok cloudflare_token"
+eval_before=$(monitor_eval_count)
+wait_for "monitor observes active cloudflare_token check" monitor_eval_reached "$eval_before" "ok" "accepted" || die "monitor did not observe ok cloudflare_token"
 pass "monitoring observed active managed cloudflare_token check"
 
 doc_active=$(adm doctor --json 2>"$work/doc-active.err"); code=$?
