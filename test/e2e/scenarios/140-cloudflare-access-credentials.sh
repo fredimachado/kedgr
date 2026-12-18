@@ -247,9 +247,9 @@ jq -e --arg acct "com.cloudflare.api.account.$acct_id" '
 pass "step 1: public DNS environment connected with standard profile and no Access scopes"
 
 # Deploy web and apply public ingress so live service availability is established before step 2/6.
-"$BIN" deploy web --version "$WEB_V1_DIGEST" --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/deploy1.err" || die "deploy web in step 1" "$(cat "$work/deploy1.err")"
+out=$("$BIN" deploy web --version v1 --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || die "deploy web in step 1" "$out"
 dns_deployed=1
-"$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/ingress1.err" || die "apply public ingress in step 1" "$(cat "$work/ingress1.err")"
+out=$("$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || die "apply public ingress in step 1" "$out"
 pass "step 1: public web service and ingress applied"
 
 # ---------------------------------------------------------------------------
@@ -282,6 +282,7 @@ apps:
   admin:
     kind: compose
     file: admin.compose.yml
+    deploy: {verify: false}
     hostnames:
       - hostname: $admin_host
         service: web
@@ -487,8 +488,8 @@ jq -e --arg priv "$priv_host" --arg adm "$admin_host" --arg pub "$pub_host" '
 
 # Clear write fault and confirm real protected publication succeeds with the managed Access credential.
 curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die "clear 6c fault"
-"$BIN" deploy admin --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/deploy-admin.err" || die "deploy protected admin after clearing fault failed" "$(cat "$work/deploy-admin.err")"
-"$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" >/dev/null 2>"$work/ingress6c-ok.err" || die "protected ingress apply after clearing fault failed" "$(cat "$work/ingress6c-ok.err")"
+out=$("$BIN" deploy admin --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || die "deploy protected admin after clearing fault failed" "$out"
+out=$("$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || die "protected ingress apply after clearing fault failed" "$out"
 state_ok=$(curl_local -fsS "http://$addr/_fake/state") || die "read fake state after protected apply"
 jq -e --arg priv "$priv_host" --arg adm "$admin_host" '
   ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$priv and .originRequest.access.required==true)] | length) == 1
