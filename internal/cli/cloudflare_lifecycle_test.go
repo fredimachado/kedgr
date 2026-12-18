@@ -1015,3 +1015,214 @@ func TestCloudflareStatusReportsLocalAuthProviderCheckAndRequiredPermissions(t *
 		}
 	})
 }
+
+func TestCloudflareStatusClassifiesAllAgentCheckStates(t *testing.T) {
+	const (
+		accountID = "acct-shop"
+		zoneID    = "zone-shop-1"
+		tokID     = "tok-state-1"
+	)
+	policy := cloudflare.CredentialPolicy{
+		AccountID: accountID,
+		Policies: []cloudflare.Policy{
+			{Resource: "com.cloudflare.api.account." + accountID, GroupIDs: []string{cftest.TunnelWriteGroupID}},
+			{Resource: "com.cloudflare.api.account.zone." + zoneID, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+		},
+	}
+
+	cases := []struct {
+		state              string
+		checks             []cloudflare.CapabilityCheck
+		wantVerifyBucket   string // "verified", "missing", "unchecked"
+		wantDiscrepancy    bool
+		wantManagement     string
+		wantActionRequired string
+		wantRecoverySub    string
+	}{
+		{
+			state: "ok",
+			checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: tokID, State: "ok"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			},
+			wantVerifyBucket:   "verified",
+			wantDiscrepancy:    false,
+			wantManagement:     "managed",
+			wantActionRequired: "",
+		},
+		{
+			state: "refused",
+			checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: tokID, State: "refused"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			},
+			wantVerifyBucket:   "missing",
+			wantDiscrepancy:    false,
+			wantManagement:     "credential_refused",
+			wantActionRequired: "reinstall",
+			wantRecoverySub:    "kedgr cloudflare rotate --context shop/prod",
+		},
+		{
+			state: "missing",
+			checks: []cloudflare.CapabilityCheck{
+				// Real agent returns only verify:missing when the secret is absent on the agent.
+				{Kind: "verify", ResourceID: tokID, State: "missing"},
+			},
+			wantVerifyBucket:   "unchecked",
+			wantDiscrepancy:    false,
+			wantManagement:     "credential_missing_on_agent",
+			wantActionRequired: "reinstall",
+			wantRecoverySub:    "kedgr cloudflare connect --context shop/prod",
+		},
+		{
+			state: "invalid",
+			checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: tokID, State: "invalid"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			},
+			wantVerifyBucket:   "unchecked",
+			wantDiscrepancy:    true,
+			wantManagement:     "metadata_mismatch",
+			wantActionRequired: "",
+			wantRecoverySub:    "kedgr cloudflare connect --context shop/prod",
+		},
+		{
+			state: "unavailable",
+			checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: tokID, State: "unavailable"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			},
+			wantVerifyBucket:   "unchecked",
+			wantDiscrepancy:    false,
+			wantManagement:     "unavailable_readback",
+			wantActionRequired: "",
+			wantRecoverySub:    "kedgr cloudflare status --context shop/prod",
+		},
+		{
+			state: "unchecked",
+			checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: tokID, State: "unchecked"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			},
+			wantVerifyBucket:   "unchecked",
+			wantDiscrepancy:    false,
+			wantManagement:     "unavailable_readback",
+			wantActionRequired: "",
+			wantRecoverySub:    "kedgr cloudflare status --context shop/prod",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.state, func(t *testing.T) {
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			agent.credential = api.CloudflareCredentialStatus{
+				Project:          "shop",
+				Environment:      "prod",
+				Mode:             "managed",
+				SecretName:       "CF_TOKEN",
+				AppliedAccountID: accountID,
+				Revision:         1,
+				AttemptID:        "0123456789abcdef0123456789abcdef",
+				Current: &api.CloudflareTokenMetadata{
+					ID: tokID, Name: "kedgr-shop-prod-1", AccountID: accountID, ClientID: "c1",
+					ZoneIDs: []string{zoneID}, Policy: policy, CreatedAt: time.Now().UTC(),
+				},
+				Checks: tc.checks,
+			}
+			t.Setenv("KEDGR_ENV", "")
+			cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+				"shop": {"prod": agent.server.URL},
+			})
+			t.Setenv("KEDGR_CONFIG", cfg)
+			_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+			t.Chdir(t.TempDir())
+
+			target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+				selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := cloudflareEnvironmentStatus(context.Background(), target)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			inVerified := slices.Contains(res.Verified, "token:verify")
+			inMissing := slices.Contains(res.Missing, "token:verify")
+			inUnchecked := slices.Contains(res.Unchecked, "token:verify")
+			switch tc.wantVerifyBucket {
+			case "verified":
+				if !inVerified || inMissing || inUnchecked {
+					t.Fatalf("state %s: expected token:verify in Verified only, got verified=%v missing=%v unchecked=%v", tc.state, res.Verified, res.Missing, res.Unchecked)
+				}
+			case "missing":
+				if inVerified || !inMissing || inUnchecked {
+					t.Fatalf("state %s: expected token:verify in Missing only, got verified=%v missing=%v unchecked=%v", tc.state, res.Verified, res.Missing, res.Unchecked)
+				}
+			case "unchecked":
+				if inVerified || inMissing || !inUnchecked {
+					t.Fatalf("state %s: expected token:verify in Unchecked only, got verified=%v missing=%v unchecked=%v", tc.state, res.Verified, res.Missing, res.Unchecked)
+				}
+			}
+
+			if tc.state == "missing" {
+				if len(res.Missing) != 0 || !slices.Contains(res.Unchecked, "tunnel:read") || !slices.Contains(res.Unchecked, "zone:"+zoneID+":read") {
+					t.Fatalf("missing secret must leave all read rights unchecked and none missing: verified=%v missing=%v unchecked=%v", res.Verified, res.Missing, res.Unchecked)
+				}
+			}
+
+			hasDisc := len(res.metadataDiscrepancies) > 0
+			if hasDisc != tc.wantDiscrepancy {
+				t.Fatalf("state %s: metadataDiscrepancies=%v, wantDiscrepancy=%v", tc.state, res.metadataDiscrepancies, tc.wantDiscrepancy)
+			}
+			if res.Management != tc.wantManagement {
+				t.Fatalf("state %s: Management=%q, want %q", tc.state, res.Management, tc.wantManagement)
+			}
+			if res.status.ActionRequired != tc.wantActionRequired {
+				t.Fatalf("state %s: ActionRequired=%q, want %q", tc.state, res.status.ActionRequired, tc.wantActionRequired)
+			}
+			if tc.wantRecoverySub != "" && !strings.Contains(strings.Join(res.Recovery, " "), tc.wantRecoverySub) {
+				t.Fatalf("state %s: Recovery=%v, want substring %q", tc.state, res.Recovery, tc.wantRecoverySub)
+			}
+		})
+	}
+
+	t.Run("missing manual secret on applied ingress recommends kedgr secret set", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:          "shop",
+			Environment:      "prod",
+			Mode:             "missing",
+			SecretName:       "CF_TOKEN",
+			AppliedAccountID: accountID,
+			Dependencies:     []string{"ingress"},
+		}
+		t.Setenv("KEDGR_ENV", "")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": agent.server.URL},
+		})
+		t.Setenv("KEDGR_CONFIG", cfg)
+		_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+		t.Chdir(t.TempDir())
+
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := cloudflareEnvironmentStatus(context.Background(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Management != "credential_missing_on_agent" || !strings.Contains(strings.Join(res.Recovery, " "), "kedgr secret set CF_TOKEN") {
+			t.Fatalf("missing manual secret on applied ingress: management=%q recovery=%v", res.Management, res.Recovery)
+		}
+	})
+}

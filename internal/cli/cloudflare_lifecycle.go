@@ -98,7 +98,7 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 	case "manual":
 		populateManualEnvironmentStatus(ctx, agentHTTP, target.agent, &res, st, targetRef, pendingApprovalID)
 	default:
-		populateMissingEnvironmentStatus(&res, targetRef, pendingApprovalID, len(attempts))
+		populateMissingEnvironmentStatus(&res, st, targetRef, pendingApprovalID, len(attempts))
 	}
 
 	return res, nil
@@ -135,11 +135,12 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	res.Required = required
 
 	// Classify live agent GET checks (read access only). Only an explicit refusal
-	// (or missing stored secret) counts as a missing right; invalid provider data
-	// leaves the right unchecked and records a fixed metadata discrepancy.
+	// counts as a missing permission; missing means the stored secret is absent on
+	// the agent so Cloudflare was never asked; invalid records a fixed discrepancy.
 	checkByKey := make(map[string]cloudflare.CapabilityCheck, len(st.Checks))
 	hasUnavailable := false
 	hasInvalid := false
+	hasMissing := false
 	hasRefusal := false
 	for _, ch := range st.Checks {
 		key := ch.Kind
@@ -149,8 +150,10 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		checkByKey[key] = ch
 		switch ch.State {
 		case "ok":
-		case "refused", "missing":
+		case "refused":
 			hasRefusal = true
+		case "missing":
+			hasMissing = true
 		case "invalid":
 			hasInvalid = true
 		default:
@@ -166,7 +169,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		switch ch.State {
 		case "ok":
 			res.Verified = append(res.Verified, perm)
-		case "refused", "missing":
+		case "refused":
 			res.Missing = append(res.Missing, perm)
 		case "invalid":
 			res.Unchecked = append(res.Unchecked, perm)
@@ -215,7 +218,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 
 	// Derive distinct management state, reconciled action_required, and recovery steps.
 	switch {
-	case st.Previous != nil && (hasRefusal || hasInvalid || providerFailed):
+	case st.Previous != nil && (hasRefusal || hasMissing || hasInvalid || providerFailed):
 		res.Management = "active_replacement_verification_failed"
 		res.status.ActionRequired = "verify_replacement"
 		res.Recovery = append(res.Recovery, "verify replacement credential before retiring "+st.Previous.ID)
@@ -231,6 +234,10 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		res.Management = "pending_approval"
 		res.status.ActionRequired = ""
 		res.Recovery = append(res.Recovery, fmt.Sprintf("approve %s and run kedgr cloudflare connect --context %s --resume", pendingApprovalID, targetRef))
+	case hasMissing:
+		res.Management = "credential_missing_on_agent"
+		res.status.ActionRequired = "reinstall"
+		res.Recovery = append(res.Recovery, "reinstall missing Cloudflare credential on agent: kedgr cloudflare connect --context "+targetRef)
 	case hasRefusal:
 		res.Management = "credential_refused"
 		res.status.ActionRequired = "reinstall"
@@ -541,8 +548,9 @@ func populateManualEnvironmentStatus(ctx context.Context, agentHTTP *http.Client
 	}
 }
 
-func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, targetRef, pendingApprovalID string, attemptCount int) {
+func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string, attemptCount int) {
 	res.Authentication = "none"
+	res.AccountID = st.AppliedAccountID
 	switch {
 	case pendingApprovalID != "":
 		res.Management = "pending_approval"
@@ -550,6 +558,9 @@ func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, targetRe
 	case attemptCount > 0:
 		res.Management = "unfinished_attempt"
 		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef+" --resume")
+	case st.SecretName != "" && slices.Contains(st.Dependencies, "ingress"):
+		res.Management = "credential_missing_on_agent"
+		res.Recovery = append(res.Recovery, fmt.Sprintf("restore missing manual secret on agent: kedgr secret set %s --context %s (or connect with kedgr cloudflare connect --context %s)", st.SecretName, targetRef, targetRef))
 	default:
 		res.Management = "missing"
 		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef)
