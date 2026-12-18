@@ -275,18 +275,18 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	}
 	connectResumeCmd := "kedgr cloudflare connect --context " + wantConfirm + " --resume"
 	attempt, outcome, err := issueAndInstallCloudflareCredential(ctx, rt, grant.AccessToken, agentHTTP, target, targetKey, attemptDir, cloudflareIssueRequest{
-		action:           plan.Action,
-		resumeCmd:        connectResumeCmd,
+		action:            plan.Action,
+		resumeCmd:         connectResumeCmd,
 		secretName:        plan.SecretName,
 		accountID:         plan.Account.ID,
 		zoneIDs:           slices.Clone(plan.Required.ZoneIDs),
 		accessPermissions: plan.accessPermissions,
 		policy:            plan.Policy,
-		expiresAt:        plan.ExpiresAt,
-		expectedRevision: freshStatus.Revision,
-		previousTokenID:  prevTokenID,
-		keepAttemptOnOK:  keepAttemptOnOK,
-		tunnelName:       target.loaded.Manifest.TunnelName(target.agent.Env),
+		expiresAt:         plan.ExpiresAt,
+		expectedRevision:  freshStatus.Revision,
+		previousTokenID:   prevTokenID,
+		keepAttemptOnOK:   keepAttemptOnOK,
+		tunnelName:        target.loaded.Manifest.TunnelName(target.agent.Env),
 	}, secrets)
 	if err != nil || outcome.State == "held" || plan.Action != "replace" {
 		return outcome, err
@@ -338,23 +338,23 @@ func issueAndInstallCloudflareCredential(
 	}
 	tokenName := cloudflareTokenName(target.agent.Project, target.agent.Env, attemptID)
 	attempt := cloudflareAttempt{
-		Version:          cloudflareAttemptVersion,
-		ID:               attemptID,
-		Action:           req.action,
-		Phase:            cloudflareAttemptPhaseInit,
-		ClientID:         rt.ClientID,
-		TargetKey:        targetKey,
-		Project:          target.agent.Project,
-		Environment:      target.agent.Env,
-		SecretName:       req.secretName,
-		Name:             tokenName,
-		AccountID:        req.accountID,
+		Version:           cloudflareAttemptVersion,
+		ID:                attemptID,
+		Action:            req.action,
+		Phase:             cloudflareAttemptPhaseInit,
+		ClientID:          rt.ClientID,
+		TargetKey:         targetKey,
+		Project:           target.agent.Project,
+		Environment:       target.agent.Env,
+		SecretName:        req.secretName,
+		Name:              tokenName,
+		AccountID:         req.accountID,
 		ExpectedRevision:  req.expectedRevision,
 		AccessPermissions: req.accessPermissions,
 		Policy:            req.policy,
-		StartedAt:        time.Now().UTC(),
-		ExpiresAt:        req.expiresAt,
-		PreviousTokenID:  req.previousTokenID,
+		StartedAt:         time.Now().UTC(),
+		ExpiresAt:         req.expiresAt,
+		PreviousTokenID:   req.previousTokenID,
 	}
 	if err := cloudflareWriteAttempt(attemptDir, attempt); err != nil {
 		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "failed", "", cloudflareOutcome{}),

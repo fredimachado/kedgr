@@ -398,17 +398,17 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 
 	// Step 5: Reuse B6's issuance and single-request installation path.
 	attempt, installOutcome, installErr := issueAndInstallCloudflareCredential(ctx, rt, grant.AccessToken, agentHTTP, target, targetKey, attemptDir, cloudflareIssueRequest{
-		action:           "rotate",
-		resumeCmd:        "kedgr cloudflare rotate --context " + wantConfirm + " --resume",
+		action:            "rotate",
+		resumeCmd:         "kedgr cloudflare rotate --context " + wantConfirm + " --resume",
 		secretName:        st.SecretName,
 		accountID:         cur.AccountID,
 		zoneIDs:           slices.Clone(cur.ZoneIDs),
 		accessPermissions: plan.accessPermissions,
 		policy:            reproduced,
-		expiresAt:        nil,
-		expectedRevision: freshStatus.Revision,
-		previousTokenID:  cur.ID,
-		keepAttemptOnOK:  true,
+		expiresAt:         nil,
+		expectedRevision:  freshStatus.Revision,
+		previousTokenID:   cur.ID,
+		keepAttemptOnOK:   true,
 	}, secrets)
 	if installErr != nil || installOutcome.State == "held" {
 		return plan, installOutcome, installErr
