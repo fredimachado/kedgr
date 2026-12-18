@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
+	"net/http"
 	"net/url"
 	"slices"
 	"sync"
@@ -112,16 +113,27 @@ func askRegistry(ctx context.Context, c Config, s *state.Store, host string, reg
 	return credentialAnswer{verdict: credentialAccepted}
 }
 
+// cloudflareHTTP returns an HTTP client for Cloudflare API requests that never follows redirects,
+// preventing credential-bearing requests from being forwarded to another server.
+func (c Config) cloudflareHTTP() *http.Client {
+	client := c.outboundHTTP()
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client
+}
+
 // askCloudflare asks Cloudflare about the API token of managed ingress.
 func askCloudflare(ctx context.Context, c Config, s *state.Store, ingress state.IngressState) credentialAnswer {
-	info, value, err := s.Secret(ctx, ingress.APITokenSecret)
+	info, value, err := s.CloudflareSecret(ctx, ingress.APITokenSecret)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (info.Registry != "" || len(value) == 0) {
 		return credentialAnswer{verdict: credentialMissing}
 	}
 	if err != nil {
 		return credentialAnswer{verdict: credentialUnasked, reason: "secret unavailable"}
 	}
-	cf := &cloudflare.Client{BaseURL: c.CloudflareAPIURL, Token: string(value), HTTP: c.outboundHTTP()}
+	cf := &cloudflare.Client{BaseURL: c.CloudflareAPIURL, Token: string(value), HTTP: c.cloudflareHTTP()}
 	st, err := cf.TokenStatus(ctx, ingress.AccountID)
 	switch {
 	case err == nil && st.Status == "active":

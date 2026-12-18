@@ -36,6 +36,7 @@ const (
 	errCloudflareSecret      Refusal = "Cloudflare API token secret unavailable"
 	errCloudflareToken       Refusal = "Cloudflare token check failed"
 	errCloudflareUnavailable Refusal = "Cloudflare unavailable"
+	errCloudflareReconnect   Refusal = "managed Cloudflare credential does not cover the required account or zones; run kedgr cloudflare connect"
 	errTunnelForeign         Refusal = "tunnel is managed by another hosted environment"
 	errTunnelNotRemote       Refusal = "tunnel is not remotely managed"
 	errIngressConflict       Refusal = "ingress hostname conflict"
@@ -78,7 +79,7 @@ func PublicMessage(s string) bool {
 	case errAccessTeam, errAccessAppsPermission, errAccessOrganizationsPermission, errAccessUnavailable, errAccessConflict, errAccessUpdate, errAccessRevoke:
 		return true
 	case compensationIntents, compensationChanged, compensationUpdate, compensationHealth, compensationRemove, compensationFailed, "invalid project or network", errNoMigration, errSourceMissing, errNoRevertCommand, errSourceImage, errSourceNotPinned, errTargetMissing, errNoEarlierRelease, errRevertCompose, errReleaseRetired, errNewerRelease, errBadRevertCommand, errAdminRequired, errNotRecovering, errResolveAdmin,
-		errReplaceAdmin, errCloudflareSecret, errCloudflareToken, errCloudflareUnavailable, errTunnelNotRemote, errTunnelForeign, errIngressConflict, errIngressPublish, errIngressNotConfigured, errTunnelToken, errTunnelTokenRemoval, errConnectorRemoval, errIngressState,
+		errReplaceAdmin, errCloudflareSecret, errCloudflareToken, errCloudflareUnavailable, errCloudflareReconnect, errTunnelNotRemote, errTunnelForeign, errIngressConflict, errIngressPublish, errIngressNotConfigured, errTunnelToken, errTunnelTokenRemoval, errConnectorRemoval, errIngressState,
 		errIngressNotApplied, errIngressChanged, errConnectorReplace, errConnectorReplaceRecovery,
 		errRoleModeSwitch, errBoundService, errAdoptRoleMode, errUnitRemove,
 		"service identity changed during rollout", "service changed after verification",

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"time"
 
@@ -21,16 +22,64 @@ import (
 // maxConflictEvents bounds how many conflicts an operation records as events.
 const maxConflictEvents = 10
 
-// cloudflareClient builds an API client from the named workload secret.
+// cloudflareClient builds an API client from the named Cloudflare secret, including managed credentials,
+// and refuses credential-bearing HTTP redirects.
 func (c *Controller) cloudflareClient(ctx context.Context, tokenSecret string) (*cloudflare.Client, error) {
 	if c.Store == nil {
 		return nil, errCloudflareSecret
 	}
-	info, value, err := c.Store.Secret(ctx, tokenSecret)
+	info, value, err := c.Store.CloudflareSecret(ctx, tokenSecret)
 	if err != nil || info.Registry != "" || len(value) == 0 {
 		return nil, errCloudflareSecret
 	}
-	return &cloudflare.Client{BaseURL: c.CloudflareURL, Token: string(value), HTTP: c.CloudflareHTTP}, nil
+	client := &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	if c.CloudflareHTTP != nil {
+		cp := *c.CloudflareHTTP
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &cp
+	}
+	return &cloudflare.Client{
+		BaseURL: c.CloudflareURL,
+		Token:   string(value),
+		HTTP:    client,
+	}, nil
+}
+
+// managedCloudflareScope describes the account and exact zone set authorized for an active managed Cloudflare credential.
+// When managed is false, the credential is external/manual and no managed-policy boundary applies.
+type managedCloudflareScope struct {
+	managed   bool
+	accountID string
+	zones     map[string]bool
+}
+
+func (c *Controller) managedCloudflareScopeFor(ctx context.Context, secretName string) (managedCloudflareScope, error) {
+	if c.Store == nil {
+		return managedCloudflareScope{}, errors.New("state unavailable")
+	}
+	cred, err := c.Store.CloudflareCredential(ctx)
+	if err != nil {
+		return managedCloudflareScope{}, err
+	}
+	if cred.Current == nil || cred.SecretName != secretName {
+		return managedCloudflareScope{}, nil
+	}
+	zoneIDs, err := cred.Current.Policy.Zones()
+	if err != nil {
+		return managedCloudflareScope{}, err
+	}
+	zones := make(map[string]bool, len(zoneIDs))
+	for _, z := range zoneIDs {
+		zones[z] = true
+	}
+	return managedCloudflareScope{
+		managed:   true,
+		accountID: cred.Current.AccountID,
+		zones:     zones,
+	}, nil
 }
 
 // ingressTarget is the configuration an ingress run acts on: the manifest's, or the stored one when the run removes
@@ -41,6 +90,7 @@ type ingressTarget struct {
 	secret     string
 	tunnelName string
 	dns        bool
+	managed    managedCloudflareScope
 	cf         *cloudflare.Client
 	tunnel     *cloudflare.Tunnel         // nil when the tunnel does not exist yet
 	access     *manifest.CloudflareAccess // nil when the manifest declares none, and when the run removes managed ingress
@@ -69,6 +119,14 @@ func (c *Controller) ingressTargetFor(ctx context.Context, m manifest.Manifest) 
 		t.dns = cfg.DNS == nil || *cfg.DNS
 		t.access = cfg.Access
 	}
+	scope, err := c.managedCloudflareScopeFor(ctx, t.secret)
+	if err != nil {
+		return t, errIngressState
+	}
+	if scope.managed && scope.accountID != t.account {
+		return t, errCloudflareReconnect
+	}
+	t.managed = scope
 	cf, err := c.cloudflareClient(ctx, t.secret)
 	if err != nil {
 		return t, err
@@ -111,7 +169,7 @@ func (c *Controller) checkForeignTunnel(ctx context.Context, account, id string)
 
 // newIngressSync returns the sync engine for an ingress run. tunnelID is empty while the tunnel does not exist.
 func (c *Controller) newIngressSync(t ingressTarget, opID, tunnelID string) *ingressSync {
-	return &ingressSync{c: c, cf: t.cf, opID: opID, access: t.access, st: state.IngressState{AccountID: t.account, APITokenSecret: t.secret, TunnelID: tunnelID, TunnelName: t.tunnelName, DNS: t.dns}}
+	return &ingressSync{c: c, cf: t.cf, opID: opID, managed: t.managed, access: t.access, st: state.IngressState{AccountID: t.account, APITokenSecret: t.secret, TunnelID: tunnelID, TunnelName: t.tunnelName, DNS: t.dns}}
 }
 
 // tunnelIDOf returns the tunnel's ID, or "" when there is no tunnel.
@@ -400,6 +458,13 @@ func (c *Controller) publishSync(ctx context.Context, m manifest.Manifest, opID 
 			return nil, err
 		}
 	}
+	scope, err := c.managedCloudflareScopeFor(ctx, st.APITokenSecret)
+	if err != nil {
+		return nil, errIngressState
+	}
+	if scope.managed && scope.accountID != st.AccountID {
+		return nil, errCloudflareReconnect
+	}
 	cf, err := c.cloudflareClient(ctx, st.APITokenSecret)
 	if err != nil {
 		return nil, err
@@ -407,7 +472,7 @@ func (c *Controller) publishSync(ctx context.Context, m manifest.Manifest, opID 
 	if err = cf.VerifyToken(ctx, st.AccountID); err != nil {
 		return nil, errCloudflareToken
 	}
-	sy := &ingressSync{c: c, cf: cf, opID: opID, st: st}
+	sy := &ingressSync{c: c, cf: cf, opID: opID, managed: scope, st: st}
 	if m.Ingress != nil && m.Ingress.Cloudflare != nil {
 		sy.access = m.Ingress.Cloudflare.Access
 	}

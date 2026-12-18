@@ -135,7 +135,7 @@ func managedLogSecrets(ctx context.Context, d *deploy.Controller, services manag
 		return nil
 	}
 	for name := range secretNames {
-		_, value, err := d.Store.Secret(ctx, name)
+		_, value, err := d.Store.CloudflareSecret(ctx, name)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, errors.New("secret unavailable")
 		}
