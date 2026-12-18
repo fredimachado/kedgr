@@ -234,12 +234,26 @@ func defaultGroups() []PermissionGroup {
 }
 
 // SeedAccountToken registers a synthetic account token directly in an existing
-// fake account and returns its token ID.
+// fake account and returns its token ID. When fix.ID names an existing token
+// and fix.Name is empty, its status and expiry are updated in place while
+// preserving its secret value and policies.
 func (f *OAuthFake) SeedAccountToken(fix SeedTokenFixture) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	a := f.accounts[fix.AccountID]
-	if a == nil || fix.Name == "" {
+	if a == nil {
+		return "", false
+	}
+	if fix.ID != "" {
+		if existing := a.tokens[fix.ID]; existing != nil && fix.Name == "" {
+			if fix.Status != "" {
+				existing.Status = fix.Status
+			}
+			existing.ExpiresOn = fix.ExpiresOn
+			return existing.ID, true
+		}
+	}
+	if fix.Name == "" {
 		return "", false
 	}
 	id := fix.ID
