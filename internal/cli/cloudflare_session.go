@@ -26,7 +26,7 @@ func cloudflareSession() (*cfoauth.Manager, error) {
 		return nil, err
 	}
 	if rt.ClientID == "" || rt.Namespace == "" {
-		return nil, errors.New("Cloudflare runtime client identity is unavailable")
+		return nil, errors.New("Cloudflare runtime client identity is unavailable") //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	client, err := cfoauth.New(rt.ClientID, cfoauth.Endpoints{
 		AuthorizeURL: rt.AuthorizeURL,

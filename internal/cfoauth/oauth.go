@@ -45,16 +45,25 @@ const (
 )
 
 var (
-	ErrAccessDenied            = errors.New("Cloudflare authorization was denied")
-	ErrAuthorizationFailed     = errors.New("Cloudflare authorization failed")
+	//nolint:staticcheck // Cloudflare is a proper name.
+	ErrAccessDenied = errors.New("Cloudflare authorization was denied")
+	//nolint:staticcheck // Cloudflare is a proper name.
+	ErrAuthorizationFailed = errors.New("Cloudflare authorization failed")
+	//nolint:staticcheck // Cloudflare is a proper name.
 	ErrCallbackPortUnavailable = errors.New("Cloudflare login callback port is unavailable")
-	ErrInvalidGrant            = errors.New("Cloudflare OAuth grant is invalid or expired")
-	ErrMissingRequiredScope    = errors.New("Cloudflare authorization did not grant required permissions")
-	ErrUnexpectedRedirect      = errors.New("unexpected redirect from Cloudflare OAuth endpoint")
-	ErrInvalidResponse         = errors.New("invalid response from Cloudflare OAuth endpoint")
-	ErrTransport               = errors.New("could not reach Cloudflare OAuth endpoint")
-	ErrProviderUnavailable     = errors.New("Cloudflare OAuth endpoint is unavailable")
-	ErrRevocationFailed        = errors.New("Cloudflare token revocation failed")
+	//nolint:staticcheck // Cloudflare is a proper name.
+	ErrInvalidGrant = errors.New("Cloudflare OAuth grant is invalid or expired")
+	//nolint:staticcheck // Cloudflare is a proper name.
+	ErrMissingRequiredScope = errors.New("Cloudflare authorization did not grant required permissions")
+	ErrUnexpectedRedirect   = errors.New("unexpected redirect from Cloudflare OAuth endpoint")
+	ErrInvalidResponse      = errors.New("invalid response from Cloudflare OAuth endpoint")
+	ErrTransport            = errors.New("could not reach Cloudflare OAuth endpoint")
+	//nolint:staticcheck // Cloudflare is a proper name.
+	ErrProviderUnavailable = errors.New("Cloudflare OAuth endpoint is unavailable")
+	//nolint:staticcheck // Cloudflare is a proper name.
+	ErrRevocationFailed = errors.New("Cloudflare token revocation failed")
+
+	errClientUninitialized = errors.New("oauth client is not initialized")
 )
 
 var requiredScopes = []string{ScopeAccountSettingsRead, ScopeZoneRead}
@@ -180,10 +189,10 @@ func New(clientID string, endpoints Endpoints) (*Client, error) {
 // Authorize runs an Authorization Code + PKCE S256 login over the IPv4 loopback listener.
 func (c *Client) Authorize(ctx context.Context, in Authorization) (Grant, error) {
 	if c == nil || c.http == nil {
-		return Grant{}, errors.New("Cloudflare OAuth client is not initialized")
+		return Grant{}, errClientUninitialized
 	}
 	if in.Start == nil {
-		return Grant{}, errors.New("Cloudflare OAuth start handler is required")
+		return Grant{}, errors.New("oauth start handler is required")
 	}
 	scopes, err := validateRequestedScopes(in.Scopes)
 	if err != nil {
@@ -256,7 +265,7 @@ func (c *Client) Authorize(ctx context.Context, in Authorization) (Grant, error)
 // Refresh exchanges a refresh token for a new access token (and optional replacement refresh token).
 func (c *Client) Refresh(ctx context.Context, refreshToken string) (Grant, error) {
 	if c == nil || c.http == nil {
-		return Grant{}, errors.New("Cloudflare OAuth client is not initialized")
+		return Grant{}, errClientUninitialized
 	}
 	if !validSecretToken(refreshToken) {
 		return Grant{}, ErrInvalidGrant
@@ -272,7 +281,7 @@ func (c *Client) Refresh(ctx context.Context, refreshToken string) (Grant, error
 // Revoke submits a refresh token to Cloudflare's RFC 7009 revocation endpoint.
 func (c *Client) Revoke(ctx context.Context, refreshToken string) error {
 	if c == nil || c.http == nil {
-		return errors.New("Cloudflare OAuth client is not initialized")
+		return errClientUninitialized
 	}
 	if !validSecretToken(refreshToken) {
 		return ErrRevocationFailed
@@ -526,12 +535,15 @@ func validScopeToken(s string) bool {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-' || ch == ':' || ch == '/') {
+		if !isScopeTokenByte(s[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func isScopeTokenByte(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-' || ch == ':' || ch == '/'
 }
 
 func validClientID(s string) bool {
@@ -539,12 +551,15 @@ func validClientID(s string) bool {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-') {
+		if !isClientIDByte(s[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func isClientIDByte(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-'
 }
 
 func validSecretToken(s string) bool {

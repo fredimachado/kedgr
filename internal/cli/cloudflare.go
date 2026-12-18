@@ -331,12 +331,15 @@ func validateCloudflareStartURL(raw string) error {
 		return errors.New("invalid Cloudflare login start URL")
 	}
 	for i := 0; i < len(nonce); i++ {
-		ch := nonce[i]
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+		if !isBase64URLByte(nonce[i]) {
 			return errors.New("invalid Cloudflare login start URL")
 		}
 	}
 	return nil
+}
+
+func isBase64URLByte(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
 }
 
 func sanitizedBrowserEnv(env []string, allow []string) []string {

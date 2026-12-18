@@ -54,12 +54,16 @@ type LogoutOutcome struct {
 }
 
 var (
-	ErrNotSignedIn       = errors.New("not signed in to Cloudflare")
-	ErrCorruptSession    = errors.New("saved Cloudflare session is unreadable or invalid")
-	ErrSessionTooLarge   = errors.New("Cloudflare session exceeds portable credential store size limit")
-	ErrStoreUnavailable  = errors.New("credential store is unavailable")
+	ErrNotSignedIn    = errors.New("not signed in to Cloudflare")
+	ErrCorruptSession = errors.New("saved Cloudflare session is unreadable or invalid")
+	//nolint:staticcheck // Cloudflare is a proper name.
+	ErrSessionTooLarge  = errors.New("Cloudflare session exceeds portable credential store size limit")
+	ErrStoreUnavailable = errors.New("credential store is unavailable")
+	//nolint:staticcheck // Cloudflare is a proper name.
 	ErrPersistenceFailed = errors.New("Cloudflare renewed the session but could not save it to secure storage")
 	ErrSessionChanged    = errors.New("a newer Cloudflare session was saved during sign-in")
+
+	errManagerUninitialized = errors.New("session manager is not initialized")
 )
 
 // Fixed key for the one operator session under the client's dedicated credential service.
@@ -130,7 +134,7 @@ func ServiceName(kind, clientID string) string {
 // NewManager creates a session manager backed by store and a per-client lock file under dir.
 func NewManager(client *Client, store credstore.Store, dir string) (*Manager, error) {
 	if client == nil {
-		return nil, errors.New("Cloudflare OAuth client is required")
+		return nil, errors.New("oauth client is required")
 	}
 	if store == nil {
 		return nil, errors.New("credential store is required")
@@ -138,7 +142,7 @@ func NewManager(client *Client, store credstore.Store, dir string) (*Manager, er
 	var lockPath string
 	if !credstore.Disabled(store) {
 		if strings.TrimSpace(dir) == "" {
-			return nil, errors.New("Cloudflare session lock directory is required")
+			return nil, errors.New("session lock directory is required")
 		}
 		sum := sha256.Sum256([]byte(client.clientID))
 		lockPath = filepath.Join(dir, fmt.Sprintf("session-%x.lock", sum))
@@ -163,7 +167,7 @@ func NewManager(client *Client, store credstore.Store, dir string) (*Manager, er
 // Login runs browser/headless OAuth without holding the session lock, then persists under the lock.
 func (m *Manager) Login(ctx context.Context, in Authorization) (SessionInfo, error) {
 	if m == nil || m.client == nil {
-		return SessionInfo{}, errors.New("Cloudflare session manager is not initialized")
+		return SessionInfo{}, errManagerUninitialized
 	}
 
 	var beforeRaw string
@@ -249,7 +253,7 @@ func (m *Manager) Login(ctx context.Context, in Authorization) (SessionInfo, err
 // Inspect returns the current session status without refreshing tokens.
 func (m *Manager) Inspect(ctx context.Context) (SessionInfo, error) {
 	if m == nil || m.client == nil {
-		return SessionInfo{}, errors.New("Cloudflare session manager is not initialized")
+		return SessionInfo{}, errManagerUninitialized
 	}
 	if credstore.Disabled(m.store) {
 		if local, ok := m.getLocal(); ok {
@@ -318,7 +322,7 @@ func (m *Manager) Inspect(ctx context.Context) (SessionInfo, error) {
 // Access returns a fresh grant, serializing refresh and verified replacement under the session lock.
 func (m *Manager) Access(ctx context.Context) (Grant, error) {
 	if m == nil || m.client == nil {
-		return Grant{}, errors.New("Cloudflare session manager is not initialized")
+		return Grant{}, errManagerUninitialized
 	}
 	if credstore.Disabled(m.store) || m.hasUnsavedLocal() {
 		return m.accessLocal(ctx)
@@ -512,7 +516,7 @@ func (m *Manager) accessLocal(ctx context.Context) (Grant, error) {
 // entry under a bounded session lock regardless of the revocation outcome.
 func (m *Manager) Logout(ctx context.Context, revoke bool) (LogoutOutcome, error) {
 	if m == nil || m.client == nil {
-		return LogoutOutcome{}, errors.New("Cloudflare session manager is not initialized")
+		return LogoutOutcome{}, errManagerUninitialized
 	}
 
 	local, hadLocal := m.clearLocal()
@@ -864,7 +868,7 @@ func shellQuoteLen(s string) int {
 		if ch == '\'' {
 			quotes++
 		}
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '@' || ch == '%' || ch == '+' || ch == '=' || ch == ':' || ch == ',' || ch == '.' || ch == '/' || ch == '-' || ch == '_') {
+		if !isShellSafeByte(ch) {
 			safe = false
 		}
 	}
@@ -872,4 +876,8 @@ func shellQuoteLen(s string) int {
 		return len(s)
 	}
 	return len(s) + 2 + quotes*3
+}
+
+func isShellSafeByte(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '@' || ch == '%' || ch == '+' || ch == '=' || ch == ':' || ch == ',' || ch == '.' || ch == '/' || ch == '-' || ch == '_'
 }

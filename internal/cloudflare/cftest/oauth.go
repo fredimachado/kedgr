@@ -280,10 +280,9 @@ type oauthTarget struct {
 
 func (f *OAuthFake) target(r *http.Request) oauthTarget {
 	p := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/client/v4"), "/"), "/")
-	t := oauthTarget{APICall: APICall{Method: r.Method, Operation: "unknown"}}
-	t.page, _ = strconv.Atoi(r.URL.Query().Get("page"))
-	if t.page == 0 {
-		t.page = 1
+	t := oauthTarget{APICall: APICall{Method: r.Method, Operation: "unknown"}, page: 1}
+	if n, ok := parsePageParam(r.URL.Query(), "page", 1); ok {
+		t.page = n
 	}
 	switch {
 	case len(p) == 2 && p[0] == "oauth2":
@@ -783,15 +782,29 @@ func (f *OAuthFake) oauthZones(w http.ResponseWriter, r *http.Request, access oa
 	oauthList(w, r, list)
 }
 
+func parsePageParam(q url.Values, name string, fallback int) (int, bool) {
+	raw := q.Get(name)
+	if raw == "" {
+		return fallback, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 0, false
+	}
+	return n, true
+}
+
 func oauthList[T any](w http.ResponseWriter, r *http.Request, list []T) {
 	q := r.URL.Query()
-	n, _ := strconv.Atoi(q.Get("page"))
-	if n < 1 {
-		n = 1
+	n, ok := parsePageParam(q, "page", 1)
+	if !ok {
+		writeFailure(w, http.StatusBadRequest, 1001, "invalid page parameter")
+		return
 	}
-	per, _ := strconv.Atoi(q.Get("per_page"))
-	if per < 1 {
-		per = 20
+	per, ok := parsePageParam(q, "per_page", 20)
+	if !ok {
+		writeFailure(w, http.StatusBadRequest, 1001, "invalid per_page parameter")
+		return
 	}
 	if per > 50 {
 		per = 50

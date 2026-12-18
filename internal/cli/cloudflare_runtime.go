@@ -31,7 +31,7 @@ func cloudflareRuntimeForCLI() (cloudflareRuntime, error) {
 	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
-		return cloudflareRuntime{}, errors.New("Cloudflare session directory is unavailable")
+		return cloudflareRuntime{}, errors.New("Cloudflare session directory is unavailable") //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	id := cfoauth.BuildIdentity()
 	return cloudflareRuntime{
