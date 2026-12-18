@@ -238,6 +238,8 @@ for sub in prot mark adopt kept; do
   openssl rand 32 >"$work/key-$sub" || die "generate key-$sub"
   chmod 600 "$work/key-$sub"
 done
+create_environment_network "$adopt_proj-adopt" || die "create adopt environment network"
+create_environment_network "$kept_proj-kept" || die "create kept environment network"
 
 jq --arg url "http://$addr/client/v4" \
   --arg pp "$prot_proj" --argjson ph "$prot_human_entry" --argjson pa "$prot_agent_entry" --arg pd "$work/state-prot" --arg pk "$work/key-prot" \
