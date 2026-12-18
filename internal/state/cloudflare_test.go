@@ -812,3 +812,134 @@ func TestCloudflareMetadataSurvivesReopenRotationAndRestore(t *testing.T) {
 	defer restoredStaging.Close()
 	assertEnvMatches(t, restoredStaging, wantStaging, "staging-cf-token-sentinel")
 }
+
+func TestCloudflarePolicyMustMatchAccountAndZones(t *testing.T) {
+	ctx := t.Context()
+	s, _, _ := testStoreEnv(t, "prod")
+	actor := Actor{ID: "admin", Name: "Alice", Remote: "127.0.0.1:1"}
+
+	// Install a valid managed credential covering zone-1 and zone-2, with an active DNS route in zone-2.
+	tok1 := cfToken("tok-1", "acct-1", []string{"zone-1", "zone-2"}, nil)
+	if err := s.InstallCloudflareCredential(ctx, actor, CloudflareChange{
+		SecretName:       "CLOUDFLARE_API_TOKEN",
+		ExpectedRevision: 0,
+		AttemptID:        "att-1",
+		Candidate:        tok1,
+	}, []byte("val-1")); err != nil {
+		t.Fatalf("initial install: %v", err)
+	}
+	op := openIngressOp(t, s, "seed-dns-zone-2")
+	if err := s.SetIngress(ctx, op.ID, IngressState{AccountID: "acct-1", APITokenSecret: "CLOUDFLARE_API_TOKEN", TunnelID: "t-1", TunnelName: "demo-prod", DNS: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetIngressRoute(ctx, op.ID, IngressRoute{
+		Hostname: "app.example.com", App: "web", Role: "http", Service: "http://svc:80",
+		ZoneID: "zone-2", DNSRecordID: "rec-2", RouteCreated: true, DNSCreated: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(ctx, op.ID, Outcome{State: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Contradictory metadata: ZoneIDs claims zone-2, but Policy only grants the account-level tunnel policy.
+	accountOnlyPolicy := cloudflare.CredentialPolicy{
+		AccountID: "acct-1",
+		Policies: []cloudflare.Policy{
+			{Resource: "com.cloudflare.api.account.acct-1", GroupIDs: []string{"grp-tunnel-write"}},
+		},
+	}
+	contradictory := CloudflareToken{
+		ID:             "tok-missing-zone-policy",
+		Name:           "kedgr-shop-prod-bad",
+		AccountID:      "acct-1",
+		ClientID:       "client-test-1",
+		CreatedByKedgr: true,
+		ZoneIDs:        []string{"zone-2"},
+		Policy:         accountOnlyPolicy,
+		PolicyHash:     accountOnlyPolicy.Hash(),
+		CreatedAt:      time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC),
+	}
+	if err := s.InstallCloudflareCredential(ctx, actor, CloudflareChange{
+		SecretName:       "CLOUDFLARE_API_TOKEN",
+		ExpectedRevision: 1,
+		AttemptID:        "att-contradictory",
+		Candidate:        contradictory,
+	}, []byte("val-bad")); err == nil {
+		t.Fatal("accepted candidate listing zone-2 in ZoneIDs without zone-2 in Policy")
+	}
+
+	// Extra zone in Policy omitted from ZoneIDs must also be refused.
+	extraZone := cfToken("tok-extra-policy-zone", "acct-1", []string{"zone-1", "zone-2"}, nil)
+	extraZone.ZoneIDs = []string{"zone-2"}
+	if err := s.InstallCloudflareCredential(ctx, actor, CloudflareChange{
+		SecretName:       "CLOUDFLARE_API_TOKEN",
+		ExpectedRevision: 1,
+		AttemptID:        "att-extra-zone",
+		Candidate:        extraZone,
+	}, []byte("val-bad")); err == nil {
+		t.Fatal("accepted candidate whose Policy grants a zone omitted from ZoneIDs")
+	}
+
+	// Policy missing the exact account resource or naming another account must be refused.
+	wrongAccountPolicy := cloudflare.CredentialPolicy{
+		AccountID: "acct-1",
+		Policies: []cloudflare.Policy{
+			{Resource: "com.cloudflare.api.account.acct-other", GroupIDs: []string{"grp-tunnel-write"}},
+			{Resource: "com.cloudflare.api.account.zone.zone-2", GroupIDs: []string{"grp-dns-write", "grp-zone-read"}},
+		},
+	}
+	wrongAccount := contradictory
+	wrongAccount.ID = "tok-wrong-account-resource"
+	wrongAccount.Policy = wrongAccountPolicy
+	wrongAccount.PolicyHash = wrongAccountPolicy.Hash()
+	if err := s.InstallCloudflareCredential(ctx, actor, CloudflareChange{
+		SecretName:       "CLOUDFLARE_API_TOKEN",
+		ExpectedRevision: 1,
+		AttemptID:        "att-wrong-acct-res",
+		Candidate:        wrongAccount,
+	}, []byte("val-bad")); err == nil {
+		t.Fatal("accepted candidate whose Policy account resource does not match AccountID")
+	}
+
+	// Wildcard zone resource must be refused.
+	wildcardPolicy := cloudflare.CredentialPolicy{
+		AccountID: "acct-1",
+		Policies: []cloudflare.Policy{
+			{Resource: "com.cloudflare.api.account.acct-1", GroupIDs: []string{"grp-tunnel-write"}},
+			{Resource: "com.cloudflare.api.account.zone.*", GroupIDs: []string{"grp-dns-write"}},
+		},
+	}
+	wildcard := contradictory
+	wildcard.ID = "tok-wildcard"
+	wildcard.ZoneIDs = []string{"*"}
+	wildcard.Policy = wildcardPolicy
+	wildcard.PolicyHash = wildcardPolicy.Hash()
+	if err := s.InstallCloudflareCredential(ctx, actor, CloudflareChange{
+		SecretName:       "CLOUDFLARE_API_TOKEN",
+		ExpectedRevision: 1,
+		AttemptID:        "att-wildcard",
+		Candidate:        wildcard,
+	}, []byte("val-bad")); err == nil {
+		t.Fatal("accepted candidate with wildcard zone resource")
+	}
+
+	// Working credential and metadata must remain intact after all refusals.
+	if cred, err := s.CloudflareCredential(ctx); err != nil || cred.Revision != 1 || cred.Current == nil || cred.Current.ID != "tok-1" {
+		t.Fatalf("credential changed after refusals: %+v %v", cred, err)
+	}
+	if _, val, err := s.CloudflareSecret(ctx, "CLOUDFLARE_API_TOKEN"); err != nil || string(val) != "val-1" {
+		t.Fatalf("secret changed after refusals: %q %v", val, err)
+	}
+
+	// Valid replacement whose Policy and ZoneIDs both cover zone-2 succeeds.
+	validReplacement := cfToken("tok-2", "acct-1", []string{"zone-2"}, nil)
+	if err := s.InstallCloudflareCredential(ctx, actor, CloudflareChange{
+		SecretName:       "CLOUDFLARE_API_TOKEN",
+		ExpectedRevision: 1,
+		AttemptID:        "att-valid-2",
+		Candidate:        validReplacement,
+	}, []byte("val-2")); err != nil {
+		t.Fatalf("valid replacement with matching policy and zones: %v", err)
+	}
+}
