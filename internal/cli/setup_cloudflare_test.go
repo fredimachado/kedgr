@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +16,8 @@ import (
 func setupCloudflareFixture(t *testing.T, fields, image string) string {
 	t.Helper()
 	made := withSetupRunner(t, &setupServer{})
+	// Exercise the absent config directory macOS gets in an empty home.
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "not-created"))
 	input, err := os.Open(os.DevNull)
 	if err != nil {
 		t.Fatal(err)
@@ -30,7 +34,7 @@ func setupCloudflareFixture(t *testing.T, fields, image string) string {
 			t.Error("setup started SSH or activation")
 		}
 		entries, err := os.ReadDir(configDir)
-		if err != nil || len(entries) != 0 {
+		if (err != nil && !errors.Is(err, fs.ErrNotExist)) || len(entries) != 0 {
 			t.Errorf("setup wrote user configuration: %v", err)
 		}
 	})
