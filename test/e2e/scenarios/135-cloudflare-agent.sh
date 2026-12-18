@@ -1,14 +1,22 @@
 #!/bin/bash
 # 135-cloudflare-agent exercises the agent-side managed Cloudflare credential
 # status route, strict dry-run and approval replay, deleted-candidate and stale
-# revision refusals, restart, key rotation and state-backup/restore.
+# revision refusals, restart, key rotation, state-backup/restore, workload/ordinary
+# secret refusals, both redaction collectors, and restricted-zone ingress and
+# destroy previews.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
+. "$RUN/digests.env"
 umask 077
 
 nonce=$(openssl rand -hex 6)
+owner="$FIXTURE_ID.$nonce"
 account="acct-$nonce"
 client_id="kedgr-e2e-client-$nonce"
+service="$PROJECT-$ENVN-web-main"
+connector="$PROJECT-$ENVN-ingress-connector"
+repo="$REG/$PROJECT-$ENVN-cfagent-$nonce/cloudflared"
+tag="$repo:fake"
 work=$(mktemp -d "$RUN/cf-agent.XXXXXX")
 manual_file="$work/manual-token"
 cf_pid="$RUN/fakecloudflare-135.pid"
@@ -17,15 +25,31 @@ URL="http://$AGENT_LISTEN/v1/projects/$PROJECT/environments/$ENVN"
 fake_started=
 agent_changed=
 state_moved=
+web_deployed=
+ingress_applied=
+image_imported=
 
 die() { fail "$1" "${2:-}"; finish; }
 
+connector_tasks_gone() {
+  local inventory
+  inventory=$(container_image_inventory) &&
+    jq -e --arg image "$1" 'all(.[]; .ImageID != $image)' <<<"$inventory" >/dev/null
+}
+
 cleanup() {
-  local code=$?
+  local code=$? out image
   if [ -n "$state_moved" ] && [ -d "$RUN/state.live" ]; then
     stop_agent || true
     rm -rf "$RUN/state"
     mv "$RUN/state.live" "$RUN/state" || true
+  fi
+  if [ -n "$ingress_applied" ]; then
+    base_manifest | write_manifest || true
+    adm ingress apply --manifest-dir "$MAN" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$web_deployed" ]; then
+    adm remove web >/dev/null 2>&1 || true
   fi
   if [ -n "$fake_started" ]; then
     stop_proc "$cf_pid" "$CF_BIN" || true
@@ -34,6 +58,14 @@ cleanup() {
     stop_agent || true
     write_agent_config || true
     start_agent >/dev/null 2>&1 || true
+  fi
+  if [ -n "$image_imported" ]; then
+    if out=$(d image inspect "$tag" 2>/dev/null) &&
+       image=$(jq -er --arg owner "$owner" '.[0] | select(.Config.Labels["kedgr.e2e.cfagent"] == $owner) | .Id' <<<"$out" 2>/dev/null); then
+      if wait_for 'connector task containers removed' connector_tasks_gone "$image"; then
+        d image rm "$tag" >/dev/null 2>&1 || true
+      fi
+    fi
   fi
   rm -rf "$work"
   exit "$code"
@@ -53,11 +85,12 @@ api_call() {
   fi
 }
 
-# 1. Start fake Cloudflare, seed a manual secret, downgrade isolated state to preceding schema v33,
-#    configure validated loopback cloudflare_api_url + protected environment, and restart the ordinary agent.
+# 1. Start fake Cloudflare (with an authorized zone example.com and an unauthorized zone unauth.example),
+#    seed a manual secret, downgrade isolated state to preceding schema v33, configure validated loopback
+#    cloudflare_api_url + protected environment, and restart the ordinary agent.
 openssl rand -hex 24 > "$manual_file"
 manual_secret=$(cat "$manual_file")
-spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$account" -token-file "$manual_file" -zones example.com
+spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$account" -token-file "$manual_file" -zones example.com,unauth.example
 fake_started=1
 serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
 wait_for 'fake Cloudflare serving line' grep -Eq "$serving" "$cf_log" || die 'start fake Cloudflare'
@@ -66,6 +99,31 @@ pass "fake Cloudflare listening on $addr"
 
 out=$(adm secret set CF_TOKEN < "$manual_file" 2>&1); code=$?
 expect_code "seed manual CF_TOKEN" 0 "$code" "$out"
+
+# Deploy web once while CF_TOKEN is still a manual secret so web's release history names CF_TOKEN,
+# exercising historical agent log redaction after CF_TOKEN transitions to managed.
+refuse_existing_fixture_name service "$service" || die "reserve web service"
+cat <<YML | write_manifest
+project: $PROJECT
+apps:
+  web:
+    kind: image
+    image: $REG/e2e/web
+    env:
+      secret: [CF_TOKEN]
+    roles:
+      main:
+        port: 80
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+web_deployed=1
+out=$(adm deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "deploy web v1 while CF_TOKEN is still manual" 0 "$code" "$out"
 
 stop_agent || die "stop agent before schema v33 setup"
 python3 - "$RUN/state/state.db" <<'PY' || die "downgrade isolated state to schema v33"
@@ -122,7 +180,7 @@ else
   fail "original secret remains external" "$(cat "$work/resp.json")"
 fi
 
-# Helper: authorize against fakecloudflare OAuth and mint synthetic child tokens into private files under $work.
+# Helper: authorize against fakecloudflare OAuth and mint synthetic child tokens restricted to example.com only.
 python3 - "$addr" "$account" "$client_id" "$work" <<'PY' || die "mint synthetic child tokens via fakecloudflare OAuth"
 import base64, hashlib, json, os, sys, urllib.parse, urllib.request
 
@@ -460,5 +518,157 @@ if jq -e --arg id "$child1_id" \
 else
   fail "managed status after state-restore" "$(cat "$work/resp.json")"
 fi
+
+# 8. Ordinary import, delete and workload deployment consuming CF_TOKEN are refused; both redaction collectors hide it.
+printf '{"secrets":[{"name":"CF_TOKEN","value":"overwrite-via-import"}]}' > "$work/import.json"
+status=$(api_call "$KEDGR_ADMIN_TOKEN" POST "secrets/import" "$work/import.json")
+expect_eq "ordinary secret import refuses managed CF_TOKEN with 409" 409 "$status"
+expect_contains "ordinary secret import names managed refusal" "$(cat "$work/resp.json")" "managed Cloudflare credential"
+
+out=$(adm secret rm CF_TOKEN 2>&1); code=$?
+expect_code "ordinary secret delete refuses managed CF_TOKEN" 1 "$code" "$out"
+expect_contains "ordinary secret delete names managed refusal" "$out" "managed Cloudflare credential"
+
+cat <<YML | write_manifest
+project: $PROJECT
+apps:
+  web:
+    kind: image
+    image: $REG/e2e/web
+    env:
+      secret: [CF_TOKEN]
+    roles:
+      main:
+        port: 80
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+out=$(adm deploy web --version "$WEB_V2_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "workload deployment consuming managed CF_TOKEN is refused" 1 "$code" "$out"
+expect_contains "workload deployment names managed Cloudflare refusal" "$out" "secret CF_TOKEN is a managed Cloudflare credential, not a workload secret"
+expect_not_contains "workload refusal leaks no credential" "$out" "$child1_secret"
+
+# Redeploy web without CF_TOKEN and verify BOTH deployment and agent log redaction hide child1_secret
+# (agent log redaction still reads CF_TOKEN via CloudflareSecret because v1's history referenced CF_TOKEN).
+cat <<YML | write_manifest
+project: $PROJECT
+apps:
+  web:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        port: 80
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+out=$(adm deploy web --version "$WEB_V2_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "deploy clean web app for redaction and ingress checks" 0 "$code" "$out"
+
+# Feed child1_secret via interactive stdin into /tmp/probe, then emit it to both exec output (deploy redactor)
+# and PID 1 stdout (agent log redactor).
+out=$(adm exec web -i -- sh -c 'cat > /tmp/probe' < "$work/child1.secret" 2>&1); code=$?
+expect_code "seed redaction probe inside web container" 0 "$code" "$out"
+expect_not_contains "seed exec leaks no credential" "$out" "$child1_secret"
+
+exec_out=$(adm exec web -- sh -c 'v=$(cat /tmp/probe); printf "agent-log-probe:%s\n" "$v" > /proc/1/fd/1; printf "deploy-exec-probe:%s\n" "$v"' 2>&1); code=$?
+expect_code "exec redaction probe succeeds" 0 "$code" "$exec_out"
+expect_contains "deployment redactor hides managed credential in exec output" "$exec_out" "deploy-exec-probe:[redacted]"
+expect_not_contains "exec output leaks no managed credential" "$exec_out" "$child1_secret"
+
+logs_has_probe() {
+  logs_out=$(adm logs web --tail 50 2>&1) && [[ $logs_out == *"agent-log-probe:"* ]]
+}
+wait_for "agent logs contain probe line" logs_has_probe || die "read web logs for redaction probe" "${logs_out:-}"
+logs_out=$(adm logs web --tail 50 2>&1); code=$?
+expect_code "agent logs query succeeds" 0 "$code" "$logs_out"
+expect_contains "agent log redactor hides managed credential" "$logs_out" "agent-log-probe:[REDACTED]"
+expect_not_contains "agent logs leak no managed credential" "$logs_out" "$child1_secret"
+
+# 9. Ingress and destroy previews under the restricted zone set show reconnect and retained-tunnel explanations.
+refuse_existing_fixture_name service "$connector" || die "reserve connector service"
+mkdir -p "$work/stage/usr/local/bin"
+install -m 755 "$CFD_BIN" "$work/stage/usr/local/bin/cloudflared"
+tar -C "$work/stage" -cf "$work/connector.tar" usr/local/bin/cloudflared
+d import --change 'ENTRYPOINT ["cloudflared"]' \
+  --change 'ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+  --change "LABEL kedgr.e2e.cfagent=$owner" "$work/connector.tar" "$tag" >/dev/null
+image_imported=1
+d push "$tag" > "$LOG/cfagent-connector-push.log"
+pinned=$(d image inspect "$tag" | jq -er --arg prefix "$repo@sha256:" \
+  '.[0].RepoDigests | map(select(startswith($prefix))) | select(length == 1) | .[0]') || die "pin connector image"
+
+write_ingress_manifest() {
+  local host=$1
+  cat <<YML | write_manifest
+project: $PROJECT
+ingress:
+  cloudflare:
+    account_id: $account
+    api_token_secret: CF_TOKEN
+    image: $pinned
+apps:
+  web:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        port: 80
+        hostnames: [$host]
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+}
+
+# 9a. Ingress preview for an unauthorized zone (unauth.example) refuses with reconnect guidance.
+write_ingress_manifest "blocked.unauth.example"
+out=$(adm ingress apply --dry-run --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "ingress preview for unauthorized zone is refused" 1 "$code" "$out"
+expect_contains "ingress preview shows reconnect explanation" "$out" "managed Cloudflare credential does not cover the required account or zones; run kedgr cloudflare connect"
+expect_not_contains "ingress refusal leaks no credential" "$out" "$child1_secret"
+
+# 9b. Ingress preview and apply for the authorized zone (example.com) succeed under the restricted managed credential.
+write_ingress_manifest "app.example.com"
+out=$(adm ingress apply --dry-run --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "ingress preview for authorized zone succeeds" 0 "$code" "$out"
+expect_not_contains "authorized ingress preview leaks no credential" "$out" "$child1_secret"
+
+ingress_applied=1
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "ingress apply for authorized zone succeeds" 0 "$code" "$out"
+expect_not_contains "ingress apply leaks no credential" "$out" "$child1_secret"
+
+# 9c. Destroy preview under the restricted managed credential retains the tunnel with the fixed explanation.
+destroy_out=$(adm destroy --dry-run --tunnel --confirm "$PROJECT/$ENVN" --json 2>&1); code=$?
+expect_code "destroy preview under restricted credential exits 0" 0 "$code" "$destroy_out"
+expect_not_contains "destroy preview leaks no credential" "$destroy_out" "$child1_secret"
+retained_reason="managed Cloudflare credential is restricted to configured zones and cannot verify whether records in other zones point at the tunnel; delete the tunnel in Cloudflare and run kedgr destroy --tunnel again"
+if jq -e --arg reason "$retained_reason" \
+  '.destroy.tunnel != null and .destroy.tunnel.delete == false and (.destroy.tunnel.reasons | index($reason) != null)' <<<"$destroy_out" >/dev/null; then
+  pass "destroy preview explains why tunnel is retained under restricted zone set"
+else
+  fail "destroy preview retained-tunnel explanation mismatch" "$destroy_out"
+fi
+
+# Clean up applied ingress and web app explicitly and assert clean removal.
+base_manifest | write_manifest
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "remove managed ingress cleanly" 0 "$code" "$out"
+ingress_applied=
+out=$(adm remove web 2>&1); code=$?
+expect_code "remove web app cleanly" 0 "$code" "$out"
+web_deployed=
 
 finish
