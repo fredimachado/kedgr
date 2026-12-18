@@ -1,0 +1,422 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"kedgr/internal/agentclient"
+	"kedgr/internal/api"
+	"kedgr/internal/cloudflare"
+	"kedgr/internal/strictjson"
+)
+
+type cloudflareEnvironmentResult struct {
+	Project, Environment, Authentication string
+	AccountID, Management, Name          string
+	ExpiresAt                            *time.Time
+	Zones, Required, Verified            []string
+	Missing, Unchecked, Recovery         []string
+	Checks                               []cloudflare.CapabilityCheck
+	PreviousTokenID                      string
+
+	status               api.CloudflareCredentialStatus
+	agentURL             string
+	providerVerification string
+	pendingApprovalID    string
+	recordedSummary      string
+	agentHealth          string
+}
+
+type cloudflareEnvironmentStatusJSON struct {
+	api.CloudflareCredentialStatus
+	Authentication       string     `json:"authentication"`
+	Management           string     `json:"management"`
+	TokenName            string     `json:"token_name,omitempty"`
+	TokenExpiry          *time.Time `json:"token_expiry,omitempty"`
+	CredentialZones      []string   `json:"credential_zones,omitempty"`
+	RequiredPermissions  []string   `json:"required_permissions,omitempty"`
+	VerifiedPermissions  []string   `json:"verified_permissions,omitempty"`
+	MissingPermissions   []string   `json:"missing_permissions,omitempty"`
+	UncheckedPermissions []string   `json:"unchecked_permissions,omitempty"`
+	RecoverySteps        []string   `json:"recovery_steps,omitempty"`
+	PreviousTokenID      string     `json:"previous_token_id,omitempty"`
+	ProviderVerification string     `json:"provider_verification,omitempty"`
+	PendingApprovalID    string     `json:"pending_approval_id,omitempty"`
+	RecordedSummary      string     `json:"recorded_summary,omitempty"`
+	AgentHealth          string     `json:"agent_health,omitempty"`
+}
+
+func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (cloudflareEnvironmentResult, error) {
+	if target.agent == nil {
+		return cloudflareEnvironmentResult{}, errors.New("agent target required")
+	}
+	st := target.status
+	targetRef := st.Project + "/" + st.Environment
+	res := cloudflareEnvironmentResult{
+		Project:     st.Project,
+		Environment: st.Environment,
+		Checks:      slices.Clone(st.Checks),
+		status:      st,
+		agentURL:    target.agent.Base.String(),
+	}
+
+	// Inspect local attempt records and pending Cloudflare approvals (read-only, best-effort).
+	var attempts []cloudflareAttempt
+	if rt, err := cloudflareRuntimeProvider(); err == nil {
+		tKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+		if rows, rErr := readCloudflareAttempts(cloudflareAttemptDir(rt.StateDir, tKey), tKey); rErr == nil {
+			attempts = rows
+		}
+	}
+	agentHTTP := agentclient.NewHTTPClient()
+	pendingApprovalID := findPendingCloudflareApprovalID(ctx, agentHTTP, target.agent, attempts)
+	res.pendingApprovalID = pendingApprovalID
+
+	switch st.Mode {
+	case "managed":
+		populateManagedEnvironmentStatus(ctx, &res, st, targetRef, pendingApprovalID)
+	case "pending":
+		populatePendingEnvironmentStatus(&res, st, targetRef, pendingApprovalID)
+	case "manual":
+		populateManualEnvironmentStatus(ctx, agentHTTP, target.agent, &res, st, targetRef, pendingApprovalID)
+	default:
+		populateMissingEnvironmentStatus(&res, targetRef, pendingApprovalID, len(attempts))
+	}
+
+	return res, nil
+}
+
+func populateManagedEnvironmentStatus(ctx context.Context, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string) {
+	cur := st.Current
+	if cur == nil {
+		res.Authentication = "managed"
+		res.Management = "unavailable_readback"
+		return
+	}
+	res.Authentication = "managed"
+	res.AccountID = cur.AccountID
+	res.Name = cur.Name
+	res.ExpiresAt = cur.ExpiresAt
+	zones := slices.Clone(cur.ZoneIDs)
+	slices.Sort(zones)
+	res.Zones = zones
+	if st.Previous != nil {
+		res.PreviousTokenID = st.Previous.ID
+	}
+
+	// Build required permissions list: live agent GETs can prove read access only;
+	// write permissions require independent OAuth provider policy verification.
+	needsDNS := len(zones) > 0 || len(st.RequiredZoneIDs) > 0
+	required := []string{"token:verify", "tunnel:read", "tunnel:write"}
+	for _, z := range zones {
+		required = append(required, "zone:"+z+":read")
+	}
+	if needsDNS {
+		required = append(required, "dns:write")
+	}
+	res.Required = required
+
+	// Classify live agent GET checks (read access only).
+	checkByKey := make(map[string]cloudflare.CapabilityCheck, len(st.Checks))
+	hasUnavailable := false
+	hasFailure := false
+	for _, ch := range st.Checks {
+		key := ch.Kind
+		if ch.Kind == "zone" {
+			key = "zone:" + ch.ResourceID
+		}
+		checkByKey[key] = ch
+		switch ch.State {
+		case "ok":
+		case "unavailable", "unchecked":
+			hasUnavailable = true
+		default:
+			hasFailure = true
+		}
+	}
+	classifyRead := func(perm, checkKey string) {
+		ch, ok := checkByKey[checkKey]
+		if !ok {
+			res.Unchecked = append(res.Unchecked, perm)
+			return
+		}
+		switch ch.State {
+		case "ok":
+			res.Verified = append(res.Verified, perm)
+		case "unavailable", "unchecked":
+			res.Unchecked = append(res.Unchecked, perm)
+		default:
+			res.Missing = append(res.Missing, perm)
+		}
+	}
+	classifyRead("token:verify", "verify")
+	classifyRead("tunnel:read", "tunnel")
+	for _, z := range zones {
+		classifyRead("zone:"+z+":read", "zone:"+z)
+	}
+	for _, reqZ := range st.RequiredZoneIDs {
+		if !slices.Contains(zones, reqZ) {
+			res.Missing = append(res.Missing, "zone:"+reqZ)
+		}
+	}
+
+	// Write permissions cannot be proven by agent GETs; check with OAuth only if usable.
+	writePerms := []string{"tunnel:write"}
+	if needsDNS {
+		writePerms = append(writePerms, "dns:write")
+	}
+	res.recordedSummary = fmt.Sprintf("policy recorded %s (token %s, account %s, %d zone(s))", cur.CreatedAt.UTC().Format(time.RFC3339), cur.ID, cur.AccountID, len(zones))
+
+	provState := verifyManagedTokenWithOAuth(ctx, cur)
+	res.providerVerification = provState
+	switch provState {
+	case "verified":
+		res.Verified = append(res.Verified, writePerms...)
+	case "mismatch":
+		res.Missing = append(res.Missing, writePerms...)
+	default:
+		// Without usable OAuth (or when provider lookup is unavailable), never mark write permissions verified.
+		res.Unchecked = append(res.Unchecked, writePerms...)
+	}
+
+	// Derive distinct management state and recovery steps.
+	switch {
+	case st.Previous != nil && hasUnavailable:
+		res.Management = "active_replacement_readback_unavailable"
+		res.Recovery = append(res.Recovery, "verify replacement credential before retiring "+st.Previous.ID)
+	case st.Previous != nil && hasFailure:
+		res.Management = "active_replacement_verification_failed"
+		res.Recovery = append(res.Recovery, "verify replacement credential before retiring "+st.Previous.ID)
+	case st.Previous != nil:
+		res.Management = "active_replacement_awaiting_retirement"
+		res.Recovery = append(res.Recovery, fmt.Sprintf("retire previous Cloudflare credential %s (kedgr cloudflare rotate --context %s --resume)", st.Previous.ID, targetRef))
+	case pendingApprovalID != "":
+		res.Management = "pending_approval"
+		res.Recovery = append(res.Recovery, fmt.Sprintf("approve %s and run kedgr cloudflare connect --context %s --resume", pendingApprovalID, targetRef))
+	case hasFailure:
+		res.Management = "credential_refused"
+		res.Recovery = append(res.Recovery, "kedgr cloudflare rotate --context "+targetRef)
+	case hasUnavailable:
+		res.Management = "unavailable_readback"
+		res.Recovery = append(res.Recovery, "retry kedgr cloudflare status --context "+targetRef+" when Cloudflare is reachable")
+	case provState == "mismatch":
+		res.Management = "policy_mismatch"
+		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef)
+	default:
+		res.Management = "managed"
+	}
+}
+
+func verifyManagedTokenWithOAuth(ctx context.Context, cur *api.CloudflareTokenMetadata) string {
+	rt, err := cloudflareRuntimeProvider()
+	if err != nil {
+		return "unchecked_offline"
+	}
+	mgr, err := cloudflareSessionProvider()
+	if err != nil {
+		return "unchecked_offline"
+	}
+	grant, err := mgr.Access(ctx)
+	if err != nil {
+		return "unchecked_offline"
+	}
+	if !slices.Contains(grant.Scopes, "account-api-tokens.write") {
+		return "unchecked_offline"
+	}
+	opClient := cloudflareAPIClient(rt, grant.AccessToken)
+	liveTok, err := opClient.AccountToken(ctx, cur.AccountID, cur.ID)
+	if err != nil {
+		return "unavailable"
+	}
+	if liveTok.ID != cur.ID || liveTok.Status != "active" || !liveTok.Policy.Equal(cur.Policy) || !sameOptionalCloudflareTime(liveTok.ExpiresAt, cur.ExpiresAt) {
+		return "mismatch"
+	}
+	return "verified"
+}
+
+func populatePendingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string) {
+	res.Authentication = "pending_retirement"
+	res.Management = "detached_awaiting_retirement"
+	if st.Previous != nil {
+		res.AccountID = st.Previous.AccountID
+		res.PreviousTokenID = st.Previous.ID
+		res.Recovery = append(res.Recovery, fmt.Sprintf("retire detached Cloudflare credential %s (kedgr cloudflare disconnect --context %s --resume)", st.Previous.ID, targetRef))
+	}
+	if pendingApprovalID != "" {
+		res.Recovery = append(res.Recovery, fmt.Sprintf("pending approval %s awaits decision", pendingApprovalID))
+	}
+}
+
+func populateManualEnvironmentStatus(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string) {
+	res.Authentication = "manual"
+	res.Management = "manual"
+	// Never invent token name, expiry, or provider ID for a manual credential.
+	res.Unchecked = []string{"manual_token_permissions"}
+	res.agentHealth = probeManualAgentHealth(ctx, agentHTTP, target, st.SecretName)
+	if pendingApprovalID != "" {
+		res.Management = "pending_approval"
+		res.Recovery = append(res.Recovery, fmt.Sprintf("approve %s and run kedgr cloudflare connect --context %s --resume", pendingApprovalID, targetRef))
+	} else {
+		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef)
+	}
+}
+
+func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, targetRef, pendingApprovalID string, attemptCount int) {
+	res.Authentication = "none"
+	switch {
+	case pendingApprovalID != "":
+		res.Management = "pending_approval"
+		res.Recovery = append(res.Recovery, fmt.Sprintf("approve %s and run kedgr cloudflare connect --context %s --resume", pendingApprovalID, targetRef))
+	case attemptCount > 0:
+		res.Management = "unfinished_attempt"
+		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef+" --resume")
+	default:
+		res.Management = "missing"
+		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef)
+	}
+}
+
+func findPendingCloudflareApprovalID(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target, attempts []cloudflareAttempt) string {
+	rows, err := fetchCloudflareApprovals(ctx, agentHTTP, target)
+	if err != nil {
+		for _, a := range attempts {
+			if a.ApprovalID != "" && a.Phase == cloudflareAttemptPhaseHeld {
+				return a.ApprovalID
+			}
+		}
+		return ""
+	}
+	for _, row := range rows {
+		if row.Status != "pending" {
+			continue
+		}
+		if len(row.Plan) > 0 {
+			var sp api.SecretPlan
+			if strictjson.Unmarshal(row.Plan, &sp) == nil && sp.Cloudflare != nil {
+				return row.ID
+			}
+		}
+		for _, a := range attempts {
+			if a.ApprovalID != "" && a.ApprovalID == row.ID {
+				return row.ID
+			}
+		}
+	}
+	return ""
+}
+
+func probeManualAgentHealth(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target, secretName string) string {
+	endpoint := agentURL(target.Base, target.Prefix, "ingress")
+	res, err := askAgent(ctx, agentHTTP, endpoint, target.Token, http.MethodGet, nil)
+	if err == nil && res.Status == http.StatusOK {
+		var ing api.IngressStatus
+		if json.Unmarshal(res.Data, &ing) == nil && ing.Configured {
+			if ing.Cloudflare != "" {
+				return "ingress configured; cloudflare " + ing.Cloudflare
+			}
+			return "ingress configured"
+		}
+	}
+	if secretName != "" {
+		return "manual secret " + secretName + " stored on agent"
+	}
+	return "manual credential stored on agent"
+}
+
+func writeCloudflareEnvironmentStatusJSON(out io.Writer, res cloudflareEnvironmentResult) error {
+	doc := cloudflareEnvironmentStatusJSON{
+		CloudflareCredentialStatus: res.status,
+		Authentication:             res.Authentication,
+		Management:                 res.Management,
+		TokenName:                  res.Name,
+		TokenExpiry:                res.ExpiresAt,
+		CredentialZones:            res.Zones,
+		RequiredPermissions:        res.Required,
+		VerifiedPermissions:        res.Verified,
+		MissingPermissions:         res.Missing,
+		UncheckedPermissions:       res.Unchecked,
+		RecoverySteps:              res.Recovery,
+		PreviousTokenID:            res.PreviousTokenID,
+		ProviderVerification:       res.providerVerification,
+		PendingApprovalID:          res.pendingApprovalID,
+		RecordedSummary:            res.recordedSummary,
+		AgentHealth:                res.agentHealth,
+	}
+	b, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, string(b))
+	return err
+}
+
+func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironmentResult) {
+	st := res.status
+	fmt.Fprintf(out, "Environment    %s/%s\n", res.Project, res.Environment)
+	if res.agentURL != "" {
+		fmt.Fprintf(out, "Agent          %s\n", res.agentURL)
+	}
+	fmt.Fprintf(out, "Authentication %s\n", res.Authentication)
+	fmt.Fprintf(out, "Management     %s\n", res.Management)
+	if st.SecretName != "" {
+		fmt.Fprintf(out, "Secret         %s\n", st.SecretName)
+	}
+	if res.AccountID != "" {
+		fmt.Fprintf(out, "Account        %s\n", res.AccountID)
+	}
+	if res.Name != "" {
+		if st.Current != nil {
+			fmt.Fprintf(out, "Token          %s (%s)\n", res.Name, st.Current.ID)
+		} else {
+			fmt.Fprintf(out, "Token          %s\n", res.Name)
+		}
+	}
+	if st.Mode == "managed" {
+		if res.ExpiresAt != nil {
+			fmt.Fprintf(out, "Expiry         %s\n", res.ExpiresAt.UTC().Format(time.RFC3339))
+		} else {
+			fmt.Fprintln(out, "Expiry         No scheduled expiry")
+		}
+	}
+	if res.PreviousTokenID != "" {
+		fmt.Fprintf(out, "Previous       %s\n", res.PreviousTokenID)
+	}
+	if res.pendingApprovalID != "" {
+		fmt.Fprintf(out, "Approval       %s (pending)\n", res.pendingApprovalID)
+	}
+	if res.recordedSummary != "" {
+		fmt.Fprintf(out, "Recorded       %s\n", res.recordedSummary)
+	}
+	if res.agentHealth != "" {
+		fmt.Fprintf(out, "Agent health   %s\n", res.agentHealth)
+	}
+	if len(res.Checks) > 0 {
+		parts := make([]string, 0, len(res.Checks))
+		for _, ch := range res.Checks {
+			parts = append(parts, ch.Kind+":"+ch.State)
+		}
+		fmt.Fprintf(out, "Agent reads    %s\n", strings.Join(parts, ", "))
+	}
+	if len(res.Zones) > 0 {
+		fmt.Fprintf(out, "Zones          %s\n", strings.Join(res.Zones, ", "))
+	}
+	if len(res.Verified) > 0 {
+		fmt.Fprintf(out, "Verified       %s\n", strings.Join(res.Verified, ", "))
+	}
+	if len(res.Missing) > 0 {
+		fmt.Fprintf(out, "Missing        %s\n", strings.Join(res.Missing, ", "))
+	}
+	if len(res.Unchecked) > 0 {
+		fmt.Fprintf(out, "Unchecked      %s\n", strings.Join(res.Unchecked, ", "))
+	}
+	if len(res.Recovery) > 0 {
+		fmt.Fprintf(out, "Recovery       %s\n", strings.Join(res.Recovery, "; "))
+	}
+}

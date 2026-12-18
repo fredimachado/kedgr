@@ -1,0 +1,331 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"kedgr/internal/api"
+	"kedgr/internal/cfoauth"
+	"kedgr/internal/cloudflare"
+	"kedgr/internal/cloudflare/cftest"
+)
+
+func TestCloudflareStatusWithoutCheckoutOrOAuth(t *testing.T) {
+	const (
+		accountID  = "acct-shop"
+		zoneID     = "zone-shop-1"
+		approvalID = "0123456789abcdef0123456789abcdef"
+	)
+	makePolicy := func(withDNS bool) cloudflare.CredentialPolicy {
+		pols := []cloudflare.Policy{
+			{Resource: "com.cloudflare.api.account." + accountID, GroupIDs: []string{cftest.TunnelWriteGroupID}},
+		}
+		if withDNS {
+			pols = append(pols, cloudflare.Policy{
+				Resource: "com.cloudflare.api.account.zone." + zoneID,
+				GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID},
+			})
+		}
+		return cloudflare.CredentialPolicy{AccountID: accountID, Policies: pols}
+	}
+
+	setupNoCheckoutNoOAuth := func(t *testing.T, agent *fakeConnectAgent) string {
+		t.Helper()
+		t.Setenv("KEDGR_ENV", "")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			agent.project: {agent.env: agent.server.URL},
+		})
+		t.Setenv("KEDGR_CONFIG", cfg)
+		// Deliberately DO NOT write config.links.json and sign out OAuth (empty scopes).
+		_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+		t.Chdir(t.TempDir())
+		return cfg
+	}
+
+	t.Run("manual mode reports manual without inventing name expiry or provider ID", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:      "shop",
+			Environment:  "prod",
+			Mode:         "manual",
+			SecretName:   "CF_TOKEN",
+			Revision:     0,
+			Dependencies: []string{"ingress"},
+		}
+		cfg := setupNoCheckoutNoOAuth(t, agent)
+
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := cloudflareEnvironmentStatus(context.Background(), target)
+		if err != nil {
+			t.Fatalf("cloudflareEnvironmentStatus: %v", err)
+		}
+		if res.Project != "shop" || res.Environment != "prod" || res.Authentication != "manual" || res.Management != "manual" {
+			t.Fatalf("unexpected manual status: %+v", res)
+		}
+		if res.Name != "" || res.ExpiresAt != nil || res.PreviousTokenID != "" {
+			t.Fatalf("manual mode must never invent name, expiry or provider ID: %+v", res)
+		}
+		if len(res.Verified) != 0 || len(res.Unchecked) == 0 {
+			t.Fatalf("manual mode must mark permissions unchecked, not verified: verified=%v unchecked=%v", res.Verified, res.Unchecked)
+		}
+
+		// CLI text & JSON work without checkout or OAuth.
+		code, out, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+		if code != 0 || errs != "" {
+			t.Fatalf("manual status --json exit=%d err=%q", code, errs)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(out), &doc); err != nil {
+			t.Fatalf("decode JSON: %v\n%s", err, out)
+		}
+		if doc["authentication"] != "manual" || doc["management"] != "manual" {
+			t.Fatalf("unexpected JSON manual fields: %v", doc)
+		}
+		if _, hasName := doc["token_name"]; hasName {
+			t.Fatalf("manual JSON must not invent token_name: %v", doc)
+		}
+	})
+
+	t.Run("managed mode without OAuth separates recorded policy from live reads and marks writes unchecked", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		policy := makePolicy(true)
+		createdAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:     "shop",
+			Environment: "prod",
+			Mode:        "managed",
+			SecretName:  "CF_TOKEN",
+			Revision:    1,
+			AttemptID:   "0123456789abcdef0123456789abcdef",
+			Current: &api.CloudflareTokenMetadata{
+				ID:        "tok-managed-1",
+				Name:      "kedgr-shop-prod-1",
+				AccountID: accountID,
+				ClientID:  "000000000000000000000000000000b5",
+				ZoneIDs:   []string{zoneID},
+				Policy:    policy,
+				CreatedAt: createdAt,
+			},
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: "tok-managed-1", State: "ok"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			},
+		}
+		cfg := setupNoCheckoutNoOAuth(t, agent)
+
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := cloudflareEnvironmentStatus(context.Background(), target)
+		if err != nil {
+			t.Fatalf("cloudflareEnvironmentStatus: %v", err)
+		}
+		if res.Authentication != "managed" || res.Management != "managed" || res.AccountID != accountID || res.Name != "kedgr-shop-prod-1" {
+			t.Fatalf("unexpected managed status: %+v", res)
+		}
+		// Successful GETs prove read access only; write permissions MUST remain unchecked without OAuth.
+		if !slices.Contains(res.Verified, "tunnel:read") || !slices.Contains(res.Verified, "zone:"+zoneID+":read") {
+			t.Fatalf("expected live GET reads in Verified, got %v", res.Verified)
+		}
+		if slices.Contains(res.Verified, "tunnel:write") || slices.Contains(res.Verified, "dns:write") {
+			t.Fatalf("unchecked write permissions must NEVER be labeled verified: %v", res.Verified)
+		}
+		if !slices.Contains(res.Unchecked, "tunnel:write") || !slices.Contains(res.Unchecked, "dns:write") {
+			t.Fatalf("expected write permissions in Unchecked offline, got %v", res.Unchecked)
+		}
+
+		// Text output reports recorded policy separately from current agent reads.
+		code, out, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg)
+		if code != 0 || errs != "" {
+			t.Fatalf("managed status text exit=%d err=%q", code, errs)
+		}
+		if !strings.Contains(out, "Unchecked") || !strings.Contains(out, "Recorded") {
+			t.Fatalf("text output must report recorded verification separately from live reads:\n%s", out)
+		}
+	})
+
+	t.Run("managed mode with usable OAuth independently verifies provider policy", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		t.Setenv("KEDGR_ENV", "")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": agent.server.URL},
+		})
+		t.Setenv("KEDGR_CONFIG", cfg)
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{accountID}, func(f *cftest.OAuthFake) {
+			f.AddAccount(accountID, "Shop").AddZone("example.com")
+		})
+		t.Chdir(t.TempDir())
+		realZone := firstZoneID(t, fake, accountID)
+		policy := cloudflare.CredentialPolicy{
+			AccountID: accountID,
+			Policies: []cloudflare.Policy{
+				{Resource: "com.cloudflare.api.account." + accountID, GroupIDs: []string{cftest.TunnelWriteGroupID}},
+				{Resource: "com.cloudflare.api.account.zone." + realZone, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+			},
+		}
+		tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID:     accountID,
+			Name:          "kedgr-shop-prod-live",
+			ProvisionerID: "000000000000000000000000000000b5",
+			Policies: []cftest.TokenPolicy{
+				{
+					Effect:           "allow",
+					PermissionGroups: []cftest.PermissionGroup{{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write"}},
+					Resources:        map[string]string{"com.cloudflare.api.account." + accountID: "*"},
+				},
+				{
+					Effect: "allow",
+					PermissionGroups: []cftest.PermissionGroup{
+						{ID: cftest.DNSWriteGroupID, Name: "DNS Write"},
+						{ID: cftest.ZoneReadGroupID, Name: "Zone Read"},
+					},
+					Resources: map[string]string{"com.cloudflare.api.account.zone." + realZone: "*"},
+				},
+			},
+		})
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:     "shop",
+			Environment: "prod",
+			Mode:        "managed",
+			SecretName:  "CF_TOKEN",
+			Revision:    1,
+			AttemptID:   "0123456789abcdef0123456789abcdef",
+			Current: &api.CloudflareTokenMetadata{
+				ID:        tokID,
+				Name:      "kedgr-shop-prod-live",
+				AccountID: accountID,
+				ClientID:  "000000000000000000000000000000b5",
+				ZoneIDs:   []string{realZone},
+				Policy:    policy,
+				CreatedAt: time.Now().UTC(),
+			},
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: tokID, State: "ok"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: realZone, State: "ok"},
+			},
+		}
+
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := cloudflareEnvironmentStatus(context.Background(), target)
+		if err != nil {
+			t.Fatalf("cloudflareEnvironmentStatus with OAuth: %v", err)
+		}
+		if !slices.Contains(res.Verified, "tunnel:write") || !slices.Contains(res.Verified, "dns:write") || len(res.Unchecked) != 0 {
+			t.Fatalf("expected OAuth policy verification to verify write permissions: verified=%v unchecked=%v", res.Verified, res.Unchecked)
+		}
+	})
+
+	t.Run("distinguishes missing, unavailable readback, pending approval, active replacement, and detached retirement", func(t *testing.T) {
+		policy := makePolicy(true)
+		now := time.Now().UTC()
+
+		// Missing with no pending approval.
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg := setupNoCheckoutNoOAuth(t, agent)
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := cloudflareEnvironmentStatus(context.Background(), target)
+		if err != nil || res.Authentication != "none" || res.Management != "missing" {
+			t.Fatalf("missing status: res=%+v err=%v", res, err)
+		}
+
+		// Pending approval.
+		agent.approvals = []api.ApprovalInfo{{
+			ID:      approvalID,
+			Status:  "pending",
+			Plan:    json.RawMessage(`{"action":"set","name":"CF_TOKEN","exists":false,"cloudflare":{"action":"install","expected_revision":0,"account_id":"acct-shop","attempt_id":"0123456789abcdef0123456789abcdef"}}`),
+			Created: now,
+			Expires: now.Add(time.Hour),
+		}}
+		target, _ = resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		})
+		res, err = cloudflareEnvironmentStatus(context.Background(), target)
+		if err != nil || res.Management != "pending_approval" {
+			t.Fatalf("pending approval status: res=%+v err=%v", res, err)
+		}
+		agent.approvals = nil
+
+		// Unavailable readback on managed credential.
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:     "shop",
+			Environment: "prod",
+			Mode:        "managed",
+			SecretName:  "CF_TOKEN",
+			Revision:    1,
+			AttemptID:   "0123456789abcdef0123456789abcdef",
+			Current: &api.CloudflareTokenMetadata{
+				ID: "tok-1", Name: "kedgr-shop-prod-1", AccountID: accountID, ClientID: "c1",
+				ZoneIDs: []string{zoneID}, Policy: policy, CreatedAt: now,
+			},
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: "tok-1", State: "unavailable"},
+				{Kind: "tunnel", ResourceID: accountID, State: "unavailable"},
+				{Kind: "zone", ResourceID: zoneID, State: "unavailable"},
+			},
+		}
+		target, _ = resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		})
+		res, err = cloudflareEnvironmentStatus(context.Background(), target)
+		if err != nil || res.Management != "unavailable_readback" || len(res.Verified) != 0 {
+			t.Fatalf("unavailable readback status: res=%+v err=%v", res, err)
+		}
+
+		// Active replacement awaiting retirement.
+		agent.credential.Revision = 2
+		agent.credential.Current.ID = "tok-2"
+		agent.credential.Previous = &api.CloudflareTokenMetadata{
+			ID: "tok-1", Name: "kedgr-shop-prod-1", AccountID: accountID, ClientID: "c1",
+			ZoneIDs: []string{zoneID}, Policy: policy, CreatedAt: now.Add(-time.Hour),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: "tok-2", State: "ok"},
+			{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+			{Kind: "zone", ResourceID: zoneID, State: "ok"},
+		}
+		target, _ = resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		})
+		res, err = cloudflareEnvironmentStatus(context.Background(), target)
+		if err != nil || res.Management != "active_replacement_awaiting_retirement" || res.PreviousTokenID != "tok-1" {
+			t.Fatalf("active replacement awaiting retirement: res=%+v err=%v", res, err)
+		}
+
+		// Detached credential awaiting retirement (mode: pending).
+		agent.credential.Mode = "pending"
+		agent.credential.Current = nil
+		agent.credential.Checks = nil
+		target, _ = resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		})
+		res, err = cloudflareEnvironmentStatus(context.Background(), target)
+		if err != nil || res.Authentication != "pending_retirement" || res.Management != "detached_awaiting_retirement" || res.PreviousTokenID != "tok-1" {
+			t.Fatalf("detached awaiting retirement: res=%+v err=%v", res, err)
+		}
+	})
+}
