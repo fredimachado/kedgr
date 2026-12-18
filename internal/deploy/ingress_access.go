@@ -658,6 +658,21 @@ func (p *accessPlanner) revocations() {
 	})
 }
 
+// accessTransition says how the protection of host changes from the policy before to the policy after, where an empty
+// policy is public. It is empty when the protection stays the same. Release comparisons and live previews share it, so
+// both say "<host> becomes public" for the same change.
+func accessTransition(host, before, after string) string {
+	switch {
+	case before == after:
+		return ""
+	case after == "":
+		return host + " becomes public"
+	case before == "":
+		return host + " becomes protected by access policy " + after
+	}
+	return host + " changes from access policy " + before + " to " + after
+}
+
 // accessMember is the normalized identity of one include: its selector kind and value. Emails and domains compare
 // without case; a selector Kedgr does not model compares by its JSON.
 func accessMember(r cloudflare.AccessRule) string {

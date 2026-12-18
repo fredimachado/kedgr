@@ -531,39 +531,67 @@ func (d *differ) migrations(p, n *manifest.Migrations) {
 	}
 }
 
-// ingress notes hostnames that are added, removed or retargeted.
+// ingress notes hostnames that are added, removed or retargeted, and the Access protection of each hostname both releases
+// declare. A retained hostname that loses its reference gets a note that it becomes public; a removed hostname is only a
+// route removal.
 func (d *differ) ingress(p, n manifest.App) {
 	ph, nh := hostnameTargets(p), hostnameTargets(n)
 	for _, host := range union(ph, nh) {
 		pr, hadP := ph[host]
 		nr, hasN := nh[host]
-		if hadP != hasN || pr != nr {
-			d.row([]string{"ingress", host}, diffSide(pr, hadP), diffSide(nr, hasN))
+		if hadP != hasN || pr.Target != nr.Target {
+			d.row([]string{"ingress", host}, diffSide(pr.Target, hadP), diffSide(nr.Target, hasN))
 		}
 		switch {
+		case !hadP && nr.Access != "":
+			d.add("ingress", "+ %s (access policy %s)", host, nr.Access)
+			d.row([]string{"ingress", host, "access"}, nil, &nr.Access)
+			continue
 		case !hadP:
 			d.add("ingress", "+ %s", host)
+			continue
 		case !hasN:
 			d.add("ingress", "- %s", host)
-		case pr != nr:
+			continue
+		case pr.Target != nr.Target:
 			target := "role"
 			if n.Kind == "compose" {
 				target = "service"
 			}
-			d.add("ingress", "~ %s %s %s -> %s", host, target, pr, nr)
+			d.add("ingress", "~ %s %s %s -> %s", host, target, pr.Target, nr.Target)
+		}
+		if change := accessTransition(host, pr.Access, nr.Access); change != "" {
+			d.row([]string{"ingress", host, "access"}, diffSide(pr.Access, pr.Access != ""), diffSide(nr.Access, nr.Access != ""))
+			if nr.Access == "" {
+				d.fields = append(d.fields, DiffField{Path: []string{"ingress", host, "access"}, Note: change})
+			}
+			d.add("ingress", "~ %s", change)
 		}
 	}
 }
 
-// hostnameTargets maps each hostname to its image role or Compose service and port.
-func hostnameTargets(a manifest.App) map[string]string {
-	out := map[string]string{}
+// hostnameTarget is what a release declares for one hostname: its image role or Compose service and port, and the Access
+// policy that protects it, empty for a public hostname.
+type hostnameTarget struct {
+	Target string
+	Access string
+}
+
+// hostnameTargets maps each hostname to its target and protection.
+func hostnameTargets(a manifest.App) map[string]hostnameTarget {
+	ref := func(s *string) string {
+		if s == nil {
+			return ""
+		}
+		return *s
+	}
+	out := map[string]hostnameTarget{}
 	for _, h := range a.Hostnames {
-		out[h.Hostname] = fmt.Sprintf("%s:%d", h.Service, h.Port)
+		out[h.Hostname] = hostnameTarget{Target: fmt.Sprintf("%s:%d", h.Service, h.Port), Access: ref(h.Access)}
 	}
 	for role, r := range a.Roles {
 		for _, host := range r.Hostnames {
-			out[host] = role
+			out[host] = hostnameTarget{Target: role, Access: ref(r.Access)}
 		}
 	}
 	return out

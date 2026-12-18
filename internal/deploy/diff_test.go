@@ -591,3 +591,89 @@ func TestReleaseDiffComposeHostnames(t *testing.T) {
 		t.Error("first release lost New")
 	}
 }
+
+// A hostname's Access reference is part of its declaration. Adding, switching or removing it on a retained hostname is a
+// change of its own, apart from the route's target; removing it warns that the hostname becomes public. A hostname that is
+// added or removed is a route change, never a public transition.
+func TestReleaseDiffAccessTransitions(t *testing.T) {
+	const host = "api.example.com"
+	image := func(target, access string) *ReleaseSide {
+		return side(apiManifest(func(_ *manifest.Manifest, a *manifest.App) {
+			if target == "" {
+				return
+			}
+			r := a.Roles["web"]
+			r.Hostnames = []string{host}
+			if access != "" {
+				r.Access = &access
+			}
+			roles := map[string]manifest.Role{target: r}
+			a.Roles = roles
+		}), oldDigest, "v1")
+	}
+	compose := func(target, access string) *ReleaseSide {
+		var hostnames []manifest.ComposeHostname
+		if target != "" {
+			h := manifest.ComposeHostname{Hostname: host, Service: target, Port: 80}
+			if access != "" {
+				h.Access = &access
+			}
+			hostnames = append(hostnames, h)
+		}
+		m := manifest.Manifest{Project: "demo", Network: "demo", Apps: map[string]manifest.App{"api": {Kind: "compose", File: "compose.yml", Hostnames: hostnames}}}
+		return side(m, oldDigest, "")
+	}
+	for _, kind := range []struct {
+		name       string
+		make       func(target, access string) *ReleaseSide
+		web, other string // the role or service names, and how the diff shows them
+		shown      string
+		verb       string
+	}{
+		{"image", image, "web", "admin", "web", "role"},
+		{"compose", compose, "web", "admin", "web:80", "service"},
+	} {
+		shownOther := strings.Replace(kind.shown, "web", "admin", 1)
+		access := `,{"path":["ingress","api.example.com","access"]`
+		for _, tc := range []struct {
+			name                           string
+			prevTarget, prevAccess         string
+			nextTarget, nextAccess, change string
+			fields                         string
+		}{
+			{"protection added", kind.web, "", kind.web, "family", "ingress: ~ api.example.com becomes protected by access policy family",
+				`[` + access[1:] + `,"after":"family"}]`},
+			{"protection switched", kind.web, "family", kind.web, "ops", "ingress: ~ api.example.com changes from access policy family to ops",
+				`[` + access[1:] + `,"before":"family","after":"ops"}]`},
+			{"protection removed", kind.web, "family", kind.web, "", "ingress: ~ api.example.com becomes public",
+				`[` + access[1:] + `,"before":"family"}` + access + `,"note":"api.example.com becomes public"}]`},
+			{"unchanged", kind.web, "family", kind.web, "family", "", `null`},
+			{"target and protection", kind.web, "family", kind.other, "", "ingress: ~ api.example.com " + kind.verb + " " + kind.shown + " -> " + shownOther + "\ningress: ~ api.example.com becomes public",
+				`[{"path":["ingress","api.example.com"],"before":"` + kind.shown + `","after":"` + shownOther + `"}` + access + `,"before":"family"}` + access + `,"note":"api.example.com becomes public"}]`},
+			{"protected hostname added", "", "", kind.web, "family", "ingress: + api.example.com (access policy family)",
+				`[{"path":["ingress","api.example.com"],"after":"` + kind.shown + `"}` + access + `,"after":"family"}]`},
+			{"protected hostname removed", kind.web, "family", "", "", "ingress: - api.example.com",
+				`[{"path":["ingress","api.example.com"],"before":"` + kind.shown + `"}]`},
+		} {
+			t.Run(kind.name+"/"+tc.name, func(t *testing.T) {
+				d := ReleaseDiff("api", kind.make(tc.prevTarget, tc.prevAccess), kind.make(tc.nextTarget, tc.nextAccess))
+				var ingress []string
+				for _, c := range changesOf(d) {
+					if strings.HasPrefix(c, "ingress: ") {
+						ingress = append(ingress, c)
+					}
+				}
+				if got := strings.Join(ingress, "\n"); got != tc.change {
+					t.Errorf("changes %q, want %q", got, tc.change)
+				}
+				var fields []DiffField
+				for _, f := range d.Fields {
+					if f.Path[0] == "ingress" {
+						fields = append(fields, f)
+					}
+				}
+				assertDiffJSON(t, fields, tc.fields)
+			})
+		}
+	}
+}
