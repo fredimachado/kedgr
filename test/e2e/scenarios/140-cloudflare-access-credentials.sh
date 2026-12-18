@@ -136,6 +136,7 @@ add_isolated_env() {
 add_isolated_env "$dns_proj" "$dns_env" "KEDGR_CF140_DNS_TOKEN" || die "add dns env"
 add_isolated_env "$nodns_proj" "$nodns_env" "KEDGR_CF140_NODNS_TOKEN" || die "add nodns env"
 add_isolated_env "$inv_proj" "$inv_env" "KEDGR_CF140_INV_TOKEN" || die "add inv env"
+create_environment_network "$dns_proj-$dns_env" || die "create dns environment network"
 start_agent >/dev/null || die "start agent with isolated environments"
 
 # Fake browser helper completes redirects in memory and records scope requests (never secrets/codes).
