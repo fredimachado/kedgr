@@ -511,8 +511,19 @@ func TestCloudflareApprovalPreservesDecisionFields(t *testing.T) {
 	}
 	second, secondMeta := e.issueChild("kedgr-dec-2", twoZonePolicy, &exp)
 
-	// Hold a rotation installation via agent token.
+	// Hold a rotation installation via agent token and list pending approvals through deploy.Controller.Redactor.
 	held := e.f.hold("POST", "/secrets", apAgentAdmin, e.installBody("CF_TOKEN", second.Value, 1, "att-dec-2", secondMeta, false))
+	wList := e.f.call("GET", "/approvals?status=pending", apAdminToken, "")
+	if wList.Code != http.StatusOK {
+		t.Fatalf("list pending approvals after managed install: %d %s", wList.Code, wList.Body.String())
+	}
+	if strings.Contains(wList.Body.String(), first.Value) || strings.Contains(wList.Body.String(), second.Value) {
+		t.Fatalf("approval listing leaked managed Cloudflare secret")
+	}
+	var listed []api.ApprovalInfo
+	if err := json.Unmarshal(wList.Body.Bytes(), &listed); err != nil || len(listed) != 1 || listed[0].ID != held.ID || len(listed[0].Plan) == 0 {
+		t.Fatalf("unexpected pending approval listing: %s (%v)", wList.Body.String(), err)
+	}
 	var heldPlan api.SecretPlan
 	if err := strictjson.Unmarshal(held.Plan, &heldPlan); err != nil {
 		t.Fatalf("decode held plan: %v", err)
