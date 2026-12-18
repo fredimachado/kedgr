@@ -160,7 +160,7 @@ func (f *Fake) accessProviders(w http.ResponseWriter, r *http.Request) {
 			writeFailure(w, http.StatusBadRequest, 1001, "Invalid identity provider")
 			return
 		}
-		provider.ID = f.nextID()
+		provider.ID = f.nextUUID()
 		f.providers[provider.ID] = accessJSON(provider)
 		f.note(r, "idp_create", provider.ID)
 		writeResult(w, provider)
@@ -218,7 +218,7 @@ func (f *Fake) accessPolicies(w http.ResponseWriter, r *http.Request, parts []st
 		}
 		kind := "policy_update"
 		if id == "" {
-			id = f.nextID()
+			id = f.nextUUID()
 			kind = "policy_create"
 		}
 		policy.ID, policy.Reusable, policy.AppCount = id, true, 0
@@ -327,7 +327,7 @@ func (f *Fake) accessApps(w http.ResponseWriter, r *http.Request, parts []string
 		}
 		kind := "app_update"
 		if id == "" {
-			id = f.nextID()
+			id = f.nextUUID()
 			app.AUD = "fake-audience-" + id
 			kind = "app_create"
 		} else {
