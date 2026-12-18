@@ -173,8 +173,27 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
 	}
 	if len(existingAttempts) > 0 {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "run kedgr cloudflare connect --resume", cloudflareOutcome{ApprovalID: existingAttempts[0].ApprovalID}),
-			fmt.Errorf("unfinished Cloudflare attempt %s exists for %s/%s; run kedgr cloudflare connect --resume", existingAttempts[0].ID, target.agent.Project, target.agent.Env)
+		reconcileTarget := target
+		reconcileTarget.status = freshStatus
+		var confirmedOutcome *cloudflareOutcome
+		for _, existing := range existingAttempts {
+			rec, recErr := reconcileCloudflareAttemptWithFlags(ctx, reconcileTarget, existing, f, out, errout)
+			if recErr != nil || rec.State == "held" || rec.State == "retirement_pending" {
+				return rec, recErr
+			}
+			if rec.State == "connected" && rec.Confirmed {
+				cp := rec
+				confirmedOutcome = &cp
+			}
+		}
+		if confirmedOutcome != nil {
+			return *confirmedOutcome, nil
+		}
+		return cloudflareOutcome{
+			State:    "cleaned",
+			Action:   "cleanup",
+			Recovery: "run kedgr cloudflare connect to create and install a fresh credential",
+		}, nil
 	}
 
 	// Step 3: Acquire OAuth credential and save the complete non-secret attempt BEFORE sending POST.
@@ -542,6 +561,13 @@ func writeCloudflareConnectOutcomeText(out io.Writer, plan cloudflarePlan, outco
 			fmt.Fprintln(out, "Cloudflare connected. The preexisting external token at Cloudflare was left alone and ingress resources were unchanged.")
 		} else {
 			fmt.Fprintln(out, "Cloudflare connected. Ingress resources were unchanged.")
+		}
+	case "cleaned":
+		fmt.Fprintln(out, "Deleted unused Cloudflare candidate token. Run kedgr cloudflare connect to create and install a fresh credential.")
+	case "retirement_pending":
+		fmt.Fprintln(out, "The agent stored and verified the replacement credential, but retirement of the previous credential is still pending.")
+		if outcome.Recovery != "" {
+			fmt.Fprintf(out, "Recovery: %s\n", terminalSafe(outcome.Recovery))
 		}
 	default:
 		if outcome.Recovery != "" {

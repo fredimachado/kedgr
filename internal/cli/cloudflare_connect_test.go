@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,12 @@ type fakeConnectAgent struct {
 	version          string
 	scope            string
 	credential       api.CloudflareCredentialStatus
+	credentialErr    bool
+	credentialHook   func(r *http.Request) (status int, body []byte, handled bool)
+	approvals        []api.ApprovalInfo
+	approvalsStatus  int
+	approvalsBody    []byte
+	approvalsErr     bool
 	installStatus    int
 	installBody      []byte
 	installErr       bool
@@ -63,6 +70,12 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 		info := api.AgentInfo{Project: fa.project, Environment: fa.env, Version: fa.version}
 		caller := api.CallerInfo{Scope: fa.scope, Agent: true}
 		cred := fa.credential
+		credErr := fa.credentialErr
+		credHook := fa.credentialHook
+		approvals := slices.Clone(fa.approvals)
+		approvalsStatus := fa.approvalsStatus
+		approvalsBody := fa.approvalsBody
+		approvalsErr := fa.approvalsErr
 		hook := fa.installHook
 		installStatus := fa.installStatus
 		installBody := fa.installBody
@@ -76,7 +89,38 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/whoami"):
 			_ = json.NewEncoder(w).Encode(caller)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/cloudflare/credential"):
+			if credErr {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(api.Error{Code: "state_unavailable", Message: "state unavailable"})
+				return
+			}
+			if credHook != nil {
+				if st, b, handled := credHook(r); handled {
+					w.WriteHeader(st)
+					_, _ = w.Write(b)
+					return
+				}
+			}
 			_ = json.NewEncoder(w).Encode(cred)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/approvals"):
+			if approvalsErr {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(api.Error{Code: "state_unavailable", Message: "state unavailable"})
+				return
+			}
+			if approvalsBody != nil {
+				st := approvalsStatus
+				if st == 0 {
+					st = http.StatusOK
+				}
+				w.WriteHeader(st)
+				_, _ = w.Write(approvalsBody)
+				return
+			}
+			if approvals == nil {
+				approvals = []api.ApprovalInfo{}
+			}
+			_ = json.NewEncoder(w).Encode(approvals)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/secrets"):
 			var raw bytes.Buffer
 			_, _ = raw.ReadFrom(r.Body)

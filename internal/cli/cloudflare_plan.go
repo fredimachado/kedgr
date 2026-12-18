@@ -620,8 +620,6 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 			fmt.Fprintln(errout, usageLine)
 			return 2
 		}
-		fmt.Fprintln(errout, "kedgr cloudflare connect --resume is not available in this build yet")
-		return 1
 	}
 
 	ctx, stop := cloudflareCommandContext()
@@ -640,6 +638,30 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 			return 2
 		}
 		return 1
+	}
+
+	if opts.resume {
+		resumePlan, outcome, rErr := runCloudflareResume(ctx, target, opts, out, errout)
+		if isInterrupt(ctx) {
+			fmt.Fprintln(errout, "interrupted")
+			return 130
+		}
+		if opts.asJSON {
+			if encErr := writeCloudflareConnectOutcomeJSON(out, resumePlan, outcome); encErr != nil {
+				fmt.Fprintln(errout, encErr)
+				return 1
+			}
+		} else {
+			formatCloudflareResumeOutcome(out, resumePlan, outcome)
+		}
+		if outcome.State == "held" {
+			return exitHeld
+		}
+		if rErr != nil {
+			fmt.Fprintln(errout, terminalSafe(rErr.Error()))
+			return 1
+		}
+		return 0
 	}
 
 	plan, err := planCloudflareConnection(ctx, target, opts)
