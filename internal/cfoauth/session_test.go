@@ -1642,9 +1642,32 @@ func TestCloudflareLogoutBlockedLookupDoesNotHangDeletion(t *testing.T) {
 			}
 		}()
 
-		out, err := mgr.Logout(context.Background(), false)
-		if !errors.Is(err, ErrStoreUnavailable) || out.Local != LogoutLocalFailed {
-			t.Fatalf("out=%+v err=%v, want Local=failed + ErrStoreUnavailable", out, err)
+		type logoutResult struct {
+			out LogoutOutcome
+			err error
+		}
+		done := make(chan logoutResult, 1)
+		go func() {
+			out, err := mgr.Logout(context.Background(), false)
+			done <- logoutResult{out: out, err: err}
+		}()
+
+		const watchdogLimit = 5 * time.Second
+		watchdog := time.NewTimer(watchdogLimit)
+		defer watchdog.Stop()
+
+		var got logoutResult
+		select {
+		case got = <-done:
+		case <-watchdog.C:
+			if uErr := unlock(); uErr != nil {
+				t.Errorf("unlock after watchdog: %v", uErr)
+			}
+			<-done
+			t.Fatalf("Logout did not return within %v while session lock was held", watchdogLimit)
+		}
+		if !errors.Is(got.err, ErrStoreUnavailable) || got.out.Local != LogoutLocalFailed {
+			t.Fatalf("out=%+v err=%v, want Local=failed + ErrStoreUnavailable", got.out, got.err)
 		}
 	})
 }
