@@ -129,5 +129,8 @@ func routeLine(ch api.IngressChange) string {
 	if ch.DNS != "" {
 		line += ", DNS " + ch.DNS
 	}
+	if ch.Access != "" {
+		line += "; " + ch.Access
+	}
 	return line
 }
