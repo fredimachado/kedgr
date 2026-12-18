@@ -145,7 +145,7 @@ func TestIngressStatusAccessSessions(t *testing.T) {
 					t.Errorf("text lacks %q:\n%s", line, text)
 				}
 			}
-			if got := strings.HasSuffix(text, note); got != tc.note {
+			if got := strings.Contains(text, "Global login"); got != tc.note || tc.note && !strings.HasSuffix(text, note) {
 				t.Errorf("note %v, want %v:\n%s", got, tc.note, text)
 			}
 			if tc.lines == nil && strings.Contains(text, "session") {
