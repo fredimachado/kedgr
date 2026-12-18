@@ -80,18 +80,32 @@ type PermissionGroup struct {
 	Scopes []string `json:"scopes,omitempty"`
 }
 
-type tokenPolicy struct {
+// TokenPolicy is fake-local Cloudflare wire data for one account token policy.
+type TokenPolicy struct {
 	ID               string            `json:"id,omitempty"`
 	Effect           string            `json:"effect"`
 	PermissionGroups []PermissionGroup `json:"permission_groups"`
 	Resources        map[string]string `json:"resources"`
 }
 
+// SeedTokenFixture seeds an account API token in the OAuth fake for recovery tests.
+type SeedTokenFixture struct {
+	AccountID     string        `json:"account_id"`
+	ID            string        `json:"id,omitempty"`
+	Name          string        `json:"name"`
+	Status        string        `json:"status,omitempty"`
+	ProvisionerID string        `json:"provisioner_id,omitempty"`
+	IssuedOn      string        `json:"issued_on,omitempty"`
+	ExpiresOn     string        `json:"expires_on,omitempty"`
+	Policies      []TokenPolicy `json:"policies,omitempty"`
+	Value         string        `json:"value,omitempty"`
+}
+
 type accountToken struct {
 	ID              string        `json:"id"`
 	Name            string        `json:"name"`
 	Status          string        `json:"status"`
-	Policies        []tokenPolicy `json:"policies"`
+	Policies        []TokenPolicy `json:"policies"`
 	ExpiresOn       string        `json:"expires_on,omitempty"`
 	IssuedOn        string        `json:"issued_on"`
 	ModifiedOn      string        `json:"modified_on"`
@@ -217,6 +231,106 @@ func defaultGroups() []PermissionGroup {
 		{AccessZoneWriteGroupID, "Access: Apps and Policies Write", []string{"com.cloudflare.api.account.zone"}},
 		{AccessOrganizationsWriteGroupID, "Access: Organizations, Identity Providers, and Groups Write", []string{"com.cloudflare.api.account"}},
 	}
+}
+
+// SeedAccountToken registers a synthetic account token directly in an existing
+// fake account and returns its token ID. When fix.ID names an existing token
+// and fix.Name is empty, its status and expiry are updated in place while
+// preserving its secret value and policies.
+func (f *OAuthFake) SeedAccountToken(fix SeedTokenFixture) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a := f.accounts[fix.AccountID]
+	if a == nil {
+		return "", false
+	}
+	if fix.ID != "" {
+		if existing := a.tokens[fix.ID]; existing != nil && fix.Name == "" {
+			if fix.Status != "" {
+				existing.Status = fix.Status
+			}
+			existing.ExpiresOn = fix.ExpiresOn
+			return existing.ID, true
+		}
+	}
+	if fix.Name == "" {
+		return "", false
+	}
+	id := fix.ID
+	if id == "" {
+		id = f.nextResourceID()
+	}
+	status := fix.Status
+	if status == "" {
+		status = "active"
+	}
+	issuedOn := fix.IssuedOn
+	if issuedOn == "" {
+		issuedOn = time.Now().UTC().Format(time.RFC3339)
+	}
+	policies := slices.Clone(fix.Policies)
+	if len(policies) == 0 {
+		policies = []TokenPolicy{{
+			ID:               f.nextResourceID(),
+			Effect:           "allow",
+			PermissionGroups: []PermissionGroup{{ID: TunnelWriteGroupID, Name: "Cloudflare Tunnel Write"}},
+			Resources:        map[string]string{"com.cloudflare.api.account." + fix.AccountID: "*"},
+		}}
+	} else {
+		for i := range policies {
+			if policies[i].ID == "" {
+				policies[i].ID = f.nextResourceID()
+			}
+			if policies[i].Effect == "" {
+				policies[i].Effect = "allow"
+			}
+		}
+	}
+	provType := ""
+	if fix.ProvisionerID != "" {
+		provType = "com.cloudflare.api.oauthtoken"
+	}
+	val := fix.Value
+	if val == "" {
+		val = f.next("seeded")
+	}
+	tok := &accountToken{
+		ID:              id,
+		Name:            fix.Name,
+		Status:          status,
+		Policies:        policies,
+		ExpiresOn:       fix.ExpiresOn,
+		IssuedOn:        issuedOn,
+		ModifiedOn:      issuedOn,
+		ProvisionerID:   fix.ProvisionerID,
+		ProvisionerType: provType,
+		value:           val,
+		account:         fix.AccountID,
+	}
+	if _, exists := a.tokens[id]; !exists {
+		a.order = append(a.order, id)
+	}
+	a.tokens[id] = tok
+	f.children[tok.value] = tok
+	return id, true
+}
+
+// RemoveAccountToken deletes a previously seeded or issued account token out of
+// band (without recording an API call) to simulate an already-deleted token.
+func (f *OAuthFake) RemoveAccountToken(accountID, tokenID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a := f.accounts[accountID]
+	if a == nil {
+		return false
+	}
+	tok := a.tokens[tokenID]
+	if tok == nil {
+		return false
+	}
+	delete(a.tokens, tokenID)
+	delete(f.children, tok.value)
+	return true
 }
 
 // AddAccount returns an account's existing ingress fixture, or creates one.
@@ -840,7 +954,7 @@ func (f *OAuthFake) accountTokens(w http.ResponseWriter, r *http.Request, t oaut
 	case "tokens_create":
 		var body struct {
 			Name      string        `json:"name"`
-			Policies  []tokenPolicy `json:"policies"`
+			Policies  []TokenPolicy `json:"policies"`
 			ExpiresOn string        `json:"expires_on"`
 		}
 		raw, err := io.ReadAll(r.Body)
@@ -947,6 +1061,15 @@ func (f *OAuthFake) controlOAuth(w http.ResponseWriter, r *http.Request) {
 			AccountID string `json:"account_id"`
 			Name      string `json:"name"`
 		} `json:"zone_fixtures"`
+		PermissionGroupFixtures []struct {
+			AccountID string            `json:"account_id"`
+			Groups    []PermissionGroup `json:"groups"`
+		} `json:"permission_group_fixtures"`
+		TokenFixtures       []SeedTokenFixture `json:"token_fixtures"`
+		RemoveTokenFixtures []struct {
+			AccountID string `json:"account_id"`
+			ID        string `json:"id"`
+		} `json:"remove_token_fixtures"`
 	}
 	if !controlDecode(w, r, &body) {
 		return
@@ -972,6 +1095,30 @@ func (f *OAuthFake) controlOAuth(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.resources.AddZone(z.Name)
+	}
+	for _, pg := range body.PermissionGroupFixtures {
+		f.mu.Lock()
+		a := f.accounts[pg.AccountID]
+		if a != nil {
+			a.groups = slices.Clone(pg.Groups)
+		}
+		f.mu.Unlock()
+		if a == nil {
+			writeJSON(w, 400, map[string]string{"error": "unknown account"})
+			return
+		}
+	}
+	for _, tf := range body.TokenFixtures {
+		if _, ok := f.SeedAccountToken(tf); !ok {
+			writeJSON(w, 400, map[string]string{"error": "invalid token fixture"})
+			return
+		}
+	}
+	for _, rm := range body.RemoveTokenFixtures {
+		if !f.RemoveAccountToken(rm.AccountID, rm.ID) {
+			writeJSON(w, 400, map[string]string{"error": "unknown token fixture"})
+			return
+		}
 	}
 	f.Configure(body.OAuthConfig)
 	writeJSON(w, 200, map[string]bool{"configured": true})

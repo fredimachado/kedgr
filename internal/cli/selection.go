@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -37,7 +38,10 @@ func resolveSelection(command string, in selectionInput) (commandSelection, erro
 		if in.intent != nil {
 			return s, agentclient.UsageError("--context is not allowed for an alias")
 		}
-		if !slices.Contains([]string{"context current", "config validate", "deploy", "apply", "ps", "logs", "server list"}, command) {
+		if !slices.Contains([]string{
+			"context current", "config validate", "deploy", "apply", "ps", "logs", "server list",
+			"cloudflare connect", "cloudflare status", "cloudflare rotate", "cloudflare disconnect",
+		}, command) {
 			return s, agentclient.UsageError("--context is not a selector for this command")
 		}
 		if len(in.contexts) != 1 || in.projectGiven || in.envGiven {
@@ -95,7 +99,7 @@ func resolveSelection(command string, in selectionInput) (commandSelection, erro
 		return s, err
 	}
 	s.location = location
-	if !explicit || (command != "config validate" && command != "deploy" && command != "apply") {
+	if !explicit || (command != "config validate" && command != "deploy" && command != "apply" && command != "cloudflare connect") {
 		return s, nil
 	}
 	if _, err := s.inspect(); err != nil {
@@ -157,4 +161,32 @@ func localSourceError(s commandSelection, err error) error {
 		return fmt.Errorf("linked manifest directory %s is unavailable: %s; use context link from its checkout", terminalSafe(s.selector.ManifestDir), terminalSafe(err.Error()))
 	}
 	return fmt.Errorf("manifest directory %s is unavailable: %s", terminalSafe(s.selector.ManifestDir), terminalSafe(err.Error()))
+}
+
+func bindSelectionFlags(fset *flag.FlagSet, in *selectionInput, withManifestDir bool) {
+	fset.Func("context", "", func(value string) error {
+		in.contexts = append(in.contexts, value)
+		return nil
+	})
+	fset.StringVar(&in.project, "project", "", "")
+	fset.StringVar(&in.env, "e", "", "")
+	fset.StringVar(&in.config, "config", "", "")
+	if withManifestDir {
+		fset.StringVar(&in.dir, "manifest-dir", "", "")
+	}
+}
+
+func recordSelectionVisits(fset *flag.FlagSet, in *selectionInput) {
+	fset.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "e":
+			in.envGiven = true
+		case "project":
+			in.projectGiven = true
+		case "manifest-dir":
+			in.dirGiven = true
+		case "config":
+			in.configGiven = true
+		}
+	})
 }

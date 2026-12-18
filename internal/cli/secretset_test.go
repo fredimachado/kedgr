@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"kedgr/internal/api"
+	"kedgr/internal/cloudflare"
 	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/dialtest"
 	"kedgr/internal/manifest"
@@ -190,6 +191,112 @@ func TestGuideForCloudflareTokenLinksTheTemplateWithBothPermissions(t *testing.T
 	}
 	if strings.Contains(guideText(g), "Limit it to the zones") {
 		t.Fatalf("guide %q says to limit the zones although DNS is off", guideText(g))
+	}
+}
+
+// TestPermissionsFeedTemplateAndPolicy checks that the shared permission calculation drives both the manual
+// token link (without Zone Read) and the automatic credential policy (with provisioning-only Zone Read when DNS is on).
+func TestPermissionsFeedTemplateAndPolicy(t *testing.T) {
+	const (
+		accountID    = "acct0000000000000000000000000001"
+		zoneID       = "zone0000000000000000000000000001"
+		tunnelID     = "c07321b023e944ff818fec44d8203567"
+		dnsID        = "4755a26eedb94da69e1066d98aa820be"
+		zoneReadID   = "c8fed203ed3043cba015a93ad1616f1f"
+		accessAcctID = "11111111111111111111111111111111"
+		accessZoneID = "22222222222222222222222222222222"
+		accessOrgID  = "33333333333333333333333333333333"
+		apiTokensID  = "44444444444444444444444444444444"
+	)
+	catalog := []cloudflare.PermissionGroup{
+		{ID: tunnelID, Name: "Cloudflare Tunnel Write", Scopes: []string{"com.cloudflare.api.account"}},
+		{ID: dnsID, Name: "DNS Write", Scopes: []string{"com.cloudflare.api.account.zone"}},
+		{ID: zoneReadID, Name: "Zone Read", Scopes: []string{"com.cloudflare.api.account.zone"}},
+		{ID: accessZoneID, Name: "Access: Apps and Policies Write", Scopes: []string{"com.cloudflare.api.account.zone"}},
+		{ID: accessAcctID, Name: "Access: Apps and Policies Write", Scopes: []string{"com.cloudflare.api.account"}},
+		{ID: accessOrgID, Name: "Access: Organizations, Identity Providers, and Groups Write", Scopes: []string{"com.cloudflare.api.account"}},
+		{ID: apiTokensID, Name: "Account API Tokens Write", Scopes: []string{"com.cloudflare.api.account"}},
+	}
+
+	cases := []struct {
+		name           string
+		dns, access    bool
+		wantTemplate   []permissionGroup
+		wantAccountIDs []string
+		wantZoneIDs    []string
+	}{
+		{
+			name:           "tunnel_only",
+			dns:            false,
+			access:         false,
+			wantTemplate:   []permissionGroup{{tunnelID, "edit"}},
+			wantAccountIDs: []string{tunnelID},
+		},
+		{
+			name:           "tunnel_and_dns",
+			dns:            true,
+			access:         false,
+			wantTemplate:   []permissionGroup{{tunnelID, "edit"}, {"dns", "edit"}},
+			wantAccountIDs: []string{tunnelID},
+			wantZoneIDs:    []string{dnsID, zoneReadID},
+		},
+		{
+			name:           "tunnel_and_access",
+			dns:            false,
+			access:         true,
+			wantTemplate:   []permissionGroup{{tunnelID, "edit"}, {"access", "edit"}, {"access_acct", "edit"}},
+			wantAccountIDs: []string{accessAcctID, accessOrgID, tunnelID},
+		},
+		{
+			name:           "tunnel_dns_and_access",
+			dns:            true,
+			access:         true,
+			wantTemplate:   []permissionGroup{{tunnelID, "edit"}, {"dns", "edit"}, {"access", "edit"}, {"access_acct", "edit"}},
+			wantAccountIDs: []string{accessAcctID, accessOrgID, tunnelID},
+			wantZoneIDs:    []string{dnsID, zoneReadID},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := cloudflareGuide("CF_TOKEN", "kedgr-demo-prod", tc.dns, tc.access)
+			link := urlLine(t, guideText(g))
+			gotTemplate := permissionGroups(t, link)
+			if !slices.Equal(gotTemplate, tc.wantTemplate) {
+				t.Fatalf("manual template = %+v, want %+v", gotTemplate, tc.wantTemplate)
+			}
+			for _, entry := range gotTemplate {
+				if entry.Key == zoneReadID || entry.Key == "zone" || entry.Key == "zone.read" {
+					t.Fatalf("Zone Read must not appear in manual template: %+v", gotTemplate)
+				}
+			}
+
+			var zones []string
+			if tc.dns {
+				zones = []string{zoneID}
+			}
+			policy, err := cloudflare.ResolvePolicy(accountID, cloudflare.Requirements{
+				DNS:     tc.dns,
+				Access:  tc.access,
+				ZoneIDs: zones,
+			}, catalog)
+			if err != nil {
+				t.Fatalf("ResolvePolicy: %v", err)
+			}
+			wantPolicies := []cloudflare.Policy{
+				{Resource: "com.cloudflare.api.account." + accountID, GroupIDs: tc.wantAccountIDs},
+			}
+			if len(tc.wantZoneIDs) > 0 {
+				wantPolicies = append(wantPolicies, cloudflare.Policy{
+					Resource: "com.cloudflare.api.account.zone." + zoneID,
+					GroupIDs: tc.wantZoneIDs,
+				})
+			}
+			wantPolicy := cloudflare.CredentialPolicy{AccountID: accountID, Policies: wantPolicies}
+			if !policy.Equal(wantPolicy) {
+				t.Fatalf("provisioned policy = %+v, want %+v", policy, wantPolicy)
+			}
+		})
 	}
 }
 

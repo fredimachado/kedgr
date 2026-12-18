@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"kedgr/internal/agentclient"
 	"kedgr/internal/cfoauth"
 )
 
@@ -58,9 +59,14 @@ func runCloudflareStatus(args []string, out, errout io.Writer) (code int) {
 	if fset.Parse(args) != nil {
 		return 2
 	}
+	recordSelectionVisits(fset, &opts.selection)
 	if fset.NArg() != 0 {
 		fmt.Fprintln(errout, usageLine)
 		return 2
+	}
+
+	if len(opts.selection.contexts) != 0 || opts.selection.envGiven || opts.selection.projectGiven {
+		return runCloudflareRemoteStatus(opts, usageLine, out, errout)
 	}
 
 	mgr, err := cloudflareSessionProvider()
@@ -123,6 +129,47 @@ func runCloudflareStatus(args []string, out, errout io.Writer) (code int) {
 	if len(granted) > 0 {
 		fmt.Fprintf(out, "Granted       %s\n", formatCloudflareScopes(granted))
 	}
+	return 0
+}
+
+func runCloudflareRemoteStatus(opts cloudflareFlags, usageLine string, out, errout io.Writer) (code int) {
+	ctx, stop := cloudflareCommandContext()
+	defer finishInterrupt(ctx, stop, &code)
+
+	target, err := resolveCloudflareTarget(ctx, "cloudflare status", opts)
+	if err != nil {
+		if isInterrupt(ctx) {
+			fmt.Fprintln(errout, "interrupted")
+			return 130
+		}
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
+		var usage agentclient.UsageError
+		if errors.As(err, &usage) {
+			fmt.Fprintln(errout, usageLine)
+			return 2
+		}
+		return 1
+	}
+
+	res, err := cloudflareEnvironmentStatus(ctx, target)
+	if err != nil {
+		if isInterrupt(ctx) {
+			fmt.Fprintln(errout, "interrupted")
+			return 130
+		}
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
+		return 1
+	}
+
+	if opts.asJSON {
+		if err := writeCloudflareEnvironmentStatusJSON(out, res); err != nil {
+			fmt.Fprintln(errout, err)
+			return 1
+		}
+		return 0
+	}
+
+	writeCloudflareEnvironmentStatusText(out, res)
 	return 0
 }
 

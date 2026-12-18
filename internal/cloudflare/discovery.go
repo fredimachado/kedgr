@@ -89,6 +89,9 @@ func listCloudflare[T any](ctx context.Context, c *Client, path string, query ur
 			if errors.As(err, &api) {
 				return nil, api
 			}
+			if errors.Is(err, errDiscoveryResponse) || isInvalidResponseError(err) {
+				return nil, errDiscoveryResponse
+			}
 			return nil, errors.New("cloudflare discovery request failed")
 		}
 		if p.page != page || p.perPage < 1 || p.perPage > perPage || p.count != len(p.rows) || p.count > p.perPage || p.total < 0 || p.total > maxPages*perPage || p.pages < 0 || p.pages > maxPages {

@@ -153,6 +153,7 @@ func declaredRoutes() []envRoute {
 		jsonRoute[api.SecretsGenerateDeclared](envRoute{pattern: "secrets/generate-declared", method: "POST", scope: "admin", kind: "secret generate declared", gateDryRun: true, summary: fixedSummary("generate the declared secrets")}, (*routeRuntime).handleSecretsGenerateDeclared),
 		// DELETE applies even when the name matches one of the literal POST paths.
 		jsonRoute[api.SecretRequest](envRoute{pattern: "secrets/{name}", method: "DELETE", scope: "admin", kind: "secret delete", gateDryRun: true, summary: summarizeTarget}, (*routeRuntime).handleSecretDelete),
+		{pattern: "cloudflare/credential", method: "GET", scope: "admin", handle: (*routeRuntime).handleCloudflareCredential},
 		jsonRoute[api.DeployRequest](envRoute{pattern: "ingress/apply", method: "POST", scope: "deploy", kind: "ingress apply", gateDryRun: true, summary: summarizeKind}, (*routeRuntime).handleIngressApply),
 		{pattern: "ingress/status", method: "GET", scope: "read", handle: (*routeRuntime).handleIngressStatus},
 		{pattern: "checks", method: "GET", scope: "read", handle: (*routeRuntime).handleChecks},
@@ -248,6 +249,7 @@ func matchesRoute(pattern string, rest []string) bool {
 
 type summaryBody struct {
 	App, Version, KeepDigest, Role, Name, Key, Into, Service string
+	CloudflareAction                                         string
 	KeepVersion, Volumes                                     bool
 	Replicas                                                 *int
 	TargetRelease                                            int64
@@ -285,6 +287,9 @@ func summarize(rest []string, method string, body []byte) string {
 		if r.Name != nil {
 			b.Name = *r.Name
 		}
+		if r.Cloudflare != nil {
+			b.CloudflareAction = r.Cloudflare.Action
+		}
 	case reflect.TypeFor[api.SecretGenerate]():
 		var r api.SecretGenerate
 		_ = json.Unmarshal(body, &r) //nolint:errcheck // The route validates the body; this decode only builds a summary.
@@ -301,11 +306,17 @@ func summarizeKind(kind string, _ []string, _ summaryBody) string {
 	return kind
 }
 
-func summarizeTarget(kind string, rest []string, _ summaryBody) string {
+func summarizeTarget(kind string, rest []string, b summaryBody) string {
+	if b.CloudflareAction != "" {
+		return strings.TrimSpace("cloudflare credential " + cleanText(b.CloudflareAction, 40) + " " + cleanText(rest[1], 80))
+	}
 	return kind + " " + cleanText(rest[1], 80)
 }
 
 func summarizeName(kind string, _ []string, b summaryBody) string {
+	if b.CloudflareAction != "" {
+		return strings.TrimSpace("cloudflare credential " + cleanText(b.CloudflareAction, 40) + " " + cleanText(b.Name, 80))
+	}
 	return kind + " " + cleanText(b.Name, 80)
 }
 

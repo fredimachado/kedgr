@@ -3007,6 +3007,35 @@ Every `kedgr cloudflare` subcommand accepts `--json`.
 
 See [real-service verification](real-service-verification.md) for the owner's Cloudflare OAuth feasibility checks.
 
+#### Managed Cloudflare credentials
+
+Once signed in locally (`kedgr cloudflare login`), you can provision, inspect, rotate, and disconnect a dedicated, least-privilege Cloudflare account API token for each environment:
+
+```bash
+kedgr cloudflare connect --context shop/prod --dry-run
+kedgr cloudflare connect --context shop/prod
+kedgr cloudflare status --context shop/prod
+kedgr cloudflare rotate --context shop/prod
+kedgr cloudflare disconnect --context shop/prod
+```
+
+- **Connecting an environment (`cloudflare connect`).** `connect` reads the selected environment's effective manifest (via `--context PROJECT/ENV`, linked checkout, or `--manifest-dir`), verifies the agent target and admin token, resolves the account and exact DNS zones needed for published hostnames, and creates one per-environment account API token scoped only to `Cloudflare Tunnel Write` on the exact account plus `DNS Write` and `Zone Read` on the exact configured zone IDs when `dns: true` (never wildcards, never `Account API Tokens Write`, and never `zone-access.write`). Run `--dry-run` first to preview the account, zone set, policy diff, and any manifest changes without creating tokens or modifying the agent; if `ingress.cloudflare.account_id` is omitted, Kedgr prints the exact manifest snippet and file to edit without writing it. When the manifest's required policy changes on an already managed environment (for example adding a zone or enabling `dns: true`), `connect` previews the permission additions and removals, creates and verifies the replacement token in the same account, installs it in one agent request, and retires the previous token only after fresh agent checks succeed. Repeating `connect` when the managed credential already matches and passes checks is a no-op.
+- **Cloudflare Access note.** Environments that use Cloudflare Access are not covered yet; until a later release, their Access permissions are not added to the environment token, and ingress preflight refuses safely.
+- **Migrating from a manual token.** When an environment already has an applied manual Cloudflare token secret, `connect` presents the migration explicitly, preserves the existing secret name, installs the new managed token without reading the old secret value or touching the tunnel, connector, or DNS records, and leaves your external provider token untouched for you to retire when ready.
+- **Inspecting an environment (`cloudflare status --context`).** Environment status needs no local checkout. When you are signed in to Cloudflare with token-management scope, Kedgr compares the live provider token policy against the agent's record; when logged out or missing scope, it reports live agent read checks separately from write permissions and marks write permissions unchecked. For manual environments, `status` reports manual mode, applied account, and agent health without inventing a token name, expiry, or provider ID. If a destroyed environment has a retained tunnel record, `status` shows it as `Kept tunnel`.
+- **Rotating a managed credential (`cloudflare rotate`).** `rotate` needs no checkout and keeps the recorded policy unchanged (use `kedgr cloudflare connect` to change permissions or zones). It reproduces the recorded policy in the same account, creates and verifies a replacement token, installs it in one agent request, re-reads authoritative agent checks on the replacement, deletes only the proven managed previous token, persists a non-secret deletion receipt locally, and submits `finish_retirement` to clear the previous record.
+- **Disconnecting an environment (`cloudflare disconnect`).** `disconnect` previews the active managed credential and its dependencies and refuses while applied ingress, managed routes, outstanding adopted DNS cleanup, active connector bindings or releases, a tunnel token secret, or pending environment approvals remain — leaving Cloudflare and the agent unchanged. A kept tunnel with no active ingress dependency does not block disconnection: Kedgr explains the kept tunnel's name, ID, and consequence, preserves the kept-tunnel record, detaches the managed credential from the agent, deletes only the proven managed provider token, and submits `finish_retirement`. Manual environments report that no managed credential is attached and leave the external secret and provider token untouched. Repeating a completed `disconnect` is harmless. `disconnect` never invokes ingress apply, destroy, DNS record deletion, tunnel deletion, or Access removal.
+- **Recovery (`--resume` and `--mark-retired`).** Every mutating command saves a private non-secret local attempt record before calling Cloudflare or the agent and never retries an ambiguous create `POST`. Run `--resume` with `connect`, `rotate`, or `disconnect` to reconcile an uncertain creation, an interrupted transfer, a failed deletion, or a held/rejected/lost acknowledgement without issuing another token `POST`. Orphan cleanup after an uncertain creation requires unique proven ownership (matching account, name, time window, policy, and OAuth client provenance) plus explicit recovery confirmation and never claims to recover a lost token value. If Cloudflare no longer lists a previous token ID during `rotate --resume` or `disconnect --resume`, Kedgr refuses to clear the record automatically and instructs you to confirm retirement in Cloudflare and run `--resume --mark-retired <previous-id>` with explicit confirmation naming `PROJECT/ENV`. `--mark-retired` requires an exact match to `Previous`, revalidates the account and confirmed absence, makes zero provider `DELETE` calls, and works from another machine without the initiating machine's local attempt record.
+- **Protected environments and approval counts.** On a protected environment using an AI agent token (`--agent`), first `connect` requires **1 approval** (`install`), `connect` replacing a managed credential for a policy change requires **2 approvals** (`install` and `finish_retirement`), `rotate` requires **2 approvals** (`install` and `finish_retirement`), and eligible `disconnect` requires **2 approvals** (`detach` and `finish_retirement`). Held approvals exit with code `3`, display non-secret decision details (action, expected revision, account, token metadata, policy diff, dependencies, expiry, and `mark_retired` attestation) in `kedgr approve` and `kedgr ui`, and never expose token values.
+- **Transport assumption, expiry trade-off, and offline independence.** Newly issued child tokens are delivered over the CLI's configured agent transport (HTTPS/TLS or a private loopback/VPN link) and are never placed in CLI arguments, environment variables, manifests, attempt files, or logs. Provisioned environment tokens default to no scheduled expiry so long-running ingress does not silently fail while no operator is signed in; when a managed token carries a finite expiry, `kedgr doctor` and the `cloudflare_token` monitor keep the existing 10-minute interval, 2-failure threshold, and 14-day expiry warning and recommend `kedgr cloudflare rotate --context PROJECT/ENV` (manual tokens keep `kedgr secret set` guidance). After `kedgr cloudflare logout`, the agent keeps deploying, reconciling ingress, and running health checks using only the stored child credential and tunnel token, with zero OAuth calls.
+- **Retained-tunnel completion path.** A zone-restricted managed token cannot inspect DNS records in unrelated zones to prove that no other record points at a tunnel, so `kedgr destroy` and `kedgr destroy --tunnel` keep the tunnel while it exists in Cloudflare:
+  1. Review and delete the kept tunnel in Cloudflare when safe.
+  2. While the environment credential is still available, run `kedgr destroy --tunnel` again so Kedgr observes the absent tunnel and clears the kept-tunnel record.
+  3. Run `kedgr cloudflare disconnect --context PROJECT/ENV` if desired.
+  If you already disconnected first, you can still delete the tunnel in Cloudflare; clearing Kedgr's retained bookkeeping later requires an appropriate credential so `kedgr destroy --tunnel` can observe Cloudflare's absent-tunnel response.
+- **Managed-to-manual limitation.** Kedgr blocks ordinary `secret set`, `secret delete`, `secret import`, and `secret generate` requests against a managed Cloudflare secret and prevents workload containers from reading it. There is no direct in-place managed-to-manual switch while ingress still depends on the managed credential. To switch back to a manual token, follow the deliberate sequence: remove or destroy managed ingress, run `kedgr cloudflare disconnect --context PROJECT/ENV`, set the manual token with `kedgr secret set`, and run `kedgr ingress apply`. Because ingress is taken down first, this sequence is not suitable for an uninterrupted migration.
+- **Ingress entry paths covered.** Managed credential retrieval and zone-restriction safeguards cover `ingress apply` (including `--dry-run` and approval replay), `ingress status`, the ingress hooks inside `deploy`, `remove`, and `destroy` (including `destroy --tunnel`), `doctor`, and the `cloudflare_token` monitor.
+
 ---
 
 ### Step 8. Keep it healthy
@@ -3229,7 +3258,7 @@ Telegram sends these alerts for them, and a recovery alert once the registry pas
 ✅ todo/prod registry:ghcr.io recovered
 ```
 
-`ingress_tunnel` in `doctor` says `unavailable`, and `ingress status` shows Cloudflare as `unavailable`, both when Cloudflare refuses the token and when Cloudflare cannot be reached. `cloudflare_token` tells the two apart: `refused: ...` means replace the token, and `could not be asked: ...` means Cloudflare could not be reached.
+`ingress_tunnel` in `doctor` says `unavailable`, and `ingress status` shows Cloudflare as `unavailable`, both when Cloudflare refuses the token and when Cloudflare cannot be reached. `cloudflare_token` tells the two apart: `refused: ...` means replace the token, and `could not be asked: ...` means Cloudflare could not be reached. For an environment using a managed Cloudflare credential, `doctor` and `cloudflare_token` alerts recommend `kedgr cloudflare rotate --context PROJECT/ENV` instead of `kedgr secret set`.
 
 A token with an expiry has a check too, named `token:<name>` (`kedgr checks` lists it). It warns 14 days before the token expires, and keeps warning after it has expired, until you revoke it:
 
@@ -4630,6 +4659,32 @@ usage: kedgr cloudflare accounts [--json]
 Flags:
   --json      Print output as JSON
   -h, --help  Show this help
+usage: kedgr cloudflare connect --context PROJECT/ENV [--config FILE] [--manifest-dir DIR] [--account-id ID] [--dry-run] [--confirm PROJECT/ENV] [--resume] [--json]
+       kedgr cloudflare connect [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--account-id ID] [--dry-run] [--confirm PROJECT/ENV] [--resume] [--json]
+Flags:
+  --account-id VALUE    Select this accessible Cloudflare account
+  --config VALUE        Use this CLI configuration file
+  --confirm VALUE       Confirm the target as PROJECT/ENVIRONMENT
+  --context VALUE       Select PROJECT/ENV and its linked manifest directory; --manifest-dir overrides it
+  --dry-run             Preview what would happen without making changes
+  -e VALUE              Select the environment (defaults to KEDGR_ENV)
+  --json                Print output as JSON
+  --manifest-dir VALUE  Read the manifest from this directory
+  --project VALUE       Select the project
+  --resume              Reconcile an existing Cloudflare credential operation
+  -h, --help            Show this help
+usage: kedgr cloudflare disconnect --context PROJECT/ENV [--config FILE] [--confirm PROJECT/ENV] [--resume] [--mark-retired TOKEN_ID] [--json]
+       kedgr cloudflare disconnect [-e ENV] [--project PROJECT] [--config FILE] [--confirm PROJECT/ENV] [--resume] [--mark-retired TOKEN_ID] [--json]
+Flags:
+  --config VALUE        Use this CLI configuration file
+  --confirm VALUE       Confirm the target as PROJECT/ENVIRONMENT
+  --context VALUE       Select a configured project and environment as PROJECT/ENV
+  -e VALUE              Select the environment (defaults to KEDGR_ENV)
+  --json                Print output as JSON
+  --mark-retired VALUE  Confirm that this absent previous Cloudflare token ID is already retired
+  --project VALUE       Select the project
+  --resume              Reconcile an existing Cloudflare credential operation
+  -h, --help            Show this help
 usage: kedgr cloudflare login [--permissions discovery|tunnel|dns] [--no-browser] [--json]
 Flags:
   --json               Print output as JSON
@@ -4641,10 +4696,28 @@ Flags:
   --json      Print output as JSON
   --revoke    Also ask Cloudflare to revoke the current refresh grant
   -h, --help  Show this help
-usage: kedgr cloudflare status [--json]
+usage: kedgr cloudflare rotate --context PROJECT/ENV [--config FILE] [--confirm PROJECT/ENV] [--resume] [--mark-retired TOKEN_ID] [--json]
+       kedgr cloudflare rotate [-e ENV] [--project PROJECT] [--config FILE] [--confirm PROJECT/ENV] [--resume] [--mark-retired TOKEN_ID] [--json]
 Flags:
-  --json      Print output as JSON
-  -h, --help  Show this help
+  --config VALUE        Use this CLI configuration file
+  --confirm VALUE       Confirm the target as PROJECT/ENVIRONMENT
+  --context VALUE       Select a configured project and environment as PROJECT/ENV
+  -e VALUE              Select the environment (defaults to KEDGR_ENV)
+  --json                Print output as JSON
+  --mark-retired VALUE  Confirm that this absent previous Cloudflare token ID is already retired
+  --project VALUE       Select the project
+  --resume              Reconcile an existing Cloudflare credential operation
+  -h, --help            Show this help
+usage: kedgr cloudflare status [--json]
+       kedgr cloudflare status --context PROJECT/ENV [--config FILE] [--json]
+       kedgr cloudflare status -e ENV [--project PROJECT] [--config FILE] [--json]
+Flags:
+  --config VALUE   Use this CLI configuration file
+  --context VALUE  Select a configured project and environment as PROJECT/ENV
+  -e VALUE         Select the environment for remote status (bare status stays local)
+  --json           Print output as JSON
+  --project VALUE  Select the project
+  -h, --help       Show this help
 usage: kedgr cloudflare zones [--account-id ID] [--json]
 Flags:
   --account-id VALUE  List zones in this accessible Cloudflare account
@@ -4778,9 +4851,12 @@ Flags that belong to one command only: `--detailed-exitcode` (`deploy`), `--reve
 | `context unlink --project NAME` | `--config` | Remove only that project's directory association. Repeating succeeds. |
 | `context remove` | `--project`, `-e`, `--config`, `--delete-token` | Remove one context from the CLI configuration. `--delete-token` deletes its stored token first. |
 | `cloudflare login` | `--permissions discovery\|tunnel\|dns`, `--no-browser`, `--json` | Authorize Kedgr with Cloudflare over local loopback PKCE OAuth and save the session in the OS credential store (`KEDGR_TOKEN_STORE=none` keeps the login in memory for that process only). |
-| `cloudflare status` | `--json` | Show the local Cloudflare sign-in state, storage, expiry, and granted scopes without calling Cloudflare. |
+| `cloudflare status` | `--context`, `-e`, `--project`, `--config`, `--json` | Without target flags, show local Cloudflare sign-in state without calling Cloudflare. With `--context` or `-e`, inspect the environment's Cloudflare credential mode, agent read checks, optional OAuth policy verification, and any kept tunnel without needing a checkout. |
 | `cloudflare accounts` | `--json` | List Cloudflare accounts accessible to a saved Cloudflare session (no project or agent config needed), renewing the session first if needed. |
 | `cloudflare zones` | `--account-id ID`, `--json` | List Cloudflare zones accessible to a saved Cloudflare session (no project or agent config needed), or in one accessible account with `--account-id`. |
+| `cloudflare connect` | `--context`, `-e`, `--project`, `--config`, `--manifest-dir`, `--account-id`, `--dry-run`, `--confirm`, `--resume`, `--json` | Preview (`--dry-run`), provision, migrate, or reconcile (`--resume`) a least-privilege managed Cloudflare account API token for one environment. |
+| `cloudflare rotate` | `--context`, `-e`, `--project`, `--config`, `--confirm`, `--resume`, `--mark-retired`, `--json` | Rotate an environment's managed Cloudflare credential without a checkout, verify the replacement, retire the previous token, or reconcile with `--resume` / `--mark-retired`. |
+| `cloudflare disconnect` | `--context`, `-e`, `--project`, `--config`, `--confirm`, `--resume`, `--mark-retired`, `--json` | Detach and retire a managed Cloudflare credential once no live ingress, route, connector, tunnel-token, or pending approval dependency remains (a kept tunnel alone is preserved and explained). |
 | `cloudflare logout` | `--revoke`, `--json` | Remove the saved local Cloudflare session. `--revoke` also asks Cloudflare to revoke the refresh grant. Neither deletes environment API tokens. |
 | `version` | `--json` | The CLI's version and platform. |
 | `update` | `--check`, `--version`, `--json` | Replace this CLI with the latest release, or the one `--version` names. Exit 0 when updated or nothing to do, 1 on a refusal or failure, 2 for usage. |
@@ -4795,7 +4871,7 @@ Flags that belong to one command only: `--detailed-exitcode` (`deploy`), `--reve
 | `ui` | `-e`, `--project`, `--config` | The terminal UI. Without `-e`, opens one eligible context or offers a picker. |
 | `mcp` | `-e`, `--config`, `--manifest-dir` | The MCP server on standard input and output. |
 
-`setup`, `migrate` and `server drain|activate|remove` are the commands that use SSH. They use your own `ssh` with key login, need root or passwordless `sudo` on the server ([how to check and set up both](#log-in-with-a-key-and-sudo-without-a-password)), and are not available through the API or MCP. `setup` is not recorded in the agent's audit log (the server's SSH and `sudo` logs record it); `server drain`, `activate` and `remove` log to the agent server's journal under `kedgr-server`; the requests `migrate` makes to the agents are audited. `context` manages local configuration and links; only `context list --check` contacts agents. `cloudflare` manages the operator's local Cloudflare OAuth session and queries Cloudflare directly from this machine without contacting agents or MCP. Every other command goes through the agent's API.
+`setup`, `migrate` and `server drain|activate|remove` are the commands that use SSH. They use your own `ssh` with key login, need root or passwordless `sudo` on the server ([how to check and set up both](#log-in-with-a-key-and-sudo-without-a-password)), and are not available through the API or MCP. `setup` is not recorded in the agent's audit log (the server's SSH and `sudo` logs record it); `server drain`, `activate` and `remove` log to the agent server's journal under `kedgr-server`; the requests `migrate` makes to the agents are audited. `context` manages local configuration and links; only `context list --check` contacts agents. `cloudflare login`, `accounts`, `zones`, `logout`, and bare `cloudflare status` run locally without contacting agents or MCP; `cloudflare connect`, `cloudflare status --context`, `cloudflare rotate`, and `cloudflare disconnect` talk to both Cloudflare and the selected agent's admin API (never through MCP). Every other command goes through the agent's API.
 
 ### Exit codes
 
@@ -5232,7 +5308,7 @@ Besides these, Kedgr creates Docker objects: Swarm services named `<project>-<en
 
 If you rely on any of these scenarios, test them in a non-production environment first.
 
-- **Cloudflare** — Token scopes, API error codes, rate limits, `--replace-existing`, DNS conflicts, connector updates, the pinned image's readiness command on a running, ready connector, and Kedgr CLI OAuth session persistence across restarts, renewal after expiry, and cross-account authorization.
+- **Cloudflare** — Token scopes, API error codes, rate limits, `--replace-existing`, DNS conflicts, connector updates, the pinned image's readiness command on a running, ready connector, Kedgr CLI OAuth session persistence across restarts, renewal after expiry, cross-account authorization, and the managed-credential lifecycle (`connect`, `status`, `rotate`, `disconnect`, account-token creation, verification, installation, retirement, and orphan provenance relying on Cloudflare returning `provisioner_id` for OAuth-issued tokens).
 - **Compose hostnames** — `deploy --all`, `destroy` and `deploy --adopt` with Compose hostnames, approval of a held Compose deploy, and a published service on a second server.
 - **Contexts** — Links on macOS and Linux, and the UI picker's linked directories and its `c` key.
 - **Clusters** — More than two servers, multiple managers, manager failure, `kedgr setup --leave`, `kedgr server drain`, cluster backups and restores, Docker upgrades on a running cluster and encrypted overlays on a network with a 1500-byte MTU.

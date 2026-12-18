@@ -35,13 +35,16 @@ func stateColumns(t *testing.T, db *sql.DB) []string {
 
 func TestFreshAndUpgradedStateHaveTheSameColumns(t *testing.T) {
 	fresh, _, _ := testStoreWithSchema(t, "test", true)
-	dir, keyFile := frozenState(t, "testdata/schema-v33.sql")
+	dir, keyFile := frozenState(t, "testdata/schema-v34.sql")
 	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var version int
 	err = db.QueryRowContext(t.Context(), `PRAGMA user_version`).Scan(&version)
+	if err == nil {
+		_, err = db.ExecContext(t.Context(), `INSERT INTO ingress VALUES('test','acct-v34','CLOUDFLARE_API_TOKEN','tun-1','demo-test',1,1000,'')`)
+	}
 	if closeErr := db.Close(); closeErr != nil {
 		t.Fatal(closeErr)
 	}
@@ -58,7 +61,23 @@ func TestFreshAndUpgradedStateHaveTheSameColumns(t *testing.T) {
 			t.Fatalf("%s schema = %d, error %v, want %d", name, version, err, schemaVersion)
 		}
 	}
+	ing, err := upgraded.Ingress(t.Context())
+	if err != nil || ing.AccountID != "acct-v34" || ing.APITokenSecret != "CLOUDFLARE_API_TOKEN" || ing.TunnelID != "tun-1" {
+		t.Fatalf("upgraded ingress = %+v, error %v, want original v34 row preserved", ing, err)
+	}
 	freshColumns, upgradedColumns := stateColumns(t, fresh.db), stateColumns(t, upgraded.db)
+	for _, want := range []string{
+		"cloudflare_credentials.env",
+		"cloudflare_credentials.secret_name",
+		"cloudflare_credentials.revision",
+		"cloudflare_credentials.attempt_id",
+		"cloudflare_credentials.current_metadata",
+		"cloudflare_credentials.previous_metadata",
+	} {
+		if !slices.Contains(upgradedColumns, want) {
+			t.Errorf("upgraded state missing expected column %s", want)
+		}
+	}
 	for _, column := range freshColumns {
 		if !slices.Contains(upgradedColumns, column) {
 			t.Errorf("upgraded state missing column %s", column)

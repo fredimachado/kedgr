@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"kedgr/internal/agent"
+	"kedgr/internal/api"
 	"kedgr/internal/setup"
 )
 
@@ -567,5 +568,62 @@ func TestApprovalCommandsNeedAnID(t *testing.T) {
 	var out, errout bytes.Buffer
 	if code := Run([]string{"restart", "api", "--all", "-e", "dev", "--config", ingressCLIConfig(t, "http://127.0.0.1:1")}, &out, &errout); code != 2 {
 		t.Errorf("--all outside approvals: exit %d", code)
+	}
+}
+
+func TestApproveDisplaysManagedCloudflareSecretPlan(t *testing.T) {
+	markRetired := true
+	plan, err := json.Marshal(api.SecretPlan{
+		Action: "secret set",
+		Name:   "CF_TOKEN",
+		Exists: true,
+		Cloudflare: &api.CloudflareSecretPlan{
+			Action:           "finish_retirement",
+			ExpectedRevision: 2,
+			AccountID:        "acct-1",
+			RetireID:         "tok-old-1",
+			MarkRetired:      &markRetired,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/approvals"):
+			_ = json.NewEncoder(w).Encode([]api.ApprovalInfo{{
+				ID:      "ap-cf-1",
+				Actor:   "agent",
+				Kind:    "secret set",
+				Summary: "cloudflare credential finish_retirement CF_TOKEN",
+				Plan:    plan,
+				Created: now,
+				Expires: now.Add(15 * time.Minute),
+				Status:  "pending",
+			}})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/approvals/ap-cf-1/approve"):
+			_ = json.NewEncoder(w).Encode(api.SecretSetResult{
+				OK: true,
+				Cloudflare: &api.CloudflareReceipt{
+					Revision: 3,
+					TokenID:  "tok-old-1",
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	cfg := ingressCLIConfig(t, server.URL)
+	var out, errout bytes.Buffer
+	if code := Run([]string{"approve", "ap-cf-1", "-e", "dev", "--config", cfg}, &out, &errout); code != 0 {
+		t.Fatalf("approve exit %d: out=%s err=%s", code, out.String(), errout.String())
+	}
+	got := out.String()
+	for _, want := range []string{"ap-cf-1", "finish_retirement", "CF_TOKEN", "tok-old-1", "mark_retired", "acct-1"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("approve output missing %q:\n%s", want, got)
+		}
 	}
 }

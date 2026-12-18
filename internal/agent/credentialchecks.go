@@ -40,6 +40,8 @@ type credentialProbe struct {
 	check    string // the check's name: "registry:<host>" or "cloudflare_token"
 	secret   string // the secret that holds the credential
 	registry string // the registry host of a registry password; empty for any other credential
+	managed  bool   // true when the Cloudflare ingress secret is a Kedgr-managed credential
+	project  string // project name used for managed rotation guidance
 	ask      func(context.Context) credentialAnswer
 }
 
@@ -76,10 +78,18 @@ func credentialProbes(c Config, s *state.Store, m *manifest.Manifest, ingress *s
 	}
 	if ingress != nil {
 		in := *ingress
+		managed := false
+		if s != nil {
+			if cred, err := s.CloudflareCredential(context.Background()); err == nil && cred.Current != nil && cred.SecretName == in.APITokenSecret {
+				managed = true
+			}
+		}
 		out = append(out, credentialProbe{
-			check:  "cloudflare_token",
-			secret: in.APITokenSecret,
-			ask:    func(ctx context.Context) credentialAnswer { return askCloudflare(ctx, c, s, in) },
+			check:   "cloudflare_token",
+			secret:  in.APITokenSecret,
+			managed: managed,
+			project: c.Project,
+			ask:     func(ctx context.Context) credentialAnswer { return askCloudflare(ctx, c, s, in) },
 		})
 	}
 	return out
@@ -114,7 +124,7 @@ func askRegistry(ctx context.Context, c Config, s *state.Store, host string, reg
 
 // askCloudflare asks Cloudflare about the API token of managed ingress.
 func askCloudflare(ctx context.Context, c Config, s *state.Store, ingress state.IngressState) credentialAnswer {
-	info, value, err := s.Secret(ctx, ingress.APITokenSecret)
+	info, value, err := s.CloudflareSecret(ctx, ingress.APITokenSecret)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (info.Registry != "" || len(value) == 0) {
 		return credentialAnswer{verdict: credentialMissing}
 	}
@@ -154,6 +164,12 @@ func credentialResult(p credentialProbe, a credentialAnswer, env string, now tim
 	command := "kedgr secret set " + p.secret + " -e " + env
 	if p.registry != "" {
 		command = "kedgr secret set " + p.secret + " --registry " + p.registry + " -e " + env
+	} else if p.managed {
+		if p.project != "" {
+			command = "kedgr cloudflare rotate --context " + p.project + "/" + env
+		} else {
+			command = "kedgr cloudflare rotate -e " + env
+		}
 	}
 	switch a.verdict {
 	case credentialAccepted:

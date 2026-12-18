@@ -46,7 +46,8 @@ const bootstrapSchema = `
  CREATE TABLE IF NOT EXISTS servers ` + serversTable + `;
  CREATE TABLE IF NOT EXISTS retained_data ` + retainedDataTable + `;
  CREATE TABLE IF NOT EXISTS trivy_checkpoint ` + trivyCheckpointTable + `;
- CREATE TABLE IF NOT EXISTS accepted_public_ports ` + acceptedPublicPortsTable + `;`
+ CREATE TABLE IF NOT EXISTS accepted_public_ports ` + acceptedPublicPortsTable + `;
+ CREATE TABLE IF NOT EXISTS cloudflare_credentials ` + cloudflareCredentialsTable + `;`
 
 // The handoff tables' columns and CHECK constraints, shared by the bootstrap DDL and the schema 27 rebuild. Each
 // constraint holds because only the transitions in handoff.go write these tables:
@@ -146,6 +147,10 @@ const trivyCheckpointTable = `(id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NU
 // drops an acceptance.
 const acceptedPublicPortsTable = `(exposure TEXT PRIMARY KEY NOT NULL CHECK (length(exposure) > 0))`
 
+// cloudflareCredentialsTable holds per-environment metadata for a Kedgr-managed Cloudflare credential.
+// The active secret value stays encrypted in secrets; metadata blobs hold only non-secret canonical JSON.
+const cloudflareCredentialsTable = `(env TEXT PRIMARY KEY NOT NULL, secret_name TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), attempt_id TEXT NOT NULL, current_metadata BLOB, previous_metadata BLOB)`
+
 type schemaStep struct {
 	apply        func(*sql.Tx) error
 	existingOnly bool
@@ -176,6 +181,7 @@ var schemaSteps = [...]schemaStep{
 	32: {}, // The trivy_checkpoint table is created by the unconditional bootstrap DDL.
 	33: {apply: schema33, existingOnly: true},
 	34: {apply: schema34, existingOnly: true},
+	35: {}, // The cloudflare_credentials table is created by the unconditional bootstrap DDL.
 }
 
 const schemaVersion = len(schemaSteps) - 1

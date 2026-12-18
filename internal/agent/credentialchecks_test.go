@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"kedgr/internal/api"
+	"kedgr/internal/cloudflare"
 	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/deploy"
 	"kedgr/internal/dialtest"
@@ -409,5 +410,207 @@ func TestDoctorPutsCredentialChecksAfterCompose(t *testing.T) {
 	compose, credential, lock := index("compose"), index("registry:"+host), index("lock")
 	if compose < 0 || credential < 0 || lock < 0 || (compose >= credential || credential >= lock) {
 		t.Fatalf("order: compose %d, credential %d, lock %d in %v", compose, credential, lock, names)
+	}
+}
+
+func installManagedCloudflareFixture(t *testing.T, s *state.Store, accountID, secretName, tokenID, tokenValue string, expiresAt *time.Time) {
+	t.Helper()
+	policy := cloudflare.CredentialPolicy{
+		AccountID: accountID,
+		Policies: []cloudflare.Policy{
+			{Resource: "com.cloudflare.api.account." + accountID, GroupIDs: []string{cftest.TunnelWriteGroupID}},
+		},
+	}
+	err := s.InstallCloudflareCredential(context.Background(), state.Actor{ID: "admin"}, state.CloudflareChange{
+		SecretName:       secretName,
+		ExpectedRevision: 0,
+		AttemptID:        "0123456789abcdef0123456789abcdef",
+		Candidate: state.CloudflareToken{
+			ID:             tokenID,
+			Name:           "kedgr-demo-lab-1",
+			AccountID:      accountID,
+			ClientID:       "000000000000000000000000000000b7",
+			CreatedByKedgr: true,
+			Policy:         policy,
+			PolicyHash:     policy.Hash(),
+			ExpiresAt:      expiresAt,
+			CreatedAt:      time.Now().UTC(),
+		},
+	}, []byte(tokenValue))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCloudflareMonitorKeepsExpiryAndManualGuidance(t *testing.T) {
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+
+	// Managed token: retains 14-day expiry threshold, unlimited/far/near/revoked/unavailable states,
+	// 10-minute interval and 2-failure threshold, and gives kedgr cloudflare rotate --context guidance.
+	f := cftest.New("cf-managed-secret-1", "acct")
+	cfg := cloudflareCredentialConfig(t, f)
+	cfg.Project = "demo"
+	cfg.Environment = "lab"
+	s := openIngressStore(t)
+	setIngress(t, s)
+	installManagedCloudflareFixture(t, s, "acct", "CF_API_TOKEN", "tok-managed-1", "cf-managed-secret-1", nil)
+
+	w := NewMonitoring(cfg, nil, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
+	w.now = func() time.Time { return now }
+	findCheck := func() monitor.Check {
+		for _, c := range w.checks(context.Background()) {
+			if c.Name() == "cloudflare_token" {
+				return c
+			}
+		}
+		t.Fatal("missing cloudflare_token monitor check")
+		return nil
+	}
+
+	chk := findCheck()
+	if chk.Interval() != 10*time.Minute || chk.Failures() != 2 {
+		t.Fatalf("managed check settings = (%v, %d), want (10m, 2)", chk.Interval(), chk.Failures())
+	}
+	if res := chk.Run(context.Background()); res.State != monitor.OK || res.Detail != "accepted" {
+		t.Fatalf("managed unlimited: %+v", res)
+	}
+
+	// Far expiry (>14 days) reports OK with expiry date.
+	far := now.Add(40 * 24 * time.Hour)
+	f.SetTokenExpiry(far)
+	if res := chk.Run(context.Background()); res.State != monitor.OK || res.Detail != "accepted, expires "+far.UTC().Format("2006-01-02") {
+		t.Fatalf("managed far expiry: %+v", res)
+	}
+
+	// Near expiry (<=14 days) warns with managed rotation command.
+	near := now.Add(5 * 24 * time.Hour)
+	f.SetTokenExpiry(near)
+	res := chk.Run(context.Background())
+	if res.State != monitor.Warning || !strings.Contains(res.Detail, "expires in 5d") || !strings.Contains(res.Detail, "kedgr cloudflare rotate --context demo/lab") {
+		t.Fatalf("managed near expiry: %+v", res)
+	}
+	if strings.Contains(res.Detail, "kedgr secret set") {
+		t.Fatalf("managed near expiry must not suggest manual secret set: %+v", res)
+	}
+
+	// Revoked/disabled reports Critical with managed rotation command and never leaks the token value.
+	f.Token = "revoked-other-value"
+	res = chk.Run(context.Background())
+	if res.State != monitor.Critical || !strings.Contains(res.Detail, "refused:") || !strings.Contains(res.Detail, "kedgr cloudflare rotate --context demo/lab") {
+		t.Fatalf("managed disabled: %+v", res)
+	}
+	checks, body := credentialDoctor(t, cfg, s)
+	if dc := checks["cloudflare_token"]; dc.OK || !strings.Contains(dc.Detail, "kedgr cloudflare rotate --context demo/lab") {
+		t.Fatalf("doctor managed disabled: %+v", dc)
+	}
+	if strings.Contains(body, "cf-managed-secret-1") {
+		t.Fatal("doctor output leaked managed Cloudflare token")
+	}
+
+	// Unavailable (503) reports Unknown without refusal.
+	f.Token = "cf-managed-secret-1"
+	f.FailRequests(http.MethodGet, "/user/tokens/verify", http.StatusServiceUnavailable)
+	f.FailRequests(http.MethodGet, "/accounts/", http.StatusServiceUnavailable)
+	if res := chk.Run(context.Background()); res.State != monitor.Unknown || !strings.HasPrefix(res.Detail, "could not be asked: ") {
+		t.Fatalf("managed unavailable: %+v", res)
+	}
+
+	// Manual token keeps unchanged kedgr secret set guidance.
+	fm := cftest.New("cf-manual-1", "acct")
+	fm.SetTokenExpiry(now.Add(5 * 24 * time.Hour))
+	cfgManual := cloudflareCredentialConfig(t, fm)
+	cfgManual.Project = "demo"
+	cfgManual.Environment = "lab"
+	sm := openIngressStore(t)
+	setIngress(t, sm)
+	putPlainSecret(t, sm, "CF_API_TOKEN", "cf-manual-1")
+	wm := NewMonitoring(cfgManual, nil, &deploy.Controller{Store: sm, Environment: "lab"}, func(string) {})
+	wm.now = func() time.Time { return now }
+	var manualChk monitor.Check
+	for _, c := range wm.checks(context.Background()) {
+		if c.Name() == "cloudflare_token" {
+			manualChk = c
+		}
+	}
+	if manualChk == nil {
+		t.Fatal("missing manual cloudflare_token check")
+	}
+	mRes := manualChk.Run(context.Background())
+	if mRes.State != monitor.Warning || !strings.Contains(mRes.Detail, "kedgr secret set CF_API_TOKEN -e lab") {
+		t.Fatalf("manual near expiry guidance changed: %+v", mRes)
+	}
+}
+
+func TestCloudflareOfflineAgentIndependence(t *testing.T) {
+	oauthFake := cftest.NewOAuthFake()
+	oauthFake.AddAccount("acct", "Demo").AddZone("example.com")
+	const clientID = "000000000000000000000000000000b7"
+	oauthFake.Configure(cftest.OAuthConfig{
+		ClientID:    clientID,
+		GrantID:     "grant-indep",
+		RedirectURI: "http://127.0.0.1:1/oauth/callback",
+		Scopes:      []string{"account-settings.read", "zone.read", "account-api-tokens.write", "argotunnel.write", "dns.write", "offline_access"},
+		Accounts:    []string{"acct"},
+	})
+	mux := http.NewServeMux()
+	oauthFake.Register(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	// Mint one child credential through the test fake, then discard the operator token completely.
+	// The agent receives only the child credential and has no OAuth session or client.
+	const (
+		seededID    = "tok-offline-child-1"
+		seededValue = "child-offline-secret-1"
+	)
+	tokID, ok := oauthFake.SeedAccountToken(cftest.SeedTokenFixture{
+		AccountID:     "acct",
+		ID:            seededID,
+		Name:          "kedgr-demo-lab-1",
+		ProvisionerID: clientID,
+		Value:         seededValue,
+		Policies: []cftest.TokenPolicy{{
+			ID:               "pol-offline-1",
+			Effect:           "allow",
+			PermissionGroups: []cftest.PermissionGroup{{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write"}},
+			Resources:        map[string]string{"com.cloudflare.api.account.acct": "*"},
+		}},
+	})
+	if !ok {
+		t.Fatal("seed child token failed")
+	}
+
+	cfg := monitoringConfig("")
+	cfg.Project = "demo"
+	cfg.Environment = "lab"
+	cfg.CloudflareAPIURL = srv.URL + "/client/v4"
+	s := openIngressStore(t)
+	setIngress(t, s)
+	installManagedCloudflareFixture(t, s, "acct", "CF_API_TOKEN", tokID, seededValue, nil)
+
+	before := len(oauthFake.Calls())
+	checks, _ := credentialDoctor(t, cfg, s)
+	if c := checks["cloudflare_token"]; !c.OK || c.Detail != "accepted" {
+		t.Fatalf("offline doctor check = %+v, want OK accepted", c)
+	}
+	w := NewMonitoring(cfg, nil, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
+	for _, c := range w.checks(context.Background()) {
+		if c.Name() == "cloudflare_token" {
+			if got := c.Run(context.Background()); got.State != monitor.OK {
+				t.Fatalf("offline monitor check = %+v, want OK", got)
+			}
+		}
+	}
+	verifyCalls := 0
+	for _, call := range oauthFake.Calls()[before:] {
+		if call.Operation == "authorize" || call.Operation == "exchange" || call.Operation == "refresh" || call.Operation == "revoke" || call.Operation == "tokens_create" {
+			t.Fatalf("agent credential check touched OAuth or token creation: %+v", call)
+		}
+		if call.Operation == "tokens_verify" {
+			verifyCalls++
+		}
+	}
+	if verifyCalls < 2 {
+		t.Fatalf("expected child tokens_verify calls from doctor and monitor, got %d", verifyCalls)
 	}
 }

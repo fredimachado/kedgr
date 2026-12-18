@@ -316,11 +316,19 @@ func (c *Controller) tunnelPlan(ctx context.Context, st *state.IngressState, has
 	}
 	tunnel, err := cf.GetTunnel(ctx, st.AccountID, st.TunnelID)
 	switch {
-	case notFound(err):
+	case notFound(err) || (err == nil && tunnel.DeletedAt != nil):
 		plan.Reasons = []string{"the tunnel no longer exists"}
 		return plan, nil
 	case err != nil:
 		plan.Reasons = []string{string(errCloudflareUnavailable)}
+		return plan, nil
+	}
+	managed, err := c.managedCloudflareScopeFor(ctx, st.APITokenSecret)
+	if err != nil {
+		return nil, err
+	}
+	if managed.managed {
+		plan.Reasons = []string{tunnelRestrictedReason}
 		return plan, nil
 	}
 	reasons, err := tunnelReasons(ctx, cf, *st, routes, records)
@@ -335,6 +343,8 @@ func (c *Controller) tunnelPlan(ctx context.Context, st *state.IngressState, has
 	plan.Delete = len(reasons) == 0
 	return plan, nil
 }
+
+const tunnelRestrictedReason = "managed Cloudflare credential is restricted to configured zones and cannot verify whether records in other zones point at the tunnel; delete the tunnel in Cloudflare and run kedgr destroy --tunnel again"
 
 func connectionReason(n int) string {
 	if n == 1 {
@@ -584,12 +594,19 @@ func (c *Controller) finishTunnel(ctx context.Context, opID string, step func(st
 		return keep(string(errCloudflareSecret))
 	}
 	tunnel, err := cf.GetTunnel(ctx, st.AccountID, st.TunnelID)
-	if notFound(err) {
+	if notFound(err) || (err == nil && tunnel.DeletedAt != nil) {
 		step("tunnel " + st.TunnelName + " no longer exists")
 		return c.Store.ClearKeptTunnel(ctx, opID)
 	}
 	if err != nil {
 		return keep(string(errCloudflareUnavailable))
+	}
+	managed, err := c.managedCloudflareScopeFor(ctx, st.APITokenSecret)
+	if err != nil {
+		return err
+	}
+	if managed.managed {
+		return keep(tunnelRestrictedReason)
 	}
 	reasons, err := tunnelReasons(ctx, cf, st, nil, nil)
 	if err != nil {

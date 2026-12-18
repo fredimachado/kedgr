@@ -117,3 +117,8 @@
 131-cloudflare-login 5
 132-cloudflare-session 4
 133-cloudflare-discovery 3
+134-cloudflare-policy 15
+135-cloudflare-agent 60
+136-cloudflare-context 15
+137-cloudflare-connect 90
+138-cloudflare-lifecycle 60

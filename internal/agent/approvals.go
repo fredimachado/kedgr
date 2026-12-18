@@ -188,6 +188,15 @@ func redactApprovalPlan(rest []string, method string, plan []byte, redact func(s
 		}
 		return redactDeployPlan(plan, redact)
 	}
+	if kind == "secret set" || kind == "secret delete" {
+		cfKey := api.JSONField[api.SecretPlan]("Cloudflare")
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(plan, &fields) == nil {
+			if raw, ok := fields[cfKey]; ok && string(bytes.TrimSpace(raw)) != "null" {
+				return redactCloudflareSecretPlan(kind, plan, redact)
+			}
+		}
+	}
 	if kind != "secret generate" && kind != "secret generate declared" {
 		return redactPlan(plan, redact)
 	}
@@ -620,7 +629,7 @@ func (g *approvalGate) approve(w http.ResponseWriter, r *http.Request, decider s
 		return
 	}
 	stored, err := canonicalJSON(a.Plan)
-	if kind := routeKind(rest, a.Method); err == nil && (kind == "secret generate" || kind == "secret generate declared") {
+	if kind := routeKind(rest, a.Method); err == nil && (kind == "secret generate" || kind == "secret generate declared" || kind == "secret set" || kind == "secret delete") {
 		_, err = redactApprovalPlan(rest, a.Method, a.Plan, func(s string) string { return s })
 	}
 	if err != nil || !bytes.Equal(stored, plan) {

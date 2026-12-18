@@ -294,6 +294,10 @@ func (rt *routeRuntime) changeSecret(call routeCall, read readRouteBody[api.Secr
 		writeError(w, 400, "bad_request", "invalid request")
 		return
 	}
+	if wire.Cloudflare != nil {
+		rt.changeCloudflareSecret(call, wire, deleting)
+		return
+	}
 	var req struct {
 		DryRun                bool
 		Name, Registry, Value string
@@ -340,6 +344,13 @@ func (rt *routeRuntime) changeSecret(call routeCall, read readRouteBody[api.Secr
 		}
 	}
 	if req.DryRun {
+		if cred, credErr := d.Store.CloudflareCredential(ctx); credErr != nil {
+			operationError(w, credErr)
+			return
+		} else if cred.SecretName == req.Name && (cred.Current != nil || cred.Previous != nil) {
+			operationError(w, state.CloudflareSecretError{Name: req.Name})
+			return
+		}
 		plan := api.SecretPlan{Action: call.row.kind, Name: req.Name, Exists: exists}
 		if !deleting {
 			plan.Registry = &req.Registry
@@ -967,6 +978,16 @@ func operationError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, state.ErrConflict) {
 		writeError(w, 409, "conflict", "environment or request conflict")
+		return
+	}
+	var cfSecret state.CloudflareSecretError
+	if errors.As(err, &cfSecret) {
+		writeError(w, 409, "conflict", "secret is a managed Cloudflare credential")
+		return
+	}
+	var regSecret state.RegistrySecretError
+	if errors.As(err, &regSecret) {
+		writeError(w, 409, "conflict", "secret is a registry password")
 		return
 	}
 	if errors.Is(err, sql.ErrNoRows) {

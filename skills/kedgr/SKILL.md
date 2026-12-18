@@ -41,10 +41,12 @@ refuses a manifest with an unknown key.
 | Update only the CLI to the latest release | `kedgr update` (`--check` reports availability; `--version VERSION` chooses a release) |
 | Which environments this machine knows, and whether each token variable is set | `kedgr context list` |
 | Local Cloudflare OAuth sign-in state without contacting Cloudflare | `kedgr cloudflare status` |
+| Environment Cloudflare credential status (no checkout needed) | `kedgr cloudflare status --context PROJECT/ENV` |
 
-None of these needs an agent or an agent token (`config validate` and
-`config show` read the local manifest; the other commands above, and all
-`kedgr cloudflare` commands, need no project checkout). To list accessible
+None of these except `kedgr cloudflare status --context PROJECT/ENV` needs an
+agent or an agent token (`config validate` and `config show` read the local
+manifest; `kedgr cloudflare login`, `accounts`, `zones`, `logout`, and bare
+`status` run locally with no project checkout or agent). To list accessible
 Cloudflare accounts or zones (`kedgr cloudflare accounts`,
 `kedgr cloudflare zones`), you need a saved Cloudflare session from
 `kedgr cloudflare login`. Run `kedgr docs <section>` before you write that
@@ -78,18 +80,40 @@ conversation.
   server" below.
 - For Cloudflare account and zone discovery, the person can sign in locally
   with `kedgr cloudflare login [--permissions discovery|tunnel|dns]` (add
-  `--no-browser` when no terminal or browser is available). These commands
-  need no checkout, `-e`, or agent configuration, though
-  `kedgr cloudflare accounts` and `kedgr cloudflare zones` require a saved
-  Cloudflare session. With `KEDGR_TOKEN_STORE=none`, the login lasts only for
-  that process and saves nothing for later commands. The OAuth session
-  (access and refresh tokens) is stored only on the operator's machine and is
-  sent only to Cloudflare; the authorization code and PKCE verifier go only
-  to Cloudflare's token endpoint; none of them is ever sent to a Kedgr agent
-  or server, written to a manifest, printed, logged, or available to
-  `kedgr mcp`. `kedgr cloudflare logout` removes the local session
-  (`--revoke` also revokes the refresh grant at Cloudflare) without deleting
-  environment API tokens.
+  `--no-browser` when no terminal or browser is available). `login`, `accounts`,
+  `zones`, `logout`, and bare `status` need no checkout, `-e`, or agent
+  configuration, though `kedgr cloudflare accounts` and `kedgr cloudflare zones`
+  require a saved Cloudflare session. With `KEDGR_TOKEN_STORE=none`, the login
+  lasts only for that process and saves nothing for later commands. The OAuth
+  session (access and refresh tokens) is stored only on the operator's machine
+  and is sent only to Cloudflare; the authorization code and PKCE verifier go
+  only to Cloudflare's token endpoint; none of them is ever sent to a Kedgr
+  agent or server, written to a manifest, printed, logged, or available to
+  `kedgr mcp`. `kedgr cloudflare logout` removes the local session (`--revoke`
+  also revokes the refresh grant at Cloudflare) without deleting environment API
+  tokens.
+- For managed per-environment Cloudflare credentials, run
+  `kedgr cloudflare connect --context PROJECT/ENV --dry-run` first, then
+  `kedgr cloudflare connect --context PROJECT/ENV --confirm PROJECT/ENV`
+  (or interactively). Environments that use Cloudflare Access are not covered
+  yet; until a later release, their Access permissions are not added to the
+  environment token, and ingress preflight refuses safely. Use
+  `kedgr cloudflare status --context PROJECT/ENV`,
+  `kedgr cloudflare rotate --context PROJECT/ENV` (keeps the recorded policy), and
+  `kedgr cloudflare disconnect --context PROJECT/ENV` without a checkout; rerun
+  `kedgr cloudflare connect` to change the policy (for example adding a zone).
+  Reconcile interrupted operations with `--resume` (never retries token
+  creation) and clear an already-deleted previous ID with
+  `--resume --mark-retired TOKEN_ID`. On protected environments, first `connect`
+  costs 1 approval (`install`), `connect` replacing a managed credential or
+  `rotate` costs 2 (`install`, `finish_retirement`), and eligible `disconnect`
+  costs 2 (`detach`, `finish_retirement`). A restricted managed token keeps the tunnel during
+  `kedgr destroy --tunnel`: delete the tunnel in Cloudflare, rerun
+  `kedgr destroy --tunnel` while the credential is available to clear the kept
+  record, then run `kedgr cloudflare disconnect`. Managed secrets cannot be
+  overwritten in place with `kedgr secret set`; switching to a manual token
+  requires removing ingress, running `kedgr cloudflare disconnect`, setting the
+  manual secret, and reapplying ingress.
 
 **Look before you change.** When the command supports `--dry-run`, run it
 first, read the plan, and show the person what it will do. A dry run changes

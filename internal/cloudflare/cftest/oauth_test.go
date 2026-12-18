@@ -806,3 +806,39 @@ func TestOAuthFakeRejectsInvalidPaginationParameters(t *testing.T) {
 		}
 	}
 }
+
+func TestOAuthFakeControlSeedsPermissionGroups(t *testing.T) {
+	f, srv := oauthFixture(t)
+	body := `{"client_id":"client-pg","grant_id":"grant-pg","redirect_uri":"http://127.0.0.1:9999/oauth/callback","scopes":["account-settings.read","zone.read","account-api-tokens.write","argotunnel.write","dns.write","offline_access"],"accounts":["account-a"],"permission_group_fixtures":[{"account_id":"account-a","groups":[{"id":"` + ZoneReadGroupID + `","name":"Zone Read","scopes":["com.cloudflare.api.account.zone"]},{"id":"` + TunnelWriteGroupID + `","name":"Cloudflare Tunnel Write","scopes":["com.cloudflare.api.account"]}]}]}`
+	status, _ := oauthRequest(t, srv, "POST", "/_fake/oauth", "", body)
+	if status != 200 {
+		t.Fatalf("seed permission groups: status %d", status)
+	}
+	access := loginFake(t, f, srv, "grant-pg")["access_token"].(string)
+	status, resp := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/tokens/permission_groups", access, "")
+	if status != 200 {
+		t.Fatalf("list permission groups: status %d", status)
+	}
+	rows := resp["result"].([]any)
+	if len(rows) != 2 || rows[0].(map[string]any)["id"] != ZoneReadGroupID {
+		t.Fatalf("unexpected seeded permission groups: %v", rows)
+	}
+}
+
+func TestOAuthFakeControlSeedsTokens(t *testing.T) {
+	f, srv := oauthFixture(t)
+	body := `{"client_id":"client-tok","grant_id":"grant-tok","redirect_uri":"http://127.0.0.1:9999/oauth/callback","scopes":["account-settings.read","zone.read","account-api-tokens.write","argotunnel.write","dns.write","offline_access"],"accounts":["account-a"],"token_fixtures":[{"account_id":"account-a","id":"seed-tok-1","name":"kedgr-shop-prod-same","provisioner_id":"other-client","issued_on":"2026-01-01T00:00:00Z"}]}`
+	status, _ := oauthRequest(t, srv, "POST", "/_fake/oauth", "", body)
+	if status != 200 {
+		t.Fatalf("seed tokens: status %d", status)
+	}
+	access := loginFake(t, f, srv, "grant-tok")["access_token"].(string)
+	status, resp := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/tokens/seed-tok-1", access, "")
+	if status != 200 {
+		t.Fatalf("get seeded token: status %d body=%v", status, resp)
+	}
+	res := resp["result"].(map[string]any)
+	if res["name"] != "kedgr-shop-prod-same" || res["provisioner_id"] != "other-client" || res["issued_on"] != "2026-01-01T00:00:00Z" {
+		t.Fatalf("unexpected seeded token: %v", res)
+	}
+}

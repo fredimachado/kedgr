@@ -75,11 +75,12 @@ type dnsStep struct {
 
 // ingressSync plans and applies the routes and DNS records of one environment against one tunnel.
 type ingressSync struct {
-	c    *Controller
-	cf   *cloudflare.Client
-	st   state.IngressState
-	opID string
-	base cloudflare.TunnelConfig // the configuration the last plan read; apply writes only when the new one differs
+	c       *Controller
+	cf      *cloudflare.Client
+	st      state.IngressState
+	managed managedCloudflareScope
+	opID    string
+	base    cloudflare.TunnelConfig // the configuration the last plan read; apply writes only when the new one differs
 	// access is the manifest's Access block; nil when it declares none and in the stored-only cleanup path.
 	access *manifest.CloudflareAccess
 	// rollback is set when the pass publishes a rollback, which never updates an existing Access policy.
@@ -283,16 +284,46 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 // dnsFor decides the DNS record of one wanted hostname: add, change, adopt or keep it, or report the conflict that
 // stops the run. target is the tunnel's address, and is empty while the tunnel does not exist yet.
 func (s *ingressSync) dnsFor(ctx context.Context, w RouteWant, prev *state.IngressRoute, target string, replace bool) (dnsStep, string, error) {
-	zone, err := s.cf.FindZone(ctx, s.st.AccountID, w.Hostname)
-	if errors.Is(err, cloudflare.ErrZoneNotFound) {
-		return dnsStep{Want: w}, "no Cloudflare zone for " + w.Hostname, nil
+	if s.managed.managed {
+		if s.managed.accountID != s.st.AccountID || len(s.managed.zones) == 0 {
+			return dnsStep{Want: w}, "", errCloudflareReconnect
+		}
+		if prev != nil && prev.DNSRecordID != "" && prev.ZoneID != "" && !s.managed.zones[prev.ZoneID] {
+			return dnsStep{Want: w}, "", errCloudflareReconnect
+		}
 	}
-	if err != nil {
-		return dnsStep{Want: w}, "", errCloudflareUnavailable
+	zone, err := s.cf.FindZone(ctx, s.st.AccountID, w.Hostname)
+	if s.managed.managed {
+		switch {
+		case errors.Is(err, cloudflare.ErrZoneNotFound) || cloudflare.Refused(err):
+			return dnsStep{Want: w}, "", errCloudflareReconnect
+		case err != nil:
+			return dnsStep{Want: w}, "", errCloudflareUnavailable
+		case !s.managed.zones[zone.ID]:
+			// Never fall back to a parent zone when the matched zone is not authorized by the managed credential.
+			return dnsStep{Want: w}, "", errCloudflareReconnect
+		}
+		if err := s.checkNoDelegatedSubzone(ctx, zone, w.Hostname); err != nil {
+			return dnsStep{Want: w}, "", err
+		}
+	} else {
+		if errors.Is(err, cloudflare.ErrZoneNotFound) {
+			return dnsStep{Want: w}, "no Cloudflare zone for " + w.Hostname, nil
+		}
+		if err != nil {
+			return dnsStep{Want: w}, "", errCloudflareUnavailable
+		}
 	}
 	records, err := s.cf.DNSRecords(ctx, zone.ID, w.Hostname)
 	if err != nil {
-		return dnsStep{Want: w}, "", errCloudflareUnavailable
+		return dnsStep{Want: w}, "", s.dnsReadError(err)
+	}
+	if s.managed.managed && !strings.EqualFold(w.Hostname, zone.Name) {
+		for _, r := range records {
+			if strings.EqualFold(r.Type, "NS") {
+				return dnsStep{Want: w}, "", errCloudflareReconnect
+			}
+		}
 	}
 	step := dnsStep{Want: w, Zone: zone}
 	id := s.c.id()
@@ -347,6 +378,32 @@ func foreignManagedConflict(hostname string, id scope.ID, records []cloudflare.D
 	return "", false
 }
 
+// checkNoDelegatedSubzone refuses writing into a parent zone when an intermediate label between hostname and zone.Name
+// is delegated via NS records to a subzone that the restricted managed credential cannot see or authorize.
+func (s *ingressSync) checkNoDelegatedSubzone(ctx context.Context, zone cloudflare.Zone, hostname string) error {
+	host := strings.ToLower(strings.TrimSuffix(hostname, "."))
+	zoneName := strings.ToLower(strings.TrimSuffix(zone.Name, "."))
+	if zoneName == "" || host == zoneName || !strings.HasSuffix(host, "."+zoneName) {
+		return nil
+	}
+	prefix := strings.TrimSuffix(host, "."+zoneName)
+	labels := strings.Split(prefix, ".")
+	// Intermediate labels strictly between host and zoneName (e.g. shop.example.com for api.shop.example.com in example.com).
+	for i := 1; i < len(labels); i++ {
+		sub := strings.Join(labels[i:], ".") + "." + zoneName
+		records, err := s.cf.DNSRecords(ctx, zone.ID, sub)
+		if err != nil {
+			return s.dnsReadError(err)
+		}
+		for _, r := range records {
+			if strings.EqualFold(r.Type, "NS") {
+				return errCloudflareReconnect
+			}
+		}
+	}
+	return nil
+}
+
 // dnsRemoval plans the end of the record Kedgr keeps for a hostname that is leaving the tunnel: deleted when Kedgr
 // created it, released when Kedgr adopted it, which puts the old comment back and keeps the record. A record that is
 // missing, not marked as Kedgr's, or not the one Kedgr recorded is left alone.
@@ -355,12 +412,15 @@ func (s *ingressSync) dnsRemoval(ctx context.Context, row state.IngressRoute) (d
 	if row.DNSRecordID == "" || row.ZoneID == "" {
 		return step, nil
 	}
+	if s.managed.managed && !s.managed.zones[row.ZoneID] {
+		return step, errCloudflareReconnect
+	}
 	records, err := s.cf.DNSRecords(ctx, row.ZoneID, row.Hostname)
 	if notFound(err) {
 		return step, nil
 	}
 	if err != nil {
-		return step, errCloudflareUnavailable
+		return step, s.dnsReadError(err)
 	}
 	for i := range records {
 		if records[i].ID == row.DNSRecordID && cloudflare.IsManaged(records[i], s.c.id()) {
@@ -609,6 +669,16 @@ func (c *Controller) wantsFor(ctx context.Context, m manifest.Manifest) ([]Route
 // pointsAt reports whether r is a proxied CNAME to the tunnel's address.
 func pointsAt(r cloudflare.DNSRecord, target string) bool {
 	return target != "" && r.Type == "CNAME" && r.Content == target && r.Proxied
+}
+
+// dnsReadError maps HTTP 403 Forbidden DNS reads under a managed credential to errCloudflareReconnect while
+// leaving outages and manual credentials on errCloudflareUnavailable.
+func (s *ingressSync) dnsReadError(err error) error {
+	var api *cloudflare.APIError
+	if s.managed.managed && errors.As(err, &api) && api.Status == http.StatusForbidden {
+		return errCloudflareReconnect
+	}
+	return errCloudflareUnavailable
 }
 
 // notFound reports whether err is Cloudflare's answer that the object does not exist.
