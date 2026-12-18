@@ -73,6 +73,7 @@ func runCloudflare(args []string, out, errout io.Writer) int {
 					return code
 				}
 			}
+			fmt.Fprintln(out, "Local commands: no project checkout or agent configuration is required.\nSessions stay in the OS credential store (KEDGR_TOKEN_STORE=none keeps login session-only).")
 			return 0
 		}
 	}

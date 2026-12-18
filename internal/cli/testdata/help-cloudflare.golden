@@ -1,0 +1,27 @@
+usage: kedgr cloudflare <subcommand> [flags]
+usage: kedgr cloudflare accounts [--json]
+Flags:
+  --json      Print output as JSON
+  -h, --help  Show this help
+usage: kedgr cloudflare login [--permissions discovery|tunnel|dns] [--no-browser] [--json]
+Flags:
+  --json               Print output as JSON
+  --no-browser         Print the sign-in link instead of opening a browser
+  --permissions VALUE  Permission profile to request: discovery, tunnel, or dns (default dns)
+  -h, --help           Show this help
+usage: kedgr cloudflare logout [--revoke] [--json]
+Flags:
+  --json      Print output as JSON
+  --revoke    Also ask Cloudflare to revoke the current refresh grant
+  -h, --help  Show this help
+usage: kedgr cloudflare status [--json]
+Flags:
+  --json      Print output as JSON
+  -h, --help  Show this help
+usage: kedgr cloudflare zones [--account-id ID] [--json]
+Flags:
+  --account-id VALUE  List zones in this accessible Cloudflare account
+  --json              Print output as JSON
+  -h, --help          Show this help
+Local commands: no project checkout or agent configuration is required.
+Sessions stay in the OS credential store (KEDGR_TOKEN_STORE=none keeps login session-only).

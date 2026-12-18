@@ -40,6 +40,7 @@ refuses a manifest with an unknown key.
 | The CLI version | `kedgr version` |
 | Update only the CLI to the latest release | `kedgr update` (`--check` reports availability; `--version VERSION` chooses a release) |
 | Which environments this machine knows, and whether each token variable is set | `kedgr context list` |
+| Local Cloudflare OAuth sign-in state and accessible accounts or zones | `kedgr cloudflare status`, `kedgr cloudflare accounts`, `kedgr cloudflare zones` |
 
 None of these needs an agent or a token. Run `kedgr docs <section>` before you
 write that section of a manifest.
@@ -70,6 +71,15 @@ conversation.
   manifest. It shows secret names and what needs them.
 - The one exception is a token that `kedgr setup` prints. See "Setting up a
   server" below.
+- For Cloudflare account and zone discovery, the person can sign in locally
+  with `kedgr cloudflare login [--permissions discovery|tunnel|dns]` (add
+  `--no-browser` when no terminal or browser is available). These commands
+  need no checkout, `-e`, or agent configuration. OAuth tokens stay in the
+  machine's OS credential store (`KEDGR_TOKEN_STORE=none` keeps login
+  session-only) and never leave the machine or appear in output.
+  `kedgr cloudflare logout` removes the local session (`--revoke` also
+  revokes the refresh grant at Cloudflare) without deleting environment API
+  tokens.
 
 **Look before you change.** When the command supports `--dry-run`, run it
 first, read the plan, and show the person what it will do. A dry run changes
@@ -415,8 +425,9 @@ Someone froze deploys on purpose. Report it and do not release the lock.
 
 MCP selection requires an explicit `-e ENV` and its own token variable.
 MCP does not use project links or `--context`. Use `--manifest-dir DIR` for its
-local files. It never falls back to a saved admin token. Keep these selection
-rules separate from the CLI context workflow.
+local files. It never falls back to a saved admin token and never opens or uses
+the operator's local Cloudflare OAuth session. Keep these selection rules
+separate from the CLI context and Cloudflare workflows.
 
 Read tools such as `list_resources` and `describe_resource` identify the
 Kedgr MCP server. Prefer them for inspecting an environment. If

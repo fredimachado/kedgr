@@ -53,6 +53,37 @@ func TestContextHelpDocumentsSupportedForms(t *testing.T) {
 	}
 }
 
+func TestCloudflareHelpDocumentsSupportedForms(t *testing.T) {
+	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	t.Setenv("KEDGR_ENV", "nonexistent-env")
+	code, out, errs := runCLI("help", "cloudflare")
+	if code != 0 || errs != "" {
+		t.Fatalf("cloudflare help exit %d, stderr %q", code, errs)
+	}
+	for _, want := range []string{
+		"usage: kedgr cloudflare <subcommand> [flags]",
+		cloudflareAccountsSyntax,
+		cloudflareLoginSyntax,
+		cloudflareLogoutSyntax,
+		cloudflareStatusSyntax,
+		cloudflareZonesSyntax,
+		"Local commands: no project checkout or agent configuration is required.",
+		"KEDGR_TOKEN_STORE=none",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("cloudflare help missing %q", want)
+		}
+	}
+	for _, sub := range []string{"login", "status", "logout", "accounts", "zones"} {
+		code, named, errs := runCLI("help", "cloudflare", sub)
+		otherCode, direct, otherErrs := runCLI("cloudflare", sub, "--help")
+		shortCode, short, shortErrs := runCLI("cloudflare", sub, "-h")
+		if code != 0 || otherCode != 0 || shortCode != 0 || errs != "" || otherErrs != "" || shortErrs != "" || named != direct || named != short {
+			t.Errorf("%s help differs: %d %q %q; %d %q %q; %d %q %q", sub, code, named, errs, otherCode, direct, otherErrs, shortCode, short, shortErrs)
+		}
+	}
+}
+
 func TestContextHelpMatchesSelectorRollout(t *testing.T) {
 	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
 	commands := commandHelpArgs()
@@ -452,7 +483,7 @@ func TestChangeHelpShowsAlternateUsage(t *testing.T) {
 
 func TestSubcommandHelpFormsAgree(t *testing.T) {
 	t.Setenv(agentclient.ConfigEnv, filepath.Join(t.TempDir(), "missing.json"))
-	for _, command := range [][]string{{"job", "logs"}, {"config", "schema"}, {"context", "list"}, {"agent", "token"}, {"secret", "set"}} {
+	for _, command := range [][]string{{"job", "logs"}, {"config", "schema"}, {"context", "list"}, {"cloudflare", "login"}, {"agent", "token"}, {"secret", "set"}} {
 		code, want, errs := runCLI(append([]string{"help"}, command...)...)
 		if code != 0 || !strings.HasPrefix(want, "usage: kedgr "+strings.Join(command, " ")+" ") || errs != "" {
 			t.Fatalf("%v: exit %d, stdout %q, stderr %q", command, code, want, errs)

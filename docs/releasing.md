@@ -55,3 +55,13 @@ starting the next. Run commands from the repository root.
 
 Never replace published files. Ship fixes in a new patch version.
 Use `gh release edit` to correct notes.
+
+## Cloudflare OAuth client identity
+
+Release builds and release candidates (`internal/version.Release()`) select
+Kedgr's embedded public production Cloudflare OAuth client ID and the
+`kedgr-cloudflare-prod-<id>` credential namespace. Development builds select
+the embedded public development client ID and `kedgr-cloudflare-dev-<id>`.
+Both client IDs are public constants in `internal/cfoauth/identity.go`, so no
+ldflags stamp, repository variable or workflow step is needed. The owner
+controls the production client's visibility in Cloudflare.

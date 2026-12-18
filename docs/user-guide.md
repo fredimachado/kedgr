@@ -2821,6 +2821,32 @@ To avoid granting DNS edit, create one wildcard record by hand that points at th
 
 For a zone using Cloudflare's full DNS setup, Universal SSL covers the zone apex and one level of subdomain, such as `dashboard.example.com`. A deeper name like `dashboard.dev.example.com` needs additional certificate coverage, such as an advanced certificate, which Kedgr does not order. The same certificate limits apply to image and Compose hostnames. Check [Cloudflare's hostname coverage rules](https://developers.cloudflare.com/ssl/edge-certificates/universal-ssl/limitations/#hostname-coverage) for your zone's setup.
 
+#### Signing in to Cloudflare
+
+You can sign in to Cloudflare locally from the CLI to inspect accessible accounts and zones without a project checkout, manifest, `-e`, or agent configuration:
+
+```bash
+kedgr cloudflare login
+kedgr cloudflare status
+kedgr cloudflare accounts
+kedgr cloudflare zones --account-id <account id>
+kedgr cloudflare logout
+```
+
+Every `kedgr cloudflare` subcommand accepts `--json`.
+
+- **Permission profiles.** `kedgr cloudflare login` uses PKCE S256 with a local loopback callback (`http://127.0.0.1:18763/oauth/callback`) and no client secret. Use `--permissions` to choose the consent profile:
+  - `discovery`: account and zone read access (`account-settings.read`, `zone.read`, `offline_access`).
+  - `tunnel`: adds account API token provisioning and Cloudflare Tunnel (`account-api-tokens.write`, `argotunnel.write`).
+  - `dns` (default): adds DNS management (`dns.write`).
+  Standalone login never requests Access scopes, `zone-access.write`, billing, or Registrar permissions.
+- **Browser and headless login.** At an interactive terminal, `login` opens the local sign-in link in your browser and falls back to printing the link if launch fails. Pass `--no-browser` to print the reusable local start link instead; `--no-browser` is required with `--json`, in CI, or without a terminal.
+- **Session storage.** Release builds (including release candidates) use Kedgr's public production OAuth client and store the session under `kedgr-cloudflare-prod-<client-id>` in the OS credential store (macOS Keychain, Windows Credential Manager, or Linux Secret Service). Development builds use the public development client and `kedgr-cloudflare-dev-<client-id>`. Both namespaces are separate from Kedgr agent tokens. With `KEDGR_TOKEN_STORE=none`, `login` stays session-only in process memory and saves nothing to disk. Kedgr never falls back to a plaintext file and never overwrites an unreadable saved session.
+- **Logout and revocation.** `kedgr cloudflare logout` deletes the saved local session without contacting Cloudflare. `kedgr cloudflare logout --revoke` also asks Cloudflare to revoke the current refresh grant and reports local removal and provider revocation separately; local removal is still attempted if revocation fails. Neither removes environment API tokens stored on agents.
+- **What never leaves your machine.** Cloudflare OAuth access tokens, refresh tokens, authorization codes, and PKCE verifiers stay on the operator's machine. They are never sent to Kedgr agents or servers, written to manifests, printed in output or logs, or opened by `kedgr mcp`.
+
+See [real-service verification](real-service-verification.md) for the owner's Cloudflare OAuth feasibility checks.
+
 ---
 
 ### Step 8. Keep it healthy
@@ -4420,6 +4446,37 @@ config.json uses config.links.json.
 --tree --json is not supported.
 ```
 
+<!-- kedgr-output: help-cloudflare.golden -->
+```text
+usage: kedgr cloudflare <subcommand> [flags]
+usage: kedgr cloudflare accounts [--json]
+Flags:
+  --json      Print output as JSON
+  -h, --help  Show this help
+usage: kedgr cloudflare login [--permissions discovery|tunnel|dns] [--no-browser] [--json]
+Flags:
+  --json               Print output as JSON
+  --no-browser         Print the sign-in link instead of opening a browser
+  --permissions VALUE  Permission profile to request: discovery, tunnel, or dns (default dns)
+  -h, --help           Show this help
+usage: kedgr cloudflare logout [--revoke] [--json]
+Flags:
+  --json      Print output as JSON
+  --revoke    Also ask Cloudflare to revoke the current refresh grant
+  -h, --help  Show this help
+usage: kedgr cloudflare status [--json]
+Flags:
+  --json      Print output as JSON
+  -h, --help  Show this help
+usage: kedgr cloudflare zones [--account-id ID] [--json]
+Flags:
+  --account-id VALUE  List zones in this accessible Cloudflare account
+  --json              Print output as JSON
+  -h, --help          Show this help
+Local commands: no project checkout or agent configuration is required.
+Sessions stay in the OS credential store (KEDGR_TOKEN_STORE=none keeps login session-only).
+```
+
 <!-- kedgr-output: help-deploy.golden lines=1-8 -->
 ```text
 usage: kedgr deploy [APP] [flags]
@@ -4543,6 +4600,11 @@ Flags that belong to one command only: `--detailed-exitcode` (`deploy`), `--reve
 | `context link` | `--manifest-dir`, `--replace`, `--config` | Save a project's local manifest directory; see [Link a local checkout](#link-a-local-checkout). |
 | `context unlink --project NAME` | `--config` | Remove only that project's directory association. Repeating succeeds. |
 | `context remove` | `--project`, `-e`, `--config`, `--delete-token` | Remove one context from the CLI configuration. `--delete-token` deletes its stored token first. |
+| `cloudflare login` | `--permissions discovery\|tunnel\|dns`, `--no-browser`, `--json` | Authorize Kedgr with Cloudflare over local loopback PKCE OAuth and save the session in the OS credential store (`KEDGR_TOKEN_STORE=none` keeps it session-only). |
+| `cloudflare status` | `--json` | Show the local Cloudflare sign-in state, storage, expiry, and granted scopes without calling Cloudflare. |
+| `cloudflare accounts` | `--json` | List Cloudflare accounts accessible to the current login, renewing the session first if needed. |
+| `cloudflare zones` | `--account-id ID`, `--json` | List Cloudflare zones accessible to the current login, or in one accessible account with `--account-id`. |
+| `cloudflare logout` | `--revoke`, `--json` | Remove the saved local Cloudflare session. `--revoke` also asks Cloudflare to revoke the refresh grant. Neither deletes environment API tokens. |
 | `version` | `--json` | The CLI's version and platform. |
 | `update` | `--check`, `--version`, `--json` | Replace this CLI with the latest release, or the one `--version` names. Exit 0 when updated or nothing to do, 1 on a refusal or failure, 2 for usage. |
 | `config validate` | `--context`, `-e`, `--manifest-dir`, `--json`, `--config` with `--context` only | Check the merged manifest. On success, text prints `manifest valid` on stdout and any warnings on stderr. With `--json`, stdout is an object with a `warnings` array, empty when there are no warnings. |
@@ -4556,7 +4618,7 @@ Flags that belong to one command only: `--detailed-exitcode` (`deploy`), `--reve
 | `ui` | `-e`, `--project`, `--config` | The terminal UI. Without `-e`, opens one eligible context or offers a picker. |
 | `mcp` | `-e`, `--config`, `--manifest-dir` | The MCP server on standard input and output. |
 
-`setup`, `migrate` and `server drain|activate|remove` are the commands that use SSH. They use your own `ssh` with key login, need root or passwordless `sudo` on the server ([how to check and set up both](#log-in-with-a-key-and-sudo-without-a-password)), and are not available through the API or MCP. `setup` is not recorded in the agent's audit log (the server's SSH and `sudo` logs record it); `server drain`, `activate` and `remove` log to the agent server's journal under `kedgr-server`; the requests `migrate` makes to the agents are audited. `context` manages local configuration and links; only `context list --check` contacts agents. Every other command goes through the agent's API.
+`setup`, `migrate` and `server drain|activate|remove` are the commands that use SSH. They use your own `ssh` with key login, need root or passwordless `sudo` on the server ([how to check and set up both](#log-in-with-a-key-and-sudo-without-a-password)), and are not available through the API or MCP. `setup` is not recorded in the agent's audit log (the server's SSH and `sudo` logs record it); `server drain`, `activate` and `remove` log to the agent server's journal under `kedgr-server`; the requests `migrate` makes to the agents are audited. `context` manages local configuration and links; only `context list --check` contacts agents. `cloudflare` manages the operator's local Cloudflare OAuth session and queries Cloudflare directly from this machine without contacting agents or MCP. Every other command goes through the agent's API.
 
 ### Exit codes
 
@@ -4977,7 +5039,7 @@ Besides these, Kedgr creates Docker objects: Swarm services named `<project>-<en
 
 If you rely on any of these scenarios, test them in a non-production environment first.
 
-- **Cloudflare** — Token scopes, API error codes, rate limits, `--replace-existing`, DNS conflicts, connector updates and the pinned image's readiness command on a running, ready connector.
+- **Cloudflare** — Token scopes, API error codes, rate limits, `--replace-existing`, DNS conflicts, connector updates, the pinned image's readiness command on a running, ready connector, and Kedgr CLI OAuth session persistence across restarts, renewal after expiry, and cross-account authorization.
 - **Compose hostnames** — `deploy --all`, `destroy` and `deploy --adopt` with Compose hostnames, approval of a held Compose deploy, and a published service on a second server.
 - **Contexts** — Links on macOS and Linux, and the UI picker's linked directories and its `c` key.
 - **Clusters** — More than two servers, multiple managers, manager failure, `kedgr setup --leave`, `kedgr server drain`, cluster backups and restores, Docker upgrades on a running cluster and encrypted overlays on a network with a 1500-byte MTU.
