@@ -61,23 +61,6 @@ func makeWindowsUnlock(f *os.File) func() error {
 	}
 }
 
-func tryLockSession(path string) (func() error, bool, error) {
-	f, err := openLockFile(path)
-	if err != nil {
-		return nil, false, err
-	}
-	var ov windows.Overlapped
-	err = windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)
-	if err == nil {
-		return makeWindowsUnlock(f), true, nil
-	}
-	closeQuiet(f)
-	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
-		return nil, false, nil
-	}
-	return nil, false, err
-}
-
 func lockSession(ctx context.Context, path string) (func() error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

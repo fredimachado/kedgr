@@ -1683,3 +1683,13 @@ func (s *dualBlockingStore) Set(k credstore.Key, v string) error { return s.get.
 func (s *dualBlockingStore) Delete(k credstore.Key) (bool, error) {
 	return s.del.Delete(k)
 }
+
+func (m *Manager) saveSessionLocked(ctx context.Context, s Session) error {
+	payload, err := encodeSession(s, m.service)
+	if err != nil {
+		return err
+	}
+	return m.runLockedStore(ctx, m.storeTimeout, func() error {
+		return m.writeVerifiedPayload(payload)
+	})
+}

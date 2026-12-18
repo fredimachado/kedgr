@@ -112,7 +112,6 @@ type Manager struct {
 	client        *Client
 	store         credstore.Store
 	key           credstore.Key
-	dir           string
 	lockPath      string
 	service       string
 	storeTimeout  time.Duration
@@ -155,7 +154,6 @@ func NewManager(client *Client, store credstore.Store, dir string) (*Manager, er
 		client:        client,
 		store:         store,
 		key:           sessionKey,
-		dir:           dir,
 		lockPath:      lockPath,
 		service:       ServiceName("prod", client.clientID),
 		storeTimeout:  defaultStoreTimeout,
@@ -624,16 +622,6 @@ func (m *Manager) Logout(ctx context.Context, revoke bool) (LogoutOutcome, error
 	}
 
 	return out, errors.Join(revokeErr, deleteErr)
-}
-
-func (m *Manager) saveSessionLocked(ctx context.Context, s Session) error {
-	payload, err := encodeSession(s, m.service)
-	if err != nil {
-		return err
-	}
-	return m.runLockedStore(ctx, m.storeTimeout, func() error {
-		return m.writeVerifiedPayload(payload)
-	})
 }
 
 func (m *Manager) writeVerifiedPayload(payload string) error {

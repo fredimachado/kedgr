@@ -63,22 +63,6 @@ func makeFlockUnlock(f *os.File) func() error {
 	}
 }
 
-func tryLockSession(path string) (func() error, bool, error) {
-	f, err := openLockFile(path)
-	if err != nil {
-		return nil, false, err
-	}
-	err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-	if err == nil {
-		return makeFlockUnlock(f), true, nil
-	}
-	closeQuiet(f)
-	if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-		return nil, false, nil
-	}
-	return nil, false, err
-}
-
 func lockSession(ctx context.Context, path string) (func() error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
