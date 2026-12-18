@@ -1567,7 +1567,8 @@ func TestConnectReconcilePendingRetirementAlwaysExitsNonZeroAndAccurateText(t *t
 			},
 		}
 
-		// First --resume (with attempt file present) must exit 1 for incomplete pending retirement.
+		// First --resume (with attempt file present) must exit 1 for incomplete pending retirement
+		// and preserve the attempt record until retirement acknowledgement is confirmed.
 		var out, errs bytes.Buffer
 		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
 		if code != 1 {
@@ -1580,13 +1581,37 @@ func TestConnectReconcilePendingRetirementAlwaysExitsNonZeroAndAccurateText(t *t
 		if doc.OutcomeState != "retirement_pending" || !doc.CredentialInstalled || !doc.CredentialConfirmed || !doc.RetirementPending {
 			t.Fatalf("unexpected first resume outcome: %+v", doc)
 		}
+		surviving, err := readCloudflareAttempts(dir, attempt.TargetKey)
+		if err != nil {
+			t.Fatalf("readCloudflareAttempts after pending retirement: %v", err)
+		}
+		if len(surviving) != 1 || surviving[0].ID != attempt.ID {
+			t.Fatalf("attempt must survive reconciliation while Previous is pending retirement, got %+v", surviving)
+		}
 
-		// Second --resume (attempt removed) must match: exit 1 with retirement_pending.
+		// Second --resume while Previous is still pending must still exit 1 and keep the attempt.
 		out.Reset()
 		errs.Reset()
 		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
 		if code != 1 {
 			t.Fatalf("second resume with pending retirement exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		surviving, err = readCloudflareAttempts(dir, attempt.TargetKey)
+		if err != nil || len(surviving) != 1 || surviving[0].ID != attempt.ID {
+			t.Fatalf("attempt must continue surviving while Previous is pending retirement, got %+v (err=%v)", surviving, err)
+		}
+
+		// Once retirement is confirmed cleared on the agent (Previous == nil), resume removes the attempt.
+		agent.credential.Previous = nil
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("resume after retirement cleared exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		afterClear, err := readCloudflareAttempts(dir, attempt.TargetKey)
+		if err != nil || len(afterClear) != 0 {
+			t.Fatalf("attempt should be removed after retirement is cleared, got %+v (err=%v)", afterClear, err)
 		}
 	})
 

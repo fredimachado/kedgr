@@ -254,10 +254,7 @@ func fetchAuthoritativeCloudflareStatus(ctx context.Context, agentHTTP *http.Cli
 func reconcileInstalledAttempt(attemptDir string, target cloudflareTarget, attempt cloudflareAttempt, status api.CloudflareCredentialStatus, resumeCmd string) (cloudflareOutcome, error) {
 	if statusConfirmsCloudflareAttempt(status, target, attempt) {
 		if status.Previous != nil {
-			// Preserve retirement evidence/receipts until acknowledgement is confirmed.
-			if !isRotationAttempt(attempt) && attempt.DeletedTokenID == "" && attempt.RetireApprovalID == "" {
-				removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Non-rotation connect attempt has no retirement receipt to preserve.
-			}
+			// Preserve the attempt until retirement acknowledgement is confirmed.
 			wantConfirm := target.agent.Project + "/" + target.agent.Env
 			rec := "run kedgr cloudflare rotate --context " + wantConfirm + " --resume to retire previous Cloudflare credential " + status.Previous.ID
 			return cloudflareOutcome{
