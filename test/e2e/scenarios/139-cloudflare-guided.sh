@@ -18,6 +18,7 @@ started=""; fake_started=""; agent_changed=""
 die() { fail "$1" "${2:-}"; exit 1; }
 cleanup() {
 	local code=$?
+  if [ -n "${forward_started:-}" ]; then stop_proc "$work/forward.pid" /usr/bin/ssh || :; fi
 	if [ -n "$agent_changed" ]; then
 	  stop_agent >/dev/null 2>&1 || :
 	  cp "$work/agent.before" "$RUN/agent.json" || echo "could not restore agent configuration" >&2
@@ -258,11 +259,108 @@ guide held held "$work/held.json" || die "held guide did not stop at exitHeld"
 out=$("$BIN" secret list -e "$ENVN-held" --project "$PROJECT" --config "$cfg" --manifest-dir "$work/$ENVN-held" --json) || die "read held guide inventory"
 jq -e '(.secrets|length==0) and any(.missing[];.name=="Z_AFTER")' <<<"$out" >/dev/null || die "held guide continued to another mutation"
 pass "held guide stops before configuring another secret"
-if ! python3 - "$LOG" "$work/token" <<'PY'
+# C2: the activated SSH fixture agent uses the fake API through a loopback tunnel.
+# A fixture-only pre-start script supplies its endpoint; setup and its binary are unchanged.
+ip=$(bash "$fixture" ip "$server") || die "read setup fixture IP"
+bash "$fixture" install-docker "$server" >"$LOG/cloudflare-setup-docker.log" 2>&1 || die "install fixture Docker"
+spawn "$work/forward.pid" "$work/forward.log" /usr/bin/ssh -F "$FS_HOME/.ssh/config" -N -o ExitOnForwardFailure=yes -R "18443:127.0.0.1:${addr##*:}" "ops@$server"
+forward_started=1
+wait_for "setup fake tunnel ready" d exec "$server" curl -fsS -o /dev/null http://127.0.0.1:18443/_fake/calls || die "forward setup fake API"
+d exec -i "$server" sh -s <<'SH' || die "configure fixture API pre-start"
+mkdir -p /usr/local/libexec /etc/systemd/system/kedgr.service.d
+cat >/usr/local/libexec/cf139-config <<'SCRIPT'
+#!/bin/sh
+umask 077
+if [ -e /run/cf139-fail-once ]; then rm /run/cf139-fail-once; exit 1; fi
+awk 'NR==1 {print; print "  \"cloudflare_api_url\": \"http://127.0.0.1:18443/client/v4\","; next} !/"cloudflare_api_url":/' /etc/kedgr/agent.json >/etc/kedgr/cf139-next
+cat /etc/kedgr/cf139-next >/etc/kedgr/agent.json
+rm /etc/kedgr/cf139-next
+SCRIPT
+chmod 700 /usr/local/libexec/cf139-config
+printf '[Service]\nExecStartPre=+/usr/local/libexec/cf139-config\n' >/etc/systemd/system/kedgr.service.d/cf139.conf
+systemctl daemon-reload
+SH
+setup_cfg="$work/setup-config.json"
+# Step 6: rerun the exact manifest whose missing account field was repaired above.
+"$CF_CLI_BIN" setup -e "$ENVN" --listen "$ip:7710" --manifest-dir "$work/manifest" --config "$setup_cfg" >"$work/setup-bootstrap.out" 2>"$work/setup-bootstrap.err" </dev/null
+code=$?
+expect_code "repaired manifest activates normally" 0 "$code" "setup did not complete"
+setup_admin() {
+  local en=$1 screen=$2 var value
+  var=$(jq -er --arg p "$PROJECT" --arg e "$en" '.projects[$p].environments[$e].token_env' "$setup_cfg") || return 1
+  value=$(sed -n 's/.*admin token for .*: \(bty\.[a-z0-9.-]*\).*/\1/p' "$screen" | head -1)
+  [[ $var =~ ^[A-Z0-9_]+$ && $value == bty.* ]] || return 1
+  export "$var=$value"
+}
+setup_admin "$ENVN" "$work/setup-bootstrap.out" || die "capture bootstrap admin token"
+mkdir -m 700 "$work/setup-oauth" || die "isolate setup login"
+export KEDGR_E2E_CLOUDFLARE_STATE_DIR="$work/setup-oauth"
+cat >"$work/setup-signin.json" <<'JSON'
+[{"wait_text":"Choose [1-3]:","timeout":"100s"},{"type":"1"},{"keys":["enter"]},
+ {"wait_text":"Create and install this credential?","timeout":"60s"},{"type":"y"},{"keys":["enter"]},
+ {"wait_text":"Cloudflare connected.","timeout":"60s"},{"wait_text":"deploy every app in depends_on order"},{"expect_exit":0},{"snapshot":"complete"}]
+JSON
+jq -n --arg value "$KEDGR_CF139_MANUAL_VALUE" '[{wait_text:"Choose [1-3]:",timeout:"100s"},{type:"2"},{keys:["enter"]},
+ {wait_text:"Value of CF_TOKEN (hidden"},{type:$value},{keys:["enter"]},{wait_text:"stored CF_TOKEN"},
+ {wait_text:"deploy every app in depends_on order"},{expect_exit:0},{snapshot:"complete"}]' >"$work/setup-manual.json" || die "prepare setup manual entry"
+cat >"$work/setup-later.json" <<'JSON'
+[{"wait_text":"Choose [1-3]:","timeout":"100s"},{"type":"3"},{"keys":["enter"]},
+ {"wait_text":"set the secrets still missing (CF_TOKEN):"},{"expect_exit":0},{"snapshot":"complete"}]
+JSON
+for mode in signin saved manual later; do
+  en="$ENVN-setup-$mode"
+  mkdir -p "$work/$en" || die "create setup manifest directory"
+  cp "$work/$ENVN-later/kedgr.yml" "$work/$en/kedgr.yml" || die "prepare setup manifest"
+  script="$work/setup-$mode.json"; if [ "$mode" = saved ]; then script="$work/setup-signin.json"; fi
+  CI= "$TUI_BIN" --command "$CF_CLI_BIN setup -e $en --host ops@$server --listen $ip:7710 --manifest-dir $work/$en --config $setup_cfg" \
+    --size 300x100 --script "$script" --out "$work/setup-$mode" --timeout 180s \
+    --env "PATH=$work/browser-bin:$PATH" --redact-env KEDGR_CF139_MANUAL_VALUE >"$work/setup-$mode-driver.log" 2>&1 || die "interactive $mode setup failed" "terminal driver did not complete"
+  screen="$work/setup-$mode/complete.txt"
+  setup_admin "$en" "$screen" || die "capture activated setup credential"
+  if [ "$mode" = signin ] || [ "$mode" = saved ]; then
+    awk '/setup of / {activation=NR} /Cloudflare connected\./ {connection=NR} END {exit !(activation && connection>activation)}' "$screen" || die "Cloudflare sign-in preceded activation"
+    status=$("$CF_CLI_BIN" cloudflare status --context "$PROJECT/$en" --config "$setup_cfg" --json) || die "read activated credential status"
+    jq -e '.mode=="managed" and .current.account_id=="acct-139" and .secret_name=="CF_TOKEN"' <<<"$status" >/dev/null || die "activated target did not receive managed credential"
+    if grep -Fq 'set the secrets ' "$screen"; then die "completed setup retained missing-secret next steps"; fi
+  else
+    out=$("$BIN" secret list -e "$en" --project "$PROJECT" --config "$setup_cfg" --manifest-dir "$work/$en" --json) || die "read setup guide inventory"
+    if [ "$mode" = manual ]; then jq -e 'any(.secrets[];.name=="CF_TOKEN")' <<<"$out" >/dev/null || die "setup manual entry not stored";
+    else jq -e '.secrets|length==0' <<<"$out" >/dev/null || die "deferred setup stored a credential"; fi
+  fi
+  # Keep only non-secret setup/guide facts in durable artifacts.
+  grep -E '^setup of |Cloudflare connected\.|skipped CF_TOKEN|stored CF_TOKEN|set the secrets still missing' "$screen" >"$LOG/cloudflare-setup-$mode.txt" || die "capture setup outcome facts"
+done
+count=$(wc -l <"$work/browser.events") || die "read setup browser events"
+[ "$count" -eq 2 ] || die "setup did not reuse its saved login"
+pass "activated setup targets support sign-in, saved login, manual entry and later next steps"
+calls_before=$(curl_local -f "http://$addr/_fake/calls" | jq '[.[]|select(.Operation=="authorize" or .Operation=="exchange" or .Operation=="refresh" or .Operation=="tokens_create")]') || die "read setup automation baseline"
+for mode in scripted json dry-run remove; do
+  flags=(); case $mode in json) flags=(--json);; dry-run) flags=(--dry-run);; remove) flags=(--remove --dry-run);; esac
+  listen=(); if [ "$mode" != remove ]; then listen=(--listen "$ip:7710"); fi
+  "$CF_CLI_BIN" setup -e "$ENVN" "${listen[@]}" --manifest-dir "$work/manifest" --config "$setup_cfg" "${flags[@]}" >"$work/setup-$mode.out" 2>"$work/setup-$mode.err" </dev/null
+  code=$?; expect_code "$mode setup keeps noninteractive behavior" 0 "$code" "setup did not complete"
+done
+cat >"$work/setup-redirected.json" <<'JSON'
+[{"expect_exit":0},{"snapshot":"complete"}]
+JSON
+CI= "$TUI_BIN" --command "$CF_CLI_BIN setup -e $ENVN --listen $ip:7710 --manifest-dir $work/manifest --config $setup_cfg > $work/setup-redirected.out" --size 300x100 --script "$work/setup-redirected.json" --out "$work/setup-redirected" --timeout 180s >"$work/setup-redirected-driver.log" 2>&1 || die "redirected setup prompted"
+d exec "$server" touch /run/cf139-fail-once || die "prepare single activation failure"
+"$CF_CLI_BIN" setup -e "$ENVN-setup-failed" --host "ops@$server" --listen "$ip:7710" --manifest-dir "$work/$ENVN-setup-later" --config "$setup_cfg" >"$work/setup-failed.out" 2>"$work/setup-failed.err" </dev/null
+code=$?; expect_code "failed activation never signs in" 1 "$code" "setup did not report activation failure"
+grep -Eq 'failed.*service|service.*failed' "$work/setup-failed.out" || die "fixture did not fail at activation"
+calls_after=$(curl_local -f "http://$addr/_fake/calls" | jq '[.[]|select(.Operation=="authorize" or .Operation=="exchange" or .Operation=="refresh" or .Operation=="tokens_create")]') || die "read setup automation calls"
+[ "$calls_before" = "$calls_after" ] || die "setup automation authorized or provisioned"
+count=$(wc -l <"$work/browser.events") || die "read automation browser events"
+[ "$count" -eq 2 ] || die "setup automation opened a browser"
+pass "scripted, JSON, redirected, dry-run, remove and failed activation never authorize"
+d logs "$server" >"$LOG/cloudflare-setup-ssh-fixture.log" 2>&1 || die "read setup SSH fixture log"
+if ! python3 - "$LOG" "$work/token" "$work" <<'PY'
 import pathlib, re, sys
 token = pathlib.Path(sys.argv[2]).read_bytes().strip()
 pattern = re.compile(rb"fake-(?:access|refresh|code|child)-[0-9a-f]{32}")
-for path in pathlib.Path(sys.argv[1]).rglob("*"):
+paths = list(pathlib.Path(sys.argv[1]).rglob("*"))
+paths += [path for path in pathlib.Path(sys.argv[3]).rglob("*") if path.suffix in (".txt", ".out", ".err", ".log")]
+for path in paths:
     if path.is_file():
         data = path.read_bytes()
         if token in data or pattern.search(data):
@@ -270,5 +368,4 @@ for path in pathlib.Path(sys.argv[1]).rglob("*"):
 PY
 then die "Cloudflare credential appeared in captured output"; fi
 pass "guide and SSH fixture artifacts contain no Cloudflare credential sentinels"
-# C2 later: activated-target choices, held next steps and rerun setup.
 finish
