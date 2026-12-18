@@ -820,14 +820,49 @@ func TestConnectRejectsMismatchedConfirmBeforePost(t *testing.T) {
 	}
 }
 
-func TestConnectRefusesManagedReplacementAndLostAnswerRecovers(t *testing.T) {
-	t.Run("managed replacement points to cloudflare rotate", func(t *testing.T) {
-		agent := newFakeConnectAgent(t, "shop", "prod")
-		var zOld string
-		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
-			a := f.AddAccount("acct-shop", "Shop")
-			a.AddZone("example.com")
-			zOld = a.AddZone("old.example.com")
+func TestCloudflareConnectReplacePolicyAndRetire(t *testing.T) {
+	const twoZoneManifest = `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+          - extra.example.org
+`
+
+	seedManagedOneZone := func(t *testing.T, agent *fakeConnectAgent, fake *cftest.OAuthFake, zOld string) string {
+		t.Helper()
+		rt, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldPolicy := cloudflare.CredentialPolicy{
+			AccountID: "acct-shop",
+			Policies: []cloudflare.Policy{
+				{Resource: "com.cloudflare.api.account.acct-shop", GroupIDs: []string{cftest.TunnelWriteGroupID}},
+				{Resource: "com.cloudflare.api.account.zone." + zOld, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+			},
+		}
+		oldID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID:     "acct-shop",
+			Name:          "kedgr-shop-prod-old",
+			ProvisionerID: rt.ClientID,
+			Policies: []cftest.TokenPolicy{
+				{Effect: "allow", Resources: map[string]string{"com.cloudflare.api.account.acct-shop": "*"}, PermissionGroups: []cftest.PermissionGroup{{ID: cftest.TunnelWriteGroupID}}},
+				{Effect: "allow", Resources: map[string]string{"com.cloudflare.api.account.zone." + zOld: "*"}, PermissionGroups: []cftest.PermissionGroup{{ID: cftest.DNSWriteGroupID}, {ID: cftest.ZoneReadGroupID}}},
+			},
 		})
 		agent.credential = api.CloudflareCredentialStatus{
 			Project:     "shop",
@@ -835,17 +870,294 @@ func TestConnectRefusesManagedReplacementAndLostAnswerRecovers(t *testing.T) {
 			Mode:        "managed",
 			SecretName:  "CF_TOKEN",
 			Revision:    1,
-			AttemptID:   "att-prev",
+			AttemptID:   "01010101010101010101010101010101",
+			Current: &api.CloudflareTokenMetadata{
+				ID:        oldID,
+				Name:      "kedgr-shop-prod-old",
+				AccountID: "acct-shop",
+				ClientID:  rt.ClientID,
+				ZoneIDs:   []string{zOld},
+				Policy:    oldPolicy,
+				CreatedAt: time.Now().UTC().Add(-time.Hour),
+			},
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: oldID, State: "ok"},
+				{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+				{Kind: "zone", ResourceID: zOld, State: "ok"},
+			},
+		}
+		return oldID
+	}
+
+	t.Run("replace adds a zone, previews diff and expiry, and retires previous token only after agent checks", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		var zA, zB string
+		cfg, fake, _ := connectFixture(t, agent, twoZoneManifest, func(f *cftest.OAuthFake) {
+			a := f.AddAccount("acct-shop", "Shop")
+			zA = a.AddZone("example.com")
+			zB = a.AddZone("example.org")
+		})
+		oldID := seedManagedOneZone(t, agent, fake, zA)
+
+		// Interactive preview shows additions and No scheduled expiry, and cancelling mutates nothing.
+		origConfirm := cloudflareConfirmFunc
+		t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+		var previewText string
+		cloudflareConfirmFunc = func(_ context.Context, out io.Writer, prompt, want string) (bool, error) {
+			if want != "shop/prod" || !strings.Contains(prompt, oldID) {
+				t.Errorf("unexpected replace prompt %q (want %q, oldID %s)", prompt, want, oldID)
+			}
+			return false, nil
+		}
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+		previewText = out.String()
+		if code != 1 {
+			t.Fatalf("cancelled replace exit=%d, want 1 (out=%q err=%q)", code, previewText, errs.String())
+		}
+		for _, want := range []string{"Added permissions:", "example.org", "No scheduled expiry"} {
+			if !strings.Contains(previewText, want) {
+				t.Errorf("replace preview missing %q:\n%s", want, previewText)
+			}
+		}
+		if len(agent.secretPosts) != 0 || countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(deletedTokenIDs(fake.Calls()[beforeCalls:])) != 0 {
+			t.Fatalf("cancelled replace mutated provider or agent")
+		}
+
+		// Confirmed replace installs new two-zone token and retires previous token after agent checks.
+		beforeCalls = len(fake.Calls())
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("confirmed replace exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		var doc cloudflareConnectOutcomeJSON
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("decode JSON: %v\n%s", err, out.String())
+		}
+		if doc.OutcomeState != "connected" || !doc.CredentialInstalled || !doc.CredentialConfirmed || doc.RetirementPending {
+			t.Fatalf("unexpected replace outcome: %+v", doc)
+		}
+		if agent.credential.Current == nil || agent.credential.Current.ID == oldID || agent.credential.Previous != nil {
+			t.Fatalf("expected replaced current token and cleared previous, got %+v", agent.credential)
+		}
+		if !slices.Contains(agent.credential.Current.ZoneIDs, zA) || !slices.Contains(agent.credential.Current.ZoneIDs, zB) {
+			t.Fatalf("replacement missing both zones (%s, %s): %v", zA, zB, agent.credential.Current.ZoneIDs)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 1 {
+			t.Fatalf("expected 1 tokens_create, got %d", countFakeOp(fake.Calls()[beforeCalls:], "tokens_create"))
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 || deletes[0] != oldID {
+			t.Fatalf("expected 1 DELETE of %s, got %v", oldID, deletes)
+		}
+	})
+
+	t.Run("held replace install then held retirement acknowledgement uses exactly two approvals", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		var zA string
+		cfg, fake, _ := connectFixture(t, agent, twoZoneManifest, func(f *cftest.OAuthFake) {
+			a := f.AddAccount("acct-shop", "Shop")
+			zA = a.AddZone("example.com")
+			a.AddZone("example.org")
+		})
+		oldID := seedManagedOneZone(t, agent, fake, zA)
+
+		const instApID = "71717171717171717171717171717171"
+		const retApID = "72727272727272727272727272727272"
+		var heldInstReq *api.SecretRequest
+		agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
+			if req.Cloudflare == nil {
+				return http.StatusBadRequest, nil
+			}
+			switch req.Cloudflare.Action {
+			case "install":
+				cp := req
+				heldInstReq = &cp
+				planBytes, _ := json.Marshal(api.SecretPlan{
+					Action: "secret set", Exists: true, Name: *req.Name,
+					Cloudflare: &api.CloudflareSecretPlan{
+						Action: "install", ExpectedRevision: *req.Cloudflare.ExpectedRevision,
+						AccountID: "acct-shop", AttemptID: req.Cloudflare.AttemptID, Candidate: req.Cloudflare.Candidate,
+					},
+				})
+				agent.mu.Lock()
+				agent.approvals = append(agent.approvals, api.ApprovalInfo{
+					ID: instApID, Kind: "secret set", Status: "pending", Plan: planBytes,
+				})
+				agent.mu.Unlock()
+				b, _ := json.Marshal(api.ApprovalHeld{ID: instApID, Expires: time.Now().UTC().Add(time.Hour), Plan: planBytes})
+				return http.StatusAccepted, b
+			case "finish_retirement":
+				mark := req.Cloudflare.MarkRetired
+				planBytes, _ := json.Marshal(api.SecretPlan{
+					Action: "secret set", Exists: true, Name: *req.Name,
+					Cloudflare: &api.CloudflareSecretPlan{
+						Action: "finish_retirement", ExpectedRevision: *req.Cloudflare.ExpectedRevision,
+						AccountID: "acct-shop", RetireID: req.Cloudflare.RetireID, MarkRetired: &mark, Previous: agent.credential.Previous,
+					},
+				})
+				agent.mu.Lock()
+				agent.approvals = append(agent.approvals, api.ApprovalInfo{
+					ID: retApID, Kind: "secret set", Status: "pending", Plan: planBytes,
+				})
+				agent.mu.Unlock()
+				b, _ := json.Marshal(api.ApprovalHeld{ID: retApID, Expires: time.Now().UTC().Add(time.Hour), Plan: planBytes})
+				return http.StatusAccepted, b
+			}
+			return http.StatusBadRequest, nil
+		}
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != exitHeld {
+			t.Fatalf("held replace install exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+		}
+		if !strings.Contains(out.String(), "kedgr cloudflare connect --context shop/prod --resume") {
+			t.Fatalf("held replace install guidance must name connect --resume, got:\n%s", out.String())
+		}
+		if len(deletedTokenIDs(fake.Calls()[beforeCalls:])) != 0 {
+			t.Fatalf("held replace install deleted previous token prematurely")
+		}
+
+		// Approve #1: install replacement, retaining Previous = oldID.
+		cand := heldInstReq.Cloudflare.Candidate
+		checks := []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: cand.ID, State: "ok"},
+			{Kind: "tunnel", ResourceID: cand.AccountID, State: "ok"},
+		}
+		for _, z := range cand.ZoneIDs {
+			checks = append(checks, cloudflare.CapabilityCheck{Kind: "zone", ResourceID: z, State: "ok"})
+		}
+		agent.mu.Lock()
+		prevCopy := *agent.credential.Current
+		agent.credential.Previous = &prevCopy
+		agent.credential.Current = cand
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = heldInstReq.Cloudflare.AttemptID
+		agent.credential.Checks = checks
+		agent.credential.ActionRequired = "retire_previous"
+		agent.approvals[0].Status = "approved"
+		agent.mu.Unlock()
+
+		// First connect --resume: verifies replacement, deletes oldID once, holds finish_retirement (#2).
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != exitHeld {
+			t.Fatalf("resume after install approval exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+		}
+		if !strings.Contains(out.String(), "kedgr cloudflare connect --context shop/prod --resume") {
+			t.Fatalf("held replace retirement guidance must name connect --resume, got:\n%s", out.String())
+		}
+
+		// Approve #2: clear Previous.
+		agent.mu.Lock()
+		agent.credential.Previous = nil
+		agent.credential.Revision = 3
+		agent.credential.ActionRequired = ""
+		agent.approvals[1].Status = "approved"
+		agent.mu.Unlock()
+
+		// Final connect --resume: completes cleanly with exactly 2 approvals, 1 POST, 1 DELETE.
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("final connect --resume exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if len(agent.approvals) != 2 {
+			t.Fatalf("expected exactly 2 approvals, got %d", len(agent.approvals))
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 1 {
+			t.Fatalf("expected 1 tokens_create, got %d", countFakeOp(fake.Calls()[beforeCalls:], "tokens_create"))
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 || deletes[0] != oldID {
+			t.Fatalf("expected 1 DELETE of %s, got %v", oldID, deletes)
+		}
+	})
+
+	t.Run("refused deletion during connect replace resumes without a new token POST", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		var zA string
+		cfg, fake, _ := connectFixture(t, agent, twoZoneManifest, func(f *cftest.OAuthFake) {
+			a := f.AddAccount("acct-shop", "Shop")
+			zA = a.AddZone("example.com")
+			a.AddZone("example.org")
+		})
+		oldID := seedManagedOneZone(t, agent, fake, zA)
+
+		fake.SetFault(cftest.OAuthFault{
+			Operation: "tokens_delete",
+			AccountID: "acct-shop",
+			Phase:     "before",
+			Mode:      "status",
+			Status:    http.StatusForbidden,
+		})
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("replace with delete refusal exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if !strings.Contains(out.String(), "kedgr cloudflare connect --context shop/prod --resume") {
+			t.Fatalf("delete refusal guidance must name connect --resume, got:\n%s", out.String())
+		}
+		if agent.credential.Previous == nil || agent.credential.Previous.ID != oldID {
+			t.Fatalf("expected Previous=%s preserved on delete refusal, got %+v", oldID, agent.credential)
+		}
+
+		// Clear fault and resume: retires oldID with zero new tokens_create.
+		fake.SetFault(cftest.OAuthFault{})
+		callsBeforeResume := len(fake.Calls())
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("connect --resume after delete refusal exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if countFakeOp(fake.Calls()[callsBeforeResume:], "tokens_create") != 0 {
+			t.Fatalf("resume after delete refusal created another token")
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[callsBeforeResume:]); len(deletes) != 1 || deletes[0] != oldID {
+			t.Fatalf("expected 1 DELETE of %s on resume, got %v", oldID, deletes)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 1 || agent.credential.Previous != nil {
+			t.Fatalf("expected 1 total create and cleared Previous, got creates=%d prev=%+v",
+				countFakeOp(fake.Calls()[beforeCalls:], "tokens_create"), agent.credential.Previous)
+		}
+	})
+}
+
+func TestConnectRefusesManagedReplacementAndLostAnswerRecovers(t *testing.T) {
+	t.Run("managed replacement across different accounts is refused", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		var zOld string
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			a := f.AddAccount("acct-shop", "Shop")
+			a.AddZone("example.com")
+			other := f.AddAccount("acct-other", "Other")
+			zOld = other.AddZone("old.example.com")
+		})
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:     "shop",
+			Environment: "prod",
+			Mode:        "managed",
+			SecretName:  "CF_TOKEN",
+			Revision:    1,
+			AttemptID:   "01010101010101010101010101010101",
 			Current: &api.CloudflareTokenMetadata{
 				ID:        "tok-prev",
 				Name:      "kedgr-shop-prod-prev",
-				AccountID: "acct-shop",
+				AccountID: "acct-other",
 				ClientID:  "000000000000000000000000000000b5",
 				ZoneIDs:   []string{zOld},
 				Policy: cloudflare.CredentialPolicy{
-					AccountID: "acct-shop",
+					AccountID: "acct-other",
 					Policies: []cloudflare.Policy{
-						{Resource: "com.cloudflare.api.account.acct-shop", GroupIDs: []string{cftest.TunnelWriteGroupID}},
+						{Resource: "com.cloudflare.api.account.acct-other", GroupIDs: []string{cftest.TunnelWriteGroupID}},
 						{Resource: "com.cloudflare.api.account.zone." + zOld, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
 					},
 				},
@@ -853,19 +1165,19 @@ func TestConnectRefusesManagedReplacementAndLostAnswerRecovers(t *testing.T) {
 			},
 			Checks: []cloudflare.CapabilityCheck{
 				{Kind: "verify", ResourceID: "tok-prev", State: "ok"},
-				{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+				{Kind: "tunnel", ResourceID: "acct-other", State: "ok"},
 				{Kind: "zone", ResourceID: zOld, State: "ok"},
 			},
 		}
 		beforeCalls := len(fake.Calls())
 		var out, errs bytes.Buffer
 		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
-		if code != 1 || !strings.Contains(errs.String(), "kedgr cloudflare rotate") {
-			t.Fatalf("managed replacement exit=%d err=%q, want refusal naming kedgr cloudflare rotate", code, errs.String())
+		if code != 1 {
+			t.Fatalf("cross-account replacement exit=%d err=%q, want 1", code, errs.String())
 		}
 		for _, call := range fake.Calls()[beforeCalls:] {
 			if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
-				t.Fatalf("managed replacement mutated provider: %+v", call)
+				t.Fatalf("cross-account replacement mutated provider: %+v", call)
 			}
 		}
 	})

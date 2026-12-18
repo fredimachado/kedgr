@@ -185,7 +185,7 @@ pinned=$(d image inspect "$tag" | jq -er --arg prefix "$repo@sha256:" \
   '.[0].RepoDigests | map(select(startswith($prefix))) | select(length == 1) | .[0]') || die "read pinned connector digest"
 
 (umask 077; openssl rand -hex 24 >"$manual_file") || die "create manual fake token"
-spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$acct_id" -token-file "$manual_file" -zones life.example.com
+spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$acct_id" -token-file "$manual_file" -zones life.example.com,extra.example.org
 fake_started=1
 serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
 wait_for "lifecycle fake ready" grep -Eq "$serving" "$cf_log" || die "start lifecycle fake"
@@ -475,6 +475,73 @@ else
   fail "status after step 3 resume" "$st3_done"
 fi
 child_id="$step3_new_id"
+
+# 3b. Add a hostname in a second zone; confirm ingress apply refuses under the single-zone token,
+#     connect replaces the managed credential with the two-zone policy and retires the previous
+#     token, and ingress apply then publishes the new hostname.
+mkdir -p "$work/life-v2/.kedgr" || die "mkdir life-v2 manifest"
+cat <<YML >"$work/life-v2/.kedgr/kedgr.yml"
+project: $PROJECT
+network: $NETWORK
+ingress:
+  cloudflare:
+    account_id: $acct_id
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: $PROJECT-life-$nonce
+    image: $pinned
+apps:
+  $app:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        port: 80
+        health: {test: ["CMD", "true"], interval: 2s, timeout: 2s, start_period: 1s, retries: 3}
+        hostnames:
+          - app.life.example.com
+          - extra.extra.example.org
+YML
+
+out=$(adm ingress apply --dry-run --manifest-dir "$work/life-v2/.kedgr" 2>&1); code=$?
+expect_code "ingress apply --dry-run refuses new zone before connect replace" 1 "$code" "$out"
+if grep -q "kedgr cloudflare connect" <<<"$out"; then
+  pass "ingress preflight directed operator to kedgr cloudflare connect for the new zone"
+else
+  fail "ingress preflight missing connect guidance" "$out"
+fi
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 3b connect replace"
+rep_out=$("$CF_CLI_BIN" cloudflare connect --context "$PROJECT/$ENVN" --config "$cfg" --manifest-dir "$work/life-v2/.kedgr" --confirm "$PROJECT/$ENVN" --json 2>"$work/rep3b.err"); code=$?
+expect_code "connect replaces managed credential for second zone" 0 "$code" "$rep_out$(cat "$work/rep3b.err")"
+if jq -e '.outcome_state == "connected" and .credential_installed == true and .credential_confirmed == true and .retirement_pending == false' <<<"$rep_out" >/dev/null; then
+  pass "connect replace reported connected with cleared retirement"
+else
+  fail "connect replace outcome" "$rep_out"
+fi
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after step 3b connect replace"
+if jq -e --arg old "$child_id" '([.[] | select(.Operation == "tokens_create")] | length == 1) and ([.[] | select(.Operation == "tokens_delete" and .TokenID == $old)] | length == 1)' <<<"$calls" >/dev/null; then
+  pass "connect replace created one two-zone token and retired the previous token"
+else
+  fail "step 3b connect replace calls" "$calls"
+fi
+st3b=$("$CF_CLI_BIN" cloudflare status --context "$PROJECT/$ENVN" --config "$cfg" --json) || die "status after step 3b connect replace"
+step3b_new_id=$(jq -er '.current.id' <<<"$st3b") || die "read step 3b token ID"
+if [ "$step3b_new_id" != "$child_id" ] && jq -e '.previous == null and (.credential_zones | length == 2) and .provider_verification == "verified"' <<<"$st3b" >/dev/null; then
+  pass "status after connect replace confirms two zones and cleared previous record"
+else
+  fail "status after connect replace" "$st3b"
+fi
+child_id="$step3b_new_id"
+
+out=$(adm ingress apply --manifest-dir "$work/life-v2/.kedgr" 2>&1); code=$?
+expect_code "ingress apply succeeds for second-zone hostname after connect replace" 0 "$code" "$out"
+fake_after3b=$(curl_local -f "http://$addr/_fake/state") || die "fake state after step 3b ingress apply"
+if jq -e '.records["extra.example.org"][] | select(.name == "extra.extra.example.org")' <<<"$fake_after3b" >/dev/null; then
+  pass "second-zone hostname DNS record published after connect replace"
+else
+  fail "second-zone DNS record missing after ingress apply" "$fake_after3b"
+fi
 
 # 4. Rotate with a protected agent token: held install -> approve -> resume deletes old token and
 #    holds separate retirement acknowledgement -> approve -> verify exact 2 approvals for rotation.

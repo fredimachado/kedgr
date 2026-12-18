@@ -99,14 +99,15 @@ conversation.
   yet; until a later release, their Access permissions are not added to the
   environment token, and ingress preflight refuses safely. Use
   `kedgr cloudflare status --context PROJECT/ENV`,
-  `kedgr cloudflare rotate --context PROJECT/ENV`, and
-  `kedgr cloudflare disconnect --context PROJECT/ENV` without a checkout.
+  `kedgr cloudflare rotate --context PROJECT/ENV` (keeps the recorded policy), and
+  `kedgr cloudflare disconnect --context PROJECT/ENV` without a checkout; rerun
+  `kedgr cloudflare connect` to change the policy (for example adding a zone).
   Reconcile interrupted operations with `--resume` (never retries token
   creation) and clear an already-deleted previous ID with
   `--resume --mark-retired TOKEN_ID`. On protected environments, first `connect`
-  costs 1 approval (`install`), `rotate` costs 2 (`install`,
-  `finish_retirement`), and eligible `disconnect` costs 2 (`detach`,
-  `finish_retirement`). A restricted managed token keeps the tunnel during
+  costs 1 approval (`install`), `connect` replacing a managed credential or
+  `rotate` costs 2 (`install`, `finish_retirement`), and eligible `disconnect`
+  costs 2 (`detach`, `finish_retirement`). A restricted managed token keeps the tunnel during
   `kedgr destroy --tunnel`: delete the tunnel in Cloudflare, rerun
   `kedgr destroy --tunnel` while the credential is available to clear the kept
   record, then run `kedgr cloudflare disconnect`. Managed secrets cannot be

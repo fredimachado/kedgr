@@ -1544,7 +1544,7 @@ func TestConnectReconcilePendingRetirementAlwaysExitsNonZeroAndAccurateText(t *t
 			IssuedOn: attempt.StartedAt.Format(time.RFC3339), Policies: policies,
 		})
 		attempt.TokenID = newID
-		attempt.Action = "replace"
+		attempt.Action = "create"
 		attempt.Phase = cloudflareAttemptPhaseInstall
 		if err := writeCloudflareAttempt(dir, attempt); err != nil {
 			t.Fatal(err)

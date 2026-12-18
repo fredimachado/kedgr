@@ -36,7 +36,7 @@ func isDisconnectAttempt(a cloudflareAttempt) bool {
 }
 
 func isRotationAttempt(a cloudflareAttempt) bool {
-	if isDisconnectAttempt(a) {
+	if isDisconnectAttempt(a) || a.Action == "replace" {
 		return false
 	}
 	return a.Action == "rotate" ||
@@ -54,7 +54,7 @@ func attemptResumeCommand(a cloudflareAttempt, wantConfirm string) string {
 	if isRotationAttempt(a) {
 		return "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
 	}
-	return "kedgr cloudflare connect --resume"
+	return "kedgr cloudflare connect --context " + wantConfirm + " --resume"
 }
 
 func attemptBaseCommand(a cloudflareAttempt) string {
@@ -693,7 +693,81 @@ func runCloudflareResume(ctx context.Context, target cloudflareTarget, f cloudfl
 		lastOutcome      cloudflareOutcome
 		confirmedOutcome *cloudflareOutcome
 	)
+	agentHTTP := agentclient.NewHTTPClient()
 	for _, attempt := range attempts {
+		if attempt.Action == "replace" {
+			freshStatus, stErr := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, attempt.SecretName)
+			if stErr != nil {
+				return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "uncertain",
+						"retry kedgr cloudflare connect --context "+wantConfirm+" --resume when the agent is available",
+						cloudflareOutcome{ApprovalID: attempt.ApprovalID}),
+					errors.New("Cloudflare credential status could not be confirmed") //nolint:staticcheck // Cloudflare is a proper name.
+			}
+			replaceTarget := target
+			replaceTarget.status = freshStatus
+			switch attempt.Phase {
+			case cloudflareAttemptPhaseInstalled, cloudflareAttemptPhaseRetired, cloudflareAttemptPhaseRetireHeld:
+				if freshStatus.Previous == nil {
+					removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Authoritative status confirms retirement cleared.
+					confirmedOutcome = &cloudflareOutcome{
+						State:     "connected",
+						Action:    "replace",
+						Installed: freshStatus.Current != nil,
+						Confirmed: freshStatus.Current != nil && allCloudflareChecksOK(freshStatus.Checks),
+					}
+					continue
+				}
+				if bindErr := checkAttemptRetirementBinding(freshStatus, &attempt); bindErr != nil {
+					plan.Action = "replace"
+					return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "uncertain",
+							"inspect status and Cloudflare account before retrying kedgr cloudflare connect --context "+wantConfirm+" --resume",
+							cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true}),
+						bindErr
+				}
+				retPlan, retOutcome, retErr := retireCloudflareTokenForCmd(ctx, replaceTarget, freshStatus, &attempt, f, out, "connect")
+				return retPlan, retOutcome, retErr
+			default:
+				if attempt.TokenID != "" && statusMatchesCloudflareInstall(freshStatus, replaceTarget, attempt, attempt.TokenID) {
+					if !statusConfirmsCloudflareAttempt(freshStatus, replaceTarget, attempt) {
+						plan.Action = "replace"
+						return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "verification_failed",
+								"verify the replacement credential before retiring previous credential",
+								cloudflareOutcome{Installed: true, RetirementPending: freshStatus.Previous != nil}),
+							errors.New("installed Cloudflare replacement failed agent verification; previous credential preserved")
+					}
+					if freshStatus.Previous != nil {
+						if bindErr := checkAttemptRetirementBinding(freshStatus, &attempt); bindErr != nil {
+							plan.Action = "replace"
+							return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "uncertain",
+									"inspect status and Cloudflare account before retrying kedgr cloudflare connect --context "+wantConfirm+" --resume",
+									cloudflareOutcome{Installed: true, RetirementPending: true}),
+								bindErr
+						}
+						attempt.Phase = cloudflareAttemptPhaseInstalled
+						if attempt.PreviousTokenID == "" {
+							attempt.PreviousTokenID = freshStatus.Previous.ID
+						}
+						if wErr := cloudflareWriteAttempt(attemptDir, attempt); wErr != nil {
+							plan.Action = "replace"
+							return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "retirement_pending",
+									"run kedgr cloudflare connect --context "+wantConfirm+" --resume",
+									cloudflareOutcome{Installed: true, RetirementPending: true}),
+								errors.New("record installed Cloudflare credential before retirement")
+						}
+						retPlan, retOutcome, retErr := retireCloudflareTokenForCmd(ctx, replaceTarget, freshStatus, &attempt, f, out, "connect")
+						return retPlan, retOutcome, retErr
+					}
+					removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Authoritative status confirms no pending retirement.
+					confirmedOutcome = &cloudflareOutcome{
+						State:     "connected",
+						Action:    "replace",
+						Installed: true,
+						Confirmed: true,
+					}
+					continue
+				}
+			}
+		}
 		outcome, recErr := reconcileCloudflareAttemptWithFlags(ctx, target, attempt, f, out, errout)
 		lastOutcome = outcome
 		if recErr != nil || outcome.State == "held" || outcome.State == "retirement_pending" {

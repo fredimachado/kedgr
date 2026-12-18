@@ -93,10 +93,17 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		}
 		return cloudflareFailureOutcome(cloudflareOutcome{}, "resume_required", "resume_required", "run "+resumeCmd, cloudflareOutcome{Installed: target.status.Current != nil, RetirementPending: target.status.Previous != nil}),
 			fmt.Errorf("a previous Cloudflare credential retirement is pending; run %s", resumeCmd)
-	case "replace":
-		return cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "refused", "use kedgr cloudflare rotate", cloudflareOutcome{}),
-			errors.New("replacing an existing managed Cloudflare credential is not supported by connect yet; use kedgr cloudflare rotate")
-	case "create", "migrate":
+	case "create", "migrate", "replace":
+		if plan.Action == "replace" {
+			if target.status.Mode != "managed" || target.status.Current == nil || target.status.Previous != nil {
+				return cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "refused", "", cloudflareOutcome{Installed: target.status.Current != nil, RetirementPending: target.status.Previous != nil}),
+					errors.New("cannot replace managed Cloudflare credential in current environment state")
+			}
+			if target.status.Current.AccountID != plan.Account.ID {
+				return cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "refused", "", cloudflareOutcome{Installed: true}),
+					errors.New("replacing a managed Cloudflare credential across different accounts is not supported")
+			}
+		}
 	default:
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{}),
 			fmt.Errorf("unsupported Cloudflare connection action %q", plan.Action)
@@ -120,9 +127,12 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		}
 		writeCloudflareConnectText(out, plan)
 		prompt := "Create and install this credential? [y/N] "
-		if plan.Action == "migrate" {
+		switch plan.Action {
+		case "migrate":
 			fmt.Fprintf(out, "\nMigrating existing manual secret %s to a managed Cloudflare credential leaves the external token at Cloudflare untouched and makes no ingress changes.\n", plan.SecretName)
 			prompt = fmt.Sprintf("Migrate %s to a managed Cloudflare credential? [y/N] ", plan.SecretName)
+		case "replace":
+			prompt = fmt.Sprintf("Replace managed Cloudflare credential %s and retire it after verification? [y/N] ", target.status.Current.ID)
 		}
 		yes, err := cloudflareConfirmFunc(ctx, out, prompt, wantConfirm)
 		if err != nil {
@@ -153,16 +163,23 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	if err != nil {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), sanitizeAgentError(target.agent, err)
 	}
-	if freshStatus.Project != target.agent.Project ||
+	stateChanged := freshStatus.Project != target.agent.Project ||
 		freshStatus.Environment != target.agent.Env ||
 		freshStatus.Revision != target.status.Revision ||
 		freshStatus.Mode != target.status.Mode ||
 		(target.status.SecretName != "" && freshStatus.SecretName != target.status.SecretName) ||
 		!sameSortedStrings(freshStatus.Dependencies, target.status.Dependencies) ||
 		!sameSortedStrings(freshStatus.RequiredZoneIDs, target.status.RequiredZoneIDs) ||
-		freshStatus.Current != nil ||
-		freshStatus.Previous != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{}),
+		freshStatus.Previous != nil
+	if plan.Action == "replace" {
+		if freshStatus.Mode != "managed" || freshStatus.Current == nil || freshStatus.Current.ID != target.status.Current.ID {
+			stateChanged = true
+		}
+	} else if freshStatus.Current != nil {
+		stateChanged = true
+	}
+	if stateChanged {
+		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: freshStatus.Previous != nil}),
 			errors.New("environment credential state changed after confirmation; review and run kedgr cloudflare connect again")
 	}
 
@@ -224,18 +241,39 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	}
 	secrets := []string{grant.AccessToken, target.agent.Token, f.confirm}
 
-	_, outcome, err := issueAndInstallCloudflareCredential(ctx, rt, grant.AccessToken, agentHTTP, target, targetKey, attemptDir, cloudflareIssueRequest{
+	prevTokenID := ""
+	keepAttemptOnOK := false
+	if plan.Action == "replace" {
+		prevTokenID = freshStatus.Current.ID
+		keepAttemptOnOK = true
+	}
+	connectResumeCmd := "kedgr cloudflare connect --context " + wantConfirm + " --resume"
+	attempt, outcome, err := issueAndInstallCloudflareCredential(ctx, rt, grant.AccessToken, agentHTTP, target, targetKey, attemptDir, cloudflareIssueRequest{
 		action:           plan.Action,
-		resumeCmd:        "kedgr cloudflare connect --resume",
+		resumeCmd:        connectResumeCmd,
 		secretName:       plan.SecretName,
 		accountID:        plan.Account.ID,
 		zoneIDs:          slices.Clone(plan.Required.ZoneIDs),
 		policy:           plan.Policy,
 		expiresAt:        plan.ExpiresAt,
 		expectedRevision: freshStatus.Revision,
+		previousTokenID:  prevTokenID,
+		keepAttemptOnOK:  keepAttemptOnOK,
 		tunnelName:       target.loaded.Manifest.TunnelName(target.agent.Env),
 	}, secrets)
-	return outcome, err
+	if err != nil || outcome.State == "held" || plan.Action != "replace" {
+		return outcome, err
+	}
+
+	postInstallStatus, err := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, plan.SecretName)
+	if err != nil {
+		return cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "retirement_pending",
+				"run "+connectResumeCmd+" to retire previous credential",
+				cloudflareOutcome{Installed: true, RetirementPending: true}),
+			errors.New("replacement credential installed, but status re-read failed before retirement")
+	}
+	_, retOutcome, retErr := retireCloudflareTokenForCmd(ctx, target, postInstallStatus, &attempt, f, out, "connect")
+	return retOutcome, retErr
 }
 
 type cloudflareIssueRequest struct {
@@ -649,9 +687,17 @@ func writeCloudflareConnectOutcomeText(out io.Writer, plan cloudflarePlan, outco
 		fmt.Fprintf(out, "Cloudflare credential for %s/%s is already up to date. No change required.\n", plan.Project, plan.Environment)
 	case "held":
 		fmt.Fprintf(out, "held for approval: %s\n", terminalSafe(outcome.ApprovalID))
-		fmt.Fprintf(out, "The previous credential and Cloudflare tokens were left untouched. Approve %s, then check status or run kedgr cloudflare connect --resume.\n", terminalSafe(outcome.ApprovalID))
+		if outcome.Recovery != "" {
+			fmt.Fprintf(out, "Next: %s\n", terminalSafe(outcome.Recovery))
+		} else {
+			fmt.Fprintf(out, "The previous credential and Cloudflare tokens were left untouched. Approve %s, then check status or run kedgr cloudflare connect --resume.\n", terminalSafe(outcome.ApprovalID))
+		}
 	case "connected":
-		fmt.Fprintf(out, "The agent stored %s and verified its access.\n", plan.SecretName)
+		if plan.Action == "replace" {
+			fmt.Fprintf(out, "The agent stored %s, verified its access, and retired the previous Cloudflare credential.\n", plan.SecretName)
+		} else {
+			fmt.Fprintf(out, "The agent stored %s and verified its access.\n", plan.SecretName)
+		}
 		if plan.Action == "migrate" || outcome.Action == "migrate" {
 			fmt.Fprintln(out, "Cloudflare connected. The preexisting external token at Cloudflare was left alone and ingress resources were unchanged.")
 		} else {

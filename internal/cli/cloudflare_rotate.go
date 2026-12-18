@@ -533,8 +533,11 @@ func retireCloudflareTokenForCmd(
 		}
 	}
 	doneState := "rotated"
-	if cmdName == "disconnect" {
+	switch cmdName {
+	case "disconnect":
 		doneState = "disconnected"
+	case "connect":
+		doneState = "connected"
 	}
 	plan := baseRotatePlan(target)
 	if target.agent == nil {
@@ -542,6 +545,10 @@ func retireCloudflareTokenForCmd(
 	}
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
 	resumeCmd := "kedgr cloudflare " + cmdName + " --context " + wantConfirm + " --resume"
+	markRetiredCmd := resumeCmd
+	if cmdName == "connect" {
+		markRetiredCmd = "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+	}
 	if status.Previous == nil {
 		return plan, cloudflareOutcome{
 			State:     "noop",
@@ -743,10 +750,10 @@ func retireCloudflareTokenForCmd(
 				fmt.Fprintln(out, "The previous credential is no longer visible in this account.")
 				fmt.Fprintln(out, "Cloudflare may restrict which credentials you can see.")
 				fmt.Fprintln(out, "Verify its retirement in Cloudflare before clearing Kedgr's record.")
-				fmt.Fprintf(out, "Run: %s --mark-retired %s\n", resumeCmd, prev.ID)
+				fmt.Fprintf(out, "Run: %s --mark-retired %s\n", markRetiredCmd, prev.ID)
 			}
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "previous_not_visible",
-					fmt.Sprintf("verify retirement in Cloudflare, then run %s --mark-retired %s", resumeCmd, prev.ID),
+					fmt.Sprintf("verify retirement in Cloudflare, then run %s --mark-retired %s", markRetiredCmd, prev.ID),
 					cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 				errPreviousTokenNotVisible
 		}
@@ -865,7 +872,7 @@ func retireCloudflareTokenForCmd(
 	attempt.Phase = cloudflareAttemptPhaseRetired
 	if err := cloudflareWriteAttempt(attemptDir, *attempt); err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-				"previous token deleted at Cloudflare; run "+resumeCmd+" --mark-retired "+prev.ID+" to clear agent record",
+				"previous token deleted at Cloudflare; run "+markRetiredCmd+" --mark-retired "+prev.ID+" to clear agent record",
 				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
 			errors.New("persist Cloudflare deletion receipt before finish_retirement")
 	}
@@ -1150,10 +1157,13 @@ func submitFinishRetirementForCmd(
 				removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Verified finish_retirement receipt determines completion.
 			}
 			doneState := "rotated"
-			if markRetired {
+			switch {
+			case markRetired:
 				doneState = "retired"
-			} else if status.Current == nil {
+			case status.Current == nil:
 				doneState = "disconnected"
+			case cmdName == "connect":
+				doneState = "connected"
 			}
 			return plan, cloudflareOutcome{
 				State:     doneState,
@@ -1197,10 +1207,13 @@ func settleLostFinishRetirement(
 				removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Authoritative status confirms Previous is cleared.
 			}
 			doneState := "rotated"
-			if action == "mark_retired" {
+			switch {
+			case action == "mark_retired":
 				doneState = "retired"
-			} else if fresh.Current == nil {
+			case fresh.Current == nil:
 				doneState = "disconnected"
+			case cmdName == "connect":
+				doneState = "connected"
 			}
 			return plan, cloudflareOutcome{
 				State:     doneState,
