@@ -20,6 +20,7 @@ import (
 	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/cloudflare/cftest"
+	"kedgr/internal/manifest"
 )
 
 type fakeConnectAgent struct {
@@ -789,5 +790,96 @@ func TestConnectRefusesDependencyDriftAfterConfirmation(t *testing.T) {
 	agent.mu.Unlock()
 	if posts != 0 {
 		t.Fatalf("dependency drift sent %d secret POSTs", posts)
+	}
+}
+
+func TestConnectRefusesManualSecretNameMismatchBeforeConfirmation(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	agent.credential = api.CloudflareCredentialStatus{
+		Project:      "shop",
+		Environment:  "prod",
+		Mode:         "manual",
+		SecretName:   "OLD_TOKEN",
+		Revision:     0,
+		Dependencies: []string{"ingress"},
+	}
+	manifestYAML := strings.Replace(connectBaseManifest, "api_token_secret: CF_TOKEN", "api_token_secret: NEW_TOKEN", 1)
+	cfg, fake, _ := connectFixture(t, agent, manifestYAML, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	oldConfirm := cloudflareConfirmFunc
+	t.Cleanup(func() { cloudflareConfirmFunc = oldConfirm })
+	confirmCalled := false
+	cloudflareConfirmFunc = func(context.Context, io.Writer, string, string) (bool, error) {
+		confirmCalled = true
+		return true, nil
+	}
+
+	beforeCalls := len(fake.Calls())
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+	if code != 1 || !strings.Contains(errs.String(), "OLD_TOKEN") || !strings.Contains(errs.String(), "NEW_TOKEN") {
+		t.Fatalf("manual secret mismatch exit=%d err=%q, want refusal naming OLD_TOKEN and NEW_TOKEN", code, errs.String())
+	}
+	if confirmCalled {
+		t.Fatal("manual secret mismatch prompted for confirmation")
+	}
+	for _, call := range fake.Calls()[beforeCalls:] {
+		if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
+			t.Fatalf("manual secret mismatch mutated provider: %+v", call)
+		}
+	}
+	agent.mu.Lock()
+	posts := len(agent.secretPosts)
+	agent.mu.Unlock()
+	if posts != 0 {
+		t.Fatalf("manual secret mismatch sent %d secret POSTs", posts)
+	}
+
+	// Direct connectCloudflare call must also enforce target consistency on freshStatus before issuance.
+	directAgent := newFakeConnectAgent(t, "shop", "prod")
+	directAgent.credential = api.CloudflareCredentialStatus{
+		Project:     "shop",
+		Environment: "prod",
+		Mode:        "manual",
+		SecretName:  "OLD_TOKEN",
+		Revision:    0,
+	}
+	directCfg, directFake, _ := connectFixture(t, directAgent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+	directFlags := cloudflareFlags{
+		selection: selectionInput{contexts: []string{"shop/prod"}, config: directCfg},
+		confirm:   "shop/prod",
+	}
+	// Construct a target where both initial and fresh status carry OLD_TOKEN while plan targets NEW_TOKEN.
+	directTarget, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+		selection: selectionInput{contexts: []string{"shop/prod"}, config: directCfg},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadedDir := writeManifestFixture(t, t.TempDir(), manifestYAML, nil)
+	loaded, err := manifest.LoadDetailed(loadedDir, "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	directTarget.loaded = loaded
+	directPlan := cloudflarePlan{
+		Project: "shop", Environment: "prod", Agent: directTarget.agent.Base.String(),
+		Account: cloudflare.Account{ID: "acct-shop", Name: "Shop"},
+		Action:  "migrate", SecretName: "NEW_TOKEN", Revision: 0,
+	}
+	beforeDirect := len(directFake.Calls())
+	out.Reset()
+	errs.Reset()
+	if _, err := connectCloudflare(context.Background(), directTarget, directPlan, directFlags, &out, &errs); err == nil || !strings.Contains(err.Error(), "OLD_TOKEN") {
+		t.Fatalf("direct connectCloudflare with mismatched manual secret: err=%v, want OLD_TOKEN refusal", err)
+	}
+	for _, call := range directFake.Calls()[beforeDirect:] {
+		if call.Operation == "tokens_create" {
+			t.Fatalf("direct connectCloudflare created token despite manual secret mismatch")
+		}
 	}
 }
