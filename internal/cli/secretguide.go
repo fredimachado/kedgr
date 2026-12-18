@@ -87,7 +87,7 @@ func guideSecrets(ctx context.Context, client *http.Client, target *agentclient.
 		return needs, guideDone
 	}
 	var remaining []unmetNeed
-	for _, n := range needs {
+	for index, n := range needs {
 		if ctx.Err() != nil {
 			return remaining, guideFailed
 		}
@@ -139,7 +139,7 @@ func guideSecrets(ctx context.Context, client *http.Client, target *agentclient.
 					fmt.Fprintln(errout, safeSecretText(err.Error(), target.Token))
 				}
 				if result != guideDone {
-					return remaining, result
+					return append(remaining, needs[index:]...), result
 				}
 				continue
 			case cloudflareLater:

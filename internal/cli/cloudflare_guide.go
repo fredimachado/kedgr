@@ -101,6 +101,13 @@ func cloudflareGuideInteractive(out io.Writer) bool {
 	return !isCIEnv() && cloudflareIsTTY(os.Stdin) && cloudflareIsTTY(out)
 }
 
+func cloudflareGuideRecovery(recovery string, location agentclient.ChoiceValue) string {
+	if location.From != "--config" {
+		return recovery
+	}
+	return strings.ReplaceAll(recovery, " --resume", " --resume --config "+shellWord(location.Value))
+}
+
 func chooseCloudflareCredential(ctx context.Context, in cloudflareGuideInput) (cloudflareChoice, error) {
 	if !cloudflareGuideInteractive(in.Out) {
 		return cloudflareLater, errors.New("choosing a Cloudflare credential requires terminal input and output")
@@ -189,6 +196,10 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 		return guideFailed, errors.New("the Cloudflare credential state changed; use kedgr cloudflare connect to review it")
 	}
 	outcome, err := connectCloudflare(ctx, target, plan, flags, in.Out, in.Errout)
+	outcome.Recovery = cloudflareGuideRecovery(outcome.Recovery, capture.location)
+	if err != nil {
+		err = errors.New(cloudflareGuideRecovery(err.Error(), capture.location))
+	}
 	if capture.outcome != nil {
 		*capture.outcome = outcome
 	}

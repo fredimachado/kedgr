@@ -471,6 +471,9 @@ func writeSetupReport(ctx context.Context, f setupFlags, from setupFrom, report 
 					unmet, result := guideSecrets(guideCtx, agentclient.NewHTTPClient(), target, from.manifest, f.dir, f.env, func() ([]byte, error) { return read(ctx) }, out, errout)
 					secretStep.guided = result == guideDone
 					for _, need := range unmet {
+						if outcome.Recovery != "" && cloudflareIngress && need.Name == from.manifest.Ingress.Cloudflare.APITokenSecret {
+							continue
+						}
 						secretStep.unmet = append(secretStep.unmet, need.Name)
 					}
 					secretStep.recovery = outcome.Recovery
@@ -953,7 +956,8 @@ func setupNextSteps(n nextSteps) []string {
 	}
 	if n.secrets.recovery != "" {
 		steps = append(steps, "finish Cloudflare credential configuration: "+n.secrets.recovery)
-	} else if !n.secrets.guided {
+	}
+	if n.secrets.recovery == "" && !n.secrets.guided {
 		if n.secrets.declared {
 			steps = append(steps, fmt.Sprintf("generate the secrets the manifest declares: kedgr secret generate -e %s%s", env, config))
 		}
