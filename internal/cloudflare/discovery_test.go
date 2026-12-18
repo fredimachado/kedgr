@@ -3,12 +3,9 @@ package cloudflare_test
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -32,66 +29,14 @@ func discoveryFixture(t *testing.T, change func(*http.Request, map[string]any)) 
 		}
 	}
 	f.AddAccount("account-1", "Same name").AddZone("shop.example.com")
-	f.Configure(cftest.OAuthConfig{ClientID: "discovery-client", GrantID: "grant", RedirectURI: "http://127.0.0.1:8976/callback", Scopes: []string{"account-settings.read", "zone.read"}, Accounts: func() []string {
+	config := cftest.OAuthConfig{ClientID: "discovery-client", GrantID: "grant", RedirectURI: "http://127.0.0.1:8976/callback", Scopes: []string{"account-settings.read", "zone.read"}, Accounts: func() []string {
 		var ids []string
 		for i := range 53 {
 			ids = append(ids, fmt.Sprintf("account-%d", i))
 		}
 		return ids
-	}()})
-	mux := http.NewServeMux()
-	f.Register(mux)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, r)
-		if change != nil && strings.HasPrefix(r.URL.Path, "/client/v4/") && rec.Code == 200 && json.Valid(rec.Body.Bytes()) {
-			var body map[string]any
-			if json.Unmarshal(rec.Body.Bytes(), &body) != nil {
-				t.Error("invalid fake response")
-				return
-			}
-			change(r, body)
-			w.WriteHeader(rec.Code)
-			if err := json.NewEncoder(w).Encode(body); err != nil {
-				t.Error(err)
-			}
-			return
-		}
-		for k, v := range rec.Header() {
-			w.Header()[k] = v
-		}
-		w.WriteHeader(rec.Code)
-		if _, err := w.Write(rec.Body.Bytes()); err != nil {
-			t.Error(err)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	verifier := strings.Repeat("synthetic-verifier-", 4)
-	sum := sha256.Sum256([]byte(verifier))
-	q := url.Values{"client_id": {"discovery-client"}, "response_type": {"code"}, "redirect_uri": {"http://127.0.0.1:8976/callback"}, "scope": {"account-settings.read zone.read"}, "state": {"synthetic-state"}, "code_challenge_method": {"S256"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}}
-	hc := *srv.Client()
-	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := hc.Get(srv.URL + "/oauth2/auth?" + q.Encode())
-	if err != nil {
-		t.Fatal("authorize failed")
-	}
-	resp.Body.Close()
-	callback, err := url.Parse(resp.Header.Get("Location"))
-	if err != nil || resp.StatusCode != 302 {
-		t.Fatal("invalid authorization")
-	}
-	resp, err = hc.PostForm(srv.URL+"/oauth2/token", url.Values{"grant_type": {"authorization_code"}, "client_id": {"discovery-client"}, "redirect_uri": {"http://127.0.0.1:8976/callback"}, "code": {callback.Query().Get("code")}, "code_verifier": {verifier}})
-	if err != nil {
-		t.Fatal("exchange failed")
-	}
-	defer resp.Body.Close()
-	var session struct {
-		AccessToken string `json:"access_token"`
-	}
-	if json.NewDecoder(resp.Body).Decode(&session) != nil || session.AccessToken == "" {
-		t.Fatal("invalid session")
-	}
-	return f, &cloudflare.Client{BaseURL: srv.URL + "/client/v4", Token: session.AccessToken, HTTP: &hc}
+	}()}
+	return f, authenticatedOAuthFake(t, f, config, change)
 }
 
 func TestCloudflareDiscoveryDerivesPageCount(t *testing.T) {
