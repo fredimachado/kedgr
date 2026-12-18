@@ -65,7 +65,7 @@ type cloudflareConnectPreview struct {
 	ExpiryState         string                       `json:"expiry_state,omitempty"`
 	CredentialRevision  int64                        `json:"credential_revision"`
 	CredentialMode      string                       `json:"credential_mode,omitempty"`
-	AccessRequired      bool                         `json:"access_required,omitempty"`
+	CloudflareAccess    bool                         `json:"cloudflare_access,omitempty"`
 	AdditionalConsent   bool                         `json:"additional_consent,omitempty"`
 	Incomplete          bool                         `json:"incomplete,omitempty"`
 	IncompleteReason    string                       `json:"incomplete_reason,omitempty"`
@@ -794,7 +794,7 @@ func writeCloudflareConnectJSON(out io.Writer, plan cloudflarePlan) error {
 		PlannedExpiry:       plan.ExpiresAt,
 		CredentialRevision:  plan.Revision,
 		CredentialMode:      plan.existingMode,
-		AccessRequired:      plan.Required.Access,
+		CloudflareAccess:    plan.Required.Access,
 		AdditionalConsent:   plan.additionalConsent,
 		Incomplete:          plan.incomplete,
 		IncompleteReason:    plan.incompleteReason,

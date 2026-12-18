@@ -320,7 +320,7 @@ func TestCloudflareAccessIncrementalConsentOnce(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &previewJSON); err != nil {
 		t.Fatalf("decode JSON preview: %v\n%s", err, out.String())
 	}
-	if previewJSON.PlannedAction != "replace" || !previewJSON.AdditionalConsent || !previewJSON.AccessRequired {
+	if previewJSON.PlannedAction != "replace" || !previewJSON.AdditionalConsent || !previewJSON.CloudflareAccess {
 		t.Fatalf("unexpected upgrade preview JSON: %+v", previewJSON)
 	}
 	if !slices.Contains(previewJSON.MissingScopes, "access.write") || !slices.Contains(previewJSON.MissingScopes, "access-acct.write") || slices.Contains(previewJSON.MissingScopes, "zone-access.write") {

@@ -79,11 +79,17 @@ cleanup() {
 trap cleanup EXIT
 
 # Prepare pinned fakecloudflared image so real ingress apply runs cleanly.
-d image import "$CLOUDFLARED_TAR" "$tag" >/dev/null || die "import fakecloudflared image"
+mkdir -p "$work/stage/usr/local/bin" || die "create connector staging dir"
+install -m 755 "$CFD_BIN" "$work/stage/usr/local/bin/cloudflared" || die "stage fakecloudflared"
+tar -C "$work/stage" -cf "$work/connector.tar" usr/local/bin/cloudflared || die "pack connector tar"
+d import --change 'ENTRYPOINT ["cloudflared"]' \
+  --change 'ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+  --change "LABEL kedgr.e2e.cfacc=$FIXTURE_ID.$nonce" "$work/connector.tar" "$tag" >/dev/null || die "import fakecloudflared image"
 image_imported=1
 d push "$tag" >/dev/null || die "push fakecloudflared image"
-pinned=$(d image inspect --format '{{index .RepoDigests 0}}' "$tag") || die "read fakecloudflared digest"
+pinned=$(d image inspect "$tag" | jq -er --arg prefix "$repo@sha256:" '.[0].RepoDigests | map(select(startswith($prefix))) | select(length == 1) | .[0]') || die "read fakecloudflared digest"
 [ -n "$pinned" ] || die "empty fakecloudflared digest"
+web_img="$REG/e2e/web@$WEB_V1_DIGEST"
 
 # Start fakecloudflare with OAuth and Access endpoints.
 (umask 077; openssl rand -hex 32 >"$manual_file") || die "create fake manual token"
@@ -213,7 +219,7 @@ ingress:
 apps:
   web:
     kind: image
-    image: $WEB_V1
+    image: $web_img
     roles:
       main:
         port: 80
@@ -246,7 +252,12 @@ pass "step 1: public web service and ingress applied"
 cat >"$dns_dir/.kedgr/admin.compose.yml" <<YML
 services:
   web:
-    image: $WEB_V1
+    image: $web_img
+    networks: [env]
+networks:
+  env:
+    external: true
+    name: \${KEDGR_NETWORK}
 YML
 cat >"$dns_dir/.kedgr/kedgr.$dns_env.yml" <<YML
 ingress:
@@ -286,7 +297,7 @@ step2_json=$("$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --c
 jq -e '
   .planned_action=="replace"
   and .additional_consent==true
-  and .access_required==true
+  and .cloudflare_access==true
   and (.missing_scopes | index("access.write") != null)
   and (.missing_scopes | index("access-acct.write") != null)
   and (.missing_scopes | index("zone-access.write") == null)
@@ -361,7 +372,7 @@ ingress:
 apps:
   web:
     kind: image
-    image: $WEB_V1
+    image: $web_img
     roles:
       main:
         port: 80
@@ -411,7 +422,7 @@ ingress:
 apps:
   web:
     kind: image
-    image: $WEB_V1
+    image: $web_img
     roles:
       main:
         port: 80
