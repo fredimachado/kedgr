@@ -70,7 +70,7 @@ func runCloudflareDiscovery(command string, args []string, out, errout io.Writer
 	}
 	invalidAccount := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "account-id" && !validCloudflareDiscoveryID(opts.accountID) {
+		if f.Name == "account-id" && !cloudflare.ValidResourceID(opts.accountID) {
 			invalidAccount = true
 		}
 	})
@@ -182,18 +182,4 @@ func runCloudflareDiscovery(command string, args []string, out, errout io.Writer
 		}
 	}
 	return 0
-}
-
-func validCloudflareDiscoveryID(id string) bool {
-	if len(id) == 0 || len(id) > 128 {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
-			continue
-		}
-		return false
-	}
-	return true
 }

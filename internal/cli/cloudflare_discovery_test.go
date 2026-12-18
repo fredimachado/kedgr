@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"kedgr/internal/cfoauth"
+	"kedgr/internal/cloudflare"
 	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/credstore"
 	"kedgr/internal/credstore/credtest"
@@ -125,6 +126,46 @@ func TestCloudflareDiscoveryUsesIsolatedAPIBase(t *testing.T) {
 	calls := fake.Calls()
 	if calls[len(calls)-1].Operation != "accounts_list" {
 		t.Fatal("validated runtime was not used")
+	}
+}
+
+func TestCloudflareZoneAccountIDUsesProviderValidation(t *testing.T) {
+	for _, candidate := range []struct{ name, id string }{
+		{"characters", "Account_42-Z"},
+		{"length-128", strings.Repeat("a", 128)},
+		{"length-129", strings.Repeat("a", 129)},
+		{"length-130", strings.Repeat("a", 130)},
+		{"empty", ""}, {"slash", "bad/id"}, {"dot", "bad.id"},
+		{"space", "bad id"}, {"unicode", "account-é"},
+	} {
+		t.Run(candidate.name, func(t *testing.T) {
+			fake, _ := discoveryCLI(t, true)
+			accepted := cloudflare.ValidResourceID(candidate.id)
+			if accepted {
+				fake.AddAccount(candidate.id, "Selected account").AddZone("example.test")
+				scopes, _ := cfoauth.ProfileScopes("discovery")
+				fake.Configure(cftest.OAuthConfig{ClientID: "000000000000000000000000000000d4", GrantID: "grant-cli", RedirectURI: "http://127.0.0.1:8976/oauth/callback", Scopes: scopes, Accounts: []string{candidate.id}})
+			}
+			before := len(fake.Calls())
+			code, out, errs := runCLI("cloudflare", "zones", "--account-id", candidate.id, "--json")
+			if !accepted {
+				if code != 2 || out != "" || len(fake.Calls()) != before {
+					t.Fatalf("provider-rejected ID reached discovery: exit=%d stdout=%q stderr=%q", code, out, errs)
+				}
+				return
+			}
+			if code != 0 || errs != "" {
+				t.Fatalf("provider-accepted ID rejected: exit=%d stderr=%q", code, errs)
+			}
+			var result cloudflareZonesResult
+			if json.Unmarshal([]byte(out), &result) != nil || len(result.Accounts) != 1 || result.Accounts[0].ID != candidate.id || len(result.Zones) != 1 || result.Zones[0].AccountID != candidate.id {
+				t.Fatalf("wrong account inventory: %q", out)
+			}
+			calls := fake.Calls()[before:]
+			if len(calls) != 2 || calls[0].Operation != "accounts_list" || calls[1].Operation != "zones_list" || calls[1].AccountID != candidate.id || calls[1].Status != 200 {
+				t.Fatalf("wrong discovery targets: %+v", calls)
+			}
+		})
 	}
 }
 
