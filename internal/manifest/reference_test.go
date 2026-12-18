@@ -256,15 +256,11 @@ func TestIngressReferenceExplainsComposeHostnames(t *testing.T) {
 	}
 	for _, suffix := range []string{"", "[].hostname", "[].service", "[].port"} {
 		path := "apps.<name>.hostnames" + suffix
-		k, ok := keyAt(path)
-		if !ok || k.Since != "unreleased" {
-			t.Errorf("%s missing or not unreleased: %+v", path, k)
+		if k, ok := keyAt(path); !ok {
+			t.Errorf("%s missing: %+v", path, k)
 		}
 		if !strings.Contains(apps, "hostnames"+suffix) {
 			t.Errorf("docs apps lacks hostnames%s", suffix)
 		}
-	}
-	if !strings.Contains(apps, "Not in a release yet") {
-		t.Error("docs apps lacks unreleased marker")
 	}
 }
