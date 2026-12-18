@@ -129,6 +129,7 @@ cleanup() {
   if [ -n "$kept_deployed" ]; then
     "$BIN" destroy --project "$kept_proj" -e kept --config "$cfg" --confirm "$kept_proj/kept" --tunnel >/dev/null 2>&1 || :
   fi
+  d network rm "$adopt_proj-adopt" "$kept_proj-kept" >/dev/null 2>&1 || :
   if [ -n "$ingress_applied" ]; then
     base_manifest | write_manifest >/dev/null 2>&1 || :
     adm ingress apply --manifest-dir "$MAN" >/dev/null 2>&1 || :
@@ -281,11 +282,11 @@ jq -n --arg pp "$prot_proj" --arg u "$agent_url" '{
 chmod 600 "$cfg_bot"
 
 write_life_checkout() {
-  local dir=$1 proj=$2 tun=$3 host=${4:-app.life.example.com}
+  local dir=$1 proj=$2 tun=$3 host=${4:-app.life.example.com} net=${5:-$NETWORK}
   mkdir -p "$dir/.kedgr" || return 1
   cat <<YML >"$dir/.kedgr/kedgr.yml"
 project: $proj
-network: $NETWORK
+network: $net
 ingress:
   cloudflare:
     account_id: $acct_id
@@ -306,11 +307,11 @@ apps:
 YML
 }
 
-write_life_checkout "$checkout" "$PROJECT" "$PROJECT-life-$nonce" "app.life.example.com" || die "write main lifecycle checkout"
-write_life_checkout "$work/prot" "$prot_proj" "$prot_proj-tun-$nonce" "app.life.example.com" || die "write prot lifecycle checkout"
-write_life_checkout "$work/mark" "$mark_proj" "$mark_proj-tun-$nonce" "app.life.example.com" || die "write mark lifecycle checkout"
-write_life_checkout "$work/adopt" "$adopt_proj" "$adopt_proj-tun-$nonce" "adopt.life.example.com" || die "write adopt lifecycle checkout"
-write_life_checkout "$work/kept" "$kept_proj" "$kept_proj-tun-$nonce" "kept.life.example.com" || die "write kept lifecycle checkout"
+write_life_checkout "$checkout" "$PROJECT" "$PROJECT-life-$nonce" "app.life.example.com" "$NETWORK" || die "write main lifecycle checkout"
+write_life_checkout "$work/prot" "$prot_proj" "$prot_proj-tun-$nonce" "app.life.example.com" "$prot_proj-prot" || die "write prot lifecycle checkout"
+write_life_checkout "$work/mark" "$mark_proj" "$mark_proj-tun-$nonce" "app.life.example.com" "$mark_proj-mark" || die "write mark lifecycle checkout"
+write_life_checkout "$work/adopt" "$adopt_proj" "$adopt_proj-tun-$nonce" "adopt.life.example.com" "$adopt_proj-adopt" || die "write adopt lifecycle checkout"
+write_life_checkout "$work/kept" "$kept_proj" "$kept_proj-tun-$nonce" "kept.life.example.com" "$kept_proj-kept" || die "write kept lifecycle checkout"
 
 out=$("$CF_CLI_BIN" context link --config "$cfg" --manifest-dir "$checkout" 2>&1); code=$?
 expect_code "link lifecycle checkout" 0 "$code" "$out"
