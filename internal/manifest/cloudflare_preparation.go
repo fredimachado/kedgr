@@ -46,9 +46,7 @@ func PrepareCloudflare(dir, env string) (CloudflarePreparation, error) {
 		if captured.where.overlay != nil {
 			n := preparationNode(captured.where.overlay.root, "ingress", "cloudflare", field.key)
 			if n != nil && isNull(n) {
-				ps := Problems{{Path: "ingress.cloudflare." + field.key, Message: "invalid Cloudflare ingress"}}
-				captured.where.place(ps)
-				return CloudflarePreparation{}, ps
+				continue
 			}
 		}
 		if keyIndex(cloudflare, field.key) < 0 {

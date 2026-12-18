@@ -110,6 +110,26 @@ func TestCloudflarePreparationDistinguishesOmittedValues(t *testing.T) {
 	}
 }
 
+func TestCloudflarePreparationDeletedCredentialsMatchValidation(t *testing.T) {
+	base := strings.Replace(preparationBase, "    dns: true", "    account_id: acct\n    api_token_secret: CF_TOKEN\n    dns: true", 1)
+	dir := preparationFiles(t, base, "ingress:\n  cloudflare:\n    account_id: null\n    api_token_secret: null\n")
+	_, loadErr := LoadDetailed(dir, "prod")
+	var want Problems
+	if !errors.As(loadErr, &want) || len(want) != 2 {
+		t.Fatalf("ordinary validation = %#v, %v; want both credential problems", want, loadErr)
+	}
+	for i, problem := range want {
+		if problem.File != "kedgr.prod.yml" || problem.Line != i+3 {
+			t.Fatalf("ordinary validation location = %#v", problem)
+		}
+	}
+	_, prepErr := PrepareCloudflare(dir, "prod")
+	var got Problems
+	if !errors.As(prepErr, &got) || !reflect.DeepEqual(got, want) {
+		t.Fatalf("preparation problems = %#v, %v; want %#v", got, prepErr, want)
+	}
+}
+
 func TestCloudflarePreparationRequiresExplicitImage(t *testing.T) {
 	for name, image := range map[string]string{"missing": "", "unpinned": "    image: cloudflare/cloudflared\n", "malformed": "    image: '###'\n"} {
 		t.Run(name, func(t *testing.T) {
