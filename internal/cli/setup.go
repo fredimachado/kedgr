@@ -447,6 +447,7 @@ func writeSetupReport(ctx context.Context, f setupFlags, from setupFrom, report 
 		manifestDir = f.dir
 	}
 	var secretStep secretsStep
+	cloudflareIngress := from.manifest != nil && from.manifest.Ingress != nil && from.manifest.Ingress.Cloudflare != nil
 	if !f.remove && from.manifest != nil {
 		secretStep.declared = len(from.manifest.Secrets) > 0
 	}
@@ -455,7 +456,7 @@ func writeSetupReport(ctx context.Context, f setupFlags, from setupFrom, report 
 		if report.Token != "" {
 			fmt.Fprintf(out, "\nadmin token for %s (%s): %s\n", terminalSafe(from.project+"/"+f.env), styleFor(out, true).paint(toneWarning, "shown once, store it now"), report.Token)
 		}
-		if !f.remove && session != nil && report.OK && !f.dry && ctx.Err() == nil && from.manifest != nil && cloudflareGuideInteractive(out) && session.AdminToken() != "" {
+		if !f.remove && session != nil && report.OK && !f.dry && ctx.Err() == nil && from.manifest != nil && (!cloudflareIngress || cloudflareGuideInteractive(out)) && session.AdminToken() != "" {
 			if read, ok := hiddenInput(); ok {
 				id := scope.ID{Project: from.project, Environment: f.env}
 				base, _ := url.Parse(session.AgentURL()) //nolint:errcheck // AgentURL builds an HTTP URL from a parsed IP and numeric port.

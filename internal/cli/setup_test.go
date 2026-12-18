@@ -1331,7 +1331,6 @@ func (w *setupTokenOutput) Write(p []byte) (int, error) {
 }
 
 func TestSetupAtATerminalRunsTheSecretsGuide(t *testing.T) {
-	setupGuideTerminalOutput(t)
 	server := freshServer(t, "ops@s1")
 	server.probe = strings.ReplaceAll(server.probe, "172.31.250.10", "127.0.0.1")
 	withSetupRunner(t, server)
@@ -1409,7 +1408,6 @@ func TestSetupDryRunAtATerminalDoesNotRunTheSecretsGuide(t *testing.T) {
 }
 
 func TestSetupGuideOutcomes(t *testing.T) {
-	setupGuideTerminalOutput(t)
 	for _, tc := range []struct {
 		name              string
 		terminal, json    bool
@@ -1473,7 +1471,6 @@ func TestSetupGuideOutcomes(t *testing.T) {
 }
 
 func TestSetupThatCannotReachTheAgentKeepsTheOldNextSteps(t *testing.T) {
-	setupGuideTerminalOutput(t)
 	addr := strings.TrimPrefix(dialtest.HangUp(t), "http://")
 	server := freshServer(t, "ops@s1")
 	server.probe = strings.ReplaceAll(server.probe, "172.31.250.10", "127.0.0.1")

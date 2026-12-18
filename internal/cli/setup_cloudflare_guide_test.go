@@ -32,14 +32,6 @@ type setupCloudflareReportFixture struct {
 	ssh     *bytes.Buffer
 }
 
-func setupGuideTerminalOutput(t *testing.T) {
-	t.Helper()
-	t.Setenv("CI", "")
-	old := cloudflareIsTTY
-	t.Cleanup(func() { cloudflareIsTTY = old })
-	cloudflareIsTTY = func(any) bool { return true }
-}
-
 func newSetupCloudflareReportFixture(t *testing.T, saved bool) *setupCloudflareReportFixture {
 	t.Helper()
 	g := newCloudflareGuideFixture(t, saved)

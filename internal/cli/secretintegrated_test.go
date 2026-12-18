@@ -108,7 +108,6 @@ func TestIntegratedGuideRedactsRegistryRedirectCredential(t *testing.T) {
 }
 
 func TestIntegratedSetupHidesSavedBearerFromInventoryError(t *testing.T) {
-	setupGuideTerminalOutput(t)
 	store := credtest.NewMemory()
 	old := agentclient.TokenStore
 	agentclient.TokenStore = store
