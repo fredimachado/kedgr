@@ -255,7 +255,7 @@ func parseOptionalCapabilityChecks(raw json.RawMessage) ([]cloudflare.Capability
 
 func validateManagedChecks(cur *api.CloudflareTokenMetadata, checks []cloudflare.CapabilityCheck) error {
 	if len(checks) == 0 {
-		return nil
+		return ErrInvalidResponse
 	}
 	var hasVerify, hasTunnel bool
 	seenZones := make(map[string]bool, len(cur.ZoneIDs))
