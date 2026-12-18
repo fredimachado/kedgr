@@ -879,6 +879,7 @@ func markCloudflareRetiredForCmd(
 			errors.New("invalid Cloudflare token ID for --mark-retired")
 	}
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
+	resumeCmd := "kedgr cloudflare " + cmdName + " --context " + wantConfirm + " --resume"
 	if f.confirm != "" && f.confirm != wantConfirm {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "mark_retired", "refused", "", cloudflareOutcome{}),
 			fmt.Errorf("--confirm does not match selected target %s", wantConfirm)
@@ -919,7 +920,7 @@ func markCloudflareRetiredForCmd(
 	approvals, err := fetchCloudflareApprovals(ctx, agentHTTP, target.agent)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "mark_retired", "uncertain",
-				"retry kedgr cloudflare rotate --context "+wantConfirm+" --resume --mark-retired "+prev.ID+" when the agent approval inventory is available",
+				"retry "+resumeCmd+" --mark-retired "+prev.ID+" when the agent approval inventory is available",
 				cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true}),
 			errors.New("agent approval inventory could not be read")
 	}
@@ -947,7 +948,7 @@ func markCloudflareRetiredForCmd(
 				Confirmed:         freshStatus.Current != nil && allCloudflareChecksOK(freshStatus.Checks),
 				RetirementPending: true,
 				ApprovalID:        matchedAp.ID,
-				Recovery:          fmt.Sprintf("approve %s and run kedgr cloudflare rotate --context %s --resume", matchedAp.ID, wantConfirm),
+				Recovery:          fmt.Sprintf("approve %s and run %s", matchedAp.ID, resumeCmd),
 			}, nil
 		case "approved":
 			reread, rErr := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, freshStatus.SecretName)
@@ -960,7 +961,7 @@ func markCloudflareRetiredForCmd(
 				}, nil
 			}
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "mark_retired", "uncertain",
-					fmt.Sprintf("approval %s is marked approved but previous credential %s is still present; retry kedgr cloudflare rotate --context %s --resume", matchedAp.ID, prev.ID, wantConfirm),
+					fmt.Sprintf("approval %s is marked approved but previous credential %s is still present; retry %s", matchedAp.ID, prev.ID, resumeCmd),
 					cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true, ApprovalID: matchedAp.ID}),
 				errors.New("retirement approval is marked approved, but previous credential is still recorded on agent")
 		}

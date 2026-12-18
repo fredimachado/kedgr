@@ -698,3 +698,95 @@ func TestCloudflareDisconnectSanitizesHostileAgentResponses(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareDisconnectMarkRetiredUsesDisconnectGuidance(t *testing.T) {
+	setupDetached := func(t *testing.T) (*fakeConnectAgent, string, string, string) {
+		t.Helper()
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, _, accountID, _, oldTokID, _ := rotateFixture(t, agent)
+		prevCopy := *agent.credential.Current
+		agent.credential.Mode = "pending"
+		agent.credential.Current = nil
+		agent.credential.Previous = &prevCopy
+		agent.credential.Revision = 2
+		agent.credential.Checks = nil
+		agent.credential.ActionRequired = "retire_previous"
+		return agent, cfg, accountID, oldTokID
+	}
+
+	makeRetirePlan := func(accountID string, prev *api.CloudflareTokenMetadata) []byte {
+		mark := true
+		b, _ := json.Marshal(api.SecretPlan{
+			Action: "secret set",
+			Exists: true,
+			Name:   "CF_TOKEN",
+			Cloudflare: &api.CloudflareSecretPlan{
+				Action:           "finish_retirement",
+				ExpectedRevision: 2,
+				AccountID:        accountID,
+				RetireID:         prev.ID,
+				MarkRetired:      &mark,
+				Previous:         prev,
+			},
+		})
+		return b
+	}
+
+	t.Run("pending mark-retired acknowledgement guides to disconnect --resume", func(t *testing.T) {
+		agent, cfg, accountID, oldTokID := setupDetached(t)
+		agent.approvals = []api.ApprovalInfo{{
+			ID:     "51515151515151515151515151515151",
+			Kind:   "secret set",
+			Status: "pending",
+			Plan:   makeRetirePlan(accountID, agent.credential.Previous),
+		}}
+		var out, errs bytes.Buffer
+		code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--mark-retired", oldTokID, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != exitHeld {
+			t.Fatalf("pending mark-retired exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+		}
+		if !strings.Contains(out.String(), "kedgr cloudflare disconnect --context shop/prod --resume") {
+			t.Fatalf("expected disconnect --resume guidance, got:\n%s", out.String())
+		}
+		if strings.Contains(out.String(), "cloudflare rotate") {
+			t.Fatalf("disconnect --mark-retired must not emit rotate guidance:\n%s", out.String())
+		}
+	})
+
+	t.Run("approved but unconfirmed mark-retired acknowledgement guides to disconnect --resume", func(t *testing.T) {
+		agent, cfg, accountID, oldTokID := setupDetached(t)
+		agent.approvals = []api.ApprovalInfo{{
+			ID:     "52525252525252525252525252525252",
+			Kind:   "secret set",
+			Status: "approved",
+			Plan:   makeRetirePlan(accountID, agent.credential.Previous),
+		}}
+		var out, errs bytes.Buffer
+		code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--mark-retired", oldTokID, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("approved-unconfirmed mark-retired exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if !strings.Contains(out.String(), "kedgr cloudflare disconnect --context shop/prod --resume") {
+			t.Fatalf("expected disconnect --resume guidance, got:\n%s", out.String())
+		}
+		if strings.Contains(out.String(), "cloudflare rotate") {
+			t.Fatalf("disconnect --mark-retired must not emit rotate guidance:\n%s", out.String())
+		}
+	})
+
+	t.Run("unavailable approval inventory guides to disconnect --resume --mark-retired", func(t *testing.T) {
+		agent, cfg, _, oldTokID := setupDetached(t)
+		agent.approvalsErr = true
+		var out, errs bytes.Buffer
+		code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--mark-retired", oldTokID, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("inventory failure mark-retired exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if !strings.Contains(out.String(), "kedgr cloudflare disconnect --context shop/prod --resume --mark-retired "+oldTokID) {
+			t.Fatalf("expected disconnect --resume --mark-retired guidance, got:\n%s", out.String())
+		}
+		if strings.Contains(out.String(), "cloudflare rotate") {
+			t.Fatalf("disconnect --mark-retired must not emit rotate guidance:\n%s", out.String())
+		}
+	})
+}
