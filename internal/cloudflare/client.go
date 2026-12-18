@@ -510,10 +510,17 @@ func (c *Client) baseURL() string {
 }
 
 func (c *Client) httpClient() *http.Client {
+	var hc http.Client
 	if c.HTTP != nil {
-		return c.HTTP
+		hc = *c.HTTP
+	} else {
+		hc = http.Client{Timeout: 30 * time.Second}
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	// Refuse redirects so bearer credentials are never forwarded to another server.
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &hc
 }
 
 // call sends one request. A non-nil result receives the envelope's result field.
