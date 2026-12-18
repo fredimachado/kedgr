@@ -342,11 +342,27 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		msg := redactCloudflareText(agentclient.Message(agentRes.Status, agentRes.Data), secrets...)
 		installed := false
 		if st, stErr := agentclient.CloudflareCredential(ctx, agentHTTP, target.agent, plan.SecretName); stErr == nil {
-			installed = st.Mode == "managed" && st.Current != nil && st.Current.ID == issued.Token.ID && st.AttemptID == attempt.ID
+			installed = statusMatchesCloudflareInstall(st, target, attempt, issued.Token.ID)
 		}
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "run kedgr cloudflare connect --resume to reconcile attempt "+attempt.ID, cloudflareOutcome{Installed: installed}),
 			errors.New(msg)
 	}
+}
+
+func statusMatchesCloudflareInstall(st api.CloudflareCredentialStatus, target cloudflareTarget, attempt cloudflareAttempt, tokenID string) bool {
+	return st.Project == target.agent.Project &&
+		st.Environment == target.agent.Env &&
+		st.Mode == "managed" &&
+		st.SecretName == attempt.SecretName &&
+		st.Revision > attempt.ExpectedRevision &&
+		st.Current != nil &&
+		st.Current.ID == tokenID &&
+		st.AttemptID == attempt.ID
+}
+
+func statusConfirmsCloudflareInstall(st api.CloudflareCredentialStatus, target cloudflareTarget, plan cloudflarePlan, attempt cloudflareAttempt, tokenID string) bool {
+	return statusMatchesCloudflareInstall(st, target, attempt, tokenID) &&
+		validateInstallChecksOK(tokenID, plan.Account.ID, plan.Required.ZoneIDs, st.Checks)
 }
 
 func settleLostCloudflareInstall(
@@ -361,14 +377,7 @@ func settleLostCloudflareInstall(
 	secrets []string,
 ) (cloudflareOutcome, error) {
 	fresh, err := agentclient.CloudflareCredential(ctx, agentHTTP, target.agent, plan.SecretName)
-	if err == nil &&
-		fresh.Project == target.agent.Project &&
-		fresh.Environment == target.agent.Env &&
-		fresh.Mode == "managed" &&
-		fresh.Current != nil &&
-		fresh.Current.ID == tokenID &&
-		fresh.AttemptID == attempt.ID &&
-		validateInstallChecksOK(tokenID, plan.Account.ID, plan.Required.ZoneIDs, fresh.Checks) {
+	if err == nil && statusConfirmsCloudflareInstall(fresh, target, plan, attempt, tokenID) {
 		_ = removeCloudflareAttempt(attemptDir, attempt.ID)
 		return cloudflareOutcome{
 			State:     "connected",
@@ -377,7 +386,7 @@ func settleLostCloudflareInstall(
 			Confirmed: true,
 		}, nil
 	}
-	installed := err == nil && fresh.Mode == "managed" && fresh.Current != nil && fresh.Current.ID == tokenID && fresh.AttemptID == attempt.ID
+	installed := err == nil && statusMatchesCloudflareInstall(fresh, target, attempt, tokenID)
 	return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "uncertain", "run kedgr cloudflare connect --resume to reconcile attempt "+attempt.ID, cloudflareOutcome{Installed: installed}),
 		errors.New(redactCloudflareText("Cloudflare installation outcome is uncertain: "+cause.Error(), secrets...))
 }

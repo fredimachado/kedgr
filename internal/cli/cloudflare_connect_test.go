@@ -1008,3 +1008,98 @@ func TestConnectRejectsMalformedOrSecretEchoApprovalResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestConnectLostAnswerAndFailureRequireSecretNameAndRevision(t *testing.T) {
+	t.Run("lost answer with wrong secret name stays uncertain and retains attempt", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, _, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		agent.installHook = func(req api.SecretRequest, raw []byte) (int, []byte) {
+			cand := req.Cloudflare.Candidate
+			checks := []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: cand.ID, State: "ok"},
+				{Kind: "tunnel", ResourceID: cand.AccountID, State: "ok"},
+			}
+			for _, z := range cand.ZoneIDs {
+				checks = append(checks, cloudflare.CapabilityCheck{Kind: "zone", ResourceID: z, State: "ok"})
+			}
+			agent.mu.Lock()
+			agent.credential.Mode = "managed"
+			agent.credential.SecretName = "OTHER_SECRET" // mismatched!
+			agent.credential.Revision = 1
+			agent.credential.AttemptID = req.Cloudflare.AttemptID
+			agent.credential.Current = cand
+			agent.credential.Checks = checks
+			agent.mu.Unlock()
+			return http.StatusOK, []byte(`{"ok":true}`)
+		}
+		flags := cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			confirm:   "shop/prod",
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := planCloudflareConnection(context.Background(), target, flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out, errs bytes.Buffer
+		outcome, err := connectCloudflare(context.Background(), target, plan, flags, &out, &errs)
+		if err == nil || outcome.Confirmed || outcome.Installed || outcome.State != "uncertain" {
+			t.Fatalf("expected uncertain uninstalled outcome on wrong secret name, got outcome=%+v err=%v", outcome, err)
+		}
+		rt, _ := cloudflareRuntimeProvider()
+		tKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+		attempts, rerr := readCloudflareAttempts(cloudflareAttemptDir(rt.StateDir, tKey), tKey)
+		if rerr != nil || len(attempts) != 1 {
+			t.Fatalf("expected attempt retained on mismatched secret name, got %+v err=%v", attempts, rerr)
+		}
+	})
+
+	t.Run("HTTP 500 failure path with mismatched secret name sets Installed false", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, _, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		agent.installHook = func(req api.SecretRequest, raw []byte) (int, []byte) {
+			cand := req.Cloudflare.Candidate
+			checks := []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: cand.ID, State: "ok"},
+				{Kind: "tunnel", ResourceID: cand.AccountID, State: "ok"},
+			}
+			for _, z := range cand.ZoneIDs {
+				checks = append(checks, cloudflare.CapabilityCheck{Kind: "zone", ResourceID: z, State: "ok"})
+			}
+			agent.mu.Lock()
+			agent.credential.Mode = "managed"
+			agent.credential.SecretName = "OTHER_SECRET" // mismatched!
+			agent.credential.Revision = 1
+			agent.credential.AttemptID = req.Cloudflare.AttemptID
+			agent.credential.Current = cand
+			agent.credential.Checks = checks
+			agent.mu.Unlock()
+			b, _ := json.Marshal(api.Error{Code: "internal", Message: "readback failed"})
+			return http.StatusInternalServerError, b
+		}
+		flags := cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			confirm:   "shop/prod",
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := planCloudflareConnection(context.Background(), target, flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out, errs bytes.Buffer
+		outcome, err := connectCloudflare(context.Background(), target, plan, flags, &out, &errs)
+		if err == nil || outcome.Installed || outcome.Confirmed {
+			t.Fatalf("expected Installed=false on wrong secret name after 500, got outcome=%+v err=%v", outcome, err)
+		}
+	})
+}
