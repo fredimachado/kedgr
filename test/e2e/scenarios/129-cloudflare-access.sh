@@ -3,6 +3,17 @@
 # before the guarded tunnel rule and DNS, membership revocation, rollback, takeover and denied writes. Then the cleanup:
 # removing protection, hostnames, apps, managed ingress and a disposable environment deletes what Kedgr owns, after its
 # rules and records, and releases what it adopted.
+# Acceptance coverage by section:
+# 0: A2, A3, A19; fixture/guide: A5, A17; 1: A1, A7; preflight: A5, A7;
+# 2: A1, A3, A4, A6-A8; 3: A6, A7; 4: A7, A18; 5: A10, A18; 6: A3, A20 and D7;
+# 7: A9; 8: origin connectivity only; 8a: A13, A14, A18;
+# 9.1: A11, A18; 9.2: A10, A11, A18; 9.3: A10, A18; 9.4: A18; 9.5: A10, A18;
+# 10.1: A11; 10.2: A12; 10.3: A9, A12; 10.4: A9, A11, A12; 10.5: A12, A18;
+# 10.6: A12, A18; 10.7: A12. The whole scenario contributes to A17.
+# A2 validation, A4 organization/provider creation, A5 DNS-off permissions, A8 unrelated fields,
+# A9 foreign marks, A10 group/rebind selectors, A14 detached policies/guards, A15 redirects,
+# A18 migrations/locks and A19 reference/schema/platform checks also have focused Go tests.
+# A16 needs the owner's real Cloudflare login and connector checks; this fake cannot prove it.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -211,7 +222,7 @@ cleanup() {
     else cleanup_fail 'confirm connector image ownership'; fi
   fi
   rm -f "$token_file" "$auth_file" "$cf_pid" "$guide_script" "$guide_steps" "$guide_err" "$work/listing.err" "$work/doctor.err" \
-    "$work/connector.tar" "$work/stage/usr/local/bin/cloudflared" || cleanup_fail 'remove private fixture files'
+    "$work/connector.tar" "$work/stage/usr/local/bin/cloudflared" "$work/kedgr.yml" || cleanup_fail 'remove private fixture files'
   if [ -d "$work/stage" ]; then
     rmdir "$work/stage/usr/local/bin" "$work/stage/usr/local" "$work/stage/usr" "$work/stage" || cleanup_fail 'remove staging directories'
   fi
@@ -262,6 +273,28 @@ chmod 600 "$RUN/agent.json.new" || die 'set agent config permissions'
 mv -f "$RUN/agent.json.new" "$RUN/agent.json" || die 'install agent config'
 start_agent || die 'restart agent'
 manifest | write_manifest || die 'write protected manifest'
+# 0. The installed CLI validates the unreleased keys and session endpoints without contacting the agent.
+out=$("$BIN" docs ingress 2>&1) || die 'read the generated Access reference' "$out"
+for key in cloudflare.access.login cloudflare.access.session cloudflare.access.policies 'Not in a release yet'; do
+  expect_contains "the reference names $key" "$out" "$key"
+done
+for session in 0s 720h 720h1ns; do
+  manifest | sed '/^  '"$comp"':/,$d' | sed "/      login: \[onetimepin\]/a\\      session: $session" >"$work/kedgr.yml" || die 'write session validation input'
+  code=0
+  out=$("$BIN" config validate -e "$ENVN" --manifest-dir "$work" 2>&1) || code=$?
+  if [ "$session" = 720h1ns ]; then
+    expect_code 'the CLI refuses a session above the maximum' 1 "$code" "$out"
+    expect_contains 'the session refusal names its bounds' "$out" 'Cloudflare Access session must be from 0s to 720h'
+  else
+    expect_code "the CLI accepts session $session" 0 "$code" "$out"
+  fi
+done
+manifest | sed 's/access: family/access: missing/g' >"$work/kedgr.yml" || die 'write invalid policy references'
+code=0
+out=$("$BIN" config validate -e "$ENVN" --manifest-dir "$work" 2>&1) || code=$?
+expect_code 'the CLI refuses unknown image and Compose policies' 1 "$code" "$out"
+expect_contains 'validation identifies the image reference' "$out" "apps.$app.roles.main.access"
+expect_contains 'validation identifies the Compose reference' "$out" "apps.$comp.hostnames.0.access"
 cat >"$MAN/$comp.yml" <<YML || die 'write the Compose file'
 services:
   web:
@@ -528,10 +561,17 @@ pass 'ingress apply revokes every application of the narrowed policy'
 # 6. A rollback after ingress apply narrowed the policy keeps the live policy, even after an agent restart.
 family='{emails: [a@example.com, c@example.com]}'
 manifest | write_manifest || die 'add c to the family policy'
+n=$(jq '.writes | length' <<<"$state")
 out=$(adm deploy "$app" --version v2 --manifest-dir "$MAN" 2>&1) || die 'deploy with two addresses' "$out"
+state=$(fake_state) || die 'read fake state after adding a member'
+jq -e --argjson n "$n" --arg policy "$family_id" '
+  any(.writes[$n:][]; .kind == "policy_update" and .target == $policy) and
+  all(.writes[$n:][]; .kind != "revoke_tokens")' <<<"$state" >/dev/null || die 'adding a member updates only its policy without revoking users' "$state"
+pass 'adding a member does not revoke users'
 out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || die 'deploy again with two addresses' "$out"
 family='{emails: [a@example.com]}'
-manifest | write_manifest || die 'remove c from the family policy'
+# The old releases use the default session. ingress apply changes the environment-wide session without a new app release.
+manifest | sed '/      login: \[onetimepin\]/a\      session: 24h' | write_manifest || die 'remove c and change the environment session'
 out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the removal of c' "$out"
 state=$(fake_state) || die 'read fake state before rollback'
 policy_before=$(jq -c --arg policy "$family_id" '.access_policies[$policy] | {id: .id, include: .include}' <<<"$state")
@@ -546,7 +586,11 @@ expect_eq 'rollback returns to the previous release' "$REG/e2e/web@$WEB_V2_DIGES
 state=$(fake_state) || die 'read fake state after rollback'
 expect_eq 'rollback writes nothing to Cloudflare' '[]' "$(jq -c --argjson n "$n" '[.writes[$n:][].kind]' <<<"$state")"
 expect_eq 'rollback keeps the live policy' "$policy_before" "$(jq -c --arg policy "$family_id" '.access_policies[$policy] | {id: .id, include: .include}' <<<"$state")"
-protected "$state" "$hostname" 168h || die 'the rolled back hostname stays guarded' "$state"
+protected "$state" "$hostname" 24h || die 'rollback keeps the stored environment session' "$state"
+pass 'rollback keeps the stored environment session rather than the historical default'
+# Restore the default for the later independent assertions.
+manifest | write_manifest || die 'restore the default session'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the default session' "$out"
 
 # 7. A differing unmarked application refuses ordinary publication. An admin replacement takes over the same ID.
 payload=$(jq -nc --arg name "manual-$nonce" '{name:$name,decision:"allow",include:[{email:{email:"c@example.com"}}]}') || die 'encode manual policy'
@@ -609,6 +653,12 @@ out=$(adm ingress status 2>&1) || die 'read ingress status text' "$out"
 expect_contains 'ingress status explains the shorter global login' "$out" \
   'Global login lasts 24h. Opening another protected app may require a new login before the 168h application session ends.'
 expect_eq 'ingress status keeps the redirect and token out' '' "$(grep -iE 'cloudflareaccess|kid=|meta=|bearer' <<<"$out")"
+fault GET organizations 500 || die 'make the global session unavailable'
+status=$(adm ingress status --json) || die 'read status with an unavailable organization'
+jq -e '.access_session == "168h" and .global_session == "unavailable" and (.global_session_shorter // false) == false' <<<"$status" >/dev/null ||
+  die 'unavailable session data does not invent a duration or comparison' "$status"
+pass 'unavailable session data does not invent a duration or comparison'
+clear_faults || die 'restore organization reads'
 
 # doctor_access: the doctor's exit code and its ingress_access checks, as "CODE JSON".
 doctor_access() {
@@ -933,6 +983,24 @@ state=$(fake_state) || die 'read fake state before the public transition'
 n=$(jq '.writes | length' <<<"$state")
 public_id=$(app_id "$state" "$hostname") || die 'find the image hostname application' "$state"
 rule=$(rule_of "$state" "$hostname") && records=$(jq -c '.records' <<<"$state") || die 'snapshot the rule and records'
+saved_app=$(jq -cS --arg id "$public_id" '.access_apps[$id]' <<<"$state") || die 'snapshot the application before unprotection'
+curl_local -fsS -X POST -H 'Content-Type: application/json' \
+  --data-binary "$(jq -nc --arg prefix "/accounts/$account/cfd_tunnel/$tunnel_id/configurations" '{method:"PUT",prefix:$prefix,status:500}')" \
+  "http://$addr/_fake/fail" >/dev/null || die 'refuse the unprotection configuration PUT'
+code=0
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || code=$?
+if [ "$code" -eq 0 ]; then fail 'a failed rule update refuses unprotection' "$out"; else pass 'a failed rule update refuses unprotection'; fi
+expect_contains 'the failed rule update names publication failure' "$out" 'ingress publish failed'
+state=$(fake_state) || die 'read fake state after the refused unprotection'
+expect_eq 'the failed rule update keeps the Access application' "$saved_app" "$(jq -cS --arg id "$public_id" '.access_apps[$id]' <<<"$state")"
+expect_eq 'the failed rule update keeps the protected rule' "$rule" "$(rule_of "$state" "$hostname")"
+expect_eq 'the failed rule update keeps DNS' "$records" "$(jq -c '.records' <<<"$state")"
+policy_state=$(curl_local -fsS -H "Authorization: Bearer $KEDGR_ADMIN_TOKEN" \
+  "http://$AGENT_LISTEN/v1/projects/$PROJECT/environments/$ENVN/agent") || die 'read policy after the failed rule update'
+jq -e '.protected == false and .effective_protected == true' <<<"$policy_state" >/dev/null || die 'the failed rule update keeps the protected environment' "$policy_state"
+pass 'the failed rule update keeps the protected environment'
+clear_faults || die 'restore configuration writes'
+n=$(jq '.writes | length' <<<"$state")
 out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the public transition' "$out"
 state=$(fake_state) || die 'read fake state after the public transition'
 expect_eq 'the public transition writes the configuration, then deletes the application' \
