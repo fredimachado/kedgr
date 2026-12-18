@@ -329,3 +329,84 @@ func TestCloudflareStatusWithoutCheckoutOrOAuth(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareManualStatusUsesIngressStatusEndpoint(t *testing.T) {
+	setupManual := func(t *testing.T, agent *fakeConnectAgent) string {
+		t.Helper()
+		t.Setenv("KEDGR_ENV", "")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			agent.project: {agent.env: agent.server.URL},
+		})
+		t.Setenv("KEDGR_CONFIG", cfg)
+		_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+		t.Chdir(t.TempDir())
+		return cfg
+	}
+
+	t.Run("healthy configured ingress reports available Cloudflare health", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:      "shop",
+			Environment:  "prod",
+			Mode:         "manual",
+			SecretName:   "CF_TOKEN",
+			Dependencies: []string{"ingress"},
+		}
+		agent.ingress = &api.IngressStatus{
+			Configured: true,
+			Cloudflare: "available",
+		}
+		cfg := setupManual(t, agent)
+
+		code, out, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+		if code != 0 || errs != "" {
+			t.Fatalf("manual status --json exit=%d err=%q", code, errs)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(out), &doc); err != nil {
+			t.Fatalf("decode JSON: %v\n%s", err, out)
+		}
+		health, _ := doc["agent_health"].(string)
+		if health != "ingress configured; cloudflare available" {
+			t.Fatalf("expected healthy ingress readback, got agent_health=%q (requests=%v)", health, agent.requests)
+		}
+		if !slices.ContainsFunc(agent.requests, func(req string) bool { return strings.HasSuffix(req, "/ingress/status") }) {
+			t.Fatalf("expected GET /ingress/status request, got %v", agent.requests)
+		}
+	})
+
+	t.Run("unavailable ingress status endpoint is distinguished from healthy readback", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:      "shop",
+			Environment:  "prod",
+			Mode:         "manual",
+			SecretName:   "CF_TOKEN",
+			Dependencies: []string{"ingress"},
+		}
+		agent.ingressStatus = 503
+		cfg := setupManual(t, agent)
+
+		code, out, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+		if code != 0 || errs != "" {
+			t.Fatalf("manual status --json exit=%d err=%q", code, errs)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(out), &doc); err != nil {
+			t.Fatalf("decode JSON: %v\n%s", err, out)
+		}
+		health, _ := doc["agent_health"].(string)
+		if !strings.Contains(health, "unavailable") {
+			t.Fatalf("expected unavailable agent_health on 503, got %q", health)
+		}
+
+		// Text output also surfaces the unavailable health rather than generic stored fallback.
+		code, txt, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg)
+		if code != 0 || errs != "" {
+			t.Fatalf("manual status text exit=%d err=%q", code, errs)
+		}
+		if !strings.Contains(txt, "Agent health") || !strings.Contains(txt, "unavailable") {
+			t.Fatalf("expected unavailable Agent health in text output:\n%s", txt)
+		}
+	})
+}

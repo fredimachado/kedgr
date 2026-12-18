@@ -313,21 +313,28 @@ func findPendingCloudflareApprovalID(ctx context.Context, agentHTTP *http.Client
 }
 
 func probeManualAgentHealth(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target, secretName string) string {
-	endpoint := agentURL(target.Base, target.Prefix, "ingress")
+	endpoint := agentURL(target.Base, target.Prefix, "ingress/status")
 	res, err := askAgent(ctx, agentHTTP, endpoint, target.Token, http.MethodGet, nil)
-	if err == nil && res.Status == http.StatusOK {
-		var ing api.IngressStatus
-		if json.Unmarshal(res.Data, &ing) == nil && ing.Configured {
-			if ing.Cloudflare != "" {
-				return "ingress configured; cloudflare " + ing.Cloudflare
-			}
-			return "ingress configured"
+	if err != nil {
+		return "unavailable: agent ingress status request failed"
+	}
+	if res.Status != http.StatusOK {
+		return fmt.Sprintf("unavailable: agent ingress status returned HTTP %d", res.Status)
+	}
+	var ing api.IngressStatus
+	if err := json.Unmarshal(res.Data, &ing); err != nil {
+		return "unavailable: invalid agent ingress status response"
+	}
+	if ing.Configured {
+		if ing.Cloudflare != "" {
+			return "ingress configured; cloudflare " + ing.Cloudflare
 		}
+		return "ingress configured"
 	}
 	if secretName != "" {
-		return "manual secret " + secretName + " stored on agent"
+		return "manual secret " + secretName + " stored on agent; ingress not configured"
 	}
-	return "manual credential stored on agent"
+	return "manual credential stored on agent; ingress not configured"
 }
 
 func writeCloudflareEnvironmentStatusJSON(out io.Writer, res cloudflareEnvironmentResult) error {

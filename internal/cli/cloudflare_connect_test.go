@@ -36,6 +36,10 @@ type fakeConnectAgent struct {
 	approvalsStatus  int
 	approvalsBody    []byte
 	approvalsErr     bool
+	ingress          *api.IngressStatus
+	ingressStatus    int
+	ingressBody      []byte
+	ingressErr       bool
 	installStatus    int
 	installBody      []byte
 	installErr       bool
@@ -76,6 +80,10 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 		approvalsStatus := fa.approvalsStatus
 		approvalsBody := fa.approvalsBody
 		approvalsErr := fa.approvalsErr
+		ingress := fa.ingress
+		ingressStatus := fa.ingressStatus
+		ingressBody := fa.ingressBody
+		ingressErr := fa.ingressErr
 		hook := fa.installHook
 		installStatus := fa.installStatus
 		installBody := fa.installBody
@@ -121,6 +129,37 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 				approvals = []api.ApprovalInfo{}
 			}
 			_ = json.NewEncoder(w).Encode(approvals)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/ingress/status"):
+			if ingressErr {
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if ingressBody != nil {
+				st := ingressStatus
+				if st == 0 {
+					st = http.StatusOK
+				}
+				w.WriteHeader(st)
+				_, _ = w.Write(ingressBody)
+				return
+			}
+			if ingressStatus != 0 && ingressStatus != http.StatusOK {
+				w.WriteHeader(ingressStatus)
+				_ = json.NewEncoder(w).Encode(api.Error{Code: "unavailable", Message: "ingress status unavailable"})
+				return
+			}
+			if ingress != nil {
+				_ = json.NewEncoder(w).Encode(*ingress)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(api.IngressStatus{Configured: false})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/secrets"):
 			var raw bytes.Buffer
 			_, _ = raw.ReadFrom(r.Body)
