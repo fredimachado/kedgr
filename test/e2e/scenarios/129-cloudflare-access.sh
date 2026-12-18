@@ -328,7 +328,7 @@ cat >"$guide_steps" <<JSON || die 'write guide steps'
  {"snapshot":"checked"}, {"expect_exit":0}
 ]
 JSON
-out=$(CI= "$TUI_BIN" --command "bash $guide_script" --size 200x40 --script "$guide_steps" --out "$guide_out" --timeout 90s --redact-env KEDGR_ADMIN_TOKEN 2>&1); code=$?
+out=$("$TUI_BIN" --command "bash $guide_script" --size 200x40 --script "$guide_steps" --out "$guide_out" --timeout 90s --redact-env KEDGR_ADMIN_TOKEN 2>&1); code=$?
 rm -f "$guide_steps" || die 'remove guide steps'
 token_set=1
 expect_code 'guided token entry' 0 "$code" "$out"

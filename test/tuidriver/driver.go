@@ -206,11 +206,12 @@ func parseSize(s string) (cols, rows int, err error) {
 }
 
 // startSession runs argv in a pseudo-terminal of the given size.
+// The terminal models a person, regardless of whether the driver runs in CI.
 func startSession(argv, extraEnv []string, cols, rows int, rd *redactor) (*session, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	env := make([]string, 0, len(os.Environ())+len(extraEnv)+3)
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "TERM=") || strings.HasPrefix(kv, "COLORTERM=") || strings.HasPrefix(kv, "NO_COLOR=") ||
+		if strings.HasPrefix(kv, "CI=") || strings.HasPrefix(kv, "TERM=") || strings.HasPrefix(kv, "COLORTERM=") || strings.HasPrefix(kv, "NO_COLOR=") ||
 			strings.HasPrefix(kv, "SSH_TTY=") || strings.HasPrefix(kv, "TERM_PROGRAM=") || strings.HasPrefix(kv, "WT_SESSION=") {
 			continue
 		}
