@@ -423,21 +423,23 @@ func (f *OAuthFake) handle(w http.ResponseWriter, r *http.Request) {
 		t.client, t.grant = access.grant.ClientID, access.grant.id
 	}
 	if strings.HasPrefix(r.URL.Path, "/oauth2/") {
-		t.client = r.FormValue("client_id")
-		if g := f.clients[t.client]; g != nil {
-			t.grant = g.id
-		}
-		if refresh, ok := f.refresh[r.PostForm.Get("refresh_token")]; ok {
-			t.grant = refresh.grant.id
-		}
-		if code, ok := f.codes[r.PostForm.Get("code")]; ok {
-			t.grant = code.grant.id
-		}
-		if refresh, ok := f.refresh[r.PostForm.Get("token")]; ok {
-			t.grant = refresh.grant.id
-		}
-		if r.PostForm.Get("grant_type") == "refresh_token" {
+		t.client, t.grant = "", ""
+		client := single(r.PostForm, "client_id")
+		var g *fakeGrant
+		switch {
+		case t.Operation == "authorize":
+			client = single(r.URL.Query(), "client_id")
+			g = f.clients[client]
+		case t.Operation == "revoke":
+			g = f.refresh[single(r.PostForm, "token")].grant
+		case single(r.PostForm, "grant_type") == "authorization_code":
+			g = f.codes[single(r.PostForm, "code")].grant
+		case single(r.PostForm, "grant_type") == "refresh_token":
 			t.Operation = "refresh"
+			g = f.refresh[single(r.PostForm, "refresh_token")].grant
+		}
+		if g != nil && g.ClientID == client {
+			t.client, t.grant = g.ClientID, g.id
 		}
 	}
 	call := t.APICall

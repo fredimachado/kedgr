@@ -504,3 +504,59 @@ func TestOAuthFakeTargetedPageFaultsAndBeforeCommitCut(t *testing.T) {
 		t.Fatal("malformed fault returned complete JSON")
 	}
 }
+
+func TestOAuthFakeConsumedRefreshCannotTargetAnotherGrant(t *testing.T) {
+	for _, kind := range []string{"fault", "barrier"} {
+		t.Run(kind, func(t *testing.T) {
+			f, srv := oauthFixture(t)
+			a := loginFake(t, f, srv, "grant-a")
+			b := loginFake(t, f, srv, "grant-b")
+			status, next := refreshFake(t, srv, "client-a", a["refresh_token"].(string))
+			if status != 200 {
+				t.Fatal("initial rotation failed")
+			}
+			target := OAuthFault{Operation: "refresh", ClientID: "client-a", GrantID: "grant-b", Phase: "before", Mode: "status", Status: 503}
+			var barrier *OAuthBarrier
+			if kind == "fault" {
+				f.SetFault(target)
+			} else {
+				_, barrier = f.ArmBarrier(target)
+				barrier.Release()
+			}
+			for _, credential := range []string{a["refresh_token"].(string), "unknown-refresh"} {
+				status, body := refreshFake(t, srv, "client-a", credential)
+				if status != 400 || body["error"] != "invalid_grant" {
+					t.Fatalf("consumed or unknown refresh inherited another grant's target: HTTP %d", status)
+				}
+			}
+			if barrier != nil {
+				select {
+				case <-barrier.Reached:
+					t.Fatal("consumed refresh reached another grant's barrier")
+				default:
+				}
+			}
+			status, _ = refreshFake(t, srv, "client-a", b["refresh_token"].(string))
+			if kind == "fault" {
+				if status != 503 {
+					t.Fatal("replay consumed grant-b fault")
+				}
+				if status, _ := refreshFake(t, srv, "client-a", b["refresh_token"].(string)); status != 200 {
+					t.Fatal("fault consumed grant-b refresh")
+				}
+			} else {
+				if status != 200 {
+					t.Fatal("grant-b refresh failed")
+				}
+				select {
+				case <-barrier.Reached:
+				default:
+					t.Fatal("valid refresh missed its barrier")
+				}
+			}
+			if status, _ := refreshFake(t, srv, "client-a", next["refresh_token"].(string)); status != 200 {
+				t.Fatal("another grant changed replacement")
+			}
+		})
+	}
+}
