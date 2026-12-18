@@ -2,6 +2,7 @@ package cloudflare
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -122,6 +123,30 @@ func Permissions(dns, access bool) []Permission {
 		)
 	}
 	return perms
+}
+
+// PermissionGroups lists the complete account permission-group catalog for
+// accountID. It requires complete pagination metadata, unique valid group IDs,
+// non-empty names and explicit scope lists.
+func (c *Client) PermissionGroups(ctx context.Context, accountID string) ([]PermissionGroup, error) {
+	if !validResourceID(accountID) {
+		return nil, errors.New("invalid cloudflare account ID")
+	}
+	return listCloudflare(ctx, c, accountPath(accountID)+"/tokens/permission_groups", nil, func(raw json.RawMessage) (PermissionGroup, string, error) {
+		var row struct {
+			ID     string   `json:"id"`
+			Name   string   `json:"name"`
+			Scopes []string `json:"scopes"`
+		}
+		if err := json.Unmarshal(raw, &row); err != nil || strings.TrimSpace(row.Name) == "" || !hasValidScopes(row.Scopes) {
+			return PermissionGroup{}, "", errDiscoveryResponse
+		}
+		return PermissionGroup{
+			ID:     row.ID,
+			Name:   row.Name,
+			Scopes: row.Scopes,
+		}, row.ID, nil
+	})
 }
 
 // ResolvePolicy resolves the required ingress permissions against Cloudflare's
