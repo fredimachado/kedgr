@@ -30,7 +30,7 @@ expect_not_contains "docs apps does not list a backups key" "$out" "retention.ke
 for key in hostnames 'hostnames[].hostname' 'hostnames[].service' 'hostnames[].port'; do
   expect_contains "docs apps lists Compose $key" "$out" "$key"
 done
-expect_contains 'Compose keys are unreleased' "$out" 'Not in a release yet'
+expect_contains 'Compose keys name their release' "$out" 'Needs 3.2.0-rc.1 or later'
 out=$("$BIN" docs ingress 2>&1) || { fail 'read ingress reference' "$out"; finish; }
 for key in 'apps.<name>.roles.<role>.hostnames' 'apps.<name>.hostnames' hostname service port; do
   expect_contains "docs ingress explains $key" "$out" "$key"
