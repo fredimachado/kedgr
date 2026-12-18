@@ -252,6 +252,8 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 	return plan, nil
 }
 
+var errCloudflareAccountAmbiguous = errors.New("multiple Cloudflare accounts are eligible")
+
 func planCloudflarePreparation(ctx context.Context, target cloudflareTarget, f cloudflareFlags, plan cloudflarePlan) (cloudflarePlan, error) {
 	prep := *target.prep
 	plan.Hosts = slices.Clone(prep.Hosts)
@@ -263,42 +265,46 @@ func planCloudflarePreparation(ctx context.Context, target cloudflareTarget, f c
 	plan.Action = "prepare_manifest"
 	plan.preparation = &prep
 
-	suggestedAccountID := prep.AccountID
-	if suggestedAccountID == "" && f.accountID != "" {
-		suggestedAccountID = f.accountID
+	fixedAccountID := prep.AccountID
+	if fixedAccountID == "" && f.accountID != "" {
+		fixedAccountID = f.accountID
 	}
-	if suggestedAccountID == "" {
+	if fixedAccountID == "" {
 		if target.status.Current != nil {
-			suggestedAccountID = target.status.Current.AccountID
+			fixedAccountID = target.status.Current.AccountID
 		} else if target.status.Previous != nil {
-			suggestedAccountID = target.status.Previous.AccountID
+			fixedAccountID = target.status.Previous.AccountID
 		}
 	}
 
+	suggestedAccountID := fixedAccountID
 	rt, rtErr := cloudflareRuntimeProvider()
 	mgr, mgrErr := cloudflareSessionProvider()
 	if rtErr == nil && mgrErr == nil {
 		if grant, err := mgr.Access(ctx); err == nil {
 			c := cloudflareAPIClient(rt, grant.AccessToken)
 			if accounts, err := c.Accounts(ctx); err == nil && len(accounts) > 0 {
-				if suggestedAccountID != "" {
-					idx := slices.IndexFunc(accounts, func(a cloudflare.Account) bool { return a.ID == suggestedAccountID })
-					if idx >= 0 {
-						plan.Account = accounts[idx]
-					} else if f.accountID != "" {
-						return cloudflarePlan{}, fmt.Errorf("Cloudflare account %s is not accessible to the current Cloudflare session", f.accountID)
+				var allZones []cloudflare.AccountZone
+				zonesOK := true
+				if prep.DNS && len(prep.Hosts) > 0 {
+					var zErr error
+					allZones, zErr = discoverAllCloudflareZones(ctx, c, accounts)
+					if zErr != nil {
+						zonesOK = false
 					}
-				} else if len(prep.Hosts) > 0 {
-					if allZones, err := discoverAllCloudflareZones(ctx, c, accounts); err == nil {
-						discovery := cloudflare.Discovery{Accounts: accounts, Zones: allZones}
-						if acct, _, err := resolveCloudflareAccountAndZones(discovery, "", true, prep.Hosts); err == nil {
-							suggestedAccountID = acct.ID
-							plan.Account = acct
-						}
+				}
+				if zonesOK {
+					discovery := cloudflare.Discovery{Accounts: accounts, Zones: allZones}
+					acct, _, eligErr := resolveCloudflareAccountAndZones(discovery, fixedAccountID, prep.DNS, prep.Hosts)
+					switch {
+					case eligErr == nil:
+						suggestedAccountID = acct.ID
+						plan.Account = acct
+					case errors.Is(eligErr, errCloudflareAccountAmbiguous):
+						suggestedAccountID = ""
+					default:
+						return cloudflarePlan{}, eligErr
 					}
-				} else if len(accounts) == 1 {
-					suggestedAccountID = accounts[0].ID
-					plan.Account = accounts[0]
 				}
 			}
 		}
@@ -448,7 +454,7 @@ func resolveCloudflareAccountAndZones(discovery cloudflare.Discovery, fixedAccou
 		}
 		return chosen, zoneIDs, nil
 	default:
-		return cloudflare.Account{}, nil, fmt.Errorf("multiple Cloudflare accounts are eligible (%s): specify --account-id", strings.Join(eligibleIDs, ", "))
+		return cloudflare.Account{}, nil, fmt.Errorf("%w (%s): specify --account-id", errCloudflareAccountAmbiguous, strings.Join(eligibleIDs, ", "))
 	}
 }
 

@@ -776,3 +776,99 @@ apps:
 		t.Fatalf("absent provider token (404): got Action=%q, want replace", plan2.Action)
 	}
 }
+
+func TestCloudflarePreparationReusesAccountEligibility(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+
+	t.Run("explicit --account-id conflicting with published hostname is refused", func(t *testing.T) {
+		agent := newFakeCloudflareAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": agent.server.URL},
+		})
+		baseYAML := `project: shop
+network: shop
+ingress:
+  cloudflare:
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - shop.example.com
+`
+		manifestDir := writeManifestFixture(t, t.TempDir(), baseYAML, map[string]string{"prod": "{}\n"})
+		if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+			t.Fatal(err)
+		}
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		_, _ = setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop", "acct-other"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+			f.AddAccount("acct-other", "Other").AddZone("other.test")
+		})
+		flags := cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			accountID: "acct-other",
+			dryRun:    true,
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+		if err != nil {
+			t.Fatalf("resolveCloudflareTarget: %v", err)
+		}
+		if plan, err := planCloudflareConnection(context.Background(), target, flags); err == nil {
+			t.Fatalf("expected conflict error for --account-id acct-other, got snippet:\n%s", plan.snippet)
+		}
+	})
+
+	t.Run("tunnel-only preparation with dns false suggests single accessible account despite external hostname", func(t *testing.T) {
+		agent := newFakeCloudflareAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": agent.server.URL},
+		})
+		baseYAML := `project: shop
+network: shop
+ingress:
+  cloudflare:
+    dns: false
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.external.invalid
+`
+		manifestDir := writeManifestFixture(t, t.TempDir(), baseYAML, map[string]string{"prod": "{}\n"})
+		if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+			t.Fatal(err)
+		}
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		_, _ = setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		flags := cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			dryRun:    true,
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+		if err != nil {
+			t.Fatalf("resolveCloudflareTarget: %v", err)
+		}
+		plan, err := planCloudflareConnection(context.Background(), target, flags)
+		if err != nil {
+			t.Fatalf("planCloudflareConnection: %v", err)
+		}
+		if !strings.Contains(plan.snippet, "account_id: acct-shop") {
+			t.Fatalf("expected concrete account_id: acct-shop for dns:false single account, got:\n%s", plan.snippet)
+		}
+	})
+}
