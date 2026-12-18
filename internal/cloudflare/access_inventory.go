@@ -28,10 +28,22 @@ var (
 	ErrAccessUnavailable = errors.New("cloudflare Access unavailable")
 )
 
-type accessReadError struct{ kind, cause error }
+type accessReadError struct {
+	kind, cause error
+	read        string
+}
 
 func (e *accessReadError) Error() string   { return e.kind.Error() }
 func (e *accessReadError) Unwrap() []error { return []error{e.kind, e.cause} }
+
+// AccessRead returns which inventory read failed, or an empty string for other errors.
+func AccessRead(err error) string {
+	var read *accessReadError
+	if errors.As(err, &read) {
+		return read.read
+	}
+	return ""
+}
 
 // AccessDenied reports whether Cloudflare refused the request because the token lacks the permission: HTTP 401 or 403.
 // Any other failure says nothing about the token's permissions.
@@ -49,25 +61,25 @@ func (c *Client) AccessInventory(ctx context.Context, account string) (AccessInv
 	if inv.Organization, err = c.Organization(ctx, account); err != nil {
 		var api *APIError
 		if errors.As(err, &api) && api.Status == http.StatusNotFound {
-			return AccessInventory{}, &accessReadError{ErrAccessOrganizationMissing, err}
+			return AccessInventory{}, &accessReadError{ErrAccessOrganizationMissing, err, "organization"}
 		}
-		return AccessInventory{}, accessReadFailure(err, ErrAccessOrganizationsRefused)
+		return AccessInventory{}, accessReadFailure(err, ErrAccessOrganizationsRefused, "organization")
 	}
 	if inv.Providers, err = c.IdentityProviders(ctx, account); err != nil {
-		return AccessInventory{}, accessReadFailure(err, ErrAccessOrganizationsRefused)
+		return AccessInventory{}, accessReadFailure(err, ErrAccessOrganizationsRefused, "identity_providers")
 	}
 	if inv.Policies, err = c.AccessPolicies(ctx, account); err != nil {
-		return AccessInventory{}, accessReadFailure(err, ErrAccessAppsRefused)
+		return AccessInventory{}, accessReadFailure(err, ErrAccessAppsRefused, "policies")
 	}
 	if inv.Apps, err = c.AccessApps(ctx, account); err != nil {
-		return AccessInventory{}, accessReadFailure(err, ErrAccessAppsRefused)
+		return AccessInventory{}, accessReadFailure(err, ErrAccessAppsRefused, "apps")
 	}
 	return inv, nil
 }
 
-func accessReadFailure(err, refused error) error {
+func accessReadFailure(err, refused error, read string) error {
 	if AccessDenied(err) {
-		return &accessReadError{refused, err}
+		return &accessReadError{refused, err, read}
 	}
-	return &accessReadError{ErrAccessUnavailable, err}
+	return &accessReadError{ErrAccessUnavailable, err, read}
 }
