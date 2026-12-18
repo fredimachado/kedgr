@@ -687,7 +687,7 @@ func TestCloudflareOutputDropsUnknownProviderScopes(t *testing.T) {
 	}
 }
 
-func TestCloudflareLoginPermissionProfiles(t *testing.T) {
+func TestCloudflareConsentProfiles(t *testing.T) {
 	const clientID = "000000000000000000000000000000f3"
 	var (
 		mu             sync.Mutex
@@ -814,6 +814,15 @@ func TestCloudflareLoginPermissionProfiles(t *testing.T) {
 			for _, f := range tc.forbidden {
 				if slices.Contains(got, f) {
 					t.Fatalf("profile %s unexpectedly requested %q", tc.name, f)
+				}
+			}
+			for _, scope := range got {
+				lower := strings.ToLower(scope)
+				if scope == "zone-access.write" ||
+					(strings.Contains(lower, "access") && scope != cfoauth.ScopeOfflineAccess) ||
+					strings.Contains(lower, "billing") ||
+					strings.Contains(lower, "registrar") {
+					t.Fatalf("profile %s requested forbidden scope %q", tc.name, scope)
 				}
 			}
 		})

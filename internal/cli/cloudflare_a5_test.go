@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -143,118 +142,6 @@ func TestCloudflareLocalCommandsNeedNoProject(t *testing.T) {
 	}
 }
 
-func TestCloudflareConsentProfiles(t *testing.T) {
-	const clientID = "000000000000000000000000000000a6"
-	var (
-		mu             sync.Mutex
-		capturedScopes []string
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/oauth2/auth":
-			scopes := strings.Fields(r.URL.Query().Get("scope"))
-			mu.Lock()
-			capturedScopes = scopes
-			mu.Unlock()
-			cb, _ := url.Parse(r.URL.Query().Get("redirect_uri"))
-			q := cb.Query()
-			q.Set("code", "code-consent")
-			q.Set("state", r.URL.Query().Get("state"))
-			cb.RawQuery = q.Encode()
-			http.Redirect(w, r, cb.String(), http.StatusFound)
-		case "/oauth2/token":
-			mu.Lock()
-			granted := strings.Join(capturedScopes, " ")
-			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token":  "access-consent",
-				"refresh_token": "refresh-consent",
-				"token_type":    "bearer",
-				"expires_in":    3600,
-				"scope":         granted,
-			})
-		}
-	}))
-	defer srv.Close()
-	stubCloudflareRuntime(t, srv.URL, clientID)
-
-	cases := []struct {
-		name string
-		args []string
-		want []string
-	}{
-		{
-			name: "default-dns",
-			args: []string{"login", "--no-browser", "--json"},
-			want: []string{
-				cfoauth.ScopeAccountSettingsRead,
-				cfoauth.ScopeZoneRead,
-				cfoauth.ScopeAccountAPITokensWrite,
-				cfoauth.ScopeArgoTunnelWrite,
-				cfoauth.ScopeDNSWrite,
-				cfoauth.ScopeOfflineAccess,
-			},
-		},
-		{
-			name: "explicit-dns",
-			args: []string{"login", "--no-browser", "--permissions", "dns", "--json"},
-			want: []string{
-				cfoauth.ScopeAccountSettingsRead,
-				cfoauth.ScopeZoneRead,
-				cfoauth.ScopeAccountAPITokensWrite,
-				cfoauth.ScopeArgoTunnelWrite,
-				cfoauth.ScopeDNSWrite,
-				cfoauth.ScopeOfflineAccess,
-			},
-		},
-		{
-			name: "narrow-tunnel",
-			args: []string{"login", "--no-browser", "--permissions", "tunnel", "--json"},
-			want: []string{
-				cfoauth.ScopeAccountSettingsRead,
-				cfoauth.ScopeZoneRead,
-				cfoauth.ScopeAccountAPITokensWrite,
-				cfoauth.ScopeArgoTunnelWrite,
-				cfoauth.ScopeOfflineAccess,
-			},
-		},
-		{
-			name: "narrow-discovery",
-			args: []string{"login", "--no-browser", "--permissions", "discovery", "--json"},
-			want: []string{
-				cfoauth.ScopeAccountSettingsRead,
-				cfoauth.ScopeZoneRead,
-				cfoauth.ScopeOfflineAccess,
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			mu.Lock()
-			capturedScopes = nil
-			mu.Unlock()
-			_, _ = runCloudflareLoginWithRedirectSim(t, tc.args)
-			mu.Lock()
-			got := slices.Clone(capturedScopes)
-			mu.Unlock()
-			if !slices.Equal(got, tc.want) {
-				t.Fatalf("profile %s requested scopes %v, want %v", tc.name, got, tc.want)
-			}
-			for _, scope := range got {
-				lower := strings.ToLower(scope)
-				if scope == "zone-access.write" ||
-					strings.Contains(lower, "access") && scope != cfoauth.ScopeOfflineAccess ||
-					strings.Contains(lower, "billing") ||
-					strings.Contains(lower, "registrar") {
-					t.Fatalf("profile %s requested forbidden scope %q", tc.name, scope)
-				}
-			}
-		})
-	}
-}
-
 type failingCredStore struct {
 	err error
 }
@@ -266,16 +153,17 @@ func (f failingCredStore) Delete(credstore.Key) (bool, error) { return false, f.
 
 func TestCloudflareRedactsEveryOutput(t *testing.T) {
 	const (
-		clientID         = "000000000000000000000000000000a7"
-		accessSentinel   = "cf-access-sentinel-901"
-		refreshSentinel  = "cf-refresh-sentinel-902"
-		codeSentinel     = "cf-code-sentinel-903"
-		scopeSentinel    = "cf-unknown-scope-sentinel-904"
-		errBodySentinel  = "cf-err-body-sentinel-905"
-		browserSentinel  = "cf-browser-err-sentinel-906"
-		storeErrSentinel = "cf-store-err-sentinel-907"
-		urlErrSentinel   = "cf-url-err-sentinel-908"
-		redirectSentinel = "cf-redirect-sentinel-909"
+		clientID           = "000000000000000000000000000000a7"
+		accessSentinel     = "cf-access-sentinel-901"
+		refreshSentinel    = "cf-refresh-sentinel-902"
+		codeSentinel       = "cf-code-sentinel-903"
+		scopeSentinel      = "cf-unknown-scope-sentinel-904"
+		errBodySentinel    = "cf-err-body-sentinel-905"
+		browserSentinel    = "cf-browser-err-sentinel-906"
+		storeErrSentinel   = "cf-store-err-sentinel-907"
+		urlErrSentinel     = "cf-url-err-sentinel-908"
+		redirectSentinel   = "cf-redirect-sentinel-909"
+		factoryErrSentinel = "cf-store-factory-err-sentinel-910"
 	)
 	allSentinels := []string{
 		accessSentinel,
@@ -287,6 +175,7 @@ func TestCloudflareRedactsEveryOutput(t *testing.T) {
 		storeErrSentinel,
 		urlErrSentinel,
 		redirectSentinel,
+		factoryErrSentinel,
 	}
 
 	var logBuf bytes.Buffer
@@ -294,22 +183,26 @@ func TestCloudflareRedactsEveryOutput(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
+	var (
+		mu                sync.Mutex
+		tokenFailBody     bool
+		revokeFailBody    bool
+		apiMode           string // "", "error", "redirect"
+		capturedVerifiers []string
+	)
 	assertNoLeak := func(t *testing.T, label, stdout, stderr string) {
 		t.Helper()
+		mu.Lock()
+		verifiers := append([]string(nil), capturedVerifiers...)
+		mu.Unlock()
 		combined := stdout + "\n" + stderr + "\n" + logBuf.String()
-		for _, s := range allSentinels {
-			if strings.Contains(combined, s) {
+		for _, s := range append(append([]string(nil), allSentinels...), verifiers...) {
+			if s != "" && strings.Contains(combined, s) {
 				t.Fatalf("%s leaked sentinel %q:\nstdout=%q\nstderr=%q\nlogs=%q", label, s, stdout, stderr, logBuf.String())
 			}
 		}
 	}
 
-	var (
-		mu             sync.Mutex
-		tokenFailBody  bool
-		revokeFailBody bool
-		apiMode        string // "", "error", "redirect"
-	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		tf, rf, am := tokenFailBody, revokeFailBody, apiMode
@@ -323,6 +216,13 @@ func TestCloudflareRedactsEveryOutput(t *testing.T) {
 			cb.RawQuery = q.Encode()
 			http.Redirect(w, r, cb.String(), http.StatusFound)
 		case "/oauth2/token":
+			if r.ParseForm() == nil {
+				if v := r.Form.Get("code_verifier"); v != "" {
+					mu.Lock()
+					capturedVerifiers = append(capturedVerifiers, v)
+					mu.Unlock()
+				}
+			}
 			if tf {
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"` + errBodySentinel + `"}`))
@@ -375,7 +275,10 @@ func TestCloudflareRedactsEveryOutput(t *testing.T) {
 
 	mem := credtest.NewMemory()
 	stateDir := t.TempDir()
-	var currentStore credstore.Store = mem
+	var (
+		currentStore    credstore.Store = mem
+		storeFactoryErr error
+	)
 	tokenURL := srv.URL + "/oauth2/token"
 
 	prevRuntime := cloudflareRuntimeProvider
@@ -398,7 +301,12 @@ func TestCloudflareRedactsEveryOutput(t *testing.T) {
 			StateDir:     stateDir,
 			ClientID:     clientID,
 			Namespace:    "kedgr-cloudflare-e2e-" + clientID,
-			SessionStore: func(string) (credstore.Store, error) { return currentStore, nil },
+			SessionStore: func(string) (credstore.Store, error) {
+				if storeFactoryErr != nil {
+					return nil, storeFactoryErr
+				}
+				return currentStore, nil
+			},
 		}, nil
 	}
 	cloudflareSessionProvider = cloudflareSession
@@ -410,6 +318,12 @@ func TestCloudflareRedactsEveryOutput(t *testing.T) {
 			suffix = "json"
 		}
 		out, errs := runCloudflareLoginWithRedirectSim(t, append([]string{"login", "--no-browser"}, jsonFlag...))
+		mu.Lock()
+		verifierCount := len(capturedVerifiers)
+		mu.Unlock()
+		if verifierCount == 0 {
+			t.Fatalf("login-%s did not capture a PKCE code_verifier at the token endpoint", suffix)
+		}
 		assertNoLeak(t, "login-"+suffix, out, errs)
 
 		for _, sub := range []string{"status", "accounts", "zones"} {
@@ -549,6 +463,26 @@ func TestCloudflareRedactsEveryOutput(t *testing.T) {
 	out, errs = runCloudflareLoginWithRedirectSim(t, []string{"login", "--no-browser", "--json"})
 	assertNoLeak(t, "login-store-error-json", out, errs)
 	currentStore = mem
+
+	// 6b. Store factory errors containing a sentinel across all five commands (text & JSON).
+	storeFactoryErr = errors.New("store factory failed: " + factoryErrSentinel)
+	for _, base := range [][]string{
+		{"cloudflare", "login", "--no-browser"},
+		{"cloudflare", "status"},
+		{"cloudflare", "logout"},
+		{"cloudflare", "accounts"},
+		{"cloudflare", "zones"},
+	} {
+		for _, jsonFlag := range [][]string{nil, {"--json"}} {
+			args := append(append([]string(nil), base...), jsonFlag...)
+			code, so, se := runCLI(args...)
+			if code == 0 {
+				t.Fatalf("%v unexpectedly succeeded with failing store factory", args)
+			}
+			assertNoLeak(t, strings.Join(args, "-")+"-store-factory-error", so, se)
+		}
+	}
+	storeFactoryErr = nil
 
 	// 7. Transport error against a closed loopback token endpoint whose URL path embeds a sentinel
 	// (catches returning a raw *url.Error from OAuth HTTP calls).

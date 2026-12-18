@@ -40,10 +40,14 @@ refuses a manifest with an unknown key.
 | The CLI version | `kedgr version` |
 | Update only the CLI to the latest release | `kedgr update` (`--check` reports availability; `--version VERSION` chooses a release) |
 | Which environments this machine knows, and whether each token variable is set | `kedgr context list` |
-| Local Cloudflare OAuth sign-in state and accessible accounts or zones | `kedgr cloudflare status`, `kedgr cloudflare accounts`, `kedgr cloudflare zones` |
+| Local Cloudflare OAuth sign-in state without contacting Cloudflare | `kedgr cloudflare status` |
 
-None of these needs an agent or a token. Run `kedgr docs <section>` before you
-write that section of a manifest.
+None of these needs a project checkout, an agent, or an agent token. To list
+accessible Cloudflare accounts or zones (`kedgr cloudflare accounts`,
+`kedgr cloudflare zones`), you need a saved Cloudflare session from
+`kedgr cloudflare login` (still with no project checkout or agent
+configuration). Run `kedgr docs <section>` before you write that section of a
+manifest.
 
 Run `kedgr help` to list commands and `kedgr help <command>` to see a
 command's usage and flags. A command also shows its help with `-h` or
@@ -74,12 +78,17 @@ conversation.
 - For Cloudflare account and zone discovery, the person can sign in locally
   with `kedgr cloudflare login [--permissions discovery|tunnel|dns]` (add
   `--no-browser` when no terminal or browser is available). These commands
-  need no checkout, `-e`, or agent configuration. OAuth tokens stay in the
-  machine's OS credential store (`KEDGR_TOKEN_STORE=none` keeps login
-  session-only) and never leave the machine or appear in output.
-  `kedgr cloudflare logout` removes the local session (`--revoke` also
-  revokes the refresh grant at Cloudflare) without deleting environment API
-  tokens.
+  need no checkout, `-e`, or agent configuration, though
+  `kedgr cloudflare accounts` and `kedgr cloudflare zones` require a saved
+  Cloudflare session. With `KEDGR_TOKEN_STORE=none`, the login lasts only for
+  that process and saves nothing for later commands. The OAuth session
+  (access and refresh tokens) is stored only on the operator's machine and is
+  sent only to Cloudflare; the authorization code and PKCE verifier go only
+  to Cloudflare's token endpoint; none of them is ever sent to a Kedgr agent
+  or server, written to a manifest, printed, logged, or available to
+  `kedgr mcp`. `kedgr cloudflare logout` removes the local session
+  (`--revoke` also revokes the refresh grant at Cloudflare) without deleting
+  environment API tokens.
 
 **Look before you change.** When the command supports `--dry-run`, run it
 first, read the plan, and show the person what it will do. A dry run changes
