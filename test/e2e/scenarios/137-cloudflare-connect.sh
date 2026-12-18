@@ -118,18 +118,37 @@ stop_agent || die "stop agent before configuring isolated environments"
 cp -a "$RUN/state" "$RUN/state.live" || die "backup live state"
 state_moved=1
 
-export KEDGR_CF137_SHOP_TOKEN=$(openssl rand -hex 24)
-export KEDGR_CF137_BLOG_TOKEN=$(openssl rand -hex 24)
-export KEDGR_CF137_API_TOKEN=$(openssl rand -hex 24)
-export KEDGR_CF137_PROT_HUMAN=$(openssl rand -hex 24)
-export KEDGR_CF137_PROT_AGENT=$(openssl rand -hex 24)
+gen_agent_token() {
+  local proj=$1 env=$2 name=$3 extra=${4:-} out tok ent
+  if [ -n "$extra" ]; then
+    out=$("$BIN" agent token --project "$proj" -e "$env" --name "$name" --scope admin "$extra") || return 1
+  else
+    out=$("$BIN" agent token --project "$proj" -e "$env" --name "$name" --scope admin) || return 1
+  fi
+  tok=$(printf '%s\n' "$out" | sed -n 's/^token: //p')
+  ent=$(printf '%s\n' "$out" | sed -n '3p')
+  printf '%s\n%s\n' "$tok" "$ent"
+}
 
-sha256_hex() { printf '%s' "$1" | sha256sum | awk '{print $1}'; }
-shop_hash=$(sha256_hex "$KEDGR_CF137_SHOP_TOKEN")
-blog_hash=$(sha256_hex "$KEDGR_CF137_BLOG_TOKEN")
-api_hash=$(sha256_hex "$KEDGR_CF137_API_TOKEN")
-prot_human_hash=$(sha256_hex "$KEDGR_CF137_PROT_HUMAN")
-prot_agent_hash=$(sha256_hex "$KEDGR_CF137_PROT_AGENT")
+shop_gen=$(gen_agent_token "$shop_proj" prod admin) || die "generate shop token"
+export KEDGR_CF137_SHOP_TOKEN=$(printf '%s\n' "$shop_gen" | sed -n '1p')
+shop_entry=$(printf '%s\n' "$shop_gen" | sed -n '2p')
+
+blog_gen=$(gen_agent_token "$blog_proj" prod admin) || die "generate blog token"
+export KEDGR_CF137_BLOG_TOKEN=$(printf '%s\n' "$blog_gen" | sed -n '1p')
+blog_entry=$(printf '%s\n' "$blog_gen" | sed -n '2p')
+
+api_gen=$(gen_agent_token "$api_proj" staging admin) || die "generate api token"
+export KEDGR_CF137_API_TOKEN=$(printf '%s\n' "$api_gen" | sed -n '1p')
+api_entry=$(printf '%s\n' "$api_gen" | sed -n '2p')
+
+prot_human_gen=$(gen_agent_token "$prot_proj" prot human) || die "generate prot human token"
+export KEDGR_CF137_PROT_HUMAN=$(printf '%s\n' "$prot_human_gen" | sed -n '1p')
+prot_human_entry=$(printf '%s\n' "$prot_human_gen" | sed -n '2p')
+
+prot_agent_gen=$(gen_agent_token "$prot_proj" prot bot --agent) || die "generate prot agent token"
+export KEDGR_CF137_PROT_AGENT=$(printf '%s\n' "$prot_agent_gen" | sed -n '1p')
+prot_agent_entry=$(printf '%s\n' "$prot_agent_gen" | sed -n '2p')
 
 for sub in shop blog api prot; do
   mkdir -p "$work/state-$sub" || die "mkdir state-$sub"
@@ -139,19 +158,16 @@ done
 
 agent_changed=1
 jq --arg url "http://$addr/client/v4" \
-  --arg sp "$shop_proj" --arg sh "$shop_hash" --arg sd "$work/state-shop" --arg sk "$work/key-shop" \
-  --arg bp "$blog_proj" --arg bh "$blog_hash" --arg bd "$work/state-blog" --arg bk "$work/key-blog" \
-  --arg ap "$api_proj" --arg ah "$api_hash" --arg ad "$work/state-api" --arg ak "$work/key-api" \
-  --arg pp "$prot_proj" --arg ph "$prot_human_hash" --arg pa "$prot_agent_hash" --arg pd "$work/state-prot" --arg pk "$work/key-prot" '
+  --arg sp "$shop_proj" --argjson se "$shop_entry" --arg sd "$work/state-shop" --arg sk "$work/key-shop" \
+  --arg bp "$blog_proj" --argjson be "$blog_entry" --arg bd "$work/state-blog" --arg bk "$work/key-blog" \
+  --arg ap "$api_proj" --argjson ae "$api_entry" --arg ad "$work/state-api" --arg ak "$work/key-api" \
+  --arg pp "$prot_proj" --argjson ph "$prot_human_entry" --argjson pa "$prot_agent_entry" --arg pd "$work/state-prot" --arg pk "$work/key-prot" '
   .cloudflare_api_url = $url |
   .environments += [
-    {project:$sp, environment:"prod", state_dir:$sd, key_file:$sk, tokens:[{name:"admin", sha256:$sh, scope:"admin"}]},
-    {project:$bp, environment:"prod", state_dir:$bd, key_file:$bk, tokens:[{name:"admin", sha256:$bh, scope:"admin"}]},
-    {project:$ap, environment:"staging", state_dir:$ad, key_file:$ak, tokens:[{name:"admin", sha256:$ah, scope:"admin"}]},
-    {project:$pp, environment:"prot", protected:true, state_dir:$pd, key_file:$pk, tokens:[
-      {name:"human", sha256:$ph, scope:"admin"},
-      {name:"bot", sha256:$pa, scope:"admin", agent:true}
-    ]}
+    {project:$sp, environment:"prod", state_dir:$sd, key_file:$sk, tokens:[$se]},
+    {project:$bp, environment:"prod", state_dir:$bd, key_file:$bk, tokens:[$be]},
+    {project:$ap, environment:"staging", state_dir:$ad, key_file:$ak, tokens:[$ae]},
+    {project:$pp, environment:"prot", protected:true, state_dir:$pd, key_file:$pk, tokens:[$ph, $pa]}
   ]
 ' "$RUN/agent.json" >"$RUN/agent.json.new" || die "update agent.json"
 chmod 600 "$RUN/agent.json.new"
