@@ -236,7 +236,8 @@ func hasServiceProbe(probes map[string]manifest.Probe) bool {
 	return false
 }
 
-// builtins returns the environment's app, startup and managed tunnel checks.
+// builtins returns the environment's app, startup and managed tunnel checks, and the Access check while a hostname is meant
+// to be protected.
 func (w *Monitoring) builtins(ctx context.Context, managed bool, m *manifest.Manifest) []monitor.Check {
 	out := append([]monitor.Check{}, w.appChecks(ctx, m)...)
 	if w.cfg.startupChecks != nil {
@@ -252,6 +253,9 @@ func (w *Monitoring) builtins(ctx context.Context, managed bool, m *manifest.Man
 	}
 	if managed {
 		out = append(out, monitor.TunnelCheck(w.tunnelStatus))
+	}
+	if w.deploy != nil && accessExpected(ctx, w.store) {
+		out = append(out, monitor.NewFunc(accessCheckName, accessCheckInterval, 1, w.accessStatus))
 	}
 	return out
 }
@@ -577,6 +581,54 @@ func (w *Monitoring) tunnelStatus(ctx context.Context) string {
 	}
 	_, status := w.deploy.TunnelHealth(ctx)
 	return status
+}
+
+// accessCheckName is the check of the hostnames meant to be protected, in the doctor and the monitor. The monitor runs it
+// as often as the tunnel check, and one confirmed failure alerts.
+const (
+	accessCheckName     = "ingress_access"
+	accessCheckInterval = 2 * time.Minute
+)
+
+// accessExpected reports whether a persisted protection intent names an Access policy. The intent, not an application
+// row, decides: a failed first protection leaves no application. State that cannot be read keeps the check, which then
+// reports it as unknown.
+func accessExpected(ctx context.Context, s *state.Store) bool {
+	if s == nil {
+		return false
+	}
+	intents, err := s.AccessIntents(ctx, "")
+	return err != nil || slices.ContainsFunc(intents, func(i state.AccessIntent) bool { return i.Policy != "" })
+}
+
+// accessResult is the ingress_access result of AccessHealth's answer, shared by the doctor and the monitor. Confirmed
+// missing protection is critical, even when the rest could not be checked, and names each hostname with its problems. A
+// check that could not finish is unknown, so it never counts as a recovery.
+func accessResult(rows []deploy.AccessHealth, err error) monitor.Result {
+	if len(rows) == 0 {
+		if err != nil {
+			return monitor.Result{State: monitor.Unknown, Detail: err.Error()}
+		}
+		return monitor.Result{State: monitor.OK, Detail: "every protected hostname has its Access application, policy and connector guard"}
+	}
+	var hosts []string
+	problems := map[string][]string{}
+	for _, r := range rows {
+		if _, seen := problems[r.Hostname]; !seen {
+			hosts = append(hosts, r.Hostname)
+		}
+		problems[r.Hostname] = append(problems[r.Hostname], r.Problem)
+	}
+	parts := make([]string, len(hosts))
+	for i, h := range hosts {
+		parts[i] = h + ": " + strings.Join(problems[h], ", ")
+	}
+	return monitor.Result{State: monitor.Critical, Detail: strings.Join(parts, "; ")}
+}
+
+// accessStatus checks the hostnames meant to be protected.
+func (w *Monitoring) accessStatus(ctx context.Context) monitor.Result {
+	return accessResult(w.deploy.AccessHealth(ctx))
 }
 
 // notifier is the monitor's alert sender. It returns nil when no alert channel is configured.

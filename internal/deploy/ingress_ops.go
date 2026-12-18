@@ -30,7 +30,7 @@ func (c *Controller) cloudflareClient(ctx context.Context, tokenSecret string) (
 	if err != nil || info.Registry != "" || len(value) == 0 {
 		return nil, errCloudflareSecret
 	}
-	return &cloudflare.Client{BaseURL: c.CloudflareURL, Token: string(value)}, nil
+	return &cloudflare.Client{BaseURL: c.CloudflareURL, Token: string(value), HTTP: c.CloudflareHTTP}, nil
 }
 
 // ingressTarget is the configuration an ingress run acts on: the manifest's, or the stored one when the run removes

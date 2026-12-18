@@ -189,6 +189,8 @@ type Controller struct {
 	Protected bool
 	// CloudflareURL is the Cloudflare API base URL. Empty means the production API.
 	CloudflareURL string
+	// CloudflareHTTP makes the Cloudflare API requests. Nil: the API client's default. Tests set it.
+	CloudflareHTTP *http.Client
 	// Compose runs the Compose CLI for Compose apps. StateDir holds their working directories under compose/.
 	Compose  ComposeRunner
 	StateDir string

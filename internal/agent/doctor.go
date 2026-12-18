@@ -10,6 +10,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/deploy"
 	"kedgr/internal/engine"
+	"kedgr/internal/monitor"
 	"kedgr/internal/state"
 )
 
@@ -120,4 +121,36 @@ func lockCheck(ctx context.Context, s *state.Store, now time.Time) api.Check {
 		}
 	}
 	return c
+}
+
+// ingressDoctorChecks returns the tunnel check while managed ingress is configured, and the ingress_access check while a
+// hostname is meant to be protected. They run at once, each within doctorIngressTimeout, so Access adds nothing to the
+// doctor's budget.
+func ingressDoctorChecks(ctx context.Context, d *deploy.Controller) []api.Check {
+	var access chan api.Check
+	if accessExpected(ctx, d.Store) {
+		access = make(chan api.Check, 1)
+		go func() {
+			actx, cancel := context.WithTimeout(ctx, doctorIngressTimeout)
+			defer cancel()
+			access <- accessDoctorCheck(accessResult(d.AccessHealth(actx)))
+		}()
+	}
+	var out []api.Check
+	tctx, cancel := context.WithTimeout(ctx, doctorIngressTimeout)
+	configured, status := d.TunnelHealth(tctx)
+	cancel()
+	if configured {
+		out = append(out, api.Check{Name: "ingress_tunnel", OK: status == "healthy", Detail: status})
+	}
+	if access != nil {
+		out = append(out, <-access)
+	}
+	return out
+}
+
+// accessDoctorCheck is the doctor's form of the ingress_access result: missing protection fails the doctor, and a check
+// that could not finish is a warning.
+func accessDoctorCheck(r monitor.Result) api.Check {
+	return api.Check{Name: accessCheckName, OK: r.State == monitor.OK, Critical: r.State != monitor.Unknown, Detail: r.Detail}
 }
