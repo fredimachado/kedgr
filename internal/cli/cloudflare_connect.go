@@ -100,9 +100,6 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	if target.loaded == nil || target.loaded.Manifest.Ingress == nil || target.loaded.Manifest.Ingress.Cloudflare == nil {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), errors.New("manifest does not configure ingress.cloudflare")
 	}
-	if err := checkCloudflareTargetConsistency(target.loaded, target.prep, target.status, f.accountID); err != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{}), err
-	}
 
 	// Confirm before any target re-read, attempt write, or Cloudflare POST.
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
