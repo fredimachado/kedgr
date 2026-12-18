@@ -507,9 +507,9 @@ func (m *Manager) accessLocal(ctx context.Context) (Grant, error) {
 	return renewed, nil
 }
 
-// Logout removes the local session. When revoke is true, it reads the refresh token under the lock,
-// releases the lock for provider revocation under its own timeout, and then removes the local entry
-// under the lock regardless of the revocation outcome.
+// Logout removes the local session. When revoke is true, it reads the refresh token with a
+// bounded read, revokes it at the provider under its own timeout, and then removes the local
+// entry under a bounded session lock regardless of the revocation outcome.
 func (m *Manager) Logout(ctx context.Context, revoke bool) (LogoutOutcome, error) {
 	if m == nil || m.client == nil {
 		return LogoutOutcome{}, errors.New("Cloudflare session manager is not initialized")
@@ -545,39 +545,31 @@ func (m *Manager) Logout(ctx context.Context, revoke bool) (LogoutOutcome, error
 	out := LogoutOutcome{Revocation: LogoutRevokeNotRequested}
 	var revokeErr, deleteErr error
 
-	// Phase 1: when revocation is requested, read the refresh token under the lock, then release the lock.
+	// Phase 1: when revocation is requested, perform a bounded read without acquiring the session
+	// lock so a blocked credential lookup never prevents local deletion.
 	var refreshToken string
 	if revoke {
-		readErr := m.runLockedStore(ctx, m.storeTimeout, func() error {
-			raw, getErr := m.store.Get(m.key)
-			switch {
-			case getErr == nil:
-				sess, decErr := decodeSession(raw, m.client.clientID)
-				if decErr != nil {
-					out.Revocation = LogoutRevokeUnreadable
-					revokeErr = fmt.Errorf("%w: %w", ErrRevocationFailed, decErr)
-					return nil
-				}
-				if sess.Grant.RefreshToken == "" {
-					out.Revocation = LogoutRevokeNoToken
-					return nil
-				}
+		raw, getErr := credstore.Bounded(ctx, m.store, m.storeTimeout).Get(m.key)
+		switch {
+		case getErr == nil:
+			sess, decErr := decodeSession(raw, m.client.clientID)
+			if decErr != nil {
+				out.Revocation = LogoutRevokeUnreadable
+				revokeErr = fmt.Errorf("%w: %w", ErrRevocationFailed, decErr)
+			} else if sess.Grant.RefreshToken == "" {
+				out.Revocation = LogoutRevokeNoToken
+			} else {
 				refreshToken = sess.Grant.RefreshToken
-			case errors.Is(getErr, credstore.ErrNotFound):
-				if hadLocal && local.RefreshToken != "" {
-					refreshToken = local.RefreshToken
-				} else {
-					out.Revocation = LogoutRevokeNoSession
-				}
-			default:
-				out.Revocation = LogoutRevokeLookupFailed
-				revokeErr = fmt.Errorf("%w: %w", ErrRevocationFailed, fmt.Errorf("%w: %w", ErrStoreUnavailable, getErr))
 			}
-			return nil
-		})
-		if readErr != nil {
+		case errors.Is(getErr, credstore.ErrNotFound):
+			if hadLocal && local.RefreshToken != "" {
+				refreshToken = local.RefreshToken
+			} else {
+				out.Revocation = LogoutRevokeNoSession
+			}
+		default:
 			out.Revocation = LogoutRevokeLookupFailed
-			revokeErr = fmt.Errorf("%w: %w", ErrRevocationFailed, fmt.Errorf("%w: %w", ErrStoreUnavailable, readErr))
+			revokeErr = fmt.Errorf("%w: %w", ErrRevocationFailed, fmt.Errorf("%w: %w", ErrStoreUnavailable, getErr))
 		}
 	}
 
@@ -594,29 +586,37 @@ func (m *Manager) Logout(ctx context.Context, revoke bool) (LogoutOutcome, error
 		}
 	}
 
-	// Phase 3: always attempt local removal under the lock with its own store timeout.
-	delLockErr := m.runLockedStore(ctx, m.storeTimeout, func() error {
+	// Phase 3: always attempt local removal under a bounded session lock. The worker returns a
+	// private result over a channel so only the caller assembles LogoutOutcome and errors.
+	type deleteResult struct {
+		local string
+		err   error
+	}
+	delRes, delLockErr := runLockedStoreValue(ctx, m.lockPath, m.storeTimeout, func() (deleteResult, error) {
 		removed, delErr := m.store.Delete(m.key)
 		if delErr != nil {
-			out.Local = LogoutLocalFailed
-			deleteErr = fmt.Errorf("%w: %w", ErrStoreUnavailable, delErr)
-			return nil
+			return deleteResult{
+				local: LogoutLocalFailed,
+				err:   fmt.Errorf("%w: %w", ErrStoreUnavailable, delErr),
+			}, nil
 		}
 		if _, verifyErr := m.store.Get(m.key); !errors.Is(verifyErr, credstore.ErrNotFound) {
-			out.Local = LogoutLocalFailed
-			deleteErr = fmt.Errorf("%w: delete verification failed", ErrStoreUnavailable)
-			return nil
+			return deleteResult{
+				local: LogoutLocalFailed,
+				err:   fmt.Errorf("%w: delete verification failed", ErrStoreUnavailable),
+			}, nil
 		}
 		if removed {
-			out.Local = LogoutLocalRemoved
-		} else {
-			out.Local = LogoutLocalNone
+			return deleteResult{local: LogoutLocalRemoved}, nil
 		}
-		return nil
+		return deleteResult{local: LogoutLocalNone}, nil
 	})
 	if delLockErr != nil {
 		out.Local = LogoutLocalFailed
 		deleteErr = fmt.Errorf("%w: %w", ErrStoreUnavailable, delLockErr)
+	} else {
+		out.Local = delRes.local
+		deleteErr = delRes.err
 	}
 
 	return out, errors.Join(revokeErr, deleteErr)
@@ -643,39 +643,52 @@ func (m *Manager) writeVerifiedPayload(payload string) error {
 	return nil
 }
 
-// runLockedStore acquires the file lock and transfers unlock ownership to the worker goroutine so
-// a caller timeout or cancellation never releases the lock before the store operation finishes.
+// runLockedStore acquires the file lock within wait and transfers unlock ownership to the worker
+// goroutine so a caller timeout or cancellation never releases the lock before the store operation finishes.
 func (m *Manager) runLockedStore(ctx context.Context, wait time.Duration, fn func() error) error {
-	unlock, err := lockSession(ctx, m.lockPath)
-	if err != nil {
-		return err
+	_, err := runLockedStoreValue(ctx, m.lockPath, wait, func() (struct{}, error) {
+		return struct{}{}, fn()
+	})
+	return err
+}
+
+// runLockedStoreValue bounds both lock acquisition and fn execution to wait and transfers unlock
+// ownership to the worker goroutine. The worker returns a private value through a channel so
+// caller and worker never share mutable outcome state across a timeout.
+func runLockedStoreValue[T any](ctx context.Context, lockPath string, wait time.Duration, fn func() (T, error)) (T, error) {
+	var zero T
+	lockCtx := ctx
+	var cancel context.CancelFunc
+	if wait > 0 {
+		lockCtx, cancel = context.WithTimeout(ctx, wait)
+		defer cancel()
 	}
-	done := make(chan error, 1)
+	unlock, err := lockSession(lockCtx, lockPath)
+	if err != nil {
+		if wait > 0 && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return zero, credstore.ErrGivenUp
+		}
+		return zero, err
+	}
+	type result struct {
+		val T
+		err error
+	}
+	done := make(chan result, 1)
 	go func() {
 		defer func() {
 			if uErr := unlock(); uErr != nil {
 				return
 			}
 		}()
-		done <- fn()
+		v, fnErr := fn()
+		done <- result{val: v, err: fnErr}
 	}()
-	if wait <= 0 {
-		select {
-		case err := <-done:
-			return err
-		case <-ctx.Done():
-			return credstore.ErrGivenUp
-		}
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
 	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return credstore.ErrGivenUp
-	case <-timer.C:
-		return credstore.ErrGivenUp
+	case r := <-done:
+		return r.val, r.err
+	case <-lockCtx.Done():
+		return zero, credstore.ErrGivenUp
 	}
 }
 

@@ -1364,3 +1364,299 @@ func TestCloudflareAccessPrefersUnsavedLocalGrant(t *testing.T) {
 		}
 	})
 }
+
+type deleteBlockingStore struct {
+	*credtest.Memory
+	onDelete func()
+}
+
+func (s *deleteBlockingStore) Delete(k credstore.Key) (bool, error) {
+	if s.onDelete != nil {
+		s.onDelete()
+	}
+	return s.Memory.Delete(k)
+}
+
+func TestCloudflareLogoutLateWorkerReleaseHasNoDataRace(t *testing.T) {
+	t.Run("late-delete-after-timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := credtest.NewMemory()
+			dir := t.TempDir()
+			now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+			scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+			client := newTestClient(t, "http://127.0.0.1:18787", "client-late-del")
+			client.now = func() time.Time { return now }
+			raw, err := encodeSession(Session{
+				Version:  sessionVersion,
+				ClientID: "client-late-del",
+				Grant: Grant{
+					AccessToken:  "access-late-del",
+					RefreshToken: "refresh-late-del",
+					Scopes:       scopes,
+					IssuedAt:     now,
+					ExpiresAt:    now.Add(time.Hour),
+				},
+			}, ServiceName("prod", "client-late-del"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Set(sessionKey, raw); err != nil {
+				t.Fatal(err)
+			}
+
+			delStarted := make(chan struct{})
+			releaseDel := make(chan struct{})
+			var once sync.Once
+			blocked := &deleteBlockingStore{
+				Memory: store,
+				onDelete: func() {
+					once.Do(func() { close(delStarted) })
+					<-releaseDel
+				},
+			}
+			mgr, err := NewManager(client, blocked, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr.now = func() time.Time { return now }
+
+			// Release the blocked Delete on a separate timer just after the store timeout so
+			// there is no happens-before edge between the caller's timeout path and the worker.
+			releaseTimer := time.AfterFunc(mgr.storeTimeout+time.Nanosecond, func() {
+				close(releaseDel)
+			})
+			defer releaseTimer.Stop()
+
+			out, err := mgr.Logout(context.Background(), false)
+			if !errors.Is(err, ErrStoreUnavailable) || out.Local != LogoutLocalFailed {
+				<-releaseDel
+				synctest.Wait()
+				t.Fatalf("got out=%+v err=%v, want Local=failed + ErrStoreUnavailable", out, err)
+			}
+			// Wait for the late worker to unblock and finish so -race detects any unsynchronized writes.
+			<-delStarted
+			<-releaseDel
+			synctest.Wait()
+		})
+	})
+
+	t.Run("late-lookup-after-timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := credtest.NewMemory()
+			dir := t.TempDir()
+			now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+			scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+			client := newTestClient(t, "http://127.0.0.1:18787", "client-late-get")
+			client.now = func() time.Time { return now }
+			raw, err := encodeSession(Session{
+				Version:  sessionVersion,
+				ClientID: "client-late-get",
+				Grant: Grant{
+					AccessToken:  "access-late-get",
+					RefreshToken: "refresh-late-get",
+					Scopes:       scopes,
+					IssuedAt:     now,
+					ExpiresAt:    now.Add(time.Hour),
+				},
+			}, ServiceName("prod", "client-late-get"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Set(sessionKey, raw); err != nil {
+				t.Fatal(err)
+			}
+
+			getStarted := make(chan struct{})
+			releaseGet := make(chan struct{})
+			var getCount atomic.Int32
+			blocked := &getBlockingStore{
+				Memory: store,
+				onGet: func() {
+					// Block only the first Get (the revocation token lookup); allow delete verification Get to finish.
+					if getCount.Add(1) == 1 {
+						close(getStarted)
+						<-releaseGet
+					}
+				},
+			}
+			mgr, err := NewManager(client, blocked, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr.now = func() time.Time { return now }
+
+			// Release the blocked Get on a separate timer just after the store timeout so
+			// the late lookup worker runs without synchronization against the caller.
+			releaseTimer := time.AfterFunc(mgr.storeTimeout+time.Nanosecond, func() {
+				close(releaseGet)
+			})
+			defer releaseTimer.Stop()
+
+			out, err := mgr.Logout(context.Background(), true)
+			if !errors.Is(err, ErrRevocationFailed) || out.Revocation != LogoutRevokeLookupFailed {
+				<-releaseGet
+				synctest.Wait()
+				t.Fatalf("got out=%+v err=%v, want Revocation=lookup_failed + ErrRevocationFailed", out, err)
+			}
+			if out.Local != LogoutLocalRemoved {
+				<-releaseGet
+				synctest.Wait()
+				t.Fatalf("got Local=%q, want removed", out.Local)
+			}
+			<-getStarted
+			<-releaseGet
+			synctest.Wait()
+		})
+	})
+}
+
+func TestCloudflareLogoutBlockedLookupDoesNotHangDeletion(t *testing.T) {
+	t.Run("permanently-blocked-lookup-still-deletes-locally", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := credtest.NewMemory()
+			dir := t.TempDir()
+			now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+			scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+			client := newTestClient(t, "http://127.0.0.1:18787", "client-blocked-lookup")
+			client.now = func() time.Time { return now }
+			raw, err := encodeSession(Session{
+				Version:  sessionVersion,
+				ClientID: "client-blocked-lookup",
+				Grant: Grant{
+					AccessToken:  "access-bl",
+					RefreshToken: "refresh-bl",
+					Scopes:       scopes,
+					IssuedAt:     now,
+					ExpiresAt:    now.Add(time.Hour),
+				},
+			}, ServiceName("prod", "client-blocked-lookup"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Set(sessionKey, raw); err != nil {
+				t.Fatal(err)
+			}
+
+			releaseGet := make(chan struct{})
+			defer func() {
+				close(releaseGet)
+				synctest.Wait()
+			}()
+			var getCount atomic.Int32
+			blocked := &getBlockingStore{
+				Memory: store,
+				onGet: func() {
+					if getCount.Add(1) == 1 {
+						<-releaseGet
+					}
+				},
+			}
+			mgr, err := NewManager(client, blocked, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr.now = func() time.Time { return now }
+
+			// Caller uses context.Background() and does NOT releaseGet until Logout has returned!
+			out, err := mgr.Logout(context.Background(), true)
+			if !errors.Is(err, ErrRevocationFailed) || out.Revocation != LogoutRevokeLookupFailed {
+				t.Fatalf("out=%+v err=%v, want Revocation=lookup_failed + ErrRevocationFailed", out, err)
+			}
+			if out.Local != LogoutLocalRemoved {
+				t.Fatalf("out.Local = %q, want removed", out.Local)
+			}
+			if store.Len() != 0 {
+				t.Fatalf("store still holds %d entries after logout", store.Len())
+			}
+		})
+	})
+
+	t.Run("blocked-lookup-and-blocked-delete-returns-bounded-failure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := credtest.NewMemory()
+			dir := t.TempDir()
+			now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+			client := newTestClient(t, "http://127.0.0.1:18787", "client-blocked-both")
+			client.now = func() time.Time { return now }
+
+			release := make(chan struct{})
+			defer func() {
+				close(release)
+				synctest.Wait()
+			}()
+			blocked := &deleteBlockingStore{
+				Memory: store,
+				onDelete: func() {
+					<-release
+				},
+			}
+			bothBlocked := &getBlockingStore{
+				Memory: store,
+				onGet: func() {
+					<-release
+				},
+			}
+			// Combine blocked Get and blocked Delete.
+			combined := &dualBlockingStore{get: bothBlocked, del: blocked}
+			mgr, err := NewManager(client, combined, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr.now = func() time.Time { return now }
+
+			out, err := mgr.Logout(context.Background(), true)
+			if !errors.Is(err, ErrRevocationFailed) || !errors.Is(err, ErrStoreUnavailable) {
+				t.Fatalf("out=%+v err=%v, want both ErrRevocationFailed and ErrStoreUnavailable", out, err)
+			}
+			if out.Revocation != LogoutRevokeLookupFailed || out.Local != LogoutLocalFailed {
+				t.Fatalf("out=%+v, want lookup_failed + local failed", out)
+			}
+		})
+	})
+
+	t.Run("lock-held-bounds-delete", func(t *testing.T) {
+		store := credtest.NewMemory()
+		dir := t.TempDir()
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+		client := newTestClient(t, "http://127.0.0.1:18787", "client-lock-held")
+		client.now = func() time.Time { return now }
+		mgr, err := NewManager(client, store, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.now = func() time.Time { return now }
+		mgr.storeTimeout = 100 * time.Millisecond
+
+		unlock, err := lockSession(context.Background(), mgr.lockPath)
+		if err != nil {
+			t.Fatalf("lockSession: %v", err)
+		}
+		defer func() {
+			if uErr := unlock(); uErr != nil {
+				t.Errorf("unlock: %v", uErr)
+			}
+		}()
+
+		out, err := mgr.Logout(context.Background(), false)
+		if !errors.Is(err, ErrStoreUnavailable) || out.Local != LogoutLocalFailed {
+			t.Fatalf("out=%+v err=%v, want Local=failed + ErrStoreUnavailable", out, err)
+		}
+	})
+}
+
+type dualBlockingStore struct {
+	get *getBlockingStore
+	del *deleteBlockingStore
+}
+
+func (s *dualBlockingStore) Name() string                        { return s.get.Name() }
+func (s *dualBlockingStore) Get(k credstore.Key) (string, error) { return s.get.Get(k) }
+func (s *dualBlockingStore) Set(k credstore.Key, v string) error { return s.get.Set(k, v) }
+func (s *dualBlockingStore) Delete(k credstore.Key) (bool, error) {
+	return s.del.Delete(k)
+}
