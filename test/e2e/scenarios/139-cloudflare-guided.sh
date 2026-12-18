@@ -296,8 +296,8 @@ setup_admin "$ENVN" "$work/setup-bootstrap.out" || die "capture bootstrap admin 
 mkdir -m 700 "$work/setup-oauth" || die "isolate setup login"
 export KEDGR_E2E_CLOUDFLARE_STATE_DIR="$work/setup-oauth"
 cat >"$work/setup-signin.json" <<'JSON'
-[{"wait_text":"Choose [1-3]:","timeout":"100s"},{"type":"1"},{"keys":["enter"]},
- {"wait_text":"Create and install this credential?","timeout":"60s"},{"type":"y"},{"keys":["enter"]},
+[{"wait_text":"Choose [1-3]:","timeout":"100s"},{"snapshot":"choice"},{"type":"1"},{"keys":["enter"]},
+ {"wait_text":"Create and install this credential?","timeout":"60s"},{"snapshot":"preview"},{"type":"y"},{"keys":["enter"]},
  {"wait_text":"Cloudflare connected.","timeout":"60s"},{"wait_text":"deploy every app in depends_on order"},{"expect_exit":0},{"snapshot":"complete"}]
 JSON
 jq -n --arg value "$KEDGR_CF139_MANUAL_VALUE" '[{wait_text:"Choose [1-3]:",timeout:"100s"},{type:"2"},{keys:["enter"]},
@@ -307,6 +307,25 @@ cat >"$work/setup-later.json" <<'JSON'
 [{"wait_text":"Choose [1-3]:","timeout":"100s"},{"type":"3"},{"keys":["enter"]},
  {"wait_text":"set the secrets still missing (CF_TOKEN):"},{"expect_exit":0},{"snapshot":"complete"}]
 JSON
+setup_failure() {
+  local mode=$1 frame
+  mkdir -p "$LOG/cloudflare-setup-$mode-failure" || return 1
+  grep '^tuidriver:' "$work/setup-$mode-driver.log" |
+    sed -E 's/bty\.[A-Za-z0-9._-]+/[redacted]/g; s/[0-9A-Fa-f]{32,}/[redacted]/g' >"$LOG/cloudflare-setup-$mode-failure/driver.txt" || :
+  for frame in "$work/setup-$mode"/*.txt; do
+    [ -f "$frame" ] || continue
+    awk '
+      /^(ok|changed|would_change|skipped|failed|[|\/\\-]) +(connect|check|docker|swarm|network|user|binary|trivy|key|token|config|service|cli_config|cli_token|verify|cli_key)( |$)/ {print $1,$2;next}
+      /^admin token for / {print "admin token shown";next}
+      /^(secrets|next steps):$/ {print;next}
+      /Choose \[1-3\]:/ {print "Cloudflare choice shown";next}
+      /Create and install this credential\?/ {print "Cloudflare consent shown";next}
+      /Cloudflare connected\./ {print "Cloudflare connected";next}
+      /^(stored|skipped) CF_TOKEN/ {print $1,"CF_TOKEN"}
+    ' "$frame" >>"$LOG/cloudflare-setup-$mode-failure/steps.txt" || return 1
+  done
+  die "interactive $mode setup failed" "see cloudflare-setup-$mode-failure"
+}
 for mode in signin saved manual later; do
   en="$ENVN-setup-$mode"
   mkdir -p "$work/$en" || die "create setup manifest directory"
@@ -314,7 +333,7 @@ for mode in signin saved manual later; do
   script="$work/setup-$mode.json"; if [ "$mode" = saved ]; then script="$work/setup-signin.json"; fi
   CI= "$TUI_BIN" --command "$CF_CLI_BIN setup -e $en --host ops@$server --listen $ip:7710 --manifest-dir $work/$en --config $setup_cfg" \
     --size 300x100 --script "$script" --out "$work/setup-$mode" --timeout 180s \
-    --env "PATH=$work/browser-bin:$PATH" --redact-env KEDGR_CF139_MANUAL_VALUE >"$work/setup-$mode-driver.log" 2>&1 || die "interactive $mode setup failed" "terminal driver did not complete"
+    --env "PATH=$work/browser-bin:$PATH" --redact-env KEDGR_CF139_MANUAL_VALUE >"$work/setup-$mode-driver.log" 2>&1 || setup_failure "$mode"
   screen="$work/setup-$mode/complete.txt"
   setup_admin "$en" "$screen" || die "capture activated setup credential"
   if [ "$mode" = signin ] || [ "$mode" = saved ]; then
