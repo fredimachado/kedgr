@@ -275,8 +275,10 @@ func printFlagSetHelp(fs *flag.FlagSet, out io.Writer, usage string) {
 }
 
 const setupCloudflareHelp = `
-Missing Cloudflare account or API-token-secret fields print the overlay file
-and a manifest snippet, then stop before activation. Fix the manifest and retry.
+With an otherwise valid manifest missing Cloudflare account_id or
+api_token_secret, setup prints the overlay file and a snippet, then stops
+before activation. Other failures, including missing or invalid connector
+images, keep ordinary validation guidance. Fix the manifest and retry.
 After successful activation, an interactive Cloudflare secrets guide uses the
 newly activated server. It offers Sign in with Cloudflare, Enter an existing
 API token, or Configure later. Sign-in uses cloudflare connect's preview,
@@ -295,7 +297,10 @@ The same choices apply with NAME when it names that missing ingress secret.
 A manifest and verified agent inventory are required; registry flags, conflicts
 and incompatible declared-secret decisions keep their existing flow.
 Sign-in uses cloudflare connect's preview, consent and approval. A usable saved
-session skips the browser. Configure later leaves the secret missing; exit is 1.
+session skips the browser. Configure later leaves the secret missing.
+With NAME, Configure later exits 1 without storing a value. Without NAME, the
+guide continues and exits 1 if traversal completes with unmet needs.
+A held request stops the guide with exit 3, even after Configure later.
 CI, --json, --dry-run, redirected output and nonterminal input suppress the
 Cloudflare choices and browser authorization. Named writes retain their hidden
 token prompt when stdin is a terminal. For unattended writes, pipe a one-line

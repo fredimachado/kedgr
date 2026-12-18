@@ -37,8 +37,10 @@ Flags:
   --verbose               Print setup commands and exit statuses to stderr
   -h, --help              Show this help
 
-Missing Cloudflare account or API-token-secret fields print the overlay file
-and a manifest snippet, then stop before activation. Fix the manifest and retry.
+With an otherwise valid manifest missing Cloudflare account_id or
+api_token_secret, setup prints the overlay file and a snippet, then stops
+before activation. Other failures, including missing or invalid connector
+images, keep ordinary validation guidance. Fix the manifest and retry.
 After successful activation, an interactive Cloudflare secrets guide uses the
 newly activated server. It offers Sign in with Cloudflare, Enter an existing
 API token, or Configure later. Sign-in uses cloudflare connect's preview,

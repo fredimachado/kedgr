@@ -419,7 +419,11 @@ guide below. Removal and failed activation never run it. Configure later keeps
 missing-secret next steps. A held or uncertain Cloudflare installation keeps
 setup successful but stops secret writes. Follow its recovery command first,
 then finish the other missing secrets it names, including skipped and unvisited
-ones. Keep any explicit `--config <config-file>` in recovery commands;
+ones. Other failures with recovery instructions, including failed candidate
+verification, also print recovery and outstanding ordinary-secret steps instead
+of generic manual secret commands. Failures without recovery instructions keep
+manual next steps. Neither changes setup's successful exit status.
+Keep any explicit `--config <config-file>` in recovery commands;
 `cloudflare connect --resume` does not accept `--manifest-dir`. The admin-token
 contract below is unchanged. Cloudflare credentials do not belong in reports,
 SSH commands or session diagnostics.
@@ -435,7 +439,9 @@ consent, candidate checks, installation and approval as `kedgr cloudflare connec
 a usable saved session skips the browser. Ask the person to choose and consent
 in their own terminal. Manual entry keeps the hidden prompt and checks.
 Configure later leaves the need unmet. The nameless guide continues and exits 1
-while anything remains missing; the named request exits 1 without storing a value.
+if traversal completes with unmet needs. A held request stops it with exit 3,
+even after an earlier Configure later choice. A named Configure later request
+exits 1 without storing a value.
 See the [secrets guide](../../docs/user-guide.md#cloudflare-choices-in-the-secrets-guide)
 and the existing [Cloudflare lifecycle instructions](../../docs/user-guide.md#managed-cloudflare-credentials).
 
@@ -443,7 +449,8 @@ CI, `--json`, `--dry-run`, redirected output and nonterminal input suppress the
 Cloudflare choices and browser authorization. A named write with terminal stdin
 still has its existing hidden prompt. For unattended named writes, have the
 person's secret source pipe a one-line token into the command, or use
-`kedgr cloudflare connect` with a saved login, preview and explicit confirmation.
+`kedgr cloudflare connect` with a saved login and a reviewed preview. Supply
+`--confirm <project>/<env>` matching that preview's exact target.
 One trailing LF or CRLF is accepted; multiline input is refused. Do not collect
 the value in chat. A managed credential needs `kedgr cloudflare rotate` to replace
 it. To switch to manual entry, remove its ingress dependencies, disconnect it
