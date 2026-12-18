@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -753,5 +754,40 @@ func TestWriteCloudflareAttemptSyncsDirectoryAndBlocksCreate(t *testing.T) {
 	}
 	if len(synced) < 2 || synced[len(synced)-1] != attemptDir {
 		t.Fatalf("expected parent and attempt directory synced, got %v", synced)
+	}
+}
+
+func TestConnectRefusesDependencyDriftAfterConfirmation(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	oldConfirm := cloudflareConfirmFunc
+	t.Cleanup(func() { cloudflareConfirmFunc = oldConfirm })
+	cloudflareConfirmFunc = func(context.Context, io.Writer, string, string) (bool, error) {
+		// Change ONLY Dependencies while waiting for confirmation; mode, revision, and zones stay identical.
+		agent.mu.Lock()
+		agent.credential.Dependencies = []string{"connector"}
+		agent.mu.Unlock()
+		return true, nil
+	}
+
+	beforeCalls := len(fake.Calls())
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+	if code != 1 || !strings.Contains(errs.String(), "changed after confirmation") {
+		t.Fatalf("dependency drift exit=%d err=%q, want exit 1 with drift refusal", code, errs.String())
+	}
+	for _, call := range fake.Calls()[beforeCalls:] {
+		if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
+			t.Fatalf("dependency drift mutated provider: %+v", call)
+		}
+	}
+	agent.mu.Lock()
+	posts := len(agent.secretPosts)
+	agent.mu.Unlock()
+	if posts != 0 {
+		t.Fatalf("dependency drift sent %d secret POSTs", posts)
 	}
 }

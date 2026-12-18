@@ -152,7 +152,8 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		freshStatus.Revision != target.status.Revision ||
 		freshStatus.Mode != target.status.Mode ||
 		(target.status.SecretName != "" && freshStatus.SecretName != target.status.SecretName) ||
-		!slices.Equal(freshStatus.RequiredZoneIDs, target.status.RequiredZoneIDs) ||
+		!sameSortedStrings(freshStatus.Dependencies, target.status.Dependencies) ||
+		!sameSortedStrings(freshStatus.RequiredZoneIDs, target.status.RequiredZoneIDs) ||
 		freshStatus.Current != nil ||
 		freshStatus.Previous != nil {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{}),
@@ -435,6 +436,17 @@ func validateInstallChecksOK(tokenID, accountID string, zoneIDs []string, checks
 		}
 	}
 	return hasVerify && hasTunnel && len(seenZones) == len(zoneIDs)
+}
+
+func sameSortedStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ca := slices.Clone(a)
+	cb := slices.Clone(b)
+	slices.Sort(ca)
+	slices.Sort(cb)
+	return slices.Equal(ca, cb)
 }
 
 func redactCloudflareText(text string, secrets ...string) string {
