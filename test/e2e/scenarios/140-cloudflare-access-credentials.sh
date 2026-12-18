@@ -471,6 +471,12 @@ apps:
         port: 80
         hostnames: [$nodns_host]
         access: team
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
 YML
 "$CF_CLI_BIN" context link --manifest-dir "$nodns_dir/.kedgr" --config "$cfg" >/dev/null || die "link nodns project"
 step5_out=$(CI= PATH="$work/browser-bin:$PATH" "$CF_CLI_BIN" cloudflare connect --context "$nodns_proj/$nodns_env" --config "$cfg" --confirm "$nodns_proj/$nodns_env" --json 2>"$work/step5.err") || die "step 5 DNS-off connect failed" "$(cat "$work/step5.err")"
