@@ -375,8 +375,8 @@ func TestAccessMembershipRemovalRevokesAllUsers(t *testing.T) {
 			t.Errorf("application step %+v, want a rebind of %s", s, apiA.ID)
 		}
 		for _, s := range work.Access.Policies {
-			if s.Live != nil && s.Live.ID == family.ID && s.Action != accessKeep {
-				t.Errorf("rebind changed family: %+v", s)
+			if s.Live != nil && s.Live.ID == family.ID && s.Action == accessUpdate {
+				t.Errorf("rebind updated family: %+v", s)
 			}
 		}
 		var expect []string
@@ -495,8 +495,9 @@ func TestAccessRollbackCreatesOnlyMissingPolicy(t *testing.T) {
 		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "rollback", Kind: "rollback", App: "api"}}); op.State != "succeeded" {
 			t.Fatalf("rollback %s: %s", op.State, op.Err)
 		}
-		// The rebind from family {a} to ops removes a, so the application's users log in again.
-		if got := writesSince(f, n); !slices.Equal(got, []string{"policy_create", "app_update", "revoke_tokens"}) {
+		// The rebind from family {a} to ops removes a, so the application's users log in again. family, which no binding uses
+		// any longer, goes after the rebind.
+		if got := writesSince(f, n); !slices.Equal(got, []string{"policy_create", "app_update", "revoke_tokens", "policy_delete"}) {
 			t.Errorf("rollback wrote %q", got)
 		}
 		if ops := livePolicy(t, f, "ops"); !reflect.DeepEqual(describeIncludes(ops.Include), []string{"email:c@example.com", "email:d@example.com"}) {

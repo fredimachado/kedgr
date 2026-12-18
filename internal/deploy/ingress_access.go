@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"slices"
 	"sort"
 	"strings"
@@ -50,7 +52,8 @@ type accessPolicyStep struct {
 	Attached []string
 }
 
-// accessAppStep is the work for the Access application of one protected hostname.
+// accessAppStep is the work for the Access application of one hostname: a protected one, a public one that loses its
+// protection, or a dropped one that the pass stops publishing.
 type accessAppStep struct {
 	Want     RouteWant
 	Action   accessAction
@@ -58,6 +61,9 @@ type accessAppStep struct {
 	Live     *cloudflare.AccessApp
 	Policy   string
 	Session  string
+	// Dropped marks a hostname the pass no longer publishes. Its rule is not guarded or unguarded here: an owned rule
+	// goes, and a released one keeps its guard, so it fails closed.
+	Dropped bool
 }
 
 // accessRevocation is an application whose users must log in again. Policy names the narrowed policy whose update
@@ -74,6 +80,8 @@ type accessWork struct {
 	Policies       []accessPolicyStep
 	Apps           []accessAppStep
 	Revoke         []accessRevocation
+	// Forget are the intents of the hostnames the pass drops. They go last, so a cleanup cut short is found again.
+	Forget []state.AccessIntent
 }
 
 // app returns the application step of hostname, if the work has one.
@@ -134,16 +142,109 @@ type accessPlanner struct {
 	settingsRead bool
 }
 
+// accessRecords is the environment's recorded Access state, read once per planning pass.
+type accessRecords struct {
+	apps     []state.AccessApplication
+	policies []state.AccessPolicy
+	intents  []state.AccessIntent
+}
+
+func (s *ingressSync) accessRecords(ctx context.Context) (accessRecords, error) {
+	var r accessRecords
+	var err error
+	if r.apps, err = s.c.Store.AccessApplications(ctx, ""); err != nil {
+		return r, err
+	}
+	if r.policies, err = s.c.Store.AccessPolicies(ctx); err != nil {
+		return r, err
+	}
+	r.intents, err = s.c.Store.AccessIntents(ctx, "")
+	return r, err
+}
+
+// accessMoved is the conflict of a pass whose account or tunnel is not the stored ingress's while the environment still
+// records Access objects or protection there. Those objects would be left behind, and their guards with the old tunnel.
+func (s *ingressSync) accessMoved(ctx context.Context, r accessRecords) (string, error) {
+	protected := slices.ContainsFunc(r.intents, func(i state.AccessIntent) bool { return i.Policy != "" })
+	if len(r.apps) == 0 && len(r.policies) == 0 && !protected {
+		return "", nil
+	}
+	st, err := s.c.Store.Ingress(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if st.AccountID != s.st.AccountID || st.TunnelName != s.st.TunnelName {
+		return "Cloudflare Access protection is managed in the current account and tunnel; remove it before changing them", nil
+	}
+	return "", nil
+}
+
 // planAccess reads the Access inventory when the pass needs it and decides the Access work for wants. It writes nothing.
-// A pass that needs no Access returns empty work. Reasons the work cannot be published come back as accessConflicts,
-// with the work planned so far.
+// A pass that needs no Access returns work that at most forgets the intents of dropped hostnames. Reasons the work cannot
+// be published come back as accessConflicts, with the work planned so far.
+//
+// A hostname is dropped when it is not wanted and removable lets the pass remove its route. Everything else the
+// environment records stays: a policy is cleaned up only when no want, no retained application and no retained
+// protected intent names it. The inventory is read from the sync's account, the stored one in removals, and afresh in
+// every pass; a pass with no protected want and nothing to clean up makes no Access request.
 func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removable func(state.IngressRoute) bool, replace bool) (accessWork, error) {
-	inv, err := s.accessInventory(ctx, wants, removable)
-	if err != nil || inv == nil {
+	records, err := s.accessRecords(ctx)
+	if err != nil {
 		return accessWork{}, err
 	}
-	p := &accessPlanner{s: s, id: s.c.id(), inv: *inv, replace: replace, session: accessSession(s.access),
+	if msg, err := s.accessMoved(ctx, records); err != nil || msg != "" {
+		if err != nil {
+			return accessWork{}, err
+		}
+		return accessWork{}, accessConflicts{msg}
+	}
+	wanted := map[string]bool{}
+	refs := map[string]bool{}
+	for _, w := range wants {
+		wanted[w.Hostname] = true
+		if w.Access != "" {
+			refs[w.Access] = true
+		}
+	}
+	dropped := func(host, app, role string) bool {
+		return !wanted[host] && removable(state.IngressRoute{Hostname: host, App: app, Role: role})
+	}
+	need := len(refs) > 0
+	var forget []state.AccessIntent
+	for _, i := range records.intents {
+		switch {
+		case wanted[i.Hostname]:
+		case dropped(i.Hostname, i.App, i.Role):
+			forget = append(forget, i)
+			need = need || i.Policy != ""
+		case i.Policy != "":
+			refs[i.Policy] = true
+		}
+	}
+	for _, row := range records.apps {
+		switch {
+		case row.AccountID != s.st.AccountID:
+		case wanted[row.Hostname] || dropped(row.Hostname, row.App, row.Role):
+			// A wanted hostname's application is kept, rebound or, once the hostname is public, ended.
+			need = true
+		default:
+			refs[row.Policy] = true
+		}
+	}
+	need = need || slices.ContainsFunc(records.policies, func(row state.AccessPolicy) bool { return row.AccountID == s.st.AccountID && !refs[row.Name] })
+	if !need {
+		return accessWork{Forget: forget}, nil
+	}
+	inv, err := s.cf.AccessInventory(ctx, s.st.AccountID)
+	if err != nil {
+		return accessWork{}, accessReadRefusal(err)
+	}
+	p := &accessPlanner{s: s, id: s.c.id(), inv: inv, replace: replace, session: accessSession(s.access),
 		policyRows: map[string]state.AccessPolicy{}, appRows: map[string]state.AccessApplication{}}
+	p.work.Forget = forget
 	if s.rollback {
 		// The session is environment-wide, so a rollback keeps the applied one rather than its release's (D7).
 		if p.session = s.st.AccessSession; p.session == "" {
@@ -157,20 +258,12 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 	if p.work.TeamName, err = inv.Organization.TeamName(); err != nil {
 		return accessWork{}, errAccessUnavailable
 	}
-	policies, err := s.c.Store.AccessPolicies(ctx)
-	if err != nil {
-		return accessWork{}, err
-	}
-	for _, row := range policies {
+	for _, row := range records.policies {
 		if row.AccountID == s.st.AccountID {
 			p.policyRows[row.Name] = row
 		}
 	}
-	apps, err := s.c.Store.AccessApplications(ctx, "")
-	if err != nil {
-		return accessWork{}, err
-	}
-	for _, row := range apps {
+	for _, row := range records.apps {
 		if row.AccountID == s.st.AccountID {
 			p.appRows[row.Hostname] = row
 		}
@@ -199,6 +292,12 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 			p.app(w, step)
 		}
 	}
+	for _, host := range sortedKeys(p.appRows) {
+		if row := p.appRows[host]; dropped(host, row.App, row.Role) {
+			p.drop(row)
+		}
+	}
+	p.cleanup(refs)
 	sort.SliceStable(p.work.Apps, func(i, j int) bool { return p.work.Apps[i].Want.Hostname < p.work.Apps[j].Want.Hostname })
 	p.conflicts = append(p.conflicts, p.work.sharedApplications()...)
 	p.attachments()
@@ -585,17 +684,63 @@ func (p *accessPlanner) app(w RouteWant, policy accessPolicyStep) {
 }
 
 // unprotect plans the end of protection for a public want whose hostname has a recorded application: its guard comes
-// off the rule. An application Kedgr owns is deleted and an adopted one released once the rule is public.
+// off the rule, and then the application is deleted or released.
 func (p *accessPlanner) unprotect(w RouteWant) {
-	row, ok := p.appRows[w.Hostname]
-	if !ok {
-		return
+	if row, ok := p.appRows[w.Hostname]; ok {
+		p.work.Apps = append(p.work.Apps, p.removal(w, row))
 	}
+}
+
+// drop plans the end of the recorded application of a hostname the pass stops publishing, after its rule and record.
+func (p *accessPlanner) drop(row state.AccessApplication) {
+	step := p.removal(RouteWant{Hostname: row.Hostname, App: row.App, Role: row.Role}, row)
+	step.Dropped = true
+	p.work.Apps = append(p.work.Apps, step)
+}
+
+// removal is the end of row's application: Kedgr deletes the one it created or took over while the live application at
+// the recorded ID still carries this environment's exact mark for the hostname. Any other is released untouched: one
+// Kedgr adopted, one that lost the mark or carries another's, and one the complete inventory no longer has.
+func (p *accessPlanner) removal(w RouteWant, row state.AccessApplication) accessAppStep {
 	step := accessAppStep{Want: w, Action: accessRelease, Previous: &row, Live: p.liveApp(row.AppID), Policy: row.Policy, Session: row.Session}
-	if row.Created {
+	if row.Created && p.stillOurs(row, step.Live) {
 		step.Action = accessDelete
 	}
-	p.work.Apps = append(p.work.Apps, step)
+	return step
+}
+
+// cleanup plans the end of every recorded policy that refs, the policies of the wants and of the retained bindings, does
+// not name. Kedgr deletes one it created that still carries its exact mark and that no live application uses once the
+// pass's deletions and rebinds are done. Any other is released untouched: an adopted one, one that lost the mark, one
+// another application still uses, and one the complete inventory no longer has. The one-time PIN login method is never
+// part of it.
+func (p *accessPlanner) cleanup(refs map[string]bool) {
+	leaving := map[string]bool{}
+	for _, a := range p.work.Apps {
+		if a.Live != nil && (a.Action == accessDelete || a.Action == accessUpdate || a.Action == accessTakeOver) {
+			// An update or takeover binds the application to its one declared policy, which refs names.
+			leaving[a.Live.ID] = true
+		}
+	}
+	for _, name := range sortedKeys(p.policyRows) {
+		if refs[name] {
+			continue
+		}
+		row := p.policyRows[name]
+		step := accessPolicyStep{Name: name, Action: accessRelease, Previous: &row, Live: p.livePolicy(row.PolicyID)}
+		if step.Live != nil && row.Created && step.Live.Name == cloudflare.AccessName(p.id, "policy", name) {
+			for _, a := range p.inv.Apps {
+				if usesPolicy(a, step.Live.ID) && !leaving[a.ID] {
+					step.Attached = append(step.Attached, a.ID)
+				}
+			}
+			slices.Sort(step.Attached)
+			if len(step.Attached) == 0 {
+				step.Action = accessDelete
+			}
+		}
+		p.work.Policies = append(p.work.Policies, step)
+	}
 }
 
 // attachments records, for each policy the work updates, the live applications that use it: a widening grants access to
@@ -708,9 +853,24 @@ func (w accessWork) decision(host string) string {
 	if step.Previous != nil {
 		before = step.Previous.Policy
 	}
+	adopted := step.Previous != nil && !step.Previous.Created
+	if step.Dropped {
+		switch {
+		case step.Action == accessDelete:
+			return host + ": Kedgr stops publishing it, then deletes its Access application"
+		case step.Live == nil && adopted:
+			return host + ": its adopted Access application is no longer in Cloudflare; Kedgr forgets it"
+		case step.Live == nil:
+			return host + ": its Access application is no longer in Cloudflare; Kedgr forgets it"
+		}
+		return host + ": Kedgr releases the existing Access application; it stays in Cloudflare and still controls access"
+	}
 	if step.Want.Access == "" {
 		if step.Action == accessRelease && step.Live == nil {
-			// The complete inventory lacks the adopted application: nothing guards the hostname once its rule is public.
+			// The complete inventory lacks the application: nothing guards the hostname once its rule is public.
+			if !adopted {
+				return host + " becomes public; its Access application is no longer in Cloudflare"
+			}
 			return host + " becomes public; its adopted Access application is no longer in Cloudflare"
 		}
 		if step.Action == accessRelease {
@@ -736,13 +896,26 @@ func (w accessWork) decision(host string) string {
 	return protection
 }
 
-// notes are the plan notes of the work: each policy it updates, which changes every hostname using it, then each hostname
-// whose users log in again, once, in hostname order. Member values stay out of them.
+// notes are the plan notes of the work: each policy it updates, which changes every hostname using it, and each policy it
+// deletes or releases, then each hostname whose users log in again, once, in hostname order. Member values stay out of
+// them.
 func (w accessWork) notes() []string {
 	var out []string
 	for _, p := range w.Policies {
-		if p.Action == accessUpdate {
+		switch {
+		case p.Action == accessUpdate:
 			out = append(out, "access policy "+p.Name+" changes for every hostname that uses it")
+		case p.Action == accessDelete:
+			out = append(out, "access policy "+p.Name+": Kedgr deletes it after its last application")
+		case p.Action != accessRelease:
+		case p.Live == nil:
+			out = append(out, "access policy "+p.Name+" is no longer in Cloudflare; Kedgr forgets it")
+		case !p.Previous.Created:
+			out = append(out, "access policy "+p.Name+": Kedgr releases the adopted policy; it stays in Cloudflare")
+		case len(p.Attached) > 0:
+			out = append(out, "access policy "+p.Name+" stays in Cloudflare: an Access application Kedgr does not delete still uses it")
+		default:
+			out = append(out, "access policy "+p.Name+" no longer carries Kedgr's name; Kedgr releases it and leaves it in Cloudflare")
 		}
 	}
 	seen := map[string]bool{}
@@ -936,7 +1109,8 @@ func (w accessWork) foreignGuard(want RouteWant, rules []cloudflare.Rule) bool {
 
 // recordAccessIntents records the Access decision of every want under the operation's lock: its policy, or an empty
 // policy for a public hostname. A pass whose wants are all public and none of whose hostnames has an intent records
-// nothing, so an environment that never used Access keeps no rows. Hostnames that are not wanted keep their intents.
+// nothing, so an environment that never used Access keeps no rows. Hostnames that are not wanted keep their intents here;
+// finishAccess forgets those of the hostnames a pass drops, after their cleanup.
 // Deploys, adoptions and rollbacks call it in publishIngress, Compose releases in finishComposePublish and ingress apply in
 // runIngress, each before its first Access or tunnel write. App removal (removeRoutes) and ingress removal
 // (runIngressRemoval) do not: they publish no protected hostname.
@@ -981,6 +1155,9 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 	policyIDs := map[string]string{}
 	for i := range work.Policies {
 		step := &work.Policies[i]
+		if step.Action == accessDelete || step.Action == accessRelease {
+			continue // Ending a policy no binding uses is the cleanup's work.
+		}
 		created := step.Previous == nil || step.Previous.Created
 		var live cloudflare.AccessPolicy
 		var err error
@@ -1107,12 +1284,12 @@ func (s *ingressSync) revoke(ctx context.Context, revocations []accessRevocation
 
 // guardedConfig is cfg with the connector guard of every Access decision in place: a protected hostname's rule requires
 // its application's audience, and a public hostname's rule loses a guard that required its recorded application's
-// audience. Other rules and fields are unchanged.
+// audience. A dropped hostname's released rule keeps its guard. Other rules and fields are unchanged.
 func (w accessWork) guardedConfig(cfg cloudflare.TunnelConfig) (cloudflare.TunnelConfig, error) {
 	out := cloudflare.TunnelConfig{Ingress: slices.Clone(cfg.Ingress), Extra: cfg.Extra}
 	for i, r := range out.Ingress {
 		step, ok := w.app(r.Hostname)
-		if r.Hostname == "" || r.Path != "" || !ok {
+		if r.Hostname == "" || r.Path != "" || !ok || step.Dropped {
 			continue
 		}
 		var guard *cloudflare.AccessGuard
@@ -1171,6 +1348,62 @@ func (s *ingressSync) recordSession(ctx context.Context) error {
 		return errIngressState
 	}
 	s.st = st
+	return nil
+}
+
+// accessRemoval reports whether the environment records an Access application or intent for app. A removal or deploy of
+// app must then publish, even with no route left: a cleanup cut short after the routes went leaves only these, and the
+// intents are what lead the next pass to the policies left behind.
+func (s *ingressSync) accessRemoval(ctx context.Context, app string) (bool, error) {
+	apps, err := s.c.Store.AccessApplications(ctx, app)
+	if err != nil {
+		return false, err
+	}
+	intents, err := s.c.Store.AccessIntents(ctx, app)
+	if err != nil {
+		return false, err
+	}
+	return len(apps) > 0 || len(intents) > 0, nil
+}
+
+// finishAccess ends what the pass stops using, once its rules and DNS records are settled: it deletes the applications it
+// planned to delete and releases the others, then deletes or releases the policies no retained binding uses, then
+// forgets the dropped hostnames' intents. Each row goes once its object is deleted or released, so a failure leaves the
+// rest recorded and the next run plans it again. A deletion Cloudflare answers with not found is done; any other failure,
+// a refused one included, stops with a fixed refusal and never counts as absence.
+func (s *ingressSync) finishAccess(ctx context.Context, work accessWork) error {
+	account := s.st.AccountID
+	for _, step := range work.Apps {
+		if step.Action != accessDelete && step.Action != accessRelease {
+			continue
+		}
+		if step.Action == accessDelete {
+			if err := s.cf.DeleteAccessApp(ctx, account, step.Live.ID); err != nil && !notFound(err) {
+				return accessWriteRefusal(accessApps, err)
+			}
+		}
+		if err := s.c.Store.DeleteAccessApplication(ctx, s.opID, step.Want.Hostname); err != nil {
+			return errIngressState
+		}
+	}
+	for _, step := range work.Policies {
+		if step.Action != accessDelete && step.Action != accessRelease {
+			continue
+		}
+		if step.Action == accessDelete {
+			if err := s.cf.DeleteAccessPolicy(ctx, account, step.Live.ID); err != nil && !notFound(err) {
+				return accessWriteRefusal(accessApps, err)
+			}
+		}
+		if err := s.c.Store.DeleteAccessPolicy(ctx, s.opID, step.Name); err != nil {
+			return errIngressState
+		}
+	}
+	for _, i := range work.Forget {
+		if err := s.c.Store.DeleteAccessIntent(ctx, s.opID, i.Hostname); err != nil {
+			return errIngressState
+		}
+	}
 	return nil
 }
 

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"kedgr/internal/api"
 	"net/http"
-	"slices"
 	"sort"
 	"strings"
 
@@ -56,37 +55,6 @@ func accessReadRefusal(err error) error {
 		return errAccessAppsPermission
 	}
 	return errAccessUnavailable
-}
-
-// accessInventory reads the account's Access configuration when this pass needs it: a wanted hostname references a
-// policy, or the store holds an Access application or a protected intent that the pass's removable scope covers. A
-// pass with neither makes no Access request and returns nil. It reads the stored account, so cleanup works after the
-// manifest drops its Access block. Every pass reads afresh; nothing is cached across passes or operations.
-func (s *ingressSync) accessInventory(ctx context.Context, wants []RouteWant, removable func(state.IngressRoute) bool) (*cloudflare.AccessInventory, error) {
-	need := slices.ContainsFunc(wants, func(w RouteWant) bool { return w.Access != "" })
-	if !need {
-		apps, err := s.c.Store.AccessApplications(ctx, "")
-		if err != nil {
-			return nil, err
-		}
-		intents, err := s.c.Store.AccessIntents(ctx, "")
-		if err != nil {
-			return nil, err
-		}
-		need = slices.ContainsFunc(apps, func(a state.AccessApplication) bool {
-			return removable(state.IngressRoute{Hostname: a.Hostname, App: a.App, Role: a.Role})
-		}) || slices.ContainsFunc(intents, func(i state.AccessIntent) bool {
-			return i.Policy != "" && removable(state.IngressRoute{Hostname: i.Hostname, App: i.App, Role: i.Role})
-		})
-	}
-	if !need {
-		return nil, nil
-	}
-	inv, err := s.cf.AccessInventory(ctx, s.st.AccountID)
-	if err != nil {
-		return nil, accessReadRefusal(err)
-	}
-	return &inv, nil
 }
 
 type IngressChange = api.IngressChange
@@ -282,6 +250,7 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 		}
 	}
 	kept := []IngressChange{}
+	shown := map[string]bool{}
 	for _, ch := range changes {
 		if dnsConflict[ch.Hostname] {
 			continue
@@ -292,15 +261,21 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 		if existing := rulesFor(cfg.Ingress, ch.Hostname); len(existing) > 0 {
 			rule = existing[0]
 		}
-		if w, ok := wantOf[ch.Hostname]; ok {
-			if ch.Route == "keep" && work.Access.guardWrite(w, rule) {
-				ch.Route, ch.Previous = "change", ch.Target
-			}
-			ch.Access = work.Access.decision(ch.Hostname)
+		if w, ok := wantOf[ch.Hostname]; ok && ch.Route == "keep" && work.Access.guardWrite(w, rule) {
+			ch.Route, ch.Previous = "change", ch.Target
 		}
+		ch.Access = work.Access.decision(ch.Hostname)
+		shown[ch.Hostname] = true
 		kept = append(kept, ch)
 	}
-	work.Plan = IngressPlan{Tunnel: s.st.TunnelName, TunnelID: s.st.TunnelID, DNS: s.st.DNS, Changes: kept, Conflicts: conflicts, Notes: work.Access.notes(), AccessDigest: work.Access.digest()}
+	notes := work.Access.notes()
+	for _, a := range work.Access.Apps {
+		// A dropped hostname whose route is already gone, after a cleanup cut short, has no change to carry its decision.
+		if a.Dropped && !shown[a.Want.Hostname] {
+			notes = append(notes, work.Access.decision(a.Want.Hostname))
+		}
+	}
+	work.Plan = IngressPlan{Tunnel: s.st.TunnelName, TunnelID: s.st.TunnelID, DNS: s.st.DNS, Changes: kept, Conflicts: conflicts, Notes: notes, AccessDigest: work.Access.digest()}
 	work.Config, work.DNS = merged, steps
 	return work, nil
 }
@@ -401,8 +376,8 @@ func (s *ingressSync) dnsRemoval(ctx context.Context, row state.IngressRoute) (d
 
 // apply writes the work of a plan. It prepares the Access objects of protected hostnames first, then writes the tunnel
 // configuration, with every guard in place, when it changed, then the DNS records and recorded routes of the wanted
-// hostnames, then the removals. It writes nothing when the plan has conflicts, and no route or record when Access
-// preparation fails.
+// hostnames, then the removals, and last the Access cleanup, so an application goes only after its rule and record are
+// settled. It writes nothing when the plan has conflicts, and no route or record when Access preparation fails.
 func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
 	plan, steps := work.Plan, work.DNS
 	if len(plan.Conflicts) > 0 {
@@ -501,7 +476,10 @@ func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
 			return errIngressState
 		}
 	}
-	return s.recordSession(ctx)
+	if err := s.recordSession(ctx); err != nil {
+		return err
+	}
+	return s.finishAccess(ctx, work.Access)
 }
 
 // ownership decides what Kedgr created for one wanted hostname: the rule, the record, and the comment the record had

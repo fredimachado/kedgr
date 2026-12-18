@@ -322,8 +322,9 @@ func ingressFailure(err error, fallback Refusal) string {
 	return string(fallback)
 }
 
-// publishScope reports whether a deploy of app must publish: the app declares hostnames, or Kedgr owns routes for it,
-// which may need removing. The connector app never publishes. It also returns the routes Kedgr owns for app.
+// publishScope reports whether a deploy of app must publish: the app declares hostnames, or Kedgr owns routes or Access
+// state for it, which may need removing. The connector app never publishes. It also returns the routes Kedgr owns for
+// app.
 func (c *Controller) publishScope(ctx context.Context, m manifest.Manifest, app string) (bool, []state.IngressRoute, error) {
 	if app == manifest.ConnectorAppName {
 		return false, nil, nil
@@ -335,7 +336,11 @@ func (c *Controller) publishScope(ctx context.Context, m manifest.Manifest, app 
 	if err != nil {
 		return false, nil, err
 	}
-	return hasHostnames(m.Apps[app]) || len(owned) > 0, owned, nil
+	if hasHostnames(m.Apps[app]) || len(owned) > 0 {
+		return true, owned, nil
+	}
+	access, err := (&ingressSync{c: c}).accessRemoval(ctx, app)
+	return access, owned, err
 }
 
 // heldRoles names the roles whose hostnames stay unpublished because managed ingress is not applied.

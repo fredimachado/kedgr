@@ -248,6 +248,7 @@ type removal struct {
 	retainedImage   []state.RetainedData    // retainedOnly: existing image retained_data rows to delete
 	retainedCompose []retainedComposeTarget // retainedOnly: compose project targets built directly from retained_data
 	routes          []state.IngressRoute
+	access          bool        // the app has recorded Access state to settle, with or without routes
 	site            composeSite // Compose apps: the server the project runs on
 }
 
@@ -389,13 +390,17 @@ func (c *Controller) removalImage(ctx context.Context, req Request, r *removal) 
 	return nil
 }
 
-// planRemovalRoutes plans removal or release of the app's stored routes and DNS records.
+// planRemovalRoutes plans removal or release of the app's stored routes and DNS records, and the end of its Access
+// applications and of the policies only they used. An app whose routes are gone still plans while it has Access state.
 func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *removal) error {
 	var err error
 	if r.routes, err = c.Store.IngressRoutes(ctx, app); err != nil {
 		return err
 	}
-	if len(r.routes) == 0 {
+	if r.access, err = (&ingressSync{c: c}).accessRemoval(ctx, app); err != nil {
+		return err
+	}
+	if len(r.routes) == 0 && !r.access {
 		return nil
 	}
 	sy, err := c.publishSync(ctx, manifest.Manifest{}, "", false)
@@ -832,7 +837,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 			volumeHosts[i] = host
 		}
 	}
-	if len(r.routes) > 0 {
+	if len(r.routes) > 0 || r.access {
 		if err := c.removeRoutes(ctx, opID, req.App, step); err != nil {
 			return state.Outcome{State: "failed", Err: ingressFailure(err, errIngressPublish)}
 		}
