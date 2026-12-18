@@ -173,7 +173,6 @@ try:
         "scopes": scopes,
         "accounts": [account],
         "account_fixtures": [{"id": account, "name": "Access E2E Account"}],
-        "zone_fixtures": [{"account_id": account, "name": "example.com"}],
     }
     req = urllib.request.Request(origin + "/_fake/oauth", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as resp:
