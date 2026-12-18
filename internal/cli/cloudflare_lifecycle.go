@@ -134,10 +134,13 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	}
 	res.Required = required
 
-	// Classify live agent GET checks (read access only).
+	// Classify live agent GET checks (read access only). Only an explicit refusal
+	// (or missing stored secret) counts as a missing right; invalid provider data
+	// leaves the right unchecked and records a fixed metadata discrepancy.
 	checkByKey := make(map[string]cloudflare.CapabilityCheck, len(st.Checks))
 	hasUnavailable := false
-	hasFailure := false
+	hasInvalid := false
+	hasRefusal := false
 	for _, ch := range st.Checks {
 		key := ch.Kind
 		if ch.Kind == "zone" {
@@ -146,10 +149,12 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		checkByKey[key] = ch
 		switch ch.State {
 		case "ok":
-		case "unavailable", "unchecked":
-			hasUnavailable = true
+		case "refused", "missing":
+			hasRefusal = true
+		case "invalid":
+			hasInvalid = true
 		default:
-			hasFailure = true
+			hasUnavailable = true
 		}
 	}
 	classifyRead := func(perm, checkKey string) {
@@ -161,10 +166,13 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		switch ch.State {
 		case "ok":
 			res.Verified = append(res.Verified, perm)
-		case "unavailable", "unchecked":
-			res.Unchecked = append(res.Unchecked, perm)
-		default:
+		case "refused", "missing":
 			res.Missing = append(res.Missing, perm)
+		case "invalid":
+			res.Unchecked = append(res.Unchecked, perm)
+			res.metadataDiscrepancies = append(res.metadataDiscrepancies, "verification returned inconsistent data: "+perm)
+		default:
+			res.Unchecked = append(res.Unchecked, perm)
 		}
 	}
 	classifyRead("token:verify", "verify")
@@ -187,7 +195,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 
 	prov := verifyManagedTokenWithOAuth(ctx, localAuth, cur, st.RequiredZoneIDs, needsDNS)
 	res.providerVerification = prov.state
-	res.metadataDiscrepancies = prov.metadataDiscrepancies
+	res.metadataDiscrepancies = append(res.metadataDiscrepancies, prov.metadataDiscrepancies...)
 	for _, perm := range writePerms {
 		switch prov.rights[perm] {
 		case rightPresent:
@@ -204,7 +212,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 
 	// Derive distinct management state and recovery steps.
 	switch {
-	case st.Previous != nil && (hasFailure || providerFailed):
+	case st.Previous != nil && (hasRefusal || hasInvalid || providerFailed):
 		res.Management = "active_replacement_verification_failed"
 		res.Recovery = append(res.Recovery, "verify replacement credential before retiring "+st.Previous.ID)
 	case st.Previous != nil && hasUnavailable:
@@ -216,7 +224,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	case pendingApprovalID != "":
 		res.Management = "pending_approval"
 		res.Recovery = append(res.Recovery, fmt.Sprintf("approve %s and run kedgr cloudflare connect --context %s --resume", pendingApprovalID, targetRef))
-	case hasFailure:
+	case hasRefusal:
 		res.Management = "credential_refused"
 		res.Recovery = append(res.Recovery, "kedgr cloudflare rotate --context "+targetRef)
 	case hasUnavailable:
@@ -225,7 +233,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	case prov.policyMismatch:
 		res.Management = "policy_mismatch"
 		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef)
-	case len(prov.metadataDiscrepancies) > 0:
+	case hasInvalid || len(res.metadataDiscrepancies) > 0:
 		res.Management = "metadata_mismatch"
 		if prov.statusNotActive {
 			res.Recovery = append(res.Recovery, "kedgr cloudflare rotate --context "+targetRef)

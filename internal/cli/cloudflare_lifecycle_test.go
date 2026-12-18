@@ -451,7 +451,7 @@ func TestCloudflareManualStatusReportsAppliedAccountID(t *testing.T) {
 func TestCloudflareStatusSeparatesPerRightDriftFromMetadataDiscrepancies(t *testing.T) {
 	const accountID = "acct-shop"
 
-	setupLive := func(t *testing.T, livePolicies []cftest.TokenPolicy, liveStatus string, liveExpiry *time.Time, recordedExpiry *time.Time, catalogFault bool) (string, *fakeConnectAgent, cloudflareEnvironmentResult) {
+	setupLive := func(t *testing.T, livePolicies []cftest.TokenPolicy, liveStatus string, liveExpiry *time.Time, recordedExpiry *time.Time, verifyState string, catalogFault bool) (string, *fakeConnectAgent, cloudflareEnvironmentResult) {
 		t.Helper()
 		agent := newFakeConnectAgent(t, "shop", "prod")
 		t.Setenv("KEDGR_ENV", "")
@@ -522,7 +522,7 @@ func TestCloudflareStatusSeparatesPerRightDriftFromMetadataDiscrepancies(t *test
 				CreatedAt: time.Now().UTC(),
 			},
 			Checks: []cloudflare.CapabilityCheck{
-				{Kind: "verify", ResourceID: tokID, State: "ok"},
+				{Kind: "verify", ResourceID: tokID, State: verifyState},
 				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
 				{Kind: "zone", ResourceID: realZone, State: "ok"},
 			},
@@ -552,7 +552,7 @@ func TestCloudflareStatusSeparatesPerRightDriftFromMetadataDiscrepancies(t *test
 				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.ZoneReadGroupID, Name: "Zone Read"}},
 				Resources:        map[string]string{"com.cloudflare.api.account.zone.<ZONE>": "*"},
 			},
-		}, "active", nil, nil, false)
+		}, "active", nil, nil, "ok", false)
 
 		if !slices.Contains(res.Verified, "tunnel:write") {
 			t.Fatalf("expected intact tunnel:write in Verified, got verified=%v missing=%v unchecked=%v", res.Verified, res.Missing, res.Unchecked)
@@ -565,7 +565,7 @@ func TestCloudflareStatusSeparatesPerRightDriftFromMetadataDiscrepancies(t *test
 		}
 	})
 
-	t.Run("expiry-only change keeps all write permissions verified and reports metadata discrepancy", func(t *testing.T) {
+	t.Run("expiry-only change with agent verify invalid keeps permissions non-missing and reports discrepancy", func(t *testing.T) {
 		future := time.Now().UTC().Add(30 * 24 * time.Hour).Truncate(time.Second)
 		cfg, _, res := setupLive(t, []cftest.TokenPolicy{
 			{
@@ -581,13 +581,19 @@ func TestCloudflareStatusSeparatesPerRightDriftFromMetadataDiscrepancies(t *test
 				},
 				Resources: map[string]string{"com.cloudflare.api.account.zone.<ZONE>": "*"},
 			},
-		}, "active", &future, nil, false)
+		}, "active", &future, nil, "invalid", false)
 
 		if !slices.Contains(res.Verified, "tunnel:write") || !slices.Contains(res.Verified, "dns:write") {
 			t.Fatalf("expiry-only change must keep write permissions verified: verified=%v missing=%v unchecked=%v", res.Verified, res.Missing, res.Unchecked)
 		}
 		if len(res.Missing) != 0 {
-			t.Fatalf("expiry-only change must not mark permissions missing: %v", res.Missing)
+			t.Fatalf("expiry-only change with verify:invalid must not mark any permission missing: %v", res.Missing)
+		}
+		if !slices.Contains(res.Unchecked, "token:verify") {
+			t.Fatalf("verify:invalid must classify token:verify as unchecked: unchecked=%v", res.Unchecked)
+		}
+		if res.Management == "credential_refused" || res.Management != "metadata_mismatch" {
+			t.Fatalf("Management = %q, want metadata_mismatch (not credential_refused)", res.Management)
 		}
 		code, js, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
 		if code != 0 || errs != "" {
@@ -598,8 +604,23 @@ func TestCloudflareStatusSeparatesPerRightDriftFromMetadataDiscrepancies(t *test
 			t.Fatalf("decode JSON: %v", err)
 		}
 		rawDisc, ok := doc["metadata_discrepancies"].([]any)
-		if !ok || len(rawDisc) == 0 || rawDisc[0] != "expiry_mismatch" {
-			t.Fatalf("expected metadata_discrepancies=[expiry_mismatch], got %v", doc["metadata_discrepancies"])
+		var discs []string
+		if ok {
+			for _, item := range rawDisc {
+				if s, ok := item.(string); ok {
+					discs = append(discs, s)
+				}
+			}
+		}
+		if !slices.Contains(discs, "expiry_mismatch") || !slices.ContainsFunc(discs, func(s string) bool { return strings.HasPrefix(s, "verification returned inconsistent data:") }) {
+			t.Fatalf("expected inconsistent-data and expiry_mismatch discrepancies, got %v", doc["metadata_discrepancies"])
+		}
+		code, txt, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg)
+		if code != 0 || errs != "" {
+			t.Fatalf("status text exit=%d err=%q", code, errs)
+		}
+		if strings.Contains(txt, "Missing") || strings.Contains(txt, "credential_refused") || !strings.Contains(txt, "verification returned inconsistent data:") {
+			t.Fatalf("unexpected text output for expiry-only verify:invalid:\n%s", txt)
 		}
 	})
 
@@ -615,7 +636,7 @@ func TestCloudflareStatusSeparatesPerRightDriftFromMetadataDiscrepancies(t *test
 				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.ZoneReadGroupID, Name: "Zone Read"}},
 				Resources:        map[string]string{"com.cloudflare.api.account.zone.<ZONE>": "*"},
 			},
-		}, "active", nil, nil, true)
+		}, "active", nil, nil, "ok", true)
 
 		if !slices.Contains(res.Verified, "tunnel:write") {
 			t.Fatalf("expected intact account right tunnel:write verified even without catalog, got verified=%v missing=%v unchecked=%v", res.Verified, res.Missing, res.Unchecked)
