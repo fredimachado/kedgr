@@ -333,6 +333,7 @@ func TestGuideInventoryFailureAndNothingMissingAskNothing(t *testing.T) {
 }
 
 func TestGuideRetriesARefusedCloudflareToken(t *testing.T) {
+	t.Setenv("CI", "")
 	fakeCloudflare(t, "right-token", "example.com")
 	reads := fakeTerminalLines(t, "2", "wrong-token", "right-token")
 	oldTTY, oldChoice := cloudflareIsTTY, cloudflareGuideReadChoice

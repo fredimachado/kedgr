@@ -17,14 +17,16 @@ cf_log="$LOG/cloudflare-guided-fake.log"
 started=""; fake_started=""; agent_changed=""
 die() { fail "$1" "${2:-}"; exit 1; }
 cleanup() {
+	local code=$?
 	if [ -n "$agent_changed" ]; then
 	  stop_agent >/dev/null 2>&1 || :
 	  cp "$work/agent.before" "$RUN/agent.json" || echo "could not restore agent configuration" >&2
-	  start_agent >/dev/null 2>&1 || echo "could not restart restored agent" >&2
+	  if [ "$code" -eq 0 ]; then start_agent >/dev/null 2>&1 || echo "could not restart restored agent" >&2; fi
 	fi
   if [ -n "$fake_started" ]; then stop_proc "$cf_pid" "$CF_BIN" || :; fi
   if [ -n "$started" ]; then bash "$fixture" rm "$server" >/dev/null 2>&1 || echo "could not remove setup fixture" >&2; fi
   rm -rf "$work"
+  exit "$code"
 }
 trap cleanup EXIT
 existing=$(d ps -aq --no-trunc --filter "name=^/${server}\$") || die "list SSH fixtures"
@@ -194,7 +196,7 @@ cat >"$work/signin.json" <<'JSON'
 JSON
 guide() {
   local name=$1 mode=$2 script=$3 en="$ENVN-$2" var="KEDGR_CF139_${2^^}_TOKEN"
-  "$TUI_BIN" --command "$CF_CLI_BIN secret set -e $en --project $PROJECT --config $cfg --manifest-dir $work/$en" \
+  CI= "$TUI_BIN" --command "$CF_CLI_BIN secret set -e $en --project $PROJECT --config $cfg --manifest-dir $work/$en" \
     --size 180x65 --script "$script" --out "$LOG/tui-cloudflare-$name" --timeout 120s \
     --env "PATH=$work/browser-bin:$PATH" --redact-env "$var" --redact-env KEDGR_CF139_MANUAL_VALUE >"$work/$name-driver.log" 2>&1
 }
