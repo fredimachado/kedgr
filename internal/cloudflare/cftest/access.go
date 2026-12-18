@@ -39,16 +39,17 @@ type accessDestination struct {
 }
 
 type accessApp struct {
-	ID              string              `json:"id"`
-	AUD             string              `json:"aud"`
-	Name            string              `json:"name"`
-	Type            string              `json:"type"`
-	Destinations    []accessDestination `json:"destinations"`
-	AllowedIDPs     []string            `json:"allowed_idps"`
-	AutoRedirect    bool                `json:"auto_redirect_to_identity"`
-	SessionDuration string              `json:"session_duration"`
-	Policies        []accessLink        `json:"policies"`
-	Tags            []string            `json:"tags"`
+	ID                       string              `json:"id"`
+	AUD                      string              `json:"aud"`
+	Name                     string              `json:"name"`
+	Type                     string              `json:"type"`
+	Destinations             []accessDestination `json:"destinations"`
+	AllowedIDPs              []string            `json:"allowed_idps"`
+	AutoRedirect             bool                `json:"auto_redirect_to_identity"`
+	AllowAuthenticateViaWarp *bool               `json:"allow_authenticate_via_warp,omitempty"`
+	SessionDuration          string              `json:"session_duration"`
+	Policies                 []accessLink        `json:"policies"`
+	Tags                     []string            `json:"tags"`
 }
 
 // SetOrganization seeds the organization without an API write. An empty domain removes it.

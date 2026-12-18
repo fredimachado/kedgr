@@ -103,15 +103,16 @@ func containsReason(reasons []string, want string) bool {
 }
 
 func TestAccessMixedAppInventory(t *testing.T) {
-	items := foreignAccessObjects(appJSON, 8)
+	items := foreignAccessObjects(appJSON, 9)
 	items[1] = strings.Replace(items[1], `"self_hosted"`, `"saas"`, 1)
 	items[1] = strings.TrimSuffix(items[1], "}") + `,"domain":"saas.example.com","self_hosted_domains":["alias.example.com"]}`
 	items[2] = strings.Replace(items[2], `"uri":"a.example.com"`, `"uri":"a.example.com","overrides":[{"behavior":"public","path_pattern":"/health/*"}]`, 1)
-	items[3] = strings.TrimSuffix(items[3], "}") + `,"allow_authenticate_via_warp":true}`
+	items[3] = strings.Replace(items[3], `"allow_authenticate_via_warp":false`, `"allow_authenticate_via_warp":true`, 1)
 	items[4] = strings.Replace(items[4], `"precedence":1`, `"precedence":1,"reusable":false`, 1)
 	items[5] = strings.Replace(items[5], `,"session_duration":"0s"`, "", 1)
 	items[6] = strings.Replace(items[6], `,"policies":[{"id":"`+accessID+`","precedence":1}]`, "", 1)
 	items[7] = strings.Replace(items[7], `"type":"public"`, `"type":"private"`, 1)
+	items[8] = strings.Replace(items[8], `,"allow_authenticate_via_warp":false`, "", 1)
 	c := foreignAccessInventory(t, "apps", items)
 	apps, err := c.AccessApps(context.Background(), "acct")
 	if err != nil {
@@ -120,7 +121,7 @@ func TestAccessMixedAppInventory(t *testing.T) {
 	if len(apps) != len(items) {
 		t.Fatalf("lost foreign apps: %d", len(apps))
 	}
-	reasons := []string{"", "type saas", "destination override", "warp authentication", "inline policy", "session duration", "policies", "destination type private"}
+	reasons := []string{"", "type saas", "destination override", "warp authentication", "inline policy", "session duration", "policies", "destination type private", "warp authentication inherited"}
 	for i, app := range apps {
 		if (i == 0 && len(app.Unsupported) != 0) || (i > 0 && !containsReason(app.Unsupported, reasons[i])) {
 			t.Fatalf("app %d unsupported = %v, want %q", i, app.Unsupported, reasons[i])
@@ -163,7 +164,7 @@ func TestAccessAppWritesDisableWarp(t *testing.T) {
 		fmt.Fprintf(w, `{"success":true,"result":%s}`, appJSON)
 	})
 	var spec cloudflare.AccessAppSpec
-	if err := json.Unmarshal([]byte(strings.TrimSuffix(appJSON, "}")+`,"allow_authenticate_via_warp":true}`), &spec); err != nil {
+	if err := json.Unmarshal([]byte(strings.Replace(appJSON, `"allow_authenticate_via_warp":false`, `"allow_authenticate_via_warp":true`, 1)), &spec); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.CreateAccessApp(context.Background(), "acct", spec); err != nil {

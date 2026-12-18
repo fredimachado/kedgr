@@ -21,7 +21,7 @@ import (
 
 const accessID = "f174e90a-fafe-4643-bbbc-4a0ed4fc8415"
 const policyJSON = `{"id":"` + accessID + `","name":"family","decision":"allow","include":[{"email":{"email":"a@example.com"}}],"reusable":true,"app_count":0}`
-const appJSON = `{"id":"` + accessID + `","aud":"audience","name":"web","type":"self_hosted","destinations":[{"type":"public","uri":"a.example.com"}],"allowed_idps":["` + accessID + `"],"auto_redirect_to_identity":true,"session_duration":"0s","policies":[{"id":"` + accessID + `","precedence":1}]}`
+const appJSON = `{"id":"` + accessID + `","aud":"audience","name":"web","type":"self_hosted","destinations":[{"type":"public","uri":"a.example.com"}],"allowed_idps":["` + accessID + `"],"auto_redirect_to_identity":true,"allow_authenticate_via_warp":false,"session_duration":"0s","policies":[{"id":"` + accessID + `","precedence":1}]}`
 
 func accessServer(t *testing.T, handler http.HandlerFunc) *cloudflare.Client {
 	t.Helper()
@@ -86,20 +86,27 @@ func TestAccessClientWireContracts(t *testing.T) {
 	}
 	appSpec := cloudflare.AccessAppSpec{Name: "web", Type: "self_hosted", Destinations: []cloudflare.AccessDestination{{Type: "public", URI: "a.example.com"}}, AllowedIDPs: []string{idp.ID}, AutoRedirectToIdentity: true, SessionDuration: "0s", Policies: []cloudflare.AccessPolicyLink{{ID: p.ID, Precedence: 1}}}
 	app, err := c.CreateAccessApp(ctx, account, appSpec)
-	if err != nil || app.ID == "" || app.AUD == "" || !reflect.DeepEqual(app.Policies, appSpec.Policies) || app.SessionDuration != "0s" {
+	if err != nil || app.ID == "" || app.AUD == "" || !reflect.DeepEqual(app.Policies, appSpec.Policies) || app.SessionDuration != "0s" || len(app.Unsupported) != 0 {
 		t.Fatalf("app: %+v, %v", app, err)
 	}
+	var savedApp map[string]json.RawMessage
+	if err := json.Unmarshal(f.Snapshot().Apps[app.ID], &savedApp); err != nil {
+		t.Fatal(err)
+	}
+	if string(savedApp["allow_authenticate_via_warp"]) != "false" {
+		t.Fatal("fake did not echo explicit false WARP authentication")
+	}
 	got, err := c.AccessApp(ctx, account, app.ID)
-	if err != nil || got.AUD != app.AUD {
+	if err != nil || got.AUD != app.AUD || len(got.Unsupported) != 0 {
 		t.Fatalf("get app: %+v, %v", got, err)
 	}
 	appSpec.Name = "takeover"
 	got, err = c.UpdateAccessApp(ctx, account, app.ID, appSpec)
-	if err != nil || got.ID != app.ID || got.AUD != app.AUD || got.Name != "takeover" {
+	if err != nil || got.ID != app.ID || got.AUD != app.AUD || got.Name != "takeover" || len(got.Unsupported) != 0 {
 		t.Fatalf("update app: %+v, %v", got, err)
 	}
 	apps, err := c.AccessApps(ctx, account)
-	if err != nil || len(apps) != 1 || apps[0].Policies[0].ID != p.ID {
+	if err != nil || len(apps) != 1 || apps[0].Policies[0].ID != p.ID || len(apps[0].Unsupported) != 0 {
 		t.Fatalf("apps: %+v, %v", apps, err)
 	}
 	if err := c.RevokeAccessTokens(ctx, account, app.ID); err != nil {

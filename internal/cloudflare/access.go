@@ -87,9 +87,9 @@ type AccessAppSpec struct {
 	Policies                 []AccessPolicyLink  `json:"policies"`
 }
 
-// AccessApp retains foreign destinations and hostnames. Non-empty Unsupported means it differs
-// from Kedgr's model and must never be adopted as an exact match; an admin may plan a takeover.
-// Empty means the object can be represented exactly.
+// AccessApp retains foreign destinations and hostnames. Unsupported blocks adopting an unmarked
+// object as an exact match; it does not by itself make an object Kedgr created and marked a conflict.
+// Empty means the object's settings can be represented exactly.
 type AccessApp struct {
 	Unsupported []string `json:"-"`
 	AccessAppSpec
@@ -511,9 +511,6 @@ func decodeAccessApp(raw json.RawMessage) (AccessApp, error) {
 			out.Unsupported = append(out.Unsupported, "destination override")
 		}
 	}
-	if out.AllowAuthenticateViaWarp {
-		out.Unsupported = append(out.Unsupported, "warp authentication")
-	}
 	for _, id := range out.AllowedIDPs {
 		if !validAccessID(id) {
 			return AccessApp{}, errAccessResult
@@ -525,12 +522,18 @@ func decodeAccessApp(raw json.RawMessage) (AccessApp, error) {
 		}
 	}
 	var wire struct {
-		Policies []struct {
+		AllowAuthenticateViaWarp *bool `json:"allow_authenticate_via_warp"`
+		Policies                 []struct {
 			Reusable *bool `json:"reusable"`
 		} `json:"policies"`
 	}
 	if accessObject(raw, &wire) != nil {
 		return AccessApp{}, errAccessResult
+	}
+	if wire.AllowAuthenticateViaWarp == nil {
+		out.Unsupported = append(out.Unsupported, "warp authentication inherited")
+	} else if *wire.AllowAuthenticateViaWarp {
+		out.Unsupported = append(out.Unsupported, "warp authentication")
 	}
 	for _, policy := range wire.Policies {
 		if policy.Reusable != nil && !*policy.Reusable {
