@@ -31,7 +31,7 @@ func accessServer(t *testing.T, handler http.HandlerFunc) *cloudflare.Client {
 }
 
 func TestAccessClientWireContracts(t *testing.T) {
-	f := cftest.New(token, "acct space")
+	f := cftest.New(token, "acct")
 	type call struct {
 		method, path string
 		body         json.RawMessage
@@ -53,7 +53,7 @@ func TestAccessClientWireContracts(t *testing.T) {
 		f.Handler().ServeHTTP(w, r)
 	})
 	ctx := context.Background()
-	account := "acct space"
+	account := "acct"
 	org, err := c.Organization(ctx, account)
 	if err != nil || org.AuthDomain != "fixture.cloudflareaccess.com" {
 		t.Fatalf("organization: %+v, %v", org, err)
@@ -111,7 +111,7 @@ func TestAccessClientWireContracts(t *testing.T) {
 	if err := c.DeleteAccessPolicy(ctx, account, p.ID); err != nil {
 		t.Fatal(err)
 	}
-	base := "/accounts/acct%20space/access/"
+	base := "/accounts/acct/access/"
 	var writes []call
 	callsMu.Lock()
 	for _, v := range calls {
@@ -131,7 +131,7 @@ func TestAccessClientWireContracts(t *testing.T) {
 	}
 	assertSameJSON(t, []byte(`{"name":"One-time PIN","type":"onetimepin","config":{}}`), writes[0].body)
 	assertSameJSON(t, []byte(`{"name":"family","decision":"allow","include":[{"email":{"email":"a@example.com"}},{"email_domain":{"domain":"example.org"}},{"group":{"id":"`+accessID+`"}}]}`), writes[1].body)
-	appWire := `{"name":"takeover","type":"self_hosted","destinations":[{"type":"public","uri":"a.example.com"}],"allowed_idps":["` + idp.ID + `"],"auto_redirect_to_identity":true,"session_duration":"0s","policies":[{"id":"` + p.ID + `","precedence":1}]}`
+	appWire := `{"name":"takeover","type":"self_hosted","destinations":[{"type":"public","uri":"a.example.com"}],"allowed_idps":["` + idp.ID + `"],"auto_redirect_to_identity":true,"allow_authenticate_via_warp":false,"session_duration":"0s","policies":[{"id":"` + p.ID + `","precedence":1}]}`
 	assertSameJSON(t, []byte(appWire), writes[4].body)
 	assertSameJSON(t, []byte(strings.Replace(appWire, `"takeover"`, `"web"`, 1)), writes[3].body)
 	for _, v := range writes[5:] {
@@ -154,8 +154,8 @@ func TestAccessClientWireContracts(t *testing.T) {
 	if _, err := escapeClient.AccessApp(ctx, "acct/ space", "id/?#"); err == nil {
 		t.Fatal("accepted a response for another requested ID")
 	}
-	if escaped.Load() != "/accounts/acct%2F%20space/access/apps/id%2F%3F%23" {
-		t.Fatalf("unescaped item target: %s", escaped.Load())
+	if escaped.Load() != nil {
+		t.Fatalf("invalid item target reached HTTP: %s", escaped.Load())
 	}
 }
 
@@ -193,7 +193,7 @@ func TestAccessClientRequiresCompleteInventory(t *testing.T) {
 			}
 		})
 	}
-	for _, include := range []string{`[{"everyone":{}}]`, `[{"email":{"email":"a@example.com"},"group":{"id":"` + accessID + `"}}]`, `[{"email":{"email":"a@example.com","extra":true}}]`, `[{}]`} {
+	for _, include := range []string{`[{"email":{"email":"a@example.com"},"group":{"id":"` + accessID + `"}}]`, `[{}]`} {
 		raw := strings.Replace(policyJSON, `[{"email":{"email":"a@example.com"}}]`, include, 1)
 		c := accessServer(t, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintf(w, `{"success":true,"result":%s}`, raw) })
 		if _, err := c.AccessPolicy(context.Background(), "acct", accessID); err == nil {

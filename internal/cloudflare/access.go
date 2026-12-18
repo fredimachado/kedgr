@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -28,9 +29,10 @@ type IdentityProvider struct {
 }
 
 type AccessRule struct {
-	Email       *AccessEmail  `json:"email,omitempty"`
-	EmailDomain *AccessDomain `json:"email_domain,omitempty"`
-	Group       *AccessGroup  `json:"group,omitempty"`
+	Email       *AccessEmail               `json:"email,omitempty"`
+	EmailDomain *AccessDomain              `json:"email_domain,omitempty"`
+	Group       *AccessGroup               `json:"group,omitempty"`
+	Extra       map[string]json.RawMessage `json:"-"`
 }
 
 type AccessEmail struct {
@@ -49,7 +51,10 @@ type AccessPolicySpec struct {
 	Include  []AccessRule `json:"include"`
 }
 
+// AccessPolicy retains foreign rules. Non-empty Unsupported means it differs from Kedgr's model
+// and must never be adopted as an exact match. Empty means the object can be represented exactly.
 type AccessPolicy struct {
+	Unsupported []string `json:"-"`
 	AccessPolicySpec
 	ID               string            `json:"id"`
 	Reusable         *bool             `json:"reusable"`
@@ -61,8 +66,9 @@ type AccessPolicy struct {
 }
 
 type AccessDestination struct {
-	Type string `json:"type"`
-	URI  string `json:"uri"`
+	Type      string            `json:"type"`
+	URI       string            `json:"uri"`
+	Overrides []json.RawMessage `json:"overrides,omitempty"`
 }
 
 type AccessPolicyLink struct {
@@ -71,16 +77,21 @@ type AccessPolicyLink struct {
 }
 
 type AccessAppSpec struct {
-	Name                   string              `json:"name"`
-	Type                   string              `json:"type"`
-	Destinations           []AccessDestination `json:"destinations"`
-	AllowedIDPs            []string            `json:"allowed_idps"`
-	AutoRedirectToIdentity bool                `json:"auto_redirect_to_identity"`
-	SessionDuration        string              `json:"session_duration"`
-	Policies               []AccessPolicyLink  `json:"policies"`
+	Name                     string              `json:"name"`
+	Type                     string              `json:"type"`
+	Destinations             []AccessDestination `json:"destinations"`
+	AllowedIDPs              []string            `json:"allowed_idps"`
+	AutoRedirectToIdentity   bool                `json:"auto_redirect_to_identity"`
+	AllowAuthenticateViaWarp bool                `json:"allow_authenticate_via_warp"`
+	SessionDuration          string              `json:"session_duration"`
+	Policies                 []AccessPolicyLink  `json:"policies"`
 }
 
+// AccessApp retains foreign destinations and hostnames. Non-empty Unsupported means it differs
+// from Kedgr's model and must never be adopted as an exact match; an admin may plan a takeover.
+// Empty means the object can be represented exactly.
 type AccessApp struct {
+	Unsupported []string `json:"-"`
 	AccessAppSpec
 	ID                string   `json:"id"`
 	AUD               string   `json:"aud"`
@@ -122,6 +133,9 @@ func (a *accessResponse) receiveCloudflare(e envelope) error {
 
 func (c *Client) accessCall(ctx context.Context, method, path string, q url.Values, body any) (accessResponse, error) {
 	var out accessResponse
+	if path == "" {
+		return out, errAccessResult
+	}
 	if err := c.call(ctx, method, path, q, body, &out); err != nil {
 		var api *APIError
 		if errors.As(err, &api) {
@@ -132,9 +146,18 @@ func (c *Client) accessCall(ctx context.Context, method, path string, q url.Valu
 	return out, nil
 }
 
-func accessPath(account, kind string) string { return accountPath(account) + "/access/" + kind }
+func accessPath(account, kind string) string {
+	if !validAccessID(account) {
+		return ""
+	}
+	return accountPath(account) + "/access/" + kind
+}
 func accessItemPath(account, kind, id string) string {
-	return accessPath(account, kind) + "/" + url.PathEscape(id)
+	base := accessPath(account, kind)
+	if base == "" || !validAccessID(id) {
+		return ""
+	}
+	return base + "/" + url.PathEscape(id)
 }
 
 func accessObject(raw json.RawMessage, out any) error {
@@ -145,11 +168,18 @@ func accessObject(raw json.RawMessage, out any) error {
 }
 
 func validAccessID(id string) bool {
-	if len(id) != 36 || id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' {
+	if len(id) == 0 || len(id) > 64 {
 		return false
 	}
-	_, err := hex.DecodeString(strings.ReplaceAll(id, "-", ""))
-	return err == nil
+	hasAlphanumeric := false
+	for _, r := range id {
+		if r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
+			hasAlphanumeric = true
+		} else if r != '-' {
+			return false
+		}
+	}
+	return hasAlphanumeric
 }
 
 func validAudience(aud string) bool {
@@ -280,7 +310,7 @@ func (c *Client) CreateOneTimePIN(ctx context.Context, account string) (Identity
 	return out, nil
 }
 
-// UnmarshalJSON refuses selectors the public tagged union cannot faithfully represent.
+// UnmarshalJSON keeps unknown selector payloads so reading cannot change a policy's membership.
 func (r *AccessRule) UnmarshalJSON(raw []byte) error {
 	var fields map[string]json.RawMessage
 	if accessObject(raw, &fields) != nil || len(fields) != 1 {
@@ -288,9 +318,17 @@ func (r *AccessRule) UnmarshalJSON(raw []byte) error {
 	}
 	*r = AccessRule{}
 	for key, value := range fields {
+		if key != "email" && key != "email_domain" && key != "group" {
+			r.Extra = fields
+			continue
+		}
 		var nested map[string]json.RawMessage
-		if accessObject(value, &nested) != nil || len(nested) != 1 {
+		if accessObject(value, &nested) != nil {
 			return errAccessResult
+		}
+		if len(nested) > 1 {
+			r.Extra = fields
+			continue
 		}
 		switch key {
 		case "email":
@@ -311,32 +349,71 @@ func (r *AccessRule) UnmarshalJSON(raw []byte) error {
 				return errAccessResult
 			}
 			r.Group = &v
-		default:
-			return errAccessResult
 		}
 	}
 	return nil
 }
 
+func (r AccessRule) MarshalJSON() ([]byte, error) {
+	type knownRule AccessRule
+	raw, err := json.Marshal(knownRule(r))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range r.Extra {
+		fields[key] = value
+	}
+	return json.Marshal(fields)
+}
+
 func decodeAccessPolicy(raw json.RawMessage) (AccessPolicy, error) {
 	var out AccessPolicy
-	if accessObject(raw, &out) != nil || !validAccessID(out.ID) || out.Name == "" || out.Decision == "" || out.Include == nil || out.Reusable == nil || !*out.Reusable {
+	if accessObject(raw, &out) != nil || !validAccessID(out.ID) || out.Name == "" {
 		return AccessPolicy{}, errAccessResult
 	}
 	var fields map[string]json.RawMessage
 	if accessObject(raw, &fields) != nil {
 		return AccessPolicy{}, errAccessResult
 	}
-	// These restrictions have no representation in AccessPolicy. Do not silently adopt them.
+	if out.Decision == "" {
+		out.Unsupported = append(out.Unsupported, "decision")
+	}
+	if out.Include == nil {
+		out.Unsupported = append(out.Unsupported, "include")
+	}
+	if out.Reusable == nil || !*out.Reusable {
+		out.Unsupported = append(out.Unsupported, "reusable policy evidence")
+	}
+	for _, rule := range out.Include {
+		keys := make([]string, 0, len(rule.Extra))
+		for key := range rule.Extra {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			out.Unsupported = append(out.Unsupported, "selector "+key)
+		}
+	}
+	if len(out.Exclude) > 0 {
+		out.Unsupported = append(out.Unsupported, "exclude")
+	}
+	if len(out.Require) > 0 {
+		out.Unsupported = append(out.Unsupported, "require")
+	}
+	if out.ApprovalRequired {
+		out.Unsupported = append(out.Unsupported, "approval_required")
+	}
 	for _, key := range []string{"approval_groups", "connection_rules", "mfa_config", "purpose_justification_required", "purpose_justification_prompt", "policy_resolution_account_id", "isolation_required"} {
 		if value, ok := fields[key]; ok && string(value) != "null" && string(value) != "false" && string(value) != `""` && string(value) != "[]" && string(value) != "{}" {
-			return AccessPolicy{}, errAccessResult
+			out.Unsupported = append(out.Unsupported, key)
 		}
 	}
 	if out.SessionDuration != "" {
-		if d, err := time.ParseDuration(out.SessionDuration); err != nil || d < 0 {
-			return AccessPolicy{}, errAccessResult
-		}
+		out.Unsupported = append(out.Unsupported, "session_duration")
 	}
 	return out, nil
 }
@@ -380,7 +457,7 @@ func (c *Client) AccessPolicies(ctx context.Context, account string) ([]AccessPo
 
 func (c *Client) writeAccessPolicy(ctx context.Context, method, account, id string, spec AccessPolicySpec) (AccessPolicy, error) {
 	path := accessPath(account, "policies")
-	if id != "" {
+	if method == http.MethodPut {
 		path = accessItemPath(account, "policies", id)
 	}
 	response, err := c.accessCall(ctx, method, path, nil, spec)
@@ -390,6 +467,9 @@ func (c *Client) writeAccessPolicy(ctx context.Context, method, account, id stri
 	out, err := decodeAccessPolicy(response.raw)
 	if err != nil {
 		return out, err
+	}
+	if out.Reusable == nil || !*out.Reusable {
+		return AccessPolicy{}, errAccessResult
 	}
 	if id != "" && out.ID != id {
 		return AccessPolicy{}, errAccessResult
@@ -406,14 +486,33 @@ func (c *Client) UpdateAccessPolicy(ctx context.Context, account, id string, spe
 
 func decodeAccessApp(raw json.RawMessage) (AccessApp, error) {
 	var out AccessApp
-	if accessObject(raw, &out) != nil || !validAccessID(out.ID) || !validAudience(out.AUD) || out.Name == "" || out.Type == "" || out.Policies == nil {
+	if accessObject(raw, &out) != nil || !validAccessID(out.ID) || out.Name == "" {
 		return AccessApp{}, errAccessResult
+	}
+	if out.Type != "self_hosted" {
+		out.Unsupported = append(out.Unsupported, "type "+out.Type)
+	}
+	if !validAudience(out.AUD) {
+		out.Unsupported = append(out.Unsupported, "audience")
+	}
+	if out.Policies == nil {
+		out.Unsupported = append(out.Unsupported, "policies")
 	}
 	if out.SessionDuration == "" {
-		return AccessApp{}, errAccessResult
+		out.Unsupported = append(out.Unsupported, "session duration")
+	} else if d, err := time.ParseDuration(out.SessionDuration); err != nil || d < 0 {
+		out.Unsupported = append(out.Unsupported, "session duration")
 	}
-	if d, err := time.ParseDuration(out.SessionDuration); err != nil || d < 0 {
-		return AccessApp{}, errAccessResult
+	for _, destination := range out.Destinations {
+		if destination.Type != "public" {
+			out.Unsupported = append(out.Unsupported, "destination type "+destination.Type)
+		}
+		if len(destination.Overrides) > 0 {
+			out.Unsupported = append(out.Unsupported, "destination override")
+		}
+	}
+	if out.AllowAuthenticateViaWarp {
+		out.Unsupported = append(out.Unsupported, "warp authentication")
 	}
 	for _, id := range out.AllowedIDPs {
 		if !validAccessID(id) {
@@ -435,7 +534,7 @@ func decodeAccessApp(raw json.RawMessage) (AccessApp, error) {
 	}
 	for _, policy := range wire.Policies {
 		if policy.Reusable != nil && !*policy.Reusable {
-			return AccessApp{}, errAccessResult
+			out.Unsupported = append(out.Unsupported, "inline policy")
 		}
 	}
 	return out, nil
@@ -479,8 +578,9 @@ func (c *Client) AccessApps(ctx context.Context, account string) ([]AccessApp, e
 }
 
 func (c *Client) writeAccessApp(ctx context.Context, method, account, id string, spec AccessAppSpec) (AccessApp, error) {
+	spec.AllowAuthenticateViaWarp = false
 	path := accessPath(account, "apps")
-	if id != "" {
+	if method == http.MethodPut {
 		path = accessItemPath(account, "apps", id)
 	}
 	response, err := c.accessCall(ctx, method, path, nil, spec)
@@ -504,7 +604,11 @@ func (c *Client) UpdateAccessApp(ctx context.Context, account, id string, spec A
 }
 
 func (c *Client) accessChange(ctx context.Context, method, account, kind, id, suffix string) error {
-	response, err := c.accessCall(ctx, method, accessItemPath(account, kind, id)+suffix, nil, nil)
+	path := accessItemPath(account, kind, id)
+	if path == "" {
+		return errAccessResult
+	}
+	response, err := c.accessCall(ctx, method, path+suffix, nil, nil)
 	if err != nil {
 		return err
 	}
