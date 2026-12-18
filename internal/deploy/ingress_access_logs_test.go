@@ -86,7 +86,7 @@ func TestAccessHealthLogsTheFailedRead(t *testing.T) {
 					return rec.Result(), nil
 				})}
 			}
-			check := func(ctx context.Context) {
+			check := func(t *testing.T, ctx context.Context) {
 				rows, err := f.ctrl.AccessHealth(ctx)
 				if name == "healthy" {
 					if err != nil || len(rows) != 0 {
@@ -100,10 +100,10 @@ func TestAccessHealthLogsTheFailedRead(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 					defer cancel()
-					check(ctx)
+					check(t, ctx)
 				})
 			} else {
-				check(t.Context())
+				check(t, t.Context())
 			}
 			records := accessLogRecords(t, &buf)
 			if name == "healthy" {
