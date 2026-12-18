@@ -220,3 +220,67 @@ func TestAccessAdoptedPolicyMustStillMatch(t *testing.T) {
 		})
 	}
 }
+
+// TestAccessTakeoverKeepsOtherDestinations checks that an admin's replacement never takes over an application that
+// protects more than the hostname, and never lets one application serve two hostnames.
+func TestAccessTakeoverKeepsOtherDestinations(t *testing.T) {
+	declare := func(t *testing.T, hosts ...string) manifest.Manifest {
+		apps := []string{imageApp("api", "family", accessHost)}
+		if len(hosts) > 1 {
+			apps = append(apps, imageApp("web", "family", accessSibling))
+		}
+		return protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com"]}}`, ""), apps...)
+	}
+	shared := func(t *testing.T) *ingressFixture {
+		w := newAccessWorld(t)
+		w.f.cf.DeleteTunnel(w.tid)
+		seedApps(t, w.f.store, "api", "web")
+		w.otp()
+		p := w.policy("manual", emailRule("x@example.com"))
+		if _, err := w.f.api.CreateAccessApp(t.Context(), ingressAccount, cloudflare.AccessAppSpec{Name: "manual", Type: "self_hosted",
+			Destinations: []cloudflare.AccessDestination{{Type: "public", URI: accessHost}, {Type: "public", URI: accessSibling}}, AllowedIDPs: []string{w.idp},
+			AutoRedirectToIdentity: true, SessionDuration: "24h", Policies: []cloudflare.AccessPolicyLink{{ID: p.ID, Precedence: 1}}}); err != nil {
+			t.Fatal(err)
+		}
+		return w.f
+	}
+	t.Run("one wanted hostname of a two-destination application", func(t *testing.T) {
+		f := shared(t)
+		n := writeCount(f)
+		expectConflict(t, f, applyAccess(f, "replace", declare(t, accessHost), true), n, "Access application for "+accessHost+" also protects other destinations")
+	})
+	t.Run("both hostnames of a two-destination application", func(t *testing.T) {
+		f := shared(t)
+		n := writeCount(f)
+		op := applyAccess(f, "replace", declare(t, accessHost, accessSibling), true)
+		expectConflict(t, f, op, n, "Access application for "+accessSibling+" also protects other destinations")
+	})
+	t.Run("two recorded hostnames of one application", func(t *testing.T) {
+		w := newAccessWorld(t)
+		w.f.cf.DeleteTunnel(w.tid)
+		seedApps(t, w.f.store, "api", "web")
+		w.otp()
+		p := w.policy("manual", emailRule("a@example.com"))
+		a := w.app("manual", accessHost, "168h", p.ID)
+		apiRow := ownedApp("api", a, accessHost, "family", p.ID)
+		webRow := ownedApp("web", a, accessSibling, "family", p.ID)
+		apiRow.Created, webRow.Created = false, false
+		w.record([]state.AccessPolicy{{AccountID: ingressAccount, Name: "family", PolicyID: p.ID}}, []state.AccessApplication{apiRow, webRow})
+		n := writeCount(w.f)
+		op := applyAccess(w.f, "replace", declare(t, accessHost, accessSibling), true)
+		expectConflict(t, w.f, op, n, "Access application for "+accessSibling+" also protects other destinations")
+	})
+	t.Run("one live application for two protected steps", func(t *testing.T) {
+		// No planned path produces this once the destination check holds; the check stands guard before any write.
+		live := &cloudflare.AccessApp{ID: "shared"}
+		work := accessWork{Apps: []accessAppStep{
+			{Want: protectedWant(accessHost, "api", "family"), Action: accessKeep, Live: live},
+			{Want: protectedWant(accessSibling, "web", "family"), Action: accessTakeOver, Live: live},
+			{Want: RouteWant{Hostname: accessUnrelated}, Action: accessRelease, Live: live},
+		}}
+		want := []string{"Access application for " + accessHost + " and " + accessSibling + " is one application"}
+		if got := work.sharedApplications(); !slices.Equal(got, want) {
+			t.Errorf("conflicts %q, want %q", got, want)
+		}
+	})
+}

@@ -196,6 +196,7 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 		}
 	}
 	sort.SliceStable(p.work.Apps, func(i, j int) bool { return p.work.Apps[i].Want.Hostname < p.work.Apps[j].Want.Hostname })
+	p.conflicts = append(p.conflicts, p.work.sharedApplications()...)
 	p.revocations()
 	if len(p.conflicts) > 0 {
 		return p.work, p.conflicts
@@ -512,6 +513,11 @@ func (p *accessPlanner) app(w RouteWant, policy accessPolicyStep) {
 		policyID = policy.Live.ID
 	}
 	differs := func() {
+		if p.replace && !onlyProtects(*step.Live, host) {
+			// A takeover rewrites the destinations to this hostname alone, so it would unprotect the others.
+			p.conflict("Access application for " + host + " also protects other destinations")
+			return
+		}
 		if p.replace {
 			step.Action = accessTakeOver
 			p.work.Apps = append(p.work.Apps, step)
@@ -929,4 +935,42 @@ func (s *ingressSync) recordSession(ctx context.Context) error {
 	}
 	s.st = st
 	return nil
+}
+
+// onlyProtects reports whether a protects hostname and nothing else: every destination and older domain field is exactly
+// hostname.
+func onlyProtects(a cloudflare.AccessApp, hostname string) bool {
+	if len(a.Destinations) == 0 && a.Domain == "" && len(a.SelfHostedDomains) == 0 {
+		return false
+	}
+	for _, d := range a.Destinations {
+		if d.URI != hostname {
+			return false
+		}
+	}
+	return (a.Domain == "" || a.Domain == hostname) && !slices.ContainsFunc(a.SelfHostedDomains, func(d string) bool { return d != hostname })
+}
+
+// sharedApplications lists a conflict for every live application that more than one protected hostname of the work would
+// use. Each hostname needs its own application: writing one for two would leave one of them unprotected.
+func (w accessWork) sharedApplications() []string {
+	hosts := map[string][]string{}
+	var ids []string
+	for _, a := range w.Apps {
+		if a.Live == nil || a.Want.Access == "" {
+			continue
+		}
+		if _, seen := hosts[a.Live.ID]; !seen {
+			ids = append(ids, a.Live.ID)
+		}
+		hosts[a.Live.ID] = append(hosts[a.Live.ID], a.Want.Hostname)
+	}
+	var out []string
+	for _, id := range ids {
+		if h := hosts[id]; len(h) > 1 {
+			slices.Sort(h)
+			out = append(out, "Access application for "+strings.Join(h, " and ")+" is one application")
+		}
+	}
+	return out
 }
