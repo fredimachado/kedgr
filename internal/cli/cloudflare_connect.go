@@ -565,10 +565,7 @@ func writeCloudflareConnectOutcomeText(out io.Writer, plan cloudflarePlan, outco
 	case "cleaned":
 		fmt.Fprintln(out, "Deleted unused Cloudflare candidate token. Run kedgr cloudflare connect to create and install a fresh credential.")
 	case "retirement_pending":
-		fmt.Fprintln(out, "The agent stored and verified the replacement credential, but retirement of the previous credential is still pending.")
-		if outcome.Recovery != "" {
-			fmt.Fprintf(out, "Recovery: %s\n", terminalSafe(outcome.Recovery))
-		}
+		writeCloudflareRetirementPendingText(out, outcome)
 	default:
 		if outcome.Recovery != "" {
 			fmt.Fprintf(out, "Recovery: %s\n", terminalSafe(outcome.Recovery))

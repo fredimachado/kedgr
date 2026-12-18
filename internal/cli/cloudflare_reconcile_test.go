@@ -1460,3 +1460,96 @@ func TestConnectReconcileValidatesApprovalIDAndStatusWithoutLeakingSecrets(t *te
 		}
 	}
 }
+
+func TestConnectReconcilePendingRetirementAlwaysExitsNonZeroAndAccurateText(t *testing.T) {
+	t.Run("verified replacement with pending retirement exits 1 consistently before and after attempt removal", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		zoneID := firstZoneID(t, fake, "acct-shop")
+		_, dir, attempt, policies := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zoneID)
+		oldID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID: attempt.AccountID, Name: "kedgr-shop-prod-old", ProvisionerID: attempt.ClientID,
+			IssuedOn: attempt.StartedAt.Add(-time.Hour).Format(time.RFC3339), Policies: policies,
+		})
+		newID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID: attempt.AccountID, Name: attempt.Name, ProvisionerID: attempt.ClientID,
+			IssuedOn: attempt.StartedAt.Format(time.RFC3339), Policies: policies,
+		})
+		attempt.TokenID = newID
+		attempt.Action = "replace"
+		attempt.Phase = cloudflareAttemptPhaseInstall
+		if err := writeCloudflareAttempt(dir, attempt); err != nil {
+			t.Fatal(err)
+		}
+		agent.credential = api.CloudflareCredentialStatus{
+			Project: "shop", Environment: "prod", Mode: "managed", SecretName: "CF_TOKEN",
+			Revision: 2, AttemptID: attempt.ID,
+			Current: &api.CloudflareTokenMetadata{
+				ID: newID, Name: attempt.Name, AccountID: attempt.AccountID, ClientID: attempt.ClientID,
+				ZoneIDs: []string{zoneID}, Policy: attempt.Policy, CreatedAt: attempt.StartedAt,
+			},
+			Previous: &api.CloudflareTokenMetadata{
+				ID: oldID, Name: "kedgr-shop-prod-old", AccountID: attempt.AccountID, ClientID: attempt.ClientID,
+				ZoneIDs: []string{zoneID}, Policy: attempt.Policy, CreatedAt: attempt.StartedAt.Add(-time.Hour),
+			},
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: newID, State: "ok"},
+				{Kind: "tunnel", ResourceID: attempt.AccountID, State: "ok"},
+				{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			},
+		}
+
+		// First --resume (with attempt file present) must exit 1 for incomplete pending retirement.
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("first resume with pending retirement exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		var doc cloudflareConnectOutcomeJSON
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.OutcomeState != "retirement_pending" || !doc.CredentialInstalled || !doc.CredentialConfirmed || !doc.RetirementPending {
+			t.Fatalf("unexpected first resume outcome: %+v", doc)
+		}
+
+		// Second --resume (attempt removed) must match: exit 1 with retirement_pending.
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("second resume with pending retirement exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+	})
+
+	t.Run("detached previous credential text does not claim a verified replacement", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		zoneID := firstZoneID(t, fake, "acct-shop")
+		_, _, attempt, _ := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zoneID)
+		agent.credential = api.CloudflareCredentialStatus{
+			Project: "shop", Environment: "prod", Mode: "pending", SecretName: "CF_TOKEN",
+			Revision: 2, AttemptID: attempt.ID,
+			Previous: &api.CloudflareTokenMetadata{
+				ID: "tok-detached-1", Name: "kedgr-shop-prod-old", AccountID: attempt.AccountID, ClientID: attempt.ClientID,
+				ZoneIDs: []string{zoneID}, Policy: attempt.Policy, CreatedAt: attempt.StartedAt.Add(-time.Hour),
+			},
+		}
+
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("detached pending retirement exit=%d, want 1", code)
+		}
+		if strings.Contains(out.String(), "stored and verified the replacement") {
+			t.Fatalf("detached text falsely claimed verified replacement:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "detached") {
+			t.Fatalf("detached text missing detached wording:\n%s", out.String())
+		}
+	})
+}

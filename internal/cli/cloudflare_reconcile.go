@@ -200,13 +200,14 @@ func reconcileInstalledAttempt(attemptDir string, target cloudflareTarget, attem
 		if status.Previous != nil {
 			removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // The verified agent credential status determines the retirement-pending outcome.
 			return cloudflareOutcome{
-				State:             "retirement_pending",
-				Action:            attempt.Action,
-				Installed:         true,
-				Confirmed:         true,
-				RetirementPending: true,
-				Recovery:          "retire previous Cloudflare credential " + status.Previous.ID,
-			}, nil
+					State:             "retirement_pending",
+					Action:            attempt.Action,
+					Installed:         true,
+					Confirmed:         true,
+					RetirementPending: true,
+					Recovery:          "retire previous Cloudflare credential " + status.Previous.ID,
+				},
+				fmt.Errorf("previous Cloudflare credential %s is still pending retirement", status.Previous.ID)
 		}
 		removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // The verified agent credential status determines the connected outcome.
 		return cloudflareOutcome{
@@ -624,11 +625,22 @@ func formatCloudflareResumeOutcome(out io.Writer, plan cloudflarePlan, outcome c
 		fmt.Fprintln(out, "Deleted unused Cloudflare candidate token. Run kedgr cloudflare connect to create and install a fresh credential.")
 		return
 	case "retirement_pending":
-		fmt.Fprintln(out, "The agent stored and verified the replacement credential, but retirement of the previous credential is still pending.")
-		if outcome.Recovery != "" {
-			fmt.Fprintf(out, "Recovery: %s\n", terminalSafe(outcome.Recovery))
-		}
+		writeCloudflareRetirementPendingText(out, outcome)
 		return
 	}
 	writeCloudflareConnectOutcomeText(out, plan, outcome)
+}
+
+func writeCloudflareRetirementPendingText(out io.Writer, outcome cloudflareOutcome) {
+	switch {
+	case outcome.Installed && outcome.Confirmed:
+		fmt.Fprintln(out, "The agent stored and verified the replacement credential, but retirement of the previous credential is still pending.")
+	case outcome.Installed:
+		fmt.Fprintln(out, "The replacement credential is installed, but verification and retirement of the previous credential are still pending.")
+	default:
+		fmt.Fprintln(out, "A detached Cloudflare credential is still pending retirement.")
+	}
+	if outcome.Recovery != "" {
+		fmt.Fprintf(out, "Recovery: %s\n", terminalSafe(outcome.Recovery))
+	}
 }
