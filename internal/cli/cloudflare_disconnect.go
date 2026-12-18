@@ -331,7 +331,23 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 	}
 
 	secrets := []string{target.agent.Token, f.confirm}
-	expectedRev := freshStatus.Revision
+	return sendCloudflareDetach(ctx, agentHTTP, target, freshStatus, attemptDir, &attempt, f, out, secrets)
+}
+
+func sendCloudflareDetach(
+	ctx context.Context,
+	agentHTTP *http.Client,
+	target cloudflareTarget,
+	preDetachStatus api.CloudflareCredentialStatus,
+	attemptDir string,
+	attempt *cloudflareAttempt,
+	f cloudflareFlags,
+	out io.Writer,
+	secrets []string,
+) (cloudflarePlan, cloudflareOutcome, error) {
+	plan := baseRotatePlan(target)
+	wantConfirm := target.agent.Project + "/" + target.agent.Env
+	expectedRev := attempt.ExpectedRevision
 	reqBody := api.SecretRequest{
 		Cloudflare: &api.CloudflareSecretChange{
 			Action:           "detach",
@@ -345,15 +361,15 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 			errors.New("encode Cloudflare detach request")
 	}
 
-	endpoint := agentURL(target.agent.Base, target.agent.Prefix, "secrets/"+url.PathEscape(freshStatus.SecretName))
+	endpoint := agentURL(target.agent.Base, target.agent.Prefix, "secrets/"+url.PathEscape(preDetachStatus.SecretName))
 	agentRes, sendErr := askAgent(ctx, agentHTTP, endpoint, target.agent.Token, http.MethodDelete, payload)
 	if sendErr != nil {
-		return settleLostDetach(ctx, agentHTTP, target, freshStatus, attemptDir, &attempt, f, out, sendErr, secrets)
+		return settleLostDetach(ctx, agentHTTP, target, preDetachStatus, attemptDir, attempt, f, out, sendErr, secrets)
 	}
 
 	switch agentRes.Status {
 	case http.StatusAccepted:
-		held, ok := decodeCloudflareDetachHeld(agentRes.Data, freshStatus.SecretName, attempt.ID, cur.ID, secrets)
+		held, ok := decodeCloudflareDetachHeld(agentRes.Data, preDetachStatus.SecretName, attempt.ID, attempt.TokenID, secrets)
 		if !ok {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
 					"run kedgr cloudflare disconnect --context "+wantConfirm+" --resume to reconcile detachment",
@@ -362,7 +378,7 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 		}
 		attempt.ApprovalID = held.ID
 		attempt.Phase = cloudflareAttemptPhaseDetachHeld
-		if wErr := cloudflareWriteAttempt(attemptDir, attempt); wErr != nil {
+		if wErr := cloudflareWriteAttempt(attemptDir, *attempt); wErr != nil {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
 					fmt.Sprintf("approve %s and run kedgr cloudflare disconnect --context %s --resume", held.ID, wantConfirm),
 					cloudflareOutcome{Installed: true, ApprovalID: held.ID}),
@@ -377,10 +393,10 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 		}, nil
 
 	case http.StatusOK:
-		if !validCloudflareDetachReceipt(agentRes.Data, attempt.ID, cur.ID, freshStatus.Revision) {
-			return settleLostDetach(ctx, agentHTTP, target, freshStatus, attemptDir, &attempt, f, out, errors.New("invalid agent detach receipt"), secrets)
+		if !validCloudflareDetachReceipt(agentRes.Data, attempt.ID, attempt.TokenID, expectedRev) {
+			return settleLostDetach(ctx, agentHTTP, target, preDetachStatus, attemptDir, attempt, f, out, errors.New("invalid agent detach receipt"), secrets)
 		}
-		return confirmDetachedAndRetire(ctx, agentHTTP, target, freshStatus, attemptDir, &attempt, f, out)
+		return confirmDetachedAndRetire(ctx, agentHTTP, target, preDetachStatus, attemptDir, attempt, f, out)
 
 	default:
 		// Definite agent refusal before detach: remove local attempt since detach did not commit.
@@ -577,6 +593,20 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 							"run kedgr cloudflare disconnect --context "+wantConfirm+" to start a new disconnect request if desired",
 							cloudflareOutcome{Installed: freshStatus.Current != nil, ApprovalID: matchedAp.ID}),
 						fmt.Errorf("Cloudflare detach approval %s ended with status %s; active credential was left unchanged", matchedAp.ID, matchedAp.Status) //nolint:staticcheck // Cloudflare is a proper name.
+				}
+			}
+			if a.Phase == cloudflareAttemptPhaseDetaching &&
+				a.ApprovalID == "" &&
+				freshStatus.Mode == "managed" &&
+				freshStatus.Current != nil &&
+				freshStatus.Current.ID == a.TokenID &&
+				freshStatus.Previous == nil &&
+				freshStatus.SecretName == a.SecretName &&
+				freshStatus.Revision == a.ExpectedRevision &&
+				len(freshStatus.Dependencies) == 0 {
+				pendingEnv, apStateErr := firstPendingEnvironmentApproval(approvals)
+				if apStateErr == nil && pendingEnv == nil {
+					return sendCloudflareDetach(ctx, agentHTTP, target, freshStatus, attemptDir, &a, f, out, secrets)
 				}
 			}
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",

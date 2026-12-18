@@ -393,3 +393,203 @@ func TestCloudflareDisconnectRefusesInvalidApprovalInventory(t *testing.T) {
 		})
 	}
 }
+
+func TestCloudflareDisconnectResumeRetriesDroppedDetach(t *testing.T) {
+	t.Run("dropped detach request retries safely on resume and completes with two approvals total", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, accountID, _, oldTokID, _ := rotateFixture(t, agent)
+		agent.credential.Dependencies = nil
+		agent.credential.RequiredZoneIDs = nil
+
+		// Drop the initial detach request before the agent receives/applies it.
+		agent.detachErr = true
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("dropped detach exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if len(agent.secretDeletes) != 1 || agent.secretDeletes[0].Cloudflare == nil {
+			t.Fatalf("expected 1 dropped detach attempt, got %+v", agent.secretDeletes)
+		}
+		firstAttemptID := agent.secretDeletes[0].Cloudflare.AttemptID
+		if firstAttemptID == "" {
+			t.Fatalf("expected non-empty AttemptID on dropped detach")
+		}
+
+		// Clear transport failure and require approvals for both detach (#1) and finish_retirement (#2).
+		const detApID = "41414141414141414141414141414141"
+		const retApID = "42424242424242424242424242424242"
+		agent.mu.Lock()
+		agent.detachErr = false
+		agent.detachHook = func(secretName string, req api.SecretRequest, _ []byte) (int, []byte) {
+			planBytes, _ := json.Marshal(api.SecretPlan{
+				Action: "secret delete", Exists: true, Name: secretName,
+				Cloudflare: &api.CloudflareSecretPlan{
+					Action: "detach", ExpectedRevision: *req.Cloudflare.ExpectedRevision,
+					AccountID: accountID, AttemptID: req.Cloudflare.AttemptID, Current: agent.credential.Current,
+				},
+			})
+			agent.mu.Lock()
+			agent.approvals = append(agent.approvals, api.ApprovalInfo{
+				ID: detApID, Kind: "secret delete", Status: "pending", Plan: planBytes,
+			})
+			agent.mu.Unlock()
+			b, _ := json.Marshal(api.ApprovalHeld{
+				ID: detApID, Expires: time.Now().UTC().Add(time.Hour), Plan: planBytes,
+			})
+			return http.StatusAccepted, b
+		}
+		agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
+			if req.Cloudflare == nil || req.Cloudflare.Action != "finish_retirement" {
+				return http.StatusBadRequest, nil
+			}
+			mark := req.Cloudflare.MarkRetired
+			planBytes, _ := json.Marshal(api.SecretPlan{
+				Action: "secret set", Exists: true, Name: *req.Name,
+				Cloudflare: &api.CloudflareSecretPlan{
+					Action: "finish_retirement", ExpectedRevision: *req.Cloudflare.ExpectedRevision,
+					AccountID: accountID, RetireID: req.Cloudflare.RetireID, MarkRetired: &mark, Previous: agent.credential.Previous,
+				},
+			})
+			agent.mu.Lock()
+			agent.approvals = append(agent.approvals, api.ApprovalInfo{
+				ID: retApID, Kind: "secret set", Status: "pending", Plan: planBytes,
+			})
+			agent.mu.Unlock()
+			b, _ := json.Marshal(api.ApprovalHeld{
+				ID: retApID, Expires: time.Now().UTC().Add(time.Hour), Plan: planBytes,
+			})
+			return http.StatusAccepted, b
+		}
+		agent.mu.Unlock()
+
+		// First --resume: credential and revision unchanged, approvals empty -> retries the same detach.
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != exitHeld {
+			t.Fatalf("resume after dropped detach exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+		}
+		if len(agent.secretDeletes) != 2 {
+			t.Fatalf("expected retried detach DELETE, got %d deletes", len(agent.secretDeletes))
+		}
+		retryReq := agent.secretDeletes[1].Cloudflare
+		if retryReq == nil || retryReq.AttemptID != firstAttemptID || retryReq.ExpectedRevision == nil || *retryReq.ExpectedRevision != 1 {
+			t.Fatalf("retried detach did not preserve attempt/revision: %+v (want attempt=%s rev=1)", retryReq, firstAttemptID)
+		}
+
+		// Approve detach (#1) and apply detached state on agent.
+		agent.mu.Lock()
+		prevCopy := *agent.credential.Current
+		agent.credential.Mode = "pending"
+		agent.credential.Current = nil
+		agent.credential.Previous = &prevCopy
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = firstAttemptID
+		agent.credential.Checks = nil
+		agent.credential.ActionRequired = "retire_previous"
+		agent.approvals[0].Status = "approved"
+		agent.mu.Unlock()
+
+		// Second --resume: confirms detached, deletes provider token once, holds finish_retirement (#2).
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != exitHeld {
+			t.Fatalf("resume after detach approval exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+		}
+
+		// Approve finish_retirement (#2) and clear Previous on agent.
+		agent.mu.Lock()
+		agent.credential.Mode = "missing"
+		agent.credential.Previous = nil
+		agent.credential.Revision = 3
+		agent.credential.ActionRequired = ""
+		agent.approvals[1].Status = "approved"
+		agent.mu.Unlock()
+
+		// Final --resume: confirms completion, cleans attempt, zero second provider DELETE.
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("final resume exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if len(agent.approvals) != 2 {
+			t.Fatalf("expected exactly 2 approvals total, got %d", len(agent.approvals))
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 || deletes[0] != oldTokID {
+			t.Fatalf("expected exactly 1 provider DELETE of %s, got %v", oldTokID, deletes)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 {
+			t.Fatalf("disconnect must never create tokens")
+		}
+	})
+
+	t.Run("revision change without detached state stops uncertain without retrying detach", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _, _, _, _ := rotateFixture(t, agent)
+		agent.credential.Dependencies = nil
+		agent.credential.RequiredZoneIDs = nil
+
+		agent.detachErr = true
+		var out, errs bytes.Buffer
+		if code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs); code != 1 {
+			t.Fatalf("dropped detach exit=%d, want 1", code)
+		}
+
+		agent.mu.Lock()
+		agent.detachErr = false
+		agent.credential.Revision = 2
+		agent.mu.Unlock()
+
+		beforeCalls := len(fake.Calls())
+		out.Reset()
+		errs.Reset()
+		code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("resume after revision drift exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if len(agent.secretDeletes) != 1 {
+			t.Fatalf("expected no detach retry after revision drift, got %d deletes", len(agent.secretDeletes))
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("revision drift deleted provider token %v", deletes)
+		}
+	})
+
+	t.Run("unresolved secret delete approval prevents detach retry on resume", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _, _, _, _ := rotateFixture(t, agent)
+		agent.credential.Dependencies = nil
+		agent.credential.RequiredZoneIDs = nil
+
+		agent.detachErr = true
+		var out, errs bytes.Buffer
+		if code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs); code != 1 {
+			t.Fatalf("dropped detach exit=%d, want 1", code)
+		}
+
+		agent.mu.Lock()
+		agent.detachErr = false
+		agent.approvals = []api.ApprovalInfo{
+			{ID: "43434343434343434343434343434343", Kind: "secret delete", Status: "pending", Plan: nil},
+		}
+		agent.mu.Unlock()
+
+		beforeCalls := len(fake.Calls())
+		out.Reset()
+		errs.Reset()
+		code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("resume with unresolved detach approval exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if len(agent.secretDeletes) != 1 {
+			t.Fatalf("expected no detach retry with unresolved approval, got %d deletes", len(agent.secretDeletes))
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("unresolved approval deleted provider token %v", deletes)
+		}
+	})
+}
