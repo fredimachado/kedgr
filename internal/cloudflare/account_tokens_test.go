@@ -175,6 +175,8 @@ func TestIssueAccountTokenExactPolicyAndIdentity(t *testing.T) {
 			{Kind: "tunnel", ResourceID: env.account0, State: "ok"},
 			{Kind: "zone", ResourceID: min(env.zoneA, env.zoneB), State: "ok"},
 			{Kind: "zone", ResourceID: max(env.zoneA, env.zoneB), State: "ok"},
+			{Kind: "access_organizations", ResourceID: env.account0, State: "ok"},
+			{Kind: "access_apps", ResourceID: env.account0, State: "ok"},
 		}
 		if !slices.Equal(checks, wantChecks) {
 			t.Fatalf("checks = %+v, want %+v", checks, wantChecks)
@@ -1291,6 +1293,129 @@ func TestCreateAccountTokenPartialRecoveryNeverLeaksUntrustedName(t *testing.T) 
 				if strings.Contains(out, childSecret) || strings.Contains(out, env.oauthClient.Token) {
 					t.Fatalf("%s: %s leaked secret: %q", tc.name, label, out)
 				}
+			}
+		})
+	}
+}
+
+func TestCheckCredentialRunsAccessInventoryAndPreservesCategories(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("healthy DNS-off Access token passes tunnel and Access inventory checks", func(t *testing.T) {
+		env := newAccountTokenEnv(t, nil)
+		policy := env.resolvePolicy(t, env.account0, cloudflare.Requirements{DNS: false, Access: true})
+		if !policy.HasAccessPermissions() {
+			t.Fatalf("expected HasAccessPermissions=true for %+v", policy)
+		}
+		if zones, err := policy.Zones(); err != nil || len(zones) != 0 {
+			t.Fatalf("DNS-off Access policy must have no zones, got %v err=%v", zones, err)
+		}
+		issued, err := env.oauthClient.CreateAccountToken(ctx, cloudflare.TokenSpec{Name: "kedgr-access-ok", Policy: policy})
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		child := env.childClient(issued.Value)
+		checks, err := child.CheckCredential(ctx, policy, "")
+		if err != nil {
+			t.Fatalf("CheckCredential: %v (checks=%+v)", err, checks)
+		}
+		want := map[string]string{
+			"tunnel":               "ok",
+			"access_organizations": "ok",
+			"access_apps":          "ok",
+		}
+		if len(checks) != len(want) {
+			t.Fatalf("got %+v, want %d checks", checks, len(want))
+		}
+		for _, ch := range checks {
+			if want[ch.Kind] != ch.State || ch.ResourceID != env.account0 {
+				t.Fatalf("unexpected check %+v", ch)
+			}
+		}
+	})
+
+	cases := []struct {
+		name     string
+		setup    func(env accountTokenEnv)
+		wantErr  error
+		wantOrgs string
+		wantApps string
+	}{
+		{
+			name: "missing Zero Trust organization",
+			setup: func(env accountTokenEnv) {
+				env.fake.AddAccount(env.account0, "Account 0").SetOrganization("", "")
+			},
+			wantErr:  cloudflare.ErrAccessOrganizationMissing,
+			wantOrgs: "missing",
+			wantApps: "unchecked",
+		},
+		{
+			name: "refused identity provider read",
+			setup: func(env accountTokenEnv) {
+				env.fake.SetFault(cftest.OAuthFault{
+					Operation: "access_identity_providers",
+					AccountID: env.account0,
+					Phase:     "before",
+					Mode:      "status",
+					Status:    http.StatusForbidden,
+				})
+			},
+			wantErr:  cloudflare.ErrAccessOrganizationsRefused,
+			wantOrgs: "refused",
+			wantApps: "unchecked",
+		},
+		{
+			name: "refused Access apps read",
+			setup: func(env accountTokenEnv) {
+				env.fake.SetFault(cftest.OAuthFault{
+					Operation: "access_apps",
+					AccountID: env.account0,
+					Phase:     "before",
+					Mode:      "status",
+					Status:    http.StatusForbidden,
+				})
+			},
+			wantErr:  cloudflare.ErrAccessAppsRefused,
+			wantOrgs: "ok",
+			wantApps: "refused",
+		},
+		{
+			name: "unavailable Access API",
+			setup: func(env accountTokenEnv) {
+				env.fake.SetFault(cftest.OAuthFault{
+					Operation: "access_policies",
+					AccountID: env.account0,
+					Phase:     "before",
+					Mode:      "status",
+					Status:    http.StatusServiceUnavailable,
+				})
+			},
+			wantErr:  cloudflare.ErrAccessUnavailable,
+			wantOrgs: "unavailable",
+			wantApps: "unavailable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newAccountTokenEnv(t, nil)
+			policy := env.resolvePolicy(t, env.account0, cloudflare.Requirements{DNS: true, Access: true, ZoneIDs: []string{env.zoneA}})
+			issued, err := env.oauthClient.CreateAccountToken(ctx, cloudflare.TokenSpec{Name: "kedgr-access-fail", Policy: policy})
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			tc.setup(env)
+			checks, err := env.childClient(issued.Value).CheckCredential(ctx, policy, "")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("CheckCredential err=%v, want %v (checks=%+v)", err, tc.wantErr, checks)
+			}
+			got := make(map[string]string, len(checks))
+			for _, ch := range checks {
+				got[ch.Kind] = ch.State
+			}
+			if got["access_organizations"] != tc.wantOrgs || got["access_apps"] != tc.wantApps {
+				t.Fatalf("checks=%+v, want orgs=%q apps=%q", checks, tc.wantOrgs, tc.wantApps)
 			}
 		})
 	}

@@ -609,3 +609,78 @@ func TestAccessStateSurvivesReopenAndRetry(t *testing.T) {
 	}
 	wantAccessRows(t, reopened, intents, []AccessApplication{app}, []AccessPolicy{policy, adopted})
 }
+
+func TestCloudflareAccessOutstanding(t *testing.T) {
+	ctx := t.Context()
+	s, dir, key := testStore(t)
+
+	want := func(label string, store *Store, exp bool) {
+		t.Helper()
+		got, err := store.CloudflareAccessOutstanding(ctx)
+		if err != nil {
+			t.Fatalf("%s: CloudflareAccessOutstanding: %v", label, err)
+		}
+		if got != exp {
+			t.Fatalf("%s: CloudflareAccessOutstanding = %v, want %v", label, got, exp)
+		}
+	}
+
+	want("empty store", s, false)
+
+	op := openIngressOp(t, s, "public-intent")
+	if err := s.SetAccessIntents(ctx, op.ID, []AccessIntent{{Hostname: "pub.example.com", App: "web", Role: "web", Policy: ""}}); err != nil {
+		t.Fatal(err)
+	}
+	want("empty public intent alone", s, false)
+
+	if err := s.SetAccessIntents(ctx, op.ID, []AccessIntent{{Hostname: "priv.example.com", App: "web", Role: "web", Policy: "family"}}); err != nil {
+		t.Fatal(err)
+	}
+	want("protected intent", s, true)
+
+	// Reopen the same database for a different environment to confirm isolation.
+	if err := s.Finish(ctx, op.ID, Outcome{State: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(dir, key, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want("other env isolated from protected intent", other, false)
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Open(dir, key, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	op2 := openIngressOp(t, s, "cleanup-and-rows")
+
+	if err := s.DeleteAccessIntent(ctx, op2.ID, "priv.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	want("cleared protected intent", s, false)
+
+	if err := s.SetAccessApplication(ctx, op2.ID, protectedApp("priv.example.com", "web", "family")); err != nil {
+		t.Fatal(err)
+	}
+	want("application row", s, true)
+	if err := s.DeleteAccessApplication(ctx, op2.ID, "priv.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	want("cleared application row", s, false)
+
+	if err := s.SetAccessPolicy(ctx, op2.ID, AccessPolicy{AccountID: "acct", Name: "family", PolicyID: "pol-1", Created: true}); err != nil {
+		t.Fatal(err)
+	}
+	want("policy row", s, true)
+	if err := s.DeleteAccessPolicy(ctx, op2.ID, "family"); err != nil {
+		t.Fatal(err)
+	}
+	want("cleared policy row", s, false)
+}

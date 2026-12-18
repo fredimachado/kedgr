@@ -842,3 +842,46 @@ func TestOAuthFakeControlSeedsTokens(t *testing.T) {
 		t.Fatalf("unexpected seeded token: %v", res)
 	}
 }
+
+func TestOAuthFakeRoutesAccessWithChildPermissions(t *testing.T) {
+	f, srv := oauthFixture(t)
+	f.AddAccount("account-a", "Account A").AddZone("example.com")
+	scopes := []string{"account-settings.read", "zone.read", "account-api-tokens.write", "argotunnel.write", "access.write", "access-acct.write", "offline_access"}
+	status, tokResp := authorizeAndExchangeFake(t, f, srv, scopes, strings.Repeat("access-route-verifier-", 3))
+	if status != 200 {
+		t.Fatalf("oauth exchange: status %d body=%v", status, tokResp)
+	}
+	access := tokResp["access_token"].(string)
+
+	// Child with both account Access groups can read all four Access inventory endpoints.
+	bothBody := `{"name":"child-access-both","policies":[{"effect":"allow","resources":{"com.cloudflare.api.account.account-a":"*"},"permission_groups":[{"id":"` + TunnelWriteGroupID + `"},{"id":"` + AccessAccountWriteGroupID + `"},{"id":"` + AccessOrganizationsWriteGroupID + `"}]}]}`
+	status, resp := oauthRequest(t, srv, "POST", "/client/v4/accounts/account-a/tokens", access, bothBody)
+	if status != 200 {
+		t.Fatalf("create Access child: status %d body=%v", status, resp)
+	}
+	bothVal := resp["result"].(map[string]any)["value"].(string)
+	for _, ep := range []string{"organizations", "identity_providers", "policies", "apps"} {
+		st, _ := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/access/"+ep, bothVal, "")
+		if st != 200 {
+			t.Fatalf("both-group child GET access/%s = %d, want 200", ep, st)
+		}
+	}
+
+	// Child with only AccessAccountWriteGroupID is refused on organizations/identity_providers and allowed on policies/apps.
+	appsOnlyBody := `{"name":"child-apps-only","policies":[{"effect":"allow","resources":{"com.cloudflare.api.account.account-a":"*"},"permission_groups":[{"id":"` + TunnelWriteGroupID + `"},{"id":"` + AccessAccountWriteGroupID + `"}]}]}`
+	status, resp = oauthRequest(t, srv, "POST", "/client/v4/accounts/account-a/tokens", access, appsOnlyBody)
+	if status != 200 {
+		t.Fatalf("create apps-only child: status %d", status)
+	}
+	appsOnlyVal := resp["result"].(map[string]any)["value"].(string)
+	for _, ep := range []string{"organizations", "identity_providers"} {
+		if st, _ := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/access/"+ep, appsOnlyVal, ""); st != 403 {
+			t.Fatalf("apps-only child GET access/%s = %d, want 403", ep, st)
+		}
+	}
+	for _, ep := range []string{"policies", "apps"} {
+		if st, _ := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/access/"+ep, appsOnlyVal, ""); st != 200 {
+			t.Fatalf("apps-only child GET access/%s = %d, want 200", ep, st)
+		}
+	}
+}

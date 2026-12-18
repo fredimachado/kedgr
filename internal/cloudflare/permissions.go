@@ -259,6 +259,22 @@ func (p CredentialPolicy) Equal(other CredentialPolicy) bool {
 	return true
 }
 
+// HasAccessPermissions reports whether p's account resource carries both
+// account-scoped Cloudflare Access permission groups in addition to Tunnel Write.
+func (p CredentialPolicy) HasAccessPermissions() bool {
+	if !validResourceID(p.AccountID) {
+		return false
+	}
+	want := len(Permissions(false, true))
+	accountResource := accountResourcePrefix + p.AccountID
+	for _, pol := range p.canonical().Policies {
+		if pol.Resource == accountResource && len(pol.GroupIDs) >= want {
+			return true
+		}
+	}
+	return false
+}
+
 // Hash returns a deterministic SHA-256 hex digest of p's canonical form,
 // including the account ID and exact resource-to-group assignments.
 func (p CredentialPolicy) Hash() string {

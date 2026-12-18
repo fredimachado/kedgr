@@ -47,6 +47,25 @@ func accessOutstanding(ctx context.Context, tx *sql.Tx, env string) error {
 	return err
 }
 
+// CloudflareAccessOutstanding reports whether the environment holds any persisted
+// Cloudflare Access application, reusable policy, or protected hostname intent.
+// Empty public hostname intents do not count as outstanding Access state.
+func (s *Store) CloudflareAccessOutstanding(ctx context.Context) (bool, error) {
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	err = accessOutstanding(ctx, tx, s.env)
+	if errors.Is(err, errAccessOutstanding) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 // AccessIntents returns the Access intents of app, or of every app when app is empty, ordered by hostname.
 func (s *Store) AccessIntents(ctx context.Context, app string) ([]AccessIntent, error) {
 	rows, err := s.query(ctx, `SELECT hostname,app,role,policy FROM ingress_access_intents WHERE environment=? AND (?='' OR app=?) ORDER BY hostname`, s.env, app, app)

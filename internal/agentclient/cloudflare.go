@@ -62,13 +62,15 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 	prevKey := api.JSONField[api.CloudflareCredentialStatus]("Previous")
 	depsKey := api.JSONField[api.CloudflareCredentialStatus]("Dependencies")
 	reqZonesKey := api.JSONField[api.CloudflareCredentialStatus]("RequiredZoneIDs")
+	accessReqKey := api.JSONField[api.CloudflareCredentialStatus]("AccessRequired")
+	accessOutKey := api.JSONField[api.CloudflareCredentialStatus]("AccessOutstanding")
 	keptTunnelKey := api.JSONField[api.CloudflareCredentialStatus]("KeptTunnel")
 	checksKey := api.JSONField[api.CloudflareCredentialStatus]("Checks")
 	actionKey := api.JSONField[api.CloudflareCredentialStatus]("ActionRequired")
 
 	members, err := objectMembers(data,
 		projectKey, envKey, modeKey, secretKey, appliedAcctKey, revKey, attemptKey,
-		curKey, prevKey, depsKey, reqZonesKey, keptTunnelKey, checksKey, actionKey,
+		curKey, prevKey, depsKey, reqZonesKey, accessReqKey, accessOutKey, keptTunnelKey, checksKey, actionKey,
 	)
 	if err != nil {
 		return api.CloudflareCredentialStatus{}, err
@@ -130,6 +132,16 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 	if out.RequiredZoneIDs, err = parseOptionalStringSlice(members[reqZonesKey], 128); err != nil {
 		return api.CloudflareCredentialStatus{}, ErrInvalidResponse
 	}
+	if raw, present := members[accessReqKey]; present {
+		if out.AccessRequired, ok = jsonOptionalBool(raw); !ok {
+			return api.CloudflareCredentialStatus{}, ErrInvalidResponse
+		}
+	}
+	if raw, present := members[accessOutKey]; present {
+		if out.AccessOutstanding, ok = jsonOptionalBool(raw); !ok {
+			return api.CloudflareCredentialStatus{}, ErrInvalidResponse
+		}
+	}
 	if out.KeptTunnel, err = parseOptionalKeptTunnel(members[keptTunnelKey]); err != nil {
 		return api.CloudflareCredentialStatus{}, ErrInvalidResponse
 	}
@@ -165,6 +177,18 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 		}
 	}
 	return out, nil
+}
+
+func jsonOptionalBool(raw json.RawMessage) (bool, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false, true
+	}
+	var b bool
+	if err := json.Unmarshal(trimmed, &b); err != nil {
+		return false, false
+	}
+	return b, true
 }
 
 func jsonNonNegativeInt64(raw json.RawMessage) (int64, bool) {
@@ -271,7 +295,7 @@ func parseOptionalCapabilityChecks(raw json.RawMessage) ([]cloudflare.Capability
 		if err := strictjson.Unmarshal(item, &ch); err != nil {
 			return nil, ErrInvalidResponse
 		}
-		if !slices.Contains([]string{"verify", "tunnel", "zone", "token"}, ch.Kind) ||
+		if !slices.Contains([]string{"verify", "tunnel", "zone", "token", "access_organizations", "access_apps"}, ch.Kind) ||
 			!slices.Contains([]string{"ok", "refused", "invalid", "unavailable", "missing", "unchecked"}, ch.State) ||
 			(ch.ResourceID != "" && !validStatusID(ch.ResourceID)) {
 			return nil, ErrInvalidResponse
@@ -285,7 +309,7 @@ func validateManagedChecks(cur *api.CloudflareTokenMetadata, checks []cloudflare
 	if len(checks) == 0 {
 		return ErrInvalidResponse
 	}
-	var hasVerify, hasTunnel bool
+	var hasVerify, hasTunnel, hasAccessOrgs, hasAccessApps bool
 	seenZones := make(map[string]bool, len(cur.ZoneIDs))
 	allOK := true
 	for _, ch := range checks {
@@ -308,11 +332,24 @@ func validateManagedChecks(cur *api.CloudflareTokenMetadata, checks []cloudflare
 				return ErrInvalidResponse
 			}
 			seenZones[ch.ResourceID] = true
+		case "access_organizations":
+			if hasAccessOrgs || ch.ResourceID != cur.AccountID {
+				return ErrInvalidResponse
+			}
+			hasAccessOrgs = true
+		case "access_apps":
+			if hasAccessApps || ch.ResourceID != cur.AccountID {
+				return ErrInvalidResponse
+			}
+			hasAccessApps = true
 		default:
 			return ErrInvalidResponse
 		}
 	}
 	if allOK && (!hasVerify || !hasTunnel || len(seenZones) != len(cur.ZoneIDs)) {
+		return ErrInvalidResponse
+	}
+	if allOK && cur.Policy.HasAccessPermissions() && (!hasAccessOrgs || !hasAccessApps) {
 		return ErrInvalidResponse
 	}
 	return nil

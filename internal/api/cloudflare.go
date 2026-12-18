@@ -41,20 +41,22 @@ type CloudflareKeptTunnel struct {
 // CloudflareCredentialStatus is the admin-only projection returned by
 // GET cloudflare/credential. It never holds secret values or hashes of them.
 type CloudflareCredentialStatus struct {
-	Project          string                       `json:"project"`
-	Environment      string                       `json:"environment"`
-	Mode             string                       `json:"mode"`
-	SecretName       string                       `json:"secret_name,omitempty"`
-	AppliedAccountID string                       `json:"applied_account_id,omitempty"`
-	Revision         int64                        `json:"revision"`
-	AttemptID        string                       `json:"attempt_id,omitempty"`
-	Current          *CloudflareTokenMetadata     `json:"current,omitempty"`
-	Previous         *CloudflareTokenMetadata     `json:"previous,omitempty"`
-	Dependencies     []string                     `json:"dependencies,omitempty"`
-	RequiredZoneIDs  []string                     `json:"required_zone_ids,omitempty"`
-	KeptTunnel       *CloudflareKeptTunnel        `json:"kept_tunnel,omitempty"`
-	Checks           []cloudflare.CapabilityCheck `json:"checks,omitempty"`
-	ActionRequired   string                       `json:"action_required,omitempty"`
+	Project           string                       `json:"project"`
+	Environment       string                       `json:"environment"`
+	Mode              string                       `json:"mode"`
+	SecretName        string                       `json:"secret_name,omitempty"`
+	AppliedAccountID  string                       `json:"applied_account_id,omitempty"`
+	Revision          int64                        `json:"revision"`
+	AttemptID         string                       `json:"attempt_id,omitempty"`
+	Current           *CloudflareTokenMetadata     `json:"current,omitempty"`
+	Previous          *CloudflareTokenMetadata     `json:"previous,omitempty"`
+	Dependencies      []string                     `json:"dependencies,omitempty"`
+	RequiredZoneIDs   []string                     `json:"required_zone_ids,omitempty"`
+	AccessRequired    bool                         `json:"access_required,omitempty"`
+	AccessOutstanding bool                         `json:"access_outstanding,omitempty"`
+	KeptTunnel        *CloudflareKeptTunnel        `json:"kept_tunnel,omitempty"`
+	Checks            []cloudflare.CapabilityCheck `json:"checks,omitempty"`
+	ActionRequired    string                       `json:"action_required,omitempty"`
 }
 
 // CloudflarePolicyDiff summarizes the canonical policy difference between an
