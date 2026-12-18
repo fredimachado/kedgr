@@ -1,16 +1,21 @@
 #!/bin/bash
-# 140-cloudflare-access-credentials exercises PR D (part 1):
+# 140-cloudflare-access-credentials exercises PR D (parts 1 & 2, plan steps 1–9):
 # - Step 1: connect a public DNS-managed environment using the standard OAuth profile.
 # - Step 2: add protected image and Compose hostnames in an overlay and preview
 #   precisely the two account-wide Access permission additions + additional consent.
-# - Step 4: authorize access.write and access-acct.write (never zone-access.write)
-#   through the fake, replace the credential, inspect its exact policy, verify the
-#   old token ID is retired only after agent checks, and confirm repeat connect is no-op.
-# - Step 5: connect a DNS-disabled protected environment and confirm both account
-#   Access permissions are granted with zero zone grants.
-# - Step 6: refuse identity-provider reads, app reads, and the first real Access
-#   writes separately, verifying distinct fixed errors, preserved service availability,
-#   and no silent fallback to public routes.
+# - Step 3: decline consent, attempt protected publication, verify safe refusal
+#   and zero public routes or unprotected DNS records.
+# - Step 4: verify noninteractive refusal, authorize access.write and access-acct.write
+#   interactively via PTY, replace credential, verify agent readback before retirement.
+# - Step 5: connect a DNS-disabled protected environment (both Access rights, zero zones).
+# - Step 6: refuse identity-provider reads, app reads, and first real Access writes
+#   separately, verifying distinct fixed errors, preserved service, and no public fallback.
+# - Step 7: start deliberate Access removal, interrupt cleanup mid-way, verify permission
+#   reduction and disconnect remain blocked while Access state is outstanding.
+# - Step 8: finish cleanup, preview reduction, replace to smaller policy, confirm external
+#   Access resources and unrelated DNS records remain unchanged.
+# - Step 9: log out locally, then run protected deployment and faulted recovery using
+#   the agent's child credential alone with zero OAuth calls.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -43,6 +48,7 @@ inv_dir="$work/inv-checkout"
 inv2_dir="$work/inv2-checkout"
 mkdir -p "$dns_dir/.kedgr" "$nodns_dir/.kedgr" "$inv_dir/.kedgr" "$inv2_dir/.kedgr" "$work/browser-bin" || exit 1
 manual_file="$work/manual-token"
+auth_file="$work/manual-auth.hdr"
 cf_pid="$work/fakecloudflare-140.pid"
 cf_log="$LOG/fakecloudflare-140.log"
 cfg="$work/cli-config.json"
@@ -50,9 +56,15 @@ cfg="$work/cli-config.json"
 fake_started=""
 agent_changed=""
 dns_deployed=""
+nodns_deployed=""
 image_imported=""
 
 die() { fail "$1" "${2:-}"; finish; }
+
+manual_api() {
+  curl_local -fsS -X "$1" -H "@$auth_file" -H 'Content-Type: application/json' \
+    --data-binary "${3:-}" "http://$addr/client/v4/$2"
+}
 
 cleanup() {
   local code=$? image
@@ -60,10 +72,13 @@ cleanup() {
     curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null 2>&1 || :
     curl_local -fsS -X DELETE "http://$addr/_fake/faults" >/dev/null 2>&1 || :
   fi
+  if [ -n "$nodns_deployed" ]; then
+    "$BIN" destroy --project "$nodns_proj" -e "$nodns_env" --config "$cfg" --confirm "$nodns_proj/$nodns_env" --tunnel >/dev/null 2>&1 || :
+  fi
   if [ -n "$dns_deployed" ]; then
     "$BIN" destroy --project "$dns_proj" -e "$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" --tunnel >/dev/null 2>&1 || :
   fi
-  d network rm "$dns_proj-$dns_env" "$nodns_proj-$nodns_env" "$inv_proj-$inv_env" >/dev/null 2>&1 || :
+  d network rm "$dns_proj-$dns_env" "$nodns_proj-$nodns_env" >/dev/null 2>&1 || :
   if [ -n "$agent_changed" ]; then
     stop_agent >/dev/null 2>&1 || :
     cp "$work/agent.before" "$RUN/agent.json" || echo "could not restore agent configuration" >&2
@@ -97,7 +112,7 @@ web_repo="$REG/e2e/web"
 web_img="$REG/e2e/web@$WEB_V1_DIGEST"
 
 # Start fakecloudflare with OAuth and Access endpoints.
-(umask 077; openssl rand -hex 32 >"$manual_file") || die "create fake manual token"
+(umask 077; openssl rand -hex 32 >"$manual_file"; printf 'Authorization: Bearer %s\n' "$(cat "$manual_file")" >"$auth_file") || die "create fake manual token"
 spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$acct_id" -token-file "$manual_file" -zones example.com
 fake_started=1
 serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
@@ -142,6 +157,7 @@ add_isolated_env "$nodns_proj" "$nodns_env" "KEDGR_CF140_NODNS_TOKEN" || die "ad
 add_isolated_env "$inv_proj" "$inv_env" "KEDGR_CF140_INV_TOKEN" || die "add inv env"
 add_isolated_env "$inv2_proj" "$inv2_env" "KEDGR_CF140_INV2_TOKEN" || die "add inv2 env"
 create_environment_network "$dns_proj-$dns_env" || die "create dns environment network"
+create_environment_network "$nodns_proj-$nodns_env" || die "create nodns environment network"
 start_agent >/dev/null || die "start agent with isolated environments"
 
 # Fake browser helper completes redirects in memory and records scope requests (never secrets/codes).
@@ -319,6 +335,39 @@ jq -e '
 after_preview_creates=$(curl_local -fsS "http://$addr/_fake/calls" | jq --argjson n "$before_calls" '[.[$n:][] | select(.Operation=="tokens_create")] | length') || die "count preview creates"
 [ "$after_preview_creates" -eq 0 ] || die "step 2 preview created tokens"
 pass "step 2: protected image + Compose overlay previews precisely the two account-wide Access additions"
+
+# ---------------------------------------------------------------------------
+# Step 3: Decline consent; attempt protected publication; verify safe refusal and no public fallback.
+# ---------------------------------------------------------------------------
+curl_local -fsS -X DELETE "http://$addr/_fake/calls" >/dev/null || die "clear calls before step 3"
+cat >"$work/step3-decline.json" <<'JSON'
+[{"wait_text":"Update the managed credential?","timeout":"60s"},
+ {"type":"n"},{"keys":["enter"]},{"expect_exit":1},{"snapshot":"declined"}]
+JSON
+CI= "$TUI_BIN" --command "$CF_CLI_BIN cloudflare connect --context $dns_proj/$dns_env --config $cfg" \
+  --size 180x65 --script "$work/step3-decline.json" --out "$LOG/tui-cf140-decline" --timeout 120s \
+  --env "PATH=$work/browser-bin:$PATH" --redact-env KEDGR_CF140_DNS_TOKEN >"$work/step3-driver.log" 2>&1 || die "step 3 decline driver failed" "$(cat "$work/step3-driver.log")"
+[ ! -e "$work/browser.events" ] || die "step 3 declined consent opened browser"
+declined_creates=$(curl_local -fsS "http://$addr/_fake/calls" | jq '[.[] | select(.Operation=="tokens_create")] | length') || die "count step 3 creates"
+[ "$declined_creates" -eq 0 ] || die "step 3 declined consent created tokens"
+
+code=0
+out3_dep=$("$BIN" deploy web --version v1 --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || code=$?
+[ "$code" -ne 0 ] || die "step 3 protected deploy without Access credential must fail" "$out3_dep"
+grep -Fq "kedgr cloudflare connect" <<<"$out3_dep" || die "step 3 deploy refusal missing connect guidance" "$out3_dep"
+
+code=0
+out3_ing=$("$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || code=$?
+[ "$code" -ne 0 ] || die "step 3 protected ingress apply without Access credential must fail" "$out3_ing"
+grep -Fq "kedgr cloudflare connect" <<<"$out3_ing" || die "step 3 ingress refusal missing connect guidance" "$out3_ing"
+
+state3=$(curl_local -fsS "http://$addr/_fake/state") || die "read fake state after step 3"
+jq -e --arg priv "$priv_host" --arg adm "$admin_host" --arg pub "$pub_host" '
+  ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$priv or .hostname==$adm)] | length) == 0
+  and ([.records["example.com"][]? | select(.name==$priv or .name==$adm)] | length) == 0
+  and ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$pub)] | length) == 1
+' <<<"$state3" >/dev/null || die "step 3 leaked unprotected route/DNS or broke existing public route" "$state3"
+pass "step 3: declined consent opened no browser and refused protected publication with zero public fallback"
 
 # ---------------------------------------------------------------------------
 # Step 4: Noninteractive consent refusal, interactive incremental consent, policy & agent-checked retirement.
@@ -564,5 +613,126 @@ jq -e --arg priv "$priv_host" --arg adm "$admin_host" '
   and ([.access_apps[]? | select(.destinations[0].uri==$priv or .destinations[0].uri==$adm)] | length) == 2
 ' <<<"$state_ok" >/dev/null || die "protected deploy did not create guarded rules and Access apps" "$state_ok"
 pass "step 6c: refused first Access write failed safely without public fallback, preserved service, and recovery applied protected routes"
+
+# ---------------------------------------------------------------------------
+# Step 7: Start deliberate removal, interrupt cleanup, verify reduction & disconnect stay blocked.
+# ---------------------------------------------------------------------------
+# Seed unrelated external Access policy, external Access app, and unrelated DNS record
+# so Step 8 proves cleanup and policy reduction leave external objects untouched.
+ext_idp=$(curl_local -fsS "http://$addr/_fake/state" | jq -er '[.identity_providers[] | select(.type=="onetimepin")][0].id') || die "read OTP IDP for external fixture"
+ext_pol=$(manual_api POST "accounts/$acct_id/access/policies" '{"name":"external-manual-policy","decision":"allow","include":[{"email":{"email":"ext@example.com"}}]}' | jq -er '.result.id') || die "seed external Access policy"
+ext_host="ext-$nonce.example.com"
+ext_app=$(manual_api POST "accounts/$acct_id/access/apps" "$(jq -nc --arg h "$ext_host" --arg idp "$ext_idp" --arg p "$ext_pol" '{name:"external-manual-app",type:"self_hosted",destinations:[{type:"public",uri:$h}],allowed_idps:[$idp],auto_redirect_to_identity:true,session_duration:"24h",policies:[{id:$p,precedence:1}]}')" | jq -er '.result.id') || die "seed external Access app"
+zone_id=$(manual_api GET "zones?name=example.com" | jq -er '.result[0].id') || die "read example.com zone ID"
+ext_dns_name="ext-dns-$nonce.example.com"
+ext_dns_id=$(manual_api POST "zones/$zone_id/dns_records" "$(jq -nc --arg n "$ext_dns_name" '{type:"TXT",name:$n,content:"unrelated-record",ttl:1}')" | jq -er '.result.id') || die "seed unrelated DNS record"
+
+# Remove protection deliberately through #671's workflow (overlay removes access declarations).
+cat >"$dns_dir/.kedgr/kedgr.$dns_env.yml" <<YML
+apps:
+  web:
+    roles:
+      main:
+        hostnames: [$pub_host, $priv_host]
+  admin:
+    kind: compose
+    file: admin.compose.yml
+    deploy: {verify: false}
+    hostnames:
+      - hostname: $admin_host
+        service: web
+        port: 80
+YML
+
+# Interrupt Access cleanup mid-way by failing DELETE /access/apps with 500.
+curl_local -fsS -X POST -H 'Content-Type: application/json' \
+  --data-binary "$(jq -nc --arg p "/accounts/$acct_id/access/apps" '{method:"DELETE",prefix:$p,status:500}')" \
+  "http://$addr/_fake/fail" >/dev/null || die "inject DELETE /access/apps 500"
+code=0
+out7_clean=$("$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || code=$?
+[ "$code" -ne 0 ] || die "step 7 interrupted Access cleanup must fail" "$out7_clean"
+curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die "clear step 7 fault"
+
+st7=$("$CF_CLI_BIN" cloudflare status --context "$dns_proj/$dns_env" --config "$cfg" --json) || die "read step 7 status"
+jq -e '.access_outstanding==true and ((.dependencies // []) | index("access") != null)' <<<"$st7" >/dev/null || die "step 7 status missing outstanding access dependency" "$st7"
+
+# Permission reduction preview must still retain both Access permissions while cleanup is incomplete.
+prev7=$("$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --dry-run --json 2>"$work/step7-prev.err") || die "step 7 connect preview failed" "$(cat "$work/step7-prev.err")"
+jq -e '.cloudflare_access==true and .planned_action=="noop" and ((.removed_permissions // []) | length) == 0' <<<"$prev7" >/dev/null || die "step 7 did not retain Access permissions during interrupted cleanup" "$prev7"
+
+# Disconnect must remain blocked while Access state is outstanding.
+curl_local -fsS -X DELETE "http://$addr/_fake/calls" >/dev/null || die "clear calls before step 7 disconnect"
+code=0
+disc7=$("$CF_CLI_BIN" cloudflare disconnect --context "$dns_proj/$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" --json 2>"$work/step7-disc.err") || code=$?
+[ "$code" -eq 1 ] || die "step 7 disconnect during interrupted cleanup should exit 1, got $code" "$disc7"
+jq -e '.outcome_state=="blocked"' <<<"$disc7" >/dev/null || die "step 7 disconnect unexpected JSON" "$disc7"
+grep -Fq "access" "$work/step7-disc.err" || die "step 7 disconnect stderr missing access dependency" "$(cat "$work/step7-disc.err")"
+disc7_dels=$(curl_local -fsS "http://$addr/_fake/calls" | jq '[.[] | select(.Operation=="tokens_delete")] | length') || die "count step 7 deletes"
+[ "$disc7_dels" -eq 0 ] || die "step 7 blocked disconnect deleted tokens"
+pass "step 7: interrupted Access cleanup kept permissions retained and blocked disconnect"
+
+# ---------------------------------------------------------------------------
+# Step 8: Finish cleanup, preview reduction, replace to smaller policy, confirm external objects untouched.
+# ---------------------------------------------------------------------------
+out8_clean=$("$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || die "step 8 finish Access cleanup failed" "$out8_clean"
+st8_pre=$("$CF_CLI_BIN" cloudflare status --context "$dns_proj/$dns_env" --config "$cfg" --json) || die "read step 8 pre-reduction status"
+jq -e '.access_outstanding==false and ((.dependencies // []) | index("access") == null)' <<<"$st8_pre" >/dev/null || die "step 8 status still reports outstanding access after cleanup" "$st8_pre"
+
+prev8=$("$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --dry-run --json 2>"$work/step8-prev.err") || die "step 8 reduction preview failed" "$(cat "$work/step8-prev.err")"
+jq -e '.cloudflare_access==false and .planned_action=="replace" and ((.removed_permissions // []) | length) == 2' <<<"$prev8" >/dev/null || die "step 8 preview did not show 2 removed Access permissions" "$prev8"
+
+red8=$("$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" --json 2>"$work/step8-red.err") || die "step 8 reduction connect failed" "$(cat "$work/step8-red.err")"
+jq -e '.outcome_state=="connected" and .credential_installed==true and .credential_confirmed==true and .retirement_pending==false' <<<"$red8" >/dev/null || die "step 8 reduction unexpected outcome" "$red8"
+
+st8_post=$("$CF_CLI_BIN" cloudflare status --context "$dns_proj/$dns_env" --config "$cfg" --json) || die "read step 8 post-reduction status"
+jq -e --arg acct "com.cloudflare.api.account.$acct_id" --arg old "$token2_id" '
+  .mode=="managed"
+  and .previous==null
+  and .current.id != $old
+  and ((.current.access_permissions // false) == false)
+  and ([.current.policy.policies[] | select(.resource==$acct) | .group_ids[]] | sort) == ["10000000000000000000000000000001"]
+' <<<"$st8_post" >/dev/null || die "step 8 post-reduction policy still carries Access permissions" "$st8_post"
+
+# Confirm external Access policy, external Access app, and unrelated DNS record remain untouched.
+state8=$(curl_local -fsS "http://$addr/_fake/state") || die "read fake state after step 8"
+jq -e --arg ep "$ext_pol" --arg ea "$ext_app" --arg ed "$ext_dns_id" --arg en "$ext_dns_name" '
+  .access_policies[$ep] != null
+  and .access_apps[$ea] != null
+  and ([.access_apps[] | select(.name | startswith("kedgr:"))] | length) == 0
+  and ([.access_policies[] | select(.name | startswith("kedgr:"))] | length) == 0
+  and ([.records["example.com"][]? | select(.id==$ed and .name==$en)] | length) == 1
+' <<<"$state8" >/dev/null || die "step 8 altered external Access objects or unrelated DNS record" "$state8"
+pass "step 8: finished cleanup, reduced credential to smaller policy, and left external Access and DNS intact"
+
+# ---------------------------------------------------------------------------
+# Step 9: Log out locally; run protected deployment and faulted recovery using agent child credential alone.
+# ---------------------------------------------------------------------------
+"$CF_CLI_BIN" cloudflare logout >/dev/null 2>"$work/step9-logout.err" || die "step 9 cloudflare logout failed" "$(cat "$work/step9-logout.err")"
+curl_local -fsS -X DELETE "http://$addr/_fake/calls" >/dev/null || die "clear calls before step 9"
+
+out9_dep=$("$BIN" deploy web --version v1 --project "$nodns_proj" -e "$nodns_env" --config "$cfg" --manifest-dir "$nodns_dir/.kedgr" 2>&1) || die "step 9 post-logout deploy failed" "$out9_dep"
+nodns_deployed=1
+
+# Fault POST /access/apps with 500 to exercise protected recovery after logout, then clear and retry.
+curl_local -fsS -X POST -H 'Content-Type: application/json' \
+  --data-binary "$(jq -nc --arg p "/accounts/$acct_id/access/apps" '{method:"POST",prefix:$p,status:500}')" \
+  "http://$addr/_fake/fail" >/dev/null || die "inject step 9 POST /access/apps 500"
+code=0
+out9_fail=$("$BIN" ingress apply --project "$nodns_proj" -e "$nodns_env" --config "$cfg" --manifest-dir "$nodns_dir/.kedgr" 2>&1) || code=$?
+[ "$code" -ne 0 ] || die "step 9 faulted protected ingress apply must fail" "$out9_fail"
+curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die "clear step 9 fault"
+
+out9_ok=$("$BIN" ingress apply --project "$nodns_proj" -e "$nodns_env" --config "$cfg" --manifest-dir "$nodns_dir/.kedgr" 2>&1) || die "step 9 post-logout recovery ingress apply failed" "$out9_ok"
+state9=$(curl_local -fsS "http://$addr/_fake/state") || die "read fake state after step 9"
+jq -e --arg h "$nodns_host" '
+  ([.access_apps[]? | select(.destinations[0].uri==$h)] | length) == 1
+  and ([.configs[]?.ingress[]? | select(.hostname==$h and .originRequest.access.required==true)] | length) == 1
+' <<<"$state9" >/dev/null || die "step 9 post-logout protected deployment did not publish guarded route" "$state9"
+
+calls9=$(curl_local -fsS "http://$addr/_fake/calls") || die "read step 9 fake calls"
+jq -e '
+  ([.[] | select(.Operation=="authorize" or .Operation=="exchange" or .Operation=="refresh" or .Operation=="revoke" or .Operation=="tokens_create" or .Operation=="tokens_delete" or .Operation=="tokens_list" or .Operation=="tokens_get")] | length) == 0
+' <<<"$calls9" >/dev/null || die "step 9 made OAuth calls after local logout" "$calls9"
+pass "step 9: post-logout protected deployment and faulted recovery succeeded with child credential alone and zero OAuth calls"
 
 finish

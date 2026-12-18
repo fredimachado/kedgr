@@ -123,4 +123,4 @@
 137-cloudflare-connect 90
 138-cloudflare-lifecycle 60
 139-cloudflare-guided 90
-140-cloudflare-access-credentials 90
+140-cloudflare-access-credentials 150
