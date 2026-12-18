@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -789,4 +791,47 @@ func TestCloudflareDisconnectMarkRetiredUsesDisconnectGuidance(t *testing.T) {
 			t.Fatalf("disconnect --mark-retired must not emit rotate guidance:\n%s", out.String())
 		}
 	})
+}
+
+func TestCloudflareDisconnectPreviewsCredentialAndDependenciesBeforeRefusal(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg, fake, accountID, _, oldTokID, _ := rotateFixture(t, agent)
+	agent.credential.Dependencies = []string{"ingress", "routes"}
+
+	origConfirm := cloudflareConfirmFunc
+	t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+	confirmCalled := false
+	cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, _, _ string) (bool, error) {
+		confirmCalled = true
+		return false, nil
+	}
+
+	beforeCalls := len(fake.Calls())
+	var out, errs bytes.Buffer
+	code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+	if code != 1 {
+		t.Fatalf("blocked disconnect exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+	}
+	if confirmCalled {
+		t.Fatalf("confirmation prompt must not run when disconnect is blocked by dependencies")
+	}
+	preview := out.String()
+	for _, want := range []string{
+		"Disconnect managed Cloudflare credential for shop/prod:",
+		"Account:      " + accountID,
+		"Secret:       CF_TOKEN",
+		"Token:        kedgr-shop-prod-old (" + oldTokID + ")",
+		"Dependencies: ingress, routes",
+	} {
+		if !strings.Contains(preview, want) {
+			t.Errorf("disconnect preview missing %q:\n%s", want, preview)
+		}
+	}
+	if strings.Contains(preview, "Dependencies: none") {
+		t.Errorf("blocked disconnect preview must not claim Dependencies: none:\n%s", preview)
+	}
+	if len(agent.secretDeletes) != 0 || len(agent.secretPosts) != 0 || len(fake.Calls()[beforeCalls:]) != 0 {
+		t.Fatalf("blocked disconnect sent mutations: deletes=%d posts=%d cf=%d",
+			len(agent.secretDeletes), len(agent.secretPosts), len(fake.Calls()[beforeCalls:]))
+	}
 }

@@ -203,6 +203,12 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 
 	secrets := []string{target.agent.Token, f.confirm}
 
+	// Preview validated active credential, actual dependencies, and any kept tunnel record
+	// before refusal checks; confirmation and mutations remain behind the refusal gates.
+	if !f.asJSON {
+		printDisconnectPreview(out, wantConfirm, st)
+	}
+
 	// Live dependency gate: refuse applied ingress, managed routes / adopted DNS cleanup,
 	// active connector dependencies, and tunnel token secret. Never invoke destroy or ingress.
 	if len(st.Dependencies) > 0 {
@@ -233,10 +239,6 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 		return blockedPendingApprovalDisconnect(plan, wantConfirm, pending, secrets)
 	}
 
-	// Preview active credential, dependencies (none), and any kept tunnel record.
-	if !f.asJSON {
-		printDisconnectPreview(out, wantConfirm, st)
-	}
 	if f.confirm == "" {
 		if f.asJSON {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "unconfirmed", "pass --confirm "+wantConfirm, cloudflareOutcome{Installed: true}),
@@ -843,7 +845,11 @@ func printDisconnectPreview(out io.Writer, targetRef string, st api.CloudflareCr
 		fmt.Fprintf(out, "  Secret:       %s\n", st.SecretName)
 		fmt.Fprintf(out, "  Token:        %s (%s)\n", st.Current.Name, st.Current.ID)
 	}
-	fmt.Fprintln(out, "  Dependencies: none")
+	if safeDeps := safeCloudflareDependencies(st.Dependencies); len(safeDeps) > 0 {
+		fmt.Fprintf(out, "  Dependencies: %s\n", strings.Join(safeDeps, ", "))
+	} else {
+		fmt.Fprintln(out, "  Dependencies: none")
+	}
 	if st.KeptTunnel != nil {
 		fmt.Fprintf(out, "  Kept tunnel:  %s (%s)\n", st.KeptTunnel.Name, st.KeptTunnel.ID)
 		fmt.Fprintln(out, "  Note:         Disconnecting removes the managed credential used to inspect this kept tunnel.")
