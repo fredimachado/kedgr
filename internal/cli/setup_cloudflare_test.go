@@ -84,7 +84,7 @@ func TestSetupCloudflareMissingFieldsOnlyPrintGuidance(t *testing.T) {
 			if code != 1 || out != "" {
 				t.Fatalf("exit %d, stdout %q", code, out)
 			}
-			want := "Cloudflare configuration is incomplete.\nAdd the following fields under the ingress.cloudflare mapping in kedgr.prod.yml and run connect again.\n"
+			want := "Cloudflare configuration is incomplete.\nAdd the following fields under the ingress.cloudflare mapping in kedgr.prod.yml.\n"
 			if tc.account {
 				want += "Replace <YOUR_CLOUDFLARE_ACCOUNT_ID> with your Cloudflare account ID.\n"
 			}
@@ -97,6 +97,9 @@ func TestSetupCloudflareMissingFieldsOnlyPrintGuidance(t *testing.T) {
 			}
 			if !strings.Contains(errout, want) {
 				t.Fatalf("missing exact file and snippet:\n%s", errout)
+			}
+			if strings.Contains(errout, "run connect again") || !strings.Contains(errout, "After editing the manifest, run kedgr setup again.") {
+				t.Fatalf("wrong setup follow-up: %s", errout)
 			}
 			if tc.account && (!strings.Contains(errout, "kedgr cloudflare login") || !strings.Contains(errout, "kedgr cloudflare accounts")) {
 				t.Fatalf("missing account discovery guidance: %s", errout)

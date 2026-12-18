@@ -38,7 +38,7 @@ func TestCloudflareSnippetNamesExactFileAndFields(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.account || tc.secret {
-				want := "Cloudflare configuration is incomplete.\nAdd the following fields under the ingress.cloudflare mapping in kedgr.prod.yml and run connect again.\n\ningress:\n  cloudflare:\n"
+				want := "Cloudflare configuration is incomplete.\nAdd the following fields under the ingress.cloudflare mapping in kedgr.prod.yml.\n\ningress:\n  cloudflare:\n"
 				if tc.account {
 					want += "    account_id: acct\n"
 				}

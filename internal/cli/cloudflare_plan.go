@@ -338,7 +338,7 @@ func planCloudflarePreparation(ctx context.Context, target cloudflareTarget, f c
 	if err != nil {
 		return cloudflarePlan{}, err
 	}
-	plan.snippet = snippet
+	plan.snippet = snippet + "After editing the manifest, run kedgr cloudflare connect again.\n"
 	return plan, nil
 }
 

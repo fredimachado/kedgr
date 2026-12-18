@@ -64,7 +64,7 @@ apps:
 		t.Fatalf("expected exit 1 for missing manifest fields, got %d (out=%q err=%q)", code, out.String(), errs.String())
 	}
 	combined := out.String() + "\n" + errs.String()
-	for _, want := range []string{"kedgr.prod.yml", "account_id: acct-shop", "api_token_secret: CLOUDFLARE_API_TOKEN"} {
+	for _, want := range []string{"kedgr.prod.yml", "account_id: acct-shop", "api_token_secret: CLOUDFLARE_API_TOKEN", "After editing the manifest, run kedgr cloudflare connect again."} {
 		if !strings.Contains(combined, want) {
 			t.Errorf("missing %q in guidance output:\n%s", want, combined)
 		}
