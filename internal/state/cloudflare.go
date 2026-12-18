@@ -18,12 +18,9 @@ import (
 )
 
 const (
-	cloudflareMetadataVersion       = 1
-	maxCloudflareMetadataBytes      = 64 * 1024
-	maxCloudflareTextBytes          = 256
-	maxCloudflareResourceIDLen      = 128
-	cloudflareAccountResourcePrefix = "com.cloudflare.api.account."
-	cloudflareZoneResourcePrefix    = "com.cloudflare.api.account.zone."
+	cloudflareMetadataVersion  = 1
+	maxCloudflareMetadataBytes = 64 * 1024
+	maxCloudflareTextBytes     = 256
 )
 
 // CloudflareToken describes one Kedgr-managed Cloudflare account API token
@@ -91,24 +88,10 @@ func validCloudflareText(s string, maxLen int) bool {
 	return true
 }
 
-func validCloudflareResourceID(id string) bool {
-	if len(id) == 0 || len(id) > maxCloudflareResourceIDLen {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
 func normalizeCloudflareToken(tok CloudflareToken, requireManaged bool) (CloudflareToken, error) {
 	if !validCloudflareText(tok.ID, maxCloudflareTextBytes) ||
 		!validCloudflareText(tok.Name, maxCloudflareTextBytes) ||
-		!validCloudflareResourceID(tok.AccountID) ||
+		!validCloudflareText(tok.AccountID, maxCloudflareTextBytes) ||
 		!validCloudflareText(tok.ClientID, maxCloudflareTextBytes) ||
 		!validCloudflareText(tok.PolicyHash, maxCloudflareTextBytes) {
 		return CloudflareToken{}, errors.New("invalid cloudflare credential metadata")
@@ -145,26 +128,11 @@ func normalizeCloudflareToken(tok CloudflareToken, requireManaged bool) (Cloudfl
 	if tok.Policy.AccountID != tok.AccountID || len(tok.Policy.Policies) == 0 {
 		return CloudflareToken{}, errors.New("invalid cloudflare credential policy")
 	}
-	accountResource := cloudflareAccountResourcePrefix + tok.AccountID
-	hasAccountResource := false
-	var policyZoneIDs []string
 	seenResources := make(map[string]bool, len(tok.Policy.Policies))
 	policies := make([]cloudflare.Policy, 0, len(tok.Policy.Policies))
 	for _, p := range tok.Policy.Policies {
 		if !validCloudflareText(p.Resource, maxCloudflareTextBytes) || seenResources[p.Resource] || len(p.GroupIDs) == 0 {
 			return CloudflareToken{}, errors.New("invalid cloudflare credential policy entry")
-		}
-		switch {
-		case p.Resource == accountResource:
-			hasAccountResource = true
-		case strings.HasPrefix(p.Resource, cloudflareZoneResourcePrefix):
-			z := strings.TrimPrefix(p.Resource, cloudflareZoneResourcePrefix)
-			if !validCloudflareResourceID(z) {
-				return CloudflareToken{}, errors.New("invalid cloudflare credential policy zone resource")
-			}
-			policyZoneIDs = append(policyZoneIDs, z)
-		default:
-			return CloudflareToken{}, errors.New("invalid cloudflare credential policy resource")
 		}
 		seenResources[p.Resource] = true
 		seenGroups := make(map[string]bool, len(p.GroupIDs))
@@ -179,19 +147,19 @@ func normalizeCloudflareToken(tok CloudflareToken, requireManaged bool) (Cloudfl
 		slices.Sort(groups)
 		policies = append(policies, cloudflare.Policy{Resource: p.Resource, GroupIDs: groups})
 	}
-	if !hasAccountResource {
-		return CloudflareToken{}, errors.New("cloudflare credential policy missing account resource")
-	}
-	slices.Sort(policyZoneIDs)
-	if !slices.Equal(zoneIDs, policyZoneIDs) {
-		return CloudflareToken{}, errors.New("cloudflare credential zone_ids do not match policy resources")
-	}
 	slices.SortFunc(policies, func(a, b cloudflare.Policy) int {
 		return strings.Compare(a.Resource, b.Resource)
 	})
 	policy := cloudflare.CredentialPolicy{
 		AccountID: tok.Policy.AccountID,
 		Policies:  policies,
+	}
+	policyZoneIDs, err := policy.Zones()
+	if err != nil {
+		return CloudflareToken{}, err
+	}
+	if !slices.Equal(zoneIDs, policyZoneIDs) {
+		return CloudflareToken{}, errors.New("cloudflare credential zone_ids do not match policy resources")
 	}
 	if tok.PolicyHash != policy.Hash() {
 		return CloudflareToken{}, errors.New("cloudflare credential policy_hash does not match policy")
