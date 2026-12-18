@@ -213,7 +213,7 @@ func (c *Client) accessInventory(ctx context.Context, account, kind string) ([]j
 			return nil, errAccessResult
 		}
 		pages := (total + *info.PerPage - 1) / *info.PerPage
-		if info.Pages != nil && *info.Pages != pages && !(total == 0 && *info.Pages == 1) {
+		if info.Pages != nil && *info.Pages != pages && (total != 0 || *info.Pages != 1) {
 			return nil, errAccessResult
 		}
 		for _, raw := range items {
