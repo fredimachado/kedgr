@@ -480,3 +480,39 @@ func TestAccessRevocationSurvivesABadAnswer(t *testing.T) {
 		})
 	}
 }
+
+// TestAccessTakeoverRetriesAfterABadAnswer checks that a takeover Cloudflare accepted, whose answer failed the check before
+// Kedgr recorded it, completes on the next run: the application at the recorded ID carries this environment's exact mark,
+// so it is Kedgr's and is recorded as created.
+func TestAccessTakeoverRetriesAfterABadAnswer(t *testing.T) {
+	// The adopted application moves to a new policy, so it differs and only an admin's replacement takes it over.
+	m := protectedManifest(t, accessDecl(`{"family":{"emails":["x@example.com"]},"ops":{"emails":["a@example.com"]}}`, ""), imageApp("api", "ops", accessHost))
+	for _, replace := range []bool{true, false} {
+		t.Run(map[bool]string{true: "retry with the replacement flag", false: "retry without the flag"}[replace], func(t *testing.T) {
+			w := newAccessWorld(t)
+			w.f.cf.DeleteTunnel(w.tid)
+			seedApps(t, w.f.store, "api")
+			w.otp()
+			p := w.policy("manual", emailRule("x@example.com"))
+			a := w.app("manual", accessHost, "168h", p.ID)
+			w.f.applyIngress("adopt", protectedManifest(t, accessDecl(`{"family":{"emails":["x@example.com"]}}`, ""), imageApp("api", "family", accessHost)))
+			config := w.f.cf.Config(w.f.tunnel().ID)
+			editAnswer(w.f, "PUT", "/accounts/"+ingressAccount+"/access/apps/"+a.ID, func(r map[string]json.RawMessage) { r["session_duration"] = json.RawMessage(`"1h"`) })
+			if op := applyAccess(w.f, "takeover", m, true); op.State != "failed" || op.Err != string(errAccessUpdate) {
+				t.Fatalf("takeover %s: %s, want the Access update refusal", op.State, op.Err)
+			}
+			if got := w.f.cf.Config(w.f.tunnel().ID); !bytes.Equal(got, config) {
+				t.Errorf("a bad answer published routes: %s", got)
+			}
+			w.f.calls.rewrite(nil)
+			if op := applyAccess(w.f, "retry", m, replace); op.State != "succeeded" {
+				t.Fatalf("retry %s: %s", op.State, op.Err)
+			}
+			apps, err := w.f.store.AccessApplications(t.Context(), "")
+			if err != nil || len(apps) != 1 || apps[0].AppID != a.ID || !apps[0].Created {
+				t.Errorf("application rows %+v: %v", apps, err)
+			}
+			checkProtected(t, w.f, w.f.tunnelConfig(w.f.tunnel().ID), accessHost, "ops", "168h")
+		})
+	}
+}

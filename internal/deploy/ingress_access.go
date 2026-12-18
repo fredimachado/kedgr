@@ -437,8 +437,8 @@ func (p *accessPlanner) onlyOwnUsers(id string) bool {
 }
 
 // stillOurs reports whether live is still the application row records: the recorded ID, carrying exactly this
-// environment's mark for the hostname when Kedgr created or took it over, and no Kedgr mark when Kedgr adopted it. Another
-// environment may have marked it since (D1); then it is never trusted by its recorded ID.
+// environment's mark for the hostname when Kedgr created or took it over, and no Kedgr mark or that exact mark when Kedgr
+// adopted it. Another environment may have marked it since (D1); then it is never trusted by its recorded ID.
 func (p *accessPlanner) stillOurs(row state.AccessApplication, live *cloudflare.AccessApp) bool {
 	if live == nil || live.ID != row.AppID {
 		return false
@@ -446,7 +446,9 @@ func (p *accessPlanner) stillOurs(row state.AccessApplication, live *cloudflare.
 	if row.Created {
 		return live.Name == cloudflare.AccessName(p.id, "app", row.Hostname)
 	}
-	return unmarked(live.Name)
+	// An adopted application that carries this environment's exact mark was taken over by a run cut short before it was
+	// recorded as created.
+	return unmarked(live.Name) || live.Name == cloudflare.AccessName(p.id, "app", row.Hostname)
 }
 
 // notOurs is the conflict of a recorded application that is no longer this environment's.
@@ -538,7 +540,7 @@ func (p *accessPlanner) app(w RouteWant, policy accessPolicyStep) {
 			switch {
 			case !p.stillOurs(row, step.Live):
 				p.conflict(p.notOurs(row, *step.Live))
-			case row.Created:
+			case row.Created || step.Live.Name == mark:
 				owned()
 			case p.appMatches(*step.Live, host, policyID):
 				step.Action = accessKeep
@@ -821,7 +823,9 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 		spec := cloudflare.AccessAppSpec{Name: cloudflare.AccessName(id, "app", step.Want.Hostname), Type: "self_hosted",
 			Destinations: []cloudflare.AccessDestination{{Type: "public", URI: step.Want.Hostname}}, AllowedIDPs: []string{work.ProviderID},
 			AutoRedirectToIdentity: true, SessionDuration: step.Session, Policies: []cloudflare.AccessPolicyLink{{ID: policyIDs[step.Policy], Precedence: 1}}}
-		created := step.Previous == nil || step.Previous.Created
+		// An application at the recorded ID that carries this environment's exact mark is Kedgr's, even if a takeover was cut
+		// short before it was recorded as created.
+		created := step.Previous == nil || step.Previous.Created || step.Live != nil && step.Live.Name == spec.Name
 		target := ""
 		if step.Live != nil && (step.Action == accessUpdate || step.Action == accessTakeOver) {
 			target = step.Live.ID
