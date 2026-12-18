@@ -21,8 +21,8 @@ import (
 )
 
 const (
-	cloudflareAttemptVersion        = 1
-	maxCloudflareTokenNameBytes     = 120
+	cloudflareAttemptVersion         = 1
+	maxCloudflareTokenNameBytes      = 120
 	cloudflareAttemptPhaseInit       = "creating"
 	cloudflareAttemptPhaseUncertain  = "create_uncertain"
 	cloudflareAttemptPhaseCreated    = "created"

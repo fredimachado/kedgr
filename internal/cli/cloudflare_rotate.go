@@ -634,14 +634,14 @@ func retireCloudflareTokenWithFlags(
 	mgr, err := cloudflareSessionProvider()
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-				"sign in with kedgr cloudflare login and run kedgr cloudflare rotate --context "+wantConfirm+" --resume",
-				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}), err
+			"sign in with kedgr cloudflare login and run kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+			cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}), err
 	}
 	grant, err := mgr.Access(ctx)
 	if err != nil {
 		msg := cloudflareIncompleteSessionMessage(err)
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending", msg,
-				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}), errors.New(msg)
+			cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}), errors.New(msg)
 	}
 	secrets = append(secrets, grant.AccessToken)
 	if !slices.Contains(grant.Scopes, "account-api-tokens.write") {
@@ -721,8 +721,8 @@ func retireCloudflareTokenWithFlags(
 		newID, idErr := newCloudflareAttemptID()
 		if idErr != nil {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "retirement_pending",
-					"retry kedgr cloudflare rotate --context "+wantConfirm+" --resume",
-					cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}), idErr
+				"retry kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}), idErr
 		}
 		curID := ""
 		var curPolicy cloudflare.CredentialPolicy
