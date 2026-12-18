@@ -46,6 +46,25 @@ func takeOverAs(t *testing.T, f *ingressFixture, env scope.ID, a cloudflare.Acce
 	}
 }
 
+// putRawPolicy replaces policy id with body, a JSON object, as a dashboard edit would.
+func putRawPolicy(t *testing.T, f *ingressFixture, id, body string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, f.ctrl.CloudflareURL+"/accounts/"+ingressAccount+"/access/policies/"+id, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+ingressToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("seeding policy %s: %s", id, resp.Status)
+	}
+}
+
 func revocationsOf(log []string) []string {
 	var out []string
 	for _, w := range log {
@@ -175,4 +194,29 @@ func TestAccessRecordedApplicationMustStillBeOurs(t *testing.T) {
 		op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "narrow", App: "api", Version: apiFirst, Manifest: both(`"a@example.com"`)}})
 		expectConflict(t, f, op, n, "access policy family is shared with an application Kedgr does not manage")
 	})
+}
+
+// TestAccessAdoptedPolicyMustStillMatch checks that an adopted policy stays usable only while it is exactly what Kedgr
+// adopted: allow, the declared members, and nothing Kedgr does not model. Kedgr never edits it.
+func TestAccessAdoptedPolicyMustStillMatch(t *testing.T) {
+	m := protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com","b@example.com"]}}`, ""), imageApp("api", "family", accessHost))
+	const include = `"include":[{"email":{"email":"a@example.com"}},{"email":{"email":"b@example.com"}}]`
+	for _, tc := range []struct{ name, body string }{
+		{"decision changed to bypass", `{"name":"family-manual","decision":"bypass",` + include + `}`},
+		{"an added requirement", `{"name":"family-manual","decision":"allow",` + include + `,"require":[{"email":{"email":"x@example.com"}}]}`},
+		{"a session override", `{"name":"family-manual","decision":"allow",` + include + `,"session_duration":"1h"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newAccessWorld(t)
+			w.f.cf.DeleteTunnel(w.tid)
+			seedApps(t, w.f.store, "api")
+			w.otp()
+			p := w.policy("family-manual", emailRule("a@example.com"), emailRule("b@example.com"))
+			w.app("manual", accessHost, "168h", p.ID)
+			w.f.applyIngress("adopt", m)
+			putRawPolicy(t, w.f, p.ID, tc.body)
+			n := writeCount(w.f)
+			expectConflict(t, w.f, applyAccess(w.f, "again", m, false), n, "access policy family was adopted and has changed; Kedgr does not change it")
+		})
+	}
 }

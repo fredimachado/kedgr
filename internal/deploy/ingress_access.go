@@ -311,6 +311,12 @@ func (p *accessPlanner) policy(ctx context.Context, key string, wants []RouteWan
 			p.conflict("access policy " + key + " was adopted; Kedgr does not change its members")
 			return step, false, nil
 		}
+		if live.Decision != "allow" || len(live.Unsupported) > 0 {
+			// Keeping an adopted policy takes the exactness of adopting it: the hostname must not publish behind a policy that
+			// now bypasses login or adds rules Kedgr does not model.
+			p.conflict("access policy " + key + " was adopted and has changed; Kedgr does not change it")
+			return step, false, nil
+		}
 		step.Action, step.Live, step.Desired = accessKeep, live, live.AccessPolicySpec
 		return step, true, nil
 	}
