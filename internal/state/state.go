@@ -963,6 +963,9 @@ func (s *Store) PutSecret(ctx context.Context, actor Actor, info SecretInfo, val
 	if err = s.checkNoLock(ctx, tx); err != nil {
 		return err
 	}
+	if err = s.checkNotCloudflareManaged(ctx, tx, info.Name); err != nil {
+		return err
+	}
 	if err = s.putSecretTx(ctx, tx, actor, info, value, "secret_set:"+info.Name); err != nil {
 		return err
 	}
@@ -1064,6 +1067,9 @@ func (s *Store) putSecretTx(ctx context.Context, tx *sql.Tx, actor Actor, info S
 func (s *Store) classifySecrets(ctx context.Context, q rowQuerier, names []string) (create, replace []string, err error) {
 	create, replace = []string{}, []string{}
 	for _, name := range names {
+		if err := s.checkNotCloudflareManaged(ctx, q, name); err != nil {
+			return nil, nil, err
+		}
 		var registry string
 		err := q.QueryRowContext(ctx, `SELECT registry FROM secrets WHERE environment=? AND name=?`, s.env, name).Scan(&registry)
 		switch {
@@ -1151,6 +1157,9 @@ func (s *Store) PutOperationSecret(ctx context.Context, opID, name string, value
 	if err = owned(ctx, tx, s.env, opID); err != nil {
 		return err
 	}
+	if err = s.checkNotCloudflareManaged(ctx, tx, name); err != nil {
+		return err
+	}
 	var a Admission
 	if err = tx.QueryRowContext(ctx, `SELECT actor_id,actor_name,remote FROM operations WHERE environment=? AND id=?`, s.env, opID).Scan(&a.ActorID, &a.ActorName, &a.Remote); err != nil {
 		return err
@@ -1180,6 +1189,9 @@ func (s *Store) DeleteOperationSecret(ctx context.Context, opID, name string) er
 	if err = owned(ctx, tx, s.env, opID); err != nil {
 		return err
 	}
+	if err = s.checkNotCloudflareManaged(ctx, tx, name); err != nil {
+		return err
+	}
 	var a Admission
 	if err = tx.QueryRowContext(ctx, `SELECT actor_id,actor_name,remote FROM operations WHERE environment=? AND id=?`, s.env, opID).Scan(&a.ActorID, &a.ActorName, &a.Remote); err != nil {
 		return err
@@ -1200,9 +1212,17 @@ func (s *Store) DeleteOperationSecret(ctx context.Context, opID, name string) er
 }
 func (s *Store) Secret(ctx context.Context, name string) (SecretInfo, []byte, error) {
 	var b []byte
+	var managed bool
 	info := SecretInfo{Name: name}
-	if err := s.queryRow(ctx, `SELECT registry,sealed FROM secrets WHERE environment=? AND name=?`, s.env, name).Scan(&info.Registry, &b); err != nil {
+	err := s.queryRow(ctx, `SELECT s.registry, s.sealed, EXISTS(
+		SELECT 1 FROM cloudflare_credentials c
+		WHERE c.env = s.environment AND c.secret_name = s.name AND c.current_metadata IS NOT NULL
+	) FROM secrets s WHERE s.environment=? AND s.name=?`, s.env, name).Scan(&info.Registry, &b, &managed)
+	if err != nil {
 		return info, nil, err
+	}
+	if managed {
+		return SecretInfo{Name: name}, nil, CloudflareSecretError{Name: name}
 	}
 	v, err := s.open(secretRecord(name, info.Registry), b)
 	return info, v, err
@@ -1233,6 +1253,9 @@ func (s *Store) DeleteSecret(ctx context.Context, actor Actor, name string) erro
 	}
 	defer tx.Rollback()
 	if err = s.checkNoLock(ctx, tx); err != nil {
+		return err
+	}
+	if err = s.checkNotCloudflareManaged(ctx, tx, name); err != nil {
 		return err
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM secrets WHERE environment=? AND name=?`, s.env, name)
