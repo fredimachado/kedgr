@@ -497,7 +497,7 @@ family='{emails: [a@example.com]}'
 manifest | write_manifest || die 'remove c from the family policy'
 out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the removal of c' "$out"
 state=$(fake_state) || die 'read fake state before rollback'
-policy_before=$(jq -c --arg policy "$family_id" '.access_policies[$policy] | {id, include}' <<<"$state")
+policy_before=$(jq -c --arg policy "$family_id" '.access_policies[$policy] | {id: .id, include: .include}' <<<"$state")
 expect_eq 'ingress apply removed c' "{\"id\":\"$family_id\",\"include\":[{\"email\":{\"email\":\"a@example.com\"}}]}" "$policy_before"
 stop_agent || die 'stop the agent before rollback'
 start_agent || die 'restart the agent before rollback'
@@ -508,7 +508,7 @@ spec=$(service_spec "$service") || die 'inspect the rolled back service'
 expect_eq 'rollback returns to the previous release' "$REG/e2e/web@$WEB_V2_DIGEST" "$(jq -r '.TaskTemplate.ContainerSpec.Image' <<<"$spec")"
 state=$(fake_state) || die 'read fake state after rollback'
 expect_eq 'rollback writes nothing to Cloudflare' '[]' "$(jq -c --argjson n "$n" '[.writes[$n:][].kind]' <<<"$state")"
-expect_eq 'rollback keeps the live policy' "$policy_before" "$(jq -c --arg policy "$family_id" '.access_policies[$policy] | {id, include}' <<<"$state")"
+expect_eq 'rollback keeps the live policy' "$policy_before" "$(jq -c --arg policy "$family_id" '.access_policies[$policy] | {id: .id, include: .include}' <<<"$state")"
 protected "$state" "$hostname" 168h || die 'the rolled back hostname stays guarded' "$state"
 
 # 7. A differing unmarked application refuses ordinary publication. An admin replacement takes over the same ID.
@@ -521,10 +521,12 @@ manual_policy=$(jq -c --arg policy "$policy" '.access_policies[$policy]' <<<"$st
 late_hosts="$late_host, $late_host2, $take_host"
 manifest | write_manifest || die 'add the taken over hostname'
 n=$(jq '.writes | length' <<<"$state")
+out=$(adm deploy "$late" --version v2 --dry-run --manifest-dir "$MAN" 2>&1) || true
+expect_contains 'the preview names the conflicting application' "$out" "Access application for $take_host is used by another configuration"
 code=0
 out=$(adm deploy "$late" --version v2 --manifest-dir "$MAN" 2>&1) || code=$?
 if [ "$code" -eq 0 ]; then fail 'ordinary publication refuses the unmarked application' "$out"; else pass 'ordinary publication refuses the unmarked application'; fi
-expect_contains 'the refusal names the application' "$out" "Access application for $take_host is used by another configuration"
+expect_contains 'the refusal is a hostname conflict' "$out" 'error: ingress hostname conflict'
 expect_eq 'the refusal writes nothing' "$n" "$(fake_state | jq '.writes | length')"
 out=$(adm deploy "$late" --version v2 --replace-existing --manifest-dir "$MAN" 2>&1) || die 'take over the application' "$out"
 state=$(fake_state) || die 'read fake state after the takeover'
