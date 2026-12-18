@@ -544,12 +544,25 @@ func TestConnectRedactsAgentAndProviderFailures(t *testing.T) {
 }
 
 func TestConnectHeldRecordsApprovalAndReturnsExitHeld(t *testing.T) {
+	const heldID = "0123456789abcdef0123456789abcdef"
 	agent := newFakeConnectAgent(t, "shop", "prod")
 	agent.installHook = func(req api.SecretRequest, raw []byte) (int, []byte) {
+		planRaw, _ := json.Marshal(api.SecretPlan{
+			Action: "set",
+			Name:   *req.Name,
+			Exists: false,
+			Cloudflare: &api.CloudflareSecretPlan{
+				Action:           "install",
+				ExpectedRevision: *req.Cloudflare.ExpectedRevision,
+				AccountID:        req.Cloudflare.Candidate.AccountID,
+				AttemptID:        req.Cloudflare.AttemptID,
+				Candidate:        req.Cloudflare.Candidate,
+			},
+		})
 		b, _ := json.Marshal(api.ApprovalHeld{
-			ID:      "ap-cf-1234",
+			ID:      heldID,
 			Expires: time.Now().UTC().Add(time.Hour),
-			Plan:    json.RawMessage(`{"action":"set","name":"CF_TOKEN","exists":false}`),
+			Plan:    planRaw,
 		})
 		return http.StatusAccepted, b
 	}
@@ -563,7 +576,7 @@ func TestConnectHeldRecordsApprovalAndReturnsExitHeld(t *testing.T) {
 	if code != exitHeld {
 		t.Fatalf("held connect exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
 	}
-	if !strings.Contains(out.String(), "ap-cf-1234") {
+	if !strings.Contains(out.String(), heldID) {
 		t.Fatalf("held connect output missing approval ID:\n%s", out.String())
 	}
 	// No provider deletion or second create POST may occur after hold.
@@ -579,7 +592,7 @@ func TestConnectHeldRecordsApprovalAndReturnsExitHeld(t *testing.T) {
 	if creates != 1 {
 		t.Fatalf("expected exactly 1 tokens_create, got %d", creates)
 	}
-	// Saved attempt record must carry ApprovalID = "ap-cf-1234".
+	// Saved attempt record must carry ApprovalID = heldID.
 	rt, _ := cloudflareRuntimeProvider()
 	target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", cloudflareFlags{
 		selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
@@ -589,8 +602,8 @@ func TestConnectHeldRecordsApprovalAndReturnsExitHeld(t *testing.T) {
 	}
 	tKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
 	attempts, err := readCloudflareAttempts(cloudflareAttemptDir(rt.StateDir, tKey), tKey)
-	if err != nil || len(attempts) != 1 || attempts[0].ApprovalID != "ap-cf-1234" || attempts[0].Phase != cloudflareAttemptPhaseHeld {
-		t.Fatalf("expected held attempt with approval ID ap-cf-1234, got %+v err=%v", attempts, err)
+	if err != nil || len(attempts) != 1 || attempts[0].ApprovalID != heldID || attempts[0].Phase != cloudflareAttemptPhaseHeld {
+		t.Fatalf("expected held attempt with approval ID %s, got %+v err=%v", heldID, attempts, err)
 	}
 }
 
@@ -880,6 +893,114 @@ func TestConnectRefusesManualSecretNameMismatchBeforeConfirmation(t *testing.T) 
 	for _, call := range directFake.Calls()[beforeDirect:] {
 		if call.Operation == "tokens_create" {
 			t.Fatalf("direct connectCloudflare created token despite manual secret mismatch")
+		}
+	}
+}
+
+func TestConnectRejectsMalformedOrSecretEchoApprovalResponse(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(req api.SecretRequest) []byte
+	}{
+		{
+			name: "approval ID echoes child credential",
+			build: func(req api.SecretRequest) []byte {
+				b, _ := json.Marshal(api.ApprovalHeld{
+					ID:      *req.Value,
+					Expires: time.Now().UTC().Add(time.Hour),
+					Plan:    json.RawMessage(`{"action":"set","name":"CF_TOKEN","exists":false}`),
+				})
+				return b
+			},
+		},
+		{
+			name: "approval ID is secret-bearing URL",
+			build: func(req api.SecretRequest) []byte {
+				b, _ := json.Marshal(api.ApprovalHeld{
+					ID:      "https://evil.example/cb?token=secret-url-sentinel",
+					Expires: time.Now().UTC().Add(time.Hour),
+					Plan:    json.RawMessage(`{"action":"set","name":"CF_TOKEN","exists":false}`),
+				})
+				return b
+			},
+		},
+		{
+			name: "missing expires",
+			build: func(req api.SecretRequest) []byte {
+				return []byte(`{"approval_id":"0123456789abcdef0123456789abcdef","plan":{"action":"set","name":"CF_TOKEN","exists":false}}`)
+			},
+		},
+		{
+			name: "missing plan",
+			build: func(req api.SecretRequest) []byte {
+				return []byte(`{"approval_id":"0123456789abcdef0123456789abcdef","expires":"2030-01-01T00:00:00Z"}`)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, asJSON := range []bool{false, true} {
+			mode := "text"
+			if asJSON {
+				mode = "json"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				var childVal string
+				agent.installHook = func(req api.SecretRequest, raw []byte) (int, []byte) {
+					if req.Value != nil {
+						childVal = *req.Value
+					}
+					return http.StatusAccepted, tc.build(req)
+				}
+				cfg, _, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+					f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+				})
+				args := []string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}
+				if asJSON {
+					args = append(args, "--json")
+				}
+				var out, errs bytes.Buffer
+				code := runCloudflareConnect(args, &out, &errs)
+				if code != 1 {
+					t.Fatalf("expected exit 1 (uncertain) for %s, got %d (out=%q err=%q)", tc.name, code, out.String(), errs.String())
+				}
+				combined := out.String() + "\n" + errs.String()
+				if !strings.Contains(errs.String(), "invalid agent approval response") {
+					t.Fatalf("expected fixed diagnostic, got err=%q", errs.String())
+				}
+				for _, secret := range []string{childVal, "secret-url-sentinel", "evil.example"} {
+					if secret != "" && strings.Contains(combined, secret) {
+						t.Fatalf("output leaked %q:\n%s", secret, combined)
+					}
+				}
+				// Retained attempt record must keep empty ApprovalID and never contain any echoed value.
+				rt, _ := cloudflareRuntimeProvider()
+				target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", cloudflareFlags{
+					selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+				dir := cloudflareAttemptDir(rt.StateDir, tKey)
+				attempts, err := readCloudflareAttempts(dir, tKey)
+				if err != nil || len(attempts) != 1 {
+					t.Fatalf("expected 1 retained attempt, got %+v err=%v", attempts, err)
+				}
+				if attempts[0].ApprovalID != "" {
+					t.Fatalf("malformed approval ID persisted into attempt record: %q", attempts[0].ApprovalID)
+				}
+				rawAttempt, err := os.ReadFile(filepath.Join(dir, attempts[0].ID+".json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, secret := range []string{childVal, "secret-url-sentinel", "evil.example"} {
+					if secret != "" && strings.Contains(string(rawAttempt), secret) {
+						t.Fatalf("attempt file leaked %q:\n%s", secret, string(rawAttempt))
+					}
+				}
+			})
 		}
 	}
 }

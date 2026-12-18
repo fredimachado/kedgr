@@ -307,7 +307,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 
 	switch agentRes.Status {
 	case http.StatusAccepted:
-		held, ok := decodeCloudflareHeld(agentRes.Data)
+		held, ok := decodeCloudflareHeld(agentRes.Data, plan.SecretName, attempt.ID, issued.Token.ID, secrets)
 		if !ok {
 			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "uncertain", "run kedgr cloudflare connect --resume to reconcile attempt "+attempt.ID, cloudflareOutcome{}),
 				errors.New("invalid agent approval response")
@@ -382,15 +382,45 @@ func settleLostCloudflareInstall(
 		errors.New(redactCloudflareText("Cloudflare installation outcome is uncertain: "+cause.Error(), secrets...))
 }
 
-func decodeCloudflareHeld(data []byte) (api.ApprovalHeld, bool) {
+func decodeCloudflareHeld(data []byte, secretName, attemptID, tokenID string, secrets []string) (api.ApprovalHeld, bool) {
 	var h api.ApprovalHeld
 	if err := strictjson.Unmarshal(data, &h); err != nil {
 		return api.ApprovalHeld{}, false
 	}
-	if h.ID == "" || len(h.ID) > 128 {
+	if !validCloudflareApprovalID(h.ID) || h.Expires.IsZero() || len(h.Plan) == 0 {
+		return api.ApprovalHeld{}, false
+	}
+	for _, s := range secrets {
+		if s != "" && h.ID == s {
+			return api.ApprovalHeld{}, false
+		}
+	}
+	var sp api.SecretPlan
+	if err := strictjson.Unmarshal(h.Plan, &sp); err != nil {
+		return api.ApprovalHeld{}, false
+	}
+	if sp.Name != secretName || sp.Cloudflare == nil ||
+		sp.Cloudflare.Action != "install" ||
+		sp.Cloudflare.AttemptID != attemptID ||
+		sp.Cloudflare.Candidate == nil ||
+		sp.Cloudflare.Candidate.ID != tokenID {
 		return api.ApprovalHeld{}, false
 	}
 	return h, true
+}
+
+func validCloudflareApprovalID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func validCloudflareInstallReceipt(data []byte, attemptID, tokenID, accountID string, zoneIDs []string, prevRevision int64) bool {
