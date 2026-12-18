@@ -291,6 +291,10 @@ func approvalPlanMatchesAttemptInstall(sp api.SecretPlan, attempt cloudflareAtte
 	return true
 }
 
+func approvalCanCarryCloudflareInstall(kind string) bool {
+	return kind == "" || kind == "secret set"
+}
+
 func findAttemptApproval(approvals []api.ApprovalInfo, attempt cloudflareAttempt) (matched *api.ApprovalInfo, ambiguous bool, missingKnown bool) {
 	var (
 		knownRow   *api.ApprovalInfo
@@ -299,12 +303,12 @@ func findAttemptApproval(approvals []api.ApprovalInfo, attempt cloudflareAttempt
 	)
 	for i := range approvals {
 		row := &approvals[i]
-		isSecretKind := row.Kind == "" || strings.HasPrefix(row.Kind, "secret")
+		canCarryInstall := approvalCanCarryCloudflareInstall(row.Kind)
 		if attempt.ApprovalID != "" && row.ID == attempt.ApprovalID {
 			if knownRow != nil {
 				return nil, true, false
 			}
-			if row.Kind != "" && !isSecretKind {
+			if !canCarryInstall {
 				return nil, true, false
 			}
 			if len(row.Plan) > 0 {
@@ -317,14 +321,14 @@ func findAttemptApproval(approvals []api.ApprovalInfo, attempt cloudflareAttempt
 			continue
 		}
 		if len(row.Plan) == 0 {
-			if attempt.ApprovalID == "" && isSecretKind {
+			if attempt.ApprovalID == "" && canCarryInstall {
 				unresolved = true
 			}
 			continue
 		}
 		var sp api.SecretPlan
 		if err := strictjson.Unmarshal(row.Plan, &sp); err != nil {
-			if attempt.ApprovalID == "" && isSecretKind {
+			if attempt.ApprovalID == "" && canCarryInstall {
 				unresolved = true
 			}
 			continue

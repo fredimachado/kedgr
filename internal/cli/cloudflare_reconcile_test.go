@@ -1939,3 +1939,72 @@ func TestConnectReconcileKnownApprovalScansFullInventoryAndValidatesPlan(t *test
 		})
 	}
 }
+
+func TestConnectReconcileIgnoresUnrelatedSecretGenerateApprovals(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+	zoneID := firstZoneID(t, fake, "acct-shop")
+	_, dir, attempt, policies := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zoneID)
+	tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+		AccountID:     attempt.AccountID,
+		Name:          attempt.Name,
+		ProvisionerID: attempt.ClientID,
+		IssuedOn:      attempt.StartedAt.Format(time.RFC3339),
+		Policies:      policies,
+	})
+	attempt.TokenID = tokID
+	attempt.Phase = cloudflareAttemptPhaseCreated
+	attempt.ApprovalID = ""
+	if err := writeCloudflareAttempt(dir, attempt); err != nil {
+		t.Fatal(err)
+	}
+
+	// Historical unrelated secret approvals whose valid plans have non-SecretPlan fields
+	// (or omitted plans) must not block Cloudflare attempt reconciliation.
+	agent.approvals = []api.ApprovalInfo{
+		{
+			ID:      "11111111111111111111111111111111",
+			Kind:    "secret generate",
+			Status:  "approved",
+			Plan:    json.RawMessage(`{"action":"secret generate","name":"APP_KEY","exists":false,"bytes":32,"format":"hex"}`),
+			Created: attempt.StartedAt.Add(-2 * time.Hour),
+			Expires: attempt.StartedAt.Add(-time.Hour),
+		},
+		{
+			ID:      "22222222222222222222222222222222",
+			Kind:    "secret generate declared",
+			Status:  "approved",
+			Plan:    json.RawMessage(`{"action":"secret generate declared","create":[{"name":"DB_PASS","bytes":32,"format":"base64url"}],"keep":["APP_KEY"]}`),
+			Created: attempt.StartedAt.Add(-2 * time.Hour),
+			Expires: attempt.StartedAt.Add(-time.Hour),
+		},
+		{
+			ID:      "33333333333333333333333333333333",
+			Kind:    "secret import",
+			Status:  "rejected",
+			Plan:    json.RawMessage(`{"action":"secret import","create":["OTHER"],"replace":[]}`),
+			Created: attempt.StartedAt.Add(-2 * time.Hour),
+			Expires: attempt.StartedAt.Add(-time.Hour),
+		},
+		{
+			ID:      "44444444444444444444444444444444",
+			Kind:    "secret delete",
+			Status:  "approved",
+			Plan:    nil,
+			Created: attempt.StartedAt.Add(-2 * time.Hour),
+			Expires: attempt.StartedAt.Add(-time.Hour),
+		},
+	}
+
+	beforeCalls := len(fake.Calls())
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+	if code != 0 {
+		t.Fatalf("resume with unrelated secret generate approvals exit=%d, want 0 (out=%q err=%q)", code, out.String(), errs.String())
+	}
+	if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 || deletes[0] != tokID {
+		t.Fatalf("resume deleted=%v, want [%s]", deletes, tokID)
+	}
+}
