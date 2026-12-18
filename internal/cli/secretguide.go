@@ -121,11 +121,7 @@ func guideSecrets(ctx context.Context, client *http.Client, target *agentclient.
 			}
 		}
 		_, declaredRefusal := refused[n.Name]
-		if capture, enabled := ctx.Value(cloudflareGuideContextKey{}).(cloudflareGuideContext); enabled && !declaredRefusal && n.Kind == unmetMissing && n.Registry == "" && m.Ingress != nil && m.Ingress.Cloudflare != nil && m.Ingress.Cloudflare.APITokenSecret == n.Name {
-			if !cloudflareGuideInteractive(out) {
-				remaining = append(remaining, n)
-				continue
-			}
+		if capture, enabled := ctx.Value(cloudflareGuideContextKey{}).(cloudflareGuideContext); enabled && !declaredRefusal && n.Kind == unmetMissing && n.Registry == "" && m.Ingress != nil && m.Ingress.Cloudflare != nil && m.Ingress.Cloudflare.APITokenSecret == n.Name && cloudflareGuideInteractive(out) {
 			in := cloudflareGuideInput{Target: target, Loaded: capture.loaded, Dir: dir, Env: env, Out: out, Errout: errout}
 			choice, err := chooseCloudflareCredential(ctx, in)
 			if err != nil {

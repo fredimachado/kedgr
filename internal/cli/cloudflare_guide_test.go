@@ -427,13 +427,14 @@ func TestCloudflareGuideNoBrowserInAutomation(t *testing.T) {
 	for _, mode := range []string{"ci", "stdin", "stdout", "json", "dry-run"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newCloudflareGuideFixture(t, false)
-			reads := fakeTerminalLines(t, "1")
+			reads := fakeTerminalLines(t, "")
 			var flags []string
 			switch mode {
 			case "ci":
 				t.Setenv("CI", "true")
 			case "stdin":
 				cloudflareIsTTY = func(v any) bool { return v != os.Stdin }
+				hiddenInput = func() (func(context.Context) ([]byte, error), bool) { return nil, false }
 			case "stdout":
 				cloudflareIsTTY = func(v any) bool { return v == os.Stdin }
 			case "json":
@@ -442,7 +443,14 @@ func TestCloudflareGuideNoBrowserInAutomation(t *testing.T) {
 				flags = []string{"--dry-run"}
 			}
 			_, out, errs := f.run(flags...)
-			if reads.Load() != 0 || f.browsers.Load() != 0 || strings.Contains(out+errs, "Sign in with Cloudflare") {
+			wantReads := int32(0)
+			if mode == "ci" || mode == "stdout" {
+				wantReads = 1
+				if !strings.Contains(errs, "Value of CF_TOKEN (hidden, Enter skips):") || !strings.Contains(out, "skipped CF_TOKEN") {
+					t.Fatalf("legacy hidden prompt was skipped: %s%s", out, errs)
+				}
+			}
+			if reads.Load() != wantReads || f.browsers.Load() != 0 || len(f.fake.Calls()) != 0 || strings.Contains(out+errs, "Sign in with Cloudflare") {
 				t.Fatalf("automation prompted: reads %d browsers %d, %s%s", reads.Load(), f.browsers.Load(), out, errs)
 			}
 		})
