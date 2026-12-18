@@ -226,7 +226,7 @@ func validDeployIngress(data []byte, blockers deployPlanBlockers) bool {
 		return false
 	}
 	for _, raw := range changes {
-		change, err := exactOnlyFields(raw, api.JSONField[api.IngressChange]("Hostname"), api.JSONField[api.IngressChange]("App"), api.JSONField[api.IngressChange]("Role"), api.JSONField[api.IngressChange]("Route"), api.JSONField[api.IngressChange]("DNS"), api.JSONField[api.IngressChange]("Target"), api.JSONField[api.IngressChange]("Previous"))
+		change, err := exactOnlyFields(raw, api.JSONField[api.IngressChange]("Hostname"), api.JSONField[api.IngressChange]("App"), api.JSONField[api.IngressChange]("Role"), api.JSONField[api.IngressChange]("Route"), api.JSONField[api.IngressChange]("DNS"), api.JSONField[api.IngressChange]("Target"), api.JSONField[api.IngressChange]("Previous"), api.JSONField[api.IngressChange]("Access"))
 		if err != nil {
 			return false
 		}

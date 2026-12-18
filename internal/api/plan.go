@@ -93,6 +93,7 @@ type IngressChange struct {
 	DNS      string `json:"dns,omitempty"`      // add, change, remove, release, adopt, keep; release keeps an adopted record; empty when DNS is not managed
 	Target   string `json:"target,omitempty"`   // desired service
 	Previous string `json:"previous,omitempty"` // previous service when Route is change/remove
+	Access   string `json:"access,omitempty"`   // the hostname's protection decision, including takeover, removal and release
 }
 
 // IngressPlan is what an ingress apply would change. Building it writes nothing.
