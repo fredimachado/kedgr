@@ -1,5 +1,6 @@
 #!/bin/bash
-# Exercise the Access fixture, the guided Access token and the Access preflight before Kedgr manages Access resources.
+# Exercise the Access fixture, the guided Access token, the Access preflight and protected publication: Access objects
+# before the guarded tunnel rule and DNS, membership revocation, rollback, takeover and denied writes.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -14,31 +15,142 @@ token_file="$work/token"
 auth_file="$work/authorization"
 cf_pid="$work/fakecloudflare.pid"
 cf_log="$LOG/access-$nonce-cloudflare.log"
-fake_started='' agent_changed='' token_set='' deploy_attempted=''
+fake_started='' agent_changed='' token_set='' deploy_attempted='' image_imported='' apply_attempted='' apps_reserved=''
 app="acc-$nonce"
 service="$PROJECT-$ENVN-$app-main"
 hostname="$app.example.com"
+late="late-$nonce"
+late_service="$PROJECT-$ENVN-$late-main"
+late_host="$late.example.com"
+late_host2="$late-two.example.com"
+take_host="take-$nonce.example.com"
+comp="comp-$nonce"
+comp_project="$PROJECT-$ENVN-$comp"
+comp_host="$comp.example.com"
+sib_host="$comp-public.example.com"
+client="$PROJECT-$ENVN-access-client-$nonce"
+connector="$PROJECT-$ENVN-ingress-connector"
+repo="$REG/$PROJECT-$ENVN-ingress-$nonce/cloudflared"
+tag="$repo:fake"
+scope="kedgr:$PROJECT/$ENVN"
 guide_script="$work/guide.sh"
 guide_steps="$work/guide.json"
 guide_err="$work/guide.err"
 guide_out="$LOG/tui-access-$nonce"
 refusal='Cloudflare Access needs Apps and Policies Edit permission'
-unavailable='Cloudflare Access publication is not available in this build'
 app_a='' app_b='' policy=''
+# The manifest's family policy and the hostnames of the late app, which is absent while late_hosts is empty.
+family='{emails: [a@example.com, b@example.com], email_domains: [example.org]}'
+late_hosts=''
+pinned=''
 die() { fail "$1" "${2:-}"; finish; }
 fake_state() { curl_local -fsS "http://$addr/_fake/state"; }
 api() {
   curl_local -fsS -X "$1" -H "@$auth_file" -H 'Content-Type: application/json' \
     --data-binary "${3:-}" "http://$addr/client/v4/accounts/$account/access/$2"
 }
-cleanup_fail() { printf '  FAIL cleanup: %s\n' "$1"; code=1; }
+# A listing with warnings cannot prove absence.
+listing() {
+  local out
+  if ! out=$("$@" 2>"$work/listing.err") || [ -s "$work/listing.err" ]; then
+    cat "$work/listing.err" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+connector_tasks_gone() {
+  local inventory
+  inventory=$(container_image_inventory) &&
+    jq -e --arg image "$1" 'all(.[]; .ImageID != $image)' <<<"$inventory" >/dev/null
+}
+
+manifest() {
+  cat <<YML || return 1
+project: $PROJECT
+network: $NETWORK
+ingress:
+  cloudflare:
+    account_id: $account
+    api_token_secret: CF_API_TOKEN
+    image: $pinned
+    access:
+      login: [onetimepin]
+      policies:
+        family: $family
+apps:
+  $app:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        port: 80
+        health: {test: ["CMD", "true"], interval: 2s, timeout: 2s, start_period: 1s, retries: 3}
+        hostnames: [$hostname]
+        access: family
+  $comp:
+    kind: compose
+    file: $comp.yml
+    deploy: {verify: false}
+    hostnames:
+      - {hostname: $comp_host, service: web, port: 80, access: family}
+      - {hostname: $sib_host, service: web, port: 80}
+YML
+  [ -n "$late_hosts" ] || return 0
+  cat <<YML
+  $late:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        port: 80
+        health: {test: ["CMD", "true"], interval: 2s, timeout: 2s, start_period: 1s, retries: 3}
+        hostnames: [$late_hosts]
+        access: family
+YML
+}
+
+cleanup_fail() { printf '  FAIL cleanup: %s\n' "$1"; [ -z "${2:-}" ] || detail_block "$2"; code=1; }
 cleanup() {
-  local code=$? state out
-  # Remove the app before the fake stops, so the agent can still read the Cloudflare account it would clean up.
-  if [ -n "$deploy_attempted" ]; then
+  local code=$? state out image name ids
+  local -a owned_ids
+  # Remove the apps before the fake stops, so the agent can still unpublish their routes.
+  if [ -n "$fake_started" ]; then
     curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || cleanup_fail 'clear injected Cloudflare faults'
-    if ! out=$(adm remove "$app" 2>&1) && [[ "$out" != *'app is not deployed'* ]]; then cleanup_fail 'remove the protected app'; fi
+  fi
+  if [ -n "$deploy_attempted" ]; then
+    for name in "$app" "$late"; do
+      if ! out=$(adm remove "$name" 2>&1) && [[ "$out" != *'app is not deployed'* ]]; then cleanup_fail "remove $name" "$out"; fi
+    done
     refuse_existing_fixture_name service "$service" || cleanup_fail 'confirm the protected app service is gone'
+    refuse_existing_fixture_name service "$late_service" || cleanup_fail 'confirm the late app service is gone'
+  fi
+  if [ -n "$apps_reserved" ]; then
+    if ! ids=$(listing d ps -aq --filter "label=com.docker.compose.project=$comp_project"); then
+      cleanup_fail 'list the Compose app for ownership'
+    else
+      owned_ids=()
+      [ -z "$ids" ] || mapfile -t owned_ids <<<"$ids"
+      # This marker was installed with the Compose file, before any deployment.
+      if [ "${#owned_ids[@]}" -gt 0 ] && { ! out=$(d inspect "${owned_ids[@]}") || ! jq -e --arg owner "$owner" \
+        'all(.[]; .Config.Labels["kedgr.e2e.access"] == $owner)' <<<"$out" >/dev/null; }; then
+        cleanup_fail 'refuse to remove unowned Compose containers'
+      elif ! out=$(adm remove "$comp" 2>&1) && [[ "$out" != *'app is not deployed'* ]]; then
+        cleanup_fail 'remove the Compose app' "$out"
+      fi
+    fi
+    ids=$(listing d ps -aq --filter "label=com.docker.compose.project=$comp_project") || cleanup_fail 'list remaining Compose containers'
+    [ -z "${ids:-}" ] || cleanup_fail 'Compose containers remain' "$ids"
+    refuse_existing_fixture_name network "${comp_project}_default" || cleanup_fail 'Compose network remains'
+  fi
+  if [ -n "$apply_attempted" ]; then
+    # Removing managed ingress removes the connector. Kedgr keeps its Access records until Access cleanup exists, so
+    # the removal ends with the ingress state refusal after the connector is gone.
+    if ! base_manifest | write_manifest; then
+      cleanup_fail 'write the manifest without ingress'
+    elif ! out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) && [[ "$out" != *'ingress state recording failed'* ]]; then
+      cleanup_fail 'remove managed ingress' "$out"
+    fi
+    refuse_existing_fixture_name service "$connector" || cleanup_fail 'confirm the connector service is gone'
   fi
   if [ -n "$fake_started" ]; then
     state=$(fake_state) || { cleanup_fail 'read owned fake account'; state='{}'; }
@@ -55,14 +167,50 @@ cleanup() {
   if [ -n "$agent_changed" ]; then
     if ! stop_agent || ! write_agent_config || ! start_agent; then cleanup_fail 'restore agent configuration'; fi
   fi
-  rm -f "$token_file" "$auth_file" "$cf_pid" "$guide_script" "$guide_steps" "$guide_err" || cleanup_fail 'remove private fixture files'
+  if [ -n "$image_imported" ]; then
+    if out=$(d image inspect "$tag") && image=$(jq -er --arg owner "$owner" '.[0] | select(.Config.Labels["kedgr.e2e.ingress"] == $owner) | .Id' <<<"$out"); then
+      if wait_for 'connector task containers removed' connector_tasks_gone "$image"; then
+        d image rm "$tag" >/dev/null || cleanup_fail 'remove owned connector image tag'
+      else cleanup_fail 'wait for connector task containers'; fi
+    else cleanup_fail 'confirm connector image ownership'; fi
+  fi
+  rm -f "$token_file" "$auth_file" "$cf_pid" "$guide_script" "$guide_steps" "$guide_err" "$work/listing.err" \
+    "$work/connector.tar" "$work/stage/usr/local/bin/cloudflared" || cleanup_fail 'remove private fixture files'
+  if [ -d "$work/stage" ]; then
+    rmdir "$work/stage/usr/local/bin" "$work/stage/usr/local" "$work/stage/usr" "$work/stage" || cleanup_fail 'remove staging directories'
+  fi
   rmdir "$work" || cleanup_fail 'remove fixture directory'
   exit "$code"
 }
 trap cleanup EXIT
 
+# Reserve every fixed or derived name before granting cleanup ownership.
+for name in "$service" "$late_service" "$connector"; do
+  refuse_existing_fixture_name service "$name" || die 'reserve a service name' "$name"
+done
+containers=$(listing d ps -a --format '{{.Names}}') || die 'list existing containers'
+for name in "$comp_project-web-1" "$client"; do
+  if grep -Fxq -- "$name" <<<"$containers"; then die 'refuse occupied fixture container' "$name"; fi
+done
+ids=$(listing d ps -aq --filter "label=com.docker.compose.project=$comp_project") || die 'list the Compose project'
+[ -z "$ids" ] || die 'refuse occupied Compose project' "$ids"
+refuse_existing_fixture_name network "${comp_project}_default" || die 'reserve the Compose network'
+apps_reserved=1
+images=$(listing d images --format '{{.Repository}}:{{.Tag}}') || die 'list existing images'
+if grep -Fxq -- "$tag" <<<"$images"; then die 'reserve connector image tag'; fi
 secrets=$(adm secret list --json) || die 'list existing secrets'
-jq -e 'type == "array" and all(.[]; .name != "CF_API_TOKEN")' <<<"$secrets" >/dev/null || die 'reserve fixture token name'
+jq -e 'type == "array" and all(.[]; .name != "CF_API_TOKEN" and .name != "TUNNEL_TOKEN")' <<<"$secrets" >/dev/null || die 'reserve fixture token names'
+
+mkdir -p "$work/stage/usr/local/bin" || die 'make connector staging directory'
+install -m 755 "$CFD_BIN" "$work/stage/usr/local/bin/cloudflared" || die 'stage connector'
+tar -C "$work/stage" -cf "$work/connector.tar" usr/local/bin/cloudflared || die 'archive connector'
+d import --change 'ENTRYPOINT ["cloudflared"]' \
+  --change 'ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+  --change "LABEL kedgr.e2e.ingress=$owner" "$work/connector.tar" "$tag" >/dev/null || die 'import connector'
+image_imported=1
+d push "$tag" >"$LOG/access-connector-push.log" || die 'push connector'
+pinned=$(d image inspect "$tag" | jq -er --arg prefix "$repo@sha256:" '.[0].RepoDigests | map(select(startswith($prefix))) | select(length == 1) | .[0]') || die 'pin connector digest'
+
 openssl rand -hex 32 >"$token_file" || die 'create fake token'
 printf 'Authorization: Bearer %s\n' "$(cat "$token_file")" >"$auth_file" || die 'write private authorization header'
 spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$account" -token-file "$token_file" -zones example.com || die 'spawn fake Cloudflare'
@@ -77,31 +225,24 @@ jq --arg url "http://$addr/client/v4" '.cloudflare_api_url = $url' "$RUN/agent.j
 chmod 600 "$RUN/agent.json.new" || die 'set agent config permissions'
 mv -f "$RUN/agent.json.new" "$RUN/agent.json" || die 'install agent config'
 start_agent || die 'restart agent'
-cat <<YML | write_manifest || die 'write protected manifest'
-project: $PROJECT
-ingress:
-  cloudflare:
-    account_id: $account
-    api_token_secret: CF_API_TOKEN
-    image: cloudflare/cloudflared:2026.1.0
-    access:
-      login: [onetimepin]
-      policies:
-        family: {emails: [a@example.com]}
-apps:
-  $app:
-    kind: image
-    image: $REG/e2e/web
-    roles:
-      main:
-        port: 80
-        health: {test: ["CMD", "true"], interval: 2s, timeout: 2s, start_period: 1s, retries: 3}
-        hostnames: [$hostname]
-        access: family
+manifest | write_manifest || die 'write protected manifest'
+cat >"$MAN/$comp.yml" <<YML || die 'write the Compose file'
+services:
+  web:
+    image: $REG/e2e/web@$WEB_V1_DIGEST
+    command:
+      - /bin/sh
+      - -ec
+      - printf '%s\\n' $comp > /usr/share/nginx/html/index.html && exec nginx -g 'daemon off;'
+    labels: {kedgr.e2e.access: "$owner"}
+    networks: [env]
+networks:
+  env:
+    external: true
+    name: \${KEDGR_NETWORK}
 YML
 
 # The terminal guide asks for tunnel, DNS and both Access permissions, and checks the token with reads only.
-refuse_existing_fixture_name service "$service" || die 'reserve the protected app service name'
 KEDGR_ACCESS_GUIDE_TOKEN=$(cat "$token_file") || die 'read fake token'
 export KEDGR_ACCESS_GUIDE_TOKEN
 cat >"$guide_script" <<SH || die 'write guide command'
@@ -147,10 +288,11 @@ provider=$(jq -er '.result.id | select(length > 0)' <<<"$out") || die 'read prov
 payload=$(jq -nc --arg name "$owner" '{name:$name,decision:"allow",include:[{email:{email:"a@example.com"}}]}') || die 'encode policy'
 out=$(api POST policies "$payload") || die 'create reusable policy'
 policy=$(jq -er '.result | select(.reusable == true) | .id | select(length > 0)' <<<"$out") || die 'read reusable policy ID'
+# create_app HOST [NAME [SESSION]] creates an application for HOST under the fixture's provider and policy.
 create_app() {
   local payload
-  payload=$(jq -nc --arg name "$owner" --arg host "$1" --arg provider "$provider" --arg policy "$policy" \
-    '{name:$name,type:"self_hosted",destinations:[{type:"public",uri:$host}],allowed_idps:[$provider],auto_redirect_to_identity:true,session_duration:"168h",policies:[{id:$policy,precedence:1}]}') || return 1
+  payload=$(jq -nc --arg name "${2:-$owner}" --arg host "$1" --arg provider "$provider" --arg policy "$policy" --arg session "${3:-168h}" \
+    '{name:$name,type:"self_hosted",destinations:[{type:"public",uri:$host}],allowed_idps:[$provider],auto_redirect_to_identity:true,session_duration:$session,policies:[{id:$policy,precedence:1}]}') || return 1
   api POST apps "$payload" | jq -er '.result.id | select(length > 0)'
 }
 app_a=$(create_app "$PROJECT-$ENVN-a-$nonce.example.com") || die 'create first app'
@@ -177,24 +319,33 @@ state=$(fake_state) || die 'read cleaned inventory'
 jq -e '.access_apps == {} and .access_policies == {} and ([.writes[].kind][-2:] == ["app_delete","policy_delete"])' <<<"$state" >/dev/null || die 'fixture cleanup empties applications and policies'
 pass 'Access fixture cleanup removes only its created resources'
 
-# A protected hostname deployed before ingress apply is held, as a public one is.
+# 1. An image role and a Compose app deployed before ingress apply hold their hostnames, protected or not.
+held='hostnames not published: managed ingress is not applied; run ingress apply'
 deploy_attempted=1
 code=0
 out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || code=$?
 expect_code 'protected deploy before ingress apply exits 0' 0 "$code" "$out"
 expect_contains 'protected deploy succeeds' "$out" 'state: succeeded'
-expect_contains 'protected deploy holds the hostname' "$out" 'role main: hostnames not published: managed ingress is not applied; run ingress apply'
+expect_contains 'protected deploy holds the hostname' "$out" "role main: $held"
+code=0
+out=$(adm deploy "$comp" --manifest-dir "$MAN" 2>&1) || code=$?
+expect_code 'Compose deploy before ingress apply exits 0' 0 "$code" "$out"
+expect_contains 'Compose deploy succeeds' "$out" 'state: succeeded'
+expect_contains 'Compose deploy holds its hostnames' "$out" "role web: $held"
+[ "$E2E_FAILS" -eq 0 ] || finish
 
 # changes STATE prints the Cloudflare changes other than refused requests, and the tunnel and DNS counters.
 changes() { jq -c '{writes: [.writes[] | select(.kind != "injected_failure")], tunnels, config_puts, record_writes}' <<<"$1"; }
 state=$(fake_state) || die 'read fake state before ingress apply'
 before=$(changes "$state") || die 'summarize fake state before ingress apply'
 jq -e '.tunnels == [] and .config_puts == 0 and .record_writes == 0' <<<"$before" >/dev/null || die 'no tunnel, configuration or DNS before ingress apply' "$before"
+# fault METHOD PATH STATUS makes the fake refuse requests under the account's Access PATH.
 fault() {
   curl_local -fsS -X POST -H 'Content-Type: application/json' \
-    --data-binary "$(jq -nc --arg method "$1" --arg prefix "/accounts/$account/access/$2" '{method:$method,prefix:$prefix,status:403}')" \
+    --data-binary "$(jq -nc --arg method "$1" --arg prefix "/accounts/$account/access/$2" --argjson status "$3" '{method:$method,prefix:$prefix,status:$status}')" \
     "http://$addr/_fake/fail" >/dev/null
 }
+clear_faults() { curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null; }
 # apply_refused NAME REASON: ingress apply fails with REASON and Cloudflare is unchanged.
 apply_refused() {
   local code=0 out state after
@@ -207,18 +358,193 @@ apply_refused() {
 }
 
 # A refused Access read stops ingress apply before the tunnel, its configuration or DNS change.
-fault GET policies || die 'inject a refused Access policy read'
+fault GET policies 403 || die 'inject a refused Access policy read'
 apply_refused 'refused Access read' "$refusal"
 state=$(fake_state) || die 'read injected failures'
 jq -e --arg path "/accounts/$account/access/policies" 'any(.writes[]; .kind == "injected_failure" and .method == "GET" and .path == $path)' <<<"$state" >/dev/null ||
   die 'the agent asked for the Access policies' "$state"
 pass 'the agent asked for the Access policies'
+clear_faults || die 'clear the refused read'
 
-# With the fault cleared the reads pass, and this build refuses protected publication before any write.
-curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die 'clear the refused read'
-apply_refused 'passing Access preflight' "$unavailable"
+# A refused policy creation stops ingress apply before the tunnel configuration and DNS change.
+n=$(fake_state | jq '.writes | length') || die 'count writes'
+apply_attempted=1
+fault POST policies 403 || die 'inject a refused policy creation'
+code=0
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || code=$?
+if [ "$code" -eq 0 ]; then fail 'refused policy creation fails ingress apply' "$out"; else pass 'refused policy creation fails ingress apply'; fi
+expect_contains 'refused policy creation names its reason' "$out" "$refusal"
+state=$(fake_state) || die 'read fake state after the refused policy creation'
+jq -e --argjson n "$n" --arg path "/accounts/$account/access/policies" --arg idp "$provider" '
+  # The login method the fixture checks above is reused, so the policy is the first Access write.
+  [.writes[$n:][].kind] == ["tunnel_create","injected_failure"] and (.identity_providers | keys == [$idp]) and
+  (.writes[-1] | .method == "POST" and .path == $path) and
+  .config_puts == 0 and .record_writes == 0 and .access_policies == {} and .access_apps == {}' <<<"$state" >/dev/null ||
+  die 'the refused policy POST leaves the tunnel configuration, DNS and applications unchanged' "$state"
+pass 'the refused policy POST leaves the tunnel configuration, DNS and applications unchanged'
+clear_faults || die 'clear the refused policy creation'
+n=$(jq '.writes | length' <<<"$state") || die 'count writes'
 
-status=$(adm ingress status --json) || die 'read ingress status'
-jq -e '.configured == false' <<<"$status" >/dev/null || die 'ingress stays unconfigured' "$status"
-pass 'ingress stays unconfigured'
+# 2. With the fault cleared, the retry creates the policy and applications before the guarded rules and DNS.
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'retry ingress apply' "$out"
+state=$(fake_state) || die 'read fake state after ingress apply'
+jq -e --argjson n "$n" '[.writes[$n:][].kind] == ["policy_create","app_create","app_create","config_put","record_create","record_create","record_create"]' <<<"$state" >/dev/null ||
+  die 'ingress apply writes the policy and applications before the configuration and DNS' "$(jq -c '[.writes[].kind]' <<<"$state")"
+pass 'ingress apply writes the policy and applications before the configuration and DNS'
+idp=$(jq -er '[.identity_providers[]] | select(length == 1) | .[0] | select(.type == "onetimepin") | .id' <<<"$state") || die 'one one-time PIN login' "$state"
+family_id=$(jq -er --arg name "$scope:policy:family" '[.access_policies[] | select(.name == $name)] | select(length == 1) | .[0].id' <<<"$state") || die 'one family policy' "$state"
+# protected STATE HOST SESSION: HOST has Kedgr's application with the one-time PIN login only, SESSION and the family
+# policy, and its one tunnel rule requires that application's audience.
+protected() {
+  jq -e --arg host "$2" --arg name "$scope:app:$2" --arg idp "$idp" --arg policy "$family_id" --arg session "$3" '
+    [.access_apps[] | select(.destinations == [{type:"public",uri:$host}])] as $apps |
+    [.configs[.tunnels[0].id].ingress[] | select(.hostname == $host)] as $rules |
+    ($apps | length == 1) and ($rules | length == 1) and
+    ($apps[0] | .name == $name and .type == "self_hosted" and .allowed_idps == [$idp] and .auto_redirect_to_identity == true and
+      .session_duration == $session and .policies == [{id:$policy,precedence:1}]) and
+    $rules[0].originRequest.access == {required:true, teamName:"fixture", audTag:[$apps[0].aud]}' <<<"$1" >/dev/null
+}
+app_id() { jq -er --arg host "$2" '[.access_apps[] | select(.destinations[0].uri == $host)] | select(length == 1) | .[0].id' <<<"$1"; }
+for host in "$hostname" "$comp_host"; do
+  protected "$state" "$host" 168h || die "$host is guarded by its one-time PIN application" "$state"
+  pass "$host is guarded by its one-time PIN application"
+done
+jq -e --arg host "$sib_host" '
+  ([.configs[.tunnels[0].id].ingress[] | select(.hostname == $host)] | length == 1 and (.[0].originRequest.access == null)) and
+  all(.access_apps[]; .destinations[0].uri != $host)' <<<"$state" >/dev/null || die 'the public sibling stays unguarded' "$state"
+pass 'the public sibling stays unguarded'
+jq -e --arg policy "$family_id" '.access_policies[$policy].include == [{email:{email:"a@example.com"}},{email:{email:"b@example.com"}},{email_domain:{domain:"example.org"}}]' <<<"$state" >/dev/null ||
+  die 'the family policy has the declared members' "$state"
+pass 'the family policy has the declared members'
+jq -e '[.records["example.com"][] | select(.type == "CNAME" and .proxied == true)] | length == 3' <<<"$state" >/dev/null || die 'three proxied CNAME records' "$state"
+pass 'three proxied CNAME records'
+
+# 3. A protected hostname deployed after ingress apply gets its application before its rule and DNS; a repeat writes nothing.
+late_hosts="$late_host"
+manifest | write_manifest || die 'add the late app'
+n=$(fake_state | jq '.writes | length') || die 'count writes'
+out=$(adm deploy "$late" --version v1 --manifest-dir "$MAN" 2>&1) || die 'deploy the late app' "$out"
+state=$(fake_state) || die 'read fake state after the late deploy'
+jq -e --argjson n "$n" '[.writes[$n:][].kind] == ["app_create","config_put","record_create"]' <<<"$state" >/dev/null ||
+  die 'the late deploy creates its application before its rule and DNS' "$(jq -c '[.writes[].kind]' <<<"$state")"
+protected "$state" "$late_host" 168h || die 'the late hostname is guarded' "$state"
+pass 'the late deploy creates its application before its rule and DNS'
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm deploy "$late" --version v1 --manifest-dir "$MAN" 2>&1) || die 'repeat the late deploy' "$out"
+state=$(fake_state) || die 'read fake state after the repeat'
+expect_eq 'a repeated deploy writes nothing to Cloudflare' '[]' "$(jq -c --argjson n "$n" '[.writes[$n:][].kind]' <<<"$state")"
+
+# 4. A refused application creation keeps the new release and changes no rule or DNS record; a retry publishes.
+late_hosts="$late_host, $late_host2"
+manifest | write_manifest || die 'add the second late hostname'
+config=$(jq -c '.configs[.tunnels[0].id]' <<<"$state") && records=$(jq -c '.records' <<<"$state") || die 'snapshot rules and DNS'
+fault POST apps 500 || die 'inject a failed application creation'
+code=0
+out=$(adm deploy "$late" --version v2 --manifest-dir "$MAN" 2>&1) || code=$?
+if [ "$code" -eq 0 ]; then fail 'a failed application creation fails the deploy' "$out"; else pass 'a failed application creation fails the deploy'; fi
+expect_contains 'the deploy names the Access failure' "$out" 'Cloudflare Access update failed'
+state=$(fake_state) || die 'read fake state after the failed creation'
+expect_eq 'the failed creation keeps the tunnel rules' "$config" "$(jq -c '.configs[.tunnels[0].id]' <<<"$state")"
+expect_eq 'the failed creation keeps the DNS records' "$records" "$(jq -c '.records' <<<"$state")"
+spec=$(service_spec "$late_service") || die 'inspect the late service'
+expect_eq 'the new release stays applied' "$REG/e2e/web@$WEB_V2_DIGEST" "$(jq -r '.TaskTemplate.ContainerSpec.Image' <<<"$spec")"
+clear_faults || die 'clear the failed creation'
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm deploy "$late" --version v2 --manifest-dir "$MAN" 2>&1) || die 'redeploy after the fault clears' "$out"
+state=$(fake_state) || die 'read fake state after the redeploy'
+jq -e --argjson n "$n" '[.writes[$n:][].kind] == ["app_create","config_put","record_create"]' <<<"$state" >/dev/null ||
+  die 'the redeploy publishes the second hostname' "$(jq -c '[.writes[].kind]' <<<"$state")"
+protected "$state" "$late_host2" 168h || die 'the second late hostname is guarded' "$state"
+pass 'the redeploy publishes the second hostname'
+
+# revoked STATE N: the writes after the first N update the family policy and then revoke every application using it.
+revoked() {
+  jq -e --argjson n "$2" --arg policy "$family_id" '
+    [.access_apps[] | select(.policies[0].id == $policy) | .id] as $users |
+    .writes[$n:] as $w | ($users | length) == 4 and
+    ($w[0] | .kind == "policy_update" and .target == $policy) and
+    ([$w[1:][] | .kind] | unique == ["revoke_tokens"]) and ([$w[1:][].target] | sort) == ($users | sort)' <<<"$1" >/dev/null
+}
+# 5. Removing a member previews without writes, then a deploy revokes every application using the policy. An ingress
+# apply that removes a domain does the same.
+family='{emails: [a@example.com], email_domains: [example.org]}'
+manifest | write_manifest || die 'remove b from the family policy'
+hist=$(adm history "$app" --json) || die 'read history before the preview'
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm deploy "$app" --version v1 --dry-run --manifest-dir "$MAN" 2>&1) || die 'preview the membership removal' "$out"
+expect_eq 'the preview keeps the history' "$hist" "$(adm history "$app" --json)"
+expect_eq 'the preview writes nothing' "$n" "$(fake_state | jq '.writes | length')"
+out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || die 'deploy the membership removal' "$out"
+state=$(fake_state) || die 'read fake state after the membership removal'
+revoked "$state" "$n" || die 'the deploy revokes every application of the narrowed policy' "$(jq -c '.writes[-6:]' <<<"$state")"
+pass 'the deploy revokes every application of the narrowed policy'
+family='{emails: [a@example.com]}'
+manifest | write_manifest || die 'remove the domain from the family policy'
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the domain removal' "$out"
+state=$(fake_state) || die 'read fake state after the domain removal'
+revoked "$state" "$n" || die 'ingress apply revokes every application of the narrowed policy' "$(jq -c '.writes[-6:]' <<<"$state")"
+pass 'ingress apply revokes every application of the narrowed policy'
+
+# 6. A rollback after ingress apply narrowed the policy keeps the live policy, even after an agent restart.
+family='{emails: [a@example.com, c@example.com]}'
+manifest | write_manifest || die 'add c to the family policy'
+out=$(adm deploy "$app" --version v2 --manifest-dir "$MAN" 2>&1) || die 'deploy with two addresses' "$out"
+out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || die 'deploy again with two addresses' "$out"
+family='{emails: [a@example.com]}'
+manifest | write_manifest || die 'remove c from the family policy'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the removal of c' "$out"
+state=$(fake_state) || die 'read fake state before rollback'
+policy_before=$(jq -c --arg policy "$family_id" '.access_policies[$policy] | {id, include}' <<<"$state")
+expect_eq 'ingress apply removed c' "{\"id\":\"$family_id\",\"include\":[{\"email\":{\"email\":\"a@example.com\"}}]}" "$policy_before"
+stop_agent || die 'stop the agent before rollback'
+start_agent || die 'restart the agent before rollback'
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm rollback "$app" 2>&1) || die 'roll back the protected app' "$out"
+expect_contains 'rollback succeeds' "$out" 'state: succeeded'
+spec=$(service_spec "$service") || die 'inspect the rolled back service'
+expect_eq 'rollback returns to the previous release' "$REG/e2e/web@$WEB_V2_DIGEST" "$(jq -r '.TaskTemplate.ContainerSpec.Image' <<<"$spec")"
+state=$(fake_state) || die 'read fake state after rollback'
+expect_eq 'rollback writes nothing to Cloudflare' '[]' "$(jq -c --argjson n "$n" '[.writes[$n:][].kind]' <<<"$state")"
+expect_eq 'rollback keeps the live policy' "$policy_before" "$(jq -c --arg policy "$family_id" '.access_policies[$policy] | {id, include}' <<<"$state")"
+protected "$state" "$hostname" 168h || die 'the rolled back hostname stays guarded' "$state"
+
+# 7. A differing unmarked application refuses ordinary publication. An admin replacement takes over the same ID.
+payload=$(jq -nc --arg name "manual-$nonce" '{name:$name,decision:"allow",include:[{email:{email:"c@example.com"}}]}') || die 'encode manual policy'
+out=$(api POST policies "$payload") || die 'create the manual policy'
+policy=$(jq -er '.result.id | select(length > 0)' <<<"$out") || die 'read manual policy ID'
+take_id=$(create_app "$take_host" "manual-$nonce" 24h) || die 'create the manual application'
+state=$(fake_state) || die 'read fake state after seeding'
+manual_policy=$(jq -c --arg policy "$policy" '.access_policies[$policy]' <<<"$state")
+late_hosts="$late_host, $late_host2, $take_host"
+manifest | write_manifest || die 'add the taken over hostname'
+n=$(jq '.writes | length' <<<"$state")
+code=0
+out=$(adm deploy "$late" --version v2 --manifest-dir "$MAN" 2>&1) || code=$?
+if [ "$code" -eq 0 ]; then fail 'ordinary publication refuses the unmarked application' "$out"; else pass 'ordinary publication refuses the unmarked application'; fi
+expect_contains 'the refusal names the application' "$out" "Access application for $take_host is used by another configuration"
+expect_eq 'the refusal writes nothing' "$n" "$(fake_state | jq '.writes | length')"
+out=$(adm deploy "$late" --version v2 --replace-existing --manifest-dir "$MAN" 2>&1) || die 'take over the application' "$out"
+state=$(fake_state) || die 'read fake state after the takeover'
+jq -e --argjson n "$n" --arg app "$take_id" --arg policy "$policy" '
+  .writes[$n:] as $w |
+  any($w[]; .kind == "app_update" and .target == $app) and all($w[]; .kind != "app_delete" and .kind != "app_create" and .target != $policy)' <<<"$state" >/dev/null ||
+  die 'the takeover updates the same application and leaves the manual policy alone' "$(jq -c --argjson n "$n" '.writes[$n:]' <<<"$state")"
+pass 'the takeover updates the same application and leaves the manual policy alone'
+protected "$state" "$take_host" 168h || die 'the taken over application carries the mark and the family policy' "$state"
+expect_eq 'the taken over application keeps its ID' "$take_id" "$(app_id "$state" "$take_host")"
+expect_eq 'the manual policy is unchanged' "$manual_policy" "$(jq -c --arg policy "$policy" '.access_policies[$policy]' <<<"$state")"
+
+# 8. The connector's network reaches the protected image and Compose origins. This cannot prove Cloudflare login.
+conn_id=$(listing d ps -q --filter "label=com.docker.swarm.service.name=$connector" --filter status=running) || die 'find connector task'
+if [ -z "$conn_id" ] || [ "$(wc -l <<<"$conn_id")" -ne 1 ]; then die 'expected one running connector'; fi
+d exec "$conn_id" cloudflared tunnel --metrics 127.0.0.1:20241 ready || die 'connector is not ready'
+for host in "$hostname" "$comp_host"; do
+  url=$(jq -er --arg host "$host" '[.configs[.tunnels[0].id].ingress[] | select(.hostname == $host) | .service] | select(length == 1) | .[0]' <<<"$state") || die 'read the stored route' "$host"
+  reach() { d run --rm --name "$client" --label "kedgr.e2e.access=$owner" --network "container:$conn_id" "$REG/e2e/web@$WEB_V1_DIGEST" wget -qO- "$url"; }
+  wait_for "$url from the connector namespace" reach >/dev/null || die 'the connector reaches the origin' "$url"
+  pass "the connector reaches $url"
+done
+body=$(reach) || die 'read the Compose origin body'
+expect_eq 'the Compose route reaches the Compose app' "$comp" "$body"
 finish
