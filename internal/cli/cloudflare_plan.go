@@ -41,26 +41,26 @@ type cloudflarePlan struct {
 }
 
 type cloudflareConnectPreview struct {
-	TargetProject       string                      `json:"target_project"`
-	TargetEnvironment   string                      `json:"target_environment"`
-	AgentURL            string                      `json:"agent_url"`
-	CloudflareAccount   *cloudflareDiscoveryAccount `json:"cloudflare_account,omitempty"`
-	Hostnames           []string                    `json:"hostnames,omitempty"`
-	MatchedZones        []cloudflareDiscoveryZone   `json:"matched_zones,omitempty"`
+	TargetProject       string                       `json:"target_project"`
+	TargetEnvironment   string                       `json:"target_environment"`
+	AgentURL            string                       `json:"agent_url"`
+	CloudflareAccount   *cloudflareDiscoveryAccount  `json:"cloudflare_account,omitempty"`
+	Hostnames           []string                     `json:"hostnames,omitempty"`
+	MatchedZones        []cloudflareDiscoveryZone    `json:"matched_zones,omitempty"`
 	CredentialPolicy    *cloudflare.CredentialPolicy `json:"credential_policy,omitempty"`
-	AddedPermissions    []string                    `json:"added_permissions,omitempty"`
-	RemovedPermissions  []string                    `json:"removed_permissions,omitempty"`
-	RetainedPermissions []string                    `json:"retained_permissions,omitempty"`
-	PlannedAction       string                      `json:"planned_action"`
-	TargetSecret        string                      `json:"target_secret,omitempty"`
-	PlannedExpiry       *time.Time                  `json:"planned_expiry,omitempty"`
-	CredentialRevision  int64                       `json:"credential_revision"`
-	CredentialMode      string                      `json:"credential_mode,omitempty"`
-	Incomplete          bool                        `json:"incomplete,omitempty"`
-	IncompleteReason    string                      `json:"incomplete_reason,omitempty"`
-	MissingScopes       []string                    `json:"missing_scopes,omitempty"`
-	ManifestOverlay     string                      `json:"manifest_overlay,omitempty"`
-	ManifestSnippet     string                      `json:"manifest_snippet,omitempty"`
+	AddedPermissions    []string                     `json:"added_permissions,omitempty"`
+	RemovedPermissions  []string                     `json:"removed_permissions,omitempty"`
+	RetainedPermissions []string                     `json:"retained_permissions,omitempty"`
+	PlannedAction       string                       `json:"planned_action"`
+	TargetSecret        string                       `json:"target_secret,omitempty"`
+	PlannedExpiry       *time.Time                   `json:"planned_expiry,omitempty"`
+	CredentialRevision  int64                        `json:"credential_revision"`
+	CredentialMode      string                       `json:"credential_mode,omitempty"`
+	Incomplete          bool                         `json:"incomplete,omitempty"`
+	IncompleteReason    string                       `json:"incomplete_reason,omitempty"`
+	MissingScopes       []string                     `json:"missing_scopes,omitempty"`
+	ManifestOverlay     string                       `json:"manifest_overlay,omitempty"`
+	ManifestSnippet     string                       `json:"manifest_snippet,omitempty"`
 }
 
 func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cloudflareFlags) (cloudflarePlan, error) {

@@ -25,18 +25,18 @@ import (
 )
 
 type fakeCloudflareAgent struct {
-	mu                 sync.Mutex
-	project            string
-	env                string
-	version            string
-	protected          bool
-	scope              string
-	callerIsAgent      bool
-	credentialStatus   int
-	credential         api.CloudflareCredentialStatus
-	requests           []string
-	mutations          []string
-	server             *httptest.Server
+	mu               sync.Mutex
+	project          string
+	env              string
+	version          string
+	protected        bool
+	scope            string
+	callerIsAgent    bool
+	credentialStatus int
+	credential       api.CloudflareCredentialStatus
+	requests         []string
+	mutations        []string
+	server           *httptest.Server
 }
 
 func newFakeCloudflareAgent(t *testing.T, project, env string) *fakeCloudflareAgent {
