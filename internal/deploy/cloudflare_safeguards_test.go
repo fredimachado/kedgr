@@ -194,6 +194,94 @@ func TestCloudflareRestrictedZoneGuardRefusesUnauthorizedZone(t *testing.T) {
 	})
 }
 
+func TestCloudflareManagedDNS403RequestsReconnect(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("managed record lookup 403 after zone discovery requests reconnect", func(t *testing.T) {
+		f := newIngressFixture(t)
+		installManagedCloudflare(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken)
+		f.cf.FailRequests(http.MethodGet, "/zones/"+f.zone+"/dns_records", http.StatusForbidden)
+
+		m := customHostIngressManifest(t, ingressAccount, "api.example.com", false)
+		seedDeployed(t, f.store, "api", apiBinding())
+		before := f.cf.Snapshot()
+		if _, err := f.ctrl.Plan(ctx, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "ingress", Manifest: m, DryRun: true}}); err == nil || !strings.Contains(err.Error(), "kedgr cloudflare connect") || !PublicMessage(err.Error()) {
+			t.Fatalf("managed DNS 403 preview = %v, want public reconnect refusal", err)
+		}
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "dns-403-lookup", Kind: "ingress", Manifest: m}}); op.State != "failed" || !strings.Contains(op.Err, "kedgr cloudflare connect") || !PublicMessage(op.Err) {
+			t.Fatalf("managed DNS 403 apply = %s %q, want failed with reconnect refusal", op.State, op.Err)
+		}
+		if after := f.cf.Snapshot(); after.ConfigPuts != before.ConfigPuts || after.RecordWrites != before.RecordWrites {
+			t.Fatalf("managed DNS 403 triggered Cloudflare writes")
+		}
+	})
+
+	t.Run("managed delegation check 403 requests reconnect", func(t *testing.T) {
+		f := newIngressFixture(t)
+		installManagedCloudflare(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/dns_records") && r.URL.Query().Get("name") == "sub.example.com" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}`))
+				return
+			}
+			f.cf.Handler().ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		f.ctrl.CloudflareURL = srv.URL + "/client/v4"
+
+		m := customHostIngressManifest(t, ingressAccount, "api.sub.example.com", false)
+		seedDeployed(t, f.store, "api", apiBinding())
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "dns-403-delegation", Kind: "ingress", Manifest: m}}); op.State != "failed" || !strings.Contains(op.Err, "kedgr cloudflare connect") || !PublicMessage(op.Err) {
+			t.Fatalf("managed delegation 403 apply = %s %q, want failed with reconnect refusal", op.State, op.Err)
+		}
+	})
+
+	t.Run("managed DNS removal 403 requests reconnect", func(t *testing.T) {
+		f := newIngressFixture(t)
+		installManagedCloudflare(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken)
+
+		m := customHostIngressManifest(t, ingressAccount, "api.example.com", false)
+		seedDeployed(t, f.store, "api", apiBinding())
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "dns-403-seed", Kind: "ingress", Manifest: m}}); op.State != "succeeded" {
+			t.Fatalf("seed apply = %s %q", op.State, op.Err)
+		}
+		f.cf.FailRequests(http.MethodGet, "/zones/"+f.zone+"/dns_records", http.StatusForbidden)
+		removeInput := `{"project":"demo","network":"overlay","apps":{"api":{"kind":"image","image":"ghcr.io/acme/api","roles":{"web":{"port":8080,"health":{"test":["CMD","true"]}}}}}}`
+		removeM, err := manifest.DecodeJSON([]byte(removeInput))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "dns-403-remove", Kind: "ingress", Manifest: *removeM}}); op.State != "failed" || !strings.Contains(op.Err, "kedgr cloudflare connect") || !PublicMessage(op.Err) {
+			t.Fatalf("managed DNS removal 403 = %s %q, want failed with reconnect refusal", op.State, op.Err)
+		}
+	})
+
+	t.Run("managed DNS 503 outage stays Cloudflare unavailable", func(t *testing.T) {
+		f := newIngressFixture(t)
+		installManagedCloudflare(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken)
+		f.cf.FailRequests(http.MethodGet, "/zones/"+f.zone+"/dns_records", http.StatusServiceUnavailable)
+
+		m := customHostIngressManifest(t, ingressAccount, "api.example.com", false)
+		seedDeployed(t, f.store, "api", apiBinding())
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "dns-503-outage", Kind: "ingress", Manifest: m}}); op.State != "failed" || op.Err != string(errCloudflareUnavailable) {
+			t.Fatalf("managed DNS 503 = %s %q, want %q", op.State, op.Err, errCloudflareUnavailable)
+		}
+	})
+
+	t.Run("manual credential DNS 403 stays Cloudflare unavailable", func(t *testing.T) {
+		f := newIngressFixture(t)
+		f.cf.FailRequests(http.MethodGet, "/zones/"+f.zone+"/dns_records", http.StatusForbidden)
+
+		m := customHostIngressManifest(t, ingressAccount, "api.example.com", false)
+		seedDeployed(t, f.store, "api", apiBinding())
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "manual-dns-403", Kind: "ingress", Manifest: m}}); op.State != "failed" || op.Err != string(errCloudflareUnavailable) {
+			t.Fatalf("manual DNS 403 = %s %q, want %q", op.State, op.Err, errCloudflareUnavailable)
+		}
+	})
+}
+
 func TestDestroyKeepsTunnelWhenZoneInventoryRestricted(t *testing.T) {
 	ctx := t.Context()
 	f := newDestroyFixture(t, false)

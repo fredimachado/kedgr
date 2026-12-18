@@ -316,7 +316,7 @@ func (s *ingressSync) dnsFor(ctx context.Context, w RouteWant, prev *state.Ingre
 	}
 	records, err := s.cf.DNSRecords(ctx, zone.ID, w.Hostname)
 	if err != nil {
-		return dnsStep{Want: w}, "", errCloudflareUnavailable
+		return dnsStep{Want: w}, "", s.dnsReadError(err)
 	}
 	if s.managed.managed && !strings.EqualFold(w.Hostname, zone.Name) {
 		for _, r := range records {
@@ -393,7 +393,7 @@ func (s *ingressSync) checkNoDelegatedSubzone(ctx context.Context, zone cloudfla
 		sub := strings.Join(labels[i:], ".") + "." + zoneName
 		records, err := s.cf.DNSRecords(ctx, zone.ID, sub)
 		if err != nil {
-			return errCloudflareUnavailable
+			return s.dnsReadError(err)
 		}
 		for _, r := range records {
 			if strings.EqualFold(r.Type, "NS") {
@@ -420,7 +420,7 @@ func (s *ingressSync) dnsRemoval(ctx context.Context, row state.IngressRoute) (d
 		return step, nil
 	}
 	if err != nil {
-		return step, errCloudflareUnavailable
+		return step, s.dnsReadError(err)
 	}
 	for i := range records {
 		if records[i].ID == row.DNSRecordID && cloudflare.IsManaged(records[i], s.c.id()) {
@@ -669,6 +669,16 @@ func (c *Controller) wantsFor(ctx context.Context, m manifest.Manifest) ([]Route
 // pointsAt reports whether r is a proxied CNAME to the tunnel's address.
 func pointsAt(r cloudflare.DNSRecord, target string) bool {
 	return target != "" && r.Type == "CNAME" && r.Content == target && r.Proxied
+}
+
+// dnsReadError maps HTTP 403 Forbidden DNS reads under a managed credential to errCloudflareReconnect while
+// leaving outages and manual credentials on errCloudflareUnavailable.
+func (s *ingressSync) dnsReadError(err error) error {
+	var api *cloudflare.APIError
+	if s.managed.managed && errors.As(err, &api) && api.Status == http.StatusForbidden {
+		return errCloudflareReconnect
+	}
+	return errCloudflareUnavailable
 }
 
 // notFound reports whether err is Cloudflare's answer that the object does not exist.
