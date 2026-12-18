@@ -650,7 +650,7 @@ func TestCloudflareStatusSeparatesPerRightDriftFromMetadataDiscrepancies(t *test
 func TestCloudflareReplacementProviderMismatchBlocksRetirementGuidance(t *testing.T) {
 	const accountID = "acct-shop"
 
-	runCase := func(t *testing.T, livePolicies []cftest.TokenPolicy, liveStatus string) cloudflareEnvironmentResult {
+	runCase := func(t *testing.T, livePolicies []cftest.TokenPolicy, liveStatus string) (cloudflareEnvironmentResult, map[string]any) {
 		t.Helper()
 		agent := newFakeConnectAgent(t, "shop", "prod")
 		t.Setenv("KEDGR_ENV", "")
@@ -709,6 +709,7 @@ func TestCloudflareReplacementProviderMismatchBlocksRetirementGuidance(t *testin
 				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
 				{Kind: "zone", ResourceID: realZone, State: "ok"},
 			},
+			ActionRequired: "retire_previous",
 		}
 		target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
 			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
@@ -720,11 +721,19 @@ func TestCloudflareReplacementProviderMismatchBlocksRetirementGuidance(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		return res
+		code, js, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+		if code != 0 || errs != "" {
+			t.Fatalf("status --json exit=%d err=%q", code, errs)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(js), &doc); err != nil {
+			t.Fatalf("decode JSON: %v\n%s", err, js)
+		}
+		return res, doc
 	}
 
 	t.Run("missing DNS Write with healthy read probes refuses retirement guidance", func(t *testing.T) {
-		res := runCase(t, []cftest.TokenPolicy{
+		res, doc := runCase(t, []cftest.TokenPolicy{
 			{
 				Effect:           "allow",
 				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write"}},
@@ -739,6 +748,9 @@ func TestCloudflareReplacementProviderMismatchBlocksRetirementGuidance(t *testin
 		if res.Management != "active_replacement_verification_failed" {
 			t.Fatalf("Management = %q, want active_replacement_verification_failed (recovery=%v)", res.Management, res.Recovery)
 		}
+		if doc["action_required"] != "verify_replacement" {
+			t.Fatalf("JSON action_required = %v, want verify_replacement (must not preserve agent retire_previous)", doc["action_required"])
+		}
 		joined := strings.Join(res.Recovery, " ")
 		if strings.Contains(joined, "retire previous") || strings.Contains(joined, "--resume") {
 			t.Fatalf("must not instruct retiring previous credential when replacement lost DNS Write: %v", res.Recovery)
@@ -746,7 +758,7 @@ func TestCloudflareReplacementProviderMismatchBlocksRetirementGuidance(t *testin
 	})
 
 	t.Run("inactive replacement token refuses retirement guidance", func(t *testing.T) {
-		res := runCase(t, []cftest.TokenPolicy{
+		res, doc := runCase(t, []cftest.TokenPolicy{
 			{
 				Effect:           "allow",
 				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write"}},
@@ -763,6 +775,9 @@ func TestCloudflareReplacementProviderMismatchBlocksRetirementGuidance(t *testin
 		}, "disabled")
 		if res.Management != "active_replacement_verification_failed" {
 			t.Fatalf("Management = %q, want active_replacement_verification_failed (recovery=%v)", res.Management, res.Recovery)
+		}
+		if doc["action_required"] != "verify_replacement" {
+			t.Fatalf("JSON action_required = %v, want verify_replacement (must not preserve agent retire_previous)", doc["action_required"])
 		}
 		joined := strings.Join(res.Recovery, " ")
 		if strings.Contains(joined, "retire previous") || strings.Contains(joined, "--resume") {

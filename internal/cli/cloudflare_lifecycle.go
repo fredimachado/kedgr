@@ -210,38 +210,48 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 
 	providerFailed := prov.policyMismatch || prov.statusNotActive
 
-	// Derive distinct management state and recovery steps.
+	// Derive distinct management state, reconciled action_required, and recovery steps.
 	switch {
 	case st.Previous != nil && (hasRefusal || hasInvalid || providerFailed):
 		res.Management = "active_replacement_verification_failed"
+		res.status.ActionRequired = "verify_replacement"
 		res.Recovery = append(res.Recovery, "verify replacement credential before retiring "+st.Previous.ID)
 	case st.Previous != nil && hasUnavailable:
 		res.Management = "active_replacement_readback_unavailable"
+		res.status.ActionRequired = "verify_replacement"
 		res.Recovery = append(res.Recovery, "verify replacement credential before retiring "+st.Previous.ID)
 	case st.Previous != nil:
 		res.Management = "active_replacement_awaiting_retirement"
+		res.status.ActionRequired = "retire_previous"
 		res.Recovery = append(res.Recovery, fmt.Sprintf("retire previous Cloudflare credential %s (kedgr cloudflare rotate --context %s --resume)", st.Previous.ID, targetRef))
 	case pendingApprovalID != "":
 		res.Management = "pending_approval"
+		res.status.ActionRequired = ""
 		res.Recovery = append(res.Recovery, fmt.Sprintf("approve %s and run kedgr cloudflare connect --context %s --resume", pendingApprovalID, targetRef))
 	case hasRefusal:
 		res.Management = "credential_refused"
+		res.status.ActionRequired = "reinstall"
 		res.Recovery = append(res.Recovery, "kedgr cloudflare rotate --context "+targetRef)
 	case hasUnavailable:
 		res.Management = "unavailable_readback"
+		res.status.ActionRequired = ""
 		res.Recovery = append(res.Recovery, "retry kedgr cloudflare status --context "+targetRef+" when Cloudflare is reachable")
 	case prov.policyMismatch:
 		res.Management = "policy_mismatch"
+		res.status.ActionRequired = "reinstall"
 		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef)
 	case hasInvalid || len(res.metadataDiscrepancies) > 0:
 		res.Management = "metadata_mismatch"
 		if prov.statusNotActive {
+			res.status.ActionRequired = "reinstall"
 			res.Recovery = append(res.Recovery, "kedgr cloudflare rotate --context "+targetRef)
 		} else {
+			res.status.ActionRequired = ""
 			res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef)
 		}
 	default:
 		res.Management = "managed"
+		res.status.ActionRequired = ""
 	}
 }
 
