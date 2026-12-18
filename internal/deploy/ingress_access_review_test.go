@@ -350,26 +350,6 @@ func TestAccessGuardOwnershipIsExact(t *testing.T) {
 // asked for before any route is published. A missing field is read back; a differing one stops the run.
 func TestAccessWriteAnswersAreVerified(t *testing.T) {
 	m := protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com"]}}`, ""), imageApp("api", "family", accessHost))
-	// edit rewrites the answer to the first write of method under prefix with change, applied to its result object.
-	edit := func(f *ingressFixture, method, prefix string, change func(result map[string]json.RawMessage)) {
-		done := false
-		f.calls.rewrite(func(m, path string, body []byte) []byte {
-			if done || m != method || !strings.HasPrefix(path, prefix) {
-				return body
-			}
-			done = true
-			var answer map[string]json.RawMessage
-			var result map[string]json.RawMessage
-			if json.Unmarshal(body, &answer) != nil || json.Unmarshal(answer["result"], &result) != nil {
-				return body
-			}
-			change(result)
-			raw, _ := json.Marshal(result) //nolint:errcheck // A map of raw messages always encodes.
-			answer["result"] = raw
-			out, _ := json.Marshal(answer) //nolint:errcheck // As above.
-			return out
-		})
-	}
 	prefix := "/accounts/" + ingressAccount + "/access/"
 	for _, tc := range []struct {
 		name   string
@@ -398,7 +378,7 @@ func TestAccessWriteAnswersAreVerified(t *testing.T) {
 			seedApps(t, f.store, "api")
 			f.applyIngress("public", protectedManifest(t, "", imageApp("api", "", accessHost)))
 			config := f.cf.Config(f.tunnel().ID)
-			edit(f, tc.method, tc.path, tc.change)
+			editAnswer(f, tc.method, tc.path, tc.change)
 			op := applyAccess(f, "protect", m, false)
 			if !tc.ok {
 				if op.State != "failed" || op.Err != string(errAccessUpdate) {
@@ -413,6 +393,90 @@ func TestAccessWriteAnswersAreVerified(t *testing.T) {
 				t.Fatalf("apply %s: %s", op.State, op.Err)
 			}
 			checkProtected(t, f, f.tunnelConfig(f.tunnel().ID), accessHost, "family", "168h")
+		})
+	}
+}
+
+// editAnswer rewrites the answer to the first write of method under prefix with change, applied to its result object.
+// Cloudflare stores what was sent; only the answer differs.
+func editAnswer(f *ingressFixture, method, prefix string, change func(result map[string]json.RawMessage)) {
+	done := false
+	f.calls.rewrite(func(m, path string, body []byte) []byte {
+		if done || m != method || !strings.HasPrefix(path, prefix) {
+			return body
+		}
+		done = true
+		var answer map[string]json.RawMessage
+		var result map[string]json.RawMessage
+		if json.Unmarshal(body, &answer) != nil || json.Unmarshal(answer["result"], &result) != nil {
+			return body
+		}
+		change(result)
+		raw, _ := json.Marshal(result) //nolint:errcheck // A map of raw messages always encodes.
+		answer["result"] = raw
+		out, _ := json.Marshal(answer) //nolint:errcheck // As above.
+		return out
+	})
+}
+
+// TestAccessRevocationSurvivesABadAnswer checks that a narrowing or rebind Cloudflare accepted still revokes its users when
+// its answer fails the check. The retry finds the live state already matching and must not need the revocation again.
+func TestAccessRevocationSurvivesABadAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		before  string // api's policy before the run
+		after   string // api's policy in the run
+		emails  string // the family members in the run
+		answer  func(f *ingressFixture, apps map[string]cloudflare.AccessApp) (method, path string, change func(map[string]json.RawMessage))
+		written func(f *ingressFixture, apps map[string]cloudflare.AccessApp) []string
+	}{
+		{"narrowing answered with other members", "family", "family", `"a@example.com"`,
+			func(f *ingressFixture, _ map[string]cloudflare.AccessApp) (string, string, func(map[string]json.RawMessage)) {
+				return "PUT", "/accounts/" + ingressAccount + "/access/policies/" + livePolicy(t, f, "family").ID, func(r map[string]json.RawMessage) {
+					r["include"] = json.RawMessage(`[{"email":{"email":"x@example.com"}}]`)
+				}
+			},
+			func(f *ingressFixture, apps map[string]cloudflare.AccessApp) []string {
+				return []string{"policy_update:" + livePolicy(t, f, "family").ID, "revoke_tokens:" + apps[accessHost].ID}
+			}},
+		{"rebind answered with another session", "family", "ops", `"a@example.com","b@example.com"`,
+			func(_ *ingressFixture, apps map[string]cloudflare.AccessApp) (string, string, func(map[string]json.RawMessage)) {
+				return "PUT", "/accounts/" + ingressAccount + "/access/apps/" + apps[accessHost].ID, func(r map[string]json.RawMessage) {
+					r["session_duration"] = json.RawMessage(`"1h"`)
+				}
+			},
+			func(f *ingressFixture, apps map[string]cloudflare.AccessApp) []string {
+				return []string{"policy_create:" + livePolicy(t, f, "ops").ID, "app_update:" + apps[accessHost].ID, "revoke_tokens:" + apps[accessHost].ID}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIngressFixture(t)
+			seedApps(t, f.store, "api")
+			declare := func(policy, emails string) manifest.Manifest {
+				return protectedManifest(t, accessDecl(`{"family":{"emails":[`+emails+`]},"ops":{"emails":["a@example.com"]}}`, ""), imageApp("api", policy, accessHost))
+			}
+			f.applyIngress("apply", declare(tc.before, `"a@example.com","b@example.com"`))
+			apps := liveApps(t, f)
+			config := f.cf.Config(f.tunnel().ID)
+			method, path, change := tc.answer(f, apps)
+			editAnswer(f, method, path, change)
+			n := writeCount(f)
+			m := declare(tc.after, tc.emails)
+			if op := applyAccess(f, "bad-answer", m, false); op.State != "failed" || op.Err != string(errAccessUpdate) {
+				t.Fatalf("apply %s: %s, want the Access update refusal", op.State, op.Err)
+			}
+			if got, want := writeLog(f, n), tc.written(f, apps); !slices.Equal(got, want) {
+				t.Errorf("failed run wrote %q, want %q", got, want)
+			}
+			if got := f.cf.Config(f.tunnel().ID); !bytes.Equal(got, config) {
+				t.Errorf("a bad answer published routes: %s", got)
+			}
+			f.calls.rewrite(nil)
+			n = writeCount(f)
+			f.applyIngress("retry", m)
+			if got := revocationsOf(writeLog(f, n)); len(got) != 0 {
+				t.Errorf("retry revoked again: %q", got)
+			}
 		})
 	}
 }

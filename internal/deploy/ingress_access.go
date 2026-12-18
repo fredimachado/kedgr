@@ -784,6 +784,13 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 		case accessAdopt:
 			created = false
 		}
+		// Cloudflare accepted the narrowing, so its users log in again before the answer is checked: once the policy matches,
+		// a later run no longer sees the narrowing.
+		if step.Action == accessUpdate && err == nil {
+			if err = s.revoke(ctx, work.Revoke, func(r accessRevocation) bool { return r.Policy == step.Name }); err != nil {
+				return err
+			}
+		}
 		if wrote := step.Action == accessCreate || step.Action == accessUpdate; wrote && err == nil && live.ID != "" {
 			// The answer must be the policy Kedgr asked for; a field it leaves out is read back.
 			if live.Decision == "" || live.Include == nil {
@@ -804,10 +811,6 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 				return errIngressState
 			}
 		}
-		// The narrowed policy's users log in again now: once it matches, a later run no longer sees the narrowing.
-		if err = s.revoke(ctx, work.Revoke, func(r accessRevocation) bool { return step.Action == accessUpdate && r.Policy == step.Name }); err != nil {
-			return err
-		}
 	}
 	id := s.c.id()
 	for i := range work.Apps {
@@ -819,6 +822,10 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 			Destinations: []cloudflare.AccessDestination{{Type: "public", URI: step.Want.Hostname}}, AllowedIDPs: []string{work.ProviderID},
 			AutoRedirectToIdentity: true, SessionDuration: step.Session, Policies: []cloudflare.AccessPolicyLink{{ID: policyIDs[step.Policy], Precedence: 1}}}
 		created := step.Previous == nil || step.Previous.Created
+		target := ""
+		if step.Live != nil && (step.Action == accessUpdate || step.Action == accessTakeOver) {
+			target = step.Live.ID
+		}
 		var live cloudflare.AccessApp
 		var err error
 		switch step.Action {
@@ -832,6 +839,12 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 			created = false
 		}
 		wrote := step.Action == accessCreate || step.Action == accessUpdate || step.Action == accessTakeOver
+		// Cloudflare accepted the rebind, so the application's users log in again before the answer is checked.
+		if target != "" && err == nil {
+			if err = s.revoke(ctx, work.Revoke, func(r accessRevocation) bool { return r.Policy == "" && r.AppID == target }); err != nil {
+				return err
+			}
+		}
 		if err == nil && step.Live != nil && step.Live.ID != "" && (step.Live.AUD == "" || wrote && appAnswerIncomplete(*step.Live)) {
 			// A write answer without the audience, or without a field the check below needs, is read back.
 			live, err = s.cf.AccessApp(ctx, account, step.Live.ID)
@@ -850,10 +863,6 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 			if err = s.c.Store.SetAccessApplication(ctx, s.opID, row); err != nil {
 				return errIngressState
 			}
-		}
-		// A rebound application's users log in again once it is attached to its new policy, before any later write can fail.
-		if err = s.revoke(ctx, work.Revoke, func(r accessRevocation) bool { return r.Policy == "" && r.AppID == step.Live.ID }); err != nil {
-			return err
 		}
 	}
 	return nil
