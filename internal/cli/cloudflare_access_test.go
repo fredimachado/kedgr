@@ -751,3 +751,200 @@ func TestCloudflareAccessIncrementalConsentRequiresInteractiveTerminal(t *testin
 		})
 	}
 }
+
+func TestCloudflareRotateAccessFromStandardSessionWithoutCheckout(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	standardScopes := []string{
+		cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeAccountAPITokensWrite,
+		cfoauth.ScopeArgoTunnelWrite, cfoauth.ScopeDNSWrite, cfoauth.ScopeOfflineAccess,
+	}
+
+	setup := func(t *testing.T) (*fakeConnectAgent, string, *cftest.OAuthFake, string, chan string, *atomic.Int32) {
+		t.Helper()
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		t.Chdir(t.TempDir()) // No checkout and no project link.
+
+		var zoneID string
+		fake, _ := setupCloudflareOAuthFixture(t, standardScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			zoneID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		accessPolicy, err := cloudflare.ResolvePolicy("acct-shop", cloudflare.Requirements{
+			DNS:     true,
+			Access:  true,
+			ZoneIDs: []string{zoneID},
+		}, cftestDefaultAccessGroups())
+		if err != nil {
+			t.Fatalf("ResolvePolicy: %v", err)
+		}
+		const oldTokenID = "00000000000000000000000000000091"
+		if _, ok := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID:     "acct-shop",
+			ID:            oldTokenID,
+			Name:          "kedgr-shop-prod-orig",
+			Status:        "active",
+			ProvisionerID: "000000000000000000000000000000a1",
+			Policies: []cftest.TokenPolicy{
+				{
+					Effect:    "allow",
+					Resources: map[string]string{"com.cloudflare.api.account.acct-shop": "*"},
+					PermissionGroups: []cftest.PermissionGroup{
+						{ID: cftest.TunnelWriteGroupID},
+						{ID: cftest.AccessAccountWriteGroupID},
+						{ID: cftest.AccessOrganizationsWriteGroupID},
+					},
+				},
+				{
+					Effect:    "allow",
+					Resources: map[string]string{"com.cloudflare.api.account.zone." + zoneID: "*"},
+					PermissionGroups: []cftest.PermissionGroup{
+						{ID: cftest.DNSWriteGroupID},
+						{ID: cftest.ZoneReadGroupID},
+					},
+				},
+			},
+		}); !ok {
+			t.Fatal("failed to seed existing Access token")
+		}
+
+		agent.credential.Mode = "managed"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.AppliedAccountID = "acct-shop"
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = "att-orig-access-1"
+		agent.credential.RequiredZoneIDs = []string{zoneID}
+		agent.credential.AccessRequired = true
+		agent.credential.AccessOutstanding = true
+		agent.credential.Dependencies = []string{"access", "ingress"}
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID:                oldTokenID,
+			Name:              "kedgr-shop-prod-orig",
+			AccountID:         "acct-shop",
+			ClientID:          "000000000000000000000000000000a1",
+			ZoneIDs:           []string{zoneID},
+			AccessPermissions: true,
+			Policy:            accessPolicy,
+			CreatedAt:         time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: oldTokenID, State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			{Kind: "access_organizations", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_apps", ResourceID: "acct-shop", State: "ok"},
+		}
+
+		var browserOpens atomic.Int32
+		authURLCh := make(chan string, 4)
+		origBrowser := cloudflareBrowserOpener
+		cloudflareBrowserOpener = func(ctx context.Context, link string) error {
+			browserOpens.Add(1)
+			go func() {
+				httpClient := &http.Client{
+					CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+				}
+				resp1, err := httpClient.Get(link)
+				if err != nil {
+					return
+				}
+				authLoc := resp1.Header.Get("Location")
+				resp1.Body.Close()
+				authURLCh <- authLoc
+				u, err := url.Parse(authLoc)
+				if err != nil {
+					return
+				}
+				reqScopes := strings.Fields(u.Query().Get("scope"))
+				fake.Configure(cftest.OAuthConfig{
+					ClientID:    u.Query().Get("client_id"),
+					RedirectURI: u.Query().Get("redirect_uri"),
+					GrantID:     "grant-rotate-upgraded",
+					Scopes:      reqScopes,
+					Accounts:    []string{"acct-shop"},
+				})
+				resp2, err := httpClient.Get(authLoc)
+				if err != nil {
+					return
+				}
+				cbLoc := resp2.Header.Get("Location")
+				resp2.Body.Close()
+				if resp3, err := httpClient.Get(cbLoc); err == nil {
+					resp3.Body.Close()
+				}
+			}()
+			return nil
+		}
+		t.Cleanup(func() { cloudflareBrowserOpener = origBrowser })
+		return agent, cfg, fake, oldTokenID, authURLCh, &browserOpens
+	}
+
+	t.Run("noninteractive rotate refuses without opening browser", func(t *testing.T) {
+		agent, cfg, fake, _, _, browserOpens := setup(t)
+		t.Setenv("CI", "true")
+		prevTTY := cloudflareIsTTY
+		cloudflareIsTTY = func(any) bool { return false }
+		t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("noninteractive rotate exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if browserOpens.Load() != 0 {
+			t.Fatalf("noninteractive rotate opened browser %d time(s)", browserOpens.Load())
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
+			t.Fatalf("noninteractive rotate mutated tokens or agent")
+		}
+		for _, want := range []string{"access.write", "access-acct.write", "kedgr cloudflare rotate", "kedgr cloudflare login"} {
+			if !strings.Contains(errs.String(), want) {
+				t.Fatalf("stderr %q missing %q", errs.String(), want)
+			}
+		}
+	})
+
+	t.Run("interactive rotate authorizes Access scopes once and rotates without checkout", func(t *testing.T) {
+		agent, cfg, fake, oldTokenID, authURLCh, browserOpens := setup(t)
+		t.Setenv("CI", "")
+		prevTTY := cloudflareIsTTY
+		cloudflareIsTTY = func(any) bool { return true }
+		t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
+		origConfirm := cloudflareConfirmFunc
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, want string) (bool, error) {
+			return true, nil
+		}
+		t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("interactive rotate exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if !strings.Contains(out.String(), "Additional Cloudflare consent is required.") {
+			t.Fatalf("interactive rotate output missing incremental consent notice:\n%s", out.String())
+		}
+		if browserOpens.Load() != 1 {
+			t.Fatalf("expected 1 browser authorization for interactive rotate, got %d", browserOpens.Load())
+		}
+		authParsed, err := url.Parse(<-authURLCh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		authScopes := strings.Fields(authParsed.Query().Get("scope"))
+		if !slices.Contains(authScopes, "access.write") || !slices.Contains(authScopes, "access-acct.write") || slices.Contains(authScopes, "zone-access.write") {
+			t.Fatalf("rotate incremental scopes = %v, want access.write + access-acct.write and no zone-access.write", authScopes)
+		}
+		if agent.credential.Current == nil || agent.credential.Current.ID == oldTokenID || !agent.credential.Current.AccessPermissions {
+			t.Fatalf("expected rotated Access-capable credential, got %+v", agent.credential)
+		}
+		if agent.credential.Previous != nil {
+			t.Fatalf("expected previous credential retired, got %+v", agent.credential.Previous)
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 || deletes[0] != oldTokenID {
+			t.Fatalf("expected 1 DELETE of old token %s, got %v", oldTokenID, deletes)
+		}
+	})
+}

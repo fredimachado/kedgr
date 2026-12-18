@@ -256,11 +256,9 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	if needsDNS {
 		baseScopes = append(baseScopes, "zone.read")
 	}
-	for _, sc := range baseScopes {
-		if !slices.Contains(grant.Scopes, sc) {
-			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare login", cloudflareOutcome{}),
-				fmt.Errorf("Cloudflare session is missing required scope %s; run kedgr cloudflare login", sc) //nolint:staticcheck // Cloudflare is a proper name.
-		}
+	if missingBase := missingCloudflareScopes(grant.Scopes, baseScopes); len(missingBase) > 0 {
+		recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", wantConfirm, missingBase)
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", recovery, cloudflareOutcome{}), scopeErr
 	}
 
 	opClient := cloudflareAPIClient(rt, grant.AccessToken)
@@ -297,12 +295,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	}
 	needsAccess := cur.Policy.HasAccessPermissions(groups)
 	requiredScopes := requiredCloudflareOAuthScopes(needsDNS, needsAccess)
-	for _, sc := range requiredScopes {
-		if !slices.Contains(grant.Scopes, sc) {
-			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare login", cloudflareOutcome{}),
-				fmt.Errorf("Cloudflare session is missing required scope %s; run kedgr cloudflare login", sc) //nolint:staticcheck // Cloudflare is a proper name.
-		}
-	}
+	missingScopes := missingCloudflareScopes(grant.Scopes, requiredScopes)
 	reproduced, err := cloudflare.ResolvePolicy(cur.AccountID, cloudflare.Requirements{
 		DNS:     needsDNS,
 		Access:  needsAccess,
@@ -320,6 +313,11 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	plan.accessPermissions = reproduced.HasAccessPermissions(groups)
 	plan.ExpiresAt = nil
 
+	if len(missingScopes) > 0 && !cloudflareCanIncrementalAuthorize(f, out) {
+		recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", wantConfirm, missingScopes)
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", recovery, cloudflareOutcome{}), scopeErr
+	}
+
 	// Step 4: Show intended replacement and confirm.
 	if f.confirm == "" {
 		if f.asJSON {
@@ -334,6 +332,9 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 			fmt.Fprintf(out, "  Zones:    %s\n", strings.Join(cur.ZoneIDs, ", "))
 		}
 		fmt.Fprintln(out, "  Expiry:   No scheduled expiry")
+		if len(missingScopes) > 0 {
+			fmt.Fprintln(out, "Additional Cloudflare consent is required.")
+		}
 		prompt := fmt.Sprintf("Create replacement credential and retire %s for %s? [y/N] ", cur.ID, wantConfirm)
 		yes, cErr := cloudflareConfirmFunc(ctx, out, prompt, wantConfirm)
 		if cErr != nil {
@@ -374,6 +375,25 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		!sameSortedStrings(freshStatus.RequiredZoneIDs, st.RequiredZoneIDs) {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "", cloudflareOutcome{}),
 			errors.New("environment credential state changed after confirmation; review and run kedgr cloudflare rotate again")
+	}
+
+	if len(missingScopes) > 0 {
+		if !cloudflareCanIncrementalAuthorize(f, out) {
+			recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", wantConfirm, missingScopes)
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", recovery, cloudflareOutcome{}), scopeErr
+		}
+		if authErr := authorizeAdditionalCloudflareScopes(ctx, mgr, grant.Scopes, missingScopes, f, out, errout); authErr != nil {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "run kedgr cloudflare rotate --context "+wantConfirm+" again to authorize the required permissions", cloudflareOutcome{}), authErr
+		}
+		grant, err = mgr.Access(ctx)
+		if err != nil {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "failed", "", cloudflareOutcome{}), errors.New(cloudflareIncompleteSessionMessage(err))
+		}
+		secrets = append(secrets, grant.AccessToken)
+		if stillMissing := missingCloudflareScopes(grant.Scopes, requiredScopes); len(stillMissing) > 0 {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "authorize the missing Cloudflare scopes ("+strings.Join(stillMissing, ", ")+") and retry", cloudflareOutcome{}),
+				fmt.Errorf("Cloudflare session is still missing required permissions (%s)", strings.Join(stillMissing, ", ")) //nolint:staticcheck // Cloudflare is a proper name.
+		}
 	}
 
 	// Step 5: Reuse B6's issuance and single-request installation path.
