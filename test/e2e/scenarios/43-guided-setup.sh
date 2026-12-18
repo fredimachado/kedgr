@@ -146,7 +146,7 @@ cat > "$private/cancel.json" <<'JSON'
  {"snapshot":"cancelled"}
 ]
 JSON
-if ! "$TUI_BIN" --command "$cmd --listen $ip:7710" --size 120x40 --script "$private/cancel.json" --out "$private/cancel" --timeout 180s --env "PATH=$private/gate:$PATH" --env "SSH_GATE=$private/ssh-gate" >"$private/cancel.err" 2>&1; then
+if ! CI= "$TUI_BIN" --command "$cmd --listen $ip:7710" --size 120x40 --script "$private/cancel.json" --out "$private/cancel" --timeout 180s --env "PATH=$private/gate:$PATH" --env "SSH_GATE=$private/ssh-gate" >"$private/cancel.err" 2>&1; then
  note=$(keep_failure cancel)
  fail "cancel pending setup" "terminal driver failed (${note:-its output was not kept})"; exit 1
 fi
@@ -176,7 +176,7 @@ cat > "$private/fresh.json" <<'JSON'
  {"wait_text":"deploy every app in depends_on order"}, {"snapshot":"complete"}, {"expect_exit":0}
 ]
 JSON
-if ! "$TUI_BIN" --command "$cmd --server primary" --size 300x100 --script "$private/fresh.json" --out "$private/fresh" --timeout 180s >"$private/fresh.err" 2>&1; then
+if ! CI= "$TUI_BIN" --command "$cmd --server primary" --size 300x100 --script "$private/fresh.json" --out "$private/fresh" --timeout 180s >"$private/fresh.err" 2>&1; then
  note=$(keep_failure fresh)
  fail "fresh guided setup" "terminal driver failed (${note:-its output was not kept})"; exit 1
 fi
@@ -210,7 +210,7 @@ if [[ $out == *"every secret the manifest needs is stored"* ]]; then pass "all s
 cat > "$private/repeat.json" <<'JSON'
 [{"wait_text":"every secret the manifest needs is stored", "timeout":"100s"}, {"snapshot":"complete"}, {"expect_exit":0}]
 JSON
-if "$TUI_BIN" --command "$cmd" --size 300x100 --script "$private/repeat.json" --out "$private/repeat" --timeout 180s --redact-env "$token_env" >"$private/repeat.err" 2>&1; then
+if CI= "$TUI_BIN" --command "$cmd" --size 300x100 --script "$private/repeat.json" --out "$private/repeat" --timeout 180s --redact-env "$token_env" >"$private/repeat.err" 2>&1; then
  repeat="$private/repeat/complete.txt"
  keyfile=$(find "$FS_HOME/.kedgr/keys" -type f -name "kedgr.$PROJECT.$ENVN.*.key" -print) || exit 1
  if ! key_absent "$keyfile" "$private/repeat" "$token_env"; then fail "repeat capture" "private data check failed"; exit 1; fi

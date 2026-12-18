@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check scenario identifiers, duration coverage, reviewed sleeps, and fixture volumes."""
+"""Check scenario IDs, durations, sleeps, fixture volumes, and guide CI settings."""
 
 from collections import defaultdict
 from pathlib import Path
@@ -8,14 +8,17 @@ import sys
 from textwrap import dedent
 
 
-def has_named_volume(source):
-    heredocs = re.finditer(
+def heredocs(source):
+    return re.finditer(
         r"(?m)^[ \t]*[^#\s][^\n]*?(?<!<)<<(?P<strip_tabs>-?)[ \t]*"
         r"(?P<quote>['\"]?)(?P<end>\w+)(?P=quote)[^\n]*\n"
         r"(?P<body>[\s\S]*?)^\t*(?P=end)$",
         source,
     )
-    for doc in heredocs:
+
+
+def has_named_volume(source):
+    for doc in heredocs(source):
         body = doc["body"]
         if doc["strip_tabs"]:
             body = re.sub(r"(?m)^\t+", "", body)
@@ -27,6 +30,46 @@ def has_named_volume(source):
         ):
             return True
     return re.search(r"(?m)^[ \t]*printf[ \t]+['\"]volumes:\\n[ \t]+[\w.-]+:", source) is not None
+
+
+def implicit_guide_ci(source):
+    guide = re.compile(r"\b(?:secret[ \t]+set|setup)[ \t]+")
+    aliases = set()
+    wrappers = set()
+    for assignment in re.finditer(r"(?m)^[ \t]*(?:local[ \t]+)?(\w+)=(.*)$", source):
+        if guide.search(assignment[2]):
+            aliases.add(assignment[1])
+    # A terminal command can name a shell wrapper written in a heredoc.
+    for doc in heredocs(source):
+        if guide.search(doc["body"]):
+            target = re.search(r">[ \t]*[\"']?([^ \t\"'<>]+)[\"']?[ \t]+<<", doc[0].splitlines()[0])
+            if target:
+                wrappers.add(target[1])
+    for command in re.finditer(r"(?m)^(?:[^\n]*\\\n)*[^\n]+", source):
+        text = command[0]
+        if text.lstrip().startswith("#"):
+            continue
+        if not re.search(r'"\$TUI_BIN"[ \t]+--command\b|\bdrive[ \t]+[\w-]+[ \t]+', text):
+            continue
+        indirect_guide = any(re.search(r"\$(?:" + re.escape(name) + r"\b|\{" + re.escape(name) + r"\})", text) for name in aliases)
+        indirect_guide = indirect_guide or any(wrapper in text for wrapper in wrappers)
+        if not guide.search(text) and not indirect_guide:
+            continue
+        if not re.search(r"\bCI=[^\s]*[ \t]+(?:\"\$TUI_BIN\"|drive\b)|--env[ \t]+[\"']?CI=", text):
+            yield source.count("\n", 0, command.start()) + 1
+
+
+# The guard must still reject implicit CI when every checked-in scenario is valid.
+for sample in (
+    'out=$(drive guide "$BIN secret set TOKEN -e $ENVN")\n',
+    'cmd="$BIN setup -e $ENVN"\n"$TUI_BIN" --command "$cmd" \\\n --size 120x40\n',
+    'cat >"$work/guide.sh" <<SH\nexec "$BIN" secret set TOKEN\nSH\n"$TUI_BIN" --command "bash $work/guide.sh"\n',
+):
+    assert list(implicit_guide_ci(sample)), "terminal guide CI guard missed an implicit setting"
+    explicit = sample.replace("drive guide", "CI= drive guide").replace('"$TUI_BIN"', 'CI= "$TUI_BIN"')
+    assert not list(implicit_guide_ci(explicit)), "terminal guide CI guard rejected an explicit setting"
+assert not list(implicit_guide_ci('"$TUI_BIN" --command "$BIN secret set TOKEN" --env "CI=true"\n'))
+assert not list(implicit_guide_ci('"$TUI_BIN" --command "$BIN ui"\n'))
 
 
 root = Path(__file__).resolve().parents[3]
@@ -41,6 +84,8 @@ for path in scenarios:
         continue
     ids[(int(match.group(1)), match.group(2))].append(str(path.relative_to(root)))
     source = path.read_text(encoding="utf-8")
+    for number in implicit_guide_ci(source):
+        errors.append(f"terminal secret/setup guide must choose CI explicitly (CI= or --env CI=): {path.relative_to(root)}:{number}")
     if re.search(r"(?m)^[ \t]*(?:expect_code|expect_eq|expect_contains|expect_not_contains|fail|pass)[ \t]+", source) and not re.search(r"(?m)^finish[ \t]*\s*\Z", source):
         errors.append(f"scenario with shell assertions must end with finish: {path.relative_to(root)}")
     if has_named_volume(source) and not re.search(r"(?m)^[ \t]*refuse_existing_volume[ \t]+", source):
@@ -97,4 +142,4 @@ for key in sorted(observed.keys() | exceptions.keys()):
 if errors:
     print("\n".join(errors), file=sys.stderr)
     sys.exit(1)
-print("Scenario IDs, durations, reviewed sleeps, and fixture volume checks match.")
+print("Scenario IDs, durations, reviewed sleeps, fixture volumes, and terminal guide CI settings match.")

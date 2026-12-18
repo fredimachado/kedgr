@@ -320,13 +320,15 @@ exec '$BIN' secret set CF_API_TOKEN -e '$ENVN' --config '$RUN/admin.json' --mani
 SH
 cat >"$guide_steps" <<JSON || die 'write guide steps'
 [
+ {"wait_text":"Enter an existing API token", "timeout":"30s"},
+ {"type":"2"}, {"keys":["enter"]},
  {"wait_text":"Value of CF_API_TOKEN (hidden", "timeout":"30s"},
  {"type":"$KEDGR_ACCESS_GUIDE_TOKEN"}, {"keys":["enter"]},
  {"wait_text":"checked: the token can read Cloudflare Access", "timeout":"30s"},
  {"snapshot":"checked"}, {"expect_exit":0}
 ]
 JSON
-out=$("$TUI_BIN" --command "bash $guide_script" --size 200x40 --script "$guide_steps" --out "$guide_out" --timeout 90s --redact-env KEDGR_ADMIN_TOKEN 2>&1); code=$?
+out=$(CI= "$TUI_BIN" --command "bash $guide_script" --size 200x40 --script "$guide_steps" --out "$guide_out" --timeout 90s --redact-env KEDGR_ADMIN_TOKEN 2>&1); code=$?
 rm -f "$guide_steps" || die 'remove guide steps'
 token_set=1
 expect_code 'guided token entry' 0 "$code" "$out"

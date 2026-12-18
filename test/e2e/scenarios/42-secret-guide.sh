@@ -33,7 +33,7 @@ printf '%s' 'initial-fixture-password' | adm secret set REG_PASS >/dev/null
 trap 'rm -f "$LOG/tui-secret-guide/script.json"' EXIT
 export KEDGR_GUIDE_API_TOKEN=$(openssl rand -hex 16)
 export KEDGR_GUIDE_REG_TOKEN=$(openssl rand -hex 16)
-out=$(drive secret-guide "$BIN secret set -e $ENVN --config $RUN/admin.json --manifest-dir $MAN" <<JSON
+out=$(CI= drive secret-guide "$BIN secret set -e $ENVN --config $RUN/admin.json --manifest-dir $MAN" <<JSON
 [
  {"wait_text":"generated GEN_PASS", "timeout":"30s"},
  {"wait_text":"Value of API_KEY (hidden"},

@@ -120,8 +120,10 @@ wait "$login_pid"; code=$?; login_pid=""
 expect_code "policy login succeeds" 0 "$code" "$(cat "$work/login.out")"
 
 # 2. Drive the existing manual guide and verify its unchanged creation link.
-out=$(drive cf-guide-134 "$BIN secret set -e $ENVN --config $work/config.json --manifest-dir $checkout/.kedgr" <<JSON
+out=$(CI= drive cf-guide-134 "$BIN secret set -e $ENVN --config $work/config.json --manifest-dir $checkout/.kedgr" <<JSON
 [
+ {"wait_text":"Enter an existing API token", "timeout":"30s"},
+ {"type":"2"}, {"keys":["enter"]},
  {"wait_text":"Value of CF_TOKEN (hidden", "timeout":"30s"},
  {"snapshot":"manual-link"},
  {"keys":["ctrl+c"]},
