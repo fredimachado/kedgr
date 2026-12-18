@@ -5353,11 +5353,9 @@ Besides these, Kedgr creates Docker objects: Swarm services named `<project>-<en
 
 #### Not verified against real services
 
-- Cloudflare Access email delivery, admission of allowed addresses, rejection
-  of unlisted addresses, application session expiry and actual connector
-  rejection without a suitable token, including after application deletion,
-  have not been verified by Kedgr's tests. The owner must check these with
-  real Cloudflare and the intended connector image. The fake exercises the
+- Cloudflare Access rejection of unlisted addresses, application session
+  expiry and Cloudflare's answer for an account that never enabled Zero Trust
+  have not been verified against real Cloudflare. The fake exercises the
   control plane; `test/fakecloudflared` neither proxies requests nor validates JWTs.
 
 If you rely on any of these scenarios, test them in a non-production environment first.
