@@ -600,3 +600,62 @@ apps:
 		}
 	})
 }
+
+func TestCloudflareTargetRefusesAppliedManualSecretMismatch(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	scopes, _ := cfoauth.ProfileScopes("dns")
+	fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+	beforeCalls := len(fake.Calls())
+
+	manifestYAML := `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: NEW_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+`
+	manifestDir := writeManifestFixture(t, t.TempDir(), manifestYAML, nil)
+
+	for _, mode := range []string{"manual", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			agent := newFakeCloudflareAgent(t, "shop", "prod")
+			agent.credential = api.CloudflareCredentialStatus{
+				Project:      "shop",
+				Environment:  "prod",
+				Mode:         mode,
+				SecretName:   "OLD_TOKEN",
+				Revision:     0,
+				Dependencies: []string{"ingress"},
+			}
+			cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+				"shop": {"prod": agent.server.URL},
+			})
+			if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+				t.Fatal(err)
+			}
+			_, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", cloudflareFlags{
+				selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			})
+			if err == nil || !strings.Contains(err.Error(), "OLD_TOKEN") || !strings.Contains(err.Error(), "NEW_TOKEN") {
+				t.Fatalf("mode %s: expected secret-name mismatch refusal naming OLD_TOKEN and NEW_TOKEN, got %v", mode, err)
+			}
+			if len(fake.Calls()) != beforeCalls {
+				t.Fatalf("mode %s: provider called before secret-name refusal (%d calls)", mode, len(fake.Calls())-beforeCalls)
+			}
+		})
+	}
+}

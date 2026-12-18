@@ -144,8 +144,11 @@ func checkCloudflareTargetConsistency(loaded *manifest.Loaded, prep *manifest.Cl
 	if flagAccountID != "" && appliedAccount != "" && flagAccountID != appliedAccount {
 		return fmt.Errorf("--account-id %s conflicts with installed credential account %s", flagAccountID, appliedAccount)
 	}
-	if (status.Mode == "managed" || status.Mode == "pending") && status.SecretName != "" && manifestSecret != "" && manifestSecret != status.SecretName {
-		return fmt.Errorf("renaming the managed Cloudflare secret from %s to %s is not supported directly: disconnect the existing credential or update the manifest to use %s", status.SecretName, manifestSecret, status.SecretName)
+	if status.SecretName != "" && manifestSecret != "" && manifestSecret != status.SecretName {
+		if status.Mode == "managed" || status.Mode == "pending" {
+			return fmt.Errorf("renaming the managed Cloudflare secret from %s to %s is not supported directly: disconnect the existing credential or update the manifest to use %s", status.SecretName, manifestSecret, status.SecretName)
+		}
+		return fmt.Errorf("changing the Cloudflare secret from %s to %s is not supported directly: update the manifest to use %s or remove applied ingress first", status.SecretName, manifestSecret, status.SecretName)
 	}
 	return nil
 }
