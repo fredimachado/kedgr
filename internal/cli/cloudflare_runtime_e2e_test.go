@@ -11,8 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	"kedgr/internal/cfoauth"
 	"kedgr/internal/credstore"
 	"kedgr/internal/credstore/credtest"
+	"kedgr/internal/version"
 )
 
 func cloudflareHarnessEnvironment(t *testing.T) map[string]string {
@@ -104,15 +106,26 @@ func TestCloudflareHarnessCannotReachRealStore(t *testing.T) {
 	} {
 		t.Run(tc.key+tc.value, func(t *testing.T) { t.Setenv("KEDGR_E2E_CLOUDFLARE_"+tc.key, tc.value); assertRefused(t) })
 	}
+	prevVersion := version.Version
+	t.Cleanup(func() { version.Version = prevVersion })
+	for _, buildVer := range []string{"dev", "v1.2.3", "v1.2.3-rc.1"} {
+		version.Version = buildVer
+		rt, err := cloudflareRuntimeForCLI()
+		if err != nil {
+			t.Fatalf("cloudflareRuntimeForCLI(%s): %v", buildVer, err)
+		}
+		if rt.ClientID != cloudflareTestClientID || rt.Namespace != cloudflareTestNamespace || !strings.HasPrefix(rt.Namespace, "kedgr-cloudflare-e2e-") {
+			t.Fatalf("harness (%s) selected a real client or namespace: client=%q namespace=%q", buildVer, rt.ClientID, rt.Namespace)
+		}
+		if rt.ClientID == cfoauth.ProductionClientID || rt.ClientID == cfoauth.DevelopmentClientID {
+			t.Fatalf("harness (%s) selected a real OAuth client: %q", buildVer, rt.ClientID)
+		}
+	}
+	version.Version = prevVersion
+
 	runtime, err := cloudflareRuntimeForCLI()
 	if err != nil {
 		t.Fatal(err)
-	}
-	if runtime.ClientID != cloudflareTestClientID || runtime.Namespace != cloudflareTestNamespace || !strings.HasPrefix(runtime.Namespace, "kedgr-cloudflare-e2e-") {
-		t.Fatal("harness selected a real client or namespace")
-	}
-	if runtime.ClientID == "a9dab8c40f80a026dbd6e85ae4af999f" || runtime.ClientID == "4d57d89324b4ae9ba33877926986badf" {
-		t.Fatal("harness selected a real OAuth client")
 	}
 	if runtime.CallbackURL != env["KEDGR_E2E_CLOUDFLARE_CALLBACK_URL"] || runtime.StateDir != env["KEDGR_E2E_CLOUDFLARE_STATE_DIR"] {
 		t.Fatal("runtime ignored test callback or isolated state")
@@ -120,7 +133,13 @@ func TestCloudflareHarnessCannotReachRealStore(t *testing.T) {
 	if runtime.SessionStore == nil {
 		t.Fatal("runtime missing fixture store factory")
 	}
-	for _, namespace := range []string{"", "kedgr", cloudflareTestNamespace + "-other", "kedgr-cloudflare-prod-a9dab8c40f80a026dbd6e85ae4af999f", "kedgr-cloudflare-dev-4d57d89324b4ae9ba33877926986badf"} {
+	for _, namespace := range []string{
+		"",
+		credstore.Service,
+		cloudflareTestNamespace + "-other",
+		cfoauth.ServiceName("prod", cfoauth.ProductionClientID),
+		cfoauth.ServiceName("dev", cfoauth.DevelopmentClientID),
+	} {
 		store, err := runtime.SessionStore(namespace)
 		if err == nil || store != nil {
 			t.Fatal("harness accepted a real credential namespace")

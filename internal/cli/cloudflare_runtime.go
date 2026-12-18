@@ -12,9 +12,6 @@ import (
 	"kedgr/internal/credstore"
 )
 
-// Interim development public client ID until A5 wires BuildIdentity.
-const cloudflareInterimDevClientID = "4d57d89324b4ae9ba33877926986badf"
-
 // cloudflareRuntime is resolved by Cloudflare commands after parsing arguments.
 type cloudflareRuntime struct {
 	AuthorizeURL, TokenURL, RevokeURL string
@@ -36,6 +33,7 @@ func cloudflareRuntimeForCLI() (cloudflareRuntime, error) {
 	if err != nil {
 		return cloudflareRuntime{}, errors.New("Cloudflare session directory is unavailable")
 	}
+	id := cfoauth.BuildIdentity()
 	return cloudflareRuntime{
 		AuthorizeURL: "https://dash.cloudflare.com/oauth2/auth",
 		TokenURL:     "https://dash.cloudflare.com/oauth2/token",
@@ -43,8 +41,8 @@ func cloudflareRuntimeForCLI() (cloudflareRuntime, error) {
 		CallbackURL:  "http://127.0.0.1:18763/oauth/callback",
 		APIBase:      cloudflare.DefaultBaseURL,
 		StateDir:     filepath.Join(dir, "kedgr", "cloudflare"),
-		ClientID:     cloudflareInterimDevClientID,
-		Namespace:    cfoauth.ServiceName("dev", cloudflareInterimDevClientID),
+		ClientID:     id.ClientID,
+		Namespace:    id.Service,
 		SessionStore: func(service string) (credstore.Store, error) {
 			if disabled {
 				return credstore.None(), nil

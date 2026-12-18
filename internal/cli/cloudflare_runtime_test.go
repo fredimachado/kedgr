@@ -7,11 +7,17 @@ import (
 	"path/filepath"
 	"testing"
 
+	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/credstore"
+	"kedgr/internal/version"
 )
 
 func TestCloudflareRuntimeIgnoresEveryHarnessOverride(t *testing.T) {
+	prevVersion := version.Version
+	t.Cleanup(func() { version.Version = prevVersion })
+	version.Version = "dev"
+
 	config := isolatedUserConfig(t)
 	stateDir := filepath.Join(t.TempDir(), "must-not-open")
 	for key, value := range map[string]string{
@@ -22,9 +28,13 @@ func TestCloudflareRuntimeIgnoresEveryHarnessOverride(t *testing.T) {
 		"CALLBACK_URL":  "http://127.0.0.1:0/oauth/callback",
 		"STATE_DIR":     stateDir,
 		"STORE":         "files",
+		"CLIENT_ID":     "override-client-id",
+		"NAMESPACE":     "override-namespace",
 	} {
 		t.Setenv("KEDGR_E2E_CLOUDFLARE_"+key, value)
 	}
+	t.Setenv("KEDGR_CLOUDFLARE_CLIENT_ID", "override-client-id")
+	t.Setenv("KEDGR_CLOUDFLARE_NAMESPACE", "override-namespace")
 	t.Setenv(credstore.StoreEnv, "none")
 	runtime, err := cloudflareRuntimeForCLI()
 	if err != nil {
@@ -33,9 +43,22 @@ func TestCloudflareRuntimeIgnoresEveryHarnessOverride(t *testing.T) {
 	if runtime.AuthorizeURL != "https://dash.cloudflare.com/oauth2/auth" || runtime.TokenURL != "https://dash.cloudflare.com/oauth2/token" || runtime.RevokeURL != "https://dash.cloudflare.com/oauth2/revoke" || runtime.CallbackURL != "http://127.0.0.1:18763/oauth/callback" || runtime.APIBase != cloudflare.DefaultBaseURL {
 		t.Fatal("ordinary runtime selected a test endpoint")
 	}
-	if runtime.StateDir != filepath.Join(config, "kedgr", "cloudflare") || runtime.ClientID != "4d57d89324b4ae9ba33877926986badf" || runtime.Namespace != "kedgr-cloudflare-dev-4d57d89324b4ae9ba33877926986badf" {
-		t.Fatalf("ordinary runtime selected unexpected state path or identity: dir=%q client=%q namespace=%q", runtime.StateDir, runtime.ClientID, runtime.Namespace)
+	wantDev := cfoauth.BuildIdentity()
+	if runtime.StateDir != filepath.Join(config, "kedgr", "cloudflare") || runtime.ClientID != cfoauth.DevelopmentClientID || runtime.ClientID != wantDev.ClientID || runtime.Namespace != wantDev.Service {
+		t.Fatalf("ordinary runtime selected unexpected state path or dev identity: dir=%q client=%q namespace=%q want=%+v", runtime.StateDir, runtime.ClientID, runtime.Namespace, wantDev)
 	}
+	for _, releaseVer := range []string{"v1.2.3", "v1.2.3-rc.1"} {
+		version.Version = releaseVer
+		prodRuntime, err := cloudflareRuntimeForCLI()
+		if err != nil {
+			t.Fatalf("cloudflareRuntimeForCLI(%s): %v", releaseVer, err)
+		}
+		wantProd := cfoauth.BuildIdentity()
+		if prodRuntime.ClientID != cfoauth.ProductionClientID || prodRuntime.ClientID != wantProd.ClientID || prodRuntime.Namespace != wantProd.Service {
+			t.Fatalf("release runtime (%s) selected unexpected identity: client=%q namespace=%q want=%+v", releaseVer, prodRuntime.ClientID, prodRuntime.Namespace, wantProd)
+		}
+	}
+	version.Version = "dev"
 	if runtime.SessionStore == nil {
 		t.Fatal("ordinary runtime missing store factory")
 	}
