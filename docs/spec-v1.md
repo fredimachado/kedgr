@@ -599,12 +599,15 @@ reconciles the selected release's routes but never updates an existing
 reusable policy: it uses live membership, and current settings only to create
 a missing policy.
 
-An executing publication records protection intent before Access or tunnel
-mutations. It survives restart independently of completed routes and the app
-release, including after `ingress apply`. A failed public-to-protected
-publication can leave the old public route serving with the new release
-deployed. It needs immediate attention: fix the cause and redeploy or apply
-ingress. Release field diffs show declared protection changes, such as a
+An executing publication records protection intent before Access, tunnel
+configuration or DNS mutations. A first `ingress apply` records it once its
+tunnel exists and its ingress state is stored, so a run whose tunnel creation
+fails records none. It survives restart independently of completed routes
+and the app release, including after `ingress apply`. A failed
+public-to-protected publication can leave the old public route serving
+with the new release deployed. It needs immediate attention: fix the cause
+and redeploy or apply ingress. Release field diffs show declared protection
+changes, such as a
 hostname becoming public or changing policy. Dry-run and approval previews
 show those changes plus takeover and re-login decisions from live planning.
 Ingress, remove and destroy plans retain `notes` and an `access_digest`;

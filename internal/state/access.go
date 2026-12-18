@@ -7,9 +7,9 @@ import (
 )
 
 // AccessIntent is the Access policy the latest executing publication selected for a hostname. It is recorded before
-// that publication's Access or tunnel writes and stays independent of the completed route row, so a failed attempt to
-// protect a public hostname is still known after a restart. An empty Policy is an explicit decision that the hostname
-// is public.
+// that publication's Access writes, tunnel configuration PUT and DNS writes, and stays independent of the completed
+// route row, so a failed attempt to protect a public hostname is still known after a restart. An empty Policy is an
+// explicit decision that the hostname is public.
 type AccessIntent struct {
 	Hostname, App, Role, Policy string
 }

@@ -221,7 +221,8 @@ func TestProtectedRoutesPublishAfterAccess(t *testing.T) {
 	})
 }
 
-// observedIntents records, for each Cloudflare write of a kind it watches, the Access intents stored when the write left.
+// observedIntents records the Access intents stored when the first Access write and the first tunnel configuration PUT
+// left. Those are the writes that can publish or guard a hostname; creating a tunnel publishes none.
 type observedIntents struct {
 	mu   sync.Mutex
 	seen map[string][]state.AccessIntent // by the first entry of each watched kind
@@ -234,8 +235,8 @@ func observeIntents(t *testing.T, f *ingressFixture) *observedIntents {
 		switch {
 		case strings.HasPrefix(entry, "cloudflare ") && strings.Contains(entry, "/access/"):
 			kind = "access"
-		case strings.HasPrefix(entry, "cloudflare ") && strings.Contains(entry, "/cfd_tunnel"):
-			kind = "tunnel"
+		case strings.HasPrefix(entry, "cloudflare PUT ") && strings.HasSuffix(entry, "/configurations"):
+			kind = "config"
 		default:
 			return
 		}
@@ -282,7 +283,7 @@ func TestAccessIntentPrecedesPublication(t *testing.T) {
 		if op := f.deploy("protect", "api", apiSecond, m(t)); op.State != "succeeded" {
 			t.Fatalf("deploy %s: %s", op.State, op.Err)
 		}
-		for _, kind := range []string{"access", "tunnel"} {
+		for _, kind := range []string{"access", "config"} {
 			if got, ok := seen.at(kind); !ok || !reflect.DeepEqual(got, protected) {
 				t.Errorf("intents at the first %s write = %+v (written %v), want %+v", kind, got, ok, protected)
 			}
@@ -293,7 +294,7 @@ func TestAccessIntentPrecedesPublication(t *testing.T) {
 		seedApps(t, f.store, "api")
 		seen := observeIntents(t, f)
 		f.applyIngress("protect", m(t))
-		for _, kind := range []string{"access", "tunnel"} {
+		for _, kind := range []string{"access", "config"} {
 			if got, ok := seen.at(kind); !ok || !reflect.DeepEqual(got, protected) {
 				t.Errorf("intents at the first %s write = %+v (written %v), want %+v", kind, got, ok, protected)
 			}

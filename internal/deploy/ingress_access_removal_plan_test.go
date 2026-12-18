@@ -17,7 +17,6 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/cloudflare"
-	"kedgr/internal/state"
 )
 
 // removalDigest is the form of a plan's Access digest.
@@ -94,77 +93,47 @@ func TestAccessRemovalPreviewsCarryNotes(t *testing.T) {
 	})
 }
 
-// TestAccessIntentsOfFailedFirstApplyDoNotBlockRemoval checks that the intents a protected ingress apply records before
-// its first tunnel, when creating that tunnel fails, are forgotten by remove and destroy without a Cloudflare call.
-func TestAccessIntentsOfFailedFirstApplyDoNotBlockRemoval(t *testing.T) {
-	const forgotten = ": Kedgr forgets the Access protection an ingress apply recorded before its tunnel existed; nothing changes in Cloudflare"
-	m := protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com"]}}`, ""), imageApp("api", "family", accessHost), imageApp("web", "family", accessSibling))
-	for _, tc := range []struct {
-		name    string
-		preview func(f *ingressFixture) []string
-		run     func(f *ingressFixture) state.Operation
-		left    []string // the hostnames whose intents stay
-	}{
-		{"remove", func(f *ingressFixture) []string {
-			p := f.planOf(api.DeployRequest{Kind: "remove", App: "api"})
-			if p.Remove == nil || len(p.Remove.Blockers) != 0 {
-				f.t.Fatalf("remove preview %+v", p.Remove)
-			}
-			return p.Remove.Notes
-		}, func(f *ingressFixture) state.Operation { return f.removeApp("remove", "api") }, []string{accessSibling}},
-		{"destroy", func(f *ingressFixture) []string {
-			p := f.planOf(api.DeployRequest{Kind: "destroy", Confirm: f.ctrl.id().String()})
-			if p.Destroy == nil || len(p.Destroy.Blockers) != 0 || len(p.Destroy.Apps) != 2 {
-				f.t.Fatalf("destroy preview %+v", p.Destroy)
-			}
-			notes := slices.Clone(p.Destroy.Notes)
-			for _, a := range p.Destroy.Apps {
-				notes = append(notes, a.Notes...)
-			}
-			return notes
-		}, func(f *ingressFixture) state.Operation {
-			return f.run(Request{DeployRequest: api.DeployRequest{RequestID: "destroy", Kind: "destroy", Confirm: f.ctrl.id().String()}})
-		}, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newIngressFixture(t)
-			docker := &destroyDocker{volumeDocker: &volumeDocker{loggedEngine: f.docker, volumes: map[string]string{}}, bound: f.bound}
-			f.ctrl.Engine, f.ctrl.Hosts = docker, hostOf(docker)
-			for _, app := range []string{"api", "web"} {
-				if op := f.deploy("deploy-"+app, app, apiFirst, m); op.State != "succeeded" {
-					t.Fatalf("deploy %s %s: %s", app, op.State, op.Err)
-				}
-			}
-			f.cf.FailRequests("POST", "/accounts/"+ingressAccount+"/cfd_tunnel", http.StatusInternalServerError)
-			if op := applyAccess(f, "protect", m, false); op.State != "failed" {
-				t.Fatalf("ingress apply %s: %s", op.State, op.Err)
-			}
-			f.cf.ClearFailures()
-			if _, err := f.store.Ingress(t.Context()); !errors.Is(err, sql.ErrNoRows) {
-				t.Fatalf("stored ingress after the failed apply: %v", err)
-			}
-			if _, _, intents := accessRows(t, f.store); len(intents) != 2 {
-				t.Fatalf("intents %+v, want both recorded", intents)
-			}
-			n := writeCount(f)
-			if notes := tc.preview(f); !slices.Contains(notes, accessHost+forgotten) {
-				t.Errorf("preview notes %q, want %q", notes, accessHost+forgotten)
-			}
-			if op := tc.run(f); op.State != "succeeded" {
-				t.Fatalf("%s %s: %s", tc.name, op.State, op.Err)
-			}
-			var left []string
-			_, _, intents := accessRows(t, f.store)
-			for _, i := range intents {
-				left = append(left, i.Hostname)
-			}
-			if !slices.Equal(left, tc.left) {
-				t.Errorf("intents left for %q, want %q", left, tc.left)
-			}
-			if log := writeLog(f, n); len(log) != 0 {
-				t.Errorf("%s wrote to Cloudflare: %q", tc.name, log)
-			}
-		})
+// TestAccessIntentsFollowTheStoredIngress checks that a first protected ingress apply whose tunnel creation fails records
+// no intent: the intents of an apply come after its ingress row. A deploy of an app whose hostnames are dropped then
+// succeeds, Access health has nothing to report and the app's removal carries no Access note.
+func TestAccessIntentsFollowTheStoredIngress(t *testing.T) {
+	decl := accessDecl(`{"family":{"emails":["a@example.com"]}}`, "")
+	m := protectedManifest(t, decl, imageApp("api", "family", accessHost), imageApp("web", "family", accessSibling))
+	f := newIngressFixture(t)
+	for _, app := range []string{"api", "web"} {
+		if op := f.deploy("deploy-"+app, app, apiFirst, m); op.State != "succeeded" {
+			t.Fatalf("deploy %s %s: %s", app, op.State, op.Err)
+		}
+	}
+	f.cf.FailRequests("POST", "/accounts/"+ingressAccount+"/cfd_tunnel", http.StatusInternalServerError)
+	if op := applyAccess(f, "protect", m, false); op.State != "failed" {
+		t.Fatalf("ingress apply %s: %s", op.State, op.Err)
+	}
+	f.cf.ClearFailures()
+	if _, err := f.store.Ingress(t.Context()); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("stored ingress after the failed apply: %v", err)
+	}
+	if _, _, intents := accessRows(t, f.store); len(intents) != 0 {
+		t.Errorf("intents %+v, want none without a stored ingress", intents)
+	}
+	dropped := protectedManifest(t, decl, unpublishedApp("api"), imageApp("web", "family", accessSibling))
+	if op := f.deploy("drop", "api", apiSecond, dropped); op.State != "succeeded" {
+		t.Errorf("deploy without hostnames %s: %s", op.State, op.Err)
+	}
+	// The doctor and the monitor report ingress_access only from these rows; with no protected intent there are none.
+	if rows, err := f.ctrl.AccessHealth(t.Context()); len(rows) != 0 || err != nil {
+		t.Errorf("Access health %+v: %v, want nothing to report", rows, err)
+	}
+	p := f.planOf(api.DeployRequest{Kind: "remove", App: "api"})
+	if p.Remove == nil || len(p.Remove.Blockers) != 0 || len(p.Remove.Notes) != 0 || p.Remove.AccessDigest != "" {
+		t.Errorf("remove preview %+v, want no Access work", p.Remove)
+	}
+	n := writeCount(f)
+	if op := f.removeApp("remove", "api"); op.State != "succeeded" {
+		t.Fatalf("remove %s: %s", op.State, op.Err)
+	}
+	if log := writeLog(f, n); len(log) != 0 {
+		t.Errorf("remove wrote to Cloudflare: %q", log)
 	}
 }
 

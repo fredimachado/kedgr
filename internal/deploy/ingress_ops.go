@@ -620,11 +620,6 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 		}
 		return state.Outcome{State: "failed", Err: "deployment preflight failed"}
 	}
-	// The intended protection is recorded before the tunnel, the connector or any Access object changes, so a run that
-	// fails later still leaves it for status and health checks.
-	if err = ing.recordAccessIntents(ctx, wants); err != nil {
-		return fail(err)
-	}
 	tunnel := t.tunnel
 	if tunnel == nil {
 		created, err := t.cf.CreateTunnel(ctx, t.account, t.tunnelName)
@@ -644,6 +639,12 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 		return fail(errIngressState)
 	}
 	ing.st = st
+	// The intended protection is recorded once the ingress row exists, and before the tunnel token, the connector, any
+	// Access object, the tunnel configuration or DNS changes, so a run that fails later still leaves it for status and
+	// health checks. The tunnel itself publishes no hostname.
+	if err = ing.recordAccessIntents(ctx, wants); err != nil {
+		return fail(err)
+	}
 	token, err := t.cf.TunnelToken(ctx, t.account, tunnel.ID)
 	if err != nil {
 		return fail(errTunnelToken)
