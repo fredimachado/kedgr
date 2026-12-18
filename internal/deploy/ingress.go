@@ -292,12 +292,15 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 		if existing := rulesFor(cfg.Ingress, ch.Hostname); len(existing) > 0 {
 			rule = existing[0]
 		}
-		if w, ok := wantOf[ch.Hostname]; ok && ch.Route == "keep" && work.Access.guardWrite(w, rule) {
-			ch.Route, ch.Previous = "change", ch.Target
+		if w, ok := wantOf[ch.Hostname]; ok {
+			if ch.Route == "keep" && work.Access.guardWrite(w, rule) {
+				ch.Route, ch.Previous = "change", ch.Target
+			}
+			ch.Access = work.Access.decision(ch.Hostname)
 		}
 		kept = append(kept, ch)
 	}
-	work.Plan = IngressPlan{Tunnel: s.st.TunnelName, TunnelID: s.st.TunnelID, DNS: s.st.DNS, Changes: kept, Conflicts: conflicts}
+	work.Plan = IngressPlan{Tunnel: s.st.TunnelName, TunnelID: s.st.TunnelID, DNS: s.st.DNS, Changes: kept, Conflicts: conflicts, Notes: work.Access.notes()}
 	work.Config, work.DNS = merged, steps
 	return work, nil
 }

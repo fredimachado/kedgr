@@ -207,9 +207,10 @@ func TestIngressWorkPreservesExistingPlans(t *testing.T) {
 			},
 			want: func(s seeded) want {
 				return want{
-					changes: []IngressChange{{Hostname: host, App: "api", Role: "web", Route: "change", DNS: "keep", Target: apiTarget, Previous: apiTarget}},
-					config:  []string{host + "||" + apiTarget + "|" + extraRule, catchAll, `config|{"warp-routing":{"enabled":false}}`},
-					steps:   []string{host + "|keep|false|0"},
+					changes: []IngressChange{{Hostname: host, App: "api", Role: "web", Route: "change", DNS: "keep", Target: apiTarget, Previous: apiTarget,
+						Access: host + " becomes protected by access policy family (session 168h); Kedgr creates its Access application"}},
+					config: []string{host + "||" + apiTarget + "|" + extraRule, catchAll, `config|{"warp-routing":{"enabled":false}}`},
+					steps:  []string{host + "|keep|false|0"},
 				}
 			},
 		},

@@ -673,6 +673,62 @@ func accessTransition(host, before, after string) string {
 	return host + " changes from access policy " + before + " to " + after
 }
 
+// decision is the protection decision a preview shows for the wanted hostname host, empty when the work has no Access step
+// for it. It compares the policy Kedgr recorded for the hostname's application with the want, so it follows what an
+// earlier ingress apply put in place rather than an earlier release's declaration. A takeover and a release say what
+// happens to the existing application.
+func (w accessWork) decision(host string) string {
+	step, ok := w.app(host)
+	if !ok {
+		return ""
+	}
+	before := ""
+	if step.Previous != nil {
+		before = step.Previous.Policy
+	}
+	if step.Want.Access == "" {
+		if step.Action == accessRelease {
+			return host + ": Kedgr releases the existing Access application; it stays in Cloudflare and still controls access, and deleting it there would make " + host + " public"
+		}
+		return accessTransition(host, before, "") + "; Kedgr removes the route's Access guard, then deletes its Access application"
+	}
+	protection := accessTransition(host, before, step.Want.Access)
+	if protection == "" {
+		protection = host + " stays protected by access policy " + step.Want.Access
+	}
+	protection += " (session " + step.Session + ")"
+	switch step.Action {
+	case accessCreate:
+		return protection + "; Kedgr creates its Access application"
+	case accessUpdate:
+		return protection + "; Kedgr updates its Access application"
+	case accessAdopt:
+		return protection + "; Kedgr adopts the matching Access application and its policy without changing them"
+	case accessTakeOver:
+		return host + ": Kedgr will take over the existing Access application, update it in place, mark it as Kedgr's and delete it when the hostname is removed; " + protection
+	}
+	return protection
+}
+
+// notes are the plan notes of the work: each policy it updates, which changes every hostname using it, then each hostname
+// whose users log in again, once, in hostname order. Member values stay out of them.
+func (w accessWork) notes() []string {
+	var out []string
+	for _, p := range w.Policies {
+		if p.Action == accessUpdate {
+			out = append(out, "access policy "+p.Name+" changes for every hostname that uses it")
+		}
+	}
+	seen := map[string]bool{}
+	for _, r := range w.Revoke {
+		if !seen[r.Hostname] {
+			seen[r.Hostname] = true
+			out = append(out, r.Hostname+": users will log in again after the access policy changes")
+		}
+	}
+	return out
+}
+
 // accessMember is the normalized identity of one include: its selector kind and value. Emails and domains compare
 // without case; a selector Kedgr does not model compares by its JSON.
 func accessMember(r cloudflare.AccessRule) string {
