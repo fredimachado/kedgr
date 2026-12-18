@@ -21,12 +21,13 @@ import (
 )
 
 const (
-	cloudflareAttemptVersion      = 1
-	maxCloudflareTokenNameBytes   = 120
-	cloudflareAttemptPhaseInit    = "creating"
-	cloudflareAttemptPhaseCreated = "created"
-	cloudflareAttemptPhaseHeld    = "held"
-	cloudflareAttemptPhaseInstall = "installing"
+	cloudflareAttemptVersion        = 1
+	maxCloudflareTokenNameBytes     = 120
+	cloudflareAttemptPhaseInit      = "creating"
+	cloudflareAttemptPhaseUncertain = "create_uncertain"
+	cloudflareAttemptPhaseCreated   = "created"
+	cloudflareAttemptPhaseHeld      = "held"
+	cloudflareAttemptPhaseInstall   = "installing"
 )
 
 var cloudflareSyncDir = syncAttemptDir

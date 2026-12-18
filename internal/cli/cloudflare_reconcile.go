@@ -397,20 +397,8 @@ func reconcileCloudflareOrphan(
 }
 
 func identifyProvenCloudflareOrphan(ctx context.Context, opClient *cloudflare.Client, attempt cloudflareAttempt, secrets []string) (cloudflare.AccountToken, string, bool) {
-	if attempt.TokenID != "" {
-		tok, err := opClient.AccountToken(ctx, attempt.AccountID, attempt.TokenID)
-		if err != nil {
-			return cloudflare.AccountToken{}, redactCloudflareText(fmt.Sprintf("unable to inspect candidate token %s in Cloudflare account %s: %v", attempt.TokenID, attempt.AccountID, err), secrets...), false
-		}
-		if ok, reason := verifyCloudflareOrphanEvidence(attempt, tok); !ok {
-			return cloudflare.AccountToken{}, fmt.Sprintf("refusing automatic cleanup of token %s in Cloudflare account %s: %s", tok.ID, attempt.AccountID, reason), false
-		}
-		return tok, "", true
-	}
-
-	// Ambiguous creation (no recorded TokenID): paginate all tokens including expired,
-	// filter by exact attempt name locally, fetch each candidate by ID, and require
-	// a single candidate with complete independent ownership evidence.
+	// Always read the complete paginated inventory (including expired) so a partial ID
+	// from uncertain creation or a duplicate same-name token is never missed.
 	allTokens, err := opClient.AccountTokens(ctx, attempt.AccountID)
 	if err != nil {
 		return cloudflare.AccountToken{}, redactCloudflareText(fmt.Sprintf("unable to list tokens in Cloudflare account %s: %v", attempt.AccountID, err), secrets...), false
@@ -422,7 +410,7 @@ func identifyProvenCloudflareOrphan(ctx context.Context, opClient *cloudflare.Cl
 		}
 	}
 	if len(sameName) == 0 {
-		return cloudflare.AccountToken{}, fmt.Sprintf("no token named %q is visible in Cloudflare account %s after ambiguous creation; account visibility may be restricted, so inspect account %s before retrying", attempt.Name, attempt.AccountID, attempt.AccountID), false
+		return cloudflare.AccountToken{}, fmt.Sprintf("no token named %q is visible in Cloudflare account %s; account visibility may be restricted, so inspect account %s before retrying", attempt.Name, attempt.AccountID, attempt.AccountID), false
 	}
 
 	fetched := make([]cloudflare.AccountToken, 0, len(sameName))
@@ -436,10 +424,39 @@ func identifyProvenCloudflareOrphan(ctx context.Context, opClient *cloudflare.Cl
 	if len(fetched) > 1 {
 		return cloudflare.AccountToken{}, fmt.Sprintf("multiple tokens named %q exist in Cloudflare account %s; automatic cleanup stopped for manual review", attempt.Name, attempt.AccountID), false
 	}
-	if ok, reason := verifyCloudflareOrphanEvidence(attempt, fetched[0]); !ok {
-		return cloudflare.AccountToken{}, fmt.Sprintf("refusing automatic cleanup of token %s in Cloudflare account %s: %s", fetched[0].ID, attempt.AccountID, reason), false
+	cand := fetched[0]
+	if attempt.TokenID != "" && cand.ID != attempt.TokenID {
+		return cloudflare.AccountToken{}, fmt.Sprintf("token %s in Cloudflare account %s conflicts with recorded attempt token ID %s", cand.ID, attempt.AccountID, attempt.TokenID), false
 	}
-	return fetched[0], "", true
+	if ok, reason := cloudflareListingMatchesDetail(sameName[0], cand); !ok {
+		return cloudflare.AccountToken{}, fmt.Sprintf("refusing automatic cleanup of token %s in Cloudflare account %s: %s", cand.ID, attempt.AccountID, reason), false
+	}
+	if ok, reason := verifyCloudflareOrphanEvidence(attempt, cand); !ok {
+		return cloudflare.AccountToken{}, fmt.Sprintf("refusing automatic cleanup of token %s in Cloudflare account %s: %s", cand.ID, attempt.AccountID, reason), false
+	}
+	return cand, "", true
+}
+
+func cloudflareListingMatchesDetail(listed, detail cloudflare.AccountToken) (bool, string) {
+	if listed.ID != detail.ID || listed.Name != detail.Name {
+		return false, "token listing identity conflicts with token details"
+	}
+	if listed.Status != "" && listed.Status != detail.Status {
+		return false, "token listing status conflicts with token details"
+	}
+	if listed.ProvisionerID != "" && listed.ProvisionerID != detail.ProvisionerID {
+		return false, "token listing provenance conflicts with token details"
+	}
+	if !listed.IssuedAt.IsZero() && !listed.IssuedAt.Equal(detail.IssuedAt) {
+		return false, "token listing issue time conflicts with token details"
+	}
+	if !sameOptionalCloudflareTime(listed.ExpiresAt, detail.ExpiresAt) {
+		return false, "token listing expiry conflicts with token details"
+	}
+	if len(listed.Policy.Policies) > 0 && !listed.Policy.Equal(detail.Policy) {
+		return false, "token listing policy conflicts with token details"
+	}
+	return true, ""
 }
 
 func verifyCloudflareOrphanEvidence(attempt cloudflareAttempt, tok cloudflare.AccountToken) (bool, string) {

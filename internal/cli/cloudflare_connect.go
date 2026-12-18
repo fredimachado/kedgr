@@ -252,7 +252,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		}
 		if issued.Token.ID != "" {
 			attempt.TokenID = issued.Token.ID
-			attempt.Phase = cloudflareAttemptPhaseCreated
+			attempt.Phase = cloudflareAttemptPhaseUncertain
 			cloudflareWriteAttempt(attemptDir, attempt) //nolint:errcheck // The uncertain creation error determines the result; the pre-POST attempt record already exists.
 		}
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "uncertain", "run kedgr cloudflare connect --resume to reconcile attempt "+attempt.ID, cloudflareOutcome{}),

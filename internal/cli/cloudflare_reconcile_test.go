@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -1255,4 +1256,126 @@ func TestConnectCreateConfirmNeverAutoDeletesOrphan(t *testing.T) {
 	if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 {
 		t.Fatalf("confirmed --resume deleted=%v, want 1", deletes)
 	}
+}
+
+func TestConnectUncertainPartialIDRequiresFullInventoryAndConsistentListing(t *testing.T) {
+	t.Run("partial ID from uncertain create still checks full inventory and blocks on duplicate same-name token", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		// Fail the independent GET right after POST /tokens commits so CreateAccountToken
+		// returns a partial IssuedToken (non-empty ID) alongside ErrCreationUncertain.
+		fake.SetFault(cftest.OAuthFault{Operation: "tokens_get", AccountID: "acct-shop", Phase: "before", Mode: "status", Status: 503})
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("uncertain create with partial ID exit=%d, want 1", code)
+		}
+
+		// Read saved attempt: it has a partial TokenID and must record uncertain issuance (not verified "created").
+		rt, _ := cloudflareRuntimeProvider()
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			resume:    true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+		dir := cloudflareAttemptDir(rt.StateDir, tKey)
+		attempts, err := readCloudflareAttempts(dir, tKey)
+		if err != nil || len(attempts) != 1 || attempts[0].TokenID == "" {
+			t.Fatalf("expected 1 attempt with partial TokenID, got %+v err=%v", attempts, err)
+		}
+		if attempts[0].Phase == cloudflareAttemptPhaseCreated {
+			t.Fatalf("uncertain create with partial ID must not be recorded as verified phase %q", attempts[0].Phase)
+		}
+
+		// Seed a second same-name token in the account; full inventory must detect it and block cleanup.
+		fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID:     "acct-shop",
+			Name:          attempts[0].Name,
+			ProvisionerID: attempts[0].ClientID,
+			IssuedOn:      attempts[0].StartedAt.Format(time.RFC3339),
+		})
+
+		beforeCalls := len(fake.Calls())
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("partial-ID uncertain resume with duplicate same-name exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("bypassed full inventory and deleted token %v despite duplicate same-name", deletes)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_list") == 0 {
+			t.Fatalf("expected full inventory tokens_list call for uncertain partial-ID attempt")
+		}
+	})
+
+	t.Run("conflicting listing and detail metadata blocks orphan cleanup", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		zoneID := firstZoneID(t, fake, "acct-shop")
+		_, dir, attempt, policies := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zoneID)
+		tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID:     attempt.AccountID,
+			Name:          attempt.Name,
+			ProvisionerID: attempt.ClientID,
+			IssuedOn:      attempt.StartedAt.Format(time.RFC3339),
+			Policies:      policies,
+		})
+		if err := writeCloudflareAttempt(dir, attempt); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wrap the fake API server so GET /tokens (listing) returns a conflicting status ("disabled")
+		// while GET /tokens/{id} (detail) returns the original "active" token.
+		origRT, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstream := strings.TrimSuffix(origRT.APIBase, "/client/v4") + r.URL.RequestURI()
+			req, _ := http.NewRequestWithContext(r.Context(), r.Method, upstream, r.Body)
+			req.Header = r.Header.Clone()
+			resp, rErr := http.DefaultClient.Do(req)
+			if rErr != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			var body bytes.Buffer
+			_, _ = body.ReadFrom(resp.Body)
+			outBody := body.Bytes()
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens") {
+				outBody = bytes.ReplaceAll(outBody, []byte(`"status":"active"`), []byte(`"status":"disabled"`))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(outBody)
+		}))
+		t.Cleanup(proxy.Close)
+		prevProvider := cloudflareRuntimeProvider
+		t.Cleanup(func() { cloudflareRuntimeProvider = prevProvider })
+		cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+			rt := origRT
+			rt.APIBase = proxy.URL + "/client/v4"
+			return rt, nil
+		}
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("conflicting listing vs detail exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("deleted token %v despite conflicting listing and detail metadata (tok=%s)", deletes, tokID)
+		}
+	})
 }
