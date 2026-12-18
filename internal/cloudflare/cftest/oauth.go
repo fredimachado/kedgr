@@ -98,6 +98,7 @@ type SeedTokenFixture struct {
 	IssuedOn      string        `json:"issued_on,omitempty"`
 	ExpiresOn     string        `json:"expires_on,omitempty"`
 	Policies      []TokenPolicy `json:"policies,omitempty"`
+	Value         string        `json:"value,omitempty"`
 }
 
 type accountToken struct {
@@ -275,6 +276,10 @@ func (f *OAuthFake) SeedAccountToken(fix SeedTokenFixture) (string, bool) {
 	if fix.ProvisionerID != "" {
 		provType = "com.cloudflare.api.oauthtoken"
 	}
+	val := fix.Value
+	if val == "" {
+		val = f.next("seeded")
+	}
 	tok := &accountToken{
 		ID:              id,
 		Name:            fix.Name,
@@ -285,7 +290,7 @@ func (f *OAuthFake) SeedAccountToken(fix SeedTokenFixture) (string, bool) {
 		ModifiedOn:      issuedOn,
 		ProvisionerID:   fix.ProvisionerID,
 		ProvisionerType: provType,
-		value:           f.next("seeded"),
+		value:           val,
 		account:         fix.AccountID,
 	}
 	if _, exists := a.tokens[id]; !exists {
