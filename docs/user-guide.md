@@ -4630,6 +4630,20 @@ usage: kedgr cloudflare accounts [--json]
 Flags:
   --json      Print output as JSON
   -h, --help  Show this help
+usage: kedgr cloudflare connect --context PROJECT/ENV [--config FILE] [--manifest-dir DIR] [--account-id ID] [--dry-run] [--confirm PROJECT/ENV] [--resume] [--json]
+       kedgr cloudflare connect [-e ENV] [--project PROJECT] [--config FILE] [--manifest-dir DIR] [--account-id ID] [--dry-run] [--confirm PROJECT/ENV] [--resume] [--json]
+Flags:
+  --account-id VALUE    Select this accessible Cloudflare account
+  --config VALUE        Use this CLI configuration file
+  --confirm VALUE       Confirm the target as PROJECT/ENVIRONMENT
+  --context VALUE       Select PROJECT/ENV and its linked manifest directory; --manifest-dir overrides it
+  --dry-run             Preview what would happen without making changes
+  -e VALUE              Select the environment (defaults to KEDGR_ENV)
+  --json                Print output as JSON
+  --manifest-dir VALUE  Read the manifest from this directory
+  --project VALUE       Select the project
+  --resume              Reconcile an existing Cloudflare credential operation
+  -h, --help            Show this help
 usage: kedgr cloudflare login [--permissions discovery|tunnel|dns] [--no-browser] [--json]
 Flags:
   --json               Print output as JSON
@@ -4642,9 +4656,15 @@ Flags:
   --revoke    Also ask Cloudflare to revoke the current refresh grant
   -h, --help  Show this help
 usage: kedgr cloudflare status [--json]
+       kedgr cloudflare status --context PROJECT/ENV [--config FILE] [--json]
+       kedgr cloudflare status -e ENV [--project PROJECT] [--config FILE] [--json]
 Flags:
-  --json      Print output as JSON
-  -h, --help  Show this help
+  --config VALUE   Use this CLI configuration file
+  --context VALUE  Select a configured project and environment as PROJECT/ENV
+  -e VALUE         Select the environment for remote status (bare status stays local)
+  --json           Print output as JSON
+  --project VALUE  Select the project
+  -h, --help       Show this help
 usage: kedgr cloudflare zones [--account-id ID] [--json]
 Flags:
   --account-id VALUE  List zones in this accessible Cloudflare account

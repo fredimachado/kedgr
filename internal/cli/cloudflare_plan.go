@@ -600,7 +600,7 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 		fmt.Fprintln(errout, usageLine)
 		return 2
 	}
-	if accountIDGiven && !validCloudflareDiscoveryID(opts.accountID) {
+	if accountIDGiven && !cloudflare.ValidResourceID(opts.accountID) {
 		fmt.Fprintln(errout, usageLine)
 		return 2
 	}
