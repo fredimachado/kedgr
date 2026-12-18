@@ -457,13 +457,15 @@ jq -e --argjson n "$n" '[.writes[$n:][].kind] == ["app_create","config_put","rec
 protected "$state" "$late_host2" 168h || die 'the second late hostname is guarded' "$state"
 pass 'the redeploy publishes the second hostname'
 
-# revoked STATE N: the writes after the first N update the family policy and then revoke every application using it.
+# revoked STATE N: the writes after the first N update the family policy and then revoke every application using it. A
+# deploy moves its own rules to the front of the tunnel configuration, so a configuration PUT may follow.
 revoked() {
   jq -e --argjson n "$2" --arg policy "$family_id" '
     [.access_apps[] | select(.policies[0].id == $policy) | .id] as $users |
     .writes[$n:] as $w | ($users | length) == 4 and
     ($w[0] | .kind == "policy_update" and .target == $policy) and
-    ([$w[1:][] | .kind] | unique == ["revoke_tokens"]) and ([$w[1:][].target] | sort) == ($users | sort)' <<<"$1" >/dev/null
+    all($w[1:][]; .kind == "revoke_tokens" or .kind == "config_put") and
+    ([$w[1:][] | select(.kind == "revoke_tokens") | .target] | sort) == ($users | sort)' <<<"$1" >/dev/null
 }
 # 5. Removing a member previews without writes, then a deploy revokes every application using the policy. An ingress
 # apply that removes a domain does the same.
