@@ -90,7 +90,7 @@ func (w accessWork) guardWrite(want RouteWant, rule cloudflare.Rule) bool {
 	current, err := rule.AccessGuard()
 	step, ok := w.app(want.Hostname)
 	if want.Access == "" {
-		return ok && err == nil && (step.Action == accessDelete || step.Action == accessRelease) && ownGuard(current, step)
+		return ok && err == nil && (step.Action == accessDelete || step.Action == accessRelease) && w.ownGuard(current, step)
 	}
 	if err != nil || current == nil || !ok || step.Live == nil || step.Action == accessCreate {
 		return true
@@ -698,16 +698,17 @@ func sameAccessMembers(a, b []cloudflare.AccessRule) bool {
 	return !removedAccessMembers(a, b) && !removedAccessMembers(b, a)
 }
 
-// ownGuard reports whether guard requires the audience of the application step recorded or found for its hostname, so
-// the guard is Kedgr's to replace or remove. A nil guard is nobody's.
-func ownGuard(guard *cloudflare.AccessGuard, step accessAppStep) bool {
+// ownGuard reports whether guard is Kedgr's to replace or remove: its team is the recorded team and it requires exactly the
+// recorded audience of the hostname's application, or the work's team and exactly the audience of the application found
+// for it. Any other guard, one that also requires another audience included, is foreign. A nil guard is nobody's.
+func (w accessWork) ownGuard(guard *cloudflare.AccessGuard, step accessAppStep) bool {
 	if guard == nil {
 		return false
 	}
-	if step.Previous != nil && slices.Contains(guard.AudTag, step.Previous.Audience) {
+	if step.Previous != nil && guard.TeamName == step.Previous.TeamName && slices.Equal(guard.AudTag, []string{step.Previous.Audience}) {
 		return true
 	}
-	return step.Live != nil && slices.Contains(guard.AudTag, step.Live.AUD)
+	return step.Live != nil && guard.TeamName == w.TeamName && slices.Equal(guard.AudTag, []string{step.Live.AUD})
 }
 
 // foreignGuard reports whether one of rules, the existing rules of a protected want's hostname, carries an Access guard
@@ -716,7 +717,7 @@ func (w accessWork) foreignGuard(want RouteWant, rules []cloudflare.Rule) bool {
 	step, _ := w.app(want.Hostname)
 	for _, r := range rules {
 		guard, err := r.AccessGuard()
-		if err != nil || (guard != nil && !ownGuard(guard, step)) {
+		if err != nil || (guard != nil && !w.ownGuard(guard, step)) {
 			return true
 		}
 	}
@@ -884,7 +885,7 @@ func (w accessWork) guardedConfig(cfg cloudflare.TunnelConfig) (cloudflare.Tunne
 				return cfg, errAccessUpdate
 			}
 			guard = &cloudflare.AccessGuard{Required: true, TeamName: w.TeamName, AudTag: []string{step.Live.AUD}}
-		} else if current, err := r.AccessGuard(); err != nil || !ownGuard(current, step) {
+		} else if current, err := r.AccessGuard(); err != nil || !w.ownGuard(current, step) {
 			continue
 		}
 		guarded, err := r.WithAccessGuard(guard)

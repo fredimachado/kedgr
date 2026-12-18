@@ -655,7 +655,7 @@ func TestAccessGuardedConfigStripsOnlyOwnGuards(t *testing.T) {
 		}
 		return r
 	}
-	row := &state.AccessApplication{Audience: "recorded-audience"}
+	row := &state.AccessApplication{Audience: "recorded-audience", TeamName: "fixture"}
 	work := accessWork{TeamName: "fixture", Apps: []accessAppStep{
 		{Want: RouteWant{Hostname: "manual.example.com"}, Action: accessDelete, Previous: row},
 		{Want: RouteWant{Hostname: "own.example.com"}, Action: accessRelease, Previous: row},

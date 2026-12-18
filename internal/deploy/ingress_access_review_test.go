@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strings"
@@ -283,4 +284,63 @@ func TestAccessTakeoverKeepsOtherDestinations(t *testing.T) {
 			t.Errorf("conflicts %q, want %q", got, want)
 		}
 	})
+}
+
+// TestAccessGuardOwnershipIsExact checks that a guard is Kedgr's only when its team is the recorded team and its audience
+// list is exactly the recorded audience. Any other guard is kept on a public rule and conflicts on a protected one.
+func TestAccessGuardOwnershipIsExact(t *testing.T) {
+	block := accessBlock(map[string]manifest.AccessPolicy{"family": {Emails: []string{"a@example.com"}}})
+	const foreignGuard = "route " + accessHost + " has an Access guard Kedgr does not manage"
+	for _, tc := range []struct {
+		name    string
+		policy  string
+		team    string
+		extra   bool // the guard also requires an audience Kedgr does not own
+		replace bool
+		route   string
+		reason  string
+	}{
+		{"public rule keeps a guard with an extra audience", "", "fixture", true, false, "keep", ""},
+		{"public rule keeps a guard of another team", "", "elsewhere", false, false, "keep", ""},
+		{"protected rule conflicts on a guard with an extra audience", "family", "fixture", true, false, "", foreignGuard},
+		{"protected rule conflicts on a guard of another team", "family", "elsewhere", false, false, "", foreignGuard},
+		{"admin replaces a guard with an extra audience", "family", "fixture", true, true, "change", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newAccessWorld(t)
+			w.otp()
+			family := w.policy(cloudflare.AccessName(ingressID, "policy", "family"), emailRule("a@example.com"))
+			app := w.app(cloudflare.AccessName(ingressID, "app", accessHost), accessHost, "168h", family.ID)
+			w.record([]state.AccessPolicy{{AccountID: ingressAccount, Name: "family", PolicyID: family.ID, Created: true}},
+				[]state.AccessApplication{ownedApp("api", app, accessHost, "family", family.ID)})
+			auds := []string{app.AUD}
+			if tc.extra {
+				auds = append(auds, "manual-audience")
+			}
+			guard, err := json.Marshal(cloudflare.AccessGuard{Required: true, TeamName: tc.team, AudTag: auds})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.f.cf.SetConfig(w.tid, json.RawMessage(`{"ingress":[{"hostname":"`+accessHost+`","service":"http://api:80","originRequest":{"access":`+string(guard)+`}},{"service":"http_status:404"}]}`))
+			seedOwnedRoute(t, w.f, state.IngressRoute{Hostname: accessHost, App: "api", Role: "web", Service: "http://api:80", RouteCreated: true})
+			work := w.plan(block, []RouteWant{{Hostname: accessHost, App: "api", Role: "web", Service: "http://api:80", Access: tc.policy}}, tc.replace, false)
+			if tc.reason != "" {
+				if !slices.Contains(work.Plan.Conflicts, tc.reason) {
+					t.Errorf("conflicts %q, want %q", work.Plan.Conflicts, tc.reason)
+				}
+				return
+			}
+			if len(work.Plan.Conflicts) != 0 || len(work.Plan.Changes) != 1 || work.Plan.Changes[0].Route != tc.route {
+				t.Fatalf("changes %+v conflicts %q, want route %s", work.Plan.Changes, work.Plan.Conflicts, tc.route)
+			}
+			cfg, err := work.Access.guardedConfig(work.Config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := guardOf(t, cfg, accessHost)
+			if tc.policy == "" && (got == nil || got.TeamName != tc.team || !slices.Equal(got.AudTag, auds)) {
+				t.Errorf("public rule's foreign guard became %+v", got)
+			}
+		})
+	}
 }
