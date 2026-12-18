@@ -484,7 +484,7 @@ func reconcileCloudflareOrphan(
 		return cloudflareOutcome{
 			State:    "closed",
 			Action:   "close",
-			Recovery: "run " + baseCmd + " to create and install a fresh credential",
+			Recovery: fmt.Sprintf("Cloudflare may still hold a token it cannot list; check account %s before running %s to create and install a fresh credential", attempt.AccountID, baseCmd),
 		}, nil
 	}
 

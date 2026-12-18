@@ -2478,6 +2478,9 @@ func TestCloudflareCreate429And3xxCloseAttemptAndTransportCloseRequiresConfirmat
 		if closed.OutcomeState != "closed" {
 			t.Fatalf("confirmed close state=%q, want closed", closed.OutcomeState)
 		}
+		if !strings.Contains(closed.RecoveryGuidance, "Cloudflare may still hold a token it cannot list") || !strings.Contains(closed.RecoveryGuidance, "acct-shop") {
+			t.Fatalf("confirmed JSON close missing unlisted-token warning: %+v", closed)
+		}
 		if countFakeOp(fake.Calls()[beforeClose:], "tokens_create") != 0 || len(deletedTokenIDs(fake.Calls()[beforeClose:])) != 0 {
 			t.Fatalf("confirmed close mutated provider: creates=%d deletes=%v",
 				countFakeOp(fake.Calls()[beforeClose:], "tokens_create"), deletedTokenIDs(fake.Calls()[beforeClose:]))
@@ -2489,6 +2492,69 @@ func TestCloudflareCreate429And3xxCloseAttemptAndTransportCloseRequiresConfirmat
 		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
 		if code != 0 || errs.Len() != 0 {
 			t.Fatalf("fresh connect after confirmed close exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+	})
+
+	t.Run("up-front confirmed close warns in both text and JSON without prior preview", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			asJSON bool
+		}{
+			{name: "text", asJSON: false},
+			{name: "json", asJSON: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+					f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+				})
+				fake.SetFault(cftest.OAuthFault{
+					Operation: "tokens_create",
+					AccountID: "acct-shop",
+					Phase:     "before",
+					Mode:      "cut",
+				})
+				var out, errs bytes.Buffer
+				if code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs); code != 1 {
+					t.Fatalf("before-create cut exit=%d, want 1", code)
+				}
+				fake.SetFault(cftest.OAuthFault{})
+
+				// Supply --confirm up front with no prior unconfirmed --resume preview.
+				beforeClose := len(fake.Calls())
+				out.Reset()
+				errs.Reset()
+				args := []string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod"}
+				if tc.asJSON {
+					args = append(args, "--json")
+				}
+				code := runCloudflareConnect(args, &out, &errs)
+				if code != 0 || errs.Len() != 0 {
+					t.Fatalf("up-front confirmed %s close exit=%d err=%q out=%q", tc.name, code, errs.String(), out.String())
+				}
+				if countFakeOp(fake.Calls()[beforeClose:], "tokens_create") != 0 || len(deletedTokenIDs(fake.Calls()[beforeClose:])) != 0 {
+					t.Fatalf("up-front confirmed %s close mutated provider", tc.name)
+				}
+				if tc.asJSON {
+					var closed cloudflareConnectOutcomeJSON
+					if err := json.Unmarshal(out.Bytes(), &closed); err != nil {
+						t.Fatalf("decode JSON: %v\n%s", err, out.String())
+					}
+					if closed.OutcomeState != "closed" || closed.OutcomeAction != "close" {
+						t.Fatalf("unexpected JSON close outcome: %+v", closed)
+					}
+					if !strings.Contains(closed.RecoveryGuidance, "Cloudflare may still hold a token it cannot list") || !strings.Contains(closed.RecoveryGuidance, "acct-shop") {
+						t.Fatalf("up-front confirmed JSON close missing unlisted-token warning: %+v", closed)
+					}
+				} else {
+					text := out.String()
+					if !strings.Contains(text, "Closed unfinished Cloudflare attempt") ||
+						!strings.Contains(text, "Cloudflare may still hold a token it cannot list") ||
+						!strings.Contains(text, "acct-shop") {
+						t.Fatalf("up-front confirmed text close missing unlisted-token warning:\n%s", text)
+					}
+				}
+			})
 		}
 	})
 }
