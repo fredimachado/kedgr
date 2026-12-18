@@ -725,7 +725,14 @@ out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the sibling un
 state=$(fake_state) || die 'read fake state after the unprotection'
 expect_eq 'the unprotection deletes the sibling application' '[]' "$(sib_app "$state")"
 jq -e 'length == 1 and .[0].originRequest.access == null' <<<"$(sib_rule "$state")" >/dev/null || die 'the sibling rule is public again' "$(sib_rule "$state")"
+# A restarted agent answers before its monitor evaluates, and the stored row still holds the repair's ok. With Access
+# reads refused, the first evaluation after a start is unknown, which no earlier result was; the start after the fault
+# clears must then store ok over that unknown. Both prove an evaluation after the restart.
+fault GET '' 500 || die 'refuse Access reads'
 restart_agent || die 'restart the agent after the unprotection'
+if wait_for 'the restarted monitor evaluates' monitor_access unknown; then pass 'the restarted monitor evaluates the check'; else fail 'the restarted monitor evaluates the check' "$(adm checks --json)"; fi
+clear_faults || die 'allow Access reads again'
+restart_agent || die 'restart the agent with Access reads allowed'
 read -r code checks < <(doctor_access) || die 'run the doctor after the unprotection'
 expect_eq 'the doctor no longer expects the sibling protected' "$healthy_access" "$checks"
 expect_code 'the doctor exits 0 after the unprotection' 0 "$code" "$checks"
