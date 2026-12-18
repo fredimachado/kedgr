@@ -42,6 +42,10 @@ app_a='' app_b='' policy=''
 # The manifest's family policy and the hostnames of the late app, which is absent while late_hosts is empty.
 family='{emails: [a@example.com, b@example.com], email_domains: [example.org]}'
 late_hosts=''
+# protected_line protects the environment; app_access and comp_access protect the image hostname and the first Compose hostname.
+protected_line=''
+app_access='        access: family'
+comp_access=', access: family'
 pinned=''
 die() { fail "$1" "${2:-}"; finish; }
 fake_state() { curl_local -fsS "http://$addr/_fake/state"; }
@@ -65,6 +69,7 @@ connector_tasks_gone() {
 }
 
 manifest() {
+  [ -z "$protected_line" ] || printf '%s\n' "$protected_line" || return 1
   cat <<YML || return 1
 project: $PROJECT
 network: $NETWORK
@@ -86,13 +91,13 @@ apps:
         port: 80
         health: {test: ["CMD", "true"], interval: 2s, timeout: 2s, start_period: 1s, retries: 3}
         hostnames: [$hostname]
-        access: family
+$app_access
   $comp:
     kind: compose
     file: $comp.yml
     deploy: {verify: false}
     hostnames:
-      - {hostname: $comp_host, service: web, port: 80, access: family}
+      - {hostname: $comp_host, service: web, port: 80$comp_access}
       - {hostname: $sib_host, service: web, port: 80}
 YML
   [ -n "$late_hosts" ] || return 0
@@ -457,12 +462,13 @@ jq -e --argjson n "$n" '[.writes[$n:][].kind] == ["app_create","config_put","rec
 protected "$state" "$late_host2" 168h || die 'the second late hostname is guarded' "$state"
 pass 'the redeploy publishes the second hostname'
 
-# revoked STATE N: the writes after the first N update the family policy and then revoke every application using it. A
-# deploy moves its own rules to the front of the tunnel configuration, so a configuration PUT may follow.
+# revoked STATE N [USERS]: the writes after the first N update the family policy and then revoke every application using it,
+# USERS (default 4) of them. A deploy moves its own rules to the front of the tunnel configuration, so a configuration PUT
+# may follow.
 revoked() {
-  jq -e --argjson n "$2" --arg policy "$family_id" '
+  jq -e --argjson n "$2" --argjson count "${3:-4}" --arg policy "$family_id" '
     [.access_apps[] | select(.policies[0].id == $policy) | .id] as $users |
-    .writes[$n:] as $w | ($users | length) == 4 and
+    .writes[$n:] as $w | ($users | length) == $count and
     ($w[0] | .kind == "policy_update" and .target == $policy) and
     all($w[1:][]; .kind == "revoke_tokens" or .kind == "config_put") and
     ([$w[1:][] | select(.kind == "revoke_tokens") | .target] | sort) == ($users | sort)' <<<"$1" >/dev/null
@@ -528,6 +534,11 @@ out=$(adm deploy "$late" --version v2 --manifest-dir "$MAN" 2>&1) || code=$?
 if [ "$code" -eq 0 ]; then fail 'ordinary publication refuses the unmarked application' "$out"; else pass 'ordinary publication refuses the unmarked application'; fi
 expect_contains 'the refusal is a hostname conflict' "$out" 'error: ingress hostname conflict'
 expect_eq 'the refusal writes nothing' "$n" "$(fake_state | jq '.writes | length')"
+# An admin replacement preview names the hostname and the takeover, and writes nothing.
+out=$(adm deploy "$late" --version v2 --replace-existing --dry-run --manifest-dir "$MAN" 2>&1) || die 'preview the takeover' "$out"
+expect_contains 'the replacement preview explains the takeover' "$out" \
+  "$take_host: Kedgr will take over the existing Access application, update it in place, mark it as Kedgr's and delete it when the hostname is removed"
+expect_eq 'the replacement preview writes nothing' "$n" "$(fake_state | jq '.writes | length')"
 out=$(adm deploy "$late" --version v2 --replace-existing --manifest-dir "$MAN" 2>&1) || die 'take over the application' "$out"
 state=$(fake_state) || die 'read fake state after the takeover'
 jq -e --argjson n "$n" --arg app "$take_id" --arg policy "$policy" '
@@ -551,4 +562,129 @@ for host in "$hostname" "$comp_host"; do
 done
 body=$(reach) || die 'read the Compose origin body'
 expect_eq 'the Compose route reaches the Compose app' "$comp" "$body"
+
+# 9. On a protected environment every preview shows each hostname's Access decision before anything changes.
+history_all() { local a; for a in "$app" "$comp" "$late"; do adm history "$a" --json || return 1; done; }
+cloudflare_all() { fake_state | jq -cS '{writes, access_apps, access_policies, identity_providers, configs, records, tunnels}'; }
+# unchanged LABEL HIST CF: the history of the three apps and the Cloudflare objects and writes are still HIST and CF.
+unchanged() {
+  expect_eq "$1 keep the history" "$2" "$(history_all)"
+  expect_eq "$1 leave Cloudflare unchanged" "$3" "$(cloudflare_all)"
+}
+# decision JSON HOST: the Access decisions for HOST in a JSON preview.
+decision() { jq -r --arg host "$2" '[.. | objects | select(.hostname? == $host and has("access")) | .access] | unique | .[]' <<<"$1"; }
+held_id() { sed -n 's/^held for approval: \([^ ]*\) .*/\1/p' <<<"$1" | head -n 1; }
+protected_line='protected: true'
+family='{emails: [a@example.com, c@example.com]}'
+manifest | write_manifest || die 'protect the environment'
+out=$(adm deploy "$app" --version "$WEB_V2_DIGEST" --manifest-dir "$MAN" 2>&1) || die 'protect the environment with a digest deploy' "$out"
+
+# 9.1 Removing access from the image hostname and one Compose entry warns in every preview and in held requests.
+app_access='' comp_access=''
+manifest | write_manifest || die 'make the image hostname and one Compose hostname public'
+public="$hostname becomes public; Kedgr removes the route's Access guard, then deletes its Access application"
+comp_public="$comp_host becomes public; Kedgr removes the route's Access guard, then deletes its Access application"
+hist=$(history_all) || die 'read history before the previews'
+cf=$(cloudflare_all) || die 'read Cloudflare before the previews'
+out=$(adm deploy "$app" --version "$WEB_V2_DIGEST" --dry-run --manifest-dir "$MAN" 2>&1) || die 'preview the public image hostname' "$out"
+note "$out"
+expect_contains 'the dry run warns that the image hostname becomes public' "$out" "$public"
+out=$(adm deploy "$app" --version "$WEB_V2_DIGEST" --dry-run --diff --manifest-dir "$MAN" 2>&1) || die 'preview the diff' "$out"
+note "$out"
+expect_contains 'the diff says the image hostname becomes public' "$out" "$hostname becomes public"
+out=$(adm deploy "$app" --version "$WEB_V2_DIGEST" --dry-run --json --manifest-dir "$MAN" 2>&1) || die 'preview as JSON' "$out"
+expect_eq 'the JSON preview carries the decision' "$public" "$(decision "$out" "$hostname")"
+out=$(adm deploy "$comp" --dry-run --manifest-dir "$MAN" 2>&1) || die 'preview the public Compose hostname' "$out"
+note "$out"
+expect_contains 'the Compose dry run warns that its hostname becomes public' "$out" "$comp_public"
+for target in "$app --version $WEB_V2_DIGEST" "$comp"; do
+  code=0
+  # shellcheck disable=SC2086 # The target is an app name and its flags.
+  out=$(ci deploy $target --manifest-dir "$MAN" 2>&1) || code=$?
+  expect_code "the agent's request for ${target%% *} is held" 3 "$code" "$out"
+  note "$out"
+  id=$(held_id "$out")
+  [ -n "$id" ] || die 'the held answer names its approval' "$out"
+  if [ "${target%% *}" = "$app" ]; then want=$public; else want=$comp_public; fi
+  expect_contains "the held answer for ${target%% *} carries the warning" "$out" "$want"
+  expect_contains "approvals show the warning for ${target%% *}" "$(adm approvals 2>&1)" "$want"
+  adm reject "$id" -m 'the hostname stays protected' >/dev/null || die 'reject the held request' "$id"
+done
+# A person deploying a tag reads the warning before the confirmation, and declines.
+tui_dir="$LOG/tui-access-confirm"
+mkdir -p "$tui_dir" || die 'make the confirmation driver directory'
+cat >"$tui_dir/script.json" <<'JSON' || die 'write the confirmation steps'
+[
+ {"wait_text":"Proceed with this deploy? [y/N]", "timeout":"60s"},
+ {"snapshot":"prompt"}, {"type":"n"}, {"keys":["enter"]}, {"expect_exit":1, "timeout":"30s"}
+]
+JSON
+code=0
+out=$("$TUI_BIN" --command "$BIN deploy $app -e $ENVN --config $RUN/admin.json --version v2 --manifest-dir $MAN" --size 240x60 \
+  --script "$tui_dir/script.json" --out "$tui_dir/out" --timeout 90s --redact-env KEDGR_ADMIN_TOKEN 2>&1) || code=$?
+expect_code 'the person declines the public change' 0 "$code" "$out"
+screen=$(cat "$tui_dir"/out/*prompt*.txt 2>/dev/null)
+note "$screen"
+expect_contains 'the confirmation follows the warning' "$(sed -n '/Proceed with this deploy?/q;p' <<<"$screen")" "$public"
+unchanged 'the previews and held requests' "$hist" "$cf"
+
+# 9.2 The all-app preview shows each app's warning and the re-login notices of a narrowed policy.
+family='{emails: [a@example.com]}'
+manifest | write_manifest || die 'narrow the family policy'
+relogin=': users will log in again after the access policy changes'
+out=$(adm deploy --dry-run --manifest-dir "$MAN" 2>&1) || die 'preview every app' "$out"
+note "$out"
+# section APP: the part of the all-app preview about APP.
+section() { awk -v head="==> deploy $1" 'index($0, head) == 1 {on = 1; next} /^==> deploy / {on = 0} on' <<<"$out"; }
+expect_contains 'the image app warns that its hostname becomes public' "$(section "$app")" "$public"
+expect_contains 'the Compose app warns that its hostname becomes public' "$(section "$comp")" "$comp_public"
+expect_contains 'the late app names the policy change' "$(section "$late")" 'access policy family changes for every hostname that uses it'
+expect_contains 'the late app names its re-login' "$(section "$late")" "$late_host$relogin"
+unchanged 'the all-app preview' "$hist" "$cf"
+
+# 9.3 A held narrowing approved unchanged runs once.
+app_access='        access: family' comp_access=', access: family'
+manifest | write_manifest || die 'protect the hostnames again'
+code=0
+out=$(ci deploy "$late" --version "$WEB_V2_DIGEST" --manifest-dir "$MAN" 2>&1) || code=$?
+expect_code "the agent's narrowing is held" 3 "$code" "$out"
+note "$out"
+expect_contains 'the held narrowing names the re-login' "$out" "$late_host$relogin"
+id=$(held_id "$out")
+[ -n "$id" ] || die 'the held narrowing names its approval' "$out"
+runs=$(adm history "$late" --json | jq length) || die 'count the late releases'
+n=$(fake_state | jq '.writes | length') || die 'count writes'
+out=$(adm approve "$id" 2>&1) || die 'approve the unchanged narrowing' "$out"
+note "$out"
+state=$(fake_state) || die 'read fake state after the approval'
+revoked "$state" "$n" 5 || die 'the approved narrowing revokes every application of the policy' "$(jq -c --argjson n "$n" '.writes[$n:]' <<<"$state")"
+pass 'the approved narrowing revokes every application of the policy'
+expect_eq 'the approved request ran once' "$((runs + 1))" "$(adm history "$late" --json | jq length)"
+code=0
+out=$(adm approve "$id" 2>&1) || code=$?
+if [ "$code" -eq 0 ]; then fail 'a second approval runs nothing' "$out"; else pass 'a second approval runs nothing'; fi
+expect_eq 'the request still ran once' "$((runs + 1))" "$(adm history "$late" --json | jq length)"
+
+# 9.4 A live change between the hold and the approval fails the approval with the changed-plan refusal.
+family='{emails: [a@example.com, c@example.com]}'
+manifest | write_manifest || die 'add c to the family policy again'
+code=0
+out=$(ci deploy "$late" --version "$WEB_V2_DIGEST" --manifest-dir "$MAN" 2>&1) || code=$?
+expect_code "the agent's widening is held" 3 "$code" "$out"
+note "$out"
+expect_contains 'the held widening names the policy change' "$out" 'access policy family changes for every hostname that uses it'
+id=$(held_id "$out")
+[ -n "$id" ] || die 'the held widening names its approval' "$out"
+# Someone adds c in Cloudflare, so the update the person would approve is no longer the plan.
+payload=$(fake_state | jq -c --arg p "$family_id" '.access_policies[$p] | {name, decision, include: [{email: {email: "a@example.com"}}, {email: {email: "c@example.com"}}]}') ||
+  die 'encode the live change'
+api PUT "policies/$family_id" "$payload" >/dev/null || die 'change the family policy in Cloudflare'
+runs=$(adm history "$late" --json | jq length) || die 'count the late releases'
+code=0
+out=$(adm approve "$id" 2>&1) || code=$?
+note "$out"
+if [ "$code" -eq 0 ]; then fail 'the changed plan is not approved' "$out"; else pass 'the changed plan is not approved'; fi
+expect_contains 'the refusal names the changed plan' "$out" 'the plan changed since it was requested'
+expect_eq 'the changed approval failed' failed "$(adm approvals --all --json | jq -r --arg id "$id" '.[] | select(.id == $id) | .status')"
+expect_eq 'the changed plan ran nothing' "$runs" "$(adm history "$late" --json | jq length)"
 finish
