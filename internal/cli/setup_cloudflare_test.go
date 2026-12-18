@@ -106,6 +106,7 @@ func TestSetupCloudflareMissingFieldsOnlyPrintGuidance(t *testing.T) {
 }
 
 func TestSetupCloudflareNoninteractiveCompatibility(t *testing.T) {
+	t.Run("activated paths", testSetupCloudflareReportNoninteractiveCompatibility)
 	var ordinaryGuidance string
 	for _, flags := range [][]string{nil, {"--json"}, {"--dry-run"}, {"--json", "--dry-run"}} {
 		t.Run(strings.Join(flags, " "), func(t *testing.T) {

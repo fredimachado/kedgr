@@ -34,6 +34,7 @@ type cloudflareGuideContextKey struct{}
 type cloudflareGuideContext struct {
 	loaded   *manifest.Loaded
 	location agentclient.ChoiceValue
+	outcome  *cloudflareOutcome
 }
 
 var cloudflareGuideReadChoice = readTerminalConfirmation
@@ -188,6 +189,9 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 		return guideFailed, errors.New("the Cloudflare credential state changed; use kedgr cloudflare connect to review it")
 	}
 	outcome, err := connectCloudflare(ctx, target, plan, flags, in.Out, in.Errout)
+	if capture.outcome != nil {
+		*capture.outcome = outcome
+	}
 	writeCloudflareConnectOutcomeText(in.Out, plan, outcome)
 	if outcome.State == "held" {
 		return guideHeld, err
