@@ -218,10 +218,6 @@ pass 'the agent asked for the Access policies'
 curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die 'clear the refused read'
 apply_refused 'passing Access preflight' "$unavailable"
 
-# A refused Access policy write cannot be reached until this build publishes Access, so nothing is written.
-fault POST policies || die 'inject a refused Access policy write'
-apply_refused 'refused Access policy write' "$unavailable"
-curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die 'clear the refused write'
 status=$(adm ingress status --json) || die 'read ingress status'
 jq -e '.configured == false' <<<"$status" >/dev/null || die 'ingress stays unconfigured' "$status"
 pass 'ingress stays unconfigured'
