@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -279,5 +280,69 @@ func TestOutsideCheckFollowsNoRedirect(t *testing.T) {
 	want := []string{"role web: https://api.example.com answers with status 302 from outside"}
 	if got := verifyLines(t, f.store, op.ID); !reflect.DeepEqual(got, want) {
 		t.Fatalf("events %q, want %q", got, want)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestOutsideRecognizesAccessRedirect answers the outside check of a protected hostname with a redirect, in memory. Only a
+// redirect to the hostname's recorded team over HTTPS, without userinfo or a port, says the hostname is protected; any
+// other is an ordinary answer. The check asks once and never shows where the redirect leads.
+func TestOutsideRecognizesAccessRedirect(t *testing.T) {
+	const sensitive = "?kid=secret-kid&meta=secret-meta&redirect_url=%2F"
+	const login = "/cdn-cgi/access/login/api.example.com" + sensitive
+	protected := "role web: https://api.example.com is protected by Cloudflare Access: it redirects to the login from outside"
+	ordinary := "role web: https://api.example.com answers with status 302 from outside"
+	for _, tc := range []struct {
+		name, location, want string
+	}{
+		{"recorded team", "https://fixture.cloudflareaccess.com" + login, protected},
+		{"team in capitals", "https://FIXTURE.CloudflareAccess.com" + login, protected},
+		{"suffix spoof", "https://fixture.cloudflareaccess.com.example.net" + login, ordinary},
+		{"prefix spoof", "https://evilfixture.cloudflareaccess.com" + login, ordinary},
+		{"team below another", "https://fixture.other.cloudflareaccess.com" + login, ordinary},
+		{"wrong team", "https://other.cloudflareaccess.com" + login, ordinary},
+		{"plain HTTP", "http://fixture.cloudflareaccess.com" + login, ordinary},
+		{"userinfo", "https://user:pass@fixture.cloudflareaccess.com" + login, ordinary},
+		{"unexpected port", "https://fixture.cloudflareaccess.com:8443" + login, ordinary},
+		{"ordinary redirect", "/login" + sensitive, ordinary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIngressFixture(t)
+			var hits atomic.Int32
+			f.ctrl.Outside = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				if r.URL.Host != "api.example.com" {
+					return nil, errors.New("the check followed the redirect")
+				}
+				return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {tc.location}}, Body: http.NoBody, Request: r}, nil
+			})}
+			m := protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com"]}}`, ""), imageApp("api", "family", "api.example.com"))
+			f.applyIngress("apply", m)
+			op := f.deploy("d1", "api", apiFirst, m)
+			if op.State != "succeeded" {
+				t.Fatalf("deploy %s: %s", op.State, op.Err)
+			}
+			got := verifyLines(t, f.store, op.ID)
+			if !reflect.DeepEqual(got, []string{tc.want}) {
+				t.Errorf("events %q, want %q", got, tc.want)
+			}
+			if hits.Load() != 1 {
+				t.Errorf("%d requests, want 1", hits.Load())
+			}
+			events, err := f.store.EventsAfter(t.Context(), op.ID, 0, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ev := range events {
+				for _, leak := range []string{"secret-", "kid=", "meta=", "cloudflareaccess", "/login", "user:pass"} {
+					if strings.Contains(strings.ToLower(string(ev.Data)), leak) {
+						t.Errorf("event %s shows %q", ev.Data, leak)
+					}
+				}
+			}
+		})
 	}
 }
