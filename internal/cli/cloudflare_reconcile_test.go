@@ -2237,7 +2237,17 @@ func TestCloudflareInstallRefusalAllowsOrphanCleanupAndRetry(t *testing.T) {
 			{
 				name:   "502 cloudflare_readback_failed",
 				status: http.StatusBadGateway,
-				raw:    []byte(`{"error":"cloudflare_readback_failed","message":"post-install verification failed"}`),
+				raw:    []byte(`{"code":"cloudflare_readback_failed","message":"post-install verification failed"}`),
+			},
+			{
+				name:   "502 generic agent error",
+				status: http.StatusBadGateway,
+				raw:    []byte(`{"code":"bad_gateway","message":"upstream gateway error"}`),
+			},
+			{
+				name:   "500 cloudflare_readback_failed",
+				status: http.StatusInternalServerError,
+				raw:    []byte(`{"code":"cloudflare_readback_failed","message":"post-install verification failed"}`),
 			},
 			{
 				name:   "gateway HTML 503",
