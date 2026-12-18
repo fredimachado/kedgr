@@ -1,0 +1,968 @@
+package cfoauth
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"kedgr/internal/cloudflare/cftest"
+	"kedgr/internal/credstore"
+	"kedgr/internal/credstore/credtest"
+)
+
+func loginThroughFake(t *testing.T, mgr *Manager, fake *cftest.OAuthFake, clientID, grantID string, scopes []string, lifetime int) SessionInfo {
+	t.Helper()
+	simErr := make(chan error, 1)
+	started := false
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	info, err := mgr.Login(ctx, Authorization{
+		Scopes: scopes,
+		Start: func(startURL string) error {
+			started = true
+			go func() {
+				fail := func(err error) {
+					simErr <- err
+					cancel()
+				}
+				parsed, err := url.Parse(startURL)
+				if err != nil {
+					fail(err)
+					return
+				}
+				fake.Configure(cftest.OAuthConfig{
+					ClientID:    clientID,
+					GrantID:     grantID,
+					RedirectURI: "http://" + parsed.Host + "/oauth/callback",
+					Scopes:      scopes,
+					ExpiresIn:   lifetime,
+				})
+				hc := noRedirectClient()
+				r1, err := hc.Get(startURL)
+				if err != nil {
+					fail(err)
+					return
+				}
+				r1.Body.Close()
+				r2, err := hc.Get(r1.Header.Get("Location"))
+				if err != nil {
+					fail(err)
+					return
+				}
+				r2.Body.Close()
+				r3, err := hc.Get(r2.Header.Get("Location"))
+				if err != nil {
+					fail(err)
+					return
+				}
+				r3.Body.Close()
+				if r3.StatusCode != http.StatusOK {
+					fail(fmt.Errorf("callback status %d", r3.StatusCode))
+					return
+				}
+				simErr <- nil
+			}()
+			return nil
+		},
+	})
+	if started {
+		if simE := <-simErr; simE != nil {
+			t.Fatalf("login browser simulation: %v", simE)
+		}
+	}
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	return info
+}
+
+func newTestFakeServer(t *testing.T) (*cftest.OAuthFake, *httptest.Server) {
+	t.Helper()
+	fake := cftest.NewOAuthFake()
+	mux := http.NewServeMux()
+	fake.Register(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return fake, srv
+}
+
+func newTestClient(t *testing.T, srvURL, clientID string) *Client {
+	t.Helper()
+	client, err := New(clientID, Endpoints{
+		AuthorizeURL: srvURL + "/oauth2/auth",
+		TokenURL:     srvURL + "/oauth2/token",
+		RevokeURL:    srvURL + "/oauth2/revoke",
+		CallbackURL:  "http://127.0.0.1:0/oauth/callback",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return client
+}
+
+func TestCloudflareSessionRoundTripAndNamespace(t *testing.T) {
+	devSvc := ServiceName("dev", "client-dev-1")
+	prodSvc := ServiceName("prod", "client-prod-1")
+	if devSvc == prodSvc || devSvc == credstore.Service || prodSvc == credstore.Service {
+		t.Fatalf("namespaces overlap: dev=%q prod=%q agent=%q", devSvc, prodSvc, credstore.Service)
+	}
+	if !strings.HasPrefix(devSvc, "kedgr-cloudflare-dev-") || !strings.HasPrefix(prodSvc, "kedgr-cloudflare-prod-") {
+		t.Fatalf("unexpected service format: dev=%q prod=%q", devSvc, prodSvc)
+	}
+
+	fake, srv := newTestFakeServer(t)
+	store := credtest.NewMemory()
+	dir := t.TempDir()
+
+	client1 := newTestClient(t, srv.URL, "client-roundtrip")
+	mgr1, err := NewManager(client1, store, dir)
+	if err != nil {
+		t.Fatalf("NewManager 1: %v", err)
+	}
+
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+	info := loginThroughFake(t, mgr1, fake, "client-roundtrip", "g-rt", scopes, 3600)
+	if info.State != StateSignedIn || !info.Persistent || info.Storage != store.Name() || !slices.Equal(info.Scopes, scopes) || info.ExpiresAt.IsZero() {
+		t.Fatalf("unexpected login info: %+v", info)
+	}
+	grant1, err := mgr1.Access(context.Background())
+	if err != nil {
+		t.Fatalf("mgr1.Access: %v", err)
+	}
+
+	// Second independent manager recovers identical saved session without refreshing.
+	client2 := newTestClient(t, srv.URL, "client-roundtrip")
+	mgr2, err := NewManager(client2, store, dir)
+	if err != nil {
+		t.Fatalf("NewManager 2: %v", err)
+	}
+	inspected, err := mgr2.Inspect(context.Background())
+	if err != nil {
+		t.Fatalf("mgr2.Inspect: %v", err)
+	}
+	if inspected.State != StateSignedIn || !inspected.Persistent || !slices.Equal(inspected.Scopes, scopes) || !inspected.ExpiresAt.Equal(info.ExpiresAt) {
+		t.Fatalf("inspected = %+v, want matching %+v", inspected, info)
+	}
+	grant2, err := mgr2.Access(context.Background())
+	if err != nil {
+		t.Fatalf("mgr2.Access: %v", err)
+	}
+	if grant2.AccessToken != grant1.AccessToken || grant2.RefreshToken != grant1.RefreshToken || !grant2.ExpiresAt.Equal(grant1.ExpiresAt) {
+		t.Fatal("second manager did not recover identical saved session")
+	}
+
+	// Different client ID pointing at the same store rejects the mismatched session rather than using or overwriting it.
+	otherClient := newTestClient(t, srv.URL, "client-other")
+	otherMgr, err := NewManager(otherClient, store, dir)
+	if err != nil {
+		t.Fatalf("NewManager other: %v", err)
+	}
+	if _, err := otherMgr.Inspect(context.Background()); !errors.Is(err, ErrCorruptSession) {
+		t.Fatalf("mismatched client Inspect err = %v, want ErrCorruptSession", err)
+	}
+}
+
+func TestCloudflareSessionDisabledUnavailableAndOversize(t *testing.T) {
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+	t.Run("disabled-store-is-session-only-with-no-files", func(t *testing.T) {
+		fake, srv := newTestFakeServer(t)
+		dir := t.TempDir()
+		client := newTestClient(t, srv.URL, "client-disabled")
+		mgr, err := NewManager(client, credstore.None(), dir)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		info := loginThroughFake(t, mgr, fake, "client-disabled", "g-dis", scopes, 3600)
+		if info.State != StateSessionOnly || info.Persistent {
+			t.Fatalf("unexpected info: %+v", info)
+		}
+		if g, err := mgr.Access(context.Background()); err != nil || g.AccessToken == "" {
+			t.Fatalf("Access in same process failed: %v", err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("disabled store wrote files into %s: %v %v", dir, entries, err)
+		}
+	})
+
+	t.Run("unavailable-or-refused-store-falls-back-to-session-only-no-plaintext", func(t *testing.T) {
+		fake, srv := newTestFakeServer(t)
+		dir := t.TempDir()
+		store := credtest.NewMemory()
+		store.SetErr = fmt.Errorf("%w: keyring locked", credstore.ErrUnavailable)
+		client := newTestClient(t, srv.URL, "client-unavail")
+		mgr, err := NewManager(client, store, dir)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		simErr := make(chan error, 1)
+		started := false
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		info, err := mgr.Login(ctx, Authorization{
+			Scopes: scopes,
+			Start: func(startURL string) error {
+				started = true
+				go func() {
+					parsed, _ := url.Parse(startURL)
+					fake.Configure(cftest.OAuthConfig{
+						ClientID:    "client-unavail",
+						GrantID:     "g-unavail",
+						RedirectURI: "http://" + parsed.Host + "/oauth/callback",
+						Scopes:      scopes,
+						ExpiresIn:   3600,
+					})
+					hc := noRedirectClient()
+					r1, e := hc.Get(startURL)
+					if e != nil {
+						simErr <- e
+						cancel()
+						return
+					}
+					r1.Body.Close()
+					r2, e := hc.Get(r1.Header.Get("Location"))
+					if e != nil {
+						simErr <- e
+						cancel()
+						return
+					}
+					r2.Body.Close()
+					r3, e := hc.Get(r2.Header.Get("Location"))
+					if e != nil {
+						simErr <- e
+						cancel()
+						return
+					}
+					r3.Body.Close()
+					simErr <- nil
+				}()
+				return nil
+			},
+		})
+		if started {
+			if e := <-simErr; e != nil {
+				t.Fatalf("sim: %v", e)
+			}
+		}
+		if !errors.Is(err, ErrStoreUnavailable) {
+			t.Fatalf("err = %v, want ErrStoreUnavailable", err)
+		}
+		if info.State != StateSessionOnly || info.Persistent {
+			t.Fatalf("info = %+v, want session_only non-persistent", info)
+		}
+		// Must still serve current process without creating any plaintext session file.
+		g, err := mgr.Access(context.Background())
+		if err != nil || g.AccessToken == "" {
+			t.Fatalf("same-process Access failed: %v", err)
+		}
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".lock") {
+				t.Fatalf("unexpected non-lock file in %s: %s", dir, e.Name())
+			}
+			data, _ := os.ReadFile(filepath.Join(dir, e.Name()))
+			if len(data) != 0 {
+				t.Fatalf("lock file contains plaintext data: %d bytes", len(data))
+			}
+		}
+	})
+
+	t.Run("oversized-session-refuses-write-and-never-falls-back-to-file", func(t *testing.T) {
+		hugeToken := strings.Repeat("a", 2500)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/oauth2/auth":
+				cb, _ := url.Parse(r.URL.Query().Get("redirect_uri"))
+				q := cb.Query()
+				q.Set("code", "code-oversize")
+				q.Set("state", r.URL.Query().Get("state"))
+				cb.RawQuery = q.Encode()
+				http.Redirect(w, r, cb.String(), http.StatusFound)
+			case "/oauth2/token":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  hugeToken,
+					"refresh_token": "refresh-oversize",
+					"token_type":    "bearer",
+					"expires_in":    3600,
+					"scope":         "account-settings.read zone.read offline_access",
+				})
+			}
+		}))
+		defer srv.Close()
+
+		dir := t.TempDir()
+		store := credtest.NewMemory()
+		client := newTestClient(t, srv.URL, "client-oversize")
+		mgr, err := NewManager(client, store, dir)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		simErr := make(chan error, 1)
+		started := false
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		info, err := mgr.Login(ctx, Authorization{
+			Scopes: scopes,
+			Start: func(startURL string) error {
+				started = true
+				go func() {
+					hc := noRedirectClient()
+					r1, e := hc.Get(startURL)
+					if e != nil {
+						simErr <- e
+						cancel()
+						return
+					}
+					r1.Body.Close()
+					r2, e := hc.Get(r1.Header.Get("Location"))
+					if e != nil {
+						simErr <- e
+						cancel()
+						return
+					}
+					r2.Body.Close()
+					r3, e := hc.Get(r2.Header.Get("Location"))
+					if e != nil {
+						simErr <- e
+						cancel()
+						return
+					}
+					r3.Body.Close()
+					simErr <- nil
+				}()
+				return nil
+			},
+		})
+		if started {
+			if e := <-simErr; e != nil {
+				t.Fatalf("sim: %v", e)
+			}
+		}
+		if !errors.Is(err, ErrSessionTooLarge) {
+			t.Fatalf("err = %v, want ErrSessionTooLarge", err)
+		}
+		if info.State != StateSessionOnly || info.Persistent {
+			t.Fatalf("info = %+v, want session_only", info)
+		}
+		if store.Len() != 0 {
+			t.Fatalf("oversized session was written to store: len=%d", store.Len())
+		}
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".lock") {
+				t.Fatalf("unexpected plaintext fallback file %s", e.Name())
+			}
+		}
+	})
+}
+
+func TestCloudflareRefreshUsesLifetimeAndReplacement(t *testing.T) {
+	fake, srv := newTestFakeServer(t)
+	store := credtest.NewMemory()
+	dir := t.TempDir()
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+	var nowMu sync.Mutex
+	curTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		curTime = curTime.Add(d)
+		nowMu.Unlock()
+	}
+
+	client := newTestClient(t, srv.URL, "client-refresh")
+	client.now = nowFn
+	mgr, err := NewManager(client, store, dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.now = nowFn
+
+	// Initial login with 100s lifetime (10% margin = 10s -> fresh until +89s, stale at +91s).
+	loginThroughFake(t, mgr, fake, "client-refresh", "g-ref", scopes, 100)
+	g0, err := mgr.Access(context.Background())
+	if err != nil {
+		t.Fatalf("Access 0: %v", err)
+	}
+
+	// Still fresh at +50s -> no refresh call.
+	advance(50 * time.Second)
+	gStillFresh, err := mgr.Access(context.Background())
+	if err != nil || gStillFresh.AccessToken != g0.AccessToken {
+		t.Fatalf("expected cached token while fresh: %v", err)
+	}
+
+	// Past refresh margin (+41s -> +91s total) -> first rotating refresh.
+	advance(41 * time.Second)
+	g1, err := mgr.Access(context.Background())
+	if err != nil {
+		t.Fatalf("Access 1 (refresh): %v", err)
+	}
+	if g1.AccessToken == g0.AccessToken || g1.RefreshToken == g0.RefreshToken || g1.RefreshToken == "" {
+		t.Fatalf("first refresh did not rotate tokens")
+	}
+
+	// Second rotating refresh proves the saved replacement refresh token is used (old one was consumed by fake).
+	advance(95 * time.Second)
+	g2, err := mgr.Access(context.Background())
+	if err != nil {
+		t.Fatalf("Access 2 (second refresh): %v", err)
+	}
+	if g2.AccessToken == g1.AccessToken || g2.RefreshToken == g1.RefreshToken || g2.RefreshToken == "" {
+		t.Fatalf("second refresh did not rotate tokens")
+	}
+
+	// Non-rotating response (omitted refresh_token) must retain previous refresh token (g2.RefreshToken).
+	fake.Configure(cftest.OAuthConfig{
+		ClientID:        "client-refresh",
+		GrantID:         "g-ref",
+		RedirectURI:     "http://127.0.0.1:18763/oauth/callback",
+		Scopes:          scopes,
+		ExpiresIn:       100,
+		OmitReplacement: true,
+	})
+	advance(95 * time.Second)
+	g3, err := mgr.Access(context.Background())
+	if err != nil {
+		t.Fatalf("Access 3 (omitted replacement): %v", err)
+	}
+	if g3.AccessToken == g2.AccessToken || g3.RefreshToken != g2.RefreshToken {
+		t.Fatalf("omitted replacement did not retain previous refresh token")
+	}
+	// Verify a fourth refresh still succeeds using the retained refresh token!
+	advance(95 * time.Second)
+	g4, err := mgr.Access(context.Background())
+	if err != nil {
+		t.Fatalf("Access 4 (reusing retained refresh): %v", err)
+	}
+	if g4.AccessToken == g3.AccessToken || g4.RefreshToken != g2.RefreshToken {
+		t.Fatalf("fourth refresh with retained token failed")
+	}
+}
+
+func TestCloudflareRefreshSaveFailure(t *testing.T) {
+	fake, srv := newTestFakeServer(t)
+	store := credtest.NewMemory()
+	dir := t.TempDir()
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+	curTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return curTime }
+
+	client := newTestClient(t, srv.URL, "client-savefail")
+	client.now = nowFn
+	mgr, err := NewManager(client, store, dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.now = nowFn
+
+	loginThroughFake(t, mgr, fake, "client-savefail", "g-sf", scopes, 60)
+
+	// Force the store to refuse writes during refresh.
+	store.SetErr = fmt.Errorf("%w: write refused", credstore.ErrUnavailable)
+	curTime = curTime.Add(61 * time.Second)
+
+	renewed, err := mgr.Access(context.Background())
+	if err == nil {
+		t.Fatal("expected persistence failure error, got nil")
+	}
+	if !errors.Is(err, ErrPersistenceFailed) {
+		t.Fatalf("err = %v, want ErrPersistenceFailed", err)
+	}
+	if errors.Is(err, ErrInvalidGrant) || errors.Is(err, ErrNotSignedIn) {
+		t.Fatalf("persistence failure must remain distinct from invalid_grant/signed-out: %v", err)
+	}
+	if renewed.AccessToken == "" {
+		t.Fatal("expected renewed grant to remain available for current process on save failure")
+	}
+}
+
+func TestCloudflareTimedOutStoreRetainsLock(t *testing.T) {
+	fake, srv := newTestFakeServer(t)
+	store := credtest.NewMemory()
+	dir := t.TempDir()
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+	curTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return curTime }
+
+	client := newTestClient(t, srv.URL, "client-timeout-lock")
+	client.now = nowFn
+	mgr1, err := NewManager(client, store, dir)
+	if err != nil {
+		t.Fatalf("NewManager 1: %v", err)
+	}
+	mgr1.now = nowFn
+
+	loginThroughFake(t, mgr1, fake, "client-timeout-lock", "g-tl", scopes, 60)
+
+	// Intercept only the Set call during mgr1's refresh so Get still succeeds and Set blocks on a gate.
+	setStarted := make(chan struct{})
+	releaseSet := make(chan struct{})
+	var setOnce sync.Once
+	blockingStore := &setBlockingStore{
+		Memory: store,
+		onSet: func() {
+			setOnce.Do(func() { close(setStarted) })
+			<-releaseSet
+		},
+	}
+
+	mgr1.store = blockingStore
+	mgr1.storeTimeout = time.Hour // Caller cancels via ctx, not a short timer!
+	curTime = curTime.Add(61 * time.Second)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := mgr1.Access(ctx1)
+		err1Ch <- err
+	}()
+
+	select {
+	case <-setStarted:
+	case <-time.After(10 * time.Second):
+		close(releaseSet)
+		t.Fatal("timed out waiting for blocked Set to start")
+	}
+
+	// Cancel caller 1 while its Set is still blocked -> caller 1 receives ErrGivenUp.
+	cancel1()
+	select {
+	case err1 := <-err1Ch:
+		if !errors.Is(err1, credstore.ErrGivenUp) || !errors.Is(err1, ErrPersistenceFailed) {
+			close(releaseSet)
+			t.Fatalf("caller 1 err = %v, want ErrPersistenceFailed wrapping ErrGivenUp", err1)
+		}
+	case <-time.After(10 * time.Second):
+		close(releaseSet)
+		t.Fatal("caller 1 did not return after cancellation")
+	}
+
+	// Start a second manager trying to persist a newer session while caller 1's blocked write is STILL in flight.
+	// Because the lock MUST still be held until caller 1's blocked write finishes, mgr2 must block on the lock
+	// and write AFTER caller 1 finishes, so caller 1's stale write cannot overwrite mgr2's newer session!
+	mgr2, err := NewManager(newTestClient(t, srv.URL, "client-timeout-lock"), store, dir)
+	if err != nil {
+		close(releaseSet)
+		t.Fatalf("NewManager 2: %v", err)
+	}
+	mgr2.now = nowFn
+
+	mgr2Done := make(chan error, 1)
+	newerGrant := Grant{
+		AccessToken:  "newer-access-token-must-win",
+		RefreshToken: "newer-refresh-token-must-win",
+		Scopes:       scopes,
+		IssuedAt:     curTime,
+		ExpiresAt:    curTime.Add(time.Hour),
+	}
+	go func() {
+		mgr2Done <- mgr2.saveSessionLocked(context.Background(), Session{
+			Version:  sessionVersion,
+			ClientID: "client-timeout-lock",
+			Grant:    newerGrant,
+		})
+	}()
+
+	// Prove lock is still held while blocked Set has not been released (non-blocking lock probe must report busy).
+	unlockProbe, acquired, probeErr := tryLockSession(mgr1.lockPath)
+	if probeErr != nil {
+		close(releaseSet)
+		t.Fatalf("tryLockSession: %v", probeErr)
+	}
+	if acquired {
+		_ = unlockProbe()
+		close(releaseSet)
+		t.Fatal("lock was released before blocked Set completed")
+	}
+
+	// Release blocked Set; mgr1's worker completes and unlocks, then mgr2 acquires lock and saves newerGrant.
+	close(releaseSet)
+	select {
+	case err2 := <-mgr2Done:
+		if err2 != nil {
+			t.Fatalf("mgr2 save failed: %v", err2)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("mgr2 did not finish after blocked write released")
+	}
+
+	// Wait for any remaining in-flight store call and verify the newer update was NOT overwritten!
+	store.Wait()
+	finalGrant, err := mgr2.Access(context.Background())
+	if err != nil {
+		t.Fatalf("final Access: %v", err)
+	}
+	if finalGrant.AccessToken != newerGrant.AccessToken {
+		t.Fatalf("blocked write overwrote later update: got %q, want %q", finalGrant.AccessToken, newerGrant.AccessToken)
+	}
+}
+
+type setBlockingStore struct {
+	*credtest.Memory
+	onSet func()
+}
+
+func (s *setBlockingStore) Set(k credstore.Key, secret string) error {
+	if s.onSet != nil {
+		s.onSet()
+	}
+	return s.Memory.Set(k, secret)
+}
+
+func TestCloudflareRefreshRecoveryCategories(t *testing.T) {
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+	const secretSentinel = "SECRET-RECOVERY-SENTINEL-445566"
+
+	seedExpired := func(t *testing.T, srvURL string) (*Manager, *credtest.Memory) {
+		t.Helper()
+		store := credtest.NewMemory()
+		dir := t.TempDir()
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		client := newTestClient(t, srvURL, "client-rec")
+		client.now = func() time.Time { return now }
+		mgr, err := NewManager(client, store, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.now = func() time.Time { return now }
+		raw, err := encodeSession(Session{
+			Version:  sessionVersion,
+			ClientID: "client-rec",
+			Grant: Grant{
+				AccessToken:  "old-access",
+				RefreshToken: "old-refresh-" + secretSentinel,
+				Scopes:       scopes,
+				IssuedAt:     now.Add(-2 * time.Hour),
+				ExpiresAt:    now.Add(-1 * time.Hour),
+			},
+		}, ServiceName("prod", "client-rec"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Set(sessionKey, raw); err != nil {
+			t.Fatal(err)
+		}
+		return mgr, store
+	}
+
+	cases := []struct {
+		name         string
+		handler      http.HandlerFunc
+		wantErr      error
+		wantNotErr   error
+		keepExisting bool
+	}{
+		{
+			name: "revoked-grant",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintf(w, `{"error":"invalid_grant","error_description":"%s"}`, secretSentinel)
+			},
+			wantErr:      ErrInvalidGrant,
+			wantNotErr:   ErrProviderUnavailable,
+			keepExisting: true,
+		},
+		{
+			name: "refused-request",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintf(w, `{"error":"invalid_client","error_description":"%s"}`, secretSentinel)
+			},
+			wantErr:      ErrAuthorizationFailed,
+			wantNotErr:   ErrInvalidGrant,
+			keepExisting: true,
+		},
+		{
+			name: "unavailable-endpoint-503",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprintf(w, "outage %s", secretSentinel)
+			},
+			wantErr:      ErrProviderUnavailable,
+			wantNotErr:   ErrInvalidGrant,
+			keepExisting: true,
+		},
+		{
+			name: "ambiguous-delivery-cut-connection",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				panic(http.ErrAbortHandler)
+			},
+			wantErr:      ErrProviderUnavailable,
+			wantNotErr:   ErrInvalidGrant,
+			keepExisting: true,
+		},
+		{
+			name: "malformed-replacement",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprintf(w, `{"access_token":"new","refresh_token":"","token_type":"bearer","expires_in":3600,"extra":"%s"}`, secretSentinel)
+			},
+			wantErr:      ErrInvalidResponse,
+			wantNotErr:   ErrInvalidGrant,
+			keepExisting: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				tc.handler(w, r)
+			}))
+			defer srv.Close()
+
+			mgr, store := seedExpired(t, srv.URL)
+			before, _ := store.Get(sessionKey)
+			_, err := mgr.Access(context.Background())
+			if err == nil {
+				t.Fatalf("expected error %v, got nil", tc.wantErr)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantNotErr != nil && errors.Is(err, tc.wantNotErr) {
+				t.Fatalf("err %v unexpectedly wrapped %v", err, tc.wantNotErr)
+			}
+			if strings.Contains(err.Error(), secretSentinel) {
+				t.Fatalf("error leaked sentinel: %q", err.Error())
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("refresh made %d attempts, want 1 (no automatic retry)", calls.Load())
+			}
+			if tc.keepExisting {
+				after, getErr := store.Get(sessionKey)
+				if getErr != nil || after != before {
+					t.Fatalf("failed refresh altered saved session")
+				}
+			}
+		})
+	}
+}
+
+func TestCloudflareLogoutIsLocalByDefault(t *testing.T) {
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+	t.Run("default-logout-deletes-locally-only", func(t *testing.T) {
+		fake, srv := newTestFakeServer(t)
+		store := credtest.NewMemory()
+		dir := t.TempDir()
+		client := newTestClient(t, srv.URL, "client-logout")
+		mgr, err := NewManager(client, store, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loginThroughFake(t, mgr, fake, "client-logout", "g-lo", scopes, 3600)
+		beforeCalls := len(fake.Calls())
+
+		if err := mgr.Logout(context.Background(), false); err != nil {
+			t.Fatalf("Logout(false): %v", err)
+		}
+		if store.Len() != 0 {
+			t.Fatalf("store still holds %d entries after logout", store.Len())
+		}
+		info, err := mgr.Inspect(context.Background())
+		if err != nil || info.State != StateSignedOut {
+			t.Fatalf("Inspect after logout = %+v, err=%v; want signed_out", info, err)
+		}
+		// Zero provider calls (no revoke, no token deletion) on default logout.
+		if afterCalls := len(fake.Calls()); afterCalls != beforeCalls {
+			t.Fatalf("default logout made %d provider calls, want 0: %+v", afterCalls-beforeCalls, fake.Calls()[beforeCalls:])
+		}
+	})
+
+	t.Run("explicit-revoke-succeeds-and-never-touches-children", func(t *testing.T) {
+		fake, srv := newTestFakeServer(t)
+		store := credtest.NewMemory()
+		dir := t.TempDir()
+		client := newTestClient(t, srv.URL, "client-revoke")
+		mgr, err := NewManager(client, store, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loginThroughFake(t, mgr, fake, "client-revoke", "g-rev", scopes, 3600)
+		grant, err := mgr.Access(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeCalls := len(fake.Calls())
+
+		if err := mgr.Logout(context.Background(), true); err != nil {
+			t.Fatalf("Logout(true): %v", err)
+		}
+		if store.Len() != 0 {
+			t.Fatalf("store still holds entry after revoke logout")
+		}
+		newCalls := fake.Calls()[beforeCalls:]
+		if len(newCalls) != 1 || newCalls[0].Operation != "revoke" || newCalls[0].Status != 200 {
+			t.Fatalf("expected single revoke call, got %+v", newCalls)
+		}
+		// Refresh token must now be revoked at the provider.
+		if _, err := client.Refresh(context.Background(), grant.RefreshToken); !errors.Is(err, ErrInvalidGrant) {
+			t.Fatalf("refresh after revoke = %v, want ErrInvalidGrant", err)
+		}
+	})
+
+	t.Run("explicit-revoke-failure-still-deletes-locally", func(t *testing.T) {
+		fake, srv := newTestFakeServer(t)
+		store := credtest.NewMemory()
+		dir := t.TempDir()
+		client := newTestClient(t, srv.URL, "client-revfail")
+		mgr, err := NewManager(client, store, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loginThroughFake(t, mgr, fake, "client-revfail", "g-rf", scopes, 3600)
+		fake.SetFault(cftest.OAuthFault{Operation: "revoke", Phase: "before", Mode: "status", Status: 503})
+
+		err = mgr.Logout(context.Background(), true)
+		if !errors.Is(err, ErrRevocationFailed) {
+			t.Fatalf("Logout(true) err = %v, want ErrRevocationFailed", err)
+		}
+		if errors.Is(err, ErrStoreUnavailable) {
+			t.Fatalf("local removal succeeded but error wrapped ErrStoreUnavailable: %v", err)
+		}
+		if store.Len() != 0 {
+			t.Fatalf("local session must still be deleted when remote revocation fails")
+		}
+	})
+}
+
+func TestLockSessionCancellationReleasesWaiter(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "session.lock")
+	unlock1, err := lockSession(context.Background(), lockPath)
+	if err != nil {
+		t.Fatalf("lock 1: %v", err)
+	}
+
+	// Start a waiter with a cancellable context, then cancel it while lock 1 is still held.
+	ctx, cancel := context.WithCancel(context.Background())
+	waitDone := make(chan error, 1)
+	go func() {
+		unlock2, err := lockSession(ctx, lockPath)
+		if err == nil {
+			_ = unlock2()
+		}
+		waitDone <- err
+	}()
+	cancel()
+	select {
+	case err := <-waitDone:
+		if !errors.Is(err, context.Canceled) {
+			_ = unlock1()
+			t.Fatalf("canceled waiter err = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		_ = unlock1()
+		t.Fatal("canceled waiter did not return")
+	}
+
+	// Release lock 1; the canceled waiter must release its lock when it wakes so a fresh caller can acquire it.
+	if err := unlock1(); err != nil {
+		t.Fatalf("unlock 1: %v", err)
+	}
+	unlock3, err := lockSession(context.Background(), lockPath)
+	if err != nil {
+		t.Fatalf("lock 3 after canceled waiter: %v", err)
+	}
+	if err := unlock3(); err != nil {
+		t.Fatalf("unlock 3: %v", err)
+	}
+}
+
+func TestLoginRefusesToOverwriteUnreadableSession(t *testing.T) {
+	fake, srv := newTestFakeServer(t)
+	store := credtest.NewMemory()
+	dir := t.TempDir()
+	const corrupt = `{"v":999,"corrupt":true}`
+	if err := store.Set(sessionKey, corrupt); err != nil {
+		t.Fatal(err)
+	}
+	client := newTestClient(t, srv.URL, "client-corrupt")
+	mgr, err := NewManager(client, store, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+	simErr := make(chan error, 1)
+	started := false
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	info, err := mgr.Login(ctx, Authorization{
+		Scopes: scopes,
+		Start: func(startURL string) error {
+			started = true
+			go func() {
+				parsed, _ := url.Parse(startURL)
+				fake.Configure(cftest.OAuthConfig{
+					ClientID:    "client-corrupt",
+					GrantID:     "g-corrupt",
+					RedirectURI: "http://" + parsed.Host + "/oauth/callback",
+					Scopes:      scopes,
+					ExpiresIn:   3600,
+				})
+				hc := noRedirectClient()
+				r1, e := hc.Get(startURL)
+				if e != nil {
+					simErr <- e
+					cancel()
+					return
+				}
+				r1.Body.Close()
+				r2, e := hc.Get(r1.Header.Get("Location"))
+				if e != nil {
+					simErr <- e
+					cancel()
+					return
+				}
+				r2.Body.Close()
+				r3, e := hc.Get(r2.Header.Get("Location"))
+				if e != nil {
+					simErr <- e
+					cancel()
+					return
+				}
+				r3.Body.Close()
+				simErr <- nil
+			}()
+			return nil
+		},
+	})
+	if started {
+		if e := <-simErr; e != nil {
+			t.Fatalf("sim: %v", e)
+		}
+	}
+	if !errors.Is(err, ErrCorruptSession) {
+		t.Fatalf("err = %v, want ErrCorruptSession", err)
+	}
+	if info.Persistent {
+		t.Fatalf("expected non-persistent info, got %+v", info)
+	}
+	got, getErr := store.Get(sessionKey)
+	if getErr != nil || got != corrupt {
+		t.Fatalf("unreadable saved session was modified: got %q err %v", got, getErr)
+	}
+}

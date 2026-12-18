@@ -779,6 +779,14 @@ func TestOAuthResponseBoundary(t *testing.T) {
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = io.WriteString(w, "upstream failure containing "+sentinel)
 			},
+			wantErr: ErrProviderUnavailable,
+		},
+		{
+			name: "plain-text-400-body-with-sentinel-secret",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, "bad request containing "+sentinel)
+			},
 			wantErr: ErrInvalidResponse,
 		},
 	}

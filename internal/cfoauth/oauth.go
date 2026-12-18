@@ -53,6 +53,7 @@ var (
 	ErrUnexpectedRedirect      = errors.New("unexpected redirect from Cloudflare OAuth endpoint")
 	ErrInvalidResponse         = errors.New("invalid response from Cloudflare OAuth endpoint")
 	ErrTransport               = errors.New("could not reach Cloudflare OAuth endpoint")
+	ErrProviderUnavailable     = errors.New("Cloudflare OAuth endpoint is unavailable")
 	ErrRevocationFailed        = errors.New("Cloudflare token revocation failed")
 )
 
@@ -302,7 +303,7 @@ func (c *Client) exchangeToken(ctx context.Context, form url.Values, requireScop
 		return Grant{}, err
 	}
 	if status != http.StatusOK {
-		return Grant{}, classifyTokenError(raw)
+		return Grant{}, classifyTokenError(status, raw)
 	}
 	return c.parseTokenResponse(raw, requireScope)
 }
@@ -340,7 +341,7 @@ func (c *Client) postForm(ctx context.Context, endpoint string, form url.Values)
 	return resp.StatusCode, raw, nil
 }
 
-func classifyTokenError(raw []byte) error {
+func classifyTokenError(status int, raw []byte) error {
 	if utf8.Valid(raw) {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) > 0 && trimmed[0] == '{' {
@@ -354,11 +355,16 @@ func classifyTokenError(raw []byte) error {
 							return ErrInvalidGrant
 						case "invalid_client", "invalid_request", "invalid_scope", "unauthorized_client", "unsupported_grant_type":
 							return ErrAuthorizationFailed
+						case "server_error", "temporarily_unavailable":
+							return ErrProviderUnavailable
 						}
 					}
 				}
 			}
 		}
+	}
+	if status >= 500 && status <= 599 || status == http.StatusTooManyRequests {
+		return ErrProviderUnavailable
 	}
 	return ErrInvalidResponse
 }
@@ -417,7 +423,7 @@ func (c *Client) parseTokenResponse(raw []byte, requireScope bool) (Grant, error
 		return Grant{}, ErrInvalidResponse
 	}
 
-	issuedAt := c.now().UTC()
+	issuedAt := c.now().UTC().Truncate(time.Second)
 	return Grant{
 		AccessToken:  accessToken,
 		RefreshToken: refreshToken,
