@@ -866,12 +866,17 @@ func (w accessWork) decision(host string) string {
 		return host + ": Kedgr releases the existing Access application; it stays in Cloudflare and still controls access"
 	}
 	if step.Want.Access == "" {
-		if step.Action == accessRelease && step.Live == nil {
-			// The complete inventory lacks the application: nothing guards the hostname once its rule is public.
-			if !adopted {
-				return host + " becomes public; its Access application is no longer in Cloudflare"
+		if step.Action == accessRelease && (step.Live == nil || !protectsHost(*step.Live, host)) {
+			// The complete inventory lacks the application, or it no longer covers the hostname: nothing guards the
+			// hostname once its rule is public.
+			what := "its Access application"
+			if adopted {
+				what = "its adopted Access application"
 			}
-			return host + " becomes public; its adopted Access application is no longer in Cloudflare"
+			if step.Live == nil {
+				return host + " becomes public; " + what + " is no longer in Cloudflare"
+			}
+			return host + " becomes public; " + what + " no longer covers it"
 		}
 		if step.Action == accessRelease {
 			return host + ": Kedgr releases the existing Access application; it stays in Cloudflare and still controls access, and deleting it there would make " + host + " public"
@@ -1446,6 +1451,12 @@ func (s *ingressSync) finishAccess(ctx context.Context, work accessWork) error {
 		}
 	}
 	return nil
+}
+
+// protectsHost reports whether a covers the whole of hostname, by a destination or an older domain field.
+func protectsHost(a cloudflare.AccessApp, hostname string) bool {
+	return slices.ContainsFunc(a.Destinations, func(d cloudflare.AccessDestination) bool { return d.URI == hostname }) ||
+		a.Domain == hostname || slices.Contains(a.SelfHostedDomains, hostname)
 }
 
 // onlyProtects reports whether a protects hostname and nothing else: every destination and older domain field is exactly

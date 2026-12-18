@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"kedgr/internal/api"
+	"kedgr/internal/cloudflare"
 	"kedgr/internal/state"
 )
 
@@ -157,5 +159,48 @@ func TestAccessIntentsOfFailedFirstApplyDoNotBlockRemoval(t *testing.T) {
 				t.Errorf("%s wrote to Cloudflare: %q", tc.name, log)
 			}
 		})
+	}
+}
+
+// TestAccessReleaseOfMovedAdoptedAppIsPublic checks that an adopted application that no longer covers its hostname is
+// not promised to control access there: the hostname becomes public once its guard comes off.
+func TestAccessReleaseOfMovedAdoptedAppIsPublic(t *testing.T) {
+	f := newIngressFixture(t)
+	f.applyIngress("ingress", ingressManifest(t, ""))
+	w := &accessWorld{t: t, f: f}
+	w.otp()
+	manual := w.policy("manual", emailRule("a@example.com"))
+	adopted := w.app("manual adopt", accessHost, "168h", manual.ID)
+	decl := accessDecl(`{"family":{"emails":["a@example.com"]}}`, "")
+	if op := f.deploy("adopt", "api", apiFirst, protectedManifest(t, decl, imageApp("api", "family", accessHost))); op.State != "succeeded" {
+		t.Fatalf("deploy %s: %s", op.State, op.Err)
+	}
+	if rows, _, _ := accessRows(t, f.store); len(rows) != 1 || rows[0].Created || rows[0].AppID != adopted.ID {
+		t.Fatalf("application rows %+v, want the adopted one", rows)
+	}
+	public := func(t *testing.T) string {
+		t.Helper()
+		p := f.planOf(api.DeployRequest{Kind: "ingress", Manifest: protectedManifest(t, decl, imageApp("api", "", accessHost))})
+		if p.Ingress == nil {
+			t.Fatalf("ingress preview %+v", p)
+		}
+		for _, ch := range p.Ingress.Changes {
+			if ch.Hostname == accessHost {
+				return ch.Access
+			}
+		}
+		t.Fatalf("no change for %s: %+v", accessHost, p.Ingress.Changes)
+		return ""
+	}
+	if got := public(t); !strings.Contains(got, "still controls access") {
+		t.Fatalf("release of the covering application %q", got)
+	}
+	spec := adopted.AccessAppSpec
+	spec.Destinations = []cloudflare.AccessDestination{{Type: "public", URI: "elsewhere.example.com"}}
+	if _, err := f.api.UpdateAccessApp(t.Context(), ingressAccount, adopted.ID, spec); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := public(t), accessHost+" becomes public; its adopted Access application no longer covers it"; got != want {
+		t.Errorf("release of the moved application %q, want %q", got, want)
 	}
 }
