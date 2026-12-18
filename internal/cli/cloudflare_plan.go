@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -549,9 +548,7 @@ func decideManagedCloudflareAction(ctx context.Context, client *cloudflare.Clien
 		if errors.Is(err, cloudflare.ErrAuthRejected) || errors.Is(err, cloudflare.ErrPermissionRefused) {
 			return "", nil, false, fmt.Errorf("Cloudflare token inspection failed: %w", err)
 		}
-		var apiErr *cloudflare.APIError
-		isNotFound := errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
-		if isNotFound || !recordedMatches || agentHardFail {
+		if !recordedMatches || agentHardFail {
 			return "replace", nil, true, nil
 		}
 		return "unknown", nil, false, nil

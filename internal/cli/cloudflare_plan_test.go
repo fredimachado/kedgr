@@ -771,13 +771,33 @@ apps:
 		t.Fatalf("malformed provider token lookup: got Action=%q, want unknown", plan.Action)
 	}
 
-	// Affirmative 404 (token absent on provider) still recommends replace.
+	// HTTP 404 (including routing error 7003) with healthy agent checks must yield Action=unknown, never replace.
 	plan2, err := planCloudflareConnection(context.Background(), target, flags)
 	if err != nil {
-		t.Fatalf("planCloudflareConnection (absent): %v", err)
+		t.Fatalf("planCloudflareConnection (404 + healthy checks): %v", err)
 	}
-	if plan2.Action != "replace" {
-		t.Fatalf("absent provider token (404): got Action=%q, want replace", plan2.Action)
+	if plan2.Action != "unknown" {
+		t.Fatalf("404 token lookup with healthy checks: got Action=%q, want unknown", plan2.Action)
+	}
+
+	// HTTP 404 combined with failed agent checks provides affirmative breakage evidence -> replace.
+	managedAgent.mu.Lock()
+	managedAgent.credential.Checks = []cloudflare.CapabilityCheck{
+		{Kind: "verify", ResourceID: "tok-existing", State: "refused"},
+		{Kind: "tunnel", ResourceID: "acct-shop", State: "refused"},
+		{Kind: "zone", ResourceID: zID, State: "refused"},
+	}
+	managedAgent.mu.Unlock()
+	failedTarget, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", flags)
+	if err != nil {
+		t.Fatalf("resolveCloudflareTarget (failed checks): %v", err)
+	}
+	plan3, err := planCloudflareConnection(context.Background(), failedTarget, flags)
+	if err != nil {
+		t.Fatalf("planCloudflareConnection (404 + failed checks): %v", err)
+	}
+	if plan3.Action != "replace" {
+		t.Fatalf("404 token lookup with failed agent checks: got Action=%q, want replace", plan3.Action)
 	}
 }
 
