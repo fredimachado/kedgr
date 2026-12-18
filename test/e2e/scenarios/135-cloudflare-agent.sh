@@ -1,0 +1,464 @@
+#!/bin/bash
+# 135-cloudflare-agent exercises the agent-side managed Cloudflare credential
+# status route, strict dry-run and approval replay, deleted-candidate and stale
+# revision refusals, restart, key rotation and state-backup/restore.
+set -uo pipefail
+. "$(dirname "$0")/../lib.sh"
+umask 077
+
+nonce=$(openssl rand -hex 6)
+account="acct-$nonce"
+client_id="kedgr-e2e-client-$nonce"
+work=$(mktemp -d "$RUN/cf-agent.XXXXXX")
+manual_file="$work/manual-token"
+cf_pid="$RUN/fakecloudflare-135.pid"
+cf_log="$LOG/fakecloudflare-135.log"
+URL="http://$AGENT_LISTEN/v1/projects/$PROJECT/environments/$ENVN"
+fake_started=
+agent_changed=
+state_moved=
+
+die() { fail "$1" "${2:-}"; finish; }
+
+cleanup() {
+  local code=$?
+  if [ -n "$state_moved" ] && [ -d "$RUN/state.live" ]; then
+    stop_agent || true
+    rm -rf "$RUN/state"
+    mv "$RUN/state.live" "$RUN/state" || true
+  fi
+  if [ -n "$fake_started" ]; then
+    stop_proc "$cf_pid" "$CF_BIN" || true
+  fi
+  if [ -n "$agent_changed" ]; then
+    stop_agent || true
+    write_agent_config || true
+    start_agent >/dev/null 2>&1 || true
+  fi
+  rm -rf "$work"
+  exit "$code"
+}
+trap cleanup EXIT
+
+# Helper: call the agent HTTP API with a private request file (optional) and write response to $work/resp.json.
+api_call() {
+  local token=$1 method=$2 path=$3 body_file=${4:-}
+  if [ -n "$body_file" ]; then
+    curl_local -o "$work/resp.json" -w '%{http_code}' -X "$method" \
+      -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+      --data-binary "@$body_file" "$URL/$path"
+  else
+    curl_local -o "$work/resp.json" -w '%{http_code}' -X "$method" \
+      -H "Authorization: Bearer $token" "$URL/$path"
+  fi
+}
+
+# 1. Start fake Cloudflare, seed a manual secret, downgrade isolated state to preceding schema v33,
+#    configure validated loopback cloudflare_api_url + protected environment, and restart the ordinary agent.
+openssl rand -hex 24 > "$manual_file"
+manual_secret=$(cat "$manual_file")
+spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$account" -token-file "$manual_file" -zones example.com
+fake_started=1
+serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
+wait_for 'fake Cloudflare serving line' grep -Eq "$serving" "$cf_log" || die 'start fake Cloudflare'
+addr=$(sed -En "s/$serving/\1/p" "$cf_log")
+pass "fake Cloudflare listening on $addr"
+
+out=$(adm secret set CF_TOKEN < "$manual_file" 2>&1); code=$?
+expect_code "seed manual CF_TOKEN" 0 "$code" "$out"
+
+stop_agent || die "stop agent before schema v33 setup"
+python3 - "$RUN/state/state.db" <<'PY' || die "downgrade isolated state to schema v33"
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+con.execute("DROP TABLE IF EXISTS cloudflare_credentials")
+con.execute("PRAGMA user_version = 33")
+con.commit()
+v = con.execute("PRAGMA user_version").fetchone()[0]
+con.close()
+assert v == 33, f"expected user_version 33, got {v}"
+PY
+pass "isolated state prepared at preceding schema v33 with manual CF_TOKEN"
+
+agent_changed=1
+jq --arg url "http://$addr/client/v4" --arg p "$PROJECT" --arg e "$ENVN" \
+  '.cloudflare_api_url = $url | .environments |= map(if .project == $p and .environment == $e then .protected = true else . end)' \
+  "$RUN/agent.json" > "$RUN/agent.json.new" || die "update agent.json"
+chmod 600 "$RUN/agent.json.new"
+mv -f "$RUN/agent.json.new" "$RUN/agent.json"
+start_agent >/dev/null 2>&1 || die "start ordinary agent on v33 state"
+
+migrated_ver=$(python3 - "$RUN/state/state.db" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+v = con.execute("PRAGMA user_version").fetchone()[0]
+con.close()
+print(v)
+PY
+)
+expect_eq "agent migrated isolated state to schema v34" "34" "$migrated_ver"
+
+# 2. Query GET cloudflare/credential with read, deploy and admin tokens. Only admin succeeds; original secret stays manual.
+read_token=$(api_token cf-read --scope read) || die "create read token"
+deploy_token=$(api_token cf-deploy --scope deploy) || die "create deploy token"
+
+status=$(api_call "$read_token" GET "cloudflare/credential?name=CF_TOKEN")
+expect_eq "read token refused on cloudflare/credential" 403 "$status"
+expect_not_contains "read refusal contains no manual secret" "$(cat "$work/resp.json")" "$manual_secret"
+
+status=$(api_call "$deploy_token" GET "cloudflare/credential?name=CF_TOKEN")
+expect_eq "deploy token refused on cloudflare/credential" 403 "$status"
+expect_not_contains "deploy refusal contains no manual secret" "$(cat "$work/resp.json")" "$manual_secret"
+
+status=$(api_call "$KEDGR_ADMIN_TOKEN" GET "cloudflare/credential?name=CF_TOKEN")
+expect_eq "admin token succeeds on cloudflare/credential" 200 "$status"
+expect_not_contains "manual status contains no manual secret" "$(cat "$work/resp.json")" "$manual_secret"
+if jq -e --arg p "$PROJECT" --arg e "$ENVN" \
+  '.project == $p and .environment == $e and .mode == "manual" and .secret_name == "CF_TOKEN" and .revision == 0 and .current == null and .previous == null' \
+  "$work/resp.json" >/dev/null; then
+  pass "original secret remains external (manual mode, revision 0)"
+else
+  fail "original secret remains external" "$(cat "$work/resp.json")"
+fi
+
+# Helper: authorize against fakecloudflare OAuth and mint synthetic child tokens into private files under $work.
+python3 - "$addr" "$account" "$client_id" "$work" <<'PY' || die "mint synthetic child tokens via fakecloudflare OAuth"
+import base64, hashlib, json, os, sys, urllib.parse, urllib.request
+
+addr, account, client_id, work = sys.argv[1:5]
+base = f"http://{addr}"
+scopes = [
+    "account-settings.read",
+    "zone.read",
+    "account-api-tokens.write",
+    "argotunnel.write",
+    "dns.write",
+    "offline_access",
+]
+redirect_uri = "http://127.0.0.1:43210/callback"
+
+def req(method, path, data=None, headers=None, follow=True):
+    hdrs = headers or {}
+    if isinstance(data, (dict, list)):
+        data = json.dumps(data).encode()
+        hdrs.setdefault("Content-Type", "application/json")
+    r = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if follow else urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+    try:
+        with opener.open(r, timeout=10) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+st, _, body = req("POST", "/_fake/oauth", {
+    "client_id": client_id,
+    "redirect_uri": redirect_uri,
+    "grant_id": "grant-e2e-1",
+    "scopes": scopes,
+    "accounts": [account],
+})
+assert st == 200, f"configure oauth failed: {st} {body}"
+
+verifier = "e2e-pkce-verifier-" + "x" * 40
+challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+q = urllib.parse.urlencode({
+    "client_id": client_id,
+    "response_type": "code",
+    "redirect_uri": redirect_uri,
+    "scope": " ".join(scopes),
+    "state": "e2e-state",
+    "code_challenge_method": "S256",
+    "code_challenge": challenge,
+})
+st, hdrs, _ = req("GET", "/oauth2/auth?" + q, follow=False)
+assert st == 302, f"authorize status {st}"
+code = urllib.parse.parse_qs(urllib.parse.urlparse(hdrs["Location"]).query)["code"][0]
+
+form = urllib.parse.urlencode({
+    "grant_type": "authorization_code",
+    "client_id": client_id,
+    "redirect_uri": redirect_uri,
+    "code": code,
+    "code_verifier": verifier,
+}).encode()
+st, _, body = req("POST", "/oauth2/token", data=form, headers={"Content-Type": "application/x-www-form-urlencoded"})
+assert st == 200, f"token exchange failed: {st} {body}"
+oauth_access = json.loads(body)["access_token"]
+with open(os.path.join(work, "oauth.token"), "w") as f:
+    f.write(oauth_access)
+
+auth_hdr = {"Authorization": "Bearer " + oauth_access}
+st, _, body = req("GET", f"/client/v4/accounts/{account}/tokens/permission_groups", headers=auth_hdr)
+assert st == 200, f"permission_groups failed: {st} {body}"
+groups = json.loads(body)["result"]
+def find_group(name, scope):
+    matches = [g["id"] for g in groups if g["name"] == name and scope in g.get("scopes", [])]
+    assert len(matches) == 1, f"{name}/{scope}: {matches}"
+    return matches[0]
+g_tunnel = find_group("Cloudflare Tunnel Write", "com.cloudflare.api.account")
+g_dns = find_group("DNS Write", "com.cloudflare.api.account.zone")
+g_zone = find_group("Zone Read", "com.cloudflare.api.account.zone")
+
+st, _, body = req("GET", f"/client/v4/zones?account.id={account}", headers=auth_hdr)
+assert st == 200, f"zones failed: {st} {body}"
+zones = json.loads(body)["result"]
+zone_id = [z["id"] for z in zones if z["name"] == "example.com"][0]
+
+def mint_child(tag, name, expected_rev, attempt_id, dry_run=False):
+    st, _, body = req("POST", f"/client/v4/accounts/{account}/tokens", data={
+        "name": name,
+        "expires_on": "2027-06-01T00:00:00Z",
+        "policies": [
+            {
+                "effect": "allow",
+                "resources": {f"com.cloudflare.api.account.{account}": "*"},
+                "permission_groups": [{"id": g_tunnel}],
+            },
+            {
+                "effect": "allow",
+                "resources": {f"com.cloudflare.api.account.zone.{zone_id}": "*"},
+                "permission_groups": [{"id": g_dns}, {"id": g_zone}],
+            },
+        ],
+    }, headers=auth_hdr)
+    assert st == 200, f"create token {tag} failed: {st} {body}"
+    res = json.loads(body)["result"]
+    tok_id = res["id"]
+    tok_val = res["value"]
+    meta = {
+        "id": tok_id,
+        "name": res["name"],
+        "account_id": account,
+        "client_id": client_id,
+        "zone_ids": [zone_id],
+        "policy": {
+            "account_id": account,
+            "policies": [
+                {"resource": f"com.cloudflare.api.account.{account}", "group_ids": [g_tunnel]},
+                {"resource": f"com.cloudflare.api.account.zone.{zone_id}", "group_ids": sorted([g_dns, g_zone])},
+            ],
+        },
+        "expires_at": "2027-06-01T00:00:00Z",
+        "created_at": res["issued_on"],
+    }
+    payload = {
+        "name": "CF_TOKEN",
+        "value": tok_val,
+        "cloudflare": {
+            "action": "install",
+            "expected_revision": expected_rev,
+            "attempt_id": attempt_id,
+            "candidate": meta,
+        },
+    }
+    with open(os.path.join(work, f"{tag}.id"), "w") as f:
+        f.write(tok_id)
+    with open(os.path.join(work, f"{tag}.secret"), "w") as f:
+        f.write(tok_val)
+    with open(os.path.join(work, f"{tag}.json"), "w") as f:
+        json.dump(payload, f)
+    if dry_run:
+        dry_payload = dict(payload, dry_run=True)
+        with open(os.path.join(work, f"{tag}-dry.json"), "w") as f:
+            json.dump(dry_payload, f)
+
+mint_child("child1", "kedgr-e2e-child-1", 0, "att-e2e-1", dry_run=True)
+mint_child("child2", "kedgr-e2e-child-2", 1, "att-e2e-2")
+mint_child("child3", "kedgr-e2e-child-3", 0, "att-e2e-stale")
+PY
+
+child1_id=$(cat "$work/child1.id")
+child1_secret=$(cat "$work/child1.secret")
+child2_id=$(cat "$work/child2.id")
+child2_secret=$(cat "$work/child2.secret")
+child3_secret=$(cat "$work/child3.secret")
+oauth_access=$(cat "$work/oauth.token")
+
+# 3. Submit synthetic managed dry run through POST secrets using private request file.
+status=$(api_call "$KEDGR_ADMIN_TOKEN" POST "secrets" "$work/child1-dry.json")
+expect_eq "managed dry run returns 200" 200 "$status"
+expect_not_contains "dry run contains no candidate value" "$(cat "$work/resp.json")" "$child1_secret"
+expect_not_contains "dry run contains no manual value" "$(cat "$work/resp.json")" "$manual_secret"
+if jq -e --arg id "$child1_id" --arg acct "$account" \
+  '.action == "secret set" and .name == "CF_TOKEN" and .exists == true and
+   .cloudflare.action == "install" and .cloudflare.expected_revision == 0 and
+   .cloudflare.account_id == $acct and .cloudflare.candidate.id == $id and
+   .cloudflare.policy_diff.changed == true' "$work/resp.json" >/dev/null; then
+  pass "managed dry run returns typed non-secret plan"
+else
+  fail "managed dry run plan mismatch" "$(cat "$work/resp.json")"
+fi
+
+# 4. Submit the same installation with a protected agent token -> 202 held approval, active credential unchanged, zero provider DELETEs.
+make_ciadmin || die "make agent admin token"
+status=$(api_call "$KEDGR_CIADMIN_TOKEN" POST "secrets" "$work/child1.json")
+expect_eq "protected agent install is held with 202" 202 "$status"
+expect_not_contains "held response contains no candidate value" "$(cat "$work/resp.json")" "$child1_secret"
+approval_id=$(jq -er '.approval_id' "$work/resp.json") || die "read held approval ID" "$(cat "$work/resp.json")"
+if jq -e --arg id "$child1_id" \
+  '.plan.action == "secret set" and .plan.cloudflare.action == "install" and .plan.cloudflare.candidate.id == $id and .plan.cloudflare.policy_diff.changed == true' \
+  "$work/resp.json" >/dev/null; then
+  pass "held approval carries typed Cloudflare plan"
+else
+  fail "held approval plan mismatch" "$(cat "$work/resp.json")"
+fi
+
+status=$(api_call "$KEDGR_ADMIN_TOKEN" GET "cloudflare/credential?name=CF_TOKEN")
+expect_eq "status while held returns 200" 200 "$status"
+if jq -e '.mode == "manual" and .revision == 0 and .current == null' "$work/resp.json" >/dev/null; then
+  pass "active credential unchanged while held"
+else
+  fail "active credential changed while held" "$(cat "$work/resp.json")"
+fi
+
+calls_json=$(curl_local -f "http://$addr/_fake/calls") || die "read fake calls"
+if jq -e 'all(.[]; .Method != "DELETE")' <<<"$calls_json" >/dev/null; then
+  pass "zero provider DELETE calls occurred while held"
+else
+  fail "unexpected provider DELETE while held" "$calls_json"
+fi
+
+# 5. Approve installation -> commits value + metadata + agent readback in one approval (no second approval).
+out=$(adm approve "$approval_id" --json 2>&1); code=$?
+expect_code "approve managed Cloudflare install exits 0" 0 "$code" "$out"
+expect_not_contains "approve output contains no candidate value" "$out" "$child1_secret"
+if jq -e --arg id "$child1_id" \
+  '.ok == true and .cloudflare.revision == 1 and .cloudflare.attempt_id == "att-e2e-1" and
+   .cloudflare.token_id == $id and (.cloudflare.checks | length >= 3) and
+   all(.cloudflare.checks[]; .state == "ok")' <<<"$out" >/dev/null; then
+  pass "approval returned verified managed receipt"
+else
+  fail "approval receipt mismatch" "$out"
+fi
+
+status=$(api_call "$KEDGR_ADMIN_TOKEN" GET "approvals?status=pending")
+expect_eq "pending approvals query returns 200" 200 "$status"
+expect_eq "no second installation approval was created" "0" "$(jq 'length' "$work/resp.json")"
+
+status=$(api_call "$KEDGR_ADMIN_TOKEN" GET "cloudflare/credential")
+expect_eq "managed status after approve returns 200" 200 "$status"
+expect_not_contains "managed status contains no candidate value" "$(cat "$work/resp.json")" "$child1_secret"
+if jq -e --arg id "$child1_id" \
+  '.mode == "managed" and .secret_name == "CF_TOKEN" and .revision == 1 and
+   .current.id == $id and .previous == null and (.checks | length >= 3) and
+   all(.checks[]; .state == "ok")' "$work/resp.json" >/dev/null; then
+  pass "managed credential verified through status after approval"
+else
+  fail "managed status after approval mismatch" "$(cat "$work/resp.json")"
+fi
+
+# 6. Repeat with a candidate deleted before approval AND a stale revision; both must refuse writes.
+status=$(api_call "$KEDGR_CIADMIN_TOKEN" POST "secrets" "$work/child2.json")
+expect_eq "second install held with 202" 202 "$status"
+del_approval_id=$(jq -er '.approval_id' "$work/resp.json") || die "read second held approval ID" "$(cat "$work/resp.json")"
+
+del_code=$(curl_local -o /dev/null -w '%{http_code}' -X DELETE \
+  -H "Authorization: Bearer $oauth_access" \
+  "http://$addr/client/v4/accounts/$account/tokens/$child2_id")
+expect_eq "delete candidate 2 at fake Cloudflare before approval" 200 "$del_code"
+
+status=$(api_call "$KEDGR_ADMIN_TOKEN" POST "approvals/$del_approval_id/approve")
+expect_eq "approval of deleted candidate is refused" 400 "$status"
+expect_not_contains "deleted-candidate refusal contains no secret" "$(cat "$work/resp.json")" "$child2_secret"
+
+status=$(api_call "$KEDGR_ADMIN_TOKEN" POST "secrets" "$work/child3.json")
+expect_eq "stale revision install is refused with 409" 409 "$status"
+expect_not_contains "stale-revision refusal contains no secret" "$(cat "$work/resp.json")" "$child3_secret"
+
+status=$(api_call "$KEDGR_ADMIN_TOKEN" GET "cloudflare/credential")
+expect_eq "status after refused writes returns 200" 200 "$status"
+if jq -e --arg id "$child1_id" '.mode == "managed" and .revision == 1 and .current.id == $id and .previous == null' "$work/resp.json" >/dev/null; then
+  pass "refused deleted-candidate and stale-revision writes preserved revision 1"
+else
+  fail "state changed after refused writes" "$(cat "$work/resp.json")"
+fi
+
+# 7. Restart agent, rotate state key, and exercise state-backup/restore; verify identity via status without printing credential.
+stop_agent || die "stop agent for restart"
+start_agent >/dev/null 2>&1 || die "restart agent"
+
+status=$(api_call "$KEDGR_ADMIN_TOKEN" GET "cloudflare/credential")
+expect_eq "status after restart returns 200" 200 "$status"
+expect_not_contains "post-restart status contains no credential" "$(cat "$work/resp.json")" "$child1_secret"
+if jq -e --arg id "$child1_id" '.mode == "managed" and .revision == 1 and .current.id == $id and all(.checks[]; .state == "ok")' "$work/resp.json" >/dev/null; then
+  pass "managed identity survived agent restart"
+else
+  fail "managed identity after restart" "$(cat "$work/resp.json")"
+fi
+
+{
+  base_manifest
+  cat <<YML
+destinations:
+  offsite:
+    type: s3
+    endpoint: http://$S3_LISTEN
+    bucket: $S3_BUCKET
+    region: us-east-1
+    access_key_secret: S3_ACCESS_KEY
+    secret_key_secret: S3_SECRET_KEY
+state_backup:
+  destination: offsite
+YML
+} | write_manifest
+out=$(printf 'AKIAE2ETESTACCESS' | adm secret set S3_ACCESS_KEY 2>&1); code=$?
+expect_code "store S3_ACCESS_KEY" 0 "$code" "$out"
+out=$(printf 'e2e-test-secret-key-0123456789' | adm secret set S3_SECRET_KEY 2>&1); code=$?
+expect_code "store S3_SECRET_KEY" 0 "$code" "$out"
+out=$(adm apply --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "apply state_backup destination settings" 0 "$code" "$out"
+
+old_key_sum=$(sha256sum "$RUN/state.key" | cut -d' ' -f1)
+out=$(adm key rotate 2>&1); code=$?
+expect_code "key rotate with managed Cloudflare credential" 0 "$code" "$out"
+expect_not_contains "key rotate prints no Cloudflare credential" "$out" "$child1_secret"
+new_key_sum=$(sha256sum "$RUN/state.key" | cut -d' ' -f1)
+if [ "$new_key_sum" != "$old_key_sum" ]; then
+  pass "state key rotated"
+else
+  fail "state key rotated" "key digest unchanged"
+fi
+
+status=$(api_call "$KEDGR_ADMIN_TOKEN" GET "cloudflare/credential")
+expect_eq "status after key rotate returns 200" 200 "$status"
+expect_not_contains "post-rotate status contains no credential" "$(cat "$work/resp.json")" "$child1_secret"
+if jq -e --arg id "$child1_id" '.mode == "managed" and .revision == 1 and .current.id == $id and all(.checks[]; .state == "ok")' "$work/resp.json" >/dev/null; then
+  pass "managed credential intact after key rotation"
+else
+  fail "managed credential after key rotation" "$(cat "$work/resp.json")"
+fi
+
+snap_json=$(adm state-backup --json 2>&1); code=$?
+expect_code "state-backup after key rotate" 0 "$code" "$snap_json"
+snap=$(jq -er '.key' <<<"$snap_json") || die "parse snapshot key" "$snap_json"
+wait_for "previous key removal after state-backup" test ! -e "$RUN/state.key.prev" || die "state.key.prev not removed"
+
+stop_agent || die "stop agent before state-restore"
+mv "$RUN/state" "$RUN/state.live" || die "move live state aside"
+state_moved=1
+out=$(KEDGR_S3_ACCESS_KEY=AKIAE2ETESTACCESS KEDGR_S3_SECRET_KEY=e2e-test-secret-key-0123456789 \
+  "$BIN" state-restore --project "$PROJECT" --endpoint "http://$S3_LISTEN" --bucket "$S3_BUCKET" \
+  --region us-east-1 --object "$snap" --out "$RUN/state" --key-file "$RUN/state.key" 2>&1); code=$?
+expect_code "state-restore with rotated key" 0 "$code" "$out"
+expect_not_contains "state-restore prints no Cloudflare credential" "$out" "$child1_secret"
+start_agent >/dev/null 2>&1 || die "start agent on restored state"
+rm -rf "$RUN/state.live"
+state_moved=
+
+status=$(api_call "$KEDGR_ADMIN_TOKEN" GET "cloudflare/credential")
+expect_eq "status after state-restore returns 200" 200 "$status"
+expect_not_contains "post-restore status contains no credential" "$(cat "$work/resp.json")" "$child1_secret"
+if jq -e --arg id "$child1_id" \
+  '.mode == "managed" and .secret_name == "CF_TOKEN" and .revision == 1 and
+   .current.id == $id and .previous == null and (.checks | length >= 3) and
+   all(.checks[]; .state == "ok")' "$work/resp.json" >/dev/null; then
+  pass "managed identity and checks verified after state-restore"
+else
+  fail "managed status after state-restore" "$(cat "$work/resp.json")"
+fi
+
+finish
