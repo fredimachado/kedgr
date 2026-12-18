@@ -1381,6 +1381,71 @@ func TestConnectUncertainPartialIDRequiresFullInventoryAndConsistentListing(t *t
 			t.Fatalf("deleted token %v despite conflicting listing and detail metadata (tok=%s)", deletes, tokID)
 		}
 	})
+
+	t.Run("listing with unsupported deny policy blocks cleanup even when detail matches attempt", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		zoneID := firstZoneID(t, fake, "acct-shop")
+		_, dir, attempt, policies := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zoneID)
+		tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID:     attempt.AccountID,
+			Name:          attempt.Name,
+			ProvisionerID: attempt.ClientID,
+			IssuedOn:      attempt.StartedAt.Format(time.RFC3339),
+			Policies:      policies,
+		})
+		if err := writeCloudflareAttempt(dir, attempt); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wrap the fake API server so GET /tokens (listing) returns a deny policy (which
+		// AccountTokens normalizes to an empty CredentialPolicy) while GET /tokens/{id}
+		// (detail) still returns the expected allow policy.
+		origRT, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstream := strings.TrimSuffix(origRT.APIBase, "/client/v4") + r.URL.RequestURI()
+			req, _ := http.NewRequestWithContext(r.Context(), r.Method, upstream, r.Body)
+			req.Header = r.Header.Clone()
+			resp, rErr := http.DefaultClient.Do(req)
+			if rErr != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			var body bytes.Buffer
+			_, _ = body.ReadFrom(resp.Body)
+			outBody := body.Bytes()
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens") {
+				outBody = bytes.ReplaceAll(outBody, []byte(`"effect":"allow"`), []byte(`"effect":"deny"`))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(outBody)
+		}))
+		t.Cleanup(proxy.Close)
+		prevProvider := cloudflareRuntimeProvider
+		t.Cleanup(func() { cloudflareRuntimeProvider = prevProvider })
+		cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+			rt := origRT
+			rt.APIBase = proxy.URL + "/client/v4"
+			return rt, nil
+		}
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("unsupported listing policy exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("deleted token %v despite unsupported deny policy in listing (tok=%s)", deletes, tokID)
+		}
+	})
 }
 
 func TestConnectReconcileValidatesApprovalIDAndStatusWithoutLeakingSecrets(t *testing.T) {

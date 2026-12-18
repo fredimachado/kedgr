@@ -502,8 +502,8 @@ func cloudflareListingMatchesDetail(listed, detail cloudflare.AccountToken) (boo
 	if !sameOptionalCloudflareTime(listed.ExpiresAt, detail.ExpiresAt) {
 		return false, "token listing expiry conflicts with token details"
 	}
-	if len(listed.Policy.Policies) > 0 && !listed.Policy.Equal(detail.Policy) {
-		return false, "token listing policy conflicts with token details"
+	if len(listed.Policy.Policies) == 0 || !listed.Policy.Equal(detail.Policy) {
+		return false, "token listing policy is missing, unsupported, or conflicts with token details"
 	}
 	return true, ""
 }
