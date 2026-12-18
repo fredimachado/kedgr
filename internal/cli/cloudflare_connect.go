@@ -124,7 +124,8 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "unconfirmed", "", cloudflareOutcome{}), err
 		}
 		if !yes {
-			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "unconfirmed", "", cloudflareOutcome{}), errors.New("Cloudflare connection cancelled")
+			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "unconfirmed", "", cloudflareOutcome{}),
+				errors.New("Cloudflare connection cancelled") //nolint:staticcheck // Cloudflare is a proper name.
 		}
 	}
 
@@ -141,7 +142,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	}
 	if identity.Scope != "admin" {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{}),
-			fmt.Errorf("Cloudflare credential management requires an admin token (current token has %s scope)", identity.Scope)
+			fmt.Errorf("Cloudflare credential management requires an admin token (current token has %s scope)", identity.Scope) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	freshStatus, err := agentclient.CloudflareCredential(ctx, agentHTTP, target.agent, plan.SecretName)
 	if err != nil {
@@ -226,14 +227,14 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	}
 	if createErr != nil {
 		if errors.Is(createErr, cloudflare.ErrCreationRefused) && !errors.Is(createErr, cloudflare.ErrCreationUncertain) {
-			_ = removeCloudflareAttempt(attemptDir, attempt.ID)
+			removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // The definite Cloudflare creation refusal determines the result.
 			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{}),
 				errors.New(redactCloudflareText("Cloudflare refused account token creation: "+createErr.Error(), secrets...))
 		}
 		if issued.Token.ID != "" {
 			attempt.TokenID = issued.Token.ID
 			attempt.Phase = cloudflareAttemptPhaseCreated
-			_ = cloudflareWriteAttempt(attemptDir, attempt)
+			cloudflareWriteAttempt(attemptDir, attempt) //nolint:errcheck // The uncertain creation error determines the result; the pre-POST attempt record already exists.
 		}
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "uncertain", "run kedgr cloudflare connect --resume to reconcile attempt "+attempt.ID, cloudflareOutcome{}),
 			errors.New(redactCloudflareText("Cloudflare account token creation outcome is uncertain: "+createErr.Error(), secrets...))
@@ -260,7 +261,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 
 	// Step 5: Deliver candidate to the agent via askAgent on POST secrets with typed body and redaction.
 	attempt.Phase = cloudflareAttemptPhaseInstall
-	_ = cloudflareWriteAttempt(attemptDir, attempt)
+	cloudflareWriteAttempt(attemptDir, attempt) //nolint:errcheck // The created attempt with TokenID is already durable; the install POST determines the result.
 
 	expectedRev := freshStatus.Revision
 	createdAt := issued.Token.IssuedAt
@@ -325,7 +326,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	case http.StatusOK:
 		if validCloudflareInstallReceipt(agentRes.Data, attempt.ID, issued.Token.ID, plan.Account.ID, plan.Required.ZoneIDs, freshStatus.Revision) {
 			// Step 9: Remove completed attempt only after the authoritative outcome is checked.
-			_ = removeCloudflareAttempt(attemptDir, attempt.ID)
+			removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // The verified installation receipt determines the connected outcome.
 			return cloudflareOutcome{
 				State:     "connected",
 				Action:    plan.Action,
@@ -375,7 +376,7 @@ func settleLostCloudflareInstall(
 ) (cloudflareOutcome, error) {
 	fresh, err := agentclient.CloudflareCredential(ctx, agentHTTP, target.agent, plan.SecretName)
 	if err == nil && statusConfirmsCloudflareInstall(fresh, target, plan, attempt, tokenID) {
-		_ = removeCloudflareAttempt(attemptDir, attempt.ID)
+		removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // The verified agent credential status determines the connected outcome.
 		return cloudflareOutcome{
 			State:     "connected",
 			Action:    plan.Action,

@@ -196,7 +196,7 @@ func cloudflareTokenName(project, env, suffix string) string {
 
 func writeCloudflareAttempt(dir string, attempt cloudflareAttempt) error {
 	if dir == "" {
-		return errors.New("Cloudflare attempt directory is required")
+		return errors.New("cloudflare attempt directory is required")
 	}
 	if attempt.Version == 0 {
 		attempt.Version = cloudflareAttemptVersion
@@ -208,7 +208,7 @@ func writeCloudflareAttempt(dir string, attempt cloudflareAttempt) error {
 		return errors.New("invalid Cloudflare attempt ID")
 	}
 	if attempt.TargetKey == "" || attempt.Project == "" || attempt.Environment == "" {
-		return errors.New("Cloudflare attempt requires target identity")
+		return errors.New("cloudflare attempt requires target identity")
 	}
 	if err := ensureAttemptDir(dir); err != nil {
 		return err
@@ -227,19 +227,19 @@ func writeCloudflareAttempt(dir string, attempt cloudflareAttempt) error {
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			_ = os.Remove(tmpName)
+			os.Remove(tmpName) //nolint:errcheck // The chmod, write, sync, close or rename error determines the result.
 		}
 	}()
 	if err := tmp.Chmod(0600); err != nil {
-		_ = tmp.Close()
+		tmp.Close() //nolint:errcheck // The chmod error determines the result.
 		return fmt.Errorf("protect Cloudflare attempt temp file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
+		tmp.Close() //nolint:errcheck // The write error determines the result.
 		return fmt.Errorf("write Cloudflare attempt: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
+		tmp.Close() //nolint:errcheck // The sync error determines the result.
 		return fmt.Errorf("sync Cloudflare attempt: %w", err)
 	}
 	if err := tmp.Close(); err != nil {

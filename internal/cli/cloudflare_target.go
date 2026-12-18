@@ -78,7 +78,7 @@ func resolveCloudflareTarget(ctx context.Context, command string, f cloudflareFl
 		return cloudflareTarget{}, fmt.Errorf("agent authentication check failed for %s/%s: %w", agentTarget.Project, agentTarget.Env, sanitizeAgentError(agentTarget, err))
 	}
 	if identity.Scope != "admin" {
-		return cloudflareTarget{}, fmt.Errorf("Cloudflare credential management requires an admin token (current token has %s scope)", identity.Scope)
+		return cloudflareTarget{}, fmt.Errorf("Cloudflare credential management requires an admin token (current token has %s scope)", identity.Scope) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	if loaded != nil {
 		if err := agentclient.CheckAgentVersion(ctx, client, agentTarget, *loaded.Manifest); err != nil {

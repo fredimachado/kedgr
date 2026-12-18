@@ -133,17 +133,17 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 			reason := "Cloudflare session is missing required permissions (" + strings.Join(missing, ", ") + "); run kedgr cloudflare login."
 			return incompleteCloudflarePlan(plan, cf.AccountID, reason, missing), nil
 		}
-		return cloudflarePlan{}, fmt.Errorf("Cloudflare session is missing required permissions (%s); run kedgr cloudflare login", strings.Join(missing, ", "))
+		return cloudflarePlan{}, fmt.Errorf("Cloudflare session is missing required permissions (%s); run kedgr cloudflare login", strings.Join(missing, ", ")) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 
 	client := cloudflareAPIClient(rt, grant.AccessToken)
 	accounts, err := client.Accounts(ctx)
 	if err != nil {
-		return cloudflarePlan{}, fmt.Errorf("Cloudflare account discovery failed: %w", err)
+		return cloudflarePlan{}, fmt.Errorf("Cloudflare account discovery failed: %w", err) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	allZones, err := discoverAllCloudflareZones(ctx, client, accounts)
 	if err != nil {
-		return cloudflarePlan{}, fmt.Errorf("Cloudflare zone discovery failed: %w", err)
+		return cloudflarePlan{}, fmt.Errorf("Cloudflare zone discovery failed: %w", err) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	discovery := cloudflare.Discovery{Accounts: accounts, Zones: allZones}
 
@@ -216,11 +216,11 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 
 	groups, err := client.PermissionGroups(ctx, account.ID)
 	if err != nil {
-		return cloudflarePlan{}, fmt.Errorf("Cloudflare permission-group discovery failed: %w", err)
+		return cloudflarePlan{}, fmt.Errorf("Cloudflare permission-group discovery failed: %w", err) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	policy, err := cloudflare.ResolvePolicy(account.ID, plan.Required, groups)
 	if err != nil {
-		return cloudflarePlan{}, fmt.Errorf("Cloudflare policy calculation failed: %w", err)
+		return cloudflarePlan{}, fmt.Errorf("Cloudflare policy calculation failed: %w", err) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	plan.Policy = policy
 
@@ -396,7 +396,7 @@ func resolveCloudflareAccountAndZones(discovery cloudflare.Discovery, fixedAccou
 	}
 	if fixedAccountID != "" {
 		if _, ok := accountByID[fixedAccountID]; !ok {
-			return cloudflare.Account{}, nil, fmt.Errorf("Cloudflare account %s is not accessible to the current Cloudflare session", fixedAccountID)
+			return cloudflare.Account{}, nil, fmt.Errorf("Cloudflare account %s is not accessible to the current Cloudflare session", fixedAccountID) //nolint:staticcheck // Cloudflare is a proper name.
 		}
 		eligible = map[string]bool{fixedAccountID: true}
 	}
@@ -546,7 +546,7 @@ func decideManagedCloudflareAction(ctx context.Context, client *cloudflare.Clien
 	liveTok, err := client.AccountToken(ctx, accountID, cur.ID)
 	if err != nil {
 		if errors.Is(err, cloudflare.ErrAuthRejected) || errors.Is(err, cloudflare.ErrPermissionRefused) {
-			return "", nil, false, fmt.Errorf("Cloudflare token inspection failed: %w", err)
+			return "", nil, false, fmt.Errorf("Cloudflare token inspection failed: %w", err) //nolint:staticcheck // Cloudflare is a proper name.
 		}
 		if !recordedMatches || agentHardFail {
 			return "replace", nil, true, nil

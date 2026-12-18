@@ -15,7 +15,7 @@ func cloudflareManifestSnippet(prep manifest.CloudflarePreparation, accountID st
 		return "", fmt.Errorf("invalid Cloudflare preparation target")
 	}
 	if !prep.MissingAccount && accountID != "" && accountID != prep.AccountID {
-		return "", fmt.Errorf("Cloudflare account conflicts with manifest")
+		return "", fmt.Errorf("Cloudflare account conflicts with manifest") //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	if !prep.MissingAccount && !prep.MissingSecret {
 		return "", nil
