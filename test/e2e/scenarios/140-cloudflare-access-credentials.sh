@@ -651,13 +651,26 @@ apps:
 YML
 
 # Interrupt Access cleanup mid-way by failing DELETE /access/apps with 500.
+writes7_before=$(curl_local -fsS "http://$addr/_fake/state" | jq '.writes | length') || die "count writes before step 7"
 curl_local -fsS -X POST -H 'Content-Type: application/json' \
   --data-binary "$(jq -nc --arg p "/accounts/$acct_id/access/apps" '{method:"DELETE",prefix:$p,status:500}')" \
   "http://$addr/_fake/fail" >/dev/null || die "inject DELETE /access/apps 500"
 code=0
 out7_clean=$("$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || code=$?
 [ "$code" -ne 0 ] || die "step 7 interrupted Access cleanup must fail" "$out7_clean"
+grep -Fq "Cloudflare Access update failed" <<<"$out7_clean" || die "step 7 missing fixed Access update failure diagnostic" "$out7_clean"
 curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die "clear step 7 fault"
+
+# Confirm the injected DELETE 500 actually ran and left the expected intermediate state:
+# tunnel guards removed, while Kedgr Access apps and policies remain pending cleanup.
+state7_mid=$(curl_local -fsS "http://$addr/_fake/state") || die "read fake state after step 7 interruption"
+jq -e --argjson from "$writes7_before" --arg pfx "/accounts/$acct_id/access/apps/" --arg priv "$priv_host" --arg adm "$admin_host" '
+  any(.writes[$from:][]; .kind=="injected_failure" and .method=="DELETE" and (.path | startswith($pfx)) and .target=="HTTP 500")
+  and ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$priv and (.originRequest.access.required // false) == false)] | length) == 1
+  and ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$adm and (.originRequest.access.required // false) == false)] | length) == 1
+  and ([.access_apps[]? | select(.name | startswith("kedgr:"))] | length) == 2
+  and ([.access_policies[]? | select(.name | startswith("kedgr:"))] | length) >= 1
+' <<<"$state7_mid" >/dev/null || die "step 7 did not hit injected DELETE 500 or left unexpected intermediate state" "$state7_mid"
 
 st7=$("$CF_CLI_BIN" cloudflare status --context "$dns_proj/$dns_env" --config "$cfg" --json) || die "read step 7 status"
 jq -e '.access_outstanding==true and ((.dependencies // []) | index("access") != null)' <<<"$st7" >/dev/null || die "step 7 status missing outstanding access dependency" "$st7"
@@ -720,13 +733,25 @@ out9_dep=$("$BIN" deploy web --version v1 --project "$nodns_proj" -e "$nodns_env
 nodns_deployed=1
 
 # Fault POST /access/apps with 500 to exercise protected recovery after logout, then clear and retry.
+writes9_before=$(curl_local -fsS "http://$addr/_fake/state" | jq '.writes | length') || die "count writes before step 9"
 curl_local -fsS -X POST -H 'Content-Type: application/json' \
   --data-binary "$(jq -nc --arg p "/accounts/$acct_id/access/apps" '{method:"POST",prefix:$p,status:500}')" \
   "http://$addr/_fake/fail" >/dev/null || die "inject step 9 POST /access/apps 500"
 code=0
 out9_fail=$("$BIN" ingress apply --project "$nodns_proj" -e "$nodns_env" --config "$cfg" --manifest-dir "$nodns_dir/.kedgr" 2>&1) || code=$?
 [ "$code" -ne 0 ] || die "step 9 faulted protected ingress apply must fail" "$out9_fail"
+grep -Fq "Cloudflare Access update failed" <<<"$out9_fail" || die "step 9 missing fixed Access update failure diagnostic" "$out9_fail"
 curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die "clear step 9 fault"
+
+# Confirm the injected POST 500 actually ran and left the expected intermediate state:
+# Kedgr policy created, while zero Access app and zero unprotected tunnel rule exist for nodns_host.
+state9_mid=$(curl_local -fsS "http://$addr/_fake/state") || die "read fake state after step 9 fault"
+jq -e --argjson from "$writes9_before" --arg path "/accounts/$acct_id/access/apps" --arg h "$nodns_host" '
+  any(.writes[$from:][]; .kind=="injected_failure" and .method=="POST" and .path==$path and .target=="HTTP 500")
+  and ([.access_policies[]? | select(.name | startswith("kedgr:"))] | length) >= 1
+  and ([.access_apps[]? | select(.destinations[0].uri==$h)] | length) == 0
+  and ([.configs[]?.ingress[]? | select(.hostname==$h)] | length) == 0
+' <<<"$state9_mid" >/dev/null || die "step 9 did not hit injected POST 500 or left unexpected intermediate state" "$state9_mid"
 
 out9_ok=$("$BIN" ingress apply --project "$nodns_proj" -e "$nodns_env" --config "$cfg" --manifest-dir "$nodns_dir/.kedgr" 2>&1) || die "step 9 post-logout recovery ingress apply failed" "$out9_ok"
 state9=$(curl_local -fsS "http://$addr/_fake/state") || die "read fake state after step 9"
