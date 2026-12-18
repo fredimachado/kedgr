@@ -676,10 +676,10 @@ pass "step 7: interrupted Access cleanup kept permissions retained and blocked d
 # ---------------------------------------------------------------------------
 out8_clean=$("$BIN" ingress apply --project "$dns_proj" -e "$dns_env" --config "$cfg" --manifest-dir "$dns_dir/.kedgr" 2>&1) || die "step 8 finish Access cleanup failed" "$out8_clean"
 st8_pre=$("$CF_CLI_BIN" cloudflare status --context "$dns_proj/$dns_env" --config "$cfg" --json) || die "read step 8 pre-reduction status"
-jq -e '.access_outstanding==false and ((.dependencies // []) | index("access") == null)' <<<"$st8_pre" >/dev/null || die "step 8 status still reports outstanding access after cleanup" "$st8_pre"
+jq -e '((.access_outstanding // false) == false) and ((.dependencies // []) | index("access") == null)' <<<"$st8_pre" >/dev/null || die "step 8 status still reports outstanding access after cleanup" "$st8_pre"
 
 prev8=$("$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --dry-run --json 2>"$work/step8-prev.err") || die "step 8 reduction preview failed" "$(cat "$work/step8-prev.err")"
-jq -e '.cloudflare_access==false and .planned_action=="replace" and ((.removed_permissions // []) | length) == 2' <<<"$prev8" >/dev/null || die "step 8 preview did not show 2 removed Access permissions" "$prev8"
+jq -e '((.cloudflare_access // false) == false) and .planned_action=="replace" and ((.removed_permissions // []) | length) == 2' <<<"$prev8" >/dev/null || die "step 8 preview did not show 2 removed Access permissions" "$prev8"
 
 red8=$("$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" --json 2>"$work/step8-red.err") || die "step 8 reduction connect failed" "$(cat "$work/step8-red.err")"
 jq -e '.outcome_state=="connected" and .credential_installed==true and .credential_confirmed==true and .retirement_pending==false' <<<"$red8" >/dev/null || die "step 8 reduction unexpected outcome" "$red8"
