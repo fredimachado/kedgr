@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1029,11 +1032,13 @@ apps:
 
 type unavailableTestStore struct{}
 
-func (unavailableTestStore) Get(credstore.Key) (string, error)    { return "", credstore.ErrUnavailable }
-func (unavailableTestStore) Set(credstore.Key, string) error      { return credstore.ErrUnavailable }
-func (unavailableTestStore) Delete(credstore.Key) (bool, error)   { return false, credstore.ErrUnavailable }
-func (unavailableTestStore) Name() string                         { return "unavailable test store" }
-func (unavailableTestStore) Persistent() bool                     { return false }
+func (unavailableTestStore) Get(credstore.Key) (string, error) { return "", credstore.ErrUnavailable }
+func (unavailableTestStore) Set(credstore.Key, string) error   { return credstore.ErrUnavailable }
+func (unavailableTestStore) Delete(credstore.Key) (bool, error) {
+	return false, credstore.ErrUnavailable
+}
+func (unavailableTestStore) Name() string     { return "unavailable test store" }
+func (unavailableTestStore) Persistent() bool { return false }
 
 func TestCloudflarePlanCarriesVerifiedExpiryAndDistinguishesUnknown(t *testing.T) {
 	t.Setenv("KEDGR_ENV", "")
@@ -1186,5 +1191,36 @@ apps:
 	}
 	if preview.ExpiryState != "unknown" || preview.PlannedExpiry != nil {
 		t.Fatalf("unknown probe JSON expiry = %v state=%q, want nil state=unknown", preview.PlannedExpiry, preview.ExpiryState)
+	}
+}
+
+func TestCloudflareLogoutNeverDispatchesRemoteStatus(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "cloudflare_session.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse cloudflare_session.go: %v", err)
+	}
+	found := false
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "runCloudflareLogout" {
+			continue
+		}
+		found = true
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				if id.Name == "runCloudflareRemoteStatus" || id.Name == "recordSelectionVisits" {
+					t.Errorf("runCloudflareLogout must not reference %s", id.Name)
+				}
+			}
+			return true
+		})
+	}
+	if !found {
+		t.Fatal("runCloudflareLogout not found in cloudflare_session.go")
+	}
+	code, _, _ := runCLI("cloudflare", "logout", "--context", "shop/prod")
+	if code != 2 {
+		t.Fatalf("cloudflare logout --context exit=%d, want 2", code)
 	}
 }

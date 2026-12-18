@@ -209,14 +209,9 @@ func runCloudflareLogout(args []string, out, errout io.Writer) (code int) {
 	if fset.Parse(args) != nil {
 		return 2
 	}
-	recordSelectionVisits(fset, &opts.selection)
 	if fset.NArg() != 0 {
 		fmt.Fprintln(errout, usageLine)
 		return 2
-	}
-
-	if len(opts.selection.contexts) != 0 || opts.selection.envGiven || opts.selection.projectGiven {
-		return runCloudflareRemoteStatus(opts, usageLine, out, errout)
 	}
 
 	mgr, err := cloudflareSessionProvider()
