@@ -147,13 +147,19 @@ func (c *Client) CreateAccountToken(ctx context.Context, spec TokenSpec) (Issued
 	if err := c.call(callCtx, http.MethodPost, accountPath(accountID)+"/tokens", nil, reqBody, &res); err != nil {
 		return IssuedToken{}, classifyCreateError(err)
 	}
-	if _, err := decodeStrictObject(res.raw); err != nil {
+	partial, objErr := extractPartialIssued(res.raw, c.Token)
+	if objErr != nil {
 		return IssuedToken{}, fmt.Errorf("%w: %w", ErrCreationUncertain, ErrInvalidProviderData)
 	}
 
 	created, value, err := parseAccountToken(accountID, res.raw, true, true)
 	if err != nil {
-		return IssuedToken{}, err
+		return partial, fmt.Errorf("%w: %w", ErrCreationUncertain, err)
+	}
+	if value != c.Token {
+		partial = IssuedToken{Token: created, Value: value}
+	} else {
+		partial = IssuedToken{Token: created}
 	}
 	if created.Name != spec.Name ||
 		created.Status != "active" ||
@@ -161,22 +167,22 @@ func (c *Client) CreateAccountToken(ctx context.Context, spec TokenSpec) (Issued
 		value == c.Token ||
 		!sameOptionalTime(created.ExpiresAt, wantExpiry) ||
 		!created.Policy.Equal(wantPolicy) {
-		return IssuedToken{}, ErrInvalidProviderData
+		return partial, fmt.Errorf("%w: %w", ErrCreationUncertain, ErrInvalidProviderData)
 	}
 
 	fetched, err := c.AccountToken(ctx, accountID, created.ID)
 	if err != nil {
-		return IssuedToken{}, err
+		return partial, fmt.Errorf("%w: %w", ErrCreationUncertain, err)
 	}
 	if fetched.ID != created.ID ||
 		fetched.Name != spec.Name ||
 		fetched.Status != "active" ||
 		!sameOptionalTime(fetched.ExpiresAt, wantExpiry) ||
 		!fetched.Policy.Equal(wantPolicy) {
-		return IssuedToken{}, ErrInvalidProviderData
+		return partial, fmt.Errorf("%w: %w", ErrCreationUncertain, ErrInvalidProviderData)
 	}
 	if created.ProvisionerID != "" && fetched.ProvisionerID != "" && fetched.ProvisionerID != created.ProvisionerID {
-		return IssuedToken{}, ErrInvalidProviderData
+		return partial, fmt.Errorf("%w: %w", ErrCreationUncertain, ErrInvalidProviderData)
 	}
 	if fetched.ProvisionerID == "" {
 		fetched.ProvisionerID = created.ProvisionerID
@@ -328,14 +334,7 @@ func (c *Client) CheckCredential(ctx context.Context, policy CredentialPolicy, t
 	checks := make([]CapabilityCheck, 0, 1+len(zoneIDs))
 	var firstErr error
 
-	var tunnelErr error
-	if tunnel != "" {
-		_, tunnelErr = c.FindTunnel(callCtx, accountID, tunnel)
-	} else {
-		var tunnels []Tunnel
-		tunnelErr = c.call(callCtx, http.MethodGet, accountPath(accountID)+"/cfd_tunnel", url.Values{"is_deleted": {"false"}, "per_page": {"1"}}, nil, &tunnels)
-	}
-	if tunnelErr == nil {
+	if tunnelErr := c.checkTunnelRead(callCtx, accountID, tunnel); tunnelErr == nil {
 		checks = append(checks, CapabilityCheck{Kind: "tunnel", ResourceID: accountID, State: "ok"})
 	} else {
 		classified := classifyAPIError(tunnelErr)
@@ -377,6 +376,55 @@ func (c *Client) CheckCredential(ctx context.Context, policy CredentialPolicy, t
 		}
 	}
 	return checks, firstErr
+}
+
+func (c *Client) checkTunnelRead(ctx context.Context, accountID, tunnel string) error {
+	q := url.Values{"is_deleted": {"false"}}
+	if tunnel != "" {
+		q.Set("name", tunnel)
+	} else {
+		q.Set("per_page", "1")
+	}
+	var res rawCloudflareResult
+	if err := c.call(ctx, http.MethodGet, accountPath(accountID)+"/cfd_tunnel", q, nil, &res); err != nil {
+		return classifyAPIError(err)
+	}
+	if len(res.raw) == 0 || res.raw[0] != '[' {
+		return ErrInvalidProviderData
+	}
+	var rows []json.RawMessage
+	if err := strictjson.Unmarshal(res.raw, &rows); err != nil || rows == nil {
+		return ErrInvalidProviderData
+	}
+	var tunnels []Tunnel
+	if err := json.Unmarshal(res.raw, &tunnels); err != nil {
+		return ErrInvalidProviderData
+	}
+	return nil
+}
+
+func extractPartialIssued(raw json.RawMessage, operatorToken string) (IssuedToken, error) {
+	fields, err := decodeStrictObject(raw)
+	if err != nil {
+		return IssuedToken{}, err
+	}
+	var out IssuedToken
+	if id, err := decodeRequiredString(fields, "id"); err == nil && validResourceID(id) {
+		out.Token.ID = id
+	}
+	if name, err := decodeRequiredString(fields, "name"); err == nil && strings.TrimSpace(name) != "" {
+		out.Token.Name = name
+	}
+	if status, err := decodeTokenStatus(fields); err == nil {
+		out.Token.Status = status
+	}
+	if prov, err := decodeOptionalString(fields, "provisioner_id"); err == nil {
+		out.Token.ProvisionerID = prov
+	}
+	if value, err := decodeRequiredString(fields, "value"); err == nil && value != "" && value != operatorToken {
+		out.Value = value
+	}
+	return out, nil
 }
 
 func accountTokenPath(accountID, tokenID string) string {
@@ -608,11 +656,28 @@ func classifyCreateError(err error) error {
 			return fmt.Errorf("%w: %w: %w", ErrCreationUncertain, ErrProviderUnavailable, api)
 		case api.Status >= 300 && api.Status < 400:
 			return fmt.Errorf("%w: %w", ErrInvalidProviderData, api)
+		case api.Status >= 200 && api.Status <= 299:
+			return fmt.Errorf("%w: %w: %w", ErrCreationUncertain, ErrInvalidProviderData, api)
 		default:
 			return fmt.Errorf("%w: %w", ErrCreationRefused, api)
 		}
 	}
+	if isInvalidResponseError(err) || errors.Is(err, ErrInvalidProviderData) {
+		return fmt.Errorf("%w: %w", ErrCreationUncertain, ErrInvalidProviderData)
+	}
 	return ErrCreationUncertain
+}
+
+func isInvalidResponseError(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch err.Error() {
+	case "invalid cloudflare response", "invalid cloudflare result", "cloudflare response too large":
+		return true
+	default:
+		return false
+	}
 }
 
 func classifyAPIError(err error) error {
@@ -642,11 +707,7 @@ func classifyAPIError(err error) error {
 			return api
 		}
 	}
-	if errors.Is(err, errDiscoveryResponse) {
-		return ErrInvalidProviderData
-	}
-	switch err.Error() {
-	case "invalid cloudflare response", "invalid cloudflare result", "cloudflare response too large":
+	if errors.Is(err, errDiscoveryResponse) || isInvalidResponseError(err) {
 		return ErrInvalidProviderData
 	}
 	if errors.Is(err, context.Canceled) {

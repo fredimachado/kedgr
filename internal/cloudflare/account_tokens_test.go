@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -204,11 +205,14 @@ func TestIssueAccountTokenExactPolicyAndIdentity(t *testing.T) {
 			Name:   "kedgr-get-mismatch",
 			Policy: policy,
 		})
-		if !errors.Is(err, cloudflare.ErrInvalidProviderData) {
-			t.Fatalf("got err=%v, want ErrInvalidProviderData", err)
+		if !errors.Is(err, cloudflare.ErrInvalidProviderData) || !errors.Is(err, cloudflare.ErrCreationUncertain) {
+			t.Fatalf("got err=%v, want ErrCreationUncertain + ErrInvalidProviderData", err)
 		}
-		if issued.Value != "" || issued.Token.ID != "" {
-			t.Fatalf("rejected token returned non-zero IssuedToken: %+v", issued)
+		if issued.Token.ID == "" || issued.Value == "" {
+			t.Fatalf("committed creation should preserve partial identity/value for recovery: id=%q hasValue=%t", issued.Token.ID, issued.Value != "")
+		}
+		if strings.Contains(err.Error(), issued.Value) {
+			t.Fatalf("error leaked child token value: %q", err.Error())
 		}
 	})
 }
@@ -328,14 +332,14 @@ func TestIssueRejectsBroaderOrNarrowerPolicy(t *testing.T) {
 					Name:   "kedgr-policy-check",
 					Policy: policy,
 				})
-				if !errors.Is(err, cloudflare.ErrInvalidProviderData) {
-					t.Fatalf("%s/%s: got err=%v, want ErrInvalidProviderData", phase, tc.name, err)
+				if !errors.Is(err, cloudflare.ErrInvalidProviderData) || !errors.Is(err, cloudflare.ErrCreationUncertain) {
+					t.Fatalf("%s/%s: got err=%v, want ErrCreationUncertain + ErrInvalidProviderData", phase, tc.name, err)
 				}
-				if issued.Value != "" {
-					t.Fatalf("%s/%s: rejected issuance returned a value", phase, tc.name)
+				if issued.Token.ID == "" || issued.Value == "" {
+					t.Fatalf("%s/%s: committed creation should preserve received identity/value for recovery", phase, tc.name)
 				}
-				if strings.Contains(err.Error(), env.oauthClient.Token) {
-					t.Fatalf("error leaked operator token: %q", err.Error())
+				if strings.Contains(err.Error(), env.oauthClient.Token) || strings.Contains(err.Error(), issued.Value) {
+					t.Fatalf("error leaked token: %q", err.Error())
 				}
 			})
 		}
@@ -887,4 +891,272 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func nopCloserString(s string) io.ReadCloser {
+	return io.NopCloser(strings.NewReader(s))
+}
+
+func TestCreateAccountTokenUncertainPreservesPartialIdentity(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("incomplete_empty_object_on_200_is_uncertain_with_one_post", func(t *testing.T) {
+		env := newAccountTokenEnv(t, func(r *http.Request, body map[string]any) {
+			if r.Method == http.MethodPost && r.URL.Path == "/client/v4/accounts/account-0/tokens" {
+				body["result"] = map[string]any{}
+			}
+		})
+		policy := env.resolvePolicy(t, env.account0, cloudflare.Requirements{})
+		issued, err := env.oauthClient.CreateAccountToken(ctx, cloudflare.TokenSpec{
+			Name:   "kedgr-empty-obj",
+			Policy: policy,
+		})
+		if !errors.Is(err, cloudflare.ErrCreationUncertain) || !errors.Is(err, cloudflare.ErrInvalidProviderData) {
+			t.Fatalf("empty result object: got err=%v, want ErrCreationUncertain + ErrInvalidProviderData", err)
+		}
+		if issued.Token.ID != "" || issued.Value != "" {
+			t.Fatalf("empty result object returned unexpected identity: %+v", issued)
+		}
+		var posts int
+		for _, call := range env.fake.Calls() {
+			if call.Operation == "tokens_create" {
+				posts++
+			}
+		}
+		if posts != 1 {
+			t.Fatalf("got %d POSTs, want 1", posts)
+		}
+	})
+
+	t.Run("failed_independent_get_is_uncertain_and_keeps_received_identity_and_value", func(t *testing.T) {
+		env := newAccountTokenEnv(t, nil)
+		policy := env.resolvePolicy(t, env.account0, cloudflare.Requirements{})
+		env.fake.SetFault(cftest.OAuthFault{
+			Operation: "tokens_get",
+			AccountID: env.account0,
+			Phase:     "before",
+			Mode:      "status",
+			Status:    http.StatusServiceUnavailable,
+		})
+		issued, err := env.oauthClient.CreateAccountToken(ctx, cloudflare.TokenSpec{
+			Name:   "kedgr-get-unavailable",
+			Policy: policy,
+		})
+		if !errors.Is(err, cloudflare.ErrCreationUncertain) || !errors.Is(err, cloudflare.ErrProviderUnavailable) {
+			t.Fatalf("failed independent GET: got err=%v, want ErrCreationUncertain + ErrProviderUnavailable", err)
+		}
+		if issued.Token.ID == "" || issued.Token.Name != "kedgr-get-unavailable" || issued.Value == "" {
+			t.Fatalf("failed independent GET dropped received identity/value: id=%q name=%q hasValue=%t", issued.Token.ID, issued.Token.Name, issued.Value != "")
+		}
+		if strings.Contains(err.Error(), issued.Value) {
+			t.Fatalf("error leaked child token value: %q", err.Error())
+		}
+		var posts int
+		for _, call := range env.fake.Calls() {
+			if call.Operation == "tokens_create" {
+				posts++
+			}
+		}
+		if posts != 1 {
+			t.Fatalf("got %d POSTs, want 1", posts)
+		}
+	})
+
+	t.Run("independent_get_timeout_is_uncertain_and_keeps_received_identity_and_value", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const childVal = "child-secret-timeout-value"
+			const tokenID = "10000000000000000000000000000099"
+			var posts atomic.Int32
+			client := &cloudflare.Client{
+				BaseURL: "https://api.cloudflare.test/client/v4",
+				Token:   "operator-sentinel-token",
+				HTTP: &http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if r.Method == http.MethodPost {
+							posts.Add(1)
+							body := fmt.Sprintf(`{"success":true,"result":{"id":%q,"name":"kedgr-get-timeout","status":"active","issued_on":"2026-12-18T00:00:00Z","value":%q,"policies":[{"effect":"allow","resources":{"com.cloudflare.api.account.account-0":"*"},"permission_groups":[{"id":%q}]}]}}`, tokenID, childVal, cftest.TunnelWriteGroupID)
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Header:     http.Header{"Content-Type": {"application/json"}},
+								Body:       nopCloserString(body),
+							}, nil
+						}
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}),
+				},
+			}
+			timeoutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			policy := cloudflare.CredentialPolicy{
+				AccountID: "account-0",
+				Policies: []cloudflare.Policy{
+					{Resource: "com.cloudflare.api.account.account-0", GroupIDs: []string{cftest.TunnelWriteGroupID}},
+				},
+			}
+			issued, err := client.CreateAccountToken(timeoutCtx, cloudflare.TokenSpec{
+				Name:   "kedgr-get-timeout",
+				Policy: policy,
+			})
+			if !errors.Is(err, cloudflare.ErrCreationUncertain) || !errors.Is(err, cloudflare.ErrProviderUnavailable) {
+				t.Fatalf("GET timeout: got err=%v, want ErrCreationUncertain + ErrProviderUnavailable", err)
+			}
+			if issued.Token.ID != tokenID || issued.Value != childVal {
+				t.Fatalf("GET timeout dropped partial token: id=%q hasValue=%t", issued.Token.ID, issued.Value == childVal)
+			}
+			if strings.Contains(err.Error(), childVal) || strings.Contains(err.Error(), "operator-sentinel-token") {
+				t.Fatalf("GET timeout leaked secret: %q", err.Error())
+			}
+			if posts.Load() != 1 {
+				t.Fatalf("got %d POSTs, want 1", posts.Load())
+			}
+		})
+	})
+}
+
+func TestCreateAccountTokenOmittedSuccessIsUncertain(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "omitted_success", body: `{"result":{"id":"00000000000000000000000000000001"}}`},
+		{name: "null_success", body: `{"success":null,"result":{"id":"00000000000000000000000000000001"}}`},
+		{name: "ambiguous_200_success_false", body: `{"success":false,"errors":[]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+
+			c := &cloudflare.Client{BaseURL: srv.URL, Token: "operator-sentinel"}
+			policy := cloudflare.CredentialPolicy{
+				AccountID: "account-0",
+				Policies: []cloudflare.Policy{
+					{Resource: "com.cloudflare.api.account.account-0", GroupIDs: []string{cftest.TunnelWriteGroupID}},
+				},
+			}
+			_, err := c.CreateAccountToken(ctx, cloudflare.TokenSpec{
+				Name:   "kedgr-ambiguous-200",
+				Policy: policy,
+			})
+			if !errors.Is(err, cloudflare.ErrCreationUncertain) {
+				t.Fatalf("%s: got err=%v, want ErrCreationUncertain", tc.name, err)
+			}
+			if errors.Is(err, cloudflare.ErrCreationRefused) {
+				t.Fatalf("%s: ambiguous 200 must not be classified as ErrCreationRefused: %v", tc.name, err)
+			}
+			if posts.Load() != 1 {
+				t.Fatalf("%s: got %d POSTs, want 1", tc.name, posts.Load())
+			}
+		})
+	}
+}
+
+func TestCheckCredentialRejectsNullOrOmittedTunnelResult(t *testing.T) {
+	ctx := context.Background()
+	policy := cloudflare.CredentialPolicy{
+		AccountID: "account-0",
+		Policies: []cloudflare.Policy{
+			{Resource: "com.cloudflare.api.account.account-0", GroupIDs: []string{cftest.TunnelWriteGroupID}},
+		},
+	}
+
+	for _, tunnel := range []string{"shop-prod", ""} {
+		label := "named"
+		if tunnel == "" {
+			label = "unnamed"
+		}
+		t.Run(label+"/empty_array_accepted", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":true,"result":[]}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			c := &cloudflare.Client{BaseURL: srv.URL, Token: "child-token"}
+			checks, err := c.CheckCredential(ctx, policy, tunnel)
+			if err != nil {
+				t.Fatalf("%s empty array: got err=%v checks=%+v", label, err, checks)
+			}
+			if len(checks) != 1 || checks[0] != (cloudflare.CapabilityCheck{Kind: "tunnel", ResourceID: "account-0", State: "ok"}) {
+				t.Fatalf("%s empty array: checks=%+v", label, checks)
+			}
+		})
+
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{name: "null_result", body: `{"success":true,"result":null}`},
+			{name: "omitted_result", body: `{"success":true}`},
+			{name: "object_result", body: `{"success":true,"result":{}}`},
+		} {
+			t.Run(label+"/"+tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				t.Cleanup(srv.Close)
+
+				c := &cloudflare.Client{BaseURL: srv.URL, Token: "child-token"}
+				checks, err := c.CheckCredential(ctx, policy, tunnel)
+				if !errors.Is(err, cloudflare.ErrInvalidProviderData) {
+					t.Fatalf("%s/%s: got err=%v checks=%+v, want ErrInvalidProviderData", label, tc.name, err, checks)
+				}
+				if len(checks) != 1 || checks[0].Kind != "tunnel" || checks[0].State != "invalid" {
+					t.Fatalf("%s/%s: got checks=%+v, want tunnel invalid", label, tc.name, checks)
+				}
+			})
+		}
+	}
+}
+
+func TestInventoryMalformedPaginationIsInvalidProviderData(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("token_inventory_missing_result_info", func(t *testing.T) {
+		env := newAccountTokenEnv(t, func(r *http.Request, body map[string]any) {
+			if r.Method == http.MethodGet && r.URL.Path == "/client/v4/accounts/account-0/tokens" {
+				delete(body, "result_info")
+			}
+		})
+		if _, err := env.oauthClient.AccountTokens(ctx, env.account0); !errors.Is(err, cloudflare.ErrInvalidProviderData) {
+			t.Fatalf("AccountTokens missing result_info: got err=%v, want ErrInvalidProviderData", err)
+		}
+	})
+
+	t.Run("zone_capability_check_missing_result_info", func(t *testing.T) {
+		env := newAccountTokenEnv(t, func(r *http.Request, body map[string]any) {
+			if r.Method == http.MethodGet && r.URL.Path == "/client/v4/zones" {
+				delete(body, "result_info")
+			}
+		})
+		policy := env.resolvePolicy(t, env.account0, cloudflare.Requirements{
+			DNS:     true,
+			ZoneIDs: []string{env.zoneA},
+		})
+		issued, err := env.oauthClient.CreateAccountToken(ctx, cloudflare.TokenSpec{
+			Name:   "kedgr-bad-zone-meta",
+			Policy: policy,
+		})
+		if err != nil {
+			t.Fatalf("CreateAccountToken: %v", err)
+		}
+		checks, err := env.childClient(issued.Value).CheckCredential(ctx, policy, "shop-prod")
+		if !errors.Is(err, cloudflare.ErrInvalidProviderData) {
+			t.Fatalf("CheckCredential missing zone result_info: got err=%v checks=%+v, want ErrInvalidProviderData", err, checks)
+		}
+		wantZone := cloudflare.CapabilityCheck{Kind: "zone", ResourceID: env.zoneA, State: "invalid"}
+		if !slices.Contains(checks, wantZone) {
+			t.Fatalf("CheckCredential checks=%+v, want %+v", checks, wantZone)
+		}
+	})
 }
