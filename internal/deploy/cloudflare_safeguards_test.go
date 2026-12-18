@@ -383,7 +383,7 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 	familyA := accessDecl(`{"family":{"emails":["a@example.com"]}}`, "")
 	familyAB := accessDecl(`{"family":{"emails":["a@example.com","b@example.com"]}}`, "")
 
-	t.Run("managed token lacking Access permissions refuses apply, preview, and deploy with sticky outcome preserved", func(t *testing.T) {
+	t.Run("managed token lacking Access permissions refuses apply, preview, and deploy before barrier without stale release", func(t *testing.T) {
 		f := newIngressFixture(t)
 		installManagedCloudflareWithAccess(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken, false)
 
@@ -393,7 +393,7 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 			t.Fatalf("initial public ingress apply = %s %q", op.State, op.Err)
 		}
 
-		// Seed every sticky deployment outcome field before attempting a refused protected deploy (#654).
+		// Seed prior sticky protection, settings and applied release before attempting a refused pre-barrier deploy.
 		seedDigest := "ghcr.io/acme/api@sha256:" + strings.Repeat("a", 64)
 		seedRaw, _ := json.Marshal(publicM)
 		seedSettings, err := state.NewSettings(publicM, "seed-sticky-sha", false)
@@ -427,6 +427,9 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 
 		protM := protectedManifest(t, familyA, imageApp("api", "family", "priv.example.com"))
 		protM.Protected = true
+		apiApp := protM.Apps["api"]
+		apiApp.Migrations = &manifest.Migrations{Version: []string{"version"}, Apply: []string{"apply"}}
+		protM.Apps["api"] = apiApp
 		beforeSnap := f.cf.Snapshot()
 
 		// 1. Preview refuses with managed Access update guidance.
@@ -439,7 +442,7 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 		if opApply.State != "failed" || !strings.Contains(opApply.Err, "kedgr cloudflare connect") || !PublicMessage(opApply.Err) {
 			t.Fatalf("ingress apply = %s %q, want failed with managed Access refusal", opApply.State, opApply.Err)
 		}
-		// 3. Deploy refuses cleanly before barrier, preserving every sticky field with no stale release.
+		// 3. Deploy refuses cleanly before pre-hooks and barrier, recording no release from the refused operation.
 		opDep := f.run(Request{DeployRequest: api.DeployRequest{
 			RequestID: "deploy-prot-no-access",
 			Kind:      "deploy",
@@ -451,15 +454,32 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 		if opDep.State != "failed" || !strings.Contains(opDep.Err, "kedgr cloudflare connect") || !PublicMessage(opDep.Err) {
 			t.Fatalf("deploy = %s %q, want failed with managed Access refusal", opDep.State, opDep.Err)
 		}
+		storedOp, err := f.store.Operation(ctx, opDep.ID)
+		if err != nil || storedOp.State != "failed" || storedOp.Err != opDep.Err || storedOp.SchemaBefore != "" || storedOp.SchemaAfter != "" {
+			t.Fatalf("persisted refused deploy = %+v err=%v", storedOp, err)
+		}
 		if _, err := f.store.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("lock after refused deploy = %v, want sql.ErrNoRows", err)
 		}
 		if prot, err := f.store.Protected(ctx); err != nil || !prot {
 			t.Fatalf("Protected = %v (%v), want true", prot, err)
 		}
+		gotSettings, stored, err := f.store.Settings(ctx)
+		if err != nil || !stored || gotSettings.OperationID != opSeed.ID || gotSettings.Commit != "seed-sticky-sha" {
+			t.Fatalf("Settings mutated by pre-barrier refusal: %+v stored=%v err=%v", gotSettings, stored, err)
+		}
 		rel, err := f.store.Applied(ctx, "api")
 		if err != nil || rel.Digest != seedDigest || rel.Tag != "v1" || rel.Commit != "seed-sticky-sha" || !rel.Modified {
 			t.Fatalf("Applied release mutated or stale: %+v err=%v", rel, err)
+		}
+		history, err := f.store.History(ctx, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range history {
+			if h.OperationID == opDep.ID || h.Commit == "unapplied-sha" {
+				t.Fatalf("pre-barrier refused deploy left stale release in history: %+v", h)
+			}
 		}
 		afterSnap := f.cf.Snapshot()
 		if afterSnap.ConfigPuts != beforeSnap.ConfigPuts || afterSnap.RecordWrites != beforeSnap.RecordWrites || len(afterSnap.Apps) != 0 || len(afterSnap.Policies) != 0 {
@@ -558,29 +578,167 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 		}
 	})
 
-	t.Run("denied first Access write during image deploy leaves zero unprotected route", func(t *testing.T) {
-		f := newIngressFixture(t)
-		installManagedCloudflareWithAccess(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken, true)
-		pubM := protectedManifest(t, familyA, imageApp("api", "", "pub.example.com"))
-		f.applyIngress("apply-pub", pubM)
-		if op := f.deploy("deploy-pub", "api", apiFirst, pubM); op.State != "succeeded" {
-			t.Fatalf("public deploy = %s %q", op.State, op.Err)
-		}
-		tid := f.tunnel().ID
-		beforeCfg := string(f.cf.Config(tid))
-		beforeRecs := f.cf.Records(f.zone)
+	t.Run("denied first Access write after barrier with every sticky outcome field set", func(t *testing.T) {
+		t.Run("image deploy", func(t *testing.T) {
+			f := newIngressFixture(t)
+			installManagedCloudflareWithAccess(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken, true)
+			pubM := protectedManifest(t, familyA, imageApp("api", "", "pub.example.com"))
+			f.applyIngress("apply-pub", pubM)
+			if op := f.deploy("deploy-pub", "api", apiFirst, pubM); op.State != "succeeded" {
+				t.Fatalf("public deploy = %s %q", op.State, op.Err)
+			}
+			if prot, err := f.store.Protected(ctx); err != nil || prot {
+				t.Fatalf("Protected before post-barrier deploy = %v (%v), want false", prot, err)
+			}
+			tid := f.tunnel().ID
+			beforeCfg := string(f.cf.Config(tid))
+			beforeRecs := f.cf.Records(f.zone)
 
-		protM := protectedManifest(t, familyA, imageApp("api", "family", "priv.example.com"))
-		f.cf.FailRequests("POST", prefix+"policies", http.StatusForbidden)
-		op := f.deploy("deploy-prot-denied", "api", apiSecond, protM)
-		if op.State != "failed" || op.Err != string(errManagedAccessAppsPermission) || !PublicMessage(op.Err) {
-			t.Fatalf("protected deploy = %s %q, want %q", op.State, op.Err, errManagedAccessAppsPermission)
-		}
-		if gotCfg := string(f.cf.Config(tid)); gotCfg != beforeCfg {
-			t.Fatalf("denied deploy leaked unprotected tunnel rule: %s", gotCfg)
-		}
-		if gotRecs := f.cf.Records(f.zone); !slices.Equal(gotRecs, beforeRecs) {
-			t.Fatalf("denied deploy leaked DNS record: %+v", gotRecs)
-		}
+			// Populate every sticky outcome field allowed on a protected deploy on this failing
+			// operation itself: Protected=true, SchemaBefore/SchemaAfter via migrations, Settings,
+			// and Release with Digest, Commit, Manifest and Bindings.
+			protM := protectedManifest(t, familyA, imageApp("api", "family", "priv.example.com"))
+			protM.Protected = true
+			app := protM.Apps["api"]
+			app.Migrations = &manifest.Migrations{Version: []string{"version"}, Apply: []string{"apply"}}
+			protM.Apps["api"] = app
+
+			f.cf.FailRequests("POST", prefix+"policies", http.StatusForbidden)
+			op := f.run(Request{DeployRequest: api.DeployRequest{
+				RequestID: "deploy-prot-denied",
+				App:       "api",
+				Version:   apiSecond,
+				Commit:    "post-barrier-sha",
+				Manifest:  protM,
+			}})
+			if op.State != "failed" || op.Err != string(errManagedAccessAppsPermission) || !PublicMessage(op.Err) {
+				t.Fatalf("protected deploy = %s %q, want %q", op.State, op.Err, errManagedAccessAppsPermission)
+			}
+			storedOp, err := f.store.Operation(ctx, op.ID)
+			if err != nil || storedOp.State != "failed" || storedOp.Err != string(errManagedAccessAppsPermission) || storedOp.SchemaBefore != "v1" || storedOp.SchemaAfter != "v1" {
+				t.Fatalf("persisted operation = %+v err=%v", storedOp, err)
+			}
+			if _, err := f.store.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("lock after post-barrier refusal = %v, want sql.ErrNoRows", err)
+			}
+			if prot, err := f.store.Protected(ctx); err != nil || !prot {
+				t.Fatalf("Protected after post-barrier refusal = %v (%v), want true", prot, err)
+			}
+			rel, err := f.store.Applied(ctx, "api")
+			if err != nil || rel.OperationID != op.ID || rel.Digest != "ghcr.io/acme/api@"+apiSecond || rel.Commit != "post-barrier-sha" || rel.SchemaBefore != "v1" || rel.SchemaAfter != "v1" {
+				t.Fatalf("Applied release = %+v err=%v", rel, err)
+			}
+			gotSettings, stored, err := f.store.Settings(ctx)
+			if err != nil || !stored || gotSettings.OperationID != op.ID || gotSettings.Commit != "post-barrier-sha" {
+				t.Fatalf("Settings = %+v stored=%v err=%v", gotSettings, stored, err)
+			}
+			if decoded, err := manifest.DecodeSettings(gotSettings.Manifest); err != nil || decoded.Ingress == nil || decoded.Ingress.Cloudflare.Access == nil {
+				t.Fatalf("Settings lost Access block: err=%v", err)
+			}
+			if bindings, err := f.store.Bindings(ctx, "api"); err != nil || len(bindings) == 0 {
+				t.Fatalf("Bindings = %+v err=%v, want non-empty", bindings, err)
+			}
+			if intents, err := f.store.AccessIntents(ctx, "api"); err != nil || len(intents) != 1 || intents[0].Hostname != "priv.example.com" || intents[0].Policy != "family" {
+				t.Fatalf("AccessIntents = %+v err=%v", intents, err)
+			}
+			if gotCfg := string(f.cf.Config(tid)); gotCfg != beforeCfg {
+				t.Fatalf("denied deploy leaked unprotected tunnel rule: %s", gotCfg)
+			}
+			if gotRecs := f.cf.Records(f.zone); !slices.Equal(gotRecs, beforeRecs) {
+				t.Fatalf("denied deploy leaked DNS record: %+v", gotRecs)
+			}
+		})
+
+		t.Run("Compose deploy", func(t *testing.T) {
+			policy := "family"
+			host := webHostname
+			host.Access = &policy
+			p := newComposePublish(t, false, host)
+			installManagedCloudflareWithAccess(t, p.store, ingressSecret, ingressAccount, []string{p.zone}, ingressToken, true)
+			p.m.Protected = true
+			p.m.Ingress.Cloudflare.Access = &manifest.CloudflareAccess{
+				Login:    []string{"onetimepin"},
+				Policies: map[string]manifest.AccessPolicy{"family": {Emails: []string{"a@example.com"}}},
+			}
+			p.m = p.m.Defaulted()
+			p.seedIngress(true)
+			tid := p.tunnel
+			beforeCfg := string(p.cf.Config(tid))
+			beforeRecs := p.cf.Records(p.zone)
+
+			p.cf.FailRequests("POST", prefix+"policies", http.StatusForbidden)
+			req := p.req("compose-prot-denied")
+			req.Commit = "compose-post-barrier-sha"
+			op := p.runOn(req)
+			if op.State != "failed" || op.Err != string(errManagedAccessAppsPermission) || !PublicMessage(op.Err) {
+				t.Fatalf("Compose deploy = %s %q, want %q", op.State, op.Err, errManagedAccessAppsPermission)
+			}
+			storedOp, err := p.store.Operation(ctx, op.ID)
+			if err != nil || storedOp.State != "failed" || storedOp.Err != string(errManagedAccessAppsPermission) {
+				t.Fatalf("persisted Compose operation = %+v err=%v", storedOp, err)
+			}
+			if _, err := p.store.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("lock after Compose refusal = %v, want sql.ErrNoRows", err)
+			}
+			if prot, err := p.store.Protected(ctx); err != nil || !prot {
+				t.Fatalf("Protected after Compose refusal = %v (%v), want true", prot, err)
+			}
+			rel, err := p.store.Applied(ctx, "db")
+			if err != nil || rel.OperationID != op.ID || rel.Digest != digestOf(hostnameComposeFile) || rel.Commit != "compose-post-barrier-sha" {
+				t.Fatalf("Applied Compose release = %+v err=%v", rel, err)
+			}
+			gotSettings, stored, err := p.store.Settings(ctx)
+			if err != nil || !stored || gotSettings.OperationID != op.ID || gotSettings.Commit != "compose-post-barrier-sha" {
+				t.Fatalf("Compose Settings = %+v stored=%v err=%v", gotSettings, stored, err)
+			}
+			if decoded, err := manifest.DecodeSettings(gotSettings.Manifest); err != nil || decoded.Ingress == nil || decoded.Ingress.Cloudflare.Access == nil {
+				t.Fatalf("Compose Settings lost Access block: err=%v", err)
+			}
+			if intents, err := p.store.AccessIntents(ctx, "db"); err != nil || len(intents) != 1 || intents[0].Hostname != publishHost || intents[0].Policy != "family" {
+				t.Fatalf("Compose AccessIntents = %+v err=%v", intents, err)
+			}
+			if gotCfg := string(p.cf.Config(tid)); gotCfg != beforeCfg {
+				t.Fatalf("denied Compose deploy leaked unprotected tunnel rule: %s", gotCfg)
+			}
+			if gotRecs := p.cf.Records(p.zone); !slices.Equal(gotRecs, beforeRecs) {
+				t.Fatalf("denied Compose deploy leaked DNS record: %+v", gotRecs)
+			}
+		})
+
+		t.Run("first ingress apply", func(t *testing.T) {
+			f := newIngressFixture(t)
+			installManagedCloudflareWithAccess(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken, true)
+			seedApps(t, f.store, "api")
+			protM := protectedManifest(t, familyA, imageApp("api", "family", "priv.example.com"))
+			protM.Protected = true
+
+			f.cf.FailRequests("POST", prefix+"policies", http.StatusForbidden)
+			op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "first-apply-denied", Kind: "ingress", Manifest: protM}})
+			if op.State != "failed" || op.Err != string(errManagedAccessAppsPermission) || !PublicMessage(op.Err) {
+				t.Fatalf("first ingress apply = %s %q, want %q", op.State, op.Err, errManagedAccessAppsPermission)
+			}
+			storedOp, err := f.store.Operation(ctx, op.ID)
+			if err != nil || storedOp.State != "failed" || storedOp.Err != string(errManagedAccessAppsPermission) {
+				t.Fatalf("persisted ingress operation = %+v err=%v", storedOp, err)
+			}
+			if _, err := f.store.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("lock after first ingress refusal = %v, want sql.ErrNoRows", err)
+			}
+			if prot, err := f.store.Protected(ctx); err != nil || !prot {
+				t.Fatalf("Protected after first ingress refusal = %v (%v), want true", prot, err)
+			}
+			if rel, err := f.store.Applied(ctx, manifest.ConnectorAppName); err != nil || rel.OperationID != op.ID {
+				t.Fatalf("connector release = %+v err=%v", rel, err)
+			}
+			if _, stored, err := f.store.Settings(ctx); err != nil || stored {
+				t.Fatalf("connector release should not store environment settings: stored=%v err=%v", stored, err)
+			}
+			if intents, err := f.store.AccessIntents(ctx, ""); err != nil || len(intents) != 1 || intents[0].Hostname != "priv.example.com" || intents[0].Policy != "family" {
+				t.Fatalf("first ingress AccessIntents = %+v err=%v", intents, err)
+			}
+			if snap := f.cf.Snapshot(); snap.ConfigPuts != 0 || snap.RecordWrites != 0 {
+				t.Fatalf("denied first ingress apply published routes/DNS: puts=%d recs=%d", snap.ConfigPuts, snap.RecordWrites)
+			}
+		})
 	})
 }
