@@ -685,3 +685,39 @@ func TestAccessReleasedRuleKeepsGuard(t *testing.T) {
 		t.Errorf("released rule %s, want %s with its guard", after, want)
 	}
 }
+
+// TestAccessIngressRemovalFinishesAccessFirst checks that removing managed ingress keeps the connector, its release and the
+// stored ingress while an Access deletion fails, and that the retry completes the removal.
+func TestAccessIngressRemovalFinishesAccessFirst(t *testing.T) {
+	f := newIngressFixture(t)
+	seedApps(t, f.store, "api")
+	f.applyIngress("protect", protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com"]}}`, ""), imageApp("api", "family", accessHost)))
+	app := liveApps(t, f)[accessHost]
+	f.cf.FailRequests("DELETE", "/accounts/"+ingressAccount+"/access/apps", http.StatusInternalServerError)
+	if op := applyAccess(f, "remove", plainManifest(t), false); op.State != "failed" || op.Err != string(errAccessUpdate) {
+		t.Fatalf("removal %s: %s", op.State, op.Err)
+	}
+	if _, err := f.store.Ingress(t.Context()); err != nil {
+		t.Errorf("stored ingress after the failure: %v", err)
+	}
+	if _, err := f.store.Applied(t.Context(), manifest.ConnectorAppName); err != nil {
+		t.Errorf("the connector release after the failure: %v", err)
+	}
+	if _, _, err := f.store.Secret(t.Context(), manifest.TunnelTokenSecret); err != nil {
+		t.Errorf("the tunnel token after the failure: %v", err)
+	}
+	f.cf.ClearFailures()
+	n := writeCount(f)
+	if op := applyAccess(f, "remove-again", plainManifest(t), false); op.State != "succeeded" {
+		t.Fatalf("retry %s: %s", op.State, op.Err)
+	}
+	if got := kindsOf(writeLog(f, n), "app_delete", "policy_delete"); len(got) != 2 || got[0] != "app_delete:"+app.ID {
+		t.Errorf("retry deleted %q", got)
+	}
+	if _, err := f.store.Ingress(t.Context()); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("stored ingress after the retry: %v", err)
+	}
+	if _, err := f.store.Applied(t.Context(), manifest.ConnectorAppName); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("the connector release after the retry: %v", err)
+	}
+}
