@@ -132,34 +132,33 @@ func printDestroyPlan(out, errout io.Writer, data []byte, env string) int {
 }
 
 // validRemovalAccess checks the Access members of the removal or destroy plan under key in data, and of each app's
-// removal in a destroy, as validDeployIngress checks an ingress plan's: the notes are a list of strings and the digest,
-// when present, has its form. The digest is never shown.
+// removal in a destroy, as validDeployIngress checks an ingress plan's: each member comes once and in its own case, the
+// notes are a list of strings and the digest, when present, has its form. The digest is never shown.
 func validRemovalAccess(data []byte, key string) bool {
-	var plan map[string]json.RawMessage
-	if json.Unmarshal(data, &plan) != nil {
+	notesKey, digestKey := api.JSONField[api.RemovePlan]("Notes"), api.JSONField[api.RemovePlan]("AccessDigest")
+	plan, err := exactFields(data, key)
+	if err != nil {
 		return false
 	}
 	parts := []json.RawMessage{plan[key]}
 	if key == api.JSONField[api.DeployPlan]("Destroy") {
-		var fields map[string]json.RawMessage
+		appsKey := api.JSONField[api.DestroyPlan]("Apps")
+		fields, err := exactFields(plan[key], appsKey)
 		var apps []json.RawMessage
-		if json.Unmarshal(plan[key], &fields) != nil {
-			return false
-		}
-		if raw, ok := fields[api.JSONField[api.DestroyPlan]("Apps")]; ok && json.Unmarshal(raw, &apps) != nil {
+		if err != nil || fields[appsKey] != nil && json.Unmarshal(fields[appsKey], &apps) != nil {
 			return false
 		}
 		parts = append(parts, apps...)
 	}
 	for _, part := range parts {
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(part, &fields) != nil {
+		fields, err := exactFields(part, notesKey, digestKey)
+		if err != nil {
 			return false
 		}
-		if raw, ok := fields[api.JSONField[api.RemovePlan]("Notes")]; ok && !validStringList(raw) {
+		if raw := fields[notesKey]; raw != nil && !validStringList(raw) {
 			return false
 		}
-		if raw, ok := fields[api.JSONField[api.RemovePlan]("AccessDigest")]; ok {
+		if raw := fields[digestKey]; raw != nil {
 			var digest *string
 			if json.Unmarshal(raw, &digest) != nil || digest == nil || !accessDigestPattern.MatchString(*digest) {
 				return false

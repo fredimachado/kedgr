@@ -129,3 +129,43 @@ func TestHeldRemovalShowsAccessNotes(t *testing.T) {
 		}
 	})
 }
+
+// TestRemovalPreviewsRefuseAmbiguousAccessMembers checks that a removal or destroy preview whose Access members come in
+// another case, or twice, is refused rather than read by whichever copy a decoder keeps.
+func TestRemovalPreviewsRefuseAmbiguousAccessMembers(t *testing.T) {
+	remove, destroy := removalPlans(t)
+	digest := `"access_digest":"` + accessDigest + `"`
+	// The destroy plan's own digest closes it; the app's comes first.
+	outer := digest + `}}`
+	for name, tc := range map[string]struct {
+		plan    string
+		destroy bool
+	}{
+		"remove case variant":         {strings.Replace(string(remove), digest, digest+`,"ACCESS_DIGEST":"invalid"`, 1), false},
+		"remove duplicate":            {strings.Replace(string(remove), digest, `"access_digest":"invalid",`+digest, 1), false},
+		"remove notes case variant":   {strings.Replace(string(remove), digest, digest+`,"Notes":[7]`, 1), false},
+		"remove member case variant":  {strings.Replace(string(remove), `"remove":{`, `"Remove":{"access_digest":"invalid"},"remove":{`, 1), false},
+		"destroy case variant":        {strings.Replace(string(destroy), outer, digest+`,"Access_Digest":"invalid"}}`, 1), true},
+		"destroy duplicate":           {strings.Replace(string(destroy), outer, `"access_digest":"invalid",`+outer, 1), true},
+		"destroy app case variant":    {strings.Replace(string(destroy), digest, digest+`,"ACCESS_DIGEST":"invalid"`, 1), true},
+		"destroy app duplicate":       {strings.Replace(string(destroy), digest, `"access_digest":"invalid",`+digest, 1), true},
+		"destroy apps case variant":   {strings.Replace(string(destroy), `"destroy":{`, `"destroy":{"APPS":[{"access_digest":"invalid"}],`, 1), true},
+		"destroy member case variant": {strings.Replace(string(destroy), `"destroy":{`, `"DESTROY":{"access_digest":"invalid"},"destroy":{`, 1), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.plan == string(remove) || tc.plan == string(destroy) {
+				t.Fatal("the plan did not change")
+			}
+			var out, errs bytes.Buffer
+			code := 0
+			if tc.destroy {
+				code = printDestroyPlan(&out, &errs, []byte(tc.plan), "dev")
+			} else {
+				code = printRemovePlan(&out, &errs, []byte(tc.plan))
+			}
+			if code == 0 || errs.String() != "invalid agent response\n" {
+				t.Errorf("accepted: exit %d stdout %q stderr %q", code, out.String(), errs.String())
+			}
+		})
+	}
+}
