@@ -1366,6 +1366,47 @@ func (s *ingressSync) accessRemoval(ctx context.Context, app string) (bool, erro
 	return len(apps) > 0 || len(intents) > 0, nil
 }
 
+// strandedIntents returns the Access intents of app, or of every app when app is empty, that a protected ingress apply
+// recorded before creating its first tunnel failed: no ingress was ever stored, and no route or Access object followed.
+// Nothing in Cloudflare answers to them, so a removal forgets them without a call. Otherwise there are none.
+func (c *Controller) strandedIntents(ctx context.Context, app string) ([]state.AccessIntent, error) {
+	intents, err := c.Store.AccessIntents(ctx, app)
+	if err != nil || len(intents) == 0 {
+		return nil, err
+	}
+	if _, err = c.Store.Ingress(ctx); !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	routes, err := c.Store.IngressRoutes(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	apps, err := c.Store.AccessApplications(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	policies, err := c.Store.AccessPolicies(ctx)
+	if err != nil || len(routes)+len(apps)+len(policies) > 0 {
+		return nil, err
+	}
+	return intents, nil
+}
+
+// strandedNote is the plan note of an intent strandedIntents returned.
+func strandedNote(i state.AccessIntent) string {
+	return i.Hostname + ": Kedgr forgets the Access protection an ingress apply recorded before its tunnel existed; nothing changes in Cloudflare"
+}
+
+// forgetIntents deletes the stranded intents under opID's lock.
+func (c *Controller) forgetIntents(ctx context.Context, opID string, intents []state.AccessIntent) error {
+	for _, i := range intents {
+		if err := c.Store.DeleteAccessIntent(ctx, opID, i.Hostname); err != nil {
+			return errIngressState
+		}
+	}
+	return nil
+}
+
 // finishAccess ends what the pass stops using, once its rules and DNS records are settled: it deletes the applications it
 // planned to delete and releases the others, then deletes or releases the policies no retained binding uses, then
 // forgets the dropped hostnames' intents. Each row goes once its object is deleted or released, so a failure leaves the

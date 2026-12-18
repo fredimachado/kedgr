@@ -248,8 +248,9 @@ type removal struct {
 	retainedImage   []state.RetainedData    // retainedOnly: existing image retained_data rows to delete
 	retainedCompose []retainedComposeTarget // retainedOnly: compose project targets built directly from retained_data
 	routes          []state.IngressRoute
-	access          bool        // the app has recorded Access state to settle, with or without routes
-	site            composeSite // Compose apps: the server the project runs on
+	access          bool                 // the app has recorded Access state to settle, with or without routes
+	forget          []state.AccessIntent // intents a failed first ingress apply stranded, forgotten without a Cloudflare call
+	site            composeSite          // Compose apps: the server the project runs on
 }
 
 type liveBinding struct {
@@ -393,7 +394,8 @@ func (c *Controller) removalImage(ctx context.Context, req Request, r *removal) 
 // planRemovalRoutes plans removal or release of the app's stored routes and DNS records, and the end of its Access
 // applications and of the policies only they used. An app whose routes are gone still plans while it has Access state.
 // The plan carries the ingress notes and Access digest, so Access work without a route change of its own is shown and an
-// approval refuses a removal whose live Access objects changed.
+// approval refuses a removal whose live Access objects changed. Intents a failed first ingress apply stranded are only
+// forgotten.
 func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *removal) error {
 	var err error
 	if r.routes, err = c.Store.IngressRoutes(ctx, app); err != nil {
@@ -404,6 +406,17 @@ func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *remov
 	}
 	if len(r.routes) == 0 && !r.access {
 		return nil
+	}
+	if len(r.routes) == 0 {
+		if r.forget, err = c.strandedIntents(ctx, app); err != nil {
+			return err
+		}
+		for _, i := range r.forget {
+			r.plan.Notes = append(r.plan.Notes, strandedNote(i))
+		}
+		if len(r.forget) > 0 {
+			return nil
+		}
 	}
 	sy, err := c.publishSync(ctx, manifest.Manifest{}, "", false)
 	if err == nil {
@@ -840,7 +853,12 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 			volumeHosts[i] = host
 		}
 	}
-	if len(r.routes) > 0 || r.access {
+	switch {
+	case len(r.forget) > 0:
+		if err := c.forgetIntents(ctx, opID, r.forget); err != nil {
+			return state.Outcome{State: "failed", Err: ingressFailure(err, errIngressPublish)}
+		}
+	case len(r.routes) > 0 || r.access:
 		if err := c.removeRoutes(ctx, opID, req.App, step); err != nil {
 			return state.Outcome{State: "failed", Err: ingressFailure(err, errIngressPublish)}
 		}
