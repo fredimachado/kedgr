@@ -352,6 +352,15 @@ func reconcileCloudflareOrphan(
 			fmt.Errorf("refusing to delete Cloudflare credential %s because it is active or retained on the agent", candidate.ID)
 	}
 
+	if !f.resume {
+		if !f.asJSON {
+			fmt.Fprintf(out, "Unused Cloudflare candidate token found:\n  Token ID: %s\n  Name:     %s\n  Account:  %s\n", candidate.ID, candidate.Name, attempt.AccountID)
+			fmt.Fprintln(out, "Its single-use secret value cannot be recovered. Re-run with --resume to confirm deleting this unused candidate.")
+		}
+		return cloudflareFailureOutcome(cloudflareOutcome{}, "cleanup", "unconfirmed", fmt.Sprintf("run kedgr cloudflare connect --context %s --resume --confirm %s to delete unused Cloudflare token %s in account %s", wantConfirm, wantConfirm, candidate.ID, attempt.AccountID), cloudflareOutcome{}),
+			fmt.Errorf("unused Cloudflare token %s requires explicit recovery confirmation via kedgr cloudflare connect --resume", candidate.ID)
+	}
+
 	if f.confirm == "" {
 		if f.asJSON {
 			return cloudflareFailureOutcome(cloudflareOutcome{}, "cleanup", "unconfirmed", fmt.Sprintf("pass --confirm %s to delete unused Cloudflare token %s in account %s", wantConfirm, candidate.ID, attempt.AccountID), cloudflareOutcome{}),

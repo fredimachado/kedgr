@@ -1208,3 +1208,51 @@ func TestConnectReconcileUnresolvedOrConflictingApprovalBlocksCleanup(t *testing
 		})
 	}
 }
+
+func TestConnectCreateConfirmNeverAutoDeletesOrphan(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+	fake.SetFault(cftest.OAuthFault{Operation: "tokens_create", AccountID: "acct-shop", Phase: "after", Mode: "cut"})
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+	if code != 1 {
+		t.Fatalf("committed create cut exit=%d, want 1", code)
+	}
+
+	// Repeating ordinary connect --confirm shop/prod --json confirmed creation, NOT deletion.
+	// It must report the proposed cleanup and direct the operator to --resume without deleting anything.
+	beforeCalls := len(fake.Calls())
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+	if code != 1 {
+		t.Fatalf("ordinary connect with --confirm exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+	}
+	if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+		t.Fatalf("ordinary connect --confirm silently deleted orphan %v", deletes)
+	}
+	if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 {
+		t.Fatalf("ordinary connect created a second token despite unfinished orphan")
+	}
+	var doc cloudflareConnectOutcomeJSON
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("decode JSON: %v\n%s", err, out.String())
+	}
+	if doc.OutcomeState != "unconfirmed" || !strings.Contains(doc.RecoveryGuidance, "--resume") {
+		t.Fatalf("expected unconfirmed outcome directing to --resume, got %+v", doc)
+	}
+
+	// Explicit --resume --confirm shop/prod performs the confirmed orphan deletion.
+	beforeCalls = len(fake.Calls())
+	out.Reset()
+	errs.Reset()
+	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+	if code != 0 {
+		t.Fatalf("confirmed --resume exit=%d, want 0 (out=%q err=%q)", code, out.String(), errs.String())
+	}
+	if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 {
+		t.Fatalf("confirmed --resume deleted=%v, want 1", deletes)
+	}
+}
