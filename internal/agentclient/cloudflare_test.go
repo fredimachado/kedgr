@@ -187,6 +187,10 @@ func TestCloudflareCredentialClientStrictDecodingAndOlderAgent(t *testing.T) {
 		{"zone_ids mismatch policy", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":1,"attempt_id":"att-1","current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","zone_ids":["zone-9"],"policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"}}`},
 		{"invalid check state", `{"project":"demo","environment":"lab","mode":"missing","revision":0,"checks":[{"kind":"verify","state":"bogus"}]}`},
 		{"invalid applied_account_id", `{"project":"demo","environment":"lab","mode":"manual","secret_name":"CF_TOKEN","applied_account_id":"bad/acct","revision":0}`},
+		{"invalid kept_tunnel id", `{"project":"demo","environment":"lab","mode":"missing","revision":0,"kept_tunnel":{"id":"bad/id","name":"demo-tun"}}`},
+		{"empty kept_tunnel name", `{"project":"demo","environment":"lab","mode":"missing","revision":0,"kept_tunnel":{"id":"tun-1","name":""}}`},
+		{"control char kept_tunnel name", `{"project":"demo","environment":"lab","mode":"missing","revision":0,"kept_tunnel":{"id":"tun-1","name":"demo\ntun"}}`},
+		{"unknown kept_tunnel field", `{"project":"demo","environment":"lab","mode":"missing","revision":0,"kept_tunnel":{"id":"tun-1","name":"demo-tun","extra":"x"}}`},
 	}
 	for _, tc := range badBodies {
 		t.Run(tc.name, func(t *testing.T) {
@@ -206,6 +210,27 @@ func TestCloudflareCredentialClientStrictDecodingAndOlderAgent(t *testing.T) {
 		}
 		if got.Mode != "manual" || got.SecretName != "CF_TOKEN" || got.AppliedAccountID != "acct-1" {
 			t.Fatalf("unexpected decoded manual status: %+v", got)
+		}
+	})
+
+	t.Run("kept_tunnel decodes cleanly when present or null", func(t *testing.T) {
+		responseStatus = http.StatusOK
+		responseBody = []byte(`{"project":"demo","environment":"lab","mode":"missing","revision":0,"kept_tunnel":{"id":"tun-kept-1","name":"demo-lab"}}`)
+		got, err := CloudflareCredential(context.Background(), srv.Client(), target, "")
+		if err != nil {
+			t.Fatalf("status with kept_tunnel failed: %v", err)
+		}
+		if got.KeptTunnel == nil || got.KeptTunnel.ID != "tun-kept-1" || got.KeptTunnel.Name != "demo-lab" {
+			t.Fatalf("unexpected kept_tunnel: %+v", got.KeptTunnel)
+		}
+
+		responseBody = []byte(`{"project":"demo","environment":"lab","mode":"missing","revision":0,"kept_tunnel":null}`)
+		gotNull, err := CloudflareCredential(context.Background(), srv.Client(), target, "")
+		if err != nil {
+			t.Fatalf("status with null kept_tunnel failed: %v", err)
+		}
+		if gotNull.KeptTunnel != nil {
+			t.Fatalf("expected nil kept_tunnel, got %+v", gotNull.KeptTunnel)
 		}
 	})
 }

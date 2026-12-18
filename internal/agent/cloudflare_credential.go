@@ -53,6 +53,13 @@ func (rt *routeRuntime) handleCloudflareCredential(call routeCall) {
 	if ingress != nil {
 		appliedAccountID = ingress.AccountID
 	}
+	var keptTunnel *api.CloudflareKeptTunnel
+	if kept, kErr := d.Store.KeptTunnel(ctx); kErr == nil && kept.TunnelID != "" && kept.TunnelName != "" {
+		keptTunnel = &api.CloudflareKeptTunnel{
+			ID:   kept.TunnelID,
+			Name: kept.TunnelName,
+		}
+	}
 	status := api.CloudflareCredentialStatus{
 		Project:          rt.c.Project,
 		Environment:      rt.c.Environment,
@@ -63,6 +70,7 @@ func (rt *routeRuntime) handleCloudflareCredential(call routeCall) {
 		Previous:         tokenMetadataFromState(cred.Previous),
 		Dependencies:     deps,
 		RequiredZoneIDs:  requiredZones,
+		KeptTunnel:       keptTunnel,
 	}
 
 	switch {

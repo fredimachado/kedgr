@@ -687,6 +687,9 @@ func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironme
 	if res.pendingApprovalID != "" {
 		fmt.Fprintf(out, "Approval       %s (pending)\n", res.pendingApprovalID)
 	}
+	if st.KeptTunnel != nil {
+		fmt.Fprintf(out, "Kept tunnel    %s (%s)\n", st.KeptTunnel.Name, st.KeptTunnel.ID)
+	}
 	if res.recordedSummary != "" {
 		fmt.Fprintf(out, "Recorded       %s\n", res.recordedSummary)
 	}

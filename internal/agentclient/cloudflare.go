@@ -62,12 +62,13 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 	prevKey := api.JSONField[api.CloudflareCredentialStatus]("Previous")
 	depsKey := api.JSONField[api.CloudflareCredentialStatus]("Dependencies")
 	reqZonesKey := api.JSONField[api.CloudflareCredentialStatus]("RequiredZoneIDs")
+	keptTunnelKey := api.JSONField[api.CloudflareCredentialStatus]("KeptTunnel")
 	checksKey := api.JSONField[api.CloudflareCredentialStatus]("Checks")
 	actionKey := api.JSONField[api.CloudflareCredentialStatus]("ActionRequired")
 
 	members, err := objectMembers(data,
 		projectKey, envKey, modeKey, secretKey, appliedAcctKey, revKey, attemptKey,
-		curKey, prevKey, depsKey, reqZonesKey, checksKey, actionKey,
+		curKey, prevKey, depsKey, reqZonesKey, keptTunnelKey, checksKey, actionKey,
 	)
 	if err != nil {
 		return api.CloudflareCredentialStatus{}, err
@@ -127,6 +128,9 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 		return api.CloudflareCredentialStatus{}, ErrInvalidResponse
 	}
 	if out.RequiredZoneIDs, err = parseOptionalStringSlice(members[reqZonesKey], 128); err != nil {
+		return api.CloudflareCredentialStatus{}, ErrInvalidResponse
+	}
+	if out.KeptTunnel, err = parseOptionalKeptTunnel(members[keptTunnelKey]); err != nil {
 		return api.CloudflareCredentialStatus{}, ErrInvalidResponse
 	}
 	if out.Checks, err = parseOptionalCapabilityChecks(members[checksKey]); err != nil {
@@ -215,6 +219,21 @@ func parseOptionalTokenMetadata(raw json.RawMessage) (*api.CloudflareTokenMetada
 	}
 	meta.ZoneIDs = policyZones
 	return &meta, nil
+}
+
+func parseOptionalKeptTunnel(raw json.RawMessage) (*api.CloudflareKeptTunnel, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var kt api.CloudflareKeptTunnel
+	if err := strictjson.Unmarshal(trimmed, &kt); err != nil {
+		return nil, err
+	}
+	if !cloudflare.ValidResourceID(kt.ID) || kt.Name == "" || !validStatusText(kt.Name, 128) {
+		return nil, ErrInvalidResponse
+	}
+	return &kt, nil
 }
 
 func parseOptionalStringSlice(raw json.RawMessage, maxLen int) ([]string, error) {

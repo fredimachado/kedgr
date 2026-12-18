@@ -1102,3 +1102,62 @@ func TestCloudflareStatusWithholdsRetirementWhenReplacementUnverified(t *testing
 		t.Fatalf("install when status recommends reinstall: %d %s", wInst3.Code, wInst3.Body.String())
 	}
 }
+
+func TestCloudflareCredentialStatusKeptTunnel(t *testing.T) {
+	e := newCFTestEnv(t, false)
+	ctx := context.Background()
+
+	// Absent kept tunnel: kept_tunnel is omitted from status JSON.
+	wAbsent := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
+	if wAbsent.Code != http.StatusOK {
+		t.Fatalf("GET cloudflare/credential without kept tunnel: %d %s", wAbsent.Code, wAbsent.Body.String())
+	}
+	if strings.Contains(wAbsent.Body.String(), `"kept_tunnel"`) {
+		t.Fatalf("expected kept_tunnel to be omitted when absent, got %s", wAbsent.Body.String())
+	}
+	var stAbsent api.CloudflareCredentialStatus
+	if err := strictjson.Unmarshal(wAbsent.Body.Bytes(), &stAbsent); err != nil {
+		t.Fatal(err)
+	}
+	if stAbsent.KeptTunnel != nil {
+		t.Fatalf("KeptTunnel = %+v, want nil", stAbsent.KeptTunnel)
+	}
+
+	// Present kept tunnel: exposed on status while Dependencies remains empty (does not block detach).
+	op, _, err := e.f.s.Admit(ctx, state.Admission{
+		RequestID:     "req-kept-tunnel-status",
+		ActorID:       "human",
+		ActorName:     "human",
+		Kind:          "destroy",
+		PublicRequest: []byte(`{}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.f.s.SetKeptTunnel(ctx, op.ID, state.IngressState{
+		AccountID:      e.accountID,
+		APITokenSecret: "CF_TOKEN",
+		TunnelID:       "tun-kept-1234",
+		TunnelName:     "demo-lab-kept",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+
+	wPresent := e.f.call("GET", "/cloudflare/credential", apAdminToken, "")
+	if wPresent.Code != http.StatusOK {
+		t.Fatalf("GET cloudflare/credential with kept tunnel: %d %s", wPresent.Code, wPresent.Body.String())
+	}
+	var stPresent api.CloudflareCredentialStatus
+	if err := strictjson.Unmarshal(wPresent.Body.Bytes(), &stPresent); err != nil {
+		t.Fatal(err)
+	}
+	if stPresent.KeptTunnel == nil || stPresent.KeptTunnel.ID != "tun-kept-1234" || stPresent.KeptTunnel.Name != "demo-lab-kept" {
+		t.Fatalf("KeptTunnel = %+v, want tun-kept-1234 / demo-lab-kept", stPresent.KeptTunnel)
+	}
+	if len(stPresent.Dependencies) != 0 {
+		t.Fatalf("Dependencies = %v, want empty when only kept_tunnel is present", stPresent.Dependencies)
+	}
+}

@@ -31,6 +31,13 @@ type CloudflareSecretChange struct {
 	MarkRetired      bool                     `json:"mark_retired,omitempty"`
 }
 
+// CloudflareKeptTunnel identifies a tunnel retained after ingress destruction
+// so status and disconnect can report it without invoking destroy.
+type CloudflareKeptTunnel struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // CloudflareCredentialStatus is the admin-only projection returned by
 // GET cloudflare/credential. It never holds secret values or hashes of them.
 type CloudflareCredentialStatus struct {
@@ -45,6 +52,7 @@ type CloudflareCredentialStatus struct {
 	Previous         *CloudflareTokenMetadata     `json:"previous,omitempty"`
 	Dependencies     []string                     `json:"dependencies,omitempty"`
 	RequiredZoneIDs  []string                     `json:"required_zone_ids,omitempty"`
+	KeptTunnel       *CloudflareKeptTunnel        `json:"kept_tunnel,omitempty"`
 	Checks           []cloudflare.CapabilityCheck `json:"checks,omitempty"`
 	ActionRequired   string                       `json:"action_required,omitempty"`
 }
