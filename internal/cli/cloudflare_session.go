@@ -11,9 +11,11 @@ import (
 )
 
 type cloudflareLogoutResult struct {
-	LocalRemoved    bool `json:"local_removed"`
-	RevokeRequested bool `json:"revoke_requested"`
-	Revoked         bool `json:"revoked"`
+	LocalRemoved    bool   `json:"local_removed"`
+	LocalOutcome    string `json:"local_outcome"`
+	RevokeRequested bool   `json:"revoke_requested"`
+	Revoked         bool   `json:"revoked"`
+	Revocation      string `json:"revocation"`
 }
 
 var cloudflareSessionProvider = cloudflareSession
@@ -148,22 +150,18 @@ func runCloudflareLogout(args []string, out, errout io.Writer) (code int) {
 	ctx, stop := cloudflareCommandContext()
 	defer finishInterrupt(ctx, stop, &code)
 
-	err = mgr.Logout(ctx, opts.revoke)
+	outcome, err := mgr.Logout(ctx, opts.revoke)
 	if err != nil && isInterrupt(ctx) {
 		fmt.Fprintln(errout, "interrupted")
 		return 130
 	}
 
-	localFailed := errors.Is(err, cfoauth.ErrStoreUnavailable)
-	revokeFailed := errors.Is(err, cfoauth.ErrRevocationFailed)
-	if err != nil && !localFailed && !revokeFailed {
-		localFailed = true
-	}
-
 	res := cloudflareLogoutResult{
-		LocalRemoved:    !localFailed,
+		LocalRemoved:    outcome.Local == cfoauth.LogoutLocalRemoved,
+		LocalOutcome:    outcome.Local,
 		RevokeRequested: opts.revoke,
-		Revoked:         opts.revoke && !revokeFailed,
+		Revoked:         outcome.Revocation == cfoauth.LogoutRevokeRevoked,
+		Revocation:      outcome.Revocation,
 	}
 	if opts.asJSON {
 		b, encErr := json.MarshalIndent(res, "", "  ")
@@ -178,15 +176,29 @@ func runCloudflareLogout(args []string, out, errout io.Writer) (code int) {
 		return 0
 	}
 
-	if res.LocalRemoved {
+	switch outcome.Local {
+	case cfoauth.LogoutLocalRemoved:
 		fmt.Fprintln(out, "Local Cloudflare session removed.")
-	} else {
+	case cfoauth.LogoutLocalNone:
+		fmt.Fprintln(out, "No saved Cloudflare session to remove.")
+	case cfoauth.LogoutLocalDisabled:
+		fmt.Fprintln(out, "Credential storage is disabled; no saved Cloudflare session to remove.")
+	default:
 		fmt.Fprintln(errout, "Could not remove the local Cloudflare session from the credential store.")
 	}
 	if opts.revoke {
-		if res.Revoked {
+		switch outcome.Revocation {
+		case cfoauth.LogoutRevokeRevoked:
 			fmt.Fprintln(out, "Cloudflare provider refresh grant revoked.")
-		} else {
+		case cfoauth.LogoutRevokeNoSession:
+			fmt.Fprintln(out, "Provider revocation skipped: no saved Cloudflare session was found.")
+		case cfoauth.LogoutRevokeNoToken:
+			fmt.Fprintln(out, "Provider revocation skipped: saved session has no refresh token.")
+		case cfoauth.LogoutRevokeUnreadable:
+			fmt.Fprintln(errout, "Provider revocation skipped: saved Cloudflare session is unreadable.")
+		case cfoauth.LogoutRevokeLookupFailed:
+			fmt.Fprintln(errout, "Provider revocation failed: could not read saved Cloudflare session.")
+		default:
 			fmt.Fprintln(errout, "Cloudflare provider revocation failed.")
 		}
 	}

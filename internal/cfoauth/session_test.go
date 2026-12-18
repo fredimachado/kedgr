@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/cloudflare/cftest"
@@ -777,8 +778,9 @@ func TestCloudflareLogoutIsLocalByDefault(t *testing.T) {
 		loginThroughFake(t, mgr, fake, "client-logout", "g-lo", scopes, 3600)
 		beforeCalls := len(fake.Calls())
 
-		if err := mgr.Logout(context.Background(), false); err != nil {
-			t.Fatalf("Logout(false): %v", err)
+		out, err := mgr.Logout(context.Background(), false)
+		if err != nil || out.Local != LogoutLocalRemoved || out.Revocation != LogoutRevokeNotRequested {
+			t.Fatalf("Logout(false): out=%+v err=%v", out, err)
 		}
 		if store.Len() != 0 {
 			t.Fatalf("store still holds %d entries after logout", store.Len())
@@ -809,8 +811,9 @@ func TestCloudflareLogoutIsLocalByDefault(t *testing.T) {
 		}
 		beforeCalls := len(fake.Calls())
 
-		if err := mgr.Logout(context.Background(), true); err != nil {
-			t.Fatalf("Logout(true): %v", err)
+		out, err := mgr.Logout(context.Background(), true)
+		if err != nil || out.Local != LogoutLocalRemoved || out.Revocation != LogoutRevokeRevoked {
+			t.Fatalf("Logout(true): out=%+v err=%v", out, err)
 		}
 		if store.Len() != 0 {
 			t.Fatalf("store still holds entry after revoke logout")
@@ -837,9 +840,12 @@ func TestCloudflareLogoutIsLocalByDefault(t *testing.T) {
 		loginThroughFake(t, mgr, fake, "client-revfail", "g-rf", scopes, 3600)
 		fake.SetFault(cftest.OAuthFault{Operation: "revoke", Phase: "before", Mode: "status", Status: 503})
 
-		err = mgr.Logout(context.Background(), true)
+		out, err := mgr.Logout(context.Background(), true)
 		if !errors.Is(err, ErrRevocationFailed) {
 			t.Fatalf("Logout(true) err = %v, want ErrRevocationFailed", err)
+		}
+		if out.Local != LogoutLocalRemoved || out.Revocation != LogoutRevokeFailed {
+			t.Fatalf("Logout(true) outcome = %+v, want removed + failed", out)
 		}
 		if errors.Is(err, ErrStoreUnavailable) {
 			t.Fatalf("local removal succeeded but error wrapped ErrStoreUnavailable: %v", err)
@@ -965,4 +971,396 @@ func TestLoginRefusesToOverwriteUnreadableSession(t *testing.T) {
 	if getErr != nil || got != corrupt {
 		t.Fatalf("unreadable saved session was modified: got %q err %v", got, getErr)
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type getBlockingStore struct {
+	*credtest.Memory
+	onGet func()
+}
+
+func (s *getBlockingStore) Get(k credstore.Key) (string, error) {
+	if s.onGet != nil {
+		s.onGet()
+	}
+	return s.Memory.Get(k)
+}
+
+func TestCloudflareLogoutStalledProviderStillDeletesLocally(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := credtest.NewMemory()
+		dir := t.TempDir()
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+		var revokeStarted atomic.Bool
+		client, err := New("client-stalled-revoke", Endpoints{
+			AuthorizeURL: "http://127.0.0.1:18787/oauth2/auth",
+			TokenURL:     "http://127.0.0.1:18787/oauth2/token",
+			RevokeURL:    "http://127.0.0.1:18787/oauth2/revoke",
+			CallbackURL:  "http://127.0.0.1:0/oauth/callback",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.now = func() time.Time { return now }
+		client.http = &http.Client{
+			Timeout: oauthHTTPTimeout,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				revokeStarted.Store(true)
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}),
+		}
+
+		mgr, err := NewManager(client, store, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.now = func() time.Time { return now }
+
+		raw, err := encodeSession(Session{
+			Version:  sessionVersion,
+			ClientID: "client-stalled-revoke",
+			Grant: Grant{
+				AccessToken:  "access-stalled",
+				RefreshToken: "refresh-stalled",
+				Scopes:       scopes,
+				IssuedAt:     now,
+				ExpiresAt:    now.Add(time.Hour),
+			},
+		}, ServiceName("prod", "client-stalled-revoke"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Set(sessionKey, raw); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := mgr.Logout(context.Background(), true)
+		if !revokeStarted.Load() {
+			t.Fatal("revocation request was never started")
+		}
+		if !errors.Is(err, ErrRevocationFailed) {
+			t.Fatalf("err = %v, want ErrRevocationFailed", err)
+		}
+		if errors.Is(err, ErrStoreUnavailable) {
+			t.Fatalf("stalled revocation caused store timeout error: %v", err)
+		}
+		if out.Local != LogoutLocalRemoved || out.Revocation != LogoutRevokeFailed {
+			t.Fatalf("outcome = %+v, want local=removed revocation=failed", out)
+		}
+		if store.Len() != 0 {
+			t.Fatalf("saved session was not deleted after stalled provider revocation (store.Len() = %d)", store.Len())
+		}
+	})
+}
+
+func TestCloudflareAccessBlockedReadTimesOutAndNeverRefreshes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := credtest.NewMemory()
+		dir := t.TempDir()
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+		var refreshCalls atomic.Int32
+		client, err := New("client-blocked-read", Endpoints{
+			AuthorizeURL: "http://127.0.0.1:18787/oauth2/auth",
+			TokenURL:     "http://127.0.0.1:18787/oauth2/token",
+			RevokeURL:    "http://127.0.0.1:18787/oauth2/revoke",
+			CallbackURL:  "http://127.0.0.1:0/oauth/callback",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.now = func() time.Time { return now }
+		client.http = &http.Client{
+			Timeout: oauthHTTPTimeout,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				refreshCalls.Add(1)
+				return nil, errors.New("abandoned read must never call refresh")
+			}),
+		}
+
+		raw, err := encodeSession(Session{
+			Version:  sessionVersion,
+			ClientID: "client-blocked-read",
+			Grant: Grant{
+				AccessToken:  "old-access",
+				RefreshToken: "old-refresh",
+				Scopes:       scopes,
+				IssuedAt:     now.Add(-2 * time.Hour),
+				ExpiresAt:    now.Add(-1 * time.Hour),
+			},
+		}, ServiceName("prod", "client-blocked-read"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Set(sessionKey, raw); err != nil {
+			t.Fatal(err)
+		}
+
+		getStarted := make(chan struct{})
+		releaseGet := make(chan struct{})
+		var once sync.Once
+		blockedStore := &getBlockingStore{
+			Memory: store,
+			onGet: func() {
+				once.Do(func() { close(getStarted) })
+				<-releaseGet
+			},
+		}
+
+		mgr, err := NewManager(client, blockedStore, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.now = func() time.Time { return now }
+
+		// Call Access with context.Background(): must time out after storeTimeout, NOT block forever!
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := mgr.Access(context.Background())
+			errCh <- err
+		}()
+		<-getStarted
+		err = <-errCh
+		if !errors.Is(err, ErrStoreUnavailable) || !errors.Is(err, credstore.ErrGivenUp) {
+			close(releaseGet)
+			t.Fatalf("err = %v, want ErrStoreUnavailable wrapping ErrGivenUp", err)
+		}
+
+		// Lock must remain held while the abandoned Get is still blocked.
+		unlockProbe, acquired, probeErr := tryLockSession(mgr.lockPath)
+		if probeErr != nil {
+			close(releaseGet)
+			t.Fatalf("tryLockSession: %v", probeErr)
+		}
+		if acquired {
+			_ = unlockProbe()
+			close(releaseGet)
+			t.Fatal("lock was released while blocked Get was still in flight")
+		}
+
+		// Unblock Get; worker must exit without initiating Refresh and release the lock.
+		close(releaseGet)
+		synctest.Wait()
+		if n := refreshCalls.Load(); n != 0 {
+			t.Fatalf("abandoned read triggered %d refresh call(s), want 0", n)
+		}
+		unlockAfter, acquiredAfter, probeErr := tryLockSession(mgr.lockPath)
+		if probeErr != nil || !acquiredAfter {
+			t.Fatalf("lock was not released after abandoned Get finished: acquired=%t err=%v", acquiredAfter, probeErr)
+		}
+		_ = unlockAfter()
+	})
+
+	t.Run("cancel-during-provider-refresh-is-provider-error-not-store-timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := credtest.NewMemory()
+			dir := t.TempDir()
+			now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+			scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+			refreshStarted := make(chan struct{})
+			client, err := New("client-cancel-refresh", Endpoints{
+				AuthorizeURL: "http://127.0.0.1:18787/oauth2/auth",
+				TokenURL:     "http://127.0.0.1:18787/oauth2/token",
+				RevokeURL:    "http://127.0.0.1:18787/oauth2/revoke",
+				CallbackURL:  "http://127.0.0.1:0/oauth/callback",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.now = func() time.Time { return now }
+			client.http = &http.Client{
+				Timeout: oauthHTTPTimeout,
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					close(refreshStarted)
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				}),
+			}
+
+			raw, err := encodeSession(Session{
+				Version:  sessionVersion,
+				ClientID: "client-cancel-refresh",
+				Grant: Grant{
+					AccessToken:  "old-access",
+					RefreshToken: "old-refresh",
+					Scopes:       scopes,
+					IssuedAt:     now.Add(-2 * time.Hour),
+					ExpiresAt:    now.Add(-1 * time.Hour),
+				},
+			}, ServiceName("prod", "client-cancel-refresh"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Set(sessionKey, raw); err != nil {
+				t.Fatal(err)
+			}
+
+			mgr, err := NewManager(client, store, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr.now = func() time.Time { return now }
+
+			ctx, cancel := context.WithCancel(context.Background())
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := mgr.Access(ctx)
+				errCh <- err
+			}()
+			<-refreshStarted
+			cancel()
+			err = <-errCh
+			if !errors.Is(err, ErrProviderUnavailable) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, want ErrProviderUnavailable wrapping context.Canceled", err)
+			}
+			if errors.Is(err, ErrStoreUnavailable) || errors.Is(err, credstore.ErrGivenUp) {
+				t.Fatalf("provider cancellation misclassified as store error: %v", err)
+			}
+			synctest.Wait()
+			unlock, acquired, probeErr := tryLockSession(mgr.lockPath)
+			if probeErr != nil || !acquired {
+				t.Fatalf("lock was not released after provider refresh cancellation: acquired=%t err=%v", acquired, probeErr)
+			}
+			_ = unlock()
+		})
+	})
+}
+
+func TestCloudflareAccessPrefersUnsavedLocalGrant(t *testing.T) {
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+	t.Run("refused-login-over-existing-fresh-session", func(t *testing.T) {
+		fake, srv := newTestFakeServer(t)
+		store := credtest.NewMemory()
+		dir := t.TempDir()
+		client := newTestClient(t, srv.URL, "client-unsaved-login")
+		mgr, err := NewManager(client, store, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Login A succeeds and saves to store.
+		loginThroughFake(t, mgr, fake, "client-unsaved-login", "g-a", scopes, 3600)
+		grantA, err := mgr.Access(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Store now refuses writes; Login B authorizes a new grant whose save fails.
+		store.SetErr = fmt.Errorf("%w: write refused", credstore.ErrUnavailable)
+		simErr := make(chan error, 1)
+		started := false
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		infoB, err := mgr.Login(ctx, Authorization{
+			Scopes: scopes,
+			Start: func(startURL string) error {
+				started = true
+				go func() {
+					parsed, _ := url.Parse(startURL)
+					fake.Configure(cftest.OAuthConfig{
+						ClientID:    "client-unsaved-login",
+						GrantID:     "g-b",
+						RedirectURI: "http://" + parsed.Host + "/oauth/callback",
+						Scopes:      scopes,
+						ExpiresIn:   3600,
+					})
+					hc := noRedirectClient()
+					r1, e := hc.Get(startURL)
+					if e != nil {
+						simErr <- e
+						cancel()
+						return
+					}
+					r1.Body.Close()
+					r2, e := hc.Get(r1.Header.Get("Location"))
+					if e != nil {
+						simErr <- e
+						cancel()
+						return
+					}
+					r2.Body.Close()
+					r3, e := hc.Get(r2.Header.Get("Location"))
+					if e != nil {
+						simErr <- e
+						cancel()
+						return
+					}
+					r3.Body.Close()
+					simErr <- nil
+				}()
+				return nil
+			},
+		})
+		if started {
+			if e := <-simErr; e != nil {
+				t.Fatalf("sim: %v", e)
+			}
+		}
+		if !errors.Is(err, ErrStoreUnavailable) || infoB.State != StateSessionOnly {
+			t.Fatalf("login B = %+v err=%v, want session_only + ErrStoreUnavailable", infoB, err)
+		}
+
+		// Next Access in the same process MUST return Grant B, not the older saved Grant A!
+		got, err := mgr.Access(context.Background())
+		if err != nil {
+			t.Fatalf("Access after refused login save: %v", err)
+		}
+		if got.AccessToken == grantA.AccessToken {
+			t.Fatal("Access returned stale saved Grant A instead of unsaved Login B grant")
+		}
+	})
+
+	t.Run("second-access-after-failed-refresh-save", func(t *testing.T) {
+		fake, srv := newTestFakeServer(t)
+		store := credtest.NewMemory()
+		dir := t.TempDir()
+		curTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time { return curTime }
+
+		client := newTestClient(t, srv.URL, "client-unsaved-refresh")
+		client.now = nowFn
+		mgr, err := NewManager(client, store, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.now = nowFn
+
+		loginThroughFake(t, mgr, fake, "client-unsaved-refresh", "g-ur", scopes, 60)
+
+		// Advance past expiry and refuse store writes so rotating refresh succeeds at fake but fails to save.
+		store.SetErr = fmt.Errorf("%w: write refused", credstore.ErrUnavailable)
+		curTime = curTime.Add(61 * time.Second)
+		grantB, err := mgr.Access(context.Background())
+		if !errors.Is(err, ErrPersistenceFailed) || grantB.AccessToken == "" {
+			t.Fatalf("first Access err=%v token=%q, want ErrPersistenceFailed + renewed grant", err, grantB.AccessToken)
+		}
+
+		// Second Access in the same process MUST return Grant B without retrying the consumed saved refresh token!
+		got2, err := mgr.Access(context.Background())
+		if err != nil {
+			t.Fatalf("second Access after failed refresh persistence failed: %v", err)
+		}
+		if got2.AccessToken != grantB.AccessToken {
+			t.Fatalf("second Access token = %q, want renewed %q", got2.AccessToken, grantB.AccessToken)
+		}
+
+		// When Grant B itself expires in the same process, Access refreshes using Grant B's refresh token (R2), not consumed R1!
+		curTime = curTime.Add(61 * time.Second)
+		grantC, err := mgr.Access(context.Background())
+		if err != nil {
+			t.Fatalf("third Access refreshing unsaved Grant B failed: %v", err)
+		}
+		if grantC.AccessToken == "" || grantC.AccessToken == grantB.AccessToken {
+			t.Fatalf("third Access did not produce new token from Grant B's refresh token")
+		}
+	})
 }

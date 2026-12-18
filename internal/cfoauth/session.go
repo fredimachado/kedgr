@@ -32,7 +32,26 @@ const (
 	StateSessionOnly = "session_only"
 	StateUnavailable = "unavailable"
 	StateUnreadable  = "unreadable"
+
+	LogoutLocalRemoved  = "removed"
+	LogoutLocalNone     = "none"
+	LogoutLocalDisabled = "disabled"
+	LogoutLocalFailed   = "failed"
+
+	LogoutRevokeNotRequested = "not_requested"
+	LogoutRevokeRevoked      = "revoked"
+	LogoutRevokeNoSession    = "no_session"
+	LogoutRevokeNoToken      = "no_refresh_token"
+	LogoutRevokeUnreadable   = "unreadable_session"
+	LogoutRevokeLookupFailed = "lookup_failed"
+	LogoutRevokeFailed       = "failed"
 )
+
+// LogoutOutcome reports the observed local removal and provider revocation outcomes separately.
+type LogoutOutcome struct {
+	Local      string
+	Revocation string
+}
 
 var (
 	ErrNotSignedIn       = errors.New("not signed in to Cloudflare")
@@ -86,19 +105,21 @@ type SessionInfo struct {
 
 // Manager coordinates operator login, inspection, serialized refresh, and logout.
 type Manager struct {
-	client       *Client
-	store        credstore.Store
-	key          credstore.Key
-	dir          string
-	lockPath     string
-	service      string
-	storeTimeout time.Duration
-	now          func() time.Time
-	beforeSave   func()
+	client        *Client
+	store         credstore.Store
+	key           credstore.Key
+	dir           string
+	lockPath      string
+	service       string
+	storeTimeout  time.Duration
+	revokeTimeout time.Duration
+	now           func() time.Time
+	beforeSave    func()
 
-	mu         sync.Mutex
-	hasLocal   bool
-	localGrant Grant
+	mu           sync.Mutex
+	hasLocal     bool
+	localUnsaved bool
+	localGrant   Grant
 }
 
 // ServiceName returns the dedicated OS credential service for a Cloudflare OAuth client kind ("dev" or "prod").
@@ -127,14 +148,15 @@ func NewManager(client *Client, store credstore.Store, dir string) (*Manager, er
 		nowFn = time.Now
 	}
 	return &Manager{
-		client:       client,
-		store:        store,
-		key:          sessionKey,
-		dir:          dir,
-		lockPath:     lockPath,
-		service:      ServiceName("prod", client.clientID),
-		storeTimeout: defaultStoreTimeout,
-		now:          nowFn,
+		client:        client,
+		store:         store,
+		key:           sessionKey,
+		dir:           dir,
+		lockPath:      lockPath,
+		service:       ServiceName("prod", client.clientID),
+		storeTimeout:  defaultStoreTimeout,
+		revokeTimeout: oauthHTTPTimeout,
+		now:           nowFn,
 	}, nil
 }
 
@@ -162,7 +184,7 @@ func (m *Manager) Login(ctx context.Context, in Authorization) (SessionInfo, err
 	if err != nil {
 		return SessionInfo{}, err
 	}
-	m.setLocal(grant)
+	m.setLocal(grant, true)
 
 	sessionOnly := SessionInfo{
 		State:      StateSessionOnly,
@@ -214,6 +236,7 @@ func (m *Manager) Login(ctx context.Context, in Authorization) (SessionInfo, err
 		return sessionOnly, saveErr
 	}
 
+	m.setLocal(grant, false)
 	return SessionInfo{
 		State:      StateSignedIn,
 		Storage:    m.store.Name(),
@@ -297,7 +320,7 @@ func (m *Manager) Access(ctx context.Context) (Grant, error) {
 	if m == nil || m.client == nil {
 		return Grant{}, errors.New("Cloudflare session manager is not initialized")
 	}
-	if credstore.Disabled(m.store) {
+	if credstore.Disabled(m.store) || m.hasUnsavedLocal() {
 		return m.accessLocal(ctx)
 	}
 
@@ -310,7 +333,13 @@ func (m *Manager) Access(ctx context.Context) (Grant, error) {
 		grant Grant
 		err   error
 	}
-	// Ownership of unlock belongs to this worker goroutine until any store write + readback finishes.
+	// Ownership of unlock belongs to this worker goroutine until any store read or write+readback finishes.
+	var (
+		phaseMu       sync.Mutex
+		readCompleted bool
+		abandoned     bool
+	)
+	readDone := make(chan struct{})
 	savePhase := make(chan Grant, 1)
 	done := make(chan accessOutcome, 1)
 
@@ -322,6 +351,15 @@ func (m *Manager) Access(ctx context.Context) (Grant, error) {
 		}()
 
 		raw, getErr := m.store.Get(m.key)
+		phaseMu.Lock()
+		if abandoned {
+			phaseMu.Unlock()
+			return
+		}
+		readCompleted = true
+		close(readDone)
+		phaseMu.Unlock()
+
 		if errors.Is(getErr, credstore.ErrNotFound) {
 			if local, ok := m.getLocal(); ok && isGrantFresh(local, m.now()) {
 				done <- accessOutcome{grant: local}
@@ -345,7 +383,7 @@ func (m *Manager) Access(ctx context.Context) (Grant, error) {
 			return
 		}
 		if isGrantFresh(sess.Grant, m.now()) {
-			m.setLocal(sess.Grant)
+			m.setLocal(sess.Grant, false)
 			done <- accessOutcome{grant: sess.Grant}
 			return
 		}
@@ -370,7 +408,7 @@ func (m *Manager) Access(ctx context.Context) (Grant, error) {
 			return
 		}
 
-		m.setLocal(renewed)
+		m.setLocal(renewed, true)
 		if m.beforeSave != nil {
 			m.beforeSave()
 		}
@@ -390,36 +428,54 @@ func (m *Manager) Access(ctx context.Context) (Grant, error) {
 			done <- accessOutcome{grant: renewed, err: fmt.Errorf("%w: %w", ErrPersistenceFailed, writeErr)}
 			return
 		}
+		m.setLocal(renewed, false)
 		done <- accessOutcome{grant: renewed}
 	}()
 
-	// Before the store write phase starts, wait for either completion or ctx/storeTimeout during Get/Refresh.
+	// Phase 1: bound the initial credential-store read; an abandoned read keeps the lock until Get finishes and never refreshes.
+	readTimer := time.NewTimer(m.storeTimeout)
+	select {
+	case <-readDone:
+		readTimer.Stop()
+	case <-ctx.Done():
+		readTimer.Stop()
+		phaseMu.Lock()
+		if !readCompleted {
+			abandoned = true
+			phaseMu.Unlock()
+			return Grant{}, fmt.Errorf("%w: %w", ErrStoreUnavailable, credstore.ErrGivenUp)
+		}
+		phaseMu.Unlock()
+	case <-readTimer.C:
+		phaseMu.Lock()
+		if !readCompleted {
+			abandoned = true
+			phaseMu.Unlock()
+			return Grant{}, fmt.Errorf("%w: %w", ErrStoreUnavailable, credstore.ErrGivenUp)
+		}
+		phaseMu.Unlock()
+	}
+
+	// Phase 2: await freshness check or provider refresh (bounded by ctx and the HTTP client timeout).
 	var renewedInSave Grant
-	inSave := false
 	select {
 	case out := <-done:
 		return out.grant, out.err
 	case g := <-savePhase:
 		renewedInSave = g
-		inSave = true
-	case <-ctx.Done():
-		// If the worker already entered Refresh with ctx, it will finish promptly; if stuck in initial Get, give up while worker retains lock.
-		return Grant{}, fmt.Errorf("%w: %w", ErrStoreUnavailable, credstore.ErrGivenUp)
 	}
 
-	if inSave {
-		timer := time.NewTimer(m.storeTimeout)
-		defer timer.Stop()
-		select {
-		case out := <-done:
-			return out.grant, out.err
-		case <-ctx.Done():
-			return renewedInSave, fmt.Errorf("%w: %w", ErrPersistenceFailed, credstore.ErrGivenUp)
-		case <-timer.C:
-			return renewedInSave, fmt.Errorf("%w: %w", ErrPersistenceFailed, credstore.ErrGivenUp)
-		}
+	// Phase 3: bound the store write and readback while keeping lock ownership in the worker.
+	saveTimer := time.NewTimer(m.storeTimeout)
+	defer saveTimer.Stop()
+	select {
+	case out := <-done:
+		return out.grant, out.err
+	case <-ctx.Done():
+		return renewedInSave, fmt.Errorf("%w: %w", ErrPersistenceFailed, credstore.ErrGivenUp)
+	case <-saveTimer.C:
+		return renewedInSave, fmt.Errorf("%w: %w", ErrPersistenceFailed, credstore.ErrGivenUp)
 	}
-	return Grant{}, ErrStoreUnavailable
 }
 
 func (m *Manager) accessLocal(ctx context.Context) (Grant, error) {
@@ -451,54 +507,119 @@ func (m *Manager) accessLocal(ctx context.Context) (Grant, error) {
 	return renewed, nil
 }
 
-// Logout removes the local session. When revoke is true, it also attempts provider revocation of the refresh token.
-func (m *Manager) Logout(ctx context.Context, revoke bool) error {
+// Logout removes the local session. When revoke is true, it reads the refresh token under the lock,
+// releases the lock for provider revocation under its own timeout, and then removes the local entry
+// under the lock regardless of the revocation outcome.
+func (m *Manager) Logout(ctx context.Context, revoke bool) (LogoutOutcome, error) {
 	if m == nil || m.client == nil {
-		return errors.New("Cloudflare session manager is not initialized")
+		return LogoutOutcome{}, errors.New("Cloudflare session manager is not initialized")
 	}
 
 	local, hadLocal := m.clearLocal()
 	if credstore.Disabled(m.store) {
-		if revoke && hadLocal && local.RefreshToken != "" {
-			if err := m.client.Revoke(ctx, local.RefreshToken); err != nil {
-				return fmt.Errorf("%w: %w", ErrRevocationFailed, err)
-			}
+		out := LogoutOutcome{
+			Local:      LogoutLocalDisabled,
+			Revocation: LogoutRevokeNotRequested,
 		}
-		return nil
+		if !revoke {
+			return out, nil
+		}
+		if !hadLocal {
+			out.Revocation = LogoutRevokeNoSession
+			return out, nil
+		}
+		if local.RefreshToken == "" {
+			out.Revocation = LogoutRevokeNoToken
+			return out, nil
+		}
+		revokeCtx, cancel := context.WithTimeout(ctx, m.revokeTimeout)
+		defer cancel()
+		if err := m.client.Revoke(revokeCtx, local.RefreshToken); err != nil {
+			out.Revocation = LogoutRevokeFailed
+			return out, fmt.Errorf("%w: %w", ErrRevocationFailed, err)
+		}
+		out.Revocation = LogoutRevokeRevoked
+		return out, nil
 	}
 
+	out := LogoutOutcome{Revocation: LogoutRevokeNotRequested}
 	var revokeErr, deleteErr error
-	lockErr := m.runLockedStore(ctx, m.storeTimeout, func() error {
-		var refreshToken string
-		if revoke {
-			if raw, getErr := m.store.Get(m.key); getErr == nil {
-				if sess, decErr := decodeSession(raw, m.client.clientID); decErr == nil {
-					refreshToken = sess.Grant.RefreshToken
-				}
-			}
-			if refreshToken == "" && hadLocal {
-				refreshToken = local.RefreshToken
-			}
-			if refreshToken != "" {
-				if err := m.client.Revoke(ctx, refreshToken); err != nil {
-					revokeErr = fmt.Errorf("%w: %w", ErrRevocationFailed, err)
-				}
-			}
-		}
 
-		if _, delErr := m.store.Delete(m.key); delErr != nil {
+	// Phase 1: when revocation is requested, read the refresh token under the lock, then release the lock.
+	var refreshToken string
+	if revoke {
+		readErr := m.runLockedStore(ctx, m.storeTimeout, func() error {
+			raw, getErr := m.store.Get(m.key)
+			switch {
+			case getErr == nil:
+				sess, decErr := decodeSession(raw, m.client.clientID)
+				if decErr != nil {
+					out.Revocation = LogoutRevokeUnreadable
+					revokeErr = fmt.Errorf("%w: %w", ErrRevocationFailed, decErr)
+					return nil
+				}
+				if sess.Grant.RefreshToken == "" {
+					out.Revocation = LogoutRevokeNoToken
+					return nil
+				}
+				refreshToken = sess.Grant.RefreshToken
+			case errors.Is(getErr, credstore.ErrNotFound):
+				if hadLocal && local.RefreshToken != "" {
+					refreshToken = local.RefreshToken
+				} else {
+					out.Revocation = LogoutRevokeNoSession
+				}
+			default:
+				out.Revocation = LogoutRevokeLookupFailed
+				revokeErr = fmt.Errorf("%w: %w", ErrRevocationFailed, fmt.Errorf("%w: %w", ErrStoreUnavailable, getErr))
+			}
+			return nil
+		})
+		if readErr != nil {
+			out.Revocation = LogoutRevokeLookupFailed
+			revokeErr = fmt.Errorf("%w: %w", ErrRevocationFailed, fmt.Errorf("%w: %w", ErrStoreUnavailable, readErr))
+		}
+	}
+
+	// Phase 2: revoke at the provider outside the lock under its own timeout.
+	if revoke && refreshToken != "" {
+		revokeCtx, cancel := context.WithTimeout(ctx, m.revokeTimeout)
+		err := m.client.Revoke(revokeCtx, refreshToken)
+		cancel()
+		if err != nil {
+			out.Revocation = LogoutRevokeFailed
+			revokeErr = fmt.Errorf("%w: %w", ErrRevocationFailed, err)
+		} else {
+			out.Revocation = LogoutRevokeRevoked
+		}
+	}
+
+	// Phase 3: always attempt local removal under the lock with its own store timeout.
+	delLockErr := m.runLockedStore(ctx, m.storeTimeout, func() error {
+		removed, delErr := m.store.Delete(m.key)
+		if delErr != nil {
+			out.Local = LogoutLocalFailed
 			deleteErr = fmt.Errorf("%w: %w", ErrStoreUnavailable, delErr)
 			return nil
 		}
 		if _, verifyErr := m.store.Get(m.key); !errors.Is(verifyErr, credstore.ErrNotFound) {
+			out.Local = LogoutLocalFailed
 			deleteErr = fmt.Errorf("%w: delete verification failed", ErrStoreUnavailable)
+			return nil
+		}
+		if removed {
+			out.Local = LogoutLocalRemoved
+		} else {
+			out.Local = LogoutLocalNone
 		}
 		return nil
 	})
-	if lockErr != nil {
-		return fmt.Errorf("%w: %w", ErrStoreUnavailable, lockErr)
+	if delLockErr != nil {
+		out.Local = LogoutLocalFailed
+		deleteErr = fmt.Errorf("%w: %w", ErrStoreUnavailable, delLockErr)
 	}
-	return errors.Join(revokeErr, deleteErr)
+
+	return out, errors.Join(revokeErr, deleteErr)
 }
 
 func (m *Manager) saveSessionLocked(ctx context.Context, s Session) error {
@@ -558,12 +679,19 @@ func (m *Manager) runLockedStore(ctx context.Context, wait time.Duration, fn fun
 	}
 }
 
-func (m *Manager) setLocal(g Grant) {
+func (m *Manager) setLocal(g Grant, unsaved bool) {
 	m.mu.Lock()
 	m.localGrant = g
 	m.localGrant.Scopes = slices.Clone(g.Scopes)
 	m.hasLocal = true
+	m.localUnsaved = unsaved
 	m.mu.Unlock()
+}
+
+func (m *Manager) hasUnsavedLocal() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hasLocal && m.localUnsaved
 }
 
 func (m *Manager) getLocal() (Grant, bool) {
@@ -583,6 +711,7 @@ func (m *Manager) clearLocal() (Grant, bool) {
 	g, ok := m.localGrant, m.hasLocal
 	m.localGrant = Grant{}
 	m.hasLocal = false
+	m.localUnsaved = false
 	return g, ok
 }
 

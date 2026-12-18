@@ -244,3 +244,128 @@ func TestCloudflareStatusAndLogoutCLI(t *testing.T) {
 		t.Fatalf("usage errors opened session %d times", usageCalls.Load())
 	}
 }
+
+func TestCloudflareLogoutRevokeOnlyWhenProviderSucceeds(t *testing.T) {
+	var revokeCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth2/revoke" {
+			revokeCalls.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	const clientID = "000000000000000000000000000000f6"
+	prevRuntime := cloudflareRuntimeProvider
+	prevSession := cloudflareSessionProvider
+	t.Cleanup(func() {
+		cloudflareRuntimeProvider = prevRuntime
+		cloudflareSessionProvider = prevSession
+	})
+	cloudflareSessionProvider = cloudflareSession
+
+	makeRuntime := func(t *testing.T, store credstore.Store) {
+		t.Helper()
+		dir := t.TempDir()
+		cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+			return cloudflareRuntime{
+				AuthorizeURL: srv.URL + "/oauth2/auth",
+				TokenURL:     srv.URL + "/oauth2/token",
+				RevokeURL:    srv.URL + "/oauth2/revoke",
+				CallbackURL:  "http://127.0.0.1:0/oauth/callback",
+				APIBase:      srv.URL + "/client/v4",
+				StateDir:     dir,
+				ClientID:     clientID,
+				Namespace:    "kedgr-cloudflare-e2e-" + clientID,
+				SessionStore: func(string) (credstore.Store, error) { return store, nil },
+			}, nil
+		}
+	}
+
+	cases := []struct {
+		name     string
+		setup    func(t *testing.T) credstore.Store
+		wantCode int
+	}{
+		{
+			name:     "disabled-storage",
+			setup:    func(t *testing.T) credstore.Store { return credstore.None() },
+			wantCode: 0,
+		},
+		{
+			name:     "no-saved-session",
+			setup:    func(t *testing.T) credstore.Store { return credtest.NewMemory() },
+			wantCode: 0,
+		},
+		{
+			name: "unreadable-session",
+			setup: func(t *testing.T) credstore.Store {
+				m := credtest.NewMemory()
+				if err := m.Set(credstore.Key{
+					URL:         "https://dash.cloudflare.com",
+					Project:     "cloudflare",
+					Environment: "operator",
+					Variable:    "oauth-session",
+				}, `{"v":999,"corrupt":true}`); err != nil {
+					t.Fatal(err)
+				}
+				return m
+			},
+			wantCode: 1,
+		},
+		{
+			name: "failed-lookup",
+			setup: func(t *testing.T) credstore.Store {
+				return &failingGetStore{Memory: credtest.NewMemory(), getErr: credstore.ErrUnavailable}
+			},
+			wantCode: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, asJSON := range []bool{true, false} {
+			mode := "text"
+			args := []string{"cloudflare", "logout", "--revoke"}
+			if asJSON {
+				mode = "json"
+				args = append(args, "--json")
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				revokeCalls.Store(0)
+				makeRuntime(t, tc.setup(t))
+				code, out, errs := runCLI(args...)
+				if code != tc.wantCode {
+					t.Fatalf("exit %d, want %d; stdout=%q stderr=%q", code, tc.wantCode, out, errs)
+				}
+				if revokeCalls.Load() != 0 {
+					t.Fatalf("unexpected provider revoke calls: %d", revokeCalls.Load())
+				}
+				if asJSON {
+					var res cloudflareLogoutResult
+					if err := json.Unmarshal([]byte(out), &res); err != nil {
+						t.Fatalf("decode JSON %q: %v", out, err)
+					}
+					if res.Revoked {
+						t.Fatalf("reported revoked=true without provider revocation: %+v", res)
+					}
+				} else {
+					if strings.Contains(out, "refresh grant revoked") {
+						t.Fatalf("text output falsely claimed grant revoked: %q", out)
+					}
+				}
+			})
+		}
+	}
+}
+
+type failingGetStore struct {
+	*credtest.Memory
+	getErr error
+}
+
+func (s *failingGetStore) Get(k credstore.Key) (string, error) {
+	if s.getErr != nil {
+		return "", s.getErr
+	}
+	return s.Memory.Get(k)
+}
