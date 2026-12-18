@@ -86,6 +86,7 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 			fmt.Errorf("approval %s could not be verified in the agent approval inventory", attempt.ApprovalID)
 	}
 
+	terminalApproval := false
 	if matched != nil {
 		if attempt.ApprovalID == "" && validCloudflareApprovalID(matched.ID) {
 			attempt.ApprovalID = matched.ID
@@ -131,6 +132,7 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 					errors.New("candidate Cloudflare credential is retained as the agent's previous credential")
 			}
 			status = reread
+			terminalApproval = true
 
 		case "rejected", "expired":
 			// Confirm current agent state did not install or retain the candidate before proposing cleanup.
@@ -147,11 +149,21 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 					errors.New("candidate Cloudflare credential is retained as the agent's previous credential")
 			}
 			status = reread
+			terminalApproval = true
 
 		default:
 			return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("inspect approval %s and Cloudflare account %s before retrying", matched.ID, attempt.AccountID), cloudflareOutcome{ApprovalID: matched.ID}),
 				fmt.Errorf("approval %s has unrecognized status %q", matched.ID, matched.Status)
 		}
+	}
+
+	// Once an installation POST may have been sent, require authoritative proof that
+	// installation cannot happen (a terminal approval decision or a superseding agent
+	// revision) before proposing orphan cleanup.
+	if (attempt.Phase == cloudflareAttemptPhaseInstall || attempt.Phase == cloudflareAttemptPhaseHeld) &&
+		!terminalApproval && status.Revision <= attempt.ExpectedRevision {
+		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("installation outcome for %s is still uncertain at revision %d; inspect %s and Cloudflare account %s before retrying kedgr cloudflare connect --resume", wantConfirm, status.Revision, wantConfirm, attempt.AccountID), cloudflareOutcome{ApprovalID: attempt.ApprovalID}),
+			errors.New("installation outcome is uncertain: agent revision is unchanged and no terminal approval decision was found")
 	}
 
 	// Candidate is not installed, not retained as previous, and has no pending/unconfirmed approval.

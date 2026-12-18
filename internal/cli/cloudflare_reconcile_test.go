@@ -1075,3 +1075,49 @@ func TestConnectStep2ReconcilesUnfinishedAttemptBeforeCreating(t *testing.T) {
 		t.Fatalf("connect created a second token instead of reconciling existing attempt")
 	}
 }
+
+func TestConnectReconcileInstallingLostResponseUnchangedRevisionStaysUncertain(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+	zoneID := firstZoneID(t, fake, "acct-shop")
+	_, dir, attempt, policies := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zoneID)
+	tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+		AccountID:     attempt.AccountID,
+		Name:          attempt.Name,
+		ProvisionerID: attempt.ClientID,
+		IssuedOn:      attempt.StartedAt.Format(time.RFC3339),
+		Policies:      policies,
+	})
+	attempt.TokenID = tokID
+	attempt.Phase = cloudflareAttemptPhaseInstall
+	attempt.ExpectedRevision = 0
+	if err := writeCloudflareAttempt(dir, attempt); err != nil {
+		t.Fatal(err)
+	}
+	// Agent revision is still 0 (unchanged), candidate not installed, and approval inventory is empty:
+	// the agent may still be verifying/committing the candidate.
+	agent.approvals = []api.ApprovalInfo{}
+
+	beforeCalls := len(fake.Calls())
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+	if code != 1 {
+		t.Fatalf("installing lost-response with unchanged revision exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+	}
+	if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+		t.Fatalf("lost-response with unchanged revision deleted candidate %v", deletes)
+	}
+	remaining, err := readCloudflareAttempts(dir, attempt.TargetKey)
+	if err != nil || len(remaining) != 1 {
+		t.Fatalf("expected attempt retained while installation outcome is uncertain, got %+v err=%v", remaining, err)
+	}
+	var doc cloudflareConnectOutcomeJSON
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("decode JSON: %v\n%s", err, out.String())
+	}
+	if doc.OutcomeState != "uncertain" {
+		t.Fatalf("expected uncertain state, got %+v", doc)
+	}
+}
