@@ -320,7 +320,7 @@ pass "step 2: protected image + Compose overlay previews precisely the two accou
 # ---------------------------------------------------------------------------
 curl_local -fsS -X DELETE "http://$addr/_fake/calls" >/dev/null || die "clear calls before step 4"
 step4_out=$(CI= PATH="$work/browser-bin:$PATH" "$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --confirm "$dns_proj/$dns_env" --json 2>"$work/step4.err") || die "step 4 upgrade connect failed" "$(cat "$work/step4.err")"
-jq -e '.outcome_state=="connected" and .outcome_action=="replace" and .credential_installed==true and .credential_confirmed==true and .retirement_pending==false' <<<"$step4_out" >/dev/null || die "step 4 unexpected outcome" "$step4_out"
+jq -e '.outcome_state=="connected" and .outcome_action=="retire" and .credential_installed==true and .credential_confirmed==true and .retirement_pending==false' <<<"$step4_out" >/dev/null || die "step 4 unexpected outcome" "$step4_out"
 
 browser_count=$(wc -l <"$work/browser.events") || die "count browser events"
 [ "$browser_count" -eq 1 ] || die "expected 1 incremental browser authorization, got $browser_count"
