@@ -153,7 +153,11 @@ func validComposeHostnameName(name, service string, ctr engine.ComposeContainer)
 func composeRouteWants(app string, hosts []manifest.ComposeHostname, targets map[string]string) []RouteWant {
 	var wants []RouteWant
 	for _, h := range hosts {
-		wants = append(wants, RouteWant{Hostname: h.Hostname, App: app, Role: h.Service, Service: fmt.Sprintf("http://%s:%d", targets[h.Service], h.Port)})
+		w := RouteWant{Hostname: h.Hostname, App: app, Role: h.Service, Service: fmt.Sprintf("http://%s:%d", targets[h.Service], h.Port)}
+		if h.Access != nil {
+			w.Access = *h.Access
+		}
+		wants = append(wants, w)
 	}
 	return sortedWants(wants)
 }
@@ -177,8 +181,10 @@ func (c *Controller) finishComposePublish(ctx context.Context, opID string, req 
 		return out
 	}
 	app := req.Manifest.Apps[req.App]
-	var err error
-	if len(app.Hostnames) > 0 {
+	// The planned wants carry the intended policies. The live lookup below only replaces targets, and may fail, so the
+	// protection is recorded first.
+	err := ing.sync.recordAccessIntents(ctx, ing.wants)
+	if err == nil && len(app.Hostnames) > 0 {
 		ing.wants, err = c.liveComposeWants(ctx, req.Manifest, req.App, app.Hostnames)
 	}
 	if err == nil {

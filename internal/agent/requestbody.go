@@ -62,8 +62,8 @@ func readRequest(w http.ResponseWriter, r *http.Request, v any, optional bool) e
 	return nil
 }
 
-// refusePlacementNulls refuses a body whose manifest, a field of v, writes a placement's server or labels as null
-// (manifest.PlacementNulls). Here the null is still visible; v holds an absent key in its place.
+// refusePlacementNulls refuses explicit nulls in placement selectors and Access fields of a request's manifest.
+// Here the null is still visible; v holds an absent key in its place.
 func refusePlacementNulls(body []byte, v any) error {
 	t := reflect.TypeOf(v).Elem()
 	if t.Kind() != reflect.Struct {
@@ -80,6 +80,9 @@ func refusePlacementNulls(body []byte, v any) error {
 		}
 		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
 		if problems := manifest.PlacementNulls(fields[name]); len(problems) > 0 {
+			return problems
+		}
+		if problems := manifest.AccessNulls(fields[name]); len(problems) > 0 {
 			return problems
 		}
 	}

@@ -58,12 +58,34 @@ func (f updatableFake) UpdateService(_ context.Context, id string, _ uint64, spe
 type callLog struct {
 	mu      sync.Mutex
 	entries []string
+	// observe, when set, sees each entry before the write it names reaches Docker or Cloudflare.
+	observe func(entry string)
+	// answer, when set, may replace the body of each Cloudflare answer to a write, given the request's method and path.
+	answer func(method, path string, body []byte) []byte
 }
 
 func (l *callLog) add(entry string) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.entries = append(l.entries, entry)
+	observe := l.observe
+	l.mu.Unlock()
+	if observe != nil {
+		observe(entry)
+	}
+}
+
+// watch sets the observer of later entries.
+func (l *callLog) watch(observe func(entry string)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.observe = observe
+}
+
+// rewrite sets the rewriter of later Cloudflare write answers.
+func (l *callLog) rewrite(answer func(method, path string, body []byte) []byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.answer = answer
 }
 
 func (l *callLog) all() []string {
@@ -139,10 +161,27 @@ func (e *loggedEngine) StopContainer(context.Context, string, int) error { retur
 // logRequests records each Cloudflare request that is not a read, before the fake answers it.
 func logRequests(calls *callLog, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			calls.add("cloudflare " + r.Method + " " + strings.TrimPrefix(r.URL.Path, "/client/v4"))
+		path := strings.TrimPrefix(r.URL.Path, "/client/v4")
+		if r.Method == http.MethodGet {
+			next.ServeHTTP(w, r)
+			return
 		}
-		next.ServeHTTP(w, r)
+		calls.add("cloudflare " + r.Method + " " + path)
+		calls.mu.Lock()
+		answer := calls.answer
+		calls.mu.Unlock()
+		if answer == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		next.ServeHTTP(rec, r)
+		for k, v := range rec.Header() {
+			w.Header()[k] = v
+		}
+		w.Header().Del("Content-Length")
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(answer(r.Method, path, rec.Body.Bytes()))
 	})
 }
 
@@ -575,7 +614,8 @@ func TestDNSPlanningDecidesEachRecord(t *testing.T) {
 				tc.seed(t, f, tid, op)
 			}
 			sy := &ingressSync{c: f.ctrl, cf: f.api, opID: op.ID, st: state.IngressState{AccountID: ingressAccount, APITokenSecret: ingressSecret, TunnelID: tid, TunnelName: ingressTunnel, DNS: true}}
-			plan, _, steps, err := sy.plan(context.Background(), tc.wants, everyRoute, tc.replace)
+			work, err := sy.plan(context.Background(), tc.wants, everyRoute, tc.replace)
+			plan, steps := work.Plan, work.DNS
 			if err != nil {
 				t.Fatal(err)
 			}

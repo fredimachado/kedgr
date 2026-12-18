@@ -413,6 +413,7 @@ func TestImagePlanAcceptsAdoptionAndIngressShapes(t *testing.T) {
 	for _, extra := range []string{
 		`,"ingress":{"tunnel":"t","dns":false,"changes":[]}`,
 		`,"ingress":{"tunnel":"t","tunnel_id":"id","dns":true,"changes":[{"hostname":"one.example","app":"api","role":"web","route":"add","dns":"adopt","target":"http://api-web:80"},{"hostname":"old.example","app":"api","role":"former","route":"release","dns":"release","previous":"http://old:80"}]}`,
+		`,"ingress":{"tunnel":"t","dns":true,"changes":[{"hostname":"one.example","app":"api","role":"web","route":"change","dns":"keep","target":"http://api-web:80","previous":"http://api-web:80","access":"one.example: protected by family"}]}`,
 	} {
 		data := fmt.Sprintf(`{"app":"api","image":%q,"tag":"stable","roles":["web"]%s}`, image, extra)
 		if err := imagePlan([]byte(data), m, api.DeployRequest{App: "api"}, image, "stable"); err != nil {
@@ -467,6 +468,8 @@ func TestSingleTagRejectsMalformedIngressBeforeMutation(t *testing.T) {
 		{"wrong dns type", `,"ingress":{"tunnel":"t","dns":"yes","changes":[]}`},
 		{"malformed change", `,"ingress":{"tunnel":"t","dns":false,"changes":[{"hostname":"api.example","route":null}]}`},
 		{"unknown route", `,"ingress":{"tunnel":"t","dns":false,"changes":[{"hostname":"api.example","route":"restart"}]}`},
+		{"null access", `,"ingress":{"tunnel":"t","dns":false,"changes":[{"hostname":"api.example","route":"keep","access":null}]}`},
+		{"wrong access type", `,"ingress":{"tunnel":"t","dns":false,"changes":[{"hostname":"api.example","route":"keep","access":true}]}`},
 		{"ordinary adoption changes", `,"changes":["adoption-only change"]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1,0 +1,15 @@
+{
+  "access_session": "168h",
+  "configured": true,
+  "global_session": "24h",
+  "global_session_shorter": true,
+  "routes": [
+    {
+      "access": "family",
+      "access_session": "168h",
+      "app": "app",
+      "hostname": "app.example.com",
+      "role": "web"
+    }
+  ]
+}

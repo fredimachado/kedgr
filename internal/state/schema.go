@@ -20,8 +20,11 @@ const bootstrapSchema = `
  CREATE TABLE IF NOT EXISTS bindings ` + bindingsTable + `;
  CREATE TABLE IF NOT EXISTS secrets (environment TEXT NOT NULL, name TEXT NOT NULL, registry TEXT NOT NULL, sealed BLOB NOT NULL, PRIMARY KEY(environment,name));
  CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, operation_id TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, remote TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL, created INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS ingress (environment TEXT PRIMARY KEY, account_id TEXT NOT NULL, api_token_secret TEXT NOT NULL, tunnel_id TEXT NOT NULL, tunnel_name TEXT NOT NULL, dns INTEGER NOT NULL, updated INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS ingress (environment TEXT PRIMARY KEY, account_id TEXT NOT NULL, api_token_secret TEXT NOT NULL, tunnel_id TEXT NOT NULL, tunnel_name TEXT NOT NULL, dns INTEGER NOT NULL, updated INTEGER NOT NULL, access_session TEXT NOT NULL DEFAULT '');
  CREATE TABLE IF NOT EXISTS ingress_routes (environment TEXT NOT NULL, hostname TEXT NOT NULL, app TEXT NOT NULL, role TEXT NOT NULL, service TEXT NOT NULL, zone_id TEXT NOT NULL, dns_record_id TEXT NOT NULL, route_created INTEGER NOT NULL DEFAULT 1, dns_created INTEGER NOT NULL DEFAULT 1, dns_prior_comment TEXT NOT NULL DEFAULT '', PRIMARY KEY(environment, hostname));
+ CREATE TABLE IF NOT EXISTS ingress_access_intents (environment TEXT NOT NULL, hostname TEXT NOT NULL, app TEXT NOT NULL, role TEXT NOT NULL, policy TEXT NOT NULL, PRIMARY KEY(environment, hostname));
+ CREATE TABLE IF NOT EXISTS ingress_access_apps (environment TEXT NOT NULL, hostname TEXT NOT NULL, app TEXT NOT NULL, role TEXT NOT NULL, account_id TEXT NOT NULL, app_id TEXT NOT NULL, policy TEXT NOT NULL, policy_id TEXT NOT NULL, audience TEXT NOT NULL, team_name TEXT NOT NULL, session TEXT NOT NULL, created INTEGER NOT NULL CHECK(created IN (0,1)), PRIMARY KEY(environment, hostname));
+ CREATE TABLE IF NOT EXISTS ingress_access_policies (environment TEXT NOT NULL, account_id TEXT NOT NULL, name TEXT NOT NULL, policy_id TEXT NOT NULL, created INTEGER NOT NULL CHECK(created IN (0,1)), PRIMARY KEY(environment, name));
  CREATE TABLE IF NOT EXISTS checks (environment TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL, since INTEGER NOT NULL, notified_state TEXT NOT NULL, notified INTEGER NOT NULL, incident_state TEXT NOT NULL DEFAULT '', incident_started INTEGER NOT NULL DEFAULT 0, incident_delivered INTEGER NOT NULL DEFAULT 0, summary_state TEXT NOT NULL DEFAULT '', summary_started INTEGER NOT NULL DEFAULT 0, summary_ended INTEGER NOT NULL DEFAULT 0, summary_count INTEGER NOT NULL DEFAULT 0, delivered_keys TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(environment, name));
  CREATE TABLE IF NOT EXISTS job_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, job TEXT NOT NULL, app TEXT NOT NULL, trigger TEXT NOT NULL, scheduled INTEGER NOT NULL, started INTEGER NOT NULL, finished INTEGER NOT NULL, status TEXT NOT NULL, exit_code INTEGER, detail TEXT NOT NULL, container TEXT NOT NULL, output_sealed BLOB);
  CREATE UNIQUE INDEX IF NOT EXISTS job_runs_occurrence ON job_runs(environment, job, scheduled) WHERE scheduled <> 0;
@@ -172,6 +175,7 @@ var schemaSteps = [...]schemaStep{
 	31: {apply: schema31, existingOnly: true},
 	32: {}, // The trivy_checkpoint table is created by the unconditional bootstrap DDL.
 	33: {apply: schema33, existingOnly: true},
+	34: {apply: schema34, existingOnly: true},
 }
 
 const schemaVersion = len(schemaSteps) - 1
@@ -402,6 +406,18 @@ func schema33(tx *sql.Tx) error {
 	err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('checks') WHERE name='delivered_keys'`).Scan(&has)
 	if err == nil && has == 0 {
 		_, err = tx.Exec(`ALTER TABLE checks ADD COLUMN delivered_keys TEXT NOT NULL DEFAULT '[]'`)
+	}
+	return err
+}
+
+// schema34 gives managed ingress the configured Access application session. Existing ingress has no Access configured,
+// so it starts empty; the ingress_access_* tables come from the unconditional bootstrap DDL and start with no intent,
+// application or policy. An ingress table the bootstrap DDL just created already has the column.
+func schema34(tx *sql.Tx) error {
+	var has int
+	err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('ingress') WHERE name='access_session'`).Scan(&has)
+	if err == nil && has == 0 {
+		_, err = tx.Exec(`ALTER TABLE ingress ADD COLUMN access_session TEXT NOT NULL DEFAULT ''`)
 	}
 	return err
 }

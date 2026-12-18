@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -129,13 +131,15 @@ func (c *Controller) verifyOutside(ctx context.Context, opID, role string, hostn
 type verifyResult struct{ status, text string }
 
 // askOutside makes up to outsideTries GET requests to https://host/ and stops at the first status below 500. It does not
-// follow redirects: a redirect is an answer.
+// follow redirects: a redirect is an answer, and one to the Cloudflare Access login of the team that the hostname's recorded
+// application requires says the hostname is protected. Where a redirect leads is never shown.
 func (c *Controller) askOutside(ctx context.Context, role, host string) verifyResult {
 	client := http.Client{Timeout: outsideTimeout}
 	if c.Outside != nil {
 		client = *c.Outside
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	team := c.accessTeam(ctx, host)
 	pause := c.outsidePause
 	if pause <= 0 {
 		pause = outsidePauseDefault
@@ -163,6 +167,9 @@ func (c *Controller) askOutside(ctx context.Context, role, host string) verifyRe
 		}
 		resp.Body.Close() //nolint:errcheck // The HTTP status already determines the outside check.
 		status = resp.StatusCode
+		if accessRedirect(resp, team) {
+			return verifyResult{"ok", fmt.Sprintf("role %s: %s is protected by Cloudflare Access: it redirects to the login from outside", role, url)}
+		}
 		if status < 500 {
 			return verifyResult{"ok", fmt.Sprintf("role %s: %s answers with status %d from outside", role, url, status)}
 		}
@@ -180,4 +187,33 @@ func (c *Controller) verifyEvent(ctx context.Context, opID, role, check, status,
 		return
 	}
 	_ = c.Store.AppendEvent(ctx, opID, state.Event{Kind: "verify", Data: data}) //nolint:errcheck // The completed probe determines its result; this event only reports it.
+}
+
+// accessTeam is the Cloudflare Access team that the recorded application of host requires, or "" when host has none.
+func (c *Controller) accessTeam(ctx context.Context, host string) string {
+	apps, err := c.Store.AccessApplications(ctx, "")
+	if err != nil {
+		return ""
+	}
+	for _, a := range apps {
+		if a.Hostname == host {
+			return a.TeamName
+		}
+	}
+	return ""
+}
+
+// accessRedirect reports whether resp redirects to the Cloudflare Access login of team: HTTPS to exactly
+// <team>.cloudflareaccess.com, in any case, without userinfo or a port. An empty team matches no redirect.
+func accessRedirect(resp *http.Response, team string) bool {
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	default:
+		return false
+	}
+	if team == "" {
+		return false
+	}
+	u, err := url.Parse(resp.Header.Get("Location"))
+	return err == nil && u.Scheme == "https" && u.User == nil && u.Port() == "" && strings.EqualFold(u.Host, team+".cloudflareaccess.com")
 }

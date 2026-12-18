@@ -191,8 +191,9 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 		}
 		t, err := c.ingressTargetFor(ctx, manifest.Manifest{})
 		if err == nil {
-			var ip IngressPlan
-			if ip, _, _, err = c.newIngressSync(t, "", tunnelIDOf(t.tunnel)).plan(ctx, nil, everyRoute, false); err == nil {
+			var work ingressWork
+			if work, err = c.newIngressSync(t, "", tunnelIDOf(t.tunnel)).plan(ctx, nil, everyRoute, false); err == nil {
+				ip := work.Plan
 				for _, ch := range ip.Changes {
 					noteRemoved(ch, removedRoutes, removedRecords)
 					if !routeApps[ch.App] {
@@ -200,6 +201,20 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 					}
 				}
 				d.plan.Blockers = append(d.plan.Blockers, ip.Conflicts...)
+				// The apps' removals show their own notes; the rest is the cleanup only the outer pass does, such as the
+				// policies it deletes once the last application goes.
+				shown := map[string]bool{}
+				for _, a := range d.plan.Apps {
+					for _, n := range a.Notes {
+						shown[n] = true
+					}
+				}
+				for _, n := range ip.Notes {
+					if !shown[n] {
+						d.plan.Notes = append(d.plan.Notes, n)
+					}
+				}
+				d.plan.AccessDigest = ip.AccessDigest
 			}
 		}
 		var refusal Refusal

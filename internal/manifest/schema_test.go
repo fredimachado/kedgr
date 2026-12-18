@@ -25,6 +25,9 @@ func schemaOf(t *testing.T, overlay bool) map[string]any {
 
 // withoutNull is the schema of a value of an overlay without its null branch, which is the value's own schema.
 func withoutNull(node map[string]any) map[string]any {
+	if !acceptsNull(node) {
+		return node
+	}
 	branches, _ := node["anyOf"].([]any)
 	for _, b := range branches {
 		if m, ok := b.(map[string]any); ok && m["type"] != "null" {
@@ -103,7 +106,7 @@ func TestJSONSchemaClosesEveryObjectOfKeys(t *testing.T) {
 			}
 			// Conditions and their consequences constrain a subset of an already closed object's keys.
 			for k, v := range n {
-				walk(path+"/"+k, v, conditional || k == "if" || k == "then")
+				walk(path+"/"+k, v, conditional || k == "if" || k == "then" || k == "anyOf" && n["type"] == "object" && n["additionalProperties"] == false)
 			}
 		case []any:
 			for _, v := range n {

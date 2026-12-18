@@ -1,0 +1,566 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"kedgr/internal/api"
+	"kedgr/internal/cloudflare"
+	"kedgr/internal/cloudflare/cftest"
+	"kedgr/internal/deploy"
+	"kedgr/internal/dialtest"
+	"kedgr/internal/monitor"
+	"kedgr/internal/scope"
+	"kedgr/internal/state"
+)
+
+// handlerTransport serves requests in memory with h, so a test in a synctest bubble can make them. before, when set, runs
+// first and can refuse the request; after, when set, can change the body of the answer.
+type handlerTransport struct {
+	h      http.Handler
+	before func(*http.Request) error
+	after  func(*http.Request, []byte) []byte
+}
+
+func (t handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if t.before != nil {
+		if err := t.before(r); err != nil {
+			return nil, err
+		}
+	}
+	rec := httptest.NewRecorder()
+	t.h.ServeHTTP(rec, r)
+	if t.after != nil {
+		rec.Body = bytes.NewBuffer(t.after(r, rec.Body.Bytes()))
+	}
+	resp := rec.Result()
+	resp.Request = r
+	return resp, nil
+}
+
+const accessTestAccount = "acct"
+
+var accessTestScope = scope.ID{Project: "demo", Environment: "lab"}
+
+// accessFixture is the lab environment of demo with managed ingress, an Access family policy and a protected application
+// and connector guard for each protected hostname, in a fake Cloudflare account the agent reaches in memory. The account
+// also holds an unmarked application of other.example.com, created first, which the environment does not manage.
+// accessRequests counts the agent's Access requests; block, when set, runs before each of them. incomplete, when
+// set, is a policy whose detail Cloudflare answers without its reusable flag.
+type accessFixture struct {
+	t              *testing.T
+	s              *state.Store
+	cf             *cftest.Fake
+	api            *cloudflare.Client
+	ctrl           *deploy.Controller
+	tunnel         string
+	provider       string
+	family         cloudflare.AccessPolicy
+	apps           map[string]cloudflare.AccessApp
+	accessRequests atomic.Int32
+	block          func(*http.Request) error
+	incomplete     string
+	requests       int
+}
+
+func newAccessFixture(t *testing.T, protected ...string) *accessFixture {
+	t.Helper()
+	ctx := context.Background()
+	f := &accessFixture{t: t, s: openIngressStore(t), cf: cftest.New(ingressTestCFToken, accessTestAccount), apps: map[string]cloudflare.AccessApp{}}
+	if err := f.s.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "CF_TOKEN"}, []byte(ingressTestCFToken)); err != nil {
+		t.Fatal(err)
+	}
+	const base = "http://cloudflare.test/client/v4"
+	f.api = &cloudflare.Client{BaseURL: base, Token: ingressTestCFToken, HTTP: &http.Client{Transport: handlerTransport{h: f.cf.Handler()}}}
+	agentHTTP := &http.Client{Transport: handlerTransport{h: f.cf.Handler(), before: func(r *http.Request) error {
+		if !strings.Contains(r.URL.Path, "/access/") {
+			return nil
+		}
+		f.accessRequests.Add(1)
+		if f.block != nil {
+			return f.block(r)
+		}
+		return nil
+	}, after: f.answer}}
+	f.ctrl = &deploy.Controller{Store: f.s, Project: "demo", Environment: "lab", CloudflareURL: base, CloudflareHTTP: agentHTTP}
+	f.tunnel = f.cf.AddTunnel("demo-lab", true)
+	f.cf.SetTunnelStatus(f.tunnel, "healthy", 1)
+	idp, err := f.api.CreateOneTimePIN(ctx, accessTestAccount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.provider = idp.ID
+	manual := f.policy("manual")
+	f.app("other.example.com", "manual-app", manual.ID)
+	f.family = f.policy(cloudflare.AccessName(accessTestScope, "policy", "family"))
+	intents := []state.AccessIntent{{Hostname: "pub.example.com", App: "pub", Role: "web"}}
+	for _, host := range protected {
+		intents = append(intents, state.AccessIntent{Hostname: host, App: strings.TrimSuffix(host, ".example.com"), Role: "web", Policy: "family"})
+	}
+	f.locked(func(opID string) error {
+		if err := f.s.SetIngress(ctx, opID, state.IngressState{AccountID: accessTestAccount, APITokenSecret: "CF_TOKEN", TunnelID: f.tunnel, TunnelName: "demo-lab", DNS: true, AccessSession: "168h"}); err != nil {
+			return err
+		}
+		if err := f.s.SetAccessIntents(ctx, opID, intents); err != nil {
+			return err
+		}
+		if len(protected) == 0 {
+			return nil
+		}
+		return f.s.SetAccessPolicy(ctx, opID, state.AccessPolicy{AccountID: accessTestAccount, Name: "family", PolicyID: f.family.ID, Created: true})
+	})
+	for _, host := range protected {
+		f.protect(host)
+	}
+	f.writeGuards()
+	return f
+}
+
+// answer drops the reusable flag from the detail of the incomplete policy, as an incomplete Cloudflare answer would.
+func (f *accessFixture) answer(r *http.Request, body []byte) []byte {
+	if f.incomplete == "" || r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/access/policies/"+f.incomplete) {
+		return body
+	}
+	var answer map[string]json.RawMessage
+	var result map[string]json.RawMessage
+	if json.Unmarshal(body, &answer) != nil || json.Unmarshal(answer["result"], &result) != nil || result["reusable"] == nil {
+		f.t.Errorf("policy detail %s", body)
+		return body
+	}
+	delete(result, "reusable")
+	var err error
+	if answer["result"], err = json.Marshal(result); err != nil {
+		f.t.Error(err)
+	}
+	out, err := json.Marshal(answer)
+	if err != nil {
+		f.t.Error(err)
+	}
+	return out
+}
+
+// locked runs fn under an operation's environment lock, as the deploy that records Access state does.
+func (f *accessFixture) locked(fn func(opID string) error) {
+	f.t.Helper()
+	ctx := context.Background()
+	f.requests++
+	op, _, err := f.s.Admit(ctx, state.Admission{RequestID: "access-" + string(rune('a'+f.requests)), ActorID: "admin", Kind: "ingress", App: "ingress", PublicRequest: []byte(`{}`)})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err = fn(op.ID); err != nil {
+		f.t.Fatal(err)
+	}
+	if err = f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded"}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *accessFixture) policy(name string) cloudflare.AccessPolicy {
+	f.t.Helper()
+	p, err := f.api.CreateAccessPolicy(context.Background(), accessTestAccount, cloudflare.AccessPolicySpec{Name: name, Decision: "allow",
+		Include: []cloudflare.AccessRule{{Email: &cloudflare.AccessEmail{Email: "a@example.com"}}}})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return p
+}
+
+func (f *accessFixture) appSpec(host, name, policyID string) cloudflare.AccessAppSpec {
+	return cloudflare.AccessAppSpec{Name: name, Type: "self_hosted", Destinations: []cloudflare.AccessDestination{{Type: "public", URI: host}},
+		AllowedIDPs: []string{f.provider}, AutoRedirectToIdentity: true, SessionDuration: "168h", Policies: []cloudflare.AccessPolicyLink{{ID: policyID, Precedence: 1}}}
+}
+
+func (f *accessFixture) app(host, name, policyID string) cloudflare.AccessApp {
+	f.t.Helper()
+	a, err := f.api.CreateAccessApp(context.Background(), accessTestAccount, f.appSpec(host, name, policyID))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return a
+}
+
+// protect creates host's application under the family policy and records it, as a publication does.
+func (f *accessFixture) protect(host string) {
+	f.t.Helper()
+	a := f.app(host, cloudflare.AccessName(accessTestScope, "app", host), f.family.ID)
+	f.apps[host] = a
+	f.locked(func(opID string) error {
+		return f.s.SetAccessApplication(context.Background(), opID, state.AccessApplication{Hostname: host, App: strings.TrimSuffix(host, ".example.com"), Role: "web",
+			AccountID: accessTestAccount, AppID: a.ID, Policy: "family", PolicyID: f.family.ID, Audience: a.AUD, TeamName: "fixture", Session: "168h", Created: true})
+	})
+}
+
+// writeGuards sets the tunnel configuration: a rule for pub.example.com and one guarded by its application for each
+// protected hostname.
+func (f *accessFixture) writeGuards() {
+	f.t.Helper()
+	rules := []map[string]any{{"hostname": "pub.example.com", "service": "http://demo-lab-pub-web:8080"}}
+	for _, host := range slices.Sorted(maps.Keys(f.apps)) {
+		rules = append(rules, map[string]any{"hostname": host, "service": "http://demo-lab-web:8080",
+			"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "fixture", "audTag": []string{f.apps[host].AUD}}}})
+	}
+	f.setRules(rules)
+}
+
+func (f *accessFixture) setRules(rules []map[string]any) {
+	f.t.Helper()
+	raw, err := json.Marshal(map[string]any{"ingress": append(rules, map[string]any{"service": "http_status:404"})})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.cf.SetConfig(f.tunnel, raw)
+}
+
+// accessConfig is the agent configuration of the fixture. Its own Cloudflare checks, such as the API token check, are
+// refused without touching the network; the Access check reaches the fake through the controller.
+func accessConfig() Config {
+	cfg := monitoringConfig("")
+	cfg.CloudflareAPIURL = "http://" + dialtest.Refused
+	cfg.dial = dialtest.Dial
+	return cfg
+}
+
+// doctorCheck runs the doctor of a newly started agent on the fixture's state and returns its ingress_access check, if any.
+func (f *accessFixture) doctorCheck() (api.Check, bool) {
+	f.t.Helper()
+	h := NewDeploymentHandler(accessConfig(), nil, nil, f.ctrl)
+	w := serveRequest(f.t, h, http.MethodGet, "/v1/projects/demo/environments/lab/doctor", monitoringToken("a"))
+	if w.Code != http.StatusOK {
+		f.t.Fatalf("doctor: %d %s", w.Code, w.Body.String())
+	}
+	var report api.DoctorReport
+	if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil {
+		f.t.Fatal(err)
+	}
+	for _, c := range report.Checks {
+		if c.Name == "ingress_access" {
+			return c, true
+		}
+	}
+	return api.Check{}, false
+}
+
+// accessChecks are the ingress_access checks of a monitor of the fixture's environment.
+func accessChecks(w *Monitoring) func(context.Context) []monitor.Check {
+	return func(ctx context.Context) []monitor.Check {
+		return slices.DeleteFunc(w.checks(ctx), func(c monitor.Check) bool { return c.Name() != "ingress_access" })
+	}
+}
+
+// evaluate starts a monitor on the fixture's state, as an agent start does, lets its first round of checks finish and
+// returns the alerts it sent. Call it in a synctest bubble.
+func (f *accessFixture) evaluate() []monitor.Alert {
+	w := NewMonitoring(accessConfig(), nil, f.ctrl, func(string) {})
+	recorder := &hostedAlertRecorder{}
+	w.mon.Checks = accessChecks(w)
+	w.mon.Notifier = func(context.Context) (monitor.Notifier, time.Duration, error) { return recorder, 0, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.mon.Run(ctx)
+	}()
+	synctest.Wait()
+	cancel()
+	<-done
+	return recorder.alerts
+}
+
+// storedAccess is the monitor's stored ingress_access state, and whether there is one.
+func (f *accessFixture) storedAccess() (state.CheckState, bool) {
+	f.t.Helper()
+	checks, err := f.s.Checks(context.Background())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, c := range checks {
+		if c.Name == "ingress_access" {
+			return c, true
+		}
+	}
+	return state.CheckState{}, false
+}
+
+func TestDoctorAccessProtection(t *testing.T) {
+	const healthy = "every protected hostname has its Access application, policy and connector guard"
+	critical := func(detail string) api.Check {
+		return api.Check{Name: "ingress_access", Critical: true, Detail: detail}
+	}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		alter func(f *accessFixture)
+		want  api.Check
+	}{
+		{"healthy", func(*accessFixture) {}, api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: healthy}},
+		{"application deleted", func(f *accessFixture) { f.cf.DeleteAccessApp(f.apps["api.example.com"].ID) }, critical("api.example.com: no Access application")},
+		{"destination changed", func(f *accessFixture) {
+			spec := f.appSpec("api2.example.com", cloudflare.AccessName(accessTestScope, "app", "api.example.com"), f.family.ID)
+			if _, err := f.api.UpdateAccessApp(ctx, accessTestAccount, f.apps["api.example.com"].ID, spec); err != nil {
+				t.Fatal(err)
+			}
+		}, critical("api.example.com: Access application does not protect it")},
+		{"policy detached", func(f *accessFixture) {
+			other := f.policy("other")
+			spec := f.appSpec("api.example.com", cloudflare.AccessName(accessTestScope, "app", "api.example.com"), other.ID)
+			if _, err := f.api.UpdateAccessApp(ctx, accessTestAccount, f.apps["api.example.com"].ID, spec); err != nil {
+				t.Fatal(err)
+			}
+		}, critical("api.example.com: Access policy not attached")},
+		{"guard removed", func(f *accessFixture) {
+			f.setRules([]map[string]any{{"hostname": "api.example.com", "service": "http://demo-lab-web:8080"},
+				{"hostname": "web.example.com", "service": "http://demo-lab-web:8080",
+					"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "fixture", "audTag": []string{f.apps["web.example.com"].AUD}}}}})
+		}, critical("api.example.com: no connector guard")},
+		{"guard requires another audience", func(f *accessFixture) {
+			f.setRules([]map[string]any{
+				{"hostname": "api.example.com", "service": "http://demo-lab-web:8080",
+					"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "fixture", "audTag": []string{f.apps["web.example.com"].AUD}}}},
+				{"hostname": "web.example.com", "service": "http://demo-lab-web:8080",
+					"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "fixture", "audTag": []string{f.apps["web.example.com"].AUD}}}}})
+		}, critical("api.example.com: connector guard does not match")},
+		{"guard of another team", func(f *accessFixture) {
+			f.setRules([]map[string]any{
+				{"hostname": "api.example.com", "service": "http://demo-lab-web:8080",
+					"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "other", "audTag": []string{f.apps["api.example.com"].AUD}}}},
+				{"hostname": "web.example.com", "service": "http://demo-lab-web:8080",
+					"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "fixture", "audTag": []string{f.apps["web.example.com"].AUD}}}}})
+		}, critical("api.example.com: connector guard does not match")},
+		{"policy deleted", func(f *accessFixture) {
+			// Cloudflare deletes no policy an application uses, so both applications move to another first.
+			other := f.policy("other")
+			for _, host := range []string{"api.example.com", "web.example.com"} {
+				spec := f.appSpec(host, cloudflare.AccessName(accessTestScope, "app", host), other.ID)
+				if _, err := f.api.UpdateAccessApp(ctx, accessTestAccount, f.apps[host].ID, spec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.api.DeleteAccessPolicy(ctx, accessTestAccount, f.family.ID); err != nil {
+				t.Fatal(err)
+			}
+		}, critical("api.example.com: Access policy not attached, Access policy missing; web.example.com: Access policy not attached, Access policy missing")},
+		{"Access API unavailable", func(f *accessFixture) {
+			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/apps", http.StatusInternalServerError)
+		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}},
+		{"policy detail incomplete", func(f *accessFixture) { f.incomplete = f.family.ID }, api.Check{Name: "ingress_access", Detail: "incomplete Access policy detail"}},
+		{"tunnel configuration unavailable", func(f *accessFixture) {
+			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/cfd_tunnel/"+f.tunnel+"/configurations", http.StatusInternalServerError)
+		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}},
+		{"unpublished hostname while the API is unavailable", func(f *accessFixture) {
+			f.locked(func(opID string) error {
+				return f.s.SetAccessIntents(ctx, opID, []state.AccessIntent{{Hostname: "new.example.com", App: "new", Role: "web", Policy: "family"}})
+			})
+			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/", http.StatusInternalServerError)
+		}, critical("new.example.com: no Access application")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAccessFixture(t, "api.example.com", "web.example.com")
+			tc.alter(f)
+			got, ok := f.doctorCheck()
+			if !ok || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("ingress_access %+v (present %v), want %+v", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+// TestFailedPublicToProtectedTransitionStaysCritical starts an agent on the state a failed protection of a public hostname
+// leaves: its intent names the policy, but no application, policy row or guard followed, and the old public rule stays.
+// The deploy package's test of the same name proves that the failed deploy leaves this state.
+func TestFailedPublicToProtectedTransitionStaysCritical(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAccessFixture(t)
+		f.locked(func(opID string) error {
+			return f.s.SetAccessIntents(context.Background(), opID, []state.AccessIntent{{Hostname: "pub.example.com", App: "pub", Role: "web", Policy: "family"}})
+		})
+		want := "pub.example.com: no Access application"
+		if got, ok := f.doctorCheck(); !ok || got != (api.Check{Name: "ingress_access", Critical: true, Detail: want}) {
+			t.Errorf("doctor ingress_access %+v (present %v)", got, ok)
+		}
+		alerts := f.evaluate()
+		if len(alerts) != 1 || alerts[0].Name != "ingress_access" || alerts[0].State != monitor.Critical || alerts[0].Detail != want {
+			t.Errorf("monitor alerts %+v", alerts)
+		}
+		if n := f.accessRequests.Load(); n != 0 {
+			t.Errorf("%d Access requests for a hostname with no application", n)
+		}
+	})
+}
+
+// TestIngressApplyUnprotectionSurvivesRestart starts an agent after an ingress apply made a protected hostname public: its
+// intent is public and its application gone, while its latest release still declares protection. The critical state the
+// monitor stored before goes without an alert, and the doctor no longer checks Access.
+func TestIngressApplyUnprotectionSurvivesRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := newAccessFixture(t, "api.example.com")
+		f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
+		if alerts := f.evaluate(); len(alerts) != 1 || alerts[0].State != monitor.Critical {
+			t.Fatalf("alerts before the unprotection %+v", alerts)
+		}
+		f.locked(func(opID string) error {
+			if err := f.s.SetAccessIntents(ctx, opID, []state.AccessIntent{{Hostname: "api.example.com", App: "api", Role: "web"}}); err != nil {
+				return err
+			}
+			if err := f.s.DeleteAccessApplication(ctx, opID, "api.example.com"); err != nil {
+				return err
+			}
+			return f.s.DeleteAccessPolicy(ctx, opID, "family")
+		})
+		delete(f.apps, "api.example.com")
+		f.writeGuards()
+		requests := f.accessRequests.Load()
+		if alerts := f.evaluate(); len(alerts) != 0 {
+			t.Errorf("alerts after the unprotection %+v", alerts)
+		}
+		if stored, ok := f.storedAccess(); ok {
+			t.Errorf("stored ingress_access %+v after the unprotection", stored)
+		}
+		if got, ok := f.doctorCheck(); ok {
+			t.Errorf("doctor still checks Access: %+v", got)
+		}
+		if n := f.accessRequests.Load() - requests; n != 0 {
+			t.Errorf("%d Access requests after the unprotection", n)
+		}
+	})
+}
+
+func TestAccessMonitorAlertsAndRecovers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAccessFixture(t, "api.example.com", "web.example.com")
+		w := NewMonitoring(accessConfig(), nil, f.ctrl, func(string) {})
+		checks := accessChecks(w)(context.Background())
+		if len(checks) != 1 || checks[0].Interval() != 2*time.Minute || checks[0].Failures() != 1 {
+			t.Fatalf("ingress_access checks %+v", checks)
+		}
+		if alerts := f.evaluate(); len(alerts) != 0 {
+			t.Fatalf("alerts while protected %+v", alerts)
+		}
+
+		f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
+		alerts := f.evaluate()
+		if len(alerts) != 1 || alerts[0].Kind != "check" || alerts[0].Name != "ingress_access" || alerts[0].State != monitor.Critical ||
+			alerts[0].Detail != "api.example.com: no Access application" {
+			t.Fatalf("alerts after the deletion %+v", alerts)
+		}
+
+		f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/", http.StatusInternalServerError)
+		if alerts := f.evaluate(); len(alerts) != 0 {
+			t.Fatalf("alerts while Cloudflare is unavailable %+v", alerts)
+		}
+		if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.NotifiedState != monitor.Critical {
+			t.Fatalf("stored state while Cloudflare is unavailable %+v", stored)
+		}
+
+		f.cf.ClearFailures()
+		f.incomplete = f.family.ID
+		f.protect("api.example.com")
+		f.writeGuards()
+		if alerts := f.evaluate(); len(alerts) != 0 {
+			t.Fatalf("alerts while the policy detail is incomplete %+v", alerts)
+		}
+		if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.Detail != "incomplete Access policy detail" || stored.NotifiedState != monitor.Critical {
+			t.Fatalf("stored state while the policy detail is incomplete %+v", stored)
+		}
+
+		f.incomplete = ""
+		alerts = f.evaluate()
+		if len(alerts) != 1 || alerts[0].Name != "ingress_access" || alerts[0].State != monitor.OK {
+			t.Fatalf("alerts after the repair %+v", alerts)
+		}
+	})
+	t.Run("public only", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAccessFixture(t)
+			w := NewMonitoring(accessConfig(), nil, f.ctrl, func(string) {})
+			if checks := accessChecks(w)(context.Background()); len(checks) != 0 {
+				t.Errorf("ingress_access checks without a protected hostname %+v", checks)
+			}
+			f.evaluate()
+			if _, ok := f.doctorCheck(); ok {
+				t.Error("the doctor checks Access without a protected hostname")
+			}
+			if n := f.accessRequests.Load(); n != 0 {
+				t.Errorf("%d Access requests without a protected hostname", n)
+			}
+		})
+	})
+}
+
+// TestAccessDoctorTimeout blocks the Access inventory read. The doctor's ingress checks give up on it after their budget,
+// report it unknown and still report the tunnel.
+func TestAccessDoctorTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAccessFixture(t, "api.example.com")
+		f.block = func(r *http.Request) error {
+			<-r.Context().Done()
+			return r.Context().Err()
+		}
+		start := time.Now()
+		checks := ingressDoctorChecks(context.Background(), f.ctrl)
+		if elapsed := time.Since(start); elapsed != doctorIngressTimeout {
+			t.Errorf("the ingress checks took %s, want %s", elapsed, doctorIngressTimeout)
+		}
+		want := []api.Check{
+			{Name: "ingress_tunnel", OK: true, Detail: "healthy"},
+			{Name: "ingress_access", Detail: "Cloudflare Access unavailable"},
+		}
+		if !reflect.DeepEqual(checks, want) {
+			t.Errorf("checks %+v, want %+v", checks, want)
+		}
+	})
+}
+
+// TestAccessHealthUnderLocks deletes a protected hostname's application while the environment is locked. A manual lock
+// (kedgr lock acquire) can last for days, so the check still judges under it; only an operation's lock, held while it may
+// be writing Access state, makes the result unknown.
+func TestAccessHealthUnderLocks(t *testing.T) {
+	missing := "api.example.com: no Access application"
+	for _, tc := range []struct {
+		name   string
+		lock   func(f *accessFixture)
+		doctor api.Check
+		alerts []string
+	}{
+		{"manual lock", func(f *accessFixture) {
+			if err := f.s.AcquireManual(context.Background(), state.Actor{ID: "admin"}, "ops", "freeze"); err != nil {
+				t.Fatal(err)
+			}
+		}, api.Check{Name: "ingress_access", Critical: true, Detail: missing}, []string{monitor.Critical + " " + missing}},
+		{"operation running", func(f *accessFixture) {
+			if _, _, err := f.s.Admit(context.Background(), state.Admission{RequestID: "running", ActorID: "admin", Kind: "deploy", App: "api", PublicRequest: []byte(`{}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}, api.Check{Name: "ingress_access", Detail: "an operation is running"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newAccessFixture(t, "api.example.com")
+				tc.lock(f)
+				f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
+				if got, ok := f.doctorCheck(); !ok || got != tc.doctor {
+					t.Errorf("doctor ingress_access %+v (present %v), want %+v", got, ok, tc.doctor)
+				}
+				var alerts []string
+				for _, a := range f.evaluate() {
+					alerts = append(alerts, a.State+" "+a.Detail)
+				}
+				if !slices.Equal(alerts, tc.alerts) {
+					t.Errorf("monitor alerts %q, want %q", alerts, tc.alerts)
+				}
+			})
+		})
+	}
+}

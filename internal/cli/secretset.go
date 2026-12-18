@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"kedgr/internal/agent"
@@ -27,12 +28,6 @@ import (
 // cloudflareTokenTemplate is the start of Cloudflare's account API token form with its permissions filled in. Cloudflare
 // reads the rest of the link as the token's permission groups and name.
 const cloudflareTokenTemplate = "https://dash.cloudflare.com/?to=/:account/api-tokens&permissionGroupKeys="
-
-// cloudflareTunnelWritePermission is Cloudflare's permission group ID for "Cloudflare Tunnel Write".
-const cloudflareTunnelWritePermission = "c07321b023e944ff818fec44d8203567"
-
-// cloudflareDNSPermission is Cloudflare's documented short key for the DNS permission.
-const cloudflareDNSPermission = "dns"
 
 // cloudflareURLEnv overrides the Cloudflare API base URL that the check asks. Tests and the end-to-end fixture set it.
 const cloudflareURLEnv = "KEDGR_CLOUDFLARE_API_URL"
@@ -79,7 +74,7 @@ func guideFor(m *manifest.Manifest, env, name, registry string) secretGuide {
 		}
 	case m != nil && m.Ingress != nil && m.Ingress.Cloudflare != nil && m.Ingress.Cloudflare.APITokenSecret == name:
 		c := m.Ingress.Cloudflare
-		g := cloudflareGuide(name, token, c.DNS == nil || *c.DNS)
+		g := cloudflareGuide(name, token, c.DNS == nil || *c.DNS, c.Access != nil)
 		g.check = cloudflareCheck(m, env)
 		return g
 	}
@@ -135,12 +130,14 @@ func publishedHostnames(m *manifest.Manifest) []string {
 }
 
 // cloudflareCheck returns the check for the managed ingress API token. Cloudflare must accept the token and let it read the
-// account's tunnels. When DNS is on, the token must also see the zone of every published hostname.
+// account's tunnels. When DNS is on, the token must also see the zone of every published hostname. When Access is
+// configured, with DNS on or off, the token must also read the account's Access configuration. Every request is a GET.
 func cloudflareCheck(m *manifest.Manifest, env string) func(context.Context, string) checkResult {
 	c := m.Ingress.Cloudflare
 	account := c.AccountID
 	tunnel := m.TunnelName(env)
 	dns := c.DNS == nil || *c.DNS
+	access := c.Access != nil
 	hosts := publishedHostnames(m)
 	return func(ctx context.Context, value string) checkResult {
 		base := os.Getenv(cloudflareURLEnv)
@@ -152,8 +149,9 @@ func cloudflareCheck(m *manifest.Manifest, env string) func(context.Context, str
 		}
 		cf := &cloudflare.Client{BaseURL: base, Token: value}
 		var notes []string
-		unreachable := func(err error) checkResult {
-			return checkResult{notes: append(notes, "not checked: Cloudflare could not be asked from this machine ("+err.Error()+")")}
+		// A transport error names the request URL and a provider's answer is not Kedgr's text, so neither is printed.
+		unreachable := func() checkResult {
+			return checkResult{notes: append(notes, "not checked: Cloudflare could not be asked from this machine")}
 		}
 		refuse := func(why string) checkResult {
 			return checkResult{notes: notes, refusal: why}
@@ -162,50 +160,85 @@ func cloudflareCheck(m *manifest.Manifest, env string) func(context.Context, str
 			if cloudflare.Refused(err) {
 				return refuse("Cloudflare does not accept this token: it is wrong, expired or disabled")
 			}
-			return unreachable(err)
+			return unreachable()
 		}
 		if _, err := cf.FindTunnel(ctx, account, tunnel); err != nil {
 			if cloudflare.Refused(err) {
 				return refuse("the token cannot read tunnels in account " + account + ": it needs Account > Cloudflare Tunnel > Edit")
 			}
-			return unreachable(err)
+			return unreachable()
 		}
 		notes = append(notes, "checked: Cloudflare accepts the token, and it can read tunnels in account "+account)
-		if !dns {
-			return checkResult{notes: notes}
-		}
 		for _, host := range hosts {
+			if !dns {
+				break
+			}
 			if _, err := cf.FindZone(ctx, account, host); err != nil {
 				if cloudflare.Refused(err) {
 					return refuse("the token sees no zone for " + host + " in account " + account + ": it needs Zone > DNS > Edit on that zone")
 				}
-				return unreachable(err)
+				return unreachable()
 			}
 			notes = append(notes, "checked: the token sees the zone of "+host)
+		}
+		if !access {
+			return checkResult{notes: notes}
+		}
+		// Reads cannot show Edit permission; the agent maps a refused first Access write to the permission it lacks.
+		_, err := cf.AccessInventory(ctx, account)
+		switch {
+		case err == nil:
+			notes = append(notes, "checked: the token can read Cloudflare Access in account "+account)
+		case errors.Is(err, cloudflare.ErrAccessOrganizationMissing):
+			notes = append(notes, "not ready: account "+account+" has no Cloudflare Zero Trust team name; set up Zero Trust before publishing a protected hostname")
+		case errors.Is(err, cloudflare.ErrAccessOrganizationsRefused):
+			return refuse("the token cannot read the Cloudflare Zero Trust organization and identity providers in account " + account + ": it needs Account > Access: Organizations, Identity Providers, and Groups > Edit")
+		case errors.Is(err, cloudflare.ErrAccessAppsRefused):
+			return refuse("the token cannot read Cloudflare Access applications and policies in account " + account + ": it needs Account > Access: Apps and Policies > Edit")
+		default:
+			return unreachable()
 		}
 		return checkResult{notes: notes}
 	}
 }
 
 // cloudflareGuide is the guide for the managed ingress API token: a link to Cloudflare's account token form with the
-// permissions the token needs filled in. The DNS permission is in the link only when the manifest keeps DNS on.
-func cloudflareGuide(name, token string, dns bool) secretGuide {
-	perms := []cloudflarePermission{{Key: cloudflareTunnelWritePermission, Type: "edit"}}
+// permissions the token needs filled in. The DNS permission is in the link only when the manifest keeps DNS on, and the
+// two Access permissions only when it configures Access. token is the name proposed for the new token.
+func cloudflareGuide(name, token string, dns, access bool) secretGuide {
+	// The link fills in the token template entries of the permissions managed ingress needs. Zone Read has none: only
+	// provisioning grants it.
+	var perms []cloudflarePermission
+	for _, p := range cloudflare.Permissions(dns, access) {
+		if p.TemplateKey != "" {
+			perms = append(perms, cloudflarePermission{Key: p.TemplateKey, Type: p.TemplateType})
+		}
+	}
+	labels := []string{"Account > Cloudflare Tunnel > Edit"}
 	if dns {
-		perms = append(perms, cloudflarePermission{Key: cloudflareDNSPermission, Type: "edit"})
+		labels = append(labels, "Zone > DNS > Edit")
+	}
+	if access {
+		labels = append(labels, "Account > Access: Apps and Policies > Edit", "Account > Access: Organizations, Identity Providers, and Groups > Edit")
 	}
 	keys, _ := json.Marshal(perms) //nolint:errcheck // Each permission has only the string fields Key and Type.
 	link := cloudflareTokenTemplate + url.QueryEscape(string(keys)) + "&name=" + url.QueryEscape(token)
-	intro := []string{name + " is the Cloudflare API token for managed ingress."}
+	filled := "permission"
+	if len(perms) > 1 {
+		filled = "permissions"
+	}
+	intro := []string{
+		name + " is the Cloudflare API token for managed ingress.",
+		"Create it with the " + filled + " filled in (" + strings.Join(labels, ", ") + "):",
+		"  " + link,
+	}
 	if dns {
+		intro = append(intro, "Limit it to the zones that hold your hostnames.")
+	}
+	if access {
 		intro = append(intro,
-			"Create it with the permissions filled in (Account > Cloudflare Tunnel > Edit, Zone > DNS > Edit):",
-			"  "+link,
-			"Limit it to the zones that hold your hostnames.")
-	} else {
-		intro = append(intro,
-			"Create it with the permission filled in (Account > Cloudflare Tunnel > Edit):",
-			"  "+link)
+			"Access: Apps and Policies lets Kedgr manage the Access applications and allow policies of protected hostnames.",
+			"Access: Organizations, Identity Providers, and Groups lets it read the Zero Trust team name and add the one-time PIN login when the account has none; adding a login method needs Edit.")
 	}
 	return secretGuide{intro: intro}
 }

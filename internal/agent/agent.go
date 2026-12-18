@@ -636,12 +636,7 @@ func (rt *routeRuntime) handleDoctor(call routeCall) {
 		go func() { credentials <- credentialDoctorChecks(r.Context(), c, deployment.Store, time.Now()) }()
 	}
 	if deployment != nil {
-		ingressCtx, cancelIngress := context.WithTimeout(r.Context(), doctorIngressTimeout)
-		configured, status := deployment.TunnelHealth(ingressCtx)
-		cancelIngress()
-		if configured {
-			checks = append(checks, api.Check{Name: "ingress_tunnel", OK: status == "healthy", Detail: status})
-		}
+		checks = append(checks, ingressDoctorChecks(r.Context(), deployment)...)
 		composeCtx, cancelCompose := context.WithTimeout(r.Context(), doctorComposeTimeout)
 		composeVersion, composeErr := engine.Compose{Command: c.composeCommand(), Host: dockerHost(c.DockerSocket)}.Version(composeCtx, c.StateDir)
 		cancelCompose()

@@ -1,0 +1,209 @@
+package state
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
+
+// AccessIntent is the Access policy the latest executing publication selected for a hostname. It is recorded before
+// that publication's Access writes, tunnel configuration PUT and DNS writes, and stays independent of the completed
+// route row, so a failed attempt to protect a public hostname is still known after a restart. An empty Policy is an
+// explicit decision that the hostname is public.
+type AccessIntent struct {
+	Hostname, App, Role, Policy string
+}
+
+// AccessApplication is the Cloudflare Access application Kedgr recorded for a hostname. Created is true for an
+// application Kedgr created or took over, which removal deletes; false for a matching one it adopted, which removal
+// releases untouched. The row outlives the hostname's route until cleanup settles it.
+type AccessApplication struct {
+	Hostname, App, Role string
+	AccountID, AppID    string
+	Policy, PolicyID    string // the policy name in ingress.cloudflare.access.policies and its reusable Cloudflare policy
+	Audience, TeamName  string // what the hostname's connector guard requires
+	Session             string // the application session the application was given, such as "168h"
+	Created             bool
+}
+
+// AccessPolicy is the reusable Cloudflare Access policy Kedgr recorded for a policy name. Created is true for a policy
+// Kedgr created; false for an adopted one, which Kedgr never edits or deletes.
+type AccessPolicy struct {
+	AccountID, Name, PolicyID string
+	Created                   bool
+}
+
+var errAccessOutstanding = errors.New("access cleanup outstanding")
+
+// accessOutstanding refuses while the environment holds an Access application, a policy or a protected intent.
+func accessOutstanding(ctx context.Context, tx *sql.Tx, env string) error {
+	var outstanding bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ingress_access_apps WHERE environment=?)
+		OR EXISTS(SELECT 1 FROM ingress_access_policies WHERE environment=?)
+		OR EXISTS(SELECT 1 FROM ingress_access_intents WHERE environment=? AND policy<>'')`, env, env, env).Scan(&outstanding)
+	if err == nil && outstanding {
+		err = errAccessOutstanding
+	}
+	return err
+}
+
+// AccessIntents returns the Access intents of app, or of every app when app is empty, ordered by hostname.
+func (s *Store) AccessIntents(ctx context.Context, app string) ([]AccessIntent, error) {
+	rows, err := s.query(ctx, `SELECT hostname,app,role,policy FROM ingress_access_intents WHERE environment=? AND (?='' OR app=?) ORDER BY hostname`, s.env, app, app)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AccessIntent
+	for rows.Next() {
+		var i AccessIntent
+		if err = rows.Scan(&i.Hostname, &i.App, &i.Role, &i.Policy); err != nil {
+			return nil, err
+		}
+		out = append(out, i)
+	}
+	return out, rows.Err()
+}
+
+// SetAccessIntents records the intent of exactly the hostnames in wants, together, replacing their earlier intents. A
+// hostname left out keeps its intent: a deployment of one app plans only that app's hostnames, and removing a hostname
+// takes DeleteAccessIntent. It requires the environment lock to be held by opID.
+func (s *Store) SetAccessIntents(ctx context.Context, opID string, wants []AccessIntent) error {
+	seen := make(map[string]bool, len(wants))
+	for _, i := range wants {
+		if i.Hostname == "" || i.App == "" || i.Role == "" || seen[i.Hostname] {
+			return errors.New("invalid access intent")
+		}
+		seen[i.Hostname] = true
+	}
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = owned(ctx, tx, s.env, opID); err != nil {
+		return err
+	}
+	for _, i := range wants {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO ingress_access_intents(environment,hostname,app,role,policy) VALUES(?,?,?,?,?) ON CONFLICT(environment,hostname) DO UPDATE SET app=excluded.app,role=excluded.role,policy=excluded.policy`, s.env, i.Hostname, i.App, i.Role, i.Policy); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteAccessIntent forgets the intent for hostname once its removal or release is settled. It is not an error when
+// there is none. It requires the environment lock to be held by opID.
+func (s *Store) DeleteAccessIntent(ctx context.Context, opID, hostname string) error {
+	return s.deleteAccessRow(ctx, opID, `DELETE FROM ingress_access_intents WHERE environment=? AND hostname=?`, hostname)
+}
+
+// AccessApplications returns the Access applications of app, or of every app when app is empty, ordered by hostname.
+func (s *Store) AccessApplications(ctx context.Context, app string) ([]AccessApplication, error) {
+	rows, err := s.query(ctx, `SELECT hostname,app,role,account_id,app_id,policy,policy_id,audience,team_name,session,created FROM ingress_access_apps WHERE environment=? AND (?='' OR app=?) ORDER BY hostname`, s.env, app, app)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AccessApplication
+	for rows.Next() {
+		var a AccessApplication
+		var created int
+		if err = rows.Scan(&a.Hostname, &a.App, &a.Role, &a.AccountID, &a.AppID, &a.Policy, &a.PolicyID, &a.Audience, &a.TeamName, &a.Session, &created); err != nil {
+			return nil, err
+		}
+		a.Created = created != 0
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// SetAccessApplication records the application for a.Hostname, replacing the row for the same hostname, Created
+// included. It requires the environment lock to be held by opID.
+func (s *Store) SetAccessApplication(ctx context.Context, opID string, a AccessApplication) error {
+	if a.Hostname == "" || a.App == "" || a.Role == "" || a.AccountID == "" || a.AppID == "" || a.Policy == "" || a.PolicyID == "" ||
+		a.Audience == "" || a.TeamName == "" || a.Session == "" {
+		return errors.New("invalid access application")
+	}
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = owned(ctx, tx, s.env, opID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO ingress_access_apps(environment,hostname,app,role,account_id,app_id,policy,policy_id,audience,team_name,session,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(environment,hostname) DO UPDATE SET app=excluded.app,role=excluded.role,account_id=excluded.account_id,app_id=excluded.app_id,policy=excluded.policy,policy_id=excluded.policy_id,audience=excluded.audience,team_name=excluded.team_name,session=excluded.session,created=excluded.created`,
+		s.env, a.Hostname, a.App, a.Role, a.AccountID, a.AppID, a.Policy, a.PolicyID, a.Audience, a.TeamName, a.Session, boolInt(a.Created)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteAccessApplication forgets the application for hostname once it is deleted, confirmed absent or released. It
+// is not an error when there is none. It requires the environment lock to be held by opID.
+func (s *Store) DeleteAccessApplication(ctx context.Context, opID, hostname string) error {
+	return s.deleteAccessRow(ctx, opID, `DELETE FROM ingress_access_apps WHERE environment=? AND hostname=?`, hostname)
+}
+
+// AccessPolicies returns the environment's Access policies ordered by name.
+func (s *Store) AccessPolicies(ctx context.Context) ([]AccessPolicy, error) {
+	rows, err := s.query(ctx, `SELECT account_id,name,policy_id,created FROM ingress_access_policies WHERE environment=? ORDER BY name`, s.env)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AccessPolicy
+	for rows.Next() {
+		var p AccessPolicy
+		var created int
+		if err = rows.Scan(&p.AccountID, &p.Name, &p.PolicyID, &created); err != nil {
+			return nil, err
+		}
+		p.Created = created != 0
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// SetAccessPolicy records the policy for p.Name, replacing the row for the same name, Created included. It requires
+// the environment lock to be held by opID.
+func (s *Store) SetAccessPolicy(ctx context.Context, opID string, p AccessPolicy) error {
+	if p.AccountID == "" || p.Name == "" || p.PolicyID == "" {
+		return errors.New("invalid access policy")
+	}
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = owned(ctx, tx, s.env, opID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO ingress_access_policies(environment,account_id,name,policy_id,created) VALUES(?,?,?,?,?) ON CONFLICT(environment,name) DO UPDATE SET account_id=excluded.account_id,policy_id=excluded.policy_id,created=excluded.created`,
+		s.env, p.AccountID, p.Name, p.PolicyID, boolInt(p.Created)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteAccessPolicy forgets the policy for name once it is deleted, confirmed absent or released. It is not an error
+// when there is none. It requires the environment lock to be held by opID.
+func (s *Store) DeleteAccessPolicy(ctx context.Context, opID, name string) error {
+	return s.deleteAccessRow(ctx, opID, `DELETE FROM ingress_access_policies WHERE environment=? AND name=?`, name)
+}
+
+func (s *Store) deleteAccessRow(ctx context.Context, opID, query, key string) error {
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = owned(ctx, tx, s.env, opID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, query, s.env, key); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

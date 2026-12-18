@@ -30,7 +30,7 @@ func (c *Controller) cloudflareClient(ctx context.Context, tokenSecret string) (
 	if err != nil || info.Registry != "" || len(value) == 0 {
 		return nil, errCloudflareSecret
 	}
-	return &cloudflare.Client{BaseURL: c.CloudflareURL, Token: string(value)}, nil
+	return &cloudflare.Client{BaseURL: c.CloudflareURL, Token: string(value), HTTP: c.CloudflareHTTP}, nil
 }
 
 // ingressTarget is the configuration an ingress run acts on: the manifest's, or the stored one when the run removes
@@ -42,7 +42,8 @@ type ingressTarget struct {
 	tunnelName string
 	dns        bool
 	cf         *cloudflare.Client
-	tunnel     *cloudflare.Tunnel // nil when the tunnel does not exist yet
+	tunnel     *cloudflare.Tunnel         // nil when the tunnel does not exist yet
+	access     *manifest.CloudflareAccess // nil when the manifest declares none, and when the run removes managed ingress
 }
 
 // ingressTargetFor reads the Cloudflare side of an ingress run and checks it: the token works, and the tunnel with the
@@ -66,6 +67,7 @@ func (c *Controller) ingressTargetFor(ctx context.Context, m manifest.Manifest) 
 		cfg := m.Ingress.Cloudflare
 		t.account, t.secret, t.tunnelName = cfg.AccountID, cfg.APITokenSecret, m.TunnelName(c.Environment)
 		t.dns = cfg.DNS == nil || *cfg.DNS
+		t.access = cfg.Access
 	}
 	cf, err := c.cloudflareClient(ctx, t.secret)
 	if err != nil {
@@ -109,7 +111,7 @@ func (c *Controller) checkForeignTunnel(ctx context.Context, account, id string)
 
 // newIngressSync returns the sync engine for an ingress run. tunnelID is empty while the tunnel does not exist.
 func (c *Controller) newIngressSync(t ingressTarget, opID, tunnelID string) *ingressSync {
-	return &ingressSync{c: c, cf: t.cf, opID: opID, st: state.IngressState{AccountID: t.account, APITokenSecret: t.secret, TunnelID: tunnelID, TunnelName: t.tunnelName, DNS: t.dns}}
+	return &ingressSync{c: c, cf: t.cf, opID: opID, access: t.access, st: state.IngressState{AccountID: t.account, APITokenSecret: t.secret, TunnelID: tunnelID, TunnelName: t.tunnelName, DNS: t.dns}}
 }
 
 // tunnelIDOf returns the tunnel's ID, or "" when there is no tunnel.
@@ -320,8 +322,9 @@ func ingressFailure(err error, fallback Refusal) string {
 	return string(fallback)
 }
 
-// publishScope reports whether a deploy of app must publish: the app declares hostnames, or Kedgr owns routes for it,
-// which may need removing. The connector app never publishes. It also returns the routes Kedgr owns for app.
+// publishScope reports whether a deploy of app must publish: the app declares hostnames, or Kedgr owns routes or Access
+// state for it, which may need removing. The connector app never publishes. It also returns the routes Kedgr owns for
+// app.
 func (c *Controller) publishScope(ctx context.Context, m manifest.Manifest, app string) (bool, []state.IngressRoute, error) {
 	if app == manifest.ConnectorAppName {
 		return false, nil, nil
@@ -333,7 +336,11 @@ func (c *Controller) publishScope(ctx context.Context, m manifest.Manifest, app 
 	if err != nil {
 		return false, nil, err
 	}
-	return hasHostnames(m.Apps[app]) || len(owned) > 0, owned, nil
+	if hasHostnames(m.Apps[app]) || len(owned) > 0 {
+		return true, owned, nil
+	}
+	access, err := (&ingressSync{c: c}).accessRemoval(ctx, app)
+	return access, owned, err
 }
 
 // heldRoles names the roles whose hostnames stay unpublished because managed ingress is not applied.
@@ -400,18 +407,22 @@ func (c *Controller) publishSync(ctx context.Context, m manifest.Manifest, opID 
 	if err = cf.VerifyToken(ctx, st.AccountID); err != nil {
 		return nil, errCloudflareToken
 	}
-	return &ingressSync{c: c, cf: cf, opID: opID, st: st}, nil
+	sy := &ingressSync{c: c, cf: cf, opID: opID, st: st}
+	if m.Ingress != nil && m.Ingress.Cloudflare != nil {
+		sy.access = m.Ingress.Cloudflare.Access
+	}
+	return sy, nil
 }
 
-// publishCheck confirms before rollout that the deploy can publish its routes and records. A conflict is recorded on
-// the operation and stops the deploy. When managed ingress is not applied and the deploy wants routes, it records one
+// publishCheck confirms before rollout that the deploy of req can publish its routes and records. A conflict is recorded
+// on the operation and stops the deploy. When managed ingress is not applied and the deploy wants routes, it records one
 // warning per affected role and returns nil so the release can run without publishing its hostnames.
-func (c *Controller) publishCheck(ctx context.Context, opID string, m manifest.Manifest, app string, wants []RouteWant, replace bool) (*ingressPublish, error) {
-	publishes, _, err := c.publishScope(ctx, m, app)
+func (c *Controller) publishCheck(ctx context.Context, opID string, req Request, wants []RouteWant) (*ingressPublish, error) {
+	publishes, _, err := c.publishScope(ctx, req.Manifest, req.App)
 	if err != nil || !publishes {
 		return nil, err
 	}
-	sy, err := c.publishSync(ctx, m, opID, len(wants) > 0)
+	sy, err := c.publishSync(ctx, req.Manifest, opID, len(wants) > 0)
 	if roles := heldRoles(err, wants); roles != nil {
 		for _, role := range roles {
 			c.verifyEvent(ctx, opID, role, "ingress", "warn", hostnamesHeld(role))
@@ -421,43 +432,49 @@ func (c *Controller) publishCheck(ctx context.Context, opID string, m manifest.M
 	if err != nil {
 		return nil, err
 	}
-	ing := &ingressPublish{sync: sy, wants: wants, removable: ownedBy(app)}
-	plan, _, _, err := sy.plan(ctx, wants, ing.removable, replace)
+	sy.rollback = req.rollback
+	ing := &ingressPublish{sync: sy, wants: wants, removable: ownedBy(req.App)}
+	work, err := sy.plan(ctx, wants, ing.removable, req.ReplaceExisting)
 	if err != nil {
 		return nil, err
 	}
-	if len(plan.Conflicts) > 0 {
-		c.recordConflicts(ctx, opID, plan.Conflicts)
+	if len(work.Plan.Conflicts) > 0 {
+		c.recordConflicts(ctx, opID, work.Plan.Conflicts)
 		return nil, errIngressConflict
 	}
 	return ing, nil
 }
 
-// publishIngress is the publish step of a deploy. It runs once the new version is healthy. It plans again from fresh
-// reads, then writes the routes and records. A nil publish does nothing.
+// publishIngress is the publish step of a deploy. It runs once the new version is healthy. It records the intended
+// Access protection of its routes, plans again from fresh reads, then writes the routes and records. A nil publish does
+// nothing.
 func (c *Controller) publishIngress(ctx context.Context, opID string, ing *ingressPublish, replace bool) error {
 	if ing == nil {
 		return nil
 	}
-	plan, cfg, steps, err := ing.sync.plan(ctx, ing.wants, ing.removable, replace)
+	// The release has reached its publication boundary: its intended protection is recorded before the fresh reads.
+	if err := ing.sync.recordAccessIntents(ctx, ing.wants); err != nil {
+		return err
+	}
+	work, err := ing.sync.plan(ctx, ing.wants, ing.removable, replace)
 	if err != nil {
 		return err
 	}
-	if len(plan.Conflicts) > 0 {
-		c.recordConflicts(ctx, opID, plan.Conflicts)
+	if len(work.Plan.Conflicts) > 0 {
+		c.recordConflicts(ctx, opID, work.Plan.Conflicts)
 		return errIngressConflict
 	}
-	return ing.sync.apply(ctx, plan, cfg, steps)
+	return ing.sync.apply(ctx, work)
 }
 
-// dryRunPublish adds the routes and records a deploy would change to the plan. A refusal becomes a blocker. When
-// managed ingress is not applied and the deploy wants routes, the plan carries a note per affected role.
-func (c *Controller) dryRunPublish(ctx context.Context, plan *Plan, m manifest.Manifest, app string, wants []RouteWant, replace bool) error {
-	publishes, _, err := c.publishScope(ctx, m, app)
+// dryRunPublish adds the routes and records the deploy of req would change to the plan. A refusal becomes a blocker.
+// When managed ingress is not applied and the deploy wants routes, the plan carries a note per affected role.
+func (c *Controller) dryRunPublish(ctx context.Context, plan *Plan, req Request, wants []RouteWant) error {
+	publishes, _, err := c.publishScope(ctx, req.Manifest, req.App)
 	if err != nil || !publishes {
 		return err
 	}
-	sy, err := c.publishSync(ctx, m, "", len(wants) > 0)
+	sy, err := c.publishSync(ctx, req.Manifest, "", len(wants) > 0)
 	if roles := heldRoles(err, wants); roles != nil {
 		for _, role := range roles {
 			plan.Notes = append(plan.Notes, hostnamesHeld(role))
@@ -466,7 +483,10 @@ func (c *Controller) dryRunPublish(ctx context.Context, plan *Plan, m manifest.M
 	}
 	var ip IngressPlan
 	if err == nil {
-		ip, _, _, err = sy.plan(ctx, wants, ownedBy(app), replace)
+		sy.rollback = req.rollback
+		var work ingressWork
+		work, err = sy.plan(ctx, wants, ownedBy(req.App), req.ReplaceExisting)
+		ip = work.Plan
 	}
 	if err != nil {
 		var r Refusal
@@ -503,11 +523,12 @@ func (c *Controller) planIngress(ctx context.Context, actor Actor, req Request) 
 			return Plan{}, err
 		}
 	}
-	ip, _, _, err := ing.plan(ctx, wants, removable, req.ReplaceExisting)
+	work, err := ing.plan(ctx, wants, removable, req.ReplaceExisting)
 	if err != nil {
 		return Plan{}, err
 	}
-	ip.Notes = notes
+	ip := work.Plan
+	ip.Notes = append(ip.Notes, notes...)
 	ip.CreateTunnel = !t.removal && t.tunnel == nil
 	p := Plan{App: manifest.ConnectorAppName, Roles: []string{}, Blockers: ip.Conflicts}
 	if t.removal {
@@ -577,12 +598,12 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 			_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "step", Data: data}) //nolint:errcheck // The ingress plan and mutations determine the outcome; this event only reports progress.
 		}
 	}
-	plan, _, _, err := ing.plan(ctx, wants, removable, req.ReplaceExisting)
+	first, err := ing.plan(ctx, wants, removable, req.ReplaceExisting)
 	if err != nil {
 		return fail(err)
 	}
-	if len(plan.Conflicts) > 0 {
-		c.recordConflicts(ctx, op.ID, plan.Conflicts)
+	if len(first.Plan.Conflicts) > 0 {
+		c.recordConflicts(ctx, op.ID, first.Plan.Conflicts)
 		return fail(errIngressConflict)
 	}
 	// The connector must be deployable before anything is created in Cloudflare.
@@ -611,10 +632,19 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 		return fail(err)
 	}
 	st := state.IngressState{AccountID: t.account, APITokenSecret: t.secret, TunnelID: tunnel.ID, TunnelName: t.tunnelName, DNS: t.dns}
+	if t.access != nil {
+		st.AccessSession = accessSession(t.access)
+	}
 	if err = c.Store.SetIngress(ctx, op.ID, st); err != nil {
 		return fail(errIngressState)
 	}
 	ing.st = st
+	// The intended protection is recorded once the ingress row exists, and before the tunnel token, the connector, any
+	// Access object, the tunnel configuration or DNS changes, so a run that fails later still leaves it for status and
+	// health checks. The tunnel itself publishes no hostname.
+	if err = ing.recordAccessIntents(ctx, wants); err != nil {
+		return fail(err)
+	}
 	token, err := t.cf.TunnelToken(ctx, t.account, tunnel.ID)
 	if err != nil {
 		return fail(errTunnelToken)
@@ -639,13 +669,13 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 		}
 	}
 	// The connector is running, so the routes can point at it. Plan again from fresh reads, then write.
-	plan, cfg, steps, err := ing.plan(ctx, wants, removable, req.ReplaceExisting)
-	if err == nil && len(plan.Conflicts) > 0 {
-		c.recordConflicts(ctx, op.ID, plan.Conflicts)
+	work, err := ing.plan(ctx, wants, removable, req.ReplaceExisting)
+	if err == nil && len(work.Plan.Conflicts) > 0 {
+		c.recordConflicts(ctx, op.ID, work.Plan.Conflicts)
 		err = errIngressConflict
 	}
 	if err == nil {
-		err = ing.apply(ctx, plan, cfg, steps)
+		err = ing.apply(ctx, work)
 	}
 	if err != nil {
 		// The release stays. The connector is running, and the next apply repairs the routes.
@@ -668,11 +698,11 @@ func (c *Controller) runIngressRemoval(ctx context.Context, op state.Operation, 
 		return fail(err)
 	}
 	ing := c.newIngressSync(t, op.ID, tunnelIDOf(t.tunnel))
-	plan, cfg, steps, err := ing.plan(ctx, nil, everyRoute, false)
+	work, err := ing.plan(ctx, nil, everyRoute, false)
 	if err != nil {
 		return fail(err)
 	}
-	if err = ing.apply(ctx, plan, cfg, steps); err != nil {
+	if err = ing.apply(ctx, work); err != nil {
 		return fail(err)
 	}
 	if err = c.removeConnector(ctx); err != nil {
@@ -811,6 +841,14 @@ func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
 	if err != nil {
 		return IngressStatus{}, err
 	}
+	apps, err := c.Store.AccessApplications(ctx, "")
+	if err != nil {
+		return IngressStatus{}, err
+	}
+	bound := make(map[string]state.AccessApplication, len(apps))
+	for _, a := range apps {
+		bound[a.Hostname] = a
+	}
 	for _, r := range routes {
 		row := RouteStatus{Hostname: r.Hostname, App: r.App, Role: r.Role, Target: r.Service}
 		switch {
@@ -819,9 +857,34 @@ func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
 		case clientErr == nil:
 			row.DNS = c.recordState(ctx, cf, r)
 		}
+		if a, ok := bound[r.Hostname]; ok {
+			row.Access, row.AccessSession = a.Policy, a.Session
+		}
 		out.Routes = append(out.Routes, row)
 	}
+	intents, err := c.Store.AccessIntents(ctx, "")
+	if err != nil {
+		return IngressStatus{}, err
+	}
+	if slices.ContainsFunc(intents, func(i state.AccessIntent) bool { return i.Policy != "" }) {
+		out.AccessSession, out.GlobalSession = st.AccessSession, "unavailable"
+		if reachable {
+			out.GlobalSession, out.GlobalSessionShorter = globalSession(ctx, cf, st)
+		}
+	}
 	return out, nil
+}
+
+// globalSession reads the account's global session and reports whether it ends before the applied application session.
+// A session Cloudflare does not report is "unavailable": its default is never assumed.
+func globalSession(ctx context.Context, cf *cloudflare.Client, st state.IngressState) (string, bool) {
+	org, err := cf.Organization(ctx, st.AccountID)
+	if err != nil || org.SessionDuration == "" {
+		return "unavailable", false
+	}
+	global, gerr := time.ParseDuration(org.SessionDuration)
+	app, aerr := time.ParseDuration(st.AccessSession)
+	return org.SessionDuration, gerr == nil && aerr == nil && global < app
 }
 
 // recordState reports whether the DNS record of a route is still there: managed, or missing. It is empty when

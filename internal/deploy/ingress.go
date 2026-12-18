@@ -1,10 +1,8 @@
 package deploy
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"kedgr/internal/api"
@@ -19,7 +17,45 @@ import (
 )
 
 // RouteWant is one hostname the environment's tunnel should route to a role's service.
-type RouteWant struct{ Hostname, App, Role, Service string } // Service e.g. "http://myapp-api-web:8080"
+type RouteWant struct {
+	Hostname, App, Role, Service string // Service e.g. "http://myapp-api-web:8080"
+	Access                       string
+}
+
+// accessFamily is the Cloudflare permission group an Access request needs.
+type accessFamily uint8
+
+const (
+	accessApps          accessFamily = iota // Access: Apps and Policies, including token revocation
+	accessOrganizations                     // Access: Organizations, Identity Providers, and Groups
+)
+
+// accessWriteRefusal is the public refusal for a failed Access write of family. Reads cannot show Edit permission (D2),
+// so Cloudflare's 401 or 403 on the first required write is what names the missing permission.
+func accessWriteRefusal(family accessFamily, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case !cloudflare.AccessDenied(err):
+		return errAccessUpdate
+	case family == accessOrganizations:
+		return errAccessOrganizationsPermission
+	}
+	return errAccessAppsPermission
+}
+
+// accessReadRefusal is the public refusal for a failed AccessInventory.
+func accessReadRefusal(err error) error {
+	switch {
+	case errors.Is(err, cloudflare.ErrAccessOrganizationMissing):
+		return errAccessTeam
+	case errors.Is(err, cloudflare.ErrAccessOrganizationsRefused):
+		return errAccessOrganizationsPermission
+	case errors.Is(err, cloudflare.ErrAccessAppsRefused):
+		return errAccessAppsPermission
+	}
+	return errAccessUnavailable
+}
 
 type IngressChange = api.IngressChange
 type IngressPlan = api.IngressPlan
@@ -44,6 +80,10 @@ type ingressSync struct {
 	st   state.IngressState
 	opID string
 	base cloudflare.TunnelConfig // the configuration the last plan read; apply writes only when the new one differs
+	// access is the manifest's Access block; nil when it declares none and in the stored-only cleanup path.
+	access *manifest.CloudflareAccess
+	// rollback is set when the pass publishes a rollback, which never updates an existing Access policy.
+	rollback bool
 }
 
 // mergeRoutes builds the tunnel's new rule list. Kedgr's rules come first (sorted by hostname), every rule Kedgr does
@@ -130,12 +170,21 @@ func mergeRoutes(cfg cloudflare.TunnelConfig, wants []RouteWant, owned map[strin
 	return cloudflare.TunnelConfig{Ingress: out, Extra: cfg.Extra}, changes, conflicts
 }
 
-// plan reads Cloudflare and state and returns what an apply would do: the plan, the tunnel configuration it would
-// write, and the DNS steps. It changes nothing. removable decides which owned routes may be removed.
-func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable func(state.IngressRoute) bool, replace bool) (IngressPlan, cloudflare.TunnelConfig, []dnsStep, error) {
+// plan reads Cloudflare and state and returns what an apply would do. It changes nothing. removable decides which owned
+// routes may be removed.
+func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable func(state.IngressRoute) bool, replace bool) (ingressWork, error) {
 	routes, err := s.c.Store.IngressRoutes(ctx, "")
 	if err != nil {
-		return IngressPlan{}, cloudflare.TunnelConfig{}, nil, err
+		return ingressWork{}, err
+	}
+	var work ingressWork
+	var accessConflict accessConflicts
+	work.Access, err = s.planAccess(ctx, wants, removable, replace)
+	if errors.As(err, &accessConflict) {
+		err = nil
+	}
+	if err != nil {
+		return ingressWork{}, err
 	}
 	owned := map[string]state.IngressRoute{}
 	removables := map[string]bool{}
@@ -147,12 +196,19 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 	target := ""
 	if s.st.TunnelID != "" {
 		if cfg, err = s.cf.GetConfig(ctx, s.st.AccountID, s.st.TunnelID); err != nil {
-			return IngressPlan{}, cloudflare.TunnelConfig{}, nil, errCloudflareUnavailable
+			return ingressWork{}, errCloudflareUnavailable
 		}
 		target = cloudflare.TunnelTarget(s.st.TunnelID)
 	}
 	s.base = cfg
 	merged, changes, conflicts := mergeRoutes(cfg, wants, owned, removables, replace)
+	conflicts = append(conflicts, accessConflict...)
+	for _, w := range sortedWants(wants) {
+		// Protection never silently replaces an Access guard someone else put on the hostname's rule.
+		if w.Access != "" && !replace && work.Access.foreignGuard(w, rulesFor(cfg.Ingress, w.Hostname)) {
+			conflicts = append(conflicts, "route "+w.Hostname+" has an Access guard Kedgr does not manage")
+		}
+	}
 	wanted := map[string]bool{}
 	dnsConflict := map[string]bool{}
 	var steps []dnsStep
@@ -166,7 +222,7 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 			}
 			var msg string
 			if step, msg, err = s.dnsFor(ctx, w, prev, target, replace); err != nil {
-				return IngressPlan{}, cloudflare.TunnelConfig{}, nil, err
+				return ingressWork{}, err
 			}
 			if msg != "" {
 				conflicts = append(conflicts, msg)
@@ -181,24 +237,47 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 		}
 		step, err := s.dnsRemoval(ctx, owned[h])
 		if err != nil {
-			return IngressPlan{}, cloudflare.TunnelConfig{}, nil, err
+			return ingressWork{}, err
 		}
 		steps = append(steps, step)
 	}
 	actions := map[string]string{}
+	wantOf := map[string]RouteWant{}
 	for _, step := range steps {
 		actions[step.Want.Hostname] = step.Action
+		if !step.remove {
+			wantOf[step.Want.Hostname] = step.Want
+		}
 	}
 	kept := []IngressChange{}
+	shown := map[string]bool{}
 	for _, ch := range changes {
 		if dnsConflict[ch.Hostname] {
 			continue
 		}
 		ch.DNS = actions[ch.Hostname]
+		// mergeRoutes compares targets only. A kept rule whose guard needs a write changes, though its service does not.
+		var rule cloudflare.Rule
+		if existing := rulesFor(cfg.Ingress, ch.Hostname); len(existing) > 0 {
+			rule = existing[0]
+		}
+		if w, ok := wantOf[ch.Hostname]; ok && ch.Route == "keep" && work.Access.guardWrite(w, rule) {
+			ch.Route, ch.Previous = "change", ch.Target
+		}
+		ch.Access = work.Access.decision(ch.Hostname)
+		shown[ch.Hostname] = true
 		kept = append(kept, ch)
 	}
-	plan := IngressPlan{Tunnel: s.st.TunnelName, TunnelID: s.st.TunnelID, DNS: s.st.DNS, Changes: kept, Conflicts: conflicts}
-	return plan, merged, steps, nil
+	notes := work.Access.notes()
+	for _, a := range work.Access.Apps {
+		// A dropped hostname whose route is already gone, after a cleanup cut short, has no change to carry its decision.
+		if a.Dropped && !shown[a.Want.Hostname] {
+			notes = append(notes, work.Access.decision(a.Want.Hostname))
+		}
+	}
+	work.Plan = IngressPlan{Tunnel: s.st.TunnelName, TunnelID: s.st.TunnelID, DNS: s.st.DNS, Changes: kept, Conflicts: conflicts, Notes: notes, AccessDigest: work.Access.digest()}
+	work.Config, work.DNS = merged, steps
+	return work, nil
 }
 
 // dnsFor decides the DNS record of one wanted hostname: add, change, adopt or keep it, or report the conflict that
@@ -295,26 +374,24 @@ func (s *ingressSync) dnsRemoval(ctx context.Context, row state.IngressRoute) (d
 	return step, nil
 }
 
-// apply writes a plan. It writes the tunnel configuration when it changed, then the DNS records and recorded routes of
-// the wanted hostnames, then the removals. It writes nothing when the plan has conflicts.
-func (s *ingressSync) apply(ctx context.Context, plan IngressPlan, cfg cloudflare.TunnelConfig, steps []dnsStep) error {
+// apply writes the work of a plan. It prepares the Access objects of protected hostnames first, then writes the tunnel
+// configuration, with every guard in place, when it changed, then the DNS records and recorded routes of the wanted
+// hostnames, then the removals, and last the Access cleanup, so an application goes only after its rule and record are
+// settled. It writes nothing when the plan has conflicts, and no route or record when Access preparation fails.
+func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
+	plan, steps := work.Plan, work.DNS
 	if len(plan.Conflicts) > 0 {
 		return errIngressConflict
 	}
-	if s.st.TunnelID != "" {
-		before, err := json.Marshal(s.base)
-		if err != nil {
-			return errIngressPublish
-		}
-		after, err := json.Marshal(cfg)
-		if err != nil {
-			return errIngressPublish
-		}
-		if !bytes.Equal(before, after) {
-			if err = s.cf.PutConfig(ctx, s.st.AccountID, s.st.TunnelID, cfg); err != nil {
-				return errIngressPublish
-			}
-		}
+	if err := s.prepareAccess(ctx, &work.Access); err != nil {
+		return err
+	}
+	cfg, err := work.Access.guardedConfig(work.Config)
+	if err != nil {
+		return err
+	}
+	if err = s.putRoutes(ctx, cfg); err != nil {
+		return err
 	}
 	target := cloudflare.TunnelTarget(s.st.TunnelID)
 	for i := range steps {
@@ -369,7 +446,11 @@ func (s *ingressSync) apply(ctx context.Context, plan IngressPlan, cfg cloudflar
 		if st.Record != nil {
 			route.DNSRecordID = st.Record.ID
 		}
-		route.RouteCreated, route.DNSCreated, route.DNSPriorComment = ownership(before[st.Want.Hostname], routeActions[st.Want.Hostname], st)
+		action := routeActions[st.Want.Hostname]
+		if action == "change" && guardOnly(s.base, st.Want) {
+			action = "keep"
+		}
+		route.RouteCreated, route.DNSCreated, route.DNSPriorComment = ownership(before[st.Want.Hostname], action, st)
 		if err := s.c.Store.SetIngressRoute(ctx, s.opID, route); err != nil {
 			return errIngressState
 		}
@@ -395,7 +476,10 @@ func (s *ingressSync) apply(ctx context.Context, plan IngressPlan, cfg cloudflar
 			return errIngressState
 		}
 	}
-	return nil
+	if err := s.recordSession(ctx); err != nil {
+		return err
+	}
+	return s.finishAccess(ctx, work.Access)
 }
 
 // ownership decides what Kedgr created for one wanted hostname: the rule, the record, and the comment the record had
@@ -484,7 +568,11 @@ func appRouteWants(m manifest.Manifest, environment, name string, bindings []sta
 			service = m.ServiceName(environment, name, role)
 		}
 		for _, host := range r.Hostnames {
-			out = append(out, RouteWant{Hostname: host, App: name, Role: role, Service: fmt.Sprintf("http://%s:%d", service, r.Port)})
+			w := RouteWant{Hostname: host, App: name, Role: role, Service: fmt.Sprintf("http://%s:%d", service, r.Port)}
+			if r.Access != nil {
+				w.Access = *r.Access
+			}
+			out = append(out, w)
 		}
 	}
 	return out

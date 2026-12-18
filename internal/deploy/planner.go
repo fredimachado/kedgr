@@ -208,7 +208,7 @@ func (c *Controller) prepare(ctx context.Context, req Request, image string) (re
 		if err != nil {
 			return Plan{}, err
 		}
-		if err = c.dryRunPublish(ctx, &p, req.Manifest, req.App, wants, req.ReplaceExisting); err != nil {
+		if err = c.dryRunPublish(ctx, &p, req, wants); err != nil {
 			return Plan{}, err
 		}
 	}

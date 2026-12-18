@@ -1,0 +1,8 @@
+cli: dev
+agent: unknown
+checks: 
+  critical: true
+  detail: app.example.com: no Access application
+  name: ingress_access
+  ok: false
+

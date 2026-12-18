@@ -45,6 +45,7 @@ func (m *Manifest) ValidateStored() error {
 func (m *Manifest) check(submitted bool) Problems {
 	var p Problems
 	m.checkIngress(&p)
+	m.checkAccess(&p)
 	m.checkConnectorPlacement(&p)
 	if !scope.ValidProject(m.Project) {
 		p.add("project", "invalid project or network")
@@ -259,6 +260,7 @@ func (m *Manifest) checkApp(p *Problems, name string, a App, hostnames map[strin
 	} else if a.Kind == "compose" {
 		for i, h := range a.Hostnames {
 			hp := path + ".hostnames." + strconv.Itoa(i)
+			m.checkAccessReference(p, hp+".access", h.Access)
 			if m.Ingress == nil || !claimHostname(h.Hostname, hostnames) {
 				p.add(hp+".hostname", "app %s: invalid or duplicate hostname", name)
 			}
@@ -393,6 +395,10 @@ func claimHostname(host string, seen map[string]bool) bool {
 // need.
 func (m *Manifest) checkRole(p *Problems, name string, a App, rn string, r Role, known bool, hostnames map[string]bool) {
 	path := join("apps", name) + ".roles." + rn
+	m.checkAccessReference(p, path+".access", r.Access)
+	if r.Access != nil && len(r.Hostnames) == 0 {
+		p.add(path+".access", "Cloudflare Access requires role hostnames")
+	}
 	where := fmt.Sprintf("app %s role %s", name, rn)
 	m.checkRolePlacement(p, path+".placement", a, r)
 	if r.Placement != nil && r.Placement.EveryServer && a.Kind == "image" && m.connectorNamed(name) {

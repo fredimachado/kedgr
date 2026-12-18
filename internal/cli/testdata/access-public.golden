@@ -1,0 +1,25 @@
+Deploy demo/dev app api
+api
+  ingress  ~ api.example.com changes access
+image: docker.io/library/alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ingress: 
+  access_digest: sha256:5d41402abc4b2a76b9719d911017c592ae9c4f1e5d41402abc4b2a76b9719d91
+  changes: 
+    access: api.example.com becomes public; Kedgr removes the route's Access guard, then deletes its Access application
+    app: api
+    dns: keep
+    hostname: api.example.com
+    previous: http://demo-dev-api-web:8080
+    role: web
+    route: change
+    target: http://demo-dev-api-web:8080
+
+  dns: true
+  notes: 
+    - access policy family changes for every hostname that uses it
+    - web.example.com: users will log in again after the access policy changes
+  tunnel: demo-dev
+  tunnel_id: t1
+roles: 
+  - web
+tag: stable

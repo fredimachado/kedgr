@@ -248,6 +248,7 @@ type removal struct {
 	retainedImage   []state.RetainedData    // retainedOnly: existing image retained_data rows to delete
 	retainedCompose []retainedComposeTarget // retainedOnly: compose project targets built directly from retained_data
 	routes          []state.IngressRoute
+	access          bool        // the app has recorded Access state to settle, with or without routes
 	site            composeSite // Compose apps: the server the project runs on
 }
 
@@ -389,21 +390,28 @@ func (c *Controller) removalImage(ctx context.Context, req Request, r *removal) 
 	return nil
 }
 
-// planRemovalRoutes plans removal or release of the app's stored routes and DNS records.
+// planRemovalRoutes plans removal or release of the app's stored routes and DNS records, and the end of its Access
+// applications and of the policies only they used. An app whose routes are gone still plans while it has Access state.
+// The plan carries the ingress notes and Access digest, so Access work without a route change of its own is shown and an
+// approval refuses a removal whose live Access objects changed.
 func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *removal) error {
 	var err error
 	if r.routes, err = c.Store.IngressRoutes(ctx, app); err != nil {
 		return err
 	}
-	if len(r.routes) == 0 {
+	if r.access, err = (&ingressSync{c: c}).accessRemoval(ctx, app); err != nil {
+		return err
+	}
+	if len(r.routes) == 0 && !r.access {
 		return nil
 	}
 	sy, err := c.publishSync(ctx, manifest.Manifest{}, "", false)
 	if err == nil {
-		var ip IngressPlan
-		if ip, _, _, err = sy.plan(ctx, nil, ownedBy(app), false); err == nil {
-			r.plan.Ingress = ip.Changes
-			r.plan.Blockers = append(r.plan.Blockers, ip.Conflicts...)
+		var work ingressWork
+		if work, err = sy.plan(ctx, nil, ownedBy(app), false); err == nil {
+			r.plan.Ingress = work.Plan.Changes
+			r.plan.Blockers = append(r.plan.Blockers, work.Plan.Conflicts...)
+			r.plan.Notes, r.plan.AccessDigest = work.Plan.Notes, work.Plan.AccessDigest
 		}
 	}
 	var refusal Refusal
@@ -832,7 +840,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 			volumeHosts[i] = host
 		}
 	}
-	if len(r.routes) > 0 {
+	if len(r.routes) > 0 || r.access {
 		if err := c.removeRoutes(ctx, opID, req.App, step); err != nil {
 			return state.Outcome{State: "failed", Err: ingressFailure(err, errIngressPublish)}
 		}
@@ -1083,18 +1091,18 @@ func (c *Controller) removeRoutes(ctx context.Context, opID, app string, step fu
 	if err != nil {
 		return err
 	}
-	plan, cfg, steps, err := sy.plan(ctx, nil, ownedBy(app), false)
+	work, err := sy.plan(ctx, nil, ownedBy(app), false)
 	if err != nil {
 		return err
 	}
-	if len(plan.Conflicts) > 0 {
-		c.recordConflicts(ctx, opID, plan.Conflicts)
+	if len(work.Plan.Conflicts) > 0 {
+		c.recordConflicts(ctx, opID, work.Plan.Conflicts)
 		return errIngressConflict
 	}
-	if err = sy.apply(ctx, plan, cfg, steps); err != nil {
+	if err = sy.apply(ctx, work); err != nil {
 		return err
 	}
-	for _, ch := range plan.Changes {
+	for _, ch := range work.Plan.Changes {
 		text := "route " + ch.Hostname + ": " + ch.Route
 		if ch.DNS != "" {
 			text += ", DNS " + ch.DNS

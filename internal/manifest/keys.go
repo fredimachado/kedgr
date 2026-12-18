@@ -46,7 +46,7 @@ var Sections = []Section{
 	{Name: "peers", Title: "peers", Prefix: "peers.", Code: true},
 	{Name: "alerts", Title: "alerts", Prefix: "alerts.", Code: true},
 	{Name: "telemetry", Title: "telemetry", Prefix: "telemetry.", Code: true},
-	{Name: "ingress", Title: "ingress", Prefix: "ingress.", Code: true, Note: "Image roles publish with `apps.<name>.roles.<role>.hostnames`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service` and `port`."},
+	{Name: "ingress", Title: "ingress", Prefix: "ingress.", Code: true, Note: "Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`. Access keys are unreleased. Omission of `access` means public; removing it can make a hostname public. See the managed-ingress guide for adoption, takeover and cleanup."},
 }
 
 // hookKeys are the keys of a list of hook steps, which pre_deploy and post_deploy share.
@@ -65,6 +65,15 @@ func hookKeys(list string) []Key {
 //go:generate go run ./gendocs
 var Keys = slices.Concat(
 	[]Key{
+		{Path: "ingress.cloudflare.access", Since: "unreleased", Section: "ingress", Type: "map", Description: "Cloudflare Access protection for hostname policy references. Requires a Zero Trust account with one-time PIN login."},
+		{Path: "ingress.cloudflare.access.login", Since: "unreleased", Section: "ingress", Type: "list", Required: true, Description: "The login methods: exactly `[onetimepin]`."},
+		{Path: "ingress.cloudflare.access.session", Since: "unreleased", Section: "ingress", Type: "duration", Default: DefaultAccessSession, Description: "Application session duration from `0s` through `720h`, inclusive. Uses Go duration units, including compound durations. Kedgr does not change the global session; ingress status reports when it is shorter."},
+		{Path: "ingress.cloudflare.access.policies", Since: "unreleased", Section: "ingress", Type: "map", Required: true, NamePattern: identifier.String(), Description: "Named reusable allow policies, created on first use by a deployed protected hostname. At least one policy is required. Matching unmarked policies are adopted read-only."},
+		{Path: "ingress.cloudflare.access.policies.<name>", Since: "unreleased", Section: "ingress", Type: "map", Description: "One allow policy. At least one email or email domain is required; the lists form a union."},
+		{Path: "ingress.cloudflare.access.policies.<name>.emails", Since: "unreleased", Section: "ingress", Type: "list", Description: "Bare email addresses, without display names, comments or whitespace. Domains ignore case; mailbox local parts retain case. No duplicate addresses."},
+		{Path: "ingress.cloudflare.access.policies.<name>.email_domains", Since: "unreleased", Section: "ingress", Type: "list", Description: "Email domains, without wildcards, URLs or an `@` prefix. Domains ignore case and must not repeat."},
+		{Path: "apps.<name>.roles.<role>.access", Since: "unreleased", Section: "roles", Type: "name", Description: "A policy from `ingress.cloudflare.access.policies` protecting every hostname of this role. Requires role hostnames. Omit for public access; an empty reference is invalid."},
+		{Path: "apps.<name>.hostnames[].access", Since: "unreleased", Section: "apps", Type: "name", Applies: "compose", Description: "A policy from `ingress.cloudflare.access.policies` protecting this Compose hostname. Omit for public access; an empty reference is invalid."},
 		{Path: "project", Since: "0.1.0", Section: "top", Type: "name", Required: true, Description: "The project's name, which prefixes service and Compose project names. Lowercase letters, digits, `_` and `-`, at most 63 characters, starting with a letter or digit."},
 		{Path: "network", Since: "0.1.0", Section: "top", Type: "name", Default: "<project>-<environment>", Description: "Override the environment network to adopt an existing overlay network. `kedgr setup` creates it when it does not exist."},
 		{Path: "servers", Since: "0.7.0", Section: "top", Type: "map", NamePattern: identifier.String(), Description: "Servers by name. Define them in the environment overlay when environments use different servers."},

@@ -195,6 +195,20 @@ highlighted context's directory or `unlinked`; `c` on a dashboard returns to it.
 
 ## Writing the manifest
 
+Cloudflare Access keys are unreleased. Do not add them to manifests used by
+released CLIs or agents. On a build that supports them, define
+`ingress.cloudflare.access` with `login: [onetimepin]`, optional `session`
+and nonempty `policies`. Each policy's `emails` and `email_domains` are a
+union, with at least one include. An image role's `access: <policy>` covers
+all its hostnames; a Compose hostname entry selects its own policy. Omit the
+reference for public access. Empty references are errors. Session defaults
+to `168h`, accepts `0s` through `720h` and does not change the global session.
+Use the guide's complete unreleased examples and `kedgr docs ingress`.
+Zero Trust must already have a team domain. The manual token entered with
+`secret set` needs both Access Edit permission groups even with `dns: false`;
+Cloudflare sign-in does not request those permissions. GET preflight checks
+readability; only a required write can expose missing Edit rights.
+
 Kedgr reads `./kedgr.yml`, else `./.kedgr/kedgr.yml`, plus
 `kedgr.<env>.yml` beside it. `--manifest-dir DIR` names another directory.
 
@@ -399,6 +413,64 @@ Things that stop a run:
   architecture.
 
 ## When a deploy fails
+
+For Access, inspect `ingress status`, `doctor` and the `ingress_access`
+monitor check. Status includes the application/global sessions and notes a
+shorter global login. A missing matching app, required policy attachment or
+connector guard is critical. A failed public-to-protected publication can
+leave the old public route serving while the new release stays deployed.
+Treat this immediately, fix the cause and redeploy or apply ingress.
+Protection intent persists across restart, independently of the app release;
+successful unprotection through `ingress apply` clears it. During a running
+operation health is unknown; a manual lock does not suspend it.
+
+Within a publication, Access preparation precedes tunnel configuration and
+DNS writes. A 401/403 while creating the identity provider or creating
+or updating a policy or application stops Access preparation with a fixed
+permission refusal before any tunnel configuration PUT or DNS mutation.
+A refused cleanup delete during unprotection or removal leaves completed
+rule and DNS changes in place. The application or policy stays recorded,
+so the next run retries its deletion after the token is fixed.
+Normal image deploy publishes after its verified release barrier
+and rollout/readiness checks. Normal Compose deploy publishes after `up`
+and its readiness hold, which without a health check does not prove the port
+answers. Image and Compose adoption publish after checks and bindings,
+without ordinary rollout or the Compose hold. Before ingress is applied,
+deploy records a release and warns but publishes nothing. `ingress apply`
+reconciles deployed apps from the supplied manifest and current targets
+without redeploying them. All-app `kedgr deploy` uses dependency order and
+each app's boundary, with no environment-wide atomic commit. Held approvals
+and re-plans write nothing, including no intent; execution uses its underlying
+path. Compose handoff start skips publication and does not reconcile Access.
+Rollback uses current live policy membership without updating an existing
+policy. Missing policies use current settings. Its session comes from stored
+environment ingress, then current settings, then `168h`.
+
+Release field diffs show declared protection changes, such as a hostname
+becoming public or changing policy. Dry-run and approval previews show those
+changes plus takeover and re-login decisions from live planning.
+Removing an include revokes all applications using that policy,
+including outside the deployment; a rebind missing any old include revokes
+that app. Pure additions and reordering do not revoke. Changed Access decisions
+invalidate held approvals; plans carry an `access_digest` for that comparison.
+
+Matching unmarked Access apps and reusable policies are adopted read-only.
+Editing an adopted policy conflicts. Admin `--replace-existing` takes over a
+differing unmarked application in place, making it owned and deletable; it
+cannot discard additional destinations or override another environment's mark.
+Unmarked reusable policies are never edited or deleted. Removing protection
+updates the rule before deleting an owned app; a failed rule update leaves
+the app intact.
+Dropped hostnames, `remove`, `destroy` and removing managed ingress settle
+owned route and DNS work before deleting owned apps, then unused owned policies.
+Adopted objects, policies still used by retained or external apps, other
+environments and the shared OTP provider survive. Failed cleanup is retryable.
+
+Kedgr's tests do not verify real email delivery, admission/rejection, session
+expiry or connector token enforcement, including after application deletion.
+The owner checks those with real Cloudflare and the intended connector image.
+An expected HTTPS Access team redirect is reported as protected without
+following it or printing its query; it does not prove JWT enforcement.
 
 1. `kedgr history APP -e ENV` lists releases and failed deploys with their
    reasons and operation ids.

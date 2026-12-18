@@ -1,0 +1,6 @@
+CF_API_TOKEN is the Cloudflare API token for managed ingress.
+Create it with the permissions filled in (Account > Cloudflare Tunnel > Edit, Zone > DNS > Edit, Account > Access: Apps and Policies > Edit, Account > Access: Organizations, Identity Providers, and Groups > Edit):
+  https://dash.cloudflare.com/?to=/:account/api-tokens&permissionGroupKeys=%5B%7B%22key%22%3A%22c07321b023e944ff818fec44d8203567%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22access%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22access_acct%22%2C%22type%22%3A%22edit%22%7D%5D&name=kedgr-example-env
+Limit it to the zones that hold your hostnames.
+Access: Apps and Policies lets Kedgr manage the Access applications and allow policies of protected hostnames.
+Access: Organizations, Identity Providers, and Groups lets it read the Zero Trust team name and add the one-time PIN login when the account has none; adding a login method needs Edit.

@@ -231,12 +231,54 @@ func TestUserGuideReferenceIsCurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	for _, key := range Keys {
+		if !strings.HasPrefix(key.Path, "ingress.cloudflare.access") && key.Path != "apps.<name>.roles.<role>.access" && key.Path != "apps.<name>.hostnames[].access" {
+			continue
+		}
+		if key.Since != "unreleased" {
+			t.Errorf("%s must be registered as unreleased", key.Path)
+		}
+		if !strings.Contains(doc, key.Description) {
+			t.Errorf("guide lacks the registry description for %s", key.Path)
+		}
+	}
 	want, err := UpdateGuide(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want != doc {
 		t.Error("the manifest reference in docs/user-guide.md is stale: run go generate ./internal/manifest")
+	}
+}
+
+func TestAccessReferenceExamples(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/user-guide.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	for _, name := range []string{"image", "compose"} {
+		t.Run(name, func(t *testing.T) {
+			_, tail, found := strings.Cut(doc, "<!-- access-example: "+name+" -->\n```yaml\n")
+			if !found {
+				t.Fatal("missing documented Access example")
+			}
+			example, _, found := strings.Cut(tail, "\n```")
+			if !found {
+				t.Fatal("unclosed Access example")
+			}
+			dir := writeFiles(t, map[string]string{"kedgr.yml": example})
+			m, err := Load(dir, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "image" && (m.Apps["app"].Roles["web"].Access == nil || *m.Apps["app"].Roles["web"].Access != "family") {
+				t.Fatal("image example must protect its role")
+			}
+			if name == "compose" && (len(m.Apps["app"].Hostnames) != 2 || (m.Apps["app"].Hostnames[0].Access == nil || *m.Apps["app"].Hostnames[0].Access != "family") || m.Apps["app"].Hostnames[1].Access != nil) {
+				t.Fatal("Compose example must include protected and public hostnames")
+			}
+		})
 	}
 }
 

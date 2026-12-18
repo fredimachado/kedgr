@@ -46,7 +46,7 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 	if e != nil {
 		return outcome
 	}
-	ing, err := c.publishCheck(ctx, op.ID, req.Manifest, req.App, appRouteWants(req.Manifest, c.Environment, req.App, bindings), req.ReplaceExisting)
+	ing, err := c.publishCheck(ctx, op.ID, req, appRouteWants(req.Manifest, c.Environment, req.App, bindings))
 	if err != nil {
 		outcome.Err = ingressFailure(err, errIngressPublish)
 		return outcome
@@ -130,7 +130,7 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 		d.outcome.Err = ingressFailure(err, errIngressPublish)
 		return false
 	}
-	ing, err := c.publishCheck(ctx, d.opID, req.Manifest, req.App, wants, req.ReplaceExisting)
+	ing, err := c.publishCheck(ctx, d.opID, req, wants)
 	if err != nil {
 		d.outcome.Err = ingressFailure(err, errIngressPublish)
 		return false

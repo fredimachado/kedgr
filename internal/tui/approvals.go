@@ -14,6 +14,8 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+
+	"kedgr/internal/api"
 )
 
 // approvalItem is a request of an AI agent in the list of the approvals tab.
@@ -126,12 +128,25 @@ func (d *approvalDetail) load(st styles) {
 	}
 	var rest []byte
 	d.changes, rest = splitDiff(raw)
+	// The Access decisions and notes follow the release diff, so a request whose release does not change still warns.
+	for _, l := range api.AccessLines(raw) {
+		d.changes = append(d.changes, sanitize(l))
+	}
 	var pretty bytes.Buffer
 	if json.Indent(&pretty, rest, "", "  ") != nil {
 		d.note = []string{" " + st.err.Render("The plan could not be read.")}
 		return
 	}
+	// The Access digests fingerprint what an approval compares and mean nothing to a reader, so their lines go. Each is
+	// the last member of its object, so the member before it loses its comma.
+	digest := `"` + api.JSONField[api.IngressPlan]("AccessDigest") + `": `
 	for _, l := range strings.Split(pretty.String(), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), digest) {
+			if n := len(d.raw); n > 0 && !strings.HasSuffix(l, ",") {
+				d.raw[n-1] = strings.TrimSuffix(d.raw[n-1], ",")
+			}
+			continue
+		}
 		d.raw = append(d.raw, sanitize(l))
 	}
 }

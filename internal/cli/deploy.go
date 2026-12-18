@@ -1493,7 +1493,11 @@ func sendCommand(ctx context.Context, client *http.Client, base *url.URL, prefix
 			shape = shapeIngress
 		}
 	}
-	return printResponseShape(out, errout, data, f.json, shape)
+	code := printResponseShape(out, errout, data, f.json, shape)
+	if code == 0 && shape == shapeIngress && !f.json {
+		printSessionNote(out, data)
+	}
+	return code
 }
 
 // agentURL returns base with the path of endpoint under prefix. base is not changed.
@@ -1674,4 +1678,15 @@ func manifestMatchesTarget(errout io.Writer, dir, project, target string) bool {
 		return false
 	}
 	return true
+}
+
+// printSessionNote explains an ingress status whose global login ends before the Access application session: opening
+// another protected app then asks for a new login first.
+func printSessionNote(out io.Writer, data []byte) {
+	var s api.IngressStatus
+	if json.Unmarshal(data, &s) != nil || !s.GlobalSessionShorter {
+		return
+	}
+	fmt.Fprintf(out, "Global login lasts %s. Opening another protected app may require a new login before the %s application session ends.\n",
+		terminalSafe(s.GlobalSession), terminalSafe(s.AccessSession))
 }

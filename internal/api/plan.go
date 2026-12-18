@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -93,6 +94,7 @@ type IngressChange struct {
 	DNS      string `json:"dns,omitempty"`      // add, change, remove, release, adopt, keep; release keeps an adopted record; empty when DNS is not managed
 	Target   string `json:"target,omitempty"`   // desired service
 	Previous string `json:"previous,omitempty"` // previous service when Route is change/remove
+	Access   string `json:"access,omitempty"`   // the hostname's protection decision, including takeover, removal and release
 }
 
 // IngressPlan is what an ingress apply would change. Building it writes nothing.
@@ -108,6 +110,10 @@ type IngressPlan struct {
 	Conflicts          []string        `json:"conflicts,omitempty"`
 	// Notes are things the run leaves alone on purpose. They do not stop it.
 	Notes []string `json:"notes,omitempty"`
+	// AccessDigest fingerprints what the Access decisions rest on but do not show: the desired and live members of each
+	// policy, and the IDs of the applications the run updates, takes over or revokes. It is "sha256:" and the hex SHA-256
+	// of their canonical JSON, so an approval refuses a plan whose live members or targets changed. It holds no member or ID.
+	AccessDigest string `json:"access_digest,omitempty"`
 }
 
 // RemovePlan is what removing an app deletes and what it leaves in place. Building it changes nothing.
@@ -120,6 +126,12 @@ type RemovePlan struct {
 	KeptVolumes []string        `json:"kept_volumes,omitempty"` // named volumes left in place
 	Ingress     []IngressChange `json:"ingress,omitempty"`      // route and record removals, and releases of adopted ones
 	Blockers    []string        `json:"blockers,omitempty"`
+	// Notes are the removal's ingress notes: Access objects Kedgr deletes, releases or forgets without a route change of
+	// their own, such as the policies the app's applications leave unused.
+	Notes []string `json:"notes,omitempty"`
+	// AccessDigest fingerprints what the removal's Access decisions rest on, as IngressPlan's does, so an approval refuses a
+	// removal whose live Access objects changed.
+	AccessDigest string `json:"access_digest,omitempty"`
 }
 
 // TunnelPlan is what a destroy does with the Cloudflare tunnel. Delete is true only when every condition holds; otherwise
@@ -142,6 +154,11 @@ type DestroyPlan struct {
 	Images          []string        `json:"images,omitempty"`   // acquired images that nothing will use
 	Tunnel          *TunnelPlan     `json:"tunnel,omitempty"`
 	Blockers        []string        `json:"blockers,omitempty"`
+	// Notes are the ingress notes of the cleanup no app's removal covers, such as the policies it deletes once the last
+	// application goes.
+	Notes []string `json:"notes,omitempty"`
+	// AccessDigest fingerprints what that cleanup's Access decisions rest on, as IngressPlan's does.
+	AccessDigest string `json:"access_digest,omitempty"`
 }
 
 // RestorePlan is what restoring a backup would do: which backup it is and the new volume it fills, or the command it feeds and
@@ -260,4 +277,44 @@ type RestoreRequest struct {
 // LegacyPlan describes fields older plan renderers may encounter in opaque approvals.
 type LegacyPlan struct {
 	Version string `json:"version"`
+}
+
+// AccessLines are the lines a person reads next to a plan's diff about Access protection: each hostname's decision in
+// change order under "access", then each ingress note in plan order under "ingress", laid out like the diff's lines. A
+// removal has the same lines, and a destroy has those of each app's removal and then those of its own cleanup. A held
+// request whose release does not change, such as an ingress apply, a live protection change or a removal, warns through
+// them. A plan without ingress or removal, or one that is not a JSON object, has none. The digest is never one of them.
+func AccessLines(plan []byte) []string {
+	var p struct {
+		Ingress *IngressPlan `json:"ingress"`
+		Remove  *RemovePlan  `json:"remove"`
+		Destroy *DestroyPlan `json:"destroy"`
+	}
+	if json.Unmarshal(plan, &p) != nil {
+		return nil
+	}
+	var out []string
+	add := func(changes []IngressChange, notes []string) {
+		for _, c := range changes {
+			if c.Access != "" {
+				out = append(out, fmt.Sprintf("%-*s %s", minAreaWidth, "access", c.Access))
+			}
+		}
+		for _, n := range notes {
+			out = append(out, fmt.Sprintf("%-*s %s", minAreaWidth, "ingress", n))
+		}
+	}
+	if p.Ingress != nil {
+		add(p.Ingress.Changes, p.Ingress.Notes)
+	}
+	if p.Remove != nil {
+		add(p.Remove.Ingress, p.Remove.Notes)
+	}
+	if p.Destroy != nil {
+		for _, a := range p.Destroy.Apps {
+			add(a.Ingress, a.Notes)
+		}
+		add(p.Destroy.Ingress, p.Destroy.Notes)
+	}
+	return out
 }

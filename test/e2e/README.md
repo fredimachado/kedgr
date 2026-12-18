@@ -52,6 +52,13 @@ The normal harness also needs its configured Go and Docker binaries, `rsync`, `j
 
 ## Layout
 
+`129-cloudflare-access` exercises Access publication, failure, repair,
+revocation, rollback, unprotection and cleanup through the real CLI and Swarm
+with fake Cloudflare. Its ordered control-plane writes do not prove email
+delivery, allowed/unlisted address admission, session expiry or connector JWT
+enforcement. The owner verifies those with real Cloudflare and the intended
+connector image; `test/fakecloudflared` does not proxy or validate tokens.
+
 `$E2E_ROOT` is `~/berthy-e2e/harness` in WSL, unless `E2E_ROOT` is set.
 
 - `src/`: a copy of the repo made by `build.sh`, with CR stripped from `*.go`, `go.mod` and `go.sum`.
