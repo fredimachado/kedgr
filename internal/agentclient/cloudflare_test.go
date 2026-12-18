@@ -186,6 +186,7 @@ func TestCloudflareCredentialClientStrictDecodingAndOlderAgent(t *testing.T) {
 		{"current and previous same ID", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":2,"attempt_id":"att-1","current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"},"previous":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"}}`},
 		{"zone_ids mismatch policy", `{"project":"demo","environment":"lab","mode":"managed","secret_name":"CF_TOKEN","revision":1,"attempt_id":"att-1","current":{"id":"tok-1","name":"n","account_id":"acct-1","client_id":"c1","zone_ids":["zone-9"],"policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g1"]}]},"created_at":"2026-12-18T12:00:00Z"}}`},
 		{"invalid check state", `{"project":"demo","environment":"lab","mode":"missing","revision":0,"checks":[{"kind":"verify","state":"bogus"}]}`},
+		{"invalid applied_account_id", `{"project":"demo","environment":"lab","mode":"manual","secret_name":"CF_TOKEN","applied_account_id":"bad/acct","revision":0}`},
 	}
 	for _, tc := range badBodies {
 		t.Run(tc.name, func(t *testing.T) {
@@ -195,4 +196,16 @@ func TestCloudflareCredentialClientStrictDecodingAndOlderAgent(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("manual status with applied_account_id decodes cleanly", func(t *testing.T) {
+		responseStatus = http.StatusOK
+		responseBody = []byte(`{"project":"demo","environment":"lab","mode":"manual","secret_name":"CF_TOKEN","applied_account_id":"acct-1","revision":0,"dependencies":["ingress"]}`)
+		got, err := CloudflareCredential(context.Background(), srv.Client(), target, "CF_TOKEN")
+		if err != nil {
+			t.Fatalf("manual status with applied_account_id failed: %v", err)
+		}
+		if got.Mode != "manual" || got.SecretName != "CF_TOKEN" || got.AppliedAccountID != "acct-1" {
+			t.Fatalf("unexpected decoded manual status: %+v", got)
+		}
+	})
 }

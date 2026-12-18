@@ -290,6 +290,50 @@ func TestCloudflareCredentialStatusAdminAndNoValues(t *testing.T) {
 	if st.Project != "demo" || st.Environment != "lab" || st.Mode != "manual" || st.SecretName != "CF_TOKEN" || st.Revision != 0 || st.Current != nil || st.Previous != nil {
 		t.Fatalf("manual status = %+v", st)
 	}
+	var rawNoIngress map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &rawNoIngress); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasApplied := rawNoIngress["applied_account_id"]; hasApplied {
+		t.Fatalf("expected no applied_account_id without applied ingress, got %v", rawNoIngress["applied_account_id"])
+	}
+
+	// With applied ingress, manual status exposes applied_account_id without guessing or leaking secrets.
+	opIng, _, err := e.f.s.Admit(context.Background(), state.Admission{
+		RequestID:     "seed-manual-ingress",
+		ActorID:       "human",
+		Kind:          "ingress",
+		PublicRequest: json.RawMessage(`{}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.f.s.SetIngress(context.Background(), opIng.ID, state.IngressState{
+		AccountID:      e.accountID,
+		APITokenSecret: "CF_TOKEN",
+		TunnelID:       "tun-manual-1",
+		TunnelName:     "kedgr-demo-lab",
+		DNS:            true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wManualIng := e.f.call("GET", "/cloudflare/credential?name=CF_TOKEN", apAdminToken, "")
+	if wManualIng.Code != http.StatusOK {
+		t.Fatalf("manual status with ingress: %d %s", wManualIng.Code, wManualIng.Body.String())
+	}
+	var rawWithIngress map[string]any
+	if err := json.Unmarshal(wManualIng.Body.Bytes(), &rawWithIngress); err != nil {
+		t.Fatal(err)
+	}
+	if rawWithIngress["applied_account_id"] != e.accountID {
+		t.Fatalf("manual status with ingress applied_account_id = %v, want %q", rawWithIngress["applied_account_id"], e.accountID)
+	}
+	if err := e.f.s.ClearIngress(context.Background(), opIng.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.f.s.Finish(context.Background(), opIng.ID, state.Outcome{State: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Missing secret name reports missing mode.
 	wMissing := e.f.call("GET", "/cloudflare/credential?name=NO_SUCH_SECRET", apAdminToken, "")

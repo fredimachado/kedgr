@@ -1298,3 +1298,88 @@ func TestCloudflareLogoutNeverDispatchesRemoteStatus(t *testing.T) {
 		t.Fatalf("expected signed_out after logout: exit=%d out=%q err=%q", stCode, stOut, stErr)
 	}
 }
+
+func TestCloudflareTargetRefusesManualAppliedAccountMismatchBeforeDiscovery(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	agent.credentialHook = func(*http.Request) (int, []byte, bool) {
+		return http.StatusOK, []byte(`{"project":"shop","environment":"prod","mode":"manual","secret_name":"CF_TOKEN","applied_account_id":"acct-applied","revision":0,"dependencies":["ingress"]}`), true
+	}
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+		"shop": {"prod": agent.server.URL},
+	})
+	manifestDir := writeManifestFixture(t, t.TempDir(), `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-other
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+`, nil)
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": manifestDir}); err != nil {
+		t.Fatal(err)
+	}
+	scopes, _ := cfoauth.ProfileScopes("dns")
+	fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{"acct-applied", "acct-other"}, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-applied", "Applied").AddZone("example.com")
+		f.AddAccount("acct-other", "Other").AddZone("other.example.com")
+	})
+	beforeCalls := len(fake.Calls())
+
+	// Manifest account_id differs from applied manual ingress account: must refuse before OAuth discovery.
+	_, err := resolveCloudflareTarget(context.Background(), "cloudflare connect", cloudflareFlags{
+		selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		dryRun:    true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "acct-applied") || !strings.Contains(err.Error(), "acct-other") {
+		t.Fatalf("expected applied manual account mismatch error naming both accounts, got %v", err)
+	}
+	if len(fake.Calls()) != beforeCalls {
+		t.Fatalf("contacted Cloudflare OAuth/API before refusing manual account mismatch: %d calls", len(fake.Calls())-beforeCalls)
+	}
+
+	// Explicit --account-id differing from applied manual ingress account (with omitted manifest account) is also refused before discovery.
+	omittedDir := writeManifestFixture(t, t.TempDir(), `project: shop
+network: shop
+ingress:
+  cloudflare:
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+`, nil)
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": omittedDir}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = resolveCloudflareTarget(context.Background(), "cloudflare connect", cloudflareFlags{
+		selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		accountID: "acct-other",
+		dryRun:    true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "acct-applied") || !strings.Contains(err.Error(), "acct-other") {
+		t.Fatalf("expected --account-id conflict with applied manual account, got %v", err)
+	}
+	if len(fake.Calls()) != beforeCalls {
+		t.Fatalf("contacted Cloudflare OAuth/API before refusing --account-id manual conflict: %d calls", len(fake.Calls())-beforeCalls)
+	}
+}

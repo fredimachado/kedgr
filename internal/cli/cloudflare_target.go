@@ -119,13 +119,26 @@ func validateCloudflareManifestProject(sel commandSelection, target *agentclient
 }
 
 func checkCloudflareTargetConsistency(loaded *manifest.Loaded, prep *manifest.CloudflarePreparation, status api.CloudflareCredentialStatus, flagAccountID string) error {
-	appliedAccount := ""
-	switch {
-	case status.Current != nil:
-		appliedAccount = status.Current.AccountID
-	case status.Previous != nil:
-		appliedAccount = status.Previous.AccountID
+	var knownAccounts []string
+	addAccount := func(id string) {
+		if id == "" {
+			return
+		}
+		for _, existing := range knownAccounts {
+			if existing == id {
+				return
+			}
+		}
+		knownAccounts = append(knownAccounts, id)
 	}
+	if status.Current != nil {
+		addAccount(status.Current.AccountID)
+	}
+	if status.Previous != nil {
+		addAccount(status.Previous.AccountID)
+	}
+	addAccount(status.AppliedAccountID)
+
 	manifestAccount := ""
 	manifestSecret := ""
 	if loaded != nil && loaded.Manifest.Ingress != nil && loaded.Manifest.Ingress.Cloudflare != nil {
@@ -135,14 +148,22 @@ func checkCloudflareTargetConsistency(loaded *manifest.Loaded, prep *manifest.Cl
 		manifestAccount = prep.AccountID
 	}
 
-	if appliedAccount != "" && manifestAccount != "" && appliedAccount != manifestAccount {
-		return fmt.Errorf("changing the Cloudflare account of an installed credential (%s to %s) is not supported directly: remove ingress dependencies and disconnect the existing credential first", appliedAccount, manifestAccount)
-	}
 	if flagAccountID != "" && manifestAccount != "" && flagAccountID != manifestAccount {
 		return fmt.Errorf("--account-id %s conflicts with manifest account_id %s", flagAccountID, manifestAccount)
 	}
-	if flagAccountID != "" && appliedAccount != "" && flagAccountID != appliedAccount {
-		return fmt.Errorf("--account-id %s conflicts with installed credential account %s", flagAccountID, appliedAccount)
+	for _, appliedAccount := range knownAccounts {
+		if manifestAccount != "" && appliedAccount != manifestAccount {
+			if status.Mode == "managed" || status.Mode == "pending" {
+				return fmt.Errorf("changing the Cloudflare account of an installed credential (%s to %s) is not supported directly: remove ingress dependencies and disconnect the existing credential first", appliedAccount, manifestAccount)
+			}
+			return fmt.Errorf("changing the Cloudflare account of applied ingress (%s to %s) is not supported directly: remove applied ingress first", appliedAccount, manifestAccount)
+		}
+		if flagAccountID != "" && flagAccountID != appliedAccount {
+			if status.Mode == "managed" || status.Mode == "pending" {
+				return fmt.Errorf("--account-id %s conflicts with installed credential account %s", flagAccountID, appliedAccount)
+			}
+			return fmt.Errorf("--account-id %s conflicts with applied ingress account %s", flagAccountID, appliedAccount)
+		}
 	}
 	if status.SecretName != "" && manifestSecret != "" && manifestSecret != status.SecretName {
 		if status.Mode == "managed" || status.Mode == "pending" {

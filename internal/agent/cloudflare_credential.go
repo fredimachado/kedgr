@@ -49,15 +49,20 @@ func (rt *routeRuntime) handleCloudflareCredential(call routeCall) {
 		return
 	}
 
+	appliedAccountID := ""
+	if ingress != nil {
+		appliedAccountID = ingress.AccountID
+	}
 	status := api.CloudflareCredentialStatus{
-		Project:         rt.c.Project,
-		Environment:     rt.c.Environment,
-		Revision:        cred.Revision,
-		AttemptID:       cred.AttemptID,
-		Current:         tokenMetadataFromState(cred.Current),
-		Previous:        tokenMetadataFromState(cred.Previous),
-		Dependencies:    deps,
-		RequiredZoneIDs: requiredZones,
+		Project:          rt.c.Project,
+		Environment:      rt.c.Environment,
+		AppliedAccountID: appliedAccountID,
+		Revision:         cred.Revision,
+		AttemptID:        cred.AttemptID,
+		Current:          tokenMetadataFromState(cred.Current),
+		Previous:         tokenMetadataFromState(cred.Previous),
+		Dependencies:     deps,
+		RequiredZoneIDs:  requiredZones,
 	}
 
 	switch {

@@ -257,6 +257,7 @@ func populatePendingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.C
 func populateManualEnvironmentStatus(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef, pendingApprovalID string) {
 	res.Authentication = "manual"
 	res.Management = "manual"
+	res.AccountID = st.AppliedAccountID
 	// Never invent token name, expiry, or provider ID for a manual credential.
 	res.Unchecked = []string{"manual_token_permissions"}
 	res.agentHealth = probeManualAgentHealth(ctx, agentHTTP, target, st.SecretName)

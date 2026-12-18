@@ -55,6 +55,7 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 	envKey := api.JSONField[api.CloudflareCredentialStatus]("Environment")
 	modeKey := api.JSONField[api.CloudflareCredentialStatus]("Mode")
 	secretKey := api.JSONField[api.CloudflareCredentialStatus]("SecretName")
+	appliedAcctKey := api.JSONField[api.CloudflareCredentialStatus]("AppliedAccountID")
 	revKey := api.JSONField[api.CloudflareCredentialStatus]("Revision")
 	attemptKey := api.JSONField[api.CloudflareCredentialStatus]("AttemptID")
 	curKey := api.JSONField[api.CloudflareCredentialStatus]("Current")
@@ -65,7 +66,7 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 	actionKey := api.JSONField[api.CloudflareCredentialStatus]("ActionRequired")
 
 	members, err := objectMembers(data,
-		projectKey, envKey, modeKey, secretKey, revKey, attemptKey,
+		projectKey, envKey, modeKey, secretKey, appliedAcctKey, revKey, attemptKey,
 		curKey, prevKey, depsKey, reqZonesKey, checksKey, actionKey,
 	)
 	if err != nil {
@@ -94,6 +95,14 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 			return api.CloudflareCredentialStatus{}, ErrInvalidResponse
 		}
 		if out.SecretName != "" && (len(out.SecretName) > 256 || api.CheckSecretName(out.SecretName) != nil) {
+			return api.CloudflareCredentialStatus{}, ErrInvalidResponse
+		}
+	}
+	if raw, present := members[appliedAcctKey]; present {
+		if out.AppliedAccountID, ok = jsonString(raw); !ok {
+			return api.CloudflareCredentialStatus{}, ErrInvalidResponse
+		}
+		if out.AppliedAccountID != "" && !validStatusID(out.AppliedAccountID) {
 			return api.CloudflareCredentialStatus{}, ErrInvalidResponse
 		}
 	}

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -409,4 +410,39 @@ func TestCloudflareManualStatusUsesIngressStatusEndpoint(t *testing.T) {
 			t.Fatalf("expected unavailable Agent health in text output:\n%s", txt)
 		}
 	})
+}
+
+func TestCloudflareManualStatusReportsAppliedAccountID(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	agent.credentialHook = func(*http.Request) (int, []byte, bool) {
+		return http.StatusOK, []byte(`{"project":"shop","environment":"prod","mode":"manual","secret_name":"CF_TOKEN","applied_account_id":"acct-manual-1","revision":0,"dependencies":["ingress"]}`), true
+	}
+	agent.ingress = &api.IngressStatus{Configured: true, Cloudflare: "available"}
+	t.Setenv("KEDGR_ENV", "")
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+		"shop": {"prod": agent.server.URL},
+	})
+	t.Setenv("KEDGR_CONFIG", cfg)
+	_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+	t.Chdir(t.TempDir())
+
+	code, txt, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg)
+	if code != 0 || errs != "" {
+		t.Fatalf("manual status text exit=%d err=%q", code, errs)
+	}
+	if !strings.Contains(txt, "Account        acct-manual-1") {
+		t.Fatalf("expected applied account in manual text output:\n%s", txt)
+	}
+
+	code, js, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+	if code != 0 || errs != "" {
+		t.Fatalf("manual status JSON exit=%d err=%q", code, errs)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(js), &doc); err != nil {
+		t.Fatalf("decode JSON: %v\n%s", err, js)
+	}
+	if doc["applied_account_id"] != "acct-manual-1" {
+		t.Fatalf("expected applied_account_id=acct-manual-1 in manual JSON, got %v", doc)
+	}
 }
