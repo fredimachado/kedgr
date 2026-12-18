@@ -50,6 +50,7 @@ wait_for "setup fake ready" grep -Eq "$serving" "$cf_log" || die "start setup fa
 addr=$(sed -En "s/$serving/\1/p" "$cf_log" | head -n 1)
 [ -n "$addr" ] || die "read setup fake address"
 cloudflare_oauth_runtime "http://$addr" files || die "configure setup fake"
+export KEDGR_CLOUDFLARE_API_URL="http://$addr/client/v4"
 mkdir -p "$work/manifest" || die "create manifest directory"
 cat >"$work/manifest/kedgr.yml" <<YML
 project: $PROJECT

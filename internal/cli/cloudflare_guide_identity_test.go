@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"strings"
 	"testing"
 
 	"kedgr/internal/cfoauth"
@@ -48,7 +49,7 @@ func TestCloudflareGuideUsesBuildIdentity(t *testing.T) {
 		f.agent.mu.Unlock()
 		fakeTerminalLines(t, "1")
 		code, out, errs := f.run()
-		if code != 0 {
+		if code != 0 || !strings.Contains(out+errs, "Sign in with Cloudflare") {
 			t.Fatalf("%s sign-in failed: exit %d, %s%s", build, code, out, errs)
 		}
 		want := cfoauth.BuildIdentity().Service

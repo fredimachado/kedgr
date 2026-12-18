@@ -20,6 +20,7 @@ import (
 	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/credstore"
+	"kedgr/internal/scope"
 )
 
 type cloudflareGuideFixture struct {
@@ -39,12 +40,13 @@ func newCloudflareGuideFixture(t *testing.T, saved bool) *cloudflareGuideFixture
 	t.Setenv("KEDGR_ENV", "")
 	f := &cloudflareGuideFixture{agent: newFakeConnectAgent(t, "shop", "prod"), inventory: "[]", inventoryStatus: 200}
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		prefix := (scope.ID{Project: f.agent.project, Environment: f.agent.env}).APIPath()
+		if !strings.HasPrefix(r.URL.Path, prefix) || r.Header.Get("Authorization") != "Bearer test-admin-token-"+f.agent.project+"-"+f.agent.env {
+			t.Error("guide requested another agent target")
+			w.WriteHeader(403)
+			return
+		}
 		if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/secrets") {
-			if r.Header.Get("Authorization") != "Bearer test-admin-token-shop-prod" {
-				t.Error("inventory used the wrong target credential")
-				w.WriteHeader(403)
-				return
-			}
 			w.WriteHeader(f.inventoryStatus)
 			fmt.Fprint(w, f.inventory)
 			if f.afterInventory != nil {
@@ -83,6 +85,11 @@ func newCloudflareGuideFixture(t *testing.T, saved bool) *cloudflareGuideFixture
 	f.fake, _ = setupCloudflareOAuthFixture(t, initial, []string{"acct-shop"}, func(fake *cftest.OAuthFake) {
 		fake.AddAccount("acct-shop", "Shop").AddZone("example.com")
 	})
+	runtime, err := cloudflareRuntimeProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(cloudflareURLEnv, runtime.APIBase)
 	oldTTY, oldConfirm, oldChoice := cloudflareIsTTY, cloudflareConfirmFunc, cloudflareGuideReadChoice
 	t.Cleanup(func() {
 		cloudflareIsTTY, cloudflareConfirmFunc, cloudflareGuideReadChoice = oldTTY, oldConfirm, oldChoice
