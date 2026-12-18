@@ -4,9 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1257,32 +1254,46 @@ apps:
 }
 
 func TestCloudflareLogoutNeverDispatchesRemoteStatus(t *testing.T) {
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "cloudflare_session.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse cloudflare_session.go: %v", err)
-	}
-	found := false
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "runCloudflareLogout" {
-			continue
+	t.Setenv("KEDGR_ENV", "prod")
+	agent := newFakeCloudflareAgent(t, "shop", "prod")
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+		"shop": {"prod": agent.server.URL},
+	})
+	scopes, _ := cfoauth.ProfileScopes("discovery")
+	_, _ = setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	// Environment selectors are rejected with exit 2, send zero agent requests, and preserve the local session.
+	for _, args := range [][]string{
+		{"cloudflare", "logout", "--context", "shop/prod"},
+		{"cloudflare", "logout", "-e", "prod"},
+		{"cloudflare", "logout", "--project", "shop"},
+		{"cloudflare", "logout", "--config", cfg},
+	} {
+		code, out, _ := runCLI(args...)
+		if code != 2 || out != "" {
+			t.Fatalf("%v: exit=%d out=%q, want exit 2 with empty stdout", args, code, out)
 		}
-		found = true
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok {
-				if id.Name == "runCloudflareRemoteStatus" || id.Name == "recordSelectionVisits" {
-					t.Errorf("runCloudflareLogout must not reference %s", id.Name)
-				}
-			}
-			return true
-		})
+		if agent.requestCount() != 0 {
+			t.Fatalf("%v: contacted agent unexpectedly (%d calls)", args, agent.requestCount())
+		}
+		stCode, stOut, stErr := runCLI("cloudflare", "status", "--json")
+		if stCode != 0 || stErr != "" || !strings.Contains(stOut, `"signed_in"`) {
+			t.Fatalf("after invalid %v, session was not preserved: exit=%d out=%q err=%q", args, stCode, stOut, stErr)
+		}
 	}
-	if !found {
-		t.Fatal("runCloudflareLogout not found in cloudflare_session.go")
+
+	// Ordinary logout removes the local session without contacting any agent.
+	code, out, errs := runCLI("cloudflare", "logout", "--json")
+	if code != 0 || errs != "" || !strings.Contains(out, `"local_removed": true`) {
+		t.Fatalf("ordinary logout failed: exit=%d out=%q err=%q", code, out, errs)
 	}
-	code, _, _ := runCLI("cloudflare", "logout", "--context", "shop/prod")
-	if code != 2 {
-		t.Fatalf("cloudflare logout --context exit=%d, want 2", code)
+	if agent.requestCount() != 0 {
+		t.Fatalf("ordinary logout contacted agent unexpectedly (%d calls)", agent.requestCount())
+	}
+	stCode, stOut, stErr := runCLI("cloudflare", "status", "--json")
+	if stCode != 0 || stErr != "" || !strings.Contains(stOut, `"signed_out"`) {
+		t.Fatalf("expected signed_out after logout: exit=%d out=%q err=%q", stCode, stOut, stErr)
 	}
 }
