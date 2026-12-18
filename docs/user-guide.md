@@ -4978,6 +4978,8 @@ Besides these, Kedgr creates Docker objects: Swarm services named `<project>-<en
 If you rely on any of these scenarios, test them in a non-production environment first.
 
 - **Cloudflare** — Token scopes, API error codes, rate limits, `--replace-existing`, DNS conflicts, connector updates and the pinned image's readiness command on a running, ready connector.
+- **Compose hostnames** — `deploy --all`, `destroy` and `deploy --adopt` with Compose hostnames, approval of a held Compose deploy, and a published service on a second server.
+- **Contexts** — Links on macOS and Linux, and the UI picker's linked directories and its `c` key.
 - **Clusters** — More than two servers, multiple managers, manager failure, `kedgr setup --leave`, `kedgr server drain`, cluster backups and restores, Docker upgrades on a running cluster and encrypted overlays on a network with a 1500-byte MTU.
 - **Setup** — `sudo` with `log_input` enabled and the v3.0.0 diagnostic that names the address and port to allow when a firewall blocks access to `kedgr-node` on port 7711.
 - **SSH and server addresses** — SSH through jump hosts, a reboot that preserves the server's address and the v1.0.0 agent's error message and recovery procedure after an address change (see "The server's address changed").
