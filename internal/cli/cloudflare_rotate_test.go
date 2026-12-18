@@ -1384,3 +1384,232 @@ func TestCloudflareRefusedAgentResponsesUseFixedDiagnostics(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareRotationAndDisconnectResumeRouting(t *testing.T) {
+	t.Run("held rotation install resume guidance names rotate --resume and completes rotation", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, _, accountID, zoneID, oldTokID, _ := rotateFixture(t, agent)
+
+		const instApID = "56565656565656565656565656565656"
+		var pendingInstallReq *api.SecretRequest
+		agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
+			if req.Cloudflare != nil && req.Cloudflare.Action == "finish_retirement" {
+				agent.mu.Lock()
+				agent.credential.Previous = nil
+				agent.credential.Revision++
+				rev := agent.credential.Revision
+				agent.mu.Unlock()
+				b, _ := json.Marshal(api.SecretSetResult{
+					OK:         true,
+					Cloudflare: &api.CloudflareReceipt{Revision: rev, TokenID: req.Cloudflare.RetireID},
+				})
+				return http.StatusOK, b
+			}
+			cp := req
+			pendingInstallReq = &cp
+			planBytes, _ := json.Marshal(api.SecretPlan{
+				Action: "secret set", Exists: true, Name: *req.Name,
+				Cloudflare: &api.CloudflareSecretPlan{
+					Action: "install", ExpectedRevision: *req.Cloudflare.ExpectedRevision,
+					AccountID: accountID, AttemptID: req.Cloudflare.AttemptID, Candidate: req.Cloudflare.Candidate,
+				},
+			})
+			agent.mu.Lock()
+			agent.approvals = append(agent.approvals, api.ApprovalInfo{
+				ID: instApID, Kind: "secret set", Status: "pending", Plan: planBytes,
+			})
+			agent.mu.Unlock()
+			b, _ := json.Marshal(api.ApprovalHeld{
+				ID: instApID, Expires: time.Now().UTC().Add(time.Hour), Plan: planBytes,
+			})
+			return http.StatusAccepted, b
+		}
+
+		// 1. Initial rotate -> held install.
+		var out, errs bytes.Buffer
+		if code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs); code != exitHeld {
+			t.Fatalf("initial held rotate exit=%d, want %d", code, exitHeld)
+		}
+
+		// 2. Resume while STILL held -> hits shared reconciliation; guidance MUST name rotate --resume, never connect --resume.
+		out.Reset()
+		errs.Reset()
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != exitHeld {
+			t.Fatalf("still-held rotate --resume exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+		}
+		if strings.Contains(out.String()+errs.String(), "connect --resume") {
+			t.Fatalf("held rotation resume directed operator to connect --resume:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "kedgr cloudflare rotate --context shop/prod --resume") {
+			t.Fatalf("held rotation resume missing rotate --resume guidance:\n%s", out.String())
+		}
+
+		// 3. Approve install -> follow printed guidance (rotate --resume) -> completes retirement cleanly.
+		agent.mu.Lock()
+		prevCopy := *agent.credential.Current
+		agent.credential.Previous = &prevCopy
+		agent.credential.Current = pendingInstallReq.Cloudflare.Candidate
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = pendingInstallReq.Cloudflare.AttemptID
+		agent.credential.ActionRequired = "retire_previous"
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: pendingInstallReq.Cloudflare.Candidate.ID, State: "ok"},
+			{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+			{Kind: "zone", ResourceID: zoneID, State: "ok"},
+		}
+		agent.approvals[0].Status = "approved"
+		agent.mu.Unlock()
+
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("rotate --resume after approval exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if agent.credential.Previous != nil || agent.credential.Current.ID == oldTokID {
+			t.Fatalf("expected completed rotation, got %+v", agent.credential)
+		}
+	})
+
+	t.Run("connect --resume refuses rotation attempt with saved deletion receipt and preserves it", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, accountID, zoneID, oldTokID, policy := rotateFixture(t, agent)
+		rt, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		newTokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID: accountID, Name: "kedgr-shop-prod-new", ProvisionerID: rt.ClientID,
+		})
+		const attID = "78787878787878787878787878787878"
+		prevCopy := *agent.credential.Current
+		agent.credential.Previous = &prevCopy
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID: newTokID, Name: "kedgr-shop-prod-new", AccountID: accountID, ClientID: rt.ClientID,
+			ZoneIDs: []string{zoneID}, Policy: policy, CreatedAt: time.Now().UTC(),
+		}
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = attID
+		agent.credential.ActionRequired = "retire_previous"
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: newTokID, State: "ok"},
+			{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+			{Kind: "zone", ResourceID: zoneID, State: "ok"},
+		}
+
+		// Write a rotation attempt with a saved deletion receipt awaiting finish_retirement.
+		target, err := resolveCloudflareTarget(t.Context(), "cloudflare rotate", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg, configGiven: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+		attemptDir := cloudflareAttemptDir(rt.StateDir, targetKey)
+		saved := cloudflareAttempt{
+			Version:          cloudflareAttemptVersion,
+			ID:               attID,
+			Action:           "rotate",
+			Phase:            cloudflareAttemptPhaseRetired,
+			ClientID:         rt.ClientID,
+			TargetKey:        targetKey,
+			Project:          "shop",
+			Environment:      "prod",
+			SecretName:       "CF_TOKEN",
+			Name:             "kedgr-shop-prod-new",
+			AccountID:        accountID,
+			TokenID:          newTokID,
+			PreviousTokenID:  oldTokID,
+			DeletedTokenID:   oldTokID,
+			ExpectedRevision: 1,
+			Policy:           policy,
+			StartedAt:        time.Now().UTC(),
+		}
+		if err := writeCloudflareAttempt(attemptDir, saved); err != nil {
+			t.Fatal(err)
+		}
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("connect --resume on rotation attempt exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if !strings.Contains(out.String()+errs.String(), "kedgr cloudflare rotate --context shop/prod --resume") {
+			t.Fatalf("expected rotate --resume guidance, got out=%q err=%q", out.String(), errs.String())
+		}
+		if len(fake.Calls()) != beforeCalls || len(agent.secretPosts) != 0 || len(agent.secretDeletes) != 0 {
+			t.Fatalf("connect --resume mutated provider or agent on rotation attempt")
+		}
+		remaining, rErr := readCloudflareAttempts(attemptDir, targetKey)
+		if rErr != nil || len(remaining) != 1 || remaining[0].DeletedTokenID != oldTokID {
+			t.Fatalf("connect --resume discarded or altered rotation receipt: %+v err=%v", remaining, rErr)
+		}
+	})
+
+	t.Run("connect --resume refuses disconnect attempt and preserves it untouched", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, accountID, _, oldTokID, policy := rotateFixture(t, agent)
+		rt, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		const attID = "90909090909090909090909090909090"
+		prevCopy := *agent.credential.Current
+		agent.credential.Mode = "pending"
+		agent.credential.Current = nil
+		agent.credential.Previous = &prevCopy
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = attID
+		agent.credential.Checks = nil
+
+		target, err := resolveCloudflareTarget(t.Context(), "cloudflare disconnect", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg, configGiven: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetKey := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+		attemptDir := cloudflareAttemptDir(rt.StateDir, targetKey)
+		saved := cloudflareAttempt{
+			Version:          cloudflareAttemptVersion,
+			ID:               attID,
+			Action:           "disconnect",
+			Phase:            cloudflareAttemptPhaseRetired,
+			ClientID:         rt.ClientID,
+			TargetKey:        targetKey,
+			Project:          "shop",
+			Environment:      "prod",
+			SecretName:       "CF_TOKEN",
+			Name:             "kedgr-shop-prod-old",
+			AccountID:        accountID,
+			TokenID:          oldTokID,
+			PreviousTokenID:  oldTokID,
+			DeletedTokenID:   oldTokID,
+			ExpectedRevision: 1,
+			Policy:           policy,
+			StartedAt:        time.Now().UTC(),
+		}
+		if err := writeCloudflareAttempt(attemptDir, saved); err != nil {
+			t.Fatal(err)
+		}
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("connect --resume on disconnect attempt exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if !strings.Contains(out.String()+errs.String(), "kedgr cloudflare disconnect --context shop/prod --resume") {
+			t.Fatalf("expected disconnect --resume guidance, got out=%q err=%q", out.String(), errs.String())
+		}
+		if len(fake.Calls()) != beforeCalls || len(agent.secretPosts) != 0 || len(agent.secretDeletes) != 0 {
+			t.Fatalf("connect --resume mutated provider or agent on disconnect attempt")
+		}
+		remaining, rErr := readCloudflareAttempts(attemptDir, targetKey)
+		if rErr != nil || len(remaining) != 1 || remaining[0].DeletedTokenID != oldTokID {
+			t.Fatalf("connect --resume discarded or altered disconnect receipt: %+v err=%v", remaining, rErr)
+		}
+	})
+}

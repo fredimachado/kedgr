@@ -86,8 +86,13 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		return cloudflareFailureOutcome(cloudflareOutcome{}, "unknown", "unknown", "retry when Cloudflare verification is available", cloudflareOutcome{}),
 			errors.New("unable to verify current Cloudflare credential; no replacement was created")
 	case "resume_required":
-		return cloudflareFailureOutcome(cloudflareOutcome{}, "resume_required", "resume_required", "run kedgr cloudflare connect --resume", cloudflareOutcome{}),
-			errors.New("a previous Cloudflare credential retirement is pending; run kedgr cloudflare connect --resume")
+		wantConfirm := target.agent.Project + "/" + target.agent.Env
+		resumeCmd := "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+		if target.status.Mode == "pending" {
+			resumeCmd = "kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
+		}
+		return cloudflareFailureOutcome(cloudflareOutcome{}, "resume_required", "resume_required", "run "+resumeCmd, cloudflareOutcome{Installed: target.status.Current != nil, RetirementPending: target.status.Previous != nil}),
+			fmt.Errorf("a previous Cloudflare credential retirement is pending; run %s", resumeCmd)
 	case "replace":
 		return cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "refused", "use kedgr cloudflare rotate", cloudflareOutcome{}),
 			errors.New("replacing an existing managed Cloudflare credential is not supported by connect yet; use kedgr cloudflare rotate")
@@ -173,6 +178,18 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
 	}
 	if len(existingAttempts) > 0 {
+		for _, a := range existingAttempts {
+			if isDisconnectAttempt(a) {
+				cmd := "kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
+				return cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "unfinished_attempt", "run "+cmd, cloudflareOutcome{RetirementPending: freshStatus.Previous != nil}),
+					fmt.Errorf("an unfinished Cloudflare disconnect attempt exists; run %s", cmd)
+			}
+			if isRotationAttempt(a) {
+				cmd := "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+				return cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unfinished_attempt", "run "+cmd, cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: freshStatus.Previous != nil}),
+					fmt.Errorf("an unfinished Cloudflare rotation attempt exists; run %s", cmd)
+			}
+		}
 		reconcileTarget := target
 		reconcileTarget.status = freshStatus
 		var confirmedOutcome *cloudflareOutcome

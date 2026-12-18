@@ -28,6 +28,45 @@ func reconcileCloudflareAttempt(ctx context.Context, target cloudflareTarget, at
 	return reconcileCloudflareAttemptWithFlags(ctx, target, attempt, cloudflareFlags{}, io.Discard, io.Discard)
 }
 
+func isDisconnectAttempt(a cloudflareAttempt) bool {
+	return a.Action == "disconnect" ||
+		a.Phase == cloudflareAttemptPhaseDetaching ||
+		a.Phase == cloudflareAttemptPhaseDetachHeld ||
+		a.Phase == cloudflareAttemptPhaseDetached
+}
+
+func isRotationAttempt(a cloudflareAttempt) bool {
+	if isDisconnectAttempt(a) {
+		return false
+	}
+	return a.Action == "rotate" ||
+		a.Phase == cloudflareAttemptPhaseInstalled ||
+		a.Phase == cloudflareAttemptPhaseRetired ||
+		a.Phase == cloudflareAttemptPhaseRetireHeld ||
+		a.DeletedTokenID != "" ||
+		a.RetireApprovalID != ""
+}
+
+func attemptResumeCommand(a cloudflareAttempt, wantConfirm string) string {
+	if isDisconnectAttempt(a) {
+		return "kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
+	}
+	if isRotationAttempt(a) {
+		return "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+	}
+	return "kedgr cloudflare connect --resume"
+}
+
+func attemptBaseCommand(a cloudflareAttempt) string {
+	if isDisconnectAttempt(a) {
+		return "kedgr cloudflare disconnect"
+	}
+	if isRotationAttempt(a) {
+		return "kedgr cloudflare rotate"
+	}
+	return "kedgr cloudflare connect"
+}
+
 func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareTarget, attempt cloudflareAttempt, f cloudflareFlags, out, errout io.Writer) (cloudflareOutcome, error) {
 	_ = errout
 	if target.agent == nil {
@@ -38,9 +77,22 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 			fmt.Errorf("attempt %s targets %s/%s, not %s/%s", attempt.ID, attempt.Project, attempt.Environment, target.agent.Project, target.agent.Env)
 	}
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
+	resumeCmd := attemptResumeCommand(attempt, wantConfirm)
 	if f.confirm != "" && f.confirm != wantConfirm {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "refused", "", cloudflareOutcome{}),
 			fmt.Errorf("--confirm does not match selected target %s", wantConfirm)
+	}
+
+	// Never treat an attempt carrying retirement state or a deletion receipt as a connect orphan.
+	if attempt.DeletedTokenID != "" ||
+		attempt.Phase == cloudflareAttemptPhaseInstalled ||
+		attempt.Phase == cloudflareAttemptPhaseDetaching ||
+		attempt.Phase == cloudflareAttemptPhaseDetachHeld ||
+		attempt.Phase == cloudflareAttemptPhaseDetached ||
+		attempt.Phase == cloudflareAttemptPhaseRetired ||
+		attempt.Phase == cloudflareAttemptPhaseRetireHeld {
+		return cloudflareFailureOutcome(cloudflareOutcome{}, attempt.Action, "retirement_pending", "run "+resumeCmd, cloudflareOutcome{RetirementPending: true}),
+			fmt.Errorf("unfinished Cloudflare lifecycle attempt requires %s", resumeCmd)
 	}
 
 	rt, err := cloudflareRuntimeProvider()
@@ -54,13 +106,13 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 	agentHTTP := agentclient.NewHTTPClient()
 	status, err := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, attempt.SecretName)
 	if err != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", "retry kedgr cloudflare connect --resume when the agent is available", cloudflareOutcome{ApprovalID: attempt.ApprovalID}),
+		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", "retry "+resumeCmd+" when the agent is available", cloudflareOutcome{ApprovalID: attempt.ApprovalID}),
 			errors.New(redactCloudflareText("Cloudflare credential status could not be confirmed: "+err.Error(), secrets...))
 	}
 
 	// Table rows 1, 2, 8: agent already installed this attempt.
 	if attempt.TokenID != "" && statusMatchesCloudflareInstall(status, target, attempt, attempt.TokenID) {
-		return reconcileInstalledAttempt(attemptDir, target, attempt, status)
+		return reconcileInstalledAttempt(attemptDir, target, attempt, status, resumeCmd)
 	}
 
 	// Never treat a token retained as the agent's previous credential as an orphan.
@@ -72,7 +124,7 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 	// Read the full approvals inventory (all statuses, never pending-only).
 	approvals, err := fetchCloudflareApprovals(ctx, agentHTTP, target.agent)
 	if err != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", "retry kedgr cloudflare connect --resume when the agent approval inventory is available", cloudflareOutcome{ApprovalID: attempt.ApprovalID}),
+		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", "retry "+resumeCmd+" when the agent approval inventory is available", cloudflareOutcome{ApprovalID: attempt.ApprovalID}),
 			errors.New(redactCloudflareText("agent approval inventory could not be read: "+err.Error(), secrets...))
 	}
 
@@ -109,31 +161,31 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 				State:      "held",
 				Action:     attempt.Action,
 				ApprovalID: matched.ID,
-				Recovery:   "approve " + matched.ID + " and run kedgr cloudflare connect --resume",
+				Recovery:   "approve " + matched.ID + " and run " + resumeCmd,
 			}, nil
 
 		case "approved":
 			// Approval is recorded before execution; re-read credential status to confirm.
 			reread, rErr := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, attempt.SecretName)
 			if rErr != nil {
-				return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", "retry kedgr cloudflare connect --resume to confirm approval "+matched.ID, cloudflareOutcome{ApprovalID: matched.ID}),
+				return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", "retry "+resumeCmd+" to confirm approval "+matched.ID, cloudflareOutcome{ApprovalID: matched.ID}),
 					errors.New(redactCloudflareText("Cloudflare credential status could not be confirmed after approval: "+rErr.Error(), secrets...))
 			}
 			if attempt.TokenID != "" && statusMatchesCloudflareInstall(reread, target, attempt, attempt.TokenID) {
-				return reconcileInstalledAttempt(attemptDir, target, attempt, reread)
+				return reconcileInstalledAttempt(attemptDir, target, attempt, reread, resumeCmd)
 			}
-			return cloudflareFailureOutcome(cloudflareOutcome{}, attempt.Action, "uncertain", "approval "+matched.ID+" is marked approved but installation is not confirmed in credential status; retry kedgr cloudflare connect --resume", cloudflareOutcome{ApprovalID: matched.ID}),
+			return cloudflareFailureOutcome(cloudflareOutcome{}, attempt.Action, "uncertain", "approval "+matched.ID+" is marked approved but installation is not confirmed in credential status; retry "+resumeCmd, cloudflareOutcome{ApprovalID: matched.ID}),
 				errors.New("approval is marked approved, but credential installation is not confirmed by agent status")
 
 		case "failed":
 			// Execution may have committed before a failed readback: re-read current record.
 			reread, rErr := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, attempt.SecretName)
 			if rErr != nil {
-				return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", "retry kedgr cloudflare connect --resume when the agent is available", cloudflareOutcome{ApprovalID: matched.ID}),
+				return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", "retry "+resumeCmd+" when the agent is available", cloudflareOutcome{ApprovalID: matched.ID}),
 					errors.New(redactCloudflareText("Cloudflare credential status could not be confirmed after failed approval: "+rErr.Error(), secrets...))
 			}
 			if attempt.TokenID != "" && statusMatchesCloudflareInstall(reread, target, attempt, attempt.TokenID) {
-				return reconcileInstalledAttempt(attemptDir, target, attempt, reread)
+				return reconcileInstalledAttempt(attemptDir, target, attempt, reread, resumeCmd)
 			}
 			if attempt.TokenID != "" && reread.Previous != nil && reread.Previous.ID == attempt.TokenID {
 				return cloudflareFailureOutcome(cloudflareOutcome{}, attempt.Action, "retirement_pending", "complete retirement of "+attempt.TokenID+" before cleanup", cloudflareOutcome{RetirementPending: true}),
@@ -146,11 +198,11 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 			// Confirm current agent state did not install or retain the candidate before proposing cleanup.
 			reread, rErr := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, attempt.SecretName)
 			if rErr != nil {
-				return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", "retry kedgr cloudflare connect --resume when the agent is available", cloudflareOutcome{ApprovalID: matched.ID}),
+				return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", "retry "+resumeCmd+" when the agent is available", cloudflareOutcome{ApprovalID: matched.ID}),
 					errors.New(redactCloudflareText("Cloudflare credential status could not be confirmed after terminal approval decision: "+rErr.Error(), secrets...))
 			}
 			if attempt.TokenID != "" && statusMatchesCloudflareInstall(reread, target, attempt, attempt.TokenID) {
-				return reconcileInstalledAttempt(attemptDir, target, attempt, reread)
+				return reconcileInstalledAttempt(attemptDir, target, attempt, reread, resumeCmd)
 			}
 			if attempt.TokenID != "" && reread.Previous != nil && reread.Previous.ID == attempt.TokenID {
 				return cloudflareFailureOutcome(cloudflareOutcome{}, attempt.Action, "retirement_pending", "complete retirement of "+attempt.TokenID+" before cleanup", cloudflareOutcome{RetirementPending: true}),
@@ -174,7 +226,7 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 		attempt.Phase == cloudflareAttemptPhaseUncertain ||
 		attempt.Phase == cloudflareAttemptPhaseCreated
 	if !preInstallPhase && !terminalApproval && status.Revision <= attempt.ExpectedRevision {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("installation outcome for %s is still uncertain at revision %d; inspect %s and Cloudflare account %s before retrying kedgr cloudflare connect --resume", wantConfirm, status.Revision, wantConfirm, attempt.AccountID), cloudflareOutcome{ApprovalID: attempt.ApprovalID}),
+		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("installation outcome for %s is still uncertain at revision %d; inspect %s and Cloudflare account %s before retrying %s", wantConfirm, status.Revision, wantConfirm, attempt.AccountID, resumeCmd), cloudflareOutcome{ApprovalID: attempt.ApprovalID}),
 			errors.New("installation outcome is uncertain: agent revision is unchanged and no terminal approval decision was found")
 	}
 
@@ -199,17 +251,22 @@ func fetchAuthoritativeCloudflareStatus(ctx context.Context, agentHTTP *http.Cli
 	return status, nil
 }
 
-func reconcileInstalledAttempt(attemptDir string, target cloudflareTarget, attempt cloudflareAttempt, status api.CloudflareCredentialStatus) (cloudflareOutcome, error) {
+func reconcileInstalledAttempt(attemptDir string, target cloudflareTarget, attempt cloudflareAttempt, status api.CloudflareCredentialStatus, resumeCmd string) (cloudflareOutcome, error) {
 	if statusConfirmsCloudflareAttempt(status, target, attempt) {
 		if status.Previous != nil {
-			removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // The verified agent credential status determines the retirement-pending outcome.
+			// Preserve retirement evidence/receipts until acknowledgement is confirmed.
+			if !isRotationAttempt(attempt) && attempt.DeletedTokenID == "" && attempt.RetireApprovalID == "" {
+				removeCloudflareAttempt(attemptDir, attempt.ID) //nolint:errcheck // Non-rotation connect attempt has no retirement receipt to preserve.
+			}
+			wantConfirm := target.agent.Project + "/" + target.agent.Env
+			rec := "run kedgr cloudflare rotate --context " + wantConfirm + " --resume to retire previous Cloudflare credential " + status.Previous.ID
 			return cloudflareOutcome{
 					State:             "retirement_pending",
 					Action:            attempt.Action,
 					Installed:         true,
 					Confirmed:         true,
 					RetirementPending: true,
-					Recovery:          "retire previous Cloudflare credential " + status.Previous.ID,
+					Recovery:          rec,
 				},
 				fmt.Errorf("previous Cloudflare credential %s is still pending retirement", status.Previous.ID)
 		}
@@ -221,7 +278,7 @@ func reconcileInstalledAttempt(attemptDir string, target cloudflareTarget, attem
 			Confirmed: true,
 		}, nil
 	}
-	return cloudflareFailureOutcome(cloudflareOutcome{}, attempt.Action, "verification_failed", "verify the installed credential and retry kedgr cloudflare connect --resume", cloudflareOutcome{
+	return cloudflareFailureOutcome(cloudflareOutcome{}, attempt.Action, "verification_failed", "verify the installed credential and retry "+resumeCmd, cloudflareOutcome{
 			Installed:         true,
 			RetirementPending: status.Previous != nil,
 		}),
@@ -408,13 +465,15 @@ func reconcileCloudflareOrphan(
 			fmt.Errorf("refusing to delete Cloudflare credential %s because it is active or retained on the agent", candidate.ID)
 	}
 
+	resumeCmd := attemptResumeCommand(attempt, wantConfirm)
+	baseCmd := attemptBaseCommand(attempt)
 	if !f.resume {
 		if !f.asJSON {
 			fmt.Fprintf(out, "Unused Cloudflare candidate token found:\n  Token ID: %s\n  Name:     %s\n  Account:  %s\n", candidate.ID, candidate.Name, attempt.AccountID)
 			fmt.Fprintln(out, "Its single-use secret value cannot be recovered. Re-run with --resume to confirm deleting this unused candidate.")
 		}
-		return cloudflareFailureOutcome(cloudflareOutcome{}, "cleanup", "unconfirmed", fmt.Sprintf("run kedgr cloudflare connect --context %s --resume --confirm %s to delete unused Cloudflare token %s in account %s", wantConfirm, wantConfirm, candidate.ID, attempt.AccountID), cloudflareOutcome{}),
-			fmt.Errorf("unused Cloudflare token %s requires explicit recovery confirmation via kedgr cloudflare connect --resume", candidate.ID)
+		return cloudflareFailureOutcome(cloudflareOutcome{}, "cleanup", "unconfirmed", fmt.Sprintf("run %s --context %s --resume --confirm %s to delete unused Cloudflare token %s in account %s", baseCmd, wantConfirm, wantConfirm, candidate.ID, attempt.AccountID), cloudflareOutcome{}),
+			fmt.Errorf("unused Cloudflare token %s requires explicit recovery confirmation via %s", candidate.ID, resumeCmd)
 	}
 
 	if f.confirm == "" {
@@ -423,7 +482,7 @@ func reconcileCloudflareOrphan(
 				fmt.Errorf("noninteractive orphan cleanup requires --confirm %s", wantConfirm)
 		}
 		fmt.Fprintf(out, "Unused Cloudflare candidate token found:\n  Token ID: %s\n  Name:     %s\n  Account:  %s\n", candidate.ID, candidate.Name, attempt.AccountID)
-		fmt.Fprintln(out, "Its single-use secret value cannot be recovered. Deleting this unused candidate allows a later kedgr cloudflare connect to create a fresh credential.")
+		fmt.Fprintf(out, "Its single-use secret value cannot be recovered. Deleting this unused candidate allows a later %s to create a fresh credential.\n", baseCmd)
 		prompt := fmt.Sprintf("Delete unused Cloudflare token %s (%s) in account %s? [y/N] ", candidate.ID, candidate.Name, attempt.AccountID)
 		yes, cErr := cloudflareConfirmFunc(ctx, out, prompt, wantConfirm)
 		if cErr != nil {
@@ -440,7 +499,7 @@ func reconcileCloudflareOrphan(
 		cloudflareWriteAttempt(attemptDir, attempt) //nolint:errcheck // The provider deletion result determines the outcome; the pre-POST attempt record already exists.
 	}
 	if err := opClient.DeleteAccountToken(ctx, attempt.AccountID, candidate.ID); err != nil {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, "cleanup", "uncertain", fmt.Sprintf("inspect Cloudflare account %s for token %s and retry kedgr cloudflare connect --resume", attempt.AccountID, candidate.ID), cloudflareOutcome{}),
+		return cloudflareFailureOutcome(cloudflareOutcome{}, "cleanup", "uncertain", fmt.Sprintf("inspect Cloudflare account %s for token %s and retry %s", attempt.AccountID, candidate.ID, resumeCmd), cloudflareOutcome{}),
 			errors.New(redactCloudflareText("delete unused Cloudflare token "+candidate.ID+": "+err.Error(), secrets...))
 	}
 
@@ -448,7 +507,7 @@ func reconcileCloudflareOrphan(
 	return cloudflareOutcome{
 		State:    "cleaned",
 		Action:   "cleanup",
-		Recovery: "run kedgr cloudflare connect to create and install a fresh credential",
+		Recovery: "run " + baseCmd + " to create and install a fresh credential",
 	}, nil
 }
 
@@ -587,15 +646,19 @@ func runCloudflareResume(ctx context.Context, target cloudflareTarget, f cloudfl
 		if target.status.Previous != nil {
 			installed := target.status.Current != nil
 			confirmed := installed && len(target.status.Checks) > 0 && allCloudflareChecksOK(target.status.Checks)
+			resumeCmd := "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+			if target.status.Mode == "pending" {
+				resumeCmd = "kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
+			}
 			return plan, cloudflareOutcome{
 					State:             "retirement_pending",
 					Action:            "resume",
 					Installed:         installed,
 					Confirmed:         confirmed,
 					RetirementPending: true,
-					Recovery:          "retire previous Cloudflare credential " + target.status.Previous.ID,
+					Recovery:          "run " + resumeCmd,
 				},
-				fmt.Errorf("previous Cloudflare credential %s is still pending retirement", target.status.Previous.ID)
+				fmt.Errorf("previous Cloudflare credential %s is still pending retirement; run %s", target.status.Previous.ID, resumeCmd)
 		}
 		installed := target.status.Mode == "managed" && target.status.Current != nil
 		confirmed := installed && len(target.status.Checks) > 0 && allCloudflareChecksOK(target.status.Checks)
@@ -610,6 +673,23 @@ func runCloudflareResume(ctx context.Context, target cloudflareTarget, f cloudfl
 	plan.SecretName = attempts[0].SecretName
 	if attempts[0].AccountID != "" {
 		plan.Account = cloudflare.Account{ID: attempts[0].AccountID}
+	}
+
+	// connect --resume never modifies or deletes rotation or disconnect attempts;
+	// direct the operator to the matching lifecycle command and leave all local evidence intact.
+	for _, attempt := range attempts {
+		if isDisconnectAttempt(attempt) {
+			cmd := "kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
+			plan.Action = "disconnect"
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "unfinished_attempt", "run "+cmd, cloudflareOutcome{RetirementPending: target.status.Previous != nil}),
+				fmt.Errorf("an unfinished Cloudflare disconnect attempt exists; run %s", cmd)
+		}
+		if isRotationAttempt(attempt) {
+			cmd := "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+			plan.Action = "rotate"
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unfinished_attempt", "run "+cmd, cloudflareOutcome{Installed: target.status.Current != nil, RetirementPending: target.status.Previous != nil}),
+				fmt.Errorf("an unfinished Cloudflare rotation attempt exists; run %s", cmd)
+		}
 	}
 
 	var (
