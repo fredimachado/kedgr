@@ -1378,9 +1378,24 @@ func TestCloudflareInstallRejectsSecretInMetadataFields(t *testing.T) {
 	const embedded = "pre_" + sentinel + "_post"
 
 	cases := []struct {
-		name  string
-		build func() (value, attemptID string, meta api.CloudflareTokenMetadata)
+		name       string
+		secretName string
+		build      func() (value, attemptID string, meta api.CloudflareTokenMetadata)
 	}{
+		{
+			name:       "secret name equal to value",
+			secretName: "CF_SECRET_VAL_9A8B7C6D",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				return "CF_SECRET_VAL_9A8B7C6D", "att-1", cloneMeta()
+			},
+		},
+		{
+			name:       "secret name contains value",
+			secretName: "PRE_CF_SECRET_VAL_9A8B7C6D_POST",
+			build: func() (string, string, api.CloudflareTokenMetadata) {
+				return "CF_SECRET_VAL_9A8B7C6D", "att-1", cloneMeta()
+			},
+		},
 		{
 			name: "attempt_id equal to value",
 			build: func() (string, string, api.CloudflareTokenMetadata) {
@@ -1561,6 +1576,10 @@ func TestCloudflareInstallRejectsSecretInMetadataFields(t *testing.T) {
 			val, attID, meta := tc.build()
 			beforeCalls := len(e.fake.Calls())
 
+			secretName := tc.secretName
+			if secretName == "" {
+				secretName = "CF_TOKEN"
+			}
 			for _, reqCase := range []struct {
 				label  string
 				token  string
@@ -1570,7 +1589,7 @@ func TestCloudflareInstallRejectsSecretInMetadataFields(t *testing.T) {
 				{"protected_agent", apAgentAdmin, false},
 				{"direct_admin", apAdminToken, false},
 			} {
-				body := e.installBody("CF_TOKEN", val, 0, attID, &meta, reqCase.dryRun)
+				body := e.installBody(secretName, val, 0, attID, &meta, reqCase.dryRun)
 				w := e.f.call("POST", "/secrets", reqCase.token, body)
 				if w.Code != http.StatusBadRequest {
 					t.Fatalf("%s: status=%d body=%s, want 400", reqCase.label, w.Code, w.Body.String())
@@ -1600,6 +1619,18 @@ func TestCloudflareInstallRejectsSecretInMetadataFields(t *testing.T) {
 			}
 		})
 	}
+
+	// A random token value that happens to contain a short secret name (such as CF_TOKEN) must still be accepted.
+	t.Run("value containing short secret name is accepted", func(t *testing.T) {
+		valWithName := "abcCF_TOKENxyz987654321"
+		wDry := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", valWithName, 0, "att-contains-name", baseMeta, true))
+		if wDry.Code != http.StatusOK {
+			t.Fatalf("dry_run with value containing secret name failed: %d %s", wDry.Code, wDry.Body.String())
+		}
+		if strings.Contains(wDry.Body.String(), valWithName) {
+			t.Fatalf("dry_run plan leaked submitted value")
+		}
+	})
 
 	// Normal install still passes (direct admin install succeeds and stores credential).
 	wOK := e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", issued.Value, 0, "att-normal-ok", baseMeta, false))

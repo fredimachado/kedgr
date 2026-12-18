@@ -205,7 +205,7 @@ func validateCloudflareSecretRequest(call routeCall, wire api.SecretRequest, del
 		if len(val) == 0 || len(val) > api.MaxSecretValue || !utf8.ValidString(val) || strings.ContainsAny(val, "\x00\r\n") {
 			return validatedCloudflareRequest{}, errors.New("invalid secret value")
 		}
-		if cloudflareInstallOverlapsSecret(val, cf.AttemptID, *cf.Candidate) {
+		if cloudflareInstallOverlapsSecret(val, out.secretName, cf.AttemptID, *cf.Candidate) {
 			return validatedCloudflareRequest{}, errors.New("candidate metadata cannot contain secret value")
 		}
 		candState, candMeta, err := validateCandidateMetadata(*cf.Candidate)
@@ -792,9 +792,15 @@ func hasOutstandingCloudflareAccess(ctx context.Context, s *state.Store) (bool, 
 	return len(policies) > 0, nil
 }
 
-func cloudflareInstallOverlapsSecret(secretValue, attemptID string, meta api.CloudflareTokenMetadata) bool {
+func cloudflareInstallOverlapsSecret(secretValue, secretName, attemptID string, meta api.CloudflareTokenMetadata) bool {
 	if secretValue == "" {
 		return false
+	}
+	// Secret names can be short (such as CF or CF_TOKEN), so check one-directionally:
+	// refuse when the secret name equals or embeds the value, without rejecting a
+	// random token value that happens to contain a short secret name.
+	if secretName != "" && strings.Contains(secretName, secretValue) {
+		return true
 	}
 	overlaps := func(s string) bool {
 		return s != "" && (s == secretValue || strings.Contains(s, secretValue) || strings.Contains(secretValue, s))
