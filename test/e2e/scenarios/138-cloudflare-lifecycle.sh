@@ -303,8 +303,7 @@ payload=$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback
   redirect_uri: $cb,
   scopes: ["account-settings.read","zone.read","account-api-tokens.write","argotunnel.write","dns.write","offline_access"],
   accounts: [$a],
-  account_fixtures: [{id: $a, name: "Lifecycle account"}],
-  zone_fixtures: [{account_id: $a, name: "life.example.com"}]
+  account_fixtures: [{id: $a, name: "Lifecycle account"}]
 }') || die "build lifecycle fixtures"
 curl_local -f -X POST -H 'Content-Type: application/json' -d "$payload" "http://$addr/_fake/oauth" >/dev/null || die "configure lifecycle fake"
 cb_status=$(curl_local -s -L -o "$work/cb.out" -w '%{http_code}' "$start") || die "complete lifecycle login callback"
