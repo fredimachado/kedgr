@@ -88,7 +88,15 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 
 	terminalApproval := false
 	if matched != nil {
-		if attempt.ApprovalID == "" && validCloudflareApprovalID(matched.ID) {
+		if !validSafeApprovalID(matched.ID, secrets) {
+			return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("inspect approvals for %s and Cloudflare account %s before retrying", wantConfirm, attempt.AccountID), cloudflareOutcome{}),
+				errors.New("agent approval inventory returned an invalid approval identifier")
+		}
+		if !validApprovalStatus(matched.Status) {
+			return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("inspect approvals for %s and Cloudflare account %s before retrying", wantConfirm, attempt.AccountID), cloudflareOutcome{}),
+				errors.New("agent approval inventory returned an unrecognized approval status")
+		}
+		if attempt.ApprovalID == "" {
 			attempt.ApprovalID = matched.ID
 			if matched.Status == "pending" {
 				attempt.Phase = cloudflareAttemptPhaseHeld
@@ -152,8 +160,8 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 			terminalApproval = true
 
 		default:
-			return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("inspect approval %s and Cloudflare account %s before retrying", matched.ID, attempt.AccountID), cloudflareOutcome{ApprovalID: matched.ID}),
-				fmt.Errorf("approval %s has unrecognized status %q", matched.ID, matched.Status)
+			return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("inspect approvals for %s and Cloudflare account %s before retrying", wantConfirm, attempt.AccountID), cloudflareOutcome{}),
+				errors.New("agent approval inventory returned an unrecognized approval status")
 		}
 	}
 
@@ -224,6 +232,22 @@ func statusConfirmsCloudflareAttempt(st api.CloudflareCredentialStatus, target c
 		return false
 	}
 	return validateInstallChecksOK(attempt.TokenID, attempt.AccountID, zones, st.Checks)
+}
+
+func validSafeApprovalID(id string, secrets []string) bool {
+	if !validCloudflareApprovalID(id) {
+		return false
+	}
+	for _, s := range secrets {
+		if s != "" && (id == s || strings.Contains(id, s)) {
+			return false
+		}
+	}
+	return true
+}
+
+func validApprovalStatus(status string) bool {
+	return slices.Contains([]string{"pending", "approved", "failed", "rejected", "expired"}, status)
 }
 
 func fetchCloudflareApprovals(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target) ([]api.ApprovalInfo, error) {

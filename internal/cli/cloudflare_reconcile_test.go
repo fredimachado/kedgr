@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1378,4 +1380,83 @@ func TestConnectUncertainPartialIDRequiresFullInventoryAndConsistentListing(t *t
 			t.Fatalf("deleted token %v despite conflicting listing and detail metadata (tok=%s)", deletes, tokID)
 		}
 	})
+}
+
+func TestConnectReconcileValidatesApprovalIDAndStatusWithoutLeakingSecrets(t *testing.T) {
+	const (
+		hexAgentToken = "abcdef0123456789abcdef0123456789"
+		validID       = "0123456789abcdef0123456789abcdef"
+		urlSentinel   = "https://evil.example/cb?token=secret-url-approval-sentinel"
+		statSentinel  = "weird-status-secret-sentinel"
+	)
+	cases := []struct {
+		name     string
+		id       string
+		status   string
+		sentinel string
+	}{
+		{name: "32-hex agent token echoed as approval ID", id: hexAgentToken, status: "pending", sentinel: hexAgentToken},
+		{name: "secret-bearing URL as approval ID", id: urlSentinel, status: "pending", sentinel: "secret-url-approval-sentinel"},
+		{name: "unrecognized status carrying secret sentinel", id: validID, status: statSentinel, sentinel: statSentinel},
+	}
+
+	for _, tc := range cases {
+		for _, asJSON := range []bool{false, true} {
+			mode := "text"
+			if asJSON {
+				mode = "json"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+					f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+				})
+				t.Setenv("KEDGR_TEST_TOKEN_SHOP_PROD", hexAgentToken)
+				zoneID := firstZoneID(t, fake, "acct-shop")
+				_, dir, attempt, policies := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zoneID)
+				tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+					AccountID:     attempt.AccountID,
+					Name:          attempt.Name,
+					ProvisionerID: attempt.ClientID,
+					IssuedOn:      attempt.StartedAt.Format(time.RFC3339),
+					Policies:      policies,
+				})
+				attempt.TokenID = tokID
+				attempt.Phase = cloudflareAttemptPhaseInstall
+				attempt.ApprovalID = ""
+				if err := writeCloudflareAttempt(dir, attempt); err != nil {
+					t.Fatal(err)
+				}
+				agent.approvals = []api.ApprovalInfo{{
+					ID:      tc.id,
+					Kind:    "secret set",
+					Status:  tc.status,
+					Plan:    makeApprovalPlanJSON(t, attempt, tokID),
+					Created: attempt.StartedAt,
+					Expires: attempt.StartedAt.Add(time.Hour),
+				}}
+
+				args := []string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod"}
+				if asJSON {
+					args = append(args, "--json")
+				}
+				var out, errs bytes.Buffer
+				code := runCloudflareConnect(args, &out, &errs)
+				if code != 1 {
+					t.Fatalf("%s (%s): exit=%d, want 1 (out=%q err=%q)", tc.name, mode, code, out.String(), errs.String())
+				}
+				combined := out.String() + "\n" + errs.String()
+				if strings.Contains(combined, tc.sentinel) {
+					t.Fatalf("%s (%s): output leaked sentinel %q:\n%s", tc.name, mode, tc.sentinel, combined)
+				}
+				rawAttempt, err := os.ReadFile(filepath.Join(dir, attempt.ID+".json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(rawAttempt), tc.sentinel) {
+					t.Fatalf("%s (%s): saved attempt leaked sentinel %q:\n%s", tc.name, mode, tc.sentinel, string(rawAttempt))
+				}
+			})
+		}
+	}
 }
