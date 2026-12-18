@@ -125,9 +125,17 @@ jobs:
         if: runner.os == 'Linux'
         run: go test -race -count=1 -timeout 600s ./...
 
+      - name: Run e2e-tagged tests with the race detector
+        if: runner.os == 'Linux'
+        run: go test -race -count=1 -timeout 600s -tags kedgr_e2e ./internal/cfoauth/... ./internal/cli/... ./internal/credstore/credtest/...
+
       - name: Run tests
         if: runner.os != 'Linux'
         run: go test -count=1 ./...
+
+      - name: Run e2e-tagged tests
+        if: runner.os != 'Linux'
+        run: go test -count=1 -tags kedgr_e2e ./internal/cfoauth/... ./internal/cli/... ./internal/credstore/credtest/...
 
   # #605: a Windows GC fault that Linux -race cannot see. Nightly/full only so
   # pull request CI time stays unchanged.

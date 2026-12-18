@@ -10,6 +10,10 @@
   `credstore.None()` and the e2e harness exports `KEDGR_TOKEN_STORE=none`.
   Only the dedicated store test may use the OS store, with
   `KEDGR_TEST_OS_STORE=1` and a random service name it deletes.
+- Also run `./internal/cfoauth/...`, `./internal/cli/...` and
+  `./internal/credstore/credtest/...` with `-tags kedgr_e2e` (and `-race` in
+  WSL/Linux) to cover the isolated file store, subprocess refresh and e2e test
+  runtime guards.
 - Use `state.CopyTestDatabase` for an empty migrated store. Only schema,
   migration and opener tests opt into fresh databases through the `state.Open`
   guard. Keep each package's race run under 300 s, half the CI timeout.
