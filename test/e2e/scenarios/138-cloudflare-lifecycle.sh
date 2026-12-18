@@ -331,8 +331,8 @@ assert_two_failure_threshold() {
   evs=$(monitor_events_after "$start") || { fail "$label two-failure threshold" "no monitor events"; return 1; }
   if jq -e --arg raw "$want_raw" '
     ([to_entries[] | select(.value.raw_state == $raw and .value.streak == 1 and .value.stored_state == "ok") | .key] | first) as $first_ok |
-    ([to_entries[] | select(.value.raw_state == $raw and .value.streak >= 2 and .value.stored_state == $raw) | .key] | first) as $second_changed |
-    ($first_ok != null and $second_changed != null and $first_ok < $second_changed)
+    ([to_entries[] | select(.value.raw_state == $raw and .value.streak == 2 and .value.stored_state == $raw) | .key] | first) as $second_changed |
+    ($first_ok != null and $second_changed != null and $second_changed == ($first_ok + 1))
   ' <<<"$evs" >/dev/null; then
     pass "$label respected two-failure monitor threshold"
   else
