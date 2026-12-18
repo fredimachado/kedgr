@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -151,7 +152,7 @@ func readHelperLine(t *testing.T, r *bufio.Reader) string {
 
 func TestCloudflareRefreshAcrossProcesses(t *testing.T) {
 	fake, srv := newTestFakeServer(t)
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "session")
 	const (
 		clientID = "000000000000000000000000000000c1"
 		service  = "kedgr-cloudflare-e2e-" + clientID
@@ -210,7 +211,7 @@ func TestCloudflareRefreshAcrossProcesses(t *testing.T) {
 
 func TestCloudflareRefreshAfterInterruptedSave(t *testing.T) {
 	fake, srv := newTestFakeServer(t)
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "session")
 	const (
 		clientID = "000000000000000000000000000000c2"
 		service  = "kedgr-cloudflare-e2e-" + clientID
