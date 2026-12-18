@@ -2,9 +2,10 @@
 # 138-cloudflare-lifecycle exercises environment status without checkout or OAuth,
 # rotation and ordered retirement (with deletion refusal, protected two-approval
 # flow, rejected acknowledgement receipt reuse, and cross-machine --mark-retired),
+# disconnection (dependency refusals, kept-tunnel completion and preservation,
+# protected two-approval disconnect with lost deletion response and repeat no-op),
 # managed credential health in doctor and monitoring (active, near-expiry, disabled,
-# unavailable), and post-logout agent independence. (Steps 7-9 for disconnect come
-# in part 3.)
+# unavailable), and post-logout agent independence.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -15,6 +16,8 @@ owner="$FIXTURE_ID.$nonce"
 acct_id="acct-life-$nonce"
 prot_proj="$PROJECT-lprot-$nonce"
 mark_proj="$PROJECT-lmark-$nonce"
+adopt_proj="$PROJECT-ladopt-$nonce"
+kept_proj="$PROJECT-lkept-$nonce"
 client_id="000000000000000000000000000000a1"
 app="web"
 service="$PROJECT-$ENVN-$app-main"
@@ -39,6 +42,8 @@ mon_agent_started=""
 state_moved=""
 web_deployed=""
 ingress_applied=""
+adopt_deployed=""
+kept_deployed=""
 image_imported=""
 
 die() { fail "$1" "${2:-}"; finish; }
@@ -117,6 +122,12 @@ cleanup() {
   if [ -n "$login_pid" ] && kill -0 "$login_pid" 2>/dev/null; then
     kill -TERM "$login_pid" 2>/dev/null || :
     wait "$login_pid" 2>/dev/null || :
+  fi
+  if [ -n "$adopt_deployed" ]; then
+    "$BIN" destroy --project "$adopt_proj" -e adopt --config "$cfg" --confirm "$adopt_proj/adopt" --tunnel >/dev/null 2>&1 || :
+  fi
+  if [ -n "$kept_deployed" ]; then
+    "$BIN" destroy --project "$kept_proj" -e kept --config "$cfg" --confirm "$kept_proj/kept" --tunnel >/dev/null 2>&1 || :
   fi
   if [ -n "$ingress_applied" ]; then
     base_manifest | write_manifest >/dev/null 2>&1 || :
@@ -213,7 +224,15 @@ mark_gen=$(gen_agent_token "$mark_proj" mark admin) || die "generate mark token"
 export KEDGR_CF138_MARK_TOKEN=$(printf '%s\n' "$mark_gen" | sed -n '1p')
 mark_entry=$(printf '%s\n' "$mark_gen" | sed -n '2p')
 
-for sub in prot mark; do
+adopt_gen=$(gen_agent_token "$adopt_proj" adopt admin) || die "generate adopt token"
+export KEDGR_CF138_ADOPT_TOKEN=$(printf '%s\n' "$adopt_gen" | sed -n '1p')
+adopt_entry=$(printf '%s\n' "$adopt_gen" | sed -n '2p')
+
+kept_gen=$(gen_agent_token "$kept_proj" kept admin) || die "generate kept token"
+export KEDGR_CF138_KEPT_TOKEN=$(printf '%s\n' "$kept_gen" | sed -n '1p')
+kept_entry=$(printf '%s\n' "$kept_gen" | sed -n '2p')
+
+for sub in prot mark adopt kept; do
   mkdir -p "$work/state-$sub" || die "mkdir state-$sub"
   openssl rand 32 >"$work/key-$sub" || die "generate key-$sub"
   chmod 600 "$work/key-$sub"
@@ -221,11 +240,15 @@ done
 
 jq --arg url "http://$addr/client/v4" \
   --arg pp "$prot_proj" --argjson ph "$prot_human_entry" --argjson pa "$prot_agent_entry" --arg pd "$work/state-prot" --arg pk "$work/key-prot" \
-  --arg mp "$mark_proj" --argjson me "$mark_entry" --arg md "$work/state-mark" --arg mk "$work/key-mark" '
+  --arg mp "$mark_proj" --argjson me "$mark_entry" --arg md "$work/state-mark" --arg mk "$work/key-mark" \
+  --arg ap "$adopt_proj" --argjson ae "$adopt_entry" --arg ad "$work/state-adopt" --arg ak "$work/key-adopt" \
+  --arg kp "$kept_proj" --argjson ke "$kept_entry" --arg kd "$work/state-kept" --arg kk "$work/key-kept" '
   .cloudflare_api_url = $url |
   .environments += [
     {project:$pp, environment:"prot", protected:true, state_dir:$pd, key_file:$pk, tokens:[$ph, $pa]},
-    {project:$mp, environment:"mark", state_dir:$md, key_file:$mk, tokens:[$me]}
+    {project:$mp, environment:"mark", state_dir:$md, key_file:$mk, tokens:[$me]},
+    {project:$ap, environment:"adopt", state_dir:$ad, key_file:$ak, tokens:[$ae]},
+    {project:$kp, environment:"kept", state_dir:$kd, key_file:$kk, tokens:[$ke]}
   ]
 ' "$RUN/agent.json" >"$RUN/agent.json.new" || die "update agent.json"
 chmod 600 "$RUN/agent.json.new"
@@ -240,11 +263,13 @@ main_token_env=$(jq -er --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].enviro
 cfg="$work/config.json"
 cfg_bot="$work/config-bot.json"
 jq -n --arg mp "$PROJECT" --arg me "$ENVN" --arg mte "$main_token_env" \
-  --arg pp "$prot_proj" --arg kp "$mark_proj" --arg u "$agent_url" '{
+  --arg pp "$prot_proj" --arg kp "$mark_proj" --arg ap "$adopt_proj" --arg tp "$kept_proj" --arg u "$agent_url" '{
   projects: {
     ($mp): {environments: {($me): {url: $u, token_env: $mte}}},
     ($pp): {environments: {"prot": {url: $u, token_env: "KEDGR_CF138_PROT_HUMAN"}}},
-    ($kp): {environments: {"mark": {url: $u, token_env: "KEDGR_CF138_MARK_TOKEN"}}}
+    ($kp): {environments: {"mark": {url: $u, token_env: "KEDGR_CF138_MARK_TOKEN"}}},
+    ($ap): {environments: {"adopt": {url: $u, token_env: "KEDGR_CF138_ADOPT_TOKEN"}}},
+    ($tp): {environments: {"kept": {url: $u, token_env: "KEDGR_CF138_KEPT_TOKEN"}}}
   }
 }' >"$cfg" || die "write CLI config"
 chmod 600 "$cfg"
@@ -256,7 +281,7 @@ jq -n --arg pp "$prot_proj" --arg u "$agent_url" '{
 chmod 600 "$cfg_bot"
 
 write_life_checkout() {
-  local dir=$1 proj=$2 tun=$3
+  local dir=$1 proj=$2 tun=$3 host=${4:-app.life.example.com}
   mkdir -p "$dir/.kedgr" || return 1
   cat <<YML >"$dir/.kedgr/kedgr.yml"
 project: $proj
@@ -277,13 +302,15 @@ apps:
         port: 80
         health: {test: ["CMD", "true"], interval: 2s, timeout: 2s, start_period: 1s, retries: 3}
         hostnames:
-          - app.life.example.com
+          - $host
 YML
 }
 
-write_life_checkout "$checkout" "$PROJECT" "$PROJECT-life-$nonce" || die "write main lifecycle checkout"
-write_life_checkout "$work/prot" "$prot_proj" "$prot_proj-tun-$nonce" || die "write prot lifecycle checkout"
-write_life_checkout "$work/mark" "$mark_proj" "$mark_proj-tun-$nonce" || die "write mark lifecycle checkout"
+write_life_checkout "$checkout" "$PROJECT" "$PROJECT-life-$nonce" "app.life.example.com" || die "write main lifecycle checkout"
+write_life_checkout "$work/prot" "$prot_proj" "$prot_proj-tun-$nonce" "app.life.example.com" || die "write prot lifecycle checkout"
+write_life_checkout "$work/mark" "$mark_proj" "$mark_proj-tun-$nonce" "app.life.example.com" || die "write mark lifecycle checkout"
+write_life_checkout "$work/adopt" "$adopt_proj" "$adopt_proj-tun-$nonce" "adopt.life.example.com" || die "write adopt lifecycle checkout"
+write_life_checkout "$work/kept" "$kept_proj" "$kept_proj-tun-$nonce" "kept.life.example.com" || die "write kept lifecycle checkout"
 
 out=$("$CF_CLI_BIN" context link --config "$cfg" --manifest-dir "$checkout" 2>&1); code=$?
 expect_code "link lifecycle checkout" 0 "$code" "$out"
@@ -291,6 +318,10 @@ out=$("$CF_CLI_BIN" context link --config "$cfg_bot" --manifest-dir "$work/prot"
 expect_code "link protected bot checkout" 0 "$code" "$out"
 out=$("$CF_CLI_BIN" context link --config "$cfg" --manifest-dir "$work/mark" 2>&1); code=$?
 expect_code "link mark-retired checkout" 0 "$code" "$out"
+out=$("$CF_CLI_BIN" context link --config "$cfg" --manifest-dir "$work/adopt" 2>&1); code=$?
+expect_code "link adopt checkout" 0 "$code" "$out"
+out=$("$CF_CLI_BIN" context link --config "$cfg" --manifest-dir "$work/kept" 2>&1); code=$?
+expect_code "link kept checkout" 0 "$code" "$out"
 
 "$CF_CLI_BIN" cloudflare login --permissions dns --no-browser --json >"$work/login.out" 2>"$work/login.err" </dev/null &
 login_pid=$!
@@ -614,7 +645,199 @@ else
   fail "subsequent rotation outcome after --mark-retired" "$m_rot2"
 fi
 
-# 7 through 9 (disconnect) will be added here in Slice B7 part 3.
+# 7. Try disconnect with active ingress and with outstanding adopted DNS cleanup.
+#    Each refusal must leave provider and agent state unchanged.
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 7a active ingress disconnect"
+d_active=$("$CF_CLI_BIN" cloudflare disconnect --context "$PROJECT/$ENVN" --config "$cfg" --confirm "$PROJECT/$ENVN" --json 2>"$work/d-active.err"); code=$?
+expect_code "disconnect refused with active ingress" 1 "$code" "$d_active$(cat "$work/d-active.err")"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after step 7a refusal"
+if jq -e '([.[] | select(.Operation == "tokens_delete")] | length == 0) and ([.[] | select(.Operation == "tokens_create")] | length == 0)' <<<"$calls" >/dev/null; then
+  pass "active ingress disconnect refusal left Cloudflare provider state unchanged"
+else
+  fail "active ingress disconnect refusal mutated provider" "$calls"
+fi
+st_still_active=$("$CF_CLI_BIN" cloudflare status --context "$PROJECT/$ENVN" --config "$cfg" --json) || die "status after active ingress disconnect refusal"
+if jq -e --arg id "$child_id" '.mode == "managed" and .current.id == $id and .previous == null' <<<"$st_still_active" >/dev/null; then
+  pass "active ingress disconnect refusal left agent credential unchanged"
+else
+  fail "agent credential changed after active ingress disconnect refusal" "$st_still_active"
+fi
+
+# 7b. Outstanding adopted DNS cleanup blocks disconnect and leaves state unchanged.
+adopt_tun_id=$(curl_local -f -X POST -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg name "$adopt_proj-tun-$nonce" '{name:$name, remote:true}')" \
+  "http://$addr/_fake/tunnels" | jq -er '.id') || die "seed pre-existing tunnel for adopted DNS fixture"
+curl_local -f -X POST -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg target "$adopt_tun_id.cfargotunnel.com" '{zone:"life.example.com", record:{type:"CNAME", name:"adopt.life.example.com", content:$target, proxied:true, comment:"team-owned-record"}}')" \
+  "http://$addr/_fake/records" >/dev/null || die "seed pre-existing CNAME for adopted DNS fixture"
+
+out=$("$CF_CLI_BIN" cloudflare connect --context "$adopt_proj/adopt" --config "$cfg" --confirm "$adopt_proj/adopt" --json 2>"$work/adopt-conn.err"); code=$?
+expect_code "connect adopted-DNS fixture succeeds" 0 "$code" "$out$(cat "$work/adopt-conn.err")"
+adopt_tok_id=$("$CF_CLI_BIN" cloudflare status --context "$adopt_proj/adopt" --config "$cfg" --json | jq -er '.current.id') || die "read adopt token ID"
+
+adopt_deployed=1
+out=$("$BIN" deploy "$app" --version "$WEB_V1_DIGEST" --project "$adopt_proj" -e adopt --config "$cfg" --manifest-dir "$work/adopt/.kedgr" 2>&1); code=$?
+expect_code "deploy web v1 on adopted-DNS fixture" 0 "$code" "$out"
+out=$("$BIN" ingress apply --project "$adopt_proj" -e adopt --config "$cfg" --manifest-dir "$work/adopt/.kedgr" 2>&1); code=$?
+expect_code "apply ingress adopting pre-existing DNS record" 0 "$code" "$out"
+
+# Fail DNS comment restoration during destroy so adopted DNS cleanup stays outstanding.
+curl_local -f -X POST -H 'Content-Type: application/json' \
+  -d '{"method":"PUT","prefix":"/client/v4/zones/","status":503}' \
+  "http://$addr/_fake/fail" >/dev/null || die "arm 503 failure on DNS PUT"
+out=$("$BIN" destroy --project "$adopt_proj" -e adopt --config "$cfg" --confirm "$adopt_proj/adopt" --tunnel 2>&1); code=$?
+if [ "$code" -eq 0 ]; then
+  fail "destroy with failing adopted DNS release unexpectedly succeeded" "$out"
+else
+  pass "destroy stopped with outstanding adopted DNS cleanup on DNS PUT failure"
+fi
+curl_local -f -X DELETE "http://$addr/_fake/fail" >/dev/null || die "clear DNS PUT failure"
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 7b disconnect"
+d_adopt=$("$CF_CLI_BIN" cloudflare disconnect --context "$adopt_proj/adopt" --config "$cfg" --confirm "$adopt_proj/adopt" --json 2>"$work/d-adopt.err"); code=$?
+expect_code "disconnect refused while adopted DNS cleanup remains" 1 "$code" "$d_adopt$(cat "$work/d-adopt.err")"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after step 7b refusal"
+if jq -e '([.[] | select(.Operation == "tokens_delete")] | length == 0) and ([.[] | select(.Operation == "tokens_create")] | length == 0)' <<<"$calls" >/dev/null; then
+  pass "outstanding adopted DNS disconnect refusal left provider unchanged"
+else
+  fail "outstanding adopted DNS disconnect refusal mutated provider" "$calls"
+fi
+st_adopt_still=$("$CF_CLI_BIN" cloudflare status --context "$adopt_proj/adopt" --config "$cfg" --json) || die "adopt status after disconnect refusal"
+if jq -e --arg id "$adopt_tok_id" '.mode == "managed" and .current.id == $id and .previous == null and ((.dependencies // []) | index("routes") != null)' <<<"$st_adopt_still" >/dev/null; then
+  pass "outstanding adopted DNS disconnect refusal left credential and route dependency unchanged"
+else
+  fail "adopt state after disconnect refusal" "$st_adopt_still"
+fi
+
+# 8. Destroy disposable ingress using restricted credentials: verify tunnel is kept.
+#    8a (adopt fixture): delete tunnel via fake operator control, rerun destroy --tunnel, then disconnect.
+out=$("$BIN" destroy --project "$adopt_proj" -e adopt --config "$cfg" --confirm "$adopt_proj/adopt" --tunnel 2>&1); code=$?
+expect_code "destroy adopt fixture under restricted credential succeeds" 0 "$code" "$out"
+adopt_deployed=""
+st_adopt_kept=$("$CF_CLI_BIN" cloudflare status --context "$adopt_proj/adopt" --config "$cfg" --json) || die "adopt status after restricted destroy"
+if jq -e --arg tid "$adopt_tun_id" '.kept_tunnel.id == $tid and ((.dependencies // []) | length == 0)' <<<"$st_adopt_kept" >/dev/null; then
+  pass "restricted destroy kept tunnel and cleared live dependencies on adopt fixture"
+else
+  fail "adopt status after restricted destroy" "$st_adopt_kept"
+fi
+
+manual_tok=$(cat "$manual_file")
+curl_local -f -X DELETE -H "Authorization: Bearer $manual_tok" \
+  "http://$addr/client/v4/accounts/$acct_id/cfd_tunnel/$adopt_tun_id" >/dev/null || die "delete kept tunnel through operator control"
+out=$("$BIN" destroy --project "$adopt_proj" -e adopt --config "$cfg" --confirm "$adopt_proj/adopt" --tunnel 2>&1); code=$?
+expect_code "rerun destroy --tunnel clears kept tunnel record once absent in Cloudflare" 0 "$code" "$out"
+st_adopt_cleared=$("$CF_CLI_BIN" cloudflare status --context "$adopt_proj/adopt" --config "$cfg" --json) || die "adopt status after kept tunnel cleared"
+if jq -e '.kept_tunnel == null' <<<"$st_adopt_cleared" >/dev/null; then
+  pass "rerun destroy --tunnel cleared kept_tunnel record cleanly"
+else
+  fail "kept_tunnel still present after destroy --tunnel" "$st_adopt_cleared"
+fi
+d_adopt_ok=$("$CF_CLI_BIN" cloudflare disconnect --context "$adopt_proj/adopt" --config "$cfg" --confirm "$adopt_proj/adopt" --json 2>"$work/d-adopt-ok.err"); code=$?
+expect_code "disconnect adopt fixture succeeds after kept tunnel completion path" 0 "$code" "$d_adopt_ok$(cat "$work/d-adopt-ok.err")"
+
+#    8b (kept fixture): destroy keeps tunnel, then disconnect with only kept record preserves tunnel.
+out=$("$CF_CLI_BIN" cloudflare connect --context "$kept_proj/kept" --config "$cfg" --confirm "$kept_proj/kept" --json 2>"$work/kept-conn.err"); code=$?
+expect_code "connect kept-tunnel fixture succeeds" 0 "$code" "$out$(cat "$work/kept-conn.err")"
+kept_deployed=1
+out=$("$BIN" deploy "$app" --version "$WEB_V1_DIGEST" --project "$kept_proj" -e kept --config "$cfg" --manifest-dir "$work/kept/.kedgr" 2>&1); code=$?
+expect_code "deploy web v1 on kept-tunnel fixture" 0 "$code" "$out"
+out=$("$BIN" ingress apply --project "$kept_proj" -e kept --config "$cfg" --manifest-dir "$work/kept/.kedgr" 2>&1); code=$?
+expect_code "apply ingress on kept-tunnel fixture" 0 "$code" "$out"
+kept_tun_id=$("$BIN" ingress status --project "$kept_proj" -e kept --config "$cfg" --json | jq -er '.tunnel.id') || die "read kept fixture tunnel ID"
+
+out=$("$BIN" destroy --project "$kept_proj" -e kept --config "$cfg" --confirm "$kept_proj/kept" --tunnel 2>&1); code=$?
+expect_code "destroy kept-tunnel fixture under restricted credential succeeds" 0 "$code" "$out"
+kept_deployed=""
+d_kept_text=$("$CF_CLI_BIN" cloudflare disconnect --context "$kept_proj/kept" --config "$cfg" --confirm "$kept_proj/kept" 2>"$work/d-kept.err"); code=$?
+expect_code "disconnect with only a kept tunnel succeeds" 0 "$code" "$d_kept_text$(cat "$work/d-kept.err")"
+if grep -q "$kept_proj-tun-$nonce" <<<"$d_kept_text" && grep -q "$kept_tun_id" <<<"$d_kept_text" && grep -q "destroy --tunnel" <<<"$d_kept_text"; then
+  pass "disconnect with kept tunnel explained tunnel name, ID, and destroy --tunnel consequence"
+else
+  fail "disconnect kept-tunnel text explanation" "$d_kept_text"
+fi
+fake_kept=$(curl_local -f "http://$addr/_fake/state") || die "read fake state after kept-tunnel disconnect"
+if jq -e --arg tid "$kept_tun_id" 'any(.tunnels[]; .id == $tid and .deleted_at == null)' <<<"$fake_kept" >/dev/null; then
+  pass "disconnect with kept tunnel did not delete the tunnel in Cloudflare"
+else
+  fail "kept tunnel was deleted during disconnect" "$fake_kept"
+fi
+st_kept_after=$("$CF_CLI_BIN" cloudflare status --context "$kept_proj/kept" --config "$cfg" --json) || die "status after kept-tunnel disconnect"
+if jq -e --arg tid "$kept_tun_id" '.mode == "missing" and .kept_tunnel.id == $tid' <<<"$st_kept_after" >/dev/null; then
+  pass "disconnect preserved kept_tunnel bookkeeping on agent"
+else
+  fail "kept_tunnel record after disconnect" "$st_kept_after"
+fi
+
+# 9. Exercise protected disconnect with its two approvals, lost deletion response, and repeated disconnect.
+prot_disc_st0=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json) || die "status before protected disconnect"
+prot_disc_id=$(jq -er '.current.id' <<<"$prot_disc_st0") || die "read protected disconnect token ID"
+ap_before_disc=$("$BIN" approvals --all --project "$prot_proj" -e prot --config "$cfg" --json | jq 'length') || die "count approvals before protected disconnect"
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 9 protected disconnect"
+pd_hold=$("$CF_CLI_BIN" cloudflare disconnect --context "$prot_proj/prot" --config "$cfg_bot" --confirm "$prot_proj/prot" --json 2>"$work/pd-hold.err"); code=$?
+expect_code "protected disconnect detach returns exitHeld (3)" 3 "$code" "$pd_hold$(cat "$work/pd-hold.err")"
+pd_det_ap=$(jq -er '.held_approval_id' <<<"$pd_hold") || die "read protected detach approval ID"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after held detach"
+if jq -e '[.[] | select(.Operation == "tokens_delete")] | length == 0' <<<"$calls" >/dev/null; then
+  pass "held protected detach performed zero provider DELETE calls"
+else
+  fail "held protected detach deleted token" "$calls"
+fi
+
+out=$("$BIN" approve "$pd_det_ap" --project "$prot_proj" -e prot --config "$cfg" 2>&1); code=$?
+expect_code "approve protected disconnect detach" 0 "$code" "$out"
+
+# Inject a lost response AFTER provider DELETE commits on resume.
+curl_local -f -X POST -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg a "$acct_id" '{operation:"tokens_delete", account_id:$a, phase:"after", mode:"cut"}')" \
+  "http://$addr/_fake/faults" >/dev/null || die "arm committed-DELETE cut for step 9"
+pd_cut=$("$CF_CLI_BIN" cloudflare disconnect --context "$prot_proj/prot" --config "$cfg_bot" --resume --json 2>"$work/pd-cut.err"); code=$?
+expect_code "protected disconnect resume stops on lost provider DELETE response" 1 "$code" "$pd_cut$(cat "$work/pd-cut.err")"
+
+pd_plain=$("$CF_CLI_BIN" cloudflare disconnect --context "$prot_proj/prot" --config "$cfg_bot" --resume 2>"$work/pd-plain.err"); code=$?
+expect_code "plain disconnect --resume after lost DELETE refuses auto-clear" 1 "$code" "$pd_plain$(cat "$work/pd-plain.err")"
+if grep -q -- "kedgr cloudflare disconnect --context $prot_proj/prot --resume --mark-retired $prot_disc_id" <<<"$pd_plain"; then
+  pass "lost deletion response guided operator to disconnect --resume --mark-retired"
+else
+  fail "missing disconnect --mark-retired guidance after lost deletion" "$pd_plain"
+fi
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 9 --mark-retired"
+pd_ack=$("$CF_CLI_BIN" cloudflare disconnect --context "$prot_proj/prot" --config "$cfg_bot" --resume --mark-retired "$prot_disc_id" --confirm "$prot_proj/prot" --json 2>"$work/pd-ack.err"); code=$?
+expect_code "protected disconnect --mark-retired holds retirement acknowledgement (exit 3)" 3 "$code" "$pd_ack$(cat "$work/pd-ack.err")"
+pd_ret_ap=$(jq -er '.held_approval_id' <<<"$pd_ack") || die "read protected disconnect retirement approval ID"
+[ "$pd_ret_ap" != "$pd_det_ap" ] || die "disconnect retirement approval ID must differ from detach approval ID"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "calls during step 9 --mark-retired"
+if jq -e '([.[] | select(.Operation == "tokens_create")] | length == 0) and ([.[] | select(.Operation == "tokens_delete")] | length == 0)' <<<"$calls" >/dev/null; then
+  pass "protected disconnect --mark-retired issued zero provider DELETE or POST"
+else
+  fail "unexpected provider mutations during protected disconnect --mark-retired" "$calls"
+fi
+
+out=$("$BIN" approve "$pd_ret_ap" --project "$prot_proj" -e prot --config "$cfg" 2>&1); code=$?
+expect_code "approve protected disconnect retirement acknowledgement" 0 "$code" "$out"
+
+pd_done=$("$CF_CLI_BIN" cloudflare disconnect --context "$prot_proj/prot" --config "$cfg_bot" --resume --json 2>"$work/pd-done.err"); code=$?
+expect_code "protected disconnect final resume succeeds" 0 "$code" "$pd_done$(cat "$work/pd-done.err")"
+ap_after_disc=$("$BIN" approvals --all --project "$prot_proj" -e prot --config "$cfg" --json | jq 'length') || die "count approvals after protected disconnect"
+expect_eq "protected disconnect created exactly two approvals" "$((ap_before_disc + 2))" "$ap_after_disc"
+
+st_prot_disc=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json) || die "protected status after disconnect"
+if jq -e '.mode == "missing" and .current == null and .previous == null' <<<"$st_prot_disc" >/dev/null; then
+  pass "protected disconnect completed with exact two approvals and cleared credential state"
+else
+  fail "protected status after disconnect" "$st_prot_disc"
+fi
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before repeated disconnect"
+pd_rep=$("$CF_CLI_BIN" cloudflare disconnect --context "$prot_proj/prot" --config "$cfg_bot" --json 2>"$work/pd-rep.err"); code=$?
+expect_code "repeated completed disconnect is harmless" 0 "$code" "$pd_rep$(cat "$work/pd-rep.err")"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "calls during repeated disconnect"
+if jq -e '[.[] | select(.Operation == "tokens_create" or .Operation == "tokens_delete")] | length == 0' <<<"$calls" >/dev/null; then
+  pass "repeated completed disconnect performed zero provider mutations"
+else
+  fail "repeated disconnect mutated provider" "$calls"
+fi
 
 # 10. Doctor and monitoring against active, near-expiry, disabled, and unavailable
 #     fixture credentials, waiting for observed check events (never sleeps).
