@@ -46,6 +46,8 @@ type accessPolicyStep struct {
 	Previous *state.AccessPolicy
 	Live     *cloudflare.AccessPolicy
 	Desired  cloudflare.AccessPolicySpec
+	// Attached are the IDs of the live applications using the policy an update changes, sorted: whom the update reaches.
+	Attached []string
 }
 
 // accessAppStep is the work for the Access application of one protected hostname.
@@ -199,6 +201,7 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 	}
 	sort.SliceStable(p.work.Apps, func(i, j int) bool { return p.work.Apps[i].Want.Hostname < p.work.Apps[j].Want.Hostname })
 	p.conflicts = append(p.conflicts, p.work.sharedApplications()...)
+	p.attachments()
 	p.revocations()
 	if len(p.conflicts) > 0 {
 		return p.work, p.conflicts
@@ -595,6 +598,23 @@ func (p *accessPlanner) unprotect(w RouteWant) {
 	p.work.Apps = append(p.work.Apps, step)
 }
 
+// attachments records, for each policy the work updates, the live applications that use it: a widening grants access to
+// each of them, so a held approval must refuse a plan whose policy gained an application.
+func (p *accessPlanner) attachments() {
+	for i := range p.work.Policies {
+		step := &p.work.Policies[i]
+		if step.Action != accessUpdate || step.Live == nil {
+			continue
+		}
+		for _, a := range p.inv.Apps {
+			if usesPolicy(a, step.Live.ID) {
+				step.Attached = append(step.Attached, a.ID)
+			}
+		}
+		slices.Sort(step.Attached)
+	}
+}
+
 // revocations lists the applications whose users must log in again: every live application using a policy whose update
 // removes a member, and every existing application rebound to a policy without one of its old members.
 func (p *accessPlanner) revocations() {
@@ -746,6 +766,7 @@ type accessDigestPolicy struct {
 	Include  []string     `json:"include,omitempty"`
 	Exclude  []string     `json:"exclude,omitempty"`
 	Require  []string     `json:"require,omitempty"`
+	Attached []string     `json:"attached,omitempty"`
 }
 
 // accessDigestApp is the part of one application step the digest covers: the application it updates, takes over,
@@ -781,12 +802,7 @@ func (w accessWork) digest() string {
 	raws := func(values []json.RawMessage) []string {
 		var out []string
 		for _, v := range values {
-			var b bytes.Buffer
-			if json.Compact(&b, v) != nil {
-				out = append(out, string(v))
-				continue
-			}
-			out = append(out, b.String())
+			out = append(out, canonicalJSON(v))
 		}
 		return sorted(out)
 	}
@@ -802,6 +818,7 @@ func (w accessWork) digest() string {
 		if p.Live != nil {
 			d.LiveID, d.Decision = p.Live.ID, p.Live.Decision
 			d.Include, d.Exclude, d.Require = members(p.Live.Include), raws(p.Live.Exclude), raws(p.Live.Require)
+			d.Attached = p.Attached
 		}
 		in.Policies = append(in.Policies, d)
 	}
@@ -833,6 +850,22 @@ func (w accessWork) digest() string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+// canonicalJSON is raw with the keys of every object sorted, so a selector Cloudflare returns with its nested keys in another
+// order compares and hashes the same. Raw that does not decode stays as it is.
+func canonicalJSON(raw []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil {
+		return string(raw)
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return string(raw)
+	}
+	return string(out)
+}
+
 // accessMember is the normalized identity of one include: its selector kind and value. Emails and domains compare
 // without case; a selector Kedgr does not model compares by its JSON.
 func accessMember(r cloudflare.AccessRule) string {
@@ -848,7 +881,7 @@ func accessMember(r cloudflare.AccessRule) string {
 	if err != nil {
 		return "rule:?"
 	}
-	return "rule:" + string(raw)
+	return "rule:" + canonicalJSON(raw)
 }
 
 func accessMemberSet(rules []cloudflare.AccessRule) map[string]bool {

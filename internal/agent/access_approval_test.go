@@ -159,6 +159,37 @@ func TestAccessApprovalIsStableAndDetectsChanges(t *testing.T) {
 		}
 		return string(b)
 	}
+	// widenBody deploys api with family {a, b, c}: a pure widening of the live {a, b}, which revokes no one.
+	widenBody := func(t *testing.T) string {
+		b, err := json.Marshal(api.DeployRequest{App: "api", Version: apDigest, Manifest: accessApprovalManifest(t, `"a@example.com","b@example.com","c@example.com"`, "api.example.com"), RequestID: "access-widen"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	// putFamily writes the live family policy as the raw JSON body, so its selectors keep the key order given.
+	putFamily := func(t *testing.T, r *accessApprovalRig, body string) {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, r.cf.BaseURL+"/accounts/acct/access/policies/"+r.family.ID, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+ingressTestCFToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close() //nolint:errcheck,gosec // The status says whether the write took.
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("policy write %d", resp.StatusCode)
+		}
+	}
+	// nested is the family policy with a require selector and an include Kedgr does not model, whose nested keys come in
+	// the order first, then second.
+	nested := func(first, second string) string {
+		return `{"name":"` + cloudflare.AccessName(accessApprovalScope, "policy", "family") + `","decision":"allow","include":[{"email":{"email":"a@example.com"}},{"email":{"email":"b@example.com"}},` +
+			`{"saml":{` + first + `,` + second + `}}],"require":[{"auth_context":{` + first + `,` + second + `}}]}`
+	}
 	// setLive replaces the live family members.
 	setLive := func(t *testing.T, r *accessApprovalRig, emails ...string) {
 		var include []cloudflare.AccessRule
@@ -263,6 +294,16 @@ func TestAccessApprovalIsStableAndDetectsChanges(t *testing.T) {
 		{"revocation targets changed", "/deploys", apAgentDeploy, func(t *testing.T) string { return deployBody(t, false, "api.example.com") }, nil, func(t *testing.T, r *accessApprovalRig) {
 			r.app(cloudflare.AccessName(accessApprovalScope, "app", "other.example.com"), "other.example.com", "168h", r.family.ID)
 		}, http.StatusConflict, nil},
+		// Another application attaches to the policy the request widens: the widening now grants access to one more hostname.
+		{name: "widening reaches another application", path: "/deploys", token: apAgentDeploy, body: widenBody, change: func(t *testing.T, r *accessApprovalRig) {
+			r.app(cloudflare.AccessName(accessApprovalScope, "app", "other.example.com"), "other.example.com", "168h", r.family.ID)
+		}, want: http.StatusConflict},
+		// Cloudflare returns the same selectors with their nested keys in another order: the authorization is the same.
+		{name: "reordered selector keys", path: "/deploys", token: apAgentDeploy, body: swapBody, setup: func(t *testing.T, r *accessApprovalRig) {
+			putFamily(t, r, nested(`"attribute_name":"group"`, `"attribute_value":"ops"`))
+		}, change: func(t *testing.T, r *accessApprovalRig) {
+			putFamily(t, r, nested(`"attribute_value":"ops"`, `"attribute_name":"group"`))
+		}, want: http.StatusAccepted},
 		// The live members change to others of the same number: the decisions and notes read the same, but b loses
 		// access before and d after the swap, so the plan the person approved is not the one that would run.
 		{name: "equal-size member swap", path: "/deploys", token: apAgentDeploy, body: swapBody, change: func(t *testing.T, r *accessApprovalRig) {
