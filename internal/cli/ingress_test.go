@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -102,5 +104,67 @@ func TestIngressRejectsUnknownSubcommand(t *testing.T) {
 		if code := Run(full, &out, &errs); code != 2 {
 			t.Fatalf("%v: exit %d: %s", args, code, errs.String())
 		}
+	}
+}
+
+// TestIngressStatusAccessSessions renders the Access sessions of ingress status. Text adds a note when the account's
+// global login ends before the application session; JSON carries the agent's fields as they are, without the note.
+func TestIngressStatusAccessSessions(t *testing.T) {
+	const note = "Global login lasts 24h. Opening another protected app may require a new login before the 168h application session ends.\n"
+	route := `"routes":[{"hostname":"api.example.com","app":"api","role":"web","access":"family","access_session":"168h"}]`
+	body := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }))
+	defer srv.Close()
+	cfg := ingressCLIConfig(t, srv.URL)
+	for _, tc := range []struct {
+		name, body string
+		lines      []string
+		note       bool
+	}{
+		{"shorter", `{"configured":true,` + route + `,"access_session":"168h","global_session":"24h","global_session_shorter":true}`,
+			[]string{"access_session: 168h\n", "global_session: 24h\n", "  access: family\n", "  access_session: 168h\n"}, true},
+		{"equal", `{"configured":true,` + route + `,"access_session":"24h","global_session":"24h"}`,
+			[]string{"access_session: 24h\n", "global_session: 24h\n"}, false},
+		{"global longer", `{"configured":true,` + route + `,"access_session":"1h","global_session":"24h"}`,
+			[]string{"access_session: 1h\n", "global_session: 24h\n"}, false},
+		{"immediate", `{"configured":true,` + route + `,"access_session":"0s","global_session":"24h"}`,
+			[]string{"access_session: 0s\n", "global_session: 24h\n"}, false},
+		{"unavailable", `{"configured":true,` + route + `,"access_session":"168h","global_session":"unavailable"}`,
+			[]string{"access_session: 168h\n", "global_session: unavailable\n"}, false},
+		{"public only", `{"configured":true,"routes":[{"hostname":"api.example.com","app":"api","role":"web"}]}`, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body = tc.body
+			var out, errs bytes.Buffer
+			if code := Run([]string{"ingress", "status", "-e", "dev", "--config", cfg}, &out, &errs); code != 0 {
+				t.Fatalf("exit %d: %s", code, errs.String())
+			}
+			text := out.String()
+			for _, line := range tc.lines {
+				if !strings.Contains(text, line) {
+					t.Errorf("text lacks %q:\n%s", line, text)
+				}
+			}
+			if got := strings.HasSuffix(text, note); got != tc.note {
+				t.Errorf("note %v, want %v:\n%s", got, tc.note, text)
+			}
+			if tc.lines == nil && strings.Contains(text, "session") {
+				t.Errorf("public-only status shows a session:\n%s", text)
+			}
+			out.Reset()
+			if code := Run([]string{"ingress", "status", "-e", "dev", "--config", cfg, "--json"}, &out, &errs); code != 0 {
+				t.Fatalf("json exit %d: %s", code, errs.String())
+			}
+			var got, want any
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+				t.Fatalf("json %q: %v", out.String(), err)
+			}
+			if err := json.Unmarshal([]byte(tc.body), &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) || strings.Contains(out.String(), "Global login") {
+				t.Errorf("json %s, want the agent's %s", out.String(), tc.body)
+			}
+		})
 	}
 }
