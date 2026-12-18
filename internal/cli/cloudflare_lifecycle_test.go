@@ -624,3 +624,127 @@ func TestCloudflareStatusSeparatesPerRightDriftFromMetadataDiscrepancies(t *test
 		}
 	})
 }
+
+func TestCloudflareReplacementProviderMismatchBlocksRetirementGuidance(t *testing.T) {
+	const accountID = "acct-shop"
+
+	runCase := func(t *testing.T, livePolicies []cftest.TokenPolicy, liveStatus string) cloudflareEnvironmentResult {
+		t.Helper()
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		t.Setenv("KEDGR_ENV", "")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+			"shop": {"prod": agent.server.URL},
+		})
+		t.Setenv("KEDGR_CONFIG", cfg)
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{accountID}, func(f *cftest.OAuthFake) {
+			f.AddAccount(accountID, "Shop").AddZone("example.com")
+		})
+		t.Chdir(t.TempDir())
+		realZone := firstZoneID(t, fake, accountID)
+		recordedPolicy := cloudflare.CredentialPolicy{
+			AccountID: accountID,
+			Policies: []cloudflare.Policy{
+				{Resource: "com.cloudflare.api.account." + accountID, GroupIDs: []string{cftest.TunnelWriteGroupID}},
+				{Resource: "com.cloudflare.api.account.zone." + realZone, GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
+			},
+		}
+		resolvedPolicies := make([]cftest.TokenPolicy, len(livePolicies))
+		for i, p := range livePolicies {
+			res := make(map[string]string, len(p.Resources))
+			for k, v := range p.Resources {
+				res[strings.ReplaceAll(k, "<ZONE>", realZone)] = v
+			}
+			p.Resources = res
+			resolvedPolicies[i] = p
+		}
+		tokID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID:     accountID,
+			Name:          "kedgr-shop-prod-new",
+			Status:        liveStatus,
+			ProvisionerID: "000000000000000000000000000000b5",
+			Policies:      resolvedPolicies,
+		})
+		now := time.Now().UTC()
+		agent.credential = api.CloudflareCredentialStatus{
+			Project:          "shop",
+			Environment:      "prod",
+			Mode:             "managed",
+			SecretName:       "CF_TOKEN",
+			AppliedAccountID: accountID,
+			Revision:         2,
+			AttemptID:        "0123456789abcdef0123456789abcdef",
+			Current: &api.CloudflareTokenMetadata{
+				ID: tokID, Name: "kedgr-shop-prod-new", AccountID: accountID, ClientID: "000000000000000000000000000000b5",
+				ZoneIDs: []string{realZone}, Policy: recordedPolicy, CreatedAt: now,
+			},
+			Previous: &api.CloudflareTokenMetadata{
+				ID: "tok-prev-1", Name: "kedgr-shop-prod-old", AccountID: accountID, ClientID: "000000000000000000000000000000b5",
+				ZoneIDs: []string{realZone}, Policy: recordedPolicy, CreatedAt: now.Add(-time.Hour),
+			},
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: tokID, State: "ok"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: realZone, State: "ok"},
+			},
+		}
+		target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := cloudflareEnvironmentStatus(context.Background(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	t.Run("missing DNS Write with healthy read probes refuses retirement guidance", func(t *testing.T) {
+		res := runCase(t, []cftest.TokenPolicy{
+			{
+				Effect:           "allow",
+				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write"}},
+				Resources:        map[string]string{"com.cloudflare.api.account." + accountID: "*"},
+			},
+			{
+				Effect:           "allow",
+				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.ZoneReadGroupID, Name: "Zone Read"}},
+				Resources:        map[string]string{"com.cloudflare.api.account.zone.<ZONE>": "*"},
+			},
+		}, "active")
+		if res.Management != "active_replacement_verification_failed" {
+			t.Fatalf("Management = %q, want active_replacement_verification_failed (recovery=%v)", res.Management, res.Recovery)
+		}
+		joined := strings.Join(res.Recovery, " ")
+		if strings.Contains(joined, "retire previous") || strings.Contains(joined, "--resume") {
+			t.Fatalf("must not instruct retiring previous credential when replacement lost DNS Write: %v", res.Recovery)
+		}
+	})
+
+	t.Run("inactive replacement token refuses retirement guidance", func(t *testing.T) {
+		res := runCase(t, []cftest.TokenPolicy{
+			{
+				Effect:           "allow",
+				PermissionGroups: []cftest.PermissionGroup{{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write"}},
+				Resources:        map[string]string{"com.cloudflare.api.account." + accountID: "*"},
+			},
+			{
+				Effect: "allow",
+				PermissionGroups: []cftest.PermissionGroup{
+					{ID: cftest.DNSWriteGroupID, Name: "DNS Write"},
+					{ID: cftest.ZoneReadGroupID, Name: "Zone Read"},
+				},
+				Resources: map[string]string{"com.cloudflare.api.account.zone.<ZONE>": "*"},
+			},
+		}, "disabled")
+		if res.Management != "active_replacement_verification_failed" {
+			t.Fatalf("Management = %q, want active_replacement_verification_failed (recovery=%v)", res.Management, res.Recovery)
+		}
+		joined := strings.Join(res.Recovery, " ")
+		if strings.Contains(joined, "retire previous") || strings.Contains(joined, "--resume") {
+			t.Fatalf("must not instruct retiring previous credential when replacement is disabled: %v", res.Recovery)
+		}
+	})
+}

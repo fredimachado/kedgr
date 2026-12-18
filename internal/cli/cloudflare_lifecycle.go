@@ -191,13 +191,15 @@ func populateManagedEnvironmentStatus(ctx context.Context, res *cloudflareEnviro
 		}
 	}
 
+	providerFailed := prov.policyMismatch || prov.statusNotActive
+
 	// Derive distinct management state and recovery steps.
 	switch {
+	case st.Previous != nil && (hasFailure || providerFailed):
+		res.Management = "active_replacement_verification_failed"
+		res.Recovery = append(res.Recovery, "verify replacement credential before retiring "+st.Previous.ID)
 	case st.Previous != nil && hasUnavailable:
 		res.Management = "active_replacement_readback_unavailable"
-		res.Recovery = append(res.Recovery, "verify replacement credential before retiring "+st.Previous.ID)
-	case st.Previous != nil && hasFailure:
-		res.Management = "active_replacement_verification_failed"
 		res.Recovery = append(res.Recovery, "verify replacement credential before retiring "+st.Previous.ID)
 	case st.Previous != nil:
 		res.Management = "active_replacement_awaiting_retirement"
