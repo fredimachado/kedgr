@@ -315,6 +315,24 @@ func (f *OAuthFake) SeedAccountToken(fix SeedTokenFixture) (string, bool) {
 	return id, true
 }
 
+// RemoveAccountToken deletes a previously seeded or issued account token out of
+// band (without recording an API call) to simulate an already-deleted token.
+func (f *OAuthFake) RemoveAccountToken(accountID, tokenID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a := f.accounts[accountID]
+	if a == nil {
+		return false
+	}
+	tok := a.tokens[tokenID]
+	if tok == nil {
+		return false
+	}
+	delete(a.tokens, tokenID)
+	delete(f.children, tok.value)
+	return true
+}
+
 // AddAccount returns an account's existing ingress fixture, or creates one.
 func (f *OAuthFake) AddAccount(id, name string) *Fake {
 	f.mu.Lock()
@@ -1047,7 +1065,11 @@ func (f *OAuthFake) controlOAuth(w http.ResponseWriter, r *http.Request) {
 			AccountID string            `json:"account_id"`
 			Groups    []PermissionGroup `json:"groups"`
 		} `json:"permission_group_fixtures"`
-		TokenFixtures []SeedTokenFixture `json:"token_fixtures"`
+		TokenFixtures       []SeedTokenFixture `json:"token_fixtures"`
+		RemoveTokenFixtures []struct {
+			AccountID string `json:"account_id"`
+			ID        string `json:"id"`
+		} `json:"remove_token_fixtures"`
 	}
 	if !controlDecode(w, r, &body) {
 		return
@@ -1089,6 +1111,12 @@ func (f *OAuthFake) controlOAuth(w http.ResponseWriter, r *http.Request) {
 	for _, tf := range body.TokenFixtures {
 		if _, ok := f.SeedAccountToken(tf); !ok {
 			writeJSON(w, 400, map[string]string{"error": "invalid token fixture"})
+			return
+		}
+	}
+	for _, rm := range body.RemoveTokenFixtures {
+		if !f.RemoveAccountToken(rm.AccountID, rm.ID) {
+			writeJSON(w, 400, map[string]string{"error": "unknown token fixture"})
 			return
 		}
 	}
