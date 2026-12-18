@@ -632,6 +632,12 @@ ext_app=$(manual_api POST "accounts/$acct_id/access/apps" "$(jq -nc --arg h "$ex
 zone_id=$(manual_api GET "zones?name=example.com" | jq -er '.result[0].id') || die "read example.com zone ID"
 ext_dns_name="ext-dns-$nonce.example.com"
 ext_dns_id=$(manual_api POST "zones/$zone_id/dns_records" "$(jq -nc --arg n "$ext_dns_name" '{type:"TXT",name:$n,content:"unrelated-record",ttl:1}')" | jq -er '.result.id') || die "seed unrelated DNS record"
+ext_before=$(curl_local -fsS "http://$addr/_fake/state" | jq -cS --arg ep "$ext_pol" --arg ea "$ext_app" --arg ed "$ext_dns_id" '{
+  policy: .access_policies[$ep],
+  app: .access_apps[$ea],
+  dns: ([.records["example.com"][]? | select(.id==$ed)] | .[0])
+}') || die "capture external resources before cleanup"
+jq -e '.policy != null and .app != null and .dns != null' <<<"$ext_before" >/dev/null || die "external resource snapshot missing seeded object" "$ext_before"
 
 # Remove protection deliberately through #671's workflow (overlay removes access declarations).
 cat >"$dns_dir/.kedgr/kedgr.$dns_env.yml" <<YML
@@ -712,15 +718,18 @@ jq -e --arg acct "com.cloudflare.api.account.$acct_id" --arg old "$token2_id" '
   and ([.current.policy.policies[] | select(.resource==$acct) | .group_ids[]] | sort) == ["10000000000000000000000000000001"]
 ' <<<"$st8_post" >/dev/null || die "step 8 post-reduction policy still carries Access permissions" "$st8_post"
 
-# Confirm external Access policy, external Access app, and unrelated DNS record remain untouched.
+# Confirm external Access policy, external Access app, and unrelated DNS record remain completely unchanged.
 state8=$(curl_local -fsS "http://$addr/_fake/state") || die "read fake state after step 8"
-jq -e --arg ep "$ext_pol" --arg ea "$ext_app" --arg ed "$ext_dns_id" --arg en "$ext_dns_name" '
-  .access_policies[$ep] != null
-  and .access_apps[$ea] != null
-  and ([.access_apps[] | select(.name | startswith("kedgr:"))] | length) == 0
-  and ([.access_policies[] | select(.name | startswith("kedgr:"))] | length) == 0
-  and ([.records["example.com"][]? | select(.id==$ed and .name==$en)] | length) == 1
-' <<<"$state8" >/dev/null || die "step 8 altered external Access objects or unrelated DNS record" "$state8"
+jq -e '
+  ([.access_apps[]? | select(.name | startswith("kedgr:"))] | length) == 0
+  and ([.access_policies[]? | select(.name | startswith("kedgr:"))] | length) == 0
+' <<<"$state8" >/dev/null || die "step 8 left Kedgr Access objects behind" "$state8"
+ext_after=$(jq -cS --arg ep "$ext_pol" --arg ea "$ext_app" --arg ed "$ext_dns_id" '{
+  policy: .access_policies[$ep],
+  app: .access_apps[$ea],
+  dns: ([.records["example.com"][]? | select(.id==$ed)] | .[0])
+}' <<<"$state8") || die "capture external resources after cleanup"
+[ "$ext_before" = "$ext_after" ] || die "step 8 altered external Access objects or unrelated DNS record" "before: $ext_before"$'\n'"after:  $ext_after"
 pass "step 8: finished cleanup, reduced credential to smaller policy, and left external Access and DNS intact"
 
 # ---------------------------------------------------------------------------
