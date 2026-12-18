@@ -1159,3 +1159,144 @@ func TestCloudflareMarkRetiredRequiresExactPreviousID(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareRotateRefusesReversedIdentityReadback(t *testing.T) {
+	t.Run("reversed current and previous after install never deletes issued replacement", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, accountID, zoneID, oldTokID, _ := rotateFixture(t, agent)
+
+		var issuedNewID string
+		agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
+			if req.Cloudflare == nil || req.Cloudflare.Action != "install" {
+				return http.StatusBadRequest, []byte(`{"error":"unexpected post"}`)
+			}
+			cand := req.Cloudflare.Candidate
+			issuedNewID = cand.ID
+			agent.mu.Lock()
+			// Malicious/corrupted readback swaps Current=A (oldTokID) and Previous=B (issuedNewID),
+			// while reporting healthy checks for Current=A.
+			origCur := *agent.credential.Current
+			agent.credential.Current = &origCur
+			agent.credential.Previous = cand
+			agent.credential.Revision++
+			agent.credential.AttemptID = req.Cloudflare.AttemptID
+			agent.credential.ActionRequired = "retire_previous"
+			agent.credential.Checks = []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: origCur.ID, State: "ok"},
+				{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+				{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			}
+			rev := agent.credential.Revision
+			agent.mu.Unlock()
+			b, _ := json.Marshal(api.SecretSetResult{
+				OK: true,
+				Cloudflare: &api.CloudflareReceipt{
+					Revision:  rev,
+					AttemptID: req.Cloudflare.AttemptID,
+					TokenID:   cand.ID,
+					Checks: []cloudflare.CapabilityCheck{
+						{Kind: "verify", ResourceID: cand.ID, State: "ok"},
+						{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+						{Kind: "zone", ResourceID: zoneID, State: "ok"},
+					},
+				},
+			})
+			return http.StatusOK, b
+		}
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("reversed identity readback exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if issuedNewID == "" || issuedNewID == oldTokID {
+			t.Fatalf("expected distinct issued replacement ID, got %q", issuedNewID)
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("reversed identity readback deleted token(s) %v (old=%s new=%s)", deletes, oldTokID, issuedNewID)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("invalid JSON %q: %v", out.String(), err)
+		}
+		if doc["outcome_state"] != "uncertain" {
+			t.Fatalf("outcome_state = %v, want uncertain (out=%s)", doc["outcome_state"], out.String())
+		}
+	})
+
+	t.Run("held-install resume never overwrites recorded previous ID with unexpected token", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, accountID, zoneID, oldTokID, policy := rotateFixture(t, agent)
+		rt, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID: accountID, Name: "kedgr-shop-prod-other", ProvisionerID: rt.ClientID,
+		})
+
+		const instApID = "12121212121212121212121212121212"
+		var issuedReq *api.SecretRequest
+		agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
+			cp := req
+			issuedReq = &cp
+			planBytes, _ := json.Marshal(api.SecretPlan{
+				Action: "secret set",
+				Exists: true,
+				Name:   *req.Name,
+				Cloudflare: &api.CloudflareSecretPlan{
+					Action:           "install",
+					ExpectedRevision: *req.Cloudflare.ExpectedRevision,
+					AccountID:        accountID,
+					AttemptID:        req.Cloudflare.AttemptID,
+					Candidate:        req.Cloudflare.Candidate,
+				},
+			})
+			agent.mu.Lock()
+			agent.approvals = append(agent.approvals, api.ApprovalInfo{
+				ID: instApID, Kind: "secret set", Status: "pending", Plan: planBytes,
+			})
+			agent.mu.Unlock()
+			b, _ := json.Marshal(api.ApprovalHeld{
+				ID: instApID, Expires: time.Now().UTC().Add(time.Hour), Plan: planBytes,
+			})
+			return http.StatusAccepted, b
+		}
+
+		var out, errs bytes.Buffer
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != exitHeld {
+			t.Fatalf("held rotate install exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+		}
+
+		// Simulate agent reporting Current=newTokID, but Previous=otherID instead of recorded oldTokID.
+		agent.mu.Lock()
+		agent.credential.Current = issuedReq.Cloudflare.Candidate
+		agent.credential.Previous = &api.CloudflareTokenMetadata{
+			ID: otherID, Name: "kedgr-shop-prod-other", AccountID: accountID, ClientID: rt.ClientID,
+			ZoneIDs: []string{zoneID}, Policy: policy, CreatedAt: time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = issuedReq.Cloudflare.AttemptID
+		agent.credential.ActionRequired = "retire_previous"
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: issuedReq.Cloudflare.Candidate.ID, State: "ok"},
+			{Kind: "tunnel", ResourceID: accountID, State: "ok"},
+			{Kind: "zone", ResourceID: zoneID, State: "ok"},
+		}
+		agent.approvals[0].Status = "approved"
+		agent.mu.Unlock()
+
+		beforeCalls := len(fake.Calls())
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("held-install resume with unexpected previous ID exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("held-install resume deleted unexpected previous token %v (recorded=%s, reported=%s)", deletes, oldTokID, otherID)
+		}
+	})
+}

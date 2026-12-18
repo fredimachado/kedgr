@@ -128,6 +128,21 @@ func markCloudflareRetired(ctx context.Context, target cloudflareTarget, tokenID
 	return err
 }
 
+func checkAttemptRetirementBinding(status api.CloudflareCredentialStatus, attempt *cloudflareAttempt) error {
+	if attempt == nil || status.Previous == nil {
+		return nil
+	}
+	if attempt.PreviousTokenID != "" && status.Previous.ID != attempt.PreviousTokenID {
+		return errors.New("agent previous Cloudflare credential identity does not match recorded attempt")
+	}
+	if status.Mode == "managed" && attempt.TokenID != "" {
+		if status.Current == nil || status.Current.ID != attempt.TokenID {
+			return errors.New("agent current Cloudflare credential identity does not match issued replacement attempt")
+		}
+	}
+	return nil
+}
+
 func baseRotatePlan(target cloudflareTarget) cloudflarePlan {
 	plan := cloudflarePlan{
 		Action:      "rotate",
@@ -418,10 +433,14 @@ func resumeCloudflareRotation(ctx context.Context, target cloudflareTarget, f cl
 				removeCloudflareAttempt(attemptDir, a.ID) //nolint:errcheck // Authoritative agent status confirms Previous is cleared.
 				continue
 			}
-			if a.PreviousTokenID == "" || a.PreviousTokenID == freshStatus.Previous.ID {
-				cp := a
-				retireAttempt = &cp
+			if bindErr := checkAttemptRetirementBinding(freshStatus, &a); bindErr != nil {
+				return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "uncertain",
+						"inspect status and Cloudflare account before retrying kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+						cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true}),
+					bindErr
 			}
+			cp := a
+			retireAttempt = &cp
 			continue
 		default:
 			// Pre-install / installing / held install attempt: reconcile via B6 without creating.
@@ -435,8 +454,16 @@ func resumeCloudflareRotation(ctx context.Context, target cloudflareTarget, f cl
 						errors.New("installed Cloudflare replacement failed agent verification; previous credential preserved")
 				}
 				if freshStatus.Previous != nil {
+					if bindErr := checkAttemptRetirementBinding(freshStatus, &a); bindErr != nil {
+						return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "uncertain",
+								"inspect status and Cloudflare account before retrying kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+								cloudflareOutcome{Installed: true, RetirementPending: true}),
+							bindErr
+					}
 					a.Phase = cloudflareAttemptPhaseInstalled
-					a.PreviousTokenID = freshStatus.Previous.ID
+					if a.PreviousTokenID == "" {
+						a.PreviousTokenID = freshStatus.Previous.ID
+					}
 					if wErr := cloudflareWriteAttempt(attemptDir, a); wErr != nil {
 						return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "retirement_pending",
 								"run kedgr cloudflare rotate --context "+wantConfirm+" --resume",
@@ -553,6 +580,15 @@ func retireCloudflareTokenForCmd(
 				}
 			}
 		}
+	}
+
+	// Bind retirement to the recorded replacement and previous IDs whenever an initiating
+	// attempt exists; never authorize deletion on a reversed or mismatched readback.
+	if bindErr := checkAttemptRetirementBinding(status, attempt); bindErr != nil {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "uncertain",
+				"inspect status and Cloudflare account before retrying "+resumeCmd,
+				cloudflareOutcome{Installed: status.Current != nil, RetirementPending: true}),
+			bindErr
 	}
 
 	agentHTTP := agentclient.NewHTTPClient()
@@ -718,6 +754,12 @@ func retireCloudflareTokenForCmd(
 				"inspect status and retry "+resumeCmd,
 				cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: freshStatus.Previous != nil}),
 			errors.New("agent credential state changed before previous-token deletion")
+	}
+	if bindErr := checkAttemptRetirementBinding(freshStatus, attempt); bindErr != nil {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "uncertain",
+				"inspect status and Cloudflare account before retrying "+resumeCmd,
+				cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: freshStatus.Previous != nil}),
+			bindErr
 	}
 	if status.Mode == "pending" {
 		if freshStatus.Mode != "pending" || freshStatus.Current != nil {

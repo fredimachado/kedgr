@@ -502,10 +502,17 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 				removeCloudflareAttempt(attemptDir, a.ID) //nolint:errcheck // Authoritative status confirms disconnect completed.
 				continue
 			}
-			if freshStatus.Mode == "pending" && freshStatus.Current == nil && freshStatus.Previous != nil &&
-				(a.PreviousTokenID == "" || freshStatus.Previous.ID == a.PreviousTokenID) {
+			if freshStatus.Mode == "pending" && freshStatus.Current == nil && freshStatus.Previous != nil {
+				if bindErr := checkAttemptRetirementBinding(freshStatus, &a); bindErr != nil {
+					return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
+							"inspect status and Cloudflare account before retrying kedgr cloudflare disconnect --context "+wantConfirm+" --resume",
+							cloudflareOutcome{RetirementPending: true}),
+						bindErr
+				}
 				a.Phase = cloudflareAttemptPhaseDetached
-				a.PreviousTokenID = freshStatus.Previous.ID
+				if a.PreviousTokenID == "" {
+					a.PreviousTokenID = freshStatus.Previous.ID
+				}
 				if wErr := cloudflareWriteAttempt(attemptDir, a); wErr != nil {
 					return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "retirement_pending",
 							"run kedgr cloudflare disconnect --context "+wantConfirm+" --resume",
@@ -569,7 +576,13 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 				removeCloudflareAttempt(attemptDir, a.ID) //nolint:errcheck // Authoritative status confirms disconnect completed.
 				continue
 			}
-			if freshStatus.Previous != nil && (a.PreviousTokenID == "" || a.PreviousTokenID == freshStatus.Previous.ID) {
+			if freshStatus.Previous != nil {
+				if bindErr := checkAttemptRetirementBinding(freshStatus, &a); bindErr != nil {
+					return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
+							"inspect status and Cloudflare account before retrying kedgr cloudflare disconnect --context "+wantConfirm+" --resume",
+							cloudflareOutcome{RetirementPending: true}),
+						bindErr
+				}
 				cp := a
 				retireAttempt = &cp
 			}

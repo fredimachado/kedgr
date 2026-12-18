@@ -3,8 +3,10 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"kedgr/internal/api"
 	"kedgr/internal/cloudflare/cftest"
@@ -266,6 +268,74 @@ func TestCloudflareDisconnectNeverRetiresExternal(t *testing.T) {
 		}
 		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 {
 			t.Fatalf("disconnect recovery must never create tokens")
+		}
+	})
+
+	t.Run("disconnect resume refuses mismatched previous ID when initiating attempt recorded a different token", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, accountID, zoneID, oldTokID, policy := rotateFixture(t, agent)
+		agent.credential.Dependencies = nil
+		agent.credential.RequiredZoneIDs = nil
+		rt, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherID, _ := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID: accountID, Name: "kedgr-shop-prod-other", ProvisionerID: rt.ClientID,
+		})
+
+		const detApID = "34343434343434343434343434343434"
+		var detReq *api.SecretRequest
+		agent.detachHook = func(secretName string, req api.SecretRequest, _ []byte) (int, []byte) {
+			cp := req
+			detReq = &cp
+			planBytes, _ := json.Marshal(api.SecretPlan{
+				Action: "secret delete", Exists: true, Name: secretName,
+				Cloudflare: &api.CloudflareSecretPlan{
+					Action: "detach", ExpectedRevision: *req.Cloudflare.ExpectedRevision,
+					AccountID: accountID, AttemptID: req.Cloudflare.AttemptID, Current: agent.credential.Current,
+				},
+			})
+			agent.mu.Lock()
+			agent.approvals = append(agent.approvals, api.ApprovalInfo{
+				ID: detApID, Kind: "secret delete", Status: "pending", Plan: planBytes,
+			})
+			agent.mu.Unlock()
+			b, _ := json.Marshal(api.ApprovalHeld{
+				ID: detApID, Expires: time.Now().UTC().Add(time.Hour), Plan: planBytes,
+			})
+			return http.StatusAccepted, b
+		}
+
+		var out, errs bytes.Buffer
+		if code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs); code != exitHeld {
+			t.Fatalf("held detach exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
+		}
+
+		// Agent detaches but reports Previous=otherID instead of recorded oldTokID.
+		agent.mu.Lock()
+		agent.credential.Mode = "pending"
+		agent.credential.Current = nil
+		agent.credential.Previous = &api.CloudflareTokenMetadata{
+			ID: otherID, Name: "kedgr-shop-prod-other", AccountID: accountID, ClientID: rt.ClientID,
+			ZoneIDs: []string{zoneID}, Policy: policy, CreatedAt: time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = detReq.Cloudflare.AttemptID
+		agent.credential.Checks = nil
+		agent.credential.ActionRequired = "retire_previous"
+		agent.approvals[0].Status = "approved"
+		agent.mu.Unlock()
+
+		beforeCalls := len(fake.Calls())
+		out.Reset()
+		errs.Reset()
+		code := runCloudflareDisconnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("disconnect resume with mismatched previous ID exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
+			t.Fatalf("disconnect resume deleted mismatched token %v (recorded=%s, reported=%s)", deletes, oldTokID, otherID)
 		}
 	})
 }
