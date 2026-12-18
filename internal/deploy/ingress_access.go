@@ -1537,9 +1537,10 @@ const (
 
 // The reasons AccessHealth could not check. Their texts are fixed, so they can be shown as they are.
 var (
-	errAccessHealthState = errors.New("state unavailable")
-	errAccessHealthBusy  = errors.New("an operation is running")
-	errAccessHealthCF    = errors.New("Cloudflare Access unavailable") //nolint:staticcheck // Cloudflare is a proper name.
+	errAccessHealthState  = errors.New("state unavailable")
+	errAccessHealthBusy   = errors.New("an operation is running")
+	errAccessHealthCF     = errors.New("Cloudflare Access unavailable") //nolint:staticcheck // Cloudflare is a proper name.
+	errAccessHealthPolicy = errors.New("Access policy detail incomplete")
 )
 
 // AccessHealth reports, sorted by hostname, every confirmed reason a hostname whose protection intent names an Access
@@ -1595,13 +1596,18 @@ func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 	if err != nil {
 		return out, err
 	}
+	var unsure error
 	for _, app := range remote {
-		for _, problem := range accessProblems(app, inv, team, cfg) {
+		problems, incomplete := accessProblems(app, inv, team, cfg)
+		for _, problem := range problems {
 			out = append(out, AccessHealth{app.Hostname, problem})
+		}
+		if incomplete && len(problems) == 0 {
+			unsure = errAccessHealthPolicy
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
-	return out, nil
+	return out, unsure
 }
 
 // accessEvidence reads what AccessHealth compares the recorded applications with: the account's Access inventory, its
@@ -1632,15 +1638,15 @@ func (c *Controller) accessEvidence(ctx context.Context) (cloudflare.AccessInven
 
 // accessProblems compares the recorded application of one protected hostname with Cloudflare: the application at the
 // recorded ID protects exactly that hostname, uses exactly the recorded policy, which exists, and the hostname's one
-// tunnel rule requires the team and that application's current audience.
-func accessProblems(app state.AccessApplication, inv cloudflare.AccessInventory, team string, cfg cloudflare.TunnelConfig) []string {
+// tunnel rule requires the team and that application's current audience. incomplete says the recorded policy's detail
+// came back with fields the decoder could not confirm, so it proves no protection even when nothing else is wrong.
+func accessProblems(app state.AccessApplication, inv cloudflare.AccessInventory, team string, cfg cloudflare.TunnelConfig) (out []string, incomplete bool) {
 	var live *cloudflare.AccessApp
 	for i := range inv.Apps {
 		if inv.Apps[i].ID == app.AppID {
 			live = &inv.Apps[i]
 		}
 	}
-	var out []string
 	if live == nil {
 		out = append(out, accessProblemNoApp)
 	} else {
@@ -1652,8 +1658,10 @@ func accessProblems(app state.AccessApplication, inv cloudflare.AccessInventory,
 			out = append(out, accessProblemDetached)
 		}
 	}
-	if !slices.ContainsFunc(inv.Policies, func(p cloudflare.AccessPolicy) bool { return p.ID == app.PolicyID }) {
+	if i := slices.IndexFunc(inv.Policies, func(p cloudflare.AccessPolicy) bool { return p.ID == app.PolicyID }); i < 0 {
 		out = append(out, accessProblemPolicyGone)
+	} else {
+		incomplete = len(inv.Policies[i].Unsupported) > 0
 	}
 	rules := rulesFor(cfg.Ingress, app.Hostname)
 	var guard *cloudflare.AccessGuard
@@ -1667,5 +1675,5 @@ func accessProblems(app state.AccessApplication, inv cloudflare.AccessInventory,
 	case !guard.Required || guard.TeamName != team || live != nil && !slices.Equal(guard.AudTag, []string{live.AUD}):
 		out = append(out, accessProblemGuard)
 	}
-	return out
+	return out, incomplete
 }

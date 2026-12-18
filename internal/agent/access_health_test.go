@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"maps"
@@ -25,10 +26,11 @@ import (
 )
 
 // handlerTransport serves requests in memory with h, so a test in a synctest bubble can make them. before, when set, runs
-// first and can refuse the request.
+// first and can refuse the request; after, when set, can change the body of the answer.
 type handlerTransport struct {
 	h      http.Handler
 	before func(*http.Request) error
+	after  func(*http.Request, []byte) []byte
 }
 
 func (t handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -39,6 +41,9 @@ func (t handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	rec := httptest.NewRecorder()
 	t.h.ServeHTTP(rec, r)
+	if t.after != nil {
+		rec.Body = bytes.NewBuffer(t.after(r, rec.Body.Bytes()))
+	}
 	resp := rec.Result()
 	resp.Request = r
 	return resp, nil
@@ -51,7 +56,8 @@ var accessTestScope = scope.ID{Project: "demo", Environment: "lab"}
 // accessFixture is the lab environment of demo with managed ingress, an Access family policy and a protected application
 // and connector guard for each protected hostname, in a fake Cloudflare account the agent reaches in memory. The account
 // also holds an unmarked application of other.example.com, created first, which the environment does not manage.
-// accessRequests counts the agent's Access requests; block, when set, runs before each of them.
+// accessRequests counts the agent's Access requests; block, when set, runs before each of them. incomplete, when
+// set, is a policy whose detail Cloudflare answers without its reusable flag.
 type accessFixture struct {
 	t              *testing.T
 	s              *state.Store
@@ -64,6 +70,7 @@ type accessFixture struct {
 	apps           map[string]cloudflare.AccessApp
 	accessRequests atomic.Int32
 	block          func(*http.Request) error
+	incomplete     string
 	requests       int
 }
 
@@ -85,7 +92,7 @@ func newAccessFixture(t *testing.T, protected ...string) *accessFixture {
 			return f.block(r)
 		}
 		return nil
-	}}}
+	}, after: f.answer}}
 	f.ctrl = &deploy.Controller{Store: f.s, Project: "demo", Environment: "lab", CloudflareURL: base, CloudflareHTTP: agentHTTP}
 	f.tunnel = f.cf.AddTunnel("demo-lab", true)
 	f.cf.SetTunnelStatus(f.tunnel, "healthy", 1)
@@ -118,6 +125,29 @@ func newAccessFixture(t *testing.T, protected ...string) *accessFixture {
 	}
 	f.writeGuards()
 	return f
+}
+
+// answer drops the reusable flag from the detail of the incomplete policy, as an incomplete Cloudflare answer would.
+func (f *accessFixture) answer(r *http.Request, body []byte) []byte {
+	if f.incomplete == "" || r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/access/policies/"+f.incomplete) {
+		return body
+	}
+	var answer map[string]json.RawMessage
+	var result map[string]json.RawMessage
+	if json.Unmarshal(body, &answer) != nil || json.Unmarshal(answer["result"], &result) != nil || result["reusable"] == nil {
+		f.t.Errorf("policy detail %s", body)
+		return body
+	}
+	delete(result, "reusable")
+	var err error
+	if answer["result"], err = json.Marshal(result); err != nil {
+		f.t.Error(err)
+	}
+	out, err := json.Marshal(answer)
+	if err != nil {
+		f.t.Error(err)
+	}
+	return out
 }
 
 // locked runs fn under an operation's environment lock, as the deploy that records Access state does.
@@ -324,6 +354,7 @@ func TestDoctorAccessProtection(t *testing.T) {
 		{"Access API unavailable", func(f *accessFixture) {
 			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/apps", http.StatusInternalServerError)
 		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}},
+		{"policy detail incomplete", func(f *accessFixture) { f.incomplete = f.family.ID }, api.Check{Name: "ingress_access", Detail: "Access policy detail incomplete"}},
 		{"tunnel configuration unavailable", func(f *accessFixture) {
 			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/cfd_tunnel/"+f.tunnel+"/configurations", http.StatusInternalServerError)
 		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}},
@@ -434,8 +465,17 @@ func TestAccessMonitorAlertsAndRecovers(t *testing.T) {
 		}
 
 		f.cf.ClearFailures()
+		f.incomplete = f.family.ID
 		f.protect("api.example.com")
 		f.writeGuards()
+		if alerts := f.evaluate(); len(alerts) != 0 {
+			t.Fatalf("alerts while the policy detail is incomplete %+v", alerts)
+		}
+		if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.Detail != "Access policy detail incomplete" || stored.NotifiedState != monitor.Critical {
+			t.Fatalf("stored state while the policy detail is incomplete %+v", stored)
+		}
+
+		f.incomplete = ""
 		alerts = f.evaluate()
 		if len(alerts) != 1 || alerts[0].Name != "ingress_access" || alerts[0].State != monitor.OK {
 			t.Fatalf("alerts after the repair %+v", alerts)
