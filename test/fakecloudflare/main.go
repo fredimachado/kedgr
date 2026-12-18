@@ -152,6 +152,7 @@ func parseTokenExpiry(s string) (time.Time, error) {
 // dump is rewritten before the response of every change is sent, so a client that has its answer can read the dump.
 func newMux(f *cftest.Fake, statePath string, logw io.Writer) http.Handler {
 	routes := http.NewServeMux()
+	registerOAuth(routes, f)
 	routes.Handle("/client/v4/", http.StripPrefix("/client/v4", f.Handler()))
 	routes.Handle("/_fake/", controlPlane(f))
 	var dumps sync.Mutex

@@ -46,6 +46,8 @@ type Fake struct {
 
 	// tokenExpires is when the verify endpoints say the token expires. The zero time means no expiry.
 	tokenExpires time.Time
+
+	oauth *OAuthFake // optional, attached before serving; manual-token behavior stays unchanged
 }
 
 // Write is one change the API made, or one request an injected fault refused, in the order they happened. Kind is
@@ -93,6 +95,10 @@ type fault struct {
 // Handler serves the Cloudflare API. Request paths may include the /client/v4 prefix or omit it.
 func (f *Fake) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.oauth != nil && r.Header.Get("Authorization") != "Bearer "+f.Token {
+			f.oauth.handle(w, r)
+			return
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if status := f.faulted(r); status != 0 {
