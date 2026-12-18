@@ -18,13 +18,15 @@ const (
 	accessPublic  = "api.example.com becomes public; Kedgr removes the route's Access guard, then deletes its Access application"
 	accessUpdated = "access policy family changes for every hostname that uses it"
 	accessRelogin = "web.example.com: users will log in again after the access policy changes"
+	// accessDigest is the form of the plan's Access digest: "sha256:" and 64 lowercase hex digits.
+	accessDigest = "sha256:5d41402abc4b2a76b9719d911017c592ae9c4f1e5d41402abc4b2a76b9719d91"
 )
 
 // accessIngress is the ingress decision of a deploy plan for app whose change of api.example.com carries the JSON value
 // access, with the shared policy and re-login notes.
 func accessIngress(app, access string) string {
 	return `{"tunnel":"demo-dev","tunnel_id":"t1","dns":true,"changes":[{"hostname":"api.example.com","app":"` + app + `","role":"web","route":"change","dns":"keep","target":"http://demo-dev-api-web:8080","previous":"http://demo-dev-api-web:8080","access":` + access +
-		`}],"notes":["` + accessUpdated + `","` + accessRelogin + `"]}`
+		`}],"notes":["` + accessUpdated + `","` + accessRelogin + `"],"access_digest":"` + accessDigest + `"}`
 }
 
 func TestAccessDecisionSurvivesCLIValidation(t *testing.T) {
@@ -95,6 +97,16 @@ func TestAccessDecisionSurvivesCLIValidation(t *testing.T) {
 			code, out, _ := runSelection(t, protected(imagePlanWith(value)), protectedManifest, "--version", "stable", "--dry-run")
 			if code == 0 || strings.Contains(out, "api.example.com") {
 				t.Errorf("%s decision accepted: exit %d\n%s", name, code, out)
+			}
+		}
+	})
+
+	t.Run("single tag refuses malformed digests", func(t *testing.T) {
+		for name, value := range map[string]string{"null": `null`, "number": `7`, "empty": `""`, "short": `"sha256:abc"`, "other hash": `"md5:5d41402abc4b2a76b9719d911017c592"`} {
+			plan := strings.Replace(imagePlanWith(string(decision)), `"access_digest":"`+accessDigest+`"`, `"access_digest":`+value, 1)
+			code, out, _ := runSelection(t, protected(plan), protectedManifest, "--version", "stable", "--dry-run")
+			if code == 0 || strings.Contains(out, "api.example.com") {
+				t.Errorf("%s digest accepted: exit %d\n%s", name, code, out)
 			}
 		}
 	})

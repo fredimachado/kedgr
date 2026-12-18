@@ -151,6 +151,52 @@ func TestAccessApprovalIsStableAndDetectsChanges(t *testing.T) {
 		}
 		return string(b)
 	}
+	// swapBody deploys api with family {a, c}: the same size as the live {a, b}.
+	swapBody := func(t *testing.T) string {
+		b, err := json.Marshal(api.DeployRequest{App: "api", Version: apDigest, Manifest: accessApprovalManifest(t, `"a@example.com","c@example.com"`, "api.example.com"), RequestID: "access-swap"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	// setLive replaces the live family members.
+	setLive := func(t *testing.T, r *accessApprovalRig, emails ...string) {
+		var include []cloudflare.AccessRule
+		for _, e := range emails {
+			include = append(include, cloudflare.AccessRule{Email: &cloudflare.AccessEmail{Email: e}})
+		}
+		if _, err := r.cf.UpdateAccessPolicy(t.Context(), "acct", r.family.ID, cloudflare.AccessPolicySpec{Name: r.family.Name, Decision: "allow", Include: include}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// replaceApp deletes the live application of host and creates another like it, with a new ID.
+	replaceApp := func(t *testing.T, r *accessApprovalRig, host string) {
+		apps, err := r.cf.AccessApps(t.Context(), "acct")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range apps {
+			if len(a.Destinations) != 1 || a.Destinations[0].URI != host {
+				continue
+			}
+			if err = r.cf.DeleteAccessApp(t.Context(), "acct", a.ID); err != nil {
+				t.Fatal(err)
+			}
+			if b := r.app(a.Name, host, a.SessionDuration, a.Policies[0].ID); b.ID == a.ID {
+				t.Fatalf("the replacement kept ID %s", a.ID)
+			}
+			return
+		}
+		t.Fatalf("no application for %s", host)
+	}
+	// manualApp protects host by hand, with a policy of its own and a 24h session.
+	manualApp := func(t *testing.T, r *accessApprovalRig, host string) {
+		manual, err := r.cf.CreateAccessPolicy(t.Context(), "acct", cloudflare.AccessPolicySpec{Name: "manual", Decision: "allow", Include: r.family.Include[1:]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.app("manual", host, "24h", manual.ID)
+	}
 	applyBody := func(t *testing.T) string {
 		b, err := json.Marshal(api.DeployRequest{Manifest: accessApprovalManifest(t, narrowed, "api.example.com"), RequestID: "access-apply"})
 		if err != nil {
@@ -166,24 +212,26 @@ func TestAccessApprovalIsStableAndDetectsChanges(t *testing.T) {
 		planned func(t *testing.T, ip api.IngressPlan)
 		change  func(t *testing.T, r *accessApprovalRig)
 		want    int
+		// setup changes Cloudflare before the request is held.
+		setup func(t *testing.T, r *accessApprovalRig)
 	}{
 		{"deploy unchanged", "/deploys", apAgentDeploy, func(t *testing.T) string { return deployBody(t, false, "api.example.com") }, func(t *testing.T, ip api.IngressPlan) {
 			if len(ip.Changes) != 1 || ip.Changes[0].Access != "api.example.com stays protected by access policy family (session 168h)" ||
 				!slices.Equal(ip.Notes, []string{"access policy family changes for every hostname that uses it", "api.example.com" + relogin, "web.example.com" + relogin}) {
 				t.Errorf("held decision %+v", ip)
 			}
-		}, func(*testing.T, *accessApprovalRig) {}, http.StatusAccepted},
+		}, func(*testing.T, *accessApprovalRig) {}, http.StatusAccepted, nil},
 		{"apply unchanged", "/ingress/apply", apAgentAdmin, applyBody, func(t *testing.T, ip api.IngressPlan) {
 			if len(ip.Changes) != 2 || !slices.Contains(ip.Notes, "web.example.com"+relogin) {
 				t.Errorf("held decision %+v", ip)
 			}
-		}, func(*testing.T, *accessApprovalRig) {}, http.StatusAccepted},
+		}, func(*testing.T, *accessApprovalRig) {}, http.StatusAccepted, nil},
 		{"membership changed", "/deploys", apAgentDeploy, func(t *testing.T) string { return deployBody(t, false, "api.example.com") }, nil, func(t *testing.T, r *accessApprovalRig) {
 			// The policy already has the narrowed members: nothing is updated and no one logs in again.
 			if _, err := r.cf.UpdateAccessPolicy(t.Context(), "acct", r.family.ID, cloudflare.AccessPolicySpec{Name: r.family.Name, Decision: "allow", Include: r.family.Include[:1]}); err != nil {
 				t.Fatal(err)
 			}
-		}, http.StatusConflict},
+		}, http.StatusConflict, nil},
 		{"protection changed", "/ingress/apply", apAgentAdmin, applyBody, nil, func(t *testing.T, r *accessApprovalRig) {
 			// An earlier run recorded api.example.com under another policy.
 			apps, err := r.s.AccessApplications(t.Context(), "api")
@@ -199,7 +247,7 @@ func TestAccessApprovalIsStableAndDetectsChanges(t *testing.T) {
 			if err = r.s.Finish(t.Context(), op.ID, state.Outcome{State: "succeeded"}); err != nil {
 				t.Fatal(err)
 			}
-		}, http.StatusConflict},
+		}, http.StatusConflict, nil},
 		{"takeover appears", "/deploys", apAgentAdmin, func(t *testing.T) string { return deployBody(t, true, "api.example.com", "new.example.com") }, func(t *testing.T, ip api.IngressPlan) {
 			if len(ip.Changes) != 2 || ip.Changes[1].Access != "new.example.com becomes protected by access policy family (session 168h); Kedgr creates its Access application" {
 				t.Errorf("held decision %+v", ip)
@@ -211,13 +259,36 @@ func TestAccessApprovalIsStableAndDetectsChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.app("manual", "new.example.com", "24h", manual.ID)
-		}, http.StatusConflict},
+		}, http.StatusConflict, nil},
 		{"revocation targets changed", "/deploys", apAgentDeploy, func(t *testing.T) string { return deployBody(t, false, "api.example.com") }, nil, func(t *testing.T, r *accessApprovalRig) {
 			r.app(cloudflare.AccessName(accessApprovalScope, "app", "other.example.com"), "other.example.com", "168h", r.family.ID)
-		}, http.StatusConflict},
+		}, http.StatusConflict, nil},
+		// The live members change to others of the same number: the decisions and notes read the same, but b loses
+		// access before and d after the swap, so the plan the person approved is not the one that would run.
+		{name: "equal-size member swap", path: "/deploys", token: apAgentDeploy, body: swapBody, change: func(t *testing.T, r *accessApprovalRig) {
+			setLive(t, r, "a@example.com", "d@example.com")
+		}, want: http.StatusConflict},
+		{name: "reordered live members", path: "/deploys", token: apAgentDeploy, body: swapBody, change: func(t *testing.T, r *accessApprovalRig) {
+			setLive(t, r, "b@example.com", "a@example.com")
+		}, want: http.StatusAccepted},
+		// The differing application under the new hostname is replaced by another: the takeover would update an
+		// application the person never saw.
+		{name: "takeover target replaced", path: "/deploys", token: apAgentAdmin, body: func(t *testing.T) string { return deployBody(t, true, "api.example.com", "new.example.com") },
+			planned: func(t *testing.T, ip api.IngressPlan) {
+				if len(ip.Changes) != 2 || !strings.HasPrefix(ip.Changes[1].Access, "new.example.com: Kedgr will take over the existing Access application") {
+					t.Errorf("held decision %+v", ip)
+				}
+			}, change: func(t *testing.T, r *accessApprovalRig) { replaceApp(t, r, "new.example.com") }, want: http.StatusConflict,
+			setup: func(t *testing.T, r *accessApprovalRig) { manualApp(t, r, "new.example.com") }},
+		// web's application is replaced under the same hostname: the narrowing would revoke another application.
+		{name: "revocation target replaced", path: "/deploys", token: apAgentDeploy, body: func(t *testing.T) string { return deployBody(t, false, "api.example.com") },
+			change: func(t *testing.T, r *accessApprovalRig) { replaceApp(t, r, "web.example.com") }, want: http.StatusConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newAccessApprovalRig(t)
+			if tc.setup != nil {
+				tc.setup(t, r)
+			}
 			body := tc.body(t)
 			dryBody := strings.Replace(body, `{"app"`, `{"dry_run":true,"app"`, 1)
 			if !strings.HasPrefix(body, `{"app"`) {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -186,9 +187,12 @@ func validStringList(data []byte) bool {
 	return true
 }
 
+// accessDigestPattern is the form of an ingress plan's Access digest: "sha256:" and the hex SHA-256.
+var accessDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
 // validDeployIngress validates the route plan produced by dryRunPublish, not ingress apply.
 func validDeployIngress(data []byte, blockers deployPlanBlockers) bool {
-	fields, err := exactOnlyFields(data, api.JSONField[api.IngressPlan]("Tunnel"), api.JSONField[api.IngressPlan]("TunnelID"), api.JSONField[api.IngressPlan]("DNS"), api.JSONField[api.IngressPlan]("Changes"), api.JSONField[api.IngressPlan]("Conflicts"), api.JSONField[api.IngressPlan]("Notes"))
+	fields, err := exactOnlyFields(data, api.JSONField[api.IngressPlan]("Tunnel"), api.JSONField[api.IngressPlan]("TunnelID"), api.JSONField[api.IngressPlan]("DNS"), api.JSONField[api.IngressPlan]("Changes"), api.JSONField[api.IngressPlan]("Conflicts"), api.JSONField[api.IngressPlan]("Notes"), api.JSONField[api.IngressPlan]("AccessDigest"))
 	if err != nil {
 		return false
 	}
@@ -205,6 +209,12 @@ func validDeployIngress(data []byte, blockers deployPlanBlockers) bool {
 	}
 	if raw := fields[api.JSONField[api.IngressPlan]("Notes")]; raw != nil && !validStringList(raw) {
 		return false
+	}
+	if raw := fields[api.JSONField[api.IngressPlan]("AccessDigest")]; raw != nil {
+		var digest *string
+		if json.Unmarshal(raw, &digest) != nil || digest == nil || !accessDigestPattern.MatchString(*digest) {
+			return false
+		}
 	}
 	conflicts, err := readDeployBlockers(fields[api.JSONField[api.IngressPlan]("Conflicts")])
 	if err != nil {

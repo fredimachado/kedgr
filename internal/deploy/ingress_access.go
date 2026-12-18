@@ -3,6 +3,8 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"sort"
@@ -731,6 +733,104 @@ func (w accessWork) notes() []string {
 		}
 	}
 	return out
+}
+
+// accessDigestPolicy is the part of one policy step the digest covers: the desired members and the live content, each
+// sorted, so neither the order of a policy's includes nor the order of the inventory changes it.
+type accessDigestPolicy struct {
+	Name     string       `json:"name"`
+	Action   accessAction `json:"action"`
+	Desired  []string     `json:"desired"`
+	LiveID   string       `json:"live_id,omitempty"`
+	Decision string       `json:"decision,omitempty"`
+	Include  []string     `json:"include,omitempty"`
+	Exclude  []string     `json:"exclude,omitempty"`
+	Require  []string     `json:"require,omitempty"`
+}
+
+// accessDigestApp is the part of one application step the digest covers: the application it updates, takes over,
+// adopts or releases, and the policies that application uses now.
+type accessDigestApp struct {
+	Hostname     string       `json:"hostname"`
+	Action       accessAction `json:"action"`
+	LiveID       string       `json:"live_id,omitempty"`
+	LivePolicies []string     `json:"live_policies,omitempty"`
+	PreviousID   string       `json:"previous_id,omitempty"`
+}
+
+// digest fingerprints what the decisions and notes rest on but do not show: each policy's desired members and live
+// content, the live application of each hostname with its policies, and the applications whose users log in again. Two
+// live policies with members of the same number, or two applications under one hostname, read the same in a preview and
+// differ here, so a held approval refuses them. It is empty when the work has no Access step. Member values and IDs only
+// enter the hash.
+func (w accessWork) digest() string {
+	if len(w.Policies) == 0 && len(w.Apps) == 0 && len(w.Revoke) == 0 && !w.CreateProvider {
+		return ""
+	}
+	sorted := func(values []string) []string {
+		slices.Sort(values)
+		return values
+	}
+	members := func(rules []cloudflare.AccessRule) []string {
+		out := make([]string, 0, len(rules))
+		for _, r := range rules {
+			out = append(out, accessMember(r))
+		}
+		return sorted(out)
+	}
+	raws := func(values []json.RawMessage) []string {
+		var out []string
+		for _, v := range values {
+			var b bytes.Buffer
+			if json.Compact(&b, v) != nil {
+				out = append(out, string(v))
+				continue
+			}
+			out = append(out, b.String())
+		}
+		return sorted(out)
+	}
+	in := struct {
+		ProviderID     string               `json:"provider_id,omitempty"`
+		CreateProvider bool                 `json:"create_provider,omitempty"`
+		Policies       []accessDigestPolicy `json:"policies"`
+		Apps           []accessDigestApp    `json:"apps"`
+		Revoke         []string             `json:"revoke"`
+	}{ProviderID: w.ProviderID, CreateProvider: w.CreateProvider, Policies: []accessDigestPolicy{}, Apps: []accessDigestApp{}, Revoke: []string{}}
+	for _, p := range w.Policies {
+		d := accessDigestPolicy{Name: p.Name, Action: p.Action, Desired: members(p.Desired.Include)}
+		if p.Live != nil {
+			d.LiveID, d.Decision = p.Live.ID, p.Live.Decision
+			d.Include, d.Exclude, d.Require = members(p.Live.Include), raws(p.Live.Exclude), raws(p.Live.Require)
+		}
+		in.Policies = append(in.Policies, d)
+	}
+	for _, a := range w.Apps {
+		d := accessDigestApp{Hostname: a.Want.Hostname, Action: a.Action}
+		if a.Live != nil {
+			d.LiveID = a.Live.ID
+			for _, link := range a.Live.Policies {
+				d.LivePolicies = append(d.LivePolicies, link.ID)
+			}
+			sorted(d.LivePolicies)
+		}
+		if a.Previous != nil {
+			d.PreviousID = a.Previous.AppID
+		}
+		in.Apps = append(in.Apps, d)
+	}
+	for _, r := range w.Revoke {
+		in.Revoke = append(in.Revoke, r.Hostname+"\x00"+r.AppID)
+	}
+	sorted(in.Revoke)
+	sort.SliceStable(in.Policies, func(i, j int) bool { return in.Policies[i].Name < in.Policies[j].Name })
+	sort.SliceStable(in.Apps, func(i, j int) bool { return in.Apps[i].Hostname < in.Apps[j].Hostname })
+	encoded, err := json.Marshal(in)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(encoded)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // accessMember is the normalized identity of one include: its selector kind and value. Emails and domains compare

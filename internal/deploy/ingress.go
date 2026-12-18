@@ -300,7 +300,7 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 		}
 		kept = append(kept, ch)
 	}
-	work.Plan = IngressPlan{Tunnel: s.st.TunnelName, TunnelID: s.st.TunnelID, DNS: s.st.DNS, Changes: kept, Conflicts: conflicts, Notes: work.Access.notes()}
+	work.Plan = IngressPlan{Tunnel: s.st.TunnelName, TunnelID: s.st.TunnelID, DNS: s.st.DNS, Changes: kept, Conflicts: conflicts, Notes: work.Access.notes(), AccessDigest: work.Access.digest()}
 	work.Config, work.DNS = merged, steps
 	return work, nil
 }

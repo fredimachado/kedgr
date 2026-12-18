@@ -109,6 +109,10 @@ type IngressPlan struct {
 	Conflicts          []string        `json:"conflicts,omitempty"`
 	// Notes are things the run leaves alone on purpose. They do not stop it.
 	Notes []string `json:"notes,omitempty"`
+	// AccessDigest fingerprints what the Access decisions rest on but do not show: the desired and live members of each
+	// policy, and the IDs of the applications the run updates, takes over or revokes. It is "sha256:" and the hex SHA-256
+	// of their canonical JSON, so an approval refuses a plan whose live members or targets changed. It holds no member or ID.
+	AccessDigest string `json:"access_digest,omitempty"`
 }
 
 // RemovePlan is what removing an app deletes and what it leaves in place. Building it changes nothing.
