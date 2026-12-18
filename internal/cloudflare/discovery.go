@@ -97,7 +97,7 @@ func listCloudflare[T any](ctx context.Context, c *Client, path string, query ur
 		if total == -1 {
 			total, pages, size = p.total, p.pages, p.perPage
 		}
-		if total != p.total || pages != p.pages || size != p.perPage || p.pages != (p.total+p.perPage-1)/p.perPage || p.count != min(p.perPage, p.total-len(out)) {
+		if total != p.total || pages != p.pages || size != p.perPage || p.count != min(p.perPage, p.total-len(out)) {
 			return nil, errDiscoveryResponse
 		}
 		for _, raw := range p.rows {
