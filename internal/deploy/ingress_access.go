@@ -56,9 +56,10 @@ type accessAppStep struct {
 	Session  string
 }
 
-// accessRevocation is an application whose users must log in again.
+// accessRevocation is an application whose users must log in again. Policy names the narrowed policy whose update
+// triggers it; it is empty for an application rebound to a policy without one of its members, revoked after its rebind.
 type accessRevocation struct {
-	AppID, Hostname string
+	AppID, Hostname, Policy string
 }
 
 // accessWork is the Access part of an ingress pass, across every hostname it covers.
@@ -563,10 +564,11 @@ func (p *accessPlanner) revocations() {
 		return a.Domain
 	}
 	seen := map[string]bool{}
-	add := func(a cloudflare.AccessApp, host string) {
+	// An application both narrowed and rebound is revoked once, right after the narrowing.
+	add := func(a cloudflare.AccessApp, host, policy string) {
 		if !seen[a.ID] {
 			seen[a.ID] = true
-			p.work.Revoke = append(p.work.Revoke, accessRevocation{AppID: a.ID, Hostname: host})
+			p.work.Revoke = append(p.work.Revoke, accessRevocation{AppID: a.ID, Hostname: host, Policy: policy})
 		}
 	}
 	for _, step := range p.work.Policies {
@@ -575,7 +577,7 @@ func (p *accessPlanner) revocations() {
 		}
 		for _, a := range p.inv.Apps {
 			if usesPolicy(a, step.Live.ID) {
-				add(a, hostOf(a))
+				add(a, hostOf(a), step.Name)
 			}
 		}
 	}
@@ -602,7 +604,7 @@ func (p *accessPlanner) revocations() {
 			}
 		}
 		if unknown || removedAccessMembers(before, next.Desired.Include) {
-			add(*app.Live, app.Want.Hostname)
+			add(*app.Live, app.Want.Hostname, "")
 		}
 	}
 	sort.SliceStable(p.work.Revoke, func(i, j int) bool {
@@ -710,7 +712,7 @@ func (s *ingressSync) recordAccessIntents(ctx context.Context, wants []RouteWant
 
 // prepareAccess makes the Access objects of work exist before any route is published: the one-time PIN login method,
 // then the policies, then the applications, recording each as it is written. A narrowed policy's applications have their
-// tokens revoked after the policy phase; a rebound application's after it is attached to its new policy. It fills in
+// tokens revoked right after its update; a rebound application's right after it is attached to its new policy. It fills in
 // the IDs and audiences the guards need. The first failure stops it with a fixed refusal; nothing is published, and
 // what it already prepared stays recorded for the next run.
 func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error {
@@ -748,17 +750,10 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 				return errIngressState
 			}
 		}
-	}
-	// An application that moves to another policy is revoked once attached to it; the others now.
-	rebound := map[string]bool{}
-	for _, a := range work.Apps {
-		if a.Live != nil && (a.Action == accessUpdate || a.Action == accessTakeOver) {
-			id := policyIDs[a.Policy]
-			rebound[a.Live.ID] = len(a.Live.Policies) != 1 || a.Live.Policies[0].ID != id
+		// The narrowed policy's users log in again now: once it matches, a later run no longer sees the narrowing.
+		if err = s.revoke(ctx, work.Revoke, func(r accessRevocation) bool { return step.Action == accessUpdate && r.Policy == step.Name }); err != nil {
+			return err
 		}
-	}
-	if err := s.revoke(ctx, work.Revoke, func(id string) bool { return !rebound[id] }); err != nil {
-		return err
 	}
 	id := s.c.id()
 	for i := range work.Apps {
@@ -797,8 +792,12 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 				return errIngressState
 			}
 		}
+		// A rebound application's users log in again once it is attached to its new policy, before any later write can fail.
+		if err = s.revoke(ctx, work.Revoke, func(r accessRevocation) bool { return r.Policy == "" && r.AppID == step.Live.ID }); err != nil {
+			return err
+		}
 	}
-	return s.revoke(ctx, work.Revoke, func(id string) bool { return rebound[id] })
+	return nil
 }
 
 // accessResultError stands for a write that answered without the object Kedgr needs.
@@ -811,9 +810,9 @@ func accessResultError(err error) error {
 
 // revoke revokes the tokens of the revocations that pick selects. A refused revocation names the missing permission;
 // any other failure stops publication with the revocation refusal.
-func (s *ingressSync) revoke(ctx context.Context, revocations []accessRevocation, pick func(appID string) bool) error {
+func (s *ingressSync) revoke(ctx context.Context, revocations []accessRevocation, pick func(accessRevocation) bool) error {
 	for _, r := range revocations {
-		if !pick(r.AppID) {
+		if !pick(r) {
 			continue
 		}
 		if err := s.cf.RevokeAccessTokens(ctx, s.st.AccountID, r.AppID); err != nil {
