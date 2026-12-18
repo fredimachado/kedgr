@@ -769,3 +769,40 @@ func TestOAuthFakeListMetadataMatchesEachEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestOAuthFakeRejectsInvalidPaginationParameters(t *testing.T) {
+	f, srv := oauthFixture(t)
+	f.AddAccount("account-a", "Same name").AddZone("example.com")
+	access := loginFake(t, f, srv, "grant-a")["access_token"].(string)
+
+	for _, endpoint := range []string{"/client/v4/accounts", "/client/v4/zones"} {
+		t.Run(endpoint+"/defaults", func(t *testing.T) {
+			status, body := oauthRequest(t, srv, "GET", endpoint, access, "")
+			if status != 200 || body["success"] != true {
+				t.Fatalf("omitted pagination failed: HTTP %d body=%v", status, body)
+			}
+			info := body["result_info"].(map[string]any)
+			if info["page"] != float64(1) || info["per_page"] != float64(20) {
+				t.Fatalf("omitted pagination defaults = %v, want page=1 per_page=20", info)
+			}
+		})
+		for _, tc := range []struct {
+			name  string
+			query string
+		}{
+			{"page_non_numeric", "?page=bad"},
+			{"page_zero", "?page=0"},
+			{"page_negative", "?page=-1"},
+			{"per_page_non_numeric", "?per_page=bad"},
+			{"per_page_zero", "?per_page=0"},
+			{"per_page_negative", "?per_page=-5"},
+		} {
+			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
+				status, body := oauthRequest(t, srv, "GET", endpoint+tc.query, access, "")
+				if status != 400 || body["success"] != false {
+					t.Fatalf("GET %s%s: got HTTP %d body=%v, want HTTP 400 with success=false", endpoint, tc.query, status, body)
+				}
+			})
+		}
+	}
+}
