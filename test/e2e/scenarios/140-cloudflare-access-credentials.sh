@@ -311,7 +311,7 @@ jq -e '
   and (.missing_scopes | index("zone-access.write") == null)
 ' <<<"$step2_json" >/dev/null || die "step 2 JSON preview unexpected" "$step2_json"
 [ ! -e "$work/browser.events" ] || die "step 2 preview opened browser"
-after_preview_creates=$(curl_local -fsS "http://$addr/_fake/calls" | jq --argjson n "$before_calls" '[.[$n:][] | select(.operation=="tokens_create")] | length')
+after_preview_creates=$(curl_local -fsS "http://$addr/_fake/calls" | jq --argjson n "$before_calls" '[.[$n:][] | select(.Operation=="tokens_create")] | length') || die "count preview creates"
 [ "$after_preview_creates" -eq 0 ] || die "step 2 preview created tokens"
 pass "step 2: protected image + Compose overlay previews precisely the two account-wide Access additions"
 
@@ -346,9 +346,9 @@ jq -e --arg acct "com.cloudflare.api.account.$acct_id" '
 # Confirm old token was deleted ONLY AFTER candidate verify + Access checks succeeded.
 step4_calls=$(curl_local -fsS "http://$addr/_fake/calls") || die "read step 4 calls"
 jq -e --arg old "$token1_id" --arg new "$token2_id" '
-  (map(.operation=="tokens_delete" and .token_id==$old) | index(true)) as $del
-  | (map(.operation=="tokens_verify" and .token_id==$new and .status==200) | index(true)) as $ver
-  | (map(.operation=="access_apps" and .status==200) | index(true)) as $acc
+  (map(.Operation=="tokens_delete" and .TokenID==$old) | index(true)) as $del
+  | (map(.Operation=="tokens_verify" and .TokenID==$new and .Status==200) | index(true)) as $ver
+  | (map(.Operation=="access_apps" and .Status==200) | index(true)) as $acc
   | ($del != null and $ver != null and $acc != null and $ver < $del and $acc < $del)
 ' <<<"$step4_calls" >/dev/null || die "old token was not deleted after candidate verify and Access checks" "$step4_calls"
 
