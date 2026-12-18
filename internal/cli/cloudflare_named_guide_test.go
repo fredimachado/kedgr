@@ -42,7 +42,6 @@ func TestCloudflareNamedSecretInputCompatibility(t *testing.T) {
 				name = "OTHER_TOKEN"
 			case "existing", "managed":
 				f.inventory = `[{"name":"CF_TOKEN"}]`
-				wantInventory = 2 // Eligibility checks once; the unchanged legacy flow checks again.
 			case "redirected-output":
 				cloudflareIsTTY = func(v any) bool { return v == os.Stdin }
 			case "ci":
@@ -69,7 +68,6 @@ func TestCloudflareNamedSecretInputCompatibility(t *testing.T) {
 				lines = []string{"2", "manual-token"}
 				wantChoice = true
 				wantReads = 2
-				wantInventory = 2
 			case "sign-in":
 				lines = []string{"1"}
 				wantChoice = true
@@ -138,7 +136,11 @@ func TestCloudflareNamedSecretInputCompatibility(t *testing.T) {
 				t.Fatal("legacy or deferred input accessed OAuth")
 			}
 			if mode == "managed" {
-				for _, hint := range []string{"secret is a managed Cloudflare credential", "kedgr cloudflare rotate", "kedgr cloudflare disconnect"} {
+				for _, hint := range []string{
+					"secret is a managed Cloudflare credential",
+					"If this is a managed Cloudflare credential, use kedgr cloudflare rotate to replace it.",
+					"To manage it by hand instead, first remove its ingress dependencies, then use kedgr cloudflare disconnect (it refuses while ingress still depends on it), and then set the secret.",
+				} {
 					if !strings.Contains(text, hint) {
 						t.Fatalf("managed-name guidance lost %q: %s", hint, text)
 					}

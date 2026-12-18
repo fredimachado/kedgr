@@ -1184,8 +1184,16 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			body = imp
 		} else if len(f.pos) == 2 && (f.pos[0] == "set" || f.pos[0] == "delete" || f.pos[0] == "rm") {
 			if f.pos[0] == "set" {
+				var inventory []storedSecret
+				inventoryLoaded := false
 				stored := func() ([]storedSecret, bool) {
-					return storedSecrets(ctx, client, agentURL(u, prefix, "secrets"), token, out, errout, !f.json)
+					if inventoryLoaded {
+						return inventory, true
+					}
+					var ok bool
+					inventory, ok = storedSecrets(ctx, client, agentURL(u, prefix, "secrets"), token, out, errout, !f.json)
+					inventoryLoaded = ok
+					return inventory, ok
 				}
 				if handled, code := guideNamedCloudflareCredential(ctx, f, target, stored, out, errout); handled {
 					return code
@@ -1423,7 +1431,8 @@ func sendCommand(ctx context.Context, client *http.Client, base *url.URL, prefix
 		if cmd == "secret" && len(f.pos) == 2 && f.pos[0] == "set" && status == http.StatusConflict {
 			var refusal api.Error
 			if json.Unmarshal(data, &refusal) == nil && refusal.Code == "conflict" {
-				fmt.Fprintln(errout, "For a managed Cloudflare credential, use kedgr cloudflare rotate or kedgr cloudflare disconnect before setting an ordinary secret.")
+				fmt.Fprintln(errout, "If this is a managed Cloudflare credential, use kedgr cloudflare rotate to replace it.")
+				fmt.Fprintln(errout, "To manage it by hand instead, first remove its ingress dependencies, then use kedgr cloudflare disconnect (it refuses while ingress still depends on it), and then set the secret.")
 			}
 		}
 		if status == http.StatusConflict && cmd == "deploy" {
