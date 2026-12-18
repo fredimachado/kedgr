@@ -684,17 +684,18 @@ expect_code "deploy web v1 on adopted-DNS fixture" 0 "$code" "$out"
 out=$("$BIN" ingress apply --project "$adopt_proj" -e adopt --config "$cfg" --manifest-dir "$work/adopt/.kedgr" 2>&1); code=$?
 expect_code "apply ingress adopting pre-existing DNS record" 0 "$code" "$out"
 
-# Fail DNS comment restoration during destroy so adopted DNS cleanup stays outstanding.
+# Fail DNS release during destroy via /_fake/faults (OAuthFake handles managed token dns_records)
+# so adopted DNS cleanup stays outstanding.
 curl_local -f -X POST -H 'Content-Type: application/json' \
-  -d '{"method":"PUT","prefix":"/zones/","status":503}' \
-  "http://$addr/_fake/fail" >/dev/null || die "arm 503 failure on DNS PUT"
+  -d "$(jq -n --arg a "$acct_id" '{operation:"dns_records", account_id:$a, phase:"before", mode:"status", status:503}')" \
+  "http://$addr/_fake/faults" >/dev/null || die "arm 503 failure on dns_records"
 out=$("$BIN" destroy --project "$adopt_proj" -e adopt --config "$cfg" --confirm "$adopt_proj/adopt" --tunnel 2>&1); code=$?
 if [ "$code" -eq 0 ]; then
   fail "destroy with failing adopted DNS release unexpectedly succeeded" "$out"
 else
-  pass "destroy stopped with outstanding adopted DNS cleanup on DNS PUT failure"
+  pass "destroy stopped with outstanding adopted DNS cleanup on dns_records failure"
 fi
-curl_local -f -X DELETE "http://$addr/_fake/fail" >/dev/null || die "clear DNS PUT failure"
+curl_local -f -X DELETE "http://$addr/_fake/faults" >/dev/null || die "clear dns_records fault"
 
 curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before step 7b disconnect"
 d_adopt=$("$CF_CLI_BIN" cloudflare disconnect --context "$adopt_proj/adopt" --config "$cfg" --confirm "$adopt_proj/adopt" --json 2>"$work/d-adopt.err"); code=$?
