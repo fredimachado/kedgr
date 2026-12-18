@@ -1,0 +1,435 @@
+#!/bin/bash
+# 137-cloudflare-connect exercises end-to-end Cloudflare connect across multiple
+# linked contexts and accounts, no-op repeat connects, manual-to-managed migration
+# preserving ingress identities, protected agent-token hold and approval, and
+# post-logout agent independence. (Steps 7-8 reconciliation/orphan checks come in part 2.)
+set -uo pipefail
+. "$(dirname "$0")/../lib.sh"
+. "$RUN/digests.env"
+umask 077
+
+nonce=$(openssl rand -hex 6)
+owner="$FIXTURE_ID.$nonce"
+acct_main="acct-main-$nonce"
+acct_second="acct-sec-$nonce"
+client_id="000000000000000000000000000000a1"
+shop_proj="${PROJECT}-s"
+blog_proj="${PROJECT}-b"
+api_proj="${PROJECT}-a"
+prot_proj="${PROJECT}-p"
+app="web"
+service="$PROJECT-$ENVN-$app-main"
+connector="$PROJECT-$ENVN-ingress-connector"
+repo="$REG/$PROJECT-$ENVN-cfconn-$nonce/cloudflared"
+tag="$repo:fake"
+
+work=$(mktemp -d "$RUN/cf-connect.XXXXXX") || exit 1
+empty_dir="$work/empty"
+mkdir -p "$empty_dir" || exit 1
+manual_file="$work/manual-token"
+cf_pid="$RUN/fakecloudflare-137.pid"
+cf_log="$LOG/fakecloudflare-137.log"
+
+login_pid=""
+fake_started=""
+agent_changed=""
+state_moved=""
+web_deployed=""
+ingress_applied=""
+image_imported=""
+
+die() { fail "$1" "${2:-}"; finish; }
+
+connector_tasks_gone() {
+  local inventory
+  inventory=$(container_image_inventory) &&
+    jq -e --arg image "$1" 'all(.[]; .ImageID != $image)' <<<"$inventory" >/dev/null
+}
+
+cleanup() {
+  local code=$? out image
+  if [ -n "$login_pid" ] && kill -0 "$login_pid" 2>/dev/null; then
+    kill -TERM "$login_pid" 2>/dev/null || :
+    wait "$login_pid" 2>/dev/null || :
+  fi
+  if [ -n "$ingress_applied" ]; then
+    base_manifest | write_manifest >/dev/null 2>&1 || :
+    adm ingress apply --manifest-dir "$MAN" >/dev/null 2>&1 || :
+  fi
+  if [ -n "$web_deployed" ]; then
+    adm remove "$app" >/dev/null 2>&1 || :
+  fi
+  if [ -n "$state_moved" ] && [ -d "$RUN/state.live" ]; then
+    stop_agent >/dev/null 2>&1 || :
+    rm -rf "$RUN/state"
+    mv "$RUN/state.live" "$RUN/state" || :
+  fi
+  if [ -n "$fake_started" ]; then
+    stop_proc "$cf_pid" "$CF_BIN" || :
+  fi
+  if [ -n "$agent_changed" ]; then
+    stop_agent >/dev/null 2>&1 || :
+    write_agent_config >/dev/null 2>&1 || :
+    start_agent >/dev/null 2>&1 || :
+  fi
+  if [ -n "$image_imported" ]; then
+    if out=$(d image inspect "$tag" 2>/dev/null) &&
+       image=$(jq -er --arg owner "$owner" '.[0] | select(.Config.Labels["kedgr.e2e.cfconnect"] == $owner) | .Id' <<<"$out" 2>/dev/null); then
+      if wait_for 'connector task containers removed' connector_tasks_gone "$image"; then
+        d image rm "$tag" >/dev/null 2>&1 || :
+      fi
+    fi
+  fi
+  rm -rf "$work"
+  exit "$code"
+}
+trap cleanup EXIT
+
+# 1. Start the real single-node Swarm agent, fake Cloudflare, and fake connector
+#    using scenario 100's image import and ownership checks.
+refuse_existing_fixture_name service "$service" || die "reserve web service name"
+refuse_existing_fixture_name service "$connector" || die "reserve connector service name"
+images=$(d images --format '{{.Repository}}:{{.Tag}}') || die "list existing images"
+if grep -Fxq -- "$tag" <<<"$images"; then die "reserve connector image tag" "$tag already exists"; fi
+
+mkdir -p "$work/stage/usr/local/bin" || die "create connector stage dir"
+install -m 755 "$CFD_BIN" "$work/stage/usr/local/bin/cloudflared" || die "install fake cloudflared"
+tar -C "$work/stage" -cf "$work/connector.tar" usr/local/bin/cloudflared || die "pack connector tar"
+d import --change 'ENTRYPOINT ["cloudflared"]' \
+  --change 'ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+  --change "LABEL kedgr.e2e.cfconnect=$owner" "$work/connector.tar" "$tag" >/dev/null || die "import connector image"
+image_imported=1
+d push "$tag" >"$LOG/cfconnect-137-push.log" || die "push connector image"
+pinned=$(d image inspect "$tag" | jq -er --arg prefix "$repo@sha256:" \
+  '.[0].RepoDigests | map(select(startswith($prefix))) | select(length == 1) | .[0]') || die "read pinned connector digest"
+
+(umask 077; openssl rand -hex 24 >"$manual_file") || die "create manual fake token"
+spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$acct_main" -token-file "$manual_file" -zones migrate.example.com
+fake_started=1
+serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
+wait_for "connect fake ready" grep -Eq "$serving" "$cf_log" || die "start connect fake"
+addr=$(sed -En "s/$serving/\1/p" "$cf_log" | head -n 1)
+[ -n "$addr" ] || die "read connect fake address"
+
+cloudflare_oauth_runtime "http://$addr" files "http://127.0.0.1:0/oauth/callback" || die "configure connect OAuth runtime"
+
+# Configure isolated environments on the single-node Swarm agent alongside the main environment.
+stop_agent || die "stop agent before configuring isolated environments"
+cp -a "$RUN/state" "$RUN/state.live" || die "backup live state"
+state_moved=1
+
+export KEDGR_CF137_SHOP_TOKEN=$(openssl rand -hex 24)
+export KEDGR_CF137_BLOG_TOKEN=$(openssl rand -hex 24)
+export KEDGR_CF137_API_TOKEN=$(openssl rand -hex 24)
+export KEDGR_CF137_PROT_HUMAN=$(openssl rand -hex 24)
+export KEDGR_CF137_PROT_AGENT=$(openssl rand -hex 24)
+
+sha256_hex() { printf '%s' "$1" | sha256sum | awk '{print $1}'; }
+shop_hash=$(sha256_hex "$KEDGR_CF137_SHOP_TOKEN")
+blog_hash=$(sha256_hex "$KEDGR_CF137_BLOG_TOKEN")
+api_hash=$(sha256_hex "$KEDGR_CF137_API_TOKEN")
+prot_human_hash=$(sha256_hex "$KEDGR_CF137_PROT_HUMAN")
+prot_agent_hash=$(sha256_hex "$KEDGR_CF137_PROT_AGENT")
+
+for sub in shop blog api prot; do
+  mkdir -p "$work/state-$sub" || die "mkdir state-$sub"
+  openssl rand 32 >"$work/key-$sub" || die "generate key-$sub"
+  chmod 600 "$work/key-$sub"
+done
+
+agent_changed=1
+jq --arg url "http://$addr/client/v4" \
+  --arg sp "$shop_proj" --arg sh "$shop_hash" --arg sd "$work/state-shop" --arg sk "$work/key-shop" \
+  --arg bp "$blog_proj" --arg bh "$blog_hash" --arg bd "$work/state-blog" --arg bk "$work/key-blog" \
+  --arg ap "$api_proj" --arg ah "$api_hash" --arg ad "$work/state-api" --arg ak "$work/key-api" \
+  --arg pp "$prot_proj" --arg ph "$prot_human_hash" --arg pa "$prot_agent_hash" --arg pd "$work/state-prot" --arg pk "$work/key-prot" '
+  .cloudflare_api_url = $url |
+  .environments += [
+    {project:$sp, environment:"prod", state_dir:$sd, key_file:$sk, tokens:[{name:"admin", sha256:$sh, scope:"admin"}]},
+    {project:$bp, environment:"prod", state_dir:$bd, key_file:$bk, tokens:[{name:"admin", sha256:$bh, scope:"admin"}]},
+    {project:$ap, environment:"staging", state_dir:$ad, key_file:$ak, tokens:[{name:"admin", sha256:$ah, scope:"admin"}]},
+    {project:$pp, environment:"prot", protected:true, state_dir:$pd, key_file:$pk, tokens:[
+      {name:"human", sha256:$ph, scope:"admin"},
+      {name:"bot", sha256:$pa, scope:"admin", agent:true}
+    ]}
+  ]
+' "$RUN/agent.json" >"$RUN/agent.json.new" || die "update agent.json"
+chmod 600 "$RUN/agent.json.new"
+mv -f "$RUN/agent.json.new" "$RUN/agent.json"
+start_agent >/dev/null || die "start agent with multi-environment config"
+pass "agent running with isolated environments and fake Cloudflare"
+
+# 2. Prepare linked contexts across isolated agent targets, multiple accounts and zones,
+#    and complete one browser-free OAuth login.
+agent_url=$(jq -er --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].environments[$e].url' "$RUN/admin.json") || die "read agent URL"
+main_token_env=$(jq -er --arg p "$PROJECT" --arg e "$ENVN" '.projects[$p].environments[$e].token_env' "$RUN/admin.json") || die "read main token env"
+
+cfg="$work/config.json"
+cfg_bot="$work/config-bot.json"
+jq -n --arg mp "$PROJECT" --arg me "$ENVN" --arg mte "$main_token_env" \
+  --arg sp "$shop_proj" --arg bp "$blog_proj" --arg ap "$api_proj" --arg pp "$prot_proj" --arg u "$agent_url" '{
+  projects: {
+    ($mp): {environments: {($me): {url: $u, token_env: $mte}}},
+    ($sp): {environments: {"prod": {url: $u, token_env: "KEDGR_CF137_SHOP_TOKEN"}}},
+    ($bp): {environments: {"prod": {url: $u, token_env: "KEDGR_CF137_BLOG_TOKEN"}}},
+    ($ap): {environments: {"staging": {url: $u, token_env: "KEDGR_CF137_API_TOKEN"}}},
+    ($pp): {environments: {"prot": {url: $u, token_env: "KEDGR_CF137_PROT_HUMAN"}}}
+  }
+}' >"$cfg" || die "write CLI config"
+jq -n --arg pp "$prot_proj" --arg u "$agent_url" '{
+  projects: {
+    ($pp): {environments: {"prot": {url: $u, token_env: "KEDGR_CF137_PROT_AGENT"}}}
+  }
+}' >"$cfg_bot" || die "write bot CLI config"
+
+write_env_checkout() {
+  local dir=$1 proj=$2 acct=$3 host=$4
+  mkdir -p "$dir/.kedgr" || return 1
+  cat <<YML >"$dir/.kedgr/kedgr.yml"
+project: $proj
+network: $NETWORK
+ingress:
+  cloudflare:
+    account_id: $acct
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: $proj-tun-$nonce
+    image: $pinned
+apps:
+  $app:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        port: 80
+        health: {test: ["CMD", "true"], interval: 2s, timeout: 2s, start_period: 1s, retries: 3}
+        hostnames:
+          - $host
+YML
+}
+
+write_env_checkout "$work/shop" "$shop_proj" "$acct_main" "shop.example.com" || die "write shop checkout"
+write_env_checkout "$work/blog" "$blog_proj" "$acct_main" "blog.blog.test" || die "write blog checkout"
+write_env_checkout "$work/api" "$api_proj" "$acct_second" "api.other.test" || die "write api checkout"
+write_env_checkout "$work/prot" "$prot_proj" "$acct_second" "prot.other.test" || die "write prot checkout"
+
+for pair in "shop:$cfg" "blog:$cfg" "api:$cfg" "prot:$cfg" "prot:$cfg_bot"; do
+  name=${pair%%:*}
+  cfile=${pair#*:}
+  out=$("$CF_CLI_BIN" context link --config "$cfile" --manifest-dir "$work/$name" 2>&1); code=$?
+  expect_code "link $name checkout" 0 "$code" "$out"
+done
+
+"$CF_CLI_BIN" cloudflare login --permissions dns --no-browser --json >"$work/login.out" 2>"$work/login.err" </dev/null &
+login_pid=$!
+wait_for "connect login start link" grep -Eq 'http://127\.0\.0\.1:[0-9]+/oauth/start/' "$work/login.err" || die "capture connect start link"
+start=$(grep -Eo 'http://127\.0\.0\.1:[0-9]+/oauth/start/[A-Za-z0-9_-]+' "$work/login.err" | head -n 1)
+cb_host=${start#http://}; cb_host=${cb_host%%/*}
+payload=$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback" --arg a1 "$acct_main" --arg a2 "$acct_second" '{
+  client_id: $cid,
+  grant_id: "grant-137",
+  redirect_uri: $cb,
+  scopes: ["account-settings.read","zone.read","account-api-tokens.write","argotunnel.write","dns.write","offline_access"],
+  accounts: [$a1, $a2],
+  account_fixtures: [{id: $a1, name: "Main account"}, {id: $a2, name: "Second account"}],
+  zone_fixtures: [
+    {account_id: $a1, name: "example.com"},
+    {account_id: $a1, name: "blog.test"},
+    {account_id: $a2, name: "other.test"}
+  ]
+}') || die "build connect fixtures"
+curl_local -f -X POST -H 'Content-Type: application/json' -d "$payload" "http://$addr/_fake/oauth" >/dev/null || die "seed connect fixtures"
+location() { curl_local -o /dev/null -D - "$1" | tr -d '\r' | sed -En 's/^[Ll]ocation: (.*)$/\1/p' | head -n 1; }
+authorize=$(location "$start") || die "open connect start link"
+callback=$(location "$authorize") || die "authorize connect login"
+curl_local -f "$callback" >/dev/null || die "complete connect callback"
+wait "$login_pid"; code=$?; login_pid=""
+expect_code "single headless OAuth login succeeds" 0 "$code" "$(cat "$work/login.out")"
+
+# 3. From an empty directory connect shop/prod, blog/prod and api/staging.
+#    Inspect three different child IDs, one authorization and exact policies.
+cd "$empty_dir" || die "enter empty directory"
+for ctx in "$shop_proj/prod" "$blog_proj/prod" "$api_proj/staging"; do
+  out=$("$CF_CLI_BIN" cloudflare connect --context "$ctx" --config "$cfg" --confirm "$ctx" --json 2>"$work/conn.err"); code=$?
+  expect_code "connect $ctx succeeds" 0 "$code" "$out$(cat "$work/conn.err")"
+  if jq -e '.outcome_state == "connected" and .credential_installed == true and .credential_confirmed == true' <<<"$out" >/dev/null; then
+    pass "connect $ctx confirmed installation"
+  else
+    fail "connect $ctx outcome" "$out"
+  fi
+done
+
+st_shop=$("$CF_CLI_BIN" cloudflare status --context "$shop_proj/prod" --config "$cfg" --json) || die "status shop"
+st_blog=$("$CF_CLI_BIN" cloudflare status --context "$blog_proj/prod" --config "$cfg" --json) || die "status blog"
+st_api=$("$CF_CLI_BIN" cloudflare status --context "$api_proj/staging" --config "$cfg" --json) || die "status api"
+id_shop=$(jq -er '.current.id' <<<"$st_shop") || die "shop child ID"
+id_blog=$(jq -er '.current.id' <<<"$st_blog") || die "blog child ID"
+id_api=$(jq -er '.current.id' <<<"$st_api") || die "api child ID"
+if [ "$id_shop" != "$id_blog" ] && [ "$id_shop" != "$id_api" ] && [ "$id_blog" != "$id_api" ]; then
+  pass "three connected environments received three distinct child token IDs"
+else
+  fail "child token IDs must be distinct" "shop=$id_shop blog=$id_blog api=$id_api"
+fi
+if jq -e --arg a "$acct_main" '.mode=="managed" and .current.account_id==$a and (.current.zone_ids|length==1)' <<<"$st_shop" >/dev/null &&
+   jq -e --arg a "$acct_main" '.mode=="managed" and .current.account_id==$a and (.current.zone_ids|length==1)' <<<"$st_blog" >/dev/null &&
+   jq -e --arg a "$acct_second" '.mode=="managed" and .current.account_id==$a and (.current.zone_ids|length==1)' <<<"$st_api" >/dev/null; then
+  pass "each environment status carries exact account and single-zone policy"
+else
+  fail "environment policy check" "$st_shop $st_blog $st_api"
+fi
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after 3 connects"
+if jq -e '([.[] | select(.Operation == "authorize")] | length == 1) and ([.[] | select(.Operation == "tokens_create")] | length == 3)' <<<"$calls" >/dev/null; then
+  pass "three connects used one OAuth authorization and three token creations"
+else
+  fail "call counts after 3 connects" "$calls"
+fi
+
+# 4. Repeat every connection; assert no additional token POSTs.
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before repeats"
+for ctx in "$shop_proj/prod" "$blog_proj/prod" "$api_proj/staging"; do
+  out=$("$CF_CLI_BIN" cloudflare connect --context "$ctx" --config "$cfg" --confirm "$ctx" --json 2>"$work/repeat.err"); code=$?
+  expect_code "repeat connect $ctx is no-op" 0 "$code" "$out$(cat "$work/repeat.err")"
+  if jq -e '.outcome_state == "noop" and .credential_confirmed == true' <<<"$out" >/dev/null; then
+    pass "repeat connect $ctx reported noop"
+  else
+    fail "repeat connect $ctx outcome" "$out"
+  fi
+done
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after repeats"
+if jq -e '[.[] | select(.Operation == "tokens_create" or .Operation == "tokens_delete")] | length == 0' <<<"$calls" >/dev/null; then
+  pass "repeat connections sent zero additional token POSTs or DELETEs"
+else
+  fail "repeat connections mutated tokens" "$calls"
+fi
+
+# 5. Apply ingress on a preexisting manual environment, record tunnel/DNS/connector/app
+#    identities, migrate to a managed credential, and verify all identities match.
+cat <<YML | write_manifest
+project: $PROJECT
+network: $NETWORK
+ingress:
+  cloudflare:
+    account_id: $acct_main
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: $PROJECT-$ENVN-mig-$nonce
+    image: $pinned
+apps:
+  $app:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        port: 80
+        health: {test: ["CMD", "true"], interval: 2s, timeout: 2s, start_period: 1s, retries: 3}
+        hostnames:
+          - app.migrate.example.com
+YML
+
+out=$(adm secret set CF_TOKEN <"$manual_file" 2>&1); code=$?
+expect_code "seed preexisting manual CF_TOKEN" 0 "$code" "$out"
+web_deployed=1
+out=$(adm deploy "$app" --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "deploy web v1 before migration" 0 "$code" "$out"
+ingress_applied=1
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "apply ingress with manual CF_TOKEN" 0 "$code" "$out"
+
+out=$("$CF_CLI_BIN" context link --config "$cfg" --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "link manual migration checkout" 0 "$code" "$out"
+
+ing_before=$(adm ingress status --json) || die "ingress status before migration"
+fake_before=$(curl_local -f "http://$addr/_fake/state") || die "fake state before migration"
+tun_id_before=$(jq -er '.tunnel.id' <<<"$ing_before") || die "tunnel ID before"
+tun_name_before=$(jq -er '.tunnel.name' <<<"$ing_before") || die "tunnel name before"
+dns_id_before=$(jq -er '.records["migrate.example.com"][] | select(.name == "app.migrate.example.com") | .id' <<<"$fake_before") || die "DNS record ID before"
+conn_svc_before=$(d service inspect "$connector" --format '{{.ID}}') || die "connector service ID before"
+app_svc_before=$(d service inspect "$service" --format '{{.ID}}') || die "app service ID before"
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before migration"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$PROJECT/$ENVN" --config "$cfg" --confirm "$PROJECT/$ENVN" --json 2>"$work/mig.err"); code=$?
+expect_code "manual-to-managed migration succeeds" 0 "$code" "$out$(cat "$work/mig.err")"
+if jq -e '.outcome_state == "connected" and .outcome_action == "migrate" and .external_token_left_alone == true and .credential_confirmed == true' <<<"$out" >/dev/null; then
+  pass "migration confirmed and left external token alone"
+else
+  fail "migration outcome JSON" "$out"
+fi
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after migration"
+if jq -e '[.[] | select(.Operation == "tokens_delete")] | length == 0' <<<"$calls" >/dev/null; then
+  pass "migration deleted zero external provider tokens"
+else
+  fail "migration deleted a token" "$calls"
+fi
+
+ing_after=$(adm ingress status --json) || die "ingress status after migration"
+fake_after=$(curl_local -f "http://$addr/_fake/state") || die "fake state after migration"
+expect_eq "tunnel ID preserved across migration" "$tun_id_before" "$(jq -er '.tunnel.id' <<<"$ing_after")"
+expect_eq "tunnel name preserved across migration" "$tun_name_before" "$(jq -er '.tunnel.name' <<<"$ing_after")"
+expect_eq "DNS record ID preserved across migration" "$dns_id_before" "$(jq -er '.records["migrate.example.com"][] | select(.name == "app.migrate.example.com") | .id' <<<"$fake_after")"
+expect_eq "connector service ID preserved across migration" "$conn_svc_before" "$(d service inspect "$connector" --format '{{.ID}}')"
+expect_eq "app service ID preserved across migration" "$app_svc_before" "$(d service inspect "$service" --format '{{.ID}}')"
+
+# 6. Use a protected agent token for first connection: verify one held installation,
+#    approve it, and establish success through status with no second write.
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before protected hold"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$prot_proj/prot" --config "$cfg_bot" --confirm "$prot_proj/prot" --json 2>"$work/held.err"); code=$?
+expect_code "protected agent-token connect returns exitHeld (3)" 3 "$code" "$out$(cat "$work/held.err")"
+approval_id=$(jq -er '.held_approval_id' <<<"$out") || die "read held approval ID"
+[ -n "$approval_id" ] || die "non-empty approval ID"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after hold"
+if jq -e '([.[] | select(.Operation == "tokens_create")] | length == 1) and ([.[] | select(.Operation == "tokens_delete")] | length == 0)' <<<"$calls" >/dev/null; then
+  pass "held protected connect created one token and deleted none"
+else
+  fail "calls after held connect" "$calls"
+fi
+
+out=$("$BIN" approve "$approval_id" --project "$prot_proj" -e prot --config "$cfg" 2>&1); code=$?
+expect_code "human admin approves held Cloudflare installation" 0 "$code" "$out"
+
+st_prot=$("$CF_CLI_BIN" cloudflare status --context "$prot_proj/prot" --config "$cfg" --json 2>"$work/prot-st.err"); code=$?
+expect_code "protected status after approval succeeds" 0 "$code" "$st_prot$(cat "$work/prot-st.err")"
+if jq -e '.mode == "managed" and .revision == 1 and .current != null and (.checks | length >= 3) and all(.checks[]; .state == "ok")' <<<"$st_prot" >/dev/null; then
+  pass "approved installation verified healthy through status"
+else
+  fail "protected status after approval" "$st_prot"
+fi
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after approval"
+if jq -e '[.[] | select(.Operation == "tokens_create")] | length == 1' <<<"$calls" >/dev/null; then
+  pass "approval completed installation with zero second token creation"
+else
+  fail "unexpected extra token creation after approval" "$calls"
+fi
+
+# 7-8. Interrupted create/transfer --resume reconciliation and orphan safety checks
+#      will be added here in Slice B6 part 2.
+
+# 9. Log out locally and perform a deployment and ingress operation through the ordinary agent.
+#    Observe continued service, working connector, and zero OAuth requests from the agent.
+out=$("$CF_CLI_BIN" cloudflare logout --json 2>"$work/logout.err"); code=$?
+expect_code "local Cloudflare logout succeeds" 0 "$code" "$out$(cat "$work/logout.err")"
+st_local=$("$CF_CLI_BIN" cloudflare status --json) || die "local status after logout"
+if jq -e '.state == "signed_out"' <<<"$st_local" >/dev/null; then
+  pass "local session is signed out"
+else
+  fail "expected signed_out after logout" "$st_local"
+fi
+
+curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before post-logout ops"
+out=$(adm deploy "$app" --version "$WEB_V2_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "deploy v2 after local OAuth logout succeeds" 0 "$code" "$out"
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "ingress apply after local OAuth logout succeeds" 0 "$code" "$out"
+ing_post=$(adm ingress status --json) || die "ingress status after logout"
+if jq -e '.configured == true and .tunnel != null and (.connector | length > 0) and (.connector[0].running >= 1)' <<<"$ing_post" >/dev/null; then
+  pass "connector and managed ingress continue working after local OAuth logout"
+else
+  fail "post-logout ingress status" "$ing_post"
+fi
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after post-logout ops"
+if jq -e '[.[] | select(.Operation == "authorize" or .Operation == "exchange" or .Operation == "refresh" or .Operation == "revoke")] | length == 0' <<<"$calls" >/dev/null; then
+  pass "ordinary agent made zero OAuth requests during post-logout deploy and ingress apply"
+else
+  fail "agent made unexpected OAuth requests" "$calls"
+fi
+
+finish
