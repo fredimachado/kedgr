@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -27,6 +28,53 @@ const (
 	cloudflareAttemptPhaseHeld    = "held"
 	cloudflareAttemptPhaseInstall = "installing"
 )
+
+var cloudflareSyncDir = syncAttemptDir
+
+func syncAttemptDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if err = d.Sync(); err != nil && runtime.GOOS != "windows" {
+		return err
+	}
+	return nil
+}
+
+func ensureAttemptDir(dir string) error {
+	clean := filepath.Clean(dir)
+	var missing []string
+	cur := clean
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("stat Cloudflare attempt directory: %w", err)
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(clean, 0700); err != nil {
+		return fmt.Errorf("create Cloudflare attempt directory: %w", err)
+	}
+	// Sync each parent directory that gained a new directory entry.
+	for i := len(missing) - 1; i >= 0; i-- {
+		parent := filepath.Dir(missing[i])
+		if err := cloudflareSyncDir(parent); err != nil {
+			return fmt.Errorf("sync Cloudflare attempt parent directory: %w", err)
+		}
+	}
+	return nil
+}
 
 type cloudflareAttempt struct {
 	Version              int
@@ -162,8 +210,8 @@ func writeCloudflareAttempt(dir string, attempt cloudflareAttempt) error {
 	if attempt.TargetKey == "" || attempt.Project == "" || attempt.Environment == "" {
 		return errors.New("Cloudflare attempt requires target identity")
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create Cloudflare attempt directory: %w", err)
+	if err := ensureAttemptDir(dir); err != nil {
+		return err
 	}
 	data, err := json.MarshalIndent(attempt, "", "  ")
 	if err != nil {
@@ -202,6 +250,9 @@ func writeCloudflareAttempt(dir string, attempt cloudflareAttempt) error {
 		return fmt.Errorf("save Cloudflare attempt: %w", err)
 	}
 	cleanupTmp = false
+	if err := cloudflareSyncDir(dir); err != nil {
+		return fmt.Errorf("sync Cloudflare attempt directory: %w", err)
+	}
 	return nil
 }
 

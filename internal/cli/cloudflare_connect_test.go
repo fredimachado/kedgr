@@ -700,3 +700,58 @@ func TestConnectRefusesManagedReplacementAndLostAnswerRecovers(t *testing.T) {
 		}
 	})
 }
+
+func TestWriteCloudflareAttemptSyncsDirectoryAndBlocksCreate(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+
+	// 1. Directory sync failure during pre-POST attempt save must prevent any tokens_create POST.
+	oldSync := cloudflareSyncDir
+	t.Cleanup(func() { cloudflareSyncDir = oldSync })
+	var synced []string
+	cloudflareSyncDir = func(dir string) error {
+		synced = append(synced, dir)
+		return errors.New("dir sync failed")
+	}
+
+	beforeCalls := len(fake.Calls())
+	var out, errs bytes.Buffer
+	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+	if code != 1 {
+		t.Fatalf("dir sync failure exit=%d, want 1", code)
+	}
+	if len(synced) == 0 {
+		t.Fatal("writeCloudflareAttempt never synced the attempt directory")
+	}
+	for _, call := range fake.Calls()[beforeCalls:] {
+		if call.Operation == "tokens_create" {
+			t.Fatal("tokens_create POST was sent despite attempt directory sync failure")
+		}
+	}
+
+	// 2. Successful attempt write syncs both newly created parent and the containing directory after rename.
+	synced = nil
+	cloudflareSyncDir = func(dir string) error {
+		synced = append(synced, dir)
+		return nil
+	}
+	root := t.TempDir()
+	attemptDir := filepath.Join(root, "attempts", "target-key-1")
+	err := writeCloudflareAttempt(attemptDir, cloudflareAttempt{
+		Version:     cloudflareAttemptVersion,
+		ID:          "0123456789abcdef0123456789abcdef",
+		Action:      "create",
+		Phase:       cloudflareAttemptPhaseInit,
+		TargetKey:   "target-key-1",
+		Project:     "shop",
+		Environment: "prod",
+	})
+	if err != nil {
+		t.Fatalf("writeCloudflareAttempt: %v", err)
+	}
+	if len(synced) < 2 || synced[len(synced)-1] != attemptDir {
+		t.Fatalf("expected parent and attempt directory synced, got %v", synced)
+	}
+}
