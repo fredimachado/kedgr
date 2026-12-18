@@ -224,7 +224,8 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 	// revision before proposing orphan cleanup.
 	preInstallPhase := attempt.Phase == cloudflareAttemptPhaseInit ||
 		attempt.Phase == cloudflareAttemptPhaseUncertain ||
-		attempt.Phase == cloudflareAttemptPhaseCreated
+		attempt.Phase == cloudflareAttemptPhaseCreated ||
+		attempt.Phase == cloudflareAttemptPhaseInstallRefused
 	if !preInstallPhase && !terminalApproval && status.Revision <= attempt.ExpectedRevision {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "uncertain", fmt.Sprintf("installation outcome for %s is still uncertain at revision %d; inspect %s and Cloudflare account %s before retrying %s", wantConfirm, status.Revision, wantConfirm, attempt.AccountID, resumeCmd), cloudflareOutcome{ApprovalID: attempt.ApprovalID}),
 			errors.New("installation outcome is uncertain: agent revision is unchanged and no terminal approval decision was found")

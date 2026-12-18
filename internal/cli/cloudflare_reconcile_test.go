@@ -2079,3 +2079,146 @@ func TestConnectReconcileIgnoresUnrelatedSecretGenerateApprovals(t *testing.T) {
 		t.Fatalf("resume deleted=%v, want [%s]", deletes, tokID)
 	}
 }
+
+func TestCloudflareInstallRefusalAllowsOrphanCleanupAndRetry(t *testing.T) {
+	refusalCases := []struct {
+		name   string
+		status int
+		body   api.Error
+	}{
+		{
+			name:   "409 environment lock conflict",
+			status: http.StatusConflict,
+			body:   api.Error{Code: "conflict", Message: "environment locked"},
+		},
+		{
+			name:   "503 agent candidate precheck unavailable",
+			status: http.StatusServiceUnavailable,
+			body:   api.Error{Code: "cloudflare_unavailable", Message: "Cloudflare could not verify the candidate token"},
+		},
+	}
+
+	for _, tc := range refusalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+				f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+			})
+
+			var refusedTokenID string
+			agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
+				if req.Cloudflare != nil && req.Cloudflare.Candidate != nil {
+					refusedTokenID = req.Cloudflare.Candidate.ID
+				}
+				b, _ := json.Marshal(tc.body)
+				return tc.status, b
+			}
+
+			var out, errs bytes.Buffer
+			code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+			if code != 1 {
+				t.Fatalf("refused install exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+			}
+			if refusedTokenID == "" {
+				t.Fatalf("expected created candidate token ID before refusal")
+			}
+
+			// Resume without --confirm reports the proven orphan and requires explicit recovery consent.
+			beforeDeletes := len(fake.Calls())
+			out.Reset()
+			errs.Reset()
+			code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--json"}, &out, &errs)
+			if code != 1 {
+				t.Fatalf("unconfirmed resume exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+			}
+			var unconf cloudflareConnectOutcomeJSON
+			if err := json.Unmarshal(out.Bytes(), &unconf); err != nil {
+				t.Fatalf("decode unconfirmed resume JSON: %v\n%s", err, out.String())
+			}
+			if unconf.OutcomeState != "unconfirmed" || !strings.Contains(unconf.RecoveryGuidance, refusedTokenID) {
+				t.Fatalf("expected unconfirmed orphan cleanup naming %s, got %+v", refusedTokenID, unconf)
+			}
+			if deletes := deletedTokenIDs(fake.Calls()[beforeDeletes:]); len(deletes) != 0 {
+				t.Fatalf("unconfirmed resume deleted tokens: %v", deletes)
+			}
+
+			// Confirmed --resume cleans up the proven orphan token.
+			out.Reset()
+			errs.Reset()
+			code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+			if code != 0 || errs.Len() != 0 {
+				t.Fatalf("confirmed resume cleanup exit=%d err=%q out=%q", code, errs.String(), out.String())
+			}
+			if deletes := deletedTokenIDs(fake.Calls()[beforeDeletes:]); len(deletes) != 1 || deletes[0] != refusedTokenID {
+				t.Fatalf("expected 1 DELETE of orphan %s, got %v", refusedTokenID, deletes)
+			}
+
+			// After cleanup, a fresh connect succeeds cleanly.
+			agent.mu.Lock()
+			agent.installHook = nil
+			agent.mu.Unlock()
+			out.Reset()
+			errs.Reset()
+			code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+			if code != 0 || errs.Len() != 0 {
+				t.Fatalf("fresh connect after cleanup exit=%d err=%q out=%q", code, errs.String(), out.String())
+			}
+			if agent.credential.Mode != "managed" || agent.credential.Current == nil || agent.credential.Current.ID == refusedTokenID {
+				t.Fatalf("expected fresh installed credential, got %+v", agent.credential)
+			}
+		})
+	}
+
+	t.Run("502 readback failure and gateway HTML 503 stay uncertain and never delete on resume", func(t *testing.T) {
+		uncertainCases := []struct {
+			name   string
+			status int
+			raw    []byte
+		}{
+			{
+				name:   "502 cloudflare_readback_failed",
+				status: http.StatusBadGateway,
+				raw:    []byte(`{"error":"cloudflare_readback_failed","message":"post-install verification failed"}`),
+			},
+			{
+				name:   "gateway HTML 503",
+				status: http.StatusServiceUnavailable,
+				raw:    []byte(`<html><body>503 Service Temporarily Unavailable</body></html>`),
+			},
+		}
+		for _, tc := range uncertainCases {
+			t.Run(tc.name, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+					f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+				})
+				agent.installHook = func(_ api.SecretRequest, _ []byte) (int, []byte) {
+					return tc.status, tc.raw
+				}
+
+				var out, errs bytes.Buffer
+				if code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs); code != 1 {
+					t.Fatalf("initial %s exit=%d, want 1", tc.name, code)
+				}
+
+				beforeDeletes := len(fake.Calls())
+				out.Reset()
+				errs.Reset()
+				code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+				if code != 1 {
+					t.Fatalf("%s resume exit=%d, want 1 (out=%q err=%q)", tc.name, code, out.String(), errs.String())
+				}
+				var doc cloudflareConnectOutcomeJSON
+				if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+					t.Fatalf("decode JSON: %v\n%s", err, out.String())
+				}
+				if doc.OutcomeState != "uncertain" {
+					t.Fatalf("%s resume state=%q, want uncertain", tc.name, doc.OutcomeState)
+				}
+				if deletes := deletedTokenIDs(fake.Calls()[beforeDeletes:]); len(deletes) != 0 {
+					t.Fatalf("%s resume deleted tokens: %v", tc.name, deletes)
+				}
+			})
+		}
+	})
+}

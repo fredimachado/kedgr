@@ -473,12 +473,41 @@ func issueAndInstallCloudflareCredential(
 
 	default:
 		installed := false
-		if st, stErr := agentclient.CloudflareCredential(ctx, agentHTTP, target.agent, req.secretName); stErr == nil {
+		st, stErr := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, req.secretName)
+		if stErr == nil {
 			installed = statusMatchesCloudflareInstall(st, target, attempt, issued.Token.ID)
+		}
+		if !installed &&
+			stErr == nil &&
+			isDefiniteAgentInstallRefusal(agentRes.Status, agentRes.Data) &&
+			st.Revision == req.expectedRevision &&
+			(st.Current == nil || st.Current.ID != issued.Token.ID) &&
+			(st.Previous == nil || st.Previous.ID != issued.Token.ID) {
+			attempt.Phase = cloudflareAttemptPhaseInstallRefused
+			if wErr := cloudflareWriteAttempt(attemptDir, attempt); wErr == nil {
+				return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "failed",
+						"run "+resumeCmd+" to clean up unused Cloudflare token "+issued.Token.ID,
+						cloudflareOutcome{}),
+					fmt.Errorf("the agent refused the Cloudflare credential installation (HTTP %d)", agentRes.Status)
+			}
 		}
 		return attempt, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "failed", "run "+resumeCmd+" to reconcile attempt "+attempt.ID, cloudflareOutcome{Installed: installed}),
 			fmt.Errorf("the agent refused the Cloudflare credential installation (HTTP %d)", agentRes.Status)
 	}
+}
+
+func isDefiniteAgentInstallRefusal(status int, body []byte) bool {
+	if status == http.StatusBadGateway || status == http.StatusGatewayTimeout || status < 400 || status >= 600 {
+		return false
+	}
+	var apiErr api.Error
+	if err := strictjson.Unmarshal(body, &apiErr); err != nil {
+		return false
+	}
+	if apiErr.Code == "" || apiErr.Message == "" || apiErr.Code == "cloudflare_readback_failed" {
+		return false
+	}
+	return true
 }
 
 func statusMatchesCloudflareInstall(st api.CloudflareCredentialStatus, target cloudflareTarget, attempt cloudflareAttempt, tokenID string) bool {
