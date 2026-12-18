@@ -254,13 +254,22 @@ func TestIngressReferenceExplainsComposeHostnames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const since = "3.2.0-rc.1"
 	for _, suffix := range []string{"", "[].hostname", "[].service", "[].port"} {
 		path := "apps.<name>.hostnames" + suffix
-		if k, ok := keyAt(path); !ok {
+		k, ok := keyAt(path)
+		if !ok {
 			t.Errorf("%s missing: %+v", path, k)
+			continue
+		}
+		if k.Since != since {
+			t.Errorf("%s Since = %q, want %q", path, k.Since, since)
 		}
 		if !strings.Contains(apps, "hostnames"+suffix) {
 			t.Errorf("docs apps lacks hostnames%s", suffix)
 		}
+	}
+	if !strings.Contains(apps, "Needs 3.2.0-rc.1 or later") {
+		t.Error("docs apps lacks Needs 3.2.0-rc.1 or later for compose hostnames")
 	}
 }

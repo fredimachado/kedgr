@@ -254,7 +254,7 @@ What trips people up:
   an image role uses `hostnames` and `port`. A Compose app uses app-level
   `hostnames` entries with `hostname`, `service` and the container `port`;
   do not add a manual Cloudflare rule for a declared Compose hostname. The
-  Compose keys are unreleased, so both CLI and agent must include them. See
+  Compose keys need Kedgr v3.2.0-rc.1 or later on the CLI and agent. See
   `kedgr docs ingress` and run `kedgr ingress apply -e ENV` to set up the
   environment's connector.
 - **A new key needs `min_version`.** When the manifest uses a key that only a
