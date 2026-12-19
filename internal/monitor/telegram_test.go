@@ -20,7 +20,10 @@ import (
 // testToken is a bot token of the documented shape, made up for these tests.
 const testToken = "123456789:AAFake-token_for_tests"
 
+var productionTelegramURL string
+
 func TestMain(m *testing.M) {
+	productionTelegramURL = DefaultTelegramURL
 	DefaultTelegramURL = "https://" + dialtest.Refused
 	http.DefaultTransport = dialtest.Client().Transport
 	os.Exit(m.Run())
@@ -100,6 +103,17 @@ func TestTelegramUsesTheDefaultBase(t *testing.T) {
 	}
 	if got := rt.last.URL.String(); got != DefaultTelegramURL+"/bot"+testToken+"/sendMessage" {
 		t.Fatalf("default URL %q", got)
+	}
+}
+
+func TestTelegramProductionBase(t *testing.T) {
+	rt := &recordTransport{reply: `{"ok":true}`}
+	tg := &Telegram{BaseURL: productionTelegramURL, Token: testToken, ChatID: "@kedgr_alerts", HTTP: &http.Client{Transport: rt}}
+	if err := tg.Notify(context.Background(), Alert{Text: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := rt.last.URL.String(); got != "https://api.telegram.org/bot"+testToken+"/sendMessage" {
+		t.Fatalf("production URL %q", got)
 	}
 }
 
