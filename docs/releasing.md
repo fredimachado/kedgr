@@ -52,9 +52,11 @@ starting the next. Run commands from the repository root.
 2. Check the release status (Latest for stable releases) and all five
    binaries, `checksums.txt` and `checksums.txt.sig`.
 3. In a temporary folder in WSL, run the [manual installation
-   commands](installation.md#manual-installation). Skip the move to
-   `/usr/local/bin`. Check the checksum and confirm that
-   `./kedgr-linux-amd64 version --json` shows the version and `release: true`.
+   commands](installation.md#manual-installation), substituting the tag being
+   verified for `VERSION` and any other pinned release version; skip the move
+   to `/usr/local/bin`. Check the checksum and confirm that
+   `./kedgr-linux-amd64 version --json` reports that exact tag as `version`
+   and `release: true`.
 4. Verify a downloaded binary with
    `gh attestation verify FILE -R fredimachado/kedgr --signer-workflow fredimachado/kedgr/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z`.
 

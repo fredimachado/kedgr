@@ -30,8 +30,10 @@
   rebase exec command, because a test's Git helper can otherwise change the
   contributor's repository instead of its fixture.
 - Default agent tests' `CloudflareAPIURL` and other outside API bases to
-  `http://` plus `dialtest.Refused`, using `dialtest.Dial`, unless the test
+  `https://` plus `dialtest.Refused`, using `dialtest.Dial`, unless the test
   explicitly supplies a local fake, so a doctor check cannot reach a real API.
+  For validated configurations, use HTTP only where validation permits it,
+  such as loopback fakes, so a refusal reaches the dialer.
 
 ## Fakes and fixtures
 

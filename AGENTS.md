@@ -16,6 +16,7 @@ relative to the repository root unless linked.
 | History maintenance or schema migrations | [State](internal/state/AGENTS.md) |
 | Tests, fixtures or timing | [Testing](docs/testing.md) |
 | End-to-end scenarios or the harness | [E2E](test/e2e/AGENTS.md) |
+| Production command input/output or the scenario overlay files | [E2E](test/e2e/AGENTS.md) |
 | Docs, manifest keys, CLI output or real-service records | [Documentation](docs/AGENTS.md) |
 | Preparing, tagging or publishing a release | [Release procedure](docs/releasing.md) |
 

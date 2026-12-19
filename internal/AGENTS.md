@@ -28,11 +28,12 @@
   marked `agent`, so an MCP server or a script's entry that fell back to it
   would bypass approvals.
   Blocking depguard restricts direct keyring imports to `internal/credstore`.
+- Every secret-redaction filter removes the whole secret token, including
+  escaped bytes, whether it handles CLI diagnostics or Docker journal URLs.
+  Test plain, JSON-escaped and quoted canaries with surrounding text unchanged.
 - Before displaying agent or registry diagnostics, including preflight
-  errors, redact the active bearer token and entered secrets through the end
-  of their tokens, including escaped bytes. Test plain, JSON-escaped and
-  quoted canaries with surrounding text unchanged, and exercise version
-  preflight with a release-stamped CLI because dev builds skip it.
+  errors, redact the active bearer token and entered secrets. Exercise CLI
+  version preflight with a release-stamped CLI because dev builds skip it.
 - When a secret value is stored or installed together with identifiers that
   an operator or a provider supplied, such as an attempt ID or token
   metadata, refuse a value that equals, contains or is contained in any of
