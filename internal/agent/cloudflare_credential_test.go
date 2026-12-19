@@ -1214,7 +1214,7 @@ func TestCloudflareCredentialReportsAccessDependency(t *testing.T) {
 }
 
 func TestCloudflareInstallRefusesAccessState(t *testing.T) {
-	const wantMsg = "this environment uses Cloudflare Access, which managed credentials do not cover yet"
+	const wantMsg = "candidate lacks the Cloudflare Access permissions required by outstanding Access state; run kedgr cloudflare connect at an interactive terminal"
 	const manualVal = "manual-access-capable-token-secret"
 
 	cases := []struct {

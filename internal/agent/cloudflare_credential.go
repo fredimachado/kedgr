@@ -332,7 +332,7 @@ func (rt *routeRuntime) handleCloudflareInstall(
 			Candidate:        req.candidate,
 		}
 		if err := d.Store.InstallCloudflareCredential(ctx, sa, change, []byte(req.value)); err != nil {
-			if errors.Is(err, state.ErrCloudflareAccessUnsupported) {
+			if errors.Is(err, state.ErrCloudflareAccessPermissionsMissing) {
 				accessSummary, _ := d.Store.CloudflareAccessOutstandingSummary(ctx) //nolint:errcheck // Fixed refusal still applies when summary cannot be re-read.
 				writeError(w, http.StatusConflict, "conflict", cloudflareAccessInstallRefusalMessage(cred, accessSummary))
 				return
@@ -545,7 +545,7 @@ func (rt *routeRuntime) handleCloudflareDetach(
 	})
 }
 
-const cloudflareAccessInstallRefusal = "this environment uses Cloudflare Access, which managed credentials do not cover yet"
+const cloudflareAccessInstallRefusal = "candidate lacks the Cloudflare Access permissions required by outstanding Access state; run kedgr cloudflare connect at an interactive terminal"
 
 func cloudflareAccessInstallRefusalMessage(cred state.CloudflareCredential, accessSummary string) string {
 	if cred.Current != nil && cred.Current.AccessPermissions {

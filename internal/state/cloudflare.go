@@ -23,9 +23,10 @@ const (
 	maxCloudflareTextBytes     = 256
 )
 
-// ErrCloudflareAccessUnsupported reports that a managed Cloudflare credential
-// installation cannot proceed while Cloudflare Access state exists.
-var ErrCloudflareAccessUnsupported = errors.New("this environment uses Cloudflare Access, which managed credentials do not cover yet")
+// ErrCloudflareAccessPermissionsMissing reports that a managed Cloudflare
+// credential installation cannot proceed because the candidate lacks the Access
+// permissions required by outstanding Cloudflare Access state.
+var ErrCloudflareAccessPermissionsMissing = errors.New("candidate lacks the Cloudflare Access permissions required by outstanding Access state; run kedgr cloudflare connect at an interactive terminal")
 
 // CloudflareToken describes one Kedgr-managed Cloudflare account API token
 // without its secret value.
@@ -466,7 +467,7 @@ func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sq
 		return err
 	}
 	if accessCounts.any() && !candidate.AccessPermissions {
-		return fmt.Errorf("%w: %w (%s)", ErrConflict, ErrCloudflareAccessUnsupported, accessCounts.summary())
+		return fmt.Errorf("%w: %w (%s)", ErrConflict, ErrCloudflareAccessPermissionsMissing, accessCounts.summary())
 	}
 	var accountID, apiTokenSecret string
 	err = tx.QueryRowContext(ctx, `SELECT account_id, api_token_secret FROM ingress WHERE environment=?`, s.env).Scan(&accountID, &apiTokenSecret)

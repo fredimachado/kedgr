@@ -894,8 +894,8 @@ func TestAccessOutstandingSharedAcrossClearIngressInstallDetachAndStatus(t *test
 				SecretName: "CF_TOKEN", ExpectedRevision: 1, AttemptID: "att-shared-red",
 				Candidate: CloudflareToken{ID: "tok-2", Name: "kedgr-2", AccountID: "acct-1", ClientID: "c1", CreatedByKedgr: true, AccessPermissions: false, Policy: pol, PolicyHash: pol.Hash(), CreatedAt: time.Now().UTC()},
 			}, []byte("secret-2"))
-			if tc.wantBlock && (!errors.Is(redErr, ErrCloudflareAccessUnsupported) || !strings.Contains(redErr.Error(), tc.wantSum)) {
-				t.Fatalf("reduction = %v, want ErrCloudflareAccessUnsupported with %q", redErr, tc.wantSum)
+			if tc.wantBlock && (!errors.Is(redErr, ErrCloudflareAccessPermissionsMissing) || !strings.Contains(redErr.Error(), tc.wantSum)) {
+				t.Fatalf("reduction = %v, want ErrCloudflareAccessPermissionsMissing with %q", redErr, tc.wantSum)
 			}
 			if !tc.wantBlock && redErr != nil {
 				t.Fatalf("reduction = %v, want nil", redErr)
