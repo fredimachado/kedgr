@@ -8,12 +8,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"kedgr/internal/cloudflare"
+	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
@@ -1506,14 +1508,24 @@ var (
 	errAccessHealthPolicy = errors.New("incomplete Access policy detail")
 )
 
+// accessHealthEvidence holds the Cloudflare objects read for one AccessHealth evaluation. In apps and policies, an
+// absent key has not been read, a present nil entry is a confirmed HTTP 404, and a non-nil entry is the validated
+// object at that ID.
+type accessHealthEvidence struct {
+	apps     map[string]*cloudflare.AccessApp
+	policies map[string]*cloudflare.AccessPolicy
+	team     string
+	cfg      cloudflare.TunnelConfig
+}
+
 // AccessHealth reports, sorted by hostname, every confirmed reason a hostname whose protection intent names an Access
 // policy is not protected. The intent decides, not the route, the release or the settings: a failed publication that
 // would have protected a public hostname is reported until a later run protects it, and an ingress apply that made it
 // public removes it from the check. A hostname without a recorded application is reported from state alone; the others
-// need one read of the account's Access inventory and the tunnel configuration. An error says the check could not
-// finish, with fixed text; the rows confirmed before it are returned with it. An environment without a protected
-// hostname makes no request. While an operation holds the lock it may still be writing, so nothing is judged; a manual
-// lock, which can last for days, does not stop the check.
+// read the account's Zero Trust organization, each recorded application and policy by ID, and the tunnel configuration.
+// An error says the check could not finish, with fixed text; the rows confirmed before it are returned with it. An
+// environment without a protected hostname makes no request. While an operation holds the lock it may still be writing,
+// so nothing is judged; a manual lock, which can last for days, does not stop the check.
 func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 	if c.Store == nil {
 		return nil, errAccessHealthState
@@ -1555,13 +1567,13 @@ func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 	if len(remote) == 0 {
 		return out, nil
 	}
-	inv, team, cfg, err := c.accessEvidence(ctx)
+	evidence, err := c.accessEvidence(ctx, remote)
 	if err != nil {
 		return out, err
 	}
 	var unsure error
 	for _, app := range remote {
-		problems, incomplete := accessProblems(app, inv, team, cfg)
+		problems, incomplete := accessProblems(app, evidence)
 		for _, problem := range problems {
 			out = append(out, AccessHealth{app.Hostname, problem})
 		}
@@ -1573,43 +1585,103 @@ func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 	return out, unsure
 }
 
-// accessEvidence reads what AccessHealth compares the recorded applications with: the account's Access inventory, its
-// team name and the tunnel's configuration.
-func (c *Controller) accessEvidence(ctx context.Context) (cloudflare.AccessInventory, string, cloudflare.TunnelConfig, error) {
+// accessEvidence reads only what AccessHealth compares the recorded applications with: the organization's team name,
+// each distinct recorded application and policy by ID, and the tunnel's configuration. An HTTP 404 on a recorded
+// application or policy ID is stored as nil (confirmed absence); every other read failure aborts the evaluation.
+func (c *Controller) accessEvidence(ctx context.Context, remote []state.AccessApplication) (accessHealthEvidence, error) {
+	start := time.Now()
+	warn := func(step, read string, err error) {
+		attrs := []slog.Attr{slog.String("step", step), slog.Int64("elapsed_ms", time.Since(start).Milliseconds())}
+		if deadline, ok := ctx.Deadline(); ok {
+			attrs = append(attrs, slog.Int64("deadline_ms", time.Until(deadline).Milliseconds()))
+		}
+		if read != "" {
+			attrs = append(attrs, slog.String("read", read))
+		}
+		switch step {
+		case "client":
+			attrs = append(attrs, slog.String("failure", "secret"))
+		case "team_name":
+			attrs = append(attrs, slog.String("failure", "response"))
+		default:
+			attrs = append(attrs, accessFailureAttributes(err)...)
+		}
+		logctx.From(ctx, c.Log).LogAttrs(ctx, slog.LevelWarn, "Access health check could not read Cloudflare", attrs...)
+	}
 	st, err := c.Store.Ingress(ctx)
 	if err != nil {
-		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthState
+		return accessHealthEvidence{}, errAccessHealthState
 	}
 	cf, err := c.cloudflareClient(ctx, st.APITokenSecret)
 	if err != nil {
-		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
+		warn("client", "", err)
+		return accessHealthEvidence{}, errAccessHealthCF
 	}
-	inv, err := cf.AccessInventory(ctx, st.AccountID)
+	org, err := cf.Organization(ctx, st.AccountID)
 	if err != nil {
-		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
+		warn("inventory", "organization", err)
+		return accessHealthEvidence{}, errAccessHealthCF
 	}
-	team, err := inv.Organization.TeamName()
+	team, err := org.TeamName()
 	if err != nil {
-		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
+		warn("team_name", "", err)
+		return accessHealthEvidence{}, errAccessHealthCF
+	}
+	evidence := accessHealthEvidence{
+		apps:     make(map[string]*cloudflare.AccessApp, len(remote)),
+		policies: make(map[string]*cloudflare.AccessPolicy, len(remote)),
+		team:     team,
+	}
+	for _, app := range remote {
+		if _, seen := evidence.apps[app.AppID]; !seen {
+			live, err := cf.AccessApp(ctx, st.AccountID, app.AppID)
+			switch {
+			case err == nil:
+				evidence.apps[app.AppID] = &live
+			case notFound(err):
+				evidence.apps[app.AppID] = nil
+			default:
+				warn("inventory", "apps", err)
+				return accessHealthEvidence{}, errAccessHealthCF
+			}
+		}
+		if _, seen := evidence.policies[app.PolicyID]; !seen {
+			policy, err := cf.AccessPolicy(ctx, st.AccountID, app.PolicyID)
+			switch {
+			case err == nil:
+				evidence.policies[app.PolicyID] = &policy
+			case notFound(err):
+				evidence.policies[app.PolicyID] = nil
+			default:
+				warn("inventory", "policies", err)
+				return accessHealthEvidence{}, errAccessHealthCF
+			}
+		}
 	}
 	cfg, err := cf.GetConfig(ctx, st.AccountID, st.TunnelID)
 	if err != nil {
-		return cloudflare.AccessInventory{}, "", cloudflare.TunnelConfig{}, errAccessHealthCF
+		warn("tunnel_config", "", err)
+		return accessHealthEvidence{}, errAccessHealthCF
 	}
-	return inv, team, cfg, nil
+	evidence.cfg = cfg
+	return evidence, nil
+}
+
+func accessFailureAttributes(err error) []slog.Attr {
+	f := cloudflare.ClassifyFailure(err)
+	attrs := []slog.Attr{slog.String("failure", f.Class)}
+	if f.Class == "status" {
+		attrs = append(attrs, slog.Int("status", f.Status), slog.Any("codes", f.Codes))
+	}
+	return attrs
 }
 
 // accessProblems compares the recorded application of one protected hostname with Cloudflare: the application at the
 // recorded ID protects exactly that hostname, uses exactly the recorded policy, which exists, and the hostname's one
 // tunnel rule requires the team and that application's current audience. incomplete says the recorded policy's detail
 // came back with fields the decoder could not confirm, so it proves no protection even when nothing else is wrong.
-func accessProblems(app state.AccessApplication, inv cloudflare.AccessInventory, team string, cfg cloudflare.TunnelConfig) (out []string, incomplete bool) {
-	var live *cloudflare.AccessApp
-	for i := range inv.Apps {
-		if inv.Apps[i].ID == app.AppID {
-			live = &inv.Apps[i]
-		}
-	}
+func accessProblems(app state.AccessApplication, evidence accessHealthEvidence) (out []string, incomplete bool) {
+	live := evidence.apps[app.AppID]
 	if live == nil {
 		out = append(out, accessProblemNoApp)
 	} else {
@@ -1621,12 +1693,12 @@ func accessProblems(app state.AccessApplication, inv cloudflare.AccessInventory,
 			out = append(out, accessProblemDetached)
 		}
 	}
-	if i := slices.IndexFunc(inv.Policies, func(p cloudflare.AccessPolicy) bool { return p.ID == app.PolicyID }); i < 0 {
+	if policy := evidence.policies[app.PolicyID]; policy == nil {
 		out = append(out, accessProblemPolicyGone)
 	} else {
-		incomplete = len(inv.Policies[i].Unsupported) > 0
+		incomplete = len(policy.Unsupported) > 0
 	}
-	rules := rulesFor(cfg.Ingress, app.Hostname)
+	rules := rulesFor(evidence.cfg.Ingress, app.Hostname)
 	var guard *cloudflare.AccessGuard
 	var err error
 	if len(rules) == 1 {
@@ -1635,7 +1707,7 @@ func accessProblems(app state.AccessApplication, inv cloudflare.AccessInventory,
 	switch {
 	case len(rules) != 1 || err != nil || guard == nil:
 		out = append(out, accessProblemNoGuard)
-	case !guard.Required || guard.TeamName != team || live != nil && !slices.Equal(guard.AudTag, []string{live.AUD}):
+	case !guard.Required || guard.TeamName != evidence.team || live != nil && !slices.Equal(guard.AudTag, []string{live.AUD}):
 		out = append(out, accessProblemGuard)
 	}
 	return out, incomplete

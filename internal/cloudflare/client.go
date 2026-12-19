@@ -556,7 +556,7 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		return err
 	}
 	if len(raw) > maxResponse {
-		return errors.New("cloudflare response too large")
+		return errResponseTooLarge
 	}
 	var env envelope
 	parseErr := json.Unmarshal(raw, &env)
@@ -564,7 +564,7 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		return &APIError{Status: resp.StatusCode, Codes: env.codes(), failed: parseErr == nil && !env.Success}
 	}
 	if parseErr != nil {
-		return errors.New("invalid cloudflare response")
+		return errInvalidResponse
 	}
 	if !env.Success {
 		return &APIError{Status: resp.StatusCode, Codes: env.codes(), failed: true}
@@ -574,7 +574,7 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 	}
 	if result != nil && len(env.Result) > 0 {
 		if err := json.Unmarshal(env.Result, result); err != nil {
-			return errors.New("invalid cloudflare result")
+			return errInvalidResult
 		}
 	}
 	return nil

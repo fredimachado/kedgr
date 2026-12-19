@@ -141,7 +141,7 @@ func (c *Client) accessCall(ctx context.Context, method, path string, q url.Valu
 		if errors.As(err, &api) {
 			return out, api
 		}
-		return out, errors.New("cloudflare Access request failed")
+		return out, &accessRequestError{cause: err}
 	}
 	return out, nil
 }

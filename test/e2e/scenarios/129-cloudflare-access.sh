@@ -690,6 +690,11 @@ sib_record() { jq -c --arg host "$sib_host" '[.records["example.com"][] | select
 read -r code checks < <(doctor_access) || die 'run the doctor'
 expect_eq 'the doctor finds every protected hostname guarded' "$healthy_access" "$checks"
 expect_code 'the doctor passes while every protected hostname is guarded' 0 "$code" "$checks"
+fault GET identity_providers 500 || die 'refuse unrelated identity provider reads'
+read -r code checks < <(doctor_access) || die 'run the doctor with identity provider reads refused'
+clear_faults || die 'clear the identity provider fault'
+expect_eq 'the doctor stays healthy when identity providers are unavailable' "$healthy_access" "$checks"
+expect_code 'the doctor exits 0 when identity providers are unavailable' 0 "$code" "$checks"
 
 # 1. The public sibling hostname is deployed, with alerts to this run's webhook path.
 printf '%s' "http://$HOOK_LISTEN$hook_path" | adm secret set "$alert_secret" >/dev/null || die 'set the alert webhook secret'
@@ -755,9 +760,19 @@ state=$(fake_state) || die 'read fake state after the deletion'
 expect_eq 'the deletion keeps the guard' "$rule" "$(sib_rule "$state")"
 read -r code checks < <(doctor_access) || die 'run the doctor after the deletion'
 expect_eq 'the doctor names the hostname again' "$missing_sib" "$checks"
-if [ "$code" -eq 0 ]; then fail 'the doctor exits nonzero again' "$checks"; else pass 'the doctor exits nonzero again'; fi
+expect_code 'the doctor exits 1 after the deletion' 1 "$code" "$checks"
 restart_agent || die 'restart the agent after the deletion'
 if wait_for 'the second critical alert' alerts_are "[$critical_sib,$recovered,$critical_sib]"; then pass 'the webhook gets a second critical alert'; else fail 'the webhook gets a second critical alert' "$(access_alerts)"; fi
+if wait_for 'the monitor stores the deletion as critical' monitor_access critical; then pass 'the monitor stores the deletion as critical'; else fail 'the monitor stores the deletion as critical' "$(adm checks --json)"; fi
+fault GET apps 500 || die 'make Access application reads unavailable'
+restart_agent || die 'restart the agent while Access application reads fail'
+if wait_for 'the monitor records unknown during the outage' monitor_access unknown; then pass 'the monitor records unknown during the outage'; else fail 'the monitor records unknown during the outage' "$(adm checks --json)"; fi
+unresolved_access='[{"name":"ingress_access","ok":false,"critical":true,"detail":"Cloudflare Access unavailable. The monitor has an unresolved critical Access incident. Earlier details are unavailable."}]'
+read -r code checks < <(doctor_access) || die 'run the doctor during the outage'
+expect_eq 'the doctor keeps the unresolved critical incident during the outage' "$unresolved_access" "$checks"
+expect_code 'the doctor exits 1 during the outage after a critical incident' 1 "$code" "$checks"
+expect_eq 'the outage sends no extra alert or recovery' "[$critical_sib,$recovered,$critical_sib]" "$(access_alerts)"
+clear_faults || die 'clear the Access application read fault'
 
 # 6. ingress apply creates a new application, and the guard follows its audience.
 out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'repair the protection' "$out"
