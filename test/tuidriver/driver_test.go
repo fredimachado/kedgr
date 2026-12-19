@@ -100,6 +100,31 @@ func read(t *testing.T, path string) string {
 	return string(b)
 }
 
+func TestDriveChildDoesNotInheritCI(t *testing.T) {
+	t.Setenv("CI", "true")
+	for _, tc := range []struct {
+		name, command, want string
+		env                 []string
+	}{
+		{"default", `sh -c 'echo CI=${CI-unset}'`, "CI=unset", nil},
+		{"explicit command", `env CI=true sh -c 'echo CI=${CI-unset}'`, "CI=true", nil},
+		{"explicit driver environment", `sh -c 'echo CI=${CI-unset}'`, "CI=true", []string{"CI=true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, out := fakeConfig(t, `[{"expect_exit":0},{"snapshot":"environment"}]`)
+			c.command = tc.command
+			c.env = append(c.env, tc.env...)
+			var stderr bytes.Buffer
+			if code := run(c, &stderr); code != 0 {
+				t.Fatalf("exit %d: %s", code, stderr.String())
+			}
+			if got := strings.TrimSpace(read(t, filepath.Join(out, "environment.txt"))); got != tc.want {
+				t.Fatalf("child environment = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDriveWaitKeysTypeResizeSnapshotExit(t *testing.T) {
 	c, out := fakeConfig(t, `[
 		{"wait_text": "FAKE TUI", "timeout": "15s"},

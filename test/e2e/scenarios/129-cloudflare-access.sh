@@ -320,6 +320,8 @@ exec '$BIN' secret set CF_API_TOKEN -e '$ENVN' --config '$RUN/admin.json' --mani
 SH
 cat >"$guide_steps" <<JSON || die 'write guide steps'
 [
+ {"wait_text":"Enter an existing API token", "timeout":"30s"},
+ {"type":"2"}, {"keys":["enter"]},
  {"wait_text":"Value of CF_API_TOKEN (hidden", "timeout":"30s"},
  {"type":"$KEDGR_ACCESS_GUIDE_TOKEN"}, {"keys":["enter"]},
  {"wait_text":"checked: the token can read Cloudflare Access", "timeout":"30s"},
