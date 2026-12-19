@@ -235,8 +235,8 @@ func TestUserGuideReferenceIsCurrent(t *testing.T) {
 		if !strings.HasPrefix(key.Path, "ingress.cloudflare.access") && key.Path != "apps.<name>.roles.<role>.access" && key.Path != "apps.<name>.hostnames[].access" {
 			continue
 		}
-		if key.Since != "unreleased" {
-			t.Errorf("%s must be registered as unreleased", key.Path)
+		if key.Since != "3.2.0-rc.2" {
+			t.Errorf("%s Since = %q, want 3.2.0-rc.2", key.Path, key.Since)
 		}
 		if !strings.Contains(doc, key.Description) {
 			t.Errorf("guide lacks the registry description for %s", key.Path)
