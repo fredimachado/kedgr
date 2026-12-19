@@ -668,13 +668,14 @@ grep -Fq "Cloudflare Access update failed" <<<"$out7_clean" || die "step 7 missi
 curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die "clear step 7 fault"
 
 # Confirm the injected DELETE 500 actually ran and left the expected intermediate state:
-# tunnel guards removed, while Kedgr Access apps and policies remain pending cleanup.
+# tunnel guards removed, while all three Kedgr Access apps (pub, priv, admin) and the policy remain pending cleanup.
 state7_mid=$(curl_local -fsS "http://$addr/_fake/state") || die "read fake state after step 7 interruption"
-jq -e --argjson from "$writes7_before" --arg pfx "/accounts/$acct_id/access/apps/" --arg priv "$priv_host" --arg adm "$admin_host" '
+jq -e --argjson from "$writes7_before" --arg pfx "/accounts/$acct_id/access/apps/" --arg pub "$pub_host" --arg priv "$priv_host" --arg adm "$admin_host" '
   any(.writes[$from:][]; .kind=="injected_failure" and .method=="DELETE" and (.path | startswith($pfx)) and .target=="HTTP 500")
+  and ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$pub and (.originRequest.access.required // false) == false)] | length) == 1
   and ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$priv and (.originRequest.access.required // false) == false)] | length) == 1
   and ([.configs[.tunnels[0].id].ingress[]? | select(.hostname==$adm and (.originRequest.access.required // false) == false)] | length) == 1
-  and ([.access_apps[]? | select(.name | startswith("kedgr:"))] | length) == 2
+  and ([.access_apps[]? | select(.name | startswith("kedgr:"))] | length) == 3
   and ([.access_policies[]? | select(.name | startswith("kedgr:"))] | length) >= 1
 ' <<<"$state7_mid" >/dev/null || die "step 7 did not hit injected DELETE 500 or left unexpected intermediate state" "$state7_mid"
 
