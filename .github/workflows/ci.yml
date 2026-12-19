@@ -68,8 +68,12 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
+
       - name: Install golangci-lint
-        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.7.2
+        run: bash scripts/ci/retry-download.sh go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.7.2
 
       - name: Check formatting
         run: |
@@ -117,6 +121,10 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
+
       # The agent's concurrency (inspect pool, metrics collector, shared statfs calls) runs on Linux,
       # so the race detector runs there; the other platforms cover the CLI and portable code.
       # On ubuntu-latest, each package, including internal/agent and internal/deploy, should finish
@@ -154,6 +162,10 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
+
       - name: Run race detector on SQLite-heavy packages
         env:
           CGO_ENABLED: '1'
@@ -174,6 +186,10 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
+
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
 
       - name: Build
         env:
@@ -205,8 +221,15 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
+
       - name: Check shell scripts
-        run: shellcheck test/phase1/*.sh test/e2e/shard.sh test/e2e/tests/shard.sh test/e2e/ci-prepare.sh test/e2e/tests/ci-prepare.sh test/e2e/ci-images.sh test/e2e/tests/ci-images.sh test/e2e/changes.sh test/e2e/tests/changes.sh test/e2e/redact-journal.sh test/e2e/tests/swarm-probe.sh test/e2e/tests/volume-fixtures.sh test/e2e/tests/fakeserver-address.sh test/e2e/tests/fakeserver-start.sh scripts/vault/kedgr-vault.sh scripts/release/previous-release-keys.sh
+        run: shellcheck scripts/ci/*.sh test/ci/*.sh test/phase1/*.sh test/e2e/shard.sh test/e2e/tests/shard.sh test/e2e/ci-prepare.sh test/e2e/tests/ci-prepare.sh test/e2e/ci-images.sh test/e2e/tests/ci-images.sh test/e2e/changes.sh test/e2e/tests/changes.sh test/e2e/redact-journal.sh test/e2e/tests/swarm-probe.sh test/e2e/tests/volume-fixtures.sh test/e2e/tests/fakeserver-address.sh test/e2e/tests/fakeserver-start.sh scripts/vault/kedgr-vault.sh scripts/release/previous-release-keys.sh
+
+      - name: Check download retries
+        run: bash test/ci/retry-download.sh
 
       - name: Check change classification
         run: bash test/e2e/tests/changes.sh
@@ -264,6 +287,10 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
+
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
 
       - name: Pull images from mirror
         run: bash test/e2e/ci-images.sh

@@ -43,6 +43,10 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
+
       # A renamed target would otherwise match no test, and go test would pass having fuzzed nothing.
       - name: Check the target exists
         env:

@@ -37,6 +37,10 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
+
       - name: Pull e2e images from mirror
         run: bash test/e2e/ci-images.sh
 

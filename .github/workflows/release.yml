@@ -110,6 +110,10 @@ jobs:
           # No build cache in a release workflow, so a poisoned cache cannot reach the published binaries (zizmor cache-poisoning).
           cache: false
 
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
+
       # Same check as the gate: the build stamps the version, so it validates it too.
       - name: Check the version
         run: |
@@ -171,6 +175,10 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
+
       - name: Render notes for the job summary
         env:
           GH_TOKEN: ${{ github.token }}
@@ -231,6 +239,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
 
       - name: Render release notes
         env:
@@ -332,6 +344,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
 
       - name: Download the binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
