@@ -19,6 +19,10 @@
   volume's label before removal.
 - The harness builds the working tree. To check committed work while someone
   else edits the checkout, run it from a clean clone of HEAD.
+- When a command reads or refuses new input, or its output changes, search
+  `test/e2e/scenarios/` for its callers and old matched text, update their
+  fixtures and assertions, and run them; structural checks cannot prove the
+  scenarios still exercise the command correctly.
 
 ## Docker events and containers
 
@@ -65,6 +69,8 @@
   write releases, including the deploy lock. CLI or TUI cancellation can return
   at acceptance. Stop the agent before preparing a filesystem or other fixture
   it samples, and finish preparing it before restarting the agent.
+- After starting or restarting an agent, wait for `/healthz` before sending
+  requests; `systemctl start` returns before a Type=simple service listens.
 
 ## Terminal snapshots
 

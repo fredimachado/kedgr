@@ -26,6 +26,9 @@
 - Register SQLite hooks once per process and remove fixture subscriptions
   during cleanup. The pinned driver installs every registered function on
   every new connection, so repeated registrations slow store opens.
+- Clear inherited `GIT_*` variables before running tests from a Git hook or
+  rebase exec command, because a test's Git helper can otherwise change the
+  contributor's repository instead of its fixture.
 
 ## Time and events
 
@@ -47,6 +50,10 @@
   Echo can arrive in pieces and a missing byte can block a fixed-size read.
 - Investigate flaky tests before rerunning them. Run `go test -race ./...`
   in WSL because some races only surface there.
+- Control a production deadline's clock or inject the deadline in tests;
+  a slow subprocess on a loaded runner must not turn it into a test timeout.
+- A UI test waits for the commands it started to finish, because a quiet
+  grace period can end while a command is still in flight.
 
 ## Cleanup
 
@@ -82,3 +89,16 @@
   fail on Linux.
 - Run tests of Linux server shell fragments only on Linux. For example,
   macOS BSD `stat` lacks `-c`. See `TestProbeCopiesBoundedLocaltime`.
+
+## Shell and CI checks
+
+- Run at most three heavy check suites at once on one machine, including
+  race, full Windows and e2e runs, so resource contention does not cause
+  subprocess timeouts or process kills.
+- Under `pipefail`, capture a listing and match it with a here-string instead
+  of piping it to an early-exiting command such as `grep -q` or `head`;
+  the producer's SIGPIPE can turn a match into failure.
+- Give CI and release module downloads a bounded retry for transport
+  failures, so a transient proxy failure does not stop the build.
+- Pin or record the ShellCheck version used with actionlint, so new shell
+  diagnostics arrive through a deliberate tool upgrade.

@@ -25,9 +25,11 @@
   marked `agent`, so an MCP server or a script's entry that fell back to it
   would bypass approvals.
   Blocking depguard restricts direct keyring imports to `internal/credstore`.
-- Redact the active bearer token and any entered secret before displaying
-  agent or registry diagnostics, including preflight errors. Exercise
-  version preflight with a release-stamped CLI because dev builds skip it.
+- Before displaying agent or registry diagnostics, including preflight
+  errors, redact the active bearer token and entered secrets through the end
+  of their tokens, including escaped bytes. Test plain, JSON-escaped and
+  quoted canaries with surrounding text unchanged, and exercise version
+  preflight with a release-stamped CLI because dev builds skip it.
 - When a secret value is stored or installed together with identifiers that
   an operator or a provider supplied, such as an attempt ID or token
   metadata, refuse a value that equals, contains or is contained in any of
@@ -63,10 +65,11 @@
   running replicas deterministically even when Docker changes list order.
 - A Docker call that waits on the server, such as a stop with a grace period,
   needs a deadline longer than that wait. Override the client's short default.
-- Require a complete, valid response before treating a resource or secret as
-  absent. A Docker volume list with warnings cannot establish absence. The
-  secret guide needs one decision per declared secret and a valid inventory
-  before it prompts.
+- Use one shared completeness check before treating a resource or secret as
+  absent: reject Docker volume lists with warnings and, when the response
+  requires a list, missing or null lists even after HTTP 200. The secret guide
+  needs one decision per declared secret and a valid inventory before it
+  prompts, because an incomplete answer cannot establish absence.
 - Read a mode or state from Docker only with positive evidence. Each answer
   needs the field that proves it. A successful inspect that proves neither,
   such as `"Mode":{}`, is refused with a fixed reason before any reservation
