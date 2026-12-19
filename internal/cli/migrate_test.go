@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +19,8 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -263,9 +267,10 @@ type importAgent struct {
 	archive     []byte
 	failArchive bool
 	// answer is the import's last frame for what it received; nil reads it all and checks it.
-	answer   func(got []byte, end api.HandoffImportEnd) (session.Kind, string)
-	early    bool // the import fails at once and reads nothing more
-	received chan []byte
+	answer          func(got []byte, end api.HandoffImportEnd) (session.Kind, string)
+	early           bool // the import fails at once and drains the rest
+	earlyAfterFirst bool // the import reads one Stdin frame before failing and draining
+	received        chan []byte
 }
 
 func (a *importAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -285,9 +290,24 @@ func (a *importAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer conn.Close()
+		endImport := func() {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = io.Copy(io.Discard, brw.Reader) //nolint:errcheck // The client closing or session.End's deadline ends the drain.
+			}()
+			// session.End matches how the real agent ends an import: half-close and drain until the client closes.
+			session.End(conn, done)
+		}
 		conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + session.Upgrade + "\r\n\r\n")) //nolint:errcheck // The client reports a broken import.
-		if a.early {
+		if a.early || a.earlyAfterFirst {
+			if a.earlyAfterFirst {
+				if _, _, err := session.ReadFrame(brw.Reader); err != nil {
+					return
+				}
+			}
 			session.WriteFrame(conn, session.Failure, []byte("the volume is not empty on the new server")) //nolint:errcheck // As above.
+			endImport()
 			return
 		}
 		var got []byte
@@ -309,6 +329,7 @@ func (a *importAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			session.WriteFrame(conn, kind, []byte(text)) //nolint:errcheck // As above.
 			a.received <- got
+			endImport()
 			return
 		}
 	}
@@ -359,61 +380,91 @@ func TestCopyVolume(t *testing.T) {
 			t.Fatalf("copy: %v", err)
 		}
 	})
+	t.Run("the target refuses mid-stream while the archive is sent", func(t *testing.T) {
+		// Reading the first Stdin frame ensures the 101 headers were consumed separately and streaming is underway.
+		a := &importAgent{archive: bytes.Repeat(archive, 64), earlyAfterFirst: true}
+		var refusal *handoffRefusal
+		if err := run(t, a); !errors.As(err, &refusal) || refusal.text != "the volume is not empty on the new server" {
+			t.Fatalf("copy: %v", err)
+		}
+	})
 }
 
-// Failing reproduction for #591: when the target writes a Failure frame and closes while the client is streaming
-// Stdin frames (sending a TCP RST because unread Stdin bytes remain in the server's receive buffer, matching both
-// importAgent and serveHandoffImport on early restore failure), copyVolume closes conn on the write error before
-// importResult finishes reading the Failure frame (and on Windows/macOS the RST can also drop unread bytes).
-func TestCopyVolumeEarlyRefusalRepro(t *testing.T) {
-	archive := bytes.Repeat([]byte("0123456789abcdef"), (session.MaxPayload/8+3)*64)
-	want := "the volume is not empty on the new server: " + strings.Repeat("x", session.MaxPayload-64)
-	for i := range 20 {
-		err := func() error {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case strings.HasSuffix(r.URL.Path, "/archive"):
-					_, _ = w.Write(archive) //nolint:errcheck // The client reports a short archive.
-				case strings.HasSuffix(r.URL.Path, "/import"):
-					if _, err := io.ReadAll(r.Body); err != nil {
-						return
-					}
-					conn, brw, err := http.NewResponseController(w).Hijack()
-					if err != nil {
-						return
-					}
-					defer conn.Close()
-					_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + session.Upgrade + "\r\n\r\n")) //nolint:errcheck // The client reports a broken import.
-					// Wait for the client to start sending Stdin frames and confirm more bytes are already unread in
-					// the server's receive buffer, so returning triggers a TCP RST just like an early-failing target.
-					if _, _, err := session.ReadFrame(brw.Reader); err != nil {
-						return
-					}
-					_, _ = brw.Reader.Peek(1)                                   //nolint:errcheck // Best-effort check for queued Stdin bytes before closing.
-					_ = session.WriteFrame(conn, session.Failure, []byte(want)) //nolint:errcheck // As above.
-				}
-			}))
-			defer srv.Close()
-			u, err := url.Parse(srv.URL)
-			if err != nil {
-				t.Fatal(err)
-			}
-			agent := handoffAgent{c: agentclient.NewHTTPClient(), t: &agentclient.Target{Project: "shop", Env: "dev", Base: u,
-				Prefix: "/v1/projects/shop/environments/dev/", Token: "secret-token"}}
-			done := make(chan error, 1)
-			go func() { done <- copyVolume(context.Background(), agent, agent, "shop-dev-data", moveAttempt) }()
-			select {
-			case err := <-done:
-				return err
-			case <-time.After(time.Minute): // a failure-only watchdog: the copy ends at once when it works
-				t.Fatal("the copy did not end")
-				return nil
-			}
-		}()
+// writeFailThenReadConn is a stubbed net.Conn whose Write fails first and whose Read waits for that failure (and for
+// the sender goroutine to settle in synctest) before delivering a queued Failure frame. If the caller closed conn on
+// the write error, Read returns net.ErrClosed instead of the frame.
+type writeFailThenReadConn struct {
+	net.Conn
+	writeOnce   sync.Once
+	writeFailed chan struct{}
+	waitSettled func()
+	closed      atomic.Bool
+	reply       *bytes.Reader
+}
+
+func (c *writeFailThenReadConn) Write([]byte) (int, error) {
+	c.writeOnce.Do(func() { close(c.writeFailed) })
+	return 0, errors.New("write: connection reset by peer")
+}
+
+func (c *writeFailThenReadConn) Read(p []byte) (int, error) {
+	<-c.writeFailed
+	if c.waitSettled != nil {
+		c.waitSettled()
+	}
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.reply.Read(p)
+}
+
+func (c *writeFailThenReadConn) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+// A write error to the target must not close conn before importResult reads a Failure frame the target already sent.
+func TestStreamVolumeReadsFailureAfterWriteError(t *testing.T) {
+	var frameBuf bytes.Buffer
+	want := "the volume is not empty on the new server"
+	if err := session.WriteFrame(&frameBuf, session.Failure, []byte(want)); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		conn := &writeFailThenReadConn{
+			writeFailed: make(chan struct{}),
+			waitSettled: synctest.Wait,
+			reply:       bytes.NewReader(frameBuf.Bytes()),
+		}
+		archive := io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), session.MaxPayload)))
+		err := streamVolume(ctx, cancel, conn, bufio.NewReader(conn), archive, "secret-token")
 		var refusal *handoffRefusal
 		if !errors.As(err, &refusal) || refusal.text != want {
-			t.Fatalf("attempt %d: copy: %v", i, err)
+			t.Fatalf("streamVolume = %v, want refusal %q", err, want)
 		}
+	})
+}
+
+type failingArchiveReader struct {
+	err error
+}
+
+func (r failingArchiveReader) Read([]byte) (int, error) { return 0, r.err }
+func (r failingArchiveReader) Close() error             { return nil }
+
+// When the source archive breaks off mid-stream, streamVolume closes conn (so the target does not wait for importIdle)
+// and reports the archive read failure instead of masking it with errImportBroke.
+func TestStreamVolumeReportsSourceArchiveError(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := streamVolume(ctx, cancel, client, bufio.NewReader(client), failingArchiveReader{err: errors.New("source stream broke")}, "secret-token")
+	if !errors.Is(err, errArchiveBroke) {
+		t.Fatalf("streamVolume = %v, want %v", err, errArchiveBroke)
 	}
 }
 
