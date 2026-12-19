@@ -142,13 +142,10 @@ jobs:
         env:
           GOTRACEBACK: crash
         # Explicit Bash enables pipefail on Windows as well as macOS.
+        # Keep Go's plain-text stderr outside the JSON decoder.
         shell: bash
         run: |
-          go test -json -count=1 ./... | tee "$RUNNER_TEMP/tests.json" | python -u -c '
-          import json, sys
-          for line in sys.stdin:
-              sys.stdout.write(json.loads(line).get("Output", ""))
-          '
+          go test -json -count=1 ./... | tee "$RUNNER_TEMP/tests.json" | jq -j --unbuffered '.Output // empty'
 
       - name: Run e2e-tagged tests
         if: runner.os != 'Linux'
@@ -156,11 +153,7 @@ jobs:
           GOTRACEBACK: crash
         shell: bash
         run: |
-          go test -json -count=1 -tags kedgr_e2e ./internal/cfoauth/... ./internal/cli/... ./internal/credstore/credtest/... | tee "$RUNNER_TEMP/tests-e2e.json" | python -u -c '
-          import json, sys
-          for line in sys.stdin:
-              sys.stdout.write(json.loads(line).get("Output", ""))
-          '
+          go test -json -count=1 -tags kedgr_e2e ./internal/cfoauth/... ./internal/cli/... ./internal/credstore/credtest/... | tee "$RUNNER_TEMP/tests-e2e.json" | jq -j --unbuffered '.Output // empty'
 
       - name: Upload failed test events
         if: failure() && runner.os != 'Linux'
@@ -197,11 +190,7 @@ jobs:
           GOTRACEBACK: crash
         shell: bash
         run: |
-          go test -json -race -count=1 -timeout 900s ./internal/state ./internal/agent | tee "$RUNNER_TEMP/tests-race.json" | python -u -c '
-          import json, sys
-          for line in sys.stdin:
-              sys.stdout.write(json.loads(line).get("Output", ""))
-          '
+          go test -json -race -count=1 -timeout 900s ./internal/state ./internal/agent | tee "$RUNNER_TEMP/tests-race.json" | jq -j --unbuffered '.Output // empty'
 
       - name: Upload failed race test events
         if: failure()
