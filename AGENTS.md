@@ -53,6 +53,8 @@ relative to the repository root unless linked.
   Keep both [release blocks](CONTRIBUTING.md#release-notes).
 - During a rebase, change only what conflicts require and preserve both sides'
   behavior; give any separate behavior change its own test, review and commit.
+  When both sides rewrote the same lines for the same purpose, keep one
+  version, normally main's, to avoid duplicate assertions (#707).
   Inspect union-merged `.agent/corrections.md` and `test/e2e/durations.txt`
   against the base so the diff contains only this branch's entries, each
   whole and separated, because union merges can interleave them silently.
@@ -74,8 +76,18 @@ relative to the repository root unless linked.
 
 ## After pushing and merging
 
-- Watch CI until green. A red `main` takes priority. Require `CI result` in
-  branch protection because it covers all selected jobs.
+- Watch CI until green, using `gh run watch --interval 60` or polling no
+  faster than once a minute, because the default 3 s interval can exhaust
+  GitHub's rate limit when several watchers run.
+- A red `main` takes priority; require `CI result` in branch protection
+  because it covers all selected jobs.
+- After a rebase over files changed on `main`, require green CI on the new
+  branch head before merging, because the combined changes need checking;
+  if `main` did not touch the branch's files, the branch's earlier green
+  run suffices.
+- For a known, tracked flake on `main`, confirm the failure is unrelated to
+  the merged change, rerun only failed jobs and link the run in the flake's
+  issue so the evidence stays with the tracked failure.
 - A new push to `main` cancels an earlier run. If no run starts for the tip,
   dispatch `gh workflow run ci.yml --ref main`.
 - Squash merge with a subject ending in ` (#N)` so release notes can find

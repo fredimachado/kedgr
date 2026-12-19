@@ -53,17 +53,23 @@
   intended result, such as a task exit.
 - When replacing a sleep, preserve the original bounds. Record virtual time
   when releasing the gate, then assert both the event and elapsed virtual time.
-- Clear the fake before acting. Signal the phase from the fake that observes
-  it, count deliveries only after sends finish and check final counts after
-  joining the worker. Signal only events the test reads. A nonblocking
-  one-shot avoids stalling a worker during teardown.
+- Reset the fake and configure all its responses before starting the flow
+  that calls it; never reconfigure it from a helper goroutine after that flow
+  starts, because the program can reach it first under CPU load (#722).
+- Signal the phase from the fake that observes it, count deliveries only
+  after sends finish and check final counts after joining the worker.
+  Signal only events the test reads. A nonblocking one-shot avoids stalling
+  a worker during teardown.
 - Give every channel wait for success a generous failure-only watchdog.
   The event proves success. On timeout fail the test and always release
   anything the fixture holds.
 - For pseudo-terminals, write a marker from the peer and read through it.
   Echo can arrive in pieces and a missing byte can block a fixed-size read.
-- Investigate flaky tests before rerunning them. Run `go test -race ./...`
-  in WSL because some races only surface there.
+- Investigate flaky tests before rerunning them, and run
+  `go test -race ./...` in WSL because some races only surface there.
+  Stress suspicious helpers in WSL with
+  `taskset -c 0 env GOMAXPROCS=8 go test -race -count=500 -run <test>`
+  because single runs can miss scheduling races.
 - Control a production deadline's clock or inject the deadline in tests;
   a slow subprocess on a loaded runner must not turn it into a test timeout.
 - A UI test waits for the commands it started to finish, because a quiet
