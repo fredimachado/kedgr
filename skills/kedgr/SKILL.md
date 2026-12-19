@@ -95,13 +95,28 @@ conversation.
 - For managed per-environment Cloudflare credentials, run
   `kedgr cloudflare connect --context PROJECT/ENV --dry-run` first, then
   `kedgr cloudflare connect --context PROJECT/ENV --confirm PROJECT/ENV`
-  (or interactively). Environments that use Cloudflare Access are not covered
-  yet; until a later release, their Access permissions are not added to the
-  environment token, and ingress preflight refuses safely. Use
-  `kedgr cloudflare status --context PROJECT/ENV`,
+  (or interactively). When the effective manifest or outstanding agent state
+  requires Cloudflare Access, managed credentials add both account-wide Access
+  Edit groups (`access.write` and `access-acct.write`, never `zone-access.write`),
+  even when `dns: false`. Standalone `kedgr cloudflare login` never requests
+  Access scopes; when missing, interactive `kedgr cloudflare connect --context PROJECT/ENV`
+  or `kedgr cloudflare rotate --context PROJECT/ENV` offers one-time incremental
+  consent at a terminal, while noninteractive runs never open a browser and
+  refuse with fixed guidance. Candidate Access read checks refuse missing Zero
+  Trust organization, refused organization/provider reads, refused app/policy
+  reads, or unavailable Access API without changing ingress. Credential updates
+  never publish routes, and deployments missing Access rights keep their safe
+  refusal. Permission reduction and `disconnect` refuse while protected intents,
+  owned Access apps/policies, or removal work remain (empty public intents do
+  not block); finish cleanup with `kedgr ingress apply`, `kedgr remove`, or
+  `kedgr destroy` until `access_outstanding` is false before reducing or
+  disconnecting. External Access resources and unrelated DNS records are never
+  touched. Use `kedgr cloudflare status --context PROJECT/ENV` (reports
+  `access_required` and `access_outstanding`),
   `kedgr cloudflare rotate --context PROJECT/ENV` (keeps the recorded policy), and
   `kedgr cloudflare disconnect --context PROJECT/ENV` without a checkout; rerun
-  `kedgr cloudflare connect` to change the policy (for example adding a zone).
+  `kedgr cloudflare connect` to change the policy (for example adding a zone or
+  adding/removing Access).
   Reconcile interrupted operations with `--resume` (never retries token
   creation) and clear an already-deleted previous ID with
   `--resume --mark-retired TOKEN_ID`. On protected environments, first `connect`
@@ -228,9 +243,11 @@ all its hostnames; a Compose hostname entry selects its own policy. Omit the
 reference for public access. Empty references are errors. Session defaults
 to `168h`, accepts `0s` through `720h` and does not change the global session.
 Use the guide's complete unreleased examples and `kedgr docs ingress`.
-Zero Trust must already have a team domain. The manual token entered with
-`secret set` needs both Access Edit permission groups even with `dns: false`;
-Cloudflare sign-in does not request those permissions. GET preflight checks
+Zero Trust must already have a team domain. Both manual tokens entered with
+`secret set` and managed credentials from `kedgr cloudflare connect` need both
+account-wide Access Edit permission groups even with `dns: false` (standalone
+`kedgr cloudflare login` does not request Access scopes; interactive `connect`
+and `rotate` request them incrementally once when needed). GET preflight checks
 readability; only a required write can expose missing Edit rights.
 
 Kedgr reads `./kedgr.yml`, else `./.kedgr/kedgr.yml`, plus
