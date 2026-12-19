@@ -826,3 +826,44 @@ func TestImportCutReachesTheRestoreAsUnexpectedEOF(t *testing.T) {
 		})
 	}
 }
+
+// Failing reproduction for #591 (server side): when the restore fails early while the client is still streaming Stdin
+// frames, importStream.read exits on the closed pipe without draining, so finish returns immediately and t.done closes
+// the TCP socket with unread input (sending a TCP RST instead of letting the client read the Failure frame first).
+func TestImportFailureDrainsClientStillSendingStdin(t *testing.T) {
+	f := newTransferFixture(t, state.HandoffTarget)
+	f.docker.mu.Lock()
+	f.docker.failStart = true
+	f.docker.mu.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		c := startImport(t, f.h, movedVolume, `{"attempt":"`+f.attempt+`"}`, true)
+		defer func() {
+			_ = c.peer.Close() //nolint:errcheck // Closing releases the handler before the bubble exits.
+			<-c.served
+		}()
+		c.upgraded(t)
+		sendDone := make(chan struct{})
+		go func() {
+			defer close(sendDone)
+			for {
+				if session.WriteFrame(c.peer, session.Stdin, []byte("archive bytes")) != nil {
+					return
+				}
+			}
+		}()
+		defer func() {
+			_ = c.peer.Close() //nolint:errcheck // Closing stops the sender before the bubble exits.
+			<-sendDone
+		}()
+		kind, payload, err := session.ReadFrame(c.in)
+		if err != nil || kind != session.Failure || string(payload) != importFailed {
+			t.Fatalf("last frame %d %q %v, want failure %q", kind, payload, err, importFailed)
+		}
+		synctest.Wait()
+		select {
+		case <-c.served:
+			t.Fatal("the handler closed the connection and returned before the client closed it")
+		default:
+		}
+	})
+}

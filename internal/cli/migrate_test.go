@@ -361,6 +361,62 @@ func TestCopyVolume(t *testing.T) {
 	})
 }
 
+// Failing reproduction for #591: when the target writes a Failure frame and closes while the client is streaming
+// Stdin frames (sending a TCP RST because unread Stdin bytes remain in the server's receive buffer, matching both
+// importAgent and serveHandoffImport on early restore failure), copyVolume closes conn on the write error before
+// importResult finishes reading the Failure frame (and on Windows/macOS the RST can also drop unread bytes).
+func TestCopyVolumeEarlyRefusalRepro(t *testing.T) {
+	archive := bytes.Repeat([]byte("0123456789abcdef"), (session.MaxPayload/8+3)*64)
+	want := "the volume is not empty on the new server: " + strings.Repeat("x", session.MaxPayload-64)
+	for i := range 20 {
+		err := func() error {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/archive"):
+					_, _ = w.Write(archive) //nolint:errcheck // The client reports a short archive.
+				case strings.HasSuffix(r.URL.Path, "/import"):
+					if _, err := io.ReadAll(r.Body); err != nil {
+						return
+					}
+					conn, brw, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						return
+					}
+					defer conn.Close()
+					_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + session.Upgrade + "\r\n\r\n")) //nolint:errcheck // The client reports a broken import.
+					// Wait for the client to start sending Stdin frames and confirm more bytes are already unread in
+					// the server's receive buffer, so returning triggers a TCP RST just like an early-failing target.
+					if _, _, err := session.ReadFrame(brw.Reader); err != nil {
+						return
+					}
+					_, _ = brw.Reader.Peek(1)                                   //nolint:errcheck // Best-effort check for queued Stdin bytes before closing.
+					_ = session.WriteFrame(conn, session.Failure, []byte(want)) //nolint:errcheck // As above.
+				}
+			}))
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			agent := handoffAgent{c: agentclient.NewHTTPClient(), t: &agentclient.Target{Project: "shop", Env: "dev", Base: u,
+				Prefix: "/v1/projects/shop/environments/dev/", Token: "secret-token"}}
+			done := make(chan error, 1)
+			go func() { done <- copyVolume(context.Background(), agent, agent, "shop-dev-data", moveAttempt) }()
+			select {
+			case err := <-done:
+				return err
+			case <-time.After(time.Minute): // a failure-only watchdog: the copy ends at once when it works
+				t.Fatal("the copy did not end")
+				return nil
+			}
+		}()
+		var refusal *handoffRefusal
+		if !errors.As(err, &refusal) || refusal.text != want {
+			t.Fatalf("attempt %d: copy: %v", i, err)
+		}
+	}
+}
+
 // migrateCommandFixture is kedgr migrate through Run: the CLI entry names the fake source agent, the key copy is in a
 // home of the test's own, and the selected server is a fake setup runner.
 func migrateCommandFixture(t *testing.T, row api.HandoffStatus) (*fakeMoveAgent, *setupServer, string) {
