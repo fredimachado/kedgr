@@ -111,10 +111,7 @@ func cloudflareRequirements(m *manifest.Manifest, status api.CloudflareCredentia
 		hosts = manifest.PublishedHostnames(m)
 	}
 	needDNS := (dnsEnabled && len(hosts) > 0) || len(cleanupZones) > 0
-	needAccess := manifestHasCloudflareAccess(m) ||
-		status.AccessOutstanding ||
-		status.AccessRequired ||
-		slices.Contains(status.Dependencies, "access")
+	needAccess := manifestHasCloudflareAccess(m) || status.AccessOutstanding
 	return cloudflare.Requirements{
 		DNS:     needDNS,
 		Access:  needAccess,

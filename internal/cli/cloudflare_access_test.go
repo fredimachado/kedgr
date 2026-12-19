@@ -134,14 +134,6 @@ func TestCloudflareProtectedPolicyUsesBothAccountGroups(t *testing.T) {
 	if !reqOutstanding.Access {
 		t.Fatalf("outstanding Access state must retain Access=true, got %+v", reqOutstanding)
 	}
-	reqRequired := cloudflareRequirements(loadedPublic.Manifest, api.CloudflareCredentialStatus{AccessRequired: true})
-	if !reqRequired.Access {
-		t.Fatalf("AccessRequired status must retain Access=true, got %+v", reqRequired)
-	}
-	reqDep := cloudflareRequirements(loadedPublic.Manifest, api.CloudflareCredentialStatus{Dependencies: []string{"access"}})
-	if !reqDep.Access {
-		t.Fatalf("access dependency must retain Access=true, got %+v", reqDep)
-	}
 
 	// 2. OAuth scope derivation uses access.write and access-acct.write, never zone-access.write, and omits them for public envs.
 	pubScopes := requiredCloudflareOAuthScopes(true, false)
@@ -572,7 +564,6 @@ func TestCloudflareStatusRefusesReadOnlyAccessGroups(t *testing.T) {
 		agent.credential.SecretName = "CF_TOKEN"
 		agent.credential.Revision = 2
 		agent.credential.AttemptID = "att-ro-status-1"
-		agent.credential.AccessRequired = true
 		agent.credential.AccessOutstanding = true
 		agent.credential.Dependencies = []string{"access", "ingress"}
 		agent.credential.Current = &api.CloudflareTokenMetadata{
@@ -819,7 +810,6 @@ func TestCloudflareRotateAccessFromStandardSessionWithoutCheckout(t *testing.T) 
 		agent.credential.Revision = 2
 		agent.credential.AttemptID = "att-orig-access-1"
 		agent.credential.RequiredZoneIDs = []string{zoneID}
-		agent.credential.AccessRequired = true
 		agent.credential.AccessOutstanding = true
 		agent.credential.Dependencies = []string{"access", "ingress"}
 		agent.credential.Current = &api.CloudflareTokenMetadata{
@@ -1038,7 +1028,6 @@ func TestCloudflareStatusMissingAccessOrganizationPrerequisite(t *testing.T) {
 		agent.credential.SecretName = "CF_TOKEN"
 		agent.credential.Revision = 2
 		agent.credential.AttemptID = "att-missing-org-1"
-		agent.credential.AccessRequired = true
 		agent.credential.AccessOutstanding = true
 		agent.credential.Dependencies = []string{"access"}
 		agent.credential.Current = &api.CloudflareTokenMetadata{
@@ -1200,7 +1189,6 @@ func TestCloudflareAccessCleanupRetainsPermissions(t *testing.T) {
 	agent.credential.Revision = 2
 	agent.credential.AttemptID = "att-cleanup-retain-1"
 	agent.credential.RequiredZoneIDs = []string{zoneID}
-	agent.credential.AccessRequired = true
 	agent.credential.AccessOutstanding = true
 	agent.credential.Dependencies = []string{"access"} // Outstanding intent/app/policy with NO committed routes!
 	agent.credential.Current = &api.CloudflareTokenMetadata{
@@ -1236,7 +1224,6 @@ func TestCloudflareAccessCleanupRetainsPermissions(t *testing.T) {
 	}
 
 	// Once Access cleanup completes, connect previews reduction removing both account-wide Access write groups.
-	agent.credential.AccessRequired = false
 	agent.credential.AccessOutstanding = false
 	agent.credential.Dependencies = nil
 	out.Reset()
@@ -1282,7 +1269,6 @@ func TestCloudflareAccessDisconnectProtectsOutstandingState(t *testing.T) {
 	agent.credential.SecretName = "CF_TOKEN"
 	agent.credential.Revision = 2
 	agent.credential.AttemptID = "att-disc-acc-1"
-	agent.credential.AccessRequired = true
 	agent.credential.AccessOutstanding = true
 	agent.credential.Dependencies = []string{"access"} // Prepublication protected intent only; zero ingress/routes.
 	agent.credential.Current = &api.CloudflareTokenMetadata{
@@ -1317,4 +1303,149 @@ func TestCloudflareAccessDisconnectProtectsOutstandingState(t *testing.T) {
 	if len(deletedTokenIDs(fake.Calls()[beforeCalls:])) != 0 || len(agent.secretPosts) != 0 {
 		t.Fatalf("blocked disconnect mutated provider or agent")
 	}
+}
+
+func TestCloudflareStatusDerivesAccessRequiredFromManifest(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	dnsScopes := []string{
+		cfoauth.ScopeAccountSettingsRead, cfoauth.ScopeZoneRead, cfoauth.ScopeAccountAPITokensWrite,
+		cfoauth.ScopeArgoTunnelWrite, cfoauth.ScopeDNSWrite, cfoauth.ScopeOfflineAccess,
+	}
+
+	t.Run("manifest gaining Access with non-Access credential and no outstanding state reports Access required", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		var zoneID string
+		cfg, _, _ := connectFixture(t, agent, accessProtectedManifest, func(f *cftest.OAuthFake) {
+			acct := f.AddAccount("acct-shop", "Shop")
+			zoneID = acct.AddZone("example.com")
+		})
+		basePolicy, err := cloudflare.ResolvePolicy("acct-shop", cloudflare.Requirements{
+			DNS:     true,
+			Access:  false,
+			ZoneIDs: []string{zoneID},
+		}, cftestDefaultAccessGroups())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const curTokID = "00000000000000000000000000000091"
+		setupCloudflareOAuthFixture(t, dnsScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			acct := f.AddAccount("acct-shop", "Shop")
+			acct.AddZone("example.com")
+			if _, ok := f.SeedAccountToken(cftest.SeedTokenFixture{
+				AccountID: "acct-shop",
+				ID:        curTokID,
+				Name:      "kedgr-shop-prod-base",
+				Status:    "active",
+				Policies: []cftest.TokenPolicy{
+					{
+						Effect: "allow",
+						PermissionGroups: []cftest.PermissionGroup{
+							{ID: cftest.TunnelWriteGroupID},
+						},
+						Resources: map[string]string{"com.cloudflare.api.account.acct-shop": "*"},
+					},
+					{
+						Effect: "allow",
+						PermissionGroups: []cftest.PermissionGroup{
+							{ID: cftest.DNSWriteGroupID},
+							{ID: cftest.ZoneReadGroupID},
+						},
+						Resources: map[string]string{"com.cloudflare.api.account.zone." + zoneID: "*"},
+					},
+				},
+			}); !ok {
+				t.Fatal("failed to seed base token")
+			}
+		})
+
+		agent.credential.Mode = "managed"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.AppliedAccountID = "acct-shop"
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = "att-base-1"
+		agent.credential.RequiredZoneIDs = []string{zoneID}
+		agent.credential.AccessOutstanding = false
+		agent.credential.Dependencies = []string{"ingress"}
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID:                curTokID,
+			Name:              "kedgr-shop-prod-base",
+			AccountID:         "acct-shop",
+			ClientID:          "000000000000000000000000000000a1",
+			ZoneIDs:           []string{zoneID},
+			AccessPermissions: false,
+			Policy:            basePolicy,
+			CreatedAt:         time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: curTokID, State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "zone", ResourceID: zoneID, State: "ok"},
+		}
+
+		// JSON status derives access_required=true from manifest + outstanding state,
+		// marks Access write permissions missing, and reports policy_mismatch.
+		var out, errs bytes.Buffer
+		code := runCloudflareStatus([]string{"--context", "shop/prod", "--config", cfg, "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("status --json exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(out.Bytes(), &raw); err != nil {
+			t.Fatalf("decode raw JSON: %v\n%s", err, out.String())
+		}
+		if reqVal, ok := raw["access_required"].(bool); !ok || !reqVal {
+			t.Fatalf("JSON access_required = %v (present=%v), want true\n%s", raw["access_required"], ok, out.String())
+		}
+		if _, hasOut := raw["access_outstanding"]; hasOut {
+			t.Fatalf("JSON access_outstanding should be omitted when false, got %v", raw["access_outstanding"])
+		}
+		var doc cloudflareEnvironmentStatusJSON
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("decode typed JSON: %v", err)
+		}
+		if doc.Management != "policy_mismatch" {
+			t.Fatalf("Management = %q, want policy_mismatch", doc.Management)
+		}
+		for _, want := range []string{"access_organizations:write", "access_apps:write"} {
+			if !slices.Contains(doc.RequiredPermissions, want) {
+				t.Fatalf("RequiredPermissions = %v, want %s", doc.RequiredPermissions, want)
+			}
+			if !slices.Contains(doc.MissingPermissions, want) {
+				t.Fatalf("MissingPermissions = %v, want %s", doc.MissingPermissions, want)
+			}
+		}
+
+		// Text status reports Access required.
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareStatus([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("status text exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if !strings.Contains(out.String(), "Access         required") {
+			t.Fatalf("text status missing Access required line:\n%s", out.String())
+		}
+	})
+
+	t.Run("unlinked context without manifest omits access_required in JSON", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		setupCloudflareOAuthFixture(t, nil, nil, nil)
+		agent.credential.Mode = "manual"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.AppliedAccountID = "acct-shop"
+
+		var out, errs bytes.Buffer
+		code := runCloudflareStatus([]string{"--context", "shop/prod", "--config", cfg, "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("unlinked status exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(out.Bytes(), &raw); err != nil {
+			t.Fatalf("decode raw JSON: %v", err)
+		}
+		if _, ok := raw["access_required"]; ok {
+			t.Fatalf("unlinked status without manifest must omit access_required, got %v\n%s", raw["access_required"], out.String())
+		}
+	})
 }

@@ -71,7 +71,6 @@ func (rt *routeRuntime) handleCloudflareCredential(call routeCall) {
 		Previous:          tokenMetadataFromState(cred.Previous),
 		Dependencies:      deps,
 		RequiredZoneIDs:   requiredZones,
-		AccessRequired:    accessOutstanding,
 		AccessOutstanding: accessOutstanding,
 		KeptTunnel:        keptTunnel,
 	}

@@ -53,7 +53,6 @@ type CloudflareCredentialStatus struct {
 	Previous          *CloudflareTokenMetadata     `json:"previous,omitempty"`
 	Dependencies      []string                     `json:"dependencies,omitempty"`
 	RequiredZoneIDs   []string                     `json:"required_zone_ids,omitempty"`
-	AccessRequired    bool                         `json:"access_required,omitempty"`
 	AccessOutstanding bool                         `json:"access_outstanding,omitempty"`
 	KeptTunnel        *CloudflareKeptTunnel        `json:"kept_tunnel,omitempty"`
 	Checks            []cloudflare.CapabilityCheck `json:"checks,omitempty"`

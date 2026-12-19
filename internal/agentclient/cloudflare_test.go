@@ -236,13 +236,18 @@ func TestCloudflareCredentialClientStrictDecodingAndOlderAgent(t *testing.T) {
 }
 
 func TestCloudflareCredentialDecodesAccessProjectionAndChecks(t *testing.T) {
-	raw := `{"project":"shop","environment":"prod","mode":"managed","secret_name":"CF_TOKEN","revision":2,"attempt_id":"att-2","access_required":true,"access_outstanding":true,"dependencies":["access","ingress"],"current":{"id":"tok-1","name":"kedgr-shop-prod","account_id":"acct-1","client_id":"client-1","access_permissions":true,"policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g-tunnel","g-apps","g-orgs"]}]},"created_at":"2026-12-18T12:00:00Z"},"checks":[{"kind":"verify","resource_id":"tok-1","state":"ok"},{"kind":"tunnel","resource_id":"acct-1","state":"ok"},{"kind":"access_organizations","resource_id":"acct-1","state":"ok"},{"kind":"access_apps","resource_id":"acct-1","state":"ok"}]}`
+	raw := `{"project":"shop","environment":"prod","mode":"managed","secret_name":"CF_TOKEN","revision":2,"attempt_id":"att-2","access_outstanding":true,"dependencies":["access","ingress"],"current":{"id":"tok-1","name":"kedgr-shop-prod","account_id":"acct-1","client_id":"client-1","access_permissions":true,"policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g-tunnel","g-apps","g-orgs"]}]},"created_at":"2026-12-18T12:00:00Z"},"checks":[{"kind":"verify","resource_id":"tok-1","state":"ok"},{"kind":"tunnel","resource_id":"acct-1","state":"ok"},{"kind":"access_organizations","resource_id":"acct-1","state":"ok"},{"kind":"access_apps","resource_id":"acct-1","state":"ok"}]}`
 	st, err := parseCloudflareCredentialStatus([]byte(raw), "shop", "prod")
 	if err != nil {
 		t.Fatalf("parseCloudflareCredentialStatus: %v", err)
 	}
-	if !st.AccessRequired || !st.AccessOutstanding || st.Current == nil || !st.Current.AccessPermissions {
-		t.Fatalf("expected AccessRequired, AccessOutstanding, and AccessPermissions true, got %+v", st)
+	if !st.AccessOutstanding || st.Current == nil || !st.Current.AccessPermissions {
+		t.Fatalf("expected AccessOutstanding and AccessPermissions true, got %+v", st)
+	}
+	// Unknown access_required wire member is rejected by strict parsing.
+	withReq := `{"project":"shop","environment":"prod","mode":"manual","revision":1,"access_required":true}`
+	if _, err := parseCloudflareCredentialStatus([]byte(withReq), "shop", "prod"); err == nil {
+		t.Fatal("expected unknown access_required wire member to be rejected")
 	}
 	missingAccessChecks := `{"project":"shop","environment":"prod","mode":"managed","secret_name":"CF_TOKEN","revision":2,"attempt_id":"att-2","current":{"id":"tok-1","name":"kedgr-shop-prod","account_id":"acct-1","client_id":"client-1","access_permissions":true,"policy":{"account_id":"acct-1","policies":[{"resource":"com.cloudflare.api.account.acct-1","group_ids":["g-tunnel","g-apps","g-orgs"]}]},"created_at":"2026-12-18T12:00:00Z"},"checks":[{"kind":"verify","resource_id":"tok-1","state":"ok"},{"kind":"tunnel","resource_id":"acct-1","state":"ok"}]}`
 	if _, err := parseCloudflareCredentialStatus([]byte(missingAccessChecks), "shop", "prod"); err == nil {

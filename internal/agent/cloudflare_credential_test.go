@@ -1670,7 +1670,7 @@ func TestCloudflareAgentAccessProjectionAndInstallGuard(t *testing.T) {
 		return e, accessPolicy
 	}
 
-	t.Run("status projects access_required and access_outstanding accurately", func(t *testing.T) {
+	t.Run("status projects access_outstanding accurately", func(t *testing.T) {
 		e, _ := newAccessEnv(t)
 		ctx := context.Background()
 
@@ -1687,8 +1687,8 @@ func TestCloudflareAgentAccessProjectionAndInstallGuard(t *testing.T) {
 			return st
 		}
 
-		if st := getStatus(); st.AccessRequired || st.AccessOutstanding {
-			t.Fatalf("empty env should report access_required=false access_outstanding=false, got %+v", st)
+		if st := getStatus(); st.AccessOutstanding {
+			t.Fatalf("empty env should report access_outstanding=false, got %+v", st)
 		}
 
 		// Empty public intent must not mark Access outstanding.
@@ -1706,11 +1706,11 @@ func TestCloudflareAgentAccessProjectionAndInstallGuard(t *testing.T) {
 		if err := e.f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded"}); err != nil {
 			t.Fatal(err)
 		}
-		if st := getStatus(); st.AccessRequired || st.AccessOutstanding {
+		if st := getStatus(); st.AccessOutstanding {
 			t.Fatalf("empty public intent should not report Access outstanding, got %+v", st)
 		}
 
-		// Protected intent marks both access_required and access_outstanding true.
+		// Protected intent marks access_outstanding true.
 		op2, _, err := e.f.s.Admit(ctx, state.Admission{
 			RequestID: "prot-intent", ActorID: "admin", ActorName: "human", Kind: "ingress", PublicRequest: []byte(`{}`),
 		})
@@ -1725,8 +1725,8 @@ func TestCloudflareAgentAccessProjectionAndInstallGuard(t *testing.T) {
 		if err := e.f.s.Finish(ctx, op2.ID, state.Outcome{State: "succeeded"}); err != nil {
 			t.Fatal(err)
 		}
-		if st := getStatus(); !st.AccessRequired || !st.AccessOutstanding {
-			t.Fatalf("protected intent must set access_required and access_outstanding true, got %+v", st)
+		if st := getStatus(); !st.AccessOutstanding {
+			t.Fatalf("protected intent must set access_outstanding true, got %+v", st)
 		}
 	})
 

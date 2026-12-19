@@ -181,7 +181,6 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		!sameSortedStrings(freshStatus.Dependencies, target.status.Dependencies) ||
 		!sameSortedStrings(freshStatus.RequiredZoneIDs, target.status.RequiredZoneIDs) ||
 		freshStatus.AccessOutstanding != target.status.AccessOutstanding ||
-		freshStatus.AccessRequired != target.status.AccessRequired ||
 		freshStatus.Previous != nil
 	if plan.Action == "replace" {
 		if freshStatus.Mode != "managed" || freshStatus.Current == nil || freshStatus.Current.ID != target.status.Current.ID {

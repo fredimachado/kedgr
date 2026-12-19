@@ -62,7 +62,6 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 	prevKey := api.JSONField[api.CloudflareCredentialStatus]("Previous")
 	depsKey := api.JSONField[api.CloudflareCredentialStatus]("Dependencies")
 	reqZonesKey := api.JSONField[api.CloudflareCredentialStatus]("RequiredZoneIDs")
-	accessReqKey := api.JSONField[api.CloudflareCredentialStatus]("AccessRequired")
 	accessOutKey := api.JSONField[api.CloudflareCredentialStatus]("AccessOutstanding")
 	keptTunnelKey := api.JSONField[api.CloudflareCredentialStatus]("KeptTunnel")
 	checksKey := api.JSONField[api.CloudflareCredentialStatus]("Checks")
@@ -70,7 +69,7 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 
 	members, err := objectMembers(data,
 		projectKey, envKey, modeKey, secretKey, appliedAcctKey, revKey, attemptKey,
-		curKey, prevKey, depsKey, reqZonesKey, accessReqKey, accessOutKey, keptTunnelKey, checksKey, actionKey,
+		curKey, prevKey, depsKey, reqZonesKey, accessOutKey, keptTunnelKey, checksKey, actionKey,
 	)
 	if err != nil {
 		return api.CloudflareCredentialStatus{}, err
@@ -131,11 +130,6 @@ func parseCloudflareCredentialStatus(data []byte, wantProject, wantEnv string) (
 	}
 	if out.RequiredZoneIDs, err = parseOptionalStringSlice(members[reqZonesKey], 128); err != nil {
 		return api.CloudflareCredentialStatus{}, ErrInvalidResponse
-	}
-	if raw, present := members[accessReqKey]; present {
-		if out.AccessRequired, ok = jsonOptionalBool(raw); !ok {
-			return api.CloudflareCredentialStatus{}, ErrInvalidResponse
-		}
 	}
 	if raw, present := members[accessOutKey]; present {
 		if out.AccessOutstanding, ok = jsonOptionalBool(raw); !ok {

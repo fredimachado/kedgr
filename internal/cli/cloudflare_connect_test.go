@@ -1719,7 +1719,6 @@ apps:
 		agent.credential.SecretName = "CF_TOKEN"
 		agent.credential.AppliedAccountID = "acct-shop"
 		agent.credential.Dependencies = []string{"access", "ingress"}
-		agent.credential.AccessRequired = true
 		agent.credential.AccessOutstanding = true
 
 		beforeCalls := len(fake.Calls())

@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare"
+	"kedgr/internal/manifest"
 	"kedgr/internal/strictjson"
 )
 
@@ -28,6 +29,7 @@ type cloudflareEnvironmentResult struct {
 	PreviousTokenID                      string
 
 	status                api.CloudflareCredentialStatus
+	accessRequired        *bool
 	agentURL              string
 	localAuth             string
 	providerVerification  string
@@ -39,6 +41,7 @@ type cloudflareEnvironmentResult struct {
 
 type cloudflareEnvironmentStatusJSON struct {
 	api.CloudflareCredentialStatus
+	AccessRequired        *bool      `json:"access_required,omitempty"`
 	Authentication        string     `json:"authentication"`
 	LocalAuthentication   string     `json:"local_authentication"`
 	Management            string     `json:"management"`
@@ -71,6 +74,12 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 		status:      st,
 		agentURL:    target.agent.Base.String(),
 	}
+	var loadedManifest *manifest.Manifest
+	if target.loaded != nil && target.loaded.Manifest != nil {
+		loadedManifest = target.loaded.Manifest
+		req := cloudflareRequirements(loadedManifest, st)
+		res.accessRequired = &req.Access
+	}
 
 	// Inspect local attempt records and pending Cloudflare approvals (read-only, best-effort).
 	var attempts []cloudflareAttempt
@@ -92,7 +101,7 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 
 	switch st.Mode {
 	case "managed":
-		populateManagedEnvironmentStatus(ctx, localAuth, &res, st, targetRef, pendingApproval)
+		populateManagedEnvironmentStatus(ctx, localAuth, &res, st, loadedManifest, targetRef, pendingApproval)
 	case "pending":
 		populatePendingEnvironmentStatus(&res, st, targetRef, pendingApproval)
 	case "manual":
@@ -104,7 +113,7 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 	return res, nil
 }
 
-func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudflareAuth, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef string, pending pendingCloudflareApproval) {
+func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudflareAuth, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, m *manifest.Manifest, targetRef string, pending pendingCloudflareApproval) {
 	cur := st.Current
 	if cur == nil {
 		res.Authentication = "managed"
@@ -125,7 +134,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	// Build required permissions list: live agent GETs can prove read access only;
 	// write permissions require independent OAuth provider policy verification.
 	needsDNS := len(zones) > 0 || len(st.RequiredZoneIDs) > 0
-	needsAccess := cur.AccessPermissions || st.AccessRequired || st.AccessOutstanding || slices.Contains(st.Dependencies, "access")
+	needsAccess := cur.AccessPermissions || cloudflareRequirements(m, st).Access
 	required := []string{"token:verify", "tunnel:read", "tunnel:write"}
 	for _, z := range zones {
 		required = append(required, "zone:"+z+":read")
@@ -775,6 +784,7 @@ func probeManualAgentHealth(ctx context.Context, agentHTTP *http.Client, target 
 func writeCloudflareEnvironmentStatusJSON(out io.Writer, res cloudflareEnvironmentResult) error {
 	doc := cloudflareEnvironmentStatusJSON{
 		CloudflareCredentialStatus: res.status,
+		AccessRequired:             res.accessRequired,
 		Authentication:             res.Authentication,
 		LocalAuthentication:        res.localAuth,
 		Management:                 res.Management,
@@ -840,6 +850,9 @@ func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironme
 	}
 	if st.KeptTunnel != nil {
 		fmt.Fprintf(out, "Kept tunnel    %s (%s)\n", st.KeptTunnel.Name, st.KeptTunnel.ID)
+	}
+	if res.accessRequired != nil && *res.accessRequired {
+		fmt.Fprintln(out, "Access         required")
 	}
 	if res.recordedSummary != "" {
 		fmt.Fprintf(out, "Recorded       %s\n", res.recordedSummary)

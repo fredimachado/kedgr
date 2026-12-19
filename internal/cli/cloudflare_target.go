@@ -69,7 +69,38 @@ func resolveCloudflareTarget(ctx context.Context, command string, f cloudflareFl
 		}
 	}
 
-	return checkCloudflareConnectionTarget(ctx, sel, agentTarget, loaded, prep, secretName, f.accountID)
+	target, err := checkCloudflareConnectionTarget(ctx, sel, agentTarget, loaded, prep, secretName, f.accountID)
+	if err != nil {
+		return cloudflareTarget{}, err
+	}
+	if command == "cloudflare status" && target.loaded == nil {
+		target.loaded = loadOptionalStatusManifest(sel, agentTarget)
+	}
+	return target, nil
+}
+
+// loadOptionalStatusManifest loads the effective manifest for cloudflare status
+// when available, without failing unlinked or checkout-free invocations and
+// without falling back to the current directory for an explicit --context.
+func loadOptionalStatusManifest(sel commandSelection, target *agentclient.Target) *manifest.Loaded {
+	dir := ""
+	if sel.envFrom == "--context" {
+		links, err := agentclient.ReadProjectLinks(sel.location.Value)
+		if err != nil {
+			return nil
+		}
+		dir = links[target.Project]
+	} else {
+		dir = sel.selector.ManifestDir
+	}
+	if dir == "" {
+		return nil
+	}
+	loaded, err := manifest.LoadDetailed(dir, target.Env)
+	if err != nil || loaded == nil || loaded.Manifest == nil || loaded.Manifest.Project != target.Project {
+		return nil
+	}
+	return loaded
 }
 
 // checkCloudflareConnectionTarget validates an already selected target without resolving it again.
