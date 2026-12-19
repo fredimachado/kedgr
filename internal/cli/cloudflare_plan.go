@@ -849,7 +849,7 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 				return 1
 			}
 		} else {
-			writeCloudflareConnectText(out, plan)
+			writeCloudflareConnectText(out, plan, styleFor(out, true))
 		}
 		if plan.preparation != nil || (plan.incomplete && !plan.additionalConsent) {
 			return 1
@@ -940,91 +940,91 @@ func writeCloudflareConnectJSON(out io.Writer, plan cloudflarePlan) error {
 	return err
 }
 
-func writeCloudflareConnectText(out io.Writer, plan cloudflarePlan) {
-	fmt.Fprintf(out, "Environment   %s/%s\n", plan.Project, plan.Environment)
-	fmt.Fprintf(out, "Agent         %s\n", plan.Agent)
+func writeCloudflareConnectText(out io.Writer, plan cloudflarePlan, s cliStyle) {
+	fmt.Fprintf(out, "%s%s/%s\n", s.paint(toneMuted, "Environment   "), terminalSafe(plan.Project), terminalSafe(plan.Environment))
+	fmt.Fprintf(out, "%s%s\n", s.paint(toneMuted, "Agent         "), terminalSafe(plan.Agent))
 	if plan.Account.ID != "" {
 		if plan.Account.Name != "" {
-			fmt.Fprintf(out, "Account       %s (%s)\n", plan.Account.Name, plan.Account.ID)
+			fmt.Fprintf(out, "%s%s %s\n", s.paint(toneMuted, "Account       "), terminalSafe(plan.Account.Name), s.paint(toneMuted, "("+terminalSafe(plan.Account.ID)+")"))
 		} else {
-			fmt.Fprintf(out, "Account       %s\n", plan.Account.ID)
+			fmt.Fprintf(out, "%s%s\n", s.paint(toneMuted, "Account       "), terminalSafe(plan.Account.ID))
 		}
 	}
 	if len(plan.Hosts) > 0 {
-		fmt.Fprintf(out, "Hostnames     %s\n", strings.Join(plan.Hosts, ", "))
+		fmt.Fprintf(out, "%s%s\n", s.paint(toneMuted, "Hostnames     "), terminalSafe(strings.Join(plan.Hosts, ", ")))
 	}
 	if len(plan.Zones) > 0 {
 		zoneLabels := make([]string, 0, len(plan.Zones))
 		for _, z := range plan.Zones {
 			if z.Zone.Name != "" {
-				zoneLabels = append(zoneLabels, fmt.Sprintf("%s (%s)", z.Zone.Name, z.Zone.ID))
+				zoneLabels = append(zoneLabels, terminalSafe(z.Zone.Name)+" "+s.paint(toneMuted, "("+terminalSafe(z.Zone.ID)+")"))
 			} else {
-				zoneLabels = append(zoneLabels, z.Zone.ID)
+				zoneLabels = append(zoneLabels, terminalSafe(z.Zone.ID))
 			}
 		}
-		fmt.Fprintf(out, "Zones         %s\n", strings.Join(zoneLabels, ", "))
+		fmt.Fprintf(out, "%s%s\n", s.paint(toneMuted, "Zones         "), strings.Join(zoneLabels, ", "))
 	}
 	if plan.SecretName != "" {
-		fmt.Fprintf(out, "Secret        %s\n", plan.SecretName)
+		fmt.Fprintf(out, "%s%s\n", s.paint(toneMuted, "Secret        "), terminalSafe(plan.SecretName))
 	}
 	if plan.preparation != nil {
 		fmt.Fprintf(out, "\n%s", plan.snippet)
 		return
 	}
 	if plan.incomplete && !plan.additionalConsent {
-		fmt.Fprintf(out, "\nPreview incomplete: %s\n", plan.incompleteReason)
+		fmt.Fprintln(out, "\n"+s.paint(toneWarning, "Preview incomplete: "+terminalSafe(plan.incompleteReason)))
 		return
 	}
 	if plan.Action == "replace" && plan.additionalConsent {
-		fmt.Fprintln(out, "\nCloudflare credentials need updating.")
+		fmt.Fprintln(out, "\n"+s.paint(toneWarning, "Cloudflare credentials need updating."))
 	}
 	accessAdded, otherAdded := splitAddedAccessPermissions(plan.Added)
 	if len(accessAdded) > 0 {
-		fmt.Fprintln(out, "\nAdd account-wide permissions")
+		fmt.Fprintln(out, "\n"+s.paint(toneBold, "Add account-wide permissions:"))
 		for _, item := range accessAdded {
-			fmt.Fprintf(out, "  + %s\n", item)
+			fmt.Fprintln(out, "  "+s.paint(toneOK, "+ "+terminalSafe(item)))
 		}
 	}
 	if len(otherAdded) > 0 {
-		fmt.Fprintln(out, "\nAdded permissions:")
+		fmt.Fprintln(out, "\n"+s.paint(toneBold, "Added permissions:"))
 		for _, item := range otherAdded {
-			fmt.Fprintf(out, "  + %s\n", item)
+			fmt.Fprintln(out, "  "+s.paint(toneOK, "+ "+terminalSafe(item)))
 		}
 	}
 	if len(plan.Retained) > 0 {
-		fmt.Fprintln(out, "\nRetained for cleanup:")
+		fmt.Fprintln(out, "\n"+s.paint(toneBold, "Retained for cleanup:"))
 		for _, item := range plan.Retained {
-			fmt.Fprintf(out, "  ~ %s\n", item)
+			fmt.Fprintln(out, "  "+s.paint(toneWarning, "~ "+terminalSafe(item)))
 		}
 	}
 	if len(plan.Removed) > 0 {
-		fmt.Fprintln(out, "\nRemoved permissions:")
+		fmt.Fprintln(out, "\n"+s.paint(toneBold, "Removed permissions:"))
 		for _, item := range plan.Removed {
-			fmt.Fprintf(out, "  - %s\n", item)
+			fmt.Fprintln(out, "  "+s.paint(toneError, "- "+terminalSafe(item)))
 		}
 	}
 	if len(plan.unresolvedPermissions) > 0 {
-		fmt.Fprintln(out, "\nPermissions to verify after authorization:")
+		fmt.Fprintln(out, "\n"+s.paint(toneBold, "Permissions to verify after authorization:"))
 		for _, item := range plan.unresolvedPermissions {
-			fmt.Fprintf(out, "  %s\n", item)
+			fmt.Fprintf(out, "  %s\n", terminalSafe(item))
 		}
 	}
 	if plan.additionalConsent {
-		fmt.Fprintln(out, "\nAdditional Cloudflare consent is required.")
+		fmt.Fprintln(out, "\n"+s.paint(toneWarning, "Additional Cloudflare consent is required."))
 	}
 	if plan.incomplete {
-		fmt.Fprintf(out, "\nPreview incomplete: %s\n", plan.incompleteReason)
+		fmt.Fprintln(out, "\n"+s.paint(toneWarning, "Preview incomplete: "+terminalSafe(plan.incompleteReason)))
 		return
 	}
 	switch {
 	case plan.ExpiresAt != nil:
-		fmt.Fprintf(out, "\nExpiry        %s\n", plan.ExpiresAt.UTC().Format(time.RFC3339))
+		fmt.Fprintf(out, "\n%s%s\n", s.paint(toneMuted, "Expiry        "), plan.ExpiresAt.UTC().Format(time.RFC3339))
 	case plan.expiryKnown:
-		fmt.Fprintln(out, "\nExpiry        No scheduled expiry")
+		fmt.Fprintln(out, "\n"+s.paint(toneMuted, "Expiry        ")+"No scheduled expiry")
 	default:
-		fmt.Fprintln(out, "\nExpiry        Unknown")
+		fmt.Fprintln(out, "\n"+s.paint(toneMuted, "Expiry        ")+"Unknown")
 	}
-	fmt.Fprintf(out, "Action        %s\n", cloudflareActionDescription(plan.Action))
+	fmt.Fprintf(out, "%s%s\n", s.paint(toneMuted, "Action        "), terminalSafe(cloudflareActionDescription(plan.Action)))
 }
 
 func cloudflareActionDescription(action string) string {
