@@ -11,38 +11,65 @@ from textwrap import dedent
 
 
 def early_readers(source):
-    # Keep quoted remote shell fragments visible, but discard shell comments.
     pending = ""
     start = 1
+    heredocs = []
     for number, line in enumerate(source.splitlines(), 1):
-        if line.lstrip().startswith("#"):
+        if heredocs:
+            delimiter, strip_tabs = heredocs[0]
+            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                heredocs.pop(0)
             continue
         if not pending:
             start = number
         pending += line
-        if pending.endswith("\\"):
-            pending = pending[:-1] + " "
-            continue
-        if pending.rstrip().endswith("|"):
-            pending += " "
-            continue
-        line, pending = pending, ""
-        lexer = shlex.shlex(line, posix=True)
+        # Preserve quoted words and operators; comments must go before continuation checks.
+        lexer = shlex.shlex(pending.replace("\\\n", " "), posix=False, punctuation_chars="|&;()<>")
         lexer.whitespace_split = True
         try:
             words = list(lexer)
         except ValueError:
-            # Heredoc contents and shell quotes can span physical lines.
-            words = [line] if not line.lstrip().startswith("#") else []
-        code = " ".join(words)
-        for match in re.finditer(r"(?<!\|)\|\s*(head\b|grep\s+((?:-[\w=-]+\s*)+))", code):
-            if match[1] == "head" or re.search(r"(?:^|\s)-(?:[A-Za-z]*[qm]|-quiet\b|-silent\b|-max-count\b)", match[2]):
+            pending += "\n"
+            continue
+        if words and words[-1] in ("|", "|&", "||", "&&", "\\"):
+            pending += "\n"
+            continue
+        pending = ""
+        for index, word in enumerate(words[:-1]):
+            if word == "<<":
+                delimiter = words[index + 1]
+                strip_tabs = delimiter.startswith("-")
+                heredocs.append((delimiter.lstrip("-").strip("'\""), strip_tabs))
+            if word not in ("|", "|&"):
+                continue
+            command = words[index + 1]
+            if command == "head":
                 yield start
+            elif command == "grep":
+                skip_argument = False
+                for argument in words[index + 2:]:
+                    if argument in ("|", "|&", ";", "&", "&&", "||") or not argument.strip("()"):
+                        break
+                    if skip_argument:
+                        skip_argument = False
+                        continue
+                    if argument == "--":
+                        break
+                    if argument in ("-e", "-f", "--regexp", "--file"):
+                        skip_argument = True
+                    elif re.match(r"-(?:[A-Za-z]*[qm]|-(?:quiet|silent|max-count)(?:=|$))", argument):
+                        yield start
+                        break
 
 
 assert list(early_readers("printf x | grep -Fxq x\nprintf x | grep -m 1 x\nprintf x | head -1")) == [1, 2, 3]
 assert not list(early_readers("# printf x | grep -q x\nprintf x # | head\nprintf x | grep -F x >/dev/null"))
 assert list(early_readers("printf x |\n  # reader\n  grep -qx x")) == [1]
+assert list(early_readers("seq 1000000 |& grep -q 1")) == [1]
+assert list(early_readers("seq 1000000 | # reader\n  head -1")) == [1]
+assert list(early_readers("seq 1000000 | grep -e running -q")) == [1]
+assert not list(early_readers('grep -E "error|head" file'))
+assert not list(early_readers("cat <<'TEXT'\nexample | head -1\nTEXT"))
 assert list(early_readers("printf x | \\\n  grep -Eq x\nprintf x | grep --max-count=1 x")) == [1, 3]
 
 
