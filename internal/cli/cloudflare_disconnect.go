@@ -51,20 +51,14 @@ func runCloudflareDisconnect(args []string, out, errout io.Writer) (code int) {
 	}
 	if markRetiredVisited {
 		if !opts.resume {
-			fmt.Fprintln(errout, "--mark-retired requires --resume")
-			fmt.Fprintln(errout, usageLine)
-			return 2
+			return refuseUsage(errout, "--mark-retired requires --resume", usageLine, false)
 		}
 		if !cloudflare.ValidResourceID(opts.markRetired) {
-			fmt.Fprintln(errout, "invalid Cloudflare token ID for --mark-retired")
-			fmt.Fprintln(errout, usageLine)
-			return 2
+			return refuseUsage(errout, "invalid Cloudflare token ID for --mark-retired", usageLine, false)
 		}
 	}
 	if confirmVisited && strings.TrimSpace(opts.confirm) == "" {
-		fmt.Fprintln(errout, "--confirm requires PROJECT/ENV")
-		fmt.Fprintln(errout, usageLine)
-		return 2
+		return refuseUsage(errout, "--confirm requires PROJECT/ENV", usageLine, false)
 	}
 
 	ctx, stop := cloudflareCommandContext()
@@ -76,12 +70,11 @@ func runCloudflareDisconnect(args []string, out, errout io.Writer) (code int) {
 			fmt.Fprintln(errout, "interrupted")
 			return 130
 		}
-		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		var usage agentclient.UsageError
 		if errors.As(err, &usage) {
-			fmt.Fprintln(errout, usageLine)
-			return 2
+			return refuseUsage(errout, terminalSafe(err.Error()), usageLine, false)
 		}
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
 	}
 

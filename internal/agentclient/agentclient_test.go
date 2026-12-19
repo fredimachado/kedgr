@@ -261,9 +261,26 @@ func TestParseConfigRefusesTheLayoutOfAnEarlierRelease(t *testing.T) {
 	}
 }
 
+func TestConfigLocationRefusesEmptyFlag(t *testing.T) {
+	t.Setenv(ConfigEnv, "/from/env.json")
+	got, err := ConfigLocation("", true)
+	var usage UsageError
+	if !errors.As(err, &usage) || got != (ChoiceValue{}) {
+		t.Fatalf("ConfigLocation(\"\", true): got %+v err %v, want UsageError", got, err)
+	}
+	got, err = ConfigLocation("", false)
+	if err != nil || got != (ChoiceValue{Value: "/from/env.json", From: "KEDGR_CONFIG"}) {
+		t.Fatalf("ConfigLocation(\"\", false): got %+v err %v, want KEDGR_CONFIG", got, err)
+	}
+	got, err = ConfigLocation("/from/flag.json", true)
+	if err != nil || got != (ChoiceValue{Value: "/from/flag.json", From: "--config"}) {
+		t.Fatalf("ConfigLocation(\"/from/flag.json\", true): got %+v err %v, want --config", got, err)
+	}
+}
+
 func TestConfigPathFlagWins(t *testing.T) {
 	t.Setenv(ConfigEnv, "/from/env.json")
-	got, err := ConfigPath("/from/flag.json")
+	got, err := ConfigPath("/from/flag.json", true)
 	if err != nil || got != "/from/flag.json" {
 		t.Fatalf("ConfigPath with a flag: %q %v", got, err)
 	}
@@ -271,7 +288,7 @@ func TestConfigPathFlagWins(t *testing.T) {
 
 func TestConfigPathReadsTheEnvironmentVariable(t *testing.T) {
 	t.Setenv(ConfigEnv, "/from/env.json")
-	got, err := ConfigPath("")
+	got, err := ConfigPath("", false)
 	if err != nil || got != "/from/env.json" {
 		t.Fatalf("ConfigPath with %s: %q %v", ConfigEnv, got, err)
 	}
@@ -284,7 +301,7 @@ func TestConfigPathDefaultsToTheUserConfigDirectory(t *testing.T) {
 	t.Setenv(ConfigEnv, "")
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
-	got, err := ConfigPath("")
+	got, err := ConfigPath("", false)
 	if want := filepath.Join(dir, "kedgr", "config.json"); err != nil || got != want {
 		t.Fatalf("ConfigPath: %q %v, want %s", got, err, want)
 	}
@@ -297,7 +314,7 @@ func TestConfigPathFailsWithoutAnyLocation(t *testing.T) {
 	t.Setenv(ConfigEnv, "")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOME", "")
-	if got, err := ConfigPath(""); err == nil || got != "" || !strings.Contains(err.Error(), "--config") {
+	if got, err := ConfigPath("", false); err == nil || got != "" || !strings.Contains(err.Error(), "--config") {
 		t.Fatalf("ConfigPath: %q %v", got, err)
 	}
 }

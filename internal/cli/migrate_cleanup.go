@@ -464,7 +464,7 @@ func runCleanup(ctx context.Context, cmd migrateCommand, sel agentclient.Selecto
 	var resolved *migrateSourceEntry
 	entry := func() (migrateSourceEntry, error) {
 		if resolved == nil {
-			path, err := agentclient.ConfigPath(f.config)
+			path, err := agentclient.ConfigPath(f.config, f.configGiven)
 			if err != nil {
 				return migrateSourceEntry{}, errors.New(cleanupNeedsToken)
 			}
@@ -499,7 +499,7 @@ func cleanupIdentity(cmd migrateCommand, sel agentclient.Selector) (scope.ID, er
 		project = cmd.manifest.Project
 	}
 	if project == "" {
-		path, err := agentclient.ConfigPath(cmd.f.config)
+		path, err := agentclient.ConfigPath(cmd.f.config, cmd.f.configGiven)
 		if err != nil {
 			return scope.ID{}, errors.New(cleanupNeedsProject)
 		}
@@ -524,7 +524,7 @@ func newCleanupRun(cmd migrateCommand, id scope.ID, entry func() (migrateSourceE
 	if err != nil {
 		return nil, err
 	}
-	opts := setup.Options{Env: id.Environment, Project: id.Project, CLIConfig: cmd.f.config, StepStarted: started}
+	opts := setup.Options{Env: id.Environment, Project: id.Project, CLIConfig: cmd.f.config, CLIConfigGiven: cmd.f.configGiven, StepStarted: started}
 	s := &setup.Session{R: runner, Opts: opts, DryRun: cmd.f.dry}
 	if cmd.f.verbose {
 		s.Log = setupCommandLog(errout, cmd.f.asJSON)

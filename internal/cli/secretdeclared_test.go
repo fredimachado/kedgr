@@ -67,7 +67,7 @@ func TestSecretGenerateWithoutANameRefusesANonemptyTail(t *testing.T) {
 	dir := declaredManifestDir(t)
 	var out, errout bytes.Buffer
 	code := Run([]string{"secret", "generate", "-e", "dev", "--config", cfg, "--manifest-dir", dir, "--", "DB_PASS"}, &out, &errout)
-	if code != 2 || out.Len() != 0 || strings.TrimSpace(errout.String()) != "this command accepts no arguments after --" || calls.Load() != 0 {
+	if code != 2 || out.Len() != 0 || strings.TrimSpace(errout.String()) != "this command accepts no arguments after --\nusage: kedgr secret generate [flags]" || calls.Load() != 0 {
 		t.Fatalf("exit %d stdout %q stderr %q calls %d", code, out.String(), errout.String(), calls.Load())
 	}
 }

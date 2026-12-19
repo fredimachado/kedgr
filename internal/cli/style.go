@@ -5,12 +5,24 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 
 	"kedgr/internal/agentclient"
 )
 
 func printRefusal(errout io.Writer, safeMessage string, human bool) {
 	fmt.Fprintln(errout, styleFor(errout, human).paint(toneError, safeMessage))
+}
+
+// refuseUsage prints a usage refusal followed by the command's usage line and returns exit code 2.
+func refuseUsage(errout io.Writer, safeMessage, usage string, human bool) int {
+	if strings.HasPrefix(safeMessage, "usage: ") {
+		usage = ""
+	}
+	if safeMessage != "" {
+		safeMessage = styleFor(errout, human).paint(toneError, safeMessage)
+	}
+	return agentclient.RefuseUsage(errout, safeMessage, usage)
 }
 
 func printAgentRefusal(errout io.Writer, safeMessage string, human, older bool) {

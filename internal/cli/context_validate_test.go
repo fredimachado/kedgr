@@ -199,7 +199,7 @@ func TestValidateContextPreservesMinimumVersionDiagnostic(t *testing.T) {
 func TestValidateContextFlagsAreScoped(t *testing.T) {
 	cfg, _, store, calls := validateContextFixture(t)
 	code, out, errs := runCLI("config", "validate", "--config", cfg)
-	if code != 2 || out != "" || errs != "--config requires --context for config validate\n" {
+	if code != 2 || out != "" || errs != "--config requires --context for config validate\nusage: kedgr config validate [flags]\n" {
 		t.Fatalf("profile without context: exit %d stdout %q stderr %q", code, out, errs)
 	}
 	for _, args := range [][]string{
@@ -234,11 +234,11 @@ func TestMalformedChangeCommandsRefuseContextBeforeResolution(t *testing.T) {
 			{[]string{"job", "logs"}, "usage: job run NAME | job logs NAME [--run ID] | job cancel NAME"},
 			{[]string{"backup", "run"}, "usage: backup list [--backup NAME] | backup run NAME"},
 			{[]string{"token", "create"}, tokenUsage},
-			{[]string{"config", "unknown"}, "config requires show or validate"},
-			{[]string{"config", "validate", "extra"}, "config requires show or validate"},
-			{[]string{"lock", "unknown"}, "invalid lock command"},
-			{[]string{"secret", "unknown"}, "invalid secret command"},
-			{[]string{"cancel"}, "--context is not a flag of cancel"},
+			{[]string{"config", "unknown"}, "config requires show or validate\n" + changeUsage("config", []string{"unknown"}, true)},
+			{[]string{"config", "validate", "extra"}, "config requires show or validate\n" + changeUsage("config", []string{"validate", "extra"}, true)},
+			{[]string{"lock", "unknown"}, "invalid lock command\n" + changeUsage("lock", []string{"unknown"}, true)},
+			{[]string{"secret", "unknown"}, "invalid secret command\n" + changeUsage("secret", []string{"unknown"}, true)},
+			{[]string{"cancel"}, "--context is not a flag of cancel\nusage: kedgr cancel OPERATION_ID [flags]"},
 		} {
 			for _, env := range [][]string{nil, {"-e", "dev"}} {
 				args := append(append([]string{}, tc.args...), "--context", "shop/prod", "--config", profile)

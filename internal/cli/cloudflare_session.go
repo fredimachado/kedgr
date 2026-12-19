@@ -65,6 +65,11 @@ func runCloudflareStatus(args []string, out, errout io.Writer) (code int) {
 		return 2
 	}
 
+	if opts.selection.configGiven {
+		if _, err := agentclient.ConfigLocation(opts.selection.config, true); err != nil {
+			return refuseUsage(errout, terminalSafe(err.Error()), usageLine, false)
+		}
+	}
 	if len(opts.selection.contexts) != 0 || opts.selection.envGiven || opts.selection.projectGiven {
 		return runCloudflareRemoteStatus(opts, usageLine, out, errout)
 	}
@@ -142,12 +147,11 @@ func runCloudflareRemoteStatus(opts cloudflareFlags, usageLine string, out, erro
 			fmt.Fprintln(errout, "interrupted")
 			return 130
 		}
-		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		var usage agentclient.UsageError
 		if errors.As(err, &usage) {
-			fmt.Fprintln(errout, usageLine)
-			return 2
+			return refuseUsage(errout, terminalSafe(err.Error()), usageLine, false)
 		}
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
 	}
 

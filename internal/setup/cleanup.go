@@ -317,7 +317,7 @@ func CheckCleanupEntry(opts Options, listen string) error {
 		return err
 	}
 	server := netip.MustParseAddrPort(normal)
-	path, err := agentclient.ConfigPath(opts.CLIConfig)
+	path, err := agentclient.ConfigPath(opts.CLIConfig, opts.CLIConfigGiven)
 	if err != nil {
 		// No location is known, so there is no local entry to compare, as in the removal's cli_config step.
 		return nil

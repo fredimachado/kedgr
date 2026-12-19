@@ -380,16 +380,16 @@ var contextUsageCases = []struct {
 }{
 	{[]string{"deploy", "api", "web", "--context", "demo/dev"}, deployContextUsageText},
 	{[]string{"apply", "api", "--context", "demo/dev"}, applyContextUsageText},
-	{[]string{"deploy", "api", "--version", "a", "--version", "b", "--context", "demo/dev"}, "--version given more than once"},
-	{[]string{"deploy", "api", "--version", "api=v1", "--context", "demo/dev"}, "--version APP=REF is for deploy without an app"},
-	{[]string{"deploy", "--version", "v1", "--version", "api=v2", "--context", "demo/dev"}, "--version REF cannot be combined with --version APP=REF"},
-	{[]string{"deploy", "--version", "v1", "--version", "v2", "--context", "demo/dev"}, "--version given more than once: use --version APP=REF"},
-	{[]string{"deploy", "--version", "=v1", "--context", "demo/dev"}, "--version =v1: an app is needed before ="},
-	{[]string{"deploy", "--version", "api=", "--context", "demo/dev"}, "--version api=: a version is needed after ="},
-	{[]string{"deploy", "--version", "api=v1", "--version", "api=v2", "--context", "demo/dev"}, "--version given twice for app api"},
-	{[]string{"deploy", "--version", "", "--context", "demo/dev"}, "--version requires a REF"},
-	{[]string{"deploy", "--adopt", "--context", "demo/dev"}, "--adopt needs an app: kedgr deploy APP --adopt"},
-	{[]string{"deploy", "--request-id", "r1", "--context", "demo/dev"}, "--request-id needs an app: kedgr deploy APP --request-id"},
+	{[]string{"deploy", "api", "--version", "a", "--version", "b", "--context", "demo/dev"}, "--version given more than once\n" + deployContextUsageText},
+	{[]string{"deploy", "api", "--version", "api=v1", "--context", "demo/dev"}, "--version APP=REF is for deploy without an app\n" + deployContextUsageText},
+	{[]string{"deploy", "--version", "v1", "--version", "api=v2", "--context", "demo/dev"}, "--version REF cannot be combined with --version APP=REF\n" + deployContextUsageText},
+	{[]string{"deploy", "--version", "v1", "--version", "v2", "--context", "demo/dev"}, "--version given more than once: use --version APP=REF\n" + deployContextUsageText},
+	{[]string{"deploy", "--version", "=v1", "--context", "demo/dev"}, "--version =v1: an app is needed before =\n" + deployContextUsageText},
+	{[]string{"deploy", "--version", "api=", "--context", "demo/dev"}, "--version api=: a version is needed after =\n" + deployContextUsageText},
+	{[]string{"deploy", "--version", "api=v1", "--version", "api=v2", "--context", "demo/dev"}, "--version given twice for app api\n" + deployContextUsageText},
+	{[]string{"deploy", "--version", "", "--context", "demo/dev"}, "--version requires a REF\n" + deployContextUsageText},
+	{[]string{"deploy", "--adopt", "--context", "demo/dev"}, "--adopt needs an app: kedgr deploy APP --adopt\n" + deployContextUsageText},
+	{[]string{"deploy", "--request-id", "r1", "--context", "demo/dev"}, "--request-id needs an app: kedgr deploy APP --request-id\n" + deployContextUsageText},
 	{[]string{"deploy", "api", "--context", "demo/dev", "-e", "dev"}, "--context cannot be repeated or combined with --project or -e\n" + deployContextUsageText},
 	{[]string{"deploy", "--context", "demo/dev", "--context", "demo/dev"}, "--context cannot be repeated or combined with --project or -e\n" + deployContextUsageText},
 	{[]string{"apply", "--context", "demo/dev", "--project", "demo"}, "--context cannot be repeated or combined with --project or -e\n" + applyContextUsageText},
@@ -411,7 +411,7 @@ func TestContextDeploymentUsagePrecedesResolution(t *testing.T) {
 	cases := append(slices.Clone(contextUsageCases), struct {
 		args []string
 		want string
-	}{[]string{"deploy", "-e", "dev", "--version", ""}, "--version requires a REF"})
+	}{[]string{"deploy", "-e", "dev", "--version", ""}, "--version requires a REF\nusage: kedgr deploy [APP] [flags]"})
 	for _, profile := range []string{t.TempDir(), cfg} {
 		for _, tc := range cases {
 			args := append(slices.Clone(tc.args), "--config", profile)

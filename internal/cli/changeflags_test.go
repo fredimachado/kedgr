@@ -174,7 +174,7 @@ func TestChangeCommandsRefuseFlagsTheyDoNotUse(t *testing.T) {
 			calls.Store(0)
 			var out, errout bytes.Buffer
 			code := Run(cc.argv(cfg, fl...), &out, &errout)
-			want := refusalMessage(cc.name, fl[0])
+			want := refusalMessage(cc.name, fl[0]) + "\n" + changeUsage(cc.pos[0], cc.pos[1:], fl[0] == "--context")
 			if code != 2 || strings.TrimSpace(errout.String()) != want {
 				t.Errorf("%s %v: exit %d stderr %q, want exit 2 with %q", cc.name, fl, code, errout.String(), want)
 			}
@@ -263,7 +263,7 @@ func TestExecRefusesRoleAndServiceTogether(t *testing.T) {
 	cfg := ingressCLIConfig(t, server.URL)
 	var out, errout bytes.Buffer
 	args := []string{"exec", "api", "--service", "x", "--role", "y", "-e", "dev", "--config", cfg, "--", "true"}
-	if code := Run(args, &out, &errout); code != 2 || strings.TrimSpace(errout.String()) != "--role and --service cannot be combined" || calls.Load() != 0 {
+	if code := Run(args, &out, &errout); code != 2 || strings.TrimSpace(errout.String()) != "--role and --service cannot be combined\nusage: kedgr exec APP [flags] -- COMMAND..." || calls.Load() != 0 {
 		t.Fatalf("exit %d stderr %q (agent calls %d), want exit 2 with the refusal and no call", code, errout.String(), calls.Load())
 	}
 }

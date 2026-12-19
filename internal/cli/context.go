@@ -143,14 +143,11 @@ func runContextCurrent(args []string, out, errout io.Writer) int {
 	}
 	selection, err := resolveSelection("context current", in)
 	if err != nil {
-		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		var usage agentclient.UsageError
 		if errors.As(err, &usage) {
-			if len(opts.contexts) != 0 {
-				fmt.Fprintln(errout, "usage: "+contextCurrentSyntax)
-			}
-			return 2
+			return refuseUsage(errout, terminalSafe(err.Error()), "usage: "+contextCurrentSyntax, false)
 		}
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
 	}
 	details, err := selection.inspect()
@@ -186,15 +183,26 @@ func runContextAdd(args []string, out, errout io.Writer) int {
 		return 2
 	}
 	usage := func(format string, a ...any) int {
-		fmt.Fprintf(errout, format+"\n", a...)
-		fmt.Fprintln(errout, contextUsage)
-		return 2
+		return refuseUsage(errout, fmt.Sprintf(format, a...), contextUsage, false)
 	}
 	if fset.NArg() != 0 || opts.project == "" || opts.env == "" || opts.rawURL == "" || opts.tokenEnv == "" {
 		return usage("context add needs --project, -e, --url and --token-env")
 	}
-	path, err := agentclient.ConfigPath(opts.config)
+	var configGiven, hostGiven bool
+	fset.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "config":
+			configGiven = true
+		case "host":
+			hostGiven = true
+		}
+	})
+	path, err := agentclient.ConfigPath(opts.config, configGiven)
 	if err != nil {
+		var usageErr agentclient.UsageError
+		if errors.As(err, &usageErr) {
+			return usage("%v", err)
+		}
 		fmt.Fprintln(errout, err)
 		return 1
 	}
@@ -205,11 +213,9 @@ func runContextAdd(args []string, out, errout io.Writer) int {
 	}
 	have, existed := c.Projects[opts.project].Environments[opts.env]
 	entry := agentclient.Environment{URL: opts.rawURL, TokenEnv: opts.tokenEnv, Host: have.Host}
-	fset.Visit(func(f *flag.Flag) {
-		if f.Name == "host" {
-			entry.Host = opts.host
-		}
-	})
+	if hostGiven {
+		entry.Host = opts.host
+	}
 	changed, err := c.Put(opts.project, opts.env, entry)
 	if err != nil {
 		return usage("%v", err)
@@ -333,16 +339,23 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 		return 2
 	}
 	if fset.NArg() != 0 {
-		fmt.Fprintln(errout, "context list takes no arguments")
-		fmt.Fprintln(errout, contextUsage)
-		return 2
+		return refuseUsage(errout, "context list takes no arguments", contextUsage, false)
 	}
 	if opts.tree && opts.asJSON {
-		fmt.Fprintln(errout, "--tree cannot be combined with --json")
-		return 2
+		return refuseUsage(errout, "--tree cannot be combined with --json", "usage: "+contextListSyntax, false)
 	}
-	path, err := agentclient.ConfigPath(opts.config)
+	var configGiven bool
+	fset.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			configGiven = true
+		}
+	})
+	path, err := agentclient.ConfigPath(opts.config, configGiven)
 	if err != nil {
+		var usageErr agentclient.UsageError
+		if errors.As(err, &usageErr) {
+			return refuseUsage(errout, err.Error(), "usage: "+contextListSyntax, false)
+		}
 		fmt.Fprintln(errout, err)
 		return 1
 	}
@@ -507,15 +520,23 @@ func runContextRemove(args []string, out, errout io.Writer) (code int) {
 		return 2
 	}
 	usage := func(format string, a ...any) int {
-		fmt.Fprintf(errout, format+"\n", a...)
-		fmt.Fprintln(errout, contextUsage)
-		return 2
+		return refuseUsage(errout, fmt.Sprintf(format, a...), contextUsage, false)
 	}
 	if fset.NArg() != 0 || opts.project == "" || opts.env == "" {
 		return usage("context remove needs --project and -e")
 	}
-	path, err := agentclient.ConfigPath(opts.config)
+	var configGiven bool
+	fset.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			configGiven = true
+		}
+	})
+	path, err := agentclient.ConfigPath(opts.config, configGiven)
 	if err != nil {
+		var usageErr agentclient.UsageError
+		if errors.As(err, &usageErr) {
+			return usage("%v", err)
+		}
 		fmt.Fprintln(errout, err)
 		return 1
 	}

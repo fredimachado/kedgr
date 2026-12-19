@@ -125,8 +125,13 @@ type TargetDetails struct {
 	Config      ChoiceValue `json:"config"`
 }
 
-// ConfigLocation selects the CLI configuration file and records its source.
-func ConfigLocation(flag string) (ChoiceValue, error) {
+// ConfigLocation selects the CLI configuration file and records its source. given says whether --config was on the
+// command line: when it was, an empty value is a usage error and nothing falls back to KEDGR_CONFIG or the user config
+// directory.
+func ConfigLocation(flag string, given bool) (ChoiceValue, error) {
+	if given && flag == "" {
+		return ChoiceValue{}, UsageError("--config requires a file")
+	}
 	if flag != "" {
 		return ChoiceValue{flag, "--config"}, nil
 	}
@@ -141,9 +146,24 @@ func ConfigLocation(flag string) (ChoiceValue, error) {
 }
 
 // ConfigPath returns the selected CLI configuration file.
-func ConfigPath(flag string) (string, error) {
-	location, err := ConfigLocation(flag)
+func ConfigPath(flag string, given bool) (string, error) {
+	location, err := ConfigLocation(flag, given)
 	return location.Value, err
+}
+
+// RefuseUsage writes a usage refusal followed by the command's usage line and returns exit code 2.
+// When message already begins with "usage: ", it is printed once without appending usage.
+func RefuseUsage(errout io.Writer, message, usage string) int {
+	if message != "" {
+		fmt.Fprintln(errout, message)
+		if strings.HasPrefix(message, "usage: ") {
+			return 2
+		}
+	}
+	if usage != "" {
+		fmt.Fprintln(errout, usage)
+	}
+	return 2
 }
 
 // EnvironmentName is the environment a command means. given says whether -e was on the command line: when it was, flag is

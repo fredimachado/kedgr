@@ -169,9 +169,7 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 	}
 	scopes, err := cfoauth.ProfileScopes(opts.permissions)
 	if err != nil {
-		fmt.Fprintln(errout, err)
-		fmt.Fprintln(errout, usageLine)
-		return 2
+		return refuseUsage(errout, err.Error(), usageLine, false)
 	}
 	if !opts.noBrowser {
 		if opts.asJSON {

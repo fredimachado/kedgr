@@ -24,12 +24,11 @@ func runVersion(args []string, out, errout io.Writer) int {
 		return code
 	}
 	if arg, ok := flags.parse(args); !ok {
+		msg := "version takes no argument"
 		if strings.HasPrefix(arg, "-") {
-			fmt.Fprintf(errout, "unknown flag %s\n", arg)
-		} else {
-			fmt.Fprintln(errout, "version takes no argument")
+			msg = fmt.Sprintf("unknown flag %s", arg)
 		}
-		return 2
+		return refuseUsage(errout, msg, "usage: kedgr version [flags]", false)
 	}
 	if !jsonOutput {
 		fmt.Fprintf(out, "kedgr %s %s/%s\n", version.String(), runtime.GOOS, runtime.GOARCH)

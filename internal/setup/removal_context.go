@@ -33,7 +33,7 @@ func removeCLIConfigStep(ctx context.Context, s *Session) (string, string, error
 
 func removeLocalContext(ctx context.Context, s *Session) (string, string, error) {
 	id := s.removal.ID
-	path, err := agentclient.ConfigPath(s.Opts.CLIConfig)
+	path, err := agentclient.ConfigPath(s.Opts.CLIConfig, s.Opts.CLIConfigGiven)
 	if err != nil {
 		return StatusSkipped, "no local CLI configuration was found", nil
 	}

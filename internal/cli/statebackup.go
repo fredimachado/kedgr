@@ -62,18 +62,15 @@ func runStateRestore(args []string, out, errout io.Writer) (code int) {
 		return 2
 	}
 	if opts.projectFlag != "" && !scope.ValidProject(opts.projectFlag) {
-		fmt.Fprintln(errout, "valid --project required")
-		return 2
+		return refuseUsage(errout, "valid --project required", stateRestoreUsage, false)
 	}
 	access, secret := os.Getenv("KEDGR_S3_ACCESS_KEY"), os.Getenv("KEDGR_S3_SECRET_KEY")
 	if access == "" || secret == "" {
-		fmt.Fprintln(errout, "set KEDGR_S3_ACCESS_KEY and KEDGR_S3_SECRET_KEY")
-		return 2
+		return refuseUsage(errout, "set KEDGR_S3_ACCESS_KEY and KEDGR_S3_SECRET_KEY", stateRestoreUsage, false)
 	}
 	parts := strings.Split(opts.object, "/")
 	if len(parts) < 3 || !scope.ValidEnvironment(parts[1]) {
-		fmt.Fprintln(errout, "object key must start with PROJECT/ENVIRONMENT/")
-		return 2
+		return refuseUsage(errout, "object key must start with PROJECT/ENVIRONMENT/", stateRestoreUsage, false)
 	}
 	ctx, stop := commandContext()
 	defer finishInterrupt(ctx, stop, &code)
@@ -94,8 +91,7 @@ func runStateRestore(args []string, out, errout io.Writer) (code int) {
 		return 2
 	}
 	if parts[0] != project {
-		fmt.Fprintln(errout, "object key must start with PROJECT/ENVIRONMENT/")
-		return 2
+		return refuseUsage(errout, "object key must start with PROJECT/ENVIRONMENT/", stateRestoreUsage, false)
 	}
 	progress = startWait(errout, true, "restoring state")
 	rep, err := statebackup.Restore(ctx, statebackup.RestoreOptions{Endpoint: opts.endpoint, Region: opts.region, Bucket: opts.bucket, Object: opts.object,
@@ -184,8 +180,7 @@ func projectsWithEnvironment(ctx context.Context, store objectstore.Store, envir
 // it. It exits 0 only when the snapshot succeeded.
 func runStateBackupCommand(ctx context.Context, f commandFlags, base *url.URL, prefix, token string, out, errout io.Writer) int {
 	if len(f.pos) != 0 {
-		fmt.Fprintln(errout, "state-backup takes no arguments")
-		return 2
+		return refuseUsage(errout, "state-backup takes no arguments", changeUsage("state-backup", nil, false), !f.json)
 	}
 	return runStateBackup(ctx, agentclient.NewHTTPClient(), base, prefix, token, f.json, out, errout)
 }

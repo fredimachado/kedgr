@@ -70,11 +70,9 @@ func runUpdate(args []string, out, errout io.Writer) (code int) {
 	}
 	if arg, ok := flags.parse(args); !ok {
 		if strings.HasPrefix(arg, "-") && !slices.ContainsFunc(flags, func(option localFlag) bool { return option.name == arg }) {
-			fmt.Fprintf(errout, "unknown flag %s\n", arg)
-		} else {
-			fmt.Fprintln(errout, updateUsage)
+			return refuseUsage(errout, fmt.Sprintf("unknown flag %s", arg), updateUsage, false)
 		}
-		return 2
+		return refuseUsage(errout, "", updateUsage, false)
 	}
 	for i := 0; i < len(args); i++ {
 		if args[i] != "--version" {
@@ -82,8 +80,7 @@ func runUpdate(args []string, out, errout io.Writer) (code int) {
 		}
 		i++
 		if _, ok := selfupdate.ParseVersion(args[i]); !ok {
-			fmt.Fprintln(errout, "--version must be a release version such as v2.1.0")
-			return 2
+			return refuseUsage(errout, "--version must be a release version such as v2.1.0", updateUsage, false)
 		}
 	}
 	ctx, stop := commandContextFor(os.Interrupt, syscall.SIGTERM)

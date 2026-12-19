@@ -116,8 +116,8 @@ func TestFollowRefusesBeforeTheAgent(t *testing.T) {
 	}{
 		{"no request id", nil, "usage: follow REQUEST_ID -e ENV [--json]\n"},
 		{"two request ids", []string{"a", "b"}, "usage: follow REQUEST_ID -e ENV [--json]\n"},
-		{"space", []string{"a b"}, "invalid request id\n"},
-		{"terminal escape", []string{"token\x1b[2J"}, "invalid request id\n"},
+		{"space", []string{"a b"}, "invalid request id\nusage: follow REQUEST_ID -e ENV [--json]\n"},
+		{"terminal escape", []string{"token\x1b[2J"}, "invalid request id\nusage: follow REQUEST_ID -e ENV [--json]\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

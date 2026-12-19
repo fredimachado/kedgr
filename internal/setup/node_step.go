@@ -312,7 +312,7 @@ func (s *Session) nodeAdminToken() (string, error) {
 	project, env := s.Opts.Project, s.Opts.Env
 	var entry agentclient.Environment
 	store := s.Opts.Tokens
-	if path, err := agentclient.ConfigPath(s.Opts.CLIConfig); err == nil {
+	if path, err := agentclient.ConfigPath(s.Opts.CLIConfig, s.Opts.CLIConfigGiven); err == nil {
 		if c, err := ReadCLIConfig(path); err == nil {
 			entry = c.Projects[project].Environments[env]
 		}

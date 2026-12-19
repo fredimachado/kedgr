@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -38,7 +39,7 @@ func runSecretSetMissing(ctx context.Context, f commandFlags, target *agentclien
 	if !manifestMatchesTarget(errout, dir, m.Project, target.Project) {
 		return 2
 	}
-	location, err := agentclient.ConfigLocation(f.config)
+	location, err := agentclient.ConfigLocation(f.config, slices.Contains(f.given, "--config"))
 	if err != nil {
 		fmt.Fprintln(errout, "CLI configuration location is unavailable")
 		return 1

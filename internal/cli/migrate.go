@@ -40,6 +40,7 @@ const migrateUsage = "usage: kedgr migrate -e ENV (--host USER@SERVER | --server
 type migrateFlags struct {
 	env, host, server, project, listen, dir, binary, config string
 	abort, cleanup, noInstall, dry, asJSON, verbose         bool
+	configGiven                                             bool
 }
 
 func migrateFlagSet(f *migrateFlags, errout io.Writer) *flag.FlagSet {
@@ -128,6 +129,8 @@ func parseMigrate(args []string, errout io.Writer) (migrateCommand, int) {
 			hostGiven = true
 		case "server":
 			serverGiven = true
+		case "config":
+			f.configGiven = true
 		case "listen", "binary", "no-install-docker", "dry-run":
 			if moveOnly == "" {
 				moveOnly = present.Name
@@ -139,9 +142,7 @@ func parseMigrate(args []string, errout io.Writer) (migrateCommand, int) {
 	})
 	f.env, c.envFromVariable = agentclient.EnvironmentName(f.env, envGiven)
 	usage := func(format string, a ...any) (migrateCommand, int) {
-		printRefusal(errout, terminalSafe(fmt.Sprintf(format, a...)), !f.asJSON)
-		fmt.Fprintln(errout, migrateUsage)
-		return migrateCommand{}, 2
+		return migrateCommand{}, refuseUsage(errout, terminalSafe(fmt.Sprintf(format, a...)), migrateUsage, !f.asJSON)
 	}
 	switch {
 	case fset.NArg() != 0:
@@ -167,6 +168,11 @@ func parseMigrate(args []string, errout io.Writer) (migrateCommand, int) {
 		return usage("migrate --cleanup needs --host USER@SERVER or --server NAME")
 	case f.project != "" && !scope.ValidProject(f.project):
 		return usage("invalid --project %q", f.project)
+	}
+	if f.configGiven {
+		if _, err := agentclient.ConfigLocation(f.config, true); err != nil {
+			return usage("%v", err)
+		}
 	}
 	if f.listen != "" {
 		var err error
@@ -277,8 +283,12 @@ func runMigrateWithContext(ctx context.Context, args []string, out, errout io.Wr
 		// Cleanup resolves the configuration's location only when it needs the configuration (review S9-F3 r2).
 		return runCleanup(ctx, cmd, sel, out, errout)
 	}
-	path, err := agentclient.ConfigPath(f.config)
+	path, err := agentclient.ConfigPath(f.config, f.configGiven)
 	if err != nil {
+		var usageErr agentclient.UsageError
+		if errors.As(err, &usageErr) {
+			return refuseUsage(errout, terminalSafe(err.Error()), migrateUsage, !f.asJSON)
+		}
 		printRefusal(errout, terminalSafe(err.Error()), !f.asJSON)
 		return 1
 	}
@@ -344,9 +354,7 @@ func runMigrateWithContext(ctx context.Context, args []string, out, errout io.Wr
 	report.OK = m.run(ctx)
 	progress.Close()
 	if m.usage != nil {
-		printRefusal(errout, terminalSafe(m.usage.text), !f.asJSON)
-		fmt.Fprintln(errout, migrateUsage)
-		return 2
+		return refuseUsage(errout, terminalSafe(m.usage.text), migrateUsage, !f.asJSON)
 	}
 	report.StoppedAt = m.stoppedAt
 	report.Volumes = m.volumeReport
@@ -448,7 +456,7 @@ func migrateSessionOptions(cmd migrateCommand, id scope.ID, src migrateSourceEnt
 	if cmd.f.binary != "" {
 		binaries = setup.LocalBinaries(cmd.f.binary)
 	}
-	opts := setup.Options{Env: id.Environment, Project: id.Project, CLIConfig: cmd.f.config, Network: c.Network, Protected: c.Protected,
+	opts := setup.Options{Env: id.Environment, Project: id.Project, CLIConfig: cmd.f.config, CLIConfigGiven: cmd.f.configGiven, Network: c.Network, Protected: c.Protected,
 		KeyFile: keyFile, ListenIP: cmd.listenIP, ListenPort: cmd.listenPort, DefaultListenIP: cmd.defaultListenIP, SwarmIP: cmd.swarmIP, Server: cmd.agentServer, Binary: binaries,
 		NoInstallDocker: cmd.f.noInstall, Build: setupBuild(), ReleaseURL: os.Getenv("KEDGR_RELEASE_URL"), Doctor: setupDoctor,
 		Tokens: src.store}

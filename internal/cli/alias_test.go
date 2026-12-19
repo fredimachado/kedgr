@@ -568,7 +568,7 @@ func TestAliasKeepsInvalidExplicitEnvironmentDiagnostic(t *testing.T) {
 	t.Chdir(writeDevOnlyHoldAlias(t, "lock acquire -m"))
 	var out, errs bytes.Buffer
 	code := Run([]string{"hold", "-e", "dev", "--", "-e", "Bad!", "--config", cfg}, &out, &errs)
-	if code != 2 || out.Len() != 0 || errs.String() != "valid -e environment required\n" {
+	if code != 2 || out.Len() != 0 || errs.String() != "valid -e environment required\nusage: kedgr lock acquire [flags]\n" {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), errs.String())
 	}
 	if len(asked()) != 0 {

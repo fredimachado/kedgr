@@ -195,7 +195,7 @@ func prepareRemoval(ctx context.Context, s *Session, purge bool) (string, string
 	if pending != nil && rec.NetworkID != pending.NetworkID {
 		return "", "", retireRemovalRecord(id, "the configured Docker network changed since this removal started")
 	}
-	if local, err := agentclient.ConfigPath(s.Opts.CLIConfig); err == nil {
+	if local, err := agentclient.ConfigPath(s.Opts.CLIConfig, s.Opts.CLIConfigGiven); err == nil {
 		if _, err := ReadCLIConfig(local); err != nil {
 			return "", "", err
 		}

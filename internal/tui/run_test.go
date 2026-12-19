@@ -52,6 +52,44 @@ func TestRunRefusesBadArguments(t *testing.T) {
 	}
 }
 
+func TestRunUsageRefusalsPrintUsage(t *testing.T) {
+	t.Setenv("KEDGR_TOKEN_STORE", "none")
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "cli.json")
+	if err := os.WriteFile(cfg, []byte(`{"projects":{"demo":{"environments":{"dev":{"url":"http://127.0.0.1:1","token_env":"KEDGR_TEST_UI_TOKEN"}}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(agentclient.ConfigEnv, cfg)
+	for _, tc := range []struct {
+		name    string
+		env     string
+		args    []string
+		refusal string
+	}{
+		{"missing value", "", []string{"-e"}, "missing value for -e"},
+		{"invalid environment", "", []string{"-e", "INVALID"}, "valid -e environment required"},
+		{"invalid KEDGR_ENV", "INVALID", nil, "KEDGR_ENV is not a valid environment"},
+		{"invalid project", "", []string{"--project", "INVALID"}, "valid --project required"},
+		{"empty config", "", []string{"--config", ""}, "--config requires a file"},
+		{"unknown flag", "", []string{"--unknown"}, "unknown argument --unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(agentclient.EnvironmentEnv, tc.env)
+			var out, errs bytes.Buffer
+			code := Run(t.Context(), tc.args, strings.NewReader(""), &out, &errs)
+			if code != 2 || out.Len() != 0 {
+				t.Fatalf("exit %d stdout %q stderr %q", code, out.String(), errs.String())
+			}
+			if !strings.Contains(errs.String(), tc.refusal) {
+				t.Errorf("stderr %q missing refusal %q", errs.String(), tc.refusal)
+			}
+			if !strings.Contains(errs.String(), usage) {
+				t.Errorf("stderr %q missing usage line %q", errs.String(), usage)
+			}
+		})
+	}
+}
+
 func TestRunTakesTheEnvironmentFromKedgrEnv(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "cli.json")

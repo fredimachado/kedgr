@@ -254,7 +254,7 @@ func TestInteractiveStillNeedsACommand(t *testing.T) {
 	a := newSessionAgent(t, nil)
 	cfg := ingressCLIConfig(t, a.URL)
 	var out, errout bytes.Buffer
-	if code := Run([]string{"exec", "web", "-i", "-e", "dev", "--config", cfg}, &out, &errout); code != 2 || strings.TrimSpace(errout.String()) != "exec requires a command after --" {
+	if code := Run([]string{"exec", "web", "-i", "-e", "dev", "--config", cfg}, &out, &errout); code != 2 || strings.TrimSpace(errout.String()) != "exec requires a command after --\nusage: kedgr exec APP [flags] -- COMMAND..." {
 		t.Fatalf("exit %d err %q", code, errout.String())
 	}
 }

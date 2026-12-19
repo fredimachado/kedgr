@@ -191,8 +191,8 @@ func TestAuthorizationDeployRefusesUsage(t *testing.T) {
 		{[]string{"authorization"}, authorizationUsage},
 		{[]string{"authorization", "rollback"}, authorizationUsage},
 		{[]string{"authorization", "deploy", "web"}, authorizationUsage},
-		{[]string{"authorization", "deploy", "--dry-run"}, "--dry-run is not a flag of authorization deploy"},
-		{[]string{"authorization", "deploy", "--", "--allow-recreate"}, "authorization accepts no arguments after --"},
+		{[]string{"authorization", "deploy", "--dry-run"}, "--dry-run is not a flag of authorization deploy\nusage: kedgr authorization deploy [flags]"},
+		{[]string{"authorization", "deploy", "--", "--allow-recreate"}, "authorization accepts no arguments after --\nusage: kedgr authorization deploy [flags]"},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			server, requests := authorizationAgent(t, 200, "application/json", authorizationAllowed)

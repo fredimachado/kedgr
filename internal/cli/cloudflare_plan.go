@@ -781,19 +781,13 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 	}
 	if opts.resume {
 		if opts.dryRun {
-			fmt.Fprintln(errout, "--resume cannot be combined with --dry-run")
-			fmt.Fprintln(errout, usageLine)
-			return 2
+			return refuseUsage(errout, "--resume cannot be combined with --dry-run", usageLine, false)
 		}
 		if accountIDGiven {
-			fmt.Fprintln(errout, "--resume cannot be combined with --account-id")
-			fmt.Fprintln(errout, usageLine)
-			return 2
+			return refuseUsage(errout, "--resume cannot be combined with --account-id", usageLine, false)
 		}
 		if opts.selection.dirGiven {
-			fmt.Fprintln(errout, "--resume cannot be combined with --manifest-dir")
-			fmt.Fprintln(errout, usageLine)
-			return 2
+			return refuseUsage(errout, "--resume cannot be combined with --manifest-dir", usageLine, false)
 		}
 	}
 
@@ -806,12 +800,11 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 			fmt.Fprintln(errout, "interrupted")
 			return 130
 		}
-		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		var usage agentclient.UsageError
 		if errors.As(err, &usage) {
-			fmt.Fprintln(errout, usageLine)
-			return 2
+			return refuseUsage(errout, terminalSafe(err.Error()), usageLine, false)
 		}
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
 	}
 

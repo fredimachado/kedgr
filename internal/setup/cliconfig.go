@@ -36,7 +36,7 @@ func cliConfigStep(ctx context.Context, s *Session) (string, string, error) {
 	s.credentialRead = false
 	url := s.AgentURL()
 	tokenEnv := DefaultTokenEnv(project, env)
-	path, err := agentclient.ConfigPath(s.Opts.CLIConfig)
+	path, err := agentclient.ConfigPath(s.Opts.CLIConfig, s.Opts.CLIConfigGiven)
 	if err != nil {
 		// No location is known, so the entry is for the person to add by hand.
 		s.TokenEnv = tokenEnv

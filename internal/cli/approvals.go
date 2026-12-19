@@ -31,7 +31,7 @@ const agentTokenSubcommand = "token"
 
 type agentTokenOptions struct {
 	project, env, name, config, tokenScope string
-	isAgent                                bool
+	isAgent, configGiven                   bool
 }
 
 func agentTokenFlags(opts *agentTokenOptions) localFlags {
@@ -41,13 +41,15 @@ func agentTokenFlags(opts *agentTokenOptions) localFlags {
 		localStringFlag("--project", &opts.project),
 		localStringFlag("--name", &opts.name),
 		localStringFlag("--scope", &opts.tokenScope),
-		localStringFlag("--config", &opts.config),
+		{name: "--config", takesValue: true, set: func(value string) { opts.config, opts.configGiven = value, true }},
 	}
 }
 
 // runAgentToken runs "agent token --project P -e ENV [--agent] [--name NAME] [--scope read|deploy|admin] [--config FILE]": it
 // makes a token, prints it once with its digest and the object that goes into the agent's configuration, and a line that adds
 // the environment to another machine's CLI configuration. The line never holds the token.
+const agentTokenUsage = "usage: agent token --project PROJECT -e ENV [--agent] [--name NAME] [--scope read|deploy|admin] [--config FILE]"
+
 func runAgentToken(args []string, out, errout io.Writer) int {
 	opts := agentTokenOptions{tokenScope: "read"}
 	flags := agentTokenFlags(&opts)
@@ -55,29 +57,26 @@ func runAgentToken(args []string, out, errout io.Writer) int {
 		return code
 	}
 	if _, ok := flags.parse(args); !ok {
-		fmt.Fprintln(errout, "usage: agent token --project PROJECT -e ENV [--agent] [--name NAME] [--scope read|deploy|admin] [--config FILE]")
-		return 2
+		return refuseUsage(errout, "", agentTokenUsage, false)
 	}
 	if !scope.ValidProject(opts.project) {
-		fmt.Fprintln(errout, "invalid project")
-		return 2
+		return refuseUsage(errout, "invalid project", agentTokenUsage, false)
 	}
 	if !scope.ValidEnvironment(opts.env) {
-		fmt.Fprintln(errout, "invalid environment")
-		return 2
+		return refuseUsage(errout, "invalid environment", agentTokenUsage, false)
 	}
 	id := scope.ID{Project: opts.project, Environment: opts.env}
 	if err := id.CheckLength(); err != nil {
-		fmt.Fprintln(errout, err)
-		return 2
+		return refuseUsage(errout, err.Error(), agentTokenUsage, false)
 	}
 	if opts.tokenScope != "read" && opts.tokenScope != "deploy" && opts.tokenScope != "admin" {
-		fmt.Fprintln(errout, "invalid scope: use read, deploy or admin")
-		return 2
+		return refuseUsage(errout, "invalid scope: use read, deploy or admin", agentTokenUsage, false)
 	}
 	if opts.name != "" && !agent.ValidTokenName(opts.name) {
-		fmt.Fprintln(errout, "invalid name: use letters, digits, dots, dashes and underscores")
-		return 2
+		return refuseUsage(errout, "invalid name: use letters, digits, dots, dashes and underscores", agentTokenUsage, false)
+	}
+	if opts.configGiven && opts.config == "" {
+		return refuseUsage(errout, "--config requires a file", agentTokenUsage, false)
 	}
 	urlHint := "http://ADDRESS:PORT"
 	if opts.config != "" {

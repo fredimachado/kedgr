@@ -56,19 +56,20 @@ func writeAccess(id agentclient.Identity, err error, t *agentclient.Target) (wri
 	return false, readOnly + "the agent token has the read scope; execute_resource_command needs deploy or admin"
 }
 
+const mcpUsage = "usage: mcp -e ENV [--project NAME] [--config CONFIG] [--manifest-dir DIR]"
+
 // Run is "kedgr mcp -e ENV [--project NAME] [--config CONFIG] [--manifest-dir DIR]": it serves MCP over stdin and stdout until
 // stdin ends or the process is stopped. Nothing but protocol messages goes to stdout; every other line goes to stderr, and none
 // holds the token.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var env, config, project string
-	var projectGiven bool
+	var projectGiven, configGiven bool
 	dir := manifest.DefaultDir()
 	flags := ValueFlags()
 	for i := 0; i < len(args); i++ {
 		if slices.Contains(flags, args[i]) {
 			if i+1 == len(args) {
-				fmt.Fprintf(stderr, "missing value for %s\n", args[i])
-				return 2
+				return agentclient.RefuseUsage(stderr, fmt.Sprintf("missing value for %s", args[i]), mcpUsage)
 			}
 			i++
 			switch args[i-1] {
@@ -76,6 +77,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				env = args[i]
 			case "--config":
 				config = args[i]
+				configGiven = true
 			case "--project":
 				project = args[i]
 				projectGiven = true
@@ -83,20 +85,21 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				dir = args[i]
 			}
 		} else {
-			fmt.Fprintf(stderr, "unknown argument %s\nusage: mcp -e ENV [--project NAME] [--config CONFIG] [--manifest-dir DIR]\n", args[i])
-			return 2
+			return agentclient.RefuseUsage(stderr, fmt.Sprintf("unknown argument %s", args[i]), mcpUsage)
 		}
 	}
 	if !scope.ValidEnvironment(env) {
-		fmt.Fprintln(stderr, "valid -e environment required")
-		return 2
+		return agentclient.RefuseUsage(stderr, "valid -e environment required", mcpUsage)
 	}
 	if projectGiven && !scope.ValidProject(project) {
-		fmt.Fprintln(stderr, "valid --project required")
-		return 2
+		return agentclient.RefuseUsage(stderr, "valid --project required", mcpUsage)
 	}
-	path, err := agentclient.ConfigPath(config)
+	path, err := agentclient.ConfigPath(config, configGiven)
 	if err != nil {
+		var usageErr agentclient.UsageError
+		if errors.As(err, &usageErr) {
+			return agentclient.RefuseUsage(stderr, err.Error(), mcpUsage)
+		}
 		fmt.Fprintln(stderr, err)
 		return 1
 	}

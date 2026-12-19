@@ -67,6 +67,40 @@ func TestRunRefusesBadArguments(t *testing.T) {
 	}
 }
 
+func TestRunUsageRefusalsPrintUsage(t *testing.T) {
+	t.Setenv("KEDGR_TOKEN_STORE", "none")
+	t.Setenv(agentclient.EnvironmentEnv, "")
+	t.Setenv("KEDGR_MCP_TEST_TOKEN", testToken)
+	good := writeConfig(t, "http://127.0.0.1:1")
+	t.Setenv(agentclient.ConfigEnv, good)
+	const wantUsage = "usage: mcp -e ENV [--project NAME] [--config CONFIG] [--manifest-dir DIR]"
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		refusal string
+	}{
+		{"missing value", []string{"-e"}, "missing value for -e"},
+		{"invalid environment", []string{"-e", "INVALID"}, "valid -e environment required"},
+		{"invalid project", []string{"-e", "dev", "--project", "INVALID"}, "valid --project required"},
+		{"empty config", []string{"-e", "dev", "--config", ""}, "--config requires a file"},
+		{"unknown flag", []string{"--unknown"}, "unknown argument --unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errs bytes.Buffer
+			code := Run(t.Context(), tc.args, strings.NewReader(""), &out, &errs)
+			if code != 2 || out.Len() != 0 {
+				t.Fatalf("exit %d stdout %q stderr %q", code, out.String(), errs.String())
+			}
+			if !strings.Contains(errs.String(), tc.refusal) {
+				t.Errorf("stderr %q missing refusal %q", errs.String(), tc.refusal)
+			}
+			if !strings.Contains(errs.String(), wantUsage) {
+				t.Errorf("stderr %q missing usage line %q", errs.String(), wantUsage)
+			}
+		})
+	}
+}
+
 func TestRunIgnoresKedgrEnv(t *testing.T) {
 	t.Setenv("KEDGR_MCP_TEST_TOKEN", testToken)
 	t.Setenv(agentclient.EnvironmentEnv, "dev")

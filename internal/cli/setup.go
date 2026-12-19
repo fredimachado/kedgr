@@ -293,7 +293,7 @@ func runSetupWithContext(ctx context.Context, args []string, out, errout io.Writ
 func runSetupTarget(ctx context.Context, f setupFlags, from setupFrom, target setupTarget, agentSession *setup.Session, progress *progressLine, indent string, words bool, out, errout io.Writer) (setupReport, *setup.Session) {
 	var preflightErr error
 	var steps []setup.Step
-	opts := setup.Options{Local: target.local, Env: f.env, Project: from.project, CLIConfig: f.config, SwarmIP: target.swarmIP}
+	opts := setup.Options{Local: target.local, Env: f.env, Project: from.project, CLIConfig: f.config, CLIConfigGiven: f.configGiven, SwarmIP: target.swarmIP}
 	switch {
 	case f.remove:
 		steps = setup.RemovalSteps(f.purge)
@@ -335,7 +335,7 @@ func runSetupTarget(ctx context.Context, f setupFlags, from setupFrom, target se
 		} else {
 			steps = setup.Steps()
 		}
-		preflightErr = checkSetupTokenEnv(from.project, f.env, f.config)
+		preflightErr = checkSetupTokenEnv(from.project, f.env, f.config, f.configGiven)
 		if !target.local {
 			if h, err := KeyHome(); err == nil && filepath.IsAbs(h) {
 				opts.KeyHome = h
@@ -461,7 +461,7 @@ func writeSetupReport(ctx context.Context, f setupFlags, from setupFrom, report 
 				id := scope.ID{Project: from.project, Environment: f.env}
 				base, _ := url.Parse(session.AgentURL()) //nolint:errcheck // AgentURL builds an HTTP URL from a parsed IP and numeric port.
 				target := &agentclient.Target{Project: id.Project, Env: id.Environment, Base: base, Prefix: id.APIPath(), Token: session.AdminToken()}
-				location, err := agentclient.ConfigLocation(f.config)
+				location, err := agentclient.ConfigLocation(f.config, f.configGiven)
 				if err != nil {
 					fmt.Fprintln(errout, "CLI configuration location is unavailable")
 				} else {
@@ -514,7 +514,7 @@ type setupFlags struct {
 	env, host, dir, keyFile, config                             string
 	local, newToken, showToken, noInstall, dry, asJSON, verbose bool
 	remove, purge, leave                                        bool
-	envFromVariable, keyFileGiven, dirGiven                     bool
+	envFromVariable, keyFileGiven, dirGiven, configGiven        bool
 	hostGiven, serverGiven                                      bool
 	listenIP, defaultListenIP, swarmIP                          net.IP
 	listenPort                                                  int
@@ -628,9 +628,7 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 	})
 	f.env, f.envFromVariable = agentclient.EnvironmentName(f.env, envGiven)
 	usage := func(format string, a ...any) (setupFlags, setupFrom, int) {
-		printRefusal(errout, fmt.Sprintf(format, a...), !f.asJSON)
-		fmt.Fprintln(errout, setupUsage)
-		return setupFlags{}, setupFrom{}, 2
+		return setupFlags{}, setupFrom{}, refuseUsage(errout, fmt.Sprintf(format, a...), setupUsage, !f.asJSON)
 	}
 	chosen := 0
 	if hostGiven {
@@ -672,6 +670,12 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 		return usage("use only one of --host, --server and --local")
 	case hostGiven && !sshhost.Valid(f.host):
 		return usage("invalid --host %q: use USER@SERVER or SERVER", f.host)
+	}
+	f.configGiven = configGiven
+	if configGiven {
+		if _, err := agentclient.ConfigLocation(f.config, true); err != nil {
+			return usage("%v", err)
+		}
 	}
 	for _, path := range opts.binaryPaths {
 		if path == "" {
@@ -775,8 +779,8 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 	return *f, from, 0
 }
 
-func checkSetupTokenEnv(project, env, config string) error {
-	path, err := agentclient.ConfigPath(config)
+func checkSetupTokenEnv(project, env, config string, configGiven bool) error {
+	path, err := agentclient.ConfigPath(config, configGiven)
 	if err != nil {
 		return nil
 	}

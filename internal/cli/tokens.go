@@ -70,23 +70,20 @@ func runTokenCommand(ctx context.Context, f commandFlags, base *url.URL, prefix,
 		body = api.DryRunRequest{DryRun: f.dry}
 	case sub == "create" && len(args) == 1:
 		if !agent.ValidTokenName(args[0]) {
-			fmt.Fprintln(errout, "invalid name: use letters, digits, dots, dashes and underscores")
-			return 2
+			return refuseUsage(errout, "invalid name: use letters, digits, dots, dashes and underscores", tokenUsage, false)
 		}
 		scope := f.scope
 		if scope == "" {
 			scope = "read"
 		}
 		if scope != "read" && scope != "deploy" && scope != "admin" {
-			fmt.Fprintln(errout, "invalid scope: use read, deploy or admin")
-			return 2
+			return refuseUsage(errout, "invalid scope: use read, deploy or admin", tokenUsage, false)
 		}
 		req := api.TokenCreateRequest{Name: args[0], Scope: scope, Agent: f.agent, DryRun: f.dry}
 		if f.expires != "" {
 			at, err := parseExpires(f.expires, tokensNow())
 			if err != nil {
-				fmt.Fprintln(errout, err)
-				return 2
+				return refuseUsage(errout, err.Error(), tokenUsage, false)
 			}
 			req.Expires = at.Format(time.RFC3339)
 		}

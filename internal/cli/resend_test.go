@@ -295,7 +295,7 @@ func TestRequestIDFlagRefusesWhatFollowCannotTake(t *testing.T) {
 			calls.Store(0)
 			var out, errs bytes.Buffer
 			code := Run([]string{"restart", "web", "-e", "dev", "--config", config, "--request-id", value}, &out, &errs)
-			want := "invalid --request-id: use 1 to 128 letters, digits, '.', '_' or '-', starting with a letter or digit\n"
+			want := "invalid --request-id: use 1 to 128 letters, digits, '.', '_' or '-', starting with a letter or digit\nusage: kedgr restart APP [flags]\n"
 			if code != 2 || errs.String() != want || calls.Load() != 0 {
 				t.Fatalf("exit=%d requests=%d out=%q err=%q", code, calls.Load(), out.String(), errs.String())
 			}

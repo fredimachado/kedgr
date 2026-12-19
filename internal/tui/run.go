@@ -36,13 +36,12 @@ type dashboardResult struct {
 
 func runWithUI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, terminal func(any) bool, choose func(context.Context, string, []targetChoice, string, string, io.Reader, io.Writer) (scope.ID, bool, error), dashboard func(context.Context, *agentclient.Target, io.Reader, io.Writer, io.Writer) dashboardResult) int {
 	var env, config, project string
-	var projectGiven, envGiven bool
+	var projectGiven, envGiven, configGiven bool
 	flags := ValueFlags()
 	for i := 0; i < len(args); i++ {
 		if slices.Contains(flags, args[i]) {
 			if i+1 == len(args) {
-				fmt.Fprintf(stderr, "missing value for %s\n%s\n", args[i], usage)
-				return 2
+				return agentclient.RefuseUsage(stderr, fmt.Sprintf("missing value for %s", args[i]), usage)
 			}
 			i++
 			switch args[i-1] {
@@ -54,27 +53,28 @@ func runWithUI(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 				projectGiven = true
 			default:
 				config = args[i]
+				configGiven = true
 			}
 		} else {
-			fmt.Fprintf(stderr, "unknown argument %s\n%s\n", args[i], usage)
-			return 2
+			return agentclient.RefuseUsage(stderr, fmt.Sprintf("unknown argument %s", args[i]), usage)
 		}
 	}
 	env, envFromVariable := agentclient.EnvironmentName(env, envGiven)
 	if (envGiven || envFromVariable) && !scope.ValidEnvironment(env) {
 		if envFromVariable {
-			fmt.Fprintln(stderr, "KEDGR_ENV is not a valid environment")
-			return 2
+			return agentclient.RefuseUsage(stderr, "KEDGR_ENV is not a valid environment", usage)
 		}
-		fmt.Fprintln(stderr, "valid -e environment required")
-		return 2
+		return agentclient.RefuseUsage(stderr, "valid -e environment required", usage)
 	}
 	if projectGiven && !scope.ValidProject(project) {
-		fmt.Fprintln(stderr, "valid --project required")
-		return 2
+		return agentclient.RefuseUsage(stderr, "valid --project required", usage)
 	}
-	path, err := agentclient.ConfigPath(config)
+	path, err := agentclient.ConfigPath(config, configGiven)
 	if err != nil {
+		var usageErr agentclient.UsageError
+		if errors.As(err, &usageErr) {
+			return agentclient.RefuseUsage(stderr, err.Error(), usage)
+		}
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
