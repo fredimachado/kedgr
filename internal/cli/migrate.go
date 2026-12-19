@@ -40,6 +40,7 @@ const migrateUsage = "usage: kedgr migrate -e ENV (--host USER@SERVER | --server
 type migrateFlags struct {
 	env, host, server, project, listen, dir, binary, config string
 	abort, cleanup, noInstall, dry, asJSON, verbose         bool
+	configGiven                                             bool
 }
 
 func migrateFlagSet(f *migrateFlags, errout io.Writer) *flag.FlagSet {
@@ -128,6 +129,8 @@ func parseMigrate(args []string, errout io.Writer) (migrateCommand, int) {
 			hostGiven = true
 		case "server":
 			serverGiven = true
+		case "config":
+			f.configGiven = true
 		case "listen", "binary", "no-install-docker", "dry-run":
 			if moveOnly == "" {
 				moveOnly = present.Name
@@ -165,6 +168,11 @@ func parseMigrate(args []string, errout io.Writer) (migrateCommand, int) {
 		return usage("migrate --cleanup needs --host USER@SERVER or --server NAME")
 	case f.project != "" && !scope.ValidProject(f.project):
 		return usage("invalid --project %q", f.project)
+	}
+	if f.configGiven {
+		if _, err := agentclient.ConfigLocation(f.config, true); err != nil {
+			return usage("%v", err)
+		}
 	}
 	if f.listen != "" {
 		var err error
@@ -275,8 +283,12 @@ func runMigrateWithContext(ctx context.Context, args []string, out, errout io.Wr
 		// Cleanup resolves the configuration's location only when it needs the configuration (review S9-F3 r2).
 		return runCleanup(ctx, cmd, sel, out, errout)
 	}
-	path, err := agentclient.ConfigPath(f.config)
+	path, err := agentclient.ConfigPath(f.config, f.configGiven)
 	if err != nil {
+		var usageErr agentclient.UsageError
+		if errors.As(err, &usageErr) {
+			return refuseUsage(errout, terminalSafe(err.Error()), migrateUsage, !f.asJSON)
+		}
 		printRefusal(errout, terminalSafe(err.Error()), !f.asJSON)
 		return 1
 	}

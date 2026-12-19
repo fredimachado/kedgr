@@ -11,6 +11,127 @@ import (
 	"kedgr/internal/agentclient"
 )
 
+func TestEmptyConfigFlagIsRefused(t *testing.T) {
+	t.Setenv("KEDGR_TOKEN_STORE", "none")
+	t.Setenv("KEDGR_TEST_TOKEN", "test-token")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "missing"))
+
+	var calls atomic.Int32
+	server := countingAgent(&calls)
+	defer server.Close()
+
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	data := fmt.Sprintf(`{"projects":{"demo":{"environments":{"dev":{"url":%q,"token_env":"KEDGR_TEST_TOKEN"}}}}}`, server.URL)
+	if err := os.WriteFile(cfg, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dir := validateDir(t, "project: demo\nnetwork: demonet\napps:\n  api:\n    kind: image\n    image: ghcr.io/acme/api\n    roles:\n      web:\n        replicas: 1\n", "")
+	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"demo": dir}); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	t.Setenv(agentclient.ConfigEnv, cfg)
+	t.Setenv(agentclient.EnvironmentEnv, "")
+
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		usage string
+		stdin string
+	}{
+		{
+			name:  "deploy",
+			args:  []string{"deploy", "-e", "dev", "--config", ""},
+			usage: "usage: kedgr deploy [APP] [flags]",
+		},
+		{
+			name:  "deploy with context",
+			args:  []string{"deploy", "--context", "demo/dev", "--config", ""},
+			usage: deployContextUsage,
+		},
+		{
+			name:  "ps",
+			args:  []string{"ps", "-e", "dev", "--config", ""},
+			usage: "usage: kedgr ps [flags]",
+		},
+		{
+			name:  "ps with context",
+			args:  []string{"ps", "--context", "demo/dev", "--config", ""},
+			usage: "usage: kedgr ps [flags]",
+		},
+		{
+			name:  "context current",
+			args:  []string{"context", "current", "-e", "dev", "--config", ""},
+			usage: "usage: " + contextCurrentSyntax,
+		},
+		{
+			name:  "context current with context",
+			args:  []string{"context", "current", "--context", "demo/dev", "--config", ""},
+			usage: "usage: " + contextCurrentSyntax,
+		},
+		{
+			name:  "context list",
+			args:  []string{"context", "list", "--config", ""},
+			usage: "usage: " + contextListSyntax,
+		},
+		{
+			name:  "secret set",
+			args:  []string{"secret", "set", "DB_URL", "-e", "dev", "--config", ""},
+			usage: "usage: kedgr secret set NAME [flags]",
+			stdin: "secret-value\n",
+		},
+		{
+			name:  "config validate with context",
+			args:  []string{"config", "validate", "--context", "demo/dev", "--config", ""},
+			usage: "usage: kedgr config validate [flags]",
+		},
+		{
+			name:  "cloudflare status",
+			args:  []string{"cloudflare", "status", "-e", "dev", "--config", ""},
+			usage: "usage: " + cloudflareStatusSyntax,
+		},
+		{
+			name:  "cloudflare connect",
+			args:  []string{"cloudflare", "connect", "-e", "dev", "--config", ""},
+			usage: "usage: " + cloudflareConnectSyntax,
+		},
+		{
+			name:  "setup",
+			args:  []string{"setup", "-e", "dev", "--local", "--config", ""},
+			usage: setupUsage,
+		},
+		{
+			name:  "migrate",
+			args:  []string{"migrate", "-e", "dev", "--host", "ops@server", "--config", ""},
+			usage: migrateUsage,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls.Store(0)
+			if tc.stdin != "" {
+				withStdin(t, tc.stdin)
+			}
+			code, out, errs := runCLI(tc.args...)
+			if code != 2 {
+				t.Errorf("exit %d, want 2 (stdout %q, stderr %q)", code, out, errs)
+			}
+			if out != "" {
+				t.Errorf("stdout %q, want empty", out)
+			}
+			if !strings.Contains(errs, "--config requires a file") {
+				t.Errorf("stderr %q missing refusal", errs)
+			}
+			if !strings.Contains(errs, tc.usage) {
+				t.Errorf("stderr %q missing usage line %q", errs, tc.usage)
+			}
+			if n := calls.Load(); n != 0 {
+				t.Errorf("agent received %d requests, want 0", n)
+			}
+		})
+	}
+}
+
 func TestUsageRefusalsPrintTheUsageLine(t *testing.T) {
 	t.Setenv("KEDGR_TOKEN_STORE", "none")
 	t.Setenv("KEDGR_TEST_TOKEN", "test-token")

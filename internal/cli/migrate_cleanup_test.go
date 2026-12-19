@@ -777,7 +777,7 @@ func (h *cleanupHarness) noConfigLocation() {
 	for _, name := range []string{agentclient.ConfigEnv, "HOME", "XDG_CONFIG_HOME", "AppData", "CLEANUP_TOKEN"} {
 		h.t.Setenv(name, "")
 	}
-	if _, err := agentclient.ConfigPath(""); err == nil {
+	if _, err := agentclient.ConfigPath("", false); err == nil {
 		h.t.Fatal("a configuration location is still known")
 	}
 	h.config = ""

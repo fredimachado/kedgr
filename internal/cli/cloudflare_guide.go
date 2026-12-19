@@ -78,7 +78,7 @@ func guideNamedCloudflareCredential(ctx context.Context, f commandFlags, target 
 		fmt.Fprintf(out, "skipped %s\n", name)
 		return true, 1
 	}
-	location, err := agentclient.ConfigLocation(f.config)
+	location, err := agentclient.ConfigLocation(f.config, slices.Contains(f.given, "--config"))
 	if err != nil {
 		fmt.Fprintln(errout, "CLI configuration location is unavailable")
 		return true, 1

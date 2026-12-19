@@ -461,8 +461,12 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		if code := checkAliasIntent(errout, intent, env, project, config, dir, projectGiven, configGiven, false); code != 0 {
 			return code
 		}
-		path, err := agentclient.ConfigPath(config)
+		path, err := agentclient.ConfigPath(config, configGiven)
 		if err != nil {
+			var usage agentclient.UsageError
+			if errors.As(err, &usage) {
+				return refuseUsage(errout, err.Error(), readUsage(cmd), !jsonOutput)
+			}
 			fmt.Fprintln(errout, err)
 			return 1
 		}

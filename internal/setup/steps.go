@@ -92,14 +92,15 @@ type Options struct {
 	// State is a moved environment's state.db, read from the source, to install in place of a new one. It is never logged,
 	// and Run clears it when it ends, as it clears the supplied key. StateAttempt is the move it belongs to, StateSHA256
 	// its SHA-256 in hex, and StateKeyID the id of the key that seals it.
-	State        []byte
-	StateAttempt string
-	StateSHA256  string
-	StateKeyID   string
-	NewToken     bool   // --new-token: add another admin token
-	CLIConfig    string // --config: the CLI configuration to write the environment into; empty means the one the CLI finds
-	Build        Build
-	ReleaseURL   string // KEDGR_RELEASE_URL: where releases are downloaded from; empty means GitHub
+	State          []byte
+	StateAttempt   string
+	StateSHA256    string
+	StateKeyID     string
+	NewToken       bool   // --new-token: add another admin token
+	CLIConfig      string // --config: the CLI configuration to write the environment into; empty means the one the CLI finds
+	CLIConfigGiven bool   // whether --config was explicitly provided on the command line
+	Build          Build
+	ReleaseURL     string // KEDGR_RELEASE_URL: where releases are downloaded from; empty means GitHub
 
 	// HealthTimeout overrides the wait of one minute per hosted environment plus 30 seconds.
 	HealthTimeout time.Duration

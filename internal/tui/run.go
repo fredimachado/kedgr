@@ -36,7 +36,7 @@ type dashboardResult struct {
 
 func runWithUI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, terminal func(any) bool, choose func(context.Context, string, []targetChoice, string, string, io.Reader, io.Writer) (scope.ID, bool, error), dashboard func(context.Context, *agentclient.Target, io.Reader, io.Writer, io.Writer) dashboardResult) int {
 	var env, config, project string
-	var projectGiven, envGiven bool
+	var projectGiven, envGiven, configGiven bool
 	flags := ValueFlags()
 	for i := 0; i < len(args); i++ {
 		if slices.Contains(flags, args[i]) {
@@ -54,6 +54,7 @@ func runWithUI(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 				projectGiven = true
 			default:
 				config = args[i]
+				configGiven = true
 			}
 		} else {
 			fmt.Fprintf(stderr, "unknown argument %s\n%s\n", args[i], usage)
@@ -73,9 +74,14 @@ func runWithUI(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		fmt.Fprintln(stderr, "valid --project required")
 		return 2
 	}
-	path, err := agentclient.ConfigPath(config)
+	path, err := agentclient.ConfigPath(config, configGiven)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
+		var usageErr agentclient.UsageError
+		if errors.As(err, &usageErr) {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
 		return 1
 	}
 	pickAgain := false

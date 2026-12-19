@@ -61,7 +61,7 @@ func writeAccess(id agentclient.Identity, err error, t *agentclient.Target) (wri
 // holds the token.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var env, config, project string
-	var projectGiven bool
+	var projectGiven, configGiven bool
 	dir := manifest.DefaultDir()
 	flags := ValueFlags()
 	for i := 0; i < len(args); i++ {
@@ -76,6 +76,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				env = args[i]
 			case "--config":
 				config = args[i]
+				configGiven = true
 			case "--project":
 				project = args[i]
 				projectGiven = true
@@ -95,9 +96,14 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		fmt.Fprintln(stderr, "valid --project required")
 		return 2
 	}
-	path, err := agentclient.ConfigPath(config)
+	path, err := agentclient.ConfigPath(config, configGiven)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
+		var usageErr agentclient.UsageError
+		if errors.As(err, &usageErr) {
+			fmt.Fprintln(stderr, "usage: mcp -e ENV [--project NAME] [--config CONFIG] [--manifest-dir DIR]")
+			return 2
+		}
 		return 1
 	}
 	target, err := agentclient.ResolveEnvOnly(path, agentclient.Selector{Project: project, Environment: env, ManifestDir: dir})

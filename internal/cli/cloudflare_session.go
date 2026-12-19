@@ -65,6 +65,11 @@ func runCloudflareStatus(args []string, out, errout io.Writer) (code int) {
 		return 2
 	}
 
+	if opts.selection.configGiven {
+		if _, err := agentclient.ConfigLocation(opts.selection.config, true); err != nil {
+			return refuseUsage(errout, terminalSafe(err.Error()), usageLine, false)
+		}
+	}
 	if len(opts.selection.contexts) != 0 || opts.selection.envGiven || opts.selection.projectGiven {
 		return runCloudflareRemoteStatus(opts, usageLine, out, errout)
 	}

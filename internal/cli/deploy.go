@@ -565,7 +565,8 @@ func runLocalConfig(f commandFlags, out, errout io.Writer) int {
 		var err error
 		selected, err = resolveSelection("config validate", selectionInput{
 			contexts: f.contexts, project: f.project, env: f.env, config: f.config, dir: f.dir,
-			projectGiven: slices.Contains(f.given, "--project"), envGiven: slices.Contains(f.given, "-e"), dirGiven: f.dirSet,
+			projectGiven: slices.Contains(f.given, "--project"), envGiven: slices.Contains(f.given, "-e"),
+			dirGiven: f.dirSet, configGiven: slices.Contains(f.given, "--config"),
 		})
 		if err != nil {
 			var usage agentclient.UsageError
@@ -659,6 +660,17 @@ func deploymentTarget(ctx context.Context, cmd string, f *commandFlags, errout i
 		}
 	}
 	var err error
+	if len(f.contexts) == 0 {
+		cfgPath, err = agentclient.ConfigPath(f.config, slices.Contains(f.given, "--config"))
+		if err != nil {
+			var usage agentclient.UsageError
+			if errors.As(err, &usage) {
+				return nil, "", before, refuseUsage(errout, err.Error(), changeUsage(cmd, f.pos, false), !f.json)
+			}
+			fmt.Fprintln(errout, err)
+			return nil, "", before, 1
+		}
+	}
 	// A mutable tag needs the identity from before target resolution or manifest loading reads the checkout.
 	if cmd == "deploy" && len(f.pos) == 1 && len(f.versions) == 1 && !strings.Contains(f.versions[0], "@") && !bareSHA256(f.versions[0]) {
 		before, err = captureDeployCheckout(ctx, f.dir)
@@ -674,11 +686,6 @@ func deploymentTarget(ctx context.Context, cmd string, f *commandFlags, errout i
 			return nil, "", before, 1
 		}
 		return target, f.selection.location.Value, before, 0
-	}
-	cfgPath, err = agentclient.ConfigPath(f.config)
-	if err != nil {
-		fmt.Fprintln(errout, err)
-		return nil, "", before, 1
 	}
 	target, err = agentclient.ResolveContext(ctx, cfgPath, agentclient.Selector{Project: f.project, Environment: f.env, ManifestDir: f.dir})
 	if err != nil {

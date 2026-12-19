@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -28,12 +30,23 @@ func runContextLink(args []string, out, errout io.Writer) int {
 		fset.Usage()
 		return 2
 	}
+	var configGiven bool
+	fset.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			configGiven = true
+		}
+	})
+	if configGiven {
+		if _, err := agentclient.ConfigLocation(opts.config, true); err != nil {
+			return refuseUsage(errout, err.Error(), "usage: "+contextLinkSyntax, false)
+		}
+	}
 	source, err := manifest.DiscoverLink(opts.dir)
 	if err != nil {
 		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
 	}
-	path, err := agentclient.ConfigPath(opts.config)
+	path, err := agentclient.ConfigPath(opts.config, configGiven)
 	if err != nil {
 		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
@@ -76,8 +89,18 @@ func runContextUnlink(args []string, out, errout io.Writer) int {
 		fset.Usage()
 		return 2
 	}
-	path, err := agentclient.ConfigPath(opts.config)
+	var configGiven bool
+	fset.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			configGiven = true
+		}
+	})
+	path, err := agentclient.ConfigPath(opts.config, configGiven)
 	if err != nil {
+		var usageErr agentclient.UsageError
+		if errors.As(err, &usageErr) {
+			return refuseUsage(errout, err.Error(), "usage: "+contextUnlinkSyntax, false)
+		}
 		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
 	}

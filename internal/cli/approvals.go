@@ -31,7 +31,7 @@ const agentTokenSubcommand = "token"
 
 type agentTokenOptions struct {
 	project, env, name, config, tokenScope string
-	isAgent                                bool
+	isAgent, configGiven                   bool
 }
 
 func agentTokenFlags(opts *agentTokenOptions) localFlags {
@@ -41,7 +41,7 @@ func agentTokenFlags(opts *agentTokenOptions) localFlags {
 		localStringFlag("--project", &opts.project),
 		localStringFlag("--name", &opts.name),
 		localStringFlag("--scope", &opts.tokenScope),
-		localStringFlag("--config", &opts.config),
+		{name: "--config", takesValue: true, set: func(value string) { opts.config, opts.configGiven = value, true }},
 	}
 }
 
@@ -74,6 +74,9 @@ func runAgentToken(args []string, out, errout io.Writer) int {
 	}
 	if opts.name != "" && !agent.ValidTokenName(opts.name) {
 		return refuseUsage(errout, "invalid name: use letters, digits, dots, dashes and underscores", agentTokenUsage, false)
+	}
+	if opts.configGiven && opts.config == "" {
+		return refuseUsage(errout, "--config requires a file", agentTokenUsage, false)
 	}
 	urlHint := "http://ADDRESS:PORT"
 	if opts.config != "" {

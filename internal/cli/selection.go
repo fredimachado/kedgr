@@ -94,7 +94,7 @@ func resolveSelection(command string, in selectionInput) (commandSelection, erro
 			return s, nil
 		}
 	}
-	location, err := agentclient.ConfigLocation(in.config)
+	location, err := agentclient.ConfigLocation(in.config, in.configGiven)
 	if err != nil {
 		return s, err
 	}
