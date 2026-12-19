@@ -12,8 +12,8 @@ import (
 	"time"
 )
 
-// DefaultTelegramURL is the Telegram Bot API.
-const DefaultTelegramURL = "https://api.telegram.org"
+// DefaultTelegramURL is the Telegram Bot API used when a notifier has no explicit base. Tests may override it before running.
+var DefaultTelegramURL = "https://api.telegram.org"
 
 // ErrTelegramUnavailable means Telegram could not be reached, or did not answer as the Bot API does. Its text never
 // includes the request URL, which contains the bot token.

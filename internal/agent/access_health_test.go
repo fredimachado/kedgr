@@ -20,7 +20,6 @@ import (
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/deploy"
-	"kedgr/internal/dialtest"
 	"kedgr/internal/monitor"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
@@ -229,13 +228,9 @@ func (f *accessFixture) setRules(rules []map[string]any) {
 	f.cf.SetConfig(f.tunnel, raw)
 }
 
-// accessConfig is the agent configuration of the fixture. Its own Cloudflare checks, such as the API token check, are
-// refused without touching the network; the Access check reaches the fake through the controller.
+// accessConfig uses the package's refused Cloudflare default; the Access check reaches the fake through the controller.
 func accessConfig() Config {
-	cfg := monitoringConfig("")
-	cfg.CloudflareAPIURL = "http://" + dialtest.Refused
-	cfg.dial = dialtest.Dial
-	return cfg
+	return monitoringConfig("")
 }
 
 // doctorCheck runs the doctor of a newly started agent on the fixture's state and returns its ingress_access check, if any.

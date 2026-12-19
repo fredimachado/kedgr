@@ -302,8 +302,6 @@ func TestCloudflareOutageIsNotARefusal(t *testing.T) {
 	}
 
 	cfg := monitoringConfig("")
-	cfg.CloudflareAPIURL = "http://" + dialtest.Refused
-	cfg.dial = dialtest.Dial
 	s := openIngressStore(t)
 	setIngress(t, s)
 	putPlainSecret(t, s, "CF_API_TOKEN", "cf-token-1")
