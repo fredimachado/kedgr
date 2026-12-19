@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 
+	"kedgr/internal/fsretry"
 	"kedgr/internal/scope"
 )
 
@@ -140,7 +141,7 @@ func TestDecommissionRecheckScriptReadsTheKeyIDSafely(t *testing.T) {
 	})
 	t.Run("another file in place", func(t *testing.T) {
 		s, key, calls := setup(t, keyID)
-		if err := os.Rename(key, key+".old"); err != nil {
+		if err := fsretry.Rename(key, key+".old"); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(key, bytes.Repeat([]byte{8}, 32), 0o600); err != nil {
@@ -155,7 +156,7 @@ func TestDecommissionRecheckScriptReadsTheKeyIDSafely(t *testing.T) {
 	})
 	t.Run("a symlink with its own identity", func(t *testing.T) {
 		s, key, calls := setup(t, keyID)
-		if err := os.Rename(key, key+".old"); err != nil {
+		if err := fsretry.Rename(key, key+".old"); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(key+".old", key); err != nil {
@@ -173,7 +174,7 @@ func TestDecommissionRecheckScriptReadsTheKeyIDSafely(t *testing.T) {
 		t.Run("a FIFO with "+recorded, func(t *testing.T) {
 			s, key, calls := setup(t, keyID)
 			// The old key is kept aside, so the FIFO cannot take its inode number.
-			if err := os.Rename(key, key+".old"); err != nil {
+			if err := fsretry.Rename(key, key+".old"); err != nil {
 				t.Fatal(err)
 			}
 			if err := syscall.Mkfifo(key, 0o600); err != nil {

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"kedgr/internal/fsretry"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -150,7 +151,7 @@ func TestSaveWritesAndRetainsPrivateCopies(t *testing.T) {
 		for _, entry := range entries {
 			if strings.HasSuffix(entry.Name(), ".tmp") {
 				replacement = filepath.Join(filepath.Dir(path), entry.Name())
-				if replaceErr = os.Rename(replacement, replacement+".moved"); replaceErr == nil {
+				if replaceErr = fsretry.Rename(replacement, replacement+".moved"); replaceErr == nil {
 					replaceErr = os.WriteFile(replacement, []byte("other data"), 0600)
 				}
 				return
@@ -272,7 +273,7 @@ func TestSaveReportsMovedFolder(t *testing.T) {
 	}
 	var hookErr error
 	afterPin = func() {
-		hookErr = os.Rename(filepath.Join(home, ".kedgr"), filepath.Join(home, "moved"))
+		hookErr = fsretry.Rename(filepath.Join(home, ".kedgr"), filepath.Join(home, "moved"))
 		if hookErr == nil {
 			hookErr = plantLink(filepath.Join(home, ".kedgr"), planted)
 		}
@@ -311,7 +312,7 @@ func TestSaveRejectsLinkToMovedFolderDuringVerification(t *testing.T) {
 	home := t.TempDir()
 	var moveErr error
 	afterVerifyKedgr = func() {
-		moveErr = os.Rename(filepath.Join(home, ".kedgr"), filepath.Join(home, "moved"))
+		moveErr = fsretry.Rename(filepath.Join(home, ".kedgr"), filepath.Join(home, "moved"))
 		if moveErr == nil {
 			moveErr = plantLink(filepath.Join(home, ".kedgr"), filepath.Join(home, "moved"))
 		}

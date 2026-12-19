@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"kedgr/internal/agent"
+	"kedgr/internal/fsretry"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -41,7 +42,7 @@ func removalFixtureWrite(t *testing.T, path, contents string) {
 
 func removalFixtureMove(t *testing.T, from, to string) {
 	t.Helper()
-	if err := os.Rename(from, to); err != nil {
+	if err := fsretry.Rename(from, to); err != nil {
 		t.Fatal(err)
 	}
 }

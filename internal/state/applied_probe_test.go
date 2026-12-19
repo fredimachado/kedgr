@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"kedgr/internal/fsretry"
 	"kedgr/internal/scope"
 )
 
@@ -114,7 +115,7 @@ INSERT INTO applied VALUES ('prod');`); err != nil {
 	if err = os.Chmod(plain, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.Rename(plain, filepath.Join(dir, "state.db")); err != nil {
+	if err = fsretry.Rename(plain, filepath.Join(dir, "state.db")); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := HasAppliedApps(ctx, dir, id); got || err != nil {

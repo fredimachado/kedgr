@@ -17,6 +17,7 @@ import (
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
+	"kedgr/internal/fsretry"
 	"kedgr/internal/gitcheck"
 	"kedgr/internal/manifest"
 )
@@ -268,7 +269,7 @@ func TestContextDeploymentRefusesInvalidSourceBeforeRequests(t *testing.T) {
 					contextWrite(t, links, "{}\n")
 					want = []string{"no manifest directory is linked for this project; use context link from its checkout"}
 				case "moved directory":
-					if err := os.Rename(dir, dir+".moved"); err != nil {
+					if err := fsretry.Rename(dir, dir+".moved"); err != nil {
 						t.Fatal(err)
 					}
 					want = []string{"linked manifest directory " + dir + " is unavailable: ", "; use context link from its checkout"}

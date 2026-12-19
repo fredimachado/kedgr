@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"kedgr/internal/agent"
+	"kedgr/internal/fsretry"
 )
 
 type probePreparationRunner struct {
@@ -257,7 +258,7 @@ func TestGuardProbesRestoredLegacyAgent(t *testing.T) {
 				t.Fatal(err)
 			}
 			if word == "recovering" {
-				if err := os.Rename(f.bin+".prev", f.bin); err != nil {
+				if err := fsretry.Rename(f.bin+".prev", f.bin); err != nil {
 					t.Fatal(err)
 				}
 			}

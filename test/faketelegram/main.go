@@ -24,6 +24,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"kedgr/internal/fsretry"
 )
 
 // maxBody bounds the form a client may send.
@@ -253,7 +255,7 @@ func (f *fake) dumpLocked() error {
 	if err := os.WriteFile(tmp, append(b, '\n'), 0600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, f.statePath)
+	return fsretry.Rename(tmp, f.statePath)
 }
 
 // decodeControl reads one strict JSON object for a control request. It writes the error and returns false when the body

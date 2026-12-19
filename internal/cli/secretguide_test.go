@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"kedgr/internal/fsretry"
 )
 
 func TestSecretSetWithoutANameSkipsOnAnEmptyLine(t *testing.T) {
@@ -526,7 +528,7 @@ func TestGuideRetryUsesTemplateWithShellMetacharactersInConfig(t *testing.T) {
 	defer server.Close()
 	cfg := ingressCLIConfig(t, server.URL)
 	special := filepath.Join(filepath.Dir(cfg), "cfg-$INERT.json")
-	if err := os.Rename(cfg, special); err != nil {
+	if err := fsretry.Rename(cfg, special); err != nil {
 		t.Fatal(err)
 	}
 	dir := secretManifestDir(t, registryManifest(host, host+"/acme/api"))

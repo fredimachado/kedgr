@@ -20,13 +20,13 @@ func TestRefusedKnowsWhatWindowsSaysForAHeldFile(t *testing.T) {
 		call func(string, string, string) error
 	}{
 		{"held destination", func(_, held, other string) error {
-			return os.Rename(other, held)
+			return os.Rename(other, held) //nolint:forbidigo // Inspect the raw OS error without retrying it.
 		}},
 		{"held source", func(dir, held, _ string) error {
-			return os.Rename(held, filepath.Join(dir, "renamed"))
+			return os.Rename(held, filepath.Join(dir, "renamed")) //nolint:forbidigo // Inspect the raw OS error without retrying it.
 		}},
 		{"directory with a held file", func(dir, _, _ string) error {
-			return os.Rename(dir, dir+"-renamed")
+			return os.Rename(dir, dir+"-renamed") //nolint:forbidigo // Inspect the raw OS error without retrying it.
 		}},
 		{"remove directory with a held file", func(dir, _, _ string) error {
 			return os.RemoveAll(dir)
@@ -49,7 +49,7 @@ func TestRefusedKnowsWhatWindowsSaysForAHeldFile(t *testing.T) {
 	}
 	t.Run("missing source", func(t *testing.T) {
 		dir := t.TempDir()
-		err := os.Rename(filepath.Join(dir, "missing"), filepath.Join(dir, "destination"))
+		err := os.Rename(filepath.Join(dir, "missing"), filepath.Join(dir, "destination")) //nolint:forbidigo // Inspect the raw OS error without retrying it.
 		if !errors.Is(err, os.ErrNotExist) || refused(err) {
 			t.Fatalf("expected a missing-source error that is not a refusal, got %v", err)
 		}

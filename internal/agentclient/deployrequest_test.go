@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"kedgr/internal/api"
+	"kedgr/internal/fsretry"
 	"kedgr/internal/gitcheck"
 	"kedgr/internal/manifest"
 )
@@ -199,7 +200,7 @@ func TestPrepareDeployFilesCheckedRejectsWorktreeReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	moved := filepath.Join(parent, "moved")
-	if err := os.Rename(dir, moved); err != nil {
+	if err := fsretry.Rename(dir, moved); err != nil {
 		t.Skipf("cannot move open worktree: %v", err)
 	}
 	git(t, parent, "clone", "-q", moved, dir)

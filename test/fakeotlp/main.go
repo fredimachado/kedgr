@@ -35,6 +35,8 @@ import (
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
 	"google.golang.org/protobuf/proto"
+
+	"kedgr/internal/fsretry"
 )
 
 // maxBody bounds one request. An agent sends one sample per export, far below it.
@@ -327,5 +329,5 @@ func (rc *receiver) writeSummary() error {
 	if err := os.WriteFile(tmp, append(b, '\n'), 0600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, rc.summaryPath)
+	return fsretry.Rename(tmp, rc.summaryPath)
 }
