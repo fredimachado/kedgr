@@ -344,7 +344,7 @@ cat >"$work/step3-decline.json" <<'JSON'
 [{"wait_text":"Update the managed credential?","timeout":"60s"},
  {"type":"n"},{"keys":["enter"]},{"expect_exit":1},{"snapshot":"declined"}]
 JSON
-CI= "$TUI_BIN" --command "$CF_CLI_BIN cloudflare connect --context $dns_proj/$dns_env --config $cfg" \
+"$TUI_BIN" --command "$CF_CLI_BIN cloudflare connect --context $dns_proj/$dns_env --config $cfg" \
   --size 180x65 --script "$work/step3-decline.json" --out "$LOG/tui-cf140-decline" --timeout 120s \
   --env "PATH=$work/browser-bin:$PATH" --redact-env KEDGR_CF140_DNS_TOKEN >"$work/step3-driver.log" 2>&1 || die "step 3 decline driver failed" "$(cat "$work/step3-driver.log")"
 [ ! -e "$work/browser.events" ] || die "step 3 declined consent opened browser"
@@ -391,14 +391,14 @@ ni_creates=$(curl_local -fsS "http://$addr/_fake/calls" | jq '[.[] | select(.Ope
 [ "$ni_creates" -eq 0 ] || die "step 4 noninteractive/CI connect created tokens"
 pass "step 4a: noninteractive --json and CI=true refuse missing Access scopes without opening a browser"
 
-# 4b. Drive interactive incremental consent through the terminal driver with CI cleared.
+# 4b. Drive interactive incremental consent through the terminal driver (drops inherited CI).
 curl_local -fsS -X DELETE "http://$addr/_fake/calls" >/dev/null || die "clear calls before step 4b"
 cat >"$work/step4-upgrade.json" <<'JSON'
 [{"wait_text":"Update the managed credential?","timeout":"60s"},{"snapshot":"preview"},
  {"type":"y"},{"keys":["enter"]},{"wait_text":"Cloudflare connected.","timeout":"60s"},
  {"expect_exit":0},{"snapshot":"complete"}]
 JSON
-CI= "$TUI_BIN" --command "$CF_CLI_BIN cloudflare connect --context $dns_proj/$dns_env --config $cfg" \
+"$TUI_BIN" --command "$CF_CLI_BIN cloudflare connect --context $dns_proj/$dns_env --config $cfg" \
   --size 180x65 --script "$work/step4-upgrade.json" --out "$LOG/tui-cf140-upgrade" --timeout 120s \
   --env "PATH=$work/browser-bin:$PATH" --redact-env KEDGR_CF140_DNS_TOKEN >"$work/step4-driver.log" 2>&1 || die "step 4 interactive upgrade failed" "$(cat "$work/step4-driver.log")"
 
