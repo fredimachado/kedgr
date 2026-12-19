@@ -115,7 +115,7 @@ spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$acct_main" -t
 fake_started=1
 serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
 wait_for "connect fake ready" grep -Eq "$serving" "$cf_log" || die "start connect fake"
-addr=$(sed -En "s/$serving/\1/p" "$cf_log" | head -n 1)
+addr=$(sed -En "s/$serving/\1/p" "$cf_log" | sed -n '1p')
 [ -n "$addr" ] || die "read connect fake address"
 
 cloudflare_oauth_runtime "http://$addr" files "http://127.0.0.1:0/oauth/callback" || die "configure connect OAuth runtime"
@@ -274,7 +274,7 @@ done
 "$CF_CLI_BIN" cloudflare login --permissions dns --no-browser --json >"$work/login.out" 2>"$work/login.err" </dev/null &
 login_pid=$!
 wait_for "connect login start link" grep -Eq 'http://127\.0\.0\.1:[0-9]+/oauth/start/' "$work/login.err" || die "capture connect start link"
-start=$(grep -Eo 'http://127\.0\.0\.1:[0-9]+/oauth/start/[A-Za-z0-9_-]+' "$work/login.err" | head -n 1)
+start=$(grep -Eo 'http://127\.0\.0\.1:[0-9]+/oauth/start/[A-Za-z0-9_-]+' "$work/login.err" | sed -n '1p')
 cb_host=${start#http://}; cb_host=${cb_host%%/*}
 payload=$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback" --arg a1 "$acct_main" --arg a2 "$acct_second" '{
   client_id: $cid,
@@ -290,7 +290,7 @@ payload=$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback
   ]
 }') || die "build connect fixtures"
 curl_local -f -X POST -H 'Content-Type: application/json' -d "$payload" "http://$addr/_fake/oauth" >/dev/null || die "seed connect fixtures"
-location() { curl_local -o /dev/null -D - "$1" | tr -d '\r' | sed -En 's/^[Ll]ocation: (.*)$/\1/p' | head -n 1; }
+location() { curl_local -o /dev/null -D - "$1" | tr -d '\r' | sed -En 's/^[Ll]ocation: (.*)$/\1/p' | sed -n '1p'; }
 authorize=$(location "$start") || die "open connect start link"
 callback=$(location "$authorize") || die "authorize connect login"
 curl_local -f "$callback" >/dev/null || die "complete connect callback"
@@ -527,7 +527,7 @@ curl_local -f -X POST -H 'Content-Type: application/json' \
   "http://$addr/_fake/faults" >/dev/null || die "arm before-create cut"
 out=$("$CF_CLI_BIN" cloudflare connect --context "$rec_proj/cut" --config "$cfg" --confirm "$rec_proj/cut" --json 2>"$work/precut.err"); code=$?
 expect_code "before-create cut leaves saved attempt" 1 "$code" "$out$(cat "$work/precut.err")"
-attempt_file=$(find "$KEDGR_E2E_CLOUDFLARE_STATE_DIR/attempts" -name '*.json' | head -n 1)
+attempt_file=$(find "$KEDGR_E2E_CLOUDFLARE_STATE_DIR/attempts" -name '*.json' | sed -n '1p')
 [ -n "$attempt_file" ] || die "expected saved attempt file after before-create cut"
 attempt_name=$(jq -er '.Name' "$attempt_file") || die "read attempt token name"
 ext_tok_id="ext-same-name-$nonce"

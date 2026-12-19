@@ -83,7 +83,7 @@ expect_contains "deploy prints the volume device refusal" "$out" "$refusal"
 
 vols=$(d volume ls --format '{{.Name}}' 2>&1); code=$?
 expect_code "list Docker volumes after refused deploy" 0 "$code" "$vols"
-if printf '%s\n' "$vols" | grep -Fxq -- "$volume"; then
+if grep -Fxq -- "$volume" <<<"$vols"; then
   fail "refused deploy created no named volume" "found $volume"
 else
   pass "refused deploy created no named volume"
@@ -100,7 +100,7 @@ out=$(adm deploy db --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "switching to a named volume deploys cleanly" 0 "$code" "$out"
 vols=$(d volume ls --format '{{.Name}}' 2>&1); code=$?
 expect_code "list Docker volumes after named deploy" 0 "$code" "$vols"
-if printf '%s\n' "$vols" | grep -Fxq -- "$volume"; then
+if grep -Fxq -- "$volume" <<<"$vols"; then
   pass "named deploy created the volume"
 else
   fail "named deploy created the volume" "missing $volume"
@@ -151,7 +151,7 @@ expect_code "list legacy project containers after refused switch" 0 "$code" "$le
 expect_eq "refused legacy switch created no container" "" "$legacy_ctrs"
 vols=$(d volume ls --format '{{.Name}}' 2>&1); code=$?
 expect_code "list Docker volumes after refused legacy switch" 0 "$code" "$vols"
-if printf '%s\n' "$vols" | grep -Fxq -- "$legacy_volume_v2"; then
+if grep -Fxq -- "$legacy_volume_v2" <<<"$vols"; then
   fail "refused legacy switch created no new volume" "found $legacy_volume_v2"
 else
   pass "refused legacy switch created no new volume"

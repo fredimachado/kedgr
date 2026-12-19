@@ -53,7 +53,7 @@ YML
 lock_json() { adm lock status --json 2>/dev/null; }
 # lock_op: the operation that holds the deploy lock, or nothing.
 lock_op() { lock_json | sed -n 's/^ *"operation_id": "\(.*\)".*/\1/p'; }
-lock_free() { lock_json | grep -q '"locked": false'; }
+lock_free() { lock_json | grep >/dev/null '"locked": false'; }
 # wait_until WHAT COMMAND...: runs COMMAND twice a second for a minute, until it succeeds.
 wait_until() {
   local what=$1 i

@@ -49,9 +49,18 @@ for fixture_reply in failed warning; do
 done
 
 fixture=$tmp/test/e2e
-mkdir -p "$fixture/scenarios" "$fixture/tests"
+mkdir -p "$fixture/scenarios" "$fixture/tests" "$tmp/.agent"
 cp "$root/test/e2e/tests/scenarios.py" "$fixture/tests/"
-touch "$fixture/tests/scenario-sleeps.tsv"
+cat >"$tmp/.agent/corrections.md" <<'CORRECTION'
+## 2026-12-20: Fixture correction
+
+- Rule: Keep fixture state isolated.
+- Level: 2.
+- Proven: This fixture runs the checker.
+- Existing violations: None.
+CORRECTION
+touch "$fixture/tests/scenario-sleeps.tsv" "$fixture/tests/correction-shape.tsv"
+echo '{}' >"$fixture/tests/scenario-overlays.json"
 echo '01-planted-volume 1' >"$fixture/durations.txt"
 scenario=$fixture/scenarios/01-planted-volume.sh
 cat >"$scenario" <<'SH'

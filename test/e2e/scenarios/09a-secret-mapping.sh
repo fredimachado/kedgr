@@ -149,7 +149,7 @@ expect_code "deploy the Compose app" 0 "$code" "$out"
 env_file=$(cat "$RUN/state/compose/$PROJECT-$ENVN-shop/.env" 2>&1)
 expect_line "the Compose .env gives DB_PASS the value of WEB_DB" "$env_file" "DB_PASS='postgres://web'"
 expect_not_contains "the Compose .env names no WEB_DB" "$env_file" "WEB_DB="
-cid=$(d ps -q --filter status=running --filter label=com.docker.compose.project="$PROJECT-$ENVN-shop" --filter label=com.docker.compose.service=db | head -n 1)
+cid=$(d ps -q --filter status=running --filter label=com.docker.compose.project="$PROJECT-$ENVN-shop" --filter label=com.docker.compose.service=db | sed -n '1p')
 db=""
 if [ -n "$cid" ]; then
   db=$(d exec "$cid" env 2>&1)

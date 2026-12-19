@@ -177,7 +177,7 @@ request_on_s2() { inside "$s2" docker exec "$replica" wget -q -O /dev/null "http
 first="kedgr-103-$PROJECT-$ENVN-first"
 second="kedgr-103-$PROJECT-$ENVN-second"
 request_on_s2 "$first" || die "cannot make a request inside s2's replica"
-logged() { cli logs web --replica "$replica" --tail 50 </dev/null | grep -Fq "GET /?$first HTTP"; }
+logged() { cli logs web --replica "$replica" --tail 50 </dev/null | grep -F >/dev/null "GET /?$first HTTP"; }
 if wait_for "the request's log line" logged; then pass "logs --replica reads s2's replica"; else fail "logs --replica reads s2's replica" "no line for $first"; fi
 # The binary itself goes to the background, not the cli function: $! is then kedgr's own PID, which the kill ends.
 "$BIN" logs -e "$ENVN" --config "$cfg" web --replica "$replica" -f </dev/null >"$private/follow.out" 2>&1 &

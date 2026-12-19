@@ -280,7 +280,7 @@ out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 elapsed=$((SECONDS - start))
 expect_code "a failing deploy with the webhook down still ends the same way" 1 "$code" "$out"
 if [ "$elapsed" -lt 60 ]; then pass "the deploy did not wait for the webhook (${elapsed}s)"; else fail "the deploy did not wait for the webhook" "took ${elapsed}s"; fi
-failed_id=$(printf '%s\n' "$out" | grep -oE '\b[0-9a-f]{32}\b' | head -n 1)
+failed_id=$(printf '%s\n' "$out" | grep -oE '\b[0-9a-f]{32}\b' | sed -n '1p')
 if [ -z "$failed_id" ]; then
   fail "the failed deploy returns an operation ID" "no operation ID in the CLI result"
   finish

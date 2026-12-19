@@ -189,7 +189,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 if [ -n "$seen" ]; then pass "the long job runs in a container of its own"; else fail "the long job runs in a container of its own" "no container"; fi
-label=$(d inspect --format '{{index .Config.Labels "kedgr.job"}}' "$(job_containers long | head -n 1)" 2>/dev/null)
+label=$(d inspect --format '{{index .Config.Labels "kedgr.job"}}' "$(job_containers long | sed -n '1p')" 2>/dev/null)
 expect_eq "the container carries the job's label" "long" "$label"
 out=$(adm deploy web --version v2 --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "deploy v2 during the job" 0 "$code" "$out"

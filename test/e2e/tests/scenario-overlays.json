@@ -1,0 +1,58 @@
+{
+  "117-trivy-cluster": {
+    "internal/monitor/monitor.go": [
+      {
+        "before": "\"errors\"",
+        "after": "\"encoding/json\"\n\t\"errors\"\n\t\"os\"\n\t\"strings\""
+      },
+      {
+        "before": "\"kedgr/internal/state\"",
+        "after": "\"kedgr/internal/state\"\n\t\"kedgr/internal/trivy\""
+      },
+      {
+        "before": "\tres := m.execute(ctx, check)",
+        "after": "\tvar evaluatedAt time.Time\n\tif strings.HasPrefix(t.name, \"trivy:\") {\n\t\tevaluatedAt = trivy.Now()\n\t}\n\tres := m.execute(ctx, check)"
+      },
+      {
+        "before": "\t\tm.notify(ctx, t, now, changes)\n",
+        "after": "\t\tm.notify(ctx, t, now, changes)\n\t\tif !evaluatedAt.IsZero() {\n\t\t\tf, err := os.OpenFile(\"/var/lib/kedgr-faketrivy/monitor.jsonl\", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)\n\t\t\tif err != nil { panic(err) }\n\t\t\terr = json.NewEncoder(f).Encode(map[string]string{\n\t\t\t\t\"name\": t.name, \"at\": evaluatedAt.UTC().Format(time.RFC3339),\n\t\t\t\t\"state\": res.State, \"detail\": res.Detail,\n\t\t\t})\n\t\t\tcloseErr := f.Close()\n\t\t\tif err != nil { panic(err) }\n\t\t\tif closeErr != nil { panic(closeErr) }\n\t\t}\n"
+      }
+    ]
+  },
+  "138-cloudflare-lifecycle": {
+    "internal/agent/credentialchecks.go": [
+      {
+        "before": "\tcredentialInterval = 10 * time.Minute",
+        "after": "\tcredentialInterval = time.Second"
+      }
+    ],
+    "internal/monitor/monitor.go": [
+      {
+        "before": "\"errors\"",
+        "after": "\"encoding/json\"\n\t\"errors\"\n\t\"os\""
+      },
+      {
+        "before": "\t\tm.notify(ctx, t, now, changes)\n",
+        "after": "\t\tm.notify(ctx, t, now, changes)\n\t\tif t.name == \"cloudflare_token\" {\n\t\t\tm.mu.Lock()\n\t\t\tcurState, curDetail, curStreak := t.cur.State, t.cur.Detail, t.streak\n\t\t\tm.mu.Unlock()\n\t\t\tf, err := os.OpenFile(\"@EVENTS_PATH@\", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)\n\t\t\tif err != nil { panic(err) }\n\t\t\tencErr := json.NewEncoder(f).Encode(map[string]any{\n\t\t\t\t\"name\": t.name,\n\t\t\t\t\"raw_state\": res.State,\n\t\t\t\t\"stored_state\": curState,\n\t\t\t\t\"stored_detail\": curDetail,\n\t\t\t\t\"streak\": curStreak,\n\t\t\t})\n\t\t\tcloseErr := f.Close()\n\t\t\tif encErr != nil { panic(encErr) }\n\t\t\tif closeErr != nil { panic(closeErr) }\n\t\t}\n"
+      }
+    ]
+  },
+  "79-setup-state-rollback": {
+    "internal/cli/cli.go": [
+      {
+        "before": "import (\n",
+        "after": "import (\n\t\"database/sql\"\n"
+      },
+      {
+        "before": "\t\tgo collector.Run(ctx)\n",
+        "after": "\t\tif f.Listen != \"\" {\n\n        if len(f.Environments) != 2 {\n            return 1\n        }\n        v, err := fixtureSchema(f.Cluster.StateDir + \"/state.db\")\n        if err != nil || v != @SCHEMA@ {\n            return 1\n        }\n        marker := fmt.Sprintf(\"state-rollback cluster=%d\", v)\n        for _, h := range f.Environments {\n            v, err := fixtureSchema(h.StateDir + \"/state.db\")\n            if err != nil || v != @SCHEMA@ {\n                return 1\n            }\n            marker += fmt.Sprintf(\" %s/%s=%d\", h.Project, h.Environment, v)\n        }\n        fmt.Fprintln(errout, marker)\n        return 79\n\t\t}\n\t\tgo collector.Run(ctx)\n"
+      }
+    ],
+    "internal/state/schema.go": [
+      {
+        "before": "\n}\n\nconst schemaVersion",
+        "after": "\n\t@SCHEMA@: {},\n}\n\nconst schemaVersion"
+      }
+    ]
+  }
+}

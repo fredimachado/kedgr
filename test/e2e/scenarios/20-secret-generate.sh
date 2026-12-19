@@ -10,7 +10,7 @@ set -uo pipefail
 . "$RUN/digests.env"
 
 # gen_value SPEC: the value of GEN_PASS in a Swarm service spec, or nothing when the spec does not hold GEN_PASS.
-gen_value() { grep -oE 'GEN_PASS=[0-9A-Za-z]*' <<<"$1" | head -n 1 | cut -d= -f2; }
+gen_value() { grep -oE 'GEN_PASS=[0-9A-Za-z]*' <<<"$1" | sed -n '1p' | cut -d= -f2; }
 
 # manifest_gen: the e2e web image app, one role with a health check that passes, and GEN_PASS as its secret variable.
 manifest_gen() {

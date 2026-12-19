@@ -57,7 +57,7 @@ out=$(adm exec db --service postgres -- psql -U postgres -tAc "select 40+2" 2>&1
 expect_code "exec runs psql in the postgres service" 0 "$code" "$out"
 # The CLI prints the operation's events and record before the command's output, so the answer is one line of it.
 answer=1
-printf '%s\n' "$out" | grep -qx 42 && answer=0
+grep -qx 42 <<<"$out" && answer=0
 expect_code "psql prints the answer on its own line" 0 "$answer" "$out"
 
 out=$(adm exec db --service side -- true 2>&1); code=$?

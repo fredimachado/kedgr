@@ -423,6 +423,7 @@
 - Proven: Removing production validation made shard tests fail; restoring it passed. Both workflow selection blocks and README were exercised with failed, partial and empty output and never reached the runner.
 - Existing violations: 1 duplicated validation test replaced; 3 callers hardened; 1 trailing blank line removed.
 - Follow-up: none
+
 ## 2026-12-11: Reconcile live connector placement drift
 
 - Rule: In connectorCurrent, compare live placement constraints with the requested role's constraints regardless of order, because an unchanged stored manifest does not prove the live service still has that placement.
@@ -615,6 +616,7 @@
 - Enforced by: TestRecordRejectsImpossibleClaimOffsets and TestWorkerRejectsImpossibleClaimOffsetsAtAdmission in internal/trivyscan.
 - Proven: All four impossible-offset cases were accepted and suppressed the next legitimate slot before the fix. The skip-raw-claim-grammar-check mutation restores both failures; valid offsets and legitimate future claims remain accepted and excluded appropriately.
 - Existing violations: 1 record claim boundary fixed; 0 baselined. Report, inventory and checkpoint timestamps already use the checker.
+
 ## 2026-12-16: Compare database content without WAL read marks
 
 - Rule: In live SQLite read-only tests, compare the database and WAL content and ownership evidence while excluding state.db-shm, because readers update the WAL index's read marks by design and SHM holds no database content.
@@ -623,6 +625,7 @@
 - Proven: The original full-directory assertion failed on state.db-shm. The corrected preflight passes while checking database, WAL and ownership bytes and the held owning lock.
 - Existing violations: 1 fixed, 0 baselined. Other all-file comparisons inspected use stopped/killed-writer fixtures and remain unchanged.
 - Follow-up: none.
+
 ## 2026-12-16: Fail before waiting on a held mutex in synctest
 - Rule: In a synctest fixture that deliberately overlaps operations, check a potentially held mutex with TryLock before entering a path that waits on it, because a mutex wait is not durably blocked and prevents the virtual watchdog from advancing.
 - Level: 2 for the ownership regression, through its nonblocking precheck; a general static rule would need to distinguish ordinary short state locks from intentionally held gates.
@@ -639,6 +642,7 @@
 - Proven: The new cases failed with unverifiable metadata; restoring the three-digit minimum reproduces those failures.
 - Existing violations: 1 fixed, 0 baselined; no other three-digit octal matchers in internal/setup.
 - Follow-up: none.
+
 ## 2026-12-16: Exercise the production registration reader
 
 - Rule: Registration-reader invariants call RegisteredNodeIDs because a duplicate query can stay green when production stops reading.
@@ -656,6 +660,7 @@
 - Proven: The skip-metadata-repair mutation fails the new agent and worker phases on lane c; the link-following probe mutation passes real repair, then fails the symlink refusal on lane c.
 - Existing violations: 2 scenario coverage gaps fixed, 0 baselined.
 - Follow-up: none.
+
 ## 2026-12-16: Exercise complete Trivy setup target coverage
 
 - Rule: Cluster setup scenarios prove repeated ELF selection and authoritative registration coverage because agent-only success can leave an omitted worker unchanged.
@@ -664,6 +669,7 @@
 - Proven: Restoring scalar --binary selection fails the foreign-last setup on lane c. Skipping registration coverage passes native ELF selection, then fails the agent-only enable refusal on lane c.
 - Existing violations: 2 scenario coverage gaps fixed, 0 baselined.
 - Follow-up: none.
+
 ## 2026-12-16: Run Linux probe commands only on Linux
 
 - Rule: Tests executing Linux server probe fragments run only on Linux because BSD stat does not accept GNU stat's -c formatting option.
@@ -681,6 +687,7 @@
 - Proven: Both tests failed with the original launcher, pass with build.Default.GOROOT, and fail when the launcher is restored. A Linux strace records the parent exiting before the sidecar creates telemetry/upload under the isolated config directory.
 - Existing violations: 2 fixture launches removed, 0 baselined; these were the only go env GOROOT test-helper commands found under internal.
 - Follow-up: macOS CI confirms the cleanup failure is resolved.
+
 ## 2026-12-16: Show Trivy collection failures before expired schedules
 - Rule: In Trivy scanner health, preserve an established collection failure reason ahead of an expired next occurrence, because a failed startup refresh must show the actual failure to the operator.
 - Level: 2. Coverage status and schedule are runtime facts; changing their public shape is unnecessary, and the persisted monitor and notifier regression detects incorrect precedence.

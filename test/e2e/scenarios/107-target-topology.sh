@@ -396,10 +396,10 @@ inside "$pg_box" systemctl start kedgr </dev/null || die "cannot restart agent a
 wait_for "agent after reading node tokens" curl_local -fsS -o /dev/null "http://$ip_pg:7710/healthz" ||
   die "agent did not answer /healthz after reading node tokens"
 
-# Pass search patterns on stdin from printf so tokens never appear on grep's command line; only exit 1 (not found) passes.
+# Pass search patterns on stdin from a here-string so tokens never appear on grep's command line; only exit 1 (not found) passes.
 absent_in() {
   local status=0
-  printf '%s\n' "$1" | grep -aFq -f - -- "$2" >/dev/null 2>&1 || status=$?
+  grep -aFq -f - -- "$2" <<<"$1" >/dev/null 2>&1 || status=$?
   [ "$status" -eq 1 ]
 }
 
@@ -548,7 +548,7 @@ fi
 probe_name="$PROJECT-$ENVN-probe-$nonce"
 probe_from_conn2() {
   inside "$api2_box" docker run --rm --name "$probe_name" --net "container:$conn2_id" "$alpine_tag" \
-    wget -q -S -O /dev/null "$target_url/" </dev/null 2>&1 | grep -q "HTTP/1.1 200 OK"
+    wget -q -S -O /dev/null "$target_url/" </dev/null 2>&1 | grep >/dev/null "HTTP/1.1 200 OK"
 }
 if wait_for "target service answering through api2 connector namespace" probe_from_conn2; then
   pass "ingress target $target_url answers HTTP 200 from api2 connector while api1 is stopped"

@@ -23,7 +23,7 @@ WAKE=20
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
 
 # check_field NAME FIELD: a field of the stored check NAME, or nothing while the monitor does not list it.
-check_field() { adm checks --json 2>/dev/null | jq -r --arg n "$1" --arg f "$2" '.[] | select(.name == $n) | .[$f]' | head -n 1; }
+check_field() { adm checks --json 2>/dev/null | jq -r --arg n "$1" --arg f "$2" '.[] | select(.name == $n) | .[$f]' | sed -n '1p'; }
 
 # wait_check NAME FIELD PATTERN SECONDS: waits up to SECONDS for the field of the check to contain PATTERN. It prints the
 # seconds it took, to one decimal, and returns 0 when the field matched.
@@ -43,7 +43,7 @@ wait_check() {
 }
 
 # container_of SERVICE: the ID of the running container of a service of the Compose project.
-container_of() { d ps -q --filter label=com.docker.compose.project="$proj" --filter label=com.docker.compose.service="$1" | head -n 1; }
+container_of() { d ps -q --filter label=com.docker.compose.project="$proj" --filter label=com.docker.compose.service="$1" | sed -n '1p'; }
 
 adm secret set TELEGRAM_BOT_TOKEN < "$RUN/tg-token" >/dev/null
 

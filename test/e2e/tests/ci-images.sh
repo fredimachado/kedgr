@@ -30,7 +30,7 @@ bash "$DIR/ci-images.sh" > "$tmp/output"
 for tag in nginx:alpine debian:12 registry:2 registry:2.8.3 postgres:17-alpine redis:7-alpine alpine:3.20; do
   grep -q "^tag mirror.gcr.io/library/.*@sha256:.* $tag$" "$CALLS"
 done
-grep -c '^pulled ' "$tmp/output" | grep -qx 6
+grep -c '^pulled ' "$tmp/output" | grep -x >/dev/null 6
 
 : > "$CALLS"
 rm -f "$CALLS.pull-count"
@@ -49,5 +49,5 @@ if FAIL_PULLS=99 bash "$DIR/ci-images.sh" > "$tmp/output" 2>&1; then
 fi
 [ "$(grep -c '^pull ' "$CALLS")" -eq 3 ]
 grep -q 'registry error' "$tmp/output"
-tail -n 1 "$tmp/output" | grep -q '^e2e images unavailable from mirror.gcr.io: '
+tail -n 1 "$tmp/output" | grep >/dev/null '^e2e images unavailable from mirror.gcr.io: '
 echo 'Mirror image preparation passed.'

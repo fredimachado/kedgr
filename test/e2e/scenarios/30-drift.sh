@@ -66,7 +66,7 @@ expect_code "the agent restarts" 0 "$code"
 found=1
 for _ in $(seq 1 90); do
   out=$(adm checks 2>&1)
-  if printf '%s\n' "$out" | grep -E '^drift:web +warning' | grep -q 'replicas 2, release says 1'; then found=0; break; fi
+  if printf '%s\n' "$out" | grep -E '^drift:web +warning' | grep >/dev/null 'replicas 2, release says 1'; then found=0; break; fi
   sleep 1
 done
 expect_code "kedgr checks shows drift:web as a warning" 0 "$found" "$out"

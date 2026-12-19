@@ -55,54 +55,25 @@ build_monitor_overlay_agent() {
   local build_home
   build_home=$(getent passwd "$(id -u)" | cut -d: -f6) || return 1
   [ -n "$build_home" ] || return 1
-  python3 - "$SRC" "$work" "$mon_events" <<'PYMON' || return 1
+  python3 - "$SRC" "$work" "$mon_events" "$REPO/test/e2e/tests/scenario-overlays.json" <<'PYMON' || return 1
 import json
 from pathlib import Path
 import sys
 
 src, work_dir, events_path = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 overlay = {}
-
-cred_src = src / "internal/agent/credentialchecks.go"
-cred_text = cred_src.read_text(encoding="utf-8")
-before_interval = "\tcredentialInterval = 10 * time.Minute"
-after_interval = "\tcredentialInterval = time.Second"
-assert cred_text.count(before_interval) == 1, "credentialInterval not found"
-cred_dst = work_dir / "credentialchecks.go"
-cred_dst.write_text(cred_text.replace(before_interval, after_interval, 1), encoding="utf-8")
-overlay[str(cred_src)] = str(cred_dst)
-
-mon_src = src / "internal/monitor/monitor.go"
-mon_text = mon_src.read_text(encoding="utf-8")
-changes = {
-    '"errors"': '"encoding/json"\n\t"errors"\n\t"os"',
-    '\t\tm.notify(ctx, t, now, changes)\n': f'''\t\tm.notify(ctx, t, now, changes)
-\t\tif t.name == "cloudflare_token" {{
-\t\t\tm.mu.Lock()
-\t\t\tcurState, curDetail, curStreak := t.cur.State, t.cur.Detail, t.streak
-\t\t\tm.mu.Unlock()
-\t\t\tf, err := os.OpenFile({json.dumps(events_path)}, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
-\t\t\tif err != nil {{ panic(err) }}
-\t\t\tencErr := json.NewEncoder(f).Encode(map[string]any{{
-\t\t\t\t"name": t.name,
-\t\t\t\t"raw_state": res.State,
-\t\t\t\t"stored_state": curState,
-\t\t\t\t"stored_detail": curDetail,
-\t\t\t\t"streak": curStreak,
-\t\t\t}})
-\t\t\tcloseErr := f.Close()
-\t\t\tif encErr != nil {{ panic(encErr) }}
-\t\t\tif closeErr != nil {{ panic(closeErr) }}
-\t\t}}
-''',
-}
-for before, after in changes.items():
-    assert mon_text.count(before) == 1, before
-    mon_text = mon_text.replace(before, after, 1)
-mon_dst = work_dir / "monitor.go"
-mon_dst.write_text(mon_text, encoding="utf-8")
-overlay[str(mon_src)] = str(mon_dst)
-
+changes_by_source = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8"))["138-cloudflare-lifecycle"]
+for name, changes in changes_by_source.items():
+    source = src / name
+    text = source.read_text(encoding="utf-8")
+    for change in changes:
+        before = change["before"]
+        after = change["after"].replace('"@EVENTS_PATH@"', json.dumps(events_path))
+        assert text.count(before) == 1, before
+        text = text.replace(before, after, 1)
+    target = work_dir / Path(name).name
+    target.write_text(text, encoding="utf-8")
+    overlay[str(source)] = str(target)
 (work_dir / "overlay.json").write_text(json.dumps({"Replace": overlay}), encoding="utf-8")
 PYMON
   (
@@ -189,7 +160,7 @@ spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$acct_id" -tok
 fake_started=1
 serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
 wait_for "lifecycle fake ready" grep -Eq "$serving" "$cf_log" || die "start lifecycle fake"
-addr=$(sed -En "s/$serving/\1/p" "$cf_log" | head -n 1)
+addr=$(sed -En "s/$serving/\1/p" "$cf_log" | sed -n '1p')
 [ -n "$addr" ] || die "read lifecycle fake address"
 
 cloudflare_oauth_runtime "http://$addr" files "http://127.0.0.1:0/oauth/callback" || die "configure lifecycle OAuth runtime"
@@ -329,7 +300,7 @@ expect_code "link kept checkout" 0 "$code" "$out"
 "$CF_CLI_BIN" cloudflare login --permissions dns --no-browser --json >"$work/login.out" 2>"$work/login.err" </dev/null &
 login_pid=$!
 wait_for "lifecycle login start link" grep -Eq 'http://127\.0\.0\.1:[0-9]+/oauth/start/' "$work/login.err" || die "capture lifecycle start link"
-start=$(grep -Eo 'http://127\.0\.0\.1:[0-9]+/oauth/start/[A-Za-z0-9_-]+' "$work/login.err" | head -n 1)
+start=$(grep -Eo 'http://127\.0\.0\.1:[0-9]+/oauth/start/[A-Za-z0-9_-]+' "$work/login.err" | sed -n '1p')
 cb_host=${start#http://}; cb_host=${cb_host%%/*}
 payload=$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback" --arg a "$acct_id" '{
   client_id: $cid,

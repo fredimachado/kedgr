@@ -32,7 +32,7 @@ for server in "$server_a" "$server_b"; do
   [ -z "$existing" ] || { echo "fixture container already exists" >&2; exit 1; }
   volumes=$(d volume ls -q) || exit 1
   for volume in "$server-docker" "$server-containerd"; do
-    if d volume inspect "$volume" >/dev/null 2>&1 || printf '%s\n' "$volumes" | grep -Fxq -- "$volume"; then
+    if d volume inspect "$volume" >/dev/null 2>&1 || grep -Fxq -- "$volume" <<<"$volumes"; then
       echo "fixture volume already exists" >&2; exit 1
     fi
   done
@@ -91,8 +91,8 @@ first=$(jq -er '.key_copy | strings' <<<"$out") || { echo "setup did not return 
 keys="$FS_HOME/.kedgr/keys"
 record_files() { printf '%s\0' "$@" | sort -z | xargs -0 -r stat -c '%n %i %y'; printf '%s\0' "$@" | sort -z | xargs -0 -r sha256sum; }
 record() { local files=(); while IFS= read -r -d '' file; do files+=("$file"); done < <(find "$keys" -maxdepth 1 -type f -print0); record_files "${files[@]}"; }
-# The pattern reaches grep on stdin from the printf builtin, never on a command line. Only grep's 1, not found, passes.
-absent() { local status; printf '%s\n' "$1" | grep -Fq -f - -- "$2" >/dev/null 2>&1; status=$?; [ "$status" -eq 1 ]; }
+# The pattern reaches grep on stdin from a here-string, never on a command line. Only grep's 1, not found, passes.
+absent() { local status; grep -Fq -f - -- "$2" <<<"$1" >/dev/null 2>&1; status=$?; [ "$status" -eq 1 ]; }
 hex() { od -An -v -tx1 "$@" | tr -d ' \n'; }
 key_forms() {
   local b64 url

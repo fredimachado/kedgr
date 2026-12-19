@@ -808,7 +808,7 @@ expect_eq 'the doctor no longer expects the sibling protected' "$healthy_access"
 expect_code 'the doctor exits 0 after the unprotection' 0 "$code" "$checks"
 if wait_for 'the monitor after the unprotection' monitor_access ok; then pass 'the monitor no longer expects the sibling protected'; else fail 'the monitor no longer expects the sibling protected' "$(adm checks --json)"; fi
 expect_eq 'the unprotection sends no alert' "[$critical_sib,$recovered,$critical_sib,$recovered]" "$(access_alerts)"
-expect_eq 'no alert shows a redirect or token' '' "$(hook_requests | grep -ioE 'cloudflareaccess|kid=|meta=|bearer' | head -n 1)"
+expect_eq 'no alert shows a redirect or token' '' "$(hook_requests | grep -ioE 'cloudflareaccess|kid=|meta=|bearer' | sed -n '1p')"
 
 # The rest of the scenario starts from the state before this section: no guard policy, no alerts and a Compose release
 # without the sibling's protection.
@@ -831,7 +831,7 @@ unchanged() {
 }
 # decision JSON HOST: the Access decisions for HOST in a JSON preview.
 decision() { jq -r --arg host "$2" '[.. | objects | select(.hostname? == $host and has("access")) | .access] | unique | .[]' <<<"$1"; }
-held_id() { sed -n 's/^held for approval: \([^ ]*\) .*/\1/p' <<<"$1" | head -n 1; }
+held_id() { sed -n 's/^held for approval: \([^ ]*\) .*/\1/p' <<<"$1" | sed -n '1p'; }
 # note TEXT keeps TEXT in the scenario log for review.
 note() { printf '%s\n' "$1" >>"$LOG/access-previews.log"; }
 # audit_mark: the newest audit entry. accepted_since MARK: the number of operations admitted after MARK. The agent lists the

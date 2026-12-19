@@ -60,7 +60,7 @@ wait_messages() {
 }
 
 # operation_id OUTPUT: the id of the operation a deploy or restart printed.
-operation_id() { printf '%s\n' "$1" | grep -oE '\b[0-9a-f]{32}\b' | head -n 1; }
+operation_id() { printf '%s\n' "$1" | grep -oE '\b[0-9a-f]{32}\b' | sed -n '1p'; }
 
 # log_records ID: the records of the operation in the OTLP summary, one compact JSON object per line.
 log_records() { jq -c --arg id "$1" '.logs[] | select(.attributes["kedgr.operation.id"] == $id)' "$RUN/otlp-summary.json"; }

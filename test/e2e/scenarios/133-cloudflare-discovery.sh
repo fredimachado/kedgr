@@ -24,7 +24,7 @@ spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account acct-133 -token
 fake_started=1
 serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
 wait_for "discovery fake ready" grep -Eq "$serving" "$cf_log" || die "start discovery fake"
-addr=$(sed -En "s/$serving/\1/p" "$cf_log" | head -n 1)
+addr=$(sed -En "s/$serving/\1/p" "$cf_log" | sed -n '1p')
 [ -n "$addr" ] || die "read discovery fake address"
 cloudflare_oauth_runtime "http://$addr" files "http://127.0.0.1:0/oauth/callback" || die "configure discovery runtime"
 export KEDGR_CONFIG="$work/missing.json"
@@ -38,7 +38,7 @@ expect_contains "signed-out discovery gives login guidance" "$(cat "$work/signed
 "$CF_CLI_BIN" cloudflare login --permissions discovery --no-browser --json >"$work/login" 2>"$work/login-err" </dev/null &
 login_pid=$!
 wait_for "discovery login start link" grep -Eq 'http://127\.0\.0\.1:[0-9]+/oauth/start/' "$work/login-err" || die "capture discovery start link"
-start=$(grep -Eo 'http://127\.0\.0\.1:[0-9]+/oauth/start/[A-Za-z0-9_-]+' "$work/login-err" | head -n 1)
+start=$(grep -Eo 'http://127\.0\.0\.1:[0-9]+/oauth/start/[A-Za-z0-9_-]+' "$work/login-err" | sed -n '1p')
 cb_host=${start#http://}; cb_host=${cb_host%%/*}
 payload=$(jq -cn --arg cb "http://$cb_host/oauth/callback" '{
   client_id:"000000000000000000000000000000a1",grant_id:"grant-133",redirect_uri:$cb,
@@ -49,7 +49,7 @@ payload=$(jq -cn --arg cb "http://$cb_host/oauth/callback" '{
     + [range(0;101) | {account_id:"account-133-a",name:("zone"+tostring+".example.com")}])
 }') || die "build discovery fixtures"
 curl_local -f -X POST -H 'Content-Type: application/json' -d "$payload" "http://$addr/_fake/oauth" >/dev/null || die "seed discovery fixtures"
-location() { curl_local -o /dev/null -D - "$1" | tr -d '\r' | sed -En 's/^[Ll]ocation: (.*)$/\1/p' | head -n 1; }
+location() { curl_local -o /dev/null -D - "$1" | tr -d '\r' | sed -En 's/^[Ll]ocation: (.*)$/\1/p' | sed -n '1p'; }
 authorize=$(location "$start") || die "open discovery start link"
 callback=$(location "$authorize") || die "authorize discovery"
 curl_local -f "$callback" >/dev/null || die "complete discovery callback"

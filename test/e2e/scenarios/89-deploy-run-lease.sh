@@ -38,7 +38,7 @@ PYCODE
 operation_ended() {
   printf 'Authorization: Bearer %s\n' "$KEDGR_ADMIN_TOKEN" |
     curl_local --max-time 180 --header @- "http://$AGENT_LISTEN/v1/projects/$PROJECT/environments/$ENVN/operations/$1/events" 2>/dev/null |
-    grep -q '^event: terminal'
+    grep '^event: terminal' >/dev/null
 }
 # cancel_and_join ID: cancels an operation (kedgr cancel waits for it to end) and requires its terminal event.
 cancel_and_join() {
@@ -80,7 +80,7 @@ cleanup() {
   # A missed start event leaves the hook unknown: find it by the fixture's labels, so the gate opens.
   if [ -z "$hook" ] && [[ $operation =~ ^[0-9a-f]{32}$ ]]; then
     hook=$(D_TIMEOUT=10 d ps -q --filter "label=kedgr.project=$PROJECT" --filter "label=kedgr.environment=$ENVN" \
-      --filter "label=kedgr.operation=$operation" --filter label=kedgr.oneoff=post_hook | head -n 1)
+      --filter "label=kedgr.operation=$operation" --filter label=kedgr.oneoff=post_hook | sed -n '1p')
   fi
   release_hook || true
   for id in "$operation" "$held"; do

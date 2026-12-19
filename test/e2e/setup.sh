@@ -66,7 +66,7 @@ for v in v1 v2; do
   d image inspect "$src" >/dev/null 2>&1 || die "the source image $src is missing on the daemon"
   d tag "$src" "$dst" || die "tagging $dst failed"
   d push "$dst" >/dev/null || die "pushing $dst failed"
-  digest=$(d image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$dst" | sed -n "s#^$REG/e2e/web@##p" | head -n 1)
+  digest=$(d image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$dst" | sed -n "s#^$REG/e2e/web@##p" | sed -n '1p')
   case $digest in sha256:*) ;; *) die "no registry digest for $dst" ;; esac
   d rmi "$dst" >/dev/null || die "removing the tag $dst failed"
   printf 'WEB_%s_DIGEST=%s\n' "${v^^}" "$digest" >> "$RUN/digests.env"

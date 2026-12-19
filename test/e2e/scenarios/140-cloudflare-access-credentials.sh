@@ -117,7 +117,7 @@ spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$acct_id" -tok
 fake_started=1
 serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
 wait_for "fakecloudflare ready" grep -Eq "$serving" "$cf_log" || die "start fakecloudflare"
-addr=$(sed -En "s/$serving/\1/p" "$cf_log" | head -n 1)
+addr=$(sed -En "s/$serving/\1/p" "$cf_log" | sed -n '1p')
 [ -n "$addr" ] || die "read fakecloudflare address"
 
 cloudflare_oauth_runtime "http://$addr" files || die "configure OAuth runtime"
@@ -219,7 +219,7 @@ login_out="$work/login.out"
 "$CF_CLI_BIN" cloudflare login --permissions dns --no-browser >"$login_out" 2>"$login_err" &
 login_pid=$!
 wait_for "standard login link printed" grep -Eq '^http://127\.0\.0\.1:[0-9]+/oauth/start' "$login_err" || die "wait for standard login link" "$(cat "$login_err")"
-start_url=$(grep -Eo '^http://127\.0\.0\.1:[0-9]+/oauth/start[^ ]*' "$login_err" | head -n 1)
+start_url=$(grep -Eo '^http://127\.0\.0\.1:[0-9]+/oauth/start[^ ]*' "$login_err" | sed -n '1p')
 /usr/bin/python3 "$work/browser.py" "$start_url" || die "complete standard OAuth login"
 wait "$login_pid" || die "standard cloudflare login failed" "$(cat "$login_err")"
 rm -f "$work/browser.events" "$work/browser.scopes"

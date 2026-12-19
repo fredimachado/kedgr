@@ -11,7 +11,7 @@ set -uo pipefail
 overlay="$MAN/kedgr.$ENVN.yml"
 
 # newest_commit: the commit of the newest history row, as the text output prints it.
-newest_commit() { adm history web 2>&1 | sed -n 's/^commit: //p' | head -n 1; }
+newest_commit() { adm history web 2>&1 | sed -n 's/^commit: //p' | sed -n '1p'; }
 
 # The checkout: the base manifest and an overlay, both committed.
 git -C "$MAN" init -q

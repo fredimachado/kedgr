@@ -46,7 +46,7 @@ set_key_id() {
 }
 # vol_sums VOLUME: the SHA-256 of the seeded files in a volume, read with no network.
 vol_sums() { d run --rm --network none --entrypoint sh -v "$1:/v:ro" "$reader" -c 'cd /v && sha256sum blob known' 2>&1; }
-volume_exists() { d volume ls -q | grep -Fxq -- "$1"; }
+volume_exists() { d volume ls -q | grep -Fx >/dev/null -- "$1"; }
 # restored_sums KEY VOLUME: vol_sums of VOLUME, only once its kedgr.restored-from label shows a restore of KEY made it, so a
 # failed restore never has Docker create an unlabeled volume of that name.
 restored_sums() {

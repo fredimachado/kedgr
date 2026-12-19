@@ -49,7 +49,7 @@ remote systemctl daemon-reload || die "could not load old policy"
 remote systemctl is-active --quiet kedgr && remote systemctl is-enabled --quiet kedgr || die "old service is not active and enabled"
 echo "old policy: $(remote systemctl show kedgr -p Restart -p RestartUSec -p StartLimitIntervalUSec -p StartLimitBurst | tr '\n' ' ')"
 late=10.254.90.61
-remote ip address show to "$late/32" | grep -q . && die "late address already assigned"
+remote ip address show to "$late/32" | grep >/dev/null . && die "late address already assigned"
 set_late() {
   remote sh -ec "sed '/\"listen\"[[:space:]]*:/s/$ip:7710/$late:7710/' /root/agent-original.json > /root/agent-late.json; cat /root/agent-late.json > /etc/kedgr/agent.json" || die "could not change listen address"
 }

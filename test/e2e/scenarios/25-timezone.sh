@@ -59,19 +59,19 @@ out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "deploy with a timezone" 0 "$code" "$out"
 jobs_table=$(adm jobs 2>&1)
 nightly=$(printf '%s\n' "$jobs_table" | grep '^nightly ')
-if printf '%s' "$nightly" | grep -Eq '[0-9]{4}-[0-9]{2}-[0-9]{2} 02:00 JST \(([0-9]{4}-[0-9]{2}-[0-9]{2} )?17:00Z\)'; then
+if grep -Eq '[0-9]{4}-[0-9]{2}-[0-9]{2} 02:00 JST \(([0-9]{4}-[0-9]{2}-[0-9]{2} )?17:00Z\)' <<<"$nightly"; then
   pass "jobs shows the next occurrence at 02:00 JST and 17:00 UTC"
 else
   fail "jobs shows the next occurrence at 02:00 JST and 17:00 UTC" "$jobs_table"
 fi
 json=$(adm jobs --json 2>&1)
 expect_contains "json names the zone" "$json" '"timezone": "Asia/Tokyo"'
-if printf '%s\n' "$json" | grep -Eq '"next": "[0-9-]+T17:00:00Z"'; then pass "json next is the UTC instant"; else fail "json next is the UTC instant" "$json"; fi
-if printf '%s\n' "$json" | grep -Eq '"next_local": "[0-9-]+T02:00:00\+09:00"'; then pass "json next_local is the same instant in the zone"; else fail "json next_local is the same instant in the zone" "$json"; fi
+if grep -Eq '"next": "[0-9-]+T17:00:00Z"' <<<"$json"; then pass "json next is the UTC instant"; else fail "json next is the UTC instant" "$json"; fi
+if grep -Eq '"next_local": "[0-9-]+T02:00:00\+09:00"' <<<"$json"; then pass "json next_local is the same instant in the zone"; else fail "json next_local is the same instant in the zone" "$json"; fi
 out=$(adm describe web 2>&1); code=$?
 expect_code "describe" 0 "$code" "$out"
 expect_contains "describe names the zone" "$out" "timezone: Asia/Tokyo"
-if printf '%s\n' "$out" | grep -Eq 'next_local: [0-9-]+T02:00:00\+09:00' && printf '%s\n' "$out" | grep -Eq 'next: [0-9-]+T17:00:00Z'; then
+if grep -Eq 'next_local: [0-9-]+T02:00:00\+09:00' <<<"$out" && grep -Eq 'next: [0-9-]+T17:00:00Z' <<<"$out"; then
   pass "describe shows the next occurrence in the zone and in UTC"
 else
   fail "describe shows the next occurrence in the zone and in UTC" "$out"
@@ -80,7 +80,7 @@ fi
 # 3. A job that runs every minute still runs with a zone set.
 ran=""
 for i in $(seq 1 25); do
-  if adm jobs 2>&1 | grep '^tick ' | grep -q succeeded; then ran=yes; break; fi
+  if adm jobs 2>&1 | grep '^tick ' | grep >/dev/null succeeded; then ran=yes; break; fi
   sleep 3
 done
 if [ -n "$ran" ]; then pass "the every-minute job ran with a zone set"; else fail "the every-minute job ran with a zone set" "$(adm jobs 2>&1)"; fi
@@ -94,7 +94,7 @@ out=$(adm apply --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "apply" 0 "$code" "$out"
 expect_contains "apply names the change of zone" "$out" "timezone: Asia/Tokyo -> Europe/Lisbon"
 nightly=$(adm jobs 2>&1 | grep '^nightly ')
-if printf '%s' "$nightly" | grep -Eq '02:00 (WET|WEST) \('; then pass "jobs shows the next occurrence at 02:00 in Lisbon"; else fail "jobs shows the next occurrence at 02:00 in Lisbon" "$nightly"; fi
+if grep -Eq '02:00 (WET|WEST) \(' <<<"$nightly"; then pass "jobs shows the next occurrence at 02:00 in Lisbon"; else fail "jobs shows the next occurrence at 02:00 in Lisbon" "$nightly"; fi
 out=$(adm apply --dry-run --manifest-dir "$MAN" 2>&1)
 expect_eq "a repeat apply has nothing to change" "no changes" "$out"
 

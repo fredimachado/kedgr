@@ -73,7 +73,7 @@ expect_eq "a deploy that keeps the version gives the same environment" "$first" 
 hook_manifest | write_manifest
 out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "deploy with a pre_deploy run hook" 0 "$code" "$out"
-hook_id=$(d ps -a -q --filter label=kedgr.oneoff=pre_hook | head -n 1)
+hook_id=$(d ps -a -q --filter label=kedgr.oneoff=pre_hook | sed -n '1p')
 hook_logs=""
 if [ -n "$hook_id" ]; then
   hook_logs=$(d logs "$hook_id" 2>&1)
@@ -135,7 +135,7 @@ if grep -q '^KEDGR_\(ROLE\|VERSION\|IMAGE_DIGEST\)=' <<<"$env_file"; then
 else
   pass "the Compose .env has no role, version or digest"
 fi
-cid=$(d ps -q --filter status=running --filter label=com.docker.compose.project=$PROJECT-$ENVN-shop --filter label=com.docker.compose.service=who | head -n 1)
+cid=$(d ps -q --filter status=running --filter label=com.docker.compose.project=$PROJECT-$ENVN-shop --filter label=com.docker.compose.service=who | sed -n '1p')
 who=""
 if [ -n "$cid" ]; then
   who=$(d exec "$cid" env 2>&1)
