@@ -42,12 +42,15 @@ import (
 
 func Run(args []string, out, errout io.Writer) int { return runIn(args, out, errout, ".", nil) }
 
+func topLevelUsage() string {
+	return fmt.Sprintf("usage: kedgr <%s>", strings.Join(publicCommands, "|"))
+}
+
 // runIn is Run for a command line that may have come from an alias. Expanded commands inherit the alias's manifest directory.
 // intent is non-nil only for an expanded alias: the dispatcher checks the real parsers against it before resolving a target.
 func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent) (code int) {
 	if len(args) == 0 {
-		fmt.Fprintf(errout, "usage: kedgr <%s>\n", strings.Join(publicCommands, "|"))
-		return 2
+		return refuseUsage(errout, "", topLevelUsage(), false)
 	}
 	cmd := args[0]
 	args = args[1:]
@@ -77,11 +80,11 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		// line starts with a built-in command and is not expanded again.
 		expanded, aliasDir, aliasSel, isAlias, err := expandAlias(cmd, args)
 		if err != nil {
-			fmt.Fprintln(errout, err)
 			if isAlias {
+				fmt.Fprintln(errout, err)
 				return 1
 			}
-			return 2
+			return refuseUsage(errout, err.Error(), topLevelUsage(), false)
 		}
 		return runIn(expanded, out, errout, aliasDir, aliasSel)
 	}
@@ -510,7 +513,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 	case "agent-info":
 		endpoint = "agent"
 	default:
-		return refuseUsage(errout, "unknown command", fmt.Sprintf("usage: kedgr <%s>", strings.Join(publicCommands, "|")), !jsonOutput)
+		return refuseUsage(errout, "unknown command", topLevelUsage(), !jsonOutput)
 	}
 	u.Path = target.Prefix + endpoint
 	if cmd == "stats" {

@@ -151,6 +151,21 @@ func ConfigPath(flag string, given bool) (string, error) {
 	return location.Value, err
 }
 
+// RefuseUsage writes a usage refusal followed by the command's usage line and returns exit code 2.
+// When message already begins with "usage: ", it is printed once without appending usage.
+func RefuseUsage(errout io.Writer, message, usage string) int {
+	if message != "" {
+		fmt.Fprintln(errout, message)
+		if strings.HasPrefix(message, "usage: ") {
+			return 2
+		}
+	}
+	if usage != "" {
+		fmt.Fprintln(errout, usage)
+	}
+	return 2
+}
+
 // EnvironmentName is the environment a command means. given says whether -e was on the command line: when it was, flag is
 // the answer, an empty one included, so -e "$EMPTY" never falls through to the variable. When it was not, the answer is
 // $KEDGR_ENV, and fromVariable reports that the variable gave it.

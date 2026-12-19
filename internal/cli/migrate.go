@@ -456,7 +456,7 @@ func migrateSessionOptions(cmd migrateCommand, id scope.ID, src migrateSourceEnt
 	if cmd.f.binary != "" {
 		binaries = setup.LocalBinaries(cmd.f.binary)
 	}
-	opts := setup.Options{Env: id.Environment, Project: id.Project, CLIConfig: cmd.f.config, Network: c.Network, Protected: c.Protected,
+	opts := setup.Options{Env: id.Environment, Project: id.Project, CLIConfig: cmd.f.config, CLIConfigGiven: cmd.f.configGiven, Network: c.Network, Protected: c.Protected,
 		KeyFile: keyFile, ListenIP: cmd.listenIP, ListenPort: cmd.listenPort, DefaultListenIP: cmd.defaultListenIP, SwarmIP: cmd.swarmIP, Server: cmd.agentServer, Binary: binaries,
 		NoInstallDocker: cmd.f.noInstall, Build: setupBuild(), ReleaseURL: os.Getenv("KEDGR_RELEASE_URL"), Doctor: setupDoctor,
 		Tokens: src.store}

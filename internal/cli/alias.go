@@ -194,6 +194,11 @@ func expandAlias(cmd string, args []string) (expanded []string, dir string, inte
 			rest = append(rest, a)
 		}
 	}
+	if configGiven {
+		if _, err := agentclient.ConfigLocation(config, true); err != nil {
+			return nil, "", nil, false, err
+		}
+	}
 	env, fromVariable := agentclient.EnvironmentName(env, envGiven)
 	unknown := fmt.Errorf("unknown command %s", cmd)
 	if env == "" {

@@ -335,8 +335,7 @@ func changeHelpKeys(cmd string, pos []string) []string {
 
 func printChangeHelp(cmd string, f commandFlags, out, errout io.Writer) int {
 	if len(f.command) > 0 && !takesTrailingCommand(cmd, f) {
-		printRefusal(errout, argumentsAfterDashDashRefusal(cmd, f), !f.json)
-		return 2
+		return refuseUsage(errout, argumentsAfterDashDashRefusal(cmd, f), changeUsage(cmd, f.pos, len(f.contexts) != 0), !f.json)
 	}
 	keys := changeHelpKeys(cmd, f.pos)
 	if len(keys) == 0 {

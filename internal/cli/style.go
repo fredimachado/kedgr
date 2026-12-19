@@ -16,16 +16,13 @@ func printRefusal(errout io.Writer, safeMessage string, human bool) {
 
 // refuseUsage prints a usage refusal followed by the command's usage line and returns exit code 2.
 func refuseUsage(errout io.Writer, safeMessage, usage string, human bool) int {
+	if strings.HasPrefix(safeMessage, "usage: ") {
+		usage = ""
+	}
 	if safeMessage != "" {
-		printRefusal(errout, safeMessage, human)
-		if strings.HasPrefix(safeMessage, "usage: ") {
-			return 2
-		}
+		safeMessage = styleFor(errout, human).paint(toneError, safeMessage)
 	}
-	if usage != "" {
-		fmt.Fprintln(errout, usage)
-	}
-	return 2
+	return agentclient.RefuseUsage(errout, safeMessage, usage)
 }
 
 func printAgentRefusal(errout io.Writer, safeMessage string, human, older bool) {

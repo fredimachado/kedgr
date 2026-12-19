@@ -1148,7 +1148,7 @@ shared change-flag parser, such as `restart` and `config show`, report
 configuration or credentials. Other parsers also refuse it with exit 2, but the
 wording differs. The shared read parser reports `unknown flag --context` when
 the command does not support it, including `describe`, `stats`, `df` and
-`checks accept public_ports`. The last form also prints usage. Local commands
+`checks accept public_ports`. Every such refusal prints the command's usage line. Local commands
 can report `unknown flag --context`, `flag provided but not defined: -context`,
 or `unknown argument --context`, depending on the command. Positional usage and
 forbidden arguments after `--` are checked before target resolution. An alias
