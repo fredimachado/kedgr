@@ -161,8 +161,8 @@ func TestStreamDownloadsOutliveClientTimeout(t *testing.T) {
 			if err == nil || err.Error() != "the download stalled" || string(body) != "0123456789" {
 				t.Fatalf("got %q, %v; want the first chunk and the download stalled", body, err)
 			}
-			if elapsed := time.Since(start); elapsed != streamIdle {
-				t.Fatalf("cut after %v, want %v", elapsed, streamIdle)
+			if elapsed := time.Since(start); elapsed != StreamIdle {
+				t.Fatalf("cut after %v, want %v", elapsed, StreamIdle)
 			}
 			<-a.paths
 		})

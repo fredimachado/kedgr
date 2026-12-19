@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
@@ -643,16 +644,23 @@ func copyVolume(ctx context.Context, src, dst handoffAgent, volume, attempt stri
 }
 
 // streamVolume sends archive into the upgraded import connection conn while reading the target's last frame from in. A
-// write error to conn leaves conn open so importResult can still read any Failure frame the target already sent; a
-// source-archive read error closes conn so the target does not wait for its idle deadline, and is reported instead of
-// errImportBroke unless the target already answered.
+// write error to conn leaves conn open for up to agentclient.StreamIdle so importResult can still read any Failure frame
+// the target already sent without hanging on a silent peer. A real source-archive read error closes conn so the target
+// does not wait for its idle deadline, and is reported instead of errImportBroke unless the target already answered.
 func streamVolume(ctx context.Context, cancel context.CancelFunc, conn net.Conn, in *bufio.Reader, archive io.ReadCloser, dstToken string) error {
 	stop := context.AfterFunc(ctx, func() { conn.Close(); archive.Close() }) //nolint:errcheck // Closing ends both streams; the result is the import's answer.
 	defer stop()
 	sent := make(chan error, 1)
 	go func() {
-		err := sendArchive(conn, archive)
-		if err != nil && !errors.Is(err, errImportBroke) {
+		err := sendArchive(ctx, conn, archive)
+		switch {
+		case err == nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			// Done, or cancelled by streamVolume/caller (AfterFunc already closes conn).
+		case errors.Is(err, errImportBroke):
+			// Leave conn open so importResult can still read a Failure frame already sent,
+			// but bound the wait in case the target never answers or closes.
+			_ = conn.SetReadDeadline(time.Now().Add(agentclient.StreamIdle)) //nolint:errcheck // A closed connection already unblocks importResult.
+		default:
 			// The source broke off (or marshaling failed) while the target still waits for frames; close conn to wake it.
 			conn.Close() //nolint:errcheck // Closing wakes importResult; err decides the returned error below.
 		}
@@ -673,8 +681,10 @@ func streamVolume(ctx context.Context, cancel context.CancelFunc, conn net.Conn,
 	}
 }
 
-// sendArchive sends archive as Stdin frames, then its size and SHA-256 in the CloseStdin frame.
-func sendArchive(w io.Writer, archive io.Reader) error {
+// sendArchive sends archive as Stdin frames, then its size and SHA-256 in the CloseStdin frame. A read interrupted by ctx
+// cancellation returns ctx.Err() rather than errArchiveBroke so streamVolume does not mistake its own cancel() for a
+// source failure.
+func sendArchive(ctx context.Context, w io.Writer, archive io.Reader) error {
 	sum := sha256.New()
 	var size int64
 	buf := make([]byte, session.MaxPayload)
@@ -691,6 +701,9 @@ func sendArchive(w io.Writer, archive io.Reader) error {
 			break
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return errArchiveBroke
 		}
 	}
