@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/manifest"
@@ -101,21 +102,23 @@ func TestACancelDoesNotRewriteARunThatSucceeded(t *testing.T) {
 }
 
 func TestCancelWaitsForNothingAndTheRunEndsPromptly(t *testing.T) {
-	onDemand := tickJob()
-	onDemand.Schedule = ""
-	r := newRig(t, map[string]manifest.Job{"slow": onDemand})
-	started := make(chan struct{}, 1)
-	r.sched.Runner = blockingJob(started)
-	if _, err := r.sched.Start(context.Background(), "slow", "manual"); err != nil {
-		t.Fatal(err)
-	}
-	<-started
-	begin := time.Now()
-	if err := r.sched.Cancel(context.Background(), "slow", "tok"); err != nil {
-		t.Fatal(err)
-	}
-	r.sched.Wait()
-	if time.Since(begin) > 5*time.Second {
-		t.Fatal("the cancel took long")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		onDemand := tickJob()
+		onDemand.Schedule = ""
+		r := newRig(t, map[string]manifest.Job{"slow": onDemand})
+		started := make(chan struct{}, 1)
+		r.sched.Runner = blockingJob(started)
+		if _, err := r.sched.Start(context.Background(), "slow", "manual"); err != nil {
+			t.Fatal(err)
+		}
+		waitEvent(t, "job start", started)
+		begin := time.Now()
+		if err := r.sched.Cancel(context.Background(), "slow", "tok"); err != nil {
+			t.Fatal(err)
+		}
+		r.sched.Wait()
+		if elapsed := time.Since(begin); elapsed != 0 {
+			t.Fatalf("the cancel took %v", elapsed)
+		}
+	})
 }

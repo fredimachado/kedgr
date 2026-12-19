@@ -367,39 +367,43 @@ func TestFailuresAreRecordedWithAFixedDetail(t *testing.T) {
 		}
 	})
 	t.Run("timeout", func(t *testing.T) {
-		job := tickJob()
-		job.Timeout = "1s"
-		r := newRig(t, map[string]manifest.Job{"slow": job})
-		r.exec.fn = func(ctx context.Context, id string, cmd []string) (engine.ExecResult, error) {
-			<-ctx.Done()
-			return engine.ExecResult{}, ctx.Err()
-		}
-		r.settle(ctx)
-		if runs := r.runs(t, "slow"); len(runs) != 1 || runs[0].Status != "failed" || runs[0].Detail != "timed out after 1s" {
-			t.Fatalf("runs: %+v", runs)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			job := tickJob()
+			job.Timeout = "1s"
+			r := newRig(t, map[string]manifest.Job{"slow": job})
+			r.exec.fn = func(ctx context.Context, id string, cmd []string) (engine.ExecResult, error) {
+				<-ctx.Done()
+				return engine.ExecResult{}, ctx.Err()
+			}
+			r.settle(ctx)
+			if runs := r.runs(t, "slow"); len(runs) != 1 || runs[0].Status != "failed" || runs[0].Detail != "timed out after 1s" {
+				t.Fatalf("runs: %+v", runs)
+			}
+		})
 	})
 }
 
 func TestARunnerGivesTheJobItsTimeoutAsTheDeadline(t *testing.T) {
-	job := tickJob()
-	job.Timeout = "1s"
-	r := newRig(t, map[string]manifest.Job{"slow": job})
-	var left time.Duration
-	r.sched.Runner = runnerFunc(func(ctx context.Context, _ manifest.Job) (Outcome, error) {
-		d, ok := ctx.Deadline()
-		if !ok {
-			t.Error("no deadline")
+	synctest.Test(t, func(t *testing.T) {
+		job := tickJob()
+		job.Timeout = "1s"
+		r := newRig(t, map[string]manifest.Job{"slow": job})
+		var left time.Duration
+		r.sched.Runner = runnerFunc(func(ctx context.Context, _ manifest.Job) (Outcome, error) {
+			d, ok := ctx.Deadline()
+			if !ok {
+				t.Error("no deadline")
+			}
+			left = time.Until(d)
+			<-ctx.Done()
+			return Outcome{}, ctx.Err()
+		})
+		start := time.Now()
+		r.settle(context.Background())
+		if left != time.Second || time.Since(start) != time.Second {
+			t.Fatalf("deadline %v away, run took %v", left, time.Since(start))
 		}
-		left = time.Until(d)
-		<-ctx.Done()
-		return Outcome{}, ctx.Err()
 	})
-	start := time.Now()
-	r.settle(context.Background())
-	if left <= 0 || left > time.Second || time.Since(start) > 5*time.Second {
-		t.Fatalf("deadline %v away, run took %v", left, time.Since(start))
-	}
 }
 
 func TestAFailedOrTimedOutRunKeepsItsOutputAndASuccessfulOneKeepsNone(t *testing.T) {
@@ -417,38 +421,46 @@ func TestAFailedOrTimedOutRunKeepsItsOutputAndASuccessfulOneKeepsNone(t *testing
 		{"no output to read", Outcome{Exit: intp(1)}, "failed", "exit status 1", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			job := tickJob()
-			job.Timeout = "1s"
-			r := newRig(t, map[string]manifest.Job{"tick": job})
-			r.sched.Runner = runnerFunc(func(context.Context, manifest.Job) (Outcome, error) { return tc.outcome, nil })
-			r.settle(ctx)
-			runs := r.runs(t, "tick")
-			if len(runs) != 1 || runs[0].Status != tc.status || runs[0].Detail != tc.detail {
-				t.Fatalf("runs: %+v", runs)
-			}
-			_, out, err := r.store.JobOutput(ctx, "tick", runs[0].ID)
-			if err != nil || out != tc.kept {
-				t.Fatalf("kept output %q, want %q (%v)", out, tc.kept, err)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				job := tickJob()
+				job.Timeout = "1s"
+				r := newRig(t, map[string]manifest.Job{"tick": job})
+				r.sched.Runner = runnerFunc(func(context.Context, manifest.Job) (Outcome, error) { return tc.outcome, nil })
+				r.settle(ctx)
+				runs := r.runs(t, "tick")
+				if len(runs) != 1 || runs[0].Status != tc.status || runs[0].Detail != tc.detail {
+					t.Fatalf("runs: %+v", runs)
+				}
+				_, out, err := r.store.JobOutput(ctx, "tick", runs[0].ID)
+				if err != nil || out != tc.kept {
+					t.Fatalf("kept output %q, want %q (%v)", out, tc.kept, err)
+				}
+			})
 		})
 	}
 }
 
 func TestACanceledRunKeepsNoOutput(t *testing.T) {
-	r := newRig(t, map[string]manifest.Job{"slow": tickJob()})
-	r.sched.Runner = runnerFunc(func(ctx context.Context, _ manifest.Job) (Outcome, error) {
-		<-ctx.Done()
-		return Outcome{Output: "partial"}, ctx.Err()
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, map[string]manifest.Job{"slow": tickJob()})
+		r.sched.Runner = runnerFunc(func(ctx context.Context, _ manifest.Job) (Outcome, error) {
+			<-ctx.Done()
+			return Outcome{Output: "partial"}, ctx.Err()
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		begin := time.Now()
+		run, err := r.sched.RunAndWait(ctx, "slow", "manual")
+		if err != nil || run.Status != "failed" || run.Detail != "run canceled" {
+			t.Fatalf("run: %+v %v", run, err)
+		}
+		if _, out, err := r.store.JobOutput(context.Background(), "slow", run.ID); err != nil || out != "" {
+			t.Fatalf("output %q %v", out, err)
+		}
+		if elapsed := time.Since(begin); elapsed != 50*time.Millisecond {
+			t.Fatalf("canceled run took %v", elapsed)
+		}
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	run, err := r.sched.RunAndWait(ctx, "slow", "manual")
-	if err != nil || run.Status != "failed" || run.Detail != "run canceled" {
-		t.Fatalf("run: %+v %v", run, err)
-	}
-	if _, out, err := r.store.JobOutput(context.Background(), "slow", run.ID); err != nil || out != "" {
-		t.Fatalf("output %q %v", out, err)
-	}
 }
 
 func intp(n int) *int { return &n }
@@ -763,33 +775,36 @@ func TestRunAbandonsRunsAcrossVirtualTicks(t *testing.T) {
 }
 
 func TestRunReturnsOnlyAfterItsRunsEnd(t *testing.T) {
-	r := newRig(t, map[string]manifest.Job{"slow": tickJob()})
-	started := make(chan struct{}, 1)
-	r.exec.fn = func(ctx context.Context, id string, cmd []string) (engine.ExecResult, error) {
-		started <- struct{}{}
-		<-ctx.Done()
-		return engine.ExecResult{}, ctx.Err()
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); r.sched.Run(ctx) }()
-	<-started
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return")
-	}
-	runs := r.runs(t, "slow")
-	if len(runs) != 1 || runs[0].Status != "interrupted" || runs[0].Detail != "agent stopped during the run" {
-		t.Fatalf("run when the agent stops: %+v", runs)
-	}
-	if last, err := r.store.LastJobRuns(context.Background()); err != nil || len(last) != 0 {
-		t.Fatalf("an interrupted run counts as the last run: %+v %v", last, err)
-	}
-	if rows, err := r.store.AuditLog(context.Background(), 5); err != nil || len(rows) != 1 || rows[0].Outcome != "interrupted" {
-		t.Fatalf("audit: %+v %v", rows, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, map[string]manifest.Job{"slow": tickJob()})
+		started := make(chan struct{}, 1)
+		r.exec.fn = func(ctx context.Context, id string, cmd []string) (engine.ExecResult, error) {
+			started <- struct{}{}
+			<-ctx.Done()
+			return engine.ExecResult{}, ctx.Err()
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		defer cancel()
+		go func() { defer close(done); r.sched.Run(ctx) }()
+		waitEvent(t, "job start", started)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Run did not return")
+		}
+		runs := r.runs(t, "slow")
+		if len(runs) != 1 || runs[0].Status != "interrupted" || runs[0].Detail != "agent stopped during the run" {
+			t.Fatalf("run when the agent stops: %+v", runs)
+		}
+		if last, err := r.store.LastJobRuns(context.Background()); err != nil || len(last) != 0 {
+			t.Fatalf("an interrupted run counts as the last run: %+v %v", last, err)
+		}
+		if rows, err := r.store.AuditLog(context.Background(), 5); err != nil || len(rows) != 1 || rows[0].Outcome != "interrupted" {
+			t.Fatalf("audit: %+v %v", rows, err)
+		}
+	})
 }
 
 func waitEvent(t *testing.T, what string, event <-chan struct{}) {
@@ -802,64 +817,83 @@ func waitEvent(t *testing.T, what string, event <-chan struct{}) {
 }
 
 func TestRunAndWaitCanceledByItsCaller(t *testing.T) {
-	r := newRig(t, map[string]manifest.Job{"slow": tickJob()})
-	r.exec.fn = func(ctx context.Context, id string, cmd []string) (engine.ExecResult, error) {
-		<-ctx.Done()
-		return engine.ExecResult{}, ctx.Err()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	run, err := r.sched.RunAndWait(ctx, "slow", "backup")
-	if err != nil || run.Status != "failed" || run.Detail != "run canceled" {
-		t.Fatalf("run: %+v %v", run, err)
-	}
-	if runs := r.runs(t, "slow"); len(runs) != 1 || runs[0].Status != "failed" || runs[0].Detail != "run canceled" {
-		t.Fatalf("stored: %+v", runs)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, map[string]manifest.Job{"slow": tickJob()})
+		r.exec.fn = func(ctx context.Context, id string, cmd []string) (engine.ExecResult, error) {
+			<-ctx.Done()
+			return engine.ExecResult{}, ctx.Err()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		begin := time.Now()
+		run, err := r.sched.RunAndWait(ctx, "slow", "backup")
+		if err != nil || run.Status != "failed" || run.Detail != "run canceled" {
+			t.Fatalf("run: %+v %v", run, err)
+		}
+		if runs := r.runs(t, "slow"); len(runs) != 1 || runs[0].Status != "failed" || runs[0].Detail != "run canceled" {
+			t.Fatalf("stored: %+v", runs)
+		}
+		if elapsed := time.Since(begin); elapsed != 50*time.Millisecond {
+			t.Fatalf("canceled run took %v", elapsed)
+		}
+	})
 }
 
 func TestRunHeldWaitsForAnActiveRunThenRunsOnce(t *testing.T) {
-	ctx := context.Background()
-	r := newRig(t, map[string]manifest.Job{"tick": tickJob()})
-	release := make(chan struct{})
-	started := make(chan struct{}, 2)
-	r.exec.fn = func(context.Context, string, []string) (engine.ExecResult, error) {
-		started <- struct{}{}
-		<-release
-		return engine.ExecResult{}, nil
-	}
-	r.sched.step(ctx)
-	<-started
-	type held struct {
-		run     state.JobRun
-		release func()
-		err     error
-	}
-	done := make(chan held, 1)
-	go func() {
-		run, rel, err := r.sched.RunHeld(ctx, "tick")
-		done <- held{run, rel, err}
-	}()
-	select {
-	case <-done:
-		t.Fatal("RunHeld ran while the job was running")
-	case <-time.After(150 * time.Millisecond):
-	}
-	if n := r.exec.count(); n != 1 {
-		t.Fatalf("commands run while waiting: %d", n)
-	}
-	r.exec.mu.Lock()
-	r.exec.fn = nil
-	r.exec.mu.Unlock()
-	close(release)
-	h := <-done
-	if h.err != nil || h.run.Status != "succeeded" || h.run.Trigger != "backup" || h.run.Finished.IsZero() || h.release == nil {
-		t.Fatalf("held run: %+v %v", h.run, h.err)
-	}
-	if n := r.exec.count(); n != 2 {
-		t.Fatalf("commands run: %d", n)
-	}
-	h.release()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		r := newRig(t, map[string]manifest.Job{"tick": tickJob()})
+		release := make(chan struct{})
+		end := sync.OnceFunc(func() { close(release) })
+		defer end()
+		started := make(chan struct{}, 2)
+		r.exec.fn = func(context.Context, string, []string) (engine.ExecResult, error) {
+			started <- struct{}{}
+			<-release
+			return engine.ExecResult{}, nil
+		}
+		r.sched.step(ctx)
+		waitEvent(t, "job start", started)
+		type held struct {
+			run     state.JobRun
+			release func()
+			err     error
+		}
+		done := make(chan held, 1)
+		go func() {
+			run, rel, err := r.sched.RunHeld(ctx, "tick")
+			done <- held{run, rel, err}
+		}()
+		select {
+		case <-done:
+			t.Fatal("RunHeld ran while the job was running")
+		case <-time.After(150 * time.Millisecond):
+		}
+		if n := r.exec.count(); n != 1 {
+			t.Fatalf("commands run while waiting: %d", n)
+		}
+		r.exec.mu.Lock()
+		r.exec.fn = nil
+		r.exec.mu.Unlock()
+		begin := time.Now()
+		end()
+		var h held
+		select {
+		case h = <-done:
+		case <-time.After(time.Second):
+			t.Fatal("RunHeld did not run after the active run ended")
+		}
+		if elapsed := time.Since(begin); elapsed > holdPoll {
+			t.Fatalf("RunHeld took %v after the active run ended", elapsed)
+		}
+		if h.err != nil || h.run.Status != "succeeded" || h.run.Trigger != "backup" || h.run.Finished.IsZero() || h.release == nil {
+			t.Fatalf("held run: %+v %v", h.run, h.err)
+		}
+		if n := r.exec.count(); n != 2 {
+			t.Fatalf("commands run: %d", n)
+		}
+		h.release()
+	})
 }
 
 func TestRunHeldKeepsTheJobMarkedRunningUntilReleased(t *testing.T) {
@@ -908,18 +942,24 @@ func TestRunHeldReturnsAFailedRunAndStillHolds(t *testing.T) {
 }
 
 func TestRunHeldGivesUpWhenItsContextEnds(t *testing.T) {
-	ctx := context.Background()
-	r := newRig(t, map[string]manifest.Job{"tick": tickJob()})
-	_, release, err := r.sched.RunHeld(ctx, "tick")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	waitCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
-	if _, _, err = r.sched.RunHeld(waitCtx, "tick"); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("waiting for a held job: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		r := newRig(t, map[string]manifest.Job{"tick": tickJob()})
+		_, release, err := r.sched.RunHeld(ctx, "tick")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		waitCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		begin := time.Now()
+		if _, _, err = r.sched.RunHeld(waitCtx, "tick"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waiting for a held job: %v", err)
+		}
+		if elapsed := time.Since(begin); elapsed != 100*time.Millisecond {
+			t.Fatalf("waiting for a held job took %v", elapsed)
+		}
+	})
 }
 
 func TestVerifiedBeforeJobForAnotherAppUsesStoredJob(t *testing.T) {
