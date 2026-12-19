@@ -60,12 +60,14 @@ trap 'd service rm "$legacy" >/dev/null 2>&1' EXIT
 out=$(d service create --detach --name "$legacy" --network "$NETWORK" --user 0:0 --hostname handmade \
   --env LEGACY_FLAG=very-secret-value --constraint node.role==manager \
   --health-cmd true --health-interval 2s --health-timeout 2s --health-retries 3 \
-  "$REG/e2e/web@$WEB_V1_DIGEST" 2>&1); code=$?
+  "$REG/e2e/web:v1" 2>&1); code=$?
 expect_code "docker service create by hand" 0 "$code" "$out"
 for _ in $(seq 1 60); do
   [ "$(d ps -q --filter label=com.docker.swarm.service.name="$legacy" --filter health=healthy | wc -l)" -ge 1 ] && break
   sleep 1
 done
+lspec=$(service_spec "$legacy") || die "service_spec failed"
+expect_contains "the hand-made service keeps its tag with its digest" "$lspec" ":v1@$WEB_V1_DIGEST"
 {
   base_manifest
   cat <<YML
@@ -82,6 +84,10 @@ done
           retries: 3
 YML
 } | write_manifest
+out=$(adm deploy legacy --adopt --dry-run --version "$WEB_V2_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "adoption dry run refuses mismatched digest" 1 "$code" "$out"
+expect_contains "the dry run prints the selector refusal" "$out" "adoption selector must match the running digest"
+
 out=$(adm deploy legacy --adopt --dry-run --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "adoption dry run" 0 "$code" "$out"
 expect_contains "the plan names the user" "$out" 'role main: user "0:0" is not in the manifest; the first deploy drops it (set roles.main.user to keep it)'
@@ -103,5 +109,46 @@ expect_not_contains "the first deploy drops the user" "$lspec" '"User"'
 expect_not_contains "the first deploy drops the hostname" "$lspec" '"Hostname"'
 expect_not_contains "the first deploy drops the placement" "$lspec" '"Constraints"'
 expect_not_contains "the first deploy drops the variable" "$lspec" 'LEGACY_FLAG'
+
+# 9. Adoption dry runs print the exact fixed refusal text for missing health configuration and published ports.
+legacy_pub="$PROJECT-legacy-pub"
+d service rm "$legacy_pub" >/dev/null 2>&1
+trap 'd service rm "$legacy" "$legacy_pub" >/dev/null 2>&1' EXIT
+out=$(d service create --detach --name "$legacy_pub" --network "$NETWORK" --publish target=80 \
+  "$REG/e2e/web:v1" 2>&1); code=$?
+expect_code "docker service create with published port and no healthcheck" 0 "$code" "$out"
+{
+  base_manifest
+  cat <<YML
+  legacy-pub:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        service: $legacy_pub
+YML
+} | write_manifest
+out=$(adm deploy legacy-pub --adopt --dry-run --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "adoption dry run refuses missing health check" 1 "$code" "$out"
+expect_contains "the dry run prints the health refusal" "$out" "adoption requires a health check: declare health on the role (adoption ignores image HEALTHCHECK)"
+{
+  base_manifest
+  cat <<YML
+  legacy-pub:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        service: $legacy_pub
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          retries: 3
+YML
+} | write_manifest
+out=$(adm deploy legacy-pub --adopt --dry-run --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "adoption dry run refuses published port" 1 "$code" "$out"
+expect_contains "the dry run prints the published port refusal" "$out" "cannot adopt a service with published ports; remove its published ports before adopting"
 
 finish
