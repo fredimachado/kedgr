@@ -259,6 +259,50 @@ func (p CredentialPolicy) Equal(other CredentialPolicy) bool {
 	return true
 }
 
+// HasAccessPermissions reports whether p's account resource carries both
+// account-scoped Cloudflare Access write permission groups resolved from
+// Cloudflare's permission-group catalog.
+func (p CredentialPolicy) HasAccessPermissions(groups []PermissionGroup) bool {
+	if !validResourceID(p.AccountID) || len(groups) == 0 {
+		return false
+	}
+	idCount := make(map[string]int, len(groups))
+	for _, g := range groups {
+		if g.ID != "" {
+			idCount[g.ID]++
+		}
+	}
+	selectedIDs := make(map[string]bool)
+	var accessGroupIDs []string
+	for _, perm := range Permissions(false, true) {
+		if perm.OAuthScope != "access.write" && perm.OAuthScope != "access-acct.write" {
+			continue
+		}
+		id, err := resolvePermissionGroup(perm, groups, idCount, selectedIDs)
+		if err != nil {
+			return false
+		}
+		selectedIDs[id] = true
+		accessGroupIDs = append(accessGroupIDs, id)
+	}
+	if len(accessGroupIDs) != 2 {
+		return false
+	}
+	accountResource := accountResourcePrefix + p.AccountID
+	for _, pol := range p.canonical().Policies {
+		if pol.Resource != accountResource {
+			continue
+		}
+		for _, wantID := range accessGroupIDs {
+			if !slices.Contains(pol.GroupIDs, wantID) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // Hash returns a deterministic SHA-256 hex digest of p's canonical form,
 // including the account ID and exact resource-to-group assignments.
 func (p CredentialPolicy) Hash() string {

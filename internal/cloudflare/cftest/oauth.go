@@ -448,6 +448,19 @@ func (f *OAuthFake) target(r *http.Request) oauthTarget {
 					t.Operation = "tunnel_config"
 				}
 			}
+		case "access":
+			if len(p) >= 4 {
+				switch p[3] {
+				case "organizations":
+					t.Operation = "access_organizations"
+				case "identity_providers":
+					t.Operation = "access_identity_providers"
+				case "policies":
+					t.Operation = "access_policies"
+				case "apps":
+					t.Operation = "access_apps"
+				}
+			}
 		}
 	case len(p) >= 3 && p[0] == "zones" && p[2] == "dns_records":
 		t.Operation = "dns_records"
@@ -821,6 +834,12 @@ func (f *OAuthFake) api(w http.ResponseWriter, r *http.Request, t oauthTarget) {
 	case "dns_records":
 		permission = DNSWriteGroupID
 		scope = "dns.write"
+	case "access_organizations", "access_identity_providers":
+		permission = AccessOrganizationsWriteGroupID
+		scope = "access-acct.write"
+	case "access_policies", "access_apps":
+		permission = AccessAccountWriteGroupID
+		scope = "access.write"
 	}
 	if permission == "" || operator && !slices.Contains(access.scopes, scope) || !operator && !f.permitted(child, t.AccountID, t.ZoneID, permission) {
 		writeFailure(w, 403, 10000, "Authentication error")
@@ -832,6 +851,11 @@ func (f *OAuthFake) api(w http.ResponseWriter, r *http.Request, t oauthTarget) {
 	request.Header.Set("Authorization", "Bearer "+a.resources.Token)
 	a.resources.mu.Lock()
 	defer a.resources.mu.Unlock()
+	if status := a.resources.faulted(request); status != 0 {
+		a.resources.note(request, "injected_failure", fmt.Sprintf("HTTP %d", status))
+		writeFailure(w, status, 1000, "injected failure")
+		return
+	}
 	a.resources.serve(w, request)
 }
 
@@ -1125,7 +1149,7 @@ func (f *OAuthFake) controlOAuth(w http.ResponseWriter, r *http.Request) {
 }
 
 func validFault(ft OAuthFault) bool {
-	return slices.Contains([]string{"authorize", "exchange", "refresh", "revoke", "accounts_list", "zones_list", "tokens_create", "tokens_list", "tokens_get", "tokens_verify", "tokens_delete", "permission_groups", "tunnels", "dns_records", "tunnel_config", "tunnel_token"}, ft.Operation) && (ft.Phase == "before" || ft.Phase == "after") && (slices.Contains([]string{"cut", "status", "malformed", "incomplete"}, ft.Mode) || ft.Mode == "foreign_account" && ft.Operation == "zones_list" && ft.Phase == "after") && (ft.Status == 0 || ft.Status >= 400 && ft.Status <= 599) && ft.Page >= 0
+	return slices.Contains([]string{"authorize", "exchange", "refresh", "revoke", "accounts_list", "zones_list", "tokens_create", "tokens_list", "tokens_get", "tokens_verify", "tokens_delete", "permission_groups", "tunnels", "dns_records", "tunnel_config", "tunnel_token", "access_organizations", "access_identity_providers", "access_policies", "access_apps"}, ft.Operation) && (ft.Phase == "before" || ft.Phase == "after") && (slices.Contains([]string{"cut", "status", "malformed", "incomplete"}, ft.Mode) || ft.Mode == "foreign_account" && ft.Operation == "zones_list" && ft.Phase == "after") && (ft.Status == 0 || ft.Status >= 400 && ft.Status <= 599) && ft.Page >= 0
 }
 
 func (f *OAuthFake) controlFaults(w http.ResponseWriter, r *http.Request) {

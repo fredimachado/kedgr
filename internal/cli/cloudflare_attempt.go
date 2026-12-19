@@ -92,6 +92,7 @@ type cloudflareAttempt struct {
 	SecretName, Name     string
 	AccountID, TokenID   string
 	ExpectedRevision     int64
+	AccessPermissions    bool
 	Policy               cloudflare.CredentialPolicy
 	StartedAt            time.Time
 	ExpiresAt            *time.Time

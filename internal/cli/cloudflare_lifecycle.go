@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare"
+	"kedgr/internal/manifest"
 	"kedgr/internal/strictjson"
 )
 
@@ -28,6 +29,7 @@ type cloudflareEnvironmentResult struct {
 	PreviousTokenID                      string
 
 	status                api.CloudflareCredentialStatus
+	accessRequired        *bool
 	agentURL              string
 	localAuth             string
 	providerVerification  string
@@ -39,6 +41,7 @@ type cloudflareEnvironmentResult struct {
 
 type cloudflareEnvironmentStatusJSON struct {
 	api.CloudflareCredentialStatus
+	AccessRequired        *bool      `json:"access_required,omitempty"`
 	Authentication        string     `json:"authentication"`
 	LocalAuthentication   string     `json:"local_authentication"`
 	Management            string     `json:"management"`
@@ -71,6 +74,12 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 		status:      st,
 		agentURL:    target.agent.Base.String(),
 	}
+	var loadedManifest *manifest.Manifest
+	if target.loaded != nil && target.loaded.Manifest != nil {
+		loadedManifest = target.loaded.Manifest
+		req := cloudflareRequirements(loadedManifest, st)
+		res.accessRequired = &req.Access
+	}
 
 	// Inspect local attempt records and pending Cloudflare approvals (read-only, best-effort).
 	var attempts []cloudflareAttempt
@@ -92,7 +101,7 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 
 	switch st.Mode {
 	case "managed":
-		populateManagedEnvironmentStatus(ctx, localAuth, &res, st, targetRef, pendingApproval)
+		populateManagedEnvironmentStatus(ctx, localAuth, &res, st, loadedManifest, targetRef, pendingApproval)
 	case "pending":
 		populatePendingEnvironmentStatus(&res, st, targetRef, pendingApproval)
 	case "manual":
@@ -104,7 +113,7 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 	return res, nil
 }
 
-func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudflareAuth, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef string, pending pendingCloudflareApproval) {
+func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudflareAuth, res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, m *manifest.Manifest, targetRef string, pending pendingCloudflareApproval) {
 	cur := st.Current
 	if cur == nil {
 		res.Authentication = "managed"
@@ -125,12 +134,16 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	// Build required permissions list: live agent GETs can prove read access only;
 	// write permissions require independent OAuth provider policy verification.
 	needsDNS := len(zones) > 0 || len(st.RequiredZoneIDs) > 0
+	needsAccess := cur.AccessPermissions || cloudflareRequirements(m, st).Access
 	required := []string{"token:verify", "tunnel:read", "tunnel:write"}
 	for _, z := range zones {
 		required = append(required, "zone:"+z+":read")
 	}
 	if needsDNS {
 		required = append(required, "dns:write")
+	}
+	if needsAccess {
+		required = append(required, "access_organizations:read", "access_apps:read", "access_organizations:write", "access_apps:write")
 	}
 	res.Required = required
 
@@ -140,7 +153,8 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	checkByKey := make(map[string]cloudflare.CapabilityCheck, len(st.Checks))
 	hasUnavailable := false
 	hasInvalid := false
-	hasMissing := false
+	hasMissingSecret := false
+	hasMissingOrg := false
 	hasRefusal := false
 	for _, ch := range st.Checks {
 		key := ch.Kind
@@ -153,7 +167,11 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		case "refused":
 			hasRefusal = true
 		case "missing":
-			hasMissing = true
+			if ch.Kind == "access_organizations" {
+				hasMissingOrg = true
+			} else {
+				hasMissingSecret = true
+			}
 		case "invalid":
 			hasInvalid = true
 		default:
@@ -183,6 +201,10 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	for _, z := range zones {
 		classifyRead("zone:"+z+":read", "zone:"+z)
 	}
+	if needsAccess {
+		classifyRead("access_organizations:read", "access_organizations")
+		classifyRead("access_apps:read", "access_apps")
+	}
 	for _, reqZ := range st.RequiredZoneIDs {
 		if !slices.Contains(zones, reqZ) {
 			res.Missing = append(res.Missing, "zone:"+reqZ)
@@ -194,9 +216,16 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	if needsDNS {
 		writePerms = append(writePerms, "dns:write")
 	}
-	res.recordedSummary = fmt.Sprintf("policy recorded %s (token %s, account %s, %d zone(s))", cur.CreatedAt.UTC().Format(time.RFC3339), cur.ID, cur.AccountID, len(zones))
+	if needsAccess {
+		writePerms = append(writePerms, "access_organizations:write", "access_apps:write")
+	}
+	recordedAccess := ""
+	if cur.AccessPermissions {
+		recordedAccess = ", access permissions recorded"
+	}
+	res.recordedSummary = fmt.Sprintf("policy recorded %s (token %s, account %s, %d zone(s)%s)", cur.CreatedAt.UTC().Format(time.RFC3339), cur.ID, cur.AccountID, len(zones), recordedAccess)
 
-	prov := verifyManagedTokenWithOAuth(ctx, localAuth, cur, st.RequiredZoneIDs, needsDNS)
+	prov := verifyManagedTokenWithOAuth(ctx, localAuth, cur, st.RequiredZoneIDs, needsDNS, needsAccess)
 	res.providerVerification = prov.state
 	if prov.state == "unchecked_missing_scope" {
 		res.localAuth = "signed_in_missing_scope"
@@ -218,7 +247,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 
 	// Derive distinct management state, reconciled action_required, and recovery steps.
 	switch {
-	case st.Previous != nil && (hasRefusal || hasMissing || hasInvalid || providerFailed):
+	case st.Previous != nil && (hasRefusal || hasMissingSecret || hasMissingOrg || hasInvalid || providerFailed):
 		res.Management = "active_replacement_verification_failed"
 		res.status.ActionRequired = "verify_replacement"
 		res.Recovery = append(res.Recovery, "verify replacement credential before retiring "+st.Previous.ID)
@@ -234,7 +263,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		res.Management = "pending_approval"
 		res.status.ActionRequired = ""
 		res.Recovery = append(res.Recovery, pendingApprovalRecoveryStep(pending, targetRef))
-	case hasMissing:
+	case hasMissingSecret:
 		res.Management = "credential_missing_on_agent"
 		res.status.ActionRequired = "reinstall"
 		res.Recovery = append(res.Recovery, "reinstall missing Cloudflare credential on agent: kedgr cloudflare connect --context "+targetRef)
@@ -242,6 +271,10 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		res.Management = "credential_refused"
 		res.status.ActionRequired = "reinstall"
 		res.Recovery = append(res.Recovery, "kedgr cloudflare rotate --context "+targetRef)
+	case hasMissingOrg:
+		res.Management = "access_organization_missing"
+		res.status.ActionRequired = ""
+		res.Recovery = append(res.Recovery, fmt.Sprintf("set up a Cloudflare Zero Trust organization for account %s, then re-run kedgr cloudflare status --context %s", cur.AccountID, targetRef))
 	case hasUnavailable:
 		res.Management = "unavailable_readback"
 		res.status.ActionRequired = ""
@@ -332,7 +365,7 @@ func inspectLocalCloudflareAuth(ctx context.Context, acquireGrant bool) (localCl
 	}
 }
 
-func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareAuth, cur *api.CloudflareTokenMetadata, requiredZones []string, needsDNS bool) providerTokenComparison {
+func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareAuth, cur *api.CloudflareTokenMetadata, requiredZones []string, needsDNS, needsAccess bool) providerTokenComparison {
 	if !localAuth.ok {
 		return providerTokenComparison{state: "unchecked_offline"}
 	}
@@ -346,7 +379,7 @@ func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareA
 	}
 
 	out := providerTokenComparison{
-		rights: make(map[string]rightVerification, 2),
+		rights: make(map[string]rightVerification, 4),
 	}
 	if liveTok.Status != "active" {
 		out.statusNotActive = true
@@ -380,13 +413,51 @@ func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareA
 				out.policyMismatch = true
 			}
 		}
+		if needsAccess {
+			// Never trust stored metadata for OAuth verification: resolve both exact
+			// account-scoped Access write groups from the live catalog.
+			groups, gErr := opClient.PermissionGroups(ctx, cur.AccountID)
+			switch {
+			case gErr != nil:
+				out.rights["access_organizations:write"] = rightUnchecked
+				out.rights["access_apps:write"] = rightUnchecked
+			case liveTok.Policy.HasAccessPermissions(groups):
+				out.rights["access_organizations:write"] = rightPresent
+				out.rights["access_apps:write"] = rightPresent
+			default:
+				liveAcct := liveByRes[acctRes]
+				accessAppsGroupID, hasAccessAppsGroup := uniqueScopedPermissionGroupID(groups, "Access: Apps and Policies Write", "com.cloudflare.api.account")
+				accessOrgsGroupID, hasAccessOrgsGroup := uniqueScopedPermissionGroupID(groups, "Access: Organizations, Identity Providers, and Groups Write", "com.cloudflare.api.account")
+				switch {
+				case hasAccessOrgsGroup && slices.Contains(liveAcct, accessOrgsGroupID):
+					out.rights["access_organizations:write"] = rightPresent
+				case hasAccessOrgsGroup || len(liveAcct) == 0:
+					out.rights["access_organizations:write"] = rightAbsent
+				default:
+					out.rights["access_organizations:write"] = rightUnchecked
+				}
+				switch {
+				case hasAccessAppsGroup && slices.Contains(liveAcct, accessAppsGroupID):
+					out.rights["access_apps:write"] = rightPresent
+				case hasAccessAppsGroup || len(liveAcct) == 0:
+					out.rights["access_apps:write"] = rightAbsent
+				default:
+					out.rights["access_apps:write"] = rightUnchecked
+				}
+				out.policyMismatch = true
+			}
+		}
 	} else {
 		groups, gErr := opClient.PermissionGroups(ctx, cur.AccountID)
 		tunnelGroupID, hasTunnelGroup := "", false
 		dnsGroupID, hasDNSGroup := "", false
+		accessAppsGroupID, hasAccessAppsGroup := "", false
+		accessOrgsGroupID, hasAccessOrgsGroup := "", false
 		if gErr == nil {
 			tunnelGroupID, hasTunnelGroup = uniqueScopedPermissionGroupID(groups, "Cloudflare Tunnel Write", "com.cloudflare.api.account")
 			dnsGroupID, hasDNSGroup = uniqueScopedPermissionGroupID(groups, "DNS Write", "com.cloudflare.api.account.zone")
+			accessAppsGroupID, hasAccessAppsGroup = uniqueScopedPermissionGroupID(groups, "Access: Apps and Policies Write", "com.cloudflare.api.account")
+			accessOrgsGroupID, hasAccessOrgsGroup = uniqueScopedPermissionGroupID(groups, "Access: Organizations, Identity Providers, and Groups Write", "com.cloudflare.api.account")
 		}
 
 		// Evaluate tunnel:write on the exact account resource.
@@ -405,6 +476,33 @@ func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareA
 			out.rights["tunnel:write"] = rightAbsent
 		default:
 			out.rights["tunnel:write"] = rightUnchecked
+		}
+
+		if needsAccess {
+			switch {
+			case hasAccessOrgsGroup:
+				if slices.Contains(liveAcct, accessOrgsGroupID) {
+					out.rights["access_organizations:write"] = rightPresent
+				} else {
+					out.rights["access_organizations:write"] = rightAbsent
+				}
+			case len(liveAcct) == 0:
+				out.rights["access_organizations:write"] = rightAbsent
+			default:
+				out.rights["access_organizations:write"] = rightUnchecked
+			}
+			switch {
+			case hasAccessAppsGroup:
+				if slices.Contains(liveAcct, accessAppsGroupID) {
+					out.rights["access_apps:write"] = rightPresent
+				} else {
+					out.rights["access_apps:write"] = rightAbsent
+				}
+			case len(liveAcct) == 0:
+				out.rights["access_apps:write"] = rightAbsent
+			default:
+				out.rights["access_apps:write"] = rightUnchecked
+			}
 		}
 
 		// Evaluate dns:write across all required zones.
@@ -686,6 +784,7 @@ func probeManualAgentHealth(ctx context.Context, agentHTTP *http.Client, target 
 func writeCloudflareEnvironmentStatusJSON(out io.Writer, res cloudflareEnvironmentResult) error {
 	doc := cloudflareEnvironmentStatusJSON{
 		CloudflareCredentialStatus: res.status,
+		AccessRequired:             res.accessRequired,
 		Authentication:             res.Authentication,
 		LocalAuthentication:        res.localAuth,
 		Management:                 res.Management,
@@ -751,6 +850,9 @@ func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironme
 	}
 	if st.KeptTunnel != nil {
 		fmt.Fprintf(out, "Kept tunnel    %s (%s)\n", st.KeptTunnel.Name, st.KeptTunnel.ID)
+	}
+	if res.accessRequired != nil && *res.accessRequired {
+		fmt.Fprintln(out, "Access         required")
 	}
 	if res.recordedSummary != "" {
 		fmt.Fprintf(out, "Recorded       %s\n", res.recordedSummary)

@@ -60,17 +60,19 @@ func (rt *routeRuntime) handleCloudflareCredential(call routeCall) {
 			Name: kept.TunnelName,
 		}
 	}
+	accessOutstanding := slices.Contains(deps, "access")
 	status := api.CloudflareCredentialStatus{
-		Project:          rt.c.Project,
-		Environment:      rt.c.Environment,
-		AppliedAccountID: appliedAccountID,
-		Revision:         cred.Revision,
-		AttemptID:        cred.AttemptID,
-		Current:          tokenMetadataFromState(cred.Current),
-		Previous:         tokenMetadataFromState(cred.Previous),
-		Dependencies:     deps,
-		RequiredZoneIDs:  requiredZones,
-		KeptTunnel:       keptTunnel,
+		Project:           rt.c.Project,
+		Environment:       rt.c.Environment,
+		AppliedAccountID:  appliedAccountID,
+		Revision:          cred.Revision,
+		AttemptID:         cred.AttemptID,
+		Current:           tokenMetadataFromState(cred.Current),
+		Previous:          tokenMetadataFromState(cred.Previous),
+		Dependencies:      deps,
+		RequiredZoneIDs:   requiredZones,
+		AccessOutstanding: accessOutstanding,
+		KeptTunnel:        keptTunnel,
 	}
 
 	switch {
@@ -265,7 +267,16 @@ func (rt *routeRuntime) handleCloudflareInstall(
 		stateTokensEqual(*cred.Current, req.candidate)
 
 	if !isReplay {
-		if msg := checkInstallPreconditions(req, cred, deps, requiredZones, ingress, existingSecret, exists); msg != "" {
+		accessSummary := ""
+		if slices.Contains(deps, "access") {
+			var sErr error
+			accessSummary, sErr = d.Store.CloudflareAccessOutstandingSummary(ctx)
+			if sErr != nil {
+				operationError(w, sErr)
+				return
+			}
+		}
+		if msg := checkInstallPreconditions(req, cred, deps, requiredZones, accessSummary, ingress, existingSecret, exists); msg != "" {
 			writeError(w, http.StatusConflict, "conflict", msg)
 			return
 		}
@@ -305,7 +316,7 @@ func (rt *routeRuntime) handleCloudflareInstall(
 		checkCtx, cancel := context.WithTimeout(ctx, cloudflareCheckTimeout)
 		err = cfClient.VerifyAccountToken(checkCtx, req.candidate.AccountID, req.candidate.ID, req.candidate.ExpiresAt)
 		if err == nil {
-			_, err = cfClient.CheckCredential(checkCtx, req.candidate.Policy, tunnelName)
+			_, err = cfClient.CheckCredentialWithAccess(checkCtx, req.candidate.Policy, tunnelName, req.candidate.AccessPermissions)
 		}
 		cancel()
 		if err != nil {
@@ -321,8 +332,9 @@ func (rt *routeRuntime) handleCloudflareInstall(
 			Candidate:        req.candidate,
 		}
 		if err := d.Store.InstallCloudflareCredential(ctx, sa, change, []byte(req.value)); err != nil {
-			if errors.Is(err, state.ErrCloudflareAccessUnsupported) {
-				writeError(w, http.StatusConflict, "conflict", cloudflareAccessInstallRefusal)
+			if errors.Is(err, state.ErrCloudflareAccessPermissionsMissing) {
+				accessSummary, _ := d.Store.CloudflareAccessOutstandingSummary(ctx) //nolint:errcheck // Fixed refusal still applies when summary cannot be re-read.
+				writeError(w, http.StatusConflict, "conflict", cloudflareAccessInstallRefusalMessage(cred, accessSummary))
 				return
 			}
 			operationError(w, err)
@@ -353,7 +365,7 @@ func (rt *routeRuntime) handleCloudflareInstall(
 	var capChecks []cloudflare.CapabilityCheck
 	var capErr error
 	if verifyErr == nil {
-		capChecks, capErr = readbackClient.CheckCredential(checkCtx, committed.Current.Policy, tunnelName)
+		capChecks, capErr = readbackClient.CheckCredentialWithAccess(checkCtx, committed.Current.Policy, tunnelName, committed.Current.AccessPermissions)
 	}
 	cancel()
 	if verifyErr != nil || capErr != nil {
@@ -482,6 +494,12 @@ func (rt *routeRuntime) handleCloudflareDetach(
 			return
 		}
 		if len(deps) > 0 {
+			if slices.Contains(deps, "access") {
+				if summary, sErr := d.Store.CloudflareAccessOutstandingSummary(ctx); sErr == nil && summary != "" {
+					writeError(w, http.StatusConflict, "conflict", "managed Cloudflare credential is still in use: Cloudflare Access resources remain ("+summary+")")
+					return
+				}
+			}
 			writeError(w, http.StatusConflict, "conflict", "managed Cloudflare credential is still in use")
 			return
 		}
@@ -527,18 +545,32 @@ func (rt *routeRuntime) handleCloudflareDetach(
 	})
 }
 
-const cloudflareAccessInstallRefusal = "this environment uses Cloudflare Access, which managed credentials do not cover yet"
+const cloudflareAccessInstallRefusal = "candidate lacks the Cloudflare Access permissions required by outstanding Access state; run kedgr cloudflare connect at an interactive terminal"
+
+func cloudflareAccessInstallRefusalMessage(cred state.CloudflareCredential, accessSummary string) string {
+	if cred.Current != nil && cred.Current.AccessPermissions {
+		if accessSummary != "" {
+			return "cannot remove Cloudflare Access permissions while Access resources remain (" + accessSummary + ")"
+		}
+		return "cannot remove Cloudflare Access permissions while Access resources remain"
+	}
+	if accessSummary != "" {
+		return cloudflareAccessInstallRefusal + " (" + accessSummary + ")"
+	}
+	return cloudflareAccessInstallRefusal
+}
 
 func checkInstallPreconditions(
 	req validatedCloudflareRequest,
 	cred state.CloudflareCredential,
 	deps, requiredZones []string,
+	accessSummary string,
 	ingress *state.IngressState,
 	existingSecret state.SecretInfo,
 	exists bool,
 ) string {
-	if slices.Contains(deps, "access") {
-		return cloudflareAccessInstallRefusal
+	if slices.Contains(deps, "access") && !req.candidate.AccessPermissions {
+		return cloudflareAccessInstallRefusalMessage(cred, accessSummary)
 	}
 	if cred.Revision != req.expectedRevision {
 		return "stale Cloudflare credential revision"
@@ -626,7 +658,7 @@ func (rt *routeRuntime) probeStoredManagedCredential(
 		State:      verifyState,
 	})
 
-	capChecks, capErr := cfClient.CheckCredential(checkCtx, cur.Policy, tunnelName)
+	capChecks, capErr := cfClient.CheckCredentialWithAccess(checkCtx, cur.Policy, tunnelName, cur.AccessPermissions)
 	checks = append(checks, capChecks...)
 	if capErr != nil {
 		allOK = false
@@ -638,7 +670,7 @@ func (rt *routeRuntime) probeStoredManagedCredential(
 	for _, ch := range capChecks {
 		if ch.State != "ok" {
 			allOK = false
-			if ch.State == "refused" || ch.State == "invalid" {
+			if ch.State == "refused" || ch.State == "invalid" || (ch.State == "missing" && ch.Kind != "access_organizations") {
 				hardFail = true
 			}
 		}
@@ -648,8 +680,13 @@ func (rt *routeRuntime) probeStoredManagedCredential(
 
 func checkStateForCloudflareError(err error) string {
 	switch {
-	case errors.Is(err, cloudflare.ErrAuthRejected), errors.Is(err, cloudflare.ErrPermissionRefused):
+	case errors.Is(err, cloudflare.ErrAuthRejected),
+		errors.Is(err, cloudflare.ErrPermissionRefused),
+		errors.Is(err, cloudflare.ErrAccessOrganizationsRefused),
+		errors.Is(err, cloudflare.ErrAccessAppsRefused):
 		return "refused"
+	case errors.Is(err, cloudflare.ErrAccessOrganizationMissing):
+		return "missing"
 	case errors.Is(err, cloudflare.ErrInvalidProviderData):
 		return "invalid"
 	default:
@@ -663,6 +700,14 @@ func writeCloudflarePrecheckError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "cloudflare_token_rejected", "candidate Cloudflare token was rejected or is inactive")
 	case errors.Is(err, cloudflare.ErrPermissionRefused):
 		writeError(w, http.StatusBadRequest, "cloudflare_permission_refused", "candidate Cloudflare token lacks required permissions")
+	case errors.Is(err, cloudflare.ErrAccessOrganizationMissing):
+		writeError(w, http.StatusConflict, "cloudflare_access_organization_missing", "Cloudflare Zero Trust organization not found for this account")
+	case errors.Is(err, cloudflare.ErrAccessOrganizationsRefused):
+		writeError(w, http.StatusBadRequest, "cloudflare_access_organizations_refused", "candidate Cloudflare token was refused Access organization or identity provider reads")
+	case errors.Is(err, cloudflare.ErrAccessAppsRefused):
+		writeError(w, http.StatusBadRequest, "cloudflare_access_apps_refused", "candidate Cloudflare token was refused Access policy or application reads")
+	case errors.Is(err, cloudflare.ErrAccessUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "cloudflare_access_unavailable", "Cloudflare Access API could not verify the candidate token")
 	case errors.Is(err, cloudflare.ErrInvalidProviderData):
 		writeError(w, http.StatusBadGateway, "cloudflare_invalid_response", "Cloudflare returned invalid token verification data")
 	default:
@@ -769,27 +814,7 @@ func cloudflareDependencies(ctx context.Context, s *state.Store) (deps []string,
 }
 
 func hasOutstandingCloudflareAccess(ctx context.Context, s *state.Store) (bool, error) {
-	intents, err := s.AccessIntents(ctx, "")
-	if err != nil {
-		return false, err
-	}
-	for _, intent := range intents {
-		if intent.Policy != "" {
-			return true, nil
-		}
-	}
-	apps, err := s.AccessApplications(ctx, "")
-	if err != nil {
-		return false, err
-	}
-	if len(apps) > 0 {
-		return true, nil
-	}
-	policies, err := s.AccessPolicies(ctx)
-	if err != nil {
-		return false, err
-	}
-	return len(policies) > 0, nil
+	return s.CloudflareAccessOutstanding(ctx)
 }
 
 func cloudflareInstallOverlapsSecret(secretValue, secretName, attemptID string, meta api.CloudflareTokenMetadata) bool {
@@ -902,30 +927,32 @@ func validateCandidateMetadata(meta api.CloudflareTokenMetadata) (state.Cloudfla
 
 	createdAt := meta.CreatedAt.UTC().Round(0)
 	normMeta := &api.CloudflareTokenMetadata{
-		ID:        meta.ID,
-		Name:      meta.Name,
-		AccountID: meta.AccountID,
-		ClientID:  meta.ClientID,
-		ZoneIDs:   policyZones,
-		Policy:    policy,
-		ExpiresAt: expiresAt,
-		CreatedAt: createdAt,
+		ID:                meta.ID,
+		Name:              meta.Name,
+		AccountID:         meta.AccountID,
+		ClientID:          meta.ClientID,
+		ZoneIDs:           policyZones,
+		AccessPermissions: meta.AccessPermissions,
+		Policy:            policy,
+		ExpiresAt:         expiresAt,
+		CreatedAt:         createdAt,
 	}
 	encoded, err := json.Marshal(normMeta)
 	if err != nil || len(encoded) > maxCloudflareMetadataBytes {
 		return state.CloudflareToken{}, nil, errors.New("candidate metadata exceeds size limit")
 	}
 	tok := state.CloudflareToken{
-		ID:             normMeta.ID,
-		Name:           normMeta.Name,
-		AccountID:      normMeta.AccountID,
-		ClientID:       normMeta.ClientID,
-		CreatedByKedgr: true,
-		ZoneIDs:        policyZones,
-		Policy:         policy,
-		PolicyHash:     policy.Hash(),
-		ExpiresAt:      expiresAt,
-		CreatedAt:      createdAt,
+		ID:                normMeta.ID,
+		Name:              normMeta.Name,
+		AccountID:         normMeta.AccountID,
+		ClientID:          normMeta.ClientID,
+		CreatedByKedgr:    true,
+		ZoneIDs:           policyZones,
+		AccessPermissions: normMeta.AccessPermissions,
+		Policy:            policy,
+		PolicyHash:        policy.Hash(),
+		ExpiresAt:         expiresAt,
+		CreatedAt:         createdAt,
 	}
 	return tok, normMeta, nil
 }
@@ -940,20 +967,21 @@ func tokenMetadataFromState(tok *state.CloudflareToken) *api.CloudflareTokenMeta
 		exp = &t
 	}
 	return &api.CloudflareTokenMetadata{
-		ID:        tok.ID,
-		Name:      tok.Name,
-		AccountID: tok.AccountID,
-		ClientID:  tok.ClientID,
-		ZoneIDs:   slices.Clone(tok.ZoneIDs),
-		Policy:    tok.Policy,
-		ExpiresAt: exp,
-		CreatedAt: tok.CreatedAt.UTC().Round(0),
+		ID:                tok.ID,
+		Name:              tok.Name,
+		AccountID:         tok.AccountID,
+		ClientID:          tok.ClientID,
+		ZoneIDs:           slices.Clone(tok.ZoneIDs),
+		AccessPermissions: tok.AccessPermissions,
+		Policy:            tok.Policy,
+		ExpiresAt:         exp,
+		CreatedAt:         tok.CreatedAt.UTC().Round(0),
 	}
 }
 
 func stateTokensEqual(a, b state.CloudflareToken) bool {
 	if a.ID != b.ID || a.Name != b.Name || a.AccountID != b.AccountID || a.ClientID != b.ClientID ||
-		a.PolicyHash != b.PolicyHash || !a.CreatedAt.Equal(b.CreatedAt) ||
+		a.AccessPermissions != b.AccessPermissions || a.PolicyHash != b.PolicyHash || !a.CreatedAt.Equal(b.CreatedAt) ||
 		!slices.Equal(a.ZoneIDs, b.ZoneIDs) || !a.Policy.Equal(b.Policy) {
 		return false
 	}

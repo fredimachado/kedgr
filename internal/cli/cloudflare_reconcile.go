@@ -291,7 +291,7 @@ func statusConfirmsCloudflareAttempt(st api.CloudflareCredentialStatus, target c
 	if err != nil {
 		return false
 	}
-	return validateInstallChecksOK(attempt.TokenID, attempt.AccountID, zones, st.Checks)
+	return validateInstallChecksOK(attempt.TokenID, attempt.AccountID, zones, attempt.AccessPermissions, st.Checks)
 }
 
 func validSafeApprovalID(id string, secrets []string) bool {

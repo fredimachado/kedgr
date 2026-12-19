@@ -311,6 +311,13 @@ func (c *Client) VerifyAccountToken(ctx context.Context, accountID, tokenID stri
 // CheckCredential runs read-only capability probes for the account's tunnels
 // and each exact required zone using the child credential.
 func (c *Client) CheckCredential(ctx context.Context, policy CredentialPolicy, tunnel string) ([]CapabilityCheck, error) {
+	return c.CheckCredentialWithAccess(ctx, policy, tunnel, false)
+}
+
+// CheckCredentialWithAccess runs read-only capability probes for the account's
+// tunnels, each exact required zone, and (when checkAccess is true) Cloudflare
+// Access inventory endpoints using the child credential.
+func (c *Client) CheckCredentialWithAccess(ctx context.Context, policy CredentialPolicy, tunnel string, checkAccess bool) ([]CapabilityCheck, error) {
 	accountID := policy.AccountID
 	if !validResourceID(accountID) {
 		return nil, errors.New("invalid cloudflare account ID")
@@ -342,37 +349,77 @@ func (c *Client) CheckCredential(ctx context.Context, policy CredentialPolicy, t
 		firstErr = classified
 	}
 
-	if len(zoneIDs) == 0 {
-		return checks, firstErr
+	if len(zoneIDs) > 0 {
+		zones, zonesErr := c.AccountZones(callCtx, accountID)
+		if zonesErr != nil {
+			classified := classifyAPIError(zonesErr)
+			state := capabilityStateForError(classified)
+			for _, zoneID := range zoneIDs {
+				checks = append(checks, CapabilityCheck{Kind: "zone", ResourceID: zoneID, State: state})
+			}
+			if firstErr == nil {
+				firstErr = classified
+			}
+		} else {
+			visible := make(map[string]bool, len(zones))
+			for _, z := range zones {
+				if z.AccountID == accountID {
+					visible[z.Zone.ID] = true
+				}
+			}
+			for _, zoneID := range zoneIDs {
+				if visible[zoneID] {
+					checks = append(checks, CapabilityCheck{Kind: "zone", ResourceID: zoneID, State: "ok"})
+					continue
+				}
+				checks = append(checks, CapabilityCheck{Kind: "zone", ResourceID: zoneID, State: "refused"})
+				if firstErr == nil {
+					firstErr = ErrPermissionRefused
+				}
+			}
+		}
 	}
 
-	zones, zonesErr := c.AccountZones(callCtx, accountID)
-	if zonesErr != nil {
-		classified := classifyAPIError(zonesErr)
-		state := capabilityStateForError(classified)
-		for _, zoneID := range zoneIDs {
-			checks = append(checks, CapabilityCheck{Kind: "zone", ResourceID: zoneID, State: state})
-		}
-		if firstErr == nil {
-			firstErr = classified
-		}
-		return checks, firstErr
-	}
-
-	visible := make(map[string]bool, len(zones))
-	for _, z := range zones {
-		if z.AccountID == accountID {
-			visible[z.Zone.ID] = true
-		}
-	}
-	for _, zoneID := range zoneIDs {
-		if visible[zoneID] {
-			checks = append(checks, CapabilityCheck{Kind: "zone", ResourceID: zoneID, State: "ok"})
-			continue
-		}
-		checks = append(checks, CapabilityCheck{Kind: "zone", ResourceID: zoneID, State: "refused"})
-		if firstErr == nil {
-			firstErr = ErrPermissionRefused
+	if checkAccess {
+		_, accessErr := c.AccessInventory(callCtx, accountID)
+		switch {
+		case accessErr == nil:
+			checks = append(checks,
+				CapabilityCheck{Kind: "access_organizations", ResourceID: accountID, State: "ok"},
+				CapabilityCheck{Kind: "access_apps", ResourceID: accountID, State: "ok"},
+			)
+		case errors.Is(accessErr, ErrAccessOrganizationMissing):
+			checks = append(checks,
+				CapabilityCheck{Kind: "access_organizations", ResourceID: accountID, State: "missing"},
+				CapabilityCheck{Kind: "access_apps", ResourceID: accountID, State: "unchecked"},
+			)
+			if firstErr == nil {
+				firstErr = accessErr
+			}
+		case errors.Is(accessErr, ErrAccessOrganizationsRefused):
+			checks = append(checks,
+				CapabilityCheck{Kind: "access_organizations", ResourceID: accountID, State: "refused"},
+				CapabilityCheck{Kind: "access_apps", ResourceID: accountID, State: "unchecked"},
+			)
+			if firstErr == nil {
+				firstErr = accessErr
+			}
+		case errors.Is(accessErr, ErrAccessAppsRefused):
+			checks = append(checks,
+				CapabilityCheck{Kind: "access_organizations", ResourceID: accountID, State: "ok"},
+				CapabilityCheck{Kind: "access_apps", ResourceID: accountID, State: "refused"},
+			)
+			if firstErr == nil {
+				firstErr = accessErr
+			}
+		default:
+			checks = append(checks,
+				CapabilityCheck{Kind: "access_organizations", ResourceID: accountID, State: "unavailable"},
+				CapabilityCheck{Kind: "access_apps", ResourceID: accountID, State: "unavailable"},
+			)
+			if firstErr == nil {
+				firstErr = accessErr
+			}
 		}
 	}
 	return checks, firstErr

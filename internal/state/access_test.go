@@ -7,8 +7,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"kedgr/internal/cloudflare"
 )
 
 func protectedApp(host, app, policy string) AccessApplication {
@@ -608,4 +611,295 @@ func TestAccessStateSurvivesReopenAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantAccessRows(t, reopened, intents, []AccessApplication{app}, []AccessPolicy{policy, adopted})
+}
+
+func TestCloudflareAccessOutstanding(t *testing.T) {
+	ctx := t.Context()
+	s, dir, key := testStore(t)
+
+	want := func(label string, store *Store, exp bool) {
+		t.Helper()
+		got, err := store.CloudflareAccessOutstanding(ctx)
+		if err != nil {
+			t.Fatalf("%s: CloudflareAccessOutstanding: %v", label, err)
+		}
+		if got != exp {
+			t.Fatalf("%s: CloudflareAccessOutstanding = %v, want %v", label, got, exp)
+		}
+	}
+
+	want("empty store", s, false)
+
+	op := openIngressOp(t, s, "public-intent")
+	if err := s.SetAccessIntents(ctx, op.ID, []AccessIntent{{Hostname: "pub.example.com", App: "web", Role: "web", Policy: ""}}); err != nil {
+		t.Fatal(err)
+	}
+	want("empty public intent alone", s, false)
+
+	if err := s.SetAccessIntents(ctx, op.ID, []AccessIntent{{Hostname: "priv.example.com", App: "web", Role: "web", Policy: "family"}}); err != nil {
+		t.Fatal(err)
+	}
+	want("protected intent", s, true)
+
+	// Reopen the same database for a different environment to confirm isolation.
+	if err := s.Finish(ctx, op.ID, Outcome{State: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(dir, key, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want("other env isolated from protected intent", other, false)
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Open(dir, key, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	op2 := openIngressOp(t, s, "cleanup-and-rows")
+
+	if err := s.DeleteAccessIntent(ctx, op2.ID, "priv.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	want("cleared protected intent", s, false)
+
+	if err := s.SetAccessApplication(ctx, op2.ID, protectedApp("priv.example.com", "web", "family")); err != nil {
+		t.Fatal(err)
+	}
+	want("application row", s, true)
+	if err := s.DeleteAccessApplication(ctx, op2.ID, "priv.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	want("cleared application row", s, false)
+
+	if err := s.SetAccessPolicy(ctx, op2.ID, AccessPolicy{AccountID: "acct", Name: "family", PolicyID: "pol-1", Created: true}); err != nil {
+		t.Fatal(err)
+	}
+	want("policy row", s, true)
+	if err := s.DeleteAccessPolicy(ctx, op2.ID, "family"); err != nil {
+		t.Fatal(err)
+	}
+	want("cleared policy row", s, false)
+}
+
+func TestCloudflareAccessDisconnectProtectsOutstandingState(t *testing.T) {
+	ctx := t.Context()
+
+	installAccessToken := func(t *testing.T, s *Store) {
+		t.Helper()
+		pol := cloudflare.CredentialPolicy{
+			AccountID: "acct-1",
+			Policies: []cloudflare.Policy{{
+				Resource: "com.cloudflare.api.account.acct-1",
+				GroupIDs: []string{"10000000000000000000000000000001", "10000000000000000000000000000004", "10000000000000000000000000000006"},
+			}},
+		}
+		if err := s.InstallCloudflareCredential(ctx, Actor{ID: "admin", Name: "Alice"}, CloudflareChange{
+			SecretName:       "CF_TOKEN",
+			ExpectedRevision: 0,
+			AttemptID:        "att-install-access-1",
+			Candidate: CloudflareToken{
+				ID:                "tok-access-1",
+				Name:              "kedgr-test-access",
+				AccountID:         "acct-1",
+				ClientID:          "client-1",
+				CreatedByKedgr:    true,
+				AccessPermissions: true,
+				Policy:            pol,
+				PolicyHash:        pol.Hash(),
+				CreatedAt:         time.Now().UTC(),
+			},
+		}, []byte("secret-access-token")); err != nil {
+			t.Fatalf("InstallCloudflareCredential: %v", err)
+		}
+	}
+
+	cases := []struct {
+		name     string
+		seed     func(t *testing.T, s *Store, opID string)
+		wantPart string
+		forbid   string
+	}{
+		{
+			name: "prepublication protected intent blocks detach without committed routes",
+			seed: func(t *testing.T, s *Store, opID string) {
+				if err := s.SetAccessIntents(ctx, opID, []AccessIntent{
+					{Hostname: "secret-admin.example.com", App: "web", Role: "main", Policy: "secret-team"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantPart: "1 protected Access intent",
+			forbid:   "secret-admin.example.com",
+		},
+		{
+			name: "owned Access application blocks detach",
+			seed: func(t *testing.T, s *Store, opID string) {
+				if err := s.SetAccessApplication(ctx, opID, protectedApp("secret-app.example.com", "web", "secret-team")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantPart: "1 Access application",
+			forbid:   "secret-app.example.com",
+		},
+		{
+			name: "owned Access policy blocks detach",
+			seed: func(t *testing.T, s *Store, opID string) {
+				if err := s.SetAccessPolicy(ctx, opID, AccessPolicy{AccountID: "acct-1", Name: "secret-policy", PolicyID: "pol-secret-1", Created: true}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantPart: "1 Access policy",
+			forbid:   "secret-policy",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := testStore(t)
+			installAccessToken(t, s)
+			op := openIngressOp(t, s, "seed-"+tc.name)
+			tc.seed(t, s, op.ID)
+			if err := s.Finish(ctx, op.ID, Outcome{State: "succeeded"}); err != nil {
+				t.Fatal(err)
+			}
+
+			err := s.DetachCloudflareCredential(ctx, Actor{ID: "admin", Name: "Alice"}, 1, "att-detach-blocked-1")
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("DetachCloudflareCredential = %v, want ErrConflict", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantPart) {
+				t.Fatalf("detach error %q missing %q", err.Error(), tc.wantPart)
+			}
+			if strings.Contains(err.Error(), tc.forbid) {
+				t.Fatalf("detach error %q leaked provider/hostname value %q", err.Error(), tc.forbid)
+			}
+			// Credential and secret value stay intact.
+			cred, cErr := s.CloudflareCredential(ctx)
+			if cErr != nil || cred.Current == nil || cred.Current.ID != "tok-access-1" || cred.Previous != nil {
+				t.Fatalf("blocked detach mutated credential state: %+v err=%v", cred, cErr)
+			}
+		})
+	}
+
+	t.Run("empty public intent alone does not block detach", func(t *testing.T) {
+		s, _, _ := testStore(t)
+		installAccessToken(t, s)
+		op := openIngressOp(t, s, "seed-public-only")
+		if err := s.SetAccessIntents(ctx, op.ID, []AccessIntent{
+			{Hostname: "public.example.com", App: "web", Role: "main", Policy: ""},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Finish(ctx, op.ID, Outcome{State: "succeeded"}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := s.DetachCloudflareCredential(ctx, Actor{ID: "admin", Name: "Alice"}, 1, "att-detach-public-ok"); err != nil {
+			t.Fatalf("DetachCloudflareCredential with empty public intent = %v, want nil", err)
+		}
+		cred, err := s.CloudflareCredential(ctx)
+		if err != nil || cred.Current != nil || cred.Previous == nil || cred.Previous.ID != "tok-access-1" {
+			t.Fatalf("unexpected credential state after detach: %+v err=%v", cred, err)
+		}
+	})
+}
+
+func TestAccessOutstandingSharedAcrossClearIngressInstallDetachAndStatus(t *testing.T) {
+	ctx := t.Context()
+
+	cases := []struct {
+		name      string
+		seed      func(t *testing.T, s *Store, opID string)
+		wantBlock bool
+		wantSum   string
+	}{
+		{
+			name: "empty public intent only allows all operations",
+			seed: func(t *testing.T, s *Store, opID string) {
+				_ = s.SetAccessIntents(ctx, opID, []AccessIntent{{Hostname: "pub.example.com", App: "web", Role: "web", Policy: ""}})
+			},
+			wantBlock: false,
+			wantSum:   "",
+		},
+		{
+			name: "protected intent blocks all operations consistently",
+			seed: func(t *testing.T, s *Store, opID string) {
+				_ = s.SetAccessIntents(ctx, opID, []AccessIntent{{Hostname: "priv.example.com", App: "web", Role: "web", Policy: "team"}})
+			},
+			wantBlock: true,
+			wantSum:   "1 protected Access intent",
+		},
+		{
+			name: "owned app and policy block all operations consistently",
+			seed: func(t *testing.T, s *Store, opID string) {
+				_ = s.SetAccessApplication(ctx, opID, protectedApp("priv.example.com", "web", "team"))
+				_ = s.SetAccessPolicy(ctx, opID, AccessPolicy{AccountID: "acct-1", Name: "team", PolicyID: "pol-1", Created: true})
+			},
+			wantBlock: true,
+			wantSum:   "1 Access application, 1 Access policy",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := testStore(t)
+			pol := cloudflare.CredentialPolicy{
+				AccountID: "acct-1",
+				Policies:  []cloudflare.Policy{{Resource: "com.cloudflare.api.account.acct-1", GroupIDs: []string{"10000000000000000000000000000001"}}},
+			}
+			if err := s.InstallCloudflareCredential(ctx, Actor{ID: "admin", Name: "Alice"}, CloudflareChange{
+				SecretName: "CF_TOKEN", ExpectedRevision: 0, AttemptID: "att-shared-init",
+				Candidate: CloudflareToken{ID: "tok-1", Name: "kedgr-1", AccountID: "acct-1", ClientID: "c1", CreatedByKedgr: true, AccessPermissions: true, Policy: pol, PolicyHash: pol.Hash(), CreatedAt: time.Now().UTC()},
+			}, []byte("secret-1")); err != nil {
+				t.Fatal(err)
+			}
+
+			op := openIngressOp(t, s, "seed-shared")
+			if err := s.SetIngress(ctx, op.ID, IngressState{AccountID: "acct-1", APITokenSecret: "CF_TOKEN", TunnelID: "tun-1", TunnelName: "demo"}); err != nil {
+				t.Fatal(err)
+			}
+			tc.seed(t, s, op.ID)
+
+			// 1. ClearIngress uses accessOutstanding -> same decision.
+			clearErr := s.ClearIngress(ctx, op.ID)
+			if tc.wantBlock && !errors.Is(clearErr, errAccessOutstanding) {
+				t.Fatalf("ClearIngress = %v, want errAccessOutstanding", clearErr)
+			}
+			if !tc.wantBlock && clearErr != nil {
+				t.Fatalf("ClearIngress = %v, want nil", clearErr)
+			}
+			if err := s.Finish(ctx, op.ID, Outcome{State: "succeeded"}); err != nil {
+				t.Fatal(err)
+			}
+
+			// 2. Status helpers agree.
+			outBool, err := s.CloudflareAccessOutstanding(ctx)
+			if err != nil || outBool != tc.wantBlock {
+				t.Fatalf("CloudflareAccessOutstanding = %v (%v), want %v", outBool, err, tc.wantBlock)
+			}
+			outSum, err := s.CloudflareAccessOutstandingSummary(ctx)
+			if err != nil || outSum != tc.wantSum {
+				t.Fatalf("CloudflareAccessOutstandingSummary = %q (%v), want %q", outSum, err, tc.wantSum)
+			}
+
+			// 3. Permission reduction agrees.
+			redErr := s.InstallCloudflareCredential(ctx, Actor{ID: "admin", Name: "Alice"}, CloudflareChange{
+				SecretName: "CF_TOKEN", ExpectedRevision: 1, AttemptID: "att-shared-red",
+				Candidate: CloudflareToken{ID: "tok-2", Name: "kedgr-2", AccountID: "acct-1", ClientID: "c1", CreatedByKedgr: true, AccessPermissions: false, Policy: pol, PolicyHash: pol.Hash(), CreatedAt: time.Now().UTC()},
+			}, []byte("secret-2"))
+			if tc.wantBlock && (!errors.Is(redErr, ErrCloudflareAccessPermissionsMissing) || !strings.Contains(redErr.Error(), tc.wantSum)) {
+				t.Fatalf("reduction = %v, want ErrCloudflareAccessPermissionsMissing with %q", redErr, tc.wantSum)
+			}
+			if !tc.wantBlock && redErr != nil {
+				t.Fatalf("reduction = %v, want nil", redErr)
+			}
+		})
+	}
 }

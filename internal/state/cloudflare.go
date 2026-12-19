@@ -23,9 +23,10 @@ const (
 	maxCloudflareTextBytes     = 256
 )
 
-// ErrCloudflareAccessUnsupported reports that a managed Cloudflare credential
-// installation cannot proceed while Cloudflare Access state exists.
-var ErrCloudflareAccessUnsupported = errors.New("this environment uses Cloudflare Access, which managed credentials do not cover yet")
+// ErrCloudflareAccessPermissionsMissing reports that a managed Cloudflare
+// credential installation cannot proceed because the candidate lacks the Access
+// permissions required by outstanding Cloudflare Access state.
+var ErrCloudflareAccessPermissionsMissing = errors.New("candidate lacks the Cloudflare Access permissions required by outstanding Access state; run kedgr cloudflare connect at an interactive terminal")
 
 // CloudflareToken describes one Kedgr-managed Cloudflare account API token
 // without its secret value.
@@ -33,6 +34,7 @@ type CloudflareToken struct {
 	ID, Name, AccountID, ClientID string
 	CreatedByKedgr                bool
 	ZoneIDs                       []string
+	AccessPermissions             bool
 	Policy                        cloudflare.CredentialPolicy
 	PolicyHash                    string
 	ExpiresAt                     *time.Time
@@ -67,17 +69,18 @@ type CloudflareSecretError struct{ Name string }
 func (e CloudflareSecretError) Error() string { return e.Name + " is a managed Cloudflare credential" }
 
 type storedCloudflareToken struct {
-	Version        int                         `json:"version"`
-	ID             string                      `json:"id"`
-	Name           string                      `json:"name"`
-	AccountID      string                      `json:"account_id"`
-	ClientID       string                      `json:"client_id"`
-	CreatedByKedgr bool                        `json:"created_by_kedgr"`
-	ZoneIDs        []string                    `json:"zone_ids,omitempty"`
-	Policy         cloudflare.CredentialPolicy `json:"policy"`
-	PolicyHash     string                      `json:"policy_hash"`
-	ExpiresAt      *time.Time                  `json:"expires_at,omitempty"`
-	CreatedAt      time.Time                   `json:"created_at"`
+	Version           int                         `json:"version"`
+	ID                string                      `json:"id"`
+	Name              string                      `json:"name"`
+	AccountID         string                      `json:"account_id"`
+	ClientID          string                      `json:"client_id"`
+	CreatedByKedgr    bool                        `json:"created_by_kedgr"`
+	ZoneIDs           []string                    `json:"zone_ids,omitempty"`
+	AccessPermissions bool                        `json:"access_permissions,omitempty"`
+	Policy            cloudflare.CredentialPolicy `json:"policy"`
+	PolicyHash        string                      `json:"policy_hash"`
+	ExpiresAt         *time.Time                  `json:"expires_at,omitempty"`
+	CreatedAt         time.Time                   `json:"created_at"`
 }
 
 func validCloudflareText(s string, maxLen int) bool {
@@ -170,16 +173,17 @@ func normalizeCloudflareToken(tok CloudflareToken, requireManaged bool) (Cloudfl
 	}
 
 	return CloudflareToken{
-		ID:             tok.ID,
-		Name:           tok.Name,
-		AccountID:      tok.AccountID,
-		ClientID:       tok.ClientID,
-		CreatedByKedgr: true,
-		ZoneIDs:        policyZoneIDs,
-		Policy:         policy,
-		PolicyHash:     tok.PolicyHash,
-		ExpiresAt:      expiresAt,
-		CreatedAt:      tok.CreatedAt.UTC().Round(0),
+		ID:                tok.ID,
+		Name:              tok.Name,
+		AccountID:         tok.AccountID,
+		ClientID:          tok.ClientID,
+		CreatedByKedgr:    true,
+		ZoneIDs:           policyZoneIDs,
+		AccessPermissions: tok.AccessPermissions,
+		Policy:            policy,
+		PolicyHash:        tok.PolicyHash,
+		ExpiresAt:         expiresAt,
+		CreatedAt:         tok.CreatedAt.UTC().Round(0),
 	}, nil
 }
 
@@ -189,17 +193,18 @@ func encodeCloudflareToken(tok CloudflareToken) ([]byte, error) {
 		return nil, err
 	}
 	raw, err := json.Marshal(storedCloudflareToken{
-		Version:        cloudflareMetadataVersion,
-		ID:             norm.ID,
-		Name:           norm.Name,
-		AccountID:      norm.AccountID,
-		ClientID:       norm.ClientID,
-		CreatedByKedgr: norm.CreatedByKedgr,
-		ZoneIDs:        norm.ZoneIDs,
-		Policy:         norm.Policy,
-		PolicyHash:     norm.PolicyHash,
-		ExpiresAt:      norm.ExpiresAt,
-		CreatedAt:      norm.CreatedAt,
+		Version:           cloudflareMetadataVersion,
+		ID:                norm.ID,
+		Name:              norm.Name,
+		AccountID:         norm.AccountID,
+		ClientID:          norm.ClientID,
+		CreatedByKedgr:    norm.CreatedByKedgr,
+		ZoneIDs:           norm.ZoneIDs,
+		AccessPermissions: norm.AccessPermissions,
+		Policy:            norm.Policy,
+		PolicyHash:        norm.PolicyHash,
+		ExpiresAt:         norm.ExpiresAt,
+		CreatedAt:         norm.CreatedAt,
 	})
 	if err != nil {
 		return nil, err
@@ -222,16 +227,17 @@ func decodeCloudflareToken(raw []byte) (*CloudflareToken, error) {
 		return nil, fmt.Errorf("unsupported cloudflare credential metadata version %d", stored.Version)
 	}
 	norm, err := normalizeCloudflareToken(CloudflareToken{
-		ID:             stored.ID,
-		Name:           stored.Name,
-		AccountID:      stored.AccountID,
-		ClientID:       stored.ClientID,
-		CreatedByKedgr: stored.CreatedByKedgr,
-		ZoneIDs:        stored.ZoneIDs,
-		Policy:         stored.Policy,
-		PolicyHash:     stored.PolicyHash,
-		ExpiresAt:      stored.ExpiresAt,
-		CreatedAt:      stored.CreatedAt,
+		ID:                stored.ID,
+		Name:              stored.Name,
+		AccountID:         stored.AccountID,
+		ClientID:          stored.ClientID,
+		CreatedByKedgr:    stored.CreatedByKedgr,
+		ZoneIDs:           stored.ZoneIDs,
+		AccessPermissions: stored.AccessPermissions,
+		Policy:            stored.Policy,
+		PolicyHash:        stored.PolicyHash,
+		ExpiresAt:         stored.ExpiresAt,
+		CreatedAt:         stored.CreatedAt,
 	}, true)
 	if err != nil {
 		return nil, err
@@ -241,7 +247,7 @@ func decodeCloudflareToken(raw []byte) (*CloudflareToken, error) {
 
 func cloudflareTokensEqual(a, b CloudflareToken) bool {
 	if a.ID != b.ID || a.Name != b.Name || a.AccountID != b.AccountID || a.ClientID != b.ClientID ||
-		a.CreatedByKedgr != b.CreatedByKedgr || a.PolicyHash != b.PolicyHash ||
+		a.CreatedByKedgr != b.CreatedByKedgr || a.AccessPermissions != b.AccessPermissions || a.PolicyHash != b.PolicyHash ||
 		!a.CreatedAt.Equal(b.CreatedAt) || !slices.Equal(a.ZoneIDs, b.ZoneIDs) ||
 		a.Policy.AccountID != b.Policy.AccountID || len(a.Policy.Policies) != len(b.Policy.Policies) {
 		return false
@@ -456,12 +462,12 @@ func (s *Store) InstallCloudflareCredential(ctx context.Context, actor Actor, ch
 }
 
 func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sql.Tx, secretName string, candidate CloudflareToken) error {
-	hasAccess, err := s.hasCloudflareAccessTx(ctx, tx)
+	accessCounts, err := accessOutstandingCountsTx(ctx, tx, s.env)
 	if err != nil {
 		return err
 	}
-	if hasAccess {
-		return fmt.Errorf("%w: %w", ErrConflict, ErrCloudflareAccessUnsupported)
+	if accessCounts.any() && !candidate.AccessPermissions {
+		return fmt.Errorf("%w: %w (%s)", ErrConflict, ErrCloudflareAccessPermissionsMissing, accessCounts.summary())
 	}
 	var accountID, apiTokenSecret string
 	err = tx.QueryRowContext(ctx, `SELECT account_id, api_token_secret FROM ingress WHERE environment=?`, s.env).Scan(&accountID, &apiTokenSecret)
@@ -491,26 +497,6 @@ func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sq
 		}
 	}
 	return rows.Err()
-}
-
-func (s *Store) hasCloudflareAccessTx(ctx context.Context, tx *sql.Tx) (bool, error) {
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ingress_access_intents WHERE environment=? AND policy<>'')`, s.env).Scan(&exists); err != nil {
-		return false, err
-	}
-	if exists {
-		return true, nil
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ingress_access_apps WHERE environment=?)`, s.env).Scan(&exists); err != nil {
-		return false, err
-	}
-	if exists {
-		return true, nil
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ingress_access_policies WHERE environment=?)`, s.env).Scan(&exists); err != nil {
-		return false, err
-	}
-	return exists, nil
 }
 
 func (s *Store) checkCloudflareDetachDependenciesTx(ctx context.Context, tx *sql.Tx) error {
@@ -549,6 +535,13 @@ func (s *Store) checkCloudflareDetachDependenciesTx(ctx context.Context, tx *sql
 	}
 	if count > 0 {
 		return fmt.Errorf("%w: managed ingress tunnel token secret remains", ErrConflict)
+	}
+	accessCounts, err := accessOutstandingCountsTx(ctx, tx, s.env)
+	if err != nil {
+		return err
+	}
+	if accessCounts.any() {
+		return fmt.Errorf("%w: Cloudflare Access resources remain (%s)", ErrConflict, accessCounts.summary())
 	}
 	return nil
 }

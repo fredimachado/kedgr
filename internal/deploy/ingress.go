@@ -57,6 +57,28 @@ func accessReadRefusal(err error) error {
 	return errAccessUnavailable
 }
 
+func (s *ingressSync) managedAccessRefusal(err error) error {
+	if !s.managed.managed {
+		return err
+	}
+	switch err {
+	case errAccessAppsPermission:
+		return errManagedAccessAppsPermission
+	case errAccessOrganizationsPermission:
+		return errManagedAccessOrganizationsPermission
+	default:
+		return err
+	}
+}
+
+func (s *ingressSync) accessReadError(err error) error {
+	return s.managedAccessRefusal(accessReadRefusal(err))
+}
+
+func (s *ingressSync) accessWriteError(family accessFamily, err error) error {
+	return s.managedAccessRefusal(accessWriteRefusal(family, err))
+}
+
 type IngressChange = api.IngressChange
 type IngressPlan = api.IngressPlan
 
