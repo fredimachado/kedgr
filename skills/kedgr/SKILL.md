@@ -95,34 +95,49 @@ conversation.
 - For managed per-environment Cloudflare credentials, run
   `kedgr cloudflare connect --context PROJECT/ENV --dry-run` first, then
   `kedgr cloudflare connect --context PROJECT/ENV --confirm PROJECT/ENV`
-  (or interactively). When the effective manifest or outstanding agent state
-  requires Cloudflare Access, managed credentials add both account-wide Access
-  Edit groups (`access.write` and `access-acct.write`, never `zone-access.write`),
-  even when `dns: false`. Standalone `kedgr cloudflare login` never requests
-  Access scopes; when missing, interactive `kedgr cloudflare connect --context PROJECT/ENV`
-  or `kedgr cloudflare rotate --context PROJECT/ENV` offers one-time incremental
-  consent at a terminal, while noninteractive runs never open a browser and
-  refuse with fixed guidance. Candidate Access read checks refuse missing Zero
-  Trust organization, refused organization/provider reads, refused app/policy
-  reads, or unavailable Access API without changing ingress. Credential updates
-  never publish routes, and deployments missing Access rights keep their safe
-  refusal. Permission reduction and `disconnect` refuse while protected intents,
+  (or interactively). When the effective manifest (`ingress.cloudflare.access`
+  or protected hostnames) or outstanding agent state requires Cloudflare Access,
+  managed credentials add both account-wide Access Edit groups (`access.write`
+  and `access-acct.write`, never `zone-access.write`), even when `dns: false`.
+  Standalone `kedgr cloudflare login` never requests Access scopes; when missing,
+  interactive `kedgr cloudflare connect --context PROJECT/ENV` (when changing or
+  creating a credential; equivalent `noop` does not reauthorize) or
+  `kedgr cloudflare rotate --context PROJECT/ENV` offers one-time incremental
+  consent at a terminal, while noninteractive runs (`--json`, `--dry-run`,
+  `CI=true`, or nonterminal I/O) never open a browser and refuse with fixed
+  guidance (`--confirm` supplies target confirmation only). Candidate Access
+  read checks refuse a missing Zero Trust organization (404), refused
+  organization/provider reads, refused app/policy reads, or unavailable/invalid
+  Access API responses without changing ingress. Credential updates never
+  publish routes; during Access preparation, deployments missing Access rights
+  keep their safe refusal before tunnel/DNS writes and point to
+  `kedgr cloudflare connect` (during unprotection/removal, a refused delete
+  leaves completed rule/DNS updates in place and keeps the object recorded for
+  retry). Permission reduction and `disconnect` refuse while protected intents,
   owned Access apps/policies, or removal work remain (empty public intents do
-  not block); finish cleanup with `kedgr ingress apply`, `kedgr remove`, or
-  `kedgr destroy` until `access_outstanding` is false before reducing or
-  disconnecting. External Access resources and unrelated DNS records are never
-  touched. Use `kedgr cloudflare status --context PROJECT/ENV` (reports
-  `access_required` and `access_outstanding`),
+  not block); to reduce to a non-Access policy, remove both protected `access`
+  references and the effective `ingress.cloudflare.access` block, and finish
+  cleanup with `kedgr ingress apply`, `kedgr remove`, or `kedgr destroy` until
+  `access_outstanding` is absent in `kedgr cloudflare status --context PROJECT/ENV --json`
+  before reducing or disconnecting. Unrelated external Access resources,
+  read-only adoptions, the shared OTP provider, and unrelated DNS records are
+  never touched (explicit admin `--replace-existing` takeover is the documented
+  exception). Use `kedgr cloudflare status --context PROJECT/ENV` (JSON omits
+  `access_required`, `access_outstanding`, and `current.access_permissions` when
+  false; the first two reflect outstanding persisted Access state, while
+  `current.access_permissions` records the token's capability),
   `kedgr cloudflare rotate --context PROJECT/ENV` (keeps the recorded policy), and
   `kedgr cloudflare disconnect --context PROJECT/ENV` without a checkout; rerun
   `kedgr cloudflare connect` to change the policy (for example adding a zone or
   adding/removing Access).
   Reconcile interrupted operations with `--resume` (never retries token
   creation) and clear an already-deleted previous ID with
-  `--resume --mark-retired TOKEN_ID`. On protected environments, first `connect`
+  `--resume --mark-retired TOKEN_ID`. On protected environments using an
+  agent-marked admin token (`--agent`), first `connect`
   costs 1 approval (`install`), `connect` replacing a managed credential or
   `rotate` costs 2 (`install`, `finish_retirement`), and eligible `disconnect`
-  costs 2 (`detach`, `finish_retirement`). A restricted managed token keeps the tunnel during
+  costs 2 (`detach`, `finish_retirement`); ordinary human admin tokens need no
+  held approvals. A restricted managed token keeps the tunnel during
   `kedgr destroy --tunnel`: delete the tunnel in Cloudflare, rerun
   `kedgr destroy --tunnel` while the credential is available to clear the kept
   record, then run `kedgr cloudflare disconnect`. Managed secrets cannot be
