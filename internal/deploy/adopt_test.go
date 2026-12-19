@@ -3,10 +3,12 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 
+	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 )
@@ -248,4 +250,358 @@ func TestSpecChangesShortensALongValue(t *testing.T) {
 	if len(got) != 1 || strings.Contains(got[0], long) || !strings.Contains(got[0], "...") {
 		t.Fatalf("changes %q", got)
 	}
+}
+
+type multiServiceEngine struct {
+	loggingPositive
+	specs map[string]json.RawMessage
+}
+
+func (m multiServiceEngine) InspectService(_ context.Context, name string) (engine.ServiceSnapshot, error) {
+	spec, ok := m.specs[name]
+	if !ok {
+		return engine.ServiceSnapshot{}, &engine.StatusError{Code: 404}
+	}
+	return engine.ServiceSnapshot{ID: "id-" + name, Version: 1, Spec: spec}, nil
+}
+
+func (m multiServiceEngine) ServiceTasks(_ context.Context, id string) ([]engine.ServiceTask, error) {
+	return []engine.ServiceTask{{ServiceID: id, ContainerID: "c-" + id, State: "running", DesiredState: "running", Slot: 1}}, nil
+}
+
+type inspectErrorEngine struct {
+	loggingPositive
+	inspectErr error
+}
+
+func (e inspectErrorEngine) InspectService(context.Context, string) (engine.ServiceSnapshot, error) {
+	return engine.ServiceSnapshot{}, e.inspectErr
+}
+
+type taskHealthErrorEngine struct {
+	loggingPositive
+	healthErr error
+}
+
+func (e taskHealthErrorEngine) InspectContainerHealth(context.Context, string) (string, error) {
+	return "", e.healthErr
+}
+
+func TestAdoptionMatchesTaggedRunningDigest(t *testing.T) {
+	digestA := "sha256:" + strings.Repeat("a", 64)
+
+	for _, tc := range []struct {
+		name      string
+		appImage  string
+		liveImage string
+		wantImage string
+	}{
+		{
+			name:      "docker hub default repo with tag",
+			appImage:  "example/web",
+			liveImage: "docker.io/example/web:v1@" + digestA,
+			wantImage: "docker.io/example/web@" + digestA,
+		},
+		{
+			name:      "private registry with port and tag",
+			appImage:  "registry.example:5000/team/web",
+			liveImage: "registry.example:5000/team/web:v1.2.3@" + digestA,
+			wantImage: "registry.example:5000/team/web@" + digestA,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			role := adoptionRole()
+			live := changedByHand(t, role, func(_, container, _ map[string]any) {
+				container["Image"] = tc.liveImage
+			})
+			e := loggingPositive{&positiveEngine{spec: live}, "json-file", nil}
+			c := Controller{Engine: e, Hosts: hostOf(e), Environment: "test"}
+			req := adoptionRequest(role)
+			req.Version = digestA
+			app := req.Manifest.Apps["web"]
+			app.Image = tc.appImage
+			req.Manifest.Apps["web"] = app
+
+			p, _, err := c.planAdoption(context.Background(), req)
+			if err != nil {
+				t.Fatalf("planAdoption failed for tagged running image %q: %v", tc.liveImage, err)
+			}
+			if p.Image != tc.wantImage || p.Tag != "" {
+				t.Fatalf("plan image=%q tag=%q, want %q and empty tag", p.Image, p.Tag, tc.wantImage)
+			}
+			if len(p.Changes) != 0 {
+				t.Fatalf("unexpected spec changes for tagged running image: %q", p.Changes)
+			}
+			// First deploy after adoption with the same digest shows no image difference and passes protected CheckImageDeploy.
+			diff := ReleaseDiff("web", &ReleaseSide{Manifest: req.Manifest, Image: p.Image, Tag: p.Tag}, &ReleaseSide{Manifest: req.Manifest, Image: tc.wantImage})
+			if !diff.Same {
+				t.Fatalf("first deploy after adoption showed diff: %+v", diff.Changes)
+			}
+			if _, err := req.Manifest.CheckImageDeploy("web", p.Image, true); err != nil {
+				t.Fatalf("adopted release digest %q rejected by protected CheckImageDeploy: %v", p.Image, err)
+			}
+		})
+	}
+
+	t.Run("multiple roles with different tags for same digest", func(t *testing.T) {
+		one := 1
+		roleA := manifest.Role{Service: "existing-a", Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}
+		roleB := manifest.Role{Service: "existing-b", Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}
+		specA := changedByHand(t, roleA, func(spec, container, _ map[string]any) {
+			spec["Name"] = "existing-a"
+			container["Image"] = "docker.io/example/web:v1@" + digestA
+		})
+		specB := changedByHand(t, roleB, func(spec, container, _ map[string]any) {
+			spec["Name"] = "existing-b"
+			container["Image"] = "docker.io/example/web:v2@" + digestA
+		})
+		e := multiServiceEngine{loggingPositive: loggingPositive{&positiveEngine{}, "json-file", nil}, specs: map[string]json.RawMessage{"existing-a": specA, "existing-b": specB}}
+		c := Controller{Engine: e, Hosts: hostOf(e), Environment: "test"}
+		req := Request{DeployRequest: api.DeployRequest{
+			Adopt:   true,
+			App:     "web",
+			Version: digestA,
+			Manifest: manifest.Manifest{
+				Project: "proj",
+				Network: "overlay",
+				Apps: map[string]manifest.App{
+					"web": {Kind: "image", Image: "example/web", Roles: map[string]manifest.Role{"a": roleA, "b": roleB}},
+				},
+			},
+		}}
+		p, _, err := c.planAdoption(context.Background(), req)
+		if err != nil {
+			t.Fatalf("multi-role adoption with same digest and different tags failed: %v", err)
+		}
+		if want := "docker.io/example/web@" + digestA; p.Image != want {
+			t.Fatalf("plan image=%q, want %q", p.Image, want)
+		}
+	})
+}
+
+func TestAdoptionRefusesMismatchedDigestOrRepository(t *testing.T) {
+	digestA := "sha256:" + strings.Repeat("a", 64)
+	digestB := "sha256:" + strings.Repeat("b", 64)
+
+	t.Run("same tag different digest in selector", func(t *testing.T) {
+		role := adoptionRole()
+		live := changedByHand(t, role, func(_, container, _ map[string]any) {
+			container["Image"] = "docker.io/example/web:v1@" + digestA
+		})
+		e := loggingPositive{&positiveEngine{spec: live}, "json-file", nil}
+		c := Controller{Engine: e, Hosts: hostOf(e), Environment: "test"}
+		req := adoptionRequest(role)
+		req.Version = digestB
+		_, _, err := c.planAdoption(context.Background(), req)
+		var r Refusal
+		const want = "adoption selector must match the running digest"
+		if !errors.As(err, &r) || string(r) != want || !PublicMessage(string(r)) {
+			t.Fatalf("got err=%v (refusal=%q, public=%v), want Refusal %q", err, r, PublicMessage(string(r)), want)
+		}
+	})
+
+	t.Run("same digest different repository on running service", func(t *testing.T) {
+		role := adoptionRole()
+		live := changedByHand(t, role, func(_, container, _ map[string]any) {
+			container["Image"] = "docker.io/example/other:v1@" + digestA
+		})
+		e := loggingPositive{&positiveEngine{spec: live}, "json-file", nil}
+		c := Controller{Engine: e, Hosts: hostOf(e), Environment: "test"}
+		req := adoptionRequest(role)
+		req.Version = digestA
+		_, _, err := c.planAdoption(context.Background(), req)
+		var r Refusal
+		const want = "running image must be a pinned digest from the configured repository"
+		if !errors.As(err, &r) || string(r) != want || !PublicMessage(string(r)) {
+			t.Fatalf("got err=%v (refusal=%q, public=%v), want Refusal %q", err, r, PublicMessage(string(r)), want)
+		}
+	})
+
+	t.Run("same digest different repository in selector", func(t *testing.T) {
+		role := adoptionRole()
+		live := changedByHand(t, role, func(_, container, _ map[string]any) {
+			container["Image"] = "docker.io/example/web:v1@" + digestA
+		})
+		e := loggingPositive{&positiveEngine{spec: live}, "json-file", nil}
+		c := Controller{Engine: e, Hosts: hostOf(e), Environment: "test"}
+		req := adoptionRequest(role)
+		req.Version = "docker.io/example/other@" + digestA
+		_, _, err := c.planAdoption(context.Background(), req)
+		var r Refusal
+		const want = "adoption selector must match the running digest"
+		if !errors.As(err, &r) || string(r) != want || !PublicMessage(string(r)) {
+			t.Fatalf("got err=%v (refusal=%q, public=%v), want Refusal %q", err, r, PublicMessage(string(r)), want)
+		}
+	})
+
+	t.Run("two roles with same tag but different digests", func(t *testing.T) {
+		one := 1
+		roleA := manifest.Role{Service: "existing-a", Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}
+		roleB := manifest.Role{Service: "existing-b", Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}
+		specA := changedByHand(t, roleA, func(spec, container, _ map[string]any) {
+			spec["Name"] = "existing-a"
+			container["Image"] = "docker.io/example/web:v1@" + digestA
+		})
+		specB := changedByHand(t, roleB, func(spec, container, _ map[string]any) {
+			spec["Name"] = "existing-b"
+			container["Image"] = "docker.io/example/web:v1@" + digestB
+		})
+		e := multiServiceEngine{loggingPositive: loggingPositive{&positiveEngine{}, "json-file", nil}, specs: map[string]json.RawMessage{"existing-a": specA, "existing-b": specB}}
+		c := Controller{Engine: e, Hosts: hostOf(e), Environment: "test"}
+		req := Request{DeployRequest: api.DeployRequest{
+			Adopt: true,
+			App:   "web",
+			Manifest: manifest.Manifest{
+				Project: "proj",
+				Network: "overlay",
+				Apps: map[string]manifest.App{
+					"web": {Kind: "image", Image: "example/web", Roles: map[string]manifest.Role{"a": roleA, "b": roleB}},
+				},
+			},
+		}}
+		_, _, err := c.planAdoption(context.Background(), req)
+		var r Refusal
+		const want = "roles run different image digests"
+		if !errors.As(err, &r) || string(r) != want || !PublicMessage(string(r)) {
+			t.Fatalf("got err=%v (refusal=%q, public=%v), want Refusal %q", err, r, PublicMessage(string(r)), want)
+		}
+	})
+}
+
+func TestAdoptionRefusalsReturnExactFixedRefusalTexts(t *testing.T) {
+	digestA := "sha256:" + strings.Repeat("a", 64)
+	digestB := "sha256:" + strings.Repeat("b", 64)
+
+	for _, tc := range []struct {
+		name    string
+		role    func() manifest.Role
+		edit    func(spec, container, task map[string]any)
+		version string
+		want    string
+	}{
+		{
+			name: "missing health check on role and service spec",
+			role: func() manifest.Role {
+				r := adoptionRole()
+				r.Health = nil
+				return r
+			},
+			edit: func(_, container, _ map[string]any) {
+				delete(container, "Healthcheck")
+			},
+			want: "adoption requires a health check: declare health on the role (adoption ignores image HEALTHCHECK)",
+		},
+		{
+			name: "published port",
+			role: adoptionRole,
+			edit: func(spec, _, _ map[string]any) {
+				spec["EndpointSpec"] = map[string]any{"Ports": []any{map[string]any{"TargetPort": 80, "PublishedPort": 8080}}}
+			},
+			want: "cannot adopt a service with published ports; remove its published ports before adopting",
+		},
+		{
+			name: "host mount",
+			role: adoptionRole,
+			edit: func(_, container, _ map[string]any) {
+				container["Mounts"] = []any{map[string]any{"Type": "bind", "Source": "/", "Target": "/host"}}
+			},
+			want: "cannot adopt a service with host or non-volume mounts; use named Docker volumes instead",
+		},
+		{
+			name: "unsupported isolation",
+			role: adoptionRole,
+			edit: func(_, container, _ map[string]any) {
+				container["Isolation"] = "hyperv"
+			},
+			want: "cannot adopt a service with an unsupported runtime or container isolation",
+		},
+		{
+			name: "unsupported runtime",
+			role: adoptionRole,
+			edit: func(_, _, task map[string]any) {
+				task["Runtime"] = "plugin"
+			},
+			want: "cannot adopt a service with an unsupported runtime or container isolation",
+		},
+		{
+			name: "unsafe container settings",
+			role: adoptionRole,
+			edit: func(_, container, _ map[string]any) {
+				container["CapabilityAdd"] = []any{"SYS_ADMIN"}
+			},
+			want: "cannot adopt a service with unsafe or unsupported container settings",
+		},
+		{
+			name: "second network",
+			role: adoptionRole,
+			edit: func(_, _, task map[string]any) {
+				task["Networks"] = []any{map[string]any{"Target": "net"}, map[string]any{"Target": "other"}}
+			},
+			want: "cannot adopt a service unless it is attached only to the environment overlay network",
+		},
+		{
+			name:    "selector mismatch",
+			role:    adoptionRole,
+			edit:    func(_, _, _ map[string]any) {},
+			version: digestB,
+			want:    "adoption selector must match the running digest",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseRole := adoptionRole()
+			live := changedByHand(t, baseRole, tc.edit)
+			e := loggingPositive{&positiveEngine{spec: live}, "json-file", nil}
+			c := Controller{Engine: e, Hosts: hostOf(e), Environment: "test"}
+			req := adoptionRequest(tc.role())
+			req.Version = tc.version
+			_, _, err := c.planAdoption(context.Background(), req)
+			var r Refusal
+			if !errors.As(err, &r) {
+				t.Fatalf("got non-Refusal error %T (%v), want Refusal %q", err, err, tc.want)
+			}
+			if string(r) != tc.want {
+				t.Fatalf("refusal = %q, want %q", r, tc.want)
+			}
+			if !PublicMessage(string(r)) {
+				t.Fatalf("PublicMessage(%q) = false, want true", r)
+			}
+			for _, forbidden := range []string{"existing", "example/web", digestA, digestB} {
+				if strings.Contains(string(r), forbidden) {
+					t.Errorf("refusal %q leaked %q", r, forbidden)
+				}
+			}
+		})
+	}
+
+	t.Run("docker inspection error stays a plain error", func(t *testing.T) {
+		role := adoptionRole()
+		e := inspectErrorEngine{loggingPositive: loggingPositive{&positiveEngine{}, "json-file", nil}, inspectErr: errors.New("daemon socket /var/run/docker.sock refused")}
+		c := Controller{Engine: e, Hosts: hostOf(e), Environment: "test"}
+		_, _, err := c.planAdoption(context.Background(), adoptionRequest(role))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		var r Refusal
+		if errors.As(err, &r) {
+			t.Fatalf("Docker inspect error became Refusal %q", r)
+		}
+		if PublicMessage(err.Error()) {
+			t.Fatalf("Docker inspect error %q unexpectedly accepted by PublicMessage", err.Error())
+		}
+	})
+
+	t.Run("container health inspection error stays a plain error", func(t *testing.T) {
+		role := adoptionRole()
+		live := adoptedService(t, role, "json-file")
+		e := taskHealthErrorEngine{loggingPositive: loggingPositive{&positiveEngine{spec: live}, "json-file", nil}, healthErr: errors.New("container inspect failed")}
+		c := Controller{Engine: e, Hosts: hostOf(e), Environment: "test"}
+		_, _, err := c.planAdoption(context.Background(), adoptionRequest(role))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		var r Refusal
+		if errors.As(err, &r) {
+			t.Fatalf("container health inspect error became Refusal %q", r)
+		}
+	})
 }

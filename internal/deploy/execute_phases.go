@@ -37,7 +37,11 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 	if e != nil {
 		c.recordPreflight(ctx, op.ID, "adoption plan", e)
 		outcome.Err = "adoption preflight failed"
-		if text := modeRefusal(e); text != "" {
+		var refusal Refusal
+		if errors.As(e, &refusal) && adoptionRefusal(refusal) {
+			outcome.Err = string(refusal)
+			outcome.Reason = string(refusal)
+		} else if text := modeRefusal(e); text != "" {
 			outcome.Err = text
 		}
 		return outcome

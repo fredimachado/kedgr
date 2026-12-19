@@ -8,8 +8,40 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/distribution/reference"
 	"kedgr/internal/manifest"
 )
+
+const (
+	errAdoptServiceName       Refusal = "adoption requires a service name for every role"
+	errAdoptBindingConflict   Refusal = "service is already bound to another app or role"
+	errAdoptRunningImage      Refusal = "running image must be a pinned digest from the configured repository"
+	errAdoptDifferentDigests  Refusal = "roles run different image digests"
+	errAdoptHealth            Refusal = "adoption requires a health check: declare health on the role (adoption ignores image HEALTHCHECK)"
+	errAdoptPublishedPorts    Refusal = "cannot adopt a service with published ports; remove its published ports before adopting"
+	errAdoptHostMount         Refusal = "cannot adopt a service with host or non-volume mounts; use named Docker volumes instead"
+	errAdoptRuntime           Refusal = "cannot adopt a service with an unsupported runtime or container isolation"
+	errAdoptContainerSettings Refusal = "cannot adopt a service with unsafe or unsupported container settings"
+	errAdoptNetwork           Refusal = "cannot adopt a service unless it is attached only to the environment overlay network"
+	errAdoptNotHealthy        Refusal = "adoption service is not healthy"
+	errAdoptSelector          Refusal = "adoption selector must match the running digest"
+)
+
+// adoptionRefusal reports whether r is a fixed adoption refusal safe to show to API clients.
+func adoptionRefusal(r Refusal) bool {
+	switch r {
+	case errAdoptServiceName, errAdoptBindingConflict, errAdoptRunningImage, errAdoptDifferentDigests,
+		errAdoptHealth, errAdoptPublishedPorts, errAdoptHostMount, errAdoptRuntime,
+		errAdoptContainerSettings, errAdoptNetwork, errAdoptNotHealthy, errAdoptSelector:
+		return true
+	}
+	return false
+}
+
+// sameDigestImage reports whether a and b name the same repository and digest, ignoring any tag carried alongside the digest.
+func sameDigestImage(a, b reference.Canonical) bool {
+	return reference.TrimNamed(a).Name() == reference.TrimNamed(b).Name() && a.Digest() == b.Digest()
+}
 
 // adoptableService refuses a live service that Kedgr must not take over: unsafe container settings (capabilities,
 // privileges, secrets, host DNS and the like, isolation other than the default), host mounts, published ports, or a network
@@ -17,7 +49,18 @@ import (
 // is not replicated itself.
 func adoptableService(live json.RawMessage, network string) error {
 	if err := validateInheritedRuntime(live); err != nil {
-		return err
+		switch {
+		case errors.Is(err, errInheritedPorts):
+			return errAdoptPublishedPorts
+		case errors.Is(err, errInheritedMount):
+			return errAdoptHostMount
+		case errors.Is(err, errInheritedRuntime):
+			return errAdoptRuntime
+		case errors.Is(err, errInheritedSettings), errors.Is(err, errInheritedUnsupported):
+			return errAdoptContainerSettings
+		default:
+			return err
+		}
 	}
 	var x struct {
 		TaskTemplate struct {
@@ -29,10 +72,10 @@ func adoptableService(live json.RawMessage, network string) error {
 		return errors.New("invalid live service spec")
 	}
 	if iso := x.TaskTemplate.ContainerSpec.Isolation; iso != "" && iso != "default" {
-		return errors.New("unsafe inherited container settings")
+		return errAdoptRuntime
 	}
 	if len(x.TaskTemplate.Networks) != 1 || x.TaskTemplate.Networks[0].Target != network {
-		return errors.New("incompatible service network")
+		return errAdoptNetwork
 	}
 	return nil
 }
