@@ -3265,8 +3265,11 @@ The built-in `ingress_access` check is critical in `doctor` and raises a
 monitor alert when an intended protected hostname lacks its matching Access
 application, required policy attachment or connector guard. API or state
 unavailability produces unknown where protection cannot be established.
-A running operation makes this check unknown; a manual `kedgr lock acquire`
-does not suspend it.
+While the monitor still holds an unresolved critical `ingress_access`
+finding, `doctor` keeps the check critical when it cannot read Cloudflare or
+an operation is running, names the current reason and the last confirmed
+failure, and exits 1. A running operation makes this check unknown; a manual
+`kedgr lock acquire` does not suspend it.
 
 If public-to-protected publication fails, the new release remains deployed
 and the old public route may remain. Treat the critical result immediately:
@@ -5353,10 +5356,9 @@ Besides these, Kedgr creates Docker objects: Swarm services named `<project>-<en
 
 #### Not verified against real services
 
-- Cloudflare Access rejection of unlisted addresses, application session
-  expiry and Cloudflare's answer for an account that never enabled Zero Trust
-  have not been verified against real Cloudflare. The fake exercises the
-  control plane; `test/fakecloudflared` neither proxies requests nor validates JWTs.
+- Cloudflare's answer for an account that never enabled Zero Trust has not
+  been verified against real Cloudflare. The fake exercises the control plane;
+  `test/fakecloudflared` neither proxies requests nor validates JWTs.
 
 If you rely on any of these scenarios, test them in a non-production environment first.
 

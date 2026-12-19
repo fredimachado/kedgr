@@ -701,12 +701,17 @@ Cloudflare data is reported as unavailable, without inventing a duration.
 The built-in `ingress_access` doctor and monitor check is critical for a
 missing matching application, required policy attachment or connector guard.
 Unavailable evidence is unknown; a running operation also makes it unknown,
-but a manual lock does not suspend evaluation. Persisted intent detects a
-failed public-to-protected transition across restart. Successful unprotection
-through `ingress apply` clears that expectation. Reconciliation repairs a
-missing app and updates its guard audience. The outside check recognizes an
-expected HTTPS Access team-domain redirect as protected, without following
-the redirect or printing its query.
+but a manual lock does not suspend evaluation. While the monitor holds an
+unresolved critical `ingress_access` finding, `doctor` reports an unknown
+result as critical with the current reason and the last confirmed finding.
+The check reads only the Zero Trust organization, each recorded application
+and policy by ID, and the tunnel configuration; a 404 for a recorded ID is a
+missing object. Persisted intent detects a failed public-to-protected
+transition across restart. Successful unprotection through `ingress apply`
+clears that expectation. Reconciliation repairs a missing app and updates its
+guard audience. The outside check recognizes an expected HTTPS Access
+team-domain redirect as protected, without following the redirect or
+printing its query.
 
 - The connector's health check runs the connector's own readiness command, so its rolling update is gated like any other image app. Confirm the command against the pinned connector version.
 - A second connector can run beside the first, so a connector update starts the new one before it stops the old one.

@@ -138,3 +138,11 @@ On 2026-12-19 the owner ran Cloudflare Access protection (#644) against the real
 - Removing `access` from the role and deploying made the hostname public. The dry run said Kedgr removes the route's guard and then deletes the application, and the deploy's outside check reported 200.
 - `kedgr ingress status` showed the application session but always reported the global session as unavailable (#693).
 - `kedgr destroy --tunnel` deleted the route, the DNS record and the tunnel, and `kedgr setup --remove --purge` removed the environment.
+
+Later on 2026-12-19 the owner repeated the run on the same Pi with a CLI and agent built from the #692 fix branch. The environment had two hostnames on the owner's zone: one whose role had `access` naming a one-address policy with `session: 5m`, and one public. A new token kept the account and zone permissions in separate policies.
+
+- The public hostname answered without a login. For the protected hostname, the login page asked an unlisted address for its one-time PIN, and no PIN arrived. The allowed address signed in. The `CF_Authorization` cookie expired five minutes later, and a reload asked for a new login.
+- With the diagnostics from #692, the agent logged why `ingress_access` was unavailable: `step=inventory read=apps failure=timeout` after 9996 ms. The check had read every Access application and policy in the account, one request each, within the doctor's 10 s budget. Six doctor runs took 7.7 to 9.4 s.
+- With the check reading only the Zero Trust organization, the recorded application and policy by ID and the tunnel configuration, ten doctor runs took 2.0 to 2.6 s. Every run reported the hostname protected and exited 0.
+- After the owner deleted the Access application and then its policy in the dashboard, Cloudflare answered 404 for both IDs. All eight doctor runs reported `ingress_access` critical with "no Access application, Access policy missing" and exited 1. `kedgr ingress apply` recreated both, and `kedgr doctor` exited 0 again.
+- `kedgr ingress status` still reported the global session as unavailable. Cloudflare's organization answer has no `session_duration` while the global session is at its default (#693).
