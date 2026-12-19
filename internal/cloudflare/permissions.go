@@ -9,8 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
+	"time"
+	"unicode/utf8"
+
+	"kedgr/internal/strictjson"
 )
 
 const (
@@ -125,28 +130,118 @@ func Permissions(dns, access bool) []Permission {
 	return perms
 }
 
-// PermissionGroups lists the complete account permission-group catalog for
-// accountID. It requires complete pagination metadata, unique valid group IDs,
-// non-empty names and explicit scope lists.
+type permissionGroupError string
+
+func (e permissionGroupError) Error() string { return string(e) }
+
+type permissionGroupCatalog struct {
+	rows []json.RawMessage
+}
+
+func (c *permissionGroupCatalog) receiveCloudflare(env envelope) error {
+	trimmed := bytes.TrimSpace(env.Result)
+	if len(trimmed) == 0 {
+		return permissionGroupError("permission-group response: missing result")
+	}
+	if !utf8.Valid(trimmed) {
+		return permissionGroupError("permission-group response: invalid UTF-8")
+	}
+	if trimmed[0] != '[' {
+		return permissionGroupError("permission-group response: result is not an array")
+	}
+	if err := strictjson.Unmarshal(trimmed, &c.rows); err != nil {
+		if errors.Is(err, strictjson.ErrRepeatedKey) {
+			return permissionGroupError("permission-group response: repeated JSON key")
+		}
+		return permissionGroupError("permission-group response: invalid result JSON")
+	}
+	if c.rows == nil {
+		return permissionGroupError("permission-group response: result is not an array")
+	}
+	return nil
+}
+
+// PermissionGroups reads the usable entries of Cloudflare's account
+// permission-group catalog in one unpaginated request. Cloudflare does not
+// paginate this endpoint and documents result_info as unreliable here, so
+// completeness is not judged from result_info; non-selectable rows and rows
+// without a name or non-blank scope are skipped.
+//
+// Safety invariant: an incomplete or filtered catalog can only make
+// ResolvePolicy refuse (a required group not found); it can never add a
+// permission, because matching is by exact name and scope and never by name
+// alone. Valid unique 32-hex IDs are still enforced across every row so ID
+// aliasing fails closed.
 func (c *Client) PermissionGroups(ctx context.Context, accountID string) ([]PermissionGroup, error) {
 	if !validResourceID(accountID) {
 		return nil, errors.New("invalid cloudflare account ID")
 	}
-	return listCloudflare(ctx, c, accountPath(accountID)+"/tokens/permission_groups", nil, func(raw json.RawMessage) (PermissionGroup, string, error) {
+	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	var catalog permissionGroupCatalog
+	if err := c.call(callCtx, http.MethodGet, accountPath(accountID)+"/tokens/permission_groups", nil, nil, &catalog); err != nil {
+		var api *APIError
+		if errors.As(err, &api) {
+			return nil, api
+		}
+		var pgErr permissionGroupError
+		if errors.As(err, &pgErr) {
+			return nil, pgErr
+		}
+		switch {
+		case errors.Is(err, errResponseTooLarge):
+			return nil, errors.New("permission-group response: response too large")
+		case errors.Is(err, errInvalidResponse):
+			return nil, errors.New("permission-group response: invalid JSON envelope")
+		case errors.Is(err, errInvalidResult):
+			return nil, errors.New("permission-group response: invalid result")
+		default:
+			return nil, errors.New("cloudflare permission-group request failed")
+		}
+	}
+
+	out := make([]PermissionGroup, 0, len(catalog.rows))
+	seen := make(map[string]bool, len(catalog.rows))
+	for i, raw := range catalog.rows {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return nil, fmt.Errorf("permission-group response: row %d: not an object", i)
+		}
 		var row struct {
-			ID     string   `json:"id"`
-			Name   string   `json:"name"`
-			Scopes []string `json:"scopes"`
+			ID           string   `json:"id"`
+			Name         string   `json:"name"`
+			Scopes       []string `json:"scopes"`
+			IsSelectable *bool    `json:"is_selectable"`
 		}
-		if err := json.Unmarshal(raw, &row); err != nil || strings.TrimSpace(row.Name) == "" || !hasValidScopes(row.Scopes) {
-			return PermissionGroup{}, "", errDiscoveryResponse
+		if err := json.Unmarshal(trimmed, &row); err != nil {
+			return nil, fmt.Errorf("permission-group response: row %d: invalid row", i)
 		}
-		return PermissionGroup{
+		if !validPermissionGroupID(row.ID) {
+			return nil, fmt.Errorf("permission-group response: row %d: invalid id", i)
+		}
+		idKey := strings.ToLower(row.ID)
+		if seen[idKey] {
+			return nil, fmt.Errorf("permission-group response: row %d: duplicate id", i)
+		}
+		seen[idKey] = true
+		if row.IsSelectable != nil && !*row.IsSelectable {
+			continue
+		}
+		if strings.TrimSpace(row.Name) == "" {
+			continue
+		}
+		scopes := nonBlankScopes(row.Scopes)
+		if len(scopes) == 0 {
+			continue
+		}
+		out = append(out, PermissionGroup{
 			ID:     row.ID,
 			Name:   row.Name,
-			Scopes: row.Scopes,
-		}, row.ID, nil
-	})
+			Scopes: scopes,
+		})
+	}
+	return out, nil
 }
 
 // ResolvePolicy resolves the required ingress permissions against Cloudflare's
@@ -229,7 +324,12 @@ func resolvePermissionGroup(perm Permission, groups []PermissionGroup, idCount m
 		matchedID = g.ID
 	}
 	if matches == 0 {
-		return "", fmt.Errorf("cloudflare permission group %q not found for scope %s", perm.Name, perm.ResourceScope)
+		usable := countUsablePermissionGroups(groups)
+		unit := "groups"
+		if usable == 1 {
+			unit = "group"
+		}
+		return "", fmt.Errorf("cloudflare permission group %q not found for scope %s (catalog had %d usable %s)", perm.Name, perm.ResourceScope, usable, unit)
 	}
 	if matches > 1 {
 		return "", fmt.Errorf("cloudflare permission group %q is ambiguous for scope %s", perm.Name, perm.ResourceScope)
@@ -456,6 +556,40 @@ func validResourceID(id string) bool {
 
 func normalizePermissionName(name string) string {
 	return strings.ToLower(strings.Join(strings.Fields(name), " "))
+}
+
+func validPermissionGroupID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func nonBlankScopes(scopes []string) []string {
+	var out []string
+	for _, s := range scopes {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func countUsablePermissionGroups(groups []PermissionGroup) int {
+	n := 0
+	for _, g := range groups {
+		if strings.TrimSpace(g.Name) != "" && hasValidScopes(g.Scopes) {
+			n++
+		}
+	}
+	return n
 }
 
 func hasValidScopes(scopes []string) bool {

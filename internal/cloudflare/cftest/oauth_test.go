@@ -749,7 +749,7 @@ func TestOAuthFakeListMetadataMatchesEachEndpoint(t *testing.T) {
 		total int
 		pages bool
 	}{
-		{"/accounts", 2, false}, {"/accounts/account-a/tokens/permission_groups", 6, false}, {"/accounts/account-a/tokens", 2, false}, {"/zones", 2, true},
+		{"/accounts", 2, false}, {"/accounts/account-a/tokens", 2, false}, {"/zones", 2, true},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			for page := 1; page <= 2; page++ {
@@ -822,6 +822,58 @@ func TestOAuthFakeControlSeedsPermissionGroups(t *testing.T) {
 	rows := resp["result"].([]any)
 	if len(rows) != 2 || rows[0].(map[string]any)["id"] != ZoneReadGroupID {
 		t.Fatalf("unexpected seeded permission groups: %v", rows)
+	}
+}
+
+func TestOAuthFakePermissionGroupsDocumentedShape(t *testing.T) {
+	f, srv := oauthFixture(t)
+	f.AddAccount("account-a", "Primary")
+	access := loginFake(t, f, srv, "grant-a")["access_token"].(string)
+
+	// Query parameters page and per_page are ignored; the full catalog is returned in one response.
+	status, resp := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/tokens/permission_groups?per_page=1&page=2", access, "")
+	if status != 200 || resp["success"] != true {
+		t.Fatalf("permission_groups failed: HTTP %d body=%v", status, resp)
+	}
+	wantInfo := map[string]any{"count": float64(1), "page": float64(1), "per_page": float64(20), "total_count": float64(2000)}
+	if !reflect.DeepEqual(resp["result_info"], wantInfo) {
+		t.Fatalf("result_info = %v, want %v", resp["result_info"], wantInfo)
+	}
+	rows := resp["result"].([]any)
+	if len(rows) != 10 {
+		t.Fatalf("got %d rows, want 10", len(rows))
+	}
+	var sawNonSelectable, sawUserScope, sawR2Scope, sawEmptyScopes bool
+	for _, raw := range rows {
+		row := raw.(map[string]any)
+		if row["category"] == nil || row["category"] == "" {
+			t.Fatalf("row missing category: %v", row)
+		}
+		sel, hasSel := row["is_selectable"].(bool)
+		if !hasSel {
+			t.Fatalf("row missing is_selectable bool: %v", row)
+		}
+		if !sel {
+			sawNonSelectable = true
+		}
+		scopes, ok := row["scopes"].([]any)
+		if !ok {
+			t.Fatalf("row missing scopes array: %v", row)
+		}
+		if len(scopes) == 0 {
+			sawEmptyScopes = true
+		}
+		for _, s := range scopes {
+			switch s {
+			case "com.cloudflare.api.user":
+				sawUserScope = true
+			case "com.cloudflare.edge.r2.bucket":
+				sawR2Scope = true
+			}
+		}
+	}
+	if !sawNonSelectable || !sawUserScope || !sawR2Scope || !sawEmptyScopes {
+		t.Fatalf("missing documented row kinds: nonSelectable=%t user=%t r2=%t emptyScopes=%t", sawNonSelectable, sawUserScope, sawR2Scope, sawEmptyScopes)
 	}
 }
 
