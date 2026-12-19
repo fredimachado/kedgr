@@ -2,6 +2,7 @@
 package relnotes
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -80,6 +81,15 @@ func Render(version, prevVersion string, prs []PR, commits []Commit) string {
 }
 
 var fenceLine = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+
+// CheckReleaseNote requires a closed, nonempty release-note block, including NONE.
+func CheckReleaseNote(body string) error {
+	notes, _ := parseBlocks(body)
+	if len(notes) == 0 {
+		return errors.New("PR body needs a nonempty, closed release-note fence; use NONE for internal changes")
+	}
+	return nil
+}
 
 func parseBlocks(body string) (notes, upgrades []string) {
 	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")

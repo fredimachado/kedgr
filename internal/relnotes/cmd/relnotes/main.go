@@ -1,4 +1,4 @@
-// Command relnotes prints release notes for a tag, or previews HEAD when run without a tag.
+// Command relnotes prints release notes for a tag, previews HEAD, or checks a PR body from stdin with -check.
 package main
 
 import (
@@ -16,11 +16,21 @@ import (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Getenv("GITHUB_REPOSITORY"), os.Stdout, os.Stderr, output))
+	os.Exit(run(os.Args[1:], os.Getenv("GITHUB_REPOSITORY"), os.Stdin, os.Stdout, os.Stderr, output))
 }
 
-func run(args []string, repo string, stdout, stderr io.Writer, output func(string, ...string) (string, error)) int {
-	notes, err := render(args, repo, output)
+func run(args []string, repo string, stdin io.Reader, stdout, stderr io.Writer, output func(string, ...string) (string, error)) int {
+	var notes string
+	var err error
+	if len(args) == 1 && args[0] == "-check" {
+		var body []byte
+		body, err = io.ReadAll(stdin)
+		if err == nil {
+			err = relnotes.CheckReleaseNote(string(body))
+		}
+	} else {
+		notes, err = render(args, repo, output)
+	}
 	if err == nil {
 		_, err = io.WriteString(stdout, notes)
 	}
@@ -35,7 +45,7 @@ var squashPR = regexp.MustCompile(` \(#([1-9][0-9]*)\)$`)
 
 func render(args []string, repo string, output func(string, ...string) (string, error)) (string, error) {
 	if len(args) > 1 {
-		return "", errors.New("usage: relnotes [tag]")
+		return "", errors.New("usage: relnotes [-check | tag]")
 	}
 	if repo == "" {
 		return "", errors.New("set GITHUB_REPOSITORY to owner/repo")

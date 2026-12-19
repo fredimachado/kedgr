@@ -37,6 +37,13 @@ grep pipelines under `pipefail`. Capture producer output before matching it.
 
 Use the `release-note` fence in the pull request template to describe what changes for operators. Cover CLI, API, manifest, or automation behavior as applicable. Use `NONE` as the entire block for internal-only changes.
 
+The separate **Release note block** check requires a closed, nonempty
+`release-note` block on every pull request. It runs on opening, body edits,
+new commits and reopening, using the release renderer's parser. Body edits
+rerun this workflow without rerunning CI. It does not join **CI result**.
+To check a body locally, pipe it to
+`go run ./internal/relnotes/cmd/relnotes -check`.
+
 Use `upgrade-action` for steps operators must take. Include any required order, such as upgrading the agent before applying a manifest that requires a newer version. Both blocks accept Markdown. Close each fence and use a longer outer fence if the text contains a fenced code example.
 
 Release notes show upgrade actions first. A PR with no completed, nonempty blocks and a direct commit both appear under **Other changes**.
