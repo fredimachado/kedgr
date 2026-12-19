@@ -29,9 +29,10 @@
   agent or registry diagnostics, including preflight errors. Exercise
   version preflight with a release-stamped CLI because dev builds skip it.
 - When a secret value is stored or installed together with identifiers that
-  an operator or a provider supplied, such as an attempt ID, a secret name or
-  token metadata, refuse a value that equals, contains or is contained in any
-  of them. Those identifiers appear in state, status and diagnostics.
+  an operator or a provider supplied, such as an attempt ID or token
+  metadata, refuse a value that equals, contains or is contained in any of
+  them. Also refuse a secret name that equals or contains the value. Those
+  identifiers appear in state, status and diagnostics.
   `TestCloudflareInstallRejectsSecretInMetadataFields` checks the Cloudflare
   credential install.
 
