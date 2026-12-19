@@ -385,6 +385,10 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		if f.ownAccount(w, p[1]) && allow(w, r, http.MethodGet) {
 			f.writeVerify(w)
 		}
+	case len(p) == 4 && p[0] == "accounts" && p[2] == "tokens" && p[3] == "permission_groups":
+		if f.ownAccount(w, p[1]) && allow(w, r, http.MethodGet) {
+			writePermissionGroupsCatalog(w, defaultGroups())
+		}
 	case len(p) == 3 && p[0] == "accounts" && p[2] == "cfd_tunnel":
 		if f.ownAccount(w, p[1]) {
 			f.tunnelCollection(w, r)

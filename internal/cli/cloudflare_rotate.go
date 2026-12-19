@@ -156,6 +156,17 @@ func checkAttemptRetirementBinding(status api.CloudflareCredentialStatus, attemp
 	return nil
 }
 
+func recordedAccountGroupCount(p cloudflare.CredentialPolicy) int {
+	acctRes := "com.cloudflare.api.account." + p.AccountID
+	n := 0
+	for _, pol := range p.Policies {
+		if pol.Resource == acctRes {
+			n += len(pol.GroupIDs)
+		}
+	}
+	return n
+}
+
 func baseRotatePlan(target cloudflareTarget) cloudflarePlan {
 	plan := cloudflarePlan{
 		Action:      "rotate",
@@ -269,6 +280,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	}
 	plan.Account = acct
 
+	zoneNames := make(map[string]string, len(cur.ZoneIDs))
 	if needsDNS {
 		acctZones, zErr := opClient.Zones(ctx, cur.AccountID)
 		if zErr != nil {
@@ -278,6 +290,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		zoneSet := make(map[string]bool, len(acctZones))
 		for _, z := range acctZones {
 			zoneSet[z.ID] = true
+			zoneNames[z.ID] = z.Name
 		}
 		for _, zID := range cur.ZoneIDs {
 			if !zoneSet[zID] {
@@ -287,15 +300,58 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		}
 	}
 
-	// Step 3: Re-resolve permission-group IDs from the live catalog and reproduce the exact recorded policy.
+	// Step 3: Ensure the OAuth session holds all scopes needed for the recorded
+	// policy before fetching the filtered permission-group catalog, then
+	// re-resolve permission-group IDs and reproduce the exact recorded policy.
+	wantAccessScopes := cur.AccessPermissions || recordedAccountGroupCount(cur.Policy) > 1
+	requiredScopes := requiredCloudflareOAuthScopes(needsDNS, wantAccessScopes)
+	missingScopes := missingCloudflareScopes(grant.Scopes, requiredScopes)
+	authorizedAdditional := false
+	if len(missingScopes) > 0 {
+		if !cloudflareCanIncrementalAuthorize(f, out) {
+			recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", wantConfirm, missingScopes)
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", recovery, cloudflareOutcome{}), scopeErr
+		}
+		fmt.Fprintf(out, "Rotate managed Cloudflare credential for %s:\n", wantConfirm)
+		fmt.Fprintf(out, "  Account:  %s (%s)\n", acct.ID, acct.Name)
+		fmt.Fprintf(out, "  Secret:   %s\n", st.SecretName)
+		fmt.Fprintf(out, "  Current:  %s (%s)\n", cur.ID, cur.Name)
+		if len(cur.ZoneIDs) > 0 {
+			fmt.Fprintf(out, "  Zones:    %s\n", strings.Join(cur.ZoneIDs, ", "))
+		}
+		fmt.Fprintf(out, "Additional Cloudflare consent is required. Sign-in permissions (%s) are needed to read the permission catalog.\n", strings.Join(missingScopes, ", "))
+		yes, cErr := cloudflareConfirmFunc(ctx, out, "Authorize additional Cloudflare permissions? [y/N] ", wantConfirm)
+		if cErr != nil {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unconfirmed", "", cloudflareOutcome{}), cErr
+		}
+		if !yes {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unconfirmed", "", cloudflareOutcome{}),
+				errors.New("Cloudflare rotation cancelled") //nolint:staticcheck // Cloudflare is a proper name.
+		}
+		if authErr := authorizeAdditionalCloudflareScopes(ctx, mgr, grant.Scopes, missingScopes, f, out, errout); authErr != nil {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "run kedgr cloudflare rotate --context "+wantConfirm+" again to authorize the required permissions", cloudflareOutcome{}), authErr
+		}
+		grant, err = mgr.Access(ctx)
+		if err != nil {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "failed", "", cloudflareOutcome{}), errors.New(cloudflareIncompleteSessionMessage(err))
+		}
+		secrets = append(secrets, grant.AccessToken)
+		if stillMissing := missingCloudflareScopes(grant.Scopes, requiredScopes); len(stillMissing) > 0 {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "authorize the missing Cloudflare scopes ("+strings.Join(stillMissing, ", ")+") and retry", cloudflareOutcome{}),
+				fmt.Errorf("Cloudflare session is still missing required permissions (%s)", strings.Join(stillMissing, ", ")) //nolint:staticcheck // Cloudflare is a proper name.
+		}
+		opClient = cloudflareAPIClient(rt, grant.AccessToken)
+		authorizedAdditional = true
+	}
+
 	groups, err := opClient.PermissionGroups(ctx, cur.AccountID)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "failed", "", cloudflareOutcome{}),
 			errors.New(redactCloudflareText("Cloudflare permission-group lookup failed: "+err.Error(), secrets...))
 	}
 	needsAccess := cur.Policy.HasAccessPermissions(groups)
-	requiredScopes := requiredCloudflareOAuthScopes(needsDNS, needsAccess)
-	missingScopes := missingCloudflareScopes(grant.Scopes, requiredScopes)
+	requiredScopes = requiredCloudflareOAuthScopes(needsDNS, needsAccess)
+	missingScopes = missingCloudflareScopes(grant.Scopes, requiredScopes)
 	reproduced, err := cloudflare.ResolvePolicy(cur.AccountID, cloudflare.Requirements{
 		DNS:     needsDNS,
 		Access:  needsAccess,
@@ -319,11 +375,12 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	}
 
 	// Step 4: Show intended replacement and confirm.
-	if f.confirm == "" {
-		if f.asJSON {
-			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unconfirmed", "pass --confirm "+wantConfirm, cloudflareOutcome{}),
-				fmt.Errorf("noninteractive rotation requires --confirm %s", wantConfirm)
-		}
+	groupNames := make(map[string]string, len(groups))
+	for _, g := range groups {
+		groupNames[g.ID] = g.Name
+	}
+	resolvedGrants, _ := splitFreshGrants(formatPolicyGrants(reproduced, groupNames, zoneNames), nil)
+	writeRotatePreview := func() {
 		fmt.Fprintf(out, "Rotate managed Cloudflare credential for %s:\n", wantConfirm)
 		fmt.Fprintf(out, "  Account:  %s (%s)\n", acct.ID, acct.Name)
 		fmt.Fprintf(out, "  Secret:   %s\n", st.SecretName)
@@ -331,10 +388,23 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		if len(cur.ZoneIDs) > 0 {
 			fmt.Fprintf(out, "  Zones:    %s\n", strings.Join(cur.ZoneIDs, ", "))
 		}
+		if len(resolvedGrants) > 0 {
+			fmt.Fprintln(out, "  Policy:")
+			for _, item := range resolvedGrants {
+				fmt.Fprintf(out, "    %s\n", item)
+			}
+		}
 		fmt.Fprintln(out, "  Expiry:   No scheduled expiry")
 		if len(missingScopes) > 0 {
 			fmt.Fprintln(out, "Additional Cloudflare consent is required.")
 		}
+	}
+	if f.confirm == "" {
+		if f.asJSON {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unconfirmed", "pass --confirm "+wantConfirm, cloudflareOutcome{}),
+				fmt.Errorf("noninteractive rotation requires --confirm %s", wantConfirm)
+		}
+		writeRotatePreview()
 		prompt := fmt.Sprintf("Create replacement credential and retire %s for %s? [y/N] ", cur.ID, wantConfirm)
 		yes, cErr := cloudflareConfirmFunc(ctx, out, prompt, wantConfirm)
 		if cErr != nil {
@@ -344,6 +414,8 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unconfirmed", "", cloudflareOutcome{}),
 				errors.New("Cloudflare rotation cancelled") //nolint:staticcheck // Cloudflare is a proper name.
 		}
+	} else if authorizedAdditional && !f.asJSON {
+		writeRotatePreview()
 	}
 
 	// Re-read target identity, admin scope, and credential state after confirmation; refuse drift.

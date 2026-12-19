@@ -405,15 +405,11 @@ func TestOAuthFakeChildLifecycleAndPagedInventory(t *testing.T) {
 		t.Fatal("delegated subzone missing from page")
 	}
 	_, body = oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/tokens/permission_groups", access, "")
-	homonyms := 0
 	for _, item := range body["result"].([]any) {
 		g := item.(map[string]any)
 		if g["name"] == "Access: Apps and Policies Write" {
-			homonyms++
+			t.Fatal("Access homonyms should be filtered when grant lacks access.write")
 		}
-	}
-	if homonyms != 2 {
-		t.Fatal("permission scope homonyms missing")
 	}
 	if body["result_info"] == nil {
 		t.Fatal("permission groups omitted Cloudflare pagination metadata")
@@ -828,10 +824,34 @@ func TestOAuthFakeControlSeedsPermissionGroups(t *testing.T) {
 func TestOAuthFakePermissionGroupsDocumentedShape(t *testing.T) {
 	f, srv := oauthFixture(t)
 	f.AddAccount("account-a", "Primary")
-	access := loginFake(t, f, srv, "grant-a")["access_token"].(string)
 
+	// With standard DNS scopes (no Access scopes), Access groups are filtered out
+	// while Tunnel, DNS, Zone Read, and unmapped groups remain visible.
+	dnsAccess := loginFake(t, f, srv, "grant-a")["access_token"].(string)
+	status, dnsResp := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/tokens/permission_groups?per_page=1&page=2", dnsAccess, "")
+	if status != 200 || dnsResp["success"] != true {
+		t.Fatalf("permission_groups (dns) failed: HTTP %d body=%v", status, dnsResp)
+	}
+	dnsRows := dnsResp["result"].([]any)
+	if len(dnsRows) != 7 {
+		t.Fatalf("dns grant got %d rows, want 7 (3 Access groups filtered)", len(dnsRows))
+	}
+	for _, raw := range dnsRows {
+		name, _ := raw.(map[string]any)["name"].(string)
+		if strings.HasPrefix(name, "Access:") {
+			t.Fatalf("dns grant unexpectedly saw Access group %q", name)
+		}
+	}
+
+	// With Access scopes granted, all 10 catalog rows (including both Access homonyms) are returned.
+	allScopes := []string{"account-settings.read", "zone.read", "account-api-tokens.write", "argotunnel.write", "dns.write", "access.write", "access-acct.write", "offline_access"}
+	status, tokResp := authorizeAndExchangeFake(t, f, srv, allScopes, strings.Repeat("perm-groups-verifier-", 3))
+	if status != 200 {
+		t.Fatalf("oauth exchange: status %d body=%v", status, tokResp)
+	}
+	fullAccess := tokResp["access_token"].(string)
 	// Query parameters page and per_page are ignored; the full catalog is returned in one response.
-	status, resp := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/tokens/permission_groups?per_page=1&page=2", access, "")
+	status, resp := oauthRequest(t, srv, "GET", "/client/v4/accounts/account-a/tokens/permission_groups?per_page=1&page=2", fullAccess, "")
 	if status != 200 || resp["success"] != true {
 		t.Fatalf("permission_groups failed: HTTP %d body=%v", status, resp)
 	}
@@ -844,8 +864,12 @@ func TestOAuthFakePermissionGroupsDocumentedShape(t *testing.T) {
 		t.Fatalf("got %d rows, want 10", len(rows))
 	}
 	var sawNonSelectable, sawUserScope, sawR2Scope, sawEmptyScopes bool
+	homonyms := 0
 	for _, raw := range rows {
 		row := raw.(map[string]any)
+		if row["name"] == "Access: Apps and Policies Write" {
+			homonyms++
+		}
 		if row["category"] == nil || row["category"] == "" {
 			t.Fatalf("row missing category: %v", row)
 		}
@@ -872,8 +896,23 @@ func TestOAuthFakePermissionGroupsDocumentedShape(t *testing.T) {
 			}
 		}
 	}
+	if homonyms != 2 {
+		t.Fatalf("got %d Access homonyms, want 2", homonyms)
+	}
 	if !sawNonSelectable || !sawUserScope || !sawR2Scope || !sawEmptyScopes {
 		t.Fatalf("missing documented row kinds: nonSelectable=%t user=%t r2=%t emptyScopes=%t", sawNonSelectable, sawUserScope, sawR2Scope, sawEmptyScopes)
+	}
+
+	// Manual-token callers on the legacy Fake keep the full unfiltered catalog.
+	manual := New("manual-token", "account-m")
+	manualSrv := httptest.NewServer(manual.Handler())
+	t.Cleanup(manualSrv.Close)
+	status, manualResp := oauthRequest(t, manualSrv, "GET", "/client/v4/accounts/account-m/tokens/permission_groups", "manual-token", "")
+	if status != 200 || manualResp["success"] != true {
+		t.Fatalf("manual permission_groups failed: HTTP %d body=%v", status, manualResp)
+	}
+	if got := len(manualResp["result"].([]any)); got != 10 {
+		t.Fatalf("manual caller got %d rows, want full unfiltered 10", got)
 	}
 }
 

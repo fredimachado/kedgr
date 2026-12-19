@@ -23,7 +23,7 @@ func permissionGroupsFixture(t *testing.T, change func(*http.Request, map[string
 		ClientID:    "perm-client",
 		GrantID:     "grant",
 		RedirectURI: "http://127.0.0.1:8976/callback",
-		Scopes:      []string{"account-settings.read", "zone.read", "account-api-tokens.write"},
+		Scopes:      []string{"account-settings.read", "zone.read", "account-api-tokens.write", "argotunnel.write", "dns.write", "access.write", "access-acct.write"},
 		Accounts:    []string{"account-0"},
 	}
 	return f, authenticatedOAuthFake(t, f, config, change), zoneID
