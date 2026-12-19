@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -95,15 +94,7 @@ func discoveryCLI(t *testing.T, signedIn bool) (*cftest.OAuthFake, *discoveryMem
 
 func discoveryCompleteLogin(link string, fake *cftest.OAuthFake, scopes []string) error {
 	const clientID = "000000000000000000000000000000d4"
-	if err := completeFakeStartURL(link, fake, clientID, scopes); err != nil {
-		return err
-	}
-	u, err := url.Parse(link)
-	if err != nil {
-		return err
-	}
-	fake.Configure(cftest.OAuthConfig{ClientID: clientID, GrantID: "grant-cli", RedirectURI: "http://" + u.Host + "/oauth/callback", Scopes: scopes, Accounts: []string{"account-a", "account-b"}})
-	return nil
+	return completeFakeStartURL(link, fake, clientID, scopes, "account-a", "account-b")
 }
 
 func TestCloudflareDiscoveryUsesIsolatedAPIBase(t *testing.T) {

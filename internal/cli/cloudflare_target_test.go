@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -201,21 +200,7 @@ func setupCloudflareOAuthFixture(t *testing.T, scopes []string, accounts []strin
 		_, err = mgr.Login(context.Background(), cfoauth.Authorization{
 			Scopes: scopes,
 			Start: func(link string) error {
-				if err := completeFakeStartURL(link, fake, clientID, scopes); err != nil {
-					return err
-				}
-				u, err := url.Parse(link)
-				if err != nil {
-					return err
-				}
-				fake.Configure(cftest.OAuthConfig{
-					ClientID:    clientID,
-					GrantID:     "grant-cli",
-					RedirectURI: "http://" + u.Host + "/oauth/callback",
-					Scopes:      scopes,
-					Accounts:    accounts,
-				})
-				return nil
+				return completeFakeStartURL(link, fake, clientID, scopes, accounts...)
 			},
 		})
 		if err != nil {

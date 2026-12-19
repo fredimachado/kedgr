@@ -117,15 +117,7 @@ func newCloudflareGuideFixture(t *testing.T, saved bool) *cloudflareGuideFixture
 		if err != nil {
 			return err
 		}
-		if err := completeFakeStartURL(link, f.fake, rt.ClientID, scopes); err != nil {
-			return err
-		}
-		u, err := url.Parse(link)
-		if err != nil {
-			return err
-		}
-		f.fake.Configure(cftest.OAuthConfig{ClientID: rt.ClientID, GrantID: "grant-cli", RedirectURI: "http://" + u.Host + "/oauth/callback", Scopes: scopes, Accounts: []string{"acct-shop"}})
-		return nil
+		return completeFakeStartURL(link, f.fake, rt.ClientID, scopes, "acct-shop")
 	}
 	return f
 }

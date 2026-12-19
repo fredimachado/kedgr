@@ -56,7 +56,7 @@ func extractLocalStartURL(text string) string {
 	return ""
 }
 
-func completeFakeStartURL(startURL string, fake *cftest.OAuthFake, clientID string, scopes []string) error {
+func completeFakeStartURL(startURL string, fake *cftest.OAuthFake, clientID string, scopes []string, accounts ...string) error {
 	parsed, err := url.Parse(startURL)
 	if err != nil {
 		return err
@@ -66,6 +66,7 @@ func completeFakeStartURL(startURL string, fake *cftest.OAuthFake, clientID stri
 		GrantID:     "grant-cli",
 		RedirectURI: "http://" + parsed.Host + "/oauth/callback",
 		Scopes:      scopes,
+		Accounts:    accounts,
 	})
 	hc := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error {
