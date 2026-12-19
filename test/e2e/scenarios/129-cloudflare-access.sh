@@ -273,9 +273,9 @@ chmod 600 "$RUN/agent.json.new" || die 'set agent config permissions'
 mv -f "$RUN/agent.json.new" "$RUN/agent.json" || die 'install agent config'
 start_agent || die 'restart agent'
 manifest | write_manifest || die 'write protected manifest'
-# 0. The installed CLI validates the unreleased keys and session endpoints without contacting the agent.
+# 0. The installed CLI validates the Access keys and session endpoints without contacting the agent.
 out=$("$BIN" docs ingress 2>&1) || die 'read the generated Access reference' "$out"
-for key in cloudflare.access.login cloudflare.access.session cloudflare.access.policies 'Not in a release yet'; do
+for key in cloudflare.access.login cloudflare.access.session cloudflare.access.policies 'Needs 3.2.0-rc.2 or later'; do
   expect_contains "the reference names $key" "$out" "$key"
 done
 for session in 0s 720h 720h1ns; do

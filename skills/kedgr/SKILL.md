@@ -252,15 +252,15 @@ highlighted context's directory or `unlinked`; `c` on a dashboard returns to it.
 
 ## Writing the manifest
 
-Cloudflare Access keys are unreleased. Do not add them to manifests used by
-released CLIs or agents. On a build that supports them, define
+Cloudflare Access keys need a CLI and agent of v3.2.0-rc.2 or later; older
+binaries refuse them. Define
 `ingress.cloudflare.access` with `login: [onetimepin]`, optional `session`
 and nonempty `policies`. Each policy's `emails` and `email_domains` are a
 union, with at least one include. An image role's `access: <policy>` covers
 all its hostnames; a Compose hostname entry selects its own policy. Omit the
 reference for public access. Empty references are errors. Session defaults
 to `168h`, accepts `0s` through `720h` and does not change the global session.
-Use the guide's complete unreleased examples and `kedgr docs ingress`.
+Use the guide's complete Access examples and `kedgr docs ingress`.
 Zero Trust must already have a team domain. Both manual tokens entered with
 `secret set` and managed credentials from `kedgr cloudflare connect` need both
 account-wide Access Edit permission groups even with `dns: false` (standalone

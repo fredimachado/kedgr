@@ -2838,9 +2838,9 @@ After that, **a deploy keeps that app's routes in step**. Publication follows th
 
 #### What Kedgr creates
 
-Access protection is unreleased. Use the following examples only with a CLI
-and agent built from the unreleased branch. They are complete manifests,
-separate from the released examples above.
+Access protection needs a CLI and agent of v3.2.0-rc.2 or later. Older
+binaries refuse these keys. The following examples are complete manifests,
+separate from the examples above.
 
 <!-- access-example: image -->
 ```yaml
@@ -4998,7 +4998,7 @@ The manifest is `kedgr.yml` plus `kedgr.<env>.yml`. Unknown keys are errors. "Re
 
 | Key | Applies to | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `hostnames[].access` | compose | name | none | A policy from `ingress.cloudflare.access.policies` protecting this Compose hostname. Omit for public access; an empty reference is invalid. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `hostnames[].access` | compose | name | none | A policy from `ingress.cloudflare.access.policies` protecting this Compose hostname. Omit for public access; an empty reference is invalid. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
 | `kind` | both | string | required | The kind of app: an image app runs as Swarm services, a Compose app as a Docker Compose project. One of `image`, `compose`. |
 | `image` | image | string | required | The image's repository, with no tag or digest. |
 | `roles` | image | map | required | The app's roles, by name, at least one. A role is a set of containers that run the image with a command, replicas and health check of its own. |
@@ -5040,7 +5040,7 @@ Roles belong to image apps.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `access` | name | none | A policy from `ingress.cloudflare.access.policies` protecting every hostname of this role. Requires role hostnames. Omit for public access; an empty reference is invalid. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `access` | name | none | A policy from `ingress.cloudflare.access.policies` protecting every hostname of this role. Requires role hostnames. Omit for public access; an empty reference is invalid. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
 | `service` | name | `<project>-<environment>-<app>-<role>` | The name of the role's Swarm service. Set it to adopt an existing service. |
 | `command` | list | the image's | The container's command, as a list. |
 | `entrypoint` | list | the image's | The container's entrypoint, as a list. `command` is passed to it as arguments. Needs 0.2.0 or later: set `min_version` to at least 0.2.0. |
@@ -5193,17 +5193,17 @@ A probe has exactly one of `http`, `tcp` and `service`.
 
 #### `ingress`
 
-Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`. Access keys are unreleased. Omission of `access` means public; removing it can make a hostname public. See the managed-ingress guide for adoption, takeover and cleanup.
+Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`. Access keys need 3.2.0-rc.2 or later. Omission of `access` means public; removing it can make a hostname public. See the managed-ingress guide for adoption, takeover and cleanup.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `cloudflare.access` | map | none | Cloudflare Access protection for hostname policy references. Requires a Zero Trust account with one-time PIN login. Not in a release yet: `min_version` can name the release that ships it once it is out. |
-| `cloudflare.access.login` | list | required | The login methods: exactly `[onetimepin]`. Not in a release yet: `min_version` can name the release that ships it once it is out. |
-| `cloudflare.access.session` | duration | `168h` | Application session duration from `0s` through `720h`, inclusive. Uses Go duration units, including compound durations. Kedgr does not change the global session; ingress status reports when it is shorter. Not in a release yet: `min_version` can name the release that ships it once it is out. |
-| `cloudflare.access.policies` | map | required | Named reusable allow policies, created on first use by a deployed protected hostname. At least one policy is required. Matching unmarked policies are adopted read-only. Not in a release yet: `min_version` can name the release that ships it once it is out. |
-| `cloudflare.access.policies.<name>` | map | none | One allow policy. At least one email or email domain is required; the lists form a union. Not in a release yet: `min_version` can name the release that ships it once it is out. |
-| `cloudflare.access.policies.<name>.emails` | list | none | Bare email addresses, without display names, comments or whitespace. Domains ignore case; mailbox local parts retain case. No duplicate addresses. Not in a release yet: `min_version` can name the release that ships it once it is out. |
-| `cloudflare.access.policies.<name>.email_domains` | list | none | Email domains, without wildcards, URLs or an `@` prefix. Domains ignore case and must not repeat. Not in a release yet: `min_version` can name the release that ships it once it is out. |
+| `cloudflare.access` | map | none | Cloudflare Access protection for hostname policy references. Requires a Zero Trust account with one-time PIN login. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
+| `cloudflare.access.login` | list | required | The login methods: exactly `[onetimepin]`. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
+| `cloudflare.access.session` | duration | `168h` | Application session duration from `0s` through `720h`, inclusive. Uses Go duration units, including compound durations. Kedgr does not change the global session; ingress status reports when it is shorter. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
+| `cloudflare.access.policies` | map | required | Named reusable allow policies, created on first use by a deployed protected hostname. At least one policy is required. Matching unmarked policies are adopted read-only. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
+| `cloudflare.access.policies.<name>` | map | none | One allow policy. At least one email or email domain is required; the lists form a union. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
+| `cloudflare.access.policies.<name>.emails` | list | none | Bare email addresses, without display names, comments or whitespace. Domains ignore case; mailbox local parts retain case. No duplicate addresses. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
+| `cloudflare.access.policies.<name>.email_domains` | list | none | Email domains, without wildcards, URLs or an `@` prefix. Domains ignore case and must not repeat. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
 | `cloudflare` | map | required | Managed ingress: Kedgr owns the tunnel, the connector that runs on the server, the hostname routes and the DNS records. |
 | `cloudflare.account_id` | string | required | The Cloudflare account that owns the tunnel. |
 | `cloudflare.api_token_secret` | secret name | required | The secret that holds the Cloudflare API token. |

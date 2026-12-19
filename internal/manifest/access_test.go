@@ -287,17 +287,22 @@ func TestAccessKeysAndSchemas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const since = "3.2.0-rc.2"
 	for _, path := range paths {
 		key, ok := keyAt(path)
-		if !ok || key.Since != "unreleased" {
-			t.Errorf("%s missing or lacks unreleased: %+v", path, key)
+		if !ok {
+			t.Errorf("%s missing: %+v", path, key)
+			continue
+		}
+		if key.Since != since {
+			t.Errorf("%s Since = %q, want %q", path, key.Since, since)
 			continue
 		}
 		ref, err := ReferenceText(key.Section)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(strings.Join(strings.Fields(ref), " "), "Not in a release yet") {
+		if !strings.Contains(strings.Join(strings.Fields(ref), " "), "Needs 3.2.0-rc.2 or later") {
 			t.Errorf("CLI reference lacks release guidance for %s", path)
 		}
 		if !strings.Contains(string(guide), key.Description) {
