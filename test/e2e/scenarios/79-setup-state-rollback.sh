@@ -51,48 +51,28 @@ cat "$build_dir/query.inc" >> "$build_dir/schema-query.go"
 
 build_candidate() {
   local schema=$1
-  python3 - "$SRC" "$build_dir" "$schema" <<'PY'
+  python3 - "$SRC" "$build_dir" "$schema" "$REPO/test/e2e/tests/scenario-overlays.json" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 src, build = map(Path, sys.argv[1:3])
 schema = sys.argv[3]
-cli = src / "internal/cli/cli.go"
-text = cli.read_text(encoding="utf-8")
-anchor = "\t\tgo collector.Run(ctx)\n"
-assert text.count(anchor) == 1
-injection = '''
-        if len(f.Environments) != 2 {
-            return 1
-        }
-        v, err := fixtureSchema(f.Cluster.StateDir + "/state.db")
-        if err != nil || v != SCHEMA {
-            return 1
-        }
-        marker := fmt.Sprintf("state-rollback cluster=%d", v)
-        for _, h := range f.Environments {
-            v, err := fixtureSchema(h.StateDir + "/state.db")
-            if err != nil || v != SCHEMA {
-                return 1
-            }
-            marker += fmt.Sprintf(" %s/%s=%d", h.Project, h.Environment, v)
-        }
-        fmt.Fprintln(errout, marker)
-        return 79
-'''.replace("SCHEMA", schema)
-injection = '\t\tif f.Listen != "" {\n' + injection + '\t\t}\n'
-patched = build / "cli-current.go"
-patched.write_text(text.replace('import (\n', 'import (\n\t"database/sql"\n', 1)
-                   .replace(anchor, injection + anchor) + (build / "query.inc").read_text(encoding="utf-8"), encoding="utf-8")
-replace = {str(cli): str(patched)}
-schema_file = src / "internal/state/schema.go"
-text = schema_file.read_text(encoding="utf-8")
-anchor = "\n}\n\nconst schemaVersion"
-assert text.count(anchor) == 1
-patched = build / "schema-current.go"
-patched.write_text(text.replace(anchor, "\n\t" + schema + ": {}," + anchor), encoding="utf-8")
-replace[str(schema_file)] = str(patched)
+changes_by_source = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8"))["79-setup-state-rollback"]
+replace = {}
+for name, changes in changes_by_source.items():
+    source = src / name
+    text = source.read_text(encoding="utf-8")
+    for change in changes:
+        before = change["before"]
+        after = change["after"].replace("@SCHEMA@", schema)
+        assert text.count(before) == 1, before
+        text = text.replace(before, after, 1)
+    if name == "internal/cli/cli.go":
+        text += (build / "query.inc").read_text(encoding="utf-8")
+    patched = build / (Path(name).stem + "-current.go")
+    patched.write_text(text, encoding="utf-8")
+    replace[str(source)] = str(patched)
 (build / "overlay-current.json").write_text(json.dumps({"Replace": replace}), encoding="utf-8")
 PY
   (cd "$SRC" && CGO_ENABLED=0 "$GO" build -buildvcs=false -overlay "$build_dir/overlay-current.json" \

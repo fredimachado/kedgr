@@ -3,6 +3,7 @@
 
 from collections import defaultdict
 from pathlib import Path
+import json
 import re
 import shlex
 import sys
@@ -70,6 +71,29 @@ root = Path(__file__).resolve().parents[3]
 directory = root / "test/e2e"
 scenarios = sorted((directory / "scenarios").glob("*.sh"))
 errors = []
+overlay_path = directory / "tests/scenario-overlays.json"
+overlay_source = overlay_path.read_text(encoding="utf-8")
+try:
+    overlays = json.loads(overlay_source)
+except json.JSONDecodeError as error:
+    errors.append(f"test/e2e/tests/scenario-overlays.json:{error.lineno}: {error.msg}")
+    overlays = {}
+offset = 0
+for scenario, sources in overlays.items():
+    for name, changes in sources.items():
+        try:
+            source = (root / name).read_text(encoding="utf-8")
+        except OSError as error:
+            errors.append(f"test/e2e/tests/scenario-overlays.json:1: {scenario}: cannot read {name}: {error}")
+            source = ""
+        for change in changes:
+            before = change["before"]
+            offset = overlay_source.index('"before":', offset)
+            number = overlay_source.count("\n", 0, offset) + 1
+            offset += len('"before":')
+            count = source.count(before)
+            if count != 1:
+                errors.append(f"test/e2e/tests/scenario-overlays.json:{number}: {scenario}: {name} overlay anchor occurs {count} times, expected 1: {before!r}")
 for path in sorted(directory.glob("*.sh")) + sorted((directory / "tests").glob("*.sh")) + scenarios:
     for number in early_readers(path.read_text(encoding="utf-8")):
         errors.append(f"{path.relative_to(root).as_posix()}:{number}: pipe into early-exiting reader under pipefail; capture output or consume the full input")
@@ -137,4 +161,4 @@ for key in sorted(observed.keys() | exceptions.keys()):
 if errors:
     print("\n".join(errors), file=sys.stderr)
     sys.exit(1)
-print("Scenario IDs, durations, reviewed sleeps, fixture volumes, and pipefail checks match.")
+print("Scenario IDs, durations, reviewed sleeps, fixture volumes, pipefail, and overlay anchors match.")

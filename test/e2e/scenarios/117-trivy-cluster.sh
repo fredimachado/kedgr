@@ -15,43 +15,24 @@ export HOME="$FS_HOME"
 TRIVY_LABEL=117-trivy-cluster
 trivy_monitor_overlay() {
   # Only this fixture records completed Trivy monitor runs; production stays unchanged.
-  python3 - "$@" <<'PYMONITOR' || return 1
+  python3 - "$@" "$REPO/test/e2e/tests/scenario-overlays.json" <<'PYMONITOR' || return 1
 import json
 from pathlib import Path
 import sys
-src, dest = map(Path, sys.argv[1:])
-source = src / "internal/monitor/monitor.go"
-text = source.read_text(encoding="utf-8")
-changes = {
-    '"errors"': '"encoding/json"\n\t"errors"\n\t"os"\n\t"strings"',
-    '"kedgr/internal/state"': '"kedgr/internal/state"\n\t"kedgr/internal/trivy"',
-    '\tres := m.execute(ctx, check)': '''\tvar evaluatedAt time.Time
-\tif strings.HasPrefix(t.name, "trivy:") {
-\t\tevaluatedAt = trivy.Now()
-\t}
-\tres := m.execute(ctx, check)''',
-    '\t\tm.notify(ctx, t, now, changes)\n': '''\t\tm.notify(ctx, t, now, changes)
-\t\tif !evaluatedAt.IsZero() {
-\t\t\tf, err := os.OpenFile("/var/lib/kedgr-faketrivy/monitor.jsonl", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
-\t\t\tif err != nil { panic(err) }
-\t\t\terr = json.NewEncoder(f).Encode(map[string]string{
-\t\t\t\t"name": t.name, "at": evaluatedAt.UTC().Format(time.RFC3339),
-\t\t\t\t"state": res.State, "detail": res.Detail,
-\t\t\t})
-\t\t\tcloseErr := f.Close()
-\t\t\tif err != nil { panic(err) }
-\t\t\tif closeErr != nil { panic(closeErr) }
-\t\t}
-''',
-}
-for before, after in changes.items():
-    assert text.count(before) == 1, before
-    text = text.replace(before, after)
-target = dest / "monitor.go"
-target.write_text(text, encoding="utf-8")
+src, dest = map(Path, sys.argv[1:3])
+changes_by_source = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))["117-trivy-cluster"]
 path = dest / "overlay.json"
 overlay = json.loads(path.read_text(encoding="utf-8"))
-overlay["Replace"][str(source)] = str(target)
+for name, changes in changes_by_source.items():
+    source = src / name
+    text = source.read_text(encoding="utf-8")
+    for change in changes:
+        before, after = change["before"], change["after"]
+        assert text.count(before) == 1, before
+        text = text.replace(before, after, 1)
+    target = dest / Path(name).name
+    target.write_text(text, encoding="utf-8")
+    overlay["Replace"][str(source)] = str(target)
 path.write_text(json.dumps(overlay), encoding="utf-8")
 PYMONITOR
 }
