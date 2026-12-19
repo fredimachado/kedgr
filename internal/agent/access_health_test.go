@@ -652,13 +652,30 @@ func TestAccessMonitorAlertsAndRecovers(t *testing.T) {
 			alerts[0].Detail != "api.example.com: no Access application" {
 			t.Fatalf("alerts after the deletion %+v", alerts)
 		}
+		beforeDoctor, ok := f.storedAccess()
+		if !ok || beforeDoctor.State != monitor.Critical || beforeDoctor.Incident.State != monitor.Critical {
+			t.Fatalf("stored state after deletion %+v (present %v)", beforeDoctor, ok)
+		}
+		if _, ok := f.doctorCheck(); !ok {
+			t.Fatal("doctor omitted ingress_access after deletion")
+		}
+		if afterDoctor, ok := f.storedAccess(); !ok || !reflect.DeepEqual(afterDoctor, beforeDoctor) {
+			t.Fatalf("doctor changed stored state from %+v to %+v", beforeDoctor, afterDoctor)
+		}
 
 		f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/", http.StatusInternalServerError)
 		if alerts := f.evaluate(); len(alerts) != 0 {
 			t.Fatalf("alerts while Cloudflare is unavailable %+v", alerts)
 		}
-		if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.NotifiedState != monitor.Critical {
-			t.Fatalf("stored state while Cloudflare is unavailable %+v", stored)
+		beforeDoctor, ok = f.storedAccess()
+		if !ok || beforeDoctor.State != monitor.Unknown || beforeDoctor.Incident.State != monitor.Critical || beforeDoctor.NotifiedState != monitor.Critical {
+			t.Fatalf("stored state while Cloudflare is unavailable %+v", beforeDoctor)
+		}
+		if _, ok := f.doctorCheck(); !ok {
+			t.Fatal("doctor omitted ingress_access while Cloudflare is unavailable")
+		}
+		if afterDoctor, ok := f.storedAccess(); !ok || !reflect.DeepEqual(afterDoctor, beforeDoctor) {
+			t.Fatalf("doctor changed stored state during outage from %+v to %+v", beforeDoctor, afterDoctor)
 		}
 
 		f.cf.ClearFailures()
@@ -668,7 +685,8 @@ func TestAccessMonitorAlertsAndRecovers(t *testing.T) {
 		if alerts := f.evaluate(); len(alerts) != 0 {
 			t.Fatalf("alerts while the policy detail is incomplete %+v", alerts)
 		}
-		if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.Detail != "incomplete Access policy detail" || stored.NotifiedState != monitor.Critical {
+		if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.Detail != "incomplete Access policy detail" ||
+			stored.Incident.State != monitor.Critical || stored.NotifiedState != monitor.Critical {
 			t.Fatalf("stored state while the policy detail is incomplete %+v", stored)
 		}
 
@@ -676,6 +694,16 @@ func TestAccessMonitorAlertsAndRecovers(t *testing.T) {
 		alerts = f.evaluate()
 		if len(alerts) != 1 || alerts[0].Name != "ingress_access" || alerts[0].State != monitor.OK {
 			t.Fatalf("alerts after the repair %+v", alerts)
+		}
+		beforeDoctor, ok = f.storedAccess()
+		if !ok || beforeDoctor.State != monitor.OK || beforeDoctor.Incident.State != "" {
+			t.Fatalf("stored state after repair %+v (present %v)", beforeDoctor, ok)
+		}
+		if _, ok := f.doctorCheck(); !ok {
+			t.Fatal("doctor omitted ingress_access after repair")
+		}
+		if afterDoctor, ok := f.storedAccess(); !ok || !reflect.DeepEqual(afterDoctor, beforeDoctor) {
+			t.Fatalf("doctor changed stored state after repair from %+v to %+v", beforeDoctor, afterDoctor)
 		}
 	})
 	t.Run("public only", func(t *testing.T) {
@@ -722,29 +750,44 @@ func TestAccessDoctorTimeout(t *testing.T) {
 
 // TestAccessHealthUnderLocks deletes a protected hostname's application while the environment is locked. A manual lock
 // (kedgr lock acquire) can last for days, so the check still judges under it; only an operation's lock, held while it may
-// be writing Access state, makes the result unknown.
+// be writing Access state, makes the result unknown. A prior confirmed critical finding stays critical during a running
+// operation.
 func TestAccessHealthUnderLocks(t *testing.T) {
 	missing := "api.example.com: no Access application"
 	for _, tc := range []struct {
 		name   string
+		setup  func(f *accessFixture)
 		lock   func(f *accessFixture)
 		doctor api.Check
 		alerts []string
 	}{
-		{"manual lock", func(f *accessFixture) {
+		{"manual lock", nil, func(f *accessFixture) {
 			if err := f.s.AcquireManual(context.Background(), state.Actor{ID: "admin"}, "ops", "freeze"); err != nil {
 				t.Fatal(err)
 			}
 		}, api.Check{Name: "ingress_access", Critical: true, Detail: missing}, []string{monitor.Critical + " " + missing}},
-		{"operation running", func(f *accessFixture) {
+		{"operation running", nil, func(f *accessFixture) {
 			if _, _, err := f.s.Admit(context.Background(), state.Admission{RequestID: "running", ActorID: "admin", Kind: "deploy", App: "api", PublicRequest: []byte(`{}`)}); err != nil {
 				t.Fatal(err)
 			}
 		}, api.Check{Name: "ingress_access", Detail: "an operation is running"}, nil},
+		{"operation running after confirmed critical", func(f *accessFixture) {
+			f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
+			if alerts := f.evaluate(); len(alerts) != 1 || alerts[0].State != monitor.Critical {
+				t.Fatalf("initial critical alerts %+v", alerts)
+			}
+		}, func(f *accessFixture) {
+			if _, _, err := f.s.Admit(context.Background(), state.Admission{RequestID: "running", ActorID: "admin", Kind: "deploy", App: "api", PublicRequest: []byte(`{}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}, api.Check{Name: "ingress_access", Critical: true, Detail: "an operation is running. Last confirmed Access failure: " + missing}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newAccessFixture(t, "api.example.com")
+				if tc.setup != nil {
+					tc.setup(f)
+				}
 				tc.lock(f)
 				f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
 				if got, ok := f.doctorCheck(); !ok || got != tc.doctor {
@@ -760,4 +803,289 @@ func TestAccessHealthUnderLocks(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestAccessDoctorKeepsMonitorFailure(t *testing.T) {
+	const (
+		healthy    = "every protected hostname has its Access application, policy and connector guard"
+		missing    = "api.example.com: no Access application"
+		unresolved = "Cloudflare Access unavailable. The monitor has an unresolved critical Access incident. Earlier details are unavailable."
+	)
+	t.Run("current stored critical", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAccessFixture(t, "api.example.com", "web.example.com")
+			f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
+			if alerts := f.evaluate(); len(alerts) != 1 || alerts[0].State != monitor.Critical || alerts[0].Detail != missing {
+				t.Fatalf("monitor alerts %+v", alerts)
+			}
+			if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Critical || stored.Detail != missing {
+				t.Fatalf("stored access %+v (present %v)", stored, ok)
+			}
+			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/", http.StatusInternalServerError)
+			got, ok := f.doctorCheck()
+			want := api.Check{Name: "ingress_access", Critical: true, Detail: "Cloudflare Access unavailable. Last confirmed Access failure: " + missing}
+			if !ok || got != want {
+				t.Fatalf("doctor ingress_access %+v (present %v), want %+v", got, ok, want)
+			}
+		})
+	})
+	t.Run("monitor has observed unknown", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAccessFixture(t, "api.example.com", "web.example.com")
+			f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
+			if alerts := f.evaluate(); len(alerts) != 1 || alerts[0].State != monitor.Critical {
+				t.Fatalf("initial critical alerts %+v", alerts)
+			}
+			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/", http.StatusInternalServerError)
+			if alerts := f.evaluate(); len(alerts) != 0 {
+				t.Fatalf("alerts during outage %+v, want none", alerts)
+			}
+			if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.Incident.State != monitor.Critical {
+				t.Fatalf("stored access during outage %+v (present %v)", stored, ok)
+			}
+			got, ok := f.doctorCheck()
+			want := api.Check{Name: "ingress_access", Critical: true, Detail: unresolved}
+			if !ok || got != want {
+				t.Fatalf("doctor ingress_access %+v (present %v), want %+v", got, ok, want)
+			}
+		})
+	})
+	t.Run("no delivery", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAccessFixture(t, "api.example.com")
+			now := time.Now().UTC()
+			if err := f.s.PutCheck(context.Background(), state.CheckState{
+				Name:     accessCheckName,
+				State:    monitor.Unknown,
+				Detail:   "Cloudflare Access unavailable",
+				Since:    now,
+				Incident: state.CheckIncident{State: monitor.Critical, Started: now, Delivered: false},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/", http.StatusInternalServerError)
+			got, ok := f.doctorCheck()
+			want := api.Check{Name: "ingress_access", Critical: true, Detail: unresolved}
+			if !ok || got != want {
+				t.Fatalf("doctor ingress_access %+v (present %v), want %+v", got, ok, want)
+			}
+		})
+	})
+	t.Run("recovery", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAccessFixture(t, "api.example.com")
+			f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
+			if alerts := f.evaluate(); len(alerts) != 1 || alerts[0].State != monitor.Critical {
+				t.Fatalf("initial critical alerts %+v", alerts)
+			}
+			f.protect("api.example.com")
+			f.writeGuards()
+			got, ok := f.doctorCheck()
+			wantOK := api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: healthy}
+			if !ok || got != wantOK {
+				t.Fatalf("doctor after repair before monitor %+v (present %v), want %+v", got, ok, wantOK)
+			}
+			if alerts := f.evaluate(); len(alerts) != 1 || alerts[0].State != monitor.OK {
+				t.Fatalf("recovery alerts %+v", alerts)
+			}
+			if stored, ok := f.storedAccess(); !ok || stored.State != monitor.OK || stored.Incident.State != "" {
+				t.Fatalf("stored access after recovery %+v (present %v)", stored, ok)
+			}
+			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/", http.StatusInternalServerError)
+			got, ok = f.doctorCheck()
+			wantWarn := api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}
+			if !ok || got != wantWarn {
+				t.Fatalf("doctor outage after recovery %+v (present %v), want %+v", got, ok, wantWarn)
+			}
+		})
+	})
+}
+
+func TestAccessDoctorTimeoutKeepsMonitorFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAccessFixture(t, "api.example.com")
+		f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
+		if alerts := f.evaluate(); len(alerts) != 1 || alerts[0].State != monitor.Critical {
+			t.Fatalf("initial critical alerts %+v", alerts)
+		}
+		overlap := make(chan struct{})
+		var met atomic.Bool
+		appPath := "/client/v4/accounts/" + accessTestAccount + "/access/apps/" + f.apps["api.example.com"].ID
+		tunnelPath := "/client/v4/accounts/" + accessTestAccount + "/cfd_tunnel/" + f.tunnel
+		f.ctrl.CloudflareHTTP = &http.Client{Transport: handlerTransport{
+			h: f.cf.Handler(),
+			before: func(r *http.Request) error {
+				switch r.URL.Path {
+				case appPath:
+					select {
+					case overlap <- struct{}{}:
+					case <-r.Context().Done():
+						return r.Context().Err()
+					}
+					<-r.Context().Done()
+					return r.Context().Err()
+				case tunnelPath:
+					select {
+					case <-overlap:
+						met.Store(true)
+						return nil
+					case <-r.Context().Done():
+						return r.Context().Err()
+					}
+				}
+				return nil
+			},
+		}}
+		start := time.Now()
+		checks := ingressDoctorChecks(context.Background(), f.ctrl)
+		if !met.Load() {
+			t.Fatal("Access app GET and tunnel status GET did not overlap")
+		}
+		if elapsed := time.Since(start); elapsed != doctorIngressTimeout {
+			t.Errorf("the ingress checks took %s, want %s", elapsed, doctorIngressTimeout)
+		}
+		want := []api.Check{
+			{Name: "ingress_tunnel", OK: true, Detail: "healthy"},
+			{Name: "ingress_access", Critical: true, Detail: "Cloudflare Access unavailable. Last confirmed Access failure: api.example.com: no Access application"},
+		}
+		if !reflect.DeepEqual(checks, want) {
+			t.Errorf("checks %+v, want %+v", checks, want)
+		}
+	})
+}
+
+func TestAccessDoctorUsesOnlyUnresolvedAccessEvidence(t *testing.T) {
+	const (
+		unavailable = "Cloudflare Access unavailable"
+		incomplete  = "incomplete Access policy detail"
+		unresolved  = unavailable + ". The monitor has an unresolved critical Access incident. Earlier details are unavailable."
+	)
+	unknown := monitor.Result{State: monitor.Unknown, Detail: unavailable}
+	for _, tc := range []struct {
+		name   string
+		result monitor.Result
+		stored []state.CheckState
+		want   api.Check
+	}{
+		{
+			name:   "absent row",
+			result: unknown,
+			want:   api.Check{Name: accessCheckName, Detail: unavailable},
+		},
+		{
+			name:   "unrelated critical row",
+			result: unknown,
+			stored: []state.CheckState{
+				{Name: "ingress_tunnel", State: monitor.Critical, Detail: "down", Incident: state.CheckIncident{State: monitor.Critical}},
+			},
+			want: api.Check{Name: accessCheckName, Detail: unavailable},
+		},
+		{
+			name:   "unrelated critical row before ok access row",
+			result: unknown,
+			stored: []state.CheckState{
+				{Name: "backup:db", State: monitor.Critical, Detail: "failed", Incident: state.CheckIncident{State: monitor.Critical}},
+				{Name: accessCheckName, State: monitor.OK, Detail: "ok"},
+			},
+			want: api.Check{Name: accessCheckName, Detail: unavailable},
+		},
+		{
+			name:   "ok row",
+			result: unknown,
+			stored: []state.CheckState{{Name: accessCheckName, State: monitor.OK, Detail: "healthy"}},
+			want:   api.Check{Name: accessCheckName, Detail: unavailable},
+		},
+		{
+			name:   "warning row",
+			result: unknown,
+			stored: []state.CheckState{{Name: accessCheckName, State: monitor.Warning, Detail: "degraded"}},
+			want:   api.Check{Name: accessCheckName, Detail: unavailable},
+		},
+		{
+			name:   "unknown without incident",
+			result: unknown,
+			stored: []state.CheckState{{Name: accessCheckName, State: monitor.Unknown, Detail: unavailable}},
+			want:   api.Check{Name: accessCheckName, Detail: unavailable},
+		},
+		{
+			name:   "stale critical NotifiedState without incident",
+			result: unknown,
+			stored: []state.CheckState{{Name: accessCheckName, State: monitor.Unknown, Detail: unavailable, NotifiedState: monitor.Critical}},
+			want:   api.Check{Name: accessCheckName, Detail: unavailable},
+		},
+		{
+			name:   "critical with empty detail",
+			result: unknown,
+			stored: []state.CheckState{{Name: accessCheckName, State: monitor.Critical}},
+			want:   api.Check{Name: accessCheckName, Critical: true, Detail: unresolved},
+		},
+		{
+			name:   "unknown with open critical incident",
+			result: unknown,
+			stored: []state.CheckState{{Name: accessCheckName, State: monitor.Unknown, Detail: "earlier unknown", Incident: state.CheckIncident{State: monitor.Critical}}},
+			want:   api.Check{Name: accessCheckName, Critical: true, Detail: unresolved},
+		},
+		{
+			name:   "fresh critical for different hostname wins",
+			result: monitor.Result{State: monitor.Critical, Detail: "web.example.com: no connector guard"},
+			stored: []state.CheckState{{Name: accessCheckName, State: monitor.Critical, Detail: "api.example.com: no Access application", Incident: state.CheckIncident{State: monitor.Critical}}},
+			want:   api.Check{Name: accessCheckName, Critical: true, Detail: "web.example.com: no connector guard"},
+		},
+		{
+			name:   "incomplete policy with earlier critical keeps both reasons",
+			result: monitor.Result{State: monitor.Unknown, Detail: incomplete},
+			stored: []state.CheckState{{Name: accessCheckName, State: monitor.Critical, Detail: "api.example.com: no Access application", Incident: state.CheckIncident{State: monitor.Critical}}},
+			want:   api.Check{Name: accessCheckName, Critical: true, Detail: incomplete + ". Last confirmed Access failure: api.example.com: no Access application"},
+		},
+		{
+			name:   "fresh ok wins over stored critical",
+			result: monitor.Result{State: monitor.OK, Detail: "healthy"},
+			stored: []state.CheckState{{Name: accessCheckName, State: monitor.Critical, Detail: "api.example.com: no Access application", Incident: state.CheckIncident{State: monitor.Critical}}},
+			want:   api.Check{Name: accessCheckName, OK: true, Critical: true, Detail: "healthy"},
+		},
+		{
+			name:   "nil history on state unavailable warns",
+			result: monitor.Result{State: monitor.Unknown, Detail: "state unavailable"},
+			want:   api.Check{Name: accessCheckName, Detail: "state unavailable"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := accessDoctorCheck(tc.result, tc.stored); got != tc.want {
+				t.Errorf("accessDoctorCheck() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("history unavailable on canceled context", func(t *testing.T) {
+		f := newAccessFixture(t, "api.example.com")
+		now := time.Now().UTC()
+		if err := f.s.PutCheck(context.Background(), state.CheckState{
+			Name:     accessCheckName,
+			State:    monitor.Critical,
+			Detail:   "api.example.com: no Access application",
+			Since:    now,
+			Incident: state.CheckIncident{State: monitor.Critical, Started: now},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		checks := ingressDoctorChecks(ctx, f.ctrl)
+		var access *api.Check
+		for i := range checks {
+			if checks[i].Name == accessCheckName {
+				access = &checks[i]
+			}
+		}
+		want := api.Check{Name: accessCheckName, Detail: "state unavailable"}
+		if access == nil || *access != want {
+			t.Fatalf("checks = %+v, want ingress_access %+v", checks, want)
+		}
+		lower := strings.ToLower(access.Detail)
+		for _, leak := range []string{"sqlite", "sql", "canceled", "context"} {
+			if strings.Contains(lower, leak) {
+				t.Errorf("detail leaked %q: %q", leak, access.Detail)
+			}
+		}
+	})
 }

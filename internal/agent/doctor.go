@@ -125,7 +125,8 @@ func lockCheck(ctx context.Context, s *state.Store, now time.Time) api.Check {
 
 // ingressDoctorChecks returns the tunnel check while managed ingress is configured, and the ingress_access check while a
 // hostname is meant to be protected. They run at once, each within doctorIngressTimeout, so Access adds nothing to the
-// doctor's budget.
+// doctor's budget. The Access goroutine snapshots stored monitor check state before reading Cloudflare so a timeout
+// still preserves an unresolved critical Access finding.
 func ingressDoctorChecks(ctx context.Context, d *deploy.Controller) []api.Check {
 	var access chan api.Check
 	if accessExpected(ctx, d.Store) {
@@ -133,7 +134,11 @@ func ingressDoctorChecks(ctx context.Context, d *deploy.Controller) []api.Check 
 		go func() {
 			actx, cancel := context.WithTimeout(ctx, doctorIngressTimeout)
 			defer cancel()
-			access <- accessDoctorCheck(accessResult(d.AccessHealth(actx)))
+			stored, err := d.Store.Checks(actx)
+			if err != nil {
+				stored = nil
+			}
+			access <- accessDoctorCheck(accessResult(d.AccessHealth(actx)), stored)
 		}()
 	}
 	var out []api.Check
@@ -149,8 +154,28 @@ func ingressDoctorChecks(ctx context.Context, d *deploy.Controller) []api.Check 
 	return out
 }
 
-// accessDoctorCheck is the doctor's form of the ingress_access result: missing protection fails the doctor, and a check
-// that could not finish is a warning.
-func accessDoctorCheck(r monitor.Result) api.Check {
-	return api.Check{Name: accessCheckName, OK: r.State == monitor.OK, Critical: r.State != monitor.Unknown, Detail: r.Detail}
+// accessDoctorCheck is the doctor's form of the ingress_access result. A fresh confirmed result wins. When the doctor
+// cannot check Access (unknown), an unresolved critical ingress_access finding or incident from stored monitor state
+// keeps the check critical so doctor fails; otherwise an unknown result warns.
+func accessDoctorCheck(r monitor.Result, stored []state.CheckState) api.Check {
+	check := api.Check{Name: accessCheckName, OK: r.State == monitor.OK, Critical: r.State != monitor.Unknown, Detail: r.Detail}
+	if r.State != monitor.Unknown {
+		return check
+	}
+	for _, prior := range stored {
+		if prior.Name != accessCheckName {
+			continue
+		}
+		switch {
+		case prior.State == monitor.Critical && prior.Detail != "":
+			check.Critical = true
+			check.Detail = r.Detail + ". Last confirmed Access failure: " + prior.Detail
+		case prior.State == monitor.Critical ||
+			prior.State == monitor.Unknown && prior.Incident.State == monitor.Critical:
+			check.Critical = true
+			check.Detail = r.Detail + ". The monitor has an unresolved critical Access incident. Earlier details are unavailable."
+		}
+		break
+	}
+	return check
 }
