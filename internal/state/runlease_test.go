@@ -184,7 +184,7 @@ func TestRecoveryKeepsTheRunLeaseOnTheOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantRunLock(t, s, "ci", op1, LockRun{Apps: 2, Done: 0})
-	if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op1, "checked by hand"); err != nil {
+	if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op1, "checked by hand", "operation failed: recovery resolution"); err != nil {
 		t.Fatal(err)
 	}
 	wantNoLock(t, s)

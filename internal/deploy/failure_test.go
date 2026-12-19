@@ -51,3 +51,37 @@ func TestFailureAnnotationPreservesVerifiedOutcome(t *testing.T) {
 		t.Fatalf("fresh failure carries deployment data: %+v", got)
 	}
 }
+
+func TestFailureReasonPrefersActionablePublicError(t *testing.T) {
+	const stepReason = "deploy failed before the rollout: role specification"
+	for _, tc := range []struct{ name, category, want string }{
+		{"missing health check", "role web/worker has no health check; set health on the role or add a HEALTHCHECK to its image", "role web/worker has no health check; set health on the role or add a HEALTHCHECK to its image"},
+		{"fixed actionable refusal", string(errCloudflareReconnect), string(errCloudflareReconnect)},
+		{"retired release", string(errReleaseRetired), string(errReleaseRetired)},
+		{"missing revert command", string(errNoRevertCommand), string(errNoRevertCommand)},
+		{"unpinned source", string(errSourceNotPinned), string(errSourceNotPinned)},
+		{"global adoption", string(errAdoptGlobalService), string(errAdoptGlobalService)},
+		{"zero replica adoption", string(errAdoptZeroReplicas), string(errAdoptZeroReplicas)},
+		{"generic public category", string(errComposeUp), stepReason},
+		{"generic public availability", string(errComposeUnavailable), stepReason},
+		{"generic ingress category", string(errIngressPublish), stepReason},
+		{"generic backup category", "backup credentials unavailable", stepReason},
+		{"generic cancellation category", errCancelled, stepReason},
+		{"paused service", string(errScaleUpdatePaused), string(errScaleUpdatePaused)},
+		{"named server", "server worker1 is unreachable", "server worker1 is unreachable"},
+		{"generic private category", "role preflight failed", stepReason},
+		{"private detail", "Docker response private sentinel", stepReason},
+		{"invalid public pattern", "role web/worker has no health check; set health on the role or add a HEALTHCHECK to its image\nprivate sentinel", stepReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := failedAt(stepDeployRoleSpec, tc.category)
+			if out.Err != tc.category || out.Reason != tc.want {
+				t.Errorf("outcome = %+v, want reason %q", out, tc.want)
+			}
+			existing := state.Outcome{Reason: "role web: task exited with code 1"}
+			if out := failedOutcomeAt(stepDeployRoleSpec, tc.category, existing); out.Reason != existing.Reason {
+				t.Errorf("richer reason overwritten: %+v", out)
+			}
+		})
+	}
+}

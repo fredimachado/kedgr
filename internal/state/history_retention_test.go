@@ -152,7 +152,7 @@ func TestRetiredRequestCannotStartAnotherOperation(t *testing.T) {
 	a := Admission{RequestID: "original", ActorID: "original-actor", Kind: "deploy", App: "api", RequestHash: [32]byte{1}, PublicRequest: []byte(`{}`)}
 	op := retentionAdmit(t, s, a)
 	retentionFinish(t, s, op, Outcome{State: "recovery_required"})
-	if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op.ID, "operator verified recovery"); err != nil {
+	if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op.ID, "operator verified recovery", "operation failed: recovery resolution"); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 6 {

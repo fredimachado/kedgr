@@ -77,26 +77,51 @@ var serverMessage = regexp.MustCompile(`^server [A-Za-z0-9][A-Za-z0-9._-]{0,252}
 
 // PublicMessage reports whether s is a refusal text that may be shown to clients.
 func PublicMessage(s string) bool {
-	switch Refusal(s) {
-	case errAccessTeam, errAccessAppsPermission, errAccessOrganizationsPermission, errManagedAccessAppsPermission, errManagedAccessOrganizationsPermission, errAccessUnavailable, errAccessConflict, errAccessUpdate, errAccessRevoke:
-		return true
-	case compensationIntents, compensationChanged, compensationUpdate, compensationHealth, compensationRemove, compensationFailed, "invalid project or network", errNoMigration, errSourceMissing, errNoRevertCommand, errSourceImage, errSourceNotPinned, errTargetMissing, errNoEarlierRelease, errRevertCompose, errReleaseRetired, errNewerRelease, errBadRevertCommand, errAdminRequired, errNotRecovering, errResolveAdmin,
-		errReplaceAdmin, errCloudflareSecret, errCloudflareToken, errCloudflareUnavailable, errCloudflareReconnect, errTunnelNotRemote, errTunnelForeign, errIngressConflict, errIngressPublish, errIngressNotConfigured, errTunnelToken, errTunnelTokenRemoval, errConnectorRemoval, errIngressState,
-		errIngressNotApplied, errIngressChanged, errConnectorReplace, errConnectorReplaceRecovery,
-		errRoleModeSwitch, errBoundService, errAdoptRoleMode, errUnitRemove,
-		"service identity changed during rollout", "service changed after verification",
-		errRunCommand, errRunTimeout, errRunCompose, errRunRoles, errRunRoleUnknown, errRunNonzero, errRuntimePreviousUpdateUnsettled, errScaleUpdatePaused, errScaleRollbackPaused,
-		errAllowRecreateAdmin, errComposeFile, errComposeNotCompose, errComposeUnavailable, errComposeFiles, errComposeConfig, errComposeNetwork, errComposeOverlay, errComposePlan, errComposeJournal, errComposeUp, errComposeReadyHold, errComposeRestart, errComposeFailed,
-		errComposeHostnameService, errComposeHostnameReplicas, errComposeHostnameNetwork, errComposeHostnameTarget, errComposeHostnameName,
-		errComposeNoFiles, errComposeSourceMissing, errComposeInterrupted, errComposeEnv, errComposeSecret, errScaleCompose, errScaleEveryServer, errScaleEveryServerRole, errExecServiceImage, errExecServices, errComposeRole, errComposeGuard,
-		errRemoveAdmin, errRemoveApp, errRemoveConnector, errRemoveNotDeployed, errRemoveInterrupted, errRemovePreflight, errRemoveOwnership, errRemoveService, errRemoveVolume, errRemoveCompose, errRemoveState, errRemoveJournal,
-		errDestroyAdmin, errDestroyConfirm, errDestroyInterrupted, errDestroyPreflight, errDestroyContainers, errDestroyImages, errDestroyState,
-		errRestoreAdmin, errRestoreArgs, errRestoreUnavailable, errRestoreFailed, errRestoreChecksum, errRestoreDecrypt, errRestoreJournal, errRestoreInterrupted, errRestoreCleaned, errRestoreCommandFailed, errRestoreExecInterrupted, errLocalChanges, "pre-deploy backup failed", "post-deploy backup failed",
-		errParkState, errParkHelper, errParkStop, errParkContainers, errParkVolumes, errParkInterrupted, errPullState, errPullImage, errPullInterrupted, errMigrateOneServer, errVolumeCreate:
+	if publicFailureCategory(s) {
 		return true
 	}
-	return composeClaimConflictMessage.MatchString(s) || dockerNameMessage.MatchString(s) || invalidComposeNameMessage.MatchString(s) || sharedComposeProjectMessage.MatchString(s) || networkNameMessage.MatchString(s) || roleHealthcheckPattern.MatchString(s) || s == errCancelled || backup.PublicRefusal(s) || runTimedOut.MatchString(s) || composeMessage.MatchString(s) || keepChangedMessage.MatchString(s) || secretMessage.MatchString(s) ||
+	switch Refusal(s) {
+	case errAccessTeam, errAccessAppsPermission, errAccessOrganizationsPermission, errManagedAccessAppsPermission, errManagedAccessOrganizationsPermission:
+		return true
+	case "invalid project or network", errNoMigration, errNoRevertCommand, errSourceNotPinned, errRevertCompose, errReleaseRetired, errNewerRelease, errBadRevertCommand, errAdminRequired, errNotRecovering, errResolveAdmin,
+		errReplaceAdmin, errCloudflareReconnect, errTunnelNotRemote, errTunnelForeign, errIngressNotConfigured,
+		errIngressNotApplied, errIngressChanged, errRoleModeSwitch, errAdoptRoleMode,
+		errRunCommand, errRunTimeout, errRunCompose, errRunRoles, errRunRoleUnknown, errScaleUpdatePaused, errScaleRollbackPaused,
+		errAllowRecreateAdmin, errComposeFile, errComposeNotCompose,
+		errComposeHostnameService, errComposeHostnameReplicas, errComposeHostnameNetwork, errComposeHostnameTarget, errComposeHostnameName,
+		errComposeNoFiles, errComposeInterrupted, errComposeEnv, errComposeSecret, errScaleCompose, errScaleEveryServer, errScaleEveryServerRole, errExecServiceImage, errExecServices, errComposeRole, errComposeGuard,
+		errRemoveAdmin, errRemoveApp, errRemoveConnector, errRemoveNotDeployed, errRemoveInterrupted,
+		errDestroyAdmin, errDestroyConfirm, errDestroyInterrupted,
+		errRestoreAdmin, errRestoreArgs, errRestoreInterrupted, errRestoreExecInterrupted, errLocalChanges,
+		errParkInterrupted, errPullInterrupted, errMigrateOneServer:
+		return true
+	}
+	return composeClaimConflictMessage.MatchString(s) || dockerNameMessage.MatchString(s) || invalidComposeNameMessage.MatchString(s) || sharedComposeProjectMessage.MatchString(s) || networkNameMessage.MatchString(s) || roleHealthcheckPattern.MatchString(s) || backup.PublicRefusal(s) || runTimedOut.MatchString(s) || composeMessage.MatchString(s) || keepChangedMessage.MatchString(s) || secretMessage.MatchString(s) ||
 		serverMessage.MatchString(s) || placementRefusal(Refusal(s)) || adoptionRefusal(Refusal(s)) || retainedVolumeMessage.MatchString(s) || retainedVolumeInUseMessage.MatchString(s)
+}
+
+// Public failure categories identify an external failure, rather than a refusal
+// that tells the operator which input or resource to repair. Keep the step for these.
+func publicFailureCategory(s string) bool {
+	switch Refusal(s) {
+	case compensationIntents, compensationChanged, compensationUpdate, compensationHealth, compensationRemove, compensationFailed, errCancelled,
+		errAccessUnavailable, errAccessConflict, errAccessUpdate, errAccessRevoke,
+		errSourceMissing, errSourceImage, errTargetMissing, errNoEarlierRelease,
+		errCloudflareSecret, errCloudflareToken, errCloudflareUnavailable, errIngressConflict, errIngressPublish,
+		errTunnelToken, errTunnelTokenRemoval, errConnectorRemoval, errIngressState, errConnectorReplace, errConnectorReplaceRecovery,
+		errBoundService, errUnitRemove, "service identity changed during rollout", "service changed after verification",
+		errRunNonzero, errRuntimePreviousUpdateUnsettled,
+		errComposeUnavailable, errComposeFiles, errComposeConfig, errComposeNetwork, errComposeOverlay, errComposePlan, errComposeJournal,
+		errComposeUp, errComposeReadyHold, errComposeRestart, errComposeFailed, errComposeSourceMissing,
+		errRemovePreflight, errRemoveOwnership, errRemoveService, errRemoveVolume, errRemoveCompose, errRemoveState, errRemoveJournal,
+		errDestroyPreflight, errDestroyContainers, errDestroyImages, errDestroyState,
+		errRestoreUnavailable, errRestoreFailed, errRestoreChecksum, errRestoreDecrypt, errRestoreJournal, errRestoreCleaned, errRestoreCommandFailed,
+		"pre-deploy backup failed", "post-deploy backup failed",
+		errParkState, errParkHelper, errParkStop, errParkContainers, errParkVolumes, errPullState, errPullImage, errVolumeCreate,
+		Refusal(backup.ErrCredentials), Refusal(backup.ErrStorage), Refusal(backup.ErrNotFound), Refusal(backup.ErrInvalidSidecar), Refusal(backup.ErrCommands), Refusal(backup.ErrBackupKey):
+		return true
+	}
+	return false
 }
 
 var errRevertMismatch = errors.New("schema revert did not reach target")

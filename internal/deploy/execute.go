@@ -157,7 +157,7 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 	if err != nil {
 		c.recordPreflight(ctx, op.ID, "deployment plan", err)
 		if req.Adopt {
-			applyAdoptionRefusal(&outcome, err)
+			applyAdoptionRefusal(&outcome, stepDeployPlan, err)
 			return
 		}
 		// A secret the app reads but the agent does not hold is named, so the operator knows what to set.

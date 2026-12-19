@@ -403,11 +403,15 @@ func failedAt(step failureStep, category string) state.Outcome {
 }
 
 // A failure after the release barrier keeps its verified release and settings.
-// Evidence can supply a richer public reason than the fixed step fallback.
+// Evidence or an actionable public refusal takes precedence over the fixed step fallback.
 func failedOutcomeAt(step failureStep, category string, out state.Outcome) state.Outcome {
 	out.State, out.Err = "failed", category
 	if out.Reason == "" {
-		out.Reason = failureReasons[step]
+		if PublicMessage(category) && !publicFailureCategory(category) {
+			out.Reason = category
+		} else {
+			out.Reason = failureReasons[step]
+		}
 	}
 	return out
 }

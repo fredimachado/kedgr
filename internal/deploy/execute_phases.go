@@ -37,7 +37,7 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 	if e != nil {
 		c.recordPreflight(ctx, op.ID, "adoption plan", e)
 		outcome.Err = "adoption preflight failed"
-		applyAdoptionRefusal(&outcome, e)
+		applyAdoptionRefusal(&outcome, stepAdoptionRecheck, e)
 		return outcome
 	}
 	raw, e := json.Marshal(req.Manifest)

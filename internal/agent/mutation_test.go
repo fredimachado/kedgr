@@ -207,11 +207,18 @@ func TestRecoveryResolveScopesValidationAndResult(t *testing.T) {
 	}
 	status := call("GET", "/operations/"+op.ID, readToken, "")
 	var shown struct {
-		State string `json:"state"`
-		Error string `json:"error"`
+		State  string `json:"state"`
+		Error  string `json:"error"`
+		Reason string `json:"reason"`
 	}
-	if status.Code != http.StatusOK || json.Unmarshal(status.Body.Bytes(), &shown) != nil || shown.State != "failed" || shown.Error != "recovery resolved by admin" {
+	if status.Code != http.StatusOK || json.Unmarshal(status.Body.Bytes(), &shown) != nil || shown.State != "failed" || shown.Error != "recovery resolved by admin" || shown.Reason != "operation failed: recovery resolution" {
 		t.Fatalf("operation after resolve: %d %s", status.Code, status.Body.String())
+	}
+	for _, path := range []string{"/history/app", "/operations/" + op.ID + "/diagnostics"} {
+		w := call("GET", path, adminToken, "")
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"reason":"operation failed: recovery resolution"`) || strings.Contains(w.Body.String(), "service deleted outside kedgr") {
+			t.Errorf("resolved read %s: HTTP %d %s", path, w.Code, w.Body.String())
+		}
 	}
 	again := call("POST", resolve, adminToken, `{"reason":"again"}`)
 	if again.Code != http.StatusBadRequest || !strings.Contains(again.Body.String(), "operation is not waiting for recovery") {
