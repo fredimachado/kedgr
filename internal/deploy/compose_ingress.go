@@ -191,8 +191,7 @@ func (c *Controller) finishComposePublish(ctx context.Context, opID string, req 
 		err = c.publishIngress(ctx, opID, ing, req.ReplaceExisting)
 	}
 	if err != nil {
-		out.State = "failed"
-		out.Err = ingressFailure(err, errIngressPublish)
+		out = failedOutcomeAt(stepComposePublish, ingressFailure(err, errIngressPublish), out)
 		return out
 	}
 	c.verifyComposeHostnames(ctx, opID, app)

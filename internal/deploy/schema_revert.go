@@ -77,26 +77,51 @@ var serverMessage = regexp.MustCompile(`^server [A-Za-z0-9][A-Za-z0-9._-]{0,252}
 
 // PublicMessage reports whether s is a refusal text that may be shown to clients.
 func PublicMessage(s string) bool {
-	switch Refusal(s) {
-	case errAccessTeam, errAccessAppsPermission, errAccessOrganizationsPermission, errManagedAccessAppsPermission, errManagedAccessOrganizationsPermission, errAccessUnavailable, errAccessConflict, errAccessUpdate, errAccessRevoke:
-		return true
-	case compensationIntents, compensationChanged, compensationUpdate, compensationHealth, compensationRemove, compensationFailed, "invalid project or network", errNoMigration, errSourceMissing, errNoRevertCommand, errSourceImage, errSourceNotPinned, errTargetMissing, errNoEarlierRelease, errRevertCompose, errReleaseRetired, errNewerRelease, errBadRevertCommand, errAdminRequired, errNotRecovering, errResolveAdmin,
-		errReplaceAdmin, errCloudflareSecret, errCloudflareToken, errCloudflareUnavailable, errCloudflareReconnect, errTunnelNotRemote, errTunnelForeign, errIngressConflict, errIngressPublish, errIngressNotConfigured, errTunnelToken, errTunnelTokenRemoval, errConnectorRemoval, errIngressState,
-		errIngressNotApplied, errIngressChanged, errConnectorReplace, errConnectorReplaceRecovery,
-		errRoleModeSwitch, errBoundService, errAdoptRoleMode, errUnitRemove,
-		"service identity changed during rollout", "service changed after verification",
-		errRunCommand, errRunTimeout, errRunCompose, errRunRoles, errRunRoleUnknown, errRunNonzero, errRuntimePreviousUpdateUnsettled, errScaleUpdatePaused, errScaleRollbackPaused,
-		errAllowRecreateAdmin, errComposeFile, errComposeNotCompose, errComposeUnavailable, errComposeFiles, errComposeConfig, errComposeNetwork, errComposeOverlay, errComposePlan, errComposeJournal, errComposeUp, errComposeReadyHold, errComposeRestart, errComposeFailed,
-		errComposeHostnameService, errComposeHostnameReplicas, errComposeHostnameNetwork, errComposeHostnameTarget, errComposeHostnameName,
-		errComposeNoFiles, errComposeSourceMissing, errComposeInterrupted, errComposeEnv, errComposeSecret, errScaleCompose, errScaleEveryServer, errScaleEveryServerRole, errExecServiceImage, errExecServices, errComposeRole, errComposeGuard,
-		errRemoveAdmin, errRemoveApp, errRemoveConnector, errRemoveNotDeployed, errRemoveInterrupted, errRemovePreflight, errRemoveOwnership, errRemoveService, errRemoveVolume, errRemoveCompose, errRemoveState, errRemoveJournal,
-		errDestroyAdmin, errDestroyConfirm, errDestroyInterrupted, errDestroyPreflight, errDestroyContainers, errDestroyImages, errDestroyState,
-		errRestoreAdmin, errRestoreArgs, errRestoreUnavailable, errRestoreFailed, errRestoreChecksum, errRestoreDecrypt, errRestoreJournal, errRestoreInterrupted, errRestoreCleaned, errRestoreCommandFailed, errRestoreExecInterrupted, errLocalChanges, "pre-deploy backup failed", "post-deploy backup failed",
-		errParkState, errParkHelper, errParkStop, errParkContainers, errParkVolumes, errParkInterrupted, errPullState, errPullImage, errPullInterrupted, errMigrateOneServer, errVolumeCreate:
+	if publicFailureCategory(s) {
 		return true
 	}
-	return composeClaimConflictMessage.MatchString(s) || dockerNameMessage.MatchString(s) || invalidComposeNameMessage.MatchString(s) || sharedComposeProjectMessage.MatchString(s) || networkNameMessage.MatchString(s) || roleHealthcheckPattern.MatchString(s) || s == errCancelled || backup.PublicRefusal(s) || runTimedOut.MatchString(s) || composeMessage.MatchString(s) || keepChangedMessage.MatchString(s) || secretMessage.MatchString(s) ||
+	switch Refusal(s) {
+	case errAccessTeam, errAccessAppsPermission, errAccessOrganizationsPermission, errManagedAccessAppsPermission, errManagedAccessOrganizationsPermission:
+		return true
+	case "invalid project or network", errNoMigration, errNoRevertCommand, errSourceNotPinned, errRevertCompose, errReleaseRetired, errNewerRelease, errBadRevertCommand, errAdminRequired, errNotRecovering, errResolveAdmin,
+		errReplaceAdmin, errCloudflareReconnect, errTunnelNotRemote, errTunnelForeign, errIngressNotConfigured,
+		errIngressNotApplied, errIngressChanged, errRoleModeSwitch, errAdoptRoleMode,
+		errRunCommand, errRunTimeout, errRunCompose, errRunRoles, errRunRoleUnknown, errScaleUpdatePaused, errScaleRollbackPaused,
+		errAllowRecreateAdmin, errComposeFile, errComposeNotCompose,
+		errComposeHostnameService, errComposeHostnameReplicas, errComposeHostnameNetwork, errComposeHostnameTarget, errComposeHostnameName,
+		errComposeNoFiles, errComposeInterrupted, errComposeEnv, errComposeSecret, errScaleCompose, errScaleEveryServer, errScaleEveryServerRole, errExecServiceImage, errExecServices, errComposeRole, errComposeGuard,
+		errRemoveAdmin, errRemoveApp, errRemoveConnector, errRemoveNotDeployed, errRemoveInterrupted,
+		errDestroyAdmin, errDestroyConfirm, errDestroyInterrupted,
+		errRestoreAdmin, errRestoreArgs, errRestoreInterrupted, errRestoreExecInterrupted, errLocalChanges,
+		errParkInterrupted, errPullInterrupted, errMigrateOneServer:
+		return true
+	}
+	return composeClaimConflictMessage.MatchString(s) || dockerNameMessage.MatchString(s) || invalidComposeNameMessage.MatchString(s) || sharedComposeProjectMessage.MatchString(s) || networkNameMessage.MatchString(s) || roleHealthcheckPattern.MatchString(s) || backup.PublicRefusal(s) || runTimedOut.MatchString(s) || composeMessage.MatchString(s) || keepChangedMessage.MatchString(s) || secretMessage.MatchString(s) ||
 		serverMessage.MatchString(s) || placementRefusal(Refusal(s)) || adoptionRefusal(Refusal(s)) || retainedVolumeMessage.MatchString(s) || retainedVolumeInUseMessage.MatchString(s)
+}
+
+// Public failure categories identify an external failure, rather than a refusal
+// that tells the operator which input or resource to repair. Keep the step for these.
+func publicFailureCategory(s string) bool {
+	switch Refusal(s) {
+	case compensationIntents, compensationChanged, compensationUpdate, compensationHealth, compensationRemove, compensationFailed, errCancelled,
+		errAccessUnavailable, errAccessConflict, errAccessUpdate, errAccessRevoke,
+		errSourceMissing, errSourceImage, errTargetMissing, errNoEarlierRelease,
+		errCloudflareSecret, errCloudflareToken, errCloudflareUnavailable, errIngressConflict, errIngressPublish,
+		errTunnelToken, errTunnelTokenRemoval, errConnectorRemoval, errIngressState, errConnectorReplace, errConnectorReplaceRecovery,
+		errBoundService, errUnitRemove, "service identity changed during rollout", "service changed after verification",
+		errRunNonzero, errRuntimePreviousUpdateUnsettled,
+		errComposeUnavailable, errComposeFiles, errComposeConfig, errComposeNetwork, errComposeOverlay, errComposePlan, errComposeJournal,
+		errComposeUp, errComposeReadyHold, errComposeRestart, errComposeFailed, errComposeSourceMissing,
+		errRemovePreflight, errRemoveOwnership, errRemoveService, errRemoveVolume, errRemoveCompose, errRemoveState, errRemoveJournal,
+		errDestroyPreflight, errDestroyContainers, errDestroyImages, errDestroyState,
+		errRestoreUnavailable, errRestoreFailed, errRestoreChecksum, errRestoreDecrypt, errRestoreJournal, errRestoreCleaned, errRestoreCommandFailed,
+		"pre-deploy backup failed", "post-deploy backup failed",
+		errParkState, errParkHelper, errParkStop, errParkContainers, errParkVolumes, errPullState, errPullImage, errVolumeCreate,
+		Refusal(backup.ErrCredentials), Refusal(backup.ErrStorage), Refusal(backup.ErrNotFound), Refusal(backup.ErrInvalidSidecar), Refusal(backup.ErrCommands), Refusal(backup.ErrBackupKey):
+		return true
+	}
+	return false
 }
 
 var errRevertMismatch = errors.New("schema revert did not reach target")
@@ -108,9 +133,9 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 	if err != nil {
 		var r Refusal
 		if errors.As(err, &r) {
-			return state.Outcome{State: "failed", Err: string(r)}
+			return failedAt(stepRollbackMigration, string(r))
 		}
-		return state.Outcome{State: "failed", Err: "schema revert unavailable"}
+		return failedAt(stepRollbackMigration, "schema revert unavailable")
 	}
 	// The image rollback is resolved and checked against the stateful designation and the cluster's placement before
 	// anything is reserved or pulled, so a refused revert changes neither Docker nor the record of acquired images.
@@ -120,46 +145,46 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 		imgReq.RevertSchema = false
 		imgReq.TargetRelease = sr.Image.ID
 		if resolved, err = c.rollbackRequest(ctx, imgReq); err != nil {
-			return state.Outcome{State: "failed", Err: "rollback release unavailable"}
+			return failedAt(stepRollbackRelease, "rollback release unavailable")
 		}
 		resolved.Kind = "deploy"
 		if err = c.refuseStatefulDrop(ctx, resolved); err != nil {
 			c.recordPreflight(ctx, op.ID, "stateful designation", err)
 			var r Refusal
 			if errors.As(err, &r) {
-				return state.Outcome{State: "failed", Err: string(r)}
+				return failedAt(stepRollbackStateful, string(r))
 			}
-			return state.Outcome{State: "failed", Err: "deployment preflight failed"}
+			return failedAt(stepRollbackStateful, "deployment preflight failed")
 		}
 		// The rollback runs no command: the revert commands run from the migration's release, checked below.
 		if err = c.checkPlacement(ctx, resolved.Manifest, []string{resolved.App}, false); err != nil {
 			c.recordPreflight(ctx, op.ID, "placement", err)
 			var r Refusal
 			if errors.As(err, &r) && placementRefusal(r) {
-				return state.Outcome{State: "failed", Err: string(r)}
+				return failedAt(stepRollbackPlacement, string(r))
 			}
-			return state.Outcome{State: "failed", Err: "deployment preflight failed"}
+			return failedAt(stepRollbackPlacement, "deployment preflight failed")
 		}
 		if err = c.checkRoleModes(ctx, resolved); err != nil {
 			c.recordPreflight(ctx, op.ID, "role mode", err)
 			if text := modeRefusal(err); text != "" {
-				return state.Outcome{State: "failed", Err: text}
+				return failedAt(stepRollbackMode, text)
 			}
-			return state.Outcome{State: "failed", Err: "deployment preflight failed"}
+			return failedAt(stepRollbackMode, "deployment preflight failed")
 		}
 	}
 	if err = c.checkCommandPlacement(ctx, sr.Prepared.Request.Manifest, sr.Prepared.Request.App); err != nil {
 		c.recordPreflight(ctx, op.ID, "placement", err)
 		var r Refusal
 		if errors.As(err, &r) && placementRefusal(r) {
-			return state.Outcome{State: "failed", Err: string(r)}
+			return failedAt(stepRollbackCommandPlacement, string(r))
 		}
-		return state.Outcome{State: "failed", Err: "deployment preflight failed"}
+		return failedAt(stepRollbackCommandPlacement, "deployment preflight failed")
 	}
 	if c.Reserve != nil {
 		claims, err := c.reserveNames(ctx, req)
 		if err != nil {
-			return failedWith(err)
+			return failedWith(stepRollbackReservation, err)
 		}
 		defer func() {
 			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -170,7 +195,7 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 	// The revert image may have been pruned since the migration ran; check it before the service changes.
 	// The revert commands have no role: they run where the app's own placement says.
 	if _, msg, err := c.ensureImage(ctx, sr.Prepared, []manifest.Where{sr.Prepared.Request.Manifest.RoleWhere(sr.Prepared.Request.App, "")}); err != nil {
-		return state.Outcome{State: "failed", Err: msg}
+		return failedAt(stepRollbackImage, msg)
 	}
 	out := state.Outcome{State: "succeeded"}
 	if sr.Image != nil {
@@ -188,10 +213,10 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 		// Recovery owns the rest: it stops any revert container still running, then finishes the operation.
 		return state.Outcome{State: "recovery_required", Err: "schema revert outcome uncertain", SchemaBefore: before, SchemaAfter: after, Reason: c.recordOneOffFailure(ctx, op.ID, err)}
 	case errors.Is(err, errRevertMismatch):
-		out.State, out.Err = "failed", errRevertMismatch.Error()
+		out = failedOutcomeAt(stepRollbackTarget, errRevertMismatch.Error(), out)
 	default:
-		out.State, out.Err = "failed", "schema revert failed"
 		out.Reason = c.recordOneOffFailure(ctx, op.ID, err)
+		out = failedOutcomeAt(stepRollbackCommand, "schema revert failed", out)
 	}
 	return out
 }

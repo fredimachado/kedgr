@@ -60,14 +60,14 @@ func (c *Controller) execute(ctx context.Context, op state.Operation, actor Acto
 	case req.Kind == "rollback" && req.RevertSchema:
 		// A schema revert is a migration from start to end, so a cancel is refused for all of it.
 		if _, err := c.enter(ctx, reasonRevert); err != nil {
-			outcome = state.Outcome{State: "failed", Err: "deployment preflight failed"}
+			outcome = failedAt(stepRollbackEnter, "deployment preflight failed")
 			break
 		}
 		outcome = c.runSchemaRevert(ctx, op, actor, req)
 	case req.Kind == "rollback":
 		resolved, err := c.rollbackRequest(ctx, req)
 		if err != nil {
-			outcome = state.Outcome{State: "failed", Err: "rollback release unavailable"}
+			outcome = failedAt(stepRollbackRelease, "rollback release unavailable")
 			if errors.Is(err, errReleaseRetired) {
 				outcome.Err = string(errReleaseRetired)
 			}
@@ -85,7 +85,7 @@ func (c *Controller) execute(ctx context.Context, op state.Operation, actor Acto
 		if err != nil {
 			// A public refusal says what to do, as a version that changed since the client read it. Anything else may carry
 			// internals.
-			outcome = state.Outcome{State: "failed", Err: "deployment preflight failed"}
+			outcome = failedAt(stepDeployVersion, "deployment preflight failed")
 			var refusal Refusal
 			if errors.As(err, &refusal) && PublicMessage(string(refusal)) {
 				outcome.Err = string(refusal)
@@ -137,7 +137,7 @@ func (c *Controller) monitorHold() time.Duration {
 // far as a plan. A rollback runs no migration steps.
 func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Actor, req Request, rollback bool) (outcome state.Outcome, planned target) {
 	ctx = withHostScope(ctx)
-	outcome = state.Outcome{State: "failed", Err: "deployment preflight failed"}
+	outcome = failedAt(stepDeployStateful, "deployment preflight failed")
 	if err := c.refuseStatefulDrop(ctx, req); err != nil {
 		c.recordPreflight(ctx, op.ID, "stateful designation", err)
 		var refusal Refusal
@@ -150,13 +150,14 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 		outcome = c.runCompose(ctx, op, actor, req, rollback)
 		return
 	}
+	outcome = failedAt(stepDeployPlan, outcome.Err)
 	checkCtx, stopCheck := interruptible(ctx)
 	p, err := c.plan(checkCtx, actor, req)
 	stopCheck()
 	if err != nil {
 		c.recordPreflight(ctx, op.ID, "deployment plan", err)
 		if req.Adopt {
-			applyAdoptionRefusal(&outcome, err)
+			applyAdoptionRefusal(&outcome, stepDeployPlan, err)
 			return
 		}
 		// A secret the app reads but the agent does not hold is named, so the operator knows what to set.
@@ -174,6 +175,7 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 			if errors.As(err, &refusal) && PublicMessage(string(refusal)) {
 				outcome.Err = string(refusal)
 			}
+			outcome = failedAt(stepDeployReservation, outcome.Err)
 			return
 		}
 		defer func() {
@@ -187,7 +189,7 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 		return c.runAdoption(ctx, op, req, rollback), planned
 	}
 
-	d := deployRun{opID: op.ID, rollback: rollback, outcome: outcome}
+	d := deployRun{opID: op.ID, rollback: rollback, outcome: state.Outcome{Err: outcome.Err}}
 	if !c.prepareDeployRoles(ctx, &d, req, p) {
 		return d.outcome, planned
 	}

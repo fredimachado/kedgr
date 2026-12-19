@@ -53,7 +53,8 @@ func (c *Controller) ResolveRecovery(ctx context.Context, actor Actor, id, reaso
 		return report, nil
 	}
 	ctx = logctx.With(ctx, c.OperationLogger(op))
-	err = c.reportHistoryMaintenance(ctx, c.Store.ResolveRecovery(ctx, state.Actor{ID: actor.ID, Name: actor.Name, Remote: actor.Remote}, op.ID, reason))
+	out := failedOutcomeAt(stepOperationResolution, "recovery resolved by admin", state.Outcome{Reason: op.Reason})
+	err = c.reportHistoryMaintenance(ctx, c.Store.ResolveRecovery(ctx, state.Actor{ID: actor.ID, Name: actor.Name, Remote: actor.Remote}, op.ID, reason, out.Reason))
 	if errors.Is(err, state.ErrConflict) {
 		return RecoveryReport{}, errNotRecovering
 	}
@@ -61,6 +62,6 @@ func (c *Controller) ResolveRecovery(ctx context.Context, actor Actor, id, reaso
 		return RecoveryReport{}, err
 	}
 	report.Resolved = true
-	c.reportEnd(ctx, op, state.Outcome{State: "failed", Err: "recovery resolved by admin"}, target{})
+	c.reportEnd(ctx, op, out, target{})
 	return report, nil
 }

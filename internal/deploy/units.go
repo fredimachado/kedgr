@@ -34,16 +34,19 @@ func (c *Controller) surplusUnits(ctx context.Context, d *deployRun, bindings []
 			gone, ge := c.boundServiceGone(ctx, b, e)
 			if ge != nil || !gone {
 				d.outcome.Err = "bound service unavailable"
+				d.outcome = failedAt(stepDeploySurplus, d.outcome.Err)
 				return nil, false
 			}
 			continue
 		}
 		if live.ID != b.ServiceID {
 			d.outcome.Err = "bound service unavailable"
+			d.outcome = failedAt(stepDeploySurplus, d.outcome.Err)
 			return nil, false
 		}
 		if !ownedBinding(live.Spec, d.prepared.Request.Manifest.Project, c.Environment, b) {
 			d.outcome.Err = "bound service ownership changed"
+			d.outcome = failedAt(stepDeploySurplus, d.outcome.Err)
 			return nil, false
 		}
 	}

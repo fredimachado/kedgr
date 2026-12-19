@@ -101,6 +101,42 @@ func TestResolveRecoveryReleasesLockForRecover(t *testing.T) {
 	}
 }
 
+func TestResolveRecoveryPersistsPublicReason(t *testing.T) {
+	for _, tc := range []struct{ name, reason string }{{"missing", ""}, {"richer", "role web: task exited with code 1"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			existing := tc.reason
+			s := openDurableStore(t)
+			op := stuckOperation(t, s)
+			ctx := context.Background()
+			if existing != "" {
+				if err := s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "service recovery required", Reason: existing}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			observer := &recordingObserver{}
+			c := Controller{Store: s, Observer: observer}
+			if _, err := c.ResolveRecovery(ctx, Actor{ID: "admin", Admin: true}, op.ID, "private operator inspection note", false); err != nil {
+				t.Fatal(err)
+			}
+			want := existing
+			if want == "" {
+				want = "operation failed: recovery resolution"
+			}
+			got, err := s.Operation(ctx, op.ID)
+			if err != nil || got.State != "failed" || got.Reason != want {
+				t.Errorf("resolved operation = %+v, %v; want reason %q", got, err, want)
+			}
+			rows, err := s.DeployHistory(ctx, "web")
+			if err != nil || len(rows) != 1 || rows[0].Reason != want {
+				t.Errorf("history = %+v, %v; want reason %q", rows, err, want)
+			}
+			if ended := observer.waitEnded(t, 1)[0]; ended.Reason != want {
+				t.Errorf("observer reason %q, want %q", ended.Reason, want)
+			}
+		})
+	}
+}
+
 // Recover and ResolveRecovery share recoverMu, so neither can run while the other holds it.
 func TestRecoverAndResolveWaitForEachOther(t *testing.T) {
 	s := openDurableStore(t)

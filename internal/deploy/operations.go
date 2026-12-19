@@ -377,33 +377,33 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 	}
 	if req.Kind == "prune" {
 		if !actor.Admin {
-			return state.Outcome{State: "failed", Err: "administrator required"}
+			return failedAt(stepPruneAuthorization, "administrator required")
 		}
 		active, err := c.Store.Active(ctx)
 		if err != nil || active.ID != op.ID {
-			return state.Outcome{State: "failed", Err: "operation ownership unavailable"}
+			return failedAt(stepPruneOwnership, "operation ownership unavailable")
 		}
 		if _, failure := c.pruneNow(ctx); failure != "" {
-			return state.Outcome{State: "failed", Err: failure}
+			return failedAt(pruneFailureStep(failure), failure)
 		}
 		return state.Outcome{State: "succeeded"}
 	}
 	if req.Kind != "restart" && req.Kind != "scale" {
-		return state.Outcome{State: "failed", Err: "operation unavailable"}
+		return failedAt(stepOperationDispatch, "operation unavailable")
 	}
 	m, compose, err := c.appliedCompose(ctx, req.App)
 	if err != nil {
-		return state.Outcome{State: "failed", Err: "operation preflight failed"}
+		return failedAt(runtimeFailureStep(req.Kind, stepRestartApplied, stepScaleApplied), "operation preflight failed")
 	}
 	if compose {
 		if req.Kind == "scale" {
-			return state.Outcome{State: "failed", Err: string(errScaleCompose)}
+			return failedAt(stepScaleKind, string(errScaleCompose))
 		}
 		return c.runComposeRestart(ctx, m, req)
 	}
 	if req.Kind == "scale" {
 		if refusal := scaleEveryServer(m, req.App, req.Role); refusal != "" {
-			return state.Outcome{State: "failed", Err: string(refusal)}
+			return failedAt(stepScalePlacement, string(refusal))
 		}
 	}
 	var bindings []state.Binding
@@ -417,19 +417,19 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 		}
 	}
 	if err != nil {
-		return state.Outcome{State: "failed", Err: "operation preflight failed"}
+		return failedAt(runtimeFailureStep(req.Kind, stepRestartBindings, stepScaleBindings), "operation preflight failed")
 	}
 	// Preflight every unit before mutating the first one, so a gone or unreadable later unit leaves nothing changed.
 	steps := make([]restartStep, 0, len(bindings))
 	for _, b := range bindings {
 		step, err := c.prepareRestartUnit(ctx, m, req, b, op.ID)
 		if err != nil {
-			return state.Outcome{State: "failed", Err: "operation preflight failed"}
+			return failedAt(runtimeFailureStep(req.Kind, stepRestartPrepare, stepScalePrepare), "operation preflight failed")
 		}
 		steps = append(steps, step)
 	}
 	for idx, step := range steps {
-		if out := c.rollRestartUnit(ctx, op, step, idx+1); out != nil {
+		if out := c.rollRestartUnit(ctx, op, req.Kind, step, idx+1); out != nil {
 			return *out
 		}
 	}
@@ -513,7 +513,7 @@ func (c *Controller) prepareRestartUnit(ctx context.Context, m manifest.Manifest
 	}, nil
 }
 
-func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, step restartStep, ordinal int) *state.Outcome {
+func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, kind string, step restartStep, ordinal int) *state.Outcome {
 	unitCtx, cancel := context.WithTimeout(ctx, step.allowance)
 	defer cancel()
 	deadline, _ := unitCtx.Deadline()
@@ -533,13 +533,13 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, st
 	if err := applyIntent(unitCtx, c.Store, c.engine(), op.ID, i, step.auth); err != nil {
 		switch {
 		case errors.Is(err, errPreviousUpdateUnsettled):
-			out := state.Outcome{State: "failed", Err: string(errRuntimePreviousUpdateUnsettled)}
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousUpdate, stepScalePreviousUpdate), string(errRuntimePreviousUpdateUnsettled))
 			return &out
 		case errors.Is(err, errScaleUpdatePaused):
-			out := state.Outcome{State: "failed", Err: string(errScaleUpdatePaused)}
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), string(errScaleUpdatePaused))
 			return &out
 		case errors.Is(err, errScaleRollbackPaused):
-			out := state.Outcome{State: "failed", Err: string(errScaleRollbackPaused)}
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), string(errScaleRollbackPaused))
 			return &out
 		}
 		out := c.runtimeRecovery(unitCtx, "update", "service update requires recovery", err)
@@ -1166,33 +1166,33 @@ func noRunningContainer(app, service string) string {
 
 func (c *Controller) runExec(ctx context.Context, op state.Operation, actor Actor, req Request) state.Outcome {
 	if !actor.Admin {
-		return state.Outcome{State: "failed", Err: "administrator required"}
+		return failedAt(stepExecAuthorization, "administrator required")
 	}
 	target, err := c.execTarget(ctx, req)
 	if err != nil {
 		var r Refusal
 		if errors.As(err, &r) {
-			return state.Outcome{State: "failed", Err: string(r)}
+			return failedAt(stepExecTarget, string(r))
 		}
-		return state.Outcome{State: "failed", Err: "exec target unavailable"}
+		return failedAt(stepExecTarget, "exec target unavailable")
 	}
 	secrets, err := c.redactionValues(ctx)
 	if err != nil {
-		return state.Outcome{State: "failed", Err: "secret redaction unavailable"}
+		return failedAt(stepExecRedaction, "secret redaction unavailable")
 	}
 	desired, err := json.Marshal(struct {
 		Command     []string `json:"command"`
 		ContainerID string   `json:"container_id"`
 	}{req.Command, target.container})
 	if err != nil {
-		return state.Outcome{State: "failed", Err: "exec preparation failed"}
+		return failedAt(stepExecRecording, "exec preparation failed")
 	}
 	intent := state.Intent{Ordinal: 30000, Kind: "exec", Name: target.container, Desired: desired}
 	if err = c.Store.RecordIntent(ctx, op.ID, intent); err != nil {
-		return state.Outcome{State: "failed", Err: "exec journal failed"}
+		return failedAt(stepExecRecording, "exec journal failed")
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, intent.Ordinal, "start_pending", json.RawMessage(`{}`)); err != nil {
-		return state.Outcome{State: "failed", Err: "exec journal failed"}
+		return failedAt(stepExecRecording, "exec journal failed")
 	}
 	execCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -1215,7 +1215,7 @@ func (c *Controller) runExec(ctx context.Context, op state.Operation, actor Acto
 		return state.Outcome{State: "recovery_required", Err: "exec result unavailable"}
 	}
 	if result.ExitCode != 0 {
-		return state.Outcome{State: "failed", Err: "exec returned nonzero"}
+		return failedAt(stepExecExecution, "exec returned nonzero")
 	}
 	return state.Outcome{State: "succeeded"}
 }

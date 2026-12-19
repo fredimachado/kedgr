@@ -727,8 +727,8 @@ func TestAdoptionModeRefusals(t *testing.T) {
 					t.Fatalf("Plan adopt live global (%s) err = %v, want Refusal %q", tc.name, err, wantGlobal)
 				}
 				op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "adopt-global", Kind: "deploy", App: "api", Adopt: true, Manifest: m}})
-				if op.State != "failed" || op.Err != wantGlobal {
-					t.Fatalf("adopt run live global (%s) state=%s err=%q, want failed %q", tc.name, op.State, op.Err, wantGlobal)
+				if op.State != "failed" || op.Err != wantGlobal || op.Reason != wantGlobal {
+					t.Fatalf("adopt run live global (%s) state=%s err=%q reason=%q, want failed %q", tc.name, op.State, op.Err, op.Reason, wantGlobal)
 				}
 				f.assertUnchanged(t, "api", op.ID, before)
 			})

@@ -717,12 +717,12 @@ func (c *Controller) planRemove(ctx context.Context, actor Actor, req Request) (
 }
 
 // removeFailure is the outcome of a removal that stopped: a refusal keeps its text, anything else gets fallback.
-func removeFailure(err error, fallback Refusal) state.Outcome {
+func removeFailure(step failureStep, err error, fallback Refusal) state.Outcome {
 	var r Refusal
 	if errors.As(err, &r) {
-		return state.Outcome{State: "failed", Err: string(r)}
+		return failedAt(step, string(r))
 	}
-	return state.Outcome{State: "failed", Err: string(fallback)}
+	return failedAt(step, string(fallback))
 }
 
 // runRemove deletes what Kedgr created for an app. Its routes and records go first, so nothing is sent to services that
@@ -738,13 +738,13 @@ func (c *Controller) runRemove(ctx context.Context, op state.Operation, actor Ac
 	}
 	r, err := c.removalFor(ctx, actor, req)
 	if err != nil {
-		return removeFailure(err, errRemovePreflight)
+		return removeFailure(stepRemoveCheck, err, errRemovePreflight)
 	}
 	for _, blocker := range r.plan.Blockers {
 		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonEvent(blocker)}) //nolint:errcheck // The first blocker determines the refusal.
 	}
 	if len(r.plan.Blockers) > 0 {
-		return removeFailure(Refusal(r.plan.Blockers[0]), errRemovePreflight)
+		return removeFailure(stepRemoveBlockers, Refusal(r.plan.Blockers[0]), errRemovePreflight)
 	}
 	if r.gone {
 		if r.retainedOnly {
@@ -773,7 +773,7 @@ func (c *Controller) runRemove(ctx context.Context, op state.Operation, actor Ac
 			claims = append(claims, state.Claim{Kind: state.ClaimComposeProject, Name: project})
 			prior, err := c.composeRemovalTargets(ctx, project, req.Volumes)
 			if err != nil {
-				return state.Outcome{State: "failed", Err: string(errRemoveState)}
+				return failedAt(stepRemoveComposeTargets, string(errRemoveState))
 			}
 			claims = append(claims, prior...)
 		}
@@ -835,14 +835,14 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 		for i, name := range r.plan.Volumes {
 			host := r.volumeHosts[name]
 			if host == nil {
-				return removeFailure(errRemoveVolume, errRemoveVolume)
+				return removeFailure(stepRemoveVolume, errRemoveVolume, errRemoveVolume)
 			}
 			volumeHosts[i] = host
 		}
 	}
 	if len(r.routes) > 0 || r.access {
 		if err := c.removeRoutes(ctx, opID, req.App, step); err != nil {
-			return state.Outcome{State: "failed", Err: ingressFailure(err, errIngressPublish)}
+			return failedAt(stepRemovePublish, ingressFailure(err, errIngressPublish))
 		}
 	}
 	var kept, cleared []state.RetainedData
@@ -858,14 +858,14 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 	switch r.plan.Kind {
 	case "image":
 		if err := c.removeServices(ctx, opID, r, step, journal); err != nil {
-			return removeFailure(err, errRemoveService)
+			return removeFailure(stepRemoveService, err, errRemoveService)
 		}
 		if req.Volumes {
 			cleared = append(cleared, r.absentVolumes...)
 			for i, name := range r.plan.Volumes {
 				removed, err := c.removeVolumeOn(ctx, volumeHosts[i], name, step)
 				if err != nil {
-					return removeFailure(err, errRemoveVolume)
+					return removeFailure(stepRemoveVolume, err, errRemoveVolume)
 				}
 				srv := serverForVolume(name)
 				if srv == "" {
@@ -888,11 +888,11 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 	case "compose":
 		resolvedVols, err := c.removeProjectVolumes(ctx, opID, r.site, r.plan.Project, req.Volumes, journal)
 		if err != nil {
-			return removeFailure(err, errRemoveCompose)
+			return removeFailure(stepRemoveCompose, err, errRemoveCompose)
 		}
 		prior, err := c.composeRemovalTargets(ctx, r.plan.Project, req.Volumes)
 		if err != nil {
-			return state.Outcome{State: "failed", Err: string(errRemoveState)}
+			return failedAt(stepRemoveComposeTargets, string(errRemoveState))
 		}
 		c.settle(ctx, prior)
 		step("brought down Compose project " + r.plan.Project)
@@ -932,7 +932,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 			if pe, ok := r.site.host.(projectVolumeEngine); ok {
 				remaining, err := pe.ProjectVolumes(ctx, r.plan.Project)
 				if err != nil {
-					return removeFailure(r.site.failure(err, errRemoveCompose), errRemoveCompose)
+					return removeFailure(stepRemoveComposeVolumes, r.site.failure(err, errRemoveCompose), errRemoveCompose)
 				}
 				for _, vol := range remaining {
 					addRetained(vol, extByVol[vol])
@@ -941,7 +941,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 			if len(resolvedVols) > 0 {
 				ce, ok := r.site.host.(composeEngine)
 				if !ok {
-					return removeFailure(errComposeUnavailable, errRemoveCompose)
+					return removeFailure(stepRemoveComposeVolumes, errComposeUnavailable, errRemoveCompose)
 				}
 				for _, rv := range resolvedVols {
 					if seen[rv.Name] {
@@ -954,7 +954,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 							addRetained(rv.Name, rv.External)
 							continue
 						}
-						return removeFailure(r.site.failure(err, errRemoveCompose), errRemoveCompose)
+						return removeFailure(stepRemoveComposeVolumes, r.site.failure(err, errRemoveCompose), errRemoveCompose)
 					}
 					if found {
 						addRetained(rv.Name, rv.External)
@@ -975,7 +975,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 	if r.plan.Kind == "image" {
 		bindings, err := c.Store.Bindings(ctx, req.App)
 		if err != nil {
-			return state.Outcome{State: "failed", Err: string(errRemoveState)}
+			return failedAt(stepRemoveRetained, string(errRemoveState))
 		}
 		var claims []state.Claim
 		for _, b := range bindings {
@@ -990,7 +990,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 			} else {
 				held, err := c.Store.Claims(ctx)
 				if err != nil {
-					return state.Outcome{State: "failed", Err: string(errRemoveState)}
+					return failedAt(stepRemoveRetained, string(errRemoveState))
 				}
 				var volumes []state.Claim
 				for _, name := range declared {
@@ -1002,7 +1002,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 				if len(volumes) > 0 {
 					reserved, err := c.reserveClaims(ctx, volumes)
 					if err != nil {
-						return removeFailure(err, errRemoveVolume)
+						return removeFailure(stepRemoveVolume, err, errRemoveVolume)
 					}
 					reserved.added = reserved.leased
 					c.finishReservation(ctx, reserved)
@@ -1012,10 +1012,10 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 		c.settle(ctx, claims)
 	}
 	if err := c.Store.ForgetIngressRoutes(ctx, opID, req.App); err != nil {
-		return state.Outcome{State: "failed", Err: string(errRemoveState)}
+		return failedAt(stepRemoveRecording, string(errRemoveState))
 	}
 	if err := c.Store.ForgetAppRetaining(ctx, opID, req.App, kept, cleared); err != nil {
-		return state.Outcome{State: "failed", Err: string(errRemoveState)}
+		return failedAt(stepRemoveRecording, string(errRemoveState))
 	}
 	return state.Outcome{State: "succeeded"}
 }
@@ -1035,11 +1035,11 @@ func (c *Controller) removeRetainedVolumes(ctx context.Context, opID string, req
 	for _, row := range r.retainedImage {
 		host := r.volumeHosts[row.Volume]
 		if host == nil {
-			return removeFailure(refuseRetainedVolume(row.Volume, row.Server), errRemoveVolume)
+			return removeFailure(stepRemoveRetainedOwner, refuseRetainedVolume(row.Volume, row.Server), errRemoveVolume)
 		}
 		removed, err := c.removeVolumeOn(ctx, host, row.Volume, step)
 		if err != nil {
-			return removeFailure(err, errRemoveVolume)
+			return removeFailure(stepRemoveVolume, err, errRemoveVolume)
 		}
 		if removed {
 			cleared = append(cleared, row)
@@ -1059,7 +1059,7 @@ func (c *Controller) removeRetainedVolumes(ctx context.Context, opID string, req
 		for _, row := range target.deleteRows {
 			removed, err := c.removeVolumeOn(ctx, target.site.host, row.Volume, step)
 			if err != nil {
-				return removeFailure(err, errRemoveVolume)
+				return removeFailure(stepRemoveVolume, err, errRemoveVolume)
 			}
 			if removed {
 				cleared = append(cleared, row)
@@ -1077,10 +1077,10 @@ func (c *Controller) removeRetainedVolumes(ctx context.Context, opID string, req
 		}
 	}
 	if err := c.Store.ForgetAppRetaining(ctx, opID, req.App, kept, cleared); err != nil {
-		return state.Outcome{State: "failed", Err: string(errRemoveState)}
+		return failedAt(stepRemoveRetained, string(errRemoveState))
 	}
 	if inUseErr != nil {
-		return removeFailure(inUseErr, errRemoveVolume)
+		return removeFailure(stepRemoveVolume, inUseErr, errRemoveVolume)
 	}
 	return state.Outcome{State: "succeeded"}
 }

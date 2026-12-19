@@ -2373,6 +2373,8 @@ kedgr history api -e prod
 
 Each app keeps its newest `deploy.retain` release IDs (default 5) and its applied release if it falls outside that window. Deploys of the same digest count separately. Terminal operation journals have their own window of the same size. Only failures in that window appear in `history`. Operations without an app have an environment-wide window of 5. On an upgraded agent, a new operation completing for an app applies the limit to that app's existing history.
 
+When a failed operation has no more detailed public cause, its reason names the step, for example `deploy failed before the rollout: image inspection`. For older failed records without a stored reason, history shows the public error category, or `operation failed` if that category cannot be shown. It cannot recover the step for those older records. Text and `--json` show the same reason.
+
 To see what a release changed, compare it with another:
 
 ```bash
@@ -2645,12 +2647,14 @@ A new version can fail for reasons only its own output explains: a missing setti
 
 2. `history` shows the same reason next to the failed operation.
 
-3. `diagnostics` shows the evidence:
+3. `diagnostics` shows the reason and any evidence:
 
    ```bash
    kedgr diagnostics <operation id> -e prod
    kedgr diagnostics <operation id> -e prod --json
    ```
+
+   A failed operation without evidence still answers with its operation ID and reason and exits `0`; `--json` includes `"diagnostics": []`. This can happen when it failed before a container started, or its evidence expired. An unknown operation, or a successful operation without evidence, still answers HTTP 404 and the command exits `1`.
 
    For a failed `docker compose up`, look for `compose up` in the diagnostics to see the last lines of stderr with secrets redacted.
 
@@ -4864,7 +4868,7 @@ Every one of these also reads `-e` and `--config`. All accept `--json` except `s
 | `rollback <app>` | deploy | `--dry-run`, `--lock-wait <duration>`, `--request-id`, `--to`, `--revert-schema`, `--adopt`, `--replace-existing`, `--allow-recreate` | Return to the previous release, or the one named by `--to`. The environment's settings stay as they are. |
 | `restart <app>` | deploy | `--dry-run`, `--lock-wait <duration>`, `--request-id`, `--role` | Restart an app's tasks or containers. |
 | `scale <app>` | deploy | `--dry-run`, `--lock-wait <duration>`, `--request-id`, `--role`, `--replicas` (required) | Change the replica count of an image app. `--manifest-dir` is used for project selection when `--project` is omitted. |
-| `diagnostics <operation id>` | deploy | none | Evidence of a failed operation. |
+| `diagnostics <operation id>` | deploy | none | The reason and any evidence of a failed operation. |
 | `follow <request id>` | deploy | none | Find the operation this token admitted under a request id and follow it to its end, as the command that sent it would have. It admits nothing again. |
 | `lock acquire` | deploy | `--dry-run`, `-m`/`--message` (required) | Freeze deploys. |
 | `lock release` | deploy | `--dry-run` | Let deploys run again. It refuses `-m`. It ends a manual lock; with an `admin` token it also ends an idle run lock. |

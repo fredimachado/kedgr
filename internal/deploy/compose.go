@@ -1112,24 +1112,24 @@ func (c *Controller) composeOperationSite(ctx context.Context, req Request, m ma
 func (c *Controller) runComposeRestart(ctx context.Context, m manifest.Manifest, req Request) state.Outcome {
 	site, err := c.composeOperationSite(ctx, req, m)
 	if err != nil {
-		return failedWith(err)
+		return failedWith(stepRestartComposeLookup, err)
 	}
 	project := m.ComposeProject(c.Environment, req.App)
 	rctx, cancel := context.WithTimeout(ctx, composeRestartLimit)
 	defer cancel()
 	if _, _, err := site.RunCompose(rctx, engine.ComposeRun{Project: project, Dir: c.composeDir(project), Command: engine.ComposeRestart{}}); err != nil {
-		return failedWith(site.failure(err, errComposeRestart))
+		return failedWith(stepRestartComposeRun, site.failure(err, errComposeRestart))
 	}
 	return state.Outcome{State: "succeeded"}
 }
 
 // failedWith records err as the failure text. Refusals keep their text; anything else gets a generic message.
-func failedWith(err error) state.Outcome {
+func failedWith(step failureStep, err error) state.Outcome {
 	var r Refusal
 	if errors.As(err, &r) {
-		return state.Outcome{State: "failed", Err: string(r)}
+		return failedAt(step, string(r))
 	}
-	return state.Outcome{State: "failed", Err: string(errComposeFailed)}
+	return failedAt(step, string(errComposeFailed))
 }
 
 // reasonEvent is the public event data for one blocker.
@@ -1147,7 +1147,7 @@ func composeDigest(file string) string {
 // runCompose deploys a Compose app, or with adoption records it when nothing would change. Nothing changes when the
 // plan has a blocker.
 func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor Actor, req Request, rollback bool) (outcome state.Outcome) {
-	failPreflight := func(err error) state.Outcome {
+	failPreflight := func(step failureStep, err error) state.Outcome {
 		var refusal Refusal
 		if errors.As(err, &refusal) {
 			switch refusal {
@@ -1164,15 +1164,15 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 			}
 		}
 		c.recordPreflight(ctx, op.ID, "compose plan", err)
-		return failedWith(err)
+		return failedWith(composePreflightStep(err, step), err)
 	}
 
 	req.rollback = rollback
 	if err := validateManifest(req); err != nil {
-		return failPreflight(errComposeConfig)
+		return failPreflight(stepComposeManifest, errComposeConfig)
 	}
 	if err := c.composePreflight(ctx, req); err != nil {
-		return failPreflight(err)
+		return failPreflight(stepComposeAvailability, err)
 	}
 	app := req.Manifest.Apps[req.App]
 	project := req.Manifest.ComposeProject(c.Environment, req.App)
@@ -1180,18 +1180,18 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	if app.Deploy.DeployTimeout != "" {
 		d, err := time.ParseDuration(app.Deploy.DeployTimeout)
 		if err != nil || d < time.Second {
-			return failPreflight(errComposeConfig)
+			return failPreflight(stepComposeBudget, errComposeConfig)
 		}
 		budget = d
 	}
 	stage, err := c.newComposeDir(".plan-")
 	if err != nil {
-		return failPreflight(err)
+		return failPreflight(stepComposeStaging, err)
 	}
 	defer c.cleanupCompose(ctx, stage)
 	auth, err := c.stageCompose(ctx, stage, req)
 	if err != nil {
-		return failPreflight(err)
+		return failPreflight(stepComposeEnvironment, err)
 	}
 	if auth != "" {
 		defer c.cleanupCompose(ctx, auth)
@@ -1222,29 +1222,29 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		if len(req.handoffServices) > 0 {
 			site, err := c.composeOn(ctx, req.Manifest, req.App)
 			if err != nil {
-				return failPreflight(err)
+				return failPreflight(stepComposeHandoffConfig, err)
 			}
 			cfg, err := c.composeConfigOn(ctx, site, stage, project)
 			if err != nil {
-				return failPreflight(err)
+				return failPreflight(stepComposeHandoffConfig, err)
 			}
 			if len(cfg.Services) == 0 {
-				return failPreflight(errComposeConfig)
+				return failPreflight(stepComposeHandoffConfig, errComposeConfig)
 			}
 			pins, tags, err := c.handoffOverride(ctx, project, cfg, req)
 			if err != nil {
-				return failPreflight(err)
+				return failPreflight(stepComposeHandoffPins, err)
 			}
 			handoffTags = tags
 			if len(pins) > 0 {
 				tmp, err := c.newComposeDir(".pins-")
 				if err != nil {
-					return failPreflight(err)
+					return failPreflight(stepComposeHandoffPins, err)
 				}
 				defer c.cleanupCompose(ctx, tmp)
 				file := filepath.Join(tmp, "pins.yaml")
 				if os.WriteFile(file, pinsOverride(pins), 0600) != nil {
-					return failPreflight(errComposeFiles)
+					return failPreflight(stepComposeHandoffPins, errComposeFiles)
 				}
 				files = []string{file}
 			}
@@ -1252,18 +1252,18 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	}
 	checked, err := c.composePlanIn(ctx, stage, actor, req, req.Adopt, files, req.handoffServices, reserve)
 	if err != nil {
-		return failPreflight(err)
+		return failPreflight(stepComposePlan, err)
 	}
 	plan := checked.Plan
 	for _, b := range plan.Blockers {
 		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonEvent(b)}) //nolint:errcheck // The first blocker determines the refusal.
 	}
 	if len(plan.Blockers) > 0 {
-		return failPreflight(Refusal(plan.Blockers[0]))
+		return failPreflight(stepComposeBlockers, Refusal(plan.Blockers[0]))
 	}
 	if req.Adopt {
 		if first := firstDifference(plan); first != "" {
-			return failPreflight(Refusal("adoption would change " + first + "; align the manifest first"))
+			return failPreflight(stepComposeAdoption, Refusal("adoption would change "+first+"; align the manifest first"))
 		}
 	}
 	// The check step of a publishing deploy confirms, before the project changes, that its routes and records can be
@@ -1275,17 +1275,17 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 			ing, err = c.publishCheck(ctx, op.ID, req, wants)
 		}
 		if err != nil {
-			return state.Outcome{State: "failed", Err: ingressFailure(err, errIngressPublish)}
+			return failedAt(stepComposePublishCheck, ingressFailure(err, errIngressPublish))
 		}
 	}
 	if handoff {
 		// Each pinned image is present before anything changes: on the target the pull put it there, on the source it never
 		// left, so this needs no registry (plan-39 a F1). Retagging runs after the pins are present and before up --pull never.
 		if err := c.ensureHandoffImages(ctx, req); err != nil {
-			return failPreflight(err)
+			return failPreflight(stepComposeHandoffImages, err)
 		}
 		if err := c.tagHandoffImages(ctx, checked.Site.host, handoffTags); err != nil {
-			return failPreflight(err)
+			return failPreflight(stepComposeHandoffTags, err)
 		}
 	}
 	source, err := json.Marshal(struct {
@@ -1293,23 +1293,23 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		Project     string `json:"project"`
 	}{req.ComposeFile, project})
 	if err != nil {
-		return failedWith(errComposeJournal)
+		return failedWith(stepComposeSource, errComposeJournal)
 	}
 	// The source is journaled before the project directory changes, so a rollback can redeploy this file. It is the Compose
 	// deploy's point of no return: Compose has no compensation, so from the first change a cancel is refused.
 	if err = c.cross(ctx, op.ID, state.Intent{Ordinal: composeSourceOrdinal, Kind: "compose_source", Name: project, Desired: source}, reasonCompose); err != nil {
 		if isCancelled(err) {
-			return failedWith(err)
+			return failedWith(stepComposeSource, err)
 		}
-		return failedWith(errComposeJournal)
+		return failedWith(stepComposeSource, errComposeJournal)
 	}
 	dir, err := c.replaceProjectDir(stage, project)
 	if err != nil {
-		return failedWith(err)
+		return failedWith(stepComposeInstall, err)
 	}
 	manifestJSON, err := json.Marshal(req.Manifest)
 	if err != nil {
-		return failedWith(errComposeJournal)
+		return failedWith(stepComposeManifest, errComposeJournal)
 	}
 	cleared := c.accountedRetainedData(req.Manifest, req.App)
 	if to := composeTargetServer(checked.Site.server, c.hosts()); to != "" {
@@ -1320,14 +1320,14 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	release := &state.Release{App: req.App, Digest: composeDigest(req.ComposeFile), Commit: req.Commit, Modified: req.Modified, Manifest: manifestJSON, ClearedRetained: cleared}
 	settings, err := releaseSettings(req, rollback)
 	if err != nil {
-		return failedWith(errComposeJournal)
+		return failedWith(stepComposeSettings, errComposeJournal)
 	}
 	if req.Adopt {
 		// On another server the node has no directory for the project yet, so a restart or down there would find nothing:
 		// install the adopted files there, as replaceProjectDir did here, and start nothing (4d review F7).
 		if checked.Site.remote {
 			if _, _, err := checked.Site.RunCompose(ctx, engine.ComposeRun{Project: project, Dir: dir, Command: engine.ComposeInstall{}}); err != nil {
-				return failedWith(checked.Site.failure(err, errComposeFiles))
+				return failedWith(stepComposeAdoptionInstall, checked.Site.failure(err, errComposeFiles))
 			}
 		}
 		return c.finishComposePublish(ctx, op.ID, req, ing, state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: release, Settings: settings})
@@ -1338,10 +1338,10 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	}
 	// The run is journaled before up starts, so recovery knows a run may have changed the project.
 	if err = c.Store.RecordIntent(ctx, op.ID, state.Intent{Ordinal: composeRunOrdinal, Kind: "compose", Name: project, Desired: source}); err != nil {
-		return failedWith(errComposeJournal)
+		return failedWith(stepComposeRunIntent, errComposeJournal)
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "issued", json.RawMessage(`{}`)); err != nil {
-		return failedWith(errComposeJournal)
+		return failedWith(stepComposeRunReceipt, errComposeJournal)
 	}
 	// Kedgr judges readiness itself: Compose's --wait fails a project whose service has exited, even with code 0, so a
 	// one-shot service could never be deployed. The budget counts from before up, as Compose's wait timeout did.
@@ -1362,6 +1362,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		// names another image now, on that image and off its pin (review S4-F3).
 		up = engine.ComposeUp{Mode: engine.UpHandoff, Services: req.handoffServices}
 	}
+	runStep := stepComposeUp
 	_, stderr, err := checked.Site.RunCompose(upCtx, engine.ComposeRun{Project: project, Dir: dir, Files: files, Command: up, DockerConfig: auth})
 	if err != nil {
 		c.recordComposeUpFailure(ctx, op.ID, req, checked.Site, err, stderr)
@@ -1391,20 +1392,21 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 			// ps lists the whole project; a handoff start answers only for the services it names (review S4-F5).
 			only = req.handoffServices
 		}
+		runStep = stepComposeReadiness
 		err = c.waitComposeOn(upCtx, checked.Site, project, dir, only, upStarted, deadline, budget)
 	}
 	if err != nil {
 		if err := c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
-			return failedWith(errComposeJournal)
+			return failedWith(stepComposeResult, errComposeJournal)
 		}
 		var r Refusal
 		if errors.As(err, &r) {
-			return failedWith(r)
+			return failedWith(runStep, r)
 		}
-		return failedWith(errComposeUp)
+		return failedWith(runStep, errComposeUp)
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
-		return failedWith(errComposeJournal)
+		return failedWith(stepComposeResult, errComposeJournal)
 	}
 	return c.finishComposePublish(ctx, op.ID, req, ing, state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: release, Settings: settings})
 }

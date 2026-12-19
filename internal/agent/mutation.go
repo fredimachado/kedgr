@@ -648,11 +648,14 @@ func (rt *routeRuntime) handleDiagnostics(call routeCall) {
 		writeError(w, 503, "unavailable", "diagnostics unavailable")
 		return
 	}
-	if len(items) == 0 {
+	if len(items) == 0 && op.State != "failed" {
 		writeError(w, 404, "not_found", "no diagnostics for this operation")
 		return
 	}
-	json.NewEncoder(w).Encode(api.Diagnostics{OperationID: op.ID, Reason: safeReason(op.Reason), Diagnostics: items}) //nolint:errcheck // This final HTTP response has no remaining error-reporting channel.
+	if items == nil {
+		items = []json.RawMessage{}
+	}
+	json.NewEncoder(w).Encode(api.Diagnostics{OperationID: op.ID, Reason: publicOperationReason(op), Diagnostics: items}) //nolint:errcheck // This final HTTP response has no remaining error-reporting channel.
 }
 
 func (rt *routeRuntime) handleResolve(call routeCall, read readRouteBody[api.ResolveRequest]) {
@@ -798,7 +801,17 @@ func (rt *routeRuntime) handleHistory(call routeCall) {
 		return
 	}
 	for _, op := range failures {
-		row := api.HistoryEntry{OperationID: op.OperationID, Kind: op.Kind, App: op.App, Commit: op.Commit, State: op.State, Created: op.Started, Tag: op.Tag, Reason: safeReason(op.Reason), Modified: op.Modified, SchemaBefore: op.SchemaBefore, SchemaAfter: op.SchemaAfter}
+		reason := safeReason(op.Reason)
+		if reason == "" && op.State == "failed" {
+			// Legacy history rows omit Err; fetch it only when a public reason is missing.
+			stored, err := d.Store.Operation(ctx, op.OperationID)
+			if err != nil {
+				operationError(w, err)
+				return
+			}
+			reason = publicOperationReason(stored)
+		}
+		row := api.HistoryEntry{OperationID: op.OperationID, Kind: op.Kind, App: op.App, Commit: op.Commit, State: op.State, Created: op.Started, Tag: op.Tag, Reason: reason, Modified: op.Modified, SchemaBefore: op.SchemaBefore, SchemaAfter: op.SchemaAfter}
 		out = append(out, row)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
@@ -1041,7 +1054,20 @@ func refusedByHandoff(w http.ResponseWriter, err error) bool {
 }
 
 func publicOperation(o state.Operation) api.Operation {
-	return api.Operation{ID: o.ID, State: o.State, Kind: o.Kind, App: o.App, Commit: o.Commit, Started: o.Started, Error: safeOperationError(o), Reason: safeReason(o.Reason), SchemaBefore: o.SchemaBefore, SchemaAfter: o.SchemaAfter}
+	return api.Operation{ID: o.ID, State: o.State, Kind: o.Kind, App: o.App, Commit: o.Commit, Started: o.Started, Error: safeOperationError(o), Reason: publicOperationReason(o), SchemaBefore: o.SchemaBefore, SchemaAfter: o.SchemaAfter}
+}
+
+func publicOperationReason(o state.Operation) string {
+	if reason := safeReason(o.Reason); reason != "" {
+		return reason
+	}
+	if o.State != "failed" {
+		return ""
+	}
+	if category := safeOperationError(o); category != "" {
+		return category
+	}
+	return "operation failed"
 }
 
 // safeReason returns a failure reason when it is the public kind the deploy package writes: at most 300 bytes

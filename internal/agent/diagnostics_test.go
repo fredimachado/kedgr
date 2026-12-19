@@ -106,11 +106,13 @@ func TestDiagnosticsNeedDeployScope(t *testing.T) {
 	}
 }
 
-func TestDiagnosticsAreNotFoundWithoutEvidence(t *testing.T) {
+func TestDiagnosticsAreNotFoundForUnknownOrSuccessfulOperations(t *testing.T) {
 	f := newDiagnosticsFixture(t)
-	for _, id := range []string{f.clean, "unknown"} {
-		if w := f.get("/operations/"+id+"/diagnostics", f.deployer); w.Code != 404 {
-			t.Fatalf("%s: %d %s", id, w.Code, w.Body.String())
+	for _, tc := range []struct{ id, message string }{{f.clean, "no diagnostics for this operation"}, {"unknown", "not found"}} {
+		w := f.get("/operations/"+tc.id+"/diagnostics", f.deployer)
+		var got api.Error
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 404 || got.Code != "not_found" || got.Message != tc.message {
+			t.Fatalf("%s: %d %s: %v", tc.id, w.Code, w.Body.String(), err)
 		}
 	}
 	r := httptest.NewRequest("POST", "/v1/projects/demo/environments/lab/operations/"+f.failed+"/diagnostics", nil)

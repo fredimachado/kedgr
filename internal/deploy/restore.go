@@ -203,13 +203,13 @@ func (c *Controller) runRestore(ctx context.Context, op state.Operation, actor A
 		}
 	}
 	if _, err := c.restoreCheck(ctx, actor, req); err != nil {
-		return state.Outcome{State: "failed", Err: string(restoreRefusal(err, errRestoreFailed))}
+		return failedAt(stepRestoreCheck, string(restoreRefusal(err, errRestoreFailed)))
 	}
 	removed := false
 	if req.RestoreInto != "" && c.Reserve != nil {
 		claims, err := c.reserveNames(ctx, req)
 		if err != nil {
-			return failedWith(err)
+			return failedWith(stepRestoreReservation, err)
 		}
 		defer func() {
 			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -228,17 +228,17 @@ func (c *Controller) runRestore(ctx context.Context, op state.Operation, actor A
 		Exec bool   `json:"exec,omitempty"`
 	}{req.RestoreKey, req.RestoreInto, exec})
 	if err != nil {
-		return state.Outcome{State: "failed", Err: string(errRestoreJournal)}
+		return failedAt(stepRestoreRecording, string(errRestoreJournal))
 	}
 	name := req.RestoreInto
 	if exec {
 		name = req.App
 	}
 	if err = c.Store.RecordIntent(ctx, op.ID, state.Intent{Ordinal: 1, Kind: restoreKind, Name: name, Desired: desired}); err != nil {
-		return state.Outcome{State: "failed", Err: string(errRestoreJournal)}
+		return failedAt(stepRestoreRecording, string(errRestoreJournal))
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "issued", json.RawMessage(`{}`)); err != nil {
-		return state.Outcome{State: "failed", Err: string(errRestoreJournal)}
+		return failedAt(stepRestoreRecording, string(errRestoreJournal))
 	}
 	if exec {
 		return c.runRestoreCommand(ctx, op, req, step)
@@ -248,12 +248,12 @@ func (c *Controller) runRestore(ctx context.Context, op state.Operation, actor A
 	removed = errors.Is(err, backup.ErrRestoreVolumeRemoved)
 	if err != nil {
 		if err := c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
-			return state.Outcome{State: "failed", Err: string(errRestoreJournal)}
+			return failedAt(stepRestoreResult, string(errRestoreJournal))
 		}
-		return state.Outcome{State: "failed", Err: string(restoreRefusal(err, errRestoreFailed))}
+		return failedAt(stepRestoreVolume, string(restoreRefusal(err, errRestoreFailed)))
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
-		return state.Outcome{State: "failed", Err: string(errRestoreJournal)}
+		return failedAt(stepRestoreResult, string(errRestoreJournal))
 	}
 	step("restored volume " + req.RestoreInto)
 	return state.Outcome{State: "succeeded"}
@@ -269,25 +269,25 @@ const restoreStderrSteps = 20
 func (c *Controller) runRestoreCommand(ctx context.Context, op state.Operation, req Request, step func(string)) state.Outcome {
 	job, target, err := c.restoreJob(ctx, req)
 	if err != nil {
-		return state.Outcome{State: "failed", Err: string(restoreRefusal(err, errRestoreFailed))}
+		return failedAt(stepRestoreCommandPrepare, string(restoreRefusal(err, errRestoreFailed)))
 	}
 	step("restoring " + req.RestoreKey + " into the command on " + target)
 	_, err = c.Restorer.RestoreCommand(ctx, op.ID, req.RestoreKey, job)
 	if err != nil {
 		if err := c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
-			return state.Outcome{State: "failed", Err: string(errRestoreJournal)}
+			return failedAt(stepRestoreResult, string(errRestoreJournal))
 		}
 		var failure *backup.CommandError
 		if !errors.As(err, &failure) {
-			return state.Outcome{State: "failed", Err: string(restoreRefusal(err, errRestoreFailed))}
+			return failedAt(stepRestoreCommand, string(restoreRefusal(err, errRestoreFailed)))
 		}
 		for _, line := range lastOutputLines(failure.Outcome.Output, restoreStderrSteps) {
 			step(line)
 		}
-		return state.Outcome{State: "failed", Err: string(errRestoreCommandFailed), Reason: commandReason(failure)}
+		return failedOutcomeAt(stepRestoreCommand, string(errRestoreCommandFailed), state.Outcome{Reason: commandReason(failure)})
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
-		return state.Outcome{State: "failed", Err: string(errRestoreJournal)}
+		return failedAt(stepRestoreResult, string(errRestoreJournal))
 	}
 	step("restored " + req.RestoreKey + " into the command on " + target)
 	return state.Outcome{State: "succeeded"}

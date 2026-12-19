@@ -43,15 +43,15 @@ func adoptionRefusal(r Refusal) bool {
 	return false
 }
 
-// applyAdoptionRefusal copies any public Refusal from an adoption plan error onto the failed operation's error and reason.
-func applyAdoptionRefusal(outcome *state.Outcome, err error) bool {
+// applyAdoptionRefusal finishes a preflight failure through the shared reason selector.
+func applyAdoptionRefusal(outcome *state.Outcome, step failureStep, err error) bool {
 	var refusal Refusal
-	if errors.As(err, &refusal) && PublicMessage(string(refusal)) {
+	public := errors.As(err, &refusal) && PublicMessage(string(refusal))
+	if public {
 		outcome.Err = string(refusal)
-		outcome.Reason = string(refusal)
-		return true
 	}
-	return false
+	*outcome = failedAt(step, outcome.Err)
+	return public
 }
 
 // sameDigestImage reports whether a and b name the same repository and digest, ignoring any tag carried alongside the digest.

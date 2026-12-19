@@ -164,7 +164,7 @@ func TestStreamOperationRecoveryChangesDuringFlush(t *testing.T) {
 		default:
 			t.Fatal("recovery event was not flushed")
 		}
-		if err := s.ResolveRecovery(ctx, state.Actor{ID: "admin"}, op.ID, "resolved"); err != nil {
+		if err := s.ResolveRecovery(ctx, state.Actor{ID: "admin"}, op.ID, "resolved", "operation failed: recovery resolution"); err != nil {
 			t.Fatal(err)
 		}
 		unblock()

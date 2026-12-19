@@ -445,11 +445,11 @@ func (c *Controller) HandoffPull(ctx context.Context, actor Actor, req Request, 
 func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outcome {
 	h, ok, err := c.Store.Handoff(ctx)
 	if err != nil || !ok || h.Phase != state.HandoffParked || h.Side != state.HandoffTarget || h.Attempt != req.move {
-		return state.Outcome{State: "failed", Err: string(errPullState)}
+		return failedAt(stepPullState, string(errPullState))
 	}
 	apps, err := c.Store.HandoffApps(ctx)
 	if err != nil {
-		return state.Outcome{State: "failed", Err: string(errPullState)}
+		return failedAt(stepPullApps, string(errPullState))
 	}
 	for _, a := range apps {
 		if a.Pulled {
@@ -457,7 +457,7 @@ func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outc
 		}
 		m, err := c.recordedManifest(ctx, a)
 		if err != nil {
-			return state.Outcome{State: "failed", Err: string(errPullState)}
+			return failedAt(stepPullManifest, string(errPullState))
 		}
 		refs := slices.Sorted(maps.Values(a.Pins))
 		if a.Image != "" {
@@ -466,19 +466,19 @@ func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outc
 		for _, ref := range refs {
 			named, err := reference.ParseNormalizedNamed(ref)
 			if err != nil {
-				return state.Outcome{State: "failed", Err: string(errPullImage)}
+				return failedAt(stepPullPin, string(errPullImage))
 			}
 			auth, err := c.registryAuth(ctx, m, reference.Domain(named), false)
 			if err != nil {
-				return state.Outcome{State: "failed", Err: string(errPullImage)}
+				return failedAt(stepPullCredentials, string(errPullImage))
 			}
 			if _, failure, err := c.ensureHandoffReference(ctx, ref, auth); err != nil {
 				logctx.From(ctx, c.Log).WarnContext(ctx, "handoff image unavailable", "failure", failure)
-				return state.Outcome{State: "failed", Err: string(errPullImage)}
+				return failedAt(stepPullImage, string(errPullImage))
 			}
 		}
 		if err := c.Store.MarkPulled(ctx, req.move, a.Name); err != nil {
-			return state.Outcome{State: "failed", Err: string(errPullState)}
+			return failedAt(stepPullProgress, string(errPullState))
 		}
 	}
 	return state.Outcome{State: "succeeded"}
@@ -772,36 +772,36 @@ func (c *Controller) HandoffStartable(ctx context.Context, sole Host, apps []sta
 func (c *Controller) runPark(ctx context.Context) state.Outcome {
 	h, ok, err := c.Store.Handoff(ctx)
 	if err != nil || !ok || h.Side != state.HandoffSource || (h.Phase != state.HandoffStopping && h.Phase != state.HandoffParked) {
-		return state.Outcome{State: "failed", Err: string(errParkState)}
+		return failedAt(stepParkState, string(errParkState))
 	}
 	if h.Phase == state.HandoffParked {
 		return state.Outcome{State: "succeeded"}
 	}
 	apps, err := c.Store.HandoffApps(ctx)
 	if err != nil {
-		return state.Outcome{State: "failed", Err: string(errParkState)}
+		return failedAt(stepParkApps, string(errParkState))
 	}
 	if c.DropProbeHelper != nil {
 		if err := c.DropProbeHelper(ctx); err != nil {
-			return state.Outcome{State: "failed", Err: string(errParkHelper)}
+			return failedAt(stepParkHelper, string(errParkHelper))
 		}
 	}
 	// The claims of what is stopped are collected here and never released.
 	ctx, _, _ = removalContext(ctx)
 	for i := len(apps) - 1; i >= 0; i-- {
 		if err := c.stopForPark(ctx, apps[i]); err != nil {
-			return state.Outcome{State: "failed", Err: string(errParkStop)}
+			return failedAt(stepParkStop, string(errParkStop))
 		}
 	}
 	if err := c.waitContainersGone(ctx, apps); err != nil {
-		return state.Outcome{State: "failed", Err: string(errParkContainers)}
+		return failedAt(stepParkDrain, string(errParkContainers))
 	}
 	vols, _, err := c.handoffVolumes(ctx, apps, false)
 	if err != nil {
-		return state.Outcome{State: "failed", Err: string(errParkVolumes)}
+		return failedAt(stepParkVolumes, string(errParkVolumes))
 	}
 	if err := c.Store.FinishPark(ctx, h.Attempt, vols); err != nil {
-		return state.Outcome{State: "failed", Err: string(errParkState)}
+		return failedAt(stepParkRecording, string(errParkState))
 	}
 	return state.Outcome{State: "succeeded"}
 }

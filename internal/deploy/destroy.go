@@ -410,18 +410,18 @@ func (c *Controller) runDestroy(ctx context.Context, op state.Operation, actor A
 	}
 	d, err := c.destroyFor(ctx, actor, req)
 	if err != nil {
-		return removeFailure(err, errDestroyPreflight)
+		return removeFailure(stepDestroyCheck, err, errDestroyPreflight)
 	}
 	for _, blocker := range d.plan.Blockers {
 		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonEvent(blocker)}) //nolint:errcheck // The first blocker determines the refusal.
 	}
 	if len(d.plan.Blockers) > 0 {
-		return removeFailure(Refusal(d.plan.Blockers[0]), errDestroyPreflight)
+		return removeFailure(stepDestroyBlockers, Refusal(d.plan.Blockers[0]), errDestroyPreflight)
 	}
 	// The tunnel is remembered before managed ingress is forgotten, so a later destroy can still find it.
 	if d.tunnel != nil {
 		if err = c.Store.SetKeptTunnel(ctx, op.ID, *d.tunnel); err != nil {
-			return state.Outcome{State: "failed", Err: string(errDestroyState)}
+			return failedAt(stepDestroyTunnelRecording, string(errDestroyState))
 		}
 	}
 	journal := 0
@@ -450,11 +450,11 @@ func (c *Controller) runDestroy(ctx context.Context, op state.Operation, actor A
 	}
 	if req.Tunnel {
 		if err = c.finishTunnel(ctx, op.ID, step); err != nil {
-			return state.Outcome{State: "failed", Err: string(errDestroyState)}
+			return failedAt(stepDestroyTunnel, string(errDestroyState))
 		}
 	}
 	if err := c.sweepClaims(ctx); err != nil {
-		return state.Outcome{State: "failed", Err: string(errDestroyState)}
+		return failedAt(stepDestroyClaims, string(errDestroyState))
 	}
 	return state.Outcome{State: "succeeded"}
 }
@@ -495,18 +495,18 @@ func (c *Controller) sweepClaims(ctx context.Context) error {
 func (c *Controller) removeContainersAndImages(ctx context.Context, d *destruction, step func(string)) state.Outcome {
 	hosts, err := c.destroyHosts(ctx)
 	if err != nil {
-		return removeFailure(err, errDestroyContainers)
+		return removeFailure(stepDestroyInventory, err, errDestroyContainers)
 	}
 	for _, de := range hosts {
 		// Docker removes the task containers of a deleted service a moment later, and an image they use cannot go before
 		// they do.
 		if err := waitTasksGone(ctx, de, d.services); err != nil {
-			return state.Outcome{State: "failed", Err: string(errDestroyContainers)}
+			return failedAt(stepDestroyDrain, string(errDestroyContainers))
 		}
 		// Read again: a container may have started or stopped since the plan.
 		containers, err := de.InventoryContainers(ctx)
 		if err != nil {
-			return state.Outcome{State: "failed", Err: string(errDestroyContainers)}
+			return failedAt(stepDestroyInventory, string(errDestroyContainers))
 		}
 		for _, ctr := range containers {
 			kind, removable := c.destroyable(ctr)
@@ -516,7 +516,7 @@ func (c *Controller) removeContainersAndImages(ctx context.Context, d *destructi
 				step("kept container " + containerName(ctr) + ": " + ctr.State)
 			default:
 				if err = de.RemoveContainer(ctx, ctr.ID); err != nil && !statusIs(err, 404) {
-					return state.Outcome{State: "failed", Err: string(errDestroyContainers)}
+					return failedAt(stepDestroyContainers, string(errDestroyContainers))
 				}
 				step("removed container " + containerName(ctr))
 			}
@@ -528,7 +528,7 @@ func (c *Controller) removeContainersAndImages(ctx context.Context, d *destructi
 			step("removed image " + ref)
 		}
 		if failure != "" {
-			return state.Outcome{State: "failed", Err: failure}
+			return failedAt(stepDestroyPrune, failure)
 		}
 	}
 	return state.Outcome{State: "succeeded"}

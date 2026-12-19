@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +25,33 @@ type finalReasonEngine struct {
 	spec      json.RawMessage
 	triggered bool
 	foreign   bool
+}
+
+func TestOperationReadPreservesMissingHealthcheckAdvice(t *testing.T) {
+	s := openIngressStoreWithOpener(t, state.Open)
+	f := &finalReasonEngine{store: s}
+	c := &deploy.Controller{Store: s, Engine: f, Hosts: hostOf(f), Environment: "lab"}
+	one := 1
+	m := manifest.Manifest{Project: "demo", Network: "overlay", Apps: map[string]manifest.App{"web": {Kind: "image", Image: "example/web", Roles: map[string]manifest.Role{"worker": {Replicas: &one}}}}}
+	ctx := context.Background()
+	op, _, err := c.Admit(ctx, deploy.Actor{ID: "a", Admin: true}, deploy.Request{DeployRequest: api.DeployRequest{RequestID: "missing-health", App: "web", Version: "sha256:" + strings.Repeat("a", 64), Manifest: m}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	token := "bty.demo.lab." + strings.Repeat("a", 64)
+	h := NewDeploymentHandler(Config{Project: "demo", Environment: "lab", Tokens: []Token{{Digest: Digest(token), Scope: "read"}}}, nil, nil, c)
+	r := httptest.NewRequest(http.MethodGet, "/v1/projects/demo/environments/lab/operations/"+op.ID, nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	const want = "role web/worker has no health check; set health on the role or add a HEALTHCHECK to its image"
+	var got api.Operation
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || got.State != "failed" || got.Error != want || got.Reason != want {
+		t.Fatalf("operation read: HTTP %d %s: %v", w.Code, w.Body.String(), err)
+	}
 }
 
 func (f *finalReasonEngine) InspectService(ctx context.Context, _ string) (engine.ServiceSnapshot, error) {

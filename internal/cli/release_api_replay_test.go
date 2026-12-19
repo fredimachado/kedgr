@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"kedgr/internal/agentclient"
+	"kedgr/internal/api"
 	"kedgr/internal/state"
 )
 
@@ -228,7 +229,7 @@ type releaseExchange struct {
 	frames    []operationEvent
 }
 
-func releaseExchangeRead(t *testing.T, records map[string]releaseResponse) releaseExchange {
+func releaseExchangeRead(t *testing.T, records map[string]releaseResponse, reason string) releaseExchange {
 	t.Helper()
 	id, _ := releaseAccepted(t, records["agent-accepted.golden"])
 	doc := records["agent-operation.golden"]
@@ -245,7 +246,10 @@ func releaseExchangeRead(t *testing.T, records map[string]releaseResponse) relea
 	if op["id"] != id || op["state"] != "failed" || op["kind"] != "deploy" || op["app"] != "api" || op["commit"] != "abc123" || op["error"] != "deployment preflight failed" {
 		t.Fatalf("operation: %s", doc.Body)
 	}
-	for _, key := range []string{"reason", "schema_before", "schema_after"} {
+	if got, present := op["reason"]; (reason == "" && present) || (reason != "" && got != reason) {
+		t.Fatalf("operation reason: got %v, want %q", got, reason)
+	}
+	for _, key := range []string{"schema_before", "schema_after"} {
 		if _, ok := op[key]; ok {
 			t.Fatalf("unexpected optional member %s", key)
 		}
@@ -263,6 +267,14 @@ func releaseExchangeRead(t *testing.T, records map[string]releaseResponse) relea
 	if err != nil || cursor != 2 || len(frames) != 3 || frames[0].ID != 1 || frames[0].Kind != "accepted" || frames[1].ID != 2 || frames[1].Kind != "failed" || frames[2].ID != 0 || frames[2].Kind != "terminal" {
 		t.Fatalf("events cursor %d frames %+v: %v", cursor, frames, err)
 	}
+	failed := []byte(`{}`)
+	if reason != "" {
+		failed, err = json.Marshal(api.OutcomeEvent{State: "failed", Reason: reason})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	releaseEqualJSON(t, frames[1].Data, failed)
 	terminal := releaseObject(t, frames[2].Data)
 	nested, ok := terminal["operation"].(map[string]any)
 	if !ok || terminal["status"] != "failed" {
@@ -289,13 +301,18 @@ func releaseExchangeRead(t *testing.T, records map[string]releaseResponse) relea
 		return releaseHTTP(doc), nil
 	})}
 	decoded, result, err := agentclient.ReadOperation(context.Background(), client, &agentclient.Target{Base: base, Prefix: releasePrefix, Token: releaseReadToken}, id)
-	if err != nil || result.Status != 200 || decoded.ID != id || decoded.State != "failed" || decoded.Kind != "deploy" || decoded.App != "api" || decoded.Commit != "abc123" || !decoded.Started.Equal(timestamp) || decoded.Error != "deployment preflight failed" {
+	if err != nil || result.Status != 200 || decoded.ID != id || decoded.State != "failed" || decoded.Kind != "deploy" || decoded.App != "api" || decoded.Commit != "abc123" || !decoded.Started.Equal(timestamp) || decoded.Error != "deployment preflight failed" || decoded.Reason != reason {
 		t.Fatalf("decoded operation %+v, status %d: %v", decoded, result.Status, err)
 	}
 	delete(op, "id")
 	delete(op, "started")
 	delete(nested, "id")
 	delete(nested, "started")
+	// v0.8.0 operation_watch.go uses json.Unmarshal for status and decodes event
+	// payloads into any; operation_events.go checks json.Valid, not member names.
+	// Compare the unchanged contract after checking this tolerated addition above.
+	delete(op, "reason")
+	delete(nested, "reason")
 	return releaseExchange{operation: op, terminal: terminal, frames: frames}
 }
 func releaseOperationEvents(t *testing.T, path string) {
@@ -305,7 +322,8 @@ func releaseOperationEvents(t *testing.T, path string) {
 		releaseHeaders(t, fresh[name], old[name])
 	}
 	synctest.Test(t, func(t *testing.T) {
-		a, b := releaseExchangeRead(t, fresh), releaseExchangeRead(t, old)
+		a := releaseExchangeRead(t, fresh, "deploy failed before the rollout: deployment plan")
+		b := releaseExchangeRead(t, old, "")
 		if !reflect.DeepEqual(a.operation, b.operation) || !reflect.DeepEqual(a.terminal, b.terminal) {
 			t.Fatalf("operation or terminal differs: %+v / %+v", a, b)
 		}
@@ -313,7 +331,9 @@ func releaseOperationEvents(t *testing.T, path string) {
 			if a.frames[i].ID != b.frames[i].ID || a.frames[i].Kind != b.frames[i].Kind {
 				t.Fatalf("frame %d differs", i)
 			}
-			releaseEqualJSON(t, a.frames[i].Data, b.frames[i].Data)
+			if i == 0 {
+				releaseEqualJSON(t, a.frames[i].Data, b.frames[i].Data)
+			}
 		}
 	})
 }

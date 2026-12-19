@@ -884,12 +884,16 @@ func (s *Store) Finish(ctx context.Context, id string, o Outcome) error {
 }
 
 // ResolveRecovery finishes an operation stuck in recovery_required as failed and releases its lock.
-func (s *Store) ResolveRecovery(ctx context.Context, actor Actor, id, reason string) error {
+// The operator's reason stays in the event; publicReason fills a missing operation reason.
+func (s *Store) ResolveRecovery(ctx context.Context, actor Actor, id, reason, publicReason string) error {
 	if actor.ID == "" {
 		return errors.New("actor required")
 	}
 	if reason == "" {
 		return errors.New("reason required")
+	}
+	if publicReason == "" {
+		return errors.New("public reason required")
 	}
 	tx, err := s.begin(ctx)
 	if err != nil {
@@ -907,7 +911,7 @@ func (s *Store) ResolveRecovery(ctx context.Context, actor Actor, id, reason str
 		return ErrConflict
 	}
 	// schema_before and schema_after keep the states the operation recorded.
-	if _, err = tx.ExecContext(ctx, `UPDATE operations SET state=?,error=? WHERE environment=? AND id=?`, "failed", "recovery resolved by admin", s.env, id); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE operations SET state=?,error=?,reason=COALESCE(NULLIF(reason,''),?) WHERE environment=? AND id=?`, "failed", "recovery resolved by admin", publicReason, s.env, id); err != nil {
 		return err
 	}
 	data, err := json.Marshal(api.OutcomeEvent{State: "failed", Reason: reason})
