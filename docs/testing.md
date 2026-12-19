@@ -10,6 +10,11 @@
   `credstore.None()` and the e2e harness exports `KEDGR_TOKEN_STORE=none`.
   Only the dedicated store test may use the OS store, with
   `KEDGR_TEST_OS_STORE=1` and a random service name it deletes.
+- A test that proves nothing was written to the user configuration directory
+  accepts `fs.ErrNotExist` when it reads that directory. On macOS
+  `os.UserConfigDir` is `$HOME/Library/Application Support`, which an empty
+  test home lacks. Point `XDG_CONFIG_HOME` at a missing directory so Linux
+  runs cover the same case, as `setupCloudflareFixture` does.
 - Also run `./internal/cfoauth/...`, `./internal/cli/...` and
   `./internal/credstore/credtest/...` with `-tags kedgr_e2e` (and `-race` in
   WSL/Linux) to cover the isolated file store, subprocess refresh and e2e test
