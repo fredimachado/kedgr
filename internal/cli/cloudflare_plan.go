@@ -39,11 +39,11 @@ type cloudflarePlan struct {
 	additionalConsent    bool
 	authorizedAdditional bool
 	accessPermissions    bool
-	preparation       *manifest.CloudflarePreparation
-	snippet           string
-	existingMode      string
-	existingTokenID   string
-	expiryKnown       bool
+	preparation          *manifest.CloudflarePreparation
+	snippet              string
+	existingMode         string
+	existingTokenID      string
+	expiryKnown          bool
 
 	// Preserve the first access decision without retaining credentials in the plan.
 	sessionErr    error
