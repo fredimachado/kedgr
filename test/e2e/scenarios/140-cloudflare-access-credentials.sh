@@ -319,12 +319,15 @@ for want in \
   "Add account-wide permissions" \
   "+ Access Apps and Policies Edit" \
   "+ Access Organizations, Identity Providers, and Groups Edit" \
-  "Additional Cloudflare consent is required."; do
+  "Additional Cloudflare consent is required." \
+  "resolved after authorization"; do
   grep -Fq "$want" <<<"$step2_text" || die "step 2 text preview missing $want" "$step2_text"
 done
 step2_json=$("$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --dry-run --json 2>"$work/step2j.err") || die "step 2 JSON preview failed" "$(cat "$work/step2j.err")"
 jq -e '
   .planned_action=="replace"
+  and .incomplete==true
+  and .credential_policy==null
   and .additional_consent==true
   and .cloudflare_access==true
   and (.missing_scopes | index("access.write") != null)
@@ -332,16 +335,75 @@ jq -e '
   and (.missing_scopes | index("zone-access.write") == null)
 ' <<<"$step2_json" >/dev/null || die "step 2 JSON preview unexpected" "$step2_json"
 [ ! -e "$work/browser.events" ] || die "step 2 preview opened browser"
-after_preview_creates=$(curl_local -fsS "http://$addr/_fake/calls" | jq --argjson n "$before_calls" '[.[$n:][] | select(.Operation=="tokens_create")] | length') || die "count preview creates"
-[ "$after_preview_creates" -eq 0 ] || die "step 2 preview created tokens"
+after_preview_calls=$(curl_local -fsS "http://$addr/_fake/calls" | jq --argjson n "$before_calls" '[.[$n:][] | select(.Operation=="tokens_create" or .Operation=="permission_groups")] | length') || die "count preview calls"
+[ "$after_preview_calls" -eq 0 ] || die "step 2 preview called permission_groups or created tokens"
 pass "step 2: protected image + Compose overlay previews precisely the two account-wide Access additions"
+
+# 2b. Fresh Access environment (no token yet) on a standard DNS-only session must also
+# produce an incomplete dry-run preview without failing on the filtered permission catalog.
+cat >"$nodns_dir/.kedgr/kedgr.yml" <<YML
+project: $nodns_proj
+network: $nodns_proj-$nodns_env
+ingress:
+  cloudflare:
+    account_id: $acct_id
+    api_token_secret: CF_TOKEN
+    dns: false
+    tunnel: $nodns_proj-$nodns_env
+    image: $pinned
+    access:
+      login: [onetimepin]
+      policies:
+        team:
+          emails: [ops@example.com]
+apps:
+  web:
+    kind: image
+    image: $web_repo
+    roles:
+      main:
+        port: 80
+        hostnames: [$nodns_host]
+        access: team
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+"$CF_CLI_BIN" context link --manifest-dir "$nodns_dir/.kedgr" --config "$cfg" >/dev/null || die "link nodns project"
+before_fresh_calls=$(curl_local -fsS "http://$addr/_fake/calls" | jq 'length') || die "read fake calls before step 2b"
+step2b_text=$("$CF_CLI_BIN" cloudflare connect --context "$nodns_proj/$nodns_env" --config "$cfg" --dry-run 2>"$work/step2b.err") || die "step 2b fresh Access text preview failed" "$(cat "$work/step2b.err")"
+for want in \
+  "Access Apps and Policies Edit" \
+  "Access Organizations, Identity Providers, and Groups Edit" \
+  "Cloudflare Tunnel Write" \
+  "access.write" \
+  "access-acct.write" \
+  "resolved after authorization"; do
+  grep -Fq "$want" <<<"$step2b_text" || die "step 2b fresh Access preview missing $want" "$step2b_text"
+done
+step2b_json=$("$CF_CLI_BIN" cloudflare connect --context "$nodns_proj/$nodns_env" --config "$cfg" --dry-run --json 2>"$work/step2bj.err") || die "step 2b fresh Access JSON preview failed" "$(cat "$work/step2bj.err")"
+jq -e '
+  .planned_action=="create"
+  and .incomplete==true
+  and .credential_policy==null
+  and .additional_consent==true
+  and .cloudflare_access==true
+  and (.missing_scopes | index("access.write") != null)
+  and (.missing_scopes | index("access-acct.write") != null)
+' <<<"$step2b_json" >/dev/null || die "step 2b fresh Access JSON preview unexpected" "$step2b_json"
+after_fresh_calls=$(curl_local -fsS "http://$addr/_fake/calls" | jq --argjson n "$before_fresh_calls" '[.[$n:][] | select(.Operation=="tokens_create" or .Operation=="permission_groups")] | length') || die "count step 2b calls"
+[ "$after_fresh_calls" -eq 0 ] || die "step 2b fresh Access preview called permission_groups or created tokens"
+pass "step 2b: fresh Access environment dry-run reports incomplete plan on DNS-only session without policy error"
 
 # ---------------------------------------------------------------------------
 # Step 3: Decline consent; attempt protected publication; verify safe refusal and no public fallback.
 # ---------------------------------------------------------------------------
 curl_local -fsS -X DELETE "http://$addr/_fake/calls" >/dev/null || die "clear calls before step 3"
 cat >"$work/step3-decline.json" <<'JSON'
-[{"wait_text":"Update the managed credential?","timeout":"60s"},
+[{"wait_text":"Authorize additional Cloudflare permissions?","timeout":"60s"},
  {"type":"n"},{"keys":["enter"]},{"expect_exit":1},{"snapshot":"declined"}]
 JSON
 "$TUI_BIN" --command "$CF_CLI_BIN cloudflare connect --context $dns_proj/$dns_env --config $cfg" \
@@ -394,7 +456,9 @@ pass "step 4a: noninteractive --json and CI=true refuse missing Access scopes wi
 # 4b. Drive interactive incremental consent through the terminal driver (drops inherited CI).
 curl_local -fsS -X DELETE "http://$addr/_fake/calls" >/dev/null || die "clear calls before step 4b"
 cat >"$work/step4-upgrade.json" <<'JSON'
-[{"wait_text":"Update the managed credential?","timeout":"60s"},{"snapshot":"preview"},
+[{"wait_text":"Authorize additional Cloudflare permissions?","timeout":"60s"},{"snapshot":"auth-consent"},
+ {"type":"y"},{"keys":["enter"]},
+ {"wait_text":"Update the managed credential?","timeout":"60s"},{"snapshot":"preview"},
  {"type":"y"},{"keys":["enter"]},{"wait_text":"Cloudflare connected.","timeout":"60s"},
  {"expect_exit":0},{"snapshot":"complete"}]
 JSON
@@ -446,39 +510,9 @@ pass "step 4: interactive incremental consent replaced token with exact Access p
 
 # ---------------------------------------------------------------------------
 # Step 5: DNS-disabled protected environment (both Access rights, zero zone grants).
+# Manifest was written and linked in step 2b; now that the session holds Access scopes,
+# connect resolves the full policy and installs with zero additional browser opens.
 # ---------------------------------------------------------------------------
-cat >"$nodns_dir/.kedgr/kedgr.yml" <<YML
-project: $nodns_proj
-network: $nodns_proj-$nodns_env
-ingress:
-  cloudflare:
-    account_id: $acct_id
-    api_token_secret: CF_TOKEN
-    dns: false
-    tunnel: $nodns_proj-$nodns_env
-    image: $pinned
-    access:
-      login: [onetimepin]
-      policies:
-        team:
-          emails: [ops@example.com]
-apps:
-  web:
-    kind: image
-    image: $web_repo
-    roles:
-      main:
-        port: 80
-        hostnames: [$nodns_host]
-        access: team
-        health:
-          test: ["CMD", "true"]
-          interval: 2s
-          timeout: 2s
-          start_period: 1s
-          retries: 3
-YML
-"$CF_CLI_BIN" context link --manifest-dir "$nodns_dir/.kedgr" --config "$cfg" >/dev/null || die "link nodns project"
 step5_out=$(CI= PATH="$work/browser-bin:$PATH" "$CF_CLI_BIN" cloudflare connect --context "$nodns_proj/$nodns_env" --config "$cfg" --confirm "$nodns_proj/$nodns_env" --json 2>"$work/step5.err") || die "step 5 DNS-off connect failed" "$(cat "$work/step5.err")"
 jq -e '.outcome_state=="connected" and .credential_confirmed==true' <<<"$step5_out" >/dev/null || die "step 5 unexpected outcome" "$step5_out"
 st5=$("$CF_CLI_BIN" cloudflare status --context "$nodns_proj/$nodns_env" --config "$cfg" --json) || die "read step 5 status"
