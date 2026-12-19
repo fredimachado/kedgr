@@ -2,7 +2,6 @@ package cloudflare_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +9,6 @@ import (
 	"testing"
 
 	"kedgr/internal/cloudflare"
-	"kedgr/internal/cloudflare/cftest"
 )
 
 func TestClassifyFailure(t *testing.T) {
@@ -43,31 +41,5 @@ func TestClassifyFailure(t *testing.T) {
 				t.Errorf("error text %v, want cloudflare Access request failed", err)
 			}
 		})
-	}
-}
-
-func TestAccessInventoryNamesTheFailedRead(t *testing.T) {
-	for _, read := range []string{"organization", "identity_providers", "policies", "apps"} {
-		t.Run(read, func(t *testing.T) {
-			f := cftest.New(token, "acct")
-			path := read
-			if read == "organization" {
-				path = "organizations"
-			}
-			f.FailRequests("GET", "/accounts/acct/access/"+path, 500)
-			server := httptest.NewServer(f.Handler())
-			t.Cleanup(server.Close)
-			c := &cloudflare.Client{BaseURL: server.URL + "/client/v4", Token: token}
-			_, err := c.AccessInventory(t.Context(), "acct")
-			if got := cloudflare.AccessRead(fmt.Errorf("outer: %w", err)); got != read {
-				t.Errorf("read %q, want %q", got, read)
-			}
-			if got := cloudflare.ClassifyFailure(err); got.Status != 500 || got.Class != "status" {
-				t.Errorf("classification %+v, want status 500", got)
-			}
-		})
-	}
-	if got := cloudflare.AccessRead(errors.New("policies")); got != "" {
-		t.Errorf("unrelated error has read %q", got)
 	}
 }
