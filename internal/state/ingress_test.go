@@ -406,3 +406,148 @@ func TestKeptTunnelIsRememberedUnderTheLockAndForgottenWhenIngressIsApplied(t *t
 		t.Fatalf("after SetIngress: %v", err)
 	}
 }
+
+func TestCreatedTunnelReceiptRequiresOwnedIngressWrite(t *testing.T) {
+	s, _, _ := testStore(t)
+	ctx := context.Background()
+	st := IngressState{AccountID: "acct", APITokenSecret: "CF_TOKEN", TunnelID: "tunnel-1", TunnelName: "demo-prod"}
+	assertReceipt := func(want bool) {
+		t.Helper()
+		if got, err := s.TunnelCreated(ctx, st); err != nil || got != want {
+			t.Fatalf("creation receipt = %v, %v; want %v", got, err, want)
+		}
+	}
+	assertReceipt(false)
+	if err := s.SetIngressWithNewTunnel(ctx, "missing", st); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unlocked creation write: %v", err)
+	}
+	assertReceipt(false)
+	if _, err := s.Ingress(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("ingress after refused write: %v", err)
+	}
+	op := openIngressOp(t, s, "apply")
+	if err := s.SetIngress(ctx, op.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	assertReceipt(false)
+	if err := s.SetKeptTunnel(ctx, op.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	// Refuse the last write so both the ingress update and its receipt must roll back.
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER refuse_kept_clear BEFORE DELETE ON metadata
+  WHEN OLD.name='kept_tunnel:test' BEGIN SELECT RAISE(ABORT, 'refused by the test'); END`); err != nil {
+		t.Fatal(err)
+	}
+	st.TunnelID = "tunnel-2"
+	if err := s.SetIngressWithNewTunnel(ctx, op.ID, st); err == nil {
+		t.Fatal("creation through refusing trigger succeeded")
+	}
+	assertReceipt(false)
+	if got, err := s.Ingress(ctx); err != nil || got.TunnelID != "tunnel-1" {
+		t.Fatalf("ingress after rollback: %+v %v", got, err)
+	}
+	if got, err := s.KeptTunnel(ctx); err != nil || got.TunnelID != "tunnel-1" {
+		t.Fatalf("kept tunnel after rollback: %+v %v", got, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DROP TRIGGER refuse_kept_clear`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetIngressWithNewTunnel(ctx, op.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	assertReceipt(true)
+	if got, err := s.Ingress(ctx); err != nil || got.TunnelID != st.TunnelID {
+		t.Fatalf("created ingress: %+v %v", got, err)
+	}
+	if _, err := s.KeptTunnel(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("kept record after creation: %v", err)
+	}
+}
+
+func TestCreatedTunnelReceiptMatchesOriginalIdentity(t *testing.T) {
+	s, dir, key := testStore(t)
+	ctx := context.Background()
+	st := IngressState{AccountID: "acct", APITokenSecret: "CF_TOKEN", TunnelID: "tunnel-1", TunnelName: "demo-prod"}
+	op := openIngressOp(t, s, "apply")
+	if err := s.SetIngressWithNewTunnel(ctx, op.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	assertReceipt := func(candidate IngressState, want bool) {
+		t.Helper()
+		if got, err := s.TunnelCreated(ctx, candidate); err != nil || got != want {
+			t.Fatalf("creation receipt for %+v = %v, %v; want %v", candidate, got, err, want)
+		}
+	}
+	assertReceipt(st, true)
+	for _, field := range []string{"account", "id", "name"} {
+		other := st
+		switch field {
+		case "account":
+			other.AccountID = "other"
+		case "id":
+			other.TunnelID = "other"
+		case "name":
+			other.TunnelName = "other"
+		}
+		assertReceipt(other, false)
+	}
+	updated := st
+	updated.APITokenSecret = "OTHER_TOKEN"
+	updated.AccessSession = "168h"
+	updated.DNS = true
+	if err := s.SetIngress(ctx, op.ID, updated); err != nil {
+		t.Fatal(err)
+	}
+	assertReceipt(updated, true)
+	adopted := st
+	adopted.TunnelID = "adopted"
+	if err := s.SetIngress(ctx, op.ID, adopted); err != nil {
+		t.Fatal(err)
+	}
+	assertReceipt(adopted, false)
+	assertReceipt(st, true)
+	if err := s.SetKeptTunnel(ctx, op.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearIngress(ctx, op.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertReceipt(st, true)
+	replacement := st
+	replacement.TunnelID = "tunnel-2"
+	if err := s.SetIngressWithNewTunnel(ctx, op.ID, replacement); err != nil {
+		t.Fatal(err)
+	}
+	assertReceipt(st, false)
+	assertReceipt(replacement, true)
+	if err := s.ClearKeptTunnel(ctx, "missing"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unlocked clear: %v", err)
+	}
+	assertReceipt(replacement, true)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := Open(dir, key, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := peer.TunnelCreated(ctx, replacement); err != nil || got {
+		t.Fatalf("receipt in another environment: %v %v", got, err)
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir, key, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	assertReceipt(replacement, true)
+	if err := s.SetKeptTunnel(ctx, op.ID, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearKeptTunnel(ctx, op.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertReceipt(replacement, false)
+}

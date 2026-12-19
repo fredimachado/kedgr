@@ -675,12 +675,14 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 		return failedAt(stepIngressConnector, "deployment preflight failed")
 	}
 	tunnel := t.tunnel
+	record := c.Store.SetIngress
 	if tunnel == nil {
 		created, err := t.cf.CreateTunnel(ctx, t.account, t.tunnelName)
 		if err != nil {
 			return fail(stepIngressTunnel, errIngressPublish)
 		}
 		tunnel = &created
+		record = c.Store.SetIngressWithNewTunnel
 	}
 	if err := c.checkForeignTunnel(ctx, t.account, tunnel.ID); err != nil {
 		return fail(stepIngressOwnership, err)
@@ -689,7 +691,7 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	if t.access != nil {
 		st.AccessSession = accessSession(t.access)
 	}
-	if err = c.Store.SetIngress(ctx, op.ID, st); err != nil {
+	if err = record(ctx, op.ID, st); err != nil {
 		return fail(stepIngressRecording, errIngressState)
 	}
 	ing.st = st

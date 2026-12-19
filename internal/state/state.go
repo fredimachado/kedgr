@@ -1477,6 +1477,16 @@ func (s *Store) Ingress(ctx context.Context) (IngressState, error) {
 // SetIngress records the environment's managed ingress configuration. A zero Updated is stamped now.
 // It requires the environment lock to be held by opID.
 func (s *Store) SetIngress(ctx context.Context, opID string, st IngressState) error {
+	return s.setIngress(ctx, opID, st, false)
+}
+
+// SetIngressWithNewTunnel records ingress and the identity of the tunnel Kedgr created.
+// It requires the environment lock to be held by opID.
+func (s *Store) SetIngressWithNewTunnel(ctx context.Context, opID string, st IngressState) error {
+	return s.setIngress(ctx, opID, st, true)
+}
+
+func (s *Store) setIngress(ctx context.Context, opID string, st IngressState, created bool) error {
 	if st.AccountID == "" || st.APITokenSecret == "" || st.TunnelID == "" || st.TunnelName == "" {
 		return errors.New("invalid ingress state")
 	}
@@ -1500,11 +1510,45 @@ func (s *Store) SetIngress(ctx context.Context, opID string, st IngressState) er
 	if err != nil {
 		return err
 	}
+	if created {
+		raw, err := json.Marshal(createdTunnel{AccountID: st.AccountID, TunnelID: st.TunnelID, TunnelName: st.TunnelName})
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO metadata VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value`, s.createdTunnelName(), raw); err != nil {
+			return err
+		}
+	}
+
 	// A tunnel in use again is no longer one that was left behind.
 	if _, err = tx.ExecContext(ctx, `DELETE FROM metadata WHERE name=?`, s.keptTunnelName()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+type createdTunnel struct {
+	AccountID  string `json:"account_id"`
+	TunnelID   string `json:"tunnel_id"`
+	TunnelName string `json:"tunnel_name"`
+}
+
+func (s *Store) createdTunnelName() string { return "created_tunnel:" + s.env }
+
+// TunnelCreated reports whether Kedgr recorded creating this exact tunnel for the environment.
+func (s *Store) TunnelCreated(ctx context.Context, st IngressState) (bool, error) {
+	var raw []byte
+	if err := s.queryRow(ctx, `SELECT value FROM metadata WHERE name=?`, s.createdTunnelName()).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	var receipt createdTunnel
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return false, err
+	}
+	return receipt.AccountID == st.AccountID && receipt.TunnelID == st.TunnelID && receipt.TunnelName == st.TunnelName, nil
 }
 
 func (s *Store) keptTunnelName() string { return "kept_tunnel:" + s.env }
@@ -1561,6 +1605,10 @@ func (s *Store) ClearKeptTunnel(ctx context.Context, opID string) error {
 	if _, err = tx.ExecContext(ctx, `DELETE FROM metadata WHERE name=?`, s.keptTunnelName()); err != nil {
 		return err
 	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM metadata WHERE name=?`, s.createdTunnelName()); err != nil {
+		return err
+	}
+
 	return tx.Commit()
 }
 
