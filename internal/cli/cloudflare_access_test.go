@@ -2106,3 +2106,87 @@ func TestCloudflareAccessConfirmShowsResolvedPreviewBeforeIssuance(t *testing.T)
 		}
 	})
 }
+
+func TestCloudflareSavedDiscoverySessionRequiresConsentInGuides(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	t.Setenv("CI", "")
+
+	saveDiscoverySession := func(t *testing.T, f *cloudflareGuideFixture) {
+		t.Helper()
+		discScopes, err := cfoauth.ProfileScopes("discovery")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := cloudflareSessionProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		origBrowser := cloudflareBrowserOpener
+		cloudflareBrowserOpener = func(_ context.Context, link string) error {
+			return completeFakeStartURL(link, f.fake, rt.ClientID, discScopes)
+		}
+		t.Cleanup(func() { cloudflareBrowserOpener = origBrowser })
+		if _, err := mgr.Login(context.Background(), cfoauth.Authorization{
+			Scopes: discScopes,
+			Start:  func(link string) error { return cloudflareBrowserOpener(context.Background(), link) },
+		}); err != nil {
+			t.Fatalf("seed discovery session: %v", err)
+		}
+		// Restore tracking browser opener so any unexpected browser open during the guide fails immediately.
+		origTimeout := cloudflareLoginTimeout
+		cloudflareLoginTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { cloudflareLoginTimeout = origTimeout })
+		cloudflareBrowserOpener = func(_ context.Context, _ string) error {
+			f.browsers.Add(1)
+			return nil
+		}
+	}
+
+	t.Run("secret_guide_declines_expanding_saved_discovery_session", func(t *testing.T) {
+		f := newCloudflareGuideFixture(t, false)
+		saveDiscoverySession(t, f)
+
+		var seenPrompt string
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, _ string) (bool, error) {
+			seenPrompt = prompt
+			return false, nil
+		}
+		fakeTerminalLines(t, "1")
+		code, out, errs := f.run()
+		if code != 1 {
+			t.Fatalf("declined secret guide exit=%d, want 1 (out=%q err=%q)", code, out, errs)
+		}
+		if seenPrompt != "Authorize additional Cloudflare permissions? [y/N] " {
+			t.Fatalf("prompt = %q, want incremental consent prompt (out=%q err=%q)", seenPrompt, out, errs)
+		}
+		if f.browsers.Load() != 0 || len(f.agent.secretPosts) != 0 {
+			t.Fatalf("declined discovery expansion mutated state: browsers=%d posts=%d", f.browsers.Load(), len(f.agent.secretPosts))
+		}
+	})
+
+	t.Run("setup_offer_declines_expanding_saved_discovery_session", func(t *testing.T) {
+		f := newSetupCloudflareReportFixture(t, false)
+		saveDiscoverySession(t, f.guide)
+
+		var seenPrompt string
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, _ string) (bool, error) {
+			seenPrompt = prompt
+			return false, nil
+		}
+		fakeTerminalLines(t, "1")
+		_, out, errs := f.run()
+		if seenPrompt != "Authorize additional Cloudflare permissions? [y/N] " {
+			t.Fatalf("prompt = %q, want incremental consent prompt (out=%q err=%q)", seenPrompt, out, errs)
+		}
+		if f.guide.browsers.Load() != 0 || len(f.guide.agent.secretPosts) != 0 {
+			t.Fatalf("declined discovery expansion in setup mutated state: browsers=%d posts=%d", f.guide.browsers.Load(), len(f.guide.agent.secretPosts))
+		}
+		if !strings.Contains(errs, "cancelled") {
+			t.Fatalf("expected cancelled message on stderr, got %q", errs)
+		}
+	})
+}

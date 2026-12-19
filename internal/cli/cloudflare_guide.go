@@ -161,13 +161,13 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 		return guideFailed, err
 	}
 	if plan.incomplete {
-		if plan.additionalConsent {
+		if plan.additionalConsent || (plan.sessionErr == nil && len(plan.missingScopes) > 0) {
 			plan, _, err = authorizeAndResolveCloudflarePlan(ctx, target, plan, cloudflareFlags{session: mgr}, in.Out, in.Errout)
 			if err != nil {
 				return guideFailed, err
 			}
 		} else {
-			canLogin := plan.sessionErr == nil || errors.Is(plan.sessionErr, cfoauth.ErrNotSignedIn) || errors.Is(plan.sessionErr, cfoauth.ErrInvalidGrant) || errors.Is(plan.sessionErr, cfoauth.ErrStoreUnavailable)
+			canLogin := errors.Is(plan.sessionErr, cfoauth.ErrNotSignedIn) || errors.Is(plan.sessionErr, cfoauth.ErrInvalidGrant) || errors.Is(plan.sessionErr, cfoauth.ErrStoreUnavailable)
 			if errors.Is(plan.sessionErr, cfoauth.ErrPersistenceFailed) || !canLogin {
 				return guideFailed, errors.New(plan.incompleteReason)
 			}
