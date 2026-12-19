@@ -34,7 +34,7 @@ existing=$(d ps -aq --no-trunc --filter "name=^/${server}\$")
 check test -z "$existing"
 volumes=$(d volume ls -q)
 for volume in "$server-docker" "$server-containerd"; do
-  if printf '%s\n' "$volumes" | grep -Fxq -- "$volume"; then
+  if grep -Fxq -- "$volume" <<<"$volumes"; then
     fail "$label" "fixture volume already exists"; finish; exit 1
   fi
 done

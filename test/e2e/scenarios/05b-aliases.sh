@@ -84,14 +84,14 @@ bare=$(cat "$RUN/bare.err")
 tokens=$(printf '%s' "$bare" | sed -n 's/^usage: kedgr <\(.*\)>$/\1/p' | tr '|' '\n')
 expect_eq "bare usage is one usage line" 1 "$(printf '%s' "$bare" | grep -c '^usage: kedgr <' || true)"
 for cmd in deploy config ps backup; do
-  if printf '%s\n' "$tokens" | grep -Fxq -- "$cmd"; then
+  if grep -Fxq -- "$cmd" <<<"$tokens"; then
     pass "bare usage lists $cmd"
   else
     fail "bare usage lists $cmd" "$bare"
   fi
 done
 for helper in probe-helper volume-archive volume-extract; do
-  if printf '%s\n' "$tokens" | grep -Fxq -- "$helper"; then
+  if grep -Fxq -- "$helper" <<<"$tokens"; then
     fail "bare usage omits $helper" "$bare"
   else
     pass "bare usage omits $helper"

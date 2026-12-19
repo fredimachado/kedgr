@@ -6,7 +6,7 @@ base_manifest | write_manifest
 out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "deploy web" 0 "$code" "$out"
 if [ "$code" -ne 0 ]; then finish; fi
-container=$(d ps -q --filter status=running --filter "label=com.docker.swarm.service.name=$PROJECT-$ENVN-web-main" | head -n 1)
+container=$(d ps -q --filter status=running --filter "label=com.docker.swarm.service.name=$PROJECT-$ENVN-web-main" | sed -n '1p')
 if [ -z "$container" ]; then fail "find web container" "no running task"; finish; fi
 
 if python3 - "$BIN" "$ENVN" "$RUN/admin.json" "$AGENT_LISTEN" "$DOCKER_BIN" "$SOCK" "$E2E_ROOT/docker-config" "$container" <<'PY'

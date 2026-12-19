@@ -95,7 +95,7 @@ deploy_with_logging() {
   out=$(adm deploy web --version "$version" --manifest-dir "$MAN" 2>&1); code=$?
   expect_code "$format: deploy web with OTLP metrics" 0 "$code" "$out"
   [ "$code" -eq 0 ] || finish
-  operation_id=$(printf '%s\n' "$out" | grep -oE '\b[0-9a-f]{32}\b' | head -n 1)
+  operation_id=$(printf '%s\n' "$out" | grep -oE '\b[0-9a-f]{32}\b' | sed -n '1p')
   if [ -z "$operation_id" ]; then
     fail "$format: deploy returns an operation ID" "no operation ID in the CLI result"
     finish
@@ -120,7 +120,7 @@ reject_logged_request() {
 check_request_privacy() {
   local format=$1 result=0
   printf '%s\n' "$KEDGR_ADMIN_TOKEN" "$secret_marker" "$request_marker" "$unknown_key" "$rejected_marker" "$response_marker" |
-    grep -Fq -f - -- "$agent_log" || result=$?
+    grep -F -f - -- "$agent_log" >/dev/null || result=$?
   case "$result" in
     0) fail "$format: agent output omits request secrets and bodies" "" ;;
     1) pass "$format: agent output omits request secrets and bodies" ;;

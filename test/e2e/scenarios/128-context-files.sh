@@ -125,7 +125,7 @@ expect_location() {
   local out code
   out=$("$BIN" exec sample --service sample --project "$PROJECT" -e "$ENVN" --config "$cfg" -- printenv LOCATION </dev/null 2>&1); code=$?
   expect_code "$1: exec succeeds" 0 "$code" "$out"
-  if printf '%s\n' "$out" | grep -Fxq -- "$2" && ! printf '%s\n' "$out" | grep -Fxq -- "$3"; then
+  if grep -Fxq -- "$2" <<<"$out" && ! grep -Fxq -- "$3" <<<"$out"; then
     pass "$1"
   else
     fail "$1" "LOCATION is not exactly $2"

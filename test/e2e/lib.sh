@@ -374,8 +374,8 @@ remove_environment_network() (
       fi
     fi
     list_networks || return 1
-    if ! printf '%s\n' "$listing" | grep -Fxq -- "$id"; then return 0; fi
-    if [ "$removed" = 0 ] && ! printf '%s\n' "$last_error" | grep -Eqi 'in use|active endpoints|network( [[:alnum:]_.-]+)? not found|no such network'; then
+    if ! grep -Fxq -- "$id" <<<"$listing"; then return 0; fi
+    if [ "$removed" = 0 ] && ! grep -Eqi 'in use|active endpoints|network( [[:alnum:]_.-]+)? not found|no such network' <<<"$last_error"; then
       echo "network $id removal failed: $last_error" >&2
       return 1
     fi
@@ -387,7 +387,7 @@ remove_environment_network() (
       fi
       if [ "$event" = destroy ] || [ "$event" = disconnect ]; then
         list_networks || return 1
-        if ! printf '%s\n' "$listing" | grep -Fxq -- "$id"; then return 0; fi
+        if ! grep -Fxq -- "$id" <<<"$listing"; then return 0; fi
         break
       fi
     done
@@ -607,7 +607,7 @@ service_gone() {
   if ! listing=$(d service ls --format '{{.Name}}' 2>"$err"); then
     return 2
   fi
-  if printf '%s\n' "$listing" | grep -Fxq -- "$name"; then
+  if grep -Fxq -- "$name" <<<"$listing"; then
     return 1
   fi
   return 0
@@ -767,7 +767,7 @@ purge_fixture() {
             lookup_error=$(cat "$tmp")
             echo "cleanup: could not confirm removal of Compose network $v in $project: ${lookup_error//$'\n'/ }" >&2
             failed=1
-          elif printf '%s\n' "$listing" | grep -Fxq -- "$v"; then
+          elif grep -Fxq -- "$v" <<<"$listing"; then
             echo "cleanup: Compose network $v in $project still present (removal error: ${out//$'\n'/ })" >&2
             failed=1
           fi
@@ -826,7 +826,7 @@ purge_fixture() {
           lookup_error=$(cat "$tmp")
           echo "network $id lookup failed: ${lookup_error//$'\n'/ }" >&2; failed=1; continue
         fi
-        if printf '%s\n' "$listing" | grep -Fxq -- "$id"; then
+        if grep -Fxq -- "$id" <<<"$listing"; then
           echo "network $id inspection failed: ${lookup_error//$'\n'/ }" >&2; failed=1
         fi
         continue
@@ -896,7 +896,7 @@ fail() {
 }
 
 # detail_block TEXT: shows the start of TEXT under a failure, so the FAIL line stays on one line.
-detail_block() { capture_diagnostics "$1"; printf '%s\n' "$1" | head -n 20 | cut -c1-300 | sed 's/^/       | /'; }
+detail_block() { capture_diagnostics "$1"; printf '%s\n' "$1" | sed -n '1,20p' | cut -c1-300 | sed 's/^/       | /'; }
 
 # expect_eq NAME WANT GOT
 expect_eq() {

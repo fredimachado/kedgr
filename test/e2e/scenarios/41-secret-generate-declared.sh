@@ -64,7 +64,7 @@ create_owned_ext() {
 }
 
 # gen_value SPEC: the value of GEN_PASS in a Swarm service spec, or nothing when absent.
-gen_value() { grep -oE 'GEN_PASS=[0-9A-Za-z]*' <<<"$1" | head -n 1 | cut -d= -f2; }
+gen_value() { grep -oE 'GEN_PASS=[0-9A-Za-z]*' <<<"$1" | sed -n '1p' | cut -d= -f2; }
 
 # write_base_manifest: image web + Compose db with a named volume, both declared (GEN_PASS alnum 20).
 write_base_manifest() {

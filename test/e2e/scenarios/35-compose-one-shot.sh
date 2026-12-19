@@ -43,7 +43,7 @@ YML
 # container_state SERVICE: the state and exit code of the container of the service in the project, such as "exited 0".
 container_state() {
   local id
-  id=$(d ps -aq --filter label=com.docker.compose.project="$proj" --filter label=com.docker.compose.service="$1" | head -n 1)
+  id=$(d ps -aq --filter label=com.docker.compose.project="$proj" --filter label=com.docker.compose.service="$1" | sed -n '1p')
   d inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$id" 2>/dev/null
 }
 

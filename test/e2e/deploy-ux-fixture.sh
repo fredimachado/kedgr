@@ -41,7 +41,7 @@ start_private_registry() {
     target="$PRIVATE_REG/$PRIVATE_IMAGE_REPO:$v"
     private_tag_image "$source" "$target" || return 1
     private_seed_d push "$target" >/dev/null || return 1
-    digest=$(d image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$target" | sed -n "s#^$PRIVATE_REG/$PRIVATE_IMAGE_REPO@##p" | head -n 1)
+    digest=$(d image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$target" | sed -n "s#^$PRIVATE_REG/$PRIVATE_IMAGE_REPO@##p" | sed -n '1p')
     case $digest in sha256:*) ;; *) return 1 ;; esac
     if [ "$v" = v1 ]; then PRIVATE_A=$digest; else PRIVATE_B=$digest; fi
     private_remove_tag || return 1

@@ -38,7 +38,7 @@ spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "acct-131" -tok
 fake_started=1
 serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
 wait_for "fake Cloudflare serving line" grep -Eq "$serving" "$cf_log" || die "start fake Cloudflare"
-addr=$(sed -En "s/$serving/\1/p" "$cf_log" | head -n 1)
+addr=$(sed -En "s/$serving/\1/p" "$cf_log" | sed -n '1p')
 [ -n "$addr" ] || die "read fake Cloudflare address"
 
 cloudflare_oauth_runtime "http://$addr" files "http://127.0.0.1:0/oauth/callback" || die "configure OAuth runtime"
@@ -68,11 +68,11 @@ count_exchanges() {
 }
 
 extract_start_url() {
-  grep -Eo 'http://127\.0\.0\.1:[0-9]+/oauth/start/[A-Za-z0-9_-]+' "$1" | head -n 1
+  grep -Eo 'http://127\.0\.0\.1:[0-9]+/oauth/start/[A-Za-z0-9_-]+' "$1" | sed -n '1p'
 }
 
 fetch_location() {
-  curl_local -o /dev/null -D - "$1" | tr -d '\r' | sed -En 's/^[Ll]ocation: (.*)$/\1/p' | head -n 1
+  curl_local -o /dev/null -D - "$1" | tr -d '\r' | sed -En 's/^[Ll]ocation: (.*)$/\1/p' | sed -n '1p'
 }
 
 fetch_status() {

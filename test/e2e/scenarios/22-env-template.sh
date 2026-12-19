@@ -135,7 +135,7 @@ out=$(adm deploy shop --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "deploy the Compose app" 0 "$code" "$out"
 env_file=$(cat "$RUN/state/compose/$PROJECT-$ENVN-shop/.env" 2>&1)
 expect_line "the Compose .env gives DB_URL the filled value" "$env_file" "DB_URL='$FILLED'"
-cid=$(d ps -q --filter status=running --filter label=com.docker.compose.project="$PROJECT-$ENVN-shop" --filter label=com.docker.compose.service=db | head -n 1)
+cid=$(d ps -q --filter status=running --filter label=com.docker.compose.project="$PROJECT-$ENVN-shop" --filter label=com.docker.compose.service=db | sed -n '1p')
 db=""
 if [ -n "$cid" ]; then
   db=$(d exec "$cid" env 2>&1)

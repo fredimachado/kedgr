@@ -24,7 +24,7 @@ existing=$(d ps -aq --no-trunc --filter "name=^/${server}\$") || { rm -rf "$priv
 if [ -n "$existing" ]; then echo "fixture name already in use" >&2; rm -rf "$private"; exit 1; fi
 volumes=$(d volume ls -q) || { rm -rf "$private"; exit 1; }
 for volume in "$server-docker" "$server-containerd"; do
-  if printf '%s\n' "$volumes" | grep -Fxq -- "$volume"; then echo "fixture volume already in use" >&2; rm -rf "$private"; exit 1; fi
+  if grep -Fxq -- "$volume" <<<"$volumes"; then echo "fixture volume already in use" >&2; rm -rf "$private"; exit 1; fi
 done
 cleanup() { bash "$fixture" rm "$server" >/dev/null 2>&1 || echo "could not remove setup fixture" >&2; rm -rf "$private"; }
 trap cleanup EXIT

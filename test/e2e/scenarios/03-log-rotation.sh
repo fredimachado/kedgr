@@ -22,7 +22,7 @@ YML
 # container_log_config SERVICE: the HostConfig.LogConfig of a running task container of the Swarm service.
 container_log_config() {
   local id
-  id=$(d ps -q --filter status=running --filter "label=com.docker.swarm.service.name=$1" | head -n 1)
+  id=$(d ps -q --filter status=running --filter "label=com.docker.swarm.service.name=$1" | sed -n '1p')
   [ -n "$id" ] || return 1
   d inspect --format '{{json .HostConfig.LogConfig}}' "$id"
 }

@@ -38,7 +38,7 @@ YML
 }
 
 # has_check NAME: the monitor has a stored state for the check NAME.
-has_check() { adm checks 2>&1 | grep -q "^$1 "; }
+has_check() { adm checks 2>&1 | grep >/dev/null "^$1 "; }
 
 # wait_check NAME SECONDS: waits until the monitor lists the check, which it does after its next rebuild (every minute).
 wait_check() {

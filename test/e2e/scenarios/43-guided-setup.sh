@@ -40,7 +40,7 @@ for volume in "$server-docker" "$server-containerd"; do
 done
 volumes=$(d volume ls -q) || { echo "could not check fixture volumes" >&2; exit 1; }
 for volume in "$server-docker" "$server-containerd"; do
- if printf '%s\n' "$volumes" | grep -Fxq -- "$volume"; then echo "fixture volume already in use" >&2; exit 1; fi
+ if grep -Fxq -- "$volume" <<<"$volumes"; then echo "fixture volume already in use" >&2; exit 1; fi
 done
 cleanup() { bash "$fixture" rm "$server" >/dev/null 2>&1 || echo "could not remove setup fixture" >&2; rm -rf "$private"; }
 trap cleanup EXIT
@@ -187,7 +187,7 @@ awk '/^admin token for / { exit } /^(ok|changed|would_change|skipped|failed) +(c
 if [ ! -s "$LOG/tui-guided-setup/setup-frame.txt" ]; then fail "setup frame" "no terminal step lines captured"; exit 1; fi
 if ! grep -Fxq 'ok docker' "$LOG/tui-guided-setup/setup-frame.txt"; then fail "setup frame" "docker step was not ok"; exit 1; fi
 while IFS= read -r line; do printf '  frame %s\n' "$line"; done < "$LOG/tui-guided-setup/setup-frame.txt"
-token=$(sed -n 's/.*admin token for .*: \(bty\.[a-z0-9.-]*\).*/\1/p' "$screen" | head -1)
+token=$(sed -n 's/.*admin token for .*: \(bty\.[a-z0-9.-]*\).*/\1/p' "$screen" | sed -n '1p')
 if [[ $token != bty.* ]]; then fail "fresh token" "token was not captured"; exit 1; fi
 if ! awk '/admin token for / && !token { token=NR } /^secrets:/ && !guide { guide=NR } /Value of / && !prompt { prompt=NR } END { exit !(token && guide > token && prompt > guide) }' "$screen"; then
  fail "fresh output order" "expected token, secrets, then prompt"; exit 1

@@ -24,7 +24,7 @@ out=$(adm deploy web --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "deploy with a missing entrypoint fails" 1 "$code" "$out"
 expect_contains "deploy reports the Compose up failure" "$out" "compose up failed"
 expect_not_contains "deploy omits the missing entrypoint" "$out" "$missing"
-if ! id=$(printf '%s\n' "$out" | grep -oE '\b[0-9a-f]{32}\b' | head -n 1); then
+if ! id=$(printf '%s\n' "$out" | grep -oE '\b[0-9a-f]{32}\b' | sed -n '1p'); then
   fail "deploy prints the operation ID" "$out"
   finish
 fi

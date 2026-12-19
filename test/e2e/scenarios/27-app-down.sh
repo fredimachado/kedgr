@@ -13,7 +13,7 @@ proj="$PROJECT-$ENVN-db"
 check="down:$proj/side"
 
 # check_state NAME: the stored state of the check NAME, or nothing while the monitor does not list it.
-check_state() { adm checks --json 2>/dev/null | jq -r --arg n "$1" '.[] | select(.name == $n) | .state' | head -n 1; }
+check_state() { adm checks --json 2>/dev/null | jq -r --arg n "$1" '.[] | select(.name == $n) | .state' | sed -n '1p'; }
 
 # wait_state NAME STATE SECONDS: waits up to SECONDS for the check NAME to read STATE. It returns 0 when it does.
 wait_state() {
@@ -81,12 +81,12 @@ expect_code "deploy the image app web at v1" 0 "$code" "$out"
 
 # The check reads unknown for the two minutes after the deploy of db ends, so it reads ok only after that.
 if wait_state "$check" ok 300; then pass "the service's down check reads ok while its container runs"; else fail "the service's down check reads ok while its container runs" "$(adm checks 2>&1)"; fi
-cid=$(d ps -q --filter label=com.docker.compose.project="$proj" --filter label=com.docker.compose.service=side | head -n 1)
+cid=$(d ps -q --filter label=com.docker.compose.project="$proj" --filter label=com.docker.compose.service=side | sed -n '1p')
 expect_eq "the service has one running container" "1" "$(printf '%s\n' "$cid" | grep -c .)"
 
 # The one-shot is a service of the deployed file. It runs true and finishes with code 0: nothing is wanted of it, so its check
 # never alerts.
-jid=$(d ps -aq --filter label=com.docker.compose.project="$proj" --filter label=com.docker.compose.service=job | head -n 1)
+jid=$(d ps -aq --filter label=com.docker.compose.project="$proj" --filter label=com.docker.compose.service=job | sed -n '1p')
 for _ in $(seq 1 30); do
   [ "$(d inspect --format '{{.State.Status}}' "$jid" 2>/dev/null)" = exited ] && break
   sleep 1

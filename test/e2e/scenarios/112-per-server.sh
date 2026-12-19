@@ -684,7 +684,7 @@ remove_owned_container "$s2" "$probe_cid"
 printf '%s\n' "$probe_out" >"$LOG/per-server-s7-probe.out"
 
 expect_code "step 7: throwaway wget and tasks.web-web lookup exit 0" 0 "$probe_code" "$probe_out"
-expect_eq "step 7: wget http://web-web/ succeeded" "WGET_OK" "$(printf '%s\n' "$probe_out" | head -n 1)"
+expect_eq "step 7: wget http://web-web/ succeeded" "WGET_OK" "$(printf '%s\n' "$probe_out" | sed -n '1p')"
 resolved_ips=$(printf '%s\n' "$probe_out" | awk 'NR > 1 && NF { print $1 }' | sort -u)
 expect_eq "step 7: tasks.web-web resolves to the exact four task addresses" "$expected_ips" "$resolved_ips"
 

@@ -12,7 +12,7 @@ add_environment "$PROJECT" "$EB" || exit 1
 printf 'FROM %s/e2e/web@%s\nLABEL kedgr-e2e-version=v1-projects\nSTOPSIGNAL SIGTERM\n' "$REG" "$WEB_V1_DIGEST" > "$RUN/Dockerfile-v1"
 d build -t "$REG/e2e/web:v1" -f "$RUN/Dockerfile-v1" "$RUN" >/dev/null || exit 1
 d push "$REG/e2e/web:v1" >/dev/null || exit 1
-WEB_V1_DIGEST=$(d image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$REG/e2e/web:v1" | sed -n "s#^$REG/e2e/web@##p" | head -n1)
+WEB_V1_DIGEST=$(d image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$REG/e2e/web:v1" | sed -n "s#^$REG/e2e/web@##p" | sed -n '1p')
 d rmi "$REG/e2e/web:v1" >/dev/null || exit 1
 if d image inspect "$REG/e2e/web@$WEB_V1_DIGEST" >/dev/null 2>&1; then
   fail 'v1 starts absent from Docker' 'v1 is already present'
@@ -124,8 +124,8 @@ for pair in "$PROJECT $ENVN" "$P2 $ENVN" "$PROJECT $EB"; do
   expect_code "ps $p/$e" 0 "$code" "$out"
   names=$(printf '%s' "$out" | jq -r '.[].ref.name' 2>&1); code=$?
   expect_code "parse ps names $p/$e" 0 "$code" "$names"
-  printf '%s\n' "$names" | grep -Fxq web && pass "ps lists web $p/$e" || fail "ps lists web $p/$e" "$names"
-  printf '%s\n' "$names" | grep -Fxq "$p-$e-db" && pass "ps lists db $p/$e" || fail "ps lists db $p/$e" "$names"
+  grep -Fxq web <<<"$names" && pass "ps lists web $p/$e" || fail "ps lists web $p/$e" "$names"
+  grep -Fxq "$p-$e-db" <<<"$names" && pass "ps lists db $p/$e" || fail "ps lists db $p/$e" "$names"
   for other in "$PROJECT $ENVN" "$P2 $ENVN" "$PROJECT $EB"; do
     read -r op oe <<< "$other"
     [ "$p/$e" = "$op/$oe" ] && continue

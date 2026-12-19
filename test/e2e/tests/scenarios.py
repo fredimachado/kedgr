@@ -1,11 +1,48 @@
 #!/usr/bin/env python3
-"""Check scenario identifiers, duration coverage, reviewed sleeps, and fixture volumes."""
+"""Check scenario identifiers, durations, sleeps, fixture volumes, and pipefail safety."""
 
 from collections import defaultdict
 from pathlib import Path
 import re
+import shlex
 import sys
 from textwrap import dedent
+
+
+def early_readers(source):
+    # Keep quoted remote shell fragments visible, but discard shell comments.
+    pending = ""
+    start = 1
+    for number, line in enumerate(source.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        if not pending:
+            start = number
+        pending += line
+        if pending.endswith("\\"):
+            pending = pending[:-1] + " "
+            continue
+        if pending.rstrip().endswith("|"):
+            pending += " "
+            continue
+        line, pending = pending, ""
+        lexer = shlex.shlex(line, posix=True)
+        lexer.whitespace_split = True
+        try:
+            words = list(lexer)
+        except ValueError:
+            # Heredoc contents and shell quotes can span physical lines.
+            words = [line] if not line.lstrip().startswith("#") else []
+        code = " ".join(words)
+        for match in re.finditer(r"(?<!\|)\|\s*(head\b|grep\s+((?:-[\w=-]+\s*)+))", code):
+            if match[1] == "head" or re.search(r"(?:^|\s)-(?:[A-Za-z]*[qm]|-quiet\b|-silent\b|-max-count\b)", match[2]):
+                yield start
+
+
+assert list(early_readers("printf x | grep -Fxq x\nprintf x | grep -m 1 x\nprintf x | head -1")) == [1, 2, 3]
+assert not list(early_readers("# printf x | grep -q x\nprintf x # | head\nprintf x | grep -F x >/dev/null"))
+assert list(early_readers("printf x |\n  # reader\n  grep -qx x")) == [1]
+assert list(early_readers("printf x | \\\n  grep -Eq x\nprintf x | grep --max-count=1 x")) == [1, 3]
 
 
 def has_named_volume(source):
@@ -33,6 +70,9 @@ root = Path(__file__).resolve().parents[3]
 directory = root / "test/e2e"
 scenarios = sorted((directory / "scenarios").glob("*.sh"))
 errors = []
+for path in sorted(directory.glob("*.sh")) + sorted((directory / "tests").glob("*.sh")) + scenarios:
+    for number in early_readers(path.read_text(encoding="utf-8")):
+        errors.append(f"{path.relative_to(root).as_posix()}:{number}: pipe into early-exiting reader under pipefail; capture output or consume the full input")
 ids = defaultdict(list)
 for path in scenarios:
     match = re.match(r"^(\d+)([a-z]?)-", path.stem)
@@ -97,4 +137,4 @@ for key in sorted(observed.keys() | exceptions.keys()):
 if errors:
     print("\n".join(errors), file=sys.stderr)
     sys.exit(1)
-print("Scenario IDs, durations, reviewed sleeps, and fixture volume checks match.")
+print("Scenario IDs, durations, reviewed sleeps, fixture volumes, and pipefail checks match.")

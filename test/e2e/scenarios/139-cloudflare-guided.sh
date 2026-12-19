@@ -34,7 +34,7 @@ existing=$(d ps -aq --no-trunc --filter "name=^/${server}\$") || die "list SSH f
 [ -z "$existing" ] || die "SSH fixture already exists"
 volumes=$(d volume ls -q) || die "list SSH fixture volumes"
 for volume in "$server-docker" "$server-containerd"; do
-  if printf '%s\n' "$volumes" | grep -Fxq -- "$volume"; then die "SSH fixture volume already exists"; fi
+  if grep -Fxq -- "$volume" <<<"$volumes"; then die "SSH fixture volume already exists"; fi
 done
 started=1
 bash "$fixture" start "$server" >/dev/null || die "start SSH fixture"
@@ -50,7 +50,7 @@ spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account acct-139 -token
 fake_started=1
 serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
 wait_for "setup fake ready" grep -Eq "$serving" "$cf_log" || die "start setup fake"
-addr=$(sed -En "s/$serving/\1/p" "$cf_log" | head -n 1)
+addr=$(sed -En "s/$serving/\1/p" "$cf_log" | sed -n '1p')
 [ -n "$addr" ] || die "read setup fake address"
 cloudflare_oauth_runtime "http://$addr" files || die "configure setup fake"
 export KEDGR_CLOUDFLARE_API_URL="http://$addr/client/v4"
@@ -288,7 +288,7 @@ expect_code "repaired manifest activates normally" 0 "$code" "setup did not comp
 setup_admin() {
   local en=$1 screen=$2 var value
   var=$(jq -er --arg p "$PROJECT" --arg e "$en" '.projects[$p].environments[$e].token_env' "$setup_cfg") || return 1
-  value=$(sed -n 's/.*admin token for .*: \(bty\.[a-z0-9.-]*\).*/\1/p' "$screen" | head -1)
+  value=$(sed -n 's/.*admin token for .*: \(bty\.[a-z0-9.-]*\).*/\1/p' "$screen" | sed -n '1p')
   [[ $var =~ ^[A-Z0-9_]+$ && $value == bty.* ]] || return 1
   export "$var=$value"
 }

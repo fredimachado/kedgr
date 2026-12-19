@@ -112,7 +112,7 @@ release_s3_hold() {
 psql_db() { adm exec db --service postgres -- psql -U postgres "$@" 2>&1; }
 # has_line OUTPUT LINE: true when LINE is a whole line of OUTPUT. The CLI prints a command's output between the events and the
 # operation's record, so an answer is found as a line and not as the last one.
-has_line() { printf '%s\n' "$1" | grep -qxF -- "$2"; }
+has_line() { grep -qxF -- "$2" <<<"$1"; }
 
 manifest | write_manifest
 printf 'AKIAE2ETESTACCESS' | adm secret set S3_ACCESS_KEY >/dev/null 2>&1
@@ -153,7 +153,7 @@ objects=$(s3_objects "$PROJECT/$ENVN/db/command/main-db/")
 expect_contains "the sidecar is stored" "$objects" "${key%.gz}.json"
 expect_eq "the object and its sidecar are all that is stored" "2" "$(grep -o '"key"' <<<"$objects" | wc -l)"
 # The stored object is a gzip of the dump (pg_dump -Fc starts with PGDMP).
-raw=$(curl_local "http://$S3_LISTEN/$S3_BUCKET/$key" | gzip -dc | head -c 5)
+raw=$(curl_local "http://$S3_LISTEN/$S3_BUCKET/$key" | gzip -dc | python3 -c 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()[:5])')
 expect_eq "the object is the gzip of a custom-format dump" "PGDMP" "$raw"
 
 # 2. A command that exits non-zero leaves no listed backup and no object, and its check shows the error.
@@ -167,7 +167,7 @@ expect_eq "no object is left for the failed backup" "0" "$(grep -o '"key"' <<<"$
 checked=""
 for _ in $(seq 1 40); do
   out=$(adm checks 2>&1)
-  if grep -F "backup:broken" <<<"$out" | grep -qF "dump went wrong"; then checked=yes; break; fi
+  if grep -F "backup:broken" <<<"$out" | grep -F >/dev/null "dump went wrong"; then checked=yes; break; fi
   sleep 3
 done
 if [ -n "$checked" ]; then pass "the check of the failed backup shows the command's error"; else fail "the check of the failed backup shows the command's error" "not seen in checks"; detail_block "$out"; fi
@@ -200,7 +200,7 @@ expect_code "restore --exec without a command is a usage error" 2 "$code" "$out"
 out=$(adm restore "$key" --exec db --role main -- true 2>&1); code=$?
 expect_code "a role of a Compose app is refused" 1 "$code" "$out"
 expect_contains "the refusal names the service" "$out" "use service for a Compose app"
-d volume ls -q | grep -qx some-volume && fail "restore --into made no volume" "some-volume exists" || pass "restore --into made no volume"
+d volume ls -q | grep -x >/dev/null some-volume && fail "restore --into made no volume" "some-volume exists" || pass "restore --into made no volume"
 
 # 5. A restore command that fails shows its exit code and its last lines.
 out=$(adm restore "$key" --exec db --service postgres -- sh -c 'cat >/dev/null; echo restore-complaint >&2; exit 4' 2>&1); code=$?
@@ -237,7 +237,7 @@ adm backup run slow >"$RUN/slow.out" 2>&1 &
 slowpid=$!
 cid=""
 for _ in $(seq 1 30); do
-  cid=$(backup_containers | head -n 1)
+  cid=$(backup_containers | sed -n '1p')
   [ -n "$cid" ] && break
   sleep 0.5
 done
@@ -306,7 +306,7 @@ if [ "$hold_code" = 204 ]; then
   done
   if [ -n "$held" ]; then
     pass "UploadPart is blocked in the S3 hold"
-    cid=$(archive_helpers | head -n 1)
+    cid=$(archive_helpers | sed -n '1p')
     if [ -n "$cid" ]; then
       pass "the volume archive runs in a helper container"
       expect_eq "Docker keeps no log of the volume archive" "none" "$(d inspect --format '{{.HostConfig.LogConfig.Type}}' "$cid" 2>/dev/null)"
@@ -358,7 +358,7 @@ refuse_archive_upload() {
   status=$(curl_local -o /dev/null -w '%{http_code}' -X POST --data-binary '{"op":"UploadPart","status":403}' "http://$S3_LISTEN/_fake/fail")
   [ "$status" = 204 ]
 }
-operation_id() { printf '%s\n' "$1" | grep -oE '\b[0-9a-f]{32}\b' | head -n 1; }
+operation_id() { printf '%s\n' "$1" | grep -oE '\b[0-9a-f]{32}\b' | sed -n '1p'; }
 log_next_line() { printf '%d\n' "$(( $(wc -l < "$LOG/agent.log") + 1 ))"; }
 archive_notice() {
   tail -n "+$1" "$LOG/agent.log" | grep -F 'msg="volume archive stream failed"' | tail -n 1

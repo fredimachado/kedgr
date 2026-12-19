@@ -28,7 +28,7 @@ printf 'LEFTdistinctSECRET-RIGHTdistinctSECRET' | adm secret set JOBSECRET >"$RU
 expect_code "set mapped secret" 0 "$?" "$(cat "$RUN/secret-result")"
 out=$(adm deploy "$APP" --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "deploy web" 0 "$code" "$out"
-container=$(d ps -q --filter status=running --filter "label=com.docker.swarm.service.name=$PROJECT-$ENVN-$APP-main" | head -n 1)
+container=$(d ps -q --filter status=running --filter "label=com.docker.swarm.service.name=$PROJECT-$ENVN-$APP-main" | sed -n '1p')
 if [ -z "$container" ]; then fail "find web container" "no running task"; finish; fi
 python3 - "$RUN" <<'PY'
 import pathlib, sys
@@ -41,7 +41,7 @@ line += b'x' * (300 * 1024 - len(line))
 PY
 d exec -i "$container" sh -c 'cat > /proc/1/fd/1' < "$RUN/log-input"
 expect_code "write fixture logs" 0 "$?"
-seen_after() { d logs "$container" 2>/dev/null | grep -qF 'long-after-64'; }
+seen_after() { d logs "$container" 2>/dev/null | grep -F >/dev/null 'long-after-64'; }
 wait_for "Docker records the final sentinel" seen_after
 expect_code "Docker records the final sentinel" 0 "$?"
 adm logs "$APP" --tail 1000 --json >"$RUN/logs.json" 2>"$RUN/logs.err"; code=$?
@@ -91,7 +91,7 @@ cat >> "$MAN/kedgr.yml" <<'YML'
 YML
 out=$(adm deploy "$APP" --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "failing hook fails deploy" 1 "$code" "$out"
-id=$(printf '%s\n' "$out" | grep -oE '\b[0-9a-f]{32}\b' | head -n 1)
+id=$(printf '%s\n' "$out" | grep -oE '\b[0-9a-f]{32}\b' | sed -n '1p')
 if [ -z "$id" ]; then fail "capture failed operation" "$out"; finish; fi
 adm diagnostics "$id" --json >"$RUN/diagnostics.json" 2>"$RUN/diagnostics.err"; code=$?
 expect_code "read failed deploy diagnostics" 0 "$code" "$(cat "$RUN/diagnostics.err")"

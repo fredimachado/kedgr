@@ -45,7 +45,7 @@ spawn "$cf_pid" "$cf_log" "$CF_BIN" -listen 127.0.0.1:0 -account "$account" -tok
 fake_started=1
 serving='^fakecloudflare serving (127\.0\.0\.1:[1-9][0-9]*)$'
 wait_for "policy fake ready" grep -Eq "$serving" "$cf_log" || die "start policy fake"
-addr=$(sed -En "s/$serving/\1/p" "$cf_log" | head -n 1)
+addr=$(sed -En "s/$serving/\1/p" "$cf_log" | sed -n '1p')
 [ -n "$addr" ] || die "read policy fake address"
 
 cloudflare_oauth_runtime "http://$addr" files "http://127.0.0.1:0/oauth/callback" || die "configure policy runtime"
@@ -89,7 +89,7 @@ expect_code "link policy checkout" 0 "$code" "$out"
 "$CF_CLI_BIN" cloudflare login --permissions dns --no-browser --json >"$work/login.out" 2>"$work/login.err" </dev/null &
 login_pid=$!
 wait_for "policy login start link" grep -Eq 'http://127\.0\.0\.1:[0-9]+/oauth/start/' "$work/login.err" || die "capture login start link"
-start=$(grep -Eo 'http://127\.0\.0\.1:[0-9]+/oauth/start/[A-Za-z0-9_-]+' "$work/login.err" | head -n 1)
+start=$(grep -Eo 'http://127\.0\.0\.1:[0-9]+/oauth/start/[A-Za-z0-9_-]+' "$work/login.err" | sed -n '1p')
 cb_host=${start#http://}; cb_host=${cb_host%%/*}
 payload=$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback" --arg acct "$account" '{
   client_id: $cid,
@@ -112,7 +112,7 @@ payload=$(jq -cn --arg cid "$client_id" --arg cb "http://$cb_host/oauth/callback
   }]
 }') || die "build policy fixtures"
 curl_local -f -X POST -H 'Content-Type: application/json' -d "$payload" "http://$addr/_fake/oauth" >/dev/null || die "seed policy fixtures"
-location() { curl_local -o /dev/null -D - "$1" | tr -d '\r' | sed -En 's/^[Ll]ocation: (.*)$/\1/p' | head -n 1; }
+location() { curl_local -o /dev/null -D - "$1" | tr -d '\r' | sed -En 's/^[Ll]ocation: (.*)$/\1/p' | sed -n '1p'; }
 authorize=$(location "$start") || die "open policy start link"
 callback=$(location "$authorize") || die "authorize policy login"
 curl_local -f "$callback" >/dev/null || die "complete policy callback"

@@ -55,7 +55,7 @@ push_notes() {
   d pull -q "$REG/e2e/web@$1" >/dev/null
   d tag "$REG/e2e/web@$1" "$notes_tag"
   d push -q "$notes_tag" >/dev/null
-  d image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$notes_tag" | sed -n "s#^$notes_repo@##p" | head -n 1
+  d image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$notes_tag" | sed -n "s#^$notes_repo@##p" | sed -n '1p'
 }
 notes_v1=$(push_notes "$WEB_V1_DIGEST")
 [ -n "$notes_v1" ] || die "could not push notes v1"
@@ -315,12 +315,12 @@ close_forward "$server_b"
 parked_line="the new server keeps this move's stopped copy and the environment's key for a retry; kedgr migrate --cleanup with the new server's --host or --server removes it"
 migrate given-up --host "ops@$server_b" --listen "$ip_b:7710"
 [ "$code" -eq 1 ] && [ "$(stopped_at given-up)" = pull ] || die "the given-up move: exit $code, stopped at $(stopped_at given-up)"
-messages given-up | grep -Fxq -- "$parked_line" || die "the given-up move does not say B keeps its stopped copy: $(messages given-up)"
+messages given-up | grep -Fx >/dev/null -- "$parked_line" || die "the given-up move does not say B keeps its stopped copy: $(messages given-up)"
 assert_restored given-up
 migrate abort-b --abort --host "ops@$server_b"
 [ "$code" -eq 0 ] && [ "$(step_status abort-b discard)" = changed ] ||
   die "--abort did not discard what B imported: exit $code, $(step_status abort-b discard): $(step_detail abort-b discard)"
-messages abort-b | grep -Fxq -- "$parked_line" || die "--abort does not say B keeps its stopped copy: $(messages abort-b)"
+messages abort-b | grep -Fx >/dev/null -- "$parked_line" || die "--abort does not say B keeps its stopped copy: $(messages abort-b)"
 has_entry "$server_b" "/var/lib/kedgr/environments/$PROJECT" "$ENVN" || die "--abort removed B's stopped copy"
 keep_volume="$PROJECT-$ENVN-keep"
 # B is a fresh fixture server, so the name cannot already exist there; the owner label proves it is this run's.
@@ -368,7 +368,7 @@ grep -Eq '^changed resume +gave up the move on the old server \([0-9]+\.[0-9]s\)
 grep -Eq '^changed restore +started the apps on the old server again \([0-9]+\.[0-9]s\)$' "$pull_end" || die "restore line has no duration"
 grep -Eq '^changed discard +discarded what the move imported on the new server \([0-9]+\.[0-9]s\)$' "$pull_end" || die "discard line has no duration"
 # The terminal wraps long lines, so the guidance is matched without whitespace.
-tr -d '[:space:]' < "$pull_end" | grep -Fq -- "$(tr -d '[:space:]' <<<"$parked_line")" ||
+tr -d '[:space:]' < "$pull_end" | grep -F >/dev/null -- "$(tr -d '[:space:]' <<<"$parked_line")" ||
   die "the pull run does not say B keeps its stopped copy"
 assert_restored pull "$(tail -n 1 "$pull_end")"
 pass "a pull B cannot make leaves A restored without the registry"
@@ -444,7 +444,7 @@ pass "B took over with A's images, volumes, secret and history, no Compose drift
 # 6. Running the move again finds it done.
 release_before=$(history_of "$cfg" web | jq -c 'max_by(.id).id')
 migrate again --host "ops@$server_b" --listen "$ip_b:7710"
-[ "$code" -eq 0 ] && messages again | grep -Fxq "the environment is already on the new server" || die "the second run: exit $code"
+[ "$code" -eq 0 ] && messages again | grep -Fx >/dev/null "the environment is already on the new server" || die "the second run: exit $code"
 [ "$(history_of "$cfg" web | jq -c 'max_by(.id).id')" = "$release_before" ] || die "the second run made a release"
 pass "a second run finds the environment on B"
 
@@ -472,7 +472,7 @@ volumes=$(listing "$server_a" volumes volume ls -q)
 if grep -Fxq -e "$data_volume" -e "$store_volume" <<<"$volumes"; then die "A kept a moved volume"; fi
 left=$(listing "$server_a" "the environment's containers" ps -aq --no-trunc --filter "label=kedgr.environment=$ENVN")
 [ -z "$left" ] || die "A kept containers of the environment: $left"
-step_detail cleanup-a containers | grep -Fq -- "$hook_name" || die "cleanup does not name the removed hook: $(step_detail cleanup-a containers)"
+step_detail cleanup-a containers | grep -F >/dev/null -- "$hook_name" || die "cleanup does not name the removed hook: $(step_detail cleanup-a containers)"
 # Cleanup removes the state, the key and their now-empty directories.
 if has_entry "$server_a" /var/lib/kedgr/environments "$PROJECT"; then die "A kept the project's directory"; fi
 [ "$(inside "$server_a" systemctl is-active kedgr.service </dev/null || true)" = inactive ] || die "A's agent still runs"
@@ -482,7 +482,7 @@ if grep -Fxq agent.json <<<"$names"; then die "A kept agent.json in place"; fi
 [ "$(grep -c '^agent\.json\.retired-' <<<"$names")" -eq 1 ] || die "A's agent.json was not kept aside once: $names"
 if grep -Fxq "decommission-$PROJECT.$ENVN.json" <<<"$names"; then die "A kept the decommission record"; fi
 migrate cleanup-a2 --cleanup --host "ops@$server_a"
-[ "$code" -eq 0 ] && messages cleanup-a2 | grep -Fq "nothing to clean up" || die "the second cleanup of A: exit $code"
+[ "$code" -eq 0 ] && messages cleanup-a2 | grep -F >/dev/null "nothing to clean up" || die "the second cleanup of A: exit $code"
 pass "--cleanup removed A's copy and retired its agent"
 
 # 9. The way back is cut after A sealed it: B's agent is stopped while A waits for web, so B cannot record the end.

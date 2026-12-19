@@ -33,7 +33,7 @@ cleanup() {
   done
   id=$(fixture_operation)
   if [ -z "$hook" ] && [ -n "$id" ]; then
-    hook=$(D_TIMEOUT=10 d ps -q --filter "label=kedgr.project=$PROJECT" --filter "label=kedgr.environment=$ENVN" --filter "label=kedgr.operation=$id" --filter label=kedgr.oneoff=post_hook | head -n 1)
+    hook=$(D_TIMEOUT=10 d ps -q --filter "label=kedgr.project=$PROJECT" --filter "label=kedgr.environment=$ENVN" --filter "label=kedgr.operation=$id" --filter label=kedgr.oneoff=post_hook | sed -n '1p')
   fi
   release_hook || true
   if [ -n "$first" ] && [ -n "$id" ]; then
