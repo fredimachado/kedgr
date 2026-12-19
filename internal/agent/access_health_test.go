@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -69,6 +70,8 @@ type accessFixture struct {
 	family         cloudflare.AccessPolicy
 	apps           map[string]cloudflare.AccessApp
 	accessRequests atomic.Int32
+	accessMu       sync.Mutex
+	accessPaths    []string
 	block          func(*http.Request) error
 	incomplete     string
 	requests       int
@@ -88,6 +91,9 @@ func newAccessFixture(t *testing.T, protected ...string) *accessFixture {
 			return nil
 		}
 		f.accessRequests.Add(1)
+		f.accessMu.Lock()
+		f.accessPaths = append(f.accessPaths, r.Method+" "+r.URL.Path)
+		f.accessMu.Unlock()
 		if f.block != nil {
 			return f.block(r)
 		}
@@ -303,41 +309,69 @@ func TestDoctorAccessProtection(t *testing.T) {
 		name  string
 		alter func(f *accessFixture)
 		want  api.Check
+		check func(t *testing.T, f *accessFixture)
 	}{
-		{"healthy", func(*accessFixture) {}, api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: healthy}},
-		{"application deleted", func(f *accessFixture) { f.cf.DeleteAccessApp(f.apps["api.example.com"].ID) }, critical("api.example.com: no Access application")},
+		{"healthy", func(*accessFixture) {}, api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: healthy}, nil},
+		{"application deleted", func(f *accessFixture) { f.cf.DeleteAccessApp(f.apps["api.example.com"].ID) }, critical("api.example.com: no Access application"), func(t *testing.T, f *accessFixture) {
+			f.accessMu.Lock()
+			paths := slices.Clone(f.accessPaths)
+			f.accessMu.Unlock()
+			wantPath := "GET /client/v4/accounts/" + accessTestAccount + "/access/apps/" + f.apps["api.example.com"].ID
+			if !slices.Contains(paths, wantPath) {
+				t.Errorf("Access requests %v did not include missing app detail %s", paths, wantPath)
+			}
+			for _, p := range paths {
+				if strings.HasSuffix(p, "/access/apps") || strings.HasSuffix(p, "/access/policies") || strings.HasSuffix(p, "/access/identity_providers") {
+					t.Errorf("unexpected collection Access request %s in %v", p, paths)
+				}
+			}
+		}},
 		{"destination changed", func(f *accessFixture) {
 			spec := f.appSpec("api2.example.com", cloudflare.AccessName(accessTestScope, "app", "api.example.com"), f.family.ID)
 			if _, err := f.api.UpdateAccessApp(ctx, accessTestAccount, f.apps["api.example.com"].ID, spec); err != nil {
 				t.Fatal(err)
 			}
-		}, critical("api.example.com: Access application does not protect it")},
+		}, critical("api.example.com: Access application does not protect it"), nil},
 		{"policy detached", func(f *accessFixture) {
 			other := f.policy("other")
 			spec := f.appSpec("api.example.com", cloudflare.AccessName(accessTestScope, "app", "api.example.com"), other.ID)
 			if _, err := f.api.UpdateAccessApp(ctx, accessTestAccount, f.apps["api.example.com"].ID, spec); err != nil {
 				t.Fatal(err)
 			}
-		}, critical("api.example.com: Access policy not attached")},
+		}, critical("api.example.com: Access policy not attached"), nil},
 		{"guard removed", func(f *accessFixture) {
 			f.setRules([]map[string]any{{"hostname": "api.example.com", "service": "http://demo-lab-web:8080"},
 				{"hostname": "web.example.com", "service": "http://demo-lab-web:8080",
 					"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "fixture", "audTag": []string{f.apps["web.example.com"].AUD}}}}})
-		}, critical("api.example.com: no connector guard")},
+		}, critical("api.example.com: no connector guard"), nil},
 		{"guard requires another audience", func(f *accessFixture) {
 			f.setRules([]map[string]any{
 				{"hostname": "api.example.com", "service": "http://demo-lab-web:8080",
 					"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "fixture", "audTag": []string{f.apps["web.example.com"].AUD}}}},
 				{"hostname": "web.example.com", "service": "http://demo-lab-web:8080",
 					"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "fixture", "audTag": []string{f.apps["web.example.com"].AUD}}}}})
-		}, critical("api.example.com: connector guard does not match")},
+		}, critical("api.example.com: connector guard does not match"), nil},
+		{"stale recorded audience", func(f *accessFixture) {
+			rows, err := f.s.AccessApplications(ctx, "api")
+			if err != nil || len(rows) != 1 || rows[0].Hostname != "api.example.com" {
+				t.Fatalf("recorded applications for api: %+v (%v)", rows, err)
+			}
+			row := rows[0]
+			row.Audience = "stale-audience"
+			if row.Audience == f.apps["api.example.com"].AUD {
+				t.Fatalf("stale audience unexpectedly matched live audience %q", row.Audience)
+			}
+			f.locked(func(opID string) error {
+				return f.s.SetAccessApplication(ctx, opID, row)
+			})
+		}, api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: healthy}, nil},
 		{"guard of another team", func(f *accessFixture) {
 			f.setRules([]map[string]any{
 				{"hostname": "api.example.com", "service": "http://demo-lab-web:8080",
 					"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "other", "audTag": []string{f.apps["api.example.com"].AUD}}}},
 				{"hostname": "web.example.com", "service": "http://demo-lab-web:8080",
 					"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "fixture", "audTag": []string{f.apps["web.example.com"].AUD}}}}})
-		}, critical("api.example.com: connector guard does not match")},
+		}, critical("api.example.com: connector guard does not match"), nil},
 		{"policy deleted", func(f *accessFixture) {
 			// Cloudflare deletes no policy an application uses, so both applications move to another first.
 			other := f.policy("other")
@@ -350,20 +384,33 @@ func TestDoctorAccessProtection(t *testing.T) {
 			if err := f.api.DeleteAccessPolicy(ctx, accessTestAccount, f.family.ID); err != nil {
 				t.Fatal(err)
 			}
-		}, critical("api.example.com: Access policy not attached, Access policy missing; web.example.com: Access policy not attached, Access policy missing")},
+		}, critical("api.example.com: Access policy not attached, Access policy missing; web.example.com: Access policy not attached, Access policy missing"), func(t *testing.T, f *accessFixture) {
+			f.accessMu.Lock()
+			paths := slices.Clone(f.accessPaths)
+			f.accessMu.Unlock()
+			wantPath := "GET /client/v4/accounts/" + accessTestAccount + "/access/policies/" + f.family.ID
+			if !slices.Contains(paths, wantPath) {
+				t.Errorf("Access requests %v did not include missing policy detail %s", paths, wantPath)
+			}
+			for _, p := range paths {
+				if strings.HasSuffix(p, "/access/apps") || strings.HasSuffix(p, "/access/policies") || strings.HasSuffix(p, "/access/identity_providers") {
+					t.Errorf("unexpected collection Access request %s in %v", p, paths)
+				}
+			}
+		}},
 		{"Access API unavailable", func(f *accessFixture) {
 			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/apps", http.StatusInternalServerError)
-		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}},
-		{"policy detail incomplete", func(f *accessFixture) { f.incomplete = f.family.ID }, api.Check{Name: "ingress_access", Detail: "incomplete Access policy detail"}},
+		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}, nil},
+		{"policy detail incomplete", func(f *accessFixture) { f.incomplete = f.family.ID }, api.Check{Name: "ingress_access", Detail: "incomplete Access policy detail"}, nil},
 		{"tunnel configuration unavailable", func(f *accessFixture) {
 			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/cfd_tunnel/"+f.tunnel+"/configurations", http.StatusInternalServerError)
-		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}},
+		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}, nil},
 		{"unpublished hostname while the API is unavailable", func(f *accessFixture) {
 			f.locked(func(opID string) error {
 				return f.s.SetAccessIntents(ctx, opID, []state.AccessIntent{{Hostname: "new.example.com", App: "new", Role: "web", Policy: "family"}})
 			})
 			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/", http.StatusInternalServerError)
-		}, critical("new.example.com: no Access application")},
+		}, critical("new.example.com: no Access application"), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newAccessFixture(t, "api.example.com", "web.example.com")
@@ -371,6 +418,156 @@ func TestDoctorAccessProtection(t *testing.T) {
 			got, ok := f.doctorCheck()
 			if !ok || !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("ingress_access %+v (present %v), want %+v", got, ok, tc.want)
+			}
+			if tc.check != nil {
+				tc.check(t, f)
+			}
+		})
+	}
+}
+
+func TestAccessHealthReadsRecordedObjectsOnly(t *testing.T) {
+	const accountPrefix = "/client/v4/accounts/" + accessTestAccount
+	addUnrelated := func(f *accessFixture) (cloudflare.AccessPolicy, cloudflare.AccessApp) {
+		p1 := f.policy("extra-policy-1")
+		a1 := f.app("extra1.example.com", "extra-app-1", p1.ID)
+		p2 := f.policy("extra-policy-2")
+		f.app("extra2.example.com", "extra-app-2", p2.ID)
+		return p1, a1
+	}
+	recordRequests := func(f *accessFixture) func() []string {
+		var mu sync.Mutex
+		var requests []string
+		f.ctrl.CloudflareHTTP = &http.Client{Transport: handlerTransport{
+			h: f.cf.Handler(),
+			before: func(r *http.Request) error {
+				mu.Lock()
+				requests = append(requests, r.Method+" "+r.URL.Path)
+				mu.Unlock()
+				return nil
+			},
+		}}
+		return func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(requests)
+		}
+	}
+	assertRequests := func(t *testing.T, got, want []string) {
+		t.Helper()
+		t.Logf("observed %d Cloudflare requests: %v", len(got), got)
+		gotSorted := slices.Clone(got)
+		wantSorted := slices.Clone(want)
+		slices.Sort(gotSorted)
+		slices.Sort(wantSorted)
+		if !slices.Equal(gotSorted, wantSorted) {
+			t.Errorf("Cloudflare requests (%d):\n got  %v\n want %v", len(got), gotSorted, wantSorted)
+		}
+	}
+
+	t.Run("one host", func(t *testing.T) {
+		f := newAccessFixture(t, "api.example.com")
+		addUnrelated(f)
+		recorded := recordRequests(f)
+
+		rows, err := f.ctrl.AccessHealth(t.Context())
+		want := []string{
+			"GET " + accountPrefix + "/access/organizations",
+			"GET " + accountPrefix + "/access/apps/" + f.apps["api.example.com"].ID,
+			"GET " + accountPrefix + "/access/policies/" + f.family.ID,
+			"GET " + accountPrefix + "/cfd_tunnel/" + f.tunnel + "/configurations",
+		}
+		assertRequests(t, recorded(), want)
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("health = %+v (%v), want healthy", rows, err)
+		}
+	})
+
+	t.Run("two hosts sharing family", func(t *testing.T) {
+		f := newAccessFixture(t, "api.example.com", "web.example.com")
+		addUnrelated(f)
+		recorded := recordRequests(f)
+
+		rows, err := f.ctrl.AccessHealth(t.Context())
+		want := []string{
+			"GET " + accountPrefix + "/access/organizations",
+			"GET " + accountPrefix + "/access/apps/" + f.apps["api.example.com"].ID,
+			"GET " + accountPrefix + "/access/apps/" + f.apps["web.example.com"].ID,
+			"GET " + accountPrefix + "/access/policies/" + f.family.ID,
+			"GET " + accountPrefix + "/cfd_tunnel/" + f.tunnel + "/configurations",
+		}
+		assertRequests(t, recorded(), want)
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("health = %+v (%v), want healthy", rows, err)
+		}
+	})
+
+	t.Run("shared missing policy", func(t *testing.T) {
+		ctx := t.Context()
+		f := newAccessFixture(t, "api.example.com", "web.example.com")
+		addUnrelated(f)
+		other := f.policy("other")
+		for _, host := range []string{"api.example.com", "web.example.com"} {
+			spec := f.appSpec(host, cloudflare.AccessName(accessTestScope, "app", host), other.ID)
+			if _, err := f.api.UpdateAccessApp(ctx, accessTestAccount, f.apps[host].ID, spec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.api.DeleteAccessPolicy(ctx, accessTestAccount, f.family.ID); err != nil {
+			t.Fatal(err)
+		}
+		recorded := recordRequests(f)
+
+		rows, err := f.ctrl.AccessHealth(ctx)
+		wantReq := []string{
+			"GET " + accountPrefix + "/access/organizations",
+			"GET " + accountPrefix + "/access/apps/" + f.apps["api.example.com"].ID,
+			"GET " + accountPrefix + "/access/apps/" + f.apps["web.example.com"].ID,
+			"GET " + accountPrefix + "/access/policies/" + f.family.ID,
+			"GET " + accountPrefix + "/cfd_tunnel/" + f.tunnel + "/configurations",
+		}
+		assertRequests(t, recorded(), wantReq)
+		wantRows := []deploy.AccessHealth{
+			{Hostname: "api.example.com", Problem: "Access policy not attached"},
+			{Hostname: "api.example.com", Problem: "Access policy missing"},
+			{Hostname: "web.example.com", Problem: "Access policy not attached"},
+			{Hostname: "web.example.com", Problem: "Access policy missing"},
+		}
+		if err != nil || !reflect.DeepEqual(rows, wantRows) {
+			t.Fatalf("health = %+v (%v), want %+v", rows, err, wantRows)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		fail func(f *accessFixture, extraPolicy cloudflare.AccessPolicy, extraApp cloudflare.AccessApp)
+	}{
+		{"unrelated identity providers refused", func(f *accessFixture, _ cloudflare.AccessPolicy, _ cloudflare.AccessApp) {
+			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/identity_providers", http.StatusForbidden)
+		}},
+		{"unrelated app refused", func(f *accessFixture, _ cloudflare.AccessPolicy, extraApp cloudflare.AccessApp) {
+			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/apps/"+extraApp.ID, http.StatusForbidden)
+		}},
+		{"unrelated policy refused", func(f *accessFixture, extraPolicy cloudflare.AccessPolicy, _ cloudflare.AccessApp) {
+			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/policies/"+extraPolicy.ID, http.StatusForbidden)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAccessFixture(t, "api.example.com")
+			extraPolicy, extraApp := addUnrelated(f)
+			tc.fail(f, extraPolicy, extraApp)
+			recorded := recordRequests(f)
+
+			rows, err := f.ctrl.AccessHealth(t.Context())
+			want := []string{
+				"GET " + accountPrefix + "/access/organizations",
+				"GET " + accountPrefix + "/access/apps/" + f.apps["api.example.com"].ID,
+				"GET " + accountPrefix + "/access/policies/" + f.family.ID,
+				"GET " + accountPrefix + "/cfd_tunnel/" + f.tunnel + "/configurations",
+			}
+			assertRequests(t, recorded(), want)
+			if err != nil || len(rows) != 0 {
+				t.Fatalf("health = %+v (%v), want healthy", rows, err)
 			}
 		})
 	}
