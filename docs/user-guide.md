@@ -2225,7 +2225,7 @@ To turn the network and outside checks off for an app, set `deploy.verify: false
 
 If a server already runs an app another tool deployed, Kedgr can take it over without recreating it. Name the Swarm service in the role (`service: <existing name>`), or for Compose set `project_name` to the name it already runs under. Then run `kedgr deploy <app> --adopt --dry-run`. Kedgr compares what runs with the manifest and prints the differences or a refusal before it changes anything. Adopt the least critical environment first.
 
-An image service whose existing named volume differs from the manifest's scoped Docker name is refused: `adoption would change volume <name>; align the manifest first`. For a mount `data:/data`, the scoped name is `<project>-<environment>_data`. Stop writes, back up the old volume with your existing backup tool, restore it into a new volume with the scoped name, and verify the data before deploying. To adopt the existing service, switch it to the scoped volume and confirm it is healthy first; alternatively, stop the old service and deploy a new one without the `service` override.
+An image service whose existing named volume differs from the manifest's scoped Docker name is refused: `adoption would change volume <name>; align the manifest first` (or `adoption would change a volume; align the manifest first` when the existing volume name is not a valid Docker identifier). For a mount `data:/data`, the scoped name is `<project>-<environment>_data`. Stop writes, back up the old volume with your existing backup tool, restore it into a new volume with the scoped name, and verify the data before deploying. To adopt the existing service, switch it to the scoped volume and confirm it is healthy first; alternatively, stop the old service and deploy a new one without the `service` override.
 
 For a Swarm service, the first deploy replaces the service's settings with the ones the manifest describes. A setting the service has and the manifest does not produce, such as a user, an entrypoint, a hostname, a working directory or a placement constraint, is dropped, and the plan says so on one line each:
 
@@ -2235,7 +2235,19 @@ role web: hostname "handmade" is not in the manifest; the first deploy drops it
 role web: env LEGACY_FLAG is not in the manifest; the first deploy drops it
 ```
 
-Read these lines before you deploy. To keep a setting, put it in the manifest (`user`, `entrypoint` and `placement` are role keys). Environment variables are listed by name, never by value. The same is true of every later deploy: a change made by hand to a running service, such as `docker service update --user`, does not survive the next deploy. A service with added capabilities, privileges, a host mount, a published port or another network is refused. Before the first deploy or restart labels an adopted Swarm service, its first `scale` replaces its replicas once to add Kedgr's labels; later scales keep running replicas.
+Read these lines before you deploy. To keep a setting, put it in the manifest (`user`, `entrypoint` and `placement` are role keys). Environment variables are listed by name, never by value. The same is true of every later deploy: a change made by hand to a running service, such as `docker service update --user`, does not survive the next deploy. Before the first deploy or restart labels an adopted Swarm service, its first `scale` replaces its replicas once to add Kedgr's labels; later scales keep running replicas.
+
+Both `--adopt --dry-run` and a failed `--adopt` operation print the reason when Kedgr refuses a Swarm service:
+
+- **No health check** (`adoption requires a health check: declare health on the role (adoption ignores image HEALTHCHECK)`): adoption inspects the live service spec and deliberately ignores any `HEALTHCHECK` baked into the image. Declare `health` on the role in the manifest (or add a health check to the service spec).
+- **Published ports** (`cannot adopt a service with published ports; remove its published ports before adopting`): remove published ports from the Swarm service before adopting, and expose the service through managed ingress instead.
+- **Host or non-volume mounts** (`cannot adopt a service with host or non-volume mounts; use named Docker volumes instead`): switch the service to named Docker volumes before adopting.
+- **Wrong or extra network** (`cannot adopt a service unless it is attached only to the environment overlay network`): attach the service only to the shared environment overlay network.
+- **Unsupported runtime, isolation or container settings** (`cannot adopt a service with an unsupported runtime or container isolation`, `cannot adopt a service with unsafe or unsupported container settings`): remove added capabilities, privileges, secrets, configs, custom DNS, hosts, sysctls or non-default isolation/runtime.
+- **Digest selector or running image** (`adoption selector must match the running digest`, `running image must be a pinned digest from the configured repository`, `roles run different image digests`): pass `--version sha256:<digest>` matching the running image's digest (even when Docker stored `<repo>:<tag>@sha256:<digest>`), and ensure every role runs the same pinned digest from the configured repository.
+- **Global service** (`cannot adopt a global service; adopt a replicated service`): adoption takes over replicated Swarm services only; adopt a replicated service or deploy the workload fresh with `every_server: true`.
+- **Scaled to zero** (`cannot adopt a service scaled to zero; scale it up before adopting`): scale the Swarm service up to at least one running, healthy replica before adopting.
+- **Unhealthy service** (`adoption service is not healthy`): confirm every replica is running and healthy before adopting.
 
 The spec's [adoption checklist](spec-v1.md#adopting-an-existing-deployment) lists the steps.
 

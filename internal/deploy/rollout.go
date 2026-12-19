@@ -935,6 +935,14 @@ func emptyInheritedRaw(raw json.RawMessage) bool {
 	return d.Decode(&v) == nil && emptyInherited(v)
 }
 
+var (
+	errInheritedRuntime     = errors.New("unsafe service runtime")
+	errInheritedUnsupported = errors.New("unsupported inherited container settings")
+	errInheritedSettings    = errors.New("unsafe inherited container settings")
+	errInheritedMount       = errors.New("unsafe inherited mount")
+	errInheritedPorts       = errors.New("published ports unsupported")
+)
+
 func validateInheritedRuntime(raw json.RawMessage) error {
 	var x struct {
 		TaskTemplate struct {
@@ -946,17 +954,17 @@ func validateInheritedRuntime(raw json.RawMessage) error {
 		return errors.New("invalid service runtime")
 	}
 	if x.TaskTemplate.Runtime != "" && x.TaskTemplate.Runtime != "container" {
-		return errors.New("unsafe service runtime")
+		return errInheritedRuntime
 	}
 	allowed := map[string]bool{"Image": true, "Labels": true, "Command": true, "Args": true, "Env": true, "Dir": true, "User": true, "Groups": true, "ReadOnly": true, "Mounts": true, "StopGracePeriod": true, "Healthcheck": true, "Isolation": true, "Hostname": true}
 	for k, v := range x.TaskTemplate.ContainerSpec {
 		if !allowed[k] && !emptyInheritedRaw(v) {
-			return errors.New("unsupported inherited container settings")
+			return errInheritedUnsupported
 		}
 	}
 	for _, k := range []string{"CapabilityAdd", "CapabilityDrop", "Privileges", "Secrets", "Configs", "DNSConfig", "Hosts", "Sysctls"} {
 		if !emptyInheritedRaw(x.TaskTemplate.ContainerSpec[k]) {
-			return errors.New("unsafe inherited container settings")
+			return errInheritedSettings
 		}
 	}
 	if rawMounts := x.TaskTemplate.ContainerSpec["Mounts"]; len(rawMounts) > 0 {
@@ -970,15 +978,18 @@ func validateInheritedRuntime(raw json.RawMessage) error {
 				return errors.New("invalid mounts")
 			}
 			if mount.Type != "volume" {
-				return errors.New("unsafe inherited mount")
+				return errInheritedMount
 			}
 		}
 	}
 	var outer struct {
 		EndpointSpec struct{ Ports []json.RawMessage }
 	}
-	if json.Unmarshal(raw, &outer) != nil || len(outer.EndpointSpec.Ports) > 0 {
-		return errors.New("published ports unsupported")
+	if json.Unmarshal(raw, &outer) != nil {
+		return errors.New("invalid service runtime")
+	}
+	if len(outer.EndpointSpec.Ports) > 0 {
+		return errInheritedPorts
 	}
 	return nil
 }

@@ -703,7 +703,11 @@ func TestAdoptionModeRefusals(t *testing.T) {
 		}
 	})
 
-	t.Run("live global service keeps existing diagnostics", func(t *testing.T) {
+	t.Run("live global service is refused", func(t *testing.T) {
+		const wantGlobal = "cannot adopt a global service; adopt a replicated service"
+		if !PublicMessage(wantGlobal) {
+			t.Errorf("PublicMessage(%q) = false, want true", wantGlobal)
+		}
 		for _, tc := range []struct {
 			name   string
 			global bool
@@ -718,12 +722,13 @@ func TestAdoptionModeRefusals(t *testing.T) {
 				before := f.snapshot(t, "api")
 
 				_, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Adopt: true, Manifest: m, DryRun: true}})
-				if err == nil || err.Error() != "incompatible adoption service" {
-					t.Fatalf("Plan adopt live global (%s) err = %v, want %q", tc.name, err, "incompatible adoption service")
+				var refusal Refusal
+				if !errors.As(err, &refusal) || string(refusal) != wantGlobal {
+					t.Fatalf("Plan adopt live global (%s) err = %v, want Refusal %q", tc.name, err, wantGlobal)
 				}
 				op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "adopt-global", Kind: "deploy", App: "api", Adopt: true, Manifest: m}})
-				if op.State != "failed" || op.Err != "deployment preflight failed" {
-					t.Fatalf("adopt run live global (%s) state=%s err=%q, want failed %q", tc.name, op.State, op.Err, "deployment preflight failed")
+				if op.State != "failed" || op.Err != wantGlobal {
+					t.Fatalf("adopt run live global (%s) state=%s err=%q, want failed %q", tc.name, op.State, op.Err, wantGlobal)
 				}
 				f.assertUnchanged(t, "api", op.ID, before)
 			})

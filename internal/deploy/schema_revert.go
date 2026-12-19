@@ -96,7 +96,7 @@ func PublicMessage(s string) bool {
 		return true
 	}
 	return composeClaimConflictMessage.MatchString(s) || dockerNameMessage.MatchString(s) || invalidComposeNameMessage.MatchString(s) || sharedComposeProjectMessage.MatchString(s) || networkNameMessage.MatchString(s) || roleHealthcheckPattern.MatchString(s) || s == errCancelled || backup.PublicRefusal(s) || runTimedOut.MatchString(s) || composeMessage.MatchString(s) || keepChangedMessage.MatchString(s) || secretMessage.MatchString(s) ||
-		serverMessage.MatchString(s) || placementRefusal(Refusal(s)) || retainedVolumeMessage.MatchString(s) || retainedVolumeInUseMessage.MatchString(s)
+		serverMessage.MatchString(s) || placementRefusal(Refusal(s)) || adoptionRefusal(Refusal(s)) || retainedVolumeMessage.MatchString(s) || retainedVolumeInUseMessage.MatchString(s)
 }
 
 var errRevertMismatch = errors.New("schema revert did not reach target")

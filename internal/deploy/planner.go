@@ -14,6 +14,7 @@ import (
 	"github.com/distribution/reference"
 	digest "github.com/opencontainers/go-digest"
 	"kedgr/internal/api"
+	"kedgr/internal/dockername"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 )
@@ -297,6 +298,9 @@ func adoptionVolumeMismatch(live, desired json.RawMessage) error {
 			}
 		}
 		if !matched {
+			if !dockername.Valid(existing.Source) {
+				return errAdoptVolumeMismatch
+			}
 			return Refusal(fmt.Sprintf("adoption would change volume %s; align the manifest first", existing.Source))
 		}
 	}
@@ -350,12 +354,13 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 	}
 	sort.Strings(roles)
 	p := Plan{App: req.App, Roles: roles}
+	var running reference.Canonical
 	bindings := make([]state.Binding, 0, len(roles))
 	for _, role := range roles {
 		check = "adoption service name"
 		r := app.Roles[role]
 		if r.Service == "" {
-			return Plan{}, nil, errors.New("adoption requires a service name for every role")
+			return Plan{}, nil, errAdoptServiceName
 		}
 		check = "adoption service inspection"
 		live, e := c.engine().InspectService(ctx, r.Service)
@@ -365,7 +370,7 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 		check = "adoption binding conflict"
 		for _, b := range existing {
 			if (b.Name == r.Service || b.ServiceID == live.ID) && (b.App != req.App || b.Role != role) {
-				return Plan{}, nil, errors.New("service binding conflict")
+				return Plan{}, nil, errAdoptBindingConflict
 			}
 		}
 		check = "adoption service specification"
@@ -379,12 +384,18 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 				}
 			}
 		}
-		if json.Unmarshal(live.Spec, &spec) != nil || spec.Name != r.Service || isGlobalSpec(live.Spec) {
+		if json.Unmarshal(live.Spec, &spec) != nil || spec.Name != r.Service {
 			return Plan{}, nil, errors.New("incompatible adoption service")
 		}
+		if isGlobalSpec(live.Spec) {
+			return Plan{}, nil, errAdoptGlobalService
+		}
 		desiredCount, e := snapshotDesiredTasks(live)
-		if e != nil || desiredCount < 1 {
+		if e != nil {
 			return Plan{}, nil, errors.New("incompatible adoption service")
+		}
+		if desiredCount < 1 {
+			return Plan{}, nil, errAdoptZeroReplicas
 		}
 		if _, global := req.Manifest.RoleWhere(req.App, role).(manifest.EveryServer); global {
 			return Plan{}, nil, errAdoptRoleMode
@@ -394,13 +405,19 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 		if e != nil {
 			return Plan{}, nil, errors.New("running image identity unavailable")
 		}
-		if _, ok := img.(reference.Canonical); !ok || reference.TrimNamed(img).Name() != reference.TrimNamed(expected).Name() {
-			return Plan{}, nil, errors.New("running image must be a pinned digest from the configured repository")
+		canonical, ok := img.(reference.Canonical)
+		if !ok || reference.TrimNamed(canonical).Name() != reference.TrimNamed(expected).Name() {
+			return Plan{}, nil, errAdoptRunningImage
 		}
-		if p.Image != "" && p.Image != img.String() {
-			return Plan{}, nil, errors.New("roles run different image digests")
+		if running != nil && !sameDigestImage(running, canonical) {
+			return Plan{}, nil, errAdoptDifferentDigests
 		}
-		p.Image = img.String()
+		running = canonical
+		pinned, e := reference.WithDigest(reference.TrimNamed(canonical), canonical.Digest())
+		if e != nil {
+			return Plan{}, nil, errors.New("running image identity unavailable")
+		}
+		p.Image = pinned.String()
 		// The release's spec of the role, which the first deploy sends. It runs the image the service runs now, so that the
 		// image is not a difference, and takes the service's own values for the secret variables, which are read at deploy.
 		check = "adoption health configuration"
@@ -412,6 +429,9 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 			return app.Deploy.DrainTimeout
 		}(), spec.TaskTemplate.ContainerSpec.Healthcheck, daemonDriver)
 		if e != nil {
+			if errors.Is(e, errRoleHealthcheck) {
+				return Plan{}, nil, errAdoptHealth
+			}
 			return Plan{}, nil, errors.New("adoption health configuration unavailable")
 		}
 		check = "adoption service specification"
@@ -419,7 +439,7 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 			return Plan{}, nil, errors.New("invalid desired role")
 		}
 		if e = adoptableService(live.Spec, net.ID); e != nil {
-			return Plan{}, nil, errors.New("unsafe or incompatible adoption service")
+			return Plan{}, nil, e
 		}
 		check = "adoption volumes"
 		if e = adoptionVolumeMismatch(live.Spec, desired); e != nil {
@@ -452,19 +472,23 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 			}
 		}
 		if !slotsCover(slots, desiredCount) {
-			category := "service not healthy"
 			if inspectFailed {
-				category = "container health unavailable"
+				return Plan{}, nil, &preflightFailure{check: check, category: "container health unavailable", err: errors.New("adoption service is not healthy")}
 			}
-			return Plan{}, nil, &preflightFailure{check: check, category: category, err: errors.New("adoption service is not healthy")}
+			return Plan{}, nil, &preflightFailure{check: check, category: "service not healthy", err: errAdoptNotHealthy}
 		}
 		bindings = append(bindings, state.Binding{App: req.App, Role: role, Name: r.Service, ServiceID: live.ID, Unit: 1})
 	}
 	check = "adoption selector"
 	if req.Version != "" {
 		selected, e := req.Manifest.CheckImageDeploy(req.App, req.Version, true)
-		if e != nil || selected != p.Image {
-			return Plan{}, nil, errors.New("adoption selector must match the running digest")
+		if e != nil {
+			return Plan{}, nil, errAdoptSelector
+		}
+		selRef, e := reference.ParseNormalizedNamed(selected)
+		selCanonical, ok := selRef.(reference.Canonical)
+		if e != nil || !ok || running == nil || !sameDigestImage(selCanonical, running) {
+			return Plan{}, nil, errAdoptSelector
 		}
 	}
 	check = "adoption placement"

@@ -8,8 +8,73 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/distribution/reference"
 	"kedgr/internal/manifest"
+	"kedgr/internal/state"
 )
+
+const (
+	errAdoptServiceName       Refusal = "adoption requires a service name for every role"
+	errAdoptBindingConflict   Refusal = "service is already bound to another app or role"
+	errAdoptGlobalService     Refusal = "cannot adopt a global service; adopt a replicated service"
+	errAdoptZeroReplicas      Refusal = "cannot adopt a service scaled to zero; scale it up before adopting"
+	errAdoptRunningImage      Refusal = "running image must be a pinned digest from the configured repository"
+	errAdoptDifferentDigests  Refusal = "roles run different image digests"
+	errAdoptHealth            Refusal = "adoption requires a health check: declare health on the role (adoption ignores image HEALTHCHECK)"
+	errAdoptPublishedPorts    Refusal = "cannot adopt a service with published ports; remove its published ports before adopting"
+	errAdoptHostMount         Refusal = "cannot adopt a service with host or non-volume mounts; use named Docker volumes instead"
+	errAdoptRuntime           Refusal = "cannot adopt a service with an unsupported runtime or container isolation"
+	errAdoptContainerSettings Refusal = "cannot adopt a service with unsafe or unsupported container settings"
+	errAdoptNetwork           Refusal = "cannot adopt a service unless it is attached only to the environment overlay network"
+	errAdoptVolumeMismatch    Refusal = "adoption would change a volume; align the manifest first"
+	errAdoptNotHealthy        Refusal = "adoption service is not healthy"
+	errAdoptSelector          Refusal = "adoption selector must match the running digest"
+)
+
+// adoptionRefusal reports whether r is a fixed adoption refusal safe to show to API clients.
+func adoptionRefusal(r Refusal) bool {
+	switch r {
+	case errAdoptServiceName, errAdoptBindingConflict, errAdoptGlobalService, errAdoptZeroReplicas,
+		errAdoptRunningImage, errAdoptDifferentDigests, errAdoptHealth, errAdoptPublishedPorts,
+		errAdoptHostMount, errAdoptRuntime, errAdoptContainerSettings, errAdoptNetwork,
+		errAdoptVolumeMismatch, errAdoptNotHealthy, errAdoptSelector:
+		return true
+	}
+	return false
+}
+
+// applyAdoptionRefusal copies any public Refusal from an adoption plan error onto the failed operation's error and reason.
+func applyAdoptionRefusal(outcome *state.Outcome, err error) bool {
+	var refusal Refusal
+	if errors.As(err, &refusal) && PublicMessage(string(refusal)) {
+		outcome.Err = string(refusal)
+		outcome.Reason = string(refusal)
+		return true
+	}
+	return false
+}
+
+// sameDigestImage reports whether a and b name the same repository and digest, ignoring any tag carried alongside the digest.
+func sameDigestImage(a, b reference.Canonical) bool {
+	return reference.TrimNamed(a).Name() == reference.TrimNamed(b).Name() && a.Digest() == b.Digest()
+}
+
+// samePinnedImage reports whether a and b are pinned image reference strings naming the same repository and digest.
+func samePinnedImage(a, b any) bool {
+	sa, ok1 := a.(string)
+	sb, ok2 := b.(string)
+	if !ok1 || !ok2 {
+		return false
+	}
+	ra, err1 := reference.ParseNormalizedNamed(sa)
+	rb, err2 := reference.ParseNormalizedNamed(sb)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	ca, ok1 := ra.(reference.Canonical)
+	cb, ok2 := rb.(reference.Canonical)
+	return ok1 && ok2 && sameDigestImage(ca, cb)
+}
 
 // adoptableService refuses a live service that Kedgr must not take over: unsafe container settings (capabilities,
 // privileges, secrets, host DNS and the like, isolation other than the default), host mounts, published ports, or a network
@@ -17,7 +82,18 @@ import (
 // is not replicated itself.
 func adoptableService(live json.RawMessage, network string) error {
 	if err := validateInheritedRuntime(live); err != nil {
-		return err
+		switch {
+		case errors.Is(err, errInheritedPorts):
+			return errAdoptPublishedPorts
+		case errors.Is(err, errInheritedMount):
+			return errAdoptHostMount
+		case errors.Is(err, errInheritedRuntime):
+			return errAdoptRuntime
+		case errors.Is(err, errInheritedSettings), errors.Is(err, errInheritedUnsupported):
+			return errAdoptContainerSettings
+		default:
+			return err
+		}
 	}
 	var x struct {
 		TaskTemplate struct {
@@ -29,10 +105,10 @@ func adoptableService(live json.RawMessage, network string) error {
 		return errors.New("invalid live service spec")
 	}
 	if iso := x.TaskTemplate.ContainerSpec.Isolation; iso != "" && iso != "default" {
-		return errors.New("unsafe inherited container settings")
+		return errAdoptRuntime
 	}
 	if len(x.TaskTemplate.Networks) != 1 || x.TaskTemplate.Networks[0].Target != network {
-		return errors.New("incompatible service network")
+		return errAdoptNetwork
 	}
 	return nil
 }
@@ -122,6 +198,9 @@ func specChanges(role string, live, desired json.RawMessage) []string {
 			}
 			lines = append(lines, line)
 		case valueJSON(next.value) != valueJSON(f.value):
+			if p == imagePath && samePinnedImage(f.value, next.value) {
+				continue
+			}
 			lines = append(lines, fmt.Sprintf("role %s: %s %s (now %s), applied by the next deploy", role, name, shownValue(next.value), shownValue(f.value)))
 		}
 	}

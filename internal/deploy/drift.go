@@ -204,7 +204,7 @@ func roleDrift(label string, live, desired json.RawMessage, scaled bool) (lines 
 	for _, p := range paths {
 		h, hasLive := have[p]
 		w, hasWant := want[p]
-		if hasLive && hasWant && valueJSON(h.value) == valueJSON(w.value) {
+		if hasLive && hasWant && (valueJSON(h.value) == valueJSON(w.value) || p == imagePath && samePinnedImage(h.value, w.value)) {
 			continue
 		}
 		path := h.path
