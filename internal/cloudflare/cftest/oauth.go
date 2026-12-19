@@ -977,30 +977,66 @@ func oauthList[T any](w http.ResponseWriter, r *http.Request, list []T) {
 	writeJSON(w, 200, map[string]any{"success": true, "errors": []any{}, "messages": []any{}, "result": list[start:end], "result_info": info})
 }
 
+// permissionGroupOAuthScopes models the 2026-12-20 real-Cloudflare observation
+// that GET /accounts/{id}/tokens/permission_groups called with an OAuth access
+// token returns only permission groups the grant can confer. Groups not listed
+// here remain visible; manual-token callers receive the full catalog.
+var permissionGroupOAuthScopes = map[string][]string{
+	"access: apps and policies write":                             {"access.write"},
+	"access: organizations, identity providers, and groups write": {"access-acct.write"},
+	"cloudflare tunnel write":                                     {"argotunnel.write"},
+	"dns write":                                                   {"dns.write"},
+	"zone read":                                                   {"zone.read"},
+}
+
+func permissionGroupVisibleToOAuth(g PermissionGroup, scopes []string) bool {
+	key := strings.ToLower(strings.Join(strings.Fields(g.Name), " "))
+	need, restricted := permissionGroupOAuthScopes[key]
+	if !restricted {
+		return true
+	}
+	for _, s := range need {
+		if !slices.Contains(scopes, s) {
+			return false
+		}
+	}
+	return true
+}
+
+func writePermissionGroupsCatalog(w http.ResponseWriter, groups []PermissionGroup) {
+	type catalogRow struct {
+		ID           string   `json:"id"`
+		Name         string   `json:"name,omitempty"`
+		Scopes       []string `json:"scopes"`
+		Category     string   `json:"category,omitempty"`
+		IsSelectable *bool    `json:"is_selectable,omitempty"`
+	}
+	rows := make([]catalogRow, len(groups))
+	for i, g := range groups {
+		rows[i] = catalogRow(g)
+	}
+	// Cloudflare's permission_groups endpoint ignores paging parameters and
+	// documents an internally inconsistent result_info without total_pages.
+	writeJSON(w, 200, map[string]any{
+		"success":     true,
+		"errors":      []any{},
+		"messages":    []any{},
+		"result":      rows,
+		"result_info": map[string]int{"count": 1, "page": 1, "per_page": 20, "total_count": 2000},
+	})
+}
+
 func (f *OAuthFake) accountTokens(w http.ResponseWriter, r *http.Request, t oauthTarget, a *oauthAccount, g *fakeGrant, scopes []string) {
 	switch t.Operation {
 	case "permission_groups":
 		if allow(w, r, "GET") {
-			type catalogRow struct {
-				ID           string   `json:"id"`
-				Name         string   `json:"name,omitempty"`
-				Scopes       []string `json:"scopes"`
-				Category     string   `json:"category,omitempty"`
-				IsSelectable *bool    `json:"is_selectable,omitempty"`
+			visible := make([]PermissionGroup, 0, len(a.groups))
+			for _, grp := range a.groups {
+				if permissionGroupVisibleToOAuth(grp, scopes) {
+					visible = append(visible, grp)
+				}
 			}
-			rows := make([]catalogRow, len(a.groups))
-			for i, g := range a.groups {
-				rows[i] = catalogRow(g)
-			}
-			// Cloudflare's permission_groups endpoint ignores paging parameters and
-			// documents an internally inconsistent result_info without total_pages.
-			writeJSON(w, 200, map[string]any{
-				"success":     true,
-				"errors":      []any{},
-				"messages":    []any{},
-				"result":      rows,
-				"result_info": map[string]int{"count": 1, "page": 1, "per_page": 20, "total_count": 2000},
-			})
+			writePermissionGroupsCatalog(w, visible)
 		}
 	case "tokens_list":
 		if !allow(w, r, "GET") {
