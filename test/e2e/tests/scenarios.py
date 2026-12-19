@@ -67,10 +67,66 @@ def has_named_volume(source):
     return re.search(r"(?m)^[ \t]*printf[ \t]+['\"]volumes:\\n[ \t]+[\w.-]+:", source) is not None
 
 
+def correction_problems(source):
+    lines = source.splitlines()
+    headings = [i for i, line in enumerate(lines) if line.startswith("##")]
+    seen = set()
+    for index, start in enumerate(headings):
+        heading = lines[start]
+        if not re.fullmatch(r"## [0-9]{4}-[0-9]{2}-[0-9]{2}: \S.*", heading):
+            yield heading, "invalid heading", start + 1
+        if heading in seen:
+            yield heading, "duplicate heading", start + 1
+        seen.add(heading)
+        if start and lines[start - 1].strip():
+            yield heading, "missing separator", start + 1
+        end = headings[index + 1] if index + 1 < len(headings) else len(lines)
+        body = lines[start + 1:end]
+        for label in ("Rule", "Level", "Proven", "Existing violations"):
+            matches = [i for i, line in enumerate(body, start + 2)
+                       if re.match(r"^- " + label + r":[ \t]*\S", line)]
+            if not matches:
+                yield heading, f"missing {label}", start + 1
+            elif len(matches) > 1:
+                yield heading, f"duplicate {label}", matches[1]
+    if not headings or any(line.strip() for line in lines[:headings[0]]):
+        yield "", "content before first entry", 1
+
+
+_entry = "## 2026-12-20: Example\n\n" + "\n".join(
+    f"- {label}: example" for label in ("Rule", "Level", "Proven", "Existing violations")) + "\n"
+assert not list(correction_problems(_entry + "\n" + _entry.replace("Example", "Another")))
+assert ("## 2026-12-20: Another", "missing separator", 7) in list(
+    correction_problems(_entry + _entry.replace("Example", "Another")))
+assert any(kind == "missing Rule" for _, kind, _ in correction_problems(_entry.replace("- Rule:", "- Other:")))
+assert any(kind == "invalid heading" for _, kind, _ in correction_problems(_entry.replace("2026-12-20", "2026-12")))
+assert any(kind == "duplicate Rule" for _, kind, _ in correction_problems(_entry + "- Rule: interleaved\n"))
+
+
 root = Path(__file__).resolve().parents[3]
 directory = root / "test/e2e"
 scenarios = sorted((directory / "scenarios").glob("*.sh"))
 errors = []
+corrections = root / ".agent/corrections.md"
+observed_corrections = {(heading, kind): number for heading, kind, number
+                        in correction_problems(corrections.read_text(encoding="utf-8"))}
+correction_exceptions = {}
+for number, row in enumerate((directory / "tests/correction-shape.tsv").read_text(encoding="utf-8").splitlines(), 1):
+    fields = row.split("\t")
+    if len(fields) != 3 or not all(field.strip() for field in fields):
+        errors.append(f"test/e2e/tests/correction-shape.tsv:{number}: invalid correction exception")
+        continue
+    heading, kind, _ = fields
+    key = (heading, kind)
+    if key in correction_exceptions:
+        errors.append(f"test/e2e/tests/correction-shape.tsv:{number}: duplicate correction exception")
+    correction_exceptions[key] = number
+for key, number in observed_corrections.items():
+    if key not in correction_exceptions:
+        errors.append(f".agent/corrections.md:{number}: {key[1]}")
+for key, number in correction_exceptions.items():
+    if key not in observed_corrections:
+        errors.append(f"test/e2e/tests/correction-shape.tsv:{number}: stale correction exception: {key[0]}: {key[1]}")
 overlay_path = directory / "tests/scenario-overlays.json"
 overlay_source = overlay_path.read_text(encoding="utf-8")
 try:
@@ -161,4 +217,4 @@ for key in sorted(observed.keys() | exceptions.keys()):
 if errors:
     print("\n".join(errors), file=sys.stderr)
     sys.exit(1)
-print("Scenario IDs, durations, reviewed sleeps, fixture volumes, pipefail, and overlay anchors match.")
+print("Scenario IDs, durations, reviewed sleeps, fixture volumes, pipefail, overlay anchors, and corrections match.")

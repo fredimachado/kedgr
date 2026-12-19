@@ -1,0 +1,17 @@
+## 2026-12-01: Cover test-only stores and bound fixture waits	missing Rule	Legacy entry predates the labelled format; preserve it until the corrections-file follow-up.
+## 2026-12-01: Cover test-only stores and bound fixture waits	missing Level	Legacy entry predates the labelled format; preserve it until the corrections-file follow-up.
+## 2026-12-01: Cover test-only stores and bound fixture waits	missing Proven	Legacy entry predates the labelled format; preserve it until the corrections-file follow-up.
+## 2026-12-01: Cover test-only stores and bound fixture waits	missing Existing violations	Legacy entry predates the labelled format; preserve it until the corrections-file follow-up.
+## 2026-12-01: Audit the store behind state assertions	missing Rule	Legacy entry predates the labelled format; preserve it until the corrections-file follow-up.
+## 2026-12-01: Audit the store behind state assertions	missing Level	Legacy entry predates the labelled format; preserve it until the corrections-file follow-up.
+## 2026-12-01: Audit the store behind state assertions	missing Proven	Legacy entry predates the labelled format; preserve it until the corrections-file follow-up.
+## 2026-12-01: Audit the store behind state assertions	missing Existing violations	Legacy entry predates the labelled format; preserve it until the corrections-file follow-up.
+## 2026-12-02: Check MCP identity and child output at their boundaries	missing Rule	Legacy entry predates the labelled format; preserve it until the corrections-file follow-up.
+## 2026-12-02: Check MCP identity and child output at their boundaries	missing Proven	Legacy entry predates the labelled format; preserve it until the corrections-file follow-up.
+## 2026-12-11: Reconcile live connector placement drift	missing separator	Existing missing separator; repair belongs to the corrections-file follow-up.
+## 2026-12-16: Compare database content without WAL read marks	missing separator	Existing missing separator; repair belongs to the corrections-file follow-up.
+## 2026-12-16: Fail before waiting on a held mutex in synctest	missing separator	Existing missing separator; repair belongs to the corrections-file follow-up.
+## 2026-12-16: Exercise the production registration reader	missing separator	Existing missing separator; repair belongs to the corrections-file follow-up.
+## 2026-12-16: Exercise complete Trivy setup target coverage	missing separator	Existing missing separator; repair belongs to the corrections-file follow-up.
+## 2026-12-16: Run Linux probe commands only on Linux	missing separator	Existing missing separator; repair belongs to the corrections-file follow-up.
+## 2026-12-16: Show Trivy collection failures before expired schedules	missing separator	Existing missing separator; repair belongs to the corrections-file follow-up.
