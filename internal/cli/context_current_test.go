@@ -247,7 +247,7 @@ func TestContextCurrentRefusesInvalidEnvironmentVariable(t *testing.T) {
 	t.Setenv("KEDGR_ENV", "bad/name")
 	var out, errs bytes.Buffer
 	code := Run([]string{"context", "current"}, &out, &errs)
-	if code != 2 || out.Len() != 0 || errs.String() != "KEDGR_ENV is not a valid environment\n" {
+	if code != 2 || out.Len() != 0 || errs.String() != "KEDGR_ENV is not a valid environment\nusage: "+contextCurrentSyntax+"\n" {
 		t.Fatalf("code %d stdout %q stderr %q", code, out.String(), errs.String())
 	}
 }

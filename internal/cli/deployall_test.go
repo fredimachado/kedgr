@@ -403,8 +403,8 @@ func TestSingleAppDeployReadsOneVersionOnly(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"twice", []string{"--version", "a", "--version", "b"}, "--version given more than once"},
-		{"APP=REF", []string{"--version", "api=x"}, "--version APP=REF is for deploy without an app"},
+		{"twice", []string{"--version", "a", "--version", "b"}, "--version given more than once\nusage: kedgr deploy [APP] [flags]"},
+		{"APP=REF", []string{"--version", "api=x"}, "--version APP=REF is for deploy without an app\nusage: kedgr deploy [APP] [flags]"},
 		{"none", nil, "deploy requires --version"},
 	} {
 		var o, e bytes.Buffer
@@ -472,7 +472,7 @@ func TestDeployAllRefusesFlagsThatNeedAnApp(t *testing.T) {
 			args = append(args, tc.value)
 		}
 		code, _, errs := deployAllCommand(t, dir, cfg, args...)
-		if want := tc.flag + " needs an app: kedgr deploy APP " + tc.flag; code != 2 || strings.TrimSpace(errs) != want {
+		if want := tc.flag + " needs an app: kedgr deploy APP " + tc.flag + "\nusage: kedgr deploy [APP] [flags]"; code != 2 || strings.TrimSpace(errs) != want {
 			t.Errorf("%s: exit %d: %q, want %q", tc.flag, code, errs, want)
 		}
 	}

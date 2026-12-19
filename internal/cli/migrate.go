@@ -139,9 +139,7 @@ func parseMigrate(args []string, errout io.Writer) (migrateCommand, int) {
 	})
 	f.env, c.envFromVariable = agentclient.EnvironmentName(f.env, envGiven)
 	usage := func(format string, a ...any) (migrateCommand, int) {
-		printRefusal(errout, terminalSafe(fmt.Sprintf(format, a...)), !f.asJSON)
-		fmt.Fprintln(errout, migrateUsage)
-		return migrateCommand{}, 2
+		return migrateCommand{}, refuseUsage(errout, terminalSafe(fmt.Sprintf(format, a...)), migrateUsage, !f.asJSON)
 	}
 	switch {
 	case fset.NArg() != 0:
@@ -344,9 +342,7 @@ func runMigrateWithContext(ctx context.Context, args []string, out, errout io.Wr
 	report.OK = m.run(ctx)
 	progress.Close()
 	if m.usage != nil {
-		printRefusal(errout, terminalSafe(m.usage.text), !f.asJSON)
-		fmt.Fprintln(errout, migrateUsage)
-		return 2
+		return refuseUsage(errout, terminalSafe(m.usage.text), migrateUsage, !f.asJSON)
 	}
 	report.StoppedAt = m.stoppedAt
 	report.Volumes = m.volumeReport

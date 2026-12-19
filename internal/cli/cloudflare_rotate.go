@@ -49,9 +49,7 @@ func runCloudflareRotate(args []string, out, errout io.Writer) (code int) {
 	}
 	if markRetiredVisited {
 		if opts.markRetired == "" || !cloudflare.ValidResourceID(opts.markRetired) {
-			fmt.Fprintln(errout, "invalid Cloudflare token ID for --mark-retired")
-			fmt.Fprintln(errout, usageLine)
-			return 2
+			return refuseUsage(errout, "invalid Cloudflare token ID for --mark-retired", usageLine, false)
 		}
 	}
 
@@ -64,12 +62,11 @@ func runCloudflareRotate(args []string, out, errout io.Writer) (code int) {
 			fmt.Fprintln(errout, "interrupted")
 			return 130
 		}
-		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		var usage agentclient.UsageError
 		if errors.As(err, &usage) {
-			fmt.Fprintln(errout, usageLine)
-			return 2
+			return refuseUsage(errout, terminalSafe(err.Error()), usageLine, false)
 		}
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
 	}
 

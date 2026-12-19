@@ -628,9 +628,7 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 	})
 	f.env, f.envFromVariable = agentclient.EnvironmentName(f.env, envGiven)
 	usage := func(format string, a ...any) (setupFlags, setupFrom, int) {
-		printRefusal(errout, fmt.Sprintf(format, a...), !f.asJSON)
-		fmt.Fprintln(errout, setupUsage)
-		return setupFlags{}, setupFrom{}, 2
+		return setupFlags{}, setupFrom{}, refuseUsage(errout, fmt.Sprintf(format, a...), setupUsage, !f.asJSON)
 	}
 	chosen := 0
 	if hostGiven {

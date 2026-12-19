@@ -109,7 +109,7 @@ func TestAReadCommandRefusesAnInvalidEnvironmentLikeTheOthers(t *testing.T) {
 	for _, cmd := range []string{"ps", "doctor", "logs"} {
 		var out, errout bytes.Buffer
 		code := Run([]string{cmd, "api", "-e", "prod_1", "--config", cfg}, &out, &errout)
-		if code != 2 || errout.String() != "valid -e environment required\n" || out.Len() != 0 {
+		if code != 2 || errout.String() != "valid -e environment required\n"+readUsage(cmd)+"\n" || out.Len() != 0 {
 			t.Errorf("%s: exit %d, stdout %q, stderr %q", cmd, code, out.String(), errout.String())
 		}
 	}

@@ -297,8 +297,8 @@ func TestScaleRefusesNegativeReplicasBeforeAnyRequest(t *testing.T) {
 	os.WriteFile(cfg, []byte(fmt.Sprintf(`{"projects":{"demo":{"environments":{"dev":{"url":%q,"token_env":"KEDGR_TEST_TOKEN"}}}}}`, server.URL)), 0600)
 	t.Setenv("KEDGR_TEST_TOKEN", "test-token")
 	cases := map[string]string{
-		"-1": "invalid --replicas: must be 0 or more",
-		"x":  "invalid --replicas",
+		"-1": "invalid --replicas: must be 0 or more\nusage: kedgr scale APP [flags]",
+		"x":  "invalid --replicas\nusage: kedgr scale APP [flags]",
 	}
 	for replicas, want := range cases {
 		var out, errs bytes.Buffer
@@ -350,7 +350,7 @@ func TestAgentErrorDoesNotEchoControlCharacters(t *testing.T) {
 func TestRecoveryResolveNeedsReason(t *testing.T) {
 	cfg := refusingAgent(t, `{"code":"operation_failed","message":"unexpected"}`)
 	var out, errs bytes.Buffer
-	if code := Run([]string{"recovery", "resolve", "op1", "-e", "dev", "--config", cfg}, &out, &errs); code != 2 || errs.String() != "recovery resolve requires -m\n" {
+	if code := Run([]string{"recovery", "resolve", "op1", "-e", "dev", "--config", cfg}, &out, &errs); code != 2 || errs.String() != "recovery resolve requires -m\nusage: kedgr recovery resolve OPERATION_ID [flags]\n" {
 		t.Fatalf("without -m: exit %d: %q", code, errs.String())
 	}
 	errs.Reset()
@@ -604,6 +604,9 @@ func TestChangeCommandsRefuseArgumentsAfterDashes(t *testing.T) {
 		var out, errout bytes.Buffer
 		code := Run(append(cc.argv(cfg), "--", "--dry-run"), &out, &errout)
 		want := dashDashRefuseWant(cc.name)
+		if !strings.HasPrefix(want, "usage: ") {
+			want += "\n" + changeUsage(cc.pos[0], cc.pos[1:], false)
+		}
 		if code != 2 || strings.TrimSpace(errout.String()) != want {
 			t.Errorf("%s: exit %d stderr %q, want 2 and %q", cc.name, code, errout.String(), want)
 		}

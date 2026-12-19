@@ -142,12 +142,11 @@ func runCloudflareRemoteStatus(opts cloudflareFlags, usageLine string, out, erro
 			fmt.Fprintln(errout, "interrupted")
 			return 130
 		}
-		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		var usage agentclient.UsageError
 		if errors.As(err, &usage) {
-			fmt.Fprintln(errout, usageLine)
-			return 2
+			return refuseUsage(errout, terminalSafe(err.Error()), usageLine, false)
 		}
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
 	}
 

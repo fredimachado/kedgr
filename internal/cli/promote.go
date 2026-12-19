@@ -187,12 +187,10 @@ func promotionImage(m *manifest.Manifest, app, image string) (string, error) {
 func runPromote(ctx context.Context, c *http.Client, dst *agentclient.Target, cfgPath, from string, f commandFlags, out, errout io.Writer) int {
 	fail := func(err error) int { printRefusal(errout, safeSecretText(err.Error(), dst.Token), !f.json); return 1 }
 	if len(f.pos) != 1 || from == "" || from == dst.Env {
-		fmt.Fprintln(errout, "promotion needs an app and a different source environment")
-		return 2
+		return refuseUsage(errout, "promotion needs an app and a different source environment", changeUsage("promote", f.pos, false), !f.json)
 	}
 	if f.json && !f.dry {
-		fmt.Fprintln(errout, "promotion with --json requires --dry-run; deploy an explicit digest for scripts")
-		return 2
+		return refuseUsage(errout, "promotion with --json requires --dry-run; deploy an explicit digest for scripts", changeUsage("promote", f.pos, false), !f.json)
 	}
 	if !f.dry && !interactiveDeploy(f, out) {
 		fmt.Fprintln(errout, "deploy confirmation requires terminal input and preview output; run interactively or deploy an explicit digest")

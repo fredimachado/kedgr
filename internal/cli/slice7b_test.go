@@ -25,10 +25,18 @@ func TestUsageStyleAfterModeResolution(t *testing.T) {
 	var out, errs bytes.Buffer
 	slice5Destination(t, &errs)
 	t.Setenv("KEDGR_ENV", "")
-	for _, args := range [][]string{{"ps", "--bad", "--json"}, {"ps", "--json", "--bad"}, {"deploy", "--bad", "--json"}, {"deploy", "--json", "--bad"}} {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"ps", "--bad", "--json"}, "unknown flag --bad\nusage: kedgr ps [flags]\n"},
+		{[]string{"ps", "--json", "--bad"}, "unknown flag --bad\nusage: kedgr ps [flags]\n"},
+		{[]string{"deploy", "--bad", "--json"}, "unknown flag --bad\nusage: kedgr deploy [APP] [flags]\n"},
+		{[]string{"deploy", "--json", "--bad"}, "unknown flag --bad\nusage: kedgr deploy [APP] [flags]\n"},
+	} {
 		errs.Reset()
-		if code := Run(args, &out, &errs); code != 2 || errs.String() != "unknown flag --bad\n" {
-			t.Fatalf("%v: %d %q", args, code, errs.String())
+		if code := Run(tc.args, &out, &errs); code != 2 || errs.String() != tc.want {
+			t.Fatalf("%v: %d %q", tc.args, code, errs.String())
 		}
 	}
 	for _, args := range [][]string{{"setup", "--bad", "--json"}, {"setup", "--json", "--bad"}} {
@@ -71,7 +79,7 @@ func TestUsageStyleAfterModeResolution(t *testing.T) {
 		t.Fatalf("human %d %q", code, errs.String())
 	}
 	errs.Reset()
-	if code := Run([]string{"ps", "--json"}, &out, &errs); code != 2 || errs.String() != "remote commands require -e\n" {
+	if code := Run([]string{"ps", "--json"}, &out, &errs); code != 2 || errs.String() != "remote commands require -e\nusage: kedgr ps [flags]\n" {
 		t.Fatalf("json %d %q", code, errs.String())
 	}
 }

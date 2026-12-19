@@ -206,8 +206,7 @@ func runServerMutation(args []string, out, errout io.Writer) (code int) {
 		switch arg {
 		case "-e", "--project", "--manifest-dir", "--timeout":
 			if i+1 == len(args) {
-				fmt.Fprintln(errout, "missing flag value")
-				return 2
+				return refuseUsage(errout, "missing flag value", serverUsage, false)
 			}
 			i++
 			if args[i] == "--" {
@@ -230,8 +229,7 @@ func runServerMutation(args []string, out, errout io.Writer) (code int) {
 			asJSON = true
 		default:
 			if strings.HasPrefix(arg, "-") {
-				fmt.Fprintf(errout, "unknown flag %s\n", arg)
-				return 2
+				return refuseUsage(errout, fmt.Sprintf("unknown flag %s", arg), serverUsage, false)
 			}
 			positional = append(positional, arg)
 		}

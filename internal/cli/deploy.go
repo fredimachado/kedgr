@@ -568,11 +568,11 @@ func runLocalConfig(f commandFlags, out, errout io.Writer) int {
 			projectGiven: slices.Contains(f.given, "--project"), envGiven: slices.Contains(f.given, "-e"), dirGiven: f.dirSet,
 		})
 		if err != nil {
-			fmt.Fprintln(errout, err)
 			var usage agentclient.UsageError
 			if errors.As(err, &usage) {
-				return 2
+				return refuseUsage(errout, terminalSafe(err.Error()), changeUsage("config", f.pos, false), !f.json)
 			}
+			fmt.Fprintln(errout, err)
 			return 1
 		}
 		f.dir, f.env = selected.selector.ManifestDir, selected.selector.Environment
@@ -641,12 +641,11 @@ func deploymentTarget(ctx context.Context, cmd string, f *commandFlags, errout i
 			dirGiven: f.dirSet, configGiven: slices.Contains(f.given, "--config"),
 		})
 		if err != nil {
-			fmt.Fprintln(errout, terminalSafe(err.Error()))
 			var usage agentclient.UsageError
 			if errors.As(err, &usage) {
-				fmt.Fprintln(errout, selectorUsage(cmd))
-				return nil, "", before, 2
+				return nil, "", before, refuseUsage(errout, terminalSafe(err.Error()), selectorUsage(cmd), false)
 			}
+			fmt.Fprintln(errout, terminalSafe(err.Error()))
 			return nil, "", before, 1
 		}
 		f.selection = selected
@@ -701,112 +700,91 @@ func deploymentTarget(ctx context.Context, cmd string, f *commandFlags, errout i
 // intent is non-nil for an expanded alias: after ordinary validation, the parsed selectors must match it.
 func runDeployment(cmd string, args []string, out, errout io.Writer, dir string, intent *aliasIntent) (code int) {
 	if (cmd == "versions" || cmd == "promote" || cmd == "authorization") && slices.Contains(args, "--") {
-		fmt.Fprintf(errout, "%s accepts no arguments after --\n", cmd)
-		return 2
+		return refuseUsage(errout, fmt.Sprintf("%s accepts no arguments after --", cmd), changeUsage(cmd, nil, false), false)
 	}
 	f, err := parseDeploymentArgs(cmd, args)
 	if err != nil {
-		fmt.Fprintln(errout, err)
-		return 2
+		return refuseUsage(errout, err.Error(), changeUsage(cmd, f.pos, len(f.contexts) != 0), false)
 	}
 	if f.help {
 		return printChangeHelp(cmd, f, out, errout)
 	}
+	usageLine := func() string { return changeUsage(cmd, f.pos, len(f.contexts) != 0) }
 	if len(f.contexts) > 0 {
 		if intent != nil {
-			printRefusal(errout, "--context is not allowed for an alias", !f.json)
-			return 2
+			return refuseUsage(errout, "--context is not allowed for an alias", usageLine(), !f.json)
 		}
 		if _, err := contextChangeKey(cmd, f); err != nil {
-			printRefusal(errout, err.Error(), !f.json)
-			return 2
+			return refuseUsage(errout, err.Error(), usageLine(), !f.json)
 		}
 	}
 	if cmd == "config" && len(f.pos) == 1 && f.pos[0] == "validate" && len(f.contexts) == 0 && slices.Contains(f.given, "--config") {
-		printRefusal(errout, "--config requires --context for config validate", !f.json)
-		return 2
+		return refuseUsage(errout, "--config requires --context for config validate", usageLine(), !f.json)
 	}
 	if cmd == "config" && len(f.contexts) > 0 && slices.Contains(args, "--") {
-		printRefusal(errout, argumentsAfterDashDashRefusal(cmd, f), !f.json)
-		return 2
+		return refuseUsage(errout, argumentsAfterDashDashRefusal(cmd, f), usageLine(), !f.json)
 	}
 	if len(f.contexts) == 0 {
 		f.env, f.envFromVariable = agentclient.EnvironmentName(f.env, slices.Contains(f.given, "-e"))
 		if !scope.ValidEnvironment(f.env) {
 			if f.envFromVariable {
-				printRefusal(errout, "KEDGR_ENV is not a valid environment", !f.json)
-				return 2
+				return refuseUsage(errout, "KEDGR_ENV is not a valid environment", usageLine(), !f.json)
 			}
-			printRefusal(errout, "valid -e environment required", !f.json)
-			return 2
+			return refuseUsage(errout, "valid -e environment required", usageLine(), !f.json)
 		}
 	}
 	projectGiven := slices.Contains(f.given, "--project")
 	if projectGiven && !scope.ValidProject(f.project) {
-		printRefusal(errout, "valid --project required", !f.json)
-		return 2
+		return refuseUsage(errout, "valid --project required", usageLine(), !f.json)
 	}
 	if f.volumes && cmd != "remove" && cmd != "destroy" {
-		printRefusal(errout, "--volumes applies to remove and destroy only", !f.json)
-		return 2
+		return refuseUsage(errout, "--volumes applies to remove and destroy only", usageLine(), !f.json)
 	}
 	if f.all && cmd != "approvals" {
-		printRefusal(errout, "--all applies to approvals only", !f.json)
-		return 2
+		return refuseUsage(errout, "--all applies to approvals only", usageLine(), !f.json)
 	}
 	if (f.tunnel || f.confirm != "") && cmd != "destroy" {
-		printRefusal(errout, "--tunnel and --confirm apply to destroy only", !f.json)
-		return 2
+		return refuseUsage(errout, "--tunnel and --confirm apply to destroy only", usageLine(), !f.json)
 	}
 	if cmd == "destroy" && len(f.pos) != 0 {
-		printRefusal(errout, "destroy takes no app, and --confirm must name the project and the environment, as project/environment", !f.json)
-		return 2
+		return refuseUsage(errout, "destroy takes no app, and --confirm must name the project and the environment, as project/environment", usageLine(), !f.json)
 	}
 	if usage := subcommandUsage(cmd, f.pos); usage != "" {
-		printRefusal(errout, usage, !f.json)
-		return 2
+		return refuseUsage(errout, usage, "", !f.json)
 	}
 	// Arguments after -- are a command for exec, run and restore --exec only. Anywhere else a flag there is not
 	// read, so --dry-run after -- would run the change for real.
 	if len(f.command) > 0 && !takesTrailingCommand(cmd, f) {
-		printRefusal(errout, argumentsAfterDashDashRefusal(cmd, f), !f.json)
-		return 2
+		return refuseUsage(errout, argumentsAfterDashDashRefusal(cmd, f), usageLine(), !f.json)
 	}
 	// stateful clear's arguments are checked before the target is resolved, so wrong ones get the usage line.
 	if cmd == "stateful" {
 		if _, _, usage := targetRequest(cmd, f); usage != "" {
-			printRefusal(errout, usage, !f.json)
-			return 2
+			return refuseUsage(errout, usage, "", !f.json)
 		}
 	}
 	if (f.backup != "" && cmd != "backup") || ((f.into != "" || f.exec != "") && cmd != "restore") {
-		printRefusal(errout, "--backup applies to backup list, and --into and --exec to restore", !f.json)
-		return 2
+		return refuseUsage(errout, "--backup applies to backup list, and --into and --exec to restore", usageLine(), !f.json)
 	}
 	if flag, key := refusedFlag(cmd, f); flag != "" {
-		printRefusal(errout, fmt.Sprintf("%s is not a flag of %s", flag, key), !f.json)
-		return 2
+		return refuseUsage(errout, fmt.Sprintf("%s is not a flag of %s", flag, key), usageLine(), !f.json)
 	}
 	if msg := deployDiffFlagError(f); msg != "" {
-		printRefusal(errout, msg, !f.json)
-		return 2
+		return refuseUsage(errout, msg, usageLine(), !f.json)
 	}
 	// The --context gate already ran these checks for that form.
 	if (cmd == "deploy" || cmd == "apply") && len(f.contexts) == 0 {
 		if err := checkDeployArgs(cmd, f); err != nil {
-			printRefusal(errout, err.Error(), !f.json)
-			return 2
+			return refuseUsage(errout, err.Error(), usageLine(), !f.json)
 		}
 	}
 	if cmd == "promote" {
 		if len(f.pos) != 1 || !scope.ValidEnvironment(f.from) || f.from == f.env || countFlag(f.given, "--from") != 1 {
-			printRefusal(errout, "promote requires one app and one different valid --from environment", !f.json)
-			return 2
+			return refuseUsage(errout, "promote requires one app and one different valid --from environment", usageLine(), !f.json)
 		}
 	}
 	if cmd == "versions" && len(f.pos) != 1 {
-		printRefusal(errout, "versions requires one app", !f.json)
-		return 2
+		return refuseUsage(errout, "versions requires one app", usageLine(), !f.json)
 	}
 	configGiven := slices.Contains(f.given, "--config")
 	if code := checkAliasIntent(errout, intent, f.env, f.project, f.config, f.dir, projectGiven, configGiven, f.dirSet); code != 0 {
@@ -820,8 +798,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 	}
 	if cmd == "config" {
 		if len(f.pos) != 1 || (f.pos[0] != "show" && f.pos[0] != "validate") {
-			printRefusal(errout, "config requires show or validate", !f.json)
-			return 2
+			return refuseUsage(errout, "config requires show or validate", usageLine(), !f.json)
 		}
 		return runLocalConfig(f, out, errout)
 	}
@@ -837,8 +814,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 		printBanner(errout, scope.ID{Project: f.project, Environment: f.env}, "at "+u.String(), f.envFromVariable, !f.json)
 	}
 	if cmd == "destroy" && f.confirm != (scope.ID{Project: f.project, Environment: f.env}).String() {
-		printRefusal(errout, "destroy takes no app, and --confirm must name the project and the environment, as project/environment", !f.json)
-		return 2
+		return refuseUsage(errout, "destroy takes no app, and --confirm must name the project and the environment, as project/environment", usageLine(), !f.json)
 	}
 	if cmd == "approvals" || cmd == "approve" || cmd == "reject" {
 		return runApprovalCommand(ctx, cmd, f, u, prefix, token, out, errout)
@@ -883,8 +859,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			return runDeployAll(ctx, f, target, out, errout)
 		}
 		if cmd != "prune" && cmd != "destroy" && len(f.pos) != 1 || (cmd == "prune" || cmd == "destroy") && len(f.pos) != 0 {
-			printRefusal(errout, "command requires an app", !f.json)
-			return 2
+			return refuseUsage(errout, "command requires an app", usageLine(), !f.json)
 		}
 		var req api.DeployRequest
 		if cmd != "prune" && cmd != "destroy" {
@@ -915,37 +890,30 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 		if f.to != "" {
 			req.TargetRelease, err = strconv.ParseInt(f.to, 10, 64)
 			if err != nil || req.TargetRelease < 1 {
-				printRefusal(errout, "invalid --to", !f.json)
-				return 2
+				return refuseUsage(errout, "invalid --to", usageLine(), !f.json)
 			}
 		}
 		if f.replicas != "" {
 			v, e := strconv.Atoi(f.replicas)
 			if e != nil {
-				printRefusal(errout, "invalid --replicas", !f.json)
-				return 2
+				return refuseUsage(errout, "invalid --replicas", usageLine(), !f.json)
 			}
 			if v < 0 {
-				printRefusal(errout, "invalid --replicas: must be 0 or more", !f.json)
-				return 2
+				return refuseUsage(errout, "invalid --replicas: must be 0 or more", usageLine(), !f.json)
 			}
 			req.Replicas = &v
 		}
 		if cmd == "scale" && req.Replicas == nil {
-			printRefusal(errout, "scale requires --replicas", !f.json)
-			return 2
+			return refuseUsage(errout, "scale requires --replicas", usageLine(), !f.json)
 		}
 		if cmd == "exec" && f.role != "" && f.service != "" {
-			printRefusal(errout, "--role and --service cannot be combined", !f.json)
-			return 2
+			return refuseUsage(errout, "--role and --service cannot be combined", usageLine(), !f.json)
 		}
 		if cmd == "exec" && len(req.Command) == 0 {
-			printRefusal(errout, "exec requires a command after --", !f.json)
-			return 2
+			return refuseUsage(errout, "exec requires a command after --", usageLine(), !f.json)
 		}
 		if cmd == "run" && len(req.Command) == 0 {
-			printRefusal(errout, "run requires a command after --", !f.json)
-			return 2
+			return refuseUsage(errout, "run requires a command after --", usageLine(), !f.json)
 		}
 		// A dry run shows what would run, so -i changes nothing about it.
 		if f.interactive && !f.dry {
@@ -1052,12 +1020,10 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			return 2
 		}
 		if f.into != "" && (f.role != "" || f.service != "" || f.timeout != "" || len(f.command) > 0) {
-			printRefusal(errout, "--role, --service, --timeout and a command belong to restore --exec", !f.json)
-			return 2
+			return refuseUsage(errout, "--role, --service, --timeout and a command belong to restore --exec", restoreUsage, !f.json)
 		}
 		if f.role != "" && f.service != "" {
-			printRefusal(errout, "--role and --service cannot be combined", !f.json)
-			return 2
+			return refuseUsage(errout, "--role and --service cannot be combined", restoreUsage, !f.json)
 		}
 		id := f.id
 		if id == "" {
@@ -1082,19 +1048,17 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			break
 		}
 		if len(f.pos) != 1 {
-			printRefusal(errout, "command requires an app", !f.json)
-			return 2
+			return refuseUsage(errout, "command requires an app", usageLine(), !f.json)
 		}
 		endpoint = cmd + "/" + url.PathEscape(f.pos[0])
 	case "diagnostics":
 		if len(f.pos) != 1 || f.pos[0] == "" {
-			printRefusal(errout, "usage: diagnostics OPERATION_ID -e ENV [--json]", !f.json)
-			return 2
+			return refuseUsage(errout, "usage: diagnostics OPERATION_ID -e ENV [--json]", "", !f.json)
 		}
 		endpoint = "operations/" + url.PathEscape(f.pos[0]) + "/diagnostics"
 	case "audit":
 		if len(f.pos) != 0 {
-			return 2
+			return refuseUsage(errout, "", usageLine(), !f.json)
 		}
 		endpoint = "audit"
 	case "lock":
@@ -1102,21 +1066,18 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			endpoint = "lock"
 		} else if len(f.pos) == 1 && (f.pos[0] == "acquire" || f.pos[0] == "release") {
 			if f.pos[0] == "acquire" && f.message == "" {
-				printRefusal(errout, "lock acquire requires -m", !f.json)
-				return 2
+				return refuseUsage(errout, "lock acquire requires -m", usageLine(), !f.json)
 			}
 			endpoint = "lock/" + f.pos[0]
 			method = "POST"
 			body = api.LockRequest{DryRun: f.dry, Message: f.message}
 		} else {
-			printRefusal(errout, "invalid lock command", !f.json)
-			return 2
+			return refuseUsage(errout, "invalid lock command", usageLine(), !f.json)
 		}
 	case "cancel", "recovery", "stateful":
 		var refusal string
 		if endpoint, body, refusal = targetRequest(cmd, f); refusal != "" {
-			printRefusal(errout, refusal, !f.json)
-			return 2
+			return refuseUsage(errout, refusal, usageLine(), !f.json)
 		}
 		method = "POST"
 	case "ingress":
@@ -1243,8 +1204,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			method = "POST"
 			body = req
 		} else {
-			printRefusal(errout, "invalid secret command", !f.json)
-			return 2
+			return refuseUsage(errout, "invalid secret command", usageLine(), !f.json)
 		}
 	}
 	if cmd == "wait" {

@@ -228,11 +228,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		// Other read commands tolerate shared flags they ignore; server and checks accept only their own.
 		if !known || (!option.appliesTo(cmd) && (!option.shared || cmd == "server" || cmd == "checks")) {
 			if strings.HasPrefix(name, "-") {
-				fmt.Fprintf(errout, "unknown flag %s\n", name)
-				if cmd == "checks" {
-					printRefusal(errout, readUsage(cmd), !jsonOutput)
-				}
-				return 2
+				return refuseUsage(errout, fmt.Sprintf("unknown flag %s", name), readUsage(cmd), false)
 			}
 			positional = append(positional, name)
 			continue
@@ -241,15 +237,11 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		var value string
 		if option.takesValue {
 			if i+1 == len(args) {
+				msg := "missing flag value"
 				if name == "--since" {
-					fmt.Fprintln(errout, "missing since duration")
-				} else {
-					fmt.Fprintln(errout, "missing flag value")
+					msg = "missing since duration"
 				}
-				if cmd == "checks" {
-					printRefusal(errout, readUsage(cmd), !jsonOutput)
-				}
-				return 2
+				return refuseUsage(errout, msg, readUsage(cmd), false)
 			}
 			i++
 			value = args[i]
@@ -295,8 +287,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 	if len(contexts) != 0 {
 		for _, name := range parsedFlags {
 			if name != "--context" && !readFlags[name].appliesTo(cmd) {
-				fmt.Fprintf(errout, "unknown flag %s\n", name)
-				return 2
+				return refuseUsage(errout, fmt.Sprintf("unknown flag %s", name), readUsage(cmd), !jsonOutput)
 			}
 		}
 	}
@@ -310,8 +301,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		return 2
 	}
 	if serverGiven && server == "" {
-		printRefusal(errout, "--server requires a server name", !jsonOutput)
-		return 2
+		return refuseUsage(errout, "--server requires a server name", readUsage(cmd), !jsonOutput)
 	}
 	if cmd == "server" && (len(positional) != 1 || positional[0] != "list") {
 		printRefusal(errout, serverUsage, !jsonOutput)
@@ -328,8 +318,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 			return 1
 		}
 		if config == "" {
-			fmt.Fprintln(errout, "agent requires --config")
-			return 2
+			return refuseUsage(errout, "agent requires --config", readUsage(cmd), false)
 		}
 		f, err := agent.LoadFile(config)
 		if err == nil {
@@ -441,12 +430,11 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		selected, err = resolveSelection(key, selectionInput{contexts: contexts, project: project, env: env, config: config,
 			projectGiven: projectGiven, envGiven: envGiven, configGiven: configGiven, aliasDir: dir, intent: intent})
 		if err != nil {
-			fmt.Fprintln(errout, terminalSafe(err.Error()))
 			var usage agentclient.UsageError
 			if errors.As(err, &usage) {
-				fmt.Fprintln(errout, readUsage(cmd))
-				return 2
+				return refuseUsage(errout, terminalSafe(err.Error()), readUsage(cmd), !jsonOutput)
 			}
+			fmt.Fprintln(errout, terminalSafe(err.Error()))
 			return 1
 		}
 	} else {
@@ -455,20 +443,16 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		}
 		env, envFromVariable := agentclient.EnvironmentName(env, envGiven)
 		if env == "" {
-			printRefusal(errout, "remote commands require -e", !jsonOutput)
-			return 2
+			return refuseUsage(errout, "remote commands require -e", readUsage(cmd), !jsonOutput)
 		}
 		if !scope.ValidEnvironment(env) {
 			if envFromVariable {
-				printRefusal(errout, "KEDGR_ENV is not a valid environment", !jsonOutput)
-				return 2
+				return refuseUsage(errout, "KEDGR_ENV is not a valid environment", readUsage(cmd), !jsonOutput)
 			}
-			printRefusal(errout, "valid -e environment required", !jsonOutput)
-			return 2
+			return refuseUsage(errout, "valid -e environment required", readUsage(cmd), !jsonOutput)
 		}
 		if projectGiven && !scope.ValidProject(project) {
-			printRefusal(errout, "valid --project required", !jsonOutput)
-			return 2
+			return refuseUsage(errout, "valid --project required", readUsage(cmd), !jsonOutput)
 		}
 		if invalidReadPositionals {
 			printRefusal(errout, readUsage(cmd), !jsonOutput)
@@ -501,8 +485,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		endpoint = "apps"
 	case "describe":
 		if len(positional) != 1 {
-			printRefusal(errout, "describe requires an app", !jsonOutput)
-			return 2
+			return refuseUsage(errout, "describe requires an app", readUsage(cmd), !jsonOutput)
 		}
 		endpoint = "apps/" + url.PathEscape(positional[0])
 	case "stats":
@@ -523,8 +506,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 	case "agent-info":
 		endpoint = "agent"
 	default:
-		printRefusal(errout, "unknown command", !jsonOutput)
-		return 2
+		return refuseUsage(errout, "unknown command", fmt.Sprintf("usage: kedgr <%s>", strings.Join(publicCommands, "|")), !jsonOutput)
 	}
 	u.Path = target.Prefix + endpoint
 	if cmd == "stats" {

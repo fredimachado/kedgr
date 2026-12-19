@@ -73,7 +73,7 @@ func TestRunNeedsACommandAfterTheDashes(t *testing.T) {
 	for _, args := range [][]string{{"run", "web"}, {"run", "web", "--"}} {
 		var out, errout bytes.Buffer
 		code := Run(append([]string{args[0], args[1], "-e", "dev", "--config", cfg}, args[2:]...), &out, &errout)
-		if code != 2 || strings.TrimSpace(errout.String()) != "run requires a command after --" || calls.Load() != 0 {
+		if code != 2 || strings.TrimSpace(errout.String()) != "run requires a command after --\nusage: kedgr run APP [flags] -- COMMAND..." || calls.Load() != 0 {
 			t.Errorf("%v: exit %d, err %q, agent calls %d", args, code, errout.String(), calls.Load())
 		}
 	}

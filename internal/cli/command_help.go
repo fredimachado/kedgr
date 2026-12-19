@@ -155,8 +155,7 @@ func manualHelp(args []string, out, errout io.Writer, command, arguments string,
 		return 0, false
 	}
 	if unknown != "" {
-		fmt.Fprintf(errout, "unknown flag %s\n", unknown)
-		return 2, true
+		return refuseUsage(errout, fmt.Sprintf("unknown flag %s", unknown), "usage: kedgr "+command+arguments, false), true
 	}
 	printCommandHelp(out, command, command+arguments, slices.Concat(flags, values), func(name string) bool { return slices.Contains(values, name) })
 	return 0, true
@@ -350,8 +349,7 @@ func printChangeHelp(cmd string, f commandFlags, out, errout io.Writer) int {
 	}
 	for _, name := range f.given {
 		if !slices.Contains(options, canonicalFlag(name)) {
-			fmt.Fprintf(errout, "%s is not a flag of %s\n", name, cmd)
-			return 2
+			return refuseUsage(errout, fmt.Sprintf("%s is not a flag of %s", name, cmd), changeUsage(cmd, f.pos, false), false)
 		}
 	}
 	for _, key := range keys {
@@ -399,4 +397,26 @@ func changeHelpUsage(command string) string {
 		command = "secret generate"
 	}
 	return command + args + " [flags]"
+}
+
+// changeUsage is the usage line of a command served by runDeployment, matching its help output.
+func changeUsage(cmd string, pos []string, withContext bool) string {
+	if withContext && (cmd == "deploy" || cmd == "apply") {
+		return selectorUsage(cmd)
+	}
+	if key, ok := changeKey(cmd, pos); ok {
+		return "usage: kedgr " + changeHelpUsage(key)
+	}
+	keys := changeHelpKeys(cmd, pos)
+	if len(keys) == 0 {
+		keys = changeHelpKeys(cmd, nil)
+	}
+	if len(keys) == 0 {
+		return "usage: kedgr " + cmd + " [flags]"
+	}
+	lines := make([]string, len(keys))
+	for i, key := range keys {
+		lines[i] = "kedgr " + changeHelpUsage(key)
+	}
+	return "usage: " + strings.Join(lines, "\n       ")
 }

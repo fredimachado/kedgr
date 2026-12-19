@@ -14,23 +14,21 @@ func runDocs(args []string, out, errout io.Writer) int {
 	if code, ok := manualHelp(args, out, errout, "docs", " [SECTION]", nil, nil); ok {
 		return code
 	}
+	const docsUsage = "usage: kedgr docs [SECTION]"
 	var section string
 	for _, a := range args {
 		switch {
 		case strings.HasPrefix(a, "-"):
-			fmt.Fprintf(errout, "unknown flag %s\n", a)
-			return 2
+			return refuseUsage(errout, fmt.Sprintf("unknown flag %s", a), docsUsage, false)
 		case section != "":
-			fmt.Fprintln(errout, "docs takes at most one section")
-			return 2
+			return refuseUsage(errout, "docs takes at most one section", docsUsage, false)
 		default:
 			section = a
 		}
 	}
 	text, err := manifest.ReferenceText(section)
 	if err != nil {
-		fmt.Fprintln(errout, err)
-		return 2
+		return refuseUsage(errout, err.Error(), docsUsage, false)
 	}
 	fmt.Fprint(out, text)
 	return 0
@@ -51,12 +49,11 @@ func runConfigSchema(args []string, out, errout io.Writer) int {
 		return code
 	}
 	if arg, ok := flags.parse(args); !ok {
+		msg := "config schema takes no argument"
 		if strings.HasPrefix(arg, "-") {
-			fmt.Fprintf(errout, "%s is not a flag of config schema\n", arg)
-		} else {
-			fmt.Fprintln(errout, "config schema takes no argument")
+			msg = fmt.Sprintf("%s is not a flag of config schema", arg)
 		}
-		return 2
+		return refuseUsage(errout, msg, "usage: kedgr config schema [flags]", false)
 	}
 	schema, err := manifest.JSONSchema(overlay)
 	if err != nil {

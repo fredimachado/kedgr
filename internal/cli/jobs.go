@@ -102,8 +102,7 @@ func runJobLogs(ctx context.Context, f commandFlags, base *url.URL, prefix, toke
 	query := ""
 	if f.run != "" {
 		if n, err := strconv.ParseInt(f.run, 10, 64); err != nil || n < 1 {
-			fmt.Fprintln(errout, "--run needs a run id")
-			return 2
+			return refuseUsage(errout, "--run needs a run id", "usage: job run NAME | job logs NAME [--run ID] | job cancel NAME", false)
 		}
 		query = "run=" + url.QueryEscape(f.run)
 	}

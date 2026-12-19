@@ -143,14 +143,11 @@ func runContextCurrent(args []string, out, errout io.Writer) int {
 	}
 	selection, err := resolveSelection("context current", in)
 	if err != nil {
-		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		var usage agentclient.UsageError
 		if errors.As(err, &usage) {
-			if len(opts.contexts) != 0 {
-				fmt.Fprintln(errout, "usage: "+contextCurrentSyntax)
-			}
-			return 2
+			return refuseUsage(errout, terminalSafe(err.Error()), "usage: "+contextCurrentSyntax, false)
 		}
+		fmt.Fprintln(errout, terminalSafe(err.Error()))
 		return 1
 	}
 	details, err := selection.inspect()
@@ -186,9 +183,7 @@ func runContextAdd(args []string, out, errout io.Writer) int {
 		return 2
 	}
 	usage := func(format string, a ...any) int {
-		fmt.Fprintf(errout, format+"\n", a...)
-		fmt.Fprintln(errout, contextUsage)
-		return 2
+		return refuseUsage(errout, fmt.Sprintf(format, a...), contextUsage, false)
 	}
 	if fset.NArg() != 0 || opts.project == "" || opts.env == "" || opts.rawURL == "" || opts.tokenEnv == "" {
 		return usage("context add needs --project, -e, --url and --token-env")
@@ -333,13 +328,10 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 		return 2
 	}
 	if fset.NArg() != 0 {
-		fmt.Fprintln(errout, "context list takes no arguments")
-		fmt.Fprintln(errout, contextUsage)
-		return 2
+		return refuseUsage(errout, "context list takes no arguments", contextUsage, false)
 	}
 	if opts.tree && opts.asJSON {
-		fmt.Fprintln(errout, "--tree cannot be combined with --json")
-		return 2
+		return refuseUsage(errout, "--tree cannot be combined with --json", "usage: "+contextListSyntax, false)
 	}
 	path, err := agentclient.ConfigPath(opts.config)
 	if err != nil {
@@ -507,9 +499,7 @@ func runContextRemove(args []string, out, errout io.Writer) (code int) {
 		return 2
 	}
 	usage := func(format string, a ...any) int {
-		fmt.Fprintf(errout, format+"\n", a...)
-		fmt.Fprintln(errout, contextUsage)
-		return 2
+		return refuseUsage(errout, fmt.Sprintf(format, a...), contextUsage, false)
 	}
 	if fset.NArg() != 0 || opts.project == "" || opts.env == "" {
 		return usage("context remove needs --project and -e")
