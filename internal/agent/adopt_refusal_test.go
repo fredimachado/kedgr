@@ -211,6 +211,70 @@ func TestAdoptionDryRunAndOperationShowFixedRefusals(t *testing.T) {
 		}
 	})
 
+	t.Run("real adopt volume mismatch shows refusal in operation and diagnostics", func(t *testing.T) {
+		f := newApprovalFixture(t, false, nil)
+		eng := adoptPlanEngine{spec: baseSpec(t, func(_, c, _ map[string]any) {
+			c["Mounts"] = []any{map[string]any{"Type": "volume", "Source": "legacy_data", "Target": "/data"}}
+		})}
+		f.ctrl.Engine = eng
+		f.ctrl.Hosts = hostOf(eng)
+		t.Cleanup(func() {
+			if err := f.ctrl.Drain(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+
+		m := manifestFor(t, true)
+		app := m.Apps["api"]
+		role := app.Roles["web"]
+		role.Volumes = []string{"data:/data"}
+		app.Roles["web"] = role
+		m.Apps["api"] = app
+
+		req := api.DeployRequest{
+			Kind:      "deploy",
+			App:       "api",
+			Version:   digestA,
+			Adopt:     true,
+			DryRun:    false,
+			RequestID: "adopt-real-vol",
+			Manifest:  m,
+		}
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := f.call(http.MethodPost, "/deploys", apAdminToken, string(body))
+		var admitted struct {
+			ID string `json:"operation_id"`
+		}
+		if w.Code != http.StatusAccepted || json.Unmarshal(w.Body.Bytes(), &admitted) != nil || admitted.ID == "" {
+			t.Fatalf("admit = %d %s", w.Code, w.Body.String())
+		}
+		if err := f.ctrl.Drain(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		const want = "adoption would change volume legacy_data; align the manifest first"
+		w = f.call(http.MethodGet, "/operations/"+admitted.ID, apReadToken, "")
+		var got api.Operation
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+			t.Fatalf("operation GET = %d %s", w.Code, w.Body.String())
+		}
+		if got.State != "failed" || got.Error != want || got.Reason != want {
+			t.Fatalf("operation = %+v, want failed with error and reason %q", got, want)
+		}
+
+		w = f.call(http.MethodGet, "/operations/"+admitted.ID+"/diagnostics", apDeployToken, "")
+		var diag api.Diagnostics
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &diag) != nil {
+			t.Fatalf("diagnostics GET = %d %s", w.Code, w.Body.String())
+		}
+		if diag.Reason != want || len(diag.Diagnostics) != 1 {
+			t.Fatalf("diagnostics = %+v, want reason %q and 1 preflight item", diag, want)
+		}
+	})
+
 	t.Run("docker inspect failure stays generic in dry run", func(t *testing.T) {
 		f := newApprovalFixture(t, false, nil)
 		eng := adoptPlanEngine{inspectErr: errors.New("docker daemon socket error: secret-internal")}

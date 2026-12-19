@@ -162,3 +162,50 @@ func TestRoleDriftIgnoresAScaleThatLeftTheReleaseCount(t *testing.T) {
 		t.Fatalf("lines %q scaled %q", lines, scaled)
 	}
 }
+
+func TestRoleDriftComparesPinnedImagesByRepositoryAndDigest(t *testing.T) {
+	want := driftDesired(t, driftRole())
+	for _, tc := range []struct {
+		name      string
+		liveImage string
+		wantDrift bool
+	}{
+		{
+			name:      "tagged live matches tagless release",
+			liveImage: "docker.io/example/web:v1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			wantDrift: false,
+		},
+		{
+			name:      "short repo with tag matches normalized release",
+			liveImage: "example/web:v1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			wantDrift: false,
+		},
+		{
+			name:      "different digest reports drift",
+			liveImage: "docker.io/example/web:v1@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			wantDrift: true,
+		},
+		{
+			name:      "same digest different repository reports drift",
+			liveImage: "docker.io/example/other:v1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			wantDrift: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := edited(t, want, func(_, container map[string]any) {
+				container["Image"] = tc.liveImage
+			})
+			lines, scaled := roleDrift("api/web", live, want, false)
+			if scaled != "" {
+				t.Fatalf("unexpected scaled %q", scaled)
+			}
+			if tc.wantDrift {
+				if len(lines) != 1 || !strings.HasPrefix(lines[0], "api/web: image ") {
+					t.Fatalf("lines %q, want one image drift line", lines)
+				}
+			} else if len(lines) != 0 {
+				t.Fatalf("lines %q, want no drift for %q", lines, tc.liveImage)
+			}
+		})
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/distribution/reference"
 	digest "github.com/opencontainers/go-digest"
 	"kedgr/internal/api"
+	"kedgr/internal/dockername"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 )
@@ -297,6 +298,9 @@ func adoptionVolumeMismatch(live, desired json.RawMessage) error {
 			}
 		}
 		if !matched {
+			if !dockername.Valid(existing.Source) {
+				return errAdoptVolumeMismatch
+			}
 			return Refusal(fmt.Sprintf("adoption would change volume %s; align the manifest first", existing.Source))
 		}
 	}
@@ -380,12 +384,18 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 				}
 			}
 		}
-		if json.Unmarshal(live.Spec, &spec) != nil || spec.Name != r.Service || isGlobalSpec(live.Spec) {
+		if json.Unmarshal(live.Spec, &spec) != nil || spec.Name != r.Service {
 			return Plan{}, nil, errors.New("incompatible adoption service")
 		}
+		if isGlobalSpec(live.Spec) {
+			return Plan{}, nil, errAdoptGlobalService
+		}
 		desiredCount, e := snapshotDesiredTasks(live)
-		if e != nil || desiredCount < 1 {
+		if e != nil {
 			return Plan{}, nil, errors.New("incompatible adoption service")
+		}
+		if desiredCount < 1 {
+			return Plan{}, nil, errAdoptZeroReplicas
 		}
 		if _, global := req.Manifest.RoleWhere(req.App, role).(manifest.EveryServer); global {
 			return Plan{}, nil, errAdoptRoleMode

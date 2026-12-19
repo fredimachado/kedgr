@@ -540,6 +540,22 @@ func TestAdoptionRefusalsReturnExactFixedRefusalTexts(t *testing.T) {
 			want: "cannot adopt a service unless it is attached only to the environment overlay network",
 		},
 		{
+			name: "global service",
+			role: adoptionRole,
+			edit: func(spec, _, _ map[string]any) {
+				spec["Mode"] = map[string]any{"Global": map[string]any{}}
+			},
+			want: "cannot adopt a global service; adopt a replicated service",
+		},
+		{
+			name: "scaled to zero",
+			role: adoptionRole,
+			edit: func(spec, _, _ map[string]any) {
+				spec["Mode"] = map[string]any{"Replicated": map[string]any{"Replicas": 0}}
+			},
+			want: "cannot adopt a service scaled to zero; scale it up before adopting",
+		},
+		{
 			name:    "selector mismatch",
 			role:    adoptionRole,
 			edit:    func(_, _, _ map[string]any) {},
@@ -604,4 +620,86 @@ func TestAdoptionRefusalsReturnExactFixedRefusalTexts(t *testing.T) {
 			t.Fatalf("container health inspect error became Refusal %q", r)
 		}
 	})
+
+	t.Run("malformed live spec stays a plain error", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			spec json.RawMessage
+		}{
+			{"invalid json", json.RawMessage(`{not-json`)},
+			{"empty mode", changedByHand(t, adoptionRole(), func(spec, _, _ map[string]any) {
+				spec["Mode"] = map[string]any{}
+			})},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				role := adoptionRole()
+				e := loggingPositive{&positiveEngine{spec: tc.spec}, "json-file", nil}
+				c := Controller{Engine: e, Hosts: hostOf(e), Environment: "test"}
+				_, _, err := c.planAdoption(context.Background(), adoptionRequest(role))
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				var r Refusal
+				if errors.As(err, &r) {
+					t.Fatalf("malformed live spec (%s) became Refusal %q", tc.name, r)
+				}
+			})
+		}
+	})
+}
+
+func TestAdoptionVolumeMismatchOperationKeepsRefusal(t *testing.T) {
+	const want = "adoption would change volume legacy_data; align the manifest first"
+	if !PublicMessage(want) {
+		t.Fatalf("PublicMessage(%q) = false, want true", want)
+	}
+	if PublicMessage("adoption would change volume bad name; align the manifest first") {
+		t.Fatal("PublicMessage accepted an unvalidated volume name")
+	}
+
+	role := adoptionRole()
+	role.Volumes = []string{"data:/data"}
+	live := changedByHand(t, role, func(_, container, _ map[string]any) {
+		container["Mounts"] = []any{map[string]any{"Type": "volume", "Source": "legacy_data", "Target": "/data"}}
+	})
+
+	// Unvalidated volume names fall back to a fixed public refusal without leaking the raw name.
+	badLive := changedByHand(t, role, func(_, container, _ map[string]any) {
+		container["Mounts"] = []any{map[string]any{"Type": "volume", "Source": "../bad name", "Target": "/data"}}
+	})
+	if err := adoptionVolumeMismatch(badLive, adoptedService(t, role, "json-file")); err == nil {
+		t.Fatal("expected error for invalid volume name")
+	} else {
+		var r Refusal
+		const wantFixed = "adoption would change a volume; align the manifest first"
+		if !errors.As(err, &r) || string(r) != wantFixed || !PublicMessage(string(r)) || strings.Contains(string(r), "bad name") {
+			t.Fatalf("invalid volume mismatch err=%v (refusal=%q), want fixed Refusal %q", err, r, wantFixed)
+		}
+	}
+
+	s := openStore(t)
+	e := loggingPositive{&positiveEngine{spec: live}, "json-file", nil}
+	c := &Controller{Engine: e, Hosts: hostOf(e), Store: s, Environment: "test"}
+	req := adoptionRequest(role)
+	req.RequestID = "adopt-vol-mismatch"
+	op, created, err := c.Admit(context.Background(), Actor{ID: "admin", Admin: true}, req)
+	if err != nil || !created {
+		t.Fatalf("admit created=%v: %v", created, err)
+	}
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Operation(context.Background(), op.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "failed" || got.Err != want || got.Reason != want {
+		t.Fatalf("operation state=%s err=%q reason=%q, want failed with %q", got.State, got.Err, got.Reason, want)
+	}
+
+	// Also exercise runAdoption directly to pin its Refusal propagation independently of runDeploy.
+	direct := c.runAdoption(context.Background(), op, req, false)
+	if direct.State != "failed" || direct.Err != want || direct.Reason != want {
+		t.Fatalf("runAdoption direct state=%s err=%q reason=%q, want failed with %q", direct.State, direct.Err, direct.Reason, want)
+	}
 }
