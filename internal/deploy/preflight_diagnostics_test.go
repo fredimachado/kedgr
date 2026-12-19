@@ -101,14 +101,13 @@ func TestDeployPreflightDistinguishesNetworkAndImageResolution(t *testing.T) {
 	for _, tc := range []struct {
 		name, want, category string
 		engine               Engine
-		waitDeadline         bool
 	}{
-		{"overlay network", "deployment overlay network", "check failed", preflightNetworkFailure{&positiveEngine{}}, false},
-		{"image resolution", "deployment image resolution", "check failed", &positiveEngine{}, false},
-		{"image resolution timeout", "deployment image resolution", "timeout", resolveTimeoutEngine{&positiveEngine{}}, true},
+		{"overlay network", "deployment overlay network", "check failed", preflightNetworkFailure{&positiveEngine{}}},
+		{"image resolution", "deployment image resolution", "check failed", &positiveEngine{}},
+		{"image resolution timeout", "deployment image resolution", "timeout", resolveTimeoutEngine{&positiveEngine{}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			run := func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
 				s := openStore(t)
 				op, _, err := s.Admit(context.Background(), state.Admission{RequestID: "deploy", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: []byte(`{}`)})
 				if err != nil {
@@ -125,12 +124,7 @@ func TestDeployPreflightDistinguishesNetworkAndImageResolution(t *testing.T) {
 				if len(d) != 1 || d[0].Kind != "preflight" || d[0].Name != tc.want || d[0].Error != tc.category {
 					t.Fatalf("diagnostics %+v; want check %q category %q", d, tc.want, tc.category)
 				}
-			}
-			if tc.waitDeadline {
-				synctest.Test(t, run)
-				return
-			}
-			run(t)
+			})
 		})
 	}
 }
