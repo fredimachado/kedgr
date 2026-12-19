@@ -143,7 +143,7 @@ func (c *permissionGroupCatalog) receiveCloudflare(env envelope) error {
 	if len(trimmed) == 0 {
 		return permissionGroupError("permission-group response: missing result")
 	}
-	if !utf8.Valid(trimmed) {
+	if !utf8.Valid(trimmed) || !utf8.Valid(env.ResultInfo) {
 		return permissionGroupError("permission-group response: invalid UTF-8")
 	}
 	if trimmed[0] != '[' {

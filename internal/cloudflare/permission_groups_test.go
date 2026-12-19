@@ -410,6 +410,11 @@ func TestPermissionGroupsDiagnosticErrors(t *testing.T) {
 			wantText: "permission-group response: invalid UTF-8",
 		},
 		{
+			name:     "invalid_utf8_in_result_info",
+			body:     "{\"success\":true,\"result\":[{\"id\":\"" + dupIDVal + "\",\"name\":\"" + secretName + "\",\"scopes\":[\"com.cloudflare.api.account\"]}],\"result_info\":{\"note\":\"\xff\"}}",
+			wantText: "permission-group response: invalid UTF-8",
+		},
+		{
 			name:     "repeated_json_key",
 			body:     `{"success":true,"result":[{"id":"` + dupIDVal + `","id":"22222222222222222222222222222222","name":"` + secretName + `","scopes":["com.cloudflare.api.account"]}]}`,
 			wantText: "permission-group response: repeated JSON key",
