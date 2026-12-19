@@ -21,6 +21,8 @@ check 'go=true e2e=true harness=true actions=false' test/example/testdata/sample
 check 'go=true e2e=false harness=true actions=false' $'README.md\ndocs/spec-v1.md\ntest/phase1/a.sh'
 check 'go=true e2e=false harness=true actions=false' scripts/vault/kedgr-vault.sh
 check 'go=true e2e=false harness=true actions=false' scripts/vault/kedgr-vault.ps1
+check 'go=true e2e=true harness=true actions=false' scripts/ci/retry-download.sh
+check 'go=false e2e=false harness=true actions=true' scripts/ci/install-shellcheck.sh
 
 # Run the workflow's diff command on a real rename across classifier groups.
 repo=$(mktemp -d)
