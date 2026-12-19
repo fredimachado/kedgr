@@ -444,7 +444,9 @@ func verifyManagedTokenWithOAuth(ctx context.Context, localAuth localCloudflareA
 				default:
 					out.rights["access_apps:write"] = rightUnchecked
 				}
-				out.policyMismatch = true
+				if out.rights["access_organizations:write"] == rightAbsent || out.rights["access_apps:write"] == rightAbsent {
+					out.policyMismatch = true
+				}
 			}
 		}
 	} else {
