@@ -990,13 +990,7 @@ func (f *OAuthFake) accountTokens(w http.ResponseWriter, r *http.Request, t oaut
 			}
 			rows := make([]catalogRow, len(a.groups))
 			for i, g := range a.groups {
-				rows[i] = catalogRow{
-					ID:           g.ID,
-					Name:         g.Name,
-					Scopes:       g.Scopes,
-					Category:     g.Category,
-					IsSelectable: g.IsSelectable,
-				}
+				rows[i] = catalogRow(g)
 			}
 			// Cloudflare's permission_groups endpoint ignores paging parameters and
 			// documents an internally inconsistent result_info without total_pages.
