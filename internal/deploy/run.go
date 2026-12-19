@@ -154,11 +154,11 @@ func (c *Controller) planRun(ctx context.Context, actor Actor, req Request) (Pla
 func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor, req Request) (outcome state.Outcome) {
 	ctx = withHostScope(ctx)
 	if !actor.Admin {
-		return state.Outcome{State: "failed", Err: "administrator required"}
+		return failedAt(stepRunAuthorization, "administrator required")
 	}
 	t, p, reserved, err := c.prepareRun(ctx, req)
 	if err != nil {
-		return state.Outcome{State: "failed", Err: publicOr(err, errRunPrepare).Error()}
+		return failedAt(stepRunPrepare, publicOr(err, errRunPrepare).Error())
 	}
 	defer func() {
 		capCtx, done := captureContext(ctx)
@@ -167,22 +167,22 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 	}()
 	h, server, err := c.oneOffHost(ctx, p, t.Role, t.Volumes)
 	if err != nil {
-		return state.Outcome{State: "failed", Err: publicOr(err, errRunPrepare).Error()}
+		return failedAt(stepRunPlacement, publicOr(err, errRunPrepare).Error())
 	}
 	e, ok := h.(runEngine)
 	if !ok {
-		return state.Outcome{State: "failed", Err: "one-off containers unavailable"}
+		return failedAt(stepRunCapability, "one-off containers unavailable")
 	}
 	redact, ok := c.redactor(ctx)
 	if !ok {
-		return state.Outcome{State: "failed", Err: "secret redaction unavailable"}
+		return failedAt(stepRunRedaction, "secret redaction unavailable")
 	}
 	_, runErr := c.runOneOff(ctx, op.ID, p, oneOff{Ordinal: runOrdinal, Kind: "run", Role: t.Role, Argv: req.Command, Timeout: t.Timeout, Resources: t.Limits, Volumes: t.Volumes, host: h, server: server})
 	container, exit, finished, err := c.runContainer(ctx, op.ID)
 	if err != nil {
 		return state.Outcome{State: "recovery_required", Err: "run journal requires recovery"}
 	}
-	outcome = state.Outcome{State: "failed", Err: string(errRunNonzero)}
+	outcome = failedAt(stepRunExecution, string(errRunNonzero))
 	switch {
 	case runErr == nil:
 		outcome = state.Outcome{State: "succeeded"}
@@ -206,10 +206,10 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 		outcome.Err = "one-off outcome uncertain"
 		var failure *oneOffFailure
 		if errors.As(runErr, &failure) && strings.Contains(failure.diagnostic.Error, errTimedOut) {
-			outcome.Err = "run timed out after " + t.Timeout.String()
+			outcome = failedAt(stepRunTimeout, "run timed out after "+t.Timeout.String())
 		}
 	default:
-		return state.Outcome{State: "failed", Err: "run preflight failed"}
+		return failedAt(stepRunPrepare, "run preflight failed")
 	}
 	if container != "" {
 		if err = c.recordRunOutput(ctx, e, op.ID, req.Command, container, exit, redact); err != nil {

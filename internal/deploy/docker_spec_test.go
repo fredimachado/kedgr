@@ -123,6 +123,9 @@ func waitOperation(t *testing.T, c *Controller, id string) state.Operation {
 	if got.State == "running" {
 		t.Fatal("operation still running after drain")
 	}
+	if got.State == "failed" && (got.Err == "" || got.Reason == "") {
+		t.Fatalf("finished %s must record Err and a failed-step Reason: Err=%q Reason=%q", got.Kind, got.Err, got.Reason)
+	}
 	return got
 }
 

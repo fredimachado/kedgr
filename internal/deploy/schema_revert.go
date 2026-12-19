@@ -108,9 +108,9 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 	if err != nil {
 		var r Refusal
 		if errors.As(err, &r) {
-			return state.Outcome{State: "failed", Err: string(r)}
+			return failedAt(stepRollbackMigration, string(r))
 		}
-		return state.Outcome{State: "failed", Err: "schema revert unavailable"}
+		return failedAt(stepRollbackMigration, "schema revert unavailable")
 	}
 	// The image rollback is resolved and checked against the stateful designation and the cluster's placement before
 	// anything is reserved or pulled, so a refused revert changes neither Docker nor the record of acquired images.
@@ -120,46 +120,46 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 		imgReq.RevertSchema = false
 		imgReq.TargetRelease = sr.Image.ID
 		if resolved, err = c.rollbackRequest(ctx, imgReq); err != nil {
-			return state.Outcome{State: "failed", Err: "rollback release unavailable"}
+			return failedAt(stepRollbackRelease, "rollback release unavailable")
 		}
 		resolved.Kind = "deploy"
 		if err = c.refuseStatefulDrop(ctx, resolved); err != nil {
 			c.recordPreflight(ctx, op.ID, "stateful designation", err)
 			var r Refusal
 			if errors.As(err, &r) {
-				return state.Outcome{State: "failed", Err: string(r)}
+				return failedAt(stepRollbackStateful, string(r))
 			}
-			return state.Outcome{State: "failed", Err: "deployment preflight failed"}
+			return failedAt(stepRollbackStateful, "deployment preflight failed")
 		}
 		// The rollback runs no command: the revert commands run from the migration's release, checked below.
 		if err = c.checkPlacement(ctx, resolved.Manifest, []string{resolved.App}, false); err != nil {
 			c.recordPreflight(ctx, op.ID, "placement", err)
 			var r Refusal
 			if errors.As(err, &r) && placementRefusal(r) {
-				return state.Outcome{State: "failed", Err: string(r)}
+				return failedAt(stepRollbackPlacement, string(r))
 			}
-			return state.Outcome{State: "failed", Err: "deployment preflight failed"}
+			return failedAt(stepRollbackPlacement, "deployment preflight failed")
 		}
 		if err = c.checkRoleModes(ctx, resolved); err != nil {
 			c.recordPreflight(ctx, op.ID, "role mode", err)
 			if text := modeRefusal(err); text != "" {
-				return state.Outcome{State: "failed", Err: text}
+				return failedAt(stepRollbackMode, text)
 			}
-			return state.Outcome{State: "failed", Err: "deployment preflight failed"}
+			return failedAt(stepRollbackMode, "deployment preflight failed")
 		}
 	}
 	if err = c.checkCommandPlacement(ctx, sr.Prepared.Request.Manifest, sr.Prepared.Request.App); err != nil {
 		c.recordPreflight(ctx, op.ID, "placement", err)
 		var r Refusal
 		if errors.As(err, &r) && placementRefusal(r) {
-			return state.Outcome{State: "failed", Err: string(r)}
+			return failedAt(stepRollbackCommandPlacement, string(r))
 		}
-		return state.Outcome{State: "failed", Err: "deployment preflight failed"}
+		return failedAt(stepRollbackCommandPlacement, "deployment preflight failed")
 	}
 	if c.Reserve != nil {
 		claims, err := c.reserveNames(ctx, req)
 		if err != nil {
-			return failedWith(err)
+			return failedWith(stepRollbackReservation, err)
 		}
 		defer func() {
 			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -170,7 +170,7 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 	// The revert image may have been pruned since the migration ran; check it before the service changes.
 	// The revert commands have no role: they run where the app's own placement says.
 	if _, msg, err := c.ensureImage(ctx, sr.Prepared, []manifest.Where{sr.Prepared.Request.Manifest.RoleWhere(sr.Prepared.Request.App, "")}); err != nil {
-		return state.Outcome{State: "failed", Err: msg}
+		return failedAt(stepRollbackImage, msg)
 	}
 	out := state.Outcome{State: "succeeded"}
 	if sr.Image != nil {
@@ -188,10 +188,10 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 		// Recovery owns the rest: it stops any revert container still running, then finishes the operation.
 		return state.Outcome{State: "recovery_required", Err: "schema revert outcome uncertain", SchemaBefore: before, SchemaAfter: after, Reason: c.recordOneOffFailure(ctx, op.ID, err)}
 	case errors.Is(err, errRevertMismatch):
-		out.State, out.Err = "failed", errRevertMismatch.Error()
+		out = failedOutcomeAt(stepRollbackTarget, errRevertMismatch.Error(), out)
 	default:
-		out.State, out.Err = "failed", "schema revert failed"
 		out.Reason = c.recordOneOffFailure(ctx, op.ID, err)
+		out = failedOutcomeAt(stepRollbackCommand, "schema revert failed", out)
 	}
 	return out
 }

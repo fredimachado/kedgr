@@ -803,11 +803,11 @@ func (c *Controller) Recover(ctx context.Context) error {
 	}
 	if op.Kind == "park" && op.State == "running" {
 		// A park changes nothing it cannot do again: the move's next run parks again from the recorded list.
-		return c.finishRecovery(ctx, op, state.Outcome{State: "failed", Err: string(errParkInterrupted)})
+		return c.finishRecovery(ctx, op, failedAt(stepParkInterrupted, string(errParkInterrupted)))
 	}
 	if op.Kind == handoffPullKind && op.State == "running" {
 		// A pull changes nothing but the images Docker holds: the move's next run pulls again what is not marked pulled.
-		return c.finishRecovery(ctx, op, state.Outcome{State: "failed", Err: string(errPullInterrupted)})
+		return c.finishRecovery(ctx, op, failedAt(stepPullInterrupted, string(errPullInterrupted)))
 	}
 	before, after := recordedSchema(op, intents)
 	reason := ""
@@ -1111,9 +1111,8 @@ func (c *Controller) recoverBarrier(ctx context.Context, intents []state.Intent,
 	if err := c.verifyRollout(ctx, intents, app); err != nil {
 		return state.Outcome{}, err
 	}
-	out.State = "failed"
 	out.Event = nil
-	out.Err = "post-deploy completion was interrupted"
+	out = failedOutcomeAt(stepDeployInterrupted, "post-deploy completion was interrupted", out)
 	return out, nil
 }
 

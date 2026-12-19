@@ -227,9 +227,9 @@ func TestARestoreIntoACommandThatTimedOutOrCouldNotRunSaysSo(t *testing.T) {
 	}{
 		"timed out":  {&backup.CommandError{Outcome: jobs.Outcome{TimedOut: true}, Timeout: time.Hour}, string(errRestoreCommandFailed), "command timed out after 1h0m0s"},
 		"not run":    {&backup.CommandError{Outcome: jobs.Outcome{Detail: "no running container for db/postgres"}}, string(errRestoreCommandFailed), "no running container for db/postgres"},
-		"checksum":   {backup.ErrChecksumMismatch, "backup checksum mismatch", ""},
-		"decrypt":    {backup.ErrDecrypt, "backup could not be decrypted", ""},
-		"unexpected": {errors.New("/secret/path exploded"), "restore failed", ""},
+		"checksum":   {backup.ErrChecksumMismatch, "backup checksum mismatch", "restore failed: restore command execution"},
+		"decrypt":    {backup.ErrDecrypt, "backup could not be decrypted", "restore failed: restore command execution"},
+		"unexpected": {errors.New("/secret/path exploded"), "restore failed", "restore failed: restore command execution"},
 	} {
 		r := &fakeRestorer{execErr: tc.err}
 		c, _ := execRestoreController(t, r)

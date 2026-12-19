@@ -618,34 +618,34 @@ func (c *Controller) planIngress(ctx context.Context, actor Actor, req Request) 
 // runIngress applies managed ingress to the environment, or removes it when the manifest has no ingress block. The
 // checks run first, and nothing changes until they pass.
 func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor Actor, req Request) state.Outcome {
-	fail := func(err error) state.Outcome {
-		return state.Outcome{State: "failed", Err: ingressFailure(err, errIngressPublish)}
+	fail := func(step failureStep, err error) state.Outcome {
+		return failedAt(step, ingressFailure(err, errIngressPublish))
 	}
 	if req.ReplaceExisting && !actor.Admin {
-		return fail(errReplaceAdmin)
+		return fail(stepIngressAuthorization, errReplaceAdmin)
 	}
 	m := req.Manifest
 	if err := m.Validate(); err != nil {
-		return fail(err)
+		return fail(stepIngressManifest, err)
 	}
 	if m.Ingress == nil {
 		return c.runIngressRemoval(ctx, op, req)
 	}
 	if err := c.checkNetworkNames(ctx, req); err != nil {
-		return fail(err)
+		return fail(stepIngressNetwork, err)
 	}
 	t, err := c.ingressTargetFor(ctx, m)
 	if err != nil {
-		return fail(err)
+		return fail(stepIngressLookup, err)
 	}
 	wants, err := c.wantsFor(ctx, m)
 	if err != nil {
-		return fail(err)
+		return fail(stepIngressTargets, err)
 	}
 	ing := c.newIngressSync(t, op.ID, tunnelIDOf(t.tunnel))
 	removable, notes, err := c.applyRemovable(ctx, m)
 	if err != nil {
-		return fail(err)
+		return fail(stepIngressRemovalPlan, err)
 	}
 	for _, note := range notes {
 		if data, e := json.Marshal(api.StepEvent{Step: note}); e == nil {
@@ -654,62 +654,62 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	}
 	first, err := ing.plan(ctx, wants, removable, req.ReplaceExisting)
 	if err != nil {
-		return fail(err)
+		return fail(stepIngressPlan, err)
 	}
 	if len(first.Plan.Conflicts) > 0 {
 		c.recordConflicts(ctx, op.ID, first.Plan.Conflicts)
-		return fail(errIngressConflict)
+		return fail(stepIngressConflicts, errIngressConflict)
 	}
 	// The connector must be deployable before anything is created in Cloudflare.
 	preflight, err := connectorRequest(m, req, c.Environment, c.tokenStored(ctx))
 	if err != nil {
-		return fail(err)
+		return fail(stepIngressConnector, err)
 	}
 	cp, err := c.Plan(ctx, actor, preflight)
 	if err != nil {
 		// A public refusal, such as a stateful designation of the connector's app name, names its cause, as the dry run does.
 		var r Refusal
 		if errors.As(err, &r) && PublicMessage(string(r)) {
-			return state.Outcome{State: "failed", Err: string(r)}
+			return failedAt(stepIngressConnector, string(r))
 		}
-		return state.Outcome{State: "failed", Err: "deployment preflight failed"}
+		return failedAt(stepIngressConnector, "deployment preflight failed")
 	}
 	tunnel := t.tunnel
 	if tunnel == nil {
 		created, err := t.cf.CreateTunnel(ctx, t.account, t.tunnelName)
 		if err != nil {
-			return fail(errIngressPublish)
+			return fail(stepIngressTunnel, errIngressPublish)
 		}
 		tunnel = &created
 	}
 	if err := c.checkForeignTunnel(ctx, t.account, tunnel.ID); err != nil {
-		return fail(err)
+		return fail(stepIngressOwnership, err)
 	}
 	st := state.IngressState{AccountID: t.account, APITokenSecret: t.secret, TunnelID: tunnel.ID, TunnelName: t.tunnelName, DNS: t.dns}
 	if t.access != nil {
 		st.AccessSession = accessSession(t.access)
 	}
 	if err = c.Store.SetIngress(ctx, op.ID, st); err != nil {
-		return fail(errIngressState)
+		return fail(stepIngressRecording, errIngressState)
 	}
 	ing.st = st
 	// The intended protection is recorded once the ingress row exists, and before the tunnel token, the connector, any
 	// Access object, the tunnel configuration or DNS changes, so a run that fails later still leaves it for status and
 	// health checks. The tunnel itself publishes no hostname.
 	if err = ing.recordAccessIntents(ctx, wants); err != nil {
-		return fail(err)
+		return fail(stepIngressAccess, err)
 	}
 	token, err := t.cf.TunnelToken(ctx, t.account, tunnel.ID)
 	if err != nil {
-		return fail(errTunnelToken)
+		return fail(stepIngressToken, errTunnelToken)
 	}
 	changed, err := c.storeTunnelToken(ctx, op.ID, token)
 	if err != nil {
-		return fail(errTunnelToken)
+		return fail(stepIngressToken, errTunnelToken)
 	}
 	connector, err := connectorRequest(m, req, c.Environment, true)
 	if err != nil {
-		return fail(err)
+		return fail(stepIngressConnector, err)
 	}
 	// A connector that already matches is left running, so a repeat apply does not restart it. Otherwise it is rolled out.
 	outcome := state.Outcome{State: "succeeded"}
@@ -733,8 +733,7 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	}
 	if err != nil {
 		// The release stays. The connector is running, and the next apply repairs the routes.
-		outcome.State = "failed"
-		outcome.Err = ingressFailure(err, errIngressPublish)
+		outcome = failedOutcomeAt(stepIngressPublish, ingressFailure(err, errIngressPublish), outcome)
 	}
 	return outcome
 }
@@ -744,33 +743,33 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 func (c *Controller) runIngressRemoval(ctx context.Context, op state.Operation, req Request) (outcome state.Outcome) {
 	ctx, pending, owner := removalContext(ctx)
 	defer c.finishRemoval(ctx, pending, owner, &outcome)
-	fail := func(err error) state.Outcome {
-		return state.Outcome{State: "failed", Err: ingressFailure(err, errIngressPublish)}
+	fail := func(step failureStep, err error) state.Outcome {
+		return failedAt(step, ingressFailure(err, errIngressPublish))
 	}
 	t, err := c.ingressTargetFor(ctx, req.Manifest)
 	if err != nil {
-		return fail(err)
+		return fail(stepIngressLookup, err)
 	}
 	ing := c.newIngressSync(t, op.ID, tunnelIDOf(t.tunnel))
 	work, err := ing.plan(ctx, nil, everyRoute, false)
 	if err != nil {
-		return fail(err)
+		return fail(stepIngressPlan, err)
 	}
 	if err = ing.apply(ctx, work); err != nil {
-		return fail(err)
+		return fail(stepIngressRemovePublish, err)
 	}
 	if err = c.removeConnector(ctx); err != nil {
-		return fail(errConnectorRemoval)
+		return fail(stepIngressRemoveConnector, errConnectorRemoval)
 	}
 	if err = c.Store.ForgetApp(ctx, op.ID, manifest.ConnectorAppName); err != nil {
-		return fail(errIngressState)
+		return fail(stepIngressRemoveRecording, errIngressState)
 	}
 	// The tunnel token goes before the ingress state is cleared, so a failure here leaves the removal to be retried.
 	if err = c.Store.DeleteOperationSecret(ctx, op.ID, manifest.TunnelTokenSecret); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fail(errTunnelTokenRemoval)
+		return fail(stepIngressRemoveToken, errTunnelTokenRemoval)
 	}
 	if err = c.Store.ClearIngress(ctx, op.ID); err != nil {
-		return fail(errIngressState)
+		return fail(stepIngressRemoveRecording, errIngressState)
 	}
 	return state.Outcome{State: "succeeded"}
 }
