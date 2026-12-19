@@ -103,9 +103,12 @@ conversation.
   interactive `kedgr cloudflare connect --context PROJECT/ENV` (when changing or
   creating a credential; equivalent `noop` does not reauthorize) or
   `kedgr cloudflare rotate --context PROJECT/ENV` offers one-time incremental
-  consent at a terminal, while noninteractive runs (`--json`, `--dry-run`,
-  `CI=true`, or nonterminal I/O) never open a browser and refuse with fixed
-  guidance (`--confirm` supplies target confirmation only). Candidate Access
+  consent at a terminal. `kedgr cloudflare connect --context PROJECT/ENV --dry-run`
+  is a browser-free preview that succeeds and reports `missing_scopes` and
+  `additional_consent` (`rotate` has no `--dry-run`); noninteractive mutating
+  runs (`--json`, `CI=true`, or nonterminal I/O) that would need authorization
+  never open a browser and refuse with fixed guidance (`--confirm` supplies
+  target confirmation only). Candidate Access
   read checks refuse a missing Zero Trust organization (404), refused
   organization/provider reads, refused app/policy reads, or unavailable/invalid
   Access API responses without changing ingress. Credential updates never
@@ -122,10 +125,10 @@ conversation.
   before reducing or disconnecting. Unrelated external Access resources,
   read-only adoptions, the shared OTP provider, and unrelated DNS records are
   never touched (explicit admin `--replace-existing` takeover is the documented
-  exception). Use `kedgr cloudflare status --context PROJECT/ENV` (JSON omits
-  `access_required`, `access_outstanding`, and `current.access_permissions` when
-  false; the first two reflect outstanding persisted Access state, while
-  `current.access_permissions` records the token's capability),
+  exception). Use `kedgr cloudflare status --context PROJECT/ENV` (the agent
+  reports `access_outstanding` and `current.access_permissions`, both omitted
+  when false; CLI status derives `access_required` from the effective manifest
+  plus `access_outstanding` when a manifest is available and omits it otherwise),
   `kedgr cloudflare rotate --context PROJECT/ENV` (keeps the recorded policy), and
   `kedgr cloudflare disconnect --context PROJECT/ENV` without a checkout; rerun
   `kedgr cloudflare connect` to change the policy (for example adding a zone or
