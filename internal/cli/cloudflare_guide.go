@@ -161,39 +161,49 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 		return guideFailed, err
 	}
 	if plan.incomplete {
-		canLogin := plan.sessionErr == nil || errors.Is(plan.sessionErr, cfoauth.ErrNotSignedIn) || errors.Is(plan.sessionErr, cfoauth.ErrInvalidGrant) || errors.Is(plan.sessionErr, cfoauth.ErrStoreUnavailable)
-		if errors.Is(plan.sessionErr, cfoauth.ErrPersistenceFailed) || !canLogin {
-			return guideFailed, errors.New(plan.incompleteReason)
-		}
-		scopes := append(slices.Clone(plan.sessionScopes), plan.missingScopes...)
-		scopes = append(scopes, "offline_access")
-		slices.Sort(scopes)
-		scopes = slices.Compact(scopes)
-		fmt.Fprintf(in.Out, "Requested permissions: %s\n", formatCloudflareScopes(scopes))
-		loginCtx, cancel := context.WithTimeout(ctx, cloudflareLoginTimeout)
-		defer cancel()
-		info, loginErr := mgr.Login(loginCtx, cfoauth.Authorization{Scopes: scopes, Start: func(link string) error {
-			fmt.Fprintln(in.Out, "Opening your browser to authorize Kedgr.")
-			if err := cloudflareBrowserOpener(loginCtx, link); err != nil {
-				fmt.Fprintf(in.Errout, "Could not open your browser automatically. Open this link to continue:\n%s\n", link)
+		if plan.additionalConsent {
+			plan, _, err = authorizeAndResolveCloudflarePlan(ctx, target, plan, cloudflareFlags{session: mgr}, in.Out, in.Errout)
+			if err != nil {
+				return guideFailed, err
 			}
-			return nil
-		}})
-		if loginErr != nil {
-			if info.State != cfoauth.StateSessionOnly || (!errors.Is(loginErr, cfoauth.ErrStoreUnavailable) && !errors.Is(loginErr, cfoauth.ErrSessionTooLarge)) {
-				message := cloudflareLoginErrorMessage(loginErr)
-				if message == "" {
-					message = "Cloudflare login failed; try again or run kedgr cloudflare login."
+		} else {
+			canLogin := plan.sessionErr == nil || errors.Is(plan.sessionErr, cfoauth.ErrNotSignedIn) || errors.Is(plan.sessionErr, cfoauth.ErrInvalidGrant) || errors.Is(plan.sessionErr, cfoauth.ErrStoreUnavailable)
+			if errors.Is(plan.sessionErr, cfoauth.ErrPersistenceFailed) || !canLogin {
+				return guideFailed, errors.New(plan.incompleteReason)
+			}
+			scopes := append(slices.Clone(plan.sessionScopes), plan.missingScopes...)
+			scopes = append(scopes, "offline_access")
+			slices.Sort(scopes)
+			scopes = slices.Compact(scopes)
+			fmt.Fprintf(in.Out, "Requested permissions: %s\n", formatCloudflareScopes(scopes))
+			loginCtx, cancel := context.WithTimeout(ctx, cloudflareLoginTimeout)
+			defer cancel()
+			info, loginErr := mgr.Login(loginCtx, cfoauth.Authorization{Scopes: scopes, Start: func(link string) error {
+				fmt.Fprintln(in.Out, "Opening your browser to authorize Kedgr.")
+				if err := cloudflareBrowserOpener(loginCtx, link); err != nil {
+					fmt.Fprintf(in.Errout, "Could not open your browser automatically. Open this link to continue:\n%s\n", link)
 				}
-				return guideFailed, errors.New(message)
+				return nil
+			}})
+			if loginErr != nil {
+				if info.State != cfoauth.StateSessionOnly || (!errors.Is(loginErr, cfoauth.ErrStoreUnavailable) && !errors.Is(loginErr, cfoauth.ErrSessionTooLarge)) {
+					message := cloudflareLoginErrorMessage(loginErr)
+					if message == "" {
+						message = "Cloudflare login failed; try again or run kedgr cloudflare login."
+					}
+					return guideFailed, errors.New(message)
+				}
 			}
-		}
-		if info.State == cfoauth.StateSessionOnly {
-			fmt.Fprintln(in.Errout, "Cloudflare login is session-only; it will be used for this connection and discarded when this command exits.")
-		}
-		plan, err = planCloudflareConnection(ctx, target, cloudflareFlags{session: mgr})
-		if err != nil {
-			return guideFailed, err
+			if info.State == cfoauth.StateSessionOnly {
+				fmt.Fprintln(in.Errout, "Cloudflare login is session-only; it will be used for this connection and discarded when this command exits.")
+			}
+			plan, err = planCloudflareConnection(ctx, target, cloudflareFlags{session: mgr})
+			if err != nil {
+				return guideFailed, err
+			}
+			if plan.incomplete {
+				return guideFailed, errors.New(plan.incompleteReason)
+			}
 		}
 	}
 	flags.dryRun = false

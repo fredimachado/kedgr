@@ -65,12 +65,71 @@ func cloudflareFailureOutcome(prev cloudflareOutcome, action, state, recovery st
 	}
 }
 
+func authorizeAndResolveCloudflarePlan(ctx context.Context, target cloudflareTarget, plan cloudflarePlan, f cloudflareFlags, out, errout io.Writer) (cloudflarePlan, cloudflareOutcome, error) {
+	wantConfirm := target.agent.Project + "/" + target.agent.Env
+	if f.confirm != "" && f.confirm != wantConfirm {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{}),
+			fmt.Errorf("--confirm does not match selected target %s", wantConfirm)
+	}
+	if !cloudflareCanIncrementalAuthorize(f, out) {
+		recovery, scopeErr := cloudflareMissingScopeGuidance("connect", wantConfirm, plan.missingScopes)
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", recovery, cloudflareOutcome{}), scopeErr
+	}
+	writeCloudflareConnectText(out, plan)
+	yes, err := cloudflareConfirmFunc(ctx, out, "Authorize additional Cloudflare permissions? [y/N] ", wantConfirm)
+	if err != nil {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "unconfirmed", "", cloudflareOutcome{}), err
+	}
+	if !yes {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "unconfirmed", "", cloudflareOutcome{}),
+			errors.New("Cloudflare connection cancelled") //nolint:staticcheck // Cloudflare is a proper name.
+	}
+	mgr, err := f.sessionManager()
+	if err != nil {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
+	}
+	if err := authorizeAdditionalCloudflareScopes(ctx, mgr, plan.sessionScopes, plan.missingScopes, f, out, errout); err != nil {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "run kedgr cloudflare connect again to authorize the required permissions", cloudflareOutcome{}), err
+	}
+	replanFlags := f
+	replanFlags.session = mgr
+	replanFlags.dryRun = false
+	resolved, err := planCloudflareConnection(ctx, target, replanFlags)
+	if err != nil {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
+	}
+	if resolved.incomplete {
+		if len(resolved.missingScopes) > 0 {
+			return resolved, cloudflareFailureOutcome(cloudflareOutcome{}, resolved.Action, "refused", "authorize the missing Cloudflare scopes ("+strings.Join(resolved.missingScopes, ", ")+") and retry", cloudflareOutcome{}),
+				fmt.Errorf("Cloudflare session is still missing required permissions (%s)", strings.Join(resolved.missingScopes, ", ")) //nolint:staticcheck // Cloudflare is a proper name.
+		}
+		return resolved, cloudflareFailureOutcome(cloudflareOutcome{}, "incomplete", "incomplete", "", cloudflareOutcome{}), errors.New(resolved.incompleteReason)
+	}
+	resolved.authorizedAdditional = true
+	return resolved, cloudflareOutcome{}, nil
+}
+
 func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudflarePlan, f cloudflareFlags, out, errout io.Writer) (cloudflareOutcome, error) {
 	if target.agent == nil {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), errors.New("agent target required")
 	}
 	if plan.preparation != nil {
 		return cloudflareOutcome{State: "incomplete", Action: "prepare_manifest"}, nil
+	}
+	if plan.incomplete && plan.additionalConsent {
+		if f.session == nil {
+			mgr, err := f.sessionManager()
+			if err != nil {
+				return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
+			}
+			f.session = mgr
+		}
+		var authOutcome cloudflareOutcome
+		var err error
+		plan, authOutcome, err = authorizeAndResolveCloudflarePlan(ctx, target, plan, f, out, errout)
+		if err != nil {
+			return authOutcome, err
+		}
 	}
 	if plan.incomplete {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, "incomplete", "incomplete", "", cloudflareOutcome{}), errors.New(plan.incompleteReason)
@@ -138,7 +197,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 			fmt.Fprintf(out, "\nMigrating existing manual secret %s to a managed Cloudflare credential leaves the external token at Cloudflare untouched and makes no ingress changes.\n", plan.SecretName)
 			prompt = fmt.Sprintf("Migrate %s to a managed Cloudflare credential? [y/N] ", plan.SecretName)
 		case "replace":
-			if plan.additionalConsent {
+			if plan.additionalConsent || plan.authorizedAdditional {
 				prompt = "Update the managed credential? [y/N] "
 			} else {
 				prompt = fmt.Sprintf("Replace managed Cloudflare credential %s and retire it after verification? [y/N] ", target.status.Current.ID)

@@ -1679,8 +1679,11 @@ apps:
 		if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
 			t.Fatalf("decode preview JSON: %v\n%s", err, out.String())
 		}
-		if !preview.CloudflareAccess || !preview.AdditionalConsent || preview.CredentialPolicy == nil || !preview.CredentialPolicy.HasAccessPermissions(cftestDefaultAccessGroups()) {
-			t.Fatalf("expected Access-capable preview requiring additional consent, got %+v", preview)
+		if !preview.CloudflareAccess || !preview.AdditionalConsent || !preview.Incomplete || preview.CredentialPolicy != nil ||
+			!slices.Contains(preview.MissingScopes, "access.write") || !slices.Contains(preview.MissingScopes, "access-acct.write") ||
+			!slices.Contains(preview.AddedPermissions, "Access: Apps and Policies Write (account)") ||
+			!slices.Contains(preview.AddedPermissions, "Access: Organizations, Identity Providers, and Groups Write (account)") {
+			t.Fatalf("expected Access-capable incomplete preview requiring additional consent, got %+v", preview)
 		}
 		if len(agent.secretPosts) != 0 || countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 {
 			t.Fatalf("dry-run mutated agent or Cloudflare tokens")
@@ -1731,8 +1734,10 @@ apps:
 		if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
 			t.Fatalf("decode preview JSON: %v\n%s", err, out.String())
 		}
-		if !preview.CloudflareAccess || preview.CredentialPolicy == nil || !preview.CredentialPolicy.HasAccessPermissions(cftestDefaultAccessGroups()) {
-			t.Fatalf("outstanding access dependency must retain both Access permissions in planned policy, got %+v", preview)
+		if !preview.CloudflareAccess || !preview.AdditionalConsent || !preview.Incomplete || preview.CredentialPolicy != nil ||
+			!slices.Contains(preview.AddedPermissions, "Access: Apps and Policies Write (account)") ||
+			!slices.Contains(preview.AddedPermissions, "Access: Organizations, Identity Providers, and Groups Write (account)") {
+			t.Fatalf("outstanding access dependency must retain both Access permissions in connect preview, got %+v", preview)
 		}
 		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
 			t.Fatalf("dry-run mutated provider or agent")
@@ -1770,7 +1775,15 @@ apps:
 
 	t.Run("missing_required_group_refuses_dry_run_and_real_connect_without_creating_token", func(t *testing.T) {
 		agent := newFakeConnectAgent(t, "shop", "prod")
-		cfg, fake, _ := connectFixture(t, agent, accessManifest, func(f *cftest.OAuthFake) {
+		t.Setenv("KEDGR_ENV", "")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		dir := writeManifestFixture(t, t.TempDir(), accessManifest, nil)
+		if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+			t.Fatal(err)
+		}
+		scopes, _ := cfoauth.ProfileScopes("dns")
+		scopes = append(scopes, cfoauth.ScopeAccessWrite, cfoauth.ScopeAccessAcctWrite)
+		fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
 			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
 			f.SetPermissionGroups("acct-shop", []cftest.PermissionGroup{
 				{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(true)},
@@ -1781,6 +1794,7 @@ apps:
 				{ID: cftest.AccessOrganizationsWriteGroupID, Name: "Access: Organizations, Identity Providers, and Groups Write", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(true)},
 			})
 		})
+		t.Chdir(t.TempDir())
 		for _, tc := range []struct {
 			name string
 			args []string

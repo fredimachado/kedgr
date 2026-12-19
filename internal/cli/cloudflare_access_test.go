@@ -340,15 +340,17 @@ func TestCloudflareAccessIncrementalConsentOnce(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("declined upgrade exit=%d, want 1", code)
 	}
-	if seenPrompt != "Update the managed credential? [y/N] " {
-		t.Fatalf("upgrade prompt = %q, want %q", seenPrompt, "Update the managed credential? [y/N] ")
+	if seenPrompt != "Authorize additional Cloudflare permissions? [y/N] " {
+		t.Fatalf("upgrade prompt = %q, want %q", seenPrompt, "Authorize additional Cloudflare permissions? [y/N] ")
 	}
 	if browserOpens.Load() != 0 {
 		t.Fatalf("declined upgrade opened browser")
 	}
 
-	// 4. Accepting consent authorizes ONCE with access.write + access-acct.write, replaces token, and retires old token.
+	// 4. Accepting consent authorizes ONCE with access.write + access-acct.write, resolves full catalog, confirms update, replaces token, and retires old token.
+	var upgradePrompts []string
 	cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, want string) (bool, error) {
+		upgradePrompts = append(upgradePrompts, prompt)
 		return true, nil
 	}
 	beforeUpgradeCalls := len(fake.Calls())
@@ -357,6 +359,10 @@ func TestCloudflareAccessIncrementalConsentOnce(t *testing.T) {
 	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
 	if code != 0 || errs.Len() != 0 {
 		t.Fatalf("confirmed upgrade exit=%d err=%q out=%q", code, errs.String(), out.String())
+	}
+	wantPrompts := []string{"Authorize additional Cloudflare permissions? [y/N] ", "Update the managed credential? [y/N] "}
+	if !slices.Equal(upgradePrompts, wantPrompts) {
+		t.Fatalf("upgrade prompts = %q, want %q", upgradePrompts, wantPrompts)
 	}
 	if browserOpens.Load() != 1 {
 		t.Fatalf("expected exactly 1 browser authorization for incremental consent, got %d", browserOpens.Load())
@@ -1054,6 +1060,32 @@ func TestCloudflareRotateAccessFromStandardSessionWithoutCheckout(t *testing.T) 
 		}
 	})
 
+	t.Run("declining interactive rotate consent opens no browser and changes nothing", func(t *testing.T) {
+		agent, cfg, fake, oldTokenID, _, browserOpens := setup(t)
+		t.Setenv("CI", "")
+		prevTTY := cloudflareIsTTY
+		cloudflareIsTTY = func(any) bool { return true }
+		t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
+		origConfirm := cloudflareConfirmFunc
+		var seenPrompt string
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, _ string) (bool, error) {
+			seenPrompt = prompt
+			return false, nil
+		}
+		t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+		if code != 1 || seenPrompt != "Authorize additional Cloudflare permissions? [y/N] " {
+			t.Fatalf("declined rotate exit=%d prompt=%q err=%q", code, seenPrompt, errs.String())
+		}
+		if browserOpens.Load() != 0 || countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 || agent.credential.Current.ID != oldTokenID {
+			t.Fatalf("declined rotate mutated state: browsers=%d posts=%d", browserOpens.Load(), len(agent.secretPosts))
+		}
+	})
+
 	t.Run("interactive rotate authorizes Access scopes once and rotates without checkout", func(t *testing.T) {
 		agent, cfg, fake, oldTokenID, authURLCh, browserOpens := setup(t)
 		t.Setenv("CI", "")
@@ -1062,7 +1094,9 @@ func TestCloudflareRotateAccessFromStandardSessionWithoutCheckout(t *testing.T) 
 		t.Cleanup(func() { cloudflareIsTTY = prevTTY })
 
 		origConfirm := cloudflareConfirmFunc
+		var rotatePrompts []string
 		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, want string) (bool, error) {
+			rotatePrompts = append(rotatePrompts, prompt)
 			return true, nil
 		}
 		t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
@@ -1072,6 +1106,9 @@ func TestCloudflareRotateAccessFromStandardSessionWithoutCheckout(t *testing.T) 
 		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
 		if code != 0 || errs.Len() != 0 {
 			t.Fatalf("interactive rotate exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if len(rotatePrompts) != 2 || rotatePrompts[0] != "Authorize additional Cloudflare permissions? [y/N] " || !strings.HasPrefix(rotatePrompts[1], "Create replacement credential and retire ") {
+			t.Fatalf("rotate prompts = %q, want incremental auth consent followed by replacement confirmation", rotatePrompts)
 		}
 		if !strings.Contains(out.String(), "Additional Cloudflare consent is required.") {
 			t.Fatalf("interactive rotate output missing incremental consent notice:\n%s", out.String())
@@ -1419,7 +1456,8 @@ func TestCloudflareStatusDerivesAccessRequiredFromManifest(t *testing.T) {
 			t.Fatal(err)
 		}
 		const curTokID = "00000000000000000000000000000091"
-		setupCloudflareOAuthFixture(t, dnsScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		accessScopes := append(slices.Clone(dnsScopes), cfoauth.ScopeAccessWrite, cfoauth.ScopeAccessAcctWrite)
+		setupCloudflareOAuthFixture(t, accessScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
 			acct := f.AddAccount("acct-shop", "Shop")
 			acct.AddZone("example.com")
 			if _, ok := f.SeedAccountToken(cftest.SeedTokenFixture{
@@ -1537,6 +1575,285 @@ func TestCloudflareStatusDerivesAccessRequiredFromManifest(t *testing.T) {
 		}
 		if _, ok := raw["access_required"]; ok {
 			t.Fatalf("unlinked status without manifest must omit access_required, got %v\n%s", raw["access_required"], out.String())
+		}
+	})
+}
+
+func TestCloudflareAccessScopesBeforePolicy(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	t.Setenv("CI", "")
+
+	stdScopes, _ := cfoauth.ProfileScopes("dns")
+	allScopes := append(slices.Clone(stdScopes), cfoauth.ScopeAccessWrite, cfoauth.ScopeAccessAcctWrite)
+
+	installFakeBrowser := func(t *testing.T, fake *cftest.OAuthFake, authURLCh chan string, browserOpens *atomic.Int32) {
+		t.Helper()
+		origBrowser := cloudflareBrowserOpener
+		cloudflareBrowserOpener = func(_ context.Context, link string) error {
+			browserOpens.Add(1)
+			go func() {
+				hc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+				r1, err := hc.Get(link)
+				if err != nil {
+					t.Errorf("start URL: %v", err)
+					return
+				}
+				r1.Body.Close()
+				authURL := r1.Header.Get("Location")
+				authURLCh <- authURL
+				parsed, err := url.Parse(authURL)
+				if err != nil {
+					t.Errorf("parse auth URL %q: %v", authURL, err)
+					return
+				}
+				reqScopes := strings.Fields(parsed.Query().Get("scope"))
+				fake.Configure(cftest.OAuthConfig{
+					ClientID:    parsed.Query().Get("client_id"),
+					GrantID:     "grant-access-upgraded",
+					RedirectURI: parsed.Query().Get("redirect_uri"),
+					Scopes:      reqScopes,
+					Accounts:    []string{"acct-shop"},
+					ExpiresIn:   3600,
+				})
+				r2, err := hc.Get(authURL)
+				if err != nil {
+					t.Errorf("authorize URL: %v", err)
+					return
+				}
+				r2.Body.Close()
+				r3, err := http.Get(r2.Header.Get("Location"))
+				if err != nil {
+					t.Errorf("callback URL: %v", err)
+					return
+				}
+				r3.Body.Close()
+			}()
+			return nil
+		}
+		t.Cleanup(func() { cloudflareBrowserOpener = origBrowser })
+	}
+
+	t.Run("fresh_access_env_dry_run_reports_incomplete_plan_without_policy_error", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		dir := writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+			t.Fatal(err)
+		}
+		fake, _ := setupCloudflareOAuthFixture(t, stdScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		beforeCalls := len(fake.Calls())
+
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("dry-run text exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		text := out.String()
+		for _, want := range []string{
+			"Access Apps and Policies Edit",
+			"Access Organizations, Identity Providers, and Groups Edit",
+			"Cloudflare Tunnel Write",
+			"DNS Write",
+			"Zone Read",
+			"access.write",
+			"access-acct.write",
+			"resolved after authorization",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("dry-run text missing %q:\n%s", want, text)
+			}
+		}
+
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("dry-run JSON exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		var preview cloudflareConnectPreview
+		if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
+			t.Fatalf("decode JSON preview: %v\n%s", err, out.String())
+		}
+		if !preview.Incomplete || !preview.AdditionalConsent || !preview.CloudflareAccess || preview.PlannedAction != "create" {
+			t.Fatalf("unexpected dry-run JSON preview: %+v", preview)
+		}
+		if preview.CredentialPolicy != nil {
+			t.Fatalf("incomplete dry-run must not invent credential_policy before authorization: %+v", preview.CredentialPolicy)
+		}
+		if !slices.Contains(preview.MissingScopes, "access.write") || !slices.Contains(preview.MissingScopes, "access-acct.write") {
+			t.Fatalf("missing_scopes = %v, want access.write and access-acct.write", preview.MissingScopes)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "permission_groups") != 0 || countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 {
+			t.Fatalf("dry-run with missing scopes must not call permission_groups or tokens_create")
+		}
+	})
+
+	t.Run("fresh_access_env_interactive_connect_authorizes_then_resolves_and_creates", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		dir := writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+			t.Fatal(err)
+		}
+		fake, _ := setupCloudflareOAuthFixture(t, stdScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		var browserOpens atomic.Int32
+		authURLCh := make(chan string, 2)
+		installFakeBrowser(t, fake, authURLCh, &browserOpens)
+
+		prevTTY := cloudflareIsTTY
+		cloudflareIsTTY = func(any) bool { return true }
+		t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
+		origConfirm := cloudflareConfirmFunc
+		var prompts []string
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, _ string) (bool, error) {
+			prompts = append(prompts, prompt)
+			return true, nil
+		}
+		t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("interactive connect exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if browserOpens.Load() != 1 {
+			t.Fatalf("browser opens = %d, want 1", browserOpens.Load())
+		}
+		if len(prompts) != 2 {
+			t.Fatalf("prompts = %q, want consent before auth plus create confirmation after policy resolution", prompts)
+		}
+		if agent.credential.Current == nil || !agent.credential.Current.AccessPermissions || !agent.credential.Current.Policy.HasAccessPermissions(cftestDefaultAccessGroups()) {
+			t.Fatalf("expected Access-capable credential installed, got %+v", agent.credential)
+		}
+	})
+
+	t.Run("fresh_access_env_declined_consent_opens_no_browser_and_changes_nothing", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		dir := writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+			t.Fatal(err)
+		}
+		fake, _ := setupCloudflareOAuthFixture(t, stdScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		var browserOpens atomic.Int32
+		authURLCh := make(chan string, 2)
+		installFakeBrowser(t, fake, authURLCh, &browserOpens)
+
+		prevTTY := cloudflareIsTTY
+		cloudflareIsTTY = func(any) bool { return true }
+		t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
+		origConfirm := cloudflareConfirmFunc
+		var prompted bool
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, _ string) (bool, error) {
+			prompted = true
+			if prompt != "Authorize additional Cloudflare permissions? [y/N] " {
+				t.Errorf("unexpected prompt %q", prompt)
+			}
+			return false, nil
+		}
+		t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+		if code != 1 || !prompted || !strings.Contains(errs.String(), "cancelled") {
+			t.Fatalf("declined connect exit=%d prompted=%t err=%q", code, prompted, errs.String())
+		}
+		if browserOpens.Load() != 0 || countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
+			t.Fatalf("declined consent mutated state: browsers=%d posts=%d", browserOpens.Load(), len(agent.secretPosts))
+		}
+	})
+
+	t.Run("session_with_access_scopes_already_present_needs_no_reauthorization", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		dir := writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+			t.Fatal(err)
+		}
+		fake, _ := setupCloudflareOAuthFixture(t, allScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		var browserOpens atomic.Int32
+		authURLCh := make(chan string, 2)
+		installFakeBrowser(t, fake, authURLCh, &browserOpens)
+
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("already-scoped connect exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if browserOpens.Load() != 0 {
+			t.Fatalf("already-scoped session opened browser %d time(s)", browserOpens.Load())
+		}
+		if agent.credential.Current == nil || !agent.credential.Current.AccessPermissions || !agent.credential.Current.Policy.HasAccessPermissions(cftestDefaultAccessGroups()) {
+			t.Fatalf("expected Access-capable credential installed, got %+v", agent.credential)
+		}
+	})
+
+	t.Run("secret_guide_offer_authorizes_access_scopes_and_installs", func(t *testing.T) {
+		f := newCloudflareGuideFixture(t, true)
+		f.dir = writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
+		authURLCh := make(chan string, 2)
+		installFakeBrowser(t, f.fake, authURLCh, &f.browsers)
+
+		var prompts []string
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, _ string) (bool, error) {
+			prompts = append(prompts, prompt)
+			return true, nil
+		}
+		fakeTerminalLines(t, "1")
+		code, out, errs := f.run()
+		if code != 0 {
+			t.Fatalf("secret guide with Access manifest exit=%d out=%q err=%q", code, out, errs)
+		}
+		if f.browsers.Load() != 1 || len(prompts) != 2 {
+			t.Fatalf("expected 1 browser auth and 2 consent prompts, got browsers=%d prompts=%q", f.browsers.Load(), prompts)
+		}
+		if f.agent.credential.Current == nil || !f.agent.credential.Current.AccessPermissions || !f.agent.credential.Current.Policy.HasAccessPermissions(cftestDefaultAccessGroups()) {
+			t.Fatalf("expected Access-capable credential installed via secret guide, got %+v", f.agent.credential)
+		}
+	})
+
+	t.Run("setup_offer_authorizes_access_scopes_and_installs", func(t *testing.T) {
+		f := newSetupCloudflareReportFixture(t, true)
+		f.guide.dir = writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
+		f.flags.dir = f.guide.dir
+		m, err := manifest.Load(f.guide.dir, "prod")
+		if err != nil {
+			t.Fatal(err)
+		}
+		from, err := setupSettings(f.guide.dir, "prod", "", "", false, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.from = from
+		authURLCh := make(chan string, 2)
+		installFakeBrowser(t, f.guide.fake, authURLCh, &f.guide.browsers)
+
+		var prompts []string
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, _ string) (bool, error) {
+			prompts = append(prompts, prompt)
+			return true, nil
+		}
+		fakeTerminalLines(t, "1")
+		code, out, errs := f.run()
+		if code != 0 {
+			t.Fatalf("setup offer with Access manifest exit=%d out=%q err=%q", code, out, errs)
+		}
+		if f.guide.browsers.Load() != 1 || len(prompts) != 2 {
+			t.Fatalf("expected 1 browser auth and 2 consent prompts, got browsers=%d prompts=%q\nout=%s\nerr=%s", f.guide.browsers.Load(), prompts, out, errs)
+		}
+		if f.guide.agent.credential.Current == nil || !f.guide.agent.credential.Current.AccessPermissions || !f.guide.agent.credential.Current.Policy.HasAccessPermissions(cftestDefaultAccessGroups()) {
+			t.Fatalf("expected Access-capable credential installed via setup offer, got %+v\nout=%s\nerr=%s", f.guide.agent.credential, out, errs)
 		}
 	})
 }
