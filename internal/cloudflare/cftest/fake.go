@@ -13,8 +13,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"kedgr/internal/cloudflare"
+	"kedgr/internal/strictjson"
 )
 
 const (
@@ -464,11 +466,9 @@ func (f *Fake) tunnelCollection(w http.ResponseWriter, r *http.Request) {
 			writeFailure(w, http.StatusBadRequest, 1001, "Tunnel name required")
 			return
 		}
-		for _, t := range f.tunnels {
-			if t.Name == body.Name && t.DeletedAt == nil {
-				writeFailure(w, http.StatusConflict, 1013, "A tunnel with this name already exists")
-				return
-			}
+		if f.tunnelNameTaken(body.Name, "") {
+			writeFailure(w, http.StatusConflict, 1013, "A tunnel with this name already exists")
+			return
 		}
 		t := f.tunnels[f.addTunnel(body.Name, body.ConfigSrc == "cloudflare")]
 		f.note(r, "tunnel_create", body.Name)
@@ -476,6 +476,16 @@ func (f *Fake) tunnelCollection(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeMethodNotAllowed(w)
 	}
+}
+
+// tunnelNameTaken checks live names while the caller holds f.mu.
+func (f *Fake) tunnelNameTaken(name, exceptID string) bool {
+	for id, t := range f.tunnels {
+		if id != exceptID && t.Name == name && t.DeletedAt == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *Fake) tunnel(w http.ResponseWriter, r *http.Request, id string) {
@@ -486,6 +496,27 @@ func (f *Fake) tunnel(w http.ResponseWriter, r *http.Request, id string) {
 			writeNotFound(w)
 			return
 		}
+		writeResult(w, t)
+	case http.MethodPatch:
+		if !ok || t.DeletedAt != nil {
+			writeNotFound(w)
+			return
+		}
+		var body struct {
+			Name string `json:"name"`
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+		if err != nil || !utf8.Valid(raw) || strictjson.Unmarshal(raw, &body) != nil || body.Name == "" {
+			writeFailure(w, http.StatusBadRequest, 1001, "Bad request body")
+			return
+		}
+		if f.tunnelNameTaken(body.Name, id) {
+			writeFailure(w, http.StatusConflict, 1013, "A tunnel with this name already exists")
+			return
+		}
+		t.Name = body.Name
+		f.tunnels[id] = t
+		f.note(r, "tunnel_rename", id)
 		writeResult(w, t)
 	case http.MethodDelete:
 		if !ok || t.DeletedAt != nil {

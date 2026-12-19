@@ -334,6 +334,21 @@ func (c *Client) CreateTunnel(ctx context.Context, accountID, name string) (Tunn
 	return t, err
 }
 
+// RenameTunnel changes only the name of the tunnel identified by id.
+func (c *Client) RenameTunnel(ctx context.Context, accountID, id, name string) error {
+	body := struct {
+		Name string `json:"name"`
+	}{Name: name}
+	var updated Tunnel
+	if err := c.call(ctx, http.MethodPatch, tunnelPath(accountID, id), nil, body, &updated); err != nil {
+		return err
+	}
+	if updated.ID != id || updated.Name != name {
+		return errInvalidResult
+	}
+	return nil
+}
+
 // GetTunnel returns one tunnel by id.
 func (c *Client) GetTunnel(ctx context.Context, accountID, id string) (Tunnel, error) {
 	var t Tunnel
