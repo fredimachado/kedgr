@@ -5,61 +5,35 @@ from collections import defaultdict
 from pathlib import Path
 import json
 import re
-import shlex
 import sys
 from textwrap import dedent
 
 
 def early_readers(source):
+    """Scan quoted text, substitutions, and heredoc bodies as code, accepting false positives that must be rewritten."""
     pending = ""
     start = 1
-    heredocs = []
     for number, line in enumerate(source.splitlines(), 1):
-        if heredocs:
-            delimiter, strip_tabs = heredocs[0]
-            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
-                heredocs.pop(0)
+        if line.lstrip().startswith("#"):
             continue
+        # Keep obvious quoted spans intact when removing whitespace-prefixed comments.
+        line = re.sub(r'''('[^']*'|"(?:\\.|[^"\\])*")|(?<=\s)\#.*''',
+                      lambda match: match[1] or "", line).rstrip()
         if not pending:
             start = number
+        if line.endswith("\\"):
+            pending += line[:-1] + " "
+            continue
         pending += line
-        # Preserve quoted words and operators; comments must go before continuation checks.
-        lexer = shlex.shlex(pending.replace("\\\n", " "), posix=False, punctuation_chars="|&;()<>")
-        lexer.whitespace_split = True
-        try:
-            words = list(lexer)
-        except ValueError:
-            pending += "\n"
+        if re.search(r"(?<!\|)\|&?\s*$", pending):
+            pending += " "
             continue
-        if words and words[-1] in ("|", "|&", "||", "&&", "\\"):
-            pending += "\n"
-            continue
-        pending = ""
-        for index, word in enumerate(words[:-1]):
-            if word == "<<":
-                delimiter = words[index + 1]
-                strip_tabs = delimiter.startswith("-")
-                heredocs.append((delimiter.lstrip("-").strip("'\""), strip_tabs))
-            if word not in ("|", "|&"):
-                continue
-            command = words[index + 1]
-            if command == "head":
+        for match in re.finditer(r"(?<!\|)\|&?\s*(head\b|grep\b(?P<args>.*?)(?=\||;|&&|$))", pending):
+            if match[1] == "head" or re.search(
+                r"(?<![\w-])-(?:[A-Za-z]*[qm]|-(?:quiet|silent|max-count)\b)", match["args"]
+            ):
                 yield start
-            elif command == "grep":
-                skip_argument = False
-                for argument in words[index + 2:]:
-                    if argument in ("|", "|&", ";", "&", "&&", "||") or not argument.strip("()"):
-                        break
-                    if skip_argument:
-                        skip_argument = False
-                        continue
-                    if argument == "--":
-                        break
-                    if argument in ("-e", "-f", "--regexp", "--file"):
-                        skip_argument = True
-                    elif re.match(r"-(?:[A-Za-z]*[qm]|-(?:quiet|silent|max-count)(?:=|$))", argument):
-                        yield start
-                        break
+        pending = ""
 
 
 assert list(early_readers("printf x | grep -Fxq x\nprintf x | grep -m 1 x\nprintf x | head -1")) == [1, 2, 3]
@@ -68,8 +42,12 @@ assert list(early_readers("printf x |\n  # reader\n  grep -qx x")) == [1]
 assert list(early_readers("seq 1000000 |& grep -q 1")) == [1]
 assert list(early_readers("seq 1000000 | # reader\n  head -1")) == [1]
 assert list(early_readers("seq 1000000 | grep -e running -q")) == [1]
-assert not list(early_readers('grep -E "error|head" file'))
-assert not list(early_readers("cat <<'TEXT'\nexample | head -1\nTEXT"))
+assert list(early_readers('printf x | grep -e "x # y" -q')) == [1]
+assert list(early_readers('expect_eq count 1 "$(seq 1000000 | head -1)"')) == [1]
+assert list(early_readers('echo "$(cat "$file")"\nseq 1000000 | head -1')) == [2]
+assert list(early_readers('pattern="error|head -1"')) == [1]
+assert list(early_readers('grep -E "error|head" file')) == [1]
+assert list(early_readers("cat <<'TEXT'\nexample | head -1\nTEXT")) == [2]
 assert list(early_readers("printf x | \\\n  grep -Eq x\nprintf x | grep --max-count=1 x")) == [1, 3]
 
 
