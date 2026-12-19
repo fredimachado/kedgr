@@ -76,3 +76,11 @@
 - Size a TUI scenario's terminal from what it lists, with a floor and a cap.
   Other runs on a shared daemon add their containers to the Server tab, and a
   fixed height can push the scenario's own rows out of view.
+- A change to an interactive prompt or menu runs every scenario that drives
+  it through `test/tuidriver`, or adds the `full-e2e` label to the ready
+  pull request. Without that label, CI on a ready pull request runs only the
+  smoke scenarios, so a broken prompt step can first fail in the nightly run.
+  The driver drops an inherited `CI` from the program it starts, so a step
+  behaves the same locally and in CI. A step that needs CI behaviour sets it
+  with `--env CI=true`.
+  `TestDriveChildDoesNotInheritCI` checks this.

@@ -23,6 +23,10 @@
   `docs/spec-v1.md` on `main` every day, one page per heading. Renaming or
   renumbering a `##` or `###` heading, or an anchor a link points to, breaks
   the site build until berthy-web's split map is updated.
+- Check each documented guarantee, flag and refusal against the code path
+  that implements it, not against the plan or the help text. Say what a flag
+  does rather than what it is meant to prevent, and quote a prompt from its
+  format string with placeholders for the values.
 
 ## Real services
 
