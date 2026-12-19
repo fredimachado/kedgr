@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1854,6 +1855,254 @@ func TestCloudflareAccessScopesBeforePolicy(t *testing.T) {
 		}
 		if f.guide.agent.credential.Current == nil || !f.guide.agent.credential.Current.AccessPermissions || !f.guide.agent.credential.Current.Policy.HasAccessPermissions(cftestDefaultAccessGroups()) {
 			t.Fatalf("expected Access-capable credential installed via setup offer, got %+v\nout=%s\nerr=%s", f.guide.agent.credential, out, errs)
+		}
+	})
+}
+
+func TestCloudflareAccessConfirmShowsResolvedPreviewBeforeIssuance(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	t.Setenv("CI", "")
+
+	stdScopes, _ := cfoauth.ProfileScopes("dns")
+
+	installBrowser := func(t *testing.T, fake *cftest.OAuthFake, browserOpens *atomic.Int32) {
+		t.Helper()
+		origBrowser := cloudflareBrowserOpener
+		cloudflareBrowserOpener = func(_ context.Context, link string) error {
+			browserOpens.Add(1)
+			go func() {
+				hc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+				r1, err := hc.Get(link)
+				if err != nil {
+					t.Errorf("start URL: %v", err)
+					return
+				}
+				r1.Body.Close()
+				authURL := r1.Header.Get("Location")
+				parsed, err := url.Parse(authURL)
+				if err != nil {
+					t.Errorf("parse auth URL: %v", err)
+					return
+				}
+				fake.Configure(cftest.OAuthConfig{
+					ClientID:    parsed.Query().Get("client_id"),
+					GrantID:     "grant-confirm-upgraded",
+					RedirectURI: parsed.Query().Get("redirect_uri"),
+					Scopes:      strings.Fields(parsed.Query().Get("scope")),
+					Accounts:    []string{"acct-shop"},
+					ExpiresIn:   3600,
+				})
+				r2, err := hc.Get(authURL)
+				if err != nil {
+					t.Errorf("authorize URL: %v", err)
+					return
+				}
+				r2.Body.Close()
+				r3, err := http.Get(r2.Header.Get("Location"))
+				if err != nil {
+					t.Errorf("callback URL: %v", err)
+					return
+				}
+				r3.Body.Close()
+			}()
+			return nil
+		}
+		t.Cleanup(func() { cloudflareBrowserOpener = origBrowser })
+	}
+
+	wrapAPIBeforeCreate := func(t *testing.T, out *bytes.Buffer, snapshot *string) {
+		t.Helper()
+		origRT, err := cloudflareRuntimeProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens") && *snapshot == "" {
+				*snapshot = out.String()
+			}
+			var body bytes.Buffer
+			_, _ = body.ReadFrom(r.Body)
+			upstream := strings.TrimSuffix(origRT.APIBase, "/client/v4") + r.URL.RequestURI()
+			req, _ := http.NewRequestWithContext(r.Context(), r.Method, upstream, bytes.NewReader(body.Bytes()))
+			req.Header = r.Header.Clone()
+			resp, rErr := http.DefaultClient.Do(req)
+			if rErr != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+		}))
+		t.Cleanup(proxy.Close)
+		prevRT := cloudflareRuntimeProvider
+		cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+			rt := origRT
+			rt.APIBase = proxy.URL + "/client/v4"
+			return rt, nil
+		}
+		t.Cleanup(func() { cloudflareRuntimeProvider = prevRT })
+	}
+
+	t.Run("connect_with_confirm_displays_resolved_policy_before_token_create", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		dir := writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+			t.Fatal(err)
+		}
+		fake, _ := setupCloudflareOAuthFixture(t, stdScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		var browserOpens atomic.Int32
+		installBrowser(t, fake, &browserOpens)
+
+		prevTTY := cloudflareIsTTY
+		cloudflareIsTTY = func(any) bool { return true }
+		t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
+		origConfirm := cloudflareConfirmFunc
+		var prompts []string
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, _ string) (bool, error) {
+			prompts = append(prompts, prompt)
+			return true, nil
+		}
+		t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+
+		var out, errs bytes.Buffer
+		var beforeCreate string
+		wrapAPIBeforeCreate(t, &out, &beforeCreate)
+
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("connect --confirm exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if browserOpens.Load() != 1 || !slices.Equal(prompts, []string{"Authorize additional Cloudflare permissions? [y/N] "}) {
+			t.Fatalf("expected 1 browser auth and 1 auth consent prompt (--confirm preserves target confirmation), got browsers=%d prompts=%q", browserOpens.Load(), prompts)
+		}
+		authIdx := strings.Index(beforeCreate, "Opening your browser to authorize additional Cloudflare permissions.")
+		resolvedIdx := strings.Index(beforeCreate, "Action        Create a dedicated Cloudflare credential")
+		if authIdx < 0 || resolvedIdx < 0 || resolvedIdx <= authIdx {
+			t.Fatalf("expected resolved policy preview after incremental authorization and before POST /tokens:\n%s", beforeCreate)
+		}
+		if !strings.Contains(beforeCreate[authIdx:], "No scheduled expiry") || !strings.Contains(beforeCreate[authIdx:], "Access Apps and Policies Edit") {
+			t.Fatalf("resolved preview before POST /tokens missing expiry or Access permissions:\n%s", beforeCreate[authIdx:])
+		}
+	})
+
+	t.Run("rotate_with_confirm_displays_resolved_policy_before_token_create", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		t.Chdir(t.TempDir())
+
+		var zoneID string
+		fake, _ := setupCloudflareOAuthFixture(t, stdScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			zoneID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		accessPolicy, err := cloudflare.ResolvePolicy("acct-shop", cloudflare.Requirements{
+			DNS:     true,
+			Access:  true,
+			ZoneIDs: []string{zoneID},
+		}, cftestDefaultAccessGroups())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const oldTokenID = "00000000000000000000000000000097"
+		if _, ok := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID:     "acct-shop",
+			ID:            oldTokenID,
+			Name:          "kedgr-shop-prod-orig",
+			Status:        "active",
+			ProvisionerID: "000000000000000000000000000000a1",
+			Policies: []cftest.TokenPolicy{
+				{
+					Effect:    "allow",
+					Resources: map[string]string{"com.cloudflare.api.account.acct-shop": "*"},
+					PermissionGroups: []cftest.PermissionGroup{
+						{ID: cftest.TunnelWriteGroupID},
+						{ID: cftest.AccessAccountWriteGroupID},
+						{ID: cftest.AccessOrganizationsWriteGroupID},
+					},
+				},
+				{
+					Effect:    "allow",
+					Resources: map[string]string{"com.cloudflare.api.account.zone." + zoneID: "*"},
+					PermissionGroups: []cftest.PermissionGroup{
+						{ID: cftest.DNSWriteGroupID},
+						{ID: cftest.ZoneReadGroupID},
+					},
+				},
+			},
+		}); !ok {
+			t.Fatal("failed to seed existing Access token")
+		}
+		agent.credential.Mode = "managed"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.AppliedAccountID = "acct-shop"
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = "att-rot-confirm-1"
+		agent.credential.RequiredZoneIDs = []string{zoneID}
+		agent.credential.AccessOutstanding = true
+		agent.credential.Dependencies = []string{"access", "ingress"}
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID:                oldTokenID,
+			Name:              "kedgr-shop-prod-orig",
+			AccountID:         "acct-shop",
+			ClientID:          "000000000000000000000000000000a1",
+			ZoneIDs:           []string{zoneID},
+			AccessPermissions: true,
+			Policy:            accessPolicy,
+			CreatedAt:         time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: oldTokenID, State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			{Kind: "access_organizations", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_apps", ResourceID: "acct-shop", State: "ok"},
+		}
+
+		var browserOpens atomic.Int32
+		installBrowser(t, fake, &browserOpens)
+
+		prevTTY := cloudflareIsTTY
+		cloudflareIsTTY = func(any) bool { return true }
+		t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
+		origConfirm := cloudflareConfirmFunc
+		var prompts []string
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, _ string) (bool, error) {
+			prompts = append(prompts, prompt)
+			return true, nil
+		}
+		t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+
+		var out, errs bytes.Buffer
+		var beforeCreate string
+		wrapAPIBeforeCreate(t, &out, &beforeCreate)
+
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("rotate --confirm exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if browserOpens.Load() != 1 || !slices.Equal(prompts, []string{"Authorize additional Cloudflare permissions? [y/N] "}) {
+			t.Fatalf("expected 1 browser auth and 1 auth consent prompt, got browsers=%d prompts=%q", browserOpens.Load(), prompts)
+		}
+		authIdx := strings.Index(beforeCreate, "Opening your browser to authorize additional Cloudflare permissions.")
+		if authIdx < 0 {
+			t.Fatalf("missing browser authorization line before POST /tokens:\n%s", beforeCreate)
+		}
+		afterAuth := beforeCreate[authIdx:]
+		for _, want := range []string{
+			"Expiry:   No scheduled expiry",
+			"Access: Apps and Policies Write (account)",
+			"Access: Organizations, Identity Providers, and Groups Write (account)",
+			"Cloudflare Tunnel Write (account)",
+		} {
+			if !strings.Contains(afterAuth, want) {
+				t.Fatalf("resolved rotation preview before POST /tokens missing %q:\n%s", want, afterAuth)
+			}
 		}
 	})
 }

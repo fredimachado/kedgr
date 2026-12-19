@@ -185,6 +185,9 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{}),
 				fmt.Errorf("--confirm does not match selected target %s", wantConfirm)
 		}
+		if plan.authorizedAdditional && !f.asJSON {
+			writeCloudflareConnectText(out, plan)
+		}
 	} else {
 		if f.asJSON {
 			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "unconfirmed", "pass --confirm "+wantConfirm, cloudflareOutcome{}),
