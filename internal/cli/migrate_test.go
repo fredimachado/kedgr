@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +19,8 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -263,9 +267,10 @@ type importAgent struct {
 	archive     []byte
 	failArchive bool
 	// answer is the import's last frame for what it received; nil reads it all and checks it.
-	answer   func(got []byte, end api.HandoffImportEnd) (session.Kind, string)
-	early    bool // the import fails at once and reads nothing more
-	received chan []byte
+	answer          func(got []byte, end api.HandoffImportEnd) (session.Kind, string)
+	early           bool // the import fails at once and drains the rest
+	earlyAfterFirst bool // the import reads one Stdin frame before failing and draining
+	received        chan []byte
 }
 
 func (a *importAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -285,9 +290,24 @@ func (a *importAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer conn.Close()
+		endImport := func() {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = io.Copy(io.Discard, brw.Reader) //nolint:errcheck // The client closing or session.End's deadline ends the drain.
+			}()
+			// session.End matches how the real agent ends an import: half-close and drain until the client closes.
+			session.End(conn, done)
+		}
 		conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + session.Upgrade + "\r\n\r\n")) //nolint:errcheck // The client reports a broken import.
-		if a.early {
+		if a.early || a.earlyAfterFirst {
+			if a.earlyAfterFirst {
+				if _, _, err := session.ReadFrame(brw.Reader); err != nil {
+					return
+				}
+			}
 			session.WriteFrame(conn, session.Failure, []byte("the volume is not empty on the new server")) //nolint:errcheck // As above.
+			endImport()
 			return
 		}
 		var got []byte
@@ -309,6 +329,7 @@ func (a *importAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			session.WriteFrame(conn, kind, []byte(text)) //nolint:errcheck // As above.
 			a.received <- got
+			endImport()
 			return
 		}
 	}
@@ -357,6 +378,180 @@ func TestCopyVolume(t *testing.T) {
 		var refusal *handoffRefusal
 		if err := run(t, a); !errors.As(err, &refusal) || refusal.text != "the volume is not empty on the new server" {
 			t.Fatalf("copy: %v", err)
+		}
+	})
+	t.Run("the target refuses mid-stream while the archive is sent", func(t *testing.T) {
+		// Reading the first Stdin frame ensures the 101 headers were consumed separately and streaming is underway.
+		a := &importAgent{archive: bytes.Repeat(archive, 64), earlyAfterFirst: true}
+		var refusal *handoffRefusal
+		if err := run(t, a); !errors.As(err, &refusal) || refusal.text != "the volume is not empty on the new server" {
+			t.Fatalf("copy: %v", err)
+		}
+	})
+}
+
+// writeFailThenReadConn is a stubbed net.Conn whose Write fails first and whose Read waits for that failure (and for
+// the sender goroutine to settle in synctest) before delivering a queued Failure frame. If the caller closed conn on
+// the write error, Read returns net.ErrClosed instead of the frame.
+type writeFailThenReadConn struct {
+	net.Conn
+	writeOnce   sync.Once
+	writeFailed chan struct{}
+	waitSettled func()
+	closed      atomic.Bool
+	reply       *bytes.Reader
+}
+
+func (c *writeFailThenReadConn) Write([]byte) (int, error) {
+	c.writeOnce.Do(func() { close(c.writeFailed) })
+	return 0, errors.New("write: connection reset by peer")
+}
+
+func (c *writeFailThenReadConn) Read(p []byte) (int, error) {
+	<-c.writeFailed
+	if c.waitSettled != nil {
+		c.waitSettled()
+	}
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.reply.Read(p)
+}
+
+func (c *writeFailThenReadConn) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+func (c *writeFailThenReadConn) SetReadDeadline(time.Time) error { return nil }
+
+// writeFailConn wraps a net.Conn so every Write fails while reads and deadlines use the underlying pipe.
+type writeFailConn struct {
+	net.Conn
+}
+
+func (c *writeFailConn) Write([]byte) (int, error) {
+	return 0, errors.New("write: connection reset by peer")
+}
+
+// After a target write failure, streamVolume leaves conn open to read a queued Failure frame, but bounds that read with
+// agentclient.StreamIdle so a silent target cannot hang the copy forever (review r1 F1).
+func TestStreamVolumeReadsFailureAfterWriteError(t *testing.T) {
+	t.Run("queued Failure", func(t *testing.T) {
+		var frameBuf bytes.Buffer
+		want := "the volume is not empty on the new server"
+		if err := session.WriteFrame(&frameBuf, session.Failure, []byte(want)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			conn := &writeFailThenReadConn{
+				writeFailed: make(chan struct{}),
+				waitSettled: synctest.Wait,
+				reply:       bytes.NewReader(frameBuf.Bytes()),
+			}
+			archive := io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), session.MaxPayload)))
+			start := time.Now()
+			err := streamVolume(ctx, cancel, conn, bufio.NewReader(conn), archive, "secret-token")
+			var refusal *handoffRefusal
+			if !errors.As(err, &refusal) || refusal.text != want {
+				t.Fatalf("streamVolume = %v, want refusal %q", err, want)
+			}
+			if elapsed := time.Since(start); elapsed != 0 {
+				t.Fatalf("streamVolume waited %v for a queued Failure, want 0", elapsed)
+			}
+		})
+	})
+	t.Run("silent target ends at StreamIdle", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer server.Close()
+			defer client.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			conn := &writeFailConn{Conn: client}
+			archive := io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), session.MaxPayload)))
+			start := time.Now()
+			done := make(chan error, 1)
+			go func() { done <- streamVolume(ctx, cancel, conn, bufio.NewReader(conn), archive, "secret-token") }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, errImportBroke) {
+					t.Fatalf("streamVolume = %v, want %v", err, errImportBroke)
+				}
+				if elapsed := time.Since(start); elapsed != agentclient.StreamIdle {
+					t.Fatalf("streamVolume ended after %v, want %v", elapsed, agentclient.StreamIdle)
+				}
+			case <-time.After(10 * agentclient.StreamIdle): // failure-only watchdog in fake time
+				cancel()
+				<-done
+				t.Fatalf("streamVolume outlived %v on a silent target", agentclient.StreamIdle)
+			}
+		})
+	})
+}
+
+type failingArchiveReader struct {
+	err error
+}
+
+func (r failingArchiveReader) Read([]byte) (int, error) { return 0, r.err }
+func (r failingArchiveReader) Close() error             { return nil }
+
+// When the source archive breaks off mid-stream, streamVolume closes conn (so the target does not wait for importIdle)
+// and reports the archive read failure instead of masking it with errImportBroke.
+func TestStreamVolumeReportsSourceArchiveError(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := streamVolume(ctx, cancel, client, bufio.NewReader(client), failingArchiveReader{err: errors.New("source stream broke")}, "secret-token")
+	if !errors.Is(err, errArchiveBroke) {
+		t.Fatalf("streamVolume = %v, want %v", err, errArchiveBroke)
+	}
+}
+
+// blockedArchiveReader blocks Read until Close is called, modeling a healthy source archive interrupted by cancel().
+type blockedArchiveReader struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newBlockedArchiveReader() *blockedArchiveReader {
+	return &blockedArchiveReader{closed: make(chan struct{})}
+}
+
+func (r *blockedArchiveReader) Read([]byte) (int, error) {
+	<-r.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (r *blockedArchiveReader) Close() error {
+	r.once.Do(func() { close(r.closed) })
+	return nil
+}
+
+// If the target disconnects without an answer while the sender is blocked reading the source, cancelling the source read
+// must not turn the target disconnect into errArchiveBroke (review r1 F2).
+func TestStreamVolumeTargetEOFWithBlockedSource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer server.Close()
+		defer client.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		archive := newBlockedArchiveReader()
+		defer archive.Close()
+		done := make(chan error, 1)
+		go func() { done <- streamVolume(ctx, cancel, client, bufio.NewReader(client), archive, "secret-token") }()
+		// Both goroutines are now durably blocked: sendArchive in archive.Read, importResult in client.Read.
+		synctest.Wait()
+		_ = server.Close() //nolint:errcheck // Closing simulates the target disconnecting without an answer.
+		err := <-done
+		if !errors.Is(err, errImportBroke) {
+			t.Fatalf("streamVolume = %v, want %v", err, errImportBroke)
 		}
 	})
 }

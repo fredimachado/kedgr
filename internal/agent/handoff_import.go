@@ -249,17 +249,17 @@ func (s *importStream) read() {
 			// An empty frame carries no archive byte: written to the pipe it would hand the restore a read of no byte and no
 			// error, and it would renew the frame deadline with no data (review S3-F4).
 			if len(payload) == 0 {
-				s.fail(errors.New("empty import frame"))
+				s.failAndDrain(errors.New("empty import frame"))
 				return
 			}
 			if _, err = s.out.Write(payload); err != nil {
-				s.fail(err)
+				s.failAndDrain(err)
 				return
 			}
 		case session.CloseStdin:
 			var end api.HandoffImportEnd
 			if err = strictjson.Unmarshal(payload, &end); err != nil || end.Size < 0 || len(end.SHA256) != sha256.Size*2 {
-				s.fail(errImportMismatch)
+				s.failAndDrain(errImportMismatch)
 				return
 			}
 			s.mu.Lock()
@@ -272,10 +272,18 @@ func (s *importStream) read() {
 			s.drain()
 			return
 		default:
-			s.fail(errors.New("unexpected import frame"))
+			s.failAndDrain(errors.New("unexpected import frame"))
 			return
 		}
 	}
+}
+
+// failAndDrain ends the restore with err, clears the frame deadline, and keeps reading until the client closes or the
+// terminal deadline elapses, so the agent's last frame is not lost to a reset.
+func (s *importStream) failAndDrain(err error) {
+	s.setReadDeadline(time.Time{}, false)
+	s.fail(err)
+	s.drain()
 }
 
 // drain reads the client until it closes, once its input is complete. The restore and the agent's last frame bound it: the
@@ -331,6 +339,9 @@ func (rt *routeRuntime) runImport(t *transfer, in *bufio.Reader, attempt string,
 	finish := func(kind session.Kind, payload []byte) {
 		_ = t.conn.SetWriteDeadline(time.Now().Add(importIdle)) //nolint:errcheck // A closed connection fails the write that follows.
 		_ = out.Frame(kind, payload)                            //nolint:errcheck // This terminal frame has no later frame to report a write failure.
+		if c, ok := t.conn.(interface{ CloseWrite() error }); ok {
+			_ = c.CloseWrite() //nolint:errcheck // The client closing or the terminal read deadline ends the transfer.
+		}
 		// The client closes once it has read the last frame; the terminal deadline ends the drain otherwise.
 		stream.setReadDeadline(time.Now().Add(importIdle), true)
 		<-stream.received

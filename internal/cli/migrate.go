@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
@@ -621,6 +622,9 @@ func (v *sessionServer) install(ctx context.Context, moved movedState, token str
 // errImportBroke is a volume import that ended without the agent's answer.
 var errImportBroke = errors.New("the volume import ended without an answer")
 
+// errArchiveBroke is a source volume archive stream that failed before EOF.
+var errArchiveBroke = errors.New("the old server's archive of the volume broke off")
+
 // copyVolume is step 9 for one volume: the source's archive, streamed into the target's import, which keeps the volume only
 // when the size and SHA-256 the CLI sends at the end match what it received. Both connections close when ctx ends (C39-11).
 func copyVolume(ctx context.Context, src, dst handoffAgent, volume, attempt string) error {
@@ -636,26 +640,51 @@ func copyVolume(ctx context.Context, src, dst handoffAgent, volume, attempt stri
 		return errors.New(safeSecretText(err.Error(), dst.t.Token))
 	}
 	defer conn.Close()
+	return streamVolume(ctx, cancel, conn, in, archive, dst.t.Token)
+}
+
+// streamVolume sends archive into the upgraded import connection conn while reading the target's last frame from in. A
+// write error to conn leaves conn open for up to agentclient.StreamIdle so importResult can still read any Failure frame
+// the target already sent without hanging on a silent peer. A real source-archive read error closes conn so the target
+// does not wait for its idle deadline, and is reported instead of errImportBroke unless the target already answered.
+func streamVolume(ctx context.Context, cancel context.CancelFunc, conn net.Conn, in *bufio.Reader, archive io.ReadCloser, dstToken string) error {
 	stop := context.AfterFunc(ctx, func() { conn.Close(); archive.Close() }) //nolint:errcheck // Closing ends both streams; the result is the import's answer.
 	defer stop()
 	sent := make(chan error, 1)
 	go func() {
-		err := sendArchive(conn, archive)
-		if err != nil {
-			conn.Close() //nolint:errcheck // Closing wakes the reader, which reports the broken import.
+		err := sendArchive(ctx, conn, archive)
+		switch {
+		case err == nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			// Done, or cancelled by streamVolume/caller (AfterFunc already closes conn).
+		case errors.Is(err, errImportBroke):
+			// Leave conn open so importResult can still read a Failure frame already sent,
+			// but bound the wait in case the target never answers or closes.
+			_ = conn.SetReadDeadline(time.Now().Add(agentclient.StreamIdle)) //nolint:errcheck // A closed connection already unblocks importResult.
+		default:
+			// The source broke off (or marshaling failed) while the target still waits for frames; close conn to wake it.
+			conn.Close() //nolint:errcheck // Closing wakes importResult; err decides the returned error below.
 		}
 		sent <- err
 	}()
-	result := importResult(in, dst.t.Token)
+	result := importResult(in, dstToken)
 	cancel() // the answer is in; the sender stops if it still runs
-	if err := <-sent; result == nil && err != nil {
-		return err
+	sendErr := <-sent
+	switch {
+	case errors.Is(result, errImportBroke) && errors.Is(sendErr, errArchiveBroke):
+		return sendErr
+	case result != nil:
+		return result
+	case sendErr != nil:
+		return sendErr
+	default:
+		return nil
 	}
-	return result
 }
 
-// sendArchive sends archive as Stdin frames, then its size and SHA-256 in the CloseStdin frame.
-func sendArchive(w io.Writer, archive io.Reader) error {
+// sendArchive sends archive as Stdin frames, then its size and SHA-256 in the CloseStdin frame. A read interrupted by ctx
+// cancellation returns ctx.Err() rather than errArchiveBroke so streamVolume does not mistake its own cancel() for a
+// source failure.
+func sendArchive(ctx context.Context, w io.Writer, archive io.Reader) error {
 	sum := sha256.New()
 	var size int64
 	buf := make([]byte, session.MaxPayload)
@@ -672,7 +701,10 @@ func sendArchive(w io.Writer, archive io.Reader) error {
 			break
 		}
 		if err != nil {
-			return errors.New("the old server's archive of the volume broke off")
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errArchiveBroke
 		}
 	}
 	end, err := json.Marshal(api.HandoffImportEnd{Size: size, SHA256: hex.EncodeToString(sum.Sum(nil))})

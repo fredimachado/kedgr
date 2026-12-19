@@ -16,14 +16,14 @@ import (
 	"kedgr/internal/api"
 )
 
-// streamIdle is how long a download may wait for its next byte before it is cut.
-const streamIdle = 2 * time.Minute
+// StreamIdle is how long a handoff stream read may wait for its next byte before it is cut.
+const StreamIdle = 2 * time.Minute
 
-// errStalled ends a download whose body sent no byte for streamIdle.
+// errStalled ends a download whose body sent no byte for StreamIdle.
 var errStalled = errors.New("the download stalled")
 
 // NewStreamClient is NewHTTPClient's transport with no total Timeout: a state or archive download can take longer than
-// 30 s. Header and dial limits are kept. A body read that waits streamIdle for a byte is cut with "the download stalled".
+// 30 s. Header and dial limits are kept. A body read that waits StreamIdle for a byte is cut with "the download stalled".
 func NewStreamClient() *http.Client {
 	c := NewHTTPClient()
 	c.Timeout = 0
@@ -45,7 +45,7 @@ func (t *idleTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// idleBody cuts a read that waits streamIdle for a byte. Only time spent inside Read counts, so a caller that is slow to
+// idleBody cuts a read that waits StreamIdle for a byte. Only time spent inside Read counts, so a caller that is slow to
 // pass the bytes on is not mistaken for a stalled agent.
 type idleBody struct {
 	body   io.ReadCloser
@@ -54,7 +54,7 @@ type idleBody struct {
 }
 
 func (b *idleBody) Read(p []byte) (int, error) {
-	stall := time.AfterFunc(streamIdle, func() { b.cancel(errStalled) })
+	stall := time.AfterFunc(StreamIdle, func() { b.cancel(errStalled) })
 	n, err := b.body.Read(p)
 	stall.Stop()
 	if err != nil && context.Cause(b.ctx) == errStalled {

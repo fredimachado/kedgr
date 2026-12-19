@@ -826,3 +826,107 @@ func TestImportCutReachesTheRestoreAsUnexpectedEOF(t *testing.T) {
 		})
 	}
 }
+
+// When the restore fails early while the client is still streaming Stdin frames, the handler clears the frame deadline
+// and keeps draining until the client closes (or the terminal deadline elapses), so the Failure frame is not lost to a
+// TCP reset.
+func TestImportFailureDrainsClientStillSendingStdin(t *testing.T) {
+	f := newTransferFixture(t, state.HandoffTarget)
+	f.docker.mu.Lock()
+	f.docker.failStart = true
+	f.docker.mu.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		c := startImport(t, f.h, movedVolume, `{"attempt":"`+f.attempt+`"}`, true)
+		defer func() {
+			_ = c.peer.Close() //nolint:errcheck // Closing releases the handler before the bubble exits.
+			<-c.served
+		}()
+		c.upgraded(t)
+		stopSend := make(chan struct{})
+		sendDone := make(chan struct{})
+		go func() {
+			defer close(sendDone)
+			for {
+				select {
+				case <-stopSend:
+					return
+				default:
+				}
+				if session.WriteFrame(c.peer, session.Stdin, []byte("archive bytes")) != nil {
+					return
+				}
+			}
+		}()
+		defer func() {
+			_ = c.peer.Close() //nolint:errcheck // Closing stops the sender before the bubble exits.
+			<-sendDone
+		}()
+		kind, payload, err := session.ReadFrame(c.in)
+		if err != nil || kind != session.Failure || string(payload) != importFailed {
+			t.Fatalf("last frame %d %q %v, want failure %q", kind, payload, err, importFailed)
+		}
+		close(stopSend)
+		<-sendDone
+		synctest.Wait()
+		select {
+		case <-c.served:
+			t.Fatal("the handler closed the connection and returned before the client closed it")
+		default:
+		}
+	})
+}
+
+// A client that keeps sending Stdin frames after an early Failure and never closes is still cut at the terminal
+// importIdle deadline: draining discards the frames without extending that deadline.
+func TestImportFailureCutsAPeerThatKeepsSending(t *testing.T) {
+	f := newTransferFixture(t, state.HandoffTarget)
+	f.docker.mu.Lock()
+	f.docker.failStart = true
+	f.docker.mu.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		c := startImport(t, f.h, movedVolume, `{"attempt":"`+f.attempt+`"}`, true)
+		defer func() {
+			_ = c.peer.Close() //nolint:errcheck // Closing releases the handler before the bubble exits.
+			<-c.served
+		}()
+		c.upgraded(t)
+		// Send one Stdin frame so importStream.read hits the closed pipe and enters failAndDrain.
+		sentFirst := make(chan error, 1)
+		go func() { sentFirst <- session.WriteFrame(c.peer, session.Stdin, []byte("archive bytes")) }()
+		kind, payload, err := session.ReadFrame(c.in)
+		if err != nil || kind != session.Failure || string(payload) != importFailed {
+			t.Fatalf("last frame %d %q %v, want failure %q", kind, payload, err, importFailed)
+		}
+		if err := <-sentFirst; err != nil {
+			t.Fatalf("first Stdin frame: %v", err)
+		}
+		last := time.Now()
+		// Keep sending Stdin frames periodically in virtual time without closing; the drain accepts them until importIdle.
+		sentAfter := make(chan int, 1)
+		go func() {
+			count := 0
+			tick := time.NewTicker(importIdle / 4)
+			defer tick.Stop()
+			for range tick.C {
+				if session.WriteFrame(c.peer, session.Stdin, []byte("more archive bytes")) != nil {
+					sentAfter <- count
+					return
+				}
+				count++
+			}
+		}()
+		select {
+		case <-c.served:
+		case <-time.After(10 * importIdle): // a failure-only watchdog, in fake time
+			t.Error("the handler outlived its terminal deadline")
+			_ = c.peer.Close() //nolint:errcheck // Releasing the handler; the test has failed.
+			<-c.served
+		}
+		if waited := time.Since(last); waited != importIdle {
+			t.Fatalf("the handler ended %v after its last frame, want %v", waited, importIdle)
+		}
+		if n := <-sentAfter; n == 0 {
+			t.Fatal("the drain did not accept any Stdin frame after Failure")
+		}
+	})
+}
