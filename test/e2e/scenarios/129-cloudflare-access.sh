@@ -690,6 +690,11 @@ sib_record() { jq -c --arg host "$sib_host" '[.records["example.com"][] | select
 read -r code checks < <(doctor_access) || die 'run the doctor'
 expect_eq 'the doctor finds every protected hostname guarded' "$healthy_access" "$checks"
 expect_code 'the doctor passes while every protected hostname is guarded' 0 "$code" "$checks"
+fault GET identity_providers 500 || die 'refuse unrelated identity provider reads'
+read -r code checks < <(doctor_access) || die 'run the doctor with identity provider reads refused'
+clear_faults || die 'clear the identity provider fault'
+expect_eq 'the doctor stays healthy when identity providers are unavailable' "$healthy_access" "$checks"
+expect_code 'the doctor exits 0 when identity providers are unavailable' 0 "$code" "$checks"
 
 # 1. The public sibling hostname is deployed, with alerts to this run's webhook path.
 printf '%s' "http://$HOOK_LISTEN$hook_path" | adm secret set "$alert_secret" >/dev/null || die 'set the alert webhook secret'
@@ -755,7 +760,7 @@ state=$(fake_state) || die 'read fake state after the deletion'
 expect_eq 'the deletion keeps the guard' "$rule" "$(sib_rule "$state")"
 read -r code checks < <(doctor_access) || die 'run the doctor after the deletion'
 expect_eq 'the doctor names the hostname again' "$missing_sib" "$checks"
-if [ "$code" -eq 0 ]; then fail 'the doctor exits nonzero again' "$checks"; else pass 'the doctor exits nonzero again'; fi
+expect_code 'the doctor exits 1 after the deletion' 1 "$code" "$checks"
 restart_agent || die 'restart the agent after the deletion'
 if wait_for 'the second critical alert' alerts_are "[$critical_sib,$recovered,$critical_sib]"; then pass 'the webhook gets a second critical alert'; else fail 'the webhook gets a second critical alert' "$(access_alerts)"; fi
 
