@@ -602,6 +602,97 @@ func TestCloudflareStatusRefusesReadOnlyAccessGroups(t *testing.T) {
 		}
 	})
 
+	t.Run("matching policy with filtered Access group keeps right unchecked without policy_mismatch", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		boolPtr := func(v bool) *bool { return &v }
+		matchingPolicy := cloudflare.CredentialPolicy{
+			AccountID: "acct-shop",
+			Policies: []cloudflare.Policy{{
+				Resource: "com.cloudflare.api.account.acct-shop",
+				GroupIDs: []string{
+					cftest.TunnelWriteGroupID,
+					cftest.AccessAccountWriteGroupID,
+					cftest.AccessOrganizationsWriteGroupID,
+				},
+			}},
+		}
+		setupCloudflareOAuthFixture(t, allScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+			// Filter out account-scoped Access Apps Write via is_selectable=false while keeping Access Orgs Write usable.
+			f.SetPermissionGroups("acct-shop", []cftest.PermissionGroup{
+				{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(true)},
+				{ID: cftest.AccessAccountWriteGroupID, Name: "Access: Apps and Policies Write", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(false)},
+				{ID: cftest.AccessZoneWriteGroupID, Name: "Access: Apps and Policies Write", Scopes: []string{"com.cloudflare.api.account.zone"}, Category: "Zone", IsSelectable: boolPtr(true)},
+				{ID: cftest.AccessOrganizationsWriteGroupID, Name: "Access: Organizations, Identity Providers, and Groups Write", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(true)},
+			})
+			if _, ok := f.SeedAccountToken(cftest.SeedTokenFixture{
+				AccountID: "acct-shop",
+				ID:        tokID,
+				Name:      "kedgr-shop-prod-access",
+				Status:    "active",
+				Policies: []cftest.TokenPolicy{{
+					Effect:    "allow",
+					Resources: map[string]string{"com.cloudflare.api.account.acct-shop": "*"},
+					PermissionGroups: []cftest.PermissionGroup{
+						{ID: cftest.TunnelWriteGroupID},
+						{ID: cftest.AccessAccountWriteGroupID},
+						{ID: cftest.AccessOrganizationsWriteGroupID},
+					},
+				}},
+			}); !ok {
+				t.Fatal("failed to seed matching Access token")
+			}
+		})
+
+		agent.credential.Mode = "managed"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.Revision = 2
+		agent.credential.AttemptID = "att-filtered-access-1"
+		agent.credential.AccessOutstanding = true
+		agent.credential.Dependencies = []string{"access", "ingress"}
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID:                tokID,
+			Name:              "kedgr-shop-prod-access",
+			AccountID:         "acct-shop",
+			ClientID:          "000000000000000000000000000000a1",
+			AccessPermissions: true,
+			Policy:            matchingPolicy,
+			CreatedAt:         time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: tokID, State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_organizations", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_apps", ResourceID: "acct-shop", State: "ok"},
+		}
+
+		var out, errs bytes.Buffer
+		code := runCloudflareStatus([]string{"--context", "shop/prod", "--config", cfg, "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("status exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		var doc cloudflareEnvironmentStatusJSON
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("decode status JSON: %v\n%s", err, out.String())
+		}
+		if doc.Management != "managed" || doc.ActionRequired != "" || len(doc.RecoverySteps) != 0 {
+			t.Fatalf("filtered Access group must not report policy_mismatch or reinstall: management=%q action_required=%q recovery=%v", doc.Management, doc.ActionRequired, doc.RecoverySteps)
+		}
+		if doc.ProviderVerification == "mismatch" {
+			t.Fatalf("provider_verification = %q, must not be mismatch", doc.ProviderVerification)
+		}
+		if !slices.Contains(doc.VerifiedPermissions, "access_organizations:write") || !slices.Contains(doc.VerifiedPermissions, "tunnel:write") {
+			t.Fatalf("expected verified tunnel:write and access_organizations:write, got %+v", doc.VerifiedPermissions)
+		}
+		if !slices.Contains(doc.UncheckedPermissions, "access_apps:write") {
+			t.Fatalf("expected access_apps:write unchecked, got %+v", doc.UncheckedPermissions)
+		}
+		if len(doc.MissingPermissions) != 0 {
+			t.Fatalf("expected zero missing permissions, got %+v", doc.MissingPermissions)
+		}
+	})
+
 	t.Run("offline status reports Access permissions from bit as recorded and unchecked", func(t *testing.T) {
 		agent := newFakeConnectAgent(t, "shop", "prod")
 		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})

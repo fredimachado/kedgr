@@ -72,11 +72,11 @@ func TestCloudflareDiscoveryDerivesPageCount(t *testing.T) {
 	})
 	t.Run("permission-groups", func(t *testing.T) {
 		_, c, _ := permissionGroupsFixture(t, func(_ *http.Request, body map[string]any) {
-			delete(body["result_info"].(map[string]any), "total_pages")
+			delete(body, "result_info")
 		})
 		groups, err := c.PermissionGroups(context.Background(), "account-0")
-		if err != nil || len(groups) != 6 {
-			t.Fatalf("permission groups=%d err=%v, want 6", len(groups), err)
+		if err != nil || len(groups) != 8 {
+			t.Fatalf("permission groups=%d err=%v, want 8", len(groups), err)
 		}
 	})
 	for _, pages := range []any{nil, "1", 0, 1, 3} {

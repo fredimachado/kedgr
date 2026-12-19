@@ -142,8 +142,12 @@ func TestPermissionGroupsRequireResourceScope(t *testing.T) {
 			{ID: testDNSGroupID, Name: "DNS Write", Scopes: []string{"com.cloudflare.api.account.zone"}},
 			// Zone Read deliberately omitted.
 		}
-		if _, err := ResolvePolicy(testAccountID, Requirements{DNS: true, ZoneIDs: []string{testZoneA}}, groups); err == nil {
+		_, err := ResolvePolicy(testAccountID, Requirements{DNS: true, ZoneIDs: []string{testZoneA}}, groups)
+		if err == nil {
 			t.Fatal("expected error when Zone Read is absent")
+		}
+		if !strings.Contains(err.Error(), "Zone Read") || !strings.Contains(err.Error(), "2 usable groups") {
+			t.Fatalf("unexpected error %q, want Zone Read and 2 usable groups", err.Error())
 		}
 	})
 

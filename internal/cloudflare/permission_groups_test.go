@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -37,8 +36,9 @@ func TestPermissionGroupsAgainstOAuthFake(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PermissionGroups: %v", err)
 		}
-		if len(groups) != 6 {
-			t.Fatalf("got %d groups (%+v), want 6", len(groups), groups)
+		// Default fake catalog has 10 rows: 8 usable (6 core + user + R2) and 2 skipped (non-selectable + empty scopes).
+		if len(groups) != 8 {
+			t.Fatalf("got %d groups (%+v), want 8", len(groups), groups)
 		}
 
 		// Verify recorded call target.
@@ -119,37 +119,42 @@ func TestPermissionGroupsAgainstOAuthFake(t *testing.T) {
 		}
 	})
 
-	t.Run("paginates_complete_multi_page_catalog", func(t *testing.T) {
-		const totalGroups = 53
+	t.Run("reads_large_catalog_in_one_unpaginated_request", func(t *testing.T) {
+		const totalGroups = 120
 		var catalog []map[string]any
 		for i := range totalGroups {
 			catalog = append(catalog, map[string]any{
-				"id":     fmt.Sprintf("%032x", i+1),
-				"name":   fmt.Sprintf("Synthetic Permission %d", i),
-				"scopes": []string{"com.cloudflare.api.account"},
-				"meta":   map[string]string{"editable": "true"},
+				"id":            fmt.Sprintf("%032x", i+1),
+				"name":          fmt.Sprintf("Synthetic Permission %d", i),
+				"scopes":        []string{"com.cloudflare.api.account"},
+				"category":      "Account",
+				"is_selectable": true,
+				"meta":          map[string]string{"editable": "true"},
 			})
 		}
+		var requests int
 		_, c, _ := permissionGroupsFixture(t, func(r *http.Request, b map[string]any) {
 			if r.URL.Path != "/client/v4/accounts/account-0/tokens/permission_groups" {
 				return
 			}
-			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-			perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
-			start := min((page-1)*perPage, totalGroups)
-			end := min(start+perPage, totalGroups)
-			b["result"] = catalog[start:end]
+			requests++
+			if r.URL.Query().Has("page") || r.URL.Query().Has("per_page") {
+				t.Errorf("unexpected paging query in %s", r.URL.RawQuery)
+			}
+			b["result"] = catalog
 			b["result_info"] = map[string]int{
-				"page":        page,
-				"per_page":    perPage,
-				"count":       end - start,
-				"total_count": totalGroups,
-				"total_pages": (totalGroups + perPage - 1) / perPage,
+				"page":        1,
+				"per_page":    20,
+				"count":       1,
+				"total_count": 2000,
 			}
 		})
 		got, err := c.PermissionGroups(context.Background(), "account-0")
 		if err != nil {
-			t.Fatalf("PermissionGroups multi-page: %v", err)
+			t.Fatalf("PermissionGroups single-request: %v", err)
+		}
+		if requests != 1 {
+			t.Fatalf("requests = %d, want 1", requests)
 		}
 		if len(got) != totalGroups {
 			t.Fatalf("got %d groups, want %d", len(got), totalGroups)
@@ -160,110 +165,55 @@ func TestPermissionGroupsAgainstOAuthFake(t *testing.T) {
 	})
 
 	for _, fault := range []string{
-		"short",
-		"loop",
 		"duplicate-id",
 		"conflicting-id",
-		"missing-scopes",
-		"empty-scopes",
-		"blank-scope",
-		"null-scopes",
-		"missing-name",
 		"invalid-id",
-		"missing-info",
 		"missing-result",
 		"null-result",
-		"count-mismatch",
-		"total-mismatch",
 		"malformed",
-		"incomplete",
 	} {
 		t.Run("rejects_"+fault, func(t *testing.T) {
-			const totalGroups = 53
 			var change func(*http.Request, map[string]any)
-			if fault != "malformed" && fault != "incomplete" {
+			if fault != "malformed" {
 				change = func(r *http.Request, b map[string]any) {
 					if r.URL.Path != "/client/v4/accounts/account-0/tokens/permission_groups" {
 						return
 					}
-					page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-					perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
-					start := min((page-1)*perPage, totalGroups)
-					end := min(start+perPage, totalGroups)
-					rows := make([]any, 0, end-start)
-					for i := start; i < end; i++ {
+					rows := make([]any, 0, 3)
+					for i := range 3 {
 						rows = append(rows, map[string]any{
-							"id":     fmt.Sprintf("%032x", i+1),
-							"name":   fmt.Sprintf("Permission %d", i),
-							"scopes": []string{"com.cloudflare.api.account"},
+							"id":            fmt.Sprintf("%032x", i+1),
+							"name":          fmt.Sprintf("Permission %d", i),
+							"scopes":        []string{"com.cloudflare.api.account"},
+							"is_selectable": true,
 						})
 					}
-					info := map[string]any{
-						"page":        page,
-						"per_page":    perPage,
-						"count":       len(rows),
-						"total_count": totalGroups,
-						"total_pages": (totalGroups + perPage - 1) / perPage,
-					}
 					b["result"] = rows
-					b["result_info"] = info
 
 					switch fault {
-					case "short":
-						if page == 1 {
-							b["result"] = rows[:1]
-							info["count"] = 1
-						}
-					case "loop":
-						if page > 1 {
-							info["page"] = 1
-						}
 					case "duplicate-id":
-						if page > 1 {
-							rows[0].(map[string]any)["id"] = fmt.Sprintf("%032x", 1)
-							rows[0].(map[string]any)["name"] = "Permission 0"
-						}
+						rows[2].(map[string]any)["id"] = fmt.Sprintf("%032x", 1)
+						rows[2].(map[string]any)["name"] = "Permission 0"
 					case "conflicting-id":
-						if page > 1 {
-							rows[0].(map[string]any)["id"] = fmt.Sprintf("%032x", 1)
-							rows[0].(map[string]any)["name"] = "Account API Tokens Write"
-							rows[0].(map[string]any)["scopes"] = []string{"com.cloudflare.api.account.zone"}
-						}
-					case "missing-scopes":
-						delete(rows[0].(map[string]any), "scopes")
-					case "empty-scopes":
-						rows[0].(map[string]any)["scopes"] = []string{}
-					case "blank-scope":
-						rows[0].(map[string]any)["scopes"] = []string{"  "}
-					case "null-scopes":
-						rows[0].(map[string]any)["scopes"] = nil
-					case "missing-name":
-						delete(rows[0].(map[string]any), "name")
+						rows[2].(map[string]any)["id"] = fmt.Sprintf("%032x", 1)
+						rows[2].(map[string]any)["name"] = "Account API Tokens Write"
+						rows[2].(map[string]any)["scopes"] = []string{"com.cloudflare.api.account.zone"}
 					case "invalid-id":
-						rows[0].(map[string]any)["id"] = "bad/id"
-					case "missing-info":
-						delete(b, "result_info")
+						rows[1].(map[string]any)["id"] = "bad/id"
 					case "missing-result":
 						delete(b, "result")
 					case "null-result":
 						b["result"] = nil
-					case "count-mismatch":
-						info["count"] = 999
-					case "total-mismatch":
-						if page > 1 {
-							info["total_count"] = 999
-						}
 					}
 				}
 			}
 			f, c, _ := permissionGroupsFixture(t, change)
-			if fault == "malformed" || fault == "incomplete" {
+			if fault == "malformed" {
 				f.SetFault(cftest.OAuthFault{
 					Operation: "permission_groups",
 					AccountID: "account-0",
 					Phase:     "after",
 					Mode:      fault,
-					Page:      1,
 				})
 			}
 			got, err := c.PermissionGroups(context.Background(), "account-0")
@@ -286,6 +236,291 @@ func TestPermissionGroupsAgainstOAuthFake(t *testing.T) {
 		c := &cloudflare.Client{BaseURL: srv.URL, Token: token}
 		if got, err := c.PermissionGroups(context.Background(), "account-0"); err == nil || got != nil {
 			t.Fatalf("repeated key accepted: got=%v err=%v", got, err)
+		}
+	})
+}
+
+func TestPermissionGroupsDocumentedShape(t *testing.T) {
+	const (
+		nonSelectableTunnelID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		nonSelectableLegacyID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		userReadID            = "cccccccccccccccccccccccccccccccc"
+		r2ReadID              = "dddddddddddddddddddddddddddddddd"
+		emptyScopesID         = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+		blankScopeID          = "ffffffffffffffffffffffffffffffff"
+		missingScopesID       = "1234567890abcdef1234567890abcdef"
+		emptyNameID           = "fedcba0987654321fedcba0987654321"
+		zoneID                = "00000000000000000000000000000042"
+	)
+
+	var requests int
+	var sawPageParam, sawPerPageParam bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.Method != http.MethodGet || r.URL.Path != "/accounts/account-0/tokens/permission_groups" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+		}
+		if r.URL.Query().Has("page") {
+			sawPageParam = true
+		}
+		if r.URL.Query().Has("per_page") {
+			sawPerPageParam = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"success": true,
+			"errors": [],
+			"messages": [],
+			"result_info": {"count": 1, "page": 1, "per_page": 20, "total_count": 2000},
+			"result": [
+				{"id": "` + nonSelectableTunnelID + `", "name": "Cloudflare Tunnel Write", "scopes": ["com.cloudflare.api.account"], "category": "Account", "is_selectable": false},
+				{"id": "` + cftest.TunnelWriteGroupID + `", "name": "Cloudflare Tunnel Write", "scopes": ["com.cloudflare.api.account"], "category": "Account", "is_selectable": true},
+				{"id": "` + cftest.DNSWriteGroupID + `", "name": "DNS Write", "scopes": ["com.cloudflare.api.account.zone"], "category": "Zone", "is_selectable": true},
+				{"id": "` + cftest.ZoneReadGroupID + `", "name": "Zone Read", "scopes": ["com.cloudflare.api.account.zone"], "category": "Zone"},
+				{"id": "` + cftest.AccessZoneWriteGroupID + `", "name": "Access: Apps and Policies Write", "scopes": ["com.cloudflare.api.account.zone"], "category": "Zone", "is_selectable": true},
+				{"id": "` + cftest.AccessAccountWriteGroupID + `", "name": "Access: Apps and Policies Write", "scopes": ["com.cloudflare.api.account"], "category": "Account", "is_selectable": true},
+				{"id": "` + cftest.AccessOrganizationsWriteGroupID + `", "name": "Access: Organizations, Identity Providers, and Groups Write", "scopes": ["com.cloudflare.api.account"], "category": "Account", "is_selectable": true},
+				{"id": "` + nonSelectableLegacyID + `", "name": "Legacy Admin", "scopes": ["com.cloudflare.api.account"], "category": "Account", "is_selectable": false},
+				{"id": "` + userReadID + `", "name": "User Details Read", "scopes": ["com.cloudflare.api.user"], "category": "User", "is_selectable": true},
+				{"id": "` + r2ReadID + `", "name": "Workers R2 Storage Bucket Item Read", "scopes": ["com.cloudflare.edge.r2.bucket"], "category": "R2", "is_selectable": true},
+				{"id": "` + emptyScopesID + `", "name": "Empty Scopes Row", "scopes": [], "category": "Other", "is_selectable": true},
+				{"id": "` + blankScopeID + `", "name": "Blank Scopes Row", "scopes": ["   ", ""], "category": "Other", "is_selectable": true},
+				{"id": "` + missingScopesID + `", "name": "Missing Scopes Row", "category": "Other", "is_selectable": true},
+				{"id": "` + emptyNameID + `", "name": "   ", "scopes": ["com.cloudflare.api.account"], "category": "Other", "is_selectable": true}
+			]
+		}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	c := &cloudflare.Client{BaseURL: srv.URL, Token: token}
+	groups, err := c.PermissionGroups(context.Background(), "account-0")
+	if err != nil {
+		t.Fatalf("PermissionGroups documented shape failed: %v", err)
+	}
+	if requests != 1 {
+		t.Fatalf("requests = %d, want 1", requests)
+	}
+	if sawPageParam || sawPerPageParam {
+		t.Fatalf("unexpected paging query parameters sent: page=%t per_page=%t", sawPageParam, sawPerPageParam)
+	}
+	// 8 usable rows: 6 core + user + R2. All non-selectable, empty-scope, and empty-name rows skipped.
+	if len(groups) != 8 {
+		t.Fatalf("got %d usable groups (%+v), want 8", len(groups), groups)
+	}
+	for _, g := range groups {
+		if g.ID == nonSelectableTunnelID || g.ID == nonSelectableLegacyID || g.ID == emptyScopesID || g.ID == blankScopeID || g.ID == missingScopesID || g.ID == emptyNameID {
+			t.Fatalf("unusable row leaked into catalog: %+v", g)
+		}
+	}
+
+	policy, err := cloudflare.ResolvePolicy("account-0", cloudflare.Requirements{
+		DNS:     true,
+		Access:  true,
+		ZoneIDs: []string{zoneID},
+	}, groups)
+	if err != nil {
+		t.Fatalf("ResolvePolicy: %v", err)
+	}
+	want := cloudflare.CredentialPolicy{
+		AccountID: "account-0",
+		Policies: []cloudflare.Policy{
+			{
+				Resource: "com.cloudflare.api.account.account-0",
+				GroupIDs: []string{
+					cftest.TunnelWriteGroupID,
+					cftest.AccessAccountWriteGroupID,
+					cftest.AccessOrganizationsWriteGroupID,
+				},
+			},
+			{
+				Resource: "com.cloudflare.api.account.zone." + zoneID,
+				GroupIDs: []string{
+					cftest.DNSWriteGroupID,
+					cftest.ZoneReadGroupID,
+				},
+			},
+		},
+	}
+	if !policy.Equal(want) {
+		t.Fatalf("got policy %+v, want %+v", policy, want)
+	}
+}
+
+func TestPermissionGroupsNonSelectableOnlyRefused(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"success": true,
+			"result": [
+				{"id": "` + cftest.TunnelWriteGroupID + `", "name": "Cloudflare Tunnel Write", "scopes": ["com.cloudflare.api.account"], "is_selectable": true},
+				{"id": "` + cftest.AccessAccountWriteGroupID + `", "name": "Access: Apps and Policies Write", "scopes": ["com.cloudflare.api.account"], "is_selectable": false},
+				{"id": "` + cftest.AccessZoneWriteGroupID + `", "name": "Access: Apps and Policies Write", "scopes": ["com.cloudflare.api.account.zone"], "is_selectable": true},
+				{"id": "` + cftest.AccessOrganizationsWriteGroupID + `", "name": "Access: Organizations, Identity Providers, and Groups Write", "scopes": ["com.cloudflare.api.account"], "is_selectable": true}
+			]
+		}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	c := &cloudflare.Client{BaseURL: srv.URL, Token: token}
+	groups, err := c.PermissionGroups(context.Background(), "account-0")
+	if err != nil {
+		t.Fatalf("PermissionGroups: %v", err)
+	}
+	if len(groups) != 3 {
+		t.Fatalf("got %d usable groups, want 3", len(groups))
+	}
+	_, err = cloudflare.ResolvePolicy("account-0", cloudflare.Requirements{Access: true}, groups)
+	if err == nil {
+		t.Fatal("expected ResolvePolicy to refuse when only non-selectable account Access row exists")
+	}
+	if !strings.Contains(err.Error(), "Access: Apps and Policies Write") || !strings.Contains(err.Error(), "3 usable groups") {
+		t.Fatalf("unexpected error: %q, want missing permission name and usable group count", err.Error())
+	}
+}
+
+func TestPermissionGroupsDiagnosticErrors(t *testing.T) {
+	const (
+		secretName = "SecretGroupNameXYZ"
+		badIDVal   = "not-a-32-hex-id-value"
+		dupIDVal   = "11111111111111111111111111111111"
+	)
+	cases := []struct {
+		name     string
+		body     string
+		wantText string
+	}{
+		{
+			name:     "missing_result",
+			body:     `{"success":true}`,
+			wantText: "permission-group response: missing result",
+		},
+		{
+			name:     "null_result",
+			body:     `{"success":true,"result":null}`,
+			wantText: "permission-group response: result is not an array",
+		},
+		{
+			name:     "object_result",
+			body:     `{"success":true,"result":{}}`,
+			wantText: "permission-group response: result is not an array",
+		},
+		{
+			name:     "invalid_utf8",
+			body:     "{\"success\":true,\"result\":[{\"id\":\"" + dupIDVal + "\",\"name\":\"\xff\",\"scopes\":[\"com.cloudflare.api.account\"]}]}",
+			wantText: "permission-group response: invalid UTF-8",
+		},
+		{
+			name:     "invalid_utf8_in_result_info",
+			body:     "{\"success\":true,\"result\":[{\"id\":\"" + dupIDVal + "\",\"name\":\"" + secretName + "\",\"scopes\":[\"com.cloudflare.api.account\"]}],\"result_info\":{\"note\":\"\xff\"}}",
+			wantText: "permission-group response: invalid UTF-8",
+		},
+		{
+			name:     "repeated_json_key",
+			body:     `{"success":true,"result":[{"id":"` + dupIDVal + `","id":"22222222222222222222222222222222","name":"` + secretName + `","scopes":["com.cloudflare.api.account"]}]}`,
+			wantText: "permission-group response: repeated JSON key",
+		},
+		{
+			name:     "row_not_object",
+			body:     `{"success":true,"result":["` + secretName + `"]}`,
+			wantText: "permission-group response: row 0: not an object",
+		},
+		{
+			name:     "row_invalid_shape",
+			body:     `{"success":true,"result":[{"id":"` + dupIDVal + `","name":"` + secretName + `","scopes":"bad"}]}`,
+			wantText: "permission-group response: row 0: invalid row",
+		},
+		{
+			name:     "invalid_id_non_hex",
+			body:     `{"success":true,"result":[{"id":"` + dupIDVal + `","name":"` + secretName + `","scopes":["com.cloudflare.api.account"]},{"id":"` + badIDVal + `","name":"` + secretName + `","scopes":["com.cloudflare.api.account"]}]}`,
+			wantText: "permission-group response: row 1: invalid id",
+		},
+		{
+			name:     "invalid_id_wrong_length",
+			body:     `{"success":true,"result":[{"id":"abcd","name":"` + secretName + `","scopes":["com.cloudflare.api.account"]}]}`,
+			wantText: "permission-group response: row 0: invalid id",
+		},
+		{
+			name:     "duplicate_id_selectable",
+			body:     `{"success":true,"result":[{"id":"` + dupIDVal + `","name":"` + secretName + `","scopes":["com.cloudflare.api.account"]},{"id":"` + dupIDVal + `","name":"Other","scopes":["com.cloudflare.api.account"]}]}`,
+			wantText: "permission-group response: row 1: duplicate id",
+		},
+		{
+			name:     "duplicate_id_on_non_selectable_row",
+			body:     `{"success":true,"result":[{"id":"` + dupIDVal + `","name":"` + secretName + `","scopes":["com.cloudflare.api.account"],"is_selectable":true},{"id":"` + dupIDVal + `","name":"Other","scopes":["com.cloudflare.api.account"],"is_selectable":false}]}`,
+			wantText: "permission-group response: row 1: duplicate id",
+		},
+		{
+			name:     "invalid_json_envelope",
+			body:     `{"success":true,"result":`,
+			wantText: "permission-group response: invalid JSON envelope",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+			c := &cloudflare.Client{BaseURL: srv.URL, Token: token}
+			got, err := c.PermissionGroups(context.Background(), "account-0")
+			if err == nil || got != nil {
+				t.Fatalf("expected error for %s, got groups=%v err=%v", tc.name, got, err)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, tc.wantText) {
+				t.Fatalf("error = %q, want substring %q", msg, tc.wantText)
+			}
+			for _, forbidden := range []string{token, secretName, badIDVal, dupIDVal} {
+				if strings.Contains(msg, forbidden) {
+					t.Fatalf("error %q leaked sensitive/provider text %q", msg, forbidden)
+				}
+			}
+		})
+	}
+
+	t.Run("redirect_refused", func(t *testing.T) {
+		var redirectFollowed bool
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectFollowed = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(target.Close)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/leaked", http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+		c := &cloudflare.Client{BaseURL: srv.URL, Token: token}
+		got, err := c.PermissionGroups(context.Background(), "account-0")
+		if err == nil || got != nil {
+			t.Fatalf("redirect accepted: got=%v err=%v", got, err)
+		}
+		if redirectFollowed {
+			t.Fatal("PermissionGroups followed a redirect")
+		}
+		var apiErr *cloudflare.APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusFound {
+			t.Fatalf("got err %v, want 302 APIError", err)
+		}
+	})
+
+	t.Run("response_too_large", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"success":true,"result":[`))
+			pad := strings.Repeat(" ", 1<<20)
+			for range 5 {
+				_, _ = w.Write([]byte(pad))
+			}
+			_, _ = w.Write([]byte(`]}`))
+		}))
+		t.Cleanup(srv.Close)
+		c := &cloudflare.Client{BaseURL: srv.URL, Token: token}
+		got, err := c.PermissionGroups(context.Background(), "account-0")
+		if err == nil || got != nil {
+			t.Fatalf("oversized response accepted: got=%v err=%v", got, err)
+		}
+		if !strings.Contains(err.Error(), "permission-group response: response too large") {
+			t.Fatalf("error = %q, want response too large", err.Error())
 		}
 	})
 }

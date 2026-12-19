@@ -75,9 +75,11 @@ type OAuthFault struct {
 
 // PermissionGroup is fake-local Cloudflare wire data. Scope distinguishes homonyms.
 type PermissionGroup struct {
-	ID     string   `json:"id"`
-	Name   string   `json:"name,omitempty"`
-	Scopes []string `json:"scopes,omitempty"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name,omitempty"`
+	Scopes       []string `json:"scopes,omitempty"`
+	Category     string   `json:"category,omitempty"`
+	IsSelectable *bool    `json:"is_selectable,omitempty"`
 }
 
 // TokenPolicy is fake-local Cloudflare wire data for one account token policy.
@@ -222,15 +224,33 @@ func (f *OAuthFake) Configure(c OAuthConfig) {
 	f.clients[c.ClientID] = g
 }
 
+func boolPtr(v bool) *bool { return &v }
+
 func defaultGroups() []PermissionGroup {
 	return []PermissionGroup{
-		{TunnelWriteGroupID, "Cloudflare Tunnel Write", []string{"com.cloudflare.api.account"}},
-		{DNSWriteGroupID, "DNS Write", []string{"com.cloudflare.api.account.zone"}},
-		{ZoneReadGroupID, "Zone Read", []string{"com.cloudflare.api.account.zone"}},
-		{AccessAccountWriteGroupID, "Access: Apps and Policies Write", []string{"com.cloudflare.api.account"}},
-		{AccessZoneWriteGroupID, "Access: Apps and Policies Write", []string{"com.cloudflare.api.account.zone"}},
-		{AccessOrganizationsWriteGroupID, "Access: Organizations, Identity Providers, and Groups Write", []string{"com.cloudflare.api.account"}},
+		{ID: TunnelWriteGroupID, Name: "Cloudflare Tunnel Write", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(true)},
+		{ID: DNSWriteGroupID, Name: "DNS Write", Scopes: []string{"com.cloudflare.api.account.zone"}, Category: "Zone", IsSelectable: boolPtr(true)},
+		{ID: ZoneReadGroupID, Name: "Zone Read", Scopes: []string{"com.cloudflare.api.account.zone"}, Category: "Zone", IsSelectable: boolPtr(true)},
+		{ID: AccessAccountWriteGroupID, Name: "Access: Apps and Policies Write", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(true)},
+		{ID: AccessZoneWriteGroupID, Name: "Access: Apps and Policies Write", Scopes: []string{"com.cloudflare.api.account.zone"}, Category: "Zone", IsSelectable: boolPtr(true)},
+		{ID: AccessOrganizationsWriteGroupID, Name: "Access: Organizations, Identity Providers, and Groups Write", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(true)},
+		{ID: "10000000000000000000000000000007", Name: "Legacy Account Admin", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(false)},
+		{ID: "10000000000000000000000000000008", Name: "User Details Read", Scopes: []string{"com.cloudflare.api.user"}, Category: "User", IsSelectable: boolPtr(true)},
+		{ID: "10000000000000000000000000000009", Name: "Workers R2 Storage Bucket Item Read", Scopes: []string{"com.cloudflare.edge.r2.bucket"}, Category: "R2", IsSelectable: boolPtr(true)},
+		{ID: "1000000000000000000000000000000a", Name: "Unscoped Legacy Group", Scopes: []string{}, Category: "Other", IsSelectable: boolPtr(true)},
 	}
+}
+
+// SetPermissionGroups replaces the permission-group catalog for accountID.
+func (f *OAuthFake) SetPermissionGroups(accountID string, groups []PermissionGroup) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a := f.accounts[accountID]
+	if a == nil {
+		return false
+	}
+	a.groups = slices.Clone(groups)
+	return true
 }
 
 // SeedAccountToken registers a synthetic account token directly in an existing
@@ -961,7 +981,26 @@ func (f *OAuthFake) accountTokens(w http.ResponseWriter, r *http.Request, t oaut
 	switch t.Operation {
 	case "permission_groups":
 		if allow(w, r, "GET") {
-			oauthList(w, r, a.groups)
+			type catalogRow struct {
+				ID           string   `json:"id"`
+				Name         string   `json:"name,omitempty"`
+				Scopes       []string `json:"scopes"`
+				Category     string   `json:"category,omitempty"`
+				IsSelectable *bool    `json:"is_selectable,omitempty"`
+			}
+			rows := make([]catalogRow, len(a.groups))
+			for i, g := range a.groups {
+				rows[i] = catalogRow(g)
+			}
+			// Cloudflare's permission_groups endpoint ignores paging parameters and
+			// documents an internally inconsistent result_info without total_pages.
+			writeJSON(w, 200, map[string]any{
+				"success":     true,
+				"errors":      []any{},
+				"messages":    []any{},
+				"result":      rows,
+				"result_info": map[string]int{"count": 1, "page": 1, "per_page": 20, "total_count": 2000},
+			})
 		}
 	case "tokens_list":
 		if !allow(w, r, "GET") {
@@ -1121,13 +1160,7 @@ func (f *OAuthFake) controlOAuth(w http.ResponseWriter, r *http.Request) {
 		a.resources.AddZone(z.Name)
 	}
 	for _, pg := range body.PermissionGroupFixtures {
-		f.mu.Lock()
-		a := f.accounts[pg.AccountID]
-		if a != nil {
-			a.groups = slices.Clone(pg.Groups)
-		}
-		f.mu.Unlock()
-		if a == nil {
+		if !f.SetPermissionGroups(pg.AccountID, pg.Groups) {
 			writeJSON(w, 400, map[string]string{"error": "unknown account"})
 			return
 		}
