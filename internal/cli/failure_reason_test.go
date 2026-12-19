@@ -17,11 +17,13 @@ import (
 	"kedgr/internal/state"
 )
 
-func TestHistoryAndDiagnosticsOfFailureWithoutPublicReason(t *testing.T) {
-	for _, tc := range []struct{ name, storedError, reason, publicError string }{
-		{"fixed error", "image inspection failed", "", "image inspection failed"},
-		{"private error", "private Docker response sentinel", "", "operation failed"},
-		{"rejected reason", "private Docker response sentinel", "private\nreason", "operation failed"},
+func TestHistoryAndDiagnosticsOfFailure(t *testing.T) {
+	for _, tc := range []struct{ name, storedError, reason, publicError, publicReason string }{
+		{"step reason", "image inspection failed", "deploy failed before the rollout: image inspection", "image inspection failed", "deploy failed before the rollout: image inspection"},
+		{"old fixed error", "image inspection failed", "", "image inspection failed", "image inspection failed"},
+		{"old private error", "private Docker response sentinel", "", "operation failed", "operation failed"},
+		{"rejected reason", "private Docker response sentinel", "private\nreason", "operation failed", "operation failed"},
+		{"old empty error", "", "", "", "operation failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("KEDGR_TOKEN_STORE", "none")
@@ -64,8 +66,14 @@ func TestHistoryAndDiagnosticsOfFailureWithoutPublicReason(t *testing.T) {
 				if code := Run(args, &out, &errs); code != 0 {
 					t.Fatalf("history exit %d: %s", code, errs.String())
 				}
-				if !strings.Contains(out.String(), "failed") || strings.Contains(out.String(), "reason") || strings.Contains(out.String(), "error") || strings.Contains(out.String(), "private") || strings.Contains(out.String(), tc.publicError) {
-					t.Fatalf("history should expose the lost reason without leaking Err: %s", out.String())
+				if !strings.Contains(out.String(), tc.publicReason) || strings.Contains(out.String(), "private") {
+					t.Errorf("history json=%t: want reason %q without private text: %s", asJSON, tc.publicReason, out.String())
+				}
+				if asJSON {
+					var rows []api.HistoryEntry
+					if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 1 || rows[0].OperationID != op.ID || rows[0].State != "failed" || rows[0].Reason != tc.publicReason {
+						t.Errorf("history JSON: %s: %v", out.String(), err)
+					}
 				}
 				t.Logf("history json=%t: %s", asJSON, out.String())
 			}
@@ -74,14 +82,26 @@ func TestHistoryAndDiagnosticsOfFailureWithoutPublicReason(t *testing.T) {
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, r)
 			var public api.Operation
-			if err := json.Unmarshal(w.Body.Bytes(), &public); err != nil || w.Code != 200 || public.Error != tc.publicError || public.Reason != "" {
-				t.Fatalf("operation mapping: HTTP %d %s: %v", w.Code, w.Body.String(), err)
+			if err := json.Unmarshal(w.Body.Bytes(), &public); err != nil || w.Code != 200 || public.Error != tc.publicError || public.Reason != tc.publicReason || strings.Contains(w.Body.String(), "private") {
+				t.Errorf("operation mapping: HTTP %d %s: %v", w.Code, w.Body.String(), err)
 			}
-			var out, errs bytes.Buffer
-			if code := Run([]string{"diagnostics", op.ID, "-e", "dev", "--config", cfg}, &out, &errs); code != 1 || !strings.Contains(out.String()+errs.String(), "no diagnostics for this operation") {
-				t.Fatalf("diagnostics: stdout=%q stderr=%q exit=%d", out.String(), errs.String(), code)
+			for _, asJSON := range []bool{false, true} {
+				var out, errs bytes.Buffer
+				args := []string{"diagnostics", op.ID, "-e", "dev", "--config", cfg}
+				if asJSON {
+					args = append(args, "--json")
+				}
+				if code := Run(args, &out, &errs); code != 0 || !strings.Contains(out.String(), tc.publicReason) || strings.Contains(out.String()+errs.String(), "private") {
+					t.Errorf("diagnostics json=%t: stdout=%q stderr=%q exit=%d", asJSON, out.String(), errs.String(), code)
+				}
+				if asJSON {
+					var report api.Diagnostics
+					if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.OperationID != op.ID || report.Reason != tc.publicReason || report.Diagnostics == nil || len(report.Diagnostics) != 0 {
+						t.Errorf("reason-only diagnostics JSON: %s: %v", out.String(), err)
+					}
+				}
+				t.Logf("diagnostics json=%t: %s%s", asJSON, out.String(), errs.String())
 			}
-			t.Logf("diagnostics: %s%s", out.String(), errs.String())
 		})
 	}
 }
