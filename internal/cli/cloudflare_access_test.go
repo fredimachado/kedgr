@@ -286,9 +286,12 @@ func TestCloudflareAccessIncrementalConsentOnce(t *testing.T) {
 		t.Fatalf("upgrade dry-run text exit=%d err=%q out=%q", code, errs.String(), out.String())
 	}
 	previewText := out.String()
+	if strings.Contains(previewText, "Resolved after authorization:") {
+		t.Fatalf("unexpected resolved heading: %q", previewText)
+	}
 	for _, want := range []string{
 		"Cloudflare credentials need updating.",
-		"Add account-wide permissions",
+		"Add account-wide permissions:",
 		"+ Access Apps and Policies Edit",
 		"+ Access Organizations, Identity Providers, and Groups Edit",
 		"Additional Cloudflare consent is required.",
@@ -360,6 +363,11 @@ func TestCloudflareAccessIncrementalConsentOnce(t *testing.T) {
 	code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
 	if code != 0 || errs.Len() != 0 {
 		t.Fatalf("confirmed upgrade exit=%d err=%q out=%q", code, errs.String(), out.String())
+	}
+	const resolvedHeading = "\nResolved after authorization:\n"
+	previews := strings.Split(out.String(), "Environment   shop/prod\n")
+	if len(previews) != 3 || strings.Count(out.String(), resolvedHeading) != 1 || !strings.HasSuffix(previews[1], resolvedHeading) {
+		t.Fatalf("resolved heading must separate the previews: %q", out.String())
 	}
 	wantPrompts := []string{"Authorize additional Cloudflare permissions? [y/N] ", "Update the managed credential? [y/N] "}
 	if !slices.Equal(upgradePrompts, wantPrompts) {
@@ -2286,7 +2294,7 @@ func TestCloudflareEquivalentManagedAccessCredentialWithNarrowSession(t *testing
 		text := out.String()
 		for _, forbidden := range []string{
 			"Cloudflare credentials need updating.",
-			"Add account-wide permissions",
+			"Add account-wide permissions:",
 			"Added permissions:",
 		} {
 			if strings.Contains(text, forbidden) {

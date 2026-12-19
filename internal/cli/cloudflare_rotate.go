@@ -309,15 +309,15 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 			recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", wantConfirm, missingScopes)
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", recovery, cloudflareOutcome{}), scopeErr
 		}
-		fmt.Fprintf(out, "Rotate managed Cloudflare credential for %s:\n", wantConfirm)
-		fmt.Fprintf(out, "  Account:  %s (%s)\n", acct.ID, acct.Name)
-		fmt.Fprintf(out, "  Secret:   %s\n", st.SecretName)
-		fmt.Fprintf(out, "  Current:  %s (%s)\n", cur.ID, cur.Name)
+		fmt.Fprintf(out, "Rotate managed Cloudflare credential for %s:\n", terminalSafe(wantConfirm))
+		fmt.Fprintf(out, "  Account:  %s (%s)\n", terminalSafe(acct.ID), terminalSafe(acct.Name))
+		fmt.Fprintf(out, "  Secret:   %s\n", terminalSafe(st.SecretName))
+		fmt.Fprintf(out, "  Current:  %s (%s)\n", terminalSafe(cur.ID), terminalSafe(cur.Name))
 		if len(cur.ZoneIDs) > 0 {
-			fmt.Fprintf(out, "  Zones:    %s\n", strings.Join(cur.ZoneIDs, ", "))
+			fmt.Fprintf(out, "  Zones:    %s\n", terminalSafe(strings.Join(cur.ZoneIDs, ", ")))
 		}
-		fmt.Fprintf(out, "Additional Cloudflare consent is required. Sign-in permissions (%s) are needed to read the permission catalog.\n", strings.Join(missingScopes, ", "))
-		yes, cErr := cloudflareConfirmFunc(ctx, out, "Authorize additional Cloudflare permissions? [y/N] ", wantConfirm)
+		fmt.Fprintln(out, styleFor(out, true).paint(toneWarning, "Additional Cloudflare consent is required. Sign-in permissions ("+terminalSafe(strings.Join(missingScopes, ", "))+") are needed to read the permission catalog."))
+		yes, cErr := cloudflareConfirmFunc(ctx, out, styleCloudflarePrompt(styleFor(out, true), "Authorize additional Cloudflare permissions? [y/N] "), wantConfirm)
 		if cErr != nil {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unconfirmed", "", cloudflareOutcome{}), cErr
 		}
@@ -378,22 +378,22 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	}
 	resolvedGrants, _ := splitFreshGrants(formatPolicyGrants(reproduced, groupNames, zoneNames), nil)
 	writeRotatePreview := func() {
-		fmt.Fprintf(out, "Rotate managed Cloudflare credential for %s:\n", wantConfirm)
-		fmt.Fprintf(out, "  Account:  %s (%s)\n", acct.ID, acct.Name)
-		fmt.Fprintf(out, "  Secret:   %s\n", st.SecretName)
-		fmt.Fprintf(out, "  Current:  %s (%s)\n", cur.ID, cur.Name)
+		fmt.Fprintf(out, "Rotate managed Cloudflare credential for %s:\n", terminalSafe(wantConfirm))
+		fmt.Fprintf(out, "  Account:  %s (%s)\n", terminalSafe(acct.ID), terminalSafe(acct.Name))
+		fmt.Fprintf(out, "  Secret:   %s\n", terminalSafe(st.SecretName))
+		fmt.Fprintf(out, "  Current:  %s (%s)\n", terminalSafe(cur.ID), terminalSafe(cur.Name))
 		if len(cur.ZoneIDs) > 0 {
-			fmt.Fprintf(out, "  Zones:    %s\n", strings.Join(cur.ZoneIDs, ", "))
+			fmt.Fprintf(out, "  Zones:    %s\n", terminalSafe(strings.Join(cur.ZoneIDs, ", ")))
 		}
 		if len(resolvedGrants) > 0 {
 			fmt.Fprintln(out, "  Policy:")
 			for _, item := range resolvedGrants {
-				fmt.Fprintf(out, "    %s\n", item)
+				fmt.Fprintf(out, "    %s\n", terminalSafe(item))
 			}
 		}
 		fmt.Fprintln(out, "  Expiry:   No scheduled expiry")
 		if len(missingScopes) > 0 {
-			fmt.Fprintln(out, "Additional Cloudflare consent is required.")
+			fmt.Fprintln(out, styleFor(out, true).paint(toneWarning, "Additional Cloudflare consent is required."))
 		}
 	}
 	if f.confirm == "" {
@@ -403,7 +403,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		}
 		writeRotatePreview()
 		prompt := fmt.Sprintf("Create replacement credential and retire %s for %s? [y/N] ", cur.ID, wantConfirm)
-		yes, cErr := cloudflareConfirmFunc(ctx, out, prompt, wantConfirm)
+		yes, cErr := cloudflareConfirmFunc(ctx, out, styleCloudflarePrompt(styleFor(out, true), prompt), wantConfirm)
 		if cErr != nil {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unconfirmed", "", cloudflareOutcome{}), cErr
 		}

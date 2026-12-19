@@ -157,6 +157,9 @@ func TestCloudflareGuideOffersThreeChoices(t *testing.T) {
 			}
 			reads := fakeTerminalLines(t, answer, "manual-token")
 			code, out, errs := f.run()
+			if strings.Contains(out+errs, "Resolved after authorization:") {
+				t.Fatalf("resolved heading without incremental authorization: %q", out+errs)
+			}
 			if strings.HasPrefix(choice, "1-") && strings.Count(errs, "discarded when this command exits") != 1 {
 				t.Fatalf("session-only login notice missing: %s%s", out, errs)
 			}

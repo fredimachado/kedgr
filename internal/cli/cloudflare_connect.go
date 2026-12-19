@@ -75,8 +75,8 @@ func authorizeAndResolveCloudflarePlan(ctx context.Context, target cloudflareTar
 		recovery, scopeErr := cloudflareMissingScopeGuidance("connect", wantConfirm, plan.missingScopes)
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", recovery, cloudflareOutcome{}), scopeErr
 	}
-	writeCloudflareConnectText(out, plan)
-	yes, err := cloudflareConfirmFunc(ctx, out, "Authorize additional Cloudflare permissions? [y/N] ", wantConfirm)
+	writeCloudflareConnectText(out, plan, styleFor(out, true))
+	yes, err := cloudflareConfirmFunc(ctx, out, styleCloudflarePrompt(styleFor(out, true), "Authorize additional Cloudflare permissions? [y/N] "), wantConfirm)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "unconfirmed", "", cloudflareOutcome{}), err
 	}
@@ -186,18 +186,22 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 				fmt.Errorf("--confirm does not match selected target %s", wantConfirm)
 		}
 		if plan.authorizedAdditional && !f.asJSON {
-			writeCloudflareConnectText(out, plan)
+			fmt.Fprintln(out, "\n"+styleFor(out, true).paint(toneBold, "Resolved after authorization:"))
+			writeCloudflareConnectText(out, plan, styleFor(out, true))
 		}
 	} else {
 		if f.asJSON {
 			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "unconfirmed", "pass --confirm "+wantConfirm, cloudflareOutcome{}),
 				fmt.Errorf("noninteractive connection requires --confirm %s", wantConfirm)
 		}
-		writeCloudflareConnectText(out, plan)
+		if plan.authorizedAdditional {
+			fmt.Fprintln(out, "\n"+styleFor(out, true).paint(toneBold, "Resolved after authorization:"))
+		}
+		writeCloudflareConnectText(out, plan, styleFor(out, true))
 		prompt := "Create and install this credential? [y/N] "
 		switch plan.Action {
 		case "migrate":
-			fmt.Fprintf(out, "\nMigrating existing manual secret %s to a managed Cloudflare credential leaves the external token at Cloudflare untouched and makes no ingress changes.\n", plan.SecretName)
+			fmt.Fprintf(out, "\nMigrating existing manual secret %s to a managed Cloudflare credential leaves the external token at Cloudflare untouched and makes no ingress changes.\n", terminalSafe(plan.SecretName))
 			prompt = fmt.Sprintf("Migrate %s to a managed Cloudflare credential? [y/N] ", plan.SecretName)
 		case "replace":
 			if plan.additionalConsent || plan.authorizedAdditional {
@@ -206,7 +210,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 				prompt = fmt.Sprintf("Replace managed Cloudflare credential %s and retire it after verification? [y/N] ", target.status.Current.ID)
 			}
 		}
-		yes, err := cloudflareConfirmFunc(ctx, out, prompt, wantConfirm)
+		yes, err := cloudflareConfirmFunc(ctx, out, styleCloudflarePrompt(styleFor(out, true), prompt), wantConfirm)
 		if err != nil {
 			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "unconfirmed", "", cloudflareOutcome{}), err
 		}
@@ -922,15 +926,16 @@ func writeCloudflareConnectOutcomeText(out io.Writer, plan cloudflarePlan, outco
 			fmt.Fprintf(out, "The previous credential and Cloudflare tokens were left untouched. Approve %s, then check status or run kedgr cloudflare connect --resume.\n", terminalSafe(outcome.ApprovalID))
 		}
 	case "connected":
+		s := styleFor(out, true)
 		if plan.Action == "replace" {
-			fmt.Fprintf(out, "The agent stored %s, verified its access, and retired the previous Cloudflare credential.\n", plan.SecretName)
+			fmt.Fprintln(out, s.paint(toneOK, fmt.Sprintf("The agent stored %s, verified its access, and retired the previous Cloudflare credential.", terminalSafe(plan.SecretName))))
 		} else {
-			fmt.Fprintf(out, "The agent stored %s and verified its access.\n", plan.SecretName)
+			fmt.Fprintln(out, s.paint(toneOK, fmt.Sprintf("The agent stored %s and verified its access.", terminalSafe(plan.SecretName))))
 		}
 		if plan.Action == "migrate" || outcome.Action == "migrate" {
-			fmt.Fprintln(out, "Cloudflare connected. The preexisting external token at Cloudflare was left alone and ingress resources were unchanged.")
+			fmt.Fprintln(out, s.paint(toneOK, "Cloudflare connected. The preexisting external token at Cloudflare was left alone and ingress resources were unchanged."))
 		} else {
-			fmt.Fprintln(out, "Cloudflare connected. Ingress resources were unchanged.")
+			fmt.Fprintln(out, s.paint(toneOK, "Cloudflare connected. Ingress resources were unchanged."))
 		}
 	case "cleaned":
 		fmt.Fprintln(out, "Deleted unused Cloudflare candidate token. Run kedgr cloudflare connect to create and install a fresh credential.")

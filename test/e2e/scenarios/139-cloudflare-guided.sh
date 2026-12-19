@@ -203,6 +203,8 @@ guide() {
 }
 for mode in signin saved; do
   guide "$mode" "$mode" "$work/signin.json" || die "$mode managed guide failed" "terminal driver did not complete"
+  grep -Fq '<span style="font-weight:bold">Cloudflare</span>' "$LOG/tui-cloudflare-$mode/preview.html" || die "$mode guide heading did not reach the terminal in bold"
+  grep -Eq '<span style="color:#[[:xdigit:]]{6}">1\.</span>' "$LOG/tui-cloudflare-$mode/preview.html" || die "$mode guide menu number did not reach the terminal in color"
   status=$("$CF_CLI_BIN" cloudflare status --context "$PROJECT/$ENVN-$mode" --config "$cfg" --json) || die "read managed guide status"
   jq -e '.mode=="managed" and .current.account_id=="acct-139" and .secret_name=="CF_TOKEN"' <<<"$status" >/dev/null || die "agent did not receive managed guide credential"
 done

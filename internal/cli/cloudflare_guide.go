@@ -112,9 +112,9 @@ func chooseCloudflareCredential(ctx context.Context, in cloudflareGuideInput) (c
 	if !cloudflareGuideInteractive(in.Out) {
 		return cloudflareLater, errors.New("choosing a Cloudflare credential requires terminal input and output")
 	}
-	fmt.Fprintln(in.Errout, "Cloudflare\nThis environment uses managed Cloudflare ingress.\n\n  1. Sign in with Cloudflare\n  2. Enter an existing API token\n  3. Configure later")
+	writeCloudflareCredentialMenu(in.Errout, styleFor(in.Errout, true))
 	for {
-		answer, err := cloudflareGuideReadChoice(ctx, os.Stdin, in.Errout, "Choose [1-3]: ")
+		answer, err := cloudflareGuideReadChoice(ctx, os.Stdin, in.Errout, styleCloudflarePrompt(styleFor(in.Errout, true), "Choose [1-3]: "))
 		if err != nil {
 			return cloudflareLater, err
 		}
@@ -226,4 +226,16 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 		return guideFailed, err
 	}
 	return guideDone, nil
+}
+
+func writeCloudflareCredentialMenu(out io.Writer, s cliStyle) {
+	fmt.Fprintf(out, "%s\nThis environment uses managed Cloudflare ingress.\n\n  %s Sign in with Cloudflare\n  %s Enter an existing API token\n  %s Configure later\n", s.paint(toneBold, "Cloudflare"), s.paint(toneInfo, "1."), s.paint(toneInfo, "2."), s.paint(toneInfo, "3."))
+}
+
+func styleCloudflarePrompt(s cliStyle, prompt string) string {
+	safe := terminalSafe(prompt)
+	for _, hint := range []string{"[y/N]", "[1-3]"} {
+		safe = strings.ReplaceAll(safe, hint, s.paint(toneInfo, hint))
+	}
+	return safe
 }
