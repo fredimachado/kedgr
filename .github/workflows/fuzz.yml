@@ -52,7 +52,9 @@ jobs:
         env:
           PACKAGE: ${{ matrix.package }}
           TARGET: ${{ matrix.target }}
-        run: go test "$PACKAGE" -run='^$' -list '^Fuzz' | grep -qx "$TARGET"
+        run: |
+          targets=$(go test "$PACKAGE" -run='^$' -list '^Fuzz')
+          grep -qx "$TARGET" <<< "$targets"
 
       - name: Fuzz
         env:

@@ -27,6 +27,12 @@ Check that all four targets pass. `go test` misses ST1008 and the 580-line
 intentional error discards at the call. An `errcheck` suppression must name
 the step or earlier error that determines the result the caller sees.
 
+The Verification harness and GitHub Actions audit install ShellCheck 0.12.0
+with `scripts/ci/install-shellcheck.sh`, checking the release archive's SHA-256
+before using it. Use the same version locally. The Actions audit runs
+actionlint 1.7.12 with this ShellCheck, including its guard against early-exit
+grep pipelines under `pipefail`. Capture producer output before matching it.
+
 ## Release notes
 
 Use the `release-note` fence in the pull request template to describe what changes for operators. Cover CLI, API, manifest, or automation behavior as applicable. Use `NONE` as the entire block for internal-only changes.
