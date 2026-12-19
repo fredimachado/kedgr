@@ -23,3 +23,8 @@
   accepts. Never return `Settings` or `Protected` without a `Release`. Build
   a fresh failure outcome. Otherwise `Finish` rejects the mix, the error is
   dropped and the operation stays `running` with the lock held.
+  Failure-outcome tests set `Protected` and every other sticky field and
+  assert the stored result, so silently clearing one cannot pass unnoticed.
+- Record protection intents only after storing the object they refer to and
+  before any publishing write, so a failed creation leaves no orphaned intent
+  for later runs.

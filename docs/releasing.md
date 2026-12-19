@@ -17,9 +17,14 @@ starting the next. Run commands from the repository root.
 3. Prepare one PR titled `Prepare Kedgr vX.Y.Z` on `chore/prepare-vX.Y.Z`
    with release note `NONE`.
    - [Stamp manifest keys and regenerate the reference](AGENTS.md#manifest-keys).
-   - Update the release link, `VERSION=` and `gh release download` in
-     [the installation guide](installation.md). Check that the release
-     notes cover upgrade steps. Keep versions on dated records.
+   - For a stable release, update the release link, `VERSION=` and
+     `gh release download` in [the installation guide](installation.md).
+     Prerelease prepares leave those stable installation references unchanged
+     so they still point to the latest stable release.
+   - Check that the release notes cover upgrade steps and keep versions on
+     dated records. A prerelease's upgrade action gives
+     `kedgr update --version vX.Y.Z-rc.N`, because an unpinned update selects
+     the latest stable release.
    - Run `KEDGR_RELEASE_VERSION=vX.Y.Z go test ./internal/manifest -run '^TestReleaseKeyVersions$'`.
 
 ## Verify and tag
@@ -47,13 +52,17 @@ starting the next. Run commands from the repository root.
 2. Check the release status (Latest for stable releases) and all five
    binaries, `checksums.txt` and `checksums.txt.sig`.
 3. In a temporary folder in WSL, run the [manual installation
-   commands](installation.md#manual-installation). Skip the move to
-   `/usr/local/bin`. Check the checksum and confirm that
-   `./kedgr-linux-amd64 version --json` shows the version and `release: true`.
+   commands](installation.md#manual-installation), substituting the tag being
+   verified for `VERSION` and any other pinned release version; skip the move
+   to `/usr/local/bin`. Check the checksum and confirm that
+   `./kedgr-linux-amd64 version --json` reports that exact tag as `version`
+   and `release: true`.
 4. Verify a downloaded binary with
    `gh attestation verify FILE -R fredimachado/kedgr --signer-workflow fredimachado/kedgr/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z`.
 
-Never replace published files. Ship fixes in a new patch version.
+Never replace published files or delete a failed release tag; ship fixes
+under a new version. After a failed tag, compare generated notes with the
+last published release because the failed tag can become the automatic base.
 Use `gh release edit` to correct notes.
 
 ## Cloudflare OAuth client identity

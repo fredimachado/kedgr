@@ -6,7 +6,9 @@
   reference, `kedgr docs` and the JSON Schema are generated from it with
   `go generate`, and a test fails if they drift.
 - Mark new manifest keys `Since: "unreleased"` in `internal/manifest/keys.go`.
-  Before release, stamp them with its version and regenerate the reference.
+  Stamp only unreleased keys with the first release that accepts them, using
+  the full rc version for a candidate, and regenerate the reference; keep
+  that stamp at the final release because `Since` means first acceptance.
 - Released CLIs and agents refuse unknown manifest keys. A new key can't
   appear in kedgr-examples or in instructions for released versions until a
   release ships it.
@@ -23,10 +25,15 @@
   `docs/spec-v1.md` on `main` every day, one page per heading. Renaming or
   renumbering a `##` or `###` heading, or an anchor a link points to, breaks
   the site build until berthy-web's split map is updated.
-- Check each documented guarantee, flag and refusal against the code path
-  that implements it, not against the plan or the help text. Say what a flag
-  does rather than what it is meant to prevent, and quote a prompt from its
-  format string with placeholders for the values.
+- Check each documented guarantee, flag and refusal against all implementing
+  code paths, including adoption, handoff and approvals; name exceptions to
+  ordering guarantees, such as Compose services without a health check.
+  Describe what flags do rather than what they are meant to prevent, and
+  quote prompts from format strings with placeholders, so documentation
+  follows the code instead of a plan or help text.
+- Replace real server names from pasted alerts with `vps-12345` before
+  copying them into plans, guides, specs or goldens, so examples do not expose
+  the operator's infrastructure.
 
 ## Real services
 

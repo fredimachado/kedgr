@@ -17,8 +17,18 @@
   run can prove it created, even when setup fails partway through. Use a per-run
   ownership marker when a resource name can collide. Scenario 41 checks its
   volume's label before removal.
+  Remove local fixture images by tag, never by image ID, because forcing
+  removal by ID drops other tags on it, including images another run needs.
 - The harness builds the working tree. To check committed work while someone
   else edits the checkout, run it from a clean clone of HEAD.
+- When a command reads or refuses new input, or its output changes, search
+  `test/e2e/scenarios/` for its callers and old matched text, update their
+  fixtures and assertions, and run them; structural checks cannot prove the
+  scenarios still exercise the command correctly.
+- A change to source that a fixture overlay rewrites runs the full e2e suite
+  before merge, using the `full-e2e` label for CI. Search `test/e2e` for
+  `read_text` and check replacement anchors, because smoke CI skips affected
+  scenarios.
 
 ## Docker events and containers
 
@@ -46,6 +56,9 @@
 - In a scenario, prove absence from a successful listing (captured, exit
   checked, exact match), prove a refusal by its diagnostic text, and record the
   "before" value as exactly one ID before comparing it with "after".
+  For packet-capture absence, require final tcpdump statistics showing no
+  kernel drops and equal captured and received counts; a partial capture can
+  hide traffic.
 - Do not rely on `set -e` in a scenario. Many scenarios run without it, and
   `die` inside `$(...)` exits only the subshell. Write `x=$(...) || die ...`.
   When the comparison needs a value, such as a service ID, also refuse an
@@ -65,6 +78,8 @@
   write releases, including the deploy lock. CLI or TUI cancellation can return
   at acceptance. Stop the agent before preparing a filesystem or other fixture
   it samples, and finish preparing it before restarting the agent.
+- After starting or restarting an agent, wait for `/healthz` before sending
+  requests; `systemctl start` returns before a Type=simple service listens.
 
 ## Terminal snapshots
 

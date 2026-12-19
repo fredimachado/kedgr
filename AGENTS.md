@@ -16,6 +16,7 @@ relative to the repository root unless linked.
 | History maintenance or schema migrations | [State](internal/state/AGENTS.md) |
 | Tests, fixtures or timing | [Testing](docs/testing.md) |
 | End-to-end scenarios or the harness | [E2E](test/e2e/AGENTS.md) |
+| Production command input/output or the scenario overlay files | [E2E](test/e2e/AGENTS.md) |
 | Docs, manifest keys, CLI output or real-service records | [Documentation](docs/AGENTS.md) |
 | Preparing, tagging or publishing a release | [Release procedure](docs/releasing.md) |
 
@@ -35,24 +36,35 @@ relative to the repository root unless linked.
   no drive letter and no `..`. Use `internal/fsretry` for renames and directory
   replacement because Windows antivirus can briefly hold new files.
 - Preserve local patches in `third_party/` when updating vendored code.
+- If a finding recurs in a new form after two review rounds, name and fix the
+  shared failing assumption instead of patching each example, so the next
+  variant cannot bypass the same invariant.
 
 ## Commits and pull requests
 
-- Run `go test ./...` before committing. Guard tests check across packages,
-  including `TestAgentJSONMemberOwnership` in `internal/api`.
+- Run `go test ./...` before every commit, including fixups and amends during
+  a rebase, and read its exit status before committing only on success. Guard
+  tests check across packages, including `TestAgentJSONMemberOwnership` in
+  `internal/api`.
 - Use a short imperative subject such as `Add kedgr key rotate`. Aim for
   50 characters and never exceed 72. Leave a blank line, then explain why
   the change was needed, how it works and what verifies it.
 - Use the [PR template](.github/pull_request_template.md) even from the CLI.
   Keep both [release blocks](CONTRIBUTING.md#release-notes).
 - During a rebase, change only what conflicts require and preserve both sides'
-  behavior. Give any separate behavior change its own test, review and commit.
+  behavior; give any separate behavior change its own test, review and commit.
+  Inspect union-merged `.agent/corrections.md` and `test/e2e/durations.txt`
+  against the base so the diff contains only this branch's entries, each
+  whole and separated, because union merges can interleave them silently.
 
 ## Before pushing
 
+- Repeat the full checks after every rebase, even without a text conflict,
+  because a sibling change can break callers without editing the same lines.
 - Run `go test ./...` on both Windows and Linux. Check formatting including
   `third_party/` on a Linux checkout or rely on CI for formatting. Windows
-  CRLF line endings make `gofmt -l` misleading.
+  CRLF line endings make `gofmt -l` misleading. Use `-count=1` for Windows
+  checks to avoid stalls in the Go test cache check.
 - Run [blocking lint](CONTRIBUTING.md#blocking-lint) for all four CI targets.
 - Run `python3 test/e2e/tests/scenarios.py` before pushing, after editing
   scenarios and after a rebase. See the [harness README](test/e2e/README.md#run-it)

@@ -11,6 +11,9 @@
 - Agent connection diagnostics use fixed text for transport and parser
   failures. Validate a URL segment against its domain grammar before including
   it in a public message. Malformed input gets a fixed message.
+- At a deadline, name a cause only when a completed attempt supports it;
+  otherwise report that the check could not run, because preparation can
+  consume the budget before any probe finishes.
 - The agent journal, OTLP records and public API errors use fixed categories
   for external failures. Keep the action, scope and available numeric status.
   SQLite and Docker errors, helper stderr, collector responses and SDK logs can
@@ -25,8 +28,11 @@
   marked `agent`, so an MCP server or a script's entry that fell back to it
   would bypass approvals.
   Blocking depguard restricts direct keyring imports to `internal/credstore`.
-- Redact the active bearer token and any entered secret before displaying
-  agent or registry diagnostics, including preflight errors. Exercise
+- Every secret-redaction filter removes the whole secret token, including
+  escaped bytes, whether it handles CLI diagnostics or Docker journal URLs.
+  Test plain, JSON-escaped and quoted canaries with surrounding text unchanged.
+- Before displaying agent or registry diagnostics, including preflight
+  errors, redact the active bearer token and entered secrets. Exercise CLI
   version preflight with a release-stamped CLI because dev builds skip it.
 - When a secret value is stored or installed together with identifiers that
   an operator or a provider supplied, such as an attempt ID or token
@@ -38,6 +44,14 @@
 
 ## Input and output
 
+- Before discarding resources on another agent's answer, parse it once as a
+  whole against the writer and the state's CHECK constraints, requiring and
+  forbidding fields for each row shape. Every acting path takes that parsed
+  result, so an impossible answer is refused with a fixed reason.
+- When a later step deletes a removal record, confirm the earlier destructive
+  request only on the exact success status the agent sends. Any other 2xx
+  stops the run with a fixed reason and keeps the record, because it does not
+  prove the resources were removed.
 - Give fixed UI guidance. Avoid generated shell commands because shells
   quote differently, trailing text breaks a copy, and a generated command can
   replace a working entry.
@@ -63,16 +77,20 @@
   running replicas deterministically even when Docker changes list order.
 - A Docker call that waits on the server, such as a stop with a grace period,
   needs a deadline longer than that wait. Override the client's short default.
-- Require a complete, valid response before treating a resource or secret as
-  absent. A Docker volume list with warnings cannot establish absence. The
-  secret guide needs one decision per declared secret and a valid inventory
-  before it prompts.
+- Use one shared completeness check before treating a resource or secret as
+  absent: reject Docker volume lists with warnings and, when the response
+  requires a list, missing or null lists even after HTTP 200. The secret guide
+  needs one decision per declared secret and a valid inventory before it
+  prompts, because an incomplete answer cannot establish absence.
 - Read a mode or state from Docker only with positive evidence. Each answer
   needs the field that proves it. A successful inspect that proves neither,
   such as `"Mode":{}`, is refused with a fixed reason before any reservation
   or pull.
 - Count healthy replicas. After manual scaling a single Swarm replica can
   keep slot 2, so slots need not be numbered 1..N.
+- Check Swarm availability before starting a helper or Compose container on
+  an attachable overlay, because Docker cannot attach a standalone container
+  on a drained or paused node.
 - A container counts as healthy only when one inspect shows
   `State.Running` and `State.Health.Status` "healthy". Docker keeps the last
   probe status on a stopped container.

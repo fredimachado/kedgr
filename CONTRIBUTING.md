@@ -5,6 +5,9 @@ Agents and people changing the code follow [AGENTS.md](AGENTS.md): how to test, 
 For test fixtures and timing, see [Testing Kedgr](docs/testing.md).
 Maintainers follow the [release procedure](docs/releasing.md).
 
+Use an absolute destination for `git worktree add`, so running it from
+another checkout cannot create a nested worktree by mistake.
+
 ## Blocking lint
 
 Before pushing, run the same targets as the "Check blocking lint rules" step
