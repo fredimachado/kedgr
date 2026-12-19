@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"kedgr/internal/agent"
+	"kedgr/internal/fsretry"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -426,7 +427,7 @@ func TestStateRestoreRemovesDatabaseCreatedByCandidate(t *testing.T) {
 				if err := os.Remove(db); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := os.Rename(dir, dir+".unused"); err != nil {
+			} else if err := fsretry.Rename(dir, dir+".unused"); err != nil {
 				t.Fatal(err)
 			}
 			f.swap(f.session())

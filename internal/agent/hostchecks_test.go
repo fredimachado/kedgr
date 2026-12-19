@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"net"
+	"net/http"
 	"os"
 	"reflect"
 	"strconv"
@@ -11,6 +12,8 @@ import (
 	"testing/fstest"
 	"time"
 
+	"kedgr/internal/cloudflare"
+	"kedgr/internal/dialtest"
 	"kedgr/internal/engine"
 	"kedgr/internal/monitor"
 )
@@ -189,6 +192,10 @@ const procNetTCP6 = `  sl  local_address                         remote_address 
 // with setHostFiles.
 func TestMain(m *testing.M) {
 	hostFiles = fstest.MapFS{}
+	// Empty configs must refuse outside API calls without a DNS lookup, including inside synctest bubbles.
+	cloudflare.DefaultBaseURL = "https://" + dialtest.Refused
+	monitor.DefaultTelegramURL = "https://" + dialtest.Refused
+	http.DefaultTransport = dialtest.Client().Transport
 	os.Exit(m.Run())
 }
 

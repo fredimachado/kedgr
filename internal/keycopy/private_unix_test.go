@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"kedgr/internal/fsretry"
 )
 
 func TestSaveReturnsPathThroughResolvedHome(t *testing.T) {
@@ -68,7 +70,7 @@ func TestSavePublishesFromItsPinnedStage(t *testing.T) {
 		for _, entry := range entries {
 			if strings.HasSuffix(entry.Name(), ".tmp") {
 				replacement = filepath.Join(folder, entry.Name())
-				if hookErr = os.Rename(replacement, replacement+".moved"); hookErr == nil {
+				if hookErr = fsretry.Rename(replacement, replacement+".moved"); hookErr == nil {
 					hookErr = os.WriteFile(replacement, []byte("other data"), 0600)
 				}
 				return
@@ -151,7 +153,7 @@ func TestSaveRefusesUnixLinks(t *testing.T) {
 				}
 			}
 			if component == "keys" || component == "file" {
-				if err := os.Rename(link, link+".old"); err != nil {
+				if err := fsretry.Rename(link, link+".old"); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -75,7 +75,7 @@ linters:
         path-except: '_test\.go$'
       - linters: [forbidigo]
         text: 'Rename through fsretry\.Rename'
-        path: '(_test\.go$|^test/|^internal/fsretry/)'
+        path: '^internal/fsretry/'
       - linters: [forbidigo]
         text: 'Use state\.Open for production state stores\.'
         path: '_test\.go$'

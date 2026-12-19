@@ -27,6 +27,7 @@ import (
 
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/cloudflare/cftest"
+	"kedgr/internal/fsretry"
 )
 
 const maxControlBody = 1 << 20
@@ -352,7 +353,7 @@ func dumpState(f *cftest.Fake, path string) error {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Rename(name, path)
+		err = fsretry.Rename(name, path)
 	}
 	if err != nil {
 		_ = os.Remove(name)

@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+
+	"kedgr/internal/fsretry"
 )
 
 func setDACL(t *testing.T, path, sddl string) {
@@ -89,7 +91,7 @@ func TestSaveRefusesJunctions(t *testing.T) {
 					t.Fatal(err)
 				}
 				link = filepath.Join(link, "keys")
-				if err := os.Rename(link, filepath.Join(home, "oldkeys")); err != nil {
+				if err := fsretry.Rename(link, filepath.Join(home, "oldkeys")); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -115,7 +117,7 @@ func TestSaveRefusesWindowsFileSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	victim := filepath.Join(home, "victim")
-	if err = os.Rename(path, victim); err != nil {
+	if err = fsretry.Rename(path, victim); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.Symlink(victim, path); err != nil {

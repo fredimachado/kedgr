@@ -18,8 +18,8 @@ import (
 	"kedgr/internal/scope"
 )
 
-// DefaultBaseURL is the production Cloudflare API.
-const DefaultBaseURL = "https://api.cloudflare.com/client/v4"
+// DefaultBaseURL is the Cloudflare API used when a client has no explicit base. Tests may override it before running.
+var DefaultBaseURL = "https://api.cloudflare.com/client/v4"
 
 // ManagedComment marks the DNS records Kedgr creates. RecordComment adds the hosted environment to it.
 // Stored format: the ownership marker is written to Cloudflare DNS record comments and read back later, also by agents restored from a snapshot or backup

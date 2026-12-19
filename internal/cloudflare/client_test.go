@@ -23,6 +23,12 @@ import (
 // token is a test value, not a credential.
 const token = "cf-test-token-not-real"
 
+func TestProductionBaseURL(t *testing.T) {
+	if got := cloudflare.DefaultBaseURL; got != "https://api.cloudflare.com/client/v4" {
+		t.Fatalf("production API default = %q, want https://api.cloudflare.com/client/v4", got)
+	}
+}
+
 func newFake(t *testing.T) (*cftest.Fake, *cloudflare.Client) {
 	t.Helper()
 	f := cftest.New(token, "acct")

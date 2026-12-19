@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"kedgr/internal/engine"
+	"kedgr/internal/fsretry"
 	"kedgr/internal/nodeproto"
 )
 
@@ -192,7 +193,7 @@ func TestComposeFailedUpKeepsThePreviousFiles(t *testing.T) {
 		t.Errorf("after a failed up the root holds %v, want the project and the call log", entries)
 	}
 	// A node stopped after the candidate replaced the project, before Compose answered.
-	if err := os.Rename(dir, dir+".prev"); err != nil {
+	if err := fsretry.Rename(dir, dir+".prev"); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeDir(dir, composeFiles("candidate.txt")); err != nil {
@@ -203,7 +204,7 @@ func TestComposeFailedUpKeepsThePreviousFiles(t *testing.T) {
 		t.Fatalf("after an interrupted up the project holds %q, owned %d; want the previous files", got, owned(fresh))
 	}
 	// A node stopped between moving the project aside and installing the candidate.
-	if err := os.Rename(dir, dir+".prev"); err != nil {
+	if err := fsretry.Rename(dir, dir+".prev"); err != nil {
 		t.Fatal(err)
 	}
 	composeHandler(t, docker, root)

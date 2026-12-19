@@ -8,15 +8,38 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"kedgr/internal/dialtest"
 )
 
 // testToken is a bot token of the documented shape, made up for these tests.
 const testToken = "123456789:AAFake-token_for_tests"
+
+var productionTelegramURL string
+
+func TestMain(m *testing.M) {
+	productionTelegramURL = DefaultTelegramURL
+	DefaultTelegramURL = "https://" + dialtest.Refused
+	http.DefaultTransport = dialtest.Client().Transport
+	os.Exit(m.Run())
+}
+
+func TestTelegramTestDefaultIsRefused(t *testing.T) {
+	if want := "https://" + dialtest.Refused; DefaultTelegramURL != want {
+		t.Fatalf("test API default = %q, want %q", DefaultTelegramURL, want)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		tg := Telegram{Token: testToken, ChatID: "1"}
+		if err := tg.Notify(context.Background(), Alert{Text: "test"}); !errors.Is(err, ErrTelegramUnavailable) {
+			t.Fatalf("default Telegram request = %v, want unavailable", err)
+		}
+	})
+}
 
 func TestTelegramSendsChatAndText(t *testing.T) {
 	var mu sync.Mutex
@@ -72,14 +95,25 @@ func (rt *recordTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(rt.reply)), Header: make(http.Header), Request: r}, nil
 }
 
-func TestTelegramDefaultsToTheBotAPI(t *testing.T) {
+func TestTelegramUsesTheDefaultBase(t *testing.T) {
 	rt := &recordTransport{reply: `{"ok":true}`}
 	tg := &Telegram{Token: testToken, ChatID: "@kedgr_alerts", HTTP: &http.Client{Transport: rt}}
 	if err := tg.Notify(context.Background(), Alert{Text: "test"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := rt.last.URL.String(); got != "https://api.telegram.org/bot"+testToken+"/sendMessage" {
+	if got := rt.last.URL.String(); got != DefaultTelegramURL+"/bot"+testToken+"/sendMessage" {
 		t.Fatalf("default URL %q", got)
+	}
+}
+
+func TestTelegramProductionBase(t *testing.T) {
+	rt := &recordTransport{reply: `{"ok":true}`}
+	tg := &Telegram{BaseURL: productionTelegramURL, Token: testToken, ChatID: "@kedgr_alerts", HTTP: &http.Client{Transport: rt}}
+	if err := tg.Notify(context.Background(), Alert{Text: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := rt.last.URL.String(); got != "https://api.telegram.org/bot"+testToken+"/sendMessage" {
+		t.Fatalf("production URL %q", got)
 	}
 }
 
