@@ -29,6 +29,18 @@
 - Clear inherited `GIT_*` variables before running tests from a Git hook or
   rebase exec command, because a test's Git helper can otherwise change the
   contributor's repository instead of its fixture.
+- Default agent tests' `CloudflareAPIURL` and other outside API bases to
+  `http://` plus `dialtest.Refused`, using `dialtest.Dial`, unless the test
+  explicitly supplies a local fake, so a doctor check cannot reach a real API.
+
+## Fakes and fixtures
+
+- Build fake agent rows through one helper that fills every field the writer
+  always sets, because impossible rows cannot prove a consumer handles real
+  answers. Send deliberately malformed answers as raw bytes and label them.
+- Key a fake's inventory and mutations by the target the call names, or
+  assert its recorded call targets, so a call aimed at the wrong host or
+  Compose project fails the test.
 
 ## Time and events
 
@@ -100,5 +112,5 @@
   the producer's SIGPIPE can turn a match into failure.
 - Give CI and release module downloads a bounded retry for transport
   failures, so a transient proxy failure does not stop the build.
-- Pin or record the ShellCheck version used with actionlint, so new shell
-  diagnostics arrive through a deliberate tool upgrade.
+- Pin or record CI's ShellCheck version and use it locally, including with
+  actionlint, so new diagnostics arrive through a deliberate tool upgrade.

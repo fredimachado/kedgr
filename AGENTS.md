@@ -51,10 +51,15 @@ relative to the repository root unless linked.
 - Use the [PR template](.github/pull_request_template.md) even from the CLI.
   Keep both [release blocks](CONTRIBUTING.md#release-notes).
 - During a rebase, change only what conflicts require and preserve both sides'
-  behavior. Give any separate behavior change its own test, review and commit.
+  behavior; give any separate behavior change its own test, review and commit.
+  Inspect union-merged `.agent/corrections.md` and `test/e2e/durations.txt`
+  against the base so the diff contains only this branch's entries, each
+  whole and separated, because union merges can interleave them silently.
 
 ## Before pushing
 
+- Repeat the full checks after every rebase, even without a text conflict,
+  because a sibling change can break callers without editing the same lines.
 - Run `go test ./...` on both Windows and Linux. Check formatting including
   `third_party/` on a Linux checkout or rely on CI for formatting. Windows
   CRLF line endings make `gofmt -l` misleading. Use `-count=1` for Windows

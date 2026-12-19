@@ -11,6 +11,9 @@
 - Agent connection diagnostics use fixed text for transport and parser
   failures. Validate a URL segment against its domain grammar before including
   it in a public message. Malformed input gets a fixed message.
+- At a deadline, name a cause only when a completed attempt supports it;
+  otherwise report that the check could not run, because preparation can
+  consume the budget before any probe finishes.
 - The agent journal, OTLP records and public API errors use fixed categories
   for external failures. Keep the action, scope and available numeric status.
   SQLite and Docker errors, helper stderr, collector responses and SDK logs can
@@ -40,6 +43,14 @@
 
 ## Input and output
 
+- Before discarding resources on another agent's answer, parse it once as a
+  whole against the writer and the state's CHECK constraints, requiring and
+  forbidding fields for each row shape. Every acting path takes that parsed
+  result, so an impossible answer is refused with a fixed reason.
+- When a later step deletes a removal record, confirm the earlier destructive
+  request only on the exact success status the agent sends. Any other 2xx
+  stops the run with a fixed reason and keeps the record, because it does not
+  prove the resources were removed.
 - Give fixed UI guidance. Avoid generated shell commands because shells
   quote differently, trailing text breaks a copy, and a generated command can
   replace a working entry.
@@ -76,6 +87,9 @@
   or pull.
 - Count healthy replicas. After manual scaling a single Swarm replica can
   keep slot 2, so slots need not be numbered 1..N.
+- Check Swarm availability before starting a helper or Compose container on
+  an attachable overlay, because Docker cannot attach a standalone container
+  on a drained or paused node.
 - A container counts as healthy only when one inspect shows
   `State.Running` and `State.Health.Status` "healthy". Docker keeps the last
   probe status on a stopped container.

@@ -17,9 +17,14 @@ starting the next. Run commands from the repository root.
 3. Prepare one PR titled `Prepare Kedgr vX.Y.Z` on `chore/prepare-vX.Y.Z`
    with release note `NONE`.
    - [Stamp manifest keys and regenerate the reference](AGENTS.md#manifest-keys).
-   - Update the release link, `VERSION=` and `gh release download` in
-     [the installation guide](installation.md). Check that the release
-     notes cover upgrade steps. Keep versions on dated records.
+   - For a stable release, update the release link, `VERSION=` and
+     `gh release download` in [the installation guide](installation.md).
+     Prerelease prepares leave those stable installation references unchanged
+     so they still point to the latest stable release.
+   - Check that the release notes cover upgrade steps and keep versions on
+     dated records. A prerelease's upgrade action gives
+     `kedgr update --version vX.Y.Z-rc.N`, because an unpinned update selects
+     the latest stable release.
    - Run `KEDGR_RELEASE_VERSION=vX.Y.Z go test ./internal/manifest -run '^TestReleaseKeyVersions$'`.
 
 ## Verify and tag
@@ -53,7 +58,9 @@ starting the next. Run commands from the repository root.
 4. Verify a downloaded binary with
    `gh attestation verify FILE -R fredimachado/kedgr --signer-workflow fredimachado/kedgr/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z`.
 
-Never replace published files. Ship fixes in a new patch version.
+Never replace published files or delete a failed release tag; ship fixes
+under a new version. After a failed tag, compare generated notes with the
+last published release because the failed tag can become the automatic base.
 Use `gh release edit` to correct notes.
 
 ## Cloudflare OAuth client identity
