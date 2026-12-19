@@ -2190,3 +2190,217 @@ func TestCloudflareSavedDiscoverySessionRequiresConsentInGuides(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareEquivalentManagedAccessCredentialWithNarrowSession(t *testing.T) {
+	t.Setenv("KEDGR_ENV", "")
+	t.Setenv("CI", "")
+
+	stdScopes, _ := cfoauth.ProfileScopes("dns")
+
+	setup := func(t *testing.T) (*fakeConnectAgent, string, *cftest.OAuthFake) {
+		t.Helper()
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		dir := writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
+		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+		if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+			t.Fatal(err)
+		}
+		var zoneID string
+		fake, _ := setupCloudflareOAuthFixture(t, stdScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+			zoneID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+		})
+		accessPolicy, err := cloudflare.ResolvePolicy("acct-shop", cloudflare.Requirements{
+			DNS:     true,
+			Access:  true,
+			ZoneIDs: []string{zoneID},
+		}, cftestDefaultAccessGroups())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const curTokID = "00000000000000000000000000000098"
+		if _, ok := fake.SeedAccountToken(cftest.SeedTokenFixture{
+			AccountID:     "acct-shop",
+			ID:            curTokID,
+			Name:          "kedgr-shop-prod-access",
+			Status:        "active",
+			ProvisionerID: "000000000000000000000000000000a1",
+			Policies: []cftest.TokenPolicy{
+				{
+					Effect:    "allow",
+					Resources: map[string]string{"com.cloudflare.api.account.acct-shop": "*"},
+					PermissionGroups: []cftest.PermissionGroup{
+						{ID: cftest.TunnelWriteGroupID},
+						{ID: cftest.AccessAccountWriteGroupID},
+						{ID: cftest.AccessOrganizationsWriteGroupID},
+					},
+				},
+				{
+					Effect:    "allow",
+					Resources: map[string]string{"com.cloudflare.api.account.zone." + zoneID: "*"},
+					PermissionGroups: []cftest.PermissionGroup{
+						{ID: cftest.DNSWriteGroupID},
+						{ID: cftest.ZoneReadGroupID},
+					},
+				},
+			},
+		}); !ok {
+			t.Fatal("failed to seed managed Access token")
+		}
+		agent.credential.Mode = "managed"
+		agent.credential.SecretName = "CF_TOKEN"
+		agent.credential.AppliedAccountID = "acct-shop"
+		agent.credential.Revision = 3
+		agent.credential.AttemptID = "att-equiv-access-1"
+		agent.credential.RequiredZoneIDs = []string{zoneID}
+		agent.credential.AccessOutstanding = true
+		agent.credential.Dependencies = []string{"access", "ingress"}
+		agent.credential.Current = &api.CloudflareTokenMetadata{
+			ID:                curTokID,
+			Name:              "kedgr-shop-prod-access",
+			AccountID:         "acct-shop",
+			ClientID:          "000000000000000000000000000000a1",
+			ZoneIDs:           []string{zoneID},
+			AccessPermissions: true,
+			Policy:            accessPolicy,
+			CreatedAt:         time.Now().UTC().Add(-time.Hour),
+		}
+		agent.credential.Checks = []cloudflare.CapabilityCheck{
+			{Kind: "verify", ResourceID: curTokID, State: "ok"},
+			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "zone", ResourceID: zoneID, State: "ok"},
+			{Kind: "access_organizations", ResourceID: "acct-shop", State: "ok"},
+			{Kind: "access_apps", ResourceID: "acct-shop", State: "ok"},
+		}
+		return agent, cfg, fake
+	}
+
+	t.Run("dry_run_reports_unresolved_managed_action_without_claiming_update_or_additions", func(t *testing.T) {
+		_, cfg, fake := setup(t)
+		beforeCalls := len(fake.Calls())
+
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("dry-run text exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		text := out.String()
+		for _, forbidden := range []string{
+			"Cloudflare credentials need updating.",
+			"Add account-wide permissions",
+			"Added permissions:",
+		} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("equivalent managed Access dry-run must not contain %q:\n%s", forbidden, text)
+			}
+		}
+		for _, want := range []string{
+			"Additional Cloudflare consent is required.",
+			"access.write",
+			"access-acct.write",
+			"resolved after authorization",
+			"Access: Apps and Policies Write",
+			"Access: Organizations, Identity Providers, and Groups Write",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("dry-run text missing %q:\n%s", want, text)
+			}
+		}
+
+		out.Reset()
+		errs.Reset()
+		code = runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("dry-run JSON exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		var preview cloudflareConnectPreview
+		if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
+			t.Fatalf("decode JSON preview: %v\n%s", err, out.String())
+		}
+		if preview.PlannedAction != "incomplete" || !preview.Incomplete || !preview.AdditionalConsent || !preview.CloudflareAccess {
+			t.Fatalf("expected unresolved incomplete managed preview, got %+v", preview)
+		}
+		if len(preview.AddedPermissions) != 0 || preview.CredentialPolicy != nil {
+			t.Fatalf("equivalent managed Access dry-run must not report additions or invented policy: %+v", preview)
+		}
+		if !slices.Contains(preview.MissingScopes, "access.write") || !slices.Contains(preview.MissingScopes, "access-acct.write") {
+			t.Fatalf("missing_scopes = %v, want access.write and access-acct.write", preview.MissingScopes)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "permission_groups") != 0 || countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 {
+			t.Fatalf("dry-run called permission_groups or created tokens")
+		}
+	})
+
+	t.Run("interactive_connect_authorizes_then_resolves_to_noop_without_creating_token", func(t *testing.T) {
+		agent, cfg, fake := setup(t)
+		var browserOpens atomic.Int32
+		origBrowser := cloudflareBrowserOpener
+		cloudflareBrowserOpener = func(_ context.Context, link string) error {
+			browserOpens.Add(1)
+			go func() {
+				hc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+				r1, err := hc.Get(link)
+				if err != nil {
+					t.Errorf("start URL: %v", err)
+					return
+				}
+				r1.Body.Close()
+				authURL := r1.Header.Get("Location")
+				parsed, err := url.Parse(authURL)
+				if err != nil {
+					t.Errorf("parse auth URL: %v", err)
+					return
+				}
+				fake.Configure(cftest.OAuthConfig{
+					ClientID:    parsed.Query().Get("client_id"),
+					GrantID:     "grant-equiv-upgraded",
+					RedirectURI: parsed.Query().Get("redirect_uri"),
+					Scopes:      strings.Fields(parsed.Query().Get("scope")),
+					Accounts:    []string{"acct-shop"},
+					ExpiresIn:   3600,
+				})
+				r2, err := hc.Get(authURL)
+				if err != nil {
+					t.Errorf("authorize URL: %v", err)
+					return
+				}
+				r2.Body.Close()
+				r3, err := http.Get(r2.Header.Get("Location"))
+				if err != nil {
+					t.Errorf("callback URL: %v", err)
+					return
+				}
+				r3.Body.Close()
+			}()
+			return nil
+		}
+		t.Cleanup(func() { cloudflareBrowserOpener = origBrowser })
+
+		prevTTY := cloudflareIsTTY
+		cloudflareIsTTY = func(any) bool { return true }
+		t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
+		origConfirm := cloudflareConfirmFunc
+		var prompts []string
+		cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, _ string) (bool, error) {
+			prompts = append(prompts, prompt)
+			return true, nil
+		}
+		t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg}, &out, &errs)
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("interactive connect exit=%d err=%q out=%q", code, errs.String(), out.String())
+		}
+		if browserOpens.Load() != 1 || !slices.Equal(prompts, []string{"Authorize additional Cloudflare permissions? [y/N] "}) {
+			t.Fatalf("expected 1 browser auth and 1 auth prompt resolving to noop, got browsers=%d prompts=%q", browserOpens.Load(), prompts)
+		}
+		if !strings.Contains(out.String(), "already up to date. No change required.") {
+			t.Fatalf("expected noop outcome after authorization, got:\n%s", out.String())
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(deletedTokenIDs(fake.Calls()[beforeCalls:])) != 0 || len(agent.secretPosts) != 0 {
+			t.Fatalf("equivalent managed Access connect unexpectedly mutated tokens or agent")
+		}
+	})
+}

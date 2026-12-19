@@ -33,17 +33,18 @@ type cloudflarePlan struct {
 	ExpiresAt                   *time.Time
 	Revision                    int64
 
-	incomplete           bool
-	incompleteReason     string
-	missingScopes        []string
-	additionalConsent    bool
-	authorizedAdditional bool
-	accessPermissions    bool
-	preparation          *manifest.CloudflarePreparation
-	snippet              string
-	existingMode         string
-	existingTokenID      string
-	expiryKnown          bool
+	incomplete            bool
+	incompleteReason      string
+	missingScopes         []string
+	additionalConsent     bool
+	authorizedAdditional  bool
+	accessPermissions     bool
+	unresolvedPermissions []string
+	preparation           *manifest.CloudflarePreparation
+	snippet               string
+	existingMode          string
+	existingTokenID       string
+	expiryKnown           bool
 
 	// Preserve the first access decision without retaining credentials in the plan.
 	sessionErr    error
@@ -290,7 +291,7 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 		if target.status.Previous != nil {
 			plan.Action = "resume_required"
 			plan.expiryKnown = false
-			plan.Added, plan.Retained = plannedPermissionsByName(plan.Required, target.status, plan.Action, zoneNames, cleanupOnlySet, missing)
+			plan.Added, plan.Retained = plannedPermissionsByName(plan.Required, target.status, plan.Action, zoneNames, cleanupOnlySet)
 			return plan, nil
 		}
 		return incompleteScopeCloudflarePlan(plan, target.status, zoneNames, cleanupOnlySet, missing), nil
@@ -414,10 +415,32 @@ func incompleteCloudflarePlan(plan cloudflarePlan, accountID, reason string, mis
 	return plan
 }
 
+func managedCredentialNeedsReplacement(status api.CloudflareCredentialStatus, req cloudflare.Requirements) bool {
+	cur := status.Current
+	if cur == nil {
+		return false
+	}
+	if cur.AccessPermissions != req.Access || !sameSortedStrings(cur.ZoneIDs, req.ZoneIDs) {
+		return true
+	}
+	for _, ch := range status.Checks {
+		switch ch.State {
+		case "ok", "unavailable", "unchecked":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 func incompleteScopeCloudflarePlan(plan cloudflarePlan, status api.CloudflareCredentialStatus, zoneNames map[string]string, cleanupOnlyZones map[string]bool, missingScopes []string) cloudflarePlan {
 	switch {
 	case status.Mode == "managed" && status.Current != nil:
-		plan.Action = "replace"
+		if managedCredentialNeedsReplacement(status, plan.Required) {
+			plan.Action = "replace"
+		} else {
+			plan.Action = "incomplete"
+		}
 	case status.Mode == "manual":
 		plan.Action = "migrate"
 	default:
@@ -426,14 +449,42 @@ func incompleteScopeCloudflarePlan(plan cloudflarePlan, status api.CloudflareCre
 	plan.incomplete = true
 	plan.additionalConsent = true
 	plan.missingScopes = slices.Clone(missingScopes)
+	if plan.Action == "incomplete" {
+		plan.incompleteReason = fmt.Sprintf("additional Cloudflare sign-in permissions (%s) are required; exact permission groups and whether the managed credential needs updating are resolved after authorization", strings.Join(missingScopes, ", "))
+		plan.unresolvedPermissions, plan.Retained = plannedPermissionsByName(plan.Required, status, "create", zoneNames, cleanupOnlyZones)
+		return plan
+	}
 	plan.incompleteReason = fmt.Sprintf("additional Cloudflare sign-in permissions (%s) are required; exact permission groups are resolved after authorization", strings.Join(missingScopes, ", "))
-	plan.Added, plan.Retained = plannedPermissionsByName(plan.Required, status, plan.Action, zoneNames, cleanupOnlyZones, missingScopes)
+	plan.Added, plan.Retained = plannedPermissionsByName(plan.Required, status, plan.Action, zoneNames, cleanupOnlyZones)
 	return plan
 }
 
-func plannedPermissionsByName(req cloudflare.Requirements, status api.CloudflareCredentialStatus, action string, zoneNames map[string]string, cleanupOnlyZones map[string]bool, missingScopes []string) (added, retained []string) {
+func plannedPermissionsByName(req cloudflare.Requirements, status api.CloudflareCredentialStatus, action string, zoneNames map[string]string, cleanupOnlyZones map[string]bool) (added, retained []string) {
 	perms := cloudflare.Permissions(req.DNS, req.Access)
-	addAll := func() {
+	if action == "replace" && status.Current != nil {
+		cur := status.Current
+		for _, perm := range perms {
+			if perm.ResourceScope == "com.cloudflare.api.account" {
+				isAccess := perm.OAuthScope == cfoauth.ScopeAccessWrite || perm.OAuthScope == cfoauth.ScopeAccessAcctWrite
+				if isAccess && !cur.AccessPermissions {
+					added = append(added, fmt.Sprintf("%s (account)", perm.Name))
+				}
+				continue
+			}
+			for _, zID := range req.ZoneIDs {
+				scopeLabel := zID
+				if name := zoneNames[zID]; name != "" {
+					scopeLabel = fmt.Sprintf("%s, %s", name, zID)
+				}
+				label := fmt.Sprintf("%s (%s)", perm.Name, scopeLabel)
+				if cleanupOnlyZones[zID] {
+					retained = append(retained, label)
+				} else if !slices.Contains(cur.ZoneIDs, zID) {
+					added = append(added, label)
+				}
+			}
+		}
+	} else {
 		for _, perm := range perms {
 			if perm.ResourceScope == "com.cloudflare.api.account" {
 				added = append(added, fmt.Sprintf("%s (account)", perm.Name))
@@ -452,36 +503,6 @@ func plannedPermissionsByName(req cloudflare.Requirements, status api.Cloudflare
 				}
 			}
 		}
-	}
-
-	if action == "replace" && status.Current != nil {
-		cur := status.Current
-		for _, perm := range perms {
-			if perm.ResourceScope == "com.cloudflare.api.account" {
-				isAccess := perm.OAuthScope == cfoauth.ScopeAccessWrite || perm.OAuthScope == cfoauth.ScopeAccessAcctWrite
-				if (isAccess && !cur.AccessPermissions) || (isAccess && slices.Contains(missingScopes, perm.OAuthScope)) || (!isAccess && slices.Contains(missingScopes, perm.OAuthScope)) {
-					added = append(added, fmt.Sprintf("%s (account)", perm.Name))
-				}
-				continue
-			}
-			for _, zID := range req.ZoneIDs {
-				scopeLabel := zID
-				if name := zoneNames[zID]; name != "" {
-					scopeLabel = fmt.Sprintf("%s, %s", name, zID)
-				}
-				label := fmt.Sprintf("%s (%s)", perm.Name, scopeLabel)
-				if cleanupOnlyZones[zID] {
-					retained = append(retained, label)
-				} else if !slices.Contains(cur.ZoneIDs, zID) || slices.Contains(missingScopes, perm.OAuthScope) {
-					added = append(added, label)
-				}
-			}
-		}
-		if len(added) == 0 && len(retained) == 0 {
-			addAll()
-		}
-	} else {
-		addAll()
 	}
 
 	slices.Sort(added)
@@ -987,6 +1008,12 @@ func writeCloudflareConnectText(out io.Writer, plan cloudflarePlan) {
 		fmt.Fprintln(out, "\nRemoved permissions:")
 		for _, item := range plan.Removed {
 			fmt.Fprintf(out, "  - %s\n", item)
+		}
+	}
+	if len(plan.unresolvedPermissions) > 0 {
+		fmt.Fprintln(out, "\nPermissions to verify after authorization:")
+		for _, item := range plan.unresolvedPermissions {
+			fmt.Fprintf(out, "  %s\n", item)
 		}
 	}
 	if plan.additionalConsent {
