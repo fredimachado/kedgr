@@ -1748,3 +1748,53 @@ func TestCloudflareRotateOmitsExpiryAndPreviewsNoScheduledExpiry(t *testing.T) {
 		t.Fatalf("expected installed replacement to have nil ExpiresAt, got %+v", agent.credential.Current)
 	}
 }
+
+func TestCloudflareRotatePermissionGroupDiagnostics(t *testing.T) {
+	t.Run("catalog_refusal_prints_named_check", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, accountID, _, _, _ := rotateFixture(t, agent)
+		fake.SetPermissionGroups(accountID, []cftest.PermissionGroup{
+			{ID: "bad-id", Name: "SecretRowName", Scopes: []string{"com.cloudflare.api.account"}},
+		})
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("rotate exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		errText := errs.String()
+		if !strings.Contains(errText, "Cloudflare permission-group lookup failed: permission-group response: row 0: invalid id") {
+			t.Fatalf("stderr = %q, want named permission-group check", errText)
+		}
+		if strings.Contains(errText, "bad-id") || strings.Contains(errText, "SecretRowName") {
+			t.Fatalf("stderr leaked provider data: %q", errText)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
+			t.Fatalf("rotate mutated provider or agent")
+		}
+	})
+
+	t.Run("missing_required_group_prints_permission_name_and_usable_count", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, accountID, _, _, _ := rotateFixture(t, agent)
+		fake.SetPermissionGroups(accountID, []cftest.PermissionGroup{
+			{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write", Scopes: []string{"com.cloudflare.api.account"}},
+			{ID: cftest.DNSWriteGroupID, Name: "DNS Write", Scopes: []string{"com.cloudflare.api.account.zone"}},
+		})
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("rotate exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		errText := errs.String()
+		if !strings.Contains(errText, "resolve Cloudflare rotation policy:") ||
+			!strings.Contains(errText, "Zone Read") ||
+			!strings.Contains(errText, "2 usable groups") {
+			t.Fatalf("stderr = %q, want missing Zone Read and 2 usable groups", errText)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
+			t.Fatalf("rotate mutated provider or agent")
+		}
+	})
+}

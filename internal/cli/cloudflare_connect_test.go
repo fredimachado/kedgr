@@ -1739,3 +1739,98 @@ apps:
 		}
 	})
 }
+
+func TestCloudflareConnectPermissionGroupRefusals(t *testing.T) {
+	const accessManifest = `project: shop
+network: shop
+ingress:
+  cloudflare:
+    account_id: acct-shop
+    api_token_secret: CF_TOKEN
+    dns: true
+    tunnel: shop-prod
+    image: cloudflare/cloudflared:2026.11.0
+    access:
+      login: [onetimepin]
+      policies:
+        team:
+          emails: [ops@example.com]
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+        access: team
+`
+	boolPtr := func(v bool) *bool { return &v }
+
+	t.Run("missing_required_group_refuses_dry_run_and_real_connect_without_creating_token", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, accessManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+			f.SetPermissionGroups("acct-shop", []cftest.PermissionGroup{
+				{ID: cftest.TunnelWriteGroupID, Name: "Cloudflare Tunnel Write", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(true)},
+				{ID: cftest.DNSWriteGroupID, Name: "DNS Write", Scopes: []string{"com.cloudflare.api.account.zone"}, Category: "Zone", IsSelectable: boolPtr(true)},
+				{ID: cftest.ZoneReadGroupID, Name: "Zone Read", Scopes: []string{"com.cloudflare.api.account.zone"}, Category: "Zone", IsSelectable: boolPtr(true)},
+				{ID: cftest.AccessAccountWriteGroupID, Name: "Access: Apps and Policies Write", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(false)},
+				{ID: cftest.AccessZoneWriteGroupID, Name: "Access: Apps and Policies Write", Scopes: []string{"com.cloudflare.api.account.zone"}, Category: "Zone", IsSelectable: boolPtr(true)},
+				{ID: cftest.AccessOrganizationsWriteGroupID, Name: "Access: Organizations, Identity Providers, and Groups Write", Scopes: []string{"com.cloudflare.api.account"}, Category: "Account", IsSelectable: boolPtr(true)},
+			})
+		})
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{name: "dry_run", args: []string{"--context", "shop/prod", "--config", cfg, "--dry-run"}},
+			{name: "real_connect", args: []string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				beforeCalls := len(fake.Calls())
+				var out, errs bytes.Buffer
+				code := runCloudflareConnect(tc.args, &out, &errs)
+				if code != 1 {
+					t.Fatalf("%s exit=%d, want 1 (out=%q err=%q)", tc.name, code, out.String(), errs.String())
+				}
+				errText := errs.String()
+				if !strings.Contains(errText, "Cloudflare policy calculation failed:") ||
+					!strings.Contains(errText, "Access: Apps and Policies Write") ||
+					!strings.Contains(errText, "5 usable groups") {
+					t.Fatalf("%s stderr = %q, want missing permission name and usable group count", tc.name, errText)
+				}
+				if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
+					t.Fatalf("%s created token or posted secret on missing permission group", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("catalog_refusal_prints_named_check_without_leaking_values", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+			f.SetPermissionGroups("acct-shop", []cftest.PermissionGroup{
+				{ID: "not-32-hex-id", Name: "SensitiveProviderName", Scopes: []string{"com.cloudflare.api.account"}},
+			})
+		})
+		beforeCalls := len(fake.Calls())
+		var out, errs bytes.Buffer
+		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run"}, &out, &errs)
+		if code != 1 {
+			t.Fatalf("dry-run exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		}
+		errText := errs.String()
+		if !strings.Contains(errText, "Cloudflare permission-group discovery failed: permission-group response: row 0: invalid id") {
+			t.Fatalf("stderr = %q, want named permission-group check", errText)
+		}
+		if strings.Contains(errText, "not-32-hex-id") || strings.Contains(errText, "SensitiveProviderName") {
+			t.Fatalf("stderr leaked provider data: %q", errText)
+		}
+		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
+			t.Fatalf("dry-run mutated provider or agent")
+		}
+	})
+}
