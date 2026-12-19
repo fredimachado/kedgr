@@ -64,6 +64,18 @@
   `TestAttachEndsCleanlyBetweenFrames` and
   `TestAttachReportsAStreamCutInsideAPayload` check those two endings.
 
+## Streams
+
+- When rejecting a peer's stream mid-transfer, keep reading or draining
+  its remaining input and half-close the write side before closing, as
+  `importStream.failAndDrain` and `runImport` do, because closing TCP with
+  unread data can reset the connection and drop the final failure frame (#591).
+  Bound every drain and final-frame wait, as `runImport` does with `importIdle`.
+- After a stream write error, still read the peer's final frame before
+  closing, with a bounded wait such as `agentclient.StreamIdle` in
+  `streamVolume`, so the operator gets the reason instead of "ended without
+  an answer" without hanging on a silent peer.
+
 ## Docker and Compose
 
 - Collapse repeated identical Docker inspect entries before judging the
