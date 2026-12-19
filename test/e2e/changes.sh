@@ -17,6 +17,8 @@ while IFS= read -r path; do
       e2e=true harness=true
       [[ $path != *.go ]] || go=true ;;
     test/*) harness=true; [[ $path != *.go ]] || go=true ;;
+    scripts/ci/install-shellcheck.sh) harness=true actions=true ;;
+    scripts/ci/retry-download.sh) go=true e2e=true harness=true ;;
     scripts/*) go=true harness=true ;;
     *.md|*.MD) ;;
     *) go=true e2e=true harness=true actions=true ;;

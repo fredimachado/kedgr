@@ -32,7 +32,7 @@ jobs:
       # Same pattern as versionTag in internal/setup/binary.go: setup refuses any other version, so no other tag is published.
       - name: Check the version
         run: |
-          if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9][0-9A-Za-z.+_-]*$'; then
+          if ! grep -Eq '^v[0-9][0-9A-Za-z.+_-]*$' <<< "$VERSION"; then
             echo "tag $VERSION is not a release version (v<digit>...)" >&2
             exit 1
           fi
@@ -110,10 +110,14 @@ jobs:
           # No build cache in a release workflow, so a poisoned cache cannot reach the published binaries (zizmor cache-poisoning).
           cache: false
 
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
+
       # Same check as the gate: the build stamps the version, so it validates it too.
       - name: Check the version
         run: |
-          if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9][0-9A-Za-z.+_-]*$'; then
+          if ! grep -Eq '^v[0-9][0-9A-Za-z.+_-]*$' <<< "$VERSION"; then
             echo "tag $VERSION is not a release version (v<digit>...)" >&2
             exit 1
           fi
@@ -135,7 +139,10 @@ jobs:
       # The server installs the linux binaries, so check that they are static.
       - name: Check the Linux binary is static
         if: matrix.goos == 'linux'
-        run: file "dist/$NAME" | tee /dev/stderr | grep -q 'statically linked'
+        run: |
+          description=$(file "dist/$NAME")
+          printf '%s\n' "$description" >&2
+          grep -q 'statically linked' <<< "$description"
 
       # The amd64 binary runs on this runner; the arm64 one cannot run here without an emulator. version --json reports
       # release for every v-version, a dry run's included, so this asserts the same thing for a dry run as for a tag.
@@ -170,6 +177,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
 
       - name: Render notes for the job summary
         env:
@@ -231,6 +242,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
 
       - name: Render release notes
         env:
@@ -332,6 +347,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
 
       - name: Download the binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

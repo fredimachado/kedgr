@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 const (
@@ -17,6 +18,51 @@ const (
 type lookup struct {
 	body string
 	err  error
+}
+
+func TestRunChecksPRBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		wantCode   int
+	}{
+		{"missing", "Ordinary PR description.", 1},
+		{"empty", "```release-note\n \t\n```", 1},
+		{"NONE", "```release-note\nNONE\n```", 0},
+		{"text", "```release-note\nFix deploy output.\n```", 0},
+		{"inside another fence", "~~~markdown\n```release-note\nExample only.\n```\n~~~", 1},
+		{"unclosed", "```release-note\nUnfinished.", 1},
+		{"upgrade only", "```upgrade-action\nRestart the agent.\n```", 1},
+		{"CRLF", "```release-note\r\nNONE\r\n```\r\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr strings.Builder
+			output := func(name string, args ...string) (string, error) {
+				t.Fatalf("check must not run external commands: %s %q", name, args)
+				return "", nil
+			}
+			code := run([]string{"-check"}, "", strings.NewReader(tc.body), &stdout, &stderr, output)
+			if code != tc.wantCode {
+				t.Errorf("exit %d, want %d; stderr: %s", code, tc.wantCode, stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty output", stdout.String())
+			}
+			if tc.wantCode == 0 && stderr.Len() != 0 {
+				t.Errorf("stderr = %q, want empty output", stderr.String())
+			}
+			if tc.wantCode != 0 && !strings.Contains(stderr.String(), "release-note") {
+				t.Errorf("stderr = %q, want release-note guidance", stderr.String())
+			}
+		})
+	}
+}
+
+func TestRunCheckReportsReadError(t *testing.T) {
+	var stdout, stderr strings.Builder
+	code := run([]string{"-check"}, "", iotest.ErrReader(errors.New("read failed")), &stdout, &stderr, nil)
+	if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "read failed") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
+	}
 }
 
 func fixtureOutput(t *testing.T, tags string, history map[string]string, prs map[string]lookup) func(string, ...string) (string, error) {
@@ -57,7 +103,7 @@ func TestRunIncludesDirectCommits(t *testing.T) {
 	}, map[string]lookup{"11": {body: pr11}})
 
 	var stdout, stderr strings.Builder
-	if code := run([]string{versionTag}, repo, &stdout, &stderr, output); code != 0 {
+	if code := run([]string{versionTag}, repo, nil, &stdout, &stderr, output); code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr.String())
 	}
 
@@ -114,7 +160,7 @@ func TestRunUsesStableBaseForStableNotes(t *testing.T) {
 				target = tc.current
 			}
 			var stdout, stderr strings.Builder
-			if code := run(args, repo, &stdout, &stderr, fixtureOutput(t, tc.tags, tc.history, prs)); code != 0 {
+			if code := run(args, repo, nil, &stdout, &stderr, fixtureOutput(t, tc.tags, tc.history, prs)); code != 0 {
 				t.Fatalf("exit %d: %s", code, stderr.String())
 			}
 			notes := stdout.String()
@@ -155,7 +201,7 @@ func TestRunDoesNotWritePartialNotes(t *testing.T) {
 				return fixture(name, args...)
 			}
 			var stdout, stderr strings.Builder
-			if code := run([]string{versionTag}, repo, &stdout, &stderr, output); code == 0 {
+			if code := run([]string{versionTag}, repo, nil, &stdout, &stderr, output); code == 0 {
 				t.Error("got exit 0, want a failure")
 			}
 			if stdout.Len() != 0 {
