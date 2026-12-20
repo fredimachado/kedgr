@@ -241,6 +241,8 @@ func (s *setupServer) Run(ctx context.Context, script string, stdin io.Reader) (
 		return setup.Result{Stdout: noHeldVolumes(script)}, nil
 	case strings.HasPrefix(script, "# read server hostname\n"):
 		return setup.Result{Stdout: []byte("target-host\n")}, nil
+	case strings.HasPrefix(script, "# read node labels\n"):
+		return setup.Result{Stdout: []byte("{}\n")}, nil
 	}
 	return setup.Result{}, nil
 }

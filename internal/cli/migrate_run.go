@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -48,10 +49,10 @@ const (
 	migrateForeignVolume = " exists on the new server and was not created by this move: remove it by hand if it holds nothing you need"
 	// migrateVolumesLater ends a dry run's line for a setup.VolumesUnchecked answer.
 	migrateVolumesLater = "; the move checks them before it stops the apps"
-	// migratePlacementMismatch is the decide failure detail when an app pins placement.server to another server.
-	migratePlacementMismatch = "an app's placement names a different server"
-	// migratePinsUnchecked is a dry run's line when the old server's agent is too old to report placement pins.
-	migratePinsUnchecked = "the agent on the old server cannot report placement.server pins, so they could not be checked"
+	// migratePlacementMismatch is the decide failure detail when an app's placement does not match the new server.
+	migratePlacementMismatch = "an app's placement does not match the new server"
+	// migratePinsUnchecked is a dry run's line when the old server's agent is too old to report placement pins or labels.
+	migratePinsUnchecked = "the agent on the old server cannot report placement pins or labels, so they could not be checked"
 )
 
 // migrateRowZeroPreview is row 0's dry run with a selector: what it previews is the earlier move, on the configured server
@@ -69,6 +70,8 @@ type migrateServer interface {
 	provision(ctx context.Context) bool
 	// serverName returns the name the new server's agent will have (setup.ProbeServerName).
 	serverName(ctx context.Context) (string, error)
+	// nodeLabels returns the new server's current Swarm node labels (setup.ProbeNodeLabels).
+	nodeLabels(ctx context.Context) (map[string]string, error)
 	// heldVolumes reads which of names the server's Docker holds, with each one's move label (setup.ProbeVolumes).
 	heldVolumes(ctx context.Context, names []string) (map[string]string, error)
 	// install puts the moved state on the server with the key copy, then checks the agent with token.
@@ -288,9 +291,11 @@ func (m *migrateRun) preParkRefusal(ctx context.Context, claims map[string]strin
 }
 
 // placementRefusal refuses a new move before park when any app's target release pins placement.server to a server other
-// than the name the new server's agent will have. Each such app gets one line in m.lines. When the old server's agent is
-// too old to report pins (PinsChecked is false), a move is not refused, and a dry run adds a line that the pins could not
-// be checked.
+// than the name the new server's agent will have, or requires placement.labels the new server's node lacks or
+// mismatches (with kedgr.server=<new agent name> added as LabelOwnNode sets it on start). Each mismatched app (for
+// placement.server) or app role / connector (for placement.labels) gets one line in m.lines. When the old server's
+// agent is too old to report pins (PinsChecked is false), a move is not refused, and a dry run adds a line that they
+// could not be checked.
 func (m *migrateRun) placementRefusal(ctx context.Context) string {
 	if !m.c.PinsChecked {
 		if m.dry {
@@ -298,14 +303,19 @@ func (m *migrateRun) placementRefusal(ctx context.Context) string {
 		}
 		return ""
 	}
-	pinned := false
+	var hasServers, hasLabels bool
 	for _, a := range m.c.Apps {
 		if len(a.Servers) > 0 {
-			pinned = true
-			break
+			hasServers = true
+		}
+		for _, r := range a.Labels {
+			if len(r.Labels) > 0 {
+				hasLabels = true
+				break
+			}
 		}
 	}
-	if !pinned {
+	if !hasServers && !hasLabels {
 		return ""
 	}
 	target, err := m.srv.serverName(ctx)
@@ -315,6 +325,23 @@ func (m *migrateRun) placementRefusal(ctx context.Context) string {
 	if target == "" {
 		return "could not read the new server's name"
 	}
+	var nodeLabels map[string]string
+	labelsChecked := false
+	if hasLabels {
+		probed, err := m.srv.nodeLabels(ctx)
+		var unchecked *setup.LabelsUnchecked
+		switch {
+		case errors.As(err, &unchecked) && m.dry:
+			m.lines = append(m.lines, unchecked.Error()+migrateVolumesLater)
+		case err != nil:
+			return m.errText(err)
+		default:
+			nodeLabels = make(map[string]string, len(probed)+1)
+			maps.Copy(nodeLabels, probed)
+			nodeLabels["kedgr.server"] = target
+			labelsChecked = true
+		}
+	}
 	var mismatches []string
 	for _, a := range m.c.Apps {
 		var wrong []string
@@ -323,10 +350,20 @@ func (m *migrateRun) placementRefusal(ctx context.Context) string {
 				wrong = append(wrong, srv)
 			}
 		}
-		if len(wrong) == 0 {
+		if len(wrong) > 0 {
+			mismatches = append(mismatches, placementMismatchLine(a.Name, wrong, target))
+		}
+		if !labelsChecked {
 			continue
 		}
-		mismatches = append(mismatches, placementMismatchLine(a.Name, wrong, target))
+		for _, r := range a.Labels {
+			if len(r.Labels) == 0 {
+				continue
+			}
+			if missing := missingPlacementLabels(r.Labels, nodeLabels); len(missing) > 0 {
+				mismatches = append(mismatches, placementLabelsMismatchLine(a.Name, r.Role, missing))
+			}
+		}
 	}
 	if len(mismatches) == 0 {
 		return ""
@@ -345,6 +382,51 @@ func placementMismatchLine(app string, servers []string, target string) string {
 		remedy = "remove ingress.cloudflare.placement.server and run kedgr ingress apply before the move"
 	}
 	return "app " + app + ": its placement names " + noun + ", but the new server's agent is named " + target + ": " + remedy
+}
+
+// missingPlacementLabels returns the sorted required labels that have does not satisfy (key exact, value without case,
+// matching Swarm's node.labels.KEY==VALUE constraint).
+func missingPlacementLabels(required, have map[string]string) []manifest.LabelPair {
+	var missing []manifest.LabelPair
+	for _, k := range slices.Sorted(maps.Keys(required)) {
+		want := required[k]
+		if got, ok := have[k]; !ok || !strings.EqualFold(got, want) {
+			missing = append(missing, manifest.LabelPair{Key: k, Value: want})
+		}
+	}
+	return missing
+}
+
+func placementLabelsMismatchLine(app, role string, missing []manifest.LabelPair) string {
+	appOK := manifest.ValidAppName(app)
+	roleOK := role == "" || manifest.ValidAppName(role)
+	pairs := make([]string, 0, len(missing))
+	labelsOK := len(missing) > 0
+	for _, p := range missing {
+		if !manifest.ValidNodeLabel(p.Key, p.Value) {
+			labelsOK = false
+			break
+		}
+		pairs = append(pairs, p.Key+"="+p.Value)
+	}
+	connector := app == manifest.ConnectorAppName && role == ""
+	remedy := "label the new server's node with docker node update --label-add, or deploy the role without placement.labels, before the move"
+	if connector {
+		remedy = "label the new server's node with docker node update --label-add, or remove ingress.cloudflare.placement.labels and run kedgr ingress apply, before the move"
+	} else if role == "" {
+		remedy = "label the new server's node with docker node update --label-add, or deploy the app without placement.labels, before the move"
+	}
+	subject := "an app"
+	if appOK {
+		subject = "app " + app
+		if !connector && role != "" && roleOK {
+			subject += " role " + role
+		}
+	}
+	if !labelsOK || (!connector && role != "" && !roleOK) {
+		return subject + ": its placement needs labels that the new server's node lacks: " + remedy
+	}
+	return subject + ": its placement needs labels " + strings.Join(pairs, ", ") + ", which the new server's node lacks: " + remedy
 }
 
 // volumeRefusal is the fixed reason a new move cannot park because the selected server holds a volume of a name the move

@@ -11,6 +11,7 @@ import (
 	"kedgr/internal/agent"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
+	"kedgr/internal/strictjson"
 )
 
 // TargetCopy is what the target server holds of the environment a move installs.
@@ -78,6 +79,99 @@ func ProbeServerName(ctx context.Context, s *Session) (string, error) {
 		return "", fmt.Errorf("could not read the hostname of %s", s.R.Target())
 	}
 	return name, nil
+}
+
+// LabelsUnchecked is an answer of the node label check that leaves the labels unread without changing anything on the
+// server: a dry run reports it and goes on, a real run refuses with it. Its text is fixed.
+type LabelsUnchecked struct{ text string }
+
+func (e *LabelsUnchecked) Error() string { return e.text }
+
+// ErrLabelsDockerStopped is the answer of ProbeNodeLabels when Docker is installed on the new server but not running.
+var ErrLabelsDockerStopped = &LabelsUnchecked{"Docker does not run on the new server, so its node labels could not be checked"}
+
+// ProbeNodeLabels reads the target server's current Swarm node labels over the session's runner.
+// A server that shows no sign of Docker, or has an inactive Swarm, returns an empty map and no error; one with Docker
+// installed but not active returns ErrLabelsDockerStopped. No error carries what the server printed.
+func ProbeNodeLabels(ctx context.Context, s *Session) (map[string]string, error) {
+	if s.existing == nil && !s.configRead && s.F != nil && s.F.AgentConfig {
+		if _, err := s.loadConfig(ctx, true); err != nil {
+			return nil, err
+		}
+	}
+	socket := dockerSocket
+	if s.existing != nil && s.existing.DockerSocket != "" {
+		socket = s.existing.DockerSocket
+	}
+	res, err := s.R.Run(ctx, nodeLabelsScript(socket), nil)
+	if err != nil {
+		return nil, fmt.Errorf("could not read the node labels on %s: %w", s.R.Target(), err)
+	}
+	unread := fmt.Errorf("could not read the node labels on %s", s.R.Target())
+	if res.Code != 0 {
+		return nil, unread
+	}
+	switch string(res.Stdout) {
+	case "inactive\n":
+		return map[string]string{}, nil
+	case "docker-stopped\n":
+		return nil, ErrLabelsDockerStopped
+	}
+	labels, err := decodeNodeLabels(res.Stdout)
+	if err != nil {
+		return nil, unread
+	}
+	return labels, nil
+}
+
+// nodeLabelsScript reads this node's Swarm labels without contacting Docker while its service is not active. When
+// Docker is not active, the answer is inactive only when nothing shows Docker on the server (no unit, nothing at the
+// socket path, no docker command), and docker-stopped on any sign of it, matching volumeCheckScript.
+func nodeLabelsScript(socket string) string {
+	host := shellQuote("unix://" + socket)
+	return "# read node labels\nset -f\n" +
+		"if [ \"$(systemctl is-active docker 2>/dev/null)\" != active ]; then\n" +
+		"  if systemctl cat docker.service >/dev/null 2>&1 || [ -e " + shellQuote(socket) + " ] || command -v docker >/dev/null 2>&1; then\n" +
+		"    printf 'docker-stopped\\n'\n" +
+		"  else\n" +
+		"    printf 'inactive\\n'\n" +
+		"  fi\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"command -v docker >/dev/null 2>&1 || exit 1\n" +
+		"t=\n" +
+		"command -v timeout >/dev/null 2>&1 && t=\"timeout 30\"\n" +
+		"state=$($t docker --host " + host + " info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null)\n" +
+		"if [ \"$state\" != active ]; then\n" +
+		"  if [ \"$state\" = inactive ]; then\n" +
+		"    printf 'inactive\\n'\n" +
+		"    exit 0\n" +
+		"  fi\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"exec $t docker --host " + host + " node inspect self --format '{{json .Spec.Labels}}'\n"
+}
+
+func decodeNodeLabels(out []byte) (map[string]string, error) {
+	trimmed := bytes.TrimSpace(out)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return map[string]string{}, nil
+	}
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("not a JSON object")
+	}
+	var raw map[string]*string
+	if err := strictjson.Unmarshal(trimmed, &raw); err != nil {
+		return nil, err
+	}
+	labels := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if v == nil {
+			return nil, errors.New("null label value")
+		}
+		labels[k] = *v
+	}
+	return labels, nil
 }
 
 // VolumesUnchecked is an answer of the volume check that leaves the volumes unread without changing anything on the

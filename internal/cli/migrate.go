@@ -604,6 +604,10 @@ func (v *sessionServer) serverName(ctx context.Context) (string, error) {
 	return setup.ProbeServerName(ctx, v.s)
 }
 
+func (v *sessionServer) nodeLabels(ctx context.Context) (map[string]string, error) {
+	return setup.ProbeNodeLabels(ctx, v.s)
+}
+
 func (v *sessionServer) heldVolumes(ctx context.Context, names []string) (map[string]string, error) {
 	return setup.ProbeVolumes(ctx, v.s, names)
 }
