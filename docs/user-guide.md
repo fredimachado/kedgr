@@ -5382,7 +5382,7 @@ Besides these, Kedgr creates Docker objects: Swarm services named `<project>-<en
 
 If you rely on any of these scenarios, test them in a non-production environment first.
 
-- **Cloudflare** — Token scopes, API error codes, rate limits, `--replace-existing`, DNS conflicts, connector updates, the pinned image's readiness command on a running, ready connector, cross-account authorization, and the parts of the managed-credential lifecycle not yet run: `connect` with a changed policy, `--resume` after an interrupted `connect`, `rotate` or `disconnect`, orphan cleanup, and renaming a kept tunnel.
+- **Cloudflare** — Token scopes, API error codes, rate limits, `--replace-existing`, DNS conflicts, connector updates, the pinned image's readiness command on a running, ready connector, cross-account authorization, and the parts of the managed-credential lifecycle not yet run: `connect` with a changed policy, `--resume` after an interrupted `connect`, `rotate` or `disconnect`, and orphan cleanup.
 - **Compose hostnames** — `deploy --all`, `destroy` and `deploy --adopt` with Compose hostnames, approval of a held Compose deploy, and a published service on a second server.
 - **Contexts** — Links on macOS and Linux, and the UI picker's linked directories and its `c` key.
 - **Clusters** — More than two servers, multiple managers, manager failure, `kedgr setup --leave`, `kedgr server drain`, cluster backups and restores, Docker upgrades on a running cluster and encrypted overlays on a network with a 1500-byte MTU.
