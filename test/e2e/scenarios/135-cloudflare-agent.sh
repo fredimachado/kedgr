@@ -650,17 +650,27 @@ out=$(adm ingress apply --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "ingress apply for authorized zone succeeds" 0 "$code" "$out"
 expect_not_contains "ingress apply leaks no credential" "$out" "$child1_secret"
 
+created_status=$(adm ingress status --json) || die "capture created tunnel before restricted preview"
+created_tunnel_id=$(jq -er '.tunnel.id | select(type == "string" and length > 0)' <<<"$created_status") || die "read created tunnel ID"
+created_tunnel_name=$(jq -er '.tunnel.name | select(type == "string" and length > 0)' <<<"$created_status") || die "read created tunnel name"
+created_target="$created_tunnel_name-${created_tunnel_id:0:8}-kept-by-kedgr"
+preview_before=$(curl_local -f "http://$addr/_fake/state") || die "read provider before restricted preview"
+
 # 9c. Destroy preview under the restricted managed credential retains the tunnel with the fixed explanation.
 destroy_out=$(adm destroy --dry-run --tunnel --confirm "$PROJECT/$ENVN" --json 2>&1); code=$?
 expect_code "destroy preview under restricted credential exits 0" 0 "$code" "$destroy_out"
 expect_not_contains "destroy preview leaks no credential" "$destroy_out" "$child1_secret"
 retained_reason="managed Cloudflare credential is restricted to configured zones and cannot verify whether records in other zones point at the tunnel; delete the tunnel in Cloudflare and run kedgr destroy --tunnel again"
-if jq -e --arg reason "$retained_reason" \
-  '.destroy.tunnel != null and .destroy.tunnel.delete == false and (.destroy.tunnel.reasons | index($reason) != null)' <<<"$destroy_out" >/dev/null; then
+if jq -e --arg reason "$retained_reason" --arg notice "will rename the kept tunnel to $created_target" --arg id "$created_tunnel_id" --arg name "$created_tunnel_name" \
+  '.destroy.tunnel.id == $id and .destroy.tunnel.name == $name and .destroy.tunnel.delete == false and .destroy.tunnel.reasons == [$reason, $notice]' <<<"$destroy_out" >/dev/null; then
   pass "destroy preview explains why tunnel is retained under restricted zone set"
 else
   fail "destroy preview retained-tunnel explanation mismatch" "$destroy_out"
 fi
+
+preview_after=$(curl_local -f "http://$addr/_fake/state") || die "read provider after restricted preview"
+jq -e --argjson before "$preview_before" '. == $before' <<<"$preview_after" >/dev/null || die "restricted preview changed provider state"
+pass "restricted preview proposed $created_target ($created_tunnel_id) without provider writes"
 
 # Clean up applied ingress and web app explicitly and assert clean removal.
 base_manifest | write_manifest

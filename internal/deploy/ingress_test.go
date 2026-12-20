@@ -657,6 +657,14 @@ func TestIngressApplyCreatesTunnelConnectorRouteAndRecord(t *testing.T) {
 		t.Fatalf("tunnel %+v", tunnel)
 	}
 
+	st, err := f.store.Ingress(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created, err := f.store.TunnelCreated(context.Background(), st); err != nil || created != true {
+		t.Fatalf("created tunnel receipt = %v, %v; want true", created, err)
+	}
+
 	svc, err := f.docker.InspectService(ctx, "demo-test-ingress-connector")
 	if err != nil {
 		t.Fatal(err)
@@ -844,6 +852,14 @@ func TestRepeatIngressApplyLeavesTheConnectorRunning(t *testing.T) {
 	}
 	if steps := operationSteps(t, f.store, repeat.ID); !reflect.DeepEqual(steps, []string{`{"step":"connector unchanged"}`}) {
 		t.Fatalf("steps %v", steps)
+	}
+
+	st, err := f.store.Ingress(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created, err := f.store.TunnelCreated(context.Background(), st); err != nil || created != true {
+		t.Fatalf("created tunnel receipt = %v, %v; want true", created, err)
 	}
 
 	// Routes are still synced on a repeat apply: a rule that Cloudflare lost is written back, and the connector is untouched.
@@ -1112,6 +1128,14 @@ func TestIngressApplyKeepsForeignRulesOfAnExistingTunnel(t *testing.T) {
 	if op.State != "succeeded" {
 		t.Fatalf("state %s: %s", op.State, op.Err)
 	}
+	st, err := f.store.Ingress(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created, err := f.store.TunnelCreated(context.Background(), st); err != nil || created != false {
+		t.Fatalf("created tunnel receipt = %v, %v; want false", created, err)
+	}
+
 	cfg := f.tunnelConfig(id)
 	want := []string{"api.example.com||" + apiTarget, "other.example.com||http://other:80", "||http_status:503"}
 	if got := describeRules(cfg); !reflect.DeepEqual(got, want) {

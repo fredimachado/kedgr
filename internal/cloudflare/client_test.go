@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -563,5 +564,157 @@ func TestTheRecordCommentIsFrozen(t *testing.T) {
 	}
 	if got, ok := cloudflare.ManagedBy(cloudflare.DNSRecord{Comment: string(comment)}); !ok || got != id {
 		t.Errorf("owner of frozen comment = %+v, %t, want %+v, true", got, ok, id)
+	}
+}
+
+func TestRenameTunnelByID(t *testing.T) {
+	f, c := newFake(t)
+	id := f.AddTunnel("demo-prod", true)
+	f.AddTunnel("other", true)
+	f.SetConfig(id, json.RawMessage(`{"ingress":[{"service":"http_status:404"}]}`))
+	before := f.Snapshot()
+	const name = "demo-prod-12ab34cd-kept-by-kedgr"
+	type request struct {
+		method, path string
+		body         []byte
+	}
+	requests := make(chan request, 4)
+	handler := f.Handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		requests <- request{r.Method, r.URL.Path, raw}
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	c.BaseURL = srv.URL + "/client/v4"
+	err := c.RenameTunnel(context.Background(), "acct", id, name)
+	path := "/client/v4/accounts/acct/cfd_tunnel/" + id
+	select {
+	case got := <-requests:
+		if got.method != http.MethodPatch || got.path != path {
+			t.Fatalf("request %s %s, want PATCH %s", got.method, got.path, path)
+		}
+		assertSameJSON(t, []byte(`{"name":"`+name+`"}`), got.body)
+	default:
+		t.Fatal("rename made no request")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := f.Snapshot()
+	if len(after.Writes) != 1 || after.Writes[0].Kind != "tunnel_rename" || after.Writes[0].Target != id || after.Writes[0].Method != http.MethodPatch || after.Writes[0].Path != strings.TrimPrefix(path, "/client/v4") {
+		t.Fatalf("rename writes: %+v", after.Writes)
+	}
+	before.Tunnels[0].Name = name
+	before.Writes = after.Writes
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("rename changed more than the name: before %+v after %+v", before, after)
+	}
+
+	t.Run("managed credential", func(t *testing.T) {
+		env := newAccountTokenEnv(t, nil)
+		policy := env.resolvePolicy(t, env.account0, cloudflare.Requirements{})
+		issued, err := env.oauthClient.CreateAccountToken(context.Background(), cloudflare.TokenSpec{Name: "rename-test", Policy: policy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		account := env.fake.AddAccount(env.account0, "Primary")
+		id := account.AddTunnel("demo-prod", true)
+		if err := env.childClient(issued.Value).RenameTunnel(context.Background(), env.account0, id, name); err != nil {
+			t.Fatal(err)
+		}
+		got, err := env.childClient(issued.Value).GetTunnel(context.Background(), env.account0, id)
+		if err != nil || got.ID != id || got.Name != name {
+			t.Fatalf("managed rename: %+v %v", got, err)
+		}
+	})
+}
+
+func TestRenameTunnelRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, body string
+		status, code       int
+	}{
+		{"missing name", "live", `{}`, 400, 1001},
+		{"empty name", "live", `{"name":""}`, 400, 1001},
+		{"null name", "live", `{"name":null}`, 400, 1001},
+		{"non-string name", "live", `{"name":42}`, 400, 1001},
+		{"extra field", "live", `{"name":"renamed","tunnel_secret":"must-not-change"}`, 400, 1001},
+		{"wrong key case", "live", `{"Name":"renamed"}`, 400, 1001},
+		{"repeated key", "live", `{"name":"first","name":"renamed"}`, 400, 1001},
+		{"invalid UTF-8", "live", "{\"name\":\"\xff\"}", 400, 1001},
+		{"array", "live", `[]`, 400, 1001},
+		{"null", "live", `null`, 400, 1001},
+		{"trailing object", "live", `{"name":"renamed"}{}`, 400, 1001},
+		{"oversized", "live", `{"name":"renamed"}` + strings.Repeat(" ", 1<<20), 400, 1001},
+		{"unknown", "unknown", `{"name":"renamed"}`, 404, 7003},
+		{"deleted", "deleted", `{"name":"renamed"}`, 404, 7003},
+		{"occupied name", "live", `{"name":"other"}`, 409, 1013},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c := newFake(t)
+			live := f.AddTunnel("demo-prod", true)
+			f.AddTunnel("other", true)
+			deleted := f.AddTunnel("deleted", true)
+			f.DeleteTunnel(deleted)
+			id := map[string]string{"live": live, "deleted": deleted, "unknown": "missing"}[tc.target]
+			before := f.Snapshot()
+			req, err := http.NewRequest(http.MethodPatch, c.BaseURL+"/accounts/acct/cfd_tunnel/"+id, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			var body struct {
+				Success bool `json:"success"`
+				Errors  []struct {
+					Code int `json:"code"`
+				} `json:"errors"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.status || body.Success || len(body.Errors) != 1 || body.Errors[0].Code != tc.code {
+				t.Fatalf("refusal HTTP %d %+v, want HTTP %d code %d", resp.StatusCode, body, tc.status, tc.code)
+			}
+			if after := f.Snapshot(); !reflect.DeepEqual(before, after) {
+				t.Fatalf("refused rename changed inventory: before %+v after %+v", before, after)
+			}
+		})
+	}
+}
+
+func TestRenameTunnelRequiresConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name, result string
+		status       int
+	}{
+		{"wrong id", `{"id":"other","name":"renamed"}`, 200},
+		{"wrong name", `{"id":"tunnel-id","name":"other"}`, 200},
+		{"provider refusal", `null`, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprintf(w, `{"success":%t,"result":%s}`, tc.status == 200, tc.result)
+			}))
+			t.Cleanup(srv.Close)
+			c := &cloudflare.Client{BaseURL: srv.URL, Token: token}
+			err := c.RenameTunnel(context.Background(), "acct", "tunnel-id", "renamed")
+			if tc.status != 200 {
+				requireAPIError(t, err, token, tc.status)
+			} else if err == nil {
+				t.Fatal("unconfirmed rename accepted")
+			}
+		})
 	}
 }

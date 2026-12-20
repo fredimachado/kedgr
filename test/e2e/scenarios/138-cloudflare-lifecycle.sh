@@ -765,16 +765,29 @@ else
   fail "adopt state after disconnect refusal" "$st_adopt_still"
 fi
 
+retained_reason="managed Cloudflare credential is restricted to configured zones and cannot verify whether records in other zones point at the tunnel; delete the tunnel in Cloudflare and run kedgr destroy --tunnel again"
+adopt_tun_name="$adopt_proj-tun-$nonce"
+
 # 8. Destroy disposable ingress using restricted credentials: verify tunnel is kept.
 #    8a (adopt fixture): delete tunnel via fake operator control, rerun destroy --tunnel, then disconnect.
+adopt_preview=$("$BIN" destroy --project "$adopt_proj" -e adopt --config "$cfg" --confirm "$adopt_proj/adopt" --tunnel --dry-run --json) || die "preview adopted tunnel retention"
+jq -e --arg id "$adopt_tun_id" --arg name "$adopt_tun_name" --arg reason "$retained_reason" '.destroy.tunnel.id == $id and .destroy.tunnel.name == $name and .destroy.tunnel.reasons == [$reason]' <<<"$adopt_preview" >/dev/null || die "adopted preview must not propose a rename" "$adopt_preview"
 out=$("$BIN" destroy --project "$adopt_proj" -e adopt --config "$cfg" --confirm "$adopt_proj/adopt" --tunnel 2>&1); code=$?
 expect_code "destroy adopt fixture under restricted credential succeeds" 0 "$code" "$out"
 adopt_deployed=""
 st_adopt_kept=$("$CF_CLI_BIN" cloudflare status --context "$adopt_proj/adopt" --config "$cfg" --json) || die "adopt status after restricted destroy"
-if jq -e --arg tid "$adopt_tun_id" '.kept_tunnel.id == $tid and ((.dependencies // []) | length == 0)' <<<"$st_adopt_kept" >/dev/null; then
+if jq -e --arg tid "$adopt_tun_id" --arg name "$adopt_tun_name" '.kept_tunnel.id == $tid and .kept_tunnel.name == $name and ((.dependencies // []) | length == 0)' <<<"$st_adopt_kept" >/dev/null; then
   pass "restricted destroy kept tunnel and cleared live dependencies on adopt fixture"
 else
   fail "adopt status after restricted destroy" "$st_adopt_kept"
+fi
+
+fake_adopt=$(curl_local -f "http://$addr/_fake/state") || die "read adopted tunnel after restricted destroy"
+if jq -e --arg id "$adopt_tun_id" --arg name "$adopt_tun_name"   \
+  '([.tunnels[] | select(.id == $id and .name == $name and .deleted_at == null)] | length == 1) and ([.writes[] | select(.kind == "tunnel_rename" and .target == $id)] | length == 0)' <<<"$fake_adopt" >/dev/null; then
+  pass "adopted tunnel kept its exact name $adopt_tun_name ($adopt_tun_id) without PATCH"
+else
+  fail "adopted tunnel name or rename writes changed" "$fake_adopt"
 fi
 
 manual_tok=$(cat "$manual_file")
@@ -799,26 +812,88 @@ out=$("$BIN" deploy "$app" --version "$WEB_V1_DIGEST" --project "$kept_proj" -e 
 expect_code "deploy web v1 on kept-tunnel fixture" 0 "$code" "$out"
 out=$("$BIN" ingress apply --project "$kept_proj" -e kept --config "$cfg" --manifest-dir "$work/kept/.kedgr" 2>&1); code=$?
 expect_code "apply ingress on kept-tunnel fixture" 0 "$code" "$out"
-kept_tun_id=$("$BIN" ingress status --project "$kept_proj" -e kept --config "$cfg" --json | jq -er '.tunnel.id') || die "read kept fixture tunnel ID"
+kept_ingress=$("$BIN" ingress status --project "$kept_proj" -e kept --config "$cfg" --json) || die "read kept fixture ingress status"
+kept_tun_id=$(jq -er '.tunnel.id | select(type == "string" and length > 0)' <<<"$kept_ingress") || die "read kept fixture tunnel ID"
+kept_tun_name="$kept_proj-tun-$nonce"
+kept_target="$kept_tun_name-${kept_tun_id:0:8}-kept-by-kedgr"
+fake_before=$(curl_local -f "http://$addr/_fake/state") || die "read created tunnel before preview"
+jq -e --arg id "$kept_tun_id" --arg name "$kept_tun_name"   \
+  '([.tunnels[] | select(.id == $id and .name == $name and .deleted_at == null)] | length == 1) and ([.writes[] | select(.kind == "tunnel_rename" and .target == $id)] | length == 0)' <<<"$fake_before" >/dev/null || die "created fixture must have one live working name and no rename writes"
+
+preview=$("$BIN" destroy --project "$kept_proj" -e kept --config "$cfg" --confirm "$kept_proj/kept" --tunnel --dry-run --json) || die "preview created restricted destroy"
+if jq -e --arg id "$kept_tun_id" --arg name "$kept_tun_name" --arg reason "$retained_reason" --arg notice "will rename the kept tunnel to $kept_target" \
+  '.destroy.tunnel.id == $id and .destroy.tunnel.name == $name and .destroy.tunnel.delete == false and .destroy.tunnel.reasons == [$reason, $notice]' <<<"$preview" >/dev/null; then
+  pass "restricted preview proposed exact target $kept_target for $kept_tun_id"
+else
+  fail "restricted preview target or reasons" "$preview"
+fi
+fake_preview=$(curl_local -f "http://$addr/_fake/state") || die "read created tunnel after preview"
+jq -e --argjson before "$fake_before" '. == $before' <<<"$fake_preview" >/dev/null || die "restricted preview changed fake Cloudflare"
+pass "restricted preview preserved full provider snapshot and made zero rename writes"
 
 out=$("$BIN" destroy --project "$kept_proj" -e kept --config "$cfg" --confirm "$kept_proj/kept" --tunnel 2>&1); code=$?
 expect_code "destroy kept-tunnel fixture under restricted credential succeeds" 0 "$code" "$out"
+printf '%s\n' "$out" >"$work/kept-destroy.txt"
+grep -Fx "  renamed kept tunnel $kept_tun_name to $kept_target" <<<"$out" || die "missing exact rename success step" "$out"
+pass "renamed kept tunnel $kept_tun_name to $kept_target"
+kept_deployed=""
+st_kept=$("$CF_CLI_BIN" cloudflare status --context "$kept_proj/kept" --config "$cfg" --json) || die "status after created restricted destroy"
+fake_renamed=$(curl_local -f "http://$addr/_fake/state") || die "read renamed tunnel"
+if jq -e --arg id "$kept_tun_id" --arg name "$kept_target" '.kept_tunnel.id == $id and .kept_tunnel.name == $name' <<<"$st_kept" >/dev/null && \
+  jq -e --arg id "$kept_tun_id" --arg name "$kept_target"     \
+  '([.tunnels[] | select(.id == $id and .name == $name and .deleted_at == null)] | length == 1) and ([.writes[] | select(.kind == "tunnel_rename" and .target == $id)] | length == 1)' <<<"$fake_renamed" >/dev/null; then
+  pass "fake and status agree on renamed tunnel $kept_target ($kept_tun_id), one PATCH"
+else
+  fail "confirmed renamed tunnel identity or write count" "$st_kept"
+fi
+out=$("$BIN" destroy --project "$kept_proj" -e kept --config "$cfg" --confirm "$kept_proj/kept" --tunnel 2>&1); code=$?
+expect_code "repeat restricted destroy succeeds" 0 "$code" "$out"
+fake_repeat=$(curl_local -f "http://$addr/_fake/state") || die "read provider after repeat destroy"
+jq -e --argjson before "$fake_renamed" '. == $before' <<<"$fake_repeat" >/dev/null || die "repeat destroy changed provider or added another PATCH"
+pass "repeat destroy preserved renamed name and made no second PATCH"
+repeat_preview=$("$BIN" destroy --project "$kept_proj" -e kept --config "$cfg" --confirm "$kept_proj/kept" --tunnel --dry-run --json) || die "preview already renamed tunnel"
+jq -e --arg id "$kept_tun_id" --arg name "$kept_target" --arg reason "$retained_reason" '.destroy.tunnel.id == $id and .destroy.tunnel.name == $name and .destroy.tunnel.reasons == [$reason]' <<<"$repeat_preview" >/dev/null || die "repeat preview proposed another rename" "$repeat_preview"
+
+# The original working name is free; applying creates a fresh ID and clears the single kept record.
+old_kept_id="$kept_tun_id"
+old_kept_target="$kept_target"
+kept_deployed=1
+out=$("$BIN" deploy "$app" --version "$WEB_V1_DIGEST" --project "$kept_proj" -e kept --config "$cfg" --manifest-dir "$work/kept/.kedgr" 2>&1); code=$?
+expect_code "redeploy kept fixture web app" 0 "$code" "$out"
+out=$("$BIN" ingress apply --project "$kept_proj" -e kept --config "$cfg" --manifest-dir "$work/kept/.kedgr" 2>&1); code=$?
+expect_code "reapply under working name creates fresh tunnel" 0 "$code" "$out"
+fake_fresh=$(curl_local -f "http://$addr/_fake/state") || die "read provider after fresh apply"
+kept_tun_id=$(jq -er --arg name "$kept_tun_name" '[.tunnels[] | select(.name == $name and .deleted_at == null)] | if length == 1 then .[0].id | select(type == "string" and length > 0) else error("expected one fresh tunnel") end' <<<"$fake_fresh") || die "capture one fresh tunnel ID"
+st_fresh=$("$CF_CLI_BIN" cloudflare status --context "$kept_proj/kept" --config "$cfg" --json) || die "status after fresh apply"
+if [ "$kept_tun_id" != "$old_kept_id" ] && jq -e --arg id "$old_kept_id" --arg name "$old_kept_target"   \
+  '([.tunnels[] | select(.id == $id and .name == $name and .deleted_at == null)] | length == 1)' <<<"$fake_fresh" >/dev/null && \
+  jq -e '.kept_tunnel == null' <<<"$st_fresh" >/dev/null; then
+  pass "fresh tunnel $kept_tun_name ($kept_tun_id) replaced kept record; old $old_kept_target ($old_kept_id) remains"
+else
+  fail "fresh apply must preserve old renamed tunnel and clear kept record" "$fake_fresh"
+fi
+kept_target="$kept_tun_name-${kept_tun_id:0:8}-kept-by-kedgr"
+out=$("$BIN" destroy --project "$kept_proj" -e kept --config "$cfg" --confirm "$kept_proj/kept" --tunnel 2>&1); code=$?
+expect_code "destroy fresh tunnel before disconnect" 0 "$code" "$out"
+grep -Fx "  renamed kept tunnel $kept_tun_name to $kept_target" <<<"$out" || die "missing fresh tunnel rename step" "$out"
+pass "renamed kept tunnel $kept_tun_name to $kept_target"
 kept_deployed=""
 d_kept_text=$("$CF_CLI_BIN" cloudflare disconnect --context "$kept_proj/kept" --config "$cfg" --confirm "$kept_proj/kept" 2>"$work/d-kept.err"); code=$?
 expect_code "disconnect with only a kept tunnel succeeds" 0 "$code" "$d_kept_text$(cat "$work/d-kept.err")"
-if grep -q "$kept_proj-tun-$nonce" <<<"$d_kept_text" && grep -q "$kept_tun_id" <<<"$d_kept_text" && grep -q "destroy --tunnel" <<<"$d_kept_text"; then
+if grep -Fx "  Kept tunnel:  $kept_target ($kept_tun_id)" <<<"$d_kept_text" && grep -q "destroy --tunnel" <<<"$d_kept_text"; then
   pass "disconnect with kept tunnel explained tunnel name, ID, and destroy --tunnel consequence"
 else
   fail "disconnect kept-tunnel text explanation" "$d_kept_text"
 fi
 fake_kept=$(curl_local -f "http://$addr/_fake/state") || die "read fake state after kept-tunnel disconnect"
-if jq -e --arg tid "$kept_tun_id" 'any(.tunnels[]; .id == $tid and .deleted_at == null)' <<<"$fake_kept" >/dev/null; then
+if jq -e --arg tid "$kept_tun_id" --arg name "$kept_target" --arg old "$old_kept_id" --arg oldname "$old_kept_target" \
+  '([.tunnels[] | select(.id == $tid and .name == $name and .deleted_at == null)] | length == 1) and ([.tunnels[] | select(.id == $old and .name == $oldname and .deleted_at == null)] | length == 1)' <<<"$fake_kept" >/dev/null; then
   pass "disconnect with kept tunnel did not delete the tunnel in Cloudflare"
 else
   fail "kept tunnel was deleted during disconnect" "$fake_kept"
 fi
 st_kept_after=$("$CF_CLI_BIN" cloudflare status --context "$kept_proj/kept" --config "$cfg" --json) || die "status after kept-tunnel disconnect"
-if jq -e --arg tid "$kept_tun_id" '.mode == "missing" and .kept_tunnel.id == $tid' <<<"$st_kept_after" >/dev/null; then
+if jq -e --arg tid "$kept_tun_id" --arg name "$kept_target" '.mode == "missing" and .kept_tunnel.id == $tid and .kept_tunnel.name == $name' <<<"$st_kept_after" >/dev/null; then
   pass "disconnect preserved kept_tunnel bookkeeping on agent"
 else
   fail "kept_tunnel record after disconnect" "$st_kept_after"

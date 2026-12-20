@@ -329,6 +329,13 @@ func (c *Controller) tunnelPlan(ctx context.Context, st *state.IngressState, has
 	}
 	if managed.managed {
 		plan.Reasons = []string{tunnelRestrictedReason}
+		name, err := c.keptTunnelRename(ctx, *st, tunnel)
+		if err != nil {
+			return nil, err
+		}
+		if name != "" && tunnel.Name != name {
+			plan.Reasons = append(plan.Reasons, "will rename the kept tunnel to "+name)
+		}
 		return plan, nil
 	}
 	reasons, err := tunnelReasons(ctx, cf, *st, routes, records)
@@ -606,6 +613,9 @@ func (c *Controller) finishTunnel(ctx context.Context, opID string, step func(st
 		return err
 	}
 	if managed.managed {
+		if err := c.renameKeptTunnel(ctx, opID, cf, &st, tunnel, step); err != nil {
+			return err
+		}
 		return keep(tunnelRestrictedReason)
 	}
 	reasons, err := tunnelReasons(ctx, cf, st, nil, nil)
@@ -639,4 +649,45 @@ func (c *Controller) finishTunnel(ctx context.Context, opID string, step func(st
 	}
 	step("deleted tunnel " + st.TunnelName)
 	return c.Store.ClearKeptTunnel(ctx, opID)
+}
+
+func keptTunnelName(name, id string) string {
+	if len(id) < 8 {
+		return ""
+	}
+	prefix := strings.ToLower(id[:8])
+	for _, ch := range prefix {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return ""
+		}
+	}
+	return name + "-" + prefix + "-kept-by-kedgr"
+}
+
+func (c *Controller) keptTunnelRename(ctx context.Context, st state.IngressState, tunnel cloudflare.Tunnel) (string, error) {
+	created, err := c.Store.TunnelCreated(ctx, st)
+	if err != nil || !created || tunnel.ID != st.TunnelID {
+		return "", err
+	}
+	name := keptTunnelName(st.TunnelName, st.TunnelID)
+	if name == "" || tunnel.Name != st.TunnelName && tunnel.Name != name {
+		return "", nil
+	}
+	return name, nil
+}
+
+func (c *Controller) renameKeptTunnel(ctx context.Context, opID string, cf *cloudflare.Client, st *state.IngressState, tunnel cloudflare.Tunnel, step func(string)) error {
+	name, err := c.keptTunnelRename(ctx, *st, tunnel)
+	if err != nil || name == "" {
+		return err
+	}
+	if tunnel.Name != name {
+		if err := cf.RenameTunnel(ctx, st.AccountID, st.TunnelID, name); err != nil {
+			step("could not rename kept tunnel " + st.TunnelName + "; it keeps its name")
+			return nil
+		}
+		step("renamed kept tunnel " + st.TunnelName + " to " + name)
+	}
+	st.TunnelName = name
+	return c.Store.SetKeptTunnel(ctx, opID, *st)
 }

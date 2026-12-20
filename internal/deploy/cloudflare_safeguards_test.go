@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -298,40 +300,69 @@ func TestDestroyKeepsTunnelWhenZoneInventoryRestricted(t *testing.T) {
 	// Migrate the fixture's Cloudflare credential to a managed exact-zone credential restricted to f.zone.
 	installManagedCloudflare(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken)
 
-	// 1. Preview retains the existing tunnel with a fixed explanation and makes zero Cloudflare writes.
+	target := fmt.Sprintf("%s-%.8s-kept-by-kedgr", ingressTunnel, f.tunnelID)
 	before := f.cf.Snapshot()
-	plan := f.plan(func(r *Request) { r.Tunnel = true })
-	if plan.Tunnel == nil {
-		t.Fatal("destroy preview returned nil TunnelPlan")
+	preview := func(r *Request) { r.Tunnel = true; r.RequestID = "restricted-preview" }
+	plan := f.plan(preview)
+	wantReasons := []string{
+		"managed Cloudflare credential is restricted to configured zones and cannot verify whether records in other zones point at the tunnel; delete the tunnel in Cloudflare and run kedgr destroy --tunnel again",
+		"will rename the kept tunnel to " + target,
 	}
-	if plan.Tunnel.Delete {
-		t.Fatalf("destroy preview proposed deleting tunnel under restricted managed credential: %+v", plan.Tunnel)
+	if plan.Tunnel == nil || plan.Tunnel.Delete || plan.Tunnel.Name != ingressTunnel || plan.Tunnel.ID != f.tunnelID || !slices.Equal(plan.Tunnel.Reasons, wantReasons) {
+		t.Fatalf("restricted preview: %+v, want reasons %v", plan.Tunnel, wantReasons)
 	}
-	if len(plan.Tunnel.Reasons) == 0 || !strings.Contains(strings.Join(plan.Tunnel.Reasons, " "), "other zones") {
-		t.Fatalf("destroy preview reasons = %v, want restricted-zone explanation", plan.Tunnel.Reasons)
+	if again := f.plan(preview); !reflect.DeepEqual(again.Tunnel, plan.Tunnel) {
+		t.Fatalf("preview changed: %+v -> %+v", plan.Tunnel, again.Tunnel)
 	}
-	if after := f.cf.Snapshot(); after.ConfigPuts != before.ConfigPuts || after.RecordWrites != before.RecordWrites {
-		t.Fatalf("destroy preview wrote to Cloudflare")
+	if after := f.cf.Snapshot(); !reflect.DeepEqual(before, after) {
+		t.Fatalf("preview wrote to Cloudflare: before %+v after %+v", before, after)
+	}
+	if _, err := f.store.OperationForRequest(ctx, "restricted-preview"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("preview operation: %v", err)
+	}
+	if _, err := f.store.KeptTunnel(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("preview wrote kept state: %v", err)
 	}
 
-	// 2. Execution removes apps, routes and connector, but retains the existing tunnel and kept_tunnel record.
 	op := f.destroy("destroy-restricted-1", func(r *Request) { r.Tunnel = true })
 	if op.State != "succeeded" {
 		t.Fatalf("destroy execution = %s %q", op.State, op.Err)
 	}
-	if f.tunnel() == nil {
-		t.Fatal("destroy deleted tunnel under restricted managed credential")
+	live, err := f.api.GetTunnel(ctx, ingressAccount, f.tunnelID)
+	if err != nil || live.ID != f.tunnelID || live.Name != target || live.DeletedAt != nil {
+		t.Fatalf("kept live tunnel: %+v %v", live, err)
 	}
-	if kept, err := f.store.KeptTunnel(ctx); err != nil || kept.TunnelID != f.tunnelID {
-		t.Fatalf("KeptTunnel after restricted destroy = %+v %v, want %s", kept, err, f.tunnelID)
+	if kept, err := f.store.KeptTunnel(ctx); err != nil || kept.TunnelID != f.tunnelID || kept.TunnelName != target || kept.APITokenSecret != ingressSecret || kept.AccountID != ingressAccount {
+		t.Fatalf("KeptTunnel after restricted destroy = %+v %v", kept, err)
 	}
-	events, err := f.store.EventsAfter(ctx, op.ID, 0, 1000)
-	if err != nil {
-		t.Fatal(err)
+	renames := 0
+	for _, w := range f.cf.Snapshot().Writes[len(before.Writes):] {
+		if w.Kind == "tunnel_rename" {
+			renames++
+			if w.Target != f.tunnelID || w.Method != http.MethodPatch || w.Path != "/accounts/"+ingressAccount+"/cfd_tunnel/"+f.tunnelID {
+				t.Fatalf("rename target: %+v", w)
+			}
+		}
 	}
-	rawEvents, _ := json.Marshal(events)
-	if !strings.Contains(string(rawEvents), "other zones") {
-		t.Fatalf("destroy events missing restricted-zone kept-tunnel explanation: %s", rawEvents)
+	if renames != 1 {
+		t.Fatalf("rename writes = %d, want 1", renames)
+	}
+	if got := steps(t, f.store, op.ID); !slices.Contains(got, "renamed kept tunnel "+ingressTunnel+" to "+target) || !slices.Contains(got, "kept tunnel "+target+": "+wantReasons[0]) {
+		t.Fatalf("destroy steps: %v", got)
+	}
+	after := f.cf.Snapshot()
+	if repeat := f.plan(func(r *Request) { r.Tunnel = true }); repeat.Tunnel == nil || repeat.Tunnel.Name != target || !slices.Equal(repeat.Tunnel.Reasons, wantReasons[:1]) {
+		t.Fatalf("repeat preview: %+v", repeat.Tunnel)
+	}
+	repeat := f.destroy("destroy-restricted-repeat", func(r *Request) { r.Tunnel = true })
+	if repeat.State != "succeeded" {
+		t.Fatalf("repeat destroy: %+v", repeat)
+	}
+	if got := f.cf.Snapshot(); !reflect.DeepEqual(after, got) {
+		t.Fatalf("repeat wrote to Cloudflare: before %+v after %+v", after, got)
+	}
+	if got := steps(t, f.store, repeat.ID); slices.Contains(got, "renamed kept tunnel "+target+" to "+target) {
+		t.Fatalf("repeat rename step: %v", got)
 	}
 
 	// 3. Once the operator deletes the tunnel in Cloudflare (soft-delete sets deleted_at), preview and destroy --tunnel clear kept_tunnel.

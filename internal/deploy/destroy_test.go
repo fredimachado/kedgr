@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -781,11 +782,20 @@ func TestALaterDestroyDeletesATunnelThatWasKept(t *testing.T) {
 
 func TestDestroyWithoutTheFlagLeavesTheTunnelAlone(t *testing.T) {
 	f := newDestroyFixture(t, false)
+	installManagedCloudflare(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken)
 	if op := f.destroy("plain", nil); op.State != "succeeded" {
 		t.Fatalf("destroy %s: %s", op.State, op.Err)
 	}
-	if f.tunnel() == nil {
-		t.Fatal("the tunnel was deleted without --tunnel")
+	live, err := f.api.GetTunnel(t.Context(), ingressAccount, f.tunnelID)
+	if err != nil || live.Name != ingressTunnel || live.DeletedAt != nil {
+		t.Fatalf("plain destroy changed tunnel: %+v %v", live, err)
+	}
+	if slices.Contains(writesSince(f.ingressFixture, 0), "tunnel_rename") {
+		t.Fatal("plain destroy renamed tunnel")
+	}
+	f.applyIngress("reapply", withIngress(t, removeApps("api.example.com", "b.example.com")))
+	if got := f.tunnel(); got == nil || got.ID != f.tunnelID {
+		t.Fatalf("plain destroy did not allow reuse: %+v", got)
 	}
 }
 
@@ -1000,5 +1010,189 @@ func TestDestroyIncludesComposeIngressOnce(t *testing.T) {
 	}
 	if len(downRuns(f.runner)) != 1 {
 		t.Errorf("ComposeDown count %d, want 1", len(downRuns(f.runner)))
+	}
+}
+
+func TestKeptTunnelName(t *testing.T) {
+	const id = "12ab34cd-0000-4000-8000-000000000001"
+	for _, tc := range []struct{ name, id, want string }{
+		{"demo-test", id, "demo-test-12ab34cd-kept-by-kedgr"},
+		{"custom", id, "custom-12ab34cd-kept-by-kedgr"},
+		{strings.Repeat("n", 63), id, strings.Repeat("n", 63) + "-12ab34cd-kept-by-kedgr"},
+		{"custom_name", id, "custom_name-12ab34cd-kept-by-kedgr"},
+		{"already-12ab34cd-kept-by-kedgr", id, "already-12ab34cd-kept-by-kedgr-12ab34cd-kept-by-kedgr"},
+		{"demo-test", "90abcdef-0000-4000-8000-000000000002", "demo-test-90abcdef-kept-by-kedgr"},
+		{"demo-test", "12AB34CD-0000-4000-8000-000000000001", "demo-test-12ab34cd-kept-by-kedgr"},
+		{"demo-test", "", ""}, {"demo-test", "short", ""}, {"demo-test", "not-hex!-0000", ""},
+	} {
+		t.Run(tc.name+"/"+tc.id, func(t *testing.T) {
+			if got := keptTunnelName(tc.name, tc.id); got != tc.want {
+				t.Fatalf("keptTunnelName = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDestroyRenamesOnlyCreatedRestrictedTunnels(t *testing.T) {
+	for _, mode := range []string{"created", "adopted", "legacy", "peer", "manual"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			base := newIngressFixture(t)
+			base.ctrl.Project = "demo"
+			d := &destroyDocker{volumeDocker: &volumeDocker{loggedEngine: base.docker, volumes: map[string]string{}}, bound: base.bound}
+			base.ctrl.Engine, base.ctrl.Hosts = d, hostOf(d)
+			if mode == "adopted" || mode == "legacy" {
+				base.cf.AddTunnel(ingressTunnel, true)
+			}
+			if mode == "legacy" {
+				op := openIngressPlan(t, base.store)
+				if err := base.store.SetIngress(ctx, op.ID, state.IngressState{AccountID: ingressAccount, APITokenSecret: ingressSecret, TunnelID: base.tunnel().ID, TunnelName: ingressTunnel, DNS: true}); err != nil {
+					t.Fatal(err)
+				}
+				if err := base.store.Finish(ctx, op.ID, state.Outcome{State: "succeeded"}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				base.applyIngress("apply", ingressManifest(t, ""))
+			}
+			f := &destroyFixture{ingressFixture: base, docker: d, tunnelID: base.tunnel().ID}
+			st, err := f.store.Ingress(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode != "manual" {
+				installManagedCloudflare(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken)
+			}
+			if mode == "manual" {
+				f.cf.AddRecord(f.zone, cloudflare.DNSRecord{Type: "CNAME", Name: "other.example.com", Content: cloudflare.TunnelTarget(f.tunnelID)})
+			}
+			if mode == "peer" {
+				if op := f.destroy("plain", nil); op.State != "succeeded" {
+					t.Fatalf("plain destroy: %+v", op)
+				}
+				f.ctrl.Foreign = func(context.Context) (Foreign, error) { return Foreign{Ingress: []state.IngressState{st}}, nil }
+			}
+			if mode == "created" {
+				for _, live := range []cloudflare.Tunnel{{ID: "other", Name: ingressTunnel}, {ID: f.tunnelID, Name: "operator-name"}} {
+					if name, err := f.ctrl.keptTunnelRename(ctx, st, live); err != nil || name != "" {
+						t.Fatalf("unexpected live identity eligible: %+v %q %v", live, name, err)
+					}
+				}
+			}
+			mark := writeCount(base)
+			op := f.destroy("destroy", func(r *Request) { r.Tunnel = true })
+			if op.State != "succeeded" {
+				t.Fatalf("destroy: %+v", op)
+			}
+			live, err := f.api.GetTunnel(ctx, ingressAccount, f.tunnelID)
+			want := ingressTunnel
+			if mode == "created" {
+				want = fmt.Sprintf("%s-%.8s-kept-by-kedgr", ingressTunnel, f.tunnelID)
+			}
+			if err != nil || live.Name != want || live.DeletedAt != nil {
+				t.Fatalf("live tunnel: %+v %v, want %s", live, err, want)
+			}
+			renames := 0
+			for _, w := range f.cf.Snapshot().Writes[mark:] {
+				if w.Kind == "tunnel_rename" {
+					renames++
+				}
+			}
+			wantRenames := 0
+			if mode == "created" {
+				wantRenames = 1
+			}
+			if renames != wantRenames {
+				t.Fatalf("rename writes = %d, want %d", renames, wantRenames)
+			}
+		})
+	}
+}
+
+func TestKeptTunnelRenameFailureIsAdvisory(t *testing.T) {
+	f := newDestroyFixture(t, false)
+	ctx := t.Context()
+	installManagedCloudflare(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken)
+	before, err := f.store.Ingress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cf.FailRequests(http.MethodPatch, "/accounts/"+ingressAccount+"/cfd_tunnel/"+f.tunnelID, http.StatusNotFound)
+	op := f.destroy("rename-refused", func(r *Request) { r.Tunnel = true })
+	if op.State != "succeeded" {
+		t.Fatalf("rename refusal failed destroy: %+v", op)
+	}
+	if got := steps(t, f.store, op.ID); !slices.Contains(got, "could not rename kept tunnel "+ingressTunnel+"; it keeps its name") {
+		t.Fatalf("missing exact advisory: %v", got)
+	}
+	if kept, err := f.store.KeptTunnel(ctx); err != nil || !reflect.DeepEqual(kept, before) {
+		t.Fatalf("refusal changed kept record: %+v %v, want %+v", kept, err, before)
+	}
+	live, err := f.api.GetTunnel(ctx, ingressAccount, f.tunnelID)
+	if err != nil || live.Name != ingressTunnel || live.DeletedAt != nil {
+		t.Fatalf("refusal changed live tunnel: %+v %v", live, err)
+	}
+	f.cf.ClearFailures()
+	retry := f.destroy("rename-retry", func(r *Request) { r.Tunnel = true })
+	if retry.State != "succeeded" {
+		t.Fatalf("retry: %+v", retry)
+	}
+	target := fmt.Sprintf("%s-%.8s-kept-by-kedgr", ingressTunnel, f.tunnelID)
+	if kept, err := f.store.KeptTunnel(ctx); err != nil || kept.TunnelID != f.tunnelID || kept.TunnelName != target {
+		t.Fatalf("retry kept record: %+v %v", kept, err)
+	}
+	if !slices.Contains(steps(t, f.store, retry.ID), "renamed kept tunnel "+ingressTunnel+" to "+target) {
+		t.Fatalf("retry steps: %v", steps(t, f.store, retry.ID))
+	}
+}
+
+func TestKeptTunnelRenameRecordRetry(t *testing.T) {
+	f := newDestroyFixture(t, false)
+	ctx := t.Context()
+	installManagedCloudflare(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken)
+	if op := f.destroy("plain", nil); op.State != "succeeded" {
+		t.Fatalf("plain destroy: %+v", op)
+	}
+	target := fmt.Sprintf("%s-%.8s-kept-by-kedgr", ingressTunnel, f.tunnelID)
+	if err := f.api.RenameTunnel(ctx, ingressAccount, f.tunnelID, target); err != nil {
+		t.Fatal(err)
+	}
+	before := f.cf.Snapshot()
+	op := f.destroy("save-renamed", func(r *Request) { r.Tunnel = true })
+	if op.State != "succeeded" {
+		t.Fatalf("retry destroy: %+v", op)
+	}
+	if kept, err := f.store.KeptTunnel(ctx); err != nil || kept.TunnelID != f.tunnelID || kept.TunnelName != target {
+		t.Fatalf("retry did not save confirmed name: %+v %v", kept, err)
+	}
+	if after := f.cf.Snapshot(); !reflect.DeepEqual(before, after) {
+		t.Fatalf("retry wrote to Cloudflare: before %+v after %+v", before, after)
+	}
+	for _, step := range steps(t, f.store, op.ID) {
+		if strings.HasPrefix(step, "renamed kept tunnel ") {
+			t.Fatalf("retry emitted PATCH success: %s", step)
+		}
+	}
+}
+
+func TestIngressApplyAfterKeptTunnelRename(t *testing.T) {
+	f := newDestroyFixture(t, false)
+	ctx := t.Context()
+	installManagedCloudflare(t, f.store, ingressSecret, ingressAccount, []string{f.zone}, ingressToken)
+	if op := f.destroy("rename", func(r *Request) { r.Tunnel = true }); op.State != "succeeded" {
+		t.Fatalf("destroy: %+v", op)
+	}
+	f.applyIngress("reapply", withIngress(t, removeApps("api.example.com", "b.example.com")))
+	fresh := f.tunnel()
+	if fresh == nil || fresh.ID == f.tunnelID {
+		t.Fatalf("reapply reused renamed tunnel: %+v", fresh)
+	}
+	old, err := f.api.GetTunnel(ctx, ingressAccount, f.tunnelID)
+	target := fmt.Sprintf("%s-%.8s-kept-by-kedgr", ingressTunnel, f.tunnelID)
+	if err != nil || old.Name != target || old.DeletedAt != nil {
+		t.Fatalf("old renamed tunnel: %+v %v", old, err)
+	}
+	if _, err := f.store.KeptTunnel(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("reapply did not clear single kept record: %v", err)
 	}
 }
