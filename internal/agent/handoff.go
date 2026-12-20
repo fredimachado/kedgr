@@ -132,7 +132,7 @@ func (rt *routeRuntime) handleHandoffStatus(call routeCall) {
 		chk := checks[a.Name]
 		s := api.HandoffAppStatus{Name: a.Name, Release: a.Release, Compose: a.Compose, Stateful: a.Stateful, Pulled: a.Pulled,
 			Done: a.Done, Restarted: a.Restarted, Startable: chk.Reason == "", Reason: chk.Reason,
-			Servers: chk.Servers}
+			Servers: chk.Servers, Labels: chk.Labels}
 		if recorded {
 			s.Target = d.HandoffTarget(ctx, sole, a)
 		}

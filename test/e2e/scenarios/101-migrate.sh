@@ -458,6 +458,66 @@ cli remove pinned </dev/null >/dev/null
 rm -f "$MAN/kedgr.$ENVN.yml"
 pass "an app pinned with placement.server stops the dry run and the move at decide, and unpinning unblocks the dry run"
 
+# An app with placement.labels that B's Swarm node lacks stops both the dry run and the move at decide before A stops
+# anything. Redeploying without placement.labels lets the dry run pass; removing the temporary app and A's label
+# restores the original environment for the move below.
+node_a=$(inside "$server_a" docker info --format '{{.Swarm.NodeID}}' </dev/null) || die "could not read A's Swarm node ID"
+[ -n "$node_a" ] || die "A's Swarm node ID is empty"
+inside "$server_a" docker node update --label-add tier=api "$node_a" >/dev/null </dev/null || die "could not label A with tier=api"
+cat <<YML > "$MAN/kedgr.$ENVN.yml"
+apps:
+  labelled:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      api:
+        placement:
+          labels:
+            tier: api
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+cli deploy labelled --version "$WEB_V1_DIGEST" >/dev/null
+label_line="app labelled role api: its placement needs labels tier=api, which the new server's node lacks: label the new server's node with docker node update --label-add, or deploy the role without placement.labels, before the move"
+notes_before=$(notes_container "$server_a") || die "could not read A's notes container"
+web_before=$(history_of "$cfg" web)
+for run in labeldry label; do
+  extra=()
+  [ "$run" = label ] || extra=(--dry-run)
+  migrate "$run" --host "ops@$server_b" --listen "$ip_b:7710" "${extra[@]}"
+  [ "$code" -eq 1 ] && [ "$(stopped_at "$run")" = decide ] || die "the $run run against labelled app: exit $code, stopped at $(stopped_at "$run")"
+  [ "$(messages "$run")" = "$label_line" ] || die "the $run run does not name the missing label: $(messages "$run")"
+  jq -e 'all(.steps[]; .step != "park" and .step != "discard")' "$private/$run.json" >/dev/null || die "the $run run parked or discarded"
+done
+[ "$(handoff_check "$cfg")" = "[]" ] || die "the label-refused move left a handoff row on A"
+[ "$(notes_container "$server_a")" = "$notes_before" ] || die "the label-refused move restarted A's notes"
+[ "$(history_of "$cfg" web)" = "$web_before" ] || die "the label-refused move recorded a start on A"
+cat <<YML > "$MAN/kedgr.$ENVN.yml"
+apps:
+  labelled:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      api:
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+cli deploy labelled --version "$WEB_V1_DIGEST" >/dev/null
+migrate labelok --host "ops@$server_b" --listen "$ip_b:7710" --dry-run
+[ "$code" -eq 0 ] || die "the dry run after dropping placement.labels exited $code: $(messages labelok)"
+cli remove labelled </dev/null >/dev/null
+inside "$server_a" docker node update --label-rm tier "$node_a" >/dev/null </dev/null || die "could not remove tier label from A"
+rm -f "$MAN/kedgr.$ENVN.yml"
+pass "an app with placement.labels B's node lacks stops the dry run and the move at decide, and dropping them unblocks the dry run"
+
 # 5. The move.
 migrate move --host "ops@$server_b" --listen "$ip_b:7710"
 [ "$code" -eq 0 ] || die "the move exited $code: $(jq -c '[.steps[] | select(.status == "failed")]' "$private/move.json")"

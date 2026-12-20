@@ -1115,22 +1115,28 @@ func TestPurgeRoute(t *testing.T) {
 	}
 }
 
-// GET handoff reports PinsChecked and, for each app whose target release pins placement.server, the pinned server names.
+// GET handoff reports PinsChecked and, for each app whose target release pins placement.server or placement.labels,
+// the pinned server names and per-role label requirements.
 func TestHandoffStatusReportsPlacementServers(t *testing.T) {
 	f := newApprovalFixture(t, false, nil)
 	mie := moveInventoryEngine{}
 	f.ctrl.Engine, f.ctrl.Hosts = mie, hostOf(mie)
 	recordAppRelease(t, f.s, "r1", "pinned", `{"project":"demo","network":"demo","servers":{"raspberrypi":{"ssh":"ops@raspberrypi","address":"10.0.0.1"}},"apps":{"pinned":{"kind":"image","image":"ghcr.io/acme/pinned","placement":{"server":"raspberrypi"},"roles":{"web":{}}}}}`)
-	recordAppRelease(t, f.s, "r2", "plain", `{"project":"demo","network":"demo","apps":{"plain":{"kind":"image","image":"ghcr.io/acme/plain","roles":{"web":{}}}}}`)
+	recordAppRelease(t, f.s, "r2", "labelled", `{"project":"demo","network":"demo","apps":{"labelled":{"kind":"image","image":"ghcr.io/acme/labelled","roles":{"api":{"placement":{"labels":{"tier":"api"}}}}}}}`)
+	recordAppRelease(t, f.s, "r3", "plain", `{"project":"demo","network":"demo","apps":{"plain":{"kind":"image","image":"ghcr.io/acme/plain","roles":{"web":{}}}}}`)
 	got := handoffStatus(t, f)
 	if !got.PinsChecked {
 		t.Fatalf("PinsChecked = false, want true")
 	}
-	byName := map[string][]string{}
+	byName := map[string]api.HandoffAppStatus{}
 	for _, a := range got.Apps {
-		byName[a.Name] = a.Servers
+		byName[a.Name] = a
 	}
-	if !slices.Equal(byName["pinned"], []string{"raspberrypi"}) || len(byName["plain"]) != 0 {
-		t.Fatalf("app servers = %+v, want pinned=[raspberrypi], plain=[]", byName)
+	if !slices.Equal(byName["pinned"].Servers, []string{"raspberrypi"}) || len(byName["plain"].Servers) != 0 || len(byName["plain"].Labels) != 0 {
+		t.Fatalf("apps = %+v", byName)
+	}
+	wantLabels := []api.HandoffPlacementLabels{{Role: "api", Labels: map[string]string{"tier": "api"}}}
+	if !reflect.DeepEqual(byName["labelled"].Labels, wantLabels) {
+		t.Fatalf("labelled.Labels = %+v, want %+v", byName["labelled"].Labels, wantLabels)
 	}
 }

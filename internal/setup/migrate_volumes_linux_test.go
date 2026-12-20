@@ -80,3 +80,78 @@ func TestVolumeCheckScriptUnderSh(t *testing.T) {
 		})
 	}
 }
+
+// nodeLabelsScript never calls Docker while systemd says Docker is not active, reports inactive when Swarm is inactive,
+// inspects self when Swarm is active, and exits non-zero on unknown Swarm states or missing docker CLI.
+func TestNodeLabelsScriptUnderSh(t *testing.T) {
+	for name, tc := range map[string]struct {
+		active   string
+		docker   bool
+		swarm    string
+		inspect  string
+		want     string
+		wantFail bool
+		wantRan  string
+	}{
+		"Docker inactive": {
+			active: "inactive\n", docker: true, want: "inactive\n",
+			wantRan: "systemctl is-active docker\n",
+		},
+		"Docker active, Swarm inactive": {
+			active: "active\n", docker: true, swarm: "inactive\n", want: "inactive\n",
+			wantRan: "systemctl is-active docker\ndocker --host unix://SOCKET info --format {{.Swarm.LocalNodeState}}\n",
+		},
+		"Docker active, Swarm active": {
+			active: "active\n", docker: true, swarm: "active\n", inspect: `{"tier":"api"}` + "\n", want: `{"tier":"api"}` + "\n",
+			wantRan: "systemctl is-active docker\ndocker --host unix://SOCKET info --format {{.Swarm.LocalNodeState}}\ndocker --host unix://SOCKET node inspect self --format {{json .Spec.Labels}}\n",
+		},
+		"Docker active, Swarm error": {
+			active: "active\n", docker: true, swarm: "error\n", wantFail: true,
+			wantRan: "systemctl is-active docker\ndocker --host unix://SOCKET info --format {{.Swarm.LocalNodeState}}\n",
+		},
+		"Docker active, no docker CLI": {
+			active: "active\n", docker: false, wantFail: true,
+			wantRan: "systemctl is-active docker\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			ran := filepath.Join(dir, "ran")
+			socket := filepath.Join(dir, "docker.sock")
+			if err := os.Mkdir(bin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			fake := func(path, name, body string) {
+				t.Helper()
+				script := "#!/bin/sh\nprintf '%s\\n' " + shellQuote(name) + "\" $*\" >> " + shellQuote(ran) + "\n" + body
+				if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fake(filepath.Join(bin, "systemctl"), "systemctl",
+				"case $1 in is-active) printf '%s' "+shellQuote(tc.active)+" ;; *) exit 9 ;; esac\n")
+			if tc.docker {
+				fake(filepath.Join(bin, "docker"), "docker",
+					"case $3 in info) printf '%s' "+shellQuote(tc.swarm)+" ;; node) printf '%s' "+shellQuote(tc.inspect)+" ;; *) exit 9 ;; esac\n")
+			}
+			cmd := exec.Command("/bin/sh", "-c", nodeLabelsScript(socket))
+			cmd.Env = []string{"PATH=" + bin}
+			out, err := cmd.Output()
+			if tc.wantFail {
+				if err == nil {
+					t.Fatalf("script succeeded with %q, want failure", out)
+				}
+			} else if err != nil || string(out) != tc.want {
+				t.Fatalf("script answered %q, %v, want %q", out, err, tc.want)
+			}
+			log, err := os.ReadFile(ran)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if got := strings.ReplaceAll(string(log), socket, "SOCKET"); got != tc.wantRan {
+				t.Fatalf("ran %q, want %q", got, tc.wantRan)
+			}
+		})
+	}
+}

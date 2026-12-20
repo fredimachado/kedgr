@@ -965,7 +965,8 @@ func TestHandoffCheck(t *testing.T) {
 	apps := []state.HandoffApp{
 		seed("app-pin", `{"project":"demo","apps":{"app-pin":{"kind":"image","image":"ghcr.io/acme/a","placement":{"server":"raspberrypi"},"roles":{"web":{}}}}}`, false),
 		seed("role-pins", `{"project":"demo","apps":{"role-pins":{"kind":"image","image":"ghcr.io/acme/b","roles":{"web":{},"worker":{"placement":{"server":"srv2"}},"api":{"placement":{"server":"srv1"}}}}}}`, false),
-		seed("labels-only", `{"project":"demo","apps":{"labels-only":{"kind":"image","image":"ghcr.io/acme/c","roles":{"web":{"placement":{"labels":{"tier":"api"}}},"agent":{"placement":{"every_server":true}}}}}}`, false),
+		seed("labels-only", `{"project":"demo","apps":{"labels-only":{"kind":"image","image":"ghcr.io/acme/c","roles":{"web":{"placement":{"labels":{"tier":"api"}}},"agent":{"placement":{"every_server":true}},"edge":{"placement":{"every_server":true,"labels":{"tier":"edge","zone":"eu"}}}}}}}`, false),
+		seed("app-labels", `{"project":"demo","apps":{"app-labels":{"kind":"image","image":"ghcr.io/acme/al","placement":{"labels":{"tier":"app"}},"roles":{"api":{},"worker":{"placement":{"every_server":true}}}}}}`, false),
 		seed("plain", `{"project":"demo","apps":{"plain":{"kind":"image","image":"ghcr.io/acme/d","roles":{"web":{}}}}}`, false),
 		seed("pg", `{"project":"demo","apps":{"pg":{"kind":"compose","file":"pg.yml","placement":{"server":"raspberrypi"}}}}`, true),
 		seed("notes", `{"project":"demo","apps":{"notes":{"kind":"compose","file":"notes.yml"}}}`, true),
@@ -979,9 +980,15 @@ func TestHandoffCheck(t *testing.T) {
 	}
 	got := c.HandoffCheck(ctx, sole, apps)
 	want := map[string]HandoffAppCheck{
-		"app-pin":                 {Servers: []string{"raspberrypi"}},
-		"role-pins":               {Servers: []string{"srv1", "srv2"}},
-		"labels-only":             {},
+		"app-pin":   {Servers: []string{"raspberrypi"}},
+		"role-pins": {Servers: []string{"srv1", "srv2"}},
+		"labels-only": {Labels: []api.HandoffPlacementLabels{
+			{Role: "edge", Labels: map[string]string{"tier": "edge", "zone": "eu"}},
+			{Role: "web", Labels: map[string]string{"tier": "api"}},
+		}},
+		"app-labels": {Labels: []api.HandoffPlacementLabels{
+			{Role: "api", Labels: map[string]string{"tier": "app"}},
+		}},
 		"plain":                   {},
 		"pg":                      {Servers: []string{"raspberrypi"}},
 		"notes":                   {},
@@ -991,5 +998,38 @@ func TestHandoffCheck(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("HandoffCheck = %+v, want %+v", got, want)
+	}
+
+	// Managed connector placed by labels (OnLabels and EveryServer with labels) reports Role "" with its labels.
+	for name, placementJSON := range map[string]string{
+		"on labels":           `{"labels":{"tier":"edge"}}`,
+		"every server labels": `{"every_server":true,"labels":{"tier":"edge"}}`,
+	} {
+		t.Run("connector "+name, func(t *testing.T) {
+			c2 := &Controller{Store: openStore(t), Engine: soleNode(docker), Hosts: hostOf(docker), Project: "demo", Environment: ingressEnv}
+			op, _, err := c2.Store.Admit(ctx, state.Admission{RequestID: "conn-" + name, ActorID: "admin", Kind: "deploy", App: manifest.ConnectorAppName, PublicRequest: json.RawMessage(`{}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := `{"project":"demo","ingress":{"cloudflare":{"placement":` + placementJSON + `}},"apps":{"ingress":{"kind":"image","image":"docker.io/cloudflare/cloudflared","roles":{"connector":{"replicas":1}}}}}`
+			if err := c2.Store.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: manifest.ConnectorAppName, Digest: "digest-conn", Manifest: json.RawMessage(raw)}}); err != nil {
+				t.Fatal(err)
+			}
+			rel, err := c2.Store.Applied(ctx, manifest.ConnectorAppName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sole2, err := c2.SoleHost(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got2 := c2.HandoffCheck(ctx, sole2, []state.HandoffApp{{Name: manifest.ConnectorAppName, Release: rel.ID, Digest: rel.Digest}})
+			want2 := map[string]HandoffAppCheck{
+				manifest.ConnectorAppName: {Labels: []api.HandoffPlacementLabels{{Labels: map[string]string{"tier": "edge"}}}},
+			}
+			if !reflect.DeepEqual(got2, want2) {
+				t.Fatalf("HandoffCheck = %+v, want %+v", got2, want2)
+			}
+		})
 	}
 }

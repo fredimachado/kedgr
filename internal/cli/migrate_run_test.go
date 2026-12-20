@@ -33,6 +33,8 @@ type fakeMoveServer struct {
 	installOther bool
 	server       string            // the name the new server's agent will have
 	serverErr    error             // the answer of serverName instead
+	labels       map[string]string // the new server's Swarm node labels
+	labelsErr    error             // the answer of nodeLabels instead
 	held         map[string]string // the server's Docker volumes and their move labels
 	volumesErr   error             // the answer of the volume check instead
 	asked        []string          // the names the volume check asked about
@@ -72,6 +74,14 @@ func (s *fakeMoveServer) serverName(context.Context) (string, error) {
 		return "", s.serverErr
 	}
 	return s.server, nil
+}
+
+func (s *fakeMoveServer) nodeLabels(context.Context) (map[string]string, error) {
+	s.calls = append(s.calls, "node_labels")
+	if s.labelsErr != nil {
+		return nil, s.labelsErr
+	}
+	return s.labels, nil
 }
 
 func (s *fakeMoveServer) heldVolumes(_ context.Context, names []string) (map[string]string, error) {
@@ -1476,7 +1486,7 @@ func TestRecoveryWithNoMoveSaysTheCopyStays(t *testing.T) {
 // placement.go serverNode looks up pc.node[server] by exact name. An old source agent that does not report pins is not
 // refused; a dry run notes that the pins could not be checked.
 func TestPlacementPinPreParkCheck(t *testing.T) {
-	const wantDetail = "an app's placement names a different server"
+	const wantDetail = "an app's placement does not match the new server"
 	for _, dry := range []bool{false, true} {
 		suffix := map[bool]string{false: "", true: ", dry run"}[dry]
 		for _, targetName := range []string{"b", "A"} {
@@ -1586,6 +1596,160 @@ func TestPlacementPinPreParkCheck(t *testing.T) {
 		m := h.newRun(false, false)
 		if !m.run(context.Background()) {
 			t.Fatalf("run failed: %s %v", h.stepLine(), m.lines)
+		}
+		h.assertMoved()
+	})
+}
+
+// Before park, a new move refuses each app role (or the managed ingress connector) whose target release requires
+// placement labels the new server's Swarm node lacks or mismatches (key exact, value case-insensitive, plus
+// kedgr.server=<new agent name>), in both real and dry runs, without probing node labels when no app has labelled
+// placement.
+func TestPlacementLabelsPreParkCheck(t *testing.T) {
+	const wantDetail = "an app's placement does not match the new server"
+	for _, dry := range []bool{false, true} {
+		suffix := map[bool]string{false: "", true: ", dry run"}[dry]
+		for name, nodeLabels := range map[string]map[string]string{
+			"missing label":     {},
+			"wrong label value": {"tier": "db"},
+			"wrong key case":    {"TIER": "api"},
+		} {
+			t.Run(name+" refuses at decide"+suffix, func(t *testing.T) {
+				h := newMoveHarness(t)
+				h.src.row.PinsChecked = true
+				h.src.row.Apps[0].Labels = []api.HandoffPlacementLabels{{Role: "api", Labels: map[string]string{"tier": "api"}}}
+				h.srv.server = "b"
+				h.srv.labels = nodeLabels
+				m := h.newRun(false, dry)
+				if m.run(context.Background()) {
+					t.Fatal("the run succeeded")
+				}
+				if last := h.steps[len(h.steps)-1]; last.Step != "decide" || last.Detail != wantDetail || m.stoppedAt != "decide" {
+					t.Fatalf("steps = %+v, stopped at %q, want detail %q", h.steps, m.stoppedAt, wantDetail)
+				}
+				wantLine := "app web role api: its placement needs labels tier=api, which the new server's node lacks: label the new server's node with docker node update --label-add, or deploy the role without placement.labels, before the move"
+				if !slices.Equal(m.lines, []string{wantLine}) {
+					t.Fatalf("lines = %q, want %q", m.lines, []string{wantLine})
+				}
+				if len(posts(h.src)) != 0 || len(posts(h.dst)) != 0 || !h.src.running["web"] || !h.src.running["db"] {
+					t.Fatalf("requests %q %q, source runs %v", posts(h.src), posts(h.dst), h.src.running)
+				}
+			})
+		}
+		t.Run("matching label value ignoring case passes"+suffix, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.row.PinsChecked = true
+			h.src.row.Apps[0].Labels = []api.HandoffPlacementLabels{{Role: "api", Labels: map[string]string{"tier": "api"}}}
+			h.srv.server = "b"
+			h.srv.labels = map[string]string{"tier": "API"}
+			m := h.newRun(false, dry)
+			if !m.run(context.Background()) {
+				t.Fatalf("run failed: %s %v", h.stepLine(), m.lines)
+			}
+			if !dry {
+				h.assertMoved()
+			}
+		})
+		t.Run("multiple missing labels listed sorted comma-separated"+suffix, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.row.PinsChecked = true
+			h.src.row.Apps[0].Labels = []api.HandoffPlacementLabels{{Role: "api", Labels: map[string]string{"zone": "eu", "tier": "api", "env": "prod"}}}
+			h.srv.server = "b"
+			h.srv.labels = map[string]string{"env": "PROD"}
+			m := h.newRun(false, dry)
+			if m.run(context.Background()) {
+				t.Fatal("the run succeeded")
+			}
+			wantLine := "app web role api: its placement needs labels tier=api, zone=eu, which the new server's node lacks: label the new server's node with docker node update --label-add, or deploy the role without placement.labels, before the move"
+			if !slices.Equal(m.lines, []string{wantLine}) {
+				t.Fatalf("lines = %q, want %q", m.lines, []string{wantLine})
+			}
+		})
+		t.Run("managed ingress connector gets ingress apply remedy"+suffix, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.row.PinsChecked = true
+			h.src.row.Apps = append(h.src.row.Apps, api.HandoffAppStatus{
+				Name:      manifest.ConnectorAppName,
+				Release:   7,
+				Startable: true,
+				Labels:    []api.HandoffPlacementLabels{{Labels: map[string]string{"tier": "edge"}}},
+			})
+			h.srv.server = "b"
+			h.srv.labels = map[string]string{}
+			m := h.newRun(false, dry)
+			if m.run(context.Background()) {
+				t.Fatal("the run succeeded")
+			}
+			if last := h.steps[len(h.steps)-1]; last.Step != "decide" || last.Detail != wantDetail || m.stoppedAt != "decide" {
+				t.Fatalf("steps = %+v, stopped at %q, want detail %q", h.steps, m.stoppedAt, wantDetail)
+			}
+			wantLine := "app ingress: its placement needs labels tier=edge, which the new server's node lacks: label the new server's node with docker node update --label-add, or remove ingress.cloudflare.placement.labels and run kedgr ingress apply, before the move"
+			if !slices.Equal(m.lines, []string{wantLine}) {
+				t.Fatalf("lines = %q, want %q", m.lines, []string{wantLine})
+			}
+			if len(posts(h.src)) != 0 || len(posts(h.dst)) != 0 {
+				t.Fatalf("requests %q %q", posts(h.src), posts(h.dst))
+			}
+		})
+		t.Run("kedgr.server label passes via added target agent name"+suffix, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.row.PinsChecked = true
+			h.src.row.Apps[0].Labels = []api.HandoffPlacementLabels{{Role: "api", Labels: map[string]string{"kedgr.server": "b"}}}
+			h.srv.server = "b"
+			h.srv.labels = map[string]string{"kedgr.server": "stale-old"}
+			m := h.newRun(false, dry)
+			if !m.run(context.Background()) {
+				t.Fatalf("run failed: %s %v", h.stepLine(), m.lines)
+			}
+			if !dry {
+				h.assertMoved()
+			}
+		})
+	}
+	t.Run("no labelled placement does not probe node labels", func(t *testing.T) {
+		for name, servers := range map[string][]string{"unpinned": nil, "server pin only": {"a"}} {
+			t.Run(name, func(t *testing.T) {
+				h := newMoveHarness(t)
+				h.src.row.PinsChecked = true
+				h.src.row.Apps[0].Servers = servers
+				h.srv.server = "a"
+				h.srv.labelsErr = errors.New("should not probe labels")
+				m := h.newRun(false, true)
+				if !m.run(context.Background()) {
+					t.Fatalf("run failed: %s %v", h.stepLine(), m.lines)
+				}
+				if slices.Contains(h.srv.calls, "node_labels") {
+					t.Fatalf("calls = %q, must not probe node_labels", h.srv.calls)
+				}
+			})
+		}
+	})
+	t.Run("invalid label value is not echoed in refusal line", func(t *testing.T) {
+		h := newMoveHarness(t)
+		h.src.row.PinsChecked = true
+		h.src.row.Apps[0].Labels = []api.HandoffPlacementLabels{{Role: "api", Labels: map[string]string{"tier": "bad value\x1b"}}}
+		h.srv.server = "b"
+		h.srv.labels = map[string]string{}
+		m := h.newRun(false, true)
+		if m.run(context.Background()) {
+			t.Fatal("the run succeeded")
+		}
+		if m.stoppedAt != "decide" || len(m.lines) != 1 || strings.Contains(m.lines[0], "bad value") {
+			t.Fatalf("stopped at %q, lines = %q", m.stoppedAt, m.lines)
+		}
+	})
+	t.Run("old source without pin reporting does not refuse or probe labels", func(t *testing.T) {
+		h := newMoveHarness(t)
+		h.src.row.PinsChecked = false
+		h.src.row.Apps[0].Labels = []api.HandoffPlacementLabels{{Role: "api", Labels: map[string]string{"tier": "api"}}}
+		h.srv.server = "b"
+		h.srv.labelsErr = errors.New("should not probe labels")
+		m := h.newRun(false, false)
+		if !m.run(context.Background()) {
+			t.Fatalf("run failed: %s %v", h.stepLine(), m.lines)
+		}
+		if slices.Contains(h.srv.calls, "node_labels") {
+			t.Fatalf("calls = %q, must not probe node_labels", h.srv.calls)
 		}
 		h.assertMoved()
 	})

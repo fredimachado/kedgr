@@ -33,27 +33,35 @@ type HandoffStatus struct {
 	KeyID       string                `json:"key_id"`
 	Network     string                `json:"network"`
 	Protected   bool                  `json:"protected"`
-	PinsChecked bool                  `json:"pins_checked,omitempty"` // the agent reports each app's placement.server pins
+	PinsChecked bool                  `json:"pins_checked,omitempty"` // the agent reports each app's placement.server and placement.labels requirements
 	Caller      HandoffCaller         `json:"caller"`
 	Apps        []HandoffAppStatus    `json:"apps"`
 	Volumes     []HandoffVolumeStatus `json:"volumes"`
 }
 
+// HandoffPlacementLabels is the node labels one role (or the managed connector, with Role "") of an app's handoff
+// target release requires via placement.labels or placement.every_server with labels.
+type HandoffPlacementLabels struct {
+	Role   string            `json:"role,omitempty"`
+	Labels map[string]string `json:"labels"`
+}
+
 // HandoffAppStatus is one app of a move: the release recorded at park, and how far it has come.
 type HandoffAppStatus struct {
-	Name      string   `json:"name"`
-	Release   int64    `json:"release"`          // the release recorded at park
-	Target    int64    `json:"target,omitempty"` // the release a handoff start runs
-	Compose   bool     `json:"compose"`
-	Stateful  bool     `json:"stateful,omitempty"`
-	Pulled    bool     `json:"pulled,omitempty"`
-	Done      bool     `json:"done"`
-	Running   bool     `json:"running,omitempty"`
-	Restarted bool     `json:"restarted,omitempty"`
-	Reconcile string   `json:"reconcile,omitempty"`
-	Startable bool     `json:"startable"`
-	Reason    string   `json:"reason,omitempty"`  // fixed text
-	Servers   []string `json:"servers,omitempty"` // placement.server names of the release a handoff start runs
+	Name      string                   `json:"name"`
+	Release   int64                    `json:"release"`          // the release recorded at park
+	Target    int64                    `json:"target,omitempty"` // the release a handoff start runs
+	Compose   bool                     `json:"compose"`
+	Stateful  bool                     `json:"stateful,omitempty"`
+	Pulled    bool                     `json:"pulled,omitempty"`
+	Done      bool                     `json:"done"`
+	Running   bool                     `json:"running,omitempty"`
+	Restarted bool                     `json:"restarted,omitempty"`
+	Reconcile string                   `json:"reconcile,omitempty"`
+	Startable bool                     `json:"startable"`
+	Reason    string                   `json:"reason,omitempty"`  // fixed text
+	Servers   []string                 `json:"servers,omitempty"` // placement.server names of the release a handoff start runs
+	Labels    []HandoffPlacementLabels `json:"labels,omitempty"`  // placement.labels requirements of the release a handoff start runs
 }
 
 // HandoffVolumeStatus is one volume a move copies.

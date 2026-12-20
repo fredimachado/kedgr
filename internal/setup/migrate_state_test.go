@@ -46,6 +46,7 @@ type movedFake struct {
 	staged     Result // the answer to the staged binary probe
 	volumes    Result // the answer to the volume check
 	hostname   Result // the answer to the server hostname probe
+	nodeLabels Result // the answer to the node labels probe
 	scripts    []string
 	uploads    [][]byte
 	onDisk     []bool
@@ -74,6 +75,8 @@ func (f *movedFake) Run(_ context.Context, script string, stdin io.Reader) (Resu
 		return f.volumes, nil
 	case strings.HasPrefix(script, "# read server hostname"):
 		return f.hostname, nil
+	case strings.HasPrefix(script, "# read node labels"):
+		return f.nodeLabels, nil
 	case strings.HasPrefix(script, "# publish moved state"):
 		f.publishes++
 		return Result{Code: f.publishErr}, nil
@@ -681,6 +684,70 @@ func TestProbeServerName(t *testing.T) {
 				got, err := ProbeServerName(ctx, s)
 				if err == nil || got != "" || strings.Contains(err.Error(), "SENTINEL") {
 					t.Fatalf("ProbeServerName = %q, %v, want fixed error", got, err)
+				}
+			})
+		}
+	})
+}
+
+// ProbeNodeLabels parses Swarm node labels JSON, treats empty objects, null and inactive Swarm as empty maps,
+// uses agent.json's Docker socket when configured, and refuses failed or malformed output without echoing it.
+func TestProbeNodeLabels(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		answer Result
+		want   map[string]string
+	}{
+		"labels":         {Result{Stdout: []byte(`{"tier":"api","zone":"eu"}` + "\n")}, map[string]string{"tier": "api", "zone": "eu"}},
+		"empty object":   {Result{Stdout: []byte("{}\n")}, map[string]string{}},
+		"null":           {Result{Stdout: []byte("null\n")}, map[string]string{}},
+		"inactive Swarm": {Result{Stdout: []byte("inactive\n")}, map[string]string{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &movedFake{nodeLabels: tc.answer}
+			s := movedSession(f)
+			got, err := ProbeNodeLabels(ctx, s)
+			if err != nil || !maps.Equal(got, tc.want) || got == nil {
+				t.Fatalf("ProbeNodeLabels = %v, %v, want %v", got, err, tc.want)
+			}
+			if len(f.scripts) != 1 || !strings.HasPrefix(f.scripts[0], "# read node labels\n") {
+				t.Fatalf("scripts = %q", f.scripts)
+			}
+		})
+	}
+	t.Run("uses configured Docker socket", func(t *testing.T) {
+		for want, existing := range map[string]*agent.File{
+			"'unix:///run/other.sock'":      {DockerSocket: "/run/other.sock"},
+			"'unix:///var/run/docker.sock'": nil,
+		} {
+			f := &movedFake{nodeLabels: Result{Stdout: []byte("{}\n")}}
+			s := movedSession(f)
+			s.existing = existing
+			if _, err := ProbeNodeLabels(ctx, s); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.scripts) != 1 || !strings.Contains(f.scripts[0], "--host "+want) {
+				t.Fatalf("scripts = %q, want %s", f.scripts, want)
+			}
+		}
+	})
+	t.Run("refuses failed or malformed output without echoing it", func(t *testing.T) {
+		for name, ans := range map[string]Result{
+			"non-zero exit": {Code: 1, Stdout: []byte("SENTINEL\n"), Stderr: []byte("SENTINEL\n")},
+			"empty":         {Stdout: []byte("\n")},
+			"invalid json":  {Stdout: []byte("{SENTINEL\n")},
+			"array":         {Stdout: []byte(`["SENTINEL"]` + "\n")},
+			"null value":    {Stdout: []byte(`{"tier":null}` + "\n")},
+			"number value":  {Stdout: []byte(`{"tier":1}` + "\n")},
+			"duplicate key": {Stdout: []byte(`{"tier":"a","tier":"b"}` + "\n")},
+			"trailing":      {Stdout: []byte("{}{}\n")},
+		} {
+			t.Run(name, func(t *testing.T) {
+				f := &movedFake{nodeLabels: ans}
+				s := movedSession(f)
+				got, err := ProbeNodeLabels(ctx, s)
+				if err == nil || got != nil || strings.Contains(err.Error(), "SENTINEL") {
+					t.Fatalf("ProbeNodeLabels = %v, %v, want fixed error", got, err)
 				}
 			})
 		}

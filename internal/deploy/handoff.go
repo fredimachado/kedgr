@@ -739,10 +739,12 @@ const (
 )
 
 // HandoffAppCheck is what HandoffCheck reads once from an app's handoff target release: why it cannot be started again
-// ("" when it can), and the sorted distinct placement.server names that release pins.
+// ("" when it can), the sorted distinct placement.server names that release pins, and its per-role placement label
+// requirements.
 type HandoffAppCheck struct {
 	Reason  string
 	Servers []string
+	Labels  []api.HandoffPlacementLabels
 }
 
 // HandoffCheck resolves each recorded app's target release (HandoffTarget) once and reports both why a handoff start
@@ -760,7 +762,10 @@ func (c *Controller) HandoffCheck(ctx context.Context, sole Host, apps []state.H
 			out[a.Name] = HandoffAppCheck{Reason: HandoffNotStartable}
 			continue
 		}
-		check := HandoffAppCheck{Servers: pinnedServers(planned.Manifest, a.Name)}
+		check := HandoffAppCheck{
+			Servers: pinnedServers(planned.Manifest, a.Name),
+			Labels:  placementLabels(planned.Manifest, a.Name),
+		}
 		err = c.refuseLocalChanges(ctx, planned)
 		switch {
 		case err == nil:
@@ -800,6 +805,48 @@ func pinnedServers(m manifest.Manifest, app string) []string {
 		return nil
 	}
 	return slices.Sorted(maps.Keys(seen))
+}
+
+// placementLabels returns the sorted-by-role node label requirements (manifest.OnLabels and manifest.EveryServer with
+// non-empty labels) of app's image roles or the managed connector in m. The managed connector is reported once with
+// Role "".
+func placementLabels(m manifest.Manifest, app string) []api.HandoffPlacementLabels {
+	a, ok := m.Apps[app]
+	if !ok || a.Kind != "image" {
+		return nil
+	}
+	extract := func(w manifest.Where) map[string]string {
+		var pairs []manifest.LabelPair
+		switch w := w.(type) {
+		case manifest.OnLabels:
+			pairs = w.Labels.Pairs()
+		case manifest.EveryServer:
+			pairs = w.Labels.Pairs()
+		default:
+			return nil
+		}
+		if len(pairs) == 0 {
+			return nil
+		}
+		out := make(map[string]string, len(pairs))
+		for _, p := range pairs {
+			out[p.Key] = p.Value
+		}
+		return out
+	}
+	if m.Connector && app == manifest.ConnectorAppName && m.Ingress != nil && m.Ingress.Cloudflare != nil {
+		if labels := extract(m.ConnectorWhere()); len(labels) > 0 {
+			return []api.HandoffPlacementLabels{{Labels: labels}}
+		}
+		return nil
+	}
+	var out []api.HandoffPlacementLabels
+	for _, role := range sortedKeys(a.Roles) {
+		if labels := extract(m.RoleWhere(app, role)); len(labels) > 0 {
+			out = append(out, api.HandoffPlacementLabels{Role: role, Labels: labels})
+		}
+	}
+	return out
 }
 
 // runPark stops the environment for a move. It works from the recorded app list only, so a retry after a failure stops what
