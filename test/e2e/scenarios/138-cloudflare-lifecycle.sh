@@ -85,8 +85,7 @@ PYMON
 connector_tasks_gone() {
   local inventory
   inventory=$(container_image_inventory) &&
-  \
-  jq -e --arg image "$1" 'all(.[]; .ImageID != $image)' <<<"$inventory" >/dev/null
+    jq -e --arg image "$1" 'all(.[]; .ImageID != $image)' <<<"$inventory" >/dev/null
 }
 
 cleanup() {
@@ -879,7 +878,6 @@ expect_code "destroy fresh tunnel before disconnect" 0 "$code" "$out"
 grep -Fx "  renamed kept tunnel $kept_tun_name to $kept_target" <<<"$out" || die "missing fresh tunnel rename step" "$out"
 pass "renamed kept tunnel $kept_tun_name to $kept_target"
 kept_deployed=""
-
 d_kept_text=$("$CF_CLI_BIN" cloudflare disconnect --context "$kept_proj/kept" --config "$cfg" --confirm "$kept_proj/kept" 2>"$work/d-kept.err"); code=$?
 expect_code "disconnect with only a kept tunnel succeeds" 0 "$code" "$d_kept_text$(cat "$work/d-kept.err")"
 if grep -Fx "  Kept tunnel:  $kept_target ($kept_tun_id)" <<<"$d_kept_text" && grep -q "destroy --tunnel" <<<"$d_kept_text"; then
