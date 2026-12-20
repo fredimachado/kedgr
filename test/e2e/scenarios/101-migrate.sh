@@ -399,6 +399,65 @@ owner=$(inside "$server_b" docker volume inspect --format '{{index .Labels "kedg
 inside "$server_b" docker volume rm "$data_volume" >/dev/null </dev/null
 pass "a volume B already holds stops the dry run and the move before A stops anything, and stays as it was"
 
+# An app pinned with placement.server to A's name stops both the dry run and the move at decide before A stops anything,
+# because B's agent will be named B. Redeploying without the pin lets the dry run pass; removing the temporary app
+# restores the original manifest for the move below.
+cat <<YML > "$MAN/kedgr.$ENVN.yml"
+servers:
+  $server_a:
+    ssh: ops@$server_a
+    address: $ip_a
+apps:
+  pinned:
+    kind: image
+    image: $REG/e2e/web
+    placement:
+      server: $server_a
+    roles:
+      main:
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+cli deploy pinned --version "$WEB_V1_DIGEST" >/dev/null
+pin_line="app pinned: its placement names server $server_a, but the new server's agent is named $server_b: deploy the app without placement.server before the move"
+notes_before=$(notes_container "$server_a") || die "could not read A's notes container"
+web_before=$(history_of "$cfg" web)
+for run in pindry pin; do
+  extra=()
+  [ "$run" = pin ] || extra=(--dry-run)
+  migrate "$run" --host "ops@$server_b" --listen "$ip_b:7710" "${extra[@]}"
+  [ "$code" -eq 1 ] && [ "$(stopped_at "$run")" = decide ] || die "the $run run against pinned app: exit $code, stopped at $(stopped_at "$run")"
+  [ "$(messages "$run")" = "$pin_line" ] || die "the $run run does not name the pinned server: $(messages "$run")"
+  jq -e 'all(.steps[]; .step != "park" and .step != "discard")' "$private/$run.json" >/dev/null || die "the $run run parked or discarded"
+done
+[ "$(handoff_check "$cfg")" = "[]" ] || die "the placement-refused move left a handoff row on A"
+[ "$(notes_container "$server_a")" = "$notes_before" ] || die "the placement-refused move restarted A's notes"
+[ "$(history_of "$cfg" web)" = "$web_before" ] || die "the placement-refused move recorded a start on A"
+cat <<YML > "$MAN/kedgr.$ENVN.yml"
+apps:
+  pinned:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main:
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+cli deploy pinned --version "$WEB_V1_DIGEST" >/dev/null
+migrate pinok --host "ops@$server_b" --listen "$ip_b:7710" --dry-run
+[ "$code" -eq 0 ] || die "the dry run after dropping placement.server exited $code: $(messages pinok)"
+cli remove pinned </dev/null >/dev/null
+rm -f "$MAN/kedgr.$ENVN.yml"
+pass "an app pinned with placement.server stops the dry run and the move at decide, and unpinning unblocks the dry run"
+
 # 5. The move.
 migrate move --host "ops@$server_b" --listen "$ip_b:7710"
 [ "$code" -eq 0 ] || die "the move exited $code: $(jq -c '[.steps[] | select(.status == "failed")]' "$private/move.json")"

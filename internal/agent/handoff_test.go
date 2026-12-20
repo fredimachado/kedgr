@@ -97,7 +97,7 @@ func TestHandoffQueryRecordsNoTokenUse(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
 		t.Fatalf("GET handoff = %d %s", w.Code, w.Body)
 	}
-	want := api.HandoffStatus{KeyID: f.s.KeyID(), Caller: api.HandoffCaller{Scope: "admin", Origin: "config"}, Apps: []api.HandoffAppStatus{}, Volumes: []api.HandoffVolumeStatus{}}
+	want := api.HandoffStatus{KeyID: f.s.KeyID(), PinsChecked: true, Caller: api.HandoffCaller{Scope: "admin", Origin: "config"}, Apps: []api.HandoffAppStatus{}, Volumes: []api.HandoffVolumeStatus{}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("status\n got %+v\nwant %+v", got, want)
 	}
@@ -1112,5 +1112,25 @@ func TestPurgeRoute(t *testing.T) {
 	}
 	if h, _, err := f.s.Handoff(t.Context()); err != nil || h.Phase != state.HandoffCleared {
 		t.Fatalf("source %+v %v, want it cleared", h, err)
+	}
+}
+
+// GET handoff reports PinsChecked and, for each app whose target release pins placement.server, the pinned server names.
+func TestHandoffStatusReportsPlacementServers(t *testing.T) {
+	f := newApprovalFixture(t, false, nil)
+	mie := moveInventoryEngine{}
+	f.ctrl.Engine, f.ctrl.Hosts = mie, hostOf(mie)
+	recordAppRelease(t, f.s, "r1", "pinned", `{"project":"demo","network":"demo","servers":{"raspberrypi":{"ssh":"ops@raspberrypi","address":"10.0.0.1"}},"apps":{"pinned":{"kind":"image","image":"ghcr.io/acme/pinned","placement":{"server":"raspberrypi"},"roles":{"web":{}}}}}`)
+	recordAppRelease(t, f.s, "r2", "plain", `{"project":"demo","network":"demo","apps":{"plain":{"kind":"image","image":"ghcr.io/acme/plain","roles":{"web":{}}}}}`)
+	got := handoffStatus(t, f)
+	if !got.PinsChecked {
+		t.Fatalf("PinsChecked = false, want true")
+	}
+	byName := map[string][]string{}
+	for _, a := range got.Apps {
+		byName[a.Name] = a.Servers
+	}
+	if !slices.Equal(byName["pinned"], []string{"raspberrypi"}) || len(byName["plain"]) != 0 {
+		t.Fatalf("app servers = %+v, want pinned=[raspberrypi], plain=[]", byName)
 	}
 }

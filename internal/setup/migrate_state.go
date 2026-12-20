@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 
 	"kedgr/internal/agent"
 	"kedgr/internal/scope"
@@ -42,6 +43,41 @@ func ProbeTarget(ctx context.Context, s *Session) (TargetCopy, error) {
 		}
 	}
 	return t, nil
+}
+
+// serverHostnameScript prints the server's kernel host name, matching Go's os.Hostname on Linux.
+const serverHostnameScript = "# read server hostname\nuname -n\n"
+
+// kernelHostnamePattern accepts the server hostname grammar (matching internal/deploy resolvedServer) so a broken or
+// unexpected probe response never reaches a public refusal message.
+var kernelHostnamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
+
+// ProbeServerName returns the name the target server's agent will have: existing agent.json's server when set (setup
+// never renames it), else Opts.Server, else the server's kernel host name read over the session's runner.
+func ProbeServerName(ctx context.Context, s *Session) (string, error) {
+	if s.existing == nil && !s.configRead && s.F != nil && s.F.AgentConfig {
+		if _, err := s.loadConfig(ctx, true); err != nil {
+			return "", err
+		}
+	}
+	if s.existing != nil && s.existing.Server != "" {
+		return s.existing.Server, nil
+	}
+	if s.Opts.Server != "" {
+		return s.Opts.Server, nil
+	}
+	res, err := s.R.Run(ctx, serverHostnameScript, nil)
+	if err != nil {
+		return "", fmt.Errorf("could not read the hostname of %s: %w", s.R.Target(), err)
+	}
+	if res.Code != 0 {
+		return "", fmt.Errorf("could not read the hostname of %s", s.R.Target())
+	}
+	name := strings.TrimSuffix(string(res.Stdout), "\n")
+	if !kernelHostnamePattern.MatchString(name) {
+		return "", fmt.Errorf("could not read the hostname of %s", s.R.Target())
+	}
+	return name, nil
 }
 
 // VolumesUnchecked is an answer of the volume check that leaves the volumes unread without changing anything on the

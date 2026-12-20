@@ -30,6 +30,8 @@ type fakeMoveServer struct {
 	started   func(step string)
 	// installOther makes the install leave a copy of another attempt.
 	installOther bool
+	server       string            // the name the new server's agent will have
+	serverErr    error             // the answer of serverName instead
 	held         map[string]string // the server's Docker volumes and their move labels
 	volumesErr   error             // the answer of the volume check instead
 	asked        []string          // the names the volume check asked about
@@ -61,6 +63,14 @@ func (s *fakeMoveServer) probe(context.Context) (string, setup.TargetCopy, bool)
 		}
 	}
 	return d.addr(), c, true
+}
+
+func (s *fakeMoveServer) serverName(context.Context) (string, error) {
+	s.calls = append(s.calls, "server_name")
+	if s.serverErr != nil {
+		return "", s.serverErr
+	}
+	return s.server, nil
 }
 
 func (s *fakeMoveServer) heldVolumes(_ context.Context, names []string) (map[string]string, error) {
@@ -169,7 +179,7 @@ func (h *moveHarness) checkBegun(r setup.StepResult) {
 
 // movingRow is an environment with an image app and a stateful Compose app, one movable volume and one that stays.
 func movingRow() api.HandoffStatus {
-	return api.HandoffStatus{KeyID: "c42f09266aabacab", Network: "custom-x", Protected: true, Caller: api.HandoffCaller{Scope: "admin", Origin: "config"},
+	return api.HandoffStatus{KeyID: "c42f09266aabacab", Network: "custom-x", Protected: true, PinsChecked: true, Caller: api.HandoffCaller{Scope: "admin", Origin: "config"},
 		Apps:    []api.HandoffAppStatus{{Name: "web", Release: 3, Startable: true}, {Name: "db", Release: 5, Compose: true, Stateful: true, Startable: true}},
 		Volumes: []api.HandoffVolumeStatus{{Name: "shop-dev-data", Movable: true}, {Name: "shared", Reason: "created outside this environment"}}}
 }
@@ -1458,4 +1468,102 @@ func TestRecoveryWithNoMoveSaysTheCopyStays(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Before park, a new move refuses each app whose target release pins placement.server to a server other than the new
+// server's agent name, in both real and dry runs, leaving nothing parked. Matching ignores case, as Swarm does. An old
+// source agent that does not report pins is not refused; a dry run notes that the pins could not be checked.
+func TestPlacementPinPreParkCheck(t *testing.T) {
+	for _, dry := range []bool{false, true} {
+		suffix := map[bool]string{false: "", true: ", dry run"}[dry]
+		t.Run("mismatched server refuses at decide"+suffix, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.row.PinsChecked = true
+			h.src.row.Apps[0].Servers = []string{"a"}
+			h.srv.server = "b"
+			m := h.newRun(false, dry)
+			if m.run(context.Background()) {
+				t.Fatal("the run succeeded")
+			}
+			if last := h.steps[len(h.steps)-1]; last.Step != "decide" || last.Detail != migratePlacementMismatch || m.stoppedAt != "decide" {
+				t.Fatalf("steps = %+v, stopped at %q", h.steps, m.stoppedAt)
+			}
+			wantLine := "app web: its placement names server a, but the new server's agent is named b: deploy the app without placement.server before the move"
+			if !slices.Equal(m.lines, []string{wantLine}) {
+				t.Fatalf("lines = %q, want %q", m.lines, []string{wantLine})
+			}
+			if len(posts(h.src)) != 0 || len(posts(h.dst)) != 0 || !h.src.running["web"] || !h.src.running["db"] {
+				t.Fatalf("requests %q %q, source runs %v", posts(h.src), posts(h.dst), h.src.running)
+			}
+		})
+		t.Run("multiple mismatched apps emit one line per app"+suffix, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.row.PinsChecked = true
+			h.src.row.Apps[0].Servers = []string{"a"}
+			h.src.row.Apps[1].Servers = []string{"a"}
+			h.srv.server = "b"
+			m := h.newRun(false, dry)
+			if m.run(context.Background()) {
+				t.Fatal("the run succeeded")
+			}
+			if m.stoppedAt != "decide" || len(m.lines) != 2 || !strings.HasPrefix(m.lines[0], "app web: ") || !strings.HasPrefix(m.lines[1], "app db: ") {
+				t.Fatalf("stopped at %q, lines = %q", m.stoppedAt, m.lines)
+			}
+			if len(posts(h.src)) != 0 {
+				t.Fatalf("source requests = %q", posts(h.src))
+			}
+		})
+		for _, targetName := range []string{"a", "A"} {
+			t.Run("matching server "+targetName+" passes"+suffix, func(t *testing.T) {
+				h := newMoveHarness(t)
+				h.src.row.PinsChecked = true
+				h.src.row.Apps[0].Servers = []string{"a"}
+				h.srv.server = targetName
+				m := h.newRun(false, dry)
+				if !m.run(context.Background()) {
+					t.Fatalf("run failed: %s %v", h.stepLine(), m.lines)
+				}
+				if !dry {
+					h.assertMoved()
+				}
+			})
+		}
+		t.Run("old source without pin reporting"+suffix, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.row.PinsChecked = false
+			h.srv.server = "b"
+			m := h.newRun(false, dry)
+			if !m.run(context.Background()) {
+				t.Fatalf("run failed: %s %v", h.stepLine(), m.lines)
+			}
+			if dry {
+				if !slices.Contains(m.lines, migratePinsUnchecked) {
+					t.Fatalf("dry run lines = %q, want %q", m.lines, migratePinsUnchecked)
+				}
+				return
+			}
+			if slices.Contains(m.lines, migratePinsUnchecked) {
+				t.Fatalf("real run lines unexpectedly contain %q: %q", migratePinsUnchecked, m.lines)
+			}
+			h.assertMoved()
+		})
+	}
+	t.Run("stopping source re-run is not re-checked", func(t *testing.T) {
+		h := newMoveHarness(t)
+		r := &h.src.row
+		r.PinsChecked = true
+		r.Phase, r.Side, r.Attempt, r.From, r.To = "stopping", "source", moveAttempt, h.src.addr(), h.dst.addr()
+		r.Volumes = r.Volumes[:1]
+		r.Apps[0].Servers = []string{"a"}
+		for i := range r.Apps {
+			r.Apps[i].Target = r.Apps[i].Release
+		}
+		h.src.running["web"] = false
+		h.srv.server = "b"
+		m := h.newRun(false, false)
+		if !m.run(context.Background()) {
+			t.Fatalf("run failed: %s %v", h.stepLine(), m.lines)
+		}
+		h.assertMoved()
+	})
 }

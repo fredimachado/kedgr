@@ -926,3 +926,55 @@ func TestHandoffAppsOrderAppliedDependencies(t *testing.T) {
 		t.Fatalf("a refused park left a row: %v %v", ok, err)
 	}
 }
+
+// HandoffServers reports the sorted distinct placement.server names of the release each app's handoff start runs: every
+// image role's OnServer (including the managed connector) and every Compose app's OnServer, omitting apps with no server
+// pin (unpinned, labels or every_server).
+func TestHandoffServers(t *testing.T) {
+	ctx := context.Background()
+	docker := &positiveEngine{}
+	c := &Controller{Store: openStore(t), Engine: soleNode(docker), Hosts: hostOf(docker), Project: "demo", Environment: ingressEnv}
+	seed := func(app, manifestJSON string, compose bool) state.HandoffApp {
+		t.Helper()
+		op, _, err := c.Store.Admit(ctx, state.Admission{RequestID: "pin-" + app, ActorID: "admin", Kind: "deploy", App: app, PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if compose {
+			if err := c.Store.RecordIntent(ctx, op.ID, state.Intent{Kind: "compose_source", Desired: []byte(`{"compose_file":"services: {db: {image: postgres:16}}"}`)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := c.Store.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: app, Digest: "digest-" + app, Manifest: json.RawMessage(manifestJSON)}}); err != nil {
+			t.Fatal(err)
+		}
+		rel, err := c.Store.Applied(ctx, app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state.HandoffApp{Name: app, Release: rel.ID, Digest: rel.Digest, Compose: compose}
+	}
+	apps := []state.HandoffApp{
+		seed("app-pin", `{"project":"demo","apps":{"app-pin":{"kind":"image","image":"ghcr.io/acme/a","placement":{"server":"raspberrypi"},"roles":{"web":{}}}}}`, false),
+		seed("role-pins", `{"project":"demo","apps":{"role-pins":{"kind":"image","image":"ghcr.io/acme/b","roles":{"web":{},"worker":{"placement":{"server":"srv2"}},"api":{"placement":{"server":"srv1"}}}}}}`, false),
+		seed("labels-only", `{"project":"demo","apps":{"labels-only":{"kind":"image","image":"ghcr.io/acme/c","roles":{"web":{"placement":{"labels":{"tier":"api"}}},"agent":{"placement":{"every_server":true}}}}}}`, false),
+		seed("plain", `{"project":"demo","apps":{"plain":{"kind":"image","image":"ghcr.io/acme/d","roles":{"web":{}}}}}`, false),
+		seed("pg", `{"project":"demo","apps":{"pg":{"kind":"compose","file":"pg.yml","placement":{"server":"raspberrypi"}}}}`, true),
+		seed("notes", `{"project":"demo","apps":{"notes":{"kind":"compose","file":"notes.yml"}}}`, true),
+		seed(manifest.ConnectorAppName, `{"project":"demo","ingress":{"cloudflare":{"placement":{"server":"edge"}}},"apps":{"ingress":{"kind":"image","image":"docker.io/cloudflare/cloudflared","roles":{"connector":{"replicas":1}}}}}`, false),
+	}
+	sole, err := c.SoleHost(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := c.HandoffServers(ctx, sole, apps)
+	want := map[string][]string{
+		"app-pin":                 {"raspberrypi"},
+		"role-pins":               {"srv1", "srv2"},
+		"pg":                      {"raspberrypi"},
+		manifest.ConnectorAppName: {"edge"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("HandoffServers = %+v, want %+v", got, want)
+	}
+}

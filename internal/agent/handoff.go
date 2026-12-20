@@ -127,9 +127,12 @@ func (rt *routeRuntime) handleHandoffStatus(call routeCall) {
 	}
 	// Each reason is a fixed text of deploy.HandoffStartable; "" is an app a handoff start can start again.
 	notStartable := d.HandoffStartable(ctx, sole, apps)
+	pinnedServers := d.HandoffServers(ctx, sole, apps)
+	out.PinsChecked = true
 	for _, a := range apps {
 		s := api.HandoffAppStatus{Name: a.Name, Release: a.Release, Compose: a.Compose, Stateful: a.Stateful, Pulled: a.Pulled,
-			Done: a.Done, Restarted: a.Restarted, Startable: notStartable[a.Name] == "", Reason: notStartable[a.Name]}
+			Done: a.Done, Restarted: a.Restarted, Startable: notStartable[a.Name] == "", Reason: notStartable[a.Name],
+			Servers: pinnedServers[a.Name]}
 		if recorded {
 			s.Target = d.HandoffTarget(ctx, sole, a)
 		}

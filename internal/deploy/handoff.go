@@ -765,6 +765,50 @@ func (c *Controller) HandoffStartable(ctx context.Context, sole Host, apps []sta
 	return out
 }
 
+// HandoffServers reports, for each recorded app whose target release resolves, the distinct placement.server names that
+// release pins (manifest.OnServer), sorted. Every image role's placement.server (including the managed connector) and
+// every Compose app's placement.server are included; unpinned apps have no entry. It returns no error, so it takes sole,
+// the Host SoleHost returned to its caller, which refused a cluster of several servers (plan section 2.7).
+func (c *Controller) HandoffServers(ctx context.Context, sole Host, apps []state.HandoffApp) map[string][]string {
+	out := map[string][]string{}
+	for _, a := range apps {
+		planned, err := c.rollbackRequest(ctx, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: a.Name, TargetRelease: c.HandoffTarget(ctx, sole, a)}})
+		if err != nil {
+			continue
+		}
+		if servers := pinnedServers(planned.Manifest, a.Name); len(servers) > 0 {
+			out[a.Name] = servers
+		}
+	}
+	return out
+}
+
+// pinnedServers returns the sorted distinct OnServer names pinned by app's image roles or Compose placement in m.
+func pinnedServers(m manifest.Manifest, app string) []string {
+	a, ok := m.Apps[app]
+	if !ok {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	record := func(w manifest.Where) {
+		if on, ok := w.(manifest.OnServer); ok && on.Server != "" {
+			seen[on.Server] = struct{}{}
+		}
+	}
+	switch a.Kind {
+	case "compose":
+		record(m.RoleWhere(app, ""))
+	case "image":
+		for role := range a.Roles {
+			record(m.RoleWhere(app, role))
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
 // runPark stops the environment for a move. It works from the recorded app list only, so a retry after a failure stops what
 // is left: it removes the probe helper, stops the apps in reverse deploy order (an app already gone counts as stopped), waits
 // for every container of the environment to go, and records the volumes it leaves. Claims are kept: the names stay the
