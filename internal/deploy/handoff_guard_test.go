@@ -14,7 +14,7 @@ import (
 
 // handoffHostTakers are the exported handoff methods that return no error, so they cannot return soleHost's refusal:
 // each takes the Host that SoleHost returned to its caller instead (plan section 2.7).
-var handoffHostTakers = map[string]bool{"HandoffProgress": true, "HandoffServers": true, "HandoffStartable": true, "HandoffTarget": true}
+var handoffHostTakers = map[string]bool{"HandoffCheck": true, "HandoffProgress": true, "HandoffTarget": true}
 
 // soleHostFirst reports whether body starts with a soleHost call on recv whose error is returned at once: either
 // `if _, err := recv.soleHost(ctx); err != nil { return ..., err }`, or `h, err := recv.soleHost(ctx)` followed by

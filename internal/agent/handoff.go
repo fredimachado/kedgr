@@ -125,14 +125,14 @@ func (rt *routeRuntime) handleHandoffStatus(call routeCall) {
 		}
 		slices.SortFunc(out.Volumes, func(a, b api.HandoffVolumeStatus) int { return strings.Compare(a.Name, b.Name) })
 	}
-	// Each reason is a fixed text of deploy.HandoffStartable; "" is an app a handoff start can start again.
-	notStartable := d.HandoffStartable(ctx, sole, apps)
-	pinnedServers := d.HandoffServers(ctx, sole, apps)
+	// Each reason is a fixed text of deploy.HandoffCheck; "" is an app a handoff start can start again.
+	checks := d.HandoffCheck(ctx, sole, apps)
 	out.PinsChecked = true
 	for _, a := range apps {
+		chk := checks[a.Name]
 		s := api.HandoffAppStatus{Name: a.Name, Release: a.Release, Compose: a.Compose, Stateful: a.Stateful, Pulled: a.Pulled,
-			Done: a.Done, Restarted: a.Restarted, Startable: notStartable[a.Name] == "", Reason: notStartable[a.Name],
-			Servers: pinnedServers[a.Name]}
+			Done: a.Done, Restarted: a.Restarted, Startable: chk.Reason == "", Reason: chk.Reason,
+			Servers: chk.Servers}
 		if recorded {
 			s.Target = d.HandoffTarget(ctx, sole, a)
 		}

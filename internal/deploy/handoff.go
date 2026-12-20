@@ -730,7 +730,7 @@ func (c *Controller) ensureHandoffImages(ctx context.Context, req Request) error
 	return nil
 }
 
-// The fixed reasons HandoffStartable gives for an app a handoff start could not start again. The connector has its own: kedgr
+// The fixed reasons HandoffCheck gives for an app a handoff start could not start again. The connector has its own: kedgr
 // deploy does not release it, and a clean ingress apply that changes nothing else keeps its release.
 const (
 	HandoffNotStartable          = "the recorded release cannot be started again"
@@ -738,47 +738,40 @@ const (
 	HandoffConnectorLocalChanges = "the recorded ingress connector release has local changes and the environment is protected"
 )
 
-// HandoffStartable reports, for each recorded app, why the release a handoff start runs, its Target, cannot be started
-// again here, or "" when it can. A start is a rollback to that release, so this asks what Admit asks of one: that the
-// release resolves, and then the local-changes rule (refuseLocalChanges) on the request it resolves to. A move that would
-// retire the source for a start Admit refuses is refused before the park instead (council PB-F1). It returns no error, so
-// it takes sole, the Host SoleHost returned to its caller, which refused a cluster of several servers (plan section 2.7).
-func (c *Controller) HandoffStartable(ctx context.Context, sole Host, apps []state.HandoffApp) map[string]string {
-	out := map[string]string{}
+// HandoffAppCheck is what HandoffCheck reads once from an app's handoff target release: why it cannot be started again
+// ("" when it can), and the sorted distinct placement.server names that release pins.
+type HandoffAppCheck struct {
+	Reason  string
+	Servers []string
+}
+
+// HandoffCheck resolves each recorded app's target release (HandoffTarget) once and reports both why a handoff start
+// cannot start it again, or "" when it can (a start is a rollback to that release, so this checks resolution and
+// refuseLocalChanges, council PB-F1), and the sorted distinct placement.server names (manifest.OnServer) pinned by its
+// image roles (including the managed connector) or Compose placement. A resolution failure stays unstartable
+// (HandoffNotStartable) with no pins. It returns no error, so it takes sole, the Host SoleHost returned to its caller,
+// which refused a cluster of several servers (plan section 2.7).
+func (c *Controller) HandoffCheck(ctx context.Context, sole Host, apps []state.HandoffApp) map[string]HandoffAppCheck {
+	out := make(map[string]HandoffAppCheck, len(apps))
 	for _, a := range apps {
 		// The release a start runs: under deploy.retain: 1 an earlier start may have retired the recorded id (plan-39 R5-2).
 		planned, err := c.rollbackRequest(ctx, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: a.Name, TargetRelease: c.HandoffTarget(ctx, sole, a)}})
-		if err == nil {
-			err = c.refuseLocalChanges(ctx, planned)
-		}
-		switch {
-		case err == nil:
-			out[a.Name] = ""
-		case errors.Is(err, errLocalChanges) && a.Name == manifest.ConnectorAppName:
-			out[a.Name] = HandoffConnectorLocalChanges
-		case errors.Is(err, errLocalChanges):
-			out[a.Name] = HandoffLocalChanges
-		default:
-			out[a.Name] = HandoffNotStartable
-		}
-	}
-	return out
-}
-
-// HandoffServers reports, for each recorded app whose target release resolves, the distinct placement.server names that
-// release pins (manifest.OnServer), sorted. Every image role's placement.server (including the managed connector) and
-// every Compose app's placement.server are included; unpinned apps have no entry. It returns no error, so it takes sole,
-// the Host SoleHost returned to its caller, which refused a cluster of several servers (plan section 2.7).
-func (c *Controller) HandoffServers(ctx context.Context, sole Host, apps []state.HandoffApp) map[string][]string {
-	out := map[string][]string{}
-	for _, a := range apps {
-		planned, err := c.rollbackRequest(ctx, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: a.Name, TargetRelease: c.HandoffTarget(ctx, sole, a)}})
 		if err != nil {
+			out[a.Name] = HandoffAppCheck{Reason: HandoffNotStartable}
 			continue
 		}
-		if servers := pinnedServers(planned.Manifest, a.Name); len(servers) > 0 {
-			out[a.Name] = servers
+		check := HandoffAppCheck{Servers: pinnedServers(planned.Manifest, a.Name)}
+		err = c.refuseLocalChanges(ctx, planned)
+		switch {
+		case err == nil:
+		case errors.Is(err, errLocalChanges) && a.Name == manifest.ConnectorAppName:
+			check.Reason = HandoffConnectorLocalChanges
+		case errors.Is(err, errLocalChanges):
+			check.Reason = HandoffLocalChanges
+		default:
+			check.Reason = HandoffNotStartable
 		}
+		out[a.Name] = check
 	}
 	return out
 }

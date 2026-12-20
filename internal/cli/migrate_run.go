@@ -12,6 +12,7 @@ import (
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
+	"kedgr/internal/manifest"
 	"kedgr/internal/scope"
 	"kedgr/internal/setup"
 	"kedgr/internal/state"
@@ -48,7 +49,7 @@ const (
 	// migrateVolumesLater ends a dry run's line for a setup.VolumesUnchecked answer.
 	migrateVolumesLater = "; the move checks them before it stops the apps"
 	// migratePlacementMismatch is the decide failure detail when an app pins placement.server to another server.
-	migratePlacementMismatch = "an app's placement names another server than the new server"
+	migratePlacementMismatch = "an app's placement names a different server"
 	// migratePinsUnchecked is a dry run's line when the old server's agent is too old to report placement pins.
 	migratePinsUnchecked = "the agent on the old server cannot report placement.server pins, so they could not be checked"
 )
@@ -318,7 +319,7 @@ func (m *migrateRun) placementRefusal(ctx context.Context) string {
 	for _, a := range m.c.Apps {
 		var wrong []string
 		for _, srv := range a.Servers {
-			if !strings.EqualFold(srv, target) {
+			if srv != target {
 				wrong = append(wrong, srv)
 			}
 		}
@@ -339,8 +340,11 @@ func placementMismatchLine(app string, servers []string, target string) string {
 	if len(servers) > 1 {
 		noun = "servers " + strings.Join(servers, ", ")
 	}
-	return "app " + app + ": its placement names " + noun + ", but the new server's agent is named " + target +
-		": deploy the app without placement.server before the move"
+	remedy := "deploy the app without placement.server before the move"
+	if app == manifest.ConnectorAppName {
+		remedy = "remove ingress.cloudflare.placement.server and run kedgr ingress apply before the move"
+	}
+	return "app " + app + ": its placement names " + noun + ", but the new server's agent is named " + target + ": " + remedy
 }
 
 // volumeRefusal is the fixed reason a new move cannot park because the selected server holds a volume of a name the move

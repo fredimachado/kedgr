@@ -12,6 +12,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/deploy"
+	"kedgr/internal/manifest"
 	"kedgr/internal/scope"
 	"kedgr/internal/setup"
 	"kedgr/internal/state"
@@ -1471,29 +1472,53 @@ func TestRecoveryWithNoMoveSaysTheCopyStays(t *testing.T) {
 }
 
 // Before park, a new move refuses each app whose target release pins placement.server to a server other than the new
-// server's agent name, in both real and dry runs, leaving nothing parked. Matching ignores case, as Swarm does. An old
-// source agent that does not report pins is not refused; a dry run notes that the pins could not be checked.
+// server's agent name, in both real and dry runs, leaving nothing parked. Matching is exact (case-sensitive), as
+// placement.go serverNode looks up pc.node[server] by exact name. An old source agent that does not report pins is not
+// refused; a dry run notes that the pins could not be checked.
 func TestPlacementPinPreParkCheck(t *testing.T) {
+	const wantDetail = "an app's placement names a different server"
 	for _, dry := range []bool{false, true} {
 		suffix := map[bool]string{false: "", true: ", dry run"}[dry]
-		t.Run("mismatched server refuses at decide"+suffix, func(t *testing.T) {
+		for _, targetName := range []string{"b", "A"} {
+			t.Run("mismatched server "+targetName+" refuses at decide"+suffix, func(t *testing.T) {
+				h := newMoveHarness(t)
+				h.src.row.PinsChecked = true
+				h.src.row.Apps[0].Servers = []string{"a"}
+				h.srv.server = targetName
+				m := h.newRun(false, dry)
+				if m.run(context.Background()) {
+					t.Fatal("the run succeeded")
+				}
+				if last := h.steps[len(h.steps)-1]; last.Step != "decide" || last.Detail != wantDetail || m.stoppedAt != "decide" {
+					t.Fatalf("steps = %+v, stopped at %q, want detail %q", h.steps, m.stoppedAt, wantDetail)
+				}
+				wantLine := "app web: its placement names server a, but the new server's agent is named " + targetName + ": deploy the app without placement.server before the move"
+				if !slices.Equal(m.lines, []string{wantLine}) {
+					t.Fatalf("lines = %q, want %q", m.lines, []string{wantLine})
+				}
+				if len(posts(h.src)) != 0 || len(posts(h.dst)) != 0 || !h.src.running["web"] || !h.src.running["db"] {
+					t.Fatalf("requests %q %q, source runs %v", posts(h.src), posts(h.dst), h.src.running)
+				}
+			})
+		}
+		t.Run("managed ingress connector gets ingress apply remedy"+suffix, func(t *testing.T) {
 			h := newMoveHarness(t)
 			h.src.row.PinsChecked = true
-			h.src.row.Apps[0].Servers = []string{"a"}
+			h.src.row.Apps = append(h.src.row.Apps, api.HandoffAppStatus{Name: manifest.ConnectorAppName, Release: 7, Startable: true, Servers: []string{"a"}})
 			h.srv.server = "b"
 			m := h.newRun(false, dry)
 			if m.run(context.Background()) {
 				t.Fatal("the run succeeded")
 			}
-			if last := h.steps[len(h.steps)-1]; last.Step != "decide" || last.Detail != migratePlacementMismatch || m.stoppedAt != "decide" {
-				t.Fatalf("steps = %+v, stopped at %q", h.steps, m.stoppedAt)
+			if last := h.steps[len(h.steps)-1]; last.Step != "decide" || last.Detail != wantDetail || m.stoppedAt != "decide" {
+				t.Fatalf("steps = %+v, stopped at %q, want detail %q", h.steps, m.stoppedAt, wantDetail)
 			}
-			wantLine := "app web: its placement names server a, but the new server's agent is named b: deploy the app without placement.server before the move"
+			wantLine := "app ingress: its placement names server a, but the new server's agent is named b: remove ingress.cloudflare.placement.server and run kedgr ingress apply before the move"
 			if !slices.Equal(m.lines, []string{wantLine}) {
 				t.Fatalf("lines = %q, want %q", m.lines, []string{wantLine})
 			}
-			if len(posts(h.src)) != 0 || len(posts(h.dst)) != 0 || !h.src.running["web"] || !h.src.running["db"] {
-				t.Fatalf("requests %q %q, source runs %v", posts(h.src), posts(h.dst), h.src.running)
+			if len(posts(h.src)) != 0 || len(posts(h.dst)) != 0 {
+				t.Fatalf("requests %q %q", posts(h.src), posts(h.dst))
 			}
 		})
 		t.Run("multiple mismatched apps emit one line per app"+suffix, func(t *testing.T) {
@@ -1513,21 +1538,19 @@ func TestPlacementPinPreParkCheck(t *testing.T) {
 				t.Fatalf("source requests = %q", posts(h.src))
 			}
 		})
-		for _, targetName := range []string{"a", "A"} {
-			t.Run("matching server "+targetName+" passes"+suffix, func(t *testing.T) {
-				h := newMoveHarness(t)
-				h.src.row.PinsChecked = true
-				h.src.row.Apps[0].Servers = []string{"a"}
-				h.srv.server = targetName
-				m := h.newRun(false, dry)
-				if !m.run(context.Background()) {
-					t.Fatalf("run failed: %s %v", h.stepLine(), m.lines)
-				}
-				if !dry {
-					h.assertMoved()
-				}
-			})
-		}
+		t.Run("exact matching server passes"+suffix, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.row.PinsChecked = true
+			h.src.row.Apps[0].Servers = []string{"a"}
+			h.srv.server = "a"
+			m := h.newRun(false, dry)
+			if !m.run(context.Background()) {
+				t.Fatalf("run failed: %s %v", h.stepLine(), m.lines)
+			}
+			if !dry {
+				h.assertMoved()
+			}
+		})
 		t.Run("old source without pin reporting"+suffix, func(t *testing.T) {
 			h := newMoveHarness(t)
 			h.src.row.PinsChecked = false
