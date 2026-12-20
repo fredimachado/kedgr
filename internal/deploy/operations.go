@@ -852,7 +852,8 @@ func (c *Controller) pruneNowWithForeign(ctx context.Context, foreignImages map[
 			if err = c.Store.ForgetImage(ctx, p.node, i.Ref, i.ID); err != nil {
 				return removed, "image journal failed"
 			}
-			removed = append(removed, i.Ref)
+			// Name the server so a multi-server prune or destroy does not look like a duplicate line.
+			removed = append(removed, i.Ref+" on server "+p.server)
 		}
 	}
 	return removed, ""
