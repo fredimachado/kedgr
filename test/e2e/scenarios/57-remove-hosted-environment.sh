@@ -258,18 +258,34 @@ project_dir="/var/lib/kedgr/environments/$PROJECT"
 remove --purge --json > "$private/purge.json"
 label="purge keeps an attached network and the previous archive and key copy"
 check jq -e '.ok and .remove and (any(.steps[]; .step == "state" and (.detail | startswith("purged ")))) and
-  (any(.steps[]; .step == "directories" and (.detail | contains("removed ")))) and
+  (any(.steps[]; .step == "directories" and (.detail | contains("kept ")) and (.detail | contains("not empty")))) and
   (any(.steps[]; .step == "network" and .status == "skipped" and (.detail | contains("because it is in use"))))' "$private/purge.json"
 check inside test ! -e "$state"
 check inside test ! -e "$key"
 check inside test ! -e "$record"
-check inside test ! -e "$env_dir"
-check inside test ! -e "$project_dir"
+check inside test -d "$env_dir"
 check test "$(inside docker network inspect --format '{{.Id}}' "$network")" = "$new_net_id"
 inside docker container inspect "$cid" | jq -e --arg n "$network" --arg id "$new_net_id" \
   '.[0].State.Running and (.[0].NetworkSettings.Networks[$n].NetworkID == $id)' >/dev/null
 archive_bytes | cmp -s "$private/archive-before" -
 check cmp -s "$operator_key" "$private/saved-key"
+check agent_info "$peer"
+pass "$label"
+
+# The previous archive keeps the env directory non-empty. Move it aside and purge again so the
+# directories step can remove the empty managed folders while the peer environment remains.
+inside mv -- "$archive" /root/removal-archive
+setup_pair "$PROJECT" "$private/target"
+remove --purge --json > "$private/purge-dirs.json"
+label="purge removes empty environment directories when nothing remains"
+check jq -e '.ok and .remove and (any(.steps[]; .step == "state" and (.detail | startswith("purged ")))) and
+  (any(.steps[]; .step == "directories" and (.detail | contains("removed "))))' "$private/purge-dirs.json"
+check inside test ! -e "$state"
+check inside test ! -e "$key"
+check inside test ! -e "$record"
+check inside test ! -e "$env_dir"
+check inside test ! -e "$project_dir"
+check inside test -d /root/removal-archive
 check agent_info "$peer"
 pass "$label"
 finish
