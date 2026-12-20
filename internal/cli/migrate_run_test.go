@@ -1753,4 +1753,56 @@ func TestPlacementLabelsPreParkCheck(t *testing.T) {
 		}
 		h.assertMoved()
 	})
+	t.Run("stopped Docker on dry run notes labels unchecked and passes", func(t *testing.T) {
+		h := newMoveHarness(t)
+		h.src.row.PinsChecked = true
+		h.src.row.Apps[0].Labels = []api.HandoffPlacementLabels{{Role: "api", Labels: map[string]string{"tier": "api"}}}
+		h.srv.server = "b"
+		h.srv.labelsErr = setup.ErrLabelsDockerStopped
+		m := h.newRun(false, true)
+		if !m.run(context.Background()) {
+			t.Fatalf("dry run failed: %s %v", h.stepLine(), m.lines)
+		}
+		want := setup.ErrLabelsDockerStopped.Error() + migrateVolumesLater
+		if !slices.Contains(m.lines, want) {
+			t.Fatalf("dry run lines = %q, want %q", m.lines, want)
+		}
+	})
+	t.Run("stopped Docker on dry run still refuses mismatched placement.server", func(t *testing.T) {
+		h := newMoveHarness(t)
+		h.src.row.PinsChecked = true
+		h.src.row.Apps[0].Servers = []string{"a"}
+		h.src.row.Apps[0].Labels = []api.HandoffPlacementLabels{{Role: "api", Labels: map[string]string{"tier": "api"}}}
+		h.srv.server = "b"
+		h.srv.labelsErr = setup.ErrLabelsDockerStopped
+		m := h.newRun(false, true)
+		if m.run(context.Background()) {
+			t.Fatal("dry run succeeded despite server mismatch")
+		}
+		if m.stoppedAt != "decide" {
+			t.Fatalf("stopped at %q, want decide", m.stoppedAt)
+		}
+		wantUnchecked := setup.ErrLabelsDockerStopped.Error() + migrateVolumesLater
+		wantServer := "app web: its placement names server a, but the new server's agent is named b: deploy the app without placement.server before the move"
+		if !slices.Equal(m.lines, []string{wantUnchecked, wantServer}) {
+			t.Fatalf("lines = %q, want %q", m.lines, []string{wantUnchecked, wantServer})
+		}
+	})
+	t.Run("stopped Docker on real run refuses at decide", func(t *testing.T) {
+		h := newMoveHarness(t)
+		h.src.row.PinsChecked = true
+		h.src.row.Apps[0].Labels = []api.HandoffPlacementLabels{{Role: "api", Labels: map[string]string{"tier": "api"}}}
+		h.srv.server = "b"
+		h.srv.labelsErr = setup.ErrLabelsDockerStopped
+		m := h.newRun(false, false)
+		if m.run(context.Background()) {
+			t.Fatal("real run succeeded")
+		}
+		if last := h.steps[len(h.steps)-1]; last.Step != "decide" || last.Detail != setup.ErrLabelsDockerStopped.Error() || m.stoppedAt != "decide" {
+			t.Fatalf("steps = %+v, stopped at %q", h.steps, m.stoppedAt)
+		}
+		if len(posts(h.src)) != 0 || len(posts(h.dst)) != 0 {
+			t.Fatalf("requests %q %q", posts(h.src), posts(h.dst))
+		}
+	})
 }

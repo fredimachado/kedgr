@@ -715,6 +715,14 @@ func TestProbeNodeLabels(t *testing.T) {
 			}
 		})
 	}
+	t.Run("Docker stopped returns ErrLabelsDockerStopped", func(t *testing.T) {
+		f := &movedFake{nodeLabels: Result{Stdout: []byte("docker-stopped\n")}}
+		got, err := ProbeNodeLabels(ctx, movedSession(f))
+		var unchecked *LabelsUnchecked
+		if got != nil || err != ErrLabelsDockerStopped || !errors.As(err, &unchecked) {
+			t.Fatalf("ProbeNodeLabels = %v, %v, want nil, ErrLabelsDockerStopped", got, err)
+		}
+	})
 	t.Run("uses configured Docker socket", func(t *testing.T) {
 		for want, existing := range map[string]*agent.File{
 			"'unix:///run/other.sock'":      {DockerSocket: "/run/other.sock"},

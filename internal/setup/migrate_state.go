@@ -81,9 +81,18 @@ func ProbeServerName(ctx context.Context, s *Session) (string, error) {
 	return name, nil
 }
 
+// LabelsUnchecked is an answer of the node label check that leaves the labels unread without changing anything on the
+// server: a dry run reports it and goes on, a real run refuses with it. Its text is fixed.
+type LabelsUnchecked struct{ text string }
+
+func (e *LabelsUnchecked) Error() string { return e.text }
+
+// ErrLabelsDockerStopped is the answer of ProbeNodeLabels when Docker is installed on the new server but not running.
+var ErrLabelsDockerStopped = &LabelsUnchecked{"Docker does not run on the new server, so its node labels could not be checked"}
+
 // ProbeNodeLabels reads the target server's current Swarm node labels over the session's runner.
-// When Docker or Swarm is inactive on the server, it returns an empty map and no error.
-// No error carries what the server printed.
+// A server that shows no sign of Docker, or has an inactive Swarm, returns an empty map and no error; one with Docker
+// installed but not active returns ErrLabelsDockerStopped. No error carries what the server printed.
 func ProbeNodeLabels(ctx context.Context, s *Session) (map[string]string, error) {
 	if s.existing == nil && !s.configRead && s.F != nil && s.F.AgentConfig {
 		if _, err := s.loadConfig(ctx, true); err != nil {
@@ -102,8 +111,11 @@ func ProbeNodeLabels(ctx context.Context, s *Session) (map[string]string, error)
 	if res.Code != 0 {
 		return nil, unread
 	}
-	if string(res.Stdout) == "inactive\n" {
+	switch string(res.Stdout) {
+	case "inactive\n":
 		return map[string]string{}, nil
+	case "docker-stopped\n":
+		return nil, ErrLabelsDockerStopped
 	}
 	labels, err := decodeNodeLabels(res.Stdout)
 	if err != nil {
@@ -112,12 +124,18 @@ func ProbeNodeLabels(ctx context.Context, s *Session) (map[string]string, error)
 	return labels, nil
 }
 
-// nodeLabelsScript reads this node's Swarm labels without contacting Docker while its service is not active.
+// nodeLabelsScript reads this node's Swarm labels without contacting Docker while its service is not active. When
+// Docker is not active, the answer is inactive only when nothing shows Docker on the server (no unit, nothing at the
+// socket path, no docker command), and docker-stopped on any sign of it, matching volumeCheckScript.
 func nodeLabelsScript(socket string) string {
 	host := shellQuote("unix://" + socket)
 	return "# read node labels\nset -f\n" +
 		"if [ \"$(systemctl is-active docker 2>/dev/null)\" != active ]; then\n" +
-		"  printf 'inactive\\n'\n" +
+		"  if systemctl cat docker.service >/dev/null 2>&1 || [ -e " + shellQuote(socket) + " ] || command -v docker >/dev/null 2>&1; then\n" +
+		"    printf 'docker-stopped\\n'\n" +
+		"  else\n" +
+		"    printf 'inactive\\n'\n" +
+		"  fi\n" +
 		"  exit 0\n" +
 		"fi\n" +
 		"command -v docker >/dev/null 2>&1 || exit 1\n" +

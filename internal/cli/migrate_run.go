@@ -326,14 +326,21 @@ func (m *migrateRun) placementRefusal(ctx context.Context) string {
 		return "could not read the new server's name"
 	}
 	var nodeLabels map[string]string
+	labelsChecked := false
 	if hasLabels {
 		probed, err := m.srv.nodeLabels(ctx)
-		if err != nil {
+		var unchecked *setup.LabelsUnchecked
+		switch {
+		case errors.As(err, &unchecked) && m.dry:
+			m.lines = append(m.lines, unchecked.Error()+migrateVolumesLater)
+		case err != nil:
 			return m.errText(err)
+		default:
+			nodeLabels = make(map[string]string, len(probed)+1)
+			maps.Copy(nodeLabels, probed)
+			nodeLabels["kedgr.server"] = target
+			labelsChecked = true
 		}
-		nodeLabels = make(map[string]string, len(probed)+1)
-		maps.Copy(nodeLabels, probed)
-		nodeLabels["kedgr.server"] = target
 	}
 	var mismatches []string
 	for _, a := range m.c.Apps {
@@ -345,6 +352,9 @@ func (m *migrateRun) placementRefusal(ctx context.Context) string {
 		}
 		if len(wrong) > 0 {
 			mismatches = append(mismatches, placementMismatchLine(a.Name, wrong, target))
+		}
+		if !labelsChecked {
+			continue
 		}
 		for _, r := range a.Labels {
 			if len(r.Labels) == 0 {
