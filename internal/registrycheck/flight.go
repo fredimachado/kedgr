@@ -41,6 +41,9 @@ func (f registryFlight) request(method string, u *url.URL, auth, accept string) 
 	}
 	resp, err := f.client.Do(req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return 0, nil, nil, context.DeadlineExceeded
+		}
 		return 0, nil, nil, errors.New("registry request failed")
 	}
 	defer resp.Body.Close()

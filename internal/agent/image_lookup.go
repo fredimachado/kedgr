@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"kedgr/internal/api"
+	"kedgr/internal/deploy"
 )
 
 func (rt *routeRuntime) handleImageResolve(call routeCall, read readRouteBody[api.ImageLookup]) {
@@ -15,7 +16,11 @@ func (rt *routeRuntime) handleImageResolve(call routeCall, read readRouteBody[ap
 	}
 	result, err := rt.d.ResolveTag(call.r.Context(), q)
 	if err != nil {
-		writeError(w, 400, "lookup_failed", "image lookup failed")
+		message := "image lookup failed"
+		if deploy.PublicMessage(err.Error()) {
+			message = err.Error()
+		}
+		writeError(w, 400, "lookup_failed", message)
 		return
 	}
 	json.NewEncoder(w).Encode(result) //nolint:errcheck // This final HTTP response has no remaining error-reporting channel.

@@ -9,6 +9,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/registrycheck"
 	"kedgr/internal/state"
 )
 
@@ -92,6 +93,53 @@ func TestAdoptionPreflightDistinguishesServiceAndImageChecks(t *testing.T) {
 
 type resolveTimeoutEngine struct{ *positiveEngine }
 
+type resolveFailureEngine struct {
+	*positiveEngine
+	err error
+}
+
+func (e resolveFailureEngine) ResolveImage(context.Context, string, *engine.RegistryAuth) (string, error) {
+	return "", e.err
+}
+
+func TestImageResolutionPreflightCategory(t *testing.T) {
+	for _, tc := range []struct {
+		err      error
+		category string
+	}{
+		{registrycheck.ErrDenied, "registry refused the credentials"},
+		{registrycheck.ErrNotFound, "image tag not found"},
+		{context.DeadlineExceeded, "timeout"},
+		{errors.New("private-canary"), "check failed"},
+	} {
+		t.Run(tc.category, func(t *testing.T) {
+			s := openStore(t)
+			e := resolveFailureEngine{&positiveEngine{}, tc.err}
+			c := &Controller{Engine: e, Hosts: hostOf(e), Store: s, Environment: "test"}
+			req := Request{DeployRequest: api.DeployRequest{App: "web", Version: "v1", Manifest: dockerManifest(nil)}}
+			_, err := c.plan(t.Context(), Actor{ID: "admin", Admin: true}, req)
+			var failure *preflightFailure
+			want := "image resolution failed: " + tc.category
+			if !errors.As(err, &failure) || failure.category != tc.category || failure.Error() != want || !PublicMessage(want) || PublicMessage(want+" private-canary") {
+				t.Fatalf("plan error = %v, want public %q and category %q", err, want, tc.category)
+			}
+			op, _, err := s.Admit(t.Context(), state.Admission{RequestID: "registry", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: []byte(`{}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.execute(t.Context(), op, Actor{ID: "admin", Admin: true}, req)
+			got, err := s.Operation(t.Context(), op.ID)
+			if err != nil || got.State != "failed" || got.Err != want || got.Reason != want {
+				t.Fatalf("operation %+v: %v", got, err)
+			}
+			d := storedDiagnostics(t, s, op.ID)
+			if len(d) != 1 || d[0].Name != "deployment image resolution" || d[0].Error != tc.category {
+				t.Fatalf("diagnostics %+v", d)
+			}
+		})
+	}
+}
+
 func (resolveTimeoutEngine) ResolveImage(ctx context.Context, _ string, _ *engine.RegistryAuth) (string, error) {
 	<-ctx.Done()
 	return "", ctx.Err()
@@ -117,7 +165,11 @@ func TestDeployPreflightDistinguishesNetworkAndImageResolution(t *testing.T) {
 				req := Request{DeployRequest: api.DeployRequest{App: "web", Version: "v1", Manifest: dockerManifest(nil)}}
 				c.execute(context.Background(), op, Actor{ID: "admin", Admin: true}, req)
 				got, err := s.Operation(context.Background(), op.ID)
-				if err != nil || got.State != "failed" || got.Err != "deployment preflight failed" {
+				wantErr := "deployment preflight failed"
+				if tc.want == "deployment image resolution" {
+					wantErr = "image resolution failed: " + tc.category
+				}
+				if err != nil || got.State != "failed" || got.Err != wantErr {
 					t.Fatalf("operation %+v: %v", got, err)
 				}
 				d := storedDiagnostics(t, s, op.ID)

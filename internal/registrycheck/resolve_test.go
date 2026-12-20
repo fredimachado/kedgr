@@ -15,6 +15,35 @@ import (
 
 const testDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
+func TestResolveTagFailureCategories(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{
+		{401, "registry refused the credentials"},
+		{403, "registry refused the credentials"},
+		{404, "image tag not found"},
+		{500, "check failed"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			p := registrycheck.Probe{Host: "ghcr.io", HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return response(r, tc.status, "private-canary", http.Header{"Www-Authenticate": []string{`Basic realm="fixture"`}}), nil
+			})}}
+			_, err := p.ResolveTag(t.Context(), "acme/api", "v1")
+			if err == nil || registrycheck.ResolutionCategory(err) != tc.want || strings.Contains(err.Error(), "private-canary") {
+				t.Fatalf("ResolveTag = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	t.Run("timeout", func(t *testing.T) {
+		p := registrycheck.Probe{Host: "ghcr.io", HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })}}
+		_, err := p.ResolveTag(t.Context(), "acme/api", "v1")
+		if registrycheck.ResolutionCategory(err) != "timeout" {
+			t.Fatalf("ResolveTag = %v, want timeout", err)
+		}
+	})
+}
+
 func TestResolveTagContract(t *testing.T) {
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

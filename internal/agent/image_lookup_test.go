@@ -141,6 +141,35 @@ type lookupEngine struct {
 	calls int
 }
 
+func TestLookupReturnsRegistryFailureCategory(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		category string
+	}{
+		{401, "registry refused the credentials"},
+		{403, "registry refused the credentials"},
+		{404, "image tag not found"},
+		{500, "check failed"},
+	} {
+		t.Run(tc.category, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("WWW-Authenticate", `Basic realm="private-canary"`)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte("private-canary"))
+			}))
+			defer srv.Close()
+			host := strings.TrimPrefix(srv.URL, "http://")
+			m := strings.Replace(apManifestSource, "ghcr.io/acme/api", host+"/acme/api", 1)
+			f := newApprovalFixture(t, false, nil)
+			w := f.call(http.MethodPost, "/images/resolve", apAdminToken, `{"manifest":`+m+`,"app":"api","tag":"v1"}`)
+			var got struct{ Code, Message string }
+			if w.Code != http.StatusBadRequest || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Code != "lookup_failed" || got.Message != "image resolution failed: "+tc.category || strings.Contains(w.Body.String(), "private-canary") {
+				t.Fatalf("lookup = %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
 func (e *lookupEngine) ResolveImage(_ context.Context, _ string, _ *engine.RegistryAuth) (string, error) {
 	e.calls++
 	return apDigest, nil

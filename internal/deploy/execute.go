@@ -156,6 +156,10 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 	stopCheck()
 	if err != nil {
 		c.recordPreflight(ctx, op.ID, "deployment plan", err)
+		var failure *preflightFailure
+		if errors.As(err, &failure) && failure.check == "deployment image resolution" {
+			outcome = failedAt(stepDeployPlan, failure.Error())
+		}
 		if req.Adopt {
 			applyAdoptionRefusal(&outcome, stepDeployPlan, err)
 			return
