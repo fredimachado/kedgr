@@ -230,10 +230,11 @@ func TestAgentJSONMemberOwnership(t *testing.T) {
 		"setup/handoff_volumes.go:heldVolumeEntry:tag:name":    1,
 		"setup/handoff_volumes.go:heldVolumeEntry:tag:attempt": 1,
 		// The JSON kedgr agent applied-placements prints for setup on the same server: a helper's output, not the agent API.
-		"setup/node_join.go:decodeAppliedPlacements:tag:app":   1,
-		"setup/node_join.go:decodeAppliedPlacements:tag:apps":  1,
-		"setup/node_join.go:decodeAppliedPlacements:tag:kind":  1,
-		"setup/node_join.go:decodeAppliedPlacements:tag:roles": 1,
+		"setup/node_join.go:decodeAppliedPlacements:tag:app":     1,
+		"setup/node_join.go:decodeAppliedPlacements:tag:apps":    1,
+		"setup/node_join.go:decodeAppliedPlacements:tag:kind":    1,
+		"setup/node_join.go:decodeAppliedPlacements:tag:roles":   1,
+		"setup/node_join.go:decodeAppliedPlacements:tag:servers": 1,
 	}
 
 	// The text log row is a second view of the same agent contract.

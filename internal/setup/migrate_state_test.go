@@ -45,6 +45,7 @@ type movedFake struct {
 	publishErr int    // its exit code
 	staged     Result // the answer to the staged binary probe
 	volumes    Result // the answer to the volume check
+	hostname   Result // the answer to the server hostname probe
 	scripts    []string
 	uploads    [][]byte
 	onDisk     []bool
@@ -71,6 +72,8 @@ func (f *movedFake) Run(_ context.Context, script string, stdin io.Reader) (Resu
 		return f.staged, nil
 	case strings.HasPrefix(script, "# read move volumes"):
 		return f.volumes, nil
+	case strings.HasPrefix(script, "# read server hostname"):
+		return f.hostname, nil
 	case strings.HasPrefix(script, "# publish moved state"):
 		f.publishes++
 		return Result{Code: f.publishErr}, nil
@@ -623,4 +626,63 @@ func TestProbeVolumesRefusesANameDockerCannotHold(t *testing.T) {
 			t.Fatalf("%q: %v, scripts %q", name, err, f.scripts)
 		}
 	}
+}
+
+// ProbeServerName returns the name the new server's agent will have: existing agent.json server first (setup never
+// renames it), then Opts.Server, else the kernel hostname read over the session's runner.
+func TestProbeServerName(t *testing.T) {
+	ctx := context.Background()
+	t.Run("prefers agent.json server over Opts.Server and hostname", func(t *testing.T) {
+		f := &movedFake{hostname: Result{Stdout: []byte("host-box\n")}}
+		s := movedSession(f)
+		s.existing = &agent.File{Server: "from-config"}
+		s.Opts.Server = "from-opts"
+		got, err := ProbeServerName(ctx, s)
+		if err != nil || got != "from-config" || len(f.scripts) != 0 {
+			t.Fatalf("ProbeServerName = %q, %v (scripts %q), want from-config with no script", got, err, f.scripts)
+		}
+	})
+	t.Run("falls back to Opts.Server when agent.json has no server", func(t *testing.T) {
+		for name, existing := range map[string]*agent.File{"no config": nil, "empty server": {}} {
+			t.Run(name, func(t *testing.T) {
+				f := &movedFake{hostname: Result{Stdout: []byte("host-box\n")}}
+				s := movedSession(f)
+				s.existing = existing
+				s.Opts.Server = "from-opts"
+				got, err := ProbeServerName(ctx, s)
+				if err != nil || got != "from-opts" || len(f.scripts) != 0 {
+					t.Fatalf("ProbeServerName = %q, %v (scripts %q), want from-opts with no script", got, err, f.scripts)
+				}
+			})
+		}
+	})
+	t.Run("falls back to kernel hostname when neither is set", func(t *testing.T) {
+		f := &movedFake{hostname: Result{Stdout: []byte("Dellon-01.local\n")}}
+		s := movedSession(f)
+		got, err := ProbeServerName(ctx, s)
+		if err != nil || got != "Dellon-01.local" {
+			t.Fatalf("ProbeServerName = %q, %v, want Dellon-01.local", got, err)
+		}
+		if len(f.scripts) != 1 || !strings.HasPrefix(f.scripts[0], "# read server hostname\n") {
+			t.Fatalf("scripts = %q", f.scripts)
+		}
+	})
+	t.Run("refuses failed or malformed hostname without echoing output", func(t *testing.T) {
+		for name, ans := range map[string]Result{
+			"non-zero exit": {Code: 1, Stdout: []byte("SENTINEL\n"), Stderr: []byte("SENTINEL\n")},
+			"empty":         {Stdout: []byte("\n")},
+			"multiline":     {Stdout: []byte("a\nb\n")},
+			"whitespace":    {Stdout: []byte("bad host\n")},
+			"control":       {Stdout: []byte("bad\x1bhost\n")},
+		} {
+			t.Run(name, func(t *testing.T) {
+				f := &movedFake{hostname: ans}
+				s := movedSession(f)
+				got, err := ProbeServerName(ctx, s)
+				if err == nil || got != "" || strings.Contains(err.Error(), "SENTINEL") {
+					t.Fatalf("ProbeServerName = %q, %v, want fixed error", got, err)
+				}
+			})
+		}
+	})
 }

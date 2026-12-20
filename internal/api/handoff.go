@@ -22,36 +22,38 @@ type HandoffCaller struct {
 
 // HandoffStatus is GET handoff: the environment's move, if any, and what it would move.
 type HandoffStatus struct {
-	Phase     string                `json:"phase,omitempty"` // "" when there is no row
-	Side      string                `json:"side,omitempty"`
-	Attempt   string                `json:"attempt,omitempty"`
-	From      string                `json:"from,omitempty"`
-	To        string                `json:"to,omitempty"`
-	Since     *time.Time            `json:"since,omitempty"`
-	Receipt   string                `json:"receipt,omitempty"`   // base64; only on a moved source
-	Completed bool                  `json:"completed,omitempty"` // the row holds a completion of its own attempt
-	KeyID     string                `json:"key_id"`
-	Network   string                `json:"network"`
-	Protected bool                  `json:"protected"`
-	Caller    HandoffCaller         `json:"caller"`
-	Apps      []HandoffAppStatus    `json:"apps"`
-	Volumes   []HandoffVolumeStatus `json:"volumes"`
+	Phase       string                `json:"phase,omitempty"` // "" when there is no row
+	Side        string                `json:"side,omitempty"`
+	Attempt     string                `json:"attempt,omitempty"`
+	From        string                `json:"from,omitempty"`
+	To          string                `json:"to,omitempty"`
+	Since       *time.Time            `json:"since,omitempty"`
+	Receipt     string                `json:"receipt,omitempty"`   // base64; only on a moved source
+	Completed   bool                  `json:"completed,omitempty"` // the row holds a completion of its own attempt
+	KeyID       string                `json:"key_id"`
+	Network     string                `json:"network"`
+	Protected   bool                  `json:"protected"`
+	PinsChecked bool                  `json:"pins_checked,omitempty"` // the agent reports each app's placement.server pins
+	Caller      HandoffCaller         `json:"caller"`
+	Apps        []HandoffAppStatus    `json:"apps"`
+	Volumes     []HandoffVolumeStatus `json:"volumes"`
 }
 
 // HandoffAppStatus is one app of a move: the release recorded at park, and how far it has come.
 type HandoffAppStatus struct {
-	Name      string `json:"name"`
-	Release   int64  `json:"release"`          // the release recorded at park
-	Target    int64  `json:"target,omitempty"` // the release a handoff start runs
-	Compose   bool   `json:"compose"`
-	Stateful  bool   `json:"stateful,omitempty"`
-	Pulled    bool   `json:"pulled,omitempty"`
-	Done      bool   `json:"done"`
-	Running   bool   `json:"running,omitempty"`
-	Restarted bool   `json:"restarted,omitempty"`
-	Reconcile string `json:"reconcile,omitempty"`
-	Startable bool   `json:"startable"`
-	Reason    string `json:"reason,omitempty"` // fixed text
+	Name      string   `json:"name"`
+	Release   int64    `json:"release"`          // the release recorded at park
+	Target    int64    `json:"target,omitempty"` // the release a handoff start runs
+	Compose   bool     `json:"compose"`
+	Stateful  bool     `json:"stateful,omitempty"`
+	Pulled    bool     `json:"pulled,omitempty"`
+	Done      bool     `json:"done"`
+	Running   bool     `json:"running,omitempty"`
+	Restarted bool     `json:"restarted,omitempty"`
+	Reconcile string   `json:"reconcile,omitempty"`
+	Startable bool     `json:"startable"`
+	Reason    string   `json:"reason,omitempty"`  // fixed text
+	Servers   []string `json:"servers,omitempty"` // placement.server names of the release a handoff start runs
 }
 
 // HandoffVolumeStatus is one volume a move copies.
