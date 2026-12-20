@@ -51,7 +51,8 @@ func TestEnvironmentDirsScript(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			s := &Session{
-				removal: &removal{ID: scope.ID{Project: "alpha", Environment: "dev"}, StateDir: env + "/state", KeyFile: env + "/key", Activated: true},
+				origin:  cleanupRemoval{},
+				removal: &removal{ID: scope.ID{Project: "alpha", Environment: "dev"}, StateDir: env + "/state", KeyFile: env + "/key", Activated: true, Origin: cleanupRemoval{}},
 				R: funcRunner{run: func(script string, stdin io.Reader) Result {
 					calls++
 					if stdin != nil || !strings.HasPrefix(script, "# remove environment directories\n") ||
