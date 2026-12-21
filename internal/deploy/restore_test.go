@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -190,16 +191,17 @@ func TestRestoreRefusesAtAdmissionWhatTheCheckRefuses(t *testing.T) {
 	r := &fakeRestorer{checkErr: backup.ErrVolumeExists}
 	c := restoreControllerWithStore(r, openDurableStore(t))
 	_, _, err := admit(t, c, context.Background(), restoreAdmin, restoreRequest("r1"))
-	var refusal Refusal
-	if !errors.As(err, &refusal) || string(refusal) != backup.ErrVolumeExists.Error() || !PublicMessage(string(refusal)) {
+	if got, ok := reason.From(err); !ok || got.Text() != backup.ErrVolumeExists.Error() || !PublicMessage(got.Text()) {
 		t.Fatalf("admission: %v", err)
 	}
 	if active, err := c.Store.Active(context.Background()); err == nil {
 		t.Fatalf("a refused restore holds the lock: %+v", active)
 	}
 	r.checkErr = errors.New("secret-bearing storage detail")
-	if _, _, err = admit(t, c, context.Background(), restoreAdmin, restoreRequest("r2")); !errors.As(err, &refusal) || strings.Contains(err.Error(), "secret") {
+	if _, _, err = admit(t, c, context.Background(), restoreAdmin, restoreRequest("r2")); err == nil || strings.Contains(err.Error(), "secret") {
 		t.Fatalf("an unexpected check failure: %v", err)
+	} else if got, ok := reason.From(err); !ok || got != reason.Fixed(reason.RestoreUnavailable) {
+		t.Fatalf("an unexpected check failure reason: %v", err)
 	}
 }
 
@@ -220,7 +222,9 @@ func TestRestoreDryRunShowsThePlanAndChangesNothing(t *testing.T) {
 		t.Fatalf("a dry run restored: %v", r.restores)
 	}
 	r.checkErr = backup.ErrNotFound
-	if _, err = c.Plan(context.Background(), restoreAdmin, req); !errors.Is(err, Refusal(backup.ErrNotFound)) {
+	if _, err = c.Plan(context.Background(), restoreAdmin, req); err == nil {
+		t.Fatal("dry run of a missing backup succeeded")
+	} else if got, ok := reason.From(err); !ok || got != reason.Fixed(reason.BackupRefusalNotFound) {
 		t.Fatalf("dry run of a missing backup: %v", err)
 	}
 }
@@ -237,7 +241,7 @@ func TestAFailedRestoreIsReportedWithAPublicReason(t *testing.T) {
 		"key":                  {backup.ErrBackupKey, "backup key unavailable"},
 		"cut":                  {fmt.Errorf("volume restore stream failed: %w", io.ErrUnexpectedEOF), "restore failed"},
 		"server unreachable":   {&engine.ServerError{Server: "b", Fault: engine.ServerUnreachable}, "server b is unreachable"},
-		"server refusal kept":  {Refusal("server b runs a different CPU architecture; backups there are not supported yet"), "server b runs a different CPU architecture; backups there are not supported yet"},
+		"server refusal kept":  {reason.ServerArchMismatch("b"), "server b runs a different CPU architecture; backups there are not supported yet"},
 		"invalid server error": {&engine.ServerError{Server: "bad server", Fault: engine.ServerUnreachable}, "restore failed"},
 		"unvalidated refusal":  {Refusal("secret-bearing detail"), "restore failed"},
 		"unavailable refusal":  {errRestoreUnavailable, "restore failed"},

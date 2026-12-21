@@ -16,6 +16,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -774,7 +775,7 @@ func TestConnectorLookupFailureIsNotHeld(t *testing.T) {
 	// A full deploy would hit the damaged table in the app's own release lookup first.
 	ing, err := f.ctrl.publishCheck(ctx, "", Request{DeployRequest: api.DeployRequest{App: "api", Manifest: m}}, wants)
 	if ing != nil || err == nil || errors.Is(err, errIngressNotApplied) ||
-		heldRoles(err, wants) != nil || ingressFailure(err, errIngressPublish) != "ingress publish failed" {
+		heldRoles(err, wants) != nil || ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)).Text() != "ingress publish failed" {
 		t.Errorf("publish check returned ingress %+v, error %v, want a publish failure", ing, err)
 	}
 

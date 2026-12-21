@@ -310,6 +310,73 @@ const (
 	PreDeployCommandFailed  Code = "deploy.pre_command_failed"
 	PostDeployCommandFailed Code = "deploy.post_command_failed"
 	RolloutFailedCleanedUp  Code = "rollout.failed_cleaned_up"
+
+	// Backup and restore fixed categories and refusals.
+	BackupRefusalRunning        Code = "backup.already_running"
+	BackupRefusalUnknown        Code = "backup.unknown"
+	BackupRefusalCredentials    Code = "backup.credentials_unavailable"
+	BackupRefusalStorage        Code = "backup.storage_unavailable"
+	BackupRefusalNotFound       Code = "backup.not_found"
+	BackupRefusalInvalidSidecar Code = "backup.sidecar_invalid"
+	BackupRefusalVolumeName     Code = "backup.volume_name_invalid"
+	BackupRefusalVolumeExists   Code = "backup.target_volume_exists"
+	BackupRefusalCommandBackup  Code = "backup.is_command_backup"
+	BackupRefusalVolumeBackup   Code = "backup.is_volume_backup"
+	BackupRefusalCommands       Code = "backup.commands_unavailable"
+	BackupRefusalKey            Code = "backup.key_unavailable"
+	RestoreUnavailable          Code = "restore.unavailable"
+	RestoreFailed               Code = "restore.failed"
+	RestoreChecksumMismatch     Code = "restore.checksum_mismatch"
+	RestoreDecryptFailed        Code = "restore.decrypt_failed"
+	RestoreJournalFailed        Code = "restore.journal_failed"
+
+	// Prune fixed categories.
+	PruneImageInventoryUnavailable     Code = "prune.image_inventory_unavailable"
+	PruneContainerInventoryUnavailable Code = "prune.container_inventory_unavailable"
+	PruneServiceInventoryUnavailable   Code = "prune.service_inventory_unavailable"
+	PruneContainerImageUnknown         Code = "prune.container_image_unknown"
+	PruneServiceImageUnknown           Code = "prune.service_image_unknown"
+	PruneReleaseHistoryUnavailable     Code = "prune.release_history_unavailable"
+	PruneHookInventoryUnavailable      Code = "prune.hook_inventory_unavailable"
+	PruneHookRemovalFailed             Code = "prune.hook_removal_failed"
+	PruneImageIdentityChanged          Code = "prune.image_identity_changed"
+	PruneImageRemovalFailed            Code = "prune.image_removal_failed"
+	PruneImageJournalFailed            Code = "prune.image_journal_failed"
+
+	// Ingress, Cloudflare, and Access fixed categories and refusals.
+	IngressReplaceAdmin                  Code = "ingress.replace_admin"
+	CloudflareSecretUnavailable          Code = "cloudflare.secret_unavailable"
+	CloudflareTokenCheckFailed           Code = "cloudflare.token_check_failed"
+	CloudflareUnavailable                Code = "cloudflare.unavailable"
+	CloudflareReconnectRequired          Code = "cloudflare.reconnect_required"
+	TunnelForeignManaged                 Code = "tunnel.foreign_managed"
+	TunnelNotRemoteManaged               Code = "tunnel.not_remote_managed"
+	IngressHostnameConflict              Code = "ingress.hostname_conflict"
+	IngressPublishFailed                 Code = "ingress.publish_failed"
+	IngressNotConfigured                 Code = "ingress.not_configured"
+	TunnelTokenUnavailable               Code = "tunnel.token_unavailable"
+	TunnelTokenRemovalFailed             Code = "tunnel.token_removal_failed"
+	ConnectorRemovalFailed               Code = "connector.removal_failed"
+	IngressStateRecordingFailed          Code = "ingress.state_recording_failed"
+	IngressNotApplied                    Code = "ingress.not_applied"
+	IngressChanged                       Code = "ingress.changed"
+	AccessTeamRequired                   Code = "access.team_required"
+	AccessAppsPermission                 Code = "access.apps_permission"
+	AccessOrganizationsPermission        Code = "access.organizations_permission"
+	ManagedAccessAppsPermission          Code = "access.managed_apps_permission"
+	ManagedAccessOrganizationsPermission Code = "access.managed_organizations_permission"
+	AccessUnavailable                    Code = "access.unavailable"
+	AccessHostnameConflict               Code = "access.hostname_conflict"
+	AccessUpdateFailed                   Code = "access.update_failed"
+	AccessTokenRevocationFailed          Code = "access.token_revocation_failed"
+
+	// Compensation fixed categories.
+	CompensationIntentsUnavailable   Code = "compensation.intents_unavailable"
+	CompensationServiceChanged       Code = "compensation.service_changed"
+	CompensationRestoreUpdateFailed  Code = "compensation.restore_update_failed"
+	CompensationHealthDeadline       Code = "compensation.health_deadline"
+	CompensationCreatedRemovalFailed Code = "compensation.created_removal_failed"
+	CompensationFailed               Code = "compensation.failed"
 )
 
 // Parameterised codes. These are not registered in fixedDefinitions, so Fixed
@@ -329,6 +396,8 @@ const (
 	ServerNodeUnsupported         Code = "server.unsupported"
 	ServerNodeUnregistered        Code = "server.unregistered"
 	ServerNodeBehind              Code = "server.behind"
+	ServerArchUnknownCode         Code = "server.arch_unknown"
+	ServerArchMismatchCode        Code = "server.arch_mismatch"
 	PlacementServerNotJoined      Code = "placement.server_not_joined"
 	PlacementServerMissingLabel   Code = "placement.server_missing_label"
 	PlacementServerDuplicateLabel Code = "placement.server_duplicate_label"
@@ -717,6 +786,69 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: PreDeployCommandFailed, text: "pre-deploy command failed", kind: category},
 	{code: PostDeployCommandFailed, text: "post-deploy command failed", kind: category},
 	{code: RolloutFailedCleanedUp, text: "rollout failed and was cleaned up", kind: category},
+
+	{code: BackupRefusalRunning, text: "a backup of this volume is already running", kind: actionable},
+	{code: BackupRefusalUnknown, text: "unknown backup", kind: actionable},
+	{code: BackupRefusalCredentials, text: "backup credentials unavailable", kind: category},
+	{code: BackupRefusalStorage, text: "backup storage unavailable", kind: category},
+	{code: BackupRefusalNotFound, text: "backup not found", kind: category},
+	{code: BackupRefusalInvalidSidecar, text: "backup sidecar invalid", kind: category},
+	{code: BackupRefusalVolumeName, text: "invalid volume name", kind: actionable},
+	{code: BackupRefusalVolumeExists, text: "target volume already exists; choose an unused name", advice: "choose an unused name", kind: actionable},
+	{code: BackupRefusalCommandBackup, text: "this is a command backup; restore it with --exec", advice: "restore it with --exec", kind: actionable},
+	{code: BackupRefusalVolumeBackup, text: "this is a volume backup; restore it with --into", advice: "restore it with --into", kind: actionable},
+	{code: BackupRefusalCommands, text: "commands unavailable", kind: category},
+	{code: BackupRefusalKey, text: "backup key unavailable", kind: category},
+	{code: RestoreUnavailable, text: "restore unavailable", kind: category},
+	{code: RestoreFailed, text: "restore failed", kind: category},
+	{code: RestoreChecksumMismatch, text: "backup checksum mismatch", kind: category},
+	{code: RestoreDecryptFailed, text: "backup could not be decrypted", kind: category},
+	{code: RestoreJournalFailed, text: "restore journal failed", kind: category},
+
+	{code: PruneImageInventoryUnavailable, text: "image inventory unavailable", kind: category},
+	{code: PruneContainerInventoryUnavailable, text: "container inventory unavailable", kind: category},
+	{code: PruneServiceInventoryUnavailable, text: "service inventory unavailable", kind: category},
+	{code: PruneContainerImageUnknown, text: "container image unknown", kind: category},
+	{code: PruneServiceImageUnknown, text: "service image unknown", kind: category},
+	{code: PruneReleaseHistoryUnavailable, text: "release history unavailable", kind: category},
+	{code: PruneHookInventoryUnavailable, text: "hook inventory unavailable", kind: category},
+	{code: PruneHookRemovalFailed, text: "hook removal failed", kind: category},
+	{code: PruneImageIdentityChanged, text: "image identity changed", kind: category},
+	{code: PruneImageRemovalFailed, text: "image removal failed", kind: category},
+	{code: PruneImageJournalFailed, text: "image journal failed", kind: category},
+
+	{code: IngressReplaceAdmin, text: "replacing existing routes or records requires administrator access", kind: actionable},
+	{code: CloudflareSecretUnavailable, text: "Cloudflare API token secret unavailable", kind: category},
+	{code: CloudflareTokenCheckFailed, text: "Cloudflare token check failed", kind: category},
+	{code: CloudflareUnavailable, text: "Cloudflare unavailable", kind: category},
+	{code: CloudflareReconnectRequired, text: "managed Cloudflare credential does not cover the required account or zones; run kedgr cloudflare connect", advice: "run kedgr cloudflare connect", kind: actionable},
+	{code: TunnelForeignManaged, text: "tunnel is managed by another hosted environment", kind: actionable},
+	{code: TunnelNotRemoteManaged, text: "tunnel is not remotely managed", kind: actionable},
+	{code: IngressHostnameConflict, text: "ingress hostname conflict", kind: category},
+	{code: IngressPublishFailed, text: "ingress publish failed", kind: category},
+	{code: IngressNotConfigured, text: "managed ingress is not configured", kind: actionable},
+	{code: TunnelTokenUnavailable, text: "tunnel token unavailable", kind: category},
+	{code: TunnelTokenRemovalFailed, text: "tunnel token removal failed", kind: category},
+	{code: ConnectorRemovalFailed, text: "connector removal failed", kind: category},
+	{code: IngressStateRecordingFailed, text: "ingress state recording failed", kind: category},
+	{code: IngressNotApplied, text: "managed ingress is not applied; run ingress apply", advice: "run ingress apply", kind: actionable},
+	{code: IngressChanged, text: "managed ingress changed; run ingress apply", advice: "run ingress apply", kind: actionable},
+	{code: AccessTeamRequired, text: "Cloudflare Zero Trust needs a team name; set up Zero Trust for this account", advice: "set up Zero Trust for this account", kind: actionable},
+	{code: AccessAppsPermission, text: "Cloudflare Access needs Apps and Policies Edit permission", kind: actionable},
+	{code: AccessOrganizationsPermission, text: "Cloudflare Access needs Organizations, Identity Providers, and Groups Edit permission", kind: actionable},
+	{code: ManagedAccessAppsPermission, text: "Cloudflare Access needs Apps and Policies Edit permission; run kedgr cloudflare connect at an interactive terminal to update the managed credential", advice: "run kedgr cloudflare connect at an interactive terminal to update the managed credential", kind: actionable},
+	{code: ManagedAccessOrganizationsPermission, text: "Cloudflare Access needs Organizations, Identity Providers, and Groups Edit permission; run kedgr cloudflare connect at an interactive terminal to update the managed credential", advice: "run kedgr cloudflare connect at an interactive terminal to update the managed credential", kind: actionable},
+	{code: AccessUnavailable, text: "Cloudflare Access is unavailable", kind: category},
+	{code: AccessHostnameConflict, text: "Cloudflare Access configuration conflicts with this hostname", kind: category},
+	{code: AccessUpdateFailed, text: "Cloudflare Access update failed", kind: category},
+	{code: AccessTokenRevocationFailed, text: "Cloudflare Access token revocation failed", kind: category},
+
+	{code: CompensationIntentsUnavailable, text: "compensation: could not read the operation's intents", kind: category},
+	{code: CompensationServiceChanged, text: "compensation: service changed outside Kedgr", kind: category},
+	{code: CompensationRestoreUpdateFailed, text: "compensation: restore update failed", kind: category},
+	{code: CompensationHealthDeadline, text: "compensation: previous release did not become healthy before the deadline", kind: category},
+	{code: CompensationCreatedRemovalFailed, text: "compensation: created service could not be removed", kind: category},
+	{code: CompensationFailed, text: "compensation: failed", kind: category},
 }
 
 type paramSpec struct {
@@ -739,6 +871,8 @@ var parameterisedByCode = map[Code]paramSpec{
 	ServerNodeUnsupported:         {kind: actionable},
 	ServerNodeUnregistered:        {kind: actionable},
 	ServerNodeBehind:              {kind: actionable, allowsAdvice: true},
+	ServerArchUnknownCode:         {kind: actionable},
+	ServerArchMismatchCode:        {kind: actionable},
 	PlacementServerNotJoined:      {kind: actionable},
 	PlacementServerMissingLabel:   {kind: actionable, allowsAdvice: true},
 	PlacementServerDuplicateLabel: {kind: actionable, allowsAdvice: true},

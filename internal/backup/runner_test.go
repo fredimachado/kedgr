@@ -951,8 +951,11 @@ func TestStorageErrorsReachCallersAsFixedRefusals(t *testing.T) {
 		!strings.Contains(logs, `"operation_id":"op-1"`) || strings.Contains(logs, "X-Amz-Signature") {
 		t.Errorf("expected safe storage notices, including a scoped restore notice, got %s", logs)
 	}
-	if !PublicRefusal(ErrNotFound.Error()) || PublicRefusal("backup lost: volume ghost is not mounted by app files") {
-		t.Fatal("PublicRefusal accepts the wrong texts")
+	if r, ok := PublicReason(ErrNotFound); !ok || r.Text() != ErrNotFound.Error() {
+		t.Fatalf("PublicReason(ErrNotFound) = (%+v, %v)", r, ok)
+	}
+	if r, ok := PublicReason(Refusal("backup lost: volume ghost is not mounted by app files")); ok {
+		t.Fatalf("PublicReason accepted dynamic refusal: %+v", r)
 	}
 }
 

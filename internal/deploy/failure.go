@@ -419,20 +419,6 @@ func refusalOr(err error, fallback reason.Reason) reason.Reason {
 	return reason.Fixed(reason.OperationFailed)
 }
 
-// publicRefusalText extracts the public text from a typed reason.Reason first,
-// then a transitional Refusal. Slice 5–6 adapters call it so typed placement
-// and server reasons pass through unchanged before those adapters are migrated.
-func publicRefusalText(err error) (string, bool) {
-	if r, ok := reason.From(err); ok {
-		return r.Text(), true
-	}
-	var r Refusal
-	if errors.As(err, &r) {
-		return string(r), true
-	}
-	return "", false
-}
-
 func failureAt(step failureStep, category reason.Reason) state.Outcome {
 	return failureOutcomeAt(step, category, state.Outcome{})
 }
@@ -501,19 +487,19 @@ func imageFailureStep(category reason.Reason) failureStep {
 	}
 }
 
-func pruneFailureStep(category string) failureStep {
-	switch category {
-	case "release history unavailable":
+func pruneFailureStep(category reason.Reason) failureStep {
+	switch category.Code() {
+	case reason.PruneReleaseHistoryUnavailable:
 		return stepPruneHistory
-	case "hook inventory unavailable":
+	case reason.PruneHookInventoryUnavailable:
 		return stepPruneHooks
-	case "hook removal failed":
+	case reason.PruneHookRemovalFailed:
 		return stepPruneHookRemoval
-	case "image identity changed":
+	case reason.PruneImageIdentityChanged:
 		return stepPruneImageIdentity
-	case "image removal failed":
+	case reason.PruneImageRemovalFailed:
 		return stepPruneImageRemoval
-	case "image journal failed":
+	case reason.PruneImageJournalFailed:
 		return stepPruneImageRecording
 	default:
 		return stepPruneInventory

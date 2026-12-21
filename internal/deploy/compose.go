@@ -1295,7 +1295,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 			ing, err = c.publishCheck(ctx, op.ID, req, wants)
 		}
 		if err != nil {
-			return failedAt(stepComposePublishCheck, ingressFailure(err, errIngressPublish))
+			return failureAt(stepComposePublishCheck, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 		}
 	}
 	if handoff {

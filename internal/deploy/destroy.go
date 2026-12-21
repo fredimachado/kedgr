@@ -290,7 +290,7 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 		case errors.Is(err, errPruneHistory):
 			return nil, errPruneHistory
 		case err != nil:
-			return nil, errors.New(pruneFailure(err))
+			return nil, pruneFailure(err)
 		default:
 			d.images = true
 			for _, p := range plans {
@@ -558,8 +558,8 @@ func (c *Controller) removeContainersAndImages(ctx context.Context, d *destructi
 		for _, ref := range removed {
 			step("removed image " + ref)
 		}
-		if failure != "" {
-			return failedAt(stepDestroyPrune, failure)
+		if !failure.IsZero() {
+			return failureAt(stepDestroyPrune, failure)
 		}
 	}
 	return state.Outcome{State: "succeeded"}

@@ -54,26 +54,18 @@ const (
 	restoreKind = "restore"
 )
 
-// restoreRefusal is the public reason a restore stopped. A refusal of the backup package that holds no names, and a checksum
-// mismatch, or a sealed backup that did not open, keep their texts, as does a refusal of the volume's server: its
-// ServerError, or that text after an earlier restoreRefusal, as when the check at admission runs again in the operation
-// (review r2 F10). Anything else, which may name files or storage, is fallback.
-func restoreRefusal(err error, fallback Refusal) Refusal {
-	var r backup.Refusal
-	var server *engine.ServerError
-	var kept Refusal
+// restoreRefusal returns the typed public reason a restore stopped. It recognises the decrypt and checksum sentinels,
+// fixed backup refusals, structured server faults, and typed server architecture refusals (including after an earlier
+// restoreRefusal on repeated admission/operation checks). Anything else chooses fallback.
+func restoreRefusal(err error, fallback reason.Reason) reason.Reason {
 	switch {
 	case errors.Is(err, backup.ErrDecrypt):
-		return errRestoreDecrypt
+		return reason.Fixed(reason.RestoreDecryptFailed)
 	case errors.Is(err, backup.ErrChecksumMismatch):
-		return errRestoreChecksum
-	case errors.As(err, &server) && serverMessage.MatchString(server.Error()):
-		return Refusal(server.Error())
-	case errors.As(err, &kept) && serverMessage.MatchString(string(kept)):
-		return kept
-	case errors.As(err, &r) && PublicMessage(string(r)):
-		// A refusal of the backup package that holds no names, or the volume's server's text (BackupHost).
-		return Refusal(r)
+		return reason.Fixed(reason.RestoreChecksumMismatch)
+	}
+	if r, ok := backup.PublicReason(err); ok {
+		return r
 	}
 	return fallback
 }
@@ -96,7 +88,7 @@ func (c *Controller) restoreCheck(ctx context.Context, actor Actor, req Request)
 	}
 	plan, err := c.Restorer.CheckRestore(ctx, req.RestoreKey, req.RestoreInto)
 	if err != nil {
-		return RestorePlan{}, restoreRefusal(err, errRestoreUnavailable)
+		return RestorePlan{}, restoreRefusal(err, reason.Fixed(reason.RestoreUnavailable))
 	}
 	return plan, nil
 }
@@ -110,7 +102,7 @@ func (c *Controller) restoreCommandCheck(ctx context.Context, req Request) (Rest
 	}
 	plan, err := c.Restorer.CheckRestoreCommand(ctx, req.RestoreKey)
 	if err != nil {
-		return RestorePlan{}, restoreRefusal(err, errRestoreUnavailable)
+		return RestorePlan{}, restoreRefusal(err, reason.Fixed(reason.RestoreUnavailable))
 	}
 	plan.Target, plan.Command = target, req.Command
 	return plan, nil
@@ -203,7 +195,7 @@ func (c *Controller) runRestore(ctx context.Context, op state.Operation, actor A
 		}
 	}
 	if _, err := c.restoreCheck(ctx, actor, req); err != nil {
-		return failedAt(stepRestoreCheck, string(restoreRefusal(err, errRestoreFailed)))
+		return failureAt(stepRestoreCheck, restoreRefusal(err, reason.Fixed(reason.RestoreFailed)))
 	}
 	removed := false
 	if req.RestoreInto != "" && c.Reserve != nil {
@@ -228,17 +220,17 @@ func (c *Controller) runRestore(ctx context.Context, op state.Operation, actor A
 		Exec bool   `json:"exec,omitempty"`
 	}{req.RestoreKey, req.RestoreInto, exec})
 	if err != nil {
-		return failedAt(stepRestoreRecording, string(errRestoreJournal))
+		return failureAt(stepRestoreRecording, reason.Fixed(reason.RestoreJournalFailed))
 	}
 	name := req.RestoreInto
 	if exec {
 		name = req.App
 	}
 	if err = c.Store.RecordIntent(ctx, op.ID, state.Intent{Ordinal: 1, Kind: restoreKind, Name: name, Desired: desired}); err != nil {
-		return failedAt(stepRestoreRecording, string(errRestoreJournal))
+		return failureAt(stepRestoreRecording, reason.Fixed(reason.RestoreJournalFailed))
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "issued", json.RawMessage(`{}`)); err != nil {
-		return failedAt(stepRestoreRecording, string(errRestoreJournal))
+		return failureAt(stepRestoreRecording, reason.Fixed(reason.RestoreJournalFailed))
 	}
 	if exec {
 		return c.runRestoreCommand(ctx, op, req, step)
@@ -248,12 +240,12 @@ func (c *Controller) runRestore(ctx context.Context, op state.Operation, actor A
 	removed = errors.Is(err, backup.ErrRestoreVolumeRemoved)
 	if err != nil {
 		if err := c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
-			return failedAt(stepRestoreResult, string(errRestoreJournal))
+			return failureAt(stepRestoreResult, reason.Fixed(reason.RestoreJournalFailed))
 		}
-		return failedAt(stepRestoreVolume, string(restoreRefusal(err, errRestoreFailed)))
+		return failureAt(stepRestoreVolume, restoreRefusal(err, reason.Fixed(reason.RestoreFailed)))
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
-		return failedAt(stepRestoreResult, string(errRestoreJournal))
+		return failureAt(stepRestoreResult, reason.Fixed(reason.RestoreJournalFailed))
 	}
 	step("restored volume " + req.RestoreInto)
 	return state.Outcome{State: "succeeded"}
@@ -269,17 +261,17 @@ const restoreStderrSteps = 20
 func (c *Controller) runRestoreCommand(ctx context.Context, op state.Operation, req Request, step func(string)) state.Outcome {
 	job, target, err := c.restoreJob(ctx, req)
 	if err != nil {
-		return failedAt(stepRestoreCommandPrepare, string(restoreRefusal(err, errRestoreFailed)))
+		return failureAt(stepRestoreCommandPrepare, restoreRefusal(err, reason.Fixed(reason.RestoreFailed)))
 	}
 	step("restoring " + req.RestoreKey + " into the command on " + target)
 	_, err = c.Restorer.RestoreCommand(ctx, op.ID, req.RestoreKey, job)
 	if err != nil {
 		if err := c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
-			return failedAt(stepRestoreResult, string(errRestoreJournal))
+			return failureAt(stepRestoreResult, reason.Fixed(reason.RestoreJournalFailed))
 		}
 		var failure *backup.CommandError
 		if !errors.As(err, &failure) {
-			return failedAt(stepRestoreCommand, string(restoreRefusal(err, errRestoreFailed)))
+			return failureAt(stepRestoreCommand, restoreRefusal(err, reason.Fixed(reason.RestoreFailed)))
 		}
 		for _, line := range lastOutputLines(failure.Outcome.Output, restoreStderrSteps) {
 			step(line)
@@ -296,7 +288,7 @@ func (c *Controller) runRestoreCommand(ctx context.Context, op state.Operation, 
 		}
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
-		return failedAt(stepRestoreResult, string(errRestoreJournal))
+		return failureAt(stepRestoreResult, reason.Fixed(reason.RestoreJournalFailed))
 	}
 	step("restored " + req.RestoreKey + " into the command on " + target)
 	return state.Outcome{State: "succeeded"}

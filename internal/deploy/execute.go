@@ -303,6 +303,34 @@ func (c *Controller) ensureOn(ctx context.Context, ih pullTarget, ref string, au
 	return img, reason.Reason{}, nil
 }
 
+type compensationStep uint8
+
+const (
+	compensationStepUnknown compensationStep = iota
+	compensationStepIntents
+	compensationStepChanged
+	compensationStepUpdate
+	compensationStepHealth
+	compensationStepRemove
+)
+
+func (s compensationStep) Reason() reason.Reason {
+	switch s {
+	case compensationStepIntents:
+		return reason.Fixed(reason.CompensationIntentsUnavailable)
+	case compensationStepChanged:
+		return reason.Fixed(reason.CompensationServiceChanged)
+	case compensationStepUpdate:
+		return reason.Fixed(reason.CompensationRestoreUpdateFailed)
+	case compensationStepHealth:
+		return reason.Fixed(reason.CompensationHealthDeadline)
+	case compensationStepRemove:
+		return reason.Fixed(reason.CompensationCreatedRemovalFailed)
+	default:
+		return reason.Fixed(reason.CompensationFailed)
+	}
+}
+
 const (
 	compensationIntents = "compensation: could not read the operation's intents"
 	compensationChanged = "compensation: service changed outside Kedgr"
@@ -323,27 +351,31 @@ func compensationSteps(err error) []error {
 	return []error{err}
 }
 
+func compensationReason(err error) reason.Reason {
+	var step *compensationStepError
+	if errors.As(err, &step) {
+		return step.Reason()
+	}
+	return reason.Fixed(reason.CompensationFailed)
+}
+
 func compensationMessages(err error) []string {
 	var messages []string
 	for _, step := range compensationSteps(err) {
-		switch message := step.Error(); message {
-		case compensationIntents, compensationChanged, compensationUpdate, compensationHealth, compensationRemove:
-			messages = append(messages, message)
-		default:
-			messages = append(messages, compensationFailed)
-		}
+		messages = append(messages, compensationReason(step).Text())
 	}
 	return messages
 }
 
 type compensationStepError struct {
-	message  string
+	step     compensationStep
 	cause    error
 	deadline time.Duration
 }
 
-func (e *compensationStepError) Error() string { return e.message }
-func (e *compensationStepError) Unwrap() error { return e.cause }
+func (e *compensationStepError) Error() string         { return e.step.Reason().Text() }
+func (e *compensationStepError) Unwrap() error         { return e.cause }
+func (e *compensationStepError) Reason() reason.Reason { return e.step.Reason() }
 
 func compensationDeadline(ctx context.Context) time.Duration {
 	if cutoff, ok := ctx.Deadline(); ok {
@@ -354,7 +386,7 @@ func compensationDeadline(ctx context.Context) time.Duration {
 
 func compensationAttributes(err error) []slog.Attr {
 	var step *compensationStepError
-	if !errors.As(err, &step) {
+	if !errors.As(err, &step) || step.cause == nil {
 		return nil
 	}
 	deadline := step.deadline
@@ -390,17 +422,17 @@ func (c *Controller) compensateRollout(ctx context.Context, app string, intents 
 	return combined
 }
 
-func (c *Controller) inspectCompensationService(ctx context.Context, name, message string) (engine.ServiceSnapshot, error) {
+func (c *Controller) inspectCompensationService(ctx context.Context, name string, step compensationStep) (engine.ServiceSnapshot, error) {
 	deadline := compensationDeadline(ctx)
 	live, err := c.engine().InspectService(ctx, name)
 	if err != nil {
-		return live, &compensationStepError{message: message, cause: err, deadline: deadline}
+		return live, &compensationStepError{step: step, cause: err, deadline: deadline}
 	}
 	return live, nil
 }
 
 func (c *Controller) removeCreated(ctx context.Context, i state.Intent) error {
-	live, e := c.inspectCompensationService(ctx, i.Name, compensationRemove)
+	live, e := c.inspectCompensationService(ctx, i.Name, compensationStepRemove)
 	if e != nil {
 		var status *engine.StatusError
 		if errors.As(e, &status) && status.Code == 404 {
@@ -413,11 +445,11 @@ func (c *Controller) removeCreated(ctx context.Context, i state.Intent) error {
 		Spec json.RawMessage `json:"spec"`
 	}
 	if json.Unmarshal(i.Receipt, &receipt) != nil {
-		return errors.New(compensationRemove)
+		return &compensationStepError{step: compensationStepRemove}
 	}
 	if receipt.ID != "" {
 		if live.ID != receipt.ID || !sameSpec(live.Spec, receipt.Spec) {
-			return errors.New(compensationRemove)
+			return &compensationStepError{step: compensationStepRemove}
 		}
 	} else {
 		var owner struct {
@@ -430,16 +462,16 @@ func (c *Controller) removeCreated(ctx context.Context, i state.Intent) error {
 			}
 		}
 		if live.ID == "" || i.Generation == "" || json.Unmarshal(live.Spec, &owner) != nil || owner.Labels["kedgr.operation"] != i.Generation || owner.TaskTemplate.ContainerSpec.Labels["kedgr.operation"] != i.Generation || !matchesStoredSpec(i.Desired, live.Spec) {
-			return errors.New(compensationRemove)
+			return &compensationStepError{step: compensationStepRemove}
 		}
 	}
 	deadline := compensationDeadline(ctx)
 	if e = c.engine().DeleteService(ctx, live.ID); e != nil {
-		return &compensationStepError{message: compensationRemove, cause: e, deadline: deadline}
+		return &compensationStepError{step: compensationStepRemove, cause: e, deadline: deadline}
 	}
-	_, e = c.inspectCompensationService(ctx, i.Name, compensationRemove)
+	_, e = c.inspectCompensationService(ctx, i.Name, compensationStepRemove)
 	if e == nil {
-		return errors.New(compensationRemove)
+		return &compensationStepError{step: compensationStepRemove}
 	}
 	var status *engine.StatusError
 	if errors.As(e, &status) && status.Code == 404 {
@@ -451,18 +483,18 @@ func (c *Controller) removeCreated(ctx context.Context, i state.Intent) error {
 // inspectRestoreTarget reads the service an update intent changed. restored reports that it already holds the intent's
 // before spec; otherwise it holds the desired spec, or the error says it changed outside Kedgr.
 func (c *Controller) inspectRestoreTarget(ctx context.Context, i state.Intent) (live engine.ServiceSnapshot, restored bool, err error) {
-	live, err = c.inspectCompensationService(ctx, i.Name, "bound service recovery inspection failed")
+	live, err = c.inspectCompensationService(ctx, i.Name, compensationStepUnknown)
 	if err != nil {
 		return live, false, err
 	}
 	if live.ID != i.ServiceID {
-		return live, false, errors.New(compensationChanged)
+		return live, false, &compensationStepError{step: compensationStepChanged}
 	}
 	if sameSpec(live.Spec, i.Before) {
 		return live, true, nil
 	}
 	if !matchesStoredSpec(i.Desired, live.Spec) {
-		return live, false, errors.New(compensationChanged)
+		return live, false, &compensationStepError{step: compensationStepChanged}
 	}
 	return live, false, nil
 }
@@ -492,19 +524,18 @@ func (c *Controller) restoreBeforeSpec(ctx context.Context, app string, i state.
 		// nothing would end the retries.
 		cutoff, bounded := ctx.Deadline()
 		if !errors.Is(err, engine.ErrServiceVersionConflict) || !bounded || !pace.wait(ctx) || !time.Now().Before(cutoff) {
-			return &compensationStepError{message: compensationUpdate, cause: err, deadline: deadline}
+			return &compensationStepError{step: compensationStepUpdate, cause: err, deadline: deadline}
 		}
 		if live, restored, err = c.inspectRestoreTarget(ctx, i); err != nil || restored {
 			return err
 		}
 	}
-	const unconfirmed = "service restoration unconfirmed"
-	live, err = c.inspectCompensationService(ctx, i.Name, unconfirmed)
+	live, err = c.inspectCompensationService(ctx, i.Name, compensationStepUnknown)
 	if err != nil {
 		return err
 	}
 	if live.ID != i.ServiceID || !sameSpec(live.Spec, i.Before) {
-		return errors.New(unconfirmed)
+		return &compensationStepError{step: compensationStepUnknown}
 	}
 	return nil
 }
@@ -545,7 +576,7 @@ func (c *Controller) restoreUpdate(ctx context.Context, app string, i state.Inte
 		}
 		err = waitImageHealthyTarget(ctx, c.rollout(), i.ServiceID, before.TaskTemplate.ContainerSpec.Image, targetForSpec(c.rollout(), i.ServiceID, i.Before, desired))
 		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return errors.New(compensationHealth)
+			return &compensationStepError{step: compensationStepHealth}
 		}
 		return err
 	}
@@ -568,7 +599,7 @@ func (c *Controller) restoreUpdate(ctx context.Context, app string, i state.Inte
 	// Restoring is not a rollout of a new version: it has no attempt limit.
 	_, err = waitHealthyTarget(ctx, c.rollout(), taskMatch{serviceID: i.ServiceID, generation: generation}, targetForSpec(c.rollout(), i.ServiceID, i.Before, desired), startBudget{uptime: uptime}, rolloutTiming{})
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return errors.New(compensationHealth)
+		return &compensationStepError{step: compensationStepHealth}
 	}
 	return err
 }
@@ -583,7 +614,7 @@ func (c *Controller) waitCountRestored(ctx context.Context, i state.Intent) erro
 	match := taskMatch{serviceID: i.ServiceID, generation: generation}
 	err = waitScaleSettled(ctx, c.rollout(), match, count, i.Uptime)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return errors.New(compensationHealth)
+		return &compensationStepError{step: compensationStepHealth}
 	}
 	return err
 }

@@ -39,6 +39,14 @@ func ServerBehind(server string) Reason {
 	return serverFaultReason(ServerNodeBehind, server, " runs an older kedgr node that cannot run Compose; "+serverBehindAdvice, serverBehindAdvice)
 }
 
+func ServerArchUnknown(server string) Reason {
+	return serverFaultReason(ServerArchUnknownCode, server, " did not report its CPU architecture", "")
+}
+
+func ServerArchMismatch(server string) Reason {
+	return serverFaultReason(ServerArchMismatchCode, server, " runs a different CPU architecture; backups there are not supported yet", "")
+}
+
 func serverFaultReason(code Code, server, suffix, advice string) Reason {
 	if !validResolvedServer(server) {
 		return Fixed(PlacementCheckFailed)

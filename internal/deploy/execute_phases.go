@@ -45,7 +45,7 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 	}
 	ing, err := c.publishCheck(ctx, op.ID, req, appRouteWants(req.Manifest, c.Environment, req.App, bindings))
 	if err != nil {
-		return failedAt(stepAdoptionPublishCheck, ingressFailure(err, errIngressPublish))
+		return failureAt(stepAdoptionPublishCheck, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 	}
 	settings, e := releaseSettings(req, rollback)
 	if e != nil {
@@ -62,7 +62,7 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 		return failureAt(stepAdoptionBarrier, reason.Fixed(reason.AdoptionBarrierUnavailable))
 	}
 	if err = c.publishIngress(ctx, op.ID, ing, req.ReplaceExisting); err != nil {
-		outcome = failedOutcomeAt(stepAdoptionPublish, ingressFailure(err, errIngressPublish), outcome)
+		outcome = failureOutcomeAt(stepAdoptionPublish, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)), outcome)
 	}
 	return outcome
 }
@@ -126,14 +126,12 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	// The check step of a publishing deploy confirms, before anything changes, that its routes and records can be published.
 	wants, err := c.routeWants(ctx, req.Manifest, []string{req.App})
 	if err != nil {
-		d.outcome.Err = ingressFailure(err, errIngressPublish)
-		d.outcome = failedAt(stepDeployRoutes, d.outcome.Err)
+		d.outcome = failureAt(stepDeployRoutes, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 		return false
 	}
 	ing, err := c.publishCheck(ctx, d.opID, req, wants)
 	if err != nil {
-		d.outcome.Err = ingressFailure(err, errIngressPublish)
-		d.outcome = failedAt(stepDeployPublishCheck, d.outcome.Err)
+		d.outcome = failureAt(stepDeployPublishCheck, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 		return false
 	}
 	d.ing = ing
@@ -495,7 +493,7 @@ func (c *Controller) compensateTouchedRoles(ctx context.Context, opID, app strin
 	defer cancel()
 	intents, err := c.Store.Intents(ctx, opID)
 	if err != nil {
-		return errors.New(compensationIntents)
+		return &compensationStepError{step: compensationStepIntents}
 	}
 	ordinals := make(map[int]bool, len(touched))
 	for _, w := range touched {
@@ -620,7 +618,7 @@ func (c *Controller) finishDeployRelease(ctx context.Context, d *deployRun) {
 		d.outcome = failureOutcomeAt(stepDeployPost, cat, base)
 	case publishErr != nil:
 		// The new version runs and its release is recorded. Only its routes are missing.
-		d.outcome = failedOutcomeAt(stepDeployPublish, ingressFailure(publishErr, errIngressPublish), d.outcome)
+		d.outcome = failureOutcomeAt(stepDeployPublish, ingressFailure(publishErr, reason.Fixed(reason.IngressPublishFailed)), d.outcome)
 	}
 	if d.outcome.Release != nil && len(d.surplus) > 0 {
 		if rmErr := c.removeSurplusUnits(ctx, d); rmErr != nil && d.outcome.State == "succeeded" {

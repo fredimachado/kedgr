@@ -352,8 +352,11 @@ func TestEachKindOfRestoreRefusesTheOtherKindOfBackup(t *testing.T) {
 	if err != nil || sc.Backup != "main-db" || sc.Format != CommandSidecarFormat {
 		t.Fatalf("a valid check: %+v %v", sc, err)
 	}
-	if !PublicRefusal(string(ErrCommandBackup)) || !PublicRefusal(string(ErrVolumeBackup)) {
-		t.Fatal("the refusals of the wrong kind are not public")
+	if r, ok := PublicReason(ErrCommandBackup); !ok || r.Text() != string(ErrCommandBackup) {
+		t.Fatalf("ErrCommandBackup is not public: %+v %v", r, ok)
+	}
+	if r, ok := PublicReason(ErrVolumeBackup); !ok || r.Text() != string(ErrVolumeBackup) {
+		t.Fatalf("ErrVolumeBackup is not public: %+v %v", r, ok)
 	}
 }
 

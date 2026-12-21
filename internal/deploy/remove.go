@@ -926,7 +926,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 	}
 	if len(r.routes) > 0 || r.access {
 		if err := c.removeRoutes(ctx, opID, req.App, step); err != nil {
-			return failedAt(stepRemovePublish, ingressFailure(err, errIngressPublish))
+			return failureAt(stepRemovePublish, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 		}
 	}
 	var kept, cleared []state.RetainedData

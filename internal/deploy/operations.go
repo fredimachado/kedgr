@@ -11,7 +11,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/distribution/reference"
@@ -384,8 +383,8 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 		if err != nil || active.ID != op.ID {
 			return failedAt(stepPruneOwnership, "operation ownership unavailable")
 		}
-		if _, failure := c.pruneNow(ctx); failure != "" {
-			return failedAt(pruneFailureStep(failure), failure)
+		if _, failure := c.pruneNow(ctx); !failure.IsZero() {
+			return failureAt(pruneFailureStep(failure), failure)
 		}
 		return state.Outcome{State: "succeeded"}
 	}
@@ -791,37 +790,55 @@ func pruneCandidates(owned []state.AcquiredImage, refs, ids map[string]bool) []s
 // errPruneHistory is the failure to read what the state holds about releases and acquired images.
 const errPruneHistory Refusal = "release history unavailable"
 
-// inventoryFailure names why an inventory could not be read: Docker itself, or the one inventory.
-func inventoryFailure(err error, what string) error {
-	if strings.Contains(err.Error(), "Docker unavailable") {
-		return errors.New("Docker unavailable") //nolint:staticcheck // Docker is a proper name.
+var (
+	errAppliedRelease  = errors.New("applied release unavailable")
+	errAppliedManifest = errors.New("applied manifest unavailable")
+	errAppliedApp      = errors.New("applied app unavailable")
+)
+
+// inventoryFailure classifies an inventory read failure by identity: Docker transport/host unavailability
+// becomes DockerUnavailable, otherwise the specific typed inventory category.
+func inventoryFailure(err error, what reason.Reason) error {
+	if errors.Is(err, engine.ErrTransport) || errors.Is(err, errHostsUnavailable) {
+		return reason.Fixed(reason.DockerUnavailable)
 	}
-	return errors.New(what)
+	return what
 }
 
-// pruneFailure is the public reason a prune could not plan: one of the fixed inventory texts, never a raw error.
-func pruneFailure(err error) string {
-	switch err.Error() {
-	case "Docker unavailable", "image inventory unavailable", "container inventory unavailable", "service inventory unavailable", "container image unknown", "service image unknown", "release history unavailable":
-		return err.Error()
+// pruneFailure maps a prune planning error to its typed public category by identity, never by error text.
+func pruneFailure(err error) reason.Reason {
+	if r, ok := reason.From(err); ok {
+		switch r.Code() {
+		case reason.DockerUnavailable,
+			reason.PruneImageInventoryUnavailable,
+			reason.PruneContainerInventoryUnavailable,
+			reason.PruneServiceInventoryUnavailable,
+			reason.PruneContainerImageUnknown,
+			reason.PruneServiceImageUnknown,
+			reason.PruneReleaseHistoryUnavailable:
+			return r
+		}
 	}
-	if strings.HasPrefix(err.Error(), "applied ") {
-		return "release history unavailable"
+	switch {
+	case errors.Is(err, engine.ErrTransport), errors.Is(err, errHostsUnavailable):
+		return reason.Fixed(reason.DockerUnavailable)
+	case errors.Is(err, errPruneHistory), errors.Is(err, errAppliedRelease), errors.Is(err, errAppliedManifest), errors.Is(err, errAppliedApp):
+		return reason.Fixed(reason.PruneReleaseHistoryUnavailable)
 	}
-	return "image inventory unavailable"
+	return reason.Fixed(reason.PruneImageInventoryUnavailable)
 }
 
 // pruneNow removes the finished hook containers Kedgr journaled, and the images Kedgr acquired that no container or
-// service uses and no retained release needs. It returns the references of the images it removed, and a public failure
-// text, which is empty on success.
-func (c *Controller) pruneNow(ctx context.Context) (removed []string, failure string) {
+// service uses and no retained release needs. It returns the references of the images it removed, and a typed public
+// failure category, which is zero on success.
+func (c *Controller) pruneNow(ctx context.Context) (removed []string, failure reason.Reason) {
 	return c.pruneNowWithForeign(ctx, nil)
 }
 
 // pruneNowWithForeign prunes each server Kedgr may have pulled on or run one-offs on (4c). On each it removes only images
 // acquired on that server's node, so an image Kedgr pulled on another server, or before images were recorded by node,
 // stays.
-func (c *Controller) pruneNowWithForeign(ctx context.Context, foreignImages map[string]bool) (removed []string, failure string) {
+func (c *Controller) pruneNowWithForeign(ctx context.Context, foreignImages map[string]bool) (removed []string, failure reason.Reason) {
 	ctx = withHostScope(ctx)
 	plans, err := c.prunePlanWithForeign(ctx, pruneExclusions{}, foreignImages)
 	if err != nil {
@@ -829,33 +846,33 @@ func (c *Controller) pruneNowWithForeign(ctx context.Context, foreignImages map[
 	}
 	hooks, err := c.prunableHooks(ctx, true)
 	if err != nil {
-		return nil, "hook inventory unavailable"
+		return nil, reason.Fixed(reason.PruneHookInventoryUnavailable)
 	}
 	for _, h := range hooks {
 		if e := h.on.RemoveContainer(ctx, h.ID); e != nil && !statusIs(e, 404) {
-			return nil, "hook removal failed"
+			return nil, reason.Fixed(reason.PruneHookRemovalFailed)
 		}
 		if e := c.Store.ForgetCompletedOneOff(ctx, h.CompletedOneOff); e != nil {
-			return nil, "hook inventory unavailable"
+			return nil, reason.Fixed(reason.PruneHookInventoryUnavailable)
 		}
 	}
 	for _, p := range plans {
 		for _, i := range p.images {
 			current, err := p.h.InspectImage(ctx, i.Ref)
 			if err != nil || current.ID != i.ID {
-				return removed, "image identity changed"
+				return removed, reason.Fixed(reason.PruneImageIdentityChanged)
 			}
 			if err = p.h.RemoveImageRef(ctx, i.Ref); err != nil {
-				return removed, "image removal failed"
+				return removed, reason.Fixed(reason.PruneImageRemovalFailed)
 			}
 			if err = c.Store.ForgetImage(ctx, p.node, i.Ref, i.ID); err != nil {
-				return removed, "image journal failed"
+				return removed, reason.Fixed(reason.PruneImageJournalFailed)
 			}
 			// Name the server so a multi-server prune or destroy does not look like a duplicate line.
 			removed = append(removed, i.Ref+" on server "+p.server)
 		}
 	}
-	return removed, ""
+	return removed, reason.Reason{}
 }
 
 // pruneExclusions lists what a caller is about to remove, so the images only that needs are counted as unused. A plan made
@@ -891,7 +908,7 @@ func (c *Controller) prunePlanWithForeign(ctx context.Context, gone pruneExclusi
 	}
 	services, err := se.InventoryServices(ctx)
 	if err != nil {
-		return nil, inventoryFailure(err, "service inventory unavailable")
+		return nil, inventoryFailure(err, reason.Fixed(reason.PruneServiceInventoryUnavailable))
 	}
 	refs, err := c.retainedImages(ctx, gone.apps)
 	if err != nil {
@@ -918,7 +935,7 @@ func (c *Controller) prunePlanWithForeign(ctx context.Context, gone pruneExclusi
 				TaskTemplate struct{ ContainerSpec struct{ Image string } }
 			}
 			if json.Unmarshal(spec, &v) != nil || v.TaskTemplate.ContainerSpec.Image == "" {
-				return nil, errors.New("service image unknown")
+				return nil, reason.Fixed(reason.PruneServiceImageUnknown)
 			}
 			// A reference a server no longer resolves, such as the previous spec of a service whose old image was removed,
 			// protects nothing there: there is no local image for it. Every reference that does resolve stays protected.
@@ -945,11 +962,11 @@ func (c *Controller) hostCandidates(ctx context.Context, h pruneHost, gone prune
 	}
 	images, err := h.h.InventoryImages(ctx)
 	if err != nil {
-		return nil, inventoryFailure(err, "image inventory unavailable")
+		return nil, inventoryFailure(err, reason.Fixed(reason.PruneImageInventoryUnavailable))
 	}
 	containers, err := h.h.InventoryContainers(ctx)
 	if err != nil {
-		return nil, inventoryFailure(err, "container inventory unavailable")
+		return nil, inventoryFailure(err, reason.Fixed(reason.PruneContainerInventoryUnavailable))
 	}
 	ids := map[string]bool{}
 	aliases := map[string]string{}
@@ -964,7 +981,7 @@ func (c *Controller) hostCandidates(ctx context.Context, h pruneHost, gone prune
 			continue
 		}
 		if ctr.ImageID == "" {
-			return nil, errors.New("container image unknown")
+			return nil, reason.Fixed(reason.PruneContainerImageUnknown)
 		}
 		ids[ctr.ImageID] = true
 	}
@@ -996,14 +1013,14 @@ func (c *Controller) retainedImages(ctx context.Context, goneApps map[string]boo
 			continue
 		}
 		if err != nil {
-			return nil, errors.New("applied release unavailable")
+			return nil, errAppliedRelease
 		}
 		var m manifest.Manifest
 		if json.Unmarshal(current.Manifest, &m) != nil {
-			return nil, errors.New("applied manifest unavailable")
+			return nil, errAppliedManifest
 		}
 		if _, ok := m.Apps[app]; !ok {
-			return nil, errors.New("applied app unavailable")
+			return nil, errAppliedApp
 		}
 		refs[current.Digest] = true
 		for _, digest := range digests {

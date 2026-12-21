@@ -149,14 +149,13 @@ func TestRestoreIntoACommandRefusesAVolumeBackup(t *testing.T) {
 	r := &fakeRestorer{checkErr: backup.ErrVolumeBackup}
 	c, _ := execRestoreController(t, r)
 	_, _, err := admit(t, c, context.Background(), restoreAdmin, execRestoreRequest("x1"))
-	var refusal Refusal
-	if !errors.As(err, &refusal) || string(refusal) != string(backup.ErrVolumeBackup) {
+	if got, ok := reason.From(err); !ok || got.Text() != string(backup.ErrVolumeBackup) {
 		t.Fatalf("admission: %v", err)
 	}
 	// And restore into a volume refuses a command backup.
 	r.checkErr = backup.ErrCommandBackup
 	_, _, err = admit(t, c, context.Background(), restoreAdmin, restoreRequest("x2"))
-	if !errors.As(err, &refusal) || string(refusal) != string(backup.ErrCommandBackup) {
+	if got, ok := reason.From(err); !ok || got.Text() != string(backup.ErrCommandBackup) {
 		t.Fatalf("restore into a volume: %v", err)
 	}
 }

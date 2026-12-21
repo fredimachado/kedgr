@@ -1163,7 +1163,7 @@ func TestPruneFailureCategoriesAreDistinct(t *testing.T) {
 		{"images", func(f *pruneEngine) { f.inventoryError = true }, "image inventory unavailable"},
 		{"containers", func(f *pruneEngine) { f.containersErr = errors.New("boom") }, "container inventory unavailable"},
 		{"services", func(f *pruneEngine) { f.servicesErr = errors.New("boom") }, "service inventory unavailable"},
-		{"docker down", func(f *pruneEngine) { f.containersErr = errors.New("Docker unavailable: dial unix") }, "Docker unavailable"},
+		{"docker down", func(f *pruneEngine) { f.containersErr = fmt.Errorf("%w: dial unix", engine.ErrTransport) }, "Docker unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, op := pruneFixture(t)

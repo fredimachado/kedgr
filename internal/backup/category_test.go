@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
 	"kedgr/internal/reason"
@@ -40,6 +41,32 @@ func TestEveryBackupRefusalMapsToBackupCategory(t *testing.T) {
 		if wcat, wok := CategoryOf(wrapped); !wok || wcat != cat {
 			t.Fatalf("CategoryOf(wrapped %q) = (%v, %v), want (%v, true)", r, wcat, wok, cat)
 		}
+		pr, pok := PublicReason(r)
+		if !pok || pr.Text() != string(r) {
+			t.Fatalf("PublicReason(%q) = (%+v, %v), want text %q", r, pr, pok, string(r))
+		}
+		if wpr, wpok := PublicReason(wrapped); !wpok || wpr != pr {
+			t.Fatalf("PublicReason(wrapped %q) = (%+v, %v), want %+v", r, wpr, wpok, pr)
+		}
+		if plainPr, plainOk := PublicReason(errors.New(string(r))); plainOk {
+			t.Fatalf("PublicReason(errors.New(%q)) = %+v, want false", r, plainPr)
+		}
+	}
+
+	// archiverRefusal preserves backup-prefixed Error() while keeping underlying typed server/arch reason.
+	namedArch := archiverRefusal("uploads", reason.ServerArchMismatch("b"))
+	if namedArch.Error() != "backup uploads: server b runs a different CPU architecture; backups there are not supported yet" {
+		t.Fatalf("archiverRefusal arch text = %q", namedArch.Error())
+	}
+	if pr, ok := PublicReason(namedArch); !ok || pr.Code() != reason.ServerArchMismatchCode {
+		t.Fatalf("PublicReason(archiverRefusal arch) = (%+v, %v)", pr, ok)
+	}
+	namedSrv := archiverRefusal("uploads", &engine.ServerError{Server: "b", Fault: engine.ServerUnreachable})
+	if pr, ok := PublicReason(namedSrv); !ok || pr.Code() != reason.ServerUnreachable {
+		t.Fatalf("PublicReason(archiverRefusal server) = (%+v, %v)", pr, ok)
+	}
+	if pr, ok := PublicReason(&engine.ServerError{Server: "bad server", Fault: engine.ServerUnreachable}); ok {
+		t.Fatalf("PublicReason accepted invalid server name: %+v", pr)
 	}
 
 	for _, other := range []error{

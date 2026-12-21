@@ -133,8 +133,113 @@ func CategoryOf(err error) (reason.BackupCategory, bool) {
 	}
 }
 
-// PublicRefusal reports whether s is one of the fixed refusal texts, which hold no names and so may be shown.
-func PublicRefusal(s string) bool { return slices.Contains(refusals, Refusal(s)) }
+// PublicReason maps a fixed backup refusal sentinel, a typed server fault, or a typed
+// backup/server reason wrapped by archiverRefusal to its public reason.Reason.
+// Unrecognised errors and invalid server names return false.
+func PublicReason(err error) (reason.Reason, bool) {
+	if cat, ok := CategoryOf(err); ok {
+		if r, ok := backupCategoryToReason(cat); ok {
+			return r, true
+		}
+	}
+	var server *engine.ServerError
+	if errors.As(err, &server) {
+		return serverErrorReason(server)
+	}
+	var named *namedRefusal
+	if errors.As(err, &named) && !named.public.IsZero() {
+		return named.public, true
+	}
+	if r, ok := reason.From(err); ok && isBackupServerReason(r) {
+		return r, true
+	}
+	return reason.Reason{}, false
+}
+
+func backupCategoryToReason(cat reason.BackupCategory) (reason.Reason, bool) {
+	switch cat {
+	case reason.BackupAlreadyRunning:
+		return reason.Fixed(reason.BackupRefusalRunning), true
+	case reason.BackupUnknown:
+		return reason.Fixed(reason.BackupRefusalUnknown), true
+	case reason.BackupCredentialsUnavailable:
+		return reason.Fixed(reason.BackupRefusalCredentials), true
+	case reason.BackupStorageUnavailable:
+		return reason.Fixed(reason.BackupRefusalStorage), true
+	case reason.BackupNotFound:
+		return reason.Fixed(reason.BackupRefusalNotFound), true
+	case reason.BackupSidecarInvalid:
+		return reason.Fixed(reason.BackupRefusalInvalidSidecar), true
+	case reason.BackupVolumeNameInvalid:
+		return reason.Fixed(reason.BackupRefusalVolumeName), true
+	case reason.BackupTargetVolumeExists:
+		return reason.Fixed(reason.BackupRefusalVolumeExists), true
+	case reason.BackupIsCommandBackup:
+		return reason.Fixed(reason.BackupRefusalCommandBackup), true
+	case reason.BackupIsVolumeBackup:
+		return reason.Fixed(reason.BackupRefusalVolumeBackup), true
+	case reason.BackupCommandsUnavailable:
+		return reason.Fixed(reason.BackupRefusalCommands), true
+	case reason.BackupKeyUnavailable:
+		return reason.Fixed(reason.BackupRefusalKey), true
+	default:
+		return reason.Reason{}, false
+	}
+}
+
+func serverErrorReason(e *engine.ServerError) (reason.Reason, bool) {
+	if e == nil {
+		return reason.Reason{}, false
+	}
+	var r reason.Reason
+	switch e.Fault {
+	case engine.ServerUnreachable:
+		r = reason.ServerUnavailable(e.Server)
+	case engine.ServerRefused:
+		r = reason.ServerRefused(e.Server)
+	case engine.ServerMismatch:
+		r = reason.ServerMismatch(e.Server)
+	case engine.ServerUnsupported:
+		r = reason.ServerUnsupported(e.Server)
+	case engine.ServerUnregistered:
+		r = reason.ServerUnregistered(e.Server)
+	case engine.ServerBehind:
+		r = reason.ServerBehind(e.Server)
+	default:
+		return reason.Reason{}, false
+	}
+	if r.Code() == reason.PlacementCheckFailed {
+		return reason.Reason{}, false
+	}
+	return r, true
+}
+
+func isBackupServerReason(r reason.Reason) bool {
+	switch r.Code() {
+	case reason.ServerUnreachable,
+		reason.ServerNodeRefused,
+		reason.ServerNodeMismatch,
+		reason.ServerNodeUnsupported,
+		reason.ServerNodeUnregistered,
+		reason.ServerNodeBehind,
+		reason.ServerArchUnknownCode,
+		reason.ServerArchMismatchCode:
+		return true
+	default:
+		return false
+	}
+}
+
+// namedRefusal preserves the backup-prefixed error text for manual backup responses while
+// carrying any underlying typed public reason separately.
+type namedRefusal struct {
+	text   string
+	public reason.Reason
+}
+
+func (e *namedRefusal) Error() string         { return e.text }
+func (e *namedRefusal) Reason() reason.Reason { return e.public }
+func (e *namedRefusal) Unwrap() error         { return Refusal(e.text) }
 
 // JobHolder runs the job that prepares a volume for its backup.
 type JobHolder interface {
@@ -517,11 +622,15 @@ func (r *Runner) begin(ctx context.Context, m manifest.Manifest, name, trigger s
 // cannot be had: the server's fixed text, or the lookup's own refusal, after the backup's name; else the volume lookup's.
 func archiverRefusal(name string, err error) error {
 	var server *engine.ServerError
+	if errors.As(err, &server) {
+		pub, _ := serverErrorReason(server)
+		return &namedRefusal{text: "backup " + name + ": " + server.Error(), public: pub}
+	}
+	if r, ok := reason.From(err); ok {
+		return &namedRefusal{text: "backup " + name + ": " + r.Text(), public: r}
+	}
 	var refusal Refusal
-	switch {
-	case errors.As(err, &server):
-		return Refusal("backup " + name + ": " + server.Error())
-	case errors.As(err, &refusal):
+	if errors.As(err, &refusal) {
 		return Refusal("backup " + name + ": " + string(refusal))
 	}
 	return Refusal(fmt.Sprintf("backup %s: volume lookup failed", name))
