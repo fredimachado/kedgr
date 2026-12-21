@@ -388,20 +388,57 @@ func TestLongUnlabelledVolumeKeepsBoundedStepReason(t *testing.T) {
 }
 
 func TestDeploymentRefusalPrecedence(t *testing.T) {
-	t.Run("keep-version change beats stateful, placement, and role health", func(t *testing.T) {
-		f := &failureReasonEngine{positiveEngine: &positiveEngine{}}
-		s := openStore(t)
-		seedRelease(t, s, "r1", "example/web@"+keepDigest("a"))
-		seedRelease(t, s, "r2", "example/web@"+keepDigest("b"))
-		c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test", rolloutHold: zeroTestRolloutHold()}
-
+	seedStateful := func(t *testing.T, s *state.Store, reqID string, retain *int) int64 {
+		t.Helper()
+		ctx := t.Context()
 		req := failureProbeRequest()
-		req.Version = ""
-		req.KeepVersion = true
-		req.KeepDigest = "example/web@" + keepDigest("a")
-		app := req.Manifest.Apps["web"]
-		app.Roles["web"] = manifest.Role{}
-		req.Manifest.Apps["web"] = app
+		req.Manifest.Apps["web"] = manifest.App{
+			Kind:     "compose",
+			File:     "compose.yml",
+			Stateful: true,
+			Deploy:   manifest.Deploy{Retain: retain},
+		}
+		raw, err := json.Marshal(req.Manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, _, err := s.Admit(ctx, state.Admission{RequestID: reqID, ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: []byte(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: "web", Digest: "docker.io/example/web@" + req.Version, Manifest: raw}}); err != nil {
+			t.Fatal(err)
+		}
+		rel, err := s.Applied(ctx, "web")
+		if err != nil {
+			t.Fatal(err)
+		}
+		designated, err := s.IsStateful(ctx, "web")
+		if err != nil || !designated {
+			t.Fatalf("IsStateful(web) = (%v, %v), want (true, nil)", designated, err)
+		}
+		return rel.ID
+	}
+
+	t.Run("keep-version change beats stateful, placement, and role health", func(t *testing.T) {
+		c, _, _ := placementCluster(t)
+		seedStateful(t, c.Store, "seed-stateful", nil)
+		seedRelease(t, c.Store, "r1", "example/web@"+keepDigest("a"))
+		seedRelease(t, c.Store, "r2", "example/web@"+keepDigest("b"))
+
+		m := placedManifest(onServer("e"), true)
+		app := m.Apps["web"]
+		role := app.Roles["web"]
+		role.Health = nil
+		app.Roles["web"] = role
+		m.Apps["web"] = app
+		req := Request{DeployRequest: api.DeployRequest{
+			RequestID:   "prec-keep",
+			App:         "web",
+			KeepVersion: true,
+			KeepDigest:  "example/web@" + keepDigest("a"),
+			Manifest:    m,
+		}}
 
 		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
 		want := reason.KeepChanged("web", "example/web@"+keepDigest("b"), "example/web@"+keepDigest("a")).Text()
@@ -416,32 +453,23 @@ func TestDeploymentRefusalPrecedence(t *testing.T) {
 	t.Run("retired release beats stateful and plan", func(t *testing.T) {
 		f := &failureReasonEngine{positiveEngine: &positiveEngine{}, failNetwork: 1}
 		s := openStore(t)
-		req1 := failureProbeRequest()
 		one := 1
-		app := req1.Manifest.Apps["web"]
-		app.Deploy.Retain = &one
-		req1.Manifest.Apps["web"] = app
-		raw, err := json.Marshal(req1.Manifest)
+		oldID := seedStateful(t, s, "seed-1", &one)
+		req2 := failureProbeRequest()
+		app2 := req2.Manifest.Apps["web"]
+		app2.Deploy.Retain = &one
+		req2.Manifest.Apps["web"] = app2
+		raw, err := json.Marshal(req2.Manifest)
 		if err != nil {
 			t.Fatal(err)
 		}
 		ctx := t.Context()
-		var oldID int64
-		for i, reqID := range []string{"seed-1", "seed-2"} {
-			op, _, err := s.Admit(ctx, state.Admission{RequestID: reqID, ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: []byte(`{}`)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := s.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: "web", Digest: "docker.io/example/web@" + req1.Version, Manifest: raw}}); err != nil {
-				t.Fatal(err)
-			}
-			if i == 0 {
-				rel, err := s.Applied(ctx, "web")
-				if err != nil {
-					t.Fatal(err)
-				}
-				oldID = rel.ID
-			}
+		op, _, err := s.Admit(ctx, state.Admission{RequestID: "seed-2", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: []byte(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: "web", Digest: "docker.io/example/web@" + req2.Version, Manifest: raw}}); err != nil {
+			t.Fatal(err)
 		}
 		c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test", rolloutHold: zeroTestRolloutHold()}
 
@@ -458,27 +486,20 @@ func TestDeploymentRefusalPrecedence(t *testing.T) {
 		}
 	})
 
-	t.Run("stateful designation beats plan and reservation", func(t *testing.T) {
-		f := &failureReasonEngine{positiveEngine: &positiveEngine{}, failNetwork: 1}
-		s := openStore(t)
-		c := &Controller{
-			Engine:      f,
-			Hosts:       hostOf(f),
-			Store:       s,
-			Environment: "test",
-			rolloutHold: zeroTestRolloutHold(),
-			Reserve: func(context.Context, []state.Claim) ([]state.Claim, error) {
-				return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimService, Name: "proj-test-web-web"}}
-			},
+	t.Run("stateful designation beats placement, plan, and reservation", func(t *testing.T) {
+		c, _, _ := placementCluster(t)
+		c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) {
+			return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimService, Name: "proj-test-web-web"}}
 		}
-		old := failureProbeRequest()
-		app := old.Manifest.Apps["web"]
-		app.Kind = "compose"
-		app.Stateful = true
-		old.Manifest.Apps["web"] = app
-		seedFailureProbe(t, c, old, nil)
+		seedStateful(t, c.Store, "seed-stateful", nil)
 
-		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, failureProbeRequest())
+		req := Request{DeployRequest: api.DeployRequest{
+			RequestID: "prec-stateful",
+			App:       "web",
+			Version:   "sha256:" + strings.Repeat("b", 64),
+			Manifest:  placedManifest(onServer("e"), true),
+		}}
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
 		want := reason.StatefulStayCompose("web").Text()
 		if got.State != "failed" || got.Err != want || got.Reason != want {
 			t.Fatalf("got state=%q err=%q reason=%q, want %q", got.State, got.Err, got.Reason, want)
@@ -516,7 +537,7 @@ func TestDeploymentRefusalPrecedence(t *testing.T) {
 		}
 	})
 
-	t.Run("ordinary preflight failure beats reservation and role health", func(t *testing.T) {
+	t.Run("ordinary preflight failure beats reservation, role health, and bound identity", func(t *testing.T) {
 		f := &failureReasonEngine{positiveEngine: &positiveEngine{}, failNetwork: 1}
 		s := openStore(t)
 		c := &Controller{
@@ -530,6 +551,11 @@ func TestDeploymentRefusalPrecedence(t *testing.T) {
 			},
 		}
 		req := failureProbeRequest()
+		role := adoptionRole()
+		role.Service = req.Manifest.ServiceName("test", "web", "web")
+		f.spec = adoptedService(t, role, "json-file")
+		seedFailureProbe(t, c, req, []state.Binding{{App: "web", Role: "web", Name: role.Service, ServiceID: "id", Unit: 1}})
+		f.serviceID = "replacement"
 		app := req.Manifest.Apps["web"]
 		app.Roles["web"] = manifest.Role{}
 		req.Manifest.Apps["web"] = app
@@ -581,6 +607,8 @@ func TestDeploymentRefusalPrecedence(t *testing.T) {
 		role.Service = req.Manifest.ServiceName("test", "web", "web")
 		f.spec = adoptedService(t, role, "json-file")
 		seedFailureProbe(t, c, req, []state.Binding{{App: "web", Role: "web", Name: role.Service, ServiceID: "id", Unit: 1}})
+		// Mutate live service ID right after checkRoleModes (during ensureImage) so planRoleWork has both missing role health and bound identity mismatch.
+		f.onImage = func() { f.serviceID = "replacement" }
 		app := req.Manifest.Apps["web"]
 		app.Roles["web"] = manifest.Role{}
 		req.Manifest.Apps["web"] = app

@@ -12,16 +12,8 @@ import (
 )
 
 // errRoleHealthcheck: the role sets no health and its image has no usable HEALTHCHECK (absent, empty or NONE).
-// planRoleWork turns it into roleHealthcheckMessage.
+// planRoleWork turns it into reason.RoleHealthcheck.
 var errRoleHealthcheck = errors.New("role healthcheck required")
-
-const roleHealthcheckFix = " has no health check; set health on the role or add a HEALTHCHECK to its image"
-
-// roleHealthcheckMessage is the public text of errRoleHealthcheck for one role. app and role are manifest
-// identifiers, so the text matches roleHealthcheckPattern.
-func roleHealthcheckMessage(app, role string) string {
-	return "role " + app + "/" + role + roleHealthcheckFix
-}
 
 // defaultLogOptions is the rotation Kedgr gives a role that sets no logging, when the daemon's driver accepts it.
 var defaultLogOptions = map[string]string{"max-size": "10m", "max-file": "3"}

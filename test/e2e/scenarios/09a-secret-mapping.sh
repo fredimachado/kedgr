@@ -143,6 +143,57 @@ else
   pass "no service was created for late"
 fi
 
+# A mapping whose unset secret name exceeds the explanation limit keeps the full error,
+# stores the bounded planning reason, finishes, and releases the deploy lock.
+long_name=$(printf 'A%.0s' $(seq 16384))
+long_man=$RUN/long-secret-manifest
+mkdir -p "$long_man"
+{
+  cat <<YML
+project: $PROJECT
+network: $NETWORK
+apps:
+YML
+  image_app longsec "$long_name"
+} > "$long_man/kedgr.yml"
+out=$(adm deploy longsec --version v1 --manifest-dir "$long_man" 2>&1); code=$?
+if [ "$code" -ne 0 ]; then
+  pass "deploy of a 16384-byte unset secret name is refused (exit $code)"
+else
+  fail "deploy of a 16384-byte unset secret name is refused" "exit 0"
+fi
+expect_contains "the long-secret refusal starts with secret AAAA" "$out" "secret AAAA"
+expect_contains "the long-secret refusal ends the secret name with is not set" "$out" "AAAA is not set"
+long_err=$(grep -m1 '^error: secret ' <<< "$out" || true)
+want_long_len=$(( ${#long_name} + 25 ))
+if [ "${#long_err}" -eq "$want_long_len" ] && [[ "$long_err" == "error: secret AAAA"*"AAAA is not set" ]]; then
+  pass "the long-secret refusal preserves the complete 16384-byte secret name"
+else
+  fail "the long-secret refusal preserves the complete 16384-byte secret name" "got length ${#long_err}, want $want_long_len"
+fi
+expect_line "the long-secret operation reason is the bounded deployment plan step" "$out" "reason: deploy failed before the rollout: deployment plan"
+expect_not_contains "the long-secret operation output holds no WEB_DB value" "$out" "postgres://web"
+expect_not_contains "the long-secret operation output holds no API_DB value" "$out" "postgres://api"
+
+long_history=$(adm history longsec --json 2>&1); code=$?
+expect_code "history reads the refused long-secret deploy" 0 "$code" "$long_history"
+if jq -e 'length == 1 and .[0].state == "failed" and .[0].reason == "deploy failed before the rollout: deployment plan" and (.[0].reason | length) <= 300' <<< "$long_history" >/dev/null; then
+  pass "the long-secret history row keeps the bounded deployment plan reason"
+else
+  fail "the long-secret history row keeps the bounded deployment plan reason" "$long_history"
+fi
+expect_not_contains "the long-secret history row holds no WEB_DB value" "$long_history" "postgres://web"
+expect_not_contains "the long-secret history row holds no API_DB value" "$long_history" "postgres://api"
+
+if d service inspect "$PROJECT-$ENVN-longsec-main" >/dev/null 2>&1; then
+  fail "no service was created for longsec" "$PROJECT-$ENVN-longsec-main exists"
+else
+  pass "no service was created for longsec"
+fi
+
+out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "a following valid deploy succeeds after the long-secret refusal" 0 "$code" "$out"
+
 # A variable listed twice, once as a name and once as a mapping, is refused by config validate, which names it.
 dup=$RUN/dup-manifest
 mkdir -p "$dup"
