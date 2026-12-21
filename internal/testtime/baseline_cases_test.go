@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 )
 
 func TestWaitBaselineRoundTrip(t *testing.T) {
@@ -471,40 +472,42 @@ func TestWaitBaselineUpdate(t *testing.T) {
 
 func TestWaitBaselineWriteFailure(t *testing.T) {
 	t.Run("rename_failure_onto_directory_cleans_temp_and_keeps_unrelated_files", func(t *testing.T) {
-		dir := t.TempDir()
-		destDir := filepath.Join(dir, "real_waits.golden")
-		if err := os.Mkdir(destDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		inside := filepath.Join(destDir, "keep.txt")
-		if err := os.WriteFile(inside, []byte("keep-inside"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		sibling := filepath.Join(dir, "other.txt")
-		if err := os.WriteFile(sibling, []byte("keep-sibling"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-
-		err := writeWaitBaseline(destDir, []byte("internal/a/a_test.go\tTestA\ttime.After\n"))
-		if err == nil {
-			t.Fatal("writeWaitBaseline onto directory succeeded, want error")
-		}
-
-		if got, err := os.ReadFile(inside); err != nil || string(got) != "keep-inside" {
-			t.Fatalf("inside file = %q (%v), want keep-inside", got, err)
-		}
-		if got, err := os.ReadFile(sibling); err != nil || string(got) != "keep-sibling" {
-			t.Fatalf("sibling file = %q (%v), want keep-sibling", got, err)
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".real_waits.golden.") {
-				t.Fatalf("leftover temporary file %q after failed write", entry.Name())
+		synctest.Test(t, func(t *testing.T) {
+			dir := t.TempDir()
+			destDir := filepath.Join(dir, "real_waits.golden")
+			if err := os.Mkdir(destDir, 0o755); err != nil {
+				t.Fatal(err)
 			}
-		}
+			inside := filepath.Join(destDir, "keep.txt")
+			if err := os.WriteFile(inside, []byte("keep-inside"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			sibling := filepath.Join(dir, "other.txt")
+			if err := os.WriteFile(sibling, []byte("keep-sibling"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			err := writeWaitBaseline(destDir, []byte("internal/a/a_test.go\tTestA\ttime.After\n"))
+			if err == nil {
+				t.Fatal("writeWaitBaseline onto directory succeeded, want error")
+			}
+
+			if got, err := os.ReadFile(inside); err != nil || string(got) != "keep-inside" {
+				t.Fatalf("inside file = %q (%v), want keep-inside", got, err)
+			}
+			if got, err := os.ReadFile(sibling); err != nil || string(got) != "keep-sibling" {
+				t.Fatalf("sibling file = %q (%v), want keep-sibling", got, err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), ".real_waits.golden.") {
+					t.Fatalf("leftover temporary file %q after failed write", entry.Name())
+				}
+			}
+		})
 	})
 
 	t.Run("temp_creation_failure_keeps_original_file_readable", func(t *testing.T) {
