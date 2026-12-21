@@ -54,7 +54,7 @@ type destroyApp struct {
 // destruction is everything a destroy needs to know, read once.
 type destruction struct {
 	plan          DestroyPlan
-	blockers      []reason.Reason
+	blockers      []planBlocker
 	apps          []destroyApp
 	containers    []engine.InventoryContainer // helper and one-off containers that go
 	services      []string                    // Swarm services the destroy deletes, whose task containers Docker removes a moment later
@@ -64,17 +64,18 @@ type destruction struct {
 }
 
 func (d *destruction) addBlocker(b reason.Reason) {
-	d.blockers = append(d.blockers, b)
-	d.plan.Blockers = append(d.plan.Blockers, b.Text())
+	d.blockers = append(d.blockers, planBlocker{typed: b})
 }
 
 func (d *destruction) addPreviewConflicts(conflicts []string) {
-	d.plan.Blockers = append(d.plan.Blockers, conflicts...)
+	for _, text := range conflicts {
+		d.blockers = append(d.blockers, planBlocker{preview: text})
+	}
 }
 
 func (d *destruction) compactBlockers() {
 	d.blockers = slices.Compact(d.blockers)
-	d.plan.Blockers = slices.Compact(d.plan.Blockers)
+	d.plan.Blockers = blockerDisplayTexts(d.blockers)
 }
 
 // destroyHosts are the Hosts of every server a destroy cleans, with helper and one-off containers to list and remove
@@ -179,7 +180,6 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 		d.apps = append(d.apps, destroyApp{req: appReq, rm: rm})
 		d.plan.Apps = append(d.plan.Apps, rm.plan)
 		d.blockers = append(d.blockers, rm.blockers...)
-		d.plan.Blockers = append(d.plan.Blockers, rm.plan.Blockers...)
 		gone.apps[app], routeApps[app] = true, true
 		for _, lb := range rm.live {
 			gone.services[lb.live.ID] = true
@@ -435,7 +435,7 @@ func (c *Controller) runDestroy(ctx context.Context, op state.Operation, actor A
 	if err != nil {
 		return removeFailure(stepDestroyCheck, err, errDestroyPreflight)
 	}
-	if out, blocked := c.blockedOutcome(ctx, op.ID, stepDestroyBlockers, d.blockers, d.plan.Blockers, errDestroyPreflight); blocked {
+	if out, blocked := c.blockedOutcome(ctx, op.ID, stepDestroyBlockers, d.blockers, errDestroyPreflight); blocked {
 		return out
 	}
 	// The tunnel is remembered before managed ingress is forgotten, so a later destroy can still find it.

@@ -221,10 +221,37 @@ type retainedComposeTarget struct {
 	unownedRows []state.RetainedData
 }
 
+// planBlocker is one ordered entry of a removal or destroy plan's blockers: either a typed refusal
+// or preview-only conflict text. Displayed plan.Blockers is derived from this single list so
+// dry-run output and blocked events stay identical while preview text never becomes a terminal
+// failure reason.
+type planBlocker struct {
+	typed   reason.Reason
+	preview string
+}
+
+func (b planBlocker) text() string {
+	if !b.typed.IsZero() {
+		return b.typed.Text()
+	}
+	return b.preview
+}
+
+func blockerDisplayTexts(blockers []planBlocker) []string {
+	if len(blockers) == 0 {
+		return nil
+	}
+	out := make([]string, len(blockers))
+	for i, b := range blockers {
+		out[i] = b.text()
+	}
+	return out
+}
+
 // removal is everything a removal needs to know, read once: the plan, and what the run acts on.
 type removal struct {
 	plan            RemovePlan
-	blockers        []reason.Reason
+	blockers        []planBlocker
 	gone            bool // the app has no applied release and was deployed once, so it is already removed
 	retainedOnly    bool // the app is already removed (gone), has retained_data, and req.Volumes is set
 	app             manifest.App
@@ -246,17 +273,18 @@ type liveBinding struct {
 }
 
 func (r *removal) addBlocker(b reason.Reason) {
-	r.blockers = append(r.blockers, b)
-	r.plan.Blockers = append(r.plan.Blockers, b.Text())
+	r.blockers = append(r.blockers, planBlocker{typed: b})
 }
 
 func (r *removal) addPreviewConflicts(conflicts []string) {
-	r.plan.Blockers = append(r.plan.Blockers, conflicts...)
+	for _, text := range conflicts {
+		r.blockers = append(r.blockers, planBlocker{preview: text})
+	}
 }
 
 func (r *removal) compactBlockers() {
 	r.blockers = slices.Compact(r.blockers)
-	r.plan.Blockers = slices.Compact(r.plan.Blockers)
+	r.plan.Blockers = blockerDisplayTexts(r.blockers)
 }
 
 // removeCheck is what a removal decides from state alone: the caller is an administrator, the app is not the connector,
@@ -728,18 +756,22 @@ func removeFailure(step failureStep, err, fallback error) state.Outcome {
 }
 
 // blockedOutcome handles removal and destroy blockers without reparsing displayed plan.Blockers text.
-// Typed refusals emit blocked events in plan order and the first refusal supplies the terminal
-// outcome; preview-only conflicts fall back to the fixed preflight category rather than promoting
-// formatted conflict text to a verified reason.
-func (c *Controller) blockedOutcome(ctx context.Context, opID string, step failureStep, blockers []reason.Reason, displayed []string, fallback reason.Reason) (state.Outcome, bool) {
-	if len(blockers) == 0 && len(displayed) == 0 {
+// Every blocker in the single ordered list emits a blocked event in plan order. The first typed
+// refusal supplies the terminal outcome; preview-only conflicts fall back to the fixed preflight
+// category rather than promoting formatted conflict text to a verified reason.
+func (c *Controller) blockedOutcome(ctx context.Context, opID string, step failureStep, blockers []planBlocker, fallback reason.Reason) (state.Outcome, bool) {
+	if len(blockers) == 0 {
 		return state.Outcome{}, false
 	}
+	var firstTyped reason.Reason
 	for _, b := range blockers {
-		_ = c.Store.AppendEvent(ctx, opID, state.Event{Kind: "blocked", Data: reasonEvent(b)}) //nolint:errcheck // The first blocker determines the refusal.
+		_ = c.Store.AppendEvent(ctx, opID, state.Event{Kind: "blocked", Data: reasonTextEvent(b.text())}) //nolint:errcheck // The first blocker determines the refusal.
+		if firstTyped.IsZero() && !b.typed.IsZero() {
+			firstTyped = b.typed
+		}
 	}
-	if len(blockers) > 0 {
-		return failedAt(step, blockers[0]), true
+	if !firstTyped.IsZero() {
+		return failedAt(step, firstTyped), true
 	}
 	return failedAt(step, fallback), true
 }
@@ -759,7 +791,7 @@ func (c *Controller) runRemove(ctx context.Context, op state.Operation, actor Ac
 	if err != nil {
 		return removeFailure(stepRemoveCheck, err, errRemovePreflight)
 	}
-	if out, blocked := c.blockedOutcome(ctx, op.ID, stepRemoveBlockers, r.blockers, r.plan.Blockers, errRemovePreflight); blocked {
+	if out, blocked := c.blockedOutcome(ctx, op.ID, stepRemoveBlockers, r.blockers, errRemovePreflight); blocked {
 		return out
 	}
 	if r.gone {

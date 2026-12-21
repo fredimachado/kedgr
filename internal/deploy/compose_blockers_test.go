@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -335,17 +336,18 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 			t.Fatalf("destroyFor: %v", err)
 		}
 		wantReason := reason.Fixed(reason.BoundServiceOwnershipChanged)
+		wantEntry := planBlocker{typed: wantReason}
 		nestedHits := 0
 		for _, a := range d.apps {
-			if slices.Contains(a.rm.plan.Blockers, wantReason.Text()) && slices.Contains(a.rm.blockers, wantReason) {
+			if slices.Contains(a.rm.plan.Blockers, wantReason.Text()) && slices.Contains(a.rm.blockers, wantEntry) {
 				nestedHits++
 			}
 		}
 		if nestedHits < 2 {
 			t.Fatalf("expected at least 2 distinct nested removals with %q, got %d", wantReason.Text(), nestedHits)
 		}
-		if !slices.Equal(d.blockers, []reason.Reason{wantReason}) {
-			t.Fatalf("d.blockers = %v, want [%v]", d.blockers, wantReason)
+		if !slices.Equal(d.blockers, []planBlocker{wantEntry}) {
+			t.Fatalf("d.blockers = %v, want [%v]", d.blockers, wantEntry)
 		}
 		if !slices.Equal(d.plan.Blockers, []string{wantReason.Text()}) {
 			t.Fatalf("d.plan.Blockers = %q, want [%q]", d.plan.Blockers, wantReason.Text())
@@ -388,7 +390,7 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 			rm.addBlocker(b)
 		}
 		rm.compactBlockers()
-		wantSeq := []reason.Reason{blockerA, blockerX, blockerB, blockerX}
+		wantSeq := []planBlocker{{typed: blockerA}, {typed: blockerX}, {typed: blockerB}, {typed: blockerX}}
 		wantTexts := []string{blockerA.Text(), blockerX.Text(), blockerB.Text(), blockerX.Text()}
 		if !slices.Equal(rm.blockers, wantSeq) {
 			t.Fatalf("removal.blockers = %v, want %v", rm.blockers, wantSeq)
@@ -540,17 +542,18 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 		const routeConflict = "route api.example.com belongs to app other"
 
 		// Removal with preview-only conflicts spelling a public refusal keeps them in plan.Blockers
-		// but fails terminally with RemovePreflightFailed and never acquires the lookalike reason.
+		// and emits them as preview entries, but fails terminally with RemovePreflightFailed and
+		// never acquires the lookalike reason.
 		rm := &removal{plan: RemovePlan{App: "api"}}
 		rm.addPreviewConflicts([]string{secretLookalike, routeConflict})
 		rm.compactBlockers()
 		if !slices.Equal(rm.plan.Blockers, []string{secretLookalike, routeConflict}) {
 			t.Fatalf("rm.plan.Blockers = %q, want preview conflicts preserved", rm.plan.Blockers)
 		}
-		if len(rm.blockers) != 0 {
-			t.Fatalf("preview conflicts promoted into removal blockers: blockers=%v", rm.blockers)
+		if !slices.Equal(rm.blockers, []planBlocker{{preview: secretLookalike}, {preview: routeConflict}}) {
+			t.Fatalf("preview conflicts unexpectedly typed in removal blockers: blockers=%v", rm.blockers)
 		}
-		rmOut, blocked := c.blockedOutcome(ctx, "op-rm-preview", stepRemoveBlockers, rm.blockers, rm.plan.Blockers, errRemovePreflight)
+		rmOut, blocked := c.blockedOutcome(ctx, "op-rm-preview", stepRemoveBlockers, rm.blockers, errRemovePreflight)
 		if !blocked {
 			t.Fatal("expected blocked=true for removal preview conflict")
 		}
@@ -567,16 +570,15 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 		nested.compactBlockers()
 		d := &destruction{}
 		d.blockers = append(d.blockers, nested.blockers...)
-		d.plan.Blockers = append(d.plan.Blockers, nested.plan.Blockers...)
 		d.addPreviewConflicts([]string{secretLookalike})
 		d.compactBlockers()
 		if !slices.Equal(d.plan.Blockers, []string{statefulLookalike, secretLookalike}) {
 			t.Fatalf("d.plan.Blockers = %q, want preview conflicts preserved", d.plan.Blockers)
 		}
-		if len(d.blockers) != 0 {
-			t.Fatalf("preview conflicts promoted into destroy blockers: blockers=%v", d.blockers)
+		if !slices.Equal(d.blockers, []planBlocker{{preview: statefulLookalike}, {preview: secretLookalike}}) {
+			t.Fatalf("preview conflicts unexpectedly typed in destroy blockers: blockers=%v", d.blockers)
 		}
-		dsOut, blocked := c.blockedOutcome(ctx, "op-ds-preview", stepDestroyBlockers, d.blockers, d.plan.Blockers, errDestroyPreflight)
+		dsOut, blocked := c.blockedOutcome(ctx, "op-ds-preview", stepDestroyBlockers, d.blockers, errDestroyPreflight)
 		if !blocked {
 			t.Fatal("expected blocked=true for destroy preview conflict")
 		}
@@ -761,6 +763,180 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 		wantBlockers := []string{wantOwner.Text(), errCloudflareUnavailable.Text()}
 		if !slices.Equal(blocked, wantBlockers) {
 			t.Fatalf("blocked events = %q, want %q", blocked, wantBlockers)
+		}
+	})
+
+	t.Run("real remove with Access preview conflict emits blocked event and keeps fallback terminal reason", func(t *testing.T) {
+		dir := t.TempDir()
+		f := newDestroyFixtureWithStore(t, false, openStoreAt(t, dir))
+		ctx := t.Context()
+		admin := Actor{ID: "admin", Admin: true}
+
+		seedOp := openIngressPlan(t, f.store)
+		if err := f.store.SetAccessIntents(ctx, seedOp.ID, []state.AccessIntent{{Hostname: "api.example.com", App: "api", Role: "web", Policy: "team"}}); err != nil {
+			t.Fatalf("SetAccessIntents: %v", err)
+		}
+		if err := f.store.Finish(ctx, seedOp.ID, state.Outcome{State: "succeeded"}); err != nil {
+			t.Fatalf("Finish seedOp: %v", err)
+		}
+
+		const wantConflict = "Cloudflare Access protection is managed in the current account and tunnel; remove it before changing them"
+		var armed atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/tokens/verify") && armed.CompareAndSwap(true, false) {
+				failureProbeSQL(t, dir, `UPDATE ingress SET tunnel_name = 'moved-tunnel'`)
+			}
+			f.cf.Handler().ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		f.ctrl.CloudflareURL = srv.URL + "/client/v4"
+
+		// Dry-run remove observes the preview conflict in plan.Remove.Blockers.
+		armed.Store(true)
+		plan, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{RequestID: "dry-rm-access", Kind: "remove", App: "api", DryRun: true}})
+		if err != nil {
+			t.Fatalf("Plan remove: %v", err)
+		}
+		if plan.Remove == nil || !slices.Equal(plan.Remove.Blockers, []string{wantConflict}) {
+			t.Fatalf("dry-run plan.Remove.Blockers = %q, want [%q]", plan.Remove.Blockers, wantConflict)
+		}
+
+		// Reset tunnel_name and run a real remove: it must emit the blocked event for the preview conflict
+		// while failing terminally with RemovePreflightFailed / RemoveBlockers (never promoting preview text).
+		failureProbeSQL(t, dir, `UPDATE ingress SET tunnel_name = '`+ingressTunnel+`'`)
+		armed.Store(true)
+		op, _, err := admit(t, f.ctrl, ctx, admin, Request{DeployRequest: api.DeployRequest{RequestID: "exec-rm-access", Kind: "remove", App: "api"}})
+		if err != nil {
+			t.Fatalf("admit remove: %v", err)
+		}
+		if err := f.ctrl.Drain(ctx); err != nil {
+			t.Fatalf("Drain remove: %v", err)
+		}
+		got, err := f.store.Operation(ctx, op.ID)
+		if err != nil {
+			t.Fatalf("Operation: %v", err)
+		}
+		wantStep := reason.Fixed(reason.RemoveBlockers)
+		if got.State != "failed" || got.Err != errRemovePreflight.Text() || got.Reason != wantStep.Text() {
+			t.Fatalf("remove = state:%q err:%q reason:%q, want failed %q / %q", got.State, got.Err, got.Reason, errRemovePreflight.Text(), wantStep.Text())
+		}
+		if got.Public.Category().Code() != reason.RemovePreflightFailed || got.Public.Reason().Code() != reason.RemoveBlockers {
+			t.Fatalf("remove Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.RemovePreflightFailed, reason.RemoveBlockers)
+		}
+		events, err := f.store.EventsAfter(ctx, op.ID, 0, 100)
+		if err != nil {
+			t.Fatalf("EventsAfter: %v", err)
+		}
+		var blocked []string
+		for _, ev := range events {
+			if ev.Kind == "blocked" {
+				var re api.ReasonEvent
+				if err := json.Unmarshal(ev.Data, &re); err != nil {
+					t.Fatalf("unmarshal blocked event: %v", err)
+				}
+				blocked = append(blocked, re.Reason)
+			}
+		}
+		if !slices.Equal(blocked, []string{wantConflict}) {
+			t.Fatalf("blocked events = %q, want [%q]", blocked, wantConflict)
+		}
+	})
+
+	t.Run("real mixed destroy with ownership and Access preview conflict preserves all three blocked events", func(t *testing.T) {
+		dir := t.TempDir()
+		f := newIngressFixtureWithStore(t, openStoreAt(t, dir))
+		f.ctrl.Project = "demo"
+		vd := &volumeDocker{loggedEngine: f.docker, volumes: map[string]string{}}
+		d := &destroyDocker{volumeDocker: vd, bound: f.bound}
+		f.ctrl.Engine, f.ctrl.Hosts = d, hostOf(d)
+
+		m := withIngress(t, removeApps("api.example.com", "b.example.com"))
+		f.applyIngress("apply", m)
+		if op := f.deploy("deploy-api", "api", apiFirst, m); op.State != "succeeded" {
+			t.Fatalf("deploy api %s: %s", op.State, op.Err)
+		}
+		webManifest := withIngress(t, `"apps":{"web":{"kind":"image","image":"ghcr.io/acme/api","roles":{"web":{"health":{"test":["CMD","true"]}}}}}`)
+		if op := f.deploy("deploy-web", "web", apiFirst, webManifest); op.State != "succeeded" {
+			t.Fatalf("deploy web %s: %s", op.State, op.Err)
+		}
+
+		ctx := t.Context()
+		admin := Actor{ID: "admin", Admin: true}
+		seedOp := openIngressPlan(t, f.store)
+		if err := f.store.SetAccessIntents(ctx, seedOp.ID, []state.AccessIntent{{Hostname: "api.example.com", App: "api", Role: "web", Policy: "team"}}); err != nil {
+			t.Fatalf("SetAccessIntents: %v", err)
+		}
+		if err := f.store.Finish(ctx, seedOp.ID, state.Outcome{State: "succeeded"}); err != nil {
+			t.Fatalf("Finish seedOp: %v", err)
+		}
+
+		// Replace both bound service IDs so api yields [ownership, conflictX] and web yields [ownership].
+		f.bound.mu.Lock()
+		for i, svc := range f.bound.services {
+			svc.ID = "replaced-" + svc.ID
+			f.bound.services[i] = svc
+		}
+		f.bound.mu.Unlock()
+
+		const wantConflict = "Cloudflare Access protection is managed in the current account and tunnel; remove it before changing them"
+		wantOwner := reason.Fixed(reason.BoundServiceOwnershipChanged)
+		wantSeq := []string{wantOwner.Text(), wantConflict, wantOwner.Text()}
+
+		var armed atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/tokens/verify") && armed.CompareAndSwap(true, false) {
+				failureProbeSQL(t, dir, `UPDATE ingress SET tunnel_name = 'moved-tunnel'`)
+			}
+			f.cf.Handler().ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		f.ctrl.CloudflareURL = srv.URL + "/client/v4"
+
+		armed.Store(true)
+		plan, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{RequestID: "dry-ds-mixed", Kind: "destroy", Confirm: f.ctrl.id().String(), DryRun: true}})
+		if err != nil {
+			t.Fatalf("Plan destroy: %v", err)
+		}
+		if plan.Destroy == nil || !slices.Equal(plan.Destroy.Blockers, wantSeq) {
+			t.Fatalf("dry-run plan.Destroy.Blockers = %q, want %q", plan.Destroy.Blockers, wantSeq)
+		}
+
+		failureProbeSQL(t, dir, `UPDATE ingress SET tunnel_name = '`+ingressTunnel+`'`)
+		armed.Store(true)
+		op, _, err := admit(t, f.ctrl, ctx, admin, Request{DeployRequest: api.DeployRequest{RequestID: "exec-ds-mixed", Kind: "destroy", Confirm: f.ctrl.id().String()}})
+		if err != nil {
+			t.Fatalf("admit destroy: %v", err)
+		}
+		if err := f.ctrl.Drain(ctx); err != nil {
+			t.Fatalf("Drain destroy: %v", err)
+		}
+		got, err := f.store.Operation(ctx, op.ID)
+		if err != nil {
+			t.Fatalf("Operation: %v", err)
+		}
+		wantStep := reason.Fixed(reason.DestroyBlockers)
+		if got.State != "failed" || got.Err != wantOwner.Text() || got.Reason != wantStep.Text() {
+			t.Fatalf("destroy = state:%q err:%q reason:%q, want failed %q / %q", got.State, got.Err, got.Reason, wantOwner.Text(), wantStep.Text())
+		}
+		if got.Public.Category().Code() != reason.BoundServiceOwnershipChanged || got.Public.Reason().Code() != reason.DestroyBlockers {
+			t.Fatalf("destroy Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.BoundServiceOwnershipChanged, reason.DestroyBlockers)
+		}
+		events, err := f.store.EventsAfter(ctx, op.ID, 0, 100)
+		if err != nil {
+			t.Fatalf("EventsAfter: %v", err)
+		}
+		var blocked []string
+		for _, ev := range events {
+			if ev.Kind == "blocked" {
+				var re api.ReasonEvent
+				if err := json.Unmarshal(ev.Data, &re); err != nil {
+					t.Fatalf("unmarshal blocked event: %v", err)
+				}
+				blocked = append(blocked, re.Reason)
+			}
+		}
+		if !slices.Equal(blocked, wantSeq) {
+			t.Fatalf("blocked events = %q, want %q", blocked, wantSeq)
 		}
 	})
 }

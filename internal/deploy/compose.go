@@ -1134,10 +1134,15 @@ func (c *Controller) runComposeRestart(ctx context.Context, m manifest.Manifest,
 	return state.Outcome{State: "succeeded"}
 }
 
+// reasonTextEvent is the public event data for one blocker message.
+func reasonTextEvent(text string) json.RawMessage {
+	b, _ := json.Marshal(api.ReasonEvent{Reason: text}) //nolint:errcheck // A string-only struct always marshals as JSON.
+	return b
+}
+
 // reasonEvent is the public event data for one typed blocker.
 func reasonEvent(r reason.Reason) json.RawMessage {
-	b, _ := json.Marshal(api.ReasonEvent{Reason: r.Text()}) //nolint:errcheck // A string-only struct always marshals as JSON.
-	return b
+	return reasonTextEvent(r.Text())
 }
 
 // composeDigest is the release digest of a Compose deploy: the SHA-256 of the file it ran.
