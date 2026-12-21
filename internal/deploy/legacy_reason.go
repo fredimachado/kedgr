@@ -304,7 +304,7 @@ func publicFailureCategory(s string) bool {
 // legacy rows with zero Public delegate to the isolated historical reader.
 func OperationMessages(o state.Operation) (category, explanation string) {
 	if !o.Public.IsZero() {
-		category = o.Public.Category().PublicText()
+		category = o.Public.Category().OperationCategoryText()
 		explanation = o.Public.Reason().Text()
 		if explanation == "" && o.State == "failed" {
 			if category != "" {

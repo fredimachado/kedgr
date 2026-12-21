@@ -623,12 +623,13 @@ const (
 )
 
 type fixedSpec struct {
-	code    Code
-	text    string
-	advice  string
-	kind    kind
-	step    bool
-	private bool
+	code             Code
+	text             string
+	advice           string
+	kind             kind
+	step             bool
+	private          bool
+	operationPrivate bool
 }
 
 var fixedDefinitions = [...]fixedSpec{
@@ -668,10 +669,10 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: PriorServiceHealthUnverified, text: "prior service health cannot be verified", kind: actionable},
 	{code: RolePreflightFailed, text: "role preflight failed", kind: category},
 	{code: VolumeCreateFailed, text: "volume create failed on the app's server", kind: category},
-	{code: KeepVersionKind, text: "keep_version applies to a deploy", kind: actionable},
-	{code: KeepVersionExclude, text: "keep_version and version are exclusive", kind: actionable},
-	{code: KeepVersionImage, text: "keep_version applies to an image app", kind: actionable},
-	{code: KeepDigestAlone, text: "keep_digest applies with keep_version", kind: actionable},
+	{code: KeepVersionKind, text: "keep_version applies to a deploy", kind: actionable, operationPrivate: true},
+	{code: KeepVersionExclude, text: "keep_version and version are exclusive", kind: actionable, operationPrivate: true},
+	{code: KeepVersionImage, text: "keep_version applies to an image app", kind: actionable, operationPrivate: true},
+	{code: KeepDigestAlone, text: "keep_digest applies with keep_version", kind: actionable, operationPrivate: true},
 	{code: ComposePlanFailed, text: "compose plan failed", kind: category},
 	{code: ComposeConfigInvalid, text: "compose configuration invalid", kind: category},
 	{code: ComposeUpFailed, text: "compose up failed", kind: category},
@@ -681,15 +682,15 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: ComposeHostnameNetwork, text: "published Compose service must join the shared network", kind: actionable},
 	{code: ComposeHostnameTarget, text: "published Compose service has no usable running container on the shared network", kind: actionable},
 	{code: ComposeHostnameName, text: "published Compose service has an invalid container name", kind: actionable},
-	{code: ComposeServiceRequired, text: "name the Compose service as service", kind: actionable},
-	{code: CommandAppNotInManifest, text: "app is not in the manifest", kind: actionable},
+	{code: ComposeServiceRequired, text: "name the Compose service as service", kind: actionable, operationPrivate: true},
+	{code: CommandAppNotInManifest, text: "app is not in the manifest", kind: actionable, operationPrivate: true},
 	{code: AppNotDeployed, text: "app is not deployed", kind: actionable},
 	{code: RunCommandRequired, text: "run requires a command after --", kind: actionable},
 	{code: RunTimeoutInvalid, text: "timeout must be from 1s to 24h", kind: actionable},
 	{code: RunImageAppOnly, text: "run is for image apps; use exec --service", kind: actionable},
 	{code: RunRoleRequired, text: "the app has several roles: name one with --role", kind: actionable},
 	{code: RunRoleUnknown, text: "role is not a role of the app", kind: actionable},
-	{code: RunPreflightFailed, text: "run preflight failed", kind: category},
+	{code: RunPreflightFailed, text: "run preflight failed", kind: category, operationPrivate: true},
 	{code: RestoreCommandFailed, text: "restore command failed", kind: category},
 	{code: RemovePreflightFailed, text: "remove preflight failed", kind: category},
 	{code: DestroyPreflightFailed, text: "destroy preflight failed", kind: category},
@@ -1013,23 +1014,23 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: ComposeProjectNoFiles, text: "compose project has no deployed files", kind: actionable},
 	{code: ComposeSourceUnavailable, text: "compose source unavailable for rollback", kind: category},
 	{code: ComposeDeployInterrupted, text: "compose deploy interrupted", kind: actionable},
-	{code: RegistryCredentialUnavailable, text: "registry credential unavailable", kind: category},
+	{code: RegistryCredentialUnavailable, text: "registry credential unavailable", kind: category, operationPrivate: true},
 	{code: ComposeEnvWriteFailed, text: "environment value cannot be written to a Compose environment file", kind: actionable},
 	{code: ComposeSecretWriteFailed, text: "secret value cannot be written to a Compose environment file", kind: actionable},
 	{code: ScaleImageAppOnly, text: "scale is for image apps", kind: actionable},
 	{code: ExecRoleForImageApp, text: "use --role for an image app", kind: actionable},
 	{code: ExecServiceRequired, text: "the app has several services: name one with --service", kind: actionable},
 	{code: ComposeNoRoles, text: "compose apps have no roles", kind: actionable},
-	{code: LogDriverUnavailable, text: "the server's log driver could not be read", kind: category},
+	{code: LogDriverUnavailable, text: "the server's log driver could not be read", kind: category, operationPrivate: true},
 	{code: ComposeStatefulGuard, text: "Compose could not apply the change without replacing or removing a container of a stateful app; deploy with --allow-recreate and an admin token", advice: "deploy with --allow-recreate and an admin token", kind: actionable},
 
 	{code: ConnectorReplaceFailed, text: "connector replacement failed", kind: category},
 	{code: ConnectorReplaceRecovery, text: "connector replacement recovery required", kind: category},
 
-	{code: ManifestVersionUnsupported, text: "this manifest needs a newer Kedgr release: upgrade it with kedgr setup", advice: "upgrade it with kedgr setup", kind: actionable},
+	{code: ManifestVersionUnsupported, text: "this manifest needs a newer Kedgr release: upgrade it with kedgr setup", advice: "upgrade it with kedgr setup", kind: actionable, operationPrivate: true},
 	{code: ManifestLocalChanges, text: "the manifest has local changes: commit them first", advice: "commit them first", kind: actionable},
 	{code: InvalidProjectOrNetwork, text: "invalid project or network", kind: actionable},
-	{code: SavedReleaseInvalid, text: "saved release invalid", kind: category},
+	{code: SavedReleaseInvalid, text: "saved release invalid", kind: category, operationPrivate: true},
 
 	{code: DestroyAdminRequired, text: "destroying an environment requires administrator access", kind: actionable},
 	{code: DestroyConfirmInvalid, text: "confirmation must name the project and the environment, as project/environment", kind: actionable},
@@ -1045,18 +1046,18 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: HandoffParkInterrupted, text: "the move's stop was interrupted: run kedgr migrate again", advice: "run kedgr migrate again", kind: actionable},
 	{code: HandoffPullStateFailed, text: "the move's image pull could not be recorded", kind: category},
 	{code: HandoffPullInterrupted, text: "the move's image pull was interrupted: run kedgr migrate again", advice: "run kedgr migrate again", kind: actionable},
-	{code: HandoffStartState, text: "the move is not starting its apps here", kind: actionable},
-	{code: HandoffStartAppNotWaiting, text: "the app is not waiting to start", kind: actionable},
-	{code: HandoffStartReleaseMismatch, text: "the release is not the app's recorded release", kind: actionable},
-	{code: HandoffDoneOperationMismatch, text: "the operation did not start the app from its recorded release", kind: actionable},
-	{code: HandoffResetNotDone, text: "the app is not marked done", kind: actionable},
-	{code: HandoffAppRunning, text: "the app is running", kind: actionable},
-	{code: HandoffSealState, text: "the move is not waiting for its seal here", kind: actionable},
-	{code: HandoffSealNotDone, text: "an app of the environment has not started yet", kind: actionable},
-	{code: HandoffSealChanged, text: "the environment changed while it was checked: run kedgr migrate again", advice: "run kedgr migrate again", kind: actionable},
-	{code: HandoffAppNotRunning, text: "an app of the environment is not running on this server", kind: actionable},
-	{code: HandoffPurgeState, text: "the move holds no completion here", kind: actionable},
-	{code: HandoffPurgeVolumeFailed, text: "a volume of the moved copy could not be removed: run kedgr migrate --cleanup again", advice: "run kedgr migrate --cleanup again", kind: actionable},
+	{code: HandoffStartState, text: "the move is not starting its apps here", kind: actionable, operationPrivate: true},
+	{code: HandoffStartAppNotWaiting, text: "the app is not waiting to start", kind: actionable, operationPrivate: true},
+	{code: HandoffStartReleaseMismatch, text: "the release is not the app's recorded release", kind: actionable, operationPrivate: true},
+	{code: HandoffDoneOperationMismatch, text: "the operation did not start the app from its recorded release", kind: actionable, operationPrivate: true},
+	{code: HandoffResetNotDone, text: "the app is not marked done", kind: actionable, operationPrivate: true},
+	{code: HandoffAppRunning, text: "the app is running", kind: actionable, operationPrivate: true},
+	{code: HandoffSealState, text: "the move is not waiting for its seal here", kind: actionable, operationPrivate: true},
+	{code: HandoffSealNotDone, text: "an app of the environment has not started yet", kind: actionable, operationPrivate: true},
+	{code: HandoffSealChanged, text: "the environment changed while it was checked: run kedgr migrate again", advice: "run kedgr migrate again", kind: actionable, operationPrivate: true},
+	{code: HandoffAppNotRunning, text: "an app of the environment is not running on this server", kind: actionable, operationPrivate: true},
+	{code: HandoffPurgeState, text: "the move holds no completion here", kind: actionable, operationPrivate: true},
+	{code: HandoffPurgeVolumeFailed, text: "a volume of the moved copy could not be removed: run kedgr migrate --cleanup again", advice: "run kedgr migrate --cleanup again", kind: actionable, operationPrivate: true},
 	{code: MigrateOneServerOnly, text: "kedgr migrate moves an environment whose cluster has one server", kind: actionable},
 
 	{code: PreviousUpdateUnsettled, text: "deadline exceeded before the previous service update settled", kind: category},
@@ -1080,27 +1081,27 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: RestoreInterrupted, text: "restore interrupted; remove the new volume if it exists and run restore again", advice: "remove the new volume if it exists and run restore again", kind: actionable},
 	{code: RestoreInterruptedCleaned, text: "restore interrupted; no partial volume is left", kind: category},
 	{code: RestoreCommandInterrupted, text: "restore interrupted; the command may have loaded part of the backup", kind: actionable},
-	{code: CommandRoleOrServiceOnly, text: "name a role or a service, not both", kind: actionable},
-	{code: CommandServiceForCompose, text: "use service for a Compose app", kind: actionable},
-	{code: CommandRoleForImage, text: "use role for an image app", kind: actionable},
-	{code: CommandRoleRequired, text: "role required for an app with several roles", kind: actionable},
+	{code: CommandRoleOrServiceOnly, text: "name a role or a service, not both", kind: actionable, operationPrivate: true},
+	{code: CommandServiceForCompose, text: "use service for a Compose app", kind: actionable, operationPrivate: true},
+	{code: CommandRoleForImage, text: "use role for an image app", kind: actionable, operationPrivate: true},
+	{code: CommandRoleRequired, text: "role required for an app with several roles", kind: actionable, operationPrivate: true},
 
 	{code: RunReturnedNonzero, text: "run returned nonzero", kind: category},
 
-	{code: SecretGuardHistoryUnavailable, text: "the recorded releases cannot be read, so nothing is generated", kind: actionable},
+	{code: SecretGuardHistoryUnavailable, text: "the recorded releases cannot be read, so nothing is generated", kind: actionable, operationPrivate: true},
 
-	{code: SessionTargetUnavailable, text: "exec target unavailable", kind: category},
-	{code: AdminRequired, text: "administrator required", kind: category},
-	{code: AgentStopping, text: "the agent is stopping", kind: category},
-	{code: SessionEndedOpening, text: "the session ended while it opened", kind: category},
-	{code: SessionKindInvalid, text: "kind must be exec or run", kind: actionable},
-	{code: SessionAppRequired, text: "app is required", kind: actionable},
-	{code: SessionCommandRequired, text: "command is required", kind: actionable},
-	{code: SessionCommandNUL, text: "command must not contain a NUL byte", kind: actionable},
-	{code: SessionSizeNeedsTTY, text: "size needs tty", kind: actionable},
-	{code: SessionRoleOrService, text: "role and service are exclusive", kind: actionable},
-	{code: SessionServiceExecOnly, text: "service is only for exec", kind: actionable},
-	{code: SessionTimeoutRunOnly, text: "timeout is only for run", kind: actionable},
+	{code: SessionTargetUnavailable, text: "exec target unavailable", kind: category, operationPrivate: true},
+	{code: AdminRequired, text: "administrator required", kind: category, operationPrivate: true},
+	{code: AgentStopping, text: "the agent is stopping", kind: category, operationPrivate: true},
+	{code: SessionEndedOpening, text: "the session ended while it opened", kind: category, operationPrivate: true},
+	{code: SessionKindInvalid, text: "kind must be exec or run", kind: actionable, operationPrivate: true},
+	{code: SessionAppRequired, text: "app is required", kind: actionable, operationPrivate: true},
+	{code: SessionCommandRequired, text: "command is required", kind: actionable, operationPrivate: true},
+	{code: SessionCommandNUL, text: "command must not contain a NUL byte", kind: actionable, operationPrivate: true},
+	{code: SessionSizeNeedsTTY, text: "size needs tty", kind: actionable, operationPrivate: true},
+	{code: SessionRoleOrService, text: "role and service are exclusive", kind: actionable, operationPrivate: true},
+	{code: SessionServiceExecOnly, text: "service is only for exec", kind: actionable, operationPrivate: true},
+	{code: SessionTimeoutRunOnly, text: "timeout is only for run", kind: actionable, operationPrivate: true},
 
 	{code: UnitRemovalFailed, text: "the release is applied, but a service left from a higher per_server could not be removed; deploy again", kind: category},
 
@@ -1255,11 +1256,12 @@ func buildFixedByCode() map[Code]Reason {
 	m := make(map[Code]Reason, len(fixedDefinitions))
 	for _, def := range fixedDefinitions {
 		m[def.code] = Reason{
-			code:    def.code,
-			text:    def.text,
-			advice:  def.advice,
-			kind:    def.kind,
-			private: def.private,
+			code:             def.code,
+			text:             def.text,
+			advice:           def.advice,
+			kind:             def.kind,
+			private:          def.private,
+			operationPrivate: def.operationPrivate,
 		}
 	}
 	return m

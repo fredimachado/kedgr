@@ -378,6 +378,106 @@ func TestFixedCategoryPrivacyMatchesLegacyOutwardProjection(t *testing.T) {
 	}
 }
 
+// TestStoredOperationCategoryVisibilityMatchesBaseRule freezes the 1572f640 stored-operation
+// category rule (the 62-entry switch in safeOperationError plus PublicMessage) and asserts
+// that every fixed category shown by OperationMessages was accepted by that rule, while every
+// other fixed category masks to "operation failed" as a stored operation error.
+func TestStoredOperationCategoryVisibilityMatchesBaseRule(t *testing.T) {
+	baseSafeOperationErrors := map[string]bool{
+		"pre-deploy command failed":                         true,
+		"one-off outcome uncertain":                         true,
+		"post-deploy command failed":                        true,
+		"post-deploy command outcome uncertain":             true,
+		"rollout recovery required":                         true,
+		"rollout failed and was cleaned up":                 true,
+		"rollback release unavailable":                      true,
+		"schema revert unavailable":                         true,
+		"schema revert failed":                              true,
+		"schema revert did not reach target":                true,
+		"schema revert outcome uncertain":                   true,
+		"operation interrupted and cleaned up":              true,
+		"post-deploy completion was interrupted":            true,
+		"unsupported recovery step":                         true,
+		"one-off recovery required":                         true,
+		"verified release requires inspection":              true,
+		"service recovery required":                         true,
+		"service update requires recovery":                  true,
+		"service health requires recovery":                  true,
+		"service drain requires recovery":                   true,
+		"service journal requires recovery":                 true,
+		"exec outcome uncertain":                            true,
+		"exec returned nonzero":                             true,
+		"deployment preflight failed":                       true,
+		"image pull failed":                                 true,
+		"unsafe or incompatible service":                    true,
+		"service name is unavailable":                       true,
+		"recovery resolved by admin":                        true,
+		"Docker unavailable":                                true,
+		"image inventory unavailable":                       true,
+		"container inventory unavailable":                   true,
+		"service inventory unavailable":                     true,
+		"container image unknown":                           true,
+		"service image unknown":                             true,
+		"release history unavailable":                       true,
+		"hook inventory unavailable":                        true,
+		"bound service unavailable":                         true,
+		"invalid bound service":                             true,
+		"bound service ownership changed":                   true,
+		"prior service health cannot be verified":           true,
+		"prior image identity unavailable":                  true,
+		"prior image is not pinned":                         true,
+		"prior image credential unavailable":                true,
+		"removing managed roles unavailable":                true,
+		"role preflight failed":                             true,
+		"image inspection failed":                           true,
+		"image provenance recording failed":                 true,
+		"adoption preflight failed":                         true,
+		"migration source journal failed":                   true,
+		"Cloudflare API token secret unavailable":           true,
+		"Cloudflare token check failed":                     true,
+		"Cloudflare unavailable":                            true,
+		"tunnel is not remotely managed":                    true,
+		"ingress hostname conflict":                         true,
+		"ingress publish failed":                            true,
+		"managed ingress is not configured":                 true,
+		"tunnel token unavailable":                          true,
+		"tunnel token removal failed":                       true,
+		"connector removal failed":                          true,
+		"ingress state recording failed":                    true,
+		"managed ingress is not applied; run ingress apply": true,
+		"managed ingress changed; run ingress apply":        true,
+	}
+
+	maskedCount := 0
+	for _, code := range reason.FixedCodes() {
+		r := reason.Fixed(code)
+		if r.Step() || r.Evidence() || code == reason.OperationFailed {
+			continue
+		}
+		exp := reason.Fixed(reason.DeployPlan)
+		if r.Actionable() && r.FitsExplanation() {
+			exp = r
+		}
+		rec := reason.RecordOf(r, exp)
+		if rec.IsZero() {
+			t.Fatalf("%s: could not build test record", code)
+		}
+		gotCat, _ := OperationMessages(state.Operation{State: "failed", Public: rec})
+		baseAllowed := baseSafeOperationErrors[r.Text()] || PublicMessage(r.Text())
+		if !baseAllowed {
+			maskedCount++
+			if gotCat != "operation failed" {
+				t.Errorf("%s (%q): not accepted by base stored-operation rule, but OperationMessages returned %q", code, r.Text(), gotCat)
+			}
+		} else if gotCat != r.Text() {
+			t.Errorf("%s (%q): accepted by base stored-operation rule, but OperationMessages returned %q", code, r.Text(), gotCat)
+		}
+	}
+	if maskedCount == 0 {
+		t.Fatal("expected masked stored-operation categories")
+	}
+}
+
 func TestRestoreCommandTargetContract(t *testing.T) {
 	one := 1
 	m := manifest.Manifest{

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -477,5 +478,97 @@ func TestPublicReasonDoesNotDependOnLegacyVocabulary(t *testing.T) {
 	histLegacy := getJSON[[]api.HistoryEntry](t, h, readTok, "/history/other")
 	if len(histLegacy) != 1 || histLegacy[0].Reason != "operation failed" {
 		t.Fatalf("history legacy non-legacy = %+v, want operation failed", histLegacy)
+	}
+}
+
+func TestSharedSyncRefusalCategoriesMaskOnStoredOperation(t *testing.T) {
+	readTok := "bty.demo.lab." + strings.Repeat("a", 64)
+	deployTok := "bty.demo.lab." + strings.Repeat("b", 64)
+	cfg := Config{Project: "demo", Environment: "lab", Tokens: []Token{
+		{Digest: Digest(readTok), Scope: "read"},
+		{Digest: Digest(deployTok), Scope: "deploy"},
+	}}
+
+	for _, tc := range []struct {
+		name      string
+		reqID     string
+		cat       reason.Reason
+		step      reason.Reason
+		wantError string
+		wantSync  string
+	}{
+		{
+			name:      "registry credential unavailable masks as stored operation error",
+			reqID:     "shared-reg-cred",
+			cat:       reason.Fixed(reason.RegistryCredentialUnavailable),
+			step:      reason.Fixed(reason.ComposeRegistry),
+			wantError: "operation failed",
+			wantSync:  "registry credential unavailable",
+		},
+		{
+			name:      "run preflight failed masks as stored operation error",
+			reqID:     "shared-run-preflight",
+			cat:       reason.Fixed(reason.RunPreflightFailed),
+			step:      reason.Fixed(reason.RunPrepare),
+			wantError: "operation failed",
+			wantSync:  "run preflight failed",
+		},
+		{
+			name:      "exec target unavailable masks as stored operation error",
+			reqID:     "shared-exec-target",
+			cat:       reason.Fixed(reason.SessionTargetUnavailable),
+			step:      reason.Fixed(reason.ExecTarget),
+			wantError: "operation failed",
+			wantSync:  "exec target unavailable",
+		},
+		{
+			name:      "image inspection failed stays visible as stored operation error",
+			reqID:     "visible-img-inspect",
+			cat:       reason.Fixed(reason.ImageInspectionFailed),
+			step:      reason.Fixed(reason.DeployImageInspect),
+			wantError: "image inspection failed",
+			wantSync:  "image inspection failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := openProjectionStore(t)
+			h := NewDeploymentHandler(cfg, nil, nil, &deploy.Controller{Store: s})
+			ctx := t.Context()
+
+			// Synchronous refusal keeps verbatim public wording.
+			syncRec := httptest.NewRecorder()
+			operationError(syncRec, tc.cat)
+			assertErrorResponse(t, syncRec, http.StatusBadRequest, "operation_failed", tc.wantSync)
+
+			op, _, err := s.Admit(ctx, state.Admission{
+				RequestID:     tc.reqID,
+				ActorID:       tokenID(sha256.Sum256([]byte(deployTok))),
+				Kind:          "deploy",
+				App:           "web",
+				PublicRequest: json.RawMessage(`{}`),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := reason.RecordOf(tc.cat, tc.step)
+			if err := s.Finish(ctx, op.ID, state.Outcome{State: "failed", Public: rec}); err != nil {
+				t.Fatal(err)
+			}
+
+			gotOp := getJSON[api.Operation](t, h, readTok, "/operations/"+op.ID)
+			if gotOp.Error != tc.wantError || gotOp.Reason != tc.step.Text() {
+				t.Fatalf("GET /operations/%s = {error:%q reason:%q}, want {error:%q reason:%q}", op.ID, gotOp.Error, gotOp.Reason, tc.wantError, tc.step.Text())
+			}
+
+			gotReq := getJSON[api.Operation](t, h, deployTok, "/requests/"+tc.reqID)
+			if gotReq.Error != tc.wantError || gotReq.Reason != tc.step.Text() {
+				t.Fatalf("GET /requests/%s = {error:%q reason:%q}, want {error:%q reason:%q}", tc.reqID, gotReq.Error, gotReq.Reason, tc.wantError, tc.step.Text())
+			}
+
+			term := readTerminalSSE(t, h, readTok, op.ID)
+			if term.Operation.Error != tc.wantError || term.Operation.Reason != tc.step.Text() {
+				t.Fatalf("SSE terminal = {error:%q reason:%q}, want {error:%q reason:%q}", term.Operation.Error, term.Operation.Reason, tc.wantError, tc.step.Text())
+			}
+		})
 	}
 }

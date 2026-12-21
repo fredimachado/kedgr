@@ -142,15 +142,31 @@ func (c *Controller) reportEnd(ctx context.Context, op state.Operation, o state.
 		}
 	}
 	e := c.event(op, o.State, tag, digest)
-	if o.State != "succeeded" && op.Public.IsZero() && op.Reason != "" && (o.Public.Reason().IsZero() || o.Public.Category().Code() == reason.RecoveryResolved) {
-		e.legacy = &state.Operation{State: o.State, Err: o.Public.Category().Text(), Reason: op.Reason}
-	} else {
-		e.Public = o.Public
+	if o.State != "succeeded" {
+		e.Public, e.legacy = c.committedObserverReason(ctx, op, o)
 	}
 	e.Ended = time.Now()
 	e.Resumed = op.State == "recovery_required"
 	e.Manifest = t.Manifest
 	c.Observer.OperationEnded(context.WithoutCancel(ctx), e)
+}
+
+// committedObserverReason reads the effective committed operation so the observer
+// consumes the exact typed record or legacy fields persisted by Finish or ResolveRecovery,
+// including retained explanations after automatic recovery or admin resolution.
+func (c *Controller) committedObserverReason(ctx context.Context, op state.Operation, o state.Outcome) (reason.Record, *state.Operation) {
+	if c.Store != nil {
+		if committed, err := c.Store.Operation(context.WithoutCancel(ctx), op.ID); err == nil {
+			if !committed.Public.IsZero() {
+				return committed.Public, nil
+			}
+			if committed.Err != "" || committed.Reason != "" {
+				return reason.Record{}, &committed
+			}
+			return reason.Record{}, nil
+		}
+	}
+	return o.Public, nil
 }
 
 // started logs admission and tells the observer. req is the request that was admitted.

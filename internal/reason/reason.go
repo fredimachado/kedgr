@@ -40,11 +40,12 @@ const (
 // Reason is an immutable, comparable public failure value whose constructor
 // establishes that its wording may be shown to operators.
 type Reason struct {
-	code    Code
-	text    string
-	advice  string
-	kind    kind
-	private bool
+	code             Code
+	text             string
+	advice           string
+	kind             kind
+	private          bool
+	operationPrivate bool
 }
 
 func (r Reason) Code() Code       { return r.code }
@@ -56,13 +57,26 @@ func (r Reason) Actionable() bool { return !r.IsZero() && r.kind == actionable }
 func (r Reason) Evidence() bool   { return !r.IsZero() && r.kind == evidence }
 func (r Reason) Step() bool       { return !r.IsZero() && fixedSteps[r.code] }
 
-// PublicText returns the outward-safe category text: internal fixed labels marked private
-// mask to "operation failed" over HTTP while keeping their stored diagnostic label in Text.
+// PublicText returns the outward-safe synchronous refusal text: internal fixed labels
+// marked private mask to "operation failed" while keeping their stored diagnostic label in Text.
 func (r Reason) PublicText() string {
 	if r.IsZero() {
 		return ""
 	}
 	if r.private {
+		return fixedByCode[OperationFailed].text
+	}
+	return r.text
+}
+
+// OperationCategoryText returns the outward-safe category text for a stored operation's
+// error field. Categories marked private or operationPrivate mask to "operation failed"
+// while keeping their stored diagnostic Text() and, for shared refusals, PublicText().
+func (r Reason) OperationCategoryText() string {
+	if r.IsZero() {
+		return ""
+	}
+	if r.private || r.operationPrivate {
 		return fixedByCode[OperationFailed].text
 	}
 	return r.text
