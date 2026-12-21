@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	"kedgr/internal/api"
 	"kedgr/internal/deploy"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -27,6 +30,45 @@ func TestOperationErrorShowsOnlyRefusals(t *testing.T) {
 	if plain.Code != http.StatusBadRequest || strings.Contains(plain.Body.String(), "workload secret") || !strings.Contains(plain.Body.String(), "operation unavailable or invalid") {
 		t.Fatalf("plain error: %d %s", plain.Code, plain.Body.String())
 	}
+	// Typed reason and deploy refusal take precedence over a wrapped sql.ErrNoRows cause.
+	typedWithNoRows := httptest.NewRecorder()
+	operationError(typedWithNoRows, errors.Join(reason.Fixed(reason.ImageResolutionDenied), sql.ErrNoRows, errors.New("private-canary")))
+	assertErrorResponse(t, typedWithNoRows, http.StatusBadRequest, "operation_failed", "image resolution failed: registry refused the credentials")
+	if strings.Contains(typedWithNoRows.Body.String(), "private-canary") {
+		t.Fatalf("typed reason leaked cause: %s", typedWithNoRows.Body.String())
+	}
+	refusalWithNoRows := httptest.NewRecorder()
+	operationError(refusalWithNoRows, errors.Join(deploy.Refusal("a newer release followed the migration; use --to"), sql.ErrNoRows))
+	assertErrorResponse(t, refusalWithNoRows, http.StatusBadRequest, "operation_failed", "a newer release followed the migration; use --to")
+
+	// *api.Error keeps priority over state errors and sql.ErrNoRows.
+	apiErr := httptest.NewRecorder()
+	operationError(apiErr, api.OperationFailure("registry credential unavailable for image host", errors.Join(state.ErrConflict, sql.ErrNoRows)))
+	assertErrorResponse(t, apiErr, http.StatusBadRequest, "operation_failed", "registry credential unavailable for image host")
+
+	// Explicit state errors and bare sql.ErrNoRows keep their HTTP codes.
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{"lease lost", state.ErrLeaseLost, http.StatusGone, "lease_lost"},
+		{"conflict", state.ErrConflict, http.StatusConflict, "conflict"},
+		{"cloudflare secret", state.CloudflareSecretError{Name: "CF"}, http.StatusConflict, "conflict"},
+		{"registry secret", state.RegistrySecretError{Name: "REG"}, http.StatusConflict, "conflict"},
+		{"not found", sql.ErrNoRows, http.StatusNotFound, "not_found"},
+	} {
+		w := httptest.NewRecorder()
+		operationError(w, tc.err)
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), `"code":"`+tc.code+`"`) {
+			t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, w.Body.String(), tc.status, tc.code)
+		}
+	}
+	// Plain lookalike spelling a public reason stays generic.
+	lookalike := httptest.NewRecorder()
+	operationError(lookalike, errors.New("image resolution failed: registry refused the credentials"))
+	assertErrorResponse(t, lookalike, http.StatusBadRequest, "operation_failed", "operation unavailable or invalid")
 }
 
 func TestSafeOperationErrorPublishesKnownTextOnly(t *testing.T) {

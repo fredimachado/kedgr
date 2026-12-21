@@ -22,6 +22,7 @@ import (
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
 	"kedgr/internal/metrics"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 	"kedgr/internal/telemetry"
 )
@@ -1003,13 +1004,17 @@ func operationError(w http.ResponseWriter, err error) {
 		writeError(w, 409, "conflict", "secret is a registry password")
 		return
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		writeError(w, 404, "not_found", "not found")
+	if r, ok := reason.From(err); ok {
+		writeAPIError(w, api.OperationFailure(r.PublicText(), r))
 		return
 	}
 	var r deploy.Refusal
 	if errors.As(err, &r) {
 		writeAPIError(w, api.OperationFailure(string(r), err))
+		return
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, 404, "not_found", "not found")
 		return
 	}
 	writeAPIError(w, err)
