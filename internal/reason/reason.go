@@ -54,6 +54,7 @@ func (r Reason) Error() string    { return r.text }
 func (r Reason) IsZero() bool     { return r.code == "" || r.text == "" || r.kind == 0 }
 func (r Reason) Actionable() bool { return !r.IsZero() && r.kind == actionable }
 func (r Reason) Evidence() bool   { return !r.IsZero() && r.kind == evidence }
+func (r Reason) Step() bool       { return !r.IsZero() && fixedSteps[r.code] }
 
 // PublicText returns the outward-safe category text: internal fixed labels marked private
 // mask to "operation failed" over HTTP while keeping their stored diagnostic label in Text.

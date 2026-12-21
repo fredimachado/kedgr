@@ -942,10 +942,10 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: PruneServiceImageUnknown, text: "service image unknown", kind: category},
 	{code: PruneReleaseHistoryUnavailable, text: "release history unavailable", kind: category},
 	{code: PruneHookInventoryUnavailable, text: "hook inventory unavailable", kind: category},
-	{code: PruneHookRemovalFailed, text: "hook removal failed", kind: category},
-	{code: PruneImageIdentityChanged, text: "image identity changed", kind: category},
+	{code: PruneHookRemovalFailed, text: "hook removal failed", kind: category, private: true},
+	{code: PruneImageIdentityChanged, text: "image identity changed", kind: category, private: true},
 	{code: PruneImageRemovalFailed, text: "image removal failed", kind: category},
-	{code: PruneImageJournalFailed, text: "image journal failed", kind: category},
+	{code: PruneImageJournalFailed, text: "image journal failed", kind: category, private: true},
 
 	{code: IngressReplaceAdmin, text: "replacing existing routes or records requires administrator access", kind: actionable},
 	{code: CloudflareSecretUnavailable, text: "Cloudflare API token secret unavailable", kind: category},
@@ -1084,8 +1084,8 @@ var fixedDefinitions = [...]fixedSpec{
 
 	{code: UnitRemovalFailed, text: "the release is applied, but a service left from a higher per_server could not be removed; deploy again", kind: category},
 
-	{code: OneOffContainersUnavailable, text: "one-off containers unavailable", kind: category},
-	{code: SecretRedactionUnavailable, text: "secret redaction unavailable", kind: category},
+	{code: OneOffContainersUnavailable, text: "one-off containers unavailable", kind: category, private: true},
+	{code: SecretRedactionUnavailable, text: "secret redaction unavailable", kind: category, private: true},
 	{code: OperationCancelled, text: "operation cancelled", kind: category},
 	{code: OneOffUncertainCategory, text: "one-off outcome uncertain", kind: category},
 
@@ -1097,10 +1097,10 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: ServiceNameUnavailable, text: "service name is unavailable", kind: category},
 	{code: MigrationSourceJournalFailed, text: "migration source journal failed", kind: category},
 	{code: PostDeployCompletionInterrupted, text: "post-deploy completion was interrupted", kind: category},
-	{code: OperationOwnershipUnavailable, text: "operation ownership unavailable", kind: category},
-	{code: OperationUnavailable, text: "operation unavailable", kind: category},
-	{code: ExecPreparationFailed, text: "exec preparation failed", kind: category},
-	{code: ExecJournalFailed, text: "exec journal failed", kind: category},
+	{code: OperationOwnershipUnavailable, text: "operation ownership unavailable", kind: category, private: true},
+	{code: OperationUnavailable, text: "operation unavailable", kind: category, private: true},
+	{code: ExecPreparationFailed, text: "exec preparation failed", kind: category, private: true},
+	{code: ExecJournalFailed, text: "exec journal failed", kind: category, private: true},
 	{code: ExecReturnedNonzero, text: "exec returned nonzero", kind: category},
 }
 

@@ -334,21 +334,150 @@ func TestOneOffTimeoutUsesTypedFlag(t *testing.T) {
 	})
 }
 
-func TestRestoreUsesManifestCheckCommandTarget(t *testing.T) {
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "restore.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse restore.go: %v", err)
+func TestFixedCategoryPrivacyMatchesLegacyOutwardProjection(t *testing.T) {
+	// Synchronous HTTP Refusal categories that operationError historically returned verbatim
+	// rather than masking through safeOperationError.
+	syncRefusalCategories := map[reason.Code]bool{
+		reason.SessionTargetUnavailable:      true,
+		reason.AdminRequired:                 true,
+		reason.AgentStopping:                 true,
+		reason.SessionEndedOpening:           true,
+		reason.RunPreflightFailed:            true,
+		reason.RegistryCredentialUnavailable: true,
+		reason.SavedReleaseInvalid:           true,
+		reason.LogDriverUnavailable:          true,
 	}
-	foundCall := false
-	ast.Inspect(file, func(n ast.Node) bool {
-		sel, ok := n.(*ast.SelectorExpr)
-		if ok && sel.Sel.Name == "CheckCommandTarget" {
-			foundCall = true
+
+	privateCount := 0
+	for _, code := range reason.FixedCodes() {
+		r := reason.Fixed(code)
+		if r.Step() || r.Actionable() || r.Evidence() || code == reason.OperationFailed {
+			continue
 		}
-		return true
-	})
-	if !foundCall {
-		t.Fatal("restore.go must call Manifest.CheckCommandTarget rather than duplicating command-target validation")
+		if syncRefusalCategories[code] {
+			if r.PublicText() != r.Text() {
+				t.Errorf("%s (%q): sync refusal category must not mask PublicText (got %q)", code, r.Text(), r.PublicText())
+			}
+			continue
+		}
+		legacy := LegacyOperationError(r.Text())
+		if legacy == "operation failed" {
+			privateCount++
+			if r.PublicText() != "operation failed" {
+				t.Errorf("%s: stored text %q masks to %q in LegacyOperationError, but PublicText() = %q (mark private: true)", code, r.Text(), legacy, r.PublicText())
+			}
+			if r.Text() == "" || r.Text() == "operation failed" {
+				t.Errorf("%s: private category lost stored diagnostic text %q", code, r.Text())
+			}
+		} else if r.PublicText() != r.Text() {
+			t.Errorf("%s (%q): LegacyOperationError keeps %q, but PublicText() = %q", code, r.Text(), legacy, r.PublicText())
+		}
 	}
+	if privateCount < 6 {
+		t.Fatalf("checked only %d private fixed categories; expected at least 6", privateCount)
+	}
+}
+
+func TestRestoreCommandTargetContract(t *testing.T) {
+	one := 1
+	m := manifest.Manifest{
+		Project: "proj",
+		Network: "overlay",
+		Apps: map[string]manifest.App{
+			"single": {
+				Kind:  "image",
+				Image: "example/single",
+				Roles: map[string]manifest.Role{"main": {Replicas: &one}},
+			},
+			"multi": {
+				Kind:  "image",
+				Image: "example/multi",
+				Roles: map[string]manifest.Role{
+					"web":    {Replicas: &one},
+					"worker": {Replicas: &one},
+				},
+			},
+			"db": {
+				Kind: "compose",
+				File: "compose.yaml",
+			},
+		},
+	}
+
+	t.Run("manifest_classifications_and_precedence", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			app     string
+			role    string
+			service string
+			want    manifest.CommandTargetProblem
+		}{
+			{"single_role_default_ok", "single", "", "", manifest.CommandTargetOK},
+			{"multi_role_named_ok", "multi", "web", "", manifest.CommandTargetOK},
+			{"compose_service_ok", "db", "", "postgres", manifest.CommandTargetOK},
+			{"missing_app_beats_role_and_service", "ghost", "web", "postgres", manifest.CommandTargetAppMissing},
+			{"role_and_service_beats_compose_role", "db", "web", "postgres", manifest.CommandTargetRoleAndService},
+			{"role_and_service_beats_image_service", "multi", "nope", "postgres", manifest.CommandTargetRoleAndService},
+			{"compose_with_role", "db", "web", "", manifest.CommandTargetUseServiceForCompose},
+			{"image_with_service", "single", "", "postgres", manifest.CommandTargetUseRoleForImage},
+			{"image_with_unknown_role", "multi", "nope", "", manifest.CommandTargetRoleUnknown},
+			{"multi_role_omitted", "multi", "", "", manifest.CommandTargetRoleRequired},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := m.CheckCommandTarget(tc.app, tc.role, tc.service); got != tc.want {
+					t.Fatalf("CheckCommandTarget(%q, %q, %q) = %v, want %v", tc.app, tc.role, tc.service, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("restoreJob_refusals_and_precedence", func(t *testing.T) {
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name     string
+			app      string
+			role     string
+			service  string
+			wantCode reason.Code
+			wantText string
+		}{
+			{"role_and_service_precedence_over_compose", "db", "web", "postgres", reason.CommandRoleOrServiceOnly, "name a role or a service, not both"},
+			{"role_and_service_precedence_over_unknown_role", "multi", "nope", "postgres", reason.CommandRoleOrServiceOnly, "name a role or a service, not both"},
+			{"compose_with_role", "db", "web", "", reason.CommandServiceForCompose, "use service for a Compose app"},
+			{"image_with_service", "single", "", "postgres", reason.CommandRoleForImage, "use role for an image app"},
+			{"unknown_role", "multi", "nope", "", reason.RunRoleUnknown, "role is not a role of the app"},
+			{"multi_role_omitted", "multi", "", "", reason.CommandRoleRequired, "role required for an app with several roles"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := openDurableStore(t)
+				ctx := context.Background()
+				op, _, err := s.Admit(ctx, state.Admission{RequestID: "seed-" + tc.name, ActorID: "admin", Kind: "deploy", App: tc.app, PublicRequest: json.RawMessage(`{}`)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: tc.app, Digest: runDigest, Tag: "v1", Manifest: raw}}); err != nil {
+					t.Fatal(err)
+				}
+				c := &Controller{Store: s, Environment: "prod", Engine: &positiveEngine{}, Hosts: hostOf(&positiveEngine{})}
+				_, _, err = c.restoreJob(ctx, Request{DeployRequest: api.DeployRequest{
+					App:     tc.app,
+					Role:    tc.role,
+					Service: tc.service,
+					Command: []string{"psql"},
+				}})
+				r, ok := reason.From(err)
+				if !ok || r.Code() != tc.wantCode || r.Text() != tc.wantText {
+					t.Fatalf("restoreJob(%s) = (%v, %+v), want (%s, %q)", tc.name, err, r, tc.wantCode, tc.wantText)
+				}
+			})
+		}
+
+		// Direct translation of CommandTargetAppMissing (restoreJob returns errRunNotDeployed earlier if app not in release).
+		if r, refused := commandTargetReason(manifest.CommandTargetAppMissing); !refused || r.Code() != reason.CommandAppNotInManifest || r.Text() != "app is not in the manifest" {
+			t.Fatalf("commandTargetReason(AppMissing) = (%+v, %v)", r, refused)
+		}
+	})
 }
