@@ -41,6 +41,7 @@ const (
 	KeepVersionExclude           Code = "deploy.keep_version_exclude"
 	KeepVersionImage             Code = "deploy.keep_version_image"
 	KeepDigestAlone              Code = "deploy.keep_digest_alone"
+	ComposePlanFailed            Code = "compose.plan_failed"
 
 	// Schema revert and recovery resolution refusals.
 	RollbackNoMigration        Code = "rollback.no_migration"
@@ -298,6 +299,33 @@ const (
 	DeployKeepChanged             Code = "deploy.keep_changed"
 	DeployStatefulStayCompose     Code = "deploy.stateful_stay_compose"
 	DeployStatefulKeepProject     Code = "deploy.stateful_keep_project"
+
+	ComposeBuildRefused           Code = "compose.build_refused"
+	ComposePublicPort             Code = "compose.public_port"
+	ComposeBindRoot               Code = "compose.bind_in_root"
+	ComposeVolumeBindRoot         Code = "compose.volume_bind_in_root"
+	ComposeExistingVolumeBindRoot Code = "compose.existing_volume_bind_in_root"
+	ComposeVolumeConfig           Code = "compose.volume_config"
+	ComposeHostVolume             Code = "compose.host_volume"
+	ComposeHostPrivileged         Code = "compose.host_privileged"
+	ComposeHostNet                Code = "compose.host_network"
+	ComposeHostPid                Code = "compose.host_pid"
+	ComposeHostIpc                Code = "compose.host_ipc"
+	ComposeHostUts                Code = "compose.host_uts"
+	ComposeHostUserNS             Code = "compose.host_user"
+	ComposeHostCgroupNS           Code = "compose.host_cgroup"
+	ComposeHostCapabilities       Code = "compose.host_capabilities"
+	ComposeHostDeviceMap          Code = "compose.host_devices"
+	ComposeHostSecurityOpt        Code = "compose.host_security_opt"
+	ComposeHostEnvFile            Code = "compose.host_env_file"
+	ComposeHostBindPath           Code = "compose.host_path"
+	ComposeHostSharedContainer    Code = "compose.host_shared_container"
+	ComposeHostSecret             Code = "compose.host_secret"
+	ComposeHostConfig             Code = "compose.host_config"
+	ComposeStatefulRecreate       Code = "compose.stateful_recreate"
+	ComposeStatefulRemove         Code = "compose.stateful_remove"
+	ComposeStatefulScaleDown      Code = "compose.stateful_scale_down"
+	ComposeStatefulRemoveFlag     Code = "compose.stateful_remove_flag"
 )
 
 type fixedSpec struct {
@@ -350,6 +378,7 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: KeepVersionExclude, text: "keep_version and version are exclusive", kind: actionable},
 	{code: KeepVersionImage, text: "keep_version applies to an image app", kind: actionable},
 	{code: KeepDigestAlone, text: "keep_digest applies with keep_version", kind: actionable},
+	{code: ComposePlanFailed, text: "compose plan failed", kind: category},
 
 	{code: RollbackNoMigration, text: "no recorded migration to revert", kind: actionable},
 	{code: RollbackSourceMissing, text: "migration source unavailable", kind: category},
@@ -607,6 +636,33 @@ var parameterisedByCode = map[Code]paramSpec{
 	DeployKeepChanged:             {kind: actionable, allowsAdvice: true},
 	DeployStatefulStayCompose:     {kind: actionable},
 	DeployStatefulKeepProject:     {kind: actionable},
+
+	ComposeBuildRefused:           {kind: actionable},
+	ComposePublicPort:             {kind: actionable, allowsAdvice: true},
+	ComposeBindRoot:               {kind: actionable, allowsAdvice: true},
+	ComposeVolumeBindRoot:         {kind: actionable, allowsAdvice: true},
+	ComposeExistingVolumeBindRoot: {kind: actionable, allowsAdvice: true},
+	ComposeVolumeConfig:           {kind: actionable, allowsAdvice: true},
+	ComposeHostVolume:             {kind: actionable, allowsAdvice: true},
+	ComposeHostPrivileged:         {kind: actionable, allowsAdvice: true},
+	ComposeHostNet:                {kind: actionable, allowsAdvice: true},
+	ComposeHostPid:                {kind: actionable, allowsAdvice: true},
+	ComposeHostIpc:                {kind: actionable, allowsAdvice: true},
+	ComposeHostUts:                {kind: actionable, allowsAdvice: true},
+	ComposeHostUserNS:             {kind: actionable, allowsAdvice: true},
+	ComposeHostCgroupNS:           {kind: actionable, allowsAdvice: true},
+	ComposeHostCapabilities:       {kind: actionable, allowsAdvice: true},
+	ComposeHostDeviceMap:          {kind: actionable, allowsAdvice: true},
+	ComposeHostSecurityOpt:        {kind: actionable, allowsAdvice: true},
+	ComposeHostEnvFile:            {kind: actionable, allowsAdvice: true},
+	ComposeHostBindPath:           {kind: actionable, allowsAdvice: true},
+	ComposeHostSharedContainer:    {kind: actionable, allowsAdvice: true},
+	ComposeHostSecret:             {kind: actionable, allowsAdvice: true},
+	ComposeHostConfig:             {kind: actionable, allowsAdvice: true},
+	ComposeStatefulRecreate:       {kind: actionable, allowsAdvice: true},
+	ComposeStatefulRemove:         {kind: actionable, allowsAdvice: true},
+	ComposeStatefulScaleDown:      {kind: actionable, allowsAdvice: true},
+	ComposeStatefulRemoveFlag:     {kind: actionable},
 }
 
 // fixedByCode and fixedSteps are built once during package init and never mutated thereafter.

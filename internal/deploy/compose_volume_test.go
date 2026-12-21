@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"kedgr/internal/engine"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -138,13 +139,20 @@ func TestComposeVolumeConfigurationChangeBlocks(t *testing.T) {
 
 func TestComposeVolumeBlockerIsAPublicMessage(t *testing.T) {
 	for _, key := range []string{"data", "db_data.v2", "a-b"} {
-		if msg := composeVolumeBlocker(key); !PublicMessage(msg) {
-			t.Errorf("%q is not a public message", msg)
+		r := composeVolumeBlocker(key)
+		if r.Code() != reason.ComposeVolumeConfig {
+			t.Errorf("composeVolumeBlocker(%q) code = %q, want %q", key, r.Code(), reason.ComposeVolumeConfig)
+		}
+		if !PublicMessage(r.Text()) {
+			t.Errorf("%q is not a public message", r.Text())
 		}
 	}
+	if bad := composeVolumeBlocker("bad key"); bad != reason.Fixed(reason.ComposePlanFailed) {
+		t.Errorf("composeVolumeBlocker(bad key) = %+v, want ComposePlanFailed", bad)
+	}
 	for _, msg := range []string{
-		composeVolumeBlocker("data") + " extra",
-		composeVolumeBlocker("bad key"),
+		composeVolumeBlocker("data").Text() + " extra",
+		"volume bad key keeps its existing configuration: Compose does not change an existing volume, and recreating it would lose its data; restore its driver, options and labels in the file, or give the volume a new name",
 		"volume data keeps its existing configuration: backup.retention=weekly",
 	} {
 		if PublicMessage(msg) {
@@ -183,8 +191,8 @@ func TestComposeVolumeConfigurationChangeRefusesDeploy(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := waitOperation(t, c, op.ID)
-	if got.State != "failed" || got.Err != composeVolumeBlocker("data") {
-		t.Fatalf("changed volume: %s %q", got.State, got.Err)
+	if got.State != "failed" || got.Err != composeVolumeBlocker("data").Text() || got.Public.Category().Code() != reason.ComposeVolumeConfig {
+		t.Fatalf("changed volume: %s %q code=%q", got.State, got.Err, got.Public.Category().Code())
 	}
 	if n := runner.upRuns(); n != 1 {
 		t.Fatalf("up ran %d times, want only the first deploy's", n)
@@ -216,8 +224,8 @@ func TestComposeVolumeRelativeDeviceUsesTheProjectDirectory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(plan.Compose.Blockers, []string{deviceBlocker("data")}) {
-			t.Fatalf("unchanged relative device, plan %d: blockers %q, want [%q]", i+1, plan.Compose.Blockers, deviceBlocker("data"))
+		if !slices.Equal(plan.Compose.Blockers, []string{deviceBlocker("data").Text()}) {
+			t.Fatalf("unchanged relative device, plan %d: blockers %q, want [%q]", i+1, plan.Compose.Blockers, deviceBlocker("data").Text())
 		}
 	}
 	runner.mu.Lock()
@@ -227,7 +235,7 @@ func TestComposeVolumeRelativeDeviceUsesTheProjectDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantChanged := []string{deviceBlocker("data"), composeVolumeBlocker("data")}
+	wantChanged := []string{deviceBlocker("data").Text(), composeVolumeBlocker("data").Text()}
 	if !slices.Equal(plan.Compose.Blockers, wantChanged) {
 		t.Fatalf("changed relative device: blockers %q, want %q", plan.Compose.Blockers, wantChanged)
 	}
@@ -339,13 +347,13 @@ func TestComposeVolumeInterpolatedValuesCompareEqual(t *testing.T) {
 	runner.mu.Lock()
 	tier = "silver"
 	runner.mu.Unlock()
-	if blockers := plan("tier"); len(blockers) != 1 || blockers[0] != composeVolumeBlocker("data") {
+	if blockers := plan("tier"); len(blockers) != 1 || blockers[0] != composeVolumeBlocker("data").Text() {
 		t.Fatalf("changed literal label beside interpolated ones: blockers %q", blockers)
 	}
 	runner.mu.Lock()
 	tier, price = "gold", "6"
 	runner.mu.Unlock()
-	if blockers := plan("price"); len(blockers) != 1 || blockers[0] != composeVolumeBlocker("data") {
+	if blockers := plan("price"); len(blockers) != 1 || blockers[0] != composeVolumeBlocker("data").Text() {
 		t.Fatalf("changed literal $$ label: blockers %q", blockers)
 	}
 }
@@ -369,8 +377,8 @@ func TestComposePlanRefusesABindDeviceInsideTheComposeDirectory(t *testing.T) {
 		root        = "/srv/compose"
 		wantBlocker = "volume data binds a path inside the server's Compose directory; use a named volume or a path outside it"
 	)
-	if got := deviceBlocker("data"); got != wantBlocker || !PublicMessage(got) {
-		t.Fatalf("deviceBlocker(data) = %q (public %t), want %q (public)", got, PublicMessage(got), wantBlocker)
+	if got := deviceBlocker("data"); got.Text() != wantBlocker || got.Code() != reason.ComposeVolumeBindRoot || !PublicMessage(got.Text()) {
+		t.Fatalf("deviceBlocker(data) = %q (code %q, public %t), want %q (public)", got.Text(), got.Code(), PublicMessage(got.Text()), wantBlocker)
 	}
 	for _, tc := range []struct {
 		name     string
@@ -476,8 +484,8 @@ func TestComposePlanRefusesUndeclaredExistingProjectBindVolume(t *testing.T) {
 		root = "/srv/compose"
 		want = "volume shop-test-db_data binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first"
 	)
-	if got := existingDeviceBlocker("shop-test-db_data"); got != want || !PublicMessage(got) {
-		t.Fatalf("existingDeviceBlocker = %q (public %t), want %q (public)", got, PublicMessage(got), want)
+	if got := existingDeviceBlocker("shop-test-db_data"); got.Text() != want || got.Code() != reason.ComposeExistingVolumeBindRoot || !PublicMessage(got.Text()) {
+		t.Fatalf("existingDeviceBlocker = %q (code %q, public %t), want %q (public)", got.Text(), got.Code(), PublicMessage(got.Text()), want)
 	}
 	for _, tc := range []struct {
 		name     string
@@ -514,7 +522,7 @@ func TestComposePlanRefusesUndeclaredExistingProjectBindVolume(t *testing.T) {
 			existing: map[string]engine.VolumeInfo{
 				"shop-test-db_data": {Driver: "local", Options: map[string]string{"type": "none", "o": "bind", "device": root + "/shop-test-db/data"}},
 			},
-			want: []string{deviceBlocker("data")},
+			want: []string{deviceBlocker("data").Text()},
 		},
 		{
 			name:     "declared plain volume with unsafe live bind and no hash label is blocked",

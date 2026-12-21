@@ -1,0 +1,289 @@
+package reason
+
+import (
+	"strconv"
+	"strings"
+
+	"kedgr/internal/dockername"
+)
+
+const (
+	composePortAdvice             = "bind it to a private address"
+	composeBindRootAdvice         = "use a named volume or a path outside it"
+	composeExistingBindRootAdvice = "move its data out of that directory and remove the volume first"
+	composeVolumeConfigAdvice     = "restore its driver, options and labels in the file, or give the volume a new name"
+	composeHostAccessAdvice       = "deploy it with an admin token"
+	composeStatefulAllowAdvice    = "deploy with --allow-recreate and an admin token"
+	hiddenHostPath                = "(path not shown)"
+)
+
+func ComposeBuild(service string) Reason {
+	if !dockername.Valid(service) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code: ComposeBuildRefused,
+		text: "service " + service + " builds an image; Compose apps deploy images only",
+		kind: actionable,
+	}
+}
+
+func ComposePort(service, port string) Reason {
+	if !dockername.Valid(service) || !validPortOrRange(port) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   ComposePublicPort,
+		text:   "service " + service + " publishes port " + port + " on all interfaces; " + composePortAdvice,
+		advice: composePortAdvice,
+		kind:   actionable,
+	}
+}
+
+func ComposeBindInRoot(service string) Reason {
+	if !dockername.Valid(service) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   ComposeBindRoot,
+		text:   "service " + service + " binds a path inside the server's Compose directory; " + composeBindRootAdvice,
+		advice: composeBindRootAdvice,
+		kind:   actionable,
+	}
+}
+
+func ComposeVolumeBindInRoot(volumeKey string) Reason {
+	if !validComposeKey(volumeKey) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   ComposeVolumeBindRoot,
+		text:   "volume " + volumeKey + " binds a path inside the server's Compose directory; " + composeBindRootAdvice,
+		advice: composeBindRootAdvice,
+		kind:   actionable,
+	}
+}
+
+func ComposeExistingVolumeBindInRoot(volume string) Reason {
+	if !dockername.Valid(volume) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   ComposeExistingVolumeBindRoot,
+		text:   "volume " + volume + " binds a path inside the server's Compose directory, which the next deploy replaces; " + composeExistingBindRootAdvice,
+		advice: composeExistingBindRootAdvice,
+		kind:   actionable,
+	}
+}
+
+func ComposeVolumeConfigChanged(volumeKey string) Reason {
+	if !validComposeKey(volumeKey) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   ComposeVolumeConfig,
+		text:   "volume " + volumeKey + " keeps its existing configuration: Compose does not change an existing volume, and recreating it would lose its data; " + composeVolumeConfigAdvice,
+		advice: composeVolumeConfigAdvice,
+		kind:   actionable,
+	}
+}
+
+func ComposeHostAccessVolume(volumeKey string) Reason {
+	if !dockername.Valid(volumeKey) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   ComposeHostVolume,
+		text:   "volume " + volumeKey + " uses a host-access driver; " + composeHostAccessAdvice,
+		advice: composeHostAccessAdvice,
+		kind:   actionable,
+	}
+}
+
+func ComposePrivileged(service string) Reason {
+	return composeServiceHostAccess(ComposeHostPrivileged, service, "runs privileged")
+}
+
+func ComposeHostNetwork(service string) Reason {
+	return composeServiceHostAccess(ComposeHostNet, service, "uses the host network namespace")
+}
+
+func ComposeHostPID(service string) Reason {
+	return composeServiceHostAccess(ComposeHostPid, service, "uses the host pid namespace")
+}
+
+func ComposeHostIPC(service string) Reason {
+	return composeServiceHostAccess(ComposeHostIpc, service, "uses the host ipc namespace")
+}
+
+func ComposeHostUTS(service string) Reason {
+	return composeServiceHostAccess(ComposeHostUts, service, "uses the host uts namespace")
+}
+
+func ComposeHostUser(service string) Reason {
+	return composeServiceHostAccess(ComposeHostUserNS, service, "uses the host user namespace")
+}
+
+func ComposeHostCgroup(service string) Reason {
+	return composeServiceHostAccess(ComposeHostCgroupNS, service, "uses the host cgroup namespace")
+}
+
+func ComposeCapAdd(service string) Reason {
+	return composeServiceHostAccess(ComposeHostCapabilities, service, "adds capabilities")
+}
+
+func ComposeHostDevices(service string) Reason {
+	return composeServiceHostAccess(ComposeHostDeviceMap, service, "maps host devices")
+}
+
+func ComposeRelaxedSecurity(service string) Reason {
+	return composeServiceHostAccess(ComposeHostSecurityOpt, service, "relaxes security options")
+}
+
+func ComposeEnvFile(service string) Reason {
+	return composeServiceHostAccess(ComposeHostEnvFile, service, "reads an env_file from the host")
+}
+
+func ComposeHostPath(service, path string) Reason {
+	if !dockername.Valid(service) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   ComposeHostBindPath,
+		text:   "service " + service + " mounts host path " + safeHostDisplay(path) + "; " + composeHostAccessAdvice,
+		advice: composeHostAccessAdvice,
+		kind:   actionable,
+	}
+}
+
+func ComposeSharesContainer(service, container string) Reason {
+	if !dockername.Valid(service) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   ComposeHostSharedContainer,
+		text:   "service " + service + " shares container " + safeHostDisplay(container) + "; " + composeHostAccessAdvice,
+		advice: composeHostAccessAdvice,
+		kind:   actionable,
+	}
+}
+
+func ComposeHostSecretFile(service, secret string) Reason {
+	if !dockername.Valid(service) || !dockername.Valid(secret) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   ComposeHostSecret,
+		text:   "service " + service + " reads a host file through secret " + secret + "; " + composeHostAccessAdvice,
+		advice: composeHostAccessAdvice,
+		kind:   actionable,
+	}
+}
+
+func ComposeHostConfigFile(service, config string) Reason {
+	if !dockername.Valid(service) || !dockername.Valid(config) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   ComposeHostConfig,
+		text:   "service " + service + " reads a host file through config " + config + "; " + composeHostAccessAdvice,
+		advice: composeHostAccessAdvice,
+		kind:   actionable,
+	}
+}
+
+func StatefulRecreate(app, service string) Reason {
+	return composeStatefulServiceAction(ComposeStatefulRecreate, app, service, "recreate")
+}
+
+func StatefulRemove(app, service string) Reason {
+	return composeStatefulServiceAction(ComposeStatefulRemove, app, service, "remove")
+}
+
+func StatefulScaleDown(app, service string, from, to int) Reason {
+	if !validIdentifier(app) || !dockername.Valid(service) || from <= to || to < 0 || from > 999999 {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   ComposeStatefulScaleDown,
+		text:   "stateful app " + app + " would scale " + service + " down from " + strconv.Itoa(from) + " to " + strconv.Itoa(to) + " containers; " + composeStatefulAllowAdvice,
+		advice: composeStatefulAllowAdvice,
+		kind:   actionable,
+	}
+}
+
+func StatefulRemovalNeedsFlag(app string) Reason {
+	if !validIdentifier(app) {
+		return Fixed(OperationFailed)
+	}
+	return Reason{
+		code: ComposeStatefulRemoveFlag,
+		text: "removing stateful app " + app + " needs --allow-recreate",
+		kind: actionable,
+	}
+}
+
+func composeServiceHostAccess(code Code, service, detail string) Reason {
+	if !dockername.Valid(service) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   code,
+		text:   "service " + service + " " + detail + "; " + composeHostAccessAdvice,
+		advice: composeHostAccessAdvice,
+		kind:   actionable,
+	}
+}
+
+func composeStatefulServiceAction(code Code, app, service, verb string) Reason {
+	if !validIdentifier(app) || !dockername.Valid(service) {
+		return Fixed(ComposePlanFailed)
+	}
+	return Reason{
+		code:   code,
+		text:   "stateful app " + app + " would " + verb + " " + service + "; " + composeStatefulAllowAdvice,
+		advice: composeStatefulAllowAdvice,
+		kind:   actionable,
+	}
+}
+
+func safeHostDisplay(s string) string {
+	if s == "" || len(s) > 200 || !isPrintableASCII(s) {
+		return hiddenHostPath
+	}
+	return s
+}
+
+// validComposeKey matches ^[A-Za-z0-9_.-]{1,128}$.
+func validComposeKey(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		if !isASCIIAlphaNum(b) && b != '_' && b != '.' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// validPortOrRange matches ^[0-9]{1,5}(-[0-9]{1,5})?$.
+func validPortOrRange(s string) bool {
+	if lo, hi, hasDash := strings.Cut(s, "-"); hasDash {
+		return validPortNumber(lo) && validPortNumber(hi)
+	}
+	return validPortNumber(s)
+}
+
+func validPortNumber(s string) bool {
+	if len(s) == 0 || len(s) > 5 {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}

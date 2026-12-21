@@ -1,0 +1,177 @@
+package deploy
+
+import (
+	"encoding/json"
+	"slices"
+	"testing"
+
+	"kedgr/internal/api"
+	"kedgr/internal/engine"
+	"kedgr/internal/reason"
+)
+
+func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
+	t.Run("every config blocker family keeps typed codes and rendered order", func(t *testing.T) {
+		one := 1
+		cfg := composeConfigFile{
+			Services: map[string]composeConfigService{
+				"app": {
+					Image:       "alpine:3.20",
+					Build:       json.RawMessage(`{"context":"."}`),
+					Ports:       []composeConfigPort{{Published: "8080", HostIP: "0.0.0.0"}},
+					Volumes:     []composeConfigMount{{Type: "bind", Source: "./rel", Target: "/rel"}, {Type: "bind", Source: "/etc/\x1bsecret", Target: "/sec"}},
+					Privileged:  true,
+					NetworkMode: "host",
+					Pid:         "host",
+					Ipc:         "host",
+					Uts:         "host",
+					UsernsMode:  "host",
+					Cgroup:      "host",
+					VolumesFrom: []string{"container:other-ctr:ro"},
+					CapAdd:      []string{"NET_ADMIN"},
+					Devices:     json.RawMessage(`["/dev/null:/dev/null"]`),
+					SecurityOpt: []string{"seccomp:unconfined"},
+					EnvFile:     json.RawMessage(`["host.env"]`),
+					Secrets:     []composeServiceRef{{Source: "tok"}},
+					Configs:     []composeServiceRef{{Source: "cfg"}},
+					Scale:       &one,
+				},
+			},
+			Volumes: map[string]composeConfigVolume{
+				"data": {
+					Name:       "shop-test-db_data",
+					Driver:     "nfs",
+					DriverOpts: map[string]string{"o": "bind", "device": "./inside"},
+					Labels:     map[string]string{"tier": "gold"},
+				},
+			},
+			Secrets: map[string]composeTopFile{"tok": {File: "/run/tok"}},
+			Configs: map[string]composeTopFile{"cfg": {File: "/run/cfg"}},
+		}
+		in := composeInputs{
+			Project:      "shop-test-db",
+			App:          "db",
+			Root:         "/srv/compose",
+			Stateful:     true,
+			Admin:        false,
+			Config:       cfg,
+			Hashes:       map[string]string{"app": "new-hash"},
+			Containers:   []engine.ComposeContainer{{ID: "c1", Service: "app", ConfigHash: "old-hash"}, {ID: "c2", Service: "app", ConfigHash: "old-hash"}, {ID: "o1", Service: "retired", ConfigHash: "old-hash"}},
+			VolumeExists: map[string]bool{"shop-test-db_data": true},
+			Volumes: map[string]engine.VolumeInfo{
+				"shop-test-db_data": {Driver: "local", Labels: composeOwned(map[string]string{"tier": "silver"})},
+			},
+			ProjectVolumes: map[string]engine.VolumeInfo{
+				"shop-test-db_legacy": {Driver: "local", Options: map[string]string{"o": "bind", "device": "/srv/compose/legacy"}},
+			},
+		}
+		plan, typed := checkedComposePlan(in)
+		wantCodes := []reason.Code{
+			reason.ComposeBuildRefused,
+			reason.ComposePublicPort,
+			reason.ComposeBindRoot,
+			reason.ComposeVolumeBindRoot,
+			reason.ComposeVolumeConfig,
+			reason.ComposeExistingVolumeBindRoot,
+			reason.ComposeHostVolume,
+			reason.ComposeHostPrivileged,
+			reason.ComposeHostNet,
+			reason.ComposeHostPid,
+			reason.ComposeHostIpc,
+			reason.ComposeHostUts,
+			reason.ComposeHostUserNS,
+			reason.ComposeHostCgroupNS,
+			reason.ComposeHostSharedContainer,
+			reason.ComposeHostCapabilities,
+			reason.ComposeHostDeviceMap,
+			reason.ComposeHostSecurityOpt,
+			reason.ComposeHostBindPath,
+			reason.ComposeHostBindPath,
+			reason.ComposeHostEnvFile,
+			reason.ComposeHostSecret,
+			reason.ComposeHostConfig,
+			reason.ComposeStatefulRecreate,
+			reason.ComposeStatefulRemove,
+			reason.ComposeStatefulScaleDown,
+		}
+		gotCodes := make([]reason.Code, len(typed))
+		for i, r := range typed {
+			gotCodes[i] = r.Code()
+		}
+		if !slices.Equal(gotCodes, wantCodes) {
+			t.Fatalf("typed codes = %v\nwant          %v", gotCodes, wantCodes)
+		}
+		if !slices.Equal(plan.Blockers, blockerTexts(typed)) {
+			t.Fatalf("plan.Blockers != blockerTexts(typed):\ngot  %q\nwant %q", plan.Blockers, blockerTexts(typed))
+		}
+		if proj := buildComposePlan(in); !slices.Equal(proj.Blockers, plan.Blockers) {
+			t.Fatalf("buildComposePlan blockers diverged from checkedComposePlan")
+		}
+		if bad := statefulBlocker("db", "app", "drop"); bad != reason.Fixed(reason.ComposePlanFailed) {
+			t.Fatalf("statefulBlocker unknown action = %+v, want ComposePlanFailed", bad)
+		}
+	})
+
+	t.Run("competing port and privileged blockers keep port first across plan, events, and operation", func(t *testing.T) {
+		const competingConfig = `{"services":{"web":{"image":"alpine:3.20","privileged":true,"ports":[{"published":"8080","host_ip":"0.0.0.0"}]}}}`
+		const competingHash = "web hash-0000000000000001\n"
+		runner := &fakeCompose{config: competingConfig, hashes: competingHash}
+		c, s := composeController(t, runner, newComposeDocker())
+
+		req := composeReq("competing", composeFileOne, composeApp(false))
+		wantPort := reason.ComposePort("web", "8080")
+		wantPriv := reason.ComposePrivileged("web")
+		wantBlockers := []string{wantPort.Text(), wantPriv.Text()}
+
+		// Dry run previews exact blocker order and admits no operation.
+		dry := req
+		dry.DryRun = true
+		plan, err := c.Plan(t.Context(), Actor{ID: "ci"}, dry)
+		if err != nil || plan.Compose == nil || !slices.Equal(plan.Compose.Blockers, wantBlockers) {
+			t.Fatalf("dry run plan = %+v, err = %v; want blockers %q", plan.Compose, err, wantBlockers)
+		}
+		if hist, err := s.DeployHistory(t.Context(), "db"); err != nil || len(hist) != 0 {
+			t.Fatalf("dry run recorded history: %+v, %v", hist, err)
+		}
+
+		// Real deploy through Controller emits both blocked events in order and fails with typed first blocker.
+		op, _, err := c.Admit(t.Context(), Actor{ID: "ci"}, req)
+		if err != nil {
+			t.Fatalf("Admit: %v", err)
+		}
+		if err := c.Drain(t.Context()); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		if runner.upRuns() != 0 {
+			t.Fatalf("blocked plan ran compose up %d times", runner.upRuns())
+		}
+		got, err := s.Operation(t.Context(), op.ID)
+		if err != nil {
+			t.Fatalf("Operation: %v", err)
+		}
+		if got.State != "failed" || got.Err != wantPort.Text() || got.Reason != wantPort.Text() {
+			t.Fatalf("operation = state:%q err:%q reason:%q, want failed %q", got.State, got.Err, got.Reason, wantPort.Text())
+		}
+		if got.Public.Category().Code() != reason.ComposePublicPort || got.Public.Reason().Code() != reason.ComposePublicPort {
+			t.Fatalf("operation Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.ComposePublicPort, reason.ComposePublicPort)
+		}
+
+		events, err := s.EventsAfter(t.Context(), op.ID, 0, 100)
+		if err != nil {
+			t.Fatalf("EventsAfter: %v", err)
+		}
+		var blocked []string
+		for _, ev := range events {
+			if ev.Kind == "blocked" {
+				var re api.ReasonEvent
+				if err := json.Unmarshal(ev.Data, &re); err != nil {
+					t.Fatalf("unmarshal blocked event: %v", err)
+				}
+				blocked = append(blocked, re.Reason)
+			}
+		}
+		if !slices.Equal(blocked, wantBlockers) {
+			t.Fatalf("blocked events = %q, want %q", blocked, wantBlockers)
+		}
+	})
+}

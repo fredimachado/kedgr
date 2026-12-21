@@ -466,24 +466,24 @@ func (in composeInputs) guarded() bool {
 
 // PortBlocker describes an explicitly published port bound to all interfaces.
 func PortBlocker(service, port string) string {
-	return fmt.Sprintf("service %s publishes port %s on all interfaces; bind it to a private address", service, port)
+	return reason.ComposePort(service, port).Text()
 }
 
 // BuildBlocker describes a service that builds an image.
 func BuildBlocker(service string) string {
-	return fmt.Sprintf("service %s builds an image; Compose apps deploy images only", service)
+	return reason.ComposeBuild(service).Text()
 }
 
-func bindBlocker(service string) string {
-	return fmt.Sprintf("service %s binds a path inside the server's Compose directory; use a named volume or a path outside it", service)
+func bindBlocker(service string) reason.Reason {
+	return reason.ComposeBindInRoot(service)
 }
 
-func deviceBlocker(volume string) string {
-	return fmt.Sprintf("volume %s binds a path inside the server's Compose directory; use a named volume or a path outside it", volume)
+func deviceBlocker(volume string) reason.Reason {
+	return reason.ComposeVolumeBindInRoot(volume)
 }
 
-func existingDeviceBlocker(volume string) string {
-	return fmt.Sprintf("volume %s binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first", volume)
+func existingDeviceBlocker(volume string) reason.Reason {
+	return reason.ComposeExistingVolumeBindInRoot(volume)
 }
 
 // insideComposeRoot reports whether path is relative, or is root itself or lies under it.
@@ -525,17 +525,37 @@ func hasBindOption(o string) bool {
 	return false
 }
 
-func statefulBlocker(app, service, action string) string {
-	verb := "recreate"
-	if action == "remove" {
-		verb = "remove"
+func statefulBlocker(app, service, action string) reason.Reason {
+	switch action {
+	case "recreate":
+		return reason.StatefulRecreate(app, service)
+	case "remove":
+		return reason.StatefulRemove(app, service)
+	default:
+		return reason.Fixed(reason.ComposePlanFailed)
 	}
-	return fmt.Sprintf("stateful app %s would %s %s; deploy with --allow-recreate and an admin token", app, verb, service)
 }
 
-// buildComposePlan compares the configured services and volumes with what exists and lists the blockers. It makes no
-// calls, so it is the same whether the plan is a dry run or a deploy.
+func blockerTexts(blockers []reason.Reason) []string {
+	if len(blockers) == 0 {
+		return nil
+	}
+	out := make([]string, len(blockers))
+	for i, b := range blockers {
+		out[i] = b.Text()
+	}
+	return out
+}
+
+// buildComposePlan projects checkedComposePlan to the public ComposePlan for callers that only need the plan.
 func buildComposePlan(in composeInputs) ComposePlan {
+	plan, _ := checkedComposePlan(in)
+	return plan
+}
+
+// checkedComposePlan compares the configured services and volumes with what exists and lists the typed blockers in
+// display order. It makes no calls, so it is the same whether the plan is a dry run or a deploy.
+func checkedComposePlan(in composeInputs) (ComposePlan, []reason.Reason) {
 	plan := ComposePlan{Project: in.Project, Services: []ComposeService{}, Volumes: []ComposeVolume{}}
 	byService := map[string][]engine.ComposeContainer{}
 	orphans := map[string]bool{}
@@ -549,16 +569,16 @@ func buildComposePlan(in composeInputs) ComposePlan {
 			orphans[ctr.Service] = true
 		}
 	}
-	var blockers []string
+	var blockers []reason.Reason
 	actions := map[string]string{}
 	for _, name := range sortedKeys(in.Config.Services) {
 		svc := in.Config.Services[name]
 		if len(svc.Build) > 0 && string(svc.Build) != "null" {
-			blockers = append(blockers, BuildBlocker(name))
+			blockers = append(blockers, reason.ComposeBuild(name))
 		}
 		for _, p := range svc.Ports {
 			if p.Published != "" && (p.HostIP == "" || p.HostIP == "0.0.0.0" || p.HostIP == "::") {
-				blockers = append(blockers, PortBlocker(name, p.Published))
+				blockers = append(blockers, reason.ComposePort(name, p.Published))
 				break
 			}
 		}
@@ -650,7 +670,7 @@ func buildComposePlan(in composeInputs) ComposePlan {
 		for _, key := range sortedKeys(in.Config.Volumes) {
 			v := in.Config.Volumes[key]
 			if (v.Driver != "" && v.Driver != "local") || len(v.DriverOpts) > 0 || in.HostVolumes[key] {
-				blockers = append(blockers, fmt.Sprintf("volume %s uses a host-access driver%s", key, hostAccessSuffix))
+				blockers = append(blockers, reason.ComposeHostAccessVolume(key))
 			}
 		}
 		for _, name := range sortedKeys(in.Config.Services) {
@@ -670,26 +690,31 @@ func buildComposePlan(in composeInputs) ComposePlan {
 			}
 		}
 	}
-	plan.Blockers = blockers
-	return plan
+	plan.Blockers = blockerTexts(blockers)
+	return plan, blockers
 }
-
-// hostAccessSuffix ends the refusal for a setting that reaches the host. Only an administrator's token may deploy it.
-const hostAccessSuffix = "; deploy it with an admin token"
 
 // hostAccessBlockers lists what one service reaches on the host: privileged mode, host namespaces, added capabilities,
 // host devices, relaxed security options, host bind mounts, env_file, and secrets or configs read from host files.
-func hostAccessBlockers(name string, svc composeConfigService, cfg composeConfigFile) []string {
-	var out []string
+func hostAccessBlockers(name string, svc composeConfigService, cfg composeConfigFile) []reason.Reason {
+	var out []reason.Reason
 	if svc.Privileged {
-		out = append(out, fmt.Sprintf("service %s runs privileged%s", name, hostAccessSuffix))
+		out = append(out, reason.ComposePrivileged(name))
 	}
-	namespaces := []struct{ label, mode string }{
-		{"network", svc.NetworkMode}, {"pid", svc.Pid}, {"ipc", svc.Ipc}, {"uts", svc.Uts}, {"user", svc.UsernsMode}, {"cgroup", svc.Cgroup},
+	namespaces := []struct {
+		mode string
+		make func(string) reason.Reason
+	}{
+		{svc.NetworkMode, reason.ComposeHostNetwork},
+		{svc.Pid, reason.ComposeHostPID},
+		{svc.Ipc, reason.ComposeHostIPC},
+		{svc.Uts, reason.ComposeHostUTS},
+		{svc.UsernsMode, reason.ComposeHostUser},
+		{svc.Cgroup, reason.ComposeHostCgroup},
 	}
 	for _, ns := range namespaces {
 		if ns.mode == "host" {
-			out = append(out, fmt.Sprintf("service %s uses the host %s namespace%s", name, ns.label, hostAccessSuffix))
+			out = append(out, ns.make(name))
 		}
 	}
 	// A namespace or volume shared with a container outside the project shares that container's resources. Only a
@@ -705,33 +730,33 @@ func hostAccessBlockers(name string, svc composeConfigService, cfg composeConfig
 		}
 	}
 	if len(svc.CapAdd) > 0 {
-		out = append(out, fmt.Sprintf("service %s adds capabilities%s", name, hostAccessSuffix))
+		out = append(out, reason.ComposeCapAdd(name))
 	}
 	if nonEmptyJSON(svc.Devices) || len(svc.DeviceCgroupRules) > 0 {
-		out = append(out, fmt.Sprintf("service %s maps host devices%s", name, hostAccessSuffix))
+		out = append(out, reason.ComposeHostDevices(name))
 	}
 	for _, opt := range svc.SecurityOpt {
 		if relaxesSecurity(opt) {
-			out = append(out, fmt.Sprintf("service %s relaxes security options%s", name, hostAccessSuffix))
+			out = append(out, reason.ComposeRelaxedSecurity(name))
 			break
 		}
 	}
 	for _, m := range svc.Volumes {
 		if m.Type == "bind" {
-			out = append(out, fmt.Sprintf("service %s mounts host path %s%s", name, safePath(m.Source), hostAccessSuffix))
+			out = append(out, reason.ComposeHostPath(name, safePath(m.Source)))
 		}
 	}
 	if nonEmptyJSON(svc.EnvFile) {
-		out = append(out, fmt.Sprintf("service %s reads an env_file from the host%s", name, hostAccessSuffix))
+		out = append(out, reason.ComposeEnvFile(name))
 	}
 	for _, ref := range svc.Secrets {
 		if cfg.Secrets[ref.Source].File != "" {
-			out = append(out, fmt.Sprintf("service %s reads a host file through secret %s%s", name, ref.Source, hostAccessSuffix))
+			out = append(out, reason.ComposeHostSecretFile(name, ref.Source))
 		}
 	}
 	for _, ref := range svc.Configs {
 		if cfg.Configs[ref.Source].File != "" {
-			out = append(out, fmt.Sprintf("service %s reads a host file through config %s%s", name, ref.Source, hostAccessSuffix))
+			out = append(out, reason.ComposeHostConfigFile(name, ref.Source))
 		}
 	}
 	return out
@@ -768,8 +793,8 @@ func sharedContainer(ref string) (string, bool) {
 
 // sharesContainerBlocker refuses a service that shares a container outside the project. The name is shown only when
 // it is safe to show.
-func sharesContainerBlocker(service, container string) string {
-	return fmt.Sprintf("service %s shares container %s%s", service, safePath(container), hostAccessSuffix)
+func sharesContainerBlocker(service, container string) reason.Reason {
+	return reason.ComposeSharesContainer(service, safePath(container))
 }
 
 // nonEmptyJSON reports whether a list or object in a Compose config holds anything.
@@ -1016,7 +1041,8 @@ func (c *Controller) composePlanIn(ctx context.Context, dir string, actor Actor,
 			in.Only[name] = true
 		}
 	}
-	return composeChecked{Plan: buildComposePlan(in), Guarded: in.guarded() && !in.Adopt, Config: cfg, Hashes: hashes, Containers: containers, Site: site}, nil
+	plan, blockers := checkedComposePlan(in)
+	return composeChecked{Plan: plan, Blockers: blockers, Guarded: in.guarded() && !in.Adopt, Config: cfg, Hashes: hashes, Containers: containers, Site: site}, nil
 }
 
 // planCompose plans a Compose deploy or adoption without changing anything. Blockers are part of the plan.
@@ -1255,11 +1281,11 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		return failPreflight(stepComposePlan, err)
 	}
 	plan := checked.Plan
-	for _, b := range plan.Blockers {
-		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonEvent(b)}) //nolint:errcheck // The first blocker determines the refusal.
+	for _, b := range checked.Blockers {
+		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonEvent(b.Text())}) //nolint:errcheck // The first blocker determines the refusal.
 	}
-	if len(plan.Blockers) > 0 {
-		return failPreflight(stepComposeBlockers, Refusal(plan.Blockers[0]))
+	if len(checked.Blockers) > 0 {
+		return failPreflight(stepComposeBlockers, checked.Blockers[0])
 	}
 	if req.Adopt {
 		if first := firstDifference(plan); first != "" {

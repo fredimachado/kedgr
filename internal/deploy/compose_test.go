@@ -1154,18 +1154,33 @@ func TestSharedContainerReferences(t *testing.T) {
 }
 
 func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
+	for _, tc := range []struct {
+		r    reason.Reason
+		code reason.Code
+	}{
+		{reason.ComposePort("database", "8080"), reason.ComposePublicPort},
+		{reason.ComposePort("database", "8000-8010"), reason.ComposePublicPort},
+		{reason.ComposeBuild("worker-1"), reason.ComposeBuildRefused},
+		{bindBlocker("binder"), reason.ComposeBindRoot},
+		{deviceBlocker("data"), reason.ComposeVolumeBindRoot},
+		{deviceBlocker("_data"), reason.ComposeVolumeBindRoot},
+		{deviceBlocker(".data"), reason.ComposeVolumeBindRoot},
+		{deviceBlocker("-data"), reason.ComposeVolumeBindRoot},
+		{existingDeviceBlocker("shop-test-db_data"), reason.ComposeExistingVolumeBindRoot},
+		{statefulBlocker("db", "database", "recreate"), reason.ComposeStatefulRecreate},
+		{statefulBlocker("db", "retired", "remove"), reason.ComposeStatefulRemove},
+	} {
+		if tc.r.Code() != tc.code {
+			t.Errorf("%q code = %q, want %q", tc.r.Text(), tc.r.Code(), tc.code)
+		}
+		if !PublicMessage(tc.r.Text()) {
+			t.Errorf("not public: %q", tc.r.Text())
+		}
+	}
 	for _, text := range []string{
 		PortBlocker("database", "8080"),
 		PortBlocker("database", "8000-8010"),
 		BuildBlocker("worker-1"),
-		bindBlocker("binder"),
-		deviceBlocker("data"),
-		deviceBlocker("_data"),
-		deviceBlocker(".data"),
-		deviceBlocker("-data"),
-		existingDeviceBlocker("shop-test-db_data"),
-		statefulBlocker("db", "database", "recreate"),
-		statefulBlocker("db", "retired", "remove"),
 		"adoption would change service database; align the manifest first",
 		"adoption would change volume shop-test-db_data; align the manifest first",
 		string(errAllowRecreateAdmin),
@@ -1191,6 +1206,15 @@ func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
 			t.Errorf("not public: %q", text)
 		}
 	}
+	for _, invalid := range []reason.Reason{
+		deviceBlocker("bad key"),
+		existingDeviceBlocker("-bad"),
+		existingDeviceBlocker("bad name"),
+	} {
+		if invalid != reason.Fixed(reason.ComposePlanFailed) {
+			t.Errorf("invalid operand produced %+v, want ComposePlanFailed", invalid)
+		}
+	}
 	for _, text := range []string{
 		"workload secret unavailable",
 		"registry credential unavailable",
@@ -1202,11 +1226,11 @@ func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
 		"service web shares container data-store",
 		"no running container for db/post gres",
 		"no running container for DB",
-		deviceBlocker("bad key"),
-		deviceBlocker("data") + " extra",
-		existingDeviceBlocker("-bad"),
-		existingDeviceBlocker("bad name"),
-		existingDeviceBlocker("shop-test-db_data") + " extra",
+		"volume bad key binds a path inside the server's Compose directory; use a named volume or a path outside it",
+		deviceBlocker("data").Text() + " extra",
+		"volume -bad binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first",
+		"volume bad name binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first",
+		existingDeviceBlocker("shop-test-db_data").Text() + " extra",
 	} {
 		if PublicMessage(text) {
 			t.Errorf("public: %q", text)

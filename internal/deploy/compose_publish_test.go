@@ -21,6 +21,7 @@ import (
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -830,5 +831,18 @@ func TestComposeOutsideChecks(t *testing.T) {
 	events := verifyEvents(t, p.store, op.ID)
 	if len(events) != 1 || events[0].Check != "outside" || events[0].Status != "warn" || events[0].Role != "web" {
 		t.Fatalf("events %+v", events)
+	}
+
+	// A blocked Compose plan refuses before publishCheck with the typed blocker code and never touches Cloudflare.
+	bp := newComposePublish(t, false, webHostname)
+	bp.seedIngress(false)
+	bp.runner.config = strings.ReplaceAll(hostnameConfig, `"image":"alpine:3.20"`, `"image":"alpine:3.20","ports":[{"published":"8080","host_ip":"0.0.0.0"}]`)
+	blockedOp := bp.deploy("blocked-publish")
+	wantPort := reason.ComposePort("web", "8080")
+	if blockedOp.State != "failed" || blockedOp.Err != wantPort.Text() || blockedOp.Reason != wantPort.Text() || blockedOp.Public.Category().Code() != reason.ComposePublicPort {
+		t.Fatalf("blocked publish op = %+v, want failed %q (%q)", blockedOp, wantPort.Text(), reason.ComposePublicPort)
+	}
+	if bp.runner.upRuns() != 0 {
+		t.Fatalf("blocked publish ran compose up %d times", bp.runner.upRuns())
 	}
 }

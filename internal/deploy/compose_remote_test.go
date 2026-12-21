@@ -225,8 +225,8 @@ func TestRemoteComposeRelativeDeviceAndFileSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(plan.Compose.Blockers, []string{deviceBlocker("data")}) {
-		t.Fatalf("unchanged relative device on b: blockers %q, want [%q]", plan.Compose.Blockers, deviceBlocker("data"))
+	if !slices.Equal(plan.Compose.Blockers, []string{deviceBlocker("data").Text()}) {
+		t.Fatalf("unchanged relative device on b: blockers %q, want [%q]", plan.Compose.Blockers, deviceBlocker("data").Text())
 	}
 	runner.mu.Lock()
 	device = "y"
@@ -234,7 +234,7 @@ func TestRemoteComposeRelativeDeviceAndFileSecret(t *testing.T) {
 	if plan, err = c.Plan(context.Background(), admin, composeReq("moved", composeFileOne, m)); err != nil {
 		t.Fatal(err)
 	}
-	wantChanged := []string{deviceBlocker("data"), composeVolumeBlocker("data")}
+	wantChanged := []string{deviceBlocker("data").Text(), composeVolumeBlocker("data").Text()}
 	if !slices.Equal(plan.Compose.Blockers, wantChanged) {
 		t.Fatalf("changed relative device on b: blockers %q, want %q", plan.Compose.Blockers, wantChanged)
 	}
@@ -643,14 +643,14 @@ func TestRemoteComposeRelativeServiceBindIsBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(plan.Compose.Blockers, bindBlocker("database")) {
-		t.Fatalf("a relative bind on b: blockers %q, want %q", plan.Compose.Blockers, bindBlocker("database"))
+	if !slices.Contains(plan.Compose.Blockers, bindBlocker("database").Text()) {
+		t.Fatalf("a relative bind on b: blockers %q, want %q", plan.Compose.Blockers, bindBlocker("database").Text())
 	}
 	// The refusal names no machine it cannot know the operator means: the bind is inside the Compose directory of the
 	// server the app runs on, here b, and the whole text is public (4d review r2 F5).
 	const want = "service database binds a path inside the server's Compose directory; use a named volume or a path outside it"
-	if got := bindBlocker("database"); got != want || !PublicMessage(got) {
-		t.Errorf("the bind refusal %q, public %t; want %q, public", got, PublicMessage(got), want)
+	if got := bindBlocker("database"); got.Text() != want || got.Code() != reason.ComposeBindRoot || !PublicMessage(got.Text()) {
+		t.Errorf("the bind refusal %q, code %q, public %t; want %q, public", got.Text(), got.Code(), PublicMessage(got.Text()), want)
 	}
 	op, _, err := admit(t, c, context.Background(), admin, composeReq("deploy", composeFileOne, m))
 	if err == nil {
@@ -678,8 +678,8 @@ func TestComposeBindInsideTheAgentsRootIsBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(plan.Compose.Blockers, bindBlocker("database")) {
-		t.Fatalf("a bind in the agent's Compose root: blockers %q, want %q", plan.Compose.Blockers, bindBlocker("database"))
+	if !slices.Contains(plan.Compose.Blockers, bindBlocker("database").Text()) {
+		t.Fatalf("a bind in the agent's Compose root: blockers %q, want %q", plan.Compose.Blockers, bindBlocker("database").Text())
 	}
 }
 
@@ -700,11 +700,11 @@ func TestRemoteComposeRelativeVolumeDeviceIsBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(plan.Compose.Blockers, deviceBlocker("data")) {
-		t.Fatalf("a relative volume device on b: blockers %q, want %q", plan.Compose.Blockers, deviceBlocker("data"))
+	if !slices.Contains(plan.Compose.Blockers, deviceBlocker("data").Text()) {
+		t.Fatalf("a relative volume device on b: blockers %q, want %q", plan.Compose.Blockers, deviceBlocker("data").Text())
 	}
-	if got := deviceBlocker("data"); got != want || !PublicMessage(got) {
-		t.Errorf("the volume device refusal %q, public %t; want %q, public", got, PublicMessage(got), want)
+	if got := deviceBlocker("data"); got.Text() != want || got.Code() != reason.ComposeVolumeBindRoot || !PublicMessage(got.Text()) {
+		t.Errorf("the volume device refusal %q, code %q, public %t; want %q, public", got.Text(), got.Code(), PublicMessage(got.Text()), want)
 	}
 	op, _, err := admit(t, c, context.Background(), admin, composeReq("deploy", composeFileOne, m))
 	if err == nil {
@@ -741,7 +741,7 @@ func TestRemoteComposeExistingBindVolumeBlocksSwitchToNewVolume(t *testing.T) {
 	}
 	hs.by["b"] = b
 	admin := Actor{ID: "admin", Admin: true}
-	want := existingDeviceBlocker("shop-test-db_data")
+	want := existingDeviceBlocker("shop-test-db_data").Text()
 	plan, err := c.Plan(context.Background(), admin, composeReq("switch-vol", composeFileOne, m))
 	if err != nil {
 		t.Fatal(err)

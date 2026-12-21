@@ -151,7 +151,7 @@ func TestFailedImageOperationHasReason(t *testing.T) {
 	}{
 		{"keep version resolution", "keep_version and version are exclusive", reason.KeepVersionExclude, reason.KeepVersionExclude, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.KeepVersion = true }},
 		{"rollback release", "rollback release unavailable", reason.RollbackNoEarlierRelease, reason.RollbackRelease, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.Kind = "rollback" }},
-		{"stateful designation", statefulDropBlocker("web"), reason.DeployStatefulStayCompose, reason.DeployStatefulStayCompose, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"stateful designation", statefulDropBlocker("web").Text(), reason.DeployStatefulStayCompose, reason.DeployStatefulStayCompose, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			old := failureProbeRequest()
 			app := old.Manifest.Apps["web"]
 			app.Kind = "compose"
@@ -274,6 +274,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 				c, _ := composeControllerWithStore(t, runner, newComposeDocker(), openStoreAt(t, dir))
 				req := composeReq("probe", composeFileOne, composeApp(false))
 				want := "compose configuration invalid"
+				var wantCode reason.Code
 				switch fault {
 				case "manifest":
 					req.Manifest.Project = "INVALID"
@@ -291,6 +292,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 					app.Env.Secret = []manifest.SecretVar{{Var: "MISSING", Secret: "MISSING"}}
 					req.Manifest.Apps["db"] = app
 					want = "secret MISSING is not set"
+					wantCode = reason.WorkloadSecretAbsent
 				case "registry":
 					req.Manifest.Registries = map[string]manifest.Registry{"registry.example": {Username: "robot", PasswordSecret: "MISSING"}}
 					want = string(errComposeRegistry)
@@ -306,6 +308,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 				case "blocker":
 					runner.config = strings.ReplaceAll(configOne, "127.0.0.1", "0.0.0.0")
 					want = PortBlocker("database", "18080")
+					wantCode = reason.ComposePublicPort
 				case "adoption":
 					req.Adopt = true
 					want = "adoption would change service database; align the manifest first"
@@ -366,7 +369,11 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 						want = string(errScaleCompose)
 					}
 				}
-				requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), want)
+				got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+				requireFailureReason(t, c, got, want)
+				if wantCode != "" && (got.Public.Category().Code() != wantCode || got.Public.Reason().Code() != wantCode) {
+					t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), wantCode, wantCode)
+				}
 			})
 		})
 	}

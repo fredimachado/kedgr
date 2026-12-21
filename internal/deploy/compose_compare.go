@@ -3,13 +3,13 @@ package deploy
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"sort"
 	"strings"
 
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 
 	"github.com/containerd/platforms"
 )
@@ -285,8 +285,8 @@ func containsAll(have, want []string) bool {
 	return true
 }
 
-func statefulScaleBlocker(app, service string, from, to int) string {
-	return fmt.Sprintf("stateful app %s would scale %s down from %d to %d containers; deploy with --allow-recreate and an admin token", app, service, from, to)
+func statefulScaleBlocker(app, service string, from, to int) reason.Reason {
+	return reason.StatefulScaleDown(app, service, from, to)
 }
 
 // errComposeGuard fails a guarded up whose result differs from what Compose was told to keep.
@@ -295,6 +295,7 @@ const errComposeGuard Refusal = "Compose could not apply the change without repl
 // composeChecked is what composePlanIn read and decided: the public plan, and what a guarded up is checked against.
 type composeChecked struct {
 	Plan       ComposePlan
+	Blockers   []reason.Reason
 	Guarded    bool                      // composeInputs.guarded() && !Adopt: up must not replace or remove a container
 	Config     composeConfigFile         // the staged file's configuration, to read the expectations again after up
 	Hashes     map[string]string         // service -> config hash the staged file asks for, references resolved by composeRefHashes when it could
