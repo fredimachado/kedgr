@@ -65,7 +65,7 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 	ctx = withHostScope(ctx)
 	sr, err := c.schemaRevertPlan(ctx, req)
 	if err != nil {
-		return failureAt(stepRollbackMigration, refusalOr(err, reason.Fixed(reason.SchemaRevertUnavailable)))
+		return failedAt(stepRollbackMigration, refusalOr(err, reason.Fixed(reason.SchemaRevertUnavailable)))
 	}
 	// The image rollback is resolved and checked against the stateful designation and the cluster's placement before
 	// anything is reserved or pulled, so a refused revert changes neither Docker nor the record of acquired images.
@@ -75,34 +75,34 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 		imgReq.RevertSchema = false
 		imgReq.TargetRelease = sr.Image.ID
 		if resolved, err = c.rollbackRequest(ctx, imgReq); err != nil {
-			return failureAt(stepRollbackRelease, reason.Fixed(reason.RollbackNoEarlierRelease))
+			return failedAt(stepRollbackRelease, reason.Fixed(reason.RollbackNoEarlierRelease))
 		}
 		resolved.Kind = "deploy"
 		if err = c.refuseStatefulDrop(ctx, resolved); err != nil {
 			c.recordPreflight(ctx, op.ID, "stateful designation", err)
-			return failureAt(stepRollbackStateful, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
+			return failedAt(stepRollbackStateful, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		}
 		// The rollback runs no command: the revert commands run from the migration's release, checked below.
 		if err = c.checkPlacement(ctx, resolved.Manifest, []string{resolved.App}, false); err != nil {
 			c.recordPreflight(ctx, op.ID, "placement", err)
-			return failureAt(stepRollbackPlacement, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
+			return failedAt(stepRollbackPlacement, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		}
 		if err = c.checkRoleModes(ctx, resolved); err != nil {
 			c.recordPreflight(ctx, op.ID, "role mode", err)
 			if r := modeRefusal(err); !r.IsZero() {
-				return failureAt(stepRollbackMode, r)
+				return failedAt(stepRollbackMode, r)
 			}
-			return failureAt(stepRollbackMode, reason.Fixed(reason.DeployPreflightFailed))
+			return failedAt(stepRollbackMode, reason.Fixed(reason.DeployPreflightFailed))
 		}
 	}
 	if err = c.checkCommandPlacement(ctx, sr.Prepared.Request.Manifest, sr.Prepared.Request.App); err != nil {
 		c.recordPreflight(ctx, op.ID, "placement", err)
-		return failureAt(stepRollbackCommandPlacement, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
+		return failedAt(stepRollbackCommandPlacement, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 	}
 	if c.Reserve != nil {
 		claims, err := c.reserveNames(ctx, req)
 		if err != nil {
-			return failedWith(stepRollbackReservation, err)
+			return failedAt(stepRollbackReservation, refusalOr(err, errComposeFailed))
 		}
 		defer func() {
 			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -113,7 +113,7 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 	// The revert image may have been pruned since the migration ran; check it before the service changes.
 	// The revert commands have no role: they run where the app's own placement says.
 	if _, failure, err := c.ensureImage(ctx, sr.Prepared, []manifest.Where{sr.Prepared.Request.Manifest.RoleWhere(sr.Prepared.Request.App, "")}); err != nil {
-		return failureAt(stepRollbackImage, refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed)))
+		return failedAt(stepRollbackImage, refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed)))
 	}
 	out := state.Outcome{State: "succeeded"}
 	if sr.Image != nil {
@@ -131,14 +131,14 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 		// Recovery owns the rest: it stops any revert container still running, then finishes the operation.
 		return state.Outcome{State: "recovery_required", Err: "schema revert outcome uncertain", SchemaBefore: before, SchemaAfter: after, Reason: c.recordOneOffFailure(ctx, op.ID, err).Text()}
 	case errors.Is(err, errRevertMismatch):
-		out = failureOutcomeAt(stepRollbackTarget, reason.Fixed(reason.SchemaRevertTargetMismatch), out)
+		out = failedOutcomeAt(stepRollbackTarget, reason.Fixed(reason.SchemaRevertTargetMismatch), out)
 	default:
 		evidence := c.recordOneOffFailure(ctx, op.ID, err)
 		cat := reason.Fixed(reason.SchemaRevertFailed)
 		if !evidence.IsZero() && evidence.Evidence() {
 			out.Public = reason.RecordOf(cat, evidence)
 		}
-		out = failureOutcomeAt(stepRollbackCommand, cat, out)
+		out = failedOutcomeAt(stepRollbackCommand, cat, out)
 	}
 	return out
 }

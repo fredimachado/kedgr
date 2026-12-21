@@ -30,32 +30,25 @@ func TestFailureStepReasonsArePublic(t *testing.T) {
 		seenCode[r.Code()] = true
 
 		// Typed constructor with zero category falls back to OperationFailed and keeps the step.
-		typed := failureAt(step, reason.Reason{})
+		typed := failedAt(step, reason.Reason{})
 		if typed.State != "failed" || typed.Public.Category() != reason.Fixed(reason.OperationFailed) || typed.Public.Reason() != r {
-			t.Errorf("step %d: typed failureAt(zero) = %+v", step, typed)
+			t.Errorf("step %d: typed failedAt(zero) = %+v", step, typed)
 		}
 		if typed.Err != reason.Fixed(reason.OperationFailed).Text() || typed.Reason != r.Text() {
 			t.Errorf("step %d: rendered strings err=%q reason=%q disagree with Public %+v", step, typed.Err, typed.Reason, typed.Public)
 		}
-
-		// Transitional string constructor keeps exact existing text.
-		out := failedAt(step, "private Docker or SQLite detail")
-		// The agent's safeReason accepts at most 300 bytes of printable ASCII.
-		if out.State != "failed" || out.Reason == "" || !safeReasonOK(out.Reason) || !strings.Contains(out.Reason, "failed") || !strings.Contains(out.Reason, ": ") || strings.Contains(out.Reason, "private") {
-			t.Errorf("step %d: invalid public failure %+v", step, out)
+		if !safeReasonOK(typed.Reason) || !strings.Contains(typed.Reason, "failed") || !strings.Contains(typed.Reason, ": ") {
+			t.Errorf("step %d: invalid public failure %+v", step, typed)
 		}
-		if out.Reason != r.Text() {
-			t.Errorf("step %d: legacy reason %q != typed step %q", step, out.Reason, r.Text())
+		if seenText[typed.Reason] {
+			t.Errorf("duplicate failure step %q", typed.Reason)
 		}
-		if seenText[out.Reason] {
-			t.Errorf("duplicate failure step %q", out.Reason)
-		}
-		seenText[out.Reason] = true
+		seenText[typed.Reason] = true
 	}
 
 	// Out-of-range steps cannot panic or yield a zero reason.
 	for _, invalid := range []failureStep{failureStepCount, failureStepCount + 100} {
-		got := failureAt(invalid, reason.Reason{})
+		got := failedAt(invalid, reason.Reason{})
 		wantStep := reason.Fixed(reason.OperationDispatch)
 		if got.State != "failed" || got.Public.Category() != reason.Fixed(reason.OperationFailed) || got.Public.Reason() != wantStep || got.Reason != wantStep.Text() {
 			t.Errorf("invalid step %d: got %+v, want fallback step %+v", invalid, got, wantStep)
@@ -91,7 +84,7 @@ func TestFailureAnnotationPreservesVerifiedOutcome(t *testing.T) {
 			want.Public = wantRec
 			want.Err = wantRec.Category().Text()
 			want.Reason = wantRec.Reason().Text()
-			if got := failureOutcomeAt(stepDeployPublish, tc.category, before); !reflect.DeepEqual(got, want) {
+			if got := failedOutcomeAt(stepDeployPublish, tc.category, before); !reflect.DeepEqual(got, want) {
 				t.Fatalf("typed failure changed verified deployment data: got %+v, want %+v", got, want)
 			}
 		})
@@ -102,37 +95,18 @@ func TestFailureAnnotationPreservesVerifiedOutcome(t *testing.T) {
 		Err:    "secret LATE_DB is not set",
 		Reason: "role web: task exited with code 1",
 	}
-	gotFromStrings := failureOutcomeAt(stepDeployPublish, reason.Reason{}, stringOnly)
+	gotFromStrings := failedOutcomeAt(stepDeployPublish, reason.Reason{}, stringOnly)
 	wantFallback := reason.RecordOf(reason.Fixed(reason.OperationFailed), reason.Fixed(reason.DeployPublish))
 	if gotFromStrings.Public != wantFallback || gotFromStrings.Err != wantFallback.Category().Text() || gotFromStrings.Reason != wantFallback.Reason().Text() {
-		t.Fatalf("failureOutcomeAt derived Public from string fields: got %+v, want %+v", gotFromStrings, wantFallback)
+		t.Fatalf("failedOutcomeAt derived Public from string fields: got %+v, want %+v", gotFromStrings, wantFallback)
 	}
 
-	gotTypedFresh := failureAt(stepDeployPrepare, reason.Fixed(reason.OperationFailed))
+	gotTypedFresh := failedAt(stepDeployPrepare, reason.Fixed(reason.OperationFailed))
 	if gotTypedFresh.Release != nil || gotTypedFresh.Settings != nil || gotTypedFresh.Protected || gotTypedFresh.SchemaBefore != "" || gotTypedFresh.SchemaAfter != "" {
 		t.Fatalf("fresh typed failure carries deployment data: %+v", gotTypedFresh)
 	}
 
-	// Legacy transitional constructor retains its verified-outcome preservation.
-	for _, r := range []string{"", "role web: task exited with code 1"} {
-		t.Run("legacy/"+r, func(t *testing.T) {
-			before := state.Outcome{
-				State: "succeeded", Reason: r, Protected: true,
-				Release:  &state.Release{App: "web", Digest: "verified"},
-				Settings: &state.Settings{}, SchemaBefore: "v1", SchemaAfter: "v2",
-				Event: json.RawMessage(`{"state":"succeeded"}`),
-			}
-			want := before
-			want.State, want.Err = "failed", "ingress publish failed"
-			if want.Reason == "" {
-				want.Reason = "deploy failed after the rollout: ingress publishing"
-			}
-			if got := failedOutcomeAt(stepDeployPublish, want.Err, before); !reflect.DeepEqual(got, want) {
-				t.Fatalf("failure changed verified deployment data: got %+v, want %+v", got, want)
-			}
-		})
-	}
-	got := failedAt(stepDeployPrepare, "deployment preflight failed")
+	got := failedAt(stepDeployPrepare, reason.Fixed(reason.DeployPreflightFailed))
 	if got.Release != nil || got.Settings != nil || got.Protected || got.SchemaBefore != "" || got.SchemaAfter != "" {
 		t.Fatalf("fresh failure carries deployment data: %+v", got)
 	}
@@ -165,7 +139,7 @@ func TestFailureReasonPrefersActionablePublicError(t *testing.T) {
 		{"16384-char actionable refusal keeps full error and step reason", longSecret, longSecret, stepFixed, longSecret.Text()},
 	} {
 		t.Run("typed/"+tc.name, func(t *testing.T) {
-			out := failureAt(stepDeployRoleSpec, tc.category)
+			out := failedAt(stepDeployRoleSpec, tc.category)
 			if out.State != "failed" {
 				t.Fatalf("state = %q, want failed", out.State)
 			}
@@ -183,7 +157,7 @@ func TestFailureReasonPrefersActionablePublicError(t *testing.T) {
 			}
 
 			// Existing verified evidence wins over both step and actionable category.
-			withEv := failureOutcomeAt(stepDeployRoleSpec, tc.category, state.Outcome{Public: reason.RecordOf(reason.Reason{}, ev)})
+			withEv := failedOutcomeAt(stepDeployRoleSpec, tc.category, state.Outcome{Public: reason.RecordOf(reason.Reason{}, ev)})
 			if withEv.Public.Reason() != ev || withEv.Reason != ev.Text() || withEv.Public.Category() != tc.wantCat || withEv.Err != tc.wantCat.Text() {
 				t.Fatalf("verified evidence overwritten: got %+v", withEv)
 			}
@@ -198,7 +172,7 @@ func TestFailureReasonPrefersActionablePublicError(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out := failureAt(stepDeployPlan, longSecret)
+		out := failedAt(stepDeployPlan, longSecret)
 		if err := s.Finish(ctx, op.ID, out); err != nil {
 			t.Fatalf("Finish rejected long refusal outcome: %v", err)
 		}
@@ -229,38 +203,6 @@ func TestFailureReasonPrefersActionablePublicError(t *testing.T) {
 		t.Run("refusalOr/"+tc.name, func(t *testing.T) {
 			if got := refusalOr(tc.err, tc.fb); got != tc.want {
 				t.Fatalf("refusalOr(%v, %+v) = %+v, want %+v", tc.err, tc.fb, got, tc.want)
-			}
-		})
-	}
-
-	// Transitional legacy constructor tests remain pinned during migration.
-	for _, tc := range []struct{ name, category, want string }{
-		{"missing health check", "role web/worker has no health check; set health on the role or add a HEALTHCHECK to its image", "role web/worker has no health check; set health on the role or add a HEALTHCHECK to its image"},
-		{"fixed actionable refusal", errCloudflareReconnect.Text(), errCloudflareReconnect.Text()},
-		{"retired release", errReleaseRetired.Text(), errReleaseRetired.Text()},
-		{"missing revert command", errNoRevertCommand.Text(), errNoRevertCommand.Text()},
-		{"unpinned source", errSourceNotPinned.Text(), errSourceNotPinned.Text()},
-		{"global adoption", errAdoptGlobalService.Text(), errAdoptGlobalService.Text()},
-		{"zero replica adoption", errAdoptZeroReplicas.Text(), errAdoptZeroReplicas.Text()},
-		{"generic public category", errComposeUp.Text(), stepReason},
-		{"generic public availability", errComposeUnavailable.Text(), stepReason},
-		{"generic ingress category", errIngressPublish.Text(), stepReason},
-		{"generic backup category", "backup credentials unavailable", stepReason},
-		{"generic cancellation category", errCancelled, stepReason},
-		{"paused service", errScaleUpdatePaused.Text(), errScaleUpdatePaused.Text()},
-		{"named server", "server worker1 is unreachable", "server worker1 is unreachable"},
-		{"generic private category", "role preflight failed", stepReason},
-		{"private detail", "Docker response private sentinel", stepReason},
-		{"invalid public pattern", "role web/worker has no health check; set health on the role or add a HEALTHCHECK to its image\nprivate sentinel", stepReason},
-	} {
-		t.Run("legacy/"+tc.name, func(t *testing.T) {
-			out := failedAt(stepDeployRoleSpec, tc.category)
-			if out.Err != tc.category || out.Reason != tc.want {
-				t.Errorf("outcome = %+v, want reason %q", out, tc.want)
-			}
-			existing := state.Outcome{Reason: "role web: task exited with code 1"}
-			if out := failedOutcomeAt(stepDeployRoleSpec, tc.category, existing); out.Reason != existing.Reason {
-				t.Errorf("richer reason overwritten: %+v", out)
 			}
 		})
 	}

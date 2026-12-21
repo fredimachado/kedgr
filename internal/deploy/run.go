@@ -150,14 +150,14 @@ func (c *Controller) planRun(ctx context.Context, actor Actor, req Request) (Pla
 func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor, req Request) (outcome state.Outcome) {
 	ctx = withHostScope(ctx)
 	if !actor.Admin {
-		return failureAt(stepRunAuthorization, errSessionAdmin)
+		return failedAt(stepRunAuthorization, errSessionAdmin)
 	}
 	t, p, reserved, err := c.prepareRun(ctx, req)
 	if err != nil {
 		if r, ok := reason.From(err); ok {
-			return failureAt(stepRunPrepare, r)
+			return failedAt(stepRunPrepare, r)
 		}
-		return failureAt(stepRunPrepare, errRunPrepare)
+		return failedAt(stepRunPrepare, errRunPrepare)
 	}
 	defer func() {
 		capCtx, done := captureContext(ctx)
@@ -167,30 +167,30 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 	h, server, err := c.oneOffHost(ctx, p, t.Role, t.Volumes)
 	if err != nil {
 		if r, ok := reason.From(err); ok {
-			return failureAt(stepRunPlacement, r)
+			return failedAt(stepRunPlacement, r)
 		}
-		return failureAt(stepRunPlacement, errRunPrepare)
+		return failedAt(stepRunPlacement, errRunPrepare)
 	}
 	e, ok := h.(runEngine)
 	if !ok {
-		return failureAt(stepRunCapability, reason.Fixed(reason.OneOffContainersUnavailable))
+		return failedAt(stepRunCapability, reason.Fixed(reason.OneOffContainersUnavailable))
 	}
 	redact, ok := c.redactor(ctx)
 	if !ok {
-		return failureAt(stepRunRedaction, reason.Fixed(reason.SecretRedactionUnavailable))
+		return failedAt(stepRunRedaction, reason.Fixed(reason.SecretRedactionUnavailable))
 	}
 	_, runErr := c.runOneOff(ctx, op.ID, p, oneOff{Ordinal: runOrdinal, Kind: "run", Role: t.Role, Argv: req.Command, Timeout: t.Timeout, Resources: t.Limits, Volumes: t.Volumes, host: h, server: server})
 	container, exit, finished, err := c.runContainer(ctx, op.ID)
 	if err != nil {
 		return state.Outcome{State: "recovery_required", Err: "run journal requires recovery"}
 	}
-	outcome = failureAt(stepRunExecution, errRunNonzero)
+	outcome = failedAt(stepRunExecution, errRunNonzero)
 	switch {
 	case runErr == nil:
 		outcome = state.Outcome{State: "succeeded"}
 	case isCancelled(runErr):
 		// The container was stopped when the cancel was accepted. Its output so far is kept, as for a run that timed out.
-		outcome = failureAt(stepRunExecution, reason.Fixed(reason.OperationCancelled))
+		outcome = failedAt(stepRunExecution, reason.Fixed(reason.OperationCancelled))
 	case finished:
 		// The command ran to an end with a non-zero exit code.
 	case errors.Is(runErr, ErrOneOffUncertain):
@@ -205,13 +205,13 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 			}
 		}
 		exit = -1
-		outcome = failureAt(stepRunExecution, reason.Fixed(reason.OneOffUncertainCategory))
+		outcome = failedAt(stepRunExecution, reason.Fixed(reason.OneOffUncertainCategory))
 		var failure *oneOffFailure
 		if errors.As(runErr, &failure) && failure.timedOut {
-			outcome = failureAt(stepRunTimeout, reason.RunTimeout(t.Timeout))
+			outcome = failedAt(stepRunTimeout, reason.RunTimeout(t.Timeout))
 		}
 	default:
-		return failureAt(stepRunPrepare, errRunPrepare)
+		return failedAt(stepRunPrepare, errRunPrepare)
 	}
 	if container != "" {
 		if err = c.recordRunOutput(ctx, e, op.ID, req.Command, container, exit, redact); err != nil {

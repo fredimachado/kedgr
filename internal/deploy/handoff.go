@@ -446,11 +446,11 @@ func (c *Controller) HandoffPull(ctx context.Context, actor Actor, req Request, 
 func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outcome {
 	h, ok, err := c.Store.Handoff(ctx)
 	if err != nil || !ok || h.Phase != state.HandoffParked || h.Side != state.HandoffTarget || h.Attempt != req.move {
-		return failureAt(stepPullState, errPullState)
+		return failedAt(stepPullState, errPullState)
 	}
 	apps, err := c.Store.HandoffApps(ctx)
 	if err != nil {
-		return failureAt(stepPullApps, errPullState)
+		return failedAt(stepPullApps, errPullState)
 	}
 	for _, a := range apps {
 		if a.Pulled {
@@ -458,7 +458,7 @@ func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outc
 		}
 		m, err := c.recordedManifest(ctx, a)
 		if err != nil {
-			return failureAt(stepPullManifest, errPullState)
+			return failedAt(stepPullManifest, errPullState)
 		}
 		refs := slices.Sorted(maps.Values(a.Pins))
 		if a.Image != "" {
@@ -467,19 +467,19 @@ func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outc
 		for _, ref := range refs {
 			named, err := reference.ParseNormalizedNamed(ref)
 			if err != nil {
-				return failureAt(stepPullPin, errPullImage)
+				return failedAt(stepPullPin, errPullImage)
 			}
 			auth, err := c.registryAuth(ctx, m, reference.Domain(named), false)
 			if err != nil {
-				return failureAt(stepPullCredentials, errPullImage)
+				return failedAt(stepPullCredentials, errPullImage)
 			}
 			if _, failure, err := c.ensureHandoffReference(ctx, ref, auth); err != nil {
 				logctx.From(ctx, c.Log).WarnContext(ctx, "handoff image unavailable", "failure", failure.Text())
-				return failureAt(stepPullImage, reason.Fixed(reason.ImagePullFailed))
+				return failedAt(stepPullImage, reason.Fixed(reason.ImagePullFailed))
 			}
 		}
 		if err := c.Store.MarkPulled(ctx, req.move, a.Name); err != nil {
-			return failureAt(stepPullProgress, errPullState)
+			return failedAt(stepPullProgress, errPullState)
 		}
 	}
 	return state.Outcome{State: "succeeded"}
@@ -835,36 +835,36 @@ func handoffPlacement(m manifest.Manifest, app string) ([]string, []api.HandoffP
 func (c *Controller) runPark(ctx context.Context) state.Outcome {
 	h, ok, err := c.Store.Handoff(ctx)
 	if err != nil || !ok || h.Side != state.HandoffSource || (h.Phase != state.HandoffStopping && h.Phase != state.HandoffParked) {
-		return failureAt(stepParkState, errParkState)
+		return failedAt(stepParkState, errParkState)
 	}
 	if h.Phase == state.HandoffParked {
 		return state.Outcome{State: "succeeded"}
 	}
 	apps, err := c.Store.HandoffApps(ctx)
 	if err != nil {
-		return failureAt(stepParkApps, errParkState)
+		return failedAt(stepParkApps, errParkState)
 	}
 	if c.DropProbeHelper != nil {
 		if err := c.DropProbeHelper(ctx); err != nil {
-			return failureAt(stepParkHelper, errParkHelper)
+			return failedAt(stepParkHelper, errParkHelper)
 		}
 	}
 	// The claims of what is stopped are collected here and never released.
 	ctx, _, _ = removalContext(ctx)
 	for i := len(apps) - 1; i >= 0; i-- {
 		if err := c.stopForPark(ctx, apps[i]); err != nil {
-			return failureAt(stepParkStop, errParkStop)
+			return failedAt(stepParkStop, errParkStop)
 		}
 	}
 	if err := c.waitContainersGone(ctx, apps); err != nil {
-		return failureAt(stepParkDrain, errParkContainers)
+		return failedAt(stepParkDrain, errParkContainers)
 	}
 	vols, _, err := c.handoffVolumes(ctx, apps, false)
 	if err != nil {
-		return failureAt(stepParkVolumes, errParkVolumes)
+		return failedAt(stepParkVolumes, errParkVolumes)
 	}
 	if err := c.Store.FinishPark(ctx, h.Attempt, vols); err != nil {
-		return failureAt(stepParkRecording, errParkState)
+		return failedAt(stepParkRecording, errParkState)
 	}
 	return state.Outcome{State: "succeeded"}
 }

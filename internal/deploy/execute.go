@@ -75,14 +75,14 @@ func (c *Controller) execute(ctx context.Context, op state.Operation, actor Acto
 	case req.Kind == "rollback" && req.RevertSchema:
 		// A schema revert is a migration from start to end, so a cancel is refused for all of it.
 		if _, err := c.enter(ctx, reasonRevert); err != nil {
-			outcome = failureAt(stepRollbackEnter, reason.Fixed(reason.DeployPreflightFailed))
+			outcome = failedAt(stepRollbackEnter, reason.Fixed(reason.DeployPreflightFailed))
 			break
 		}
 		outcome = c.runSchemaRevert(ctx, op, actor, req)
 	case req.Kind == "rollback":
 		resolved, err := c.rollbackRequest(ctx, req)
 		if err != nil {
-			outcome = failureAt(stepRollbackRelease, refusalOr(err, reason.Fixed(reason.RollbackNoEarlierRelease)))
+			outcome = failedAt(stepRollbackRelease, refusalOr(err, reason.Fixed(reason.RollbackNoEarlierRelease)))
 			break
 		}
 		resolved.Kind = "deploy"
@@ -95,7 +95,7 @@ func (c *Controller) execute(ctx context.Context, op state.Operation, actor Acto
 		t.Manifest = &req.Manifest
 		resolved, err := c.resolveKeepVersion(ctx, req)
 		if err != nil {
-			outcome = failureAt(stepDeployVersion, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
+			outcome = failedAt(stepDeployVersion, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 			break
 		}
 		outcome, t = c.runDeploy(ctx, op, actor, resolved, false)
@@ -145,7 +145,7 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 	ctx = withHostScope(ctx)
 	if err := c.refuseStatefulDrop(ctx, req); err != nil {
 		c.recordPreflight(ctx, op.ID, "stateful designation", err)
-		outcome = failureAt(stepDeployStateful, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
+		outcome = failedAt(stepDeployStateful, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		return // failed with no Release, which Finish accepts
 	}
 	if composeRequest(req) {
@@ -157,14 +157,14 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 	stopCheck()
 	if err != nil {
 		c.recordPreflight(ctx, op.ID, "deployment plan", err)
-		outcome = failureAt(stepDeployPlan, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
+		outcome = failedAt(stepDeployPlan, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		return
 	}
 	if c.Reserve != nil {
 		claims, err := c.reserveNames(ctx, req)
 		if err != nil {
 			c.recordPreflight(ctx, op.ID, "name reservation", err)
-			outcome = failureAt(stepDeployReservation, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
+			outcome = failedAt(stepDeployReservation, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 			return
 		}
 		defer func() {

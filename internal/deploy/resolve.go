@@ -58,7 +58,7 @@ func (c *Controller) ResolveRecovery(ctx context.Context, actor Actor, id, note 
 	if !op.Public.IsZero() {
 		base.Public = reason.RecordOf(reason.Fixed(reason.RecoveryResolved), op.Public.Reason())
 	}
-	out := failureOutcomeAt(stepOperationResolution, reason.Fixed(reason.RecoveryResolved), base)
+	out := failedOutcomeAt(stepOperationResolution, reason.Fixed(reason.RecoveryResolved), base)
 	if op.Public.IsZero() && op.Reason != "" {
 		out.Reason = op.Reason
 	}

@@ -1123,23 +1123,15 @@ func (c *Controller) composeOperationSite(ctx context.Context, req Request, m ma
 func (c *Controller) runComposeRestart(ctx context.Context, m manifest.Manifest, req Request) state.Outcome {
 	site, err := c.composeOperationSite(ctx, req, m)
 	if err != nil {
-		return failedWith(stepRestartComposeLookup, err)
+		return failedAt(stepRestartComposeLookup, refusalOr(err, errComposeFailed))
 	}
 	project := m.ComposeProject(c.Environment, req.App)
 	rctx, cancel := context.WithTimeout(ctx, composeRestartLimit)
 	defer cancel()
 	if _, _, err := site.RunCompose(rctx, engine.ComposeRun{Project: project, Dir: c.composeDir(project), Command: engine.ComposeRestart{}}); err != nil {
-		return failedWith(stepRestartComposeRun, site.failure(err, errComposeRestart))
+		return failedAt(stepRestartComposeRun, refusalOr(site.failure(err, errComposeRestart), errComposeFailed))
 	}
 	return state.Outcome{State: "succeeded"}
-}
-
-// failedWith records err as the failure reason. Typed reasons keep their identity; anything else gets a generic message.
-func failedWith(step failureStep, err error) state.Outcome {
-	if r, ok := reason.From(err); ok {
-		return failureAt(step, r)
-	}
-	return failureAt(step, errComposeFailed)
 }
 
 // reasonEvent is the public event data for one typed blocker.
@@ -1174,7 +1166,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 			}
 		}
 		c.recordPreflight(ctx, op.ID, "compose plan", err)
-		return failedWith(composePreflightStep(err, step), err)
+		return failedAt(composePreflightStep(err, step), refusalOr(err, errComposeFailed))
 	}
 
 	req.rollback = rollback
@@ -1285,7 +1277,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 			ing, err = c.publishCheck(ctx, op.ID, req, wants)
 		}
 		if err != nil {
-			return failureAt(stepComposePublishCheck, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
+			return failedAt(stepComposePublishCheck, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 		}
 	}
 	if handoff {
@@ -1303,23 +1295,23 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		Project     string `json:"project"`
 	}{req.ComposeFile, project})
 	if err != nil {
-		return failedWith(stepComposeSource, errComposeJournal)
+		return failedAt(stepComposeSource, errComposeJournal)
 	}
 	// The source is journaled before the project directory changes, so a rollback can redeploy this file. It is the Compose
 	// deploy's point of no return: Compose has no compensation, so from the first change a cancel is refused.
 	if err = c.cross(ctx, op.ID, state.Intent{Ordinal: composeSourceOrdinal, Kind: "compose_source", Name: project, Desired: source}, reasonCompose); err != nil {
 		if isCancelled(err) {
-			return failedWith(stepComposeSource, err)
+			return failedAt(stepComposeSource, refusalOr(err, errComposeFailed))
 		}
-		return failedWith(stepComposeSource, errComposeJournal)
+		return failedAt(stepComposeSource, errComposeJournal)
 	}
 	dir, err := c.replaceProjectDir(stage, project)
 	if err != nil {
-		return failedWith(stepComposeInstall, err)
+		return failedAt(stepComposeInstall, refusalOr(err, errComposeFailed))
 	}
 	manifestJSON, err := json.Marshal(req.Manifest)
 	if err != nil {
-		return failedWith(stepComposeManifest, errComposeJournal)
+		return failedAt(stepComposeManifest, errComposeJournal)
 	}
 	cleared := c.accountedRetainedData(req.Manifest, req.App)
 	if to := composeTargetServer(checked.Site.server, c.hosts()); to != "" {
@@ -1330,14 +1322,14 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	release := &state.Release{App: req.App, Digest: composeDigest(req.ComposeFile), Commit: req.Commit, Modified: req.Modified, Manifest: manifestJSON, ClearedRetained: cleared}
 	settings, err := releaseSettings(req, rollback)
 	if err != nil {
-		return failedWith(stepComposeSettings, errComposeJournal)
+		return failedAt(stepComposeSettings, errComposeJournal)
 	}
 	if req.Adopt {
 		// On another server the node has no directory for the project yet, so a restart or down there would find nothing:
 		// install the adopted files there, as replaceProjectDir did here, and start nothing (4d review F7).
 		if checked.Site.remote {
 			if _, _, err := checked.Site.RunCompose(ctx, engine.ComposeRun{Project: project, Dir: dir, Command: engine.ComposeInstall{}}); err != nil {
-				return failedWith(stepComposeAdoptionInstall, checked.Site.failure(err, errComposeFiles))
+				return failedAt(stepComposeAdoptionInstall, refusalOr(checked.Site.failure(err, errComposeFiles), errComposeFailed))
 			}
 		}
 		return c.finishComposePublish(ctx, op.ID, req, ing, state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: release, Settings: settings})
@@ -1348,10 +1340,10 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	}
 	// The run is journaled before up starts, so recovery knows a run may have changed the project.
 	if err = c.Store.RecordIntent(ctx, op.ID, state.Intent{Ordinal: composeRunOrdinal, Kind: "compose", Name: project, Desired: source}); err != nil {
-		return failedWith(stepComposeRunIntent, errComposeJournal)
+		return failedAt(stepComposeRunIntent, errComposeJournal)
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "issued", json.RawMessage(`{}`)); err != nil {
-		return failedWith(stepComposeRunReceipt, errComposeJournal)
+		return failedAt(stepComposeRunReceipt, errComposeJournal)
 	}
 	// Kedgr judges readiness itself: Compose's --wait fails a project whose service has exited, even with code 0, so a
 	// one-shot service could never be deployed. The budget counts from before up, as Compose's wait timeout did.
@@ -1407,15 +1399,15 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	}
 	if err != nil {
 		if err := c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
-			return failedWith(stepComposeResult, errComposeJournal)
+			return failedAt(stepComposeResult, errComposeJournal)
 		}
 		if r, ok := reason.From(err); ok {
-			return failureAt(runStep, r)
+			return failedAt(runStep, r)
 		}
-		return failureAt(runStep, errComposeUp)
+		return failedAt(runStep, errComposeUp)
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
-		return failedWith(stepComposeResult, errComposeJournal)
+		return failedAt(stepComposeResult, errComposeJournal)
 	}
 	return c.finishComposePublish(ctx, op.ID, req, ing, state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: release, Settings: settings})
 }

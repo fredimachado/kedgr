@@ -203,7 +203,7 @@ func conclude(ctx context.Context, o state.Outcome) state.Outcome {
 	}
 	if o.State == "succeeded" {
 		o.Release, o.Settings, o.Protected, o.Event = nil, nil, false, nil
-		o = failureOutcomeAt(stepOperationCancellation, reason.Fixed(reason.OperationCancelled), o)
+		o = failedOutcomeAt(stepOperationCancellation, reason.Fixed(reason.OperationCancelled), o)
 	}
 	if o.State == "failed" || o.State == "rolled_back" {
 		o.Err = errCancelled

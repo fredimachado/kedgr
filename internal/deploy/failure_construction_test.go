@@ -1,16 +1,12 @@
 package deploy
 
 import (
-	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/parser"
 	"go/token"
 	"go/types"
-	"path/filepath"
 	"slices"
-	"sort"
-	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/packages"
@@ -89,116 +85,6 @@ func failureWrites(files []*ast.File, info *types.Info, outcome types.Type, cons
 	return found
 }
 
-type legacyCallSite struct {
-	file string
-	fn   string
-}
-
-func funcDeclName(fn *ast.FuncDecl) string {
-	if fn.Recv == nil || len(fn.Recv.List) == 0 {
-		return fn.Name.Name
-	}
-	expr := fn.Recv.List[0].Type
-	if star, ok := expr.(*ast.StarExpr); ok {
-		expr = star.X
-	}
-	if idx, ok := expr.(*ast.IndexExpr); ok {
-		expr = idx.X
-	}
-	if idxList, ok := expr.(*ast.IndexListExpr); ok {
-		expr = idxList.X
-	}
-	if ident, ok := expr.(*ast.Ident); ok {
-		return ident.Name + "." + fn.Name.Name
-	}
-	return fn.Name.Name
-}
-
-// legacyFailureCalls counts direct calls to the transitional string constructors (failedAt,
-// failedOutcomeAt) per (file, enclosing function), excluding the definitions themselves, and
-// reports any non-call reference such as a function value or alias.
-func legacyFailureCalls(fset *token.FileSet, files []*ast.File, info *types.Info, legacy ...types.Object) (map[legacyCallSite]int, []token.Pos) {
-	counts := map[legacyCallSite]int{}
-	var nonCalls []token.Pos
-	for _, file := range files {
-		name := filepath.Base(fset.File(file.Pos()).Name())
-		for _, decl := range file.Decls {
-			fnName := "<package>"
-			if fn, ok := decl.(*ast.FuncDecl); ok {
-				if slices.Contains(legacy, info.Defs[fn.Name]) {
-					continue
-				}
-				fnName = funcDeclName(fn)
-			}
-			directCalls := map[*ast.Ident]bool{}
-			ast.Inspect(decl, func(node ast.Node) bool {
-				call, ok := node.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				switch fun := call.Fun.(type) {
-				case *ast.Ident:
-					directCalls[fun] = true
-				case *ast.SelectorExpr:
-					directCalls[fun.Sel] = true
-				}
-				return true
-			})
-			ast.Inspect(decl, func(node ast.Node) bool {
-				ident, ok := node.(*ast.Ident)
-				if !ok {
-					return true
-				}
-				obj := info.Uses[ident]
-				if obj == nil || !slices.Contains(legacy, obj) {
-					return true
-				}
-				if directCalls[ident] {
-					counts[legacyCallSite{file: name, fn: fnName}]++
-				} else {
-					nonCalls = append(nonCalls, ident.Pos())
-				}
-				return true
-			})
-		}
-	}
-	return counts, nonCalls
-}
-
-func checkLegacyFailureBaseline(fset *token.FileSet, got map[legacyCallSite]int, nonCalls []token.Pos, baseline map[legacyCallSite]int) []string {
-	var problems []string
-	for _, pos := range nonCalls {
-		problems = append(problems, fmt.Sprintf("%s: non-call reference to transitional failedAt/failedOutcomeAt; call failureAt/failureOutcomeAt directly", fset.Position(pos)))
-	}
-	sites := make([]legacyCallSite, 0, len(got))
-	for site := range got {
-		sites = append(sites, site)
-	}
-	sort.Slice(sites, func(i, j int) bool {
-		if sites[i].file != sites[j].file {
-			return sites[i].file < sites[j].file
-		}
-		return sites[i].fn < sites[j].fn
-	})
-	for _, site := range sites {
-		count := got[site]
-		want, ok := baseline[site]
-		if !ok {
-			problems = append(problems, fmt.Sprintf("%s (%s): new caller of transitional failedAt/failedOutcomeAt (%d calls); use failureAt/failureOutcomeAt", site.file, site.fn, count))
-			continue
-		}
-		if count > want {
-			problems = append(problems, fmt.Sprintf("%s (%s): legacy failedAt/failedOutcomeAt call count grew from %d to %d; use failureAt/failureOutcomeAt", site.file, site.fn, want, count))
-		}
-	}
-	return problems
-}
-
-// legacyFailureCallBaseline freezes the remaining unmigrated callers of failedAt/failedOutcomeAt
-// by file and enclosing function. Subsequent slices shrink this table until slice 7 deletes the
-// transitional constructors.
-var legacyFailureCallBaseline = map[legacyCallSite]int{}
-
 func TestControllerFailuresUseFailureConstructor(t *testing.T) {
 	loaded, err := packages.Load(&packages.Config{Mode: packages.NeedName | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports}, "kedgr/internal/deploy")
 	if err != nil {
@@ -210,13 +96,8 @@ func TestControllerFailuresUseFailureConstructor(t *testing.T) {
 	pkg := loaded[0]
 	outcome := pkg.Imports["kedgr/internal/state"].Types.Scope().Lookup("Outcome").Type()
 	scope := pkg.Types.Scope()
-	for _, pos := range failureWrites(pkg.Syntax, pkg.TypesInfo, outcome, scope.Lookup("failureOutcomeAt"), scope.Lookup("failedOutcomeAt")) {
-		t.Errorf("%s: construct failed outcomes through failureAt or failureOutcomeAt so every operation kind records its failed step", pkg.Fset.Position(pos))
-	}
-
-	gotLegacy, nonCalls := legacyFailureCalls(pkg.Fset, pkg.Syntax, pkg.TypesInfo, scope.Lookup("failedAt"), scope.Lookup("failedOutcomeAt"))
-	for _, problem := range checkLegacyFailureBaseline(pkg.Fset, gotLegacy, nonCalls, legacyFailureCallBaseline) {
-		t.Error(problem)
+	for _, pos := range failureWrites(pkg.Syntax, pkg.TypesInfo, outcome, scope.Lookup("failedOutcomeAt")) {
+		t.Errorf("%s: construct failed outcomes through failedAt or failedOutcomeAt so every operation kind records its failed step", pkg.Fset.Position(pos))
 	}
 }
 
@@ -250,74 +131,4 @@ func TestFailureConstructorGuardDetectsBypasses(t *testing.T) {
 			}
 		})
 	}
-
-	checkFixture := func(t *testing.T, filename, src string, baseline map[legacyCallSite]int) []string {
-		t.Helper()
-		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, filename, src, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}}
-		pkg, err := new(types.Config).Check("fixture", fset, []*ast.File{file}, info)
-		if err != nil {
-			t.Fatal(err)
-		}
-		counts, nonCalls := legacyFailureCalls(fset, []*ast.File{file}, info, pkg.Scope().Lookup("failedAt"))
-		return checkLegacyFailureBaseline(fset, counts, nonCalls, baseline)
-	}
-
-	t.Run("same-file substitution fails", func(t *testing.T) {
-		src := `package fixture
-type Outcome struct{ State string }
-func failedAt(s string) Outcome { return Outcome{State: "failed"} }
-func oldCaller() Outcome { return Outcome{State: "succeeded"} }
-func newCaller() Outcome { return failedAt("x") }
-`
-		baseline := map[legacyCallSite]int{{file: "sample.go", fn: "oldCaller"}: 1}
-		problems := checkFixture(t, "sample.go", src, baseline)
-		if len(problems) != 1 || !strings.Contains(problems[0], "newCaller") {
-			t.Fatalf("problems = %v, want 1 error naming newCaller", problems)
-		}
-	})
-
-	t.Run("function alias and value references fail", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			body string
-		}{
-			{"local alias", `f := failedAt; return f("x")`},
-			{"passed as argument", `use := func(fn func(string) Outcome) Outcome { return fn("x") }; return use(failedAt)`},
-			{"parenthesized call", `return (failedAt)("x")`},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				src := `package fixture
-type Outcome struct{ State string }
-func failedAt(s string) Outcome { return Outcome{State: "failed"} }
-func oldCaller() Outcome { ` + tc.body + ` }
-`
-				baseline := map[legacyCallSite]int{{file: "sample.go", fn: "oldCaller"}: 1}
-				problems := checkFixture(t, "sample.go", src, baseline)
-				if len(problems) == 0 || !strings.Contains(problems[0], "non-call reference") {
-					t.Fatalf("problems = %v, want non-call reference error", problems)
-				}
-			})
-		}
-	})
-
-	t.Run("removed caller passes as baseline shrinks", func(t *testing.T) {
-		src := `package fixture
-type Outcome struct{ State string }
-func failedAt(s string) Outcome { return Outcome{State: "failed"} }
-func oldCaller() Outcome { return Outcome{State: "succeeded"} }
-func shrunkCaller() Outcome { return failedAt("x") }
-`
-		baseline := map[legacyCallSite]int{
-			{file: "sample.go", fn: "oldCaller"}:    1,
-			{file: "sample.go", fn: "shrunkCaller"}: 2,
-		}
-		if problems := checkFixture(t, "sample.go", src, baseline); len(problems) != 0 {
-			t.Fatalf("removed/shrunk callers failed: %v", problems)
-		}
-	})
 }

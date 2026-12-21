@@ -419,14 +419,14 @@ func refusalOr(err error, fallback reason.Reason) reason.Reason {
 	return reason.Fixed(reason.OperationFailed)
 }
 
-func failureAt(step failureStep, category reason.Reason) state.Outcome {
-	return failureOutcomeAt(step, category, state.Outcome{})
+func failedAt(step failureStep, category reason.Reason) state.Outcome {
+	return failedOutcomeAt(step, category, state.Outcome{})
 }
 
 // A failure after the release barrier keeps its verified release and settings.
 // Verified evidence wins over an actionable public refusal that fits the explanation limit,
 // which wins over the fixed step fallback. Rendered string fields derive centrally from Public.
-func failureOutcomeAt(step failureStep, category reason.Reason, out state.Outcome) state.Outcome {
+func failedOutcomeAt(step failureStep, category reason.Reason, out state.Outcome) state.Outcome {
 	stepExp := stepReason(step)
 	if category.IsZero() || category.Evidence() || (category.Code() == reason.RecoveryResolved && step != stepOperationResolution) || reason.RecordOf(category, stepExp).IsZero() {
 		category = reason.Fixed(reason.OperationFailed)
@@ -446,24 +446,6 @@ func failureOutcomeAt(step failureStep, category reason.Reason, out state.Outcom
 	out.Public = rec
 	out.Err = rec.Category().Text()
 	out.Reason = rec.Reason().Text()
-	return out
-}
-
-func failedAt(step failureStep, category string) state.Outcome {
-	return failedOutcomeAt(step, category, state.Outcome{})
-}
-
-// Transitional string-based failure constructor kept only for unmigrated callers
-// frozen in legacyFailureCallBaseline until slices 3–7 convert them.
-func failedOutcomeAt(step failureStep, category string, out state.Outcome) state.Outcome {
-	out.State, out.Err = "failed", category
-	if out.Reason == "" {
-		if PublicMessage(category) && !publicFailureCategory(category) {
-			out.Reason = category
-		} else {
-			out.Reason = stepReason(step).Text()
-		}
-	}
 	return out
 }
 

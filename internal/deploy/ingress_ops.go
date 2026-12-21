@@ -619,7 +619,7 @@ func (c *Controller) planIngress(ctx context.Context, actor Actor, req Request) 
 // checks run first, and nothing changes until they pass.
 func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor Actor, req Request) state.Outcome {
 	fail := func(step failureStep, err error) state.Outcome {
-		return failureAt(step, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
+		return failedAt(step, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 	}
 	if req.ReplaceExisting && !actor.Admin {
 		return fail(stepIngressAuthorization, errReplaceAdmin)
@@ -669,9 +669,9 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	if err != nil {
 		// A public refusal, such as a stateful designation of the connector's app name, names its cause, as the dry run does.
 		if r, ok := reason.From(err); ok {
-			return failureAt(stepIngressConnector, r)
+			return failedAt(stepIngressConnector, r)
 		}
-		return failureAt(stepIngressConnector, reason.Fixed(reason.DeployPreflightFailed))
+		return failedAt(stepIngressConnector, reason.Fixed(reason.DeployPreflightFailed))
 	}
 	tunnel := t.tunnel
 	record := c.Store.SetIngress
@@ -734,7 +734,7 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	}
 	if err != nil {
 		// The release stays. The connector is running, and the next apply repairs the routes.
-		outcome = failureOutcomeAt(stepIngressPublish, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)), outcome)
+		outcome = failedOutcomeAt(stepIngressPublish, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)), outcome)
 	}
 	return outcome
 }
@@ -745,7 +745,7 @@ func (c *Controller) runIngressRemoval(ctx context.Context, op state.Operation, 
 	ctx, pending, owner := removalContext(ctx)
 	defer c.finishRemoval(ctx, pending, owner, &outcome)
 	fail := func(step failureStep, err error) state.Outcome {
-		return failureAt(step, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
+		return failedAt(step, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 	}
 	t, err := c.ingressTargetFor(ctx, req.Manifest)
 	if err != nil {

@@ -734,10 +734,10 @@ func (c *Controller) planRemove(ctx context.Context, actor Actor, req Request) (
 func removeFailure(step failureStep, err, fallback error) state.Outcome {
 	for _, candidate := range []error{err, fallback} {
 		if r, ok := reason.From(candidate); ok {
-			return failureAt(step, r)
+			return failedAt(step, r)
 		}
 	}
-	return failureAt(step, reason.Fixed(reason.OperationFailed))
+	return failedAt(step, reason.Fixed(reason.OperationFailed))
 }
 
 // blockedOutcome handles removal and destroy blockers without reparsing displayed plan.Blockers text.
@@ -752,9 +752,9 @@ func (c *Controller) blockedOutcome(ctx context.Context, opID string, step failu
 		_ = c.Store.AppendEvent(ctx, opID, state.Event{Kind: "blocked", Data: reasonEvent(b)}) //nolint:errcheck // The first blocker determines the refusal.
 	}
 	if len(blockers) > 0 {
-		return failureAt(step, blockers[0]), true
+		return failedAt(step, blockers[0]), true
 	}
-	return failureAt(step, fallback), true
+	return failedAt(step, fallback), true
 }
 
 // runRemove deletes what Kedgr created for an app. Its routes and records go first, so nothing is sent to services that
@@ -802,7 +802,7 @@ func (c *Controller) runRemove(ctx context.Context, op state.Operation, actor Ac
 			claims = append(claims, state.Claim{Kind: state.ClaimComposeProject, Name: project})
 			prior, err := c.composeRemovalTargets(ctx, project, req.Volumes)
 			if err != nil {
-				return failureAt(stepRemoveComposeTargets, errRemoveState)
+				return failedAt(stepRemoveComposeTargets, errRemoveState)
 			}
 			claims = append(claims, prior...)
 		}
@@ -871,7 +871,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 	}
 	if len(r.routes) > 0 || r.access {
 		if err := c.removeRoutes(ctx, opID, req.App, step); err != nil {
-			return failureAt(stepRemovePublish, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
+			return failedAt(stepRemovePublish, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 		}
 	}
 	var kept, cleared []state.RetainedData
@@ -921,7 +921,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 		}
 		prior, err := c.composeRemovalTargets(ctx, r.plan.Project, req.Volumes)
 		if err != nil {
-			return failureAt(stepRemoveComposeTargets, errRemoveState)
+			return failedAt(stepRemoveComposeTargets, errRemoveState)
 		}
 		c.settle(ctx, prior)
 		step("brought down Compose project " + r.plan.Project)
@@ -1004,7 +1004,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 	if r.plan.Kind == "image" {
 		bindings, err := c.Store.Bindings(ctx, req.App)
 		if err != nil {
-			return failureAt(stepRemoveRetained, errRemoveState)
+			return failedAt(stepRemoveRetained, errRemoveState)
 		}
 		var claims []state.Claim
 		for _, b := range bindings {
@@ -1019,7 +1019,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 			} else {
 				held, err := c.Store.Claims(ctx)
 				if err != nil {
-					return failureAt(stepRemoveRetained, errRemoveState)
+					return failedAt(stepRemoveRetained, errRemoveState)
 				}
 				var volumes []state.Claim
 				for _, name := range declared {
@@ -1041,10 +1041,10 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 		c.settle(ctx, claims)
 	}
 	if err := c.Store.ForgetIngressRoutes(ctx, opID, req.App); err != nil {
-		return failureAt(stepRemoveRecording, errRemoveState)
+		return failedAt(stepRemoveRecording, errRemoveState)
 	}
 	if err := c.Store.ForgetAppRetaining(ctx, opID, req.App, kept, cleared); err != nil {
-		return failureAt(stepRemoveRecording, errRemoveState)
+		return failedAt(stepRemoveRecording, errRemoveState)
 	}
 	return state.Outcome{State: "succeeded"}
 }
@@ -1106,7 +1106,7 @@ func (c *Controller) removeRetainedVolumes(ctx context.Context, opID string, req
 		}
 	}
 	if err := c.Store.ForgetAppRetaining(ctx, opID, req.App, kept, cleared); err != nil {
-		return failureAt(stepRemoveRetained, errRemoveState)
+		return failedAt(stepRemoveRetained, errRemoveState)
 	}
 	if inUseErr != nil {
 		return removeFailure(stepRemoveVolume, inUseErr, errRemoveVolume)

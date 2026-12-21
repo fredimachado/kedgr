@@ -377,33 +377,33 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 	}
 	if req.Kind == "prune" {
 		if !actor.Admin {
-			return failureAt(stepPruneAuthorization, errSessionAdmin)
+			return failedAt(stepPruneAuthorization, errSessionAdmin)
 		}
 		active, err := c.Store.Active(ctx)
 		if err != nil || active.ID != op.ID {
-			return failureAt(stepPruneOwnership, reason.Fixed(reason.OperationOwnershipUnavailable))
+			return failedAt(stepPruneOwnership, reason.Fixed(reason.OperationOwnershipUnavailable))
 		}
 		if _, failure := c.pruneNow(ctx); !failure.IsZero() {
-			return failureAt(pruneFailureStep(failure), failure)
+			return failedAt(pruneFailureStep(failure), failure)
 		}
 		return state.Outcome{State: "succeeded"}
 	}
 	if req.Kind != "restart" && req.Kind != "scale" {
-		return failureAt(stepOperationDispatch, reason.Fixed(reason.OperationUnavailable))
+		return failedAt(stepOperationDispatch, reason.Fixed(reason.OperationUnavailable))
 	}
 	m, compose, err := c.appliedCompose(ctx, req.App)
 	if err != nil {
-		return failureAt(runtimeFailureStep(req.Kind, stepRestartApplied, stepScaleApplied), reason.Fixed(reason.OperationPreflightFailed))
+		return failedAt(runtimeFailureStep(req.Kind, stepRestartApplied, stepScaleApplied), reason.Fixed(reason.OperationPreflightFailed))
 	}
 	if compose {
 		if req.Kind == "scale" {
-			return failureAt(stepScaleKind, errScaleCompose)
+			return failedAt(stepScaleKind, errScaleCompose)
 		}
 		return c.runComposeRestart(ctx, m, req)
 	}
 	if req.Kind == "scale" {
 		if refusal := scaleEveryServer(m, req.App, req.Role); !refusal.IsZero() {
-			return failureAt(stepScalePlacement, refusal)
+			return failedAt(stepScalePlacement, refusal)
 		}
 	}
 	var bindings []state.Binding
@@ -417,14 +417,14 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 		}
 	}
 	if err != nil {
-		return failureAt(runtimeFailureStep(req.Kind, stepRestartBindings, stepScaleBindings), reason.Fixed(reason.OperationPreflightFailed))
+		return failedAt(runtimeFailureStep(req.Kind, stepRestartBindings, stepScaleBindings), reason.Fixed(reason.OperationPreflightFailed))
 	}
 	// Preflight every unit before mutating the first one, so a gone or unreadable later unit leaves nothing changed.
 	steps := make([]restartStep, 0, len(bindings))
 	for _, b := range bindings {
 		step, err := c.prepareRestartUnit(ctx, m, req, b, op.ID)
 		if err != nil {
-			return failureAt(runtimeFailureStep(req.Kind, stepRestartPrepare, stepScalePrepare), reason.Fixed(reason.OperationPreflightFailed))
+			return failedAt(runtimeFailureStep(req.Kind, stepRestartPrepare, stepScalePrepare), reason.Fixed(reason.OperationPreflightFailed))
 		}
 		steps = append(steps, step)
 	}
@@ -533,13 +533,13 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 	if err := applyIntent(unitCtx, c.Store, c.engine(), op.ID, i, step.auth); err != nil {
 		switch {
 		case errors.Is(err, errPreviousUpdateUnsettled):
-			out := failureAt(runtimeFailureStep(kind, stepRestartPreviousUpdate, stepScalePreviousUpdate), errRuntimePreviousUpdateUnsettled)
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousUpdate, stepScalePreviousUpdate), errRuntimePreviousUpdateUnsettled)
 			return &out
 		case errors.Is(err, errScaleUpdatePaused):
-			out := failureAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), errScaleUpdatePaused)
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), errScaleUpdatePaused)
 			return &out
 		case errors.Is(err, errScaleRollbackPaused):
-			out := failureAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), errScaleRollbackPaused)
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), errScaleRollbackPaused)
 			return &out
 		}
 		out := c.runtimeRecovery(unitCtx, "update", "service update requires recovery", err)
@@ -1192,32 +1192,32 @@ func noRunningContainer(app, service string) reason.Reason {
 
 func (c *Controller) runExec(ctx context.Context, op state.Operation, actor Actor, req Request) state.Outcome {
 	if !actor.Admin {
-		return failureAt(stepExecAuthorization, errSessionAdmin)
+		return failedAt(stepExecAuthorization, errSessionAdmin)
 	}
 	target, err := c.execTarget(ctx, req)
 	if err != nil {
 		if r, ok := reason.From(err); ok {
-			return failureAt(stepExecTarget, r)
+			return failedAt(stepExecTarget, r)
 		}
-		return failureAt(stepExecTarget, errSessionTarget)
+		return failedAt(stepExecTarget, errSessionTarget)
 	}
 	secrets, err := c.redactionValues(ctx)
 	if err != nil {
-		return failureAt(stepExecRedaction, reason.Fixed(reason.SecretRedactionUnavailable))
+		return failedAt(stepExecRedaction, reason.Fixed(reason.SecretRedactionUnavailable))
 	}
 	desired, err := json.Marshal(struct {
 		Command     []string `json:"command"`
 		ContainerID string   `json:"container_id"`
 	}{req.Command, target.container})
 	if err != nil {
-		return failureAt(stepExecRecording, reason.Fixed(reason.ExecPreparationFailed))
+		return failedAt(stepExecRecording, reason.Fixed(reason.ExecPreparationFailed))
 	}
 	intent := state.Intent{Ordinal: 30000, Kind: "exec", Name: target.container, Desired: desired}
 	if err = c.Store.RecordIntent(ctx, op.ID, intent); err != nil {
-		return failureAt(stepExecRecording, reason.Fixed(reason.ExecJournalFailed))
+		return failedAt(stepExecRecording, reason.Fixed(reason.ExecJournalFailed))
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, intent.Ordinal, "start_pending", json.RawMessage(`{}`)); err != nil {
-		return failureAt(stepExecRecording, reason.Fixed(reason.ExecJournalFailed))
+		return failedAt(stepExecRecording, reason.Fixed(reason.ExecJournalFailed))
 	}
 	execCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -1240,7 +1240,7 @@ func (c *Controller) runExec(ctx context.Context, op state.Operation, actor Acto
 		return state.Outcome{State: "recovery_required", Err: "exec result unavailable"}
 	}
 	if result.ExitCode != 0 {
-		return failureAt(stepExecExecution, reason.Fixed(reason.ExecReturnedNonzero))
+		return failedAt(stepExecExecution, reason.Fixed(reason.ExecReturnedNonzero))
 	}
 	return state.Outcome{State: "succeeded"}
 }
