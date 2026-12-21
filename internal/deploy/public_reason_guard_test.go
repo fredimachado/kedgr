@@ -847,11 +847,90 @@ func checkExternalReasonLiterals(files []*ast.File, info *types.Info, pkgPath st
 	return findings
 }
 
+// constructorCalleeChecks verifies that every reference to a guarded constructor or adapter
+// is an unparenthesized direct callee of a CallExpr. Value uses (bindings, arguments) and
+// parenthesized callees fail everywhere, including inside approved owners.
+func constructorCalleeChecks(files []*ast.File, info *types.Info, pkgPath string, targets map[types.Object]string) []guardFinding {
+	var findings []guardFinding
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			owner := declOwnerName(pkgPath, decl)
+			directCalleePos := map[token.Pos]bool{}
+			parenCalleePos := map[token.Pos]bool{}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch fn := call.Fun.(type) {
+				case *ast.Ident:
+					directCalleePos[fn.Pos()] = true
+				case *ast.SelectorExpr:
+					directCalleePos[fn.Sel.Pos()] = true
+				case *ast.ParenExpr:
+					switch inner := unwrapParens(fn).(type) {
+					case *ast.Ident:
+						parenCalleePos[inner.Pos()] = true
+					case *ast.SelectorExpr:
+						parenCalleePos[inner.Sel.Pos()] = true
+					}
+				}
+				return true
+			})
+			recorded := map[token.Pos]bool{}
+			checkPos := func(pos token.Pos, label string) {
+				if recorded[pos] || directCalleePos[pos] {
+					return
+				}
+				recorded[pos] = true
+				if parenCalleePos[pos] {
+					findings = append(findings, guardFinding{
+						pos:         pos,
+						owner:       owner,
+						message:     fmt.Sprintf("parenthesized callee hides guarded constructor %s", label),
+						replacement: fmt.Sprintf("call %s(...) directly without parentheses", label),
+					})
+					return
+				}
+				findings = append(findings, guardFinding{
+					pos:         pos,
+					owner:       owner,
+					message:     fmt.Sprintf("guarded constructor %s used as a value instead of a direct call", label),
+					replacement: fmt.Sprintf("call %s(...) directly without binding or passing as a value", label),
+				})
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.Ident:
+					if obj := info.Uses[node]; obj != nil {
+						if label, ok := targets[obj]; ok {
+							checkPos(node.Pos(), label)
+						}
+					}
+				case *ast.SelectorExpr:
+					if sel := info.Selections[node]; sel != nil {
+						if label, ok := targets[sel.Obj()]; ok {
+							checkPos(node.Sel.Pos(), label)
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	return findings
+}
+
 // commandRefusalArgChecks verifies that every call to reason.CommandRefusal receives
-// a selector resolving directly to jobs.Outcome.Refusal (not an arbitrary reason value,
-// local variable, or constructor call).
-func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string, cmdRefusalObj types.Object, jobsOutcomeType types.Type) []guardFinding {
+// the Refusal field of the jobs.Outcome carried by the incoming *backup.CommandError
+// (either a *backup.CommandError parameter or a local extracted from an error parameter
+// via errors.As), never a locally built or mutated jobs.Outcome.
+func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string, cmdRefusalObj types.Object, jobsOutcomeType, backupCmdErrType types.Type) []guardFinding {
 	refusalFieldObj := resolveStructFieldObj(jobsOutcomeType, "Refusal")
+	outcomeFieldObj := resolveStructFieldObj(backupCmdErrType, "Outcome")
+	cmdErrPtrType := types.NewPointer(backupCmdErrType)
+	errorType := types.Universe.Lookup("error").Type()
+
 	resolvesTo := func(expr ast.Expr) bool {
 		switch fn := unwrapParens(expr).(type) {
 		case *ast.Ident:
@@ -862,21 +941,166 @@ func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string
 			return false
 		}
 	}
+	identObj := func(expr ast.Expr) types.Object {
+		id, ok := unwrapParens(expr).(*ast.Ident)
+		if !ok {
+			return nil
+		}
+		if obj := info.Uses[id]; obj != nil {
+			return obj
+		}
+		return info.Defs[id]
+	}
+	isErrorsAs := func(expr ast.Expr) bool {
+		sel, ok := unwrapParens(expr).(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "As" {
+			return false
+		}
+		obj := info.Uses[sel.Sel]
+		return obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "errors"
+	}
+
 	var findings []guardFinding
 	for _, file := range files {
 		for _, decl := range file.Decls {
 			owner := declOwnerName(pkgPath, decl)
-			ast.Inspect(decl, func(n ast.Node) bool {
+			fn, isFunc := decl.(*ast.FuncDecl)
+			if !isFunc || fn.Body == nil {
+				ast.Inspect(decl, func(n ast.Node) bool {
+					if call, ok := n.(*ast.CallExpr); ok && resolvesTo(call.Fun) {
+						findings = append(findings, guardFinding{
+							pos:         call.Pos(),
+							owner:       owner,
+							message:     "reason.CommandRefusal called outside a function receiving *backup.CommandError",
+							replacement: "pass f.Outcome.Refusal directly from the incoming *backup.CommandError",
+						})
+					}
+					return true
+				})
+				continue
+			}
+
+			incomingCmdErrs := map[types.Object]bool{}
+			errorParams := map[types.Object]bool{}
+			if fn.Type.Params != nil {
+				for _, field := range fn.Type.Params.List {
+					for _, name := range field.Names {
+						obj := info.Defs[name]
+						if obj == nil {
+							continue
+						}
+						if types.Identical(obj.Type(), cmdErrPtrType) {
+							incomingCmdErrs[obj] = true
+						} else if types.Identical(obj.Type(), errorType) {
+							errorParams[obj] = true
+						}
+					}
+				}
+			}
+
+			// First pass: find errors.As(errParam, &cmdErr) targets and local out := f.Outcome aliases,
+			// and invalidate any incoming error or outcome that is reassigned, mutated, or addressed.
+			errorsAsAddrPos := map[token.Pos]bool{}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || !isErrorsAs(call.Fun) || len(call.Args) != 2 {
+					return true
+				}
+				srcObj := identObj(call.Args[0])
+				if !errorParams[srcObj] {
+					return true
+				}
+				un, ok := unwrapParens(call.Args[1]).(*ast.UnaryExpr)
+				if !ok || un.Op != token.AND {
+					return true
+				}
+				dstObj := identObj(un.X)
+				if dstObj != nil && types.Identical(dstObj.Type(), cmdErrPtrType) {
+					incomingCmdErrs[dstObj] = true
+					errorsAsAddrPos[un.Pos()] = true
+				}
+				return true
+			})
+
+			incomingOutcomes := map[types.Object]bool{}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.AssignStmt:
+					for i, lhs := range node.Lhs {
+						if obj := identObj(lhs); obj != nil {
+							if len(node.Lhs) == len(node.Rhs) {
+								if sel, ok := unwrapParens(node.Rhs[i]).(*ast.SelectorExpr); ok && selectsFieldObj(sel, info, outcomeFieldObj) {
+									if recvObj := identObj(sel.X); incomingCmdErrs[recvObj] {
+										incomingOutcomes[obj] = true
+										continue
+									}
+								}
+							}
+							delete(incomingCmdErrs, obj)
+							delete(incomingOutcomes, obj)
+							continue
+						}
+						if sel, ok := unwrapParens(lhs).(*ast.SelectorExpr); ok {
+							if selectsFieldObj(sel, info, outcomeFieldObj) {
+								delete(incomingCmdErrs, identObj(sel.X))
+							}
+							if selectsFieldObj(sel, info, refusalFieldObj) {
+								if inner, ok := unwrapParens(sel.X).(*ast.SelectorExpr); ok && selectsFieldObj(inner, info, outcomeFieldObj) {
+									delete(incomingCmdErrs, identObj(inner.X))
+								} else {
+									delete(incomingOutcomes, identObj(sel.X))
+								}
+							}
+						}
+					}
+				case *ast.UnaryExpr:
+					if node.Op != token.AND || errorsAsAddrPos[node.Pos()] {
+						return true
+					}
+					if obj := identObj(node.X); obj != nil {
+						delete(incomingCmdErrs, obj)
+						delete(incomingOutcomes, obj)
+					} else if sel, ok := unwrapParens(node.X).(*ast.SelectorExpr); ok {
+						if selectsFieldObj(sel, info, outcomeFieldObj) {
+							delete(incomingCmdErrs, identObj(sel.X))
+						}
+						if selectsFieldObj(sel, info, refusalFieldObj) {
+							if inner, ok := unwrapParens(sel.X).(*ast.SelectorExpr); ok && selectsFieldObj(inner, info, outcomeFieldObj) {
+								delete(incomingCmdErrs, identObj(inner.X))
+							} else {
+								delete(incomingOutcomes, identObj(sel.X))
+							}
+						}
+					}
+				}
+				return true
+			})
+
+			// Second pass: verify every CommandRefusal call passes f.Outcome.Refusal from an unmodified incoming *backup.CommandError.
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok || !resolvesTo(call.Fun) {
 					return true
 				}
-				if len(call.Args) != 1 || !selectsFieldObj(call.Args[0], info, refusalFieldObj) {
+				valid := false
+				if len(call.Args) == 1 {
+					if argSel, ok := unwrapParens(call.Args[0]).(*ast.SelectorExpr); ok && selectsFieldObj(argSel, info, refusalFieldObj) {
+						recv := unwrapParens(argSel.X)
+						if outSel, ok := recv.(*ast.SelectorExpr); ok && selectsFieldObj(outSel, info, outcomeFieldObj) {
+							if incomingCmdErrs[identObj(outSel.X)] {
+								valid = true
+							}
+						} else if incomingOutcomes[identObj(recv)] {
+							valid = true
+						}
+					}
+				}
+				if !valid {
 					findings = append(findings, guardFinding{
 						pos:         call.Pos(),
 						owner:       owner,
-						message:     "reason.CommandRefusal argument is not jobs.Outcome.Refusal",
-						replacement: "pass jobs.Outcome.Refusal produced by commandRefusal/refusedRun",
+						message:     "reason.CommandRefusal argument is not jobs.Outcome.Refusal from the incoming *backup.CommandError",
+						replacement: "pass f.Outcome.Refusal directly from the incoming *backup.CommandError (never a locally constructed or mutated jobs.Outcome)",
 					})
 				}
 				return true
@@ -2370,6 +2594,9 @@ func evidenceOwnershipSpec(t *testing.T, reasonScope, deployScope *types.Scope, 
 		lookupMethod(ctrlPtr, "captureCommandTail"):     "Controller.captureCommandTail",
 		lookupMethod(ctrlPtr, "lastLines"):              "Controller.lastLines",
 		lookupMethod(ctrlPtr, "jobOutput"):              "Controller.jobOutput",
+		deployScope.Lookup("commandRefusal"):            "deploy.commandRefusal",
+		deployScope.Lookup("refusedRun"):                "deploy.refusedRun",
+		deployScope.Lookup("commandReason"):             "deploy.commandReason",
 	}
 	allowed := map[string]map[string]bool{
 		"reason.CaptureTaskExcerpt": {
@@ -2405,6 +2632,19 @@ func evidenceOwnershipSpec(t *testing.T, reasonScope, deployScope *types.Scope, 
 		"Controller.jobOutput": {
 			"kedgr/internal/deploy.Controller.runImageCommand": true,
 		},
+		"deploy.commandRefusal": {
+			"kedgr/internal/deploy.refusedRun":                   true,
+			"kedgr/internal/deploy.Controller.RunCommand":        true,
+			"kedgr/internal/deploy.Controller.runImageCommand":   true,
+			"kedgr/internal/deploy.Controller.runComposeCommand": true,
+		},
+		"deploy.refusedRun": {
+			"kedgr/internal/deploy.Controller.runImageCommand":   true,
+			"kedgr/internal/deploy.Controller.runComposeCommand": true,
+		},
+		"deploy.commandReason": {
+			"kedgr/internal/deploy.Controller.runRestoreCommand": true,
+		},
 	}
 	replacements := map[string]string{
 		"reason.CaptureTaskExcerpt":         "deploy.taskExcerptCapturer.capture",
@@ -2417,6 +2657,9 @@ func evidenceOwnershipSpec(t *testing.T, reasonScope, deployScope *types.Scope, 
 		"Controller.captureCommandTail":     "deploy.Controller.lastLines",
 		"Controller.lastLines":              "reviewed command capture in jobrun.go",
 		"Controller.jobOutput":              "deploy.Controller.runImageCommand",
+		"deploy.commandRefusal":             "reviewed command producers in jobrun.go",
+		"deploy.refusedRun":                 "reviewed command producers in jobrun.go",
+		"deploy.commandReason":              "deploy.Controller.runRestoreCommand",
 	}
 	return targets, allowed, replacements
 }
@@ -2428,11 +2671,13 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 	reasonPkg := loaded["kedgr/internal/reason"]
 	deployPkg := loaded["kedgr/internal/deploy"]
 	jobsPkg := loaded["kedgr/internal/jobs"]
+	backupPkg := loaded["kedgr/internal/backup"]
 
 	ctrlPtr := types.NewPointer(deployPkg.Types.Scope().Lookup("Controller").Type())
 	capturerType := deployPkg.Types.Scope().Lookup("taskExcerptCapturer").Type()
 	matcherPtr := types.NewPointer(deployPkg.Types.Scope().Lookup("secretMatcher").Type())
 	jobsOutcomeType := jobsPkg.Types.Scope().Lookup("Outcome").Type()
+	backupCmdErrType := backupPkg.Types.Scope().Lookup("CommandError").Type()
 	excerptType := reasonPkg.Types.Scope().Lookup("CommandExcerpt").Type()
 	reasonType := reasonPkg.Types.Scope().Lookup("Reason").Type()
 
@@ -2472,7 +2717,10 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 			for _, f := range findings {
 				msgs = append(msgs, f.format(pkg.Fset))
 			}
-			for _, f := range commandRefusalArgChecks(pkg.Syntax, pkg.TypesInfo, pkgPath, cmdRefusalObj, jobsOutcomeType) {
+			for _, f := range constructorCalleeChecks(pkg.Syntax, pkg.TypesInfo, pkgPath, targets) {
+				msgs = append(msgs, f.format(pkg.Fset))
+			}
+			for _, f := range commandRefusalArgChecks(pkg.Syntax, pkg.TypesInfo, pkgPath, cmdRefusalObj, jobsOutcomeType, backupCmdErrType) {
 				msgs = append(msgs, f.format(pkg.Fset))
 			}
 			for k, v := range s {
@@ -2485,7 +2733,7 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 	for _, msg := range ownerFindings {
 		t.Error(msg)
 	}
-	for _, mustHave := range []string{"reason.CaptureTaskExcerpt", "reason.CaptureCommandExcerpt", "reason.CommandRefusal", "taskExcerptCapturer.capture", "Controller.captureCommandTail", "Controller.lastLines"} {
+	for _, mustHave := range []string{"reason.CaptureTaskExcerpt", "reason.CaptureCommandExcerpt", "reason.CommandRefusal", "taskExcerptCapturer.capture", "Controller.captureCommandTail", "Controller.lastLines", "deploy.commandRefusal", "deploy.refusedRun", "deploy.commandReason"} {
 		if len(seenAll[mustHave]) == 0 {
 			t.Errorf("expected at least one reviewed production reference to %s", mustHave)
 		}
@@ -2879,7 +3127,8 @@ func suppressCommandOutput(out jobs.Outcome) jobs.Outcome {
 		})
 
 		// Negative CommandRefusal argument provenance fixtures: even inside commandReason,
-		// passing anything other than jobs.Outcome.Refusal must fail the go/types argument guard.
+		// passing anything other than f.Outcome.Refusal from the incoming *backup.CommandError
+		// must fail the go/types provenance guard.
 		for _, tc := range []struct {
 			name string
 			src  string
@@ -2887,8 +3136,11 @@ func suppressCommandOutput(out jobs.Outcome) jobs.Outcome {
 			{
 				name: "commandReason passes arbitrary fixed reason",
 				src: `package deploy
-import "kedgr/internal/reason"
-func commandReason() reason.Reason {
+import (
+	"kedgr/internal/backup"
+	"kedgr/internal/reason"
+)
+func commandReason(f *backup.CommandError) reason.Reason {
 	return reason.CommandRefusal(reason.Fixed(reason.AdoptPublishedPorts))
 }
 `,
@@ -2897,31 +3149,205 @@ func commandReason() reason.Reason {
 				name: "commandReason passes local variable instead of jobs.Outcome.Refusal",
 				src: `package deploy
 import (
+	"kedgr/internal/backup"
+	"kedgr/internal/reason"
+)
+func commandReason(f *backup.CommandError) reason.Reason {
+	r := f.Outcome.Refusal
+	return reason.CommandRefusal(r)
+}
+`,
+			},
+			{
+				name: "commandReason passes Refusal from locally built jobs.Outcome",
+				src: `package deploy
+import (
+	"kedgr/internal/backup"
 	"kedgr/internal/jobs"
 	"kedgr/internal/reason"
 )
-func commandReason(out jobs.Outcome) reason.Reason {
-	r := out.Refusal
-	return reason.CommandRefusal(r)
+func commandReason(f *backup.CommandError) reason.Reason {
+	var local jobs.Outcome
+	return reason.CommandRefusal(local.Refusal)
+}
+`,
+			},
+			{
+				name: "commandReason fabricates outcome via commandRefusal",
+				src: `package deploy
+import (
+	"kedgr/internal/backup"
+	"kedgr/internal/reason"
+)
+func commandReason(f *backup.CommandError) reason.Reason {
+	out := commandRefusal(f.Outcome, reason.Fixed(reason.AdoptPublishedPorts))
+	return reason.CommandRefusal(out.Refusal)
 }
 `,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				fset, files, info, _, err := checkSourceFixture(t, loaded, "kedgr/internal/deploy", tc.src)
-				if err != nil {
-					t.Fatalf("typecheck %q: %v", tc.name, err)
-				}
-				findings := commandRefusalArgChecks(files, info, "kedgr/internal/deploy", cmdRefusalObj, jobsOutcomeType)
+				fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", []string{"kedgr/internal/deploy.commandReason"}, tc.src)
+				findings := commandRefusalArgChecks([]*ast.File{extra}, info, "kedgr/internal/deploy", cmdRefusalObj, jobsOutcomeType, backupCmdErrType)
 				if len(findings) != 1 {
-					t.Fatalf("expected 1 CommandRefusal argument finding for %q, got %d", tc.name, len(findings))
+					t.Fatalf("expected 1 CommandRefusal provenance finding for %q, got %d", tc.name, len(findings))
 				}
 				msg := findings[0].format(fset)
-				if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "jobs.Outcome.Refusal") {
+				if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "f.Outcome.Refusal") {
 					t.Errorf("unexpected finding %q", msg)
+				}
+				if tc.name == "commandReason fabricates outcome via commandRefusal" {
+					pkgTargets, pkgAllowed, pkgRepl := evidenceOwnershipSpec(t, reasonPkg.Types.Scope(), pkg.Scope(), pkg)
+					ownerFound, _ := objectRefs([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgTargets, pkgAllowed, pkgRepl)
+					if len(ownerFound) != 1 || !strings.Contains(ownerFound[0].format(fset), "deploy.commandRefusal") {
+						t.Fatalf("expected writer-helper ownership guard to reject commandRefusal inside commandReason, got %v", ownerFound)
+					}
 				}
 			})
 		}
+
+		// Negative R-741-s7b-F5 callee-only fixtures inside approved owners: value binding,
+		// passing as an argument, and parenthesized callees must fail everywhere for every
+		// guarded constructor.
+		for _, tc := range []struct {
+			name        string
+			replaceDecl string
+			src         string
+			wantSubstr  string
+		}{
+			{
+				name:        "commandReason binds reason.CommandRefusal to local var",
+				replaceDecl: "kedgr/internal/deploy.commandReason",
+				src: `package deploy
+import (
+	"kedgr/internal/backup"
+	"kedgr/internal/reason"
+)
+func commandReason(f *backup.CommandError) reason.Reason {
+	promote := reason.CommandRefusal
+	return promote(reason.Fixed(reason.AdoptPublishedPorts))
+}
+`,
+				wantSubstr: "used as a value",
+			},
+			{
+				name:        "commandReason passes reason.CommandRefusal as argument",
+				replaceDecl: "kedgr/internal/deploy.commandReason",
+				src: `package deploy
+import (
+	"kedgr/internal/backup"
+	"kedgr/internal/reason"
+)
+func applyReason(fn func(reason.Reason) reason.Reason, r reason.Reason) reason.Reason { return fn(r) }
+func commandReason(f *backup.CommandError) reason.Reason {
+	return applyReason(reason.CommandRefusal, reason.Fixed(reason.AdoptPublishedPorts))
+}
+`,
+				wantSubstr: "used as a value",
+			},
+			{
+				name:        "commandReason parenthesizes reason.CommandRefusal callee",
+				replaceDecl: "kedgr/internal/deploy.commandReason",
+				src: `package deploy
+import (
+	"kedgr/internal/backup"
+	"kedgr/internal/reason"
+)
+func commandReason(f *backup.CommandError) reason.Reason {
+	return (reason.CommandRefusal)(f.Outcome.Refusal)
+}
+`,
+				wantSubstr: "parenthesized callee",
+			},
+			{
+				name:        "captureCommandTail binds reason.CaptureCommandExcerpt to local var",
+				replaceDecl: "kedgr/internal/deploy.Controller.captureCommandTail",
+				src: `package deploy
+import (
+	"context"
+	"kedgr/internal/reason"
+)
+func (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {
+	redact, ok := c.unboundedRedactor(ctx)
+	if !ok {
+		return "", reason.CommandExcerpt{}
+	}
+	fn := reason.CaptureCommandExcerpt
+	return redact(tail), fn(tail)
+}
+`,
+				wantSubstr: "used as a value",
+			},
+			{
+				name:        "taskExcerptCapturer.capture parenthesizes reason.CaptureTaskExcerpt callee",
+				replaceDecl: "kedgr/internal/deploy.taskExcerptCapturer.capture",
+				src: `package deploy
+import (
+	"kedgr/internal/engine"
+	"kedgr/internal/reason"
+)
+func (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcerpt {
+	if !cap.redactable || task.Err == "" {
+		return reason.TaskExcerpt{}
+	}
+	return (reason.CaptureTaskExcerpt)(cap.redact(task.Err))
+}
+`,
+				wantSubstr: "parenthesized callee",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", []string{tc.replaceDecl}, tc.src)
+				pkgTargets, _, _ := evidenceOwnershipSpec(t, reasonPkg.Types.Scope(), pkg.Scope(), pkg)
+				findings := constructorCalleeChecks([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgTargets)
+				if len(findings) != 1 {
+					t.Fatalf("expected 1 callee finding for %q, got %d", tc.name, len(findings))
+				}
+				msg := findings[0].format(fset)
+				if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, tc.wantSubstr) {
+					t.Errorf("unexpected finding %q, want substring %q", msg, tc.wantSubstr)
+				}
+			})
+		}
+
+		// Negative R-741-s7b-F6 writer-helper fixture: unauthorized caller of refusedRun outside jobrun.go.
+		t.Run("unauthorized caller of refusedRun outside command producers", func(t *testing.T) {
+			src := `package deploy
+import "kedgr/internal/jobs"
+func rogueRefusedRun(err error) (jobs.Outcome, error) {
+	return refusedRun(jobs.Outcome{}, err)
+}
+`
+			fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", nil, src)
+			pkgTargets, pkgAllowed, pkgRepl := evidenceOwnershipSpec(t, reasonPkg.Types.Scope(), pkg.Scope(), pkg)
+			findings, _ := objectRefs([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgTargets, pkgAllowed, pkgRepl)
+			if len(findings) != 1 {
+				t.Fatalf("expected 1 writer-helper finding for refusedRun, got %d", len(findings))
+			}
+			msg := findings[0].format(fset)
+			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "jobrun.go") {
+				t.Errorf("unexpected finding %q", msg)
+			}
+		})
+
+		// Negative R-741-s7b-F4 fixture: unauthorized CommandRefusal reference inside internal/reason itself.
+		t.Run("internal/reason package unauthorized CommandRefusal call", func(t *testing.T) {
+			src := `package reason
+func sneakInReason(r Reason) Reason { return CommandRefusal(r) }
+`
+			fset, files, _, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/reason", nil, src)
+			pkgTargets := map[types.Object]string{
+				pkg.Scope().Lookup("CommandRefusal"): "reason.CommandRefusal",
+			}
+			findings, _ := objectRefs(files, info, "kedgr/internal/reason", pkgTargets, allowed, replacements)
+			if len(findings) != 1 {
+				t.Fatalf("expected 1 finding for unauthorized CommandRefusal inside internal/reason, got %d", len(findings))
+			}
+			msg := findings[0].format(fset)
+			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "deploy.commandReason") {
+				t.Errorf("unexpected finding %q", msg)
+			}
+		})
 
 		// Negative package-discovery fixture: an unauthorized CommandRefusal call in a package
 		// outside any hand-written consumer list is caught by the module-wide scanner.
