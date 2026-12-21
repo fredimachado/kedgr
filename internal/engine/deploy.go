@@ -469,9 +469,11 @@ func distributionFailure(resp *http.Response) error {
 			switch {
 			case strings.Contains(message, "unauthorized: authentication required"),
 				strings.Contains(message, "unauthorized: incorrect username or password"),
-				strings.Contains(message, "denied: requested access to the resource is denied"):
+				strings.Contains(message, "denied: requested access to the resource is denied"),
+				message == "no basic auth credentials",
+				(strings.HasPrefix(message, `Get "`) || strings.HasPrefix(message, `Head "`)) && strings.HasSuffix(message, `": no basic auth credentials`):
 				return registrycheck.ErrDenied
-			case message == "manifest unknown", strings.Contains(message, "manifest unknown:"), strings.HasSuffix(message, ": not found"):
+			case message == "manifest unknown", strings.Contains(message, "manifest unknown:"):
 				return registrycheck.ErrNotFound
 			}
 		}

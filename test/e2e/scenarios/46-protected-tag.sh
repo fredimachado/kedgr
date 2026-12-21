@@ -10,10 +10,6 @@ cat > "$MAN/kedgr.yml" <<YML
 project: $PROJECT
 network: $NETWORK
 protected: false
-registries:
-  "$PRIVATE_REG":
-    username: $PRIVATE_USER
-    password_secret: REG_PASS
 apps:
   web:
     kind: image
@@ -36,19 +32,25 @@ git -C "$MAN" commit -qm manifest
 
 registry_failure() {
   local out code id diagnostic
+  local label="${3:-$2}"
   out=$(adm deploy web --version "$1" --manifest-dir "$MAN" 2>&1); code=$?
-  expect_code "$2 deploy fails" 1 "$code" "$out"
-  expect_contains "$2 deploy names reason" "$out" "image resolution failed: $2"
+  expect_code "$label deploy fails" 1 "$code" "$out"
+  expect_contains "$label deploy names reason" "$out" "image resolution failed: $2"
   id=$(sed -nE 's/^diagnostics: kedgr diagnostics ([0-9a-f]{32}).*/\1/p' <<< "$out")
   if [[ ! $id =~ ^[0-9a-f]{32}$ ]]; then
-    fail "$2 operation" 'deploy did not identify one operation'
+    fail "$label operation" 'deploy did not identify one operation'
     return
   fi
   diagnostic=$(adm diagnostics "$id" --project "$PROJECT" 2>&1); code=$?
-  expect_code "$2 diagnostics" 0 "$code" "$diagnostic"
-  expect_contains "$2 diagnostics names check" "$diagnostic" 'deployment image resolution'
-  expect_contains "$2 diagnostics names reason" "$diagnostic" "error: $2"
+  expect_code "$label diagnostics" 0 "$code" "$diagnostic"
+  expect_contains "$label diagnostics names check" "$diagnostic" 'deployment image resolution'
+  expect_contains "$label diagnostics names reason" "$diagnostic" "error: $2"
 }
+
+registry_failure v1 'registry refused the credentials' 'anonymous private registry'
+sed -i "/^apps:/i\\registries:\n  \"$PRIVATE_REG\":\n    username: $PRIVATE_USER\n    password_secret: REG_PASS" "$MAN/kedgr.yml"
+git -C "$MAN" add kedgr.yml
+git -C "$MAN" commit -qm 'configure private registry credential'
 
 out=$(printf '%s' 'wrong-fixture-password' | adm secret set REG_PASS --registry "$PRIVATE_REG" --manifest-dir "$MAN" 2>&1); code=$?
 expect_code 'store refused registry credential' 0 "$code" "$out"
@@ -150,7 +152,7 @@ PY
 if terminal_deploy term; then pass 'SIGTERM at confirmation restores terminal and admits no deploy'; else fail 'SIGTERM at confirmation restores terminal and admits no deploy' 'terminal driver failed'; fi
 if terminal_deploy no; then pass 'declining preview does not deploy'; else fail 'declining preview does not deploy' 'terminal driver failed'; fi
 out=$(adm history web --json 2>&1)
-if jq -e 'length == 2 and all(.[]; .state == "failed")' <<< "$out" >/dev/null; then pass 'decline leaves only failed registry history'; else fail 'decline leaves only failed registry history' 'unexpected history'; fi
+if jq -e 'length == 3 and all(.[]; .state == "failed")' <<< "$out" >/dev/null; then pass 'decline leaves only failed registry history'; else fail 'decline leaves only failed registry history' 'unexpected history'; fi
 expect_contains 'history retains refused credential reason' "$out" 'image resolution failed: registry refused the credentials'
 expect_contains 'history retains missing tag reason' "$out" 'image resolution failed: image tag not found'
 if terminal_deploy yes; then pass 'confirm after retag'; else fail 'confirm after retag' 'terminal driver failed'; fi

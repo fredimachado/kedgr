@@ -41,7 +41,7 @@ func (f registryFlight) request(method string, u *url.URL, auth, accept string) 
 	}
 	resp, err := f.client.Do(req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		if resolutionTimeout(err) {
 			return 0, nil, nil, context.DeadlineExceeded
 		}
 		return 0, nil, nil, errors.New("registry request failed")
@@ -51,6 +51,9 @@ func (f registryFlight) request(method string, u *url.URL, auth, accept string) 
 		return resp.StatusCode, resp.Header, nil, nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if resolutionTimeout(err) {
+		return 0, nil, nil, context.DeadlineExceeded
+	}
 	if err != nil || len(body) > maxResponse {
 		return 0, nil, nil, errors.New("invalid registry response")
 	}

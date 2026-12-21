@@ -11,9 +11,8 @@ var ErrNotFound = errors.New("image tag not found")
 
 // ResolutionCategory returns only fixed public text, never a registry's diagnostic.
 func ResolutionCategory(err error) string {
-	var timeout net.Error
 	switch {
-	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+	case resolutionTimeout(err):
 		return "timeout"
 	case errors.Is(err, ErrDenied):
 		return "registry refused the credentials"
@@ -22,4 +21,9 @@ func ResolutionCategory(err error) string {
 	default:
 		return "check failed"
 	}
+}
+
+func resolutionTimeout(err error) bool {
+	var timeout net.Error
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout()
 }

@@ -193,7 +193,7 @@ func (c *Controller) prepare(ctx context.Context, req Request, image string) (re
 		stopResolve()
 		if err != nil {
 			category := registrycheck.ResolutionCategory(err)
-			return Plan{}, &preflightFailure{check: check, category: category, err: errors.New("image resolution failed: " + category)}
+			return Plan{}, &preflightFailure{check: check, category: category, err: api.OperationFailure("image resolution failed: "+category, nil)}
 		}
 		pinned, err := reference.WithDigest(reference.TrimNamed(named), digest.Digest(d))
 		if err != nil {
