@@ -325,7 +325,7 @@ func (m *migrateRun) placementRefusal(ctx context.Context) string {
 	if target == "" {
 		return "could not read the new server's name"
 	}
-	var nodeLabels map[string]string
+	nodeLabels := map[string]string{"kedgr.server": target}
 	labelsChecked := false
 	if hasLabels {
 		probed, err := m.srv.nodeLabels(ctx)
@@ -342,12 +342,23 @@ func (m *migrateRun) placementRefusal(ctx context.Context) string {
 			labelsChecked = true
 		}
 	}
+	facts := manifest.ServerFacts{
+		Name:   target,
+		Labels: nodeLabels,
+	}
 	var mismatches []string
 	for _, a := range m.c.Apps {
 		var wrong []string
 		for _, srv := range a.Servers {
-			if srv != target {
+			switch manifest.Admit(manifest.OnServer{Server: srv}, facts) {
+			case nil:
+			case manifest.WrongServer:
+				if !manifest.ValidServerName(srv) {
+					return migratePlacementMismatch
+				}
 				wrong = append(wrong, srv)
+			default:
+				return migratePlacementMismatch
 			}
 		}
 		if len(wrong) > 0 {
@@ -360,8 +371,15 @@ func (m *migrateRun) placementRefusal(ctx context.Context) string {
 			if len(r.Labels) == 0 {
 				continue
 			}
-			if missing := missingPlacementLabels(r.Labels, nodeLabels); len(missing) > 0 {
-				mismatches = append(mismatches, placementLabelsMismatchLine(a.Name, r.Role, missing))
+			want := manifest.OnLabels{
+				Labels: manifest.LabelsFromMap(r.Labels),
+			}
+			switch reason := manifest.Admit(want, facts).(type) {
+			case nil:
+			case manifest.MissingLabels:
+				mismatches = append(mismatches, placementLabelsMismatchLine(a.Name, r.Role, reason))
+			default:
+				mismatches = append(mismatches, placementLabelsMismatchLine(a.Name, r.Role, nil))
 			}
 		}
 	}
@@ -382,19 +400,6 @@ func placementMismatchLine(app string, servers []string, target string) string {
 		remedy = "remove ingress.cloudflare.placement.server and run kedgr ingress apply before the move"
 	}
 	return "app " + app + ": its placement names " + noun + ", but the new server's agent is named " + target + ": " + remedy
-}
-
-// missingPlacementLabels returns the sorted required labels that have does not satisfy (key exact, value without case,
-// matching Swarm's node.labels.KEY==VALUE constraint).
-func missingPlacementLabels(required, have map[string]string) []manifest.LabelPair {
-	var missing []manifest.LabelPair
-	for _, k := range slices.Sorted(maps.Keys(required)) {
-		want := required[k]
-		if got, ok := have[k]; !ok || !strings.EqualFold(got, want) {
-			missing = append(missing, manifest.LabelPair{Key: k, Value: want})
-		}
-	}
-	return missing
 }
 
 func placementLabelsMismatchLine(app, role string, missing []manifest.LabelPair) string {
@@ -451,11 +456,18 @@ func (m *migrateRun) volumeRefusal(ctx context.Context, claims map[string]string
 	case err != nil:
 		return m.errText(err)
 	}
-	foreign := foreignVolumes(names, held, claims)
-	for _, name := range foreign {
-		m.lines = append(m.lines, "volume "+name+migrateForeignVolume)
+	facts := manifest.ServerFacts{Held: held}
+	blocked := false
+	for _, name := range names {
+		want := manifest.CopyVolume{
+			Name: name, DiscardAttempt: claims[name],
+		}
+		if manifest.Admit(want, facts) != nil {
+			m.lines = append(m.lines, "volume "+name+migrateForeignVolume)
+			blocked = true
+		}
 	}
-	if len(foreign) > 0 {
+	if blocked {
 		return migrateVolumeInTheWay
 	}
 	return ""

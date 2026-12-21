@@ -207,18 +207,6 @@ func discardedClaims(step migrationStep, v migrationView) map[string]string {
 	return claims
 }
 
-// foreignVolumes are the names, in order, that held holds and that the discard does not remove: no claim for that name, or
-// a label other than the claim's attempt.
-func foreignVolumes(names []string, held, claims map[string]string) []string {
-	var foreign []string
-	for _, n := range names {
-		if attempt, ok := held[n]; ok && (claims[n] == "" || attempt != claims[n]) {
-			foreign = append(foreign, n)
-		}
-	}
-	return foreign
-}
-
 // newMoveStep is Table 2: no move on the configured agent, or a finished one there and another server selected.
 func newMoveStep(v migrationView) (migrationStep, string) {
 	if reason := targetRefusal(v.Target); reason != "" {

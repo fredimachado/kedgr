@@ -24,7 +24,7 @@ type siteRule struct {
 	forbidStrings       []string
 }
 
-var deployAdmissionSites = []admissionSite{
+var trackedAdmissionSites = []admissionSite{
 	{File: "internal/deploy/placement.go", Receiver: "placementView", Function: "check"},
 	{File: "internal/deploy/placement.go", Receiver: "placementView", Function: "serverNode"},
 	{File: "internal/deploy/placement.go", Receiver: "placementView", Function: "dataPinned"},
@@ -39,6 +39,8 @@ var deployAdmissionSites = []admissionSite{
 	{File: "internal/deploy/spec.go", Receiver: "", Function: "serviceSpec"},
 	{File: "internal/deploy/ingress_ops.go", Receiver: "Controller", Function: "connectorCurrent"},
 	{File: "internal/deploy/handoff.go", Receiver: "", Function: "handoffPlacement"},
+	{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "placementRefusal"},
+	{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "volumeRefusal"},
 }
 
 var admissionSiteRules = map[admissionSite]siteRule{
@@ -99,18 +101,28 @@ var admissionSiteRules = map[admissionSite]siteRule{
 		requireMethodCall: "NodeLabels",
 		forbidCalls:       []string{"pinnedServers", "placementLabels", "EqualFold"},
 	},
+	{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "placementRefusal"}: {
+		requireManifestCall: "Admit",
+		forbidCalls:         []string{"missingPlacementLabels", "EqualFold"},
+	},
+	{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "volumeRefusal"}: {
+		requireManifestCall: "Admit",
+		forbidCalls:         []string{"foreignVolumes"},
+	},
 }
 
-var removedDeployHelpers = map[string][]string{
-	"internal/deploy/placement.go": {"hasLabels", "labelMatches"},
-	"internal/deploy/spec.go":      {"placementConstraints", "labelConstraints"},
-	"internal/deploy/handoff.go":   {"pinnedServers", "placementLabels"},
+var removedAdmissionHelpers = map[string][]string{
+	"internal/deploy/placement.go":   {"hasLabels", "labelMatches"},
+	"internal/deploy/spec.go":        {"placementConstraints", "labelConstraints"},
+	"internal/deploy/handoff.go":     {"pinnedServers", "placementLabels"},
+	"internal/cli/migrate_run.go":    {"missingPlacementLabels"},
+	"internal/cli/migrate_decide.go": {"foreignVolumes"},
 }
 
 func TestPlacementAdmissionOwnership(t *testing.T) {
 	byFile := map[string][]admissionSite{}
 	var files []string
-	for _, site := range deployAdmissionSites {
+	for _, site := range trackedAdmissionSites {
 		if _, seen := byFile[site.File]; !seen {
 			files = append(files, site.File)
 		}
@@ -128,6 +140,23 @@ func TestPlacementAdmissionOwnership(t *testing.T) {
 			t.Error(p)
 		}
 		visited += len(byFile[rel])
+	}
+	for rel, forbidden := range removedAdmissionHelpers {
+		if _, already := byFile[rel]; already {
+			continue
+		}
+		full := filepath.Join("..", "..", filepath.FromSlash(rel))
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, full, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		for _, d := range file.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if ok && receiverTypeName(fn) == "" && slices.Contains(forbidden, fn.Name.Name) {
+				t.Errorf("%s: legacy placement helper %s must be removed", fset.Position(fn.Pos()), fn.Name.Name)
+			}
+		}
 	}
 	if visited == 0 {
 		t.Fatal("admission ownership guard visited no sites")
@@ -150,7 +179,7 @@ func admissionProblems(fset *token.FileSet, file *ast.File, sites []admissionSit
 
 	var problems []string
 	fileKey := filepath.ToSlash(sites[0].File)
-	for _, forbidden := range removedDeployHelpers[fileKey] {
+	for _, forbidden := range removedAdmissionHelpers[fileKey] {
 		if fn, ok := decls["."+forbidden]; ok {
 			problems = append(problems, fmt.Sprintf("%s: legacy placement helper %s must be removed", fset.Position(fn.Pos()), forbidden))
 		}
