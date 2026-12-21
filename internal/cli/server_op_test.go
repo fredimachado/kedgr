@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 
 	"kedgr/internal/agent"
 	"kedgr/internal/engine"
+	"kedgr/internal/nodeproto"
 	"kedgr/internal/scope"
 	"kedgr/internal/setup"
 	"kedgr/internal/state"
@@ -1172,5 +1175,141 @@ func TestServerDrainFailsClosedOnUndecodableServiceSpec(t *testing.T) {
 				t.Fatalf("active node with bad placement spec: code=%d out=%q err=%q updates=%v, want exit 1 %q and no updates", code, out.String(), errs.String(), cluster.updates, want)
 			}
 		})
+	})
+}
+
+type serverOpPipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newServerOpPipeListener() *serverOpPipeListener {
+	return &serverOpPipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (l *serverOpPipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *serverOpPipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *serverOpPipeListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+}
+
+func (l *serverOpPipeListener) dial(ctx context.Context) (net.Conn, error) {
+	a, b := net.Pipe()
+	select {
+	case l.conns <- b:
+		return a, nil
+	case <-l.closed:
+		_ = a.Close()
+		_ = b.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		_ = a.Close()
+		_ = b.Close()
+		return nil, ctx.Err()
+	}
+}
+
+type serverOpNodesCluster struct {
+	engine.Cluster
+	nodes []engine.Node
+}
+
+func (c serverOpNodesCluster) Nodes(context.Context) ([]engine.Node, error) { return c.nodes, nil }
+
+type serverOpLocalHost struct {
+	engine.Host
+	nodeID string
+}
+
+func (h serverOpLocalHost) NodeID(context.Context) (string, error) { return h.nodeID, nil }
+
+func TestServerDrainHealthUnansweredInspectDiagnostic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ln := newServerOpPipeListener()
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case nodeproto.HelloPath:
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"protocol":%d,"node_id":%q}`, nodeproto.Protocol, opAPI1NodeID)
+				case "/v1.44/containers/c1/json":
+					select {
+					case <-time.After(200 * time.Millisecond):
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"Id":"c1","State":{"Running":true,"Health":{"Status":"healthy"}}}`)
+					case <-r.Context().Done():
+					}
+				case "/v1.44/containers/c3/json":
+					<-r.Context().Done()
+				default:
+					http.NotFound(w, r)
+				}
+			}),
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = srv.Serve(ln)
+		}()
+		t.Cleanup(func() {
+			_ = ln.Close()
+			_ = srv.Close()
+			<-done
+		})
+
+		cluster := newFakeServerOpCluster()
+		hs, err := engine.HostsOf("s1", map[string]engine.Host{"s1": serverOpLocalHost{nodeID: opAgentNodeID}})
+		if err != nil {
+			t.Fatalf("engine.HostsOf: %v", err)
+		}
+		hs.RegisterForTest(engine.Remote{NodeID: opAPI1NodeID, Token: []byte("tok")}, ln.dial)
+		engine.Assemble(serverOpNodesCluster{nodes: cluster.nodes}, hs)
+
+		realAPI1, err := hs.Host(t.Context(), "api1")
+		if err != nil {
+			t.Fatalf("hs.Host(api1): %v", err)
+		}
+
+		hosts := newFakeServerOpHosts()
+		hosts.hosts["api1"].onHealth = func(ctx context.Context, id string) (string, error) {
+			return realAPI1.InspectContainerHealth(ctx, id)
+		}
+		spec := json.RawMessage(`{"Labels":{"kedgr.project":"shop","kedgr.environment":"prod","kedgr.app":"web","kedgr.role":"web"},"Mode":{"Replicated":{"Replicas":2}},"TaskTemplate":{"ContainerSpec":{"Healthcheck":{"Test":["CMD","true"]}}}}`)
+		cluster.services = []engine.InventoryService{{ID: "svc1", Spec: spec}}
+		cluster.snaps["svc1"] = engine.ServiceSnapshot{ID: "svc1", Spec: spec}
+		cluster.tasks["svc1"] = []engine.ServiceTask{
+			{ID: "t1", ServiceID: "svc1", NodeID: opAPI1NodeID, ContainerID: "c1", Slot: 1, DesiredState: "running", State: "running"},
+			{ID: "t2", ServiceID: "svc1", NodeID: opAPI2NodeID, ContainerID: "c2", Slot: 2, DesiredState: "running", State: "running"},
+		}
+		cluster.onDrain = func() {
+			cluster.mu.Lock()
+			cluster.tasks["svc1"] = []engine.ServiceTask{
+				{ID: "t3", ServiceID: "svc1", NodeID: opAPI1NodeID, ContainerID: "c3", Slot: 2, DesiredState: "running", State: "running"},
+				{ID: "t1", ServiceID: "svc1", NodeID: opAPI1NodeID, ContainerID: "c1", Slot: 1, DesiredState: "running", State: "running"},
+			}
+			cluster.mu.Unlock()
+		}
+
+		var journals []string
+		deps := newTestServerOpDeps(cluster, hosts, nil, nil, &journals)
+		var out, errs bytes.Buffer
+		code := execServerOp(context.Background(), serverOpOptions{action: "drain", name: "api2", login: "ops", timeout: 5100 * time.Millisecond}, deps, &out, &errs)
+		want := "drained api2, but shop/prod/web role web is not confirmed ready elsewhere after 5.1s\n"
+		if code != 1 || out.Len() != 0 || errs.String() != want {
+			t.Fatalf("drain with unanswered remote inspect: code=%d out=%q err=%q, want exit 1 %q", code, out.String(), errs.String(), want)
+		}
 	})
 }

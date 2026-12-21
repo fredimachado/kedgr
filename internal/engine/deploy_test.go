@@ -539,8 +539,11 @@ func TestInventoryClientTimeoutBeforeHeadersVsBodyTimeout(t *testing.T) {
 				if !errors.Is(err, context.DeadlineExceeded) {
 					t.Errorf("errors.Is(err, context.DeadlineExceeded) = false (err=%v)", err)
 				}
-				if !errors.Is(err, ErrTransport) {
-					t.Errorf("errors.Is(err, ErrTransport) = false (err=%v)", err)
+				if !errors.Is(err, ErrUnansweredDeadline) {
+					t.Errorf("errors.Is(err, ErrUnansweredDeadline) = false (err=%v)", err)
+				}
+				if errors.Is(err, ErrTransport) {
+					t.Errorf("unanswered client deadline must not match ErrTransport (err=%v)", err)
 				}
 				if elapsed := time.Since(started); elapsed != 5*time.Second {
 					t.Errorf("elapsed = %v, want 5s", elapsed)
@@ -569,6 +572,9 @@ func TestInventoryClientTimeoutBeforeHeadersVsBodyTimeout(t *testing.T) {
 				}
 				if errors.Is(err, ErrTransport) {
 					t.Errorf("response body timeout must not match ErrTransport (err=%v)", err)
+				}
+				if errors.Is(err, ErrUnansweredDeadline) {
+					t.Errorf("response body timeout must not match ErrUnansweredDeadline (err=%v)", err)
 				}
 				if elapsed := time.Since(started); elapsed != 5*time.Second {
 					t.Errorf("elapsed = %v, want 5s", elapsed)

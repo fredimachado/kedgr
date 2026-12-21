@@ -807,7 +807,7 @@ func (e pruneCause) Error() string { return e.public.Text() }
 // inventoryFailure classifies an inventory read failure by identity: Docker transport/host unavailability
 // becomes DockerUnavailable, otherwise the specific typed inventory category.
 func inventoryFailure(err error, what reason.Reason) error {
-	if errors.Is(err, engine.ErrTransport) || errors.Is(err, errHostsUnavailable) {
+	if errors.Is(err, engine.ErrTransport) || errors.Is(err, engine.ErrUnansweredDeadline) || errors.Is(err, errHostsUnavailable) {
 		return pruneCause{public: reason.Fixed(reason.DockerUnavailable)}
 	}
 	return pruneCause{public: what}
@@ -832,7 +832,7 @@ func pruneFailure(err error) reason.Reason {
 		}
 	}
 	switch {
-	case errors.Is(err, engine.ErrTransport), errors.Is(err, errHostsUnavailable):
+	case errors.Is(err, engine.ErrTransport), errors.Is(err, engine.ErrUnansweredDeadline), errors.Is(err, errHostsUnavailable):
 		return reason.Fixed(reason.DockerUnavailable)
 	case errors.Is(err, errPruneHistory), errors.Is(err, errAppliedRelease), errors.Is(err, errAppliedManifest), errors.Is(err, errAppliedApp):
 		return reason.Fixed(reason.PruneReleaseHistoryUnavailable)

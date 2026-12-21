@@ -6,12 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
@@ -1013,4 +1018,142 @@ func TestComposeRestoreCommandLooksOnTheAppsServer(t *testing.T) {
 	if _, _, err := c.restoreJob(context.Background(), req); errText(err) != want {
 		t.Fatalf("restore job with b unreachable: %v, want %q", err, want)
 	}
+}
+
+type composePipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newComposePipeListener() *composePipeListener {
+	return &composePipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (l *composePipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *composePipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *composePipeListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+}
+
+func (l *composePipeListener) dial(ctx context.Context) (net.Conn, error) {
+	a, b := net.Pipe()
+	select {
+	case l.conns <- b:
+		return a, nil
+	case <-l.closed:
+		_ = a.Close()
+		_ = b.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		_ = a.Close()
+		_ = b.Close()
+		return nil, ctx.Err()
+	}
+}
+
+type staticComposePSHost struct {
+	ps string
+}
+
+func (h staticComposePSHost) RunCompose(_ context.Context, _ engine.ComposeRun) ([]byte, []byte, error) {
+	return []byte(h.ps), nil, nil
+}
+
+type remoteClusterNodes struct {
+	engine.Cluster
+	nodes []engine.Node
+}
+
+func (c remoteClusterNodes) Nodes(context.Context) ([]engine.Node, error) { return c.nodes, nil }
+
+type localAgentNodeHost struct {
+	engine.Host
+	nodeID string
+}
+
+func (h localAgentNodeHost) NodeID(context.Context) (string, error) { return h.nodeID, nil }
+
+func TestRemoteComposeReadinessSurvivesUnansweredInspectTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ln := newComposePipeListener()
+		var inspects atomic.Int32
+		upStarted := time.Now().UTC()
+		startedAt := upStarted.Add(time.Second).Format(time.RFC3339Nano)
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case nodeproto.HelloPath:
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"protocol":%d,"node_id":"n2"}`, nodeproto.Protocol)
+				case "/v1.44/containers/c1/json":
+					if inspects.Add(1) == 1 {
+						<-r.Context().Done()
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"Id":"c1","RestartCount":0,"State":{"Status":"running","Running":true,"StartedAt":%q,"Health":{"Status":"healthy"}}}`, startedAt)
+				default:
+					http.NotFound(w, r)
+				}
+			}),
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = srv.Serve(ln)
+		}()
+		t.Cleanup(func() {
+			_ = ln.Close()
+			_ = srv.Close()
+			<-done
+		})
+
+		hs, err := engine.HostsOf("a", map[string]engine.Host{"a": localAgentNodeHost{nodeID: "n1"}})
+		if err != nil {
+			t.Fatalf("engine.HostsOf: %v", err)
+		}
+		hs.RegisterForTest(engine.Remote{NodeID: "n2", Token: []byte("tok")}, ln.dial)
+		engine.Assemble(remoteClusterNodes{nodes: []engine.Node{
+			{ID: "n1", Hostname: "a", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "a"}},
+			{ID: "n2", Hostname: "b", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "b"}},
+		}}, hs)
+
+		remoteHost, err := hs.Host(t.Context(), "b")
+		if err != nil {
+			t.Fatalf("hs.Host(b): %v", err)
+		}
+
+		zero := time.Duration(0)
+		c := &Controller{Engine: &positiveEngine{}, rolloutHold: &zero}
+		psLine := `{"ID":"c1","Service":"db","State":"running","Health":"healthy"}` + "\n"
+		site := composeSite{
+			composeHost: staticComposePSHost{ps: psLine},
+			host:        remoteHost,
+			remote:      true,
+			server:      "b",
+		}
+		deadline := upStarted.Add(30 * time.Second)
+		if err := c.waitComposeOn(t.Context(), site, "proj-prod-db", "/compose", nil, upStarted, deadline, 30*time.Second); err != nil {
+			t.Fatalf("waitComposeOn failed after first unanswered inspect timeout: %v (inspects=%d)", err, inspects.Load())
+		}
+		if inspects.Load() < 2 {
+			t.Fatalf("expected at least 2 inspect attempts (1 timeout + 1 success), got %d", inspects.Load())
+		}
+		if elapsed := time.Since(upStarted); elapsed < 5*time.Second {
+			t.Fatalf("elapsed = %v, want >= 5s (first inspect client timeout)", elapsed)
+		}
+	})
 }

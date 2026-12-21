@@ -150,12 +150,17 @@ const dockerAPI = "v1.44"
 // ErrTransport means the Docker request failed before an HTTP response arrived.
 var ErrTransport = errors.New("Docker unavailable") //nolint:staticcheck // Docker is a proper name.
 
+// ErrUnansweredDeadline means the Docker HTTP client's own deadline passed before any response headers arrived.
+// It is kept distinct from ErrTransport so remote inspect retries (Compose readiness, server drain health) do not
+// abort as unreachable-server faults, while prune inventory still classifies it as Docker unavailable.
+var ErrUnansweredDeadline = errors.New("Docker unavailable") //nolint:staticcheck // Docker is a proper name.
+
 // RequestError preserves the cause and the time available to the request when it started.
 type RequestError struct {
-	cause     error
-	deadline  time.Duration
-	message   string
-	transport bool
+	cause              error
+	deadline           time.Duration
+	message            string
+	unansweredDeadline bool
 }
 
 func (e *RequestError) Error() string {
@@ -166,8 +171,8 @@ func (e *RequestError) Error() string {
 }
 
 func (e *RequestError) Unwrap() []error {
-	if e.transport {
-		return []error{e.cause, ErrTransport}
+	if e.unansweredDeadline {
+		return []error{e.cause, ErrUnansweredDeadline}
 	}
 	return []error{e.cause}
 }
@@ -220,7 +225,7 @@ func unanswered(ctx context.Context, sent error, deadline time.Duration) error {
 	case ctx.Err() != nil:
 		return &RequestError{cause: ctx.Err(), deadline: deadline}
 	case errors.Is(sent, context.DeadlineExceeded):
-		return &RequestError{cause: context.DeadlineExceeded, deadline: deadline, message: ErrTransport.Error(), transport: true}
+		return &RequestError{cause: context.DeadlineExceeded, deadline: deadline, message: ErrTransport.Error(), unansweredDeadline: true}
 	}
 	return &RequestError{cause: ErrTransport, deadline: deadline}
 }

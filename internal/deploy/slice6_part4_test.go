@@ -342,7 +342,7 @@ func TestPruneUnansweredTimeoutVsBodyTimeout(t *testing.T) {
 	}{
 		{
 			name:     "unanswered_before_headers",
-			err:      errors.Join(context.DeadlineExceeded, engine.ErrTransport),
+			err:      errors.Join(context.DeadlineExceeded, engine.ErrUnansweredDeadline),
 			wantCode: reason.DockerUnavailable,
 			wantText: "Docker unavailable",
 		},
