@@ -235,14 +235,40 @@ func TestPlacementAdmissionDoesNotChangeHostSelection(t *testing.T) {
 		cluster := hostWorkCluster()
 		// Remove kedgr.server label from drained node d to confirm readImage uses resolved identity, not fresh admission.
 		delete(cluster.nodes[3].Labels, "kedgr.server")
-		c, _ := productionPlacement(t, cluster)
+		c, nodes := productionPlacement(t, cluster, map[string]map[string]nodeAnswer{
+			"n4": {"marker-d": {status: 200, body: `{"Name":"marker-d"}`}},
+		})
 		var visited int
 		err := c.readImage(ctx, []manifest.Where{manifest.OnServer{Server: "d"}}, func(h Host) bool {
 			visited++
-			return h != nil
+			if _, isAgent := h.(agentNodeHost); isAgent {
+				t.Errorf("readImage visited agent host a instead of drained pinned server d")
+				return false
+			}
+			v, ok := h.(interface {
+				VolumeExists(context.Context, string) (bool, error)
+			})
+			if !ok {
+				t.Errorf("readImage passed host %T without VolumeExists", h)
+				return false
+			}
+			exists, verr := v.VolumeExists(ctx, "marker-d")
+			if verr != nil || !exists {
+				t.Errorf("readImage passed wrong host (marker-d exists=%v, err=%v); want server d's host", exists, verr)
+				return false
+			}
+			return true
 		})
 		if err != nil || visited != 1 {
 			t.Fatalf("readImage on drained pinned server d = %v (visited=%d), want nil (visited=1)", err, visited)
+		}
+		if got := nodes["n4"].answered(); got != 1 {
+			t.Errorf("drained server d (n4) answered %d hellos, want 1", got)
+		}
+		for _, id := range []string{"n2", "n3"} {
+			if got := nodes[id].answered(); got != 0 {
+				t.Errorf("non-matching server %s answered %d hellos, want 0", id, got)
+			}
 		}
 	})
 }
