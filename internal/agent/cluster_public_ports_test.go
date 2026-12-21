@@ -229,15 +229,20 @@ func TestAcceptedPortSurvivesDockerReadFailure(t *testing.T) {
 	for _, path := range []string{"monitor", "doctor"} {
 		t.Run(path, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				host := &acceptanceHost{ports: []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp"}}}
+				host := &acceptanceHost{ports: []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp", Container: "first-db", Image: "postgres"}}}
 				e := acceptanceEngine(t, host)
 				reading := readPublicPorts(context.Background(), e)
-				if len(reading.ports) != 1 || !reading.ports[0].Published {
+				if len(reading.ports) != 1 || reading.ports[0].Publisher == nil {
 					t.Fatalf("initial publication: %+v", reading)
 				}
 				keys := map[string]bool{reading.ports[0].key(): true}
 				reader := func(context.Context) (map[string]bool, error) { return keys, nil }
-				for _, failed := range []bool{false, true, false} {
+				for step, failed := range []bool{false, false, true, false} {
+					name, image := "first-db", "postgres"
+					if step > 0 {
+						name, image = "replacement-db", "test/postgres"
+					}
+					host.ports[0].Container, host.ports[0].Image = name, image
 					if failed {
 						host.err = errors.New("private Docker failure")
 					} else {
@@ -261,7 +266,7 @@ func TestAcceptedPortSurvivesDockerReadFailure(t *testing.T) {
 						}
 						detail = got.Detail
 					}
-					if !strings.Contains(detail, "5432 PostgreSQL on 0.0.0.0") || strings.Count(detail, " (accepted)") != 1 || strings.Contains(detail, " (published by a container)") == failed || strings.Contains(detail, "Not checked: container ports") != failed {
+					if !strings.Contains(detail, "5432 PostgreSQL on 0.0.0.0") || strings.Count(detail, " (accepted)") != 1 || strings.Contains(detail, " (published by container "+name+" from image "+image+")") == failed || failed && strings.Contains(detail, "published by") || strings.Contains(detail, "Not checked: container ports") != failed {
 						t.Fatalf("failed=%t detail: %s", failed, detail)
 					}
 				}

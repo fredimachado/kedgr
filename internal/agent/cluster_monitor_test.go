@@ -270,12 +270,20 @@ func TestClusterPublicPortFindingsSurviveRestart(t *testing.T) {
 		const postgres, redis = "0: 00000000:1538 00000000:0000 0A\n", "1: 00000000:18EB 00000000:0000 0A\n"
 		for i, tc := range []struct{ sockets, text string }{
 			{postgres, "🟠 " + subject + "listening on a public address: 5432 PostgreSQL on 0.0.0.0. A listening port is not proof that it is reachable, since a firewall may sit in front. Not checked: container ports."},
-			{postgres + redis, "🟠 new finding: " + subject + "6379 Redis on 0.0.0.0"},
+			{postgres + redis, "🟠 new finding: " + subject + "6379 Redis on 0.0.0.0 (published by container redis-a from image redis)"},
 			{postgres + redis, ""},
 		} {
 			setHostFiles(t, map[string]string{"proc/net/tcp": tc.sockets})
 			func() {
-				c := openCutoverCluster(t, Shared{}, f, deliveries)
+				sh := Shared{}
+				if i > 0 {
+					name, image := "redis-a", "redis"
+					if i > 1 {
+						name, image = "redis-b", "test/redis"
+					}
+					sh.Engine = acceptanceEngine(t, &acceptanceHost{ports: []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 6379, Type: "tcp", Container: name, Image: image}}})
+				}
+				c := openCutoverCluster(t, sh, f, deliveries)
 				defer c.Close()
 				c.Start(context.Background())
 				synctest.Wait()
@@ -298,15 +306,15 @@ func TestClusterPublicPortFindingsSurviveRestart(t *testing.T) {
 
 func TestDeliveredPublicPortSurvivesDockerReadFailure(t *testing.T) {
 	setHostFiles(t, map[string]string{"proc/net/tcp": "0: 00000000:1538 00000000:0000 0A\n"})
-	published, _ := doctorDockerContainers(t, nil, `[{"Ports":[{"IP":"0.0.0.0","PublicPort":5432,"Type":"tcp"}]}]`)
+	published, _ := doctorDockerContainers(t, nil, `[{"Names":["/first-db"],"Image":"postgres:16","Ports":[{"IP":"0.0.0.0","PublicPort":5432,"Type":"tcp"}]}]`)
+	replacement, _ := doctorDockerContainers(t, nil, `[{"Names":["/replacement-db"],"Image":"test/postgres:17","Ports":[{"IP":"0.0.0.0","PublicPort":5432,"Type":"tcp"}]}]`)
 	failed, _ := doctorDockerContainers(t, nil, "not JSON")
 	// The readings use real Docker clients, so they are taken before the bubble, whose clock cannot wait on a socket.
 	var results []monitor.Result
-	for _, e := range []*engine.Engine{published, failed, published} {
+	for _, e := range []*engine.Engine{published, replacement, failed, replacement} {
 		results = append(results, publicPorts(context.Background(), e, "", nil))
 	}
-	if !strings.Contains(results[0].Detail, "(published by a container)") || strings.Contains(results[1].Detail, "(published by a container)") ||
-		!results[1].FindingsIncomplete {
+	if !strings.Contains(results[0].Detail, "(published by container first-db from image postgres)") || !strings.Contains(results[1].Detail, "(published by container replacement-db from image test/postgres)") || strings.Contains(results[2].Detail, "published by") || !results[2].FindingsIncomplete || results[3].Detail != results[1].Detail {
 		t.Fatalf("readings do not lose the publication: %+v", results)
 	}
 	synctest.Test(t, func(t *testing.T) {
@@ -346,7 +354,7 @@ func TestDeliveredPublicPortSurvivesDockerReadFailure(t *testing.T) {
 				t.Errorf("reading %d: deliveries %q, want %d", i+1, got, want)
 			}
 			for _, d := range got {
-				if !strings.HasPrefix(d.text, "🟠 server ") || !strings.Contains(d.text, "5432 PostgreSQL on 0.0.0.0 (published by a container)") {
+				if !strings.HasPrefix(d.text, "🟠 server ") || !strings.Contains(d.text, "5432 PostgreSQL on 0.0.0.0 (published by container first-db from image postgres)") {
 					t.Errorf("reading %d: unexpected delivery %+v", i+1, d)
 				}
 			}

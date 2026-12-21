@@ -20,7 +20,7 @@ import (
 
 const checksAcceptUsage = "usage: kedgr checks [--cluster | accept public_ports] [flags]"
 const checksAcceptUpgrade = "this agent does not support accepting public ports; upgrade it with kedgr setup"
-const checksAcceptBody = `{"server":"fixture","accepted":["5432 PostgreSQL on 0.0.0.0 (published by a container)"]}`
+const checksAcceptBody = `{"server":"fixture","accepted":["5432 PostgreSQL on 0.0.0.0 (published by container test-db from image postgres)"]}`
 
 type checksAcceptRequest struct{ method, path, auth, body string }
 
@@ -129,7 +129,7 @@ func TestChecksAcceptValidatesBeforeResolving(t *testing.T) {
 }
 
 func TestChecksAcceptPrintsCompleteInventory(t *testing.T) {
-	lines := []string{"2377 Swarm management on ::", "6501 on 0.0.0.0 (published by a container)", "7946 Swarm gossip on ::"}
+	lines := []string{"2377 Swarm management on ::", "6501 on 0.0.0.0 (published by container test-publisher-long-name-1234… from image test/image)", "7946 Swarm gossip on ::"}
 	for port := 10000; port < 10040; port++ {
 		lines = append(lines, fmt.Sprintf("%d on 0.0.0.0", port))
 	}

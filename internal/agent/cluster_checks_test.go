@@ -155,10 +155,10 @@ func TestAcceptPublicPortsReadsCurrentInventory(t *testing.T) {
 		if err := f.h.cluster.store.PutCheck(t.Context(), state.CheckState{Name: "public_ports", State: monitor.Warning, Detail: "stale 6501"}); err != nil {
 			t.Fatal(err)
 		}
-		f.daemon.ports = []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp"}, {IP: "0.0.0.0", PublicPort: 5432, Type: "tcp"}, {IP: "::", PublicPort: 22, Type: "tcp"}}
+		f.daemon.ports = []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp", Container: "test-db", Image: "postgres"}, {IP: "0.0.0.0", PublicPort: 5432, Type: "tcp", Container: "test-db", Image: "postgres"}, {IP: "::", PublicPort: 22, Type: "tcp"}}
 		for step := 0; step < 4; step++ {
 			wantKeys := []string{"0.0.0.0:5432", "[::]:22"}
-			wantLines := []string{"22 SSH on :: (published by a container)", "5432 PostgreSQL on 0.0.0.0 (published by a container)"}
+			wantLines := []string{"22 SSH on :: (published by a container)", "5432 PostgreSQL on 0.0.0.0 (published by container test-db from image postgres)"}
 			if step >= 2 {
 				f.daemon.ports = nil
 				wantKeys = []string{"0.0.0.0:5432"}
