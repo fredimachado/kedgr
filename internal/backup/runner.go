@@ -101,6 +101,9 @@ var (
 // refusals are the fixed texts that may be shown for any request, such as the text of a failed restore operation.
 var refusals = []Refusal{ErrBackupRunning, ErrUnknownBackup, ErrCredentials, ErrStorage, ErrNotFound, ErrInvalidSidecar, ErrVolumeName, ErrVolumeExists, ErrCommandBackup, ErrVolumeBackup, ErrCommands, ErrBackupKey}
 
+// Refusals returns a copy of the fixed refusal texts owned by the backup package.
+func Refusals() []Refusal { return slices.Clone(refusals) }
+
 // PublicRefusal reports whether s is one of the fixed refusal texts, which hold no names and so may be shown.
 func PublicRefusal(s string) bool { return slices.Contains(refusals, Refusal(s)) }
 

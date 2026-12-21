@@ -301,19 +301,20 @@ func TestEvidenceRequiresCompleteCaptureInventory(t *testing.T) {
 	t.Run("task excerpt capture returns zero on partial secret read failure", func(t *testing.T) {
 		dir := t.TempDir()
 		s := openStoreAt(t, dir)
-		if err := s.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "GOOD"}, []byte("GOOD_SECRET_111")); err != nil {
+		// Name the good secret so it sorts before the corrupted row in ORDER BY name, ensuring
+		// redactionValues reads and accumulates a valid secret before hitting the later error.
+		if err := s.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "A_GOOD"}, []byte("GOOD_SECRET_111")); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "CORRUPT"}, []byte("CORRUPT_SECRET_222")); err != nil {
+		if err := s.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "Z_CORRUPT"}, []byte("CORRUPT_SECRET_222")); err != nil {
 			t.Fatal(err)
 		}
-		// Corrupt the ciphertext of one secret row so Secrets() lists both, but reading values fails partway.
 		db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		if _, err := db.ExecContext(ctx, `UPDATE secrets SET sealed = X'deadbeef' WHERE name = 'CORRUPT'`); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE secrets SET sealed = X'deadbeef' WHERE name = 'Z_CORRUPT'`); err != nil {
 			t.Fatal(err)
 		}
 		c := &Controller{Store: s}

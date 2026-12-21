@@ -543,7 +543,6 @@ func TestFailureReasonIsPublicAndBounded(t *testing.T) {
 		{"pre hook", []Diagnostic{{Kind: "oneoff", Name: "pre_hook", Index: 2, ExitCode: exitCode(3), Logs: "SECRET"}}, reason.Fixed(reason.RolloutFailed), "pre-deploy command 2 exited with code 3"},
 		{"post hook", []Diagnostic{{Kind: "oneoff", Name: "post_hook", Index: 1, ExitCode: exitCode(1)}}, reason.Fixed(reason.RolloutFailed), "post-deploy command 1 exited with code 1"},
 		{"migration", []Diagnostic{{Kind: "oneoff", Name: "migration_apply", ExitCode: exitCode(2)}}, reason.Fixed(reason.RolloutFailed), "migration apply exited with code 2"},
-		{"timeout", []Diagnostic{{Kind: "oneoff", Name: "pre_hook", Index: 1, Error: errTimedOut + " after 5m0s"}}, reason.Fixed(reason.RolloutFailed), "pre-deploy command 1 timed out"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := failureReason(tc.d, tc.fallback).Text()
@@ -555,6 +554,12 @@ func TestFailureReasonIsPublicAndBounded(t *testing.T) {
 			}
 		})
 	}
+	t.Run("timeout", func(t *testing.T) {
+		got := summarizeEvidence([]rolloutDiagnostic{{Diagnostic: Diagnostic{Kind: "oneoff", Name: "pre_hook", Index: 1}, timedOut: true}}, reason.Fixed(reason.RolloutFailed)).Text()
+		if got != "pre-deploy command 1 timed out" {
+			t.Fatalf("reason %q, want %q", got, "pre-deploy command 1 timed out")
+		}
+	})
 }
 
 func TestFailedPreDeployCommandStoresItsOutputAndReason(t *testing.T) {
@@ -647,7 +652,7 @@ func TestTimedOutOneOffKeepsItsOutputAndIsNotStopped(t *testing.T) {
 	if !errors.Is(err, ErrOneOffUncertain) || len(d) != 1 || !strings.HasPrefix(d[0].Error, errTimedOut) || !strings.Contains(d[0].Logs, "still migrating") || d[0].ExitCode != nil {
 		t.Fatalf("error %v diagnostics %+v", err, d)
 	}
-	if got := failureReason(d, reason.Fixed(reason.RolloutFailed)).Text(); got != "migration apply timed out" {
+	if got := c.recordOneOffFailure(context.Background(), op.ID, err).Text(); got != "migration apply timed out" {
 		t.Fatalf("reason %q", got)
 	}
 	if f.callIndex("StopContainer:"+name) >= 0 {

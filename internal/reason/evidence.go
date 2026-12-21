@@ -244,41 +244,15 @@ func OneOffUncertain(kind string, index, attempts int) Reason {
 	}
 }
 
-var allowedBackupHookCategories = map[string]bool{
-	"preparation failed":                   true,
-	"archive failed":                       true,
-	"upload failed":                        true,
-	"sidecar failed":                       true,
-	"command failed":                       true,
-	"compress failed":                      true,
-	"encrypt failed":                       true,
-	"unknown backup":                       true,
-	"backups unavailable":                  true,
-	"state unavailable":                    true,
-	"applied manifest unavailable":         true,
-	"applied app unavailable":              true,
-	"backup could not run":                 true,
-	"backup credentials unavailable":       true,
-	"backup destination unavailable":       true,
-	"backup key unavailable":               true,
-	"backup is already running":            true,
-	"backup volume unavailable":            true,
-	"backup command unavailable":           true,
-	"backup not found":                     true,
-	"backup destination not configured":    true,
-	"backup encryption key unavailable":    true,
-	"volume is not mounted":                true,
-	"backup cannot be taken on this host":  true,
-	"backup requires a deployed app":       true,
-}
-
 // BackupHookStage formats the public summary of a failed pre- or post-deploy backup hook
-// from a validated backup name and closed stage/refusal category.
-func BackupHookStage(post bool, name, category string) Reason {
+// from a validated backup name and a producer-owned closed set of stage/refusal categories.
+// Categories outside the closed set fall back to "backup could not run" so arbitrary failure
+// detail stays sealed.
+func BackupHookStage(post bool, name, category string, allowed map[string]bool) Reason {
 	if !validIdentifier(name) {
 		return Fixed(OperationFailed)
 	}
-	if !allowedBackupHookCategories[category] {
+	if !allowed[category] || category == "" || len(category) > 100 || !isPrintableASCII(category) {
 		category = "backup could not run"
 	}
 	when := "pre-deploy"
@@ -287,7 +261,7 @@ func BackupHookStage(post bool, name, category string) Reason {
 	}
 	return Reason{
 		code: BackupHookEvidence,
-		text: when + " backup " + name + " failed: " + category,
+		text: sanitizeCommandText(when+" backup "+name+" failed: "+category, MaxExplanationBytes),
 		kind: evidence,
 	}
 }

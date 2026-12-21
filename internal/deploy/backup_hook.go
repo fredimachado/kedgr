@@ -36,6 +36,36 @@ type BackupRunner interface {
 // backupStages are the steps a failed backup names first in its detail. The reason of a deploy shows only that step.
 var backupStages = []string{"preparation failed", "archive failed", "upload failed", "sidecar failed"}
 
+// backupHookRefusals are the fixed refusal/fallback texts emitted directly by runBackupHook
+// (outside backup.Refusals()).
+var backupHookRefusals = []string{
+	"backups unavailable",
+	"state unavailable",
+	"applied manifest unavailable",
+	"applied app unavailable",
+	"backup target is not owned by this environment",
+	"backup could not run",
+	"backup failed",
+}
+
+// backupAllowedCategories is the exact union of producer-owned backup hook stages,
+// backup.Refusals(), and hook-owned fixed refusals.
+var backupAllowedCategories = buildBackupAllowedCategories()
+
+func buildBackupAllowedCategories() map[string]bool {
+	allowed := make(map[string]bool, len(backupStages)+len(backupHookRefusals)+len(backup.Refusals()))
+	for _, s := range backupStages {
+		allowed[s] = true
+	}
+	for _, r := range backup.Refusals() {
+		allowed[string(r)] = true
+	}
+	for _, h := range backupHookRefusals {
+		allowed[h] = true
+	}
+	return allowed
+}
+
 // backupCategory is the part of a backup's failure detail that a deploy's public reason shows: the step that failed, or for a
 // backup that could not start, the refusal.
 func backupCategory(detail string) string {
@@ -49,7 +79,7 @@ func backupCategory(detail string) string {
 
 // backupCauseReason returns the typed public evidence for a failed backup hook.
 func backupCauseReason(d Diagnostic) reason.Reason {
-	return reason.BackupHookStage(d.Role == "post_hook", d.Name, backupCategory(d.Error))
+	return reason.BackupHookStage(d.Role == "post_hook", d.Name, backupCategory(d.Error), backupAllowedCategories)
 }
 
 // hookFailureText is the public error of an operation whose hook failed: when is "pre" or "post".

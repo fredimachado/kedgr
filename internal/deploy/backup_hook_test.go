@@ -222,6 +222,75 @@ func TestAFailedPostDeployBackupIsReportedLikeAPostCommand(t *testing.T) {
 	}
 }
 
+func TestBackupHookCategoriesPreserveEveryReachableRefusalAndSealDetail(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		detail string
+		want   string
+	}{
+		{"stage preparation", "preparation failed: exit status 3", "pre-deploy backup main-db failed: preparation failed"},
+		{"stage archive", "archive failed: tar exited 2", "pre-deploy backup main-db failed: archive failed"},
+		{"stage upload", "upload failed: access denied", "pre-deploy backup main-db failed: upload failed"},
+		{"stage sidecar", "sidecar failed: 503", "pre-deploy backup main-db failed: sidecar failed"},
+		{"ErrBackupRunning", string(backup.ErrBackupRunning), "pre-deploy backup main-db failed: " + string(backup.ErrBackupRunning)},
+		{"ErrUnknownBackup", string(backup.ErrUnknownBackup), "pre-deploy backup main-db failed: " + string(backup.ErrUnknownBackup)},
+		{"ErrCredentials", string(backup.ErrCredentials), "pre-deploy backup main-db failed: " + string(backup.ErrCredentials)},
+		{"ErrStorage", string(backup.ErrStorage), "pre-deploy backup main-db failed: " + string(backup.ErrStorage)},
+		{"ErrNotFound", string(backup.ErrNotFound), "pre-deploy backup main-db failed: " + string(backup.ErrNotFound)},
+		{"ErrInvalidSidecar", string(backup.ErrInvalidSidecar), "pre-deploy backup main-db failed: " + string(backup.ErrInvalidSidecar)},
+		{"ErrVolumeName", string(backup.ErrVolumeName), "pre-deploy backup main-db failed: " + string(backup.ErrVolumeName)},
+		{"ErrVolumeExists", string(backup.ErrVolumeExists), "pre-deploy backup main-db failed: " + string(backup.ErrVolumeExists)},
+		{"ErrCommandBackup", string(backup.ErrCommandBackup), "pre-deploy backup main-db failed: " + string(backup.ErrCommandBackup)},
+		{"ErrVolumeBackup", string(backup.ErrVolumeBackup), "pre-deploy backup main-db failed: " + string(backup.ErrVolumeBackup)},
+		{"ErrCommands", string(backup.ErrCommands), "pre-deploy backup main-db failed: " + string(backup.ErrCommands)},
+		{"ErrBackupKey", string(backup.ErrBackupKey), "pre-deploy backup main-db failed: " + string(backup.ErrBackupKey)},
+		{"hook backups unavailable", "backups unavailable", "pre-deploy backup main-db failed: backups unavailable"},
+		{"hook state unavailable", "state unavailable", "pre-deploy backup main-db failed: state unavailable"},
+		{"hook applied manifest unavailable", "applied manifest unavailable", "pre-deploy backup main-db failed: applied manifest unavailable"},
+		{"hook applied app unavailable", "applied app unavailable", "pre-deploy backup main-db failed: applied app unavailable"},
+		{"hook target not owned", "backup target is not owned by this environment", "pre-deploy backup main-db failed: backup target is not owned by this environment"},
+		{"hook could not run", "backup could not run", "pre-deploy backup main-db failed: backup could not run"},
+		{"hook empty detail", "backup failed", "pre-deploy backup main-db failed: backup failed"},
+		{"arbitrary detail sealed", "dial tcp 10.0.0.5: connection refused", "pre-deploy backup main-db failed: backup could not run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := []Diagnostic{{Kind: "backup", Name: "main-db", Role: "pre_hook", Error: tc.detail}}
+			got := failureReason(d, reason.Reason{})
+			if got.Code() != reason.BackupHookEvidence || got.Text() != tc.want {
+				t.Fatalf("got (%q, %q), want (%q, %q)", got.Code(), got.Text(), reason.BackupHookEvidence, tc.want)
+			}
+		})
+	}
+}
+
+func TestBackupAllowedCategoriesMatchesProducers(t *testing.T) {
+	expected := map[string]bool{}
+	for _, s := range backupStages {
+		expected[s] = true
+	}
+	for _, r := range backup.Refusals() {
+		expected[string(r)] = true
+	}
+	for _, h := range backupHookRefusals {
+		expected[h] = true
+	}
+	for cat := range expected {
+		if !backupAllowedCategories[cat] {
+			t.Errorf("producer category %q missing from backupAllowedCategories", cat)
+		}
+		got := backupCauseReason(Diagnostic{Kind: "backup", Name: "main-db", Role: "pre_hook", Error: cat})
+		want := "pre-deploy backup main-db failed: " + cat
+		if got.Code() != reason.BackupHookEvidence || got.Text() != want {
+			t.Errorf("producer category %q rendered (%q, %q), want (%q, %q)", cat, got.Code(), got.Text(), reason.BackupHookEvidence, want)
+		}
+	}
+	for cat := range backupAllowedCategories {
+		if !expected[cat] {
+			t.Errorf("backupAllowedCategories contains unowned category %q not in backupStages, backup.Refusals(), or backupHookRefusals", cat)
+		}
+	}
+}
+
 func TestBackupHookUsesAppliedComposeProject(t *testing.T) {
 	c, _, fb, id, p := backupHookRigWithApp(t, BackupResult{Status: "succeeded"}, manifest.App{Kind: "compose", ProjectName: "owned-project"}, "db")
 	ctx := context.Background()

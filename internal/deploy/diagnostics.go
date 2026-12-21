@@ -45,8 +45,9 @@ type Diagnostic = api.Diagnostic
 // and carries the private reviewed TaskExcerpt separately from sealed Diagnostic JSON.
 type rolloutDiagnostic struct {
 	Diagnostic
-	notes   []string
-	excerpt reason.TaskExcerpt
+	notes    []string
+	excerpt  reason.TaskExcerpt
+	timedOut bool
 }
 
 // diagnosticEngine is what capture needs from Docker beyond the rollout. An engine without it records the Swarm view only.
@@ -884,7 +885,7 @@ func summarizeEvidence(items []rolloutDiagnostic, fallback reason.Reason) reason
 				parts = append(parts, r)
 			}
 		case "oneoff":
-			parts = append(parts, oneOffReason(item.Diagnostic, strings.HasPrefix(item.Error, errTimedOut)))
+			parts = append(parts, oneOffReason(item.Diagnostic, item.timedOut))
 		case "backup":
 			parts = append(parts, backupCauseReason(item.Diagnostic))
 		}

@@ -143,6 +143,15 @@ func TestEvidenceCannotPromoteDiagnosticText(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("failureReason never decides one-off timeout from Diagnostic.Error text", func(t *testing.T) {
+		d := []Diagnostic{{Kind: "oneoff", Name: "pre_hook", Index: 1, ExitCode: exitCode(2), Error: errTimedOut + " reading logs"}}
+		got := failureReason(d, reason.Fixed(reason.RolloutFailed))
+		if got.Code() != reason.OneOffExited || got.Text() != "pre-deploy command 1 exited with code 2" {
+			t.Fatalf("failureReason classified Diagnostic.Error as timeout: got (%q, %q), want (%q, %q)",
+				got.Code(), got.Text(), reason.OneOffExited, "pre-deploy command 1 exited with code 2")
+		}
+	})
 }
 
 func TestTypedEvidenceRoundTrip(t *testing.T) {
@@ -250,10 +259,12 @@ func TestTypedEvidenceRoundTrip(t *testing.T) {
 
 func TestTypedEvidenceKeepsExistingSummaries(t *testing.T) {
 	t.Run("task evidence summaries cover every branch and precedence", func(t *testing.T) {
-		excerpt := reason.CaptureTaskExcerpt("no suitable node")
-		longExcerpt := reason.CaptureTaskExcerpt(strings.Repeat("x", 150))
+		c, _ := diagController(t, newDiagFake())
+		ctx := context.Background()
+		excerpt := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "rejected", Err: "no suitable node"})
+		longExcerpt := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "rejected", Err: strings.Repeat("x", 150)})
 		if len(longExcerpt.Text()) != 100 {
-			t.Fatalf("CaptureTaskExcerpt length = %d, want 100", len(longExcerpt.Text()))
+			t.Fatalf("captureTaskExcerpt length = %d, want 100", len(longExcerpt.Text()))
 		}
 		for _, tc := range []struct {
 			name     string
@@ -293,8 +304,8 @@ func TestTypedEvidenceKeepsExistingSummaries(t *testing.T) {
 				wantText: "role web: task exited with code 0",
 			},
 			{
-				name:     "exit code 2 with retry count",
-				items:    []rolloutDiagnostic{
+				name: "exit code 2 with retry count",
+				items: []rolloutDiagnostic{
 					{Diagnostic: Diagnostic{Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(2)}},
 					{Diagnostic: Diagnostic{Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(2)}},
 				},
@@ -404,14 +415,25 @@ func TestTypedEvidenceKeepsExistingSummaries(t *testing.T) {
 			t.Fatalf("both = (%q, %q), want (%q, %q)", both.Code(), both.Text(), reason.RolloutStoppedFirst, wantBoth)
 		}
 
-		// Long combined reason is cut to fit 300 bytes while preserving the stop-first suffix intact.
+		// Long combined reason exceeds 300 bytes before stop-first, proving JoinEvidence's 300-byte cut
+		// and WithStoppedFirst's suffix preservation independently.
+		roles := []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india"}
 		var many []rolloutDiagnostic
-		for _, role := range []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot"} {
+		var fullParts []string
+		for _, role := range roles {
 			many = append(many, rolloutDiagnostic{Diagnostic: Diagnostic{Kind: "task", Role: role, State: "failed", ExitCode: exitCode(1)}})
+			fullParts = append(fullParts, "role "+role+": task exited with code 1")
+		}
+		fullJoined := strings.Join(fullParts, "; ")
+		if len(fullJoined) <= reason.MaxExplanationBytes {
+			t.Fatalf("fixture joined length = %d, want > %d", len(fullJoined), reason.MaxExplanationBytes)
 		}
 		longBase := summarizeEvidence(many, reason.Fixed(reason.RolloutFailed))
-		if len(longBase.Text()) > reason.MaxExplanationBytes {
-			t.Fatalf("JoinEvidence exceeded %d bytes: %d (%q)", reason.MaxExplanationBytes, len(longBase.Text()), longBase.Text())
+		wantTruncated := fullJoined[:reason.MaxExplanationBytes]
+		if longBase.Code() != reason.RolloutCombinedEvidence || longBase.Text() != wantTruncated {
+			t.Fatalf("JoinEvidence truncation = (%q, len %d %q), want (%q, len %d %q)",
+				longBase.Code(), len(longBase.Text()), longBase.Text(),
+				reason.RolloutCombinedEvidence, len(wantTruncated), wantTruncated)
 		}
 		withSuffix := addStoppedFirst(longBase, stopFirst, []roleWork{{intent: state.Intent{Kind: "update", Role: "web"}}})
 		const suffix = "; role web was stopped first, so it was down until the previous version came back"

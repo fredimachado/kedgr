@@ -301,7 +301,7 @@ func TestTimedOutCommandIsNeverRetried(t *testing.T) {
 	if !errors.Is(err, ErrOneOffUncertain) || len(f.specs) != 2 {
 		t.Fatalf("error %v after %d containers: a command that may still run was started again", err, len(f.specs))
 	}
-	if got := failureReason(failureDiagnostics(err), reason.Fixed(reason.RolloutFailed)).Text(); got != "migration apply timed out" {
+	if got := c.recordOneOffFailure(context.Background(), id, err).Text(); got != "migration apply timed out" {
 		t.Fatalf("reason %q", got)
 	}
 }
@@ -319,7 +319,7 @@ func TestTimeoutAfterARetriedFailureIsNotRetriedAgain(t *testing.T) {
 	if !errors.Is(err, ErrOneOffUncertain) || len(f.specs) != 3 {
 		t.Fatalf("error %v after %d containers", err, len(f.specs))
 	}
-	if got := failureReason(failureDiagnostics(err), reason.Fixed(reason.RolloutFailed)).Text(); got != "migration apply timed out (after 2 attempts)" {
+	if got := c.recordOneOffFailure(context.Background(), id, err).Text(); got != "migration apply timed out (after 2 attempts)" {
 		t.Fatalf("reason %q", got)
 	}
 }
