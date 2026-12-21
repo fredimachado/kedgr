@@ -361,7 +361,7 @@ func (b *Backups) RunBackup(ctx context.Context, m manifest.Manifest, name strin
 	if err != nil {
 		return deploy.BackupResult{}, err
 	}
-	return deploy.BackupResult{RunID: res.Run.ID, Status: res.Run.Status, Detail: res.Run.Detail}, nil
+	return deploy.BackupResult{RunID: res.Run.ID, Status: res.Run.Status, Detail: res.Run.Detail, Category: res.Category}, nil
 }
 
 var _ deploy.BackupRunner = (*Backups)(nil)

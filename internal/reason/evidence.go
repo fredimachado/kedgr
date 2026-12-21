@@ -244,16 +244,89 @@ func OneOffUncertain(kind string, index, attempts int) Reason {
 	}
 }
 
+// BackupCategory is a closed, producer-owned category for a failed backup hook.
+// It cannot be constructed from a string; zero and any unknown value render "backup could not run".
+type BackupCategory uint8
+
+const (
+	// Backup execution stages.
+	BackupStagePreparation BackupCategory = iota + 1
+	BackupStageArchive
+	BackupStageUpload
+	BackupStageSidecar
+	BackupStageCommand
+	BackupStageCompress
+	BackupStageEncrypt
+
+	// Fixed backup package refusals.
+	BackupAlreadyRunning
+	BackupUnknown
+	BackupCredentialsUnavailable
+	BackupStorageUnavailable
+	BackupNotFound
+	BackupSidecarInvalid
+	BackupVolumeNameInvalid
+	BackupTargetVolumeExists
+	BackupIsCommandBackup
+	BackupIsVolumeBackup
+	BackupCommandsUnavailable
+	BackupKeyUnavailable
+
+	// Hook-owned fixed refusals and fallbacks.
+	BackupRunnerUnavailable
+	BackupStateUnavailable
+	BackupAppliedManifestUnavailable
+	BackupAppliedAppUnavailable
+	BackupTargetNotOwned
+	BackupCouldNotRun
+	BackupFailed
+)
+
+var backupCategoryTexts = map[BackupCategory]string{
+	BackupStagePreparation:           "preparation failed",
+	BackupStageArchive:               "archive failed",
+	BackupStageUpload:                "upload failed",
+	BackupStageSidecar:               "sidecar failed",
+	BackupStageCommand:               "command failed",
+	BackupStageCompress:              "compress failed",
+	BackupStageEncrypt:               "encrypt failed",
+	BackupAlreadyRunning:             "a backup of this volume is already running",
+	BackupUnknown:                    "unknown backup",
+	BackupCredentialsUnavailable:     "backup credentials unavailable",
+	BackupStorageUnavailable:         "backup storage unavailable",
+	BackupNotFound:                   "backup not found",
+	BackupSidecarInvalid:             "backup sidecar invalid",
+	BackupVolumeNameInvalid:          "invalid volume name",
+	BackupTargetVolumeExists:         "target volume already exists; choose an unused name",
+	BackupIsCommandBackup:            "this is a command backup; restore it with --exec",
+	BackupIsVolumeBackup:             "this is a volume backup; restore it with --into",
+	BackupCommandsUnavailable:        "commands unavailable",
+	BackupKeyUnavailable:             "backup key unavailable",
+	BackupRunnerUnavailable:          "backups unavailable",
+	BackupStateUnavailable:           "state unavailable",
+	BackupAppliedManifestUnavailable: "applied manifest unavailable",
+	BackupAppliedAppUnavailable:      "applied app unavailable",
+	BackupTargetNotOwned:             "backup target is not owned by this environment",
+	BackupCouldNotRun:                "backup could not run",
+	BackupFailed:                     "backup failed",
+}
+
+// IsZero reports whether c is the unset zero category.
+func (c BackupCategory) IsZero() bool { return c == 0 }
+
+// Text returns the fixed public phrase for c, or "backup could not run" for zero or unknown values.
+func (c BackupCategory) Text() string {
+	if text, ok := backupCategoryTexts[c]; ok {
+		return text
+	}
+	return backupCategoryTexts[BackupCouldNotRun]
+}
+
 // BackupHookStage formats the public summary of a failed pre- or post-deploy backup hook
-// from a validated backup name and a producer-owned closed set of stage/refusal categories.
-// Categories outside the closed set fall back to "backup could not run" so arbitrary failure
-// detail stays sealed.
-func BackupHookStage(post bool, name, category string, allowed map[string]bool) Reason {
+// from a validated backup name and a closed BackupCategory.
+func BackupHookStage(post bool, name string, c BackupCategory) Reason {
 	if !validIdentifier(name) {
 		return Fixed(OperationFailed)
-	}
-	if !allowed[category] || category == "" || len(category) > 100 || !isPrintableASCII(category) {
-		category = "backup could not run"
 	}
 	when := "pre-deploy"
 	if post {
@@ -261,7 +334,7 @@ func BackupHookStage(post bool, name, category string, allowed map[string]bool) 
 	}
 	return Reason{
 		code: BackupHookEvidence,
-		text: sanitizeCommandText(when+" backup "+name+" failed: "+category, MaxExplanationBytes),
+		text: sanitizeCommandText(when+" backup "+name+" failed: "+c.Text(), MaxExplanationBytes),
 		kind: evidence,
 	}
 }

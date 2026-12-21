@@ -101,3 +101,69 @@ func TestTaskAndCancelEvidenceConstructors(t *testing.T) {
 		t.Fatalf("JoinEvidence(two) = %+v, want %q", joined, want)
 	}
 }
+
+func TestBackupCategoryClosedAndUnknownFallback(t *testing.T) {
+	expected := map[BackupCategory]string{
+		BackupStagePreparation:           "preparation failed",
+		BackupStageArchive:               "archive failed",
+		BackupStageUpload:                "upload failed",
+		BackupStageSidecar:               "sidecar failed",
+		BackupStageCommand:               "command failed",
+		BackupStageCompress:              "compress failed",
+		BackupStageEncrypt:               "encrypt failed",
+		BackupAlreadyRunning:             "a backup of this volume is already running",
+		BackupUnknown:                    "unknown backup",
+		BackupCredentialsUnavailable:     "backup credentials unavailable",
+		BackupStorageUnavailable:         "backup storage unavailable",
+		BackupNotFound:                   "backup not found",
+		BackupSidecarInvalid:             "backup sidecar invalid",
+		BackupVolumeNameInvalid:          "invalid volume name",
+		BackupTargetVolumeExists:         "target volume already exists; choose an unused name",
+		BackupIsCommandBackup:            "this is a command backup; restore it with --exec",
+		BackupIsVolumeBackup:             "this is a volume backup; restore it with --into",
+		BackupCommandsUnavailable:        "commands unavailable",
+		BackupKeyUnavailable:             "backup key unavailable",
+		BackupRunnerUnavailable:          "backups unavailable",
+		BackupStateUnavailable:           "state unavailable",
+		BackupAppliedManifestUnavailable: "applied manifest unavailable",
+		BackupAppliedAppUnavailable:      "applied app unavailable",
+		BackupTargetNotOwned:             "backup target is not owned by this environment",
+		BackupCouldNotRun:                "backup could not run",
+		BackupFailed:                     "backup failed",
+	}
+	if len(expected) != len(backupCategoryTexts) {
+		t.Fatalf("expected table has %d categories, backupCategoryTexts has %d", len(expected), len(backupCategoryTexts))
+	}
+	for cat, wantText := range expected {
+		if cat.IsZero() {
+			t.Errorf("category %q unexpectedly zero", wantText)
+		}
+		if got := cat.Text(); got != wantText {
+			t.Errorf("category %d Text() = %q, want %q", cat, got, wantText)
+		}
+		pre := BackupHookStage(false, "main-db", cat)
+		if pre.Code() != BackupHookEvidence || pre.Text() != "pre-deploy backup main-db failed: "+wantText || !pre.Evidence() {
+			t.Errorf("BackupHookStage(pre, %q) = %+v", wantText, pre)
+		}
+		post := BackupHookStage(true, "main-db", cat)
+		if post.Code() != BackupHookEvidence || post.Text() != "post-deploy backup main-db failed: "+wantText || !post.Evidence() {
+			t.Errorf("BackupHookStage(post, %q) = %+v", wantText, post)
+		}
+	}
+
+	// Zero and unknown BackupCategory values always render the generic fallback.
+	for _, unknown := range []BackupCategory{0, BackupCategory(255)} {
+		if got := unknown.Text(); got != "backup could not run" {
+			t.Fatalf("unknown BackupCategory(%d).Text() = %q, want %q", unknown, got, "backup could not run")
+		}
+		r := BackupHookStage(false, "main-db", unknown)
+		if r.Code() != BackupHookEvidence || r.Text() != "pre-deploy backup main-db failed: backup could not run" {
+			t.Fatalf("BackupHookStage(unknown %d) = %+v", unknown, r)
+		}
+	}
+
+	// Invalid backup name falls back to OperationFailed.
+	if got := BackupHookStage(false, "BAD NAME", BackupStageUpload); got != Fixed(OperationFailed) {
+		t.Fatalf("BackupHookStage(invalid name) = %+v, want OperationFailed", got)
+	}
+}

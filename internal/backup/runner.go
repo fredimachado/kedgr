@@ -101,8 +101,37 @@ var (
 // refusals are the fixed texts that may be shown for any request, such as the text of a failed restore operation.
 var refusals = []Refusal{ErrBackupRunning, ErrUnknownBackup, ErrCredentials, ErrStorage, ErrNotFound, ErrInvalidSidecar, ErrVolumeName, ErrVolumeExists, ErrCommandBackup, ErrVolumeBackup, ErrCommands, ErrBackupKey}
 
-// Refusals returns a copy of the fixed refusal texts owned by the backup package.
-func Refusals() []Refusal { return slices.Clone(refusals) }
+// CategoryOf maps a fixed backup refusal sentinel to its closed BackupCategory using errors.Is.
+func CategoryOf(err error) (reason.BackupCategory, bool) {
+	switch {
+	case errors.Is(err, ErrBackupRunning):
+		return reason.BackupAlreadyRunning, true
+	case errors.Is(err, ErrUnknownBackup):
+		return reason.BackupUnknown, true
+	case errors.Is(err, ErrCredentials):
+		return reason.BackupCredentialsUnavailable, true
+	case errors.Is(err, ErrStorage):
+		return reason.BackupStorageUnavailable, true
+	case errors.Is(err, ErrNotFound):
+		return reason.BackupNotFound, true
+	case errors.Is(err, ErrInvalidSidecar):
+		return reason.BackupSidecarInvalid, true
+	case errors.Is(err, ErrVolumeName):
+		return reason.BackupVolumeNameInvalid, true
+	case errors.Is(err, ErrVolumeExists):
+		return reason.BackupTargetVolumeExists, true
+	case errors.Is(err, ErrCommandBackup):
+		return reason.BackupIsCommandBackup, true
+	case errors.Is(err, ErrVolumeBackup):
+		return reason.BackupIsVolumeBackup, true
+	case errors.Is(err, ErrCommands):
+		return reason.BackupCommandsUnavailable, true
+	case errors.Is(err, ErrBackupKey):
+		return reason.BackupKeyUnavailable, true
+	default:
+		return 0, false
+	}
+}
 
 // PublicRefusal reports whether s is one of the fixed refusal texts, which hold no names and so may be shown.
 func PublicRefusal(s string) bool { return slices.Contains(refusals, Refusal(s)) }
@@ -224,8 +253,9 @@ type Sidecar struct {
 
 // Result is the outcome of a run that was recorded. Key is the archive's object key. The run's Status says whether it worked.
 type Result struct {
-	Run state.BackupRun
-	Key string
+	Run      state.BackupRun
+	Key      string
+	Category reason.BackupCategory
 }
 
 var (
@@ -533,12 +563,12 @@ func (r *Runner) finish(ctx context.Context, id int64, status string, size int64
 func (p *Pending) Execute(ctx context.Context) Result {
 	defer p.r.unclaim(p.claim)
 	run := p.run
-	fail := func(stage string, cause error) Result {
-		detail := stage
+	fail := func(stage reason.BackupCategory, cause error) Result {
+		detail := stage.Text()
 		switch {
 		case ctx.Err() != nil:
 			detail = state.StoppedBackupDetail
-		case cause != nil && strings.HasPrefix(cause.Error(), stage):
+		case cause != nil && strings.HasPrefix(cause.Error(), detail):
 			// The object client words its own failures as "upload failed: ...".
 			detail = cause.Error()
 		case cause != nil:
@@ -546,18 +576,19 @@ func (p *Pending) Execute(ctx context.Context) Result {
 		}
 		p.r.finish(ctx, run.ID, "failed", 0, "", detail)
 		run.Status, run.Detail, run.Finished = "failed", detail, p.r.now()
-		return Result{Run: run, Key: p.key}
+		return Result{Run: run, Key: p.key, Category: stage}
 	}
 	release := func() {}
 	if p.backup.Before != "" {
 		rel, err := p.prepare(ctx)
 		if err != nil {
-			return fail("preparation failed", err)
+			return fail(reason.BackupStagePreparation, err)
 		}
 		release = rel
 	}
 	var size int64
-	var sum, stage string
+	var sum string
+	var stage reason.BackupCategory
 	var changedFiles int
 	var err error
 	if p.format.command {
@@ -577,7 +608,7 @@ func (p *Pending) Execute(ctx context.Context) Result {
 	}
 	if err = p.writeSidecar(ctx, sidecar); err != nil {
 		p.discardArchive(ctx)
-		return fail("sidecar failed", err)
+		return fail(reason.BackupStageSidecar, err)
 	}
 	run.Status, run.Size, run.SHA256, run.Finished = "succeeded", size, sum, finished
 	if changedFiles == 1 {
@@ -636,7 +667,7 @@ func (w *hashingWriter) Write(p []byte) (int, error) {
 
 // transfer streams the volume's archive into storage through a pipe, hashing it on the way. Whichever side fails first
 // ends the other, and its stage is the one reported.
-func (p *Pending) transfer(ctx context.Context) (size int64, sum, stage string, changedFiles int, err error) {
+func (p *Pending) transfer(ctx context.Context) (size int64, sum string, stage reason.BackupCategory, changedFiles int, err error) {
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	pr, pw := io.Pipe()
@@ -644,12 +675,12 @@ func (p *Pending) transfer(ctx context.Context) (size int64, sum, stage string, 
 	hw := &hashingWriter{w: pw, h: hash}
 	dst, sw, err := p.sealer(hw)
 	if err != nil {
-		return 0, "", "encrypt failed", 0, err
+		return 0, "", reason.BackupStageEncrypt, 0, err
 	}
 	var mu sync.Mutex
-	var firstStage string
+	var firstStage reason.BackupCategory
 	var firstErr error
-	record := func(stage string, err error) {
+	record := func(stage reason.BackupCategory, err error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if firstErr == nil {
@@ -662,18 +693,18 @@ func (p *Pending) transfer(ctx context.Context) (size int64, sum, stage string, 
 		_, changed, aerr := p.arch.archive(tctx, p.dockerVolume, dst)
 		changedFiles = changed
 		if aerr != nil {
-			record("archive failed", aerr)
+			record(reason.BackupStageArchive, aerr)
 		} else if sw != nil {
 			// The last chunk is sealed only once the archive is whole, so a failed archive never uploads a complete stream.
 			if aerr = sw.Close(); aerr != nil {
-				record("encrypt failed", aerr)
+				record(reason.BackupStageEncrypt, aerr)
 			}
 		}
 		pw.CloseWithError(aerr)
 	}()
 	uploaded, perr := p.store.Put(tctx, p.key, pr, nil)
 	if perr != nil {
-		record("upload failed", perr)
+		record(reason.BackupStageUpload, perr)
 		pr.CloseWithError(perr)
 		cancel()
 	}
@@ -684,9 +715,9 @@ func (p *Pending) transfer(ctx context.Context) (size int64, sum, stage string, 
 		return 0, "", firstStage, 0, firstErr
 	}
 	if uploaded != hw.n {
-		return 0, "", "upload failed", 0, errors.New("stored size differs from the archive")
+		return 0, "", reason.BackupStageUpload, 0, errors.New("stored size differs from the archive")
 	}
-	return hw.n, hex.EncodeToString(hash.Sum(nil)), "", changedFiles, nil
+	return hw.n, hex.EncodeToString(hash.Sum(nil)), 0, changedFiles, nil
 }
 
 // sealer is where a backup's bytes go on their way to hw: hw itself, or for a sealed backup a writer that seals them into hw,
@@ -715,7 +746,7 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 // way, so nothing is written to the server's disk. Whichever side fails first ends the other, and its stage is the one reported.
 // The pipe is closed with the command's failure, which aborts the upload, so a command that exits non-zero, writes nothing or
 // runs out of time leaves no object.
-func (p *Pending) transferCommand(ctx context.Context) (size int64, sum, stage string, err error) {
+func (p *Pending) transferCommand(ctx context.Context) (size int64, sum string, stage reason.BackupCategory, err error) {
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	pr, pw := io.Pipe()
@@ -723,14 +754,14 @@ func (p *Pending) transferCommand(ctx context.Context) (size int64, sum, stage s
 	hw := &hashingWriter{w: pw, h: hash}
 	dst, sw, err := p.sealer(hw)
 	if err != nil {
-		return 0, "", "encrypt failed", err
+		return 0, "", reason.BackupStageEncrypt, err
 	}
 	gz := gzip.NewWriter(dst)
 	stdout := &countingWriter{w: gz}
 	var mu sync.Mutex
-	var firstStage string
+	var firstStage reason.BackupCategory
 	var firstErr error
-	record := func(stage string, err error) {
+	record := func(stage reason.BackupCategory, err error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if firstErr == nil {
@@ -752,7 +783,7 @@ func (p *Pending) transferCommand(ctx context.Context) (size int64, sum, stage s
 			out = suppressCommandOutput(out)
 		}
 		var failure error
-		stage := "command failed"
+		stage := reason.BackupStageCommand
 		switch {
 		case tctx.Err() != nil:
 			// The upload failed or the agent is stopping; either is recorded by the one that saw it first.
@@ -766,10 +797,10 @@ func (p *Pending) transferCommand(ctx context.Context) (size int64, sum, stage s
 		default:
 			// Only a command that succeeded gets its last chunk sealed: any other ending uploads no complete stream.
 			if cerr = gz.Close(); cerr != nil {
-				stage, failure = "compress failed", cerr
+				stage, failure = reason.BackupStageCompress, cerr
 			} else if sw != nil {
 				if cerr = sw.Close(); cerr != nil {
-					stage, failure = "encrypt failed", cerr
+					stage, failure = reason.BackupStageEncrypt, cerr
 				}
 			}
 		}
@@ -780,7 +811,7 @@ func (p *Pending) transferCommand(ctx context.Context) (size int64, sum, stage s
 	}()
 	uploaded, perr := p.store.Put(tctx, p.key, pr, nil)
 	if perr != nil {
-		record("upload failed", perr)
+		record(reason.BackupStageUpload, perr)
 		pr.CloseWithError(perr)
 		cancel()
 	}
@@ -791,9 +822,9 @@ func (p *Pending) transferCommand(ctx context.Context) (size int64, sum, stage s
 		return 0, "", firstStage, firstErr
 	}
 	if uploaded != hw.n {
-		return 0, "", "upload failed", errors.New("stored size differs from the output")
+		return 0, "", reason.BackupStageUpload, errors.New("stored size differs from the output")
 	}
-	return hw.n, hex.EncodeToString(hash.Sum(nil)), "", nil
+	return hw.n, hex.EncodeToString(hash.Sum(nil)), 0, nil
 }
 
 func (p *Pending) writeSidecar(ctx context.Context, s Sidecar) error {
