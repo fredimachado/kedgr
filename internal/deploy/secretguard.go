@@ -3,12 +3,12 @@ package deploy
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"sort"
 
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -23,7 +23,7 @@ type GuardFinding struct{ App, Volume string }
 
 // GuardSecret refuses generation when a reader may hold an earlier value.
 func (c *Controller) GuardSecret(ctx context.Context, name string, sub *Submitted) (*GuardFinding, error) {
-	const historyUnavailable = Refusal("the recorded releases cannot be read, so nothing is generated")
+	historyUnavailable := reason.Fixed(reason.SecretGuardHistoryUnavailable)
 	releases, err := c.Store.Releases(ctx)
 	if err != nil {
 		return nil, historyUnavailable
@@ -61,7 +61,7 @@ func (c *Controller) GuardSecret(ctx context.Context, name string, sub *Submitte
 	for _, app := range sub.Manifest.SecretReaders(name) {
 		a := sub.Manifest.Apps[app]
 		fail := func() (*GuardFinding, error) {
-			return nil, Refusal(fmt.Sprintf("the state of app %s cannot be established, so nothing is generated", app))
+			return nil, reason.SecretGuardAppState(app)
 		}
 		project := ""
 		if a.Kind == "compose" {

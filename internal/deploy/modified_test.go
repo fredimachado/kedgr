@@ -51,11 +51,11 @@ func TestModifiedDeployIsRefusedOnAProtectedEnvironment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := Request{DeployRequest: api.DeployRequest{RequestID: "modified", App: "web", Version: "sha256:" + strings.Repeat("b", 64), Commit: "abc123", Modified: true, Manifest: tc.m}}
 			var refusal Refusal
-			if _, _, err := admit(t, tc.c, ctx, actor, req); !errors.As(err, &refusal) || string(refusal) != localChangesRefusal {
+			if _, _, err := admit(t, tc.c, ctx, actor, req); !errors.As(err, &refusal) || refusal.Text() != localChangesRefusal {
 				t.Fatalf("Admit: %v", err)
 			}
 			req.DryRun = true
-			if _, err := tc.c.Plan(ctx, actor, req); !errors.As(err, &refusal) || string(refusal) != localChangesRefusal {
+			if _, err := tc.c.Plan(ctx, actor, req); !errors.As(err, &refusal) || refusal.Text() != localChangesRefusal {
 				t.Fatalf("Plan: %v", err)
 			}
 		})
@@ -74,7 +74,7 @@ func TestModifiedDeployIsRefusedOnAProtectedEnvironment(t *testing.T) {
 	c := &Controller{rolloutHold: zeroTestRolloutHold(), Engine: engine3, Hosts: hostOf(engine3), Store: s, Environment: "test"}
 	var refusal Refusal
 	req := Request{DeployRequest: api.DeployRequest{RequestID: "sticky", App: "web", Version: "sha256:" + strings.Repeat("b", 64), Modified: true, Manifest: dockerManifest(nil)}}
-	if _, _, err = admit(t, c, ctx, actor, req); !errors.As(err, &refusal) || string(refusal) != localChangesRefusal {
+	if _, _, err = admit(t, c, ctx, actor, req); !errors.As(err, &refusal) || refusal.Text() != localChangesRefusal {
 		t.Fatalf("sticky protection: %v", err)
 	}
 }
@@ -111,10 +111,10 @@ func TestRollbackCarriesTheFlagOfTheReleaseItReturnsTo(t *testing.T) {
 	protected := &Controller{rolloutHold: zeroTestRolloutHold(), Engine: engine6, Hosts: hostOf(engine6), Store: s, Environment: "test", Protected: true}
 	actor := Actor{ID: "admin", Admin: true}
 	var refusal Refusal
-	if _, _, err = admit(t, protected, ctx, actor, Request{DeployRequest: api.DeployRequest{RequestID: "rollback", App: "web", Kind: "rollback"}}); !errors.As(err, &refusal) || string(refusal) != localChangesRefusal {
+	if _, _, err = admit(t, protected, ctx, actor, Request{DeployRequest: api.DeployRequest{RequestID: "rollback", App: "web", Kind: "rollback"}}); !errors.As(err, &refusal) || refusal.Text() != localChangesRefusal {
 		t.Fatalf("Admit of a rollback to local changes: %v", err)
 	}
-	if _, err = protected.Plan(ctx, actor, Request{DeployRequest: api.DeployRequest{App: "web", Kind: "rollback", DryRun: true}}); !errors.As(err, &refusal) || string(refusal) != localChangesRefusal {
+	if _, err = protected.Plan(ctx, actor, Request{DeployRequest: api.DeployRequest{App: "web", Kind: "rollback", DryRun: true}}); !errors.As(err, &refusal) || refusal.Text() != localChangesRefusal {
 		t.Fatalf("Plan of a rollback to local changes: %v", err)
 	}
 }

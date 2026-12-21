@@ -6,17 +6,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/nodeproto"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -224,8 +230,8 @@ func TestRemoteComposeRelativeDeviceAndFileSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(plan.Compose.Blockers, []string{deviceBlocker("data")}) {
-		t.Fatalf("unchanged relative device on b: blockers %q, want [%q]", plan.Compose.Blockers, deviceBlocker("data"))
+	if !slices.Equal(plan.Compose.Blockers, []string{deviceBlocker("data").Text()}) {
+		t.Fatalf("unchanged relative device on b: blockers %q, want [%q]", plan.Compose.Blockers, deviceBlocker("data").Text())
 	}
 	runner.mu.Lock()
 	device = "y"
@@ -233,7 +239,7 @@ func TestRemoteComposeRelativeDeviceAndFileSecret(t *testing.T) {
 	if plan, err = c.Plan(context.Background(), admin, composeReq("moved", composeFileOne, m)); err != nil {
 		t.Fatal(err)
 	}
-	wantChanged := []string{deviceBlocker("data"), composeVolumeBlocker("data")}
+	wantChanged := []string{deviceBlocker("data").Text(), composeVolumeBlocker("data").Text()}
 	if !slices.Equal(plan.Compose.Blockers, wantChanged) {
 		t.Fatalf("changed relative device on b: blockers %q, want %q", plan.Compose.Blockers, wantChanged)
 	}
@@ -642,14 +648,14 @@ func TestRemoteComposeRelativeServiceBindIsBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(plan.Compose.Blockers, bindBlocker("database")) {
-		t.Fatalf("a relative bind on b: blockers %q, want %q", plan.Compose.Blockers, bindBlocker("database"))
+	if !slices.Contains(plan.Compose.Blockers, bindBlocker("database").Text()) {
+		t.Fatalf("a relative bind on b: blockers %q, want %q", plan.Compose.Blockers, bindBlocker("database").Text())
 	}
 	// The refusal names no machine it cannot know the operator means: the bind is inside the Compose directory of the
 	// server the app runs on, here b, and the whole text is public (4d review r2 F5).
 	const want = "service database binds a path inside the server's Compose directory; use a named volume or a path outside it"
-	if got := bindBlocker("database"); got != want || !PublicMessage(got) {
-		t.Errorf("the bind refusal %q, public %t; want %q, public", got, PublicMessage(got), want)
+	if got := bindBlocker("database"); got.Text() != want || got.Code() != reason.ComposeBindRoot || !PublicMessage(got.Text()) {
+		t.Errorf("the bind refusal %q, code %q, public %t; want %q, public", got.Text(), got.Code(), PublicMessage(got.Text()), want)
 	}
 	op, _, err := admit(t, c, context.Background(), admin, composeReq("deploy", composeFileOne, m))
 	if err == nil {
@@ -677,8 +683,8 @@ func TestComposeBindInsideTheAgentsRootIsBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(plan.Compose.Blockers, bindBlocker("database")) {
-		t.Fatalf("a bind in the agent's Compose root: blockers %q, want %q", plan.Compose.Blockers, bindBlocker("database"))
+	if !slices.Contains(plan.Compose.Blockers, bindBlocker("database").Text()) {
+		t.Fatalf("a bind in the agent's Compose root: blockers %q, want %q", plan.Compose.Blockers, bindBlocker("database").Text())
 	}
 }
 
@@ -699,11 +705,11 @@ func TestRemoteComposeRelativeVolumeDeviceIsBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(plan.Compose.Blockers, deviceBlocker("data")) {
-		t.Fatalf("a relative volume device on b: blockers %q, want %q", plan.Compose.Blockers, deviceBlocker("data"))
+	if !slices.Contains(plan.Compose.Blockers, deviceBlocker("data").Text()) {
+		t.Fatalf("a relative volume device on b: blockers %q, want %q", plan.Compose.Blockers, deviceBlocker("data").Text())
 	}
-	if got := deviceBlocker("data"); got != want || !PublicMessage(got) {
-		t.Errorf("the volume device refusal %q, public %t; want %q, public", got, PublicMessage(got), want)
+	if got := deviceBlocker("data"); got.Text() != want || got.Code() != reason.ComposeVolumeBindRoot || !PublicMessage(got.Text()) {
+		t.Errorf("the volume device refusal %q, code %q, public %t; want %q, public", got.Text(), got.Code(), PublicMessage(got.Text()), want)
 	}
 	op, _, err := admit(t, c, context.Background(), admin, composeReq("deploy", composeFileOne, m))
 	if err == nil {
@@ -740,7 +746,7 @@ func TestRemoteComposeExistingBindVolumeBlocksSwitchToNewVolume(t *testing.T) {
 	}
 	hs.by["b"] = b
 	admin := Actor{ID: "admin", Admin: true}
-	want := existingDeviceBlocker("shop-test-db_data")
+	want := existingDeviceBlocker("shop-test-db_data").Text()
 	plan, err := c.Plan(context.Background(), admin, composeReq("switch-vol", composeFileOne, m))
 	if err != nil {
 		t.Fatal(err)
@@ -841,8 +847,9 @@ func TestComposeVolumeNamesRunOnTheAppsServer(t *testing.T) {
 	calls.mu.Lock()
 	calls.faults = map[string]int{"b config": 1}
 	calls.mu.Unlock()
-	var r Refusal
-	if _, err := c.ComposeVolumeNames(context.Background(), m, "db"); !errors.As(err, &r) || string(r) != "server b is unreachable" {
+	if _, err := c.ComposeVolumeNames(context.Background(), m, "db"); err == nil {
+		t.Errorf("b gives no answer: nil, want b's text")
+	} else if r, ok := reason.From(err); !ok || r.Code() != reason.ServerUnreachable || r.Text() != "server b is unreachable" {
 		t.Errorf("b gives no answer: %v, want b's text", err)
 	}
 }
@@ -881,6 +888,9 @@ func TestRemoteComposeUpStoresTheFixedDiagnostic(t *testing.T) {
 			got := admitAndDrain(t, c, composeReq("up-fails-on-b", composeFileOne, m))
 			if got.State != "failed" || got.Err != "compose up failed" {
 				t.Fatalf("deploy: %s %q", got.State, got.Err)
+			}
+			if got.Public.Category().Code() != reason.ComposeUpFailed || got.Public.Reason().Code() != reason.ComposeUp {
+				t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.ComposeUpFailed, reason.ComposeUp)
 			}
 			items, err := c.Store.Diagnostics(ctx, got.ID)
 			if err != nil || len(items) != 1 {
@@ -1008,4 +1018,84 @@ func TestComposeRestoreCommandLooksOnTheAppsServer(t *testing.T) {
 	if _, _, err := c.restoreJob(context.Background(), req); errText(err) != want {
 		t.Fatalf("restore job with b unreachable: %v, want %q", err, want)
 	}
+}
+
+type staticComposePSHost struct {
+	ps string
+}
+
+func (h staticComposePSHost) RunCompose(_ context.Context, _ engine.ComposeRun) ([]byte, []byte, error) {
+	return []byte(h.ps), nil, nil
+}
+
+func TestRemoteComposeReadinessSurvivesUnansweredInspectTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ln := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+		var inspects atomic.Int32
+		upStarted := time.Now().UTC()
+		startedAt := upStarted.Add(time.Second).Format(time.RFC3339Nano)
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case nodeproto.HelloPath:
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"protocol":%d,"node_id":"n2"}`, nodeproto.Protocol)
+				case "/v1.44/containers/c1/json":
+					if inspects.Add(1) == 1 {
+						<-r.Context().Done()
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"Id":"c1","RestartCount":0,"State":{"Status":"running","Running":true,"StartedAt":%q,"Health":{"Status":"healthy"}}}`, startedAt)
+				default:
+					http.NotFound(w, r)
+				}
+			}),
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = srv.Serve(ln)
+		}()
+		t.Cleanup(func() {
+			_ = ln.Close()
+			_ = srv.Close()
+			<-done
+		})
+
+		hs, err := engine.HostsOf("a", map[string]engine.Host{"a": agentNodeHost{}})
+		if err != nil {
+			t.Fatalf("engine.HostsOf: %v", err)
+		}
+		hs.RegisterForTest(engine.Remote{NodeID: "n2", Token: []byte("tok")}, ln.connect)
+		engine.Assemble(&countedCluster{nodes: []engine.Node{
+			{ID: "n1", Hostname: "a", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "a"}},
+			{ID: "n2", Hostname: "b", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "b"}},
+		}}, hs)
+
+		remoteHost, err := hs.Host(t.Context(), "b")
+		if err != nil {
+			t.Fatalf("hs.Host(b): %v", err)
+		}
+
+		zero := time.Duration(0)
+		c := &Controller{Engine: &positiveEngine{}, rolloutHold: &zero}
+		psLine := `{"ID":"c1","Service":"db","State":"running","Health":"healthy"}` + "\n"
+		site := composeSite{
+			composeHost: staticComposePSHost{ps: psLine},
+			host:        remoteHost,
+			remote:      true,
+			server:      "b",
+		}
+		deadline := upStarted.Add(30 * time.Second)
+		if err := c.waitComposeOn(t.Context(), site, "proj-prod-db", "/compose", nil, upStarted, deadline, 30*time.Second); err != nil {
+			t.Fatalf("waitComposeOn failed after first unanswered inspect timeout: %v (inspects=%d)", err, inspects.Load())
+		}
+		if inspects.Load() < 2 {
+			t.Fatalf("expected at least 2 inspect attempts (1 timeout + 1 success), got %d", inspects.Load())
+		}
+		if elapsed := time.Since(upStarted); elapsed < 5*time.Second {
+			t.Fatalf("elapsed = %v, want >= 5s (first inspect client timeout)", elapsed)
+		}
+	})
 }

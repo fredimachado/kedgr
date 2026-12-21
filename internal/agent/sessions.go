@@ -211,7 +211,7 @@ func bridge(ctx context.Context, s *deploy.Session, conn net.Conn, in *bufio.Rea
 		message := "the session ended unexpectedly"
 		var refusal deploy.Refusal
 		if errors.As(err, &refusal) {
-			message = string(refusal)
+			message = refusal.Text()
 		}
 		_ = out.Frame(session.Failure, []byte(message)) //nolint:errcheck // This terminal frame has no later frame to report a write failure.
 		return message, end

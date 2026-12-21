@@ -12,6 +12,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 	"os"
 	"path/filepath"
@@ -223,7 +224,7 @@ func TestComposeMissingRegistryCredentialStopsBeforeCompose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != string(errComposeRegistry) {
+	if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != errComposeRegistry.Text() {
 		t.Fatalf("deploy %s: %q", got.State, got.Err)
 	}
 	if len(runner.runs) != 0 {
@@ -834,7 +835,7 @@ func TestComposeStageWritesEnvironmentAndRegistryAuth(t *testing.T) {
 	}
 	// A missing secret stops the deploy with a refusal that names it.
 	m.Apps["db"] = manifest.App{Kind: "compose", File: "compose.yaml", Env: manifest.Env{Secret: []manifest.SecretVar{{Var: "ABSENT", Secret: "ABSENT"}}}}
-	if _, err = c.stageCompose(ctx, t.TempDir(), composeReq("missing", composeFileOne, m)); !errors.Is(err, Refusal("secret ABSENT is not set")) {
+	if _, err = c.stageCompose(ctx, t.TempDir(), composeReq("missing", composeFileOne, m)); !errors.Is(err, reason.MissingSecret("ABSENT")) {
 		t.Fatalf("missing secret: %v", err)
 	}
 }
@@ -906,8 +907,8 @@ func TestBuildComposePlanActionsAndVolumes(t *testing.T) {
 	if len(plan.Blockers) != 0 {
 		t.Fatalf("blockers %v", plan.Blockers)
 	}
-	if got := firstDifference(plan); got != "service cache" {
-		t.Fatalf("first difference %q", got)
+	if got := firstDifference(plan); got != reason.ComposeAdoptionServiceChange("cache") {
+		t.Fatalf("first difference %v, want %v", got, reason.ComposeAdoptionServiceChange("cache"))
 	}
 }
 
@@ -1082,17 +1083,8 @@ func TestHostAccessDeployEndToEnd(t *testing.T) {
 	}
 }
 
-// TestSafePathAndSecurityRelaxation covers the text a refusal shows for a host path, and the security options that
-// relax a protection.
+// TestSafePathAndSecurityRelaxation covers the security options that relax a protection.
 func TestSafePathAndSecurityRelaxation(t *testing.T) {
-	if got := safePath("/var/run/docker.sock"); got != "/var/run/docker.sock" {
-		t.Fatalf("plain path %q", got)
-	}
-	for _, p := range []string{"", "/x\ny", "/tab\there", "/é", strings.Repeat("a", 201)} {
-		if got := safePath(p); got != "(path not shown)" {
-			t.Fatalf("%q shown as %q", p, got)
-		}
-	}
 	for opt, relaxed := range map[string]bool{
 		"seccomp=unconfined":     true,
 		"apparmor=unconfined":    true,
@@ -1153,23 +1145,38 @@ func TestSharedContainerReferences(t *testing.T) {
 }
 
 func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
+	for _, tc := range []struct {
+		r    reason.Reason
+		code reason.Code
+	}{
+		{reason.ComposePort("database", "8080"), reason.ComposePublicPort},
+		{reason.ComposePort("database", "8000-8010"), reason.ComposePublicPort},
+		{reason.ComposeBuild("worker-1"), reason.ComposeBuildRefused},
+		{bindBlocker("binder"), reason.ComposeBindRoot},
+		{deviceBlocker("data"), reason.ComposeVolumeBindRoot},
+		{deviceBlocker("_data"), reason.ComposeVolumeBindRoot},
+		{deviceBlocker(".data"), reason.ComposeVolumeBindRoot},
+		{deviceBlocker("-data"), reason.ComposeVolumeBindRoot},
+		{existingDeviceBlocker("shop-test-db_data"), reason.ComposeExistingVolumeBindRoot},
+		{statefulBlocker("db", "database", "recreate"), reason.ComposeStatefulRecreate},
+		{statefulBlocker("db", "retired", "remove"), reason.ComposeStatefulRemove},
+	} {
+		if tc.r.Code() != tc.code {
+			t.Errorf("%q code = %q, want %q", tc.r.Text(), tc.r.Code(), tc.code)
+		}
+		if !PublicMessage(tc.r.Text()) {
+			t.Errorf("not public: %q", tc.r.Text())
+		}
+	}
 	for _, text := range []string{
 		PortBlocker("database", "8080"),
 		PortBlocker("database", "8000-8010"),
 		BuildBlocker("worker-1"),
-		bindBlocker("binder"),
-		deviceBlocker("data"),
-		deviceBlocker("_data"),
-		deviceBlocker(".data"),
-		deviceBlocker("-data"),
-		existingDeviceBlocker("shop-test-db_data"),
-		statefulBlocker("db", "database", "recreate"),
-		statefulBlocker("db", "retired", "remove"),
 		"adoption would change service database; align the manifest first",
 		"adoption would change volume shop-test-db_data; align the manifest first",
-		string(errAllowRecreateAdmin),
-		string(errComposeUp),
-		string(errComposeInterrupted),
+		errAllowRecreateAdmin.Text(),
+		errComposeUp.Text(),
+		errComposeInterrupted.Text(),
 		"service web runs privileged; deploy it with an admin token",
 		"service web uses the host network namespace; deploy it with an admin token",
 		"service web adds capabilities; deploy it with an admin token",
@@ -1183,11 +1190,20 @@ func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
 		"service web shares container (path not shown); deploy it with an admin token",
 		"no running container for db/postgres",
 		"no running container for db",
-		string(errExecServices),
-		string(errExecServiceImage),
+		errExecServices.Text(),
+		errExecServiceImage.Text(),
 	} {
 		if !PublicMessage(text) {
 			t.Errorf("not public: %q", text)
+		}
+	}
+	for _, invalid := range []reason.Reason{
+		deviceBlocker("bad key"),
+		existingDeviceBlocker("-bad"),
+		existingDeviceBlocker("bad name"),
+	} {
+		if invalid != reason.Fixed(reason.ComposePlanFailed) {
+			t.Errorf("invalid operand produced %+v, want ComposePlanFailed", invalid)
 		}
 	}
 	for _, text := range []string{
@@ -1201,11 +1217,11 @@ func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
 		"service web shares container data-store",
 		"no running container for db/post gres",
 		"no running container for DB",
-		deviceBlocker("bad key"),
-		deviceBlocker("data") + " extra",
-		existingDeviceBlocker("-bad"),
-		existingDeviceBlocker("bad name"),
-		existingDeviceBlocker("shop-test-db_data") + " extra",
+		"volume bad key binds a path inside the server's Compose directory; use a named volume or a path outside it",
+		deviceBlocker("data").Text() + " extra",
+		"volume -bad binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first",
+		"volume bad name binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first",
+		existingDeviceBlocker("shop-test-db_data").Text() + " extra",
 	} {
 		if PublicMessage(text) {
 			t.Errorf("public: %q", text)
@@ -1356,7 +1372,7 @@ func TestComposeExecNeedsAServiceWhenTheAppHasSeveral(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != string(errExecServices) {
+	if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != errExecServices.Text() {
 		t.Fatalf("exec %s: %q", got.State, got.Err)
 	}
 	if len(docker.ran) != 0 {
@@ -1370,9 +1386,10 @@ func TestComposeExecNamesAServiceWithNoRunningContainer(t *testing.T) {
 		engine.ComposeContainer{ID: "pg-old", Service: "postgres", State: "exited", Number: 1},
 		engine.ComposeContainer{ID: "side-1", Service: "side", State: "running", Number: 1},
 	)
-	var r Refusal
-	if _, err := c.Plan(context.Background(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{App: "db", Kind: "exec", Service: "postgres", Command: []string{"true"}}}); !errors.As(err, &r) || r != "no running container for db/postgres" {
-		t.Fatalf("plan: %v", err)
+	if _, err := c.Plan(context.Background(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{App: "db", Kind: "exec", Service: "postgres", Command: []string{"true"}}}); err == nil {
+		t.Fatalf("plan succeeded, want refusal")
+	} else if r, ok := reason.From(err); !ok || r.Code() != reason.ComposeNoContainer || r.Text() != "no running container for db/postgres" {
+		t.Fatalf("plan: %v (reason=%+v, ok=%v)", err, r, ok)
 	}
 }
 
@@ -1640,7 +1657,7 @@ func TestComposeRollbackRefusesMissingExternalNetworkBeforeReplacingFiles(t *tes
 	calls := 0
 	c.Reserve = func(_ context.Context, claims []state.Claim) ([]state.Claim, error) { calls++; return claims, nil }
 	req := Request{DeployRequest: api.DeployRequest{RequestID: "missing-network", App: "db", Kind: "rollback", Manifest: composeApp(false)}}
-	if _, err := c.Plan(ctx, actor, req); err == nil || err.Error() != string(errComposeNetwork) {
+	if _, err := c.Plan(ctx, actor, req); err == nil || err.Error() != errComposeNetwork.Text() {
 		t.Fatalf("plan: %v", err)
 	}
 	resolved, err := c.rollbackRequest(ctx, req)
@@ -1656,7 +1673,7 @@ func TestComposeRollbackRefusesMissingExternalNetworkBeforeReplacingFiles(t *tes
 	if err = s.Finish(ctx, op.ID, out); err != nil {
 		t.Fatal(err)
 	}
-	if out.State != "failed" || out.Err != string(errComposeNetwork) || calls != 0 || runner.upRuns() != upBefore {
+	if out.State != "failed" || out.Public.Category().Text() != errComposeNetwork.Text() || calls != 0 || runner.upRuns() != upBefore {
 		t.Fatalf("execution: %+v; reservations=%d", out, calls)
 	}
 	m := composeApp(false)
@@ -1704,7 +1721,7 @@ func TestComposeRollbackRefusesAMissingOverlayItUses(t *testing.T) {
 			c.Engine = missingOldComposeNetwork{newComposeDocker()}
 			c.Hosts = hostOf(newComposeDocker())
 			req := Request{DeployRequest: api.DeployRequest{RequestID: "rollback-uses-overlay", App: "db", Kind: "rollback", Manifest: current}}
-			if _, err := c.Plan(ctx, actor, req); err == nil || err.Error() != string(tc.want) {
+			if _, err := c.Plan(ctx, actor, req); err == nil || err.Error() != tc.want.Text() {
 				t.Fatalf("plan: %v, want %s", err, tc.want)
 			}
 			resolved, err := c.rollbackRequest(ctx, req)
@@ -1720,7 +1737,7 @@ func TestComposeRollbackRefusesAMissingOverlayItUses(t *testing.T) {
 			if err = s.Finish(ctx, op.ID, out); err != nil {
 				t.Fatal(err)
 			}
-			if out.State != "failed" || out.Err != string(tc.want) || runner.upRuns() != upBefore {
+			if out.State != "failed" || out.Public.Category().Text() != tc.want.Text() || runner.upRuns() != upBefore {
 				t.Fatalf("execution: %+v, ups %d after %d", out, runner.upRuns(), upBefore)
 			}
 			file, err := os.ReadFile(filepath.Join(c.composeDir(current.ComposeProject("test", "db")), "compose.yaml"))

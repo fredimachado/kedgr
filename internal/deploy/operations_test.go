@@ -399,7 +399,7 @@ func TestRestartWaitsForSwarmBeforeNextScale(t *testing.T) {
 		select {
 		case out := <-result:
 			if out.State != "succeeded" {
-				t.Fatalf("restart after Swarm completion = %s: %s", out.State, out.Err)
+				t.Fatalf("restart after Swarm completion = %s: %s", out.State, out.Public.Category().Text())
 			}
 			if err := c.finish(ctx, restart, out, target{}); err != nil {
 				t.Fatal(err)
@@ -413,7 +413,7 @@ func TestRestartWaitsForSwarmBeforeNextScale(t *testing.T) {
 		two := 2
 		out := c.runOperation(ctx, scale, Actor{}, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "app", Replicas: &two}})
 		if out.State != "succeeded" || f.updates != 2 || f.writtenVersion != 10 {
-			t.Fatalf("scale = %s: %s, writes %d at version %d", out.State, out.Err, f.updates, f.writtenVersion)
+			t.Fatalf("scale = %s: %s, writes %d at version %d", out.State, out.Public.Category().Text(), f.updates, f.writtenVersion)
 		}
 		if err := c.finish(ctx, scale, out, target{}); err != nil {
 			t.Fatal(err)
@@ -445,8 +445,8 @@ func TestRuntimeFailsWithoutRecoveryWhenHandUpdateDoesNotSettle(t *testing.T) {
 					t.Errorf("returned at %v, want operation deadline %v", time.Now(), deadline)
 				}
 				const want = "deadline exceeded before the previous service update settled"
-				if out.State != "failed" || out.Err != want || f.updates != 0 {
-					t.Errorf("outcome = %s: %s, writes %d, want failed: %s, writes 0", out.State, out.Err, f.updates, want)
+				if out.State != "failed" || out.Public.Category().Text() != want || f.updates != 0 {
+					t.Errorf("outcome = %s: %s, writes %d, want failed: %s, writes 0", out.State, out.Public.Category().Text(), f.updates, want)
 				}
 				if !PublicMessage(want) {
 					t.Errorf("failure message %q is not public", want)
@@ -480,8 +480,8 @@ func TestRuntimeRequiresRecoveryWhenSwarmDoesNotComplete(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					ctx := t.Context()
 					out := c.runOperation(ctx, op, Actor{}, Request{DeployRequest: req})
-					if out.State != "recovery_required" || out.Err != "service update requires recovery" || f.updates != 1 {
-						t.Fatalf("%s with Swarm %s = %s: %s, writes %d", req.Kind, status, out.State, out.Err, f.updates)
+					if out.State != "recovery_required" || out.Public.Category().Text() != "service update requires recovery" || f.updates != 1 {
+						t.Fatalf("%s with Swarm %s = %s: %s, writes %d", req.Kind, status, out.State, out.Public.Category().Text(), f.updates)
 					}
 					if err := c.finish(ctx, op, out, target{}); err != nil {
 						t.Fatal(err)
@@ -524,8 +524,8 @@ func TestRuntimeRecoveryLogsPreWriteInspection(t *testing.T) {
 				}
 				ctx := logctx.With(t.Context(), c.OperationLogger(op))
 				out := c.runOperation(ctx, op, Actor{}, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "app"}})
-				if out.State != "recovery_required" || out.Err != "service update requires recovery" || f.updates != 0 || inspections != 2 {
-					t.Fatalf("restart = %s: %s, writes %d, inspections %d", out.State, out.Err, f.updates, inspections)
+				if out.State != "recovery_required" || out.Public.Category().Text() != "service update requires recovery" || f.updates != 0 || inspections != 2 {
+					t.Fatalf("restart = %s: %s, writes %d, inspections %d", out.State, out.Public.Category().Text(), f.updates, inspections)
 				}
 			})
 			assertRuntimeRecoveryLog(t, &output, op.ID, tc.category)
@@ -542,8 +542,8 @@ func TestRuntimeRecoveryLogsUpdatePhase(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := logctx.With(t.Context(), c.OperationLogger(op))
 		out := c.runOperation(ctx, op, Actor{}, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "app"}})
-		if out.State != "recovery_required" || out.Err != "service update requires recovery" {
-			t.Fatalf("restart = %s: %s", out.State, out.Err)
+		if out.State != "recovery_required" || out.Public.Category().Text() != "service update requires recovery" {
+			t.Fatalf("restart = %s: %s", out.State, out.Public.Category().Text())
 		}
 		if err := c.finish(ctx, op, out, target{}); err != nil {
 			t.Fatal(err)
@@ -658,7 +658,7 @@ func TestRestartRefusesAServiceOfAnotherProjectThanTheAppliedRelease(t *testing.
 			c := Controller{Store: s, Engine: f, Hosts: hostOf(f), Environment: "stage"}
 			out := c.runOperation(ctx, op, Actor{}, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "app"}})
 			if out.State != want || (want == "failed") != (f.updates == 0) {
-				t.Fatalf("%s updates=%d: %s", out.State, f.updates, out.Err)
+				t.Fatalf("%s updates=%d: %s", out.State, f.updates, out.Public.Category().Text())
 			}
 		})
 	}
@@ -693,7 +693,7 @@ func TestScaleToZeroStopsTheRole(t *testing.T) {
 	zero := 0
 	out := c.runOperation(ctx, op, Actor{}, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "app", Replicas: &zero}})
 	if out.State != "succeeded" || f.updates != 1 {
-		t.Fatalf("%s %s updates=%d", out.State, out.Err, f.updates)
+		t.Fatalf("%s %s updates=%d", out.State, out.Public.Category().Text(), f.updates)
 	}
 	var stopped map[string]any
 	if json.Unmarshal(f.spec, &stopped) != nil || stopped["Mode"].(map[string]any)["Replicated"].(map[string]any)["Replicas"] != float64(0) {
@@ -1163,7 +1163,7 @@ func TestPruneFailureCategoriesAreDistinct(t *testing.T) {
 		{"images", func(f *pruneEngine) { f.inventoryError = true }, "image inventory unavailable"},
 		{"containers", func(f *pruneEngine) { f.containersErr = errors.New("boom") }, "container inventory unavailable"},
 		{"services", func(f *pruneEngine) { f.servicesErr = errors.New("boom") }, "service inventory unavailable"},
-		{"docker down", func(f *pruneEngine) { f.containersErr = errors.New("Docker unavailable: dial unix") }, "Docker unavailable"},
+		{"docker down", func(f *pruneEngine) { f.containersErr = fmt.Errorf("%w: dial unix", engine.ErrTransport) }, "Docker unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, op := pruneFixture(t)
@@ -1171,7 +1171,7 @@ func TestPruneFailureCategoriesAreDistinct(t *testing.T) {
 			tc.set(f)
 			c := Controller{Store: s, Engine: f, Hosts: hostOf(f), Environment: "stage"}
 			out := c.runOperation(context.Background(), op, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "prune"}})
-			if out.State != "failed" || out.Err != tc.want || len(f.removed) != 0 {
+			if out.State != "failed" || out.Public.Category().Text() != tc.want || len(f.removed) != 0 {
 				t.Fatalf("outcome %+v removed %v, want %q", out, f.removed, tc.want)
 			}
 		})
@@ -1244,7 +1244,7 @@ func TestPruneFailsWhenTheOthersRetainedImagesCannotBeRead(t *testing.T) {
 	f := &pruneEngine{runtimeEngine: &runtimeEngine{}, images: []engine.InventoryImage{{ID: "id-old", RepoDigests: []string{"old"}}, {ID: "id-prev", RepoDigests: []string{"prev"}}, {ID: "id-current", RepoDigests: []string{"current"}}}}
 	c := Controller{Store: s, Engine: f, Hosts: hostOf(f), Foreign: func(context.Context) (Foreign, error) { return Foreign{}, errors.New("unavailable") }}
 	out := c.runOperation(context.Background(), op, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "prune"}})
-	if out.State != "failed" || out.Err != "release history unavailable" || len(f.removed) != 0 {
+	if out.State != "failed" || out.Public.Category().Text() != "release history unavailable" || len(f.removed) != 0 {
 		t.Fatalf("outcome %+v removed %v", out, f.removed)
 	}
 }

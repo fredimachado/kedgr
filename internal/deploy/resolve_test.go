@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"kedgr/internal/api"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +25,7 @@ func stuckOperation(t *testing.T, s *state.Store) state.Operation {
 	if err = s.RecordIntent(ctx, op.ID, state.Intent{Kind: "update", Role: "web", Name: "svc", ServiceID: "id", Before: json.RawMessage(`{"Name":"svc","Env":["SECRET=x"]}`), Desired: json.RawMessage(`{"Name":"svc","Env":["SECRET=x"]}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "service recovery required"}); err != nil {
+	if err = s.Finish(ctx, op.ID, recoveryOutcome(reason.Fixed(reason.ServiceRecoveryRequired), state.Outcome{})); err != nil {
 		t.Fatal(err)
 	}
 	return op
@@ -102,36 +105,114 @@ func TestResolveRecoveryReleasesLockForRecover(t *testing.T) {
 }
 
 func TestResolveRecoveryPersistsPublicReason(t *testing.T) {
-	for _, tc := range []struct{ name, reason string }{{"missing", ""}, {"richer", "role web: task exited with code 1"}} {
+	const privateNote = "private operator inspection note"
+	for _, tc := range []struct {
+		name         string
+		legacy       bool
+		storedReason string
+		wantStored   string
+		wantObserver string
+		wantCode     reason.Code
+	}{
+		{
+			name:         "typed/missing",
+			wantStored:   "operation failed: recovery resolution",
+			wantObserver: "operation failed: recovery resolution",
+			wantCode:     reason.OperationResolution,
+		},
+		{
+			name:         "typed/richer",
+			storedReason: "role web: task exited with code 1",
+			wantStored:   "role web: task exited with code 1",
+			wantObserver: "role web: task exited with code 1",
+			wantCode:     reason.RolloutTaskExited,
+		},
+		{
+			name:         "legacy/richer",
+			legacy:       true,
+			storedReason: "role web: task exited with code 1",
+			wantStored:   "role web: task exited with code 1",
+			wantObserver: "role web: task exited with code 1",
+		},
+		{
+			name:         "legacy/unsafe_reason_masked",
+			legacy:       true,
+			storedReason: "bad\nsecret=canary",
+			wantStored:   "bad\nsecret=canary",
+			wantObserver: "recovery resolved by admin",
+		},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			existing := tc.reason
-			s := openDurableStore(t)
+			dir := t.TempDir()
+			s := openStoreAt(t, dir)
 			op := stuckOperation(t, s)
 			ctx := context.Background()
-			if existing != "" {
-				if err := s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "service recovery required", Reason: existing}); err != nil {
+			if tc.legacy {
+				db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.ExecContext(ctx, `UPDATE operations SET error=?, reason=?, reason_meta=NULL WHERE id=?`, "service recovery required", tc.storedReason, op.ID); err != nil {
+					db.Close()
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.storedReason != "" {
+				if err := s.Finish(ctx, op.ID, recoveryOutcome(reason.Fixed(reason.ServiceRecoveryRequired), withEvidence(state.Outcome{}, reason.TaskExit("web", 1)))); err != nil {
 					t.Fatal(err)
 				}
 			}
 			observer := &recordingObserver{}
 			c := Controller{Store: s, Observer: observer}
-			if _, err := c.ResolveRecovery(ctx, Actor{ID: "admin", Admin: true}, op.ID, "private operator inspection note", false); err != nil {
+			if _, err := c.ResolveRecovery(ctx, Actor{ID: "admin", Admin: true}, op.ID, privateNote, false); err != nil {
 				t.Fatal(err)
 			}
-			want := existing
-			if want == "" {
-				want = "operation failed: recovery resolution"
-			}
 			got, err := s.Operation(ctx, op.ID)
-			if err != nil || got.State != "failed" || got.Reason != want {
-				t.Errorf("resolved operation = %+v, %v; want reason %q", got, err, want)
+			if err != nil || got.State != "failed" || got.Err != "recovery resolved by admin" || got.Reason != tc.wantStored {
+				t.Errorf("resolved operation = %+v, %v; want reason %q", got, err, tc.wantStored)
 			}
 			rows, err := s.DeployHistory(ctx, "web")
-			if err != nil || len(rows) != 1 || rows[0].Reason != want {
-				t.Errorf("history = %+v, %v; want reason %q", rows, err, want)
+			if err != nil || len(rows) != 1 || rows[0].Reason != tc.wantStored {
+				t.Errorf("history = %+v, %v; want reason %q", rows, err, tc.wantStored)
 			}
-			if ended := observer.waitEnded(t, 1)[0]; ended.Reason != want {
-				t.Errorf("observer reason %q, want %q", ended.Reason, want)
+			ended := observer.waitEnded(t, 1)[0]
+			if !ended.Resumed {
+				t.Errorf("observer Resumed = false, want true (duplicate-alert suppression)")
+			}
+			gotCat, gotExp := ended.Messages()
+			if gotCat != "recovery resolved by admin" || gotExp != tc.wantObserver {
+				t.Errorf("observer Messages() = (%q, %q), want (%q, %q)", gotCat, gotExp, "recovery resolved by admin", tc.wantObserver)
+			}
+			if tc.legacy {
+				if !got.Public.IsZero() {
+					t.Errorf("legacy resolved operation gained typed Public: %+v", got.Public)
+				}
+				if !ended.Public.IsZero() {
+					t.Errorf("legacy observer event gained typed Public: %+v", ended.Public)
+				}
+			} else {
+				if got.Public.Category().Code() != reason.RecoveryResolved || got.Public.Reason().Code() != tc.wantCode {
+					t.Errorf("resolved Public = %+v, want (%s, %s)", got.Public, reason.RecoveryResolved, tc.wantCode)
+				}
+				if ended.Public != got.Public || ended.Public.Reason().Text() != tc.wantObserver {
+					t.Errorf("observer Public = %+v (reason %q), want %+v (%q)", ended.Public, ended.Public.Reason().Text(), got.Public, tc.wantObserver)
+				}
+			}
+			if strings.Contains(gotExp, privateNote) || strings.Contains(gotCat, privateNote) {
+				t.Errorf("private resolution note leaked into observer messages: (%q, %q)", gotCat, gotExp)
+			}
+			events, err := s.EventsAfter(ctx, op.ID, 0, 100)
+			if err != nil || len(events) == 0 {
+				t.Fatalf("events = %+v, %v", events, err)
+			}
+			var outcomeEv api.OutcomeEvent
+			if err := json.Unmarshal(events[len(events)-1].Data, &outcomeEv); err != nil {
+				t.Fatal(err)
+			}
+			if outcomeEv.State != "failed" || outcomeEv.Reason != privateNote {
+				t.Errorf("final event = %+v, want private note %q", outcomeEv, privateNote)
 			}
 		})
 	}

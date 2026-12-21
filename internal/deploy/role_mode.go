@@ -3,19 +3,19 @@ package deploy
 import (
 	"context"
 	"encoding/json"
-	"errors"
 
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 )
 
-const (
+var (
 	// errRoleModeSwitch refuses a deploy or rollback that would change a bound role's service between Swarm's
 	// replicated and global modes.
-	errRoleModeSwitch Refusal = "a role cannot switch between every_server and replicas in place; remove the app with kedgr remove, then deploy it again"
+	errRoleModeSwitch = reason.Fixed(reason.RoleModeSwitch)
 	// errBoundService refuses a plan whose bound service is not the one Kedgr bound, or cannot be read.
-	errBoundService Refusal = "bound service unavailable"
+	errBoundService = reason.Fixed(reason.BoundServiceUnavailable)
 	// errAdoptRoleMode refuses adopting a replicated service into an every_server role.
-	errAdoptRoleMode Refusal = "the service to adopt runs a fixed replica count; set replicas in place of every_server to adopt it"
+	errAdoptRoleMode = reason.Fixed(reason.AdoptRoleMode)
 )
 
 // managedConnector reports whether req deploys the managed ingress connector, as connectorModeChanges decides it.
@@ -80,11 +80,13 @@ func specGlobalMode(spec json.RawMessage) (global, ok bool) {
 	}
 }
 
-// modeRefusal is the public text of a checkRoleModes or adoption-mode error, or "" for any other error.
-func modeRefusal(err error) string {
-	var r Refusal
-	if errors.As(err, &r) && (r == errRoleModeSwitch || r == errBoundService || r == errAdoptRoleMode) {
-		return string(r)
+// modeRefusal returns the typed reason of a checkRoleModes or adoption-mode error, or the zero Reason for any other error.
+func modeRefusal(err error) reason.Reason {
+	if r, ok := reason.From(err); ok {
+		switch r.Code() {
+		case reason.RoleModeSwitch, reason.BoundServiceUnavailable, reason.AdoptRoleMode:
+			return r
+		}
 	}
-	return ""
+	return reason.Reason{}
 }

@@ -55,34 +55,62 @@ func (m *Manifest) ComposeProject(environment, app string) string {
 	return m.Project + "-" + environment + "-" + app
 }
 
-// ComposeProjectProblems finds Compose apps that resolve to the same project.
-func (m *Manifest) ComposeProjectProblems(environment string) Problems {
+// ComposeProjectConflict describes two Compose apps that resolve to the same project name.
+type ComposeProjectConflict struct {
+	Path      string
+	Project   string
+	FirstApp  string
+	SecondApp string
+}
+
+// ComposeProjectConflicts finds Compose apps that resolve to the same project.
+func (m *Manifest) ComposeProjectConflicts(environment string) []ComposeProjectConflict {
 	seen := map[string]string{}
-	var problems Problems
+	var conflicts []ComposeProjectConflict
 	for _, app := range sortedKeys(m.Apps) {
 		if m.Apps[app].Kind != "compose" {
 			continue
 		}
 		name := m.ComposeProject(environment, app)
 		if previous, ok := seen[name]; ok {
-			problems.add("apps."+app, "Compose project %s is shared by apps %s and %s", name, previous, app)
+			conflicts = append(conflicts, ComposeProjectConflict{
+				Path:      "apps." + app,
+				Project:   name,
+				FirstApp:  previous,
+				SecondApp: app,
+			})
 		} else {
 			seen[name] = app
 		}
 	}
+	return conflicts
+}
+
+// ComposeProjectProblems finds Compose apps that resolve to the same project.
+func (m *Manifest) ComposeProjectProblems(environment string) Problems {
+	var problems Problems
+	for _, c := range m.ComposeProjectConflicts(environment) {
+		problems.add(c.Path, "Compose project %s is shared by apps %s and %s", c.Project, c.FirstApp, c.SecondApp)
+	}
 	return problems
 }
 
-// NetworkNameProblems finds roles that would answer to the same DNS name on the environment network.
-// With a nil serviceName, aliases are compared with aliases, generated unit names 1..N are compared with each other, and
-// generated unit names 2..N are also compared with aliases; a unit-1 generated name is not compared with aliases because it
-// may be bound elsewhere. Otherwise serviceName supplies the effective service names and whether the alias is introduced.
-// A non-empty targetApp reports only clashes involving that app.
-func (m *Manifest) NetworkNameProblems(environment string, serviceName func(app, role string) (services []string, alias bool), targetApp string) Problems {
+// NetworkNameConflict describes two roles that would answer to the same DNS name on the environment network.
+type NetworkNameConflict struct {
+	Path       string
+	Name       string
+	FirstApp   string
+	FirstRole  string
+	SecondApp  string
+	SecondRole string
+}
+
+// NetworkNameConflicts returns the structured DNS name conflicts found by NetworkNameProblems.
+func (m *Manifest) NetworkNameConflicts(environment string, serviceName func(app, role string) (services []string, alias bool), targetApp string) []NetworkNameConflict {
 	type owner struct{ app, role string }
 	seenAlias := map[string]owner{}
 	seenService := map[string]owner{}
-	var problems Problems
+	var conflicts []NetworkNameConflict
 	apps := maps.Clone(m.Apps)
 	if m.Ingress != nil && m.Ingress.Cloudflare != nil {
 		connector, _, err := m.ConnectorApp()
@@ -109,7 +137,14 @@ func (m *Manifest) NetworkNameProblems(environment string, serviceName func(app,
 						if app == ConnectorAppName && m.Ingress != nil {
 							path = "ingress.cloudflare"
 						}
-						problems.add(path, "network name %s is shared by roles %s/%s and %s/%s", name, previous.app, previous.role, app, role)
+						conflicts = append(conflicts, NetworkNameConflict{
+							Path:       path,
+							Name:       name,
+							FirstApp:   previous.app,
+							FirstRole:  previous.role,
+							SecondApp:  app,
+							SecondRole: role,
+						})
 						reported = true
 					}
 				} else {
@@ -141,6 +176,19 @@ func (m *Manifest) NetworkNameProblems(environment string, serviceName func(app,
 				}
 			}
 		}
+	}
+	return conflicts
+}
+
+// NetworkNameProblems finds roles that would answer to the same DNS name on the environment network.
+// With a nil serviceName, aliases are compared with aliases, generated unit names 1..N are compared with each other, and
+// generated unit names 2..N are also compared with aliases; a unit-1 generated name is not compared with aliases because it
+// may be bound elsewhere. Otherwise serviceName supplies the effective service names and whether the alias is introduced.
+// A non-empty targetApp reports only clashes involving that app.
+func (m *Manifest) NetworkNameProblems(environment string, serviceName func(app, role string) (services []string, alias bool), targetApp string) Problems {
+	var problems Problems
+	for _, c := range m.NetworkNameConflicts(environment, serviceName, targetApp) {
+		problems.add(c.Path, "network name %s is shared by roles %s/%s and %s/%s", c.Name, c.FirstApp, c.FirstRole, c.SecondApp, c.SecondRole)
 	}
 	return problems
 }

@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -172,6 +173,9 @@ func TestHandoffPullFailureIsFixedText(t *testing.T) {
 		if op, err = f.store.Operation(ctx, op.ID); err != nil || op.State != "failed" || op.Err != "image pull failed" || !PublicMessage(op.Err) {
 			t.Fatalf("pull %+v %v, want it failed with the public fixed text", op, err)
 		}
+		if op.Public.Category().Code() != reason.ImagePullFailed || op.Public.Reason().Code() != reason.PullImage {
+			t.Fatalf("pull Public = (%q, %q), want (%q, %q)", op.Public.Category().Code(), op.Public.Reason().Code(), reason.ImagePullFailed, reason.PullImage)
+		}
 	})
 	for _, a := range f.recorded() {
 		if a.Pulled && a.Image != "" {
@@ -228,11 +232,11 @@ func TestOnlyAMoveRequiresAnImageIDFromItsFirstInspect(t *testing.T) {
 	e := incompleteInspect{&positiveEngine{}}
 	c := Controller{Store: openStore(t), Engine: e, Hosts: hostOf(e)}
 	ctx := context.Background()
-	if _, failure, err := c.ensureImage(ctx, preparedPlan{Image: dbPin}, []manifest.Where{manifest.Anywhere{}}); err != nil {
-		t.Fatalf("ordinary deploy: %s %v, want it to carry on", failure, err)
+	if _, failure, err := c.ensureImage(ctx, preparedPlan{Image: dbPin}, []manifest.Where{manifest.Anywhere{}}); err != nil || !failure.IsZero() {
+		t.Fatalf("ordinary deploy: %+v %v, want it to carry on", failure, err)
 	}
-	if _, failure, err := c.ensureHandoffReference(ctx, dbPin, nil); err == nil || failure != "image inspection failed" {
-		t.Fatalf("move: %q %v, want the inspection refused", failure, err)
+	if _, failure, err := c.ensureHandoffReference(ctx, dbPin, nil); err == nil || failure != reason.Fixed(reason.ImageInspectionFailed) {
+		t.Fatalf("move: %+v %v, want the inspection refused", failure, err)
 	}
 }
 

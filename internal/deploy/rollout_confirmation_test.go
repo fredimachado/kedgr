@@ -304,7 +304,7 @@ func TestBarrierRecoveryUsesCandidateUptime(t *testing.T) {
 				c := Controller{Engine: f, Hosts: hostOf(f)}
 				out, err := c.recoverBarrier(context.Background(), intents, state.Intent{Desired: barrier})
 				if tc.name == "qualified" {
-					if err != nil || out.State != "failed" || out.Err != tc.want || out.Release == nil {
+					if err != nil || out.State != "failed" || out.Public.Category().Text() != tc.want || out.Release == nil {
 						t.Fatalf("qualified recovery = %+v, %v", out, err)
 					}
 				} else if err == nil || err.Error() != tc.want || out.Release != nil {

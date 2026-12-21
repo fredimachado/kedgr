@@ -529,7 +529,7 @@ func TestRestartScopesPendingRecoveryNotice(t *testing.T) {
 	if err := s.RecordIntent(ctx, op.ID, state.Intent{Kind: "fixture-unresolved", Desired: json.RawMessage(`{}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "fixture pending"}); err != nil {
+	if err := s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required"}); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()

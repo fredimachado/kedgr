@@ -3,6 +3,7 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -176,7 +178,7 @@ func TestObserverHearsASuccessfulDeploy(t *testing.T) {
 	if start.OperationID != op.ID || start.State != "running" || start.Kind != "deploy" || start.App != "web" || start.Environment != "prod" || start.Actor != "ci" || start.Version != "v1.4.2" || !start.Ended.IsZero() || start.Started.IsZero() {
 		t.Fatalf("start %+v", start)
 	}
-	if end.OperationID != op.ID || end.State != "succeeded" || end.Version != "v1.4.2" || end.Digest != digest || end.Actor != "ci" || end.Reason != "" || end.Resumed {
+	if end.OperationID != op.ID || end.State != "succeeded" || end.Version != "v1.4.2" || end.Digest != digest || end.Actor != "ci" || !end.Public.IsZero() || end.Resumed {
 		t.Fatalf("end %+v", end)
 	}
 	if !end.Started.Equal(start.Started) || end.Ended.Before(end.Started) || end.Manifest == nil || end.Manifest.Project != "proj" {
@@ -214,8 +216,14 @@ func TestObserverHearsAFailedDeployWithItsPublicReason(t *testing.T) {
 		if end.State != got.State || (end.State != "failed" && end.State != "rolled_back") {
 			t.Fatalf("event state %s, operation %s", end.State, got.State)
 		}
-		if end.Reason != got.Reason || end.Reason != "role web: task exited with code 1 (gave up after 1 failed starts)" || end.Err != got.Err || end.Err == "" {
-			t.Fatalf("event reason %q err %q, operation reason %q err %q", end.Reason, end.Err, got.Reason, got.Err)
+		if end.Public.IsZero() || end.Public != got.Public {
+			t.Fatalf("event Public %+v, operation Public %+v", end.Public, got.Public)
+		}
+		if end.Public.Category().Code() != reason.RolloutFailedCleanedUp || end.Public.Reason().Code() != reason.RolloutTaskExited {
+			t.Fatalf("event Public codes = (%s, %s)", end.Public.Category().Code(), end.Public.Reason().Code())
+		}
+		if end.Public.Reason().Text() != got.Reason || end.Public.Reason().Text() != "role web: task exited with code 1 (gave up after 1 failed starts)" || end.Public.Category().Text() != got.Err || end.Public.Category().Text() == "" {
+			t.Fatalf("event reason %q err %q, operation reason %q err %q", end.Public.Reason().Text(), end.Public.Category().Text(), got.Reason, got.Err)
 		}
 		if end.Digest != "sha256:"+strings.Repeat("a", 64) {
 			t.Fatalf("digest %q", end.Digest)
@@ -283,7 +291,7 @@ func TestObserverHearsAnOperationThatRecoveryInterrupted(t *testing.T) {
 	}
 	ends := obs.waitEnded(t, 1)
 	e := ends[0]
-	if len(ends) != 1 || e.OperationID != op.ID || e.State != "interrupted" || e.Actor != "ci" || e.Version != "v2" || e.Resumed || e.Manifest != nil || e.Err == "" {
+	if len(ends) != 1 || e.OperationID != op.ID || e.State != "interrupted" || e.Actor != "ci" || e.Version != "v2" || e.Resumed || e.Manifest != nil || e.Public.IsZero() || e.Public.Category().Code() != reason.OperationInterruptedCleaned {
 		t.Fatalf("ends %+v", ends)
 	}
 	if len(obs.starts()) != 0 {
@@ -314,16 +322,16 @@ func TestObserverMarksTheLaterEndOfARecoveryRequiredOperation(t *testing.T) {
 	if first := obs.waitEnded(t, 1)[0]; first.State != "recovery_required" || first.Resumed {
 		t.Fatalf("first end %+v", first)
 	}
-	const reason = "private-resolution-detail"
-	if _, err = c.ResolveRecovery(ctx, Actor{ID: "admin", Name: "admin", Admin: true}, op.ID, reason, false); err != nil {
+	const note = "private-resolution-detail"
+	if _, err = c.ResolveRecovery(ctx, Actor{ID: "admin", Name: "admin", Admin: true}, op.ID, note, false); err != nil {
 		t.Fatal(err)
 	}
 	ends := obs.waitEnded(t, 2)
-	if ends[1].State != "failed" || !ends[1].Resumed || ends[1].OperationID != op.ID || ends[1].Err != "recovery resolved by admin" {
+	if ends[1].State != "failed" || !ends[1].Resumed || ends[1].OperationID != op.ID || ends[1].Public.Category().Code() != reason.RecoveryResolved || ends[1].Public.Category().Text() != "recovery resolved by admin" {
 		t.Fatalf("second end %+v", ends[1])
 	}
 	records := localLogs(t, &output, "operation ended")
-	if len(records) != 2 || strings.Contains(output.String(), reason) {
+	if len(records) != 2 || strings.Contains(output.String(), note) {
 		t.Fatalf("want two local ends and no resolution detail, got %q", output.String())
 	}
 	assertLocalOperation(t, records[0], op, "proj", "prod", "a", "recovery_required")
@@ -345,7 +353,7 @@ func TestRecoveryThatLaterFinishesARecoveryRequiredOperationIsMarkedResumed(t *t
 		t.Fatal(err)
 	}
 	// An earlier recovery attempt gave up.
-	if err = s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "service recovery required"}); err != nil {
+	if err = s.Finish(ctx, op.ID, recoveryOutcome(reason.Fixed(reason.ServiceRecoveryRequired), state.Outcome{})); err != nil {
 		t.Fatal(err)
 	}
 	obs := &recordingObserver{}
@@ -441,5 +449,95 @@ func TestNoTerminalWriteBypassesFinish(t *testing.T) {
 				t.Errorf("%s:%d resolves recovery outside ResolveRecovery", f, n+1)
 			}
 		}
+	}
+}
+
+func TestAutomaticRecoveryPreservesRetainedExplanationInObserver(t *testing.T) {
+	const priorReason = "role web: task exited with code 1"
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+	}{
+		{"typed_resumed", false},
+		{"legacy_resumed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			s := openStoreAt(t, dir)
+			ctx := context.Background()
+			op, _, err := s.Admit(ctx, state.Admission{
+				RequestID:     "auto-" + tc.name,
+				ActorID:       "a",
+				ActorName:     "ci",
+				Kind:          "deploy",
+				App:           "web",
+				PublicRequest: json.RawMessage(`{"version":"v2"}`),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := json.RawMessage(`{"Name":"svc"}`)
+			if err := s.RecordIntent(ctx, op.ID, state.Intent{Kind: "create", Name: "svc", Desired: spec}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.MarkStep(ctx, op.ID, 0, "observed", json.RawMessage(`{"id":"id","spec":{"Name":"svc"}}`)); err != nil {
+				t.Fatal(err)
+			}
+			// Existing diagnostics make captureInterrupted return zero, so Recover relies on the store retaining the prior explanation.
+			if err := s.PutDiagnostics(ctx, op.ID, []json.RawMessage{json.RawMessage(`{"kind":"task","name":"svc","role":"web","state":"failed","exit_code":1,"captured":"2026-11-16T10:00:00Z"}`)}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.legacy {
+				if err := s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required"}); err != nil {
+					t.Fatal(err)
+				}
+				db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.ExecContext(ctx, `UPDATE operations SET error=?, reason=?, reason_meta=NULL WHERE id=?`, "service recovery required", priorReason, op.ID); err != nil {
+					db.Close()
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				out := recoveryOutcome(reason.Fixed(reason.ServiceRecoveryRequired), withEvidence(state.Outcome{}, reason.TaskExit("web", 1)))
+				if err := s.Finish(ctx, op.ID, out); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			obs := &recordingObserver{}
+			eng := &positiveEngine{spec: spec}
+			c := &Controller{Engine: eng, Hosts: hostOf(eng), Store: s, Environment: "prod", Observer: obs}
+			if err := c.Recover(ctx); err != nil {
+				t.Fatalf("Recover: %v", err)
+			}
+
+			got, err := s.Operation(ctx, op.ID)
+			if err != nil || got.State != "interrupted" || got.Err != "operation interrupted and cleaned up" || got.Reason != priorReason {
+				t.Fatalf("stored operation = %+v, %v; want interrupted with reason %q", got, err, priorReason)
+			}
+			ends := obs.waitEnded(t, 1)
+			e := ends[0]
+			if e.State != "interrupted" || !e.Resumed {
+				t.Fatalf("observer event = %+v, want interrupted with Resumed=true", e)
+			}
+			gotCat, gotExp := e.Messages()
+			if gotCat != "operation interrupted and cleaned up" || gotExp != priorReason {
+				t.Fatalf("observer Messages() = (%q, %q), want (%q, %q)", gotCat, gotExp, "operation interrupted and cleaned up", priorReason)
+			}
+			if tc.legacy {
+				if !got.Public.IsZero() || !e.Public.IsZero() {
+					t.Fatalf("legacy resumed row gained typed Public: store=%+v observer=%+v", got.Public, e.Public)
+				}
+			} else {
+				if e.Public != got.Public || e.Public.Category().Code() != reason.OperationInterruptedCleaned || e.Public.Reason().Code() != reason.RolloutTaskExited {
+					t.Fatalf("typed resumed observer Public = %+v, store Public = %+v", e.Public, got.Public)
+				}
+			}
+		})
 	}
 }

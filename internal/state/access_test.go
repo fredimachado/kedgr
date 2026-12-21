@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"kedgr/internal/cloudflare"
+	"kedgr/internal/reason"
 )
 
 func protectedApp(host, app, policy string) AccessApplication {
@@ -322,7 +323,7 @@ func TestAccessIntentSurvivesFailedPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The application create failed: the release stays, the environment stays protected, and no Access row was written.
-	if err = s.Finish(ctx, protect.ID, Outcome{State: "failed", Protected: true, Err: "access application create failed", Reason: "Cloudflare refused the Access application",
+	if err = s.Finish(ctx, protect.ID, Outcome{State: "failed", Protected: true, Public: reason.RecordOf(reason.Fixed(reason.AccessUpdateFailed), reason.Fixed(reason.IngressAccess)),
 		Release: &Release{App: "api", Manifest: []byte(`{}`)}}); err != nil {
 		t.Fatal(err)
 	}

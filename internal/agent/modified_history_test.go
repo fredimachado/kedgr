@@ -47,8 +47,8 @@ func TestHistoryRowsCarryTheLocalChangesFlagOnlyWhenSet(t *testing.T) {
 	}
 	finish("clean", state.Admission{Commit: "abc"}, state.Outcome{State: "succeeded", Release: &state.Release{App: "app", Digest: "clean-digest", Commit: "abc", Manifest: []byte(`{}`)}})
 	finish("local", state.Admission{Commit: "abc", Modified: true}, state.Outcome{State: "succeeded", Release: &state.Release{App: "app", Digest: "local-digest", Commit: "abc", Modified: true, Manifest: []byte(`{}`)}})
-	finish("failed-local", state.Admission{Commit: "def", Modified: true}, state.Outcome{State: "failed", Err: "private error"})
-	finish("failed-clean", state.Admission{Commit: "ghi"}, state.Outcome{State: "failed", Err: "private error"})
+	finish("failed-local", state.Admission{Commit: "def", Modified: true}, state.Outcome{State: "failed"})
+	finish("failed-clean", state.Admission{Commit: "ghi"}, state.Outcome{State: "failed"})
 
 	token := "bty.demo.lab." + strings.Repeat("a", 64)
 	cfg := Config{Project: "demo", Environment: "lab", Tokens: []Token{{Digest: Digest(token), Scope: "read"}}}

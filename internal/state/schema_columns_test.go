@@ -3,8 +3,11 @@ package state
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -35,16 +38,13 @@ func stateColumns(t *testing.T, db *sql.DB) []string {
 
 func TestFreshAndUpgradedStateHaveTheSameColumns(t *testing.T) {
 	fresh, _, _ := testStoreWithSchema(t, "test", true)
-	dir, keyFile := frozenState(t, "testdata/schema-v34.sql")
+	dir, keyFile := frozenState(t, "testdata/schema-v35.sql")
 	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var version int
 	err = db.QueryRowContext(t.Context(), `PRAGMA user_version`).Scan(&version)
-	if err == nil {
-		_, err = db.ExecContext(t.Context(), `INSERT INTO ingress VALUES('test','acct-v34','CLOUDFLARE_API_TOKEN','tun-1','demo-test',1,1000,'')`)
-	}
 	if closeErr := db.Close(); closeErr != nil {
 		t.Fatal(closeErr)
 	}
@@ -61,22 +61,9 @@ func TestFreshAndUpgradedStateHaveTheSameColumns(t *testing.T) {
 			t.Fatalf("%s schema = %d, error %v, want %d", name, version, err, schemaVersion)
 		}
 	}
-	ing, err := upgraded.Ingress(t.Context())
-	if err != nil || ing.AccountID != "acct-v34" || ing.APITokenSecret != "CLOUDFLARE_API_TOKEN" || ing.TunnelID != "tun-1" {
-		t.Fatalf("upgraded ingress = %+v, error %v, want original v34 row preserved", ing, err)
-	}
 	freshColumns, upgradedColumns := stateColumns(t, fresh.db), stateColumns(t, upgraded.db)
-	for _, want := range []string{
-		"cloudflare_credentials.env",
-		"cloudflare_credentials.secret_name",
-		"cloudflare_credentials.revision",
-		"cloudflare_credentials.attempt_id",
-		"cloudflare_credentials.current_metadata",
-		"cloudflare_credentials.previous_metadata",
-	} {
-		if !slices.Contains(upgradedColumns, want) {
-			t.Errorf("upgraded state missing expected column %s", want)
-		}
+	if !slices.Contains(upgradedColumns, "operations.reason_meta") {
+		t.Error("upgraded state missing expected column operations.reason_meta")
 	}
 	for _, column := range freshColumns {
 		if !slices.Contains(upgradedColumns, column) {
@@ -86,6 +73,50 @@ func TestFreshAndUpgradedStateHaveTheSameColumns(t *testing.T) {
 	for _, column := range upgradedColumns {
 		if !slices.Contains(freshColumns, column) {
 			t.Errorf("upgraded state has extra column %s", column)
+		}
+	}
+
+	// Preserve the v34 Cloudflare predecessor regression across multi-step upgrades.
+	dir34, keyFile34 := frozenState(t, "testdata/schema-v34.sql")
+	db34, err := sql.Open("sqlite", filepath.Join(dir34, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version34 int
+	err = db34.QueryRowContext(t.Context(), `PRAGMA user_version`).Scan(&version34)
+	if err == nil {
+		_, err = db34.ExecContext(t.Context(), `INSERT INTO ingress VALUES('test','acct-v34','CLOUDFLARE_API_TOKEN','tun-1','demo-test',1,1000,'')`)
+	}
+	if closeErr := db34.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil || version34 != 34 {
+		t.Fatalf("v34 fixture schema = %d, error %v, want 34", version34, err)
+	}
+	upgraded34, err := Open(dir34, keyFile34, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded34.Close()
+	if version, err := upgraded34.SchemaVersion(t.Context()); err != nil || version != schemaVersion {
+		t.Fatalf("upgraded v34 schema = %d, error %v, want %d", version, err, schemaVersion)
+	}
+	ing, err := upgraded34.Ingress(t.Context())
+	if err != nil || ing.AccountID != "acct-v34" || ing.APITokenSecret != "CLOUDFLARE_API_TOKEN" || ing.TunnelID != "tun-1" {
+		t.Fatalf("upgraded ingress = %+v, error %v, want original v34 row preserved", ing, err)
+	}
+	upgraded34Columns := stateColumns(t, upgraded34.db)
+	for _, want := range []string{
+		"cloudflare_credentials.env",
+		"cloudflare_credentials.secret_name",
+		"cloudflare_credentials.revision",
+		"cloudflare_credentials.attempt_id",
+		"cloudflare_credentials.current_metadata",
+		"cloudflare_credentials.previous_metadata",
+		"operations.reason_meta",
+	} {
+		if !slices.Contains(upgraded34Columns, want) {
+			t.Errorf("upgraded v34 state missing expected column %s", want)
 		}
 	}
 }
@@ -154,5 +185,56 @@ func TestSchema23KeepsAManualLock(t *testing.T) {
 	}
 	if err := s.ReleaseManual(t.Context(), Actor{ID: "alice"}); err != nil {
 		t.Fatalf("release of the upgraded manual lock: %v", err)
+	}
+}
+
+func TestE2ESchemaVersionHelperMatchesSchemaVersion(t *testing.T) {
+	raw, err := os.ReadFile("schema.go")
+	if err != nil {
+		t.Fatalf("read schema.go: %v", err)
+	}
+	tableRe := regexp.MustCompile(`(?ms)var\s+schemaSteps\s*=\s*\[\.\.\.\]schemaStep\s*\{(.*?)^\}`)
+	m := tableRe.FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("schemaSteps table not found in schema.go using e2e lib.sh regex")
+	}
+	stepRe := regexp.MustCompile(`(?m)^\s*([0-9]+)\s*:`)
+	matches := stepRe.FindAllSubmatch(m[1], -1)
+	if len(matches) == 0 {
+		t.Fatal("no schema step numbers matched in schemaSteps")
+	}
+	highest := 0
+	for _, sm := range matches {
+		n, err := strconv.Atoi(string(sm[1]))
+		if err != nil {
+			t.Fatalf("parse step %q: %v", sm[1], err)
+		}
+		if n > highest {
+			highest = n
+		}
+	}
+	if highest != schemaVersion {
+		t.Fatalf("e2e helper parsed schema version %d, want schemaVersion %d", highest, schemaVersion)
+	}
+
+	root := filepath.Join("..", "..")
+	libRaw, err := os.ReadFile(filepath.Join(root, "test", "e2e", "lib.sh"))
+	if err != nil {
+		t.Fatalf("read test/e2e/lib.sh: %v", err)
+	}
+	if !strings.Contains(string(libRaw), "current_schema_version()") {
+		t.Fatal("test/e2e/lib.sh missing current_schema_version helper")
+	}
+	for _, rel := range []string{
+		filepath.Join("test", "e2e", "scenarios", "79-setup-state-rollback.sh"),
+		filepath.Join("test", "e2e", "scenarios", "135-cloudflare-agent.sh"),
+	} {
+		data, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		if !strings.Contains(string(data), "$(current_schema_version)") {
+			t.Errorf("%s does not derive schema version via current_schema_version", rel)
+		}
 	}
 }

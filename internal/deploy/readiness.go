@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -23,16 +24,17 @@ type readinessFailure struct {
 	unavailable bool
 }
 
-func (e *readinessFailure) Error() string {
-	role := printable(e.role, 64)
+func (e *readinessFailure) Reason() reason.Reason {
 	switch {
 	case e.unavailable:
-		return fmt.Sprintf("role %s: readiness could not be checked on the network", role)
+		return reason.RolloutReadinessUnavailable(e.role)
 	case e.got > 0:
-		return fmt.Sprintf("role %s: not ready: HTTP %d, want %d", role, e.got, e.want)
+		return reason.RolloutReadinessStatus(e.role, e.got, e.want)
 	}
-	return fmt.Sprintf("role %s: not ready: port %d did not answer HTTP", role, e.port)
+	return reason.RolloutReadinessNoHTTP(e.role, e.port)
 }
+
+func (e *readinessFailure) Error() string { return e.Reason().Text() }
 
 // classify records one answer of a Reacher's Get as the last observation.
 func (e *readinessFailure) classify(err error) {

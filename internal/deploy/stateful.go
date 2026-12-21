@@ -2,18 +2,19 @@ package deploy
 
 import (
 	"context"
-	"fmt"
+
+	"kedgr/internal/reason"
 )
 
 // statefulDropBlocker is the refusal for a request that would apply a release of a designated app whose manifest does not
 // make it a stateful Compose app.
-func statefulDropBlocker(app string) string {
-	return fmt.Sprintf("stateful app %s must stay a stateful Compose app; keep kind: compose and stateful: true, or have an admin run kedgr stateful clear %s", app, app)
+func statefulDropBlocker(app string) reason.Reason {
+	return reason.StatefulStayCompose(app)
 }
 
 // statefulProjectBlocker is the refusal for a request that would move a designated app to another Compose project.
-func statefulProjectBlocker(app string) string {
-	return fmt.Sprintf("stateful app %s must keep its Compose project; keep project_name, or have an admin run kedgr stateful clear %s", app, app)
+func statefulProjectBlocker(app string) reason.Reason {
+	return reason.StatefulKeepProject(app)
 }
 
 // refuseStatefulDrop refuses req when the environment holds the app's stateful designation and req's manifest does not
@@ -30,14 +31,14 @@ func (c *Controller) refuseStatefulDrop(ctx context.Context, req Request) error 
 		return err
 	}
 	if a, ok := req.Manifest.Apps[req.App]; !ok || a.Kind != "compose" || !a.Stateful {
-		return Refusal(statefulDropBlocker(req.App))
+		return statefulDropBlocker(req.App)
 	}
 	applied, compose, err := c.appliedCompose(ctx, req.App)
 	if err != nil {
 		return err
 	}
 	if compose && applied.ComposeProject(c.Environment, req.App) != req.Manifest.ComposeProject(c.Environment, req.App) {
-		return Refusal(statefulProjectBlocker(req.App))
+		return statefulProjectBlocker(req.App)
 	}
 	return nil
 }

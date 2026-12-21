@@ -14,6 +14,7 @@ import (
 
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -240,8 +241,11 @@ func TestDataRefusalNamesFollowTheirGrammars(t *testing.T) {
 		if PublicMessage(tooLong) {
 			t.Fatal("PublicMessage accepts a 129-character volume")
 		}
-		if err := c.checkPlacement(context.Background(), placedManifest(onServer("b"), true, longest+"v:/data"), []string{"web"}, true); err == nil || err.Error() != string(errPlacementCheck) {
+		if err := c.checkPlacement(context.Background(), placedManifest(onServer("b"), true, longest+"v:/data"), []string{"web"}, true); err == nil || err.Error() != errPlacementCheck.Text() {
 			t.Fatalf("a 129-character volume: %v, want the fixed failure", err)
+		}
+		if r, ok := reason.From(c.checkPlacement(context.Background(), placedManifest(onServer("b"), true, longest+"v:/data"), []string{"web"}, true)); !ok || r.Code() != reason.PlacementCheckFailed {
+			t.Fatalf("a 129-character volume reason: (%+v, %v), want PlacementCheckFailed", r, ok)
 		}
 	})
 	t.Run("the proposed server is a manifest key", func(t *testing.T) {

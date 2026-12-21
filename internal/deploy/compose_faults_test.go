@@ -9,6 +9,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/reason"
 )
 
 // faultyRuns answers every Compose run with err.
@@ -69,7 +70,7 @@ func TestComposeTransportFaultsCarryTheServersText(t *testing.T) {
 			op, _, err := admit(t, c, context.Background(), Actor{ID: "admin", Admin: true}, req)
 			if err != nil {
 				var r Refusal
-				if !errors.As(err, &r) || string(r) != want {
+				if !errors.As(err, &r) || r.Text() != want {
 					t.Fatalf("%s refused with %v, want %q", tc.op, err, want)
 				}
 			} else if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != want {
@@ -94,8 +95,7 @@ func TestComposeRefHashesCarryTheServersFault(t *testing.T) {
 	lost := fmt.Errorf("no answer: %w", engine.ErrTransport)
 	remote := composeSite{composeHost: faultyRuns{lost}, remote: true, server: "b"}
 	hashes, err := c.composeRefHashes(context.Background(), remote, "shop-test-db", t.TempDir(), nil, cfg, containers)
-	var r Refusal
-	if hashes != nil || !errors.As(err, &r) || string(r) != "server b is unreachable" {
+	if r, ok := reason.From(err); hashes != nil || !ok || r.Code() != reason.ServerUnreachable || r.Text() != "server b is unreachable" {
 		t.Fatalf("on b: %v %v, want b's refusal", hashes, err)
 	}
 	local := composeSite{composeHost: faultyRuns{lost}}
@@ -124,8 +124,7 @@ func TestComposeClaimNamesCarryTheServersFault(t *testing.T) {
 	calls.faults = map[string]int{"b config": 1}
 	calls.mu.Unlock()
 	_, err := c.effectiveNames(context.Background(), composeReq("names", composeFileOne, m))
-	var r Refusal
-	if !errors.As(err, &r) || string(r) != "server b is unreachable" {
+	if r, ok := reason.From(err); !ok || r.Code() != reason.ServerUnreachable || r.Text() != "server b is unreachable" {
 		t.Fatalf("b's config gets no answer: %v, want b's refusal", err)
 	}
 }

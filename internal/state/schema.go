@@ -11,7 +11,7 @@ const bootstrapSchema = `
  CREATE TABLE IF NOT EXISTS acquired_images ` + acquiredImagesTable + `;
  CREATE TABLE IF NOT EXISTS protection (environment TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value BLOB NOT NULL);
- CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, environment TEXT NOT NULL, request_id TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, remote TEXT NOT NULL, kind TEXT NOT NULL, app TEXT NOT NULL, commit_sha TEXT NOT NULL, request_hash BLOB NOT NULL, public_request BLOB NOT NULL, state TEXT NOT NULL, started INTEGER NOT NULL, error TEXT NOT NULL, schema_before TEXT NOT NULL, schema_after TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', modified INTEGER NOT NULL DEFAULT 0, no_return TEXT NOT NULL DEFAULT '', UNIQUE(environment,request_id));
+ CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, environment TEXT NOT NULL, request_id TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, remote TEXT NOT NULL, kind TEXT NOT NULL, app TEXT NOT NULL, commit_sha TEXT NOT NULL, request_hash BLOB NOT NULL, public_request BLOB NOT NULL, state TEXT NOT NULL, started INTEGER NOT NULL, error TEXT NOT NULL, schema_before TEXT NOT NULL, schema_after TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', modified INTEGER NOT NULL DEFAULT 0, no_return TEXT NOT NULL DEFAULT '', reason_meta BLOB CHECK (reason_meta IS NULL OR (typeof(reason_meta) = 'blob' AND length(reason_meta) BETWEEN 1 AND 16384)), UNIQUE(environment,request_id));
  CREATE TABLE IF NOT EXISTS locks (environment TEXT PRIMARY KEY, operation_id TEXT REFERENCES operations(id), holder TEXT NOT NULL, reason TEXT NOT NULL, acquired INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL REFERENCES operations(id), kind TEXT NOT NULL, data BLOB NOT NULL, created INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS intents (operation_id TEXT NOT NULL REFERENCES operations(id), ordinal INTEGER NOT NULL, kind TEXT NOT NULL, role TEXT NOT NULL, name TEXT NOT NULL, service_id TEXT NOT NULL, generation TEXT NOT NULL, seen_version INTEGER NOT NULL, deadline INTEGER NOT NULL, before_sealed BLOB, desired_sealed BLOB NOT NULL, phase TEXT NOT NULL, receipt BLOB NOT NULL, uptime INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(operation_id,ordinal));
@@ -182,6 +182,7 @@ var schemaSteps = [...]schemaStep{
 	33: {apply: schema33, existingOnly: true},
 	34: {apply: schema34, existingOnly: true},
 	35: {}, // The cloudflare_credentials table is created by the unconditional bootstrap DDL.
+	36: {apply: schema36, existingOnly: true},
 }
 
 const schemaVersion = len(schemaSteps) - 1
@@ -424,6 +425,17 @@ func schema34(tx *sql.Tx) error {
 	err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('ingress') WHERE name='access_session'`).Scan(&has)
 	if err == nil && has == 0 {
 		_, err = tx.Exec(`ALTER TABLE ingress ADD COLUMN access_session TEXT NOT NULL DEFAULT ''`)
+	}
+	return err
+}
+
+// schema36 adds nullable typed reason metadata beside operations.error and operations.reason.
+// Existing rows keep NULL and remain legacy projections; a fresh table already has the column.
+func schema36(tx *sql.Tx) error {
+	var has int
+	err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('operations') WHERE name='reason_meta'`).Scan(&has)
+	if err == nil && has == 0 {
+		_, err = tx.Exec(`ALTER TABLE operations ADD COLUMN reason_meta BLOB CHECK (reason_meta IS NULL OR (typeof(reason_meta) = 'blob' AND length(reason_meta) BETWEEN 1 AND 16384))`)
 	}
 	return err
 }

@@ -15,6 +15,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -66,8 +67,7 @@ func TestRollbackReportsRetiredTarget(t *testing.T) {
 	req := Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "app", RequestID: "rollback-admission", TargetRelease: current.ID - 2}}
 	check := func(label string, err error) {
 		t.Helper()
-		var refusal Refusal
-		if !errors.As(err, &refusal) || string(refusal) != want {
+		if r, ok := reason.From(err); !ok || r != errReleaseRetired || r.Text() != want {
 			t.Errorf("%s = %v, want retired release refusal", label, err)
 		}
 	}
@@ -220,7 +220,7 @@ func TestHistoryDiffReportsExpiredPredecessor(t *testing.T) {
 			}
 		}
 	}
-	const want = string(errReleaseRetired)
+	want := errReleaseRetired.Text()
 	if diff, err := c.DiffReleases(ctx, "api", releases[1], 0); err == nil || err.Error() != want {
 		t.Errorf("oldest retained release diff = %+v, error %v, want %q", diff, err, want)
 	}

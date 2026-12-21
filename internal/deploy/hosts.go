@@ -8,9 +8,9 @@ import (
 	"strings"
 	"sync"
 
-	"kedgr/internal/backup"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 )
 
@@ -109,7 +109,7 @@ func (c *Controller) agentHostOr() Host {
 func (c *Controller) SoleHost(ctx context.Context) (Host, error) { return c.soleHost(ctx) }
 
 // errMigrateOneServer refuses a move of an environment whose cluster has several nodes (plan §2.7).
-const errMigrateOneServer Refusal = "kedgr migrate moves an environment whose cluster has one server"
+var errMigrateOneServer = reason.Fixed(reason.MigrateOneServerOnly)
 
 // hostScope is one operation's view of the cluster for its host work: one read of the node list, and each server's Host
 // looked up at most once, shared by every helper call under the operation's context. Its lock serializes the lookups.
@@ -241,7 +241,7 @@ func (c *Controller) volumeHost(ctx context.Context, m manifest.Manifest, volume
 // BackupHost is the Host of the server that holds the volume backup b names in m (4d, S35-11): appHost's for a Compose
 // app, whose project's volumes are its server's, and volumeHost's for an image app's volume. A backup archives the
 // volume there and a restore fills a new volume there. remote names that server when it is not the agent's, and is empty
-// when it is. A refusal of the lookup, with its 4b text, is a backup.Refusal, which the backup shows; any other failure
+// when it is. A refusal of the lookup keeps its typed reason, which backup and restore preserve; any other failure
 // is returned as it is.
 func (c *Controller) BackupHost(ctx context.Context, m manifest.Manifest, b manifest.Backup) (h Host, remote string, err error) {
 	var server string
@@ -249,9 +249,6 @@ func (c *Controller) BackupHost(ctx context.Context, m manifest.Manifest, b mani
 		h, server, err = c.appHost(ctx, m, b.App)
 	} else {
 		h, server, err = c.volumeHost(ctx, m, b.Volume)
-	}
-	if err != nil && PublicMessage(err.Error()) {
-		return nil, "", backup.Refusal(err.Error())
 	}
 	if err != nil {
 		return nil, "", err
@@ -533,7 +530,7 @@ func releaseWheres(m manifest.Manifest, app string, commands bool) []manifest.Wh
 }
 
 // errVolumeCreate is the answer when a registered server fails to create a volume Kedgr is about to mount there.
-const errVolumeCreate Refusal = "volume create failed on the app's server"
+var errVolumeCreate = reason.Fixed(reason.VolumeCreateFailed)
 
 // volumeMaker is the part of a registered server's Host that ensureVolumes needs.
 type volumeMaker interface {
@@ -675,10 +672,7 @@ func (pc placementView) labelledHost(ctx context.Context, app, role string, labe
 	if fault != nil {
 		return nil, "", fault
 	}
-	if role == "" {
-		return nil, "", Refusal("app " + app + ": no ready, active server matches its placement")
-	}
-	return nil, "", Refusal("app " + app + " role " + role + ": no ready, active server matches its placement")
+	return nil, "", reason.NoMatchingServer(app, role)
 }
 
 // serverHost is the server's Host, or its fault's refusal.

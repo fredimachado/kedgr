@@ -36,8 +36,8 @@ const (
 	ServerBehind                              // historical protocol-1 Compose refusal, retained for error compatibility
 )
 
-// ServerError is a server whose Host cannot be used, and why. Its text is fixed but for Server, which comes from
-// ServerNames, so deploy.PublicMessage shows it.
+// ServerError is a server whose Host cannot be used, and why. Its Fault is closed and Server comes from ServerNames,
+// so deploy.serverRefusal maps it into a typed reason.Reason without inspecting error text.
 type ServerError struct {
 	Server string
 	Fault  ServerFault
@@ -166,7 +166,7 @@ func (e *remoteError) Unwrap() error { return e.cause }
 // diagnostics; a remote client, the one with a node token, has fixed text.
 func (e *client) transportError(ctx context.Context, err error) error {
 	if e.token == nil {
-		return fmt.Errorf("Docker unavailable: %w", err) //nolint:staticcheck // Docker is a proper name.
+		return fmt.Errorf("%w: %w", ErrTransport, err)
 	}
 	return &remoteError{message: ErrTransport.Error(), cause: remoteCause(ctx, err, ErrTransport)}
 }

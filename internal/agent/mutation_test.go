@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,13 +13,15 @@ import (
 	"strings"
 	"testing"
 
+	"kedgr/internal/api"
 	"kedgr/internal/deploy"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
 func TestOperationErrorShowsOnlyRefusals(t *testing.T) {
 	refused := httptest.NewRecorder()
-	operationError(refused, deploy.Refusal("a newer release followed the migration; use --to"))
+	operationError(refused, reason.Fixed(reason.RollbackNewerRelease))
 	if refused.Code != http.StatusBadRequest || !strings.Contains(refused.Body.String(), "a newer release followed the migration; use --to") {
 		t.Fatalf("refusal: %d %s", refused.Code, refused.Body.String())
 	}
@@ -27,6 +30,54 @@ func TestOperationErrorShowsOnlyRefusals(t *testing.T) {
 	if plain.Code != http.StatusBadRequest || strings.Contains(plain.Body.String(), "workload secret") || !strings.Contains(plain.Body.String(), "operation unavailable or invalid") {
 		t.Fatalf("plain error: %d %s", plain.Code, plain.Body.String())
 	}
+	// Typed reason and deploy refusal take precedence over a wrapped sql.ErrNoRows cause.
+	typedWithNoRows := httptest.NewRecorder()
+	operationError(typedWithNoRows, errors.Join(reason.Fixed(reason.ImageResolutionDenied), sql.ErrNoRows, errors.New("private-canary")))
+	assertErrorResponse(t, typedWithNoRows, http.StatusBadRequest, "operation_failed", "image resolution failed: registry refused the credentials")
+	if strings.Contains(typedWithNoRows.Body.String(), "private-canary") {
+		t.Fatalf("typed reason leaked cause: %s", typedWithNoRows.Body.String())
+	}
+	refusalWithNoRows := httptest.NewRecorder()
+	operationError(refusalWithNoRows, errors.Join(reason.Fixed(reason.RollbackNewerRelease), sql.ErrNoRows))
+	assertErrorResponse(t, refusalWithNoRows, http.StatusBadRequest, "operation_failed", "a newer release followed the migration; use --to")
+
+	// *api.Error keeps priority over state errors and sql.ErrNoRows.
+	apiErr := httptest.NewRecorder()
+	operationError(apiErr, api.OperationFailure("registry credential unavailable for image host", errors.Join(state.ErrConflict, sql.ErrNoRows)))
+	assertErrorResponse(t, apiErr, http.StatusBadRequest, "operation_failed", "registry credential unavailable for image host")
+
+	// Explicit state errors and bare sql.ErrNoRows keep their HTTP codes.
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{"lease lost", state.ErrLeaseLost, http.StatusGone, "lease_lost"},
+		{"conflict", state.ErrConflict, http.StatusConflict, "conflict"},
+		{"cloudflare secret", state.CloudflareSecretError{Name: "CF"}, http.StatusConflict, "conflict"},
+		{"registry secret", state.RegistrySecretError{Name: "REG"}, http.StatusConflict, "conflict"},
+		{"not found", sql.ErrNoRows, http.StatusNotFound, "not_found"},
+	} {
+		w := httptest.NewRecorder()
+		operationError(w, tc.err)
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), `"code":"`+tc.code+`"`) {
+			t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, w.Body.String(), tc.status, tc.code)
+		}
+	}
+	// Plain lookalike spelling a public reason stays generic.
+	lookalike := httptest.NewRecorder()
+	operationError(lookalike, errors.New("image resolution failed: registry refused the credentials"))
+	assertErrorResponse(t, lookalike, http.StatusBadRequest, "operation_failed", "operation unavailable or invalid")
+
+	// A typed reason outside the legacy vocabulary passes through, while a plain error with the same text is refused.
+	nonLegacy := reason.ManifestVersionTooOld("2.0.0", "1.0.0")
+	typedNonLegacy := httptest.NewRecorder()
+	operationError(typedNonLegacy, nonLegacy)
+	assertErrorResponse(t, typedNonLegacy, http.StatusBadRequest, "operation_failed", nonLegacy.Text())
+	plainNonLegacy := httptest.NewRecorder()
+	operationError(plainNonLegacy, errors.New(nonLegacy.Text()))
+	assertErrorResponse(t, plainNonLegacy, http.StatusBadRequest, "operation_failed", "operation unavailable or invalid")
 }
 
 func TestSafeOperationErrorPublishesKnownTextOnly(t *testing.T) {
@@ -67,6 +118,19 @@ func TestSafeOperationErrorPublishesKnownTextOnly(t *testing.T) {
 		if got := safeOperationError(state.Operation{Err: text}); got != "operation failed" {
 			t.Fatalf("%q shown: %q", text, got)
 		}
+	}
+	// Typed records project through PublicText(): private internal categories mask, while non-legacy typed categories publish.
+	privRec := reason.RecordOf(reason.Fixed(reason.OperationOwnershipUnavailable), reason.Fixed(reason.DeployPlan))
+	if got := safeOperationError(state.Operation{Err: privRec.Category().Text(), Public: privRec}); got != "operation failed" {
+		t.Fatalf("private typed category shown: %q", got)
+	}
+	nonLegacy := reason.ManifestVersionTooOld("2.0.0", "1.0.0")
+	nonLegacyRec := reason.RecordOf(nonLegacy, nonLegacy)
+	if got := safeOperationError(state.Operation{Err: "private string", Public: nonLegacyRec}); got != nonLegacy.Text() {
+		t.Fatalf("typed non-legacy category hidden: got %q, want %q", got, nonLegacy.Text())
+	}
+	if got := safeOperationError(state.Operation{Err: nonLegacy.Text()}); got != "operation failed" {
+		t.Fatalf("legacy non-legacy text shown without typed record: %q", got)
 	}
 }
 
@@ -159,7 +223,7 @@ func TestRecoveryResolveScopesValidationAndResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "service recovery required"}); err != nil {
+	if err = s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Public: reason.RecordOf(reason.Fixed(reason.ServiceRecoveryRequired), reason.Reason{})}); err != nil {
 		t.Fatal(err)
 	}
 	readToken := "bty.demo.lab." + strings.Repeat("a", 64)

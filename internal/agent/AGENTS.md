@@ -16,11 +16,20 @@
 
 ## Public errors
 
-- The API shows an operation's error only when it is a fixed text or
-  `deploy.PublicMessage` accepts it. Anything else becomes "operation failed".
-  A refusal with variable text, such as an app name or digest, needs a strict
-  pattern there.
-- For synchronous agent errors, use `api.Error` with a fixed public message
-  or values checked against their domain grammar. Keep diagnostics in the
-  wrapped cause. Match the typed error before matching wrapped causes such as
-  `sql.ErrNoRows`.
+- Operation errors and reasons project through one helper, `operationMessages`
+  (delegating to `deploy.OperationMessages`). Typed records project directly
+  from `o.Public` (`OperationCategoryText()` for stored operation `error` and
+  `Reason().Text()` for `reason`) without consulting the frozen legacy
+  vocabulary; legacy rows with zero `Public` fall back to
+  `deploy.LegacyOperationError` and `deploy.LegacyOperationReason`. HTTP GET,
+  `/requests/{id}`, terminal SSE snapshots, history, diagnostics, and alerts
+  (via `OperationEvent.Messages()`) all use this single projection.
+- Stored-operation category visibility is distinct from synchronous refusal
+  visibility: private internal fixed categories mask in both `PublicText()` and
+  `OperationCategoryText()`, while shared or synchronous-only refusals stay
+  verbatim in `PublicText()` and mask to `"operation failed"` in
+  `OperationCategoryText()`.
+- For synchronous agent errors, use typed `reason.Reason` values (returned via
+  `PublicText()`) or `api.Error` with a fixed public message or values checked
+  against their domain grammar. Keep diagnostics in the wrapped cause. Match
+  the typed error before matching wrapped causes such as `sql.ErrNoRows`.

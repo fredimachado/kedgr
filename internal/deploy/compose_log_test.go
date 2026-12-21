@@ -110,7 +110,7 @@ func TestComposeServicesWithoutLogLimitCarryTheServersFault(t *testing.T) {
 	calls.mu.Unlock()
 	_, err := c.ComposeServicesWithoutLogLimit(context.Background(), m, "db", "")
 	var u ComposeUncheckable
-	if !errors.As(err, &u) || string(u.Reason) != "server b is unreachable" {
+	if !errors.As(err, &u) || u.Reason.Text() != "server b is unreachable" {
 		t.Fatalf("b's config gets no answer: %v, want ComposeUncheckable with b's text", err)
 	}
 }

@@ -312,7 +312,7 @@ func TestRunIsRefusedBeforeItIsJournaled(t *testing.T) {
 			c, f, s := runFixtureWithStore(t, tc.manifest, openDurableStore(t))
 			_, _, err := admit(t, c, context.Background(), runAdmin, tc.req)
 			var r Refusal
-			if !errors.As(err, &r) || r != tc.want || !PublicMessage(string(r)) {
+			if !errors.As(err, &r) || r != tc.want || !PublicMessage(r.Text()) {
 				t.Fatalf("admit: %v, want %q", err, tc.want)
 			}
 			plan := tc.req
@@ -328,7 +328,7 @@ func TestRunIsRefusedBeforeItIsJournaled(t *testing.T) {
 			}
 		})
 	}
-	if string(errRunCompose) != "run is for image apps; use exec --service" {
+	if errRunCompose.Text() != "run is for image apps; use exec --service" {
 		t.Errorf("compose refusal: %q", errRunCompose)
 	}
 }

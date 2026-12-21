@@ -59,7 +59,7 @@ func TestEveryHostNeedsTheAgentsOwnNode(t *testing.T) {
 			}
 			req := Request{DeployRequest: api.DeployRequest{RequestID: "destroy", Kind: "destroy", Confirm: c.id().String()}}
 			if out := c.runDestroy(context.Background(), op, admin, req); out.State != "failed" {
-				t.Errorf("destroy %s %q, want it failed", out.State, out.Err)
+				t.Errorf("destroy %s %q, want it failed", out.State, out.Public.Category().Text())
 			}
 			if a, b := hs.by["a"].gone(), hs.by["b"].gone(); len(a)+len(b) != 0 {
 				t.Errorf("the failed destroy removed %q on a and %q on b", a, b)

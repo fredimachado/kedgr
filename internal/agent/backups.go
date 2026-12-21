@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
 	"kedgr/internal/objectstore"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 	"kedgr/internal/statebackup"
 )
@@ -162,9 +163,9 @@ func (b *Backups) sameArch(ctx context.Context, h deploy.Host, server string) er
 	case errors.Is(err, engine.ErrTransport):
 		return &engine.ServerError{Server: server, Fault: engine.ServerUnreachable}
 	case err != nil || v.Arch == "":
-		return backup.Refusal("server " + server + " did not report its CPU architecture")
+		return reason.ServerArchUnknown(server)
 	case v.Arch != b.agentArch():
-		return backup.Refusal("server " + server + " runs a different CPU architecture; backups there are not supported yet")
+		return reason.ServerArchMismatch(server)
 	}
 	return nil
 }
@@ -252,11 +253,10 @@ func resolveVolume(ctx context.Context, d *deploy.Controller, m manifest.Manifes
 		}
 	case "compose":
 		names, err := d.ComposeVolumeNames(ctx, m, b.App)
-		if err != nil && deploy.PublicMessage(err.Error()) {
-			// The app's server's refusal, such as "server b is unreachable", which the backup shows after its name.
-			return "", backup.Refusal(err.Error())
-		}
 		if err != nil {
+			if r, ok := reason.From(err); ok {
+				return "", r
+			}
 			return "", err
 		}
 		if name, ok := names[b.Volume]; ok {
@@ -361,7 +361,7 @@ func (b *Backups) RunBackup(ctx context.Context, m manifest.Manifest, name strin
 	if err != nil {
 		return deploy.BackupResult{}, err
 	}
-	return deploy.BackupResult{RunID: res.Run.ID, Status: res.Run.Status, Detail: res.Run.Detail}, nil
+	return deploy.BackupResult{RunID: res.Run.ID, Status: res.Run.Status, Detail: res.Run.Detail, Category: res.Category}, nil
 }
 
 var _ deploy.BackupRunner = (*Backups)(nil)

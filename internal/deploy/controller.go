@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +20,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 	"kedgr/internal/version"
@@ -168,7 +168,7 @@ func (e ClaimConflict) Error() string {
 	return fmt.Sprintf("name %s is taken by another project or environment on this server", e.Claim.Name)
 }
 
-func (e ClaimConflict) Unwrap() error                 { return Refusal(e.Error()) }
+func (e ClaimConflict) Unwrap() error                 { return reason.DockerNameTaken(e.Claim.Name) }
 func (e ClaimConflict) ConflictingClaim() state.Claim { return e.Claim }
 
 type Controller struct {
@@ -224,6 +224,10 @@ type Controller struct {
 	rolloutHold *time.Duration
 	// barrierWrite lets tests hold a barrier journal write until its context ends.
 	barrierWrite func(context.Context, string, state.Intent) error
+	// planHook lets tests inject a planning error before preflight classification.
+	planHook func(context.Context, Request) error
+	// secretInventory overrides Store for secret inventory reads in tests.
+	secretInventory secretInventoryStore
 	// outsidePause is the wait between two tries of the outside check. Zero is the default; tests shorten it.
 	outsidePause time.Duration
 }
@@ -236,7 +240,7 @@ var ErrRecoveryPending = errors.New("recovery still required")
 func checkRequestManifest(m manifest.Manifest) error {
 	var old *manifest.TooOld
 	if err := m.CheckVersion(version.Version); errors.As(err, &old) {
-		return Refusal(fmt.Sprintf("this manifest needs Kedgr %s or newer; this agent runs %s: upgrade it with kedgr setup", old.Need, old.Have))
+		return reason.ManifestVersionTooOld(old.Need, old.Have)
 	}
 	return nil
 }
@@ -259,8 +263,9 @@ func (c *Controller) checkProject(ctx context.Context, req Request) error {
 		return api.OperationFailure("invalid manifest project", nil)
 	}
 	if req.Kind == "" || req.Kind == "deploy" {
-		if problems := req.Manifest.ComposeProjectProblems(c.Environment); len(problems) > 0 {
-			return Refusal(problems[0].Message)
+		if conflicts := req.Manifest.ComposeProjectConflicts(c.Environment); len(conflicts) > 0 {
+			c0 := conflicts[0]
+			return reason.ComposeProjectShared(c0.Project, c0.FirstApp, c0.SecondApp)
 		}
 	}
 	if mismatch {
@@ -292,8 +297,9 @@ func (c *Controller) checkProject(ctx context.Context, req Request) error {
 			req.App: app,
 			name:    {Kind: "compose", ProjectName: m.ComposeProject(c.Environment, name)},
 		}}
-		if problems := pair.ComposeProjectProblems(c.Environment); len(problems) > 0 {
-			return Refusal(problems[0].Message)
+		if conflicts := pair.ComposeProjectConflicts(c.Environment); len(conflicts) > 0 {
+			c0 := conflicts[0]
+			return reason.ComposeProjectShared(c0.Project, c0.FirstApp, c0.SecondApp)
 		}
 	}
 	return nil
@@ -689,7 +695,7 @@ func (c *Controller) Admit(ctx context.Context, actor Actor, req Request) (state
 		if compose {
 			return state.Operation{}, false, errScaleCompose
 		}
-		if refusal := scaleEveryServer(m, req.App, req.Role); refusal != "" {
+		if refusal := scaleEveryServer(m, req.App, req.Role); !refusal.IsZero() {
 			return state.Operation{}, false, refusal
 		}
 	}
@@ -803,20 +809,21 @@ func (c *Controller) Recover(ctx context.Context) error {
 	}
 	if op.Kind == "park" && op.State == "running" {
 		// A park changes nothing it cannot do again: the move's next run parks again from the recorded list.
-		return c.finishRecovery(ctx, op, failedAt(stepParkInterrupted, string(errParkInterrupted)))
+		return c.finishRecovery(ctx, op, failedAt(stepParkInterrupted, errParkInterrupted))
 	}
 	if op.Kind == handoffPullKind && op.State == "running" {
 		// A pull changes nothing but the images Docker holds: the move's next run pulls again what is not marked pulled.
-		return c.finishRecovery(ctx, op, failedAt(stepPullInterrupted, string(errPullInterrupted)))
+		return c.finishRecovery(ctx, op, failedAt(stepPullInterrupted, errPullInterrupted))
 	}
 	before, after := recordedSchema(op, intents)
-	reason := ""
+	var ev reason.Reason
 	// A retry of an operation already marked recovery_required must not append another event and audit row.
-	required := func(msg string) error {
+	required := func(cat reason.Reason) error {
 		if op.State == "recovery_required" {
 			return ErrRecoveryPending
 		}
-		return c.finishRecovery(ctx, op, state.Outcome{State: "recovery_required", Err: msg, SchemaBefore: before, SchemaAfter: after, Reason: reason})
+		base := state.Outcome{SchemaBefore: before, SchemaAfter: after}
+		return c.finishRecovery(ctx, op, recoveryOutcome(cat, withEvidence(base, ev)))
 	}
 	hasHooks := false
 	composeRun := false
@@ -832,18 +839,18 @@ func (c *Controller) Recover(ctx context.Context) error {
 			barrier = &copyIntent
 		} else if i.Kind == "exec" && i.Phase == "finished" {
 		} else if i.Kind != "create" && i.Kind != "update" {
-			return required("unsupported recovery step")
+			return required(reason.Fixed(reason.UnsupportedRecoveryStep))
 		}
 	}
 	if hasHooks {
 		if err = c.recoverHooks(ctx, op.ID); err != nil {
-			return required("one-off recovery required")
+			return required(reason.Fixed(reason.OneOffRecoveryRequired))
 		}
 	}
 	if barrier != nil {
 		out, err := c.recoverBarrier(ctx, intents, *barrier)
 		if err != nil {
-			return required("verified release requires inspection")
+			return required(reason.Fixed(reason.VerifiedReleaseInspection))
 		}
 		if out.SchemaBefore == "" {
 			out.SchemaBefore = before
@@ -855,20 +862,20 @@ func (c *Controller) Recover(ctx context.Context) error {
 	}
 	if composeRun {
 		// Compose has no compensation: the next deploy converges the project, as up is idempotent.
-		return c.finishRecovery(ctx, op, state.Outcome{State: "interrupted", Err: string(errComposeInterrupted), SchemaBefore: before, SchemaAfter: after})
+		return c.finishRecovery(ctx, op, interruptedOutcome(errComposeInterrupted, state.Outcome{SchemaBefore: before, SchemaAfter: after}))
 	}
-	reason = c.captureInterrupted(ctx, op.ID, intents)
+	ev = c.captureInterrupted(ctx, op.ID, intents)
 	if err = c.compensateRollout(ctx, op.App, intents); err != nil {
-		return required("service recovery required")
+		return required(reason.Fixed(reason.ServiceRecoveryRequired))
 	}
 	for _, i := range intents {
 		if i.Kind == connectorRemoveKind && i.Phase != "finished" {
 			if err := c.finishConnectorReplacement(ctx, op.ID, i); err != nil {
-				return required(string(errConnectorReplaceRecovery))
+				return required(errConnectorReplaceRecovery)
 			}
 		}
 	}
-	return c.finishRecovery(ctx, op, state.Outcome{State: "interrupted", Err: "operation interrupted and cleaned up", SchemaBefore: before, SchemaAfter: after, Reason: reason})
+	return c.finishRecovery(ctx, op, interruptedOutcome(reason.Fixed(reason.OperationInterruptedCleaned), withEvidence(state.Outcome{SchemaBefore: before, SchemaAfter: after}, ev)))
 }
 
 // recordedSchema returns the schema states of an operation, falling back to the versions its finished one-offs journaled.
@@ -944,7 +951,7 @@ func (c *Controller) rollbackRequest(ctx context.Context, req Request) (Request,
 
 // errLocalChanges refuses a deploy from a checkout with local changes on a protected environment. The CLI names the files
 // before it sends anything, so the agent says only this.
-const errLocalChanges Refusal = "the manifest has local changes: commit them first"
+var errLocalChanges = reason.Fixed(reason.ManifestLocalChanges)
 
 // refuseLocalChanges refuses a request that comes from a checkout with local changes when its environment is protected: by the
 // agent's configuration, by the request's manifest, or by an earlier protected deploy.
@@ -966,16 +973,12 @@ func (c *Controller) refuseLocalChanges(ctx context.Context, req Request) error 
 	return nil
 }
 
-const (
-	errKeepVersionKind    Refusal = "keep_version applies to a deploy"
-	errKeepVersionExclude Refusal = "keep_version and version are exclusive"
-	errKeepVersionImage   Refusal = "keep_version applies to an image app"
-	errKeepDigestAlone    Refusal = "keep_digest applies with keep_version"
+var (
+	errKeepVersionKind    = reason.Fixed(reason.KeepVersionKind)
+	errKeepVersionExclude = reason.Fixed(reason.KeepVersionExclude)
+	errKeepVersionImage   = reason.Fixed(reason.KeepVersionImage)
+	errKeepDigestAlone    = reason.Fixed(reason.KeepDigestAlone)
 )
-
-// keepChangedMessage matches the refusal of a keep_version deploy whose app runs another digest than the client read. It names
-// the app and two shortened digests, so it is public like the fixed refusals.
-var keepChangedMessage = regexp.MustCompile(`^app [a-z0-9][a-z0-9_-]{0,62} changed since its version was read: it runs sha256:[0-9a-f]{12} now, not sha256:[0-9a-f]{12}; deploy it again$`)
 
 // ShortDigest shortens an image digest, with or without its repository, to sha256: and its first 12 hex characters, for a text
 // a person reads. Anything else, such as a tag, is returned as it is.
@@ -1012,13 +1015,13 @@ func (c *Controller) resolveKeepVersion(ctx context.Context, req Request) (Reque
 	}
 	applied, err := c.Store.Applied(ctx, req.App)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Request{}, Refusal("app " + req.App + " is not deployed yet: give --version " + req.App + "=REF")
+		return Request{}, reason.KeepNotDeployed(req.App)
 	}
 	if err != nil {
 		return Request{}, errors.New("applied release unavailable")
 	}
 	if req.KeepDigest != "" && applied.Digest != req.KeepDigest {
-		return Request{}, Refusal("app " + req.App + " changed since its version was read: it runs " + ShortDigest(applied.Digest) + " now, not " + ShortDigest(req.KeepDigest) + "; deploy it again")
+		return Request{}, reason.KeepChanged(req.App, applied.Digest, req.KeepDigest)
 	}
 	req.Version = applied.Digest
 	req.recordTag = applied.Tag
@@ -1027,9 +1030,41 @@ func (c *Controller) resolveKeepVersion(ctx context.Context, req Request) (Reque
 	return req, nil
 }
 
-type finalRolloutFailure string
+type finalFailureKind uint8
 
-func (e finalRolloutFailure) Error() string { return string(e) }
+const (
+	finalInspection finalFailureKind = iota + 1
+	finalIdentityChanged
+	finalSpecChanged
+	finalHealth
+	finalDrain
+	finalUpdateIncomplete
+)
+
+type finalRolloutFailure struct {
+	kind finalFailureKind
+}
+
+func (e finalRolloutFailure) Reason() reason.Reason {
+	switch e.kind {
+	case finalInspection:
+		return reason.Fixed(reason.RolloutFinalVerificationUnavailable)
+	case finalIdentityChanged:
+		return reason.Fixed(reason.RolloutServiceIdentityChanged)
+	case finalSpecChanged:
+		return reason.Fixed(reason.RolloutVerifiedServiceChanged)
+	case finalHealth:
+		return reason.Fixed(reason.RolloutFinalHealthFailed)
+	case finalDrain:
+		return reason.Fixed(reason.RolloutFinalDrainFailed)
+	case finalUpdateIncomplete:
+		return reason.Fixed(reason.RolloutUpdateIncomplete)
+	default:
+		return reason.Fixed(reason.RolloutFailed)
+	}
+}
+
+func (e finalRolloutFailure) Error() string { return e.Reason().Text() }
 
 func (c *Controller) verifyRollout(ctx context.Context, intents []state.Intent, app manifest.App) error {
 	for _, i := range intents {
@@ -1048,7 +1083,7 @@ func (c *Controller) verifyRollout(ctx context.Context, intents []state.Intent, 
 		}
 		live, err := c.engine().InspectService(ctx, i.Name)
 		if err != nil {
-			return finalRolloutFailure("final verification unavailable")
+			return finalRolloutFailure{kind: finalInspection}
 		}
 		if live.ID != receipt.ID || !sameSpec(live.Spec, receipt.Spec) {
 			return errors.New("service changed after verification")
@@ -1074,22 +1109,25 @@ func (c *Controller) verifyRollout(ctx context.Context, intents []state.Intent, 
 			verifyCtx, stop := context.WithTimeout(ctx, budget)
 			_, err = waitHealthyTarget(verifyCtx, c.rollout(), taskMatch{serviceID: live.ID, generation: i.Generation}, targetForSpec(c.rollout(), receipt.ID, receipt.Spec, 0), startBudget{uptime: uptime}, rolloutTiming{})
 			stop()
-			if errors.Is(err, errServiceIdentityChanged) || errors.Is(err, errVerifiedServiceChanged) {
-				return finalRolloutFailure(err.Error())
+			if errors.Is(err, errServiceIdentityChanged) {
+				return finalRolloutFailure{kind: finalIdentityChanged}
+			}
+			if errors.Is(err, errVerifiedServiceChanged) {
+				return finalRolloutFailure{kind: finalSpecChanged}
 			}
 			if err != nil {
-				return finalRolloutFailure("final health verification failed")
+				return finalRolloutFailure{kind: finalHealth}
 			}
 			continue
 		}
 		if err = healthyOnceTarget(ctx, c.rollout(), live.ID, i.Generation, target, uptime); err != nil {
-			return finalRolloutFailure("final health verification failed")
+			return finalRolloutFailure{kind: finalHealth}
 		}
 		if err = waitDrain(ctx, c.rollout(), live.ID, i.Generation); err != nil {
-			return finalRolloutFailure("final drain verification failed")
+			return finalRolloutFailure{kind: finalDrain}
 		}
 		if i.Kind == "update" && !isGlobalSpec(live.Spec) && updateHasTasks(i.Before) && live.UpdateStatus.State != "completed" {
-			return finalRolloutFailure("service update did not complete")
+			return finalRolloutFailure{kind: finalUpdateIncomplete}
 		}
 	}
 	return nil
@@ -1112,7 +1150,7 @@ func (c *Controller) recoverBarrier(ctx context.Context, intents []state.Intent,
 		return state.Outcome{}, err
 	}
 	out.Event = nil
-	out = failedOutcomeAt(stepDeployInterrupted, "post-deploy completion was interrupted", out)
+	out = failedOutcomeAt(stepDeployInterrupted, reason.Fixed(reason.PostDeployCompletionInterrupted), out)
 	return out, nil
 }
 
@@ -1348,7 +1386,7 @@ func (c *Controller) schemaRevertPlan(ctx context.Context, req Request) (schemaR
 // effectiveNames returns the Docker names an operation will take after resolving its inputs.
 func (c *Controller) effectiveNames(ctx context.Context, req Request, labels ...map[state.Claim]string) ([]state.Claim, error) {
 	if (req.Kind == "" || req.Kind == "deploy" || req.Kind == "ingress") && req.Manifest.Network != "" && !manifest.ValidNetwork(req.Manifest.Network) {
-		return nil, Refusal("invalid project or network")
+		return nil, reason.Fixed(reason.InvalidProjectOrNetwork)
 	}
 	if req.Kind == "ingress" && req.Manifest.Ingress != nil {
 		connector, err := connectorRequest(req.Manifest, req, c.Environment, false)
@@ -1437,7 +1475,7 @@ func (c *Controller) effectiveNames(ctx context.Context, req Request, labels ...
 			}
 			if name == "" {
 				if msg := req.Manifest.ServiceNameError(c.Environment, req.App, role); msg != "" {
-					return nil, Refusal(msg)
+					return nil, reason.DockerNameTooLong(req.Manifest.UnitServiceName(c.Environment, req.App, role, want))
 				}
 				name = req.Manifest.UnitServiceName(c.Environment, req.App, role, unit)
 			}
@@ -1475,7 +1513,7 @@ func (c *Controller) checkNames(ctx context.Context, req Request) error {
 			if label, ok := labels[claim]; ok {
 				return composeClaimConflict(label)
 			}
-			return Refusal(fmt.Sprintf("name %s is taken by another project or environment on this server", claim.Name))
+			return reason.DockerNameTaken(claim.Name)
 		}
 	}
 	return nil
@@ -1746,7 +1784,7 @@ func (c *Controller) notForeign(ctx context.Context, claim state.Claim) error {
 		return err
 	}
 	if foreign.Claims[claim] {
-		return Refusal(fmt.Sprintf("name %s is taken by another project or environment on this server", claim.Name))
+		return reason.DockerNameTaken(claim.Name)
 	}
 	return nil
 }

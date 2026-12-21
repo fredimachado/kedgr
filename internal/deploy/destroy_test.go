@@ -20,6 +20,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/engine"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -499,6 +500,9 @@ func TestDestroyRefusesWholeWhenAStatefulComposeAppNeedsAllowRecreate(t *testing
 	if op.State != "failed" || op.Err != "removing stateful app db needs --allow-recreate" {
 		t.Fatalf("destroy %s: %q", op.State, op.Err)
 	}
+	if op.Public.Category().Code() != reason.ComposeStatefulRemoveFlag || op.Public.Reason().Code() != reason.ComposeStatefulRemoveFlag {
+		t.Fatalf("destroy Public = (%q, %q), want (%q, %q)", op.Public.Category().Code(), op.Public.Reason().Code(), reason.ComposeStatefulRemoveFlag, reason.ComposeStatefulRemoveFlag)
+	}
 	if got := f.allServices(); len(got) != 3 {
 		t.Fatalf("nothing may be removed: %v", got)
 	}
@@ -880,12 +884,12 @@ func TestKeptTunnelCannotBeTakenOrDeletedByPeer(t *testing.T) {
 	}
 	peer := &Controller{Store: f.store, Environment: f.ctrl.Environment, Project: f.ctrl.Project, CloudflareURL: f.ctrl.CloudflareURL}
 	peer.Foreign = func(context.Context) (Foreign, error) { return Foreign{Ingress: []state.IngressState{kept}}, nil }
-	if _, err := peer.ingressTargetFor(context.Background(), ingressManifest(t, "")); err == nil || err.Error() != string(errTunnelForeign) {
+	if _, err := peer.ingressTargetFor(context.Background(), ingressManifest(t, "")); err == nil || err.Error() != errTunnelForeign.Text() {
 		t.Fatalf("peer ingress: %v", err)
 	}
 	f.ctrl.Foreign = func(context.Context) (Foreign, error) { return Foreign{Ingress: []state.IngressState{kept}}, nil }
 	plan := f.plan(func(r *Request) { r.Tunnel = true })
-	if plan.Tunnel == nil || plan.Tunnel.Delete || !slices.Contains(plan.Tunnel.Reasons, string(errTunnelForeign)) {
+	if plan.Tunnel == nil || plan.Tunnel.Delete || !slices.Contains(plan.Tunnel.Reasons, errTunnelForeign.Text()) {
 		t.Fatalf("destroy plan: %+v", plan.Tunnel)
 	}
 	op := f.destroy("refuse-peer-tunnel", func(r *Request) { r.Tunnel = true })

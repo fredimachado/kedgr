@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"kedgr/internal/reason"
 )
 
 func testStore(t testing.TB) (*Store, string, string) {
@@ -452,25 +454,26 @@ func TestResolveRecoveryFinishesStuckOperation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.ResolveRecovery(ctx, admin, "missing", "service removed", "operation failed: recovery resolution"); !errors.Is(err, ErrConflict) {
+	resReason := reason.Fixed(reason.OperationResolution)
+	if err = s.ResolveRecovery(ctx, admin, "missing", "service removed", resReason); !errors.Is(err, ErrConflict) {
 		t.Fatalf("operation without the lock resolved: %v", err)
 	}
-	if err = s.ResolveRecovery(ctx, Actor{}, op.ID, "service removed", "operation failed: recovery resolution"); err == nil {
+	if err = s.ResolveRecovery(ctx, Actor{}, op.ID, "service removed", resReason); err == nil {
 		t.Fatal("accepted resolve without an actor")
 	}
-	if err = s.ResolveRecovery(ctx, admin, op.ID, "service removed", "operation failed: recovery resolution"); !errors.Is(err, ErrConflict) {
+	if err = s.ResolveRecovery(ctx, admin, op.ID, "service removed", resReason); !errors.Is(err, ErrConflict) {
 		t.Fatalf("running operation resolved: %v", err)
 	}
-	if err = s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Err: "service recovery required", SchemaBefore: "v1", SchemaAfter: "v2"}); err != nil {
+	if err = s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Public: reason.RecordOf(reason.Fixed(reason.ServiceRecoveryRequired), reason.Reason{}), SchemaBefore: "v1", SchemaAfter: "v2"}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.ResolveRecovery(ctx, admin, op.ID, "", "operation failed: recovery resolution"); err == nil {
+	if err = s.ResolveRecovery(ctx, admin, op.ID, "", resReason); err == nil {
 		t.Fatal("accepted resolve without a reason")
 	}
-	if err = s.ResolveRecovery(ctx, admin, op.ID, "service deleted outside kedgr", ""); err == nil {
+	if err = s.ResolveRecovery(ctx, admin, op.ID, "service deleted outside kedgr", reason.Reason{}); err == nil {
 		t.Fatal("accepted resolve without a public reason")
 	}
-	if err = s.ResolveRecovery(ctx, admin, op.ID, "service deleted outside kedgr", "operation failed: recovery resolution"); err != nil {
+	if err = s.ResolveRecovery(ctx, admin, op.ID, "service deleted outside kedgr", resReason); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Operation(ctx, op.ID)
@@ -493,7 +496,7 @@ func TestResolveRecoveryFinishesStuckOperation(t *testing.T) {
 	if last.Kind != "failed" || json.Unmarshal(last.Data, &data) != nil || data["reason"] != "service deleted outside kedgr" || data["state"] != "failed" {
 		t.Fatalf("last event %+v", last)
 	}
-	if err = s.ResolveRecovery(ctx, admin, op.ID, "again", "operation failed: recovery resolution"); !errors.Is(err, ErrConflict) {
+	if err = s.ResolveRecovery(ctx, admin, op.ID, "again", resReason); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second resolve: %v", err)
 	}
 }
@@ -515,21 +518,53 @@ func TestAdmitReturnsWhenTheOperationStarted(t *testing.T) {
 }
 
 func TestResolveRecoveryKeepsExistingPublicReason(t *testing.T) {
-	s, _, _ := testStore(t)
-	ctx := context.Background()
-	op, _, err := s.Admit(ctx, Admission{RequestID: "stuck", ActorID: "actor", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
-	if err != nil {
-		t.Fatal(err)
-	}
 	const richer = "role web: task exited with code 1"
-	if err := s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Err: "service recovery required", Reason: richer, SchemaBefore: "v1", SchemaAfter: "v2"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op.ID, "operator note", "operation failed: recovery resolution"); err != nil {
-		t.Fatal(err)
-	}
-	got, err := s.Operation(ctx, op.ID)
-	if err != nil || got.State != "failed" || got.Reason != richer || got.SchemaBefore != "v1" || got.SchemaAfter != "v2" {
-		t.Fatalf("resolved operation = %+v, %v", got, err)
-	}
+	t.Run("typed prior explanation keeps record and schema", func(t *testing.T) {
+		s, _, _ := testStore(t)
+		ctx := context.Background()
+		op, _, err := s.Admit(ctx, Admission{RequestID: "stuck-typed", ActorID: "actor", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev := reason.TaskExit("web", 1)
+		if err := s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Public: reason.RecordOf(reason.Fixed(reason.ServiceRecoveryRequired), ev), SchemaBefore: "v1", SchemaAfter: "v2"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op.ID, "operator note", reason.Fixed(reason.OperationResolution)); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Operation(ctx, op.ID)
+		if err != nil || got.State != "failed" || got.Err != "recovery resolved by admin" || got.Reason != richer || got.SchemaBefore != "v1" || got.SchemaAfter != "v2" {
+			t.Fatalf("resolved operation = %+v, %v", got, err)
+		}
+		if got.Public != reason.RecordOf(reason.Fixed(reason.RecoveryResolved), ev) {
+			t.Fatalf("resolved Public = %+v", got.Public)
+		}
+		hist, err := s.DeployHistory(ctx, "web")
+		if err != nil || len(hist) != 1 || hist[0].Public != got.Public || hist[0].Reason != richer {
+			t.Fatalf("history = %+v, %v", hist, err)
+		}
+	})
+
+	t.Run("legacy prior explanation stays legacy and keeps text and schema", func(t *testing.T) {
+		s, _, _ := testStore(t)
+		ctx := context.Background()
+		op, _, err := s.Admit(ctx, Admission{RequestID: "stuck-legacy", ActorID: "actor", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Finish(ctx, op.ID, Outcome{State: "recovery_required", SchemaBefore: "v1", SchemaAfter: "v2"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE operations SET error=?, reason=?, reason_meta=NULL WHERE id=?`, "service recovery required", richer, op.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op.ID, "operator note", reason.Fixed(reason.OperationResolution)); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Operation(ctx, op.ID)
+		if err != nil || got.State != "failed" || got.Err != "recovery resolved by admin" || got.Reason != richer || !got.Public.IsZero() || got.SchemaBefore != "v1" || got.SchemaAfter != "v2" {
+			t.Fatalf("resolved legacy operation = %+v, %v", got, err)
+		}
+	})
 }

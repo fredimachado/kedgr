@@ -8,12 +8,12 @@ import (
 	"kedgr/internal/api"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"kedgr/internal/backup"
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -36,44 +36,57 @@ type VolumeRestorer interface {
 	RestoreCommand(ctx context.Context, operationID, key string, job manifest.Job) (jobs.Outcome, error)
 }
 
-const (
-	errRestoreAdmin       Refusal = "restoring a backup requires administrator access"
-	errRestoreArgs        Refusal = "a backup key and a new volume name are required"
-	errRestoreUnavailable Refusal = "restore unavailable"
-	errRestoreFailed      Refusal = "restore failed"
-	errRestoreChecksum    Refusal = "backup checksum mismatch"
-	errRestoreDecrypt     Refusal = "backup could not be decrypted"
-	errRestoreJournal     Refusal = "restore journal failed"
-	errRestoreInterrupted Refusal = "restore interrupted; remove the new volume if it exists and run restore again"
-	errRestoreCleaned     Refusal = "restore interrupted; no partial volume is left"
+var (
+	errRestoreAdmin       = reason.Fixed(reason.RestoreAdminRequired)
+	errRestoreArgs        = reason.Fixed(reason.RestoreArgsRequired)
+	errRestoreUnavailable = reason.Fixed(reason.RestoreUnavailable)
+	errRestoreFailed      = reason.Fixed(reason.RestoreFailed)
+	errRestoreChecksum    = reason.Fixed(reason.RestoreChecksumMismatch)
+	errRestoreDecrypt     = reason.Fixed(reason.RestoreDecryptFailed)
+	errRestoreJournal     = reason.Fixed(reason.RestoreJournalFailed)
+	errRestoreInterrupted = reason.Fixed(reason.RestoreInterrupted)
+	errRestoreCleaned     = reason.Fixed(reason.RestoreInterruptedCleaned)
 
-	errRestoreCommandFailed   Refusal = "restore command failed"
-	errRestoreExecInterrupted Refusal = "restore interrupted; the command may have loaded part of the backup"
-	errRestoreRoleOrService   Refusal = "name a role or a service, not both"
-
-	restoreKind = "restore"
+	errRestoreCommandFailed   = reason.Fixed(reason.RestoreCommandFailed)
+	errRestoreExecInterrupted = reason.Fixed(reason.RestoreCommandInterrupted)
+	errRestoreRoleOrService   = reason.Fixed(reason.CommandRoleOrServiceOnly)
 )
 
-// restoreRefusal is the public reason a restore stopped. A refusal of the backup package that holds no names, and a checksum
-// mismatch, or a sealed backup that did not open, keep their texts, as does a refusal of the volume's server: its
-// ServerError, or that text after an earlier restoreRefusal, as when the check at admission runs again in the operation
-// (review r2 F10). Anything else, which may name files or storage, is fallback.
-func restoreRefusal(err error, fallback Refusal) Refusal {
-	var r backup.Refusal
-	var server *engine.ServerError
-	var kept Refusal
+const restoreKind = "restore"
+
+func commandTargetReason(p manifest.CommandTargetProblem) (reason.Reason, bool) {
+	switch p {
+	case manifest.CommandTargetOK:
+		return reason.Reason{}, false
+	case manifest.CommandTargetAppMissing:
+		return reason.Fixed(reason.CommandAppNotInManifest), true
+	case manifest.CommandTargetRoleAndService:
+		return errRestoreRoleOrService, true
+	case manifest.CommandTargetUseServiceForCompose:
+		return reason.Fixed(reason.CommandServiceForCompose), true
+	case manifest.CommandTargetUseRoleForImage:
+		return reason.Fixed(reason.CommandRoleForImage), true
+	case manifest.CommandTargetRoleUnknown:
+		return errRunRoleUnknown, true
+	case manifest.CommandTargetRoleRequired:
+		return reason.Fixed(reason.CommandRoleRequired), true
+	default:
+		return reason.Fixed(reason.OperationFailed), true
+	}
+}
+
+// restoreRefusal returns the typed public reason a restore stopped. It recognises the decrypt and checksum sentinels,
+// fixed backup refusals, structured server faults, and typed server architecture refusals (including after an earlier
+// restoreRefusal on repeated admission/operation checks). Anything else chooses fallback.
+func restoreRefusal(err error, fallback reason.Reason) reason.Reason {
 	switch {
 	case errors.Is(err, backup.ErrDecrypt):
-		return errRestoreDecrypt
+		return reason.Fixed(reason.RestoreDecryptFailed)
 	case errors.Is(err, backup.ErrChecksumMismatch):
-		return errRestoreChecksum
-	case errors.As(err, &server) && serverMessage.MatchString(server.Error()):
-		return Refusal(server.Error())
-	case errors.As(err, &kept) && serverMessage.MatchString(string(kept)):
-		return kept
-	case errors.As(err, &r) && PublicMessage(string(r)):
-		// A refusal of the backup package that holds no names, or the volume's server's text (BackupHost).
-		return Refusal(r)
+		return reason.Fixed(reason.RestoreChecksumMismatch)
+	}
+	if r, ok := backup.PublicReason(err); ok {
+		return r
 	}
 	return fallback
 }
@@ -96,7 +109,7 @@ func (c *Controller) restoreCheck(ctx context.Context, actor Actor, req Request)
 	}
 	plan, err := c.Restorer.CheckRestore(ctx, req.RestoreKey, req.RestoreInto)
 	if err != nil {
-		return RestorePlan{}, restoreRefusal(err, errRestoreUnavailable)
+		return RestorePlan{}, restoreRefusal(err, reason.Fixed(reason.RestoreUnavailable))
 	}
 	return plan, nil
 }
@@ -110,7 +123,7 @@ func (c *Controller) restoreCommandCheck(ctx context.Context, req Request) (Rest
 	}
 	plan, err := c.Restorer.CheckRestoreCommand(ctx, req.RestoreKey)
 	if err != nil {
-		return RestorePlan{}, restoreRefusal(err, errRestoreUnavailable)
+		return RestorePlan{}, restoreRefusal(err, reason.Fixed(reason.RestoreUnavailable))
 	}
 	plan.Target, plan.Command = target, req.Command
 	return plan, nil
@@ -149,8 +162,8 @@ func (c *Controller) restoreJob(ctx context.Context, req Request) (manifest.Job,
 	if !ok {
 		return manifest.Job{}, "", errRunNotDeployed
 	}
-	if msg := m.CheckCommandTarget(req.App, req.Role, req.Service); msg != "" {
-		return manifest.Job{}, "", Refusal(msg)
+	if r, refused := commandTargetReason(m.CheckCommandTarget(req.App, req.Role, req.Service)); refused {
+		return manifest.Job{}, "", r
 	}
 	if app.Kind == "compose" {
 		// The command runs in a container of the app on its server (runComposeCommand), so that is where one is looked for.
@@ -169,9 +182,9 @@ func (c *Controller) restoreJob(ctx context.Context, req Request) (manifest.Job,
 		_, err = jobs.PickComposeContainer(containers, req.Service)
 		switch {
 		case errors.Is(err, jobs.ErrNoRunningContainer):
-			return manifest.Job{}, "", Refusal(noRunningContainer(req.App, req.Service))
+			return manifest.Job{}, "", noRunningContainer(req.App, req.Service)
 		case errors.Is(err, jobs.ErrSeveralServices):
-			return manifest.Job{}, "", Refusal("name the Compose service as service")
+			return manifest.Job{}, "", reason.Fixed(reason.ComposeServiceRequired)
 		case err != nil:
 			return manifest.Job{}, "", errors.New("containers unavailable")
 		}
@@ -203,13 +216,13 @@ func (c *Controller) runRestore(ctx context.Context, op state.Operation, actor A
 		}
 	}
 	if _, err := c.restoreCheck(ctx, actor, req); err != nil {
-		return failedAt(stepRestoreCheck, string(restoreRefusal(err, errRestoreFailed)))
+		return failedAt(stepRestoreCheck, restoreRefusal(err, reason.Fixed(reason.RestoreFailed)))
 	}
 	removed := false
 	if req.RestoreInto != "" && c.Reserve != nil {
 		claims, err := c.reserveNames(ctx, req)
 		if err != nil {
-			return failedWith(stepRestoreReservation, err)
+			return failedAt(stepRestoreReservation, refusalOr(err, errComposeFailed))
 		}
 		defer func() {
 			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -228,17 +241,17 @@ func (c *Controller) runRestore(ctx context.Context, op state.Operation, actor A
 		Exec bool   `json:"exec,omitempty"`
 	}{req.RestoreKey, req.RestoreInto, exec})
 	if err != nil {
-		return failedAt(stepRestoreRecording, string(errRestoreJournal))
+		return failedAt(stepRestoreRecording, reason.Fixed(reason.RestoreJournalFailed))
 	}
 	name := req.RestoreInto
 	if exec {
 		name = req.App
 	}
 	if err = c.Store.RecordIntent(ctx, op.ID, state.Intent{Ordinal: 1, Kind: restoreKind, Name: name, Desired: desired}); err != nil {
-		return failedAt(stepRestoreRecording, string(errRestoreJournal))
+		return failedAt(stepRestoreRecording, reason.Fixed(reason.RestoreJournalFailed))
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "issued", json.RawMessage(`{}`)); err != nil {
-		return failedAt(stepRestoreRecording, string(errRestoreJournal))
+		return failedAt(stepRestoreRecording, reason.Fixed(reason.RestoreJournalFailed))
 	}
 	if exec {
 		return c.runRestoreCommand(ctx, op, req, step)
@@ -248,12 +261,12 @@ func (c *Controller) runRestore(ctx context.Context, op state.Operation, actor A
 	removed = errors.Is(err, backup.ErrRestoreVolumeRemoved)
 	if err != nil {
 		if err := c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
-			return failedAt(stepRestoreResult, string(errRestoreJournal))
+			return failedAt(stepRestoreResult, reason.Fixed(reason.RestoreJournalFailed))
 		}
-		return failedAt(stepRestoreVolume, string(restoreRefusal(err, errRestoreFailed)))
+		return failedAt(stepRestoreVolume, restoreRefusal(err, reason.Fixed(reason.RestoreFailed)))
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
-		return failedAt(stepRestoreResult, string(errRestoreJournal))
+		return failedAt(stepRestoreResult, reason.Fixed(reason.RestoreJournalFailed))
 	}
 	step("restored volume " + req.RestoreInto)
 	return state.Outcome{State: "succeeded"}
@@ -269,29 +282,33 @@ const restoreStderrSteps = 20
 func (c *Controller) runRestoreCommand(ctx context.Context, op state.Operation, req Request, step func(string)) state.Outcome {
 	job, target, err := c.restoreJob(ctx, req)
 	if err != nil {
-		return failedAt(stepRestoreCommandPrepare, string(restoreRefusal(err, errRestoreFailed)))
+		return failedAt(stepRestoreCommandPrepare, restoreRefusal(err, reason.Fixed(reason.RestoreFailed)))
 	}
 	step("restoring " + req.RestoreKey + " into the command on " + target)
 	_, err = c.Restorer.RestoreCommand(ctx, op.ID, req.RestoreKey, job)
 	if err != nil {
 		if err := c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
-			return failedAt(stepRestoreResult, string(errRestoreJournal))
+			return failedAt(stepRestoreResult, reason.Fixed(reason.RestoreJournalFailed))
 		}
 		var failure *backup.CommandError
 		if !errors.As(err, &failure) {
-			return failedAt(stepRestoreCommand, string(restoreRefusal(err, errRestoreFailed)))
+			return failedAt(stepRestoreCommand, restoreRefusal(err, reason.Fixed(reason.RestoreFailed)))
 		}
 		for _, line := range lastOutputLines(failure.Outcome.Output, restoreStderrSteps) {
 			step(line)
 		}
-		return failedOutcomeAt(stepRestoreCommand, string(errRestoreCommandFailed), state.Outcome{Reason: commandReason(failure)})
+		exp := commandReason(failure)
+		return failedOutcomeAt(stepRestoreCommand, errRestoreCommandFailed, withEvidence(state.Outcome{}, exp))
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
-		return failedAt(stepRestoreResult, string(errRestoreJournal))
+		return failedAt(stepRestoreResult, reason.Fixed(reason.RestoreJournalFailed))
 	}
 	step("restored " + req.RestoreKey + " into the command on " + target)
 	return state.Outcome{State: "succeeded"}
 }
+
+// maxCommandReason bounds the reason a failed command gives, matching the legacy command renderer.
+const maxCommandReason = 280
 
 // lastOutputLines is the last n non-empty lines of s.
 func lastOutputLines(s string, n int) []string {
@@ -307,35 +324,19 @@ func lastOutputLines(s string, n int) []string {
 	return lines
 }
 
-// maxCommandReason bounds the reason a failed command gives, which the API shows only as 300 bytes of printable ASCII.
-const maxCommandReason = 280
-
-// commandReason is the one-line reason a command did not do its work: how it ended and the last line of what it said, which
-// holds the cause. A character that is not printable ASCII is shown as a question mark.
-func commandReason(f *backup.CommandError) string {
-	var why string
+// commandReason selects the typed public reason for a failed command from its carried outcome facts,
+// never promoting Outcome.Detail or Outcome.Output strings alone.
+func commandReason(f *backup.CommandError) reason.Reason {
 	switch {
-	case f.Outcome.Exit != nil || f.Outcome.TimedOut:
-		why = "command " + f.Why()
+	case f.Outcome.Exit != nil:
+		return reason.CommandExit(*f.Outcome.Exit, f.Outcome.Excerpt)
+	case f.Outcome.TimedOut:
+		return reason.CommandTimeout(f.Timeout, f.Outcome.Excerpt)
+	case !f.Outcome.Refusal.IsZero():
+		return reason.CommandRefusal(f.Outcome.Refusal)
 	default:
-		why = f.Outcome.Detail
+		return reason.Reason{}
 	}
-	if lines := lastOutputLines(f.Outcome.Output, 1); len(lines) == 1 && (f.Outcome.Exit != nil || f.Outcome.TimedOut) {
-		why += ": " + lines[0]
-	}
-	var b strings.Builder
-	for len(why) > 0 {
-		r, size := utf8.DecodeRuneInString(why)
-		why = why[size:]
-		if r < 0x20 || r > 0x7e {
-			r = '?'
-		}
-		if b.Len() >= maxCommandReason {
-			break
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
 }
 
 // restoreCleanupEngine is the part of the Docker API that a restore recovery uses. The Controller's Engine may implement it.
@@ -364,7 +365,7 @@ func (c *Controller) recoverRestore(ctx context.Context, op state.Operation, int
 	} else if c.cleanRestore(ctx, intents) {
 		msg = errRestoreCleaned
 	}
-	return c.finish(ctx, op, state.Outcome{State: "interrupted", Err: string(msg)}, target{})
+	return c.finish(ctx, op, interruptedOutcome(msg, state.Outcome{}), target{})
 }
 
 // restoresIntoCommand reports whether the journal says the restore feeds a command.

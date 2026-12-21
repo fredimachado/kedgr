@@ -11,7 +11,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/distribution/reference"
@@ -20,14 +19,15 @@ import (
 	"kedgr/internal/jobs"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
 
-const (
-	errRuntimePreviousUpdateUnsettled Refusal = "deadline exceeded before the previous service update settled"
-	errScaleUpdatePaused              Refusal = "the service's last update is paused; deploy or restart the app before scaling"
-	errScaleRollbackPaused            Refusal = "the service's last rollback is paused; deploy or restart the app before scaling"
+var (
+	errRuntimePreviousUpdateUnsettled = reason.Fixed(reason.PreviousUpdateUnsettled)
+	errScaleUpdatePaused              = reason.Fixed(reason.ScaleUpdatePaused)
+	errScaleRollbackPaused            = reason.Fixed(reason.ScaleRollbackPaused)
 )
 
 func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, operation, kind string, count *int) (json.RawMessage, int, error) {
@@ -220,39 +220,39 @@ func (c *Controller) inspectOperation(ctx context.Context, req Request, operatio
 }
 
 // errScaleEveryServer refuses scaling a managed connector that runs in Swarm global mode on every matching server.
-const errScaleEveryServer Refusal = "the connector runs on every matching server; change its placement instead"
+var errScaleEveryServer = reason.Fixed(reason.ScaleConnectorEveryServer)
 
 // errScaleEveryServerRole refuses scaling an image role that runs on every matching server.
-const errScaleEveryServerRole Refusal = "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server"
+var errScaleEveryServerRole = reason.Fixed(reason.ScaleRoleEveryServer)
 
-// scaleEveryServer is the refusal of a scale of role of app in applied manifest m, or "" when this check does not
-// refuse it: errScaleEveryServer for the managed connector, errScaleEveryServerRole for an image role. It refuses an
-// image role only when role names a role of the app, or is empty and the app has exactly one role.
+// scaleEveryServer is the refusal of a scale of role of app in applied manifest m, or the zero Reason when this check
+// does not refuse it: errScaleEveryServer for the managed connector, errScaleEveryServerRole for an image role. It refuses
+// an image role only when role names a role of the app, or is empty and the app has exactly one role.
 func scaleEveryServer(m manifest.Manifest, app, role string) Refusal {
 	if app == manifest.ConnectorAppName {
 		if _, ok := m.ConnectorWhere().(manifest.EveryServer); ok {
 			return errScaleEveryServer
 		}
-		return ""
+		return Refusal{}
 	}
 	a, ok := m.Apps[app]
 	if !ok || a.Kind != "image" {
-		return ""
+		return Refusal{}
 	}
 	if role == "" {
 		if len(a.Roles) != 1 {
-			return ""
+			return Refusal{}
 		}
 		for name := range a.Roles {
 			role = name
 		}
 	} else if _, exists := a.Roles[role]; !exists {
-		return ""
+		return Refusal{}
 	}
 	if _, ok := m.RoleWhere(app, role).(manifest.EveryServer); ok {
 		return errScaleEveryServerRole
 	}
-	return ""
+	return Refusal{}
 }
 
 func (c *Controller) planOperation(ctx context.Context, actor Actor, req Request) (Plan, error) {
@@ -265,7 +265,7 @@ func (c *Controller) planOperation(ctx context.Context, actor Actor, req Request
 			return c.planComposeOperation(ctx, req, m)
 		}
 		if req.Kind == "scale" {
-			if refusal := scaleEveryServer(m, req.App, req.Role); refusal != "" {
+			if refusal := scaleEveryServer(m, req.App, req.Role); !refusal.IsZero() {
 				return Plan{}, refusal
 			}
 		}
@@ -377,33 +377,33 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 	}
 	if req.Kind == "prune" {
 		if !actor.Admin {
-			return failedAt(stepPruneAuthorization, "administrator required")
+			return failedAt(stepPruneAuthorization, errSessionAdmin)
 		}
 		active, err := c.Store.Active(ctx)
 		if err != nil || active.ID != op.ID {
-			return failedAt(stepPruneOwnership, "operation ownership unavailable")
+			return failedAt(stepPruneOwnership, reason.Fixed(reason.OperationOwnershipUnavailable))
 		}
-		if _, failure := c.pruneNow(ctx); failure != "" {
+		if _, failure := c.pruneNow(ctx); !failure.IsZero() {
 			return failedAt(pruneFailureStep(failure), failure)
 		}
 		return state.Outcome{State: "succeeded"}
 	}
 	if req.Kind != "restart" && req.Kind != "scale" {
-		return failedAt(stepOperationDispatch, "operation unavailable")
+		return failedAt(stepOperationDispatch, reason.Fixed(reason.OperationUnavailable))
 	}
 	m, compose, err := c.appliedCompose(ctx, req.App)
 	if err != nil {
-		return failedAt(runtimeFailureStep(req.Kind, stepRestartApplied, stepScaleApplied), "operation preflight failed")
+		return failedAt(runtimeFailureStep(req.Kind, stepRestartApplied, stepScaleApplied), reason.Fixed(reason.OperationPreflightFailed))
 	}
 	if compose {
 		if req.Kind == "scale" {
-			return failedAt(stepScaleKind, string(errScaleCompose))
+			return failedAt(stepScaleKind, errScaleCompose)
 		}
 		return c.runComposeRestart(ctx, m, req)
 	}
 	if req.Kind == "scale" {
-		if refusal := scaleEveryServer(m, req.App, req.Role); refusal != "" {
-			return failedAt(stepScalePlacement, string(refusal))
+		if refusal := scaleEveryServer(m, req.App, req.Role); !refusal.IsZero() {
+			return failedAt(stepScalePlacement, refusal)
 		}
 	}
 	var bindings []state.Binding
@@ -417,14 +417,14 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 		}
 	}
 	if err != nil {
-		return failedAt(runtimeFailureStep(req.Kind, stepRestartBindings, stepScaleBindings), "operation preflight failed")
+		return failedAt(runtimeFailureStep(req.Kind, stepRestartBindings, stepScaleBindings), reason.Fixed(reason.OperationPreflightFailed))
 	}
 	// Preflight every unit before mutating the first one, so a gone or unreadable later unit leaves nothing changed.
 	steps := make([]restartStep, 0, len(bindings))
 	for _, b := range bindings {
 		step, err := c.prepareRestartUnit(ctx, m, req, b, op.ID)
 		if err != nil {
-			return failedAt(runtimeFailureStep(req.Kind, stepRestartPrepare, stepScalePrepare), "operation preflight failed")
+			return failedAt(runtimeFailureStep(req.Kind, stepRestartPrepare, stepScalePrepare), reason.Fixed(reason.OperationPreflightFailed))
 		}
 		steps = append(steps, step)
 	}
@@ -533,35 +533,35 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 	if err := applyIntent(unitCtx, c.Store, c.engine(), op.ID, i, step.auth); err != nil {
 		switch {
 		case errors.Is(err, errPreviousUpdateUnsettled):
-			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousUpdate, stepScalePreviousUpdate), string(errRuntimePreviousUpdateUnsettled))
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousUpdate, stepScalePreviousUpdate), errRuntimePreviousUpdateUnsettled)
 			return &out
 		case errors.Is(err, errScaleUpdatePaused):
-			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), string(errScaleUpdatePaused))
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), errScaleUpdatePaused)
 			return &out
 		case errors.Is(err, errScaleRollbackPaused):
-			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), string(errScaleRollbackPaused))
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), errScaleRollbackPaused)
 			return &out
 		}
-		out := c.runtimeRecovery(unitCtx, "update", "service update requires recovery", err)
+		out := c.runtimeRecovery(unitCtx, "update", reason.Fixed(reason.ServiceUpdateRecovery), err)
 		return &out
 	}
 	if step.countOnly {
 		if err := waitScaleSettled(unitCtx, c.rollout(), step.match, step.n, i.Uptime); err != nil {
 			if errors.Is(err, errSurplusRunning) {
-				out := c.runtimeRecovery(unitCtx, "drain", "service drain requires recovery", err)
+				out := c.runtimeRecovery(unitCtx, "drain", reason.Fixed(reason.ServiceDrainRecovery), err)
 				return &out
 			}
-			out := c.runtimeRecovery(unitCtx, "health", "service health requires recovery", err)
+			out := c.runtimeRecovery(unitCtx, "health", reason.Fixed(reason.ServiceHealthRecovery), err)
 			return &out
 		}
 	} else {
 		if _, err := waitHealthyTarget(unitCtx, c.rollout(), step.match, targetForSpec(c.rollout(), step.b.ServiceID, step.desired, step.n), startBudget{uptime: i.Uptime}, rolloutTiming{}); err != nil {
-			out := c.runtimeRecovery(unitCtx, "health", "service health requires recovery", err)
+			out := c.runtimeRecovery(unitCtx, "health", reason.Fixed(reason.ServiceHealthRecovery), err)
 			return &out
 		}
 		if !isGlobalSpec(step.desired) {
 			if err := waitDrain(unitCtx, c.rollout(), step.b.ServiceID, op.ID); err != nil {
-				out := c.runtimeRecovery(unitCtx, "drain", "service drain requires recovery", err)
+				out := c.runtimeRecovery(unitCtx, "drain", reason.Fixed(reason.ServiceDrainRecovery), err)
 				return &out
 			}
 		}
@@ -569,13 +569,13 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 		// Global updates finish on per-node health and old-task drain, never waiting for UpdateStatus "completed" (F3).
 		if !isGlobalSpec(step.desired) && step.n > 0 && updateHasTasks(i.Before) {
 			if err := waitUpdate(unitCtx, c.engine(), step.b.Name, step.b.ServiceID); err != nil {
-				out := c.runtimeRecovery(unitCtx, "completion", "service update requires recovery", err)
+				out := c.runtimeRecovery(unitCtx, "completion", reason.Fixed(reason.ServiceUpdateRecovery), err)
 				return &out
 			}
 		}
 	}
 	if err := c.Store.MarkStep(unitCtx, op.ID, i.Ordinal, "verified", json.RawMessage(`{}`)); err != nil {
-		out := c.runtimeRecovery(unitCtx, "journal", "service journal requires recovery", err)
+		out := c.runtimeRecovery(unitCtx, "journal", reason.Fixed(reason.ServiceJournalRecovery), err)
 		return &out
 	}
 	return nil
@@ -707,16 +707,14 @@ func (c *Controller) Wait(ctx context.Context, app, role string) error {
 	return nil
 }
 
+// redactAll replaces every managed secret value (literal, JSON-escaped, or Go-escaped)
+// and repairs invalid UTF-8 without truncating.
+func redactAll(output []byte, secrets [][]byte) string {
+	return newSecretMatcher(secrets).redactAll(output)
+}
+
 func redactOutput(output []byte, secrets [][]byte) string {
-	for _, secret := range secrets {
-		if len(secret) > 0 {
-			output = bytes.ReplaceAll(output, secret, []byte("[redacted]"))
-		}
-	}
-	if len(output) > 65536 {
-		output = output[:65536]
-	}
-	return string(bytes.ToValidUTF8(output, []byte("?")))
+	return newSecretMatcher(secrets).redactOutput(output)
 }
 
 // serviceInventory is the cluster's list of services a prune reads.
@@ -763,7 +761,7 @@ func (c *Controller) pruneHosts(ctx context.Context) (serviceInventory, []pruneH
 	}
 	for _, f := range faults {
 		log := logctx.From(ctx, c.Log)
-		if resolvedServer.MatchString(f.server) {
+		if scope.ValidResolvedServer(f.server) {
 			log = log.With("server", f.server)
 		}
 		log.WarnContext(ctx, "prune skipped a server that cannot answer")
@@ -790,39 +788,69 @@ func pruneCandidates(owned []state.AcquiredImage, refs, ids map[string]bool) []s
 }
 
 // errPruneHistory is the failure to read what the state holds about releases and acquired images.
-const errPruneHistory Refusal = "release history unavailable"
+var errPruneHistory = reason.Fixed(reason.PruneReleaseHistoryUnavailable)
 
-// inventoryFailure names why an inventory could not be read: Docker itself, or the one inventory.
-func inventoryFailure(err error, what string) error {
-	if strings.Contains(err.Error(), "Docker unavailable") {
-		return errors.New("Docker unavailable") //nolint:staticcheck // Docker is a proper name.
-	}
-	return errors.New(what)
+var (
+	errAppliedRelease  = errors.New("applied release unavailable")
+	errAppliedManifest = errors.New("applied manifest unavailable")
+	errAppliedApp      = errors.New("applied app unavailable")
+)
+
+// pruneCause carries a typed prune failure category internally so prune execution classifies it
+// by identity without exposing it as a public reason.Reason to planning or destroy-preflight callers.
+type pruneCause struct {
+	public reason.Reason
 }
 
-// pruneFailure is the public reason a prune could not plan: one of the fixed inventory texts, never a raw error.
-func pruneFailure(err error) string {
-	switch err.Error() {
-	case "Docker unavailable", "image inventory unavailable", "container inventory unavailable", "service inventory unavailable", "container image unknown", "service image unknown", "release history unavailable":
-		return err.Error()
+func (e pruneCause) Error() string { return e.public.Text() }
+
+// inventoryFailure classifies an inventory read failure by identity: Docker transport/host unavailability
+// becomes DockerUnavailable, otherwise the specific typed inventory category.
+func inventoryFailure(err error, what reason.Reason) error {
+	if errors.Is(err, engine.ErrTransport) || errors.Is(err, engine.ErrUnansweredDeadline) || errors.Is(err, errHostsUnavailable) {
+		return pruneCause{public: reason.Fixed(reason.DockerUnavailable)}
 	}
-	if strings.HasPrefix(err.Error(), "applied ") {
-		return "release history unavailable"
+	return pruneCause{public: what}
+}
+
+// pruneFailure maps a prune planning error to its typed public category by identity, never by error text.
+func pruneFailure(err error) reason.Reason {
+	var cause pruneCause
+	if errors.As(err, &cause) && !cause.public.IsZero() {
+		return cause.public
 	}
-	return "image inventory unavailable"
+	if r, ok := reason.From(err); ok {
+		switch r.Code() {
+		case reason.DockerUnavailable,
+			reason.PruneImageInventoryUnavailable,
+			reason.PruneContainerInventoryUnavailable,
+			reason.PruneServiceInventoryUnavailable,
+			reason.PruneContainerImageUnknown,
+			reason.PruneServiceImageUnknown,
+			reason.PruneReleaseHistoryUnavailable:
+			return r
+		}
+	}
+	switch {
+	case errors.Is(err, engine.ErrTransport), errors.Is(err, engine.ErrUnansweredDeadline), errors.Is(err, errHostsUnavailable):
+		return reason.Fixed(reason.DockerUnavailable)
+	case errors.Is(err, errPruneHistory), errors.Is(err, errAppliedRelease), errors.Is(err, errAppliedManifest), errors.Is(err, errAppliedApp):
+		return reason.Fixed(reason.PruneReleaseHistoryUnavailable)
+	}
+	return reason.Fixed(reason.PruneImageInventoryUnavailable)
 }
 
 // pruneNow removes the finished hook containers Kedgr journaled, and the images Kedgr acquired that no container or
-// service uses and no retained release needs. It returns the references of the images it removed, and a public failure
-// text, which is empty on success.
-func (c *Controller) pruneNow(ctx context.Context) (removed []string, failure string) {
+// service uses and no retained release needs. It returns the references of the images it removed, and a typed public
+// failure category, which is zero on success.
+func (c *Controller) pruneNow(ctx context.Context) (removed []string, failure reason.Reason) {
 	return c.pruneNowWithForeign(ctx, nil)
 }
 
 // pruneNowWithForeign prunes each server Kedgr may have pulled on or run one-offs on (4c). On each it removes only images
 // acquired on that server's node, so an image Kedgr pulled on another server, or before images were recorded by node,
 // stays.
-func (c *Controller) pruneNowWithForeign(ctx context.Context, foreignImages map[string]bool) (removed []string, failure string) {
+func (c *Controller) pruneNowWithForeign(ctx context.Context, foreignImages map[string]bool) (removed []string, failure reason.Reason) {
 	ctx = withHostScope(ctx)
 	plans, err := c.prunePlanWithForeign(ctx, pruneExclusions{}, foreignImages)
 	if err != nil {
@@ -830,33 +858,33 @@ func (c *Controller) pruneNowWithForeign(ctx context.Context, foreignImages map[
 	}
 	hooks, err := c.prunableHooks(ctx, true)
 	if err != nil {
-		return nil, "hook inventory unavailable"
+		return nil, reason.Fixed(reason.PruneHookInventoryUnavailable)
 	}
 	for _, h := range hooks {
 		if e := h.on.RemoveContainer(ctx, h.ID); e != nil && !statusIs(e, 404) {
-			return nil, "hook removal failed"
+			return nil, reason.Fixed(reason.PruneHookRemovalFailed)
 		}
 		if e := c.Store.ForgetCompletedOneOff(ctx, h.CompletedOneOff); e != nil {
-			return nil, "hook inventory unavailable"
+			return nil, reason.Fixed(reason.PruneHookInventoryUnavailable)
 		}
 	}
 	for _, p := range plans {
 		for _, i := range p.images {
 			current, err := p.h.InspectImage(ctx, i.Ref)
 			if err != nil || current.ID != i.ID {
-				return removed, "image identity changed"
+				return removed, reason.Fixed(reason.PruneImageIdentityChanged)
 			}
 			if err = p.h.RemoveImageRef(ctx, i.Ref); err != nil {
-				return removed, "image removal failed"
+				return removed, reason.Fixed(reason.PruneImageRemovalFailed)
 			}
 			if err = c.Store.ForgetImage(ctx, p.node, i.Ref, i.ID); err != nil {
-				return removed, "image journal failed"
+				return removed, reason.Fixed(reason.PruneImageJournalFailed)
 			}
 			// Name the server so a multi-server prune or destroy does not look like a duplicate line.
 			removed = append(removed, i.Ref+" on server "+p.server)
 		}
 	}
-	return removed, ""
+	return removed, reason.Reason{}
 }
 
 // pruneExclusions lists what a caller is about to remove, so the images only that needs are counted as unused. A plan made
@@ -892,7 +920,7 @@ func (c *Controller) prunePlanWithForeign(ctx context.Context, gone pruneExclusi
 	}
 	services, err := se.InventoryServices(ctx)
 	if err != nil {
-		return nil, inventoryFailure(err, "service inventory unavailable")
+		return nil, inventoryFailure(err, reason.Fixed(reason.PruneServiceInventoryUnavailable))
 	}
 	refs, err := c.retainedImages(ctx, gone.apps)
 	if err != nil {
@@ -919,7 +947,7 @@ func (c *Controller) prunePlanWithForeign(ctx context.Context, gone pruneExclusi
 				TaskTemplate struct{ ContainerSpec struct{ Image string } }
 			}
 			if json.Unmarshal(spec, &v) != nil || v.TaskTemplate.ContainerSpec.Image == "" {
-				return nil, errors.New("service image unknown")
+				return nil, pruneCause{public: reason.Fixed(reason.PruneServiceImageUnknown)}
 			}
 			// A reference a server no longer resolves, such as the previous spec of a service whose old image was removed,
 			// protects nothing there: there is no local image for it. Every reference that does resolve stays protected.
@@ -946,11 +974,11 @@ func (c *Controller) hostCandidates(ctx context.Context, h pruneHost, gone prune
 	}
 	images, err := h.h.InventoryImages(ctx)
 	if err != nil {
-		return nil, inventoryFailure(err, "image inventory unavailable")
+		return nil, inventoryFailure(err, reason.Fixed(reason.PruneImageInventoryUnavailable))
 	}
 	containers, err := h.h.InventoryContainers(ctx)
 	if err != nil {
-		return nil, inventoryFailure(err, "container inventory unavailable")
+		return nil, inventoryFailure(err, reason.Fixed(reason.PruneContainerInventoryUnavailable))
 	}
 	ids := map[string]bool{}
 	aliases := map[string]string{}
@@ -965,7 +993,7 @@ func (c *Controller) hostCandidates(ctx context.Context, h pruneHost, gone prune
 			continue
 		}
 		if ctr.ImageID == "" {
-			return nil, errors.New("container image unknown")
+			return nil, pruneCause{public: reason.Fixed(reason.PruneContainerImageUnknown)}
 		}
 		ids[ctr.ImageID] = true
 	}
@@ -997,14 +1025,14 @@ func (c *Controller) retainedImages(ctx context.Context, goneApps map[string]boo
 			continue
 		}
 		if err != nil {
-			return nil, errors.New("applied release unavailable")
+			return nil, errAppliedRelease
 		}
 		var m manifest.Manifest
 		if json.Unmarshal(current.Manifest, &m) != nil {
-			return nil, errors.New("applied manifest unavailable")
+			return nil, errAppliedManifest
 		}
 		if _, ok := m.Apps[app]; !ok {
-			return nil, errors.New("applied app unavailable")
+			return nil, errAppliedApp
 		}
 		refs[current.Digest] = true
 		for _, digest := range digests {
@@ -1143,7 +1171,7 @@ func (c *Controller) composeExecTarget(ctx context.Context, m manifest.Manifest,
 	id, err := jobs.PickComposeContainer(containers, req.Service)
 	switch {
 	case errors.Is(err, jobs.ErrNoRunningContainer):
-		return execTarget{}, Refusal(noRunningContainer(req.App, req.Service))
+		return execTarget{}, noRunningContainer(req.App, req.Service)
 	case errors.Is(err, jobs.ErrSeveralServices):
 		return execTarget{}, errExecServices
 	case err != nil:
@@ -1158,65 +1186,61 @@ func (c *Controller) composeExecTarget(ctx context.Context, m manifest.Manifest,
 }
 
 // noRunningContainer is the refusal of an exec whose Compose app has no running container of the service it names.
-func noRunningContainer(app, service string) string {
-	if service == "" {
-		return "no running container for " + app
-	}
-	return "no running container for " + app + "/" + service
+func noRunningContainer(app, service string) reason.Reason {
+	return reason.ComposeNoRunningContainer(app, service)
 }
 
 func (c *Controller) runExec(ctx context.Context, op state.Operation, actor Actor, req Request) state.Outcome {
 	if !actor.Admin {
-		return failedAt(stepExecAuthorization, "administrator required")
+		return failedAt(stepExecAuthorization, errSessionAdmin)
 	}
 	target, err := c.execTarget(ctx, req)
 	if err != nil {
-		var r Refusal
-		if errors.As(err, &r) {
-			return failedAt(stepExecTarget, string(r))
+		if r, ok := reason.From(err); ok {
+			return failedAt(stepExecTarget, r)
 		}
-		return failedAt(stepExecTarget, "exec target unavailable")
+		return failedAt(stepExecTarget, errSessionTarget)
 	}
 	secrets, err := c.redactionValues(ctx)
 	if err != nil {
-		return failedAt(stepExecRedaction, "secret redaction unavailable")
+		return failedAt(stepExecRedaction, reason.Fixed(reason.SecretRedactionUnavailable))
 	}
 	desired, err := json.Marshal(struct {
 		Command     []string `json:"command"`
 		ContainerID string   `json:"container_id"`
 	}{req.Command, target.container})
 	if err != nil {
-		return failedAt(stepExecRecording, "exec preparation failed")
+		return failedAt(stepExecRecording, reason.Fixed(reason.ExecPreparationFailed))
 	}
 	intent := state.Intent{Ordinal: 30000, Kind: "exec", Name: target.container, Desired: desired}
 	if err = c.Store.RecordIntent(ctx, op.ID, intent); err != nil {
-		return failedAt(stepExecRecording, "exec journal failed")
+		return failedAt(stepExecRecording, reason.Fixed(reason.ExecJournalFailed))
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, intent.Ordinal, "start_pending", json.RawMessage(`{}`)); err != nil {
-		return failedAt(stepExecRecording, "exec journal failed")
+		return failedAt(stepExecRecording, reason.Fixed(reason.ExecJournalFailed))
 	}
 	execCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	result, err := target.host.(execEngine).Exec(execCtx, target.container, req.Command)
 	if err != nil {
-		return state.Outcome{State: "recovery_required", Err: "exec outcome uncertain"}
+		return recoveryOutcome(reason.Fixed(reason.ExecOutcomeUncertain), state.Outcome{})
 	}
 	receipt, err := json.Marshal(api.OperationOutput{Output: redactOutput(result.Output, secrets), ExitCode: result.ExitCode})
 	if err != nil {
-		return state.Outcome{State: "recovery_required", Err: "exec result unavailable"}
+		return recoveryOutcome(reason.Fixed(reason.ExecResultUnavailable), state.Outcome{})
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, intent.Ordinal, "finished", receipt); err != nil {
-		return state.Outcome{State: "recovery_required", Err: "exec result unavailable"}
+		return recoveryOutcome(reason.Fixed(reason.ExecResultUnavailable), state.Outcome{})
 	}
 	event, err := json.Marshal(api.ExitCodeEvent{ExitCode: result.ExitCode})
 	if err != nil {
-		return state.Outcome{State: "recovery_required", Err: "exec result unavailable"}
+		return recoveryOutcome(reason.Fixed(reason.ExecResultUnavailable), state.Outcome{})
 	}
 	if err = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "exec_finished", Data: event}); err != nil {
-		return state.Outcome{State: "recovery_required", Err: "exec result unavailable"}
+		return recoveryOutcome(reason.Fixed(reason.ExecResultUnavailable), state.Outcome{})
 	}
 	if result.ExitCode != 0 {
-		return failedAt(stepExecExecution, "exec returned nonzero")
+		return failedAt(stepExecExecution, reason.Fixed(reason.ExecReturnedNonzero))
 	}
 	return state.Outcome{State: "succeeded"}
 }

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"kedgr/internal/agent"
 	"kedgr/internal/api"
 	"kedgr/internal/deploy"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -48,8 +50,24 @@ func TestHistoryAndDiagnosticsOfFailure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Finish(ctx, op.ID, state.Outcome{State: "failed", Err: tc.storedError, Reason: tc.reason}); err != nil {
-				t.Fatal(err)
+			if tc.name == "step reason" {
+				rec := reason.RecordOf(reason.Fixed(reason.ImageInspectionFailed), reason.Fixed(reason.DeployImageInspect))
+				if err := s.Finish(ctx, op.ID, state.Outcome{State: "failed", Public: rec}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := s.Finish(ctx, op.ID, state.Outcome{State: "failed"}); err != nil {
+					t.Fatal(err)
+				}
+				db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.ExecContext(ctx, `UPDATE operations SET error=?, reason=?, reason_meta=NULL WHERE id=?`, tc.storedError, tc.reason, op.ID)
+				closeErr := db.Close()
+				if err != nil || closeErr != nil {
+					t.Fatalf("legacy row update: %v / %v", err, closeErr)
+				}
 			}
 			token := "bty.demo.dev." + strings.Repeat("c", 64)
 			handler := agent.NewDeploymentHandler(agent.Config{Project: "demo", Environment: "dev", Tokens: []agent.Token{{Digest: agent.Digest(token), Scope: "deploy"}}}, nil, nil, &deploy.Controller{Store: s})

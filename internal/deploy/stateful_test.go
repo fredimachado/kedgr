@@ -3,7 +3,6 @@ package deploy
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,6 +10,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -35,17 +35,16 @@ func deployCompose(t *testing.T, c *Controller, actor Actor, req Request) state.
 // wantDropRefusal asserts err is exactly the drop refusal for app db.
 func wantDropRefusal(t *testing.T, what string, err error) {
 	t.Helper()
-	var refusal Refusal
-	if !errors.As(err, &refusal) || string(refusal) != statefulDropBlocker("db") {
-		t.Fatalf("%s: error %v, want %q", what, err, statefulDropBlocker("db"))
+	if r, ok := reason.From(err); !ok || r.Text() != statefulDropBlocker("db").Text() || r.Code() != reason.DeployStatefulStayCompose {
+		t.Fatalf("%s: error %v (reason %+v, %v), want %q", what, err, r, ok, statefulDropBlocker("db").Text())
 	}
 }
 
 // wantDropFailure asserts op failed with exactly the drop refusal for app db.
 func wantDropFailure(t *testing.T, what string, op state.Operation) {
 	t.Helper()
-	if op.State != "failed" || op.Err != statefulDropBlocker("db") {
-		t.Fatalf("%s: operation %s %q, want failed %q", what, op.State, op.Err, statefulDropBlocker("db"))
+	if op.State != "failed" || op.Err != statefulDropBlocker("db").Text() {
+		t.Fatalf("%s: operation %s %q, want failed %q", what, op.State, op.Err, statefulDropBlocker("db").Text())
 	}
 }
 
@@ -230,11 +229,14 @@ func TestAdoptingADesignatedAppAsAnImageAppIsRefused(t *testing.T) {
 }
 
 func TestStatefulDropBlockerIsPublic(t *testing.T) {
-	if !PublicMessage(statefulDropBlocker("db")) {
-		t.Fatalf("%q is not public", statefulDropBlocker("db"))
+	if got := statefulDropBlocker("db"); got.Code() != reason.DeployStatefulStayCompose || !PublicMessage(got.Text()) {
+		t.Fatalf("%q (code %q) is not public", got.Text(), got.Code())
 	}
-	if PublicMessage(statefulDropBlocker("DB x")) {
-		t.Fatalf("%q is public", statefulDropBlocker("DB x"))
+	if bad := statefulDropBlocker("DB x"); bad != reason.Fixed(reason.OperationFailed) {
+		t.Fatalf("invalid app produced %+v, want OperationFailed", bad)
+	}
+	if PublicMessage("stateful app DB x must stay a stateful Compose app; keep kind: compose and stateful: true, or have an admin run kedgr stateful clear DB x") {
+		t.Fatal("invalid app text is public")
 	}
 }
 
@@ -303,14 +305,15 @@ func TestSchemaRevertToAnImageReleaseOfADesignatedAppPullsNothing(t *testing.T) 
 	f := &prunedRevertFake{revertFake: newRevertFake(s, op.ID, []int{0, 0, 0}, "v2", "v1")}
 	c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test", rolloutHold: zeroTestRolloutHold()}
 	admin := Actor{ID: "admin", Admin: true}
-	var refusal Refusal
-	if _, err := c.Plan(ctx, admin, req); !errors.As(err, &refusal) || string(refusal) != statefulDropBlocker("app") {
-		t.Fatalf("dry run: %v, want %q", err, statefulDropBlocker("app"))
+	if _, err := c.Plan(ctx, admin, req); err == nil {
+		t.Fatalf("dry run succeeded, want %q", statefulDropBlocker("app").Text())
+	} else if r, ok := reason.From(err); !ok || r.Text() != statefulDropBlocker("app").Text() || r.Code() != reason.DeployStatefulStayCompose {
+		t.Fatalf("dry run: %v (reason %+v, %v), want %q", err, r, ok, statefulDropBlocker("app").Text())
 	}
 	c.execute(ctx, op, admin, req)
 	got, err := s.Operation(ctx, op.ID)
-	if err != nil || got.State != "failed" || got.Err != statefulDropBlocker("app") {
-		t.Fatalf("operation %+v: %v, want failed %q", got, err, statefulDropBlocker("app"))
+	if err != nil || got.State != "failed" || got.Err != statefulDropBlocker("app").Text() {
+		t.Fatalf("operation %+v: %v, want failed %q", got, err, statefulDropBlocker("app").Text())
 	}
 	if n := f.pulls.Load(); n != 0 {
 		t.Fatalf("the refused revert pulled %d images", n)
@@ -332,11 +335,12 @@ func TestIngressApplyRecordsTheRefusalOfADesignatedConnectorApp(t *testing.T) {
 	if err = f.store.Finish(ctx, seed.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: manifest.ConnectorAppName, Digest: digestOf("compose"), Manifest: compose}}); err != nil {
 		t.Fatal(err)
 	}
-	want := statefulDropBlocker(manifest.ConnectorAppName)
+	want := statefulDropBlocker(manifest.ConnectorAppName).Text()
 	m := withIngress(t, `"apps":{"web":{"kind":"image","image":"ghcr.io/acme/web","roles":{"web":`+webRole()+`}}}`)
-	var refusal Refusal
-	if _, err = f.ctrl.Plan(ctx, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "ingress", Manifest: m, DryRun: true}}); !errors.As(err, &refusal) || string(refusal) != want {
-		t.Fatalf("dry run: %v, want %q", err, want)
+	if _, err = f.ctrl.Plan(ctx, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "ingress", Manifest: m, DryRun: true}}); err == nil {
+		t.Fatalf("dry run succeeded, want %q", want)
+	} else if r, ok := reason.From(err); !ok || r.Text() != want || r.Code() != reason.DeployStatefulStayCompose {
+		t.Fatalf("dry run: %v (reason %+v, %v), want %q", err, r, ok, want)
 	}
 	op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "apply", Kind: "ingress", Manifest: m}})
 	if op.State != "failed" || op.Err != want {
@@ -362,13 +366,13 @@ func TestDesignatedAppCannotMoveItsComposeProject(t *testing.T) {
 	db := moved.Apps["db"]
 	db.ProjectName = "shop-moved"
 	moved.Apps["db"] = db
-	want := statefulProjectBlocker("db")
+	want := statefulProjectBlocker("db").Text()
 	req := composeReq("move", composeFileOne, moved)
 	if _, err := c.Plan(ctx, ci, req); err == nil || err.Error() != want {
 		t.Fatalf("plan: %v, want %q", err, want)
 	}
-	if out, _ := c.runDeploy(ctx, state.Operation{}, ci, req, false); out.State != "failed" || out.Err != want {
-		t.Fatalf("runDeploy: %s %q, want failed %q", out.State, out.Err, want)
+	if out, _ := c.runDeploy(ctx, state.Operation{}, ci, req, false); out.State != "failed" || out.Public.Category().Text() != want {
+		t.Fatalf("runDeploy: %s %q, want failed %q", out.State, out.Public.Category().Text(), want)
 	}
 	if op := deployCompose(t, c, ci, req); op.State != "failed" || op.Err != want {
 		t.Fatalf("deploy: %s %q, want failed %q", op.State, op.Err, want)
@@ -393,10 +397,13 @@ func TestDesignatedAppCannotMoveItsComposeProject(t *testing.T) {
 }
 
 func TestStatefulProjectBlockerIsPublic(t *testing.T) {
-	if !PublicMessage(statefulProjectBlocker("db")) {
-		t.Fatalf("%q is not public", statefulProjectBlocker("db"))
+	if got := statefulProjectBlocker("db"); got.Code() != reason.DeployStatefulKeepProject || !PublicMessage(got.Text()) {
+		t.Fatalf("%q (code %q) is not public", got.Text(), got.Code())
 	}
-	if PublicMessage(statefulProjectBlocker("DB x")) {
-		t.Fatalf("%q is public", statefulProjectBlocker("DB x"))
+	if bad := statefulProjectBlocker("DB x"); bad != reason.Fixed(reason.OperationFailed) {
+		t.Fatalf("invalid app produced %+v, want OperationFailed", bad)
+	}
+	if PublicMessage("stateful app DB x must keep its Compose project; keep project_name, or have an admin run kedgr stateful clear DB x") {
+		t.Fatal("invalid app text is public")
 	}
 }

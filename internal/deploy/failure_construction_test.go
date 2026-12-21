@@ -6,32 +6,21 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
+	"slices"
 	"testing"
-
-	"golang.org/x/tools/go/packages"
 )
 
-// Outcome.State writes must choose a known non-failure state or pass through the
+// Outcome.State writes must choose a known non-failure state or pass through an approved
 // failure constructor. This also covers new operation kinds outside the matrix.
-func failureWrites(files []*ast.File, info *types.Info, outcome types.Type, constructor types.Object) []token.Pos {
+func failureWrites(files []*ast.File, info *types.Info, outcome types.Type, constructors ...types.Object) []token.Pos {
 	var found []token.Pos
-	stateField := func(expr ast.Expr) bool {
-		sel, ok := expr.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "State" {
-			return false
-		}
-		selection := info.Selections[sel]
-		if selection == nil {
-			return false
-		}
-		receiver := selection.Recv()
-		if ptr, ok := receiver.(*types.Pointer); ok {
-			receiver = ptr.Elem()
-		}
-		return types.Identical(receiver, outcome)
+	stateFieldObj := resolveStructFieldObj(outcome, "State")
+	if stateFieldObj == nil {
+		return nil
 	}
 	allowed := func(expr ast.Expr) bool {
-		value := info.Types[expr].Value
+		value := info.Types[unwrapParens(expr)].Value
 		if value == nil || value.Kind() != constant.String {
 			return false
 		}
@@ -43,9 +32,17 @@ func failureWrites(files []*ast.File, info *types.Info, outcome types.Type, cons
 	}
 	for _, file := range files {
 		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && constructor != nil && info.Defs[fn.Name] == constructor {
+			if fn, ok := decl.(*ast.FuncDecl); ok && slices.Contains(constructors, info.Defs[fn.Name]) {
 				continue
 			}
+			walkLocalBindings(decl, info, func(b localBinding) {
+				if !selectsFieldObj(b.target, info, stateFieldObj) {
+					return
+				}
+				if b.isAddr || b.untrusted || b.multiRHS || b.rhs == nil || !allowed(b.rhs) {
+					found = append(found, b.pos)
+				}
+			})
 			ast.Inspect(decl, func(node ast.Node) bool {
 				switch n := node.(type) {
 				case *ast.CompositeLit:
@@ -62,16 +59,6 @@ func failureWrites(files []*ast.File, info *types.Info, outcome types.Type, cons
 							found = append(found, field.Value.Pos())
 						}
 					}
-				case *ast.AssignStmt:
-					for i, lhs := range n.Lhs {
-						if stateField(lhs) && (len(n.Lhs) != len(n.Rhs) || !allowed(n.Rhs[i])) {
-							found = append(found, lhs.Pos())
-						}
-					}
-				case *ast.UnaryExpr:
-					if n.Op == token.AND && stateField(n.X) {
-						found = append(found, n.Pos())
-					}
 				case *ast.CallExpr:
 					if info.Types[n.Fun].IsType() && types.Identical(info.TypeOf(n), outcome) {
 						found = append(found, n.Pos())
@@ -85,17 +72,19 @@ func failureWrites(files []*ast.File, info *types.Info, outcome types.Type, cons
 }
 
 func TestControllerFailuresUseFailureConstructor(t *testing.T) {
-	loaded, err := packages.Load(&packages.Config{Mode: packages.NeedName | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports}, "kedgr/internal/deploy")
-	if err != nil {
-		t.Fatal(err)
+	loaded := loadGuardPackages(t)
+	if _, ok := loaded["kedgr/cmd/kedgr"]; !ok {
+		t.Fatal("shared module loader missed kedgr/cmd/kedgr")
 	}
-	if packages.PrintErrors(loaded) != 0 || len(loaded) != 1 {
-		t.Fatal("load deploy package")
-	}
-	pkg := loaded[0]
-	outcome := pkg.Imports["kedgr/internal/state"].Types.Scope().Lookup("Outcome").Type()
-	for _, pos := range failureWrites(pkg.Syntax, pkg.TypesInfo, outcome, pkg.Types.Scope().Lookup("failedOutcomeAt")) {
-		t.Errorf("%s: construct failed outcomes through failedAt or failedOutcomeAt so every operation kind records its failed step", pkg.Fset.Position(pos))
+	deployPkg := loaded["kedgr/internal/deploy"]
+	statePkg := loaded["kedgr/internal/state"]
+	outcome := statePkg.Types.Scope().Lookup("Outcome").Type()
+	failedOutcomeAtObj := deployPkg.Types.Scope().Lookup("failedOutcomeAt")
+	for _, pkgPath := range slices.Sorted(maps.Keys(loaded)) {
+		pkg := loaded[pkgPath]
+		for _, pos := range failureWrites(pkg.Syntax, pkg.TypesInfo, outcome, failedOutcomeAtObj) {
+			t.Errorf("%s: construct failed outcomes through failedAt or failedOutcomeAt so every operation kind records its failed step", pkg.Fset.Position(pos))
+		}
 	}
 }
 
@@ -110,6 +99,10 @@ func TestFailureConstructorGuardDetectsBypasses(t *testing.T) {
 		{"assignment", `o := Outcome{}; o.State = "failed"; return o`, 1},
 		{"tuple assignment", `o := Outcome{}; o.State, o.Reason = "failed", ""; return o`, 1},
 		{"field address", `o := Outcome{}; p := &o.State; *p = "failed"; return o`, 1},
+		{"parenthesized field address", `o := Outcome{}; p := &(o.State); *p = "failed"; return o`, 1},
+		{"promoted embedded field", `type wrap struct { Outcome }; var w wrap; w.State = "failed"; return w.Outcome`, 1},
+		{"pointer alias", `type P = *Outcome; o := Outcome{}; var p P = &o; p.State = "failed"; return o`, 1},
+		{"range write", `states := []string{"failed"}; var out Outcome; for _, out.State = range states {}; return out`, 1},
 		{"conversion", `return Outcome(struct{State, Reason string}{State: "failed"})`, 1},
 		{"successful outcome", `return Outcome{State: "succeeded"}`, 0},
 	} {
@@ -119,12 +112,12 @@ func TestFailureConstructorGuardDetectsBypasses(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
+			info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
 			pkg, err := new(types.Config).Check("fixture", fset, []*ast.File{file}, info)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := len(failureWrites([]*ast.File{file}, info, pkg.Scope().Lookup("Outcome").Type(), nil)); got != tc.want {
+			if got := len(failureWrites([]*ast.File{file}, info, pkg.Scope().Lookup("Outcome").Type())); got != tc.want {
 				t.Fatalf("found %d unguarded writes, want %d", got, tc.want)
 			}
 		})

@@ -8,36 +8,23 @@ import (
 	"fmt"
 	"kedgr/internal/api"
 	"os"
-	"regexp"
 	"slices"
 	"sort"
 	"time"
 
-	"kedgr/internal/dockername"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
 
-// retainedVolumeMessage is the public refusal text when retained-volume cleanup cannot reach a recorded server.
-var retainedVolumeMessage = regexp.MustCompile(`^retained volume [a-zA-Z0-9][a-zA-Z0-9_.-]{0,127} remains on server [A-Za-z0-9][A-Za-z0-9._-]{0,252} and could not be reached$`)
-
-// retainedVolumeInUseMessage is the public refusal text when a planned owned retained volume stays in use (409).
-var retainedVolumeInUseMessage = regexp.MustCompile(`^volume [a-zA-Z0-9][a-zA-Z0-9_.-]{0,127} on [A-Za-z0-9][A-Za-z0-9._-]{0,252} is in use; stop what uses it and run the removal again$`)
-
 func refuseRetainedVolume(volume, server string) error {
-	if !dockername.Valid(volume) || !resolvedServer.MatchString(server) {
-		return errRemoveVolume
-	}
-	return Refusal("retained volume " + volume + " remains on server " + server + " and could not be reached")
+	return reason.RetainedVolumeUnreachable(volume, server)
 }
 
 func refuseVolumeInUse(volume, server string) error {
-	if !dockername.Valid(volume) || !resolvedServer.MatchString(server) {
-		return errRemoveVolume
-	}
-	return Refusal("volume " + volume + " on " + server + " is in use; stop what uses it and run the removal again")
+	return reason.RetainedVolumeInUse(volume, server)
 }
 
 func keptUnownedVolumeText(name, server string) string {
@@ -161,20 +148,20 @@ const (
 	composeDownKind   = "compose_down"
 )
 
-const (
-	errRemoveAdmin       Refusal = "removing an app requires administrator access"
-	errRemoveApp         Refusal = "app name required"
-	errRemoveConnector   Refusal = "use ingress apply without an ingress block to remove managed ingress"
-	errRemoveNotDeployed Refusal = "app is not deployed"
-	errRemoveInterrupted Refusal = "remove interrupted; run remove again"
-	errRemovePreflight   Refusal = "remove preflight failed"
-	errRemoveOwnership   Refusal = "bound service ownership changed"
-	errRemoveService     Refusal = "service removal failed"
-	errRemoveVolume      Refusal = "volume removal failed"
-	errRemoveCompose     Refusal = "compose down failed"
-	errRemoveState       Refusal = "app state removal failed"
-	errRemoveJournal     Refusal = "remove journal failed"
-	errDockerUnavailable Refusal = "Docker unavailable"
+var (
+	errRemoveAdmin       = reason.Fixed(reason.RemoveAdminRequired)
+	errRemoveApp         = reason.Fixed(reason.RemoveAppRequired)
+	errRemoveConnector   = reason.Fixed(reason.RemoveConnectorUseIngress)
+	errRemoveNotDeployed = reason.Fixed(reason.AppNotDeployed)
+	errRemoveInterrupted = reason.Fixed(reason.RemoveInterrupted)
+	errRemoveService     = reason.Fixed(reason.RemoveServiceFailed)
+	errRemoveVolume      = reason.Fixed(reason.RemoveVolumeFailed)
+	errRemoveCompose     = reason.Fixed(reason.RemoveComposeFailed)
+	errRemoveState       = reason.Fixed(reason.RemoveStateFailed)
+	errRemoveJournal     = reason.Fixed(reason.RemoveJournalFailed)
+	errDockerUnavailable = reason.Fixed(reason.DockerUnavailable)
+	errRemovePreflight   = reason.Fixed(reason.RemovePreflightFailed)
+	errRemoveOwnership   = reason.Fixed(reason.BoundServiceOwnershipChanged)
 )
 
 // Waits of a removal. They are variables so tests can shorten them.
@@ -234,9 +221,37 @@ type retainedComposeTarget struct {
 	unownedRows []state.RetainedData
 }
 
+// planBlocker is one ordered entry of a removal or destroy plan's blockers: either a typed refusal
+// or preview-only conflict text. Displayed plan.Blockers is derived from this single list so
+// dry-run output and blocked events stay identical while preview text never becomes a terminal
+// failure reason.
+type planBlocker struct {
+	typed   reason.Reason
+	preview string
+}
+
+func (b planBlocker) text() string {
+	if !b.typed.IsZero() {
+		return b.typed.Text()
+	}
+	return b.preview
+}
+
+func blockerDisplayTexts(blockers []planBlocker) []string {
+	if len(blockers) == 0 {
+		return nil
+	}
+	out := make([]string, len(blockers))
+	for i, b := range blockers {
+		out[i] = b.text()
+	}
+	return out
+}
+
 // removal is everything a removal needs to know, read once: the plan, and what the run acts on.
 type removal struct {
 	plan            RemovePlan
+	blockers        []planBlocker
 	gone            bool // the app has no applied release and was deployed once, so it is already removed
 	retainedOnly    bool // the app is already removed (gone), has retained_data, and req.Volumes is set
 	app             manifest.App
@@ -255,6 +270,21 @@ type removal struct {
 type liveBinding struct {
 	b    state.Binding
 	live engine.ServiceSnapshot
+}
+
+func (r *removal) addBlocker(b reason.Reason) {
+	r.blockers = append(r.blockers, planBlocker{typed: b})
+}
+
+func (r *removal) addPreviewConflicts(conflicts []string) {
+	for _, text := range conflicts {
+		r.blockers = append(r.blockers, planBlocker{preview: text})
+	}
+}
+
+func (r *removal) compactBlockers() {
+	r.blockers = slices.Compact(r.blockers)
+	r.plan.Blockers = blockerDisplayTexts(r.blockers)
 }
 
 // removeCheck is what a removal decides from state alone: the caller is an administrator, the app is not the connector,
@@ -313,7 +343,7 @@ func (c *Controller) removalFor(ctx context.Context, actor Actor, req Request) (
 		if err := c.planRetainedCleanup(ctx, r, retained); err != nil {
 			return nil, err
 		}
-		r.plan.Blockers = slices.Compact(r.plan.Blockers)
+		r.compactBlockers()
 		return r, nil
 	}
 	if json.Unmarshal(rel.Manifest, &r.m) != nil {
@@ -338,7 +368,7 @@ func (c *Controller) removalFor(ctx context.Context, actor Actor, req Request) (
 	if err = c.planRemovalRoutes(ctx, req.App, r); err != nil {
 		return nil, err
 	}
-	r.plan.Blockers = slices.Compact(r.plan.Blockers)
+	r.compactBlockers()
 	return r, nil
 }
 
@@ -361,7 +391,7 @@ func (c *Controller) removalImage(ctx context.Context, req Request, r *removal) 
 				return errors.New("bound service unavailable")
 			}
 			if !gone {
-				r.plan.Blockers = append(r.plan.Blockers, string(errRemoveOwnership))
+				r.addBlocker(errRemoveOwnership)
 			}
 			continue
 		}
@@ -369,7 +399,7 @@ func (c *Controller) removalImage(ctx context.Context, req Request, r *removal) 
 			return errors.New("bound service unavailable")
 		}
 		if live.ID != b.ServiceID || !ownedBinding(live.Spec, r.m.Project, c.Environment, b) {
-			r.plan.Blockers = append(r.plan.Blockers, string(errRemoveOwnership))
+			r.addBlocker(errRemoveOwnership)
 			continue
 		}
 		r.live = append(r.live, liveBinding{b: b, live: live})
@@ -410,14 +440,13 @@ func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *remov
 		var work ingressWork
 		if work, err = sy.plan(ctx, nil, ownedBy(app), false); err == nil {
 			r.plan.Ingress = work.Plan.Changes
-			r.plan.Blockers = append(r.plan.Blockers, work.Plan.Conflicts...)
+			r.addPreviewConflicts(work.Plan.Conflicts)
 			r.plan.Notes, r.plan.AccessDigest = work.Plan.Notes, work.Plan.AccessDigest
 		}
 	}
-	var refusal Refusal
-	if errors.As(err, &refusal) {
+	if rErr, ok := reason.From(err); ok {
 		// A route that Cloudflare cannot be asked about stops the removal before anything changes.
-		r.plan.Blockers = append(r.plan.Blockers, string(refusal))
+		r.addBlocker(rErr)
 		return nil
 	}
 	return err
@@ -456,7 +485,7 @@ func (c *Controller) removalCompose(ctx context.Context, actor Actor, req Reques
 		return err
 	}
 	if r.app.Stateful && (!req.AllowRecreate || !actor.Admin) {
-		r.plan.Blockers = append(r.plan.Blockers, fmt.Sprintf("removing stateful app %s needs --allow-recreate", req.App))
+		r.addBlocker(reason.StatefulRemovalNeedsFlag(req.App))
 	}
 	// The project runs on its app's server, which removes it (4d). The handoff stays on the agent's server (plan 2.7).
 	site, err := c.composeOn(ctx, r.m, req.App)
@@ -716,13 +745,35 @@ func (c *Controller) planRemove(ctx context.Context, actor Actor, req Request) (
 	return Plan{App: req.App, Roles: []string{}, Remove: &r.plan}, nil
 }
 
-// removeFailure is the outcome of a removal that stopped: a refusal keeps its text, anything else gets fallback.
-func removeFailure(step failureStep, err error, fallback Refusal) state.Outcome {
-	var r Refusal
-	if errors.As(err, &r) {
-		return failedAt(step, string(r))
+// removeFailure is the outcome of a removal that stopped: a typed refusal keeps its identity, anything else gets fallback.
+func removeFailure(step failureStep, err, fallback error) state.Outcome {
+	for _, candidate := range []error{err, fallback} {
+		if r, ok := reason.From(candidate); ok {
+			return failedAt(step, r)
+		}
 	}
-	return failedAt(step, string(fallback))
+	return failedAt(step, reason.Fixed(reason.OperationFailed))
+}
+
+// blockedOutcome handles removal and destroy blockers without reparsing displayed plan.Blockers text.
+// Every blocker in the single ordered list emits a blocked event in plan order. The first typed
+// refusal supplies the terminal outcome; preview-only conflicts fall back to the fixed preflight
+// category rather than promoting formatted conflict text to a verified reason.
+func (c *Controller) blockedOutcome(ctx context.Context, opID string, step failureStep, blockers []planBlocker, fallback reason.Reason) (state.Outcome, bool) {
+	if len(blockers) == 0 {
+		return state.Outcome{}, false
+	}
+	var firstTyped reason.Reason
+	for _, b := range blockers {
+		_ = c.Store.AppendEvent(ctx, opID, state.Event{Kind: "blocked", Data: reasonTextEvent(b.text())}) //nolint:errcheck // The first blocker determines the refusal.
+		if firstTyped.IsZero() && !b.typed.IsZero() {
+			firstTyped = b.typed
+		}
+	}
+	if !firstTyped.IsZero() {
+		return failedAt(step, firstTyped), true
+	}
+	return failedAt(step, fallback), true
 }
 
 // runRemove deletes what Kedgr created for an app. Its routes and records go first, so nothing is sent to services that
@@ -740,11 +791,8 @@ func (c *Controller) runRemove(ctx context.Context, op state.Operation, actor Ac
 	if err != nil {
 		return removeFailure(stepRemoveCheck, err, errRemovePreflight)
 	}
-	for _, blocker := range r.plan.Blockers {
-		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonEvent(blocker)}) //nolint:errcheck // The first blocker determines the refusal.
-	}
-	if len(r.plan.Blockers) > 0 {
-		return removeFailure(stepRemoveBlockers, Refusal(r.plan.Blockers[0]), errRemovePreflight)
+	if out, blocked := c.blockedOutcome(ctx, op.ID, stepRemoveBlockers, r.blockers, errRemovePreflight); blocked {
+		return out
 	}
 	if r.gone {
 		if r.retainedOnly {
@@ -773,7 +821,7 @@ func (c *Controller) runRemove(ctx context.Context, op state.Operation, actor Ac
 			claims = append(claims, state.Claim{Kind: state.ClaimComposeProject, Name: project})
 			prior, err := c.composeRemovalTargets(ctx, project, req.Volumes)
 			if err != nil {
-				return failedAt(stepRemoveComposeTargets, string(errRemoveState))
+				return failedAt(stepRemoveComposeTargets, errRemoveState)
 			}
 			claims = append(claims, prior...)
 		}
@@ -842,7 +890,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 	}
 	if len(r.routes) > 0 || r.access {
 		if err := c.removeRoutes(ctx, opID, req.App, step); err != nil {
-			return failedAt(stepRemovePublish, ingressFailure(err, errIngressPublish))
+			return failedAt(stepRemovePublish, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 		}
 	}
 	var kept, cleared []state.RetainedData
@@ -892,7 +940,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 		}
 		prior, err := c.composeRemovalTargets(ctx, r.plan.Project, req.Volumes)
 		if err != nil {
-			return failedAt(stepRemoveComposeTargets, string(errRemoveState))
+			return failedAt(stepRemoveComposeTargets, errRemoveState)
 		}
 		c.settle(ctx, prior)
 		step("brought down Compose project " + r.plan.Project)
@@ -975,7 +1023,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 	if r.plan.Kind == "image" {
 		bindings, err := c.Store.Bindings(ctx, req.App)
 		if err != nil {
-			return failedAt(stepRemoveRetained, string(errRemoveState))
+			return failedAt(stepRemoveRetained, errRemoveState)
 		}
 		var claims []state.Claim
 		for _, b := range bindings {
@@ -990,7 +1038,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 			} else {
 				held, err := c.Store.Claims(ctx)
 				if err != nil {
-					return failedAt(stepRemoveRetained, string(errRemoveState))
+					return failedAt(stepRemoveRetained, errRemoveState)
 				}
 				var volumes []state.Claim
 				for _, name := range declared {
@@ -1012,10 +1060,10 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 		c.settle(ctx, claims)
 	}
 	if err := c.Store.ForgetIngressRoutes(ctx, opID, req.App); err != nil {
-		return failedAt(stepRemoveRecording, string(errRemoveState))
+		return failedAt(stepRemoveRecording, errRemoveState)
 	}
 	if err := c.Store.ForgetAppRetaining(ctx, opID, req.App, kept, cleared); err != nil {
-		return failedAt(stepRemoveRecording, string(errRemoveState))
+		return failedAt(stepRemoveRecording, errRemoveState)
 	}
 	return state.Outcome{State: "succeeded"}
 }
@@ -1077,7 +1125,7 @@ func (c *Controller) removeRetainedVolumes(ctx context.Context, opID string, req
 		}
 	}
 	if err := c.Store.ForgetAppRetaining(ctx, opID, req.App, kept, cleared); err != nil {
-		return failedAt(stepRemoveRetained, string(errRemoveState))
+		return failedAt(stepRemoveRetained, errRemoveState)
 	}
 	if inUseErr != nil {
 		return removeFailure(stepRemoveVolume, inUseErr, errRemoveVolume)
@@ -1281,9 +1329,8 @@ func (c *Controller) removeProjectVolumes(ctx context.Context, opID string, site
 		if err := c.Store.MarkStep(ctx, opID, ordinal, "finished", receipt(false)); err != nil {
 			return nil, errRemoveJournal
 		}
-		var refusal Refusal
-		if errors.As(err, &refusal) {
-			return nil, err
+		if r, ok := reason.From(err); ok {
+			return nil, r
 		}
 		return nil, errRemoveCompose
 	}
@@ -1456,5 +1503,5 @@ func (c *Controller) recoverRemove(ctx context.Context, op state.Operation, inte
 	if op.Kind == "destroy" {
 		interrupted = errDestroyInterrupted
 	}
-	return c.finishRecovery(ctx, op, state.Outcome{State: "interrupted", Err: string(interrupted)})
+	return c.finishRecovery(ctx, op, interruptedOutcome(interrupted, state.Outcome{}))
 }

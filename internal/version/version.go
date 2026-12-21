@@ -28,6 +28,9 @@ func IsRelease(v string) bool { return strings.HasPrefix(v, "v") && v != "dev" }
 // build-metadata suffix (+...) that semver ignores for precedence.
 var releasePattern = regexp.MustCompile(`^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$`)
 
+// ValidRelease reports whether s matches the release version grammar (including optional build metadata).
+func ValidRelease(s string) bool { return releasePattern.MatchString(s) }
+
 // Compare compares two release versions, such as "v0.9.0", "0.9.0" or "v1.0.0-rc.1", by semantic versioning: the numbers of
 // the core in turn, then a pre-release before its release. Pre-release identifiers compare as numbers when both are numbers,
 // and as text otherwise. ok is false when either is not a release version, including "dev" and "dev (abc1234)"; the

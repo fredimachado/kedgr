@@ -75,7 +75,7 @@ func TestDriftCheckIsUnknownWhileAnOperationRunsOnTheApp(t *testing.T) {
 	if got := driftResult(ctx, s, drift, "api"); got.State != monitor.Unknown || asked {
 		t.Fatalf("during the operation: %+v, asked %v", got, asked)
 	}
-	if err = s.Finish(ctx, op.ID, state.Outcome{State: "failed", Err: "x"}); err != nil {
+	if err = s.Finish(ctx, op.ID, state.Outcome{State: "failed"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := driftResult(ctx, s, drift, "api"); got.State != monitor.Warning {

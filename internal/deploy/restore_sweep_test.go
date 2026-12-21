@@ -46,11 +46,11 @@ func TestRestoreRecoverySweepsEveryServer(t *testing.T) {
 		want     string
 		removedB []string
 	}{
-		{name: "b answers", want: string(errRestoreCleaned), removedB: []string{"helper-b"}},
-		{name: "the volume is on b", volumeOn: "b", want: string(errRestoreInterrupted), removedB: []string{"helper-b"}},
+		{name: "b answers", want: errRestoreCleaned.Text(), removedB: []string{"helper-b"}},
+		{name: "the volume is on b", volumeOn: "b", want: errRestoreInterrupted.Text(), removedB: []string{"helper-b"}},
 		// a is swept first: a server found not clean does not stop the sweep of the others.
-		{name: "the volume is on a", volumeOn: "a", want: string(errRestoreInterrupted), removedB: []string{"helper-b"}},
-		{name: "b unreachable", down: true, want: string(errRestoreInterrupted)},
+		{name: "the volume is on a", volumeOn: "a", want: errRestoreInterrupted.Text(), removedB: []string{"helper-b"}},
+		{name: "b unreachable", down: true, want: errRestoreInterrupted.Text()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := &restoreDocker{positiveEngine: &positiveEngine{}, volumes: map[string]map[string]string{}, containers: []engine.InventoryContainer{helper("helper-a")}}

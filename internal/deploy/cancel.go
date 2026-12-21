@@ -9,6 +9,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/logctx"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -200,14 +201,26 @@ func conclude(ctx context.Context, o state.Outcome) state.Outcome {
 		r.sealed = true
 		return o
 	}
+	exp := reason.CancelledBy(r.by)
 	if o.State == "succeeded" {
-		o.Release, o.Settings, o.Protected, o.Event = nil, nil, false, nil
-		o = failedOutcomeAt(stepOperationCancellation, errCancelled, o)
+		o.Release, o.Settings, o.Protected, o.Event, o.Public = nil, nil, false, nil, reason.Record{}
+		return failedOutcomeAt(stepOperationCancellation, reason.Fixed(reason.OperationCancelled), withEvidence(o, exp))
 	}
-	if o.State == "failed" || o.State == "rolled_back" {
-		o.Err = errCancelled
+	if o.State == "failed" {
+		o.Public = reason.Record{}
+		return failedOutcomeAt(stepOperationCancellation, reason.Fixed(reason.OperationCancelled), withEvidence(o, exp))
 	}
-	o.Reason = (&Cancelled{By: r.by}).Error()
+	cat := o.Public.Category()
+	if o.State == "rolled_back" {
+		cat = reason.Fixed(reason.OperationCancelled)
+	}
+	if exp.Evidence() {
+		if rec := reason.RecordOf(cat, exp); !rec.IsZero() {
+			o.Public = rec
+		}
+	} else if !cat.IsZero() {
+		o.Public = reason.RecordOf(cat, reason.Reason{})
+	}
 	return o
 }
 

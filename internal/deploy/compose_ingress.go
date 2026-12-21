@@ -7,15 +7,16 @@ import (
 
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
-const (
-	errComposeHostnameService  Refusal = "published Compose service is not defined"
-	errComposeHostnameReplicas Refusal = "published Compose service must have at least one replica"
-	errComposeHostnameNetwork  Refusal = "published Compose service must join the shared network"
-	errComposeHostnameTarget   Refusal = "published Compose service has no usable running container on the shared network"
-	errComposeHostnameName     Refusal = "published Compose service has an invalid container name"
+var (
+	errComposeHostnameService  = reason.Fixed(reason.ComposeHostnameService)
+	errComposeHostnameReplicas = reason.Fixed(reason.ComposeHostnameReplicas)
+	errComposeHostnameNetwork  = reason.Fixed(reason.ComposeHostnameNetwork)
+	errComposeHostnameTarget   = reason.Fixed(reason.ComposeHostnameTarget)
+	errComposeHostnameName     = reason.Fixed(reason.ComposeHostnameName)
 )
 
 // ComposeTarget returns the record of a non-one-off container of service, preferring running containers.
@@ -191,7 +192,7 @@ func (c *Controller) finishComposePublish(ctx context.Context, opID string, req 
 		err = c.publishIngress(ctx, opID, ing, req.ReplaceExisting)
 	}
 	if err != nil {
-		out = failedOutcomeAt(stepComposePublish, ingressFailure(err, errIngressPublish), out)
+		out = failedOutcomeAt(stepComposePublish, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)), out)
 		return out
 	}
 	c.verifyComposeHostnames(ctx, opID, app)

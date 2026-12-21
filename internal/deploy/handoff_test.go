@@ -502,7 +502,7 @@ func TestParkFailedMidwayKeepsAppList(t *testing.T) {
 	f := newParkFixture(t)
 	want := f.wantApps()
 	f.docker.failVolumes = true
-	if op := f.park("park"); op.State != "failed" || op.Err != string(errParkVolumes) {
+	if op := f.park("park"); op.State != "failed" || op.Err != errParkVolumes.Text() {
 		t.Fatalf("park %s: %s, want it to fail reading volumes", op.State, op.Err)
 	}
 	if got := f.recorded(); !sameApps(got, want) {
@@ -823,7 +823,7 @@ func TestParkFailsWhileContainersRun(t *testing.T) {
 					t.Fatal(err)
 				}
 				started := time.Now()
-				if out := c.runPark(t.Context()); out.State != "failed" || out.Err != "containers of the environment are still running" {
+				if out := c.runPark(t.Context()); out.State != "failed" || out.Public.Category().Text() != "containers of the environment are still running" {
 					t.Fatalf("park = %+v, want it to fail on the running container", out)
 				}
 				if waited := time.Since(started); waited != containersGoneWait {
@@ -859,7 +859,7 @@ func TestParkFailsAtOnceWhenDockerCannotListContainers(t *testing.T) {
 			t.Fatal(err)
 		}
 		started := time.Now()
-		if out := c.runPark(t.Context()); out.State != "failed" || out.Err != "containers of the environment are still running" {
+		if out := c.runPark(t.Context()); out.State != "failed" || out.Public.Category().Text() != "containers of the environment are still running" {
 			t.Fatalf("park = %+v, want it to fail", out)
 		}
 		if waited := time.Since(started); waited != 0 {

@@ -277,7 +277,7 @@ func TestCloudflareManagedDNS403RequestsReconnect(t *testing.T) {
 
 		m := customHostIngressManifest(t, ingressAccount, "api.example.com", false)
 		seedDeployed(t, f.store, "api", apiBinding())
-		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "dns-503-outage", Kind: "ingress", Manifest: m}}); op.State != "failed" || op.Err != string(errCloudflareUnavailable) {
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "dns-503-outage", Kind: "ingress", Manifest: m}}); op.State != "failed" || op.Err != errCloudflareUnavailable.Text() {
 			t.Fatalf("managed DNS 503 = %s %q, want %q", op.State, op.Err, errCloudflareUnavailable)
 		}
 	})
@@ -288,7 +288,7 @@ func TestCloudflareManagedDNS403RequestsReconnect(t *testing.T) {
 
 		m := customHostIngressManifest(t, ingressAccount, "api.example.com", false)
 		seedDeployed(t, f.store, "api", apiBinding())
-		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "manual-dns-403", Kind: "ingress", Manifest: m}}); op.State != "failed" || op.Err != string(errCloudflareUnavailable) {
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "manual-dns-403", Kind: "ingress", Manifest: m}}); op.State != "failed" || op.Err != errCloudflareUnavailable.Text() {
 			t.Fatalf("manual DNS 403 = %s %q, want %q", op.State, op.Err, errCloudflareUnavailable)
 		}
 	})
@@ -535,7 +535,7 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 				},
 				method:  "POST",
 				path:    "identity_providers",
-				wantErr: string(errManagedAccessOrganizationsPermission),
+				wantErr: errManagedAccessOrganizationsPermission.Text(),
 			},
 			{
 				name: "POST policies 403",
@@ -544,7 +544,7 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 				},
 				method:  "POST",
 				path:    "policies",
-				wantErr: string(errManagedAccessAppsPermission),
+				wantErr: errManagedAccessAppsPermission.Text(),
 			},
 			{
 				name: "POST apps 403",
@@ -553,7 +553,7 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 				},
 				method:  "POST",
 				path:    "apps",
-				wantErr: string(errManagedAccessAppsPermission),
+				wantErr: errManagedAccessAppsPermission.Text(),
 			},
 			{
 				name: "PUT policies 403 on narrowing",
@@ -565,7 +565,7 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 				},
 				method:  "PUT",
 				path:    "policies/",
-				wantErr: string(errManagedAccessAppsPermission),
+				wantErr: errManagedAccessAppsPermission.Text(),
 			},
 			{
 				name: "POST revoke_tokens 403 on narrowing",
@@ -577,7 +577,7 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 				},
 				method:  "POST",
 				path:    "apps/",
-				wantErr: string(errManagedAccessAppsPermission),
+				wantErr: errManagedAccessAppsPermission.Text(),
 			},
 		}
 
@@ -642,11 +642,11 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 				Commit:    "post-barrier-sha",
 				Manifest:  protM,
 			}})
-			if op.State != "failed" || op.Err != string(errManagedAccessAppsPermission) || !PublicMessage(op.Err) {
+			if op.State != "failed" || op.Err != errManagedAccessAppsPermission.Text() || !PublicMessage(op.Err) {
 				t.Fatalf("protected deploy = %s %q, want %q", op.State, op.Err, errManagedAccessAppsPermission)
 			}
 			storedOp, err := f.store.Operation(ctx, op.ID)
-			if err != nil || storedOp.State != "failed" || storedOp.Err != string(errManagedAccessAppsPermission) || storedOp.SchemaBefore != "v1" || storedOp.SchemaAfter != "v1" {
+			if err != nil || storedOp.State != "failed" || storedOp.Err != errManagedAccessAppsPermission.Text() || storedOp.SchemaBefore != "v1" || storedOp.SchemaAfter != "v1" {
 				t.Fatalf("persisted operation = %+v err=%v", storedOp, err)
 			}
 			if _, err := f.store.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {
@@ -701,11 +701,11 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 			req := p.req("compose-prot-denied")
 			req.Commit = "compose-post-barrier-sha"
 			op := p.runOn(req)
-			if op.State != "failed" || op.Err != string(errManagedAccessAppsPermission) || !PublicMessage(op.Err) {
+			if op.State != "failed" || op.Err != errManagedAccessAppsPermission.Text() || !PublicMessage(op.Err) {
 				t.Fatalf("Compose deploy = %s %q, want %q", op.State, op.Err, errManagedAccessAppsPermission)
 			}
 			storedOp, err := p.store.Operation(ctx, op.ID)
-			if err != nil || storedOp.State != "failed" || storedOp.Err != string(errManagedAccessAppsPermission) {
+			if err != nil || storedOp.State != "failed" || storedOp.Err != errManagedAccessAppsPermission.Text() {
 				t.Fatalf("persisted Compose operation = %+v err=%v", storedOp, err)
 			}
 			if _, err := p.store.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {
@@ -745,11 +745,11 @@ func TestCloudflareManagedTokenCannotPublishWithoutProtection(t *testing.T) {
 
 			f.cf.FailRequests("POST", prefix+"policies", http.StatusForbidden)
 			op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "first-apply-denied", Kind: "ingress", Manifest: protM}})
-			if op.State != "failed" || op.Err != string(errManagedAccessAppsPermission) || !PublicMessage(op.Err) {
+			if op.State != "failed" || op.Err != errManagedAccessAppsPermission.Text() || !PublicMessage(op.Err) {
 				t.Fatalf("first ingress apply = %s %q, want %q", op.State, op.Err, errManagedAccessAppsPermission)
 			}
 			storedOp, err := f.store.Operation(ctx, op.ID)
-			if err != nil || storedOp.State != "failed" || storedOp.Err != string(errManagedAccessAppsPermission) {
+			if err != nil || storedOp.State != "failed" || storedOp.Err != errManagedAccessAppsPermission.Text() {
 				t.Fatalf("persisted ingress operation = %+v err=%v", storedOp, err)
 			}
 			if _, err := f.store.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {

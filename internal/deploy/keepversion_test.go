@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"kedgr/internal/api"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -65,27 +66,27 @@ func TestKeepVersionRefusals(t *testing.T) {
 	ctx := context.Background()
 	actor := Actor{ID: "admin", Admin: true}
 	for _, tc := range []struct {
-		name string
-		req  Request
-		want string
+		name     string
+		req      Request
+		want     string
+		wantCode reason.Code
 	}{
-		{"never deployed", Request{DeployRequest: api.DeployRequest{RequestID: "a", App: "web", KeepVersion: true, Manifest: dockerManifest(nil)}}, "app web is not deployed yet: give --version web=REF"},
-		{"with a version", Request{DeployRequest: api.DeployRequest{RequestID: "b", App: "web", KeepVersion: true, Version: "v1", Manifest: dockerManifest(nil)}}, "keep_version and version are exclusive"},
-		{"compose app", Request{DeployRequest: api.DeployRequest{RequestID: "c", App: "db", KeepVersion: true, Manifest: composeApp(false), ComposeFile: "services: {}\n"}}, "keep_version applies to an image app"},
-		{"other kind", Request{DeployRequest: api.DeployRequest{RequestID: "d", App: "web", Kind: "restart", KeepVersion: true, Manifest: dockerManifest(nil)}}, "keep_version applies to a deploy"},
-		{"adoption", Request{DeployRequest: api.DeployRequest{RequestID: "e", App: "web", Adopt: true, KeepVersion: true, Manifest: dockerManifest(nil)}}, "keep_version applies to a deploy"},
-		{"keep_digest alone", Request{DeployRequest: api.DeployRequest{RequestID: "f", App: "web", KeepDigest: keepDigest("a"), Manifest: dockerManifest(nil)}}, "keep_digest applies with keep_version"},
+		{"never deployed", Request{DeployRequest: api.DeployRequest{RequestID: "a", App: "web", KeepVersion: true, Manifest: dockerManifest(nil)}}, "app web is not deployed yet: give --version web=REF", reason.DeployKeepNotDeployed},
+		{"with a version", Request{DeployRequest: api.DeployRequest{RequestID: "b", App: "web", KeepVersion: true, Version: "v1", Manifest: dockerManifest(nil)}}, "keep_version and version are exclusive", reason.KeepVersionExclude},
+		{"compose app", Request{DeployRequest: api.DeployRequest{RequestID: "c", App: "db", KeepVersion: true, Manifest: composeApp(false), ComposeFile: "services: {}\n"}}, "keep_version applies to an image app", reason.KeepVersionImage},
+		{"other kind", Request{DeployRequest: api.DeployRequest{RequestID: "d", App: "web", Kind: "restart", KeepVersion: true, Manifest: dockerManifest(nil)}}, "keep_version applies to a deploy", reason.KeepVersionKind},
+		{"adoption", Request{DeployRequest: api.DeployRequest{RequestID: "e", App: "web", Adopt: true, KeepVersion: true, Manifest: dockerManifest(nil)}}, "keep_version applies to a deploy", reason.KeepVersionKind},
+		{"keep_digest alone", Request{DeployRequest: api.DeployRequest{RequestID: "f", App: "web", KeepDigest: keepDigest("a"), Manifest: dockerManifest(nil)}}, "keep_digest applies with keep_version", reason.KeepDigestAlone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var refusal Refusal
 			_, _, err := admit(t, c, ctx, actor, tc.req)
-			if !errors.As(err, &refusal) || string(refusal) != tc.want {
-				t.Fatalf("Admit error %v, want %q", err, tc.want)
+			if r, ok := reason.From(err); !ok || r.Text() != tc.want || r.Code() != tc.wantCode {
+				t.Fatalf("Admit error %v (reason %+v, %v), want %q (%q)", err, r, ok, tc.want, tc.wantCode)
 			}
 			tc.req.DryRun = true
 			_, err = c.Plan(ctx, actor, tc.req)
-			if !errors.As(err, &refusal) || string(refusal) != tc.want {
-				t.Fatalf("Plan error %v, want %q", err, tc.want)
+			if r, ok := reason.From(err); !ok || r.Text() != tc.want || r.Code() != tc.wantCode {
+				t.Fatalf("Plan error %v (reason %+v, %v), want %q (%q)", err, r, ok, tc.want, tc.wantCode)
 			}
 		})
 	}
@@ -188,13 +189,16 @@ func TestKeepVersionRefusesADigestThatChanged(t *testing.T) {
 	}
 	seen := "example/web@" + keepDigest("a")
 	req := Request{DeployRequest: api.DeployRequest{RequestID: "keep", App: "web", KeepVersion: true, KeepDigest: seen, Manifest: m}}
-	var refusal Refusal
-	if _, _, err = admit(t, c, context.Background(), Actor{ID: "admin"}, req); !errors.As(err, &refusal) || string(refusal) != keepDigestChanged {
-		t.Fatalf("Admit error %v, want %q", err, keepDigestChanged)
+	if _, _, err = admit(t, c, context.Background(), Actor{ID: "admin"}, req); err == nil {
+		t.Fatalf("Admit succeeded, want %q", keepDigestChanged)
+	} else if r, ok := reason.From(err); !ok || r.Text() != keepDigestChanged || r.Code() != reason.DeployKeepChanged {
+		t.Fatalf("Admit error %v (reason %+v, %v), want %q (%q)", err, r, ok, keepDigestChanged, reason.DeployKeepChanged)
 	}
 	req.DryRun = true
-	if _, err = c.Plan(context.Background(), Actor{ID: "admin"}, req); !errors.As(err, &refusal) || string(refusal) != keepDigestChanged {
-		t.Fatalf("Plan error %v, want %q", err, keepDigestChanged)
+	if _, err = c.Plan(context.Background(), Actor{ID: "admin"}, req); err == nil {
+		t.Fatalf("Plan succeeded, want %q", keepDigestChanged)
+	} else if r, ok := reason.From(err); !ok || r.Text() != keepDigestChanged || r.Code() != reason.DeployKeepChanged {
+		t.Fatalf("Plan error %v (reason %+v, %v), want %q (%q)", err, r, ok, keepDigestChanged, reason.DeployKeepChanged)
 	}
 	if after, err := s.Applied(context.Background(), "web"); err != nil || after.ID != applied.ID {
 		t.Fatalf("a release was recorded: %+v: %v", after, err)
@@ -215,8 +219,11 @@ func TestKeepVersionRefusesAtExecuteWhenTheAppChangedAfterStart(t *testing.T) {
 	c := &Controller{Engine: engine9, Hosts: hostOf(engine9), Store: s, Environment: "test"}
 	c.execute(context.Background(), op, Actor{ID: "admin"}, Request{DeployRequest: api.DeployRequest{RequestID: "keep", App: "web", KeepVersion: true, KeepDigest: keepDigest("a"), Manifest: dockerManifest(nil)}})
 	got, err := s.Operation(context.Background(), op.ID)
-	if err != nil || got.State != "failed" || got.Err != keepDigestChanged {
-		t.Fatalf("operation %+v: %v", got, err)
+	if err != nil || got.State != "failed" || got.Err != keepDigestChanged || got.Reason != keepDigestChanged {
+		t.Fatalf("operation %+v: %v (want err and reason %q)", got, err, keepDigestChanged)
+	}
+	if got.Public.Category().Code() != reason.DeployKeepChanged || got.Public.Reason().Code() != reason.DeployKeepChanged {
+		t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.DeployKeepChanged, reason.DeployKeepChanged)
 	}
 	if !PublicMessage(got.Err) {
 		t.Fatalf("%q would not be shown to a client", got.Err)

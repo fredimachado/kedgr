@@ -330,8 +330,9 @@ const (
 
 // Rollout and command settings. A setting left out takes its default, which stored manifests show.
 const (
-	defaultStartAttempts  = 3
-	maxStartAttempts      = 10
+	defaultStartAttempts = 3
+	// MaxStartAttempts is the maximum start_attempts accepted in a manifest.
+	MaxStartAttempts      = 10
 	defaultCommandTimeout = "5m"
 	minCommandTimeout     = time.Second
 	maxCommandTimeout     = 24 * time.Hour
@@ -478,6 +479,10 @@ type Telemetry struct {
 }
 
 var identifier = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+
+// ValidIdentifier reports whether s matches the manifest identifier grammar (app, role, backup, destination names).
+func ValidIdentifier(s string) bool { return identifier.MatchString(s) }
+
 var hostnamePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
 
 // envName is a name that ${NAME} can refer to, either a secret or a variable a Compose file reads.
@@ -671,6 +676,9 @@ func checkNode(n *yaml.Node, depth int, path string, removal bool, p *Problems) 
 // minVersionPattern is a release version as min_version takes it: a version such as 0.9.0, with an optional "v" and an optional
 // pre-release.
 var minVersionPattern = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
+
+// ValidMinVersion reports whether s matches the manifest min_version grammar.
+func ValidMinVersion(s string) bool { return minVersionPattern.MatchString(s) }
 
 // TooOld is the error of a manifest whose min_version is above the running release: Need is the oldest release the manifest
 // works with, and Have is the running one.

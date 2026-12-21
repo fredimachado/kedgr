@@ -36,7 +36,7 @@ func TestComposeFailureReportsUnwrittenReceipt(t *testing.T) {
 	c, _ := composeControllerWithStore(t, runner, newComposeDocker(), s)
 	refuseFinishedReceipt(t, dir, "compose")
 	op := admitAndDrain(t, c, composeReq("receipt-failure", composeFileOne, composeApp(false)))
-	if op.State != "failed" || op.Err != string(errComposeJournal) {
+	if op.State != "failed" || op.Err != errComposeJournal.Text() {
 		t.Fatalf("operation %s %q, want journal failure", op.State, op.Err)
 	}
 	steps, err := s.Intents(context.Background(), op.ID)
@@ -132,7 +132,7 @@ func TestRestoreFailureReportsUnwrittenReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if op.State != "failed" || op.Err != string(errRestoreJournal) {
+	if op.State != "failed" || op.Err != errRestoreJournal.Text() {
 		t.Fatalf("operation %s %q, want journal failure", op.State, op.Err)
 	}
 	steps, err := s.Intents(ctx, op.ID)
@@ -171,7 +171,7 @@ func TestRestoreCommandFailureReportsUnwrittenReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if op.State != "failed" || op.Err != string(errRestoreJournal) {
+	if op.State != "failed" || op.Err != errRestoreJournal.Text() {
 		t.Fatalf("operation %s %q, want journal failure", op.State, op.Err)
 	}
 	steps, err := s.Intents(ctx, op.ID)
@@ -241,7 +241,7 @@ func TestSuccessfulComposeDownReportsUnwrittenReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	op, err := s.Operation(ctx, started.ID)
-	if err != nil || op.State != "failed" || op.Err != string(errRemoveJournal) {
+	if err != nil || op.State != "failed" || op.Err != errRemoveJournal.Text() {
 		t.Fatalf("operation: %+v, %v", op, err)
 	}
 	if len(downRuns(runner)) != 1 {

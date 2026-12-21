@@ -14,10 +14,9 @@ import (
 	"github.com/distribution/reference"
 	digest "github.com/opencontainers/go-digest"
 	"kedgr/internal/api"
-	"kedgr/internal/dockername"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
-	"kedgr/internal/registrycheck"
+	"kedgr/internal/reason"
 )
 
 // resolveImageTimeout bounds a registry tag lookup inside the agent. Dry-run and approval
@@ -168,6 +167,11 @@ func (c *Controller) prepare(ctx context.Context, req Request, image string) (re
 		return Plan{}, err
 	}
 	check = "deployment workload secrets"
+	if c.planHook != nil {
+		if err := c.planHook(ctx, req); err != nil {
+			return Plan{}, err
+		}
+	}
 	for _, name := range app.Env.SecretNames() {
 		if _, err := c.workloadSecret(ctx, name); err != nil {
 			return Plan{}, err
@@ -192,8 +196,7 @@ func (c *Controller) prepare(ctx context.Context, req Request, image string) (re
 		d, err := h.ResolveImage(resolveCtx, image, auth)
 		stopResolve()
 		if err != nil {
-			category := registrycheck.ResolutionCategory(err)
-			return Plan{}, &preflightFailure{check: check, category: category, err: api.OperationFailure("image resolution failed: "+category, nil)}
+			return Plan{}, resolutionFailure(check, err)
 		}
 		pinned, err := reference.WithDigest(reference.TrimNamed(named), digest.Digest(d))
 		if err != nil {
@@ -296,10 +299,7 @@ func adoptionVolumeMismatch(live, desired json.RawMessage) error {
 			}
 		}
 		if !matched {
-			if !dockername.Valid(existing.Source) {
-				return errAdoptVolumeMismatch
-			}
-			return Refusal(fmt.Sprintf("adoption would change volume %s; align the manifest first", existing.Source))
+			return reason.AdoptionVolumeChange(existing.Source)
 		}
 	}
 	return nil
@@ -559,11 +559,12 @@ func (c *Controller) checkNetworkNames(ctx context.Context, req Request) error {
 			}
 		}
 	}
-	problems := m.NetworkNameProblems(c.Environment, func(app, role string) ([]string, bool) {
+	conflicts := m.NetworkNameConflicts(c.Environment, func(app, role string) ([]string, bool) {
 		return names[app+"/"+role], app == req.App && !req.Adopt
 	}, req.App)
-	if len(problems) != 0 {
-		return Refusal(problems[0].Message)
+	if len(conflicts) != 0 {
+		first := conflicts[0]
+		return reason.NetworkNameConflict(first.Name, first.FirstApp, first.FirstRole, first.SecondApp, first.SecondRole)
 	}
 	return nil
 }

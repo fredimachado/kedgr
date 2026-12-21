@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
+
+	"kedgr/internal/reason"
 )
 
 type AcquiredImage struct{ Ref, ID string }
@@ -188,14 +191,15 @@ func (s *Store) ForgetCompletedOneOff(ctx context.Context, h CompletedOneOff) er
 }
 
 type HistoryOperation struct {
-	OperationID, Kind, App, Commit, State  string
-	SchemaBefore, SchemaAfter, Reason, Tag string
-	Modified                               bool
-	Started                                time.Time
+	OperationID, Kind, App, Commit, State       string
+	Err, SchemaBefore, SchemaAfter, Reason, Tag string
+	Public                                      reason.Record
+	Modified                                    bool
+	Started                                     time.Time
 }
 
 func (s *Store) DeployHistory(ctx context.Context, app string) ([]HistoryOperation, error) {
-	rows, err := s.query(ctx, `SELECT id,kind,app,commit_sha,state,started,schema_before,schema_after,reason,modified,public_request FROM operations o
+	rows, err := s.query(ctx, `SELECT id,kind,app,commit_sha,state,started,error,schema_before,schema_after,reason,modified,public_request,reason_meta FROM operations o
 		WHERE environment=? AND app=? AND state IN ('failed','rolled_back','interrupted')
 		AND NOT EXISTS(SELECT 1 FROM audit WHERE environment=o.environment AND operation_id=o.id AND retired_request_id IS NOT NULL)
 		ORDER BY started DESC,rowid DESC`, s.env, app)
@@ -207,13 +211,23 @@ func (s *Store) DeployHistory(ctx context.Context, app string) ([]HistoryOperati
 	for rows.Next() {
 		var o HistoryOperation
 		var ms int64
-		var public []byte
-		if err = rows.Scan(&o.OperationID, &o.Kind, &o.App, &o.Commit, &o.State, &ms, &o.SchemaBefore, &o.SchemaAfter, &o.Reason, &o.Modified, &public); err != nil {
+		var public, meta []byte
+		if err = rows.Scan(&o.OperationID, &o.Kind, &o.App, &o.Commit, &o.State, &ms, &o.Err, &o.SchemaBefore, &o.SchemaAfter, &o.Reason, &o.Modified, &public, &meta); err != nil {
 			return nil, err
 		}
 		o.Tag, err = publicRequestTag(public)
 		if err != nil {
 			return nil, err
+		}
+		if meta != nil {
+			rec, err := decodeOperationReason(meta, o.Err, o.Reason)
+			if err != nil {
+				return nil, fmt.Errorf("operation %s reason metadata: %w", o.OperationID, err)
+			}
+			if o.State == "failed" && rec.Reason().IsZero() {
+				return nil, fmt.Errorf("operation %s failed record missing explanation", o.OperationID)
+			}
+			o.Public = rec
 		}
 		o.Started = time.UnixMilli(ms).UTC()
 		out = append(out, o)

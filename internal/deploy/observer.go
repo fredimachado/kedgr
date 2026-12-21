@@ -10,6 +10,7 @@ import (
 
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -22,9 +23,12 @@ type OperationEvent struct {
 	Digest string
 	// State is "running" for a start and the final state for an end.
 	State string
-	// Reason is the public one-line cause of a failure, and Err the fixed category of it. Both may be empty.
-	Reason, Err string
-	Started     time.Time
+	// Public carries the typed category and explanation of a failure. Zero for starts, successes and legacy rows.
+	Public reason.Record
+	// legacy carries the pre-migration operation snapshot only when a legacy row (zero Public)
+	// finishes or resolves while keeping its historical explanation. Unexported so callers cannot forge strings.
+	legacy  *state.Operation
+	Started time.Time
 	// Ended is zero for a start.
 	Ended time.Time
 	// Resumed marks the end of an operation that had already ended as recovery_required: a person or a later recovery
@@ -32,6 +36,18 @@ type OperationEvent struct {
 	Resumed bool
 	// Manifest is the manifest that decides the alert policy, when the controller knows it. Nil: the environment's stored settings.
 	Manifest *manifest.Manifest
+}
+
+// Messages projects the event's public (category, explanation) through OperationMessages,
+// preserving carried-forward historical explanations on legacy rows whose Public record is zero.
+func (e OperationEvent) Messages() (category, explanation string) {
+	if !e.Public.IsZero() {
+		return OperationMessages(state.Operation{State: e.State, Public: e.Public})
+	}
+	if e.legacy != nil {
+		return OperationMessages(*e.legacy)
+	}
+	return "", ""
 }
 
 // Observer hears operation starts and ends. A call must return quickly: an observer that sends something does it in the
@@ -73,7 +89,7 @@ func (c *Controller) reportHistoryMaintenance(ctx context.Context, err error) er
 	return nil
 }
 
-func (c *Controller) runtimeRecovery(ctx context.Context, phase, publicErr string, cause error) state.Outcome {
+func (c *Controller) runtimeRecovery(ctx context.Context, phase string, publicCat reason.Reason, cause error) state.Outcome {
 	var journalErr intentJournalError
 	if errors.As(cause, &journalErr) {
 		phase = "journal"
@@ -96,7 +112,7 @@ func (c *Controller) runtimeRecovery(ctx context.Context, phase, publicErr strin
 		category = "inspection_failed"
 	}
 	logctx.From(ctx, c.Log).InfoContext(ctx, "service operation requires recovery", "phase", phase, "error_category", category)
-	return state.Outcome{State: "recovery_required", Err: publicErr}
+	return recoveryOutcome(publicCat, state.Outcome{})
 }
 
 // reportEnd logs the committed end and tells the observer. op is the operation as it was before the end.
@@ -126,11 +142,31 @@ func (c *Controller) reportEnd(ctx context.Context, op state.Operation, o state.
 		}
 	}
 	e := c.event(op, o.State, tag, digest)
-	e.Reason, e.Err = o.Reason, o.Err
+	if o.State != "succeeded" {
+		e.Public, e.legacy = c.committedObserverReason(ctx, op, o)
+	}
 	e.Ended = time.Now()
 	e.Resumed = op.State == "recovery_required"
 	e.Manifest = t.Manifest
 	c.Observer.OperationEnded(context.WithoutCancel(ctx), e)
+}
+
+// committedObserverReason reads the effective committed operation so the observer
+// consumes the exact typed record or legacy fields persisted by Finish or ResolveRecovery,
+// including retained explanations after automatic recovery or admin resolution.
+func (c *Controller) committedObserverReason(ctx context.Context, op state.Operation, o state.Outcome) (reason.Record, *state.Operation) {
+	if c.Store != nil {
+		if committed, err := c.Store.Operation(context.WithoutCancel(ctx), op.ID); err == nil {
+			if !committed.Public.IsZero() {
+				return committed.Public, nil
+			}
+			if committed.Err != "" || committed.Reason != "" {
+				return reason.Record{}, &committed
+			}
+			return reason.Record{}, nil
+		}
+	}
+	return o.Public, nil
 }
 
 // started logs admission and tells the observer. req is the request that was admitted.

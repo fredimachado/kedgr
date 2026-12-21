@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"kedgr/internal/api"
 	"kedgr/internal/backup"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -24,6 +24,8 @@ type BackupResult struct {
 	Status string // succeeded or failed
 	// Detail says why a run failed: the step that failed and a short cause, such as "upload failed: access denied".
 	Detail string
+	// Category is the typed stage assigned by the backup producer for a failed run.
+	Category reason.BackupCategory
 }
 
 // BackupRunner runs a backup hook and waits for it. The manifest carries the applied or verified target app. Its errors are
@@ -32,42 +34,31 @@ type BackupRunner interface {
 	RunBackup(ctx context.Context, m manifest.Manifest, name string) (BackupResult, error)
 }
 
-// backupStages are the steps a failed backup names first in its detail. The reason of a deploy shows only that step.
-var backupStages = []string{"preparation failed", "archive failed", "upload failed", "sidecar failed"}
-
-// backupCategory is the part of a backup's failure detail that a deploy's public reason shows: the step that failed, or for a
-// backup that could not start, the refusal.
-func backupCategory(detail string) string {
-	for _, stage := range backupStages {
-		if strings.HasPrefix(detail, stage) {
-			return stage
-		}
-	}
-	return printable(detail, 100)
-}
-
-// backupCause says what went wrong with a backup hook, for the reason of a failed deploy. It never includes more than the
-// category: the run's own detail is in the sealed diagnostics.
-func backupCause(d Diagnostic) string {
-	when := "pre-deploy"
-	if d.Role == "post_hook" {
-		when = "post-deploy"
-	}
-	return fmt.Sprintf("%s backup %s failed: %s", when, printable(d.Name, 64), backupCategory(d.Error))
-}
-
 // hookFailureText is the public error of an operation whose hook failed: when is "pre" or "post".
-func hookFailureText(err error, when string) string {
+func hookFailureText(err error, when string) reason.Reason {
 	var f *oneOffFailure
 	if errors.As(err, &f) && f.diagnostic.Kind == "backup" {
-		return when + "-deploy backup failed"
+		switch when {
+		case "pre":
+			return reason.Fixed(reason.PreDeployBackupFailed)
+		case "post":
+			return reason.Fixed(reason.PostDeployBackupFailed)
+		default:
+			return reason.Fixed(reason.OperationFailed)
+		}
 	}
 	// A command whose server cannot be used, by its placement, never ran: the refusal says why.
-	var r Refusal
-	if errors.As(err, &r) && placementRefusal(r) {
-		return string(r)
+	if r, ok := reason.From(err); ok {
+		return r
 	}
-	return when + "-deploy command failed"
+	switch when {
+	case "pre":
+		return reason.Fixed(reason.PreDeployCommandFailed)
+	case "post":
+		return reason.Fixed(reason.PostDeployCommandFailed)
+	default:
+		return reason.Fixed(reason.OperationFailed)
+	}
 }
 
 // runBackupHook runs the backup of a `backup:` hook and waits for it. kind is "pre_hook" or "post_hook" and index is the
@@ -79,15 +70,22 @@ func (c *Controller) runBackupHook(ctx context.Context, opID string, p preparedP
 			_ = c.Store.AppendEvent(ctx, opID, state.Event{Kind: "step", Data: data}) //nolint:errcheck // The backup result determines the hook outcome; this event only reports progress.
 		}
 	}
-	fail := func(detail string) error {
-		return &oneOffFailure{err: fmt.Errorf("%s failed: backup %s", kind, name), diagnostic: Diagnostic{Kind: "backup", Name: name, Role: kind, Index: index, Error: detail, Captured: time.Now().UTC()}}
+	fail := func(cat reason.BackupCategory, detail string) error {
+		if detail == "" {
+			detail = cat.Text()
+		}
+		return &oneOffFailure{
+			err:        fmt.Errorf("%s failed: backup %s", kind, name),
+			diagnostic: Diagnostic{Kind: "backup", Name: name, Role: kind, Index: index, Error: detail, Captured: time.Now().UTC()},
+			public:     reason.BackupHookStage(kind == "post_hook", name, cat),
+		}
 	}
 	b, known := p.Request.Manifest.Backups[name]
 	if !known {
-		return fail("unknown backup")
+		return fail(reason.BackupUnknown, "")
 	}
 	if c.Backups == nil {
-		return fail("backups unavailable")
+		return fail(reason.BackupRunnerUnavailable, "")
 	}
 	var applied manifest.Manifest
 	if kind == "post_hook" && b.App == p.Request.App {
@@ -99,19 +97,19 @@ func (c *Controller) runBackupHook(ctx context.Context, opID string, p preparedP
 			return nil
 		}
 		if err != nil {
-			return fail("state unavailable")
+			return fail(reason.BackupStateUnavailable, "")
 		}
 		if json.Unmarshal(release.Manifest, &applied) != nil {
-			return fail("applied manifest unavailable")
+			return fail(reason.BackupAppliedManifestUnavailable, "")
 		}
 	}
 	target, ok := applied.Apps[b.App]
 	if !ok {
-		return fail("applied app unavailable")
+		return fail(reason.BackupAppliedAppUnavailable, "")
 	}
 	claims, err := c.Store.Claims(ctx)
 	if err != nil {
-		return fail("state unavailable")
+		return fail(reason.BackupStateUnavailable, "")
 	}
 	owns := func(kind, name string) bool {
 		return slices.Contains(claims, state.Claim{Kind: kind, Name: name})
@@ -119,12 +117,12 @@ func (c *Controller) runBackupHook(ctx context.Context, opID string, p preparedP
 	if target.Kind == "compose" {
 		project := applied.ComposeProject(c.Environment, b.App)
 		if !owns(state.ClaimComposeProject, project) {
-			return fail("backup target is not owned by this environment")
+			return fail(reason.BackupTargetNotOwned, "")
 		}
 		if len(b.Command) == 0 {
 			volumes, err := c.ComposeVolumeNames(ctx, applied, b.App)
 			if err != nil || volumes[b.Volume] == "" || !owns(state.ClaimVolume, volumes[b.Volume]) {
-				return fail("backup target is not owned by this environment")
+				return fail(reason.BackupTargetNotOwned, "")
 			}
 		}
 	} else if target.Kind == "image" && len(b.Command) == 0 {
@@ -138,10 +136,10 @@ func (c *Controller) runBackupHook(ctx context.Context, opID string, p preparedP
 			}
 		}
 		if !mounted {
-			return fail("backup target is not owned by this environment")
+			return fail(reason.BackupTargetNotOwned, "")
 		}
 	} else if target.Kind != "image" {
-		return fail("applied app unavailable")
+		return fail(reason.BackupAppliedAppUnavailable, "")
 	}
 	backupManifest := p.Request.Manifest
 	backupManifest.Project = applied.Project
@@ -162,15 +160,28 @@ func (c *Controller) runBackupHook(ctx context.Context, opID string, p preparedP
 	}
 	var refusal backup.Refusal
 	switch {
-	case errors.As(err, &refusal):
-		return fail(refusal.Error())
 	case err != nil:
-		return fail("backup could not run")
-	case res.Status != "succeeded":
-		if res.Detail == "" {
-			res.Detail = "backup failed"
+		if cat, ok := backup.CategoryOf(err); ok {
+			return fail(cat, err.Error())
 		}
-		return fail(res.Detail)
+		if errors.As(err, &refusal) {
+			return fail(reason.BackupCouldNotRun, refusal.Error())
+		}
+		return fail(reason.BackupCouldNotRun, "")
+	case res.Status != "succeeded":
+		cat := res.Category
+		detail := res.Detail
+		if cat.IsZero() {
+			if detail == "" {
+				cat = reason.BackupFailed
+			} else {
+				cat = reason.BackupCouldNotRun
+			}
+		}
+		if detail == "" {
+			detail = reason.BackupFailed.Text()
+		}
+		return fail(cat, detail)
 	}
 	step(fmt.Sprintf("backup %s succeeded (run %d)", name, res.RunID))
 	return nil

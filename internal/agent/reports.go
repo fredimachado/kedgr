@@ -210,11 +210,11 @@ func deployAlert(id scope.ID, e deploy.OperationEvent) monitor.Alert {
 
 // deployReason is the public reason a deploy or rollback did not succeed, or empty.
 func deployReason(e deploy.OperationEvent) string {
-	reason := safeReason(e.Reason)
-	if reason == "" {
-		reason = safeOperationError(state.Operation{Err: e.Err})
+	category, explanation := e.Messages()
+	if explanation != "" {
+		return explanation
 	}
-	return reason
+	return category
 }
 
 // deployAlertText is the message of a finished deploy or rollback: the environment, the app and its version, who asked, and

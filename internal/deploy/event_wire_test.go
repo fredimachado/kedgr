@@ -5,6 +5,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -12,7 +13,7 @@ func TestEventDataWire(t *testing.T) {
 	if got := string(rolloutMilestone("web", "ready").Data); got != `{"role":"web","status":"ready"}` {
 		t.Fatalf("rollout: %s", got)
 	}
-	if got := string(reasonEvent("blocked")); got != `{"reason":"blocked"}` {
+	if got := string(reasonEvent(reason.ComposeBuild("web"))); got != `{"reason":"service web builds an image; Compose apps deploy images only"}` {
 		t.Fatalf("reason: %s", got)
 	}
 	s := openDurableStore(t)
@@ -38,7 +39,7 @@ func TestEventDataWire(t *testing.T) {
 	if err != nil || len(intents) != 1 || string(intents[0].Receipt) != `{"output":"","exit_code":3}` {
 		t.Fatalf("output receipt: %+v %v", intents, err)
 	}
-	if err := s.Finish(t.Context(), op.ID, state.Outcome{State: "failed", Reason: "blocked"}); err != nil {
+	if err := s.Finish(t.Context(), op.ID, failedAt(stepDeployPlan, reason.Fixed(reason.DeployPreflightFailed))); err != nil {
 		t.Fatal(err)
 	}
 	events, err = s.EventsAfter(t.Context(), op.ID, 0, 100)
@@ -51,7 +52,7 @@ func TestEventDataWire(t *testing.T) {
 	if got := string(events[2].Data); got != `{"exit_code":3}` {
 		t.Fatalf("exit code: %s", got)
 	}
-	if got := string(events[3].Data); got != `{"reason":"blocked","state":"failed"}` {
+	if got := string(events[3].Data); got != `{"reason":"deploy failed before the rollout: deployment plan","state":"failed"}` {
 		t.Fatalf("outcome: %s", got)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -465,9 +466,8 @@ func TestPerServerClaimsEveryUnitName(t *testing.T) {
 	}
 	_, err = f.ctrl.effectiveNames(ctx, Request{DeployRequest: api.DeployRequest{App: longApp, Manifest: *longM}}, nil)
 	wantName := "demo-test-" + longApp + "-web-2"
-	var refusal Refusal
-	if !errors.As(err, &refusal) || !strings.Contains(string(refusal), wantName) {
-		t.Fatalf("62-char unit-1 with per_server 2: err = %v, want Refusal naming %s", err, wantName)
+	if r, ok := reason.From(err); !ok || r.Code() != reason.NameTooLong || !strings.Contains(r.Text(), wantName) {
+		t.Fatalf("62-char unit-1 with per_server 2: err = %v, want NameTooLong naming %s", err, wantName)
 	}
 }
 
@@ -500,9 +500,8 @@ func TestPerServerNetworkNameClashAtTheAgent(t *testing.T) {
 	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
 	err = f.ctrl.checkNetworkNames(ctx, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img, Manifest: m}})
 	const want = "network name demo-test-api-web-2 is shared by roles api/web and other/web"
-	var refusal Refusal
-	if !errors.As(err, &refusal) || string(refusal) != want {
-		t.Fatalf("checkNetworkNames err = %v, want Refusal(%q)", err, want)
+	if r, ok := reason.From(err); !ok || r.Code() != reason.NetworkNameShared || r.Text() != want {
+		t.Fatalf("checkNetworkNames err = %v, want NetworkNameShared(%q)", err, want)
 	}
 }
 
@@ -872,10 +871,10 @@ func TestLoweringPerServerRemovalFailureKeepsTheRelease(t *testing.T) {
 	e.mu.Unlock()
 
 	op := f.deploy("dep-lower-rmfail", "api", img2, m1)
-	if op.State != "failed" || op.Err != string(errUnitRemove) {
+	if op.State != "failed" || op.Err != errUnitRemove.Text() {
 		t.Fatalf("state=%s err=%q, want failed with %q", op.State, op.Err, errUnitRemove)
 	}
-	if !PublicMessage(string(errUnitRemove)) {
+	if !PublicMessage(errUnitRemove.Text()) {
 		t.Fatalf("PublicMessage(errUnitRemove) = false, want true")
 	}
 
@@ -1222,7 +1221,7 @@ func TestAdoptionRefusesPerServer(t *testing.T) {
 	f.bound.add("existing-id", replicatedSpec)
 	before := f.snapshot(t, "api")
 
-	if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Adopt: true, Manifest: *m, DryRun: true}}); err == nil || err.Error() != string(errAdoptRoleMode) {
+	if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Adopt: true, Manifest: *m, DryRun: true}}); err == nil || err.Error() != errAdoptRoleMode.Text() {
 		t.Fatalf("Plan adopt err = %v, want %q", err, errAdoptRoleMode)
 	}
 	f.assertUnchanged(t, "api", "", before)
@@ -1234,7 +1233,7 @@ func TestAdoptionRefusesPerServer(t *testing.T) {
 		App:       "api",
 		Manifest:  *m,
 	}})
-	if got.State != "failed" || got.Err != string(errAdoptRoleMode) {
+	if got.State != "failed" || got.Err != errAdoptRoleMode.Text() {
 		t.Fatalf("adopt state=%s err=%q, want failed with %q", got.State, got.Err, errAdoptRoleMode)
 	}
 	f.assertUnchanged(t, "api", got.ID, before)
@@ -1431,7 +1430,7 @@ func TestScaleRefusesAPerServerRole(t *testing.T) {
 		t.Fatalf("Plan scale = %v, want %q", err, want)
 	}
 	op := f.ctrl.runOperation(ctx, state.Operation{ID: "op-scale"}, admin, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "api", Role: "web", Replicas: &three}})
-	if op.State != "failed" || op.Err != want {
+	if op.State != "failed" || op.Public.Category().Text() != want {
 		t.Fatalf("runOperation scale = %+v, want failed %q", op, want)
 	}
 	s1After, _ := e.InspectService(ctx, "demo-test-api-web")

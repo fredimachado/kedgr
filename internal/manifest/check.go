@@ -249,7 +249,7 @@ func (m *Manifest) checkApp(p *Problems, name string, a App, hostnames map[strin
 	if a.Deploy.Retain != nil && *a.Deploy.Retain < 1 {
 		p.add(path+".deploy.retain", "app %s: invalid deploy settings", name)
 	}
-	if n := a.Deploy.StartAttempts; n != nil && (*n < 1 || *n > maxStartAttempts) {
+	if n := a.Deploy.StartAttempts; n != nil && (*n < 1 || *n > MaxStartAttempts) {
 		p.add(path+".deploy.start_attempts", "app %s: invalid start_attempts", name)
 	}
 	if o := a.Deploy.Order; o != "" && o != StartFirst && o != StopFirst {
@@ -609,43 +609,65 @@ func (m *Manifest) checkJob(p *Problems, name string, j Job) {
 	checkCommandTarget(p, path, "job "+name, app, j.Role, j.Service)
 }
 
-// checkCommandTarget checks where a job or a command backup runs its command. An image app's command names a role, which may
-// be left out when the app has one role. A Compose command names a service, which the manifest cannot check.
-func checkCommandTarget(p *Problems, path, what string, app App, role, service string) {
+// CommandTargetProblem classifies why an app in a manifest cannot run a command on a given role/service.
+type CommandTargetProblem uint8
+
+const (
+	CommandTargetOK CommandTargetProblem = iota
+	CommandTargetAppMissing
+	CommandTargetRoleAndService
+	CommandTargetUseServiceForCompose
+	CommandTargetUseRoleForImage
+	CommandTargetRoleUnknown
+	CommandTargetRoleRequired
+)
+
+func commandTargetProblem(app App, role, service string) CommandTargetProblem {
 	if app.Kind != "image" {
 		if role != "" {
-			p.add(path+".role", "%s: use service for a Compose app", what)
+			return CommandTargetUseServiceForCompose
 		}
-		return
+		return CommandTargetOK
 	}
 	switch {
 	case service != "":
-		p.add(path+".service", "%s: use role for an image app", what)
+		return CommandTargetUseRoleForImage
 	case role != "":
 		if _, known := app.Roles[role]; !known {
-			p.add(path+".role", "%s: role is not a role of the app", what)
+			return CommandTargetRoleUnknown
 		}
 	case len(app.Roles) != 1:
+		return CommandTargetRoleRequired
+	}
+	return CommandTargetOK
+}
+
+// checkCommandTarget checks where a job or a command backup runs its command. An image app's command names a role, which may
+// be left out when the app has one role. A Compose command names a service, which the manifest cannot check.
+func checkCommandTarget(p *Problems, path, what string, app App, role, service string) {
+	switch commandTargetProblem(app, role, service) {
+	case CommandTargetUseServiceForCompose:
+		p.add(path+".role", "%s: use service for a Compose app", what)
+	case CommandTargetUseRoleForImage:
+		p.add(path+".service", "%s: use role for an image app", what)
+	case CommandTargetRoleUnknown:
+		p.add(path+".role", "%s: role is not a role of the app", what)
+	case CommandTargetRoleRequired:
 		p.add(path, "%s: role required for an app with several roles", what)
 	}
 }
 
-// CheckCommandTarget reports why the app of the manifest cannot run a command in the role or service given, as a job's
-// target is checked, or "" when it can.
-func (m *Manifest) CheckCommandTarget(app, role, service string) string {
+// CheckCommandTarget classifies why the app of the manifest cannot run a command in the role or service given, as a job's
+// target is checked, or CommandTargetOK when it can.
+func (m *Manifest) CheckCommandTarget(app, role, service string) CommandTargetProblem {
 	a, ok := m.Apps[app]
 	if !ok {
-		return "app is not in the manifest"
+		return CommandTargetAppMissing
 	}
 	if role != "" && service != "" {
-		return "name a role or a service, not both"
+		return CommandTargetRoleAndService
 	}
-	var p Problems
-	checkCommandTarget(&p, "", "command", a, role, service)
-	if len(p) == 0 {
-		return ""
-	}
-	return strings.TrimPrefix(p[0].Message, "command: ")
+	return commandTargetProblem(a, role, service)
 }
 
 func (m *Manifest) checkDestinations(p *Problems) {

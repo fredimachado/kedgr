@@ -122,7 +122,7 @@ func TestUptimeRestartAllowsAllReplacementBatches(t *testing.T) {
 				target := len(tc.ready)
 				op, out := finishUptimeOperation(t, ctx, c, f, Request{DeployRequest: api.DeployRequest{Kind: tc.kind, App: "web", Replicas: &target}})
 				if out.State != "succeeded" || !f.deadline.Equal(start.Add(tc.allowance)) {
-					t.Fatalf("%s %s (%s), deadline +%s, want succeeded at allowance %s", tc.kind, out.State, out.Err, f.deadline.Sub(start), tc.allowance)
+					t.Fatalf("%s %s (%s), deadline +%s, want succeeded at allowance %s", tc.kind, out.State, out.Public.Category().Text(), f.deadline.Sub(start), tc.allowance)
 				}
 				var spec replacementSpec
 				if err := json.Unmarshal(f.spec, &spec); err != nil || spec.Mode.Replicated == nil || spec.Mode.Replicated.Replicas != target || time.Since(start) != slices.Max(tc.ready) {
@@ -173,7 +173,7 @@ func TestCommandHealthOperationsAllowReplacementBatches(t *testing.T) {
 				op, out := finishUptimeOperation(t, ctx, c, f, Request{DeployRequest: api.DeployRequest{Kind: tc.kind, App: "web", Replicas: &target}})
 				want := start.Add(tc.allowance)
 				if out.State != "succeeded" || !f.deadline.Equal(want) {
-					t.Fatalf("%s %s (%s), deadline +%s, want succeeded with deadline +%s", tc.kind, out.State, out.Err, f.deadline.Sub(start), tc.allowance)
+					t.Fatalf("%s %s (%s), deadline +%s, want succeeded with deadline +%s", tc.kind, out.State, out.Public.Category().Text(), f.deadline.Sub(start), tc.allowance)
 				}
 				var live struct {
 					Mode struct{ Replicated struct{ Replicas int } }
@@ -258,7 +258,7 @@ func TestManagedUptimeMountPolicy(t *testing.T) {
 				})
 				if tc.valid {
 					if out.State != "succeeded" || kind == "exec" && f.execs != 1 || kind != "exec" && f.updates != 1 {
-						t.Fatalf("state %s, error %q, updates %d, execs %d", out.State, out.Err, f.updates, f.execs)
+						t.Fatalf("state %s, error %q, updates %d, execs %d", out.State, out.Public.Category().Text(), f.updates, f.execs)
 					}
 				} else {
 					intents, err := s.Intents(context.Background(), op.ID)
@@ -278,7 +278,7 @@ func TestManagedUptimeMountPolicy(t *testing.T) {
 		f := &uptimeRuntimeEngine{runtimeEngine: runtimeEngine{engineAndHost: &boundFake{}, spec: uptimeRuntimeSpec("old", `["CMD","/.kedgr/kedgr","probe","uptime","20s"]`, `,"Mounts":[`+probeBindJSON+`]`)}}
 		c := &Controller{Engine: f, Hosts: hostOf(f), Environment: "test"}
 		_, err := c.Plan(context.Background(), Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Adopt: true, App: "web", Manifest: m}})
-		if err == nil || err.Error() != string(errAdoptHostMount) || f.taskReads != 0 || f.updates != 0 || f.execs != 0 {
+		if err == nil || err.Error() != errAdoptHostMount.Text() || f.taskReads != 0 || f.updates != 0 || f.execs != 0 {
 			t.Fatalf("adoption returned %v, task reads %d, updates %d, execs %d", err, f.taskReads, f.updates, f.execs)
 		}
 	})
@@ -304,7 +304,7 @@ func TestUptimeRestartUsesAppliedStartupBudget(t *testing.T) {
 				op, out := finishUptimeOperation(t, ctx, c, f, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "web"}})
 				intents, err := s.Intents(context.Background(), op.ID)
 				if out.State != "succeeded" || err != nil || len(intents) != 1 {
-					t.Fatalf("state %s, error %q, context deadline +%s, intents %d (%v), want +%s", out.State, out.Err, f.deadline.Sub(start), len(intents), err, want)
+					t.Fatalf("state %s, error %q, context deadline +%s, intents %d (%v), want +%s", out.State, out.Public.Category().Text(), f.deadline.Sub(start), len(intents), err, want)
 				}
 				if !intents[0].Deadline.Equal(f.deadline) || !f.deadline.Equal(start.Add(want)) {
 					t.Fatalf("execution deadline +%s, journal deadline +%s, want +%s", f.deadline.Sub(start), intents[0].Deadline.Sub(start), want)
@@ -382,7 +382,7 @@ func TestRestartAfterAdoptionWaitsForRetainedDockerHealth(t *testing.T) {
 		close(ready)
 		out := <-result
 		if out.State != "succeeded" || f.updates != 1 || !strings.Contains(string(f.spec), `"Test":["CMD","true"]`) {
-			t.Fatalf("restart %s (%s), updates %d, spec %s", out.State, out.Err, f.updates, f.spec)
+			t.Fatalf("restart %s (%s), updates %d, spec %s", out.State, out.Public.Category().Text(), f.updates, f.spec)
 		}
 		if err := s.Finish(ctx, op.ID, out); err != nil {
 			t.Fatal(err)
@@ -540,7 +540,7 @@ func TestExecSelectsMatureUptimeTask(t *testing.T) {
 				f.tasks = onService("id", mature, young)
 				_, out := finishUptimeOperation(t, context.Background(), c, f, Request{DeployRequest: api.DeployRequest{Kind: "exec", App: "web", Command: []string{"true"}}})
 				if out.State != tc.wantState || f.execContainer != tc.wantContainer {
-					t.Fatalf("exec %s (%s) in %q, want %s in %q", out.State, out.Err, f.execContainer, tc.wantState, tc.wantContainer)
+					t.Fatalf("exec %s (%s) in %q, want %s in %q", out.State, out.Public.Category().Text(), f.execContainer, tc.wantState, tc.wantContainer)
 				}
 			})
 		})

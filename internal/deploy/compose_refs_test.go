@@ -104,7 +104,7 @@ func TestComposeChangedServiceWithReferencesPlansRecreate(t *testing.T) {
 	if got := actions(plan); got != "db=keep reader=recreate" {
 		t.Fatalf("plan %s", got)
 	}
-	if want := statefulBlocker("db", "reader", "recreate"); len(plan.Blockers) != 1 || plan.Blockers[0] != want {
+	if want := statefulBlocker("db", "reader", "recreate").Text(); len(plan.Blockers) != 1 || plan.Blockers[0] != want {
 		t.Fatalf("blockers %v", plan.Blockers)
 	}
 }

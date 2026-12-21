@@ -101,6 +101,22 @@ expect_contains "api: the service runs DATABASE_URL with the value of API_DB" "$
 expect_not_contains "api: no variable is named after API_DB" "$api_env" "API_DB="
 expect_not_contains "api: does not have the value of WEB_DB" "$api_env" "postgres://web"
 
+# expect_no_service NAME SERVICE: a successful service listing does not contain SERVICE.
+expect_no_service() {
+  local listing code
+  listing=$(d service ls --format '{{.Name}}' 2>&1); code=$?
+  if [ "$code" -ne 0 ]; then
+    fail "$1" "docker service ls exited $code"
+    detail_block "$listing"
+    return
+  fi
+  if grep -qxF -- "$2" <<<"$listing"; then
+    fail "$1" "$2 exists"
+  else
+    pass "$1"
+  fi
+}
+
 # late maps DATABASE_URL to LATE_DB, which has no value. The deploy stops before it creates anything.
 out=$(adm deploy late --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 if [ "$code" -ne 0 ]; then
@@ -109,11 +125,75 @@ else
   fail "deploy of a mapping whose secret is unset is refused" "exit 0"
 fi
 expect_contains "the refusal names the secret that has no value" "$out" "secret LATE_DB is not set"
-if d service inspect "$PROJECT-$ENVN-late-main" >/dev/null 2>&1; then
-  fail "no service was created for late" "$PROJECT-$ENVN-late-main exists"
+expect_line "the terminal operation reason names the unset secret" "$out" "reason: secret LATE_DB is not set"
+expect_not_contains "the terminal operation reason is not the generic deployment plan step" "$out" "deploy failed before the rollout: deployment plan"
+expect_not_contains "the terminal operation output holds no WEB_DB value" "$out" "postgres://web"
+expect_not_contains "the terminal operation output holds no API_DB value" "$out" "postgres://api"
+
+late_history=$(adm history late --json 2>&1); code=$?
+expect_code "history reads the refused late deploy" 0 "$code" "$late_history"
+if jq -e 'length == 1 and .[0].state == "failed" and .[0].reason == "secret LATE_DB is not set"' <<< "$late_history" >/dev/null; then
+  pass "the history row reason names the unset secret"
 else
-  pass "no service was created for late"
+  fail "the history row reason names the unset secret" "$late_history"
 fi
+expect_not_contains "the history row reason is not the generic deployment plan step" "$late_history" "deploy failed before the rollout: deployment plan"
+expect_not_contains "the history row holds no WEB_DB value" "$late_history" "postgres://web"
+expect_not_contains "the history row holds no API_DB value" "$late_history" "postgres://api"
+
+late_id=$(sed -nE 's/^diagnostics: kedgr diagnostics ([0-9a-f]{32}).*/\1/p' <<< "$out")
+if [[ $late_id =~ ^[0-9a-f]{32}$ ]]; then
+  pass "the refused deploy identifies its operation"
+  late_diag=$(adm diagnostics "$late_id" --project "$PROJECT" 2>&1); code=$?
+  expect_code "diagnostics opens the refused late deploy" 0 "$code" "$late_diag"
+  expect_line "the diagnostics reason names the unset secret" "$late_diag" "reason: secret LATE_DB is not set"
+  expect_not_contains "the diagnostics reason is not the generic deployment plan step" "$late_diag" "deploy failed before the rollout: deployment plan"
+  expect_not_contains "diagnostics hold no WEB_DB value" "$late_diag" "postgres://web"
+  expect_not_contains "diagnostics hold no API_DB value" "$late_diag" "postgres://api"
+else
+  fail "the refused deploy identifies its operation" "$out"
+fi
+expect_no_service "no service was created for late" "$PROJECT-$ENVN-late-main"
+
+# A mapping whose unset secret name exceeds the explanation limit keeps the full error,
+# stores the bounded planning reason, finishes, and releases the deploy lock.
+long_name=$(printf 'A%.0s' $(seq 16384))
+expect_eq "long secret name is 16384 bytes" "16384" "${#long_name}"
+long_man=$RUN/long-secret-manifest
+mkdir -p "$long_man"
+{
+  cat <<YML
+project: $PROJECT
+network: $NETWORK
+apps:
+YML
+  image_app longsec "$long_name"
+} > "$long_man/kedgr.yml"
+out=$(adm deploy longsec --version v1 --manifest-dir "$long_man" 2>&1); code=$?
+if [ "$code" -ne 0 ]; then
+  pass "deploy of a 16384-byte unset secret name is refused (exit $code)"
+else
+  fail "deploy of a 16384-byte unset secret name is refused" "exit 0"
+fi
+expect_line "the long-secret refusal preserves the complete 16384-byte secret name" "$out" "error: secret $long_name is not set"
+expect_line "the long-secret operation reason is the bounded deployment plan step" "$out" "reason: deploy failed before the rollout: deployment plan"
+expect_not_contains "the long-secret operation output holds no WEB_DB value" "$out" "postgres://web"
+expect_not_contains "the long-secret operation output holds no API_DB value" "$out" "postgres://api"
+
+long_history=$(adm history longsec --json 2>&1); code=$?
+expect_code "history reads the refused long-secret deploy" 0 "$code" "$long_history"
+if jq -e 'length == 1 and .[0].state == "failed" and .[0].reason == "deploy failed before the rollout: deployment plan" and (.[0].reason | length) <= 300' <<< "$long_history" >/dev/null; then
+  pass "the long-secret history row keeps the bounded deployment plan reason"
+else
+  fail "the long-secret history row keeps the bounded deployment plan reason" "$long_history"
+fi
+expect_not_contains "the long-secret history row holds no WEB_DB value" "$long_history" "postgres://web"
+expect_not_contains "the long-secret history row holds no API_DB value" "$long_history" "postgres://api"
+
+expect_no_service "no service was created for longsec" "$PROJECT-$ENVN-longsec-main"
+
+out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "a following valid deploy succeeds after the long-secret refusal" 0 "$code" "$out"
 
 # A variable listed twice, once as a name and once as a mapping, is refused by config validate, which names it.
 dup=$RUN/dup-manifest

@@ -17,6 +17,7 @@ import (
 
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/session"
 	"kedgr/internal/state"
 )
@@ -448,7 +449,7 @@ func TestRunSessionPastItsTimeoutIsStoppedAndReported(t *testing.T) {
 			t.Errorf("run session ended after %v, want 1s", elapsed)
 		}
 		var r Refusal
-		if !errors.As(err, &r) || string(r) != "run timed out after 1s" || !PublicMessage(string(r)) {
+		if !errors.As(err, &r) || r.Text() != "run timed out after 1s" || !PublicMessage(r.Text()) {
 			t.Fatalf("wait: %v", err)
 		}
 		if !strings.Contains(f.callList(), "stop") {
@@ -739,7 +740,7 @@ func TestInteractiveRunReservesVolumesBeforeCreatingContainer(t *testing.T) {
 	called := false
 	c.Reserve = func(_ context.Context, claims []state.Claim) ([]state.Claim, error) {
 		called = true
-		return nil, Refusal("name proj-test_uploads is taken by another project or environment on this server")
+		return nil, reason.DockerNameTaken("proj-test_uploads")
 	}
 	s, err := c.OpenSession(context.Background(), sessionAdmin, session.Request{Kind: "run", App: "web", Command: []string{"true"}})
 	if s != nil {

@@ -71,7 +71,7 @@ func TestAccessPreflightStopsBeforePublication(t *testing.T) {
 				fault.inject(f.cf)
 				f.calls.reset()
 				op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "protected-apply", Kind: "ingress", Manifest: accessManifest(t)}})
-				if op.State != "failed" || op.Err != string(fault.reason) {
+				if op.State != "failed" || op.Err != fault.reason.Text() {
 					t.Fatalf("apply = %s: %q, want %q", op.State, op.Err, fault.reason)
 				}
 				if writes := cloudflareMutations(f); len(writes) != 0 {
@@ -105,7 +105,7 @@ func TestAccessPreflightStopsBeforePublication(t *testing.T) {
 				fault.inject(f.cf)
 				f.calls.reset()
 				op := f.deploy("protected-deploy", "api", apiFirst, m)
-				if op.State != "failed" || op.Err != string(fault.reason) {
+				if op.State != "failed" || op.Err != fault.reason.Text() {
 					t.Fatalf("deploy = %s: %q, want %q", op.State, op.Err, fault.reason)
 				}
 				if calls := f.calls.all(); len(calls) != 0 {
@@ -135,7 +135,7 @@ func TestAccessPreflightStopsBeforePublication(t *testing.T) {
 				f.calls.reset()
 				actor := Actor{ID: "admin", Admin: true}
 				plan, err := f.ctrl.Plan(t.Context(), actor, Request{DeployRequest: api.DeployRequest{RequestID: "dry-deploy", App: "api", Version: apiFirst, Manifest: accessManifest(t), DryRun: true}})
-				if err != nil || !slices.Contains(plan.Blockers, string(fault.reason)) {
+				if err != nil || !slices.Contains(plan.Blockers, fault.reason.Text()) {
 					t.Errorf("deploy dry run blockers %q, %v; want %q", plan.Blockers, err, fault.reason)
 				}
 				_, err = f.ctrl.Plan(t.Context(), actor, Request{DeployRequest: api.DeployRequest{RequestID: "dry-apply", Kind: "ingress", Manifest: accessManifest(t), DryRun: true}})
@@ -158,7 +158,7 @@ func TestAccessPreflightStopsBeforePublication(t *testing.T) {
 		p.seedIngress(true)
 		p.cf.FailRequests("GET", "/accounts/"+ingressAccount+"/access/policies", http.StatusForbidden)
 		op := p.deploy("protected-compose")
-		if op.State != "failed" || op.Err != string(errAccessAppsPermission) {
+		if op.State != "failed" || op.Err != errAccessAppsPermission.Text() {
 			t.Fatalf("Compose = %s: %q", op.State, op.Err)
 		}
 		for _, call := range p.calls.all() {
@@ -200,7 +200,7 @@ func TestAccessPreflightStopsBeforePublication(t *testing.T) {
 			}
 			f.cf.FailRequests("GET", "/accounts/"+ingressAccount+"/access/apps", http.StatusForbidden)
 			op = f.deploy("public-deploy-"+owner, "api", apiFirst, ingressManifest(t, ""))
-			want := map[string]string{"api": string(errAccessAppsPermission), "other": ""}[owner]
+			want := map[string]string{"api": errAccessAppsPermission.Text(), "other": ""}[owner]
 			if op.Err != want {
 				t.Errorf("deploy of api with a stored Access application of %s = %s: %q, want %q", owner, op.State, op.Err, want)
 			}

@@ -10,6 +10,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"kedgr/internal/engine"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -271,6 +272,6 @@ func userLabels(labels map[string]string) map[string]string {
 
 // composeVolumeBlocker refuses a deploy that would change the configuration of the existing volume with Compose key key.
 // It names the key only: a label or option value can hold a secret.
-func composeVolumeBlocker(key string) string {
-	return "volume " + key + " keeps its existing configuration: Compose does not change an existing volume, and recreating it would lose its data; restore its driver, options and labels in the file, or give the volume a new name"
+func composeVolumeBlocker(key string) reason.Reason {
+	return reason.ComposeVolumeConfigChanged(key)
 }

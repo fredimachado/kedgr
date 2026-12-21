@@ -11,6 +11,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 )
 
 // changedByHand is the service of role as adoptedService makes it, edited as a person would with docker service update.
@@ -393,10 +394,9 @@ func TestAdoptionRefusesMismatchedDigestOrRepository(t *testing.T) {
 		req := adoptionRequest(role)
 		req.Version = digestB
 		_, _, err := c.planAdoption(context.Background(), req)
-		var r Refusal
 		const want = "adoption selector must match the running digest"
-		if !errors.As(err, &r) || string(r) != want || !PublicMessage(string(r)) {
-			t.Fatalf("got err=%v (refusal=%q, public=%v), want Refusal %q", err, r, PublicMessage(string(r)), want)
+		if r, ok := reason.From(err); !ok || r != errAdoptSelector || r.Text() != want || !PublicMessage(r.Text()) {
+			t.Fatalf("got err=%v (reason=%+v), want %q", err, r, want)
 		}
 	})
 
@@ -410,10 +410,9 @@ func TestAdoptionRefusesMismatchedDigestOrRepository(t *testing.T) {
 		req := adoptionRequest(role)
 		req.Version = digestA
 		_, _, err := c.planAdoption(context.Background(), req)
-		var r Refusal
 		const want = "running image must be a pinned digest from the configured repository"
-		if !errors.As(err, &r) || string(r) != want || !PublicMessage(string(r)) {
-			t.Fatalf("got err=%v (refusal=%q, public=%v), want Refusal %q", err, r, PublicMessage(string(r)), want)
+		if r, ok := reason.From(err); !ok || r != errAdoptRunningImage || r.Text() != want || !PublicMessage(r.Text()) {
+			t.Fatalf("got err=%v (reason=%+v), want %q", err, r, want)
 		}
 	})
 
@@ -427,10 +426,9 @@ func TestAdoptionRefusesMismatchedDigestOrRepository(t *testing.T) {
 		req := adoptionRequest(role)
 		req.Version = "docker.io/example/other@" + digestA
 		_, _, err := c.planAdoption(context.Background(), req)
-		var r Refusal
 		const want = "adoption selector must match the running digest"
-		if !errors.As(err, &r) || string(r) != want || !PublicMessage(string(r)) {
-			t.Fatalf("got err=%v (refusal=%q, public=%v), want Refusal %q", err, r, PublicMessage(string(r)), want)
+		if r, ok := reason.From(err); !ok || r != errAdoptSelector || r.Text() != want || !PublicMessage(r.Text()) {
+			t.Fatalf("got err=%v (reason=%+v), want %q", err, r, want)
 		}
 	})
 
@@ -460,10 +458,9 @@ func TestAdoptionRefusesMismatchedDigestOrRepository(t *testing.T) {
 			},
 		}}
 		_, _, err := c.planAdoption(context.Background(), req)
-		var r Refusal
 		const want = "roles run different image digests"
-		if !errors.As(err, &r) || string(r) != want || !PublicMessage(string(r)) {
-			t.Fatalf("got err=%v (refusal=%q, public=%v), want Refusal %q", err, r, PublicMessage(string(r)), want)
+		if r, ok := reason.From(err); !ok || r != errAdoptDifferentDigests || r.Text() != want || !PublicMessage(r.Text()) {
+			t.Fatalf("got err=%v (reason=%+v), want %q", err, r, want)
 		}
 	})
 }
@@ -571,19 +568,19 @@ func TestAdoptionRefusalsReturnExactFixedRefusalTexts(t *testing.T) {
 			req := adoptionRequest(tc.role())
 			req.Version = tc.version
 			_, _, err := c.planAdoption(context.Background(), req)
-			var r Refusal
-			if !errors.As(err, &r) {
-				t.Fatalf("got non-Refusal error %T (%v), want Refusal %q", err, err, tc.want)
+			r, ok := reason.From(err)
+			if !ok {
+				t.Fatalf("got non-reason error %T (%v), want typed reason %q", err, err, tc.want)
 			}
-			if string(r) != tc.want {
-				t.Fatalf("refusal = %q, want %q", r, tc.want)
+			if r.Text() != tc.want {
+				t.Fatalf("reason = %q, want %q", r.Text(), tc.want)
 			}
-			if !PublicMessage(string(r)) {
-				t.Fatalf("PublicMessage(%q) = false, want true", r)
+			if !PublicMessage(r.Text()) {
+				t.Fatalf("PublicMessage(%q) = false, want true", r.Text())
 			}
 			for _, forbidden := range []string{"existing", "example/web", digestA, digestB} {
-				if strings.Contains(string(r), forbidden) {
-					t.Errorf("refusal %q leaked %q", r, forbidden)
+				if strings.Contains(r.Text(), forbidden) {
+					t.Errorf("reason %q leaked %q", r.Text(), forbidden)
 				}
 			}
 		})
@@ -596,6 +593,9 @@ func TestAdoptionRefusalsReturnExactFixedRefusalTexts(t *testing.T) {
 		_, _, err := c.planAdoption(context.Background(), adoptionRequest(role))
 		if err == nil {
 			t.Fatal("expected error")
+		}
+		if r, ok := reason.From(err); ok {
+			t.Fatalf("Docker inspect error became typed reason %+v", r)
 		}
 		var r Refusal
 		if errors.As(err, &r) {
@@ -614,6 +614,9 @@ func TestAdoptionRefusalsReturnExactFixedRefusalTexts(t *testing.T) {
 		_, _, err := c.planAdoption(context.Background(), adoptionRequest(role))
 		if err == nil {
 			t.Fatal("expected error")
+		}
+		if r, ok := reason.From(err); ok {
+			t.Fatalf("container health inspect error became typed reason %+v", r)
 		}
 		var r Refusal
 		if errors.As(err, &r) {
@@ -638,6 +641,9 @@ func TestAdoptionRefusalsReturnExactFixedRefusalTexts(t *testing.T) {
 				_, _, err := c.planAdoption(context.Background(), adoptionRequest(role))
 				if err == nil {
 					t.Fatal("expected error")
+				}
+				if r, ok := reason.From(err); ok {
+					t.Fatalf("malformed live spec (%s) became typed reason %+v", tc.name, r)
 				}
 				var r Refusal
 				if errors.As(err, &r) {
@@ -670,10 +676,9 @@ func TestAdoptionVolumeMismatchOperationKeepsRefusal(t *testing.T) {
 	if err := adoptionVolumeMismatch(badLive, adoptedService(t, role, "json-file")); err == nil {
 		t.Fatal("expected error for invalid volume name")
 	} else {
-		var r Refusal
 		const wantFixed = "adoption would change a volume; align the manifest first"
-		if !errors.As(err, &r) || string(r) != wantFixed || !PublicMessage(string(r)) || strings.Contains(string(r), "bad name") {
-			t.Fatalf("invalid volume mismatch err=%v (refusal=%q), want fixed Refusal %q", err, r, wantFixed)
+		if r, ok := reason.From(err); !ok || r != errAdoptVolumeMismatch || r.Text() != wantFixed || !PublicMessage(r.Text()) || strings.Contains(r.Text(), "bad name") {
+			t.Fatalf("invalid volume mismatch err=%v (reason=%+v), want fixed reason %q", err, r, wantFixed)
 		}
 	}
 
@@ -696,10 +701,16 @@ func TestAdoptionVolumeMismatchOperationKeepsRefusal(t *testing.T) {
 	if got.State != "failed" || got.Err != want || got.Reason != want {
 		t.Fatalf("operation state=%s err=%q reason=%q, want failed with %q", got.State, got.Err, got.Reason, want)
 	}
+	if got.Public.Category().Code() != reason.AdoptVolumeChange || got.Public.Reason().Code() != reason.AdoptVolumeChange {
+		t.Fatalf("operation Public = (%q, %q), want %q", got.Public.Category().Code(), got.Public.Reason().Code(), reason.AdoptVolumeChange)
+	}
 
-	// Also exercise runAdoption directly to pin its Refusal propagation independently of runDeploy.
+	// Also exercise runAdoption directly to pin its typed refusal propagation independently of runDeploy.
 	direct := c.runAdoption(context.Background(), op, req, false)
-	if direct.State != "failed" || direct.Err != want || direct.Reason != want {
-		t.Fatalf("runAdoption direct state=%s err=%q reason=%q, want failed with %q", direct.State, direct.Err, direct.Reason, want)
+	if direct.State != "failed" || direct.Public.Category().Text() != want || direct.Public.Reason().Text() != want {
+		t.Fatalf("runAdoption direct state=%s err=%q reason=%q, want failed with %q", direct.State, direct.Public.Category().Text(), direct.Public.Reason().Text(), want)
+	}
+	if direct.Public.Category().Code() != reason.AdoptVolumeChange || direct.Public.Reason().Code() != reason.AdoptVolumeChange {
+		t.Fatalf("runAdoption direct Public = (%q, %q), want %q", direct.Public.Category().Code(), direct.Public.Reason().Code(), reason.AdoptVolumeChange)
 	}
 }

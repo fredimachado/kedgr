@@ -14,6 +14,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -258,7 +259,7 @@ func TestMigrationApplyWithoutRetriesRunsOnce(t *testing.T) {
 	if err == nil || len(f.specs) != 3 || len(d) != 1 || d[0].Attempts != 0 {
 		t.Fatalf("error %v, %d containers, diagnostics %+v", err, len(f.specs), d)
 	}
-	if got := failureReason(d, "x"); got != "migration apply exited with code 2" {
+	if got := failureReason(d, reason.Fixed(reason.RolloutFailed)).Text(); got != "migration apply exited with code 2" {
 		t.Fatalf("reason %q", got)
 	}
 }
@@ -282,7 +283,7 @@ func TestMigrationApplyRetriesAreBoundedAndTheReasonCountsAttempts(t *testing.T)
 	if len(d) != 1 || d[0].Attempts != 2 || d[0].ExitCode == nil || *d[0].ExitCode != 3 {
 		t.Fatalf("the last attempt evidence was not kept: %+v", d)
 	}
-	if got := failureReason(d, "x"); got != "migration apply exited with code 3 (after 2 attempts)" {
+	if got := failureReason(d, reason.Fixed(reason.RolloutFailed)).Text(); got != "migration apply exited with code 3 (after 2 attempts)" {
 		t.Fatalf("reason %q", got)
 	}
 }
@@ -300,7 +301,7 @@ func TestTimedOutCommandIsNeverRetried(t *testing.T) {
 	if !errors.Is(err, ErrOneOffUncertain) || len(f.specs) != 2 {
 		t.Fatalf("error %v after %d containers: a command that may still run was started again", err, len(f.specs))
 	}
-	if got := failureReason(failureDiagnostics(err), "x"); got != "migration apply timed out" {
+	if got := c.recordOneOffFailure(context.Background(), id, err).Text(); got != "migration apply timed out" {
 		t.Fatalf("reason %q", got)
 	}
 }
@@ -318,7 +319,7 @@ func TestTimeoutAfterARetriedFailureIsNotRetriedAgain(t *testing.T) {
 	if !errors.Is(err, ErrOneOffUncertain) || len(f.specs) != 3 {
 		t.Fatalf("error %v after %d containers", err, len(f.specs))
 	}
-	if got := failureReason(failureDiagnostics(err), "x"); got != "migration apply timed out (after 2 attempts)" {
+	if got := c.recordOneOffFailure(context.Background(), id, err).Text(); got != "migration apply timed out (after 2 attempts)" {
 		t.Fatalf("reason %q", got)
 	}
 }
@@ -377,7 +378,7 @@ func TestPostHookRetriesAndReasonNamesTheCommand(t *testing.T) {
 	if err == nil || len(d) != 1 {
 		t.Fatalf("error %v diagnostics %+v", err, d)
 	}
-	if got := failureReason(d, "x"); got != "post-deploy command 2 exited with code 5 (after 2 attempts)" {
+	if got := failureReason(d, reason.Fixed(reason.RolloutFailed)).Text(); got != "post-deploy command 2 exited with code 5 (after 2 attempts)" {
 		t.Fatalf("reason %q", got)
 	}
 	if want := "kedgr-post_hook-.stage-" + id + "-20011"; f.names[len(f.names)-1] != want {

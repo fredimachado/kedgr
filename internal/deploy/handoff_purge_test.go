@@ -125,7 +125,7 @@ var (
 // A purge needs the target's completion stored first; without it nothing is removed (plan-39 N39-7).
 func TestPurgeRefusedWithoutStoredCompletion(t *testing.T) {
 	f := newPurgeFixture(t, false, purgeData)
-	wantConflict(t, "purge without a completion", f.purge(), string(errPurgeState))
+	wantConflict(t, "purge without a completion", f.purge(), errPurgeState.Text())
 	if got := f.docker.removals(); len(got) != 0 {
 		t.Fatalf("removed %v", got)
 	}
@@ -204,7 +204,7 @@ func TestPurgeResumable(t *testing.T) {
 	f.docker.failOnce[purgeCache.Name] = true
 	// The purge runs only from kedgr migrate --cleanup, so its refusal names that command (council PB-F2).
 	var refusal Refusal
-	if err := f.purge(); !errors.As(err, &refusal) || string(refusal) != "a volume of the moved copy could not be removed: run kedgr migrate --cleanup again" {
+	if err := f.purge(); !errors.As(err, &refusal) || refusal.Text() != "a volume of the moved copy could not be removed: run kedgr migrate --cleanup again" {
 		t.Fatalf("purge with a removal Docker refused: %v", err)
 	}
 	if got := f.statuses(); got[purgeData.Name] != state.VolumePurged || got[purgeCache.Name] != "" {
@@ -252,8 +252,8 @@ func TestPurgeNeedsTheSecondMovesOwnCompletion(t *testing.T) {
 		if err := f.ctrl.Store.SetHandoffForTest(ctx, h); err == nil || !strings.Contains(err.Error(), "CHECK constraint failed") {
 			t.Fatalf("a completion of %q: error %v, want the table to refuse it", stale, err)
 		}
-		wantConflict(t, "purge by the second attempt without its completion", f.purge(), string(errPurgeState))
-		wantConflict(t, "purge by the first attempt", f.ctrl.PurgeHandoff(ctx, state.Actor{ID: "admin"}, first), string(errPurgeState))
+		wantConflict(t, "purge by the second attempt without its completion", f.purge(), errPurgeState.Text())
+		wantConflict(t, "purge by the first attempt", f.ctrl.PurgeHandoff(ctx, state.Actor{ID: "admin"}, first), errPurgeState.Text())
 	}
 	if got := f.docker.removals(); len(got) != 0 {
 		t.Fatalf("removed %v", got)
@@ -262,7 +262,7 @@ func TestPurgeNeedsTheSecondMovesOwnCompletion(t *testing.T) {
 	if err := f.ctrl.Store.SetHandoffForTest(ctx, h); err != nil {
 		t.Fatal(err)
 	}
-	wantConflict(t, "purge by the first attempt after the second completion", f.ctrl.PurgeHandoff(ctx, state.Actor{ID: "admin"}, first), string(errPurgeState))
+	wantConflict(t, "purge by the first attempt after the second completion", f.ctrl.PurgeHandoff(ctx, state.Actor{ID: "admin"}, first), errPurgeState.Text())
 	if err := f.purge(); err != nil {
 		t.Fatal(err)
 	}

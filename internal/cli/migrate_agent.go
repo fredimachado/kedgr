@@ -219,8 +219,9 @@ var operationPoll = time.Second
 // errOperationFailed is an admitted operation that ended other than succeeded and gave no public error.
 var errOperationFailed = errors.New("the operation did not succeed")
 
-// operationFailure is the error of an operation that ended other than succeeded: its public error, which the agent gives
-// only as a fixed text or one PublicMessage accepts, with the token redacted, or errOperationFailed (review S8-F5).
+// operationFailure is the error of an operation that ended other than succeeded: its public error, projected by the agent
+// from the operation's typed reason record (or the frozen legacy reader for older rows), with the token redacted, or
+// errOperationFailed (review S8-F5).
 func (a handoffAgent) operationFailure(op api.Operation) error {
 	if op.Error == "" {
 		return errOperationFailed

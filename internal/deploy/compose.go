@@ -11,13 +11,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +24,7 @@ import (
 	"kedgr/internal/fsretry"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -52,36 +51,35 @@ const (
 	composeRestartLimit   = 2 * time.Minute
 )
 
-const (
-	errAllowRecreateAdmin   Refusal = "recreating a stateful app requires administrator access"
-	errComposeFile          Refusal = "compose file must be non-empty UTF-8 text of at most 512 KiB without NUL"
-	errComposeNotCompose    Refusal = "compose file is for compose apps only"
-	errComposeUnavailable   Refusal = "Compose unavailable"
-	errComposeFiles         Refusal = "compose project files unavailable"
-	errComposeConfig        Refusal = "compose configuration invalid"
-	errComposeNetwork       Refusal = "Compose network unavailable or name mismatch"
-	errComposeOverlay       Refusal = "overlay network unavailable"
-	errComposePlan          Refusal = "compose plan failed"
-	errComposeJournal       Refusal = "compose journal failed"
-	errComposeUp            Refusal = "compose up failed"
-	errComposeReadyHold     Refusal = "Compose project did not stay ready long enough"
-	errComposeRestart       Refusal = "compose restart failed"
-	errComposeFailed        Refusal = "compose deploy failed"
-	errComposeNoFiles       Refusal = "compose project has no deployed files"
-	errComposeSourceMissing Refusal = "compose source unavailable for rollback"
-	errComposeInterrupted   Refusal = "compose deploy interrupted"
-	errComposeRegistry      Refusal = "registry credential unavailable"
-	errComposeEnv           Refusal = "environment value cannot be written to a Compose environment file"
-	errComposeSecret        Refusal = "secret value cannot be written to a Compose environment file"
-	errScaleCompose         Refusal = "scale is for image apps"
-	errExecServiceImage     Refusal = "use --role for an image app"
-	errExecServices         Refusal = "the app has several services: name one with --service"
-	errComposeRole          Refusal = "compose apps have no roles"
+var (
+	errAllowRecreateAdmin   = reason.Fixed(reason.ComposeStatefulRecreateAdmin)
+	errComposeFile          = reason.Fixed(reason.ComposeFileInvalid)
+	errComposeNotCompose    = reason.Fixed(reason.ComposeFileNotComposeApp)
+	errComposeUnavailable   = reason.Fixed(reason.ComposeUnavailable)
+	errComposeFiles         = reason.Fixed(reason.ComposeProjectFilesUnavailable)
+	errComposeConfig        = reason.Fixed(reason.ComposeConfigInvalid)
+	errComposeNetwork       = reason.Fixed(reason.ComposeNetworkUnavailable)
+	errComposeOverlay       = reason.Fixed(reason.OverlayNetworkUnavailable)
+	errComposePlan          = reason.Fixed(reason.ComposePlanFailed)
+	errComposeJournal       = reason.Fixed(reason.ComposeJournalFailed)
+	errComposeRestart       = reason.Fixed(reason.ComposeRestartFailed)
+	errComposeFailed        = reason.Fixed(reason.ComposeDeployFailed)
+	errComposeNoFiles       = reason.Fixed(reason.ComposeProjectNoFiles)
+	errComposeSourceMissing = reason.Fixed(reason.ComposeSourceUnavailable)
+	errComposeInterrupted   = reason.Fixed(reason.ComposeDeployInterrupted)
+	errComposeRegistry      = reason.Fixed(reason.RegistryCredentialUnavailable)
+	errComposeEnv           = reason.Fixed(reason.ComposeEnvWriteFailed)
+	errComposeSecret        = reason.Fixed(reason.ComposeSecretWriteFailed)
+	errScaleCompose         = reason.Fixed(reason.ScaleImageAppOnly)
+	errExecServiceImage     = reason.Fixed(reason.ExecRoleForImageApp)
+	errExecServices         = reason.Fixed(reason.ExecServiceRequired)
+	errComposeRole          = reason.Fixed(reason.ComposeNoRoles)
 )
 
-// composeMessage matches the refusals a Compose plan, an adoption or an exec can name a service, port or app in. Only these
-// dynamic texts are public besides the fixed Refusal values.
-var composeMessage = regexp.MustCompile(`^(service [A-Za-z0-9][A-Za-z0-9._-]{0,127} (exited with code -?[0-9]{1,3}|restarted \(last exit code unavailable\)|is unhealthy|not ready after [0-9]{1,6}s|publishes port [0-9]{1,5}(-[0-9]{1,5})? on all interfaces; bind it to a private address|builds an image; Compose apps deploy images only|binds a path inside the server's Compose directory; use a named volume or a path outside it|(runs privileged|uses the host (network|pid|ipc|uts|user|cgroup) namespace|adds capabilities|maps host devices|relaxes security options|reads an env_file from the host|mounts host path [ -~]{1,200}|shares container [ -~]{1,200}|reads a host file through (secret|config) [A-Za-z0-9][A-Za-z0-9._-]{0,127}); deploy it with an admin token)|volume [A-Za-z0-9][A-Za-z0-9._-]{0,127} uses a host-access driver; deploy it with an admin token|volume [A-Za-z0-9_.-]{1,128} binds a path inside the server's Compose directory; use a named volume or a path outside it|volume [A-Za-z0-9][A-Za-z0-9_.-]{0,127} binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first|volume [A-Za-z0-9_.-]{1,128} keeps its existing configuration: Compose does not change an existing volume, and recreating it would lose its data; restore its driver, options and labels in the file, or give the volume a new name|stateful app [a-z0-9][a-z0-9_-]{0,62} would (recreate|remove) [A-Za-z0-9][A-Za-z0-9._-]{0,127}; deploy with --allow-recreate and an admin token|stateful app [a-z0-9][a-z0-9_-]{0,62} would scale [A-Za-z0-9][A-Za-z0-9._-]{0,127} down from [0-9]{1,6} to [0-9]{1,6} containers; deploy with --allow-recreate and an admin token|removing stateful app [a-z0-9][a-z0-9_-]{0,62} needs --allow-recreate|stateful app [a-z0-9][a-z0-9_-]{0,62} must stay a stateful Compose app; keep kind: compose and stateful: true, or have an admin run kedgr stateful clear [a-z0-9][a-z0-9_-]{0,62}|stateful app [a-z0-9][a-z0-9_-]{0,62} must keep its Compose project; keep project_name, or have an admin run kedgr stateful clear [a-z0-9][a-z0-9_-]{0,62}|adoption would change (service|volume) [A-Za-z0-9][A-Za-z0-9._-]{0,127}; align the manifest first|no running container for [a-z0-9][a-z0-9_-]{0,62}(/[A-Za-z0-9][A-Za-z0-9._-]{0,127})?)$`)
+var (
+	errComposeUp        = reason.Fixed(reason.ComposeUpFailed)
+	errComposeReadyHold = reason.Fixed(reason.ComposeReadyHoldFailed)
+)
 
 // composeHash matches one config hash printed by `compose config --hash`.
 var composeHash = regexp.MustCompile(`^[A-Za-z0-9:._-]{8,256}$`)
@@ -185,8 +183,7 @@ func (c *Controller) stageCompose(ctx context.Context, dir string, req Request) 
 	}
 	vars, err := c.resolveEnv(ctx, app.Env)
 	if err != nil {
-		var r Refusal
-		if errors.As(err, &r) {
+		if r, ok := reason.From(err); ok {
 			return "", r
 		}
 		return "", errComposeEnv
@@ -350,16 +347,15 @@ func (v composeConfigVolume) external() bool {
 // check it, never that it passed (4d, S35-11).
 type ComposeUncheckable struct{ Reason Refusal }
 
-func (e ComposeUncheckable) Error() string { return string(e.Reason) }
+func (e ComposeUncheckable) Error() string { return e.Reason.Text() }
 
 // errLogDriverUnread is the reason a Compose app's logs could not be checked when its server's daemon did not report its
 // default log driver.
-const errLogDriverUnread Refusal = "the server's log driver could not be read"
+var errLogDriverUnread = reason.Fixed(reason.LogDriverUnavailable)
 
-// uncheckable is err as ComposeUncheckable when it is a refusal PublicMessage accepts, and err otherwise.
+// uncheckable is err as ComposeUncheckable when it carries a typed reason, and err otherwise.
 func uncheckable(err error) error {
-	var r Refusal
-	if errors.As(err, &r) && PublicMessage(string(r)) {
+	if r, ok := reason.From(err); ok {
 		return ComposeUncheckable{r}
 	}
 	return err
@@ -467,26 +463,28 @@ func (in composeInputs) guarded() bool {
 	return in.Stateful && !in.AllowRecreate
 }
 
-// PortBlocker describes an explicitly published port bound to all interfaces.
+// PortBlocker formats an explicitly published port bound to all interfaces for
+// local offline CLI validation. Stored and served refusals use reason.ComposePort.
 func PortBlocker(service, port string) string {
-	return fmt.Sprintf("service %s publishes port %s on all interfaces; bind it to a private address", service, port)
+	return reason.ComposePortText(service, port)
 }
 
-// BuildBlocker describes a service that builds an image.
+// BuildBlocker formats a service that builds an image for local offline CLI
+// validation. Stored and served refusals use reason.ComposeBuild.
 func BuildBlocker(service string) string {
-	return fmt.Sprintf("service %s builds an image; Compose apps deploy images only", service)
+	return reason.ComposeBuildText(service)
 }
 
-func bindBlocker(service string) string {
-	return fmt.Sprintf("service %s binds a path inside the server's Compose directory; use a named volume or a path outside it", service)
+func bindBlocker(service string) reason.Reason {
+	return reason.ComposeBindInRoot(service)
 }
 
-func deviceBlocker(volume string) string {
-	return fmt.Sprintf("volume %s binds a path inside the server's Compose directory; use a named volume or a path outside it", volume)
+func deviceBlocker(volume string) reason.Reason {
+	return reason.ComposeVolumeBindInRoot(volume)
 }
 
-func existingDeviceBlocker(volume string) string {
-	return fmt.Sprintf("volume %s binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first", volume)
+func existingDeviceBlocker(volume string) reason.Reason {
+	return reason.ComposeExistingVolumeBindInRoot(volume)
 }
 
 // insideComposeRoot reports whether path is relative, or is root itself or lies under it.
@@ -528,17 +526,37 @@ func hasBindOption(o string) bool {
 	return false
 }
 
-func statefulBlocker(app, service, action string) string {
-	verb := "recreate"
-	if action == "remove" {
-		verb = "remove"
+func statefulBlocker(app, service, action string) reason.Reason {
+	switch action {
+	case "recreate":
+		return reason.StatefulRecreate(app, service)
+	case "remove":
+		return reason.StatefulRemove(app, service)
+	default:
+		return reason.Fixed(reason.ComposePlanFailed)
 	}
-	return fmt.Sprintf("stateful app %s would %s %s; deploy with --allow-recreate and an admin token", app, verb, service)
 }
 
-// buildComposePlan compares the configured services and volumes with what exists and lists the blockers. It makes no
-// calls, so it is the same whether the plan is a dry run or a deploy.
+func blockerTexts(blockers []reason.Reason) []string {
+	if len(blockers) == 0 {
+		return nil
+	}
+	out := make([]string, len(blockers))
+	for i, b := range blockers {
+		out[i] = b.Text()
+	}
+	return out
+}
+
+// buildComposePlan projects checkedComposePlan to the public ComposePlan for callers that only need the plan.
 func buildComposePlan(in composeInputs) ComposePlan {
+	plan, _ := checkedComposePlan(in)
+	return plan
+}
+
+// checkedComposePlan compares the configured services and volumes with what exists and lists the typed blockers in
+// display order. It makes no calls, so it is the same whether the plan is a dry run or a deploy.
+func checkedComposePlan(in composeInputs) (ComposePlan, []reason.Reason) {
 	plan := ComposePlan{Project: in.Project, Services: []ComposeService{}, Volumes: []ComposeVolume{}}
 	byService := map[string][]engine.ComposeContainer{}
 	orphans := map[string]bool{}
@@ -552,16 +570,16 @@ func buildComposePlan(in composeInputs) ComposePlan {
 			orphans[ctr.Service] = true
 		}
 	}
-	var blockers []string
+	var blockers []reason.Reason
 	actions := map[string]string{}
 	for _, name := range sortedKeys(in.Config.Services) {
 		svc := in.Config.Services[name]
 		if len(svc.Build) > 0 && string(svc.Build) != "null" {
-			blockers = append(blockers, BuildBlocker(name))
+			blockers = append(blockers, reason.ComposeBuild(name))
 		}
 		for _, p := range svc.Ports {
 			if p.Published != "" && (p.HostIP == "" || p.HostIP == "0.0.0.0" || p.HostIP == "::") {
-				blockers = append(blockers, PortBlocker(name, p.Published))
+				blockers = append(blockers, reason.ComposePort(name, p.Published))
 				break
 			}
 		}
@@ -653,7 +671,7 @@ func buildComposePlan(in composeInputs) ComposePlan {
 		for _, key := range sortedKeys(in.Config.Volumes) {
 			v := in.Config.Volumes[key]
 			if (v.Driver != "" && v.Driver != "local") || len(v.DriverOpts) > 0 || in.HostVolumes[key] {
-				blockers = append(blockers, fmt.Sprintf("volume %s uses a host-access driver%s", key, hostAccessSuffix))
+				blockers = append(blockers, reason.ComposeHostAccessVolume(key))
 			}
 		}
 		for _, name := range sortedKeys(in.Config.Services) {
@@ -673,26 +691,31 @@ func buildComposePlan(in composeInputs) ComposePlan {
 			}
 		}
 	}
-	plan.Blockers = blockers
-	return plan
+	plan.Blockers = blockerTexts(blockers)
+	return plan, blockers
 }
-
-// hostAccessSuffix ends the refusal for a setting that reaches the host. Only an administrator's token may deploy it.
-const hostAccessSuffix = "; deploy it with an admin token"
 
 // hostAccessBlockers lists what one service reaches on the host: privileged mode, host namespaces, added capabilities,
 // host devices, relaxed security options, host bind mounts, env_file, and secrets or configs read from host files.
-func hostAccessBlockers(name string, svc composeConfigService, cfg composeConfigFile) []string {
-	var out []string
+func hostAccessBlockers(name string, svc composeConfigService, cfg composeConfigFile) []reason.Reason {
+	var out []reason.Reason
 	if svc.Privileged {
-		out = append(out, fmt.Sprintf("service %s runs privileged%s", name, hostAccessSuffix))
+		out = append(out, reason.ComposePrivileged(name))
 	}
-	namespaces := []struct{ label, mode string }{
-		{"network", svc.NetworkMode}, {"pid", svc.Pid}, {"ipc", svc.Ipc}, {"uts", svc.Uts}, {"user", svc.UsernsMode}, {"cgroup", svc.Cgroup},
+	namespaces := []struct {
+		mode string
+		make func(string) reason.Reason
+	}{
+		{svc.NetworkMode, reason.ComposeHostNetwork},
+		{svc.Pid, reason.ComposeHostPID},
+		{svc.Ipc, reason.ComposeHostIPC},
+		{svc.Uts, reason.ComposeHostUTS},
+		{svc.UsernsMode, reason.ComposeHostUser},
+		{svc.Cgroup, reason.ComposeHostCgroup},
 	}
 	for _, ns := range namespaces {
 		if ns.mode == "host" {
-			out = append(out, fmt.Sprintf("service %s uses the host %s namespace%s", name, ns.label, hostAccessSuffix))
+			out = append(out, ns.make(name))
 		}
 	}
 	// A namespace or volume shared with a container outside the project shares that container's resources. Only a
@@ -708,33 +731,33 @@ func hostAccessBlockers(name string, svc composeConfigService, cfg composeConfig
 		}
 	}
 	if len(svc.CapAdd) > 0 {
-		out = append(out, fmt.Sprintf("service %s adds capabilities%s", name, hostAccessSuffix))
+		out = append(out, reason.ComposeCapAdd(name))
 	}
 	if nonEmptyJSON(svc.Devices) || len(svc.DeviceCgroupRules) > 0 {
-		out = append(out, fmt.Sprintf("service %s maps host devices%s", name, hostAccessSuffix))
+		out = append(out, reason.ComposeHostDevices(name))
 	}
 	for _, opt := range svc.SecurityOpt {
 		if relaxesSecurity(opt) {
-			out = append(out, fmt.Sprintf("service %s relaxes security options%s", name, hostAccessSuffix))
+			out = append(out, reason.ComposeRelaxedSecurity(name))
 			break
 		}
 	}
 	for _, m := range svc.Volumes {
 		if m.Type == "bind" {
-			out = append(out, fmt.Sprintf("service %s mounts host path %s%s", name, safePath(m.Source), hostAccessSuffix))
+			out = append(out, reason.ComposeHostPath(name, m.Source))
 		}
 	}
 	if nonEmptyJSON(svc.EnvFile) {
-		out = append(out, fmt.Sprintf("service %s reads an env_file from the host%s", name, hostAccessSuffix))
+		out = append(out, reason.ComposeEnvFile(name))
 	}
 	for _, ref := range svc.Secrets {
 		if cfg.Secrets[ref.Source].File != "" {
-			out = append(out, fmt.Sprintf("service %s reads a host file through secret %s%s", name, ref.Source, hostAccessSuffix))
+			out = append(out, reason.ComposeHostSecretFile(name, ref.Source))
 		}
 	}
 	for _, ref := range svc.Configs {
 		if cfg.Configs[ref.Source].File != "" {
-			out = append(out, fmt.Sprintf("service %s reads a host file through config %s%s", name, ref.Source, hostAccessSuffix))
+			out = append(out, reason.ComposeHostConfigFile(name, ref.Source))
 		}
 	}
 	return out
@@ -743,19 +766,6 @@ func hostAccessBlockers(name string, svc composeConfigService, cfg composeConfig
 // relaxesSecurity reports whether a security_opt entry switches a protection off.
 func relaxesSecurity(opt string) bool {
 	return strings.Contains(opt, "unconfined") || strings.Contains(opt, "label:disable") || strings.Contains(opt, "label=disable")
-}
-
-// safePath returns a host path that a refusal may show: short printable ASCII. Any other path is not shown.
-func safePath(p string) string {
-	if p == "" || len(p) > 200 {
-		return "(path not shown)"
-	}
-	for i := 0; i < len(p); i++ {
-		if p[i] < 0x20 || p[i] > 0x7e {
-			return "(path not shown)"
-		}
-	}
-	return p
 }
 
 // sharedContainer returns the container a reference names. A reference is "container:NAME", optionally followed by a
@@ -771,8 +781,8 @@ func sharedContainer(ref string) (string, bool) {
 
 // sharesContainerBlocker refuses a service that shares a container outside the project. The name is shown only when
 // it is safe to show.
-func sharesContainerBlocker(service, container string) string {
-	return fmt.Sprintf("service %s shares container %s%s", service, safePath(container), hostAccessSuffix)
+func sharesContainerBlocker(service, container string) reason.Reason {
+	return reason.ComposeSharesContainer(service, container)
 }
 
 // nonEmptyJSON reports whether a list or object in a Compose config holds anything.
@@ -781,19 +791,19 @@ func nonEmptyJSON(raw json.RawMessage) bool {
 	return t != "" && t != "null" && t != "[]" && t != "{}"
 }
 
-// firstDifference names the first service or volume an adoption would change, or returns "" when it would change none.
-func firstDifference(p ComposePlan) string {
+// firstDifference names the first service or volume an adoption would change, or returns zero when it would change none.
+func firstDifference(p ComposePlan) reason.Reason {
 	for _, s := range p.Services {
 		if s.Action != "keep" {
-			return "service " + s.Name
+			return reason.ComposeAdoptionServiceChange(s.Name)
 		}
 	}
 	for _, v := range p.Volumes {
 		if v.Action != "keep" {
-			return "volume " + v.Name
+			return reason.ComposeAdoptionVolumeChange(v.Name)
 		}
 	}
-	return ""
+	return reason.Reason{}
 }
 
 // composePlanIn plans req inside dir, which holds the staged files. It makes no changes. files are extra Compose files
@@ -1019,7 +1029,8 @@ func (c *Controller) composePlanIn(ctx context.Context, dir string, actor Actor,
 			in.Only[name] = true
 		}
 	}
-	return composeChecked{Plan: buildComposePlan(in), Guarded: in.guarded() && !in.Adopt, Config: cfg, Hashes: hashes, Containers: containers, Site: site}, nil
+	plan, blockers := checkedComposePlan(in)
+	return composeChecked{Plan: plan, Blockers: blockers, Guarded: in.guarded() && !in.Adopt, Config: cfg, Hashes: hashes, Containers: containers, Site: site}, nil
 }
 
 // planCompose plans a Compose deploy or adoption without changing anything. Blockers are part of the plan.
@@ -1112,30 +1123,26 @@ func (c *Controller) composeOperationSite(ctx context.Context, req Request, m ma
 func (c *Controller) runComposeRestart(ctx context.Context, m manifest.Manifest, req Request) state.Outcome {
 	site, err := c.composeOperationSite(ctx, req, m)
 	if err != nil {
-		return failedWith(stepRestartComposeLookup, err)
+		return failedAt(stepRestartComposeLookup, refusalOr(err, errComposeFailed))
 	}
 	project := m.ComposeProject(c.Environment, req.App)
 	rctx, cancel := context.WithTimeout(ctx, composeRestartLimit)
 	defer cancel()
 	if _, _, err := site.RunCompose(rctx, engine.ComposeRun{Project: project, Dir: c.composeDir(project), Command: engine.ComposeRestart{}}); err != nil {
-		return failedWith(stepRestartComposeRun, site.failure(err, errComposeRestart))
+		return failedAt(stepRestartComposeRun, refusalOr(site.failure(err, errComposeRestart), errComposeFailed))
 	}
 	return state.Outcome{State: "succeeded"}
 }
 
-// failedWith records err as the failure text. Refusals keep their text; anything else gets a generic message.
-func failedWith(step failureStep, err error) state.Outcome {
-	var r Refusal
-	if errors.As(err, &r) {
-		return failedAt(step, string(r))
-	}
-	return failedAt(step, string(errComposeFailed))
+// reasonTextEvent is the public event data for one blocker message.
+func reasonTextEvent(text string) json.RawMessage {
+	b, _ := json.Marshal(api.ReasonEvent{Reason: text}) //nolint:errcheck // A string-only struct always marshals as JSON.
+	return b
 }
 
-// reasonEvent is the public event data for one blocker.
-func reasonEvent(text string) json.RawMessage {
-	b, _ := json.Marshal(api.ReasonEvent{Reason: text}) //nolint:errcheck // A string-only map always marshals as JSON.
-	return b
+// reasonEvent is the public event data for one typed blocker.
+func reasonEvent(r reason.Reason) json.RawMessage {
+	return reasonTextEvent(r.Text())
 }
 
 // composeDigest is the release digest of a Compose deploy: the SHA-256 of the file it ran.
@@ -1164,7 +1171,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 			}
 		}
 		c.recordPreflight(ctx, op.ID, "compose plan", err)
-		return failedWith(composePreflightStep(err, step), err)
+		return failedAt(composePreflightStep(err, step), refusalOr(err, errComposeFailed))
 	}
 
 	req.rollback = rollback
@@ -1255,15 +1262,15 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		return failPreflight(stepComposePlan, err)
 	}
 	plan := checked.Plan
-	for _, b := range plan.Blockers {
+	for _, b := range checked.Blockers {
 		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonEvent(b)}) //nolint:errcheck // The first blocker determines the refusal.
 	}
-	if len(plan.Blockers) > 0 {
-		return failPreflight(stepComposeBlockers, Refusal(plan.Blockers[0]))
+	if len(checked.Blockers) > 0 {
+		return failPreflight(stepComposeBlockers, checked.Blockers[0])
 	}
 	if req.Adopt {
-		if first := firstDifference(plan); first != "" {
-			return failPreflight(stepComposeAdoption, Refusal("adoption would change "+first+"; align the manifest first"))
+		if diff := firstDifference(plan); !diff.IsZero() {
+			return failPreflight(stepComposeAdoption, diff)
 		}
 	}
 	// The check step of a publishing deploy confirms, before the project changes, that its routes and records can be
@@ -1275,7 +1282,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 			ing, err = c.publishCheck(ctx, op.ID, req, wants)
 		}
 		if err != nil {
-			return failedAt(stepComposePublishCheck, ingressFailure(err, errIngressPublish))
+			return failedAt(stepComposePublishCheck, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 		}
 	}
 	if handoff {
@@ -1293,23 +1300,23 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		Project     string `json:"project"`
 	}{req.ComposeFile, project})
 	if err != nil {
-		return failedWith(stepComposeSource, errComposeJournal)
+		return failedAt(stepComposeSource, errComposeJournal)
 	}
 	// The source is journaled before the project directory changes, so a rollback can redeploy this file. It is the Compose
 	// deploy's point of no return: Compose has no compensation, so from the first change a cancel is refused.
 	if err = c.cross(ctx, op.ID, state.Intent{Ordinal: composeSourceOrdinal, Kind: "compose_source", Name: project, Desired: source}, reasonCompose); err != nil {
 		if isCancelled(err) {
-			return failedWith(stepComposeSource, err)
+			return failedAt(stepComposeSource, refusalOr(err, errComposeFailed))
 		}
-		return failedWith(stepComposeSource, errComposeJournal)
+		return failedAt(stepComposeSource, errComposeJournal)
 	}
 	dir, err := c.replaceProjectDir(stage, project)
 	if err != nil {
-		return failedWith(stepComposeInstall, err)
+		return failedAt(stepComposeInstall, refusalOr(err, errComposeFailed))
 	}
 	manifestJSON, err := json.Marshal(req.Manifest)
 	if err != nil {
-		return failedWith(stepComposeManifest, errComposeJournal)
+		return failedAt(stepComposeManifest, errComposeJournal)
 	}
 	cleared := c.accountedRetainedData(req.Manifest, req.App)
 	if to := composeTargetServer(checked.Site.server, c.hosts()); to != "" {
@@ -1320,14 +1327,14 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	release := &state.Release{App: req.App, Digest: composeDigest(req.ComposeFile), Commit: req.Commit, Modified: req.Modified, Manifest: manifestJSON, ClearedRetained: cleared}
 	settings, err := releaseSettings(req, rollback)
 	if err != nil {
-		return failedWith(stepComposeSettings, errComposeJournal)
+		return failedAt(stepComposeSettings, errComposeJournal)
 	}
 	if req.Adopt {
 		// On another server the node has no directory for the project yet, so a restart or down there would find nothing:
 		// install the adopted files there, as replaceProjectDir did here, and start nothing (4d review F7).
 		if checked.Site.remote {
 			if _, _, err := checked.Site.RunCompose(ctx, engine.ComposeRun{Project: project, Dir: dir, Command: engine.ComposeInstall{}}); err != nil {
-				return failedWith(stepComposeAdoptionInstall, checked.Site.failure(err, errComposeFiles))
+				return failedAt(stepComposeAdoptionInstall, refusalOr(checked.Site.failure(err, errComposeFiles), errComposeFailed))
 			}
 		}
 		return c.finishComposePublish(ctx, op.ID, req, ing, state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: release, Settings: settings})
@@ -1338,10 +1345,10 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	}
 	// The run is journaled before up starts, so recovery knows a run may have changed the project.
 	if err = c.Store.RecordIntent(ctx, op.ID, state.Intent{Ordinal: composeRunOrdinal, Kind: "compose", Name: project, Desired: source}); err != nil {
-		return failedWith(stepComposeRunIntent, errComposeJournal)
+		return failedAt(stepComposeRunIntent, errComposeJournal)
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "issued", json.RawMessage(`{}`)); err != nil {
-		return failedWith(stepComposeRunReceipt, errComposeJournal)
+		return failedAt(stepComposeRunReceipt, errComposeJournal)
 	}
 	// Kedgr judges readiness itself: Compose's --wait fails a project whose service has exited, even with code 0, so a
 	// one-shot service could never be deployed. The budget counts from before up, as Compose's wait timeout did.
@@ -1397,16 +1404,15 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	}
 	if err != nil {
 		if err := c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
-			return failedWith(stepComposeResult, errComposeJournal)
+			return failedAt(stepComposeResult, errComposeJournal)
 		}
-		var r Refusal
-		if errors.As(err, &r) {
-			return failedWith(runStep, r)
+		if r, ok := reason.From(err); ok {
+			return failedAt(runStep, r)
 		}
-		return failedWith(runStep, errComposeUp)
+		return failedAt(runStep, errComposeUp)
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
-		return failedWith(stepComposeResult, errComposeJournal)
+		return failedAt(stepComposeResult, errComposeJournal)
 	}
 	return c.finishComposePublish(ctx, op.ID, req, ing, state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: release, Settings: settings})
 }
@@ -1460,7 +1466,7 @@ func parseComposePS(out []byte) (map[string][]api.Replica, error) {
 
 type composeObservation struct {
 	replica    api.Replica
-	failure    string
+	failure    reason.Reason
 	incomplete bool
 	// err is the container inspect's error, which the wait classifies with its site: a server that gave no answer fails
 	// the wait with its text, and only container state Docker did report can be incomplete.
@@ -1484,7 +1490,7 @@ func (c *Controller) observeCompose(ctx context.Context, host Host, services map
 }
 
 func (c *Controller) observeComposeContainer(ctx context.Context, host Host, inspector composeInspector, name string, ps api.Replica, upStarted time.Time) (observed composeObservation) {
-	if failure := composeContainerFailure(name, ps); failure != "" {
+	if failure := composeContainerFailure(name, ps); !failure.IsZero() {
 		return composeObservation{replica: ps, failure: failure}
 	}
 	id := ps.ContainerID
@@ -1520,7 +1526,7 @@ func (c *Controller) observeComposeContainer(ctx context.Context, host Host, ins
 		obs.failure = composeRestartFailure(ctx, host, name, id, live, upStarted, observedAt)
 		return obs
 	}
-	if obs.failure = composeContainerFailure(name, current); obs.failure != "" {
+	if obs.failure = composeContainerFailure(name, current); !obs.failure.IsZero() {
 		return obs
 	}
 	switch current.State {
@@ -1561,7 +1567,7 @@ func composeRestartSinceUp(live engine.ContainerSnapshot, since, until time.Time
 }
 
 // composeRestartFailure names the exit that restarted a container, read from host, the project's server.
-func composeRestartFailure(ctx context.Context, host Host, name, id string, live engine.ContainerSnapshot, since, until time.Time) string {
+func composeRestartFailure(ctx context.Context, host Host, name, id string, live engine.ContainerSnapshot, since, until time.Time) reason.Reason {
 	if live.ExitCode != nil && (live.State == "restarting" || live.State == "exited" || live.State == "dead") {
 		return composeExitFailure(name, *live.ExitCode)
 	}
@@ -1572,10 +1578,10 @@ func composeRestartFailure(ctx context.Context, host Host, name, id string, live
 			return composeExitFailure(name, code)
 		}
 	}
-	return "service " + name + " restarted (last exit code unavailable)"
+	return reason.ComposeServiceRestarted(name)
 }
 
-func composeContainerFailure(name string, r api.Replica) string {
+func composeContainerFailure(name string, r api.Replica) reason.Reason {
 	switch {
 	case r.State == "dead":
 		if r.ExitCode == nil {
@@ -1585,18 +1591,18 @@ func composeContainerFailure(name string, r api.Replica) string {
 	case r.State == "exited" && r.ExitCode != nil && *r.ExitCode != 0:
 		return composeExitFailure(name, *r.ExitCode)
 	case r.State == "running" && r.Health == "unhealthy":
-		return "service " + name + " is unhealthy"
+		return reason.ComposeServiceUnhealthy(name)
 	}
-	return ""
+	return reason.Reason{}
 }
 
-func composeExitFailure(name string, code int) string {
-	return fmt.Sprintf("service %s exited with code %d", name, code)
+func composeExitFailure(name string, code int) reason.Reason {
+	return reason.ComposeServiceExited(name, code)
 }
 
 // composeVerdict considers services in name order. A definite failure takes precedence over an incomplete read or a
 // pending service. When the poll is incomplete, all three results are zero and the wait retries the read.
-func composeVerdict(services map[string][]composeObservation) (ready bool, pending string, failure string) {
+func composeVerdict(services map[string][]composeObservation) (ready bool, pending string, failure reason.Reason) {
 	names := make([]string, 0, len(services))
 	for name := range services {
 		names = append(names, name)
@@ -1607,7 +1613,7 @@ func composeVerdict(services map[string][]composeObservation) (ready bool, pendi
 		for _, obs := range services[name] {
 			r := obs.replica
 			switch {
-			case obs.failure != "":
+			case !obs.failure.IsZero():
 				return false, "", obs.failure
 			case obs.incomplete:
 				incomplete = true
@@ -1619,9 +1625,9 @@ func composeVerdict(services map[string][]composeObservation) (ready bool, pendi
 		}
 	}
 	if incomplete {
-		return false, "", ""
+		return false, "", reason.Reason{}
 	}
-	return pending == "", pending, ""
+	return pending == "", pending, reason.Reason{}
 }
 
 // waitCompose requires a fresh ready poll started after the hold, within the deploy deadline. Docker events can wake a poll
@@ -1678,8 +1684,8 @@ func (c *Controller) waitComposeOn(ctx context.Context, site composeSite, projec
 				return f
 			}
 			ready, pending, failure := composeVerdict(observed)
-			if failure != "" {
-				return Refusal(failure)
+			if !failure.IsZero() {
+				return failure
 			}
 			observedAt := time.Now()
 			if !observedAt.Before(deadline) {
@@ -1702,7 +1708,7 @@ func (c *Controller) waitComposeOn(ctx context.Context, site composeSite, projec
 					return nil
 				}
 			} else if pending != "" {
-				timeout = Refusal("service " + pending + " not ready after " + strconv.FormatInt(int64(budget/time.Second), 10) + "s")
+				timeout = reason.ComposeServiceNotReady(pending, int64(budget/time.Second))
 			} else {
 				timeout = errComposeUp
 			}
@@ -2072,8 +2078,8 @@ func composeClaimLabels(project string, cfg composeConfigFile) map[state.Claim]s
 	return labels
 }
 
-func composeClaimConflict(label string) Refusal {
-	return Refusal("Compose " + label + " name is taken by another project or environment on this server")
+func composeClaimConflict(label string) reason.Reason {
+	return reason.ComposeClaimConflict(label)
 }
 
 func sanitizeComposeConflict(err error, labels map[state.Claim]string) error {
@@ -2088,13 +2094,15 @@ func sanitizeComposeConflict(err error, labels map[state.Claim]string) error {
 
 var composeResourceKey = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
-func invalidComposeName(kind, key string) Refusal {
-	resource := kind
-	if kind != "project" {
-		if !composeResourceKey.MatchString(key) {
-			return errComposeConfig
-		}
-		resource += "." + key
+func invalidComposeName(kind, key string) reason.Reason {
+	switch kind {
+	case "project":
+		return reason.ComposeInvalidProjectName()
+	case "volumes":
+		return reason.ComposeInvalidVolumeName(key)
+	case "networks":
+		return reason.ComposeInvalidNetworkName(key)
+	default:
+		return reason.Fixed(reason.ComposeConfigInvalid)
 	}
-	return Refusal(fmt.Sprintf("Compose %s name is not a valid Docker name of at most 128 characters", resource))
 }

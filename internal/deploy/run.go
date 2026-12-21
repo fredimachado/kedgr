@@ -5,14 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"regexp"
-	"strings"
 	"time"
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -23,21 +22,18 @@ const runStopGrace = 10
 // exec and a schema revert, which an operation of its own kind never shares.
 const runOrdinal = 30100
 
-const (
-	errRunCommand     Refusal = "run requires a command after --"
-	errRunTimeout     Refusal = "timeout must be from 1s to 24h"
-	errRunCompose     Refusal = "run is for image apps; use exec --service"
-	errRunRoles       Refusal = "the app has several roles: name one with --role"
-	errRunRoleUnknown Refusal = "role is not a role of the app"
-	errRunNonzero     Refusal = "run returned nonzero"
-	errRunPrepare     Refusal = "run preflight failed"
+var (
+	errRunCommand     = reason.Fixed(reason.RunCommandRequired)
+	errRunTimeout     = reason.Fixed(reason.RunTimeoutInvalid)
+	errRunCompose     = reason.Fixed(reason.RunImageAppOnly)
+	errRunRoles       = reason.Fixed(reason.RunRoleRequired)
+	errRunRoleUnknown = reason.Fixed(reason.RunRoleUnknown)
+	errRunNonzero     = reason.Fixed(reason.RunReturnedNonzero)
+	errRunPrepare     = reason.Fixed(reason.RunPreflightFailed)
 )
 
 // errRunNotDeployed is the refusal of a remove of an app that is not deployed, for a run of one too.
-const errRunNotDeployed = errRemoveNotDeployed
-
-// runTimedOut matches the failure of a run that ran past its time limit.
-var runTimedOut = regexp.MustCompile(`^run timed out after [0-9a-z.]{2,24}$`)
+var errRunNotDeployed = errRemoveNotDeployed
 
 // runEngine is what a run needs of Docker beyond the one-off container calls: removing the container once its output is kept.
 type runEngine interface {
@@ -130,8 +126,8 @@ func (c *Controller) prepareRun(ctx context.Context, req Request) (runTarget, pr
 			c.dropReservation(capCtx, reserved)
 		}
 	}()
-	if _, msg, err := c.ensureImage(ctx, p, []manifest.Where{t.Manifest.RoleWhere(req.App, t.Role)}); err != nil {
-		return runTarget{}, preparedPlan{}, reservation{}, Refusal(msg)
+	if _, failure, err := c.ensureImage(ctx, p, []manifest.Where{t.Manifest.RoleWhere(req.App, t.Role)}); err != nil {
+		return runTarget{}, preparedPlan{}, reservation{}, refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed))
 	}
 	transferred = true
 	return t, p, reserved, nil
@@ -154,11 +150,14 @@ func (c *Controller) planRun(ctx context.Context, actor Actor, req Request) (Pla
 func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor, req Request) (outcome state.Outcome) {
 	ctx = withHostScope(ctx)
 	if !actor.Admin {
-		return failedAt(stepRunAuthorization, "administrator required")
+		return failedAt(stepRunAuthorization, errSessionAdmin)
 	}
 	t, p, reserved, err := c.prepareRun(ctx, req)
 	if err != nil {
-		return failedAt(stepRunPrepare, publicOr(err, errRunPrepare).Error())
+		if r, ok := reason.From(err); ok {
+			return failedAt(stepRunPrepare, r)
+		}
+		return failedAt(stepRunPrepare, errRunPrepare)
 	}
 	defer func() {
 		capCtx, done := captureContext(ctx)
@@ -167,28 +166,31 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 	}()
 	h, server, err := c.oneOffHost(ctx, p, t.Role, t.Volumes)
 	if err != nil {
-		return failedAt(stepRunPlacement, publicOr(err, errRunPrepare).Error())
+		if r, ok := reason.From(err); ok {
+			return failedAt(stepRunPlacement, r)
+		}
+		return failedAt(stepRunPlacement, errRunPrepare)
 	}
 	e, ok := h.(runEngine)
 	if !ok {
-		return failedAt(stepRunCapability, "one-off containers unavailable")
+		return failedAt(stepRunCapability, reason.Fixed(reason.OneOffContainersUnavailable))
 	}
 	redact, ok := c.redactor(ctx)
 	if !ok {
-		return failedAt(stepRunRedaction, "secret redaction unavailable")
+		return failedAt(stepRunRedaction, reason.Fixed(reason.SecretRedactionUnavailable))
 	}
 	_, runErr := c.runOneOff(ctx, op.ID, p, oneOff{Ordinal: runOrdinal, Kind: "run", Role: t.Role, Argv: req.Command, Timeout: t.Timeout, Resources: t.Limits, Volumes: t.Volumes, host: h, server: server})
 	container, exit, finished, err := c.runContainer(ctx, op.ID)
 	if err != nil {
-		return state.Outcome{State: "recovery_required", Err: "run journal requires recovery"}
+		return recoveryOutcome(reason.Fixed(reason.RunJournalRecovery), state.Outcome{})
 	}
-	outcome = failedAt(stepRunExecution, string(errRunNonzero))
+	outcome = failedAt(stepRunExecution, errRunNonzero)
 	switch {
 	case runErr == nil:
 		outcome = state.Outcome{State: "succeeded"}
 	case isCancelled(runErr):
 		// The container was stopped when the cancel was accepted. Its output so far is kept, as for a run that timed out.
-		outcome.Err = errCancelled
+		outcome = failedAt(stepRunExecution, reason.Fixed(reason.OperationCancelled))
 	case finished:
 		// The command ran to an end with a non-zero exit code.
 	case errors.Is(runErr, ErrOneOffUncertain):
@@ -199,21 +201,21 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 			cancel()
 			var status *engine.StatusError
 			if err != nil && (!errors.As(err, &status) || status.Code != 404) {
-				return state.Outcome{State: "recovery_required", Err: "one-off outcome uncertain"}
+				return recoveryOutcome(reason.Fixed(reason.OneOffUncertainCategory), state.Outcome{})
 			}
 		}
 		exit = -1
-		outcome.Err = "one-off outcome uncertain"
+		outcome = failedAt(stepRunExecution, reason.Fixed(reason.OneOffUncertainCategory))
 		var failure *oneOffFailure
-		if errors.As(runErr, &failure) && strings.Contains(failure.diagnostic.Error, errTimedOut) {
-			outcome = failedAt(stepRunTimeout, "run timed out after "+t.Timeout.String())
+		if errors.As(runErr, &failure) && failure.timedOut {
+			outcome = failedAt(stepRunTimeout, reason.RunTimeout(t.Timeout))
 		}
 	default:
-		return failedAt(stepRunPrepare, "run preflight failed")
+		return failedAt(stepRunPrepare, errRunPrepare)
 	}
 	if container != "" {
 		if err = c.recordRunOutput(ctx, e, op.ID, req.Command, container, exit, redact); err != nil {
-			return state.Outcome{State: "recovery_required", Err: "run result unavailable"}
+			return recoveryOutcome(reason.Fixed(reason.RunResultUnavailable), state.Outcome{})
 		}
 		rmCtx, cancel := captureContext(ctx)
 		_ = e.RemoveContainer(rmCtx, container) //nolint:errcheck // The recorded command output and exit status determine the operation outcome.

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"kedgr/internal/reason"
 )
 
 // plainAdmission is a valid admission that is not part of a deploy run.
@@ -184,7 +186,7 @@ func TestRecoveryKeepsTheRunLeaseOnTheOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantRunLock(t, s, "ci", op1, LockRun{Apps: 2, Done: 0})
-	if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op1, "checked by hand", "operation failed: recovery resolution"); err != nil {
+	if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op1, "checked by hand", reason.Fixed(reason.OperationResolution)); err != nil {
 		t.Fatal(err)
 	}
 	wantNoLock(t, s)

@@ -7,6 +7,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 	"os"
 	"path/filepath"
@@ -831,7 +832,7 @@ func TestRecoveryKeepsRecordedSchemaStates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "held", SchemaBefore: "v1", SchemaAfter: "v2"}); err != nil {
+	if err = s.Finish(ctx, op.ID, recoveryOutcome(reason.Fixed(reason.ServiceRecoveryRequired), state.Outcome{SchemaBefore: "v1", SchemaAfter: "v2"})); err != nil {
 		t.Fatal(err)
 	}
 	engine1 := &positiveEngine{}

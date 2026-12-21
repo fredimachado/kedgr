@@ -147,6 +147,7 @@ chmod 600 "$RUN/agent.json.new"
 mv -f "$RUN/agent.json.new" "$RUN/agent.json"
 start_agent >/dev/null 2>&1 || die "start ordinary agent on v34 state"
 
+expected_schema=$(current_schema_version) || die "read current schema version"
 migrated_ver=$(python3 - "$RUN/state/state.db" <<'PY'
 import sqlite3, sys
 con = sqlite3.connect(sys.argv[1])
@@ -154,8 +155,8 @@ v = con.execute("PRAGMA user_version").fetchone()[0]
 con.close()
 print(v)
 PY
-)
-expect_eq "agent migrated isolated state to schema v35" "35" "$migrated_ver"
+) || die "read migrated schema version"
+expect_eq "agent migrated isolated state to schema v$expected_schema" "$expected_schema" "$migrated_ver"
 
 # 2. Query GET cloudflare/credential with read, deploy and admin tokens. Only admin succeeds; original secret stays manual.
 read_token=$(api_token cf-read --scope read) || die "create read token"

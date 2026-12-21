@@ -21,6 +21,7 @@ import (
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -327,14 +328,14 @@ func TestComposeIngressConflictStopsBeforeUp(t *testing.T) {
 		name, want string
 		seed       func(p *composePublish)
 	}{
-		{"conflicting rule", string(errIngressConflict), func(p *composePublish) {
+		{"conflicting rule", errIngressConflict.Text(), func(p *composePublish) {
 			cfg, _ := json.Marshal(cloudflare.TunnelConfig{Ingress: []cloudflare.Rule{{Hostname: publishHost, Service: "http://elsewhere:80"}, {Service: "http_status:404"}}})
 			p.cf.SetConfig(p.tunnel, cfg)
 		}},
-		{"foreign managed record", string(errIngressConflict), func(p *composePublish) {
+		{"foreign managed record", errIngressConflict.Text(), func(p *composePublish) {
 			p.cf.AddRecord(p.zone, cloudflare.DNSRecord{Type: "CNAME", Name: publishHost, Content: cloudflare.TunnelTarget(p.tunnel), Proxied: true, Comment: cloudflare.RecordComment(scope.ID{Project: "shop", Environment: "elsewhere"})})
 		}},
-		{"changed account", string(errIngressChanged), func(p *composePublish) {
+		{"changed account", errIngressChanged.Text(), func(p *composePublish) {
 			p.m.Ingress.Cloudflare.AccountID = "another"
 		}},
 	} {
@@ -399,7 +400,7 @@ func TestComposeBeforeIngressPublishesAtApply(t *testing.T) {
 				if err = p.store.SetIngress(ctx, op.ID, state.IngressState{AccountID: ingressAccount, APITokenSecret: ingressSecret, TunnelID: p.cf.AddTunnel(p.m.TunnelName(p.c.Environment), true), TunnelName: p.m.TunnelName(p.c.Environment), DNS: true}); err != nil {
 					t.Fatal(err)
 				}
-				if err = p.store.Finish(ctx, op.ID, state.Outcome{State: "failed", Err: "rollout failed and was cleaned up"}); err != nil {
+				if err = p.store.Finish(ctx, op.ID, failedAt(stepDeployRollout, reason.Fixed(reason.RolloutFailedCleanedUp))); err != nil {
 					t.Fatal(err)
 				}
 				p.calls.reset()
@@ -567,8 +568,8 @@ func TestComposePublishFailureKeepsRelease(t *testing.T) {
 		want string
 		fail func(p *composePublish)
 	}{
-		{"config put", string(errIngressPublish), func(p *composePublish) { p.cf.FailRequests("PUT", "/accounts/", http.StatusInternalServerError) }},
-		{"inventory after readiness", string(errComposeHostnameTarget), func(p *composePublish) { p.up[0].Networks = nil }},
+		{"config put", errIngressPublish.Text(), func(p *composePublish) { p.cf.FailRequests("PUT", "/accounts/", http.StatusInternalServerError) }},
+		{"inventory after readiness", errComposeHostnameTarget.Text(), func(p *composePublish) { p.up[0].Networks = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newComposePublish(t, false, webHostname)
@@ -747,7 +748,7 @@ func TestComposeAdoptionPublishesWithoutUp(t *testing.T) {
 			t.Fatal(err)
 		}
 		if out.State != "succeeded" {
-			t.Fatalf("handoff start %s: %s", out.State, out.Err)
+			t.Fatalf("handoff start %s: %s", out.State, out.Public.Category().Text())
 		}
 		if calls := p.calls.all(); len(calls) != 0 || len(verifyEvents(t, p.store, op.ID)) != 0 {
 			t.Fatalf("handoff start did ingress work: %v", calls)
@@ -830,5 +831,18 @@ func TestComposeOutsideChecks(t *testing.T) {
 	events := verifyEvents(t, p.store, op.ID)
 	if len(events) != 1 || events[0].Check != "outside" || events[0].Status != "warn" || events[0].Role != "web" {
 		t.Fatalf("events %+v", events)
+	}
+
+	// A blocked Compose plan refuses before publishCheck with the typed blocker code and never touches Cloudflare.
+	bp := newComposePublish(t, false, webHostname)
+	bp.seedIngress(false)
+	bp.runner.config = strings.ReplaceAll(hostnameConfig, `"image":"alpine:3.20"`, `"image":"alpine:3.20","ports":[{"published":"8080","host_ip":"0.0.0.0"}]`)
+	blockedOp := bp.deploy("blocked-publish")
+	wantPort := reason.ComposePort("web", "8080")
+	if blockedOp.State != "failed" || blockedOp.Err != wantPort.Text() || blockedOp.Reason != wantPort.Text() || blockedOp.Public.Category().Code() != reason.ComposePublicPort {
+		t.Fatalf("blocked publish op = %+v, want failed %q (%q)", blockedOp, wantPort.Text(), reason.ComposePublicPort)
+	}
+	if bp.runner.upRuns() != 0 {
+		t.Fatalf("blocked publish ran compose up %d times", bp.runner.upRuns())
 	}
 }

@@ -263,7 +263,7 @@ func TestAccessAdoptionAndReplacement(t *testing.T) {
 	t.Run("replacement is refused to a non-admin", func(t *testing.T) {
 		w, _, _ := differing(t, "manual")
 		_, err := w.f.ctrl.Plan(t.Context(), Actor{ID: "deployer"}, Request{DeployRequest: api.DeployRequest{App: "api", Manifest: accessManifest(t), ReplaceExisting: true, DryRun: true}})
-		if err == nil || err.Error() != string(errReplaceAdmin) {
+		if err == nil || err.Error() != errReplaceAdmin.Text() {
 			t.Errorf("non-admin replacement = %v", err)
 		}
 	})
@@ -513,7 +513,7 @@ func TestAccessRollbackCreatesOnlyMissingPolicy(t *testing.T) {
 		}
 		n := writeCount(f)
 		op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "rollback", Kind: "rollback", App: "api"}})
-		if op.State != "failed" || op.Err != string(errIngressConflict) || !slices.Contains(conflictReasons(t, f.store, op.ID), reason) {
+		if op.State != "failed" || op.Err != errIngressConflict.Text() || !slices.Contains(conflictReasons(t, f.store, op.ID), reason) {
 			t.Errorf("rollback %s: %s", op.State, op.Err)
 		}
 		if got := writesSince(f, n); len(got) != 0 {
@@ -647,7 +647,7 @@ func adoptionWrites(t *testing.T) {
 	t.Run("an admin replacement takes over the same application", func(t *testing.T) {
 		f, p, a := seed(t, "24h")
 		policyBefore := f.cf.Snapshot().Policies[p.ID]
-		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "plain", Kind: "ingress", Manifest: m}}); op.State != "failed" || op.Err != string(errIngressConflict) {
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "plain", Kind: "ingress", Manifest: m}}); op.State != "failed" || op.Err != errIngressConflict.Text() {
 			t.Fatalf("apply without replacement %s: %s", op.State, op.Err)
 		}
 		n := writeCount(f)

@@ -22,6 +22,7 @@ import (
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
 	"kedgr/internal/metrics"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 	"kedgr/internal/telemetry"
 )
@@ -801,18 +802,7 @@ func (rt *routeRuntime) handleHistory(call routeCall) {
 		return
 	}
 	for _, op := range failures {
-		reason := safeReason(op.Reason)
-		if reason == "" && op.State == "failed" {
-			// Legacy history rows omit Err; fetch it only when a public reason is missing.
-			stored, err := d.Store.Operation(ctx, op.OperationID)
-			if err != nil {
-				operationError(w, err)
-				return
-			}
-			reason = publicOperationReason(stored)
-		}
-		row := api.HistoryEntry{OperationID: op.OperationID, Kind: op.Kind, App: op.App, Commit: op.Commit, State: op.State, Created: op.Started, Tag: op.Tag, Reason: reason, Modified: op.Modified, SchemaBefore: op.SchemaBefore, SchemaAfter: op.SchemaAfter}
-		out = append(out, row)
+		out = append(out, historyEntry(op))
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
 	json.NewEncoder(w).Encode(out) //nolint:errcheck // This final HTTP response has no remaining error-reporting channel.
@@ -1003,13 +993,12 @@ func operationError(w http.ResponseWriter, err error) {
 		writeError(w, 409, "conflict", "secret is a registry password")
 		return
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		writeError(w, 404, "not_found", "not found")
+	if r, ok := reason.From(err); ok {
+		writeAPIError(w, api.OperationFailure(r.PublicText(), r))
 		return
 	}
-	var r deploy.Refusal
-	if errors.As(err, &r) {
-		writeAPIError(w, api.OperationFailure(string(r), err))
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, 404, "not_found", "not found")
 		return
 	}
 	writeAPIError(w, err)
@@ -1053,49 +1042,30 @@ func refusedByHandoff(w http.ResponseWriter, err error) bool {
 	return true
 }
 
+// operationMessages returns the public (category, explanation) pair for an operation,
+// delegating to the single shared projection in deploy.OperationMessages.
+func operationMessages(o state.Operation) (category, explanation string) {
+	return deploy.OperationMessages(o)
+}
+
 func publicOperation(o state.Operation) api.Operation {
-	return api.Operation{ID: o.ID, State: o.State, Kind: o.Kind, App: o.App, Commit: o.Commit, Started: o.Started, Error: safeOperationError(o), Reason: publicOperationReason(o), SchemaBefore: o.SchemaBefore, SchemaAfter: o.SchemaAfter}
+	category, explanation := operationMessages(o)
+	return api.Operation{ID: o.ID, State: o.State, Kind: o.Kind, App: o.App, Commit: o.Commit, Started: o.Started, Error: category, Reason: explanation, SchemaBefore: o.SchemaBefore, SchemaAfter: o.SchemaAfter}
 }
 
 func publicOperationReason(o state.Operation) string {
-	if reason := safeReason(o.Reason); reason != "" {
-		return reason
-	}
-	if o.State != "failed" {
-		return ""
-	}
-	if category := safeOperationError(o); category != "" {
-		return category
-	}
-	return "operation failed"
-}
-
-// safeReason returns a failure reason when it is the public kind the deploy package writes: at most 300 bytes
-// of printable ASCII. Anything else is dropped rather than shown.
-func safeReason(reason string) string {
-	if len(reason) > 300 {
-		return ""
-	}
-	for _, r := range reason {
-		if r < 0x20 || r > 0x7e {
-			return ""
-		}
-	}
-	return reason
+	_, explanation := operationMessages(o)
+	return explanation
 }
 
 func safeOperationError(o state.Operation) string {
-	switch o.Err {
-	case "":
-		return ""
-	case "pre-deploy command failed", "one-off outcome uncertain", "post-deploy command failed", "post-deploy command outcome uncertain", "rollout recovery required", "rollout failed and was cleaned up", "rollback release unavailable", "schema revert unavailable", "schema revert failed", "schema revert did not reach target", "schema revert outcome uncertain", "operation interrupted and cleaned up", "post-deploy completion was interrupted", "unsupported recovery step", "one-off recovery required", "verified release requires inspection", "service recovery required", "service update requires recovery", "service health requires recovery", "service drain requires recovery", "service journal requires recovery", "exec outcome uncertain", "exec returned nonzero", "deployment preflight failed", "image pull failed", "unsafe or incompatible service", "service name is unavailable", "recovery resolved by admin", "Docker unavailable", "image inventory unavailable", "container inventory unavailable", "service inventory unavailable", "container image unknown", "service image unknown", "release history unavailable", "hook inventory unavailable", "bound service unavailable", "invalid bound service", "bound service ownership changed", "prior service health cannot be verified", "prior image identity unavailable", "prior image is not pinned", "prior image credential unavailable", "removing managed roles unavailable", "role preflight failed", "image inspection failed", "image provenance recording failed", "adoption preflight failed", "migration source journal failed", "Cloudflare API token secret unavailable", "Cloudflare token check failed", "Cloudflare unavailable", "tunnel is not remotely managed", "ingress hostname conflict", "ingress publish failed", "managed ingress is not configured", "tunnel token unavailable", "tunnel token removal failed", "connector removal failed", "ingress state recording failed", "managed ingress is not applied; run ingress apply", "managed ingress changed; run ingress apply":
-		return o.Err
-	default:
-		if deploy.PublicMessage(o.Err) {
-			return o.Err
-		}
-		return "operation failed"
-	}
+	category, _ := operationMessages(o)
+	return category
+}
+
+func historyEntry(op state.HistoryOperation) api.HistoryEntry {
+	reason := publicOperationReason(state.Operation{State: op.State, Err: op.Err, Reason: op.Reason, Public: op.Public})
+	return api.HistoryEntry{OperationID: op.OperationID, Kind: op.Kind, App: op.App, Commit: op.Commit, State: op.State, Created: op.Started, Tag: op.Tag, Reason: reason, Modified: op.Modified, SchemaBefore: op.SchemaBefore, SchemaAfter: op.SchemaAfter}
 }
 
 // validReason reports whether s is 1 to 200 bytes of valid UTF-8 without control characters.

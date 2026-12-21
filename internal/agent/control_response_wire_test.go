@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -41,7 +42,7 @@ func TestRecoveryStepWire(t *testing.T) {
 	if err := f.s.RecordIntent(ctx, op.ID, step); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "service recovery required"}); err != nil {
+	if err := f.s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Public: reason.RecordOf(reason.Fixed(reason.ServiceRecoveryRequired), reason.Reason{})}); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(filepath.Join("..", "api", "testdata", "control-resolve.json"))

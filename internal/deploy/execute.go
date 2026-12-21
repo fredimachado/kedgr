@@ -8,8 +8,11 @@ import (
 	"time"
 
 	"github.com/distribution/reference"
+	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
+	"kedgr/internal/registrycheck"
 	"kedgr/internal/state"
 )
 
@@ -17,10 +20,22 @@ type preflightFailure struct {
 	check    string
 	category string
 	err      error
+	cause    error
 }
 
 func (e *preflightFailure) Error() string { return e.err.Error() }
 func (e *preflightFailure) Unwrap() error { return e.err }
+
+func resolutionFailure(check string, cause error) *preflightFailure {
+	classification := registrycheck.ClassifyResolution(cause)
+	public := classification.Reason()
+	return &preflightFailure{
+		check:    check,
+		category: classification.Category(),
+		err:      api.OperationFailure(public.Text(), public),
+		cause:    cause,
+	}
+}
 
 func preflightCheck(check string, err error) error {
 	var failure *preflightFailure
@@ -60,17 +75,14 @@ func (c *Controller) execute(ctx context.Context, op state.Operation, actor Acto
 	case req.Kind == "rollback" && req.RevertSchema:
 		// A schema revert is a migration from start to end, so a cancel is refused for all of it.
 		if _, err := c.enter(ctx, reasonRevert); err != nil {
-			outcome = failedAt(stepRollbackEnter, "deployment preflight failed")
+			outcome = failedAt(stepRollbackEnter, reason.Fixed(reason.DeployPreflightFailed))
 			break
 		}
 		outcome = c.runSchemaRevert(ctx, op, actor, req)
 	case req.Kind == "rollback":
 		resolved, err := c.rollbackRequest(ctx, req)
 		if err != nil {
-			outcome = failedAt(stepRollbackRelease, "rollback release unavailable")
-			if errors.Is(err, errReleaseRetired) {
-				outcome.Err = string(errReleaseRetired)
-			}
+			outcome = failedAt(stepRollbackRelease, refusalOr(err, reason.Fixed(reason.RollbackNoEarlierRelease)))
 			break
 		}
 		resolved.Kind = "deploy"
@@ -83,13 +95,11 @@ func (c *Controller) execute(ctx context.Context, op state.Operation, actor Acto
 		t.Manifest = &req.Manifest
 		resolved, err := c.resolveKeepVersion(ctx, req)
 		if err != nil {
-			// A public refusal says what to do, as a version that changed since the client read it. Anything else may carry
-			// internals.
-			outcome = failedAt(stepDeployVersion, "deployment preflight failed")
-			var refusal Refusal
-			if errors.As(err, &refusal) && PublicMessage(string(refusal)) {
-				outcome.Err = string(refusal)
+			cat := reason.Fixed(reason.DeployPreflightFailed)
+			if r, ok := reason.From(err); ok && r.Code() == reason.DeployKeepChanged {
+				cat = r
 			}
+			outcome = failedAt(stepDeployVersion, cat)
 			break
 		}
 		outcome, t = c.runDeploy(ctx, op, actor, resolved, false)
@@ -137,49 +147,28 @@ func (c *Controller) monitorHold() time.Duration {
 // far as a plan. A rollback runs no migration steps.
 func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Actor, req Request, rollback bool) (outcome state.Outcome, planned target) {
 	ctx = withHostScope(ctx)
-	outcome = failedAt(stepDeployStateful, "deployment preflight failed")
 	if err := c.refuseStatefulDrop(ctx, req); err != nil {
 		c.recordPreflight(ctx, op.ID, "stateful designation", err)
-		var refusal Refusal
-		if errors.As(err, &refusal) {
-			outcome.Err = string(refusal)
-		}
+		outcome = failedAt(stepDeployStateful, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		return // failed with no Release, which Finish accepts
 	}
 	if composeRequest(req) {
 		outcome = c.runCompose(ctx, op, actor, req, rollback)
 		return
 	}
-	outcome = failedAt(stepDeployPlan, outcome.Err)
 	checkCtx, stopCheck := interruptible(ctx)
 	p, err := c.plan(checkCtx, actor, req)
 	stopCheck()
 	if err != nil {
 		c.recordPreflight(ctx, op.ID, "deployment plan", err)
-		var failure *preflightFailure
-		if errors.As(err, &failure) && failure.check == "deployment image resolution" {
-			outcome = failedAt(stepDeployPlan, failure.Error())
-		}
-		if req.Adopt {
-			applyAdoptionRefusal(&outcome, stepDeployPlan, err)
-			return
-		}
-		// A secret the app reads but the agent does not hold is named, so the operator knows what to set.
-		var refusal Refusal
-		if errors.As(err, &refusal) && (secretMessage.MatchString(string(refusal)) || networkNameMessage.MatchString(string(refusal)) || placementRefusal(refusal) || modeRefusal(err) != "") {
-			outcome.Err = string(refusal)
-		}
+		outcome = failedAt(stepDeployPlan, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		return
 	}
 	if c.Reserve != nil {
 		claims, err := c.reserveNames(ctx, req)
 		if err != nil {
 			c.recordPreflight(ctx, op.ID, "name reservation", err)
-			var refusal Refusal
-			if errors.As(err, &refusal) && PublicMessage(string(refusal)) {
-				outcome.Err = string(refusal)
-			}
-			outcome = failedAt(stepDeployReservation, outcome.Err)
+			outcome = failedAt(stepDeployReservation, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 			return
 		}
 		defer func() {
@@ -193,7 +182,7 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 		return c.runAdoption(ctx, op, req, rollback), planned
 	}
 
-	d := deployRun{opID: op.ID, rollback: rollback, outcome: state.Outcome{Err: outcome.Err}}
+	d := deployRun{opID: op.ID, rollback: rollback}
 	if !c.prepareDeployRoles(ctx, &d, req, p) {
 		return d.outcome, planned
 	}
@@ -239,18 +228,18 @@ func (c *Controller) boundServiceGone(ctx context.Context, b state.Binding, name
 
 // ensureImage inspects a pinned image on every server that may run what is placed by wheres, and pulls it once where the
 // server does not hold it.
-func (c *Controller) ensureImage(ctx context.Context, p preparedPlan, wheres []manifest.Where) (engine.Image, string, error) {
+func (c *Controller) ensureImage(ctx context.Context, p preparedPlan, wheres []manifest.Where) (engine.Image, reason.Reason, error) {
 	return c.ensureReference(ctx, p.Image, p.Auth, wheres)
 }
 
 // ensureHandoffReference is ensureReference for a move's pull and start, which must know the image is held: an inspect
 // counts only with an image ID, and Docker's {} decodes to none (review S4-F8). An ordinary deploy keeps ensureReference's
 // answer, which carries on with the reference it prepared (S4-F9).
-func (c *Controller) ensureHandoffReference(ctx context.Context, ref string, auth *engine.RegistryAuth) (engine.Image, string, error) {
+func (c *Controller) ensureHandoffReference(ctx context.Context, ref string, auth *engine.RegistryAuth) (engine.Image, reason.Reason, error) {
 	// A move runs on a cluster of one server (plan section 2.7), whose image host is the agent's.
 	img, failure, err := c.ensureReference(ctx, ref, auth, []manifest.Where{manifest.Anywhere{}})
 	if err == nil && img.ID == "" {
-		return engine.Image{}, "image inspection failed", errors.New("image inspection failed")
+		return engine.Image{}, reason.Fixed(reason.ImageInspectionFailed), errors.New("image inspection failed")
 	}
 	return img, failure, err
 }
@@ -260,19 +249,17 @@ func (c *Controller) ensureHandoffReference(ctx context.Context, ref string, aut
 // refuses with its 4b text and nothing is pulled. A pulled image is recorded as acquired under the server's node ID. The
 // image returned is the first server's; a pinned reference is the same image on each. Every other server must show the
 // image ID it holds: an inspect that answers {} is pulled there, and must show one after the pull (r1 F4). The first
-// server keeps the answer it has always had, an ordinary deploy carrying on with an incomplete one (S4-F9). The string is
-// the fixed text of a failure.
-func (c *Controller) ensureReference(ctx context.Context, ref string, auth *engine.RegistryAuth, wheres []manifest.Where) (engine.Image, string, error) {
+// server keeps the answer it has always had, an ordinary deploy carrying on with an incomplete one (S4-F9).
+func (c *Controller) ensureReference(ctx context.Context, ref string, auth *engine.RegistryAuth, wheres []manifest.Where) (engine.Image, reason.Reason, error) {
 	if c.hosts() == nil {
-		return engine.Image{}, errHostsUnavailable.Error(), errHostsUnavailable
+		return engine.Image{}, reason.Fixed(reason.DockerUnavailable), errHostsUnavailable
 	}
 	hosts, err := c.imageHosts(ctx, wheres)
 	if err != nil {
-		var r Refusal
-		if errors.As(err, &r) && placementRefusal(r) {
-			return engine.Image{}, string(r), err
+		if r, ok := reason.From(err); ok {
+			return engine.Image{}, r, err
 		}
-		return engine.Image{}, string(errPlacementCheck), err
+		return engine.Image{}, reason.Fixed(reason.PlacementCheckFailed), err
 	}
 	var first engine.Image
 	for i, ih := range hosts {
@@ -284,20 +271,20 @@ func (c *Controller) ensureReference(ctx context.Context, ref string, auth *engi
 			first = img
 		}
 	}
-	return first, "", nil
+	return first, reason.Reason{}, nil
 }
 
 // ensureOn is ensureReference on one server. With needID, an inspect without an image ID does not show the image held, so
 // the server pulls it.
-func (c *Controller) ensureOn(ctx context.Context, ih pullTarget, ref string, auth *engine.RegistryAuth, needID bool) (engine.Image, string, error) {
+func (c *Controller) ensureOn(ctx context.Context, ih pullTarget, ref string, auth *engine.RegistryAuth, needID bool) (engine.Image, reason.Reason, error) {
 	h := ih.Host
 	img, err := h.InspectImage(ctx, ref)
 	if err == nil && (img.ID != "" || !needID) {
-		return img, "", nil
+		return img, reason.Reason{}, nil
 	}
 	var status *engine.StatusError
 	if err != nil && (!errors.As(err, &status) || status.Code != 404) {
-		return img, "image inspection failed", err
+		return img, reason.Fixed(reason.ImageInspectionFailed), err
 	}
 	waitCtx, stop := interruptible(ctx)
 	pullCtx, cancel := context.WithTimeout(waitCtx, 2*time.Minute)
@@ -305,16 +292,47 @@ func (c *Controller) ensureOn(ctx context.Context, ih pullTarget, ref string, au
 	cancel()
 	stop()
 	if err != nil {
-		return img, "image pull failed", err
+		return img, reason.Fixed(reason.ImagePullFailed), err
 	}
 	img, err = h.InspectImage(ctx, ref)
-	if err != nil || img.ID == "" {
-		return engine.Image{}, "image inspection failed", errors.New("image inspection failed")
+	if err != nil {
+		return engine.Image{}, reason.Fixed(reason.ImageInspectionFailed), err
+	}
+	if img.ID == "" {
+		return engine.Image{}, reason.Fixed(reason.ImageInspectionFailed), errors.New("image inspection failed")
 	}
 	if err = c.Store.RecordImageAcquired(ctx, ih.node, ref, img.ID); err != nil {
-		return img, "image provenance recording failed", err
+		return img, reason.Fixed(reason.ImageProvenanceFailed), err
 	}
-	return img, "", nil
+	return img, reason.Reason{}, nil
+}
+
+type compensationStep uint8
+
+const (
+	compensationStepUnknown compensationStep = iota
+	compensationStepIntents
+	compensationStepChanged
+	compensationStepUpdate
+	compensationStepHealth
+	compensationStepRemove
+)
+
+func (s compensationStep) Reason() reason.Reason {
+	switch s {
+	case compensationStepIntents:
+		return reason.Fixed(reason.CompensationIntentsUnavailable)
+	case compensationStepChanged:
+		return reason.Fixed(reason.CompensationServiceChanged)
+	case compensationStepUpdate:
+		return reason.Fixed(reason.CompensationRestoreUpdateFailed)
+	case compensationStepHealth:
+		return reason.Fixed(reason.CompensationHealthDeadline)
+	case compensationStepRemove:
+		return reason.Fixed(reason.CompensationCreatedRemovalFailed)
+	default:
+		return reason.Fixed(reason.CompensationFailed)
+	}
 }
 
 const (
@@ -337,27 +355,31 @@ func compensationSteps(err error) []error {
 	return []error{err}
 }
 
+func compensationReason(err error) reason.Reason {
+	var step *compensationStepError
+	if errors.As(err, &step) {
+		return step.Reason()
+	}
+	return reason.Fixed(reason.CompensationFailed)
+}
+
 func compensationMessages(err error) []string {
 	var messages []string
 	for _, step := range compensationSteps(err) {
-		switch message := step.Error(); message {
-		case compensationIntents, compensationChanged, compensationUpdate, compensationHealth, compensationRemove:
-			messages = append(messages, message)
-		default:
-			messages = append(messages, compensationFailed)
-		}
+		messages = append(messages, compensationReason(step).Text())
 	}
 	return messages
 }
 
 type compensationStepError struct {
-	message  string
+	step     compensationStep
 	cause    error
 	deadline time.Duration
 }
 
-func (e *compensationStepError) Error() string { return e.message }
-func (e *compensationStepError) Unwrap() error { return e.cause }
+func (e *compensationStepError) Error() string         { return e.step.Reason().Text() }
+func (e *compensationStepError) Unwrap() error         { return e.cause }
+func (e *compensationStepError) Reason() reason.Reason { return e.step.Reason() }
 
 func compensationDeadline(ctx context.Context) time.Duration {
 	if cutoff, ok := ctx.Deadline(); ok {
@@ -368,7 +390,7 @@ func compensationDeadline(ctx context.Context) time.Duration {
 
 func compensationAttributes(err error) []slog.Attr {
 	var step *compensationStepError
-	if !errors.As(err, &step) {
+	if !errors.As(err, &step) || step.cause == nil {
 		return nil
 	}
 	deadline := step.deadline
@@ -404,17 +426,17 @@ func (c *Controller) compensateRollout(ctx context.Context, app string, intents 
 	return combined
 }
 
-func (c *Controller) inspectCompensationService(ctx context.Context, name, message string) (engine.ServiceSnapshot, error) {
+func (c *Controller) inspectCompensationService(ctx context.Context, name string, step compensationStep) (engine.ServiceSnapshot, error) {
 	deadline := compensationDeadline(ctx)
 	live, err := c.engine().InspectService(ctx, name)
 	if err != nil {
-		return live, &compensationStepError{message: message, cause: err, deadline: deadline}
+		return live, &compensationStepError{step: step, cause: err, deadline: deadline}
 	}
 	return live, nil
 }
 
 func (c *Controller) removeCreated(ctx context.Context, i state.Intent) error {
-	live, e := c.inspectCompensationService(ctx, i.Name, compensationRemove)
+	live, e := c.inspectCompensationService(ctx, i.Name, compensationStepRemove)
 	if e != nil {
 		var status *engine.StatusError
 		if errors.As(e, &status) && status.Code == 404 {
@@ -427,11 +449,11 @@ func (c *Controller) removeCreated(ctx context.Context, i state.Intent) error {
 		Spec json.RawMessage `json:"spec"`
 	}
 	if json.Unmarshal(i.Receipt, &receipt) != nil {
-		return errors.New(compensationRemove)
+		return &compensationStepError{step: compensationStepRemove}
 	}
 	if receipt.ID != "" {
 		if live.ID != receipt.ID || !sameSpec(live.Spec, receipt.Spec) {
-			return errors.New(compensationRemove)
+			return &compensationStepError{step: compensationStepRemove}
 		}
 	} else {
 		var owner struct {
@@ -444,16 +466,16 @@ func (c *Controller) removeCreated(ctx context.Context, i state.Intent) error {
 			}
 		}
 		if live.ID == "" || i.Generation == "" || json.Unmarshal(live.Spec, &owner) != nil || owner.Labels["kedgr.operation"] != i.Generation || owner.TaskTemplate.ContainerSpec.Labels["kedgr.operation"] != i.Generation || !matchesStoredSpec(i.Desired, live.Spec) {
-			return errors.New(compensationRemove)
+			return &compensationStepError{step: compensationStepRemove}
 		}
 	}
 	deadline := compensationDeadline(ctx)
 	if e = c.engine().DeleteService(ctx, live.ID); e != nil {
-		return &compensationStepError{message: compensationRemove, cause: e, deadline: deadline}
+		return &compensationStepError{step: compensationStepRemove, cause: e, deadline: deadline}
 	}
-	_, e = c.inspectCompensationService(ctx, i.Name, compensationRemove)
+	_, e = c.inspectCompensationService(ctx, i.Name, compensationStepRemove)
 	if e == nil {
-		return errors.New(compensationRemove)
+		return &compensationStepError{step: compensationStepRemove}
 	}
 	var status *engine.StatusError
 	if errors.As(e, &status) && status.Code == 404 {
@@ -465,18 +487,18 @@ func (c *Controller) removeCreated(ctx context.Context, i state.Intent) error {
 // inspectRestoreTarget reads the service an update intent changed. restored reports that it already holds the intent's
 // before spec; otherwise it holds the desired spec, or the error says it changed outside Kedgr.
 func (c *Controller) inspectRestoreTarget(ctx context.Context, i state.Intent) (live engine.ServiceSnapshot, restored bool, err error) {
-	live, err = c.inspectCompensationService(ctx, i.Name, "bound service recovery inspection failed")
+	live, err = c.inspectCompensationService(ctx, i.Name, compensationStepUnknown)
 	if err != nil {
 		return live, false, err
 	}
 	if live.ID != i.ServiceID {
-		return live, false, errors.New(compensationChanged)
+		return live, false, &compensationStepError{step: compensationStepChanged}
 	}
 	if sameSpec(live.Spec, i.Before) {
 		return live, true, nil
 	}
 	if !matchesStoredSpec(i.Desired, live.Spec) {
-		return live, false, errors.New(compensationChanged)
+		return live, false, &compensationStepError{step: compensationStepChanged}
 	}
 	return live, false, nil
 }
@@ -506,19 +528,18 @@ func (c *Controller) restoreBeforeSpec(ctx context.Context, app string, i state.
 		// nothing would end the retries.
 		cutoff, bounded := ctx.Deadline()
 		if !errors.Is(err, engine.ErrServiceVersionConflict) || !bounded || !pace.wait(ctx) || !time.Now().Before(cutoff) {
-			return &compensationStepError{message: compensationUpdate, cause: err, deadline: deadline}
+			return &compensationStepError{step: compensationStepUpdate, cause: err, deadline: deadline}
 		}
 		if live, restored, err = c.inspectRestoreTarget(ctx, i); err != nil || restored {
 			return err
 		}
 	}
-	const unconfirmed = "service restoration unconfirmed"
-	live, err = c.inspectCompensationService(ctx, i.Name, unconfirmed)
+	live, err = c.inspectCompensationService(ctx, i.Name, compensationStepUnknown)
 	if err != nil {
 		return err
 	}
 	if live.ID != i.ServiceID || !sameSpec(live.Spec, i.Before) {
-		return errors.New(unconfirmed)
+		return &compensationStepError{step: compensationStepUnknown}
 	}
 	return nil
 }
@@ -559,7 +580,7 @@ func (c *Controller) restoreUpdate(ctx context.Context, app string, i state.Inte
 		}
 		err = waitImageHealthyTarget(ctx, c.rollout(), i.ServiceID, before.TaskTemplate.ContainerSpec.Image, targetForSpec(c.rollout(), i.ServiceID, i.Before, desired))
 		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return errors.New(compensationHealth)
+			return &compensationStepError{step: compensationStepHealth}
 		}
 		return err
 	}
@@ -582,7 +603,7 @@ func (c *Controller) restoreUpdate(ctx context.Context, app string, i state.Inte
 	// Restoring is not a rollout of a new version: it has no attempt limit.
 	_, err = waitHealthyTarget(ctx, c.rollout(), taskMatch{serviceID: i.ServiceID, generation: generation}, targetForSpec(c.rollout(), i.ServiceID, i.Before, desired), startBudget{uptime: uptime}, rolloutTiming{})
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return errors.New(compensationHealth)
+		return &compensationStepError{step: compensationStepHealth}
 	}
 	return err
 }
@@ -597,7 +618,7 @@ func (c *Controller) waitCountRestored(ctx context.Context, i state.Intent) erro
 	match := taskMatch{serviceID: i.ServiceID, generation: generation}
 	err = waitScaleSettled(ctx, c.rollout(), match, count, i.Uptime)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return errors.New(compensationHealth)
+		return &compensationStepError{step: compensationStepHealth}
 	}
 	return err
 }

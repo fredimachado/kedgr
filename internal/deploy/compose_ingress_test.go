@@ -9,6 +9,7 @@ import (
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 	"os"
@@ -94,13 +95,16 @@ func assertHostnameNoUp(t *testing.T, runner *fakeCompose) {
 	}
 }
 func TestComposeHostnameCheckUsesRenderedNetworks(t *testing.T) {
-	cases := []struct{ name, config, want string }{
-		{"missing service", strings.Replace(hostnameConfig, `"web":`, `"absent":`, 1), string(errComposeHostnameService)},
-		{"private web beside attached sibling", `{"services":{"web":{"image":"alpine:3.20","networks":{"private":null}},"sibling":{"image":"alpine:3.20","networks":{"env":null}}},"networks":{"private":{"name":"private"},"env":{"name":"kedgr","external":true}}}`, string(errComposeHostnameNetwork)},
-		{"misleading key", `{"services":{"web":{"image":"alpine:3.20","networks":{"kedgr":null}}},"networks":{"kedgr":{"name":"private"}}}`, string(errComposeHostnameNetwork)},
-		{"resolved external name", hostnameConfig, ""},
-		{"named network mode", `{"services":{"web":{"image":"alpine:3.20","network_mode":"kedgr"}}}`, ""},
-		{"namespace reference", `{"services":{"web":{"image":"alpine:3.20","network_mode":"service:sibling"},"sibling":{"image":"alpine:3.20","networks":{"env":null}}},"networks":{"env":{"name":"kedgr","external":true}}}`, string(errComposeHostnameNetwork)},
+	cases := []struct {
+		name, config string
+		want         reason.Reason
+	}{
+		{"missing service", strings.Replace(hostnameConfig, `"web":`, `"absent":`, 1), errComposeHostnameService},
+		{"private web beside attached sibling", `{"services":{"web":{"image":"alpine:3.20","networks":{"private":null}},"sibling":{"image":"alpine:3.20","networks":{"env":null}}},"networks":{"private":{"name":"private"},"env":{"name":"kedgr","external":true}}}`, errComposeHostnameNetwork},
+		{"misleading key", `{"services":{"web":{"image":"alpine:3.20","networks":{"kedgr":null}}},"networks":{"kedgr":{"name":"private"}}}`, errComposeHostnameNetwork},
+		{"resolved external name", hostnameConfig, reason.Reason{}},
+		{"named network mode", `{"services":{"web":{"image":"alpine:3.20","network_mode":"kedgr"}}}`, reason.Reason{}},
+		{"namespace reference", `{"services":{"web":{"image":"alpine:3.20","network_mode":"service:sibling"},"sibling":{"image":"alpine:3.20","networks":{"env":null}}},"networks":{"env":{"name":"kedgr","external":true}}}`, errComposeHostnameNetwork},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -115,22 +119,27 @@ func TestComposeHostnameCheckUsesRenderedNetworks(t *testing.T) {
 			req := composeReq("network", hostnameComposeFile, m)
 			req.DryRun = true
 			plan, err := c.Plan(ctx, Actor{ID: "admin", Admin: true}, req)
-			if tc.want == "" {
+			if tc.want.IsZero() {
 				if err != nil {
 					t.Fatalf("valid network refused: %v", err)
 				}
 				return
 			}
-			if err == nil || err.Error() != tc.want {
-				t.Errorf("preview error %v, want %q; plan %+v", err, tc.want, plan)
+			if err == nil || err.Error() != tc.want.Text() {
+				t.Errorf("preview error %v, want %q; plan %+v", err, tc.want.Text(), plan)
+			} else if got, ok := reason.From(err); !ok || got.Code() != tc.want.Code() {
+				t.Errorf("preview reason = (%+v, %v), want code %q", got, ok, tc.want.Code())
 			}
 			if _, err := s.OperationForRequest(ctx, req.RequestID); !errors.Is(err, sql.ErrNoRows) {
 				t.Errorf("preview recorded an operation: %v", err)
 			}
 			req.DryRun = false
 			op := admitAndDrain(t, c, req)
-			if op.State != "failed" || op.Err != tc.want {
-				t.Errorf("deployment %+v, want refusal %q", op, tc.want)
+			if op.State != "failed" || op.Err != tc.want.Text() {
+				t.Errorf("deployment %+v, want refusal %q", op, tc.want.Text())
+			}
+			if op.Public.Category().Code() != tc.want.Code() || op.Public.Reason().Code() != tc.want.Code() {
+				t.Errorf("deployment Public = (%q, %q), want (%q, %q)", op.Public.Category().Code(), op.Public.Reason().Code(), tc.want.Code(), tc.want.Code())
 			}
 			if op.NoReturn != "" {
 				t.Errorf("refusal crossed source boundary: %s", op.NoReturn)
@@ -221,7 +230,7 @@ func TestComposeHostnameRefusesZeroDesiredReplicas(t *testing.T) {
 			}
 			req.DryRun = false
 			op := admitAndDrain(t, c, req)
-			if op.Err != string(errComposeHostnameReplicas) || op.State != "failed" {
+			if op.Err != errComposeHostnameReplicas.Text() || op.State != "failed" {
 				t.Errorf("zero-replica deploy %+v", op)
 			}
 			assertHostnameNoUp(t, runner)
@@ -396,7 +405,7 @@ func TestLiveComposeWantsRefuseUnusableTargets(t *testing.T) {
 		name  string
 		edit  func(*engine.ComposeContainer)
 		empty bool
-		want  Refusal
+		want  reason.Reason
 	}{
 		{"stopped only", func(c *engine.ComposeContainer) { c.State = "exited" }, false, errComposeHostnameTarget},
 		{"oneoff only", func(c *engine.ComposeContainer) { c.OneOff = true }, false, errComposeHostnameTarget},
@@ -429,11 +438,11 @@ func TestLiveComposeWantsRefuseUnusableTargets(t *testing.T) {
 	}
 }
 func TestComposeHostnameRefusalsArePublic(t *testing.T) {
-	for _, r := range []Refusal{errComposeHostnameService, errComposeHostnameReplicas, errComposeHostnameNetwork, errComposeHostnameTarget, errComposeHostnameName} {
-		if !PublicMessage(string(r)) {
+	for _, r := range []reason.Reason{errComposeHostnameService, errComposeHostnameReplicas, errComposeHostnameNetwork, errComposeHostnameTarget, errComposeHostnameName} {
+		if !PublicMessage(r.Text()) {
 			t.Errorf("refusal is not public: %s", r)
 		}
-		if PublicMessage(string(r) + ": raw Docker details") {
+		if PublicMessage(r.Text() + ": raw Docker details") {
 			t.Errorf("raw details accepted after %s", r)
 		}
 	}

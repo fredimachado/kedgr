@@ -12,6 +12,7 @@ import (
 	"kedgr/internal/deploy"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 )
 
 type adoptPlanEngine struct {
@@ -200,6 +201,9 @@ func TestAdoptionDryRunAndOperationShowFixedRefusals(t *testing.T) {
 		if got.State != "failed" || got.Error != want || got.Reason != want {
 			t.Fatalf("operation = %+v, want failed with error and reason %q", got, want)
 		}
+		if stored, err := f.s.Operation(t.Context(), admitted.ID); err != nil || stored.Public.Category().Code() != reason.AdoptPublishedPorts || stored.Public.Reason().Code() != reason.AdoptPublishedPorts {
+			t.Fatalf("stored Public = (%+v, %v), want %q", stored.Public, err, reason.AdoptPublishedPorts)
+		}
 
 		w = f.call(http.MethodGet, "/operations/"+admitted.ID+"/diagnostics", apDeployToken, "")
 		var diag api.Diagnostics
@@ -263,6 +267,9 @@ func TestAdoptionDryRunAndOperationShowFixedRefusals(t *testing.T) {
 		}
 		if got.State != "failed" || got.Error != want || got.Reason != want {
 			t.Fatalf("operation = %+v, want failed with error and reason %q", got, want)
+		}
+		if stored, err := f.s.Operation(t.Context(), admitted.ID); err != nil || stored.Public.Category().Code() != reason.AdoptVolumeChange || stored.Public.Reason().Code() != reason.AdoptVolumeChange {
+			t.Fatalf("stored Public = (%+v, %v), want %q", stored.Public, err, reason.AdoptVolumeChange)
 		}
 
 		w = f.call(http.MethodGet, "/operations/"+admitted.ID+"/diagnostics", apDeployToken, "")

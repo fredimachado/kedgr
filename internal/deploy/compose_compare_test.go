@@ -10,6 +10,7 @@ import (
 
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 
 	"github.com/containerd/platforms"
@@ -47,8 +48,8 @@ func TestGuardedPlanRefusesAScaleDown(t *testing.T) {
 				t.Fatalf("dry run %+v: %v", plan.Compose, err)
 			}
 			got := deployCompose(t, c, Actor{ID: "ci"}, composeReq("down", composeFileOne, composeApp(true)))
-			if got.State != "failed" || got.Err != want {
-				t.Fatalf("operation %s %q", got.State, got.Err)
+			if got.State != "failed" || got.Err != want || got.Public.Category().Code() != reason.ComposeStatefulScaleDown || got.Public.Reason().Code() != reason.ComposeStatefulScaleDown {
+				t.Fatalf("operation %s %q public=(%q,%q)", got.State, got.Err, got.Public.Category().Code(), got.Public.Reason().Code())
 			}
 			if runner.upRuns() != 0 {
 				t.Fatal("a refused scale-down ran up")
@@ -90,7 +91,7 @@ func TestComposeDryRunRefusesAMalformedPlatformPin(t *testing.T) {
 		t.Fatalf("dry run with a malformed platform: %v, want %q", err, errComposeConfig)
 	}
 	got := deployCompose(t, c, Actor{ID: "ci"}, composeReq("pin", composeFileOne, composeApp(true)))
-	if got.State != "failed" || got.Err != string(errComposeConfig) {
+	if got.State != "failed" || got.Err != errComposeConfig.Text() {
 		t.Fatalf("operation %s %q", got.State, got.Err)
 	}
 	if runner.upRuns() != 0 {
@@ -221,7 +222,7 @@ func TestBuildComposePlanSeesWhatComposeRecreatesFor(t *testing.T) {
 			if len(plan.Services) != 1 || plan.Services[0].Action != tc.want {
 				t.Fatalf("services %+v, want %s", plan.Services, tc.want)
 			}
-			if recreating := contains(plan.Blockers, statefulBlocker("db", "database", "recreate")); recreating != (tc.want == "recreate") {
+			if recreating := contains(plan.Blockers, statefulBlocker("db", "database", "recreate").Text()); recreating != (tc.want == "recreate") {
 				t.Fatalf("blockers %q", plan.Blockers)
 			}
 			if tc.config == buildOnlyConfig && !contains(plan.Blockers, BuildBlocker("database")) {
@@ -240,10 +241,13 @@ func TestBuildComposePlanSeesWhatComposeRecreatesFor(t *testing.T) {
 }
 
 func TestStatefulScaleBlockerIsPublic(t *testing.T) {
-	if !PublicMessage(statefulScaleBlocker("db", "sidecar", 2, 1)) {
-		t.Fatal("the scale-down refusal is not public")
+	if got := statefulScaleBlocker("db", "sidecar", 2, 1); got.Code() != reason.ComposeStatefulScaleDown || !PublicMessage(got.Text()) {
+		t.Fatalf("the scale-down refusal is not public/typed: %+v", got)
 	}
-	if PublicMessage(statefulScaleBlocker("db", "sidecar", 1234567, 1)) {
+	if bad := statefulScaleBlocker("db", "sidecar", 1234567, 1); bad != reason.Fixed(reason.ComposePlanFailed) {
+		t.Fatalf("a seven-digit count produced %+v, want ComposePlanFailed", bad)
+	}
+	if PublicMessage("stateful app db would scale sidecar down from 1234567 to 1 containers; deploy with --allow-recreate and an admin token") {
 		t.Fatal("a seven-digit count is public")
 	}
 }
@@ -360,7 +364,7 @@ func statefulDeployed(t *testing.T) (*Controller, *state.Store, *fakeCompose, *c
 // with ok false.
 func wantGuardFailure(t *testing.T, s *state.Store, op state.Operation, applied int64) {
 	t.Helper()
-	if op.State != "failed" || op.Err != string(errComposeGuard) {
+	if op.State != "failed" || op.Err != errComposeGuard.Text() {
 		t.Fatalf("operation %s %q, want failed with %q", op.State, op.Err, errComposeGuard)
 	}
 	rel, err := s.Applied(context.Background(), "db")
@@ -439,7 +443,7 @@ func TestGuardAcceptsAFirstApplyWithVolumesFrom(t *testing.T) {
 }
 
 func TestErrComposeGuardIsPublic(t *testing.T) {
-	if !PublicMessage(string(errComposeGuard)) {
+	if !PublicMessage(errComposeGuard.Text()) {
 		t.Fatal("the guard refusal is not public")
 	}
 }

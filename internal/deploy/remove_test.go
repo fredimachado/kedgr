@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -405,7 +406,7 @@ func TestRemoveOfAnAppThatNeverRanIsRefused(t *testing.T) {
 func TestRemoveRefusesTheConnectorApp(t *testing.T) {
 	f := newRemoveFixture(t)
 	ctx := context.Background()
-	want := Refusal("use ingress apply without an ingress block to remove managed ingress")
+	want := errRemoveConnector
 	req := Request{DeployRequest: api.DeployRequest{RequestID: "connector", Kind: "remove", App: "ingress"}}
 	if _, _, err := admit(t, f.ctrl, ctx, Actor{ID: "admin", Admin: true}, req); !errors.Is(err, want) {
 		t.Fatalf("admit: %v", err)
@@ -688,6 +689,9 @@ func TestRemoveStatefulComposeNeedsAllowRecreate(t *testing.T) {
 	if op.State != "failed" || op.Err != "removing stateful app db needs --allow-recreate" {
 		t.Fatalf("remove %s: %q", op.State, op.Err)
 	}
+	if op.Public.Category().Code() != reason.ComposeStatefulRemoveFlag || op.Public.Reason().Code() != reason.ComposeStatefulRemoveFlag {
+		t.Fatalf("remove Public = (%q, %q), want (%q, %q)", op.Public.Category().Code(), op.Public.Reason().Code(), reason.ComposeStatefulRemoveFlag, reason.ComposeStatefulRemoveFlag)
+	}
 	if len(downRuns(runner)) != 0 {
 		t.Fatal("compose ran for a refused removal")
 	}
@@ -747,7 +751,7 @@ func TestRemoveComposeFailureKeepsTheAppAndItsFiles(t *testing.T) {
 	c, s, runner, _ := composeRemoveFixture(t, false)
 	runner.downErr = errors.New("compose could not run")
 	op := removeCompose(t, c, s, "remove", true, nil)
-	if op.State != "failed" || op.Err != string(errRemoveCompose) {
+	if op.State != "failed" || op.Err != errRemoveCompose.Text() {
 		t.Fatalf("remove %s: %q", op.State, op.Err)
 	}
 	if _, err := os.Stat(c.composeDir("shop-test-db")); err != nil {
@@ -777,7 +781,7 @@ func TestRecoveryLeavesInterruptedComposeDownForAnotherRemoval(t *testing.T) {
 		t.Fatalf("recovery ran down: %+v", runs)
 	}
 	got, err := s.Operation(ctx, op.ID)
-	if err != nil || got.State != "interrupted" || got.Err != string(errRemoveInterrupted) {
+	if err != nil || got.State != "interrupted" || got.Err != errRemoveInterrupted.Text() {
 		t.Fatalf("operation %+v %v", got, err)
 	}
 	// The app is still applied, so the removal can be run again to finish.
@@ -1018,7 +1022,7 @@ func TestRemoveFailsWhenPlannedVolumeHasNoRecordedHost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if out.State != "failed" || out.Err != string(errRemoveVolume) {
+	if out.State != "failed" || out.Public.Category().Text() != errRemoveVolume.Text() {
 		t.Fatalf("remove with missing volumeHost = %+v, want failed %q", out, errRemoveVolume)
 	}
 	if len(f.docker.removed) != 0 {
@@ -1206,11 +1210,11 @@ func TestRemoveComposeBlocksWhenIngressCannotBeRead(t *testing.T) {
 			}
 			f.cf.FailRequests("GET", prefix, http.StatusServiceUnavailable)
 			p := f.plan()
-			if !slices.Contains(p.Blockers, string(errCloudflareUnavailable)) {
+			if !slices.Contains(p.Blockers, errCloudflareUnavailable.Text()) {
 				t.Errorf("unreadable ingress did not block Compose removal: %+v", p)
 			}
 			op := removeCompose(t, f.c, f.store, "blocked-compose", true, nil)
-			if op.State != "failed" || op.Err != string(errCloudflareUnavailable) {
+			if op.State != "failed" || op.Err != errCloudflareUnavailable.Text() {
 				t.Errorf("unreadable ingress removal state=%s error=%q", op.State, op.Err)
 			}
 			if len(downRuns(f.runner)) != 0 || !reflect.DeepEqual(containers, f.docker.containers) {

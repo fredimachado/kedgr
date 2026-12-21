@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -13,21 +14,31 @@ import (
 	"time"
 
 	"kedgr/internal/api"
+	"kedgr/internal/backup"
 	"kedgr/internal/engine"
+	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 )
 
 // commandEngine is the Docker side of a Compose service's exec: it plays the dump and the restore commands.
 type commandEngine struct {
 	deployEngineHost
-	mu     sync.Mutex
-	dump   string // what the command writes to its standard output
-	exit   int
-	stderr string
-	fed    string   // what a restore command was given
-	ran    []string // the commands run, joined
+	mu         sync.Mutex
+	containers []engine.ComposeContainer
+	noDefault  bool
+	dump       string // what the command writes to its standard output
+	exit       int
+	stderr     string
+	fed        string   // what a restore command was given
+	ran        []string // the commands run, joined
 }
 
 func (e *commandEngine) ComposeContainers(context.Context, string) ([]engine.ComposeContainer, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.noDefault {
+		return e.containers, nil
+	}
 	return []engine.ComposeContainer{{ID: "db-1", Service: "db", State: "running", Number: 1}}, nil
 }
 
@@ -185,5 +196,65 @@ func TestACommandThatFailsLeavesNoBackupAndItsCheckShowsTheError(t *testing.T) {
 	e.exit, e.stderr, e.dump = 0, "", ""
 	if run = g.run("dump"); run.Status != "failed" || run.Detail != "command failed: wrote no output" {
 		t.Fatalf("empty output: %+v", run)
+	}
+}
+
+func TestRestoreCommandCarriesProducerReason(t *testing.T) {
+	g := newBackupRig(t)
+	e := &commandEngine{
+		noDefault:  true,
+		containers: []engine.ComposeContainer{{ID: "pg-1", Service: "postgres", State: "running", Number: 1}},
+		dump:       "PGDMP the dump",
+	}
+	g.ctrl.Engine = e
+	g.ctrl.Hosts = hostOf(commandArchiveHost{e, g.docker})
+	composeManifest := strings.Replace(
+		backupManifest(g.url),
+		`"files":{"kind":"compose","file":"files/compose.yaml"},`,
+		`"files":{"kind":"compose","file":"files/compose.yaml"},"db":{"kind":"compose","file":"db/compose.yaml"},`,
+		1,
+	)
+	composeManifest = strings.Replace(
+		composeManifest,
+		`"backups":{`,
+		`"backups":{"dump":{"app":"db","service":"postgres","command":["pg_dump","-Fc"],"destination":"offsite"},`,
+		1,
+	)
+	recordAppRelease(t, g.store, "r-db-1", "db", composeManifest)
+
+	// Take a real command backup so object and sidecar exist in the isolated object store.
+	run := g.run("dump")
+	if run.Status != "succeeded" || run.Key == "" {
+		t.Fatalf("seed backup failed: %+v", run)
+	}
+
+	// Empty the live Compose inventory at restore execution time so runComposeCommand refuses without running exec.
+	e.mu.Lock()
+	e.containers = nil
+	e.ran = nil
+	e.mu.Unlock()
+
+	m, err := runningManifest(context.Background(), g.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoreJob := manifest.Job{App: "db", Service: "postgres", Command: []string{"pg_restore", "-d", "scratch"}, Timeout: "1m"}
+	out, err := g.backups.Runner.RestoreCommand(context.Background(), m, run.Key, restoreJob, "op-direct")
+	var failure *backup.CommandError
+	if !errors.As(err, &failure) {
+		t.Fatalf("RestoreCommand err = %v (out=%+v), want *backup.CommandError", err, out)
+	}
+	want := reason.ComposeNoRunningContainer("db", "postgres")
+	if failure.Outcome.Exit != nil || failure.Outcome.TimedOut {
+		t.Fatalf("unexpected exit/timeout on refusal: %+v", failure.Outcome)
+	}
+	if failure.Outcome.Refusal != want || failure.Outcome.Detail != want.Text() || !failure.Outcome.Excerpt.IsZero() {
+		t.Fatalf("CommandError outcome = %+v, want Refusal=%+v Detail=%q", failure.Outcome, want, want.Text())
+	}
+	e.mu.Lock()
+	ran := len(e.ran)
+	e.mu.Unlock()
+	if ran != 0 {
+		t.Fatalf("exec ran %d times when container was missing", ran)
 	}
 }

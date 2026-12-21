@@ -17,11 +17,11 @@ func TestFailedRunHasReason(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, f, _ := runFixture(t, runManifest("web"))
 				req := runRequest("probe", "true")
-				want := string(errRunNonzero)
+				want := errRunNonzero.Text()
 				switch fault {
 				case "preparation":
 					req.Command = nil
-					want = string(errRunCommand)
+					want = errRunCommand.Text()
 				case "host capability":
 					c.Hosts = hostOf(f.positiveEngine)
 					want = "one-off containers unavailable"
@@ -75,18 +75,18 @@ func TestFailedRestoreHasReason(t *testing.T) {
 			dir := t.TempDir()
 			f := &fakeRestorer{}
 			c := restoreControllerWithStore(f, openStoreAt(t, dir))
-			want := string(errRestoreJournal)
+			want := errRestoreJournal.Text()
 			switch fault {
 			case "preflight":
 				f.checkErr = errors.New("private restore check detail")
-				want = string(errRestoreFailed)
+				want = errRestoreFailed.Text()
 			case "intent":
 				failureProbeSQL(t, dir, `CREATE TRIGGER refuse_restore BEFORE INSERT ON intents WHEN NEW.kind='restore' BEGIN SELECT RAISE(ABORT, 'private restore detail'); END`)
 			case "issued receipt":
 				failureProbeSQL(t, dir, `CREATE TRIGGER refuse_restore BEFORE UPDATE OF phase ON intents WHEN NEW.kind='restore' AND NEW.phase='issued' BEGIN SELECT RAISE(ABORT, 'private restore detail'); END`)
 			case "restore":
 				f.err = errors.New("private restore detail")
-				want = string(errRestoreFailed)
+				want = errRestoreFailed.Text()
 			case "finished receipt":
 				refuseFinishedReceipt(t, dir, restoreKind)
 			}
@@ -102,10 +102,10 @@ func TestFailedRemovalHasReason(t *testing.T) {
 			case "not deployed", "destroy preflight", "prune inventory":
 				c := &Controller{Store: openStore(t), Environment: "test"}
 				req := Request{DeployRequest: api.DeployRequest{Kind: "remove", App: "web"}}
-				want := string(errRemoveNotDeployed)
+				want := errRemoveNotDeployed.Text()
 				if fault == "destroy preflight" {
 					req.Kind = "destroy"
-					want = string(errDestroyConfirm)
+					want = errDestroyConfirm.Text()
 				}
 				if fault == "prune inventory" {
 					req.Kind = "prune"
@@ -119,12 +119,12 @@ func TestFailedRemovalHasReason(t *testing.T) {
 			case "compose down", "compose receipt":
 				dir := t.TempDir()
 				c, _, runner, _ := composeRemoveFixtureWithStore(t, false, openStoreAt(t, dir))
-				want := string(errRemoveCompose)
+				want := errRemoveCompose.Text()
 				if fault == "compose down" {
 					runner.downErr = errors.New("private down detail")
 				} else {
 					refuseFinishedReceipt(t, dir, composeDownKind)
-					want = string(errRemoveJournal)
+					want = errRemoveJournal.Text()
 				}
 				req := Request{DeployRequest: api.DeployRequest{Kind: "remove", App: "db"}}
 				requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), want)

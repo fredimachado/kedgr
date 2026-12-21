@@ -21,6 +21,7 @@ import (
 	"kedgr/internal/backup"
 	"kedgr/internal/engine"
 	"kedgr/internal/nodeproto"
+	"kedgr/internal/reason"
 )
 
 // countedCluster is a Swarm manager whose node list is nodes. It counts its reads of the list. productionPlacement
@@ -380,7 +381,7 @@ func TestUnlabelledVolumesThroughTheEngineClient(t *testing.T) {
 	}{
 		{"on the proposed server", "n2", scope, here},
 		{"on another server", "n3", scope, there},
-		{"another refusal", "n3", nodeAnswer{status: http.StatusForbidden, body: `{"fault":"route"}`}, string(errPlacementCheck)},
+		{"another refusal", "n3", nodeAnswer{status: http.StatusForbidden, body: `{"fault":"route"}`}, errPlacementCheck.Text()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cluster := &countedCluster{nodes: []engine.Node{
@@ -407,10 +408,11 @@ func TestVolumeRequestLostAfterHello(t *testing.T) {
 		return err != nil && err.Error() == "server c is unreachable" && PublicMessage(err.Error())
 	}
 	cancelled := func(err error) bool {
+		_, hasReason := reason.From(err)
 		var refusal Refusal
-		return errors.Is(err, context.Canceled) && !errors.As(err, &refusal)
+		return errors.Is(err, context.Canceled) && !errors.As(err, &refusal) && !hasReason
 	}
-	fixed := func(err error) bool { return err != nil && err.Error() == string(errPlacementCheck) }
+	fixed := func(err error) bool { return err != nil && err.Error() == errPlacementCheck.Text() }
 	const short = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"Name\":"
 	for _, tc := range []struct {
 		name   string
@@ -516,7 +518,7 @@ func TestVolumeScanNeedsEveryNodeNamed(t *testing.T) {
 	}
 	c, _ := productionPlacement(t, cluster)
 	err := c.checkPlacement(context.Background(), placedManifest(onServer("b"), true, "data:/data"), []string{"web"}, true)
-	if errText(err) != string(errPlacementCheck) {
+	if errText(err) != errPlacementCheck.Text() {
 		t.Fatalf("check: %v, want the fixed failure", err)
 	}
 }
@@ -537,5 +539,56 @@ func TestPlacementMatchesLabelValuesAsSwarmDoes(t *testing.T) {
 	hs.faults["b"] = &engine.ServerError{Server: "b", Fault: engine.ServerUnreachable}
 	if err := c.checkPlacement(context.Background(), place, []string{"web"}, true); err == nil || err.Error() != refuse {
 		t.Fatalf("tier=DB on an unreachable server beside a reachable tier=db: %v, want %q", err, refuse)
+	} else if r, ok := reason.From(err); !ok || r.Code() != reason.ServerUnreachable || r.Text() != refuse {
+		t.Fatalf("reason = (%+v, %v), want ServerUnreachable", r, ok)
 	}
+}
+
+func TestServerRefusalMapsEveryFaultAndRejectsUnknown(t *testing.T) {
+	cases := []struct {
+		name  string
+		fault engine.ServerFault
+		code  reason.Code
+		want  string
+	}{
+		{"unreachable", engine.ServerUnreachable, reason.ServerUnreachable, "server worker.example is unreachable"},
+		{"refused", engine.ServerRefused, reason.ServerNodeRefused, "server worker.example refused the agent's node token"},
+		{"mismatch", engine.ServerMismatch, reason.ServerNodeMismatch, "server worker.example answers as another node"},
+		{"unsupported", engine.ServerUnsupported, reason.ServerNodeUnsupported, "server worker.example runs a node this agent does not support"},
+		{"unregistered", engine.ServerUnregistered, reason.ServerNodeUnregistered, "server worker.example has no kedgr node"},
+		{"behind", engine.ServerBehind, reason.ServerNodeBehind, "server worker.example runs an older kedgr node that cannot run Compose; upgrade it with kedgr setup"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := serverRefusal(&engine.ServerError{Server: "worker.example", Fault: tc.fault})
+			r, ok := reason.From(err)
+			if !ok || r.Code() != tc.code || r.Text() != tc.want {
+				t.Fatalf("serverRefusal(%v) = (%+v, %v), want code=%q text=%q", tc.fault, r, ok, tc.code, tc.want)
+			}
+		})
+	}
+	t.Run("unknown fault falls back to placement check failed", func(t *testing.T) {
+		err := serverRefusal(&engine.ServerError{Server: "worker.example", Fault: engine.ServerFault(99)})
+		r, ok := reason.From(err)
+		if !ok || r != reason.Fixed(reason.PlacementCheckFailed) {
+			t.Fatalf("serverRefusal(unknown) = (%+v, %v), want PlacementCheckFailed", r, ok)
+		}
+		if strings.Contains(r.Text(), "worker.example") || strings.Contains(r.Text(), "reachable") {
+			t.Fatalf("unknown fault leaked server or reachability text: %q", r.Text())
+		}
+	})
+	t.Run("invalid server name falls back to placement check failed", func(t *testing.T) {
+		err := serverRefusal(&engine.ServerError{Server: "bad server name", Fault: engine.ServerUnreachable})
+		r, ok := reason.From(err)
+		if !ok || r != reason.Fixed(reason.PlacementCheckFailed) {
+			t.Fatalf("serverRefusal(invalid name) = (%+v, %v), want PlacementCheckFailed", r, ok)
+		}
+	})
+	t.Run("plain error falls back to placement check failed without copying text", func(t *testing.T) {
+		err := serverRefusal(errors.New("server worker.example is unreachable"))
+		r, ok := reason.From(err)
+		if !ok || r != reason.Fixed(reason.PlacementCheckFailed) {
+			t.Fatalf("serverRefusal(plain lookalike) = (%+v, %v), want PlacementCheckFailed", r, ok)
+		}
+	})
 }

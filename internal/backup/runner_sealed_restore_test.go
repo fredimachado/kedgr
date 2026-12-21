@@ -194,8 +194,8 @@ func TestARestoreOfABackupWhoseKeyIsNotHeldIsRefusedByTheCheck(t *testing.T) {
 	if _, err := g.runner.CheckCommand(context.Background(), g.m, command.Key); !errors.Is(err, ErrBackupKey) {
 		t.Fatalf("restore --exec check: %v, want ErrBackupKey", err)
 	}
-	if !PublicRefusal("backup key unavailable") {
-		t.Fatal("the refusal is not public")
+	if r, ok := PublicReason(ErrBackupKey); !ok || r.Text() != string(ErrBackupKey) {
+		t.Fatalf("the refusal is not public: %+v %v", r, ok)
 	}
 }
 

@@ -120,8 +120,8 @@ func TestAHookWithNoServerSaysWhy(t *testing.T) {
 	p.Request.Manifest.Apps["app"] = a
 	const want = "app app: no ready, active server matches its placement"
 	_, _, err := c.runPre(context.Background(), id, p)
-	if got := hookFailureText(err, "pre"); got != want || !PublicMessage(got) {
-		t.Fatalf("pre hooks: %v, reported %q, want %q", err, got, want)
+	if got := hookFailureText(err, "pre"); got.Text() != want || !PublicMessage(got.Text()) {
+		t.Fatalf("pre hooks: %v, reported %q, want %q", err, got.Text(), want)
 	}
 	if len(fa.calls)+len(fb.calls) != 0 {
 		t.Fatalf("a hook ran: a %q, b %q", fa.calls, fb.calls)

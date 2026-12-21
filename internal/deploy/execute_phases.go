@@ -12,6 +12,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -32,27 +33,25 @@ type deployRun struct {
 }
 
 func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Request, rollback bool) state.Outcome {
-	outcome := failedAt(stepAdoptionRecheck, "deployment preflight failed")
+	preflight := reason.Fixed(reason.DeployPreflightFailed)
 	plan, bindings, e := c.planAdoption(ctx, req)
 	if e != nil {
 		c.recordPreflight(ctx, op.ID, "adoption plan", e)
-		outcome.Err = "adoption preflight failed"
-		applyAdoptionRefusal(&outcome, stepAdoptionRecheck, e)
-		return outcome
+		return failedAt(stepAdoptionRecheck, refusalOr(e, reason.Fixed(reason.AdoptionPreflightFailed)))
 	}
 	raw, e := json.Marshal(req.Manifest)
 	if e != nil {
-		return failedAt(stepAdoptionManifest, outcome.Err)
+		return failedAt(stepAdoptionManifest, preflight)
 	}
 	ing, err := c.publishCheck(ctx, op.ID, req, appRouteWants(req.Manifest, c.Environment, req.App, bindings))
 	if err != nil {
-		return failedAt(stepAdoptionPublishCheck, ingressFailure(err, errIngressPublish))
+		return failedAt(stepAdoptionPublishCheck, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 	}
 	settings, e := releaseSettings(req, rollback)
 	if e != nil {
-		return failedAt(stepAdoptionSettings, outcome.Err)
+		return failedAt(stepAdoptionSettings, preflight)
 	}
-	outcome = state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: &state.Release{App: req.App, Digest: plan.Image, Commit: req.Commit, Modified: req.Modified, Manifest: raw, Bindings: bindings, ClearedRetained: c.accountedRetainedData(req.Manifest, req.App)}, Settings: settings}
+	outcome := state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: &state.Release{App: req.App, Digest: plan.Image, Commit: req.Commit, Modified: req.Modified, Manifest: raw, Bindings: bindings, ClearedRetained: c.accountedRetainedData(req.Manifest, req.App)}, Settings: settings}
 	if ing == nil {
 		return outcome
 	}
@@ -60,11 +59,10 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 	// process stops during the publish, as it does for a deploy.
 	barrier, e := json.Marshal(outcome)
 	if e != nil || c.cross(ctx, op.ID, state.Intent{Ordinal: 9999, Kind: "barrier", Desired: barrier, Deadline: time.Now()}, reasonSwitched) != nil {
-		outcome = failedAt(stepAdoptionBarrier, "verification barrier unavailable")
-		return outcome
+		return failedAt(stepAdoptionBarrier, reason.Fixed(reason.AdoptionBarrierUnavailable))
 	}
 	if err = c.publishIngress(ctx, op.ID, ing, req.ReplaceExisting); err != nil {
-		outcome = failedOutcomeAt(stepAdoptionPublish, ingressFailure(err, errIngressPublish), outcome)
+		outcome = failedOutcomeAt(stepAdoptionPublish, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)), outcome)
 	}
 	return outcome
 }
@@ -72,20 +70,19 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req Request, p Plan) bool {
 	prepared, err := c.prepareExecution(ctx, req, p)
 	if err != nil {
-		d.outcome = failedAt(stepDeployPrepare, d.outcome.Err)
+		d.outcome = failedAt(stepDeployPrepare, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	d.prepared = prepared
 	req = prepared.Request
-	img, msg, err := c.ensureImage(ctx, prepared, releaseWheres(req.Manifest, req.App, !d.rollback))
+	img, failure, err := c.ensureImage(ctx, prepared, releaseWheres(req.Manifest, req.App, !d.rollback))
 	if err != nil {
-		d.outcome.Err = msg
-		d.outcome = failedAt(imageFailureStep(msg), d.outcome.Err)
+		d.outcome = failedAt(imageFailureStep(failure), refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed)))
 		return false
 	}
 	bindings, err := c.Store.Bindings(ctx, req.App)
 	if err != nil {
-		d.outcome = failedAt(stepDeployBindings, d.outcome.Err)
+		d.outcome = failedAt(stepDeployBindings, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	bound := map[unitKey]state.Binding{}
@@ -95,19 +92,18 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	app := req.Manifest.Apps[req.App]
 	for key := range bound {
 		if _, ok := app.Roles[key.role]; !ok {
-			d.outcome.Err = "removing managed roles unavailable"
-			d.outcome = failedAt(stepDeployRoles, d.outcome.Err)
+			d.outcome = failedAt(stepDeployRoles, reason.Fixed(reason.RemovingManagedRolesUnavailable))
 			return false
 		}
 	}
 	budget, err := deployStartupBudget(app)
 	if err != nil {
-		d.outcome = failedAt(stepDeployBudget, d.outcome.Err)
+		d.outcome = failedAt(stepDeployBudget, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	drain, err := time.ParseDuration(deployDrainTimeout(app))
 	if err != nil {
-		d.outcome = failedAt(stepDeployDrain, d.outcome.Err)
+		d.outcome = failedAt(stepDeployDrain, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	d.budget = budget
@@ -129,20 +125,18 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	// The check step of a publishing deploy confirms, before anything changes, that its routes and records can be published.
 	wants, err := c.routeWants(ctx, req.Manifest, []string{req.App})
 	if err != nil {
-		d.outcome.Err = ingressFailure(err, errIngressPublish)
-		d.outcome = failedAt(stepDeployRoutes, d.outcome.Err)
+		d.outcome = failedAt(stepDeployRoutes, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 		return false
 	}
 	ing, err := c.publishCheck(ctx, d.opID, req, wants)
 	if err != nil {
-		d.outcome.Err = ingressFailure(err, errIngressPublish)
-		d.outcome = failedAt(stepDeployPublishCheck, d.outcome.Err)
+		d.outcome = failedAt(stepDeployPublishCheck, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 		return false
 	}
 	d.ing = ing
 	// A cancel that came during the checks stops the deploy here, before it changes anything.
 	if err = cancelledBy(ctx); err != nil {
-		d.outcome = failedAt(stepDeployPrepare, d.outcome.Err)
+		d.outcome = failedAt(stepDeployPrepare, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	return true
@@ -154,14 +148,12 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 	r := app.Roles[role]
 	uptime, e := r.Health.UptimeThreshold()
 	if e != nil {
-		d.outcome.Err = "role preflight failed"
-		d.outcome = failedAt(stepDeployRoleHealth, d.outcome.Err)
+		d.outcome = failedAt(stepDeployRoleHealth, reason.Fixed(reason.RolePreflightFailed))
 		return false
 	}
 	readiness, e := app.ReadinessPolicy(role)
 	if e != nil {
-		d.outcome.Err = "role preflight failed"
-		d.outcome = failedAt(stepDeployRoleReadiness, d.outcome.Err)
+		d.outcome = failedAt(stepDeployRoleReadiness, reason.Fixed(reason.RolePreflightFailed))
 		return false
 	}
 	var recoveryAllowance time.Duration
@@ -170,31 +162,30 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 	}
 	recoveryAllowance, e = addStartupAllowance(recoveryAllowance, serviceCleanupAllowance)
 	if e != nil {
-		d.outcome = failedAt(stepDeployRecoveryBudget, d.outcome.Err)
+		d.outcome = failedAt(stepDeployRecoveryBudget, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	spec, e := c.releaseRoleSpec(d.prepared, img, role, d.opID)
 	if e != nil {
-		d.outcome.Err = "role preflight failed"
 		if errors.Is(e, errRoleHealthcheck) {
-			d.outcome.Err = roleHealthcheckMessage(req.App, role)
+			d.outcome = failedAt(stepDeployRoleSpec, reason.RoleHealthcheck(req.App, role))
+		} else {
+			d.outcome = failedAt(stepDeployRoleSpec, reason.Fixed(reason.RolePreflightFailed))
 		}
-		d.outcome = failedAt(stepDeployRoleSpec, d.outcome.Err)
 		return false
 	}
 	replicas := 1
 	if !isGlobalSpec(spec) {
 		replicas, e = replicatedDesiredTasks(spec)
 		if e != nil {
-			d.outcome.Err = "role preflight failed"
-			d.outcome = failedAt(stepDeployRoleSpec, d.outcome.Err)
+			d.outcome = failedAt(stepDeployRoleSpec, reason.Fixed(reason.RolePreflightFailed))
 			return false
 		}
 	}
 	name := req.Manifest.UnitServiceName(c.Environment, req.App, role, unit)
 	if unit > 1 {
 		if spec, e = renamed(spec, name); e != nil {
-			d.outcome = failedAt(stepDeployNaming, d.outcome.Err)
+			d.outcome = failedAt(stepDeployNaming, reason.Fixed(reason.DeployPreflightFailed))
 			return false
 		}
 	}
@@ -204,23 +195,21 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 		// The release's spec goes to the bound service under its bound name. An adopted role keeps the name of the
 		// service it adopted, which is not the generated one.
 		if spec, e = renamed(spec, name); e != nil {
-			d.outcome = failedAt(stepDeployNaming, d.outcome.Err)
+			d.outcome = failedAt(stepDeployNaming, reason.Fixed(reason.DeployPreflightFailed))
 			return false
 		}
 		live, e := c.engine().InspectService(ctx, name)
 		if e != nil {
 			gone, ge := c.boundServiceGone(ctx, b, e)
 			if ge != nil || !gone {
-				d.outcome.Err = "bound service unavailable"
-				d.outcome = failedAt(stepDeployBoundInspect, d.outcome.Err)
+				d.outcome = failedAt(stepDeployBoundInspect, reason.Fixed(reason.BoundServiceUnavailable))
 				return false
 			}
 			// Recreate the role under its bound name; the release re-binds it to the new service.
 			intent = state.Intent{Ordinal: ordinal, Kind: "create", Role: role, Name: name, Generation: d.opID, Desired: spec}
 		} else {
 			if live.ID != b.ServiceID {
-				d.outcome.Err = "bound service unavailable"
-				d.outcome = failedAt(stepDeployBoundIdentity, d.outcome.Err)
+				d.outcome = failedAt(stepDeployBoundIdentity, reason.Fixed(reason.BoundServiceUnavailable))
 				return false
 			}
 			var ownership struct {
@@ -233,15 +222,13 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 				}
 			}
 			if json.Unmarshal(live.Spec, &ownership) != nil {
-				d.outcome.Err = "invalid bound service"
-				d.outcome = failedAt(stepDeployBoundSpec, d.outcome.Err)
+				d.outcome = failedAt(stepDeployBoundSpec, reason.Fixed(reason.InvalidBoundService))
 				return false
 			}
 			for _, labels := range []map[string]string{ownership.Labels, ownership.TaskTemplate.ContainerSpec.Labels} {
 				for key, value := range map[string]string{"kedgr.environment": c.Environment, "kedgr.project": req.Manifest.Project, "kedgr.app": req.App, "kedgr.role": role} {
 					if existing, ok := labels[key]; ok && existing != value {
-						d.outcome.Err = "bound service ownership changed"
-						d.outcome = failedAt(stepDeployBoundOwner, d.outcome.Err)
+						d.outcome = failedAt(stepDeployBoundOwner, reason.Fixed(reason.BoundServiceOwnershipChanged))
 						return false
 					}
 				}
@@ -257,8 +244,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 			}
 			priorDesired, err := startupTaskCount(live)
 			if json.Unmarshal(live.Spec, &previous) != nil || err != nil {
-				d.outcome.Err = "prior service health cannot be verified"
-				d.outcome = failedAt(stepDeployPriorHealthConfig, d.outcome.Err)
+				d.outcome = failedAt(stepDeployPriorHealthConfig, reason.Fixed(reason.PriorServiceHealthUnverified))
 				return false
 			}
 			if priorDesired > 0 {
@@ -266,7 +252,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 					release, err := c.Store.Applied(ctx, req.App)
 					var applied manifest.Manifest
 					if err != nil || json.Unmarshal(release.Manifest, &applied) != nil {
-						d.outcome = failedAt(stepDeployPriorRelease, d.outcome.Err)
+						d.outcome = failedAt(stepDeployPriorRelease, reason.Fixed(reason.DeployPreflightFailed))
 						return false
 					}
 					priorApp := applied.Apps[req.App]
@@ -278,36 +264,32 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 				}
 				startup, err := replacementBudget(*d.predecessor, fromBudget, priorDesired, previous.parallelism())
 				if err != nil {
-					d.outcome = failedAt(stepDeployPriorBudget, d.outcome.Err)
+					d.outcome = failedAt(stepDeployPriorBudget, reason.Fixed(reason.DeployPreflightFailed))
 					return false
 				}
 				recoveryAllowance, err = addStartupAllowance(recoveryAllowance, startup)
 				if err != nil {
-					d.outcome = failedAt(stepDeployRecoveryBudget, d.outcome.Err)
+					d.outcome = failedAt(stepDeployRecoveryBudget, reason.Fixed(reason.DeployPreflightFailed))
 					return false
 				}
 			}
 			if previous.TaskTemplate.ContainerSpec.Labels["kedgr.operation"] == "" {
 				ref, e := reference.ParseNormalizedNamed(previous.TaskTemplate.ContainerSpec.Image)
 				if e != nil {
-					d.outcome.Err = "prior image identity unavailable"
-					d.outcome = failedAt(stepDeployPriorImage, d.outcome.Err)
+					d.outcome = failedAt(stepDeployPriorImage, reason.Fixed(reason.PriorImageIdentityUnavailable))
 					return false
 				}
 				if _, ok := ref.(reference.Canonical); !ok {
-					d.outcome.Err = "prior image is not pinned"
-					d.outcome = failedAt(stepDeployPriorPin, d.outcome.Err)
+					d.outcome = failedAt(stepDeployPriorPin, reason.Fixed(reason.PriorImageNotPinned))
 					return false
 				}
 				if healthyImageOnceTarget(ctx, c.rollout(), live.ID, previous.TaskTemplate.ContainerSpec.Image, targetForSpec(c.rollout(), live.ID, live.Spec, priorDesired)) != nil {
-					d.outcome.Err = "prior service health cannot be verified"
-					d.outcome = failedAt(stepDeployPriorHealth, d.outcome.Err)
+					d.outcome = failedAt(stepDeployPriorHealth, reason.Fixed(reason.PriorServiceHealthUnverified))
 					return false
 				}
 			}
 			if _, e = c.operationAuth(ctx, req.App, live.Spec); e != nil {
-				d.outcome.Err = "prior image credential unavailable"
-				d.outcome = failedAt(stepDeployPriorCredentials, d.outcome.Err)
+				d.outcome = failedAt(stepDeployPriorCredentials, reason.Fixed(reason.PriorImageCredentialUnavailable))
 				return false
 			}
 			// The update sends the release's spec, as a create does. Nothing in it comes from the live spec: whatever the
@@ -318,8 +300,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 		_, e = c.engine().InspectService(ctx, name)
 		var status *engine.StatusError
 		if e == nil || !errors.As(e, &status) || status.Code != 404 {
-			d.outcome.Err = "service name is unavailable"
-			d.outcome = failedAt(stepDeployServiceName, d.outcome.Err)
+			d.outcome = failedAt(stepDeployServiceName, reason.Fixed(reason.ServiceNameUnavailable))
 			return false
 		}
 	}
@@ -353,11 +334,7 @@ func (c *Controller) ensureDeployVolumes(ctx context.Context, d *deployRun) bool
 		}
 		if err != nil {
 			c.recordPreflight(ctx, d.opID, "remote volumes", err)
-			var refusal Refusal
-			if errors.As(err, &refusal) && PublicMessage(string(refusal)) {
-				d.outcome.Err = string(refusal)
-			}
-			d.outcome = failedAt(stepDeployVolumes, d.outcome.Err)
+			d.outcome = failedAt(stepDeployVolumes, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 			return false
 		}
 	}
@@ -376,12 +353,11 @@ func (c *Controller) runDeployPre(ctx context.Context, d *deployRun) bool {
 			Image    string            `json:"image"`
 		}{req.Manifest, d.prepared.Image})
 		if e != nil {
-			d.outcome = failedAt(stepDeployMigrationSource, d.outcome.Err)
+			d.outcome = failedAt(stepDeployMigrationSource, reason.Fixed(reason.DeployPreflightFailed))
 			return false
 		}
 		if e = c.Store.RecordIntent(ctx, d.opID, state.Intent{Ordinal: 9000, Kind: "schema_source", Desired: source}); e != nil {
-			d.outcome.Err = "migration source journal failed"
-			d.outcome = failedAt(stepDeployMigrationSource, d.outcome.Err)
+			d.outcome = failedAt(stepDeployMigrationSource, reason.Fixed(reason.MigrationSourceJournalFailed))
 			return false
 		}
 	}
@@ -389,16 +365,13 @@ func (c *Controller) runDeployPre(ctx context.Context, d *deployRun) bool {
 	d.outcome.SchemaBefore = before
 	d.outcome.SchemaAfter = after
 	if err != nil {
+		ev := c.recordOneOffFailure(ctx, d.opID, err)
 		if errors.Is(err, ErrOneOffUncertain) {
-			d.outcome.State = "recovery_required"
-			d.outcome.Err = "one-off outcome uncertain"
-		} else {
-			d.outcome.Err = hookFailureText(err, "pre")
+			d.outcome = recoveryOutcome(reason.Fixed(reason.OneOffUncertainCategory), withEvidence(d.outcome, ev))
+			return false
 		}
-		d.outcome.Reason = c.recordOneOffFailure(ctx, d.opID, err)
-		if d.outcome.State != "recovery_required" {
-			d.outcome = failedOutcomeAt(stepDeployPre, d.outcome.Err, d.outcome)
-		}
+		cat := hookFailureText(err, "pre")
+		d.outcome = failedOutcomeAt(stepDeployPre, cat, withEvidence(d.outcome, ev))
 		return false
 	}
 	return true
@@ -423,10 +396,10 @@ func (c *Controller) rollDeployRoles(ctx context.Context, d *deployRun) bool {
 		if w.replace {
 			if err := c.replaceConnectorRole(rollCtx, d.opID, w.intent); err != nil {
 				stopRoll()
-				d.outcome = state.Outcome{State: "recovery_required", Err: string(errConnectorReplaceRecovery)}
+				d.outcome = recoveryOutcome(errConnectorReplaceRecovery, state.Outcome{})
 				var before beforeServiceMutation
 				if errors.As(err, &before) {
-					d.outcome = failedAt(stepDeployConnector, string(errConnectorReplace))
+					d.outcome = failedAt(stepDeployConnector, errConnectorReplace)
 				}
 				return false
 			}
@@ -468,7 +441,8 @@ func (c *Controller) unwindDeploy(ctx context.Context, d *deployRun, cause error
 	// The evidence is read first: compensation deletes a created service together with its tasks and their logs.
 	var gaveUp *errStartAttempts
 	errors.As(cause, &gaveUp)
-	d.outcome.Reason = addStoppedFirst(c.recordRolloutFailure(ctx, d.opID, d.work, rolloutFallback(cause), gaveUp), app, touched)
+	ev := addStoppedFirst(c.recordRolloutFailure(ctx, d.opID, d.work, rolloutFallback(cause), gaveUp), app, touched)
+	d.outcome = withEvidence(d.outcome, ev)
 	recoveryErr := c.compensateTouchedRoles(ctx, d.opID, req.App, touched)
 	if recoveryErr != nil {
 		logger := logctx.From(ctx, c.Log)
@@ -477,11 +451,10 @@ func (c *Controller) unwindDeploy(ctx context.Context, d *deployRun, cause error
 			logger.LogAttrs(ctx, slog.LevelInfo, message, compensationAttributes(step)...)
 			c.storeDiagnostics(context.WithoutCancel(ctx), d.opID, []Diagnostic{{Kind: "compensation", Error: message, Captured: time.Now().UTC()}})
 		}
-		d.outcome.State = "recovery_required"
-		d.outcome.Err = "rollout recovery required"
+		d.outcome = recoveryOutcome(reason.Fixed(reason.RolloutRecoveryRequired), d.outcome)
 		return
 	}
-	d.outcome = failedOutcomeAt(stepDeployRollout, "rollout failed and was cleaned up", d.outcome)
+	d.outcome = failedOutcomeAt(stepDeployRollout, reason.Fixed(reason.RolloutFailedCleanedUp), d.outcome)
 	for _, done := range touched {
 		if done.intent.Kind == "update" {
 			d.outcome.State = "rolled_back"
@@ -498,7 +471,7 @@ func (c *Controller) compensateTouchedRoles(ctx context.Context, opID, app strin
 	defer cancel()
 	intents, err := c.Store.Intents(ctx, opID)
 	if err != nil {
-		return errors.New(compensationIntents)
+		return &compensationStepError{step: compensationStepIntents}
 	}
 	ordinals := make(map[int]bool, len(touched))
 	for _, w := range touched {
@@ -509,10 +482,9 @@ func (c *Controller) compensateTouchedRoles(ctx context.Context, opID, app strin
 }
 
 func (c *Controller) verifyDeployRoles(ctx, verifyCtx context.Context, d *deployRun) bool {
-	unavailable := state.Outcome{
-		State: "recovery_required", Err: "verification unavailable",
+	unavailable := recoveryOutcome(reason.Fixed(reason.VerificationUnavailable), state.Outcome{
 		SchemaBefore: d.outcome.SchemaBefore, SchemaAfter: d.outcome.SchemaAfter,
-	}
+	})
 	steps, e := c.Store.Intents(verifyCtx, d.opID)
 	if e != nil {
 		d.outcome = unavailable
@@ -554,10 +526,9 @@ func (c *Controller) verifyDeployRoles(ctx, verifyCtx context.Context, d *deploy
 func (c *Controller) crossDeployBarrier(ctx, verifyCtx context.Context, d *deployRun, tag string) bool {
 	req := d.prepared.Request
 	before, after := d.outcome.SchemaBefore, d.outcome.SchemaAfter
-	recordingFailure := state.Outcome{
-		State: "recovery_required", Err: "release recording failed",
+	recordingFailure := recoveryOutcome(reason.Fixed(reason.ReleaseRecordingFailed), state.Outcome{
 		SchemaBefore: before, SchemaAfter: after,
-	}
+	})
 	manifestJSON, err := json.Marshal(req.Manifest)
 	if err != nil {
 		d.outcome = recordingFailure
@@ -590,7 +561,7 @@ func (c *Controller) crossDeployBarrier(ctx, verifyCtx context.Context, d *deplo
 			c.unwindDeploy(ctx, d, err, d.work)
 			return false
 		}
-		d.outcome = state.Outcome{State: "recovery_required", Err: "verification barrier unavailable", SchemaBefore: before, SchemaAfter: after}
+		d.outcome = recoveryOutcome(reason.Fixed(reason.AdoptionBarrierUnavailable), state.Outcome{SchemaBefore: before, SchemaAfter: after})
 		return false
 	}
 	d.outcome = candidate
@@ -608,21 +579,21 @@ func (c *Controller) finishDeployRelease(ctx context.Context, d *deployRun) {
 	}
 	switch {
 	case err != nil && errors.Is(err, ErrOneOffUncertain):
-		d.outcome = state.Outcome{
-			State: "recovery_required", Err: "post-deploy command outcome uncertain",
+		ev := c.recordOneOffFailure(ctx, d.opID, err)
+		d.outcome = recoveryOutcome(reason.Fixed(reason.PostDeployUncertain), withEvidence(state.Outcome{
 			SchemaBefore: d.outcome.SchemaBefore, SchemaAfter: d.outcome.SchemaAfter,
-			Reason: c.recordOneOffFailure(ctx, d.opID, err),
-		}
+		}, ev))
 	case err != nil:
-		d.outcome.Reason = c.recordOneOffFailure(ctx, d.opID, err)
-		d.outcome = failedOutcomeAt(stepDeployPost, hookFailureText(err, "post"), d.outcome)
+		ev := c.recordOneOffFailure(ctx, d.opID, err)
+		cat := hookFailureText(err, "post")
+		d.outcome = failedOutcomeAt(stepDeployPost, cat, withEvidence(d.outcome, ev))
 	case publishErr != nil:
 		// The new version runs and its release is recorded. Only its routes are missing.
-		d.outcome = failedOutcomeAt(stepDeployPublish, ingressFailure(publishErr, errIngressPublish), d.outcome)
+		d.outcome = failedOutcomeAt(stepDeployPublish, ingressFailure(publishErr, reason.Fixed(reason.IngressPublishFailed)), d.outcome)
 	}
 	if d.outcome.Release != nil && len(d.surplus) > 0 {
 		if rmErr := c.removeSurplusUnits(ctx, d); rmErr != nil && d.outcome.State == "succeeded" {
-			d.outcome = failedOutcomeAt(stepDeploySurplusRemoval, string(errUnitRemove), d.outcome)
+			d.outcome = failedOutcomeAt(stepDeploySurplusRemoval, errUnitRemove, d.outcome)
 		}
 	}
 	if d.outcome.State == "succeeded" {

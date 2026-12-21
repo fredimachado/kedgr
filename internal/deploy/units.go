@@ -7,10 +7,11 @@ import (
 	"slices"
 	"strings"
 
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
-const errUnitRemove Refusal = "the release is applied, but a service left from a higher per_server could not be removed; deploy again"
+var errUnitRemove = reason.Fixed(reason.UnitRemovalFailed)
 
 type unitKey struct {
 	role string
@@ -33,20 +34,17 @@ func (c *Controller) surplusUnits(ctx context.Context, d *deployRun, bindings []
 		if e != nil {
 			gone, ge := c.boundServiceGone(ctx, b, e)
 			if ge != nil || !gone {
-				d.outcome.Err = "bound service unavailable"
-				d.outcome = failedAt(stepDeploySurplus, d.outcome.Err)
+				d.outcome = failedAt(stepDeploySurplus, reason.Fixed(reason.BoundServiceUnavailable))
 				return nil, false
 			}
 			continue
 		}
 		if live.ID != b.ServiceID {
-			d.outcome.Err = "bound service unavailable"
-			d.outcome = failedAt(stepDeploySurplus, d.outcome.Err)
+			d.outcome = failedAt(stepDeploySurplus, reason.Fixed(reason.BoundServiceUnavailable))
 			return nil, false
 		}
 		if !ownedBinding(live.Spec, d.prepared.Request.Manifest.Project, c.Environment, b) {
-			d.outcome.Err = "bound service ownership changed"
-			d.outcome = failedAt(stepDeploySurplus, d.outcome.Err)
+			d.outcome = failedAt(stepDeploySurplus, reason.Fixed(reason.BoundServiceOwnershipChanged))
 			return nil, false
 		}
 	}

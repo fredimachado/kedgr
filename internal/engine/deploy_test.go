@@ -501,3 +501,85 @@ func TestWaitContainerRequiresExplicitStatusCode(t *testing.T) {
 		})
 	}
 }
+
+func TestInventoryClientTimeoutBeforeHeadersVsBodyTimeout(t *testing.T) {
+	calls := []struct {
+		name string
+		run  func(context.Context, *testDocker) error
+	}{
+		{"services", func(ctx context.Context, e *testDocker) error {
+			_, err := e.InventoryServices(ctx)
+			return err
+		}},
+		{"images", func(ctx context.Context, e *testDocker) error {
+			_, err := e.InventoryImages(ctx)
+			return err
+		}},
+		{"containers", func(ctx context.Context, e *testDocker) error {
+			_, err := e.InventoryContainers(ctx)
+			return err
+		}},
+	}
+	for _, tc := range calls {
+		t.Run(tc.name+"/before_headers", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				})
+				e.http.Timeout = 5 * time.Second
+				started := time.Now()
+				err := tc.run(t.Context(), e)
+				if err == nil {
+					t.Fatal("expected timeout error")
+				}
+				if err.Error() != ErrTransport.Error() {
+					t.Errorf("Error() = %q, want %q", err.Error(), ErrTransport.Error())
+				}
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("errors.Is(err, context.DeadlineExceeded) = false (err=%v)", err)
+				}
+				if !errors.Is(err, ErrUnansweredDeadline) {
+					t.Errorf("errors.Is(err, ErrUnansweredDeadline) = false (err=%v)", err)
+				}
+				if errors.Is(err, ErrTransport) {
+					t.Errorf("unanswered client deadline must not match ErrTransport (err=%v)", err)
+				}
+				if elapsed := time.Since(started); elapsed != 5*time.Second {
+					t.Errorf("elapsed = %v, want 5s", elapsed)
+				}
+			})
+		})
+
+		t.Run(tc.name+"/response_body", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+					resp := response(http.StatusOK, "")
+					resp.Body = deadlineResponseBody{ctx: r.Context()}
+					return resp, nil
+				})
+				e.http.Timeout = 5 * time.Second
+				started := time.Now()
+				err := tc.run(t.Context(), e)
+				if err == nil {
+					t.Fatal("expected body timeout error")
+				}
+				if err.Error() != "Docker response read failed" {
+					t.Errorf("Error() = %q, want %q", err.Error(), "Docker response read failed")
+				}
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("errors.Is(err, context.DeadlineExceeded) = false (err=%v)", err)
+				}
+				if errors.Is(err, ErrTransport) {
+					t.Errorf("response body timeout must not match ErrTransport (err=%v)", err)
+				}
+				if errors.Is(err, ErrUnansweredDeadline) {
+					t.Errorf("response body timeout must not match ErrUnansweredDeadline (err=%v)", err)
+				}
+				if elapsed := time.Since(started); elapsed != 5*time.Second {
+					t.Errorf("elapsed = %v, want 5s", elapsed)
+				}
+			})
+		})
+	}
+}

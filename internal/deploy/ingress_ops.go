@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -360,13 +361,13 @@ func (c *Controller) recordConflicts(ctx context.Context, opID string, conflicts
 	}
 }
 
-// ingressFailure is the text an operation records for err: a public refusal as it is, anything else as fallback.
-func ingressFailure(err error, fallback Refusal) string {
-	var r Refusal
-	if errors.As(err, &r) {
-		return string(r)
+// ingressFailure returns the typed public reason an operation records for err: a typed refusal
+// as it is, anything else as fallback.
+func ingressFailure(err error, fallback reason.Reason) reason.Reason {
+	if r, ok := reason.From(err); ok {
+		return r
 	}
-	return string(fallback)
+	return fallback
 }
 
 // publishScope reports whether a deploy of app must publish: the app declares hostnames, or Kedgr owns routes or Access
@@ -408,7 +409,7 @@ func heldRoles(err error, wants []RouteWant) []string {
 
 // hostnamesHeld is the warning and plan note for a role whose hostnames are waiting for ingress apply.
 func hostnamesHeld(role string) string {
-	return "role " + role + ": hostnames not published: " + string(errIngressNotApplied)
+	return "role " + role + ": hostnames not published: " + errIngressNotApplied.Text()
 }
 
 // ingressPublish is the publish step of one deploy: the sync engine for the environment's tunnel, the routes the release
@@ -543,9 +544,8 @@ func (c *Controller) dryRunPublish(ctx context.Context, plan *Plan, req Request,
 		ip = work.Plan
 	}
 	if err != nil {
-		var r Refusal
-		if errors.As(err, &r) {
-			plan.Blockers = append(plan.Blockers, string(r))
+		if r, ok := reason.From(err); ok {
+			plan.Blockers = append(plan.Blockers, r.Text())
 			return nil
 		}
 		return err
@@ -619,7 +619,7 @@ func (c *Controller) planIngress(ctx context.Context, actor Actor, req Request) 
 // checks run first, and nothing changes until they pass.
 func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor Actor, req Request) state.Outcome {
 	fail := func(step failureStep, err error) state.Outcome {
-		return failedAt(step, ingressFailure(err, errIngressPublish))
+		return failedAt(step, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 	}
 	if req.ReplaceExisting && !actor.Admin {
 		return fail(stepIngressAuthorization, errReplaceAdmin)
@@ -668,11 +668,10 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	cp, err := c.Plan(ctx, actor, preflight)
 	if err != nil {
 		// A public refusal, such as a stateful designation of the connector's app name, names its cause, as the dry run does.
-		var r Refusal
-		if errors.As(err, &r) && PublicMessage(string(r)) {
-			return failedAt(stepIngressConnector, string(r))
+		if r, ok := reason.From(err); ok {
+			return failedAt(stepIngressConnector, r)
 		}
-		return failedAt(stepIngressConnector, "deployment preflight failed")
+		return failedAt(stepIngressConnector, reason.Fixed(reason.DeployPreflightFailed))
 	}
 	tunnel := t.tunnel
 	record := c.Store.SetIngress
@@ -735,7 +734,7 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	}
 	if err != nil {
 		// The release stays. The connector is running, and the next apply repairs the routes.
-		outcome = failedOutcomeAt(stepIngressPublish, ingressFailure(err, errIngressPublish), outcome)
+		outcome = failedOutcomeAt(stepIngressPublish, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)), outcome)
 	}
 	return outcome
 }
@@ -746,7 +745,7 @@ func (c *Controller) runIngressRemoval(ctx context.Context, op state.Operation, 
 	ctx, pending, owner := removalContext(ctx)
 	defer c.finishRemoval(ctx, pending, owner, &outcome)
 	fail := func(step failureStep, err error) state.Outcome {
-		return failedAt(step, ingressFailure(err, errIngressPublish))
+		return failedAt(step, ingressFailure(err, reason.Fixed(reason.IngressPublishFailed)))
 	}
 	t, err := c.ingressTargetFor(ctx, req.Manifest)
 	if err != nil {

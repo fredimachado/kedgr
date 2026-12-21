@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+
+	"kedgr/internal/reason"
 )
 
 const retentionManifest = `{"project":"demo","apps":{"api":{"kind":"image","image":"alpine","roles":{"web":{}},"deploy":{"retain":2}},"peer":{"kind":"image","image":"alpine","roles":{"web":{}}}}}`
@@ -152,7 +154,7 @@ func TestRetiredRequestCannotStartAnotherOperation(t *testing.T) {
 	a := Admission{RequestID: "original", ActorID: "original-actor", Kind: "deploy", App: "api", RequestHash: [32]byte{1}, PublicRequest: []byte(`{}`)}
 	op := retentionAdmit(t, s, a)
 	retentionFinish(t, s, op, Outcome{State: "recovery_required"})
-	if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op.ID, "operator verified recovery", "operation failed: recovery resolution"); err != nil {
+	if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op.ID, "operator verified recovery", reason.Fixed(reason.OperationResolution)); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 6 {

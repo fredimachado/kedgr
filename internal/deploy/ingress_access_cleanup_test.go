@@ -207,7 +207,7 @@ func TestAccessRemovalWaitsForRuleAndDNS(t *testing.T) {
 			method, prefix := tc.fault(f, tid, record)
 			f.cf.FailRequests(method, prefix, http.StatusInternalServerError)
 			n := writeCount(f)
-			if op := applyAccess(f, "drop", dropped(t), false); op.State != "failed" || op.Err != string(errIngressPublish) {
+			if op := applyAccess(f, "drop", dropped(t), false); op.State != "failed" || op.Err != errIngressPublish.Text() {
 				t.Fatalf("apply %s: %s", op.State, op.Err)
 			}
 			if got := kindsOf(writeLog(f, n), "app_delete", "policy_delete"); len(got) != 0 {
@@ -272,7 +272,7 @@ func TestAccessCleanupRetriesWithoutRoutes(t *testing.T) {
 			app, policy := liveApps(t, f)[accessHost], livePolicy(t, f, "family")
 			f.cf.FailRequests("DELETE", tc.prefix, http.StatusInternalServerError)
 			n := writeCount(f)
-			if op := f.removeApp("remove", "api"); op.State != "failed" || op.Err != string(errAccessUpdate) {
+			if op := f.removeApp("remove", "api"); op.State != "failed" || op.Err != errAccessUpdate.Text() {
 				t.Fatalf("remove %s: %s", op.State, op.Err)
 			}
 			log := writeLog(f, n)
@@ -641,7 +641,7 @@ func TestAccessRefusesMovingProtection(t *testing.T) {
 	const reason = "Cloudflare Access protection is managed in the current account and tunnel; remove it before changing them"
 	n := writeCount(f)
 	op := applyAccess(f, "move", moved(protectedManifest(t, family, imageApp("api", "family", accessHost))), false)
-	if op.State != "failed" || op.Err != string(errIngressConflict) || !slices.Contains(conflictReasons(t, f.store, op.ID), reason) {
+	if op.State != "failed" || op.Err != errIngressConflict.Text() || !slices.Contains(conflictReasons(t, f.store, op.ID), reason) {
 		t.Fatalf("move %s: %s %q", op.State, op.Err, conflictReasons(t, f.store, op.ID))
 	}
 	if got := writeLog(f, n); len(got) != 0 {
@@ -694,7 +694,7 @@ func TestAccessIngressRemovalFinishesAccessFirst(t *testing.T) {
 	f.applyIngress("protect", protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com"]}}`, ""), imageApp("api", "family", accessHost)))
 	app := liveApps(t, f)[accessHost]
 	f.cf.FailRequests("DELETE", "/accounts/"+ingressAccount+"/access/apps", http.StatusInternalServerError)
-	if op := applyAccess(f, "remove", plainManifest(t), false); op.State != "failed" || op.Err != string(errAccessUpdate) {
+	if op := applyAccess(f, "remove", plainManifest(t), false); op.State != "failed" || op.Err != errAccessUpdate.Text() {
 		t.Fatalf("removal %s: %s", op.State, op.Err)
 	}
 	if _, err := f.store.Ingress(t.Context()); err != nil {

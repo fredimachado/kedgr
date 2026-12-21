@@ -995,7 +995,7 @@ func (s *Store) HandoffApps(ctx context.Context) ([]HandoffApp, error) {
 
 // LatestOperation returns the newest operation of kind for app admitted after mark, an app's StartMark.
 func (s *Store) LatestOperation(ctx context.Context, app, kind string, mark int64) (Operation, bool, error) {
-	op, err := operationQuery(s.queryRow(ctx, `SELECT id,request_id,actor_id,actor_name,remote,kind,app,commit_sha,request_hash,public_request,state,started,error,schema_before,schema_after,reason,modified,no_return FROM operations WHERE environment=? AND app=? AND kind=? AND rowid>? ORDER BY rowid DESC LIMIT 1`, s.env, app, kind, mark))
+	op, err := operationQuery(s.queryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE environment=? AND app=? AND kind=? AND rowid>? ORDER BY rowid DESC LIMIT 1`, s.env, app, kind, mark))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Operation{}, false, nil
 	}

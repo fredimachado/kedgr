@@ -45,22 +45,22 @@ func TestAgentRefusesAManifestNewerThanItsRelease(t *testing.T) {
 
 	_, err := c.Plan(ctx, actor, Request{DeployRequest: api.DeployRequest{RequestID: "plan", App: "web", Version: "v1", DryRun: true, Manifest: newerManifest()}})
 	var refusal Refusal
-	if !errors.As(err, &refusal) || string(refusal) != agentRefusal {
+	if !errors.As(err, &refusal) || refusal.Text() != agentRefusal {
 		t.Errorf("deploy plan: %v", err)
 	}
 	op, _, err := admit(t, c, ctx, actor, Request{DeployRequest: api.DeployRequest{RequestID: "admit", App: "web", Version: "v1", Manifest: newerManifest()}})
-	if !errors.As(err, &refusal) || string(refusal) != agentRefusal {
+	if !errors.As(err, &refusal) || refusal.Text() != agentRefusal {
 		t.Errorf("deploy admit: %v", err)
 	}
 	if err == nil {
 		waitOperation(t, c, op.ID)
 	}
 	_, err = c.Plan(ctx, actor, Request{DeployRequest: api.DeployRequest{RequestID: "ingress-plan", Kind: "ingress", DryRun: true, Manifest: newerManifest()}})
-	if !errors.As(err, &refusal) || string(refusal) != agentRefusal {
+	if !errors.As(err, &refusal) || refusal.Text() != agentRefusal {
 		t.Errorf("ingress plan: %v", err)
 	}
 	_, _, err = admit(t, c, ctx, actor, Request{DeployRequest: api.DeployRequest{RequestID: "ingress-admit", Kind: "ingress", Manifest: newerManifest()}})
-	if !errors.As(err, &refusal) || string(refusal) != agentRefusal {
+	if !errors.As(err, &refusal) || refusal.Text() != agentRefusal {
 		t.Errorf("ingress admit: %v", err)
 	}
 }

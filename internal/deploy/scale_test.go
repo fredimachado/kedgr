@@ -393,7 +393,7 @@ func TestScaleKeepsRunningTasks(t *testing.T) {
 				three := 3
 				out := c.runOperation(ctx, op1, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "web", Replicas: &three}})
 				if out.State != "succeeded" {
-					t.Fatalf("scale 2->3 = %s: %s", out.State, out.Err)
+					t.Fatalf("scale 2->3 = %s: %s", out.State, out.Public.Category().Text())
 				}
 				if err := c.finish(ctx, op1, out, target{}); err != nil {
 					t.Fatal(err)
@@ -434,7 +434,7 @@ func TestScaleKeepsRunningTasks(t *testing.T) {
 				one := 1
 				out = c.runOperation(ctx, op2, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "web", Replicas: &one}})
 				if out.State != "succeeded" {
-					t.Fatalf("scale 3->1 = %s: %s", out.State, out.Err)
+					t.Fatalf("scale 3->1 = %s: %s", out.State, out.Public.Category().Text())
 				}
 				if err := c.finish(ctx, op2, out, target{}); err != nil {
 					t.Fatal(err)
@@ -481,7 +481,7 @@ func TestScaleDownWaitsForRemovedTasksToStop(t *testing.T) {
 		select {
 		case out := <-result:
 			if out.State != "succeeded" {
-				t.Fatalf("scale down after stopped = %s: %s", out.State, out.Err)
+				t.Fatalf("scale down after stopped = %s: %s", out.State, out.Public.Category().Text())
 			}
 			if err := c.finish(ctx, op, out, target{}); err != nil {
 				t.Fatal(err)
@@ -569,7 +569,7 @@ func TestScaleDownStaysPendingUntilTheSurvivorIsHealthy(t *testing.T) {
 		select {
 		case out := <-result:
 			if out.State != "succeeded" {
-				t.Fatalf("scale after survivor healthy = %s: %s", out.State, out.Err)
+				t.Fatalf("scale after survivor healthy = %s: %s", out.State, out.Public.Category().Text())
 			}
 			if err := c.finish(ctx, op, out, target{}); err != nil {
 				t.Fatal(err)
@@ -611,7 +611,7 @@ func TestScaleOfAnAdoptedServiceStampsItOnce(t *testing.T) {
 		two := 2
 		out := c.runOperation(ctx, op1, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "web", Replicas: &two}})
 		if out.State != "succeeded" {
-			t.Fatalf("first scale of adopted service = %s: %s", out.State, out.Err)
+			t.Fatalf("first scale of adopted service = %s: %s", out.State, out.Public.Category().Text())
 		}
 		if err := c.finish(ctx, op1, out, target{}); err != nil {
 			t.Fatal(err)
@@ -661,7 +661,7 @@ func TestScaleOfAnAdoptedServiceStampsItOnce(t *testing.T) {
 		three := 3
 		out = c.runOperation(ctx, op2, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "web", Replicas: &three}})
 		if out.State != "succeeded" {
-			t.Fatalf("second scale of adopted service = %s: %s", out.State, out.Err)
+			t.Fatalf("second scale of adopted service = %s: %s", out.State, out.Public.Category().Text())
 		}
 		if err := c.finish(ctx, op2, out, target{}); err != nil {
 			t.Fatal(err)
@@ -705,8 +705,8 @@ func TestScaleStopsBeforeTheJournalOnAnotherOwnersLabels(t *testing.T) {
 		op := admitSwarmOp(t, ctx, c.Store, f, "scale-foreign-label", "scale")
 		three := 3
 		out := c.runOperation(ctx, op, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "web", Replicas: &three}})
-		if out.State != "failed" || out.Err != "operation preflight failed" {
-			t.Fatalf("outcome = %s: %s, want failed: operation preflight failed", out.State, out.Err)
+		if out.State != "failed" || out.Public.Category().Text() != "operation preflight failed" {
+			t.Fatalf("outcome = %s: %s, want failed: operation preflight failed", out.State, out.Public.Category().Text())
 		}
 		intents, err := c.Store.Intents(ctx, op.ID)
 		if err != nil || len(intents) != 0 {
@@ -822,8 +822,8 @@ func TestScaleRefusesAPausedUpdate(t *testing.T) {
 				case <-time.After(10 * time.Minute):
 					t.Fatal("scale did not finish")
 				}
-				if out.State != "failed" || out.Err != tc.want {
-					t.Fatalf("outcome = %s: %q, want failed: %q", out.State, out.Err, tc.want)
+				if out.State != "failed" || out.Public.Category().Text() != tc.want {
+					t.Fatalf("outcome = %s: %q, want failed: %q", out.State, out.Public.Category().Text(), tc.want)
 				}
 				if !PublicMessage(tc.want) {
 					t.Fatalf("PublicMessage(%q) = false", tc.want)
@@ -876,7 +876,7 @@ func TestRestartRepairsAPausedUpdate(t *testing.T) {
 			t.Fatal("restart did not finish")
 		}
 		if out.State != "succeeded" {
-			t.Fatalf("restart = %s: %s, want succeeded", out.State, out.Err)
+			t.Fatalf("restart = %s: %s, want succeeded", out.State, out.Public.Category().Text())
 		}
 		if got := f.recordedWrites(); !slices.Equal(got, []string{"forward"}) {
 			t.Fatalf("writes = %v, want [forward]", got)

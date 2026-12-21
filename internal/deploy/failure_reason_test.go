@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -143,12 +144,15 @@ func seedFailureProbe(t *testing.T, c *Controller, req Request, bindings []state
 
 func TestFailedImageOperationHasReason(t *testing.T) {
 	for _, tc := range []struct {
-		name, want string
-		setup      func(*testing.T, *Controller, *failureReasonEngine, *Request)
+		name, want     string
+		wantReason     string
+		wantCatCode    reason.Code
+		wantReasonCode reason.Code
+		setup          func(*testing.T, *Controller, *failureReasonEngine, *Request)
 	}{
-		{"keep version resolution", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.KeepVersion = true }},
-		{"rollback release", "rollback release unavailable", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.Kind = "rollback" }},
-		{"stateful designation", statefulDropBlocker("web"), func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"keep version resolution", "deployment preflight failed", "deploy failed before the rollout: version selection", reason.DeployPreflightFailed, reason.DeployVersion, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.KeepVersion = true }},
+		{"rollback release", "rollback release unavailable", "", reason.RollbackNoEarlierRelease, reason.RollbackRelease, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.Kind = "rollback" }},
+		{"stateful designation", statefulDropBlocker("web").Text(), "", reason.DeployStatefulStayCompose, reason.DeployStatefulStayCompose, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			old := failureProbeRequest()
 			app := old.Manifest.Apps["web"]
 			app.Kind = "compose"
@@ -156,38 +160,38 @@ func TestFailedImageOperationHasReason(t *testing.T) {
 			old.Manifest.Apps["web"] = app
 			seedFailureProbe(t, c, old, nil)
 		}},
-		{"deployment plan", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { f.failNetwork = 1 }},
-		{"name reservation", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"deployment plan", "deployment preflight failed", "", reason.DeployPreflightFailed, reason.DeployPlan, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { f.failNetwork = 1 }},
+		{"name reservation", "deployment preflight failed", "", reason.DeployPreflightFailed, reason.DeployReservation, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) {
 				return nil, errors.New("private reservation detail")
 			}
 		}},
-		{"execution network", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { f.failNetwork = 2 }},
-		{"execution log driver", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"execution network", "deployment preflight failed", "", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { f.failNetwork = 2 }},
+		{"execution log driver", "deployment preflight failed", "", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			f.logErr = errors.New("private daemon detail")
 		}},
-		{"image inspection", "image inspection failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"image inspection", "image inspection failed", "", reason.ImageInspectionFailed, reason.DeployImageInspect, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			f.imageErr = errors.New("private image detail")
 		}},
-		{"image pull", "image pull failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"image pull", "image pull failed", "", reason.ImagePullFailed, reason.DeployImagePull, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			f.imageErr = &engine.StatusError{Code: 404}
 			f.pullErr = errors.New("private pull detail")
 		}},
-		{"image inspection after pull", "image inspection failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"image inspection after pull", "image inspection failed", "", reason.ImageInspectionFailed, reason.DeployImageInspect, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			f.imageErr = &engine.StatusError{Code: 404}
 		}},
-		{"role health specification", "role web/web has no health check; set health on the role or add a HEALTHCHECK to its image", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"role health specification", "role web/web has no health check; set health on the role or add a HEALTHCHECK to its image", "", reason.RoleHealthMissing, reason.RoleHealthMissing, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			app := req.Manifest.Apps["web"]
 			app.Roles["web"] = manifest.Role{}
 			req.Manifest.Apps["web"] = app
 		}},
-		{"unbound service name", "service name is unavailable", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"unbound service name", "service name is unavailable", "", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			f.serviceErr = errors.New("private service detail")
 		}},
-		{"adoption plan", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"adoption plan", "deployment preflight failed", "", reason.DeployPreflightFailed, reason.DeployPlan, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			*req = adoptionRequest(adoptionRole())
 		}},
-		{"adoption recheck", "adoption preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"adoption recheck", "adoption preflight failed", "", reason.AdoptionPreflightFailed, reason.AdoptionRecheck, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			*req = adoptionRequest(adoptionRole())
 			f.spec = adoptedService(t, adoptionRole(), "json-file")
 			f.failNetwork = 2
@@ -198,7 +202,37 @@ func TestFailedImageOperationHasReason(t *testing.T) {
 			c := &Controller{Engine: f, Hosts: hostOf(f), Store: openStore(t), Environment: "test", rolloutHold: zeroTestRolloutHold()}
 			req := failureProbeRequest()
 			tc.setup(t, c, f, &req)
-			requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), tc.want)
+			got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+			requireFailureReason(t, c, got, tc.want)
+			if tc.wantReason != "" {
+				if got.Reason != tc.wantReason {
+					t.Fatalf("got.Reason = %q, want %q", got.Reason, tc.wantReason)
+				}
+				cat, exp := OperationMessages(got)
+				if cat != tc.want || exp != tc.wantReason {
+					t.Fatalf("OperationMessages = (%q, %q), want (%q, %q)", cat, exp, tc.want, tc.wantReason)
+				}
+				hist, err := c.Store.DeployHistory(t.Context(), req.App)
+				if err != nil {
+					t.Fatalf("DeployHistory: %v", err)
+				}
+				var matched bool
+				for _, h := range hist {
+					if h.OperationID == got.ID {
+						matched = true
+						hCat, hExp := OperationMessages(state.Operation{State: h.State, Err: h.Err, Reason: h.Reason, Public: h.Public})
+						if hCat != tc.want || hExp != tc.wantReason {
+							t.Fatalf("history OperationMessages = (%q, %q), want (%q, %q)", hCat, hExp, tc.want, tc.wantReason)
+						}
+					}
+				}
+				if !matched {
+					t.Fatalf("operation %s missing from DeployHistory", got.ID)
+				}
+			}
+			if tc.wantCatCode != "" && (got.Public.Category().Code() != tc.wantCatCode || got.Public.Reason().Code() != tc.wantReasonCode) {
+				t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), tc.wantCatCode, tc.wantReasonCode)
+			}
 		})
 	}
 }
@@ -228,16 +262,58 @@ func TestFailedBoundOperationHasReason(t *testing.T) {
 				count := 2
 				req.Replicas = &count
 				want := "operation preflight failed"
+				wantCatCode := reason.OperationPreflightFailed
+				wantReasonCode := reason.RestartPrepare
+				if kind == "scale" {
+					wantReasonCode = reason.ScalePrepare
+				}
 				if kind == "deploy" || kind == "rollback" {
 					want = "bound service unavailable"
+					wantCatCode = reason.BoundServiceUnavailable
+					wantReasonCode = reason.DeployPlan
 					if fault == "ownership" {
 						want = "bound service ownership changed"
+						wantCatCode = reason.BoundServiceOwnershipChanged
+						wantReasonCode = reason.DeployBoundOwner
 					}
 					if fault == "mode" {
 						want = "prior service health cannot be verified"
+						wantCatCode = reason.PriorServiceHealthUnverified
+						wantReasonCode = reason.DeployPriorHealthConfig
 					}
 				}
-				requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), want)
+				got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+				requireFailureReason(t, c, got, want)
+				if (kind == "deploy" || kind == "rollback") && fault == "mode" {
+					const wantStepReason = "deploy failed before the rollout: previous service health configuration"
+					if got.Reason != wantStepReason {
+						t.Fatalf("got.Reason = %q, want %q", got.Reason, wantStepReason)
+					}
+					cat, exp := OperationMessages(got)
+					if cat != want || exp != wantStepReason {
+						t.Fatalf("GET OperationMessages = (%q, %q), want (%q, %q)", cat, exp, want, wantStepReason)
+					}
+					hist, err := c.Store.DeployHistory(t.Context(), req.App)
+					if err != nil {
+						t.Fatalf("DeployHistory: %v", err)
+					}
+					var matched bool
+					for _, h := range hist {
+						if h.OperationID == got.ID {
+							matched = true
+							hCat, hExp := OperationMessages(state.Operation{State: h.State, Err: h.Err, Reason: h.Reason, Public: h.Public})
+							if hCat != want || hExp != wantStepReason {
+								t.Fatalf("history OperationMessages = (%q, %q), want (%q, %q)", hCat, hExp, want, wantStepReason)
+							}
+						}
+					}
+					if !matched {
+						t.Fatalf("operation %s missing from DeployHistory", got.ID)
+					}
+				}
+				if got.Public.Category().Code() != wantCatCode || got.Public.Reason().Code() != wantReasonCode {
+					t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), wantCatCode, wantReasonCode)
+				}
 			})
 		}
 	}
@@ -252,26 +328,28 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 				c, _ := composeControllerWithStore(t, runner, newComposeDocker(), openStoreAt(t, dir))
 				req := composeReq("probe", composeFileOne, composeApp(false))
 				want := "compose configuration invalid"
+				var wantCatCode, wantReasonCode reason.Code
 				switch fault {
 				case "manifest":
 					req.Manifest.Project = "INVALID"
 				case "availability":
 					c.Compose = nil
-					want = string(errComposeUnavailable)
+					want = errComposeUnavailable.Text()
 				case "file":
 					req.ComposeFile = ""
-					want = string(errComposeFile)
+					want = errComposeFile.Text()
 				case "stage":
 					c.StateDir = filepath.Join(dir, "key")
-					want = string(errComposeFiles)
+					want = errComposeFiles.Text()
 				case "environment":
 					app := req.Manifest.Apps["db"]
 					app.Env.Secret = []manifest.SecretVar{{Var: "MISSING", Secret: "MISSING"}}
 					req.Manifest.Apps["db"] = app
 					want = "secret MISSING is not set"
+					wantCatCode, wantReasonCode = reason.WorkloadSecretAbsent, reason.WorkloadSecretAbsent
 				case "registry":
 					req.Manifest.Registries = map[string]manifest.Registry{"registry.example": {Username: "robot", PasswordSecret: "MISSING"}}
-					want = string(errComposeRegistry)
+					want = errComposeRegistry.Text()
 				case "configuration":
 					runner.config = "{}"
 				case "hashes":
@@ -280,13 +358,15 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 					c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) {
 						return nil, errors.New("private reservation detail")
 					}
-					want = string(errComposeFailed)
+					want = errComposeFailed.Text()
 				case "blocker":
 					runner.config = strings.ReplaceAll(configOne, "127.0.0.1", "0.0.0.0")
 					want = PortBlocker("database", "18080")
+					wantCatCode, wantReasonCode = reason.ComposePublicPort, reason.ComposePublicPort
 				case "adoption":
 					req.Adopt = true
 					want = "adoption would change service database; align the manifest first"
+					wantCatCode, wantReasonCode = reason.ComposeAdoptServiceChange, reason.ComposeAdoptServiceChange
 				case "replace directory":
 					runner.configIn = func(stage string) string {
 						if err := os.RemoveAll(stage); err != nil {
@@ -294,7 +374,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 						}
 						return configOne
 					}
-					want = string(errComposeFiles)
+					want = errComposeFiles.Text()
 				case "source journal", "run intent", "issued journal", "finished journal", "failed receipt":
 					db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
 					if err != nil {
@@ -317,13 +397,15 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 					if _, err := db.Exec(query); err != nil {
 						t.Fatal(err)
 					}
-					want = string(errComposeJournal)
+					want = errComposeJournal.Text()
 				case "up":
 					runner.upErr = errors.New("private compose detail")
-					want = string(errComposeUp)
+					want = errComposeUp.Text()
+					wantCatCode, wantReasonCode = reason.ComposeUpFailed, reason.ComposeUp
 				case "wait":
 					runner.ps = []string{`{"ID":"database","Service":"database","State":"exited","ExitCode":1}`}
 					want = "service database exited with code 1"
+					wantCatCode, wantReasonCode = reason.ComposeServiceExit, reason.ComposeServiceExit
 				case "restart files", "restart", "scale":
 					if fault == "restart" {
 						if got := admitAndDrain(t, c, req); got.State != "succeeded" {
@@ -335,23 +417,32 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 					req.Kind = "restart"
 					req.Role = ""
 					runner.restartErr = errors.New("private restart detail")
-					want = string(errComposeRestart)
+					want = errComposeRestart.Text()
 					if fault == "restart files" {
-						want = string(errComposeNoFiles)
+						want = errComposeNoFiles.Text()
 					}
 					if fault == "scale" {
 						req.Kind = "scale"
-						want = string(errScaleCompose)
+						want = errScaleCompose.Text()
 					}
 				}
-				requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), want)
+				got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+				requireFailureReason(t, c, got, want)
+				if wantCatCode != "" && (got.Public.Category().Code() != wantCatCode || got.Public.Reason().Code() != wantReasonCode) {
+					t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), wantCatCode, wantReasonCode)
+				}
 			})
 		})
 	}
 }
 
+var testedNonDeployOperationKinds = []string{
+	"restart", "scale", "remove", "destroy", "restore", "exec", "run",
+	"prune", "ingress", "rollback", "park", handoffPullKind, handoffStartKind,
+}
+
 func TestFailedOperationKindHasReason(t *testing.T) {
-	for _, kind := range []string{"restart", "scale", "remove", "destroy", "restore", "exec", "run", "prune", "ingress", "rollback", "park", handoffPullKind, handoffStartKind} {
+	for _, kind := range testedNonDeployOperationKinds {
 		t.Run(kind, func(t *testing.T) {
 			c := &Controller{Store: openStore(t), Environment: "test"}
 			req := failureProbeRequest()
@@ -361,20 +452,20 @@ func TestFailedOperationKindHasReason(t *testing.T) {
 			case "restart", "scale":
 				want = "operation preflight failed"
 			case "remove":
-				want = string(errRemoveAdmin)
+				want = errRemoveAdmin.Text()
 			case "destroy":
-				want = string(errDestroyAdmin)
+				want = errDestroyAdmin.Text()
 			case "restore":
-				want = string(errRestoreFailed)
+				want = errRestoreFailed.Text()
 			case "ingress":
-				want = string(errIngressNotConfigured)
+				want = errIngressNotConfigured.Text()
 			case "rollback":
 				req.RevertSchema = true
 				want = "no recorded migration to revert"
 			case "park":
-				want = string(errParkState)
+				want = errParkState.Text()
 			case handoffPullKind:
-				want = string(errPullState)
+				want = errPullState.Text()
 			case handoffStartKind:
 				req = req.forHandoff(nil)
 				req.Kind = "rollback"
@@ -476,9 +567,116 @@ func TestFailedDeployPhaseHasReason(t *testing.T) {
 				}
 				seedFailureProbe(t, c, seed, []state.Binding{b})
 			}
-			requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), want)
+			got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+			requireFailureReason(t, c, got, want)
+			if fault == "prior health" {
+				const wantStepReason = "deploy failed before the rollout: previous service health"
+				if got.Reason != wantStepReason {
+					t.Fatalf("got.Reason = %q, want %q", got.Reason, wantStepReason)
+				}
+				if got.Public.Category().Code() != reason.PriorServiceHealthUnverified || got.Public.Reason().Code() != reason.DeployPriorHealth {
+					t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.PriorServiceHealthUnverified, reason.DeployPriorHealth)
+				}
+				cat, exp := OperationMessages(got)
+				if cat != want || exp != wantStepReason {
+					t.Fatalf("GET OperationMessages = (%q, %q), want (%q, %q)", cat, exp, want, wantStepReason)
+				}
+				hist, err := c.Store.DeployHistory(t.Context(), req.App)
+				if err != nil {
+					t.Fatalf("DeployHistory: %v", err)
+				}
+				var matched bool
+				for _, h := range hist {
+					if h.OperationID == got.ID {
+						matched = true
+						hCat, hExp := OperationMessages(state.Operation{State: h.State, Err: h.Err, Reason: h.Reason, Public: h.Public})
+						if hCat != want || hExp != wantStepReason {
+							t.Fatalf("history OperationMessages = (%q, %q), want (%q, %q)", hCat, hExp, want, wantStepReason)
+						}
+					}
+				}
+				if !matched {
+					t.Fatalf("operation %s missing from DeployHistory", got.ID)
+				}
+			}
 		})
 	}
+}
+
+// TestFixedActionableCodesMatchBasePublicMessage verifies systematically across every fixed
+// code in internal/reason that:
+//   - any non-operation-private actionable code satisfies the base 4671ff4c rule
+//     PublicMessage(text) && !publicFailureCategory(text);
+//   - no category code satisfies PublicMessage(text) && !publicFailureCategory(text);
+//   - operation-private keep_version validation refusals (and KeepNotDeployed) do not replace
+//     DeployPreflightFailed / stepDeployVersion when resolveKeepVersion runs inside execute.
+func TestFixedActionableCodesMatchBasePublicMessage(t *testing.T) {
+	t.Run("fixed vocabulary classification matches base PublicMessage rule", func(t *testing.T) {
+		opVisibleActionable := 0
+		categories := 0
+		for _, code := range reason.FixedCodes() {
+			r := reason.Fixed(code)
+			baseActionable := PublicMessage(r.Text()) && !publicFailureCategory(r.Text())
+			operationVisible := r.OperationCategoryText() == r.Text()
+			if r.Actionable() {
+				if operationVisible {
+					opVisibleActionable++
+					if !baseActionable {
+						t.Errorf("fixed code %s (%q) is actionable and operation-visible, but failed PublicMessage && !publicFailureCategory at base", code, r.Text())
+					}
+				}
+			} else {
+				categories++
+				if baseActionable {
+					t.Errorf("fixed code %s (%q) is category, but satisfied PublicMessage && !publicFailureCategory at base", code, r.Text())
+				}
+			}
+		}
+		if opVisibleActionable == 0 {
+			t.Fatal("classification loop covered 0 operation-visible actionable fixed codes")
+		}
+		if categories == 0 {
+			t.Fatal("classification loop covered 0 category fixed codes")
+		}
+	})
+
+	t.Run("execute keep_version falls back to DeployPreflightFailed except KeepChanged", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			edit func(*Request)
+		}{
+			{"keep_version with version", func(r *Request) { r.KeepVersion = true }},
+			{"keep_digest alone", func(r *Request) { r.KeepDigest = keepDigest("a") }},
+			{"keep_version on compose app", func(r *Request) {
+				r.App = "db"
+				r.KeepVersion = true
+				r.Version = ""
+				r.Manifest = composeApp(false)
+			}},
+			{"keep_version on adoption", func(r *Request) { r.KeepVersion = true; r.Version = ""; r.Adopt = true }},
+			{"keep_version never deployed", func(r *Request) { r.KeepVersion = true; r.Version = "" }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := &failureReasonEngine{positiveEngine: &positiveEngine{}}
+				c := &Controller{Engine: f, Hosts: hostOf(f), Store: openStore(t), Environment: "test", rolloutHold: zeroTestRolloutHold()}
+				req := failureProbeRequest()
+				tc.edit(&req)
+				got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+				const wantCat = "deployment preflight failed"
+				const wantStep = "deploy failed before the rollout: version selection"
+				if got.State != "failed" || got.Err != wantCat || got.Reason != wantStep {
+					t.Fatalf("got state=%q err=%q reason=%q, want failed %q / %q", got.State, got.Err, got.Reason, wantCat, wantStep)
+				}
+				if got.Public.Category().Code() != reason.DeployPreflightFailed || got.Public.Reason().Code() != reason.DeployVersion {
+					t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.DeployPreflightFailed, reason.DeployVersion)
+				}
+				cat, exp := OperationMessages(got)
+				if cat != wantCat || exp != wantStep {
+					t.Fatalf("OperationMessages = (%q, %q), want (%q, %q)", cat, exp, wantCat, wantStep)
+				}
+			})
+		}
+	})
 }
 
 func failureProbeSQL(t *testing.T, dir, query string) {
@@ -502,7 +700,11 @@ func TestFailedAdoptionBarrierHasReason(t *testing.T) {
 	c := p.ctrl
 	c.barrierWrite = func(context.Context, string, state.Intent) error { return errors.New("private barrier detail") }
 	req := Request{DeployRequest: api.DeployRequest{App: "api", Adopt: true, Manifest: m}}
-	requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), "verification barrier unavailable")
+	got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+	requireFailureReason(t, c, got, "verification barrier unavailable")
+	if got.Public.Category().Code() != reason.AdoptionBarrierUnavailable || got.Public.Reason().Code() != reason.AdoptionBarrier {
+		t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.AdoptionBarrierUnavailable, reason.AdoptionBarrier)
+	}
 }
 
 func TestFailedRemoteVolumeHasReason(t *testing.T) {
@@ -511,7 +713,11 @@ func TestFailedRemoteVolumeHasReason(t *testing.T) {
 	c.Hosts = failureVolumeHosts{hs}
 	req := failureProbeRequest()
 	req.Manifest = placedManifest(onServer("b"), true, "data:/data")
-	requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), string(errVolumeCreate))
+	got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+	requireFailureReason(t, c, got, errVolumeCreate.Text())
+	if got.Public.Category().Code() != reason.VolumeCreateFailed || got.Public.Reason().Code() != reason.DeployVolumes {
+		t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.VolumeCreateFailed, reason.DeployVolumes)
+	}
 }
 
 type failureVolumeHosts struct{ Hosts }
@@ -541,25 +747,35 @@ func TestFailedSurplusRemovalHasReason(t *testing.T) {
 	e.mu.Lock()
 	e.failDelete = map[string]error{"demo-test-api-web-2": errors.New("private deletion detail")}
 	e.mu.Unlock()
-	requireFailureReason(t, f.ctrl, f.deploy("probe", "api", "ghcr.io/acme/api@sha256:"+strings.Repeat("2", 64), fewer), string(errUnitRemove))
+	requireFailureReason(t, f.ctrl, f.deploy("probe", "api", "ghcr.io/acme/api@sha256:"+strings.Repeat("2", 64), fewer), errUnitRemove.Text())
 }
 
 func TestFailedSchemaRevertHasReason(t *testing.T) {
-	for _, fault := range []string{"target mismatch", "command preparation"} {
-		t.Run(fault, func(t *testing.T) {
+	for _, tc := range []struct {
+		fault          string
+		want           string
+		wantCatCode    reason.Code
+		wantReasonCode reason.Code
+	}{
+		{"target mismatch", "schema revert did not reach target", reason.SchemaRevertTargetMismatch, reason.RollbackTarget},
+		{"command preparation", "schema revert failed", reason.SchemaRevertFailed, reason.RollbackCommand},
+	} {
+		t.Run(tc.fault, func(t *testing.T) {
 			s := openStore(t)
 			seedDeploy(t, s, "old", "", state.Outcome{State: "succeeded", Release: releaseOf(oldImage)})
-			seedDeploy(t, s, "bad", newImage, state.Outcome{State: "failed", Err: "pre-deploy command failed", SchemaBefore: "v1", SchemaAfter: "v2"})
+			seedDeploy(t, s, "bad", newImage, failedOutcomeAt(stepDeployPre, reason.Fixed(reason.PreDeployCommandFailed), state.Outcome{SchemaBefore: "v1", SchemaAfter: "v2"}))
 			op := admitRevert(t, s)
 			f := newRevertFake(s, op.ID, []int{0, 0, 0}, "v2", "v3")
 			c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test"}
-			want := "schema revert did not reach target"
-			if fault == "command preparation" {
+			if tc.fault == "command preparation" {
 				c.Hosts = hostOf(f.positiveEngine)
-				want = "schema revert failed"
 			}
 			c.execute(context.Background(), op, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "app", RevertSchema: true}})
-			requireFailureReason(t, c, waitOperation(t, c, op.ID), want)
+			got := waitOperation(t, c, op.ID)
+			requireFailureReason(t, c, got, tc.want)
+			if got.Public.Category().Code() != tc.wantCatCode || got.Public.Reason().Code() != tc.wantReasonCode {
+				t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), tc.wantCatCode, tc.wantReasonCode)
+			}
 		})
 	}
 }
@@ -574,12 +790,12 @@ func TestFailedRuntimeRefusalHasReason(t *testing.T) {
 				three := 3
 				out := c.runOperation(ctx, op, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "web", Replicas: &three}})
 				c.finishWorker(ctx, op, out, target{})
-				want := string(errScaleUpdatePaused)
+				want := errScaleUpdatePaused.Text()
 				if status == "rollback_paused" {
-					want = string(errScaleRollbackPaused)
+					want = errScaleRollbackPaused.Text()
 				}
 				if status == "updating" {
-					want = string(errRuntimePreviousUpdateUnsettled)
+					want = errRuntimePreviousUpdateUnsettled.Text()
 				}
 				requireFailureReason(t, c, waitOperation(t, c, op.ID), want)
 			})
@@ -648,6 +864,6 @@ func TestFailedConnectorReplacementHasReason(t *testing.T) {
 		f.applyIngress("initial", connectorModeManifest(t, false))
 		failureProbeSQL(t, dir, `CREATE TRIGGER refuse_replace BEFORE INSERT ON intents WHEN NEW.kind='connector_remove' BEGIN SELECT RAISE(ABORT, 'private replacement detail'); END`)
 		req := Request{DeployRequest: api.DeployRequest{Kind: "ingress", Manifest: connectorModeManifest(t, true)}}
-		requireFailureReason(t, f.ctrl, finishFailureProbe(t, f.ctrl, Actor{ID: "admin", Admin: true}, req), string(errConnectorReplace))
+		requireFailureReason(t, f.ctrl, finishFailureProbe(t, f.ctrl, Actor{ID: "admin", Admin: true}, req), errConnectorReplace.Text())
 	})
 }

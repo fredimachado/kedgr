@@ -14,6 +14,7 @@ import (
 
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -405,8 +406,8 @@ func TestDeployNamesUnsettledHandUpdate(t *testing.T) {
 		err := updateRole(t.Context(), &journalFake{}, f, "op", intent, nil, 1, startBudget{}, rolloutTiming{cutoff: cutoff})
 		var before beforeServiceMutation
 		const want = "deploy deadline exceeded before the previous service update settled"
-		if got := rolloutFallback(err); got != want || !errors.As(err, &before) || f.updateVersion != 0 {
-			t.Fatalf("reason=%q err=%v update version=%d, want %q before mutation", got, err, f.updateVersion, want)
+		if got := rolloutFallback(err); got.Code() != reason.RolloutPreviousUpdateUnsettled || got.Text() != want || !errors.As(err, &before) || f.updateVersion != 0 {
+			t.Fatalf("reason=%+v err=%v update version=%d, want %q before mutation", got, err, f.updateVersion, want)
 		}
 	})
 }
@@ -418,8 +419,8 @@ func TestDeployNamesUnconfirmedServiceUpdate(t *testing.T) {
 	failing := &uncertainUpdateFake{f.mutationFake}
 	err := updateRole(t.Context(), &journalFake{}, failing, "op", intent, nil, 1, startBudget{}, rolloutTiming{})
 	const want = "service update outcome is uncertain"
-	if got := rolloutFallback(err); got != want {
-		t.Fatalf("reason=%q err=%v, want %q", got, err, want)
+	if got := rolloutFallback(err); got.Code() != reason.RolloutServiceUpdateUncertain || got.Text() != want {
+		t.Fatalf("reason=%+v err=%v, want %q", got, err, want)
 	}
 }
 
