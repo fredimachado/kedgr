@@ -201,6 +201,7 @@ const (
 	OperationCancellation    Code = "operation.cancellation"
 	OperationResolution      Code = "operation.resolution"
 	RecoveryResolved         Code = "operation.recovery_resolved"
+	OperationPreflightFailed Code = "operation.preflight_failed"
 )
 
 // Parameterised codes. These are not registered in fixedDefinitions, so Fixed
@@ -211,14 +212,16 @@ const (
 	WorkloadSecretRegistryPassword  Code = "workload.secret_registry_password"
 	RoleHealthMissing               Code = "deploy.role_health_missing"
 	RunTimedOut                     Code = "run.timeout"
+	RolloutTaskExited               Code = "rollout.task_exited"
 )
 
 type fixedSpec struct {
-	code   Code
-	text   string
-	advice string
-	kind   kind
-	step   bool
+	code    Code
+	text    string
+	advice  string
+	kind    kind
+	step    bool
+	private bool
 }
 
 var fixedDefinitions = [...]fixedSpec{
@@ -423,6 +426,7 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: OperationCancellation, text: "operation failed: cancellation", kind: category, step: true},
 	{code: OperationResolution, text: "operation failed: recovery resolution", kind: category, step: true},
 	{code: RecoveryResolved, text: "recovery resolved by admin", kind: category},
+	{code: OperationPreflightFailed, text: "operation preflight failed", kind: category, private: true},
 }
 
 type paramSpec struct {
@@ -436,6 +440,7 @@ var parameterisedByCode = map[Code]paramSpec{
 	WorkloadSecretRegistryPassword:  {kind: actionable},
 	RoleHealthMissing:               {kind: actionable, allowsAdvice: true},
 	RunTimedOut:                     {kind: actionable},
+	RolloutTaskExited:               {kind: evidence},
 }
 
 // fixedByCode and fixedSteps are built once during package init and never mutated thereafter.
@@ -448,10 +453,11 @@ func buildFixedByCode() map[Code]Reason {
 	m := make(map[Code]Reason, len(fixedDefinitions))
 	for _, def := range fixedDefinitions {
 		m[def.code] = Reason{
-			code:   def.code,
-			text:   def.text,
-			advice: def.advice,
-			kind:   def.kind,
+			code:    def.code,
+			text:    def.text,
+			advice:  def.advice,
+			kind:    def.kind,
+			private: def.private,
 		}
 	}
 	return m

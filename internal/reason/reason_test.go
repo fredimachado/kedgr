@@ -226,6 +226,7 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"operation.cancellation", "operation failed: cancellation", "", false},
 	{"operation.resolution", "operation failed: recovery resolution", "", false},
 	{"operation.recovery_resolved", "recovery resolved by admin", "", false},
+	{"operation.preflight_failed", "operation preflight failed", "", false},
 }
 
 func TestFixedReasonVocabulary(t *testing.T) {
@@ -350,6 +351,7 @@ func TestFixedReasonVocabulary(t *testing.T) {
 		WorkloadSecretRegistryPassword,
 		RoleHealthMissing,
 		RunTimedOut,
+		RolloutTaskExited,
 	} {
 		got := Fixed(bad)
 		if got != fallback {
@@ -490,6 +492,40 @@ func TestReasonConstructorsRejectInvalidOperands(t *testing.T) {
 		if got := RunTimeout(d); got != fallback {
 			t.Errorf("RunTimeout(%v) = %+v, want fallback %+v", d, got, fallback)
 		}
+	}
+
+	// TaskExit valid and invalid operands.
+	if got := TaskExit("web", 1); got.Code() != RolloutTaskExited || got.Text() != "role web: task exited with code 1" || !got.Evidence() || got.Actionable() || !got.FitsExplanation() {
+		t.Errorf("TaskExit(web, 1) = %+v", got)
+	}
+	if got := TaskExit("main", 0); got.Code() != RolloutTaskExited || got.Text() != "role main: task exited with code 0" || !got.Evidence() {
+		t.Errorf("TaskExit(main, 0) = %+v", got)
+	}
+	for _, tc := range []struct {
+		role string
+		exit int
+	}{
+		{"", 1},
+		{"BAD", 1},
+		{"web/1", 1},
+		{tooLongID, 1},
+		{"web", -1},
+	} {
+		if got := TaskExit(tc.role, tc.exit); got != fallback {
+			t.Errorf("TaskExit(%q, %d) = %+v, want fallback %+v", tc.role, tc.exit, got, fallback)
+		}
+	}
+
+	// Private internal fixed category masks to "operation failed" in PublicText while preserving stored Text.
+	priv := Fixed(OperationPreflightFailed)
+	if priv.Text() != "operation preflight failed" || priv.PublicText() != "operation failed" || priv.Actionable() || priv.Evidence() {
+		t.Errorf("Fixed(OperationPreflightFailed) = {text:%q public:%q actionable:%v evidence:%v}", priv.Text(), priv.PublicText(), priv.Actionable(), priv.Evidence())
+	}
+	if pub := MissingSecret("LATE_DB"); pub.PublicText() != pub.Text() {
+		t.Errorf("MissingSecret.PublicText() = %q, want %q", pub.PublicText(), pub.Text())
+	}
+	if zero := (Reason{}); zero.PublicText() != "" {
+		t.Errorf("zero.PublicText() = %q, want empty", zero.PublicText())
 	}
 }
 

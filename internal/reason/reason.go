@@ -2,6 +2,7 @@ package reason
 
 import (
 	"errors"
+	"strconv"
 	"time"
 )
 
@@ -33,10 +34,11 @@ const (
 // Reason is an immutable, comparable public failure value whose constructor
 // establishes that its wording may be shown to operators.
 type Reason struct {
-	code   Code
-	text   string
-	advice string
-	kind   kind
+	code    Code
+	text    string
+	advice  string
+	kind    kind
+	private bool
 }
 
 func (r Reason) Code() Code       { return r.code }
@@ -46,6 +48,18 @@ func (r Reason) Error() string    { return r.text }
 func (r Reason) IsZero() bool     { return r.code == "" || r.text == "" || r.kind == 0 }
 func (r Reason) Actionable() bool { return !r.IsZero() && r.kind == actionable }
 func (r Reason) Evidence() bool   { return !r.IsZero() && r.kind == evidence }
+
+// PublicText returns the outward-safe category text: internal fixed labels marked private
+// mask to "operation failed" over HTTP while keeping their stored diagnostic label in Text.
+func (r Reason) PublicText() string {
+	if r.IsZero() {
+		return ""
+	}
+	if r.private {
+		return fixedByCode[OperationFailed].text
+	}
+	return r.text
+}
 
 func (r Reason) FitsExplanation() bool {
 	return !r.IsZero() && len(r.text) <= MaxExplanationBytes && isPrintableASCII(r.text)
@@ -105,6 +119,17 @@ func RunTimeout(limit time.Duration) Reason {
 		code: RunTimedOut,
 		text: "run timed out after " + limit.String(),
 		kind: actionable,
+	}
+}
+
+func TaskExit(role string, exit int) Reason {
+	if !validIdentifier(role) || exit < 0 {
+		return Fixed(OperationFailed)
+	}
+	return Reason{
+		code: RolloutTaskExited,
+		text: "role " + role + ": task exited with code " + strconv.Itoa(exit),
+		kind: evidence,
 	}
 }
 
