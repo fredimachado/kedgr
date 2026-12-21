@@ -1020,50 +1020,6 @@ func TestComposeRestoreCommandLooksOnTheAppsServer(t *testing.T) {
 	}
 }
 
-type composePipeListener struct {
-	conns  chan net.Conn
-	closed chan struct{}
-	once   sync.Once
-}
-
-func newComposePipeListener() *composePipeListener {
-	return &composePipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
-}
-
-func (l *composePipeListener) Accept() (net.Conn, error) {
-	select {
-	case c := <-l.conns:
-		return c, nil
-	case <-l.closed:
-		return nil, net.ErrClosed
-	}
-}
-
-func (l *composePipeListener) Close() error {
-	l.once.Do(func() { close(l.closed) })
-	return nil
-}
-
-func (l *composePipeListener) Addr() net.Addr {
-	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
-}
-
-func (l *composePipeListener) dial(ctx context.Context) (net.Conn, error) {
-	a, b := net.Pipe()
-	select {
-	case l.conns <- b:
-		return a, nil
-	case <-l.closed:
-		_ = a.Close()
-		_ = b.Close()
-		return nil, net.ErrClosed
-	case <-ctx.Done():
-		_ = a.Close()
-		_ = b.Close()
-		return nil, ctx.Err()
-	}
-}
-
 type staticComposePSHost struct {
 	ps string
 }
@@ -1072,23 +1028,9 @@ func (h staticComposePSHost) RunCompose(_ context.Context, _ engine.ComposeRun) 
 	return []byte(h.ps), nil, nil
 }
 
-type remoteClusterNodes struct {
-	engine.Cluster
-	nodes []engine.Node
-}
-
-func (c remoteClusterNodes) Nodes(context.Context) ([]engine.Node, error) { return c.nodes, nil }
-
-type localAgentNodeHost struct {
-	engine.Host
-	nodeID string
-}
-
-func (h localAgentNodeHost) NodeID(context.Context) (string, error) { return h.nodeID, nil }
-
 func TestRemoteComposeReadinessSurvivesUnansweredInspectTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ln := newComposePipeListener()
+		ln := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
 		var inspects atomic.Int32
 		upStarted := time.Now().UTC()
 		startedAt := upStarted.Add(time.Second).Format(time.RFC3339Nano)
@@ -1121,12 +1063,12 @@ func TestRemoteComposeReadinessSurvivesUnansweredInspectTimeout(t *testing.T) {
 			<-done
 		})
 
-		hs, err := engine.HostsOf("a", map[string]engine.Host{"a": localAgentNodeHost{nodeID: "n1"}})
+		hs, err := engine.HostsOf("a", map[string]engine.Host{"a": agentNodeHost{}})
 		if err != nil {
 			t.Fatalf("engine.HostsOf: %v", err)
 		}
-		hs.RegisterForTest(engine.Remote{NodeID: "n2", Token: []byte("tok")}, ln.dial)
-		engine.Assemble(remoteClusterNodes{nodes: []engine.Node{
+		hs.RegisterForTest(engine.Remote{NodeID: "n2", Token: []byte("tok")}, ln.connect)
+		engine.Assemble(&countedCluster{nodes: []engine.Node{
 			{ID: "n1", Hostname: "a", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "a"}},
 			{ID: "n2", Hostname: "b", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "b"}},
 		}}, hs)

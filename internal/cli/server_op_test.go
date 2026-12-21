@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -1178,50 +1177,6 @@ func TestServerDrainFailsClosedOnUndecodableServiceSpec(t *testing.T) {
 	})
 }
 
-type serverOpPipeListener struct {
-	conns  chan net.Conn
-	closed chan struct{}
-	once   sync.Once
-}
-
-func newServerOpPipeListener() *serverOpPipeListener {
-	return &serverOpPipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
-}
-
-func (l *serverOpPipeListener) Accept() (net.Conn, error) {
-	select {
-	case c := <-l.conns:
-		return c, nil
-	case <-l.closed:
-		return nil, net.ErrClosed
-	}
-}
-
-func (l *serverOpPipeListener) Close() error {
-	l.once.Do(func() { close(l.closed) })
-	return nil
-}
-
-func (l *serverOpPipeListener) Addr() net.Addr {
-	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
-}
-
-func (l *serverOpPipeListener) dial(ctx context.Context) (net.Conn, error) {
-	a, b := net.Pipe()
-	select {
-	case l.conns <- b:
-		return a, nil
-	case <-l.closed:
-		_ = a.Close()
-		_ = b.Close()
-		return nil, net.ErrClosed
-	case <-ctx.Done():
-		_ = a.Close()
-		_ = b.Close()
-		return nil, ctx.Err()
-	}
-}
-
 type serverOpNodesCluster struct {
 	engine.Cluster
 	nodes []engine.Node
@@ -1238,7 +1193,7 @@ func (h serverOpLocalHost) NodeID(context.Context) (string, error) { return h.no
 
 func TestServerDrainHealthUnansweredInspectDiagnostic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ln := newServerOpPipeListener()
+		ln := newNodePipeListener()
 		srv := &http.Server{
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
