@@ -321,6 +321,7 @@ func TestOperationReasonMetadataRejectsInvalidRecords(t *testing.T) {
 		{"advice not suffix of explanation", []byte(`{"version":1,"category_code":"deploy.role_health_missing","reason_code":"deploy.role_health_missing","advice":"not a suffix"}`), "role web/main has no health check; set health on the role", "role web/main has no health check; set health on the role"},
 		{"advice on absent explanation", []byte(`{"version":1,"category_code":"operation.failed","reason_code":"","advice":"do x"}`), "operation failed", ""},
 		{"inconsistent actionable explanation vs different category", []byte(`{"version":1,"category_code":"operation.failed","reason_code":"rollback.release_retired","advice":"` + retiredAdvice + `"}`), "operation failed", retiredText},
+		{"non-recovery category carrying parameterised actionable explanation", []byte(`{"version":1,"category_code":"operation.failed","reason_code":"deploy.role_health_missing","advice":"set health on the role or add a HEALTHCHECK to its image"}`), "operation failed", "role web/worker has no health check; set health on the role or add a HEALTHCHECK to its image"},
 		{"inconsistent parameterised actionable texts", []byte(`{"version":1,"category_code":"workload.secret_absent","reason_code":"workload.secret_absent"}`), "secret A is not set", "secret B is not set"},
 		{"actionable explanation without category", []byte(`{"version":1,"category_code":"","reason_code":"rollback.release_retired","advice":"` + retiredAdvice + `"}`), "", retiredText},
 		{"non-printable category", []byte(`{"version":1,"category_code":"workload.secret_absent","reason_code":"deploy.plan"}`), "secret A\nB is not set", validText},
@@ -346,6 +347,12 @@ func TestOperationReasonMetadataRejectsInvalidRecords(t *testing.T) {
 	}
 	if got := reason.RecordOf(reason.Fixed(reason.OperationFailed), reason.Fixed(reason.OperationFailed)); !got.IsZero() {
 		t.Fatalf("RecordOf accepted category-only OperationFailed as explanation: %+v", got)
+	}
+	if got := reason.RecordOf(reason.Fixed(reason.OperationFailed), reason.Fixed(reason.ReleaseRetired)); !got.IsZero() {
+		t.Fatalf("RecordOf accepted non-RecoveryResolved category with fixed actionable explanation: %+v", got)
+	}
+	if got := reason.RecordOf(reason.Fixed(reason.OperationFailed), reason.RoleHealthcheck("web", "worker")); !got.IsZero() {
+		t.Fatalf("RecordOf accepted non-RecoveryResolved category with parameterised actionable explanation: %+v", got)
 	}
 
 	// Prove a row with malformed non-null metadata in SQLite never falls through to displaying its text.
@@ -723,13 +730,39 @@ func TestResolveRecoveryPreservesTypedAndLegacyReasons(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.State != "failed" || got.Err != actionable.Text() || got.Reason != actionable.Text() || got.Public != prior {
-			t.Fatalf("reopened actionable recovery = {state:%q err:%q reason:%q public:%+v}, want %+v",
-				got.State, got.Err, got.Reason, got.Public, prior)
+		wantCat := reason.Fixed(reason.RecoveryResolved)
+		wantRec := reason.RecordOf(wantCat, actionable)
+		if got.State != "failed" || got.Err != wantCat.Text() || got.Reason != actionable.Text() || got.Public != wantRec {
+			t.Fatalf("reopened actionable recovery = {state:%q err:%q reason:%q public:%+v}, want {state:\"failed\" err:%q reason:%q public:%+v}",
+				got.State, got.Err, got.Reason, got.Public, wantCat.Text(), actionable.Text(), wantRec)
+		}
+		if got.Public.Category().Code() != reason.RecoveryResolved || got.Public.Category().Advice() != "" {
+			t.Fatalf("reopened category code/advice = {%q, %q}, want {%q, \"\"}",
+				got.Public.Category().Code(), got.Public.Category().Advice(), reason.RecoveryResolved)
 		}
 		if got.Public.Reason().Code() != reason.RoleHealthMissing || got.Public.Reason().Advice() != actionable.Advice() {
-			t.Fatalf("reopened code/advice = {%q, %q}, want {%q, %q}",
+			t.Fatalf("reopened reason code/advice = {%q, %q}, want {%q, %q}",
 				got.Public.Reason().Code(), got.Public.Reason().Advice(), reason.RoleHealthMissing, actionable.Advice())
+		}
+		history, err := reopened.DeployHistory(ctx, "web")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(history) != 1 || history[0].OperationID != op.ID || history[0].Err != wantCat.Text() || history[0].Reason != actionable.Text() || history[0].Public != wantRec {
+			t.Fatalf("reopened DeployHistory = %+v, want 1 row with err=%q reason=%q public=%+v",
+				history, wantCat.Text(), actionable.Text(), wantRec)
+		}
+		events, err := reopened.EventsAfter(ctx, op.ID, 0, 100)
+		if err != nil || len(events) == 0 {
+			t.Fatalf("reopened events = %+v, %v", events, err)
+		}
+		last := events[len(events)-1]
+		var ev api.OutcomeEvent
+		if err := json.Unmarshal(last.Data, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if last.Kind != "failed" || ev.State != "failed" || ev.Reason != "operator inspected role" {
+			t.Fatalf("reopened final event = {kind:%q data:%+v}, want failed / operator inspected role", last.Kind, ev)
 		}
 	})
 

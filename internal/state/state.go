@@ -996,19 +996,13 @@ func (s *Store) ResolveRecovery(ctx context.Context, actor Actor, id, note strin
 		if err != nil {
 			return err
 		}
-	case !op.Public.IsZero() && !op.Public.Reason().IsZero() && !op.Public.Reason().Actionable():
+	case !op.Public.IsZero() && !op.Public.Reason().IsZero():
 		rec := reason.RecordOf(resolvedCategory, op.Public.Reason())
+		if rec.IsZero() || rec.Reason().IsZero() {
+			return errors.New("public reason required")
+		}
 		reasonText = rec.Reason().Text()
 		metadata, err = encodeOperationReason(rec)
-		if err != nil {
-			return err
-		}
-	case !op.Public.IsZero() && !op.Public.Reason().IsZero():
-		// Preserve the complete existing typed record when its explanation is actionable,
-		// keeping its category, code and advice intact rather than dropping metadata.
-		errText = op.Public.Category().Text()
-		reasonText = op.Public.Reason().Text()
-		metadata, err = encodeOperationReason(op.Public)
 		if err != nil {
 			return err
 		}

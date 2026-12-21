@@ -69,7 +69,8 @@ func Restore(categoryCode, reasonCode Code, categoryText, text, advice string) (
 
 // validateRecord enforces the shared invariants for both RecordOf and Restore:
 // non-empty record, valid bounded category and explanation, and a relationship the
-// writer can produce (evidence, matching actionable category, or a fixed step).
+// writer can produce (evidence, matching actionable category, a fixed step, or
+// RecoveryResolved carrying a prior actionable explanation).
 func validateRecord(cat, exp Reason) (Record, error) {
 	if cat.IsZero() && exp.IsZero() {
 		return Record{}, errors.New("empty reason record")
@@ -86,6 +87,9 @@ func validateRecord(cat, exp Reason) (Record, error) {
 		switch exp.kind {
 		case evidence:
 		case actionable:
+			if !cat.IsZero() && cat.code == RecoveryResolved {
+				break
+			}
 			if cat.IsZero() || cat.code != exp.code || cat.text != exp.text {
 				return Record{}, errors.New("actionable explanation must match category")
 			}
