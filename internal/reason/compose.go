@@ -17,15 +17,29 @@ const (
 	hiddenHostPath                = "(path not shown)"
 )
 
+// ComposeBuildText formats the Compose build blocker sentence without validating
+// service. It is for local, never-stored CLI display only; stored and served
+// refusals must use ComposeBuild.
+func ComposeBuildText(service string) string {
+	return "service " + service + " builds an image; Compose apps deploy images only"
+}
+
 func ComposeBuild(service string) Reason {
 	if !validComposeKey(service) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
 		code: ComposeBuildRefused,
-		text: "service " + service + " builds an image; Compose apps deploy images only",
+		text: ComposeBuildText(service),
 		kind: actionable,
 	}
+}
+
+// ComposePortText formats the Compose public-port blocker sentence without
+// validating service or port. It is for local, never-stored CLI display only;
+// stored and served refusals must use ComposePort.
+func ComposePortText(service, port string) string {
+	return "service " + service + " publishes port " + port + " on all interfaces; " + composePortAdvice
 }
 
 func ComposePort(service, port string) Reason {
@@ -34,7 +48,7 @@ func ComposePort(service, port string) Reason {
 	}
 	return Reason{
 		code:   ComposePublicPort,
-		text:   "service " + service + " publishes port " + port + " on all interfaces; " + composePortAdvice,
+		text:   ComposePortText(service, port),
 		advice: composePortAdvice,
 		kind:   actionable,
 	}

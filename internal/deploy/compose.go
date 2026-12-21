@@ -464,14 +464,16 @@ func (in composeInputs) guarded() bool {
 	return in.Stateful && !in.AllowRecreate
 }
 
-// PortBlocker describes an explicitly published port bound to all interfaces.
+// PortBlocker formats an explicitly published port bound to all interfaces for
+// local offline CLI validation. Stored and served refusals use reason.ComposePort.
 func PortBlocker(service, port string) string {
-	return reason.ComposePort(service, port).Text()
+	return reason.ComposePortText(service, port)
 }
 
-// BuildBlocker describes a service that builds an image.
+// BuildBlocker formats a service that builds an image for local offline CLI
+// validation. Stored and served refusals use reason.ComposeBuild.
 func BuildBlocker(service string) string {
-	return reason.ComposeBuild(service).Text()
+	return reason.ComposeBuildText(service)
 }
 
 func bindBlocker(service string) reason.Reason {
