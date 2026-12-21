@@ -27,6 +27,38 @@ var (
 	guardPackagesErr  error
 )
 
+// Central reviewed owner sets shared by production guard evaluations and bypass fixtures.
+var (
+	approvedOutcomePublicWriters = map[string]bool{
+		"kedgr/internal/deploy.failedOutcomeAt":            true,
+		"kedgr/internal/deploy.withEvidence":               true,
+		"kedgr/internal/deploy.recoveryOutcome":            true,
+		"kedgr/internal/deploy.interruptedOutcome":         true,
+		"kedgr/internal/deploy.conclude":                   true,
+		"kedgr/internal/deploy.Controller.ResolveRecovery": true,
+	}
+	approvedEventPublicWriters = map[string]bool{
+		"kedgr/internal/deploy.Controller.reportEnd": true,
+	}
+	approvedCapturerCreators = map[string]bool{
+		"kedgr/internal/deploy.Controller.newTaskExcerptCapturer": true,
+		"kedgr/internal/deploy.Controller.captureRollout":         true,
+	}
+	rolloutClassificationEntries = map[string]bool{
+		"kedgr/internal/deploy.rolloutFallback":            true,
+		"kedgr/internal/deploy.finalRolloutFailure.Reason": true,
+	}
+	approvedJobsRefusalWriters = map[string]bool{
+		"kedgr/internal/deploy.commandRefusal":        true,
+		"kedgr/internal/backup.suppressCommandOutput": true,
+	}
+	approvedJobsExcerptWriters = map[string]bool{
+		"kedgr/internal/deploy.Controller.runImageCommand":   true,
+		"kedgr/internal/deploy.Controller.runComposeCommand": true,
+		"kedgr/internal/backup.suppressCommandOutput":        true,
+	}
+)
+
 // loadGuardPackages loads every production package in module kedgr/... once,
 // excluding tests and third_party. Shared by public_reason_guard_test.go and
 // failure_construction_test.go.
@@ -91,6 +123,43 @@ func (f guardFinding) format(fset *token.FileSet) string {
 	return fmt.Sprintf("%s (%s): %s; allowed replacement: %s", fset.Position(f.pos), f.owner, f.message, f.replacement)
 }
 
+type expectedFinding struct {
+	posSubstr         string
+	msgSubstr         string
+	replacementSubstr string
+}
+
+// assertFindingsExact requires got to match want 1-to-1 on position, message, and replacement.
+func assertFindingsExact(t *testing.T, fset *token.FileSet, label string, got []guardFinding, want []expectedFinding) {
+	t.Helper()
+	formatted := make([]string, len(got))
+	for i, f := range got {
+		formatted[i] = f.format(fset)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%s: got %d findings (%v), want %d", label, len(got), formatted, len(want))
+	}
+	used := make([]bool, len(got))
+	for _, w := range want {
+		matched := false
+		for i, msg := range formatted {
+			if used[i] {
+				continue
+			}
+			if (w.posSubstr == "" || strings.Contains(msg, w.posSubstr)) &&
+				(w.msgSubstr == "" || strings.Contains(msg, w.msgSubstr)) &&
+				(w.replacementSubstr == "" || strings.Contains(msg, w.replacementSubstr)) {
+				used[i] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("%s: missing expected finding {pos:%q msg:%q repl:%q} in %v", label, w.posSubstr, w.msgSubstr, w.replacementSubstr, formatted)
+		}
+	}
+}
+
 func unwrapParens(expr ast.Expr) ast.Expr {
 	for {
 		p, ok := expr.(*ast.ParenExpr)
@@ -98,6 +167,34 @@ func unwrapParens(expr ast.Expr) ast.Expr {
 			return expr
 		}
 		expr = p.X
+	}
+}
+
+func identObject(info *types.Info, expr ast.Expr) types.Object {
+	id, ok := unwrapParens(expr).(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	if obj := info.Uses[id]; obj != nil {
+		return obj
+	}
+	return info.Defs[id]
+}
+
+func exprResolvesTo(info *types.Info, expr ast.Expr, target types.Object) bool {
+	if target == nil {
+		return false
+	}
+	switch fn := unwrapParens(expr).(type) {
+	case *ast.Ident:
+		return info.Uses[fn] == target
+	case *ast.SelectorExpr:
+		if sel := info.Selections[fn]; sel != nil && sel.Obj() == target {
+			return true
+		}
+		return info.Uses[fn.Sel] == target
+	default:
+		return false
 	}
 }
 
@@ -127,6 +224,188 @@ func selectsFieldObj(expr ast.Expr, info *types.Info, targetObj types.Object) bo
 	}
 	selection := info.Selections[sel]
 	return selection != nil && selection.Obj() == targetObj
+}
+
+// typeContains performs a cycle-safe recursive traversal over t, testing match against
+// each type before descending into named underlying types and compound containers.
+func typeContains(t types.Type, match func(types.Type) bool) bool {
+	seen := map[types.Type]bool{}
+	var walk func(types.Type) bool
+	walk = func(cur types.Type) bool {
+		if cur == nil {
+			return false
+		}
+		cur = types.Unalias(cur)
+		if match(cur) {
+			return true
+		}
+		if seen[cur] {
+			return false
+		}
+		seen[cur] = true
+		switch u := cur.(type) {
+		case *types.Named:
+			return walk(u.Underlying())
+		case *types.Pointer:
+			return walk(u.Elem())
+		case *types.Slice:
+			return walk(u.Elem())
+		case *types.Array:
+			return walk(u.Elem())
+		case *types.Map:
+			return walk(u.Key()) || walk(u.Elem())
+		case *types.Chan:
+			return walk(u.Elem())
+		case *types.Struct:
+			for i := range u.NumFields() {
+				if walk(u.Field(i).Type()) {
+					return true
+				}
+			}
+		case *types.Signature:
+			for i := range u.Results().Len() {
+				if walk(u.Results().At(i).Type()) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(t)
+}
+
+func containsStringType(t types.Type) bool {
+	return typeContains(t, func(cur types.Type) bool {
+		b, ok := cur.(*types.Basic)
+		return ok && b.Kind() == types.String
+	})
+}
+
+func containsTargetType(t types.Type, targets []types.Type) bool {
+	return typeContains(t, func(cur types.Type) bool {
+		for _, want := range targets {
+			if types.Identical(cur, want) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+type refCallForm uint8
+
+const (
+	refNotCall refCallForm = iota
+	refDirectCall
+	refParenCall
+)
+
+type targetRef struct {
+	pos   token.Pos
+	owner string
+	label string
+	kind  string
+	call  refCallForm
+}
+
+// walkTargetRefs resolves every reference to an object in targets across files,
+// deduplicating by position and classifying each reference's call form once.
+func walkTargetRefs(files []*ast.File, info *types.Info, pkgPath string, targets map[types.Object]string) []targetRef {
+	var refs []targetRef
+	recorded := map[token.Pos]bool{}
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			owner := declOwnerName(pkgPath, decl)
+			callFormAt := map[token.Pos]refCallForm{}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch fn := call.Fun.(type) {
+				case *ast.Ident:
+					callFormAt[fn.Pos()] = refDirectCall
+				case *ast.SelectorExpr:
+					callFormAt[fn.Sel.Pos()] = refDirectCall
+				case *ast.ParenExpr:
+					switch inner := unwrapParens(fn).(type) {
+					case *ast.Ident:
+						callFormAt[inner.Pos()] = refParenCall
+					case *ast.SelectorExpr:
+						callFormAt[inner.Sel.Pos()] = refParenCall
+					}
+				}
+				return true
+			})
+			record := func(pos token.Pos, label, kind string) {
+				if recorded[pos] {
+					return
+				}
+				recorded[pos] = true
+				refs = append(refs, targetRef{pos: pos, owner: owner, label: label, kind: kind, call: callFormAt[pos]})
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.Ident:
+					if obj := info.Uses[node]; obj != nil {
+						if label, ok := targets[obj]; ok {
+							record(node.Pos(), label, "reference")
+						}
+					}
+				case *ast.SelectorExpr:
+					if sel := info.Selections[node]; sel != nil {
+						if label, ok := targets[sel.Obj()]; ok {
+							record(node.Sel.Pos(), label, "selection")
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	return refs
+}
+
+func checkRefOwnership(refs []targetRef, allowed map[string]map[string]bool, replacements map[string]string) ([]guardFinding, map[string][]string) {
+	var findings []guardFinding
+	seen := map[string][]string{}
+	for _, r := range refs {
+		seen[r.label] = append(seen[r.label], r.owner)
+		if !allowed[r.label][r.owner] {
+			findings = append(findings, guardFinding{
+				pos:         r.pos,
+				owner:       r.owner,
+				message:     fmt.Sprintf("unauthorized %s of %s", r.kind, r.label),
+				replacement: replacements[r.label],
+			})
+		}
+	}
+	return findings, seen
+}
+
+func checkRefCallForm(refs []targetRef) []guardFinding {
+	var findings []guardFinding
+	for _, r := range refs {
+		switch r.call {
+		case refDirectCall:
+			continue
+		case refParenCall:
+			findings = append(findings, guardFinding{
+				pos:         r.pos,
+				owner:       r.owner,
+				message:     fmt.Sprintf("parenthesized callee hides guarded constructor %s", r.label),
+				replacement: fmt.Sprintf("call %s(...) directly without parentheses", r.label),
+			})
+		default:
+			findings = append(findings, guardFinding{
+				pos:         r.pos,
+				owner:       r.owner,
+				message:     fmt.Sprintf("guarded constructor %s used as a value instead of a direct call", r.label),
+				replacement: fmt.Sprintf("call %s(...) directly without binding or passing as a value", r.label),
+			})
+		}
+	}
+	return findings
 }
 
 // fieldWrites finds every write, keyed/unkeyed composite literal, field address, or
@@ -208,139 +487,6 @@ func fieldWrites(files []*ast.File, info *types.Info, pkgPath string, structType
 	return out
 }
 
-// objectRefs finds every reference (call, function value, method value, method expression,
-// variable reference, or aliased-import reference) to any object in targets outside its
-// allowedOwners map.
-func objectRefs(files []*ast.File, info *types.Info, pkgPath string, targets map[types.Object]string, allowed map[string]map[string]bool, replacements map[string]string) ([]guardFinding, map[string][]string) {
-	var findings []guardFinding
-	seen := map[string][]string{}
-	recorded := map[token.Pos]bool{}
-	record := func(pos token.Pos, owner, label, kind string) {
-		if recorded[pos] {
-			return
-		}
-		recorded[pos] = true
-		seen[label] = append(seen[label], owner)
-		if !allowed[label][owner] {
-			findings = append(findings, guardFinding{
-				pos:         pos,
-				owner:       owner,
-				message:     fmt.Sprintf("unauthorized %s of %s", kind, label),
-				replacement: replacements[label],
-			})
-		}
-	}
-	for _, file := range files {
-		for _, decl := range file.Decls {
-			owner := declOwnerName(pkgPath, decl)
-			ast.Inspect(decl, func(n ast.Node) bool {
-				switch node := n.(type) {
-				case *ast.Ident:
-					if obj := info.Uses[node]; obj != nil {
-						if label, ok := targets[obj]; ok {
-							record(node.Pos(), owner, label, "reference")
-						}
-					}
-				case *ast.SelectorExpr:
-					if sel := info.Selections[node]; sel != nil {
-						if label, ok := targets[sel.Obj()]; ok {
-							record(node.Sel.Pos(), owner, label, "selection")
-						}
-					}
-				}
-				return true
-			})
-		}
-	}
-	return findings, seen
-}
-
-func containsStringType(t types.Type, seen map[types.Type]bool) bool {
-	if t == nil {
-		return false
-	}
-	t = types.Unalias(t)
-	if seen == nil {
-		seen = map[types.Type]bool{}
-	}
-	if seen[t] {
-		return false
-	}
-	seen[t] = true
-	switch u := t.(type) {
-	case *types.Basic:
-		return u.Kind() == types.String
-	case *types.Named:
-		return containsStringType(u.Underlying(), seen)
-	case *types.Pointer:
-		return containsStringType(u.Elem(), seen)
-	case *types.Slice:
-		return containsStringType(u.Elem(), seen)
-	case *types.Array:
-		return containsStringType(u.Elem(), seen)
-	case *types.Map:
-		return containsStringType(u.Key(), seen) || containsStringType(u.Elem(), seen)
-	case *types.Chan:
-		return containsStringType(u.Elem(), seen)
-	case *types.Struct:
-		for i := range u.NumFields() {
-			if containsStringType(u.Field(i).Type(), seen) {
-				return true
-			}
-		}
-		return false
-	default:
-		return false
-	}
-}
-
-func containsTargetType(t types.Type, targets []types.Type, seen map[types.Type]bool) bool {
-	if t == nil {
-		return false
-	}
-	t = types.Unalias(t)
-	for _, want := range targets {
-		if types.Identical(t, want) {
-			return true
-		}
-	}
-	if seen == nil {
-		seen = map[types.Type]bool{}
-	}
-	if seen[t] {
-		return false
-	}
-	seen[t] = true
-	switch u := t.(type) {
-	case *types.Pointer:
-		return containsTargetType(u.Elem(), targets, seen)
-	case *types.Slice:
-		return containsTargetType(u.Elem(), targets, seen)
-	case *types.Array:
-		return containsTargetType(u.Elem(), targets, seen)
-	case *types.Map:
-		return containsTargetType(u.Key(), targets, seen) || containsTargetType(u.Elem(), targets, seen)
-	case *types.Chan:
-		return containsTargetType(u.Elem(), targets, seen)
-	case *types.Struct:
-		for i := range u.NumFields() {
-			if containsTargetType(u.Field(i).Type(), targets, seen) {
-				return true
-			}
-		}
-		return false
-	case *types.Signature:
-		for i := range u.Results().Len() {
-			if containsTargetType(u.Results().At(i).Type(), targets, seen) {
-				return true
-			}
-		}
-		return false
-	default:
-		return false
-	}
-}
-
 // checkStructAllowedFields validates a struct's fields against an explicit allowlist of
 // permitted (fieldName -> exact type) entries. Any unapproved field whose type is or
 // contains string (or any unapproved field at all when requireStrict is true) fails.
@@ -369,7 +515,7 @@ func checkStructAllowedFields(typ types.Type, structName string, allowed map[str
 			}
 			continue
 		}
-		if requireStrict || containsStringType(f.Type(), nil) {
+		if requireStrict || containsStringType(f.Type()) {
 			findings = append(findings, guardFinding{
 				pos:         f.Pos(),
 				owner:       structName,
@@ -414,7 +560,7 @@ func checkFailureSignatures(deployScope *types.Scope, outcomeType, reasonType ty
 		})
 	}
 	stepType := stepObj.Type()
-	wantSigs := []struct {
+	for _, want := range []struct {
 		name   string
 		params []types.Type
 		result types.Type
@@ -424,8 +570,7 @@ func checkFailureSignatures(deployScope *types.Scope, outcomeType, reasonType ty
 		{"withEvidence", []types.Type{outcomeType, reasonType}, outcomeType},
 		{"recoveryOutcome", []types.Type{reasonType, outcomeType}, outcomeType},
 		{"interruptedOutcome", []types.Type{reasonType, outcomeType}, outcomeType},
-	}
-	for _, want := range wantSigs {
+	} {
 		obj := deployScope.Lookup(want.name)
 		if obj == nil {
 			findings = append(findings, guardFinding{
@@ -460,8 +605,8 @@ func checkFailureSignatures(deployScope *types.Scope, outcomeType, reasonType ty
 }
 
 // collectLegacyReasonRule discovers every package-level object declared in the file that
-// defines deploy.PublicMessage (legacy_reason.go), except OperationMessages, and restricts
-// all references to the frozen historical reader entry points.
+// defines deploy.PublicMessage (legacy_reason.go), including OperationMessages, and
+// restricts all references to reviewed historical-reader or projection boundaries.
 func collectLegacyReasonRule(deployFiles []*ast.File, deployInfo *types.Info, deployScope, reasonScope *types.Scope) (map[types.Object]string, map[string]map[string]bool, map[string]string, error) {
 	pubObj := deployScope.Lookup("PublicMessage")
 	if pubObj == nil {
@@ -502,7 +647,7 @@ func collectLegacyReasonRule(deployFiles []*ast.File, deployInfo *types.Info, de
 	}
 
 	addDeclObj := func(id *ast.Ident) {
-		if id == nil || id.Name == "_" || id.Name == "OperationMessages" {
+		if id == nil || id.Name == "_" {
 			return
 		}
 		obj := deployInfo.Defs[id]
@@ -512,6 +657,12 @@ func collectLegacyReasonRule(deployFiles []*ast.File, deployInfo *types.Info, de
 		label := "deploy." + id.Name
 		targets[obj] = label
 		switch id.Name {
+		case "OperationMessages":
+			allowed[label] = map[string]bool{
+				"kedgr/internal/deploy.OperationEvent.Messages": true,
+				"kedgr/internal/agent.operationMessages":        true,
+			}
+			replacements[label] = "deploy.OperationEvent.Messages or agent.operationMessages (projection boundary only)"
 		case "LegacyOperationError":
 			allowed[label] = map[string]bool{
 				"kedgr/internal/deploy.OperationMessages":     true,
@@ -556,52 +707,45 @@ func collectLegacyReasonRule(deployFiles []*ast.File, deployInfo *types.Info, de
 // or contains Reason, Record, TaskExcerpt, or CommandExcerpt. Any new export fails Rule 4
 // until explicitly reviewed and added here.
 var reviewedReasonConstructors = map[string]bool{
-	// Core and record constructors / accessors
-	"Fixed":           true,
-	"From":            true,
-	"RecordOf":        true,
-	"Record.Category": true,
-	"Record.Reason":   true,
-	"Restore":         true,
-
-	// Core parameterised constructors
-	"MissingSecret":         true,
-	"ManagedCredential":     true,
-	"RegistryPassword":      true,
-	"RoleHealthcheck":       true,
-	"AdoptionVolumeChange":  true,
-	"RunTimeout":            true,
-	"ManifestVersionTooOld": true,
-	"SecretGuardAppState":   true,
-	"SessionTerminalSize":   true,
-
-	// Placement, server, naming, keep-version, and retained-volume constructors
-	"ServerUnavailable":         true,
-	"ServerRefused":             true,
-	"ServerMismatch":            true,
-	"ServerUnsupported":         true,
-	"ServerUnregistered":        true,
-	"ServerBehind":              true,
-	"ServerArchUnknown":         true,
-	"ServerArchMismatch":        true,
-	"ServerNotJoined":           true,
-	"ServerMissingLabel":        true,
-	"ServerDuplicateLabel":      true,
-	"NoMatchingServer":          true,
-	"DataRequiresServer":        true,
-	"DataMove":                  true,
-	"UnlabelledVolume":          true,
-	"DockerNameTaken":           true,
-	"DockerNameTooLong":         true,
-	"NetworkNameConflict":       true,
-	"KeepNotDeployed":           true,
-	"KeepChanged":               true,
-	"StatefulStayCompose":       true,
-	"StatefulKeepProject":       true,
-	"RetainedVolumeUnreachable": true,
-	"RetainedVolumeInUse":       true,
-
-	// Compose and stateful constructors
+	"Fixed":                           true,
+	"From":                            true,
+	"RecordOf":                        true,
+	"Record.Category":                 true,
+	"Record.Reason":                   true,
+	"Restore":                         true,
+	"MissingSecret":                   true,
+	"ManagedCredential":               true,
+	"RegistryPassword":                true,
+	"RoleHealthcheck":                 true,
+	"AdoptionVolumeChange":            true,
+	"RunTimeout":                      true,
+	"ManifestVersionTooOld":           true,
+	"SecretGuardAppState":             true,
+	"SessionTerminalSize":             true,
+	"ServerUnavailable":               true,
+	"ServerRefused":                   true,
+	"ServerMismatch":                  true,
+	"ServerUnsupported":               true,
+	"ServerUnregistered":              true,
+	"ServerBehind":                    true,
+	"ServerArchUnknown":               true,
+	"ServerArchMismatch":              true,
+	"ServerNotJoined":                 true,
+	"ServerMissingLabel":              true,
+	"ServerDuplicateLabel":            true,
+	"NoMatchingServer":                true,
+	"DataRequiresServer":              true,
+	"DataMove":                        true,
+	"UnlabelledVolume":                true,
+	"DockerNameTaken":                 true,
+	"DockerNameTooLong":               true,
+	"NetworkNameConflict":             true,
+	"KeepNotDeployed":                 true,
+	"KeepChanged":                     true,
+	"StatefulStayCompose":             true,
+	"StatefulKeepProject":             true,
+	"RetainedVolumeUnreachable":       true,
+	"RetainedVolumeInUse":             true,
 	"ComposeBuild":                    true,
 	"ComposePort":                     true,
 	"ComposeBindInRoot":               true,
@@ -640,33 +784,29 @@ var reviewedReasonConstructors = map[string]bool{
 	"ComposeInvalidNetworkName":       true,
 	"ComposeProjectShared":            true,
 	"ComposeNoRunningContainer":       true,
-
-	// Rollout constructors
-	"RolloutGaveUp":               true,
-	"RolloutReadinessUnavailable": true,
-	"RolloutReadinessStatus":      true,
-	"RolloutReadinessNoHTTP":      true,
-	"WithStoppedFirst":            true,
-
-	// Evidence and command excerpt constructors
-	"CaptureTaskExcerpt":    true,
-	"CaptureCommandExcerpt": true,
-	"TaskOOM":               true,
-	"TaskUnhealthy":         true,
-	"TaskExit":              true,
-	"TaskRejected":          true,
-	"TaskDeadline":          true,
-	"WithTaskAttempts":      true,
-	"OneOffOOM":             true,
-	"OneOffTimeout":         true,
-	"OneOffExit":            true,
-	"OneOffUncertain":       true,
-	"BackupHookStage":       true,
-	"CancelledBy":           true,
-	"JoinEvidence":          true,
-	"CommandExit":           true,
-	"CommandTimeout":        true,
-	"CommandRefusal":        true,
+	"RolloutGaveUp":                   true,
+	"RolloutReadinessUnavailable":     true,
+	"RolloutReadinessStatus":          true,
+	"RolloutReadinessNoHTTP":          true,
+	"WithStoppedFirst":                true,
+	"CaptureTaskExcerpt":              true,
+	"CaptureCommandExcerpt":           true,
+	"TaskOOM":                         true,
+	"TaskUnhealthy":                   true,
+	"TaskExit":                        true,
+	"TaskRejected":                    true,
+	"TaskDeadline":                    true,
+	"WithTaskAttempts":                true,
+	"OneOffOOM":                       true,
+	"OneOffTimeout":                   true,
+	"OneOffExit":                      true,
+	"OneOffUncertain":                 true,
+	"BackupHookStage":                 true,
+	"CancelledBy":                     true,
+	"JoinEvidence":                    true,
+	"CommandExit":                     true,
+	"CommandTimeout":                  true,
+	"CommandRefusal":                  true,
 }
 
 func checkReasonExportedSurface(reasonScope *types.Scope) []guardFinding {
@@ -740,6 +880,21 @@ func checkReasonExportedSurface(reasonScope *types.Scope) []guardFinding {
 	}
 
 	seenAllowed := map[string]bool{}
+	checkExport := func(obj types.Object, label, kind string, typ types.Type) {
+		if !containsTargetType(typ, targetTypes) {
+			return
+		}
+		if reviewedReasonConstructors[label] {
+			seenAllowed[label] = true
+			return
+		}
+		findings = append(findings, guardFinding{
+			pos:         obj.Pos(),
+			owner:       "kedgr/internal/reason." + label,
+			message:     fmt.Sprintf("unreviewed exported %s reason.%s (%s)", kind, label, typ),
+			replacement: "use an existing checked constructor or add a reviewed entry to reviewedReasonConstructors",
+		})
+	}
 	for _, name := range reasonScope.Names() {
 		obj := reasonScope.Lookup(name)
 		if !obj.Exported() {
@@ -749,31 +904,9 @@ func checkReasonExportedSurface(reasonScope *types.Scope) []guardFinding {
 		case *types.Func:
 			sig := o.Type().(*types.Signature)
 			checkParams(o, name, sig)
-			if containsTargetType(sig, targetTypes, nil) {
-				if !reviewedReasonConstructors[name] {
-					findings = append(findings, guardFinding{
-						pos:         o.Pos(),
-						owner:       "kedgr/internal/reason." + name,
-						message:     fmt.Sprintf("unreviewed exported constructor reason.%s (%s)", name, sig),
-						replacement: "use an existing checked constructor or add a reviewed constructor to reviewedReasonConstructors",
-					})
-				} else {
-					seenAllowed[name] = true
-				}
-			}
+			checkExport(o, name, "constructor", sig)
 		case *types.Var:
-			if containsTargetType(o.Type(), targetTypes, nil) {
-				if !reviewedReasonConstructors[name] {
-					findings = append(findings, guardFinding{
-						pos:         o.Pos(),
-						owner:       "kedgr/internal/reason." + name,
-						message:     fmt.Sprintf("unreviewed exported variable reason.%s (%s)", name, o.Type()),
-						replacement: "export only reviewed checked constructors in reviewedReasonConstructors",
-					})
-				} else {
-					seenAllowed[name] = true
-				}
-			}
+			checkExport(o, name, "variable", o.Type())
 		case *types.TypeName:
 			named, ok := o.Type().(*types.Named)
 			if !ok {
@@ -787,18 +920,7 @@ func checkReasonExportedSurface(reasonScope *types.Scope) []guardFinding {
 				label := name + "." + m.Name()
 				sig := m.Type().(*types.Signature)
 				checkParams(m, label, sig)
-				if containsTargetType(sig, targetTypes, nil) {
-					if !reviewedReasonConstructors[label] {
-						findings = append(findings, guardFinding{
-							pos:         m.Pos(),
-							owner:       "kedgr/internal/reason." + label,
-							message:     fmt.Sprintf("unreviewed exported method reason.%s (%s)", label, sig),
-							replacement: "use an existing checked constructor or add a reviewed method to reviewedReasonConstructors",
-						})
-					} else {
-						seenAllowed[label] = true
-					}
-				}
+				checkExport(m, label, "method", sig)
 			}
 		}
 	}
@@ -847,80 +969,6 @@ func checkExternalReasonLiterals(files []*ast.File, info *types.Info, pkgPath st
 	return findings
 }
 
-// constructorCalleeChecks verifies that every reference to a guarded constructor or adapter
-// is an unparenthesized direct callee of a CallExpr. Value uses (bindings, arguments) and
-// parenthesized callees fail everywhere, including inside approved owners.
-func constructorCalleeChecks(files []*ast.File, info *types.Info, pkgPath string, targets map[types.Object]string) []guardFinding {
-	var findings []guardFinding
-	for _, file := range files {
-		for _, decl := range file.Decls {
-			owner := declOwnerName(pkgPath, decl)
-			directCalleePos := map[token.Pos]bool{}
-			parenCalleePos := map[token.Pos]bool{}
-			ast.Inspect(decl, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				switch fn := call.Fun.(type) {
-				case *ast.Ident:
-					directCalleePos[fn.Pos()] = true
-				case *ast.SelectorExpr:
-					directCalleePos[fn.Sel.Pos()] = true
-				case *ast.ParenExpr:
-					switch inner := unwrapParens(fn).(type) {
-					case *ast.Ident:
-						parenCalleePos[inner.Pos()] = true
-					case *ast.SelectorExpr:
-						parenCalleePos[inner.Sel.Pos()] = true
-					}
-				}
-				return true
-			})
-			recorded := map[token.Pos]bool{}
-			checkPos := func(pos token.Pos, label string) {
-				if recorded[pos] || directCalleePos[pos] {
-					return
-				}
-				recorded[pos] = true
-				if parenCalleePos[pos] {
-					findings = append(findings, guardFinding{
-						pos:         pos,
-						owner:       owner,
-						message:     fmt.Sprintf("parenthesized callee hides guarded constructor %s", label),
-						replacement: fmt.Sprintf("call %s(...) directly without parentheses", label),
-					})
-					return
-				}
-				findings = append(findings, guardFinding{
-					pos:         pos,
-					owner:       owner,
-					message:     fmt.Sprintf("guarded constructor %s used as a value instead of a direct call", label),
-					replacement: fmt.Sprintf("call %s(...) directly without binding or passing as a value", label),
-				})
-			}
-			ast.Inspect(decl, func(n ast.Node) bool {
-				switch node := n.(type) {
-				case *ast.Ident:
-					if obj := info.Uses[node]; obj != nil {
-						if label, ok := targets[obj]; ok {
-							checkPos(node.Pos(), label)
-						}
-					}
-				case *ast.SelectorExpr:
-					if sel := info.Selections[node]; sel != nil {
-						if label, ok := targets[sel.Obj()]; ok {
-							checkPos(node.Sel.Pos(), label)
-						}
-					}
-				}
-				return true
-			})
-		}
-	}
-	return findings
-}
-
 // commandRefusalArgChecks verifies that every call to reason.CommandRefusal receives
 // the Refusal field of the jobs.Outcome carried by the incoming *backup.CommandError
 // (either a *backup.CommandError parameter or a local extracted from an error parameter
@@ -931,26 +979,6 @@ func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string
 	cmdErrPtrType := types.NewPointer(backupCmdErrType)
 	errorType := types.Universe.Lookup("error").Type()
 
-	resolvesTo := func(expr ast.Expr) bool {
-		switch fn := unwrapParens(expr).(type) {
-		case *ast.Ident:
-			return info.Uses[fn] == cmdRefusalObj
-		case *ast.SelectorExpr:
-			return info.Uses[fn.Sel] == cmdRefusalObj
-		default:
-			return false
-		}
-	}
-	identObj := func(expr ast.Expr) types.Object {
-		id, ok := unwrapParens(expr).(*ast.Ident)
-		if !ok {
-			return nil
-		}
-		if obj := info.Uses[id]; obj != nil {
-			return obj
-		}
-		return info.Defs[id]
-	}
 	isErrorsAs := func(expr ast.Expr) bool {
 		sel, ok := unwrapParens(expr).(*ast.SelectorExpr)
 		if !ok || sel.Sel.Name != "As" {
@@ -967,7 +995,7 @@ func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string
 			fn, isFunc := decl.(*ast.FuncDecl)
 			if !isFunc || fn.Body == nil {
 				ast.Inspect(decl, func(n ast.Node) bool {
-					if call, ok := n.(*ast.CallExpr); ok && resolvesTo(call.Fun) {
+					if call, ok := n.(*ast.CallExpr); ok && exprResolvesTo(info, call.Fun, cmdRefusalObj) {
 						findings = append(findings, guardFinding{
 							pos:         call.Pos(),
 							owner:       owner,
@@ -998,23 +1026,20 @@ func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string
 				}
 			}
 
-			// First pass: find errors.As(errParam, &cmdErr) targets and local out := f.Outcome aliases,
-			// and invalidate any incoming error or outcome that is reassigned, mutated, or addressed.
 			errorsAsAddrPos := map[token.Pos]bool{}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok || !isErrorsAs(call.Fun) || len(call.Args) != 2 {
 					return true
 				}
-				srcObj := identObj(call.Args[0])
-				if !errorParams[srcObj] {
+				if !errorParams[identObject(info, call.Args[0])] {
 					return true
 				}
 				un, ok := unwrapParens(call.Args[1]).(*ast.UnaryExpr)
 				if !ok || un.Op != token.AND {
 					return true
 				}
-				dstObj := identObj(un.X)
+				dstObj := identObject(info, un.X)
 				if dstObj != nil && types.Identical(dstObj.Type(), cmdErrPtrType) {
 					incomingCmdErrs[dstObj] = true
 					errorsAsAddrPos[un.Pos()] = true
@@ -1023,63 +1048,50 @@ func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string
 			})
 
 			incomingOutcomes := map[types.Object]bool{}
+			invalidateTarget := func(expr ast.Expr) {
+				if obj := identObject(info, expr); obj != nil {
+					delete(incomingCmdErrs, obj)
+					delete(incomingOutcomes, obj)
+					return
+				}
+				sel, ok := unwrapParens(expr).(*ast.SelectorExpr)
+				if !ok {
+					return
+				}
+				if selectsFieldObj(sel, info, outcomeFieldObj) {
+					delete(incomingCmdErrs, identObject(info, sel.X))
+				}
+				if selectsFieldObj(sel, info, refusalFieldObj) {
+					if inner, ok := unwrapParens(sel.X).(*ast.SelectorExpr); ok && selectsFieldObj(inner, info, outcomeFieldObj) {
+						delete(incomingCmdErrs, identObject(info, inner.X))
+					} else {
+						delete(incomingOutcomes, identObject(info, sel.X))
+					}
+				}
+			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				switch node := n.(type) {
 				case *ast.AssignStmt:
 					for i, lhs := range node.Lhs {
-						if obj := identObj(lhs); obj != nil {
-							if len(node.Lhs) == len(node.Rhs) {
-								if sel, ok := unwrapParens(node.Rhs[i]).(*ast.SelectorExpr); ok && selectsFieldObj(sel, info, outcomeFieldObj) {
-									if recvObj := identObj(sel.X); incomingCmdErrs[recvObj] {
-										incomingOutcomes[obj] = true
-										continue
-									}
-								}
-							}
-							delete(incomingCmdErrs, obj)
-							delete(incomingOutcomes, obj)
-							continue
-						}
-						if sel, ok := unwrapParens(lhs).(*ast.SelectorExpr); ok {
-							if selectsFieldObj(sel, info, outcomeFieldObj) {
-								delete(incomingCmdErrs, identObj(sel.X))
-							}
-							if selectsFieldObj(sel, info, refusalFieldObj) {
-								if inner, ok := unwrapParens(sel.X).(*ast.SelectorExpr); ok && selectsFieldObj(inner, info, outcomeFieldObj) {
-									delete(incomingCmdErrs, identObj(inner.X))
-								} else {
-									delete(incomingOutcomes, identObj(sel.X))
-								}
+						if obj := identObject(info, lhs); obj != nil && len(node.Lhs) == len(node.Rhs) {
+							if sel, ok := unwrapParens(node.Rhs[i]).(*ast.SelectorExpr); ok && selectsFieldObj(sel, info, outcomeFieldObj) && incomingCmdErrs[identObject(info, sel.X)] {
+								incomingOutcomes[obj] = true
+								continue
 							}
 						}
+						invalidateTarget(lhs)
 					}
 				case *ast.UnaryExpr:
-					if node.Op != token.AND || errorsAsAddrPos[node.Pos()] {
-						return true
-					}
-					if obj := identObj(node.X); obj != nil {
-						delete(incomingCmdErrs, obj)
-						delete(incomingOutcomes, obj)
-					} else if sel, ok := unwrapParens(node.X).(*ast.SelectorExpr); ok {
-						if selectsFieldObj(sel, info, outcomeFieldObj) {
-							delete(incomingCmdErrs, identObj(sel.X))
-						}
-						if selectsFieldObj(sel, info, refusalFieldObj) {
-							if inner, ok := unwrapParens(sel.X).(*ast.SelectorExpr); ok && selectsFieldObj(inner, info, outcomeFieldObj) {
-								delete(incomingCmdErrs, identObj(inner.X))
-							} else {
-								delete(incomingOutcomes, identObj(sel.X))
-							}
-						}
+					if node.Op == token.AND && !errorsAsAddrPos[node.Pos()] {
+						invalidateTarget(node.X)
 					}
 				}
 				return true
 			})
 
-			// Second pass: verify every CommandRefusal call passes f.Outcome.Refusal from an unmodified incoming *backup.CommandError.
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
-				if !ok || !resolvesTo(call.Fun) {
+				if !ok || !exprResolvesTo(info, call.Fun, cmdRefusalObj) {
 					return true
 				}
 				valid := false
@@ -1087,11 +1099,9 @@ func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string
 					if argSel, ok := unwrapParens(call.Args[0]).(*ast.SelectorExpr); ok && selectsFieldObj(argSel, info, refusalFieldObj) {
 						recv := unwrapParens(argSel.X)
 						if outSel, ok := recv.(*ast.SelectorExpr); ok && selectsFieldObj(outSel, info, outcomeFieldObj) {
-							if incomingCmdErrs[identObj(outSel.X)] {
-								valid = true
-							}
-						} else if incomingOutcomes[identObj(recv)] {
-							valid = true
+							valid = incomingCmdErrs[identObject(info, outSel.X)]
+						} else {
+							valid = incomingOutcomes[identObject(info, recv)]
 						}
 					}
 				}
@@ -1110,43 +1120,10 @@ func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string
 	return findings
 }
 
-// checkCaptureProvenance performs a local def-use check inside each approved capture owner:
-//  1. Controller.captureCommandTail must pass a value derived from Controller.unboundedRedactor
-//     to reason.CaptureCommandExcerpt.
-//  2. taskExcerptCapturer.capture must pass a value produced by cap.redact(...) to
-//     reason.CaptureTaskExcerpt.
-//  3. Controller.newTaskExcerptCapturer and Controller.captureRollout must populate
-//     taskExcerptCapturer.redact from Controller.unboundedRedactor or
-//     newSecretMatcher(c.redactionValues(...)).redactAll.
+// checkCaptureProvenance performs local def-use checks inside each approved capture owner
+// and each approved capturer creator (from approvedCapturerCreators).
 func checkCaptureProvenance(files []*ast.File, info *types.Info, pkgPath string, captureCmdObj, captureTaskObj, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj types.Object, capturerType types.Type) []guardFinding {
 	redactFieldObj := resolveStructFieldObj(capturerType, "redact")
-	resolvesFunc := func(expr ast.Expr, target types.Object) bool {
-		if target == nil {
-			return false
-		}
-		switch fn := unwrapParens(expr).(type) {
-		case *ast.Ident:
-			return info.Uses[fn] == target
-		case *ast.SelectorExpr:
-			if sel := info.Selections[fn]; sel != nil && sel.Obj() == target {
-				return true
-			}
-			return info.Uses[fn.Sel] == target
-		default:
-			return false
-		}
-	}
-	identObj := func(expr ast.Expr) types.Object {
-		id, ok := unwrapParens(expr).(*ast.Ident)
-		if !ok {
-			return nil
-		}
-		if obj := info.Uses[id]; obj != nil {
-			return obj
-		}
-		return info.Defs[id]
-	}
-
 	var findings []guardFinding
 	for _, file := range files {
 		for _, decl := range file.Decls {
@@ -1155,51 +1132,43 @@ func checkCaptureProvenance(files []*ast.File, info *types.Info, pkgPath string,
 				continue
 			}
 			owner := declOwnerName(pkgPath, decl)
-			switch owner {
-			case "kedgr/internal/deploy.Controller.captureCommandTail":
-				findings = append(findings, checkCommandTailProvenance(fn.Body, info, owner, captureCmdObj, unboundedRedactorObj, resolvesFunc, identObj)...)
-			case "kedgr/internal/deploy.taskExcerptCapturer.capture":
-				findings = append(findings, checkTaskCaptureProvenance(fn.Body, info, owner, captureTaskObj, redactFieldObj, resolvesFunc, identObj)...)
-			case "kedgr/internal/deploy.Controller.newTaskExcerptCapturer", "kedgr/internal/deploy.Controller.captureRollout":
-				findings = append(findings, checkCapturerInitProvenance(fn.Body, info, owner, capturerType, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj, resolvesFunc, identObj)...)
+			switch {
+			case owner == "kedgr/internal/deploy.Controller.captureCommandTail":
+				findings = append(findings, checkCommandTailProvenance(fn.Body, info, owner, captureCmdObj, unboundedRedactorObj)...)
+			case owner == "kedgr/internal/deploy.taskExcerptCapturer.capture":
+				findings = append(findings, checkTaskCaptureProvenance(fn.Body, info, owner, captureTaskObj, redactFieldObj)...)
+			case approvedCapturerCreators[owner]:
+				findings = append(findings, checkCapturerInitProvenance(fn.Body, info, owner, capturerType, redactFieldObj, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj)...)
 			}
 		}
 	}
 	return findings
 }
 
-func checkCommandTailProvenance(body *ast.BlockStmt, info *types.Info, owner string, captureCmdObj, unboundedRedactorObj types.Object, resolvesFunc func(ast.Expr, types.Object) bool, identObj func(ast.Expr) types.Object) []guardFinding {
+func checkCommandTailProvenance(body *ast.BlockStmt, info *types.Info, owner string, captureCmdObj, unboundedRedactorObj types.Object) []guardFinding {
 	redactors := map[types.Object]bool{}
 	derived := map[types.Object]bool{}
 	isDerivedExpr := func(expr ast.Expr) bool {
-		expr = unwrapParens(expr)
-		switch e := expr.(type) {
+		switch e := unwrapParens(expr).(type) {
 		case *ast.Ident:
 			return derived[info.Uses[e]]
 		case *ast.IndexExpr:
-			if id, ok := unwrapParens(e.X).(*ast.Ident); ok {
-				return derived[info.Uses[id]]
-			}
+			return derived[identObject(info, e.X)]
 		case *ast.SliceExpr:
-			if id, ok := unwrapParens(e.X).(*ast.Ident); ok {
-				return derived[info.Uses[id]]
-			}
+			return derived[identObject(info, e.X)]
 		case *ast.CallExpr:
-			if id, ok := unwrapParens(e.Fun).(*ast.Ident); ok && redactors[info.Uses[id]] {
+			if redactors[identObject(info, e.Fun)] {
 				return true
 			}
-			// Pure local string/line transforms applied to an already-derived variable.
-			if len(e.Args) >= 1 {
-				if argID, ok := unwrapParens(e.Args[0]).(*ast.Ident); ok && derived[info.Uses[argID]] {
-					switch fn := unwrapParens(e.Fun).(type) {
-					case *ast.SelectorExpr:
-						if obj := info.Uses[fn.Sel]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "strings" {
-							return true
-						}
-					case *ast.Ident:
-						if fn.Name == "lastOutputLines" {
-							return true
-						}
+			if len(e.Args) >= 1 && derived[identObject(info, e.Args[0])] {
+				switch fn := unwrapParens(e.Fun).(type) {
+				case *ast.SelectorExpr:
+					if obj := info.Uses[fn.Sel]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "strings" {
+						return true
+					}
+				case *ast.Ident:
+					if fn.Name == "lastOutputLines" {
+						return true
 					}
 				}
 			}
@@ -1212,15 +1181,15 @@ func checkCommandTailProvenance(body *ast.BlockStmt, info *types.Info, owner str
 		switch node := n.(type) {
 		case *ast.AssignStmt:
 			if len(node.Rhs) == 1 {
-				if call, ok := unwrapParens(node.Rhs[0]).(*ast.CallExpr); ok && resolvesFunc(call.Fun, unboundedRedactorObj) {
-					if obj := identObj(node.Lhs[0]); obj != nil {
+				if call, ok := unwrapParens(node.Rhs[0]).(*ast.CallExpr); ok && exprResolvesTo(info, call.Fun, unboundedRedactorObj) {
+					if obj := identObject(info, node.Lhs[0]); obj != nil {
 						redactors[obj] = true
 					}
 					return true
 				}
 				if isDerivedExpr(node.Rhs[0]) {
 					for _, lhs := range node.Lhs {
-						if obj := identObj(lhs); obj != nil {
+						if obj := identObject(info, lhs); obj != nil {
 							derived[obj] = true
 						}
 					}
@@ -1228,7 +1197,7 @@ func checkCommandTailProvenance(body *ast.BlockStmt, info *types.Info, owner str
 				}
 			}
 			for i, lhs := range node.Lhs {
-				obj := identObj(lhs)
+				obj := identObject(info, lhs)
 				if obj == nil {
 					continue
 				}
@@ -1240,7 +1209,7 @@ func checkCommandTailProvenance(body *ast.BlockStmt, info *types.Info, owner str
 				}
 			}
 		case *ast.CallExpr:
-			if !resolvesFunc(node.Fun, captureCmdObj) {
+			if !exprResolvesTo(info, node.Fun, captureCmdObj) {
 				return true
 			}
 			if len(node.Args) != 1 || !isDerivedExpr(node.Args[0]) {
@@ -1257,7 +1226,7 @@ func checkCommandTailProvenance(body *ast.BlockStmt, info *types.Info, owner str
 	return findings
 }
 
-func checkTaskCaptureProvenance(body *ast.BlockStmt, info *types.Info, owner string, captureTaskObj, redactFieldObj types.Object, resolvesFunc func(ast.Expr, types.Object) bool, identObj func(ast.Expr) types.Object) []guardFinding {
+func checkTaskCaptureProvenance(body *ast.BlockStmt, info *types.Info, owner string, captureTaskObj, redactFieldObj types.Object) []guardFinding {
 	isRedactCall := func(expr ast.Expr) bool {
 		call, ok := unwrapParens(expr).(*ast.CallExpr)
 		return ok && selectsFieldObj(call.Fun, info, redactFieldObj)
@@ -1268,7 +1237,7 @@ func checkTaskCaptureProvenance(body *ast.BlockStmt, info *types.Info, owner str
 		switch node := n.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range node.Lhs {
-				obj := identObj(lhs)
+				obj := identObject(info, lhs)
 				if obj == nil {
 					continue
 				}
@@ -1279,18 +1248,10 @@ func checkTaskCaptureProvenance(body *ast.BlockStmt, info *types.Info, owner str
 				}
 			}
 		case *ast.CallExpr:
-			if !resolvesFunc(node.Fun, captureTaskObj) {
+			if !exprResolvesTo(info, node.Fun, captureTaskObj) {
 				return true
 			}
-			okArg := false
-			if len(node.Args) == 1 {
-				arg := unwrapParens(node.Args[0])
-				if isRedactCall(arg) {
-					okArg = true
-				} else if id, ok := arg.(*ast.Ident); ok && derived[info.Uses[id]] {
-					okArg = true
-				}
-			}
+			okArg := len(node.Args) == 1 && (isRedactCall(node.Args[0]) || derived[identObject(info, node.Args[0])])
 			if !okArg {
 				findings = append(findings, guardFinding{
 					pos:         node.Pos(),
@@ -1305,34 +1266,100 @@ func checkTaskCaptureProvenance(body *ast.BlockStmt, info *types.Info, owner str
 	return findings
 }
 
-func checkCapturerInitProvenance(body *ast.BlockStmt, info *types.Info, owner string, capturerType types.Type, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj types.Object, resolvesFunc func(ast.Expr, types.Object) bool, identObj func(ast.Expr) types.Object) []guardFinding {
-	redactors := map[types.Object]bool{}
-	secretSlices := map[types.Object]bool{}
-	matchers := map[types.Object]bool{}
-	var findings []guardFinding
+// checkCapturerInitProvenance verifies that inside every approved capturer creator:
+//   - tracked redactor, secret-slice, and matcher variables have exactly one unambiguous
+//     write from the approved source (any unapproved or ambiguous reassignment invalidates them);
+//   - every write to taskExcerptCapturer.redact — whether in a composite literal, a field
+//     assignment, or an address-take — uses an approved redactor or matcher.redactAll closure.
+func checkCapturerInitProvenance(body *ast.BlockStmt, info *types.Info, owner string, capturerType types.Type, redactFieldObj, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj types.Object) []guardFinding {
+	writeCount := map[types.Object]int{}
+	approvedRedactorWrites := map[types.Object]int{}
+	approvedSecretWrites := map[types.Object]int{}
+	approvedMatcherWrites := map[types.Object]int{}
+	matcherSource := map[types.Object]types.Object{}
+	unapprovedWrites := map[types.Object]int{}
+
+	// Pass 1: record every write to local variables; any non-approved or repeated write invalidates provenance.
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.AssignStmt:
-			if len(node.Rhs) == 1 {
-				if call, ok := unwrapParens(node.Rhs[0]).(*ast.CallExpr); ok {
-					switch {
-					case resolvesFunc(call.Fun, unboundedRedactorObj):
-						if obj := identObj(node.Lhs[0]); obj != nil {
-							redactors[obj] = true
-						}
-					case resolvesFunc(call.Fun, redactionValuesObj):
-						if obj := identObj(node.Lhs[0]); obj != nil {
-							secretSlices[obj] = true
-						}
-					case resolvesFunc(call.Fun, newSecretMatcherObj) && len(call.Args) == 1:
-						if argID, ok := unwrapParens(call.Args[0]).(*ast.Ident); ok && secretSlices[info.Uses[argID]] {
-							if obj := identObj(node.Lhs[0]); obj != nil {
-								matchers[obj] = true
+			for i, lhs := range node.Lhs {
+				obj := identObject(info, lhs)
+				if obj == nil {
+					continue
+				}
+				writeCount[obj]++
+				approved := false
+				if len(node.Rhs) == 1 && i == 0 {
+					if call, ok := unwrapParens(node.Rhs[0]).(*ast.CallExpr); ok {
+						switch {
+						case exprResolvesTo(info, call.Fun, unboundedRedactorObj):
+							approvedRedactorWrites[obj]++
+							approved = true
+						case exprResolvesTo(info, call.Fun, redactionValuesObj):
+							approvedSecretWrites[obj]++
+							approved = true
+						case exprResolvesTo(info, call.Fun, newSecretMatcherObj) && len(call.Args) == 1:
+							if src := identObject(info, call.Args[0]); src != nil {
+								approvedMatcherWrites[obj]++
+								matcherSource[obj] = src
+								approved = true
 							}
 						}
 					}
 				}
+				if !approved {
+					unapprovedWrites[obj]++
+				}
 			}
+		case *ast.UnaryExpr:
+			if node.Op == token.AND {
+				if obj := identObject(info, node.X); obj != nil {
+					unapprovedWrites[obj]++
+				}
+			}
+		}
+		return true
+	})
+
+	trustedRedactor := func(obj types.Object) bool {
+		return obj != nil && writeCount[obj] == 1 && approvedRedactorWrites[obj] == 1 && unapprovedWrites[obj] == 0
+	}
+	trustedSecrets := func(obj types.Object) bool {
+		return obj != nil && writeCount[obj] == 1 && approvedSecretWrites[obj] == 1 && unapprovedWrites[obj] == 0
+	}
+	trustedMatcher := func(obj types.Object) bool {
+		return obj != nil && writeCount[obj] == 1 && approvedMatcherWrites[obj] == 1 && unapprovedWrites[obj] == 0 && trustedSecrets(matcherSource[obj])
+	}
+
+	isApprovedRedactExpr := func(expr ast.Expr) bool {
+		switch rv := unwrapParens(expr).(type) {
+		case *ast.Ident:
+			return trustedRedactor(info.Uses[rv])
+		case *ast.FuncLit:
+			if rv.Body == nil || len(rv.Body.List) != 1 {
+				return false
+			}
+			ret, ok := rv.Body.List[0].(*ast.ReturnStmt)
+			if !ok || len(ret.Results) != 1 {
+				return false
+			}
+			call, ok := unwrapParens(ret.Results[0]).(*ast.CallExpr)
+			if !ok || !exprResolvesTo(info, call.Fun, redactAllObj) {
+				return false
+			}
+			sel, ok := unwrapParens(call.Fun).(*ast.SelectorExpr)
+			return ok && trustedMatcher(identObject(info, sel.X))
+		default:
+			return false
+		}
+	}
+
+	// Pass 2: enforce approved provenance on composite literals, field assignments, and address-takes.
+	const repl = "acquire redaction through Controller.unboundedRedactor or newSecretMatcher(c.redactionValues(ctx)) without reassignment"
+	var findings []guardFinding
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch node := n.(type) {
 		case *ast.CompositeLit:
 			if !types.Identical(info.TypeOf(node), capturerType) || len(node.Elts) == 0 {
 				return true
@@ -1345,41 +1372,43 @@ func checkCapturerInitProvenance(body *ast.BlockStmt, info *types.Info, owner st
 						pos:         elem.Pos(),
 						owner:       owner,
 						message:     "unkeyed taskExcerptCapturer literal obscures redact provenance",
-						replacement: "construct taskExcerptCapturer with keyed redact from unboundedRedactor or newSecretMatcher(redactionValues)",
+						replacement: repl,
 					})
 					return true
 				}
 				if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "redact" {
-					redactVal = unwrapParens(kv.Value)
+					redactVal = kv.Value
 				}
 			}
-			if redactVal == nil {
-				return true
-			}
-			approved := false
-			switch rv := redactVal.(type) {
-			case *ast.Ident:
-				approved = redactors[info.Uses[rv]]
-			case *ast.FuncLit:
-				// Single-statement return calling matcher.redactAll(...) on an approved secretMatcher.
-				if rv.Body != nil && len(rv.Body.List) == 1 {
-					if ret, ok := rv.Body.List[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
-						if call, ok := unwrapParens(ret.Results[0]).(*ast.CallExpr); ok && resolvesFunc(call.Fun, redactAllObj) {
-							if sel, ok := unwrapParens(call.Fun).(*ast.SelectorExpr); ok {
-								if recvID, ok := unwrapParens(sel.X).(*ast.Ident); ok && matchers[info.Uses[recvID]] {
-									approved = true
-								}
-							}
-						}
-					}
-				}
-			}
-			if !approved {
+			if redactVal != nil && !isApprovedRedactExpr(redactVal) {
 				findings = append(findings, guardFinding{
 					pos:         redactVal.Pos(),
 					owner:       owner,
-					message:     "taskExcerptCapturer.redact is not acquired from Controller.unboundedRedactor or newSecretMatcher(Controller.redactionValues)",
-					replacement: "acquire redaction through Controller.unboundedRedactor or newSecretMatcher(c.redactionValues(ctx))",
+					message:     "taskExcerptCapturer.redact literal value is not an unambiguous approved redactor",
+					replacement: repl,
+				})
+			}
+		case *ast.AssignStmt:
+			for i, lhs := range node.Lhs {
+				if !selectsFieldObj(lhs, info, redactFieldObj) {
+					continue
+				}
+				if len(node.Lhs) != len(node.Rhs) || !isApprovedRedactExpr(node.Rhs[i]) {
+					findings = append(findings, guardFinding{
+						pos:         lhs.Pos(),
+						owner:       owner,
+						message:     "taskExcerptCapturer.redact field assignment is not an unambiguous approved redactor",
+						replacement: repl,
+					})
+				}
+			}
+		case *ast.UnaryExpr:
+			if node.Op == token.AND && selectsFieldObj(node.X, info, redactFieldObj) {
+				findings = append(findings, guardFinding{
+					pos:         node.Pos(),
+					owner:       owner,
+					message:     "address taken of taskExcerptCapturer.redact obscures provenance",
+					replacement: repl,
 				})
 			}
 		}
@@ -1409,25 +1438,21 @@ func checkSuppressCommandOutput(files []*ast.File, info *types.Info, pkgPath str
 				switch node := n.(type) {
 				case *ast.AssignStmt:
 					for i, lhs := range node.Lhs {
-						if selectsFieldObj(lhs, info, excerptFieldObj) {
-							if len(node.Lhs) != len(node.Rhs) || !isZeroValue(node.Rhs[i], excerptType) {
-								findings = append(findings, guardFinding{
-									pos:         lhs.Pos(),
-									owner:       owner,
-									message:     "suppressCommandOutput writes non-zero jobs.Outcome.Excerpt",
-									replacement: "assign zero value reason.CommandExcerpt{} only",
-								})
-							}
+						if selectsFieldObj(lhs, info, excerptFieldObj) && (len(node.Lhs) != len(node.Rhs) || !isZeroValue(node.Rhs[i], excerptType)) {
+							findings = append(findings, guardFinding{
+								pos:         lhs.Pos(),
+								owner:       owner,
+								message:     "suppressCommandOutput writes non-zero jobs.Outcome.Excerpt",
+								replacement: "assign zero value reason.CommandExcerpt{} only",
+							})
 						}
-						if selectsFieldObj(lhs, info, refusalFieldObj) {
-							if len(node.Lhs) != len(node.Rhs) || !isZeroValue(node.Rhs[i], reasonType) {
-								findings = append(findings, guardFinding{
-									pos:         lhs.Pos(),
-									owner:       owner,
-									message:     "suppressCommandOutput writes non-zero jobs.Outcome.Refusal",
-									replacement: "assign zero value reason.Reason{} only (never derive Refusal from command output)",
-								})
-							}
+						if selectsFieldObj(lhs, info, refusalFieldObj) && (len(node.Lhs) != len(node.Rhs) || !isZeroValue(node.Rhs[i], reasonType)) {
+							findings = append(findings, guardFinding{
+								pos:         lhs.Pos(),
+								owner:       owner,
+								message:     "suppressCommandOutput writes non-zero jobs.Outcome.Refusal",
+								replacement: "assign zero value reason.Reason{} only (never derive Refusal from command output)",
+							})
 						}
 					}
 				case *ast.CompositeLit:
@@ -1485,7 +1510,7 @@ func checkSuppressCommandOutput(files []*ast.File, info *types.Info, pkgPath str
 
 // rolloutErrorTextChecks inspects the rollout classification entry points and every
 // package-local helper they call, rejecting any call that turns an error into a string
-// (any .Error() method, fmt.Sprint*, or fmt.Append*).
+// (any .Error() method, fmt.Sprint*, fmt.Append*, or fmt.Fprint*).
 func rolloutErrorTextChecks(files []*ast.File, info *types.Info, pkgPath string, entryDecls map[string]bool) []guardFinding {
 	stringType := types.Universe.Lookup("string").Type()
 	funcDeclsByObj := map[types.Object]*ast.FuncDecl{}
@@ -1514,15 +1539,9 @@ func rolloutErrorTextChecks(files []*ast.File, info *types.Info, pkgPath string,
 	}
 
 	fmtStringFuncs := map[string]bool{
-		"Sprint":   true,
-		"Sprintf":  true,
-		"Sprintln": true,
-		"Append":   true,
-		"Appendf":  true,
-		"Appendln": true,
-		"Fprint":   true,
-		"Fprintf":  true,
-		"Fprintln": true,
+		"Sprint": true, "Sprintf": true, "Sprintln": true,
+		"Append": true, "Appendf": true, "Appendln": true,
+		"Fprint": true, "Fprintf": true, "Fprintln": true,
 	}
 
 	var findings []guardFinding
@@ -1590,24 +1609,18 @@ func extractProductionOperationKinds(files []*ast.File, info *types.Info, pkgPat
 			return "", false
 		}
 		s := constant.StringVal(val)
-		if s == "" {
-			return "", false
-		}
-		return s, true
+		return s, s != ""
 	}
 	for _, file := range files {
 		for _, decl := range file.Decls {
-			owner := declOwnerName(pkgPath, decl)
-			switch owner {
+			switch declOwnerName(pkgPath, decl) {
 			case "kedgr/internal/deploy.Request.admissionKind":
 				ast.Inspect(decl, func(n ast.Node) bool {
-					ret, ok := n.(*ast.ReturnStmt)
-					if !ok {
-						return true
-					}
-					for _, r := range ret.Results {
-						if s, ok := constString(r); ok {
-							kinds[s] = true
+					if ret, ok := n.(*ast.ReturnStmt); ok {
+						for _, r := range ret.Results {
+							if s, ok := constString(r); ok {
+								kinds[s] = true
+							}
 						}
 					}
 					return true
@@ -1623,13 +1636,11 @@ func extractProductionOperationKinds(files []*ast.File, info *types.Info, pkgPat
 						return true
 					}
 					for _, stmt := range sw.Body.List {
-						cc, ok := stmt.(*ast.CaseClause)
-						if !ok {
-							continue
-						}
-						for _, expr := range cc.List {
-							if s, ok := constString(expr); ok {
-								kinds[s] = true
+						if cc, ok := stmt.(*ast.CaseClause); ok {
+							for _, expr := range cc.List {
+								if s, ok := constString(expr); ok {
+									kinds[s] = true
+								}
 							}
 						}
 					}
@@ -1671,10 +1682,7 @@ func checkSourceFixture(t *testing.T, loaded map[string]*packages.Package, pkgPa
 		Uses:       map[*ast.Ident]types.Object{},
 		Selections: map[*ast.SelectorExpr]*types.Selection{},
 	}
-	conf := types.Config{
-		Importer: guardImporter(loaded),
-	}
-	pkg, err := conf.Check(pkgPath, fset, []*ast.File{file}, info)
+	pkg, err := (&types.Config{Importer: guardImporter(loaded)}).Check(pkgPath, fset, []*ast.File{file}, info)
 	return fset, []*ast.File{file}, info, pkg, err
 }
 
@@ -1724,14 +1732,7 @@ func checkPackageFixture(t *testing.T, loaded map[string]*packages.Package, pkgP
 		var kept []ast.Decl
 		changed := false
 		for _, d := range f.Decls {
-			drop := false
-			for _, target := range replaceDecls {
-				if declMatchesTarget(pkgPath, d, target) {
-					drop = true
-					break
-				}
-			}
-			if drop {
+			if slices.ContainsFunc(replaceDecls, func(target string) bool { return declMatchesTarget(pkgPath, d, target) }) {
 				changed = true
 				continue
 			}
@@ -1854,6 +1855,89 @@ func operationEventAllowedFields(deployPkg, statePkg, reasonPkg *packages.Packag
 	}
 }
 
+func evidenceOwnershipSpec(t *testing.T, reasonScope, deployScope *types.Scope, deployTypes *types.Package) (map[types.Object]string, map[string]map[string]bool, map[string]string) {
+	t.Helper()
+	lookupMethod := func(typ types.Type, name string) types.Object {
+		obj, _, _ := types.LookupFieldOrMethod(typ, false, deployTypes, name)
+		if obj == nil {
+			t.Fatalf("method %s not found on %s", name, typ)
+		}
+		return obj
+	}
+	ctrlPtr := types.NewPointer(deployScope.Lookup("Controller").Type())
+	capturerType := deployScope.Lookup("taskExcerptCapturer").Type()
+
+	targets := map[types.Object]string{
+		reasonScope.Lookup("CaptureTaskExcerpt"):        "reason.CaptureTaskExcerpt",
+		reasonScope.Lookup("CaptureCommandExcerpt"):     "reason.CaptureCommandExcerpt",
+		reasonScope.Lookup("CommandRefusal"):            "reason.CommandRefusal",
+		lookupMethod(ctrlPtr, "captureTaskExcerpt"):     "Controller.captureTaskExcerpt",
+		lookupMethod(capturerType, "capture"):           "taskExcerptCapturer.capture",
+		lookupMethod(ctrlPtr, "newTaskExcerptCapturer"): "Controller.newTaskExcerptCapturer",
+		lookupMethod(ctrlPtr, "captureRole"):            "Controller.captureRole",
+		lookupMethod(ctrlPtr, "captureCommandTail"):     "Controller.captureCommandTail",
+		lookupMethod(ctrlPtr, "lastLines"):              "Controller.lastLines",
+		lookupMethod(ctrlPtr, "jobOutput"):              "Controller.jobOutput",
+		deployScope.Lookup("commandRefusal"):            "deploy.commandRefusal",
+		deployScope.Lookup("refusedRun"):                "deploy.refusedRun",
+		deployScope.Lookup("commandReason"):             "deploy.commandReason",
+	}
+	allowed := map[string]map[string]bool{
+		"reason.CaptureTaskExcerpt":         {"kedgr/internal/deploy.taskExcerptCapturer.capture": true},
+		"reason.CaptureCommandExcerpt":      {"kedgr/internal/deploy.Controller.captureCommandTail": true},
+		"reason.CommandRefusal":             {"kedgr/internal/deploy.commandReason": true},
+		"Controller.captureTaskExcerpt":     {},
+		"taskExcerptCapturer.capture":       {"kedgr/internal/deploy.Controller.captureTaskExcerpt": true, "kedgr/internal/deploy.Controller.captureRole": true},
+		"Controller.newTaskExcerptCapturer": {"kedgr/internal/deploy.Controller.captureTaskExcerpt": true},
+		"Controller.captureRole":            {"kedgr/internal/deploy.Controller.captureRollout": true},
+		"Controller.captureCommandTail":     {"kedgr/internal/deploy.Controller.lastLines": true},
+		"Controller.lastLines":              {"kedgr/internal/deploy.Controller.jobOutput": true, "kedgr/internal/deploy.Controller.runImageCommand": true, "kedgr/internal/deploy.Controller.runComposeCommand": true},
+		"Controller.jobOutput":              {"kedgr/internal/deploy.Controller.runImageCommand": true},
+		"deploy.commandRefusal":             {"kedgr/internal/deploy.refusedRun": true, "kedgr/internal/deploy.Controller.RunCommand": true, "kedgr/internal/deploy.Controller.runImageCommand": true, "kedgr/internal/deploy.Controller.runComposeCommand": true},
+		"deploy.refusedRun":                 {"kedgr/internal/deploy.Controller.runImageCommand": true, "kedgr/internal/deploy.Controller.runComposeCommand": true},
+		"deploy.commandReason":              {"kedgr/internal/deploy.Controller.runRestoreCommand": true},
+	}
+	replacements := map[string]string{
+		"reason.CaptureTaskExcerpt":         "deploy.taskExcerptCapturer.capture",
+		"reason.CaptureCommandExcerpt":      "deploy.Controller.captureCommandTail",
+		"reason.CommandRefusal":             "deploy.commandReason",
+		"Controller.captureTaskExcerpt":     "reviewed task capture in diagnostics.go",
+		"taskExcerptCapturer.capture":       "reviewed task capture in diagnostics.go",
+		"Controller.newTaskExcerptCapturer": "deploy.Controller.captureTaskExcerpt",
+		"Controller.captureRole":            "deploy.Controller.captureRollout",
+		"Controller.captureCommandTail":     "deploy.Controller.lastLines",
+		"Controller.lastLines":              "reviewed command capture in jobrun.go",
+		"Controller.jobOutput":              "deploy.Controller.runImageCommand",
+		"deploy.commandRefusal":             "reviewed command producers in jobrun.go",
+		"deploy.refusedRun":                 "reviewed command producers in jobrun.go",
+		"deploy.commandReason":              "deploy.Controller.runRestoreCommand",
+	}
+	return targets, allowed, replacements
+}
+
+func runCaptureProvenanceForPkg(t *testing.T, files []*ast.File, info *types.Info, pkg *types.Package, reasonScope *types.Scope) []guardFinding {
+	t.Helper()
+	lookup := func(typ types.Type, name string) types.Object {
+		obj, _, _ := types.LookupFieldOrMethod(typ, false, pkg, name)
+		if obj == nil {
+			t.Fatalf("method %s not found on %s", name, typ)
+		}
+		return obj
+	}
+	ctrlPtr := types.NewPointer(pkg.Scope().Lookup("Controller").Type())
+	capturerType := pkg.Scope().Lookup("taskExcerptCapturer").Type()
+	matcherPtr := types.NewPointer(pkg.Scope().Lookup("secretMatcher").Type())
+	return checkCaptureProvenance(files, info, "kedgr/internal/deploy",
+		reasonScope.Lookup("CaptureCommandExcerpt"),
+		reasonScope.Lookup("CaptureTaskExcerpt"),
+		lookup(ctrlPtr, "unboundedRedactor"),
+		lookup(ctrlPtr, "redactionValues"),
+		pkg.Scope().Lookup("newSecretMatcher"),
+		lookup(matcherPtr, "redactAll"),
+		capturerType,
+	)
+}
+
 // TestPublicFailurePathsAreTyped verifies rules 1, 2, 5 and 9 across the real production packages.
 func TestPublicFailurePathsAreTyped(t *testing.T) {
 	loaded := loadGuardPackages(t)
@@ -1889,23 +1973,12 @@ func TestPublicFailurePathsAreTyped(t *testing.T) {
 	// Rule 2: only approved transitions write Outcome.State="failed", Outcome.Public, or OperationEvent.Public
 	// across the entire module kedgr/... (excluding tests and third_party).
 	t.Run("rule 2 approved state and payload writers", func(t *testing.T) {
-		approvedOutcomePublic := map[string]bool{
-			"kedgr/internal/deploy.failedOutcomeAt":            true,
-			"kedgr/internal/deploy.withEvidence":               true,
-			"kedgr/internal/deploy.recoveryOutcome":            true,
-			"kedgr/internal/deploy.interruptedOutcome":         true,
-			"kedgr/internal/deploy.conclude":                   true,
-			"kedgr/internal/deploy.Controller.ResolveRecovery": true,
-		}
-		approvedEventPublic := map[string]bool{
-			"kedgr/internal/deploy.Controller.reportEnd": true,
-		}
 		for _, pkgPath := range slices.Sorted(maps.Keys(loaded)) {
 			pkg := loaded[pkgPath]
-			for _, f := range fieldWrites(pkg.Syntax, pkg.TypesInfo, pkgPath, outcomeType, "Public", approvedOutcomePublic, "failedAt, failedOutcomeAt, withEvidence, recoveryOutcome, or interruptedOutcome") {
+			for _, f := range fieldWrites(pkg.Syntax, pkg.TypesInfo, pkgPath, outcomeType, "Public", approvedOutcomePublicWriters, "failedAt, failedOutcomeAt, withEvidence, recoveryOutcome, or interruptedOutcome") {
 				t.Error(f.format(pkg.Fset))
 			}
-			for _, f := range fieldWrites(pkg.Syntax, pkg.TypesInfo, pkgPath, eventType, "Public", approvedEventPublic, "Controller.reportEnd") {
+			for _, f := range fieldWrites(pkg.Syntax, pkg.TypesInfo, pkgPath, eventType, "Public", approvedEventPublicWriters, "Controller.reportEnd") {
 				t.Error(f.format(pkg.Fset))
 			}
 		}
@@ -1944,7 +2017,6 @@ func TestPublicFailurePathsAreTyped(t *testing.T) {
 				if err == nil || err.Error() != "failed typed outcome requires an explanation" {
 					t.Fatalf("Finish(%s, zero explanation) err = %v, want \"failed typed outcome requires an explanation\"", kind, err)
 				}
-				// Valid control: the same admitted operation succeeds with a typed explanation.
 				if err := s.Finish(ctx, op.ID, state.Outcome{State: "failed", Public: validFailed}); err != nil {
 					t.Fatalf("Finish(%s, valid failed control) unexpected error: %v", kind, err)
 				}
@@ -1977,19 +2049,16 @@ func TestPublicFailurePathsAreTyped(t *testing.T) {
 		if sig.Results().Len() != 1 || !types.Identical(sig.Results().At(0).Type(), reasonType) {
 			t.Errorf("rolloutFallback result = %s, want %s", sig.Results(), reasonType)
 		}
-		checked := map[string]bool{
-			"kedgr/internal/deploy.rolloutFallback":            true,
-			"kedgr/internal/deploy.finalRolloutFailure.Reason": true,
-		}
-		for _, f := range rolloutErrorTextChecks(deployPkg.Syntax, deployPkg.TypesInfo, deployPkg.PkgPath, checked) {
+		for _, f := range rolloutErrorTextChecks(deployPkg.Syntax, deployPkg.TypesInfo, deployPkg.PkgPath, rolloutClassificationEntries) {
 			t.Error(f.format(deployPkg.Fset))
 		}
 	})
 }
 
 // TestPublicFailureGuardDetectsBypasses runs compiling structural bypass fixtures through the
-// exact production rule evaluators (rules 1, 2, 3, 5, 9), plus compiler-contract assertions
-// for impossible conversions where Go's type system already forbids the bypass.
+// exact production rule evaluators (rules 1, 2, 3, 5, 9), asserting the complete finding set
+// (position, message, and replacement) for every fixture, plus supplementary compiler-contract
+// checks with exact conversion errors for impossible conversions.
 func TestPublicFailureGuardDetectsBypasses(t *testing.T) {
 	loaded := loadGuardPackages(t)
 	reasonPkg := loaded["kedgr/internal/reason"]
@@ -2003,54 +2072,36 @@ func TestPublicFailureGuardDetectsBypasses(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Compiler-contract checks: verify exact Go type-checker rejection messages (not "any error")
-	// for impossible conversions that the real API already makes uncompilable.
+	// Supplementary compiler-contract checks with exact conversion error strings.
 	for _, tc := range []struct {
 		name        string
 		src         string
 		wantErrText string
 	}{
 		{
-			name: "plain string",
-			src: `package bypass
-import "kedgr/internal/deploy"
-func bad() deploy.Refusal { return "secret LATE_DB is not set" }
-`,
-			wantErrText: "cannot use",
+			name:        "plain string",
+			src:         "package bypass\nimport \"kedgr/internal/deploy\"\nfunc bad() deploy.Refusal { return \"secret LATE_DB is not set\" }\n",
+			wantErrText: `cannot use "secret LATE_DB is not set" (untyped string constant) as deploy.Refusal value in return statement`,
 		},
 		{
-			name: "named string",
-			src: `package bypass
-import "kedgr/internal/deploy"
-type myRefusal string
-func bad(s myRefusal) deploy.Refusal { return deploy.Refusal(s) }
-`,
-			wantErrText: "cannot convert",
+			name:        "named string",
+			src:         "package bypass\nimport \"kedgr/internal/deploy\"\ntype myRefusal string\nfunc bad(s myRefusal) deploy.Refusal { return deploy.Refusal(s) }\n",
+			wantErrText: `cannot convert s (variable of string type myRefusal) to type deploy.Refusal`,
 		},
 		{
-			name: "helper returning a string",
-			src: `package bypass
-import "kedgr/internal/reason"
-func helper() string { return "image pull failed" }
-func bad() reason.Reason { return reason.Reason(helper()) }
-`,
-			wantErrText: "cannot convert",
+			name:        "helper returning a string",
+			src:         "package bypass\nimport \"kedgr/internal/reason\"\nfunc helper() string { return \"image pull failed\" }\nfunc bad() reason.Reason { return reason.Reason(helper()) }\n",
+			wantErrText: `cannot convert helper() (value of type string) to type reason.Reason`,
 		},
 		{
-			name: "err.Error() as reason",
-			src: `package bypass
-import "kedgr/internal/reason"
-func bad(err error) reason.Reason { return err.Error() }
-`,
-			wantErrText: "cannot use",
+			name:        "err.Error() as reason",
+			src:         "package bypass\nimport \"kedgr/internal/reason\"\nfunc bad(err error) reason.Reason { return err.Error() }\n",
+			wantErrText: `cannot use err.Error() (value of type string) as reason.Reason value in return statement`,
 		},
 		{
-			name: "deleted raw string fields on state.Outcome",
-			src: `package bypass
-import "kedgr/internal/state"
-func bad() state.Outcome { return state.Outcome{State: "failed", Err: "image pull failed"} }
-`,
-			wantErrText: "unknown field Err in struct literal of type",
+			name:        "deleted raw string fields on state.Outcome",
+			src:         "package bypass\nimport \"kedgr/internal/state\"\nfunc bad() state.Outcome { return state.Outcome{State: \"failed\", Err: \"image pull failed\"} }\n",
+			wantErrText: `unknown field Err in struct literal of type state.Outcome`,
 		},
 	} {
 		t.Run("compiler_contract/"+tc.name, func(t *testing.T) {
@@ -2087,15 +2138,10 @@ type Outcome struct {
 		allowed["Release"] = types.NewPointer(pkg.Scope().Lookup("Release").Type())
 		allowed["Settings"] = types.NewPointer(pkg.Scope().Lookup("Settings").Type())
 		findings := checkStructAllowedFields(mutOutcome, "state.Outcome", allowed, false, "Public reason.Record")
-		if len(findings) != 2 {
-			t.Fatalf("expected 2 findings for Explanation and Note, got %d (%v)", len(findings), findings)
-		}
-		for _, f := range findings {
-			msg := f.format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "Public reason.Record") {
-				t.Errorf("unexpected finding %q", msg)
-			}
-		}
+		assertFindingsExact(t, fset, "rule1_renamed_fields", findings, []expectedFinding{
+			{posSubstr: "fixture.go:15:", msgSubstr: "Explanation (string)", replacementSubstr: "Public reason.Record"},
+			{posSubstr: "fixture.go:16:", msgSubstr: "Note (kedgr/internal/state.freeText)", replacementSubstr: "Public reason.Record"},
+		})
 	})
 
 	t.Run("guard/rule1_string_Refusal_and_string_failedAt", func(t *testing.T) {
@@ -2117,23 +2163,17 @@ func interruptedOutcome(category reason.Reason, out state.Outcome) state.Outcome
 			t.Fatalf("typecheck: %v", err)
 		}
 		findings := checkFailureSignatures(pkg.Scope(), outcomeType, reasonType)
-		if len(findings) != 2 {
-			t.Fatalf("expected 2 signature findings (Refusal + failedAt), got %d", len(findings))
-		}
-		for _, f := range findings {
-			msg := f.format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "reason.Reason") {
-				t.Errorf("unexpected finding %q", msg)
-			}
-		}
+		assertFindingsExact(t, fset, "rule1_signatures", findings, []expectedFinding{
+			{posSubstr: "fixture.go:7:", msgSubstr: "deploy.Refusal must alias reason.Reason", replacementSubstr: "type Refusal = reason.Reason"},
+			{posSubstr: "fixture.go:8:", msgSubstr: "deploy.failedAt param 1 has type string", replacementSubstr: "concrete reason.Reason parameter"},
+		})
 	})
 
-	// Rule 2 & 3 compiling bypass fixtures in external package (exact production evaluators).
+	// Rule 2 & 3 compiling bypass fixtures in external package (exact production evaluators, full finding-set assertions).
 	for _, tc := range []struct {
-		name            string
-		src             string
-		wantFindings    int
-		wantReplacement string
+		name string
+		src  string
+		want []expectedFinding
 	}{
 		{
 			name: "alias writing Outcome.State and Outcome.Public",
@@ -2150,8 +2190,10 @@ func bad() aliasedOutcome {
 	return o
 }
 `,
-			wantFindings:    2,
-			wantReplacement: "failedAt",
+			want: []expectedFinding{
+				{posSubstr: "fixture.go:9:", msgSubstr: "direct failed state write", replacementSubstr: "failedAt or failedOutcomeAt"},
+				{posSubstr: "fixture.go:10:", msgSubstr: "assignment writes", replacementSubstr: "failedAt, failedOutcomeAt"},
+			},
 		},
 		{
 			name: "pointer alias writing Outcome.State and Outcome.Public",
@@ -2166,8 +2208,10 @@ func bad(p outcomePtr) {
 	p.Public = reason.RecordOf(reason.Fixed(reason.OperationFailed), reason.Fixed(reason.DeployPlan))
 }
 `,
-			wantFindings:    2,
-			wantReplacement: "failedAt",
+			want: []expectedFinding{
+				{posSubstr: "fixture.go:8:", msgSubstr: "direct failed state write", replacementSubstr: "failedAt or failedOutcomeAt"},
+				{posSubstr: "fixture.go:9:", msgSubstr: "assignment writes", replacementSubstr: "failedAt, failedOutcomeAt"},
+			},
 		},
 		{
 			name: "promoted embedded field writing Outcome.State and Outcome.Public",
@@ -2184,8 +2228,10 @@ func bad() wrapper {
 	return w
 }
 `,
-			wantFindings:    2,
-			wantReplacement: "failedAt",
+			want: []expectedFinding{
+				{posSubstr: "fixture.go:9:", msgSubstr: "direct failed state write", replacementSubstr: "failedAt or failedOutcomeAt"},
+				{posSubstr: "fixture.go:10:", msgSubstr: "assignment writes", replacementSubstr: "failedAt, failedOutcomeAt"},
+			},
 		},
 		{
 			name: "raw field mutation via parenthesized pointer address",
@@ -2199,8 +2245,9 @@ func bad(o *state.Outcome) {
 	*p = reason.RecordOf(reason.Fixed(reason.OperationFailed), reason.Fixed(reason.DeployPlan))
 }
 `,
-			wantFindings:    1,
-			wantReplacement: "failedAt",
+			want: []expectedFinding{
+				{posSubstr: "fixture.go:7:", msgSubstr: "address taken of", replacementSubstr: "failedAt, failedOutcomeAt"},
+			},
 		},
 		{
 			name: "bare failure literal",
@@ -2208,8 +2255,9 @@ func bad(o *state.Outcome) {
 import "kedgr/internal/state"
 func bad() state.Outcome { return state.Outcome{State: "failed"} }
 `,
-			wantFindings:    1,
-			wantReplacement: "failedAt",
+			want: []expectedFinding{
+				{posSubstr: "fixture.go:3:", msgSubstr: "direct failed state write", replacementSubstr: "failedAt or failedOutcomeAt"},
+			},
 		},
 		{
 			name: "forbidden legacy PublicMessage call",
@@ -2217,8 +2265,9 @@ func bad() state.Outcome { return state.Outcome{State: "failed"} }
 import "kedgr/internal/deploy"
 func bad(s string) bool { return deploy.PublicMessage(s) }
 `,
-			wantFindings:    1,
-			wantReplacement: "typed reason.Reason constructors",
+			want: []expectedFinding{
+				{posSubstr: "fixture.go:3:", msgSubstr: "deploy.PublicMessage", replacementSubstr: "typed reason.Reason constructors"},
+			},
 		},
 		{
 			name: "forbidden reason.Restore call",
@@ -2228,8 +2277,9 @@ func bad() (reason.Record, error) {
 	return reason.Restore(reason.OperationFailed, reason.DeployPlan, "operation failed", "deploy failed before the rollout: deployment plan", "")
 }
 `,
-			wantFindings:    1,
-			wantReplacement: "state.decodeOperationReason",
+			want: []expectedFinding{
+				{posSubstr: "fixture.go:4:", msgSubstr: "reason.Restore", replacementSubstr: "state.decodeOperationReason"},
+			},
 		},
 		{
 			name: "zero reason via Outcome.Public composite literal",
@@ -2242,8 +2292,9 @@ func bad() state.Outcome {
 	return state.Outcome{Public: reason.RecordOf(reason.Fixed(reason.DeployPreflightFailed), reason.Reason{})}
 }
 `,
-			wantFindings:    1,
-			wantReplacement: "failedAt",
+			want: []expectedFinding{
+				{posSubstr: "fixture.go:7:", msgSubstr: "composite literal writes", replacementSubstr: "failedAt, failedOutcomeAt"},
+			},
 		},
 		{
 			name: "valid typed construction (positive)",
@@ -2256,7 +2307,7 @@ func good(secret string) (reason.Reason, state.Outcome) {
 	return reason.MissingSecret(secret), state.Outcome{State: "succeeded"}
 }
 `,
-			wantFindings: 0,
+			want: nil,
 		},
 	} {
 		t.Run("guard/"+tc.name, func(t *testing.T) {
@@ -2274,47 +2325,38 @@ func good(secret string) (reason.Reason, state.Outcome) {
 				})
 			}
 			findings = append(findings, fieldWrites(files, info, "kedgr/internal/bypass", outcomeType, "Public", nil, "failedAt, failedOutcomeAt, withEvidence, recoveryOutcome, or interruptedOutcome")...)
-			legacyFound, _ := objectRefs(files, info, "kedgr/internal/bypass", legacyTargets, map[string]map[string]bool{}, legacyReplacements)
+			legacyFound, _ := checkRefOwnership(walkTargetRefs(files, info, "kedgr/internal/bypass", legacyTargets), map[string]map[string]bool{}, legacyReplacements)
 			findings = append(findings, legacyFound...)
-
-			if len(findings) != tc.wantFindings {
-				var formatted []string
-				for _, f := range findings {
-					formatted = append(formatted, f.format(fset))
-				}
-				t.Fatalf("fixture %q: got %d findings (%v), want %d", tc.name, len(findings), formatted, tc.wantFindings)
-			}
-			if tc.wantFindings > 0 {
-				msg := findings[0].format(fset)
-				if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, tc.wantReplacement) {
-					t.Errorf("finding %q missing position or allowed replacement %q", msg, tc.wantReplacement)
-				}
-			}
+			assertFindingsExact(t, fset, tc.name, findings, tc.want)
 		})
 	}
 
-	// Rule 3 compiling bypasses inside real package deploy: direct recogniser, map, and legacySafeReason access.
+	// Rule 3 compiling bypasses inside real package deploy: direct recogniser, map, legacySafeReason,
+	// and unauthorized OperationMessages access.
 	for _, tc := range []struct {
 		name string
 		src  string
+		want expectedFinding
 	}{
 		{
 			name: "direct historical recogniser access",
-			src: `package deploy
-func sneakRecogniser(err error) bool { return secretMessage.MatchString(err.Error()) }
-`,
+			src:  "package deploy\nfunc sneakRecogniser(err error) bool { return secretMessage.MatchString(err.Error()) }\n",
+			want: expectedFinding{posSubstr: "fixture.go:2:", msgSubstr: "deploy.secretMessage", replacementSubstr: "OperationMessages"},
 		},
 		{
 			name: "direct historical vocabulary map access",
-			src: `package deploy
-func sneakMap(err error) bool { _, ok := legacySafeOperationErrors[err.Error()]; return ok }
-`,
+			src:  "package deploy\nfunc sneakMap(err error) bool { _, ok := legacySafeOperationErrors[err.Error()]; return ok }\n",
+			want: expectedFinding{posSubstr: "fixture.go:2:", msgSubstr: "deploy.legacySafeOperationErrors", replacementSubstr: "OperationMessages"},
 		},
 		{
 			name: "direct legacySafeReason call",
-			src: `package deploy
-func sneakSafeReason(err error) string { return legacySafeReason(err.Error()) }
-`,
+			src:  "package deploy\nfunc sneakSafeReason(err error) string { return legacySafeReason(err.Error()) }\n",
+			want: expectedFinding{posSubstr: "fixture.go:2:", msgSubstr: "deploy.legacySafeReason", replacementSubstr: "OperationMessages"},
+		},
+		{
+			name: "unauthorized OperationMessages call",
+			src:  "package deploy\nimport \"kedgr/internal/state\"\nfunc sneakProject(err error) string { cat, _ := OperationMessages(state.Operation{Err: err.Error()}); return cat }\n",
+			want: expectedFinding{posSubstr: "fixture.go:3:", msgSubstr: "deploy.OperationMessages", replacementSubstr: "OperationEvent.Messages or agent.operationMessages"},
 		},
 	} {
 		t.Run("guard/rule3_"+tc.name, func(t *testing.T) {
@@ -2323,14 +2365,8 @@ func sneakSafeReason(err error) string { return legacySafeReason(err.Error()) }
 			if err != nil {
 				t.Fatal(err)
 			}
-			findings, _ := objectRefs([]*ast.File{extra}, info, "kedgr/internal/deploy", targets, allowed, replacements)
-			if len(findings) != 1 {
-				t.Fatalf("fixture %q: got %d findings, want 1", tc.name, len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "OperationMessages") {
-				t.Errorf("unexpected finding %q", msg)
-			}
+			findings, _ := checkRefOwnership(walkTargetRefs([]*ast.File{extra}, info, "kedgr/internal/deploy", targets), allowed, replacements)
+			assertFindingsExact(t, fset, tc.name, findings, []expectedFinding{tc.want})
 		})
 	}
 
@@ -2356,20 +2392,11 @@ func classifyRolloutText(cause error) reason.Reason {
 }
 `
 		fset, files, _, info, _ := checkPackageFixture(t, loaded, "kedgr/internal/deploy", []string{"kedgr/internal/deploy.rolloutFallback"}, src)
-		checked := map[string]bool{
-			"kedgr/internal/deploy.rolloutFallback":            true,
-			"kedgr/internal/deploy.finalRolloutFailure.Reason": true,
-		}
-		findings := rolloutErrorTextChecks(files, info, "kedgr/internal/deploy", checked)
-		if len(findings) != 2 {
-			t.Fatalf("expected 2 findings (fmt.Sprint + helper Error()), got %d (%v)", len(findings), findings)
-		}
-		for _, f := range findings {
-			msg := f.format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "errors.Is") {
-				t.Errorf("unexpected finding %q", msg)
-			}
-		}
+		findings := rolloutErrorTextChecks(files, info, "kedgr/internal/deploy", rolloutClassificationEntries)
+		assertFindingsExact(t, fset, "rule9_rolloutFallback", findings, []expectedFinding{
+			{posSubstr: "fixture.go:7:", msgSubstr: "fmt.Sprint", replacementSubstr: "errors.Is"},
+			{posSubstr: "fixture.go:13:", msgSubstr: "Error() text", replacementSubstr: "errors.Is"},
+		})
 	})
 
 	t.Run("guard/rule9_finalRolloutFailure_with_error_field", func(t *testing.T) {
@@ -2389,13 +2416,9 @@ func makeStringFinal(text string) error {
 		findings := checkStructAllowedFields(finalObj.Type(), "deploy.finalRolloutFailure", map[string]types.Type{
 			"kind": finalKindObj.Type(),
 		}, true, "closed finalFailureKind enum field only")
-		if len(findings) != 1 {
-			t.Fatalf("expected 1 finding for finalRolloutFailure.err, got %d", len(findings))
-		}
-		msg := findings[0].format(fset)
-		if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "finalFailureKind") {
-			t.Errorf("unexpected finding %q", msg)
-		}
+		assertFindingsExact(t, fset, "rule9_finalRolloutFailure", findings, []expectedFinding{
+			{posSubstr: "fixture.go:5:", msgSubstr: "err (error)", replacementSubstr: "finalFailureKind"},
+		})
 	})
 }
 
@@ -2414,16 +2437,8 @@ func TestLegacyReasonReaderHasNoLiveCallers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Sanity-check that legacy_reason.go recognisers and maps were discovered dynamically.
-	for _, mustDiscover := range []string{"deploy.secretMessage", "deploy.legacySafeOperationErrors", "deploy.legacySafeReason", "deploy.PublicMessage", "reason.Restore"} {
-		found := false
-		for _, label := range targets {
-			if label == mustDiscover {
-				found = true
-				break
-			}
-		}
-		if !found {
+	for _, mustDiscover := range []string{"deploy.OperationMessages", "deploy.secretMessage", "deploy.legacySafeOperationErrors", "deploy.legacySafeReason", "deploy.PublicMessage", "reason.Restore"} {
+		if !slices.Contains(slices.Collect(maps.Values(targets)), mustDiscover) {
 			t.Errorf("collectLegacyReasonRule did not discover %s", mustDiscover)
 		}
 	}
@@ -2431,7 +2446,7 @@ func TestLegacyReasonReaderHasNoLiveCallers(t *testing.T) {
 	seenAll := map[string][]string{}
 	for _, pkgPath := range slices.Sorted(maps.Keys(loaded)) {
 		pkg := loaded[pkgPath]
-		findings, seen := objectRefs(pkg.Syntax, pkg.TypesInfo, pkgPath, targets, allowed, replacements)
+		findings, seen := checkRefOwnership(walkTargetRefs(pkg.Syntax, pkg.TypesInfo, pkgPath, targets), allowed, replacements)
 		for _, f := range findings {
 			t.Error(f.format(pkg.Fset))
 		}
@@ -2439,8 +2454,10 @@ func TestLegacyReasonReaderHasNoLiveCallers(t *testing.T) {
 			seenAll[k] = append(seenAll[k], v...)
 		}
 	}
-	if len(seenAll["reason.Restore"]) == 0 {
-		t.Error("expected state.decodeOperationReason to reference reason.Restore")
+	for _, mustRef := range []string{"reason.Restore", "deploy.OperationMessages"} {
+		if len(seenAll[mustRef]) == 0 {
+			t.Errorf("expected at least one approved production reference to %s", mustRef)
+		}
 	}
 }
 
@@ -2453,13 +2470,10 @@ func TestPublicReasonConstructionIsClosed(t *testing.T) {
 	reasonPkg := loaded["kedgr/internal/reason"]
 	statePkg := loaded["kedgr/internal/state"]
 
-	// Rule 4: allowlisted exported constructor surface in internal/reason.
 	for _, f := range checkReasonExportedSurface(reasonPkg.Types.Scope()) {
 		t.Error(f.format(reasonPkg.Fset))
 	}
 
-	// Rule 4: reject populated composite literals of Reason, Record, TaskExcerpt, or CommandExcerpt
-	// outside internal/reason across the entire module.
 	protectedTypes := []types.Type{
 		reasonPkg.Types.Scope().Lookup("Reason").Type(),
 		reasonPkg.Types.Scope().Lookup("Record").Type(),
@@ -2475,84 +2489,75 @@ func TestPublicReasonConstructionIsClosed(t *testing.T) {
 
 	// Designated compile-only exception: reason.Redact must not exist.
 	t.Run("reason.Redact cannot compile", func(t *testing.T) {
-		src := `package bypass
-import "kedgr/internal/reason"
-func bad(err error) reason.Reason {
-	return reason.CommandExit(1, reason.Redact([]byte(err.Error()), nil))
-}
-`
+		src := "package bypass\nimport \"kedgr/internal/reason\"\nfunc bad(err error) reason.Reason { return reason.CommandExit(1, reason.Redact([]byte(err.Error()), nil)) }\n"
 		_, _, _, _, err := checkSourceFixture(t, loaded, "kedgr/internal/bypass", src)
 		if err == nil || !strings.Contains(err.Error(), "undefined: reason.Redact") {
 			t.Fatalf("reason.Redact fixture err = %v, want undefined: reason.Redact", err)
 		}
 	})
 
-	// Compiling Rule 4 bypass fixtures: unreviewed function, exported func var, exported method,
-	// and external populated composite literal.
+	// Compiling Rule 4 bypass fixtures: unreviewed function, named result wrapper,
+	// exported func var, named function-valued export, and exported method.
 	for _, tc := range []struct {
 		name string
 		src  string
+		want expectedFinding
 	}{
 		{
 			name: "unreviewed func UnsafeReason(s string) Reason",
+			src:  "package reason\nfunc UnsafeReason(s string) Reason { return Reason{code: OperationFailed, text: s, kind: actionable} }\n",
+			want: expectedFinding{posSubstr: "fixture.go:2:", msgSubstr: "reason.UnsafeReason", replacementSubstr: "reviewedReasonConstructors"},
+		},
+		{
+			name: "unreviewed named result wrapper FailureResult",
 			src: `package reason
-func UnsafeReason(s string) Reason { return Reason{code: OperationFailed, text: s, kind: actionable} }
+type FailureResult struct { Explanation Reason }
+func FailureFromText(s string) FailureResult {
+	return FailureResult{Explanation: Reason{code: OperationFailed, text: s, kind: actionable}}
+}
 `,
+			want: expectedFinding{posSubstr: "fixture.go:3:", msgSubstr: "reason.FailureFromText", replacementSubstr: "reviewedReasonConstructors"},
 		},
 		{
 			name: "unreviewed exported function-valued var",
+			src:  "package reason\nvar MakeUnsafe = func(s string) Reason { return Reason{code: OperationFailed, text: s, kind: actionable} }\n",
+			want: expectedFinding{posSubstr: "fixture.go:2:", msgSubstr: "reason.MakeUnsafe", replacementSubstr: "reviewedReasonConstructors"},
+		},
+		{
+			name: "unreviewed named function-valued export",
 			src: `package reason
-var MakeUnsafe = func(s string) Reason { return Reason{code: OperationFailed, text: s, kind: actionable} }
+type ReasonFactory func(string) Reason
+var ExportedFactory ReasonFactory = func(s string) Reason { return Reason{code: OperationFailed, text: s, kind: actionable} }
 `,
+			want: expectedFinding{posSubstr: "fixture.go:3:", msgSubstr: "reason.ExportedFactory", replacementSubstr: "reviewedReasonConstructors"},
 		},
 		{
 			name: "unreviewed exported method returning Reason",
-			src: `package reason
-func (c Code) UnsafeFrom(s string) Reason { return Reason{code: c, text: s, kind: actionable} }
-`,
+			src:  "package reason\nfunc (c Code) UnsafeFrom(s string) Reason { return Reason{code: c, text: s, kind: actionable} }\n",
+			want: expectedFinding{posSubstr: "fixture.go:2:", msgSubstr: "reason.Code.UnsafeFrom", replacementSubstr: "reviewedReasonConstructors"},
 		},
 	} {
 		t.Run("bypass/"+tc.name, func(t *testing.T) {
 			fset, _, _, _, pkg := checkPackageFixture(t, loaded, "kedgr/internal/reason", nil, tc.src)
-			findings := checkReasonExportedSurface(pkg.Scope())
-			if len(findings) != 1 {
-				t.Fatalf("fixture %q: got %d findings, want 1", tc.name, len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "reviewedReasonConstructors") {
-				t.Errorf("unexpected finding %q", msg)
-			}
+			assertFindingsExact(t, fset, tc.name, checkReasonExportedSurface(pkg.Scope()), []expectedFinding{tc.want})
 		})
 	}
 
 	t.Run("bypass/external populated composite literal of Reason", func(t *testing.T) {
-		src := `package bypass
-type FakeReason struct { Text string }
-func makeLit() FakeReason { return FakeReason{Text: "raw"} }
-`
+		src := "package bypass\ntype FakeReason struct { Text string }\nfunc makeLit() FakeReason { return FakeReason{Text: \"raw\"} }\n"
 		fset, files, info, pkg, err := checkSourceFixture(t, loaded, "kedgr/internal/bypass", src)
 		if err != nil {
 			t.Fatalf("typecheck: %v", err)
 		}
-		fakeType := pkg.Scope().Lookup("FakeReason").Type()
-		findings := checkExternalReasonLiterals(files, info, "kedgr/internal/bypass", []types.Type{fakeType})
-		if len(findings) != 1 {
-			t.Fatalf("expected 1 composite-literal finding, got %d", len(findings))
-		}
-		msg := findings[0].format(fset)
-		if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "internal/reason") {
-			t.Errorf("unexpected finding %q", msg)
-		}
+		findings := checkExternalReasonLiterals(files, info, "kedgr/internal/bypass", []types.Type{pkg.Scope().Lookup("FakeReason").Type()})
+		assertFindingsExact(t, fset, "external_literal", findings, []expectedFinding{
+			{posSubstr: "fixture.go:3:", msgSubstr: "populated composite literal", replacementSubstr: "internal/reason"},
+		})
 	})
 
 	// Rule 10: persisted reason_meta struct carries only version, category_code, reason_code and optional advice.
 	t.Run("rule 10 metadata struct has no operand fields", func(t *testing.T) {
-		wantFields := map[string]bool{
-			"Version":      true,
-			"CategoryCode": true,
-			"ReasonCode":   true,
-			"Advice":       true,
-		}
+		wantFields := map[string]bool{"Version": true, "CategoryCode": true, "ReasonCode": true, "Advice": true}
 		for _, structName := range []string{"reasonMetadata", "rawReasonMetadata"} {
 			obj := statePkg.Types.Scope().Lookup(structName)
 			if obj == nil {
@@ -2571,99 +2576,6 @@ func makeLit() FakeReason { return FakeReason{Text: "raw"} }
 	})
 }
 
-func evidenceOwnershipSpec(t *testing.T, reasonScope, deployScope *types.Scope, deployTypes *types.Package) (map[types.Object]string, map[string]map[string]bool, map[string]string) {
-	t.Helper()
-	lookupMethod := func(typ types.Type, name string) types.Object {
-		obj, _, _ := types.LookupFieldOrMethod(typ, false, deployTypes, name)
-		if obj == nil {
-			t.Fatalf("method %s not found on %s", name, typ)
-		}
-		return obj
-	}
-	ctrlPtr := types.NewPointer(deployScope.Lookup("Controller").Type())
-	capturerType := deployScope.Lookup("taskExcerptCapturer").Type()
-
-	targets := map[types.Object]string{
-		reasonScope.Lookup("CaptureTaskExcerpt"):        "reason.CaptureTaskExcerpt",
-		reasonScope.Lookup("CaptureCommandExcerpt"):     "reason.CaptureCommandExcerpt",
-		reasonScope.Lookup("CommandRefusal"):            "reason.CommandRefusal",
-		lookupMethod(ctrlPtr, "captureTaskExcerpt"):     "Controller.captureTaskExcerpt",
-		lookupMethod(capturerType, "capture"):           "taskExcerptCapturer.capture",
-		lookupMethod(ctrlPtr, "newTaskExcerptCapturer"): "Controller.newTaskExcerptCapturer",
-		lookupMethod(ctrlPtr, "captureRole"):            "Controller.captureRole",
-		lookupMethod(ctrlPtr, "captureCommandTail"):     "Controller.captureCommandTail",
-		lookupMethod(ctrlPtr, "lastLines"):              "Controller.lastLines",
-		lookupMethod(ctrlPtr, "jobOutput"):              "Controller.jobOutput",
-		deployScope.Lookup("commandRefusal"):            "deploy.commandRefusal",
-		deployScope.Lookup("refusedRun"):                "deploy.refusedRun",
-		deployScope.Lookup("commandReason"):             "deploy.commandReason",
-	}
-	allowed := map[string]map[string]bool{
-		"reason.CaptureTaskExcerpt": {
-			"kedgr/internal/deploy.taskExcerptCapturer.capture": true,
-		},
-		"reason.CaptureCommandExcerpt": {
-			"kedgr/internal/deploy.Controller.captureCommandTail": true,
-		},
-		"reason.CommandRefusal": {
-			"kedgr/internal/deploy.commandReason": true,
-		},
-		"Controller.captureTaskExcerpt": {
-			// Reviewed entry point (also exercised by task evidence tests); no non-capture production callers.
-		},
-		"taskExcerptCapturer.capture": {
-			"kedgr/internal/deploy.Controller.captureTaskExcerpt": true,
-			"kedgr/internal/deploy.Controller.captureRole":        true,
-		},
-		"Controller.newTaskExcerptCapturer": {
-			"kedgr/internal/deploy.Controller.captureTaskExcerpt": true,
-		},
-		"Controller.captureRole": {
-			"kedgr/internal/deploy.Controller.captureRollout": true,
-		},
-		"Controller.captureCommandTail": {
-			"kedgr/internal/deploy.Controller.lastLines": true,
-		},
-		"Controller.lastLines": {
-			"kedgr/internal/deploy.Controller.jobOutput":         true,
-			"kedgr/internal/deploy.Controller.runImageCommand":   true,
-			"kedgr/internal/deploy.Controller.runComposeCommand": true,
-		},
-		"Controller.jobOutput": {
-			"kedgr/internal/deploy.Controller.runImageCommand": true,
-		},
-		"deploy.commandRefusal": {
-			"kedgr/internal/deploy.refusedRun":                   true,
-			"kedgr/internal/deploy.Controller.RunCommand":        true,
-			"kedgr/internal/deploy.Controller.runImageCommand":   true,
-			"kedgr/internal/deploy.Controller.runComposeCommand": true,
-		},
-		"deploy.refusedRun": {
-			"kedgr/internal/deploy.Controller.runImageCommand":   true,
-			"kedgr/internal/deploy.Controller.runComposeCommand": true,
-		},
-		"deploy.commandReason": {
-			"kedgr/internal/deploy.Controller.runRestoreCommand": true,
-		},
-	}
-	replacements := map[string]string{
-		"reason.CaptureTaskExcerpt":         "deploy.taskExcerptCapturer.capture",
-		"reason.CaptureCommandExcerpt":      "deploy.Controller.captureCommandTail",
-		"reason.CommandRefusal":             "deploy.commandReason",
-		"Controller.captureTaskExcerpt":     "reviewed task capture in diagnostics.go",
-		"taskExcerptCapturer.capture":       "reviewed task capture in diagnostics.go",
-		"Controller.newTaskExcerptCapturer": "deploy.Controller.captureTaskExcerpt",
-		"Controller.captureRole":            "deploy.Controller.captureRollout",
-		"Controller.captureCommandTail":     "deploy.Controller.lastLines",
-		"Controller.lastLines":              "reviewed command capture in jobrun.go",
-		"Controller.jobOutput":              "deploy.Controller.runImageCommand",
-		"deploy.commandRefusal":             "reviewed command producers in jobrun.go",
-		"deploy.refusedRun":                 "reviewed command producers in jobrun.go",
-		"deploy.commandReason":              "deploy.Controller.runRestoreCommand",
-	}
-	return targets, allowed, replacements
-}
-
 // TestEvidenceConstructionHasReviewedOwners verifies rules 6, 7, and 8 plus negative and positive
 // evidence bypass fixtures across the entire module kedgr/...
 func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
@@ -2675,11 +2587,11 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 
 	ctrlPtr := types.NewPointer(deployPkg.Types.Scope().Lookup("Controller").Type())
 	capturerType := deployPkg.Types.Scope().Lookup("taskExcerptCapturer").Type()
-	matcherPtr := types.NewPointer(deployPkg.Types.Scope().Lookup("secretMatcher").Type())
 	jobsOutcomeType := jobsPkg.Types.Scope().Lookup("Outcome").Type()
 	backupCmdErrType := backupPkg.Types.Scope().Lookup("CommandError").Type()
 	excerptType := reasonPkg.Types.Scope().Lookup("CommandExcerpt").Type()
 	reasonType := reasonPkg.Types.Scope().Lookup("Reason").Type()
+	cmdRefusalObj := reasonPkg.Types.Scope().Lookup("CommandRefusal")
 
 	lookupMethod := func(typ types.Type, pkg *types.Package, name string) types.Object {
 		obj, _, _ := types.LookupFieldOrMethod(typ, false, pkg, name)
@@ -2688,21 +2600,11 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 		}
 		return obj
 	}
-
-	captureTaskObj := reasonPkg.Types.Scope().Lookup("CaptureTaskExcerpt")
-	captureCmdObj := reasonPkg.Types.Scope().Lookup("CaptureCommandExcerpt")
-	cmdRefusalObj := reasonPkg.Types.Scope().Lookup("CommandRefusal")
 	privateTaskAdapter := lookupMethod(ctrlPtr, deployPkg.Types, "captureTaskExcerpt")
 	privateCmdAdapter := lookupMethod(ctrlPtr, deployPkg.Types, "captureCommandTail")
-	unboundedRedactorMethod := lookupMethod(ctrlPtr, deployPkg.Types, "unboundedRedactor")
-	redactionValuesMethod := lookupMethod(ctrlPtr, deployPkg.Types, "redactionValues")
-	newSecretMatcherObj := deployPkg.Types.Scope().Lookup("newSecretMatcher")
-	redactAllMethod := lookupMethod(matcherPtr, deployPkg.Types, "redactAll")
 
 	targets, allowed, replacements := evidenceOwnershipSpec(t, reasonPkg.Types.Scope(), deployPkg.Types.Scope(), deployPkg.Types)
 
-	// Rule 6: object-reference ownership across every discovered production package in module kedgr/...
-	// (excluding tests and third_party), including non-internal packages such as kedgr/cmd/kedgr.
 	for _, requiredPkg := range []string{"kedgr/internal/registrycheck", "kedgr/cmd/kedgr"} {
 		if _, ok := loaded[requiredPkg]; !ok {
 			t.Errorf("module package discovery missed %s; guard must scan all kedgr/... production packages, not a hand-written list", requiredPkg)
@@ -2713,14 +2615,11 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 		seen := map[string][]string{}
 		for _, pkgPath := range slices.Sorted(maps.Keys(pkgs)) {
 			pkg := pkgs[pkgPath]
-			findings, s := objectRefs(pkg.Syntax, pkg.TypesInfo, pkgPath, targets, allowed, replacements)
+			refs := walkTargetRefs(pkg.Syntax, pkg.TypesInfo, pkgPath, targets)
+			findings, s := checkRefOwnership(refs, allowed, replacements)
+			findings = append(findings, checkRefCallForm(refs)...)
+			findings = append(findings, commandRefusalArgChecks(pkg.Syntax, pkg.TypesInfo, pkgPath, cmdRefusalObj, jobsOutcomeType, backupCmdErrType)...)
 			for _, f := range findings {
-				msgs = append(msgs, f.format(pkg.Fset))
-			}
-			for _, f := range constructorCalleeChecks(pkg.Syntax, pkg.TypesInfo, pkgPath, targets) {
-				msgs = append(msgs, f.format(pkg.Fset))
-			}
-			for _, f := range commandRefusalArgChecks(pkg.Syntax, pkg.TypesInfo, pkgPath, cmdRefusalObj, jobsOutcomeType, backupCmdErrType) {
 				msgs = append(msgs, f.format(pkg.Fset))
 			}
 			for k, v := range s {
@@ -2755,16 +2654,12 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 			t.Errorf("captureCommandTail params = %s, want (context.Context, string)", cmdSig.Params())
 		}
 
-		approvedCapturerCreators := map[string]bool{
-			"kedgr/internal/deploy.Controller.newTaskExcerptCapturer": true,
-			"kedgr/internal/deploy.Controller.captureRollout":         true,
-		}
 		for _, field := range []string{"redact", "redactable"} {
 			for _, f := range fieldWrites(deployPkg.Syntax, deployPkg.TypesInfo, deployPkg.PkgPath, capturerType, field, approvedCapturerCreators, "Controller.newTaskExcerptCapturer or Controller.captureRollout") {
 				t.Error(f.format(deployPkg.Fset))
 			}
 		}
-		for _, f := range checkCaptureProvenance(deployPkg.Syntax, deployPkg.TypesInfo, deployPkg.PkgPath, captureCmdObj, captureTaskObj, unboundedRedactorMethod, redactionValuesMethod, newSecretMatcherObj, redactAllMethod, capturerType) {
+		for _, f := range runCaptureProvenanceForPkg(t, deployPkg.Syntax, deployPkg.TypesInfo, deployPkg.Types, reasonPkg.Types.Scope()) {
 			t.Error(f.format(deployPkg.Fset))
 		}
 	})
@@ -2772,21 +2667,12 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 	// Rule 8: jobs.Outcome.Refusal is only written by commandRefusal (or zeroed in suppressCommandOutput);
 	// jobs.Outcome.Excerpt is only written by reviewed command runners or zeroed by backup.suppressCommandOutput.
 	t.Run("rule 8 jobs.Outcome Refusal and Excerpt ownership", func(t *testing.T) {
-		approvedRefusal := map[string]bool{
-			"kedgr/internal/deploy.commandRefusal":        true,
-			"kedgr/internal/backup.suppressCommandOutput": true,
-		}
-		approvedExcerpt := map[string]bool{
-			"kedgr/internal/deploy.Controller.runImageCommand":   true,
-			"kedgr/internal/deploy.Controller.runComposeCommand": true,
-			"kedgr/internal/backup.suppressCommandOutput":        true,
-		}
 		for _, pkgPath := range slices.Sorted(maps.Keys(loaded)) {
 			pkg := loaded[pkgPath]
-			for _, f := range fieldWrites(pkg.Syntax, pkg.TypesInfo, pkgPath, jobsOutcomeType, "Refusal", approvedRefusal, "deploy.commandRefusal") {
+			for _, f := range fieldWrites(pkg.Syntax, pkg.TypesInfo, pkgPath, jobsOutcomeType, "Refusal", approvedJobsRefusalWriters, "deploy.commandRefusal") {
 				t.Error(f.format(pkg.Fset))
 			}
-			for _, f := range fieldWrites(pkg.Syntax, pkg.TypesInfo, pkgPath, jobsOutcomeType, "Excerpt", approvedExcerpt, "deploy.Controller.runImageCommand, runComposeCommand, or backup.suppressCommandOutput") {
+			for _, f := range fieldWrites(pkg.Syntax, pkg.TypesInfo, pkgPath, jobsOutcomeType, "Excerpt", approvedJobsExcerptWriters, "deploy.Controller.runImageCommand, runComposeCommand, or backup.suppressCommandOutput") {
 				t.Error(f.format(pkg.Fset))
 			}
 			for _, f := range checkSuppressCommandOutput(pkg.Syntax, pkg.TypesInfo, pkgPath, jobsOutcomeType, excerptType, reasonType) {
@@ -2795,48 +2681,42 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 		}
 	})
 
-	// Negative evidence fixtures: compiling bypasses must fail the production evaluators with
-	// exact file:line position and allowed replacement.
+	// Negative evidence fixtures: every fixture type-checks cleanly and asserts the complete finding set.
 	t.Run("negative evidence bypass fixtures", func(t *testing.T) {
 		for _, tc := range []struct {
-			name            string
-			src             string
-			wantReplacement string
+			name string
+			src  string
+			want []expectedFinding
 		}{
 			{
 				name: "function value for CaptureCommandExcerpt",
-				src: `package bypass
-import "kedgr/internal/reason"
-func bad(s string) reason.CommandExcerpt {
-	fn := reason.CaptureCommandExcerpt
-	return fn(s)
-}
-`,
-				wantReplacement: "deploy.Controller.captureCommandTail",
+				src:  "package bypass\nimport \"kedgr/internal/reason\"\nfunc bad(s string) reason.CommandExcerpt {\n\tfn := reason.CaptureCommandExcerpt\n\treturn fn(s)\n}\n",
+				want: []expectedFinding{
+					{posSubstr: "fixture.go:4:", msgSubstr: "unauthorized reference of reason.CaptureCommandExcerpt", replacementSubstr: "deploy.Controller.captureCommandTail"},
+					{posSubstr: "fixture.go:4:", msgSubstr: "used as a value", replacementSubstr: "call reason.CaptureCommandExcerpt(...) directly"},
+				},
 			},
 			{
 				name: "aliased import for CaptureTaskExcerpt",
-				src: `package bypass
-import pub "kedgr/internal/reason"
-func bad(s string) pub.TaskExcerpt { return pub.CaptureTaskExcerpt(s) }
-`,
-				wantReplacement: "deploy.taskExcerptCapturer.capture",
+				src:  "package bypass\nimport pub \"kedgr/internal/reason\"\nfunc bad(s string) pub.TaskExcerpt { return pub.CaptureTaskExcerpt(s) }\n",
+				want: []expectedFinding{
+					{posSubstr: "fixture.go:3:", msgSubstr: "unauthorized reference of reason.CaptureTaskExcerpt", replacementSubstr: "deploy.taskExcerptCapturer.capture"},
+				},
 			},
 			{
 				name: "unauthorized direct CommandRefusal call",
-				src: `package bypass
-import "kedgr/internal/reason"
-func bad(r reason.Reason) reason.Reason { return reason.CommandRefusal(r) }
-`,
-				wantReplacement: "deploy.commandReason",
+				src:  "package bypass\nimport \"kedgr/internal/reason\"\nfunc bad(r reason.Reason) reason.Reason { return reason.CommandRefusal(r) }\n",
+				want: []expectedFinding{
+					{posSubstr: "fixture.go:3:", msgSubstr: "unauthorized reference of reason.CommandRefusal", replacementSubstr: "deploy.commandReason"},
+				},
 			},
 			{
 				name: "package-level CommandRefusal function value",
-				src: `package bypass
-import "kedgr/internal/reason"
-var promoted = reason.CommandRefusal
-`,
-				wantReplacement: "deploy.commandReason",
+				src:  "package bypass\nimport \"kedgr/internal/reason\"\nvar promoted = reason.CommandRefusal\n",
+				want: []expectedFinding{
+					{posSubstr: "fixture.go:3:", msgSubstr: "unauthorized reference of reason.CommandRefusal", replacementSubstr: "deploy.commandReason"},
+					{posSubstr: "fixture.go:3:", msgSubstr: "used as a value", replacementSubstr: "call reason.CommandRefusal(...) directly"},
+				},
 			},
 			{
 				name: "display-derived jobs.Outcome.Refusal write",
@@ -2853,7 +2733,9 @@ func bad(out jobs.Outcome) jobs.Outcome {
 	return out
 }
 `,
-				wantReplacement: "deploy.commandRefusal",
+				want: []expectedFinding{
+					{posSubstr: "fixture.go:9:", msgSubstr: "assignment writes kedgr/internal/jobs.Outcome.Refusal", replacementSubstr: "deploy.commandRefusal"},
+				},
 			},
 			{
 				name: "promoted embedded jobs.Outcome Refusal and Excerpt writes",
@@ -2870,7 +2752,10 @@ func bad(ex reason.CommandExcerpt) jobWrap {
 	return w
 }
 `,
-				wantReplacement: "deploy.commandRefusal",
+				want: []expectedFinding{
+					{posSubstr: "fixture.go:9:", msgSubstr: "assignment writes kedgr/internal/jobs.Outcome.Refusal", replacementSubstr: "deploy.commandRefusal"},
+					{posSubstr: "fixture.go:10:", msgSubstr: "assignment writes kedgr/internal/jobs.Outcome.Excerpt", replacementSubstr: "runImageCommand"},
+				},
 			},
 			{
 				name: "pointer alias jobs.Outcome.Excerpt write",
@@ -2882,7 +2767,9 @@ import (
 type jobPtr = *jobs.Outcome
 func bad(p jobPtr, ex reason.CommandExcerpt) { p.Excerpt = ex }
 `,
-				wantReplacement: "runImageCommand",
+				want: []expectedFinding{
+					{posSubstr: "fixture.go:7:", msgSubstr: "assignment writes kedgr/internal/jobs.Outcome.Excerpt", replacementSubstr: "runImageCommand"},
+				},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2890,69 +2777,56 @@ func bad(p jobPtr, ex reason.CommandExcerpt) { p.Excerpt = ex }
 				if err != nil {
 					t.Fatalf("bypass fixture %q failed to type-check: %v", tc.name, err)
 				}
-				var findings []guardFinding
-				refFound, _ := objectRefs(files, info, "kedgr/internal/bypass", targets, allowed, replacements)
-				findings = append(findings, refFound...)
-				findings = append(findings, fieldWrites(files, info, "kedgr/internal/bypass", jobsOutcomeType, "Refusal", nil, "deploy.commandRefusal")...)
-				findings = append(findings, fieldWrites(files, info, "kedgr/internal/bypass", jobsOutcomeType, "Excerpt", nil, "deploy.Controller.runImageCommand, runComposeCommand, or backup.suppressCommandOutput")...)
-
-				if len(findings) == 0 {
-					t.Fatalf("guard missed evidence bypass %q", tc.name)
-				}
-				msg := findings[0].format(fset)
-				if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, tc.wantReplacement) {
-					t.Errorf("finding %q missing position or replacement %q", msg, tc.wantReplacement)
-				}
+				refs := walkTargetRefs(files, info, "kedgr/internal/bypass", targets)
+				findings, _ := checkRefOwnership(refs, allowed, replacements)
+				findings = append(findings, checkRefCallForm(refs)...)
+				findings = append(findings, fieldWrites(files, info, "kedgr/internal/bypass", jobsOutcomeType, "Refusal", approvedJobsRefusalWriters, "deploy.commandRefusal")...)
+				findings = append(findings, fieldWrites(files, info, "kedgr/internal/bypass", jobsOutcomeType, "Excerpt", approvedJobsExcerptWriters, "deploy.Controller.runImageCommand, runComposeCommand, or backup.suppressCommandOutput")...)
+				assertFindingsExact(t, fset, tc.name, findings, tc.want)
 			})
 		}
 
 		// Real-package deploy fixtures (real Controller, real signatures, zero stubs).
-		t.Run("producer calls captureCommandTail with err.Error()", func(t *testing.T) {
-			src := `package deploy
-import (
-	"context"
-	"kedgr/internal/reason"
-)
-func rogueCommandTail(c *Controller, ctx context.Context, err error) (string, reason.CommandExcerpt) {
-	return c.captureCommandTail(ctx, err.Error())
-}
-`
-			fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", nil, src)
-			pkgTargets, pkgAllowed, pkgRepl := evidenceOwnershipSpec(t, reasonPkg.Types.Scope(), pkg.Scope(), pkg)
-			findings, _ := objectRefs([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgTargets, pkgAllowed, pkgRepl)
-			if len(findings) != 1 {
-				t.Fatalf("expected 1 private-adapter finding, got %d", len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "deploy.Controller.lastLines") {
-				t.Errorf("unexpected finding %q", msg)
-			}
-		})
+		for _, tc := range []struct {
+			name string
+			src  string
+			want expectedFinding
+		}{
+			{
+				name: "producer calls captureCommandTail with err.Error()",
+				src:  "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc rogueCommandTail(c *Controller, ctx context.Context, err error) (string, reason.CommandExcerpt) {\n\treturn c.captureCommandTail(ctx, err.Error())\n}\n",
+				want: expectedFinding{posSubstr: "fixture.go:7:", msgSubstr: "Controller.captureCommandTail", replacementSubstr: "deploy.Controller.lastLines"},
+			},
+			{
+				name: "producer calls lastLines with err.Error()",
+				src:  "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc rogueLastLines(c *Controller, ctx context.Context, err error) (string, reason.CommandExcerpt) {\n\treturn c.lastLines(ctx, err.Error())\n}\n",
+				want: expectedFinding{posSubstr: "fixture.go:7:", msgSubstr: "Controller.lastLines", replacementSubstr: "jobrun.go"},
+			},
+			{
+				name: "unauthorized caller of refusedRun outside command producers",
+				src:  "package deploy\nimport \"kedgr/internal/jobs\"\nfunc rogueRefusedRun(err error) (jobs.Outcome, error) {\n\treturn refusedRun(jobs.Outcome{}, err)\n}\n",
+				want: expectedFinding{posSubstr: "fixture.go:4:", msgSubstr: "deploy.refusedRun", replacementSubstr: "jobrun.go"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", nil, tc.src)
+				pkgTargets, pkgAllowed, pkgRepl := evidenceOwnershipSpec(t, reasonPkg.Types.Scope(), pkg.Scope(), pkg)
+				findings, _ := checkRefOwnership(walkTargetRefs([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgTargets), pkgAllowed, pkgRepl)
+				assertFindingsExact(t, fset, tc.name, findings, []expectedFinding{tc.want})
+			})
+		}
 
-		t.Run("producer calls lastLines with err.Error()", func(t *testing.T) {
-			src := `package deploy
-import (
-	"context"
-	"kedgr/internal/reason"
-)
-func rogueLastLines(c *Controller, ctx context.Context, err error) (string, reason.CommandExcerpt) {
-	return c.lastLines(ctx, err.Error())
-}
-`
-			fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", nil, src)
-			pkgTargets, pkgAllowed, pkgRepl := evidenceOwnershipSpec(t, reasonPkg.Types.Scope(), pkg.Scope(), pkg)
-			findings, _ := objectRefs([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgTargets, pkgAllowed, pkgRepl)
-			if len(findings) != 1 {
-				t.Fatalf("expected 1 lastLines finding, got %d", len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "jobrun.go") {
-				t.Errorf("unexpected finding %q", msg)
-			}
-		})
-
-		t.Run("approved captureCommandTail passes unredacted tail to CaptureCommandExcerpt", func(t *testing.T) {
-			src := `package deploy
+		// Provenance fixtures inside approved capture owners and approved capturer creators (F6 & F14).
+		for _, tc := range []struct {
+			name        string
+			replaceDecl string
+			src         string
+			want        expectedFinding
+		}{
+			{
+				name:        "approved captureCommandTail passes unredacted tail to CaptureCommandExcerpt",
+				replaceDecl: "kedgr/internal/deploy.Controller.captureCommandTail",
+				src: `package deploy
 import (
 	"context"
 	"kedgr/internal/reason"
@@ -2964,30 +2838,13 @@ func (c *Controller) captureCommandTail(ctx context.Context, tail string) (strin
 	}
 	return redact(tail), reason.CaptureCommandExcerpt(tail)
 }
-`
-			fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", []string{"kedgr/internal/deploy.Controller.captureCommandTail"}, src)
-			pkgCtrlPtr := types.NewPointer(pkg.Scope().Lookup("Controller").Type())
-			pkgCapturer := pkg.Scope().Lookup("taskExcerptCapturer").Type()
-			pkgMatcherPtr := types.NewPointer(pkg.Scope().Lookup("secretMatcher").Type())
-			findings := checkCaptureProvenance([]*ast.File{extra}, info, "kedgr/internal/deploy",
-				captureCmdObj, captureTaskObj,
-				lookupMethod(pkgCtrlPtr, pkg, "unboundedRedactor"),
-				lookupMethod(pkgCtrlPtr, pkg, "redactionValues"),
-				pkg.Scope().Lookup("newSecretMatcher"),
-				lookupMethod(pkgMatcherPtr, pkg, "redactAll"),
-				pkgCapturer,
-			)
-			if len(findings) != 1 {
-				t.Fatalf("expected 1 provenance finding for unredacted tail, got %d", len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "unboundedRedactor") {
-				t.Errorf("unexpected finding %q", msg)
-			}
-		})
-
-		t.Run("approved taskExcerptCapturer.capture passes unredacted raw to CaptureTaskExcerpt", func(t *testing.T) {
-			src := `package deploy
+`,
+				want: expectedFinding{posSubstr: "fixture.go:11:", msgSubstr: "unboundedRedactor", replacementSubstr: "unboundedRedactor"},
+			},
+			{
+				name:        "approved taskExcerptCapturer.capture passes unredacted raw to CaptureTaskExcerpt",
+				replaceDecl: "kedgr/internal/deploy.taskExcerptCapturer.capture",
+				src: `package deploy
 import (
 	"kedgr/internal/engine"
 	"kedgr/internal/reason"
@@ -2998,27 +2855,57 @@ func (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcer
 	}
 	return reason.CaptureTaskExcerpt(task.Err)
 }
-`
-			fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", []string{"kedgr/internal/deploy.taskExcerptCapturer.capture"}, src)
-			pkgCtrlPtr := types.NewPointer(pkg.Scope().Lookup("Controller").Type())
-			pkgCapturer := pkg.Scope().Lookup("taskExcerptCapturer").Type()
-			pkgMatcherPtr := types.NewPointer(pkg.Scope().Lookup("secretMatcher").Type())
-			findings := checkCaptureProvenance([]*ast.File{extra}, info, "kedgr/internal/deploy",
-				captureCmdObj, captureTaskObj,
-				lookupMethod(pkgCtrlPtr, pkg, "unboundedRedactor"),
-				lookupMethod(pkgCtrlPtr, pkg, "redactionValues"),
-				pkg.Scope().Lookup("newSecretMatcher"),
-				lookupMethod(pkgMatcherPtr, pkg, "redactAll"),
-				pkgCapturer,
-			)
-			if len(findings) != 1 {
-				t.Fatalf("expected 1 provenance finding for unredacted task.Err, got %d", len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "cap.redact") {
-				t.Errorf("unexpected finding %q", msg)
-			}
-		})
+`,
+				want: expectedFinding{posSubstr: "fixture.go:10:", msgSubstr: "cap.redact", replacementSubstr: "cap.redact"},
+			},
+			{
+				name:        "approved newTaskExcerptCapturer substitutes identity redactor",
+				replaceDecl: "kedgr/internal/deploy.Controller.newTaskExcerptCapturer",
+				src: `package deploy
+import "context"
+func (c *Controller) newTaskExcerptCapturer(ctx context.Context) taskExcerptCapturer {
+	return taskExcerptCapturer{redact: func(s string) string { return s }, redactable: true}
+}
+`,
+				want: expectedFinding{posSubstr: "fixture.go:4:", msgSubstr: "not an unambiguous approved redactor", replacementSubstr: "unboundedRedactor"},
+			},
+			{
+				name:        "approved newTaskExcerptCapturer reassigns redact to identity fallback",
+				replaceDecl: "kedgr/internal/deploy.Controller.newTaskExcerptCapturer",
+				src: `package deploy
+import "context"
+func (c *Controller) newTaskExcerptCapturer(ctx context.Context) taskExcerptCapturer {
+	redact, ok := c.unboundedRedactor(ctx)
+	if !ok {
+		redact = func(s string) string { return s }
+	}
+	return taskExcerptCapturer{redact: redact, redactable: true}
+}
+`,
+				want: expectedFinding{posSubstr: "fixture.go:8:", msgSubstr: "not an unambiguous approved redactor", replacementSubstr: "unboundedRedactor"},
+			},
+			{
+				name:        "approved captureRollout assigns identity redactor to capturer.redact field",
+				replaceDecl: "kedgr/internal/deploy.Controller.captureRollout",
+				src: `package deploy
+import "context"
+func (c *Controller) captureRollout(ctx context.Context, opID string, work []roleWork) ([]rolloutDiagnostic, map[string]bool) {
+	var capturer taskExcerptCapturer
+	capturer.redact = func(s string) string { return s }
+	capturer.redactable = true
+	_ = capturer
+	return nil, nil
+}
+`,
+				want: expectedFinding{posSubstr: "fixture.go:5:", msgSubstr: "field assignment is not an unambiguous approved redactor", replacementSubstr: "unboundedRedactor"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", []string{tc.replaceDecl}, tc.src)
+				findings := runCaptureProvenanceForPkg(t, []*ast.File{extra}, info, pkg, reasonPkg.Types.Scope())
+				assertFindingsExact(t, fset, tc.name, findings, []expectedFinding{tc.want})
+			})
+		}
 
 		t.Run("producer swaps taskExcerptCapturer.redact field", func(t *testing.T) {
 			src := `package deploy
@@ -3035,51 +2922,21 @@ func rogueSwap(c *Controller, ctx context.Context, task engine.ServiceTask) reas
 `
 			fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", nil, src)
 			pkgCapturer := pkg.Scope().Lookup("taskExcerptCapturer").Type()
-			approvedCreators := map[string]bool{
-				"kedgr/internal/deploy.Controller.newTaskExcerptCapturer": true,
-				"kedgr/internal/deploy.Controller.captureRollout":         true,
-			}
-			findings := fieldWrites([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgCapturer, "redact", approvedCreators, "Controller.newTaskExcerptCapturer or Controller.captureRollout")
-			if len(findings) != 1 {
-				t.Fatalf("expected 1 field-write finding for cap.redact swap, got %d", len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "newTaskExcerptCapturer") {
-				t.Errorf("unexpected finding %q", msg)
-			}
-		})
-
-		t.Run("approved newTaskExcerptCapturer substitutes identity redactor", func(t *testing.T) {
-			src := `package deploy
-import "context"
-func (c *Controller) newTaskExcerptCapturer(ctx context.Context) taskExcerptCapturer {
-	return taskExcerptCapturer{redact: func(s string) string { return s }, redactable: true}
-}
-`
-			fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", []string{"kedgr/internal/deploy.Controller.newTaskExcerptCapturer"}, src)
-			pkgCtrlPtr := types.NewPointer(pkg.Scope().Lookup("Controller").Type())
-			pkgCapturer := pkg.Scope().Lookup("taskExcerptCapturer").Type()
-			pkgMatcherPtr := types.NewPointer(pkg.Scope().Lookup("secretMatcher").Type())
-			findings := checkCaptureProvenance([]*ast.File{extra}, info, "kedgr/internal/deploy",
-				captureCmdObj, captureTaskObj,
-				lookupMethod(pkgCtrlPtr, pkg, "unboundedRedactor"),
-				lookupMethod(pkgCtrlPtr, pkg, "redactionValues"),
-				pkg.Scope().Lookup("newSecretMatcher"),
-				lookupMethod(pkgMatcherPtr, pkg, "redactAll"),
-				pkgCapturer,
-			)
-			if len(findings) != 1 {
-				t.Fatalf("expected 1 provenance finding for identity redactor, got %d", len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "unboundedRedactor") {
-				t.Errorf("unexpected finding %q", msg)
-			}
+			findings := fieldWrites([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgCapturer, "redact", approvedCapturerCreators, "Controller.newTaskExcerptCapturer or Controller.captureRollout")
+			assertFindingsExact(t, fset, "rogueSwap", findings, []expectedFinding{
+				{posSubstr: "fixture.go:9:", msgSubstr: "taskExcerptCapturer.redact", replacementSubstr: "newTaskExcerptCapturer"},
+			})
 		})
 
 		// Real-package backup fixtures for suppressCommandOutput (Rule 8 / F7).
-		t.Run("suppressCommandOutput writes nonzero Excerpt", func(t *testing.T) {
-			src := `package backup
+		for _, tc := range []struct {
+			name string
+			src  string
+			want expectedFinding
+		}{
+			{
+				name: "suppressCommandOutput writes nonzero Excerpt",
+				src: `package backup
 import "kedgr/internal/jobs"
 func suppressCommandOutput(out jobs.Outcome) jobs.Outcome {
 	other := out
@@ -3087,20 +2944,12 @@ func suppressCommandOutput(out jobs.Outcome) jobs.Outcome {
 	out.Excerpt = other.Excerpt
 	return out
 }
-`
-			fset, _, extra, info, _ := checkPackageFixture(t, loaded, "kedgr/internal/backup", []string{"kedgr/internal/backup.suppressCommandOutput"}, src)
-			findings := checkSuppressCommandOutput([]*ast.File{extra}, info, "kedgr/internal/backup", jobsOutcomeType, excerptType, reasonType)
-			if len(findings) != 1 {
-				t.Fatalf("expected 1 finding for nonzero Excerpt in suppressCommandOutput, got %d", len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "reason.CommandExcerpt{}") {
-				t.Errorf("unexpected finding %q", msg)
-			}
-		})
-
-		t.Run("suppressCommandOutput assigns display-derived Refusal", func(t *testing.T) {
-			src := `package backup
+`,
+				want: expectedFinding{posSubstr: "fixture.go:6:", msgSubstr: "non-zero jobs.Outcome.Excerpt", replacementSubstr: "reason.CommandExcerpt{}"},
+			},
+			{
+				name: "suppressCommandOutput assigns display-derived Refusal",
+				src: `package backup
 import (
 	"strings"
 	"kedgr/internal/jobs"
@@ -3114,248 +2963,116 @@ func suppressCommandOutput(out jobs.Outcome) jobs.Outcome {
 	out.Excerpt = reason.CommandExcerpt{}
 	return out
 }
-`
-			fset, _, extra, info, _ := checkPackageFixture(t, loaded, "kedgr/internal/backup", []string{"kedgr/internal/backup.suppressCommandOutput"}, src)
-			findings := checkSuppressCommandOutput([]*ast.File{extra}, info, "kedgr/internal/backup", jobsOutcomeType, excerptType, reasonType)
-			if len(findings) != 1 {
-				t.Fatalf("expected 1 finding for display-derived Refusal in suppressCommandOutput, got %d", len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "reason.Reason{}") {
-				t.Errorf("unexpected finding %q", msg)
-			}
-		})
+`,
+				want: expectedFinding{posSubstr: "fixture.go:9:", msgSubstr: "non-zero jobs.Outcome.Refusal", replacementSubstr: "reason.Reason{}"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fset, _, extra, info, _ := checkPackageFixture(t, loaded, "kedgr/internal/backup", []string{"kedgr/internal/backup.suppressCommandOutput"}, tc.src)
+				findings := checkSuppressCommandOutput([]*ast.File{extra}, info, "kedgr/internal/backup", jobsOutcomeType, excerptType, reasonType)
+				assertFindingsExact(t, fset, tc.name, findings, []expectedFinding{tc.want})
+			})
+		}
 
-		// Negative CommandRefusal argument provenance fixtures: even inside commandReason,
-		// passing anything other than f.Outcome.Refusal from the incoming *backup.CommandError
-		// must fail the go/types provenance guard.
+		// Negative CommandRefusal argument provenance fixtures (R-741-s7b-F6).
 		for _, tc := range []struct {
-			name string
-			src  string
+			name            string
+			src             string
+			wantOwnerReject bool
 		}{
 			{
 				name: "commandReason passes arbitrary fixed reason",
-				src: `package deploy
-import (
-	"kedgr/internal/backup"
-	"kedgr/internal/reason"
-)
-func commandReason(f *backup.CommandError) reason.Reason {
-	return reason.CommandRefusal(reason.Fixed(reason.AdoptPublishedPorts))
-}
-`,
+				src:  "package deploy\nimport (\n\t\"kedgr/internal/backup\"\n\t\"kedgr/internal/reason\"\n)\nfunc commandReason(f *backup.CommandError) reason.Reason {\n\treturn reason.CommandRefusal(reason.Fixed(reason.AdoptPublishedPorts))\n}\n",
 			},
 			{
 				name: "commandReason passes local variable instead of jobs.Outcome.Refusal",
-				src: `package deploy
-import (
-	"kedgr/internal/backup"
-	"kedgr/internal/reason"
-)
-func commandReason(f *backup.CommandError) reason.Reason {
-	r := f.Outcome.Refusal
-	return reason.CommandRefusal(r)
-}
-`,
+				src:  "package deploy\nimport (\n\t\"kedgr/internal/backup\"\n\t\"kedgr/internal/reason\"\n)\nfunc commandReason(f *backup.CommandError) reason.Reason {\n\tr := f.Outcome.Refusal\n\treturn reason.CommandRefusal(r)\n}\n",
 			},
 			{
 				name: "commandReason passes Refusal from locally built jobs.Outcome",
-				src: `package deploy
-import (
-	"kedgr/internal/backup"
-	"kedgr/internal/jobs"
-	"kedgr/internal/reason"
-)
-func commandReason(f *backup.CommandError) reason.Reason {
-	var local jobs.Outcome
-	return reason.CommandRefusal(local.Refusal)
-}
-`,
+				src:  "package deploy\nimport (\n\t\"kedgr/internal/backup\"\n\t\"kedgr/internal/jobs\"\n\t\"kedgr/internal/reason\"\n)\nfunc commandReason(f *backup.CommandError) reason.Reason {\n\tvar local jobs.Outcome\n\treturn reason.CommandRefusal(local.Refusal)\n}\n",
 			},
 			{
-				name: "commandReason fabricates outcome via commandRefusal",
-				src: `package deploy
-import (
-	"kedgr/internal/backup"
-	"kedgr/internal/reason"
-)
-func commandReason(f *backup.CommandError) reason.Reason {
-	out := commandRefusal(f.Outcome, reason.Fixed(reason.AdoptPublishedPorts))
-	return reason.CommandRefusal(out.Refusal)
-}
-`,
+				name:            "commandReason fabricates outcome via commandRefusal",
+				src:             "package deploy\nimport (\n\t\"kedgr/internal/backup\"\n\t\"kedgr/internal/reason\"\n)\nfunc commandReason(f *backup.CommandError) reason.Reason {\n\tout := commandRefusal(f.Outcome, reason.Fixed(reason.AdoptPublishedPorts))\n\treturn reason.CommandRefusal(out.Refusal)\n}\n",
+				wantOwnerReject: true,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", []string{"kedgr/internal/deploy.commandReason"}, tc.src)
 				findings := commandRefusalArgChecks([]*ast.File{extra}, info, "kedgr/internal/deploy", cmdRefusalObj, jobsOutcomeType, backupCmdErrType)
-				if len(findings) != 1 {
-					t.Fatalf("expected 1 CommandRefusal provenance finding for %q, got %d", tc.name, len(findings))
-				}
-				msg := findings[0].format(fset)
-				if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "f.Outcome.Refusal") {
-					t.Errorf("unexpected finding %q", msg)
-				}
-				if tc.name == "commandReason fabricates outcome via commandRefusal" {
+				assertFindingsExact(t, fset, tc.name, findings, []expectedFinding{
+					{posSubstr: "fixture.go:", msgSubstr: "incoming *backup.CommandError", replacementSubstr: "f.Outcome.Refusal"},
+				})
+				if tc.wantOwnerReject {
 					pkgTargets, pkgAllowed, pkgRepl := evidenceOwnershipSpec(t, reasonPkg.Types.Scope(), pkg.Scope(), pkg)
-					ownerFound, _ := objectRefs([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgTargets, pkgAllowed, pkgRepl)
-					if len(ownerFound) != 1 || !strings.Contains(ownerFound[0].format(fset), "deploy.commandRefusal") {
-						t.Fatalf("expected writer-helper ownership guard to reject commandRefusal inside commandReason, got %v", ownerFound)
-					}
+					ownerFound, _ := checkRefOwnership(walkTargetRefs([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgTargets), pkgAllowed, pkgRepl)
+					assertFindingsExact(t, fset, tc.name+"/owner", ownerFound, []expectedFinding{
+						{posSubstr: "fixture.go:7:", msgSubstr: "deploy.commandRefusal", replacementSubstr: "jobrun.go"},
+					})
 				}
 			})
 		}
 
-		// Negative R-741-s7b-F5 callee-only fixtures inside approved owners: value binding,
-		// passing as an argument, and parenthesized callees must fail everywhere for every
-		// guarded constructor.
+		// Negative R-741-s7b-F5 callee-only fixtures inside approved owners.
 		for _, tc := range []struct {
 			name        string
 			replaceDecl string
 			src         string
-			wantSubstr  string
+			want        expectedFinding
 		}{
 			{
 				name:        "commandReason binds reason.CommandRefusal to local var",
 				replaceDecl: "kedgr/internal/deploy.commandReason",
-				src: `package deploy
-import (
-	"kedgr/internal/backup"
-	"kedgr/internal/reason"
-)
-func commandReason(f *backup.CommandError) reason.Reason {
-	promote := reason.CommandRefusal
-	return promote(reason.Fixed(reason.AdoptPublishedPorts))
-}
-`,
-				wantSubstr: "used as a value",
+				src:         "package deploy\nimport (\n\t\"kedgr/internal/backup\"\n\t\"kedgr/internal/reason\"\n)\nfunc commandReason(f *backup.CommandError) reason.Reason {\n\tpromote := reason.CommandRefusal\n\treturn promote(reason.Fixed(reason.AdoptPublishedPorts))\n}\n",
+				want:        expectedFinding{posSubstr: "fixture.go:7:", msgSubstr: "used as a value", replacementSubstr: "call reason.CommandRefusal(...) directly"},
 			},
 			{
 				name:        "commandReason passes reason.CommandRefusal as argument",
 				replaceDecl: "kedgr/internal/deploy.commandReason",
-				src: `package deploy
-import (
-	"kedgr/internal/backup"
-	"kedgr/internal/reason"
-)
-func applyReason(fn func(reason.Reason) reason.Reason, r reason.Reason) reason.Reason { return fn(r) }
-func commandReason(f *backup.CommandError) reason.Reason {
-	return applyReason(reason.CommandRefusal, reason.Fixed(reason.AdoptPublishedPorts))
-}
-`,
-				wantSubstr: "used as a value",
+				src:         "package deploy\nimport (\n\t\"kedgr/internal/backup\"\n\t\"kedgr/internal/reason\"\n)\nfunc applyReason(fn func(reason.Reason) reason.Reason, r reason.Reason) reason.Reason { return fn(r) }\nfunc commandReason(f *backup.CommandError) reason.Reason {\n\treturn applyReason(reason.CommandRefusal, reason.Fixed(reason.AdoptPublishedPorts))\n}\n",
+				want:        expectedFinding{posSubstr: "fixture.go:8:", msgSubstr: "used as a value", replacementSubstr: "call reason.CommandRefusal(...) directly"},
 			},
 			{
 				name:        "commandReason parenthesizes reason.CommandRefusal callee",
 				replaceDecl: "kedgr/internal/deploy.commandReason",
-				src: `package deploy
-import (
-	"kedgr/internal/backup"
-	"kedgr/internal/reason"
-)
-func commandReason(f *backup.CommandError) reason.Reason {
-	return (reason.CommandRefusal)(f.Outcome.Refusal)
-}
-`,
-				wantSubstr: "parenthesized callee",
+				src:         "package deploy\nimport (\n\t\"kedgr/internal/backup\"\n\t\"kedgr/internal/reason\"\n)\nfunc commandReason(f *backup.CommandError) reason.Reason {\n\treturn (reason.CommandRefusal)(f.Outcome.Refusal)\n}\n",
+				want:        expectedFinding{posSubstr: "fixture.go:7:", msgSubstr: "parenthesized callee", replacementSubstr: "without parentheses"},
 			},
 			{
 				name:        "captureCommandTail binds reason.CaptureCommandExcerpt to local var",
 				replaceDecl: "kedgr/internal/deploy.Controller.captureCommandTail",
-				src: `package deploy
-import (
-	"context"
-	"kedgr/internal/reason"
-)
-func (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {
-	redact, ok := c.unboundedRedactor(ctx)
-	if !ok {
-		return "", reason.CommandExcerpt{}
-	}
-	fn := reason.CaptureCommandExcerpt
-	return redact(tail), fn(tail)
-}
-`,
-				wantSubstr: "used as a value",
+				src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {\n\tredact, ok := c.unboundedRedactor(ctx)\n\tif !ok {\n\t\treturn \"\", reason.CommandExcerpt{}\n\t}\n\tfn := reason.CaptureCommandExcerpt\n\treturn redact(tail), fn(tail)\n}\n",
+				want:        expectedFinding{posSubstr: "fixture.go:11:", msgSubstr: "used as a value", replacementSubstr: "call reason.CaptureCommandExcerpt(...) directly"},
 			},
 			{
 				name:        "taskExcerptCapturer.capture parenthesizes reason.CaptureTaskExcerpt callee",
 				replaceDecl: "kedgr/internal/deploy.taskExcerptCapturer.capture",
-				src: `package deploy
-import (
-	"kedgr/internal/engine"
-	"kedgr/internal/reason"
-)
-func (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcerpt {
-	if !cap.redactable || task.Err == "" {
-		return reason.TaskExcerpt{}
-	}
-	return (reason.CaptureTaskExcerpt)(cap.redact(task.Err))
-}
-`,
-				wantSubstr: "parenthesized callee",
+				src:         "package deploy\nimport (\n\t\"kedgr/internal/engine\"\n\t\"kedgr/internal/reason\"\n)\nfunc (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcerpt {\n\tif !cap.redactable || task.Err == \"\" {\n\t\treturn reason.TaskExcerpt{}\n\t}\n\treturn (reason.CaptureTaskExcerpt)(cap.redact(task.Err))\n}\n",
+				want:        expectedFinding{posSubstr: "fixture.go:10:", msgSubstr: "parenthesized callee", replacementSubstr: "without parentheses"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", []string{tc.replaceDecl}, tc.src)
 				pkgTargets, _, _ := evidenceOwnershipSpec(t, reasonPkg.Types.Scope(), pkg.Scope(), pkg)
-				findings := constructorCalleeChecks([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgTargets)
-				if len(findings) != 1 {
-					t.Fatalf("expected 1 callee finding for %q, got %d", tc.name, len(findings))
-				}
-				msg := findings[0].format(fset)
-				if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, tc.wantSubstr) {
-					t.Errorf("unexpected finding %q, want substring %q", msg, tc.wantSubstr)
-				}
+				findings := checkRefCallForm(walkTargetRefs([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgTargets))
+				assertFindingsExact(t, fset, tc.name, findings, []expectedFinding{tc.want})
 			})
 		}
 
-		// Negative R-741-s7b-F6 writer-helper fixture: unauthorized caller of refusedRun outside jobrun.go.
-		t.Run("unauthorized caller of refusedRun outside command producers", func(t *testing.T) {
-			src := `package deploy
-import "kedgr/internal/jobs"
-func rogueRefusedRun(err error) (jobs.Outcome, error) {
-	return refusedRun(jobs.Outcome{}, err)
-}
-`
-			fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", nil, src)
-			pkgTargets, pkgAllowed, pkgRepl := evidenceOwnershipSpec(t, reasonPkg.Types.Scope(), pkg.Scope(), pkg)
-			findings, _ := objectRefs([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgTargets, pkgAllowed, pkgRepl)
-			if len(findings) != 1 {
-				t.Fatalf("expected 1 writer-helper finding for refusedRun, got %d", len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "jobrun.go") {
-				t.Errorf("unexpected finding %q", msg)
-			}
-		})
-
-		// Negative R-741-s7b-F4 fixture: unauthorized CommandRefusal reference inside internal/reason itself.
+		// Negative R-741-s7b-F4 fixtures: internal/reason itself and unlisted consumer package.
 		t.Run("internal/reason package unauthorized CommandRefusal call", func(t *testing.T) {
-			src := `package reason
-func sneakInReason(r Reason) Reason { return CommandRefusal(r) }
-`
+			src := "package reason\nfunc sneakInReason(r Reason) Reason { return CommandRefusal(r) }\n"
 			fset, files, _, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/reason", nil, src)
-			pkgTargets := map[types.Object]string{
-				pkg.Scope().Lookup("CommandRefusal"): "reason.CommandRefusal",
-			}
-			findings, _ := objectRefs(files, info, "kedgr/internal/reason", pkgTargets, allowed, replacements)
-			if len(findings) != 1 {
-				t.Fatalf("expected 1 finding for unauthorized CommandRefusal inside internal/reason, got %d", len(findings))
-			}
-			msg := findings[0].format(fset)
-			if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "deploy.commandReason") {
-				t.Errorf("unexpected finding %q", msg)
-			}
+			pkgTargets := map[types.Object]string{pkg.Scope().Lookup("CommandRefusal"): "reason.CommandRefusal"}
+			findings, _ := checkRefOwnership(walkTargetRefs(files, info, "kedgr/internal/reason", pkgTargets), allowed, replacements)
+			assertFindingsExact(t, fset, "internal_reason_sneak", findings, []expectedFinding{
+				{posSubstr: "fixture.go:2:", msgSubstr: "reason.CommandRefusal", replacementSubstr: "deploy.commandReason"},
+			})
 		})
 
-		// Negative package-discovery fixture: an unauthorized CommandRefusal call in a package
-		// outside any hand-written consumer list is caught by the module-wide scanner.
 		t.Run("unlisted consumer package caught by module discovery", func(t *testing.T) {
-			src := `package unlisted
-import "kedgr/internal/reason"
-func sneak(r reason.Reason) reason.Reason { return reason.CommandRefusal(r) }
-`
+			src := "package unlisted\nimport \"kedgr/internal/reason\"\nfunc sneak(r reason.Reason) reason.Reason { return reason.CommandRefusal(r) }\n"
 			fset, files, info, pkg, err := checkSourceFixture(t, loaded, "kedgr/internal/unlisted", src)
 			if err != nil {
 				t.Fatalf("typecheck unlisted package: %v", err)
@@ -3369,13 +3086,9 @@ func sneak(r reason.Reason) reason.Reason { return reason.CommandRefusal(r) }
 				TypesInfo: info,
 			}
 			msgs, _ := scanEvidenceOwnership(extended)
-			found := false
-			for _, msg := range msgs {
-				if strings.Contains(msg, "kedgr/internal/unlisted.sneak") && strings.Contains(msg, "deploy.commandReason") {
-					found = true
-					break
-				}
-			}
+			found := slices.ContainsFunc(msgs, func(msg string) bool {
+				return strings.Contains(msg, "kedgr/internal/unlisted.sneak") && strings.Contains(msg, "deploy.commandReason")
+			})
 			if !found {
 				t.Fatalf("module-wide ownership scanner missed unlisted package reference; findings=%v", msgs)
 			}
