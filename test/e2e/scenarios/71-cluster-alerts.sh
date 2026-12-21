@@ -185,7 +185,7 @@ inside docker run -d --name "$marker_name" --label "berthy.fakeserver.owner=$FS_
   -p '0.0.0.0::80' --entrypoint sleep "$REG/e2e/web@$WEB_V1_DIGEST" infinity > "$private/marker-id"
 port=$(inside docker inspect --format '{{(index (index .NetworkSettings.Ports "80/tcp") 0).HostPort}}' "$(cat "$private/marker-id")")
 [[ $port =~ ^[0-9]+$ ]] || die "could not identify the marker port"
-marker="$port on 0.0.0.0 (published by a container)"
+marker="$port on 0.0.0.0 (published by container $marker_name from image $REG/e2e/web)"
 echo "  marker port: $port"
 
 inside cat /etc/kedgr/agent.json > "$private/agent.json"
