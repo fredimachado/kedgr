@@ -575,7 +575,7 @@ func (fa *funcAnalysis) walkStmt(stmt ast.Stmt) {
 						if allBlankIdents(vs.Names) {
 							fa.discarded[call] = true
 						} else {
-							fa.bindCall(call, bindings)
+							fa.bindCall(call, bindings, false)
 						}
 					}
 				}
@@ -710,13 +710,17 @@ func (fa *funcAnalysis) walkAssign(s *ast.AssignStmt) {
 
 	isCompound := s.Tok != token.ASSIGN && s.Tok != token.DEFINE
 	var lhsBindings []*lexicalBinding
+	storedNonLocal := false
 	for _, lhs := range s.Lhs {
 		if isCompound {
 			fa.walkExpr(lhs)
 			continue
 		}
-		b := fa.bindLHS(lhs, s.Tok == token.DEFINE)
+		b, nonLocal := fa.bindLHS(lhs, s.Tok == token.DEFINE)
 		lhsBindings = append(lhsBindings, b)
+		if nonLocal {
+			storedNonLocal = true
+		}
 	}
 	if isCompound {
 		return
@@ -724,7 +728,7 @@ func (fa *funcAnalysis) walkAssign(s *ast.AssignStmt) {
 
 	if len(s.Rhs) == 1 {
 		if call, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr); ok {
-			fa.bindCall(call, lhsBindings)
+			fa.bindCall(call, lhsBindings, storedNonLocal)
 			return
 		}
 	}
@@ -733,30 +737,34 @@ func (fa *funcAnalysis) walkAssign(s *ast.AssignStmt) {
 	}
 }
 
-func (fa *funcAnalysis) bindLHS(expr ast.Expr, define bool) *lexicalBinding {
+func (fa *funcAnalysis) bindLHS(expr ast.Expr, define bool) (*lexicalBinding, bool) {
 	if expr == nil {
-		return nil
+		return nil, false
 	}
 	if id, ok := expr.(*ast.Ident); ok {
 		if id.Name == "_" {
-			return nil
+			return nil, false
 		}
 		if define {
-			return fa.declare(id, opNone)
+			return fa.declare(id, opNone), false
 		}
-		return fa.resolve(id)
+		b := fa.resolve(id)
+		return b, b == nil
 	}
 	fa.walkExpr(expr)
-	return nil
+	return nil, true
 }
 
-func (fa *funcAnalysis) bindCall(call *ast.CallExpr, bindings []*lexicalBinding) {
+func (fa *funcAnalysis) bindCall(call *ast.CallExpr, bindings []*lexicalBinding, storedNonLocal bool) {
 	var nonNil []*lexicalBinding
 	for _, b := range bindings {
 		if b != nil {
 			fa.killSameScopeCalls(b)
 			nonNil = append(nonNil, b)
 		}
+	}
+	if storedNonLocal {
+		return
 	}
 	if len(nonNil) == 0 {
 		fa.discarded[call] = true
@@ -919,6 +927,9 @@ func (fa *funcAnalysis) propagateRoles(body *ast.BlockStmt) bool {
 			if isServersCollection(node.X) {
 				set(valID, opReqPin)
 			}
+			if isNodesCollection(node.X) || isNodeMap(node.X) {
+				set(valID, opObsNode)
+			}
 			if sel, ok := ast.Unparen(node.X).(*ast.SelectorExpr); ok && sel.Sel.Name == "Labels" && xr&opObsLabelsMap == 0 && xr&opReqLabelsMap == 0 {
 				set(valID, opReqRoleLabels)
 			}
@@ -929,6 +940,15 @@ func (fa *funcAnalysis) propagateRoles(body *ast.BlockStmt) bool {
 				set(keyID, opReqLabelKey)
 				set(valID, opReqLabelVal)
 			}
+			if xr&opObsLabelsMap != 0 {
+				set(valID, opObsLabelVal)
+			}
+			if xr&opObsHeldMap != 0 {
+				set(valID, opObsHeldVal)
+			}
+			if xr&opReqClaimsMap != 0 {
+				set(valID, opReqDiscard)
+			}
 		case *ast.AssignStmt:
 			if len(node.Rhs) == 1 {
 				rhs := ast.Unparen(node.Rhs[0])
@@ -937,6 +957,9 @@ func (fa *funcAnalysis) propagateRoles(body *ast.BlockStmt) bool {
 					mr := fa.roleOf(e.X)
 					if len(node.Lhs) >= 1 {
 						vID, _ := node.Lhs[0].(*ast.Ident)
+						if isNodeMap(e.X) {
+							set(vID, opObsNode)
+						}
 						if mr&opObsLabelsMap != 0 {
 							set(vID, opObsLabelVal)
 						}
@@ -1104,6 +1127,9 @@ func (fa *funcAnalysis) roleOf(expr ast.Expr) opRole {
 	case *ast.IndexExpr:
 		mr := fa.roleOf(e.X)
 		var out opRole
+		if isNodeMap(e.X) {
+			out |= opObsNode
+		}
 		if mr&opObsLabelsMap != 0 {
 			out |= opObsLabelVal
 		}
@@ -1152,12 +1178,23 @@ func (fa *funcAnalysis) roleOf(expr ast.Expr) opRole {
 func (fa *funcAnalysis) subtreeRoles(node ast.Node) opRole {
 	var out opRole
 	ast.Inspect(node, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && fa.isSharedEvaluatorCall(call) {
+			return false
+		}
 		if expr, ok := n.(ast.Expr); ok {
 			out |= fa.roleOf(expr)
 		}
 		return true
 	})
 	return out
+}
+
+func (fa *funcAnalysis) isSharedEvaluatorCall(call *ast.CallExpr) bool {
+	pkg, name, isSel := callTarget(call.Fun)
+	if isSel {
+		return fa.manifestPkg != "" && pkg == fa.manifestPkg && (name == "Admit" || name == "Constraints")
+	}
+	return name == "checkDataLocation"
 }
 
 func (fa *funcAnalysis) roleFromType(expr ast.Expr) opRole {
@@ -1216,6 +1253,24 @@ func isServersCollection(expr ast.Expr) bool {
 	default:
 		return false
 	}
+}
+
+func isNodesCollection(expr ast.Expr) bool {
+	switch e := ast.Unparen(expr).(type) {
+	case *ast.SelectorExpr:
+		return e.Sel.Name == "nodes"
+	case *ast.Ident:
+		return e.Name == "nodes"
+	default:
+		return false
+	}
+}
+
+func isNodeMap(expr ast.Expr) bool {
+	if sel, ok := ast.Unparen(expr).(*ast.SelectorExpr); ok {
+		return sel.Sel.Name == "node"
+	}
+	return false
 }
 
 func isSeveralNodesCheck(b *ast.BinaryExpr) bool {
@@ -1396,6 +1451,33 @@ func nodePlacementStep(verbose bool, app appRow) error {
 }`,
 	},
 	{
+		name: "verbose combined with Admit call passes",
+		site: admissionSite{File: "internal/setup/node_join.go", Receiver: "", Function: "nodePlacementStep"},
+		src: `package setup
+import "kedgr/internal/manifest"
+type appRow struct{ HasData, Pinned bool }
+func nodePlacementStep(verbose bool, app appRow) (string, string, error) {
+	if verbose && manifest.Admit(
+		manifest.DataPlacement{HasData: app.HasData, Pinned: app.Pinned},
+		manifest.ServerFacts{Several: true},
+	) != nil {
+		return "", "", errData
+	}
+	return "", "", nil
+}`,
+	},
+	{
+		name: "storing Constraints result into map counts as use",
+		site: admissionSite{File: "internal/deploy/spec.go", Receiver: "", Function: "serviceSpec"},
+		src: `package deploy
+import "kedgr/internal/manifest"
+func serviceSpec(where manifest.Where) map[string][]string {
+	placement := map[string][]string{}
+	placement["Constraints"] = manifest.Constraints(where)
+	return placement
+}`,
+	},
+	{
 		name: "standalone held lookup in error message passes",
 		site: admissionSite{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "volumeRefusal"},
 		src: `package cli
@@ -1517,6 +1599,36 @@ func (m *migrateRun) placementRefusal() string {
 		wantProblem: "migrateRun.placementRefusal must not compare required and observed node labels directly",
 	},
 	{
+		name: "local label matcher over pc.nodes beside empty-cluster Admit is flagged",
+		site: admissionSite{File: "internal/deploy/placement.go", Receiver: "placementView", Function: "check"},
+		src: `package deploy
+import "kedgr/internal/manifest"
+func (pc placementView) check(where manifest.Where) error {
+	var matching []any
+	switch w := where.(type) {
+	case manifest.OnLabels, manifest.EveryServer:
+		if len(pc.nodes) == 0 && manifest.Admit(w, manifest.ServerFacts{}) == manifest.InvalidRequirement {
+			return errPlacementCheck
+		}
+		for _, n := range pc.nodes {
+			matches := true
+			for _, p := range w.NodeLabels().Pairs() {
+				if n.Labels[p.Key] != p.Value {
+					matches = false
+					break
+				}
+			}
+			if matches {
+				matching = append(matching, n)
+			}
+		}
+	}
+	_ = matching
+	return nil
+}`,
+		wantProblem: "placementView.check must not compare required and observed node labels directly",
+	},
+	{
 		name: "local Docker build comparison is flagged",
 		site: admissionSite{File: "internal/setup/node_join.go", Receiver: "Session", Function: "checkSameDockerBuild"},
 		src: `package setup
@@ -1570,6 +1682,29 @@ func (m *migrateRun) volumeRefusal(claims map[string]string) string {
 		}
 		if attempt, ok := facts.Held[name]; ok && (want.DiscardAttempt == "" || attempt != want.DiscardAttempt) {
 			return "blocked"
+		}
+	}
+	return ""
+}`,
+		wantProblem: "migrateRun.volumeRefusal must not compare held volume attempts against discard claims directly",
+	},
+	{
+		name: "range loop over facts.Held beside used Admit is flagged",
+		site: admissionSite{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "volumeRefusal"},
+		src: `package cli
+import "kedgr/internal/manifest"
+func (m *migrateRun) volumeRefusal(claims map[string]string) string {
+	held, _ := m.srv.heldVolumes()
+	facts := manifest.ServerFacts{Held: held}
+	for _, name := range names {
+		want := manifest.CopyVolume{Name: name, DiscardAttempt: claims[name]}
+		if manifest.Admit(want, facts) != nil {
+			return "admit"
+		}
+	}
+	for name, attempt := range facts.Held {
+		if claims[name] == "" || attempt != claims[name] {
+			return migrateVolumeInTheWay
 		}
 	}
 	return ""
