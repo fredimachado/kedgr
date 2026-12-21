@@ -286,10 +286,10 @@ func TestPruneAndCompensationUseTypedCauses(t *testing.T) {
 			t.Fatalf("ingressFailure(errCloudflareUnavailable) = %+v", got)
 		}
 		for _, lookalike := range []string{
-			string(errIngressConflict),
-			string(errCloudflareUnavailable),
-			string(errIngressNotApplied),
-			string(errAccessUpdate),
+			errIngressConflict.Text(),
+			errCloudflareUnavailable.Text(),
+			errIngressNotApplied.Text(),
+			errAccessUpdate.Text(),
 		} {
 			if got := ingressFailure(errors.New(lookalike), fb); got != fb {
 				t.Fatalf("ingressFailure(errors.New(%q)) = %+v, want fallback %+v", lookalike, got, fb)

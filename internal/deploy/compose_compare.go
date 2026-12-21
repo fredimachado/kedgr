@@ -290,7 +290,7 @@ func statefulScaleBlocker(app, service string, from, to int) reason.Reason {
 }
 
 // errComposeGuard fails a guarded up whose result differs from what Compose was told to keep.
-const errComposeGuard Refusal = "Compose could not apply the change without replacing or removing a container of a stateful app; deploy with --allow-recreate and an admin token"
+var errComposeGuard = reason.Fixed(reason.ComposeStatefulGuard)
 
 // composeChecked is what composePlanIn read and decided: the public plan, and what a guarded up is checked against.
 type composeChecked struct {

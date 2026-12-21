@@ -515,7 +515,7 @@ func TestComposeRunReservesTheNamesOfItsStagedFiles(t *testing.T) {
 	var reserved []state.Claim
 	c.Reserve = func(_ context.Context, claims []state.Claim) ([]state.Claim, error) {
 		reserved = claims
-		return nil, Refusal("compose deploy failed")
+		return nil, errComposeFailed
 	}
 	c.runCompose(context.Background(), state.Operation{}, Actor{ID: "admin", Admin: true}, composeReq("r", composeFileOne, composeApp(false)), false)
 	want := "v" + strings.TrimPrefix(filepath.Base(runner.firstDir), ".") + "1"
@@ -1015,7 +1015,7 @@ func TestComposeDownReservesBeforeDockerChanges(t *testing.T) {
 		if !slices.Contains(claims, state.Claim{Kind: state.ClaimComposeProject, Name: "shared"}) {
 			t.Fatalf("project missing: %v", claims)
 		}
-		return nil, Refusal("name shared is taken by another project or environment on this server")
+		return nil, reason.DockerNameTaken("shared")
 	}
 	err := c.composeDown(context.Background(), "shared", false)
 	if err == nil || !strings.Contains(err.Error(), "name shared is taken") {

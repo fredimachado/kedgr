@@ -134,7 +134,7 @@ func TestReadinessCoversThePinnedContainers(t *testing.T) {
 				t.Fatalf("verify: %v, want %q", err, errNotRunning)
 			}
 			_, err := f.ctrl.SealHandoff(ctx, moveAttempt)
-			wantConflict(t, "seal", err, string(errNotRunning))
+			wantConflict(t, "seal", err, errNotRunning.Text())
 		})
 	}
 }
@@ -301,18 +301,18 @@ func TestHandoffStartIsAttemptBound(t *testing.T) {
 			t.Fatalf("recorded release %d %s, want a later one than %d with its digest", a.Release, a.Digest, earlier.ID)
 		}
 		_, err = f.handoffStart("ffeeddccbbaa9988", a.Release, "start-1")
-		wantConflict(t, "another attempt", err, string(errStartState))
+		wantConflict(t, "another attempt", err, errStartState.Text())
 		_, err = f.handoffStart(moveAttempt, a.Release+100, "start-2")
-		wantConflict(t, "another release", err, string(errStartRelease))
+		wantConflict(t, "another release", err, errStartRelease.Text())
 		_, err = f.handoffStart(moveAttempt, earlier.ID, "start-2b")
-		wantConflict(t, "an earlier release with the recorded digest", err, string(errStartRelease))
+		wantConflict(t, "an earlier release with the recorded digest", err, errStartRelease.Text())
 
 		a.Done = true
 		if err := f.ctrl.Store.SetHandoffAppForTest(context.Background(), a); err != nil {
 			t.Fatal(err)
 		}
 		_, err = f.handoffStart(moveAttempt, a.Release, "start-3")
-		wantConflict(t, "a done app", err, string(errStartApp))
+		wantConflict(t, "a done app", err, errStartApp.Text())
 
 		sealed := state.Handoff{Phase: state.HandoffArrived, Side: state.HandoffTarget, Attempt: moveAttempt, From: "10.0.0.1:7443", To: "10.0.0.2:7443",
 			Since: time.Now(), Completion: []byte("sealed"), CompletionAttempt: moveAttempt, CompletionFrom: "10.0.0.1:7443", CompletionTo: "10.0.0.2:7443"}
@@ -324,7 +324,7 @@ func TestHandoffStartIsAttemptBound(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = f.handoffStart(moveAttempt, a.Release, "start-4")
-		wantConflict(t, "a sealed target", err, string(errStartState))
+		wantConflict(t, "a sealed target", err, errStartState.Text())
 
 		parked := sealed
 		parked.Phase, parked.Completion = state.HandoffParked, nil
@@ -333,7 +333,7 @@ func TestHandoffStartIsAttemptBound(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = f.handoffStart(moveAttempt, a.Release, "start-5")
-		wantConflict(t, "a parked target", err, string(errStartState))
+		wantConflict(t, "a parked target", err, errStartState.Text())
 		if runs := f.composeRuns("up"); len(runs) != 0 {
 			t.Fatalf("a refused start ran up %v", runs)
 		}
@@ -456,20 +456,20 @@ func TestDoneNeedsTheAppsOwnHandoffStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantConflict(t, "done with the deploy", f.done(deployOp.ID), string(errDoneOperation))
-	wantConflict(t, "done with no such operation", f.done("00000000000000000000000000000000"), string(errDoneOperation))
+	wantConflict(t, "done with the deploy", f.done(deployOp.ID), errDoneOperation.Text())
+	wantConflict(t, "done with no such operation", f.done("00000000000000000000000000000000"), errDoneOperation.Text())
 
 	op, err := f.handoffStart(moveAttempt, a.Release, "start-1")
 	if err != nil || op.State != "succeeded" {
 		t.Fatalf("start %+v %v", op, err)
 	}
 	// up created no container in the fake, so nothing runs on the pins yet.
-	wantConflict(t, "done with nothing on the pins", f.done(op.ID), string(errDoneOperation))
+	wantConflict(t, "done with nothing on the pins", f.done(op.ID), errDoneOperation.Text())
 	f.runningOnPins()
 	f.docker.containers[0].ImageID = "id-moved-tag"
-	wantConflict(t, "done off the pin", f.done(op.ID), string(errDoneOperation))
+	wantConflict(t, "done off the pin", f.done(op.ID), errDoneOperation.Text())
 	f.runningOnPins()
-	wantConflict(t, "done with the deploy once a start ran", f.done(deployOp.ID), string(errDoneOperation))
+	wantConflict(t, "done with the deploy once a start ran", f.done(deployOp.ID), errDoneOperation.Text())
 	if err := f.done(op.ID); err != nil {
 		t.Fatalf("done: %v", err)
 	}
@@ -494,7 +494,7 @@ func TestDoneRefusesAFailedOrEarlierStart(t *testing.T) {
 		t.Fatalf("start %+v %v, want it to fail", failed, err)
 	}
 	f.runningOnPins()
-	wantConflict(t, "done with a failed start", f.done(failed.ID), string(errDoneOperation))
+	wantConflict(t, "done with a failed start", f.done(failed.ID), errDoneOperation.Text())
 	if _, reconcile := f.ctrl.HandoffProgress(context.Background(), f.sole(), f.recordedApp()); reconcile != "" {
 		t.Fatalf("a failed start is offered as reconcile %q", reconcile)
 	}
@@ -513,7 +513,7 @@ func TestDoneRefusesAFailedOrEarlierStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.runningOnPins()
-	wantConflict(t, "done with an earlier start", f.done(op.ID), string(errDoneOperation))
+	wantConflict(t, "done with an earlier start", f.done(op.ID), errDoneOperation.Text())
 }
 
 // The confirm path marks done an app that runs now on its pins with the recorded digest, without any operation, and
@@ -521,7 +521,7 @@ func TestDoneRefusesAFailedOrEarlierStart(t *testing.T) {
 func TestConfirmRunningAppWithoutRollback(t *testing.T) {
 	f := newStartFixture(t, false)
 	f.recordMove(state.HandoffRestoring, state.HandoffSource)
-	wantConflict(t, "confirm a stopped app", f.done(""), string(errNotRunning))
+	wantConflict(t, "confirm a stopped app", f.done(""), errNotRunning.Text())
 	f.runningOnPins()
 	before, _, err := f.ctrl.Store.LatestOperation(context.Background(), "db", handoffStartKind, 0)
 	if err != nil {
@@ -560,7 +560,7 @@ func TestResetLostDoneWorkload(t *testing.T) {
 	reset := func() error {
 		return f.ctrl.HandoffAppReset(context.Background(), state.Actor{ID: "admin"}, moveAttempt, "db")
 	}
-	wantConflict(t, "reset an app not done", reset(), string(errResetNotDone))
+	wantConflict(t, "reset an app not done", reset(), errResetNotDone.Text())
 	op, err := f.handoffStart(moveAttempt, a.Release, "start-1")
 	if err != nil || op.State != "succeeded" {
 		t.Fatalf("start %+v %v", op, err)
@@ -569,7 +569,7 @@ func TestResetLostDoneWorkload(t *testing.T) {
 	if err := f.done(op.ID); err != nil {
 		t.Fatal(err)
 	}
-	wantConflict(t, "reset a running app", reset(), string(errAppRunning))
+	wantConflict(t, "reset a running app", reset(), errAppRunning.Text())
 	f.docker.containers = nil
 	f.runner.mu.Lock()
 	f.runner.ps = []string{""}
@@ -581,7 +581,7 @@ func TestResetLostDoneWorkload(t *testing.T) {
 		t.Fatalf("app %+v, want it no longer done", got)
 	}
 	f.runningOnPins()
-	wantConflict(t, "done with the start before the reset", f.done(op.ID), string(errDoneOperation))
+	wantConflict(t, "done with the start before the reset", f.done(op.ID), errDoneOperation.Text())
 	if running, reconcile := f.ctrl.HandoffProgress(context.Background(), f.sole(), f.recordedApp()); !running || reconcile != "" {
 		t.Fatalf("after the reset: running %t, reconcile %q, want the old start not offered", running, reconcile)
 	}
@@ -629,9 +629,9 @@ func TestSealNeedsEveryAppDoneAndRunning(t *testing.T) {
 	f.recordMove(state.HandoffArrived, state.HandoffTarget)
 	ctx := context.Background()
 	_, err := f.ctrl.SealHandoff(ctx, "ffeeddccbbaa9988")
-	wantConflict(t, "seal another attempt", err, string(errSealState))
+	wantConflict(t, "seal another attempt", err, errSealState.Text())
 	_, err = f.ctrl.SealHandoff(ctx, moveAttempt)
-	wantConflict(t, "seal with an app not done", err, string(errSealNotDone))
+	wantConflict(t, "seal with an app not done", err, errSealNotDone.Text())
 
 	f.runningOnPins()
 	if err := f.done(""); err != nil {
@@ -639,7 +639,7 @@ func TestSealNeedsEveryAppDoneAndRunning(t *testing.T) {
 	}
 	f.docker.containers = nil
 	_, err = f.ctrl.SealHandoff(ctx, moveAttempt)
-	wantConflict(t, "seal with a workload gone", err, string(errNotRunning))
+	wantConflict(t, "seal with a workload gone", err, errNotRunning.Text())
 
 	f.runningOnPins()
 	seal, err := f.ctrl.SealHandoff(ctx, moveAttempt)

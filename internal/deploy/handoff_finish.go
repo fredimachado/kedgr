@@ -11,14 +11,15 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
 // The refusals of a handoff start (plan-39 A6-6), each answered with 409.
-const (
-	errStartState   Refusal = "the move is not starting its apps here"
-	errStartApp     Refusal = "the app is not waiting to start"
-	errStartRelease Refusal = "the release is not the app's recorded release"
+var (
+	errStartState   = reason.Fixed(reason.HandoffStartState)
+	errStartApp     = reason.Fixed(reason.HandoffStartAppNotWaiting)
+	errStartRelease = reason.Fixed(reason.HandoffStartReleaseMismatch)
 )
 
 // handoffStartKind is the operation that starts a recorded app of a move again on an arrived target or a restoring source
@@ -58,7 +59,7 @@ func (c *Controller) HandoffStart(ctx context.Context, actor Actor, req Request,
 	arrived := h.Side == state.HandoffTarget && h.Phase == state.HandoffArrived && !h.Completed()
 	restoring := h.Side == state.HandoffSource && h.Phase == state.HandoffRestoring
 	if !ok || h.Attempt != attempt || !arrived && !restoring {
-		return state.Operation{}, api.NewError(409, "conflict", string(errStartState), nil)
+		return state.Operation{}, api.NewError(409, "conflict", errStartState.Text(), nil)
 	}
 	apps, err := c.Store.HandoffApps(ctx)
 	if err != nil {
@@ -66,14 +67,14 @@ func (c *Controller) HandoffStart(ctx context.Context, actor Actor, req Request,
 	}
 	i := slices.IndexFunc(apps, func(a state.HandoffApp) bool { return a.Name == req.App })
 	if i < 0 || apps[i].Done {
-		return state.Operation{}, api.NewError(409, "conflict", string(errStartApp), nil)
+		return state.Operation{}, api.NewError(409, "conflict", errStartApp.Text(), nil)
 	}
 	a := apps[i]
 	if req.TargetRelease != c.HandoffTarget(ctx, sole, a) {
-		return state.Operation{}, api.NewError(409, "conflict", string(errStartRelease), nil)
+		return state.Operation{}, api.NewError(409, "conflict", errStartRelease.Text(), nil)
 	}
 	if chosen, err := c.selectRollback(ctx, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: a.Name, TargetRelease: req.TargetRelease}}); err != nil || chosen.Digest != a.Digest {
-		return state.Operation{}, api.NewError(409, "conflict", string(errStartRelease), nil)
+		return state.Operation{}, api.NewError(409, "conflict", errStartRelease.Text(), nil)
 	}
 	op, _, err := c.Admit(ctx, actor, req.forHandoff(a.Pins))
 	return op, err
@@ -92,7 +93,7 @@ func (c *Controller) HandoffTarget(ctx context.Context, _ Host, a state.HandoffA
 
 // errDoneOperation refuses to mark an app done with an operation that is not its latest successful handoff start since
 // its start mark, or whose result no longer runs (plan-39 N39-2, N39-3).
-const errDoneOperation Refusal = "the operation did not start the app from its recorded release"
+var errDoneOperation = reason.Fixed(reason.HandoffDoneOperationMismatch)
 
 // HandoffAppDone marks the recorded app done on a restoring source or an arrived target (plan-39 slice 5). With an
 // operation, that operation must be the app's own restart (verifyAppDone), and the app is recorded restarted. With
@@ -111,7 +112,7 @@ func (c *Controller) HandoffAppDone(ctx context.Context, actor state.Actor, atte
 	arrived := h.Side == state.HandoffTarget && h.Phase == state.HandoffArrived
 	restoring := h.Side == state.HandoffSource && h.Phase == state.HandoffRestoring
 	if !ok || h.Attempt != attempt || !arrived && !restoring {
-		return api.NewError(409, "conflict", string(errStartState), nil)
+		return api.NewError(409, "conflict", errStartState.Text(), nil)
 	}
 	apps, err := c.Store.HandoffApps(ctx)
 	if err != nil {
@@ -119,7 +120,7 @@ func (c *Controller) HandoffAppDone(ctx context.Context, actor state.Actor, atte
 	}
 	i := slices.IndexFunc(apps, func(a state.HandoffApp) bool { return a.Name == app })
 	if i < 0 {
-		return api.NewError(409, "conflict", string(errStartApp), nil)
+		return api.NewError(409, "conflict", errStartApp.Text(), nil)
 	}
 	a := apps[i]
 	if a.Done {
@@ -137,9 +138,9 @@ func (c *Controller) HandoffAppDone(ctx context.Context, actor state.Actor, atte
 }
 
 // The refusals of a reset (plan-39 R5-2), each answered with 409.
-const (
-	errResetNotDone Refusal = "the app is not marked done"
-	errAppRunning   Refusal = "the app is running"
+var (
+	errResetNotDone = reason.Fixed(reason.HandoffResetNotDone)
+	errAppRunning   = reason.Fixed(reason.HandoffAppRunning)
 )
 
 // HandoffAppReset takes back the done mark of an app on an arrived target before its seal, when its workload no longer
@@ -155,7 +156,7 @@ func (c *Controller) HandoffAppReset(ctx context.Context, actor state.Actor, att
 		return err
 	}
 	if !ok || h.Attempt != attempt || h.Side != state.HandoffTarget || h.Phase != state.HandoffArrived || h.Completed() {
-		return api.NewError(409, "conflict", string(errStartState), nil)
+		return api.NewError(409, "conflict", errStartState.Text(), nil)
 	}
 	apps, err := c.Store.HandoffApps(ctx)
 	if err != nil {
@@ -163,11 +164,11 @@ func (c *Controller) HandoffAppReset(ctx context.Context, actor state.Actor, att
 	}
 	i := slices.IndexFunc(apps, func(a state.HandoffApp) bool { return a.Name == app })
 	if i < 0 || !apps[i].Done {
-		return api.NewError(409, "conflict", string(errResetNotDone), nil)
+		return api.NewError(409, "conflict", errResetNotDone.Text(), nil)
 	}
 	switch err := c.workloads(ctx, host, apps[i], true); {
 	case err == nil:
-		return api.NewError(409, "conflict", string(errAppRunning), nil)
+		return api.NewError(409, "conflict", errAppRunning.Text(), nil)
 	case !errors.Is(err, errNotRunning):
 		return err
 	}
@@ -178,7 +179,7 @@ func (c *Controller) HandoffAppReset(ctx context.Context, actor state.Actor, att
 // succeeded, and to have left the recorded digest applied with every container of a pinned service on its pin. Only
 // admission order places the operation, so no clock copied from another host can (review F2).
 func (c *Controller) verifyAppDone(ctx context.Context, host Host, a state.HandoffApp, operation string) error {
-	refused := api.NewError(409, "conflict", string(errDoneOperation), nil)
+	refused := api.NewError(409, "conflict", errDoneOperation.Text(), nil)
 	latest, found, err := c.Store.LatestOperation(ctx, a.Name, handoffStartKind, a.StartMark)
 	if err != nil {
 		return err
@@ -216,10 +217,10 @@ func (c *Controller) HandoffProgress(ctx context.Context, host Host, a state.Han
 }
 
 // The refusals of the target's seal, each answered with 409.
-const (
-	errSealState   Refusal = "the move is not waiting for its seal here"
-	errSealNotDone Refusal = "an app of the environment has not started yet"
-	errSealChanged Refusal = "the environment changed while it was checked: run kedgr migrate again"
+var (
+	errSealState   = reason.Fixed(reason.HandoffSealState)
+	errSealNotDone = reason.Fixed(reason.HandoffSealNotDone)
+	errSealChanged = reason.Fixed(reason.HandoffSealChanged)
 )
 
 // SealHandoff seals an arrived target's completion of attempt and stores it (amendments A6-6, A8-1, A8-6, A8-10, A8-13).
@@ -236,7 +237,7 @@ func (c *Controller) SealHandoff(ctx context.Context, attempt string) ([]byte, e
 		return nil, err
 	}
 	if !ok || h.Attempt != attempt || h.Side != state.HandoffTarget || h.Phase != state.HandoffArrived {
-		return nil, api.NewError(409, "conflict", string(errSealState), nil)
+		return nil, api.NewError(409, "conflict", errSealState.Text(), nil)
 	}
 	if h.Completed() {
 		return h.Completion, nil
@@ -259,7 +260,7 @@ func (c *Controller) SealHandoff(ctx context.Context, attempt string) ([]byte, e
 	}
 	for _, a := range apps {
 		if !a.Done {
-			return nil, api.NewError(409, "conflict", string(errSealNotDone), nil)
+			return nil, api.NewError(409, "conflict", errSealNotDone.Text(), nil)
 		}
 		if err := c.confirmRunning(ctx, host, a); err != nil {
 			return nil, err
@@ -267,14 +268,14 @@ func (c *Controller) SealHandoff(ctx context.Context, attempt string) ([]byte, e
 	}
 	seal, err := c.Store.SealCompletion(ctx, attempt, applied)
 	if errors.Is(err, state.ErrConflict) {
-		return nil, api.NewError(409, "conflict", string(errSealChanged), err)
+		return nil, api.NewError(409, "conflict", errSealChanged.Text(), err)
 	}
 	return seal, err
 }
 
 // confirmRunning requires the applied release of a to have the recorded digest and a to run now (plan-39 R5-1).
 func (c *Controller) confirmRunning(ctx context.Context, host Host, a state.HandoffApp) error {
-	refused := api.NewError(409, "conflict", string(errNotRunning), nil)
+	refused := api.NewError(409, "conflict", errNotRunning.Text(), nil)
 	if rel, err := c.Store.Applied(ctx, a.Name); err != nil || rel.Digest != a.Digest {
 		return refused
 	}
@@ -288,7 +289,7 @@ func (c *Controller) confirmRunning(ctx context.Context, host Host, a state.Hand
 
 // errNotRunning refuses a move's step that needs an app running now on this server (plan-39 N39-5). The routes answer it
 // with 409.
-const errNotRunning Refusal = "an app of the environment is not running on this server"
+var errNotRunning = reason.Fixed(reason.HandoffAppNotRunning)
 
 // VerifyWorkloads checks that the recorded app a runs now from its applied release (plan-39 N39-5). It reads what runs at
 // this moment and waits for nothing. An image app needs every role of its applied release healthy, a role scaled to 0

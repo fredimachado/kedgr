@@ -392,6 +392,110 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"compensation.health_deadline", "compensation: previous release did not become healthy before the deadline", "", false},
 	{"compensation.created_removal_failed", "compensation: created service could not be removed", "", false},
 	{"compensation.failed", "compensation: failed", "", false},
+
+	{"compose.stateful_recreate_admin", "recreating a stateful app requires administrator access", "", true},
+	{"compose.file_invalid", "compose file must be non-empty UTF-8 text of at most 512 KiB without NUL", "", true},
+	{"compose.file_not_compose", "compose file is for compose apps only", "", true},
+	{"compose.unavailable", "Compose unavailable", "", false},
+	{"compose.project_files_unavailable", "compose project files unavailable", "", false},
+	{"compose.network_unavailable", "Compose network unavailable or name mismatch", "", false},
+	{"network.overlay_unavailable", "overlay network unavailable", "", false},
+	{"compose.journal_failed", "compose journal failed", "", false},
+	{"compose.restart_failed", "compose restart failed", "", false},
+	{"compose.deploy_failed", "compose deploy failed", "", false},
+	{"compose.project_no_files", "compose project has no deployed files", "", true},
+	{"compose.source_unavailable", "compose source unavailable for rollback", "", false},
+	{"compose.deploy_interrupted", "compose deploy interrupted", "", true},
+	{"registry.credential_unavailable", "registry credential unavailable", "", false},
+	{"compose.env_write_failed", "environment value cannot be written to a Compose environment file", "", true},
+	{"compose.secret_write_failed", "secret value cannot be written to a Compose environment file", "", true},
+	{"scale.image_app_only", "scale is for image apps", "", true},
+	{"exec.role_for_image_app", "use --role for an image app", "", true},
+	{"exec.service_required", "the app has several services: name one with --service", "", true},
+	{"compose.no_roles", "compose apps have no roles", "", true},
+	{"compose.log_driver_unavailable", "the server's log driver could not be read", "", false},
+	{"compose.stateful_guard", "Compose could not apply the change without replacing or removing a container of a stateful app; deploy with --allow-recreate and an admin token", "deploy with --allow-recreate and an admin token", true},
+
+	{"connector.replace_failed", "connector replacement failed", "", false},
+	{"connector.replace_recovery", "connector replacement recovery required", "", false},
+
+	{"manifest.version_unsupported", "this manifest needs a newer Kedgr release: upgrade it with kedgr setup", "upgrade it with kedgr setup", true},
+	{"manifest.local_changes", "the manifest has local changes: commit them first", "commit them first", true},
+	{"manifest.invalid_project_or_network", "invalid project or network", "", true},
+	{"release.saved_invalid", "saved release invalid", "", false},
+
+	{"destroy.admin_required", "destroying an environment requires administrator access", "", true},
+	{"destroy.confirm_invalid", "confirmation must name the project and the environment, as project/environment", "", true},
+	{"destroy.interrupted", "destroy interrupted; run destroy again", "run destroy again", true},
+	{"destroy.container_removal_failed", "container removal failed", "", false},
+	{"destroy.tunnel_record_failed", "tunnel record failed", "", false},
+
+	{"handoff.park_state_failed", "the move's stop could not be recorded", "", false},
+	{"handoff.park_helper_failed", "the probe helper could not be removed for the move", "", false},
+	{"handoff.park_stop_failed", "an app could not be stopped for the move", "", false},
+	{"handoff.park_containers_running", "containers of the environment are still running", "", false},
+	{"handoff.park_volumes_unavailable", "the volumes of the environment could not be read", "", false},
+	{"handoff.park_interrupted", "the move's stop was interrupted: run kedgr migrate again", "run kedgr migrate again", true},
+	{"handoff.pull_state_failed", "the move's image pull could not be recorded", "", false},
+	{"handoff.pull_interrupted", "the move's image pull was interrupted: run kedgr migrate again", "run kedgr migrate again", true},
+	{"handoff.start_state", "the move is not starting its apps here", "", true},
+	{"handoff.start_app_not_waiting", "the app is not waiting to start", "", true},
+	{"handoff.start_release_mismatch", "the release is not the app's recorded release", "", true},
+	{"handoff.done_operation_mismatch", "the operation did not start the app from its recorded release", "", true},
+	{"handoff.reset_not_done", "the app is not marked done", "", true},
+	{"handoff.app_running", "the app is running", "", true},
+	{"handoff.seal_state", "the move is not waiting for its seal here", "", true},
+	{"handoff.seal_not_done", "an app of the environment has not started yet", "", true},
+	{"handoff.seal_changed", "the environment changed while it was checked: run kedgr migrate again", "run kedgr migrate again", true},
+	{"handoff.app_not_running", "an app of the environment is not running on this server", "", true},
+	{"handoff.purge_state", "the move holds no completion here", "", true},
+	{"handoff.purge_volume_failed", "a volume of the moved copy could not be removed: run kedgr migrate --cleanup again", "run kedgr migrate --cleanup again", true},
+	{"handoff.one_server_only", "kedgr migrate moves an environment whose cluster has one server", "", true},
+
+	{"runtime.previous_update_unsettled", "deadline exceeded before the previous service update settled", "", false},
+	{"scale.update_paused", "the service's last update is paused; deploy or restart the app before scaling", "deploy or restart the app before scaling", true},
+	{"scale.rollback_paused", "the service's last rollback is paused; deploy or restart the app before scaling", "deploy or restart the app before scaling", true},
+	{"scale.connector_every_server", "the connector runs on every matching server; change its placement instead", "change its placement instead", true},
+	{"scale.role_every_server", "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server", "set placement.per_server in the manifest to change how many run on each server", true},
+
+	{"remove.admin_required", "removing an app requires administrator access", "", true},
+	{"remove.app_required", "app name required", "", true},
+	{"remove.connector_use_ingress", "use ingress apply without an ingress block to remove managed ingress", "", true},
+	{"remove.interrupted", "remove interrupted; run remove again", "run remove again", true},
+	{"remove.service_failed", "service removal failed", "", false},
+	{"remove.volume_failed", "volume removal failed", "", false},
+	{"remove.compose_failed", "compose down failed", "", false},
+	{"remove.state_failed", "app state removal failed", "", false},
+	{"remove.journal_failed", "remove journal failed", "", false},
+
+	{"restore.admin_required", "restoring a backup requires administrator access", "", true},
+	{"restore.args_required", "a backup key and a new volume name are required", "", true},
+	{"restore.interrupted", "restore interrupted; remove the new volume if it exists and run restore again", "remove the new volume if it exists and run restore again", true},
+	{"restore.interrupted_cleaned", "restore interrupted; no partial volume is left", "", false},
+	{"restore.command_interrupted", "restore interrupted; the command may have loaded part of the backup", "", true},
+	{"command.role_or_service_only", "name a role or a service, not both", "", true},
+	{"command.service_for_compose", "use service for a Compose app", "", true},
+	{"command.role_for_image", "use role for an image app", "", true},
+	{"command.role_required", "role required for an app with several roles", "", true},
+
+	{"run.nonzero", "run returned nonzero", "", false},
+
+	{"secret_guard.history_unavailable", "the recorded releases cannot be read, so nothing is generated", "", true},
+
+	{"session.target_unavailable", "exec target unavailable", "", false},
+	{"auth.admin_required", "administrator required", "", false},
+	{"agent.stopping", "the agent is stopping", "", false},
+	{"session.ended_opening", "the session ended while it opened", "", false},
+	{"session.kind_invalid", "kind must be exec or run", "", true},
+	{"session.app_required", "app is required", "", true},
+	{"session.command_required", "command is required", "", true},
+	{"session.command_nul", "command must not contain a NUL byte", "", true},
+	{"session.size_needs_tty", "size needs tty", "", true},
+	{"session.role_or_service", "role and service are exclusive", "", true},
+	{"session.service_exec_only", "service is only for exec", "", true},
+	{"session.timeout_run_only", "timeout is only for run", "", true},
+
+	{"deploy.unit_removal_failed", "the release is applied, but a service left from a higher per_server could not be removed; deploy again", "", false},
 }
 
 var expectedFixedEvidence = map[Code]bool{
@@ -910,5 +1014,47 @@ func TestReasonAdviceIsPartOfTextOnce(t *testing.T) {
 				t.Fatalf("Error() %q != Text() %q", tc.r.Error(), tc.r.Text())
 			}
 		})
+	}
+}
+
+func TestCutoverReasonConstructors(t *testing.T) {
+	if got := ManifestVersionTooOld("v1.2.3-rc.1", "0.9.0"); got.Code() != ManifestMinVersion || got.Text() != "this manifest needs Kedgr v1.2.3-rc.1 or newer; this agent runs 0.9.0: upgrade it with kedgr setup" || got.Advice() != "upgrade it with kedgr setup" {
+		t.Fatalf("ManifestVersionTooOld valid = %+v", got)
+	}
+	for _, bad := range [][2]string{{"", "1.0.0"}, {"1.0.0", ""}, {"bad", "1.0.0"}, {"1.0.0", "1.0.0-"}, {"1.0.0", "1.0.0\nsecret"}} {
+		if got := ManifestVersionTooOld(bad[0], bad[1]); got.Code() != ManifestVersionUnsupported {
+			t.Fatalf("ManifestVersionTooOld(%q, %q) = %s, want %s", bad[0], bad[1], got.Code(), ManifestVersionUnsupported)
+		}
+	}
+
+	if got := SecretGuardAppState("api"); got.Code() != SecretGuardAppStateUnknown || got.Text() != "the state of app api cannot be established, so nothing is generated" {
+		t.Fatalf("SecretGuardAppState valid = %+v", got)
+	}
+	if got := SecretGuardAppState("BAD APP"); got.Code() != SecretGuardHistoryUnavailable {
+		t.Fatalf("SecretGuardAppState invalid = %s, want %s", got.Code(), SecretGuardHistoryUnavailable)
+	}
+
+	if got := SessionTerminalSize(0, 1001); got.Code() != SessionTerminalSizeOutOfRange || got.Text() != "terminal size 0x1001 is out of range" {
+		t.Fatalf("SessionTerminalSize = %+v", got)
+	}
+
+	if got := RetainedVolumeUnreachable("app_data", "srv-1"); got.Code() != RetainedVolumeUnreachableCode || got.Text() != "retained volume app_data remains on server srv-1 and could not be reached" {
+		t.Fatalf("RetainedVolumeUnreachable valid = %+v", got)
+	}
+	if got := RetainedVolumeUnreachable("-bad", "srv-1"); got.Code() != RemoveVolumeFailed {
+		t.Fatalf("RetainedVolumeUnreachable invalid volume = %s, want %s", got.Code(), RemoveVolumeFailed)
+	}
+	if got := RetainedVolumeUnreachable("app_data", "bad server"); got.Code() != RemoveVolumeFailed {
+		t.Fatalf("RetainedVolumeUnreachable invalid server = %s, want %s", got.Code(), RemoveVolumeFailed)
+	}
+
+	if got := RetainedVolumeInUse("app_data", "srv-1"); got.Code() != RetainedVolumeInUseCode || got.Text() != "volume app_data on srv-1 is in use; stop what uses it and run the removal again" || got.Advice() != "stop what uses it and run the removal again" {
+		t.Fatalf("RetainedVolumeInUse valid = %+v", got)
+	}
+	if got := RetainedVolumeInUse("-bad", "srv-1"); got.Code() != RemoveVolumeFailed {
+		t.Fatalf("RetainedVolumeInUse invalid volume = %s, want %s", got.Code(), RemoveVolumeFailed)
+	}
+	if got := RetainedVolumeInUse("app_data", "bad server"); got.Code() != RemoveVolumeFailed {
+		t.Fatalf("RetainedVolumeInUse invalid server = %s, want %s", got.Code(), RemoveVolumeFailed)
 	}
 }

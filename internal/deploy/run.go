@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"kedgr/internal/api"
@@ -23,18 +22,18 @@ const runStopGrace = 10
 // exec and a schema revert, which an operation of its own kind never shares.
 const runOrdinal = 30100
 
-const (
-	errRunCommand     Refusal = "run requires a command after --"
-	errRunTimeout     Refusal = "timeout must be from 1s to 24h"
-	errRunCompose     Refusal = "run is for image apps; use exec --service"
-	errRunRoles       Refusal = "the app has several roles: name one with --role"
-	errRunRoleUnknown Refusal = "role is not a role of the app"
-	errRunNonzero     Refusal = "run returned nonzero"
-	errRunPrepare     Refusal = "run preflight failed"
+var (
+	errRunCommand     = reason.Fixed(reason.RunCommandRequired)
+	errRunTimeout     = reason.Fixed(reason.RunTimeoutInvalid)
+	errRunCompose     = reason.Fixed(reason.RunImageAppOnly)
+	errRunRoles       = reason.Fixed(reason.RunRoleRequired)
+	errRunRoleUnknown = reason.Fixed(reason.RunRoleUnknown)
+	errRunNonzero     = reason.Fixed(reason.RunReturnedNonzero)
+	errRunPrepare     = reason.Fixed(reason.RunPreflightFailed)
 )
 
 // errRunNotDeployed is the refusal of a remove of an app that is not deployed, for a run of one too.
-const errRunNotDeployed = errRemoveNotDeployed
+var errRunNotDeployed = errRemoveNotDeployed
 
 // runEngine is what a run needs of Docker beyond the one-off container calls: removing the container once its output is kept.
 type runEngine interface {
@@ -158,7 +157,7 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 		if r, ok := reason.From(err); ok {
 			return failureAt(stepRunPrepare, r)
 		}
-		return failedAt(stepRunPrepare, publicOr(err, errRunPrepare).Error())
+		return failedAt(stepRunPrepare, errRunPrepare.Text())
 	}
 	defer func() {
 		capCtx, done := captureContext(ctx)
@@ -167,7 +166,10 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 	}()
 	h, server, err := c.oneOffHost(ctx, p, t.Role, t.Volumes)
 	if err != nil {
-		return failedAt(stepRunPlacement, publicOr(err, errRunPrepare).Error())
+		if r, ok := reason.From(err); ok {
+			return failureAt(stepRunPlacement, r)
+		}
+		return failedAt(stepRunPlacement, errRunPrepare.Text())
 	}
 	e, ok := h.(runEngine)
 	if !ok {
@@ -182,7 +184,7 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 	if err != nil {
 		return state.Outcome{State: "recovery_required", Err: "run journal requires recovery"}
 	}
-	outcome = failedAt(stepRunExecution, string(errRunNonzero))
+	outcome = failedAt(stepRunExecution, errRunNonzero.Text())
 	switch {
 	case runErr == nil:
 		outcome = state.Outcome{State: "succeeded"}
@@ -205,8 +207,8 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 		exit = -1
 		outcome.Err = "one-off outcome uncertain"
 		var failure *oneOffFailure
-		if errors.As(runErr, &failure) && strings.Contains(failure.diagnostic.Error, errTimedOut) {
-			outcome = failedAt(stepRunTimeout, "run timed out after "+t.Timeout.String())
+		if errors.As(runErr, &failure) && failure.timedOut {
+			outcome = failedAt(stepRunTimeout, reason.RunTimeout(t.Timeout).Text())
 		}
 	default:
 		return failedAt(stepRunPrepare, "run preflight failed")

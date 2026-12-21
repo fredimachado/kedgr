@@ -27,7 +27,7 @@ func applyAccess(f *ingressFixture, id string, m manifest.Manifest, replace bool
 // after the first n.
 func expectConflict(t *testing.T, f *ingressFixture, op state.Operation, n int, reason string) {
 	t.Helper()
-	if op.State != "failed" || op.Err != string(errIngressConflict) {
+	if op.State != "failed" || op.Err != errIngressConflict.Text() {
 		t.Fatalf("operation %s: %s, want the hostname conflict", op.State, op.Err)
 	}
 	if reasons := conflictReasons(t, f.store, op.ID); !slices.Contains(reasons, reason) {
@@ -93,7 +93,7 @@ func TestAccessRevocationFollowsEachWrite(t *testing.T) {
 		narrowed := declare(`"a@example.com"`, `"c@example.com"`)
 		n := writeCount(f)
 		f.cf.FailRequests("PUT", "/accounts/"+ingressAccount+"/access/policies/"+ops.ID, http.StatusInternalServerError)
-		if op := applyAccess(f, "fail", narrowed, false); op.State != "failed" || op.Err != string(errAccessUpdate) {
+		if op := applyAccess(f, "fail", narrowed, false); op.State != "failed" || op.Err != errAccessUpdate.Text() {
 			t.Fatalf("apply %s: %s", op.State, op.Err)
 		}
 		want := []string{"policy_update:" + family.ID, "revoke_tokens:" + apps[accessHost].ID, "injected_failure:HTTP 500"}
@@ -124,7 +124,7 @@ func TestAccessRevocationFollowsEachWrite(t *testing.T) {
 		rebound := declare("ops", "24h")
 		n := writeCount(f)
 		f.cf.FailRequests("PUT", "/accounts/"+ingressAccount+"/access/apps/"+apps[accessSibling].ID, http.StatusInternalServerError)
-		if op := applyAccess(f, "fail", rebound, false); op.State != "failed" || op.Err != string(errAccessUpdate) {
+		if op := applyAccess(f, "fail", rebound, false); op.State != "failed" || op.Err != errAccessUpdate.Text() {
 			t.Fatalf("apply %s: %s", op.State, op.Err)
 		}
 		ops := livePolicy(t, f, "ops")
@@ -381,7 +381,7 @@ func TestAccessWriteAnswersAreVerified(t *testing.T) {
 			editAnswer(f, tc.method, tc.path, tc.change)
 			op := applyAccess(f, "protect", m, false)
 			if !tc.ok {
-				if op.State != "failed" || op.Err != string(errAccessUpdate) {
+				if op.State != "failed" || op.Err != errAccessUpdate.Text() {
 					t.Fatalf("apply %s: %s, want the Access update refusal", op.State, op.Err)
 				}
 				if got := f.cf.Config(f.tunnel().ID); !bytes.Equal(got, config) {
@@ -462,7 +462,7 @@ func TestAccessRevocationSurvivesABadAnswer(t *testing.T) {
 			editAnswer(f, method, path, change)
 			n := writeCount(f)
 			m := declare(tc.after, tc.emails)
-			if op := applyAccess(f, "bad-answer", m, false); op.State != "failed" || op.Err != string(errAccessUpdate) {
+			if op := applyAccess(f, "bad-answer", m, false); op.State != "failed" || op.Err != errAccessUpdate.Text() {
 				t.Fatalf("apply %s: %s, want the Access update refusal", op.State, op.Err)
 			}
 			if got, want := writeLog(f, n), tc.written(f, apps); !slices.Equal(got, want) {
@@ -498,7 +498,7 @@ func TestAccessTakeoverRetriesAfterABadAnswer(t *testing.T) {
 			w.f.applyIngress("adopt", protectedManifest(t, accessDecl(`{"family":{"emails":["x@example.com"]}}`, ""), imageApp("api", "family", accessHost)))
 			config := w.f.cf.Config(w.f.tunnel().ID)
 			editAnswer(w.f, "PUT", "/accounts/"+ingressAccount+"/access/apps/"+a.ID, func(r map[string]json.RawMessage) { r["session_duration"] = json.RawMessage(`"1h"`) })
-			if op := applyAccess(w.f, "takeover", m, true); op.State != "failed" || op.Err != string(errAccessUpdate) {
+			if op := applyAccess(w.f, "takeover", m, true); op.State != "failed" || op.Err != errAccessUpdate.Text() {
 				t.Fatalf("takeover %s: %s, want the Access update refusal", op.State, op.Err)
 			}
 			if got := w.f.cf.Config(w.f.tunnel().ID); !bytes.Equal(got, config) {

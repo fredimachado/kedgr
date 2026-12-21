@@ -328,14 +328,14 @@ func TestComposeIngressConflictStopsBeforeUp(t *testing.T) {
 		name, want string
 		seed       func(p *composePublish)
 	}{
-		{"conflicting rule", string(errIngressConflict), func(p *composePublish) {
+		{"conflicting rule", errIngressConflict.Text(), func(p *composePublish) {
 			cfg, _ := json.Marshal(cloudflare.TunnelConfig{Ingress: []cloudflare.Rule{{Hostname: publishHost, Service: "http://elsewhere:80"}, {Service: "http_status:404"}}})
 			p.cf.SetConfig(p.tunnel, cfg)
 		}},
-		{"foreign managed record", string(errIngressConflict), func(p *composePublish) {
+		{"foreign managed record", errIngressConflict.Text(), func(p *composePublish) {
 			p.cf.AddRecord(p.zone, cloudflare.DNSRecord{Type: "CNAME", Name: publishHost, Content: cloudflare.TunnelTarget(p.tunnel), Proxied: true, Comment: cloudflare.RecordComment(scope.ID{Project: "shop", Environment: "elsewhere"})})
 		}},
-		{"changed account", string(errIngressChanged), func(p *composePublish) {
+		{"changed account", errIngressChanged.Text(), func(p *composePublish) {
 			p.m.Ingress.Cloudflare.AccountID = "another"
 		}},
 	} {
@@ -568,7 +568,7 @@ func TestComposePublishFailureKeepsRelease(t *testing.T) {
 		want string
 		fail func(p *composePublish)
 	}{
-		{"config put", string(errIngressPublish), func(p *composePublish) { p.cf.FailRequests("PUT", "/accounts/", http.StatusInternalServerError) }},
+		{"config put", errIngressPublish.Text(), func(p *composePublish) { p.cf.FailRequests("PUT", "/accounts/", http.StatusInternalServerError) }},
 		{"inventory after readiness", errComposeHostnameTarget.Text(), func(p *composePublish) { p.up[0].Networks = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

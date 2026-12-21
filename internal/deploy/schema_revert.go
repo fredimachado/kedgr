@@ -10,10 +10,8 @@ import (
 	"kedgr/internal/state"
 )
 
-// Refusal is a planning error whose text is safe to show to API clients.
-type Refusal string
-
-func (r Refusal) Error() string { return string(r) }
+// Refusal is a typed public refusal whose text is safe to show to API clients.
+type Refusal = reason.Reason
 
 var (
 	errNoMigration      = reason.Fixed(reason.RollbackNoMigration)
@@ -30,36 +28,34 @@ var (
 	errAdminRequired    = reason.Fixed(reason.RollbackAdminRequired)
 	errNotRecovering    = reason.Fixed(reason.RecoveryNotWaiting)
 	errResolveAdmin     = reason.Fixed(reason.RecoveryResolveAdmin)
-)
 
-const (
-	errReplaceAdmin          Refusal = "replacing existing routes or records requires administrator access"
-	errCloudflareSecret      Refusal = "Cloudflare API token secret unavailable"
-	errCloudflareToken       Refusal = "Cloudflare token check failed"
-	errCloudflareUnavailable Refusal = "Cloudflare unavailable"
-	errCloudflareReconnect   Refusal = "managed Cloudflare credential does not cover the required account or zones; run kedgr cloudflare connect"
-	errTunnelForeign         Refusal = "tunnel is managed by another hosted environment"
-	errTunnelNotRemote       Refusal = "tunnel is not remotely managed"
-	errIngressConflict       Refusal = "ingress hostname conflict"
-	errIngressPublish        Refusal = "ingress publish failed"
-	errIngressNotConfigured  Refusal = "managed ingress is not configured"
-	errTunnelToken           Refusal = "tunnel token unavailable"
-	errTunnelTokenRemoval    Refusal = "tunnel token removal failed"
-	errConnectorRemoval      Refusal = "connector removal failed"
-	errIngressState          Refusal = "ingress state recording failed"
-	errIngressNotApplied     Refusal = "managed ingress is not applied; run ingress apply"
-	errIngressChanged        Refusal = "managed ingress changed; run ingress apply"
+	errReplaceAdmin          = reason.Fixed(reason.IngressReplaceAdmin)
+	errCloudflareSecret      = reason.Fixed(reason.CloudflareSecretUnavailable)
+	errCloudflareToken       = reason.Fixed(reason.CloudflareTokenCheckFailed)
+	errCloudflareUnavailable = reason.Fixed(reason.CloudflareUnavailable)
+	errCloudflareReconnect   = reason.Fixed(reason.CloudflareReconnectRequired)
+	errTunnelForeign         = reason.Fixed(reason.TunnelForeignManaged)
+	errTunnelNotRemote       = reason.Fixed(reason.TunnelNotRemoteManaged)
+	errIngressConflict       = reason.Fixed(reason.IngressHostnameConflict)
+	errIngressPublish        = reason.Fixed(reason.IngressPublishFailed)
+	errIngressNotConfigured  = reason.Fixed(reason.IngressNotConfigured)
+	errTunnelToken           = reason.Fixed(reason.TunnelTokenUnavailable)
+	errTunnelTokenRemoval    = reason.Fixed(reason.TunnelTokenRemovalFailed)
+	errConnectorRemoval      = reason.Fixed(reason.ConnectorRemovalFailed)
+	errIngressState          = reason.Fixed(reason.IngressStateRecordingFailed)
+	errIngressNotApplied     = reason.Fixed(reason.IngressNotApplied)
+	errIngressChanged        = reason.Fixed(reason.IngressChanged)
 
 	// A permission text names only Cloudflare's authorization refusal in that API family.
-	errAccessTeam                           Refusal = "Cloudflare Zero Trust needs a team name; set up Zero Trust for this account"
-	errAccessAppsPermission                 Refusal = "Cloudflare Access needs Apps and Policies Edit permission"
-	errAccessOrganizationsPermission        Refusal = "Cloudflare Access needs Organizations, Identity Providers, and Groups Edit permission"
-	errManagedAccessAppsPermission          Refusal = "Cloudflare Access needs Apps and Policies Edit permission; run kedgr cloudflare connect at an interactive terminal to update the managed credential"
-	errManagedAccessOrganizationsPermission Refusal = "Cloudflare Access needs Organizations, Identity Providers, and Groups Edit permission; run kedgr cloudflare connect at an interactive terminal to update the managed credential"
-	errAccessUnavailable                    Refusal = "Cloudflare Access is unavailable"
-	errAccessConflict                       Refusal = "Cloudflare Access configuration conflicts with this hostname"
-	errAccessUpdate                         Refusal = "Cloudflare Access update failed"
-	errAccessRevoke                         Refusal = "Cloudflare Access token revocation failed"
+	errAccessTeam                           = reason.Fixed(reason.AccessTeamRequired)
+	errAccessAppsPermission                 = reason.Fixed(reason.AccessAppsPermission)
+	errAccessOrganizationsPermission        = reason.Fixed(reason.AccessOrganizationsPermission)
+	errManagedAccessAppsPermission          = reason.Fixed(reason.ManagedAccessAppsPermission)
+	errManagedAccessOrganizationsPermission = reason.Fixed(reason.ManagedAccessOrganizationsPermission)
+	errAccessUnavailable                    = reason.Fixed(reason.AccessUnavailable)
+	errAccessConflict                       = reason.Fixed(reason.AccessHostnameConflict)
+	errAccessUpdate                         = reason.Fixed(reason.AccessUpdateFailed)
+	errAccessRevoke                         = reason.Fixed(reason.AccessTokenRevocationFailed)
 )
 
 var errRevertMismatch = errors.New("schema revert did not reach target")

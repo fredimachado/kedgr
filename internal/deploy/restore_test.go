@@ -243,7 +243,7 @@ func TestAFailedRestoreIsReportedWithAPublicReason(t *testing.T) {
 		"server unreachable":   {&engine.ServerError{Server: "b", Fault: engine.ServerUnreachable}, "server b is unreachable"},
 		"server refusal kept":  {reason.ServerArchMismatch("b"), "server b runs a different CPU architecture; backups there are not supported yet"},
 		"invalid server error": {&engine.ServerError{Server: "bad server", Fault: engine.ServerUnreachable}, "restore failed"},
-		"unvalidated refusal":  {Refusal("secret-bearing detail"), "restore failed"},
+		"unvalidated refusal":  {errors.New("secret-bearing detail"), "restore failed"},
 		"unavailable refusal":  {errRestoreUnavailable, "restore failed"},
 	} {
 		r := &fakeRestorer{err: tc.err}
@@ -357,7 +357,7 @@ func TestAnInterruptedRestoreKeepsItsPartialVolumeAndRemovesItsHelperAtRecovery(
 	_, got := interruptedRestore(t, docker, func(id string) map[string]string {
 		return map[string]string{"kedgr.restore-operation": id}
 	})
-	if got.State != "interrupted" || got.Err != string(errRestoreInterrupted) || !PublicMessage(got.Err) {
+	if got.State != "interrupted" || got.Err != errRestoreInterrupted.Text() || !PublicMessage(got.Err) {
 		t.Fatalf("recovered: %+v", got)
 	}
 	if len(docker.removedV) != 0 || !slices.Equal(docker.removedC, []string{"h1"}) {
@@ -437,9 +437,9 @@ func TestRecoveryOfARestoreNeverRemovesAVolumeItDidNotCreate(t *testing.T) {
 		if got.State != "interrupted" || len(docker.removedV) != 0 {
 			t.Errorf("%s: %+v removed %v", name, got, docker.removedV)
 		}
-		want := string(errRestoreInterrupted)
+		want := errRestoreInterrupted.Text()
 		if name == "no such volume" {
-			want = string(errRestoreCleaned) // nothing was left to remove
+			want = errRestoreCleaned.Text() // nothing was left to remove
 		}
 		if got.Err != want {
 			t.Errorf("%s: error %q, want %q", name, got.Err, want)
@@ -450,7 +450,7 @@ func TestRecoveryOfARestoreNeverRemovesAVolumeItDidNotCreate(t *testing.T) {
 func TestRecoveryOfARestoreSaysWhenTheVolumeCouldNotBeRemoved(t *testing.T) {
 	docker := &restoreDocker{positiveEngine: &positiveEngine{}, volumes: map[string]map[string]string{}, volumeErr: &engine.StatusError{Code: 409}}
 	_, got := interruptedRestore(t, docker, func(id string) map[string]string { return map[string]string{"kedgr.restore-operation": id} })
-	if got.State != "interrupted" || got.Err != string(errRestoreInterrupted) {
+	if got.State != "interrupted" || got.Err != errRestoreInterrupted.Text() {
 		t.Fatalf("recovered: %+v", got)
 	}
 }
@@ -493,7 +493,7 @@ func TestAnInterruptedRestoreWithoutVolumeAccessEndsInterrupted(t *testing.T) {
 		t.Fatalf("recover: %v", err)
 	}
 	got, _ := c.Store.Operation(context.Background(), op.ID)
-	if got.State != "interrupted" || got.Err != string(errRestoreInterrupted) || !PublicMessage(got.Err) {
+	if got.State != "interrupted" || got.Err != errRestoreInterrupted.Text() || !PublicMessage(got.Err) {
 		t.Fatalf("recovered: %+v", got)
 	}
 	if _, err = c.Store.Active(context.Background()); err == nil {

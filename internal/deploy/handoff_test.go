@@ -502,7 +502,7 @@ func TestParkFailedMidwayKeepsAppList(t *testing.T) {
 	f := newParkFixture(t)
 	want := f.wantApps()
 	f.docker.failVolumes = true
-	if op := f.park("park"); op.State != "failed" || op.Err != string(errParkVolumes) {
+	if op := f.park("park"); op.State != "failed" || op.Err != errParkVolumes.Text() {
 		t.Fatalf("park %s: %s, want it to fail reading volumes", op.State, op.Err)
 	}
 	if got := f.recorded(); !sameApps(got, want) {

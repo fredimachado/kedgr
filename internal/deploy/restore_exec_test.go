@@ -115,21 +115,21 @@ func TestRestoreIntoACommandRefusesWhatCannotWorkBeforeAnythingIsLocked(t *testi
 		actor  Actor
 		want   string
 	}{
-		"not an administrator":    {func(*Request) {}, Actor{ID: "ci", Name: "ci"}, string(errRestoreAdmin)},
-		"into and a command":      {func(q *Request) { q.RestoreInto = "restored" }, restoreAdmin, string(errRestoreArgs)},
-		"no key":                  {func(q *Request) { q.RestoreKey = "" }, restoreAdmin, string(errRestoreArgs)},
-		"no app":                  {func(q *Request) { q.App = "" }, restoreAdmin, string(errRestoreArgs)},
-		"unknown app":             {func(q *Request) { q.App = "ghost" }, restoreAdmin, string(errRunNotDeployed)},
+		"not an administrator":    {func(*Request) {}, Actor{ID: "ci", Name: "ci"}, errRestoreAdmin.Text()},
+		"into and a command":      {func(q *Request) { q.RestoreInto = "restored" }, restoreAdmin, errRestoreArgs.Text()},
+		"no key":                  {func(q *Request) { q.RestoreKey = "" }, restoreAdmin, errRestoreArgs.Text()},
+		"no app":                  {func(q *Request) { q.App = "" }, restoreAdmin, errRestoreArgs.Text()},
+		"unknown app":             {func(q *Request) { q.App = "ghost" }, restoreAdmin, errRunNotDeployed.Text()},
 		"role of a Compose app":   {func(q *Request) { q.Service, q.Role = "", "web" }, restoreAdmin, "use service for a Compose app"},
 		"service of an image app": {func(q *Request) { q.App, q.Role, q.Service = "web", "", "web" }, restoreAdmin, "use role for an image app"},
 		"role and service":        {func(q *Request) { q.Role = "web" }, restoreAdmin, "name a role or a service, not both"},
-		"bad timeout":             {func(q *Request) { q.Timeout = "soon" }, restoreAdmin, string(errRunTimeout)},
+		"bad timeout":             {func(q *Request) { q.Timeout = "soon" }, restoreAdmin, errRunTimeout.Text()},
 	} {
 		req := execRestoreRequest("x-" + name)
 		tc.mutate(&req)
 		_, _, err := admit(t, c, context.Background(), tc.actor, req)
 		var refusal Refusal
-		if !errors.As(err, &refusal) || string(refusal) != tc.want {
+		if !errors.As(err, &refusal) || refusal.Text() != tc.want {
 			t.Errorf("%s: got %v, want %q", name, err, tc.want)
 		}
 	}
@@ -199,7 +199,7 @@ func TestAFailedRestoreCommandReportsItsExitCodeAndTheEndOfItsStderr(t *testing.
 		t.Fatal(err)
 	}
 	done := waitOperation(t, c, op.ID)
-	if done.State != "failed" || done.Err != string(errRestoreCommandFailed) || !PublicMessage(done.Err) {
+	if done.State != "failed" || done.Err != errRestoreCommandFailed.Text() || !PublicMessage(done.Err) {
 		t.Fatalf("operation: %+v", done)
 	}
 	if done.Reason != "command exited with code 1: pg_restore: error: could not connect, caf?" || safeReasonOK(done.Reason) == false {
@@ -221,7 +221,7 @@ func TestAFailedRestoreCommandReportsItsExitCodeAndTheEndOfItsStderr(t *testing.
 		t.Fatal(err)
 	}
 	done2 := waitOperation(t, c2, op2.ID)
-	if done2.State != "failed" || done2.Err != string(errRestoreCommandFailed) || done2.Reason != "command exited with code 1" {
+	if done2.State != "failed" || done2.Err != errRestoreCommandFailed.Text() || done2.Reason != "command exited with code 1" {
 		t.Fatalf("string-only Output promoted into reason: %+v", done2)
 	}
 }
@@ -253,11 +253,11 @@ func TestARestoreIntoACommandThatTimedOutOrCouldNotRunSaysSo(t *testing.T) {
 		want   string
 		reason string
 	}{
-		"timed out":     {&backup.CommandError{Outcome: jobs.Outcome{TimedOut: true}, Timeout: time.Hour}, string(errRestoreCommandFailed), "command timed out after 1h0m0s"},
-		"not run":       {&backup.CommandError{Outcome: jobs.Outcome{Refusal: reason.ComposeNoRunningContainer("db", "postgres"), Detail: "no running container for db/postgres"}}, string(errRestoreCommandFailed), "no running container for db/postgres"},
-		"refusal 285b":  {&backup.CommandError{Outcome: jobs.Outcome{Refusal: ref285, Detail: ref285.Text()}}, string(errRestoreCommandFailed), ref285.Text()[:280]},
-		"refusal >300b": {&backup.CommandError{Outcome: jobs.Outcome{Refusal: refOver300, Detail: refOver300.Text()}}, string(errRestoreCommandFailed), refOver300.Text()[:280]},
-		"detail only":   {&backup.CommandError{Outcome: jobs.Outcome{Detail: "no running container for db/postgres"}}, string(errRestoreCommandFailed), "restore failed: restore command execution"},
+		"timed out":     {&backup.CommandError{Outcome: jobs.Outcome{TimedOut: true}, Timeout: time.Hour}, errRestoreCommandFailed.Text(), "command timed out after 1h0m0s"},
+		"not run":       {&backup.CommandError{Outcome: jobs.Outcome{Refusal: reason.ComposeNoRunningContainer("db", "postgres"), Detail: "no running container for db/postgres"}}, errRestoreCommandFailed.Text(), "no running container for db/postgres"},
+		"refusal 285b":  {&backup.CommandError{Outcome: jobs.Outcome{Refusal: ref285, Detail: ref285.Text()}}, errRestoreCommandFailed.Text(), ref285.Text()[:280]},
+		"refusal >300b": {&backup.CommandError{Outcome: jobs.Outcome{Refusal: refOver300, Detail: refOver300.Text()}}, errRestoreCommandFailed.Text(), refOver300.Text()[:280]},
+		"detail only":   {&backup.CommandError{Outcome: jobs.Outcome{Detail: "no running container for db/postgres"}}, errRestoreCommandFailed.Text(), "restore failed: restore command execution"},
 		"checksum":      {backup.ErrChecksumMismatch, "backup checksum mismatch", "restore failed: restore command execution"},
 		"decrypt":       {backup.ErrDecrypt, "backup could not be decrypted", "restore failed: restore command execution"},
 		"unexpected":    {errors.New("/secret/path exploded"), "restore failed", "restore failed: restore command execution"},
@@ -288,7 +288,7 @@ func TestAnInterruptedRestoreIntoACommandSaysTheCommandMayHaveLoadedPartOfTheBac
 		t.Fatalf("recover: %v", err)
 	}
 	got, _ := c.Store.Operation(context.Background(), op.ID)
-	if got.State != "interrupted" || got.Err != string(errRestoreExecInterrupted) || !PublicMessage(got.Err) {
+	if got.State != "interrupted" || got.Err != errRestoreExecInterrupted.Text() || !PublicMessage(got.Err) {
 		t.Fatalf("recovered: %+v", got)
 	}
 	if _, err = c.Store.Active(context.Background()); err == nil {

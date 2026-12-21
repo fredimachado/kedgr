@@ -13,6 +13,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -127,7 +128,7 @@ func notARelease(id int64, app string) *api.Error {
 func releaseSide(r state.Release) (*ReleaseSide, error) {
 	var m manifest.Manifest
 	if json.Unmarshal(r.Manifest, &m) != nil {
-		return nil, Refusal("saved release invalid")
+		return nil, reason.Fixed(reason.SavedReleaseInvalid)
 	}
 	m.Connector = r.App == manifest.ConnectorAppName
 	return &ReleaseSide{Manifest: m, Image: r.Digest, Tag: r.Tag}, nil

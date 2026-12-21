@@ -70,7 +70,7 @@ func TestComposeTransportFaultsCarryTheServersText(t *testing.T) {
 			op, _, err := admit(t, c, context.Background(), Actor{ID: "admin", Admin: true}, req)
 			if err != nil {
 				var r Refusal
-				if !errors.As(err, &r) || string(r) != want {
+				if !errors.As(err, &r) || r.Text() != want {
 					t.Fatalf("%s refused with %v, want %q", tc.op, err, want)
 				}
 			} else if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != want {

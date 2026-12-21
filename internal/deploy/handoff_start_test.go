@@ -424,7 +424,7 @@ func TestStatefulStartJudgesKeptContainersAgainstTheirPins(t *testing.T) {
 		f := newStartFixture(t, true, db)
 		movedTag(f)
 		upMakes(f, "moved")
-		if failed := f.start("restore", startPins); failed != "failed: "+string(errComposeGuard) {
+		if failed := f.start("restore", startPins); failed != "failed: "+errComposeGuard.Text() {
 			t.Fatalf("restore %q, want the guard after up to fail it", failed)
 		}
 	})
@@ -864,8 +864,8 @@ func TestHandoffTagFailureStopsBeforeUp(t *testing.T) {
 	f := newStartFixture(t, false)
 	f.docker.local = map[string]bool{dbPin: true, workerPin: true}
 	f.docker.tagErr = errors.New("docker tag failed")
-	if failed := f.start("start", startPins); failed != "failed: "+string(errComposeFailed) {
-		t.Fatalf("handoff start = %q, want %q", failed, "failed: "+string(errComposeFailed))
+	if failed := f.start("start", startPins); failed != "failed: "+errComposeFailed.Text() {
+		t.Fatalf("handoff start = %q, want %q", failed, "failed: "+errComposeFailed.Text())
 	}
 	if ups := f.composeRuns("up"); len(ups) != 0 {
 		t.Fatalf("up ran %d times after tag failure, want 0", len(ups))

@@ -24,10 +24,10 @@ import (
 	"kedgr/internal/state"
 )
 
-const (
-	errRuntimePreviousUpdateUnsettled Refusal = "deadline exceeded before the previous service update settled"
-	errScaleUpdatePaused              Refusal = "the service's last update is paused; deploy or restart the app before scaling"
-	errScaleRollbackPaused            Refusal = "the service's last rollback is paused; deploy or restart the app before scaling"
+var (
+	errRuntimePreviousUpdateUnsettled = reason.Fixed(reason.PreviousUpdateUnsettled)
+	errScaleUpdatePaused              = reason.Fixed(reason.ScaleUpdatePaused)
+	errScaleRollbackPaused            = reason.Fixed(reason.ScaleRollbackPaused)
 )
 
 func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, operation, kind string, count *int) (json.RawMessage, int, error) {
@@ -220,39 +220,39 @@ func (c *Controller) inspectOperation(ctx context.Context, req Request, operatio
 }
 
 // errScaleEveryServer refuses scaling a managed connector that runs in Swarm global mode on every matching server.
-const errScaleEveryServer Refusal = "the connector runs on every matching server; change its placement instead"
+var errScaleEveryServer = reason.Fixed(reason.ScaleConnectorEveryServer)
 
 // errScaleEveryServerRole refuses scaling an image role that runs on every matching server.
-const errScaleEveryServerRole Refusal = "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server"
+var errScaleEveryServerRole = reason.Fixed(reason.ScaleRoleEveryServer)
 
-// scaleEveryServer is the refusal of a scale of role of app in applied manifest m, or "" when this check does not
-// refuse it: errScaleEveryServer for the managed connector, errScaleEveryServerRole for an image role. It refuses an
-// image role only when role names a role of the app, or is empty and the app has exactly one role.
+// scaleEveryServer is the refusal of a scale of role of app in applied manifest m, or the zero Reason when this check
+// does not refuse it: errScaleEveryServer for the managed connector, errScaleEveryServerRole for an image role. It refuses
+// an image role only when role names a role of the app, or is empty and the app has exactly one role.
 func scaleEveryServer(m manifest.Manifest, app, role string) Refusal {
 	if app == manifest.ConnectorAppName {
 		if _, ok := m.ConnectorWhere().(manifest.EveryServer); ok {
 			return errScaleEveryServer
 		}
-		return ""
+		return Refusal{}
 	}
 	a, ok := m.Apps[app]
 	if !ok || a.Kind != "image" {
-		return ""
+		return Refusal{}
 	}
 	if role == "" {
 		if len(a.Roles) != 1 {
-			return ""
+			return Refusal{}
 		}
 		for name := range a.Roles {
 			role = name
 		}
 	} else if _, exists := a.Roles[role]; !exists {
-		return ""
+		return Refusal{}
 	}
 	if _, ok := m.RoleWhere(app, role).(manifest.EveryServer); ok {
 		return errScaleEveryServerRole
 	}
-	return ""
+	return Refusal{}
 }
 
 func (c *Controller) planOperation(ctx context.Context, actor Actor, req Request) (Plan, error) {
@@ -265,7 +265,7 @@ func (c *Controller) planOperation(ctx context.Context, actor Actor, req Request
 			return c.planComposeOperation(ctx, req, m)
 		}
 		if req.Kind == "scale" {
-			if refusal := scaleEveryServer(m, req.App, req.Role); refusal != "" {
+			if refusal := scaleEveryServer(m, req.App, req.Role); !refusal.IsZero() {
 				return Plan{}, refusal
 			}
 		}
@@ -397,13 +397,13 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 	}
 	if compose {
 		if req.Kind == "scale" {
-			return failedAt(stepScaleKind, string(errScaleCompose))
+			return failedAt(stepScaleKind, errScaleCompose.Text())
 		}
 		return c.runComposeRestart(ctx, m, req)
 	}
 	if req.Kind == "scale" {
-		if refusal := scaleEveryServer(m, req.App, req.Role); refusal != "" {
-			return failedAt(stepScalePlacement, string(refusal))
+		if refusal := scaleEveryServer(m, req.App, req.Role); !refusal.IsZero() {
+			return failedAt(stepScalePlacement, refusal.Text())
 		}
 	}
 	var bindings []state.Binding
@@ -533,13 +533,13 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 	if err := applyIntent(unitCtx, c.Store, c.engine(), op.ID, i, step.auth); err != nil {
 		switch {
 		case errors.Is(err, errPreviousUpdateUnsettled):
-			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousUpdate, stepScalePreviousUpdate), string(errRuntimePreviousUpdateUnsettled))
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousUpdate, stepScalePreviousUpdate), errRuntimePreviousUpdateUnsettled.Text())
 			return &out
 		case errors.Is(err, errScaleUpdatePaused):
-			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), string(errScaleUpdatePaused))
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), errScaleUpdatePaused.Text())
 			return &out
 		case errors.Is(err, errScaleRollbackPaused):
-			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), string(errScaleRollbackPaused))
+			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), errScaleRollbackPaused.Text())
 			return &out
 		}
 		out := c.runtimeRecovery(unitCtx, "update", "service update requires recovery", err)
@@ -788,7 +788,7 @@ func pruneCandidates(owned []state.AcquiredImage, refs, ids map[string]bool) []s
 }
 
 // errPruneHistory is the failure to read what the state holds about releases and acquired images.
-const errPruneHistory Refusal = "release history unavailable"
+var errPruneHistory = reason.Fixed(reason.PruneReleaseHistoryUnavailable)
 
 var (
 	errAppliedRelease  = errors.New("applied release unavailable")
@@ -1186,10 +1186,6 @@ func (c *Controller) runExec(ctx context.Context, op state.Operation, actor Acto
 	if err != nil {
 		if r, ok := reason.From(err); ok {
 			return failureAt(stepExecTarget, r)
-		}
-		var r Refusal
-		if errors.As(err, &r) {
-			return failedAt(stepExecTarget, string(r))
 		}
 		return failedAt(stepExecTarget, "exec target unavailable")
 	}

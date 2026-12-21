@@ -135,7 +135,7 @@ func TestMatchingHostsSkipOnlyUnregisteredNodesAnywhere(t *testing.T) {
 // soleHost is the agent's host when the cluster has one node, and a fixed refusal otherwise.
 func TestSoleHostRefusesSeveralServers(t *testing.T) {
 	c, _ := productionPlacement(t, hostWorkCluster())
-	if h, err := c.soleHost(context.Background()); h != nil || errText(err) != string(errMigrateOneServer) || !PublicMessage(string(errMigrateOneServer)) {
+	if h, err := c.soleHost(context.Background()); h != nil || errText(err) != errMigrateOneServer.Text() || !PublicMessage(errMigrateOneServer.Text()) {
 		t.Fatalf("sole host of five nodes %v: %v", h, err)
 	}
 	one, _ := productionPlacement(t, &countedCluster{nodes: []engine.Node{readyLabelled("n1", "a", map[string]string{"kedgr.server": "a"})}})

@@ -871,10 +871,10 @@ func TestLoweringPerServerRemovalFailureKeepsTheRelease(t *testing.T) {
 	e.mu.Unlock()
 
 	op := f.deploy("dep-lower-rmfail", "api", img2, m1)
-	if op.State != "failed" || op.Err != string(errUnitRemove) {
+	if op.State != "failed" || op.Err != errUnitRemove.Text() {
 		t.Fatalf("state=%s err=%q, want failed with %q", op.State, op.Err, errUnitRemove)
 	}
-	if !PublicMessage(string(errUnitRemove)) {
+	if !PublicMessage(errUnitRemove.Text()) {
 		t.Fatalf("PublicMessage(errUnitRemove) = false, want true")
 	}
 

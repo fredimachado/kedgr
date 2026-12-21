@@ -247,6 +247,38 @@ func StatefulKeepProject(app string) Reason {
 	}
 }
 
+func RetainedVolumeUnreachable(volume, server string) Reason {
+	if !dockername.Valid(volume) || !validResolvedServer(server) {
+		return Fixed(RemoveVolumeFailed)
+	}
+	text := "retained volume " + volume + " remains on server " + server + " and could not be reached"
+	if len(text) > MaxCategoryBytes {
+		return Fixed(RemoveVolumeFailed)
+	}
+	return Reason{
+		code: RetainedVolumeUnreachableCode,
+		text: text,
+		kind: actionable,
+	}
+}
+
+func RetainedVolumeInUse(volume, server string) Reason {
+	const advice = "stop what uses it and run the removal again"
+	if !dockername.Valid(volume) || !validResolvedServer(server) {
+		return Fixed(RemoveVolumeFailed)
+	}
+	text := "volume " + volume + " on " + server + " is in use; " + advice
+	if len(text) > MaxCategoryBytes {
+		return Fixed(RemoveVolumeFailed)
+	}
+	return Reason{
+		code:   RetainedVolumeInUseCode,
+		text:   text,
+		advice: advice,
+		kind:   actionable,
+	}
+}
+
 func isASCIIAlphaNum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }

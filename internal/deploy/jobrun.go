@@ -248,32 +248,7 @@ func refusedRun(out jobs.Outcome, err error) (jobs.Outcome, error) {
 	if r, ok := reason.From(err); ok {
 		return commandRefusal(out, r), nil
 	}
-	if r, ok := runRefusalReason(err); ok {
-		return commandRefusal(out, r), nil
-	}
 	return out, err
-}
-
-// Transitional mapping for unmigrated fixed run.go sentinel Refusals until slice 7 turns Refusal into reason.Reason.
-func runRefusalReason(err error) (reason.Reason, bool) {
-	switch {
-	case errors.Is(err, errRunCommand):
-		return reason.Fixed(reason.RunCommandRequired), true
-	case errors.Is(err, errRunTimeout):
-		return reason.Fixed(reason.RunTimeoutInvalid), true
-	case errors.Is(err, errRunCompose):
-		return reason.Fixed(reason.RunImageAppOnly), true
-	case errors.Is(err, errRunRoles):
-		return reason.Fixed(reason.RunRoleRequired), true
-	case errors.Is(err, errRunRoleUnknown):
-		return reason.Fixed(reason.RunRoleUnknown), true
-	case errors.Is(err, errRunNotDeployed):
-		return reason.Fixed(reason.AppNotDeployed), true
-	case errors.Is(err, errRunPrepare):
-		return reason.Fixed(reason.RunPreflightFailed), true
-	default:
-		return reason.Reason{}, false
-	}
 }
 
 // lastLines delegates to captureCommandTail for the redacted tail and reviewed command excerpt.

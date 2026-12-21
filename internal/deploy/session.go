@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,16 +29,51 @@ const sessionStopGrace = 3
 var ErrTooManySessions = errors.New("too many interactive sessions")
 
 // errSessionTarget is the refusal of an exec session whose container cannot be chosen, as the exec operation's own.
-const errSessionTarget Refusal = "exec target unavailable"
+var errSessionTarget = reason.Fixed(reason.SessionTargetUnavailable)
 
 // errSessionAdmin is the refusal of a session for a person who is not an administrator.
-const errSessionAdmin Refusal = "administrator required"
+var errSessionAdmin = reason.Fixed(reason.AdminRequired)
 
 // errSessionsStopped is the refusal of a session once the agent has begun to stop.
-const errSessionsStopped Refusal = "the agent is stopping"
+var errSessionsStopped = reason.Fixed(reason.AgentStopping)
 
 // errSessionEnded is the refusal of a session whose open was ended, by its request or by a park, before it was wholly open.
-const errSessionEnded Refusal = "the session ended while it opened"
+var errSessionEnded = reason.Fixed(reason.SessionEndedOpening)
+
+func checkSessionRequest(r session.Request) (reason.Reason, bool) {
+	if r.Kind != "exec" && r.Kind != "run" {
+		return reason.Fixed(reason.SessionKindInvalid), true
+	}
+	if r.App == "" {
+		return reason.Fixed(reason.SessionAppRequired), true
+	}
+	if len(r.Command) == 0 || r.Command[0] == "" {
+		return reason.Fixed(reason.SessionCommandRequired), true
+	}
+	for _, a := range r.Command {
+		if strings.ContainsRune(a, 0) {
+			return reason.Fixed(reason.SessionCommandNUL), true
+		}
+	}
+	if r.Size != nil {
+		if !r.TTY {
+			return reason.Fixed(reason.SessionSizeNeedsTTY), true
+		}
+		if r.Size.Rows < 1 || r.Size.Rows > 1000 || r.Size.Cols < 1 || r.Size.Cols > 1000 {
+			return reason.SessionTerminalSize(r.Size.Rows, r.Size.Cols), true
+		}
+	}
+	if r.Role != "" && r.Service != "" {
+		return reason.Fixed(reason.SessionRoleOrService), true
+	}
+	if r.Service != "" && r.Kind != "exec" {
+		return reason.Fixed(reason.SessionServiceExecOnly), true
+	}
+	if r.Timeout != "" && r.Kind != "run" {
+		return reason.Fixed(reason.SessionTimeoutRunOnly), true
+	}
+	return reason.Reason{}, false
+}
 
 // execSessionEngine is what an exec session needs of Docker beyond choosing the container.
 type execSessionEngine interface {
@@ -195,8 +231,8 @@ func (c *Controller) OpenSession(ctx context.Context, actor Actor, req session.R
 	if !actor.Admin {
 		return nil, errSessionAdmin
 	}
-	if err := req.Check(); err != nil {
-		return nil, Refusal(err.Error())
+	if r, refused := checkSessionRequest(req); refused {
+		return nil, r
 	}
 	// An interactive exec or run is refused while a handoff holds the environment, as the exec and run operations are.
 	if c.Store != nil {
@@ -241,22 +277,13 @@ func (c *Controller) OpenSession(ctx context.Context, actor Actor, req session.R
 	return s, nil
 }
 
-// publicOr is err when it is a refusal, which says what to do, and otherwise the refusal fallback.
-func publicOr(err error, fallback Refusal) error {
-	if r, ok := reason.From(err); ok {
-		return r
-	}
-	var r Refusal
-	if errors.As(err, &r) {
-		return r
-	}
-	return fallback
-}
-
 func (c *Controller) openExecSession(ctx context.Context, s *Session, req session.Request) error {
 	target, err := c.execTarget(ctx, Request{DeployRequest: api.DeployRequest{App: req.App, Role: req.Role, Service: req.Service, Command: req.Command}})
 	if err != nil {
-		return publicOr(err, errSessionTarget)
+		if r, ok := reason.From(err); ok {
+			return r
+		}
+		return errSessionTarget
 	}
 	e, ok := target.host.(execSessionEngine)
 	if !ok {
@@ -301,7 +328,10 @@ func (c *Controller) openRunSession(ctx context.Context, s *Session, req session
 	ctx = withHostScope(ctx)
 	t, p, reserved, err := c.prepareRun(ctx, Request{DeployRequest: api.DeployRequest{App: req.App, Role: req.Role, Command: req.Command, Timeout: req.Timeout}})
 	if err != nil {
-		return publicOr(err, errRunPrepare)
+		if r, ok := reason.From(err); ok {
+			return r
+		}
+		return errRunPrepare
 	}
 	// Sessions have no operation journal; a crash can leave a reserved claim behind (issue #46).
 	transferred := false
@@ -314,7 +344,10 @@ func (c *Controller) openRunSession(ctx context.Context, s *Session, req session
 	}()
 	h, _, err := c.oneOffHost(ctx, p, t.Role, t.Volumes)
 	if err != nil {
-		return publicOr(err, errRunPrepare)
+		if r, ok := reason.From(err); ok {
+			return r
+		}
+		return errRunPrepare
 	}
 	e, ok := h.(runSessionEngine)
 	if !ok {
@@ -391,7 +424,7 @@ func (c *Controller) openRunSession(ctx context.Context, s *Session, req session
 		}
 		exited.Store(true)
 		if timedOut.Load() {
-			return 0, Refusal("run timed out after " + limit.String())
+			return 0, reason.RunTimeout(limit)
 		}
 		return code, nil
 	}

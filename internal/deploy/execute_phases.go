@@ -412,10 +412,10 @@ func (c *Controller) rollDeployRoles(ctx context.Context, d *deployRun) bool {
 		if w.replace {
 			if err := c.replaceConnectorRole(rollCtx, d.opID, w.intent); err != nil {
 				stopRoll()
-				d.outcome = state.Outcome{State: "recovery_required", Err: string(errConnectorReplaceRecovery)}
+				d.outcome = state.Outcome{State: "recovery_required", Err: errConnectorReplaceRecovery.Text()}
 				var before beforeServiceMutation
 				if errors.As(err, &before) {
-					d.outcome = failedAt(stepDeployConnector, string(errConnectorReplace))
+					d.outcome = failedAt(stepDeployConnector, errConnectorReplace.Text())
 				}
 				return false
 			}
@@ -622,7 +622,7 @@ func (c *Controller) finishDeployRelease(ctx context.Context, d *deployRun) {
 	}
 	if d.outcome.Release != nil && len(d.surplus) > 0 {
 		if rmErr := c.removeSurplusUnits(ctx, d); rmErr != nil && d.outcome.State == "succeeded" {
-			d.outcome = failedOutcomeAt(stepDeploySurplusRemoval, string(errUnitRemove), d.outcome)
+			d.outcome = failedOutcomeAt(stepDeploySurplusRemoval, errUnitRemove.Text(), d.outcome)
 		}
 	}
 	if d.outcome.State == "succeeded" {

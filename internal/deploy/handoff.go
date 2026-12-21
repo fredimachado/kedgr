@@ -23,16 +23,16 @@ import (
 )
 
 // The park's failures. Each is fixed text that names nothing of the environment.
-const (
-	errParkState       Refusal = "the move's stop could not be recorded"
-	errParkHelper      Refusal = "the probe helper could not be removed for the move"
-	errParkStop        Refusal = "an app could not be stopped for the move"
-	errParkContainers  Refusal = "containers of the environment are still running"
-	errParkVolumes     Refusal = "the volumes of the environment could not be read"
-	errParkInterrupted Refusal = "the move's stop was interrupted: run kedgr migrate again"
-	errPullState       Refusal = "the move's image pull could not be recorded"
-	errPullImage       Refusal = "image pull failed"
-	errPullInterrupted Refusal = "the move's image pull was interrupted: run kedgr migrate again"
+var (
+	errParkState       = reason.Fixed(reason.HandoffParkStateFailed)
+	errParkHelper      = reason.Fixed(reason.HandoffParkHelperFailed)
+	errParkStop        = reason.Fixed(reason.HandoffParkStopFailed)
+	errParkContainers  = reason.Fixed(reason.HandoffParkContainersRunning)
+	errParkVolumes     = reason.Fixed(reason.HandoffParkVolumesUnavailable)
+	errParkInterrupted = reason.Fixed(reason.HandoffParkInterrupted)
+	errPullState       = reason.Fixed(reason.HandoffPullStateFailed)
+	errPullImage       = reason.Fixed(reason.ImagePullFailed)
+	errPullInterrupted = reason.Fixed(reason.HandoffPullInterrupted)
 )
 
 // containersGoneWait is how long a park waits for the environment's containers to go once its apps are stopped.
@@ -446,11 +446,11 @@ func (c *Controller) HandoffPull(ctx context.Context, actor Actor, req Request, 
 func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outcome {
 	h, ok, err := c.Store.Handoff(ctx)
 	if err != nil || !ok || h.Phase != state.HandoffParked || h.Side != state.HandoffTarget || h.Attempt != req.move {
-		return failedAt(stepPullState, string(errPullState))
+		return failedAt(stepPullState, errPullState.Text())
 	}
 	apps, err := c.Store.HandoffApps(ctx)
 	if err != nil {
-		return failedAt(stepPullApps, string(errPullState))
+		return failedAt(stepPullApps, errPullState.Text())
 	}
 	for _, a := range apps {
 		if a.Pulled {
@@ -458,7 +458,7 @@ func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outc
 		}
 		m, err := c.recordedManifest(ctx, a)
 		if err != nil {
-			return failedAt(stepPullManifest, string(errPullState))
+			return failedAt(stepPullManifest, errPullState.Text())
 		}
 		refs := slices.Sorted(maps.Values(a.Pins))
 		if a.Image != "" {
@@ -467,11 +467,11 @@ func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outc
 		for _, ref := range refs {
 			named, err := reference.ParseNormalizedNamed(ref)
 			if err != nil {
-				return failedAt(stepPullPin, string(errPullImage))
+				return failedAt(stepPullPin, errPullImage.Text())
 			}
 			auth, err := c.registryAuth(ctx, m, reference.Domain(named), false)
 			if err != nil {
-				return failedAt(stepPullCredentials, string(errPullImage))
+				return failedAt(stepPullCredentials, errPullImage.Text())
 			}
 			if _, failure, err := c.ensureHandoffReference(ctx, ref, auth); err != nil {
 				logctx.From(ctx, c.Log).WarnContext(ctx, "handoff image unavailable", "failure", failure.Text())
@@ -479,7 +479,7 @@ func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outc
 			}
 		}
 		if err := c.Store.MarkPulled(ctx, req.move, a.Name); err != nil {
-			return failedAt(stepPullProgress, string(errPullState))
+			return failedAt(stepPullProgress, errPullState.Text())
 		}
 	}
 	return state.Outcome{State: "succeeded"}
@@ -835,36 +835,36 @@ func handoffPlacement(m manifest.Manifest, app string) ([]string, []api.HandoffP
 func (c *Controller) runPark(ctx context.Context) state.Outcome {
 	h, ok, err := c.Store.Handoff(ctx)
 	if err != nil || !ok || h.Side != state.HandoffSource || (h.Phase != state.HandoffStopping && h.Phase != state.HandoffParked) {
-		return failedAt(stepParkState, string(errParkState))
+		return failedAt(stepParkState, errParkState.Text())
 	}
 	if h.Phase == state.HandoffParked {
 		return state.Outcome{State: "succeeded"}
 	}
 	apps, err := c.Store.HandoffApps(ctx)
 	if err != nil {
-		return failedAt(stepParkApps, string(errParkState))
+		return failedAt(stepParkApps, errParkState.Text())
 	}
 	if c.DropProbeHelper != nil {
 		if err := c.DropProbeHelper(ctx); err != nil {
-			return failedAt(stepParkHelper, string(errParkHelper))
+			return failedAt(stepParkHelper, errParkHelper.Text())
 		}
 	}
 	// The claims of what is stopped are collected here and never released.
 	ctx, _, _ = removalContext(ctx)
 	for i := len(apps) - 1; i >= 0; i-- {
 		if err := c.stopForPark(ctx, apps[i]); err != nil {
-			return failedAt(stepParkStop, string(errParkStop))
+			return failedAt(stepParkStop, errParkStop.Text())
 		}
 	}
 	if err := c.waitContainersGone(ctx, apps); err != nil {
-		return failedAt(stepParkDrain, string(errParkContainers))
+		return failedAt(stepParkDrain, errParkContainers.Text())
 	}
 	vols, _, err := c.handoffVolumes(ctx, apps, false)
 	if err != nil {
-		return failedAt(stepParkVolumes, string(errParkVolumes))
+		return failedAt(stepParkVolumes, errParkVolumes.Text())
 	}
 	if err := c.Store.FinishPark(ctx, h.Attempt, vols); err != nil {
-		return failedAt(stepParkRecording, string(errParkState))
+		return failedAt(stepParkRecording, errParkState.Text())
 	}
 	return state.Outcome{State: "succeeded"}
 }

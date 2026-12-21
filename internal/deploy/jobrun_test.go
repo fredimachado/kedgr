@@ -289,7 +289,7 @@ func TestRunJobSaysWhyItCouldNotRun(t *testing.T) {
 		want string
 	}{
 		{"app not deployed", manifest.Job{App: "other", Role: "web", Command: []string{"true"}}, "app is not deployed"},
-		{"unknown role", manifest.Job{App: "web", Role: "ghost", Command: []string{"true"}}, string(errRunRoleUnknown)},
+		{"unknown role", manifest.Job{App: "web", Role: "ghost", Command: []string{"true"}}, errRunRoleUnknown.Text()},
 	} {
 		out, err := c.RunJob(context.Background(), m, "report", tc.job, 11)
 		if err != nil || out.Exit != nil || out.Detail != tc.want {

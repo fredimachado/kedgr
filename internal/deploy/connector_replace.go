@@ -7,14 +7,18 @@ import (
 
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
 const (
-	connectorRemoveKind                 = "connector_remove"
-	connectorReplaceNote                = "connector replaced: switching between every_server and a fixed replica count restarts it, so the tunnel is briefly down"
-	errConnectorReplace         Refusal = "connector replacement failed"
-	errConnectorReplaceRecovery Refusal = "connector replacement recovery required"
+	connectorRemoveKind  = "connector_remove"
+	connectorReplaceNote = "connector replaced: switching between every_server and a fixed replica count restarts it, so the tunnel is briefly down"
+)
+
+var (
+	errConnectorReplace         = reason.Fixed(reason.ConnectorReplaceFailed)
+	errConnectorReplaceRecovery = reason.Fixed(reason.ConnectorReplaceRecovery)
 )
 
 func connectorModeChanges(req Request, role string, spec json.RawMessage) bool {

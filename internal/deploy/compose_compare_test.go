@@ -91,7 +91,7 @@ func TestComposeDryRunRefusesAMalformedPlatformPin(t *testing.T) {
 		t.Fatalf("dry run with a malformed platform: %v, want %q", err, errComposeConfig)
 	}
 	got := deployCompose(t, c, Actor{ID: "ci"}, composeReq("pin", composeFileOne, composeApp(true)))
-	if got.State != "failed" || got.Err != string(errComposeConfig) {
+	if got.State != "failed" || got.Err != errComposeConfig.Text() {
 		t.Fatalf("operation %s %q", got.State, got.Err)
 	}
 	if runner.upRuns() != 0 {
@@ -364,7 +364,7 @@ func statefulDeployed(t *testing.T) (*Controller, *state.Store, *fakeCompose, *c
 // with ok false.
 func wantGuardFailure(t *testing.T, s *state.Store, op state.Operation, applied int64) {
 	t.Helper()
-	if op.State != "failed" || op.Err != string(errComposeGuard) {
+	if op.State != "failed" || op.Err != errComposeGuard.Text() {
 		t.Fatalf("operation %s %q, want failed with %q", op.State, op.Err, errComposeGuard)
 	}
 	rel, err := s.Applied(context.Background(), "db")
@@ -443,7 +443,7 @@ func TestGuardAcceptsAFirstApplyWithVolumesFrom(t *testing.T) {
 }
 
 func TestErrComposeGuardIsPublic(t *testing.T) {
-	if !PublicMessage(string(errComposeGuard)) {
+	if !PublicMessage(errComposeGuard.Text()) {
 		t.Fatal("the guard refusal is not public")
 	}
 }

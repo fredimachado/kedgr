@@ -21,7 +21,7 @@ import (
 
 func TestOperationErrorShowsOnlyRefusals(t *testing.T) {
 	refused := httptest.NewRecorder()
-	operationError(refused, deploy.Refusal("a newer release followed the migration; use --to"))
+	operationError(refused, reason.Fixed(reason.RollbackNewerRelease))
 	if refused.Code != http.StatusBadRequest || !strings.Contains(refused.Body.String(), "a newer release followed the migration; use --to") {
 		t.Fatalf("refusal: %d %s", refused.Code, refused.Body.String())
 	}
@@ -38,7 +38,7 @@ func TestOperationErrorShowsOnlyRefusals(t *testing.T) {
 		t.Fatalf("typed reason leaked cause: %s", typedWithNoRows.Body.String())
 	}
 	refusalWithNoRows := httptest.NewRecorder()
-	operationError(refusalWithNoRows, errors.Join(deploy.Refusal("a newer release followed the migration; use --to"), sql.ErrNoRows))
+	operationError(refusalWithNoRows, errors.Join(reason.Fixed(reason.RollbackNewerRelease), sql.ErrNoRows))
 	assertErrorResponse(t, refusalWithNoRows, http.StatusBadRequest, "operation_failed", "a newer release followed the migration; use --to")
 
 	// *api.Error keeps priority over state errors and sql.ErrNoRows.

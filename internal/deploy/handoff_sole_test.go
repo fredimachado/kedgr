@@ -64,7 +64,7 @@ func TestMigrateRefusesAClusterOfSeveralServers(t *testing.T) {
 	admin := Actor{ID: "admin", Admin: true}
 	refused := func(t *testing.T, what string, err error) {
 		t.Helper()
-		if errText(err) != string(errMigrateOneServer) {
+		if errText(err) != errMigrateOneServer.Text() {
 			t.Fatalf("%s: %v, want %q", what, err, errMigrateOneServer)
 		}
 	}

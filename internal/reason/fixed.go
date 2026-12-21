@@ -377,6 +377,112 @@ const (
 	CompensationHealthDeadline       Code = "compensation.health_deadline"
 	CompensationCreatedRemovalFailed Code = "compensation.created_removal_failed"
 	CompensationFailed               Code = "compensation.failed"
+
+	// Compose, connector, manifest, destroy, handoff, remove, restore, run,
+	// scale, exec, session, secret-guard and unit fixed categories and refusals.
+	ComposeStatefulRecreateAdmin   Code = "compose.stateful_recreate_admin"
+	ComposeFileInvalid             Code = "compose.file_invalid"
+	ComposeFileNotComposeApp       Code = "compose.file_not_compose"
+	ComposeUnavailable             Code = "compose.unavailable"
+	ComposeProjectFilesUnavailable Code = "compose.project_files_unavailable"
+	ComposeNetworkUnavailable      Code = "compose.network_unavailable"
+	OverlayNetworkUnavailable      Code = "network.overlay_unavailable"
+	ComposeJournalFailed           Code = "compose.journal_failed"
+	ComposeRestartFailed           Code = "compose.restart_failed"
+	ComposeDeployFailed            Code = "compose.deploy_failed"
+	ComposeProjectNoFiles          Code = "compose.project_no_files"
+	ComposeSourceUnavailable       Code = "compose.source_unavailable"
+	ComposeDeployInterrupted       Code = "compose.deploy_interrupted"
+	RegistryCredentialUnavailable  Code = "registry.credential_unavailable"
+	ComposeEnvWriteFailed          Code = "compose.env_write_failed"
+	ComposeSecretWriteFailed       Code = "compose.secret_write_failed"
+	ScaleImageAppOnly              Code = "scale.image_app_only"
+	ExecRoleForImageApp            Code = "exec.role_for_image_app"
+	ExecServiceRequired            Code = "exec.service_required"
+	ComposeNoRoles                 Code = "compose.no_roles"
+	LogDriverUnavailable           Code = "compose.log_driver_unavailable"
+	ComposeStatefulGuard           Code = "compose.stateful_guard"
+
+	ConnectorReplaceFailed   Code = "connector.replace_failed"
+	ConnectorReplaceRecovery Code = "connector.replace_recovery"
+
+	ManifestVersionUnsupported Code = "manifest.version_unsupported"
+	ManifestLocalChanges       Code = "manifest.local_changes"
+	InvalidProjectOrNetwork    Code = "manifest.invalid_project_or_network"
+	SavedReleaseInvalid        Code = "release.saved_invalid"
+
+	DestroyAdminRequired   Code = "destroy.admin_required"
+	DestroyConfirmInvalid  Code = "destroy.confirm_invalid"
+	DestroyInterrupted     Code = "destroy.interrupted"
+	ContainerRemovalFailed Code = "destroy.container_removal_failed"
+	TunnelRecordFailed     Code = "destroy.tunnel_record_failed"
+
+	HandoffParkStateFailed        Code = "handoff.park_state_failed"
+	HandoffParkHelperFailed       Code = "handoff.park_helper_failed"
+	HandoffParkStopFailed         Code = "handoff.park_stop_failed"
+	HandoffParkContainersRunning  Code = "handoff.park_containers_running"
+	HandoffParkVolumesUnavailable Code = "handoff.park_volumes_unavailable"
+	HandoffParkInterrupted        Code = "handoff.park_interrupted"
+	HandoffPullStateFailed        Code = "handoff.pull_state_failed"
+	HandoffPullInterrupted        Code = "handoff.pull_interrupted"
+	HandoffStartState             Code = "handoff.start_state"
+	HandoffStartAppNotWaiting     Code = "handoff.start_app_not_waiting"
+	HandoffStartReleaseMismatch   Code = "handoff.start_release_mismatch"
+	HandoffDoneOperationMismatch  Code = "handoff.done_operation_mismatch"
+	HandoffResetNotDone           Code = "handoff.reset_not_done"
+	HandoffAppRunning             Code = "handoff.app_running"
+	HandoffSealState              Code = "handoff.seal_state"
+	HandoffSealNotDone            Code = "handoff.seal_not_done"
+	HandoffSealChanged            Code = "handoff.seal_changed"
+	HandoffAppNotRunning          Code = "handoff.app_not_running"
+	HandoffPurgeState             Code = "handoff.purge_state"
+	HandoffPurgeVolumeFailed      Code = "handoff.purge_volume_failed"
+	MigrateOneServerOnly          Code = "handoff.one_server_only"
+
+	PreviousUpdateUnsettled   Code = "runtime.previous_update_unsettled"
+	ScaleUpdatePaused         Code = "scale.update_paused"
+	ScaleRollbackPaused       Code = "scale.rollback_paused"
+	ScaleConnectorEveryServer Code = "scale.connector_every_server"
+	ScaleRoleEveryServer      Code = "scale.role_every_server"
+
+	RemoveAdminRequired       Code = "remove.admin_required"
+	RemoveAppRequired         Code = "remove.app_required"
+	RemoveConnectorUseIngress Code = "remove.connector_use_ingress"
+	RemoveInterrupted         Code = "remove.interrupted"
+	RemoveServiceFailed       Code = "remove.service_failed"
+	RemoveVolumeFailed        Code = "remove.volume_failed"
+	RemoveComposeFailed       Code = "remove.compose_failed"
+	RemoveStateFailed         Code = "remove.state_failed"
+	RemoveJournalFailed       Code = "remove.journal_failed"
+
+	RestoreAdminRequired      Code = "restore.admin_required"
+	RestoreArgsRequired       Code = "restore.args_required"
+	RestoreInterrupted        Code = "restore.interrupted"
+	RestoreInterruptedCleaned Code = "restore.interrupted_cleaned"
+	RestoreCommandInterrupted Code = "restore.command_interrupted"
+	CommandRoleOrServiceOnly  Code = "command.role_or_service_only"
+	CommandServiceForCompose  Code = "command.service_for_compose"
+	CommandRoleForImage       Code = "command.role_for_image"
+	CommandRoleRequired       Code = "command.role_required"
+
+	RunReturnedNonzero Code = "run.nonzero"
+
+	SecretGuardHistoryUnavailable Code = "secret_guard.history_unavailable"
+
+	SessionTargetUnavailable Code = "session.target_unavailable"
+	AdminRequired            Code = "auth.admin_required"
+	AgentStopping            Code = "agent.stopping"
+	SessionEndedOpening      Code = "session.ended_opening"
+	SessionKindInvalid       Code = "session.kind_invalid"
+	SessionAppRequired       Code = "session.app_required"
+	SessionCommandRequired   Code = "session.command_required"
+	SessionCommandNUL        Code = "session.command_nul"
+	SessionSizeNeedsTTY      Code = "session.size_needs_tty"
+	SessionRoleOrService     Code = "session.role_or_service"
+	SessionServiceExecOnly   Code = "session.service_exec_only"
+	SessionTimeoutRunOnly    Code = "session.timeout_run_only"
+
+	UnitRemovalFailed Code = "deploy.unit_removal_failed"
 )
 
 // Parameterised codes. These are not registered in fixedDefinitions, so Fixed
@@ -470,6 +576,11 @@ const (
 	OneOffOutcomeUncertain           Code = "oneoff.uncertain"
 	BackupHookEvidence               Code = "backup.hook_failed"
 	OperationCancelledBy             Code = "operation.cancelled_by"
+	ManifestMinVersion               Code = "manifest.min_version"
+	RetainedVolumeUnreachableCode    Code = "remove.retained_volume_unreachable"
+	RetainedVolumeInUseCode          Code = "remove.retained_volume_in_use"
+	SecretGuardAppStateUnknown       Code = "secret_guard.app_state_unknown"
+	SessionTerminalSizeOutOfRange    Code = "session.terminal_size_out_of_range"
 )
 
 type fixedSpec struct {
@@ -849,6 +960,110 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: CompensationHealthDeadline, text: "compensation: previous release did not become healthy before the deadline", kind: category},
 	{code: CompensationCreatedRemovalFailed, text: "compensation: created service could not be removed", kind: category},
 	{code: CompensationFailed, text: "compensation: failed", kind: category},
+
+	{code: ComposeStatefulRecreateAdmin, text: "recreating a stateful app requires administrator access", kind: actionable},
+	{code: ComposeFileInvalid, text: "compose file must be non-empty UTF-8 text of at most 512 KiB without NUL", kind: actionable},
+	{code: ComposeFileNotComposeApp, text: "compose file is for compose apps only", kind: actionable},
+	{code: ComposeUnavailable, text: "Compose unavailable", kind: category},
+	{code: ComposeProjectFilesUnavailable, text: "compose project files unavailable", kind: category},
+	{code: ComposeNetworkUnavailable, text: "Compose network unavailable or name mismatch", kind: category},
+	{code: OverlayNetworkUnavailable, text: "overlay network unavailable", kind: category},
+	{code: ComposeJournalFailed, text: "compose journal failed", kind: category},
+	{code: ComposeRestartFailed, text: "compose restart failed", kind: category},
+	{code: ComposeDeployFailed, text: "compose deploy failed", kind: category},
+	{code: ComposeProjectNoFiles, text: "compose project has no deployed files", kind: actionable},
+	{code: ComposeSourceUnavailable, text: "compose source unavailable for rollback", kind: category},
+	{code: ComposeDeployInterrupted, text: "compose deploy interrupted", kind: actionable},
+	{code: RegistryCredentialUnavailable, text: "registry credential unavailable", kind: category},
+	{code: ComposeEnvWriteFailed, text: "environment value cannot be written to a Compose environment file", kind: actionable},
+	{code: ComposeSecretWriteFailed, text: "secret value cannot be written to a Compose environment file", kind: actionable},
+	{code: ScaleImageAppOnly, text: "scale is for image apps", kind: actionable},
+	{code: ExecRoleForImageApp, text: "use --role for an image app", kind: actionable},
+	{code: ExecServiceRequired, text: "the app has several services: name one with --service", kind: actionable},
+	{code: ComposeNoRoles, text: "compose apps have no roles", kind: actionable},
+	{code: LogDriverUnavailable, text: "the server's log driver could not be read", kind: category},
+	{code: ComposeStatefulGuard, text: "Compose could not apply the change without replacing or removing a container of a stateful app; deploy with --allow-recreate and an admin token", advice: "deploy with --allow-recreate and an admin token", kind: actionable},
+
+	{code: ConnectorReplaceFailed, text: "connector replacement failed", kind: category},
+	{code: ConnectorReplaceRecovery, text: "connector replacement recovery required", kind: category},
+
+	{code: ManifestVersionUnsupported, text: "this manifest needs a newer Kedgr release: upgrade it with kedgr setup", advice: "upgrade it with kedgr setup", kind: actionable},
+	{code: ManifestLocalChanges, text: "the manifest has local changes: commit them first", advice: "commit them first", kind: actionable},
+	{code: InvalidProjectOrNetwork, text: "invalid project or network", kind: actionable},
+	{code: SavedReleaseInvalid, text: "saved release invalid", kind: category},
+
+	{code: DestroyAdminRequired, text: "destroying an environment requires administrator access", kind: actionable},
+	{code: DestroyConfirmInvalid, text: "confirmation must name the project and the environment, as project/environment", kind: actionable},
+	{code: DestroyInterrupted, text: "destroy interrupted; run destroy again", advice: "run destroy again", kind: actionable},
+	{code: ContainerRemovalFailed, text: "container removal failed", kind: category},
+	{code: TunnelRecordFailed, text: "tunnel record failed", kind: category},
+
+	{code: HandoffParkStateFailed, text: "the move's stop could not be recorded", kind: category},
+	{code: HandoffParkHelperFailed, text: "the probe helper could not be removed for the move", kind: category},
+	{code: HandoffParkStopFailed, text: "an app could not be stopped for the move", kind: category},
+	{code: HandoffParkContainersRunning, text: "containers of the environment are still running", kind: category},
+	{code: HandoffParkVolumesUnavailable, text: "the volumes of the environment could not be read", kind: category},
+	{code: HandoffParkInterrupted, text: "the move's stop was interrupted: run kedgr migrate again", advice: "run kedgr migrate again", kind: actionable},
+	{code: HandoffPullStateFailed, text: "the move's image pull could not be recorded", kind: category},
+	{code: HandoffPullInterrupted, text: "the move's image pull was interrupted: run kedgr migrate again", advice: "run kedgr migrate again", kind: actionable},
+	{code: HandoffStartState, text: "the move is not starting its apps here", kind: actionable},
+	{code: HandoffStartAppNotWaiting, text: "the app is not waiting to start", kind: actionable},
+	{code: HandoffStartReleaseMismatch, text: "the release is not the app's recorded release", kind: actionable},
+	{code: HandoffDoneOperationMismatch, text: "the operation did not start the app from its recorded release", kind: actionable},
+	{code: HandoffResetNotDone, text: "the app is not marked done", kind: actionable},
+	{code: HandoffAppRunning, text: "the app is running", kind: actionable},
+	{code: HandoffSealState, text: "the move is not waiting for its seal here", kind: actionable},
+	{code: HandoffSealNotDone, text: "an app of the environment has not started yet", kind: actionable},
+	{code: HandoffSealChanged, text: "the environment changed while it was checked: run kedgr migrate again", advice: "run kedgr migrate again", kind: actionable},
+	{code: HandoffAppNotRunning, text: "an app of the environment is not running on this server", kind: actionable},
+	{code: HandoffPurgeState, text: "the move holds no completion here", kind: actionable},
+	{code: HandoffPurgeVolumeFailed, text: "a volume of the moved copy could not be removed: run kedgr migrate --cleanup again", advice: "run kedgr migrate --cleanup again", kind: actionable},
+	{code: MigrateOneServerOnly, text: "kedgr migrate moves an environment whose cluster has one server", kind: actionable},
+
+	{code: PreviousUpdateUnsettled, text: "deadline exceeded before the previous service update settled", kind: category},
+	{code: ScaleUpdatePaused, text: "the service's last update is paused; deploy or restart the app before scaling", advice: "deploy or restart the app before scaling", kind: actionable},
+	{code: ScaleRollbackPaused, text: "the service's last rollback is paused; deploy or restart the app before scaling", advice: "deploy or restart the app before scaling", kind: actionable},
+	{code: ScaleConnectorEveryServer, text: "the connector runs on every matching server; change its placement instead", advice: "change its placement instead", kind: actionable},
+	{code: ScaleRoleEveryServer, text: "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server", advice: "set placement.per_server in the manifest to change how many run on each server", kind: actionable},
+
+	{code: RemoveAdminRequired, text: "removing an app requires administrator access", kind: actionable},
+	{code: RemoveAppRequired, text: "app name required", kind: actionable},
+	{code: RemoveConnectorUseIngress, text: "use ingress apply without an ingress block to remove managed ingress", kind: actionable},
+	{code: RemoveInterrupted, text: "remove interrupted; run remove again", advice: "run remove again", kind: actionable},
+	{code: RemoveServiceFailed, text: "service removal failed", kind: category},
+	{code: RemoveVolumeFailed, text: "volume removal failed", kind: category},
+	{code: RemoveComposeFailed, text: "compose down failed", kind: category},
+	{code: RemoveStateFailed, text: "app state removal failed", kind: category},
+	{code: RemoveJournalFailed, text: "remove journal failed", kind: category},
+
+	{code: RestoreAdminRequired, text: "restoring a backup requires administrator access", kind: actionable},
+	{code: RestoreArgsRequired, text: "a backup key and a new volume name are required", kind: actionable},
+	{code: RestoreInterrupted, text: "restore interrupted; remove the new volume if it exists and run restore again", advice: "remove the new volume if it exists and run restore again", kind: actionable},
+	{code: RestoreInterruptedCleaned, text: "restore interrupted; no partial volume is left", kind: category},
+	{code: RestoreCommandInterrupted, text: "restore interrupted; the command may have loaded part of the backup", kind: actionable},
+	{code: CommandRoleOrServiceOnly, text: "name a role or a service, not both", kind: actionable},
+	{code: CommandServiceForCompose, text: "use service for a Compose app", kind: actionable},
+	{code: CommandRoleForImage, text: "use role for an image app", kind: actionable},
+	{code: CommandRoleRequired, text: "role required for an app with several roles", kind: actionable},
+
+	{code: RunReturnedNonzero, text: "run returned nonzero", kind: category},
+
+	{code: SecretGuardHistoryUnavailable, text: "the recorded releases cannot be read, so nothing is generated", kind: actionable},
+
+	{code: SessionTargetUnavailable, text: "exec target unavailable", kind: category},
+	{code: AdminRequired, text: "administrator required", kind: category},
+	{code: AgentStopping, text: "the agent is stopping", kind: category},
+	{code: SessionEndedOpening, text: "the session ended while it opened", kind: category},
+	{code: SessionKindInvalid, text: "kind must be exec or run", kind: actionable},
+	{code: SessionAppRequired, text: "app is required", kind: actionable},
+	{code: SessionCommandRequired, text: "command is required", kind: actionable},
+	{code: SessionCommandNUL, text: "command must not contain a NUL byte", kind: actionable},
+	{code: SessionSizeNeedsTTY, text: "size needs tty", kind: actionable},
+	{code: SessionRoleOrService, text: "role and service are exclusive", kind: actionable},
+	{code: SessionServiceExecOnly, text: "service is only for exec", kind: actionable},
+	{code: SessionTimeoutRunOnly, text: "timeout is only for run", kind: actionable},
+
+	{code: UnitRemovalFailed, text: "the release is applied, but a service left from a higher per_server could not be removed; deploy again", kind: category},
 }
 
 type paramSpec struct {
@@ -945,6 +1160,11 @@ var parameterisedByCode = map[Code]paramSpec{
 	OneOffOutcomeUncertain:           {kind: evidence},
 	BackupHookEvidence:               {kind: evidence},
 	OperationCancelledBy:             {kind: evidence},
+	ManifestMinVersion:               {kind: actionable, allowsAdvice: true},
+	RetainedVolumeUnreachableCode:    {kind: actionable},
+	RetainedVolumeInUseCode:          {kind: actionable, allowsAdvice: true},
+	SecretGuardAppStateUnknown:       {kind: actionable},
+	SessionTerminalSizeOutOfRange:    {kind: actionable},
 }
 
 // fixedByCode and fixedSteps are built once during package init and never mutated thereafter.

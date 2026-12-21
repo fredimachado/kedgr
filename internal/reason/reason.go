@@ -2,6 +2,7 @@ package reason
 
 import (
 	"errors"
+	"strconv"
 	"time"
 
 	"kedgr/internal/dockername"
@@ -134,6 +135,77 @@ func RunTimeout(limit time.Duration) Reason {
 		text: "run timed out after " + limit.String(),
 		kind: actionable,
 	}
+}
+
+func ManifestVersionTooOld(need, have string) Reason {
+	const advice = "upgrade it with kedgr setup"
+	if !validReleaseVersion(need) || !validReleaseVersion(have) {
+		return Fixed(ManifestVersionUnsupported)
+	}
+	return Reason{
+		code:   ManifestMinVersion,
+		text:   "this manifest needs Kedgr " + need + " or newer; this agent runs " + have + ": " + advice,
+		advice: advice,
+		kind:   actionable,
+	}
+}
+
+func SecretGuardAppState(app string) Reason {
+	if !validIdentifier(app) {
+		return Fixed(SecretGuardHistoryUnavailable)
+	}
+	return Reason{
+		code: SecretGuardAppStateUnknown,
+		text: "the state of app " + app + " cannot be established, so nothing is generated",
+		kind: actionable,
+	}
+}
+
+func SessionTerminalSize(rows, cols uint16) Reason {
+	return Reason{
+		code: SessionTerminalSizeOutOfRange,
+		text: "terminal size " + strconv.FormatUint(uint64(rows), 10) + "x" + strconv.FormatUint(uint64(cols), 10) + " is out of range",
+		kind: actionable,
+	}
+}
+
+// validReleaseVersion matches ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ with a 64-byte bound.
+func validReleaseVersion(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	i := 0
+	if s[i] == 'v' {
+		i++
+	}
+	for part := range 3 {
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == start {
+			return false
+		}
+		if part < 2 {
+			if i >= len(s) || s[i] != '.' {
+				return false
+			}
+			i++
+		}
+	}
+	if i == len(s) {
+		return true
+	}
+	if s[i] != '-' || i+1 == len(s) {
+		return false
+	}
+	for i++; i < len(s); i++ {
+		b := s[i]
+		if (b < '0' || b > '9') && (b < 'A' || b > 'Z') && (b < 'a' || b > 'z') && b != '.' && b != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func secretReason(code Code, name, suffix string) Reason {

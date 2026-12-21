@@ -51,29 +51,29 @@ const (
 	composeRestartLimit   = 2 * time.Minute
 )
 
-const (
-	errAllowRecreateAdmin   Refusal = "recreating a stateful app requires administrator access"
-	errComposeFile          Refusal = "compose file must be non-empty UTF-8 text of at most 512 KiB without NUL"
-	errComposeNotCompose    Refusal = "compose file is for compose apps only"
-	errComposeUnavailable   Refusal = "Compose unavailable"
-	errComposeFiles         Refusal = "compose project files unavailable"
-	errComposeConfig        Refusal = "compose configuration invalid"
-	errComposeNetwork       Refusal = "Compose network unavailable or name mismatch"
-	errComposeOverlay       Refusal = "overlay network unavailable"
-	errComposePlan          Refusal = "compose plan failed"
-	errComposeJournal       Refusal = "compose journal failed"
-	errComposeRestart       Refusal = "compose restart failed"
-	errComposeFailed        Refusal = "compose deploy failed"
-	errComposeNoFiles       Refusal = "compose project has no deployed files"
-	errComposeSourceMissing Refusal = "compose source unavailable for rollback"
-	errComposeInterrupted   Refusal = "compose deploy interrupted"
-	errComposeRegistry      Refusal = "registry credential unavailable"
-	errComposeEnv           Refusal = "environment value cannot be written to a Compose environment file"
-	errComposeSecret        Refusal = "secret value cannot be written to a Compose environment file"
-	errScaleCompose         Refusal = "scale is for image apps"
-	errExecServiceImage     Refusal = "use --role for an image app"
-	errExecServices         Refusal = "the app has several services: name one with --service"
-	errComposeRole          Refusal = "compose apps have no roles"
+var (
+	errAllowRecreateAdmin   = reason.Fixed(reason.ComposeStatefulRecreateAdmin)
+	errComposeFile          = reason.Fixed(reason.ComposeFileInvalid)
+	errComposeNotCompose    = reason.Fixed(reason.ComposeFileNotComposeApp)
+	errComposeUnavailable   = reason.Fixed(reason.ComposeUnavailable)
+	errComposeFiles         = reason.Fixed(reason.ComposeProjectFilesUnavailable)
+	errComposeConfig        = reason.Fixed(reason.ComposeConfigInvalid)
+	errComposeNetwork       = reason.Fixed(reason.ComposeNetworkUnavailable)
+	errComposeOverlay       = reason.Fixed(reason.OverlayNetworkUnavailable)
+	errComposePlan          = reason.Fixed(reason.ComposePlanFailed)
+	errComposeJournal       = reason.Fixed(reason.ComposeJournalFailed)
+	errComposeRestart       = reason.Fixed(reason.ComposeRestartFailed)
+	errComposeFailed        = reason.Fixed(reason.ComposeDeployFailed)
+	errComposeNoFiles       = reason.Fixed(reason.ComposeProjectNoFiles)
+	errComposeSourceMissing = reason.Fixed(reason.ComposeSourceUnavailable)
+	errComposeInterrupted   = reason.Fixed(reason.ComposeDeployInterrupted)
+	errComposeRegistry      = reason.Fixed(reason.RegistryCredentialUnavailable)
+	errComposeEnv           = reason.Fixed(reason.ComposeEnvWriteFailed)
+	errComposeSecret        = reason.Fixed(reason.ComposeSecretWriteFailed)
+	errScaleCompose         = reason.Fixed(reason.ScaleImageAppOnly)
+	errExecServiceImage     = reason.Fixed(reason.ExecRoleForImageApp)
+	errExecServices         = reason.Fixed(reason.ExecServiceRequired)
+	errComposeRole          = reason.Fixed(reason.ComposeNoRoles)
 )
 
 var (
@@ -183,7 +183,10 @@ func (c *Controller) stageCompose(ctx context.Context, dir string, req Request) 
 	}
 	vars, err := c.resolveEnv(ctx, app.Env)
 	if err != nil {
-		return "", publicOr(err, errComposeEnv)
+		if r, ok := reason.From(err); ok {
+			return "", r
+		}
+		return "", errComposeEnv
 	}
 	for _, e := range vars {
 		v, ok := composeEnvValue(e.Value)
@@ -344,20 +347,15 @@ func (v composeConfigVolume) external() bool {
 // check it, never that it passed (4d, S35-11).
 type ComposeUncheckable struct{ Reason Refusal }
 
-func (e ComposeUncheckable) Error() string { return string(e.Reason) }
+func (e ComposeUncheckable) Error() string { return e.Reason.Text() }
 
 // errLogDriverUnread is the reason a Compose app's logs could not be checked when its server's daemon did not report its
 // default log driver.
-const errLogDriverUnread Refusal = "the server's log driver could not be read"
+var errLogDriverUnread = reason.Fixed(reason.LogDriverUnavailable)
 
-// uncheckable is err as ComposeUncheckable when it is a typed reason or a
-// refusal PublicMessage accepts, and err otherwise.
+// uncheckable is err as ComposeUncheckable when it carries a typed reason, and err otherwise.
 func uncheckable(err error) error {
 	if r, ok := reason.From(err); ok {
-		return ComposeUncheckable{Refusal(r.Text())}
-	}
-	var r Refusal
-	if errors.As(err, &r) && PublicMessage(string(r)) {
 		return ComposeUncheckable{r}
 	}
 	return err
@@ -1136,25 +1134,17 @@ func (c *Controller) runComposeRestart(ctx context.Context, m manifest.Manifest,
 	return state.Outcome{State: "succeeded"}
 }
 
-// failedWith records err as the failure text. Refusals keep their text; anything else gets a generic message.
+// failedWith records err as the failure reason. Typed reasons keep their identity; anything else gets a generic message.
 func failedWith(step failureStep, err error) state.Outcome {
 	if r, ok := reason.From(err); ok {
 		return failureAt(step, r)
 	}
-	var r Refusal
-	if errors.As(err, &r) {
-		return failedAt(step, string(r))
-	}
-	return failedAt(step, string(errComposeFailed))
+	return failureAt(step, errComposeFailed)
 }
 
 // reasonEvent is the public event data for one typed blocker.
 func reasonEvent(r reason.Reason) json.RawMessage {
-	return marshalReasonEvent(r.Text())
-}
-
-func marshalReasonEvent(text string) json.RawMessage {
-	b, _ := json.Marshal(api.ReasonEvent{Reason: text}) //nolint:errcheck // A string-only struct always marshals as JSON.
+	b, _ := json.Marshal(api.ReasonEvent{Reason: r.Text()}) //nolint:errcheck // A string-only struct always marshals as JSON.
 	return b
 }
 
@@ -1421,10 +1411,6 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		}
 		if r, ok := reason.From(err); ok {
 			return failureAt(runStep, r)
-		}
-		var ref Refusal
-		if errors.As(err, &ref) {
-			return failedWith(runStep, ref)
 		}
 		return failureAt(runStep, errComposeUp)
 	}

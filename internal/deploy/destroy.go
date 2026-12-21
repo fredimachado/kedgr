@@ -21,16 +21,15 @@ import (
 type TunnelPlan = api.TunnelPlan
 type DestroyPlan = api.DestroyPlan
 
-const (
-	errDestroyAdmin       Refusal = "destroying an environment requires administrator access"
-	errDestroyConfirm     Refusal = "confirmation must name the project and the environment, as project/environment"
-	errDestroyInterrupted Refusal = "destroy interrupted; run destroy again"
-	errDestroyContainers  Refusal = "container removal failed"
-	errDestroyImages      Refusal = "image removal failed"
-	errDestroyState       Refusal = "tunnel record failed"
+var (
+	errDestroyAdmin       = reason.Fixed(reason.DestroyAdminRequired)
+	errDestroyConfirm     = reason.Fixed(reason.DestroyConfirmInvalid)
+	errDestroyInterrupted = reason.Fixed(reason.DestroyInterrupted)
+	errDestroyContainers  = reason.Fixed(reason.ContainerRemovalFailed)
+	errDestroyImages      = reason.Fixed(reason.PruneImageRemovalFailed)
+	errDestroyState       = reason.Fixed(reason.TunnelRecordFailed)
+	errDestroyPreflight   = reason.Fixed(reason.DestroyPreflightFailed)
 )
-
-var errDestroyPreflight = reason.Fixed(reason.DestroyPreflightFailed)
 
 // destroyTunnelWait is how long a destroy waits for Cloudflare to report that the tunnel has no connections once the
 // connector is gone. A variable so tests can shorten it.
@@ -55,7 +54,7 @@ type destroyApp struct {
 // destruction is everything a destroy needs to know, read once.
 type destruction struct {
 	plan          DestroyPlan
-	blockers      []removalBlocker
+	blockers      []reason.Reason
 	apps          []destroyApp
 	containers    []engine.InventoryContainer // helper and one-off containers that go
 	services      []string                    // Swarm services the destroy deletes, whose task containers Docker removes a moment later
@@ -65,13 +64,8 @@ type destruction struct {
 }
 
 func (d *destruction) addBlocker(b reason.Reason) {
-	d.blockers = append(d.blockers, typedRemovalBlocker(b))
+	d.blockers = append(d.blockers, b)
 	d.plan.Blockers = append(d.plan.Blockers, b.Text())
-}
-
-func (d *destruction) addLegacyBlocker(ref Refusal) {
-	d.blockers = append(d.blockers, legacyRemovalBlocker(ref))
-	d.plan.Blockers = append(d.plan.Blockers, string(ref))
 }
 
 func (d *destruction) addPreviewConflicts(conflicts []string) {
@@ -243,12 +237,7 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 		if rErr, ok := reason.From(err); ok {
 			d.addBlocker(rErr)
 		} else if err != nil {
-			var refusal Refusal
-			if errors.As(err, &refusal) {
-				d.addLegacyBlocker(refusal)
-			} else {
-				return nil, err
-			}
+			return nil, err
 		}
 	} else if kept, err := c.Store.KeptTunnel(ctx); err == nil {
 		d.tunnel = &kept
@@ -331,14 +320,14 @@ func (c *Controller) tunnelPlan(ctx context.Context, st *state.IngressState, has
 	plan := &TunnelPlan{Name: st.TunnelName, ID: st.TunnelID}
 	if err := c.checkForeignTunnel(ctx, st.AccountID, st.TunnelID); err != nil {
 		if errors.Is(err, errTunnelForeign) {
-			plan.Reasons = []string{string(errTunnelForeign)}
+			plan.Reasons = []string{errTunnelForeign.Text()}
 			return plan, nil
 		}
 		return nil, err
 	}
 	cf, err := c.cloudflareClient(ctx, st.APITokenSecret)
 	if err != nil {
-		plan.Reasons = []string{string(errCloudflareSecret)}
+		plan.Reasons = []string{errCloudflareSecret.Text()}
 		return plan, nil
 	}
 	tunnel, err := cf.GetTunnel(ctx, st.AccountID, st.TunnelID)
@@ -347,7 +336,7 @@ func (c *Controller) tunnelPlan(ctx context.Context, st *state.IngressState, has
 		plan.Reasons = []string{"the tunnel no longer exists"}
 		return plan, nil
 	case err != nil:
-		plan.Reasons = []string{string(errCloudflareUnavailable)}
+		plan.Reasons = []string{errCloudflareUnavailable.Text()}
 		return plan, nil
 	}
 	managed, err := c.managedCloudflareScopeFor(ctx, st.APITokenSecret)
@@ -367,7 +356,7 @@ func (c *Controller) tunnelPlan(ctx context.Context, st *state.IngressState, has
 	}
 	reasons, err := tunnelReasons(ctx, cf, *st, routes, records)
 	if err != nil {
-		plan.Reasons = []string{string(errCloudflareUnavailable)}
+		plan.Reasons = []string{errCloudflareUnavailable.Text()}
 		return plan, nil
 	}
 	if !hasIngress && len(tunnel.Connections) > 0 {
@@ -452,7 +441,7 @@ func (c *Controller) runDestroy(ctx context.Context, op state.Operation, actor A
 	// The tunnel is remembered before managed ingress is forgotten, so a later destroy can still find it.
 	if d.tunnel != nil {
 		if err = c.Store.SetKeptTunnel(ctx, op.ID, *d.tunnel); err != nil {
-			return failedAt(stepDestroyTunnelRecording, string(errDestroyState))
+			return failedAt(stepDestroyTunnelRecording, errDestroyState.Text())
 		}
 	}
 	journal := 0
@@ -481,11 +470,11 @@ func (c *Controller) runDestroy(ctx context.Context, op state.Operation, actor A
 	}
 	if req.Tunnel {
 		if err = c.finishTunnel(ctx, op.ID, step); err != nil {
-			return failedAt(stepDestroyTunnel, string(errDestroyState))
+			return failedAt(stepDestroyTunnel, errDestroyState.Text())
 		}
 	}
 	if err := c.sweepClaims(ctx); err != nil {
-		return failedAt(stepDestroyClaims, string(errDestroyState))
+		return failedAt(stepDestroyClaims, errDestroyState.Text())
 	}
 	return state.Outcome{State: "succeeded"}
 }
@@ -532,12 +521,12 @@ func (c *Controller) removeContainersAndImages(ctx context.Context, d *destructi
 		// Docker removes the task containers of a deleted service a moment later, and an image they use cannot go before
 		// they do.
 		if err := waitTasksGone(ctx, de, d.services); err != nil {
-			return failedAt(stepDestroyDrain, string(errDestroyContainers))
+			return failedAt(stepDestroyDrain, errDestroyContainers.Text())
 		}
 		// Read again: a container may have started or stopped since the plan.
 		containers, err := de.InventoryContainers(ctx)
 		if err != nil {
-			return failedAt(stepDestroyInventory, string(errDestroyContainers))
+			return failedAt(stepDestroyInventory, errDestroyContainers.Text())
 		}
 		for _, ctr := range containers {
 			kind, removable := c.destroyable(ctr)
@@ -547,7 +536,7 @@ func (c *Controller) removeContainersAndImages(ctx context.Context, d *destructi
 				step("kept container " + containerName(ctr) + ": " + ctr.State)
 			default:
 				if err = de.RemoveContainer(ctx, ctr.ID); err != nil && !statusIs(err, 404) {
-					return failedAt(stepDestroyContainers, string(errDestroyContainers))
+					return failedAt(stepDestroyContainers, errDestroyContainers.Text())
 				}
 				step("removed container " + containerName(ctr))
 			}
@@ -616,13 +605,13 @@ func (c *Controller) finishTunnel(ctx context.Context, opID string, step func(st
 	}
 	if err = c.checkForeignTunnel(ctx, st.AccountID, st.TunnelID); err != nil {
 		if errors.Is(err, errTunnelForeign) {
-			return keep(string(errTunnelForeign))
+			return keep(errTunnelForeign.Text())
 		}
 		return err
 	}
 	cf, err := c.cloudflareClient(ctx, st.APITokenSecret)
 	if err != nil {
-		return keep(string(errCloudflareSecret))
+		return keep(errCloudflareSecret.Text())
 	}
 	tunnel, err := cf.GetTunnel(ctx, st.AccountID, st.TunnelID)
 	if notFound(err) || (err == nil && tunnel.DeletedAt != nil) {
@@ -630,7 +619,7 @@ func (c *Controller) finishTunnel(ctx context.Context, opID string, step func(st
 		return c.Store.ClearKeptTunnel(ctx, opID)
 	}
 	if err != nil {
-		return keep(string(errCloudflareUnavailable))
+		return keep(errCloudflareUnavailable.Text())
 	}
 	managed, err := c.managedCloudflareScopeFor(ctx, st.APITokenSecret)
 	if err != nil {
@@ -644,7 +633,7 @@ func (c *Controller) finishTunnel(ctx context.Context, opID string, step func(st
 	}
 	reasons, err := tunnelReasons(ctx, cf, st, nil, nil)
 	if err != nil {
-		return keep(string(errCloudflareUnavailable))
+		return keep(errCloudflareUnavailable.Text())
 	}
 	// The connector is gone, but Cloudflare takes a while to notice. A connection that stays is somebody else's.
 	deadline := time.Now().Add(destroyTunnelWait)
@@ -653,7 +642,7 @@ func (c *Controller) finishTunnel(ctx context.Context, opID string, step func(st
 			break
 		}
 		if tunnel, err = cf.GetTunnel(ctx, st.AccountID, st.TunnelID); err != nil {
-			return keep(string(errCloudflareUnavailable))
+			return keep(errCloudflareUnavailable.Text())
 		}
 	}
 	if n := len(tunnel.Connections); n > 0 {
@@ -664,7 +653,7 @@ func (c *Controller) finishTunnel(ctx context.Context, opID string, step func(st
 	}
 	if err = c.checkForeignTunnel(ctx, st.AccountID, st.TunnelID); err != nil {
 		if errors.Is(err, errTunnelForeign) {
-			return keep(string(errTunnelForeign))
+			return keep(errTunnelForeign.Text())
 		}
 		return err
 	}

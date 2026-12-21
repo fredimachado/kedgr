@@ -48,7 +48,7 @@ func TestAccessRemovalPreviewsCarryNotes(t *testing.T) {
 			t.Fatalf("deploy %s: %s", op.State, op.Err)
 		}
 		f.cf.FailRequests("DELETE", "/accounts/"+ingressAccount+"/access/apps", http.StatusInternalServerError)
-		if op := f.removeApp("remove", "api"); op.State != "failed" || op.Err != string(errAccessUpdate) {
+		if op := f.removeApp("remove", "api"); op.State != "failed" || op.Err != errAccessUpdate.Text() {
 			t.Fatalf("remove %s: %s", op.State, op.Err)
 		}
 		f.cf.ClearFailures()

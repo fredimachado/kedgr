@@ -1008,11 +1008,6 @@ func operationError(w http.ResponseWriter, err error) {
 		writeAPIError(w, api.OperationFailure(r.PublicText(), r))
 		return
 	}
-	var r deploy.Refusal
-	if errors.As(err, &r) {
-		writeAPIError(w, api.OperationFailure(string(r), err))
-		return
-	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, 404, "not_found", "not found")
 		return

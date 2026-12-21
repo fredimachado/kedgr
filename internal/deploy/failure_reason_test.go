@@ -280,13 +280,13 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 					req.Manifest.Project = "INVALID"
 				case "availability":
 					c.Compose = nil
-					want = string(errComposeUnavailable)
+					want = errComposeUnavailable.Text()
 				case "file":
 					req.ComposeFile = ""
-					want = string(errComposeFile)
+					want = errComposeFile.Text()
 				case "stage":
 					c.StateDir = filepath.Join(dir, "key")
-					want = string(errComposeFiles)
+					want = errComposeFiles.Text()
 				case "environment":
 					app := req.Manifest.Apps["db"]
 					app.Env.Secret = []manifest.SecretVar{{Var: "MISSING", Secret: "MISSING"}}
@@ -295,7 +295,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 					wantCatCode, wantReasonCode = reason.WorkloadSecretAbsent, reason.WorkloadSecretAbsent
 				case "registry":
 					req.Manifest.Registries = map[string]manifest.Registry{"registry.example": {Username: "robot", PasswordSecret: "MISSING"}}
-					want = string(errComposeRegistry)
+					want = errComposeRegistry.Text()
 				case "configuration":
 					runner.config = "{}"
 				case "hashes":
@@ -304,7 +304,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 					c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) {
 						return nil, errors.New("private reservation detail")
 					}
-					want = string(errComposeFailed)
+					want = errComposeFailed.Text()
 				case "blocker":
 					runner.config = strings.ReplaceAll(configOne, "127.0.0.1", "0.0.0.0")
 					want = PortBlocker("database", "18080")
@@ -320,7 +320,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 						}
 						return configOne
 					}
-					want = string(errComposeFiles)
+					want = errComposeFiles.Text()
 				case "source journal", "run intent", "issued journal", "finished journal", "failed receipt":
 					db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
 					if err != nil {
@@ -343,7 +343,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 					if _, err := db.Exec(query); err != nil {
 						t.Fatal(err)
 					}
-					want = string(errComposeJournal)
+					want = errComposeJournal.Text()
 				case "up":
 					runner.upErr = errors.New("private compose detail")
 					want = errComposeUp.Text()
@@ -363,13 +363,13 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 					req.Kind = "restart"
 					req.Role = ""
 					runner.restartErr = errors.New("private restart detail")
-					want = string(errComposeRestart)
+					want = errComposeRestart.Text()
 					if fault == "restart files" {
-						want = string(errComposeNoFiles)
+						want = errComposeNoFiles.Text()
 					}
 					if fault == "scale" {
 						req.Kind = "scale"
-						want = string(errScaleCompose)
+						want = errScaleCompose.Text()
 					}
 				}
 				got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
@@ -393,20 +393,20 @@ func TestFailedOperationKindHasReason(t *testing.T) {
 			case "restart", "scale":
 				want = "operation preflight failed"
 			case "remove":
-				want = string(errRemoveAdmin)
+				want = errRemoveAdmin.Text()
 			case "destroy":
-				want = string(errDestroyAdmin)
+				want = errDestroyAdmin.Text()
 			case "restore":
-				want = string(errRestoreFailed)
+				want = errRestoreFailed.Text()
 			case "ingress":
-				want = string(errIngressNotConfigured)
+				want = errIngressNotConfigured.Text()
 			case "rollback":
 				req.RevertSchema = true
 				want = "no recorded migration to revert"
 			case "park":
-				want = string(errParkState)
+				want = errParkState.Text()
 			case handoffPullKind:
-				want = string(errPullState)
+				want = errPullState.Text()
 			case handoffStartKind:
 				req = req.forHandoff(nil)
 				req.Kind = "rollback"
@@ -581,7 +581,7 @@ func TestFailedSurplusRemovalHasReason(t *testing.T) {
 	e.mu.Lock()
 	e.failDelete = map[string]error{"demo-test-api-web-2": errors.New("private deletion detail")}
 	e.mu.Unlock()
-	requireFailureReason(t, f.ctrl, f.deploy("probe", "api", "ghcr.io/acme/api@sha256:"+strings.Repeat("2", 64), fewer), string(errUnitRemove))
+	requireFailureReason(t, f.ctrl, f.deploy("probe", "api", "ghcr.io/acme/api@sha256:"+strings.Repeat("2", 64), fewer), errUnitRemove.Text())
 }
 
 func TestFailedSchemaRevertHasReason(t *testing.T) {
@@ -624,12 +624,12 @@ func TestFailedRuntimeRefusalHasReason(t *testing.T) {
 				three := 3
 				out := c.runOperation(ctx, op, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "web", Replicas: &three}})
 				c.finishWorker(ctx, op, out, target{})
-				want := string(errScaleUpdatePaused)
+				want := errScaleUpdatePaused.Text()
 				if status == "rollback_paused" {
-					want = string(errScaleRollbackPaused)
+					want = errScaleRollbackPaused.Text()
 				}
 				if status == "updating" {
-					want = string(errRuntimePreviousUpdateUnsettled)
+					want = errRuntimePreviousUpdateUnsettled.Text()
 				}
 				requireFailureReason(t, c, waitOperation(t, c, op.ID), want)
 			})
@@ -698,6 +698,6 @@ func TestFailedConnectorReplacementHasReason(t *testing.T) {
 		f.applyIngress("initial", connectorModeManifest(t, false))
 		failureProbeSQL(t, dir, `CREATE TRIGGER refuse_replace BEFORE INSERT ON intents WHEN NEW.kind='connector_remove' BEGIN SELECT RAISE(ABORT, 'private replacement detail'); END`)
 		req := Request{DeployRequest: api.DeployRequest{Kind: "ingress", Manifest: connectorModeManifest(t, true)}}
-		requireFailureReason(t, f.ctrl, finishFailureProbe(t, f.ctrl, Actor{ID: "admin", Admin: true}, req), string(errConnectorReplace))
+		requireFailureReason(t, f.ctrl, finishFailureProbe(t, f.ctrl, Actor{ID: "admin", Admin: true}, req), errConnectorReplace.Text())
 	})
 }

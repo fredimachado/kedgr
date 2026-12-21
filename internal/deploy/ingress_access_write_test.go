@@ -307,7 +307,7 @@ func TestAccessIntentPrecedesPublication(t *testing.T) {
 		f.cf.FailRequests("POST", "/accounts/"+ingressAccount+"/access/policies", http.StatusInternalServerError)
 		seen := observeIntents(t, f)
 		op := f.deploy("protect", "api", apiSecond, m(t))
-		if op.State != "failed" || op.Err != string(errAccessUpdate) {
+		if op.State != "failed" || op.Err != errAccessUpdate.Text() {
 			t.Fatalf("deploy %s: %s", op.State, op.Err)
 		}
 		if got, ok := seen.at("access"); !ok || !reflect.DeepEqual(got, protected) {
@@ -402,7 +402,7 @@ func TestAccessPreparationFailurePublishesNothing(t *testing.T) {
 			n := writeCount(f)
 			f.cf.FailRequests(tc.method, prefix+tc.path, tc.status)
 			op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "fail", Kind: "ingress", Manifest: tc.apply(t), ReplaceExisting: tc.replace}})
-			if op.State != "failed" || op.Err != string(tc.reason) {
+			if op.State != "failed" || op.Err != tc.reason.Text() {
 				t.Fatalf("apply = %s: %q, want %q", op.State, op.Err, tc.reason)
 			}
 			if got := writesSince(f, n); !slices.Equal(got, tc.writes) {
@@ -530,7 +530,7 @@ func TestAccessChangesDoNotRestartConnector(t *testing.T) {
 func checkKeptRelease(t *testing.T, s *state.Store, op state.Operation, app, digest string, bindings bool) {
 	t.Helper()
 	ctx := context.Background()
-	if op.State != "failed" || op.Err != string(errAccessUpdate) {
+	if op.State != "failed" || op.Err != errAccessUpdate.Text() {
 		t.Fatalf("operation %s: %s", op.State, op.Err)
 	}
 	release, err := s.Applied(ctx, app)
@@ -622,7 +622,7 @@ func TestAccessLateFailureKeepsReleaseAndFlags(t *testing.T) {
 		m.Protected = true
 		failPolicy(f)
 		op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "apply", Kind: "ingress", Manifest: m}})
-		if op.State != "failed" || op.Err != string(errAccessUpdate) {
+		if op.State != "failed" || op.Err != errAccessUpdate.Text() {
 			t.Fatalf("apply %s: %s", op.State, op.Err)
 		}
 		if release, err := f.store.Applied(t.Context(), manifest.ConnectorAppName); err != nil || release.OperationID != op.ID {

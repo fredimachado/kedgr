@@ -238,7 +238,7 @@ var ErrRecoveryPending = errors.New("recovery still required")
 func checkRequestManifest(m manifest.Manifest) error {
 	var old *manifest.TooOld
 	if err := m.CheckVersion(version.Version); errors.As(err, &old) {
-		return Refusal(fmt.Sprintf("this manifest needs Kedgr %s or newer; this agent runs %s: upgrade it with kedgr setup", old.Need, old.Have))
+		return reason.ManifestVersionTooOld(old.Need, old.Have)
 	}
 	return nil
 }
@@ -693,7 +693,7 @@ func (c *Controller) Admit(ctx context.Context, actor Actor, req Request) (state
 		if compose {
 			return state.Operation{}, false, errScaleCompose
 		}
-		if refusal := scaleEveryServer(m, req.App, req.Role); refusal != "" {
+		if refusal := scaleEveryServer(m, req.App, req.Role); !refusal.IsZero() {
 			return state.Operation{}, false, refusal
 		}
 	}
@@ -807,11 +807,11 @@ func (c *Controller) Recover(ctx context.Context) error {
 	}
 	if op.Kind == "park" && op.State == "running" {
 		// A park changes nothing it cannot do again: the move's next run parks again from the recorded list.
-		return c.finishRecovery(ctx, op, failedAt(stepParkInterrupted, string(errParkInterrupted)))
+		return c.finishRecovery(ctx, op, failedAt(stepParkInterrupted, errParkInterrupted.Text()))
 	}
 	if op.Kind == handoffPullKind && op.State == "running" {
 		// A pull changes nothing but the images Docker holds: the move's next run pulls again what is not marked pulled.
-		return c.finishRecovery(ctx, op, failedAt(stepPullInterrupted, string(errPullInterrupted)))
+		return c.finishRecovery(ctx, op, failedAt(stepPullInterrupted, errPullInterrupted.Text()))
 	}
 	before, after := recordedSchema(op, intents)
 	reason := ""
@@ -859,7 +859,7 @@ func (c *Controller) Recover(ctx context.Context) error {
 	}
 	if composeRun {
 		// Compose has no compensation: the next deploy converges the project, as up is idempotent.
-		return c.finishRecovery(ctx, op, state.Outcome{State: "interrupted", Err: string(errComposeInterrupted), SchemaBefore: before, SchemaAfter: after})
+		return c.finishRecovery(ctx, op, state.Outcome{State: "interrupted", Err: errComposeInterrupted.Text(), SchemaBefore: before, SchemaAfter: after})
 	}
 	reason = c.captureInterrupted(ctx, op.ID, intents).Text()
 	if err = c.compensateRollout(ctx, op.App, intents); err != nil {
@@ -868,7 +868,7 @@ func (c *Controller) Recover(ctx context.Context) error {
 	for _, i := range intents {
 		if i.Kind == connectorRemoveKind && i.Phase != "finished" {
 			if err := c.finishConnectorReplacement(ctx, op.ID, i); err != nil {
-				return required(string(errConnectorReplaceRecovery))
+				return required(errConnectorReplaceRecovery.Text())
 			}
 		}
 	}
@@ -948,7 +948,7 @@ func (c *Controller) rollbackRequest(ctx context.Context, req Request) (Request,
 
 // errLocalChanges refuses a deploy from a checkout with local changes on a protected environment. The CLI names the files
 // before it sends anything, so the agent says only this.
-const errLocalChanges Refusal = "the manifest has local changes: commit them first"
+var errLocalChanges = reason.Fixed(reason.ManifestLocalChanges)
 
 // refuseLocalChanges refuses a request that comes from a checkout with local changes when its environment is protected: by the
 // agent's configuration, by the request's manifest, or by an earlier protected deploy.
@@ -1383,7 +1383,7 @@ func (c *Controller) schemaRevertPlan(ctx context.Context, req Request) (schemaR
 // effectiveNames returns the Docker names an operation will take after resolving its inputs.
 func (c *Controller) effectiveNames(ctx context.Context, req Request, labels ...map[state.Claim]string) ([]state.Claim, error) {
 	if (req.Kind == "" || req.Kind == "deploy" || req.Kind == "ingress") && req.Manifest.Network != "" && !manifest.ValidNetwork(req.Manifest.Network) {
-		return nil, Refusal("invalid project or network")
+		return nil, reason.Fixed(reason.InvalidProjectOrNetwork)
 	}
 	if req.Kind == "ingress" && req.Manifest.Ingress != nil {
 		connector, err := connectorRequest(req.Manifest, req, c.Environment, false)
@@ -1781,7 +1781,7 @@ func (c *Controller) notForeign(ctx context.Context, claim state.Claim) error {
 		return err
 	}
 	if foreign.Claims[claim] {
-		return Refusal(fmt.Sprintf("name %s is taken by another project or environment on this server", claim.Name))
+		return reason.DockerNameTaken(claim.Name)
 	}
 	return nil
 }

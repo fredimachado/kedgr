@@ -884,12 +884,12 @@ func TestKeptTunnelCannotBeTakenOrDeletedByPeer(t *testing.T) {
 	}
 	peer := &Controller{Store: f.store, Environment: f.ctrl.Environment, Project: f.ctrl.Project, CloudflareURL: f.ctrl.CloudflareURL}
 	peer.Foreign = func(context.Context) (Foreign, error) { return Foreign{Ingress: []state.IngressState{kept}}, nil }
-	if _, err := peer.ingressTargetFor(context.Background(), ingressManifest(t, "")); err == nil || err.Error() != string(errTunnelForeign) {
+	if _, err := peer.ingressTargetFor(context.Background(), ingressManifest(t, "")); err == nil || err.Error() != errTunnelForeign.Text() {
 		t.Fatalf("peer ingress: %v", err)
 	}
 	f.ctrl.Foreign = func(context.Context) (Foreign, error) { return Foreign{Ingress: []state.IngressState{kept}}, nil }
 	plan := f.plan(func(r *Request) { r.Tunnel = true })
-	if plan.Tunnel == nil || plan.Tunnel.Delete || !slices.Contains(plan.Tunnel.Reasons, string(errTunnelForeign)) {
+	if plan.Tunnel == nil || plan.Tunnel.Delete || !slices.Contains(plan.Tunnel.Reasons, errTunnelForeign.Text()) {
 		t.Fatalf("destroy plan: %+v", plan.Tunnel)
 	}
 	op := f.destroy("refuse-peer-tunnel", func(r *Request) { r.Tunnel = true })

@@ -110,7 +110,7 @@ func (c *Controller) agentHostOr() Host {
 func (c *Controller) SoleHost(ctx context.Context) (Host, error) { return c.soleHost(ctx) }
 
 // errMigrateOneServer refuses a move of an environment whose cluster has several nodes (plan §2.7).
-const errMigrateOneServer Refusal = "kedgr migrate moves an environment whose cluster has one server"
+var errMigrateOneServer = reason.Fixed(reason.MigrateOneServerOnly)
 
 // hostScope is one operation's view of the cluster for its host work: one read of the node list, and each server's Host
 // looked up at most once, shared by every helper call under the operation's context. Its lock serializes the lookups.

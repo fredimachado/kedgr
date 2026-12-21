@@ -224,7 +224,7 @@ func TestComposeMissingRegistryCredentialStopsBeforeCompose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != string(errComposeRegistry) {
+	if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != errComposeRegistry.Text() {
 		t.Fatalf("deploy %s: %q", got.State, got.Err)
 	}
 	if len(runner.runs) != 0 {
@@ -1174,9 +1174,9 @@ func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
 		BuildBlocker("worker-1"),
 		"adoption would change service database; align the manifest first",
 		"adoption would change volume shop-test-db_data; align the manifest first",
-		string(errAllowRecreateAdmin),
+		errAllowRecreateAdmin.Text(),
 		errComposeUp.Text(),
-		string(errComposeInterrupted),
+		errComposeInterrupted.Text(),
 		"service web runs privileged; deploy it with an admin token",
 		"service web uses the host network namespace; deploy it with an admin token",
 		"service web adds capabilities; deploy it with an admin token",
@@ -1190,8 +1190,8 @@ func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
 		"service web shares container (path not shown); deploy it with an admin token",
 		"no running container for db/postgres",
 		"no running container for db",
-		string(errExecServices),
-		string(errExecServiceImage),
+		errExecServices.Text(),
+		errExecServiceImage.Text(),
 	} {
 		if !PublicMessage(text) {
 			t.Errorf("not public: %q", text)
@@ -1372,7 +1372,7 @@ func TestComposeExecNeedsAServiceWhenTheAppHasSeveral(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != string(errExecServices) {
+	if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != errExecServices.Text() {
 		t.Fatalf("exec %s: %q", got.State, got.Err)
 	}
 	if len(docker.ran) != 0 {
@@ -1657,7 +1657,7 @@ func TestComposeRollbackRefusesMissingExternalNetworkBeforeReplacingFiles(t *tes
 	calls := 0
 	c.Reserve = func(_ context.Context, claims []state.Claim) ([]state.Claim, error) { calls++; return claims, nil }
 	req := Request{DeployRequest: api.DeployRequest{RequestID: "missing-network", App: "db", Kind: "rollback", Manifest: composeApp(false)}}
-	if _, err := c.Plan(ctx, actor, req); err == nil || err.Error() != string(errComposeNetwork) {
+	if _, err := c.Plan(ctx, actor, req); err == nil || err.Error() != errComposeNetwork.Text() {
 		t.Fatalf("plan: %v", err)
 	}
 	resolved, err := c.rollbackRequest(ctx, req)
@@ -1673,7 +1673,7 @@ func TestComposeRollbackRefusesMissingExternalNetworkBeforeReplacingFiles(t *tes
 	if err = s.Finish(ctx, op.ID, out); err != nil {
 		t.Fatal(err)
 	}
-	if out.State != "failed" || out.Err != string(errComposeNetwork) || calls != 0 || runner.upRuns() != upBefore {
+	if out.State != "failed" || out.Err != errComposeNetwork.Text() || calls != 0 || runner.upRuns() != upBefore {
 		t.Fatalf("execution: %+v; reservations=%d", out, calls)
 	}
 	m := composeApp(false)
@@ -1721,7 +1721,7 @@ func TestComposeRollbackRefusesAMissingOverlayItUses(t *testing.T) {
 			c.Engine = missingOldComposeNetwork{newComposeDocker()}
 			c.Hosts = hostOf(newComposeDocker())
 			req := Request{DeployRequest: api.DeployRequest{RequestID: "rollback-uses-overlay", App: "db", Kind: "rollback", Manifest: current}}
-			if _, err := c.Plan(ctx, actor, req); err == nil || err.Error() != string(tc.want) {
+			if _, err := c.Plan(ctx, actor, req); err == nil || err.Error() != tc.want.Text() {
 				t.Fatalf("plan: %v, want %s", err, tc.want)
 			}
 			resolved, err := c.rollbackRequest(ctx, req)
@@ -1737,7 +1737,7 @@ func TestComposeRollbackRefusesAMissingOverlayItUses(t *testing.T) {
 			if err = s.Finish(ctx, op.ID, out); err != nil {
 				t.Fatal(err)
 			}
-			if out.State != "failed" || out.Err != string(tc.want) || runner.upRuns() != upBefore {
+			if out.State != "failed" || out.Err != tc.want.Text() || runner.upRuns() != upBefore {
 				t.Fatalf("execution: %+v, ups %d after %d", out, runner.upRuns(), upBefore)
 			}
 			file, err := os.ReadFile(filepath.Join(c.composeDir(current.ComposeProject("test", "db")), "compose.yaml"))

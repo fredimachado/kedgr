@@ -334,15 +334,15 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 		wantReason := reason.Fixed(reason.BoundServiceOwnershipChanged)
 		nestedHits := 0
 		for _, a := range d.apps {
-			if slices.Contains(a.rm.plan.Blockers, wantReason.Text()) && slices.Contains(a.rm.blockers, typedRemovalBlocker(wantReason)) {
+			if slices.Contains(a.rm.plan.Blockers, wantReason.Text()) && slices.Contains(a.rm.blockers, wantReason) {
 				nestedHits++
 			}
 		}
 		if nestedHits < 2 {
 			t.Fatalf("expected at least 2 distinct nested removals with %q, got %d", wantReason.Text(), nestedHits)
 		}
-		if !slices.Equal(d.blockers, []removalBlocker{typedRemovalBlocker(wantReason)}) {
-			t.Fatalf("d.blockers = %v, want [%v]", d.blockers, typedRemovalBlocker(wantReason))
+		if !slices.Equal(d.blockers, []reason.Reason{wantReason}) {
+			t.Fatalf("d.blockers = %v, want [%v]", d.blockers, wantReason)
 		}
 		if !slices.Equal(d.plan.Blockers, []string{wantReason.Text()}) {
 			t.Fatalf("d.plan.Blockers = %q, want [%q]", d.plan.Blockers, wantReason.Text())
@@ -472,7 +472,7 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 
 		ctx := t.Context()
 		wantStateful := reason.StatefulRemovalNeedsFlag("db")
-		wantBlockers := []string{string(errCloudflareUnavailable), wantStateful.Text()}
+		wantBlockers := []string{errCloudflareUnavailable.Text(), wantStateful.Text()}
 
 		plan := f.plan(func(r *Request) { r.AllowRecreate = false })
 		if !slices.Equal(plan.Blockers, wantBlockers) {
@@ -481,11 +481,11 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 
 		op := f.destroy("mixed-cf-stateful", func(r *Request) { r.AllowRecreate = false })
 		wantStep := reason.Fixed(reason.DestroyBlockers)
-		if op.State != "failed" || op.Err != string(errCloudflareUnavailable) || op.Reason != wantStep.Text() {
+		if op.State != "failed" || op.Err != errCloudflareUnavailable.Text() || op.Reason != wantStep.Text() {
 			t.Fatalf("destroy = state:%q err:%q reason:%q, want failed %q / %q", op.State, op.Err, op.Reason, errCloudflareUnavailable, wantStep.Text())
 		}
-		if !op.Public.IsZero() {
-			t.Fatalf("legacy Cloudflare refusal unexpectedly recorded typed Public = %+v", op.Public)
+		if op.Public.Category().Code() != reason.CloudflareUnavailable || op.Public.Reason().Code() != wantStep.Code() {
+			t.Fatalf("typed Cloudflare refusal recorded Public = %+v, want (%s, %s)", op.Public, reason.CloudflareUnavailable, wantStep.Code())
 		}
 
 		events, err := f.store.EventsAfter(ctx, op.ID, 0, 100)
@@ -528,11 +528,11 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 			t.Fatalf("Operation: %v", err)
 		}
 		wantStep := reason.Fixed(reason.RemoveBlockers)
-		if got.State != "failed" || got.Err != string(errCloudflareUnavailable) || got.Reason != wantStep.Text() {
+		if got.State != "failed" || got.Err != errCloudflareUnavailable.Text() || got.Reason != wantStep.Text() {
 			t.Fatalf("remove = state:%q err:%q reason:%q, want failed %q / %q", got.State, got.Err, got.Reason, errCloudflareUnavailable, wantStep.Text())
 		}
-		if !got.Public.IsZero() {
-			t.Fatalf("legacy Cloudflare refusal unexpectedly recorded typed Public = %+v", got.Public)
+		if got.Public.Category().Code() != reason.CloudflareUnavailable || got.Public.Reason().Code() != wantStep.Code() {
+			t.Fatalf("typed Cloudflare refusal recorded Public = %+v, want (%s, %s)", got.Public, reason.CloudflareUnavailable, wantStep.Code())
 		}
 
 		events, err := f.store.EventsAfter(ctx, op.ID, 0, 100)
@@ -549,7 +549,7 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 				blocked = append(blocked, re.Reason)
 			}
 		}
-		if !slices.Equal(blocked, []string{string(errCloudflareUnavailable)}) {
+		if !slices.Equal(blocked, []string{errCloudflareUnavailable.Text()}) {
 			t.Fatalf("blocked events = %q, want [%q]", blocked, errCloudflareUnavailable)
 		}
 		if applied, err := f.store.AppliedApps(ctx); err != nil || !slices.Equal(applied, []string{"api", "db", "ingress"}) {
@@ -603,7 +603,7 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 				blocked = append(blocked, re.Reason)
 			}
 		}
-		wantBlockers := []string{wantOwner.Text(), string(errCloudflareUnavailable)}
+		wantBlockers := []string{wantOwner.Text(), errCloudflareUnavailable.Text()}
 		if !slices.Equal(blocked, wantBlockers) {
 			t.Fatalf("blocked events = %q, want %q", blocked, wantBlockers)
 		}

@@ -7,10 +7,11 @@ import (
 	"slices"
 	"strings"
 
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
-const errUnitRemove Refusal = "the release is applied, but a service left from a higher per_server could not be removed; deploy again"
+var errUnitRemove = reason.Fixed(reason.UnitRemovalFailed)
 
 type unitKey struct {
 	role string

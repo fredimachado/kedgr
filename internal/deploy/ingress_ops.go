@@ -361,72 +361,10 @@ func (c *Controller) recordConflicts(ctx context.Context, opID string, conflicts
 	}
 }
 
-// ingressRefusal maps a typed reason or a known ingress/Cloudflare/Access refusal sentinel to
-// its reason.Reason by identity, never by error text.
-func ingressRefusal(err error) (reason.Reason, bool) {
-	if r, ok := reason.From(err); ok {
-		return r, true
-	}
-	switch {
-	case errors.Is(err, errReplaceAdmin):
-		return reason.Fixed(reason.IngressReplaceAdmin), true
-	case errors.Is(err, errCloudflareSecret):
-		return reason.Fixed(reason.CloudflareSecretUnavailable), true
-	case errors.Is(err, errCloudflareToken):
-		return reason.Fixed(reason.CloudflareTokenCheckFailed), true
-	case errors.Is(err, errCloudflareUnavailable):
-		return reason.Fixed(reason.CloudflareUnavailable), true
-	case errors.Is(err, errCloudflareReconnect):
-		return reason.Fixed(reason.CloudflareReconnectRequired), true
-	case errors.Is(err, errTunnelForeign):
-		return reason.Fixed(reason.TunnelForeignManaged), true
-	case errors.Is(err, errTunnelNotRemote):
-		return reason.Fixed(reason.TunnelNotRemoteManaged), true
-	case errors.Is(err, errIngressConflict):
-		return reason.Fixed(reason.IngressHostnameConflict), true
-	case errors.Is(err, errIngressPublish):
-		return reason.Fixed(reason.IngressPublishFailed), true
-	case errors.Is(err, errIngressNotConfigured):
-		return reason.Fixed(reason.IngressNotConfigured), true
-	case errors.Is(err, errTunnelToken):
-		return reason.Fixed(reason.TunnelTokenUnavailable), true
-	case errors.Is(err, errTunnelTokenRemoval):
-		return reason.Fixed(reason.TunnelTokenRemovalFailed), true
-	case errors.Is(err, errConnectorRemoval):
-		return reason.Fixed(reason.ConnectorRemovalFailed), true
-	case errors.Is(err, errIngressState):
-		return reason.Fixed(reason.IngressStateRecordingFailed), true
-	case errors.Is(err, errIngressNotApplied):
-		return reason.Fixed(reason.IngressNotApplied), true
-	case errors.Is(err, errIngressChanged):
-		return reason.Fixed(reason.IngressChanged), true
-	case errors.Is(err, errAccessTeam):
-		return reason.Fixed(reason.AccessTeamRequired), true
-	case errors.Is(err, errAccessAppsPermission):
-		return reason.Fixed(reason.AccessAppsPermission), true
-	case errors.Is(err, errAccessOrganizationsPermission):
-		return reason.Fixed(reason.AccessOrganizationsPermission), true
-	case errors.Is(err, errManagedAccessAppsPermission):
-		return reason.Fixed(reason.ManagedAccessAppsPermission), true
-	case errors.Is(err, errManagedAccessOrganizationsPermission):
-		return reason.Fixed(reason.ManagedAccessOrganizationsPermission), true
-	case errors.Is(err, errAccessUnavailable):
-		return reason.Fixed(reason.AccessUnavailable), true
-	case errors.Is(err, errAccessConflict):
-		return reason.Fixed(reason.AccessHostnameConflict), true
-	case errors.Is(err, errAccessUpdate):
-		return reason.Fixed(reason.AccessUpdateFailed), true
-	case errors.Is(err, errAccessRevoke):
-		return reason.Fixed(reason.AccessTokenRevocationFailed), true
-	default:
-		return reason.Reason{}, false
-	}
-}
-
-// ingressFailure returns the typed public reason an operation records for err: a typed or sentinel
-// ingress refusal as it is, anything else as fallback.
+// ingressFailure returns the typed public reason an operation records for err: a typed refusal
+// as it is, anything else as fallback.
 func ingressFailure(err error, fallback reason.Reason) reason.Reason {
-	if r, ok := ingressRefusal(err); ok {
+	if r, ok := reason.From(err); ok {
 		return r
 	}
 	return fallback
@@ -471,7 +409,7 @@ func heldRoles(err error, wants []RouteWant) []string {
 
 // hostnamesHeld is the warning and plan note for a role whose hostnames are waiting for ingress apply.
 func hostnamesHeld(role string) string {
-	return "role " + role + ": hostnames not published: " + string(errIngressNotApplied)
+	return "role " + role + ": hostnames not published: " + errIngressNotApplied.Text()
 }
 
 // ingressPublish is the publish step of one deploy: the sync engine for the environment's tunnel, the routes the release
@@ -606,7 +544,7 @@ func (c *Controller) dryRunPublish(ctx context.Context, plan *Plan, req Request,
 		ip = work.Plan
 	}
 	if err != nil {
-		if r, ok := ingressRefusal(err); ok {
+		if r, ok := reason.From(err); ok {
 			plan.Blockers = append(plan.Blockers, r.Text())
 			return nil
 		}
@@ -732,10 +670,6 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 		// A public refusal, such as a stateful designation of the connector's app name, names its cause, as the dry run does.
 		if r, ok := reason.From(err); ok {
 			return failureAt(stepIngressConnector, r)
-		}
-		var r Refusal
-		if errors.As(err, &r) && PublicMessage(string(r)) {
-			return failedAt(stepIngressConnector, string(r))
 		}
 		return failedAt(stepIngressConnector, "deployment preflight failed")
 	}
