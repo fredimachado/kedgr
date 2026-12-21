@@ -428,12 +428,7 @@ var fixedByCode = buildFixedByCode()
 func buildFixedByCode() map[Code]Reason {
 	m := make(map[Code]Reason, len(fixedDefinitions))
 	for _, def := range fixedDefinitions {
-		m[def.code] = Reason{
-			code:   def.code,
-			text:   def.text,
-			advice: def.advice,
-			kind:   def.kind,
-		}
+		m[def.code] = Reason(def)
 	}
 	return m
 }

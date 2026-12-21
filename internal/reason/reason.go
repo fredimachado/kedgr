@@ -135,12 +135,12 @@ func validSecretName(s string) bool {
 		return false
 	}
 	b0 := s[0]
-	if !((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_') {
+	if (b0 < 'A' || b0 > 'Z') && (b0 < 'a' || b0 > 'z') && b0 != '_' {
 		return false
 	}
 	for i := 1; i < len(s); i++ {
 		b := s[i]
-		if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+		if (b < 'A' || b > 'Z') && (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '_' {
 			return false
 		}
 	}
@@ -153,12 +153,12 @@ func validIdentifier(s string) bool {
 		return false
 	}
 	b0 := s[0]
-	if !((b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9')) {
+	if (b0 < 'a' || b0 > 'z') && (b0 < '0' || b0 > '9') {
 		return false
 	}
 	for i := 1; i < len(s); i++ {
 		b := s[i]
-		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
+		if (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '_' && b != '-' {
 			return false
 		}
 	}
