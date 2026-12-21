@@ -200,6 +200,7 @@ const (
 	OperationDispatch        Code = "operation.dispatch"
 	OperationCancellation    Code = "operation.cancellation"
 	OperationResolution      Code = "operation.resolution"
+	RecoveryResolved         Code = "operation.recovery_resolved"
 )
 
 // Parameterised codes. These are not registered in fixedDefinitions, so Fixed
@@ -420,6 +421,20 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: OperationDispatch, text: "operation failed: operation dispatch", kind: category},
 	{code: OperationCancellation, text: "operation failed: cancellation", kind: category},
 	{code: OperationResolution, text: "operation failed: recovery resolution", kind: category},
+	{code: RecoveryResolved, text: "recovery resolved by admin", kind: category},
+}
+
+type paramSpec struct {
+	kind         kind
+	allowsAdvice bool
+}
+
+var parameterisedByCode = map[Code]paramSpec{
+	WorkloadSecretAbsent:            {kind: actionable},
+	WorkloadSecretManagedCredential: {kind: actionable},
+	WorkloadSecretRegistryPassword:  {kind: actionable},
+	RoleHealthMissing:               {kind: actionable, allowsAdvice: true},
+	RunTimedOut:                     {kind: actionable},
 }
 
 // fixedByCode is built once during package init and never mutated thereafter.

@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"kedgr/internal/reason"
 )
 
 func testStore(t testing.TB) (*Store, string, string) {
@@ -452,25 +454,26 @@ func TestResolveRecoveryFinishesStuckOperation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.ResolveRecovery(ctx, admin, "missing", "service removed", "operation failed: recovery resolution"); !errors.Is(err, ErrConflict) {
+	resReason := reason.Fixed(reason.OperationResolution)
+	if err = s.ResolveRecovery(ctx, admin, "missing", "service removed", resReason); !errors.Is(err, ErrConflict) {
 		t.Fatalf("operation without the lock resolved: %v", err)
 	}
-	if err = s.ResolveRecovery(ctx, Actor{}, op.ID, "service removed", "operation failed: recovery resolution"); err == nil {
+	if err = s.ResolveRecovery(ctx, Actor{}, op.ID, "service removed", resReason); err == nil {
 		t.Fatal("accepted resolve without an actor")
 	}
-	if err = s.ResolveRecovery(ctx, admin, op.ID, "service removed", "operation failed: recovery resolution"); !errors.Is(err, ErrConflict) {
+	if err = s.ResolveRecovery(ctx, admin, op.ID, "service removed", resReason); !errors.Is(err, ErrConflict) {
 		t.Fatalf("running operation resolved: %v", err)
 	}
 	if err = s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Err: "service recovery required", SchemaBefore: "v1", SchemaAfter: "v2"}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.ResolveRecovery(ctx, admin, op.ID, "", "operation failed: recovery resolution"); err == nil {
+	if err = s.ResolveRecovery(ctx, admin, op.ID, "", resReason); err == nil {
 		t.Fatal("accepted resolve without a reason")
 	}
-	if err = s.ResolveRecovery(ctx, admin, op.ID, "service deleted outside kedgr", ""); err == nil {
+	if err = s.ResolveRecovery(ctx, admin, op.ID, "service deleted outside kedgr", reason.Reason{}); err == nil {
 		t.Fatal("accepted resolve without a public reason")
 	}
-	if err = s.ResolveRecovery(ctx, admin, op.ID, "service deleted outside kedgr", "operation failed: recovery resolution"); err != nil {
+	if err = s.ResolveRecovery(ctx, admin, op.ID, "service deleted outside kedgr", resReason); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Operation(ctx, op.ID)
@@ -493,7 +496,7 @@ func TestResolveRecoveryFinishesStuckOperation(t *testing.T) {
 	if last.Kind != "failed" || json.Unmarshal(last.Data, &data) != nil || data["reason"] != "service deleted outside kedgr" || data["state"] != "failed" {
 		t.Fatalf("last event %+v", last)
 	}
-	if err = s.ResolveRecovery(ctx, admin, op.ID, "again", "operation failed: recovery resolution"); !errors.Is(err, ErrConflict) {
+	if err = s.ResolveRecovery(ctx, admin, op.ID, "again", resReason); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second resolve: %v", err)
 	}
 }
@@ -525,7 +528,7 @@ func TestResolveRecoveryKeepsExistingPublicReason(t *testing.T) {
 	if err := s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Err: "service recovery required", Reason: richer, SchemaBefore: "v1", SchemaAfter: "v2"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op.ID, "operator note", "operation failed: recovery resolution"); err != nil {
+	if err := s.ResolveRecovery(ctx, Actor{ID: "admin"}, op.ID, "operator note", reason.Fixed(reason.OperationResolution)); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Operation(ctx, op.ID)

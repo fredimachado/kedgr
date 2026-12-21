@@ -225,6 +225,7 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"operation.dispatch", "operation failed: operation dispatch", "", false},
 	{"operation.cancellation", "operation failed: cancellation", "", false},
 	{"operation.resolution", "operation failed: recovery resolution", "", false},
+	{"operation.recovery_resolved", "recovery resolved by admin", "", false},
 }
 
 func TestFixedReasonVocabulary(t *testing.T) {

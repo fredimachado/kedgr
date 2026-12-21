@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"kedgr/internal/api"
+	"kedgr/internal/reason"
 
 	_ "modernc.org/sqlite"
 )
@@ -98,6 +99,8 @@ type Operation struct {
 	Err, SchemaBefore, SchemaAfter string
 	// Reason is the public one-line cause of a failed operation. Err stays the fixed category.
 	Reason string
+	// Public holds the typed category and explanation when the row carries reason_meta; zero for legacy rows.
+	Public reason.Record
 	// NoReturn is the point of no return of the operation: empty while a cancel can still undo it cleanly, and from the step that
 	// crossed it on the reason a cancel is refused, such as "the deploy already switched traffic". It is set once, in the
 	// transaction of that step.
@@ -151,7 +154,9 @@ type Outcome struct {
 	Protected                      bool
 	Err, SchemaBefore, SchemaAfter string
 	// Reason is the public one-line cause of a failure. It joins the final event when the outcome sets no event.
-	Reason  string
+	Reason string
+	// Public carries the typed failure record written alongside error and reason.
+	Public  reason.Record
 	State   string
 	Event   json.RawMessage
 	Release *Release
@@ -401,7 +406,7 @@ func (s *Store) Admit(ctx context.Context, a Admission) (Operation, bool, error)
 		return Operation{}, false, err
 	}
 	defer tx.Rollback()
-	op, err := operationQuery(tx.QueryRowContext(ctx, `SELECT id,request_id,actor_id,actor_name,remote,kind,app,commit_sha,request_hash,public_request,state,started,error,schema_before,schema_after,reason,modified,no_return FROM operations WHERE environment=? AND request_id=?`, s.env, a.RequestID))
+	op, err := operationQuery(tx.QueryRowContext(ctx, `SELECT `+operationColumns+` FROM operations WHERE environment=? AND request_id=?`, s.env, a.RequestID))
 	if errors.Is(err, sql.ErrNoRows) {
 		op, err = retiredOperation(tx.QueryRowContext(ctx, retiredOperationSelection+`a.retired_request_id=?`, s.env, a.RequestID))
 	}
@@ -479,19 +484,37 @@ func (s *Store) Admit(ctx context.Context, a Admission) (Operation, bool, error)
 	}
 	return Operation{ID: id, Admission: a, State: "running", Started: time.UnixMilli(started).UTC()}, true, nil
 }
+
+const (
+	operationColumns          = `id,request_id,actor_id,actor_name,remote,kind,app,commit_sha,request_hash,public_request,state,started,error,schema_before,schema_after,reason,modified,no_return,reason_meta`
+	qualifiedOperationColumns = `o.id,o.request_id,o.actor_id,o.actor_name,o.remote,o.kind,o.app,o.commit_sha,o.request_hash,o.public_request,o.state,o.started,o.error,o.schema_before,o.schema_after,o.reason,o.modified,o.no_return,o.reason_meta`
+)
+
 func operationQuery(row interface{ Scan(...any) error }) (Operation, error) {
 	var o Operation
-	var hash []byte
+	var hash, meta []byte
 	var started int64
-	err := row.Scan(&o.ID, &o.RequestID, &o.ActorID, &o.ActorName, &o.Remote, &o.Kind, &o.App, &o.Commit, &hash, &o.PublicRequest, &o.State, &started, &o.Err, &o.SchemaBefore, &o.SchemaAfter, &o.Reason, &o.Modified, &o.NoReturn)
+	if err := row.Scan(&o.ID, &o.RequestID, &o.ActorID, &o.ActorName, &o.Remote, &o.Kind, &o.App, &o.Commit, &hash, &o.PublicRequest, &o.State, &started, &o.Err, &o.SchemaBefore, &o.SchemaAfter, &o.Reason, &o.Modified, &o.NoReturn, &meta); err != nil {
+		return Operation{}, err
+	}
 	o.Started = time.UnixMilli(started).UTC()
 	copy(o.RequestHash[:], hash)
-	return o, err
+	if meta != nil {
+		rec, err := decodeOperationReason(meta, o.Err, o.Reason)
+		if err != nil {
+			return Operation{}, fmt.Errorf("operation %s reason metadata: %w", o.ID, err)
+		}
+		if o.State == "failed" && rec.Reason().IsZero() {
+			return Operation{}, fmt.Errorf("operation %s failed record missing explanation", o.ID)
+		}
+		o.Public = rec
+	}
+	return o, nil
 }
 
 // OperationForRequest returns the live or retired operation admitted under requestID, or sql.ErrNoRows.
 func (s *Store) OperationForRequest(ctx context.Context, requestID string) (Operation, error) {
-	op, err := operationQuery(s.queryRow(ctx, `SELECT id,request_id,actor_id,actor_name,remote,kind,app,commit_sha,request_hash,public_request,state,started,error,schema_before,schema_after,reason,modified,no_return FROM operations WHERE environment=? AND request_id=?`, s.env, requestID))
+	op, err := operationQuery(s.queryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE environment=? AND request_id=?`, s.env, requestID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return retiredOperation(s.queryRow(ctx, retiredOperationSelection+`a.retired_request_id=?`, s.env, requestID))
 	}
@@ -510,14 +533,14 @@ func (s *Store) AdmissionForRequest(ctx context.Context, requestID, actorID stri
 	return op, nil
 }
 func (s *Store) Operation(ctx context.Context, id string) (Operation, error) {
-	op, err := operationQuery(s.queryRow(ctx, `SELECT id,request_id,actor_id,actor_name,remote,kind,app,commit_sha,request_hash,public_request,state,started,error,schema_before,schema_after,reason,modified,no_return FROM operations WHERE environment=? AND id=?`, s.env, id))
+	op, err := operationQuery(s.queryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE environment=? AND id=?`, s.env, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return retiredOperation(s.queryRow(ctx, retiredOperationSelection+`a.operation_id=?`, s.env, id))
 	}
 	return op, err
 }
 func (s *Store) Active(ctx context.Context) (Operation, error) {
-	return operationQuery(s.queryRow(ctx, `SELECT o.id,o.request_id,o.actor_id,o.actor_name,o.remote,o.kind,o.app,o.commit_sha,o.request_hash,o.public_request,o.state,o.started,o.error,o.schema_before,o.schema_after,o.reason,o.modified,o.no_return FROM operations o JOIN locks l ON l.operation_id=o.id WHERE l.environment=?`, s.env))
+	return operationQuery(s.queryRow(ctx, `SELECT `+qualifiedOperationColumns+` FROM operations o JOIN locks l ON l.operation_id=o.id WHERE l.environment=?`, s.env))
 }
 func eventTx(ctx context.Context, tx *sql.Tx, id, kind string, data json.RawMessage) error {
 	if !publicJSON(data) {
@@ -756,23 +779,50 @@ func (s *Store) LatestEvents(ctx context.Context, kinds []string, since time.Tim
 	return out, rows.Err()
 }
 
+func resolveFinishReason(op Operation, o Outcome) (errText, reasonText string, metadata []byte, err error) {
+	if !o.Public.IsZero() {
+		rec := reason.RecordOf(o.Public.Category(), o.Public.Reason())
+		if rec.Reason().IsZero() && op.Reason != "" {
+			if !op.Public.IsZero() && !op.Public.Reason().IsZero() {
+				switch {
+				case rec.Category().IsZero():
+					rec = op.Public
+				case op.Public.Reason().Actionable() && (rec.Category().Code() != op.Public.Reason().Code() || rec.Category().Text() != op.Public.Reason().Text()):
+					rec = op.Public
+				default:
+					rec = reason.RecordOf(rec.Category(), op.Public.Reason())
+				}
+			} else {
+				return rec.Category().Text(), op.Reason, nil, nil
+			}
+		}
+		if o.State == "failed" && rec.Reason().IsZero() {
+			return "", "", nil, errors.New("failed typed outcome requires an explanation")
+		}
+		metadata, err = encodeOperationReason(rec)
+		if err != nil {
+			return "", "", nil, err
+		}
+		return rec.Category().Text(), rec.Reason().Text(), metadata, nil
+	}
+
+	errText, reasonText = o.Err, o.Reason
+	if reasonText == "" && op.Reason != "" {
+		reasonText = op.Reason
+		if !op.Public.IsZero() && (errText == "" || errText == op.Err) {
+			errText = op.Err
+			metadata, err = encodeOperationReason(op.Public)
+			if err != nil {
+				return "", "", nil, err
+			}
+		}
+	}
+	return errText, reasonText, metadata, nil
+}
+
 func (s *Store) Finish(ctx context.Context, id string, o Outcome) error {
 	if o.State != "succeeded" && o.State != "failed" && o.State != "rolled_back" && o.State != "interrupted" && o.State != "recovery_required" {
 		return errors.New("invalid outcome")
-	}
-	if len(o.Event) == 0 {
-		emptyEvent, err := json.Marshal(api.EmptyEvent{})
-		if err != nil {
-			return err
-		}
-		o.Event = emptyEvent
-		if o.Reason != "" {
-			event, e := json.Marshal(api.OutcomeEvent{State: o.State, Reason: o.Reason})
-			if e != nil {
-				return e
-			}
-			o.Event = event
-		}
 	}
 	tx, err := s.begin(ctx)
 	if err != nil {
@@ -782,9 +832,28 @@ func (s *Store) Finish(ctx context.Context, id string, o Outcome) error {
 	if err = owned(ctx, tx, s.env, id); err != nil {
 		return err
 	}
-	op, err := operationQuery(tx.QueryRowContext(ctx, `SELECT id,request_id,actor_id,actor_name,remote,kind,app,commit_sha,request_hash,public_request,state,started,error,schema_before,schema_after,reason,modified,no_return FROM operations WHERE environment=? AND id=?`, s.env, id))
+	op, err := operationQuery(tx.QueryRowContext(ctx, `SELECT `+operationColumns+` FROM operations WHERE environment=? AND id=?`, s.env, id))
 	if err != nil {
 		return err
+	}
+	errText, reasonText, metadata, err := resolveFinishReason(op, o)
+	if err != nil {
+		return err
+	}
+	if len(o.Event) == 0 {
+		if reasonText != "" {
+			event, e := json.Marshal(api.OutcomeEvent{State: o.State, Reason: reasonText})
+			if e != nil {
+				return e
+			}
+			o.Event = event
+		} else {
+			emptyEvent, e := json.Marshal(api.EmptyEvent{})
+			if e != nil {
+				return e
+			}
+			o.Event = emptyEvent
+		}
 	}
 	if o.Protected && o.Release == nil {
 		return errors.New("protection requires a successful release")
@@ -860,7 +929,7 @@ func (s *Store) Finish(ctx context.Context, id string, o Outcome) error {
 			}
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE operations SET state=?,error=?,schema_before=?,schema_after=?,reason=COALESCE(NULLIF(?,''),reason) WHERE id=?`, o.State, o.Err, o.SchemaBefore, o.SchemaAfter, o.Reason, id); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE operations SET state=?,error=?,schema_before=?,schema_after=?,reason=?,reason_meta=? WHERE id=?`, o.State, errText, o.SchemaBefore, o.SchemaAfter, reasonText, metadata, id); err != nil {
 		return err
 	}
 	if err = eventTx(ctx, tx, id, o.State, o.Event); err != nil {
@@ -884,15 +953,15 @@ func (s *Store) Finish(ctx context.Context, id string, o Outcome) error {
 }
 
 // ResolveRecovery finishes an operation stuck in recovery_required as failed and releases its lock.
-// The operator's reason stays in the event; publicReason fills a missing operation reason.
-func (s *Store) ResolveRecovery(ctx context.Context, actor Actor, id, reason, publicReason string) error {
+// The operator's note stays in the event; publicReason fills a missing operation reason.
+func (s *Store) ResolveRecovery(ctx context.Context, actor Actor, id, note string, publicReason reason.Reason) error {
 	if actor.ID == "" {
 		return errors.New("actor required")
 	}
-	if reason == "" {
+	if note == "" {
 		return errors.New("reason required")
 	}
-	if publicReason == "" {
+	if publicReason.IsZero() || !publicReason.FitsExplanation() {
 		return errors.New("public reason required")
 	}
 	tx, err := s.begin(ctx)
@@ -903,18 +972,41 @@ func (s *Store) ResolveRecovery(ctx context.Context, actor Actor, id, reason, pu
 	if err = owned(ctx, tx, s.env, id); err != nil {
 		return err
 	}
-	var st, app string
-	if err = tx.QueryRowContext(ctx, `SELECT state,app FROM operations WHERE environment=? AND id=?`, s.env, id).Scan(&st, &app); err != nil {
+	op, err := operationQuery(tx.QueryRowContext(ctx, `SELECT `+operationColumns+` FROM operations WHERE environment=? AND id=?`, s.env, id))
+	if err != nil {
 		return err
 	}
-	if st != "recovery_required" {
+	if op.State != "recovery_required" {
 		return ErrConflict
 	}
+	resolvedCategory := reason.Fixed(reason.RecoveryResolved)
+	errText := resolvedCategory.Text()
+	var reasonText string
+	var metadata []byte
+	switch {
+	case op.Reason == "":
+		rec := reason.RecordOf(resolvedCategory, publicReason)
+		reasonText = rec.Reason().Text()
+		metadata, err = encodeOperationReason(rec)
+		if err != nil {
+			return err
+		}
+	case !op.Public.IsZero() && !op.Public.Reason().IsZero() && !op.Public.Reason().Actionable():
+		rec := reason.RecordOf(resolvedCategory, op.Public.Reason())
+		reasonText = rec.Reason().Text()
+		metadata, err = encodeOperationReason(rec)
+		if err != nil {
+			return err
+		}
+	default:
+		// Keep a legacy recovery row's richer historical reason as a legacy projection.
+		reasonText = op.Reason
+	}
 	// schema_before and schema_after keep the states the operation recorded.
-	if _, err = tx.ExecContext(ctx, `UPDATE operations SET state=?,error=?,reason=COALESCE(NULLIF(reason,''),?) WHERE environment=? AND id=?`, "failed", "recovery resolved by admin", publicReason, s.env, id); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE operations SET state=?,error=?,reason=?,reason_meta=? WHERE environment=? AND id=?`, "failed", errText, reasonText, metadata, s.env, id); err != nil {
 		return err
 	}
-	data, err := json.Marshal(api.OutcomeEvent{State: "failed", Reason: reason})
+	data, err := json.Marshal(api.OutcomeEvent{State: "failed", Reason: note})
 	if err != nil {
 		return err
 	}
@@ -927,7 +1019,7 @@ func (s *Store) ResolveRecovery(ctx context.Context, actor Actor, id, reason, pu
 	if _, err = tx.ExecContext(ctx, `DELETE FROM locks WHERE environment=? AND operation_id=?`, s.env, id); err != nil {
 		return err
 	}
-	return s.commitWithHistory(ctx, tx, app, false)
+	return s.commitWithHistory(ctx, tx, op.App, false)
 }
 func (s *Store) History(ctx context.Context, app string) ([]Release, error) {
 	rows, err := s.query(ctx, `SELECT id,app,digest,commit_sha,manifest,created,operation_id,schema_before,schema_after,tag,modified FROM releases WHERE environment=? AND (?='' OR app=?) ORDER BY id DESC`, s.env, app, app)
@@ -950,7 +1042,7 @@ func (s *Store) History(ctx context.Context, app string) ([]Release, error) {
 
 // LatestMigration returns the newest finished deploy of app that recorded a schema state.
 func (s *Store) LatestMigration(ctx context.Context, app string) (Operation, error) {
-	return operationQuery(s.queryRow(ctx, `SELECT id,request_id,actor_id,actor_name,remote,kind,app,commit_sha,request_hash,public_request,state,started,error,schema_before,schema_after,reason,modified,no_return FROM operations WHERE environment=? AND app=? AND `+latestMigrationSelection, s.env, app))
+	return operationQuery(s.queryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE environment=? AND app=? AND `+latestMigrationSelection, s.env, app))
 }
 func (s *Store) PutSecret(ctx context.Context, actor Actor, info SecretInfo, value []byte) error {
 	if actor.ID == "" {

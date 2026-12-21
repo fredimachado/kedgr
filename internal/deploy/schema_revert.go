@@ -3,10 +3,8 @@ package deploy
 import (
 	"context"
 	"errors"
-	"regexp"
 	"time"
 
-	"kedgr/internal/backup"
 	"kedgr/internal/manifest"
 	"kedgr/internal/state"
 )
@@ -60,72 +58,6 @@ const (
 	errAccessUpdate                         Refusal = "Cloudflare Access update failed"
 	errAccessRevoke                         Refusal = "Cloudflare Access token revocation failed"
 )
-
-var networkNameMessage = regexp.MustCompile(`^network name [a-z0-9][a-z0-9_-]{0,126} is shared by roles [a-z0-9][a-z0-9_-]{0,62}/[a-z0-9][a-z0-9_-]{0,62} and [a-z0-9][a-z0-9_-]{0,62}/[a-z0-9][a-z0-9_-]{0,62}$`)
-
-var dockerNameMessage = regexp.MustCompile(`^name [A-Za-z0-9][A-Za-z0-9._-]{0,200} (is taken by another project or environment on this server|is longer than 63 characters; shorten the project, environment, app or role)$`)
-
-var composeClaimConflictMessage = regexp.MustCompile(`^Compose (project|(networks|volumes)\.[A-Za-z0-9_.-]{1,128}|services\.[A-Za-z0-9_.-]{1,128}\.network_mode) name is taken by another project or environment on this server$`)
-
-var invalidComposeNameMessage = regexp.MustCompile(`^Compose (project|(networks|volumes)\.[A-Za-z0-9_.-]{1,128}) name is not a valid Docker name of at most 128 characters$`)
-
-var sharedComposeProjectMessage = regexp.MustCompile(`^Compose project [a-z0-9][a-z0-9_-]{0,200} is shared by apps [a-z0-9][a-z0-9_-]{0,62} and [a-z0-9][a-z0-9_-]{0,62}$`)
-
-// serverMessage is the text of an engine.ServerError. The name is one ServerNames gives: a kedgr.server label, a node's
-// hostname, or a node ID prefix.
-var serverMessage = regexp.MustCompile(`^server [A-Za-z0-9][A-Za-z0-9._-]{0,252} (is unreachable|refused the agent's node token|answers as another node|runs a node this agent does not support|has no kedgr node|runs an older kedgr node that cannot run Compose; upgrade it with kedgr setup|did not report its CPU architecture|runs a different CPU architecture; backups there are not supported yet)$`)
-
-// PublicMessage reports whether s is a refusal text that may be shown to clients.
-func PublicMessage(s string) bool {
-	if publicFailureCategory(s) {
-		return true
-	}
-	switch Refusal(s) {
-	case "image resolution failed: registry refused the credentials", "image resolution failed: image tag not found",
-		"image resolution failed: timeout", "image resolution failed: check failed":
-		return true
-	case errAccessTeam, errAccessAppsPermission, errAccessOrganizationsPermission, errManagedAccessAppsPermission, errManagedAccessOrganizationsPermission:
-		return true
-	case "invalid project or network", errNoMigration, errNoRevertCommand, errSourceNotPinned, errRevertCompose, errReleaseRetired, errNewerRelease, errBadRevertCommand, errAdminRequired, errNotRecovering, errResolveAdmin,
-		errReplaceAdmin, errCloudflareReconnect, errTunnelNotRemote, errTunnelForeign, errIngressNotConfigured,
-		errIngressNotApplied, errIngressChanged, errRoleModeSwitch, errAdoptRoleMode,
-		errRunCommand, errRunTimeout, errRunCompose, errRunRoles, errRunRoleUnknown, errScaleUpdatePaused, errScaleRollbackPaused,
-		errAllowRecreateAdmin, errComposeFile, errComposeNotCompose,
-		errComposeHostnameService, errComposeHostnameReplicas, errComposeHostnameNetwork, errComposeHostnameTarget, errComposeHostnameName,
-		errComposeNoFiles, errComposeInterrupted, errComposeEnv, errComposeSecret, errScaleCompose, errScaleEveryServer, errScaleEveryServerRole, errExecServiceImage, errExecServices, errComposeRole, errComposeGuard,
-		errRemoveAdmin, errRemoveApp, errRemoveConnector, errRemoveNotDeployed, errRemoveInterrupted,
-		errDestroyAdmin, errDestroyConfirm, errDestroyInterrupted,
-		errRestoreAdmin, errRestoreArgs, errRestoreInterrupted, errRestoreExecInterrupted, errLocalChanges,
-		errParkInterrupted, errPullInterrupted, errMigrateOneServer:
-		return true
-	}
-	return composeClaimConflictMessage.MatchString(s) || dockerNameMessage.MatchString(s) || invalidComposeNameMessage.MatchString(s) || sharedComposeProjectMessage.MatchString(s) || networkNameMessage.MatchString(s) || roleHealthcheckPattern.MatchString(s) || backup.PublicRefusal(s) || runTimedOut.MatchString(s) || composeMessage.MatchString(s) || keepChangedMessage.MatchString(s) || secretMessage.MatchString(s) ||
-		serverMessage.MatchString(s) || placementRefusal(Refusal(s)) || adoptionRefusal(Refusal(s)) || retainedVolumeMessage.MatchString(s) || retainedVolumeInUseMessage.MatchString(s)
-}
-
-// Public failure categories identify an external failure, rather than a refusal
-// that tells the operator which input or resource to repair. Keep the step for these.
-func publicFailureCategory(s string) bool {
-	switch Refusal(s) {
-	case compensationIntents, compensationChanged, compensationUpdate, compensationHealth, compensationRemove, compensationFailed, errCancelled,
-		errAccessUnavailable, errAccessConflict, errAccessUpdate, errAccessRevoke,
-		errSourceMissing, errSourceImage, errTargetMissing, errNoEarlierRelease,
-		errCloudflareSecret, errCloudflareToken, errCloudflareUnavailable, errIngressConflict, errIngressPublish,
-		errTunnelToken, errTunnelTokenRemoval, errConnectorRemoval, errIngressState, errConnectorReplace, errConnectorReplaceRecovery,
-		errBoundService, errUnitRemove, "service identity changed during rollout", "service changed after verification",
-		errRunNonzero, errRuntimePreviousUpdateUnsettled,
-		errComposeUnavailable, errComposeFiles, errComposeConfig, errComposeNetwork, errComposeOverlay, errComposePlan, errComposeJournal,
-		errComposeUp, errComposeReadyHold, errComposeRestart, errComposeFailed, errComposeSourceMissing,
-		errRemovePreflight, errRemoveOwnership, errRemoveService, errRemoveVolume, errRemoveCompose, errRemoveState, errRemoveJournal,
-		errDestroyPreflight, errDestroyContainers, errDestroyImages, errDestroyState,
-		errRestoreUnavailable, errRestoreFailed, errRestoreChecksum, errRestoreDecrypt, errRestoreJournal, errRestoreCleaned, errRestoreCommandFailed,
-		"pre-deploy backup failed", "post-deploy backup failed",
-		errParkState, errParkHelper, errParkStop, errParkContainers, errParkVolumes, errPullState, errPullImage, errVolumeCreate,
-		Refusal(backup.ErrCredentials), Refusal(backup.ErrStorage), Refusal(backup.ErrNotFound), Refusal(backup.ErrInvalidSidecar), Refusal(backup.ErrCommands), Refusal(backup.ErrBackupKey):
-		return true
-	}
-	return false
-}
 
 var errRevertMismatch = errors.New("schema revert did not reach target")
 

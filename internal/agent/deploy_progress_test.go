@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"kedgr/internal/deploy"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -164,7 +165,7 @@ func TestStreamOperationRecoveryChangesDuringFlush(t *testing.T) {
 		default:
 			t.Fatal("recovery event was not flushed")
 		}
-		if err := s.ResolveRecovery(ctx, state.Actor{ID: "admin"}, op.ID, "resolved", "operation failed: recovery resolution"); err != nil {
+		if err := s.ResolveRecovery(ctx, state.Actor{ID: "admin"}, op.ID, "resolved", reason.Fixed(reason.OperationResolution)); err != nil {
 			t.Fatal(err)
 		}
 		unblock()

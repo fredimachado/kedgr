@@ -829,7 +829,7 @@ func TestEverySealedColumnIsRotated(t *testing.T) {
 	s, _, _ := testStoreEnv(t, "prod")
 	// BLOB columns that hold plain data. A new BLOB column is either one of these or a sealed column in sealedColumns.
 	plain := map[string]bool{
-		"operations.request_hash": true, "operations.public_request": true, "audit.retired_request_hash": true,
+		"operations.request_hash": true, "operations.public_request": true, "operations.reason_meta": true, "audit.retired_request_hash": true,
 		"events.data": true, "releases.manifest": true, "environment_settings.manifest": true, "environment_settings.apps": true, "approvals.plan": true,
 		"handoff_volumes.labels": true, "handoff_apps.pins": true, "trivy_checkpoint.payload": true,
 		"cloudflare_credentials.current_metadata": true, "cloudflare_credentials.previous_metadata": true,

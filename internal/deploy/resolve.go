@@ -7,6 +7,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/logctx"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -14,7 +15,7 @@ type RecoveryStep = api.RecoveryStep
 type RecoveryReport = api.RecoveryReport
 
 // ResolveRecovery reports what a stuck operation left in flight and, unless dryRun, finishes it as failed.
-func (c *Controller) ResolveRecovery(ctx context.Context, actor Actor, id, reason string, dryRun bool) (RecoveryReport, error) {
+func (c *Controller) ResolveRecovery(ctx context.Context, actor Actor, id, note string, dryRun bool) (RecoveryReport, error) {
 	if !actor.Admin {
 		return RecoveryReport{}, errResolveAdmin
 	}
@@ -54,7 +55,7 @@ func (c *Controller) ResolveRecovery(ctx context.Context, actor Actor, id, reaso
 	}
 	ctx = logctx.With(ctx, c.OperationLogger(op))
 	out := failedOutcomeAt(stepOperationResolution, "recovery resolved by admin", state.Outcome{Reason: op.Reason})
-	err = c.reportHistoryMaintenance(ctx, c.Store.ResolveRecovery(ctx, state.Actor{ID: actor.ID, Name: actor.Name, Remote: actor.Remote}, op.ID, reason, out.Reason))
+	err = c.reportHistoryMaintenance(ctx, c.Store.ResolveRecovery(ctx, state.Actor{ID: actor.ID, Name: actor.Name, Remote: actor.Remote}, op.ID, note, reason.Fixed(reason.OperationResolution)))
 	if errors.Is(err, state.ErrConflict) {
 		return RecoveryReport{}, errNotRecovering
 	}
