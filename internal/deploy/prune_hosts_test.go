@@ -255,14 +255,30 @@ func TestDestroyRemovesNothingWhenAServerCannotAnswer(t *testing.T) {
 		if err := c.Store.Finish(context.Background(), prune.ID, state.Outcome{State: "succeeded"}); err != nil {
 			t.Fatal(err)
 		}
-		if out := destroy(t, c); out.State != "succeeded" {
+		// Acquire the same digest on both nodes so destroy removes one ref on a and on b, and the step lines must name
+		// each removal host (R1-1): labeling both with the agent server would pass a single-server assertion.
+		req := Request{DeployRequest: api.DeployRequest{RequestID: "destroy", Kind: "destroy", Confirm: c.id().String()}}
+		op, _, err := c.Store.Admit(context.Background(), state.Admission{RequestID: "destroy", ActorID: "admin", Kind: "destroy", PublicRequest: []byte(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Store.RecordImageAcquired(context.Background(), pullNodeB, refR, "id-r"); err != nil {
+			t.Fatal(err)
+		}
+		if out := c.runDestroy(context.Background(), op, admin, req); out.State != "succeeded" {
 			t.Fatalf("destroy %s %q", out.State, out.Err)
 		}
 		if got := hs.by["a"].gone(); !slices.Equal(got, []string{"image " + refR}) {
 			t.Errorf("a removed %q, want R", got)
 		}
-		if got := hs.by["b"].gone(); !slices.Equal(got, []string{"container hook", "image " + refS}) {
-			t.Errorf("b removed %q, want the hook and S", got)
+		if got := hs.by["b"].gone(); !slices.Equal(got, []string{"container hook", "image " + refR, "image " + refS}) {
+			t.Errorf("b removed %q, want the hook, R and S", got)
+		}
+		got := steps(t, c.Store, op.ID)
+		for _, want := range []string{"removed image " + refR + " on server a", "removed image " + refR + " on server b"} {
+			if !hasStep(got, want) {
+				t.Errorf("no step %q in %v", want, got)
+			}
 		}
 	})
 }
