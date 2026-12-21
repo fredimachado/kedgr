@@ -26,7 +26,7 @@ func ComposeBuildText(service string) string {
 }
 
 func ComposeBuild(service string) Reason {
-	if !validComposeKey(service) {
+	if !validComposeServiceName(service) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
@@ -44,7 +44,7 @@ func ComposePortText(service, port string) string {
 }
 
 func ComposePort(service, port string) Reason {
-	if !validComposeKey(service) || !validPortOrRange(port) {
+	if !validComposeServiceName(service) || !validPortOrRange(port) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
@@ -56,7 +56,7 @@ func ComposePort(service, port string) Reason {
 }
 
 func ComposeBindInRoot(service string) Reason {
-	if !validComposeKey(service) {
+	if !validComposeServiceName(service) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
@@ -160,7 +160,7 @@ func ComposeEnvFile(service string) Reason {
 }
 
 func ComposeHostPath(service, path string) Reason {
-	if !validComposeKey(service) {
+	if !validComposeServiceName(service) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
@@ -172,7 +172,7 @@ func ComposeHostPath(service, path string) Reason {
 }
 
 func ComposeSharesContainer(service, container string) Reason {
-	if !validComposeKey(service) {
+	if !validComposeServiceName(service) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
@@ -184,7 +184,7 @@ func ComposeSharesContainer(service, container string) Reason {
 }
 
 func ComposeHostSecretFile(service, secret string) Reason {
-	if !validComposeKey(service) || !validComposeKey(secret) {
+	if !validComposeServiceName(service) || !validComposeKey(secret) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
@@ -196,7 +196,7 @@ func ComposeHostSecretFile(service, secret string) Reason {
 }
 
 func ComposeHostConfigFile(service, config string) Reason {
-	if !validComposeKey(service) || !validComposeKey(config) {
+	if !validComposeServiceName(service) || !validComposeKey(config) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
@@ -216,7 +216,7 @@ func StatefulRemove(app, service string) Reason {
 }
 
 func StatefulScaleDown(app, service string, from, to int) Reason {
-	if !validIdentifier(app) || !validComposeKey(service) || from <= to || to < 0 || from > 999999 {
+	if !validIdentifier(app) || !validComposeServiceName(service) || from <= to || to < 0 || from > 999999 {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
@@ -239,7 +239,7 @@ func StatefulRemovalNeedsFlag(app string) Reason {
 }
 
 func ComposeServiceExited(service string, code int) Reason {
-	if !validComposeKey(service) || code < -1 || code > 255 {
+	if !validComposeServiceName(service) || code < -1 || code > 255 {
 		return Fixed(ComposeUpFailed)
 	}
 	return Reason{
@@ -250,7 +250,7 @@ func ComposeServiceExited(service string, code int) Reason {
 }
 
 func ComposeServiceRestarted(service string) Reason {
-	if !validComposeKey(service) {
+	if !validComposeServiceName(service) {
 		return Fixed(ComposeUpFailed)
 	}
 	return Reason{
@@ -261,7 +261,7 @@ func ComposeServiceRestarted(service string) Reason {
 }
 
 func ComposeServiceUnhealthy(service string) Reason {
-	if !validComposeKey(service) {
+	if !validComposeServiceName(service) {
 		return Fixed(ComposeUpFailed)
 	}
 	return Reason{
@@ -272,7 +272,7 @@ func ComposeServiceUnhealthy(service string) Reason {
 }
 
 func ComposeServiceNotReady(service string, seconds int64) Reason {
-	if !validComposeKey(service) || seconds < 0 || seconds > 999999 {
+	if !validComposeServiceName(service) || seconds < 0 || seconds > 999999 {
 		return Fixed(ComposeUpFailed)
 	}
 	return Reason{
@@ -283,7 +283,7 @@ func ComposeServiceNotReady(service string, seconds int64) Reason {
 }
 
 func ComposeAdoptionServiceChange(service string) Reason {
-	if !validComposeKey(service) {
+	if !validComposeServiceName(service) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
@@ -369,7 +369,7 @@ func ComposeNoRunningContainer(app, service string) Reason {
 			kind: actionable,
 		}
 	}
-	if !validComposeKey(service) {
+	if !validComposeServiceName(service) {
 		return Fixed(OperationFailed)
 	}
 	return Reason{
@@ -377,6 +377,13 @@ func ComposeNoRunningContainer(app, service string) Reason {
 		text: "no running container for " + app + "/" + service,
 		kind: actionable,
 	}
+}
+
+// validComposeServiceName enforces Compose's service-name grammar
+// (^[a-zA-Z0-9][a-zA-Z0-9_.-]*$, matching internal/engine/compose.go) under
+// the 128-byte cap via dockername.Valid.
+func validComposeServiceName(s string) bool {
+	return dockername.Valid(s)
 }
 
 // validComposeClaimLabel accepts only the sanitized Compose claim labels produced
@@ -419,7 +426,7 @@ func validComposeProjectName(s string) bool {
 }
 
 func composeServiceHostAccess(code Code, service, detail string) Reason {
-	if !validComposeKey(service) {
+	if !validComposeServiceName(service) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
@@ -431,7 +438,7 @@ func composeServiceHostAccess(code Code, service, detail string) Reason {
 }
 
 func composeStatefulServiceAction(code Code, app, service, verb string) Reason {
-	if !validIdentifier(app) || !validComposeKey(service) {
+	if !validIdentifier(app) || !validComposeServiceName(service) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{

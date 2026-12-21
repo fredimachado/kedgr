@@ -2,11 +2,15 @@ package deploy
 
 import (
 	"encoding/json"
+	"net/http"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/nodeproto"
 	"kedgr/internal/reason"
 )
 
@@ -112,11 +116,11 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 		}
 	})
 
-	t.Run("leading-punctuation Compose keys preserve specific blockers", func(t *testing.T) {
+	t.Run("leading-punctuation Compose resource keys preserve specific blockers", func(t *testing.T) {
 		one := 1
 		cfg := composeConfigFile{
 			Services: map[string]composeConfigService{
-				"_worker": {
+				"worker": {
 					Image:      "alpine:3.20",
 					Build:      json.RawMessage(`{"context":"."}`),
 					Ports:      []composeConfigPort{{Published: "8080", HostIP: "0.0.0.0"}},
@@ -143,22 +147,22 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 			Stateful:   true,
 			Admin:      false,
 			Config:     cfg,
-			Hashes:     map[string]string{"_worker": "new-hash"},
-			Containers: []engine.ComposeContainer{{ID: "c1", Service: "_worker", ConfigHash: "old-hash"}, {ID: "c2", Service: "_worker", ConfigHash: "old-hash"}, {ID: "o1", Service: ".retired", ConfigHash: "old-hash"}},
+			Hashes:     map[string]string{"worker": "new-hash"},
+			Containers: []engine.ComposeContainer{{ID: "c1", Service: "worker", ConfigHash: "old-hash"}, {ID: "c2", Service: "worker", ConfigHash: "old-hash"}, {ID: "o1", Service: "retired", ConfigHash: "old-hash"}},
 		}
 		plan, typed := checkedComposePlan(in)
 		wantTexts := []string{
-			"service _worker builds an image; Compose apps deploy images only",
-			"service _worker publishes port 8080 on all interfaces; bind it to a private address",
-			"service _worker binds a path inside the server's Compose directory; use a named volume or a path outside it",
+			"service worker builds an image; Compose apps deploy images only",
+			"service worker publishes port 8080 on all interfaces; bind it to a private address",
+			"service worker binds a path inside the server's Compose directory; use a named volume or a path outside it",
 			"volume _data uses a host-access driver; deploy it with an admin token",
-			"service _worker runs privileged; deploy it with an admin token",
-			"service _worker mounts host path ./rel; deploy it with an admin token",
-			"service _worker reads a host file through secret _tok; deploy it with an admin token",
-			"service _worker reads a host file through config -cfg; deploy it with an admin token",
-			"stateful app db would recreate _worker; deploy with --allow-recreate and an admin token",
-			"stateful app db would remove .retired; deploy with --allow-recreate and an admin token",
-			"stateful app db would scale _worker down from 2 to 1 containers; deploy with --allow-recreate and an admin token",
+			"service worker runs privileged; deploy it with an admin token",
+			"service worker mounts host path ./rel; deploy it with an admin token",
+			"service worker reads a host file through secret _tok; deploy it with an admin token",
+			"service worker reads a host file through config -cfg; deploy it with an admin token",
+			"stateful app db would recreate worker; deploy with --allow-recreate and an admin token",
+			"stateful app db would remove retired; deploy with --allow-recreate and an admin token",
+			"stateful app db would scale worker down from 2 to 1 containers; deploy with --allow-recreate and an admin token",
 		}
 		if !slices.Equal(plan.Blockers, wantTexts) {
 			t.Fatalf("plan.Blockers =\n%q\nwant\n%q", plan.Blockers, wantTexts)
@@ -167,6 +171,80 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 			if r == reason.Fixed(reason.ComposePlanFailed) {
 				t.Fatalf("blocker[%d] fell back to ComposePlanFailed: %q", i, r.Text())
 			}
+		}
+	})
+
+	t.Run("invalid leading-punctuation service names fall back to fixed Compose reasons", func(t *testing.T) {
+		ctx := t.Context()
+		wantUp := reason.Fixed(reason.ComposeUpFailed)
+		if r := composeRestartFailure(ctx, nil, "-worker", "c1", engine.ContainerSnapshot{}, time.Time{}, time.Time{}); r != wantUp {
+			t.Fatalf("composeRestartFailure(-worker) = %+v, want %+v", r, wantUp)
+		}
+		if r := composeExitFailure("-worker", 1); r != wantUp {
+			t.Fatalf("composeExitFailure(-worker) = %+v, want %+v", r, wantUp)
+		}
+		if r := composeContainerFailure("-worker", api.Replica{State: "running", Health: "unhealthy"}); r != wantUp {
+			t.Fatalf("composeContainerFailure(-worker) = %+v, want %+v", r, wantUp)
+		}
+		if _, _, r := composeVerdict(map[string][]composeObservation{
+			"-worker": {{replica: api.Replica{State: "running", Health: "unhealthy"}, failure: composeContainerFailure("-worker", api.Replica{State: "running", Health: "unhealthy"})}},
+		}); r != wantUp {
+			t.Fatalf("composeVerdict(-worker) = %+v, want %+v", r, wantUp)
+		}
+
+		wantPlan := reason.Fixed(reason.ComposePlanFailed)
+		if r := firstDifference(ComposePlan{Services: []api.ComposeService{{Name: "-worker", Action: "recreate"}}}); r != wantPlan {
+			t.Fatalf("firstDifference(-worker) = %+v, want %+v", r, wantPlan)
+		}
+		if r := noRunningContainer("db", "-worker"); r != reason.Fixed(reason.OperationFailed) {
+			t.Fatalf("noRunningContainer(db, -worker) = %+v, want OperationFailed", r)
+		}
+
+		cfg := composeConfigFile{
+			Services: map[string]composeConfigService{
+				"-worker": {
+					Image:      "alpine:3.20",
+					Build:      json.RawMessage(`{"context":"."}`),
+					Ports:      []composeConfigPort{{Published: "8080", HostIP: "0.0.0.0"}},
+					Privileged: true,
+				},
+			},
+		}
+		_, typed := checkedComposePlan(composeInputs{Project: "shop-test-db", App: "db", Root: "/srv/compose", Config: cfg})
+		if len(typed) == 0 {
+			t.Fatal("expected blockers for invalid service -worker")
+		}
+		for i, r := range typed {
+			if r != wantPlan {
+				t.Fatalf("checkedComposePlan(-worker) blocker[%d] = %+v, want %+v", i, r, wantPlan)
+			}
+		}
+
+		// Pin engine.CommandOfWire's composeService grammar to reason's bounded service-name grammar.
+		for _, tc := range []struct {
+			name string
+			want bool
+		}{
+			{"a", true},
+			{"worker", true},
+			{"a.b-c_1", true},
+			{strings.Repeat("a", 128), true},
+			{"", false},
+			{"_worker", false},
+			{"-worker", false},
+			{".worker", false},
+			{"bad service", false},
+			{"a/b", false},
+		} {
+			_, engineOK := engine.CommandOfWire(nodeproto.ComposeCommand{Kind: nodeproto.ComposeKindHash, Services: []string{tc.name}})
+			reasonOK := reason.ComposeServiceRestarted(tc.name) != wantUp
+			if engineOK != tc.want || reasonOK != tc.want {
+				t.Fatalf("service %q: engineOK=%v reasonOK=%v, want %v", tc.name, engineOK, reasonOK, tc.want)
+			}
+		}
+		// Reason additionally enforces the 128-byte cap.
+		if reason.ComposeServiceRestarted(strings.Repeat("a", 129)) != wantUp {
+			t.Fatal("129-byte service name must fall back to ComposeUpFailed")
 		}
 	})
 
@@ -235,6 +313,11 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 
 	t.Run("duplicate nested removal blockers deduplicate across destroy", func(t *testing.T) {
 		f := newDestroyFixture(t, false)
+		// Deploy a second bound image app so two distinct nested removals each contribute BoundServiceOwnershipChanged.
+		webManifest := withIngress(t, `"apps":{"web":{"kind":"image","image":"ghcr.io/acme/api","roles":{"web":{"health":{"test":["CMD","true"]}}}}}`)
+		if op := f.deploy("deploy-web", "web", apiFirst, webManifest); op.State != "succeeded" {
+			t.Fatalf("deploy web %s: %s", op.State, op.Err)
+		}
 		f.docker.bound.mu.Lock()
 		for i, svc := range f.docker.bound.services {
 			svc.ID = "replaced-" + svc.ID
@@ -249,8 +332,17 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 			t.Fatalf("destroyFor: %v", err)
 		}
 		wantReason := reason.Fixed(reason.BoundServiceOwnershipChanged)
-		if !slices.Equal(d.blockers, []reason.Reason{wantReason}) {
-			t.Fatalf("d.blockers = %v, want [%v]", d.blockers, wantReason)
+		nestedHits := 0
+		for _, a := range d.apps {
+			if slices.Contains(a.rm.plan.Blockers, wantReason.Text()) && slices.Contains(a.rm.blockers, typedRemovalBlocker(wantReason)) {
+				nestedHits++
+			}
+		}
+		if nestedHits < 2 {
+			t.Fatalf("expected at least 2 distinct nested removals with %q, got %d", wantReason.Text(), nestedHits)
+		}
+		if !slices.Equal(d.blockers, []removalBlocker{typedRemovalBlocker(wantReason)}) {
+			t.Fatalf("d.blockers = %v, want [%v]", d.blockers, typedRemovalBlocker(wantReason))
 		}
 		if !slices.Equal(d.plan.Blockers, []string{wantReason.Text()}) {
 			t.Fatalf("d.plan.Blockers = %q, want [%q]", d.plan.Blockers, wantReason.Text())
@@ -303,10 +395,10 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 		if !slices.Equal(rm.plan.Blockers, []string{secretLookalike, routeConflict}) {
 			t.Fatalf("rm.plan.Blockers = %q, want preview conflicts preserved", rm.plan.Blockers)
 		}
-		if len(rm.blockers) != 0 || rm.legacyBlocker != "" {
-			t.Fatalf("preview conflicts promoted into removal blockers: blockers=%v legacy=%q", rm.blockers, rm.legacyBlocker)
+		if len(rm.blockers) != 0 {
+			t.Fatalf("preview conflicts promoted into removal blockers: blockers=%v", rm.blockers)
 		}
-		rmOut, blocked := c.blockedOutcome(ctx, "op-rm-preview", stepRemoveBlockers, rm.blockers, rm.legacyBlocker, rm.plan.Blockers, errRemovePreflight)
+		rmOut, blocked := c.blockedOutcome(ctx, "op-rm-preview", stepRemoveBlockers, rm.blockers, rm.plan.Blockers, errRemovePreflight)
 		if !blocked {
 			t.Fatal("expected blocked=true for removal preview conflict")
 		}
@@ -325,15 +417,14 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 		d.blockers = append(d.blockers, nested.blockers...)
 		d.plan.Blockers = append(d.plan.Blockers, nested.plan.Blockers...)
 		d.addPreviewConflicts([]string{secretLookalike})
-		d.blockers = slices.Compact(d.blockers)
-		d.plan.Blockers = slices.Compact(d.plan.Blockers)
+		d.compactBlockers()
 		if !slices.Equal(d.plan.Blockers, []string{statefulLookalike, secretLookalike}) {
 			t.Fatalf("d.plan.Blockers = %q, want preview conflicts preserved", d.plan.Blockers)
 		}
-		if len(d.blockers) != 0 || d.legacyBlocker != "" {
-			t.Fatalf("preview conflicts promoted into destroy blockers: blockers=%v legacy=%q", d.blockers, d.legacyBlocker)
+		if len(d.blockers) != 0 {
+			t.Fatalf("preview conflicts promoted into destroy blockers: blockers=%v", d.blockers)
 		}
-		dsOut, blocked := c.blockedOutcome(ctx, "op-ds-preview", stepDestroyBlockers, d.blockers, d.legacyBlocker, d.plan.Blockers, errDestroyPreflight)
+		dsOut, blocked := c.blockedOutcome(ctx, "op-ds-preview", stepDestroyBlockers, d.blockers, d.plan.Blockers, errDestroyPreflight)
 		if !blocked {
 			t.Fatal("expected blocked=true for destroy preview conflict")
 		}
@@ -372,6 +463,149 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 		}
 		if got.Public.Category().Code() != reason.BoundServiceOwnershipChanged || got.Public.Reason().Code() != reason.RemoveBlockers {
 			t.Fatalf("remove Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.BoundServiceOwnershipChanged, reason.RemoveBlockers)
+		}
+	})
+
+	t.Run("mixed Cloudflare and stateful destroy keeps Cloudflare first and emits both blocked events", func(t *testing.T) {
+		f := newDestroyFixture(t, false)
+		f.cf.FailRequests("GET", "/accounts/", http.StatusInternalServerError)
+
+		ctx := t.Context()
+		wantStateful := reason.StatefulRemovalNeedsFlag("db")
+		wantBlockers := []string{string(errCloudflareUnavailable), wantStateful.Text()}
+
+		plan := f.plan(func(r *Request) { r.AllowRecreate = false })
+		if !slices.Equal(plan.Blockers, wantBlockers) {
+			t.Fatalf("destroy plan blockers = %q, want %q", plan.Blockers, wantBlockers)
+		}
+
+		op := f.destroy("mixed-cf-stateful", func(r *Request) { r.AllowRecreate = false })
+		wantStep := reason.Fixed(reason.DestroyBlockers)
+		if op.State != "failed" || op.Err != string(errCloudflareUnavailable) || op.Reason != wantStep.Text() {
+			t.Fatalf("destroy = state:%q err:%q reason:%q, want failed %q / %q", op.State, op.Err, op.Reason, errCloudflareUnavailable, wantStep.Text())
+		}
+		if !op.Public.IsZero() {
+			t.Fatalf("legacy Cloudflare refusal unexpectedly recorded typed Public = %+v", op.Public)
+		}
+
+		events, err := f.store.EventsAfter(ctx, op.ID, 0, 100)
+		if err != nil {
+			t.Fatalf("EventsAfter: %v", err)
+		}
+		var blocked []string
+		for _, ev := range events {
+			if ev.Kind == "blocked" {
+				var re api.ReasonEvent
+				if err := json.Unmarshal(ev.Data, &re); err != nil {
+					t.Fatalf("unmarshal blocked event: %v", err)
+				}
+				blocked = append(blocked, re.Reason)
+			}
+		}
+		if !slices.Equal(blocked, wantBlockers) {
+			t.Fatalf("blocked events = %q, want %q", blocked, wantBlockers)
+		}
+		if applied, err := f.store.AppliedApps(ctx); err != nil || !slices.Equal(applied, []string{"api", "db", "ingress"}) {
+			t.Fatalf("applied apps changed after blocked destroy: %v, %v", applied, err)
+		}
+	})
+
+	t.Run("Cloudflare-only removal emits blocked event and preserves Cloudflare refusal", func(t *testing.T) {
+		f := newDestroyFixture(t, false)
+		f.cf.FailRequests("GET", "/accounts/", http.StatusInternalServerError)
+
+		ctx := t.Context()
+		admin := Actor{ID: "admin", Admin: true}
+		op, _, err := admit(t, f.ctrl, ctx, admin, Request{DeployRequest: api.DeployRequest{RequestID: "rm-cf-only", Kind: "remove", App: "api"}})
+		if err != nil {
+			t.Fatalf("admit remove: %v", err)
+		}
+		if err := f.ctrl.Drain(ctx); err != nil {
+			t.Fatalf("drain remove: %v", err)
+		}
+		got, err := f.store.Operation(ctx, op.ID)
+		if err != nil {
+			t.Fatalf("Operation: %v", err)
+		}
+		wantStep := reason.Fixed(reason.RemoveBlockers)
+		if got.State != "failed" || got.Err != string(errCloudflareUnavailable) || got.Reason != wantStep.Text() {
+			t.Fatalf("remove = state:%q err:%q reason:%q, want failed %q / %q", got.State, got.Err, got.Reason, errCloudflareUnavailable, wantStep.Text())
+		}
+		if !got.Public.IsZero() {
+			t.Fatalf("legacy Cloudflare refusal unexpectedly recorded typed Public = %+v", got.Public)
+		}
+
+		events, err := f.store.EventsAfter(ctx, op.ID, 0, 100)
+		if err != nil {
+			t.Fatalf("EventsAfter: %v", err)
+		}
+		var blocked []string
+		for _, ev := range events {
+			if ev.Kind == "blocked" {
+				var re api.ReasonEvent
+				if err := json.Unmarshal(ev.Data, &re); err != nil {
+					t.Fatalf("unmarshal blocked event: %v", err)
+				}
+				blocked = append(blocked, re.Reason)
+			}
+		}
+		if !slices.Equal(blocked, []string{string(errCloudflareUnavailable)}) {
+			t.Fatalf("blocked events = %q, want [%q]", blocked, errCloudflareUnavailable)
+		}
+		if applied, err := f.store.AppliedApps(ctx); err != nil || !slices.Equal(applied, []string{"api", "db", "ingress"}) {
+			t.Fatalf("applied apps changed after blocked remove: %v, %v", applied, err)
+		}
+	})
+
+	t.Run("mixed typed ownership and Cloudflare removal keeps typed code first and emits both blocked events", func(t *testing.T) {
+		f := newDestroyFixture(t, false)
+		f.docker.bound.mu.Lock()
+		for i, svc := range f.docker.bound.services {
+			svc.ID = "replaced-" + svc.ID
+			f.docker.bound.services[i] = svc
+		}
+		f.docker.bound.mu.Unlock()
+		f.cf.FailRequests("GET", "/accounts/", http.StatusInternalServerError)
+
+		ctx := t.Context()
+		admin := Actor{ID: "admin", Admin: true}
+		op, _, err := admit(t, f.ctrl, ctx, admin, Request{DeployRequest: api.DeployRequest{RequestID: "rm-owner-cf", Kind: "remove", App: "api"}})
+		if err != nil {
+			t.Fatalf("admit remove: %v", err)
+		}
+		if err := f.ctrl.Drain(ctx); err != nil {
+			t.Fatalf("drain remove: %v", err)
+		}
+		got, err := f.store.Operation(ctx, op.ID)
+		if err != nil {
+			t.Fatalf("Operation: %v", err)
+		}
+		wantOwner := reason.Fixed(reason.BoundServiceOwnershipChanged)
+		wantStep := reason.Fixed(reason.RemoveBlockers)
+		if got.State != "failed" || got.Err != wantOwner.Text() || got.Reason != wantStep.Text() {
+			t.Fatalf("remove = state:%q err:%q reason:%q, want failed %q / %q", got.State, got.Err, got.Reason, wantOwner.Text(), wantStep.Text())
+		}
+		if got.Public.Category().Code() != reason.BoundServiceOwnershipChanged || got.Public.Reason().Code() != reason.RemoveBlockers {
+			t.Fatalf("remove Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.BoundServiceOwnershipChanged, reason.RemoveBlockers)
+		}
+
+		events, err := f.store.EventsAfter(ctx, op.ID, 0, 100)
+		if err != nil {
+			t.Fatalf("EventsAfter: %v", err)
+		}
+		var blocked []string
+		for _, ev := range events {
+			if ev.Kind == "blocked" {
+				var re api.ReasonEvent
+				if err := json.Unmarshal(ev.Data, &re); err != nil {
+					t.Fatalf("unmarshal blocked event: %v", err)
+				}
+				blocked = append(blocked, re.Reason)
+			}
+		}
+		wantBlockers := []string{wantOwner.Text(), string(errCloudflareUnavailable)}
+		if !slices.Equal(blocked, wantBlockers) {
+			t.Fatalf("blocked events = %q, want %q", blocked, wantBlockers)
 		}
 	})
 }

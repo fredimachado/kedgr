@@ -231,11 +231,55 @@ type retainedComposeTarget struct {
 	unownedRows []state.RetainedData
 }
 
+// removalBlocker is one actual refusal recorded while planning a removal or destroy.
+// Typed refusals carry reason.Reason; unmigrated ingress/Cloudflare refusals remain
+// Refusal until slice 6 migrates ingress. Both live in one ordered list so first-cause
+// selection and blocked events stay in plan order.
+type removalBlocker struct {
+	typed  reason.Reason
+	legacy Refusal
+}
+
+func typedRemovalBlocker(r reason.Reason) removalBlocker {
+	return removalBlocker{typed: r}
+}
+
+func legacyRemovalBlocker(ref Refusal) removalBlocker {
+	return removalBlocker{legacy: ref}
+}
+
+func (b removalBlocker) event() json.RawMessage {
+	if !b.typed.IsZero() {
+		return reasonEvent(b.typed)
+	}
+	data, _ := json.Marshal(api.ReasonEvent{Reason: string(b.legacy)})
+	return data
+}
+
+func (b removalBlocker) outcome(step failureStep, fallback reason.Reason) state.Outcome {
+	if !b.typed.IsZero() {
+		return failureAt(step, b.typed)
+	}
+	return removeFailure(step, b.legacy, fallback)
+}
+
+func compactOrdered[T comparable](in []T) []T {
+	if len(in) < 2 {
+		return in
+	}
+	out := in[:0]
+	for _, v := range in {
+		if !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 // removal is everything a removal needs to know, read once: the plan, and what the run acts on.
 type removal struct {
 	plan            RemovePlan
-	blockers        []reason.Reason
-	legacyBlocker   Refusal
+	blockers        []removalBlocker
 	gone            bool // the app has no applied release and was deployed once, so it is already removed
 	retainedOnly    bool // the app is already removed (gone), has retained_data, and req.Volumes is set
 	app             manifest.App
@@ -257,14 +301,12 @@ type liveBinding struct {
 }
 
 func (r *removal) addBlocker(b reason.Reason) {
-	r.blockers = append(r.blockers, b)
+	r.blockers = append(r.blockers, typedRemovalBlocker(b))
 	r.plan.Blockers = append(r.plan.Blockers, b.Text())
 }
 
 func (r *removal) addLegacyBlocker(ref Refusal) {
-	if r.legacyBlocker == "" {
-		r.legacyBlocker = ref
-	}
+	r.blockers = append(r.blockers, legacyRemovalBlocker(ref))
 	r.plan.Blockers = append(r.plan.Blockers, string(ref))
 }
 
@@ -273,8 +315,8 @@ func (r *removal) addPreviewConflicts(conflicts []string) {
 }
 
 func (r *removal) compactBlockers() {
-	r.blockers = slices.Compact(r.blockers)
-	r.plan.Blockers = slices.Compact(r.plan.Blockers)
+	r.blockers = compactOrdered(r.blockers)
+	r.plan.Blockers = compactOrdered(r.plan.Blockers)
 }
 
 // removeCheck is what a removal decides from state alone: the caller is an administrator, the app is not the connector,
@@ -755,20 +797,18 @@ func removeFailure(step failureStep, err, fallback error) state.Outcome {
 }
 
 // blockedOutcome handles removal and destroy blockers without reparsing displayed plan.Blockers text.
-// Typed blockers emit blocked events and supply the terminal reason; preview-only conflicts fall back
-// to the fixed preflight category rather than promoting formatted conflict text to a verified reason.
-func (c *Controller) blockedOutcome(ctx context.Context, opID string, step failureStep, blockers []reason.Reason, legacy Refusal, displayed []string, fallback reason.Reason) (state.Outcome, bool) {
-	if len(blockers) == 0 && legacy == "" && len(displayed) == 0 {
+// Actual refusals (typed or transitional legacy) emit blocked events in plan order and the first
+// refusal supplies the terminal outcome; preview-only conflicts fall back to the fixed preflight
+// category rather than promoting formatted conflict text to a verified reason.
+func (c *Controller) blockedOutcome(ctx context.Context, opID string, step failureStep, blockers []removalBlocker, displayed []string, fallback reason.Reason) (state.Outcome, bool) {
+	if len(blockers) == 0 && len(displayed) == 0 {
 		return state.Outcome{}, false
 	}
 	for _, b := range blockers {
-		_ = c.Store.AppendEvent(ctx, opID, state.Event{Kind: "blocked", Data: reasonEvent(b)}) //nolint:errcheck // The first blocker determines the refusal.
+		_ = c.Store.AppendEvent(ctx, opID, state.Event{Kind: "blocked", Data: b.event()}) //nolint:errcheck // The first blocker determines the refusal.
 	}
 	if len(blockers) > 0 {
-		return failureAt(step, blockers[0]), true
-	}
-	if legacy != "" {
-		return removeFailure(step, legacy, fallback), true
+		return blockers[0].outcome(step, fallback), true
 	}
 	return failureAt(step, fallback), true
 }
@@ -788,7 +828,7 @@ func (c *Controller) runRemove(ctx context.Context, op state.Operation, actor Ac
 	if err != nil {
 		return removeFailure(stepRemoveCheck, err, errRemovePreflight)
 	}
-	if out, blocked := c.blockedOutcome(ctx, op.ID, stepRemoveBlockers, r.blockers, r.legacyBlocker, r.plan.Blockers, errRemovePreflight); blocked {
+	if out, blocked := c.blockedOutcome(ctx, op.ID, stepRemoveBlockers, r.blockers, r.plan.Blockers, errRemovePreflight); blocked {
 		return out
 	}
 	if r.gone {
