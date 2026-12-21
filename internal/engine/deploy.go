@@ -152,9 +152,10 @@ var ErrTransport = errors.New("Docker unavailable") //nolint:staticcheck // Dock
 
 // RequestError preserves the cause and the time available to the request when it started.
 type RequestError struct {
-	cause    error
-	deadline time.Duration
-	message  string
+	cause     error
+	deadline  time.Duration
+	message   string
+	transport bool
 }
 
 func (e *RequestError) Error() string {
@@ -164,7 +165,12 @@ func (e *RequestError) Error() string {
 	return e.cause.Error()
 }
 
-func (e *RequestError) Unwrap() error { return e.cause }
+func (e *RequestError) Unwrap() []error {
+	if e.transport {
+		return []error{e.cause, ErrTransport}
+	}
+	return []error{e.cause}
+}
 
 func (e *RequestError) RequestDeadline() time.Duration { return e.deadline }
 
@@ -214,7 +220,7 @@ func unanswered(ctx context.Context, sent error, deadline time.Duration) error {
 	case ctx.Err() != nil:
 		return &RequestError{cause: ctx.Err(), deadline: deadline}
 	case errors.Is(sent, context.DeadlineExceeded):
-		return &RequestError{cause: context.DeadlineExceeded, deadline: deadline, message: ErrTransport.Error()}
+		return &RequestError{cause: context.DeadlineExceeded, deadline: deadline, message: ErrTransport.Error(), transport: true}
 	}
 	return &RequestError{cause: ErrTransport, deadline: deadline}
 }

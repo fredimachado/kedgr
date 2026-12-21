@@ -279,7 +279,7 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 		case errors.Is(err, errPruneHistory):
 			return nil, errPruneHistory
 		case err != nil:
-			return nil, pruneFailure(err)
+			return nil, pruneCause{public: pruneFailure(err)}
 		default:
 			d.images = true
 			for _, p := range plans {

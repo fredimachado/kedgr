@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"kedgr/internal/api"
 	"kedgr/internal/backup"
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
@@ -296,4 +297,73 @@ func TestPruneAndCompensationUseTypedCauses(t *testing.T) {
 			}
 		}
 	})
+}
+
+type failingDestroyInventoryEngine struct {
+	*destroyDocker
+	servicesErr error
+}
+
+func (e *failingDestroyInventoryEngine) InventoryServices(context.Context) ([]engine.InventoryService, error) {
+	return nil, e.servicesErr
+}
+
+func TestDestroyPreflightInventoryFailurePersistsDestroyPreflightFailed(t *testing.T) {
+	s := openDurableStore(t)
+	f := newDestroyFixtureWithStore(t, false, s)
+	wrapped := &failingDestroyInventoryEngine{
+		destroyDocker: f.docker,
+		servicesErr:   errors.New("500 internal daemon error"),
+	}
+	f.ctrl.Engine = wrapped
+	f.ctrl.Hosts = hostOf(wrapped)
+
+	op := f.destroy("destroy-inv-fail", nil)
+	got, err := s.Operation(context.Background(), op.ID)
+	if err != nil {
+		t.Fatalf("Store.Operation: %v", err)
+	}
+	wantErr := reason.Fixed(reason.DestroyPreflightFailed)
+	wantStep := reason.Fixed(reason.DestroyCheck)
+	if got.State != "failed" || got.Err != wantErr.Text() || got.Reason != wantStep.Text() {
+		t.Fatalf("destroy = state:%q err:%q reason:%q, want failed %q / %q", got.State, got.Err, got.Reason, wantErr.Text(), wantStep.Text())
+	}
+	if got.Public.Category().Code() != reason.DestroyPreflightFailed || got.Public.Reason().Code() != reason.DestroyCheck {
+		t.Fatalf("destroy Public = %+v, want (%s, %s)", got.Public, reason.DestroyPreflightFailed, reason.DestroyCheck)
+	}
+}
+
+func TestPruneUnansweredTimeoutVsBodyTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode reason.Code
+		wantText string
+	}{
+		{
+			name:     "unanswered_before_headers",
+			err:      errors.Join(context.DeadlineExceeded, engine.ErrTransport),
+			wantCode: reason.DockerUnavailable,
+			wantText: "Docker unavailable",
+		},
+		{
+			name:     "response_body_timeout",
+			err:      fmt.Errorf("Docker response read failed: %w", context.DeadlineExceeded),
+			wantCode: reason.PruneServiceInventoryUnavailable,
+			wantText: "service inventory unavailable",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &pruneEngine{servicesErr: tc.err}
+			c := &Controller{Engine: f, Hosts: hostOf(f), Store: openDurableStore(t), Environment: "prod"}
+			op, _, err := admit(t, c, context.Background(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{RequestID: "prune-" + tc.name, Kind: "prune"}})
+			if err != nil {
+				t.Fatalf("admit prune: %v", err)
+			}
+			got := waitOperation(t, c, op.ID)
+			if got.State != "failed" || got.Err != tc.wantText || got.Public.Category().Code() != tc.wantCode {
+				t.Fatalf("prune = state:%q err:%q code:%s, want failed %q (%s)", got.State, got.Err, got.Public.Category().Code(), tc.wantText, tc.wantCode)
+			}
+		})
+	}
 }

@@ -796,17 +796,29 @@ var (
 	errAppliedApp      = errors.New("applied app unavailable")
 )
 
+// pruneCause carries a typed prune failure category internally so prune execution classifies it
+// by identity without exposing it as a public reason.Reason to planning or destroy-preflight callers.
+type pruneCause struct {
+	public reason.Reason
+}
+
+func (e pruneCause) Error() string { return e.public.Text() }
+
 // inventoryFailure classifies an inventory read failure by identity: Docker transport/host unavailability
 // becomes DockerUnavailable, otherwise the specific typed inventory category.
 func inventoryFailure(err error, what reason.Reason) error {
 	if errors.Is(err, engine.ErrTransport) || errors.Is(err, errHostsUnavailable) {
-		return reason.Fixed(reason.DockerUnavailable)
+		return pruneCause{public: reason.Fixed(reason.DockerUnavailable)}
 	}
-	return what
+	return pruneCause{public: what}
 }
 
 // pruneFailure maps a prune planning error to its typed public category by identity, never by error text.
 func pruneFailure(err error) reason.Reason {
+	var cause pruneCause
+	if errors.As(err, &cause) && !cause.public.IsZero() {
+		return cause.public
+	}
 	if r, ok := reason.From(err); ok {
 		switch r.Code() {
 		case reason.DockerUnavailable,
@@ -935,7 +947,7 @@ func (c *Controller) prunePlanWithForeign(ctx context.Context, gone pruneExclusi
 				TaskTemplate struct{ ContainerSpec struct{ Image string } }
 			}
 			if json.Unmarshal(spec, &v) != nil || v.TaskTemplate.ContainerSpec.Image == "" {
-				return nil, reason.Fixed(reason.PruneServiceImageUnknown)
+				return nil, pruneCause{public: reason.Fixed(reason.PruneServiceImageUnknown)}
 			}
 			// A reference a server no longer resolves, such as the previous spec of a service whose old image was removed,
 			// protects nothing there: there is no local image for it. Every reference that does resolve stays protected.
@@ -981,7 +993,7 @@ func (c *Controller) hostCandidates(ctx context.Context, h pruneHost, gone prune
 			continue
 		}
 		if ctr.ImageID == "" {
-			return nil, reason.Fixed(reason.PruneContainerImageUnknown)
+			return nil, pruneCause{public: reason.Fixed(reason.PruneContainerImageUnknown)}
 		}
 		ids[ctr.ImageID] = true
 	}

@@ -223,7 +223,11 @@ func isBackupServerReason(r reason.Reason) bool {
 		reason.ServerNodeUnregistered,
 		reason.ServerNodeBehind,
 		reason.ServerArchUnknownCode,
-		reason.ServerArchMismatchCode:
+		reason.ServerArchMismatchCode,
+		reason.PlacementServerNotJoined,
+		reason.PlacementServerMissingLabel,
+		reason.PlacementServerDuplicateLabel,
+		reason.PlacementCheckFailed:
 		return true
 	default:
 		return false
