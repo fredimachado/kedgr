@@ -28,6 +28,7 @@ import (
 	"kedgr/internal/dialtest"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -94,21 +95,24 @@ func alertStoreWithStore(t *testing.T, s *state.Store, deploysMember string) *st
 
 func failedDeploy() deploy.OperationEvent {
 	start := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
+	exit := 1
 	return deploy.OperationEvent{
 		OperationID: "op123", Environment: "prod", Kind: "deploy", App: "api", Actor: "ci", Version: "v1.4.3",
-		State: "rolled_back", Reason: "role web: container never became healthy (last check: exit 1)", Err: "rollout failed and was cleaned up",
+		State:   "rolled_back",
+		Public:  reason.RecordOf(reason.Fixed(reason.RolloutFailedCleanedUp), reason.TaskUnhealthy("web", &exit)),
 		Started: start, Ended: start.Add(48 * time.Second),
 	}
 }
 
 func succeededDeploy() deploy.OperationEvent {
 	e := failedDeploy()
-	e.State, e.Reason, e.Err, e.Version = "succeeded", "", "", "v1.4.2"
+	e.State, e.Public, e.Version = "succeeded", reason.Record{}, "v1.4.2"
 	return e
 }
 
 func TestADeployReportNamesTheProject(t *testing.T) {
 	failed := failedDeploy()
+	nonLegacy := reason.ManifestVersionTooOld("2.0.0", "1.0.0")
 	for name, tc := range map[string]struct {
 		mutate func(*deploy.OperationEvent)
 		want   string
@@ -122,14 +126,26 @@ func TestADeployReportNamesTheProject(t *testing.T) {
 			"🔴 demo/lab: api v1.4.3 interrupted: role web: container never became healthy (last check: exit 1)\nby ci in 48s\nkedgr diagnostics op123 -e lab --project demo"},
 		"recovery required": {func(e *deploy.OperationEvent) { e.State = "recovery_required" },
 			"🔴 demo/lab: api v1.4.3 needs recovery: role web: container never became healthy (last check: exit 1)\nby ci in 48s\nkedgr diagnostics op123 -e lab --project demo"},
-		"no reason falls back to the public category": {func(e *deploy.OperationEvent) { e.State, e.Reason = "failed", "" },
+		"no reason falls back to the public category": {func(e *deploy.OperationEvent) {
+			e.State = "failed"
+			e.Public = reason.RecordOf(reason.Fixed(reason.RolloutFailedCleanedUp), reason.Reason{})
+		},
 			"🔴 demo/lab: api v1.4.3 failed: rollout failed and was cleaned up\nby ci in 48s\nkedgr diagnostics op123 -e lab --project demo"},
 		"private category is not shown": {func(e *deploy.OperationEvent) {
-			e.State, e.Reason, e.Err = "failed", "", "dial tcp 10.0.0.9:5432: refused"
+			e.State = "failed"
+			e.Public = reason.RecordOf(reason.Fixed(reason.VerificationUnavailable), reason.Reason{})
 		},
 			"🔴 demo/lab: api v1.4.3 failed: operation failed\nby ci in 48s\nkedgr diagnostics op123 -e lab --project demo"},
-		"reason with application output is dropped": {func(e *deploy.OperationEvent) { e.State, e.Reason, e.Err = "failed", "caf\u00e9\nsecret=1", "" },
+		"zero public record has no reason suffix": {func(e *deploy.OperationEvent) {
+			e.State = "failed"
+			e.Public = reason.Record{}
+		},
 			"🔴 demo/lab: api v1.4.3 failed\nby ci in 48s\nkedgr diagnostics op123 -e lab --project demo"},
+		"typed non-legacy refusal is shown": {func(e *deploy.OperationEvent) {
+			e.State = "failed"
+			e.Public = reason.RecordOf(nonLegacy, nonLegacy)
+		},
+			"🔴 demo/lab: api v1.4.3 failed: " + nonLegacy.Text() + "\nby ci in 48s\nkedgr diagnostics op123 -e lab --project demo"},
 		"no version": {func(e *deploy.OperationEvent) { e.Version = "" },
 			"🔴 demo/lab: api rolled back: role web: container never became healthy (last check: exit 1)\nby ci in 48s\nkedgr diagnostics op123 -e lab --project demo"},
 		"short digest": {func(e *deploy.OperationEvent) { *e = succeededDeploy(); e.Version = "sha256:0123456789ab" },
@@ -521,7 +537,7 @@ func TestReportsSendOneLogRecordAtTheStartAndOneAtTheEndOfEveryOperation(t *test
 	t.Cleanup(func() { cancel(); <-done })
 
 	start := failedDeploy()
-	start.State, start.Ended, start.Reason, start.Err = "running", time.Time{}, "", ""
+	start.State, start.Ended, start.Public = "running", time.Time{}, reason.Record{}
 	end := succeededDeploy()
 	end.Digest = "sha256:" + strings.Repeat("a", 64)
 	restartStart := start

@@ -23,9 +23,9 @@ type OperationEvent struct {
 	Digest string
 	// State is "running" for a start and the final state for an end.
 	State string
-	// Reason is the public one-line cause of a failure, and Err the fixed category of it. Both may be empty.
-	Reason, Err string
-	Started     time.Time
+	// Public carries the typed category and explanation of a failure. Zero for starts and successes.
+	Public  reason.Record
+	Started time.Time
 	// Ended is zero for a start.
 	Ended time.Time
 	// Resumed marks the end of an operation that had already ended as recovery_required: a person or a later recovery
@@ -127,7 +127,7 @@ func (c *Controller) reportEnd(ctx context.Context, op state.Operation, o state.
 		}
 	}
 	e := c.event(op, o.State, tag, digest)
-	e.Reason, e.Err = o.Public.Reason().Text(), o.Public.Category().Text()
+	e.Public = o.Public
 	e.Ended = time.Now()
 	e.Resumed = op.State == "recovery_required"
 	e.Manifest = t.Manifest

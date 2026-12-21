@@ -219,8 +219,8 @@ func TestTypedEvidenceRoundTrip(t *testing.T) {
 			t.Fatalf("history mismatch: %+v vs %+v", hist[0], gotOp)
 		}
 
-		if len(ended) != 1 || ended[0].State != "failed" || ended[0].Err != gotOp.Err || ended[0].Reason != wantReason {
-			t.Fatalf("terminal event = %+v, want failed / %q / %q", ended, gotOp.Err, wantReason)
+		if len(ended) != 1 || ended[0].State != "failed" || ended[0].Public != gotOp.Public {
+			t.Fatalf("terminal event = %+v, want failed / %+v", ended, gotOp.Public)
 		}
 
 		diags := storedDiagnostics(t, reopened, op.ID)

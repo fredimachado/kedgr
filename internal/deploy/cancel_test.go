@@ -1085,8 +1085,8 @@ func TestCancelDuringImageResolutionAgreesAcrossStoreEventAndObserver(t *testing
 		}
 
 		ended := obs.waitEnded(t, 1)
-		if ended[0].State != "failed" || ended[0].Err != "operation cancelled" || ended[0].Reason != "cancelled by tok" {
-			t.Fatalf("observer event = %+v, want failed / operation cancelled / cancelled by tok", ended[0])
+		if ended[0].State != "failed" || ended[0].Public != wantPublic {
+			t.Fatalf("observer event = %+v, want failed / %+v", ended[0], wantPublic)
 		}
 	})
 }

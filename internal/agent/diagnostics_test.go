@@ -132,6 +132,9 @@ func TestOperationHistoryAndEventsCarryTheReasonButNotTheLogs(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &op); err != nil || op["reason"] != "role web: task exited with code 1" || op["error"] != "rollout failed and was cleaned up" {
 		t.Fatalf("operation %s", w.Body.String())
 	}
+	if _, hasMeta := op["reason_meta"]; hasMeta {
+		t.Fatalf("operation leaked reason_meta: %s", w.Body.String())
+	}
 	if w = f.get("/operations/"+f.clean, f.read); strings.Contains(w.Body.String(), `"reason"`) {
 		t.Fatalf("a successful operation has no reason: %s", w.Body.String())
 	}
@@ -143,16 +146,28 @@ func TestOperationHistoryAndEventsCarryTheReasonButNotTheLogs(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"reason":"role web: task exited with code 1"`) || strings.Contains(w.Body.String(), "REQUIRED_SETTING") {
 		t.Fatalf("events %s", w.Body.String())
 	}
+	w = f.get("/operations/"+f.failed+"/diagnostics", f.deployer)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"reason":"role web: task exited with code 1"`) {
+		t.Fatalf("diagnostics %s", w.Body.String())
+	}
 }
 
 func TestOperationReasonIsDroppedWhenItIsNotPublic(t *testing.T) {
-	for _, reason := range []string{"role web: password=hunter2\nsecond line", strings.Repeat("x", 301), "cafÃƒÂ©"} {
-		if got := safeReason(reason); got != "" {
-			t.Fatalf("reason %q was kept", reason)
+	for _, bad := range []string{"role web: password=hunter2\nsecond line", strings.Repeat("x", 301), "cafÃƒÂ©"} {
+		if got := publicOperationReason(state.Operation{State: "recovery_required", Reason: bad}); got != "" {
+			t.Fatalf("unsafe legacy reason %q was kept as %q", bad, got)
+		}
+		if got := publicOperationReason(state.Operation{State: "failed", Err: "private error", Reason: bad}); got != "operation failed" {
+			t.Fatalf("unsafe legacy failed reason %q = %q, want operation failed", bad, got)
 		}
 	}
-	if got := safeReason("role web: task exited with code 1"); got == "" {
-		t.Fatal("public reason dropped")
+	if got := publicOperationReason(state.Operation{State: "failed", Reason: "role web: task exited with code 1"}); got != "role web: task exited with code 1" {
+		t.Fatalf("public legacy reason dropped: %q", got)
+	}
+	// A typed record projects directly and ignores any unsafe string columns.
+	typed := reason.RecordOf(reason.Fixed(reason.RolloutFailedCleanedUp), reason.TaskExit("web", 1))
+	if got := publicOperationReason(state.Operation{State: "failed", Err: "private", Reason: "bad\nline", Public: typed}); got != "role web: task exited with code 1" {
+		t.Fatalf("typed reason = %q, want role web: task exited with code 1", got)
 	}
 }
 

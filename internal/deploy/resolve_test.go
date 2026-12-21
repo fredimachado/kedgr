@@ -131,8 +131,15 @@ func TestResolveRecoveryPersistsPublicReason(t *testing.T) {
 			if err != nil || len(rows) != 1 || rows[0].Reason != want {
 				t.Errorf("history = %+v, %v; want reason %q", rows, err, want)
 			}
-			if ended := observer.waitEnded(t, 1)[0]; ended.Reason != want {
-				t.Errorf("observer reason %q, want %q", ended.Reason, want)
+			wantCode := reason.RolloutTaskExited
+			if existing == "" {
+				wantCode = reason.OperationResolution
+			}
+			if got.Public.Category().Code() != reason.RecoveryResolved || got.Public.Reason().Code() != wantCode {
+				t.Errorf("resolved Public = %+v, want (%s, %s)", got.Public, reason.RecoveryResolved, wantCode)
+			}
+			if ended := observer.waitEnded(t, 1)[0]; ended.Public != got.Public || ended.Public.Reason().Text() != want {
+				t.Errorf("observer Public = %+v (reason %q), want %+v (%q)", ended.Public, ended.Public.Reason().Text(), got.Public, want)
 			}
 		})
 	}

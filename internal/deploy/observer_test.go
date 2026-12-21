@@ -177,7 +177,7 @@ func TestObserverHearsASuccessfulDeploy(t *testing.T) {
 	if start.OperationID != op.ID || start.State != "running" || start.Kind != "deploy" || start.App != "web" || start.Environment != "prod" || start.Actor != "ci" || start.Version != "v1.4.2" || !start.Ended.IsZero() || start.Started.IsZero() {
 		t.Fatalf("start %+v", start)
 	}
-	if end.OperationID != op.ID || end.State != "succeeded" || end.Version != "v1.4.2" || end.Digest != digest || end.Actor != "ci" || end.Reason != "" || end.Resumed {
+	if end.OperationID != op.ID || end.State != "succeeded" || end.Version != "v1.4.2" || end.Digest != digest || end.Actor != "ci" || !end.Public.IsZero() || end.Resumed {
 		t.Fatalf("end %+v", end)
 	}
 	if !end.Started.Equal(start.Started) || end.Ended.Before(end.Started) || end.Manifest == nil || end.Manifest.Project != "proj" {
@@ -215,8 +215,14 @@ func TestObserverHearsAFailedDeployWithItsPublicReason(t *testing.T) {
 		if end.State != got.State || (end.State != "failed" && end.State != "rolled_back") {
 			t.Fatalf("event state %s, operation %s", end.State, got.State)
 		}
-		if end.Reason != got.Reason || end.Reason != "role web: task exited with code 1 (gave up after 1 failed starts)" || end.Err != got.Err || end.Err == "" {
-			t.Fatalf("event reason %q err %q, operation reason %q err %q", end.Reason, end.Err, got.Reason, got.Err)
+		if end.Public.IsZero() || end.Public != got.Public {
+			t.Fatalf("event Public %+v, operation Public %+v", end.Public, got.Public)
+		}
+		if end.Public.Category().Code() != reason.RolloutFailedCleanedUp || end.Public.Reason().Code() != reason.RolloutTaskExited {
+			t.Fatalf("event Public codes = (%s, %s)", end.Public.Category().Code(), end.Public.Reason().Code())
+		}
+		if end.Public.Reason().Text() != got.Reason || end.Public.Reason().Text() != "role web: task exited with code 1 (gave up after 1 failed starts)" || end.Public.Category().Text() != got.Err || end.Public.Category().Text() == "" {
+			t.Fatalf("event reason %q err %q, operation reason %q err %q", end.Public.Reason().Text(), end.Public.Category().Text(), got.Reason, got.Err)
 		}
 		if end.Digest != "sha256:"+strings.Repeat("a", 64) {
 			t.Fatalf("digest %q", end.Digest)
@@ -284,7 +290,7 @@ func TestObserverHearsAnOperationThatRecoveryInterrupted(t *testing.T) {
 	}
 	ends := obs.waitEnded(t, 1)
 	e := ends[0]
-	if len(ends) != 1 || e.OperationID != op.ID || e.State != "interrupted" || e.Actor != "ci" || e.Version != "v2" || e.Resumed || e.Manifest != nil || e.Err == "" {
+	if len(ends) != 1 || e.OperationID != op.ID || e.State != "interrupted" || e.Actor != "ci" || e.Version != "v2" || e.Resumed || e.Manifest != nil || e.Public.IsZero() || e.Public.Category().Code() != reason.OperationInterruptedCleaned {
 		t.Fatalf("ends %+v", ends)
 	}
 	if len(obs.starts()) != 0 {
@@ -315,16 +321,16 @@ func TestObserverMarksTheLaterEndOfARecoveryRequiredOperation(t *testing.T) {
 	if first := obs.waitEnded(t, 1)[0]; first.State != "recovery_required" || first.Resumed {
 		t.Fatalf("first end %+v", first)
 	}
-	const reason = "private-resolution-detail"
-	if _, err = c.ResolveRecovery(ctx, Actor{ID: "admin", Name: "admin", Admin: true}, op.ID, reason, false); err != nil {
+	const note = "private-resolution-detail"
+	if _, err = c.ResolveRecovery(ctx, Actor{ID: "admin", Name: "admin", Admin: true}, op.ID, note, false); err != nil {
 		t.Fatal(err)
 	}
 	ends := obs.waitEnded(t, 2)
-	if ends[1].State != "failed" || !ends[1].Resumed || ends[1].OperationID != op.ID || ends[1].Err != "recovery resolved by admin" {
+	if ends[1].State != "failed" || !ends[1].Resumed || ends[1].OperationID != op.ID || ends[1].Public.Category().Code() != reason.RecoveryResolved || ends[1].Public.Category().Text() != "recovery resolved by admin" {
 		t.Fatalf("second end %+v", ends[1])
 	}
 	records := localLogs(t, &output, "operation ended")
-	if len(records) != 2 || strings.Contains(output.String(), reason) {
+	if len(records) != 2 || strings.Contains(output.String(), note) {
 		t.Fatalf("want two local ends and no resolution detail, got %q", output.String())
 	}
 	assertLocalOperation(t, records[0], op, "proj", "prod", "a", "recovery_required")

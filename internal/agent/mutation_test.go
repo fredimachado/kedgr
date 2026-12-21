@@ -69,6 +69,15 @@ func TestOperationErrorShowsOnlyRefusals(t *testing.T) {
 	lookalike := httptest.NewRecorder()
 	operationError(lookalike, errors.New("image resolution failed: registry refused the credentials"))
 	assertErrorResponse(t, lookalike, http.StatusBadRequest, "operation_failed", "operation unavailable or invalid")
+
+	// A typed reason outside the legacy vocabulary passes through, while a plain error with the same text is refused.
+	nonLegacy := reason.ManifestVersionTooOld("2.0.0", "1.0.0")
+	typedNonLegacy := httptest.NewRecorder()
+	operationError(typedNonLegacy, nonLegacy)
+	assertErrorResponse(t, typedNonLegacy, http.StatusBadRequest, "operation_failed", nonLegacy.Text())
+	plainNonLegacy := httptest.NewRecorder()
+	operationError(plainNonLegacy, errors.New(nonLegacy.Text()))
+	assertErrorResponse(t, plainNonLegacy, http.StatusBadRequest, "operation_failed", "operation unavailable or invalid")
 }
 
 func TestSafeOperationErrorPublishesKnownTextOnly(t *testing.T) {
@@ -109,6 +118,19 @@ func TestSafeOperationErrorPublishesKnownTextOnly(t *testing.T) {
 		if got := safeOperationError(state.Operation{Err: text}); got != "operation failed" {
 			t.Fatalf("%q shown: %q", text, got)
 		}
+	}
+	// Typed records project through PublicText(): private internal categories mask, while non-legacy typed categories publish.
+	privRec := reason.RecordOf(reason.Fixed(reason.OperationOwnershipUnavailable), reason.Fixed(reason.DeployPlan))
+	if got := safeOperationError(state.Operation{Err: privRec.Category().Text(), Public: privRec}); got != "operation failed" {
+		t.Fatalf("private typed category shown: %q", got)
+	}
+	nonLegacy := reason.ManifestVersionTooOld("2.0.0", "1.0.0")
+	nonLegacyRec := reason.RecordOf(nonLegacy, nonLegacy)
+	if got := safeOperationError(state.Operation{Err: "private string", Public: nonLegacyRec}); got != nonLegacy.Text() {
+		t.Fatalf("typed non-legacy category hidden: got %q, want %q", got, nonLegacy.Text())
+	}
+	if got := safeOperationError(state.Operation{Err: nonLegacy.Text()}); got != "operation failed" {
+		t.Fatalf("legacy non-legacy text shown without typed record: %q", got)
 	}
 }
 
