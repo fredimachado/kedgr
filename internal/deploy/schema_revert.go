@@ -132,7 +132,7 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 		// Transitional until slice 4 part 3 converts placement refusals to reason.Reason.
 		var r Refusal
 		if failure.Code() == reason.PlacementCheckFailed && errors.As(err, &r) && placementRefusal(r) && r != errPlacementCheck {
-			return failedAt(stepRollbackImage, string(r))
+			return failedWithStepReason(stepRollbackImage, string(r))
 		}
 		return failureAt(stepRollbackImage, refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed)))
 	}

@@ -109,6 +109,34 @@ else
   fail "deploy of a mapping whose secret is unset is refused" "exit 0"
 fi
 expect_contains "the refusal names the secret that has no value" "$out" "secret LATE_DB is not set"
+expect_line "the terminal operation reason names the unset secret" "$out" "reason: secret LATE_DB is not set"
+expect_not_contains "the terminal operation reason is not the generic deployment plan step" "$out" "deploy failed before the rollout: deployment plan"
+expect_not_contains "the terminal operation output holds no WEB_DB value" "$out" "postgres://web"
+expect_not_contains "the terminal operation output holds no API_DB value" "$out" "postgres://api"
+
+late_history=$(adm history late --json 2>&1); code=$?
+expect_code "history reads the refused late deploy" 0 "$code" "$late_history"
+if jq -e 'length == 1 and .[0].state == "failed" and .[0].reason == "secret LATE_DB is not set"' <<< "$late_history" >/dev/null; then
+  pass "the history row reason names the unset secret"
+else
+  fail "the history row reason names the unset secret" "$late_history"
+fi
+expect_not_contains "the history row reason is not the generic deployment plan step" "$late_history" "deploy failed before the rollout: deployment plan"
+expect_not_contains "the history row holds no WEB_DB value" "$late_history" "postgres://web"
+expect_not_contains "the history row holds no API_DB value" "$late_history" "postgres://api"
+
+late_id=$(sed -nE 's/^diagnostics: kedgr diagnostics ([0-9a-f]{32}).*/\1/p' <<< "$out")
+if [[ $late_id =~ ^[0-9a-f]{32}$ ]]; then
+  pass "the refused deploy identifies its operation"
+  late_diag=$(adm diagnostics "$late_id" --project "$PROJECT" 2>&1); code=$?
+  expect_code "diagnostics opens the refused late deploy" 0 "$code" "$late_diag"
+  expect_line "the diagnostics reason names the unset secret" "$late_diag" "reason: secret LATE_DB is not set"
+  expect_not_contains "the diagnostics reason is not the generic deployment plan step" "$late_diag" "deploy failed before the rollout: deployment plan"
+  expect_not_contains "diagnostics hold no WEB_DB value" "$late_diag" "postgres://web"
+  expect_not_contains "diagnostics hold no API_DB value" "$late_diag" "postgres://api"
+else
+  fail "the refused deploy identifies its operation" "$out"
+fi
 if d service inspect "$PROJECT-$ENVN-late-main" >/dev/null 2>&1; then
   fail "no service was created for late" "$PROJECT-$ENVN-late-main exists"
 else

@@ -223,6 +223,8 @@ type Controller struct {
 	rolloutHold *time.Duration
 	// barrierWrite lets tests hold a barrier journal write until its context ends.
 	barrierWrite func(context.Context, string, state.Intent) error
+	// planHook lets tests inject a planning error before preflight classification.
+	planHook func(context.Context, Request) error
 	// outsidePause is the wait between two tries of the outside check. Zero is the default; tests shorten it.
 	outsidePause time.Duration
 }

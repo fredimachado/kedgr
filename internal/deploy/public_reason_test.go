@@ -8,44 +8,34 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"kedgr/internal/api"
-	"kedgr/internal/cloudflare"
-	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/manifest"
 	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
-func installTestManagedCloudflareSecret(t *testing.T, s *state.Store, secretName, value string) {
+// runPublicReasonDeploy executes one admitted deploy synchronously on the
+// controller without real-time waits.
+func runPublicReasonDeploy(t *testing.T, c *Controller, actor Actor, req Request) state.Operation {
 	t.Helper()
-	policy := cloudflare.CredentialPolicy{
-		AccountID: "acct-1",
-		Policies: []cloudflare.Policy{
-			{Resource: "com.cloudflare.api.account.acct-1", GroupIDs: []string{cftest.TunnelWriteGroupID}},
-			{Resource: "com.cloudflare.api.account.zone.zone-1", GroupIDs: []string{cftest.DNSWriteGroupID, cftest.ZoneReadGroupID}},
-		},
+	ctx := t.Context()
+	op, _, err := c.Store.Admit(ctx, state.Admission{
+		RequestID:     "public-reason-probe",
+		ActorID:       actor.ID,
+		Kind:          req.admissionKind(),
+		App:           req.App,
+		PublicRequest: []byte(`{}`),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	tok := state.CloudflareToken{
-		ID:             "tok-managed-1",
-		Name:           "kedgr-demo-test-1",
-		AccountID:      "acct-1",
-		ClientID:       "client-test-1",
-		CreatedByKedgr: true,
-		ZoneIDs:        []string{"zone-1"},
-		Policy:         policy,
-		PolicyHash:     policy.Hash(),
-		CreatedAt:      time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC),
+	c.execute(ctx, op, actor, req)
+	got, err := c.Store.Operation(ctx, op.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := s.InstallCloudflareCredential(t.Context(), state.Actor{ID: "admin", Name: "Admin"}, state.CloudflareChange{
-		SecretName:       secretName,
-		ExpectedRevision: 0,
-		AttemptID:        "att-managed-1",
-		Candidate:        tok,
-	}, []byte(value)); err != nil {
-		t.Fatalf("InstallCloudflareCredential: %v", err)
-	}
+	return got
 }
 
 func TestPlanningRefusalReachesOperationAndHistory(t *testing.T) {
@@ -106,7 +96,7 @@ func TestPlanningRefusalReachesOperationAndHistory(t *testing.T) {
 		app.Env.Secret = []manifest.SecretVar{{Var: "DATABASE_URL", Secret: "LATE_DB"}}
 		req.Manifest.Apps["web"] = app
 
-		got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
 		const want = "secret LATE_DB is not set"
 		assertFailureSurfaces(t, s, got, want, want, reason.WorkloadSecretAbsent, reason.WorkloadSecretAbsent, "deployment workload secrets")
 	})
@@ -124,7 +114,7 @@ func TestPlanningRefusalReachesOperationAndHistory(t *testing.T) {
 		app.Env.Secret = []manifest.SecretVar{{Var: "DATABASE_URL", Secret: "REG_PASS"}}
 		req.Manifest.Apps["web"] = app
 
-		got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
 		const want = "secret REG_PASS is a registry password, not a workload secret"
 		assertFailureSurfaces(t, s, got, want, want, reason.WorkloadSecretRegistryPassword, reason.WorkloadSecretRegistryPassword, "deployment workload secrets")
 	})
@@ -132,7 +122,7 @@ func TestPlanningRefusalReachesOperationAndHistory(t *testing.T) {
 	t.Run("managed Cloudflare credential used as workload secret", func(t *testing.T) {
 		f := &failureReasonEngine{positiveEngine: &positiveEngine{}}
 		s := openStore(t)
-		installTestManagedCloudflareSecret(t, s, "CF_TOKEN", "cf-secret-canary")
+		installManagedCloudflare(t, s, "CF_TOKEN", "acct-1", []string{"zone-1"}, "cf-secret-canary")
 		c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test", rolloutHold: zeroTestRolloutHold()}
 
 		req := failureProbeRequest()
@@ -140,7 +130,7 @@ func TestPlanningRefusalReachesOperationAndHistory(t *testing.T) {
 		app.Env.Secret = []manifest.SecretVar{{Var: "DATABASE_URL", Secret: "CF_TOKEN"}}
 		req.Manifest.Apps["web"] = app
 
-		got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
 		const want = "secret CF_TOKEN is a managed Cloudflare credential, not a workload secret"
 		assertFailureSurfaces(t, s, got, want, want, reason.WorkloadSecretManagedCredential, reason.WorkloadSecretManagedCredential, "deployment workload secrets")
 	})
@@ -166,7 +156,7 @@ func TestPlanningRefusalReachesOperationAndHistory(t *testing.T) {
 		app.Env.Secret = []manifest.SecretVar{{Var: "DATABASE_URL", Secret: "BAD NAME"}}
 		req.Manifest.Apps["web"] = app
 
-		got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
 		assertFailureSurfaces(t, s, got, "deployment preflight failed", "deploy failed before the rollout: deployment plan", reason.DeployPreflightFailed, reason.DeployPlan, "manifest validation")
 		if strings.Contains(got.Err, "BAD NAME") || strings.Contains(got.Reason, "BAD NAME") {
 			t.Fatalf("malformed secret leaked into operation: err=%q reason=%q", got.Err, got.Reason)
@@ -203,7 +193,7 @@ func TestPlanningRefusalReachesOperationAndHistory(t *testing.T) {
 		app.Env.Secret = []manifest.SecretVar{{Var: "DATABASE_URL", Secret: "CORRUPT_DB"}}
 		req.Manifest.Apps["web"] = app
 
-		got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
 		assertFailureSurfaces(t, s, got, "deployment preflight failed", "deploy failed before the rollout: deployment plan", reason.DeployPreflightFailed, reason.DeployPlan, "deployment workload secrets")
 		if strings.Contains(got.Err, "is not set") || strings.Contains(got.Reason, "is not set") || strings.Contains(got.Err, "corrupted-private-host") {
 			t.Fatalf("store failure misreported: err=%q reason=%q", got.Err, got.Reason)
@@ -211,14 +201,22 @@ func TestPlanningRefusalReachesOperationAndHistory(t *testing.T) {
 	})
 
 	t.Run("plain error lookalike stays generic preflight", func(t *testing.T) {
-		lookalike := errors.New("secret LATE_DB is not set")
-		out := failureAt(stepDeployPlan, refusalOr(lookalike, reason.Fixed(reason.DeployPreflightFailed)))
-		if out.Err != "deployment preflight failed" || out.Reason != "deploy failed before the rollout: deployment plan" {
-			t.Fatalf("lookalike outcome = {err:%q reason:%q}, want generic preflight", out.Err, out.Reason)
+		f := &failureReasonEngine{positiveEngine: &positiveEngine{}}
+		s := openStore(t)
+		c := &Controller{
+			Engine:      f,
+			Hosts:       hostOf(f),
+			Store:       s,
+			Environment: "test",
+			rolloutHold: zeroTestRolloutHold(),
+			planHook: func(context.Context, Request) error {
+				return errors.New("secret LATE_DB is not set")
+			},
 		}
-		if out.Public.Category().Code() != reason.DeployPreflightFailed || out.Public.Reason().Code() != reason.DeployPlan {
-			t.Fatalf("lookalike Public = (%q, %q), want (%q, %q)", out.Public.Category().Code(), out.Public.Reason().Code(), reason.DeployPreflightFailed, reason.DeployPlan)
-		}
+
+		req := failureProbeRequest()
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
+		assertFailureSurfaces(t, s, got, "deployment preflight failed", "deploy failed before the rollout: deployment plan", reason.DeployPreflightFailed, reason.DeployPlan, "deployment workload secrets")
 	})
 }
 
@@ -332,5 +330,39 @@ func TestImageTupleKeepsDockerErrorSeparateAndMapsStepByCode(t *testing.T) {
 	}
 	if step := imageFailureStep(reason.Fixed(reason.ImageProvenanceFailed)); step != stepDeployImageProvenance {
 		t.Fatalf("imageFailureStep(ImageProvenanceFailed) = %v, want stepDeployImageProvenance", step)
+	}
+}
+
+func TestTransitionalLongUnlabelledVolumeKeepsBoundedStepReason(t *testing.T) {
+	vol := "Data_" + strings.Repeat("v", 27)
+	refuse := "app web: volume proj-test_" + vol + ` on server d was not created by Kedgr and may hold this app's data; Kedgr will not place the app on b. Give the app's volume a new name in the manifest and copy the data into it by hand; see "Copy an unlabelled volume into a Kedgr volume" in the user guide`
+	if len(refuse) <= reason.MaxExplanationBytes {
+		t.Fatalf("fixture length = %d, want > %d", len(refuse), reason.MaxExplanationBytes)
+	}
+	c, _, hs := placementCluster(t)
+	hs.volumes = map[string]map[string]string{"d": {"proj-test_" + vol: "unlabelled"}}
+	req := Request{DeployRequest: api.DeployRequest{
+		RequestID: "long-unlabelled-volume",
+		App:       "web",
+		Version:   "sha256:" + strings.Repeat("b", 64),
+		Manifest:  placedManifest(onServer("b"), true, vol+":/data"),
+	}}
+	op, _, err := c.Admit(t.Context(), Actor{ID: "admin", Admin: true}, req)
+	if err != nil {
+		t.Fatalf("Admit: %v", err)
+	}
+	if err := c.Drain(t.Context()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	got, err := c.Store.Operation(t.Context(), op.ID)
+	if err != nil {
+		t.Fatalf("Operation: %v", err)
+	}
+	wantStep := reason.Fixed(reason.DeployPlan).Text()
+	if got.State != "failed" || got.Err != refuse {
+		t.Fatalf("operation state=%q err=%q; want failed %q", got.State, got.Err, refuse)
+	}
+	if got.Reason != wantStep || len(got.Reason) > reason.MaxExplanationBytes {
+		t.Fatalf("operation reason=%q (len %d); want fixed step %q (<= %d bytes)", got.Reason, len(got.Reason), wantStep, reason.MaxExplanationBytes)
 	}
 }

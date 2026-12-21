@@ -453,6 +453,15 @@ func failedAt(step failureStep, category string) state.Outcome {
 	return failedOutcomeAt(step, category, state.Outcome{})
 }
 
+// failedWithStepReason records an unmigrated transitional refusal in Err while
+// keeping the bounded fixed step text in Reason until slice 4 part 3 converts
+// placement and network-name producers to typed reasons.
+func failedWithStepReason(step failureStep, category string) state.Outcome {
+	out := failedAt(step, "")
+	out.Err = category
+	return out
+}
+
 // Transitional string-based failure constructor kept only for unmigrated callers
 // frozen in legacyFailureCallBaseline until slices 3–7 convert them.
 func failedOutcomeAt(step failureStep, category string, out state.Outcome) state.Outcome {

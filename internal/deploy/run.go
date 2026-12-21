@@ -163,6 +163,11 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 		if r, ok := reason.From(err); ok {
 			return failureAt(stepRunPrepare, r)
 		}
+		// Transitional until slice 4 part 3 converts placement refusals to reason.Reason.
+		var r Refusal
+		if errors.As(err, &r) && placementRefusal(r) {
+			return failedWithStepReason(stepRunPrepare, string(r))
+		}
 		return failedAt(stepRunPrepare, publicOr(err, errRunPrepare).Error())
 	}
 	defer func() {

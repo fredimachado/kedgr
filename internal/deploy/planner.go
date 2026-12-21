@@ -167,6 +167,11 @@ func (c *Controller) prepare(ctx context.Context, req Request, image string) (re
 		return Plan{}, err
 	}
 	check = "deployment workload secrets"
+	if c.planHook != nil {
+		if err := c.planHook(ctx, req); err != nil {
+			return Plan{}, err
+		}
+	}
 	for _, name := range app.Env.SecretNames() {
 		if _, err := c.workloadSecret(ctx, name); err != nil {
 			return Plan{}, err

@@ -171,7 +171,7 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 		// transitional path until part 3 converts their producers.
 		var refusal Refusal
 		if errors.As(err, &refusal) && (networkNameMessage.MatchString(string(refusal)) || placementRefusal(refusal)) {
-			outcome = failedAt(stepDeployPlan, string(refusal))
+			outcome = failedWithStepReason(stepDeployPlan, string(refusal))
 			return
 		}
 		outcome = failureAt(stepDeployPlan, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))

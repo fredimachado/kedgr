@@ -80,7 +80,7 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 		// Transitional until slice 4 part 3 converts placement refusals to reason.Reason.
 		var r Refusal
 		if failure.Code() == reason.PlacementCheckFailed && errors.As(err, &r) && placementRefusal(r) && r != errPlacementCheck {
-			d.outcome = failedAt(imageFailureStep(failure), string(r))
+			d.outcome = failedWithStepReason(imageFailureStep(failure), string(r))
 			return false
 		}
 		d.outcome = failureAt(imageFailureStep(failure), refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed)))
