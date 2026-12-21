@@ -550,6 +550,9 @@ func TestAdmissionUsesOrderedNodeLabels(t *testing.T) {
 	}
 	reverseBefore := maps.Clone(reverseInput)
 	orderedLabels := LabelsFromMap(reverseInput)
+	if !maps.Equal(reverseInput, reverseBefore) {
+		t.Fatalf("LabelsFromMap mutated input map: got %v, want %v", reverseInput, reverseBefore)
+	}
 	// Mutating the caller's map after LabelsFromMap must not change the projection.
 	reverseInput["a"] = "mutated"
 	reverseInput["z"] = "added"
@@ -675,11 +678,6 @@ func TestAdmissionUsesOrderedNodeLabels(t *testing.T) {
 				)
 			}
 		})
-	}
-
-	// Verify caller's original map keys were preserved in the snapshot before our deliberate mutation.
-	if len(reverseBefore) != 8 {
-		t.Fatalf("unexpected snapshot size %d", len(reverseBefore))
 	}
 }
 
