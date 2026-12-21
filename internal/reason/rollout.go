@@ -3,15 +3,14 @@ package reason
 import (
 	"strconv"
 	"strings"
+
+	"kedgr/internal/manifest"
 )
 
-const (
-	maxStartAttemptLimit = 1000000
-	stoppedFirstSuffix   = " was stopped first, so it was down until the previous version came back"
-)
+const stoppedFirstSuffix = " was stopped first, so it was down until the previous version came back"
 
 func RolloutGaveUp(role string, limit int) Reason {
-	if !validIdentifier(role) || limit <= 0 || limit > maxStartAttemptLimit {
+	if !validIdentifier(role) || limit < 1 || limit > manifest.MaxStartAttempts {
 		return Fixed(RolloutFailed)
 	}
 	return Reason{
@@ -33,7 +32,7 @@ func RolloutReadinessUnavailable(role string) Reason {
 }
 
 func RolloutReadinessStatus(role string, got, want int) Reason {
-	if !validIdentifier(role) || got <= 0 || got > 999 || want <= 0 || want > 999 {
+	if !validIdentifier(role) || got < manifest.MinReadinessStatus || got > manifest.MaxReadinessStatus || want < manifest.MinReadinessStatus || want > manifest.MaxReadinessStatus {
 		return Fixed(RolloutFailed)
 	}
 	return Reason{

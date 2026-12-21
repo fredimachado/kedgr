@@ -15,6 +15,9 @@ type ReadinessPolicy struct {
 }
 
 const (
+	// MinReadinessStatus and MaxReadinessStatus bound HTTP status codes accepted by readiness checks.
+	MinReadinessStatus      = 100
+	MaxReadinessStatus      = 599
 	defaultReadinessStatus  = 200
 	defaultReadinessTimeout = 30 * time.Second
 	minReadinessTimeout     = time.Second
@@ -48,7 +51,7 @@ func (a App) ReadinessPolicy(role string) (*ReadinessPolicy, error) {
 	if r.Status != nil {
 		status = *r.Status
 	}
-	if status < 100 || status > 599 {
+	if status < MinReadinessStatus || status > MaxReadinessStatus {
 		errs = append(errs, &readinessError{"status", "readiness status must be from 100 to 599"})
 	}
 	budgetText := a.Deploy.DeployTimeout

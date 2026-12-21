@@ -330,8 +330,9 @@ const (
 
 // Rollout and command settings. A setting left out takes its default, which stored manifests show.
 const (
-	defaultStartAttempts  = 3
-	maxStartAttempts      = 10
+	defaultStartAttempts = 3
+	// MaxStartAttempts is the maximum start_attempts accepted in a manifest.
+	MaxStartAttempts      = 10
 	defaultCommandTimeout = "5m"
 	minCommandTimeout     = time.Second
 	maxCommandTimeout     = 24 * time.Hour

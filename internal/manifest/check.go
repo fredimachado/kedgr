@@ -249,7 +249,7 @@ func (m *Manifest) checkApp(p *Problems, name string, a App, hostnames map[strin
 	if a.Deploy.Retain != nil && *a.Deploy.Retain < 1 {
 		p.add(path+".deploy.retain", "app %s: invalid deploy settings", name)
 	}
-	if n := a.Deploy.StartAttempts; n != nil && (*n < 1 || *n > maxStartAttempts) {
+	if n := a.Deploy.StartAttempts; n != nil && (*n < 1 || *n > MaxStartAttempts) {
 		p.add(path+".deploy.start_attempts", "app %s: invalid start_attempts", name)
 	}
 	if o := a.Deploy.Order; o != "" && o != StartFirst && o != StopFirst {
