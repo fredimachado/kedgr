@@ -33,7 +33,7 @@ type deployRun struct {
 }
 
 func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Request, rollback bool) state.Outcome {
-	const preflight = "deployment preflight failed"
+	preflight := reason.Fixed(reason.DeployPreflightFailed)
 	plan, bindings, e := c.planAdoption(ctx, req)
 	if e != nil {
 		c.recordPreflight(ctx, op.ID, "adoption plan", e)
@@ -41,7 +41,7 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 	}
 	raw, e := json.Marshal(req.Manifest)
 	if e != nil {
-		return failedAt(stepAdoptionManifest, preflight)
+		return failureAt(stepAdoptionManifest, preflight)
 	}
 	ing, err := c.publishCheck(ctx, op.ID, req, appRouteWants(req.Manifest, c.Environment, req.App, bindings))
 	if err != nil {
@@ -49,7 +49,7 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 	}
 	settings, e := releaseSettings(req, rollback)
 	if e != nil {
-		return failedAt(stepAdoptionSettings, preflight)
+		return failureAt(stepAdoptionSettings, preflight)
 	}
 	outcome := state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: &state.Release{App: req.App, Digest: plan.Image, Commit: req.Commit, Modified: req.Modified, Manifest: raw, Bindings: bindings, ClearedRetained: c.accountedRetainedData(req.Manifest, req.App)}, Settings: settings}
 	if ing == nil {
@@ -70,7 +70,7 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req Request, p Plan) bool {
 	prepared, err := c.prepareExecution(ctx, req, p)
 	if err != nil {
-		d.outcome = failedAt(stepDeployPrepare, d.outcome.Err)
+		d.outcome = failureAt(stepDeployPrepare, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	d.prepared = prepared
@@ -82,7 +82,7 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	}
 	bindings, err := c.Store.Bindings(ctx, req.App)
 	if err != nil {
-		d.outcome = failedAt(stepDeployBindings, d.outcome.Err)
+		d.outcome = failureAt(stepDeployBindings, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	bound := map[unitKey]state.Binding{}
@@ -92,19 +92,18 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	app := req.Manifest.Apps[req.App]
 	for key := range bound {
 		if _, ok := app.Roles[key.role]; !ok {
-			d.outcome.Err = "removing managed roles unavailable"
-			d.outcome = failedAt(stepDeployRoles, d.outcome.Err)
+			d.outcome = failureAt(stepDeployRoles, reason.Fixed(reason.RemovingManagedRolesUnavailable))
 			return false
 		}
 	}
 	budget, err := deployStartupBudget(app)
 	if err != nil {
-		d.outcome = failedAt(stepDeployBudget, d.outcome.Err)
+		d.outcome = failureAt(stepDeployBudget, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	drain, err := time.ParseDuration(deployDrainTimeout(app))
 	if err != nil {
-		d.outcome = failedAt(stepDeployDrain, d.outcome.Err)
+		d.outcome = failureAt(stepDeployDrain, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	d.budget = budget
@@ -137,7 +136,7 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	d.ing = ing
 	// A cancel that came during the checks stops the deploy here, before it changes anything.
 	if err = cancelledBy(ctx); err != nil {
-		d.outcome = failedAt(stepDeployPrepare, d.outcome.Err)
+		d.outcome = failureAt(stepDeployPrepare, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	return true
@@ -149,14 +148,12 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 	r := app.Roles[role]
 	uptime, e := r.Health.UptimeThreshold()
 	if e != nil {
-		d.outcome.Err = "role preflight failed"
-		d.outcome = failedAt(stepDeployRoleHealth, d.outcome.Err)
+		d.outcome = failureAt(stepDeployRoleHealth, reason.Fixed(reason.RolePreflightFailed))
 		return false
 	}
 	readiness, e := app.ReadinessPolicy(role)
 	if e != nil {
-		d.outcome.Err = "role preflight failed"
-		d.outcome = failedAt(stepDeployRoleReadiness, d.outcome.Err)
+		d.outcome = failureAt(stepDeployRoleReadiness, reason.Fixed(reason.RolePreflightFailed))
 		return false
 	}
 	var recoveryAllowance time.Duration
@@ -165,7 +162,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 	}
 	recoveryAllowance, e = addStartupAllowance(recoveryAllowance, serviceCleanupAllowance)
 	if e != nil {
-		d.outcome = failedAt(stepDeployRecoveryBudget, d.outcome.Err)
+		d.outcome = failureAt(stepDeployRecoveryBudget, reason.Fixed(reason.DeployPreflightFailed))
 		return false
 	}
 	spec, e := c.releaseRoleSpec(d.prepared, img, role, d.opID)
@@ -181,15 +178,14 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 	if !isGlobalSpec(spec) {
 		replicas, e = replicatedDesiredTasks(spec)
 		if e != nil {
-			d.outcome.Err = "role preflight failed"
-			d.outcome = failedAt(stepDeployRoleSpec, d.outcome.Err)
+			d.outcome = failureAt(stepDeployRoleSpec, reason.Fixed(reason.RolePreflightFailed))
 			return false
 		}
 	}
 	name := req.Manifest.UnitServiceName(c.Environment, req.App, role, unit)
 	if unit > 1 {
 		if spec, e = renamed(spec, name); e != nil {
-			d.outcome = failedAt(stepDeployNaming, d.outcome.Err)
+			d.outcome = failureAt(stepDeployNaming, reason.Fixed(reason.DeployPreflightFailed))
 			return false
 		}
 	}
@@ -199,7 +195,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 		// The release's spec goes to the bound service under its bound name. An adopted role keeps the name of the
 		// service it adopted, which is not the generated one.
 		if spec, e = renamed(spec, name); e != nil {
-			d.outcome = failedAt(stepDeployNaming, d.outcome.Err)
+			d.outcome = failureAt(stepDeployNaming, reason.Fixed(reason.DeployPreflightFailed))
 			return false
 		}
 		live, e := c.engine().InspectService(ctx, name)
@@ -226,8 +222,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 				}
 			}
 			if json.Unmarshal(live.Spec, &ownership) != nil {
-				d.outcome.Err = "invalid bound service"
-				d.outcome = failedAt(stepDeployBoundSpec, d.outcome.Err)
+				d.outcome = failureAt(stepDeployBoundSpec, reason.Fixed(reason.InvalidBoundService))
 				return false
 			}
 			for _, labels := range []map[string]string{ownership.Labels, ownership.TaskTemplate.ContainerSpec.Labels} {
@@ -257,7 +252,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 					release, err := c.Store.Applied(ctx, req.App)
 					var applied manifest.Manifest
 					if err != nil || json.Unmarshal(release.Manifest, &applied) != nil {
-						d.outcome = failedAt(stepDeployPriorRelease, d.outcome.Err)
+						d.outcome = failureAt(stepDeployPriorRelease, reason.Fixed(reason.DeployPreflightFailed))
 						return false
 					}
 					priorApp := applied.Apps[req.App]
@@ -269,25 +264,23 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 				}
 				startup, err := replacementBudget(*d.predecessor, fromBudget, priorDesired, previous.parallelism())
 				if err != nil {
-					d.outcome = failedAt(stepDeployPriorBudget, d.outcome.Err)
+					d.outcome = failureAt(stepDeployPriorBudget, reason.Fixed(reason.DeployPreflightFailed))
 					return false
 				}
 				recoveryAllowance, err = addStartupAllowance(recoveryAllowance, startup)
 				if err != nil {
-					d.outcome = failedAt(stepDeployRecoveryBudget, d.outcome.Err)
+					d.outcome = failureAt(stepDeployRecoveryBudget, reason.Fixed(reason.DeployPreflightFailed))
 					return false
 				}
 			}
 			if previous.TaskTemplate.ContainerSpec.Labels["kedgr.operation"] == "" {
 				ref, e := reference.ParseNormalizedNamed(previous.TaskTemplate.ContainerSpec.Image)
 				if e != nil {
-					d.outcome.Err = "prior image identity unavailable"
-					d.outcome = failedAt(stepDeployPriorImage, d.outcome.Err)
+					d.outcome = failureAt(stepDeployPriorImage, reason.Fixed(reason.PriorImageIdentityUnavailable))
 					return false
 				}
 				if _, ok := ref.(reference.Canonical); !ok {
-					d.outcome.Err = "prior image is not pinned"
-					d.outcome = failedAt(stepDeployPriorPin, d.outcome.Err)
+					d.outcome = failureAt(stepDeployPriorPin, reason.Fixed(reason.PriorImageNotPinned))
 					return false
 				}
 				if healthyImageOnceTarget(ctx, c.rollout(), live.ID, previous.TaskTemplate.ContainerSpec.Image, targetForSpec(c.rollout(), live.ID, live.Spec, priorDesired)) != nil {
@@ -296,8 +289,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 				}
 			}
 			if _, e = c.operationAuth(ctx, req.App, live.Spec); e != nil {
-				d.outcome.Err = "prior image credential unavailable"
-				d.outcome = failedAt(stepDeployPriorCredentials, d.outcome.Err)
+				d.outcome = failureAt(stepDeployPriorCredentials, reason.Fixed(reason.PriorImageCredentialUnavailable))
 				return false
 			}
 			// The update sends the release's spec, as a create does. Nothing in it comes from the live spec: whatever the
@@ -308,8 +300,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 		_, e = c.engine().InspectService(ctx, name)
 		var status *engine.StatusError
 		if e == nil || !errors.As(e, &status) || status.Code != 404 {
-			d.outcome.Err = "service name is unavailable"
-			d.outcome = failedAt(stepDeployServiceName, d.outcome.Err)
+			d.outcome = failureAt(stepDeployServiceName, reason.Fixed(reason.ServiceNameUnavailable))
 			return false
 		}
 	}
@@ -362,12 +353,11 @@ func (c *Controller) runDeployPre(ctx context.Context, d *deployRun) bool {
 			Image    string            `json:"image"`
 		}{req.Manifest, d.prepared.Image})
 		if e != nil {
-			d.outcome = failedAt(stepDeployMigrationSource, d.outcome.Err)
+			d.outcome = failureAt(stepDeployMigrationSource, reason.Fixed(reason.DeployPreflightFailed))
 			return false
 		}
 		if e = c.Store.RecordIntent(ctx, d.opID, state.Intent{Ordinal: 9000, Kind: "schema_source", Desired: source}); e != nil {
-			d.outcome.Err = "migration source journal failed"
-			d.outcome = failedAt(stepDeployMigrationSource, d.outcome.Err)
+			d.outcome = failureAt(stepDeployMigrationSource, reason.Fixed(reason.MigrationSourceJournalFailed))
 			return false
 		}
 	}
@@ -415,7 +405,7 @@ func (c *Controller) rollDeployRoles(ctx context.Context, d *deployRun) bool {
 				d.outcome = state.Outcome{State: "recovery_required", Err: errConnectorReplaceRecovery.Text()}
 				var before beforeServiceMutation
 				if errors.As(err, &before) {
-					d.outcome = failedAt(stepDeployConnector, errConnectorReplace.Text())
+					d.outcome = failureAt(stepDeployConnector, errConnectorReplace)
 				}
 				return false
 			}
@@ -622,7 +612,7 @@ func (c *Controller) finishDeployRelease(ctx context.Context, d *deployRun) {
 	}
 	if d.outcome.Release != nil && len(d.surplus) > 0 {
 		if rmErr := c.removeSurplusUnits(ctx, d); rmErr != nil && d.outcome.State == "succeeded" {
-			d.outcome = failedOutcomeAt(stepDeploySurplusRemoval, errUnitRemove.Text(), d.outcome)
+			d.outcome = failureOutcomeAt(stepDeploySurplusRemoval, errUnitRemove, d.outcome)
 		}
 	}
 	if d.outcome.State == "succeeded" {

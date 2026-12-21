@@ -488,6 +488,20 @@ const (
 	SecretRedactionUnavailable  Code = "run.secret_redaction_unavailable"
 	OperationCancelled          Code = "operation.cancelled"
 	OneOffUncertainCategory     Code = "oneoff.outcome_uncertain"
+
+	RemovingManagedRolesUnavailable Code = "deploy.removing_managed_roles_unavailable"
+	InvalidBoundService             Code = "deploy.invalid_bound_service"
+	PriorImageIdentityUnavailable   Code = "deploy.prior_image_identity_unavailable"
+	PriorImageNotPinned             Code = "deploy.prior_image_not_pinned"
+	PriorImageCredentialUnavailable Code = "deploy.prior_image_credential_unavailable"
+	ServiceNameUnavailable          Code = "deploy.service_name_unavailable"
+	MigrationSourceJournalFailed    Code = "deploy.migration_source_journal_failed"
+	PostDeployCompletionInterrupted Code = "deploy.post_deploy_completion_interrupted"
+	OperationOwnershipUnavailable   Code = "operation.ownership_unavailable"
+	OperationUnavailable            Code = "operation.unavailable"
+	ExecPreparationFailed           Code = "exec.preparation_failed"
+	ExecJournalFailed               Code = "exec.journal_failed"
+	ExecReturnedNonzero             Code = "exec.nonzero"
 )
 
 // Parameterised codes. These are not registered in fixedDefinitions, so Fixed
@@ -1074,6 +1088,20 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: SecretRedactionUnavailable, text: "secret redaction unavailable", kind: category},
 	{code: OperationCancelled, text: "operation cancelled", kind: category},
 	{code: OneOffUncertainCategory, text: "one-off outcome uncertain", kind: category},
+
+	{code: RemovingManagedRolesUnavailable, text: "removing managed roles unavailable", kind: category},
+	{code: InvalidBoundService, text: "invalid bound service", kind: category},
+	{code: PriorImageIdentityUnavailable, text: "prior image identity unavailable", kind: category},
+	{code: PriorImageNotPinned, text: "prior image is not pinned", kind: category},
+	{code: PriorImageCredentialUnavailable, text: "prior image credential unavailable", kind: category},
+	{code: ServiceNameUnavailable, text: "service name is unavailable", kind: category},
+	{code: MigrationSourceJournalFailed, text: "migration source journal failed", kind: category},
+	{code: PostDeployCompletionInterrupted, text: "post-deploy completion was interrupted", kind: category},
+	{code: OperationOwnershipUnavailable, text: "operation ownership unavailable", kind: category},
+	{code: OperationUnavailable, text: "operation unavailable", kind: category},
+	{code: ExecPreparationFailed, text: "exec preparation failed", kind: category},
+	{code: ExecJournalFailed, text: "exec journal failed", kind: category},
+	{code: ExecReturnedNonzero, text: "exec returned nonzero", kind: category},
 }
 
 type paramSpec struct {

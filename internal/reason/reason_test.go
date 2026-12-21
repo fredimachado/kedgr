@@ -501,6 +501,20 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"run.secret_redaction_unavailable", "secret redaction unavailable", "", false},
 	{"operation.cancelled", "operation cancelled", "", false},
 	{"oneoff.outcome_uncertain", "one-off outcome uncertain", "", false},
+
+	{"deploy.removing_managed_roles_unavailable", "removing managed roles unavailable", "", false},
+	{"deploy.invalid_bound_service", "invalid bound service", "", false},
+	{"deploy.prior_image_identity_unavailable", "prior image identity unavailable", "", false},
+	{"deploy.prior_image_not_pinned", "prior image is not pinned", "", false},
+	{"deploy.prior_image_credential_unavailable", "prior image credential unavailable", "", false},
+	{"deploy.service_name_unavailable", "service name is unavailable", "", false},
+	{"deploy.migration_source_journal_failed", "migration source journal failed", "", false},
+	{"deploy.post_deploy_completion_interrupted", "post-deploy completion was interrupted", "", false},
+	{"operation.ownership_unavailable", "operation ownership unavailable", "", false},
+	{"operation.unavailable", "operation unavailable", "", false},
+	{"exec.preparation_failed", "exec preparation failed", "", false},
+	{"exec.journal_failed", "exec journal failed", "", false},
+	{"exec.nonzero", "exec returned nonzero", "", false},
 }
 
 var expectedFixedEvidence = map[Code]bool{

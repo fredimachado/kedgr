@@ -305,7 +305,9 @@ func (c *Controller) runRestoreCommand(ctx context.Context, op state.Operation, 
 			cat := reason.Fixed(reason.RestoreCommandFailed)
 			return failureOutcomeAt(stepRestoreCommand, cat, state.Outcome{Public: reason.RecordOf(cat, exp)})
 		default:
-			return failedOutcomeAt(stepRestoreCommand, errRestoreCommandFailed.Text(), state.Outcome{Reason: printable(exp.Text(), maxCommandReason)})
+			out := failureAt(stepRestoreCommand, errRestoreCommandFailed)
+			out.Reason = printable(exp.Text(), maxCommandReason)
+			return out
 		}
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":true}`)); err != nil {

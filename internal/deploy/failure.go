@@ -428,7 +428,7 @@ func failureAt(step failureStep, category reason.Reason) state.Outcome {
 // which wins over the fixed step fallback. Rendered string fields derive centrally from Public.
 func failureOutcomeAt(step failureStep, category reason.Reason, out state.Outcome) state.Outcome {
 	stepExp := stepReason(step)
-	if category.IsZero() || category.Evidence() || category.Code() == reason.RecoveryResolved || reason.RecordOf(category, stepExp).IsZero() {
+	if category.IsZero() || category.Evidence() || (category.Code() == reason.RecoveryResolved && step != stepOperationResolution) || reason.RecordOf(category, stepExp).IsZero() {
 		category = reason.Fixed(reason.OperationFailed)
 	}
 	explanation := out.Public.Reason()

@@ -178,7 +178,7 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 		return c.runAdoption(ctx, op, req, rollback), planned
 	}
 
-	d := deployRun{opID: op.ID, rollback: rollback, outcome: state.Outcome{Err: "deployment preflight failed"}}
+	d := deployRun{opID: op.ID, rollback: rollback}
 	if !c.prepareDeployRoles(ctx, &d, req, p) {
 		return d.outcome, planned
 	}

@@ -197,23 +197,7 @@ func checkLegacyFailureBaseline(fset *token.FileSet, got map[legacyCallSite]int,
 // legacyFailureCallBaseline freezes the remaining unmigrated callers of failedAt/failedOutcomeAt
 // by file and enclosing function. Subsequent slices shrink this table until slice 7 deletes the
 // transitional constructors.
-var legacyFailureCallBaseline = map[legacyCallSite]int{
-	{file: "cancel.go", fn: "conclude"}:                               1,
-	{file: "controller.go", fn: "Controller.Recover"}:                 2,
-	{file: "controller.go", fn: "Controller.recoverBarrier"}:          1,
-	{file: "execute_phases.go", fn: "Controller.finishDeployRelease"}: 1,
-	{file: "execute_phases.go", fn: "Controller.planRoleWork"}:        14,
-	{file: "execute_phases.go", fn: "Controller.prepareDeployRoles"}:  6,
-	{file: "execute_phases.go", fn: "Controller.rollDeployRoles"}:     1,
-	{file: "execute_phases.go", fn: "Controller.runAdoption"}:         2,
-	{file: "execute_phases.go", fn: "Controller.runDeployPre"}:        2,
-	{file: "operations.go", fn: "Controller.rollRestartUnit"}:         3,
-	{file: "operations.go", fn: "Controller.runExec"}:                 7,
-	{file: "operations.go", fn: "Controller.runOperation"}:            7,
-	{file: "resolve.go", fn: "Controller.ResolveRecovery"}:            1,
-	{file: "restore.go", fn: "Controller.runRestoreCommand"}:          1,
-	{file: "units.go", fn: "Controller.surplusUnits"}:                 3,
-}
+var legacyFailureCallBaseline = map[legacyCallSite]int{}
 
 func TestControllerFailuresUseFailureConstructor(t *testing.T) {
 	loaded, err := packages.Load(&packages.Config{Mode: packages.NeedName | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports}, "kedgr/internal/deploy")
