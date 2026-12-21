@@ -278,7 +278,7 @@ func TestManagedUptimeMountPolicy(t *testing.T) {
 		f := &uptimeRuntimeEngine{runtimeEngine: runtimeEngine{engineAndHost: &boundFake{}, spec: uptimeRuntimeSpec("old", `["CMD","/.kedgr/kedgr","probe","uptime","20s"]`, `,"Mounts":[`+probeBindJSON+`]`)}}
 		c := &Controller{Engine: f, Hosts: hostOf(f), Environment: "test"}
 		_, err := c.Plan(context.Background(), Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Adopt: true, App: "web", Manifest: m}})
-		if err == nil || err.Error() != string(errAdoptHostMount) || f.taskReads != 0 || f.updates != 0 || f.execs != 0 {
+		if err == nil || err.Error() != errAdoptHostMount.Text() || f.taskReads != 0 || f.updates != 0 || f.execs != 0 {
 			t.Fatalf("adoption returned %v, task reads %d, updates %d, execs %d", err, f.taskReads, f.updates, f.execs)
 		}
 	})

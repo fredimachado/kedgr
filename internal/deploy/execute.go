@@ -82,10 +82,7 @@ func (c *Controller) execute(ctx context.Context, op state.Operation, actor Acto
 	case req.Kind == "rollback":
 		resolved, err := c.rollbackRequest(ctx, req)
 		if err != nil {
-			outcome = failedAt(stepRollbackRelease, "rollback release unavailable")
-			if errors.Is(err, errReleaseRetired) {
-				outcome.Err = string(errReleaseRetired)
-			}
+			outcome = failureAt(stepRollbackRelease, refusalOr(err, reason.Fixed(reason.RollbackNoEarlierRelease)))
 			break
 		}
 		resolved.Kind = "deploy"
@@ -170,14 +167,10 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 	stopCheck()
 	if err != nil {
 		c.recordPreflight(ctx, op.ID, "deployment plan", err)
-		if req.Adopt {
-			applyAdoptionRefusal(&outcome, stepDeployPlan, err)
-			return
-		}
-		// Unmigrated planning refusals (network names, placement, role mode) stay on the
-		// transitional path until parts 2–3 convert their producers.
+		// Unmigrated planning refusals (network names, placement) stay on the
+		// transitional path until part 3 converts their producers.
 		var refusal Refusal
-		if errors.As(err, &refusal) && (networkNameMessage.MatchString(string(refusal)) || placementRefusal(refusal) || modeRefusal(err) != "") {
+		if errors.As(err, &refusal) && (networkNameMessage.MatchString(string(refusal)) || placementRefusal(refusal)) {
 			outcome = failedAt(stepDeployPlan, string(refusal))
 			return
 		}
@@ -252,18 +245,18 @@ func (c *Controller) boundServiceGone(ctx context.Context, b state.Binding, name
 
 // ensureImage inspects a pinned image on every server that may run what is placed by wheres, and pulls it once where the
 // server does not hold it.
-func (c *Controller) ensureImage(ctx context.Context, p preparedPlan, wheres []manifest.Where) (engine.Image, string, error) {
+func (c *Controller) ensureImage(ctx context.Context, p preparedPlan, wheres []manifest.Where) (engine.Image, reason.Reason, error) {
 	return c.ensureReference(ctx, p.Image, p.Auth, wheres)
 }
 
 // ensureHandoffReference is ensureReference for a move's pull and start, which must know the image is held: an inspect
 // counts only with an image ID, and Docker's {} decodes to none (review S4-F8). An ordinary deploy keeps ensureReference's
 // answer, which carries on with the reference it prepared (S4-F9).
-func (c *Controller) ensureHandoffReference(ctx context.Context, ref string, auth *engine.RegistryAuth) (engine.Image, string, error) {
+func (c *Controller) ensureHandoffReference(ctx context.Context, ref string, auth *engine.RegistryAuth) (engine.Image, reason.Reason, error) {
 	// A move runs on a cluster of one server (plan section 2.7), whose image host is the agent's.
 	img, failure, err := c.ensureReference(ctx, ref, auth, []manifest.Where{manifest.Anywhere{}})
 	if err == nil && img.ID == "" {
-		return engine.Image{}, "image inspection failed", errors.New("image inspection failed")
+		return engine.Image{}, reason.Fixed(reason.ImageInspectionFailed), errors.New("image inspection failed")
 	}
 	return img, failure, err
 }
@@ -273,19 +266,17 @@ func (c *Controller) ensureHandoffReference(ctx context.Context, ref string, aut
 // refuses with its 4b text and nothing is pulled. A pulled image is recorded as acquired under the server's node ID. The
 // image returned is the first server's; a pinned reference is the same image on each. Every other server must show the
 // image ID it holds: an inspect that answers {} is pulled there, and must show one after the pull (r1 F4). The first
-// server keeps the answer it has always had, an ordinary deploy carrying on with an incomplete one (S4-F9). The string is
-// the fixed text of a failure.
-func (c *Controller) ensureReference(ctx context.Context, ref string, auth *engine.RegistryAuth, wheres []manifest.Where) (engine.Image, string, error) {
+// server keeps the answer it has always had, an ordinary deploy carrying on with an incomplete one (S4-F9).
+func (c *Controller) ensureReference(ctx context.Context, ref string, auth *engine.RegistryAuth, wheres []manifest.Where) (engine.Image, reason.Reason, error) {
 	if c.hosts() == nil {
-		return engine.Image{}, errHostsUnavailable.Error(), errHostsUnavailable
+		return engine.Image{}, reason.Fixed(reason.DockerUnavailable), errHostsUnavailable
 	}
 	hosts, err := c.imageHosts(ctx, wheres)
 	if err != nil {
-		var r Refusal
-		if errors.As(err, &r) && placementRefusal(r) {
-			return engine.Image{}, string(r), err
+		if r, ok := reason.From(err); ok {
+			return engine.Image{}, r, err
 		}
-		return engine.Image{}, string(errPlacementCheck), err
+		return engine.Image{}, reason.Fixed(reason.PlacementCheckFailed), err
 	}
 	var first engine.Image
 	for i, ih := range hosts {
@@ -297,20 +288,20 @@ func (c *Controller) ensureReference(ctx context.Context, ref string, auth *engi
 			first = img
 		}
 	}
-	return first, "", nil
+	return first, reason.Reason{}, nil
 }
 
 // ensureOn is ensureReference on one server. With needID, an inspect without an image ID does not show the image held, so
 // the server pulls it.
-func (c *Controller) ensureOn(ctx context.Context, ih pullTarget, ref string, auth *engine.RegistryAuth, needID bool) (engine.Image, string, error) {
+func (c *Controller) ensureOn(ctx context.Context, ih pullTarget, ref string, auth *engine.RegistryAuth, needID bool) (engine.Image, reason.Reason, error) {
 	h := ih.Host
 	img, err := h.InspectImage(ctx, ref)
 	if err == nil && (img.ID != "" || !needID) {
-		return img, "", nil
+		return img, reason.Reason{}, nil
 	}
 	var status *engine.StatusError
 	if err != nil && (!errors.As(err, &status) || status.Code != 404) {
-		return img, "image inspection failed", err
+		return img, reason.Fixed(reason.ImageInspectionFailed), err
 	}
 	waitCtx, stop := interruptible(ctx)
 	pullCtx, cancel := context.WithTimeout(waitCtx, 2*time.Minute)
@@ -318,16 +309,16 @@ func (c *Controller) ensureOn(ctx context.Context, ih pullTarget, ref string, au
 	cancel()
 	stop()
 	if err != nil {
-		return img, "image pull failed", err
+		return img, reason.Fixed(reason.ImagePullFailed), err
 	}
 	img, err = h.InspectImage(ctx, ref)
 	if err != nil || img.ID == "" {
-		return engine.Image{}, "image inspection failed", errors.New("image inspection failed")
+		return engine.Image{}, reason.Fixed(reason.ImageInspectionFailed), errors.New("image inspection failed")
 	}
 	if err = c.Store.RecordImageAcquired(ctx, ih.node, ref, img.ID); err != nil {
-		return img, "image provenance recording failed", err
+		return img, reason.Fixed(reason.ImageProvenanceFailed), err
 	}
-	return img, "", nil
+	return img, reason.Reason{}, nil
 }
 
 const (

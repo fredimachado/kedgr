@@ -13,6 +13,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
+	"kedgr/internal/reason"
 	"kedgr/internal/session"
 )
 
@@ -242,6 +243,9 @@ func (c *Controller) OpenSession(ctx context.Context, actor Actor, req session.R
 
 // publicOr is err when it is a refusal, which says what to do, and otherwise the refusal fallback.
 func publicOr(err error, fallback Refusal) error {
+	if r, ok := reason.From(err); ok {
+		return r
+	}
 	var r Refusal
 	if errors.As(err, &r) {
 		return r

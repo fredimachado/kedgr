@@ -10,6 +10,55 @@ const (
 	ImageResolutionMissing Code = "registry.image_resolution_missing"
 	ImageResolutionTimeout Code = "registry.image_resolution_timeout"
 	ImageResolutionFailed  Code = "registry.image_resolution_failed"
+	PlacementCheckFailed   Code = "placement.check_failed"
+
+	// Adoption fixed refusals.
+	AdoptServiceName       Code = "adoption.service_name"
+	AdoptBindingConflict   Code = "adoption.binding_conflict"
+	AdoptGlobalService     Code = "adoption.global_service"
+	AdoptZeroReplicas      Code = "adoption.zero_replicas"
+	AdoptRunningImage      Code = "adoption.running_image"
+	AdoptDifferentDigests  Code = "adoption.different_digests"
+	AdoptHealth            Code = "adoption.health"
+	AdoptPublishedPorts    Code = "adoption.published_ports"
+	AdoptHostMount         Code = "adoption.host_mount"
+	AdoptRuntime           Code = "adoption.runtime"
+	AdoptContainerSettings Code = "adoption.container_settings"
+	AdoptNetwork           Code = "adoption.network"
+	AdoptVolumeMismatch    Code = "adoption.volume_mismatch"
+	AdoptNotHealthy        Code = "adoption.not_healthy"
+	AdoptSelector          Code = "adoption.selector"
+	AdoptRoleMode          Code = "adoption.role_mode"
+
+	// Role mode and bound service refusals.
+	RoleModeSwitch          Code = "deploy.role_mode_switch"
+	BoundServiceUnavailable Code = "deploy.bound_service_unavailable"
+
+	// Schema revert and recovery resolution refusals.
+	RollbackNoMigration        Code = "rollback.no_migration"
+	RollbackSourceMissing      Code = "rollback.source_missing"
+	RollbackNoRevertCommand    Code = "rollback.no_revert_command"
+	RollbackSourceImage        Code = "rollback.source_image"
+	RollbackSourceNotPinned    Code = "rollback.source_not_pinned"
+	RollbackTargetMissing      Code = "rollback.target_missing"
+	RollbackNoEarlierRelease   Code = "rollback.no_earlier_release"
+	RollbackRevertCompose      Code = "rollback.revert_compose"
+	RollbackNewerRelease       Code = "rollback.newer_release"
+	RollbackBadRevertCommand   Code = "rollback.bad_revert_command"
+	RollbackAdminRequired      Code = "rollback.admin_required"
+	RecoveryNotWaiting         Code = "operation.not_recovering"
+	RecoveryResolveAdmin       Code = "operation.resolve_admin"
+	SchemaRevertUnavailable    Code = "rollback.schema_revert_unavailable"
+	SchemaRevertFailed         Code = "rollback.schema_revert_failed"
+	SchemaRevertTargetMismatch Code = "rollback.schema_revert_target_mismatch"
+
+	// Image, host, and adoption preflight/barrier categories.
+	ImageInspectionFailed      Code = "image.inspection_failed"
+	ImagePullFailed            Code = "image.pull_failed"
+	ImageProvenanceFailed      Code = "image.provenance_failed"
+	DockerUnavailable          Code = "engine.docker_unavailable"
+	AdoptionPreflightFailed    Code = "adoption.preflight_failed"
+	AdoptionBarrierUnavailable Code = "adoption.barrier_unavailable"
 
 	// Failure step explanations (one stable code per deploy.failureStep).
 	DeployVersion            Code = "deploy.version"
@@ -216,6 +265,7 @@ const (
 	WorkloadSecretManagedCredential Code = "workload.secret_managed_credential"
 	WorkloadSecretRegistryPassword  Code = "workload.secret_registry_password"
 	RoleHealthMissing               Code = "deploy.role_health_missing"
+	AdoptVolumeChange               Code = "adoption.volume_change"
 	RunTimedOut                     Code = "run.timeout"
 	RolloutTaskExited               Code = "rollout.task_exited"
 )
@@ -241,6 +291,51 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: ImageResolutionMissing, text: "image resolution failed: image tag not found", kind: actionable},
 	{code: ImageResolutionTimeout, text: "image resolution failed: timeout", kind: actionable},
 	{code: ImageResolutionFailed, text: "image resolution failed: check failed", kind: actionable},
+	{code: PlacementCheckFailed, text: "placement check failed", kind: actionable},
+
+	{code: AdoptServiceName, text: "adoption requires a service name for every role", kind: actionable},
+	{code: AdoptBindingConflict, text: "service is already bound to another app or role", kind: actionable},
+	{code: AdoptGlobalService, text: "cannot adopt a global service; adopt a replicated service", advice: "adopt a replicated service", kind: actionable},
+	{code: AdoptZeroReplicas, text: "cannot adopt a service scaled to zero; scale it up before adopting", advice: "scale it up before adopting", kind: actionable},
+	{code: AdoptRunningImage, text: "running image must be a pinned digest from the configured repository", kind: actionable},
+	{code: AdoptDifferentDigests, text: "roles run different image digests", kind: actionable},
+	{code: AdoptHealth, text: "adoption requires a health check: declare health on the role (adoption ignores image HEALTHCHECK)", advice: "declare health on the role (adoption ignores image HEALTHCHECK)", kind: actionable},
+	{code: AdoptPublishedPorts, text: "cannot adopt a service with published ports; remove its published ports before adopting", advice: "remove its published ports before adopting", kind: actionable},
+	{code: AdoptHostMount, text: "cannot adopt a service with host or non-volume mounts; use named Docker volumes instead", advice: "use named Docker volumes instead", kind: actionable},
+	{code: AdoptRuntime, text: "cannot adopt a service with an unsupported runtime or container isolation", kind: actionable},
+	{code: AdoptContainerSettings, text: "cannot adopt a service with unsafe or unsupported container settings", kind: actionable},
+	{code: AdoptNetwork, text: "cannot adopt a service unless it is attached only to the environment overlay network", kind: actionable},
+	{code: AdoptVolumeMismatch, text: "adoption would change a volume; align the manifest first", advice: "align the manifest first", kind: actionable},
+	{code: AdoptNotHealthy, text: "adoption service is not healthy", kind: actionable},
+	{code: AdoptSelector, text: "adoption selector must match the running digest", kind: actionable},
+	{code: AdoptRoleMode, text: "the service to adopt runs a fixed replica count; set replicas in place of every_server to adopt it", advice: "set replicas in place of every_server to adopt it", kind: actionable},
+
+	{code: RoleModeSwitch, text: "a role cannot switch between every_server and replicas in place; remove the app with kedgr remove, then deploy it again", advice: "remove the app with kedgr remove, then deploy it again", kind: actionable},
+	{code: BoundServiceUnavailable, text: "bound service unavailable", kind: category},
+
+	{code: RollbackNoMigration, text: "no recorded migration to revert", kind: actionable},
+	{code: RollbackSourceMissing, text: "migration source unavailable", kind: category},
+	{code: RollbackNoRevertCommand, text: "schema revert command unavailable", kind: actionable},
+	{code: RollbackSourceImage, text: "source image unavailable", kind: category},
+	{code: RollbackSourceNotPinned, text: "source image is not pinned", kind: actionable},
+	{code: RollbackTargetMissing, text: "schema revert target unavailable", kind: category},
+	{code: RollbackNoEarlierRelease, text: "rollback release unavailable", kind: category},
+	{code: RollbackRevertCompose, text: "schema revert cannot roll back to a Compose release", kind: actionable},
+	{code: RollbackNewerRelease, text: "a newer release followed the migration; use --to", advice: "use --to", kind: actionable},
+	{code: RollbackBadRevertCommand, text: "invalid schema revert command", kind: actionable},
+	{code: RollbackAdminRequired, text: "schema revert requires administrator access", kind: actionable},
+	{code: RecoveryNotWaiting, text: "operation is not waiting for recovery", kind: actionable},
+	{code: RecoveryResolveAdmin, text: "resolving recovery requires administrator access", kind: actionable},
+	{code: SchemaRevertUnavailable, text: "schema revert unavailable", kind: category},
+	{code: SchemaRevertFailed, text: "schema revert failed", kind: category},
+	{code: SchemaRevertTargetMismatch, text: "schema revert did not reach target", kind: category},
+
+	{code: ImageInspectionFailed, text: "image inspection failed", kind: category},
+	{code: ImagePullFailed, text: "image pull failed", kind: category},
+	{code: ImageProvenanceFailed, text: "image provenance recording failed", kind: category},
+	{code: DockerUnavailable, text: "Docker unavailable", kind: category},
+	{code: AdoptionPreflightFailed, text: "adoption preflight failed", kind: category},
+	{code: AdoptionBarrierUnavailable, text: "verification barrier unavailable", kind: category, private: true},
 
 	{code: DeployVersion, text: "deploy failed before the rollout: version selection", kind: category, step: true},
 	{code: DeployStateful, text: "deploy failed before the rollout: stateful designation", kind: category, step: true},
@@ -449,6 +544,7 @@ var parameterisedByCode = map[Code]paramSpec{
 	WorkloadSecretManagedCredential: {kind: actionable},
 	WorkloadSecretRegistryPassword:  {kind: actionable},
 	RoleHealthMissing:               {kind: actionable, allowsAdvice: true},
+	AdoptVolumeChange:               {kind: actionable, allowsAdvice: true},
 	RunTimedOut:                     {kind: actionable},
 	RolloutTaskExited:               {kind: evidence},
 }

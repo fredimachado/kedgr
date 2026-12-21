@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -722,9 +723,8 @@ func TestAdoptionModeRefusals(t *testing.T) {
 				before := f.snapshot(t, "api")
 
 				_, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Adopt: true, Manifest: m, DryRun: true}})
-				var refusal Refusal
-				if !errors.As(err, &refusal) || string(refusal) != wantGlobal {
-					t.Fatalf("Plan adopt live global (%s) err = %v, want Refusal %q", tc.name, err, wantGlobal)
+				if r, ok := reason.From(err); !ok || r != errAdoptGlobalService || r.Text() != wantGlobal {
+					t.Fatalf("Plan adopt live global (%s) err = %v, want typed reason %q", tc.name, err, wantGlobal)
 				}
 				op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "adopt-global", Kind: "deploy", App: "api", Adopt: true, Manifest: m}})
 				if op.State != "failed" || op.Err != wantGlobal || op.Reason != wantGlobal {

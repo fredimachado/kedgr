@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -143,12 +144,14 @@ func seedFailureProbe(t *testing.T, c *Controller, req Request, bindings []state
 
 func TestFailedImageOperationHasReason(t *testing.T) {
 	for _, tc := range []struct {
-		name, want string
-		setup      func(*testing.T, *Controller, *failureReasonEngine, *Request)
+		name, want     string
+		wantCatCode    reason.Code
+		wantReasonCode reason.Code
+		setup          func(*testing.T, *Controller, *failureReasonEngine, *Request)
 	}{
-		{"keep version resolution", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.KeepVersion = true }},
-		{"rollback release", "rollback release unavailable", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.Kind = "rollback" }},
-		{"stateful designation", statefulDropBlocker("web"), func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"keep version resolution", "deployment preflight failed", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.KeepVersion = true }},
+		{"rollback release", "rollback release unavailable", reason.RollbackNoEarlierRelease, reason.RollbackRelease, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.Kind = "rollback" }},
+		{"stateful designation", statefulDropBlocker("web"), "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			old := failureProbeRequest()
 			app := old.Manifest.Apps["web"]
 			app.Kind = "compose"
@@ -156,38 +159,38 @@ func TestFailedImageOperationHasReason(t *testing.T) {
 			old.Manifest.Apps["web"] = app
 			seedFailureProbe(t, c, old, nil)
 		}},
-		{"deployment plan", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { f.failNetwork = 1 }},
-		{"name reservation", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"deployment plan", "deployment preflight failed", reason.DeployPreflightFailed, reason.DeployPlan, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { f.failNetwork = 1 }},
+		{"name reservation", "deployment preflight failed", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) {
 				return nil, errors.New("private reservation detail")
 			}
 		}},
-		{"execution network", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { f.failNetwork = 2 }},
-		{"execution log driver", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"execution network", "deployment preflight failed", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { f.failNetwork = 2 }},
+		{"execution log driver", "deployment preflight failed", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			f.logErr = errors.New("private daemon detail")
 		}},
-		{"image inspection", "image inspection failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"image inspection", "image inspection failed", reason.ImageInspectionFailed, reason.DeployImageInspect, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			f.imageErr = errors.New("private image detail")
 		}},
-		{"image pull", "image pull failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"image pull", "image pull failed", reason.ImagePullFailed, reason.DeployImagePull, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			f.imageErr = &engine.StatusError{Code: 404}
 			f.pullErr = errors.New("private pull detail")
 		}},
-		{"image inspection after pull", "image inspection failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"image inspection after pull", "image inspection failed", reason.ImageInspectionFailed, reason.DeployImageInspect, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			f.imageErr = &engine.StatusError{Code: 404}
 		}},
-		{"role health specification", "role web/web has no health check; set health on the role or add a HEALTHCHECK to its image", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"role health specification", "role web/web has no health check; set health on the role or add a HEALTHCHECK to its image", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			app := req.Manifest.Apps["web"]
 			app.Roles["web"] = manifest.Role{}
 			req.Manifest.Apps["web"] = app
 		}},
-		{"unbound service name", "service name is unavailable", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"unbound service name", "service name is unavailable", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			f.serviceErr = errors.New("private service detail")
 		}},
-		{"adoption plan", "deployment preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"adoption plan", "deployment preflight failed", reason.DeployPreflightFailed, reason.DeployPlan, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			*req = adoptionRequest(adoptionRole())
 		}},
-		{"adoption recheck", "adoption preflight failed", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"adoption recheck", "adoption preflight failed", reason.AdoptionPreflightFailed, reason.AdoptionRecheck, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			*req = adoptionRequest(adoptionRole())
 			f.spec = adoptedService(t, adoptionRole(), "json-file")
 			f.failNetwork = 2
@@ -198,7 +201,11 @@ func TestFailedImageOperationHasReason(t *testing.T) {
 			c := &Controller{Engine: f, Hosts: hostOf(f), Store: openStore(t), Environment: "test", rolloutHold: zeroTestRolloutHold()}
 			req := failureProbeRequest()
 			tc.setup(t, c, f, &req)
-			requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), tc.want)
+			got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+			requireFailureReason(t, c, got, tc.want)
+			if tc.wantCatCode != "" && (got.Public.Category().Code() != tc.wantCatCode || got.Public.Reason().Code() != tc.wantReasonCode) {
+				t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), tc.wantCatCode, tc.wantReasonCode)
+			}
 		})
 	}
 }
@@ -502,7 +509,11 @@ func TestFailedAdoptionBarrierHasReason(t *testing.T) {
 	c := p.ctrl
 	c.barrierWrite = func(context.Context, string, state.Intent) error { return errors.New("private barrier detail") }
 	req := Request{DeployRequest: api.DeployRequest{App: "api", Adopt: true, Manifest: m}}
-	requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), "verification barrier unavailable")
+	got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+	requireFailureReason(t, c, got, "verification barrier unavailable")
+	if got.Public.Category().Code() != reason.AdoptionBarrierUnavailable || got.Public.Reason().Code() != reason.AdoptionBarrier {
+		t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.AdoptionBarrierUnavailable, reason.AdoptionBarrier)
+	}
 }
 
 func TestFailedRemoteVolumeHasReason(t *testing.T) {
@@ -545,21 +556,31 @@ func TestFailedSurplusRemovalHasReason(t *testing.T) {
 }
 
 func TestFailedSchemaRevertHasReason(t *testing.T) {
-	for _, fault := range []string{"target mismatch", "command preparation"} {
-		t.Run(fault, func(t *testing.T) {
+	for _, tc := range []struct {
+		fault          string
+		want           string
+		wantCatCode    reason.Code
+		wantReasonCode reason.Code
+	}{
+		{"target mismatch", "schema revert did not reach target", reason.SchemaRevertTargetMismatch, reason.RollbackTarget},
+		{"command preparation", "schema revert failed", reason.SchemaRevertFailed, reason.RollbackCommand},
+	} {
+		t.Run(tc.fault, func(t *testing.T) {
 			s := openStore(t)
 			seedDeploy(t, s, "old", "", state.Outcome{State: "succeeded", Release: releaseOf(oldImage)})
 			seedDeploy(t, s, "bad", newImage, state.Outcome{State: "failed", Err: "pre-deploy command failed", SchemaBefore: "v1", SchemaAfter: "v2"})
 			op := admitRevert(t, s)
 			f := newRevertFake(s, op.ID, []int{0, 0, 0}, "v2", "v3")
 			c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test"}
-			want := "schema revert did not reach target"
-			if fault == "command preparation" {
+			if tc.fault == "command preparation" {
 				c.Hosts = hostOf(f.positiveEngine)
-				want = "schema revert failed"
 			}
 			c.execute(context.Background(), op, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "app", RevertSchema: true}})
-			requireFailureReason(t, c, waitOperation(t, c, op.ID), want)
+			got := waitOperation(t, c, op.ID)
+			requireFailureReason(t, c, got, tc.want)
+			if got.Public.Category().Code() != tc.wantCatCode || got.Public.Reason().Code() != tc.wantReasonCode {
+				t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), tc.wantCatCode, tc.wantReasonCode)
+			}
 		})
 	}
 }

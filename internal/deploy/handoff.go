@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 
@@ -473,8 +474,8 @@ func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outc
 				return failedAt(stepPullCredentials, string(errPullImage))
 			}
 			if _, failure, err := c.ensureHandoffReference(ctx, ref, auth); err != nil {
-				logctx.From(ctx, c.Log).WarnContext(ctx, "handoff image unavailable", "failure", failure)
-				return failedAt(stepPullImage, string(errPullImage))
+				logctx.From(ctx, c.Log).WarnContext(ctx, "handoff image unavailable", "failure", failure.Text())
+				return failureAt(stepPullImage, reason.Fixed(reason.ImagePullFailed))
 			}
 		}
 		if err := c.Store.MarkPulled(ctx, req.move, a.Name); err != nil {
@@ -723,7 +724,7 @@ func (c *Controller) ensureHandoffImages(ctx context.Context, req Request) error
 			return errPullImage
 		}
 		if _, failure, err := c.ensureHandoffReference(ctx, ref, auth); err != nil {
-			logctx.From(ctx, c.Log).WarnContext(ctx, "handoff image unavailable", "failure", failure)
+			logctx.From(ctx, c.Log).WarnContext(ctx, "handoff image unavailable", "failure", failure.Text())
 			return errPullImage
 		}
 	}

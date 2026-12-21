@@ -1222,7 +1222,7 @@ func TestAdoptionRefusesPerServer(t *testing.T) {
 	f.bound.add("existing-id", replicatedSpec)
 	before := f.snapshot(t, "api")
 
-	if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Adopt: true, Manifest: *m, DryRun: true}}); err == nil || err.Error() != string(errAdoptRoleMode) {
+	if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Adopt: true, Manifest: *m, DryRun: true}}); err == nil || err.Error() != errAdoptRoleMode.Text() {
 		t.Fatalf("Plan adopt err = %v, want %q", err, errAdoptRoleMode)
 	}
 	f.assertUnchanged(t, "api", "", before)
@@ -1234,7 +1234,7 @@ func TestAdoptionRefusesPerServer(t *testing.T) {
 		App:       "api",
 		Manifest:  *m,
 	}})
-	if got.State != "failed" || got.Err != string(errAdoptRoleMode) {
+	if got.State != "failed" || got.Err != errAdoptRoleMode.Text() {
 		t.Fatalf("adopt state=%s err=%q, want failed with %q", got.State, got.Err, errAdoptRoleMode)
 	}
 	f.assertUnchanged(t, "api", got.ID, before)

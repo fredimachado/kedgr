@@ -10,49 +10,26 @@ import (
 
 	"github.com/distribution/reference"
 	"kedgr/internal/manifest"
-	"kedgr/internal/state"
+	"kedgr/internal/reason"
 )
 
-const (
-	errAdoptServiceName       Refusal = "adoption requires a service name for every role"
-	errAdoptBindingConflict   Refusal = "service is already bound to another app or role"
-	errAdoptGlobalService     Refusal = "cannot adopt a global service; adopt a replicated service"
-	errAdoptZeroReplicas      Refusal = "cannot adopt a service scaled to zero; scale it up before adopting"
-	errAdoptRunningImage      Refusal = "running image must be a pinned digest from the configured repository"
-	errAdoptDifferentDigests  Refusal = "roles run different image digests"
-	errAdoptHealth            Refusal = "adoption requires a health check: declare health on the role (adoption ignores image HEALTHCHECK)"
-	errAdoptPublishedPorts    Refusal = "cannot adopt a service with published ports; remove its published ports before adopting"
-	errAdoptHostMount         Refusal = "cannot adopt a service with host or non-volume mounts; use named Docker volumes instead"
-	errAdoptRuntime           Refusal = "cannot adopt a service with an unsupported runtime or container isolation"
-	errAdoptContainerSettings Refusal = "cannot adopt a service with unsafe or unsupported container settings"
-	errAdoptNetwork           Refusal = "cannot adopt a service unless it is attached only to the environment overlay network"
-	errAdoptVolumeMismatch    Refusal = "adoption would change a volume; align the manifest first"
-	errAdoptNotHealthy        Refusal = "adoption service is not healthy"
-	errAdoptSelector          Refusal = "adoption selector must match the running digest"
+var (
+	errAdoptServiceName       = reason.Fixed(reason.AdoptServiceName)
+	errAdoptBindingConflict   = reason.Fixed(reason.AdoptBindingConflict)
+	errAdoptGlobalService     = reason.Fixed(reason.AdoptGlobalService)
+	errAdoptZeroReplicas      = reason.Fixed(reason.AdoptZeroReplicas)
+	errAdoptRunningImage      = reason.Fixed(reason.AdoptRunningImage)
+	errAdoptDifferentDigests  = reason.Fixed(reason.AdoptDifferentDigests)
+	errAdoptHealth            = reason.Fixed(reason.AdoptHealth)
+	errAdoptPublishedPorts    = reason.Fixed(reason.AdoptPublishedPorts)
+	errAdoptHostMount         = reason.Fixed(reason.AdoptHostMount)
+	errAdoptRuntime           = reason.Fixed(reason.AdoptRuntime)
+	errAdoptContainerSettings = reason.Fixed(reason.AdoptContainerSettings)
+	errAdoptNetwork           = reason.Fixed(reason.AdoptNetwork)
+	errAdoptVolumeMismatch    = reason.Fixed(reason.AdoptVolumeMismatch)
+	errAdoptNotHealthy        = reason.Fixed(reason.AdoptNotHealthy)
+	errAdoptSelector          = reason.Fixed(reason.AdoptSelector)
 )
-
-// adoptionRefusal reports whether r is a fixed adoption refusal safe to show to API clients.
-func adoptionRefusal(r Refusal) bool {
-	switch r {
-	case errAdoptServiceName, errAdoptBindingConflict, errAdoptGlobalService, errAdoptZeroReplicas,
-		errAdoptRunningImage, errAdoptDifferentDigests, errAdoptHealth, errAdoptPublishedPorts,
-		errAdoptHostMount, errAdoptRuntime, errAdoptContainerSettings, errAdoptNetwork,
-		errAdoptVolumeMismatch, errAdoptNotHealthy, errAdoptSelector:
-		return true
-	}
-	return false
-}
-
-// applyAdoptionRefusal finishes a preflight failure through the shared reason selector.
-func applyAdoptionRefusal(outcome *state.Outcome, step failureStep, err error) bool {
-	var refusal Refusal
-	public := errors.As(err, &refusal) && PublicMessage(string(refusal))
-	if public {
-		outcome.Err = string(refusal)
-	}
-	*outcome = failedAt(step, outcome.Err)
-	return public
-}
 
 // sameDigestImage reports whether a and b name the same repository and digest, ignoring any tag carried alongside the digest.
 func sameDigestImage(a, b reference.Canonical) bool {

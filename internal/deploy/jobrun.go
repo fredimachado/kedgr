@@ -12,6 +12,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 )
 
 // composeJobEngine is what a command of a Compose app needs of Docker: the containers of its project, and an exec that keeps
@@ -65,6 +66,9 @@ func (c *Controller) runImageCommand(ctx context.Context, kind, name, id string,
 	streamed := st != jobs.Streams{}
 	t, p, reserved, err := c.prepareRun(ctx, Request{DeployRequest: api.DeployRequest{App: job.App, Role: job.Role, Command: job.Command, Timeout: job.Timeout}})
 	if err != nil {
+		if r, ok := reason.From(err); ok {
+			return jobs.Outcome{Detail: r.Text()}, nil
+		}
 		var r Refusal
 		if errors.As(err, &r) {
 			return jobs.Outcome{Detail: string(r)}, nil

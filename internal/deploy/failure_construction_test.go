@@ -198,7 +198,6 @@ func checkLegacyFailureBaseline(fset *token.FileSet, got map[legacyCallSite]int,
 // by file and enclosing function. Subsequent slices shrink this table until slice 7 deletes the
 // transitional constructors.
 var legacyFailureCallBaseline = map[legacyCallSite]int{
-	{file: "adopt.go", fn: "applyAdoptionRefusal"}:                      1,
 	{file: "cancel.go", fn: "conclude"}:                                 1,
 	{file: "compose.go", fn: "Controller.runCompose"}:                   1,
 	{file: "compose.go", fn: "failedWith"}:                              2,
@@ -207,17 +206,17 @@ var legacyFailureCallBaseline = map[legacyCallSite]int{
 	{file: "controller.go", fn: "Controller.recoverBarrier"}:            1,
 	{file: "destroy.go", fn: "Controller.removeContainersAndImages"}:    4,
 	{file: "destroy.go", fn: "Controller.runDestroy"}:                   3,
-	{file: "execute.go", fn: "Controller.execute"}:                      3,
+	{file: "execute.go", fn: "Controller.execute"}:                      2,
 	{file: "execute.go", fn: "Controller.runDeploy"}:                    3,
 	{file: "execute_phases.go", fn: "Controller.ensureDeployVolumes"}:   1,
 	{file: "execute_phases.go", fn: "Controller.finishDeployRelease"}:   3,
 	{file: "execute_phases.go", fn: "Controller.planRoleWork"}:          20,
 	{file: "execute_phases.go", fn: "Controller.prepareDeployRoles"}:    9,
 	{file: "execute_phases.go", fn: "Controller.rollDeployRoles"}:       1,
-	{file: "execute_phases.go", fn: "Controller.runAdoption"}:           6,
+	{file: "execute_phases.go", fn: "Controller.runAdoption"}:           4,
 	{file: "execute_phases.go", fn: "Controller.runDeployPre"}:          3,
 	{file: "execute_phases.go", fn: "Controller.unwindDeploy"}:          1,
-	{file: "handoff.go", fn: "Controller.runHandoffPull"}:               7,
+	{file: "handoff.go", fn: "Controller.runHandoffPull"}:               6,
 	{file: "handoff.go", fn: "Controller.runPark"}:                      7,
 	{file: "ingress_ops.go", fn: "Controller.runIngress"}:               4,
 	{file: "ingress_ops.go", fn: "Controller.runIngressRemoval"}:        1,
@@ -232,7 +231,7 @@ var legacyFailureCallBaseline = map[legacyCallSite]int{
 	{file: "restore.go", fn: "Controller.runRestore"}:                   7,
 	{file: "restore.go", fn: "Controller.runRestoreCommand"}:            5,
 	{file: "run.go", fn: "Controller.runRun"}:                           8,
-	{file: "schema_revert.go", fn: "Controller.runSchemaRevert"}:        14,
+	{file: "schema_revert.go", fn: "Controller.runSchemaRevert"}:        7,
 	{file: "units.go", fn: "Controller.surplusUnits"}:                   3,
 }
 

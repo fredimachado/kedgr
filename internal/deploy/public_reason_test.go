@@ -221,3 +221,116 @@ func TestPlanningRefusalReachesOperationAndHistory(t *testing.T) {
 		}
 	})
 }
+
+func TestAdoptionAndSchemaRevertDefinitionsAreStableAndBounded(t *testing.T) {
+	cases := []struct {
+		name string
+		r    reason.Reason
+		want string
+	}{
+		{"adopt service name", errAdoptServiceName, "adoption requires a service name for every role"},
+		{"adopt binding conflict", errAdoptBindingConflict, "service is already bound to another app or role"},
+		{"adopt global service", errAdoptGlobalService, "cannot adopt a global service; adopt a replicated service"},
+		{"adopt zero replicas", errAdoptZeroReplicas, "cannot adopt a service scaled to zero; scale it up before adopting"},
+		{"adopt running image", errAdoptRunningImage, "running image must be a pinned digest from the configured repository"},
+		{"adopt different digests", errAdoptDifferentDigests, "roles run different image digests"},
+		{"adopt health", errAdoptHealth, "adoption requires a health check: declare health on the role (adoption ignores image HEALTHCHECK)"},
+		{"adopt published ports", errAdoptPublishedPorts, "cannot adopt a service with published ports; remove its published ports before adopting"},
+		{"adopt host mount", errAdoptHostMount, "cannot adopt a service with host or non-volume mounts; use named Docker volumes instead"},
+		{"adopt runtime", errAdoptRuntime, "cannot adopt a service with an unsupported runtime or container isolation"},
+		{"adopt container settings", errAdoptContainerSettings, "cannot adopt a service with unsafe or unsupported container settings"},
+		{"adopt network", errAdoptNetwork, "cannot adopt a service unless it is attached only to the environment overlay network"},
+		{"adopt volume mismatch", errAdoptVolumeMismatch, "adoption would change a volume; align the manifest first"},
+		{"adopt not healthy", errAdoptNotHealthy, "adoption service is not healthy"},
+		{"adopt selector", errAdoptSelector, "adoption selector must match the running digest"},
+		{"adopt role mode", errAdoptRoleMode, "the service to adopt runs a fixed replica count; set replicas in place of every_server to adopt it"},
+		{"role mode switch", errRoleModeSwitch, "a role cannot switch between every_server and replicas in place; remove the app with kedgr remove, then deploy it again"},
+		{"bound service unavailable", errBoundService, "bound service unavailable"},
+
+		{"no migration", errNoMigration, "no recorded migration to revert"},
+		{"source missing", errSourceMissing, "migration source unavailable"},
+		{"no revert command", errNoRevertCommand, "schema revert command unavailable"},
+		{"source image", errSourceImage, "source image unavailable"},
+		{"source not pinned", errSourceNotPinned, "source image is not pinned"},
+		{"target missing", errTargetMissing, "schema revert target unavailable"},
+		{"no earlier release", errNoEarlierRelease, "rollback release unavailable"},
+		{"revert compose", errRevertCompose, "schema revert cannot roll back to a Compose release"},
+		{"release retired", errReleaseRetired, "rollback release is outside retained history; choose a release from kedgr history"},
+		{"newer release", errNewerRelease, "a newer release followed the migration; use --to"},
+		{"bad revert command", errBadRevertCommand, "invalid schema revert command"},
+		{"admin required", errAdminRequired, "schema revert requires administrator access"},
+		{"not recovering", errNotRecovering, "operation is not waiting for recovery"},
+		{"resolve admin", errResolveAdmin, "resolving recovery requires administrator access"},
+	}
+
+	seenCodes := make(map[reason.Code]string, len(cases))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.r.IsZero() {
+				t.Fatalf("reason is zero")
+			}
+			if tc.r.Text() != tc.want {
+				t.Fatalf("Text() = %q, want %q", tc.r.Text(), tc.want)
+			}
+			if !tc.r.FitsExplanation() {
+				t.Fatalf("Text() %q does not fit 300-byte explanation limit", tc.r.Text())
+			}
+			if prev, dup := seenCodes[tc.r.Code()]; dup {
+				t.Fatalf("duplicate code %q (already used by %q)", tc.r.Code(), prev)
+			}
+			seenCodes[tc.r.Code()] = tc.name
+			if !errors.Is(tc.r, tc.r) {
+				t.Fatalf("errors.Is(%q, self) = false", tc.r.Code())
+			}
+			if got, ok := reason.From(tc.r); !ok || got != tc.r {
+				t.Fatalf("reason.From = (%+v, %v), want %+v", got, ok, tc.r)
+			}
+		})
+	}
+
+	t.Run("adoption volume change constructor and fallback", func(t *testing.T) {
+		valid := reason.AdoptionVolumeChange("legacy_data")
+		if valid.Code() != reason.AdoptVolumeChange || valid.Text() != "adoption would change volume legacy_data; align the manifest first" || !valid.FitsExplanation() {
+			t.Fatalf("valid volume change = %+v", valid)
+		}
+		if prev, dup := seenCodes[valid.Code()]; dup {
+			t.Fatalf("volume change code %q collides with %q", valid.Code(), prev)
+		}
+		invalid := reason.AdoptionVolumeChange("../bad name")
+		if invalid != errAdoptVolumeMismatch || strings.Contains(invalid.Text(), "bad name") {
+			t.Fatalf("invalid volume change = %+v, want %+v", invalid, errAdoptVolumeMismatch)
+		}
+	})
+}
+
+func TestImageTupleKeepsDockerErrorSeparateAndMapsStepByCode(t *testing.T) {
+	const canary = "private-docker-socket-canary"
+	f := &failureReasonEngine{positiveEngine: &positiveEngine{}, imageErr: errors.New(canary)}
+	c := &Controller{Engine: f, Hosts: hostOf(f), Store: openStore(t), Environment: "test"}
+	_, gotReason, gotErr := c.ensureOn(t.Context(), pullTarget{nodeHost: nodeHost{Host: f}}, "ghcr.io/acme/web@sha256:"+strings.Repeat("a", 64), nil, false)
+	if gotErr == nil || !strings.Contains(gotErr.Error(), canary) {
+		t.Fatalf("expected raw Docker error in 3rd result, got %v", gotErr)
+	}
+	if gotReason.Code() != reason.ImageInspectionFailed || gotReason.Text() != "image inspection failed" || strings.Contains(gotReason.Text(), canary) {
+		t.Fatalf("reason = %+v, want ImageInspectionFailed without canary", gotReason)
+	}
+	if step := imageFailureStep(gotReason); step != stepDeployImageInspect {
+		t.Fatalf("imageFailureStep(%+v) = %v, want stepDeployImageInspect", gotReason, step)
+	}
+	// Unknown / zero reason falls back to stepDeployImagePrepare even if another code is passed.
+	if step := imageFailureStep(reason.Fixed(reason.DeployPlan)); step != stepDeployImagePrepare {
+		t.Fatalf("imageFailureStep(DeployPlan) = %v, want stepDeployImagePrepare", step)
+	}
+	// A different code carrying the same text cannot match an image step by text.
+	if rec, err := reason.Restore(reason.WorkloadSecretAbsent, reason.DeployPlan, "image pull failed", reason.Fixed(reason.DeployPlan).Text(), ""); err != nil {
+		t.Fatalf("Restore failed to build synthetic text-lookalike reason: %v", err)
+	} else if step := imageFailureStep(rec.Category()); step != stepDeployImagePrepare {
+		t.Fatalf("imageFailureStep(code=%q text=%q) = %v, want stepDeployImagePrepare", rec.Category().Code(), rec.Category().Text(), step)
+	}
+	if step := imageFailureStep(reason.Fixed(reason.ImagePullFailed)); step != stepDeployImagePull {
+		t.Fatalf("imageFailureStep(ImagePullFailed) = %v, want stepDeployImagePull", step)
+	}
+	if step := imageFailureStep(reason.Fixed(reason.ImageProvenanceFailed)); step != stepDeployImageProvenance {
+		t.Fatalf("imageFailureStep(ImageProvenanceFailed) = %v, want stepDeployImageProvenance", step)
+	}
+}

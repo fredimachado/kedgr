@@ -474,13 +474,13 @@ func runtimeFailureStep(kind string, restart, scale failureStep) failureStep {
 	return restart
 }
 
-func imageFailureStep(category string) failureStep {
-	switch category {
-	case "image pull failed":
+func imageFailureStep(category reason.Reason) failureStep {
+	switch category.Code() {
+	case reason.ImagePullFailed:
 		return stepDeployImagePull
-	case "image provenance recording failed":
+	case reason.ImageProvenanceFailed:
 		return stepDeployImageProvenance
-	case "image inspection failed":
+	case reason.ImageInspectionFailed:
 		return stepDeployImageInspect
 	default:
 		return stepDeployImagePrepare

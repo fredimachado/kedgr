@@ -12,6 +12,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -32,17 +33,15 @@ type deployRun struct {
 }
 
 func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Request, rollback bool) state.Outcome {
-	outcome := failedAt(stepAdoptionRecheck, "deployment preflight failed")
+	const preflight = "deployment preflight failed"
 	plan, bindings, e := c.planAdoption(ctx, req)
 	if e != nil {
 		c.recordPreflight(ctx, op.ID, "adoption plan", e)
-		outcome.Err = "adoption preflight failed"
-		applyAdoptionRefusal(&outcome, stepAdoptionRecheck, e)
-		return outcome
+		return failureAt(stepAdoptionRecheck, refusalOr(e, reason.Fixed(reason.AdoptionPreflightFailed)))
 	}
 	raw, e := json.Marshal(req.Manifest)
 	if e != nil {
-		return failedAt(stepAdoptionManifest, outcome.Err)
+		return failedAt(stepAdoptionManifest, preflight)
 	}
 	ing, err := c.publishCheck(ctx, op.ID, req, appRouteWants(req.Manifest, c.Environment, req.App, bindings))
 	if err != nil {
@@ -50,9 +49,9 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 	}
 	settings, e := releaseSettings(req, rollback)
 	if e != nil {
-		return failedAt(stepAdoptionSettings, outcome.Err)
+		return failedAt(stepAdoptionSettings, preflight)
 	}
-	outcome = state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: &state.Release{App: req.App, Digest: plan.Image, Commit: req.Commit, Modified: req.Modified, Manifest: raw, Bindings: bindings, ClearedRetained: c.accountedRetainedData(req.Manifest, req.App)}, Settings: settings}
+	outcome := state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: &state.Release{App: req.App, Digest: plan.Image, Commit: req.Commit, Modified: req.Modified, Manifest: raw, Bindings: bindings, ClearedRetained: c.accountedRetainedData(req.Manifest, req.App)}, Settings: settings}
 	if ing == nil {
 		return outcome
 	}
@@ -60,8 +59,7 @@ func (c *Controller) runAdoption(ctx context.Context, op state.Operation, req Re
 	// process stops during the publish, as it does for a deploy.
 	barrier, e := json.Marshal(outcome)
 	if e != nil || c.cross(ctx, op.ID, state.Intent{Ordinal: 9999, Kind: "barrier", Desired: barrier, Deadline: time.Now()}, reasonSwitched) != nil {
-		outcome = failedAt(stepAdoptionBarrier, "verification barrier unavailable")
-		return outcome
+		return failureAt(stepAdoptionBarrier, reason.Fixed(reason.AdoptionBarrierUnavailable))
 	}
 	if err = c.publishIngress(ctx, op.ID, ing, req.ReplaceExisting); err != nil {
 		outcome = failedOutcomeAt(stepAdoptionPublish, ingressFailure(err, errIngressPublish), outcome)
@@ -77,10 +75,15 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	}
 	d.prepared = prepared
 	req = prepared.Request
-	img, msg, err := c.ensureImage(ctx, prepared, releaseWheres(req.Manifest, req.App, !d.rollback))
+	img, failure, err := c.ensureImage(ctx, prepared, releaseWheres(req.Manifest, req.App, !d.rollback))
 	if err != nil {
-		d.outcome.Err = msg
-		d.outcome = failedAt(imageFailureStep(msg), d.outcome.Err)
+		// Transitional until slice 4 part 3 converts placement refusals to reason.Reason.
+		var r Refusal
+		if failure.Code() == reason.PlacementCheckFailed && errors.As(err, &r) && placementRefusal(r) && r != errPlacementCheck {
+			d.outcome = failedAt(imageFailureStep(failure), string(r))
+			return false
+		}
+		d.outcome = failureAt(imageFailureStep(failure), refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed)))
 		return false
 	}
 	bindings, err := c.Store.Bindings(ctx, req.App)

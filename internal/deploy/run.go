@@ -12,6 +12,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -126,8 +127,13 @@ func (c *Controller) prepareRun(ctx context.Context, req Request) (runTarget, pr
 			c.dropReservation(capCtx, reserved)
 		}
 	}()
-	if _, msg, err := c.ensureImage(ctx, p, []manifest.Where{t.Manifest.RoleWhere(req.App, t.Role)}); err != nil {
-		return runTarget{}, preparedPlan{}, reservation{}, Refusal(msg)
+	if _, failure, err := c.ensureImage(ctx, p, []manifest.Where{t.Manifest.RoleWhere(req.App, t.Role)}); err != nil {
+		// Transitional until slice 4 part 3 converts placement refusals to reason.Reason.
+		var r Refusal
+		if failure.Code() == reason.PlacementCheckFailed && errors.As(err, &r) && placementRefusal(r) && r != errPlacementCheck {
+			return runTarget{}, preparedPlan{}, reservation{}, r
+		}
+		return runTarget{}, preparedPlan{}, reservation{}, refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed))
 	}
 	transferred = true
 	return t, p, reserved, nil
@@ -154,6 +160,9 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 	}
 	t, p, reserved, err := c.prepareRun(ctx, req)
 	if err != nil {
+		if r, ok := reason.From(err); ok {
+			return failureAt(stepRunPrepare, r)
+		}
 		return failedAt(stepRunPrepare, publicOr(err, errRunPrepare).Error())
 	}
 	defer func() {

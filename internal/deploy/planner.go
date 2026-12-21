@@ -14,9 +14,9 @@ import (
 	"github.com/distribution/reference"
 	digest "github.com/opencontainers/go-digest"
 	"kedgr/internal/api"
-	"kedgr/internal/dockername"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 )
 
 // resolveImageTimeout bounds a registry tag lookup inside the agent. Dry-run and approval
@@ -294,10 +294,7 @@ func adoptionVolumeMismatch(live, desired json.RawMessage) error {
 			}
 		}
 		if !matched {
-			if !dockername.Valid(existing.Source) {
-				return errAdoptVolumeMismatch
-			}
-			return Refusal(fmt.Sprintf("adoption would change volume %s; align the manifest first", existing.Source))
+			return reason.AdoptionVolumeChange(existing.Source)
 		}
 	}
 	return nil

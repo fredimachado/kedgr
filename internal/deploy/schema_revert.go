@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -14,22 +15,24 @@ type Refusal string
 
 func (r Refusal) Error() string { return string(r) }
 
-const (
-	errNoMigration      Refusal = "no recorded migration to revert"
-	errSourceMissing    Refusal = "migration source unavailable"
-	errNoRevertCommand  Refusal = "schema revert command unavailable"
-	errSourceImage      Refusal = "source image unavailable"
-	errSourceNotPinned  Refusal = "source image is not pinned"
-	errTargetMissing    Refusal = "schema revert target unavailable"
-	errNoEarlierRelease Refusal = "rollback release unavailable"
-	errRevertCompose    Refusal = "schema revert cannot roll back to a Compose release"
-	errReleaseRetired   Refusal = "rollback release is outside retained history; choose a release from kedgr history"
-	errNewerRelease     Refusal = "a newer release followed the migration; use --to"
-	errBadRevertCommand Refusal = "invalid schema revert command"
-	errAdminRequired    Refusal = "schema revert requires administrator access"
-	errNotRecovering    Refusal = "operation is not waiting for recovery"
-	errResolveAdmin     Refusal = "resolving recovery requires administrator access"
+var (
+	errNoMigration      = reason.Fixed(reason.RollbackNoMigration)
+	errSourceMissing    = reason.Fixed(reason.RollbackSourceMissing)
+	errNoRevertCommand  = reason.Fixed(reason.RollbackNoRevertCommand)
+	errSourceImage      = reason.Fixed(reason.RollbackSourceImage)
+	errSourceNotPinned  = reason.Fixed(reason.RollbackSourceNotPinned)
+	errTargetMissing    = reason.Fixed(reason.RollbackTargetMissing)
+	errNoEarlierRelease = reason.Fixed(reason.RollbackNoEarlierRelease)
+	errRevertCompose    = reason.Fixed(reason.RollbackRevertCompose)
+	errReleaseRetired   = reason.Fixed(reason.ReleaseRetired)
+	errNewerRelease     = reason.Fixed(reason.RollbackNewerRelease)
+	errBadRevertCommand = reason.Fixed(reason.RollbackBadRevertCommand)
+	errAdminRequired    = reason.Fixed(reason.RollbackAdminRequired)
+	errNotRecovering    = reason.Fixed(reason.RecoveryNotWaiting)
+	errResolveAdmin     = reason.Fixed(reason.RecoveryResolveAdmin)
+)
 
+const (
 	errReplaceAdmin          Refusal = "replacing existing routes or records requires administrator access"
 	errCloudflareSecret      Refusal = "Cloudflare API token secret unavailable"
 	errCloudflareToken       Refusal = "Cloudflare token check failed"
@@ -66,11 +69,7 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 	ctx = withHostScope(ctx)
 	sr, err := c.schemaRevertPlan(ctx, req)
 	if err != nil {
-		var r Refusal
-		if errors.As(err, &r) {
-			return failedAt(stepRollbackMigration, string(r))
-		}
-		return failedAt(stepRollbackMigration, "schema revert unavailable")
+		return failureAt(stepRollbackMigration, refusalOr(err, reason.Fixed(reason.SchemaRevertUnavailable)))
 	}
 	// The image rollback is resolved and checked against the stateful designation and the cluster's placement before
 	// anything is reserved or pulled, so a refused revert changes neither Docker nor the record of acquired images.
@@ -80,7 +79,7 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 		imgReq.RevertSchema = false
 		imgReq.TargetRelease = sr.Image.ID
 		if resolved, err = c.rollbackRequest(ctx, imgReq); err != nil {
-			return failedAt(stepRollbackRelease, "rollback release unavailable")
+			return failureAt(stepRollbackRelease, reason.Fixed(reason.RollbackNoEarlierRelease))
 		}
 		resolved.Kind = "deploy"
 		if err = c.refuseStatefulDrop(ctx, resolved); err != nil {
@@ -102,10 +101,10 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 		}
 		if err = c.checkRoleModes(ctx, resolved); err != nil {
 			c.recordPreflight(ctx, op.ID, "role mode", err)
-			if text := modeRefusal(err); text != "" {
-				return failedAt(stepRollbackMode, text)
+			if r := modeRefusal(err); !r.IsZero() {
+				return failureAt(stepRollbackMode, r)
 			}
-			return failedAt(stepRollbackMode, "deployment preflight failed")
+			return failureAt(stepRollbackMode, reason.Fixed(reason.DeployPreflightFailed))
 		}
 	}
 	if err = c.checkCommandPlacement(ctx, sr.Prepared.Request.Manifest, sr.Prepared.Request.App); err != nil {
@@ -129,8 +128,13 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 	}
 	// The revert image may have been pruned since the migration ran; check it before the service changes.
 	// The revert commands have no role: they run where the app's own placement says.
-	if _, msg, err := c.ensureImage(ctx, sr.Prepared, []manifest.Where{sr.Prepared.Request.Manifest.RoleWhere(sr.Prepared.Request.App, "")}); err != nil {
-		return failedAt(stepRollbackImage, msg)
+	if _, failure, err := c.ensureImage(ctx, sr.Prepared, []manifest.Where{sr.Prepared.Request.Manifest.RoleWhere(sr.Prepared.Request.App, "")}); err != nil {
+		// Transitional until slice 4 part 3 converts placement refusals to reason.Reason.
+		var r Refusal
+		if failure.Code() == reason.PlacementCheckFailed && errors.As(err, &r) && placementRefusal(r) && r != errPlacementCheck {
+			return failedAt(stepRollbackImage, string(r))
+		}
+		return failureAt(stepRollbackImage, refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed)))
 	}
 	out := state.Outcome{State: "succeeded"}
 	if sr.Image != nil {
@@ -148,10 +152,13 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 		// Recovery owns the rest: it stops any revert container still running, then finishes the operation.
 		return state.Outcome{State: "recovery_required", Err: "schema revert outcome uncertain", SchemaBefore: before, SchemaAfter: after, Reason: c.recordOneOffFailure(ctx, op.ID, err)}
 	case errors.Is(err, errRevertMismatch):
-		out = failedOutcomeAt(stepRollbackTarget, errRevertMismatch.Error(), out)
+		out = failureOutcomeAt(stepRollbackTarget, reason.Fixed(reason.SchemaRevertTargetMismatch), out)
 	default:
-		out.Reason = c.recordOneOffFailure(ctx, op.ID, err)
-		out = failedOutcomeAt(stepRollbackCommand, "schema revert failed", out)
+		evidence := c.recordOneOffFailure(ctx, op.ID, err)
+		out = failureOutcomeAt(stepRollbackCommand, reason.Fixed(reason.SchemaRevertFailed), out)
+		if evidence != "" {
+			out.Reason = evidence
+		}
 	}
 	return out
 }

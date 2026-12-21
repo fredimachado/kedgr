@@ -16,6 +16,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -165,7 +166,7 @@ func TestSchemaRevertPlansImageRollbackFirst(t *testing.T) {
 }
 
 func TestSchemaRevertRefusesComposeRollback(t *testing.T) {
-	const want = Refusal("schema revert cannot roll back to a Compose release")
+	want := errRevertCompose
 	for _, target := range []string{"implicit", "explicit"} {
 		t.Run(target, func(t *testing.T) {
 			ctx := t.Context()
@@ -233,8 +234,11 @@ func TestSchemaRevertRefusesComposeRollback(t *testing.T) {
 			op := admitRetentionFixture(t, s, "revert", "rollback", "cache")
 			c.execute(ctx, op, actor, req)
 			got, err := s.Operation(ctx, op.ID)
-			if err != nil || got.State != "failed" || got.Err != string(want) {
-				t.Errorf("run = %s %q, error %v, want failed %q", got.State, got.Err, err, want)
+			if err != nil || got.State != "failed" || got.Err != want.Text() || got.Reason != want.Text() {
+				t.Errorf("run = %s %q %q, error %v, want failed %q", got.State, got.Err, got.Reason, err, want)
+			}
+			if got.Public.Category().Code() != reason.RollbackRevertCompose || got.Public.Reason().Code() != reason.RollbackRevertCompose {
+				t.Errorf("Public codes = (%q, %q), want %q", got.Public.Category().Code(), got.Public.Reason().Code(), reason.RollbackRevertCompose)
 			}
 			if runner.upRuns() != 1 || reservations != 0 {
 				t.Errorf("Compose up ran %d times total, want only the db deploy, and got %d reservations during revert, want zero", runner.upRuns(), reservations)
@@ -245,7 +249,7 @@ func TestSchemaRevertRefusesComposeRollback(t *testing.T) {
 			}
 		})
 	}
-	if !PublicMessage(string(want)) {
+	if !PublicMessage(want.Text()) {
 		t.Errorf("refusal %q is not public", want)
 	}
 }
@@ -441,9 +445,9 @@ func TestSchemaRevertChecksTheTargetPlacementFirst(t *testing.T) {
 }
 
 func TestOnlyPlanningRefusalsArePublic(t *testing.T) {
-	for _, r := range []Refusal{errNoMigration, errSourceMissing, errNoRevertCommand, errSourceImage, errSourceNotPinned, errTargetMissing, errNoEarlierRelease, errNewerRelease, errBadRevertCommand, errAdminRequired} {
-		if !PublicMessage(string(r)) {
-			t.Fatalf("refusal %q is not public", r)
+	for _, r := range []reason.Reason{errNoMigration, errSourceMissing, errNoRevertCommand, errSourceImage, errSourceNotPinned, errTargetMissing, errNoEarlierRelease, errNewerRelease, errBadRevertCommand, errAdminRequired} {
+		if r.IsZero() || !PublicMessage(r.Text()) {
+			t.Fatalf("refusal %+v is not public", r)
 		}
 	}
 	if PublicMessage("Docker unavailable") || PublicMessage("applied release unavailable") {
@@ -456,6 +460,8 @@ func TestOnlyPlanningRefusalsArePublic(t *testing.T) {
 	c := &Controller{Store: s, Environment: "test"}
 	if _, err := c.schemaRevertPlan(context.Background(), Request{DeployRequest: api.DeployRequest{App: "app", RevertSchema: true}}); err == nil || errors.As(err, new(Refusal)) {
 		t.Fatalf("engine failure reported as refusal: %v", err)
+	} else if r, ok := reason.From(err); ok {
+		t.Fatalf("engine failure reported as typed reason: %+v", r)
 	}
 }
 
@@ -471,8 +477,11 @@ func TestSchemaRevertOperationRecordsRefusal(t *testing.T) {
 	c := &Controller{Engine: engine4, Hosts: hostOf(engine4), Store: s, Environment: "test"}
 	c.execute(context.Background(), op, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "app", RevertSchema: true}})
 	got, err := s.Operation(context.Background(), op.ID)
-	if err != nil || got.State != "failed" || got.Err != string(errNewerRelease) {
+	if err != nil || got.State != "failed" || got.Err != errNewerRelease.Text() || got.Reason != errNewerRelease.Text() {
 		t.Fatalf("operation %+v: %v", got, err)
+	}
+	if got.Public.Category().Code() != reason.RollbackNewerRelease || got.Public.Reason().Code() != reason.RollbackNewerRelease {
+		t.Fatalf("Public codes = (%q, %q), want %q", got.Public.Category().Code(), got.Public.Reason().Code(), reason.RollbackNewerRelease)
 	}
 }
 
