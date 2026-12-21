@@ -18,6 +18,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -426,10 +427,10 @@ func TestRestoreCommandReservesRoleVolumesBeforeCreatingContainer(t *testing.T) 
 		if !slices.Contains(claims, state.Claim{Kind: state.ClaimVolume, Name: "proj-test_uploads"}) {
 			t.Errorf("claims: %v", claims)
 		}
-		return nil, Refusal("name proj-test_uploads is taken by another project or environment on this server")
+		return nil, reason.DockerNameTaken("proj-test_uploads")
 	}
 	out, err := c.RunCommand(context.Background(), imageJobManifest(), "restore", "op", "op", webJob, jobs.Streams{Stdin: strings.NewReader("backup")})
-	if !called || err != nil || !strings.Contains(out.Detail, "name proj-test_uploads is taken") || f.callList() != "" {
+	if !called || err != nil || out.Refusal != reason.DockerNameTaken("proj-test_uploads") || !strings.Contains(out.Detail, "name proj-test_uploads is taken") || f.callList() != "" {
 		t.Fatalf("called=%v outcome=%+v err=%v Docker=%s", called, out, err, f.callList())
 	}
 }
@@ -454,10 +455,10 @@ func TestOneOffReservesMountsBeforePullingImage(t *testing.T) {
 	called := false
 	c.Reserve = func(_ context.Context, claims []state.Claim) ([]state.Claim, error) {
 		called = true
-		return nil, Refusal("name proj-test_uploads is taken by another project or environment on this server")
+		return nil, reason.DockerNameTaken("proj-test_uploads")
 	}
 	out, err := c.RunJob(context.Background(), imageJobManifest(), "report", webJob, 7)
-	if err != nil || !called || docker.pulls != 0 || !strings.Contains(out.Detail, "name proj-test_uploads is taken") {
+	if err != nil || !called || docker.pulls != 0 || out.Refusal != reason.DockerNameTaken("proj-test_uploads") || !strings.Contains(out.Detail, "name proj-test_uploads is taken") {
 		t.Fatalf("called=%v pulls=%d outcome=%+v err=%v", called, docker.pulls, out, err)
 	}
 }

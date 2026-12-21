@@ -20,6 +20,7 @@ import (
 
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/schedule"
 	"kedgr/internal/state"
 )
@@ -51,6 +52,10 @@ type Outcome struct {
 	// cannot stop an exec, so the command may still run. It is nil when the command ended, and for an image app's command,
 	// whose container is stopped.
 	Exec *LingeringExec
+	// Refusal is the typed public refusal that kept the command from running or ending, carried in process alongside Detail.
+	Refusal reason.Reason
+	// Excerpt is the bounded, redacted command stderr excerpt captured by the reviewed command-tail adapter.
+	Excerpt reason.CommandExcerpt
 }
 
 // LingeringExec is a Docker exec that may outlive the run that started it.

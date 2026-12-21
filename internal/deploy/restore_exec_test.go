@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -184,8 +185,13 @@ func TestRestoreIntoACommandDryRunShowsWhereItRunsAndChangesNothing(t *testing.T
 
 func TestAFailedRestoreCommandReportsItsExitCodeAndTheEndOfItsStderr(t *testing.T) {
 	code := 1
+	const stderr = "pg_restore: error: first\npg_restore: error: could not connect, café\n"
 	r := &fakeRestorer{
-		execOutput: jobs.Outcome{Exit: &code, Output: "pg_restore: error: first\npg_restore: error: could not connect, café\n"},
+		execOutput: jobs.Outcome{
+			Exit:    &code,
+			Output:  stderr,
+			Excerpt: reason.CaptureCommandExcerpt(stderr),
+		},
 	}
 	r.execErr = &backup.CommandError{Outcome: r.execOutput, Timeout: time.Hour}
 	c, _ := execRestoreController(t, r)
@@ -203,6 +209,21 @@ func TestAFailedRestoreCommandReportsItsExitCodeAndTheEndOfItsStderr(t *testing.
 	steps := stepsOf(t, c.Store, op.ID)
 	if len(steps) < 3 || steps[len(steps)-2] != "pg_restore: error: first" || steps[len(steps)-1] != "pg_restore: error: could not connect, café" {
 		t.Fatalf("steps: %q", steps)
+	}
+
+	// Negative case: Output string alone without a captured Excerpt must not enter the public reason.
+	rStringOnly := &fakeRestorer{
+		execOutput: jobs.Outcome{Exit: &code, Output: stderr},
+	}
+	rStringOnly.execErr = &backup.CommandError{Outcome: rStringOnly.execOutput, Timeout: time.Hour}
+	c2, _ := execRestoreController(t, rStringOnly)
+	op2, _, err := admit(t, c2, context.Background(), restoreAdmin, execRestoreRequest("x2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done2 := waitOperation(t, c2, op2.ID)
+	if done2.State != "failed" || done2.Err != string(errRestoreCommandFailed) || done2.Reason != "command exited with code 1" {
+		t.Fatalf("string-only Output promoted into reason: %+v", done2)
 	}
 }
 
@@ -225,9 +246,10 @@ func TestARestoreIntoACommandThatTimedOutOrCouldNotRunSaysSo(t *testing.T) {
 		want   string
 		reason string
 	}{
-		"timed out":  {&backup.CommandError{Outcome: jobs.Outcome{TimedOut: true}, Timeout: time.Hour}, string(errRestoreCommandFailed), "command timed out after 1h0m0s"},
-		"not run":    {&backup.CommandError{Outcome: jobs.Outcome{Detail: "no running container for db/postgres"}}, string(errRestoreCommandFailed), "no running container for db/postgres"},
-		"checksum":   {backup.ErrChecksumMismatch, "backup checksum mismatch", "restore failed: restore command execution"},
+		"timed out":   {&backup.CommandError{Outcome: jobs.Outcome{TimedOut: true}, Timeout: time.Hour}, string(errRestoreCommandFailed), "command timed out after 1h0m0s"},
+		"not run":     {&backup.CommandError{Outcome: jobs.Outcome{Refusal: reason.ComposeNoRunningContainer("db", "postgres"), Detail: "no running container for db/postgres"}}, string(errRestoreCommandFailed), "no running container for db/postgres"},
+		"detail only": {&backup.CommandError{Outcome: jobs.Outcome{Detail: "no running container for db/postgres"}}, string(errRestoreCommandFailed), "restore failed: restore command execution"},
+		"checksum":    {backup.ErrChecksumMismatch, "backup checksum mismatch", "restore failed: restore command execution"},
 		"decrypt":    {backup.ErrDecrypt, "backup could not be decrypted", "restore failed: restore command execution"},
 		"unexpected": {errors.New("/secret/path exploded"), "restore failed", "restore failed: restore command execution"},
 	} {

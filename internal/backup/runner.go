@@ -29,6 +29,7 @@ import (
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
 	"kedgr/internal/objectstore"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -140,6 +141,14 @@ func (e *CommandError) Error() string {
 		why += ": " + tail
 	}
 	return why
+}
+
+// suppressCommandOutput clears both rendered command output and the opaque command excerpt
+// for sealed backups and restores, while preserving any genuine pre-execution Refusal.
+func suppressCommandOutput(out jobs.Outcome) jobs.Outcome {
+	out.Output = ""
+	out.Excerpt = reason.CommandExcerpt{}
+	return out
 }
 
 // Why is how the command ended, without what it said: "exited with code 2", "timed out after 1h0m0s", or the reason it could
@@ -737,7 +746,7 @@ func (p *Pending) transferCommand(ctx context.Context) (size int64, sum, stage s
 		}
 		if p.format.sealed {
 			// What the command printed can be the data it was dumping, which this backup keeps only sealed.
-			out.Output = ""
+			out = suppressCommandOutput(out)
 		}
 		var failure error
 		stage := "command failed"
@@ -1207,7 +1216,7 @@ func (r *Runner) RestoreCommand(ctx context.Context, m manifest.Manifest, key st
 	}
 	if loc.format.sealed {
 		// What the command printed can be the decrypted input it read, which must not reach a run's steps or its reason.
-		out.Output = ""
+		out = suppressCommandOutput(out)
 	}
 	// A failed read of the backup is the cause, whatever the command made of its cut input.
 	if src.err != nil {

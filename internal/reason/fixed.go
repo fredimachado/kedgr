@@ -50,6 +50,16 @@ const (
 	ComposeHostnameNetwork       Code = "compose.hostname_network"
 	ComposeHostnameTarget        Code = "compose.hostname_target"
 	ComposeHostnameName          Code = "compose.hostname_name"
+	ComposeServiceRequired       Code = "compose.service_required"
+	CommandAppNotInManifest      Code = "command.app_not_in_manifest"
+	AppNotDeployed               Code = "app.not_deployed"
+	RunCommandRequired           Code = "run.command_required"
+	RunTimeoutInvalid            Code = "run.timeout_invalid"
+	RunImageAppOnly              Code = "run.image_app_only"
+	RunRoleRequired              Code = "run.role_required"
+	RunRoleUnknown               Code = "run.role_unknown"
+	RunPreflightFailed           Code = "run.preflight_failed"
+	RestoreCommandFailed         Code = "restore.command_failed"
 	RemovePreflightFailed        Code = "remove.preflight_failed"
 	DestroyPreflightFailed       Code = "destroy.preflight_failed"
 
@@ -370,6 +380,8 @@ const (
 	RolloutReadinessWrongStatus      Code = "rollout.readiness_status"
 	RolloutReadinessPortNoHTTP       Code = "rollout.readiness_no_http"
 	RolloutStoppedFirst              Code = "rollout.stopped_first"
+	CommandExited                    Code = "command.exited"
+	CommandTimedOut                  Code = "command.timed_out"
 )
 
 type fixedSpec struct {
@@ -431,6 +443,16 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: ComposeHostnameNetwork, text: "published Compose service must join the shared network", kind: actionable},
 	{code: ComposeHostnameTarget, text: "published Compose service has no usable running container on the shared network", kind: actionable},
 	{code: ComposeHostnameName, text: "published Compose service has an invalid container name", kind: actionable},
+	{code: ComposeServiceRequired, text: "name the Compose service as service", kind: actionable},
+	{code: CommandAppNotInManifest, text: "app is not in the manifest", kind: actionable},
+	{code: AppNotDeployed, text: "app is not deployed", kind: actionable},
+	{code: RunCommandRequired, text: "run requires a command after --", kind: actionable},
+	{code: RunTimeoutInvalid, text: "timeout must be from 1s to 24h", kind: actionable},
+	{code: RunImageAppOnly, text: "run is for image apps; use exec --service", kind: actionable},
+	{code: RunRoleRequired, text: "the app has several roles: name one with --role", kind: actionable},
+	{code: RunRoleUnknown, text: "role is not a role of the app", kind: actionable},
+	{code: RunPreflightFailed, text: "run preflight failed", kind: category},
+	{code: RestoreCommandFailed, text: "restore command failed", kind: category},
 	{code: RemovePreflightFailed, text: "remove preflight failed", kind: category},
 	{code: DestroyPreflightFailed, text: "destroy preflight failed", kind: category},
 
@@ -750,6 +772,8 @@ var parameterisedByCode = map[Code]paramSpec{
 	RolloutReadinessWrongStatus:      {kind: evidence},
 	RolloutReadinessPortNoHTTP:       {kind: evidence},
 	RolloutStoppedFirst:              {kind: evidence},
+	CommandExited:                    {kind: evidence},
+	CommandTimedOut:                  {kind: evidence},
 }
 
 // fixedByCode and fixedSteps are built once during package init and never mutated thereafter.

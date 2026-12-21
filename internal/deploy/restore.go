@@ -8,12 +8,12 @@ import (
 	"kedgr/internal/api"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"kedgr/internal/backup"
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -284,7 +284,16 @@ func (c *Controller) runRestoreCommand(ctx context.Context, op state.Operation, 
 		for _, line := range lastOutputLines(failure.Outcome.Output, restoreStderrSteps) {
 			step(line)
 		}
-		return failedOutcomeAt(stepRestoreCommand, string(errRestoreCommandFailed), state.Outcome{Reason: commandReason(failure)})
+		exp := commandReason(failure)
+		switch {
+		case exp.IsZero() || !exp.FitsExplanation():
+			return failureAt(stepRestoreCommand, reason.Fixed(reason.RestoreCommandFailed))
+		case exp.Evidence():
+			cat := reason.Fixed(reason.RestoreCommandFailed)
+			return failureOutcomeAt(stepRestoreCommand, cat, state.Outcome{Public: reason.RecordOf(cat, exp)})
+		default:
+			return failedOutcomeAt(stepRestoreCommand, string(errRestoreCommandFailed), state.Outcome{Reason: exp.Text()})
+		}
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
 		return failedAt(stepRestoreResult, string(errRestoreJournal))
@@ -307,35 +316,19 @@ func lastOutputLines(s string, n int) []string {
 	return lines
 }
 
-// maxCommandReason bounds the reason a failed command gives, which the API shows only as 300 bytes of printable ASCII.
-const maxCommandReason = 280
-
-// commandReason is the one-line reason a command did not do its work: how it ended and the last line of what it said, which
-// holds the cause. A character that is not printable ASCII is shown as a question mark.
-func commandReason(f *backup.CommandError) string {
-	var why string
+// commandReason selects the typed public reason for a failed command from its carried outcome facts,
+// never promoting Outcome.Detail or Outcome.Output strings alone.
+func commandReason(f *backup.CommandError) reason.Reason {
 	switch {
-	case f.Outcome.Exit != nil || f.Outcome.TimedOut:
-		why = "command " + f.Why()
+	case f.Outcome.Exit != nil:
+		return reason.CommandExit(*f.Outcome.Exit, f.Outcome.Excerpt)
+	case f.Outcome.TimedOut:
+		return reason.CommandTimeout(f.Timeout, f.Outcome.Excerpt)
+	case !f.Outcome.Refusal.IsZero():
+		return f.Outcome.Refusal
 	default:
-		why = f.Outcome.Detail
+		return reason.Reason{}
 	}
-	if lines := lastOutputLines(f.Outcome.Output, 1); len(lines) == 1 && (f.Outcome.Exit != nil || f.Outcome.TimedOut) {
-		why += ": " + lines[0]
-	}
-	var b strings.Builder
-	for len(why) > 0 {
-		r, size := utf8.DecodeRuneInString(why)
-		why = why[size:]
-		if r < 0x20 || r > 0x7e {
-			r = '?'
-		}
-		if b.Len() >= maxCommandReason {
-			break
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
 }
 
 // restoreCleanupEngine is the part of the Docker API that a restore recovery uses. The Controller's Engine may implement it.

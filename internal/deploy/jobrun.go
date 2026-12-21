@@ -12,6 +12,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 )
 
 // composeJobEngine is what a command of a Compose app needs of Docker: the containers of its project, and an exec that keeps
@@ -49,7 +50,7 @@ func (c *Controller) RunJob(ctx context.Context, m manifest.Manifest, name strin
 func (c *Controller) RunCommand(ctx context.Context, m manifest.Manifest, kind, name, id string, job manifest.Job, st jobs.Streams) (jobs.Outcome, error) {
 	app, ok := m.Apps[job.App]
 	if !ok {
-		return jobs.Outcome{Detail: "app is not in the manifest"}, nil
+		return commandRefusal(jobs.Outcome{}, reason.Fixed(reason.CommandAppNotInManifest)), nil
 	}
 	if app.Kind == "compose" {
 		return c.runComposeCommand(ctx, m, job, st)
@@ -65,10 +66,7 @@ func (c *Controller) runImageCommand(ctx context.Context, kind, name, id string,
 	streamed := st != jobs.Streams{}
 	t, p, reserved, err := c.prepareRun(ctx, Request{DeployRequest: api.DeployRequest{App: job.App, Role: job.Role, Command: job.Command, Timeout: job.Timeout}})
 	if err != nil {
-		if text, ok := publicRefusalText(err); ok {
-			return jobs.Outcome{Detail: text}, nil
-		}
-		return jobs.Outcome{}, err
+		return refusedRun(jobs.Outcome{}, err)
 	}
 	// Jobs have no operation journal; a crash can leave a reserved claim behind (issue #46).
 	defer func() {
@@ -78,10 +76,7 @@ func (c *Controller) runImageCommand(ctx context.Context, kind, name, id string,
 	}()
 	h, _, err := c.oneOffHost(ctx, p, t.Role, t.Volumes)
 	if err != nil {
-		if text, ok := publicRefusalText(err); ok {
-			return jobs.Outcome{Detail: text}, nil
-		}
-		return jobs.Outcome{}, err
+		return refusedRun(jobs.Outcome{}, err)
 	}
 	var e runEngine
 	var se streamEngine
@@ -127,13 +122,14 @@ func (c *Controller) runImageCommand(ctx context.Context, kind, name, id string,
 			defer cancel()
 			_ = e.StopContainer(capCtx, cid, runStopGrace) //nolint:errcheck // The stream or wait error determines the result; deferred removal also attempts to stop the container.
 			if cancelledJob(ctx) {
-				out.Output = c.lastLines(capCtx, tail)
+				out.Output, out.Excerpt = c.lastLines(capCtx, tail)
 				return out, err
 			}
 			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return out, err
 			}
-			out.TimedOut, out.Output = true, c.lastLines(capCtx, tail)
+			out.TimedOut = true
+			out.Output, out.Excerpt = c.lastLines(capCtx, tail)
 			return out, nil
 		}
 	} else if err = e.StartContainer(ctx, cid); err != nil {
@@ -147,18 +143,19 @@ func (c *Controller) runImageCommand(ctx context.Context, kind, name, id string,
 		_ = e.StopContainer(capCtx, cid, runStopGrace) //nolint:errcheck // The stream or wait error determines the result; deferred removal also attempts to stop the container.
 		if cancelledJob(ctx) {
 			// A cancel stopped it: the last lines it wrote are kept, as for a run that failed.
-			out.Output = c.jobOutput(capCtx, h, cid, streamed, tail)
+			out.Output, out.Excerpt = c.jobOutput(capCtx, h, cid, streamed, tail)
 			return out, err
 		}
 		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return out, err
 		}
-		out.TimedOut, out.Output = true, c.jobOutput(capCtx, h, cid, streamed, tail)
+		out.TimedOut = true
+		out.Output, out.Excerpt = c.jobOutput(capCtx, h, cid, streamed, tail)
 		return out, nil
 	}
 	out.Exit = &exit
 	if exit != 0 {
-		out.Output = c.jobOutput(capCtx, h, cid, streamed, tail)
+		out.Output, out.Excerpt = c.jobOutput(capCtx, h, cid, streamed, tail)
 	} else if inErr != nil {
 		// The command ended well without taking all of its input.
 		return out, inErr
@@ -172,21 +169,21 @@ func cancelledJob(ctx context.Context) bool {
 	return errors.As(context.Cause(ctx), &by)
 }
 
-// jobOutput is the last lines of a container's output, with every managed secret value replaced. It is empty when they cannot be
-// read or redacted: output that might hold a secret is never kept. A streamed run has its stderr tail already, and the container
-// holds no log to read.
-func (c *Controller) jobOutput(ctx context.Context, host Host, container string, streamed bool, tail string) string {
+// jobOutput is the last lines of a container's output, with every managed secret value replaced, plus the reviewed
+// command excerpt for streamed runs. It is empty when they cannot be read or redacted: output that might hold a secret
+// is never kept. A streamed run has its stderr tail already, and the container holds no log to read.
+func (c *Controller) jobOutput(ctx context.Context, host Host, container string, streamed bool, tail string) (string, reason.CommandExcerpt) {
 	if streamed {
 		return c.lastLines(ctx, tail)
 	}
 	de, ok := host.(diagnosticEngine)
 	if !ok {
-		return ""
+		return "", reason.CommandExcerpt{}
 	}
 	redact, redactable := c.redactor(ctx)
 	d := Diagnostic{Container: container}
 	logsInto(ctx, de, &d, redact, redactable)
-	return d.Logs
+	return d.Logs, reason.CommandExcerpt{}
 }
 
 // runComposeCommand runs the command as an exec in the running container of the job's service, on the app's server
@@ -209,9 +206,9 @@ func (c *Controller) runComposeCommand(ctx context.Context, m manifest.Manifest,
 	id, err := jobs.PickComposeContainer(containers, job.Service)
 	switch {
 	case errors.Is(err, jobs.ErrNoRunningContainer):
-		return jobs.Outcome{Detail: noRunningContainer(job.App, job.Service).Text()}, nil
+		return commandRefusal(jobs.Outcome{}, noRunningContainer(job.App, job.Service)), nil
 	case errors.Is(err, jobs.ErrSeveralServices):
-		return jobs.Outcome{Detail: "name the Compose service as service"}, nil
+		return commandRefusal(jobs.Outcome{}, reason.Fixed(reason.ComposeServiceRequired)), nil
 	case err != nil:
 		return jobs.Outcome{}, err
 	}
@@ -226,44 +223,89 @@ func (c *Controller) runComposeCommand(ctx context.Context, m manifest.Manifest,
 	case err == nil:
 		out.Exit = &exit
 		if exit != 0 {
-			out.Output = c.lastLines(capCtx, tail)
+			out.Output, out.Excerpt = c.lastLines(capCtx, tail)
 		}
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		out.TimedOut, out.Output = true, c.lastLines(capCtx, tail)
+		out.TimedOut = true
+		out.Output, out.Excerpt = c.lastLines(capCtx, tail)
 	default:
 		return refusedRun(out, site.failure(err, err))
 	}
 	return out, nil
 }
 
-// refusedRun is out with a refusal's text as its Detail, for a command that a refusal kept from running or ending, such as
-// its server's fault; any other error is returned as it is.
+// commandRefusal records a typed refusal on out and derives the compatibility Detail text from it.
+func commandRefusal(out jobs.Outcome, r reason.Reason) jobs.Outcome {
+	out.Refusal = r
+	out.Detail = r.Text()
+	return out
+}
+
+// refusedRun records a typed refusal on out for a command that a refusal kept from running or ending, such as its
+// server's fault; any other error is returned as it is.
 func refusedRun(out jobs.Outcome, err error) (jobs.Outcome, error) {
-	if text, ok := publicRefusalText(err); ok {
-		out.Detail = text
-		return out, nil
+	if r, ok := reason.From(err); ok {
+		return commandRefusal(out, r), nil
+	}
+	if r, ok := runRefusalReason(err); ok {
+		return commandRefusal(out, r), nil
 	}
 	return out, err
 }
 
-// lastLines is the last diagnosticLogLines lines of the tail of a command's output, redacted. A tail that filled its buffer
-// starts in the middle of a line, which is dropped. It is empty when the secrets cannot be read.
-func (c *Controller) lastLines(ctx context.Context, tail string) string {
+// Transitional mapping for unmigrated fixed run.go sentinel Refusals until slice 7 turns Refusal into reason.Reason.
+func runRefusalReason(err error) (reason.Reason, bool) {
+	switch {
+	case errors.Is(err, errRunCommand):
+		return reason.Fixed(reason.RunCommandRequired), true
+	case errors.Is(err, errRunTimeout):
+		return reason.Fixed(reason.RunTimeoutInvalid), true
+	case errors.Is(err, errRunCompose):
+		return reason.Fixed(reason.RunImageAppOnly), true
+	case errors.Is(err, errRunRoles):
+		return reason.Fixed(reason.RunRoleRequired), true
+	case errors.Is(err, errRunRoleUnknown):
+		return reason.Fixed(reason.RunRoleUnknown), true
+	case errors.Is(err, errRunNotDeployed):
+		return reason.Fixed(reason.AppNotDeployed), true
+	case errors.Is(err, errRunPrepare):
+		return reason.Fixed(reason.RunPreflightFailed), true
+	default:
+		return reason.Reason{}, false
+	}
+}
+
+// lastLines delegates to captureCommandTail for the redacted tail and reviewed command excerpt.
+func (c *Controller) lastLines(ctx context.Context, tail string) (string, reason.CommandExcerpt) {
+	return c.captureCommandTail(ctx, tail)
+}
+
+// captureCommandTail redacts tail against the complete managed secret inventory before dropping any leading partial
+// line, keeping the last diagnosticLogLines lines, and capturing the last non-empty line as a CommandExcerpt.
+// When the secret inventory cannot be read, both outputs are empty.
+func (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {
 	redact, ok := c.redactor(ctx)
 	if !ok {
-		return ""
+		return "", reason.CommandExcerpt{}
 	}
-	if len(tail) >= diagnosticLogBytes {
-		if _, rest, found := strings.Cut(tail, "\n"); found {
-			tail = rest
+	full := len(tail) >= diagnosticLogBytes
+	redacted := redact(tail)
+	if full {
+		if _, rest, found := strings.Cut(redacted, "\n"); found {
+			redacted = rest
 		}
 	}
-	lines := strings.SplitAfter(tail, "\n")
+	lines := strings.SplitAfter(redacted, "\n")
 	if len(lines) > 0 && lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
 	}
 	if len(lines) > diagnosticLogLines {
 		lines = lines[len(lines)-diagnosticLogLines:]
 	}
-	return redact(strings.Join(lines, ""))
+	kept := strings.Join(lines, "")
+	var excerpt reason.CommandExcerpt
+	if last := lastOutputLines(kept, 1); len(last) == 1 {
+		excerpt = reason.CaptureCommandExcerpt(last[0])
+	}
+	return kept, excerpt
 }
