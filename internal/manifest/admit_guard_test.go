@@ -22,6 +22,12 @@ type siteRule struct {
 	requireMethodCall   string
 	forbidCalls         []string
 	forbidStrings       []string
+	forbidLabelIndexCmp bool
+	forbidPinTargetCmp  bool
+	forbidDockerCmp     bool
+	forbidDataPinPred   bool
+	forbidVolumePred    bool
+	forbidCPUCase       bool
 }
 
 var trackedAdmissionSites = []admissionSite{
@@ -50,14 +56,17 @@ var admissionSiteRules = map[admissionSite]siteRule{
 	{File: "internal/deploy/placement.go", Receiver: "placementView", Function: "check"}: {
 		requireManifestCall: "Admit",
 		forbidCalls:         []string{"hasLabels", "labelMatches", "EqualFold"},
+		forbidLabelIndexCmp: true,
 	},
 	{File: "internal/deploy/placement.go", Receiver: "placementView", Function: "serverNode"}: {
 		requireManifestCall: "Admit",
 		forbidCalls:         []string{"hasLabels", "labelMatches", "EqualFold"},
+		forbidLabelIndexCmp: true,
 	},
 	{File: "internal/deploy/placement.go", Receiver: "placementView", Function: "dataPinned"}: {
 		requireManifestCall: "Admit",
 		forbidCalls:         []string{"hasLabels", "labelMatches", "EqualFold"},
+		forbidDataPinPred:   true,
 	},
 	{File: "internal/deploy/placement.go", Receiver: "", Function: "checkDataLocation"}: {
 		requireManifestCall: "Admit",
@@ -85,10 +94,12 @@ var admissionSiteRules = map[admissionSite]siteRule{
 	{File: "internal/deploy/hosts.go", Receiver: "placementView", Function: "labelledHost"}: {
 		requireManifestCall: "Admit",
 		forbidCalls:         []string{"hasLabels", "labelMatches", "EqualFold"},
+		forbidLabelIndexCmp: true,
 	},
 	{File: "internal/deploy/hosts.go", Receiver: "placementView", Function: "matches"}: {
 		requireManifestCall: "Admit",
 		forbidCalls:         []string{"hasLabels", "labelMatches", "EqualFold"},
+		forbidLabelIndexCmp: true,
 	},
 	{File: "internal/deploy/spec.go", Receiver: "", Function: "serviceSpec"}: {
 		requireManifestCall: "Constraints",
@@ -107,19 +118,25 @@ var admissionSiteRules = map[admissionSite]siteRule{
 	{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "placementRefusal"}: {
 		requireManifestCall: "Admit",
 		forbidCalls:         []string{"missingPlacementLabels", "EqualFold"},
+		forbidLabelIndexCmp: true,
+		forbidPinTargetCmp:  true,
 	},
 	{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "volumeRefusal"}: {
 		requireManifestCall: "Admit",
 		forbidCalls:         []string{"foreignVolumes"},
+		forbidVolumePred:    true,
 	},
 	{File: "internal/setup/steps.go", Receiver: "", Function: "goArch"}: {
 		requireManifestCall: "Admit",
+		forbidCPUCase:       true,
 	},
 	{File: "internal/setup/node_join.go", Receiver: "Session", Function: "checkSameDockerBuild"}: {
 		requireManifestCall: "Admit",
+		forbidDockerCmp:     true,
 	},
 	{File: "internal/setup/node_join.go", Receiver: "", Function: "nodePlacementStep"}: {
 		requireManifestCall: "Admit",
+		forbidDataPinPred:   true,
 	},
 }
 
@@ -217,22 +234,7 @@ func checkSiteBody(fset *token.FileSet, fn *ast.FuncDecl, site admissionSite, ru
 	var problems []string
 	var hasManifestCall, hasLocalCall, hasMethodCall bool
 
-	discardedCalls := map[*ast.CallExpr]bool{}
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		switch stmt := n.(type) {
-		case *ast.ExprStmt:
-			if call, ok := stmt.X.(*ast.CallExpr); ok {
-				discardedCalls[call] = true
-			}
-		case *ast.AssignStmt:
-			if len(stmt.Rhs) == 1 && allBlank(stmt.Lhs) {
-				if call, ok := stmt.Rhs[0].(*ast.CallExpr); ok {
-					discardedCalls[call] = true
-				}
-			}
-		}
-		return true
-	})
+	discardedCalls := collectDiscardedCalls(fn.Body)
 
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch node := n.(type) {
@@ -272,6 +274,56 @@ func checkSiteBody(fset *token.FileSet, fn *ast.FuncDecl, site admissionSite, ru
 					}
 				}
 			}
+		case *ast.BinaryExpr:
+			if rule.forbidLabelIndexCmp && (node.Op == token.EQL || node.Op == token.NEQ) {
+				if isLabelsIndex(node.X) || isLabelsIndex(node.Y) {
+					problems = append(problems, fmt.Sprintf("%s: %s must not compare node labels directly", fset.Position(node.Pos()), formatSite(site)))
+				}
+			}
+			if rule.forbidPinTargetCmp && (node.Op == token.EQL || node.Op == token.NEQ) {
+				if (isIdent(node.X, "target") && !isEmptyStringLit(node.Y)) || (isIdent(node.Y, "target") && !isEmptyStringLit(node.X)) {
+					problems = append(problems, fmt.Sprintf("%s: %s must not compare server pins directly against target", fset.Position(node.Pos()), formatSite(site)))
+				}
+			}
+			if rule.forbidDockerCmp && (node.Op == token.EQL || node.Op == token.NEQ) {
+				if isDockerBuildExpr(node.X) || isDockerBuildExpr(node.Y) {
+					problems = append(problems, fmt.Sprintf("%s: %s must not compare Docker builds directly", fset.Position(node.Pos()), formatSite(site)))
+				}
+			}
+			if rule.forbidDataPinPred && (node.Op == token.LAND || node.Op == token.LOR) {
+				if mentionsDataPinIdent(node) {
+					problems = append(problems, fmt.Sprintf("%s: %s must not evaluate a local data-pin predicate", fset.Position(node.Pos()), formatSite(site)))
+				}
+			}
+			if rule.forbidVolumePred && (node.Op == token.EQL || node.Op == token.NEQ) {
+				if isIndexOf(node.X, "claims") || isIndexOf(node.Y, "claims") || isIndexOf(node.X, "held") || isIndexOf(node.Y, "held") {
+					problems = append(problems, fmt.Sprintf("%s: %s must not compare held volume claims directly", fset.Position(node.Pos()), formatSite(site)))
+				}
+			}
+		case *ast.IndexExpr:
+			if rule.forbidVolumePred && isIdent(node.X, "held") {
+				problems = append(problems, fmt.Sprintf("%s: %s must not inspect held volumes directly", fset.Position(node.Pos()), formatSite(site)))
+			}
+		case *ast.AssignStmt:
+			if rule.forbidDockerCmp && len(node.Rhs) == 1 && len(node.Lhs) == 2 {
+				if call, ok := node.Rhs[0].(*ast.CallExpr); ok {
+					if _, name, isSel := callTarget(call.Fun); isSel && name == "DockerBuild" {
+						if !isIdent(node.Lhs[1], "_") {
+							problems = append(problems, fmt.Sprintf("%s: %s must let manifest.Admit decide Docker build readability", fset.Position(node.Pos()), formatSite(site)))
+						}
+					}
+				}
+			}
+		case *ast.CaseClause:
+			if rule.forbidCPUCase {
+				for _, expr := range node.List {
+					if lit, ok := expr.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if val, err := strconv.Unquote(lit.Value); err == nil && (val == "amd64" || val == "arm64") {
+							problems = append(problems, fmt.Sprintf("%s: %s must let manifest.Admit decide canonical CPU %q", fset.Position(expr.Pos()), formatSite(site), val))
+						}
+					}
+				}
+			}
 		}
 		return true
 	})
@@ -286,6 +338,123 @@ func checkSiteBody(fset *token.FileSet, fn *ast.FuncDecl, site admissionSite, ru
 		problems = append(problems, fmt.Sprintf("%s: %s must call %s() and use its result", fset.Position(fn.Pos()), formatSite(site), rule.requireMethodCall))
 	}
 	return problems
+}
+
+// collectDiscardedCalls finds calls whose results are ignored directly (bare statement or _ = call())
+// or bound to a local variable that is only assigned to _ and never read.
+func collectDiscardedCalls(body *ast.BlockStmt) map[*ast.CallExpr]bool {
+	discarded := map[*ast.CallExpr]bool{}
+	varCall := map[string]*ast.CallExpr{}
+	ignoredIdents := map[*ast.Ident]bool{}
+
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch stmt := n.(type) {
+		case *ast.ExprStmt:
+			if call, ok := stmt.X.(*ast.CallExpr); ok {
+				discarded[call] = true
+			}
+		case *ast.AssignStmt:
+			if len(stmt.Rhs) == 1 && allBlank(stmt.Lhs) {
+				if call, ok := stmt.Rhs[0].(*ast.CallExpr); ok {
+					discarded[call] = true
+				}
+				if id, ok := stmt.Rhs[0].(*ast.Ident); ok {
+					ignoredIdents[id] = true
+				}
+			} else if len(stmt.Lhs) == 1 && len(stmt.Rhs) == 1 {
+				if id, ok := stmt.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+					if call, ok := stmt.Rhs[0].(*ast.CallExpr); ok {
+						varCall[id.Name] = call
+						ignoredIdents[id] = true
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	if len(varCall) == 0 {
+		return discarded
+	}
+	reads := map[string]int{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && !ignoredIdents[id] {
+			if _, tracked := varCall[id.Name]; tracked {
+				reads[id.Name]++
+			}
+		}
+		return true
+	})
+	for name, call := range varCall {
+		if reads[name] == 0 {
+			discarded[call] = true
+		}
+	}
+	return discarded
+}
+
+func isIdent(expr ast.Expr, name string) bool {
+	id, ok := ast.Unparen(expr).(*ast.Ident)
+	return ok && id.Name == name
+}
+
+func isEmptyStringLit(expr ast.Expr) bool {
+	lit, ok := ast.Unparen(expr).(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return false
+	}
+	v, err := strconv.Unquote(lit.Value)
+	return err == nil && v == ""
+}
+
+func isLabelsIndex(expr ast.Expr) bool {
+	idx, ok := ast.Unparen(expr).(*ast.IndexExpr)
+	if !ok {
+		return false
+	}
+	if sel, ok := idx.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "Labels" {
+		return true
+	}
+	return isIdent(idx.X, "nodeLabels")
+}
+
+func isIndexOf(expr ast.Expr, name string) bool {
+	idx, ok := ast.Unparen(expr).(*ast.IndexExpr)
+	return ok && isIdent(idx.X, name)
+}
+
+func isDockerBuildExpr(expr ast.Expr) bool {
+	e := ast.Unparen(expr)
+	if isIdent(e, "own") || isIdent(e, "theirs") {
+		return true
+	}
+	if sel, ok := e.(*ast.SelectorExpr); ok {
+		switch sel.Sel.Name {
+		case "Version", "Commit", "Platform":
+			return true
+		}
+	}
+	return false
+}
+
+func mentionsDataPinIdent(node ast.Node) bool {
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.SelectorExpr:
+			if x.Sel.Name == "HasData" || x.Sel.Name == "Pinned" {
+				found = true
+				return false
+			}
+		case *ast.Ident:
+			if x.Name == "pinned" {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 func manifestImportName(file *ast.File) string {
@@ -350,4 +519,145 @@ func formatSite(site admissionSite) string {
 		return site.Function
 	}
 	return site.Receiver + "." + site.Function
+}
+
+func TestPlacementAdmissionGuardDetectsBypasses(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		site        admissionSite
+		src         string
+		wantProblem string
+	}{
+		{
+			name: "valid adapter with aliased manifest import passes",
+			site: admissionSite{File: "internal/setup/node_join.go", Receiver: "", Function: "nodePlacementStep"},
+			src: `package setup
+import m "kedgr/internal/manifest"
+func nodePlacementStep() error {
+	if m.Admit(m.DataPlacement{HasData: true, Pinned: false}, m.ServerFacts{Several: true}) != nil {
+		return nil
+	}
+	return nil
+}`,
+		},
+		{
+			name: "missing admission call is flagged",
+			site: admissionSite{File: "internal/deploy/placement.go", Receiver: "placementView", Function: "check"},
+			src: `package deploy
+import "kedgr/internal/manifest"
+func (pc placementView) check() error {
+	_ = manifest.Anywhere{}
+	return nil
+}`,
+			wantProblem: "placementView.check must call manifest.Admit and use its result",
+		},
+		{
+			name: "local label matcher with EqualFold is flagged",
+			site: admissionSite{File: "internal/deploy/hosts.go", Receiver: "placementView", Function: "matches"},
+			src: `package deploy
+import (
+	"strings"
+	"kedgr/internal/manifest"
+)
+func (pc placementView) matches() bool {
+	if manifest.Admit(nil, manifest.ServerFacts{}) != nil {
+		return false
+	}
+	return strings.EqualFold("a", "A")
+}`,
+			wantProblem: "placementView.matches must not call EqualFold",
+		},
+		{
+			name: "reintroduced pin comparison is flagged",
+			site: admissionSite{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "placementRefusal"},
+			src: `package cli
+import "kedgr/internal/manifest"
+func (m *migrateRun) placementRefusal() string {
+	if manifest.Admit(nil, manifest.ServerFacts{}) != nil {
+		return "bad"
+	}
+	srv, target := "a", "b"
+	if srv != target {
+		return "wrong"
+	}
+	return ""
+}`,
+			wantProblem: "migrateRun.placementRefusal must not compare server pins directly against target",
+		},
+		{
+			name: "local Docker build comparison is flagged",
+			site: admissionSite{File: "internal/setup/node_join.go", Receiver: "Session", Function: "checkSameDockerBuild"},
+			src: `package setup
+import "kedgr/internal/manifest"
+func (s *Session) checkSameDockerBuild() (string, error) {
+	if manifest.Admit(nil, manifest.ServerFacts{}) != nil {
+		return "", nil
+	}
+	own, theirs := 1, 2
+	if own == theirs {
+		return "", nil
+	}
+	return "", nil
+}`,
+			wantProblem: "Session.checkSameDockerBuild must not compare Docker builds directly",
+		},
+		{
+			name: "copied volume predicate is flagged",
+			site: admissionSite{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "volumeRefusal"},
+			src: `package cli
+import "kedgr/internal/manifest"
+func (m *migrateRun) volumeRefusal(held, claims map[string]string) string {
+	if manifest.Admit(nil, manifest.ServerFacts{Held: held}) != nil {
+		return "blocked"
+	}
+	if attempt, ok := held["v"]; ok && (claims["v"] == "" || attempt != claims["v"]) {
+		return "blocked"
+	}
+	return ""
+}`,
+			wantProblem: "migrateRun.volumeRefusal must not inspect held volumes directly",
+		},
+		{
+			name: "unused evaluator call beside a local predicate is flagged",
+			site: admissionSite{File: "internal/setup/node_join.go", Receiver: "", Function: "nodePlacementStep"},
+			src: `package setup
+import "kedgr/internal/manifest"
+type appRow struct{ HasData, Pinned bool }
+func nodePlacementStep(app appRow) error {
+	reason := manifest.Admit(manifest.DataPlacement{HasData: app.HasData, Pinned: app.Pinned}, manifest.ServerFacts{Several: true})
+	_ = reason
+	if app.HasData && !app.Pinned {
+		return nil
+	}
+	return nil
+}`,
+			wantProblem: "nodePlacementStep discards the result of manifest.Admit",
+		},
+		{
+			name: "missing expected declaration is flagged",
+			site: admissionSite{File: "internal/deploy/handoff.go", Receiver: "", Function: "handoffPlacement"},
+			src: `package deploy
+func unrelated() {}
+`,
+			wantProblem: "expected admission site handoffPlacement not found",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, tc.site.File, tc.src, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatalf("parse snippet: %v", err)
+			}
+			got := admissionProblems(fset, file, []admissionSite{tc.site})
+			if tc.wantProblem == "" {
+				if len(got) != 0 {
+					t.Fatalf("problems = %q, want none", got)
+				}
+				return
+			}
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, tc.wantProblem) }) {
+				t.Fatalf("problems = %q, want substring %q", got, tc.wantProblem)
+			}
+		})
+	}
 }
