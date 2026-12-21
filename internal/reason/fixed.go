@@ -303,6 +303,13 @@ const (
 	RolloutFinalVerificationUnavailable Code = "rollout.final_verification_unavailable"
 	RolloutFinalHealthFailed            Code = "rollout.final_health_failed"
 	RolloutFinalDrainFailed             Code = "rollout.final_drain_failed"
+
+	// Hook and rollout failure categories.
+	PreDeployBackupFailed   Code = "deploy.pre_backup_failed"
+	PostDeployBackupFailed  Code = "deploy.post_backup_failed"
+	PreDeployCommandFailed  Code = "deploy.pre_command_failed"
+	PostDeployCommandFailed Code = "deploy.post_command_failed"
+	RolloutFailedCleanedUp  Code = "rollout.failed_cleaned_up"
 )
 
 // Parameterised codes. These are not registered in fixedDefinitions, so Fixed
@@ -382,6 +389,18 @@ const (
 	RolloutStoppedFirst              Code = "rollout.stopped_first"
 	CommandExited                    Code = "command.exited"
 	CommandTimedOut                  Code = "command.timed_out"
+	RolloutTaskOOM                   Code = "rollout.task_oom"
+	RolloutTaskUnhealthy             Code = "rollout.task_unhealthy"
+	RolloutTaskRejected              Code = "rollout.task_rejected"
+	RolloutTaskFailed                Code = "rollout.task_failed"
+	RolloutTaskDeadline              Code = "rollout.task_deadline"
+	RolloutCombinedEvidence          Code = "rollout.combined_evidence"
+	OneOffKilled                     Code = "oneoff.killed"
+	OneOffTimedOut                   Code = "oneoff.timed_out"
+	OneOffExited                     Code = "oneoff.exited"
+	OneOffOutcomeUncertain           Code = "oneoff.uncertain"
+	BackupHookEvidence               Code = "backup.hook_failed"
+	OperationCancelledBy             Code = "operation.cancelled_by"
 )
 
 type fixedSpec struct {
@@ -692,6 +711,12 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: RolloutFinalVerificationUnavailable, text: "final verification unavailable", kind: evidence},
 	{code: RolloutFinalHealthFailed, text: "final health verification failed", kind: evidence},
 	{code: RolloutFinalDrainFailed, text: "final drain verification failed", kind: evidence},
+
+	{code: PreDeployBackupFailed, text: "pre-deploy backup failed", kind: category},
+	{code: PostDeployBackupFailed, text: "post-deploy backup failed", kind: category},
+	{code: PreDeployCommandFailed, text: "pre-deploy command failed", kind: category},
+	{code: PostDeployCommandFailed, text: "post-deploy command failed", kind: category},
+	{code: RolloutFailedCleanedUp, text: "rollout failed and was cleaned up", kind: category},
 }
 
 type paramSpec struct {
@@ -774,6 +799,18 @@ var parameterisedByCode = map[Code]paramSpec{
 	RolloutStoppedFirst:              {kind: evidence},
 	CommandExited:                    {kind: evidence},
 	CommandTimedOut:                  {kind: evidence},
+	RolloutTaskOOM:                   {kind: evidence},
+	RolloutTaskUnhealthy:             {kind: evidence},
+	RolloutTaskRejected:              {kind: evidence},
+	RolloutTaskFailed:                {kind: evidence},
+	RolloutTaskDeadline:              {kind: evidence},
+	RolloutCombinedEvidence:          {kind: evidence},
+	OneOffKilled:                     {kind: evidence},
+	OneOffTimedOut:                   {kind: evidence},
+	OneOffExited:                     {kind: evidence},
+	OneOffOutcomeUncertain:           {kind: evidence},
+	BackupHookEvidence:               {kind: evidence},
+	OperationCancelledBy:             {kind: evidence},
 }
 
 // fixedByCode and fixedSteps are built once during package init and never mutated thereafter.

@@ -3,8 +3,10 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -232,6 +234,91 @@ func TestEvidenceRequiresCompleteCaptureInventory(t *testing.T) {
 		}
 		if !strings.Contains(out.Excerpt.Text(), "[redacted]") {
 			t.Fatalf("expected [redacted] in Excerpt, got %q", out.Excerpt.Text())
+		}
+	})
+
+	t.Run("task excerpt capture with complete inventory redacts secrets in Err and rejected Message", func(t *testing.T) {
+		f := newDiagFake()
+		c, s := diagController(t, f)
+		const secretVal = "TASK_CAPTURE_SECRET_5512"
+		if err := s.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "DB_PASS"}, []byte(secretVal)); err != nil {
+			t.Fatal(err)
+		}
+		ex := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "rejected", Err: "failed with " + secretVal})
+		if ex.IsZero() || strings.Contains(ex.Text(), secretVal) || !strings.Contains(ex.Text(), "[redacted]") {
+			t.Fatalf("Err excerpt = %q, want redacted non-zero excerpt", ex.Text())
+		}
+		msgEx := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "rejected", Message: "rejected: " + secretVal})
+		if msgEx.IsZero() || strings.Contains(msgEx.Text(), secretVal) || !strings.Contains(msgEx.Text(), "[redacted]") {
+			t.Fatalf("Message excerpt = %q, want redacted non-zero excerpt", msgEx.Text())
+		}
+		// Non-failed task Message is never read as an excerpt.
+		runningEx := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "running", Message: "started"})
+		if !runningEx.IsZero() {
+			t.Fatalf("running task Message produced excerpt %q, want zero", runningEx.Text())
+		}
+	})
+
+	t.Run("task excerpt capture with empty inventory read succeeds", func(t *testing.T) {
+		f := newDiagFake()
+		c, _ := diagController(t, f)
+		ex := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "rejected", Err: "no suitable node"})
+		if ex.Text() != "no suitable node" {
+			t.Fatalf("empty inventory task excerpt = %q, want %q", ex.Text(), "no suitable node")
+		}
+	})
+
+	t.Run("task excerpt capture returns zero when inventory read fails", func(t *testing.T) {
+		c := &Controller{Store: nil}
+		ex := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "rejected", Err: "contains POSSIBLE_SECRET_999"})
+		if !ex.IsZero() {
+			t.Fatalf("nil store produced task excerpt %q, want zero", ex.Text())
+		}
+	})
+
+	t.Run("task excerpt capture returns zero on partial secret read failure", func(t *testing.T) {
+		dir := t.TempDir()
+		s := openStoreAt(t, dir)
+		if err := s.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "GOOD"}, []byte("GOOD_SECRET_111")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "CORRUPT"}, []byte("CORRUPT_SECRET_222")); err != nil {
+			t.Fatal(err)
+		}
+		// Corrupt the ciphertext of one secret row so Secrets() lists both, but reading values fails partway.
+		db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.ExecContext(ctx, `UPDATE secrets SET sealed = X'deadbeef' WHERE name = 'CORRUPT'`); err != nil {
+			t.Fatal(err)
+		}
+		c := &Controller{Store: s}
+		ex := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "rejected", Err: "boom GOOD_SECRET_111 and CORRUPT_SECRET_222"})
+		if !ex.IsZero() {
+			t.Fatalf("partial secret read failure produced task excerpt %q, want zero", ex.Text())
+		}
+	})
+
+	t.Run("task excerpt secret crossing the 100-byte excerpt boundary is redacted before cutting", func(t *testing.T) {
+		f := newDiagFake()
+		c, s := diagController(t, f)
+		const edgeSecret = "TASK_EDGE_SECRET_9876543210"
+		if err := s.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "EDGE"}, []byte(edgeSecret)); err != nil {
+			t.Fatal(err)
+		}
+		ex := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "rejected", Err: strings.Repeat("a", 90) + edgeSecret})
+		if ex.IsZero() || strings.Contains(ex.Text(), "TASK_EDGE") || len(ex.Text()) > 100 {
+			t.Fatalf("boundary task excerpt = %q (len %d), want <= 100 bytes with zero secret prefix", ex.Text(), len(ex.Text()))
+		}
+		if !strings.Contains(ex.Text(), "[redacted]") {
+			t.Fatalf("expected [redacted] in boundary task excerpt, got %q", ex.Text())
+		}
+		// Even when the secret starts at byte 95, zero prefix of the secret leaks.
+		exTight := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "rejected", Err: strings.Repeat("a", 95) + edgeSecret})
+		if exTight.IsZero() || strings.Contains(exTight.Text(), "TASK") || len(exTight.Text()) > 100 {
+			t.Fatalf("tight boundary task excerpt = %q (len %d), want <= 100 bytes with zero secret prefix", exTight.Text(), len(exTight.Text()))
 		}
 	})
 }

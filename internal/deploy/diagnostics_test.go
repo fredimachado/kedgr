@@ -528,25 +528,25 @@ func TestFailureReasonIsPublicAndBounded(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		d        []Diagnostic
-		fallback string
+		fallback reason.Reason
 		want     string
 	}{
-		{"fallback", nil, "rollout failed", "rollout failed"},
+		{"fallback", nil, reason.Fixed(reason.RolloutFailed), "rollout failed"},
 		{"two roles", []Diagnostic{
 			{Kind: "task", Role: "web", State: "failed", ExitCode: &two},
 			{Kind: "task", Role: "worker", State: "failed", OOMKilled: true},
-		}, "x", "role web: task exited with code 2; role worker: task was killed: out of memory"},
-		{"unhealthy exit wins over the kill exit code", []Diagnostic{{Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(137), Health: "unhealthy", HealthLog: []engine.HealthProbe{{ExitCode: 7, Output: "SECRET"}}}}, "x", "role web: container never became healthy (last check: exit 7)"},
-		{"a crash before any check ran is an exit, though Docker calls it unhealthy", []Diagnostic{{Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(1), Health: "unhealthy"}}, "x", "role web: task exited with code 1"},
-		{"checks that passed before a crash are not a failed start", []Diagnostic{{Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(1), Health: "healthy", HealthLog: []engine.HealthProbe{{ExitCode: 0}}}}, "x", "role web: task exited with code 1"},
-		{"swarm error is sanitized", []Diagnostic{{Kind: "task", Role: "web", State: "rejected", Error: "bad\x00image Ã© \n" + strings.Repeat("e", 300)}}, "x", ""},
-		{"pre hook", []Diagnostic{{Kind: "oneoff", Name: "pre_hook", Index: 2, ExitCode: exitCode(3), Logs: "SECRET"}}, "x", "pre-deploy command 2 exited with code 3"},
-		{"post hook", []Diagnostic{{Kind: "oneoff", Name: "post_hook", Index: 1, ExitCode: exitCode(1)}}, "x", "post-deploy command 1 exited with code 1"},
-		{"migration", []Diagnostic{{Kind: "oneoff", Name: "migration_apply", ExitCode: exitCode(2)}}, "x", "migration apply exited with code 2"},
-		{"timeout", []Diagnostic{{Kind: "oneoff", Name: "pre_hook", Index: 1, Error: errTimedOut + " after 5m0s"}}, "x", "pre-deploy command 1 timed out"},
+		}, reason.Fixed(reason.RolloutFailed), "role web: task exited with code 2; role worker: task was killed: out of memory"},
+		{"unhealthy exit wins over the kill exit code", []Diagnostic{{Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(137), Health: "unhealthy", HealthLog: []engine.HealthProbe{{ExitCode: 7, Output: "SECRET"}}}}, reason.Fixed(reason.RolloutFailed), "role web: container never became healthy (last check: exit 7)"},
+		{"a crash before any check ran is an exit, though Docker calls it unhealthy", []Diagnostic{{Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(1), Health: "unhealthy"}}, reason.Fixed(reason.RolloutFailed), "role web: task exited with code 1"},
+		{"checks that passed before a crash are not a failed start", []Diagnostic{{Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(1), Health: "healthy", HealthLog: []engine.HealthProbe{{ExitCode: 0}}}}, reason.Fixed(reason.RolloutFailed), "role web: task exited with code 1"},
+		{"swarm error is sanitized", []Diagnostic{{Kind: "task", Role: "web", State: "rejected", Error: "bad\x00image Ã© \n" + strings.Repeat("e", 300)}}, reason.Fixed(reason.RolloutFailed), "role web: task failed"},
+		{"pre hook", []Diagnostic{{Kind: "oneoff", Name: "pre_hook", Index: 2, ExitCode: exitCode(3), Logs: "SECRET"}}, reason.Fixed(reason.RolloutFailed), "pre-deploy command 2 exited with code 3"},
+		{"post hook", []Diagnostic{{Kind: "oneoff", Name: "post_hook", Index: 1, ExitCode: exitCode(1)}}, reason.Fixed(reason.RolloutFailed), "post-deploy command 1 exited with code 1"},
+		{"migration", []Diagnostic{{Kind: "oneoff", Name: "migration_apply", ExitCode: exitCode(2)}}, reason.Fixed(reason.RolloutFailed), "migration apply exited with code 2"},
+		{"timeout", []Diagnostic{{Kind: "oneoff", Name: "pre_hook", Index: 1, Error: errTimedOut + " after 5m0s"}}, reason.Fixed(reason.RolloutFailed), "pre-deploy command 1 timed out"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := failureReason(tc.d, tc.fallback)
+			got := failureReason(tc.d, tc.fallback).Text()
 			if tc.want != "" && got != tc.want {
 				t.Fatalf("reason %q, want %q", got, tc.want)
 			}
@@ -647,8 +647,8 @@ func TestTimedOutOneOffKeepsItsOutputAndIsNotStopped(t *testing.T) {
 	if !errors.Is(err, ErrOneOffUncertain) || len(d) != 1 || !strings.HasPrefix(d[0].Error, errTimedOut) || !strings.Contains(d[0].Logs, "still migrating") || d[0].ExitCode != nil {
 		t.Fatalf("error %v diagnostics %+v", err, d)
 	}
-	if failureReason(d, "x") != "migration apply timed out" {
-		t.Fatalf("reason %q", failureReason(d, "x"))
+	if got := failureReason(d, reason.Fixed(reason.RolloutFailed)).Text(); got != "migration apply timed out" {
+		t.Fatalf("reason %q", got)
 	}
 	if f.callIndex("StopContainer:"+name) >= 0 {
 		t.Fatal("capture stopped the container; recovery owns that")
@@ -900,11 +900,11 @@ func TestStartAttemptWordingOfTheReason(t *testing.T) {
 		t.Fatalf("wrapped fallback %+v", got)
 	}
 	tasks := []Diagnostic{{Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(1), GaveUpAfter: 3}, {Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(1), GaveUpAfter: 3}}
-	if got := failureReason(tasks, "x"); got != "role web: task exited with code 1 (gave up after 3 failed starts)" {
+	if got := failureReason(tasks, reason.Fixed(reason.RolloutFailed)).Text(); got != "role web: task exited with code 1 (gave up after 3 failed starts)" {
 		t.Fatalf("reason %q", got)
 	}
 	retried := []Diagnostic{{Kind: "oneoff", Name: "migration_apply", ExitCode: exitCode(2), Attempts: 3}}
-	if got := failureReason(retried, "x"); got != "migration apply exited with code 2 (after 3 attempts)" {
+	if got := failureReason(retried, reason.Fixed(reason.RolloutFailed)).Text(); got != "migration apply exited with code 2 (after 3 attempts)" {
 		t.Fatalf("reason %q", got)
 	}
 }
@@ -1227,11 +1227,11 @@ func TestRolloutFailureOmitsReadyUptimeSibling(t *testing.T) {
 			{intent: state.Intent{Role: "ready", Name: "ready", ServiceID: ready.ServiceID, Uptime: threshold}},
 			{intent: state.Intent{Role: "failed", Name: "failed", ServiceID: failed.ServiceID, Uptime: threshold}},
 		}
-		reason := c.recordRolloutFailure(ctx, op.ID, work, "rollout failed", nil)
+		r := c.recordRolloutFailure(ctx, op.ID, work, reason.Fixed(reason.RolloutFailed), nil)
 		evidence := storedDiagnostics(t, s, op.ID)
-		if reason != "role failed: task exited with code 1" || len(evidence) != 1 || evidence[0].Role != "failed" ||
+		if r.Text() != "role failed: task exited with code 1" || len(evidence) != 1 || evidence[0].Role != "failed" ||
 			f.callIndex("Diagnose:"+ready.ContainerID) != -1 || f.callIndex("LogTail:"+ready.ContainerID) != -1 {
-			t.Fatalf("reason %q, evidence %+v, calls %v", reason, evidence, f.calls)
+			t.Fatalf("reason %q, evidence %+v, calls %v", r.Text(), evidence, f.calls)
 		}
 	})
 }
@@ -1325,11 +1325,11 @@ func TestRolloutDiagnosticsKeepExitedContainerWithRetainedHealth(t *testing.T) {
 		f.tails = map[string]string{task.ContainerID: "exited after passing its check"}
 
 		work := []roleWork{{intent: state.Intent{Role: "web", Name: "web", ServiceID: "id"}}}
-		reason := c.recordRolloutFailure(ctx, op.ID, work, "rollout failed", nil)
+		r := c.recordRolloutFailure(ctx, op.ID, work, reason.Fixed(reason.RolloutFailed), nil)
 		evidence := storedDiagnostics(t, s, op.ID)
-		if reason != "role web: task exited with code 1" || len(evidence) != 1 || evidence[0].Logs != f.tails[task.ContainerID] ||
+		if r.Text() != "role web: task exited with code 1" || len(evidence) != 1 || evidence[0].Logs != f.tails[task.ContainerID] ||
 			evidence[0].ExitCode == nil || *evidence[0].ExitCode != 1 {
-			t.Fatalf("reason %q, evidence %+v, calls %v", reason, evidence, f.calls)
+			t.Fatalf("reason %q, evidence %+v, calls %v", r.Text(), evidence, f.calls)
 		}
 	})
 }
@@ -1373,18 +1373,18 @@ func TestRolloutFailureKeepsHistoryWithoutBlamingRecoveredRole(t *testing.T) {
 					{intent: state.Intent{Role: "web", Name: "web", ServiceID: "web", Uptime: threshold, Desired: json.RawMessage(`{"Mode":{"Replicated":{"Replicas":1}}}`)}, replicas: 1},
 				}
 
-				fallback := "rollout failed"
+				fallback := reason.Fixed(reason.RolloutFailed)
 				if tc.gaveUp != nil {
-					fallback = rolloutFallback(tc.gaveUp).Text()
+					fallback = rolloutFallback(tc.gaveUp)
 				}
-				reason := c.recordRolloutFailure(ctx, op.ID, work, fallback, tc.gaveUp)
+				r := c.recordRolloutFailure(ctx, op.ID, work, fallback, tc.gaveUp)
 				evidence := storedDiagnostics(t, s, op.ID)
 				if len(evidence) != 2 || evidence[0].Role != "worker" || evidence[0].Logs != f.tails["c1"] ||
 					evidence[0].ExitCode == nil || *evidence[0].ExitCode != 1 || evidence[1].Role != "web" || evidence[1].Logs != f.tails["c2"] {
 					t.Fatalf("missing exit evidence: %+v", evidence)
 				}
-				if reason != tc.want {
-					t.Fatalf("reason %q, want %q", reason, tc.want)
+				if r.Text() != tc.want {
+					t.Fatalf("reason %q, want %q", r.Text(), tc.want)
 				}
 			})
 		})

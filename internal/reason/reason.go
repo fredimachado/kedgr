@@ -2,7 +2,6 @@ package reason
 
 import (
 	"errors"
-	"strconv"
 	"time"
 
 	"kedgr/internal/dockername"
@@ -134,17 +133,6 @@ func RunTimeout(limit time.Duration) Reason {
 		code: RunTimedOut,
 		text: "run timed out after " + limit.String(),
 		kind: actionable,
-	}
-}
-
-func TaskExit(role string, exit int) Reason {
-	if !validIdentifier(role) || exit < 0 {
-		return Fixed(OperationFailed)
-	}
-	return Reason{
-		code: RolloutTaskExited,
-		text: "role " + role + ": task exited with code " + strconv.Itoa(exit),
-		kind: evidence,
 	}
 }
 

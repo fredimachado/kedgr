@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"kedgr/internal/engine"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -171,7 +172,7 @@ func TestDiagnosticsReachTheStoreAfterASlowServerUsedTheBudget(t *testing.T) {
 		c.recordRolloutFailure(ctx, op.ID, []roleWork{
 			{intent: state.Intent{Role: "web", Name: "app-web", ServiceID: "web-id"}},
 			{intent: state.Intent{Role: "worker", Name: "app-worker", ServiceID: "worker-id"}},
-		}, "rollout failed", nil)
+		}, reason.Fixed(reason.RolloutFailed), nil)
 		if elapsed := time.Since(started); elapsed < diagnosticCaptureLimit {
 			t.Fatalf("the capture took %v, want b to use up the %v budget", elapsed, diagnosticCaptureLimit)
 		}
@@ -238,7 +239,7 @@ func TestDiagnosticsCheckARemoteInspect(t *testing.T) {
 	}
 	hosts := withB{diagServers{a: diagServer{&serverHost{name: "a"}}}, oddServer{&serverHost{name: "b"}}}
 	c := &Controller{Store: s, Environment: "stage", Hosts: hosts, Engine: taskCluster{tasks: []engine.ServiceTask{failedOn(op.ID, "id", "n2", 1)}}}
-	c.recordRolloutFailure(ctx, op.ID, []roleWork{{intent: state.Intent{Role: "web", Name: "app-web", ServiceID: "id"}}}, "rollout failed", nil)
+	c.recordRolloutFailure(ctx, op.ID, []roleWork{{intent: state.Intent{Role: "web", Name: "app-web", ServiceID: "id"}}}, reason.Fixed(reason.RolloutFailed), nil)
 	got := storedDiagnostics(t, s, op.ID)
 	if len(got) != 1 || got[0].Server != "b" || got[0].Logs != "odd on b\n" {
 		t.Fatalf("stored %+v, want b's task with its log tail", got)
@@ -271,7 +272,7 @@ func TestDiagnosticsCheckARemoteContainerState(t *testing.T) {
 	task.State = ""
 	hosts := withB{diagServers{a: diagServer{&serverHost{name: "a"}}}, oddStateServer{&serverHost{name: "b"}}}
 	c := &Controller{Store: s, Environment: "stage", Hosts: hosts, Engine: taskCluster{tasks: []engine.ServiceTask{task}}}
-	c.recordRolloutFailure(ctx, op.ID, []roleWork{{intent: state.Intent{Role: "web", Name: "app-web", ServiceID: "id"}}}, "rollout failed", nil)
+	c.recordRolloutFailure(ctx, op.ID, []roleWork{{intent: state.Intent{Role: "web", Name: "app-web", ServiceID: "id"}}}, reason.Fixed(reason.RolloutFailed), nil)
 	got := storedDiagnostics(t, s, op.ID)
 	if len(got) != 1 || got[0].Server != "b" || got[0].State != "unknown" {
 		t.Fatalf("stored %+v, want b's task with state unknown", got)

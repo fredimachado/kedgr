@@ -56,3 +56,48 @@ func TestCommandEvidenceConstructors(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskAndCancelEvidenceConstructors(t *testing.T) {
+	if ex := CaptureTaskExcerpt(""); !ex.IsZero() || ex.Text() != "" {
+		t.Fatalf("CaptureTaskExcerpt(empty) = %+v", ex)
+	}
+	ex := CaptureTaskExcerpt("bad\x00image café \n" + strings.Repeat("e", 200))
+	if ex.IsZero() || len(ex.Text()) != maxTaskExcerptBytes || strings.Contains(ex.Text(), "\x00") || !strings.HasPrefix(ex.Text(), "bad?image caf? ?") {
+		t.Fatalf("CaptureTaskExcerpt = len %d %q", len(ex.Text()), ex.Text())
+	}
+
+	if r := TaskRejected("web", TaskExcerpt{}); r.Code() != RolloutTaskFailed || r.Text() != "role web: task failed" || !r.Evidence() {
+		t.Fatalf("TaskRejected(zero) = %+v", r)
+	}
+	if r := TaskRejected("web", CaptureTaskExcerpt("no suitable node")); r.Code() != RolloutTaskRejected || r.Text() != "role web: task failed: no suitable node" || !r.Evidence() {
+		t.Fatalf("TaskRejected(excerpt) = %+v", r)
+	}
+	if r := TaskRejected("BAD", CaptureTaskExcerpt("x")); r != Fixed(RolloutFailed) {
+		t.Fatalf("TaskRejected(BAD) = %+v", r)
+	}
+	if r := TaskExit("web", 0); r.Code() != RolloutTaskExited || r.Text() != "role web: task exited with code 0" {
+		t.Fatalf("TaskExit(0) = %+v", r)
+	}
+	if r := CancelledBy("tok"); r.Code() != OperationCancelledBy || r.Text() != "cancelled by tok" || !r.Evidence() {
+		t.Fatalf("CancelledBy(tok) = %+v", r)
+	}
+	for _, bad := range []string{"", "bad\nactor", strings.Repeat("a", MaxExplanationBytes)} {
+		if r := CancelledBy(bad); r != Fixed(OperationFailed) {
+			t.Fatalf("CancelledBy(%q) = %+v, want OperationFailed", bad, r)
+		}
+	}
+
+	if got := JoinEvidence(nil); !got.IsZero() {
+		t.Fatalf("JoinEvidence(nil) = %+v, want zero", got)
+	}
+	one := TaskExit("web", 2)
+	if got := JoinEvidence([]Reason{{}, one}); got != one {
+		t.Fatalf("JoinEvidence(one) = %+v, want %+v", got, one)
+	}
+	two := TaskOOM("worker")
+	joined := JoinEvidence([]Reason{one, two})
+	want := "role web: task exited with code 2; role worker: task was killed: out of memory"
+	if joined.Code() != RolloutCombinedEvidence || joined.Text() != want || !joined.Evidence() || !joined.FitsExplanation() {
+		t.Fatalf("JoinEvidence(two) = %+v, want %q", joined, want)
+	}
+}

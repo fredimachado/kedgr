@@ -861,7 +861,7 @@ func (c *Controller) Recover(ctx context.Context) error {
 		// Compose has no compensation: the next deploy converges the project, as up is idempotent.
 		return c.finishRecovery(ctx, op, state.Outcome{State: "interrupted", Err: string(errComposeInterrupted), SchemaBefore: before, SchemaAfter: after})
 	}
-	reason = c.captureInterrupted(ctx, op.ID, intents)
+	reason = c.captureInterrupted(ctx, op.ID, intents).Text()
 	if err = c.compensateRollout(ctx, op.App, intents); err != nil {
 		return required("service recovery required")
 	}

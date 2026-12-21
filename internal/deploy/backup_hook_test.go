@@ -12,6 +12,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/backup"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -141,14 +142,14 @@ func TestAFailedPreDeployBackupStopsTheDeployBeforeTheMigration(t *testing.T) {
 	if len(d) != 1 || d[0].Kind != "backup" || d[0].Name != "main-db" || d[0].Role != "pre_hook" || d[0].Index != 1 || d[0].Error != "upload failed: access denied" || d[0].Logs != "" {
 		t.Fatalf("diagnostics: %+v", d)
 	}
-	if reason := failureReason(d, ""); reason != "pre-deploy backup main-db failed: upload failed" {
-		t.Fatalf("reason %q", reason)
+	if r := failureReason(d, reason.Reason{}); r.Text() != "pre-deploy backup main-db failed: upload failed" {
+		t.Fatalf("reason %q", r.Text())
 	}
-	if got := hookFailureText(err, "pre"); got != "pre-deploy backup failed" || !PublicMessage(got) {
-		t.Fatalf("operation error %q", got)
+	if got := hookFailureText(err, "pre"); got.Text() != "pre-deploy backup failed" || !PublicMessage(got.Text()) {
+		t.Fatalf("operation error %q", got.Text())
 	}
-	if got := hookFailureText(errors.New("x"), "pre"); got != "pre-deploy command failed" {
-		t.Fatalf("a command failure: %q", got)
+	if got := hookFailureText(errors.New("x"), "pre"); got.Text() != "pre-deploy command failed" {
+		t.Fatalf("a command failure: %q", got.Text())
 	}
 }
 
@@ -158,17 +159,17 @@ func TestABackupThatCannotStartFailsTheHookWithItsRefusal(t *testing.T) {
 	setHooks(p, []manifest.Hook{{Backup: "main-db"}}, nil, nil)
 	_, _, err := c.runPre(context.Background(), id, p)
 	d := failureDiagnostics(err)
-	if len(d) != 1 || failureReason(d, "") != "pre-deploy backup main-db failed: backup credentials unavailable" {
+	if len(d) != 1 || failureReason(d, reason.Reason{}).Text() != "pre-deploy backup main-db failed: backup credentials unavailable" {
 		t.Fatalf("diagnostics %+v for %v", d, err)
 	}
 	fb.err = errors.New("dial tcp 10.0.0.5: connection refused")
 	_, _, err = c.runPre(context.Background(), id, p)
-	if reason := failureReason(failureDiagnostics(err), ""); strings.Contains(reason, "10.0.0.5") || reason != "pre-deploy backup main-db failed: backup could not run" {
-		t.Fatalf("reason %q", reason)
+	if r := failureReason(failureDiagnostics(err), reason.Reason{}).Text(); strings.Contains(r, "10.0.0.5") || r != "pre-deploy backup main-db failed: backup could not run" {
+		t.Fatalf("reason %q", r)
 	}
 	c.Backups = nil
 	_, _, err = c.runPre(context.Background(), id, p)
-	if err == nil || failureReason(failureDiagnostics(err), "") != "pre-deploy backup main-db failed: backups unavailable" {
+	if err == nil || failureReason(failureDiagnostics(err), reason.Reason{}).Text() != "pre-deploy backup main-db failed: backups unavailable" {
 		t.Fatalf("without a runner: %v", err)
 	}
 }
@@ -209,11 +210,11 @@ func TestAFailedPostDeployBackupIsReportedLikeAPostCommand(t *testing.T) {
 	setHooks(p, nil, []manifest.Hook{{Backup: "main-db"}}, nil)
 	err := c.runPost(context.Background(), id, p)
 	d := failureDiagnostics(err)
-	if len(d) != 1 || d[0].Role != "post_hook" || failureReason(d, "") != "post-deploy backup main-db failed: preparation failed" {
+	if len(d) != 1 || d[0].Role != "post_hook" || failureReason(d, reason.Reason{}).Text() != "post-deploy backup main-db failed: preparation failed" {
 		t.Fatalf("diagnostics %+v for %v", d, err)
 	}
-	if got := hookFailureText(err, "post"); got != "post-deploy backup failed" || !PublicMessage(got) {
-		t.Fatalf("operation error %q", got)
+	if got := hookFailureText(err, "post"); got.Text() != "post-deploy backup failed" || !PublicMessage(got.Text()) {
+		t.Fatalf("operation error %q", got.Text())
 	}
 	fb.result = BackupResult{RunID: 4, Status: "succeeded"}
 	if err = c.runPost(context.Background(), id, p); err != nil {

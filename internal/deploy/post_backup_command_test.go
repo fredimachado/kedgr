@@ -327,7 +327,7 @@ func TestPostDeployVolumeBackupFailsAtOnceWhileACommandLeftRunningHoldsItsBefore
 		p := preparedPlan{Image: image, Request: Request{DeployRequest: api.DeployRequest{App: "web", Manifest: m}}}
 		begin := time.Now()
 		err = c.runBackupHook(ctx, op.ID, p, "post_hook", 1, "data")
-		if err == nil || hookFailureText(err, "post") != "post-deploy backup failed" || ctx.Err() != nil {
+		if err == nil || hookFailureText(err, "post").Text() != "post-deploy backup failed" || ctx.Err() != nil {
 			t.Fatalf("backup hook: %v (ctx %v)", err, ctx.Err())
 		}
 		if waited := time.Since(begin); waited != 0 {

@@ -41,10 +41,12 @@ const (
 // Diagnostic is evidence about one failed piece of an operation.
 type Diagnostic = api.Diagnostic
 
-// rolloutDiagnostic keeps capture notes out of the task error used to explain a rollout failure.
+// rolloutDiagnostic keeps capture notes out of the task error used to explain a rollout failure,
+// and carries the private reviewed TaskExcerpt separately from sealed Diagnostic JSON.
 type rolloutDiagnostic struct {
 	Diagnostic
-	notes []string
+	notes   []string
+	excerpt reason.TaskExcerpt
 }
 
 // diagnosticEngine is what capture needs from Docker beyond the rollout. An engine without it records the Swarm view only.
@@ -57,6 +59,8 @@ type diagnosticEngine interface {
 type oneOffFailure struct {
 	err        error
 	diagnostic Diagnostic
+	public     reason.Reason
+	timedOut   bool
 }
 
 func (f *oneOffFailure) Error() string { return f.err.Error() }
@@ -116,8 +120,8 @@ var dockerStates = map[string]bool{"": true, "created": true, "running": true, "
 const errContainerHidden = "container error not shown"
 
 // remoteDiagnosis reads a container on a registered server, through its node. The node's answer is checked like any
-// input from outside the agent: a container state or health state outside Docker's set becomes "unknown", and a container
-// error that is not a public message becomes a fixed note.
+// input from outside the agent: a container state or health state outside Docker's set becomes "unknown", and any
+// nonempty container error becomes a fixed note.
 type remoteDiagnosis struct{ diagnosticEngine }
 
 func (r remoteDiagnosis) DiagnoseContainer(ctx context.Context, id string) (engine.ContainerDiagnosis, error) {
@@ -131,7 +135,7 @@ func (r remoteDiagnosis) DiagnoseContainer(ctx context.Context, id string) (engi
 	if !dockerHealth[d.Health] {
 		d.Health = "unknown"
 	}
-	if d.Error != "" && !PublicMessage(d.Error) {
+	if d.Error != "" {
 		d.Error = errContainerHidden
 	}
 	return d, nil
@@ -233,13 +237,51 @@ func logsInto(ctx context.Context, de diagnosticEngine, d *Diagnostic, redact fu
 	return ""
 }
 
+// taskExcerptCapturer holds one capture pass's acquired secret redactor so captureRollout
+// does not re-read the secret inventory per task.
+type taskExcerptCapturer struct {
+	redact     func(string) string
+	redactable bool
+}
+
+func (c *Controller) newTaskExcerptCapturer(ctx context.Context) taskExcerptCapturer {
+	redact, ok := c.redactor(ctx)
+	if !ok {
+		return taskExcerptCapturer{}
+	}
+	return taskExcerptCapturer{redact: redact, redactable: true}
+}
+
+func (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcerpt {
+	if !cap.redactable {
+		return reason.TaskExcerpt{}
+	}
+	raw := task.Err
+	if raw == "" && (task.State == "rejected" || task.State == "failed") {
+		raw = task.Message
+	}
+	if raw == "" {
+		return reason.TaskExcerpt{}
+	}
+	return reason.CaptureTaskExcerpt(cap.redact(raw))
+}
+
+// captureTaskExcerpt is the reviewed deploy adapter that reads only a Swarm task's Err
+// (or Message for a rejected or failed task), redacts it against the complete managed
+// secret inventory, and returns a bounded TaskExcerpt. When the secret inventory cannot
+// be read, it returns a zero TaskExcerpt.
+func (c *Controller) captureTaskExcerpt(ctx context.Context, task engine.ServiceTask) reason.TaskExcerpt {
+	return c.newTaskExcerptCapturer(ctx).capture(task)
+}
+
 // captureRollout collects evidence for every task of the operation's generation of every role in the rollout, before
 // compensation removes anything: newest tasks first, at most five per role, including failed, shut down and rejected ones.
 // A task that runs healthy needs none. Each Docker call has a short timeout, and a piece that cannot be read is recorded
 // as a capture note. The role set records uptime roles with full replica coverage at capture time.
 func (c *Controller) captureRollout(ctx context.Context, opID string, work []roleWork) ([]rolloutDiagnostic, map[string]bool) {
-	redact, redactable := c.redactor(ctx)
-	if !redactable {
+	capturer := c.newTaskExcerptCapturer(ctx)
+	redact := capturer.redact
+	if !capturer.redactable {
 		redact = func(string) string { return "" }
 	}
 	hostOf := c.taskDiagnosticHosts()
@@ -247,7 +289,7 @@ func (c *Controller) captureRollout(ctx context.Context, opID string, work []rol
 	ready := make(map[string]bool)
 	uncovered := make(map[string]bool)
 	for _, w := range work {
-		evidence, covered := c.captureRole(ctx, opID, w.intent, hostOf, redact, redactable)
+		evidence, covered := c.captureRole(ctx, opID, w.intent, hostOf, capturer, redact)
 		out = append(out, evidence...)
 		if covered {
 			if !uncovered[w.intent.Role] {
@@ -310,7 +352,7 @@ func (c *Controller) taskDiagnosticHosts() taskDiagnosticHost {
 	}
 }
 
-func (c *Controller) captureRole(ctx context.Context, opID string, intent state.Intent, hostOf taskDiagnosticHost, redact func(string) string, redactable bool) ([]rolloutDiagnostic, bool) {
+func (c *Controller) captureRole(ctx context.Context, opID string, intent state.Intent, hostOf taskDiagnosticHost, capturer taskExcerptCapturer, redact func(string) string) ([]rolloutDiagnostic, bool) {
 	role, name, serviceID, uptime := intent.Role, intent.Name, intent.ServiceID, intent.Uptime
 	unavailable := func(note string) []rolloutDiagnostic {
 		d := Diagnostic{Kind: "task", Name: name, Role: role, Captured: time.Now().UTC()}
@@ -381,6 +423,7 @@ func (c *Controller) captureRole(ctx context.Context, opID string, intent state.
 			break
 		}
 		d := Diagnostic{Kind: "task", Name: name, Role: role, TaskID: t.ID, Container: t.ContainerID, State: t.State, Captured: time.Now().UTC()}
+		excerpt := capturer.capture(t)
 		if t.Err != "" {
 			d.Error = redact(t.Err)
 		} else if t.State == "rejected" || t.State == "failed" {
@@ -402,12 +445,12 @@ func (c *Controller) captureRole(ctx context.Context, opID string, intent state.
 				if uptime == 0 && t.State == "running" && healthy {
 					continue
 				}
-				notes = []string{inspectNote, logsInto(ctx, de, &d, redact, redactable)}
+				notes = []string{inspectNote, logsInto(ctx, de, &d, redact, capturer.redactable)}
 			default:
 				notes = []string{note}
 			}
 		}
-		out = append(out, rolloutDiagnostic{Diagnostic: d, notes: notes})
+		out = append(out, rolloutDiagnostic{Diagnostic: d, notes: notes, excerpt: excerpt})
 	}
 	return out, covered
 }
@@ -472,7 +515,7 @@ func (c *Controller) storeDiagnostics(ctx context.Context, opID string, d []Diag
 
 // recordRolloutFailure captures and stores the evidence of a failed rollout and returns the public reason. It runs before
 // anything is cleaned up. The fallback applies when the evidence names no failing role.
-func (c *Controller) recordRolloutFailure(ctx context.Context, opID string, work []roleWork, fallback string, gaveUp *errStartAttempts) string {
+func (c *Controller) recordRolloutFailure(ctx context.Context, opID string, work []roleWork, fallback reason.Reason, gaveUp *errStartAttempts) reason.Reason {
 	capCtx, cancel := captureContext(ctx)
 	defer cancel()
 	captured, ready := c.captureRollout(capCtx, opID, work)
@@ -481,14 +524,14 @@ func (c *Controller) recordRolloutFailure(ctx context.Context, opID string, work
 		delete(ready, gaveUp.Role)
 	}
 	evidence := make([]Diagnostic, 0, len(captured))
-	var failed []Diagnostic
+	var failed []rolloutDiagnostic
 	for _, item := range captured {
 		d := item.Diagnostic
 		if gaveUp != nil && d.Role == gaveUp.Role {
 			d.GaveUpAfter = gaveUp.Limit
 		}
 		if !ready[d.Role] {
-			failed = append(failed, d)
+			failed = append(failed, rolloutDiagnostic{Diagnostic: d, excerpt: item.excerpt})
 		}
 		for _, note := range item.notes {
 			addNote(&d, note)
@@ -496,7 +539,7 @@ func (c *Controller) recordRolloutFailure(ctx context.Context, opID string, work
 		evidence = append(evidence, d)
 	}
 	c.storeDiagnostics(capCtx, opID, capDiagnostics(evidence))
-	return failureReason(failed, fallback)
+	return summarizeEvidence(failed, fallback)
 }
 
 // recordComposeUpFailure stores what a failed up, upErr, left to show. On the agent's server that is the tail of its
@@ -704,10 +747,10 @@ func composeMatchByte(pattern []byte, fallback []int, matched int, b byte) int {
 }
 
 // captureInterrupted keeps the evidence of an interrupted rollout before recovery compensates it, unless the operation
-// already has some. It returns the public reason the evidence adds up to, or "".
-func (c *Controller) captureInterrupted(ctx context.Context, opID string, intents []state.Intent) string {
+// already has some. It returns the public reason the evidence adds up to, or zero.
+func (c *Controller) captureInterrupted(ctx context.Context, opID string, intents []state.Intent) reason.Reason {
 	if existing, err := c.Store.Diagnostics(ctx, opID); err != nil || len(existing) > 0 {
-		return ""
+		return reason.Reason{}
 	}
 	var work []roleWork
 	for _, i := range intents {
@@ -716,19 +759,23 @@ func (c *Controller) captureInterrupted(ctx context.Context, opID string, intent
 		}
 	}
 	if len(work) == 0 {
-		return ""
+		return reason.Reason{}
 	}
-	return c.recordRolloutFailure(ctx, opID, work, "", nil)
+	return c.recordRolloutFailure(ctx, opID, work, reason.Reason{}, nil)
 }
 
-// recordOneOffFailure stores the evidence a failed hook or migration carried and returns the public reason, or "" when the
+// recordOneOffFailure stores the evidence a failed hook or migration carried and returns the public reason, or zero when the
 // failure carried none.
-func (c *Controller) recordOneOffFailure(ctx context.Context, opID string, err error) string {
+func (c *Controller) recordOneOffFailure(ctx context.Context, opID string, err error) reason.Reason {
 	capCtx, cancel := captureContext(ctx)
 	defer cancel()
 	d := failureDiagnostics(err)
 	c.storeDiagnostics(capCtx, opID, d)
-	return failureReason(d, "")
+	var f *oneOffFailure
+	if errors.As(err, &f) && !f.public.IsZero() {
+		return f.public
+	}
+	return failureReason(d, reason.Reason{})
 }
 
 // rolloutFallback is the public reason when no task left evidence, chosen from the rollout's own error.
@@ -796,93 +843,89 @@ func addStoppedFirst(r reason.Reason, app manifest.App, work []roleWork) reason.
 	return reason.WithStoppedFirst(r, stoppedFirstRoles(app, work))
 }
 
-// Transitional string adapter used only by unwindDeploy while recordRolloutFailure still returns string
-// (to be removed when slice 6 part 2 migrates recordRolloutFailure to return reason.Reason).
-func addStoppedFirstText(cause string, app manifest.App, work []roleWork) string {
-	note := addStoppedFirst(reason.Reason{}, app, work).Text()
-	if note == "" {
-		return cause
-	}
-	if room := maxReasonBytes - len(note) - len("; "); len(cause) > room {
-		cause = printable(cause, max(room, 0))
-	}
-	if cause == "" {
-		return printable(note, maxReasonBytes)
-	}
-	return printable(cause+"; "+note, maxReasonBytes)
-}
-
-// failureReason summarizes diagnostics into one public line, "role <r>: <what happened>" per role joined by "; ", and
-// "<command> exited with code N" for a one-off. It never includes log or health-check text: those can hold secrets or
-// personal data and live only in the sealed diagnostics. fallback is the reason when the diagnostics say nothing.
-func failureReason(d []Diagnostic, fallback string) string {
-	var parts []string
+// summarizeEvidence builds a typed public evidence reason from captured rollout diagnostics,
+// feeding reviewed task excerpts through rolloutDiagnostic.excerpt while never reading Diagnostic.Error.
+func summarizeEvidence(items []rolloutDiagnostic, fallback reason.Reason) reason.Reason {
+	var parts []reason.Reason
 	seen := map[string]bool{}
-	for _, item := range d {
+	for _, item := range items {
 		switch item.Kind {
 		case "task":
 			if seen[item.Role] {
 				continue
 			}
 			seen[item.Role] = true
-			var tasks []Diagnostic
-			for _, t := range d {
+			var tasks []rolloutDiagnostic
+			for _, t := range items {
 				if t.Kind == "task" && t.Role == item.Role {
 					tasks = append(tasks, t)
 				}
 			}
-			if cause := taskCause(tasks); cause != "" {
-				parts = append(parts, "role "+printable(item.Role, 64)+": "+cause)
+			if r := taskEvidenceReason(item.Role, tasks); !r.IsZero() {
+				parts = append(parts, r)
 			}
 		case "oneoff":
-			parts = append(parts, oneOffCause(item))
+			parts = append(parts, oneOffReason(item.Diagnostic, strings.HasPrefix(item.Error, errTimedOut)))
 		case "backup":
-			parts = append(parts, backupCause(item))
+			parts = append(parts, backupCauseReason(item.Diagnostic))
 		}
 	}
-	reason := strings.Join(parts, "; ")
-	if reason == "" {
-		reason = fallback
+	if combined := reason.JoinEvidence(parts); !combined.IsZero() {
+		return combined
 	}
-	return printable(reason, maxReasonBytes)
+	return fallback
 }
 
-// taskCause says what went wrong with one role's tasks, newest first.
-func taskCause(tasks []Diagnostic) string {
+// failureReason summarizes diagnostics into one typed public evidence reason from fixed and numeric facts only.
+// It never promotes Diagnostic.Error, logs, or health-check text into public prose; reviewed task excerpts enter
+// through summarizeEvidence instead.
+func failureReason(d []Diagnostic, fallback reason.Reason) reason.Reason {
+	items := make([]rolloutDiagnostic, len(d))
+	for i, item := range d {
+		items[i] = rolloutDiagnostic{Diagnostic: item}
+	}
+	return summarizeEvidence(items, fallback)
+}
+
+// taskEvidenceReason selects what went wrong with one role's tasks, newest first, preserving
+// OOM -> health -> exit -> reviewed excerpt -> failed count -> deadline precedence.
+func taskEvidenceReason(role string, tasks []rolloutDiagnostic) reason.Reason {
 	failed := 0
 	for _, t := range tasks {
 		if t.State == "failed" || t.State == "rejected" {
 			failed++
 		}
 	}
-	cause := ""
-	if anyTask(tasks, func(t Diagnostic) bool { return t.OOMKilled }) != nil {
-		cause = "task was killed: out of memory"
-	} else if t := anyTask(tasks, neverHealthy); t != nil {
-		cause = "container never became healthy"
+	var base reason.Reason
+	if anyRolloutTask(tasks, func(t rolloutDiagnostic) bool { return t.OOMKilled }) != nil {
+		base = reason.TaskOOM(role)
+	} else if t := anyRolloutTask(tasks, func(t rolloutDiagnostic) bool { return neverHealthy(t.Diagnostic) }); t != nil {
+		var lastExit *int
 		if n := len(t.HealthLog); n > 0 {
-			cause += fmt.Sprintf(" (last check: exit %d)", t.HealthLog[n-1].ExitCode)
+			code := t.HealthLog[n-1].ExitCode
+			lastExit = &code
 		}
-	} else if t := anyTask(tasks, exitedOnItsOwn); t != nil {
-		cause = fmt.Sprintf("task exited with code %d", *t.ExitCode)
-	} else if t := anyTask(tasks, func(t Diagnostic) bool { return t.Error != "" && t.State != "running" }); t != nil {
-		cause = "task failed: " + printable(t.Error, maxSwarmErrorBytes)
+		base = reason.TaskUnhealthy(role, lastExit)
+	} else if t := anyRolloutTask(tasks, func(t rolloutDiagnostic) bool { return exitedOnItsOwn(t.Diagnostic) }); t != nil {
+		base = reason.TaskExit(role, *t.ExitCode)
+	} else if t := anyRolloutTask(tasks, func(t rolloutDiagnostic) bool { return !t.excerpt.IsZero() && t.State != "running" }); t != nil {
+		base = reason.TaskRejected(role, t.excerpt)
 	} else if failed > 0 {
-		cause = "task failed"
-	} else if anyTask(tasks, func(t Diagnostic) bool { return t.State != "" || t.TaskID != "" }) != nil {
-		cause = "deploy deadline exceeded before the task was healthy"
+		base = reason.TaskRejected(role, reason.TaskExcerpt{})
+	} else if anyRolloutTask(tasks, func(t rolloutDiagnostic) bool { return t.State != "" || t.TaskID != "" }) != nil {
+		base = reason.TaskDeadline(role)
 	}
-	if cause != "" {
-		if t := anyTask(tasks, func(t Diagnostic) bool { return t.GaveUpAfter > 0 }); t != nil {
-			cause += fmt.Sprintf(" (gave up after %d failed starts)", t.GaveUpAfter)
-		} else if failed > 1 {
-			cause += fmt.Sprintf(" (%d failed tasks)", failed)
-		}
+	if base.IsZero() {
+		return reason.Reason{}
 	}
-	return cause
+	gaveUpAfter := 0
+	if t := anyRolloutTask(tasks, func(t rolloutDiagnostic) bool { return t.GaveUpAfter > 0 }); t != nil {
+		gaveUpAfter = t.GaveUpAfter
+	}
+	return reason.WithTaskAttempts(base, gaveUpAfter, failed)
 }
 
-func anyTask(tasks []Diagnostic, match func(Diagnostic) bool) *Diagnostic {
+func anyRolloutTask(tasks []rolloutDiagnostic, match func(rolloutDiagnostic) bool) *rolloutDiagnostic {
 	for i := range tasks {
 		if match(tasks[i]) {
 			return &tasks[i]
@@ -922,23 +965,17 @@ func oneOffLabel(kind string, index int) string {
 	return "one-off command " + printable(kind, 64)
 }
 
-func oneOffCause(d Diagnostic) string {
-	what := oneOffLabel(d.Name, d.Index)
-	var cause string
+func oneOffReason(d Diagnostic, timedOut bool) reason.Reason {
 	switch {
 	case d.OOMKilled:
-		cause = what + " was killed: out of memory"
-	case strings.HasPrefix(d.Error, errTimedOut):
-		cause = what + " timed out"
+		return reason.OneOffOOM(d.Name, d.Index, d.Attempts)
+	case timedOut:
+		return reason.OneOffTimeout(d.Name, d.Index, d.Attempts)
 	case d.ExitCode != nil:
-		cause = fmt.Sprintf("%s exited with code %d", what, *d.ExitCode)
+		return reason.OneOffExit(d.Name, d.Index, *d.ExitCode, d.Attempts)
 	default:
-		cause = what + " outcome uncertain"
+		return reason.OneOffUncertain(d.Name, d.Index, d.Attempts)
 	}
-	if d.Attempts > 1 {
-		cause += fmt.Sprintf(" (after %d attempts)", d.Attempts)
-	}
-	return cause
 }
 
 // printable keeps the printable ASCII of s, replacing anything else with '?', and cuts it to limit bytes.

@@ -133,6 +133,9 @@ func (c *Controller) runRetrying(parent context.Context, opID string, p prepared
 		}
 		if attempt > 0 {
 			failure.diagnostic.Attempts = attempt + 1
+			if failure.diagnostic.Kind == "oneoff" {
+				failure.public = oneOffReason(failure.diagnostic, failure.timedOut)
+			}
 		}
 		if errors.Is(err, ErrOneOffUncertain) || attempt >= retries {
 			return v, err
@@ -375,7 +378,11 @@ func (c *Controller) runOneOffUntilDone(parent context.Context, opID string, p p
 		if d.ExitCode == nil {
 			d.ExitCode = &exit
 		}
-		return "", &oneOffFailure{err: fmt.Errorf("%s failed with exit code %d", kind, exit), diagnostic: d}
+		return "", &oneOffFailure{
+			err:        fmt.Errorf("%s failed with exit code %d", kind, exit),
+			diagnostic: d,
+			public:     oneOffReason(d, false),
+		}
 	}
 	if !version {
 		return "", nil
@@ -455,10 +462,16 @@ func (c *Controller) uncertainOneOff(parent, ctx context.Context, host Host, ser
 	defer cancel()
 	d := c.captureOneOff(capCtx, host, server, id, kind)
 	d.Index = commandIndex(kind, ordinal)
-	if errors.Is(cause, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	timedOut := errors.Is(cause, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+	if timedOut {
 		addNote(&d, errTimedOut+" after "+timeout.String())
 	}
-	return &oneOffFailure{err: ErrOneOffUncertain, diagnostic: d}
+	return &oneOffFailure{
+		err:        ErrOneOffUncertain,
+		diagnostic: d,
+		public:     oneOffReason(d, timedOut),
+		timedOut:   timedOut,
+	}
 }
 
 // commandIndex is the 1-based position of a pre or post-deploy command among the manifest's, or 0 for any other one-off.

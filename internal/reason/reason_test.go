@@ -323,6 +323,12 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"rollout.final_verification_unavailable", "final verification unavailable", "", false},
 	{"rollout.final_health_failed", "final health verification failed", "", false},
 	{"rollout.final_drain_failed", "final drain verification failed", "", false},
+
+	{"deploy.pre_backup_failed", "pre-deploy backup failed", "", false},
+	{"deploy.post_backup_failed", "post-deploy backup failed", "", false},
+	{"deploy.pre_command_failed", "pre-deploy command failed", "", false},
+	{"deploy.post_command_failed", "post-deploy command failed", "", false},
+	{"rollout.failed_cleaned_up", "rollout failed and was cleaned up", "", false},
 }
 
 var expectedFixedEvidence = map[Code]bool{

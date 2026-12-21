@@ -47,27 +47,36 @@ func backupCategory(detail string) string {
 	return printable(detail, 100)
 }
 
-// backupCause says what went wrong with a backup hook, for the reason of a failed deploy. It never includes more than the
-// category: the run's own detail is in the sealed diagnostics.
-func backupCause(d Diagnostic) string {
-	when := "pre-deploy"
-	if d.Role == "post_hook" {
-		when = "post-deploy"
-	}
-	return fmt.Sprintf("%s backup %s failed: %s", when, printable(d.Name, 64), backupCategory(d.Error))
+// backupCauseReason returns the typed public evidence for a failed backup hook.
+func backupCauseReason(d Diagnostic) reason.Reason {
+	return reason.BackupHookStage(d.Role == "post_hook", d.Name, backupCategory(d.Error))
 }
 
 // hookFailureText is the public error of an operation whose hook failed: when is "pre" or "post".
-func hookFailureText(err error, when string) string {
+func hookFailureText(err error, when string) reason.Reason {
 	var f *oneOffFailure
 	if errors.As(err, &f) && f.diagnostic.Kind == "backup" {
-		return when + "-deploy backup failed"
+		switch when {
+		case "pre":
+			return reason.Fixed(reason.PreDeployBackupFailed)
+		case "post":
+			return reason.Fixed(reason.PostDeployBackupFailed)
+		default:
+			return reason.Fixed(reason.OperationFailed)
+		}
 	}
 	// A command whose server cannot be used, by its placement, never ran: the refusal says why.
 	if r, ok := reason.From(err); ok {
-		return r.Text()
+		return r
 	}
-	return when + "-deploy command failed"
+	switch when {
+	case "pre":
+		return reason.Fixed(reason.PreDeployCommandFailed)
+	case "post":
+		return reason.Fixed(reason.PostDeployCommandFailed)
+	default:
+		return reason.Fixed(reason.OperationFailed)
+	}
 }
 
 // runBackupHook runs the backup of a `backup:` hook and waits for it. kind is "pre_hook" or "post_hook" and index is the

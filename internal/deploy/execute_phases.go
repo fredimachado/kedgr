@@ -377,16 +377,19 @@ func (c *Controller) runDeployPre(ctx context.Context, d *deployRun) bool {
 	d.outcome.SchemaBefore = before
 	d.outcome.SchemaAfter = after
 	if err != nil {
+		ev := c.recordOneOffFailure(ctx, d.opID, err)
 		if errors.Is(err, ErrOneOffUncertain) {
 			d.outcome.State = "recovery_required"
 			d.outcome.Err = "one-off outcome uncertain"
-		} else {
-			d.outcome.Err = hookFailureText(err, "pre")
+			d.outcome.Reason = ev.Text()
+			return false
 		}
-		d.outcome.Reason = c.recordOneOffFailure(ctx, d.opID, err)
-		if d.outcome.State != "recovery_required" {
-			d.outcome = failedOutcomeAt(stepDeployPre, d.outcome.Err, d.outcome)
+		cat := hookFailureText(err, "pre")
+		base := d.outcome
+		if !ev.IsZero() && ev.Evidence() {
+			base.Public = reason.RecordOf(cat, ev)
 		}
+		d.outcome = failureOutcomeAt(stepDeployPre, cat, base)
 		return false
 	}
 	return true
@@ -456,13 +459,8 @@ func (c *Controller) unwindDeploy(ctx context.Context, d *deployRun, cause error
 	// The evidence is read first: compensation deletes a created service together with its tasks and their logs.
 	var gaveUp *errStartAttempts
 	errors.As(cause, &gaveUp)
-	fallback := rolloutFallback(cause)
-	recorded := c.recordRolloutFailure(ctx, d.opID, d.work, fallback.Text(), gaveUp)
-	if recorded == fallback.Text() {
-		d.outcome.Reason = addStoppedFirst(fallback, app, touched).Text()
-	} else {
-		d.outcome.Reason = addStoppedFirstText(recorded, app, touched)
-	}
+	ev := addStoppedFirst(c.recordRolloutFailure(ctx, d.opID, d.work, rolloutFallback(cause), gaveUp), app, touched)
+	d.outcome.Reason = ev.Text()
 	recoveryErr := c.compensateTouchedRoles(ctx, d.opID, req.App, touched)
 	if recoveryErr != nil {
 		logger := logctx.From(ctx, c.Log)
@@ -475,7 +473,12 @@ func (c *Controller) unwindDeploy(ctx context.Context, d *deployRun, cause error
 		d.outcome.Err = "rollout recovery required"
 		return
 	}
-	d.outcome = failedOutcomeAt(stepDeployRollout, "rollout failed and was cleaned up", d.outcome)
+	cat := reason.Fixed(reason.RolloutFailedCleanedUp)
+	base := d.outcome
+	if !ev.IsZero() && ev.Evidence() {
+		base.Public = reason.RecordOf(cat, ev)
+	}
+	d.outcome = failureOutcomeAt(stepDeployRollout, cat, base)
 	for _, done := range touched {
 		if done.intent.Kind == "update" {
 			d.outcome.State = "rolled_back"
@@ -605,11 +608,16 @@ func (c *Controller) finishDeployRelease(ctx context.Context, d *deployRun) {
 		d.outcome = state.Outcome{
 			State: "recovery_required", Err: "post-deploy command outcome uncertain",
 			SchemaBefore: d.outcome.SchemaBefore, SchemaAfter: d.outcome.SchemaAfter,
-			Reason: c.recordOneOffFailure(ctx, d.opID, err),
+			Reason: c.recordOneOffFailure(ctx, d.opID, err).Text(),
 		}
 	case err != nil:
-		d.outcome.Reason = c.recordOneOffFailure(ctx, d.opID, err)
-		d.outcome = failedOutcomeAt(stepDeployPost, hookFailureText(err, "post"), d.outcome)
+		ev := c.recordOneOffFailure(ctx, d.opID, err)
+		cat := hookFailureText(err, "post")
+		base := d.outcome
+		if !ev.IsZero() && ev.Evidence() {
+			base.Public = reason.RecordOf(cat, ev)
+		}
+		d.outcome = failureOutcomeAt(stepDeployPost, cat, base)
 	case publishErr != nil:
 		// The new version runs and its release is recorded. Only its routes are missing.
 		d.outcome = failedOutcomeAt(stepDeployPublish, ingressFailure(publishErr, errIngressPublish), d.outcome)

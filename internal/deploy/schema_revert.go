@@ -133,15 +133,16 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 	case err == nil:
 	case errors.Is(err, ErrOneOffUncertain):
 		// Recovery owns the rest: it stops any revert container still running, then finishes the operation.
-		return state.Outcome{State: "recovery_required", Err: "schema revert outcome uncertain", SchemaBefore: before, SchemaAfter: after, Reason: c.recordOneOffFailure(ctx, op.ID, err)}
+		return state.Outcome{State: "recovery_required", Err: "schema revert outcome uncertain", SchemaBefore: before, SchemaAfter: after, Reason: c.recordOneOffFailure(ctx, op.ID, err).Text()}
 	case errors.Is(err, errRevertMismatch):
 		out = failureOutcomeAt(stepRollbackTarget, reason.Fixed(reason.SchemaRevertTargetMismatch), out)
 	default:
 		evidence := c.recordOneOffFailure(ctx, op.ID, err)
-		out = failureOutcomeAt(stepRollbackCommand, reason.Fixed(reason.SchemaRevertFailed), out)
-		if evidence != "" {
-			out.Reason = evidence
+		cat := reason.Fixed(reason.SchemaRevertFailed)
+		if !evidence.IsZero() && evidence.Evidence() {
+			out.Public = reason.RecordOf(cat, evidence)
 		}
+		out = failureOutcomeAt(stepRollbackCommand, cat, out)
 	}
 	return out
 }
