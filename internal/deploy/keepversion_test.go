@@ -219,8 +219,15 @@ func TestKeepVersionRefusesAtExecuteWhenTheAppChangedAfterStart(t *testing.T) {
 	c := &Controller{Engine: engine9, Hosts: hostOf(engine9), Store: s, Environment: "test"}
 	c.execute(context.Background(), op, Actor{ID: "admin"}, Request{DeployRequest: api.DeployRequest{RequestID: "keep", App: "web", KeepVersion: true, KeepDigest: keepDigest("a"), Manifest: dockerManifest(nil)}})
 	got, err := s.Operation(context.Background(), op.ID)
-	if err != nil || got.State != "failed" || got.Err != keepDigestChanged {
-		t.Fatalf("operation %+v: %v", got, err)
+	const wantStep = "deploy failed before the rollout: version selection"
+	if err != nil || got.State != "failed" || got.Err != keepDigestChanged || got.Reason != wantStep {
+		t.Fatalf("operation %+v: %v (want err %q, reason %q)", got, err, keepDigestChanged, wantStep)
+	}
+	if got.Public.Category().Code() != reason.DeployKeepChanged || got.Public.Reason().Code() != reason.DeployVersion {
+		t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.DeployKeepChanged, reason.DeployVersion)
+	}
+	if cat, exp := OperationMessages(got); cat != keepDigestChanged || exp != wantStep {
+		t.Fatalf("GET OperationMessages = (%q, %q), want (%q, %q)", cat, exp, keepDigestChanged, wantStep)
 	}
 	if !PublicMessage(got.Err) {
 		t.Fatalf("%q would not be shown to a client", got.Err)

@@ -612,16 +612,31 @@ func TestFailedDeployPhaseHasReason(t *testing.T) {
 //     DeployPreflightFailed / stepDeployVersion when resolveKeepVersion runs inside execute.
 func TestFixedActionableCodesMatchBasePublicMessage(t *testing.T) {
 	t.Run("fixed vocabulary classification matches base PublicMessage rule", func(t *testing.T) {
+		opVisibleActionable := 0
+		categories := 0
 		for _, code := range reason.FixedCodes() {
 			r := reason.Fixed(code)
 			baseActionable := PublicMessage(r.Text()) && !publicFailureCategory(r.Text())
 			operationVisible := r.OperationCategoryText() == r.Text()
-			if r.Actionable() && operationVisible && !baseActionable {
-				t.Errorf("fixed code %s (%q) is actionable and operation-visible, but failed PublicMessage && !publicFailureCategory at base", code, r.Text())
+			if r.Actionable() {
+				if operationVisible {
+					opVisibleActionable++
+					if !baseActionable {
+						t.Errorf("fixed code %s (%q) is actionable and operation-visible, but failed PublicMessage && !publicFailureCategory at base", code, r.Text())
+					}
+				}
+			} else {
+				categories++
+				if baseActionable {
+					t.Errorf("fixed code %s (%q) is category, but satisfied PublicMessage && !publicFailureCategory at base", code, r.Text())
+				}
 			}
-			if !r.Actionable() && baseActionable {
-				t.Errorf("fixed code %s (%q) is category, but satisfied PublicMessage && !publicFailureCategory at base", code, r.Text())
-			}
+		}
+		if opVisibleActionable == 0 {
+			t.Fatal("classification loop covered 0 operation-visible actionable fixed codes")
+		}
+		if categories == 0 {
+			t.Fatal("classification loop covered 0 category fixed codes")
 		}
 	})
 

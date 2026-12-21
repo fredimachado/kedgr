@@ -451,11 +451,33 @@ func TestDeploymentRefusalPrecedence(t *testing.T) {
 
 		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
 		want := reason.KeepChanged("web", "example/web@"+keepDigest("b"), "example/web@"+keepDigest("a")).Text()
-		if got.State != "failed" || got.Err != want || got.Reason != want {
-			t.Fatalf("got state=%q err=%q reason=%q, want %q", got.State, got.Err, got.Reason, want)
+		const wantStep = "deploy failed before the rollout: version selection"
+		if got.State != "failed" || got.Err != want || got.Reason != wantStep {
+			t.Fatalf("got state=%q err=%q reason=%q, want failed %q / %q", got.State, got.Err, got.Reason, want, wantStep)
 		}
-		if got.Public.Category().Code() != reason.DeployKeepChanged || got.Public.Reason().Code() != reason.DeployKeepChanged {
-			t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.DeployKeepChanged, reason.DeployKeepChanged)
+		if got.Public.Category().Code() != reason.DeployKeepChanged || got.Public.Reason().Code() != reason.DeployVersion {
+			t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.DeployKeepChanged, reason.DeployVersion)
+		}
+		cat, exp := OperationMessages(got)
+		if cat != want || exp != wantStep {
+			t.Fatalf("GET OperationMessages = (%q, %q), want (%q, %q)", cat, exp, want, wantStep)
+		}
+		hist, err := c.Store.DeployHistory(t.Context(), req.App)
+		if err != nil {
+			t.Fatalf("DeployHistory: %v", err)
+		}
+		var matched bool
+		for _, h := range hist {
+			if h.OperationID == got.ID {
+				matched = true
+				hCat, hExp := OperationMessages(state.Operation{State: h.State, Err: h.Err, Reason: h.Reason, Public: h.Public})
+				if hCat != want || hExp != wantStep {
+					t.Fatalf("history OperationMessages = (%q, %q), want (%q, %q)", hCat, hExp, want, wantStep)
+				}
+			}
+		}
+		if !matched {
+			t.Fatalf("operation %s missing from DeployHistory", got.ID)
 		}
 	})
 
