@@ -382,8 +382,13 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 	}
 }
 
+var testedNonDeployOperationKinds = []string{
+	"restart", "scale", "remove", "destroy", "restore", "exec", "run",
+	"prune", "ingress", "rollback", "park", handoffPullKind, handoffStartKind,
+}
+
 func TestFailedOperationKindHasReason(t *testing.T) {
-	for _, kind := range []string{"restart", "scale", "remove", "destroy", "restore", "exec", "run", "prune", "ingress", "rollback", "park", handoffPullKind, handoffStartKind} {
+	for _, kind := range testedNonDeployOperationKinds {
 		t.Run(kind, func(t *testing.T) {
 			c := &Controller{Store: openStore(t), Environment: "test"}
 			req := failureProbeRequest()

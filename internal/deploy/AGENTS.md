@@ -25,13 +25,16 @@
   dropped and the operation stays `running` with the lock held.
   Failure-outcome tests set `Protected` and every other sticky field and
   assert the stored result, so silently clearing one cannot pass unnoticed.
-- Construct every failed outcome through `failedAt` or `failedOutcomeAt`, and
-  non-failed terminal outcomes through `recoveryOutcome`, `interruptedOutcome`,
-  and `withEvidence` in `failure.go`, using concrete `reason.Reason` values
-  (`deploy.Refusal` aliases `reason.Reason` and is never convertible from
-  `string`). `state.Outcome` and `deploy.OperationEvent` carry `reason.Record`
-  as their sole failure payload; never copy raw error text into public reasons
-  (#527, #741).
+- Construct every failed outcome through `failedAt` or `failedOutcomeAt` in
+  `failure.go`, using concrete `reason.Reason` values (`deploy.Refusal`
+  aliases `reason.Reason` and is never convertible from `string`). Construct
+  `recovery_required` outcomes through `recoveryOutcome` and `interrupted`
+  outcomes through `interruptedOutcome`. Use `withEvidence` to attach a
+  verified, bounded evidence reason to an outcome without changing its state.
+  Successful (`State: "succeeded"`) and `rolled_back` outcomes are constructed
+  directly, preserving the `rolled_back` transition. `state.Outcome` and
+  `deploy.OperationEvent` carry `reason.Record` as their sole failure payload;
+  never copy raw error text into public reasons (#527, #741).
 - Evidence construction has single reviewed owners: `reason.CaptureTaskExcerpt`
   is referenced only by `taskExcerptCapturer.capture`, `reason.CaptureCommandExcerpt`
   only by `Controller.captureCommandTail` (called through `Controller.lastLines`),
