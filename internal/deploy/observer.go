@@ -23,8 +23,11 @@ type OperationEvent struct {
 	Digest string
 	// State is "running" for a start and the final state for an end.
 	State string
-	// Public carries the typed category and explanation of a failure. Zero for starts and successes.
-	Public  reason.Record
+	// Public carries the typed category and explanation of a failure. Zero for starts, successes and legacy rows.
+	Public reason.Record
+	// legacy carries the pre-migration operation snapshot only when a legacy row (zero Public)
+	// finishes or resolves while keeping its historical explanation. Unexported so callers cannot forge strings.
+	legacy  *state.Operation
 	Started time.Time
 	// Ended is zero for a start.
 	Ended time.Time
@@ -33,6 +36,18 @@ type OperationEvent struct {
 	Resumed bool
 	// Manifest is the manifest that decides the alert policy, when the controller knows it. Nil: the environment's stored settings.
 	Manifest *manifest.Manifest
+}
+
+// Messages projects the event's public (category, explanation) through OperationMessages,
+// preserving carried-forward historical explanations on legacy rows whose Public record is zero.
+func (e OperationEvent) Messages() (category, explanation string) {
+	if !e.Public.IsZero() {
+		return OperationMessages(state.Operation{State: e.State, Public: e.Public})
+	}
+	if e.legacy != nil {
+		return OperationMessages(*e.legacy)
+	}
+	return "", ""
 }
 
 // Observer hears operation starts and ends. A call must return quickly: an observer that sends something does it in the
@@ -127,7 +142,11 @@ func (c *Controller) reportEnd(ctx context.Context, op state.Operation, o state.
 		}
 	}
 	e := c.event(op, o.State, tag, digest)
-	e.Public = o.Public
+	if o.State != "succeeded" && op.Public.IsZero() && op.Reason != "" && (o.Public.Reason().IsZero() || o.Public.Category().Code() == reason.RecoveryResolved) {
+		e.legacy = &state.Operation{State: o.State, Err: o.Public.Category().Text(), Reason: op.Reason}
+	} else {
+		e.Public = o.Public
+	}
 	e.Ended = time.Now()
 	e.Resumed = op.State == "recovery_required"
 	e.Manifest = t.Manifest

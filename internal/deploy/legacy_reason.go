@@ -4,6 +4,7 @@ import (
 	"regexp"
 
 	"kedgr/internal/reason"
+	"kedgr/internal/state"
 )
 
 // Historical dynamic recognisers retained for legacy operations with NULL reason_meta.
@@ -296,6 +297,25 @@ func PublicMessage(s string) bool {
 func publicFailureCategory(s string) bool {
 	_, ok := legacyPublicCategories[s]
 	return ok
+}
+
+// OperationMessages projects an operation's public (category, explanation) pair.
+// Typed records project directly without consulting the frozen legacy vocabulary;
+// legacy rows with zero Public delegate to the isolated historical reader.
+func OperationMessages(o state.Operation) (category, explanation string) {
+	if !o.Public.IsZero() {
+		category = o.Public.Category().PublicText()
+		explanation = o.Public.Reason().Text()
+		if explanation == "" && o.State == "failed" {
+			if category != "" {
+				explanation = category
+			} else {
+				explanation = "operation failed"
+			}
+		}
+		return category, explanation
+	}
+	return LegacyOperationError(o.Err), LegacyOperationReason(o.State, o.Err, o.Reason)
 }
 
 // LegacyOperationError projects a stored legacy operation's error string using the frozen historical vocabulary.

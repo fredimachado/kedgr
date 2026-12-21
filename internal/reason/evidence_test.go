@@ -167,3 +167,80 @@ func TestBackupCategoryClosedAndUnknownFallback(t *testing.T) {
 		t.Fatalf("BackupHookStage(invalid name) = %+v, want OperationFailed", got)
 	}
 }
+
+func TestCommandRefusalRestriction(t *testing.T) {
+	t.Run("rejects every private fixed category", func(t *testing.T) {
+		privateCount := 0
+		for _, code := range FixedCodes() {
+			r := Fixed(code)
+			if r.PublicText() == r.Text() {
+				continue
+			}
+			privateCount++
+			if got := CommandRefusal(r); !got.IsZero() {
+				t.Errorf("CommandRefusal(%s) promoted private label %q into %+v", code, r.Text(), got)
+			}
+		}
+		if privateCount == 0 {
+			t.Fatal("expected private fixed categories in vocabulary")
+		}
+		if got := CommandRefusal(Fixed(ExecJournalFailed)); !got.IsZero() {
+			t.Fatalf("CommandRefusal(ExecJournalFailed) = %+v, want zero", got)
+		}
+	})
+
+	t.Run("rejects non-command fixed refusals, zero, and evidence", func(t *testing.T) {
+		for _, bad := range []Reason{
+			{},
+			Fixed(OperationFailed),
+			Fixed(RecoveryResolved),
+			Fixed(AdoptPublishedPorts),
+			Fixed(DestroyAdminRequired),
+			Fixed(RollbackNewerRelease),
+			Fixed(ReleaseRetired),
+			Fixed(IngressNotConfigured),
+			Fixed(CloudflareUnavailable),
+			Fixed(BackupRefusalRunning),
+			TaskExit("web", 1),
+			CommandExit(1, CommandExcerpt{}),
+		} {
+			if got := CommandRefusal(bad); !got.IsZero() {
+				t.Errorf("CommandRefusal(%+v) = %+v, want zero", bad, got)
+			}
+		}
+	})
+
+	t.Run("accepts reviewed command refusals and bounds long refusals to 280 bytes", func(t *testing.T) {
+		short := ComposeNoRunningContainer("db", "postgres")
+		if got := CommandRefusal(short); got.Code() != CommandRefusalEvidence || !got.Evidence() || got.Text() != short.Text() {
+			t.Fatalf("CommandRefusal(short) = %+v, want %q", got, short.Text())
+		}
+		for _, ok := range []Reason{
+			Fixed(CommandAppNotInManifest),
+			Fixed(ComposeServiceRequired),
+			Fixed(RunCommandRequired),
+			Fixed(AppNotDeployed),
+			Fixed(RunPreflightFailed),
+			DockerNameTaken("proj-test_uploads"),
+			ServerUnavailable("node-b"),
+		} {
+			got := CommandRefusal(ok)
+			if got.Code() != CommandRefusalEvidence || !got.Evidence() || got.Text() != ok.Text() {
+				t.Errorf("CommandRefusal(%s) = %+v, want %q", ok.Code(), got, ok.Text())
+			}
+		}
+		longUnlabelled := UnlabelledVolume("web", "myproject-production_database", "worker", "")
+		if len(longUnlabelled.Text()) <= maxCommandReasonBytes {
+			t.Fatalf("expected >280-byte fixture, got %d", len(longUnlabelled.Text()))
+		}
+		gotLong := CommandRefusal(longUnlabelled)
+		if gotLong.Code() != CommandRefusalEvidence || !gotLong.Evidence() || len(gotLong.Text()) != maxCommandReasonBytes || gotLong.Text() != longUnlabelled.Text()[:maxCommandReasonBytes] {
+			t.Fatalf("CommandRefusal(longUnlabelled) = len %d %q, want %d %q", len(gotLong.Text()), gotLong.Text(), maxCommandReasonBytes, longUnlabelled.Text()[:maxCommandReasonBytes])
+		}
+		longSecret := MissingSecret(strings.Repeat("A", 320))
+		gotSecret := CommandRefusal(longSecret)
+		if gotSecret.Code() != CommandRefusalEvidence || !gotSecret.Evidence() || len(gotSecret.Text()) != maxCommandReasonBytes || gotSecret.Text() != longSecret.Text()[:maxCommandReasonBytes] {
+			t.Fatalf("CommandRefusal(longSecret) = len %d %q, want %d %q", len(gotSecret.Text()), gotSecret.Text(), maxCommandReasonBytes, longSecret.Text()[:maxCommandReasonBytes])
+		}
+	})
+}

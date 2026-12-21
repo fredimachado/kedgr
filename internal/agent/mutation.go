@@ -1042,23 +1042,10 @@ func refusedByHandoff(w http.ResponseWriter, err error) bool {
 	return true
 }
 
-// operationMessages returns the public (category, explanation) pair for an operation.
-// Typed records project directly without consulting the frozen legacy vocabulary;
-// legacy rows with zero Public delegate to the isolated historical reader.
+// operationMessages returns the public (category, explanation) pair for an operation,
+// delegating to the single shared projection in deploy.OperationMessages.
 func operationMessages(o state.Operation) (category, explanation string) {
-	if !o.Public.IsZero() {
-		category = o.Public.Category().PublicText()
-		explanation = o.Public.Reason().Text()
-		if explanation == "" && o.State == "failed" {
-			if category != "" {
-				explanation = category
-			} else {
-				explanation = "operation failed"
-			}
-		}
-		return category, explanation
-	}
-	return deploy.LegacyOperationError(o.Err), deploy.LegacyOperationReason(o.State, o.Err, o.Reason)
+	return deploy.OperationMessages(o)
 }
 
 func publicOperation(o state.Operation) api.Operation {
