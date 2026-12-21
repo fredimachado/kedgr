@@ -221,19 +221,6 @@ type retainedComposeTarget struct {
 	unownedRows []state.RetainedData
 }
 
-func compactOrdered[T comparable](in []T) []T {
-	if len(in) < 2 {
-		return in
-	}
-	out := in[:0]
-	for _, v := range in {
-		if !slices.Contains(out, v) {
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
 // removal is everything a removal needs to know, read once: the plan, and what the run acts on.
 type removal struct {
 	plan            RemovePlan
@@ -268,8 +255,8 @@ func (r *removal) addPreviewConflicts(conflicts []string) {
 }
 
 func (r *removal) compactBlockers() {
-	r.blockers = compactOrdered(r.blockers)
-	r.plan.Blockers = compactOrdered(r.plan.Blockers)
+	r.blockers = slices.Compact(r.blockers)
+	r.plan.Blockers = slices.Compact(r.plan.Blockers)
 }
 
 // removeCheck is what a removal decides from state alone: the caller is an administrator, the app is not the connector,

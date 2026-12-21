@@ -666,7 +666,7 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: RoleModeSwitch, text: "a role cannot switch between every_server and replicas in place; remove the app with kedgr remove, then deploy it again", advice: "remove the app with kedgr remove, then deploy it again", kind: actionable},
 	{code: BoundServiceUnavailable, text: "bound service unavailable", kind: category},
 	{code: BoundServiceOwnershipChanged, text: "bound service ownership changed", kind: category},
-	{code: PriorServiceHealthUnverified, text: "prior service health cannot be verified", kind: actionable},
+	{code: PriorServiceHealthUnverified, text: "prior service health cannot be verified", kind: category},
 	{code: RolePreflightFailed, text: "role preflight failed", kind: category},
 	{code: VolumeCreateFailed, text: "volume create failed on the app's server", kind: category},
 	{code: KeepVersionKind, text: "keep_version applies to a deploy", kind: actionable, operationPrivate: true},

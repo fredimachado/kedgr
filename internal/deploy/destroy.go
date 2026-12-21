@@ -73,8 +73,8 @@ func (d *destruction) addPreviewConflicts(conflicts []string) {
 }
 
 func (d *destruction) compactBlockers() {
-	d.blockers = compactOrdered(d.blockers)
-	d.plan.Blockers = compactOrdered(d.plan.Blockers)
+	d.blockers = slices.Compact(d.blockers)
+	d.plan.Blockers = slices.Compact(d.plan.Blockers)
 }
 
 // destroyHosts are the Hosts of every server a destroy cleans, with helper and one-off containers to list and remove

@@ -95,7 +95,11 @@ func (c *Controller) execute(ctx context.Context, op state.Operation, actor Acto
 		t.Manifest = &req.Manifest
 		resolved, err := c.resolveKeepVersion(ctx, req)
 		if err != nil {
-			outcome = failedAt(stepDeployVersion, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
+			cat := reason.Fixed(reason.DeployPreflightFailed)
+			if r, ok := reason.From(err); ok && r.Code() == reason.DeployKeepChanged {
+				cat = r
+			}
+			outcome = failedAt(stepDeployVersion, cat)
 			break
 		}
 		outcome, t = c.runDeploy(ctx, op, actor, resolved, false)

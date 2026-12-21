@@ -58,7 +58,7 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"deploy.role_mode_switch", "a role cannot switch between every_server and replicas in place; remove the app with kedgr remove, then deploy it again", "remove the app with kedgr remove, then deploy it again", true},
 	{"deploy.bound_service_unavailable", "bound service unavailable", "", false},
 	{"deploy.bound_service_ownership_changed", "bound service ownership changed", "", false},
-	{"deploy.prior_service_health_unverified", "prior service health cannot be verified", "", true},
+	{"deploy.prior_service_health_unverified", "prior service health cannot be verified", "", false},
 	{"deploy.role_preflight_failed", "role preflight failed", "", false},
 	{"deploy.volume_create_failed", "volume create failed on the app's server", "", false},
 	{"deploy.keep_version_kind", "keep_version applies to a deploy", "", true},

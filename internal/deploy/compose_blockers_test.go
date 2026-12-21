@@ -3,6 +3,7 @@ package deploy
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -10,8 +11,10 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/manifest"
 	"kedgr/internal/nodeproto"
 	"kedgr/internal/reason"
+	"kedgr/internal/state"
 )
 
 func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
@@ -375,6 +378,155 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 			t.Fatalf("blocked events = %q, want [%q]", blocked, wantReason.Text())
 		}
 	})
+
+	t.Run("removal compactBlockers preserves non-adjacent repeated blockers", func(t *testing.T) {
+		blockerA := reason.StatefulRemovalNeedsFlag("a")
+		blockerB := reason.StatefulRemovalNeedsFlag("b")
+		blockerX := reason.Fixed(reason.CloudflareTokenCheckFailed)
+		rm := &removal{plan: RemovePlan{App: "a"}}
+		for _, b := range []reason.Reason{blockerA, blockerX, blockerB, blockerX, blockerX} {
+			rm.addBlocker(b)
+		}
+		rm.compactBlockers()
+		wantSeq := []reason.Reason{blockerA, blockerX, blockerB, blockerX}
+		wantTexts := []string{blockerA.Text(), blockerX.Text(), blockerB.Text(), blockerX.Text()}
+		if !slices.Equal(rm.blockers, wantSeq) {
+			t.Fatalf("removal.blockers = %v, want %v", rm.blockers, wantSeq)
+		}
+		if !slices.Equal(rm.plan.Blockers, wantTexts) {
+			t.Fatalf("removal.plan.Blockers = %q, want %q", rm.plan.Blockers, wantTexts)
+		}
+	})
+
+	t.Run("interleaved repeated blockers stay in adjacent-compacted order on destroy", func(t *testing.T) {
+		blockerA := reason.StatefulRemovalNeedsFlag("a")
+		blockerB := reason.StatefulRemovalNeedsFlag("b")
+		blockerX := reason.Fixed(reason.CloudflareTokenCheckFailed)
+		wantTexts := []string{blockerA.Text(), blockerX.Text(), blockerB.Text(), blockerX.Text()}
+
+		// End-to-end destroy with two stateful Compose apps a and b, each with stored ingress
+		// routes, without AllowRecreate, while Cloudflare token verification fails:
+		// a contributes [A, X], b contributes [B, X], outer destroy contributes [X];
+		// adjacent compaction produces [A, X, B, X] (never [A, X, B]).
+		f := newIngressFixture(t)
+		f.ctrl.Project = "demo"
+		vd := &volumeDocker{loggedEngine: f.docker, volumes: map[string]string{}}
+		d := &destroyDocker{volumeDocker: vd, bound: f.bound}
+		runner := &fakeCompose{config: configOne, hashes: hashOne}
+		f.ctrl.Engine, f.ctrl.Compose, f.ctrl.StateDir = d, runner, t.TempDir()
+		f.ctrl.Hosts = hostOf(d)
+
+		ingressM := withIngress(t, removeApps("api.example.com", "b.example.com"))
+		f.applyIngress("apply", ingressM)
+		tunnelID := f.tunnel().ID
+
+		deployStatefulCompose := func(appName, host string) {
+			t.Helper()
+			base := composeApp(true)
+			m := manifest.Manifest{
+				Project: ingressM.Project,
+				Apps:    map[string]manifest.App{appName: base.Apps["db"]},
+			}
+			req := Request{DeployRequest: api.DeployRequest{
+				RequestID:   "deploy-" + appName,
+				App:         appName,
+				ComposeFile: composeFileOne,
+				Manifest:    m,
+			}}
+			if op := f.runInFakeTime(req); op.State != "succeeded" {
+				t.Fatalf("deploy %s %s: %s", appName, op.State, op.Err)
+			}
+			seedOwnedRoute(t, f, state.IngressRoute{
+				Hostname:     host,
+				App:          appName,
+				Role:         "database",
+				Service:      "http://demo-test-" + appName + "-database-1:80",
+				RouteCreated: true,
+				DNSCreated:   true,
+				ZoneID:       f.zone,
+				DNSRecordID:  "rec-" + appName,
+			})
+		}
+		deployStatefulCompose("a", "a.example.com")
+		deployStatefulCompose("b", "b.example.com")
+		_ = tunnelID
+
+		failVerify := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/tokens/verify") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":1000,"message":"invalid token"}]}`))
+				return
+			}
+			f.cf.Handler().ServeHTTP(w, r)
+		}))
+		t.Cleanup(failVerify.Close)
+		f.ctrl.CloudflareURL = failVerify.URL + "/client/v4"
+
+		ctx := t.Context()
+		actor := Actor{ID: "admin", Admin: true}
+		dryReq := Request{DeployRequest: api.DeployRequest{
+			RequestID: "dry-interleaved",
+			Kind:      "destroy",
+			Confirm:   f.ctrl.id().String(),
+			DryRun:    true,
+		}}
+		plan, err := f.ctrl.Plan(ctx, actor, dryReq)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if plan.Destroy == nil || !slices.Equal(plan.Destroy.Blockers, wantTexts) {
+			t.Fatalf("dry-run plan.Destroy.Blockers = %q, want %q", plan.Destroy.Blockers, wantTexts)
+		}
+		rawPlan, err := json.Marshal(plan.Destroy)
+		if err != nil {
+			t.Fatalf("marshal DestroyPlan: %v", err)
+		}
+		var roundTripped DestroyPlan
+		if err := json.Unmarshal(rawPlan, &roundTripped); err != nil {
+			t.Fatalf("unmarshal DestroyPlan: %v", err)
+		}
+		if !slices.Equal(roundTripped.Blockers, wantTexts) {
+			t.Fatalf("dry-run JSON blockers = %q, want %q", roundTripped.Blockers, wantTexts)
+		}
+
+		execReq := Request{DeployRequest: api.DeployRequest{
+			RequestID: "exec-interleaved",
+			Kind:      "destroy",
+			Confirm:   f.ctrl.id().String(),
+		}}
+		admitted, _, err := admit(t, f.ctrl, ctx, actor, execReq)
+		if err != nil {
+			t.Fatalf("admit destroy: %v", err)
+		}
+		if err := f.ctrl.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		op, err := f.store.Operation(ctx, admitted.ID)
+		if err != nil {
+			t.Fatalf("Operation: %v", err)
+		}
+		if op.State != "failed" || op.Err != blockerA.Text() || op.Reason != blockerA.Text() {
+			t.Fatalf("destroy op = state:%q err:%q reason:%q, want failed %q / %q", op.State, op.Err, op.Reason, blockerA.Text(), blockerA.Text())
+		}
+		events, err := f.store.EventsAfter(ctx, op.ID, 0, 100)
+		if err != nil {
+			t.Fatalf("EventsAfter: %v", err)
+		}
+		var blocked []string
+		for _, ev := range events {
+			if ev.Kind == "blocked" {
+				var re api.ReasonEvent
+				if err := json.Unmarshal(ev.Data, &re); err != nil {
+					t.Fatalf("unmarshal blocked event: %v", err)
+				}
+				blocked = append(blocked, re.Reason)
+			}
+		}
+		if !slices.Equal(blocked, wantTexts) {
+			t.Fatalf("blocked events = %q, want %q", blocked, wantTexts)
+		}
+	})
 }
 
 func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
@@ -472,7 +624,10 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 
 		ctx := t.Context()
 		wantStateful := reason.StatefulRemovalNeedsFlag("db")
-		wantBlockers := []string{errCloudflareUnavailable.Text(), wantStateful.Text()}
+		// api contributes Cloudflare unavailable, db contributes the stateful refusal,
+		// and the outer destroy ingress check contributes Cloudflare unavailable again;
+		// adjacent-only compaction preserves the interleaved sequence from base 4671ff4c.
+		wantBlockers := []string{errCloudflareUnavailable.Text(), wantStateful.Text(), errCloudflareUnavailable.Text()}
 
 		plan := f.plan(func(r *Request) { r.AllowRecreate = false })
 		if !slices.Equal(plan.Blockers, wantBlockers) {
