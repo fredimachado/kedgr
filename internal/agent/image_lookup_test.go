@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/agentclient"
@@ -524,21 +525,15 @@ func TestLookupReturnsRegistryFailureCategory(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		status   int
-		timeout  bool
 		category string
 	}{
-		{"401", 401, false, "registry refused the credentials"},
-		{"403", 403, false, "registry refused the credentials"},
-		{"404", 404, false, "image tag not found"},
-		{"timeout", 0, true, "timeout"},
-		{"500", 500, false, "check failed"},
+		{"401", 401, "registry refused the credentials"},
+		{"403", 403, "registry refused the credentials"},
+		{"404", 404, "image tag not found"},
+		{"500", 500, "check failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tc.timeout {
-					<-r.Context().Done()
-					return
-				}
 				w.Header().Set("WWW-Authenticate", `Basic realm="private-canary"`)
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte("private-canary"))
@@ -547,13 +542,7 @@ func TestLookupReturnsRegistryFailureCategory(t *testing.T) {
 			host := strings.TrimPrefix(srv.URL, "http://")
 			m := strings.Replace(apManifestSource, "ghcr.io/acme/api", host+"/acme/api", 1)
 			f := newApprovalFixture(t, false, nil)
-			ctx := t.Context()
-			if tc.timeout {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
-				defer cancel()
-			}
-			w := f.callWithContext(ctx, http.MethodPost, "/images/resolve", apAdminToken, `{"manifest":`+m+`,"app":"api","tag":"v1"}`)
+			w := f.call(http.MethodPost, "/images/resolve", apAdminToken, `{"manifest":`+m+`,"app":"api","tag":"v1"}`)
 			var got struct{ Code, Message string }
 			if w.Code != http.StatusBadRequest || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Code != "lookup_failed" || got.Message != "image resolution failed: "+tc.category || strings.Contains(w.Body.String(), "private-canary") {
 				t.Fatalf("lookup = %d %s", w.Code, w.Body)
@@ -561,6 +550,21 @@ func TestLookupReturnsRegistryFailureCategory(t *testing.T) {
 			f.noOperation()
 		})
 	}
+
+	t.Run("timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			m := strings.Replace(apManifestSource, "ghcr.io/acme/api", "127.0.0.1:1/acme/api", 1)
+			f := newApprovalFixture(t, false, nil)
+			ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+			defer cancel()
+			w := f.callWithContext(ctx, http.MethodPost, "/images/resolve", apAdminToken, `{"manifest":`+m+`,"app":"api","tag":"v1"}`)
+			var got struct{ Code, Message string }
+			if w.Code != http.StatusBadRequest || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Code != "lookup_failed" || got.Message != "image resolution failed: timeout" {
+				t.Fatalf("lookup = %d %s", w.Code, w.Body)
+			}
+			f.noOperation()
+		})
+	})
 
 	t.Run("untyped lookalike falls back to image lookup failed", func(t *testing.T) {
 		for _, text := range []string{
