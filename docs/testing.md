@@ -46,13 +46,45 @@
 
 ## Time and events
 
-- Avoid sleeps, schedules firing every minute and short real deadlines.
-  Use `testing/synctest` for timeout behavior and `synctest.Wait()` to let
-  work settle. Even a 1 ms real timer races the runner. Remove incidental
-  `deploy_timeout` settings or control their clock so they cannot beat the
-  intended result, such as a task exit.
+- Do not add real-time waits outside an inline `testing/synctest.Test`
+  callback. Use events for success, `testing/synctest` for timeout behavior
+  and `synctest.Wait()` to let work settle; even a 1 ms real timer races the
+  runner. Remove incidental `deploy_timeout` settings or control their clock
+  so they cannot beat the intended result, such as a task exit. The existing
+  `time.Sleep` lint in `.golangci.yml` remains in force alongside this guard.
+- The Go test guard (`TestRealTimeWaits` in `internal/testtime/baseline_test.go`,
+  scanner in `internal/testtime/scan_test.go`) checks all Go test files across
+  platforms and build tags for unbubbled calls to:
+  - `time.Sleep`, `time.After`, `time.AfterFunc`, `time.NewTimer`, `time.Tick`
+    and `time.NewTicker`
+  - `context.WithTimeout`, `context.WithTimeoutCause`, `context.WithDeadline`
+    and `context.WithDeadlineCause`
+  - `SetDeadline`, `SetReadDeadline` and `SetWriteDeadline` selector calls
+    that construct a deadline from `time.Now()` or `time.Now().Add(...)`
+  - `time.Now`, `time.Since` and `time.Until` inside a `for` condition subtree,
+    including inline function literals called in that condition (reported as
+    `time.Now (loop)`, `time.Since (loop)` or `time.Until (loop)`). Ordinary
+    timestamp reads elsewhere (such as deadline assignments, `if` conditions,
+    `for` initializers, post statements, loop bodies and `range` expressions)
+    are allowed. Compare the real-clock loop at `test/tuidriver/driver_test.go:335-339`
+    with the bubbled loop at `internal/agent/cluster_ops_test.go:650,703`.
+- Only an inline function literal passed as the second argument of
+  `testing/synctest.Test` (and goroutines or nested literals started inside it)
+  is treated as bubbled. Separately declared helpers are checked conservatively
+  because they can also have real-clock callers, and `synctest.Wait()` alone
+  grants no exemption.
+- Run `go test -count=1 ./internal/testtime` to verify against
+  `internal/testtime/real_waits.golden`. Each row accounts for one occurrence
+  of `(path, owner, api)`, so repeated rows represent multiple accepted
+  occurrences. After removing a listed wait or moving it into a bubble, remove
+  the obsolete row with
+  `go test -count=1 -run '^TestRealTimeWaits$' ./internal/testtime -args -update`.
+  `-update` creates the golden when it is missing and refuses any growth
+  relative to an existing local golden; the pull-request CI check
+  independently rejects any growth against the base's golden.
 - When replacing a sleep, preserve the original bounds. Record virtual time
-  when releasing the gate, then assert both the event and elapsed virtual time.
+  when releasing the gate, then assert both the event and elapsed virtual time,
+  as in `internal/jobs/jobs_test.go:443-462`.
 - Reset the fake and configure all its responses before starting the flow
   that calls it; never reconfigure it from a helper goroutine after that flow
   starts, because the program can reach it first under CPU load (#722).
@@ -60,9 +92,14 @@
   after sends finish and check final counts after joining the worker.
   Signal only events the test reads. A nonblocking one-shot avoids stalling
   a worker during teardown.
-- Give every channel wait for success a generous failure-only watchdog.
-  The event proves success. On timeout fail the test and always release
-  anything the fixture holds.
+- A failure-only watchdog is still a real timer. Outside a `testing/synctest`
+  bubble, add one only through a one-use entry in `waitExemptions`
+  (`internal/testtime/baseline_test.go`), which must match exactly one
+  occurrence. An exemption requires a specific external event that cannot
+  advance on the fake clock, a failure-only bound, cleanup that releases
+  resources and joins the worker, and a reviewed reason (see the Unix child
+  signal helper at `internal/cli/command_signal_unix_test.go:18-35`). A long
+  timeout or an existing baseline entry is not justification.
 - For pseudo-terminals, write a marker from the peer and read through it.
   Echo can arrive in pieces and a missing byte can block a fixed-size read.
 - Investigate flaky tests before rerunning them, and run
