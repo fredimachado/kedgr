@@ -2,10 +2,14 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -401,7 +405,9 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 		labelsCode   int
 		heldVolumes  map[string]string
 		wantDetail   string
-		wantLines    []string
+		wantDryMsgs  []string
+		wantRealMsgs []string
+		forbidInOut  []string
 		wantDryCode  int
 	}{
 		{
@@ -411,7 +417,10 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 				r.Apps[0].Servers = []string{"old-box"}
 			},
 			wantDetail: migratePlacementMismatch,
-			wantLines: []string{
+			wantDryMsgs: []string{
+				"app web: its placement names server old-box, but the new server's agent is named target-host: deploy the app without placement.server before the move",
+			},
+			wantRealMsgs: []string{
 				"app web: its placement names server old-box, but the new server's agent is named target-host: deploy the app without placement.server before the move",
 			},
 			wantDryCode: 1,
@@ -424,7 +433,10 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 			},
 			labelsStdout: "{}\n",
 			wantDetail:   migratePlacementMismatch,
-			wantLines: []string{
+			wantDryMsgs: []string{
+				"app web role api: its placement needs labels tier=api, zone=eu, which the new server's node lacks: label the new server's node with docker node update --label-add, or deploy the role without placement.labels, before the move",
+			},
+			wantRealMsgs: []string{
 				"app web role api: its placement needs labels tier=api, zone=eu, which the new server's node lacks: label the new server's node with docker node update --label-add, or deploy the role without placement.labels, before the move",
 			},
 			wantDryCode: 1,
@@ -437,9 +449,13 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 			},
 			labelsStdout: `{"tier":"api"}` + "\n",
 			wantDetail:   migratePlacementMismatch,
-			wantLines: []string{
+			wantDryMsgs: []string{
 				"app web role api: its placement needs labels that the new server's node lacks: label the new server's node with docker node update --label-add, or deploy the role without placement.labels, before the move",
 			},
+			wantRealMsgs: []string{
+				"app web role api: its placement needs labels that the new server's node lacks: label the new server's node with docker node update --label-add, or deploy the role without placement.labels, before the move",
+			},
+			forbidInOut: []string{"api ", "tier="},
 			wantDryCode: 1,
 		},
 		{
@@ -447,10 +463,11 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 			mutateRow: func(r *api.HandoffStatus) {
 				r.PinsChecked = true
 			},
-			heldVolumes: map[string]string{"shop-dev-data": ""},
-			wantDetail:  migrateVolumeInTheWay,
-			wantLines:   []string{"volume shop-dev-data" + migrateForeignVolume},
-			wantDryCode: 1,
+			heldVolumes:  map[string]string{"shop-dev-data": ""},
+			wantDetail:   migrateVolumeInTheWay,
+			wantDryMsgs:  []string{"volume shop-dev-data" + migrateForeignVolume},
+			wantRealMsgs: []string{"volume shop-dev-data" + migrateForeignVolume},
+			wantDryCode:  1,
 		},
 		{
 			name: "unavailable label probe",
@@ -460,6 +477,8 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 			},
 			labelsStdout: "docker-stopped\n",
 			wantDetail:   setup.ErrLabelsDockerStopped.Error(),
+			wantDryMsgs:  []string{setup.ErrLabelsDockerStopped.Error() + migrateVolumesLater},
+			wantRealMsgs: nil,
 			wantDryCode:  0,
 		},
 	} {
@@ -471,6 +490,12 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 					tc.mutateRow(&row)
 					src, baseSrv, cfg := migrateCommandFixture(t, row)
 					src.running = map[string]bool{"web": true, "db": true}
+					binBytes, err := os.ReadFile(setupBuild().Path)
+					if err != nil {
+						t.Fatalf("read test CLI binary: %v", err)
+					}
+					binSum := sha256.Sum256(binBytes)
+					binHash12 := hex.EncodeToString(binSum[:])[:12]
 					wrapped := &migrateProbeServer{
 						setupServer:  baseSrv,
 						labelsStdout: tc.labelsStdout,
@@ -478,7 +503,13 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 						heldVolumes:  tc.heldVolumes,
 					}
 					savedRunner := newSetupRunner
-					newSetupRunner = func(string, bool) (setup.Runner, error) { return wrapped, nil }
+					newSetupRunner = func(host string, local bool) (setup.Runner, error) {
+						if host != "op@c" || local {
+							t.Errorf("newSetupRunner(%q, local=%v), want host %q in remote mode", host, local, "op@c")
+							return nil, fmt.Errorf("unexpected runner selection %q (local=%v)", host, local)
+						}
+						return wrapped, nil
+					}
 					t.Cleanup(func() { newSetupRunner = savedRunner })
 
 					args := []string{"-e", "dev", "--host", "op@c", "--listen", "172.31.250.10:7710", "--config", cfg, "--manifest-dir", t.TempDir()}
@@ -490,14 +521,21 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 					}
 					code, out, errs := runMigrateCmd(args...)
 
-					// Secret canary must never appear in stdout or stderr.
+					// Secret canary and forbidden invalid label values must never appear in stdout or stderr.
 					if strings.Contains(out, "secret-token") || strings.Contains(errs, "secret-token") {
 						t.Fatalf("secret canary leaked in stdout=%q stderr=%q", out, errs)
 					}
+					for _, bad := range tc.forbidInOut {
+						if strings.Contains(out, bad) || strings.Contains(errs, bad) {
+							t.Fatalf("rejected value %q leaked in stdout=%q stderr=%q", bad, out, errs)
+						}
+					}
 
 					wantCode := 1
+					wantMsgs := tc.wantRealMsgs
 					if dry {
 						wantCode = tc.wantDryCode
+						wantMsgs = tc.wantDryMsgs
 					}
 					if code != wantCode {
 						t.Fatalf("exit %d, want %d\nstdout:\n%s\nstderr:\n%s", code, wantCode, out, errs)
@@ -510,23 +548,19 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 						}
 						if wantCode == 1 {
 							last := report.Steps[len(report.Steps)-1]
-							if last.Step != "decide" || last.Detail != tc.wantDetail || report.StoppedAt != "decide" {
-								t.Fatalf("json report steps=%+v stopped_at=%q, want decide/%q", report.Steps, report.StoppedAt, tc.wantDetail)
+							if last.Step != "decide" || last.Detail != tc.wantDetail || report.StoppedAt != "decide" || report.OK {
+								t.Fatalf("json report steps=%+v stopped_at=%q ok=%v, want decide/%q/false", report.Steps, report.StoppedAt, report.OK, tc.wantDetail)
 							}
+						} else if !report.OK || report.StoppedAt != "" {
+							t.Fatalf("json report ok=%v stopped_at=%q, want true/empty", report.OK, report.StoppedAt)
 						}
-						for _, line := range tc.wantLines {
-							if !slices.Contains(report.Messages, line) {
-								t.Fatalf("json messages = %q, want %q", report.Messages, line)
-							}
+						if !slices.Equal(report.Messages, wantMsgs) {
+							t.Fatalf("json messages = %q, want exact %q", report.Messages, wantMsgs)
 						}
 					} else {
-						if wantCode == 1 && !strings.Contains(out, tc.wantDetail) {
-							t.Fatalf("text stdout missing detail %q:\n%s", tc.wantDetail, out)
-						}
-						for _, line := range tc.wantLines {
-							if !strings.Contains(out, line) {
-								t.Fatalf("text stdout missing line %q:\n%s", line, out)
-							}
+						wantText := expectedMigrateText(dry, wantCode, tc.wantDetail, wantMsgs, binHash12)
+						if out != wantText {
+							t.Fatalf("text stdout =\n%s\nwant exact:\n%s", out, wantText)
 						}
 					}
 
@@ -549,9 +583,59 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 					if len(posts(src)) != 0 || !src.running["web"] || !src.running["db"] {
 						t.Fatalf("source mutated: posts=%q running=%v", posts(src), src.running)
 					}
-					t.Logf("[%s/%s] exit=%d stdout=%q", tc.name, mode, code, strings.TrimSpace(out))
 				})
 			}
 		}
 	}
+}
+
+func expectedMigrateText(dry bool, wantCode int, wantDetail string, wantMsgs []string, binHash12 string) string {
+	lines := []string{
+		"✓ source      no move under way",
+		"✓ key_copy    the key copy is on this machine",
+		"✓ connect     op@c",
+		"✓ check       linux amd64, systemd, 172.31.250.10 assigned",
+		"✓ destination  the agent at 172.31.250.10:7710",
+		"✓ docker      Docker 29.9.3, running, enabled",
+		"✓ swarm       manager",
+		"✓ network     custom-x (attachable overlay)",
+	}
+	if dry {
+		lines = append(lines,
+			"· user        would create the kedgr user, add it to the docker group",
+			"· binary      would install this CLI (v0.0.1-test)",
+		)
+	} else {
+		lines = append(lines,
+			"✓ user        created the kedgr user, added it to the docker group",
+			"✓ binary      uploaded this CLI (v0.0.1-test), sha256 "+binHash12,
+		)
+	}
+	if wantCode == 1 {
+		lines = append(lines,
+			"✖ decide      "+wantDetail,
+			"move of shop/dev: stopped at decide",
+		)
+	} else {
+		lines = append(lines,
+			"✓ decide      next: park",
+			"· park        would run",
+			"· state       would run",
+			"· install     would run",
+			"· pull        would run",
+			"· volumes     would copy shop-dev-data",
+			"· inventory   would run",
+			"· retire      would run",
+			"· activate    would run",
+			"· start       would run",
+			"· complete    would run",
+			"· cli_config  would run",
+			"move of shop/dev: dry run",
+			"volumes to copy: shop-dev-data",
+			"volumes already copied: none",
+			"volume shared stays on the old server: created outside this environment",
+		)
+	}
+	lines = append(lines, wantMsgs...)
+	return strings.Join(lines, "\n") + "\n"
 }
