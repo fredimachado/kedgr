@@ -1,6 +1,10 @@
 package reason
 
-import "strings"
+import (
+	"strings"
+
+	"kedgr/internal/dockername"
+)
 
 const (
 	serverBehindAdvice         = "upgrade it with kedgr setup"
@@ -126,7 +130,7 @@ func DataMove(app, from, to string) Reason {
 }
 
 func UnlabelledVolume(app, volume, server, proposed string) Reason {
-	if !validIdentifier(app) || !validDockerName(volume) || !validResolvedServer(server) {
+	if !validIdentifier(app) || !dockername.Valid(volume) || !validResolvedServer(server) {
 		return Fixed(PlacementCheckFailed)
 	}
 	if proposed == "" {

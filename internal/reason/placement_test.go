@@ -138,6 +138,13 @@ func TestPlacementReasonOperands(t *testing.T) {
 		if bad := UnlabelledVolume("web", vol129, "b", ""); bad != Fixed(PlacementCheckFailed) {
 			t.Fatalf("UnlabelledVolume mount accepted 129-char volume: %+v", bad)
 		}
+		// AdoptionVolumeChange shares dockername.Valid at 128 and 129 bytes.
+		if adopt128 := AdoptionVolumeChange(vol128); adopt128.Code() != AdoptVolumeChange || adopt128.Text() != "adoption would change volume "+vol128+"; align the manifest first" {
+			t.Fatalf("AdoptionVolumeChange(128) = %+v", adopt128)
+		}
+		if adopt129 := AdoptionVolumeChange(vol129); adopt129 != Fixed(AdoptVolumeMismatch) {
+			t.Fatalf("AdoptionVolumeChange(129) = %+v, want AdoptVolumeMismatch", adopt129)
+		}
 		// Proposed server rejects hostname grammar.
 		if bad := UnlabelledVolume("web", "proj-test_data", "d", "worker.example"); bad != Fixed(PlacementCheckFailed) {
 			t.Fatalf("UnlabelledVolume accepted hostname as proposed server: %+v", bad)

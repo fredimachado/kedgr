@@ -291,7 +291,10 @@ func (c *Controller) ensureOn(ctx context.Context, ih pullTarget, ref string, au
 		return img, reason.Fixed(reason.ImagePullFailed), err
 	}
 	img, err = h.InspectImage(ctx, ref)
-	if err != nil || img.ID == "" {
+	if err != nil {
+		return engine.Image{}, reason.Fixed(reason.ImageInspectionFailed), err
+	}
+	if img.ID == "" {
 		return engine.Image{}, reason.Fixed(reason.ImageInspectionFailed), errors.New("image inspection failed")
 	}
 	if err = c.Store.RecordImageAcquired(ctx, ih.node, ref, img.ID); err != nil {

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strconv"
 	"time"
+
+	"kedgr/internal/dockername"
 )
 
 // Code is an explicit, stable identifier for one public failure meaning.
@@ -113,7 +115,7 @@ func RoleHealthcheck(app, role string) Reason {
 }
 
 func AdoptionVolumeChange(volume string) Reason {
-	if !validDockerName(volume) {
+	if !dockername.Valid(volume) {
 		return Fixed(AdoptVolumeMismatch)
 	}
 	return Reason{
@@ -179,24 +181,6 @@ func validSecretName(s string) bool {
 	for i := 1; i < len(s); i++ {
 		b := s[i]
 		if (b < 'A' || b > 'Z') && (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '_' {
-			return false
-		}
-	}
-	return true
-}
-
-// validDockerName matches ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$ (dockername.Valid).
-func validDockerName(s string) bool {
-	if len(s) == 0 || len(s) > 128 {
-		return false
-	}
-	b0 := s[0]
-	if (b0 < 'a' || b0 > 'z') && (b0 < 'A' || b0 > 'Z') && (b0 < '0' || b0 > '9') {
-		return false
-	}
-	for i := 1; i < len(s); i++ {
-		b := s[i]
-		if (b < 'a' || b > 'z') && (b < 'A' || b > 'Z') && (b < '0' || b > '9') && b != '_' && b != '.' && b != '-' {
 			return false
 		}
 	}

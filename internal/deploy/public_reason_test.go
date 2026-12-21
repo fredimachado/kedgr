@@ -331,6 +331,23 @@ func TestImageTupleKeepsDockerErrorSeparateAndMapsStepByCode(t *testing.T) {
 	if step := imageFailureStep(reason.Fixed(reason.ImageProvenanceFailed)); step != stepDeployImageProvenance {
 		t.Fatalf("imageFailureStep(ImageProvenanceFailed) = %v, want stepDeployImageProvenance", step)
 	}
+
+	t.Run("post-pull inspect preserves Docker error in third result", func(t *testing.T) {
+		sentinel := errors.New("post-pull-inspect-sentinel")
+		pf := &failureReasonEngine{
+			positiveEngine: &positiveEngine{},
+			imageMisses:    1,
+			imageErr:       sentinel,
+		}
+		pc := &Controller{Engine: pf, Hosts: hostOf(pf), Store: openStore(t), Environment: "test"}
+		_, gotReason, gotErr := pc.ensureOn(t.Context(), pullTarget{nodeHost: nodeHost{Host: pf}}, "ghcr.io/acme/web@sha256:"+strings.Repeat("a", 64), nil, false)
+		if !errors.Is(gotErr, sentinel) {
+			t.Fatalf("post-pull inspect err = %v, want sentinel %v", gotErr, sentinel)
+		}
+		if gotReason != reason.Fixed(reason.ImageInspectionFailed) || strings.Contains(gotReason.Text(), sentinel.Error()) {
+			t.Fatalf("post-pull inspect reason = %+v, want fixed ImageInspectionFailed without sentinel text", gotReason)
+		}
+	})
 }
 
 func TestLongUnlabelledVolumeKeepsBoundedStepReason(t *testing.T) {
