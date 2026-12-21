@@ -274,7 +274,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 				c, _ := composeControllerWithStore(t, runner, newComposeDocker(), openStoreAt(t, dir))
 				req := composeReq("probe", composeFileOne, composeApp(false))
 				want := "compose configuration invalid"
-				var wantCode reason.Code
+				var wantCatCode, wantReasonCode reason.Code
 				switch fault {
 				case "manifest":
 					req.Manifest.Project = "INVALID"
@@ -292,7 +292,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 					app.Env.Secret = []manifest.SecretVar{{Var: "MISSING", Secret: "MISSING"}}
 					req.Manifest.Apps["db"] = app
 					want = "secret MISSING is not set"
-					wantCode = reason.WorkloadSecretAbsent
+					wantCatCode, wantReasonCode = reason.WorkloadSecretAbsent, reason.WorkloadSecretAbsent
 				case "registry":
 					req.Manifest.Registries = map[string]manifest.Registry{"registry.example": {Username: "robot", PasswordSecret: "MISSING"}}
 					want = string(errComposeRegistry)
@@ -308,7 +308,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 				case "blocker":
 					runner.config = strings.ReplaceAll(configOne, "127.0.0.1", "0.0.0.0")
 					want = PortBlocker("database", "18080")
-					wantCode = reason.ComposePublicPort
+					wantCatCode, wantReasonCode = reason.ComposePublicPort, reason.ComposePublicPort
 				case "adoption":
 					req.Adopt = true
 					want = "adoption would change service database; align the manifest first"
@@ -345,10 +345,12 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 					want = string(errComposeJournal)
 				case "up":
 					runner.upErr = errors.New("private compose detail")
-					want = string(errComposeUp)
+					want = errComposeUp.Text()
+					wantCatCode, wantReasonCode = reason.ComposeUpFailed, reason.ComposeUp
 				case "wait":
 					runner.ps = []string{`{"ID":"database","Service":"database","State":"exited","ExitCode":1}`}
 					want = "service database exited with code 1"
+					wantCatCode, wantReasonCode = reason.ComposeServiceExit, reason.ComposeServiceExit
 				case "restart files", "restart", "scale":
 					if fault == "restart" {
 						if got := admitAndDrain(t, c, req); got.State != "succeeded" {
@@ -371,8 +373,8 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 				}
 				got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
 				requireFailureReason(t, c, got, want)
-				if wantCode != "" && (got.Public.Category().Code() != wantCode || got.Public.Reason().Code() != wantCode) {
-					t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), wantCode, wantCode)
+				if wantCatCode != "" && (got.Public.Category().Code() != wantCatCode || got.Public.Reason().Code() != wantReasonCode) {
+					t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), wantCatCode, wantReasonCode)
 				}
 			})
 		})

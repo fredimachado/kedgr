@@ -42,6 +42,8 @@ const (
 	KeepVersionImage             Code = "deploy.keep_version_image"
 	KeepDigestAlone              Code = "deploy.keep_digest_alone"
 	ComposePlanFailed            Code = "compose.plan_failed"
+	ComposeUpFailed              Code = "compose.up_failed"
+	ComposeReadyHoldFailed       Code = "compose.ready_hold_failed"
 
 	// Schema revert and recovery resolution refusals.
 	RollbackNoMigration        Code = "rollback.no_migration"
@@ -326,6 +328,10 @@ const (
 	ComposeStatefulRemove         Code = "compose.stateful_remove"
 	ComposeStatefulScaleDown      Code = "compose.stateful_scale_down"
 	ComposeStatefulRemoveFlag     Code = "compose.stateful_remove_flag"
+	ComposeServiceExit            Code = "compose.service_exited"
+	ComposeServiceRestart         Code = "compose.service_restarted"
+	ComposeServiceUnhealthyCode   Code = "compose.service_unhealthy"
+	ComposeServiceTimeout         Code = "compose.service_not_ready"
 )
 
 type fixedSpec struct {
@@ -379,6 +385,8 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: KeepVersionImage, text: "keep_version applies to an image app", kind: actionable},
 	{code: KeepDigestAlone, text: "keep_digest applies with keep_version", kind: actionable},
 	{code: ComposePlanFailed, text: "compose plan failed", kind: category},
+	{code: ComposeUpFailed, text: "compose up failed", kind: category},
+	{code: ComposeReadyHoldFailed, text: "Compose project did not stay ready long enough", kind: category},
 
 	{code: RollbackNoMigration, text: "no recorded migration to revert", kind: actionable},
 	{code: RollbackSourceMissing, text: "migration source unavailable", kind: category},
@@ -663,6 +671,10 @@ var parameterisedByCode = map[Code]paramSpec{
 	ComposeStatefulRemove:         {kind: actionable, allowsAdvice: true},
 	ComposeStatefulScaleDown:      {kind: actionable, allowsAdvice: true},
 	ComposeStatefulRemoveFlag:     {kind: actionable},
+	ComposeServiceExit:            {kind: actionable},
+	ComposeServiceRestart:         {kind: actionable},
+	ComposeServiceUnhealthyCode:   {kind: actionable},
+	ComposeServiceTimeout:         {kind: actionable},
 }
 
 // fixedByCode and fixedSteps are built once during package init and never mutated thereafter.

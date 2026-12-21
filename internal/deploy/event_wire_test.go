@@ -5,6 +5,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -12,7 +13,7 @@ func TestEventDataWire(t *testing.T) {
 	if got := string(rolloutMilestone("web", "ready").Data); got != `{"role":"web","status":"ready"}` {
 		t.Fatalf("rollout: %s", got)
 	}
-	if got := string(reasonEvent("blocked")); got != `{"reason":"blocked"}` {
+	if got := string(reasonEvent(reason.ComposeBuild("web"))); got != `{"reason":"service web builds an image; Compose apps deploy images only"}` {
 		t.Fatalf("reason: %s", got)
 	}
 	s := openDurableStore(t)

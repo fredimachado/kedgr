@@ -737,7 +737,7 @@ func (c *Controller) runRemove(ctx context.Context, op state.Operation, actor Ac
 		return removeFailure(stepRemoveCheck, err, errRemovePreflight)
 	}
 	for _, blocker := range r.plan.Blockers {
-		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonEvent(blocker)}) //nolint:errcheck // The first blocker determines the refusal.
+		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonTextEvent(blocker)}) //nolint:errcheck // The first blocker determines the refusal.
 	}
 	if len(r.plan.Blockers) > 0 {
 		return removeFailure(stepRemoveBlockers, Refusal(r.plan.Blockers[0]), errRemovePreflight)

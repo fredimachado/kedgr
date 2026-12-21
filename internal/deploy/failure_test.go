@@ -242,7 +242,7 @@ func TestFailureReasonPrefersActionablePublicError(t *testing.T) {
 		{"unpinned source", errSourceNotPinned.Text(), errSourceNotPinned.Text()},
 		{"global adoption", errAdoptGlobalService.Text(), errAdoptGlobalService.Text()},
 		{"zero replica adoption", errAdoptZeroReplicas.Text(), errAdoptZeroReplicas.Text()},
-		{"generic public category", string(errComposeUp), stepReason},
+		{"generic public category", errComposeUp.Text(), stepReason},
 		{"generic public availability", string(errComposeUnavailable), stepReason},
 		{"generic ingress category", string(errIngressPublish), stepReason},
 		{"generic backup category", "backup credentials unavailable", stepReason},

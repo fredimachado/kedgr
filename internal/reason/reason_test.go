@@ -66,6 +66,8 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"deploy.keep_version_image", "keep_version applies to an image app", "", true},
 	{"deploy.keep_digest_alone", "keep_digest applies with keep_version", "", true},
 	{"compose.plan_failed", "compose plan failed", "", false},
+	{"compose.up_failed", "compose up failed", "", false},
+	{"compose.ready_hold_failed", "Compose project did not stay ready long enough", "", false},
 
 	{"rollback.no_migration", "no recorded migration to revert", "", true},
 	{"rollback.source_missing", "migration source unavailable", "", false},

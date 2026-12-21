@@ -884,6 +884,9 @@ func TestRemoteComposeUpStoresTheFixedDiagnostic(t *testing.T) {
 			if got.State != "failed" || got.Err != "compose up failed" {
 				t.Fatalf("deploy: %s %q", got.State, got.Err)
 			}
+			if got.Public.Category().Code() != reason.ComposeUpFailed || got.Public.Reason().Code() != reason.ComposeUp {
+				t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.ComposeUpFailed, reason.ComposeUp)
+			}
 			items, err := c.Store.Diagnostics(ctx, got.ID)
 			if err != nil || len(items) != 1 {
 				t.Fatalf("stored %d diagnostics, want 1: %v", len(items), err)

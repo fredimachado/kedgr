@@ -1175,7 +1175,7 @@ func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
 		"adoption would change service database; align the manifest first",
 		"adoption would change volume shop-test-db_data; align the manifest first",
 		string(errAllowRecreateAdmin),
-		string(errComposeUp),
+		errComposeUp.Text(),
 		string(errComposeInterrupted),
 		"service web runs privileged; deploy it with an admin token",
 		"service web uses the host network namespace; deploy it with an admin token",

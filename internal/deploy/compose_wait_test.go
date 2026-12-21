@@ -11,6 +11,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -26,20 +27,20 @@ func TestComposeVerdict(t *testing.T) {
 		services map[string][]composeObservation
 		ready    bool
 		pending  string
-		failure  string
+		failure  reason.Reason
 	}{
-		{"no containers", nil, true, "", ""},
-		{"running without a health check", map[string][]composeObservation{"web": {up("none")}}, true, "", ""},
-		{"running and healthy", map[string][]composeObservation{"web": {up("healthy")}}, true, "", ""},
-		{"a finished one-shot", map[string][]composeObservation{"job": {finished}, "web": {up("healthy")}}, true, "", ""},
-		{"still starting", map[string][]composeObservation{"web": {up("starting")}}, false, "web", ""},
-		{"created", map[string][]composeObservation{"web": {{replica: api.Replica{State: "created"}}}}, false, "web", ""},
-		{"exit code unknown", map[string][]composeObservation{"job": {{incomplete: true}}}, false, "", ""},
-		{"failure wins over incomplete", map[string][]composeObservation{"job": {{incomplete: true}}, "z": {{failure: "service z exited with code 3"}}}, false, "", "service z exited with code 3"},
-		{"failure wins over pending", map[string][]composeObservation{"a": {up("starting")}, "z": {{failure: "service z exited with code 2"}}}, false, "", "service z exited with code 2"},
-		{"first pending by name", map[string][]composeObservation{"b": {up("starting")}, "a": {up("starting")}}, false, "a", ""},
-		{"first failure by name", map[string][]composeObservation{"z": {{failure: "service z is unhealthy"}}, "a": {{failure: "service a exited with code 3"}}}, false, "", "service a exited with code 3"},
-		{"one of two replicas pending", map[string][]composeObservation{"web": {up("healthy"), up("starting")}}, false, "web", ""},
+		{"no containers", nil, true, "", reason.Reason{}},
+		{"running without a health check", map[string][]composeObservation{"web": {up("none")}}, true, "", reason.Reason{}},
+		{"running and healthy", map[string][]composeObservation{"web": {up("healthy")}}, true, "", reason.Reason{}},
+		{"a finished one-shot", map[string][]composeObservation{"job": {finished}, "web": {up("healthy")}}, true, "", reason.Reason{}},
+		{"still starting", map[string][]composeObservation{"web": {up("starting")}}, false, "web", reason.Reason{}},
+		{"created", map[string][]composeObservation{"web": {{replica: api.Replica{State: "created"}}}}, false, "web", reason.Reason{}},
+		{"exit code unknown", map[string][]composeObservation{"job": {{incomplete: true}}}, false, "", reason.Reason{}},
+		{"failure wins over incomplete", map[string][]composeObservation{"job": {{incomplete: true}}, "z": {{failure: reason.ComposeServiceExited("z", 3)}}}, false, "", reason.ComposeServiceExited("z", 3)},
+		{"failure wins over pending", map[string][]composeObservation{"a": {up("starting")}, "z": {{failure: reason.ComposeServiceExited("z", 2)}}}, false, "", reason.ComposeServiceExited("z", 2)},
+		{"first pending by name", map[string][]composeObservation{"b": {up("starting")}, "a": {up("starting")}}, false, "a", reason.Reason{}},
+		{"first failure by name", map[string][]composeObservation{"z": {{failure: reason.ComposeServiceUnhealthy("z")}}, "a": {{failure: reason.ComposeServiceExited("a", 3)}}}, false, "", reason.ComposeServiceExited("a", 3)},
+		{"one of two replicas pending", map[string][]composeObservation{"web": {up("healthy"), up("starting")}}, false, "web", reason.Reason{}},
 	}
 	for _, tt := range tests {
 		ready, pending, failure := composeVerdict(tt.services)
@@ -47,7 +48,7 @@ func TestComposeVerdict(t *testing.T) {
 			t.Errorf("%s: ready %v pending %q, want %v %q", tt.name, ready, pending, tt.ready, tt.pending)
 		}
 		if failure != tt.failure {
-			t.Errorf("%s: failure %q, want %q", tt.name, failure, tt.failure)
+			t.Errorf("%s: failure %v, want %v", tt.name, failure, tt.failure)
 		}
 	}
 	for _, tt := range []struct {
@@ -58,7 +59,7 @@ func TestComposeVerdict(t *testing.T) {
 		{"both exit codes missing", "", nil, errComposeUp},
 		{"null exit codes", `,"ExitCode":null`, nil, errComposeUp},
 		{"inspect supplies zero", "", &zero, nil},
-		{"inspect supplies failure", "", &three, Refusal("service worker exited with code 3")},
+		{"inspect supplies failure", "", &three, reason.ComposeServiceExited("worker", 3)},
 		{"stale zero does not fill a missing result", `,"ExitCode":0`, nil, errComposeUp},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -218,7 +219,7 @@ func TestComposeDeployReadsAgainBeforeCallingAProjectReady(t *testing.T) {
 		engine1 := newComposeDocker()
 		c := Controller{Compose: runner, Engine: engine1, Hosts: hostOf(engine1)}
 		checkComposeWaitResult(t, c.waitCompose(t.Context(), "shop-db", t.TempDir(), time.Now(), time.Now().Add(time.Minute), time.Minute),
-			Refusal("service job exited with code 3"))
+			reason.ComposeServiceExited("job", 3))
 	})
 }
 
@@ -239,7 +240,7 @@ func TestComposeDeployTimesOut(t *testing.T) {
 		c := Controller{Compose: &fakeCompose{ps: []string{psWeb0}}, Engine: engine2, Hosts: hostOf(engine2)}
 		start := time.Now()
 		checkComposeWaitResult(t, c.waitCompose(t.Context(), "shop-db", t.TempDir(), start, start.Add(time.Second), time.Second),
-			Refusal("service web not ready after 1s"))
+			reason.ComposeServiceNotReady("web", 1))
 		if took := time.Since(start); took != time.Second {
 			t.Fatalf("the wait took %v for a 1s budget", took)
 		}
@@ -264,15 +265,15 @@ func TestComposeDeployFailsWhenPSFailsUntilTheDeadline(t *testing.T) {
 func TestComposeDeployFailsWhenPSOutputIsGarbage(t *testing.T) {
 	runner := &fakeCompose{config: configOne, hashes: hashOne, ps: []string{"not json"}}
 	_, state, err := composeOutcome(t, runner)
-	if state != "failed" || err != string(errComposeUp) {
+	if state != "failed" || err != errComposeUp.Text() {
 		t.Fatalf("deploy %s: %q", state, err)
 	}
 }
 
-const composeHoldRefusal = Refusal("Compose project did not stay ready long enough")
+var composeHoldRefusal = reason.Fixed(reason.ComposeReadyHoldFailed)
 
 func TestComposeWaitMessagesArePublic(t *testing.T) {
-	for _, s := range []string{"service job exited with code 1", "service web exited with code -1", "service web is unhealthy", "service web not ready after 120s", "service a.b-c_1 not ready after 1s", string(composeHoldRefusal), "service worker restarted (last exit code unavailable)"} {
+	for _, s := range []string{"service job exited with code 1", "service web exited with code -1", "service web is unhealthy", "service web not ready after 120s", "service a.b-c_1 not ready after 1s", composeHoldRefusal.Text(), "service worker restarted (last exit code unavailable)"} {
 		if !PublicMessage(s) {
 			t.Errorf("%q is not public", s)
 		}
@@ -329,7 +330,7 @@ func TestComposeFinalInspectSeesOrdinaryExit(t *testing.T) {
 				}}
 				c := Controller{Compose: &fakeCompose{ps: []string{tt.ps}}, Engine: docker, Hosts: hostOf(docker)}
 				checkComposeWaitResult(t, c.waitCompose(t.Context(), "shop-db", t.TempDir(), start, start.Add(time.Minute), time.Minute),
-					Refusal("service worker exited with code 3"))
+					reason.ComposeServiceExited("worker", 3))
 				wantElapsed := time.Duration(0)
 				if tt.ps == psWorker {
 					wantElapsed = rolloutMonitor
@@ -410,14 +411,14 @@ func TestComposeRestartingFailsOnFirstPoll(t *testing.T) {
 		name, ps, state string
 		code            *int
 		history         bool
-		want            Refusal
+		want            reason.Reason
 	}{
-		{"known code", psWorkerRestarting, "restarting", &three, false, "service worker exited with code 3"},
-		{"known zero", psWorkerRestarting, "restarting", &zero, false, "service worker exited with code 0"},
-		{"omitted inspect code", psWorkerRestarting, "restarting", nil, true, "service worker exited with code 17"},
-		{"null inspect code", psWorker, "restarting", nil, true, "service worker exited with code 17"},
-		{"running after ps saw restarting", psWorkerRestarting, "running", &zero, true, "service worker exited with code 17"},
-		{"unavailable history", psWorkerRestarting, "restarting", nil, false, "service worker restarted (last exit code unavailable)"},
+		{"known code", psWorkerRestarting, "restarting", &three, false, reason.ComposeServiceExited("worker", 3)},
+		{"known zero", psWorkerRestarting, "restarting", &zero, false, reason.ComposeServiceExited("worker", 0)},
+		{"omitted inspect code", psWorkerRestarting, "restarting", nil, true, reason.ComposeServiceExited("worker", 17)},
+		{"null inspect code", psWorker, "restarting", nil, true, reason.ComposeServiceExited("worker", 17)},
+		{"running after ps saw restarting", psWorkerRestarting, "running", &zero, true, reason.ComposeServiceExited("worker", 17)},
+		{"unavailable history", psWorkerRestarting, "restarting", nil, false, reason.ComposeServiceRestarted("worker")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -462,10 +463,10 @@ func TestComposeRestartSinceUp(t *testing.T) {
 		want          error
 		wantHistory   bool
 	}{
-		{"running after restart", "running", 2 * time.Second, time.Second, Refusal("service worker exited with code 17"), true},
+		{"running after restart", "running", 2 * time.Second, time.Second, reason.ComposeServiceExited("worker", 17), true},
 		{"retained running container", "running", -time.Second, -2 * time.Second, nil, false},
 		{"retained exit after up", "exited", -time.Second, time.Second, nil, false},
-		{"exited after restart", "exited", time.Second, 2 * time.Second, Refusal("service worker exited with code 0"), false},
+		{"exited after restart", "exited", time.Second, 2 * time.Second, reason.ComposeServiceExited("worker", 0), false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -522,7 +523,7 @@ func TestComposeIncompleteRestartObservation(t *testing.T) {
 			const siblingFailed = `{"ID":"sibling","Service":"z","State":"exited","ExitCode":3}`
 			c := Controller{Compose: &fakeCompose{ps: []string{psWorker + "\n" + siblingFailed}}, Engine: docker, Hosts: hostOf(docker)}
 			checkComposeWaitResult(t, c.waitCompose(t.Context(), "shop-db", t.TempDir(), time.Now(), time.Now().Add(time.Minute), time.Minute),
-				Refusal("service z exited with code 3"))
+				reason.ComposeServiceExited("z", 3))
 		})
 	})
 }
@@ -867,7 +868,7 @@ func TestComposeExitDuringReadyHold(t *testing.T) {
 		docker, done := startComposeWait(t, runner, nil)
 		sendComposeHealth(t, docker)
 		sendComposeHealth(t, docker)
-		requireComposeWaitResult(t, done, Refusal("service worker exited with code 1"))
+		requireComposeWaitResult(t, done, reason.ComposeServiceExited("worker", 1))
 	})
 }
 

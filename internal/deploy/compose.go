@@ -17,7 +17,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -64,8 +63,6 @@ const (
 	errComposeOverlay       Refusal = "overlay network unavailable"
 	errComposePlan          Refusal = "compose plan failed"
 	errComposeJournal       Refusal = "compose journal failed"
-	errComposeUp            Refusal = "compose up failed"
-	errComposeReadyHold     Refusal = "Compose project did not stay ready long enough"
 	errComposeRestart       Refusal = "compose restart failed"
 	errComposeFailed        Refusal = "compose deploy failed"
 	errComposeNoFiles       Refusal = "compose project has no deployed files"
@@ -78,6 +75,11 @@ const (
 	errExecServiceImage     Refusal = "use --role for an image app"
 	errExecServices         Refusal = "the app has several services: name one with --service"
 	errComposeRole          Refusal = "compose apps have no roles"
+)
+
+var (
+	errComposeUp        = reason.Fixed(reason.ComposeUpFailed)
+	errComposeReadyHold = reason.Fixed(reason.ComposeReadyHoldFailed)
 )
 
 // composeHash matches one config hash printed by `compose config --hash`.
@@ -1147,8 +1149,15 @@ func failedWith(step failureStep, err error) state.Outcome {
 	return failedAt(step, string(errComposeFailed))
 }
 
-// reasonEvent is the public event data for one blocker.
-func reasonEvent(text string) json.RawMessage {
+// reasonEvent is the public event data for one typed blocker.
+func reasonEvent(r reason.Reason) json.RawMessage {
+	b, _ := json.Marshal(api.ReasonEvent{Reason: r.Text()}) //nolint:errcheck // A string-only map always marshals as JSON.
+	return b
+}
+
+// reasonTextEvent is a transitional string-based event helper used only by
+// unmigrated removal/destroy callers until Step 3 types their blocker lists.
+func reasonTextEvent(text string) json.RawMessage {
 	b, _ := json.Marshal(api.ReasonEvent{Reason: text}) //nolint:errcheck // A string-only map always marshals as JSON.
 	return b
 }
@@ -1271,7 +1280,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	}
 	plan := checked.Plan
 	for _, b := range checked.Blockers {
-		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonEvent(b.Text())}) //nolint:errcheck // The first blocker determines the refusal.
+		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonEvent(b)}) //nolint:errcheck // The first blocker determines the refusal.
 	}
 	if len(checked.Blockers) > 0 {
 		return failPreflight(stepComposeBlockers, checked.Blockers[0])
@@ -1414,7 +1423,14 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		if err := c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
 			return failedWith(stepComposeResult, errComposeJournal)
 		}
-		return failedWith(runStep, publicOr(err, errComposeUp))
+		if r, ok := reason.From(err); ok {
+			return failureAt(runStep, r)
+		}
+		var ref Refusal
+		if errors.As(err, &ref) {
+			return failedWith(runStep, ref)
+		}
+		return failureAt(runStep, errComposeUp)
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
 		return failedWith(stepComposeResult, errComposeJournal)
@@ -1471,7 +1487,7 @@ func parseComposePS(out []byte) (map[string][]api.Replica, error) {
 
 type composeObservation struct {
 	replica    api.Replica
-	failure    string
+	failure    reason.Reason
 	incomplete bool
 	// err is the container inspect's error, which the wait classifies with its site: a server that gave no answer fails
 	// the wait with its text, and only container state Docker did report can be incomplete.
@@ -1495,7 +1511,7 @@ func (c *Controller) observeCompose(ctx context.Context, host Host, services map
 }
 
 func (c *Controller) observeComposeContainer(ctx context.Context, host Host, inspector composeInspector, name string, ps api.Replica, upStarted time.Time) (observed composeObservation) {
-	if failure := composeContainerFailure(name, ps); failure != "" {
+	if failure := composeContainerFailure(name, ps); !failure.IsZero() {
 		return composeObservation{replica: ps, failure: failure}
 	}
 	id := ps.ContainerID
@@ -1531,7 +1547,7 @@ func (c *Controller) observeComposeContainer(ctx context.Context, host Host, ins
 		obs.failure = composeRestartFailure(ctx, host, name, id, live, upStarted, observedAt)
 		return obs
 	}
-	if obs.failure = composeContainerFailure(name, current); obs.failure != "" {
+	if obs.failure = composeContainerFailure(name, current); !obs.failure.IsZero() {
 		return obs
 	}
 	switch current.State {
@@ -1572,7 +1588,7 @@ func composeRestartSinceUp(live engine.ContainerSnapshot, since, until time.Time
 }
 
 // composeRestartFailure names the exit that restarted a container, read from host, the project's server.
-func composeRestartFailure(ctx context.Context, host Host, name, id string, live engine.ContainerSnapshot, since, until time.Time) string {
+func composeRestartFailure(ctx context.Context, host Host, name, id string, live engine.ContainerSnapshot, since, until time.Time) reason.Reason {
 	if live.ExitCode != nil && (live.State == "restarting" || live.State == "exited" || live.State == "dead") {
 		return composeExitFailure(name, *live.ExitCode)
 	}
@@ -1583,10 +1599,10 @@ func composeRestartFailure(ctx context.Context, host Host, name, id string, live
 			return composeExitFailure(name, code)
 		}
 	}
-	return "service " + name + " restarted (last exit code unavailable)"
+	return reason.ComposeServiceRestarted(name)
 }
 
-func composeContainerFailure(name string, r api.Replica) string {
+func composeContainerFailure(name string, r api.Replica) reason.Reason {
 	switch {
 	case r.State == "dead":
 		if r.ExitCode == nil {
@@ -1596,18 +1612,18 @@ func composeContainerFailure(name string, r api.Replica) string {
 	case r.State == "exited" && r.ExitCode != nil && *r.ExitCode != 0:
 		return composeExitFailure(name, *r.ExitCode)
 	case r.State == "running" && r.Health == "unhealthy":
-		return "service " + name + " is unhealthy"
+		return reason.ComposeServiceUnhealthy(name)
 	}
-	return ""
+	return reason.Reason{}
 }
 
-func composeExitFailure(name string, code int) string {
-	return fmt.Sprintf("service %s exited with code %d", name, code)
+func composeExitFailure(name string, code int) reason.Reason {
+	return reason.ComposeServiceExited(name, code)
 }
 
 // composeVerdict considers services in name order. A definite failure takes precedence over an incomplete read or a
 // pending service. When the poll is incomplete, all three results are zero and the wait retries the read.
-func composeVerdict(services map[string][]composeObservation) (ready bool, pending string, failure string) {
+func composeVerdict(services map[string][]composeObservation) (ready bool, pending string, failure reason.Reason) {
 	names := make([]string, 0, len(services))
 	for name := range services {
 		names = append(names, name)
@@ -1618,7 +1634,7 @@ func composeVerdict(services map[string][]composeObservation) (ready bool, pendi
 		for _, obs := range services[name] {
 			r := obs.replica
 			switch {
-			case obs.failure != "":
+			case !obs.failure.IsZero():
 				return false, "", obs.failure
 			case obs.incomplete:
 				incomplete = true
@@ -1630,9 +1646,9 @@ func composeVerdict(services map[string][]composeObservation) (ready bool, pendi
 		}
 	}
 	if incomplete {
-		return false, "", ""
+		return false, "", reason.Reason{}
 	}
-	return pending == "", pending, ""
+	return pending == "", pending, reason.Reason{}
 }
 
 // waitCompose requires a fresh ready poll started after the hold, within the deploy deadline. Docker events can wake a poll
@@ -1689,8 +1705,8 @@ func (c *Controller) waitComposeOn(ctx context.Context, site composeSite, projec
 				return f
 			}
 			ready, pending, failure := composeVerdict(observed)
-			if failure != "" {
-				return Refusal(failure)
+			if !failure.IsZero() {
+				return failure
 			}
 			observedAt := time.Now()
 			if !observedAt.Before(deadline) {
@@ -1713,7 +1729,7 @@ func (c *Controller) waitComposeOn(ctx context.Context, site composeSite, projec
 					return nil
 				}
 			} else if pending != "" {
-				timeout = Refusal("service " + pending + " not ready after " + strconv.FormatInt(int64(budget/time.Second), 10) + "s")
+				timeout = reason.ComposeServiceNotReady(pending, int64(budget/time.Second))
 			} else {
 				timeout = errComposeUp
 			}

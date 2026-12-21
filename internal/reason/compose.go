@@ -237,6 +237,50 @@ func StatefulRemovalNeedsFlag(app string) Reason {
 	}
 }
 
+func ComposeServiceExited(service string, code int) Reason {
+	if !validComposeKey(service) || code < -1 || code > 255 {
+		return Fixed(ComposeUpFailed)
+	}
+	return Reason{
+		code: ComposeServiceExit,
+		text: "service " + service + " exited with code " + strconv.Itoa(code),
+		kind: actionable,
+	}
+}
+
+func ComposeServiceRestarted(service string) Reason {
+	if !validComposeKey(service) {
+		return Fixed(ComposeUpFailed)
+	}
+	return Reason{
+		code: ComposeServiceRestart,
+		text: "service " + service + " restarted (last exit code unavailable)",
+		kind: actionable,
+	}
+}
+
+func ComposeServiceUnhealthy(service string) Reason {
+	if !validComposeKey(service) {
+		return Fixed(ComposeUpFailed)
+	}
+	return Reason{
+		code: ComposeServiceUnhealthyCode,
+		text: "service " + service + " is unhealthy",
+		kind: actionable,
+	}
+}
+
+func ComposeServiceNotReady(service string, seconds int64) Reason {
+	if !validComposeKey(service) || seconds < 0 || seconds > 999999 {
+		return Fixed(ComposeUpFailed)
+	}
+	return Reason{
+		code: ComposeServiceTimeout,
+		text: "service " + service + " not ready after " + strconv.FormatInt(seconds, 10) + "s",
+		kind: actionable,
+	}
+}
+
 func composeServiceHostAccess(code Code, service, detail string) Reason {
 	if !validComposeKey(service) {
 		return Fixed(ComposePlanFailed)

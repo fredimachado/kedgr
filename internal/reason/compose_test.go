@@ -1,6 +1,7 @@
 package reason
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -219,6 +220,55 @@ func TestComposeReasonOperands(t *testing.T) {
 		}
 		if r := StatefulKeepProject("db"); r.Code() != DeployStatefulKeepProject || !strings.Contains(r.Text(), "must keep its Compose project") {
 			t.Fatalf("StatefulKeepProject = %+v", r)
+		}
+	})
+
+	t.Run("runtime and readiness constructors", func(t *testing.T) {
+		for _, svc := range append([]string{"worker"}, leadingKeys...) {
+			for _, code := range []int{-1, 0, 1, 137, 255} {
+				r := ComposeServiceExited(svc, code)
+				want := "service " + svc + " exited with code " + strconv.Itoa(code)
+				if r.Code() != ComposeServiceExit || r.Text() != want || !r.Actionable() {
+					t.Fatalf("ComposeServiceExited(%q, %d) = %+v, want %q", svc, code, r, want)
+				}
+			}
+			if r := ComposeServiceRestarted(svc); r.Code() != ComposeServiceRestart || r.Text() != "service "+svc+" restarted (last exit code unavailable)" || !r.Actionable() {
+				t.Fatalf("ComposeServiceRestarted(%q) = %+v", svc, r)
+			}
+			if r := ComposeServiceUnhealthy(svc); r.Code() != ComposeServiceUnhealthyCode || r.Text() != "service "+svc+" is unhealthy" || !r.Actionable() {
+				t.Fatalf("ComposeServiceUnhealthy(%q) = %+v", svc, r)
+			}
+			for _, sec := range []int64{0, 1, 120, 999999} {
+				r := ComposeServiceNotReady(svc, sec)
+				want := "service " + svc + " not ready after " + strconv.FormatInt(sec, 10) + "s"
+				if r.Code() != ComposeServiceTimeout || r.Text() != want || !r.Actionable() {
+					t.Fatalf("ComposeServiceNotReady(%q, %d) = %+v, want %q", svc, sec, r, want)
+				}
+			}
+		}
+		for _, badCode := range []int{-2, -100, 256, 1000} {
+			if r := ComposeServiceExited("worker", badCode); r != Fixed(ComposeUpFailed) {
+				t.Fatalf("ComposeServiceExited(worker, %d) = %+v, want ComposeUpFailed", badCode, r)
+			}
+		}
+		for _, badSec := range []int64{-1, 1000000} {
+			if r := ComposeServiceNotReady("worker", badSec); r != Fixed(ComposeUpFailed) {
+				t.Fatalf("ComposeServiceNotReady(worker, %d) = %+v, want ComposeUpFailed", badSec, r)
+			}
+		}
+		for _, badSvc := range []string{"", "bad service", "bad\nname", "bad\x1bname", strings.Repeat("s", 129)} {
+			if r := ComposeServiceExited(badSvc, 1); r != Fixed(ComposeUpFailed) {
+				t.Fatalf("ComposeServiceExited(%q, 1) = %+v, want ComposeUpFailed", badSvc, r)
+			}
+			if r := ComposeServiceRestarted(badSvc); r != Fixed(ComposeUpFailed) {
+				t.Fatalf("ComposeServiceRestarted(%q) = %+v, want ComposeUpFailed", badSvc, r)
+			}
+			if r := ComposeServiceUnhealthy(badSvc); r != Fixed(ComposeUpFailed) {
+				t.Fatalf("ComposeServiceUnhealthy(%q) = %+v, want ComposeUpFailed", badSvc, r)
+			}
+			if r := ComposeServiceNotReady(badSvc, 10); r != Fixed(ComposeUpFailed) {
+				t.Fatalf("ComposeServiceNotReady(%q, 10) = %+v, want ComposeUpFailed", badSvc, r)
+			}
 		}
 	})
 }
