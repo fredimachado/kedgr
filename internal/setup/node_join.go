@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/agent"
 	"kedgr/internal/engine"
 	"kedgr/internal/keywrap"
+	"kedgr/internal/manifest"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 	"kedgr/internal/strictjson"
@@ -203,28 +204,31 @@ func (s *Session) checkSameDockerBuild(ctx context.Context) (note string, err er
 		return "", err
 	}
 	member := f.SwarmState == "active"
-	own, ownOK := f.DockerBuild()
-	theirs, agentOK := af.DockerBuild()
-	if !ownOK {
+	own, _ := f.DockerBuild()
+	theirs, _ := af.DockerBuild()
+	switch manifest.Admit(
+		manifest.SameDocker{Agent: manifest.DockerBuild(theirs)},
+		manifest.ServerFacts{Docker: manifest.DockerBuild(own)},
+	) {
+	case nil:
+		return "", nil
+	case manifest.DockerUnreadable:
 		if member {
 			return "; this server's Docker build could not be read", nil
 		}
 		return "", errors.New("could not read this server's Docker build")
-	}
-	if !agentOK {
+	case manifest.AgentDockerUnreadable:
 		if member {
 			return "; the Docker build of " + s.Opts.AgentServer + " could not be read", nil
 		}
 		return "", fmt.Errorf("could not read the Docker build of %s", s.Opts.AgentServer)
+	default:
+		if member {
+			s.buildMismatch = &struct{ own, agent DockerBuild }{own: own, agent: theirs}
+			return fmt.Sprintf("; Docker differs from %s's (%s here, %s there)", s.Opts.AgentServer, own, theirs), nil
+		}
+		return "", fmt.Errorf("this server runs Docker %s and %s runs Docker %s: install the same Docker build on both, then run setup again", own, s.Opts.AgentServer, theirs)
 	}
-	if own == theirs {
-		return "", nil
-	}
-	if member {
-		s.buildMismatch = &struct{ own, agent DockerBuild }{own: own, agent: theirs}
-		return fmt.Sprintf("; Docker differs from %s's (%s here, %s there)", s.Opts.AgentServer, own, theirs), nil
-	}
-	return "", fmt.Errorf("this server runs Docker %s and %s runs Docker %s: install the same Docker build on both, then run setup again", own, s.Opts.AgentServer, theirs)
 }
 
 func readOverlayMTU(ctx context.Context, r Runner, network string) (int, error) {
@@ -292,7 +296,11 @@ func nodePlacementStep(ctx context.Context, s *Session) (string, string, error) 
 			return "", "", fmt.Errorf("could not verify applied placements for %s", id)
 		}
 		for _, app := range placements.Apps {
-			if app.HasData && !app.Pinned {
+			want := manifest.DataPlacement{
+				HasData: app.HasData,
+				Pinned:  app.Pinned,
+			}
+			if manifest.Admit(want, manifest.ServerFacts{Several: true}) != nil {
 				return "", "", fmt.Errorf("app %s/%s/%s has data and names no server; set placement.server before adding a server", env.Project, env.Environment, app.App)
 			}
 		}

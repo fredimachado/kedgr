@@ -1993,8 +1993,8 @@ func (c *Controller) checkComposeRetainedVolumes(ctx context.Context, app, siteS
 			return placementFailure{err}
 		}
 		for _, r := range retained {
-			if r.Server != to {
-				return refuseMove(app, r.Server, to)
+			if err := checkDataLocation(app, r.Server, to); err != nil {
+				return err
 			}
 		}
 	}

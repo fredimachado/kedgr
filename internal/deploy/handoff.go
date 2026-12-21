@@ -762,9 +762,10 @@ func (c *Controller) HandoffCheck(ctx context.Context, sole Host, apps []state.H
 			out[a.Name] = HandoffAppCheck{Reason: HandoffNotStartable}
 			continue
 		}
+		servers, labels := handoffPlacement(planned.Manifest, a.Name)
 		check := HandoffAppCheck{
-			Servers: pinnedServers(planned.Manifest, a.Name),
-			Labels:  placementLabels(planned.Manifest, a.Name),
+			Servers: servers,
+			Labels:  labels,
 		}
 		err = c.refuseLocalChanges(ctx, planned)
 		switch {
@@ -781,72 +782,49 @@ func (c *Controller) HandoffCheck(ctx context.Context, sole Host, apps []state.H
 	return out
 }
 
-// pinnedServers returns the sorted distinct OnServer names pinned by app's image roles or Compose placement in m.
-func pinnedServers(m manifest.Manifest, app string) []string {
+// handoffPlacement collects the sorted distinct OnServer names and per-role non-empty node label requirements from app's
+// resolved placements in m. The managed connector is reported once with Role "".
+func handoffPlacement(m manifest.Manifest, app string) ([]string, []api.HandoffPlacementLabels) {
 	a, ok := m.Apps[app]
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	seen := map[string]struct{}{}
-	record := func(w manifest.Where) {
-		if on, ok := w.(manifest.OnServer); ok && on.Server != "" {
+	var labels []api.HandoffPlacementLabels
+	record := func(role string, w manifest.Where) {
+		if on, ok := w.(manifest.OnServer); ok {
+			if on.Server != "" {
+				seen[on.Server] = struct{}{}
+			}
+			return
+		}
+		pairs := w.NodeLabels().Pairs()
+		if len(pairs) == 0 {
+			return
+		}
+		lbls := make(map[string]string, len(pairs))
+		for _, p := range pairs {
+			lbls[p.Key] = p.Value
+		}
+		labels = append(labels, api.HandoffPlacementLabels{Role: role, Labels: lbls})
+	}
+	switch {
+	case m.Connector && app == manifest.ConnectorAppName && m.Ingress != nil && m.Ingress.Cloudflare != nil:
+		record("", m.ConnectorWhere())
+	case a.Kind == "compose":
+		if on, ok := m.RoleWhere(app, "").(manifest.OnServer); ok && on.Server != "" {
 			seen[on.Server] = struct{}{}
 		}
-	}
-	switch a.Kind {
-	case "compose":
-		record(m.RoleWhere(app, ""))
-	case "image":
-		for role := range a.Roles {
-			record(m.RoleWhere(app, role))
+	case a.Kind == "image":
+		for _, role := range sortedKeys(a.Roles) {
+			record(role, m.RoleWhere(app, role))
 		}
 	}
-	if len(seen) == 0 {
-		return nil
+	var servers []string
+	if len(seen) > 0 {
+		servers = slices.Sorted(maps.Keys(seen))
 	}
-	return slices.Sorted(maps.Keys(seen))
-}
-
-// placementLabels returns the sorted-by-role node label requirements (manifest.OnLabels and manifest.EveryServer with
-// non-empty labels) of app's image roles or the managed connector in m. The managed connector is reported once with
-// Role "".
-func placementLabels(m manifest.Manifest, app string) []api.HandoffPlacementLabels {
-	a, ok := m.Apps[app]
-	if !ok || a.Kind != "image" {
-		return nil
-	}
-	extract := func(w manifest.Where) map[string]string {
-		var pairs []manifest.LabelPair
-		switch w := w.(type) {
-		case manifest.OnLabels:
-			pairs = w.Labels.Pairs()
-		case manifest.EveryServer:
-			pairs = w.Labels.Pairs()
-		default:
-			return nil
-		}
-		if len(pairs) == 0 {
-			return nil
-		}
-		out := make(map[string]string, len(pairs))
-		for _, p := range pairs {
-			out[p.Key] = p.Value
-		}
-		return out
-	}
-	if m.Connector && app == manifest.ConnectorAppName && m.Ingress != nil && m.Ingress.Cloudflare != nil {
-		if labels := extract(m.ConnectorWhere()); len(labels) > 0 {
-			return []api.HandoffPlacementLabels{{Labels: labels}}
-		}
-		return nil
-	}
-	var out []api.HandoffPlacementLabels
-	for _, role := range sortedKeys(a.Roles) {
-		if labels := extract(m.RoleWhere(app, role)); len(labels) > 0 {
-			out = append(out, api.HandoffPlacementLabels{Role: role, Labels: labels})
-		}
-	}
-	return out
+	return servers, labels
 }
 
 // runPark stops the environment for a move. It works from the recorded app list only, so a retry after a failure stops what

@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/credstore"
 	"kedgr/internal/engine"
 	"kedgr/internal/keywrap"
+	"kedgr/internal/manifest"
 	"kedgr/internal/state"
 	"kedgr/internal/trivy"
 )
@@ -383,13 +384,17 @@ func connectStep(ctx context.Context, s *Session) (string, string, error) {
 
 // goArch is the architecture name Kedgr's releases use for uname -m's.
 func goArch(uname string) string {
+	arch := uname
 	switch uname {
-	case "x86_64", "amd64":
-		return "amd64"
-	case "aarch64", "arm64":
-		return "arm64"
+	case "x86_64":
+		arch = "amd64"
+	case "aarch64":
+		arch = "arm64"
 	}
-	return ""
+	if manifest.Admit(manifest.SupportedCPU{}, manifest.ServerFacts{Arch: arch}) != nil {
+		return ""
+	}
+	return arch
 }
 
 func checkStep(ctx context.Context, s *Session) (string, string, error) {

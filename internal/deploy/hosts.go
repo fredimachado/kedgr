@@ -647,10 +647,21 @@ func (pc placementView) labelledHost(ctx context.Context, app, role string, labe
 		}
 		candidates = ordered
 	}
+	want := manifest.OnLabels{Labels: labels}
+	if len(candidates) == 0 && manifest.Admit(want, manifest.ServerFacts{}) == manifest.InvalidRequirement {
+		return nil, "", errPlacementCheck
+	}
 	var fault error
 	for _, s := range candidates {
 		n, ok := pc.node[s]
-		if !ok || !eligibleNode(n) || !hasLabels(n, labels) {
+		if !ok {
+			continue
+		}
+		reason := manifest.Admit(want, pc.serverFacts(n))
+		if reason == manifest.InvalidRequirement {
+			return nil, "", errPlacementCheck
+		}
+		if !eligibleNode(n) || reason != nil {
 			continue
 		}
 		h, err := pc.host(ctx, s)
@@ -686,12 +697,13 @@ func (pc placementView) matches(n engine.Node, where manifest.Where) bool {
 	case manifest.OnServer:
 		s, ok := pc.server[n.ID]
 		return ok && s == w.Server
-	case manifest.OnLabels:
-		return hasLabels(n, w.Labels)
-	case manifest.EveryServer:
-		return hasLabels(n, w.Labels)
+	case manifest.OnLabels, manifest.EveryServer:
+		return manifest.Admit(w, pc.serverFacts(n)) == nil
+	case manifest.Anywhere:
+		return true
+	default:
+		return false
 	}
-	return true
 }
 
 // eligibleNode reports whether Swarm runs tasks on the node: it is ready and active.

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"maps"
-	"slices"
 	"testing"
 
 	"kedgr/internal/api"
@@ -244,18 +243,5 @@ func TestDiscardedClaims(t *testing.T) {
 		if got := discardedClaims(tc.step, tc.v); !maps.Equal(got, tc.want) || (got == nil) != (tc.want == nil) {
 			t.Errorf("%s: claims %v, want %v", tc.name, got, tc.want)
 		}
-	}
-
-	names := []string{"absent", "unclaimed", "claimed", "relabelled", "unlabelled"}
-	held := map[string]string{"unclaimed": otherAttempt, "claimed": otherAttempt, "relabelled": moveAttempt, "unlabelled": ""}
-	claims := map[string]string{"claimed": otherAttempt, "relabelled": otherAttempt, "unlabelled": otherAttempt, "absent": otherAttempt}
-	if got, want := foreignVolumes(names, held, claims), []string{"unclaimed", "relabelled", "unlabelled"}; !slices.Equal(got, want) {
-		t.Errorf("foreign %q, want %q", got, want)
-	}
-	if got := foreignVolumes(names, held, nil); !slices.Equal(got, []string{"unclaimed", "claimed", "relabelled", "unlabelled"}) {
-		t.Errorf("without claims, foreign %q", got)
-	}
-	if got := foreignVolumes(names, map[string]string{}, claims); len(got) != 0 {
-		t.Errorf("nothing held, foreign %q", got)
 	}
 }

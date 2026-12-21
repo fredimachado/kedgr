@@ -349,7 +349,10 @@ func PlacementNulls(data []byte) Problems {
 var labelKey = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]{0,61}[a-z0-9])?$`)
 
 // Where is a resolved placement: exactly one of Anywhere, OnServer, OnLabels and EveryServer. The set is closed.
-type Where interface{ where() }
+type Where interface {
+	Requirement
+	NodeLabels() Labels
+}
 
 // Anywhere is no placement: Swarm spreads the tasks, and host work runs on the agent's server.
 type Anywhere struct{}
@@ -364,10 +367,24 @@ type OnLabels struct{ Labels Labels }
 // server.
 type EveryServer struct{ Labels Labels }
 
-func (Anywhere) where()    {}
-func (OnServer) where()    {}
-func (OnLabels) where()    {}
-func (EveryServer) where() {}
+func (Anywhere) requirement()    {}
+func (OnServer) requirement()    {}
+func (OnLabels) requirement()    {}
+func (EveryServer) requirement() {}
+
+// NodeLabels returns the Swarm node labels this placement requires, in key order.
+func (Anywhere) NodeLabels() Labels { return Labels{} }
+
+// NodeLabels returns the kedgr.server label required for this server pin.
+func (w OnServer) NodeLabels() Labels {
+	return Labels{pairs: []LabelPair{{Key: "kedgr.server", Value: w.Server}}}
+}
+
+// NodeLabels returns the placement's required labels in key order.
+func (w OnLabels) NodeLabels() Labels { return w.Labels }
+
+// NodeLabels returns the placement's optional filter labels in key order.
+func (w EveryServer) NodeLabels() Labels { return w.Labels }
 
 // Labels is a label set in key order. Validate has checked the keys and values of a manifest's labels.
 type Labels struct{ pairs []LabelPair }
@@ -377,6 +394,9 @@ type LabelPair struct{ Key, Value string }
 
 // Pairs returns the labels in key order.
 func (l Labels) Pairs() []LabelPair { return slices.Clone(l.pairs) }
+
+// LabelsFromMap copies values into an immutable Labels set sorted by key.
+func LabelsFromMap(values map[string]string) Labels { return labelsOf(values) }
 
 func labelsOf(m map[string]string) Labels {
 	var l Labels

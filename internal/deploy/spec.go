@@ -180,7 +180,7 @@ func serviceSpec(env, project, app, role, name, operation, network, image string
 	if ld := roleLogDriver(r, daemonLogDriver); ld != nil {
 		spec["TaskTemplate"].(map[string]any)["LogDriver"] = ld
 	}
-	if constraints := placementConstraints(where); len(constraints) > 0 {
+	if constraints := manifest.Constraints(where); len(constraints) > 0 {
 		spec["TaskTemplate"].(map[string]any)["Placement"] = map[string]any{"Constraints": constraints}
 	}
 	return json.Marshal(spec)
@@ -192,29 +192,6 @@ func updateFailureAction(order string, uptime bool) string {
 		return "pause"
 	}
 	return "continue"
-}
-
-// placementConstraints is the Swarm constraints of a role's placement: its server's kedgr.server label, or each label in
-// key order, so a re-plan gives the same bytes. They name node labels, never a node's hostname or ID. Anywhere has none,
-// and its spec stays the one Kedgr sent before placement existed.
-func placementConstraints(where manifest.Where) []string {
-	switch w := where.(type) {
-	case manifest.OnServer:
-		return []string{"node.labels.kedgr.server==" + w.Server}
-	case manifest.OnLabels:
-		return labelConstraints(w.Labels)
-	case manifest.EveryServer:
-		return labelConstraints(w.Labels)
-	}
-	return nil
-}
-
-func labelConstraints(labels manifest.Labels) []string {
-	var constraints []string
-	for _, p := range labels.Pairs() {
-		constraints = append(constraints, "node.labels."+p.Key+"=="+p.Value)
-	}
-	return constraints
 }
 
 // resourceLimits parses a role's limits: NanoCPUs and bytes of memory, each 0 when the role sets none. A service takes them

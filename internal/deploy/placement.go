@@ -266,6 +266,15 @@ func appCommands(a manifest.App) bool {
 	return false
 }
 
+// serverFacts builds the manifest.ServerFacts observation for n from the view's cached node list and server names.
+func (pc placementView) serverFacts(n engine.Node) manifest.ServerFacts {
+	return manifest.ServerFacts{
+		Name:    pc.server[n.ID],
+		Labels:  n.Labels,
+		Several: len(pc.nodes) >= 2,
+	}
+}
+
 // check refuses one role's placement, or a Compose app's when role is "". data says the role keeps data.
 func (pc placementView) check(ctx context.Context, app, role string, where manifest.Where, data bool) error {
 	server, pinned := where.(manifest.OnServer)
@@ -282,20 +291,22 @@ func (pc placementView) check(ctx context.Context, app, role string, where manif
 			return err
 		}
 		matching = []engine.Node{n}
-	case manifest.OnLabels:
+	case manifest.OnLabels, manifest.EveryServer:
+		if len(pc.nodes) == 0 && manifest.Admit(w, manifest.ServerFacts{}) == manifest.InvalidRequirement {
+			return errPlacementCheck
+		}
 		for _, n := range pc.nodes {
-			if hasLabels(n, w.Labels) {
+			switch manifest.Admit(w, pc.serverFacts(n)) {
+			case nil:
 				matching = append(matching, n)
+			case manifest.InvalidRequirement:
+				return errPlacementCheck
 			}
 		}
-	case manifest.EveryServer:
-		for _, n := range pc.nodes {
-			if hasLabels(n, w.Labels) {
-				matching = append(matching, n)
-			}
-		}
-	default:
+	case manifest.Anywhere:
 		matching = pc.nodes
+	default:
+		return errPlacementCheck
 	}
 	if role == "" {
 		// Compose runs on its server's Host, not as Swarm tasks.
@@ -306,7 +317,7 @@ func (pc placementView) check(ctx context.Context, app, role string, where manif
 	}
 	var eligible []engine.Node
 	for _, n := range matching {
-		if n.State == "ready" && n.Availability == "active" {
+		if eligibleNode(n) {
 			eligible = append(eligible, n)
 		}
 	}
@@ -332,7 +343,11 @@ func (pc placementView) check(ctx context.Context, app, role string, where manif
 
 // dataPinned refuses a placement that keeps data and names no server, in a cluster of several servers.
 func (pc placementView) dataPinned(app string, where manifest.Where) error {
-	if _, pinned := where.(manifest.OnServer); !pinned && len(pc.nodes) >= 2 {
+	_, pinned := where.(manifest.OnServer)
+	if manifest.Admit(
+		manifest.DataPlacement{HasData: true, Pinned: pinned},
+		manifest.ServerFacts{Several: len(pc.nodes) >= 2},
+	) != nil {
 		return Refusal("app " + app + " has data and must name its server in a cluster of several servers")
 	}
 	return nil
@@ -367,15 +382,27 @@ func (pc placementView) serverNode(app, server string) (engine.Node, error) {
 	if !joined {
 		return engine.Node{}, Refusal("app " + app + ": server " + server + " has not joined the cluster")
 	}
+	pin := manifest.OnServer{Server: server}
+	pinLabel := manifest.OnLabels{Labels: pin.NodeLabels()}
 	for _, other := range pc.nodes {
-		if other.ID != n.ID && labelMatches(other, "kedgr.server", server) {
+		if other.ID == n.ID {
+			continue
+		}
+		switch manifest.Admit(pinLabel, pc.serverFacts(other)) {
+		case nil:
 			return engine.Node{}, Refusal("app " + app + ": a node other than server " + server + " carries its kedgr.server label; remove the label there")
+		case manifest.InvalidRequirement:
+			return engine.Node{}, errPlacementCheck
 		}
 	}
-	if !labelMatches(n, "kedgr.server", server) {
+	switch manifest.Admit(pin, pc.serverFacts(n)) {
+	case nil:
+		return n, nil
+	case manifest.InvalidRequirement:
+		return engine.Node{}, errPlacementCheck
+	default:
 		return engine.Node{}, Refusal("app " + app + ": server " + server + " has no kedgr.server label; set it up with kedgr setup")
 	}
-	return n, nil
 }
 
 // usable refuses a server whose Host cannot be used, with the ServerError text.
@@ -405,6 +432,16 @@ var resolvedServer = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
 // unlabelledHint is what an unlabelled-volume refusal tells the operator to do.
 const unlabelledHint = `. Give the app's volume a new name in the manifest and copy the data into it by hand; see "Copy an unlabelled volume into a Kedgr volume" in the user guide`
 
+func checkDataLocation(app, from, to string) error {
+	if manifest.Admit(
+		manifest.DataOn{Server: from},
+		manifest.ServerFacts{Name: to},
+	) != nil {
+		return refuseMove(app, from, to)
+	}
+	return nil
+}
+
 func refuseMove(app, from, to string) error {
 	if !resolvedServer.MatchString(from) || !placementName.MatchString(to) {
 		return errPlacementCheck
@@ -430,8 +467,8 @@ func (c *Controller) retainedVolumeStays(ctx context.Context, pc placementView, 
 		to = s.Server
 	}
 	for _, r := range retained {
-		if r.Server != to {
-			return refuseMove(app, r.Server, to)
+		if err := checkDataLocation(app, r.Server, to); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -456,13 +493,15 @@ func (c *Controller) retainedComposeStays(ctx context.Context, pc placementView,
 		to = s.Server
 	}
 	for _, r := range byProj {
-		if r.Server != to {
-			return refuseMove(app, r.Server, to)
+		if err := checkDataLocation(app, r.Server, to); err != nil {
+			return err
 		}
 	}
 	for _, r := range byApp {
-		if r.Kind == "compose" && r.Server != to {
-			return refuseMove(app, r.Server, to)
+		if r.Kind == "compose" {
+			if err := checkDataLocation(app, r.Server, to); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -571,8 +610,10 @@ func (c *Controller) volumeStays(ctx context.Context, pc placementView, app, nam
 			return Refusal("app " + app + ": volume " + name + " on server " + s + " was not created by Kedgr and may hold this app's data; Kedgr will not place the app on " + to.Server + unlabelledHint)
 		case err != nil:
 			return volumeFailure(ctx, s, err)
-		case exists && s != to.Server:
-			return refuseMove(app, s, to.Server)
+		case exists:
+			if err := checkDataLocation(app, s, to.Server); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -602,10 +643,7 @@ func (c *Controller) composeDataStays(ctx context.Context, pc placementView, m m
 		if s, ok := applied.RoleWhere(app, "").(manifest.OnServer); ok {
 			from = s.Server
 		}
-		if from != to {
-			return refuseMove(app, from, to)
-		}
-		return nil
+		return checkDataLocation(app, from, to)
 	}
 	project := m.ComposeProject(c.Environment, app)
 	if err := c.retainedComposeStays(ctx, pc, app, project, where); err != nil {
@@ -643,7 +681,9 @@ func (c *Controller) composeDataStays(ctx context.Context, pc placementView, m m
 			return volumeFailure(ctx, s, err)
 		}
 		if len(vols) > 0 {
-			return refuseMove(app, s, to)
+			if err := checkDataLocation(app, s, to); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -674,23 +714,6 @@ func serverRefusal(err error) error {
 		return Refusal(fault.Error())
 	}
 	return placementFailure{err}
-}
-
-// hasLabels reports whether a constraint on every label selects the node.
-func hasLabels(n engine.Node, labels manifest.Labels) bool {
-	for _, p := range labels.Pairs() {
-		if !labelMatches(n, p.Key, p.Value) {
-			return false
-		}
-	}
-	return true
-}
-
-// labelMatches reports whether the constraint node.labels.KEY==VALUE selects the node, as Swarm decides it: the key
-// exactly, the value without case (swarmkit manager/constraint Constraint.Match uses strings.EqualFold).
-func labelMatches(n engine.Node, key, value string) bool {
-	v, ok := n.Labels[key]
-	return ok && strings.EqualFold(v, value)
 }
 
 var (
