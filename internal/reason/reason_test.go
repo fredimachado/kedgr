@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"kedgr/internal/api"
 )
 
 type lookalikeReason struct {
@@ -19,6 +21,211 @@ type lookalikeReason struct {
 func (l lookalikeReason) Code() Code    { return l.code }
 func (l lookalikeReason) Text() string  { return l.text }
 func (l lookalikeReason) Error() string { return l.text }
+
+type expectedFixedSpec struct {
+	code       string
+	text       string
+	advice     string
+	actionable bool
+}
+
+var expectedFixedVocabulary = [...]expectedFixedSpec{
+	{"operation.failed", "operation failed", "", false},
+	{"rollback.release_retired", "rollback release is outside retained history; choose a release from kedgr history", "choose a release from kedgr history", true},
+
+	{"deploy.version", "deploy failed before the rollout: version selection", "", false},
+	{"deploy.stateful", "deploy failed before the rollout: stateful designation", "", false},
+	{"deploy.plan", "deploy failed before the rollout: deployment plan", "", false},
+	{"deploy.reservation", "deploy failed before the rollout: name reservation", "", false},
+	{"deploy.prepare", "deploy failed before the rollout: execution preparation", "", false},
+	{"deploy.image_inspect", "deploy failed before the rollout: image inspection", "", false},
+	{"deploy.image_pull", "deploy failed before the rollout: image pull", "", false},
+	{"deploy.image_provenance", "deploy failed before the rollout: image provenance recording", "", false},
+	{"deploy.bindings", "deploy failed before the rollout: binding lookup", "", false},
+	{"deploy.roles", "deploy failed before the rollout: managed role reconciliation", "", false},
+	{"deploy.budget", "deploy failed before the rollout: startup budget", "", false},
+	{"deploy.drain", "deploy failed before the rollout: drain configuration", "", false},
+	{"deploy.role_health", "deploy failed before the rollout: role health configuration", "", false},
+	{"deploy.role_readiness", "deploy failed before the rollout: role readiness configuration", "", false},
+	{"deploy.recovery_budget", "deploy failed before the rollout: recovery budget", "", false},
+	{"deploy.role_spec", "deploy failed before the rollout: role specification", "", false},
+	{"deploy.naming", "deploy failed before the rollout: service naming", "", false},
+	{"deploy.bound_inspect", "deploy failed before the rollout: bound service inspection", "", false},
+	{"deploy.bound_identity", "deploy failed before the rollout: bound service identity", "", false},
+	{"deploy.bound_spec", "deploy failed before the rollout: bound service specification", "", false},
+	{"deploy.bound_owner", "deploy failed before the rollout: bound service ownership", "", false},
+	{"deploy.prior_health_config", "deploy failed before the rollout: previous service health configuration", "", false},
+	{"deploy.prior_release", "deploy failed before the rollout: previous release lookup", "", false},
+	{"deploy.prior_budget", "deploy failed before the rollout: previous release startup budget", "", false},
+	{"deploy.prior_image", "deploy failed before the rollout: previous image identity", "", false},
+	{"deploy.prior_pin", "deploy failed before the rollout: previous image pin", "", false},
+	{"deploy.prior_health", "deploy failed before the rollout: previous service health", "", false},
+	{"deploy.prior_credentials", "deploy failed before the rollout: previous image credentials", "", false},
+	{"deploy.service_name", "deploy failed before the rollout: service name availability", "", false},
+	{"deploy.surplus", "deploy failed before the rollout: surplus service preflight", "", false},
+	{"deploy.routes", "deploy failed before the rollout: ingress target lookup", "", false},
+	{"deploy.publish_check", "deploy failed before the rollout: ingress preflight", "", false},
+	{"deploy.volumes", "deploy failed before the rollout: remote volume preparation", "", false},
+	{"deploy.migration_source", "deploy failed before the rollout: migration source recording", "", false},
+	{"deploy.pre", "deploy failed before the rollout: pre-deploy command preparation", "", false},
+	{"deploy.connector", "deploy failed before the rollout: connector replacement", "", false},
+	{"deploy.post", "deploy failed after the rollout: post-deploy command preparation", "", false},
+	{"deploy.publish", "deploy failed after the rollout: ingress publishing", "", false},
+	{"deploy.surplus_removal", "deploy failed after the rollout: surplus service removal", "", false},
+	{"deploy.interrupted", "deploy failed after the rollout: post-deploy completion", "", false},
+	{"deploy.rollout", "deploy failed: service rollout", "", false},
+	{"deploy.image_prepare", "deploy failed before the rollout: image preparation", "", false},
+	{"adoption.recheck", "adoption failed: service recheck", "", false},
+	{"adoption.manifest", "adoption failed: manifest recording", "", false},
+	{"adoption.settings", "adoption failed: settings recording", "", false},
+	{"adoption.publish_check", "adoption failed: ingress preflight", "", false},
+	{"adoption.barrier", "adoption failed: verification barrier recording", "", false},
+	{"adoption.publish", "adoption failed: ingress publishing", "", false},
+	{"compose.manifest", "deploy failed before the rollout: compose manifest validation", "", false},
+	{"compose.availability", "deploy failed before the rollout: compose availability", "", false},
+	{"compose.budget", "deploy failed before the rollout: compose startup budget", "", false},
+	{"compose.staging", "deploy failed before the rollout: compose staging files", "", false},
+	{"compose.environment", "deploy failed before the rollout: compose environment preparation", "", false},
+	{"compose.plan", "deploy failed before the rollout: compose plan", "", false},
+	{"compose.blockers", "deploy failed before the rollout: compose plan blockers", "", false},
+	{"compose.adoption", "deploy failed before the rollout: compose adoption alignment", "", false},
+	{"compose.publish_check", "deploy failed before the rollout: compose ingress preflight", "", false},
+	{"compose.source", "deploy failed before the rollout: compose source recording", "", false},
+	{"compose.install", "deploy failed before the rollout: compose project installation", "", false},
+	{"compose.settings", "deploy failed before the rollout: compose settings recording", "", false},
+	{"compose.run_intent", "deploy failed before the rollout: compose run recording", "", false},
+	{"compose.run_receipt", "deploy failed before the rollout: compose run receipt", "", false},
+	{"compose.handoff_config", "deploy failed before the rollout: compose handoff configuration", "", false},
+	{"compose.handoff_pins", "deploy failed before the rollout: compose handoff pins", "", false},
+	{"compose.handoff_images", "deploy failed before the rollout: compose handoff images", "", false},
+	{"compose.handoff_tags", "deploy failed before the rollout: compose handoff tagging", "", false},
+	{"compose.adoption_install", "deploy failed before the rollout: compose adoption installation", "", false},
+	{"compose.result", "deploy failed: compose result recording", "", false},
+	{"compose.up", "deploy failed: compose up", "", false},
+	{"compose.readiness", "deploy failed: compose readiness", "", false},
+	{"compose.publish", "deploy failed after the rollout: compose ingress publishing", "", false},
+	{"compose.placement", "deploy failed before the rollout: compose placement", "", false},
+	{"compose.overlay", "deploy failed before the rollout: compose overlay network", "", false},
+	{"compose.configuration", "deploy failed before the rollout: compose configuration", "", false},
+	{"compose.networks", "deploy failed before the rollout: compose networks", "", false},
+	{"compose.hostnames", "deploy failed before the rollout: compose hostnames", "", false},
+	{"compose.reservation", "deploy failed before the rollout: compose name reservation", "", false},
+	{"compose.hashes", "deploy failed before the rollout: compose configuration hashes", "", false},
+	{"compose.containers", "deploy failed before the rollout: compose container inventory", "", false},
+	{"compose.volumes", "deploy failed before the rollout: compose volume inventory", "", false},
+	{"compose.registry", "deploy failed before the rollout: compose registry credentials", "", false},
+	{"restart.compose_lookup", "restart failed: compose project lookup", "", false},
+	{"restart.compose_run", "restart failed: compose restart", "", false},
+	{"restart.applied", "restart failed: applied manifest lookup", "", false},
+	{"restart.bindings", "restart failed: binding lookup", "", false},
+	{"restart.prepare", "restart failed: service preparation", "", false},
+	{"restart.previous_update", "restart failed: previous service update completion", "", false},
+	{"restart.previous_state", "restart failed: previous service update state", "", false},
+	{"scale.kind", "scale failed: application kind check", "", false},
+	{"scale.placement", "scale failed: placement check", "", false},
+	{"scale.applied", "scale failed: applied manifest lookup", "", false},
+	{"scale.bindings", "scale failed: binding lookup", "", false},
+	{"scale.prepare", "scale failed: service preparation", "", false},
+	{"scale.previous_update", "scale failed: previous service update completion", "", false},
+	{"scale.previous_state", "scale failed: previous service update state", "", false},
+	{"rollback.release", "rollback failed before the rollout: release selection", "", false},
+	{"rollback.migration", "rollback failed: migration lookup", "", false},
+	{"rollback.stateful", "rollback failed: stateful designation", "", false},
+	{"rollback.placement", "rollback failed: placement", "", false},
+	{"rollback.mode", "rollback failed: role mode", "", false},
+	{"rollback.command_placement", "rollback failed: command placement", "", false},
+	{"rollback.reservation", "rollback failed: name reservation", "", false},
+	{"rollback.image", "rollback failed: revert image preparation", "", false},
+	{"rollback.target", "rollback failed: schema target verification", "", false},
+	{"rollback.command", "rollback failed: schema revert command preparation", "", false},
+	{"rollback.enter", "rollback failed: schema revert entry", "", false},
+	{"run.authorization", "run failed: authorization", "", false},
+	{"run.prepare", "run failed: command preparation", "", false},
+	{"run.placement", "run failed: command placement", "", false},
+	{"run.capability", "run failed: container capability check", "", false},
+	{"run.redaction", "run failed: secret redaction", "", false},
+	{"run.execution", "run failed: command execution", "", false},
+	{"run.command_timeout", "run failed: command timeout", "", false},
+	{"exec.authorization", "exec failed: authorization", "", false},
+	{"exec.target", "exec failed: container lookup", "", false},
+	{"exec.redaction", "exec failed: secret redaction", "", false},
+	{"exec.recording", "exec failed: command recording", "", false},
+	{"exec.execution", "exec failed: command execution", "", false},
+	{"restore.check", "restore failed: backup preflight", "", false},
+	{"restore.reservation", "restore failed: name reservation", "", false},
+	{"restore.recording", "restore failed: restore recording", "", false},
+	{"restore.volume", "restore failed: volume restoration", "", false},
+	{"restore.command_prepare", "restore failed: restore command preparation", "", false},
+	{"restore.command", "restore failed: restore command execution", "", false},
+	{"restore.result", "restore failed: restore result recording", "", false},
+	{"remove.check", "remove failed: application preflight", "", false},
+	{"remove.blockers", "remove failed: removal blockers", "", false},
+	{"remove.compose_targets", "remove failed: compose removal bookkeeping", "", false},
+	{"remove.publish", "remove failed: ingress publishing", "", false},
+	{"remove.service", "remove failed: service removal", "", false},
+	{"remove.volume", "remove failed: volume removal", "", false},
+	{"remove.compose", "remove failed: compose down", "", false},
+	{"remove.compose_volumes", "remove failed: compose volume inventory", "", false},
+	{"remove.retained_owner", "remove failed: retained volume ownership", "", false},
+	{"remove.retained", "remove failed: retained data recording", "", false},
+	{"remove.recording", "remove failed: application removal recording", "", false},
+	{"destroy.check", "destroy failed: authorization and confirmation", "", false},
+	{"destroy.blockers", "destroy failed: removal blockers", "", false},
+	{"destroy.tunnel_recording", "destroy failed: tunnel retention recording", "", false},
+	{"destroy.tunnel", "destroy failed: tunnel removal recording", "", false},
+	{"destroy.claims", "destroy failed: claim reconciliation", "", false},
+	{"destroy.inventory", "destroy failed: container inventory", "", false},
+	{"destroy.drain", "destroy failed: container drain", "", false},
+	{"destroy.containers", "destroy failed: container removal", "", false},
+	{"destroy.prune", "destroy failed: image pruning", "", false},
+	{"ingress.authorization", "ingress failed: authorization", "", false},
+	{"ingress.manifest", "ingress failed: manifest validation", "", false},
+	{"ingress.network", "ingress failed: network names", "", false},
+	{"ingress.lookup", "ingress failed: managed ingress lookup", "", false},
+	{"ingress.targets", "ingress failed: ingress target lookup", "", false},
+	{"ingress.removal_plan", "ingress failed: removal planning", "", false},
+	{"ingress.plan", "ingress failed: publication planning", "", false},
+	{"ingress.conflicts", "ingress failed: hostname conflict check", "", false},
+	{"ingress.connector", "ingress failed: connector preparation", "", false},
+	{"ingress.tunnel", "ingress failed: tunnel creation", "", false},
+	{"ingress.ownership", "ingress failed: tunnel ownership", "", false},
+	{"ingress.recording", "ingress failed: ingress recording", "", false},
+	{"ingress.access", "ingress failed: access intent recording", "", false},
+	{"ingress.token", "ingress failed: tunnel token preparation", "", false},
+	{"ingress.publish", "ingress failed: ingress publishing", "", false},
+	{"ingress.remove_publish", "ingress failed: ingress removal publishing", "", false},
+	{"ingress.remove_connector", "ingress failed: connector removal", "", false},
+	{"ingress.remove_recording", "ingress failed: ingress removal recording", "", false},
+	{"ingress.remove_token", "ingress failed: tunnel token removal", "", false},
+	{"pull.state", "handoff pull failed: handoff state check", "", false},
+	{"pull.apps", "handoff pull failed: handoff app lookup", "", false},
+	{"pull.manifest", "handoff pull failed: recorded manifest lookup", "", false},
+	{"pull.pin", "handoff pull failed: image pin validation", "", false},
+	{"pull.credentials", "handoff pull failed: registry credentials", "", false},
+	{"pull.image", "handoff pull failed: image preparation", "", false},
+	{"pull.progress", "handoff pull failed: handoff progress recording", "", false},
+	{"pull.interrupted", "handoff pull failed: interrupted image preparation", "", false},
+	{"park.state", "park failed: handoff state check", "", false},
+	{"park.apps", "park failed: handoff app lookup", "", false},
+	{"park.helper", "park failed: probe helper removal", "", false},
+	{"park.stop", "park failed: service stop", "", false},
+	{"park.drain", "park failed: container drain", "", false},
+	{"park.volumes", "park failed: volume inventory", "", false},
+	{"park.recording", "park failed: park recording", "", false},
+	{"park.interrupted", "park failed: interrupted service stop", "", false},
+	{"prune.authorization", "prune failed: authorization", "", false},
+	{"prune.ownership", "prune failed: operation ownership", "", false},
+	{"prune.inventory", "prune failed: image inventory", "", false},
+	{"prune.history", "prune failed: release history lookup", "", false},
+	{"prune.hooks", "prune failed: hook inventory", "", false},
+	{"prune.hook_removal", "prune failed: hook removal", "", false},
+	{"prune.image_identity", "prune failed: image identity verification", "", false},
+	{"prune.image_removal", "prune failed: image removal", "", false},
+	{"prune.image_recording", "prune failed: image removal recording", "", false},
+	{"operation.dispatch", "operation failed: operation dispatch", "", false},
+	{"operation.cancellation", "operation failed: cancellation", "", false},
+	{"operation.resolution", "operation failed: recovery resolution", "", false},
+}
 
 func TestFixedReasonVocabulary(t *testing.T) {
 	if len(fixedDefinitions) == 0 {
@@ -34,6 +241,15 @@ func TestFixedReasonVocabulary(t *testing.T) {
 	}
 	if reflect.TypeOf((*Reason)(nil)).Implements(reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()) {
 		t.Error("Reason must not implement json.Unmarshaler")
+	}
+
+	wantByCode := make(map[Code]expectedFixedSpec, len(expectedFixedVocabulary))
+	for _, want := range expectedFixedVocabulary {
+		c := Code(want.code)
+		if _, dup := wantByCode[c]; dup {
+			t.Fatalf("duplicate code %q in expectedFixedVocabulary", want.code)
+		}
+		wantByCode[c] = want
 	}
 
 	seenCodes := make(map[Code]bool, len(fixedDefinitions))
@@ -81,21 +297,8 @@ func TestFixedReasonVocabulary(t *testing.T) {
 			}
 		}
 
-		got := Fixed(def.code)
-		if got.IsZero() {
-			t.Errorf("Fixed(%q) returned zero", def.code)
-		}
-		if got.Code() != def.code || got.Text() != def.text || got.Error() != def.text || got.Advice() != def.advice {
-			t.Errorf("Fixed(%q) = {code:%q text:%q advice:%q}, want %+v", def.code, got.Code(), got.Text(), got.Advice(), def)
-		}
-		if got.Actionable() != (def.kind == actionable) {
-			t.Errorf("Fixed(%q).Actionable() = %v, want %v", def.code, got.Actionable(), def.kind == actionable)
-		}
-		if got.Evidence() {
-			t.Errorf("Fixed(%q).Evidence() = true, want false", def.code)
-		}
-		if !got.FitsExplanation() {
-			t.Errorf("Fixed(%q).FitsExplanation() = false, want true", def.code)
+		if _, ok := wantByCode[def.code]; !ok {
+			t.Errorf("unexpected extra fixed code %q in fixedDefinitions", def.code)
 		}
 
 		if def.kind == category && def.code != OperationFailed {
@@ -106,25 +309,31 @@ func TestFixedReasonVocabulary(t *testing.T) {
 		}
 	}
 
-	// Pin key fixed definitions for exact code, text, classification and advice.
-	for _, tc := range []struct {
-		code       Code
-		text       string
-		advice     string
-		actionable bool
-	}{
-		{OperationFailed, "operation failed", "", false},
-		{DeployPlan, "deploy failed before the rollout: deployment plan", "", false},
-		{ComposeUp, "deploy failed: compose up", "", false},
-		{ReleaseRetired, "rollback release is outside retained history; choose a release from kedgr history", "choose a release from kedgr history", true},
-		{PruneImageRecording, "prune failed: image removal recording", "", false},
-	} {
-		got := Fixed(tc.code)
-		if got.Code() != tc.code || got.Text() != tc.text || got.Advice() != tc.advice || got.Actionable() != tc.actionable {
-			t.Errorf("Fixed(%q) = {code:%q text:%q advice:%q actionable:%v}; want {code:%q text:%q advice:%q actionable:%v}",
-				tc.code, got.Code(), got.Text(), got.Advice(), got.Actionable(),
-				tc.code, tc.text, tc.advice, tc.actionable)
+	// Verify every expected code is present with exact literal, text, advice and classification.
+	for _, want := range expectedFixedVocabulary {
+		c := Code(want.code)
+		if !seenCodes[c] {
+			t.Errorf("missing fixed code %q from fixedDefinitions", want.code)
 		}
+		got := Fixed(c)
+		if got.IsZero() {
+			t.Errorf("Fixed(%q) returned zero", want.code)
+		}
+		if got.Code() != c || got.Text() != want.text || got.Error() != want.text || got.Advice() != want.advice || got.Actionable() != want.actionable {
+			t.Errorf("Fixed(%q) = {code:%q text:%q advice:%q actionable:%v}; want {code:%q text:%q advice:%q actionable:%v}",
+				want.code, got.Code(), got.Text(), got.Advice(), got.Actionable(),
+				want.code, want.text, want.advice, want.actionable)
+		}
+		if got.Evidence() {
+			t.Errorf("Fixed(%q).Evidence() = true, want false", want.code)
+		}
+		if !got.FitsExplanation() {
+			t.Errorf("Fixed(%q).FitsExplanation() = false, want true", want.code)
+		}
+	}
+
+	if len(fixedDefinitions) != len(expectedFixedVocabulary) {
+		t.Errorf("len(fixedDefinitions) = %d, want %d", len(fixedDefinitions), len(expectedFixedVocabulary))
 	}
 
 	// Unknown and parameterised codes must never manufacture a message.
@@ -338,12 +547,13 @@ func TestLongSecretRefusalKeepsTheCategory(t *testing.T) {
 				t.Errorf("301-byte explanation reported FitsExplanation() == true")
 			}
 
-			// Admission bound (1 MiB) fits well within MaxCategoryBytes, and exact MaxCategoryBytes / +1 boundaries hold.
-			const oneMiB = 1 << 20
-			admittedName := strings.Repeat("C", oneMiB)
+			// Admission bound: the longest secret name an api.MaxRequestBody request can carry
+			// must fit within MaxCategoryBytes, and exact MaxCategoryBytes / +1 boundaries hold.
+			admittedName := strings.Repeat("C", api.MaxRequestBody)
 			admitted := tc.fn(admittedName)
-			if admitted.Code() != tc.code || len(admitted.Text()) != oneMiB+frameLen || admitted.FitsExplanation() {
-				t.Errorf("1 MiB secret name failed storage bound compatibility: code=%q len=%d fits=%v", admitted.Code(), len(admitted.Text()), admitted.FitsExplanation())
+			if admitted.Code() != tc.code || len(admitted.Text()) != api.MaxRequestBody+frameLen || admitted.FitsExplanation() {
+				t.Errorf("api.MaxRequestBody (%d) secret name failed storage bound compatibility: code=%q len=%d fits=%v",
+					api.MaxRequestBody, admitted.Code(), len(admitted.Text()), admitted.FitsExplanation())
 			}
 
 			exactMaxName := strings.Repeat("D", MaxCategoryBytes-frameLen)
