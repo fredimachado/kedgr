@@ -7,6 +7,7 @@ import (
 	"errors"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/registrycheck"
 	"kedgr/internal/state"
 	"net/http"
 	"net/http/httptest"
@@ -139,6 +140,76 @@ func TestDeployRejectsAmbiguousFields(t *testing.T) {
 type lookupEngine struct {
 	deployEngineHost
 	calls int
+}
+
+type failedImagePlanEngine struct {
+	planEngine
+	err error
+}
+
+func (e failedImagePlanEngine) ResolveImage(context.Context, string, *engine.RegistryAuth) (string, error) {
+	return "", e.err
+}
+
+func TestImageResolutionPlanningReturnsPublicReasonWithoutAdmission(t *testing.T) {
+	for _, mode := range []string{"dry run", "approval plan"} {
+		for _, tc := range []struct {
+			err      error
+			category string
+		}{
+			{registrycheck.ErrDenied, "registry refused the credentials"},
+			{registrycheck.ErrNotFound, "image tag not found"},
+			{context.DeadlineExceeded, "timeout"},
+			{errors.New("private-canary"), "check failed"},
+		} {
+			t.Run(mode+"/"+tc.category, func(t *testing.T) {
+				f := newApprovalFixture(t, false, nil)
+				e := failedImagePlanEngine{err: tc.err}
+				f.ctrl.Engine, f.ctrl.Hosts = e, hostOf(e)
+				body := strings.Replace(deployBody(t, mode == "dry run"), apDigest, "v1", 1)
+				r := httptest.NewRequest(http.MethodPost, "/v1/projects/demo/environments/lab/deploys", strings.NewReader(body))
+				r.Header.Set("Authorization", "Bearer "+apAdminToken)
+				if mode == "approval plan" {
+					r = asPlan(r)
+				}
+				w := httptest.NewRecorder()
+				f.h.ServeHTTP(w, r)
+				assertErrorResponse(t, w, http.StatusBadRequest, "operation_failed", "image resolution failed: "+tc.category)
+				if op, err := f.s.OperationForRequest(t.Context(), "req-1"); !errors.Is(err, sql.ErrNoRows) {
+					t.Fatalf("planning recorded operation %+v: %v", op, err)
+				}
+			})
+		}
+	}
+}
+
+func TestLookupReturnsRegistryFailureCategory(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		category string
+	}{
+		{401, "registry refused the credentials"},
+		{403, "registry refused the credentials"},
+		{404, "image tag not found"},
+		{500, "check failed"},
+	} {
+		t.Run(tc.category, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("WWW-Authenticate", `Basic realm="private-canary"`)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte("private-canary"))
+			}))
+			defer srv.Close()
+			host := strings.TrimPrefix(srv.URL, "http://")
+			m := strings.Replace(apManifestSource, "ghcr.io/acme/api", host+"/acme/api", 1)
+			f := newApprovalFixture(t, false, nil)
+			w := f.call(http.MethodPost, "/images/resolve", apAdminToken, `{"manifest":`+m+`,"app":"api","tag":"v1"}`)
+			var got struct{ Code, Message string }
+			if w.Code != http.StatusBadRequest || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Code != "lookup_failed" || got.Message != "image resolution failed: "+tc.category || strings.Contains(w.Body.String(), "private-canary") {
+				t.Fatalf("lookup = %d %s", w.Code, w.Body)
+			}
+		})
+	}
 }
 
 func (e *lookupEngine) ResolveImage(_ context.Context, _ string, _ *engine.RegistryAuth) (string, error) {

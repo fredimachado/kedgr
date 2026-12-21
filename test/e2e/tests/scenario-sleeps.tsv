@@ -88,7 +88,7 @@ test/e2e/scenarios/41-secret-generate-declared.sh	290	    entrypoint: ["sleep", 
 test/e2e/scenarios/41-secret-generate-declared.sh	309	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
 test/e2e/scenarios/41-secret-generate-declared.sh	325	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
 test/e2e/scenarios/41-secret-generate-declared.sh	392	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
-test/e2e/scenarios/46-protected-tag.sh	170	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
+test/e2e/scenarios/46-protected-tag.sh	200	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
 test/e2e/scenarios/49-approval-gate.sh	54	    sleep 0.5	Space attempts in the approval condition polling helper.
 test/e2e/scenarios/49-approval-gate.sh	124	        - run: ["sleep", "60"]	Keep the pre-deploy hook active for approval checks.
 test/e2e/scenarios/49b-setup-lost-connection.sh	147	 sleep 3	Poll for activation guard and timer completion.

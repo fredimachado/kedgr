@@ -757,3 +757,12 @@
 - Proven: The Docker-first order returns unknown with accepted public ports unavailable for both accepted and unaccepted listeners; swapping that order back reproduces the failure. The corrected order preserves the accepted marker, unaccepted warning and missing container-source diagnostic.
 - Existing violations: 1 shared evaluation path fixed, 0 baselined; the acceptance endpoint reads a fresh inventory without subsequently reading acceptance.
 - Follow-up: none.
+
+## 2026-12-21: Verify registry reasons at the public boundary
+
+- Rule: In image resolution, verify fixed reasons through the HTTP planning path and classify only registry protocol evidence, because safe internal text alone does not prove the operator receives the right cause.
+- Level: 2. Behavioral tests enforce the public carrier, Docker message distinctions and timeout handling; a generic type restriction cannot distinguish a manifest refusal from a proxy failure.
+- Enforced by: TestImageResolutionPlanningReturnsPublicReasonWithoutAdmission, TestResolveImageClassifiesRegistryFailures, TestRegistryFlightNormalizesTimeouts, and scenario 46's anonymous private-registry deploy.
+- Proven: Before the fixes, HTTP dry runs and approval planning hid all four reasons; anonymous Basic auth stayed generic; proxy not-found messages became missing tags; transport and stalled-body timeouts lost their category. The focused regressions pass with typed public errors, narrow protocol matching and shared timeout detection.
+- Existing violations: 5 review findings fixed, including the guide's credential and admission guidance; 0 baselined. Other preflight failures still use their existing public paths.
+- Follow-up: none.

@@ -81,6 +81,9 @@ func PublicMessage(s string) bool {
 		return true
 	}
 	switch Refusal(s) {
+	case "image resolution failed: registry refused the credentials", "image resolution failed: image tag not found",
+		"image resolution failed: timeout", "image resolution failed: check failed":
+		return true
 	case errAccessTeam, errAccessAppsPermission, errAccessOrganizationsPermission, errManagedAccessAppsPermission, errManagedAccessOrganizationsPermission:
 		return true
 	case "invalid project or network", errNoMigration, errNoRevertCommand, errSourceNotPinned, errRevertCompose, errReleaseRetired, errNewerRelease, errBadRevertCommand, errAdminRequired, errNotRecovering, errResolveAdmin,

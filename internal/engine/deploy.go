@@ -18,6 +18,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/dockername"
+	"kedgr/internal/registrycheck"
 	"kedgr/internal/strictjson"
 )
 
@@ -262,9 +263,13 @@ func (e *client) jsonRequestAt(ctx context.Context, version, method, path string
 	if err != nil {
 		return err
 	}
+	return readDockerJSON(resp, deadline, out)
+}
+
+func readDockerJSON(resp *http.Response, deadline time.Duration, out any) error {
 	defer resp.Body.Close()
 	if out == nil {
-		_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDockerResponse))
+		_, err := io.Copy(io.Discard, io.LimitReader(resp.Body, maxDockerResponse))
 		if err != nil {
 			return &RequestError{cause: err, deadline: deadline}
 		}
@@ -430,13 +435,50 @@ func (e *daemon) ResolveImage(ctx context.Context, ref string, auth *RegistryAut
 		return "", err
 	}
 	var x struct{ Descriptor struct{ Digest string } }
-	if err = e.jsonRequestAt(ctx, dockerAPI, "GET", "/distribution/"+p+"/json", nil, auth, &x, registryDeadline); err != nil {
+	resp, deadline, err := e.sendRequest(ctx, dockerAPI, "GET", "/distribution/"+p+"/json", nil, auth, registryDeadline)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		return "", &RequestError{cause: distributionFailure(resp), deadline: deadline}
+	}
+	if err = readDockerJSON(resp, deadline, &x); err != nil {
 		return "", err
 	}
 	if x.Descriptor.Digest == "" {
 		return "", fmt.Errorf("Docker returned no digest") //nolint:staticcheck // Docker is a proper name.
 	}
 	return x.Descriptor.Digest, nil
+}
+
+func distributionFailure(resp *http.Response) error {
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return registrycheck.ErrDenied
+	case http.StatusNotFound:
+		return registrycheck.ErrNotFound
+	case http.StatusInternalServerError:
+		// Distribution inspect flattens registry errors into Docker's JSON message on HTTP 500.
+		// Match protocol phrases only here; never return or wrap the untrusted message.
+		const maxRegistryFailure = 8 << 10
+		b, err := io.ReadAll(io.LimitReader(resp.Body, maxRegistryFailure+1))
+		var answer struct{ Message string }
+		if err == nil && len(b) <= maxRegistryFailure && json.Unmarshal(b, &answer) == nil {
+			message := answer.Message
+			switch {
+			case strings.Contains(message, "unauthorized: authentication required"),
+				strings.Contains(message, "unauthorized: incorrect username or password"),
+				strings.Contains(message, "denied: requested access to the resource is denied"),
+				message == "no basic auth credentials",
+				(strings.HasPrefix(message, `Get "`) || strings.HasPrefix(message, `Head "`)) && strings.HasSuffix(message, `": no basic auth credentials`):
+				return registrycheck.ErrDenied
+			case message == "manifest unknown", strings.Contains(message, "manifest unknown:"):
+				return registrycheck.ErrNotFound
+			}
+		}
+	}
+	return &StatusError{Code: resp.StatusCode}
 }
 func (e *daemon) PullImage(ctx context.Context, ref string, auth *RegistryAuth) error {
 	if _, err := refPath(ref); err != nil {

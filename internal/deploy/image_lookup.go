@@ -38,7 +38,7 @@ func (c *Controller) ResolveTag(ctx context.Context, q api.ImageLookup) (api.Res
 	}
 	d, err := probe.ResolveTag(ctx, reference.Path(named), q.Tag)
 	if err != nil {
-		return api.ResolvedImage{}, errors.New("image resolution failed")
+		return api.ResolvedImage{}, errors.New("image resolution failed: " + registrycheck.ResolutionCategory(err))
 	}
 	pinned, err := reference.WithDigest(named, digest.Digest(d))
 	if err != nil {

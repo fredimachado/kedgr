@@ -11,7 +11,54 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"kedgr/internal/registrycheck"
 )
+
+func TestResolveImageClassifiesRegistryFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		message string
+		want    string
+	}{
+		{"unauthorized", 401, "private-canary", "registry refused the credentials"},
+		{"forbidden", 403, "private-canary", "registry refused the credentials"},
+		{"missing", 404, "private-canary", "image tag not found"},
+		{"engine unauthorized", 500, "Head https://private-canary/v2/web/manifests/v1: unauthorized: authentication required", "registry refused the credentials"},
+		{"engine bad password", 500, "unauthorized: incorrect username or password", "registry refused the credentials"},
+		{"engine denied", 500, "denied: requested access to the resource is denied", "registry refused the credentials"},
+		{"anonymous basic registry", 500, `Get "http://private-canary/v2/web/manifests/v1": no basic auth credentials`, "registry refused the credentials"},
+		{"bare basic refusal", 500, "no basic auth credentials", "registry refused the credentials"},
+		{"unrelated basic phrase", 500, "proxy: no basic auth credentials", "check failed"},
+		{"engine manifest unknown", 500, "manifest unknown: manifest unknown private-canary", "image tag not found"},
+		{"engine not found", 500, "manifest for private-canary/web:v1 not found: manifest unknown: manifest unknown", "image tag not found"},
+		{"unknown not found", 500, "unknown: not found", "check failed"},
+		{"proxy not found", 500, "proxy: not found", "check failed"},
+		{"proxy request failure", 500, `Get "https://private-canary/v2/": proxyconnect tcp: proxy: not found`, "check failed"},
+		{"rate limited", 429, "toomanyrequests: private-canary", "check failed"},
+		{"engine rate limited", 500, "toomanyrequests: private-canary", "check failed"},
+		{"other", 500, "private-canary", "check failed"},
+		{"unrelated missing", 500, "proxy not found private-canary", "check failed"},
+		{"unrelated unauthorized", 502, "unauthorized: authentication required", "check failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(map[string]string{"message": tc.message})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+				return response(tc.status, string(body)), nil
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			_, err = e.ResolveImage(ctx, "example/web:v1", nil)
+			if err == nil || registrycheck.ResolutionCategory(err) != tc.want || strings.Contains(err.Error(), "private-canary") {
+				t.Fatalf("ResolveImage = %v, want fixed category %q", err, tc.want)
+			}
+		})
+	}
+}
 
 type deadlineResponseBody struct {
 	ctx context.Context

@@ -43,7 +43,10 @@ func (p Probe) ResolveTag(ctx context.Context, repo, tag string) (string, error)
 			return "", err
 		}
 	}
-	if status == 401 || status == 403 || status == 404 {
+	if status == http.StatusNotFound {
+		return "", ErrNotFound
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		return "", ErrDenied
 	}
 	if status != 200 {
