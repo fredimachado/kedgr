@@ -300,8 +300,10 @@ func TestDiagnosticsNameTheServerOfATaskWithoutAContainer(t *testing.T) {
 
 type countingInventoryStore struct {
 	*state.Store
-	reads      atomic.Int32
-	failOnRead int32
+	reads         atomic.Int32
+	templateReads atomic.Int32
+	failOnRead    int32
+	templates     []string
 }
 
 func (s *countingInventoryStore) Secrets(ctx context.Context) ([]state.SecretInfo, error) {
@@ -310,6 +312,14 @@ func (s *countingInventoryStore) Secrets(ctx context.Context) ([]state.SecretInf
 		return nil, errors.New("simulated inventory read failure")
 	}
 	return s.Store.Secrets(ctx)
+}
+
+func (s *countingInventoryStore) HistoricalTemplates(ctx context.Context) ([]string, error) {
+	s.templateReads.Add(1)
+	if s.templates != nil {
+		return slices.Clone(s.templates), nil
+	}
+	return s.Store.HistoricalTemplates(ctx)
 }
 
 type secretDiagServer struct {
@@ -407,6 +417,45 @@ func TestCaptureRolloutReadsSecretInventoryOnce(t *testing.T) {
 		}
 		if !slices.Contains(d.notes, errLogsUnavailable) {
 			t.Fatalf("unreadable inventory missing %q note: %v", errLogsUnavailable, d.notes)
+		}
+	})
+
+	t.Run("injected inventory with nil Store reads templates from injected store", func(t *testing.T) {
+		const tmpl = "postgres://${API_SECRET}@db/app"
+		filled := "postgres://" + canary + "@db/app"
+		counting := &countingInventoryStore{Store: s, templates: []string{tmpl}}
+		tmplTask := task
+		tmplTask.Err = "dsn=" + filled
+		tmplHosts := withB{
+			diagServers{a: diagServer{&serverHost{name: "a"}}},
+			secretDiagServer{serverHost: &serverHost{name: "b"}, logLine: "connect " + filled + "\n"},
+		}
+		c := &Controller{
+			Store:           nil,
+			secretInventory: counting,
+			Environment:     "stage",
+			Hosts:           tmplHosts,
+			Engine:          taskCluster{tasks: []engine.ServiceTask{tmplTask}},
+		}
+		out, _ := c.captureRollout(ctx, "op1", []roleWork{{intent: state.Intent{Role: "web", Name: "app-web", ServiceID: "id"}}})
+		if got := counting.reads.Load(); got != 1 {
+			t.Fatalf("inventory read count = %d, want 1", got)
+		}
+		if got := counting.templateReads.Load(); got != 1 {
+			t.Fatalf("HistoricalTemplates read count = %d, want 1", got)
+		}
+		if len(out) != 1 {
+			t.Fatalf("captured %d diagnostics, want 1", len(out))
+		}
+		d := out[0]
+		if d.Logs != "connect [redacted]\n" {
+			t.Fatalf("diagnostic Logs = %q, want %q", d.Logs, "connect [redacted]\n")
+		}
+		if d.Error != "dsn=[redacted]" {
+			t.Fatalf("diagnostic Error = %q, want %q", d.Error, "dsn=[redacted]")
+		}
+		if d.excerpt.Text() != "dsn=[redacted]" {
+			t.Fatalf("task excerpt = %q, want %q", d.excerpt.Text(), "dsn=[redacted]")
 		}
 	})
 }

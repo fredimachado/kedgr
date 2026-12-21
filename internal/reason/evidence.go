@@ -21,7 +21,7 @@ type Redactor struct {
 }
 
 // NewRedactor constructs a Redactor from a complete-inventory secret redaction function.
-// A nil function yields the zero (unready) Redactor. Only Controller.unboundedRedactor
+// A nil function yields the zero (unready) Redactor. Only Controller.inventoryRedactors
 // may call NewRedactor in production.
 func NewRedactor(redact func(string) string) Redactor {
 	if redact == nil {

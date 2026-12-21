@@ -49,6 +49,7 @@ type secretInventoryStore interface {
 	Secrets(context.Context) ([]state.SecretInfo, error)
 	CloudflareSecret(context.Context, string) (state.SecretInfo, []byte, error)
 	History(context.Context, string) ([]state.Release, error)
+	HistoricalTemplates(context.Context) ([]string, error)
 }
 
 func (c *Controller) inventoryStore() secretInventoryStore {
@@ -116,7 +117,7 @@ func (c *Controller) redactionValues(ctx context.Context) ([][]byte, error) {
 			}
 		}
 	}
-	templates, err := c.Store.HistoricalTemplates(ctx)
+	templates, err := store.HistoricalTemplates(ctx)
 	if err != nil {
 		return nil, err
 	}
