@@ -30,9 +30,17 @@ const (
 	AdoptSelector          Code = "adoption.selector"
 	AdoptRoleMode          Code = "adoption.role_mode"
 
-	// Role mode and bound service refusals.
-	RoleModeSwitch          Code = "deploy.role_mode_switch"
-	BoundServiceUnavailable Code = "deploy.bound_service_unavailable"
+	// Role mode, keep-version, bound service, and remote volume refusals.
+	RoleModeSwitch               Code = "deploy.role_mode_switch"
+	BoundServiceUnavailable      Code = "deploy.bound_service_unavailable"
+	BoundServiceOwnershipChanged Code = "deploy.bound_service_ownership_changed"
+	PriorServiceHealthUnverified Code = "deploy.prior_service_health_unverified"
+	RolePreflightFailed          Code = "deploy.role_preflight_failed"
+	VolumeCreateFailed           Code = "deploy.volume_create_failed"
+	KeepVersionKind              Code = "deploy.keep_version_kind"
+	KeepVersionExclude           Code = "deploy.keep_version_exclude"
+	KeepVersionImage             Code = "deploy.keep_version_image"
+	KeepDigestAlone              Code = "deploy.keep_digest_alone"
 
 	// Schema revert and recovery resolution refusals.
 	RollbackNoMigration        Code = "rollback.no_migration"
@@ -268,6 +276,28 @@ const (
 	AdoptVolumeChange               Code = "adoption.volume_change"
 	RunTimedOut                     Code = "run.timeout"
 	RolloutTaskExited               Code = "rollout.task_exited"
+
+	ServerUnreachable             Code = "server.unreachable"
+	ServerNodeRefused             Code = "server.refused"
+	ServerNodeMismatch            Code = "server.mismatch"
+	ServerNodeUnsupported         Code = "server.unsupported"
+	ServerNodeUnregistered        Code = "server.unregistered"
+	ServerNodeBehind              Code = "server.behind"
+	PlacementServerNotJoined      Code = "placement.server_not_joined"
+	PlacementServerMissingLabel   Code = "placement.server_missing_label"
+	PlacementServerDuplicateLabel Code = "placement.server_duplicate_label"
+	PlacementNoMatchingServer     Code = "placement.no_matching_server"
+	PlacementDataRequiresServer   Code = "placement.data_requires_server"
+	PlacementDataMove             Code = "placement.data_move"
+	PlacementUnlabelledMount      Code = "placement.unlabelled_mount"
+	PlacementUnlabelledPlace      Code = "placement.unlabelled_place"
+	NameTaken                     Code = "name.taken"
+	NameTooLong                   Code = "name.too_long"
+	NetworkNameShared             Code = "network.name_conflict"
+	DeployKeepNotDeployed         Code = "deploy.keep_not_deployed"
+	DeployKeepChanged             Code = "deploy.keep_changed"
+	DeployStatefulStayCompose     Code = "deploy.stateful_stay_compose"
+	DeployStatefulKeepProject     Code = "deploy.stateful_keep_project"
 )
 
 type fixedSpec struct {
@@ -312,6 +342,14 @@ var fixedDefinitions = [...]fixedSpec{
 
 	{code: RoleModeSwitch, text: "a role cannot switch between every_server and replicas in place; remove the app with kedgr remove, then deploy it again", advice: "remove the app with kedgr remove, then deploy it again", kind: actionable},
 	{code: BoundServiceUnavailable, text: "bound service unavailable", kind: category},
+	{code: BoundServiceOwnershipChanged, text: "bound service ownership changed", kind: category},
+	{code: PriorServiceHealthUnverified, text: "prior service health cannot be verified", kind: actionable},
+	{code: RolePreflightFailed, text: "role preflight failed", kind: category},
+	{code: VolumeCreateFailed, text: "volume create failed on the app's server", kind: category},
+	{code: KeepVersionKind, text: "keep_version applies to a deploy", kind: actionable},
+	{code: KeepVersionExclude, text: "keep_version and version are exclusive", kind: actionable},
+	{code: KeepVersionImage, text: "keep_version applies to an image app", kind: actionable},
+	{code: KeepDigestAlone, text: "keep_digest applies with keep_version", kind: actionable},
 
 	{code: RollbackNoMigration, text: "no recorded migration to revert", kind: actionable},
 	{code: RollbackSourceMissing, text: "migration source unavailable", kind: category},
@@ -547,6 +585,28 @@ var parameterisedByCode = map[Code]paramSpec{
 	AdoptVolumeChange:               {kind: actionable, allowsAdvice: true},
 	RunTimedOut:                     {kind: actionable},
 	RolloutTaskExited:               {kind: evidence},
+
+	ServerUnreachable:             {kind: actionable},
+	ServerNodeRefused:             {kind: actionable},
+	ServerNodeMismatch:            {kind: actionable},
+	ServerNodeUnsupported:         {kind: actionable},
+	ServerNodeUnregistered:        {kind: actionable},
+	ServerNodeBehind:              {kind: actionable, allowsAdvice: true},
+	PlacementServerNotJoined:      {kind: actionable},
+	PlacementServerMissingLabel:   {kind: actionable, allowsAdvice: true},
+	PlacementServerDuplicateLabel: {kind: actionable, allowsAdvice: true},
+	PlacementNoMatchingServer:     {kind: actionable},
+	PlacementDataRequiresServer:   {kind: actionable},
+	PlacementDataMove:             {kind: actionable},
+	PlacementUnlabelledMount:      {kind: actionable, allowsAdvice: true},
+	PlacementUnlabelledPlace:      {kind: actionable, allowsAdvice: true},
+	NameTaken:                     {kind: actionable},
+	NameTooLong:                   {kind: actionable, allowsAdvice: true},
+	NetworkNameShared:             {kind: actionable},
+	DeployKeepNotDeployed:         {kind: actionable},
+	DeployKeepChanged:             {kind: actionable, allowsAdvice: true},
+	DeployStatefulStayCompose:     {kind: actionable},
+	DeployStatefulKeepProject:     {kind: actionable},
 }
 
 // fixedByCode and fixedSteps are built once during package init and never mutated thereafter.
