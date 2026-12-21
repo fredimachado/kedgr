@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -215,6 +216,30 @@ func TestJoinAdmissionChecksEveryHostedEnvironment(t *testing.T) {
 			var report setupReport
 			if err := json.Unmarshal([]byte(out), &report); err != nil {
 				t.Fatalf("decode report: %v\n%s", err, out)
+			}
+			var gotInventory []string
+			for _, sc := range rec["ops@pg"].scripts {
+				for _, cmd := range []string{"has-applied-apps", "applied-placements"} {
+					if _, after, ok := strings.Cut(sc, " agent "+cmd+" "); ok {
+						fields := strings.Fields(after)
+						if len(fields) >= 3 {
+							proj := strings.Trim(fields[0], "'")
+							env := strings.Trim(fields[1], "'")
+							dir := strings.Trim(fields[2], "'")
+							gotInventory = append(gotInventory, cmd+" "+proj+"/"+env+" "+dir)
+						}
+					}
+				}
+			}
+			wantInventory := []string{
+				"has-applied-apps alpha/empty /var/lib/kedgr/environments/alpha/empty/state",
+				"has-applied-apps shop/p5 /var/lib/kedgr/environments/shop/p5/state",
+				"applied-placements shop/p5 /var/lib/kedgr/environments/shop/p5/state",
+				"has-applied-apps zeta/prod /var/lib/kedgr/environments/zeta/prod/state",
+				"applied-placements zeta/prod /var/lib/kedgr/environments/zeta/prod/state",
+			}
+			if !slices.Equal(gotInventory, wantInventory) {
+				t.Fatalf("inventory requests = %q, want exact sorted order %q", gotInventory, wantInventory)
 			}
 			if tc.wantOK {
 				if code != 0 || !report.OK {

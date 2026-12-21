@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -494,8 +492,7 @@ func TestMigrateCommandPlacementOutput(t *testing.T) {
 					if err != nil {
 						t.Fatalf("read test CLI binary: %v", err)
 					}
-					binSum := sha256.Sum256(binBytes)
-					binHash12 := hex.EncodeToString(binSum[:])[:12]
+					binHash12 := sha(binBytes)[:12]
 					wrapped := &migrateProbeServer{
 						setupServer:  baseSrv,
 						labelsStdout: tc.labelsStdout,
