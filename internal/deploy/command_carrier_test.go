@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -16,6 +18,22 @@ import (
 	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
+
+type unlabelledVolumeRun struct {
+	*runFake
+	vol string
+}
+
+func (r unlabelledVolumeRun) VolumeExists(_ context.Context, name string) (bool, error) {
+	if name == r.vol {
+		return false, &engine.StatusError{NotKedgrs: true}
+	}
+	return false, nil
+}
+func (r unlabelledVolumeRun) CreateVolume(_ context.Context, name string, _ map[string]string) error {
+	r.log("create volume " + name)
+	return nil
+}
 
 type failingHostsStub struct {
 	base Host
@@ -57,29 +75,33 @@ func TestRunCommandPreservesTypedRefusals(t *testing.T) {
 		}
 	})
 
-	t.Run("oneOffHost server fault returns typed ServerUnreachable", func(t *testing.T) {
-		c, f := jobFixture(t)
-		srvA := "srv-a"
+	t.Run("oneOffHost unlabelled mounted volume returns typed UnlabelledVolume after prepareRun succeeds", func(t *testing.T) {
 		m := runManifest("web")
 		web := m.Apps["web"].Roles["web"]
-		web.Placement = &manifest.Placement{Server: &srvA}
+		web.Placement = onServer("b")
+		web.Volumes = []string{"data:/data"}
 		m.Apps["web"].Roles["web"] = web
-		raw, err := json.Marshal(m)
-		if err != nil {
-			t.Fatal(err)
+		c, fa, _ := runFixture(t, m)
+		fb := newRunFake()
+		c.Engine = listedRun{fa, []engine.Node{
+			readyNode("n1", "host-a", map[string]string{"kedgr.server": "a"}),
+			readyNode("n2", "host-b", map[string]string{"kedgr.server": "b"}),
+		}}
+		c.Hosts = namedServers{
+			agent: "a",
+			hosts: map[string]Host{
+				"a": holdingRun{fa, ""},
+				"b": unlabelledVolumeRun{runFake: fb, vol: "proj-test_data"},
+			},
+			nodes: map[string]string{"n1": "a", "n2": "b"},
 		}
-		op, _, err := c.Store.Admit(ctx, state.Admission{RequestID: "rel-srv", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := c.Store.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: "web", Digest: runDigest, Manifest: raw}}); err != nil {
-			t.Fatal(err)
-		}
-		c.Hosts = failingHostsStub{base: f, err: &engine.ServerError{Server: "srv-a", Fault: engine.ServerUnreachable}}
 		out, err := c.RunCommand(ctx, m, "job", "report", "3", manifest.Job{App: "web", Role: "web", Command: []string{"true"}, Timeout: "1m"}, jobs.Streams{})
-		want := reason.Fixed(reason.PlacementCheckFailed)
+		want := reason.UnlabelledVolume("web", "proj-test_data", "b", "")
 		if err != nil || out.Exit != nil || out.TimedOut || !out.Excerpt.IsZero() || out.Refusal != want || out.Detail != want.Text() {
-			t.Fatalf("oneOffHost fault: outcome = %+v err = %v, want Refusal=%+v", out, err, want)
+			t.Fatalf("oneOffHost unlabelled volume: outcome = %+v err = %v, want Refusal=%+v Detail=%q", out, err, want, want.Text())
+		}
+		if fa.callList() != "" || fb.callList() != "" {
+			t.Fatalf("no container or volume should be created after oneOffHost refusal: a=%q b=%q", fa.callList(), fb.callList())
 		}
 	})
 
@@ -319,6 +341,78 @@ func TestEvidenceRequiresCompleteCaptureInventory(t *testing.T) {
 		exTight := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "rejected", Err: strings.Repeat("a", 95) + edgeSecret})
 		if exTight.IsZero() || strings.Contains(exTight.Text(), "TASK") || len(exTight.Text()) > 100 {
 			t.Fatalf("tight boundary task excerpt = %q (len %d), want <= 100 bytes with zero secret prefix", exTight.Text(), len(exTight.Text()))
+		}
+	})
+
+	t.Run("plain, JSON-escaped and Go-quoted secrets are redacted in command and task capture with surrounding text unchanged", func(t *testing.T) {
+		c, f := jobFixture(t)
+		const (
+			quoteSecret = `abc"def`
+			ctrlSecret  = "tok\x01end"
+		)
+		if err := c.Store.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "QSEC"}, []byte(quoteSecret)); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Store.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "CSEC"}, []byte(ctrlSecret)); err != nil {
+			t.Fatal(err)
+		}
+		jsonQuote, err := json.Marshal(quoteSecret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jsonCtrl, err := json.Marshal(ctrlSecret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		goQuotedCtrl := strconv.Quote(ctrlSecret)
+
+		line := fmt.Sprintf(`plain=%s json=%s jctrl=%s go=%s ok`, quoteSecret, string(jsonQuote), string(jsonCtrl), goQuotedCtrl)
+		wantLine := `plain=[redacted] json="[redacted]" jctrl="[redacted]" go="[redacted]" ok`
+
+		f.composeOf = []engine.ComposeContainer{{ID: "c1", Service: "postgres", State: "running", Number: 1}}
+		f.execExit = 1
+		f.execTail = line + "\n"
+		out, err := c.RunCommand(ctx, composeJobManifest(), "restore", "dump", "6", manifest.Job{App: "db", Service: "postgres", Command: []string{"pg_restore"}}, jobs.Streams{Stdin: bytes.NewBufferString("in")})
+		if err != nil || out.Exit == nil || *out.Exit != 1 {
+			t.Fatalf("RunCommand = %+v, %v", out, err)
+		}
+		if out.Output != wantLine+"\n" || out.Excerpt.Text() != wantLine {
+			t.Fatalf("command capture escaped secrets:\n Output = %q\n Excerpt= %q\n want   = %q", out.Output, out.Excerpt.Text(), wantLine)
+		}
+
+		// Task capture redacts the same plain, JSON-escaped and Go-quoted forms with surrounding text intact.
+		ex := c.captureTaskExcerpt(ctx, engine.ServiceTask{State: "rejected", Err: line})
+		if ex.Text() != wantLine {
+			t.Fatalf("task capture escaped secrets = %q, want %q", ex.Text(), wantLine)
+		}
+	})
+
+	t.Run("expansion in discarded first line does not truncate the final line of command tail", func(t *testing.T) {
+		c, f := jobFixture(t)
+		if err := c.Store.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "SHORT"}, []byte("s3cret")); err != nil {
+			t.Fatal(err)
+		}
+		f.composeOf = []engine.ComposeContainer{{ID: "c1", Service: "postgres", State: "running", Number: 1}}
+		f.execExit = 1
+		// Total length is 6 + 65523 + 7 = 65536 == diagnosticLogBytes. Replacing s3cret with [redacted]
+		// expands the discarded first line by 4 bytes, which must not cut the final line.
+		f.execTail = "s3cret" + strings.Repeat("x", 65523) + "\nfatal\n"
+		out, err := c.RunCommand(ctx, composeJobManifest(), "restore", "dump", "7", manifest.Job{App: "db", Service: "postgres", Command: []string{"pg_restore"}}, jobs.Streams{Stdin: bytes.NewBufferString("in")})
+		if err != nil || out.Exit == nil || *out.Exit != 1 {
+			t.Fatalf("RunCommand = %+v, %v", out, err)
+		}
+		if out.Output != "fatal\n" || out.Excerpt.Text() != "fatal" {
+			t.Fatalf("expanded discarded line truncated tail: Output=%q Excerpt=%q, want %q / %q", out.Output, out.Excerpt.Text(), "fatal\n", "fatal")
+		}
+
+		// Expansion in retained lines over 64 KiB keeps the final lines within diagnosticLogBytes.
+		f.execTail = "first\n" + strings.Repeat("s3cret", 11000) + "\nfatal\n"
+		out, err = c.RunCommand(ctx, composeJobManifest(), "restore", "dump", "8", manifest.Job{App: "db", Service: "postgres", Command: []string{"pg_restore"}}, jobs.Streams{Stdin: bytes.NewBufferString("in")})
+		if err != nil || out.Exit == nil || *out.Exit != 1 {
+			t.Fatalf("RunCommand = %+v, %v", out, err)
+		}
+		if len(out.Output) > diagnosticLogBytes || !strings.HasSuffix(out.Output, "\nfatal\n") || out.Excerpt.Text() != "fatal" {
+			t.Fatalf("expanded retained tail lost final line: len=%d suffix=%q Excerpt=%q", len(out.Output), out.Output[max(0, len(out.Output)-20):], out.Excerpt.Text())
 		}
 	})
 }

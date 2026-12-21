@@ -241,17 +241,27 @@ func safeReasonOK(s string) bool {
 }
 
 func TestARestoreIntoACommandThatTimedOutOrCouldNotRunSaysSo(t *testing.T) {
+	ref285 := reason.UnlabelledVolume("web", "myproject-production_database", "worker", "")
+	if len(ref285.Text()) != 285 {
+		t.Fatalf("expected 285-byte refusal fixture, got %d (%q)", len(ref285.Text()), ref285.Text())
+	}
+	refOver300 := reason.MissingSecret(strings.Repeat("A", 320))
+	if len(refOver300.Text()) <= reason.MaxExplanationBytes {
+		t.Fatalf("expected >300-byte refusal fixture, got %d", len(refOver300.Text()))
+	}
 	for name, tc := range map[string]struct {
 		err    error
 		want   string
 		reason string
 	}{
-		"timed out":   {&backup.CommandError{Outcome: jobs.Outcome{TimedOut: true}, Timeout: time.Hour}, string(errRestoreCommandFailed), "command timed out after 1h0m0s"},
-		"not run":     {&backup.CommandError{Outcome: jobs.Outcome{Refusal: reason.ComposeNoRunningContainer("db", "postgres"), Detail: "no running container for db/postgres"}}, string(errRestoreCommandFailed), "no running container for db/postgres"},
-		"detail only": {&backup.CommandError{Outcome: jobs.Outcome{Detail: "no running container for db/postgres"}}, string(errRestoreCommandFailed), "restore failed: restore command execution"},
-		"checksum":    {backup.ErrChecksumMismatch, "backup checksum mismatch", "restore failed: restore command execution"},
-		"decrypt":    {backup.ErrDecrypt, "backup could not be decrypted", "restore failed: restore command execution"},
-		"unexpected": {errors.New("/secret/path exploded"), "restore failed", "restore failed: restore command execution"},
+		"timed out":     {&backup.CommandError{Outcome: jobs.Outcome{TimedOut: true}, Timeout: time.Hour}, string(errRestoreCommandFailed), "command timed out after 1h0m0s"},
+		"not run":       {&backup.CommandError{Outcome: jobs.Outcome{Refusal: reason.ComposeNoRunningContainer("db", "postgres"), Detail: "no running container for db/postgres"}}, string(errRestoreCommandFailed), "no running container for db/postgres"},
+		"refusal 285b":  {&backup.CommandError{Outcome: jobs.Outcome{Refusal: ref285, Detail: ref285.Text()}}, string(errRestoreCommandFailed), ref285.Text()[:280]},
+		"refusal >300b": {&backup.CommandError{Outcome: jobs.Outcome{Refusal: refOver300, Detail: refOver300.Text()}}, string(errRestoreCommandFailed), refOver300.Text()[:280]},
+		"detail only":   {&backup.CommandError{Outcome: jobs.Outcome{Detail: "no running container for db/postgres"}}, string(errRestoreCommandFailed), "restore failed: restore command execution"},
+		"checksum":      {backup.ErrChecksumMismatch, "backup checksum mismatch", "restore failed: restore command execution"},
+		"decrypt":       {backup.ErrDecrypt, "backup could not be decrypted", "restore failed: restore command execution"},
+		"unexpected":    {errors.New("/secret/path exploded"), "restore failed", "restore failed: restore command execution"},
 	} {
 		r := &fakeRestorer{execErr: tc.err}
 		c, _ := execRestoreController(t, r)

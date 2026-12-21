@@ -286,13 +286,13 @@ func (c *Controller) runRestoreCommand(ctx context.Context, op state.Operation, 
 		}
 		exp := commandReason(failure)
 		switch {
-		case exp.IsZero() || !exp.FitsExplanation():
+		case exp.IsZero():
 			return failureAt(stepRestoreCommand, reason.Fixed(reason.RestoreCommandFailed))
-		case exp.Evidence():
+		case exp.Evidence() && exp.FitsExplanation():
 			cat := reason.Fixed(reason.RestoreCommandFailed)
 			return failureOutcomeAt(stepRestoreCommand, cat, state.Outcome{Public: reason.RecordOf(cat, exp)})
 		default:
-			return failedOutcomeAt(stepRestoreCommand, string(errRestoreCommandFailed), state.Outcome{Reason: exp.Text()})
+			return failedOutcomeAt(stepRestoreCommand, string(errRestoreCommandFailed), state.Outcome{Reason: printable(exp.Text(), maxCommandReason)})
 		}
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
@@ -301,6 +301,9 @@ func (c *Controller) runRestoreCommand(ctx context.Context, op state.Operation, 
 	step("restored " + req.RestoreKey + " into the command on " + target)
 	return state.Outcome{State: "succeeded"}
 }
+
+// maxCommandReason bounds the reason a failed command gives, matching the legacy command renderer.
+const maxCommandReason = 280
 
 // lastOutputLines is the last n non-empty lines of s.
 func lastOutputLines(s string, n int) []string {

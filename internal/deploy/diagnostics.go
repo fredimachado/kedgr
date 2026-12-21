@@ -86,8 +86,8 @@ func (c *Controller) Redactor(ctx context.Context) (func(string) string, bool) {
 	return c.redactor(ctx)
 }
 
-// redactor returns a function that replaces every managed secret value in its argument. It reports false when the secrets
-// cannot be read: nothing that might hold one is stored then.
+// redactor returns a function that replaces every managed secret value in its argument and bounds the result to
+// 64 KiB. It reports false when the secrets cannot be read: nothing that might hold one is stored then.
 func (c *Controller) redactor(ctx context.Context) (func(string) string, bool) {
 	if c.Store == nil {
 		return nil, false
@@ -97,6 +97,19 @@ func (c *Controller) redactor(ctx context.Context) (func(string) string, bool) {
 		return nil, false
 	}
 	return func(s string) string { return redactOutput([]byte(s), secrets) }, true
+}
+
+// unboundedRedactor returns a function that replaces every managed secret value (including escaped and quoted forms)
+// without prefix truncation, so capture adapters can drop leading partial lines and apply their own tail or excerpt bound.
+func (c *Controller) unboundedRedactor(ctx context.Context) (func(string) string, bool) {
+	if c.Store == nil {
+		return nil, false
+	}
+	secrets, err := c.redactionValues(ctx)
+	if err != nil {
+		return nil, false
+	}
+	return func(s string) string { return redactAll([]byte(s), secrets) }, true
 }
 
 func addNote(d *Diagnostic, note string) {
@@ -245,7 +258,7 @@ type taskExcerptCapturer struct {
 }
 
 func (c *Controller) newTaskExcerptCapturer(ctx context.Context) taskExcerptCapturer {
-	redact, ok := c.redactor(ctx)
+	redact, ok := c.unboundedRedactor(ctx)
 	if !ok {
 		return taskExcerptCapturer{}
 	}
@@ -279,10 +292,16 @@ func (c *Controller) captureTaskExcerpt(ctx context.Context, task engine.Service
 // A task that runs healthy needs none. Each Docker call has a short timeout, and a piece that cannot be read is recorded
 // as a capture note. The role set records uptime roles with full replica coverage at capture time.
 func (c *Controller) captureRollout(ctx context.Context, opID string, work []roleWork) ([]rolloutDiagnostic, map[string]bool) {
-	capturer := c.newTaskExcerptCapturer(ctx)
-	redact := capturer.redact
-	if !capturer.redactable {
-		redact = func(string) string { return "" }
+	var capturer taskExcerptCapturer
+	redact := func(string) string { return "" }
+	if c.Store != nil {
+		if secrets, err := c.redactionValues(ctx); err == nil {
+			capturer = taskExcerptCapturer{
+				redact:     func(s string) string { return redactAll([]byte(s), secrets) },
+				redactable: true,
+			}
+			redact = func(s string) string { return redactOutput([]byte(s), secrets) }
+		}
 	}
 	hostOf := c.taskDiagnosticHosts()
 	var out []rolloutDiagnostic
