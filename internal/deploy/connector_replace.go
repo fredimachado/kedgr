@@ -118,13 +118,13 @@ func (c *Controller) waitRemovedTasks(ctx context.Context, id string) error {
 			return errors.New("task inspection failed")
 		}
 		if ctx.Err() != nil {
-			return errors.New("service drain deadline exceeded")
+			return errServiceDrainDeadline
 		}
 		if tasksDrained(tasks, id, func(engine.ServiceTask) bool { return false }) {
 			return nil
 		}
 		if !pace.wait(ctx) {
-			return errors.New("service drain deadline exceeded")
+			return errServiceDrainDeadline
 		}
 	}
 }

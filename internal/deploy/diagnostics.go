@@ -16,6 +16,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -730,45 +731,51 @@ func (c *Controller) recordOneOffFailure(ctx context.Context, opID string, err e
 	return failureReason(d, "")
 }
 
-// rolloutFallback is the public reason when no task left evidence, chosen from the rollout's own error. The texts are fixed.
-func rolloutFallback(cause error) string {
+// rolloutFallback is the public reason when no task left evidence, chosen from the rollout's own error.
+func rolloutFallback(cause error) reason.Reason {
 	var notReady *readinessFailure
 	if errors.As(cause, &notReady) {
-		return notReady.Error()
+		return notReady.Reason()
 	}
 	var final finalRolloutFailure
 	if errors.As(cause, &final) {
-		return final.Error()
+		return final.Reason()
 	}
 	var gaveUp *errStartAttempts
 	if errors.As(cause, &gaveUp) {
-		return fmt.Sprintf("role %s: gave up after %d failed starts", printable(gaveUp.Role, 64), gaveUp.Limit)
+		return reason.RolloutGaveUp(gaveUp.Role, gaveUp.Limit)
 	}
-	for _, known := range []error{errServiceInspectBeforeUpdate, errServiceChangedBeforeUpdate, errPreviousUpdateUnsettled, errServiceUpdateUncertain, errServiceStatusUnavailable, errServiceIdentityChanged, errVerifiedServiceChanged} {
-		if errors.Is(cause, known) {
-			return known.Error()
-		}
+	switch {
+	case errors.Is(cause, errServiceInspectBeforeUpdate):
+		return reason.Fixed(reason.RolloutServiceInspectBeforeUpdate)
+	case errors.Is(cause, errServiceChangedBeforeUpdate):
+		return reason.Fixed(reason.RolloutServiceChangedBeforeUpdate)
+	case errors.Is(cause, errPreviousUpdateUnsettled):
+		return reason.Fixed(reason.RolloutPreviousUpdateUnsettled)
+	case errors.Is(cause, errServiceUpdateUncertain):
+		return reason.Fixed(reason.RolloutServiceUpdateUncertain)
+	case errors.Is(cause, errServiceStatusUnavailable):
+		return reason.Fixed(reason.RolloutServiceStatusUnavailable)
+	case errors.Is(cause, errServiceIdentityChanged):
+		return reason.Fixed(reason.RolloutServiceIdentityChanged)
+	case errors.Is(cause, errVerifiedServiceChanged):
+		return reason.Fixed(reason.RolloutVerifiedServiceChanged)
+	case errors.Is(cause, errServiceHealthDeadline):
+		return reason.Fixed(reason.RolloutHealthDeadline)
+	case errors.Is(cause, errUpdateDeadline):
+		return reason.Fixed(reason.RolloutUpdateDeadline)
+	case errors.Is(cause, errNativeUpdateIncomplete):
+		return reason.Fixed(reason.RolloutUpdateIncomplete)
+	case errors.Is(cause, errUpdatedServiceInspect):
+		return reason.Fixed(reason.RolloutUpdatedInspectFailed)
+	case errors.Is(cause, errUpdateStatus):
+		return reason.Fixed(reason.RolloutUpdateStatusUnavailable)
 	}
-	if cause != nil {
-		switch cause.Error() {
-		case "service health deadline exceeded":
-			return "deploy deadline exceeded before the task was healthy"
-		case "update completion deadline exceeded":
-			return "deploy deadline exceeded before the service update completed"
-		case "native update did not complete":
-			return "service update did not complete"
-		case "updated service cannot be verified", "update status unavailable":
-			return cause.Error()
-		}
-	}
-	return "rollout failed"
+	return reason.Fixed(reason.RolloutFailed)
 }
 
-// addStoppedFirst adds to the reason of a failed rollout that each role updated stop-first was down until its previous version
-// came back. work is the roles the rollout reached, so a role it never got to is not named. The reason stays within
-// maxReasonBytes; the cause is cut to make room for the clause, not the clause.
-func addStoppedFirst(reason string, app manifest.App, work []roleWork) string {
-	var clauses []string
+func stoppedFirstRoles(app manifest.App, work []roleWork) []string {
+	var roles []string
 	seen := map[string]bool{}
 	for _, w := range work {
 		if w.intent.Kind != "update" || seen[w.intent.Role] {
@@ -776,14 +783,26 @@ func addStoppedFirst(reason string, app manifest.App, work []roleWork) string {
 		}
 		if order, _ := app.UpdateOrder(w.intent.Role); order == manifest.StopFirst {
 			seen[w.intent.Role] = true
-			clauses = append(clauses, "role "+printable(w.intent.Role, 64)+" was stopped first, so it was down until the previous version came back")
+			roles = append(roles, w.intent.Role)
 		}
 	}
-	if len(clauses) == 0 {
-		return reason
+	return roles
+}
+
+// addStoppedFirst adds to the reason of a failed rollout that each role updated stop-first was down until its previous version
+// came back. work is the roles the rollout reached, so a role it never got to is not named. The reason stays within
+// maxReasonBytes; the cause is cut to make room for the clause, not the clause.
+func addStoppedFirst(r reason.Reason, app manifest.App, work []roleWork) reason.Reason {
+	return reason.WithStoppedFirst(r, stoppedFirstRoles(app, work))
+}
+
+// Transitional string adapter used only by unwindDeploy while recordRolloutFailure still returns string
+// (to be removed when slice 6 part 2 migrates recordRolloutFailure to return reason.Reason).
+func addStoppedFirstText(cause string, app manifest.App, work []roleWork) string {
+	note := addStoppedFirst(reason.Reason{}, app, work).Text()
+	if note == "" {
+		return cause
 	}
-	note := strings.Join(clauses, "; ")
-	cause := reason
 	if room := maxReasonBytes - len(note) - len("; "); len(cause) > room {
 		cause = printable(cause, max(room, 0))
 	}

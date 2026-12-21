@@ -141,6 +141,11 @@ var (
 	errServiceUpdateUncertain     = errors.New("service update outcome is uncertain")
 	errPreviousUpdateUnsettled    = errors.New("deploy deadline exceeded before the previous service update settled")
 	errNativeUpdateIncomplete     = errors.New("native update did not complete")
+	errServiceHealthDeadline      = errors.New("service health deadline exceeded")
+	errServiceDrainDeadline       = errors.New("service drain deadline exceeded")
+	errUpdateDeadline             = errors.New("update completion deadline exceeded")
+	errUpdatedServiceInspect      = errors.New("updated service cannot be verified")
+	errUpdateStatus               = errors.New("update status unavailable")
 )
 
 func applyIntent(ctx context.Context, j journal, e serviceMutator, op string, i state.Intent, auth *engine.RegistryAuth) error {
@@ -549,7 +554,7 @@ func waitHealthyTarget(ctx context.Context, e healthReader, match taskMatch, tar
 			readCtx, stopRead = withRolloutCutoff(ctx, cutoff)
 		}
 	}
-	expired := errors.New("service health deadline exceeded")
+	expired := errServiceHealthDeadline
 	failed := map[string]bool{}
 	best := 0
 	var healthySince time.Time
@@ -683,7 +688,7 @@ func createRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	startupCtx, stopStartup := withRolloutCutoff(ctx, timing.cutoff)
 	defer stopStartup()
 	if startupCtx.Err() != nil {
-		return "", beforeServiceMutation{errors.New("service health deadline exceeded")}
+		return "", beforeServiceMutation{errServiceHealthDeadline}
 	}
 	if !timing.skipStarted {
 		started := rolloutMilestone(i.Role, "started")
@@ -691,12 +696,12 @@ func createRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	}
 	if err := j.RecordIntent(startupCtx, op, i); err != nil {
 		if startupCtx.Err() != nil {
-			return "", beforeServiceMutation{errors.New("service health deadline exceeded")}
+			return "", beforeServiceMutation{errServiceHealthDeadline}
 		}
 		return "", beforeServiceMutation{err}
 	}
 	if startupCtx.Err() != nil {
-		return "", beforeServiceMutation{errors.New("service health deadline exceeded")}
+		return "", beforeServiceMutation{errServiceHealthDeadline}
 	}
 	createdID, err := e.CreateService(startupCtx, i.Desired, auth)
 	if err != nil || createdID == "" {
@@ -704,7 +709,7 @@ func createRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	}
 	live, err := e.InspectService(startupCtx, i.Name)
 	if startupCtx.Err() != nil {
-		return "", errors.New("service health deadline exceeded")
+		return "", errServiceHealthDeadline
 	}
 	if err != nil || live.ID != createdID || !matchesStoredSpec(i.Desired, live.Spec) {
 		return "", errors.New("created service cannot be verified")
@@ -718,7 +723,7 @@ func createRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	}
 	err = j.MarkStep(startupCtx, op, i.Ordinal, "observed", receipt)
 	if startupCtx.Err() != nil {
-		return "", errors.New("service health deadline exceeded")
+		return "", errServiceHealthDeadline
 	}
 	if err != nil {
 		return "", err
@@ -740,7 +745,7 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	startupCtx, stopStartup := withRolloutCutoff(ctx, timing.cutoff)
 	defer stopStartup()
 	if startupCtx.Err() != nil {
-		return beforeServiceMutation{errors.New("service health deadline exceeded")}
+		return beforeServiceMutation{errServiceHealthDeadline}
 	}
 	if !timing.skipStarted {
 		started := rolloutMilestone(i.Role, "started")
@@ -748,21 +753,20 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	}
 	if err := applyIntent(startupCtx, j, e, op, i, auth); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			deadline := errors.New("service health deadline exceeded")
 			var before beforeServiceMutation
 			if errors.As(err, &before) {
-				return beforeServiceMutation{deadline}
+				return beforeServiceMutation{errServiceHealthDeadline}
 			}
-			return deadline
+			return errServiceHealthDeadline
 		}
 		return err
 	}
 	live, err := e.InspectService(startupCtx, i.Name)
 	if startupCtx.Err() != nil {
-		return errors.New("service health deadline exceeded")
+		return errServiceHealthDeadline
 	}
 	if err != nil || live.ID != i.ServiceID || !matchesStoredSpec(i.Desired, live.Spec) {
-		return errors.New("updated service cannot be verified")
+		return errUpdatedServiceInspect
 	}
 	receipt, err := json.Marshal(struct {
 		ID   string          `json:"id"`
@@ -773,7 +777,7 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	}
 	err = j.MarkStep(startupCtx, op, i.Ordinal, "observed", receipt)
 	if startupCtx.Err() != nil {
-		return errors.New("service health deadline exceeded")
+		return errServiceHealthDeadline
 	}
 	if err != nil {
 		return err
@@ -858,7 +862,7 @@ var errSurplusRunning = errors.New("service drain deadline exceeded")
 func waitScaleSettled(ctx context.Context, e healthReader, match taskMatch, replicas int, uptime time.Duration) error {
 	pace := newPacer(e, serviceEvents(match.serviceID))
 	defer pace.close()
-	expired := errors.New("service health deadline exceeded")
+	expired := errServiceHealthDeadline
 	lastReadyUndrained := false
 	finish := func() error {
 		if lastReadyUndrained {
@@ -906,14 +910,14 @@ func waitDrain(ctx context.Context, e healthReader, id, generation string) error
 			return errors.New("task inspection failed")
 		}
 		if ctx.Err() != nil {
-			return errors.New("service drain deadline exceeded")
+			return errServiceDrainDeadline
 		}
 		match := taskMatch{serviceID: id, generation: generation}
 		if tasksDrained(tasks, id, match.matches) {
 			return nil
 		}
 		if !pace.wait(ctx) {
-			return errors.New("service drain deadline exceeded")
+			return errServiceDrainDeadline
 		}
 	}
 }
@@ -1000,10 +1004,10 @@ func waitUpdate(ctx context.Context, e serviceMutator, name, id string) error {
 	for {
 		live, err := e.InspectService(ctx, name)
 		if err != nil || live.ID != id {
-			return errors.New("update status unavailable")
+			return errUpdateStatus
 		}
 		if ctx.Err() != nil {
-			return errors.New("update completion deadline exceeded")
+			return errUpdateDeadline
 		}
 		switch live.UpdateStatus.State {
 		case "completed":
@@ -1012,7 +1016,7 @@ func waitUpdate(ctx context.Context, e serviceMutator, name, id string) error {
 			return errNativeUpdateIncomplete
 		}
 		if !pace.wait(ctx) {
-			return errors.New("update completion deadline exceeded")
+			return errUpdateDeadline
 		}
 	}
 }

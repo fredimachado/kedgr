@@ -275,6 +275,24 @@ const (
 	RecoveryResolved         Code = "operation.recovery_resolved"
 	OperationPreflightFailed Code = "operation.preflight_failed"
 	DeployPreflightFailed    Code = "deploy.preflight_failed"
+
+	// Rollout fallback and final verification fixed evidence codes.
+	RolloutFailed                       Code = "rollout.failed"
+	RolloutHealthDeadline               Code = "rollout.health_deadline"
+	RolloutUpdateDeadline               Code = "rollout.update_deadline"
+	RolloutUpdateIncomplete             Code = "rollout.update_incomplete"
+	RolloutUpdatedInspectFailed         Code = "rollout.updated_inspect_failed"
+	RolloutUpdateStatusUnavailable      Code = "rollout.update_status_unavailable"
+	RolloutServiceInspectBeforeUpdate   Code = "rollout.service_inspect_before_update"
+	RolloutServiceChangedBeforeUpdate   Code = "rollout.service_changed_before_update"
+	RolloutPreviousUpdateUnsettled      Code = "rollout.previous_update_unsettled"
+	RolloutServiceUpdateUncertain       Code = "rollout.service_update_uncertain"
+	RolloutServiceStatusUnavailable     Code = "rollout.service_status_unavailable"
+	RolloutServiceIdentityChanged       Code = "rollout.service_identity_changed"
+	RolloutVerifiedServiceChanged       Code = "rollout.verified_service_changed"
+	RolloutFinalVerificationUnavailable Code = "rollout.final_verification_unavailable"
+	RolloutFinalHealthFailed            Code = "rollout.final_health_failed"
+	RolloutFinalDrainFailed             Code = "rollout.final_drain_failed"
 )
 
 // Parameterised codes. These are not registered in fixedDefinitions, so Fixed
@@ -346,6 +364,12 @@ const (
 	ComposeInvalidName            Code = "compose.invalid_name"
 	ComposeSharedProject          Code = "compose.shared_project"
 	ComposeNoContainer            Code = "compose.no_running_container"
+
+	RolloutStartAttemptsExhausted    Code = "rollout.start_attempts_exhausted"
+	RolloutReadinessCheckUnavailable Code = "rollout.readiness_unavailable"
+	RolloutReadinessWrongStatus      Code = "rollout.readiness_status"
+	RolloutReadinessPortNoHTTP       Code = "rollout.readiness_no_http"
+	RolloutStoppedFirst              Code = "rollout.stopped_first"
 )
 
 type fixedSpec struct {
@@ -629,6 +653,23 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: RecoveryResolved, text: "recovery resolved by admin", kind: category},
 	{code: OperationPreflightFailed, text: "operation preflight failed", kind: category, private: true},
 	{code: DeployPreflightFailed, text: "deployment preflight failed", kind: category},
+
+	{code: RolloutFailed, text: "rollout failed", kind: evidence},
+	{code: RolloutHealthDeadline, text: "deploy deadline exceeded before the task was healthy", kind: evidence},
+	{code: RolloutUpdateDeadline, text: "deploy deadline exceeded before the service update completed", kind: evidence},
+	{code: RolloutUpdateIncomplete, text: "service update did not complete", kind: evidence},
+	{code: RolloutUpdatedInspectFailed, text: "updated service cannot be verified", kind: evidence},
+	{code: RolloutUpdateStatusUnavailable, text: "update status unavailable", kind: evidence},
+	{code: RolloutServiceInspectBeforeUpdate, text: "service inspection failed before update", kind: evidence},
+	{code: RolloutServiceChangedBeforeUpdate, text: "service changed before update", kind: evidence},
+	{code: RolloutPreviousUpdateUnsettled, text: "deploy deadline exceeded before the previous service update settled", kind: evidence},
+	{code: RolloutServiceUpdateUncertain, text: "service update outcome is uncertain", kind: evidence},
+	{code: RolloutServiceStatusUnavailable, text: "service status unavailable", kind: evidence},
+	{code: RolloutServiceIdentityChanged, text: "service identity changed during rollout", kind: evidence},
+	{code: RolloutVerifiedServiceChanged, text: "service changed after verification", kind: evidence},
+	{code: RolloutFinalVerificationUnavailable, text: "final verification unavailable", kind: evidence},
+	{code: RolloutFinalHealthFailed, text: "final health verification failed", kind: evidence},
+	{code: RolloutFinalDrainFailed, text: "final drain verification failed", kind: evidence},
 }
 
 type paramSpec struct {
@@ -703,6 +744,12 @@ var parameterisedByCode = map[Code]paramSpec{
 	ComposeInvalidName:            {kind: actionable},
 	ComposeSharedProject:          {kind: actionable},
 	ComposeNoContainer:            {kind: actionable},
+
+	RolloutStartAttemptsExhausted:    {kind: evidence},
+	RolloutReadinessCheckUnavailable: {kind: evidence},
+	RolloutReadinessWrongStatus:      {kind: evidence},
+	RolloutReadinessPortNoHTTP:       {kind: evidence},
+	RolloutStoppedFirst:              {kind: evidence},
 }
 
 // fixedByCode and fixedSteps are built once during package init and never mutated thereafter.

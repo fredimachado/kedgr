@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -892,11 +893,11 @@ func TestRecoveryRestoresTheSpecOfAnUpdateThatKedgrWasWatching(t *testing.T) {
 }
 
 func TestStartAttemptWordingOfTheReason(t *testing.T) {
-	if got := rolloutFallback(&errStartAttempts{Role: "web", Failed: 3, Limit: 3}); got != "role web: gave up after 3 failed starts" {
-		t.Fatalf("fallback %q", got)
+	if got := rolloutFallback(&errStartAttempts{Role: "web", Failed: 3, Limit: 3}); got.Code() != reason.RolloutStartAttemptsExhausted || got.Text() != "role web: gave up after 3 failed starts" {
+		t.Fatalf("fallback %+v", got)
 	}
-	if got := rolloutFallback(fmt.Errorf("wrapped: %w", &errStartAttempts{Role: "web", Limit: 2})); got != "role web: gave up after 2 failed starts" {
-		t.Fatalf("wrapped fallback %q", got)
+	if got := rolloutFallback(fmt.Errorf("wrapped: %w", &errStartAttempts{Role: "web", Limit: 2})); got.Code() != reason.RolloutStartAttemptsExhausted || got.Text() != "role web: gave up after 2 failed starts" {
+		t.Fatalf("wrapped fallback %+v", got)
 	}
 	tasks := []Diagnostic{{Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(1), GaveUpAfter: 3}, {Kind: "task", Role: "web", State: "failed", ExitCode: exitCode(1), GaveUpAfter: 3}}
 	if got := failureReason(tasks, "x"); got != "role web: task exited with code 1 (gave up after 3 failed starts)" {
@@ -909,25 +910,80 @@ func TestStartAttemptWordingOfTheReason(t *testing.T) {
 }
 
 func TestFinalRolloutFallbackIsPublic(t *testing.T) {
-	for _, reason := range []string{
-		"final verification unavailable",
-		"service identity changed during rollout",
-		"service changed after verification",
-		"final health verification failed",
-		"final drain verification failed",
-		"service update did not complete",
-	} {
-		t.Run(reason, func(t *testing.T) {
-			cause := finalRolloutFailure(reason)
-			for _, err := range []error{cause, fmt.Errorf("wrapped: %w", cause)} {
-				if got := rolloutFallback(err); got != reason {
-					t.Errorf("fallback for %v = %q, want %q", err, got, reason)
+	positive := []struct {
+		name  string
+		cause error
+		code  reason.Code
+		text  string
+	}{
+		{"finalInspection", finalRolloutFailure{kind: finalInspection}, reason.RolloutFinalVerificationUnavailable, "final verification unavailable"},
+		{"finalIdentityChanged", finalRolloutFailure{kind: finalIdentityChanged}, reason.RolloutServiceIdentityChanged, "service identity changed during rollout"},
+		{"finalSpecChanged", finalRolloutFailure{kind: finalSpecChanged}, reason.RolloutVerifiedServiceChanged, "service changed after verification"},
+		{"finalHealth", finalRolloutFailure{kind: finalHealth}, reason.RolloutFinalHealthFailed, "final health verification failed"},
+		{"finalDrain", finalRolloutFailure{kind: finalDrain}, reason.RolloutFinalDrainFailed, "final drain verification failed"},
+		{"finalUpdateIncomplete", finalRolloutFailure{kind: finalUpdateIncomplete}, reason.RolloutUpdateIncomplete, "service update did not complete"},
+		{"errServiceHealthDeadline", errServiceHealthDeadline, reason.RolloutHealthDeadline, "deploy deadline exceeded before the task was healthy"},
+		{"errUpdateDeadline", errUpdateDeadline, reason.RolloutUpdateDeadline, "deploy deadline exceeded before the service update completed"},
+		{"errNativeUpdateIncomplete", errNativeUpdateIncomplete, reason.RolloutUpdateIncomplete, "service update did not complete"},
+		{"errUpdatedServiceInspect", errUpdatedServiceInspect, reason.RolloutUpdatedInspectFailed, "updated service cannot be verified"},
+		{"errUpdateStatus", errUpdateStatus, reason.RolloutUpdateStatusUnavailable, "update status unavailable"},
+		{"errServiceInspectBeforeUpdate", errServiceInspectBeforeUpdate, reason.RolloutServiceInspectBeforeUpdate, "service inspection failed before update"},
+		{"errServiceChangedBeforeUpdate", errServiceChangedBeforeUpdate, reason.RolloutServiceChangedBeforeUpdate, "service changed before update"},
+		{"errPreviousUpdateUnsettled", errPreviousUpdateUnsettled, reason.RolloutPreviousUpdateUnsettled, "deploy deadline exceeded before the previous service update settled"},
+		{"errServiceUpdateUncertain", errServiceUpdateUncertain, reason.RolloutServiceUpdateUncertain, "service update outcome is uncertain"},
+		{"errServiceStatusUnavailable", errServiceStatusUnavailable, reason.RolloutServiceStatusUnavailable, "service status unavailable"},
+		{"errServiceIdentityChanged", errServiceIdentityChanged, reason.RolloutServiceIdentityChanged, "service identity changed during rollout"},
+		{"errVerifiedServiceChanged", errVerifiedServiceChanged, reason.RolloutVerifiedServiceChanged, "service changed after verification"},
+		{"readiness unavailable", &readinessFailure{role: "web", unavailable: true}, reason.RolloutReadinessCheckUnavailable, "role web: readiness could not be checked on the network"},
+		{"readiness wrong status", &readinessFailure{role: "web", port: 8080, want: 200, got: 503}, reason.RolloutReadinessWrongStatus, "role web: not ready: HTTP 503, want 200"},
+		{"readiness no http", &readinessFailure{role: "web", port: 8080, want: 200}, reason.RolloutReadinessPortNoHTTP, "role web: not ready: port 8080 did not answer HTTP"},
+	}
+	for _, tc := range positive {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, err := range []error{tc.cause, fmt.Errorf("wrapped: %w", tc.cause)} {
+				got := rolloutFallback(err)
+				if got.Code() != tc.code || got.Text() != tc.text {
+					t.Errorf("fallback for %v = (%q, %q), want (%q, %q)", err, got.Code(), got.Text(), tc.code, tc.text)
 				}
 			}
 		})
 	}
-	if got := rolloutFallback(errors.New("service health deadline exceeded")); got != "deploy deadline exceeded before the task was healthy" {
-		t.Fatalf("startup deadline fallback = %q", got)
+	if got := rolloutFallback(errServiceHealthDeadline); got.Code() != reason.RolloutHealthDeadline || got.Text() != "deploy deadline exceeded before the task was healthy" {
+		t.Fatalf("startup deadline fallback = %+v", got)
+	}
+
+	// Raw drain deadline, surplus, invalid final kind, and plain text lookalikes must fall back to RolloutFailed.
+	generic := reason.Fixed(reason.RolloutFailed)
+	for _, cause := range []error{
+		nil,
+		errServiceDrainDeadline,
+		errSurplusRunning,
+		finalRolloutFailure{},
+		finalRolloutFailure{kind: 99},
+		errors.New("service health deadline exceeded"),
+		errors.New("update completion deadline exceeded"),
+		errors.New("native update did not complete"),
+		errors.New("updated service cannot be verified"),
+		errors.New("update status unavailable"),
+		errors.New("service drain deadline exceeded"),
+		errors.New("service inspection failed before update"),
+		errors.New("service changed before update"),
+		errors.New("deploy deadline exceeded before the previous service update settled"),
+		errors.New("service update outcome is uncertain"),
+		errors.New("service status unavailable"),
+		errors.New("service identity changed during rollout"),
+		errors.New("service changed after verification"),
+		errors.New("final verification unavailable"),
+		errors.New("final health verification failed"),
+		errors.New("final drain verification failed"),
+		errors.New("service update did not complete"),
+	} {
+		if got := rolloutFallback(cause); got != generic {
+			t.Errorf("rolloutFallback(%v) = %+v, want generic %+v", cause, got, generic)
+		}
+	}
+	if got := (finalRolloutFailure{kind: 99}).Reason(); got != generic {
+		t.Errorf("invalid finalRolloutFailure.Reason() = %+v, want %+v", got, generic)
 	}
 }
 
@@ -1319,7 +1375,7 @@ func TestRolloutFailureKeepsHistoryWithoutBlamingRecoveredRole(t *testing.T) {
 
 				fallback := "rollout failed"
 				if tc.gaveUp != nil {
-					fallback = rolloutFallback(tc.gaveUp)
+					fallback = rolloutFallback(tc.gaveUp).Text()
 				}
 				reason := c.recordRolloutFailure(ctx, op.ID, work, fallback, tc.gaveUp)
 				evidence := storedDiagnostics(t, s, op.ID)

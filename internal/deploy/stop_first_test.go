@@ -11,6 +11,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -143,20 +144,21 @@ func TestUpdatedStopFirstRoleKeepsItsStartAttempts(t *testing.T) {
 func TestStoppedFirstNoteCoversOnlyUpdatedRoles(t *testing.T) {
 	app := manifest.App{Kind: "image", Deploy: manifest.Deploy{Order: "stop-first"}, Roles: map[string]manifest.Role{"web": {}, "worker": {}}}
 	work := []roleWork{{intent: state.Intent{Role: "web", Kind: "update"}}, {intent: state.Intent{Role: "worker", Kind: "create"}}}
-	if got := addStoppedFirst("rollout failed", app, work); got != "rollout failed; role web was stopped first, so it was down until the previous version came back" {
-		t.Fatalf("reason %q", got)
+	base := reason.Fixed(reason.RolloutFailed)
+	if got := addStoppedFirst(base, app, work); got.Code() != reason.RolloutStoppedFirst || got.Text() != "rollout failed; role web was stopped first, so it was down until the previous version came back" {
+		t.Fatalf("reason %+v", got)
 	}
 	created := []roleWork{{intent: state.Intent{Role: "worker", Kind: "create"}}}
-	if got := addStoppedFirst("rollout failed", app, created); got != "rollout failed" {
-		t.Fatalf("a created role was never down before: %q", got)
+	if got := addStoppedFirst(base, app, created); got != base {
+		t.Fatalf("a created role was never down before: %+v", got)
 	}
 }
 
 func TestStoppedFirstNoteKeepsTheReasonWithinItsLimit(t *testing.T) {
 	app := manifest.App{Kind: "image", Deploy: manifest.Deploy{Order: "stop-first"}, Roles: map[string]manifest.Role{"web": {}}}
-	long := strings.Repeat("x", maxReasonBytes)
+	long := reason.MissingSecret(strings.Repeat("X", 280))
 	got := addStoppedFirst(long, app, []roleWork{{intent: state.Intent{Role: "web", Kind: "update"}}})
-	if len(got) > maxReasonBytes || !strings.HasSuffix(got, "so it was down until the previous version came back") {
-		t.Fatalf("len %d: %q", len(got), got)
+	if len(got.Text()) > maxReasonBytes || !strings.HasSuffix(got.Text(), "so it was down until the previous version came back") {
+		t.Fatalf("len %d: %q", len(got.Text()), got.Text())
 	}
 }

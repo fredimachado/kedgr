@@ -456,7 +456,13 @@ func (c *Controller) unwindDeploy(ctx context.Context, d *deployRun, cause error
 	// The evidence is read first: compensation deletes a created service together with its tasks and their logs.
 	var gaveUp *errStartAttempts
 	errors.As(cause, &gaveUp)
-	d.outcome.Reason = addStoppedFirst(c.recordRolloutFailure(ctx, d.opID, d.work, rolloutFallback(cause), gaveUp), app, touched)
+	fallback := rolloutFallback(cause)
+	recorded := c.recordRolloutFailure(ctx, d.opID, d.work, fallback.Text(), gaveUp)
+	if recorded == fallback.Text() {
+		d.outcome.Reason = addStoppedFirst(fallback, app, touched).Text()
+	} else {
+		d.outcome.Reason = addStoppedFirstText(recorded, app, touched)
+	}
 	recoveryErr := c.compensateTouchedRoles(ctx, d.opID, req.App, touched)
 	if recoveryErr != nil {
 		logger := logctx.From(ctx, c.Log)

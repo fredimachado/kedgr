@@ -296,6 +296,42 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"operation.recovery_resolved", "recovery resolved by admin", "", false},
 	{"operation.preflight_failed", "operation preflight failed", "", false},
 	{"deploy.preflight_failed", "deployment preflight failed", "", false},
+
+	{"rollout.failed", "rollout failed", "", false},
+	{"rollout.health_deadline", "deploy deadline exceeded before the task was healthy", "", false},
+	{"rollout.update_deadline", "deploy deadline exceeded before the service update completed", "", false},
+	{"rollout.update_incomplete", "service update did not complete", "", false},
+	{"rollout.updated_inspect_failed", "updated service cannot be verified", "", false},
+	{"rollout.update_status_unavailable", "update status unavailable", "", false},
+	{"rollout.service_inspect_before_update", "service inspection failed before update", "", false},
+	{"rollout.service_changed_before_update", "service changed before update", "", false},
+	{"rollout.previous_update_unsettled", "deploy deadline exceeded before the previous service update settled", "", false},
+	{"rollout.service_update_uncertain", "service update outcome is uncertain", "", false},
+	{"rollout.service_status_unavailable", "service status unavailable", "", false},
+	{"rollout.service_identity_changed", "service identity changed during rollout", "", false},
+	{"rollout.verified_service_changed", "service changed after verification", "", false},
+	{"rollout.final_verification_unavailable", "final verification unavailable", "", false},
+	{"rollout.final_health_failed", "final health verification failed", "", false},
+	{"rollout.final_drain_failed", "final drain verification failed", "", false},
+}
+
+var expectedFixedEvidence = map[Code]bool{
+	RolloutFailed:                       true,
+	RolloutHealthDeadline:               true,
+	RolloutUpdateDeadline:               true,
+	RolloutUpdateIncomplete:             true,
+	RolloutUpdatedInspectFailed:         true,
+	RolloutUpdateStatusUnavailable:      true,
+	RolloutServiceInspectBeforeUpdate:   true,
+	RolloutServiceChangedBeforeUpdate:   true,
+	RolloutPreviousUpdateUnsettled:      true,
+	RolloutServiceUpdateUncertain:       true,
+	RolloutServiceStatusUnavailable:     true,
+	RolloutServiceIdentityChanged:       true,
+	RolloutVerifiedServiceChanged:       true,
+	RolloutFinalVerificationUnavailable: true,
+	RolloutFinalHealthFailed:            true,
+	RolloutFinalDrainFailed:             true,
 }
 
 func TestFixedReasonVocabulary(t *testing.T) {
@@ -341,7 +377,7 @@ func TestFixedReasonVocabulary(t *testing.T) {
 		}
 		seenCodes[def.code] = true
 
-		if def.kind != category && def.kind != actionable {
+		if def.kind != category && def.kind != actionable && def.kind != evidence {
 			t.Errorf("fixed code %q has invalid kind %d", def.code, def.kind)
 		}
 		if def.text == "" {
@@ -395,8 +431,8 @@ func TestFixedReasonVocabulary(t *testing.T) {
 				want.code, got.Code(), got.Text(), got.Advice(), got.Actionable(),
 				want.code, want.text, want.advice, want.actionable)
 		}
-		if got.Evidence() {
-			t.Errorf("Fixed(%q).Evidence() = true, want false", want.code)
+		if got.Evidence() != expectedFixedEvidence[c] {
+			t.Errorf("Fixed(%q).Evidence() = %v, want %v", want.code, got.Evidence(), expectedFixedEvidence[c])
 		}
 		if !got.FitsExplanation() {
 			t.Errorf("Fixed(%q).FitsExplanation() = false, want true", want.code)

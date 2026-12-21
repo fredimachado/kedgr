@@ -1027,9 +1027,41 @@ func (c *Controller) resolveKeepVersion(ctx context.Context, req Request) (Reque
 	return req, nil
 }
 
-type finalRolloutFailure string
+type finalFailureKind uint8
 
-func (e finalRolloutFailure) Error() string { return string(e) }
+const (
+	finalInspection finalFailureKind = iota + 1
+	finalIdentityChanged
+	finalSpecChanged
+	finalHealth
+	finalDrain
+	finalUpdateIncomplete
+)
+
+type finalRolloutFailure struct {
+	kind finalFailureKind
+}
+
+func (e finalRolloutFailure) Reason() reason.Reason {
+	switch e.kind {
+	case finalInspection:
+		return reason.Fixed(reason.RolloutFinalVerificationUnavailable)
+	case finalIdentityChanged:
+		return reason.Fixed(reason.RolloutServiceIdentityChanged)
+	case finalSpecChanged:
+		return reason.Fixed(reason.RolloutVerifiedServiceChanged)
+	case finalHealth:
+		return reason.Fixed(reason.RolloutFinalHealthFailed)
+	case finalDrain:
+		return reason.Fixed(reason.RolloutFinalDrainFailed)
+	case finalUpdateIncomplete:
+		return reason.Fixed(reason.RolloutUpdateIncomplete)
+	default:
+		return reason.Fixed(reason.RolloutFailed)
+	}
+}
+
+func (e finalRolloutFailure) Error() string { return e.Reason().Text() }
 
 func (c *Controller) verifyRollout(ctx context.Context, intents []state.Intent, app manifest.App) error {
 	for _, i := range intents {
@@ -1048,7 +1080,7 @@ func (c *Controller) verifyRollout(ctx context.Context, intents []state.Intent, 
 		}
 		live, err := c.engine().InspectService(ctx, i.Name)
 		if err != nil {
-			return finalRolloutFailure("final verification unavailable")
+			return finalRolloutFailure{kind: finalInspection}
 		}
 		if live.ID != receipt.ID || !sameSpec(live.Spec, receipt.Spec) {
 			return errors.New("service changed after verification")
@@ -1074,22 +1106,25 @@ func (c *Controller) verifyRollout(ctx context.Context, intents []state.Intent, 
 			verifyCtx, stop := context.WithTimeout(ctx, budget)
 			_, err = waitHealthyTarget(verifyCtx, c.rollout(), taskMatch{serviceID: live.ID, generation: i.Generation}, targetForSpec(c.rollout(), receipt.ID, receipt.Spec, 0), startBudget{uptime: uptime}, rolloutTiming{})
 			stop()
-			if errors.Is(err, errServiceIdentityChanged) || errors.Is(err, errVerifiedServiceChanged) {
-				return finalRolloutFailure(err.Error())
+			if errors.Is(err, errServiceIdentityChanged) {
+				return finalRolloutFailure{kind: finalIdentityChanged}
+			}
+			if errors.Is(err, errVerifiedServiceChanged) {
+				return finalRolloutFailure{kind: finalSpecChanged}
 			}
 			if err != nil {
-				return finalRolloutFailure("final health verification failed")
+				return finalRolloutFailure{kind: finalHealth}
 			}
 			continue
 		}
 		if err = healthyOnceTarget(ctx, c.rollout(), live.ID, i.Generation, target, uptime); err != nil {
-			return finalRolloutFailure("final health verification failed")
+			return finalRolloutFailure{kind: finalHealth}
 		}
 		if err = waitDrain(ctx, c.rollout(), live.ID, i.Generation); err != nil {
-			return finalRolloutFailure("final drain verification failed")
+			return finalRolloutFailure{kind: finalDrain}
 		}
 		if i.Kind == "update" && !isGlobalSpec(live.Spec) && updateHasTasks(i.Before) && live.UpdateStatus.State != "completed" {
-			return finalRolloutFailure("service update did not complete")
+			return finalRolloutFailure{kind: finalUpdateIncomplete}
 		}
 	}
 	return nil
