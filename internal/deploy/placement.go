@@ -178,8 +178,8 @@ func (pc placementView) host(ctx context.Context, server string) (Host, error) {
 // placed anywhere or by labels is refused. A role placed on a server needs that server to have joined, and the
 // constraint its placement emits to select that server's node and no other; a role placed by labels needs an eligible
 // node with every label, matched as Swarm matches them; each eligible node a placement names must have a usable Host.
-// A Compose app needs only its server and its Host: Swarm does not place it. Every refusal is a Refusal whose text
-// PublicMessage accepts. commands says the operation runs the apps' command hooks and migrations, which need a Host
+// A Compose app needs only its server and its Host: Swarm does not place it. Every refusal is a typed Refusal
+// (reason.Reason) built with checked operands. commands says the operation runs the apps' command hooks and migrations, which need a Host
 // where each app's own placement says; a rollback runs none (F8).
 func (c *Controller) checkPlacement(ctx context.Context, m manifest.Manifest, apps []string, commands bool) error {
 	if c.hosts() == nil {

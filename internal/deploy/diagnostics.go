@@ -134,7 +134,7 @@ var dockerHealth = map[string]bool{"": true, "starting": true, "healthy": true, 
 // dockerStates is Docker's closed set of container states, with the empty state of an inspect that gives none.
 var dockerStates = map[string]bool{"": true, "created": true, "running": true, "paused": true, "restarting": true, "removing": true, "exited": true, "dead": true}
 
-// errContainerHidden is the note for a registered server's container error that deploy.PublicMessage refuses.
+// errContainerHidden is the note for a registered server's untrusted remote container error.
 const errContainerHidden = "container error not shown"
 
 // remoteDiagnosis reads a container on a registered server, through its node. The node's answer is checked like any
