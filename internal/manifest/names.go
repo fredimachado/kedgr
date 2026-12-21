@@ -55,20 +55,42 @@ func (m *Manifest) ComposeProject(environment, app string) string {
 	return m.Project + "-" + environment + "-" + app
 }
 
-// ComposeProjectProblems finds Compose apps that resolve to the same project.
-func (m *Manifest) ComposeProjectProblems(environment string) Problems {
+// ComposeProjectConflict describes two Compose apps that resolve to the same project name.
+type ComposeProjectConflict struct {
+	Path      string
+	Project   string
+	FirstApp  string
+	SecondApp string
+}
+
+// ComposeProjectConflicts finds Compose apps that resolve to the same project.
+func (m *Manifest) ComposeProjectConflicts(environment string) []ComposeProjectConflict {
 	seen := map[string]string{}
-	var problems Problems
+	var conflicts []ComposeProjectConflict
 	for _, app := range sortedKeys(m.Apps) {
 		if m.Apps[app].Kind != "compose" {
 			continue
 		}
 		name := m.ComposeProject(environment, app)
 		if previous, ok := seen[name]; ok {
-			problems.add("apps."+app, "Compose project %s is shared by apps %s and %s", name, previous, app)
+			conflicts = append(conflicts, ComposeProjectConflict{
+				Path:      "apps." + app,
+				Project:   name,
+				FirstApp:  previous,
+				SecondApp: app,
+			})
 		} else {
 			seen[name] = app
 		}
+	}
+	return conflicts
+}
+
+// ComposeProjectProblems finds Compose apps that resolve to the same project.
+func (m *Manifest) ComposeProjectProblems(environment string) Problems {
+	var problems Problems
+	for _, c := range m.ComposeProjectConflicts(environment) {
+		problems.add(c.Path, "Compose project %s is shared by apps %s and %s", c.Project, c.FirstApp, c.SecondApp)
 	}
 	return problems
 }

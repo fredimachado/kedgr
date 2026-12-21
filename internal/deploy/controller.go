@@ -261,8 +261,9 @@ func (c *Controller) checkProject(ctx context.Context, req Request) error {
 		return api.OperationFailure("invalid manifest project", nil)
 	}
 	if req.Kind == "" || req.Kind == "deploy" {
-		if problems := req.Manifest.ComposeProjectProblems(c.Environment); len(problems) > 0 {
-			return Refusal(problems[0].Message)
+		if conflicts := req.Manifest.ComposeProjectConflicts(c.Environment); len(conflicts) > 0 {
+			c0 := conflicts[0]
+			return reason.ComposeProjectShared(c0.Project, c0.FirstApp, c0.SecondApp)
 		}
 	}
 	if mismatch {
@@ -294,8 +295,9 @@ func (c *Controller) checkProject(ctx context.Context, req Request) error {
 			req.App: app,
 			name:    {Kind: "compose", ProjectName: m.ComposeProject(c.Environment, name)},
 		}}
-		if problems := pair.ComposeProjectProblems(c.Environment); len(problems) > 0 {
-			return Refusal(problems[0].Message)
+		if conflicts := pair.ComposeProjectConflicts(c.Environment); len(conflicts) > 0 {
+			c0 := conflicts[0]
+			return reason.ComposeProjectShared(c0.Project, c0.FirstApp, c0.SecondApp)
 		}
 	}
 	return nil

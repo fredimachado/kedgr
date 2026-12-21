@@ -312,6 +312,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 				case "adoption":
 					req.Adopt = true
 					want = "adoption would change service database; align the manifest first"
+					wantCatCode, wantReasonCode = reason.ComposeAdoptServiceChange, reason.ComposeAdoptServiceChange
 				case "replace directory":
 					runner.configIn = func(stage string) string {
 						if err := os.RemoveAll(stage); err != nil {

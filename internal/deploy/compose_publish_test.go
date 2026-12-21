@@ -569,7 +569,7 @@ func TestComposePublishFailureKeepsRelease(t *testing.T) {
 		fail func(p *composePublish)
 	}{
 		{"config put", string(errIngressPublish), func(p *composePublish) { p.cf.FailRequests("PUT", "/accounts/", http.StatusInternalServerError) }},
-		{"inventory after readiness", string(errComposeHostnameTarget), func(p *composePublish) { p.up[0].Networks = nil }},
+		{"inventory after readiness", errComposeHostnameTarget.Text(), func(p *composePublish) { p.up[0].Networks = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newComposePublish(t, false, webHostname)

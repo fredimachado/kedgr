@@ -907,8 +907,8 @@ func TestBuildComposePlanActionsAndVolumes(t *testing.T) {
 	if len(plan.Blockers) != 0 {
 		t.Fatalf("blockers %v", plan.Blockers)
 	}
-	if got := firstDifference(plan); got != "service cache" {
-		t.Fatalf("first difference %q", got)
+	if got := firstDifference(plan); got != reason.ComposeAdoptionServiceChange("cache") {
+		t.Fatalf("first difference %v, want %v", got, reason.ComposeAdoptionServiceChange("cache"))
 	}
 }
 
@@ -1386,9 +1386,10 @@ func TestComposeExecNamesAServiceWithNoRunningContainer(t *testing.T) {
 		engine.ComposeContainer{ID: "pg-old", Service: "postgres", State: "exited", Number: 1},
 		engine.ComposeContainer{ID: "side-1", Service: "side", State: "running", Number: 1},
 	)
-	var r Refusal
-	if _, err := c.Plan(context.Background(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{App: "db", Kind: "exec", Service: "postgres", Command: []string{"true"}}}); !errors.As(err, &r) || r != "no running container for db/postgres" {
-		t.Fatalf("plan: %v", err)
+	if _, err := c.Plan(context.Background(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{App: "db", Kind: "exec", Service: "postgres", Command: []string{"true"}}}); err == nil {
+		t.Fatalf("plan succeeded, want refusal")
+	} else if r, ok := reason.From(err); !ok || r.Code() != reason.ComposeNoContainer || r.Text() != "no running container for db/postgres" {
+		t.Fatalf("plan: %v (reason=%+v, ok=%v)", err, r, ok)
 	}
 }
 

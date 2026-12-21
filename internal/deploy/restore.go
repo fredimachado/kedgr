@@ -169,7 +169,7 @@ func (c *Controller) restoreJob(ctx context.Context, req Request) (manifest.Job,
 		_, err = jobs.PickComposeContainer(containers, req.Service)
 		switch {
 		case errors.Is(err, jobs.ErrNoRunningContainer):
-			return manifest.Job{}, "", Refusal(noRunningContainer(req.App, req.Service))
+			return manifest.Job{}, "", noRunningContainer(req.App, req.Service)
 		case errors.Is(err, jobs.ErrSeveralServices):
 			return manifest.Job{}, "", Refusal("name the Compose service as service")
 		case err != nil:

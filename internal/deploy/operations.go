@@ -1144,7 +1144,7 @@ func (c *Controller) composeExecTarget(ctx context.Context, m manifest.Manifest,
 	id, err := jobs.PickComposeContainer(containers, req.Service)
 	switch {
 	case errors.Is(err, jobs.ErrNoRunningContainer):
-		return execTarget{}, Refusal(noRunningContainer(req.App, req.Service))
+		return execTarget{}, noRunningContainer(req.App, req.Service)
 	case errors.Is(err, jobs.ErrSeveralServices):
 		return execTarget{}, errExecServices
 	case err != nil:
@@ -1159,11 +1159,8 @@ func (c *Controller) composeExecTarget(ctx context.Context, m manifest.Manifest,
 }
 
 // noRunningContainer is the refusal of an exec whose Compose app has no running container of the service it names.
-func noRunningContainer(app, service string) string {
-	if service == "" {
-		return "no running container for " + app
-	}
-	return "no running container for " + app + "/" + service
+func noRunningContainer(app, service string) reason.Reason {
+	return reason.ComposeNoRunningContainer(app, service)
 }
 
 func (c *Controller) runExec(ctx context.Context, op state.Operation, actor Actor, req Request) state.Outcome {

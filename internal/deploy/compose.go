@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -794,19 +793,19 @@ func nonEmptyJSON(raw json.RawMessage) bool {
 	return t != "" && t != "null" && t != "[]" && t != "{}"
 }
 
-// firstDifference names the first service or volume an adoption would change, or returns "" when it would change none.
-func firstDifference(p ComposePlan) string {
+// firstDifference names the first service or volume an adoption would change, or returns zero when it would change none.
+func firstDifference(p ComposePlan) reason.Reason {
 	for _, s := range p.Services {
 		if s.Action != "keep" {
-			return "service " + s.Name
+			return reason.ComposeAdoptionServiceChange(s.Name)
 		}
 	}
 	for _, v := range p.Volumes {
 		if v.Action != "keep" {
-			return "volume " + v.Name
+			return reason.ComposeAdoptionVolumeChange(v.Name)
 		}
 	}
-	return ""
+	return reason.Reason{}
 }
 
 // composePlanIn plans req inside dir, which holds the staged files. It makes no changes. files are extra Compose files
@@ -1286,8 +1285,8 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		return failPreflight(stepComposeBlockers, checked.Blockers[0])
 	}
 	if req.Adopt {
-		if first := firstDifference(plan); first != "" {
-			return failPreflight(stepComposeAdoption, Refusal("adoption would change "+first+"; align the manifest first"))
+		if diff := firstDifference(plan); !diff.IsZero() {
+			return failPreflight(stepComposeAdoption, diff)
 		}
 	}
 	// The check step of a publishing deploy confirms, before the project changes, that its routes and records can be
@@ -2099,8 +2098,8 @@ func composeClaimLabels(project string, cfg composeConfigFile) map[state.Claim]s
 	return labels
 }
 
-func composeClaimConflict(label string) Refusal {
-	return Refusal("Compose " + label + " name is taken by another project or environment on this server")
+func composeClaimConflict(label string) reason.Reason {
+	return reason.ComposeClaimConflict(label)
 }
 
 func sanitizeComposeConflict(err error, labels map[state.Claim]string) error {
@@ -2115,13 +2114,15 @@ func sanitizeComposeConflict(err error, labels map[state.Claim]string) error {
 
 var composeResourceKey = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
-func invalidComposeName(kind, key string) Refusal {
-	resource := kind
-	if kind != "project" {
-		if !composeResourceKey.MatchString(key) {
-			return errComposeConfig
-		}
-		resource += "." + key
+func invalidComposeName(kind, key string) reason.Reason {
+	switch kind {
+	case "project":
+		return reason.ComposeInvalidProjectName()
+	case "volumes":
+		return reason.ComposeInvalidVolumeName(key)
+	case "networks":
+		return reason.ComposeInvalidNetworkName(key)
+	default:
+		return reason.Fixed(reason.ComposeConfigInvalid)
 	}
-	return Refusal(fmt.Sprintf("Compose %s name is not a valid Docker name of at most 128 characters", resource))
 }

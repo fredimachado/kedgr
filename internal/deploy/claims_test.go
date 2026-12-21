@@ -146,13 +146,20 @@ func TestComposeRejectsUninspectableNamesBeforeReservation(t *testing.T) {
 
 func TestInvalidComposeNameMessageIsPublicAndStrict(t *testing.T) {
 	for _, key := range []string{"backend", "db-data", "_private", "db.1"} {
-		msg := string(invalidComposeName("networks", key))
+		r := invalidComposeName("networks", key)
+		if r.Code() != reason.ComposeInvalidName {
+			t.Fatalf("invalidComposeName(networks, %q) code = %q, want %q", key, r.Code(), reason.ComposeInvalidName)
+		}
+		msg := r.Text()
 		if !PublicMessage(msg) {
 			t.Fatalf("not public: %q", msg)
 		}
 		if PublicMessage(msg + " extra") {
 			t.Fatalf("accepted extra text: %q", msg)
 		}
+	}
+	if bad := composeClaimConflict("shop-test-db_data"); bad != reason.Fixed(reason.ComposePlanFailed) {
+		t.Fatalf("composeClaimConflict accepted resolved Docker name: %+v", bad)
 	}
 	for _, msg := range []string{
 		"Compose networks name is not a valid Docker name of at most 128 characters",
@@ -1480,9 +1487,13 @@ func TestAgentRefusesSharedComposeProjects(t *testing.T) {
 	want := "Compose project demo-prod-alpha is shared by apps alpha and beta"
 	if _, err := c.Plan(context.Background(), Actor{ID: "a"}, req); err == nil || err.Error() != want || !PublicMessage(err.Error()) {
 		t.Fatalf("plan: %v", err)
+	} else if r, ok := reason.From(err); !ok || r.Code() != reason.ComposeSharedProject {
+		t.Fatalf("plan reason = (%+v, %v), want %q", r, ok, reason.ComposeSharedProject)
 	}
 	if _, _, err := c.Admit(context.Background(), Actor{ID: "a"}, req); err == nil || err.Error() != want {
 		t.Fatalf("admit: %v", err)
+	} else if r, ok := reason.From(err); !ok || r.Code() != reason.ComposeSharedProject {
+		t.Fatalf("admit reason = (%+v, %v), want %q", r, ok, reason.ComposeSharedProject)
 	}
 	if PublicMessage(want + " extra") {
 		t.Fatal("accepted unsafe message")

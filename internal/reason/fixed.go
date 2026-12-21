@@ -42,8 +42,14 @@ const (
 	KeepVersionImage             Code = "deploy.keep_version_image"
 	KeepDigestAlone              Code = "deploy.keep_digest_alone"
 	ComposePlanFailed            Code = "compose.plan_failed"
+	ComposeConfigInvalid         Code = "compose.config_invalid"
 	ComposeUpFailed              Code = "compose.up_failed"
 	ComposeReadyHoldFailed       Code = "compose.ready_hold_failed"
+	ComposeHostnameService       Code = "compose.hostname_service"
+	ComposeHostnameReplicas      Code = "compose.hostname_replicas"
+	ComposeHostnameNetwork       Code = "compose.hostname_network"
+	ComposeHostnameTarget        Code = "compose.hostname_target"
+	ComposeHostnameName          Code = "compose.hostname_name"
 
 	// Schema revert and recovery resolution refusals.
 	RollbackNoMigration        Code = "rollback.no_migration"
@@ -332,6 +338,12 @@ const (
 	ComposeServiceRestart         Code = "compose.service_restarted"
 	ComposeServiceUnhealthyCode   Code = "compose.service_unhealthy"
 	ComposeServiceTimeout         Code = "compose.service_not_ready"
+	ComposeAdoptServiceChange     Code = "compose.adoption_service_change"
+	ComposeAdoptVolumeChange      Code = "compose.adoption_volume_change"
+	ComposeClaimTaken             Code = "compose.claim_taken"
+	ComposeInvalidName            Code = "compose.invalid_name"
+	ComposeSharedProject          Code = "compose.shared_project"
+	ComposeNoContainer            Code = "compose.no_running_container"
 )
 
 type fixedSpec struct {
@@ -385,8 +397,14 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: KeepVersionImage, text: "keep_version applies to an image app", kind: actionable},
 	{code: KeepDigestAlone, text: "keep_digest applies with keep_version", kind: actionable},
 	{code: ComposePlanFailed, text: "compose plan failed", kind: category},
+	{code: ComposeConfigInvalid, text: "compose configuration invalid", kind: category},
 	{code: ComposeUpFailed, text: "compose up failed", kind: category},
 	{code: ComposeReadyHoldFailed, text: "Compose project did not stay ready long enough", kind: category},
+	{code: ComposeHostnameService, text: "published Compose service is not defined", kind: actionable},
+	{code: ComposeHostnameReplicas, text: "published Compose service must have at least one replica", kind: actionable},
+	{code: ComposeHostnameNetwork, text: "published Compose service must join the shared network", kind: actionable},
+	{code: ComposeHostnameTarget, text: "published Compose service has no usable running container on the shared network", kind: actionable},
+	{code: ComposeHostnameName, text: "published Compose service has an invalid container name", kind: actionable},
 
 	{code: RollbackNoMigration, text: "no recorded migration to revert", kind: actionable},
 	{code: RollbackSourceMissing, text: "migration source unavailable", kind: category},
@@ -675,6 +693,12 @@ var parameterisedByCode = map[Code]paramSpec{
 	ComposeServiceRestart:         {kind: actionable},
 	ComposeServiceUnhealthyCode:   {kind: actionable},
 	ComposeServiceTimeout:         {kind: actionable},
+	ComposeAdoptServiceChange:     {kind: actionable, allowsAdvice: true},
+	ComposeAdoptVolumeChange:      {kind: actionable, allowsAdvice: true},
+	ComposeClaimTaken:             {kind: actionable},
+	ComposeInvalidName:            {kind: actionable},
+	ComposeSharedProject:          {kind: actionable},
+	ComposeNoContainer:            {kind: actionable},
 }
 
 // fixedByCode and fixedSteps are built once during package init and never mutated thereafter.

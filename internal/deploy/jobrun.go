@@ -209,7 +209,7 @@ func (c *Controller) runComposeCommand(ctx context.Context, m manifest.Manifest,
 	id, err := jobs.PickComposeContainer(containers, job.Service)
 	switch {
 	case errors.Is(err, jobs.ErrNoRunningContainer):
-		return jobs.Outcome{Detail: noRunningContainer(job.App, job.Service)}, nil
+		return jobs.Outcome{Detail: noRunningContainer(job.App, job.Service).Text()}, nil
 	case errors.Is(err, jobs.ErrSeveralServices):
 		return jobs.Outcome{Detail: "name the Compose service as service"}, nil
 	case err != nil:

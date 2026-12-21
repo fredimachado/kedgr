@@ -271,4 +271,83 @@ func TestComposeReasonOperands(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("adoption difference, claims, invalid names, shared project, and no-running-container", func(t *testing.T) {
+		for _, svc := range append([]string{"database"}, leadingKeys...) {
+			r := ComposeAdoptionServiceChange(svc)
+			want := "adoption would change service " + svc + "; align the manifest first"
+			if r.Code() != ComposeAdoptServiceChange || r.Text() != want || r.Advice() != "align the manifest first" {
+				t.Fatalf("ComposeAdoptionServiceChange(%q) = %+v, want %q", svc, r, want)
+			}
+		}
+		if bad := ComposeAdoptionServiceChange("bad service"); bad != Fixed(ComposePlanFailed) {
+			t.Fatalf("ComposeAdoptionServiceChange(bad) = %+v", bad)
+		}
+
+		if r := ComposeAdoptionVolumeChange("shop-test-db_data"); r.Code() != ComposeAdoptVolumeChange || r.Text() != "adoption would change volume shop-test-db_data; align the manifest first" || r.Advice() != "align the manifest first" {
+			t.Fatalf("ComposeAdoptionVolumeChange = %+v", r)
+		}
+		for _, badVol := range []string{"", "-bad", "bad name", strings.Repeat("v", 129)} {
+			if bad := ComposeAdoptionVolumeChange(badVol); bad != Fixed(ComposePlanFailed) {
+				t.Fatalf("ComposeAdoptionVolumeChange(%q) = %+v", badVol, bad)
+			}
+		}
+
+		for _, label := range []string{"project", "volumes.data", "volumes._data", "networks.env", "networks.-net", "services.web.network_mode", "services._worker.network_mode"} {
+			r := ComposeClaimConflict(label)
+			want := "Compose " + label + " name is taken by another project or environment on this server"
+			if r.Code() != ComposeClaimTaken || r.Text() != want || !r.Actionable() {
+				t.Fatalf("ComposeClaimConflict(%q) = %+v, want %q", label, r, want)
+			}
+		}
+		// A resolved Docker name must never be accepted where a sanitized label belongs.
+		for _, badLabel := range []string{"", "shop-test-db_data", "my_network", "volumes.", "volumes.bad key", "services.web", "services.web.other", "containers.web"} {
+			if bad := ComposeClaimConflict(badLabel); bad != Fixed(ComposePlanFailed) {
+				t.Fatalf("ComposeClaimConflict(%q) = %+v, want ComposePlanFailed", badLabel, bad)
+			}
+		}
+
+		if r := ComposeInvalidProjectName(); r.Code() != ComposeInvalidName || r.Text() != "Compose project name is not a valid Docker name of at most 128 characters" {
+			t.Fatalf("ComposeInvalidProjectName = %+v", r)
+		}
+		for _, key := range append([]string{"backend"}, leadingKeys...) {
+			if r := ComposeInvalidVolumeName(key); r.Code() != ComposeInvalidName || r.Text() != "Compose volumes."+key+" name is not a valid Docker name of at most 128 characters" {
+				t.Fatalf("ComposeInvalidVolumeName(%q) = %+v", key, r)
+			}
+			if r := ComposeInvalidNetworkName(key); r.Code() != ComposeInvalidName || r.Text() != "Compose networks."+key+" name is not a valid Docker name of at most 128 characters" {
+				t.Fatalf("ComposeInvalidNetworkName(%q) = %+v", key, r)
+			}
+		}
+		if bad := ComposeInvalidVolumeName("bad/key"); bad != Fixed(ComposeConfigInvalid) {
+			t.Fatalf("ComposeInvalidVolumeName(bad) = %+v", bad)
+		}
+		if bad := ComposeInvalidNetworkName("bad key"); bad != Fixed(ComposeConfigInvalid) {
+			t.Fatalf("ComposeInvalidNetworkName(bad) = %+v", bad)
+		}
+
+		if r := ComposeProjectShared("demo-prod-alpha", "alpha", "beta"); r.Code() != ComposeSharedProject || r.Text() != "Compose project demo-prod-alpha is shared by apps alpha and beta" {
+			t.Fatalf("ComposeProjectShared = %+v", r)
+		}
+		if bad := ComposeProjectShared("BAD", "alpha", "beta"); bad != Fixed(ComposePlanFailed) {
+			t.Fatalf("ComposeProjectShared(BAD) = %+v", bad)
+		}
+		if bad := ComposeProjectShared("shared", "BAD", "beta"); bad != Fixed(ComposePlanFailed) {
+			t.Fatalf("ComposeProjectShared(BAD app) = %+v", bad)
+		}
+
+		if r := ComposeNoRunningContainer("db", ""); r.Code() != ComposeNoContainer || r.Text() != "no running container for db" {
+			t.Fatalf("ComposeNoRunningContainer(db) = %+v", r)
+		}
+		for _, svc := range append([]string{"postgres"}, leadingKeys...) {
+			if r := ComposeNoRunningContainer("db", svc); r.Code() != ComposeNoContainer || r.Text() != "no running container for db/"+svc {
+				t.Fatalf("ComposeNoRunningContainer(db, %q) = %+v", svc, r)
+			}
+		}
+		if bad := ComposeNoRunningContainer("BAD", "web"); bad != Fixed(OperationFailed) {
+			t.Fatalf("ComposeNoRunningContainer(BAD) = %+v", bad)
+		}
+		if bad := ComposeNoRunningContainer("db", "bad service"); bad != Fixed(OperationFailed) {
+			t.Fatalf("ComposeNoRunningContainer(bad service) = %+v", bad)
+		}
+	})
 }
