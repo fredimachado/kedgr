@@ -4,10 +4,10 @@ Each [installer](../README.md#installation) downloads the release binary, checks
 
 ## Manual installation
 
-Download the binary for your platform from the [release](https://github.com/fredimachado/kedgr/releases/tag/v3.3.0). The files are named `kedgr-<os>-<arch>` for linux and darwin on amd64 and arm64, plus `kedgr-windows-amd64.exe`, `checksums.txt` and `checksums.txt.sig`:
+Download the binary for your platform from the [release](https://github.com/fredimachado/kedgr/releases/tag/v3.3.1). The files are named `kedgr-<os>-<arch>` for linux and darwin on amd64 and arm64, plus `kedgr-windows-amd64.exe`, `checksums.txt` and `checksums.txt.sig`:
 
 ```bash
-VERSION=v3.3.0 OS=linux ARCH=amd64     # OS: linux or darwin. ARCH: amd64 or arm64.
+VERSION=v3.3.1 OS=linux ARCH=amd64     # OS: linux or darwin. ARCH: amd64 or arm64.
 curl -fsSLO https://github.com/fredimachado/kedgr/releases/download/$VERSION/kedgr-$OS-$ARCH
 curl -fsSLO https://github.com/fredimachado/kedgr/releases/download/$VERSION/checksums.txt
 sha256sum --ignore-missing -c checksums.txt    # on macOS, compare the hash with shasum -a 256
@@ -17,7 +17,7 @@ kedgr version
 
 On Windows, download `kedgr-windows-amd64.exe` and `checksums.txt`, check the hash with `Get-FileHash kedgr-windows-amd64.exe -Algorithm SHA256`, and put the renamed `kedgr.exe` on your `PATH`.
 
-With the GitHub CLI, run `gh release download v3.3.0 -R fredimachado/kedgr -p 'kedgr-linux-amd64' -p checksums.txt`.
+With the GitHub CLI, run `gh release download v3.3.1 -R fredimachado/kedgr -p 'kedgr-linux-amd64' -p checksums.txt`.
 
 See [Verifying a release](user-guide.md#verifying-a-release) for how setup checks the signature and how to verify a download yourself.
 
