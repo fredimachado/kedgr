@@ -708,26 +708,14 @@ func (c *Controller) Wait(ctx context.Context, app, role string) error {
 	return nil
 }
 
-func replaceSecrets(output []byte, secrets [][]byte) []byte {
-	for _, secret := range secrets {
-		if len(secret) > 0 {
-			output = bytes.ReplaceAll(output, secret, []byte("[redacted]"))
-		}
-	}
-	return output
-}
-
-// redactAll replaces every managed secret value and repairs invalid UTF-8 without truncating.
+// redactAll replaces every managed secret value (literal, JSON-escaped, or Go-escaped)
+// and repairs invalid UTF-8 without truncating.
 func redactAll(output []byte, secrets [][]byte) string {
-	return string(bytes.ToValidUTF8(replaceSecrets(output, secrets), []byte("?")))
+	return newSecretMatcher(secrets).redactAll(output)
 }
 
 func redactOutput(output []byte, secrets [][]byte) string {
-	output = replaceSecrets(output, secrets)
-	if len(output) > 65536 {
-		output = output[:65536]
-	}
-	return string(bytes.ToValidUTF8(output, []byte("?")))
+	return newSecretMatcher(secrets).redactOutput(output)
 }
 
 // serviceInventory is the cluster's list of services a prune reads.

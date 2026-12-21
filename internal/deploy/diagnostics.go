@@ -97,11 +97,13 @@ func (c *Controller) redactor(ctx context.Context) (func(string) string, bool) {
 	if err != nil {
 		return nil, false
 	}
-	return func(s string) string { return redactOutput([]byte(s), secrets) }, true
+	matcher := newSecretMatcher(secrets)
+	return func(s string) string { return matcher.redactOutput([]byte(s)) }, true
 }
 
-// unboundedRedactor returns a function that replaces every managed secret value (including escaped and quoted forms)
-// without prefix truncation, so capture adapters can drop leading partial lines and apply their own tail or excerpt bound.
+// unboundedRedactor returns a function that replaces every managed secret value (literal, JSON-escaped, or
+// Go-escaped) without prefix truncation, so capture adapters can drop leading partial lines and apply their
+// own tail or excerpt bound.
 func (c *Controller) unboundedRedactor(ctx context.Context) (func(string) string, bool) {
 	if c.Store == nil {
 		return nil, false
@@ -110,7 +112,8 @@ func (c *Controller) unboundedRedactor(ctx context.Context) (func(string) string
 	if err != nil {
 		return nil, false
 	}
-	return func(s string) string { return redactAll([]byte(s), secrets) }, true
+	matcher := newSecretMatcher(secrets)
+	return func(s string) string { return matcher.redactAll([]byte(s)) }, true
 }
 
 func addNote(d *Diagnostic, note string) {
@@ -297,11 +300,12 @@ func (c *Controller) captureRollout(ctx context.Context, opID string, work []rol
 	redact := func(string) string { return "" }
 	if c.Store != nil {
 		if secrets, err := c.redactionValues(ctx); err == nil {
+			matcher := newSecretMatcher(secrets)
 			capturer = taskExcerptCapturer{
-				redact:     func(s string) string { return redactAll([]byte(s), secrets) },
+				redact:     func(s string) string { return matcher.redactAll([]byte(s)) },
 				redactable: true,
 			}
-			redact = func(s string) string { return redactOutput([]byte(s), secrets) }
+			redact = func(s string) string { return matcher.redactOutput([]byte(s)) }
 		}
 	}
 	hostOf := c.taskDiagnosticHosts()
@@ -618,11 +622,12 @@ func composeDiagnosticTail(stderr []byte, secrets [][]byte, id scope.ID) (logs s
 	stderr = stderr[max(0, len(stderr)-engine.MaxComposeOutput-1):]
 	window := max(0, len(stderr)-engine.MaxComposeOutput)
 	tokens := regexp.MustCompile(id.TokenExpression())
-	ends := composeCredentialEnds(stderr, secrets, id, tokens, window > 0)
+	matcher := newSecretMatcher(secrets)
+	ends := composeCredentialEnds(stderr, secrets, matcher, id, tokens, window > 0)
 	if !utf8.Valid(stderr) {
 		// Repair can join bytes that form a credential. Map those matches back so they merge with raw matches.
 		repaired, offsets := composeUTF8Offsets(stderr)
-		for i, end := range composeCredentialEnds(repaired, secrets, id, tokens, window > 0) {
+		for i, end := range composeCredentialEnds(repaired, secrets, matcher, id, tokens, window > 0) {
 			if end > 0 {
 				start := offsets[i]
 				ends[start] = max(ends[start], offsets[end-1]+1)
@@ -683,10 +688,13 @@ func composeUTF8Offsets(data []byte) (repaired []byte, offsets []int) {
 }
 
 // For each credential start, keep the furthest end of any match.
-func composeCredentialEnds(data []byte, secrets [][]byte, id scope.ID, tokens *regexp.Regexp, cut bool) []int {
+func composeCredentialEnds(data []byte, secrets [][]byte, matcher *secretMatcher, id scope.ID, tokens *regexp.Regexp, cut bool) []int {
 	ends := make([]int, len(data))
 	if len(data) == 0 {
 		return ends
+	}
+	for _, sp := range matcher.findSpans(data) {
+		ends[sp.start] = max(ends[sp.start], sp.end)
 	}
 	for _, secret := range secrets {
 		if len(secret) == 0 {
