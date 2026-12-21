@@ -41,6 +41,9 @@ var trackedAdmissionSites = []admissionSite{
 	{File: "internal/deploy/handoff.go", Receiver: "", Function: "handoffPlacement"},
 	{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "placementRefusal"},
 	{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "volumeRefusal"},
+	{File: "internal/setup/steps.go", Receiver: "", Function: "goArch"},
+	{File: "internal/setup/node_join.go", Receiver: "Session", Function: "checkSameDockerBuild"},
+	{File: "internal/setup/node_join.go", Receiver: "", Function: "nodePlacementStep"},
 }
 
 var admissionSiteRules = map[admissionSite]siteRule{
@@ -108,6 +111,15 @@ var admissionSiteRules = map[admissionSite]siteRule{
 	{File: "internal/cli/migrate_run.go", Receiver: "migrateRun", Function: "volumeRefusal"}: {
 		requireManifestCall: "Admit",
 		forbidCalls:         []string{"foreignVolumes"},
+	},
+	{File: "internal/setup/steps.go", Receiver: "", Function: "goArch"}: {
+		requireManifestCall: "Admit",
+	},
+	{File: "internal/setup/node_join.go", Receiver: "Session", Function: "checkSameDockerBuild"}: {
+		requireManifestCall: "Admit",
+	},
+	{File: "internal/setup/node_join.go", Receiver: "", Function: "nodePlacementStep"}: {
+		requireManifestCall: "Admit",
 	},
 }
 

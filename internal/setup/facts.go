@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"kedgr/internal/engine"
+	"kedgr/internal/manifest"
 )
 
 // Facts is what one probe of the server found. A fact the server could not give is the zero value.
@@ -435,7 +436,7 @@ func parseProbeClock(raw string) (time.Time, string, string, bool) {
 }
 
 // DockerBuild identifies the Docker a daemon runs, as its /version reports it.
-type DockerBuild struct{ Version, Commit, Platform string }
+type DockerBuild manifest.DockerBuild
 
 var dockerBuildPart = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+~:_-]{0,79}$`)
 var dockerPlatform = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z .()+_-]{0,79}$`)
