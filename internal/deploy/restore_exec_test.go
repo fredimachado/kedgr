@@ -189,7 +189,7 @@ func TestAFailedRestoreCommandReportsItsExitCodeAndTheEndOfItsStderr(t *testing.
 		execOutput: jobs.Outcome{
 			Exit:    &code,
 			Output:  stderr,
-			Excerpt: reason.CaptureCommandExcerpt(stderr),
+			Excerpt: reason.CaptureCommandExcerpt(reason.NewRedactor(func(s string) string { return s }).Redact(stderr)),
 		},
 	}
 	r.execErr = &backup.CommandError{Outcome: r.execOutput, Timeout: time.Hour}

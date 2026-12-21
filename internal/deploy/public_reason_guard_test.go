@@ -41,10 +41,6 @@ var (
 	approvedEventPublicWriters = map[string]bool{
 		"kedgr/internal/deploy.Controller.reportEnd": true,
 	}
-	approvedCapturerCreators = map[string]bool{
-		"kedgr/internal/deploy.Controller.newTaskExcerptCapturer": true,
-		"kedgr/internal/deploy.Controller.captureRollout":         true,
-	}
 	rolloutClassificationEntries = map[string]bool{
 		"kedgr/internal/deploy.rolloutFallback":            true,
 		"kedgr/internal/deploy.finalRolloutFailure.Reason": true,
@@ -93,10 +89,6 @@ const (
 	replFinalFailureKind           = "closed finalFailureKind enum field only"
 	replJobsRefusal                = "deploy.commandRefusal"
 	replJobsExcerpt                = "deploy.Controller.runImageCommand, runComposeCommand, or backup.suppressCommandOutput"
-	replCapturerCreators           = "Controller.newTaskExcerptCapturer or Controller.captureRollout"
-	replCommandTailRedactor        = "redact the tail with the Controller.unboundedRedactor function before calling reason.CaptureCommandExcerpt"
-	replTaskCapRedact              = "pass cap.redact(raw) directly to reason.CaptureTaskExcerpt"
-	replCapturerInit               = "acquire redaction through Controller.unboundedRedactor or newSecretMatcher(c.redactionValues(ctx)) without reassignment"
 	replSuppressExcerpt            = "assign zero value reason.CommandExcerpt{} only"
 	replSuppressRefusal            = "assign zero value reason.Reason{} only (never derive Refusal from command output)"
 	replCommandRefusalArg          = "pass f.Outcome.Refusal directly from the incoming *backup.CommandError (never a locally constructed or mutated jobs.Outcome)"
@@ -988,6 +980,10 @@ var reviewedReasonConstructors = map[string]bool{
 	"RolloutReadinessStatus":          true,
 	"RolloutReadinessNoHTTP":          true,
 	"WithStoppedFirst":                true,
+	"NewRedactor":                     true,
+	"Redactor.Redact":                 true,
+	"Redacted.DropFirstLine":          true,
+	"Redacted.TailLinesBytes":         true,
 	"CaptureTaskExcerpt":              true,
 	"CaptureCommandExcerpt":           true,
 	"TaskOOM":                         true,
@@ -1015,7 +1011,7 @@ func checkReasonExportedSurface(reasonScope *types.Scope) []guardFinding {
 
 	var targetTypes []types.Type
 	var findings []guardFinding
-	for _, structName := range []string{"Reason", "Record", "TaskExcerpt", "CommandExcerpt"} {
+	for _, structName := range []string{"Reason", "Record", "TaskExcerpt", "CommandExcerpt", "Redactor", "Redacted"} {
 		obj := reasonScope.Lookup(structName)
 		if obj == nil {
 			findings = append(findings, guardFinding{
@@ -1078,7 +1074,7 @@ func checkReasonExportedSurface(reasonScope *types.Scope) []guardFinding {
 					replacement: "keep redaction in internal/deploy",
 				})
 			}
-			if _, isFunc := types.Unalias(pt).Underlying().(*types.Signature); isFunc {
+			if _, isFunc := types.Unalias(pt).Underlying().(*types.Signature); isFunc && label != "NewRedactor" {
 				findings = append(findings, guardFinding{
 					pos:         obj.Pos(),
 					owner:       "kedgr/internal/reason." + label,
@@ -1332,727 +1328,6 @@ func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string
 			})
 		}
 	}
-	return findings
-}
-
-// checkCaptureProvenance performs local def-use checks inside each approved capture owner
-// and each approved capturer creator (from approvedCapturerCreators).
-func checkCaptureProvenance(files []*ast.File, info *types.Info, pkgPath string, captureCmdObj, captureTaskObj, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj types.Object, capturerType types.Type) []guardFinding {
-	redactFieldObj := resolveStructFieldObj(capturerType, "redact")
-	var findings []guardFinding
-	for _, file := range files {
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			owner := declOwnerName(pkgPath, decl)
-			switch {
-			case owner == "kedgr/internal/deploy.Controller.captureCommandTail":
-				findings = append(findings, checkCommandTailProvenance(fn, info, owner, captureCmdObj, unboundedRedactorObj)...)
-			case owner == "kedgr/internal/deploy.taskExcerptCapturer.capture":
-				findings = append(findings, checkTaskCaptureProvenance(fn, info, owner, captureTaskObj, redactFieldObj)...)
-			case approvedCapturerCreators[owner]:
-				findings = append(findings, checkCapturerInitProvenance(fn, info, owner, capturerType, redactFieldObj, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj)...)
-			}
-		}
-	}
-	return findings
-}
-
-type provKind uint8
-
-const (
-	provUntrusted provKind = iota
-	provRedactor
-	provDerived
-)
-
-type provMap map[types.Object]provKind
-
-type provJoinAcc struct {
-	hit   bool
-	state provMap
-}
-
-func (a *provJoinAcc) merge(s provMap) {
-	if !a.hit {
-		a.hit = true
-		a.state = cloneProv(s)
-		return
-	}
-	a.state = joinProv(a.state, s)
-}
-
-func cloneProv(m provMap) provMap {
-	out := make(provMap, len(m))
-	maps.Copy(out, m)
-	return out
-}
-
-func joinProv(a, b provMap) provMap {
-	out := make(provMap)
-	for obj, va := range a {
-		if va != provUntrusted && b[obj] == va {
-			out[obj] = va
-		}
-	}
-	return out
-}
-
-func sameProv(a, b provMap) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
-}
-
-func mergeProvBranches(a provMap, aTerm bool, b provMap, bTerm bool) (provMap, bool) {
-	switch {
-	case aTerm && bTerm:
-		return nil, true
-	case aTerm:
-		return b, false
-	case bTerm:
-		return a, false
-	default:
-		return joinProv(a, b), false
-	}
-}
-
-// captureProvChecker performs forward path-sensitive provenance analysis over a function
-// declaration. Parameters, receiver, named results, zero-initialized declarations, and
-// addressed variables start untrusted; control-flow merges join conservatively so any path
-// that can leave a variable unredacted leaves it untrusted after the merge; unstructured
-// control flow (labels, goto, labeled jumps) clears trusted state.
-type captureProvChecker struct {
-	info      *types.Info
-	addressed map[types.Object]bool
-	classify  func(b localBinding, state provMap) provKind
-	checkCall func(call *ast.CallExpr, state provMap) *guardFinding
-	findings  []guardFinding
-}
-
-func (c *captureProvChecker) run(fn *ast.FuncDecl) []guardFinding {
-	c.addressed = map[types.Object]bool{}
-	walkLocalBindings(fn, c.info, func(b localBinding) {
-		if b.isAddr && b.obj != nil {
-			c.addressed[b.obj] = true
-		}
-	})
-	entry := provMap{}
-	emitBindingsForNode(fn, c.info, func(b localBinding) {
-		if b.obj != nil {
-			delete(entry, b.obj)
-		}
-	})
-	c.evalBlock(fn.Body, entry, nil, nil, true)
-	return c.findings
-}
-
-func (c *captureProvChecker) applyBindings(node ast.Node, state provMap) {
-	type update struct {
-		obj  types.Object
-		kind provKind
-	}
-	var updates []update
-	emitBindingsForNode(node, c.info, func(b localBinding) {
-		if b.obj == nil {
-			return
-		}
-		kind := provUntrusted
-		if !c.addressed[b.obj] && !b.untrusted {
-			kind = c.classify(b, state)
-		}
-		updates = append(updates, update{obj: b.obj, kind: kind})
-	})
-	for _, u := range updates {
-		if u.kind == provUntrusted {
-			delete(state, u.obj)
-		} else {
-			state[u.obj] = u.kind
-		}
-	}
-}
-
-func (c *captureProvChecker) inspectExpr(expr ast.Expr, state provMap, record bool) {
-	if expr == nil {
-		return
-	}
-	ast.Inspect(expr, func(n ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		if fl, ok := n.(*ast.FuncLit); ok {
-			c.evalBlock(fl.Body, provMap{}, nil, nil, record)
-			walkLocalBindings(fl.Body, c.info, func(b localBinding) {
-				if b.obj != nil {
-					delete(state, b.obj)
-				}
-			})
-			return false
-		}
-		if call, ok := n.(*ast.CallExpr); ok && record {
-			if f := c.checkCall(call, state); f != nil {
-				c.findings = append(c.findings, *f)
-			}
-		}
-		return true
-	})
-}
-
-func (c *captureProvChecker) evalBlock(block *ast.BlockStmt, state provMap, brk, cont *provJoinAcc, record bool) (provMap, bool) {
-	if block == nil {
-		return state, false
-	}
-	return c.evalStmtList(block.List, state, brk, cont, record)
-}
-
-func hasLabeledStmt(stmt ast.Stmt) bool {
-	found := false
-	ast.Inspect(stmt, func(n ast.Node) bool {
-		if _, ok := n.(*ast.LabeledStmt); ok {
-			found = true
-			return false
-		}
-		return !found
-	})
-	return found
-}
-
-func (c *captureProvChecker) evalStmtList(stmts []ast.Stmt, state provMap, brk, cont *provJoinAcc, record bool) (provMap, bool) {
-	cur := state
-	term := false
-	for _, stmt := range stmts {
-		if term {
-			if hasLabeledStmt(stmt) {
-				cur = provMap{}
-				term = false
-			} else {
-				c.evalStmt(stmt, provMap{}, brk, cont, record)
-				continue
-			}
-		}
-		cur, term = c.evalStmt(stmt, cur, brk, cont, record)
-	}
-	if term {
-		return nil, true
-	}
-	return cur, false
-}
-
-func (c *captureProvChecker) evalStmt(stmt ast.Stmt, state provMap, brk, cont *provJoinAcc, record bool) (provMap, bool) {
-	if stmt == nil {
-		return state, false
-	}
-	switch s := stmt.(type) {
-	case *ast.BlockStmt:
-		return c.evalBlock(s, state, brk, cont, record)
-	case *ast.EmptyStmt:
-		return state, false
-	case *ast.ExprStmt:
-		c.inspectExpr(s.X, state, record)
-		return state, false
-	case *ast.SendStmt:
-		c.inspectExpr(s.Chan, state, record)
-		c.inspectExpr(s.Value, state, record)
-		return state, false
-	case *ast.IncDecStmt:
-		c.inspectExpr(s.X, state, record)
-		c.applyBindings(s, state)
-		return state, false
-	case *ast.AssignStmt:
-		for _, lhs := range s.Lhs {
-			c.inspectExpr(lhs, state, record)
-		}
-		for _, rhs := range s.Rhs {
-			c.inspectExpr(rhs, state, record)
-		}
-		c.applyBindings(s, state)
-		return state, false
-	case *ast.DeclStmt:
-		if gd, ok := s.Decl.(*ast.GenDecl); ok {
-			for _, spec := range gd.Specs {
-				if vs, ok := spec.(*ast.ValueSpec); ok {
-					for _, val := range vs.Values {
-						c.inspectExpr(val, state, record)
-					}
-					c.applyBindings(vs, state)
-				}
-			}
-		}
-		return state, false
-	case *ast.ReturnStmt:
-		for _, res := range s.Results {
-			c.inspectExpr(res, state, record)
-		}
-		return nil, true
-	case *ast.DeferStmt:
-		c.inspectExpr(s.Call, state, record)
-		return state, false
-	case *ast.GoStmt:
-		c.inspectExpr(s.Call, state, record)
-		return state, false
-	case *ast.BranchStmt:
-		if s.Label != nil || s.Tok == token.GOTO {
-			clear(state)
-			if brk != nil {
-				brk.merge(provMap{})
-			}
-			if cont != nil {
-				cont.merge(provMap{})
-			}
-			return state, false
-		}
-		switch s.Tok {
-		case token.BREAK:
-			if brk != nil {
-				brk.merge(state)
-			}
-			return nil, true
-		case token.CONTINUE:
-			if cont != nil {
-				cont.merge(state)
-			}
-			return nil, true
-		default:
-			return state, false
-		}
-	case *ast.LabeledStmt:
-		return c.evalStmt(s.Stmt, provMap{}, brk, cont, record)
-	case *ast.IfStmt:
-		return c.evalIfStmt(s, state, brk, cont, record)
-	case *ast.ForStmt:
-		return c.evalForStmt(s, state, record)
-	case *ast.RangeStmt:
-		return c.evalRangeStmt(s, state, record)
-	case *ast.SwitchStmt:
-		return c.evalSwitchStmt(s.Init, s.Tag, nil, s.Body, state, cont, record)
-	case *ast.TypeSwitchStmt:
-		return c.evalSwitchStmt(s.Init, nil, s.Assign, s.Body, state, cont, record)
-	case *ast.SelectStmt:
-		return c.evalSelectStmt(s, state, cont, record)
-	default:
-		return provMap{}, false
-	}
-}
-
-func (c *captureProvChecker) evalIfStmt(s *ast.IfStmt, state provMap, brk, cont *provJoinAcc, record bool) (provMap, bool) {
-	cur := cloneProv(state)
-	if s.Init != nil {
-		cur, _ = c.evalStmt(s.Init, cur, brk, cont, record)
-	}
-	c.inspectExpr(s.Cond, cur, record)
-	thenState, thenTerm := c.evalBlock(s.Body, cloneProv(cur), brk, cont, record)
-	elseState, elseTerm := cloneProv(cur), false
-	if s.Else != nil {
-		elseState, elseTerm = c.evalStmt(s.Else, cloneProv(cur), brk, cont, record)
-	}
-	return mergeProvBranches(thenState, thenTerm, elseState, elseTerm)
-}
-
-func (c *captureProvChecker) evalForStmt(s *ast.ForStmt, state provMap, record bool) (provMap, bool) {
-	cur := cloneProv(state)
-	if s.Init != nil {
-		cur, _ = c.evalStmt(s.Init, cur, nil, nil, record)
-	}
-	preLoop := cloneProv(cur)
-	loopIn := cloneProv(preLoop)
-	for {
-		var loopBrk, loopCont provJoinAcc
-		c.inspectExpr(s.Cond, loopIn, false)
-		bodyOut, bodyTerm := c.evalBlock(s.Body, cloneProv(loopIn), &loopBrk, &loopCont, false)
-		backEdge, backTerm := mergeProvBranches(bodyOut, bodyTerm, loopCont.state, !loopCont.hit)
-		if !backTerm && s.Post != nil {
-			backEdge, backTerm = c.evalStmt(s.Post, backEdge, &loopBrk, &loopCont, false)
-		}
-		nextIn := cloneProv(preLoop)
-		if !backTerm {
-			nextIn = joinProv(preLoop, backEdge)
-		}
-		if sameProv(nextIn, loopIn) {
-			break
-		}
-		loopIn = nextIn
-	}
-	var loopBrk, loopCont provJoinAcc
-	c.inspectExpr(s.Cond, loopIn, record)
-	bodyOut, bodyTerm := c.evalBlock(s.Body, cloneProv(loopIn), &loopBrk, &loopCont, record)
-	if !bodyTerm && s.Post != nil {
-		_, _ = c.evalStmt(s.Post, cloneProv(bodyOut), &loopBrk, &loopCont, record)
-	}
-	exitState := cloneProv(loopIn)
-	if loopBrk.hit {
-		exitState = joinProv(exitState, loopBrk.state)
-	}
-	return exitState, false
-}
-
-func (c *captureProvChecker) evalRangeStmt(s *ast.RangeStmt, state provMap, record bool) (provMap, bool) {
-	preLoop := cloneProv(state)
-	c.inspectExpr(s.X, preLoop, record)
-	loopIn := cloneProv(preLoop)
-	for {
-		var loopBrk, loopCont provJoinAcc
-		iterState := cloneProv(loopIn)
-		c.applyBindings(s, iterState)
-		bodyOut, bodyTerm := c.evalBlock(s.Body, iterState, &loopBrk, &loopCont, false)
-		backEdge, backTerm := mergeProvBranches(bodyOut, bodyTerm, loopCont.state, !loopCont.hit)
-		nextIn := cloneProv(preLoop)
-		if !backTerm {
-			nextIn = joinProv(preLoop, backEdge)
-		}
-		if sameProv(nextIn, loopIn) {
-			break
-		}
-		loopIn = nextIn
-	}
-	var loopBrk, loopCont provJoinAcc
-	iterState := cloneProv(loopIn)
-	c.applyBindings(s, iterState)
-	c.evalBlock(s.Body, iterState, &loopBrk, &loopCont, record)
-	exitState := cloneProv(loopIn)
-	if loopBrk.hit {
-		exitState = joinProv(exitState, loopBrk.state)
-	}
-	return exitState, false
-}
-
-func (c *captureProvChecker) evalSwitchStmt(init ast.Stmt, tag ast.Expr, assign ast.Stmt, body *ast.BlockStmt, state provMap, cont *provJoinAcc, record bool) (provMap, bool) {
-	cur := cloneProv(state)
-	if init != nil {
-		cur, _ = c.evalStmt(init, cur, nil, cont, record)
-	}
-	c.inspectExpr(tag, cur, record)
-	if assign != nil {
-		cur, _ = c.evalStmt(assign, cur, nil, cont, record)
-	}
-	var exitJoin, swBrk provJoinAcc
-	hasDefault := false
-	var prevFall provMap
-	if body != nil {
-		for _, raw := range body.List {
-			clause, ok := raw.(*ast.CaseClause)
-			if !ok {
-				continue
-			}
-			for _, e := range clause.List {
-				c.inspectExpr(e, cur, record)
-			}
-			if clause.List == nil {
-				hasDefault = true
-			}
-			clauseIn := cloneProv(cur)
-			if prevFall != nil {
-				clauseIn = joinProv(clauseIn, prevFall)
-				prevFall = nil
-			}
-			out, term := c.evalStmtList(clause.Body, clauseIn, &swBrk, cont, record)
-			if !term {
-				if n := len(clause.Body); n > 0 {
-					if br, ok := clause.Body[n-1].(*ast.BranchStmt); ok && br.Tok == token.FALLTHROUGH {
-						prevFall = out
-						continue
-					}
-				}
-				exitJoin.merge(out)
-			}
-		}
-	}
-	if prevFall != nil {
-		exitJoin.merge(prevFall)
-	}
-	if !hasDefault {
-		exitJoin.merge(cur)
-	}
-	if swBrk.hit {
-		exitJoin.merge(swBrk.state)
-	}
-	if !exitJoin.hit {
-		return nil, true
-	}
-	return exitJoin.state, false
-}
-
-func (c *captureProvChecker) evalSelectStmt(s *ast.SelectStmt, state provMap, cont *provJoinAcc, record bool) (provMap, bool) {
-	cur := cloneProv(state)
-	var exitJoin, selBrk provJoinAcc
-	hasDefault := false
-	if s.Body != nil {
-		for _, raw := range s.Body.List {
-			clause, ok := raw.(*ast.CommClause)
-			if !ok {
-				continue
-			}
-			clauseIn := cloneProv(cur)
-			if clause.Comm == nil {
-				hasDefault = true
-			} else {
-				clauseIn, _ = c.evalStmt(clause.Comm, clauseIn, &selBrk, cont, record)
-			}
-			out, term := c.evalStmtList(clause.Body, clauseIn, &selBrk, cont, record)
-			if !term {
-				exitJoin.merge(out)
-			}
-		}
-	}
-	if !hasDefault {
-		exitJoin.merge(cur)
-	}
-	if selBrk.hit {
-		exitJoin.merge(selBrk.state)
-	}
-	if !exitJoin.hit {
-		return nil, true
-	}
-	return exitJoin.state, false
-}
-
-func checkCommandTailProvenance(fn *ast.FuncDecl, info *types.Info, owner string, captureCmdObj, unboundedRedactorObj types.Object) []guardFinding {
-	isDerivedExpr := func(expr ast.Expr, state provMap) bool {
-		switch e := unwrapParens(expr).(type) {
-		case *ast.Ident:
-			return state[info.Uses[e]] == provDerived
-		case *ast.IndexExpr:
-			return state[identObject(info, e.X)] == provDerived
-		case *ast.SliceExpr:
-			return state[identObject(info, e.X)] == provDerived
-		case *ast.CallExpr:
-			if state[identObject(info, e.Fun)] == provRedactor {
-				return true
-			}
-			if len(e.Args) >= 1 && state[identObject(info, e.Args[0])] == provDerived {
-				switch callee := unwrapParens(e.Fun).(type) {
-				case *ast.SelectorExpr:
-					if obj := info.Uses[callee.Sel]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "strings" {
-						return true
-					}
-				case *ast.Ident:
-					if callee.Name == "lastOutputLines" {
-						return true
-					}
-				}
-			}
-		}
-		return false
-	}
-
-	checker := &captureProvChecker{
-		info: info,
-		classify: func(b localBinding, state provMap) provKind {
-			if b.rhs == nil {
-				return provUntrusted
-			}
-			if b.rhsIndex == 0 {
-				if call, ok := unwrapParens(b.rhs).(*ast.CallExpr); ok && exprResolvesTo(info, call.Fun, unboundedRedactorObj) {
-					return provRedactor
-				}
-			}
-			if isDerivedExpr(b.rhs, state) {
-				return provDerived
-			}
-			return provUntrusted
-		},
-		checkCall: func(call *ast.CallExpr, state provMap) *guardFinding {
-			if !exprResolvesTo(info, call.Fun, captureCmdObj) {
-				return nil
-			}
-			if len(call.Args) == 1 && isDerivedExpr(call.Args[0], state) {
-				return nil
-			}
-			return &guardFinding{
-				pos:         call.Pos(),
-				owner:       owner,
-				subject:     "reason.CaptureCommandExcerpt",
-				kind:        findingProvenance,
-				message:     "reason.CaptureCommandExcerpt argument is not derived from Controller.unboundedRedactor output",
-				replacement: replCommandTailRedactor,
-			}
-		},
-	}
-	return checker.run(fn)
-}
-
-func checkTaskCaptureProvenance(fn *ast.FuncDecl, info *types.Info, owner string, captureTaskObj, redactFieldObj types.Object) []guardFinding {
-	isRedactCall := func(expr ast.Expr) bool {
-		call, ok := unwrapParens(expr).(*ast.CallExpr)
-		return ok && selectsFieldObj(call.Fun, info, redactFieldObj)
-	}
-	checker := &captureProvChecker{
-		info: info,
-		classify: func(b localBinding, _ provMap) provKind {
-			if !b.multiRHS && b.rhs != nil && isRedactCall(b.rhs) {
-				return provDerived
-			}
-			return provUntrusted
-		},
-		checkCall: func(call *ast.CallExpr, state provMap) *guardFinding {
-			if !exprResolvesTo(info, call.Fun, captureTaskObj) {
-				return nil
-			}
-			if len(call.Args) == 1 && (isRedactCall(call.Args[0]) || state[identObject(info, call.Args[0])] == provDerived) {
-				return nil
-			}
-			return &guardFinding{
-				pos:         call.Pos(),
-				owner:       owner,
-				subject:     "reason.CaptureTaskExcerpt",
-				kind:        findingProvenance,
-				message:     "reason.CaptureTaskExcerpt argument is not the result of cap.redact(...)",
-				replacement: replTaskCapRedact,
-			}
-		},
-	}
-	return checker.run(fn)
-}
-
-// checkCapturerInitProvenance verifies that inside every approved capturer creator:
-//   - tracked redactor, secret-slice, and matcher variables have exactly one unambiguous
-//     binding (covering parameters, AssignStmt, ValueSpec, RangeStmt, IncDec, and &v) from
-//     the approved source;
-//   - every write to taskExcerptCapturer.redact — whether in a composite literal, a field
-//     assignment, or an address-take — uses an approved redactor or matcher.redactAll closure.
-func checkCapturerInitProvenance(fn *ast.FuncDecl, info *types.Info, owner string, capturerType types.Type, redactFieldObj, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj types.Object) []guardFinding {
-	body := fn.Body
-	writeCount := map[types.Object]int{}
-	approvedRedactorWrites := map[types.Object]int{}
-	approvedSecretWrites := map[types.Object]int{}
-	approvedMatcherWrites := map[types.Object]int{}
-	matcherSource := map[types.Object]types.Object{}
-	unapprovedWrites := map[types.Object]int{}
-
-	walkLocalBindings(fn, info, func(b localBinding) {
-		if b.obj == nil {
-			return
-		}
-		writeCount[b.obj]++
-		if b.untrusted || b.rhs == nil || b.rhsIndex != 0 {
-			unapprovedWrites[b.obj]++
-			return
-		}
-		call, ok := unwrapParens(b.rhs).(*ast.CallExpr)
-		if !ok {
-			unapprovedWrites[b.obj]++
-			return
-		}
-		switch {
-		case exprResolvesTo(info, call.Fun, unboundedRedactorObj):
-			approvedRedactorWrites[b.obj]++
-		case exprResolvesTo(info, call.Fun, redactionValuesObj):
-			approvedSecretWrites[b.obj]++
-		case exprResolvesTo(info, call.Fun, newSecretMatcherObj) && len(call.Args) == 1:
-			if src := identObject(info, call.Args[0]); src != nil {
-				approvedMatcherWrites[b.obj]++
-				matcherSource[b.obj] = src
-				return
-			}
-			unapprovedWrites[b.obj]++
-		default:
-			unapprovedWrites[b.obj]++
-		}
-	})
-
-	trustedRedactor := func(obj types.Object) bool {
-		return obj != nil && writeCount[obj] == 1 && approvedRedactorWrites[obj] == 1 && unapprovedWrites[obj] == 0
-	}
-	trustedSecrets := func(obj types.Object) bool {
-		return obj != nil && writeCount[obj] == 1 && approvedSecretWrites[obj] == 1 && unapprovedWrites[obj] == 0
-	}
-	trustedMatcher := func(obj types.Object) bool {
-		return obj != nil && writeCount[obj] == 1 && approvedMatcherWrites[obj] == 1 && unapprovedWrites[obj] == 0 && trustedSecrets(matcherSource[obj])
-	}
-
-	isApprovedRedactExpr := func(expr ast.Expr) bool {
-		switch rv := unwrapParens(expr).(type) {
-		case *ast.Ident:
-			return trustedRedactor(info.Uses[rv])
-		case *ast.FuncLit:
-			if rv.Body == nil || len(rv.Body.List) != 1 {
-				return false
-			}
-			ret, ok := rv.Body.List[0].(*ast.ReturnStmt)
-			if !ok || len(ret.Results) != 1 {
-				return false
-			}
-			call, ok := unwrapParens(ret.Results[0]).(*ast.CallExpr)
-			if !ok || !exprResolvesTo(info, call.Fun, redactAllObj) {
-				return false
-			}
-			sel, ok := unwrapParens(call.Fun).(*ast.SelectorExpr)
-			return ok && trustedMatcher(identObject(info, sel.X))
-		default:
-			return false
-		}
-	}
-
-	const repl = "acquire redaction through Controller.unboundedRedactor or newSecretMatcher(c.redactionValues(ctx)) without reassignment"
-	var findings []guardFinding
-	ast.Inspect(body, func(n ast.Node) bool {
-		lit, ok := n.(*ast.CompositeLit)
-		if !ok || !types.Identical(info.TypeOf(lit), capturerType) || len(lit.Elts) == 0 {
-			return true
-		}
-		var redactVal ast.Expr
-		for _, elem := range lit.Elts {
-			kv, ok := elem.(*ast.KeyValueExpr)
-			if !ok {
-				findings = append(findings, guardFinding{
-					pos:         elem.Pos(),
-					owner:       owner,
-					subject:     "taskExcerptCapturer.redact",
-					kind:        findingProvenance,
-					message:     "unkeyed taskExcerptCapturer literal obscures redact provenance",
-					replacement: repl,
-				})
-				return true
-			}
-			if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "redact" {
-				redactVal = kv.Value
-			}
-		}
-		if redactVal != nil && !isApprovedRedactExpr(redactVal) {
-			findings = append(findings, guardFinding{
-				pos:         redactVal.Pos(),
-				owner:       owner,
-				subject:     "taskExcerptCapturer.redact",
-				kind:        findingProvenance,
-				message:     "taskExcerptCapturer.redact literal value is not an unambiguous approved redactor",
-				replacement: repl,
-			})
-		}
-		return true
-	})
-	walkLocalBindings(body, info, func(b localBinding) {
-		if !selectsFieldObj(b.target, info, redactFieldObj) {
-			return
-		}
-		if b.isAddr {
-			findings = append(findings, guardFinding{
-				pos:         b.pos,
-				owner:       owner,
-				subject:     "taskExcerptCapturer.redact",
-				kind:        findingProvenance,
-				message:     "address taken of taskExcerptCapturer.redact obscures provenance",
-				replacement: repl,
-			})
-			return
-		}
-		if b.untrusted || b.multiRHS || b.rhs == nil || !isApprovedRedactExpr(b.rhs) {
-			findings = append(findings, guardFinding{
-				pos:         b.pos,
-				owner:       owner,
-				subject:     "taskExcerptCapturer.redact",
-				kind:        findingProvenance,
-				message:     "taskExcerptCapturer.redact field assignment is not an unambiguous approved redactor",
-				replacement: repl,
-			})
-		}
-	})
 	return findings
 }
 
@@ -2531,6 +1806,7 @@ func evidenceOwnershipSpec(t *testing.T, reasonScope, deployScope *types.Scope, 
 	capturerType := deployScope.Lookup("taskExcerptCapturer").Type()
 
 	targets := map[types.Object]string{
+		reasonScope.Lookup("NewRedactor"):               "reason.NewRedactor",
 		reasonScope.Lookup("CaptureTaskExcerpt"):        "reason.CaptureTaskExcerpt",
 		reasonScope.Lookup("CaptureCommandExcerpt"):     "reason.CaptureCommandExcerpt",
 		reasonScope.Lookup("CommandRefusal"):            "reason.CommandRefusal",
@@ -2546,12 +1822,13 @@ func evidenceOwnershipSpec(t *testing.T, reasonScope, deployScope *types.Scope, 
 		deployScope.Lookup("commandReason"):             "deploy.commandReason",
 	}
 	allowed := map[string]map[string]bool{
+		"reason.NewRedactor":                {"kedgr/internal/deploy.Controller.unboundedRedactor": true},
 		"reason.CaptureTaskExcerpt":         {"kedgr/internal/deploy.taskExcerptCapturer.capture": true},
 		"reason.CaptureCommandExcerpt":      {"kedgr/internal/deploy.Controller.captureCommandTail": true},
 		"reason.CommandRefusal":             {"kedgr/internal/deploy.commandReason": true},
 		"Controller.captureTaskExcerpt":     {},
 		"taskExcerptCapturer.capture":       {"kedgr/internal/deploy.Controller.captureTaskExcerpt": true, "kedgr/internal/deploy.Controller.captureRole": true},
-		"Controller.newTaskExcerptCapturer": {"kedgr/internal/deploy.Controller.captureTaskExcerpt": true},
+		"Controller.newTaskExcerptCapturer": {"kedgr/internal/deploy.Controller.captureTaskExcerpt": true, "kedgr/internal/deploy.Controller.captureRollout": true},
 		"Controller.captureRole":            {"kedgr/internal/deploy.Controller.captureRollout": true},
 		"Controller.captureCommandTail":     {"kedgr/internal/deploy.Controller.lastLines": true},
 		"Controller.lastLines":              {"kedgr/internal/deploy.Controller.jobOutput": true, "kedgr/internal/deploy.Controller.runImageCommand": true, "kedgr/internal/deploy.Controller.runComposeCommand": true},
@@ -2561,12 +1838,13 @@ func evidenceOwnershipSpec(t *testing.T, reasonScope, deployScope *types.Scope, 
 		"deploy.commandReason":              {"kedgr/internal/deploy.Controller.runRestoreCommand": true},
 	}
 	replacements := map[string]string{
+		"reason.NewRedactor":                "deploy.Controller.unboundedRedactor",
 		"reason.CaptureTaskExcerpt":         "deploy.taskExcerptCapturer.capture",
 		"reason.CaptureCommandExcerpt":      "deploy.Controller.captureCommandTail",
 		"reason.CommandRefusal":             "deploy.commandReason",
 		"Controller.captureTaskExcerpt":     "reviewed task capture in diagnostics.go",
 		"taskExcerptCapturer.capture":       "reviewed task capture in diagnostics.go",
-		"Controller.newTaskExcerptCapturer": "deploy.Controller.captureTaskExcerpt",
+		"Controller.newTaskExcerptCapturer": "deploy.Controller.captureTaskExcerpt or deploy.Controller.captureRollout",
 		"Controller.captureRole":            "deploy.Controller.captureRollout",
 		"Controller.captureCommandTail":     "deploy.Controller.lastLines",
 		"Controller.lastLines":              "reviewed command capture in jobrun.go",
@@ -2576,29 +1854,6 @@ func evidenceOwnershipSpec(t *testing.T, reasonScope, deployScope *types.Scope, 
 		"deploy.commandReason":              "deploy.Controller.runRestoreCommand",
 	}
 	return targets, allowed, replacements
-}
-
-func runCaptureProvenanceForPkg(t *testing.T, files []*ast.File, info *types.Info, pkg *types.Package, reasonScope *types.Scope) []guardFinding {
-	t.Helper()
-	lookup := func(typ types.Type, name string) types.Object {
-		obj, _, _ := types.LookupFieldOrMethod(typ, false, pkg, name)
-		if obj == nil {
-			t.Fatalf("method %s not found on %s", name, typ)
-		}
-		return obj
-	}
-	ctrlPtr := types.NewPointer(pkg.Scope().Lookup("Controller").Type())
-	capturerType := pkg.Scope().Lookup("taskExcerptCapturer").Type()
-	matcherPtr := types.NewPointer(pkg.Scope().Lookup("secretMatcher").Type())
-	return checkCaptureProvenance(files, info, "kedgr/internal/deploy",
-		reasonScope.Lookup("CaptureCommandExcerpt"),
-		reasonScope.Lookup("CaptureTaskExcerpt"),
-		lookup(ctrlPtr, "unboundedRedactor"),
-		lookup(ctrlPtr, "redactionValues"),
-		pkg.Scope().Lookup("newSecretMatcher"),
-		lookup(matcherPtr, "redactAll"),
-		capturerType,
-	)
 }
 
 func scanEvidencePackages(pkgs map[string]*packages.Package, targets map[types.Object]string, allowed map[string]map[string]bool, replacements map[string]string, cmdRefusalObj types.Object, jobsOutcomeType, backupCmdErrType types.Type) (map[string][]guardFinding, map[string][]string) {
@@ -3206,6 +2461,8 @@ func TestPublicReasonConstructionIsClosed(t *testing.T) {
 		reasonPkg.Types.Scope().Lookup("Record").Type(),
 		reasonPkg.Types.Scope().Lookup("TaskExcerpt").Type(),
 		reasonPkg.Types.Scope().Lookup("CommandExcerpt").Type(),
+		reasonPkg.Types.Scope().Lookup("Redactor").Type(),
+		reasonPkg.Types.Scope().Lookup("Redacted").Type(),
 	}
 	for _, pkgPath := range slices.Sorted(maps.Keys(loaded)) {
 		pkg := loaded[pkgPath]
@@ -3303,12 +2560,14 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 	backupPkg := loaded["kedgr/internal/backup"]
 
 	ctrlPtr := types.NewPointer(deployPkg.Types.Scope().Lookup("Controller").Type())
-	capturerType := deployPkg.Types.Scope().Lookup("taskExcerptCapturer").Type()
 	jobsOutcomeType := jobsPkg.Types.Scope().Lookup("Outcome").Type()
 	backupCmdErrType := backupPkg.Types.Scope().Lookup("CommandError").Type()
 	excerptType := reasonPkg.Types.Scope().Lookup("CommandExcerpt").Type()
 	reasonType := reasonPkg.Types.Scope().Lookup("Reason").Type()
+	redactedType := reasonPkg.Types.Scope().Lookup("Redacted").Type()
 	cmdRefusalObj := reasonPkg.Types.Scope().Lookup("CommandRefusal")
+	captureTaskObj := reasonPkg.Types.Scope().Lookup("CaptureTaskExcerpt")
+	captureCmdObj := reasonPkg.Types.Scope().Lookup("CaptureCommandExcerpt")
 
 	lookupMethod := func(typ types.Type, pkg *types.Package, name string) types.Object {
 		obj, _, _ := types.LookupFieldOrMethod(typ, false, pkg, name)
@@ -3334,13 +2593,13 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 			t.Error(f.format(pkg.Fset))
 		}
 	}
-	for _, mustHave := range []string{"reason.CaptureTaskExcerpt", "reason.CaptureCommandExcerpt", "reason.CommandRefusal", "taskExcerptCapturer.capture", "Controller.captureCommandTail", "Controller.lastLines", "deploy.commandRefusal", "deploy.refusedRun", "deploy.commandReason"} {
+	for _, mustHave := range []string{"reason.NewRedactor", "reason.CaptureTaskExcerpt", "reason.CaptureCommandExcerpt", "reason.CommandRefusal", "taskExcerptCapturer.capture", "Controller.captureCommandTail", "Controller.lastLines", "deploy.commandRefusal", "deploy.refusedRun", "deploy.commandReason"} {
 		if len(seenAll[mustHave]) == 0 {
 			t.Errorf("expected at least one reviewed production reference to %s", mustHave)
 		}
 	}
 
-	t.Run("rule 7 capture owners prove redaction provenance", func(t *testing.T) {
+	t.Run("rule 7 capture adapters require reason.Redacted", func(t *testing.T) {
 		ctxType := deployPkg.Imports["context"].Types.Scope().Lookup("Context").Type()
 		svcTaskType := deployPkg.Imports["kedgr/internal/engine"].Types.Scope().Lookup("ServiceTask").Type()
 		stringType := types.Universe.Lookup("string").Type()
@@ -3353,13 +2612,17 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 		if cmdSig.Params().Len() != 2 || !types.Identical(cmdSig.Params().At(0).Type(), ctxType) || !types.Identical(cmdSig.Params().At(1).Type(), stringType) {
 			t.Errorf("captureCommandTail params = %s, want (context.Context, string)", cmdSig.Params())
 		}
-		for _, field := range []string{"redact", "redactable"} {
-			for _, f := range fieldWrites(deployPkg.Syntax, deployPkg.TypesInfo, deployPkg.PkgPath, capturerType, field, approvedCapturerCreators, "Controller.newTaskExcerptCapturer or Controller.captureRollout") {
-				t.Error(f.format(deployPkg.Fset))
+		for _, pair := range []struct {
+			name string
+			obj  types.Object
+		}{
+			{"CaptureTaskExcerpt", captureTaskObj},
+			{"CaptureCommandExcerpt", captureCmdObj},
+		} {
+			sig := pair.obj.Type().(*types.Signature)
+			if sig.Params().Len() != 1 || !types.Identical(sig.Params().At(0).Type(), redactedType) {
+				t.Errorf("reason.%s params = %s, want (reason.Redacted)", pair.name, sig.Params())
 			}
-		}
-		for _, f := range runCaptureProvenanceForPkg(t, deployPkg.Syntax, deployPkg.TypesInfo, deployPkg.Types, reasonPkg.Types.Scope()) {
-			t.Error(f.format(deployPkg.Fset))
 		}
 	})
 
@@ -3380,7 +2643,7 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 
 	t.Run("negative evidence bypass fixtures", func(t *testing.T) {
 		runExternalEvidenceBypassFixtures(t, loaded, targets, allowed, replacements, jobsOutcomeType)
-		runDeployAdapterAndProvenanceFixtures(t, loaded, reasonPkg.Types.Scope())
+		runDeployAdapterFixtures(t, loaded, reasonPkg.Types.Scope())
 		runBackupAndCommandRefusalFixtures(t, loaded, targets, allowed, replacements, cmdRefusalObj, jobsOutcomeType, backupCmdErrType, excerptType, reasonType)
 	})
 }
@@ -3397,7 +2660,7 @@ func runExternalEvidenceBypassFixtures(t *testing.T, loaded map[string]*packages
 	}{
 		{
 			name: "function value for CaptureCommandExcerpt",
-			src:  "package bypass\nimport \"kedgr/internal/reason\"\nfunc bad(s string) reason.CommandExcerpt {\n\tfn := reason.CaptureCommandExcerpt\n\treturn fn(s)\n}\n",
+			src:  "package bypass\nimport \"kedgr/internal/reason\"\nfunc bad(s reason.Redacted) reason.CommandExcerpt {\n\tfn := reason.CaptureCommandExcerpt\n\treturn fn(s)\n}\n",
 			want: []expectedFinding{
 				{file: "fixture.go", line: 4, subject: "reason.CaptureCommandExcerpt", kind: findingUnauthorizedRef, replacement: "deploy.Controller.captureCommandTail"},
 				{file: "fixture.go", line: 4, subject: "reason.CaptureCommandExcerpt", kind: findingValueUse, replacement: "call reason.CaptureCommandExcerpt(...) directly without binding or passing as a value"},
@@ -3405,9 +2668,24 @@ func runExternalEvidenceBypassFixtures(t *testing.T, loaded map[string]*packages
 		},
 		{
 			name: "aliased import for CaptureTaskExcerpt",
-			src:  "package bypass\nimport pub \"kedgr/internal/reason\"\nfunc bad(s string) pub.TaskExcerpt { return pub.CaptureTaskExcerpt(s) }\n",
+			src:  "package bypass\nimport pub \"kedgr/internal/reason\"\nfunc bad(s pub.Redacted) pub.TaskExcerpt { return pub.CaptureTaskExcerpt(s) }\n",
 			want: []expectedFinding{
 				{file: "fixture.go", line: 3, subject: "reason.CaptureTaskExcerpt", kind: findingUnauthorizedRef, replacement: "deploy.taskExcerptCapturer.capture"},
+			},
+		},
+		{
+			name: "unauthorized NewRedactor call with identity function",
+			src:  "package bypass\nimport \"kedgr/internal/reason\"\nfunc bad() reason.Redactor { return reason.NewRedactor(func(s string) string { return s }) }\n",
+			want: []expectedFinding{
+				{file: "fixture.go", line: 3, subject: "reason.NewRedactor", kind: findingUnauthorizedRef, replacement: "deploy.Controller.unboundedRedactor"},
+			},
+		},
+		{
+			name: "function value for NewRedactor",
+			src:  "package bypass\nimport \"kedgr/internal/reason\"\nvar mk = reason.NewRedactor\n",
+			want: []expectedFinding{
+				{file: "fixture.go", line: 3, subject: "reason.NewRedactor", kind: findingUnauthorizedRef, replacement: "deploy.Controller.unboundedRedactor"},
+				{file: "fixture.go", line: 3, subject: "reason.NewRedactor", kind: findingValueUse, replacement: "call reason.NewRedactor(...) directly without binding or passing as a value"},
 			},
 		},
 		{
@@ -3505,7 +2783,7 @@ func bad(ex reason.CommandExcerpt) jobWrap {
 	}
 }
 
-func runDeployAdapterAndProvenanceFixtures(t *testing.T, loaded map[string]*packages.Package, reasonScope *types.Scope) {
+func runDeployAdapterFixtures(t *testing.T, loaded map[string]*packages.Package, reasonScope *types.Scope) {
 	t.Helper()
 	for _, tc := range []struct {
 		name string
@@ -3527,6 +2805,11 @@ func runDeployAdapterAndProvenanceFixtures(t *testing.T, loaded map[string]*pack
 			src:  "package deploy\nimport \"kedgr/internal/jobs\"\nfunc rogueRefusedRun(err error) (jobs.Outcome, error) {\n\treturn refusedRun(jobs.Outcome{}, err)\n}\n",
 			want: expectedFinding{file: "fixture.go", line: 4, subject: "deploy.refusedRun", kind: findingUnauthorizedRef, replacement: "reviewed command producers in jobrun.go"},
 		},
+		{
+			name: "unauthorized deploy caller builds identity Redactor via NewRedactor",
+			src:  "package deploy\nimport \"kedgr/internal/reason\"\nfunc rogueRedactor() reason.Redactor {\n\treturn reason.NewRedactor(func(s string) string { return s })\n}\n",
+			want: expectedFinding{file: "fixture.go", line: 4, subject: "reason.NewRedactor", kind: findingUnauthorizedRef, replacement: "deploy.Controller.unboundedRedactor"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", nil, tc.src)
@@ -3536,95 +2819,40 @@ func runDeployAdapterAndProvenanceFixtures(t *testing.T, loaded map[string]*pack
 		})
 	}
 
+	// Compile-contract cases: passing a plain string to CaptureCommandExcerpt or
+	// CaptureTaskExcerpt (or converting string to Redacted) must fail type-checking
+	// with the exact compiler message.
 	for _, tc := range []struct {
-		name        string
-		replaceDecl string
-		src         string
-		want        expectedFinding
+		name    string
+		src     string
+		wantErr string
 	}{
 		{
-			name:        "approved captureCommandTail passes unredacted tail to CaptureCommandExcerpt",
-			replaceDecl: "kedgr/internal/deploy.Controller.captureCommandTail",
-			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {\n\tredact, ok := c.unboundedRedactor(ctx)\n\tif !ok {\n\t\treturn \"\", reason.CommandExcerpt{}\n\t}\n\treturn redact(tail), reason.CaptureCommandExcerpt(tail)\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 11, subject: "reason.CaptureCommandExcerpt", kind: findingProvenance, replacement: replCommandTailRedactor},
+			name:    "passing string to CaptureCommandExcerpt does not compile",
+			src:     "package bypass\nimport \"kedgr/internal/reason\"\nfunc bad(s string) reason.CommandExcerpt { return reason.CaptureCommandExcerpt(s) }\n",
+			wantErr: "fixture.go:3:80: cannot use s (variable of type string) as reason.Redacted value in argument to reason.CaptureCommandExcerpt",
 		},
 		{
-			name:        "approved captureCommandTail captures unredacted out before later redaction",
-			replaceDecl: "kedgr/internal/deploy.Controller.captureCommandTail",
-			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {\n\tredact, ok := c.unboundedRedactor(ctx)\n\tif !ok {\n\t\treturn \"\", reason.CommandExcerpt{}\n\t}\n\tout := tail\n\texcerpt := reason.CaptureCommandExcerpt(out)\n\tout = redact(out)\n\treturn out, excerpt\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 12, subject: "reason.CaptureCommandExcerpt", kind: findingProvenance, replacement: replCommandTailRedactor},
+			name:    "passing string to CaptureTaskExcerpt does not compile",
+			src:     "package bypass\nimport \"kedgr/internal/reason\"\nfunc bad(s string) reason.TaskExcerpt { return reason.CaptureTaskExcerpt(s) }\n",
+			wantErr: "fixture.go:3:74: cannot use s (variable of type string) as reason.Redacted value in argument to reason.CaptureTaskExcerpt",
 		},
 		{
-			name:        "approved captureCommandTail conditionally redacts incoming tail parameter",
-			replaceDecl: "kedgr/internal/deploy.Controller.captureCommandTail",
-			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {\n\tif redact, ok := c.unboundedRedactor(ctx); ok {\n\t\ttail = redact(tail)\n\t}\n\treturn \"\", reason.CaptureCommandExcerpt(tail)\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 10, subject: "reason.CaptureCommandExcerpt", kind: findingProvenance, replacement: replCommandTailRedactor},
-		},
-		{
-			name:        "approved captureCommandTail jumps over redaction with goto",
-			replaceDecl: "kedgr/internal/deploy.Controller.captureCommandTail",
-			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {\n\tredact, ok := c.unboundedRedactor(ctx)\n\tif !ok {\n\t\tgoto capture\n\t}\n\ttail = redact(tail)\ncapture:\n\treturn \"\", reason.CaptureCommandExcerpt(tail)\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 13, subject: "reason.CaptureCommandExcerpt", kind: findingProvenance, replacement: replCommandTailRedactor},
-		},
-		{
-			name:        "approved taskExcerptCapturer.capture passes unredacted raw to CaptureTaskExcerpt",
-			replaceDecl: "kedgr/internal/deploy.taskExcerptCapturer.capture",
-			src:         "package deploy\nimport (\n\t\"kedgr/internal/engine\"\n\t\"kedgr/internal/reason\"\n)\nfunc (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcerpt {\n\tif !cap.redactable || task.Err == \"\" {\n\t\treturn reason.TaskExcerpt{}\n\t}\n\treturn reason.CaptureTaskExcerpt(task.Err)\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 10, subject: "reason.CaptureTaskExcerpt", kind: findingProvenance, replacement: replTaskCapRedact},
-		},
-		{
-			name:        "approved taskExcerptCapturer.capture captures raw before later redaction",
-			replaceDecl: "kedgr/internal/deploy.taskExcerptCapturer.capture",
-			src:         "package deploy\nimport (\n\t\"kedgr/internal/engine\"\n\t\"kedgr/internal/reason\"\n)\nfunc (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcerpt {\n\traw := task.Err\n\texcerpt := reason.CaptureTaskExcerpt(raw)\n\traw = cap.redact(raw)\n\treturn excerpt\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 8, subject: "reason.CaptureTaskExcerpt", kind: findingProvenance, replacement: replTaskCapRedact},
-		},
-		{
-			name:        "approved taskExcerptCapturer.capture conditionally redacts raw",
-			replaceDecl: "kedgr/internal/deploy.taskExcerptCapturer.capture",
-			src:         "package deploy\nimport (\n\t\"kedgr/internal/engine\"\n\t\"kedgr/internal/reason\"\n)\nfunc (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcerpt {\n\traw := task.Err\n\tif cap.redactable {\n\t\traw = cap.redact(raw)\n\t}\n\treturn reason.CaptureTaskExcerpt(raw)\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 11, subject: "reason.CaptureTaskExcerpt", kind: findingProvenance, replacement: replTaskCapRedact},
-		},
-		{
-			name:        "approved newTaskExcerptCapturer substitutes identity redactor",
-			replaceDecl: "kedgr/internal/deploy.Controller.newTaskExcerptCapturer",
-			src:         "package deploy\nimport \"context\"\nfunc (c *Controller) newTaskExcerptCapturer(ctx context.Context) taskExcerptCapturer {\n\treturn taskExcerptCapturer{redact: func(s string) string { return s }, redactable: true}\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 4, subject: "taskExcerptCapturer.redact", kind: findingProvenance, replacement: replCapturerInit},
-		},
-		{
-			name:        "approved newTaskExcerptCapturer reassigns redact to identity fallback",
-			replaceDecl: "kedgr/internal/deploy.Controller.newTaskExcerptCapturer",
-			src:         "package deploy\nimport \"context\"\nfunc (c *Controller) newTaskExcerptCapturer(ctx context.Context) taskExcerptCapturer {\n\tredact, ok := c.unboundedRedactor(ctx)\n\tif !ok {\n\t\tredact = func(s string) string { return s }\n\t}\n\treturn taskExcerptCapturer{redact: redact, redactable: true}\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 8, subject: "taskExcerptCapturer.redact", kind: findingProvenance, replacement: replCapturerInit},
-		},
-		{
-			name:        "approved newTaskExcerptCapturer declares var identity default and conditionally overrides",
-			replaceDecl: "kedgr/internal/deploy.Controller.newTaskExcerptCapturer",
-			src:         "package deploy\nimport \"context\"\nfunc (c *Controller) newTaskExcerptCapturer(ctx context.Context) taskExcerptCapturer {\n\tvar redact = func(s string) string { return s }\n\tif c.Store != nil {\n\t\tredact, _ = c.unboundedRedactor(ctx)\n\t}\n\treturn taskExcerptCapturer{redact: redact, redactable: true}\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 8, subject: "taskExcerptCapturer.redact", kind: findingProvenance, replacement: replCapturerInit},
-		},
-		{
-			name:        "approved captureRollout assigns identity redactor to capturer.redact field",
-			replaceDecl: "kedgr/internal/deploy.Controller.captureRollout",
-			src:         "package deploy\nimport \"context\"\nfunc (c *Controller) captureRollout(ctx context.Context, opID string, work []roleWork) ([]rolloutDiagnostic, map[string]bool) {\n\tvar capturer taskExcerptCapturer\n\tcapturer.redact = func(s string) string { return s }\n\tcapturer.redactable = true\n\t_ = capturer\n\treturn nil, nil\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 5, subject: "taskExcerptCapturer.redact", kind: findingProvenance, replacement: replCapturerInit},
+			name:    "converting string to Redacted does not compile",
+			src:     "package bypass\nimport \"kedgr/internal/reason\"\nfunc bad(s string) reason.Redacted { return reason.Redacted(s) }\n",
+			wantErr: "fixture.go:3:61: cannot convert s (variable of type string) to type reason.Redacted",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", []string{tc.replaceDecl}, tc.src)
-			findings := runCaptureProvenanceForPkg(t, []*ast.File{extra}, info, pkg, reasonScope)
-			assertFindingsExact(t, fset, tc.name, findings, []expectedFinding{tc.want})
+			_, _, _, _, err := checkSourceFixture(t, loaded, "kedgr/internal/bypass", tc.src)
+			if err == nil {
+				t.Fatalf("fixture %q compiled unexpectedly; want error %q", tc.name, tc.wantErr)
+			}
+			if err.Error() != tc.wantErr {
+				t.Fatalf("fixture %q compile error = %q, want %q", tc.name, err.Error(), tc.wantErr)
+			}
 		})
 	}
-
-	t.Run("producer swaps taskExcerptCapturer.redact field", func(t *testing.T) {
-		src := "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/engine\"\n\t\"kedgr/internal/reason\"\n)\nfunc rogueSwap(c *Controller, ctx context.Context, task engine.ServiceTask) reason.TaskExcerpt {\n\tcap := c.newTaskExcerptCapturer(ctx)\n\tcap.redact = func(s string) string { return s }\n\treturn cap.capture(task)\n}\n"
-		fset, _, extra, info, pkg := checkPackageFixture(t, loaded, "kedgr/internal/deploy", nil, src)
-		pkgCapturer := pkg.Scope().Lookup("taskExcerptCapturer").Type()
-		findings := fieldWrites([]*ast.File{extra}, info, "kedgr/internal/deploy", pkgCapturer, "redact", approvedCapturerCreators, replCapturerCreators)
-		assertFindingsExact(t, fset, "rogueSwap", findings, []expectedFinding{
-			{file: "fixture.go", line: 9, subject: pkgCapturer.String() + ".redact", kind: findingFieldWrite, replacement: replCapturerCreators},
-		})
-	})
 }
 
 func runBackupAndCommandRefusalFixtures(t *testing.T, loaded map[string]*packages.Package, targets map[types.Object]string, allowed map[string]map[string]bool, replacements map[string]string, cmdRefusalObj types.Object, jobsOutcomeType, backupCmdErrType, excerptType, reasonType types.Type) {
@@ -3740,14 +2968,20 @@ func runBackupAndCommandRefusalFixtures(t *testing.T, loaded map[string]*package
 		{
 			name:        "captureCommandTail binds reason.CaptureCommandExcerpt to local var",
 			replaceDecl: "kedgr/internal/deploy.Controller.captureCommandTail",
-			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {\n\tredact, ok := c.unboundedRedactor(ctx)\n\tif !ok {\n\t\treturn \"\", reason.CommandExcerpt{}\n\t}\n\tfn := reason.CaptureCommandExcerpt\n\treturn redact(tail), fn(tail)\n}\n",
-			want:        expectedFinding{file: "fixture.go", line: 11, subject: "reason.CaptureCommandExcerpt", kind: findingValueUse, replacement: "call reason.CaptureCommandExcerpt(...) directly without binding or passing as a value"},
+			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {\n\tredactor := c.unboundedRedactor(ctx)\n\tif !redactor.Ready() {\n\t\treturn \"\", reason.CommandExcerpt{}\n\t}\n\tredacted := redactor.Redact(tail)\n\tfn := reason.CaptureCommandExcerpt\n\treturn redacted.String(), fn(redacted)\n}\n",
+			want:        expectedFinding{file: "fixture.go", line: 12, subject: "reason.CaptureCommandExcerpt", kind: findingValueUse, replacement: "call reason.CaptureCommandExcerpt(...) directly without binding or passing as a value"},
 		},
 		{
 			name:        "taskExcerptCapturer.capture parenthesizes reason.CaptureTaskExcerpt callee",
 			replaceDecl: "kedgr/internal/deploy.taskExcerptCapturer.capture",
-			src:         "package deploy\nimport (\n\t\"kedgr/internal/engine\"\n\t\"kedgr/internal/reason\"\n)\nfunc (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcerpt {\n\tif !cap.redactable || task.Err == \"\" {\n\t\treturn reason.TaskExcerpt{}\n\t}\n\treturn (reason.CaptureTaskExcerpt)(cap.redact(task.Err))\n}\n",
+			src:         "package deploy\nimport (\n\t\"kedgr/internal/engine\"\n\t\"kedgr/internal/reason\"\n)\nfunc (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcerpt {\n\tif !cap.redactor.Ready() || task.Err == \"\" {\n\t\treturn reason.TaskExcerpt{}\n\t}\n\treturn (reason.CaptureTaskExcerpt)(cap.redactor.Redact(task.Err))\n}\n",
 			want:        expectedFinding{file: "fixture.go", line: 10, subject: "reason.CaptureTaskExcerpt", kind: findingParenCallee, replacement: "call reason.CaptureTaskExcerpt(...) directly without parentheses"},
+		},
+		{
+			name:        "unboundedRedactor parenthesizes reason.NewRedactor callee",
+			replaceDecl: "kedgr/internal/deploy.Controller.unboundedRedactor",
+			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) unboundedRedactor(ctx context.Context) reason.Redactor {\n\treturn (reason.NewRedactor)(func(s string) string { return s })\n}\n",
+			want:        expectedFinding{file: "fixture.go", line: 7, subject: "reason.NewRedactor", kind: findingParenCallee, replacement: "call reason.NewRedactor(...) directly without parentheses"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

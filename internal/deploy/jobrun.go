@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"strconv"
-	"strings"
-	"unicode/utf8"
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
@@ -261,35 +259,15 @@ func (c *Controller) lastLines(ctx context.Context, tail string) (string, reason
 // end, and capturing the last non-empty line as a CommandExcerpt. When the secret inventory cannot be read, both
 // outputs are empty.
 func (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {
-	redact, ok := c.unboundedRedactor(ctx)
-	if !ok {
+	redactor := c.unboundedRedactor(ctx)
+	if !redactor.Ready() {
 		return "", reason.CommandExcerpt{}
 	}
 	full := len(tail) >= diagnosticLogBytes
-	redacted := redact(tail)
+	redacted := redactor.Redact(tail)
 	if full {
-		if _, rest, found := strings.Cut(redacted, "\n"); found {
-			redacted = rest
-		}
+		redacted = redacted.DropFirstLine()
 	}
-	lines := strings.SplitAfter(redacted, "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	if len(lines) > diagnosticLogLines {
-		lines = lines[len(lines)-diagnosticLogLines:]
-	}
-	kept := strings.Join(lines, "")
-	if len(kept) > diagnosticLogBytes {
-		start := len(kept) - diagnosticLogBytes
-		for start < len(kept) && !utf8.RuneStart(kept[start]) {
-			start++
-		}
-		kept = kept[start:]
-	}
-	var excerpt reason.CommandExcerpt
-	if last := lastOutputLines(kept, 1); len(last) == 1 {
-		excerpt = reason.CaptureCommandExcerpt(last[0])
-	}
-	return kept, excerpt
+	kept := redacted.TailLinesBytes(diagnosticLogLines, diagnosticLogBytes)
+	return kept.String(), reason.CaptureCommandExcerpt(kept)
 }

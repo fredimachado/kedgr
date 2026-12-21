@@ -6,14 +6,53 @@ import (
 	"time"
 )
 
+func TestRedactorAndRedacted(t *testing.T) {
+	var zero Redactor
+	if zero.Ready() {
+		t.Fatal("zero Redactor reported Ready() == true")
+	}
+	if got := zero.Redact("secret"); got.String() != "" {
+		t.Fatalf("zero Redactor.Redact = %q, want empty", got.String())
+	}
+	if nilRed := NewRedactor(nil); nilRed.Ready() || nilRed.Redact("secret").String() != "" {
+		t.Fatalf("NewRedactor(nil) = ready:%v text:%q", nilRed.Ready(), nilRed.Redact("secret").String())
+	}
+	r := NewRedactor(func(s string) string { return strings.ReplaceAll(s, "SECRET", "[redacted]") })
+	if !r.Ready() {
+		t.Fatal("NewRedactor(fn).Ready() == false")
+	}
+	red := r.Redact("first\nsecond SECRET\nthird")
+	if red.String() != "first\nsecond [redacted]\nthird" {
+		t.Fatalf("Redact = %q", red.String())
+	}
+	if dropped := red.DropFirstLine(); dropped.String() != "second [redacted]\nthird" {
+		t.Fatalf("DropFirstLine = %q", dropped.String())
+	}
+	if noNL := r.Redact("only SECRET").DropFirstLine(); noNL.String() != "only [redacted]" {
+		t.Fatalf("DropFirstLine(no newline) = %q", noNL.String())
+	}
+	if tailed := red.TailLinesBytes(1, 64); tailed.String() != "third" {
+		t.Fatalf("TailLinesBytes(1, 64) = %q", tailed.String())
+	}
+	// Multi-byte UTF-8 rune ("€" = 3 bytes) cut cleanly on a rune start.
+	utfRed := r.Redact("a€bc")
+	if cut := utfRed.TailLinesBytes(10, 4); cut.String() != "bc" {
+		t.Fatalf("TailLinesBytes rune cut = %q, want %q", cut.String(), "bc")
+	}
+	if empty := r.Redact("abc").TailLinesBytes(0, 10); empty.String() != "" {
+		t.Fatalf("TailLinesBytes(0, 10) = %q, want empty", empty.String())
+	}
+}
+
 func TestCommandEvidenceConstructors(t *testing.T) {
-	if ex := CaptureCommandExcerpt(""); !ex.IsZero() || ex.Text() != "" {
+	pass := NewRedactor(func(s string) string { return s })
+	if ex := CaptureCommandExcerpt(pass.Redact("")); !ex.IsZero() || ex.Text() != "" {
 		t.Fatalf("CaptureCommandExcerpt(empty) = %+v", ex)
 	}
-	if ex := CaptureCommandExcerpt("\n\r\n"); !ex.IsZero() {
+	if ex := CaptureCommandExcerpt(pass.Redact("\n\r\n")); !ex.IsZero() {
 		t.Fatalf("CaptureCommandExcerpt(blank) = %+v", ex)
 	}
-	ex := CaptureCommandExcerpt("pg_restore: error: first\npg_restore: error: could not connect, café\r\n")
+	ex := CaptureCommandExcerpt(pass.Redact("pg_restore: error: first\npg_restore: error: could not connect, café\r\n"))
 	if ex.IsZero() || ex.Text() != "pg_restore: error: could not connect, caf?" {
 		t.Fatalf("CaptureCommandExcerpt = %+v", ex)
 	}
@@ -26,7 +65,7 @@ func TestCommandEvidenceConstructors(t *testing.T) {
 	if bare := CommandExit(2, CommandExcerpt{}); bare.Code() != CommandExited || bare.Text() != "command exited with code 2" {
 		t.Fatalf("CommandExit(bare) = %+v", bare)
 	}
-	longEx := CaptureCommandExcerpt(strings.Repeat("x", 400))
+	longEx := CaptureCommandExcerpt(pass.Redact(strings.Repeat("x", 400)))
 	if len(longEx.Text()) != maxCommandReasonBytes {
 		t.Fatalf("longEx len = %d, want %d", len(longEx.Text()), maxCommandReasonBytes)
 	}
@@ -58,10 +97,11 @@ func TestCommandEvidenceConstructors(t *testing.T) {
 }
 
 func TestTaskAndCancelEvidenceConstructors(t *testing.T) {
-	if ex := CaptureTaskExcerpt(""); !ex.IsZero() || ex.Text() != "" {
+	pass := NewRedactor(func(s string) string { return s })
+	if ex := CaptureTaskExcerpt(pass.Redact("")); !ex.IsZero() || ex.Text() != "" {
 		t.Fatalf("CaptureTaskExcerpt(empty) = %+v", ex)
 	}
-	ex := CaptureTaskExcerpt("bad\x00image café \n" + strings.Repeat("e", 200))
+	ex := CaptureTaskExcerpt(pass.Redact("bad\x00image café \n" + strings.Repeat("e", 200)))
 	if ex.IsZero() || len(ex.Text()) != maxTaskExcerptBytes || strings.Contains(ex.Text(), "\x00") || !strings.HasPrefix(ex.Text(), "bad?image caf? ?") {
 		t.Fatalf("CaptureTaskExcerpt = len %d %q", len(ex.Text()), ex.Text())
 	}
@@ -69,10 +109,10 @@ func TestTaskAndCancelEvidenceConstructors(t *testing.T) {
 	if r := TaskRejected("web", TaskExcerpt{}); r.Code() != RolloutTaskFailed || r.Text() != "role web: task failed" || !r.Evidence() {
 		t.Fatalf("TaskRejected(zero) = %+v", r)
 	}
-	if r := TaskRejected("web", CaptureTaskExcerpt("no suitable node")); r.Code() != RolloutTaskRejected || r.Text() != "role web: task failed: no suitable node" || !r.Evidence() {
+	if r := TaskRejected("web", CaptureTaskExcerpt(pass.Redact("no suitable node"))); r.Code() != RolloutTaskRejected || r.Text() != "role web: task failed: no suitable node" || !r.Evidence() {
 		t.Fatalf("TaskRejected(excerpt) = %+v", r)
 	}
-	if r := TaskRejected("BAD", CaptureTaskExcerpt("x")); r != Fixed(RolloutFailed) {
+	if r := TaskRejected("BAD", CaptureTaskExcerpt(pass.Redact("x"))); r != Fixed(RolloutFailed) {
 		t.Fatalf("TaskRejected(BAD) = %+v", r)
 	}
 	if r := TaskExit("web", 0); r.Code() != RolloutTaskExited || r.Text() != "role web: task exited with code 0" {

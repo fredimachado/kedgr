@@ -43,13 +43,14 @@ func TestAFailedEncryptedCommandRestoreKeepsNoCommandOutput(t *testing.T) {
 
 func TestSealedCommandsClearBothOutputRepresentations(t *testing.T) {
 	const canary = "SEALED-CANARY-77a9"
+	testRedactor := reason.NewRedactor(func(s string) string { return s })
 
 	t.Run("sealed backup clears both Output and Excerpt", func(t *testing.T) {
 		g, cmds := commandRig(t)
 		encrypt(g, "main-db")
 		cmds.outcome = exited(1)
 		cmds.outcome.Output = "dumping row " + canary + "\n"
-		cmds.outcome.Excerpt = reason.CaptureCommandExcerpt("dumping row " + canary)
+		cmds.outcome.Excerpt = reason.CaptureCommandExcerpt(testRedactor.Redact("dumping row " + canary))
 
 		pending, err := g.runner.Begin(context.Background(), g.m, "main-db", "manual")
 		if err != nil {
@@ -74,7 +75,7 @@ func TestSealedCommandsClearBothOutputRepresentations(t *testing.T) {
 		cmds.outcome = jobs.Outcome{
 			Exit:    &code,
 			Output:  "echoed " + canary + "\n",
-			Excerpt: reason.CaptureCommandExcerpt("echoed " + canary),
+			Excerpt: reason.CaptureCommandExcerpt(testRedactor.Redact("echoed " + canary)),
 		}
 		out, err := g.runner.RestoreCommand(context.Background(), g.m, res.Key, restoreJob, "op-sealed-exit")
 		var failure *CommandError
@@ -89,7 +90,7 @@ func TestSealedCommandsClearBothOutputRepresentations(t *testing.T) {
 		cmds.outcome = jobs.Outcome{
 			TimedOut: true,
 			Output:   "slow " + canary + "\n",
-			Excerpt:  reason.CaptureCommandExcerpt("slow " + canary),
+			Excerpt:  reason.CaptureCommandExcerpt(testRedactor.Redact("slow " + canary)),
 		}
 		out, err = g.runner.RestoreCommand(context.Background(), g.m, res.Key, restoreJob, "op-sealed-to")
 		failure = nil
@@ -106,7 +107,7 @@ func TestSealedCommandsClearBothOutputRepresentations(t *testing.T) {
 			Refusal: wantRef,
 			Detail:  wantRef.Text(),
 			Output:  canary + "\n",
-			Excerpt: reason.CaptureCommandExcerpt(canary),
+			Excerpt: reason.CaptureCommandExcerpt(testRedactor.Redact(canary)),
 		}
 		out, err = g.runner.RestoreCommand(context.Background(), g.m, res.Key, restoreJob, "op-sealed-ref")
 		failure = nil

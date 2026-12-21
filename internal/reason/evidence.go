@@ -14,21 +14,93 @@ const (
 	maxTaskExcerptBytes   = 100
 )
 
+// Redactor removes every managed secret from text. Only deploy's complete-inventory
+// redactor builds one; the guard owns that rule, by identity, for NewRedactor.
+type Redactor struct {
+	redact func(string) string
+}
+
+// NewRedactor constructs a Redactor from a complete-inventory secret redaction function.
+// A nil function yields the zero (unready) Redactor. Only Controller.unboundedRedactor
+// may call NewRedactor in production.
+func NewRedactor(redact func(string) string) Redactor {
+	if redact == nil {
+		return Redactor{}
+	}
+	return Redactor{redact: redact}
+}
+
+// Ready reports whether the Redactor carries a secret redaction function.
+func (r Redactor) Ready() bool { return r.redact != nil }
+
+// Redacted is text that has passed a Redactor. Its unexported field ensures no plain
+// string can be converted to Redacted without calling Redactor.Redact; methods that
+// only shorten it preserve its provenance.
+type Redacted struct {
+	text string
+}
+
+// Redact runs r on s and returns the result as Redacted text. A zero Redactor
+// returns a zero Redacted.
+func (r Redactor) Redact(s string) Redacted {
+	if r.redact == nil {
+		return Redacted{}
+	}
+	return Redacted{text: r.redact(s)}
+}
+
+// String returns the redacted text for diagnostic display.
+func (t Redacted) String() string { return t.text }
+
+// DropFirstLine removes everything up to and including the first newline, if one is
+// present. If no newline is present, t is returned unchanged.
+func (t Redacted) DropFirstLine() Redacted {
+	if _, rest, found := strings.Cut(t.text, "\n"); found {
+		return Redacted{text: rest}
+	}
+	return t
+}
+
+// TailLinesBytes keeps at most the last maxLines lines (ignoring a single trailing
+// empty segment after a final newline) and at most maxBytes bytes from the end,
+// advancing past any leading UTF-8 continuation bytes so the cut lands on a rune start.
+func (t Redacted) TailLinesBytes(maxLines, maxBytes int) Redacted {
+	if t.text == "" || maxLines <= 0 || maxBytes <= 0 {
+		return Redacted{}
+	}
+	lines := strings.SplitAfter(t.text, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	kept := strings.Join(lines, "")
+	if len(kept) > maxBytes {
+		start := len(kept) - maxBytes
+		for start < len(kept) && !utf8.RuneStart(kept[start]) {
+			start++
+		}
+		kept = kept[start:]
+	}
+	return Redacted{text: kept}
+}
+
 // TaskExcerpt is a bounded, printable-ASCII excerpt captured from a reviewed
 // Swarm task error or message after complete secret redaction.
 type TaskExcerpt struct {
 	text string
 }
 
-// CaptureTaskExcerpt wraps an already-redacted Swarm task error or message as a
+// CaptureTaskExcerpt wraps redacted Swarm task error or message text as a
 // TaskExcerpt, replacing non-printable-ASCII runes with '?' and bounding length
 // to maxTaskExcerptBytes (100 bytes). Only reviewed deploy capture functions
 // may call it in production.
-func CaptureTaskExcerpt(redacted string) TaskExcerpt {
-	if redacted == "" {
+func CaptureTaskExcerpt(redacted Redacted) TaskExcerpt {
+	if redacted.text == "" {
 		return TaskExcerpt{}
 	}
-	return TaskExcerpt{text: sanitizeCommandText(redacted, maxTaskExcerptBytes)}
+	return TaskExcerpt{text: sanitizeCommandText(redacted.text, maxTaskExcerptBytes)}
 }
 
 func (e TaskExcerpt) Text() string { return e.text }
@@ -41,13 +113,13 @@ type CommandExcerpt struct {
 	text string
 }
 
-// CaptureCommandExcerpt wraps an already-redacted command tail line as a
-// CommandExcerpt, keeping the last non-empty line, replacing non-printable-ASCII
-// runes with '?' and bounding the length to maxCommandReasonBytes.
+// CaptureCommandExcerpt wraps redacted command tail text as a CommandExcerpt,
+// keeping the last non-empty line, replacing non-printable-ASCII runes with '?'
+// and bounding the length to maxCommandReasonBytes.
 // Only reviewed deploy command-tail capture functions may call it in production.
-func CaptureCommandExcerpt(redacted string) CommandExcerpt {
+func CaptureCommandExcerpt(redacted Redacted) CommandExcerpt {
 	last := ""
-	for _, line := range strings.Split(redacted, "\n") {
+	for _, line := range strings.Split(redacted.text, "\n") {
 		if line = strings.TrimRight(line, "\r"); line != "" {
 			last = line
 		}

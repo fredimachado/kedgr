@@ -102,19 +102,19 @@ func (c *Controller) redactor(ctx context.Context) (func(string) string, bool) {
 	return func(s string) string { return matcher.redactOutput([]byte(s)) }, true
 }
 
-// unboundedRedactor returns a function that replaces every managed secret value (literal, JSON-escaped, or
+// unboundedRedactor returns a Redactor that replaces every managed secret value (literal, JSON-escaped, or
 // Go-escaped) without prefix truncation, so capture adapters can drop leading partial lines and apply their
-// own tail or excerpt bound.
-func (c *Controller) unboundedRedactor(ctx context.Context) (func(string) string, bool) {
+// own tail or excerpt bound. It returns a zero Redactor when the secrets cannot be read.
+func (c *Controller) unboundedRedactor(ctx context.Context) reason.Redactor {
 	if c.Store == nil {
-		return nil, false
+		return reason.Redactor{}
 	}
 	secrets, err := c.redactionValues(ctx)
 	if err != nil {
-		return nil, false
+		return reason.Redactor{}
 	}
 	matcher := newSecretMatcher(secrets)
-	return func(s string) string { return matcher.redactAll([]byte(s)) }, true
+	return reason.NewRedactor(func(s string) string { return matcher.redactAll([]byte(s)) })
 }
 
 func addNote(d *Diagnostic, note string) {
@@ -258,20 +258,15 @@ func logsInto(ctx context.Context, de diagnosticEngine, d *Diagnostic, redact fu
 // taskExcerptCapturer holds one capture pass's acquired secret redactor so captureRollout
 // does not re-read the secret inventory per task.
 type taskExcerptCapturer struct {
-	redact     func(string) string
-	redactable bool
+	redactor reason.Redactor
 }
 
 func (c *Controller) newTaskExcerptCapturer(ctx context.Context) taskExcerptCapturer {
-	redact, ok := c.unboundedRedactor(ctx)
-	if !ok {
-		return taskExcerptCapturer{}
-	}
-	return taskExcerptCapturer{redact: redact, redactable: true}
+	return taskExcerptCapturer{redactor: c.unboundedRedactor(ctx)}
 }
 
 func (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcerpt {
-	if !cap.redactable {
+	if !cap.redactor.Ready() {
 		return reason.TaskExcerpt{}
 	}
 	raw := task.Err
@@ -281,7 +276,7 @@ func (cap taskExcerptCapturer) capture(task engine.ServiceTask) reason.TaskExcer
 	if raw == "" {
 		return reason.TaskExcerpt{}
 	}
-	return reason.CaptureTaskExcerpt(cap.redact(raw))
+	return reason.CaptureTaskExcerpt(cap.redactor.Redact(raw))
 }
 
 // captureTaskExcerpt is the reviewed deploy adapter that reads only a Swarm task's Err
@@ -297,17 +292,10 @@ func (c *Controller) captureTaskExcerpt(ctx context.Context, task engine.Service
 // A task that runs healthy needs none. Each Docker call has a short timeout, and a piece that cannot be read is recorded
 // as a capture note. The role set records uptime roles with full replica coverage at capture time.
 func (c *Controller) captureRollout(ctx context.Context, opID string, work []roleWork) ([]rolloutDiagnostic, map[string]bool) {
-	var capturer taskExcerptCapturer
-	redact := func(string) string { return "" }
-	if c.Store != nil {
-		if secrets, err := c.redactionValues(ctx); err == nil {
-			matcher := newSecretMatcher(secrets)
-			capturer = taskExcerptCapturer{
-				redact:     func(s string) string { return matcher.redactAll([]byte(s)) },
-				redactable: true,
-			}
-			redact = func(s string) string { return matcher.redactOutput([]byte(s)) }
-		}
+	capturer := c.newTaskExcerptCapturer(ctx)
+	redact, ok := c.redactor(ctx)
+	if !ok {
+		redact = func(string) string { return "" }
 	}
 	hostOf := c.taskDiagnosticHosts()
 	var out []rolloutDiagnostic
@@ -470,7 +458,7 @@ func (c *Controller) captureRole(ctx context.Context, opID string, intent state.
 				if uptime == 0 && t.State == "running" && healthy {
 					continue
 				}
-				notes = []string{inspectNote, logsInto(ctx, de, &d, redact, capturer.redactable)}
+				notes = []string{inspectNote, logsInto(ctx, de, &d, redact, capturer.redactor.Ready())}
 			default:
 				notes = []string{note}
 			}

@@ -35,14 +35,16 @@
   directly, preserving the `rolled_back` transition. `state.Outcome` and
   `deploy.OperationEvent` carry `reason.Record` as their sole failure payload;
   never copy raw error text into public reasons (#527, #741).
-- Evidence construction has single reviewed owners: `reason.CaptureTaskExcerpt`
-  is referenced only by `taskExcerptCapturer.capture`, `reason.CaptureCommandExcerpt`
-  only by `Controller.captureCommandTail` (called through `Controller.lastLines`),
+- Evidence construction has single reviewed owners: `reason.NewRedactor` is
+  referenced only by `Controller.unboundedRedactor` (which builds the
+  complete-inventory `reason.Redactor` whose `Redact` method is the only
+  constructor of `reason.Redacted`), `reason.CaptureTaskExcerpt` only by
+  `taskExcerptCapturer.capture`, `reason.CaptureCommandExcerpt` only by
+  `Controller.captureCommandTail` (called through `Controller.lastLines`),
   and `reason.CommandRefusal` only by `commandReason` with `jobs.Outcome.Refusal`
-  (rejecting zero, evidence, and private reasons). Capture adapters acquire the complete managed secret inventory through
-  `Controller.unboundedRedactor` or `Controller.redactionValues` before cutting
-  text. `jobs.Outcome.Refusal` is written only by `commandRefusal`, and sealed
-  backup/restore paths clear both `Output` and `Excerpt`.
+  (rejecting zero, evidence, and private reasons). `jobs.Outcome.Refusal` is
+  written only by `commandRefusal`, and sealed backup/restore paths clear both
+  `Output` and `Excerpt`.
 - Historical string recognition (`PublicMessage`, `LegacyOperationError`,
   `LegacyOperationReason` in `legacy_reason.go`) is frozen for pre-migration
   rows whose `Public` record is zero and is reached only through
