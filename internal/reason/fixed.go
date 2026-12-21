@@ -483,6 +483,11 @@ const (
 	SessionTimeoutRunOnly    Code = "session.timeout_run_only"
 
 	UnitRemovalFailed Code = "deploy.unit_removal_failed"
+
+	OneOffContainersUnavailable Code = "run.oneoff_containers_unavailable"
+	SecretRedactionUnavailable  Code = "run.secret_redaction_unavailable"
+	OperationCancelled          Code = "operation.cancelled"
+	OneOffUncertainCategory     Code = "oneoff.outcome_uncertain"
 )
 
 // Parameterised codes. These are not registered in fixedDefinitions, so Fixed
@@ -1064,6 +1069,11 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: SessionTimeoutRunOnly, text: "timeout is only for run", kind: actionable},
 
 	{code: UnitRemovalFailed, text: "the release is applied, but a service left from a higher per_server could not be removed; deploy again", kind: category},
+
+	{code: OneOffContainersUnavailable, text: "one-off containers unavailable", kind: category},
+	{code: SecretRedactionUnavailable, text: "secret redaction unavailable", kind: category},
+	{code: OperationCancelled, text: "operation cancelled", kind: category},
+	{code: OneOffUncertainCategory, text: "one-off outcome uncertain", kind: category},
 }
 
 type paramSpec struct {

@@ -150,14 +150,14 @@ func (c *Controller) planRun(ctx context.Context, actor Actor, req Request) (Pla
 func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor, req Request) (outcome state.Outcome) {
 	ctx = withHostScope(ctx)
 	if !actor.Admin {
-		return failedAt(stepRunAuthorization, "administrator required")
+		return failureAt(stepRunAuthorization, errSessionAdmin)
 	}
 	t, p, reserved, err := c.prepareRun(ctx, req)
 	if err != nil {
 		if r, ok := reason.From(err); ok {
 			return failureAt(stepRunPrepare, r)
 		}
-		return failedAt(stepRunPrepare, errRunPrepare.Text())
+		return failureAt(stepRunPrepare, errRunPrepare)
 	}
 	defer func() {
 		capCtx, done := captureContext(ctx)
@@ -169,28 +169,28 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 		if r, ok := reason.From(err); ok {
 			return failureAt(stepRunPlacement, r)
 		}
-		return failedAt(stepRunPlacement, errRunPrepare.Text())
+		return failureAt(stepRunPlacement, errRunPrepare)
 	}
 	e, ok := h.(runEngine)
 	if !ok {
-		return failedAt(stepRunCapability, "one-off containers unavailable")
+		return failureAt(stepRunCapability, reason.Fixed(reason.OneOffContainersUnavailable))
 	}
 	redact, ok := c.redactor(ctx)
 	if !ok {
-		return failedAt(stepRunRedaction, "secret redaction unavailable")
+		return failureAt(stepRunRedaction, reason.Fixed(reason.SecretRedactionUnavailable))
 	}
 	_, runErr := c.runOneOff(ctx, op.ID, p, oneOff{Ordinal: runOrdinal, Kind: "run", Role: t.Role, Argv: req.Command, Timeout: t.Timeout, Resources: t.Limits, Volumes: t.Volumes, host: h, server: server})
 	container, exit, finished, err := c.runContainer(ctx, op.ID)
 	if err != nil {
 		return state.Outcome{State: "recovery_required", Err: "run journal requires recovery"}
 	}
-	outcome = failedAt(stepRunExecution, errRunNonzero.Text())
+	outcome = failureAt(stepRunExecution, errRunNonzero)
 	switch {
 	case runErr == nil:
 		outcome = state.Outcome{State: "succeeded"}
 	case isCancelled(runErr):
 		// The container was stopped when the cancel was accepted. Its output so far is kept, as for a run that timed out.
-		outcome.Err = errCancelled
+		outcome = failureAt(stepRunExecution, reason.Fixed(reason.OperationCancelled))
 	case finished:
 		// The command ran to an end with a non-zero exit code.
 	case errors.Is(runErr, ErrOneOffUncertain):
@@ -205,13 +205,13 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 			}
 		}
 		exit = -1
-		outcome.Err = "one-off outcome uncertain"
+		outcome = failureAt(stepRunExecution, reason.Fixed(reason.OneOffUncertainCategory))
 		var failure *oneOffFailure
 		if errors.As(runErr, &failure) && failure.timedOut {
-			outcome = failedAt(stepRunTimeout, reason.RunTimeout(t.Timeout).Text())
+			outcome = failureAt(stepRunTimeout, reason.RunTimeout(t.Timeout))
 		}
 	default:
-		return failedAt(stepRunPrepare, "run preflight failed")
+		return failureAt(stepRunPrepare, errRunPrepare)
 	}
 	if container != "" {
 		if err = c.recordRunOutput(ctx, e, op.ID, req.Command, container, exit, redact); err != nil {

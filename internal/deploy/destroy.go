@@ -441,7 +441,7 @@ func (c *Controller) runDestroy(ctx context.Context, op state.Operation, actor A
 	// The tunnel is remembered before managed ingress is forgotten, so a later destroy can still find it.
 	if d.tunnel != nil {
 		if err = c.Store.SetKeptTunnel(ctx, op.ID, *d.tunnel); err != nil {
-			return failedAt(stepDestroyTunnelRecording, errDestroyState.Text())
+			return failureAt(stepDestroyTunnelRecording, errDestroyState)
 		}
 	}
 	journal := 0
@@ -470,11 +470,11 @@ func (c *Controller) runDestroy(ctx context.Context, op state.Operation, actor A
 	}
 	if req.Tunnel {
 		if err = c.finishTunnel(ctx, op.ID, step); err != nil {
-			return failedAt(stepDestroyTunnel, errDestroyState.Text())
+			return failureAt(stepDestroyTunnel, errDestroyState)
 		}
 	}
 	if err := c.sweepClaims(ctx); err != nil {
-		return failedAt(stepDestroyClaims, errDestroyState.Text())
+		return failureAt(stepDestroyClaims, errDestroyState)
 	}
 	return state.Outcome{State: "succeeded"}
 }
@@ -521,12 +521,12 @@ func (c *Controller) removeContainersAndImages(ctx context.Context, d *destructi
 		// Docker removes the task containers of a deleted service a moment later, and an image they use cannot go before
 		// they do.
 		if err := waitTasksGone(ctx, de, d.services); err != nil {
-			return failedAt(stepDestroyDrain, errDestroyContainers.Text())
+			return failureAt(stepDestroyDrain, errDestroyContainers)
 		}
 		// Read again: a container may have started or stopped since the plan.
 		containers, err := de.InventoryContainers(ctx)
 		if err != nil {
-			return failedAt(stepDestroyInventory, errDestroyContainers.Text())
+			return failureAt(stepDestroyInventory, errDestroyContainers)
 		}
 		for _, ctr := range containers {
 			kind, removable := c.destroyable(ctr)
@@ -536,7 +536,7 @@ func (c *Controller) removeContainersAndImages(ctx context.Context, d *destructi
 				step("kept container " + containerName(ctr) + ": " + ctr.State)
 			default:
 				if err = de.RemoveContainer(ctx, ctr.ID); err != nil && !statusIs(err, 404) {
-					return failedAt(stepDestroyContainers, errDestroyContainers.Text())
+					return failureAt(stepDestroyContainers, errDestroyContainers)
 				}
 				step("removed container " + containerName(ctr))
 			}

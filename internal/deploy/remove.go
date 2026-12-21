@@ -802,7 +802,7 @@ func (c *Controller) runRemove(ctx context.Context, op state.Operation, actor Ac
 			claims = append(claims, state.Claim{Kind: state.ClaimComposeProject, Name: project})
 			prior, err := c.composeRemovalTargets(ctx, project, req.Volumes)
 			if err != nil {
-				return failedAt(stepRemoveComposeTargets, errRemoveState.Text())
+				return failureAt(stepRemoveComposeTargets, errRemoveState)
 			}
 			claims = append(claims, prior...)
 		}
@@ -921,7 +921,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 		}
 		prior, err := c.composeRemovalTargets(ctx, r.plan.Project, req.Volumes)
 		if err != nil {
-			return failedAt(stepRemoveComposeTargets, errRemoveState.Text())
+			return failureAt(stepRemoveComposeTargets, errRemoveState)
 		}
 		c.settle(ctx, prior)
 		step("brought down Compose project " + r.plan.Project)
@@ -1004,7 +1004,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 	if r.plan.Kind == "image" {
 		bindings, err := c.Store.Bindings(ctx, req.App)
 		if err != nil {
-			return failedAt(stepRemoveRetained, errRemoveState.Text())
+			return failureAt(stepRemoveRetained, errRemoveState)
 		}
 		var claims []state.Claim
 		for _, b := range bindings {
@@ -1019,7 +1019,7 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 			} else {
 				held, err := c.Store.Claims(ctx)
 				if err != nil {
-					return failedAt(stepRemoveRetained, errRemoveState.Text())
+					return failureAt(stepRemoveRetained, errRemoveState)
 				}
 				var volumes []state.Claim
 				for _, name := range declared {
@@ -1041,10 +1041,10 @@ func (c *Controller) removeApp(ctx context.Context, opID string, req Request, r 
 		c.settle(ctx, claims)
 	}
 	if err := c.Store.ForgetIngressRoutes(ctx, opID, req.App); err != nil {
-		return failedAt(stepRemoveRecording, errRemoveState.Text())
+		return failureAt(stepRemoveRecording, errRemoveState)
 	}
 	if err := c.Store.ForgetAppRetaining(ctx, opID, req.App, kept, cleared); err != nil {
-		return failedAt(stepRemoveRecording, errRemoveState.Text())
+		return failureAt(stepRemoveRecording, errRemoveState)
 	}
 	return state.Outcome{State: "succeeded"}
 }
@@ -1106,7 +1106,7 @@ func (c *Controller) removeRetainedVolumes(ctx context.Context, opID string, req
 		}
 	}
 	if err := c.Store.ForgetAppRetaining(ctx, opID, req.App, kept, cleared); err != nil {
-		return failedAt(stepRemoveRetained, errRemoveState.Text())
+		return failureAt(stepRemoveRetained, errRemoveState)
 	}
 	if inUseErr != nil {
 		return removeFailure(stepRemoveVolume, inUseErr, errRemoveVolume)

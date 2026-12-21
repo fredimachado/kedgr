@@ -671,7 +671,7 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 		if r, ok := reason.From(err); ok {
 			return failureAt(stepIngressConnector, r)
 		}
-		return failedAt(stepIngressConnector, "deployment preflight failed")
+		return failureAt(stepIngressConnector, reason.Fixed(reason.DeployPreflightFailed))
 	}
 	tunnel := t.tunnel
 	record := c.Store.SetIngress

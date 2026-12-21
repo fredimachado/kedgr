@@ -75,7 +75,7 @@ func (c *Controller) execute(ctx context.Context, op state.Operation, actor Acto
 	case req.Kind == "rollback" && req.RevertSchema:
 		// A schema revert is a migration from start to end, so a cancel is refused for all of it.
 		if _, err := c.enter(ctx, reasonRevert); err != nil {
-			outcome = failedAt(stepRollbackEnter, "deployment preflight failed")
+			outcome = failureAt(stepRollbackEnter, reason.Fixed(reason.DeployPreflightFailed))
 			break
 		}
 		outcome = c.runSchemaRevert(ctx, op, actor, req)

@@ -496,6 +496,11 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"session.timeout_run_only", "timeout is only for run", "", true},
 
 	{"deploy.unit_removal_failed", "the release is applied, but a service left from a higher per_server could not be removed; deploy again", "", false},
+
+	{"run.oneoff_containers_unavailable", "one-off containers unavailable", "", false},
+	{"run.secret_redaction_unavailable", "secret redaction unavailable", "", false},
+	{"operation.cancelled", "operation cancelled", "", false},
+	{"oneoff.outcome_uncertain", "one-off outcome uncertain", "", false},
 }
 
 var expectedFixedEvidence = map[Code]bool{
