@@ -135,11 +135,11 @@ func publicAddress(ip net.IP) bool {
 }
 
 // exposedPort is one TCP port open on a public address: a socket that listens there, or a port that a container publishes
-// there. Address is the address as text. Published is true when a container publishes the port.
+// there. Address is the address as text. Publisher is nil for a listener without a publication.
 type exposedPort struct {
 	Port      uint16
 	Address   string
-	Published bool
+	Publisher *engine.PublishedPort
 }
 
 func (p exposedPort) key() string {
@@ -159,17 +159,18 @@ func exposures(listeners []listener, published []engine.PublishedPort) []exposed
 		port uint16
 		addr string
 	}
-	seen := map[key]bool{}
+	seen := map[key]*engine.PublishedPort{}
 	for _, l := range listeners {
 		if !publicAddress(l.IP) {
 			continue
 		}
 		k := key{l.Port, l.IP.String()}
 		if _, ok := seen[k]; !ok {
-			seen[k] = false
+			seen[k] = nil
 		}
 	}
-	for _, p := range published {
+	for i := range published {
+		p := &published[i]
 		if p.Type != "tcp" {
 			continue
 		}
@@ -180,11 +181,15 @@ func exposures(listeners []listener, published []engine.PublishedPort) []exposed
 			}
 			addr = ip.String()
 		}
-		seen[key{p.PublicPort, addr}] = true
+		k := key{p.PublicPort, addr}
+		previous := seen[k]
+		if previous == nil || p.Image > previous.Image || p.Image == previous.Image && p.Container > previous.Container {
+			seen[k] = p
+		}
 	}
 	out := make([]exposedPort, 0, len(seen))
 	for k, pub := range seen {
-		out = append(out, exposedPort{Port: k.port, Address: k.addr, Published: pub})
+		out = append(out, exposedPort{Port: k.port, Address: k.addr, Publisher: pub})
 	}
 	slices.SortFunc(out, func(a, b exposedPort) int {
 		if c := cmp.Compare(a.Port, b.Port); c != 0 {
@@ -214,8 +219,25 @@ func portLine(p exposedPort, agentPort uint16) string {
 		s += " " + note
 	}
 	s += " on " + p.Address
-	if p.Published {
-		s += " (published by a container)"
+	if p.Publisher != nil {
+		name, image := p.Publisher.Container, p.Publisher.Image
+		// Publisher fields have already been validated as ASCII identifiers by the engine.
+		if len(name) > 32 {
+			name = name[:29] + "…"
+		}
+		if len(image) > 48 {
+			image = "…" + image[len(image)-45:]
+		}
+		s += " (published by "
+		if name != "" {
+			s += "container " + name
+		} else {
+			s += "a container"
+		}
+		if image != "" {
+			s += " from image " + image
+		}
+		s += ")"
 	}
 	return s
 }

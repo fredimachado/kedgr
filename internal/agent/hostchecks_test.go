@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
+	"unicode/utf8"
 
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/dialtest"
@@ -27,9 +29,11 @@ func TestPublicPortIdentityUsesAddressAndPort(t *testing.T) {
 	for _, p := range ex {
 		keys = append(keys, p.key())
 		before := p.key()
-		p.Published = !p.Published
-		if p.key() != before {
-			t.Fatal("publication annotation changed identity")
+		for _, publisher := range []*engine.PublishedPort{nil, {Container: "first", Image: "postgres"}, {Container: "second", Image: "redis"}} {
+			p.Publisher = publisher
+			if p.key() != before {
+				t.Fatal("publication annotation changed identity")
+			}
 		}
 	}
 	want := []string{"0.0.0.0:5432", "203.0.113.7:5432", "[::]:5432", "0.0.0.0:5433"}
@@ -66,11 +70,11 @@ func TestPublicPortsReadingDistinguishesEmptyFromUnavailable(t *testing.T) {
 
 func TestPublicPortsReadingIgnoresSCTPPublications(t *testing.T) {
 	setHostFiles(t, map[string]string{"proc/net/tcp": ""})
-	e, _ := doctorDockerContainers(t, nil, `[{"Ports":[
+	e, _ := doctorDockerContainers(t, nil, `[{"Names":["/test-db"],"Image":"postgres:16","Ports":[
 		{"IP":"0.0.0.0","PublicPort":9899,"Type":"sctp"},
 		{"IP":"0.0.0.0","PublicPort":5432,"Type":"tcp"}]}]`)
 	got := readPublicPorts(context.Background(), e)
-	want := []exposedPort{{Port: 5432, Address: "0.0.0.0", Published: true}}
+	want := []exposedPort{{Port: 5432, Address: "0.0.0.0", Publisher: &engine.PublishedPort{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp", Container: "test-db", Image: "postgres"}}}
 	if len(got.missing) != 0 || !reflect.DeepEqual(got.ports, want) {
 		t.Fatalf("reading %+v, want ports %v with no missing sources", got, want)
 	}
@@ -84,47 +88,47 @@ func TestPublicPortsOrdersUnacceptedWarningsFirst(t *testing.T) {
 		ex = append(ex, p)
 		accepted[p.key()] = true
 	}
-	ex = append(ex, exposedPort{Port: 65000, Address: "0.0.0.0"})
+	ex = append(ex, exposedPort{Port: 65000, Address: "0.0.0.0", Publisher: &engine.PublishedPort{Container: strings.Repeat("n", 33), Image: strings.Repeat("i", 43) + "/image"}})
 	got := publicPortsResult(ex, nil, 0, accepted)
-	if got.State != monitor.Warning || !strings.HasPrefix(got.Detail, "listening on a public address: 65000 on 0.0.0.0, 1000 on 0.0.0.0 (accepted)") || !strings.Contains(got.Detail[:512], "65000") {
+	if got.State != monitor.Warning || !strings.HasPrefix(got.Detail, "listening on a public address: 65000 on 0.0.0.0 (published by container nnnnnnnnnnnnnnnnnnnnnnnnnnnnn… from image …iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii/image), 1000 on 0.0.0.0 (accepted)") || !strings.Contains(got.Detail[:512], "65000") {
 		t.Fatalf("warning hidden by accepted ports: %+v", got)
 	}
 }
 
 func TestPublicPortsFindingsExcludeAcceptedAndQuietPorts(t *testing.T) {
 	ex := exposures(nil, []engine.PublishedPort{
-		{IP: "0.0.0.0", PublicPort: 22, Type: "tcp"},
-		{IP: "0.0.0.0", PublicPort: 80, Type: "tcp"},
-		{IP: "::", PublicPort: 80, Type: "tcp"},
-		{IP: "0.0.0.0", PublicPort: 443, Type: "tcp"},
-		{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp"},
-		{IP: "::", PublicPort: 5432, Type: "tcp"},
-		{IP: "0.0.0.0", PublicPort: 6379, Type: "tcp"},
-		{IP: "0.0.0.0", PublicPort: 6379, Type: "tcp"},
-		{IP: "::", PublicPort: 6379, Type: "tcp"},
-		{IP: "0.0.0.0", PublicPort: 7000, Type: "tcp"},
-		{IP: "0.0.0.0", PublicPort: 7946, Type: "tcp"},
+		{IP: "0.0.0.0", PublicPort: 22, Type: "tcp", Container: "test-publisher", Image: "test/image"},
+		{IP: "0.0.0.0", PublicPort: 80, Type: "tcp", Container: "test-publisher", Image: "test/image"},
+		{IP: "::", PublicPort: 80, Type: "tcp", Container: "test-publisher", Image: "test/image"},
+		{IP: "0.0.0.0", PublicPort: 443, Type: "tcp", Container: "test-publisher", Image: "test/image"},
+		{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp", Container: "test-publisher", Image: "test/image"},
+		{IP: "::", PublicPort: 5432, Type: "tcp", Container: "test-publisher", Image: "test/image"},
+		{IP: "0.0.0.0", PublicPort: 6379, Type: "tcp", Container: "test-publisher", Image: "test/image"},
+		{IP: "0.0.0.0", PublicPort: 6379, Type: "tcp", Container: "test-publisher", Image: "test/image"},
+		{IP: "::", PublicPort: 6379, Type: "tcp", Container: "test-publisher", Image: "test/image"},
+		{IP: "0.0.0.0", PublicPort: 7000, Type: "tcp", Container: "test-publisher", Image: "test/image"},
+		{IP: "0.0.0.0", PublicPort: 7946, Type: "tcp", Container: "test-publisher", Image: "test/image"},
 	})
 	got := publicPortsResult(ex, []string{"host sockets"}, 0, map[string]bool{"0.0.0.0:5432": true, "[::]:5432": true, "0.0.0.0:7000": true})
 	want := []monitor.Finding{
-		{Key: "0.0.0.0:6379", Text: "6379 Redis on 0.0.0.0 (published by a container)"},
-		{Key: "[::]:6379", Text: "6379 Redis on :: (published by a container)"},
-		{Key: "0.0.0.0:7946", Text: "7946 Swarm gossip on 0.0.0.0 (published by a container)"},
+		{Key: "0.0.0.0:6379", Text: "6379 Redis on 0.0.0.0 (published by container test-publisher from image test/image)"},
+		{Key: "[::]:6379", Text: "6379 Redis on :: (published by container test-publisher from image test/image)"},
+		{Key: "0.0.0.0:7946", Text: "7946 Swarm gossip on 0.0.0.0 (published by container test-publisher from image test/image)"},
 	}
 	if got.State != monitor.Warning || !got.FindingsIncomplete || !reflect.DeepEqual(got.Findings, want) {
 		t.Fatalf("mixed findings: %+v", got)
 	}
 	wantLines := []string{
-		"6379 Redis on 0.0.0.0 (published by a container)",
-		"6379 Redis on :: (published by a container)",
-		"7946 Swarm gossip on 0.0.0.0 (published by a container)",
-		"22 SSH on 0.0.0.0 (published by a container)",
-		"80 HTTP on 0.0.0.0 (published by a container)",
-		"80 HTTP on :: (published by a container)",
-		"443 HTTPS on 0.0.0.0 (published by a container)",
-		"5432 PostgreSQL on 0.0.0.0 (published by a container) (accepted)",
-		"5432 PostgreSQL on :: (published by a container) (accepted)",
-		"7000 on 0.0.0.0 (published by a container) (accepted)",
+		"6379 Redis on 0.0.0.0 (published by container test-publisher from image test/image)",
+		"6379 Redis on :: (published by container test-publisher from image test/image)",
+		"7946 Swarm gossip on 0.0.0.0 (published by container test-publisher from image test/image)",
+		"22 SSH on 0.0.0.0 (published by container test-publisher from image test/image)",
+		"80 HTTP on 0.0.0.0 (published by container test-publisher from image test/image)",
+		"80 HTTP on :: (published by container test-publisher from image test/image)",
+		"443 HTTPS on 0.0.0.0 (published by container test-publisher from image test/image)",
+		"5432 PostgreSQL on 0.0.0.0 (published by container test-publisher from image test/image) (accepted)",
+		"5432 PostgreSQL on :: (published by container test-publisher from image test/image) (accepted)",
+		"7000 on 0.0.0.0 (published by container test-publisher from image test/image) (accepted)",
 	}
 	if !strings.HasPrefix(got.Detail, "listening on a public address: "+strings.Join(wantLines, ", ")+". ") {
 		t.Fatalf("mixed display order: %s", got.Detail)
@@ -147,9 +151,9 @@ func TestPublicPortsFindingsExcludeAcceptedAndQuietPorts(t *testing.T) {
 
 func TestAcceptedPublishedPortSurvivesDockerOutage(t *testing.T) {
 	setHostFiles(t, map[string]string{"proc/net/tcp": "0: 00000000:1538 00000000:0000 0A\n"})
-	e, _ := doctorDockerContainers(t, nil, `[{"Ports":[{"IP":"0.0.0.0","PublicPort":5432,"Type":"tcp"}]}]`)
+	e, _ := doctorDockerContainers(t, nil, `[{"Names":["/test-db"],"Image":"postgres:16","Ports":[{"IP":"0.0.0.0","PublicPort":5432,"Type":"tcp"}]}]`)
 	reading := readPublicPorts(context.Background(), e)
-	if len(reading.ports) != 1 || !reading.ports[0].Published || len(reading.missing) != 0 {
+	if len(reading.ports) != 1 || reading.ports[0].Publisher == nil || len(reading.missing) != 0 {
 		t.Fatalf("published reading: %+v", reading)
 	}
 	accepted := map[string]bool{reading.ports[0].key(): true}
@@ -310,7 +314,7 @@ func TestListenRuleIsPinned(t *testing.T) {
 func TestPublicPortsWarnsAboutAPublishedDatabase(t *testing.T) {
 	// docker-proxy listens on 0.0.0.0:5432 for the published port, so the same port shows as a listener and as a container's.
 	setHostFiles(t, updateNotifierFiles(procNetTCP+"  10: 00000000:1538 00000000:0000 0A\n"))
-	e, _ := doctorDockerContainers(t, map[string]string{}, `[{"Ports":[
+	e, _ := doctorDockerContainers(t, map[string]string{}, `[{"Names":["/test-db"],"Image":"postgres:16","Ports":[
 		{"IP":"0.0.0.0","PrivatePort":5432,"PublicPort":5432,"Type":"tcp"},
 		{"IP":"0.0.0.0","PrivatePort":53,"PublicPort":5353,"Type":"udp"},
 		{"PrivatePort":6379,"Type":"tcp"}]}]`)
@@ -318,7 +322,7 @@ func TestPublicPortsWarnsAboutAPublishedDatabase(t *testing.T) {
 	if res.State != monitor.Warning {
 		t.Fatalf("state %s, want warning: %+v", res.State, res)
 	}
-	if !strings.Contains(res.Detail, "5432 PostgreSQL on 0.0.0.0 (published by a container)") {
+	if !strings.Contains(res.Detail, "5432 PostgreSQL on 0.0.0.0 (published by container test-db from image postgres)") {
 		t.Fatalf("detail does not name the database: %q", res.Detail)
 	}
 	if strings.Count(res.Detail, "5432 PostgreSQL") != 1 {
@@ -412,10 +416,10 @@ func TestDoctorShowsTheHostChecksAsWarnings(t *testing.T) {
 	files["var/run/reboot-required"] = ""
 	files["var/run/reboot-required.pkgs"] = "libc6\n"
 	setHostFiles(t, files)
-	e, _ := doctorDockerContainers(t, map[string]string{}, `[{"Ports":[{"IP":"0.0.0.0","PrivatePort":5432,"PublicPort":5432,"Type":"tcp"}]}]`)
+	e, _ := doctorDockerContainers(t, map[string]string{}, `[{"Names":["/test-db"],"Image":"postgres:16","Ports":[{"IP":"0.0.0.0","PrivatePort":5432,"PublicPort":5432,"Type":"tcp"}]}]`)
 	checks := doctorChecks(t, NewDeploymentHandler(monitoringConfig(""), e, nil, nil))
 	ports, ok := findCheck(checks, "public_ports")
-	if !ok || ports.OK || ports.Critical || !strings.Contains(ports.Detail, "5432 PostgreSQL on 0.0.0.0 (published by a container)") {
+	if !ok || ports.OK || ports.Critical || !strings.Contains(ports.Detail, "5432 PostgreSQL on 0.0.0.0 (published by container test-db from image postgres)") {
 		t.Fatalf("public_ports: %+v found %v", ports, ok)
 	}
 	reboot, ok := findCheck(checks, "reboot_required")
@@ -480,5 +484,87 @@ func TestMonitorChecksTheHostOnTenMinutes(t *testing.T) {
 	}
 	if !found["public_ports"] || !found["reboot_required"] {
 		t.Fatalf("host checks missing from the monitor: %v", found)
+	}
+}
+
+func TestPublicPortPublisherDisplay(t *testing.T) {
+	for _, tc := range []struct{ name, image, suffix string }{
+		{"test-db", "postgres", " (published by container test-db from image postgres)"},
+		{"", "postgres", " (published by a container from image postgres)"},
+		{"test-db", "", " (published by container test-db)"},
+		{"", "", " (published by a container)"},
+	} {
+		t.Run(tc.suffix, func(t *testing.T) {
+			ls := []listener{{net.ParseIP("0.0.0.0"), 6501}}
+			if got := portLine(exposures(ls, nil)[0], 0); got != "6501 on 0.0.0.0" {
+				t.Fatalf("listener: %q", got)
+			}
+			ex := exposures(ls, []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 6501, Type: "tcp", Container: tc.name, Image: tc.image}})
+			want := "6501 on 0.0.0.0" + tc.suffix
+			if len(ex) != 1 || portLine(ex[0], 0) != want {
+				t.Fatalf("publication: %+v, want %q", publicPortsResult(ex, nil, 0, nil), want)
+			}
+			got := publicPortsResult(ex, nil, 0, map[string]bool{"0.0.0.0:6501": true})
+			if !strings.Contains(got.Detail, want+" (accepted)") || strings.Count(got.Detail, " (accepted)") != 1 {
+				t.Fatalf("accepted: %+v", got)
+			}
+		})
+	}
+}
+
+func TestPublicPortPublisherLimits(t *testing.T) {
+	for _, n := range []int{31, 32, 33} {
+		for _, m := range []int{47, 48, 49} {
+			name, image := strings.Repeat("n", n-1)+"z", strings.Repeat("i", m-6)+"/final"
+			published := []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 6501, Type: "tcp", Container: name, Image: image}}
+			before := slices.Clone(published)
+			wantName, wantImage := name, image
+			if n > 32 {
+				wantName = strings.Repeat("n", 29) + "…"
+			}
+			if m > 48 {
+				wantImage = "…" + strings.Repeat("i", 39) + "/final"
+			}
+			want := "6501 on 0.0.0.0 (published by container " + wantName + " from image " + wantImage + ")"
+			got := portLine(exposures(nil, published)[0], 0)
+			_, annotation, _ := strings.Cut(got, " (published by container ")
+			displayedName, displayedImage, _ := strings.Cut(strings.TrimSuffix(annotation, ")"), " from image ")
+			if got != want || !utf8.ValidString(got) || len(displayedName) > 32 || len(displayedImage) > 48 || !reflect.DeepEqual(published, before) {
+				t.Errorf("name %d image %d: %q, want %q; inventory %+v", n, m, got, want, published)
+			}
+		}
+	}
+}
+
+func TestPublicPortPublisherSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		pairs  [][2]string
+		suffix string
+	}{
+		{"identical", [][2]string{{"db", "postgres"}, {"db", "postgres"}}, " (published by container db from image postgres)"},
+		{"image", [][2]string{{"zzz", "alpha"}, {"aaa", "zeta"}}, " (published by container aaa from image zeta)"},
+		{"name", [][2]string{{"aaa", "postgres"}, {"zzz", "postgres"}}, " (published by container zzz from image postgres)"},
+		{"partial", [][2]string{{"db", ""}, {"", "postgres"}}, " (published by a container from image postgres)"},
+		{"empty", [][2]string{{"", ""}, {"", ""}}, " (published by a container)"},
+		{"full values", [][2]string{{"db", "a" + strings.Repeat("x", 45) + "/db"}, {"ab", "z" + strings.Repeat("x", 45) + "/db"}}, " (published by container ab from image …" + strings.Repeat("x", 42) + "/db)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var published []engine.PublishedPort
+			for _, pair := range tc.pairs {
+				published = append(published, engine.PublishedPort{IP: "0.0.0.0", PublicPort: 6501, Type: "tcp", Container: pair[0], Image: pair[1]})
+			}
+			before := slices.Clone(published)
+			for range 2 {
+				ex := exposures([]listener{{net.ParseIP("0.0.0.0"), 6501}}, published)
+				got := publicPortsResult(ex, nil, 0, nil)
+				want := []monitor.Finding{{Key: "0.0.0.0:6501", Text: "6501 on 0.0.0.0" + tc.suffix}}
+				if !reflect.DeepEqual(got.Findings, want) || !reflect.DeepEqual(published, before) {
+					t.Fatalf("selection: %+v, want %+v; inventory %+v", got, want, published)
+				}
+				slices.Reverse(published)
+				slices.Reverse(before)
+			}
+		})
 	}
 }

@@ -59,7 +59,7 @@ json=$(HOME="$RUN/doctor-no-copy" adm doctor --json 2>"$RUN/doctor-keycopy-stder
 expect_contains "doctor sends the key copy warning to stderr" "$(cat "$RUN/doctor-keycopy-stderr")" "warning: this machine has no saved copy of the current state key"
 compact=${json//[[:space:]]/}
 expect_code "doctor --json exits 0 with the public port warning" 0 "$code" "$json"
-expect_contains "public_ports names the published port" "$json" "$port on 0.0.0.0 (published by a container)"
+expect_contains "public_ports names the published port" "$json" "$port on 0.0.0.0 (published by container $name from image $REG/e2e/web)"
 expect_contains "public_ports is a warning, not critical" "$compact" '"name":"public_ports","ok":false,"critical":false'
 expect_contains "public_ports says a listening port is not proof of reachability" "$json" "not proof that it is reachable"
 
