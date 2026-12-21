@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 
 	"kedgr/internal/reason"
 	"kedgr/internal/strictjson"
@@ -36,14 +35,14 @@ func encodeOperationReason(r reason.Record) ([]byte, error) {
 		return nil, nil
 	}
 	r = reason.RecordOf(r.Category(), r.Reason())
+	if r.IsZero() {
+		return nil, errors.New("invalid operation reason record")
+	}
 	meta := reasonMetadata{
 		Version:      reasonMetadataVersion,
 		CategoryCode: r.Category().Code(),
 		ReasonCode:   r.Reason().Code(),
 		Advice:       r.Reason().Advice(),
-	}
-	if _, err := reason.Restore(meta.CategoryCode, meta.ReasonCode, r.Category().Text(), r.Reason().Text(), meta.Advice); err != nil {
-		return nil, fmt.Errorf("invalid operation reason record: %w", err)
 	}
 	data, err := json.Marshal(meta)
 	if err != nil {

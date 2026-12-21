@@ -4,16 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"regexp"
 	"sort"
 
 	"kedgr/internal/manifest"
 	"kedgr/internal/state"
 )
-
-// secretMessage matches the refusal that names a secret an app's variables read but cannot get. A secret's name is not
-// secret, so these texts are public.
-var secretMessage = regexp.MustCompile(`^secret [A-Za-z_][A-Za-z0-9_]* (is not set|is a registry password, not a workload secret|is a managed Cloudflare credential, not a workload secret)$`)
 
 // workloadSecret reads the value of a secret that an app's variables use, from env.secret or from a template. A secret that
 // is not stored, or that holds a registry password, is a Refusal that names it. Any other failure of the store, such as an

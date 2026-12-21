@@ -329,6 +329,8 @@ func TestOperationReasonMetadataRejectsInvalidRecords(t *testing.T) {
 		{"category code present with empty text", []byte(`{"version":1,"category_code":"operation.failed","reason_code":"deploy.plan"}`), "", validText},
 		{"category code empty with non-empty text", []byte(`{"version":1,"category_code":"","reason_code":"deploy.plan"}`), "operation failed", validText},
 		{"reason code empty with non-empty text", []byte(`{"version":1,"category_code":"operation.failed","reason_code":""}`), "operation failed", validText},
+		{"category-only RecoveryResolved as explanation", []byte(`{"version":1,"category_code":"operation.failed","reason_code":"operation.recovery_resolved"}`), "operation failed", "recovery resolved by admin"},
+		{"category-only OperationFailed as explanation", []byte(`{"version":1,"category_code":"operation.failed","reason_code":"operation.failed"}`), "operation failed", "operation failed"},
 	}
 
 	for _, tc := range cases {
@@ -337,6 +339,13 @@ func TestOperationReasonMetadataRejectsInvalidRecords(t *testing.T) {
 				t.Fatalf("decodeOperationReason accepted invalid record: %+v", got)
 			}
 		})
+	}
+
+	if got := reason.RecordOf(reason.Fixed(reason.OperationFailed), reason.Fixed(reason.RecoveryResolved)); !got.IsZero() {
+		t.Fatalf("RecordOf accepted category-only RecoveryResolved as explanation: %+v", got)
+	}
+	if got := reason.RecordOf(reason.Fixed(reason.OperationFailed), reason.Fixed(reason.OperationFailed)); !got.IsZero() {
+		t.Fatalf("RecordOf accepted category-only OperationFailed as explanation: %+v", got)
 	}
 
 	// Prove a row with malformed non-null metadata in SQLite never falls through to displaying its text.
@@ -364,7 +373,62 @@ func TestEveryPublicRecordFitsOperationStorage(t *testing.T) {
 	s, _, _ := testStore(t)
 	ctx := t.Context()
 
-	// 1. Metadata size is independent of a 16,384-character category operand.
+	// 1. Run the real encoder and decoder across the entire fixed vocabulary.
+	codes := reason.FixedCodes()
+	if len(codes) == 0 {
+		t.Fatal("FixedCodes returned empty slice")
+	}
+	for _, code := range codes {
+		r := reason.Fixed(code)
+		var rec reason.Record
+		switch {
+		case r.Actionable():
+			rec = reason.RecordOf(r, r)
+		case !reason.RecordOf(reason.Fixed(reason.OperationFailed), r).IsZero():
+			rec = reason.RecordOf(reason.Fixed(reason.OperationFailed), r)
+		default:
+			rec = reason.RecordOf(r, reason.Fixed(reason.DeployPlan))
+		}
+		if rec.IsZero() {
+			t.Fatalf("fixed code %q could not form a valid Record", code)
+		}
+		meta, err := encodeOperationReason(rec)
+		if err != nil {
+			t.Fatalf("encodeOperationReason(%q): %v", code, err)
+		}
+		if len(meta) == 0 || len(meta) > maxReasonMetadataBytes {
+			t.Fatalf("fixed code %q metadata length = %d, want 1..%d", code, len(meta), maxReasonMetadataBytes)
+		}
+		decoded, err := decodeOperationReason(meta, rec.Category().Text(), rec.Reason().Text())
+		if err != nil || decoded != rec {
+			t.Fatalf("decodeOperationReason(%q) = (%+v, %v), want %+v", code, decoded, err, rec)
+		}
+	}
+
+	// 2. Run the real encoder and store on a valid exactly-300-byte explanation.
+	fitName := strings.Repeat("B", reason.MaxExplanationBytes-len("secret  is not set"))
+	fitReason := reason.MissingSecret(fitName)
+	if len(fitReason.Text()) != reason.MaxExplanationBytes || !fitReason.FitsExplanation() {
+		t.Fatalf("expected 300-byte fitting explanation, got len=%d fits=%v", len(fitReason.Text()), fitReason.FitsExplanation())
+	}
+	fitRec := reason.RecordOf(fitReason, fitReason)
+	fitMeta, err := encodeOperationReason(fitRec)
+	if err != nil || len(fitMeta) > maxReasonMetadataBytes {
+		t.Fatalf("encodeOperationReason(300-byte) = (len=%d, %v)", len(fitMeta), err)
+	}
+	fitOp, _, err := s.Admit(ctx, Admission{RequestID: "exact-300-fit", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(ctx, fitOp.ID, Outcome{State: "failed", Public: fitRec}); err != nil {
+		t.Fatalf("Finish rejected valid 300-byte explanation: %v", err)
+	}
+	gotFit, err := s.Operation(ctx, fitOp.ID)
+	if err != nil || gotFit.Public != fitRec {
+		t.Fatalf("re-read 300-byte record = (%+v, %v), want %+v", gotFit.Public, err, fitRec)
+	}
+
+	// 3. Metadata size is independent of a 16,384-character category operand.
 	shortRec := reason.RecordOf(reason.MissingSecret("A"), reason.Fixed(reason.DeployPlan))
 	longRec := reason.RecordOf(reason.MissingSecret(strings.Repeat("A", 16384)), reason.Fixed(reason.DeployPlan))
 	shortMeta, err := encodeOperationReason(shortRec)
@@ -392,7 +456,7 @@ func TestEveryPublicRecordFitsOperationStorage(t *testing.T) {
 		t.Fatalf("re-read long record = (%+v, %v), want %+v", got.Public, err, longRec)
 	}
 
-	// 2. Maximum-length legal code (96 bytes) and advice (300 bytes) with worst-case JSON escaping (6x) still fit well under 16,384 bytes.
+	// 4. Maximum-length legal code (96 bytes) and advice (300 bytes) with worst-case JSON escaping (6x) still fit well under 16,384 bytes.
 	worst := reasonMetadata{
 		Version:      1,
 		CategoryCode: reason.Code(strings.Repeat("<", reason.MaxCodeBytes)),
@@ -407,7 +471,7 @@ func TestEveryPublicRecordFitsOperationStorage(t *testing.T) {
 		t.Fatalf("worst-case bounded metadata length = %d, exceeds SQL limit %d", len(encodedWorst), maxReasonMetadataBytes)
 	}
 
-	// 3. Real SQLite CHECK constraint rejects oversized (>16384) and empty (0-byte) blobs and non-blob values.
+	// 5. Real SQLite CHECK constraint rejects oversized (>16384) and empty (0-byte) blobs and non-blob values.
 	if _, err := s.db.ExecContext(ctx, `UPDATE operations SET reason_meta=? WHERE id=?`, bytes.Repeat([]byte(" "), maxReasonMetadataBytes+1), op.ID); err == nil {
 		t.Fatal("SQLite CHECK accepted metadata > 16384 bytes")
 	}
@@ -507,6 +571,36 @@ func TestFinishKeepsReasonAndMetadataTogether(t *testing.T) {
 		}
 	})
 
+	t.Run("string-only finish changing Err keeps prior typed record whole", func(t *testing.T) {
+		s, _, _ := testStore(t)
+		op, _, err := s.Admit(ctx, Admission{RequestID: "carry-str-change", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := reason.RecordOf(reason.Fixed(reason.OperationFailed), reason.Fixed(reason.DeployRollout))
+		if err := s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Public: first}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Finish(ctx, op.ID, Outcome{State: "failed", Err: "service recovery required"}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Operation(ctx, op.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Err != first.Category().Text() || got.Reason != first.Reason().Text() || got.Public != first {
+			t.Fatalf("carried record after changed string Err = {err:%q reason:%q public:%+v}, want {err:%q reason:%q public:%+v}",
+				got.Err, got.Reason, got.Public, first.Category().Text(), first.Reason().Text(), first)
+		}
+		var meta []byte
+		if err := s.db.QueryRowContext(ctx, `SELECT reason_meta FROM operations WHERE id=?`, op.ID).Scan(&meta); err != nil {
+			t.Fatal(err)
+		}
+		if meta == nil {
+			t.Fatal("string-only Finish dropped reason_meta while carrying prior reason text")
+		}
+	})
+
 	t.Run("rejected settings, protection and transaction rollback leave operation unchanged", func(t *testing.T) {
 		s, _, _ := testStore(t)
 		op, _, err := s.Admit(ctx, Admission{RequestID: "rollback-1", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
@@ -600,6 +694,42 @@ func TestResolveRecoveryPreservesTypedAndLegacyReasons(t *testing.T) {
 		wantRec := reason.RecordOf(reason.Fixed(reason.RecoveryResolved), reason.Fixed(reason.DeployRollout))
 		if got.State != "failed" || got.Err != "recovery resolved by admin" || got.Reason != "deploy failed: service rollout" || got.Public != wantRec {
 			t.Fatalf("got = {state:%q err:%q reason:%q public:%+v}, want %+v", got.State, got.Err, got.Reason, got.Public, wantRec)
+		}
+	})
+
+	t.Run("prior actionable typed reason with advice survives reopen", func(t *testing.T) {
+		s, dir, keyFile := testStore(t)
+		op, _, err := s.Admit(ctx, Admission{RequestID: "rr-actionable-advice", ActorID: "actor", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		actionable := reason.RoleHealthcheck("web", "worker")
+		prior := reason.RecordOf(actionable, actionable)
+		if err := s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Public: prior}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ResolveRecovery(ctx, admin, op.ID, "operator inspected role", reason.Fixed(reason.OperationResolution)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := Open(dir, keyFile, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		got, err := reopened.Operation(ctx, op.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != "failed" || got.Err != actionable.Text() || got.Reason != actionable.Text() || got.Public != prior {
+			t.Fatalf("reopened actionable recovery = {state:%q err:%q reason:%q public:%+v}, want %+v",
+				got.State, got.Err, got.Reason, got.Public, prior)
+		}
+		if got.Public.Reason().Code() != reason.RoleHealthMissing || got.Public.Reason().Advice() != actionable.Advice() {
+			t.Fatalf("reopened code/advice = {%q, %q}, want {%q, %q}",
+				got.Public.Reason().Code(), got.Public.Reason().Advice(), reason.RoleHealthMissing, actionable.Advice())
 		}
 	})
 

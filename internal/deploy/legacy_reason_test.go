@@ -47,6 +47,15 @@ func TestLegacyReasonVocabularyIsFrozen(t *testing.T) {
 		"managed Cloudflare credential does not cover the required account or zones; run kedgr cloudflare connect",
 		"image pull failed",
 		"bound service unavailable",
+		"app web changed since its version was read: it runs sha256:0123456789ab now, not sha256:fedcba987654; deploy it again",
+		"app web role main: no ready, active server matches its placement",
+		"app web keeps its data on server node1; moving it to node2 is not supported. Back up its volumes, remove the app with its volumes, then deploy it on node2 and restore",
+		"retained volume data remains on server node1 and could not be reached",
+		"volume data on node1 is in use; stop what uses it and run the removal again",
+		"service db exited with code 1",
+		"no running container for db/postgres",
+		"network name shared is shared by roles web/main and api/main",
+		"name proj-env-web-main is taken by another project or environment on this server",
 	}
 	for _, s := range positivePublic {
 		if !PublicMessage(s) {

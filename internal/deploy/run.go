@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"regexp"
 	"strings"
 	"time"
 
@@ -35,9 +34,6 @@ const (
 
 // errRunNotDeployed is the refusal of a remove of an app that is not deployed, for a run of one too.
 const errRunNotDeployed = errRemoveNotDeployed
-
-// runTimedOut matches the failure of a run that ran past its time limit.
-var runTimedOut = regexp.MustCompile(`^run timed out after [0-9a-z.]{2,24}$`)
 
 // runEngine is what a run needs of Docker beyond the one-off container calls: removing the container once its output is kept.
 type runEngine interface {

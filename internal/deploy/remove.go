@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"kedgr/internal/api"
 	"os"
-	"regexp"
 	"slices"
 	"sort"
 	"time"
@@ -19,12 +18,6 @@ import (
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
-
-// retainedVolumeMessage is the public refusal text when retained-volume cleanup cannot reach a recorded server.
-var retainedVolumeMessage = regexp.MustCompile(`^retained volume [a-zA-Z0-9][a-zA-Z0-9_.-]{0,127} remains on server [A-Za-z0-9][A-Za-z0-9._-]{0,252} and could not be reached$`)
-
-// retainedVolumeInUseMessage is the public refusal text when a planned owned retained volume stays in use (409).
-var retainedVolumeInUseMessage = regexp.MustCompile(`^volume [a-zA-Z0-9][a-zA-Z0-9_.-]{0,127} on [A-Za-z0-9][A-Za-z0-9._-]{0,252} is in use; stop what uses it and run the removal again$`)
 
 func refuseRetainedVolume(volume, server string) error {
 	if !dockername.Valid(volume) || !resolvedServer.MatchString(server) {

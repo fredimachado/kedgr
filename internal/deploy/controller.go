@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -972,10 +971,6 @@ const (
 	errKeepVersionImage   Refusal = "keep_version applies to an image app"
 	errKeepDigestAlone    Refusal = "keep_digest applies with keep_version"
 )
-
-// keepChangedMessage matches the refusal of a keep_version deploy whose app runs another digest than the client read. It names
-// the app and two shortened digests, so it is public like the fixed refusals.
-var keepChangedMessage = regexp.MustCompile(`^app [a-z0-9][a-z0-9_-]{0,62} changed since its version was read: it runs sha256:[0-9a-f]{12} now, not sha256:[0-9a-f]{12}; deploy it again$`)
 
 // ShortDigest shortens an image digest, with or without its repository, to sha256: and its first 12 hex characters, for a text
 // a person reads. Anything else, such as a tag, is returned as it is.

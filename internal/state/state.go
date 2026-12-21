@@ -808,14 +808,16 @@ func resolveFinishReason(op Operation, o Outcome) (errText, reasonText string, m
 
 	errText, reasonText = o.Err, o.Reason
 	if reasonText == "" && op.Reason != "" {
-		reasonText = op.Reason
-		if !op.Public.IsZero() && (errText == "" || errText == op.Err) {
-			errText = op.Err
+		if !op.Public.IsZero() {
+			errText = op.Public.Category().Text()
+			reasonText = op.Public.Reason().Text()
 			metadata, err = encodeOperationReason(op.Public)
 			if err != nil {
 				return "", "", nil, err
 			}
+			return errText, reasonText, metadata, nil
 		}
+		reasonText = op.Reason
 	}
 	return errText, reasonText, metadata, nil
 }
@@ -986,6 +988,9 @@ func (s *Store) ResolveRecovery(ctx context.Context, actor Actor, id, note strin
 	switch {
 	case op.Reason == "":
 		rec := reason.RecordOf(resolvedCategory, publicReason)
+		if rec.IsZero() || rec.Reason().IsZero() {
+			return errors.New("public reason required")
+		}
 		reasonText = rec.Reason().Text()
 		metadata, err = encodeOperationReason(rec)
 		if err != nil {
@@ -995,6 +1000,15 @@ func (s *Store) ResolveRecovery(ctx context.Context, actor Actor, id, note strin
 		rec := reason.RecordOf(resolvedCategory, op.Public.Reason())
 		reasonText = rec.Reason().Text()
 		metadata, err = encodeOperationReason(rec)
+		if err != nil {
+			return err
+		}
+	case !op.Public.IsZero() && !op.Public.Reason().IsZero():
+		// Preserve the complete existing typed record when its explanation is actionable,
+		// keeping its category, code and advice intact rather than dropping metadata.
+		errText = op.Public.Category().Text()
+		reasonText = op.Public.Reason().Text()
+		metadata, err = encodeOperationReason(op.Public)
 		if err != nil {
 			return err
 		}

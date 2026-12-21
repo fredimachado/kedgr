@@ -32,10 +32,6 @@ type placementFailure struct{ cause error }
 func (e placementFailure) Error() string   { return string(errPlacementCheck) }
 func (e placementFailure) Unwrap() []error { return []error{errPlacementCheck, e.cause} }
 
-// placementMessage is the text of a placement refusal. APP, ROLE and SERVER are manifest identifiers, checked before they
-// go into the text.
-var placementMessage = regexp.MustCompile(`^app [a-z0-9][a-z0-9_-]{0,62}(: server [a-z0-9][a-z0-9_-]{0,62} (has not joined the cluster|has no kedgr\.server label; set it up with kedgr setup)|: a node other than server [a-z0-9][a-z0-9_-]{0,62} carries its kedgr\.server label; remove the label there|( role [a-z0-9][a-z0-9_-]{0,62})?: no ready, active server matches its placement| has data and must name its server in a cluster of several servers)$`)
-
 var placementName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
 // serverLookup names the servers of one node list and finds their Hosts.
@@ -418,12 +414,6 @@ func placementRefusal(r Refusal) bool {
 	s := string(r)
 	return r == errPlacementCheck || placementMessage.MatchString(s) || dataMessage.MatchString(s) || serverMessage.MatchString(s)
 }
-
-// dataMessage is the text of a refusal that keeps an app's data on the server that holds it (S35-12), or that will not
-// use a volume a server's node cannot show to be Kedgr's. Each name follows its own domain, checked before it goes into
-// the text: APP and the proposed server TO are manifest identifiers, FROM and the server of a volume are servers the
-// inventory names (resolvedServer), and VOLUME is a scoped Docker volume name (dockername).
-var dataMessage = regexp.MustCompile(`^app [a-z0-9][a-z0-9_-]{0,62}( keeps its data on server [A-Za-z0-9][A-Za-z0-9._-]{0,252}; moving it to [a-z0-9][a-z0-9_-]{0,62} is not supported\. Back up its volumes, remove the app with its volumes, then deploy it on [a-z0-9][a-z0-9_-]{0,62} and restore|: volume [a-zA-Z0-9][a-zA-Z0-9_.-]{0,127} on server [A-Za-z0-9][A-Za-z0-9._-]{0,252} was not created by Kedgr and may hold (this app's data; Kedgr will not place the app on [a-z0-9][a-z0-9_-]{0,62}|data; Kedgr will not mount it)\. Give the app's volume a new name in the manifest and copy the data into it by hand; see "Copy an unlabelled volume into a Kedgr volume" in the user guide)$`)
 
 // resolvedServer is the grammar of a server name ServerNames gives: a kedgr.server label, a node hostname, or a Swarm
 // node ID or its prefix. serverMessage accepts the same names.
