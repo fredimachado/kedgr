@@ -206,6 +206,7 @@ const (
 	OperationResolution      Code = "operation.resolution"
 	RecoveryResolved         Code = "operation.recovery_resolved"
 	OperationPreflightFailed Code = "operation.preflight_failed"
+	DeployPreflightFailed    Code = "deploy.preflight_failed"
 )
 
 // Parameterised codes. These are not registered in fixedDefinitions, so Fixed
@@ -435,6 +436,7 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: OperationResolution, text: "operation failed: recovery resolution", kind: category, step: true},
 	{code: RecoveryResolved, text: "recovery resolved by admin", kind: category},
 	{code: OperationPreflightFailed, text: "operation preflight failed", kind: category, private: true},
+	{code: DeployPreflightFailed, text: "deployment preflight failed", kind: category},
 }
 
 type paramSpec struct {

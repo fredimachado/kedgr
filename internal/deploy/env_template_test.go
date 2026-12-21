@@ -12,6 +12,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -77,13 +78,13 @@ func TestAMissingTemplateSecretStopsTheDeployBeforeAnyChange(t *testing.T) {
 	req := Request{DeployRequest: api.DeployRequest{RequestID: "missing", App: "web", Version: "sha256:" + strings.Repeat("b", 64), Manifest: templateManifest()}}
 	want := "secret POSTGRES_PASSWORD is not set"
 	_, err := c.Plan(context.Background(), Actor{ID: "admin", Admin: true}, req)
-	var r Refusal
-	if !errors.As(err, &r) || string(r) != want || !PublicMessage(want) {
+	r, ok := reason.From(err)
+	if !ok || r.Text() != want || !PublicMessage(want) {
 		t.Fatalf("plan: %v", err)
 	}
 	op := runBound(t, s, c, req)
-	if op.State != "failed" || op.Err != want {
-		t.Fatalf("deploy: %s %q", op.State, op.Err)
+	if op.State != "failed" || op.Err != want || op.Reason != want {
+		t.Fatalf("deploy: %s %q %q", op.State, op.Err, op.Reason)
 	}
 	if n := len(f.createdSpecs()); n != 0 {
 		t.Fatalf("%d services created", n)
@@ -108,8 +109,13 @@ func TestAStoreFailureIsNotAMissingSecret(t *testing.T) {
 	if err == nil || errors.As(err, &r) {
 		t.Fatalf("a failing store gave %v", err)
 	}
+	if got, ok := reason.From(err); ok {
+		t.Fatalf("a failing store gave public reason %+v", got)
+	}
 	if _, err = c.resolveEnv(ctx, manifest.Env{Template: map[string]string{"X": "${PRESENT}"}}); err == nil || errors.As(err, &r) {
 		t.Fatalf("resolveEnv with a failing store gave %v", err)
+	} else if got, ok := reason.From(err); ok {
+		t.Fatalf("resolveEnv with a failing store gave public reason %+v", got)
 	}
 }
 
@@ -174,8 +180,7 @@ func TestComposeEnvFileGivesTheFilledTemplate(t *testing.T) {
 	app.Env.Template = map[string]string{"DATABASE_URL": "x${ABSENT}"}
 	m.Apps["db"] = app
 	_, err = c.stageCompose(context.Background(), t.TempDir(), composeReq("tpl2", composeFileOne, m))
-	var r Refusal
-	if !errors.As(err, &r) || string(r) != "secret ABSENT is not set" {
+	if r, ok := reason.From(err); !ok || r != reason.MissingSecret("ABSENT") {
 		t.Fatalf("missing secret: %v", err)
 	}
 }

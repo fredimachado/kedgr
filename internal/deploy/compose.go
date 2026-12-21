@@ -26,6 +26,7 @@ import (
 	"kedgr/internal/fsretry"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -181,6 +182,9 @@ func (c *Controller) stageCompose(ctx context.Context, dir string, req Request) 
 	}
 	vars, err := c.resolveEnv(ctx, app.Env)
 	if err != nil {
+		if r, ok := reason.From(err); ok {
+			return "", r
+		}
 		var r Refusal
 		if errors.As(err, &r) {
 			return "", r
@@ -1121,6 +1125,9 @@ func (c *Controller) runComposeRestart(ctx context.Context, m manifest.Manifest,
 
 // failedWith records err as the failure text. Refusals keep their text; anything else gets a generic message.
 func failedWith(step failureStep, err error) state.Outcome {
+	if r, ok := reason.From(err); ok {
+		return failureAt(step, r)
+	}
 	var r Refusal
 	if errors.As(err, &r) {
 		return failedAt(step, string(r))

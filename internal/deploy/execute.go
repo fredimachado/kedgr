@@ -165,25 +165,23 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 		outcome = c.runCompose(ctx, op, actor, req, rollback)
 		return
 	}
-	outcome = failedAt(stepDeployPlan, outcome.Err)
 	checkCtx, stopCheck := interruptible(ctx)
 	p, err := c.plan(checkCtx, actor, req)
 	stopCheck()
 	if err != nil {
 		c.recordPreflight(ctx, op.ID, "deployment plan", err)
-		if public, ok := reason.From(err); ok {
-			outcome = failureAt(stepDeployPlan, public)
-			return
-		}
 		if req.Adopt {
 			applyAdoptionRefusal(&outcome, stepDeployPlan, err)
 			return
 		}
-		// A secret the app reads but the agent does not hold is named, so the operator knows what to set.
+		// Unmigrated planning refusals (network names, placement, role mode) stay on the
+		// transitional path until parts 2–3 convert their producers.
 		var refusal Refusal
-		if errors.As(err, &refusal) && (secretMessage.MatchString(string(refusal)) || networkNameMessage.MatchString(string(refusal)) || placementRefusal(refusal) || modeRefusal(err) != "") {
-			outcome.Err = string(refusal)
+		if errors.As(err, &refusal) && (networkNameMessage.MatchString(string(refusal)) || placementRefusal(refusal) || modeRefusal(err) != "") {
+			outcome = failedAt(stepDeployPlan, string(refusal))
+			return
 		}
+		outcome = failureAt(stepDeployPlan, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		return
 	}
 	if c.Reserve != nil {

@@ -7,39 +7,39 @@ import (
 	"sort"
 
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
 // workloadSecret reads the value of a secret that an app's variables use, from env.secret or from a template. A secret that
-// is not stored, or that holds a registry password, is a Refusal that names it. Any other failure of the store, such as an
-// I/O error or a value sealed with another key, is a plain error: it is not a missing secret.
+// is not stored, or that holds a registry password or managed Cloudflare credential, returns a typed public reason naming it.
+// Any other failure of the store, such as an I/O error or a value sealed with another key, is a plain error: it is not a missing secret.
 func (c *Controller) workloadSecret(ctx context.Context, name string) ([]byte, error) {
 	if c.Store == nil {
 		return nil, errors.New("workload secret unavailable")
 	}
 	info, value, err := c.Store.Secret(ctx, name)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, Refusal("secret " + name + " is not set")
+		return nil, reason.MissingSecret(name)
 	}
 	var cf state.CloudflareSecretError
 	if errors.As(err, &cf) {
-		return nil, Refusal("secret " + name + " is a managed Cloudflare credential, not a workload secret")
+		return nil, reason.ManagedCredential(name)
 	}
 	if err != nil {
 		return nil, errors.New("workload secret unavailable")
 	}
 	if info.Registry != "" {
-		return nil, Refusal("secret " + name + " is a registry password, not a workload secret")
+		return nil, reason.RegistryPassword(name)
 	}
 	return value, nil
 }
 
 // resolveEnv is the variables an app's containers get: the one place that fills in an app's env. A secret it cannot get is
-// the Refusal workloadSecret gives; anything else is a plain error.
+// the typed refusal workloadSecret gives; anything else is a plain error.
 func (c *Controller) resolveEnv(ctx context.Context, env manifest.Env) ([]manifest.EnvVar, error) {
 	vars, err := env.Resolve(func(name string) ([]byte, error) { return c.workloadSecret(ctx, name) })
-	var r Refusal
-	if errors.As(err, &r) {
+	if r, ok := reason.From(err); ok {
 		return nil, r
 	}
 	return vars, err

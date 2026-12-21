@@ -12,6 +12,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 	"os"
 	"path/filepath"
@@ -834,7 +835,7 @@ func TestComposeStageWritesEnvironmentAndRegistryAuth(t *testing.T) {
 	}
 	// A missing secret stops the deploy with a refusal that names it.
 	m.Apps["db"] = manifest.App{Kind: "compose", File: "compose.yaml", Env: manifest.Env{Secret: []manifest.SecretVar{{Var: "ABSENT", Secret: "ABSENT"}}}}
-	if _, err = c.stageCompose(ctx, t.TempDir(), composeReq("missing", composeFileOne, m)); !errors.Is(err, Refusal("secret ABSENT is not set")) {
+	if _, err = c.stageCompose(ctx, t.TempDir(), composeReq("missing", composeFileOne, m)); !errors.Is(err, reason.MissingSecret("ABSENT")) {
 		t.Fatalf("missing secret: %v", err)
 	}
 }
