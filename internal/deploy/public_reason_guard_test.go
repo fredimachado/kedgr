@@ -1822,13 +1822,13 @@ func evidenceOwnershipSpec(t *testing.T, reasonScope, deployScope *types.Scope, 
 		deployScope.Lookup("commandReason"):             "deploy.commandReason",
 	}
 	allowed := map[string]map[string]bool{
-		"reason.NewRedactor":                {"kedgr/internal/deploy.Controller.unboundedRedactor": true},
+		"reason.NewRedactor":                {"kedgr/internal/deploy.Controller.inventoryRedactors": true},
 		"reason.CaptureTaskExcerpt":         {"kedgr/internal/deploy.taskExcerptCapturer.capture": true},
 		"reason.CaptureCommandExcerpt":      {"kedgr/internal/deploy.Controller.captureCommandTail": true},
 		"reason.CommandRefusal":             {"kedgr/internal/deploy.commandReason": true},
 		"Controller.captureTaskExcerpt":     {},
 		"taskExcerptCapturer.capture":       {"kedgr/internal/deploy.Controller.captureTaskExcerpt": true, "kedgr/internal/deploy.Controller.captureRole": true},
-		"Controller.newTaskExcerptCapturer": {"kedgr/internal/deploy.Controller.captureTaskExcerpt": true, "kedgr/internal/deploy.Controller.captureRollout": true},
+		"Controller.newTaskExcerptCapturer": {"kedgr/internal/deploy.Controller.captureTaskExcerpt": true},
 		"Controller.captureRole":            {"kedgr/internal/deploy.Controller.captureRollout": true},
 		"Controller.captureCommandTail":     {"kedgr/internal/deploy.Controller.lastLines": true},
 		"Controller.lastLines":              {"kedgr/internal/deploy.Controller.jobOutput": true, "kedgr/internal/deploy.Controller.runImageCommand": true, "kedgr/internal/deploy.Controller.runComposeCommand": true},
@@ -1838,13 +1838,13 @@ func evidenceOwnershipSpec(t *testing.T, reasonScope, deployScope *types.Scope, 
 		"deploy.commandReason":              {"kedgr/internal/deploy.Controller.runRestoreCommand": true},
 	}
 	replacements := map[string]string{
-		"reason.NewRedactor":                "deploy.Controller.unboundedRedactor",
+		"reason.NewRedactor":                "deploy.Controller.inventoryRedactors",
 		"reason.CaptureTaskExcerpt":         "deploy.taskExcerptCapturer.capture",
 		"reason.CaptureCommandExcerpt":      "deploy.Controller.captureCommandTail",
 		"reason.CommandRefusal":             "deploy.commandReason",
 		"Controller.captureTaskExcerpt":     "reviewed task capture in diagnostics.go",
 		"taskExcerptCapturer.capture":       "reviewed task capture in diagnostics.go",
-		"Controller.newTaskExcerptCapturer": "deploy.Controller.captureTaskExcerpt or deploy.Controller.captureRollout",
+		"Controller.newTaskExcerptCapturer": "deploy.Controller.captureTaskExcerpt",
 		"Controller.captureRole":            "deploy.Controller.captureRollout",
 		"Controller.captureCommandTail":     "deploy.Controller.lastLines",
 		"Controller.lastLines":              "reviewed command capture in jobrun.go",
@@ -2677,14 +2677,14 @@ func runExternalEvidenceBypassFixtures(t *testing.T, loaded map[string]*packages
 			name: "unauthorized NewRedactor call with identity function",
 			src:  "package bypass\nimport \"kedgr/internal/reason\"\nfunc bad() reason.Redactor { return reason.NewRedactor(func(s string) string { return s }) }\n",
 			want: []expectedFinding{
-				{file: "fixture.go", line: 3, subject: "reason.NewRedactor", kind: findingUnauthorizedRef, replacement: "deploy.Controller.unboundedRedactor"},
+				{file: "fixture.go", line: 3, subject: "reason.NewRedactor", kind: findingUnauthorizedRef, replacement: "deploy.Controller.inventoryRedactors"},
 			},
 		},
 		{
 			name: "function value for NewRedactor",
 			src:  "package bypass\nimport \"kedgr/internal/reason\"\nvar mk = reason.NewRedactor\n",
 			want: []expectedFinding{
-				{file: "fixture.go", line: 3, subject: "reason.NewRedactor", kind: findingUnauthorizedRef, replacement: "deploy.Controller.unboundedRedactor"},
+				{file: "fixture.go", line: 3, subject: "reason.NewRedactor", kind: findingUnauthorizedRef, replacement: "deploy.Controller.inventoryRedactors"},
 				{file: "fixture.go", line: 3, subject: "reason.NewRedactor", kind: findingValueUse, replacement: "call reason.NewRedactor(...) directly without binding or passing as a value"},
 			},
 		},
@@ -2808,7 +2808,7 @@ func runDeployAdapterFixtures(t *testing.T, loaded map[string]*packages.Package,
 		{
 			name: "unauthorized deploy caller builds identity Redactor via NewRedactor",
 			src:  "package deploy\nimport \"kedgr/internal/reason\"\nfunc rogueRedactor() reason.Redactor {\n\treturn reason.NewRedactor(func(s string) string { return s })\n}\n",
-			want: expectedFinding{file: "fixture.go", line: 4, subject: "reason.NewRedactor", kind: findingUnauthorizedRef, replacement: "deploy.Controller.unboundedRedactor"},
+			want: expectedFinding{file: "fixture.go", line: 4, subject: "reason.NewRedactor", kind: findingUnauthorizedRef, replacement: "deploy.Controller.inventoryRedactors"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2978,9 +2978,9 @@ func runBackupAndCommandRefusalFixtures(t *testing.T, loaded map[string]*package
 			want:        expectedFinding{file: "fixture.go", line: 10, subject: "reason.CaptureTaskExcerpt", kind: findingParenCallee, replacement: "call reason.CaptureTaskExcerpt(...) directly without parentheses"},
 		},
 		{
-			name:        "unboundedRedactor parenthesizes reason.NewRedactor callee",
-			replaceDecl: "kedgr/internal/deploy.Controller.unboundedRedactor",
-			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) unboundedRedactor(ctx context.Context) reason.Redactor {\n\treturn (reason.NewRedactor)(func(s string) string { return s })\n}\n",
+			name:        "inventoryRedactors parenthesizes reason.NewRedactor callee",
+			replaceDecl: "kedgr/internal/deploy.Controller.inventoryRedactors",
+			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) inventoryRedactors(ctx context.Context) (reason.Redactor, func(string) string) {\n\treturn (reason.NewRedactor)(func(s string) string { return s }), func(s string) string { return s }\n}\n",
 			want:        expectedFinding{file: "fixture.go", line: 7, subject: "reason.NewRedactor", kind: findingParenCallee, replacement: "call reason.NewRedactor(...) directly without parentheses"},
 		},
 	} {

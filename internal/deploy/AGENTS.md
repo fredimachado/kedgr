@@ -36,9 +36,10 @@
   `deploy.OperationEvent` carry `reason.Record` as their sole failure payload;
   never copy raw error text into public reasons (#527, #741).
 - Evidence construction has single reviewed owners: `reason.NewRedactor` is
-  referenced only by `Controller.unboundedRedactor` (which builds the
-  complete-inventory `reason.Redactor` whose `Redact` method is the only
-  constructor of `reason.Redacted`), `reason.CaptureTaskExcerpt` only by
+  referenced only by `Controller.inventoryRedactors` (which reads the complete
+  managed secret inventory once and builds both the unbounded `reason.Redactor`
+  whose `Redact` method is the only constructor of `reason.Redacted` and the
+  64 KiB diagnostic redactor), `reason.CaptureTaskExcerpt` only by
   `taskExcerptCapturer.capture`, `reason.CaptureCommandExcerpt` only by
   `Controller.captureCommandTail` (called through `Controller.lastLines`),
   and `reason.CommandRefusal` only by `commandReason` with `jobs.Outcome.Refusal`

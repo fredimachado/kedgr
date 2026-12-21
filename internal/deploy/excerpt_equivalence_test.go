@@ -92,8 +92,9 @@ func TestCommandTailAndTaskExcerptEquivalence(t *testing.T) {
 		t.Fatalf("redactionValues: %v", err)
 	}
 
-	// Build a tail that crosses diagnosticLogBytes right inside a 3-byte UTF-8 rune ("€" = E2 82 AC).
-	runeBoundaryTail := "first-partial-line\n" + strings.Repeat("a", diagnosticLogBytes-1) + "€€" + strings.Repeat("b", 10)
+	// Build a tail that crosses diagnosticLogBytes right inside a 3-byte UTF-8 rune ("€" = E2 82 AC):
+	// after dropping the leading partial line, len is diagnosticLogBytes+2 so start=2 lands on 0xAC.
+	runeBoundaryTail := "first-partial-line\n" + "€" + strings.Repeat("b", diagnosticLogBytes-1)
 	// Build a tail with more than diagnosticLogLines lines.
 	var manyLines strings.Builder
 	for i := range diagnosticLogLines + 25 {
@@ -113,7 +114,7 @@ func TestCommandTailAndTaskExcerptEquivalence(t *testing.T) {
 		{"empty", true, ""},
 		{"blank lines only", true, "\n\r\n\n"},
 		{"short multiline with literal and escaped secrets", true, "ok\nfail " + secretVal + ` and s3cr\"et\\caf\u00e9` + "\r\n"},
-		{"full tail drops leading partial line", true, "partial-prefix\n" + strings.Repeat("m", diagnosticLogBytes) + "\nlast-line\n"},
+		{"full tail drops leading partial line", true, strings.Repeat("p", diagnosticLogBytes-5) + "\nlast-line\n"},
 		{"full tail without newline keeps single line", true, strings.Repeat("k", diagnosticLogBytes+40)},
 		{"more than diagnosticLogLines", true, manyLines.String()},
 		{"byte bound rune-start cut", true, runeBoundaryTail},

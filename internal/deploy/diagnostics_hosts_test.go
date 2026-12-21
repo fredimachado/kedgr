@@ -3,8 +3,10 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -294,4 +296,117 @@ func TestDiagnosticsNameTheServerOfATaskWithoutAContainer(t *testing.T) {
 	if got := hosts.b.callList() + hosts.a.callList(); got != "" {
 		t.Errorf("a server was asked: %q", got)
 	}
+}
+
+type countingInventoryStore struct {
+	*state.Store
+	reads      atomic.Int32
+	failOnRead int32
+}
+
+func (s *countingInventoryStore) Secrets(ctx context.Context) ([]state.SecretInfo, error) {
+	n := s.reads.Add(1)
+	if s.failOnRead > 0 && n == s.failOnRead {
+		return nil, errors.New("simulated inventory read failure")
+	}
+	return s.Store.Secrets(ctx)
+}
+
+type secretDiagServer struct {
+	*serverHost
+	logLine string
+}
+
+func (h secretDiagServer) DiagnoseContainer(_ context.Context, id string) (engine.ContainerDiagnosis, error) {
+	h.log("diagnose %s", id)
+	return engine.ContainerDiagnosis{State: "exited", ExitCode: 1}, nil
+}
+
+func (h secretDiagServer) LogTail(_ context.Context, id string, _, _ int) (string, bool, error) {
+	h.log("tail %s", id)
+	return h.logLine, false, nil
+}
+
+// TestCaptureRolloutReadsSecretInventoryOnce verifies that captureRollout reads the
+// secret inventory once and derives both excerpt and diagnostic redaction (and readiness)
+// from the same matcher, so a later inventory failure cannot split them.
+func TestCaptureRolloutReadsSecretInventoryOnce(t *testing.T) {
+	ctx := context.Background()
+	const canary = "ROLLOUT-SECRET-9f31"
+	s := openStore(t)
+	if err := s.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "API_SECRET"}, []byte(canary)); err != nil {
+		t.Fatalf("PutSecret: %v", err)
+	}
+	gen := map[string]string{"kedgr.operation": "op1"}
+	task := engine.ServiceTask{
+		ID:          "t-b",
+		ServiceID:   "id",
+		NodeID:      "n2",
+		ContainerID: "c-b",
+		State:       "failed",
+		Err:         "err " + canary,
+		Labels:      gen,
+	}
+	makeHosts := func() withB {
+		return withB{
+			diagServers{a: diagServer{&serverHost{name: "a"}}},
+			secretDiagServer{serverHost: &serverHost{name: "b"}, logLine: "boom " + canary + "\n"},
+		}
+	}
+
+	t.Run("second inventory read fails", func(t *testing.T) {
+		counting := &countingInventoryStore{Store: s, failOnRead: 2}
+		c := &Controller{
+			Store:           s,
+			secretInventory: counting,
+			Environment:     "stage",
+			Hosts:           makeHosts(),
+			Engine:          taskCluster{tasks: []engine.ServiceTask{task}},
+		}
+		out, _ := c.captureRollout(ctx, "op1", []roleWork{{intent: state.Intent{Role: "web", Name: "app-web", ServiceID: "id"}}})
+		if got := counting.reads.Load(); got != 1 {
+			t.Fatalf("inventory read count = %d, want 1", got)
+		}
+		if len(out) != 1 {
+			t.Fatalf("captured %d diagnostics, want 1", len(out))
+		}
+		d := out[0]
+		if d.Logs != "boom [redacted]\n" {
+			t.Fatalf("diagnostic Logs = %q, want %q", d.Logs, "boom [redacted]\n")
+		}
+		if d.Error != "err [redacted]" {
+			t.Fatalf("diagnostic Error = %q, want %q", d.Error, "err [redacted]")
+		}
+		if d.excerpt.Text() != "err [redacted]" {
+			t.Fatalf("task excerpt = %q, want %q", d.excerpt.Text(), "err [redacted]")
+		}
+		if slices.Contains(d.notes, errLogsUnavailable) {
+			t.Fatalf("unexpected %q note: %v", errLogsUnavailable, d.notes)
+		}
+	})
+
+	t.Run("first inventory read fails", func(t *testing.T) {
+		counting := &countingInventoryStore{Store: s, failOnRead: 1}
+		c := &Controller{
+			Store:           s,
+			secretInventory: counting,
+			Environment:     "stage",
+			Hosts:           makeHosts(),
+			Engine:          taskCluster{tasks: []engine.ServiceTask{task}},
+		}
+		out, _ := c.captureRollout(ctx, "op1", []roleWork{{intent: state.Intent{Role: "web", Name: "app-web", ServiceID: "id"}}})
+		if got := counting.reads.Load(); got != 1 {
+			t.Fatalf("inventory read count = %d, want 1", got)
+		}
+		if len(out) != 1 {
+			t.Fatalf("captured %d diagnostics, want 1", len(out))
+		}
+		d := out[0]
+		if d.Logs != "" || d.Error != "" || !d.excerpt.IsZero() {
+			t.Fatalf("unreadable inventory kept text: Logs=%q Error=%q excerpt=%q", d.Logs, d.Error, d.excerpt.Text())
+		}
+		if !slices.Contains(d.notes, errLogsUnavailable) {
+			t.Fatalf("unreadable inventory missing %q note: %v", errLogsUnavailable, d.notes)
+		}
+	})
 }

@@ -88,33 +88,39 @@ func (c *Controller) Redactor(ctx context.Context) (func(string) string, bool) {
 	return c.redactor(ctx)
 }
 
-// redactor returns a function that replaces every managed secret value in its argument and bounds the result to
-// 64 KiB. It reports false when the secrets cannot be read: nothing that might hold one is stored then.
-func (c *Controller) redactor(ctx context.Context) (func(string) string, bool) {
-	if c.Store == nil {
-		return nil, false
+// inventoryRedactors acquires the complete managed secret inventory once and builds both
+// redactors from the same matcher: the unbounded reason.Redactor for typed excerpts and
+// the 64 KiB-bounded diagnostic output redactor. When the secrets cannot be read, it
+// returns a zero reason.Redactor and a diagnostic redactor that discards all text.
+func (c *Controller) inventoryRedactors(ctx context.Context) (reason.Redactor, func(string) string) {
+	if c.inventoryStore() == nil {
+		return reason.Redactor{}, func(string) string { return "" }
 	}
 	secrets, err := c.redactionValues(ctx)
 	if err != nil {
-		return nil, false
+		return reason.Redactor{}, func(string) string { return "" }
 	}
 	matcher := newSecretMatcher(secrets)
-	return func(s string) string { return matcher.redactOutput([]byte(s)) }, true
+	return reason.NewRedactor(func(s string) string { return matcher.redactAll([]byte(s)) }),
+		func(s string) string { return matcher.redactOutput([]byte(s)) }
+}
+
+// redactor returns a function that replaces every managed secret value in its argument and bounds the result to
+// 64 KiB. It reports false when the secrets cannot be read: nothing that might hold one is stored then.
+func (c *Controller) redactor(ctx context.Context) (func(string) string, bool) {
+	ex, diag := c.inventoryRedactors(ctx)
+	if !ex.Ready() {
+		return nil, false
+	}
+	return diag, true
 }
 
 // unboundedRedactor returns a Redactor that replaces every managed secret value (literal, JSON-escaped, or
 // Go-escaped) without prefix truncation, so capture adapters can drop leading partial lines and apply their
 // own tail or excerpt bound. It returns a zero Redactor when the secrets cannot be read.
 func (c *Controller) unboundedRedactor(ctx context.Context) reason.Redactor {
-	if c.Store == nil {
-		return reason.Redactor{}
-	}
-	secrets, err := c.redactionValues(ctx)
-	if err != nil {
-		return reason.Redactor{}
-	}
-	matcher := newSecretMatcher(secrets)
-	return reason.NewRedactor(func(s string) string { return matcher.redactAll([]byte(s)) })
+	ex, _ := c.inventoryRedactors(ctx)
+	return ex
 }
 
 func addNote(d *Diagnostic, note string) {
@@ -292,11 +298,8 @@ func (c *Controller) captureTaskExcerpt(ctx context.Context, task engine.Service
 // A task that runs healthy needs none. Each Docker call has a short timeout, and a piece that cannot be read is recorded
 // as a capture note. The role set records uptime roles with full replica coverage at capture time.
 func (c *Controller) captureRollout(ctx context.Context, opID string, work []roleWork) ([]rolloutDiagnostic, map[string]bool) {
-	capturer := c.newTaskExcerptCapturer(ctx)
-	redact, ok := c.redactor(ctx)
-	if !ok {
-		redact = func(string) string { return "" }
-	}
+	redactor, redact := c.inventoryRedactors(ctx)
+	capturer := taskExcerptCapturer{redactor: redactor}
 	hostOf := c.taskDiagnosticHosts()
 	var out []rolloutDiagnostic
 	ready := make(map[string]bool)

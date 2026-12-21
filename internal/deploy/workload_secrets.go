@@ -45,18 +45,38 @@ func (c *Controller) resolveEnv(ctx context.Context, env manifest.Env) ([]manife
 	return vars, err
 }
 
+type secretInventoryStore interface {
+	Secrets(context.Context) ([]state.SecretInfo, error)
+	CloudflareSecret(context.Context, string) (state.SecretInfo, []byte, error)
+	History(context.Context, string) ([]state.Release, error)
+}
+
+func (c *Controller) inventoryStore() secretInventoryStore {
+	if c.secretInventory != nil {
+		return c.secretInventory
+	}
+	if c.Store == nil {
+		return nil
+	}
+	return c.Store
+}
+
 // redactionValues are the values no output may show: every stored secret, and the filled value of every template of every
 // stored release, because a template's value is a secret as a whole. They come longest first, so a filled value is replaced
 // whole before the secrets inside it are. A template whose secrets are not all stored never ran, so it adds nothing.
 func (c *Controller) redactionValues(ctx context.Context) ([][]byte, error) {
-	infos, err := c.Store.Secrets(ctx)
+	store := c.inventoryStore()
+	if store == nil {
+		return nil, errors.New("state unavailable")
+	}
+	infos, err := store.Secrets(ctx)
 	if err != nil {
 		return nil, err
 	}
 	stored := map[string][]byte{}
 	var values [][]byte
 	for _, info := range infos {
-		_, value, e := c.Store.CloudflareSecret(ctx, info.Name)
+		_, value, e := store.CloudflareSecret(ctx, info.Name)
 		if e != nil {
 			return nil, e
 		}
@@ -69,7 +89,7 @@ func (c *Controller) redactionValues(ctx context.Context) ([][]byte, error) {
 		}
 		return nil, errors.New("not stored")
 	}
-	history, err := c.Store.History(ctx, "")
+	history, err := store.History(ctx, "")
 	if err != nil {
 		return nil, err
 	}

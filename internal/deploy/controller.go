@@ -226,6 +226,8 @@ type Controller struct {
 	barrierWrite func(context.Context, string, state.Intent) error
 	// planHook lets tests inject a planning error before preflight classification.
 	planHook func(context.Context, Request) error
+	// secretInventory overrides Store for secret inventory reads in tests.
+	secretInventory secretInventoryStore
 	// outsidePause is the wait between two tries of the outside check. Zero is the default; tests shorten it.
 	outsidePause time.Duration
 }
