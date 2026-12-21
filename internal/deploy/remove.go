@@ -252,8 +252,7 @@ func (b removalBlocker) event() json.RawMessage {
 	if !b.typed.IsZero() {
 		return reasonEvent(b.typed)
 	}
-	data, _ := json.Marshal(api.ReasonEvent{Reason: string(b.legacy)})
-	return data
+	return marshalReasonEvent(string(b.legacy))
 }
 
 func (b removalBlocker) outcome(step failureStep, fallback reason.Reason) state.Outcome {

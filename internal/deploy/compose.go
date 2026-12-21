@@ -1150,7 +1150,11 @@ func failedWith(step failureStep, err error) state.Outcome {
 
 // reasonEvent is the public event data for one typed blocker.
 func reasonEvent(r reason.Reason) json.RawMessage {
-	b, _ := json.Marshal(api.ReasonEvent{Reason: r.Text()}) //nolint:errcheck // A string-only map always marshals as JSON.
+	return marshalReasonEvent(r.Text())
+}
+
+func marshalReasonEvent(text string) json.RawMessage {
+	b, _ := json.Marshal(api.ReasonEvent{Reason: text}) //nolint:errcheck // A string-only struct always marshals as JSON.
 	return b
 }
 
