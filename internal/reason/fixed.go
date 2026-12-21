@@ -5,7 +5,11 @@ const (
 	OperationFailed Code = "operation.failed"
 
 	// Actionable fixed refusals.
-	ReleaseRetired Code = "rollback.release_retired"
+	ReleaseRetired         Code = "rollback.release_retired"
+	ImageResolutionDenied  Code = "registry.image_resolution_denied"
+	ImageResolutionMissing Code = "registry.image_resolution_missing"
+	ImageResolutionTimeout Code = "registry.image_resolution_timeout"
+	ImageResolutionFailed  Code = "registry.image_resolution_failed"
 
 	// Failure step explanations (one stable code per deploy.failureStep).
 	DeployVersion            Code = "deploy.version"
@@ -232,6 +236,10 @@ var fixedDefinitions = [...]fixedSpec{
 		advice: "choose a release from kedgr history",
 		kind:   actionable,
 	},
+	{code: ImageResolutionDenied, text: "image resolution failed: registry refused the credentials", kind: actionable},
+	{code: ImageResolutionMissing, text: "image resolution failed: image tag not found", kind: actionable},
+	{code: ImageResolutionTimeout, text: "image resolution failed: timeout", kind: actionable},
+	{code: ImageResolutionFailed, text: "image resolution failed: check failed", kind: actionable},
 
 	{code: DeployVersion, text: "deploy failed before the rollout: version selection", kind: category, step: true},
 	{code: DeployStateful, text: "deploy failed before the rollout: stateful designation", kind: category, step: true},

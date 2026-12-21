@@ -32,6 +32,10 @@ type expectedFixedSpec struct {
 var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"operation.failed", "operation failed", "", false},
 	{"rollback.release_retired", "rollback release is outside retained history; choose a release from kedgr history", "choose a release from kedgr history", true},
+	{"registry.image_resolution_denied", "image resolution failed: registry refused the credentials", "", true},
+	{"registry.image_resolution_missing", "image resolution failed: image tag not found", "", true},
+	{"registry.image_resolution_timeout", "image resolution failed: timeout", "", true},
+	{"registry.image_resolution_failed", "image resolution failed: check failed", "", true},
 
 	{"deploy.version", "deploy failed before the rollout: version selection", "", false},
 	{"deploy.stateful", "deploy failed before the rollout: stateful designation", "", false},

@@ -127,7 +127,7 @@ var legacyFailureCallBaseline = map[string]int{
 	"compose_ingress.go": 1,
 	"controller.go":      3,
 	"destroy.go":         7,
-	"execute.go":         7,
+	"execute.go":         6,
 	"execute_phases.go":  44,
 	"handoff.go":         14,
 	"ingress_ops.go":     5,

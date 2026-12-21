@@ -8,8 +8,11 @@ import (
 	"time"
 
 	"github.com/distribution/reference"
+	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
+	"kedgr/internal/registrycheck"
 	"kedgr/internal/state"
 )
 
@@ -17,10 +20,22 @@ type preflightFailure struct {
 	check    string
 	category string
 	err      error
+	cause    error
 }
 
 func (e *preflightFailure) Error() string { return e.err.Error() }
 func (e *preflightFailure) Unwrap() error { return e.err }
+
+func resolutionFailure(check string, cause error) *preflightFailure {
+	classification := registrycheck.ClassifyResolution(cause)
+	public := classification.Reason()
+	return &preflightFailure{
+		check:    check,
+		category: classification.Category(),
+		err:      api.OperationFailure(public.Text(), public),
+		cause:    cause,
+	}
+}
 
 func preflightCheck(check string, err error) error {
 	var failure *preflightFailure
@@ -156,9 +171,9 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 	stopCheck()
 	if err != nil {
 		c.recordPreflight(ctx, op.ID, "deployment plan", err)
-		var failure *preflightFailure
-		if errors.As(err, &failure) && failure.check == "deployment image resolution" {
-			outcome = failedAt(stepDeployPlan, failure.Error())
+		if public, ok := reason.From(err); ok {
+			outcome = failureAt(stepDeployPlan, public)
+			return
 		}
 		if req.Adopt {
 			applyAdoptionRefusal(&outcome, stepDeployPlan, err)

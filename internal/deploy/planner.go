@@ -17,7 +17,6 @@ import (
 	"kedgr/internal/dockername"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
-	"kedgr/internal/registrycheck"
 )
 
 // resolveImageTimeout bounds a registry tag lookup inside the agent. Dry-run and approval
@@ -192,8 +191,7 @@ func (c *Controller) prepare(ctx context.Context, req Request, image string) (re
 		d, err := h.ResolveImage(resolveCtx, image, auth)
 		stopResolve()
 		if err != nil {
-			category := registrycheck.ResolutionCategory(err)
-			return Plan{}, &preflightFailure{check: check, category: category, err: api.OperationFailure("image resolution failed: "+category, nil)}
+			return Plan{}, resolutionFailure(check, err)
 		}
 		pinned, err := reference.WithDigest(reference.TrimNamed(named), digest.Digest(d))
 		if err != nil {
