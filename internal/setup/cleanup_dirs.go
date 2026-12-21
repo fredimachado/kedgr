@@ -27,7 +27,21 @@ func environmentDirs(id scope.ID, stateDir, keyFile string) []string {
 	return dirs
 }
 
-var errRemoveEnvironmentDirs = errors.New("could not remove the environment's empty directories: run kedgr migrate --cleanup again")
+var errRemoveEnvironmentDirsCleanup = errors.New("could not remove the environment's empty directories: run kedgr migrate --cleanup again")
+var errRemoveEnvironmentDirsPurge = errors.New("could not remove the environment's empty directories: retry kedgr setup --remove --purge")
+
+// removeEnvironmentDirsFailure names the retry for the command that owns this removal.
+func removeEnvironmentDirsFailure(s *Session) error {
+	if s.removal != nil {
+		if _, cleanup := s.removal.Origin.(cleanupRemoval); cleanup {
+			return errRemoveEnvironmentDirsCleanup
+		}
+	}
+	if _, cleanup := s.origin.(cleanupRemoval); cleanup {
+		return errRemoveEnvironmentDirsCleanup
+	}
+	return errRemoveEnvironmentDirsPurge
+}
 
 func removeEnvironmentDirsStep(ctx context.Context, s *Session) (string, string, error) {
 	if err := cleanupReady(s); err != nil {
@@ -62,9 +76,10 @@ done
 	if errors.As(err, &transport) {
 		return "", "", err
 	}
+	fail := removeEnvironmentDirsFailure(s)
 	results := strings.Split(out, "\n")
 	if err != nil || len(results) != len(dirs) {
-		return "", "", errRemoveEnvironmentDirs
+		return "", "", fail
 	}
 
 	var removed, kept []string
@@ -79,7 +94,7 @@ done
 		case "busy":
 			kept = append(kept, "kept "+dir+" because it could not be removed")
 		default:
-			return "", "", errRemoveEnvironmentDirs
+			return "", "", fail
 		}
 	}
 	if len(removed) > 0 {

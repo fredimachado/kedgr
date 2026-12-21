@@ -12,8 +12,9 @@ import (
 )
 
 // RemovalSteps verifies, unhosts and cleans up the selected environment.
+// With purge, it also removes the managed environment directories when they are empty.
 func RemovalSteps(purge bool) []Step {
-	return []Step{
+	steps := []Step{
 		{"connect", connectStep},
 		{"check", func(ctx context.Context, s *Session) (string, string, error) {
 			s.origin = ordinaryRemoval{}
@@ -22,9 +23,14 @@ func RemovalSteps(purge bool) []Step {
 		{"config", stageRemoval},
 		{"service", activateRemoval},
 		{"state", removeStateStep},
-		{"network", removeNetworkStep},
-		{"cli_config", removeCLIConfigStep},
 	}
+	if purge {
+		steps = append(steps, Step{"directories", removeEnvironmentDirsStep})
+	}
+	return append(steps,
+		Step{"network", removeNetworkStep},
+		Step{"cli_config", removeCLIConfigStep},
+	)
 }
 
 // The install probe asks Docker about the manifest network. Removal uses only the socket and network in agent.json.
