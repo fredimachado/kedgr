@@ -1023,25 +1023,49 @@ func TestReasonAdviceIsPartOfTextOnce(t *testing.T) {
 }
 
 func TestCutoverReasonConstructors(t *testing.T) {
-	if got := ManifestVersionTooOld("v1.2.3-rc.1", "0.9.0"); got.Code() != ManifestMinVersion || got.Text() != "this manifest needs Kedgr v1.2.3-rc.1 or newer; this agent runs 0.9.0: upgrade it with kedgr setup" || got.Advice() != "upgrade it with kedgr setup" {
-		t.Fatalf("ManifestVersionTooOld valid = %+v", got)
-	}
-	for _, bad := range [][2]string{{"", "1.0.0"}, {"1.0.0", ""}, {"bad", "1.0.0"}, {"1.0.0", "1.0.0-"}, {"1.0.0", "1.0.0\nsecret"}} {
-		if got := ManifestVersionTooOld(bad[0], bad[1]); got.Code() != ManifestVersionUnsupported {
-			t.Fatalf("ManifestVersionTooOld(%q, %q) = %s, want %s", bad[0], bad[1], got.Code(), ManifestVersionUnsupported)
+	t.Run("ManifestVersionTooOld", func(t *testing.T) {
+		if got := ManifestVersionTooOld("v1.2.3-rc.1", "0.9.0"); got.Code() != ManifestMinVersion || got.Text() != "this manifest needs Kedgr v1.2.3-rc.1 or newer; this agent runs 0.9.0: upgrade it with kedgr setup" || got.Advice() != "upgrade it with kedgr setup" {
+			t.Fatalf("ManifestVersionTooOld valid = %+v", got)
 		}
-	}
+		if got := ManifestVersionTooOld("2.0.0", "v1.0.0+build.7"); got.Code() != ManifestMinVersion || got.Text() != "this manifest needs Kedgr 2.0.0 or newer; this agent runs v1.0.0+build.7: upgrade it with kedgr setup" {
+			t.Fatalf("ManifestVersionTooOld build metadata = %+v", got)
+		}
+		longNeed := "2.0.0-alpha." + strings.Repeat("a", 60)
+		longHave := "v1.0.0+build." + strings.Repeat("b", 60)
+		if got := ManifestVersionTooOld(longNeed, longHave); got.Code() != ManifestMinVersion || got.Text() != "this manifest needs Kedgr "+longNeed+" or newer; this agent runs "+longHave+": upgrade it with kedgr setup" {
+			t.Fatalf("ManifestVersionTooOld long version (>64 bytes) = %+v", got)
+		}
+		for _, bad := range [][2]string{{"", "1.0.0"}, {"1.0.0", ""}, {"bad", "1.0.0"}, {"1.0.0", "1.0.0-"}, {"1.0.0", "1.0.0\nsecret"}, {"1.0.0+meta", "0.9.0"}} {
+			if got := ManifestVersionTooOld(bad[0], bad[1]); got.Code() != ManifestVersionUnsupported {
+				t.Fatalf("ManifestVersionTooOld(%q, %q) = %s, want %s", bad[0], bad[1], got.Code(), ManifestVersionUnsupported)
+			}
+		}
+	})
 
-	if got := SecretGuardAppState("api"); got.Code() != SecretGuardAppStateUnknown || got.Text() != "the state of app api cannot be established, so nothing is generated" {
-		t.Fatalf("SecretGuardAppState valid = %+v", got)
-	}
-	if got := SecretGuardAppState("BAD APP"); got.Code() != SecretGuardHistoryUnavailable {
-		t.Fatalf("SecretGuardAppState invalid = %s, want %s", got.Code(), SecretGuardHistoryUnavailable)
-	}
+	t.Run("SecretGuardAppState", func(t *testing.T) {
+		if got := SecretGuardAppState("api"); got.Code() != SecretGuardAppStateUnknown || got.Text() != "the state of app api cannot be established, so nothing is generated" {
+			t.Fatalf("SecretGuardAppState valid = %+v", got)
+		}
+		if got := SecretGuardAppState("BAD APP"); got.Code() != SecretGuardHistoryUnavailable {
+			t.Fatalf("SecretGuardAppState invalid = %s, want %s", got.Code(), SecretGuardHistoryUnavailable)
+		}
+	})
 
-	if got := SessionTerminalSize(0, 1001); got.Code() != SessionTerminalSizeOutOfRange || got.Text() != "terminal size 0x1001 is out of range" {
-		t.Fatalf("SessionTerminalSize = %+v", got)
-	}
+	t.Run("SessionTerminalSize", func(t *testing.T) {
+		for _, bad := range [][2]uint16{{0, 80}, {1001, 80}, {24, 0}, {24, 1001}, {0, 1001}} {
+			if got := SessionTerminalSize(bad[0], bad[1]); got.Code() != SessionTerminalSizeOutOfRange {
+				t.Fatalf("SessionTerminalSize(%d, %d) = %+v, want %s", bad[0], bad[1], got, SessionTerminalSizeOutOfRange)
+			}
+		}
+		if got := SessionTerminalSize(0, 1001); got.Text() != "terminal size 0x1001 is out of range" {
+			t.Fatalf("SessionTerminalSize(0, 1001) text = %q", got.Text())
+		}
+		for _, valid := range [][2]uint16{{1, 1}, {24, 80}, {1000, 1000}} {
+			if got := SessionTerminalSize(valid[0], valid[1]); got.Code() != OperationFailed {
+				t.Fatalf("SessionTerminalSize(%d, %d) for valid size = %+v, want %s", valid[0], valid[1], got, OperationFailed)
+			}
+		}
+	})
 
 	if got := RetainedVolumeUnreachable("app_data", "srv-1"); got.Code() != RetainedVolumeUnreachableCode || got.Text() != "retained volume app_data remains on server srv-1 and could not be reached" {
 		t.Fatalf("RetainedVolumeUnreachable valid = %+v", got)

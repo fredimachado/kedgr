@@ -14,6 +14,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/reason"
+	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
 
@@ -410,10 +411,6 @@ func (pc placementView) usable(ctx context.Context, server string) error {
 	return nil
 }
 
-// resolvedServer is the grammar of a server name ServerNames gives: a kedgr.server label, a node hostname, or a Swarm
-// node ID or its prefix.
-var resolvedServer = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
-
 func checkDataLocation(app, from, to string) error {
 	if manifest.Admit(
 		manifest.DataOn{Server: from},
@@ -563,7 +560,7 @@ func (c *Controller) volumeStays(ctx context.Context, pc placementView, app, nam
 		}
 	}
 	for _, s := range pc.servers() {
-		if !resolvedServer.MatchString(s) {
+		if !scope.ValidResolvedServer(s) {
 			return errPlacementCheck
 		}
 		h, err := pc.host(ctx, s)
@@ -644,7 +641,7 @@ func (c *Controller) composeDataStays(ctx context.Context, pc placementView, m m
 		if s == to {
 			continue
 		}
-		if !resolvedServer.MatchString(s) {
+		if !scope.ValidResolvedServer(s) {
 			return errPlacementCheck
 		}
 		h, err := pc.host(ctx, s)

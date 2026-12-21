@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
 	"kedgr/internal/reason"
+	"kedgr/internal/scope"
 	"kedgr/internal/session"
 )
 
@@ -41,38 +41,30 @@ var errSessionsStopped = reason.Fixed(reason.AgentStopping)
 var errSessionEnded = reason.Fixed(reason.SessionEndedOpening)
 
 func checkSessionRequest(r session.Request) (reason.Reason, bool) {
-	if r.Kind != "exec" && r.Kind != "run" {
+	switch r.Validate() {
+	case session.RequestOK:
+		return reason.Reason{}, false
+	case session.RequestInvalidKind:
 		return reason.Fixed(reason.SessionKindInvalid), true
-	}
-	if r.App == "" {
+	case session.RequestAppRequired:
 		return reason.Fixed(reason.SessionAppRequired), true
-	}
-	if len(r.Command) == 0 || r.Command[0] == "" {
+	case session.RequestCommandRequired:
 		return reason.Fixed(reason.SessionCommandRequired), true
-	}
-	for _, a := range r.Command {
-		if strings.ContainsRune(a, 0) {
-			return reason.Fixed(reason.SessionCommandNUL), true
-		}
-	}
-	if r.Size != nil {
-		if !r.TTY {
-			return reason.Fixed(reason.SessionSizeNeedsTTY), true
-		}
-		if r.Size.Rows < 1 || r.Size.Rows > 1000 || r.Size.Cols < 1 || r.Size.Cols > 1000 {
-			return reason.SessionTerminalSize(r.Size.Rows, r.Size.Cols), true
-		}
-	}
-	if r.Role != "" && r.Service != "" {
+	case session.RequestCommandNUL:
+		return reason.Fixed(reason.SessionCommandNUL), true
+	case session.RequestSizeNeedsTTY:
+		return reason.Fixed(reason.SessionSizeNeedsTTY), true
+	case session.RequestSizeOutOfRange:
+		return reason.SessionTerminalSize(r.Size.Rows, r.Size.Cols), true
+	case session.RequestRoleAndService:
 		return reason.Fixed(reason.SessionRoleOrService), true
-	}
-	if r.Service != "" && r.Kind != "exec" {
+	case session.RequestServiceExecOnly:
 		return reason.Fixed(reason.SessionServiceExecOnly), true
-	}
-	if r.Timeout != "" && r.Kind != "run" {
+	case session.RequestTimeoutRunOnly:
 		return reason.Fixed(reason.SessionTimeoutRunOnly), true
+	default:
+		return reason.Fixed(reason.OperationFailed), true
 	}
-	return reason.Reason{}, false
 }
 
 // execSessionEngine is what an exec session needs of Docker beyond choosing the container.
@@ -529,7 +521,7 @@ func (c *Controller) RemoveOrphanSessions(ctx context.Context) error {
 	for _, s := range servers {
 		// A server's fault is logged with fixed text, and with the server's name only when it has a server name's form.
 		log := logctx.From(ctx, c.Log)
-		if resolvedServer.MatchString(s) {
+		if scope.ValidResolvedServer(s) {
 			log = log.With("server", s)
 		}
 		h, err := hs.Host(ctx, s)

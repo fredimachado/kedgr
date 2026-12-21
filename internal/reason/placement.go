@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"kedgr/internal/dockername"
+	"kedgr/internal/scope"
 )
 
 const (
@@ -291,9 +292,9 @@ func isLowerHex(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
 }
 
-// validResolvedServer matches ^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$.
+// validResolvedServer delegates to scope's single resolved-server grammar.
 func validResolvedServer(s string) bool {
-	return validHostOrClaim(s, 253)
+	return scope.ValidResolvedServer(s)
 }
 
 // validDockerClaimName matches ^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$.

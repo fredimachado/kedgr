@@ -120,11 +120,16 @@ func (o output) Write(p []byte) (int, error) {
 // Size is a terminal size.
 type Size struct{ Rows, Cols uint16 }
 
-// maxSide is the largest number of rows or columns a terminal may have.
-const maxSide = 1000
+// MaxSide is the largest number of rows or columns a terminal may have.
+const MaxSide = 1000
+
+// Valid reports whether s has rows and columns within 1..MaxSide.
+func (s Size) Valid() bool {
+	return s.Rows >= 1 && s.Rows <= MaxSide && s.Cols >= 1 && s.Cols <= MaxSide
+}
 
 func (s Size) check() error {
-	if s.Rows < 1 || s.Rows > maxSide || s.Cols < 1 || s.Cols > maxSide {
+	if !s.Valid() {
 		return fmt.Errorf("terminal size %dx%d is out of range", s.Rows, s.Cols)
 	}
 	return nil
@@ -173,41 +178,86 @@ type Request struct {
 	Timeout string   `json:"timeout,omitempty"` // run only
 }
 
-// Check validates a request where it enters: kind exec or run, an app, a command with a program and no NUL byte, a size only
-// with TTY, rows and columns from 1 to 1000, role and service not both, service only for exec, timeout only for run.
-func (r Request) Check() error {
+// RequestProblem classifies why a session Request is invalid.
+type RequestProblem uint8
+
+const (
+	RequestOK RequestProblem = iota
+	RequestInvalidKind
+	RequestAppRequired
+	RequestCommandRequired
+	RequestCommandNUL
+	RequestSizeNeedsTTY
+	RequestSizeOutOfRange
+	RequestRoleAndService
+	RequestServiceExecOnly
+	RequestTimeoutRunOnly
+)
+
+// Validate classifies a request where it enters: kind exec or run, an app, a command with a program and no NUL byte,
+// a size only with TTY, rows and columns from 1 to MaxSide, role and service not both, service only for exec, timeout
+// only for run.
+func (r Request) Validate() RequestProblem {
 	if r.Kind != "exec" && r.Kind != "run" {
-		return errors.New("kind must be exec or run")
+		return RequestInvalidKind
 	}
 	if r.App == "" {
-		return errors.New("app is required")
+		return RequestAppRequired
 	}
 	if len(r.Command) == 0 || r.Command[0] == "" {
-		return errors.New("command is required")
+		return RequestCommandRequired
 	}
 	for _, a := range r.Command {
 		if strings.ContainsRune(a, 0) {
-			return errors.New("command must not contain a NUL byte")
+			return RequestCommandNUL
 		}
 	}
 	if r.Size != nil {
 		if !r.TTY {
-			return errors.New("size needs tty")
+			return RequestSizeNeedsTTY
 		}
-		if err := r.Size.check(); err != nil {
-			return err
+		if !r.Size.Valid() {
+			return RequestSizeOutOfRange
 		}
 	}
 	if r.Role != "" && r.Service != "" {
-		return errors.New("role and service are exclusive")
+		return RequestRoleAndService
 	}
 	if r.Service != "" && r.Kind != "exec" {
-		return errors.New("service is only for exec")
+		return RequestServiceExecOnly
 	}
 	if r.Timeout != "" && r.Kind != "run" {
-		return errors.New("timeout is only for run")
+		return RequestTimeoutRunOnly
 	}
-	return nil
+	return RequestOK
+}
+
+// Check validates a request where it enters using Validate and returns its refusal error.
+func (r Request) Check() error {
+	switch r.Validate() {
+	case RequestOK:
+		return nil
+	case RequestInvalidKind:
+		return errors.New("kind must be exec or run")
+	case RequestAppRequired:
+		return errors.New("app is required")
+	case RequestCommandRequired:
+		return errors.New("command is required")
+	case RequestCommandNUL:
+		return errors.New("command must not contain a NUL byte")
+	case RequestSizeNeedsTTY:
+		return errors.New("size needs tty")
+	case RequestSizeOutOfRange:
+		return r.Size.check()
+	case RequestRoleAndService:
+		return errors.New("role and service are exclusive")
+	case RequestServiceExecOnly:
+		return errors.New("service is only for exec")
+	case RequestTimeoutRunOnly:
+		return errors.New("timeout is only for run")
+	default:
+		return errors.New("invalid request")
+	}
 }
 
 // endTime bounds how long End waits for the peer to close. It is a variable so a test can shorten it.

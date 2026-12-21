@@ -333,3 +333,22 @@ func TestOneOffTimeoutUsesTypedFlag(t *testing.T) {
 		})
 	})
 }
+
+func TestRestoreUsesManifestCheckCommandTarget(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "restore.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse restore.go: %v", err)
+	}
+	foundCall := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if ok && sel.Sel.Name == "CheckCommandTarget" {
+			foundCall = true
+		}
+		return true
+	})
+	if !foundCall {
+		t.Fatal("restore.go must call Manifest.CheckCommandTarget rather than duplicating command-target validation")
+	}
+}

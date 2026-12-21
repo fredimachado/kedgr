@@ -6,6 +6,9 @@ import (
 	"time"
 
 	"kedgr/internal/dockername"
+	"kedgr/internal/manifest"
+	"kedgr/internal/session"
+	"kedgr/internal/version"
 )
 
 // Code is an explicit, stable identifier for one public failure meaning.
@@ -139,19 +142,23 @@ func RunTimeout(limit time.Duration) Reason {
 
 func ManifestVersionTooOld(need, have string) Reason {
 	const advice = "upgrade it with kedgr setup"
-	if !validReleaseVersion(need) || !validReleaseVersion(have) {
+	if !manifest.ValidMinVersion(need) || !version.ValidRelease(have) {
+		return Fixed(ManifestVersionUnsupported)
+	}
+	text := "this manifest needs Kedgr " + need + " or newer; this agent runs " + have + ": " + advice
+	if len(text) > MaxCategoryBytes {
 		return Fixed(ManifestVersionUnsupported)
 	}
 	return Reason{
 		code:   ManifestMinVersion,
-		text:   "this manifest needs Kedgr " + need + " or newer; this agent runs " + have + ": " + advice,
+		text:   text,
 		advice: advice,
 		kind:   actionable,
 	}
 }
 
 func SecretGuardAppState(app string) Reason {
-	if !validIdentifier(app) {
+	if !manifest.ValidIdentifier(app) {
 		return Fixed(SecretGuardHistoryUnavailable)
 	}
 	return Reason{
@@ -162,50 +169,14 @@ func SecretGuardAppState(app string) Reason {
 }
 
 func SessionTerminalSize(rows, cols uint16) Reason {
+	if (session.Size{Rows: rows, Cols: cols}).Valid() {
+		return Fixed(OperationFailed)
+	}
 	return Reason{
 		code: SessionTerminalSizeOutOfRange,
 		text: "terminal size " + strconv.FormatUint(uint64(rows), 10) + "x" + strconv.FormatUint(uint64(cols), 10) + " is out of range",
 		kind: actionable,
 	}
-}
-
-// validReleaseVersion matches ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ with a 64-byte bound.
-func validReleaseVersion(s string) bool {
-	if len(s) == 0 || len(s) > 64 {
-		return false
-	}
-	i := 0
-	if s[i] == 'v' {
-		i++
-	}
-	for part := range 3 {
-		start := i
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-		if i == start {
-			return false
-		}
-		if part < 2 {
-			if i >= len(s) || s[i] != '.' {
-				return false
-			}
-			i++
-		}
-	}
-	if i == len(s) {
-		return true
-	}
-	if s[i] != '-' || i+1 == len(s) {
-		return false
-	}
-	for i++; i < len(s); i++ {
-		b := s[i]
-		if (b < '0' || b > '9') && (b < 'A' || b > 'Z') && (b < 'a' || b > 'z') && b != '.' && b != '-' {
-			return false
-		}
-	}
-	return true
 }
 
 func secretReason(code Code, name, suffix string) Reason {
@@ -247,20 +218,7 @@ func validSecretName(s string) bool {
 	return true
 }
 
-// validIdentifier matches [a-z0-9][a-z0-9_-]{0,62}.
+// validIdentifier delegates to the manifest package's single identifier grammar.
 func validIdentifier(s string) bool {
-	if len(s) == 0 || len(s) > 63 {
-		return false
-	}
-	b0 := s[0]
-	if (b0 < 'a' || b0 > 'z') && (b0 < '0' || b0 > '9') {
-		return false
-	}
-	for i := 1; i < len(s); i++ {
-		b := s[i]
-		if (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '_' && b != '-' {
-			return false
-		}
-	}
-	return true
+	return manifest.ValidIdentifier(s)
 }

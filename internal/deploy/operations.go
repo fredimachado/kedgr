@@ -761,7 +761,7 @@ func (c *Controller) pruneHosts(ctx context.Context) (serviceInventory, []pruneH
 	}
 	for _, f := range faults {
 		log := logctx.From(ctx, c.Log)
-		if resolvedServer.MatchString(f.server) {
+		if scope.ValidResolvedServer(f.server) {
 			log = log.With("server", f.server)
 		}
 		log.WarnContext(ctx, "prune skipped a server that cannot answer")

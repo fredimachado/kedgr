@@ -20,6 +20,7 @@ type ID struct{ Project, Environment string }
 var (
 	projectName     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 	environmentName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	resolvedServer  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
 )
 
 // ValidProject reports whether s is a project name: a letter or digit, then letters, digits, '_' and '-', at most 63
@@ -29,6 +30,10 @@ func ValidProject(s string) bool { return projectName.MatchString(s) }
 // ValidEnvironment reports whether s is an environment name: a letter or digit, then letters, digits and '-', at most 63
 // characters.
 func ValidEnvironment(s string) bool { return environmentName.MatchString(s) }
+
+// ValidResolvedServer reports whether s is a resolved server name: a kedgr.server label, a node hostname, or a Swarm
+// node ID prefix, at most 253 characters.
+func ValidResolvedServer(s string) bool { return resolvedServer.MatchString(s) }
 
 // MaxIDLength is the longest <project>-<environment>. A role's Swarm service is named <project>-<environment>-<app>-<role> and
 // Docker allows 63 characters for it, so a longer pair could never deploy anything. It also keeps every name Kedgr gives a

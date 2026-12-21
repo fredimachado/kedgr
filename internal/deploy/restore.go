@@ -54,31 +54,25 @@ var (
 
 const restoreKind = "restore"
 
-func checkRestoreCommandTarget(m manifest.Manifest, app, role, service string) (reason.Reason, bool) {
-	a, ok := m.Apps[app]
-	if !ok {
-		return reason.Fixed(reason.CommandAppNotInManifest), true
-	}
-	if role != "" && service != "" {
-		return errRestoreRoleOrService, true
-	}
-	if a.Kind != "image" {
-		if role != "" {
-			return reason.Fixed(reason.CommandServiceForCompose), true
-		}
+func commandTargetReason(p manifest.CommandTargetProblem) (reason.Reason, bool) {
+	switch p {
+	case manifest.CommandTargetOK:
 		return reason.Reason{}, false
-	}
-	switch {
-	case service != "":
+	case manifest.CommandTargetAppMissing:
+		return reason.Fixed(reason.CommandAppNotInManifest), true
+	case manifest.CommandTargetRoleAndService:
+		return errRestoreRoleOrService, true
+	case manifest.CommandTargetUseServiceForCompose:
+		return reason.Fixed(reason.CommandServiceForCompose), true
+	case manifest.CommandTargetUseRoleForImage:
 		return reason.Fixed(reason.CommandRoleForImage), true
-	case role != "":
-		if _, known := a.Roles[role]; !known {
-			return errRunRoleUnknown, true
-		}
-	case len(a.Roles) != 1:
+	case manifest.CommandTargetRoleUnknown:
+		return errRunRoleUnknown, true
+	case manifest.CommandTargetRoleRequired:
 		return reason.Fixed(reason.CommandRoleRequired), true
+	default:
+		return reason.Fixed(reason.OperationFailed), true
 	}
-	return reason.Reason{}, false
 }
 
 // restoreRefusal returns the typed public reason a restore stopped. It recognises the decrypt and checksum sentinels,
@@ -168,7 +162,7 @@ func (c *Controller) restoreJob(ctx context.Context, req Request) (manifest.Job,
 	if !ok {
 		return manifest.Job{}, "", errRunNotDeployed
 	}
-	if r, refused := checkRestoreCommandTarget(m, req.App, req.Role, req.Service); refused {
+	if r, refused := commandTargetReason(m.CheckCommandTarget(req.App, req.Role, req.Service)); refused {
 		return manifest.Job{}, "", r
 	}
 	if app.Kind == "compose" {
