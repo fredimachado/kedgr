@@ -39,6 +39,53 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Check real-time wait baseline
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 1
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          path=internal/testtime/real_waits.golden
+          git rev-parse --verify "${BASE}^{commit}" >/dev/null
+          git rev-parse --verify "HEAD^{commit}" >/dev/null
+
+          head_entry=$(git ls-tree HEAD -- "$path")
+          if [[ -z "$head_entry" || "$head_entry" == *$'\n'* ]]; then
+            echo "Real-time wait baseline is missing from the candidate tree: ${path}" >&2
+            exit 1
+          fi
+          IFS=$' \t' read -r head_mode head_type _ head_path <<< "$head_entry"
+          if [[ "$head_mode" != 100644 && "$head_mode" != 100755 ]] || [[ "$head_type" != blob || "$head_path" != "$path" ]]; then
+            echo "Real-time wait baseline must be a regular file: ${path}" >&2
+            exit 1
+          fi
+
+          base_entry=$(git ls-tree "$BASE" -- "$path")
+          if [[ -z "$base_entry" ]]; then
+            exit 0
+          fi
+
+          status_line=$(git diff --no-renames --name-status "$BASE" HEAD -- "$path")
+          if [[ -z "$status_line" ]]; then
+            exit 0
+          fi
+          if [[ "$status_line" != "M"$'\t'"$path" ]]; then
+            echo "The real-time wait baseline may only lose entries." >&2
+            exit 1
+          fi
+
+          stats=$(git diff --no-renames --numstat "$BASE" HEAD -- "$path")
+          if [[ -z "$stats" || "$stats" == *$'\n'* ]]; then
+            echo "Unexpected comparison output for ${path}." >&2
+            exit 1
+          fi
+          IFS=$'\t' read -r added removed changed <<< "$stats"
+          if [[ "$changed" != "$path" || "$added" != 0 || ! "$removed" =~ ^[0-9]+$ ]]; then
+            echo "The real-time wait baseline may only lose entries." >&2
+            exit 1
+          fi
       - id: classify
         env:
           EVENT_NAME: ${{ github.event_name }}
