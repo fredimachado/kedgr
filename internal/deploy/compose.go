@@ -1154,13 +1154,6 @@ func reasonEvent(r reason.Reason) json.RawMessage {
 	return b
 }
 
-// reasonTextEvent is a transitional string-based event helper used only by
-// unmigrated removal/destroy callers until Step 3 types their blocker lists.
-func reasonTextEvent(text string) json.RawMessage {
-	b, _ := json.Marshal(api.ReasonEvent{Reason: text}) //nolint:errcheck // A string-only map always marshals as JSON.
-	return b
-}
-
 // composeDigest is the release digest of a Compose deploy: the SHA-256 of the file it ran.
 func composeDigest(file string) string {
 	sum := sha256.Sum256([]byte(file))

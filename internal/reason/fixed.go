@@ -50,6 +50,8 @@ const (
 	ComposeHostnameNetwork       Code = "compose.hostname_network"
 	ComposeHostnameTarget        Code = "compose.hostname_target"
 	ComposeHostnameName          Code = "compose.hostname_name"
+	RemovePreflightFailed        Code = "remove.preflight_failed"
+	DestroyPreflightFailed       Code = "destroy.preflight_failed"
 
 	// Schema revert and recovery resolution refusals.
 	RollbackNoMigration        Code = "rollback.no_migration"
@@ -405,6 +407,8 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: ComposeHostnameNetwork, text: "published Compose service must join the shared network", kind: actionable},
 	{code: ComposeHostnameTarget, text: "published Compose service has no usable running container on the shared network", kind: actionable},
 	{code: ComposeHostnameName, text: "published Compose service has an invalid container name", kind: actionable},
+	{code: RemovePreflightFailed, text: "remove preflight failed", kind: category},
+	{code: DestroyPreflightFailed, text: "destroy preflight failed", kind: category},
 
 	{code: RollbackNoMigration, text: "no recorded migration to revert", kind: actionable},
 	{code: RollbackSourceMissing, text: "migration source unavailable", kind: category},

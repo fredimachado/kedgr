@@ -224,7 +224,7 @@ var legacyFailureCallBaseline = map[legacyCallSite]int{
 	{file: "remove.go", fn: "Controller.removeApp"}:                     6,
 	{file: "remove.go", fn: "Controller.removeRetainedVolumes"}:         1,
 	{file: "remove.go", fn: "Controller.runRemove"}:                     1,
-	{file: "remove.go", fn: "removeFailure"}:                            2,
+	{file: "remove.go", fn: "removeFailure"}:                            1,
 	{file: "resolve.go", fn: "Controller.ResolveRecovery"}:              1,
 	{file: "restore.go", fn: "Controller.runRestore"}:                   7,
 	{file: "restore.go", fn: "Controller.runRestoreCommand"}:            5,

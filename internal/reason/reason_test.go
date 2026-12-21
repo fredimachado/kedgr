@@ -74,6 +74,8 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"compose.hostname_network", "published Compose service must join the shared network", "", true},
 	{"compose.hostname_target", "published Compose service has no usable running container on the shared network", "", true},
 	{"compose.hostname_name", "published Compose service has an invalid container name", "", true},
+	{"remove.preflight_failed", "remove preflight failed", "", false},
+	{"destroy.preflight_failed", "destroy preflight failed", "", false},
 
 	{"rollback.no_migration", "no recorded migration to revert", "", true},
 	{"rollback.source_missing", "migration source unavailable", "", false},

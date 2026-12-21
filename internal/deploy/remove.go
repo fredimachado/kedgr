@@ -161,14 +161,17 @@ const (
 	errRemoveConnector   Refusal = "use ingress apply without an ingress block to remove managed ingress"
 	errRemoveNotDeployed Refusal = "app is not deployed"
 	errRemoveInterrupted Refusal = "remove interrupted; run remove again"
-	errRemovePreflight   Refusal = "remove preflight failed"
-	errRemoveOwnership   Refusal = "bound service ownership changed"
 	errRemoveService     Refusal = "service removal failed"
 	errRemoveVolume      Refusal = "volume removal failed"
 	errRemoveCompose     Refusal = "compose down failed"
 	errRemoveState       Refusal = "app state removal failed"
 	errRemoveJournal     Refusal = "remove journal failed"
 	errDockerUnavailable Refusal = "Docker unavailable"
+)
+
+var (
+	errRemovePreflight = reason.Fixed(reason.RemovePreflightFailed)
+	errRemoveOwnership = reason.Fixed(reason.BoundServiceOwnershipChanged)
 )
 
 // Waits of a removal. They are variables so tests can shorten them.
@@ -231,6 +234,8 @@ type retainedComposeTarget struct {
 // removal is everything a removal needs to know, read once: the plan, and what the run acts on.
 type removal struct {
 	plan            RemovePlan
+	blockers        []reason.Reason
+	legacyBlocker   Refusal
 	gone            bool // the app has no applied release and was deployed once, so it is already removed
 	retainedOnly    bool // the app is already removed (gone), has retained_data, and req.Volumes is set
 	app             manifest.App
@@ -249,6 +254,27 @@ type removal struct {
 type liveBinding struct {
 	b    state.Binding
 	live engine.ServiceSnapshot
+}
+
+func (r *removal) addBlocker(b reason.Reason) {
+	r.blockers = append(r.blockers, b)
+	r.plan.Blockers = append(r.plan.Blockers, b.Text())
+}
+
+func (r *removal) addLegacyBlocker(ref Refusal) {
+	if r.legacyBlocker == "" {
+		r.legacyBlocker = ref
+	}
+	r.plan.Blockers = append(r.plan.Blockers, string(ref))
+}
+
+func (r *removal) addPreviewConflicts(conflicts []string) {
+	r.plan.Blockers = append(r.plan.Blockers, conflicts...)
+}
+
+func (r *removal) compactBlockers() {
+	r.blockers = slices.Compact(r.blockers)
+	r.plan.Blockers = slices.Compact(r.plan.Blockers)
 }
 
 // removeCheck is what a removal decides from state alone: the caller is an administrator, the app is not the connector,
@@ -307,7 +333,7 @@ func (c *Controller) removalFor(ctx context.Context, actor Actor, req Request) (
 		if err := c.planRetainedCleanup(ctx, r, retained); err != nil {
 			return nil, err
 		}
-		r.plan.Blockers = slices.Compact(r.plan.Blockers)
+		r.compactBlockers()
 		return r, nil
 	}
 	if json.Unmarshal(rel.Manifest, &r.m) != nil {
@@ -332,7 +358,7 @@ func (c *Controller) removalFor(ctx context.Context, actor Actor, req Request) (
 	if err = c.planRemovalRoutes(ctx, req.App, r); err != nil {
 		return nil, err
 	}
-	r.plan.Blockers = slices.Compact(r.plan.Blockers)
+	r.compactBlockers()
 	return r, nil
 }
 
@@ -355,7 +381,7 @@ func (c *Controller) removalImage(ctx context.Context, req Request, r *removal) 
 				return errors.New("bound service unavailable")
 			}
 			if !gone {
-				r.plan.Blockers = append(r.plan.Blockers, string(errRemoveOwnership))
+				r.addBlocker(errRemoveOwnership)
 			}
 			continue
 		}
@@ -363,7 +389,7 @@ func (c *Controller) removalImage(ctx context.Context, req Request, r *removal) 
 			return errors.New("bound service unavailable")
 		}
 		if live.ID != b.ServiceID || !ownedBinding(live.Spec, r.m.Project, c.Environment, b) {
-			r.plan.Blockers = append(r.plan.Blockers, string(errRemoveOwnership))
+			r.addBlocker(errRemoveOwnership)
 			continue
 		}
 		r.live = append(r.live, liveBinding{b: b, live: live})
@@ -404,13 +430,18 @@ func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *remov
 		var work ingressWork
 		if work, err = sy.plan(ctx, nil, ownedBy(app), false); err == nil {
 			r.plan.Ingress = work.Plan.Changes
-			r.plan.Blockers = append(r.plan.Blockers, work.Plan.Conflicts...)
+			r.addPreviewConflicts(work.Plan.Conflicts)
 			r.plan.Notes, r.plan.AccessDigest = work.Plan.Notes, work.Plan.AccessDigest
 		}
 	}
-	if text, ok := publicRefusalText(err); ok {
+	if rErr, ok := reason.From(err); ok {
+		r.addBlocker(rErr)
+		return nil
+	}
+	var refusal Refusal
+	if errors.As(err, &refusal) {
 		// A route that Cloudflare cannot be asked about stops the removal before anything changes.
-		r.plan.Blockers = append(r.plan.Blockers, text)
+		r.addLegacyBlocker(refusal)
 		return nil
 	}
 	return err
@@ -449,7 +480,7 @@ func (c *Controller) removalCompose(ctx context.Context, actor Actor, req Reques
 		return err
 	}
 	if r.app.Stateful && (!req.AllowRecreate || !actor.Admin) {
-		r.plan.Blockers = append(r.plan.Blockers, fmt.Sprintf("removing stateful app %s needs --allow-recreate", req.App))
+		r.addBlocker(reason.StatefulRemovalNeedsFlag(req.App))
 	}
 	// The project runs on its app's server, which removes it (4d). The handoff stays on the agent's server (plan 2.7).
 	site, err := c.composeOn(ctx, r.m, req.App)
@@ -710,15 +741,36 @@ func (c *Controller) planRemove(ctx context.Context, actor Actor, req Request) (
 }
 
 // removeFailure is the outcome of a removal that stopped: a typed reason or refusal keeps its text, anything else gets fallback.
-func removeFailure(step failureStep, err error, fallback Refusal) state.Outcome {
-	if r, ok := reason.From(err); ok {
-		return failureAt(step, r)
+func removeFailure(step failureStep, err, fallback error) state.Outcome {
+	for _, candidate := range []error{err, fallback} {
+		if r, ok := reason.From(candidate); ok {
+			return failureAt(step, r)
+		}
+		var ref Refusal
+		if errors.As(candidate, &ref) {
+			return failedAt(step, string(ref))
+		}
 	}
-	var r Refusal
-	if errors.As(err, &r) {
-		return failedAt(step, string(r))
+	return failureAt(step, reason.Fixed(reason.OperationFailed))
+}
+
+// blockedOutcome handles removal and destroy blockers without reparsing displayed plan.Blockers text.
+// Typed blockers emit blocked events and supply the terminal reason; preview-only conflicts fall back
+// to the fixed preflight category rather than promoting formatted conflict text to a verified reason.
+func (c *Controller) blockedOutcome(ctx context.Context, opID string, step failureStep, blockers []reason.Reason, legacy Refusal, displayed []string, fallback reason.Reason) (state.Outcome, bool) {
+	if len(blockers) == 0 && legacy == "" && len(displayed) == 0 {
+		return state.Outcome{}, false
 	}
-	return failedAt(step, string(fallback))
+	for _, b := range blockers {
+		_ = c.Store.AppendEvent(ctx, opID, state.Event{Kind: "blocked", Data: reasonEvent(b)}) //nolint:errcheck // The first blocker determines the refusal.
+	}
+	if len(blockers) > 0 {
+		return failureAt(step, blockers[0]), true
+	}
+	if legacy != "" {
+		return removeFailure(step, legacy, fallback), true
+	}
+	return failureAt(step, fallback), true
 }
 
 // runRemove deletes what Kedgr created for an app. Its routes and records go first, so nothing is sent to services that
@@ -736,11 +788,8 @@ func (c *Controller) runRemove(ctx context.Context, op state.Operation, actor Ac
 	if err != nil {
 		return removeFailure(stepRemoveCheck, err, errRemovePreflight)
 	}
-	for _, blocker := range r.plan.Blockers {
-		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonTextEvent(blocker)}) //nolint:errcheck // The first blocker determines the refusal.
-	}
-	if len(r.plan.Blockers) > 0 {
-		return removeFailure(stepRemoveBlockers, Refusal(r.plan.Blockers[0]), errRemovePreflight)
+	if out, blocked := c.blockedOutcome(ctx, op.ID, stepRemoveBlockers, r.blockers, r.legacyBlocker, r.plan.Blockers, errRemovePreflight); blocked {
+		return out
 	}
 	if r.gone {
 		if r.retainedOnly {

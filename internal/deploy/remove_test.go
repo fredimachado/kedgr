@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -687,6 +688,9 @@ func TestRemoveStatefulComposeNeedsAllowRecreate(t *testing.T) {
 	op := removeCompose(t, c, s, "refused", true, nil)
 	if op.State != "failed" || op.Err != "removing stateful app db needs --allow-recreate" {
 		t.Fatalf("remove %s: %q", op.State, op.Err)
+	}
+	if op.Public.Category().Code() != reason.ComposeStatefulRemoveFlag || op.Public.Reason().Code() != reason.ComposeStatefulRemoveFlag {
+		t.Fatalf("remove Public = (%q, %q), want (%q, %q)", op.Public.Category().Code(), op.Public.Reason().Code(), reason.ComposeStatefulRemoveFlag, reason.ComposeStatefulRemoveFlag)
 	}
 	if len(downRuns(runner)) != 0 {
 		t.Fatal("compose ran for a refused removal")

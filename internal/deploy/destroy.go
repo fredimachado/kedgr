@@ -14,6 +14,7 @@ import (
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -24,11 +25,12 @@ const (
 	errDestroyAdmin       Refusal = "destroying an environment requires administrator access"
 	errDestroyConfirm     Refusal = "confirmation must name the project and the environment, as project/environment"
 	errDestroyInterrupted Refusal = "destroy interrupted; run destroy again"
-	errDestroyPreflight   Refusal = "destroy preflight failed"
 	errDestroyContainers  Refusal = "container removal failed"
 	errDestroyImages      Refusal = "image removal failed"
 	errDestroyState       Refusal = "tunnel record failed"
 )
+
+var errDestroyPreflight = reason.Fixed(reason.DestroyPreflightFailed)
 
 // destroyTunnelWait is how long a destroy waits for Cloudflare to report that the tunnel has no connections once the
 // connector is gone. A variable so tests can shorten it.
@@ -53,12 +55,18 @@ type destroyApp struct {
 // destruction is everything a destroy needs to know, read once.
 type destruction struct {
 	plan          DestroyPlan
+	blockers      []reason.Reason
+	legacyBlocker Refusal
 	apps          []destroyApp
 	containers    []engine.InventoryContainer // helper and one-off containers that go
 	services      []string                    // Swarm services the destroy deletes, whose task containers Docker removes a moment later
 	tunnel        *state.IngressState         // the tunnel of managed ingress, if there is one, or one left behind
 	foreignImages map[string]bool
 	images        bool // the destroy prunes images: Docker offers the inventories a prune reads
+}
+
+func (d *destruction) addPreviewConflicts(conflicts []string) {
+	d.plan.Blockers = append(d.plan.Blockers, conflicts...)
 }
 
 // destroyHosts are the Hosts of every server a destroy cleans, with helper and one-off containers to list and remove
@@ -162,6 +170,10 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 		}
 		d.apps = append(d.apps, destroyApp{req: appReq, rm: rm})
 		d.plan.Apps = append(d.plan.Apps, rm.plan)
+		d.blockers = append(d.blockers, rm.blockers...)
+		if d.legacyBlocker == "" && rm.legacyBlocker != "" {
+			d.legacyBlocker = rm.legacyBlocker
+		}
 		d.plan.Blockers = append(d.plan.Blockers, rm.plan.Blockers...)
 		gone.apps[app], routeApps[app] = true, true
 		for _, lb := range rm.live {
@@ -200,7 +212,7 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 						d.plan.Ingress = append(d.plan.Ingress, ch)
 					}
 				}
-				d.plan.Blockers = append(d.plan.Blockers, ip.Conflicts...)
+				d.addPreviewConflicts(ip.Conflicts)
 				// The apps' removals show their own notes; the rest is the cleanup only the outer pass does, such as the
 				// policies it deletes once the last application goes.
 				shown := map[string]bool{}
@@ -217,10 +229,19 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 				d.plan.AccessDigest = ip.AccessDigest
 			}
 		}
-		if text, ok := publicRefusalText(err); ok {
-			d.plan.Blockers = append(d.plan.Blockers, text)
+		if rErr, ok := reason.From(err); ok {
+			d.blockers = append(d.blockers, rErr)
+			d.plan.Blockers = append(d.plan.Blockers, rErr.Text())
 		} else if err != nil {
-			return nil, err
+			var refusal Refusal
+			if errors.As(err, &refusal) {
+				if d.legacyBlocker == "" {
+					d.legacyBlocker = refusal
+				}
+				d.plan.Blockers = append(d.plan.Blockers, string(refusal))
+			} else {
+				return nil, err
+			}
 		}
 	} else if kept, err := c.Store.KeptTunnel(ctx); err == nil {
 		d.tunnel = &kept
@@ -279,6 +300,7 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 			return nil, err
 		}
 	}
+	d.blockers = slices.Compact(d.blockers)
 	d.plan.Blockers = slices.Compact(d.plan.Blockers)
 	return d, nil
 }
@@ -418,11 +440,8 @@ func (c *Controller) runDestroy(ctx context.Context, op state.Operation, actor A
 	if err != nil {
 		return removeFailure(stepDestroyCheck, err, errDestroyPreflight)
 	}
-	for _, blocker := range d.plan.Blockers {
-		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonTextEvent(blocker)}) //nolint:errcheck // The first blocker determines the refusal.
-	}
-	if len(d.plan.Blockers) > 0 {
-		return removeFailure(stepDestroyBlockers, Refusal(d.plan.Blockers[0]), errDestroyPreflight)
+	if out, blocked := c.blockedOutcome(ctx, op.ID, stepDestroyBlockers, d.blockers, d.legacyBlocker, d.plan.Blockers, errDestroyPreflight); blocked {
+		return out
 	}
 	// The tunnel is remembered before managed ingress is forgotten, so a later destroy can still find it.
 	if d.tunnel != nil {

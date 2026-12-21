@@ -20,6 +20,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/engine"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -498,6 +499,9 @@ func TestDestroyRefusesWholeWhenAStatefulComposeAppNeedsAllowRecreate(t *testing
 	op := f.destroy("refused", func(r *Request) { r.AllowRecreate = false })
 	if op.State != "failed" || op.Err != "removing stateful app db needs --allow-recreate" {
 		t.Fatalf("destroy %s: %q", op.State, op.Err)
+	}
+	if op.Public.Category().Code() != reason.ComposeStatefulRemoveFlag || op.Public.Reason().Code() != reason.ComposeStatefulRemoveFlag {
+		t.Fatalf("destroy Public = (%q, %q), want (%q, %q)", op.Public.Category().Code(), op.Public.Reason().Code(), reason.ComposeStatefulRemoveFlag, reason.ComposeStatefulRemoveFlag)
 	}
 	if got := f.allServices(); len(got) != 3 {
 		t.Fatalf("nothing may be removed: %v", got)

@@ -232,4 +232,146 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 			t.Fatalf("blocked events = %q, want %q", blocked, wantBlockers)
 		}
 	})
+
+	t.Run("duplicate nested removal blockers deduplicate across destroy", func(t *testing.T) {
+		f := newDestroyFixture(t, false)
+		f.docker.bound.mu.Lock()
+		for i, svc := range f.docker.bound.services {
+			svc.ID = "replaced-" + svc.ID
+			f.docker.bound.services[i] = svc
+		}
+		f.docker.bound.mu.Unlock()
+
+		ctx := t.Context()
+		req := Request{DeployRequest: api.DeployRequest{Kind: "destroy", Confirm: f.ctrl.id().String(), AllowRecreate: true}}
+		d, err := f.ctrl.destroyFor(ctx, Actor{ID: "admin", Admin: true}, req)
+		if err != nil {
+			t.Fatalf("destroyFor: %v", err)
+		}
+		wantReason := reason.Fixed(reason.BoundServiceOwnershipChanged)
+		if !slices.Equal(d.blockers, []reason.Reason{wantReason}) {
+			t.Fatalf("d.blockers = %v, want [%v]", d.blockers, wantReason)
+		}
+		if !slices.Equal(d.plan.Blockers, []string{wantReason.Text()}) {
+			t.Fatalf("d.plan.Blockers = %q, want [%q]", d.plan.Blockers, wantReason.Text())
+		}
+
+		op := f.destroy("dup-nested", nil)
+		wantStep := reason.Fixed(reason.DestroyBlockers)
+		if op.State != "failed" || op.Err != wantReason.Text() || op.Reason != wantStep.Text() {
+			t.Fatalf("destroy = state:%q err:%q reason:%q, want failed %q / %q", op.State, op.Err, op.Reason, wantReason.Text(), wantStep.Text())
+		}
+		if op.Public.Category().Code() != reason.BoundServiceOwnershipChanged || op.Public.Reason().Code() != reason.DestroyBlockers {
+			t.Fatalf("destroy Public = (%q, %q), want (%q, %q)", op.Public.Category().Code(), op.Public.Reason().Code(), reason.BoundServiceOwnershipChanged, reason.DestroyBlockers)
+		}
+
+		events, err := f.store.EventsAfter(ctx, op.ID, 0, 100)
+		if err != nil {
+			t.Fatalf("EventsAfter: %v", err)
+		}
+		var blocked []string
+		for _, ev := range events {
+			if ev.Kind == "blocked" {
+				var re api.ReasonEvent
+				if err := json.Unmarshal(ev.Data, &re); err != nil {
+					t.Fatalf("unmarshal blocked event: %v", err)
+				}
+				blocked = append(blocked, re.Reason)
+			}
+		}
+		if !slices.Equal(blocked, []string{wantReason.Text()}) {
+			t.Fatalf("blocked events = %q, want [%q]", blocked, wantReason.Text())
+		}
+	})
+}
+
+func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
+	t.Run("preview ingress conflicts stay in preview and never become terminal reason on remove or destroy", func(t *testing.T) {
+		s := openStore(t)
+		c := &Controller{Store: s, Environment: "test"}
+		ctx := t.Context()
+
+		const secretLookalike = "secret LATE_DB is not set"
+		const statefulLookalike = "removing stateful app db needs --allow-recreate"
+		const routeConflict = "route api.example.com belongs to app other"
+
+		// Removal with preview-only conflicts spelling a public refusal keeps them in plan.Blockers
+		// but fails terminally with RemovePreflightFailed and never acquires the lookalike reason.
+		rm := &removal{plan: RemovePlan{App: "api"}}
+		rm.addPreviewConflicts([]string{secretLookalike, routeConflict})
+		rm.compactBlockers()
+		if !slices.Equal(rm.plan.Blockers, []string{secretLookalike, routeConflict}) {
+			t.Fatalf("rm.plan.Blockers = %q, want preview conflicts preserved", rm.plan.Blockers)
+		}
+		if len(rm.blockers) != 0 || rm.legacyBlocker != "" {
+			t.Fatalf("preview conflicts promoted into removal blockers: blockers=%v legacy=%q", rm.blockers, rm.legacyBlocker)
+		}
+		rmOut, blocked := c.blockedOutcome(ctx, "op-rm-preview", stepRemoveBlockers, rm.blockers, rm.legacyBlocker, rm.plan.Blockers, errRemovePreflight)
+		if !blocked {
+			t.Fatal("expected blocked=true for removal preview conflict")
+		}
+		if rmOut.State != "failed" || rmOut.Err != "remove preflight failed" || rmOut.Reason != reason.Fixed(reason.RemoveBlockers).Text() {
+			t.Fatalf("remove outcome = state:%q err:%q reason:%q, want remove preflight failed / %q", rmOut.State, rmOut.Err, rmOut.Reason, reason.Fixed(reason.RemoveBlockers).Text())
+		}
+		if rmOut.Public.Category().Code() != reason.RemovePreflightFailed || rmOut.Public.Reason().Code() != reason.RemoveBlockers {
+			t.Fatalf("remove Public = (%q, %q), want (%q, %q)", rmOut.Public.Category().Code(), rmOut.Public.Reason().Code(), reason.RemovePreflightFailed, reason.RemoveBlockers)
+		}
+
+		// Destroy inheriting nested preview conflicts plus outer ingress conflicts stays on DestroyPreflightFailed.
+		nested := &removal{plan: RemovePlan{App: "db"}}
+		nested.addPreviewConflicts([]string{statefulLookalike})
+		nested.compactBlockers()
+		d := &destruction{}
+		d.blockers = append(d.blockers, nested.blockers...)
+		d.plan.Blockers = append(d.plan.Blockers, nested.plan.Blockers...)
+		d.addPreviewConflicts([]string{secretLookalike})
+		d.blockers = slices.Compact(d.blockers)
+		d.plan.Blockers = slices.Compact(d.plan.Blockers)
+		if !slices.Equal(d.plan.Blockers, []string{statefulLookalike, secretLookalike}) {
+			t.Fatalf("d.plan.Blockers = %q, want preview conflicts preserved", d.plan.Blockers)
+		}
+		if len(d.blockers) != 0 || d.legacyBlocker != "" {
+			t.Fatalf("preview conflicts promoted into destroy blockers: blockers=%v legacy=%q", d.blockers, d.legacyBlocker)
+		}
+		dsOut, blocked := c.blockedOutcome(ctx, "op-ds-preview", stepDestroyBlockers, d.blockers, d.legacyBlocker, d.plan.Blockers, errDestroyPreflight)
+		if !blocked {
+			t.Fatal("expected blocked=true for destroy preview conflict")
+		}
+		if dsOut.State != "failed" || dsOut.Err != "destroy preflight failed" || dsOut.Reason != reason.Fixed(reason.DestroyBlockers).Text() {
+			t.Fatalf("destroy outcome = state:%q err:%q reason:%q, want destroy preflight failed / %q", dsOut.State, dsOut.Err, dsOut.Reason, reason.Fixed(reason.DestroyBlockers).Text())
+		}
+		if dsOut.Public.Category().Code() != reason.DestroyPreflightFailed || dsOut.Public.Reason().Code() != reason.DestroyBlockers {
+			t.Fatalf("destroy Public = (%q, %q), want (%q, %q)", dsOut.Public.Category().Code(), dsOut.Public.Reason().Code(), reason.DestroyPreflightFailed, reason.DestroyBlockers)
+		}
+	})
+
+	t.Run("real removal ownership refusal carries typed code without reparsing", func(t *testing.T) {
+		f := newDestroyFixture(t, false)
+		f.docker.bound.mu.Lock()
+		for i, svc := range f.docker.bound.services {
+			svc.ID = "replaced-" + svc.ID
+			f.docker.bound.services[i] = svc
+		}
+		f.docker.bound.mu.Unlock()
+
+		ctx := t.Context()
+		admin := Actor{ID: "admin", Admin: true}
+		op, _, err := admit(t, f.ctrl, ctx, admin, Request{DeployRequest: api.DeployRequest{RequestID: "rm-owner", Kind: "remove", App: "api"}})
+		if err != nil {
+			t.Fatalf("admit remove: %v", err)
+		}
+		if err := f.ctrl.Drain(ctx); err != nil {
+			t.Fatalf("drain remove: %v", err)
+		}
+		got, err := f.store.Operation(ctx, op.ID)
+		if err != nil {
+			t.Fatalf("Operation: %v", err)
+		}
+		if got.State != "failed" || got.Err != "bound service ownership changed" || got.Reason != reason.Fixed(reason.RemoveBlockers).Text() {
+			t.Fatalf("remove = state:%q err:%q reason:%q", got.State, got.Err, got.Reason)
+		}
+		if got.Public.Category().Code() != reason.BoundServiceOwnershipChanged || got.Public.Reason().Code() != reason.RemoveBlockers {
+			t.Fatalf("remove Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.BoundServiceOwnershipChanged, reason.RemoveBlockers)
+		}
+	})
 }
