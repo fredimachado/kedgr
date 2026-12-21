@@ -781,6 +781,9 @@ func (s *Store) LatestEvents(ctx context.Context, kinds []string, since time.Tim
 
 func resolveFinishReason(op Operation, o Outcome) (errText, reasonText string, metadata []byte, err error) {
 	if !o.Public.IsZero() {
+		if o.Public.Category().Code() == reason.RecoveryResolved {
+			return "", "", nil, errors.New("recovery resolution category requires ResolveRecovery")
+		}
 		rec := reason.RecordOf(o.Public.Category(), o.Public.Reason())
 		if rec.Reason().IsZero() && op.Reason != "" {
 			if !op.Public.IsZero() && !op.Public.Reason().IsZero() {

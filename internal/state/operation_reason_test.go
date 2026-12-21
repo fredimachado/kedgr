@@ -642,6 +642,46 @@ func TestFinishKeepsReasonAndMetadataTogether(t *testing.T) {
 			t.Fatalf("rolled-back Finish left reason_meta behind: %q", string(meta))
 		}
 	})
+
+	t.Run("rejects RecoveryResolved category on ordinary Finish", func(t *testing.T) {
+		s, _, _ := testStore(t)
+		op, _, err := s.Admit(ctx, Admission{RequestID: "finish-recovery-cat", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeEvents, err := s.EventsAfter(ctx, op.ID, 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		forged := reason.RecordOf(reason.Fixed(reason.RecoveryResolved), reason.RoleHealthcheck("web", "worker"))
+		if forged.IsZero() {
+			t.Fatal("expected valid RecoveryResolved + actionable record")
+		}
+		if err := s.Finish(ctx, op.ID, Outcome{State: "failed", Public: forged}); err == nil {
+			t.Fatal("Finish accepted RecoveryResolved category on an ordinary operation")
+		}
+		got, err := s.Operation(ctx, op.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != "running" || got.Err != "" || got.Reason != "" || !got.Public.IsZero() {
+			t.Fatalf("rejected Finish mutated operation: %+v", got)
+		}
+		var meta []byte
+		if err := s.db.QueryRowContext(ctx, `SELECT reason_meta FROM operations WHERE id=?`, op.ID).Scan(&meta); err != nil {
+			t.Fatal(err)
+		}
+		if meta != nil {
+			t.Fatalf("rejected Finish wrote reason_meta: %q", string(meta))
+		}
+		afterEvents, err := s.EventsAfter(ctx, op.ID, 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterEvents) != len(beforeEvents) {
+			t.Fatalf("rejected Finish appended events: got %d, want %d", len(afterEvents), len(beforeEvents))
+		}
+	})
 }
 
 func TestResolveRecoveryPreservesTypedAndLegacyReasons(t *testing.T) {
