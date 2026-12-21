@@ -320,7 +320,7 @@ func (c *Controller) connectorCurrent(ctx context.Context, creq Request, image s
 			return false
 		}
 		where := creq.Manifest.RoleWhere(manifest.ConnectorAppName, b.Role)
-		constraints := placementConstraints(where)
+		constraints := manifest.Constraints(where)
 		slices.Sort(constraints)
 		slices.Sort(spec.TaskTemplate.Placement.Constraints)
 		if !slices.Equal(spec.TaskTemplate.Placement.Constraints, constraints) {
