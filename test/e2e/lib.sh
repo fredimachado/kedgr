@@ -57,6 +57,26 @@ REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 # The tokens that setup.sh wrote. Before setup has run there are none, and the CLI says so.
 if [ -f "$RUN/env.sh" ]; then . "$RUN/env.sh"; fi
 
+# current_schema_version prints the latest schema version from the built source's schemaSteps table.
+current_schema_version() {
+  local file="$SRC/internal/state/schema.go" v
+  if [ ! -f "$file" ]; then
+    file="$REPO/internal/state/schema.go"
+  fi
+  v=$(python3 - "$file" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"var\s+schemaSteps\s*=\s*\[\.\.\.\]schemaStep\s*\{(.*?)^\}", src, re.S | re.M)
+assert m, f"schemaSteps table not found in {sys.argv[1]}"
+nums = [int(n) for n in re.findall(r"(?m)^\s*([0-9]+)\s*:", m.group(1))]
+assert nums, f"no schema steps found in {sys.argv[1]}"
+print(max(nums))
+PY
+  ) || return 1
+  [ -n "$v" ] || return 1
+  printf '%s\n' "$v"
+}
+
 # cloudflare_oauth_runtime ORIGIN [files|none] [CALLBACK]: opt a scenario into the tagged CLI's isolated OAuth runtime.
 # Call after setup and after starting the fake; ordinary CLI and agent entry paths do not use these overrides.
 cloudflare_oauth_runtime() {

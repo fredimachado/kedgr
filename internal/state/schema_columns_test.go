@@ -3,8 +3,11 @@ package state
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -182,5 +185,56 @@ func TestSchema23KeepsAManualLock(t *testing.T) {
 	}
 	if err := s.ReleaseManual(t.Context(), Actor{ID: "alice"}); err != nil {
 		t.Fatalf("release of the upgraded manual lock: %v", err)
+	}
+}
+
+func TestE2ESchemaVersionHelperMatchesSchemaVersion(t *testing.T) {
+	raw, err := os.ReadFile("schema.go")
+	if err != nil {
+		t.Fatalf("read schema.go: %v", err)
+	}
+	tableRe := regexp.MustCompile(`(?ms)var\s+schemaSteps\s*=\s*\[\.\.\.\]schemaStep\s*\{(.*?)^\}`)
+	m := tableRe.FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("schemaSteps table not found in schema.go using e2e lib.sh regex")
+	}
+	stepRe := regexp.MustCompile(`(?m)^\s*([0-9]+)\s*:`)
+	matches := stepRe.FindAllSubmatch(m[1], -1)
+	if len(matches) == 0 {
+		t.Fatal("no schema step numbers matched in schemaSteps")
+	}
+	highest := 0
+	for _, sm := range matches {
+		n, err := strconv.Atoi(string(sm[1]))
+		if err != nil {
+			t.Fatalf("parse step %q: %v", sm[1], err)
+		}
+		if n > highest {
+			highest = n
+		}
+	}
+	if highest != schemaVersion {
+		t.Fatalf("e2e helper parsed schema version %d, want schemaVersion %d", highest, schemaVersion)
+	}
+
+	root := filepath.Join("..", "..")
+	libRaw, err := os.ReadFile(filepath.Join(root, "test", "e2e", "lib.sh"))
+	if err != nil {
+		t.Fatalf("read test/e2e/lib.sh: %v", err)
+	}
+	if !strings.Contains(string(libRaw), "current_schema_version()") {
+		t.Fatal("test/e2e/lib.sh missing current_schema_version helper")
+	}
+	for _, rel := range []string{
+		filepath.Join("test", "e2e", "scenarios", "79-setup-state-rollback.sh"),
+		filepath.Join("test", "e2e", "scenarios", "135-cloudflare-agent.sh"),
+	} {
+		data, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		if !strings.Contains(string(data), "$(current_schema_version)") {
+			t.Errorf("%s does not derive schema version via current_schema_version", rel)
+		}
 	}
 }

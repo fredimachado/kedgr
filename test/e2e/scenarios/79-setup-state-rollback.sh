@@ -81,7 +81,7 @@ PY
 
 # Build before handing HOME to the disposable SSH fixture.
 (cd "$SRC" && CGO_ENABLED=0 "$GO" build -buildvcs=false -o "$schema_query" "$build_dir/schema-query.go")
-current_schema=$(sed -nE 's/^[[:space:]]*([0-9]+):.*/\1/p' "$SRC/internal/state/schema.go" | tail -n1)
+current_schema=$(current_schema_version) || die "read current schema version"
 next_schema=$((current_schema+1))
 build_candidate "$next_schema"
 
