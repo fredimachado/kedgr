@@ -298,17 +298,7 @@ func (c *Controller) runRestoreCommand(ctx context.Context, op state.Operation, 
 			step(line)
 		}
 		exp := commandReason(failure)
-		switch {
-		case exp.IsZero():
-			return failedAt(stepRestoreCommand, reason.Fixed(reason.RestoreCommandFailed))
-		case exp.Evidence() && exp.FitsExplanation():
-			cat := reason.Fixed(reason.RestoreCommandFailed)
-			return failedOutcomeAt(stepRestoreCommand, cat, state.Outcome{Public: reason.RecordOf(cat, exp)})
-		default:
-			out := failedAt(stepRestoreCommand, errRestoreCommandFailed)
-			out.Reason = printable(exp.Text(), maxCommandReason)
-			return out
-		}
+		return failedOutcomeAt(stepRestoreCommand, errRestoreCommandFailed, withEvidence(state.Outcome{}, exp))
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, 1, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
 		return failedAt(stepRestoreResult, reason.Fixed(reason.RestoreJournalFailed))
@@ -343,7 +333,7 @@ func commandReason(f *backup.CommandError) reason.Reason {
 	case f.Outcome.TimedOut:
 		return reason.CommandTimeout(f.Timeout, f.Outcome.Excerpt)
 	case !f.Outcome.Refusal.IsZero():
-		return f.Outcome.Refusal
+		return reason.CommandRefusal(f.Outcome.Refusal)
 	default:
 		return reason.Reason{}
 	}
@@ -375,7 +365,7 @@ func (c *Controller) recoverRestore(ctx context.Context, op state.Operation, int
 	} else if c.cleanRestore(ctx, intents) {
 		msg = errRestoreCleaned
 	}
-	return c.finish(ctx, op, state.Outcome{State: "interrupted", Err: msg.Text()}, target{})
+	return c.finish(ctx, op, interruptedOutcome(msg, state.Outcome{}), target{})
 }
 
 // restoresIntoCommand reports whether the journal says the restore feeds a command.

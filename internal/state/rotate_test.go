@@ -69,7 +69,7 @@ func fillState(t *testing.T, s *Store) (opID string) {
 	if err = s.PutDiagnostics(ctx, op.ID, []json.RawMessage{json.RawMessage(`{"line":"boom"}`), json.RawMessage(`{"line":"bang"}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, op.ID, Outcome{State: "failed", Err: "rollout failed and was cleaned up"}); err != nil {
+	if err = s.Finish(ctx, op.ID, Outcome{State: "failed"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.CreateApproval(ctx, newApproval("secret set DATABASE_URL"), []byte(`{"name":"DATABASE_URL","value":"held-value"}`)); err != nil {

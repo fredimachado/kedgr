@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -259,7 +260,7 @@ func gateRowsWithOpener(t *testing.T, protected bool, open func(string, string, 
 			if err != nil {
 				f.t.Fatal(err)
 			}
-			if err := f.s.Finish(context.Background(), op.ID, state.Outcome{State: "recovery_required", Err: "service recovery required"}); err != nil {
+			if err := f.s.Finish(context.Background(), op.ID, state.Outcome{State: "recovery_required", Public: reason.RecordOf(reason.Fixed(reason.ServiceRecoveryRequired), reason.Reason{})}); err != nil {
 				f.t.Fatal(err)
 			}
 		}, func(f *approvalFixture) string {

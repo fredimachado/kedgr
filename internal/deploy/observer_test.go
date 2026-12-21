@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -345,7 +346,7 @@ func TestRecoveryThatLaterFinishesARecoveryRequiredOperationIsMarkedResumed(t *t
 		t.Fatal(err)
 	}
 	// An earlier recovery attempt gave up.
-	if err = s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "service recovery required"}); err != nil {
+	if err = s.Finish(ctx, op.ID, recoveryOutcome(reason.Fixed(reason.ServiceRecoveryRequired), state.Outcome{})); err != nil {
 		t.Fatal(err)
 	}
 	obs := &recordingObserver{}

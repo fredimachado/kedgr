@@ -814,13 +814,14 @@ func (c *Controller) Recover(ctx context.Context) error {
 		return c.finishRecovery(ctx, op, failedAt(stepPullInterrupted, errPullInterrupted))
 	}
 	before, after := recordedSchema(op, intents)
-	reason := ""
+	var ev reason.Reason
 	// A retry of an operation already marked recovery_required must not append another event and audit row.
-	required := func(msg string) error {
+	required := func(cat reason.Reason) error {
 		if op.State == "recovery_required" {
 			return ErrRecoveryPending
 		}
-		return c.finishRecovery(ctx, op, state.Outcome{State: "recovery_required", Err: msg, SchemaBefore: before, SchemaAfter: after, Reason: reason})
+		base := state.Outcome{SchemaBefore: before, SchemaAfter: after}
+		return c.finishRecovery(ctx, op, recoveryOutcome(cat, withEvidence(base, ev)))
 	}
 	hasHooks := false
 	composeRun := false
@@ -836,18 +837,18 @@ func (c *Controller) Recover(ctx context.Context) error {
 			barrier = &copyIntent
 		} else if i.Kind == "exec" && i.Phase == "finished" {
 		} else if i.Kind != "create" && i.Kind != "update" {
-			return required("unsupported recovery step")
+			return required(reason.Fixed(reason.UnsupportedRecoveryStep))
 		}
 	}
 	if hasHooks {
 		if err = c.recoverHooks(ctx, op.ID); err != nil {
-			return required("one-off recovery required")
+			return required(reason.Fixed(reason.OneOffRecoveryRequired))
 		}
 	}
 	if barrier != nil {
 		out, err := c.recoverBarrier(ctx, intents, *barrier)
 		if err != nil {
-			return required("verified release requires inspection")
+			return required(reason.Fixed(reason.VerifiedReleaseInspection))
 		}
 		if out.SchemaBefore == "" {
 			out.SchemaBefore = before
@@ -859,20 +860,20 @@ func (c *Controller) Recover(ctx context.Context) error {
 	}
 	if composeRun {
 		// Compose has no compensation: the next deploy converges the project, as up is idempotent.
-		return c.finishRecovery(ctx, op, state.Outcome{State: "interrupted", Err: errComposeInterrupted.Text(), SchemaBefore: before, SchemaAfter: after})
+		return c.finishRecovery(ctx, op, interruptedOutcome(errComposeInterrupted, state.Outcome{SchemaBefore: before, SchemaAfter: after}))
 	}
-	reason = c.captureInterrupted(ctx, op.ID, intents).Text()
+	ev = c.captureInterrupted(ctx, op.ID, intents)
 	if err = c.compensateRollout(ctx, op.App, intents); err != nil {
-		return required("service recovery required")
+		return required(reason.Fixed(reason.ServiceRecoveryRequired))
 	}
 	for _, i := range intents {
 		if i.Kind == connectorRemoveKind && i.Phase != "finished" {
 			if err := c.finishConnectorReplacement(ctx, op.ID, i); err != nil {
-				return required(errConnectorReplaceRecovery.Text())
+				return required(errConnectorReplaceRecovery)
 			}
 		}
 	}
-	return c.finishRecovery(ctx, op, state.Outcome{State: "interrupted", Err: "operation interrupted and cleaned up", SchemaBefore: before, SchemaAfter: after, Reason: reason})
+	return c.finishRecovery(ctx, op, interruptedOutcome(reason.Fixed(reason.OperationInterruptedCleaned), withEvidence(state.Outcome{SchemaBefore: before, SchemaAfter: after}, ev)))
 }
 
 // recordedSchema returns the schema states of an operation, falling back to the versions its finished one-offs journaled.

@@ -259,7 +259,7 @@ func TestControllerWithoutHostsRefusesHostWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out := c.runExec(ctx, op, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{App: "app", Command: []string{"true"}}}); out.State != "failed" || out.Err != "exec target unavailable" {
+	if out := c.runExec(ctx, op, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{App: "app", Command: []string{"true"}}}); out.State != "failed" || out.Public.Category().Text() != "exec target unavailable" {
 		t.Fatalf("exec outcome %+v", out)
 	}
 

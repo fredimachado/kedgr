@@ -182,7 +182,7 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 	_, runErr := c.runOneOff(ctx, op.ID, p, oneOff{Ordinal: runOrdinal, Kind: "run", Role: t.Role, Argv: req.Command, Timeout: t.Timeout, Resources: t.Limits, Volumes: t.Volumes, host: h, server: server})
 	container, exit, finished, err := c.runContainer(ctx, op.ID)
 	if err != nil {
-		return state.Outcome{State: "recovery_required", Err: "run journal requires recovery"}
+		return recoveryOutcome(reason.Fixed(reason.RunJournalRecovery), state.Outcome{})
 	}
 	outcome = failedAt(stepRunExecution, errRunNonzero)
 	switch {
@@ -201,7 +201,7 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 			cancel()
 			var status *engine.StatusError
 			if err != nil && (!errors.As(err, &status) || status.Code != 404) {
-				return state.Outcome{State: "recovery_required", Err: "one-off outcome uncertain"}
+				return recoveryOutcome(reason.Fixed(reason.OneOffUncertainCategory), state.Outcome{})
 			}
 		}
 		exit = -1
@@ -215,7 +215,7 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 	}
 	if container != "" {
 		if err = c.recordRunOutput(ctx, e, op.ID, req.Command, container, exit, redact); err != nil {
-			return state.Outcome{State: "recovery_required", Err: "run result unavailable"}
+			return recoveryOutcome(reason.Fixed(reason.RunResultUnavailable), state.Outcome{})
 		}
 		rmCtx, cancel := captureContext(ctx)
 		_ = e.RemoveContainer(rmCtx, container) //nolint:errcheck // The recorded command output and exit status determine the operation outcome.

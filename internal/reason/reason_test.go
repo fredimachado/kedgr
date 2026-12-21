@@ -515,6 +515,25 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"exec.preparation_failed", "exec preparation failed", "", false},
 	{"exec.journal_failed", "exec journal failed", "", false},
 	{"exec.nonzero", "exec returned nonzero", "", false},
+
+	{"rollout.recovery_required", "rollout recovery required", "", false},
+	{"deploy.post_deploy_uncertain", "post-deploy command outcome uncertain", "", false},
+	{"schema_revert.outcome_uncertain", "schema revert outcome uncertain", "", false},
+	{"operation.interrupted_cleaned", "operation interrupted and cleaned up", "", false},
+	{"recovery.unsupported_step", "unsupported recovery step", "", false},
+	{"recovery.oneoff_required", "one-off recovery required", "", false},
+	{"recovery.verified_release_inspection", "verified release requires inspection", "", false},
+	{"recovery.service_required", "service recovery required", "", false},
+	{"recovery.service_update", "service update requires recovery", "", false},
+	{"recovery.service_health", "service health requires recovery", "", false},
+	{"recovery.service_drain", "service drain requires recovery", "", false},
+	{"recovery.service_journal", "service journal requires recovery", "", false},
+	{"exec.outcome_uncertain", "exec outcome uncertain", "", false},
+	{"deploy.verification_unavailable", "verification unavailable", "", false},
+	{"deploy.release_recording_failed", "release recording failed", "", false},
+	{"exec.result_unavailable", "exec result unavailable", "", false},
+	{"run.journal_recovery", "run journal requires recovery", "", false},
+	{"run.result_unavailable", "run result unavailable", "", false},
 }
 
 var expectedFixedEvidence = map[Code]bool{

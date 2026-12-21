@@ -56,7 +56,7 @@ func TestOperationReadWire(t *testing.T) {
 	if err := f.s.AppendEvent(ctx, op.ID, state.Event{Kind: "verify", Data: json.RawMessage(`{"step":"ready","app":"legacy","status":"ok","role":"web","check":"network"}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.s.Finish(ctx, op.ID, state.Outcome{State: "failed", Err: "rollout failed and was cleaned up", Reason: "role web failed"}); err != nil {
+	if err := f.s.Finish(ctx, op.ID, state.Outcome{State: "failed", Event: json.RawMessage(`{"reason":"role web failed","state":"failed"}`)}); err != nil {
 		t.Fatal(err)
 	}
 	db, err := sql.Open("sqlite", filepath.Join(f.dir, "state.db"))
@@ -64,7 +64,7 @@ func TestOperationReadWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`UPDATE operations SET started=1700000000000`); err != nil {
+	if _, err := db.Exec(`UPDATE operations SET started=1700000000000, error='rollout failed and was cleaned up', reason='role web failed', reason_meta=NULL WHERE id=?`, op.ID); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ name, path string }{
@@ -128,7 +128,7 @@ func TestHistoryReadWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.s.Finish(ctx, failed.ID, state.Outcome{State: "failed", Err: "rollout failed and was cleaned up", Reason: "role web failed", SchemaBefore: "v1", SchemaAfter: "v2"}); err != nil {
+	if err := f.s.Finish(ctx, failed.ID, state.Outcome{State: "failed", SchemaBefore: "v1", SchemaAfter: "v2"}); err != nil {
 		t.Fatal(err)
 	}
 	db, err := sql.Open("sqlite", filepath.Join(f.dir, "state.db"))
@@ -136,7 +136,7 @@ func TestHistoryReadWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, q := range []string{`UPDATE releases SET created=1700000000000`, `UPDATE operations SET started=1700000001000 WHERE request_id='wire-fail'`, `UPDATE audit SET created=1700000002000`} {
+	for _, q := range []string{`UPDATE releases SET created=1700000000000`, `UPDATE operations SET started=1700000001000, error='rollout failed and was cleaned up', reason='role web failed', reason_meta=NULL WHERE request_id='wire-fail'`, `UPDATE audit SET created=1700000002000`} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatal(err)
 		}

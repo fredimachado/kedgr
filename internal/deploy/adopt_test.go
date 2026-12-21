@@ -707,8 +707,8 @@ func TestAdoptionVolumeMismatchOperationKeepsRefusal(t *testing.T) {
 
 	// Also exercise runAdoption directly to pin its typed refusal propagation independently of runDeploy.
 	direct := c.runAdoption(context.Background(), op, req, false)
-	if direct.State != "failed" || direct.Err != want || direct.Reason != want {
-		t.Fatalf("runAdoption direct state=%s err=%q reason=%q, want failed with %q", direct.State, direct.Err, direct.Reason, want)
+	if direct.State != "failed" || direct.Public.Category().Text() != want || direct.Public.Reason().Text() != want {
+		t.Fatalf("runAdoption direct state=%s err=%q reason=%q, want failed with %q", direct.State, direct.Public.Category().Text(), direct.Public.Reason().Text(), want)
 	}
 	if direct.Public.Category().Code() != reason.AdoptVolumeChange || direct.Public.Reason().Code() != reason.AdoptVolumeChange {
 		t.Fatalf("runAdoption direct Public = (%q, %q), want %q", direct.Public.Category().Code(), direct.Public.Reason().Code(), reason.AdoptVolumeChange)

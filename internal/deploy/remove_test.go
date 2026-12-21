@@ -1022,7 +1022,7 @@ func TestRemoveFailsWhenPlannedVolumeHasNoRecordedHost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if out.State != "failed" || out.Err != errRemoveVolume.Text() {
+	if out.State != "failed" || out.Public.Category().Text() != errRemoveVolume.Text() {
 		t.Fatalf("remove with missing volumeHost = %+v, want failed %q", out, errRemoveVolume)
 	}
 	if len(f.docker.removed) != 0 {

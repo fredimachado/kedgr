@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"kedgr/internal/deploy"
 	"kedgr/internal/state"
 	"net/http"
@@ -221,7 +222,18 @@ func TestHistoryIncludesFailuresWithoutPrivateErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, op.ID, state.Outcome{State: "failed", Err: "private-canary"}); err != nil {
+	if err = s.Finish(ctx, op.ID, state.Outcome{State: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.ExecContext(ctx, `UPDATE operations SET error='private-canary', reason='', reason_meta=NULL WHERE id=?`, op.ID); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
 		t.Fatal(err)
 	}
 	token := "bty.demo.lab." + strings.Repeat("a", 64)

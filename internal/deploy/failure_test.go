@@ -34,23 +34,20 @@ func TestFailureStepReasonsArePublic(t *testing.T) {
 		if typed.State != "failed" || typed.Public.Category() != reason.Fixed(reason.OperationFailed) || typed.Public.Reason() != r {
 			t.Errorf("step %d: typed failedAt(zero) = %+v", step, typed)
 		}
-		if typed.Err != reason.Fixed(reason.OperationFailed).Text() || typed.Reason != r.Text() {
-			t.Errorf("step %d: rendered strings err=%q reason=%q disagree with Public %+v", step, typed.Err, typed.Reason, typed.Public)
-		}
-		if !safeReasonOK(typed.Reason) || !strings.Contains(typed.Reason, "failed") || !strings.Contains(typed.Reason, ": ") {
+		if !safeReasonOK(typed.Public.Reason().Text()) || !strings.Contains(typed.Public.Reason().Text(), "failed") || !strings.Contains(typed.Public.Reason().Text(), ": ") {
 			t.Errorf("step %d: invalid public failure %+v", step, typed)
 		}
-		if seenText[typed.Reason] {
-			t.Errorf("duplicate failure step %q", typed.Reason)
+		if seenText[typed.Public.Reason().Text()] {
+			t.Errorf("duplicate failure step %q", typed.Public.Reason().Text())
 		}
-		seenText[typed.Reason] = true
+		seenText[typed.Public.Reason().Text()] = true
 	}
 
 	// Out-of-range steps cannot panic or yield a zero reason.
 	for _, invalid := range []failureStep{failureStepCount, failureStepCount + 100} {
 		got := failedAt(invalid, reason.Reason{})
 		wantStep := reason.Fixed(reason.OperationDispatch)
-		if got.State != "failed" || got.Public.Category() != reason.Fixed(reason.OperationFailed) || got.Public.Reason() != wantStep || got.Reason != wantStep.Text() {
+		if got.State != "failed" || got.Public.Category() != reason.Fixed(reason.OperationFailed) || got.Public.Reason() != wantStep {
 			t.Errorf("invalid step %d: got %+v, want fallback step %+v", invalid, got, wantStep)
 		}
 	}
@@ -82,23 +79,16 @@ func TestFailureAnnotationPreservesVerifiedOutcome(t *testing.T) {
 			want := before
 			want.State = "failed"
 			want.Public = wantRec
-			want.Err = wantRec.Category().Text()
-			want.Reason = wantRec.Reason().Text()
 			if got := failedOutcomeAt(stepDeployPublish, tc.category, before); !reflect.DeepEqual(got, want) {
 				t.Fatalf("typed failure changed verified deployment data: got %+v, want %+v", got, want)
 			}
 		})
 	}
 
-	// Never derive Public from legacy string fields on the incoming outcome.
-	stringOnly := state.Outcome{
-		Err:    "secret LATE_DB is not set",
-		Reason: "role web: task exited with code 1",
-	}
-	gotFromStrings := failedOutcomeAt(stepDeployPublish, reason.Reason{}, stringOnly)
+	gotFromZero := failedOutcomeAt(stepDeployPublish, reason.Reason{}, state.Outcome{})
 	wantFallback := reason.RecordOf(reason.Fixed(reason.OperationFailed), reason.Fixed(reason.DeployPublish))
-	if gotFromStrings.Public != wantFallback || gotFromStrings.Err != wantFallback.Category().Text() || gotFromStrings.Reason != wantFallback.Reason().Text() {
-		t.Fatalf("failedOutcomeAt derived Public from string fields: got %+v, want %+v", gotFromStrings, wantFallback)
+	if gotFromZero.Public != wantFallback {
+		t.Fatalf("failedOutcomeAt(zero) = %+v, want %+v", gotFromZero.Public, wantFallback)
 	}
 
 	gotTypedFresh := failedAt(stepDeployPrepare, reason.Fixed(reason.OperationFailed))
@@ -146,19 +136,16 @@ func TestFailureReasonPrefersActionablePublicError(t *testing.T) {
 			if out.Public.Category() != tc.wantCat || out.Public.Reason() != tc.wantExp {
 				t.Fatalf("Public = {cat:%+v exp:%+v}, want {cat:%+v exp:%+v}", out.Public.Category(), out.Public.Reason(), tc.wantCat, tc.wantExp)
 			}
-			if out.Err != tc.wantCat.Text() || out.Reason != tc.wantExp.Text() {
-				t.Fatalf("rendered err=%q reason=%q; want err=%q reason=%q", out.Err, out.Reason, tc.wantCat.Text(), tc.wantExp.Text())
-			}
 			if out.Public.Category().PublicText() != tc.wantPublicText {
 				t.Fatalf("PublicText() = %q, want %q", out.Public.Category().PublicText(), tc.wantPublicText)
 			}
 			if !out.Public.Reason().FitsExplanation() {
-				t.Fatalf("selected explanation does not fit: %q", out.Reason)
+				t.Fatalf("selected explanation does not fit: %q", out.Public.Reason().Text())
 			}
 
 			// Existing verified evidence wins over both step and actionable category.
-			withEv := failedOutcomeAt(stepDeployRoleSpec, tc.category, state.Outcome{Public: reason.RecordOf(reason.Reason{}, ev)})
-			if withEv.Public.Reason() != ev || withEv.Reason != ev.Text() || withEv.Public.Category() != tc.wantCat || withEv.Err != tc.wantCat.Text() {
+			withEv := failedOutcomeAt(stepDeployRoleSpec, tc.category, withEvidence(state.Outcome{}, ev))
+			if withEv.Public.Reason() != ev || withEv.Public.Category() != tc.wantCat {
 				t.Fatalf("verified evidence overwritten: got %+v", withEv)
 			}
 		})

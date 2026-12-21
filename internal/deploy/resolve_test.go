@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 	"strings"
 	"testing"
@@ -22,7 +23,7 @@ func stuckOperation(t *testing.T, s *state.Store) state.Operation {
 	if err = s.RecordIntent(ctx, op.ID, state.Intent{Kind: "update", Role: "web", Name: "svc", ServiceID: "id", Before: json.RawMessage(`{"Name":"svc","Env":["SECRET=x"]}`), Desired: json.RawMessage(`{"Name":"svc","Env":["SECRET=x"]}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "service recovery required"}); err != nil {
+	if err = s.Finish(ctx, op.ID, recoveryOutcome(reason.Fixed(reason.ServiceRecoveryRequired), state.Outcome{})); err != nil {
 		t.Fatal(err)
 	}
 	return op
@@ -109,7 +110,7 @@ func TestResolveRecoveryPersistsPublicReason(t *testing.T) {
 			op := stuckOperation(t, s)
 			ctx := context.Background()
 			if existing != "" {
-				if err := s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "service recovery required", Reason: existing}); err != nil {
+				if err := s.Finish(ctx, op.ID, recoveryOutcome(reason.Fixed(reason.ServiceRecoveryRequired), withEvidence(state.Outcome{}, reason.TaskExit("web", 1)))); err != nil {
 					t.Fatal(err)
 				}
 			}

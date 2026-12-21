@@ -155,8 +155,8 @@ func TestASchemaRevertChecksTheMigrationsCommandPlacement(t *testing.T) {
 		if _, err := c.Plan(context.Background(), admin, req); err == nil || err.Error() != refuse {
 			t.Errorf("plan: %v, want %q", err, refuse)
 		}
-		if out := c.runSchemaRevert(context.Background(), state.Operation{}, admin, req); out.State != "failed" || out.Err != refuse {
-			t.Errorf("revert %s %q, want failed %q", out.State, out.Err, refuse)
+		if out := c.runSchemaRevert(context.Background(), state.Operation{}, admin, req); out.State != "failed" || out.Public.Category().Text() != refuse {
+			t.Errorf("revert %s %q, want failed %q", out.State, out.Public.Category().Text(), refuse)
 		}
 		if len(f.calls) != 0 || f.spec != nil || len(f.specs) != 0 {
 			t.Errorf("the refused revert changed state: %v", f.calls)

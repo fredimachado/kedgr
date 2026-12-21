@@ -703,8 +703,8 @@ func TestAdoptionModeRefusals(t *testing.T) {
 
 				// Also exercise runAdoption directly so its error exposure is pinned independently of runDeploy's plan check.
 				direct := f.ctrl.runAdoption(ctx, op, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Adopt: true, Manifest: m}}, false)
-				if direct.State != "failed" || direct.Err != wantAdoptRoleMode || direct.Public.Category().Code() != reason.AdoptRoleMode || direct.Public.Reason().Code() != reason.AdoptRoleMode {
-					t.Fatalf("runAdoption direct state=%s err=%q public=(%q,%q), want failed %q (AdoptRoleMode)", direct.State, direct.Err, direct.Public.Category().Code(), direct.Public.Reason().Code(), wantAdoptRoleMode)
+				if direct.State != "failed" || direct.Public.Category().Text() != wantAdoptRoleMode || direct.Public.Category().Code() != reason.AdoptRoleMode || direct.Public.Reason().Code() != reason.AdoptRoleMode {
+					t.Fatalf("runAdoption direct state=%s err=%q public=(%q,%q), want failed %q (AdoptRoleMode)", direct.State, direct.Public.Category().Text(), direct.Public.Category().Code(), direct.Public.Reason().Code(), wantAdoptRoleMode)
 				}
 			})
 		}

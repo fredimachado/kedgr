@@ -425,7 +425,7 @@ func failedAt(step failureStep, category reason.Reason) state.Outcome {
 
 // A failure after the release barrier keeps its verified release and settings.
 // Verified evidence wins over an actionable public refusal that fits the explanation limit,
-// which wins over the fixed step fallback. Rendered string fields derive centrally from Public.
+// which wins over the fixed step fallback.
 func failedOutcomeAt(step failureStep, category reason.Reason, out state.Outcome) state.Outcome {
 	stepExp := stepReason(step)
 	if category.IsZero() || category.Evidence() || (category.Code() == reason.RecoveryResolved && step != stepOperationResolution) || reason.RecordOf(category, stepExp).IsZero() {
@@ -444,9 +444,51 @@ func failedOutcomeAt(step failureStep, category reason.Reason, out state.Outcome
 	}
 	out.State = "failed"
 	out.Public = rec
-	out.Err = rec.Category().Text()
-	out.Reason = rec.Reason().Text()
 	return out
+}
+
+// withEvidence attaches a verified, bounded evidence reason to out without altering
+// its state or sticky release, settings, protection and schema fields. Zero and
+// non-evidence values leave out unchanged.
+func withEvidence(out state.Outcome, r reason.Reason) state.Outcome {
+	if r.IsZero() || !r.Evidence() || !r.FitsExplanation() {
+		return out
+	}
+	if rec := reason.RecordOf(out.Public.Category(), r); !rec.IsZero() {
+		out.Public = rec
+	}
+	return out
+}
+
+// recoveryOutcome marks out as recovery_required with a typed category and any
+// verified evidence already attached to out. Sticky fields stay intact.
+func recoveryOutcome(category reason.Reason, out state.Outcome) state.Outcome {
+	out.State = "recovery_required"
+	out.Public = nonFailedRecord(category, out)
+	return out
+}
+
+// interruptedOutcome marks out as interrupted with a typed category and any
+// verified evidence already attached to out. Sticky fields stay intact.
+func interruptedOutcome(category reason.Reason, out state.Outcome) state.Outcome {
+	out.State = "interrupted"
+	out.Public = nonFailedRecord(category, out)
+	return out
+}
+
+func nonFailedRecord(category reason.Reason, out state.Outcome) reason.Record {
+	if category.IsZero() || category.Evidence() || category.Code() == reason.RecoveryResolved {
+		category = reason.Fixed(reason.OperationFailed)
+	}
+	var explanation reason.Reason
+	if ev := out.Public.Reason(); !ev.IsZero() && ev.Evidence() && ev.FitsExplanation() {
+		explanation = ev
+	}
+	rec := reason.RecordOf(category, explanation)
+	if rec.IsZero() {
+		rec = reason.RecordOf(reason.Fixed(reason.OperationFailed), explanation)
+	}
+	return rec
 }
 
 func runtimeFailureStep(kind string, restart, scale failureStep) failureStep {

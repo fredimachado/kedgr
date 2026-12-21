@@ -19,7 +19,7 @@ func TestReleaseAndOperationRecordTheModifiedFlag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, failed.ID, Outcome{State: "failed", Err: "private error"}); err != nil {
+	if err = s.Finish(ctx, failed.ID, Outcome{State: "failed"}); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -45,7 +45,7 @@ func TestReleaseAndOperationRecordTheModifiedFlag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, flagged.ID, Outcome{State: "rolled_back", Err: "private error"}); err != nil {
+	if err = s.Finish(ctx, flagged.ID, Outcome{State: "rolled_back"}); err != nil {
 		t.Fatal(err)
 	}
 	rows, err = s.DeployHistory(ctx, "app")

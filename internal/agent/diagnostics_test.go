@@ -8,6 +8,7 @@ import (
 	"kedgr/internal/deploy"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 	"net/http"
 	"net/http/httptest"
@@ -50,7 +51,7 @@ func newDiagnosticsFixture(t *testing.T) diagnosticsFixture {
 	if err = s.PutDiagnostics(ctx, failed.ID, []json.RawMessage{json.RawMessage(`{"kind":"task","name":"proj-app-web","role":"web","state":"failed","exit_code":1,"logs":"config: REQUIRED_SETTING is missing\n","captured":"2026-11-16T10:00:00Z"}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, failed.ID, state.Outcome{State: "failed", Err: "rollout failed and was cleaned up", Reason: "role web: task exited with code 1"}); err != nil {
+	if err = s.Finish(ctx, failed.ID, state.Outcome{State: "failed", Public: reason.RecordOf(reason.Fixed(reason.RolloutFailedCleanedUp), reason.TaskExit("web", 1))}); err != nil {
 		t.Fatal(err)
 	}
 	clean, _, err := s.Admit(ctx, state.Admission{RequestID: "r2", ActorID: "a", Kind: "deploy", App: "app", PublicRequest: []byte(`{}`)})

@@ -400,7 +400,7 @@ func TestComposeBeforeIngressPublishesAtApply(t *testing.T) {
 				if err = p.store.SetIngress(ctx, op.ID, state.IngressState{AccountID: ingressAccount, APITokenSecret: ingressSecret, TunnelID: p.cf.AddTunnel(p.m.TunnelName(p.c.Environment), true), TunnelName: p.m.TunnelName(p.c.Environment), DNS: true}); err != nil {
 					t.Fatal(err)
 				}
-				if err = p.store.Finish(ctx, op.ID, state.Outcome{State: "failed", Err: "rollout failed and was cleaned up"}); err != nil {
+				if err = p.store.Finish(ctx, op.ID, failedAt(stepDeployRollout, reason.Fixed(reason.RolloutFailedCleanedUp))); err != nil {
 					t.Fatal(err)
 				}
 				p.calls.reset()
@@ -748,7 +748,7 @@ func TestComposeAdoptionPublishesWithoutUp(t *testing.T) {
 			t.Fatal(err)
 		}
 		if out.State != "succeeded" {
-			t.Fatalf("handoff start %s: %s", out.State, out.Err)
+			t.Fatalf("handoff start %s: %s", out.State, out.Public.Category().Text())
 		}
 		if calls := p.calls.all(); len(calls) != 0 || len(verifyEvents(t, p.store, op.ID)) != 0 {
 			t.Fatalf("handoff start did ingress work: %v", calls)

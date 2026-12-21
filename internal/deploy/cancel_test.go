@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -1066,8 +1067,9 @@ func TestCancelDuringImageResolutionAgreesAcrossStoreEventAndObserver(t *testing
 		}
 		got := waitOperation(t, c, op.ID)
 		requireCancelled(t, got, "failed")
-		if !got.Public.IsZero() {
-			t.Fatalf("cancelled operation kept typed metadata: %+v", got.Public)
+		wantPublic := reason.RecordOf(reason.Fixed(reason.OperationCancelled), reason.CancelledBy("tok"))
+		if got.Public != wantPublic {
+			t.Fatalf("cancelled operation Public = %+v, want %+v", got.Public, wantPublic)
 		}
 
 		events, err := s.EventsAfter(context.Background(), op.ID, 0, 100)

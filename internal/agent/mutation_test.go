@@ -201,7 +201,7 @@ func TestRecoveryResolveScopesValidationAndResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Err: "service recovery required"}); err != nil {
+	if err = s.Finish(ctx, op.ID, state.Outcome{State: "recovery_required", Public: reason.RecordOf(reason.Fixed(reason.ServiceRecoveryRequired), reason.Reason{})}); err != nil {
 		t.Fatal(err)
 	}
 	readToken := "bty.demo.lab." + strings.Repeat("a", 64)

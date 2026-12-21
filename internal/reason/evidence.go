@@ -412,6 +412,20 @@ func CommandTimeout(limit time.Duration, lastLine CommandExcerpt) Reason {
 	}
 }
 
+// CommandRefusal turns a typed pre-execution command refusal into a bounded
+// command-failure explanation (at most 280 bytes of printable ASCII), preserving
+// the operation's command-failure category without string fields on Outcome.
+func CommandRefusal(r Reason) Reason {
+	if r.IsZero() || r.Evidence() {
+		return Reason{}
+	}
+	return Reason{
+		code: CommandRefusalEvidence,
+		text: sanitizeCommandText(r.text, maxCommandReasonBytes),
+		kind: evidence,
+	}
+}
+
 func sanitizeCommandText(s string, limit int) string {
 	var b strings.Builder
 	for len(s) > 0 && b.Len() < limit {

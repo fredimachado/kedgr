@@ -402,8 +402,8 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 		if !blocked {
 			t.Fatal("expected blocked=true for removal preview conflict")
 		}
-		if rmOut.State != "failed" || rmOut.Err != "remove preflight failed" || rmOut.Reason != reason.Fixed(reason.RemoveBlockers).Text() {
-			t.Fatalf("remove outcome = state:%q err:%q reason:%q, want remove preflight failed / %q", rmOut.State, rmOut.Err, rmOut.Reason, reason.Fixed(reason.RemoveBlockers).Text())
+		if rmOut.State != "failed" || rmOut.Public.Category().Text() != "remove preflight failed" || rmOut.Public.Reason().Text() != reason.Fixed(reason.RemoveBlockers).Text() {
+			t.Fatalf("remove outcome = state:%q err:%q reason:%q, want remove preflight failed / %q", rmOut.State, rmOut.Public.Category().Text(), rmOut.Public.Reason().Text(), reason.Fixed(reason.RemoveBlockers).Text())
 		}
 		if rmOut.Public.Category().Code() != reason.RemovePreflightFailed || rmOut.Public.Reason().Code() != reason.RemoveBlockers {
 			t.Fatalf("remove Public = (%q, %q), want (%q, %q)", rmOut.Public.Category().Code(), rmOut.Public.Reason().Code(), reason.RemovePreflightFailed, reason.RemoveBlockers)
@@ -428,8 +428,8 @@ func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 		if !blocked {
 			t.Fatal("expected blocked=true for destroy preview conflict")
 		}
-		if dsOut.State != "failed" || dsOut.Err != "destroy preflight failed" || dsOut.Reason != reason.Fixed(reason.DestroyBlockers).Text() {
-			t.Fatalf("destroy outcome = state:%q err:%q reason:%q, want destroy preflight failed / %q", dsOut.State, dsOut.Err, dsOut.Reason, reason.Fixed(reason.DestroyBlockers).Text())
+		if dsOut.State != "failed" || dsOut.Public.Category().Text() != "destroy preflight failed" || dsOut.Public.Reason().Text() != reason.Fixed(reason.DestroyBlockers).Text() {
+			t.Fatalf("destroy outcome = state:%q err:%q reason:%q, want destroy preflight failed / %q", dsOut.State, dsOut.Public.Category().Text(), dsOut.Public.Reason().Text(), reason.Fixed(reason.DestroyBlockers).Text())
 		}
 		if dsOut.Public.Category().Code() != reason.DestroyPreflightFailed || dsOut.Public.Reason().Code() != reason.DestroyBlockers {
 			t.Fatalf("destroy Public = (%q, %q), want (%q, %q)", dsOut.Public.Category().Code(), dsOut.Public.Reason().Code(), reason.DestroyPreflightFailed, reason.DestroyBlockers)

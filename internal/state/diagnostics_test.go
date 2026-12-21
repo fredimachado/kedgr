@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"kedgr/internal/reason"
 )
 
 // failedOperation admits and finishes one failed deploy of app, storing items as its diagnostics.
@@ -27,7 +29,7 @@ func failedOperation(t *testing.T, s *Store, n int, app string, items ...string)
 			t.Fatal(err)
 		}
 	}
-	if err = s.Finish(ctx, op.ID, Outcome{State: "failed", Err: "rollout failed and was cleaned up", Reason: "role web: task exited with code 1"}); err != nil {
+	if err = s.Finish(ctx, op.ID, Outcome{State: "failed", Public: reason.RecordOf(reason.Fixed(reason.RolloutFailedCleanedUp), reason.TaskExit("web", 1))}); err != nil {
 		t.Fatal(err)
 	}
 	return op.ID
@@ -62,7 +64,7 @@ func TestFinishWithoutReasonKeepsPlainEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, op.ID, Outcome{State: "failed", Err: "x"}); err != nil {
+	if err = s.Finish(ctx, op.ID, Outcome{State: "failed"}); err != nil {
 		t.Fatal(err)
 	}
 	events, _ := s.EventsAfter(ctx, op.ID, 0, 10)
@@ -192,10 +194,10 @@ func TestReasonSurvivesTheFinishThatFollowsRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Err: "one-off outcome uncertain", Reason: "pre-deploy command 1 timed out"}); err != nil {
+	if err = s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Public: reason.RecordOf(reason.Fixed(reason.OneOffUncertainCategory), reason.OneOffTimeout("pre_hook", 1, 1))}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Finish(ctx, op.ID, Outcome{State: "interrupted", Err: "operation interrupted and cleaned up"}); err != nil {
+	if err = s.Finish(ctx, op.ID, Outcome{State: "interrupted", Public: reason.RecordOf(reason.Fixed(reason.OperationInterruptedCleaned), reason.Reason{})}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Operation(ctx, op.ID)

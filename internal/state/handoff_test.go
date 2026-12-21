@@ -1618,7 +1618,7 @@ func TestRetentionKeepsNewestHandoffStart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := m.dst.Finish(ctx, op.ID, Outcome{State: "failed", Err: "start failed"}); err != nil {
+		if err := m.dst.Finish(ctx, op.ID, Outcome{State: "failed"}); err != nil {
 			t.Fatal(err)
 		}
 		return op

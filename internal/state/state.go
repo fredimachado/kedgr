@@ -151,10 +151,8 @@ type Release struct {
 type Actor struct{ ID, Name, Remote string }
 type SecretInfo struct{ Name, Registry string }
 type Outcome struct {
-	Protected                      bool
-	Err, SchemaBefore, SchemaAfter string
-	// Reason is the public one-line cause of a failure. It joins the final event when the outcome sets no event.
-	Reason string
+	Protected                 bool
+	SchemaBefore, SchemaAfter string
 	// Public carries the typed failure record written alongside error and reason.
 	Public  reason.Record
 	State   string
@@ -784,19 +782,6 @@ func resolveFinishReason(op Operation, o Outcome) (errText, reasonText string, m
 		if o.Public.Category().Code() == reason.RecoveryResolved {
 			return "", "", nil, errors.New("recovery resolution category requires ResolveRecovery")
 		}
-		// Transitional rule (removed with writable Outcome.Err/Outcome.Reason in slice 7):
-		// unmigrated producers such as cancel.go conclude can still overwrite Err or Reason
-		// after a typed record is constructed. When a non-empty string disagrees with the
-		// record's rendering, keep the strings and store NULL metadata so text and record
-		// never disagree.
-		if (o.Err != "" && o.Err != o.Public.Category().Text()) ||
-			(o.Reason != "" && o.Reason != o.Public.Reason().Text()) {
-			errText, reasonText = o.Err, o.Reason
-			if reasonText == "" && op.Reason != "" {
-				reasonText = op.Reason
-			}
-			return errText, reasonText, nil, nil
-		}
 		rec := reason.RecordOf(o.Public.Category(), o.Public.Reason())
 		if rec.Reason().IsZero() && op.Reason != "" {
 			if !op.Public.IsZero() && !op.Public.Reason().IsZero() {
@@ -822,8 +807,7 @@ func resolveFinishReason(op Operation, o Outcome) (errText, reasonText string, m
 		return rec.Category().Text(), rec.Reason().Text(), metadata, nil
 	}
 
-	errText, reasonText = o.Err, o.Reason
-	if reasonText == "" && op.Reason != "" {
+	if op.Reason != "" {
 		if !op.Public.IsZero() {
 			errText = op.Public.Category().Text()
 			reasonText = op.Public.Reason().Text()

@@ -1273,7 +1273,7 @@ func TestInterruptedRolloutOmitsReadyUptimeSibling(t *testing.T) {
 		d := deployRun{opID: op.ID, prepared: preparedPlan{Request: req}}
 		for ordinal, role := range []string{"worker", "web"} {
 			if !c.planRoleWork(ctx, &d, engine.Image{}, nil, ordinal, role, 1) {
-				t.Fatalf("plan %s: %s", role, d.outcome.Err)
+				t.Fatalf("plan %s: %s", role, d.outcome.Public.Category().Text())
 			}
 			intent := d.work[ordinal].intent
 			if err := s.RecordIntent(ctx, op.ID, intent); err != nil {

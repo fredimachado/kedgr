@@ -597,7 +597,7 @@ func TestFailedSchemaRevertHasReason(t *testing.T) {
 		t.Run(tc.fault, func(t *testing.T) {
 			s := openStore(t)
 			seedDeploy(t, s, "old", "", state.Outcome{State: "succeeded", Release: releaseOf(oldImage)})
-			seedDeploy(t, s, "bad", newImage, state.Outcome{State: "failed", Err: "pre-deploy command failed", SchemaBefore: "v1", SchemaAfter: "v2"})
+			seedDeploy(t, s, "bad", newImage, failedOutcomeAt(stepDeployPre, reason.Fixed(reason.PreDeployCommandFailed), state.Outcome{SchemaBefore: "v1", SchemaAfter: "v2"}))
 			op := admitRevert(t, s)
 			f := newRevertFake(s, op.ID, []int{0, 0, 0}, "v2", "v3")
 			c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test"}

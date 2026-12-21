@@ -362,7 +362,7 @@ func TestOperationReasonMetadataRejectsInvalidRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Finish(ctx, op.ID, Outcome{State: "failed", Err: "secret LATE_DB is not set", Reason: "secret LATE_DB is not set"}); err != nil {
+	if err := s.Finish(ctx, op.ID, Outcome{State: "failed", Public: reason.RecordOf(reason.MissingSecret("LATE_DB"), reason.MissingSecret("LATE_DB"))}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE operations SET reason_meta=? WHERE id=?`, []byte(`{corrupt`), op.ID); err != nil {
@@ -578,7 +578,7 @@ func TestFinishKeepsReasonAndMetadataTogether(t *testing.T) {
 		}
 	})
 
-	t.Run("string-only finish changing Err keeps prior typed record whole", func(t *testing.T) {
+	t.Run("zero-public finish carries forward prior typed record whole", func(t *testing.T) {
 		s, _, _ := testStore(t)
 		op, _, err := s.Admit(ctx, Admission{RequestID: "carry-str-change", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
 		if err != nil {
@@ -588,7 +588,7 @@ func TestFinishKeepsReasonAndMetadataTogether(t *testing.T) {
 		if err := s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Public: first}); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Finish(ctx, op.ID, Outcome{State: "failed", Err: "service recovery required"}); err != nil {
+		if err := s.Finish(ctx, op.ID, Outcome{State: "failed"}); err != nil {
 			t.Fatal(err)
 		}
 		got, err := s.Operation(ctx, op.ID)
@@ -694,7 +694,7 @@ func TestResolveRecoveryPreservesTypedAndLegacyReasons(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Err: "service recovery required"}); err != nil {
+		if err := s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Public: reason.RecordOf(reason.Fixed(reason.ServiceRecoveryRequired), reason.Reason{})}); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.ResolveRecovery(ctx, admin, op.ID, "private operator note", reason.Fixed(reason.OperationResolution)); err != nil {
@@ -813,7 +813,10 @@ func TestResolveRecoveryPreservesTypedAndLegacyReasons(t *testing.T) {
 			t.Fatal(err)
 		}
 		const richer = "role web: task exited with code 1"
-		if err := s.Finish(ctx, op.ID, Outcome{State: "recovery_required", Err: "service recovery required", Reason: richer}); err != nil {
+		if err := s.Finish(ctx, op.ID, Outcome{State: "recovery_required"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE operations SET error=?, reason=?, reason_meta=NULL WHERE id=?`, "service recovery required", richer, op.ID); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.ResolveRecovery(ctx, admin, op.ID, "operator deleted container", reason.Fixed(reason.OperationResolution)); err != nil {
@@ -832,110 +835,6 @@ func TestResolveRecoveryPreservesTypedAndLegacyReasons(t *testing.T) {
 		}
 		if meta != nil {
 			t.Fatalf("legacy recovery row unexpectedly gained metadata: %q", string(meta))
-		}
-	})
-}
-
-func TestFinishTransitionalStringOverride(t *testing.T) {
-	ctx := t.Context()
-
-	t.Run("overwritten Err stores strings with NULL metadata", func(t *testing.T) {
-		s, _, _ := testStore(t)
-		rec := reason.RecordOf(reason.Fixed(reason.ImageResolutionFailed), reason.Fixed(reason.ImageResolutionFailed))
-
-		for _, tc := range []struct {
-			name       string
-			reqID      string
-			errText    string
-			reasonText string
-		}{
-			{
-				name:       "both Err and Reason overwritten",
-				reqID:      "override-both",
-				errText:    "operation cancelled",
-				reasonText: "cancelled by tok",
-			},
-			{
-				name:       "only Err overwritten",
-				reqID:      "override-err-only",
-				errText:    "operation cancelled",
-				reasonText: rec.Reason().Text(),
-			},
-			{
-				name:       "only Reason overwritten",
-				reqID:      "override-reason-only",
-				errText:    rec.Category().Text(),
-				reasonText: "cancelled by tok",
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				op, _, err := s.Admit(ctx, Admission{RequestID: tc.reqID, ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
-				if err != nil {
-					t.Fatal(err)
-				}
-				out := Outcome{State: "failed", Public: rec, Err: tc.errText, Reason: tc.reasonText}
-				if err := s.Finish(ctx, op.ID, out); err != nil {
-					t.Fatalf("Finish: %v", err)
-				}
-				got, err := s.Operation(ctx, op.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got.Err != tc.errText || got.Reason != tc.reasonText || !got.Public.IsZero() {
-					t.Fatalf("got = {err:%q reason:%q public:%+v}, want {err:%q reason:%q public:zero}",
-						got.Err, got.Reason, got.Public, tc.errText, tc.reasonText)
-				}
-				var meta []byte
-				if err := s.db.QueryRowContext(ctx, `SELECT reason_meta FROM operations WHERE id=?`, op.ID).Scan(&meta); err != nil {
-					t.Fatal(err)
-				}
-				if meta != nil {
-					t.Fatalf("reason_meta = %q, want NULL", string(meta))
-				}
-				events, err := s.EventsAfter(ctx, op.ID, 0, 100)
-				if err != nil || len(events) == 0 {
-					t.Fatalf("events = %+v, %v", events, err)
-				}
-				var ev api.OutcomeEvent
-				if err := json.Unmarshal(events[len(events)-1].Data, &ev); err != nil {
-					t.Fatal(err)
-				}
-				if ev.State != "failed" || ev.Reason != tc.reasonText {
-					t.Fatalf("terminal event = %+v, want reason %q", ev, tc.reasonText)
-				}
-			})
-		}
-	})
-
-	t.Run("matching strings keep metadata", func(t *testing.T) {
-		s, _, _ := testStore(t)
-		rec := reason.RecordOf(reason.Fixed(reason.ImageResolutionDenied), reason.Fixed(reason.ImageResolutionDenied))
-		op, _, err := s.Admit(ctx, Admission{RequestID: "matching-strings", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		out := Outcome{
-			State:  "failed",
-			Public: rec,
-			Err:    rec.Category().Text(),
-			Reason: rec.Reason().Text(),
-		}
-		if err := s.Finish(ctx, op.ID, out); err != nil {
-			t.Fatalf("Finish: %v", err)
-		}
-		got, err := s.Operation(ctx, op.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.Err != rec.Category().Text() || got.Reason != rec.Reason().Text() || got.Public != rec {
-			t.Fatalf("got = {err:%q reason:%q public:%+v}, want %+v", got.Err, got.Reason, got.Public, rec)
-		}
-		var meta []byte
-		if err := s.db.QueryRowContext(ctx, `SELECT reason_meta FROM operations WHERE id=?`, op.ID).Scan(&meta); err != nil {
-			t.Fatal(err)
-		}
-		if len(meta) == 0 {
-			t.Fatalf("reason_meta was NULL, want encoded metadata")
 		}
 	})
 }

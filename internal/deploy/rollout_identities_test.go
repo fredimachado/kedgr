@@ -533,9 +533,9 @@ func TestFinalVerificationClassificationKeepsRecoveryBoundary(t *testing.T) {
 				if tc.kind == "update" {
 					wantState = "rolled_back"
 				}
-				if d.outcome.State != wantState || d.outcome.Reason != tc.wantText {
+				if d.outcome.State != wantState || d.outcome.Public.Reason().Text() != tc.wantText {
 					t.Fatalf("verifyDeployRoles outcome = state:%q err:%q reason:%q, want state:%q reason:%q",
-						d.outcome.State, d.outcome.Err, d.outcome.Reason, wantState, tc.wantText)
+						d.outcome.State, d.outcome.Public.Category().Text(), d.outcome.Public.Reason().Text(), wantState, tc.wantText)
 				}
 				if tc.kind == "create" && fake2.deleteCalls.Load() == 0 {
 					t.Fatal("expected unwindDeploy to compensate created service via DeleteService")
@@ -643,9 +643,9 @@ func TestFinalVerificationClassificationKeepsRecoveryBoundary(t *testing.T) {
 				if c.verifyDeployRoles(ctx, ctx, d) {
 					t.Fatal("verifyDeployRoles unexpectedly succeeded")
 				}
-				if d.outcome.State != "recovery_required" || d.outcome.Err != "verification unavailable" {
+				if d.outcome.State != "recovery_required" || d.outcome.Public.Category().Text() != "verification unavailable" {
 					t.Fatalf("verifyDeployRoles outcome = state:%q err:%q reason:%q, want recovery_required / verification unavailable",
-						d.outcome.State, d.outcome.Err, d.outcome.Reason)
+						d.outcome.State, d.outcome.Public.Category().Text(), d.outcome.Public.Reason().Text())
 				}
 				if fake.deleteCalls.Load() != 0 || fake.updateCalls.Load() != 0 {
 					t.Fatalf("recovery boundary compensated service: deletes=%d updates=%d", fake.deleteCalls.Load(), fake.updateCalls.Load())

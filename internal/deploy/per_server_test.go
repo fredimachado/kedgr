@@ -1430,7 +1430,7 @@ func TestScaleRefusesAPerServerRole(t *testing.T) {
 		t.Fatalf("Plan scale = %v, want %q", err, want)
 	}
 	op := f.ctrl.runOperation(ctx, state.Operation{ID: "op-scale"}, admin, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "api", Role: "web", Replicas: &three}})
-	if op.State != "failed" || op.Err != want {
+	if op.State != "failed" || op.Public.Category().Text() != want {
 		t.Fatalf("runOperation scale = %+v, want failed %q", op, want)
 	}
 	s1After, _ := e.InspectService(ctx, "demo-test-api-web")

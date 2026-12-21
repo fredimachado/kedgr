@@ -393,8 +393,8 @@ func TestComposeConfirmationChecksQueuedProjectEvents(t *testing.T) {
 		if diedAt.IsZero() {
 			t.Fatal("the worker did not die during the confirmation poll")
 		}
-		if out.State != "failed" || out.Err != "service worker exited with code 3" {
-			t.Errorf("deploy %s: %q, want failure with service worker exited with code 3", out.State, out.Err)
+		if out.State != "failed" || out.Public.Category().Text() != "service worker exited with code 3" {
+			t.Errorf("deploy %s: %q, want failure with service worker exited with code 3", out.State, out.Public.Category().Text())
 		}
 		if releases, err := store.History(ctx, req.App); err != nil || len(releases) != 0 {
 			t.Errorf("recorded %d releases, want none (history error: %v)", len(releases), err)

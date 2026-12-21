@@ -10,6 +10,7 @@ import (
 
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -73,7 +74,7 @@ func (c *Controller) reportHistoryMaintenance(ctx context.Context, err error) er
 	return nil
 }
 
-func (c *Controller) runtimeRecovery(ctx context.Context, phase, publicErr string, cause error) state.Outcome {
+func (c *Controller) runtimeRecovery(ctx context.Context, phase string, publicCat reason.Reason, cause error) state.Outcome {
 	var journalErr intentJournalError
 	if errors.As(cause, &journalErr) {
 		phase = "journal"
@@ -96,7 +97,7 @@ func (c *Controller) runtimeRecovery(ctx context.Context, phase, publicErr strin
 		category = "inspection_failed"
 	}
 	logctx.From(ctx, c.Log).InfoContext(ctx, "service operation requires recovery", "phase", phase, "error_category", category)
-	return state.Outcome{State: "recovery_required", Err: publicErr}
+	return recoveryOutcome(publicCat, state.Outcome{})
 }
 
 // reportEnd logs the committed end and tells the observer. op is the operation as it was before the end.
@@ -126,7 +127,7 @@ func (c *Controller) reportEnd(ctx context.Context, op state.Operation, o state.
 		}
 	}
 	e := c.event(op, o.State, tag, digest)
-	e.Reason, e.Err = o.Reason, o.Err
+	e.Reason, e.Err = o.Public.Reason().Text(), o.Public.Category().Text()
 	e.Ended = time.Now()
 	e.Resumed = op.State == "recovery_required"
 	e.Manifest = t.Manifest

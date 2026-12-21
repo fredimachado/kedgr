@@ -542,26 +542,26 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), errScaleRollbackPaused)
 			return &out
 		}
-		out := c.runtimeRecovery(unitCtx, "update", "service update requires recovery", err)
+		out := c.runtimeRecovery(unitCtx, "update", reason.Fixed(reason.ServiceUpdateRecovery), err)
 		return &out
 	}
 	if step.countOnly {
 		if err := waitScaleSettled(unitCtx, c.rollout(), step.match, step.n, i.Uptime); err != nil {
 			if errors.Is(err, errSurplusRunning) {
-				out := c.runtimeRecovery(unitCtx, "drain", "service drain requires recovery", err)
+				out := c.runtimeRecovery(unitCtx, "drain", reason.Fixed(reason.ServiceDrainRecovery), err)
 				return &out
 			}
-			out := c.runtimeRecovery(unitCtx, "health", "service health requires recovery", err)
+			out := c.runtimeRecovery(unitCtx, "health", reason.Fixed(reason.ServiceHealthRecovery), err)
 			return &out
 		}
 	} else {
 		if _, err := waitHealthyTarget(unitCtx, c.rollout(), step.match, targetForSpec(c.rollout(), step.b.ServiceID, step.desired, step.n), startBudget{uptime: i.Uptime}, rolloutTiming{}); err != nil {
-			out := c.runtimeRecovery(unitCtx, "health", "service health requires recovery", err)
+			out := c.runtimeRecovery(unitCtx, "health", reason.Fixed(reason.ServiceHealthRecovery), err)
 			return &out
 		}
 		if !isGlobalSpec(step.desired) {
 			if err := waitDrain(unitCtx, c.rollout(), step.b.ServiceID, op.ID); err != nil {
-				out := c.runtimeRecovery(unitCtx, "drain", "service drain requires recovery", err)
+				out := c.runtimeRecovery(unitCtx, "drain", reason.Fixed(reason.ServiceDrainRecovery), err)
 				return &out
 			}
 		}
@@ -569,13 +569,13 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 		// Global updates finish on per-node health and old-task drain, never waiting for UpdateStatus "completed" (F3).
 		if !isGlobalSpec(step.desired) && step.n > 0 && updateHasTasks(i.Before) {
 			if err := waitUpdate(unitCtx, c.engine(), step.b.Name, step.b.ServiceID); err != nil {
-				out := c.runtimeRecovery(unitCtx, "completion", "service update requires recovery", err)
+				out := c.runtimeRecovery(unitCtx, "completion", reason.Fixed(reason.ServiceUpdateRecovery), err)
 				return &out
 			}
 		}
 	}
 	if err := c.Store.MarkStep(unitCtx, op.ID, i.Ordinal, "verified", json.RawMessage(`{}`)); err != nil {
-		out := c.runtimeRecovery(unitCtx, "journal", "service journal requires recovery", err)
+		out := c.runtimeRecovery(unitCtx, "journal", reason.Fixed(reason.ServiceJournalRecovery), err)
 		return &out
 	}
 	return nil
@@ -1223,21 +1223,21 @@ func (c *Controller) runExec(ctx context.Context, op state.Operation, actor Acto
 	defer cancel()
 	result, err := target.host.(execEngine).Exec(execCtx, target.container, req.Command)
 	if err != nil {
-		return state.Outcome{State: "recovery_required", Err: "exec outcome uncertain"}
+		return recoveryOutcome(reason.Fixed(reason.ExecOutcomeUncertain), state.Outcome{})
 	}
 	receipt, err := json.Marshal(api.OperationOutput{Output: redactOutput(result.Output, secrets), ExitCode: result.ExitCode})
 	if err != nil {
-		return state.Outcome{State: "recovery_required", Err: "exec result unavailable"}
+		return recoveryOutcome(reason.Fixed(reason.ExecResultUnavailable), state.Outcome{})
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, intent.Ordinal, "finished", receipt); err != nil {
-		return state.Outcome{State: "recovery_required", Err: "exec result unavailable"}
+		return recoveryOutcome(reason.Fixed(reason.ExecResultUnavailable), state.Outcome{})
 	}
 	event, err := json.Marshal(api.ExitCodeEvent{ExitCode: result.ExitCode})
 	if err != nil {
-		return state.Outcome{State: "recovery_required", Err: "exec result unavailable"}
+		return recoveryOutcome(reason.Fixed(reason.ExecResultUnavailable), state.Outcome{})
 	}
 	if err = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "exec_finished", Data: event}); err != nil {
-		return state.Outcome{State: "recovery_required", Err: "exec result unavailable"}
+		return recoveryOutcome(reason.Fixed(reason.ExecResultUnavailable), state.Outcome{})
 	}
 	if result.ExitCode != 0 {
 		return failedAt(stepExecExecution, reason.Fixed(reason.ExecReturnedNonzero))

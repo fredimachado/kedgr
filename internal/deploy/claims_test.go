@@ -46,7 +46,7 @@ func TestDeployRefusesAServiceNameAnotherEnvironmentHolds(t *testing.T) {
 	app.Roles["web"] = manifest.Role{Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}
 	req.Manifest.Apps["api"] = app
 	out, _ := c.runDeploy(ctx, state.Operation{}, Actor{ID: "test"}, req, false)
-	if out.Err != want || out.Reason != want || out.Public.Category().Code() != reason.NameTaken || e.spec != nil {
+	if out.Public.Category().Text() != want || out.Public.Reason().Text() != want || out.Public.Category().Code() != reason.NameTaken || e.spec != nil {
 		t.Fatalf("run: %+v; service: %s", out, e.spec)
 	}
 }
@@ -111,7 +111,7 @@ func TestComposeRunReservesAgainBeforeUp(t *testing.T) {
 		return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimComposeProject, Name: "shared"}}
 	}
 	outcome := c.runCompose(context.Background(), state.Operation{}, Actor{ID: "admin", Admin: true}, composeReq("run", composeFileOne, composeApp(false)), false)
-	if outcome.Err != "name shared is taken by another project or environment on this server" || runner.upRuns() != 0 {
+	if outcome.Public.Category().Text() != "name shared is taken by another project or environment on this server" || runner.upRuns() != 0 {
 		t.Fatalf("outcome: %+v; up calls: %d", outcome, runner.upRuns())
 	}
 }
@@ -133,7 +133,7 @@ func TestComposeRejectsUninspectableNamesBeforeReservation(t *testing.T) {
 				}
 				out := c.runCompose(context.Background(), state.Operation{}, Actor{ID: "admin", Admin: true}, req, false)
 				if length == 129 {
-					if calls != 0 || !strings.Contains(out.Err, kind+".item") || strings.Contains(out.Err, name) || !strings.Contains(out.Err, "128") || !PublicMessage(out.Err) {
+					if calls != 0 || !strings.Contains(out.Public.Category().Text(), kind+".item") || strings.Contains(out.Public.Category().Text(), name) || !strings.Contains(out.Public.Category().Text(), "128") || !PublicMessage(out.Public.Category().Text()) {
 						t.Fatalf("outcome=%+v reservations=%d", out, calls)
 					}
 				} else if calls == 0 {
@@ -252,7 +252,7 @@ func TestImageRunReservesAgainBeforeDockerChanges(t *testing.T) {
 	one := 1
 	req := Request{DeployRequest: api.DeployRequest{App: "api", Version: "sha256:" + strings.Repeat("a", 64), Manifest: manifest.Manifest{Project: "shop", Network: "overlay", Apps: map[string]manifest.App{"api": {Kind: "image", Image: "example/api", Roles: map[string]manifest.Role{"web": {Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}}}}}}}
 	outcome, _ := c.runDeploy(context.Background(), state.Operation{}, Actor{ID: "actor"}, req, false)
-	if outcome.Err != "name shared is taken by another project or environment on this server" {
+	if outcome.Public.Category().Text() != "name shared is taken by another project or environment on this server" {
 		t.Fatalf("outcome: %+v", outcome)
 	}
 }
@@ -313,7 +313,7 @@ func TestTwoRestoresIntoOneNameHaveOneWinner(t *testing.T) {
 	if first.State == "succeeded" {
 		loser, winner = second, first
 	}
-	if loser.State != "failed" || !strings.Contains(loser.Err, "name restored-1 is taken") || winner.State != "succeeded" {
+	if loser.State != "failed" || !strings.Contains(loser.Public.Category().Text(), "name restored-1 is taken") || winner.State != "succeeded" {
 		t.Fatalf("outcomes: %+v, %+v", loser, winner)
 	}
 	r.mu.Lock()
@@ -805,7 +805,7 @@ func TestSchemaRevertChecksRollbackNamesBeforeImageWork(t *testing.T) {
 		t.Fatalf("plan: %v", err)
 	}
 	out := c.runSchemaRevert(ctx, state.Operation{}, Actor{ID: "admin", Admin: true}, req)
-	if out.Err != "name proj-test-app-web is taken by another project or environment on this server" || spy.inspections != 0 {
+	if out.Public.Category().Text() != "name proj-test-app-web is taken by another project or environment on this server" || spy.inspections != 0 {
 		t.Fatalf("outcome: %+v; image inspections: %d", out, spy.inspections)
 	}
 	if _, err := db.Exec(`UPDATE applied SET release_id=? WHERE environment=? AND app=?`, rel.ID, "test", "app"); err != nil {
@@ -825,7 +825,7 @@ func TestSchemaRevertChecksRollbackNamesBeforeImageWork(t *testing.T) {
 		t.Fatalf("schema-only plan: %v", err)
 	}
 	out = c.runSchemaRevert(ctx, state.Operation{}, Actor{ID: "admin", Admin: true}, req)
-	if out.Err != "name overlay is taken by another project or environment on this server" || spy.inspections != 0 {
+	if out.Public.Category().Text() != "name overlay is taken by another project or environment on this server" || spy.inspections != 0 {
 		t.Fatalf("schema-only outcome: %+v; image inspections: %d", out, spy.inspections)
 	}
 }
@@ -897,7 +897,7 @@ func TestRecordedComposeRemovalRefusesForeignProjectAndVolume(t *testing.T) {
 			if err := s.Finish(ctx, op.ID, out); err != nil {
 				t.Fatal(err)
 			}
-			if out.State != "failed" || !strings.Contains(out.Err, "name "+claim.Name+" is taken") || len(downRuns(runner)) != 0 || !docker.volumes["shop-test-db_data"] {
+			if out.State != "failed" || !strings.Contains(out.Public.Category().Text(), "name "+claim.Name+" is taken") || len(downRuns(runner)) != 0 || !docker.volumes["shop-test-db_data"] {
 				t.Fatalf("outcome %+v; down: %v; volumes: %v", out, downRuns(runner), docker.volumes)
 			}
 		})
@@ -1113,7 +1113,7 @@ func TestFirstDeployRefusesExistingServiceAndKeepsItsClaim(t *testing.T) {
 	one := 1
 	req := Request{DeployRequest: api.DeployRequest{App: "api", Version: "sha256:" + strings.Repeat("a", 64), Manifest: manifest.Manifest{Project: "shop", Network: "overlay", Apps: map[string]manifest.App{"api": {Kind: "image", Image: "example/api", Roles: map[string]manifest.Role{"web": {Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}}}}}}}
 	out, _ := c.runDeploy(ctx, op, Actor{ID: "actor"}, req, false)
-	if out.Err != "service name is unavailable" {
+	if out.Public.Category().Text() != "service name is unavailable" {
 		t.Fatalf("outcome: %+v", out)
 	}
 	claims, err := s.Claims(ctx)
@@ -1791,7 +1791,7 @@ func TestValidInterpolatedComposeCollisionNeverDisclosesSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Err != want || !PublicMessage(want) || PublicMessage(want+" extra") || strings.Contains(string(body), secret) || strings.Contains(log.String(), secret) {
+	if out.Public.Category().Text() != want || !PublicMessage(want) || PublicMessage(want+" extra") || strings.Contains(string(body), secret) || strings.Contains(log.String(), secret) {
 		t.Fatalf("out=%+v record=%s logs=%s", out, body, &log)
 	}
 }
@@ -1859,7 +1859,7 @@ func assertComposeNetworkRefusal(t *testing.T, c *Controller, s *state.Store, ru
 	if err := s.Finish(ctx, op.ID, out); err != nil {
 		t.Fatal(err)
 	}
-	if out.State != "failed" || out.Err != want || runner.upRuns() != 0 {
+	if out.State != "failed" || out.Public.Category().Text() != want || runner.upRuns() != 0 {
 		t.Fatalf("execution: %+v; up=%d", out, runner.upRuns())
 	}
 }
@@ -1926,7 +1926,7 @@ func TestComposeConflictIdentifiesTheClaimKindAndServiceMode(t *testing.T) {
 				t.Fatalf("plan: %v", err)
 			}
 			out := c.runCompose(context.Background(), state.Operation{}, Actor{ID: "admin", Admin: true}, req, false)
-			if out.Err != want || !PublicMessage(want) {
+			if out.Public.Category().Text() != want || !PublicMessage(want) {
 				t.Fatalf("execution: %+v", out)
 			}
 		})

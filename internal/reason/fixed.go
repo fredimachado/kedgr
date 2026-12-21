@@ -502,6 +502,25 @@ const (
 	ExecPreparationFailed           Code = "exec.preparation_failed"
 	ExecJournalFailed               Code = "exec.journal_failed"
 	ExecReturnedNonzero             Code = "exec.nonzero"
+
+	RolloutRecoveryRequired     Code = "rollout.recovery_required"
+	PostDeployUncertain         Code = "deploy.post_deploy_uncertain"
+	SchemaRevertUncertain       Code = "schema_revert.outcome_uncertain"
+	OperationInterruptedCleaned Code = "operation.interrupted_cleaned"
+	UnsupportedRecoveryStep     Code = "recovery.unsupported_step"
+	OneOffRecoveryRequired      Code = "recovery.oneoff_required"
+	VerifiedReleaseInspection   Code = "recovery.verified_release_inspection"
+	ServiceRecoveryRequired     Code = "recovery.service_required"
+	ServiceUpdateRecovery       Code = "recovery.service_update"
+	ServiceHealthRecovery       Code = "recovery.service_health"
+	ServiceDrainRecovery        Code = "recovery.service_drain"
+	ServiceJournalRecovery      Code = "recovery.service_journal"
+	ExecOutcomeUncertain        Code = "exec.outcome_uncertain"
+	VerificationUnavailable     Code = "deploy.verification_unavailable"
+	ReleaseRecordingFailed      Code = "deploy.release_recording_failed"
+	ExecResultUnavailable       Code = "exec.result_unavailable"
+	RunJournalRecovery          Code = "run.journal_recovery"
+	RunResultUnavailable        Code = "run.result_unavailable"
 )
 
 // Parameterised codes. These are not registered in fixedDefinitions, so Fixed
@@ -583,6 +602,7 @@ const (
 	RolloutStoppedFirst              Code = "rollout.stopped_first"
 	CommandExited                    Code = "command.exited"
 	CommandTimedOut                  Code = "command.timed_out"
+	CommandRefusalEvidence           Code = "command.refusal"
 	RolloutTaskOOM                   Code = "rollout.task_oom"
 	RolloutTaskUnhealthy             Code = "rollout.task_unhealthy"
 	RolloutTaskRejected              Code = "rollout.task_rejected"
@@ -1102,6 +1122,25 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: ExecPreparationFailed, text: "exec preparation failed", kind: category, private: true},
 	{code: ExecJournalFailed, text: "exec journal failed", kind: category, private: true},
 	{code: ExecReturnedNonzero, text: "exec returned nonzero", kind: category},
+
+	{code: RolloutRecoveryRequired, text: "rollout recovery required", kind: category},
+	{code: PostDeployUncertain, text: "post-deploy command outcome uncertain", kind: category},
+	{code: SchemaRevertUncertain, text: "schema revert outcome uncertain", kind: category},
+	{code: OperationInterruptedCleaned, text: "operation interrupted and cleaned up", kind: category},
+	{code: UnsupportedRecoveryStep, text: "unsupported recovery step", kind: category},
+	{code: OneOffRecoveryRequired, text: "one-off recovery required", kind: category},
+	{code: VerifiedReleaseInspection, text: "verified release requires inspection", kind: category},
+	{code: ServiceRecoveryRequired, text: "service recovery required", kind: category},
+	{code: ServiceUpdateRecovery, text: "service update requires recovery", kind: category},
+	{code: ServiceHealthRecovery, text: "service health requires recovery", kind: category},
+	{code: ServiceDrainRecovery, text: "service drain requires recovery", kind: category},
+	{code: ServiceJournalRecovery, text: "service journal requires recovery", kind: category},
+	{code: ExecOutcomeUncertain, text: "exec outcome uncertain", kind: category},
+	{code: VerificationUnavailable, text: "verification unavailable", kind: category, private: true},
+	{code: ReleaseRecordingFailed, text: "release recording failed", kind: category, private: true},
+	{code: ExecResultUnavailable, text: "exec result unavailable", kind: category, private: true},
+	{code: RunJournalRecovery, text: "run journal requires recovery", kind: category, private: true},
+	{code: RunResultUnavailable, text: "run result unavailable", kind: category, private: true},
 }
 
 type paramSpec struct {
@@ -1186,6 +1225,7 @@ var parameterisedByCode = map[Code]paramSpec{
 	RolloutStoppedFirst:              {kind: evidence},
 	CommandExited:                    {kind: evidence},
 	CommandTimedOut:                  {kind: evidence},
+	CommandRefusalEvidence:           {kind: evidence},
 	RolloutTaskOOM:                   {kind: evidence},
 	RolloutTaskUnhealthy:             {kind: evidence},
 	RolloutTaskRejected:              {kind: evidence},

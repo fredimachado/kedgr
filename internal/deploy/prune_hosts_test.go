@@ -186,7 +186,7 @@ func TestPruneRemovesOnlyThatNodesAcquiredImages(t *testing.T) {
 	t.Run("every server", func(t *testing.T) {
 		c, hs, op, _ := hostPruneFixture(t)
 		if out := c.runOperation(context.Background(), op, admin, prune); out.State != "succeeded" {
-			t.Fatalf("prune %s %q", out.State, out.Err)
+			t.Fatalf("prune %s %q", out.State, out.Public.Category().Text())
 		}
 		if got := hs.by["a"].gone(); !slices.Equal(got, []string{"image " + refR}) {
 			t.Errorf("a removed %q, want only R", got)
@@ -202,7 +202,7 @@ func TestPruneRemovesOnlyThatNodesAcquiredImages(t *testing.T) {
 		c, hs, op, logs := hostPruneFixture(t)
 		hs.faults["b"] = &engine.ServerError{Server: "b", Fault: engine.ServerUnreachable}
 		if out := c.runOperation(context.Background(), op, admin, prune); out.State != "succeeded" {
-			t.Fatalf("prune %s %q, want it to prune a and succeed", out.State, out.Err)
+			t.Fatalf("prune %s %q, want it to prune a and succeed", out.State, out.Public.Category().Text())
 		}
 		if got := hs.by["a"].gone(); !slices.Equal(got, []string{"image " + refR}) {
 			t.Errorf("a removed %q, want R", got)
@@ -243,8 +243,8 @@ func TestDestroyRemovesNothingWhenAServerCannotAnswer(t *testing.T) {
 			t.Fatal(err)
 		}
 		hs.faults["b"] = &engine.ServerError{Server: "b", Fault: engine.ServerUnreachable}
-		if out := destroy(t, c); out.State != "failed" || out.Err != "server b is unreachable" {
-			t.Fatalf("destroy %s %q, want failed: server b is unreachable", out.State, out.Err)
+		if out := destroy(t, c); out.State != "failed" || out.Public.Category().Text() != "server b is unreachable" {
+			t.Fatalf("destroy %s %q, want failed: server b is unreachable", out.State, out.Public.Category().Text())
 		}
 		if a := hs.by["a"].gone(); len(a) != 0 {
 			t.Errorf("the refused destroy removed %q on a", a)
@@ -266,7 +266,7 @@ func TestDestroyRemovesNothingWhenAServerCannotAnswer(t *testing.T) {
 			t.Fatal(err)
 		}
 		if out := c.runDestroy(context.Background(), op, admin, req); out.State != "succeeded" {
-			t.Fatalf("destroy %s %q", out.State, out.Err)
+			t.Fatalf("destroy %s %q", out.State, out.Public.Category().Text())
 		}
 		if got := hs.by["a"].gone(); !slices.Equal(got, []string{"image " + refR}) {
 			t.Errorf("a removed %q, want R", got)

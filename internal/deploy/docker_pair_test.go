@@ -28,8 +28,8 @@ func TestRestartWithoutHostsRefusesBeforeAnyUpdate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		out := c.runOperation(t.Context(), restart, Actor{}, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "app"}})
-		if out.State != "failed" || out.Err != "operation preflight failed" || f.updates != 0 {
-			t.Fatalf("restart without hosts = %s: %s after %d service updates; want a refusal before any", out.State, out.Err, f.updates)
+		if out.State != "failed" || out.Public.Category().Text() != "operation preflight failed" || f.updates != 0 {
+			t.Fatalf("restart without hosts = %s: %s after %d service updates; want a refusal before any", out.State, out.Public.Category().Text(), f.updates)
 		}
 		if waited := time.Since(start); waited != 0 {
 			t.Fatalf("restart without hosts refused after %v; want at once", waited)

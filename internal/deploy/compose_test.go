@@ -1673,7 +1673,7 @@ func TestComposeRollbackRefusesMissingExternalNetworkBeforeReplacingFiles(t *tes
 	if err = s.Finish(ctx, op.ID, out); err != nil {
 		t.Fatal(err)
 	}
-	if out.State != "failed" || out.Err != errComposeNetwork.Text() || calls != 0 || runner.upRuns() != upBefore {
+	if out.State != "failed" || out.Public.Category().Text() != errComposeNetwork.Text() || calls != 0 || runner.upRuns() != upBefore {
 		t.Fatalf("execution: %+v; reservations=%d", out, calls)
 	}
 	m := composeApp(false)
@@ -1737,7 +1737,7 @@ func TestComposeRollbackRefusesAMissingOverlayItUses(t *testing.T) {
 			if err = s.Finish(ctx, op.ID, out); err != nil {
 				t.Fatal(err)
 			}
-			if out.State != "failed" || out.Err != tc.want.Text() || runner.upRuns() != upBefore {
+			if out.State != "failed" || out.Public.Category().Text() != tc.want.Text() || runner.upRuns() != upBefore {
 				t.Fatalf("execution: %+v, ups %d after %d", out, runner.upRuns(), upBefore)
 			}
 			file, err := os.ReadFile(filepath.Join(c.composeDir(current.ComposeProject("test", "db")), "compose.yaml"))

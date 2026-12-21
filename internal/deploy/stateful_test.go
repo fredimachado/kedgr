@@ -371,8 +371,8 @@ func TestDesignatedAppCannotMoveItsComposeProject(t *testing.T) {
 	if _, err := c.Plan(ctx, ci, req); err == nil || err.Error() != want {
 		t.Fatalf("plan: %v, want %q", err, want)
 	}
-	if out, _ := c.runDeploy(ctx, state.Operation{}, ci, req, false); out.State != "failed" || out.Err != want {
-		t.Fatalf("runDeploy: %s %q, want failed %q", out.State, out.Err, want)
+	if out, _ := c.runDeploy(ctx, state.Operation{}, ci, req, false); out.State != "failed" || out.Public.Category().Text() != want {
+		t.Fatalf("runDeploy: %s %q, want failed %q", out.State, out.Public.Category().Text(), want)
 	}
 	if op := deployCompose(t, c, ci, req); op.State != "failed" || op.Err != want {
 		t.Fatalf("deploy: %s %q, want failed %q", op.State, op.Err, want)
