@@ -64,9 +64,9 @@
   - `time.Now`, `time.Since` and `time.Until` inside a `for` condition subtree,
     including inline function literals called in that condition (reported as
     `time.Now (loop)`, `time.Since (loop)` or `time.Until (loop)`). Ordinary
-    timestamp reads elsewhere—such as deadline assignments, `if` conditions,
-    `for` initializers, post statements, loop bodies and `range` expressions—are
-    allowed. Compare the real-clock loop at `test/tuidriver/driver_test.go:335-339`
+    timestamp reads elsewhere (such as deadline assignments, `if` conditions,
+    `for` initializers, post statements, loop bodies and `range` expressions)
+    are allowed. Compare the real-clock loop at `test/tuidriver/driver_test.go:335-339`
     with the bubbled loop at `internal/agent/cluster_ops_test.go:650,703`.
 - Only an inline function literal passed as the second argument of
   `testing/synctest.Test` (and goroutines or nested literals started inside it)
@@ -79,7 +79,9 @@
   occurrences. After removing a listed wait or moving it into a bubble, remove
   the obsolete row with
   `go test -count=1 -run '^TestRealTimeWaits$' ./internal/testtime -args -update`.
-  Both `-update` and the pull-request CI check reject any added row.
+  `-update` creates the golden when it is missing and refuses any growth
+  relative to an existing local golden; the pull-request CI check
+  independently rejects any growth against the base's golden.
 - When replacing a sleep, preserve the original bounds. Record virtual time
   when releasing the gate, then assert both the event and elapsed virtual time,
   as in `internal/jobs/jobs_test.go:443-462`.
@@ -95,8 +97,8 @@
   (`internal/testtime/baseline_test.go`), which must match exactly one
   occurrence. An exemption requires a specific external event that cannot
   advance on the fake clock, a failure-only bound, cleanup that releases
-  resources and joins the worker, and a reviewed reason—see the Unix child
-  signal helper at `internal/cli/command_signal_unix_test.go:18-35`. A long
+  resources and joins the worker, and a reviewed reason (see the Unix child
+  signal helper at `internal/cli/command_signal_unix_test.go:18-35`). A long
   timeout or an existing baseline entry is not justification.
 - For pseudo-terminals, write a marker from the peer and read through it.
   Echo can arrive in pieces and a missing byte can block a fixed-size read.
