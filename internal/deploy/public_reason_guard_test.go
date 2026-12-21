@@ -286,21 +286,49 @@ func selectsFieldObj(expr ast.Expr, info *types.Info, targetObj types.Object) bo
 }
 
 // localBinding represents one write/binding to a local variable or field selector inside a
-// function body, unifying AssignStmt (=, :=, op-assign), initialized ValueSpec, RangeStmt
-// key/value, IncDecStmt, and address-taking (&v).
+// function, unifying function parameters/receiver/results, AssignStmt (=, :=, op-assign),
+// ValueSpec (both initialized and zero-initialized), RangeStmt key/value, IncDecStmt, and
+// address-taking (&v).
 type localBinding struct {
-	pos       token.Pos
-	target    ast.Expr
-	obj       types.Object
-	rhs       ast.Expr
-	rhsIndex  int
-	multiRHS  bool
-	untrusted bool
-	isAddr    bool
+	pos        token.Pos
+	target     ast.Expr
+	obj        types.Object
+	rhs        ast.Expr
+	rhsIndex   int
+	multiRHS   bool
+	untrusted  bool
+	isAddr     bool
+	isParam    bool
+	isZeroDecl bool
+}
+
+func emitFieldListBindings(fl *ast.FieldList, info *types.Info, visit func(localBinding)) {
+	if fl == nil {
+		return
+	}
+	for _, field := range fl.List {
+		for _, name := range field.Names {
+			if name.Name == "_" {
+				continue
+			}
+			visit(localBinding{pos: name.Pos(), target: name, obj: info.Defs[name], untrusted: true, isParam: true})
+		}
+	}
 }
 
 func emitBindingsForNode(n ast.Node, info *types.Info, visit func(localBinding)) {
 	switch node := n.(type) {
+	case *ast.FuncDecl:
+		emitFieldListBindings(node.Recv, info, visit)
+		if node.Type != nil {
+			emitFieldListBindings(node.Type.Params, info, visit)
+			emitFieldListBindings(node.Type.Results, info, visit)
+		}
+	case *ast.FuncLit:
+		if node.Type != nil {
+			emitFieldListBindings(node.Type.Params, info, visit)
+			emitFieldListBindings(node.Type.Results, info, visit)
+		}
 	case *ast.AssignStmt:
 		isOp := node.Tok != token.ASSIGN && node.Tok != token.DEFINE
 		for i, lhs := range node.Lhs {
@@ -320,6 +348,12 @@ func emitBindingsForNode(n ast.Node, info *types.Info, visit func(localBinding))
 		}
 	case *ast.ValueSpec:
 		if len(node.Values) == 0 {
+			for _, name := range node.Names {
+				if name.Name == "_" {
+					continue
+				}
+				visit(localBinding{pos: name.Pos(), target: name, obj: info.Defs[name], untrusted: true, isZeroDecl: true})
+			}
 			return
 		}
 		for i, name := range node.Names {
@@ -1256,7 +1290,7 @@ func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string
 				}
 			}
 			walkLocalBindings(fn.Body, info, func(b localBinding) {
-				if b.isAddr && errorsAsAddrPos[b.pos] {
+				if (b.isAddr && errorsAsAddrPos[b.pos]) || (b.isZeroDecl && incomingCmdErrs[b.obj]) {
 					return
 				}
 				if !b.untrusted && !b.multiRHS && b.obj != nil && b.rhs != nil {
@@ -1315,40 +1349,491 @@ func checkCaptureProvenance(files []*ast.File, info *types.Info, pkgPath string,
 			owner := declOwnerName(pkgPath, decl)
 			switch {
 			case owner == "kedgr/internal/deploy.Controller.captureCommandTail":
-				findings = append(findings, checkCommandTailProvenance(fn.Body, info, owner, captureCmdObj, unboundedRedactorObj)...)
+				findings = append(findings, checkCommandTailProvenance(fn, info, owner, captureCmdObj, unboundedRedactorObj)...)
 			case owner == "kedgr/internal/deploy.taskExcerptCapturer.capture":
-				findings = append(findings, checkTaskCaptureProvenance(fn.Body, info, owner, captureTaskObj, redactFieldObj)...)
+				findings = append(findings, checkTaskCaptureProvenance(fn, info, owner, captureTaskObj, redactFieldObj)...)
 			case approvedCapturerCreators[owner]:
-				findings = append(findings, checkCapturerInitProvenance(fn.Body, info, owner, capturerType, redactFieldObj, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj)...)
+				findings = append(findings, checkCapturerInitProvenance(fn, info, owner, capturerType, redactFieldObj, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj)...)
 			}
 		}
 	}
 	return findings
 }
 
-func checkCommandTailProvenance(body *ast.BlockStmt, info *types.Info, owner string, captureCmdObj, unboundedRedactorObj types.Object) []guardFinding {
-	redactors := map[types.Object]bool{}
-	derived := map[types.Object]bool{}
-	isDerivedExpr := func(expr ast.Expr) bool {
+type provKind uint8
+
+const (
+	provUntrusted provKind = iota
+	provRedactor
+	provDerived
+)
+
+type provMap map[types.Object]provKind
+
+type provJoinAcc struct {
+	hit   bool
+	state provMap
+}
+
+func (a *provJoinAcc) merge(s provMap) {
+	if !a.hit {
+		a.hit = true
+		a.state = cloneProv(s)
+		return
+	}
+	a.state = joinProv(a.state, s)
+}
+
+func cloneProv(m provMap) provMap {
+	out := make(provMap, len(m))
+	maps.Copy(out, m)
+	return out
+}
+
+func joinProv(a, b provMap) provMap {
+	out := make(provMap)
+	for obj, va := range a {
+		if va != provUntrusted && b[obj] == va {
+			out[obj] = va
+		}
+	}
+	return out
+}
+
+func sameProv(a, b provMap) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeProvBranches(a provMap, aTerm bool, b provMap, bTerm bool) (provMap, bool) {
+	switch {
+	case aTerm && bTerm:
+		return nil, true
+	case aTerm:
+		return b, false
+	case bTerm:
+		return a, false
+	default:
+		return joinProv(a, b), false
+	}
+}
+
+// captureProvChecker performs forward path-sensitive provenance analysis over a function
+// declaration. Parameters, receiver, named results, zero-initialized declarations, and
+// addressed variables start untrusted; control-flow merges join conservatively so any path
+// that can leave a variable unredacted leaves it untrusted after the merge; unstructured
+// control flow (labels, goto, labeled jumps) clears trusted state.
+type captureProvChecker struct {
+	info      *types.Info
+	addressed map[types.Object]bool
+	classify  func(b localBinding, state provMap) provKind
+	checkCall func(call *ast.CallExpr, state provMap) *guardFinding
+	findings  []guardFinding
+}
+
+func (c *captureProvChecker) run(fn *ast.FuncDecl) []guardFinding {
+	c.addressed = map[types.Object]bool{}
+	walkLocalBindings(fn, c.info, func(b localBinding) {
+		if b.isAddr && b.obj != nil {
+			c.addressed[b.obj] = true
+		}
+	})
+	entry := provMap{}
+	emitBindingsForNode(fn, c.info, func(b localBinding) {
+		if b.obj != nil {
+			delete(entry, b.obj)
+		}
+	})
+	c.evalBlock(fn.Body, entry, nil, nil, true)
+	return c.findings
+}
+
+func (c *captureProvChecker) applyBindings(node ast.Node, state provMap) {
+	type update struct {
+		obj  types.Object
+		kind provKind
+	}
+	var updates []update
+	emitBindingsForNode(node, c.info, func(b localBinding) {
+		if b.obj == nil {
+			return
+		}
+		kind := provUntrusted
+		if !c.addressed[b.obj] && !b.untrusted {
+			kind = c.classify(b, state)
+		}
+		updates = append(updates, update{obj: b.obj, kind: kind})
+	})
+	for _, u := range updates {
+		if u.kind == provUntrusted {
+			delete(state, u.obj)
+		} else {
+			state[u.obj] = u.kind
+		}
+	}
+}
+
+func (c *captureProvChecker) inspectExpr(expr ast.Expr, state provMap, record bool) {
+	if expr == nil {
+		return
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if fl, ok := n.(*ast.FuncLit); ok {
+			c.evalBlock(fl.Body, provMap{}, nil, nil, record)
+			walkLocalBindings(fl.Body, c.info, func(b localBinding) {
+				if b.obj != nil {
+					delete(state, b.obj)
+				}
+			})
+			return false
+		}
+		if call, ok := n.(*ast.CallExpr); ok && record {
+			if f := c.checkCall(call, state); f != nil {
+				c.findings = append(c.findings, *f)
+			}
+		}
+		return true
+	})
+}
+
+func (c *captureProvChecker) evalBlock(block *ast.BlockStmt, state provMap, brk, cont *provJoinAcc, record bool) (provMap, bool) {
+	if block == nil {
+		return state, false
+	}
+	return c.evalStmtList(block.List, state, brk, cont, record)
+}
+
+func hasLabeledStmt(stmt ast.Stmt) bool {
+	found := false
+	ast.Inspect(stmt, func(n ast.Node) bool {
+		if _, ok := n.(*ast.LabeledStmt); ok {
+			found = true
+			return false
+		}
+		return !found
+	})
+	return found
+}
+
+func (c *captureProvChecker) evalStmtList(stmts []ast.Stmt, state provMap, brk, cont *provJoinAcc, record bool) (provMap, bool) {
+	cur := state
+	term := false
+	for _, stmt := range stmts {
+		if term {
+			if hasLabeledStmt(stmt) {
+				cur = provMap{}
+				term = false
+			} else {
+				c.evalStmt(stmt, provMap{}, brk, cont, record)
+				continue
+			}
+		}
+		cur, term = c.evalStmt(stmt, cur, brk, cont, record)
+	}
+	if term {
+		return nil, true
+	}
+	return cur, false
+}
+
+func (c *captureProvChecker) evalStmt(stmt ast.Stmt, state provMap, brk, cont *provJoinAcc, record bool) (provMap, bool) {
+	if stmt == nil {
+		return state, false
+	}
+	switch s := stmt.(type) {
+	case *ast.BlockStmt:
+		return c.evalBlock(s, state, brk, cont, record)
+	case *ast.EmptyStmt:
+		return state, false
+	case *ast.ExprStmt:
+		c.inspectExpr(s.X, state, record)
+		return state, false
+	case *ast.SendStmt:
+		c.inspectExpr(s.Chan, state, record)
+		c.inspectExpr(s.Value, state, record)
+		return state, false
+	case *ast.IncDecStmt:
+		c.inspectExpr(s.X, state, record)
+		c.applyBindings(s, state)
+		return state, false
+	case *ast.AssignStmt:
+		for _, lhs := range s.Lhs {
+			c.inspectExpr(lhs, state, record)
+		}
+		for _, rhs := range s.Rhs {
+			c.inspectExpr(rhs, state, record)
+		}
+		c.applyBindings(s, state)
+		return state, false
+	case *ast.DeclStmt:
+		if gd, ok := s.Decl.(*ast.GenDecl); ok {
+			for _, spec := range gd.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					for _, val := range vs.Values {
+						c.inspectExpr(val, state, record)
+					}
+					c.applyBindings(vs, state)
+				}
+			}
+		}
+		return state, false
+	case *ast.ReturnStmt:
+		for _, res := range s.Results {
+			c.inspectExpr(res, state, record)
+		}
+		return nil, true
+	case *ast.DeferStmt:
+		c.inspectExpr(s.Call, state, record)
+		return state, false
+	case *ast.GoStmt:
+		c.inspectExpr(s.Call, state, record)
+		return state, false
+	case *ast.BranchStmt:
+		if s.Label != nil || s.Tok == token.GOTO {
+			clear(state)
+			if brk != nil {
+				brk.merge(provMap{})
+			}
+			if cont != nil {
+				cont.merge(provMap{})
+			}
+			return state, false
+		}
+		switch s.Tok {
+		case token.BREAK:
+			if brk != nil {
+				brk.merge(state)
+			}
+			return nil, true
+		case token.CONTINUE:
+			if cont != nil {
+				cont.merge(state)
+			}
+			return nil, true
+		default:
+			return state, false
+		}
+	case *ast.LabeledStmt:
+		return c.evalStmt(s.Stmt, provMap{}, brk, cont, record)
+	case *ast.IfStmt:
+		return c.evalIfStmt(s, state, brk, cont, record)
+	case *ast.ForStmt:
+		return c.evalForStmt(s, state, record)
+	case *ast.RangeStmt:
+		return c.evalRangeStmt(s, state, record)
+	case *ast.SwitchStmt:
+		return c.evalSwitchStmt(s.Init, s.Tag, nil, s.Body, state, cont, record)
+	case *ast.TypeSwitchStmt:
+		return c.evalSwitchStmt(s.Init, nil, s.Assign, s.Body, state, cont, record)
+	case *ast.SelectStmt:
+		return c.evalSelectStmt(s, state, cont, record)
+	default:
+		return provMap{}, false
+	}
+}
+
+func (c *captureProvChecker) evalIfStmt(s *ast.IfStmt, state provMap, brk, cont *provJoinAcc, record bool) (provMap, bool) {
+	cur := cloneProv(state)
+	if s.Init != nil {
+		cur, _ = c.evalStmt(s.Init, cur, brk, cont, record)
+	}
+	c.inspectExpr(s.Cond, cur, record)
+	thenState, thenTerm := c.evalBlock(s.Body, cloneProv(cur), brk, cont, record)
+	elseState, elseTerm := cloneProv(cur), false
+	if s.Else != nil {
+		elseState, elseTerm = c.evalStmt(s.Else, cloneProv(cur), brk, cont, record)
+	}
+	return mergeProvBranches(thenState, thenTerm, elseState, elseTerm)
+}
+
+func (c *captureProvChecker) evalForStmt(s *ast.ForStmt, state provMap, record bool) (provMap, bool) {
+	cur := cloneProv(state)
+	if s.Init != nil {
+		cur, _ = c.evalStmt(s.Init, cur, nil, nil, record)
+	}
+	preLoop := cloneProv(cur)
+	loopIn := cloneProv(preLoop)
+	for {
+		var loopBrk, loopCont provJoinAcc
+		c.inspectExpr(s.Cond, loopIn, false)
+		bodyOut, bodyTerm := c.evalBlock(s.Body, cloneProv(loopIn), &loopBrk, &loopCont, false)
+		backEdge, backTerm := mergeProvBranches(bodyOut, bodyTerm, loopCont.state, !loopCont.hit)
+		if !backTerm && s.Post != nil {
+			backEdge, backTerm = c.evalStmt(s.Post, backEdge, &loopBrk, &loopCont, false)
+		}
+		nextIn := cloneProv(preLoop)
+		if !backTerm {
+			nextIn = joinProv(preLoop, backEdge)
+		}
+		if sameProv(nextIn, loopIn) {
+			break
+		}
+		loopIn = nextIn
+	}
+	var loopBrk, loopCont provJoinAcc
+	c.inspectExpr(s.Cond, loopIn, record)
+	bodyOut, bodyTerm := c.evalBlock(s.Body, cloneProv(loopIn), &loopBrk, &loopCont, record)
+	if !bodyTerm && s.Post != nil {
+		_, _ = c.evalStmt(s.Post, cloneProv(bodyOut), &loopBrk, &loopCont, record)
+	}
+	exitState := cloneProv(loopIn)
+	if loopBrk.hit {
+		exitState = joinProv(exitState, loopBrk.state)
+	}
+	return exitState, false
+}
+
+func (c *captureProvChecker) evalRangeStmt(s *ast.RangeStmt, state provMap, record bool) (provMap, bool) {
+	preLoop := cloneProv(state)
+	c.inspectExpr(s.X, preLoop, record)
+	loopIn := cloneProv(preLoop)
+	for {
+		var loopBrk, loopCont provJoinAcc
+		iterState := cloneProv(loopIn)
+		c.applyBindings(s, iterState)
+		bodyOut, bodyTerm := c.evalBlock(s.Body, iterState, &loopBrk, &loopCont, false)
+		backEdge, backTerm := mergeProvBranches(bodyOut, bodyTerm, loopCont.state, !loopCont.hit)
+		nextIn := cloneProv(preLoop)
+		if !backTerm {
+			nextIn = joinProv(preLoop, backEdge)
+		}
+		if sameProv(nextIn, loopIn) {
+			break
+		}
+		loopIn = nextIn
+	}
+	var loopBrk, loopCont provJoinAcc
+	iterState := cloneProv(loopIn)
+	c.applyBindings(s, iterState)
+	c.evalBlock(s.Body, iterState, &loopBrk, &loopCont, record)
+	exitState := cloneProv(loopIn)
+	if loopBrk.hit {
+		exitState = joinProv(exitState, loopBrk.state)
+	}
+	return exitState, false
+}
+
+func (c *captureProvChecker) evalSwitchStmt(init ast.Stmt, tag ast.Expr, assign ast.Stmt, body *ast.BlockStmt, state provMap, cont *provJoinAcc, record bool) (provMap, bool) {
+	cur := cloneProv(state)
+	if init != nil {
+		cur, _ = c.evalStmt(init, cur, nil, cont, record)
+	}
+	c.inspectExpr(tag, cur, record)
+	if assign != nil {
+		cur, _ = c.evalStmt(assign, cur, nil, cont, record)
+	}
+	var exitJoin, swBrk provJoinAcc
+	hasDefault := false
+	var prevFall provMap
+	if body != nil {
+		for _, raw := range body.List {
+			clause, ok := raw.(*ast.CaseClause)
+			if !ok {
+				continue
+			}
+			for _, e := range clause.List {
+				c.inspectExpr(e, cur, record)
+			}
+			if clause.List == nil {
+				hasDefault = true
+			}
+			clauseIn := cloneProv(cur)
+			if prevFall != nil {
+				clauseIn = joinProv(clauseIn, prevFall)
+				prevFall = nil
+			}
+			out, term := c.evalStmtList(clause.Body, clauseIn, &swBrk, cont, record)
+			if !term {
+				if n := len(clause.Body); n > 0 {
+					if br, ok := clause.Body[n-1].(*ast.BranchStmt); ok && br.Tok == token.FALLTHROUGH {
+						prevFall = out
+						continue
+					}
+				}
+				exitJoin.merge(out)
+			}
+		}
+	}
+	if prevFall != nil {
+		exitJoin.merge(prevFall)
+	}
+	if !hasDefault {
+		exitJoin.merge(cur)
+	}
+	if swBrk.hit {
+		exitJoin.merge(swBrk.state)
+	}
+	if !exitJoin.hit {
+		return nil, true
+	}
+	return exitJoin.state, false
+}
+
+func (c *captureProvChecker) evalSelectStmt(s *ast.SelectStmt, state provMap, cont *provJoinAcc, record bool) (provMap, bool) {
+	cur := cloneProv(state)
+	var exitJoin, selBrk provJoinAcc
+	hasDefault := false
+	if s.Body != nil {
+		for _, raw := range s.Body.List {
+			clause, ok := raw.(*ast.CommClause)
+			if !ok {
+				continue
+			}
+			clauseIn := cloneProv(cur)
+			if clause.Comm == nil {
+				hasDefault = true
+			} else {
+				clauseIn, _ = c.evalStmt(clause.Comm, clauseIn, &selBrk, cont, record)
+			}
+			out, term := c.evalStmtList(clause.Body, clauseIn, &selBrk, cont, record)
+			if !term {
+				exitJoin.merge(out)
+			}
+		}
+	}
+	if !hasDefault {
+		exitJoin.merge(cur)
+	}
+	if selBrk.hit {
+		exitJoin.merge(selBrk.state)
+	}
+	if !exitJoin.hit {
+		return nil, true
+	}
+	return exitJoin.state, false
+}
+
+func checkCommandTailProvenance(fn *ast.FuncDecl, info *types.Info, owner string, captureCmdObj, unboundedRedactorObj types.Object) []guardFinding {
+	isDerivedExpr := func(expr ast.Expr, state provMap) bool {
 		switch e := unwrapParens(expr).(type) {
 		case *ast.Ident:
-			return derived[info.Uses[e]]
+			return state[info.Uses[e]] == provDerived
 		case *ast.IndexExpr:
-			return derived[identObject(info, e.X)]
+			return state[identObject(info, e.X)] == provDerived
 		case *ast.SliceExpr:
-			return derived[identObject(info, e.X)]
+			return state[identObject(info, e.X)] == provDerived
 		case *ast.CallExpr:
-			if redactors[identObject(info, e.Fun)] {
+			if state[identObject(info, e.Fun)] == provRedactor {
 				return true
 			}
-			if len(e.Args) >= 1 && derived[identObject(info, e.Args[0])] {
-				switch fn := unwrapParens(e.Fun).(type) {
+			if len(e.Args) >= 1 && state[identObject(info, e.Args[0])] == provDerived {
+				switch callee := unwrapParens(e.Fun).(type) {
 				case *ast.SelectorExpr:
-					if obj := info.Uses[fn.Sel]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "strings" {
+					if obj := info.Uses[callee.Sel]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "strings" {
 						return true
 					}
 				case *ast.Ident:
-					if fn.Name == "lastOutputLines" {
+					if callee.Name == "lastOutputLines" {
 						return true
 					}
 				}
@@ -1357,104 +1842,83 @@ func checkCommandTailProvenance(body *ast.BlockStmt, info *types.Info, owner str
 		return false
 	}
 
-	poisoned := map[types.Object]bool{}
-	var findings []guardFinding
-	ast.Inspect(body, func(n ast.Node) bool {
-		emitBindingsForNode(n, info, func(b localBinding) {
-			if b.obj == nil {
-				return
-			}
-			if b.untrusted || b.rhs == nil {
-				delete(derived, b.obj)
-				delete(redactors, b.obj)
-				poisoned[b.obj] = true
-				return
+	checker := &captureProvChecker{
+		info: info,
+		classify: func(b localBinding, state provMap) provKind {
+			if b.rhs == nil {
+				return provUntrusted
 			}
 			if b.rhsIndex == 0 {
 				if call, ok := unwrapParens(b.rhs).(*ast.CallExpr); ok && exprResolvesTo(info, call.Fun, unboundedRedactorObj) {
-					if !poisoned[b.obj] {
-						redactors[b.obj] = true
-					}
-					return
+					return provRedactor
 				}
 			}
-			if isDerivedExpr(b.rhs) {
-				if !poisoned[b.obj] {
-					derived[b.obj] = true
-				}
-				return
+			if isDerivedExpr(b.rhs, state) {
+				return provDerived
 			}
-			delete(derived, b.obj)
-			delete(redactors, b.obj)
-			poisoned[b.obj] = true
-		})
-		call, ok := n.(*ast.CallExpr)
-		if !ok || !exprResolvesTo(info, call.Fun, captureCmdObj) {
-			return true
-		}
-		if len(call.Args) != 1 || !isDerivedExpr(call.Args[0]) {
-			findings = append(findings, guardFinding{
+			return provUntrusted
+		},
+		checkCall: func(call *ast.CallExpr, state provMap) *guardFinding {
+			if !exprResolvesTo(info, call.Fun, captureCmdObj) {
+				return nil
+			}
+			if len(call.Args) == 1 && isDerivedExpr(call.Args[0], state) {
+				return nil
+			}
+			return &guardFinding{
 				pos:         call.Pos(),
 				owner:       owner,
 				subject:     "reason.CaptureCommandExcerpt",
 				kind:        findingProvenance,
 				message:     "reason.CaptureCommandExcerpt argument is not derived from Controller.unboundedRedactor output",
 				replacement: replCommandTailRedactor,
-			})
-		}
-		return true
-	})
-	return findings
+			}
+		},
+	}
+	return checker.run(fn)
 }
 
-func checkTaskCaptureProvenance(body *ast.BlockStmt, info *types.Info, owner string, captureTaskObj, redactFieldObj types.Object) []guardFinding {
+func checkTaskCaptureProvenance(fn *ast.FuncDecl, info *types.Info, owner string, captureTaskObj, redactFieldObj types.Object) []guardFinding {
 	isRedactCall := func(expr ast.Expr) bool {
 		call, ok := unwrapParens(expr).(*ast.CallExpr)
 		return ok && selectsFieldObj(call.Fun, info, redactFieldObj)
 	}
-	derived := map[types.Object]bool{}
-	poisoned := map[types.Object]bool{}
-	var findings []guardFinding
-	ast.Inspect(body, func(n ast.Node) bool {
-		emitBindingsForNode(n, info, func(b localBinding) {
-			if b.obj == nil {
-				return
+	checker := &captureProvChecker{
+		info: info,
+		classify: func(b localBinding, _ provMap) provKind {
+			if !b.multiRHS && b.rhs != nil && isRedactCall(b.rhs) {
+				return provDerived
 			}
-			if !b.untrusted && !b.multiRHS && b.rhs != nil && isRedactCall(b.rhs) {
-				if !poisoned[b.obj] {
-					derived[b.obj] = true
-				}
-				return
+			return provUntrusted
+		},
+		checkCall: func(call *ast.CallExpr, state provMap) *guardFinding {
+			if !exprResolvesTo(info, call.Fun, captureTaskObj) {
+				return nil
 			}
-			delete(derived, b.obj)
-			poisoned[b.obj] = true
-		})
-		call, ok := n.(*ast.CallExpr)
-		if !ok || !exprResolvesTo(info, call.Fun, captureTaskObj) {
-			return true
-		}
-		if len(call.Args) != 1 || (!isRedactCall(call.Args[0]) && !derived[identObject(info, call.Args[0])]) {
-			findings = append(findings, guardFinding{
+			if len(call.Args) == 1 && (isRedactCall(call.Args[0]) || state[identObject(info, call.Args[0])] == provDerived) {
+				return nil
+			}
+			return &guardFinding{
 				pos:         call.Pos(),
 				owner:       owner,
 				subject:     "reason.CaptureTaskExcerpt",
 				kind:        findingProvenance,
 				message:     "reason.CaptureTaskExcerpt argument is not the result of cap.redact(...)",
 				replacement: replTaskCapRedact,
-			})
-		}
-		return true
-	})
-	return findings
+			}
+		},
+	}
+	return checker.run(fn)
 }
 
 // checkCapturerInitProvenance verifies that inside every approved capturer creator:
 //   - tracked redactor, secret-slice, and matcher variables have exactly one unambiguous
-//     binding (covering AssignStmt, initialized ValueSpec, RangeStmt, IncDec, and &v) from
+//     binding (covering parameters, AssignStmt, ValueSpec, RangeStmt, IncDec, and &v) from
 //     the approved source;
 //   - every write to taskExcerptCapturer.redact — whether in a composite literal, a field
 //     assignment, or an address-take — uses an approved redactor or matcher.redactAll closure.
-func checkCapturerInitProvenance(body *ast.BlockStmt, info *types.Info, owner string, capturerType types.Type, redactFieldObj, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj types.Object) []guardFinding {
+func checkCapturerInitProvenance(fn *ast.FuncDecl, info *types.Info, owner string, capturerType types.Type, redactFieldObj, unboundedRedactorObj, redactionValuesObj, newSecretMatcherObj, redactAllObj types.Object) []guardFinding {
+	body := fn.Body
 	writeCount := map[types.Object]int{}
 	approvedRedactorWrites := map[types.Object]int{}
 	approvedSecretWrites := map[types.Object]int{}
@@ -1462,7 +1926,7 @@ func checkCapturerInitProvenance(body *ast.BlockStmt, info *types.Info, owner st
 	matcherSource := map[types.Object]types.Object{}
 	unapprovedWrites := map[types.Object]int{}
 
-	walkLocalBindings(body, info, func(b localBinding) {
+	walkLocalBindings(fn, info, func(b localBinding) {
 		if b.obj == nil {
 			return
 		}
@@ -2560,6 +3024,13 @@ func bad(o *state.Outcome) {
 			},
 		},
 		{
+			name: "range write to state.Outcome.State",
+			src:  "package bypass\nimport \"kedgr/internal/state\"\nfunc bad() state.Outcome {\n\tstates := []string{\"failed\"}\n\tvar out state.Outcome\n\tfor _, out.State = range states {\n\t}\n\treturn out\n}\n",
+			want: []expectedFinding{
+				{file: "fixture.go", line: 6, subject: outcomeStateSubject, kind: findingFailedStateWrite, replacement: "failedAt or failedOutcomeAt"},
+			},
+		},
+		{
 			name: "valid typed construction (positive)",
 			src:  "package bypass\nimport (\n\t\"kedgr/internal/reason\"\n\t\"kedgr/internal/state\"\n)\nfunc good(secret string) (reason.Reason, state.Outcome) {\n\treturn reason.MissingSecret(secret), state.Outcome{State: \"succeeded\"}\n}\n",
 			want: nil,
@@ -3082,6 +3553,18 @@ func runDeployAdapterAndProvenanceFixtures(t *testing.T, loaded map[string]*pack
 			replaceDecl: "kedgr/internal/deploy.Controller.captureCommandTail",
 			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {\n\tredact, ok := c.unboundedRedactor(ctx)\n\tif !ok {\n\t\treturn \"\", reason.CommandExcerpt{}\n\t}\n\tout := tail\n\texcerpt := reason.CaptureCommandExcerpt(out)\n\tout = redact(out)\n\treturn out, excerpt\n}\n",
 			want:        expectedFinding{file: "fixture.go", line: 12, subject: "reason.CaptureCommandExcerpt", kind: findingProvenance, replacement: replCommandTailRedactor},
+		},
+		{
+			name:        "approved captureCommandTail conditionally redacts incoming tail parameter",
+			replaceDecl: "kedgr/internal/deploy.Controller.captureCommandTail",
+			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {\n\tif redact, ok := c.unboundedRedactor(ctx); ok {\n\t\ttail = redact(tail)\n\t}\n\treturn \"\", reason.CaptureCommandExcerpt(tail)\n}\n",
+			want:        expectedFinding{file: "fixture.go", line: 10, subject: "reason.CaptureCommandExcerpt", kind: findingProvenance, replacement: replCommandTailRedactor},
+		},
+		{
+			name:        "approved captureCommandTail jumps over redaction with goto",
+			replaceDecl: "kedgr/internal/deploy.Controller.captureCommandTail",
+			src:         "package deploy\nimport (\n\t\"context\"\n\t\"kedgr/internal/reason\"\n)\nfunc (c *Controller) captureCommandTail(ctx context.Context, tail string) (string, reason.CommandExcerpt) {\n\tredact, ok := c.unboundedRedactor(ctx)\n\tif !ok {\n\t\tgoto capture\n\t}\n\ttail = redact(tail)\ncapture:\n\treturn \"\", reason.CaptureCommandExcerpt(tail)\n}\n",
+			want:        expectedFinding{file: "fixture.go", line: 13, subject: "reason.CaptureCommandExcerpt", kind: findingProvenance, replacement: replCommandTailRedactor},
 		},
 		{
 			name:        "approved taskExcerptCapturer.capture passes unredacted raw to CaptureTaskExcerpt",

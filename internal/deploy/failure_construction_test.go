@@ -35,6 +35,14 @@ func failureWrites(files []*ast.File, info *types.Info, outcome types.Type, cons
 			if fn, ok := decl.(*ast.FuncDecl); ok && slices.Contains(constructors, info.Defs[fn.Name]) {
 				continue
 			}
+			walkLocalBindings(decl, info, func(b localBinding) {
+				if !selectsFieldObj(b.target, info, stateFieldObj) {
+					return
+				}
+				if b.isAddr || b.untrusted || b.multiRHS || b.rhs == nil || !allowed(b.rhs) {
+					found = append(found, b.pos)
+				}
+			})
 			ast.Inspect(decl, func(node ast.Node) bool {
 				switch n := node.(type) {
 				case *ast.CompositeLit:
@@ -50,16 +58,6 @@ func failureWrites(files []*ast.File, info *types.Info, outcome types.Type, cons
 						if key, ok := field.Key.(*ast.Ident); ok && key.Name == "State" && !allowed(field.Value) {
 							found = append(found, field.Value.Pos())
 						}
-					}
-				case *ast.AssignStmt:
-					for i, lhs := range n.Lhs {
-						if selectsFieldObj(lhs, info, stateFieldObj) && (len(n.Lhs) != len(n.Rhs) || !allowed(n.Rhs[i])) {
-							found = append(found, lhs.Pos())
-						}
-					}
-				case *ast.UnaryExpr:
-					if n.Op == token.AND && selectsFieldObj(n.X, info, stateFieldObj) {
-						found = append(found, n.Pos())
 					}
 				case *ast.CallExpr:
 					if info.Types[n.Fun].IsType() && types.Identical(info.TypeOf(n), outcome) {
@@ -104,6 +102,7 @@ func TestFailureConstructorGuardDetectsBypasses(t *testing.T) {
 		{"parenthesized field address", `o := Outcome{}; p := &(o.State); *p = "failed"; return o`, 1},
 		{"promoted embedded field", `type wrap struct { Outcome }; var w wrap; w.State = "failed"; return w.Outcome`, 1},
 		{"pointer alias", `type P = *Outcome; o := Outcome{}; var p P = &o; p.State = "failed"; return o`, 1},
+		{"range write", `states := []string{"failed"}; var out Outcome; for _, out.State = range states {}; return out`, 1},
 		{"conversion", `return Outcome(struct{State, Reason string}{State: "failed"})`, 1},
 		{"successful outcome", `return Outcome{State: "succeeded"}`, 0},
 	} {
@@ -113,7 +112,7 @@ func TestFailureConstructorGuardDetectsBypasses(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
+			info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
 			pkg, err := new(types.Config).Check("fixture", fset, []*ast.File{file}, info)
 			if err != nil {
 				t.Fatal(err)
