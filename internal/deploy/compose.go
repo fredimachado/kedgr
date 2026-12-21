@@ -743,7 +743,7 @@ func hostAccessBlockers(name string, svc composeConfigService, cfg composeConfig
 	}
 	for _, m := range svc.Volumes {
 		if m.Type == "bind" {
-			out = append(out, reason.ComposeHostPath(name, safePath(m.Source)))
+			out = append(out, reason.ComposeHostPath(name, m.Source))
 		}
 	}
 	if nonEmptyJSON(svc.EnvFile) {
@@ -767,19 +767,6 @@ func relaxesSecurity(opt string) bool {
 	return strings.Contains(opt, "unconfined") || strings.Contains(opt, "label:disable") || strings.Contains(opt, "label=disable")
 }
 
-// safePath returns a host path that a refusal may show: short printable ASCII. Any other path is not shown.
-func safePath(p string) string {
-	if p == "" || len(p) > 200 {
-		return "(path not shown)"
-	}
-	for i := 0; i < len(p); i++ {
-		if p[i] < 0x20 || p[i] > 0x7e {
-			return "(path not shown)"
-		}
-	}
-	return p
-}
-
 // sharedContainer returns the container a reference names. A reference is "container:NAME", optionally followed by a
 // ":mode" suffix as volumes_from allows. A service of the project is not a container, so it reports false.
 func sharedContainer(ref string) (string, bool) {
@@ -794,7 +781,7 @@ func sharedContainer(ref string) (string, bool) {
 // sharesContainerBlocker refuses a service that shares a container outside the project. The name is shown only when
 // it is safe to show.
 func sharesContainerBlocker(service, container string) reason.Reason {
-	return reason.ComposeSharesContainer(service, safePath(container))
+	return reason.ComposeSharesContainer(service, container)
 }
 
 // nonEmptyJSON reports whether a list or object in a Compose config holds anything.

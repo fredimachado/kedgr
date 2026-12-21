@@ -1083,17 +1083,8 @@ func TestHostAccessDeployEndToEnd(t *testing.T) {
 	}
 }
 
-// TestSafePathAndSecurityRelaxation covers the text a refusal shows for a host path, and the security options that
-// relax a protection.
+// TestSafePathAndSecurityRelaxation covers the security options that relax a protection.
 func TestSafePathAndSecurityRelaxation(t *testing.T) {
-	if got := safePath("/var/run/docker.sock"); got != "/var/run/docker.sock" {
-		t.Fatalf("plain path %q", got)
-	}
-	for _, p := range []string{"", "/x\ny", "/tab\there", "/é", strings.Repeat("a", 201)} {
-		if got := safePath(p); got != "(path not shown)" {
-			t.Fatalf("%q shown as %q", p, got)
-		}
-	}
 	for opt, relaxed := range map[string]bool{
 		"seccomp=unconfined":     true,
 		"apparmor=unconfined":    true,

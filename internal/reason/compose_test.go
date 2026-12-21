@@ -6,11 +6,15 @@ import (
 )
 
 func TestComposeReasonOperands(t *testing.T) {
+	leadingKeys := []string{"_x", "-x", ".x"}
+
 	t.Run("port and build constructors", func(t *testing.T) {
-		if r := ComposeBuild("worker-1"); r.Code() != ComposeBuildRefused || r.Text() != "service worker-1 builds an image; Compose apps deploy images only" || !r.Actionable() {
-			t.Fatalf("ComposeBuild = %+v", r)
+		for _, svc := range append([]string{"worker-1", strings.Repeat("s", 128)}, leadingKeys...) {
+			if r := ComposeBuild(svc); r.Code() != ComposeBuildRefused || r.Text() != "service "+svc+" builds an image; Compose apps deploy images only" || !r.Actionable() {
+				t.Fatalf("ComposeBuild(%q) = %+v", svc, r)
+			}
 		}
-		for _, bad := range []string{"", "-bad", "bad name", "bad\x1b", strings.Repeat("a", 129)} {
+		for _, bad := range []string{"", "bad name", "bad\x1b", "a/b", strings.Repeat("a", 129)} {
 			if r := ComposeBuild(bad); r != Fixed(ComposePlanFailed) {
 				t.Fatalf("ComposeBuild(%q) = %+v, want ComposePlanFailed", bad, r)
 			}
@@ -21,6 +25,13 @@ func TestComposeReasonOperands(t *testing.T) {
 			want := "service database publishes port " + port + " on all interfaces; bind it to a private address"
 			if r.Code() != ComposePublicPort || r.Text() != want || r.Advice() != "bind it to a private address" {
 				t.Fatalf("ComposePort(database, %q) = %+v, want %q", port, r, want)
+			}
+		}
+		for _, svc := range leadingKeys {
+			r := ComposePort(svc, "8080")
+			want := "service " + svc + " publishes port 8080 on all interfaces; bind it to a private address"
+			if r.Code() != ComposePublicPort || r.Text() != want || r.Advice() != "bind it to a private address" {
+				t.Fatalf("ComposePort(%q, 8080) = %+v, want %q", svc, r, want)
 			}
 		}
 		for _, badPort := range []string{"", "http", "80:80", "123456", "8000-123456", "8000-", "-8000", "80\n", "8000-8001-8002"} {
@@ -34,8 +45,10 @@ func TestComposeReasonOperands(t *testing.T) {
 	})
 
 	t.Run("bind, volume device, existing device, and volume config constructors", func(t *testing.T) {
-		if r := ComposeBindInRoot("binder"); r.Code() != ComposeBindRoot || r.Text() != "service binder binds a path inside the server's Compose directory; use a named volume or a path outside it" {
-			t.Fatalf("ComposeBindInRoot = %+v", r)
+		for _, svc := range append([]string{"binder"}, leadingKeys...) {
+			if r := ComposeBindInRoot(svc); r.Code() != ComposeBindRoot || r.Text() != "service "+svc+" binds a path inside the server's Compose directory; use a named volume or a path outside it" {
+				t.Fatalf("ComposeBindInRoot(%q) = %+v", svc, r)
+			}
 		}
 		if r := ComposeBindInRoot("bad\nname"); r != Fixed(ComposePlanFailed) {
 			t.Fatalf("ComposeBindInRoot(control) = %+v", r)
@@ -59,18 +72,18 @@ func TestComposeReasonOperands(t *testing.T) {
 			}
 		}
 
-		// Existing Docker volumes follow dockername.Valid (cannot start with - or contain spaces).
+		// Existing Docker volumes follow dockername.Valid (cannot start with -, ., or _).
 		if r := ComposeExistingVolumeBindInRoot("shop-test-db_data"); r.Code() != ComposeExistingVolumeBindRoot || r.Text() != "volume shop-test-db_data binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first" {
 			t.Fatalf("ComposeExistingVolumeBindInRoot = %+v", r)
 		}
-		for _, badVol := range []string{"", "-bad", ".bad", "bad name", strings.Repeat("v", 129)} {
+		for _, badVol := range []string{"", "-bad", ".bad", "_bad", "bad name", strings.Repeat("v", 129)} {
 			if r := ComposeExistingVolumeBindInRoot(badVol); r != Fixed(ComposePlanFailed) {
 				t.Fatalf("ComposeExistingVolumeBindInRoot(%q) = %+v", badVol, r)
 			}
 		}
 	})
 
-	t.Run("host-access constructors and safePath control-character fallback", func(t *testing.T) {
+	t.Run("host-access constructors and safeHostDisplay boundaries", func(t *testing.T) {
 		const suffix = "; deploy it with an admin token"
 		simple := []struct {
 			name string
@@ -91,27 +104,39 @@ func TestComposeReasonOperands(t *testing.T) {
 			{"env_file", ComposeEnvFile, ComposeHostEnvFile, "reads an env_file from the host"},
 		}
 		for _, tc := range simple {
-			r := tc.fn("web")
-			want := "service web " + tc.body + suffix
-			if r.Code() != tc.code || r.Text() != want || r.Advice() != "deploy it with an admin token" {
-				t.Fatalf("%s(web) = %+v, want code=%q text=%q", tc.name, r, tc.code, want)
+			for _, svc := range append([]string{"web"}, leadingKeys...) {
+				r := tc.fn(svc)
+				want := "service " + svc + " " + tc.body + suffix
+				if r.Code() != tc.code || r.Text() != want || r.Advice() != "deploy it with an admin token" {
+					t.Fatalf("%s(%q) = %+v, want code=%q text=%q", tc.name, svc, r, tc.code, want)
+				}
 			}
 			if bad := tc.fn("bad service"); bad != Fixed(ComposePlanFailed) {
 				t.Fatalf("%s(bad service) = %+v, want ComposePlanFailed", tc.name, bad)
 			}
 		}
 
-		if r := ComposeHostAccessVolume("nfs_data"); r.Code() != ComposeHostVolume || r.Text() != "volume nfs_data uses a host-access driver"+suffix {
-			t.Fatalf("ComposeHostAccessVolume = %+v", r)
+		for _, key := range append([]string{"nfs_data"}, leadingKeys...) {
+			if r := ComposeHostAccessVolume(key); r.Code() != ComposeHostVolume || r.Text() != "volume "+key+" uses a host-access driver"+suffix {
+				t.Fatalf("ComposeHostAccessVolume(%q) = %+v", key, r)
+			}
 		}
-		if bad := ComposeHostAccessVolume("-bad"); bad != Fixed(ComposePlanFailed) {
-			t.Fatalf("ComposeHostAccessVolume(-bad) = %+v", bad)
+		for _, badKey := range []string{"", "bad key", "a/b", "bad\nkey", strings.Repeat("v", 129)} {
+			if bad := ComposeHostAccessVolume(badKey); bad != Fixed(ComposePlanFailed) {
+				t.Fatalf("ComposeHostAccessVolume(%q) = %+v", badKey, bad)
+			}
 		}
 
-		if r := ComposeHostPath("web", "/var/run/docker.sock"); r.Code() != ComposeHostBindPath || r.Text() != "service web mounts host path /var/run/docker.sock"+suffix {
-			t.Fatalf("ComposeHostPath = %+v", r)
+		maxSafe := strings.Repeat("a", 200)
+		for _, svc := range append([]string{"web"}, leadingKeys...) {
+			if r := ComposeHostPath(svc, "/var/run/docker.sock"); r.Code() != ComposeHostBindPath || r.Text() != "service "+svc+" mounts host path /var/run/docker.sock"+suffix {
+				t.Fatalf("ComposeHostPath(%q) = %+v", svc, r)
+			}
 		}
-		for _, unsafePath := range []string{"", "/etc/\x1b[31msecret", "/etc/\nsecret", "/etc/\tsecret", "/" + strings.Repeat("a", 200)} {
+		if r := ComposeHostPath("web", maxSafe); r.Code() != ComposeHostBindPath || r.Text() != "service web mounts host path "+maxSafe+suffix {
+			t.Fatalf("ComposeHostPath(200) = %+v", r)
+		}
+		for _, unsafePath := range []string{"", "/x\ny", "/tab\there", "/é", "/etc/\x1b[31msecret", "/\x7f", strings.Repeat("a", 201)} {
 			r := ComposeHostPath("web", unsafePath)
 			want := "service web mounts host path (path not shown)" + suffix
 			if r.Code() != ComposeHostBindPath || r.Text() != want {
@@ -122,24 +147,35 @@ func TestComposeReasonOperands(t *testing.T) {
 			t.Fatalf("ComposeHostPath(bad service) = %+v", bad)
 		}
 
-		if r := ComposeSharesContainer("web", "data-store"); r.Code() != ComposeHostSharedContainer || r.Text() != "service web shares container data-store"+suffix {
-			t.Fatalf("ComposeSharesContainer = %+v", r)
+		for _, svc := range append([]string{"web"}, leadingKeys...) {
+			if r := ComposeSharesContainer(svc, "data-store"); r.Code() != ComposeHostSharedContainer || r.Text() != "service "+svc+" shares container data-store"+suffix {
+				t.Fatalf("ComposeSharesContainer(%q) = %+v", svc, r)
+			}
 		}
-		if r := ComposeSharesContainer("web", "bad\x07ctr"); r.Code() != ComposeHostSharedContainer || r.Text() != "service web shares container (path not shown)"+suffix {
-			t.Fatalf("ComposeSharesContainer(control) = %+v", r)
+		if r := ComposeSharesContainer("web", maxSafe); r.Code() != ComposeHostSharedContainer || r.Text() != "service web shares container "+maxSafe+suffix {
+			t.Fatalf("ComposeSharesContainer(200) = %+v", r)
+		}
+		for _, unsafeCtr := range []string{"", "bad\x07ctr", "bad\nctr", "bad\tctr", "badé", strings.Repeat("c", 201)} {
+			if r := ComposeSharesContainer("web", unsafeCtr); r.Code() != ComposeHostSharedContainer || r.Text() != "service web shares container (path not shown)"+suffix {
+				t.Fatalf("ComposeSharesContainer(%q) = %+v", unsafeCtr, r)
+			}
 		}
 		if bad := ComposeSharesContainer("bad service", "data-store"); bad != Fixed(ComposePlanFailed) {
 			t.Fatalf("ComposeSharesContainer(bad service) = %+v", bad)
 		}
 
-		if r := ComposeHostSecretFile("web", "tok"); r.Code() != ComposeHostSecret || r.Text() != "service web reads a host file through secret tok"+suffix {
-			t.Fatalf("ComposeHostSecretFile = %+v", r)
+		for _, key := range append([]string{"tok"}, leadingKeys...) {
+			if r := ComposeHostSecretFile(key, key); r.Code() != ComposeHostSecret || r.Text() != "service "+key+" reads a host file through secret "+key+suffix {
+				t.Fatalf("ComposeHostSecretFile(%q, %q) = %+v", key, key, r)
+			}
 		}
 		if bad := ComposeHostSecretFile("web", "bad secret"); bad != Fixed(ComposePlanFailed) {
 			t.Fatalf("ComposeHostSecretFile(bad) = %+v", bad)
 		}
-		if r := ComposeHostConfigFile("web", "cfg"); r.Code() != ComposeHostConfig || r.Text() != "service web reads a host file through config cfg"+suffix {
-			t.Fatalf("ComposeHostConfigFile = %+v", r)
+		for _, key := range append([]string{"cfg"}, leadingKeys...) {
+			if r := ComposeHostConfigFile(key, key); r.Code() != ComposeHostConfig || r.Text() != "service "+key+" reads a host file through config "+key+suffix {
+				t.Fatalf("ComposeHostConfigFile(%q, %q) = %+v", key, key, r)
+			}
 		}
 		if bad := ComposeHostConfigFile("web", "bad\ncfg"); bad != Fixed(ComposePlanFailed) {
 			t.Fatalf("ComposeHostConfigFile(bad) = %+v", bad)
@@ -147,11 +183,16 @@ func TestComposeReasonOperands(t *testing.T) {
 	})
 
 	t.Run("stateful constructors and boundaries", func(t *testing.T) {
-		if r := StatefulRecreate("db", "database"); r.Code() != ComposeStatefulRecreate || r.Text() != "stateful app db would recreate database; deploy with --allow-recreate and an admin token" {
-			t.Fatalf("StatefulRecreate = %+v", r)
-		}
-		if r := StatefulRemove("db", "retired"); r.Code() != ComposeStatefulRemove || r.Text() != "stateful app db would remove retired; deploy with --allow-recreate and an admin token" {
-			t.Fatalf("StatefulRemove = %+v", r)
+		for _, svc := range append([]string{"database"}, leadingKeys...) {
+			if r := StatefulRecreate("db", svc); r.Code() != ComposeStatefulRecreate || r.Text() != "stateful app db would recreate "+svc+"; deploy with --allow-recreate and an admin token" {
+				t.Fatalf("StatefulRecreate(%q) = %+v", svc, r)
+			}
+			if r := StatefulRemove("db", svc); r.Code() != ComposeStatefulRemove || r.Text() != "stateful app db would remove "+svc+"; deploy with --allow-recreate and an admin token" {
+				t.Fatalf("StatefulRemove(%q) = %+v", svc, r)
+			}
+			if r := StatefulScaleDown("db", svc, 2, 1); r.Code() != ComposeStatefulScaleDown || r.Text() != "stateful app db would scale "+svc+" down from 2 to 1 containers; deploy with --allow-recreate and an admin token" {
+				t.Fatalf("StatefulScaleDown(%q) = %+v", svc, r)
+			}
 		}
 		if bad := StatefulRecreate("BAD", "database"); bad != Fixed(ComposePlanFailed) {
 			t.Fatalf("StatefulRecreate(BAD) = %+v", bad)
@@ -160,9 +201,6 @@ func TestComposeReasonOperands(t *testing.T) {
 			t.Fatalf("StatefulRemove(bad service) = %+v", bad)
 		}
 
-		if r := StatefulScaleDown("db", "sidecar", 2, 1); r.Code() != ComposeStatefulScaleDown || r.Text() != "stateful app db would scale sidecar down from 2 to 1 containers; deploy with --allow-recreate and an admin token" {
-			t.Fatalf("StatefulScaleDown = %+v", r)
-		}
 		for _, tc := range []struct{ from, to int }{{1, 1}, {1, 2}, {2, -1}, {1000000, 1}} {
 			if bad := StatefulScaleDown("db", "sidecar", tc.from, tc.to); bad != Fixed(ComposePlanFailed) {
 				t.Fatalf("StatefulScaleDown(%d,%d) = %+v, want ComposePlanFailed", tc.from, tc.to, bad)

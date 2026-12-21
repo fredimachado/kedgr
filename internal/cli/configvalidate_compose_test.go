@@ -89,6 +89,16 @@ func TestConfigValidateComposeReportsBothLiteralRules(t *testing.T) {
 	}
 }
 
+func TestConfigValidateComposeLeadingPunctuationService(t *testing.T) {
+	file := "services:\n  _worker:\n    image: postgres:16\n    build: .\n    ports: [\"5432:5432\"]\n" + validateComposeNetwork
+	code, out, errs := runComposeValidation(t, file)
+	want := "compose.yaml:4:5: apps.db.file: service _worker builds an image; Compose apps deploy images only\n" +
+		"compose.yaml:5:13: apps.db.file: service _worker publishes port 5432 on all interfaces; bind it to a private address\n2 problems\n"
+	if code != 1 || out != "" || errs != want {
+		t.Fatalf("exit %d, stdout %q, stderr %q, want stderr %q", code, out, errs, want)
+	}
+}
+
 func TestConfigValidateComposePorts(t *testing.T) {
 	for _, tc := range []struct {
 		name, entry, published string

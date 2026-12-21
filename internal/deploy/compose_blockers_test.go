@@ -112,6 +112,64 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 		}
 	})
 
+	t.Run("leading-punctuation Compose keys preserve specific blockers", func(t *testing.T) {
+		one := 1
+		cfg := composeConfigFile{
+			Services: map[string]composeConfigService{
+				"_worker": {
+					Image:      "alpine:3.20",
+					Build:      json.RawMessage(`{"context":"."}`),
+					Ports:      []composeConfigPort{{Published: "8080", HostIP: "0.0.0.0"}},
+					Volumes:    []composeConfigMount{{Type: "bind", Source: "./rel", Target: "/rel"}},
+					Privileged: true,
+					Secrets:    []composeServiceRef{{Source: "_tok"}},
+					Configs:    []composeServiceRef{{Source: "-cfg"}},
+					Scale:      &one,
+				},
+			},
+			Volumes: map[string]composeConfigVolume{
+				"_data": {
+					Name:   "shop-test-db__data",
+					Driver: "nfs",
+				},
+			},
+			Secrets: map[string]composeTopFile{"_tok": {File: "/run/tok"}},
+			Configs: map[string]composeTopFile{"-cfg": {File: "/run/cfg"}},
+		}
+		in := composeInputs{
+			Project:    "shop-test-db",
+			App:        "db",
+			Root:       "/srv/compose",
+			Stateful:   true,
+			Admin:      false,
+			Config:     cfg,
+			Hashes:     map[string]string{"_worker": "new-hash"},
+			Containers: []engine.ComposeContainer{{ID: "c1", Service: "_worker", ConfigHash: "old-hash"}, {ID: "c2", Service: "_worker", ConfigHash: "old-hash"}, {ID: "o1", Service: ".retired", ConfigHash: "old-hash"}},
+		}
+		plan, typed := checkedComposePlan(in)
+		wantTexts := []string{
+			"service _worker builds an image; Compose apps deploy images only",
+			"service _worker publishes port 8080 on all interfaces; bind it to a private address",
+			"service _worker binds a path inside the server's Compose directory; use a named volume or a path outside it",
+			"volume _data uses a host-access driver; deploy it with an admin token",
+			"service _worker runs privileged; deploy it with an admin token",
+			"service _worker mounts host path ./rel; deploy it with an admin token",
+			"service _worker reads a host file through secret _tok; deploy it with an admin token",
+			"service _worker reads a host file through config -cfg; deploy it with an admin token",
+			"stateful app db would recreate _worker; deploy with --allow-recreate and an admin token",
+			"stateful app db would remove .retired; deploy with --allow-recreate and an admin token",
+			"stateful app db would scale _worker down from 2 to 1 containers; deploy with --allow-recreate and an admin token",
+		}
+		if !slices.Equal(plan.Blockers, wantTexts) {
+			t.Fatalf("plan.Blockers =\n%q\nwant\n%q", plan.Blockers, wantTexts)
+		}
+		for i, r := range typed {
+			if r == reason.Fixed(reason.ComposePlanFailed) {
+				t.Fatalf("blocker[%d] fell back to ComposePlanFailed: %q", i, r.Text())
+			}
+		}
+	})
+
 	t.Run("competing port and privileged blockers keep port first across plan, events, and operation", func(t *testing.T) {
 		const competingConfig = `{"services":{"web":{"image":"alpine:3.20","privileged":true,"ports":[{"published":"8080","host_ip":"0.0.0.0"}]}}}`
 		const competingHash = "web hash-0000000000000001\n"
