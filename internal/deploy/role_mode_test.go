@@ -332,14 +332,14 @@ func TestDeployRefusesARoleModeSwitch(t *testing.T) {
 			before := f.snapshot(t, "api")
 
 			_, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img2, Manifest: m2, DryRun: true}})
-			if err == nil || err.Error() != wantRoleModeSwitch {
-				t.Fatalf("Plan err = %v, want %q", err, wantRoleModeSwitch)
+			if r, ok := reason.From(err); !ok || r.Code() != reason.RoleModeSwitch || r.Text() != wantRoleModeSwitch {
+				t.Fatalf("Plan err = %v (reason %+v, %v), want RoleModeSwitch %q", err, r, ok, wantRoleModeSwitch)
 			}
 			f.assertUnchanged(t, "api", "", before)
 
 			op := f.deploy("dep-switch", "api", img2, m2)
-			if op.State != "failed" || op.Err != wantRoleModeSwitch {
-				t.Fatalf("deploy state=%s err=%q, want failed %q", op.State, op.Err, wantRoleModeSwitch)
+			if op.State != "failed" || op.Err != wantRoleModeSwitch || op.Public.Category().Code() != reason.RoleModeSwitch || op.Public.Reason().Code() != reason.RoleModeSwitch {
+				t.Fatalf("deploy state=%s err=%q public=(%q,%q), want failed %q (RoleModeSwitch)", op.State, op.Err, op.Public.Category().Code(), op.Public.Reason().Code(), wantRoleModeSwitch)
 			}
 			f.assertUnchanged(t, "api", op.ID, before)
 		})
@@ -506,14 +506,16 @@ func TestBoundServiceFailureIsPublic(t *testing.T) {
 		f.eng.mu2.Unlock()
 		before := f.snapshot(t, "api")
 
-		if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img2, Manifest: m, DryRun: true}}); err == nil || err.Error() != wantBoundService {
-			t.Fatalf("Plan err = %v, want %q", err, wantBoundService)
+		if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img2, Manifest: m, DryRun: true}}); err == nil {
+			t.Fatalf("Plan succeeded, want %q", wantBoundService)
+		} else if r, ok := reason.From(err); !ok || r.Code() != reason.BoundServiceUnavailable || r.Text() != wantBoundService {
+			t.Fatalf("Plan err = %v (reason %+v, %v), want BoundServiceUnavailable %q", err, r, ok, wantBoundService)
 		}
 		f.assertUnchanged(t, "api", "", before)
 
 		op := f.deploy("dep-2", "api", img2, m)
-		if op.State != "failed" || op.Err != wantBoundService {
-			t.Fatalf("deploy state=%s err=%q, want failed %q", op.State, op.Err, wantBoundService)
+		if op.State != "failed" || op.Err != wantBoundService || op.Public.Category().Code() != reason.BoundServiceUnavailable || op.Public.Reason().Code() != reason.DeployPlan {
+			t.Fatalf("deploy state=%s err=%q public=(%q,%q), want failed %q (BoundServiceUnavailable, DeployPlan)", op.State, op.Err, op.Public.Category().Code(), op.Public.Reason().Code(), wantBoundService)
 		}
 		f.assertUnchanged(t, "api", op.ID, before)
 	})
@@ -526,14 +528,16 @@ func TestBoundServiceFailureIsPublic(t *testing.T) {
 		f.eng.mu2.Unlock()
 		before := f.snapshot(t, "api")
 
-		if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img2, Manifest: m, DryRun: true}}); err == nil || err.Error() != wantBoundService {
-			t.Fatalf("Plan err = %v, want %q", err, wantBoundService)
+		if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img2, Manifest: m, DryRun: true}}); err == nil {
+			t.Fatalf("Plan succeeded, want %q", wantBoundService)
+		} else if r, ok := reason.From(err); !ok || r.Code() != reason.BoundServiceUnavailable || r.Text() != wantBoundService {
+			t.Fatalf("Plan err = %v (reason %+v, %v), want BoundServiceUnavailable %q", err, r, ok, wantBoundService)
 		}
 		f.assertUnchanged(t, "api", "", before)
 
 		op := f.deploy("dep-2", "api", img2, m)
-		if op.State != "failed" || op.Err != wantBoundService {
-			t.Fatalf("deploy state=%s err=%q, want failed %q", op.State, op.Err, wantBoundService)
+		if op.State != "failed" || op.Err != wantBoundService || op.Public.Category().Code() != reason.BoundServiceUnavailable || op.Public.Reason().Code() != reason.DeployPlan {
+			t.Fatalf("deploy state=%s err=%q public=(%q,%q), want failed %q (BoundServiceUnavailable, DeployPlan)", op.State, op.Err, op.Public.Category().Code(), op.Public.Reason().Code(), wantBoundService)
 		}
 		f.assertUnchanged(t, "api", op.ID, before)
 	})
@@ -545,14 +549,16 @@ func TestBoundServiceFailureIsPublic(t *testing.T) {
 		f.eng.mu2.Unlock()
 		before := f.snapshot(t, "api")
 
-		if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img2, Manifest: m, DryRun: true}}); err == nil || err.Error() != wantBoundService {
-			t.Fatalf("Plan err = %v, want %q", err, wantBoundService)
+		if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img2, Manifest: m, DryRun: true}}); err == nil {
+			t.Fatalf("Plan succeeded, want %q", wantBoundService)
+		} else if r, ok := reason.From(err); !ok || r.Code() != reason.BoundServiceUnavailable || r.Text() != wantBoundService {
+			t.Fatalf("Plan err = %v (reason %+v, %v), want BoundServiceUnavailable %q", err, r, ok, wantBoundService)
 		}
 		f.assertUnchanged(t, "api", "", before)
 
 		op := f.deploy("dep-2", "api", img2, m)
-		if op.State != "failed" || op.Err != wantBoundService {
-			t.Fatalf("deploy state=%s err=%q, want failed %q", op.State, op.Err, wantBoundService)
+		if op.State != "failed" || op.Err != wantBoundService || op.Public.Category().Code() != reason.BoundServiceUnavailable || op.Public.Reason().Code() != reason.DeployPlan {
+			t.Fatalf("deploy state=%s err=%q public=(%q,%q), want failed %q (BoundServiceUnavailable, DeployPlan)", op.State, op.Err, op.Public.Category().Code(), op.Public.Reason().Code(), wantBoundService)
 		}
 		f.assertUnchanged(t, "api", op.ID, before)
 	})
@@ -681,8 +687,8 @@ func TestAdoptionModeRefusals(t *testing.T) {
 
 				req := Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Adopt: true, Manifest: m, DryRun: true}}
 				plan, err := f.ctrl.Plan(ctx, admin, req)
-				if err == nil || err.Error() != wantAdoptRoleMode {
-					t.Fatalf("Plan adopt err = %v, want %q", err, wantAdoptRoleMode)
+				if r, ok := reason.From(err); !ok || r.Code() != reason.AdoptRoleMode || r.Text() != wantAdoptRoleMode {
+					t.Fatalf("Plan adopt err = %v (reason %+v, %v), want AdoptRoleMode %q", err, r, ok, wantAdoptRoleMode)
 				}
 				if len(plan.Changes) != 0 {
 					t.Fatalf("Plan adopt changes = %q, want none", plan.Changes)
@@ -690,15 +696,15 @@ func TestAdoptionModeRefusals(t *testing.T) {
 				f.assertUnchanged(t, "api", "", before)
 
 				op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "adopt-1", Kind: "deploy", App: "api", Adopt: true, Manifest: m}})
-				if op.State != "failed" || op.Err != wantAdoptRoleMode {
-					t.Fatalf("adopt run state=%s err=%q, want failed %q", op.State, op.Err, wantAdoptRoleMode)
+				if op.State != "failed" || op.Err != wantAdoptRoleMode || op.Public.Category().Code() != reason.AdoptRoleMode || op.Public.Reason().Code() != reason.AdoptRoleMode {
+					t.Fatalf("adopt run state=%s err=%q public=(%q,%q), want failed %q (AdoptRoleMode)", op.State, op.Err, op.Public.Category().Code(), op.Public.Reason().Code(), wantAdoptRoleMode)
 				}
 				f.assertUnchanged(t, "api", op.ID, before)
 
 				// Also exercise runAdoption directly so its error exposure is pinned independently of runDeploy's plan check.
 				direct := f.ctrl.runAdoption(ctx, op, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Adopt: true, Manifest: m}}, false)
-				if direct.State != "failed" || direct.Err != wantAdoptRoleMode {
-					t.Fatalf("runAdoption direct state=%s err=%q, want failed %q", direct.State, direct.Err, wantAdoptRoleMode)
+				if direct.State != "failed" || direct.Err != wantAdoptRoleMode || direct.Public.Category().Code() != reason.AdoptRoleMode || direct.Public.Reason().Code() != reason.AdoptRoleMode {
+					t.Fatalf("runAdoption direct state=%s err=%q public=(%q,%q), want failed %q (AdoptRoleMode)", direct.State, direct.Err, direct.Public.Category().Code(), direct.Public.Reason().Code(), wantAdoptRoleMode)
 				}
 			})
 		}

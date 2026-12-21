@@ -102,19 +102,19 @@ func TestPlacementAdmissionAndServiceConstraintsAgree(t *testing.T) {
 			name:       "invalid required label value is refused even against identical node label",
 			nodeLabels: map[string]string{"kedgr.server": "b", "tier": "api "},
 			place:      onLabels(map[string]string{"tier": "api "}),
-			refuse:     string(errPlacementCheck),
+			refuse:     errPlacementCheck.Text(),
 		},
 		{
 			name:       "invalid required label value is refused against trimmed node label",
 			nodeLabels: map[string]string{"kedgr.server": "b", "tier": "api"},
 			place:      onLabels(map[string]string{"tier": "api "}),
-			refuse:     string(errPlacementCheck),
+			refuse:     errPlacementCheck.Text(),
 		},
 		{
 			name:       "invalid every_server label value is refused",
 			nodeLabels: map[string]string{"kedgr.server": "b", "tier": "api "},
 			place:      every(map[string]string{"tier": "api "}),
-			refuse:     string(errPlacementCheck),
+			refuse:     errPlacementCheck.Text(),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -132,7 +132,7 @@ func TestPlacementAdmissionAndServiceConstraintsAgree(t *testing.T) {
 			}
 			where := m.RoleWhere("web", "web")
 
-			if tc.refuse == string(errPlacementCheck) {
+			if tc.refuse == errPlacementCheck.Text() {
 				// Bypass manifest Validate to exercise checkPlacement / placementView.check directly on invalid selectors.
 				err := c.checkPlacement(context.Background(), m, []string{"web"}, true)
 				if errText(err) != tc.refuse {

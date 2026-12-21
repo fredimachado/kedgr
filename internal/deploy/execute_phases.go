@@ -77,12 +77,6 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	req = prepared.Request
 	img, failure, err := c.ensureImage(ctx, prepared, releaseWheres(req.Manifest, req.App, !d.rollback))
 	if err != nil {
-		// Transitional until slice 4 part 3 converts placement refusals to reason.Reason.
-		var r Refusal
-		if failure.Code() == reason.PlacementCheckFailed && errors.As(err, &r) && placementRefusal(r) && r != errPlacementCheck {
-			d.outcome = failedWithStepReason(imageFailureStep(failure), string(r))
-			return false
-		}
 		d.outcome = failureAt(imageFailureStep(failure), refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed)))
 		return false
 	}
@@ -178,11 +172,11 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 	}
 	spec, e := c.releaseRoleSpec(d.prepared, img, role, d.opID)
 	if e != nil {
-		d.outcome.Err = "role preflight failed"
 		if errors.Is(e, errRoleHealthcheck) {
-			d.outcome.Err = roleHealthcheckMessage(req.App, role)
+			d.outcome = failureAt(stepDeployRoleSpec, reason.RoleHealthcheck(req.App, role))
+		} else {
+			d.outcome = failureAt(stepDeployRoleSpec, reason.Fixed(reason.RolePreflightFailed))
 		}
-		d.outcome = failedAt(stepDeployRoleSpec, d.outcome.Err)
 		return false
 	}
 	replicas := 1
@@ -214,16 +208,14 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 		if e != nil {
 			gone, ge := c.boundServiceGone(ctx, b, e)
 			if ge != nil || !gone {
-				d.outcome.Err = "bound service unavailable"
-				d.outcome = failedAt(stepDeployBoundInspect, d.outcome.Err)
+				d.outcome = failureAt(stepDeployBoundInspect, reason.Fixed(reason.BoundServiceUnavailable))
 				return false
 			}
 			// Recreate the role under its bound name; the release re-binds it to the new service.
 			intent = state.Intent{Ordinal: ordinal, Kind: "create", Role: role, Name: name, Generation: d.opID, Desired: spec}
 		} else {
 			if live.ID != b.ServiceID {
-				d.outcome.Err = "bound service unavailable"
-				d.outcome = failedAt(stepDeployBoundIdentity, d.outcome.Err)
+				d.outcome = failureAt(stepDeployBoundIdentity, reason.Fixed(reason.BoundServiceUnavailable))
 				return false
 			}
 			var ownership struct {
@@ -243,8 +235,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 			for _, labels := range []map[string]string{ownership.Labels, ownership.TaskTemplate.ContainerSpec.Labels} {
 				for key, value := range map[string]string{"kedgr.environment": c.Environment, "kedgr.project": req.Manifest.Project, "kedgr.app": req.App, "kedgr.role": role} {
 					if existing, ok := labels[key]; ok && existing != value {
-						d.outcome.Err = "bound service ownership changed"
-						d.outcome = failedAt(stepDeployBoundOwner, d.outcome.Err)
+						d.outcome = failureAt(stepDeployBoundOwner, reason.Fixed(reason.BoundServiceOwnershipChanged))
 						return false
 					}
 				}
@@ -260,8 +251,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 			}
 			priorDesired, err := startupTaskCount(live)
 			if json.Unmarshal(live.Spec, &previous) != nil || err != nil {
-				d.outcome.Err = "prior service health cannot be verified"
-				d.outcome = failedAt(stepDeployPriorHealthConfig, d.outcome.Err)
+				d.outcome = failureAt(stepDeployPriorHealthConfig, reason.Fixed(reason.PriorServiceHealthUnverified))
 				return false
 			}
 			if priorDesired > 0 {
@@ -303,8 +293,7 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 					return false
 				}
 				if healthyImageOnceTarget(ctx, c.rollout(), live.ID, previous.TaskTemplate.ContainerSpec.Image, targetForSpec(c.rollout(), live.ID, live.Spec, priorDesired)) != nil {
-					d.outcome.Err = "prior service health cannot be verified"
-					d.outcome = failedAt(stepDeployPriorHealth, d.outcome.Err)
+					d.outcome = failureAt(stepDeployPriorHealth, reason.Fixed(reason.PriorServiceHealthUnverified))
 					return false
 				}
 			}
@@ -356,11 +345,7 @@ func (c *Controller) ensureDeployVolumes(ctx context.Context, d *deployRun) bool
 		}
 		if err != nil {
 			c.recordPreflight(ctx, d.opID, "remote volumes", err)
-			var refusal Refusal
-			if errors.As(err, &refusal) && PublicMessage(string(refusal)) {
-				d.outcome.Err = string(refusal)
-			}
-			d.outcome = failedAt(stepDeployVolumes, d.outcome.Err)
+			d.outcome = failureAt(stepDeployVolumes, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 			return false
 		}
 	}

@@ -333,7 +333,7 @@ func TestImageTupleKeepsDockerErrorSeparateAndMapsStepByCode(t *testing.T) {
 	}
 }
 
-func TestTransitionalLongUnlabelledVolumeKeepsBoundedStepReason(t *testing.T) {
+func TestLongUnlabelledVolumeKeepsBoundedStepReason(t *testing.T) {
 	vol := "Data_" + strings.Repeat("v", 27)
 	refuse := "app web: volume proj-test_" + vol + ` on server d was not created by Kedgr and may hold this app's data; Kedgr will not place the app on b. Give the app's volume a new name in the manifest and copy the data into it by hand; see "Copy an unlabelled volume into a Kedgr volume" in the user guide`
 	if len(refuse) <= reason.MaxExplanationBytes {
@@ -365,4 +365,238 @@ func TestTransitionalLongUnlabelledVolumeKeepsBoundedStepReason(t *testing.T) {
 	if got.Reason != wantStep || len(got.Reason) > reason.MaxExplanationBytes {
 		t.Fatalf("operation reason=%q (len %d); want fixed step %q (<= %d bytes)", got.Reason, len(got.Reason), wantStep, reason.MaxExplanationBytes)
 	}
+	if got.Public.Category().Code() != reason.PlacementUnlabelledPlace || got.Public.Reason().Code() != reason.DeployPlan {
+		t.Fatalf("operation Public = (%q, %q); want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.PlacementUnlabelledPlace, reason.DeployPlan)
+	}
+}
+
+func TestDeploymentRefusalPrecedence(t *testing.T) {
+	t.Run("keep-version change beats stateful, placement, and role health", func(t *testing.T) {
+		f := &failureReasonEngine{positiveEngine: &positiveEngine{}}
+		s := openStore(t)
+		seedRelease(t, s, "r1", "example/web@"+keepDigest("a"))
+		seedRelease(t, s, "r2", "example/web@"+keepDigest("b"))
+		c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test", rolloutHold: zeroTestRolloutHold()}
+
+		req := failureProbeRequest()
+		req.Version = ""
+		req.KeepVersion = true
+		req.KeepDigest = "example/web@" + keepDigest("a")
+		app := req.Manifest.Apps["web"]
+		app.Roles["web"] = manifest.Role{}
+		req.Manifest.Apps["web"] = app
+
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
+		want := reason.KeepChanged("web", "example/web@"+keepDigest("b"), "example/web@"+keepDigest("a")).Text()
+		if got.State != "failed" || got.Err != want || got.Reason != want {
+			t.Fatalf("got state=%q err=%q reason=%q, want %q", got.State, got.Err, got.Reason, want)
+		}
+		if got.Public.Category().Code() != reason.DeployKeepChanged || got.Public.Reason().Code() != reason.DeployKeepChanged {
+			t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.DeployKeepChanged, reason.DeployKeepChanged)
+		}
+	})
+
+	t.Run("retired release beats stateful and plan", func(t *testing.T) {
+		f := &failureReasonEngine{positiveEngine: &positiveEngine{}, failNetwork: 1}
+		s := openStore(t)
+		req1 := failureProbeRequest()
+		one := 1
+		app := req1.Manifest.Apps["web"]
+		app.Deploy.Retain = &one
+		req1.Manifest.Apps["web"] = app
+		raw, err := json.Marshal(req1.Manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := t.Context()
+		var oldID int64
+		for i, reqID := range []string{"seed-1", "seed-2"} {
+			op, _, err := s.Admit(ctx, state.Admission{RequestID: reqID, ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: []byte(`{}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: "web", Digest: "docker.io/example/web@" + req1.Version, Manifest: raw}}); err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				rel, err := s.Applied(ctx, "web")
+				if err != nil {
+					t.Fatal(err)
+				}
+				oldID = rel.ID
+			}
+		}
+		c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test", rolloutHold: zeroTestRolloutHold()}
+
+		req := failureProbeRequest()
+		req.Kind = "rollback"
+		req.TargetRelease = oldID
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
+		want := reason.Fixed(reason.ReleaseRetired).Text()
+		if got.State != "failed" || got.Err != want || got.Reason != want {
+			t.Fatalf("got state=%q err=%q reason=%q, want %q", got.State, got.Err, got.Reason, want)
+		}
+		if got.Public.Category().Code() != reason.ReleaseRetired || got.Public.Reason().Code() != reason.ReleaseRetired {
+			t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.ReleaseRetired, reason.ReleaseRetired)
+		}
+	})
+
+	t.Run("stateful designation beats plan and reservation", func(t *testing.T) {
+		f := &failureReasonEngine{positiveEngine: &positiveEngine{}, failNetwork: 1}
+		s := openStore(t)
+		c := &Controller{
+			Engine:      f,
+			Hosts:       hostOf(f),
+			Store:       s,
+			Environment: "test",
+			rolloutHold: zeroTestRolloutHold(),
+			Reserve: func(context.Context, []state.Claim) ([]state.Claim, error) {
+				return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimService, Name: "proj-test-web-web"}}
+			},
+		}
+		old := failureProbeRequest()
+		app := old.Manifest.Apps["web"]
+		app.Kind = "compose"
+		app.Stateful = true
+		old.Manifest.Apps["web"] = app
+		seedFailureProbe(t, c, old, nil)
+
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, failureProbeRequest())
+		want := reason.StatefulStayCompose("web").Text()
+		if got.State != "failed" || got.Err != want || got.Reason != want {
+			t.Fatalf("got state=%q err=%q reason=%q, want %q", got.State, got.Err, got.Reason, want)
+		}
+		if got.Public.Category().Code() != reason.DeployStatefulStayCompose || got.Public.Reason().Code() != reason.DeployStatefulStayCompose {
+			t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.DeployStatefulStayCompose, reason.DeployStatefulStayCompose)
+		}
+	})
+
+	t.Run("placement beats reservation and role health", func(t *testing.T) {
+		c, _, _ := placementCluster(t)
+		c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) {
+			return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimService, Name: "proj-test-web-web"}}
+		}
+		m := placedManifest(onServer("e"), true)
+		app := m.Apps["web"]
+		role := app.Roles["web"]
+		role.Health = nil
+		app.Roles["web"] = role
+		m.Apps["web"] = app
+		req := Request{DeployRequest: api.DeployRequest{
+			RequestID: "prec-placement",
+			App:       "web",
+			Version:   "sha256:" + strings.Repeat("b", 64),
+			Manifest:  m,
+		}}
+
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
+		want := reason.ServerNotJoined("web", "e").Text()
+		if got.State != "failed" || got.Err != want || got.Reason != want {
+			t.Fatalf("got state=%q err=%q reason=%q, want %q", got.State, got.Err, got.Reason, want)
+		}
+		if got.Public.Category().Code() != reason.PlacementServerNotJoined || got.Public.Reason().Code() != reason.PlacementServerNotJoined {
+			t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.PlacementServerNotJoined, reason.PlacementServerNotJoined)
+		}
+	})
+
+	t.Run("ordinary preflight failure beats reservation and role health", func(t *testing.T) {
+		f := &failureReasonEngine{positiveEngine: &positiveEngine{}, failNetwork: 1}
+		s := openStore(t)
+		c := &Controller{
+			Engine:      f,
+			Hosts:       hostOf(f),
+			Store:       s,
+			Environment: "test",
+			rolloutHold: zeroTestRolloutHold(),
+			Reserve: func(context.Context, []state.Claim) ([]state.Claim, error) {
+				return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimService, Name: "proj-test-web-web"}}
+			},
+		}
+		req := failureProbeRequest()
+		app := req.Manifest.Apps["web"]
+		app.Roles["web"] = manifest.Role{}
+		req.Manifest.Apps["web"] = app
+
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
+		wantReason := reason.Fixed(reason.DeployPlan).Text()
+		if got.State != "failed" || got.Err != "deployment preflight failed" || got.Reason != wantReason {
+			t.Fatalf("got state=%q err=%q reason=%q, want preflight / %q", got.State, got.Err, got.Reason, wantReason)
+		}
+		if got.Public.Category().Code() != reason.DeployPreflightFailed || got.Public.Reason().Code() != reason.DeployPlan {
+			t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.DeployPreflightFailed, reason.DeployPlan)
+		}
+	})
+
+	t.Run("name reservation beats role health", func(t *testing.T) {
+		f := &failureReasonEngine{positiveEngine: &positiveEngine{}}
+		s := openStore(t)
+		c := &Controller{
+			Engine:      f,
+			Hosts:       hostOf(f),
+			Store:       s,
+			Environment: "test",
+			rolloutHold: zeroTestRolloutHold(),
+			Reserve: func(context.Context, []state.Claim) ([]state.Claim, error) {
+				return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimService, Name: "proj-test-web-web"}}
+			},
+		}
+		req := failureProbeRequest()
+		app := req.Manifest.Apps["web"]
+		app.Roles["web"] = manifest.Role{}
+		req.Manifest.Apps["web"] = app
+
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
+		want := reason.DockerNameTaken("proj-test-web-web").Text()
+		if got.State != "failed" || got.Err != want || got.Reason != want {
+			t.Fatalf("got state=%q err=%q reason=%q, want %q", got.State, got.Err, got.Reason, want)
+		}
+		if got.Public.Category().Code() != reason.NameTaken || got.Public.Reason().Code() != reason.NameTaken {
+			t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.NameTaken, reason.NameTaken)
+		}
+	})
+
+	t.Run("role health beats bound identity", func(t *testing.T) {
+		f := &failureReasonEngine{positiveEngine: &positiveEngine{}}
+		s := openStore(t)
+		c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test", rolloutHold: zeroTestRolloutHold()}
+		req := failureProbeRequest()
+		role := adoptionRole()
+		role.Service = req.Manifest.ServiceName("test", "web", "web")
+		f.spec = adoptedService(t, role, "json-file")
+		seedFailureProbe(t, c, req, []state.Binding{{App: "web", Role: "web", Name: role.Service, ServiceID: "id", Unit: 1}})
+		app := req.Manifest.Apps["web"]
+		app.Roles["web"] = manifest.Role{}
+		req.Manifest.Apps["web"] = app
+
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
+		want := reason.RoleHealthcheck("web", "web").Text()
+		if got.State != "failed" || got.Err != want || got.Reason != want {
+			t.Fatalf("got state=%q err=%q reason=%q, want %q", got.State, got.Err, got.Reason, want)
+		}
+		if got.Public.Category().Code() != reason.RoleHealthMissing || got.Public.Reason().Code() != reason.RoleHealthMissing {
+			t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.RoleHealthMissing, reason.RoleHealthMissing)
+		}
+	})
+
+	t.Run("bound identity fails at bound identity step after role health passes", func(t *testing.T) {
+		f := &failureReasonEngine{positiveEngine: &positiveEngine{}}
+		s := openStore(t)
+		c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test", rolloutHold: zeroTestRolloutHold()}
+		req := failureProbeRequest()
+		role := adoptionRole()
+		role.Service = req.Manifest.ServiceName("test", "web", "web")
+		f.spec = adoptedService(t, role, "json-file")
+		seedFailureProbe(t, c, req, []state.Binding{{App: "web", Role: "web", Name: role.Service, ServiceID: "id", Unit: 1}})
+		// Mutate live service ID right after checkRoleModes (during ensureImage) so planRoleWork hits stepDeployBoundIdentity.
+		f.onImage = func() { f.serviceID = "replacement" }
+
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
+		wantReason := reason.Fixed(reason.DeployBoundIdentity).Text()
+		if got.State != "failed" || got.Err != "bound service unavailable" || got.Reason != wantReason {
+			t.Fatalf("got state=%q err=%q reason=%q, want bound service unavailable / %q", got.State, got.Err, got.Reason, wantReason)
+		}
+		if got.Public.Category().Code() != reason.BoundServiceUnavailable || got.Public.Reason().Code() != reason.DeployBoundIdentity {
+			t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.BoundServiceUnavailable, reason.DeployBoundIdentity)
+		}
+	})
 }

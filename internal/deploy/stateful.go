@@ -3,6 +3,8 @@ package deploy
 import (
 	"context"
 	"fmt"
+
+	"kedgr/internal/reason"
 )
 
 // statefulDropBlocker is the refusal for a request that would apply a release of a designated app whose manifest does not
@@ -30,14 +32,14 @@ func (c *Controller) refuseStatefulDrop(ctx context.Context, req Request) error 
 		return err
 	}
 	if a, ok := req.Manifest.Apps[req.App]; !ok || a.Kind != "compose" || !a.Stateful {
-		return Refusal(statefulDropBlocker(req.App))
+		return reason.StatefulStayCompose(req.App)
 	}
 	applied, compose, err := c.appliedCompose(ctx, req.App)
 	if err != nil {
 		return err
 	}
 	if compose && applied.ComposeProject(c.Environment, req.App) != req.Manifest.ComposeProject(c.Environment, req.App) {
-		return Refusal(statefulProjectBlocker(req.App))
+		return reason.StatefulKeepProject(req.App)
 	}
 	return nil
 }

@@ -11,6 +11,7 @@ import (
 	"kedgr/internal/backup"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 )
 
@@ -533,7 +534,7 @@ func releaseWheres(m manifest.Manifest, app string, commands bool) []manifest.Wh
 }
 
 // errVolumeCreate is the answer when a registered server fails to create a volume Kedgr is about to mount there.
-const errVolumeCreate Refusal = "volume create failed on the app's server"
+var errVolumeCreate = reason.Fixed(reason.VolumeCreateFailed)
 
 // volumeMaker is the part of a registered server's Host that ensureVolumes needs.
 type volumeMaker interface {
@@ -675,10 +676,7 @@ func (pc placementView) labelledHost(ctx context.Context, app, role string, labe
 	if fault != nil {
 		return nil, "", fault
 	}
-	if role == "" {
-		return nil, "", Refusal("app " + app + ": no ready, active server matches its placement")
-	}
-	return nil, "", Refusal("app " + app + " role " + role + ": no ready, active server matches its placement")
+	return nil, "", reason.NoMatchingServer(app, role)
 }
 
 // serverHost is the server's Host, or its fault's refusal.

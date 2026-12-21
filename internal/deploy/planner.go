@@ -559,11 +559,12 @@ func (c *Controller) checkNetworkNames(ctx context.Context, req Request) error {
 			}
 		}
 	}
-	problems := m.NetworkNameProblems(c.Environment, func(app, role string) ([]string, bool) {
+	conflicts := m.NetworkNameConflicts(c.Environment, func(app, role string) ([]string, bool) {
 		return names[app+"/"+role], app == req.App && !req.Adopt
 	}, req.App)
-	if len(problems) != 0 {
-		return Refusal(problems[0].Message)
+	if len(conflicts) != 0 {
+		first := conflicts[0]
+		return reason.NetworkNameConflict(first.Name, first.FirstApp, first.FirstRole, first.SecondApp, first.SecondRole)
 	}
 	return nil
 }

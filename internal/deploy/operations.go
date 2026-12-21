@@ -20,6 +20,7 @@ import (
 	"kedgr/internal/jobs"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -424,7 +425,7 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 	for _, b := range bindings {
 		step, err := c.prepareRestartUnit(ctx, m, req, b, op.ID)
 		if err != nil {
-			return failedAt(runtimeFailureStep(req.Kind, stepRestartPrepare, stepScalePrepare), "operation preflight failed")
+			return failureAt(runtimeFailureStep(req.Kind, stepRestartPrepare, stepScalePrepare), reason.Fixed(reason.OperationPreflightFailed))
 		}
 		steps = append(steps, step)
 	}
@@ -1171,6 +1172,9 @@ func (c *Controller) runExec(ctx context.Context, op state.Operation, actor Acto
 	}
 	target, err := c.execTarget(ctx, req)
 	if err != nil {
+		if r, ok := reason.From(err); ok {
+			return failureAt(stepExecTarget, r)
+		}
 		var r Refusal
 		if errors.As(err, &r) {
 			return failedAt(stepExecTarget, string(r))

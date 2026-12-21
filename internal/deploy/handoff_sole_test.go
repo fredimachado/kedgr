@@ -201,13 +201,13 @@ func TestMigrateNeedsTheAgentsNodeAlone(t *testing.T) {
 		{"the agent's node", func(pd *parkDocker) Engine { return &listedCluster{parkDocker: pd, nodes: []engine.Node{own}} }, "ok"},
 		{"another server's node alone", func(pd *parkDocker) Engine {
 			return &listedCluster{parkDocker: pd, nodes: []engine.Node{readyLabelled("n2", "b", map[string]string{"kedgr.server": "b"})}}
-		}, string(errPlacementCheck)},
+		}, errPlacementCheck.Text()},
 		{"a node without an ID", func(pd *parkDocker) Engine { return &listedCluster{parkDocker: pd, nodes: []engine.Node{{}}} },
-			string(errPlacementCheck)},
+			errPlacementCheck.Text()},
 		{"a node list that cannot be read", func(pd *parkDocker) Engine {
 			return &listedCluster{parkDocker: pd, err: errors.New("manager unavailable")}
 		}, ""},
-		{"no node list", func(pd *parkDocker) Engine { return unlistedCluster{pd} }, string(errPlacementCheck)},
+		{"no node list", func(pd *parkDocker) Engine { return unlistedCluster{pd} }, errPlacementCheck.Text()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newParkFixture(t)

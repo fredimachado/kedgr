@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/dockername"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -407,10 +408,9 @@ func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *remov
 			r.plan.Notes, r.plan.AccessDigest = work.Plan.Notes, work.Plan.AccessDigest
 		}
 	}
-	var refusal Refusal
-	if errors.As(err, &refusal) {
+	if text, ok := publicRefusalText(err); ok {
 		// A route that Cloudflare cannot be asked about stops the removal before anything changes.
-		r.plan.Blockers = append(r.plan.Blockers, string(refusal))
+		r.plan.Blockers = append(r.plan.Blockers, text)
 		return nil
 	}
 	return err
@@ -709,8 +709,11 @@ func (c *Controller) planRemove(ctx context.Context, actor Actor, req Request) (
 	return Plan{App: req.App, Roles: []string{}, Remove: &r.plan}, nil
 }
 
-// removeFailure is the outcome of a removal that stopped: a refusal keeps its text, anything else gets fallback.
+// removeFailure is the outcome of a removal that stopped: a typed reason or refusal keeps its text, anything else gets fallback.
 func removeFailure(step failureStep, err error, fallback Refusal) state.Outcome {
+	if r, ok := reason.From(err); ok {
+		return failureAt(step, r)
+	}
 	var r Refusal
 	if errors.As(err, &r) {
 		return failedAt(step, string(r))
@@ -1274,11 +1277,7 @@ func (c *Controller) removeProjectVolumes(ctx context.Context, opID string, site
 		if err := c.Store.MarkStep(ctx, opID, ordinal, "finished", receipt(false)); err != nil {
 			return nil, errRemoveJournal
 		}
-		var refusal Refusal
-		if errors.As(err, &refusal) {
-			return nil, err
-		}
-		return nil, errRemoveCompose
+		return nil, publicOr(err, errRemoveCompose)
 	}
 	if err := c.Store.MarkStep(ctx, opID, ordinal, "finished", receipt(true)); err != nil {
 		return nil, errRemoveJournal

@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -465,9 +466,8 @@ func TestPerServerClaimsEveryUnitName(t *testing.T) {
 	}
 	_, err = f.ctrl.effectiveNames(ctx, Request{DeployRequest: api.DeployRequest{App: longApp, Manifest: *longM}}, nil)
 	wantName := "demo-test-" + longApp + "-web-2"
-	var refusal Refusal
-	if !errors.As(err, &refusal) || !strings.Contains(string(refusal), wantName) {
-		t.Fatalf("62-char unit-1 with per_server 2: err = %v, want Refusal naming %s", err, wantName)
+	if r, ok := reason.From(err); !ok || r.Code() != reason.NameTooLong || !strings.Contains(r.Text(), wantName) {
+		t.Fatalf("62-char unit-1 with per_server 2: err = %v, want NameTooLong naming %s", err, wantName)
 	}
 }
 
@@ -500,9 +500,8 @@ func TestPerServerNetworkNameClashAtTheAgent(t *testing.T) {
 	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
 	err = f.ctrl.checkNetworkNames(ctx, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img, Manifest: m}})
 	const want = "network name demo-test-api-web-2 is shared by roles api/web and other/web"
-	var refusal Refusal
-	if !errors.As(err, &refusal) || string(refusal) != want {
-		t.Fatalf("checkNetworkNames err = %v, want Refusal(%q)", err, want)
+	if r, ok := reason.From(err); !ok || r.Code() != reason.NetworkNameShared || r.Text() != want {
+		t.Fatalf("checkNetworkNames err = %v, want NetworkNameShared(%q)", err, want)
 	}
 }
 

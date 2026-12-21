@@ -99,6 +99,8 @@ func TestAStoreFailureIsNotAMissingSecret(t *testing.T) {
 	c := &Controller{Engine: engine1, Hosts: hostOf(engine1), Store: s, Environment: "test"}
 	if _, err := c.workloadSecret(context.Background(), "ABSENT"); err == nil || err.Error() != "secret ABSENT is not set" {
 		t.Fatalf("absent secret: %v", err)
+	} else if r, ok := reason.From(err); !ok || r.Code() != reason.WorkloadSecretAbsent {
+		t.Fatalf("absent secret reason = (%+v, %v), want WorkloadSecretAbsent", r, ok)
 	}
 	putSecret(t, s, "PRESENT", "v")
 	// A cancelled context makes the store fail for a reason that is not a missing row.

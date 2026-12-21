@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/nodeproto"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -841,8 +842,9 @@ func TestComposeVolumeNamesRunOnTheAppsServer(t *testing.T) {
 	calls.mu.Lock()
 	calls.faults = map[string]int{"b config": 1}
 	calls.mu.Unlock()
-	var r Refusal
-	if _, err := c.ComposeVolumeNames(context.Background(), m, "db"); !errors.As(err, &r) || string(r) != "server b is unreachable" {
+	if _, err := c.ComposeVolumeNames(context.Background(), m, "db"); err == nil {
+		t.Errorf("b gives no answer: nil, want b's text")
+	} else if r, ok := reason.From(err); !ok || r.Code() != reason.ServerUnreachable || r.Text() != "server b is unreachable" {
 		t.Errorf("b gives no answer: %v, want b's text", err)
 	}
 }

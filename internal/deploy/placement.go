@@ -13,6 +13,7 @@ import (
 	"kedgr/internal/dockername"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -24,12 +25,12 @@ type nodeLister interface {
 var _ nodeLister = engine.Cluster(nil)
 
 // errPlacementCheck is a placement check that could not read the cluster or name what it found.
-const errPlacementCheck Refusal = "placement check failed"
+var errPlacementCheck = reason.Fixed(reason.PlacementCheckFailed)
 
 // placementFailure is errPlacementCheck with its cause, which only the logs and diagnostics read.
 type placementFailure struct{ cause error }
 
-func (e placementFailure) Error() string   { return string(errPlacementCheck) }
+func (e placementFailure) Error() string   { return errPlacementCheck.Text() }
 func (e placementFailure) Unwrap() []error { return []error{errPlacementCheck, e.cause} }
 
 var placementName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
@@ -318,7 +319,7 @@ func (pc placementView) check(ctx context.Context, app, role string, where manif
 		}
 	}
 	if len(eligible) == 0 {
-		return Refusal("app " + app + " role " + role + ": no ready, active server matches its placement")
+		return reason.NoMatchingServer(app, role)
 	}
 	switch where.(type) {
 	case manifest.OnServer:
@@ -344,7 +345,7 @@ func (pc placementView) dataPinned(app string, where manifest.Where) error {
 		manifest.DataPlacement{HasData: true, Pinned: pinned},
 		manifest.ServerFacts{Several: len(pc.nodes) >= 2},
 	) != nil {
-		return Refusal("app " + app + " has data and must name its server in a cluster of several servers")
+		return reason.DataRequiresServer(app)
 	}
 	return nil
 }
@@ -376,7 +377,7 @@ func (pc placementView) serverNode(app, server string) (engine.Node, error) {
 	}
 	n, joined := pc.node[server]
 	if !joined {
-		return engine.Node{}, Refusal("app " + app + ": server " + server + " has not joined the cluster")
+		return engine.Node{}, reason.ServerNotJoined(app, server)
 	}
 	pin := manifest.OnServer{Server: server}
 	pinLabel := manifest.OnLabels{Labels: pin.NodeLabels()}
@@ -386,7 +387,7 @@ func (pc placementView) serverNode(app, server string) (engine.Node, error) {
 		}
 		switch manifest.Admit(pinLabel, pc.serverFacts(other)) {
 		case nil:
-			return engine.Node{}, Refusal("app " + app + ": a node other than server " + server + " carries its kedgr.server label; remove the label there")
+			return engine.Node{}, reason.ServerDuplicateLabel(app, server)
 		case manifest.InvalidRequirement:
 			return engine.Node{}, errPlacementCheck
 		}
@@ -397,7 +398,7 @@ func (pc placementView) serverNode(app, server string) (engine.Node, error) {
 	case manifest.InvalidRequirement:
 		return engine.Node{}, errPlacementCheck
 	default:
-		return engine.Node{}, Refusal("app " + app + ": server " + server + " has no kedgr.server label; set it up with kedgr setup")
+		return engine.Node{}, reason.ServerMissingLabel(app, server)
 	}
 }
 
@@ -409,18 +410,9 @@ func (pc placementView) usable(ctx context.Context, server string) error {
 	return nil
 }
 
-// placementRefusal reports whether r is a refusal of the placement check, which a failed deploy shows.
-func placementRefusal(r Refusal) bool {
-	s := string(r)
-	return r == errPlacementCheck || placementMessage.MatchString(s) || dataMessage.MatchString(s) || serverMessage.MatchString(s)
-}
-
 // resolvedServer is the grammar of a server name ServerNames gives: a kedgr.server label, a node hostname, or a Swarm
-// node ID or its prefix. serverMessage accepts the same names.
+// node ID or its prefix.
 var resolvedServer = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
-
-// unlabelledHint is what an unlabelled-volume refusal tells the operator to do.
-const unlabelledHint = `. Give the app's volume a new name in the manifest and copy the data into it by hand; see "Copy an unlabelled volume into a Kedgr volume" in the user guide`
 
 func checkDataLocation(app, from, to string) error {
 	if manifest.Admit(
@@ -433,10 +425,7 @@ func checkDataLocation(app, from, to string) error {
 }
 
 func refuseMove(app, from, to string) error {
-	if !resolvedServer.MatchString(from) || !placementName.MatchString(to) {
-		return errPlacementCheck
-	}
-	return Refusal("app " + app + " keeps its data on server " + from + "; moving it to " + to + " is not supported. Back up its volumes, remove the app with its volumes, then deploy it on " + to + " and restore")
+	return reason.DataMove(app, from, to)
 }
 
 // retainedVolumeStays refuses placing Docker volume name away from any server recorded in retained_data for that
@@ -597,7 +586,7 @@ func (c *Controller) volumeStays(ctx context.Context, pc placementView, app, nam
 		case errors.As(err, &status) && status.NotKedgrs && s == to.Server:
 			return unlabelledVolume(app, name, s)
 		case errors.As(err, &status) && status.NotKedgrs:
-			return Refusal("app " + app + ": volume " + name + " on server " + s + " was not created by Kedgr and may hold this app's data; Kedgr will not place the app on " + to.Server + unlabelledHint)
+			return reason.UnlabelledVolume(app, name, s, to.Server)
 		case err != nil:
 			return volumeFailure(ctx, s, err)
 		case exists:
@@ -610,8 +599,8 @@ func (c *Controller) volumeStays(ctx context.Context, pc placementView, app, nam
 }
 
 // unlabelledVolume refuses to mount the volume on server, whose kedgr node refuses it as not Kedgr's: it may hold data.
-func unlabelledVolume(app, volume, server string) Refusal {
-	return Refusal("app " + app + ": volume " + volume + " on server " + server + " was not created by Kedgr and may hold data; Kedgr will not mount it" + unlabelledHint)
+func unlabelledVolume(app, volume, server string) reason.Reason {
+	return reason.UnlabelledVolume(app, volume, server, "")
 }
 
 // composeDataStays refuses a Compose app placed on another server than the one its applied release ran on, or — when
@@ -697,11 +686,33 @@ func volumeFailure(ctx context.Context, server string, err error) error {
 	return placementFailure{err}
 }
 
-// serverRefusal is the ServerError text of a server that cannot answer, or the fixed placement failure for any other error.
+// serverRefusal maps every known engine.ServerFault explicitly to its typed
+// reason, or returns the fixed placement failure for unknown faults, invalid
+// server names, or other errors.
 func serverRefusal(err error) error {
 	var fault *engine.ServerError
-	if errors.As(err, &fault) && serverMessage.MatchString(fault.Error()) {
-		return Refusal(fault.Error())
+	if errors.As(err, &fault) {
+		var r reason.Reason
+		switch fault.Fault {
+		case engine.ServerUnreachable:
+			r = reason.ServerUnavailable(fault.Server)
+		case engine.ServerRefused:
+			r = reason.ServerRefused(fault.Server)
+		case engine.ServerMismatch:
+			r = reason.ServerMismatch(fault.Server)
+		case engine.ServerUnsupported:
+			r = reason.ServerUnsupported(fault.Server)
+		case engine.ServerUnregistered:
+			r = reason.ServerUnregistered(fault.Server)
+		case engine.ServerBehind:
+			r = reason.ServerBehind(fault.Server)
+		default:
+			return placementFailure{err}
+		}
+		if r == errPlacementCheck {
+			return placementFailure{err}
+		}
+		return r
 	}
 	return placementFailure{err}
 }

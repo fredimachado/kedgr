@@ -182,14 +182,7 @@ func (c *Controller) stageCompose(ctx context.Context, dir string, req Request) 
 	}
 	vars, err := c.resolveEnv(ctx, app.Env)
 	if err != nil {
-		if r, ok := reason.From(err); ok {
-			return "", r
-		}
-		var r Refusal
-		if errors.As(err, &r) {
-			return "", r
-		}
-		return "", errComposeEnv
+		return "", publicOr(err, errComposeEnv)
 	}
 	for _, e := range vars {
 		v, ok := composeEnvValue(e.Value)
@@ -356,8 +349,12 @@ func (e ComposeUncheckable) Error() string { return string(e.Reason) }
 // default log driver.
 const errLogDriverUnread Refusal = "the server's log driver could not be read"
 
-// uncheckable is err as ComposeUncheckable when it is a refusal PublicMessage accepts, and err otherwise.
+// uncheckable is err as ComposeUncheckable when it is a typed reason or a
+// refusal PublicMessage accepts, and err otherwise.
 func uncheckable(err error) error {
+	if r, ok := reason.From(err); ok {
+		return ComposeUncheckable{Refusal(r.Text())}
+	}
 	var r Refusal
 	if errors.As(err, &r) && PublicMessage(string(r)) {
 		return ComposeUncheckable{r}
@@ -1402,11 +1399,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		if err := c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
 			return failedWith(stepComposeResult, errComposeJournal)
 		}
-		var r Refusal
-		if errors.As(err, &r) {
-			return failedWith(runStep, r)
-		}
-		return failedWith(runStep, errComposeUp)
+		return failedWith(runStep, publicOr(err, errComposeUp))
 	}
 	if err = c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":true}`)); err != nil {
 		return failedWith(stepComposeResult, errComposeJournal)

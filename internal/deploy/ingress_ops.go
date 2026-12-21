@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -362,9 +363,8 @@ func (c *Controller) recordConflicts(ctx context.Context, opID string, conflicts
 
 // ingressFailure is the text an operation records for err: a public refusal as it is, anything else as fallback.
 func ingressFailure(err error, fallback Refusal) string {
-	var r Refusal
-	if errors.As(err, &r) {
-		return string(r)
+	if text, ok := publicRefusalText(err); ok {
+		return text
 	}
 	return string(fallback)
 }
@@ -543,9 +543,8 @@ func (c *Controller) dryRunPublish(ctx context.Context, plan *Plan, req Request,
 		ip = work.Plan
 	}
 	if err != nil {
-		var r Refusal
-		if errors.As(err, &r) {
-			plan.Blockers = append(plan.Blockers, string(r))
+		if text, ok := publicRefusalText(err); ok {
+			plan.Blockers = append(plan.Blockers, text)
 			return nil
 		}
 		return err
@@ -668,6 +667,9 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	cp, err := c.Plan(ctx, actor, preflight)
 	if err != nil {
 		// A public refusal, such as a stateful designation of the connector's app name, names its cause, as the dry run does.
+		if r, ok := reason.From(err); ok {
+			return failureAt(stepIngressConnector, r)
+		}
 		var r Refusal
 		if errors.As(err, &r) && PublicMessage(string(r)) {
 			return failedAt(stepIngressConnector, string(r))

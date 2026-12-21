@@ -20,6 +20,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 	"kedgr/internal/version"
@@ -167,7 +168,7 @@ func (e ClaimConflict) Error() string {
 	return fmt.Sprintf("name %s is taken by another project or environment on this server", e.Claim.Name)
 }
 
-func (e ClaimConflict) Unwrap() error                 { return Refusal(e.Error()) }
+func (e ClaimConflict) Unwrap() error                 { return reason.DockerNameTaken(e.Claim.Name) }
 func (e ClaimConflict) ConflictingClaim() state.Claim { return e.Claim }
 
 type Controller struct {
@@ -967,11 +968,11 @@ func (c *Controller) refuseLocalChanges(ctx context.Context, req Request) error 
 	return nil
 }
 
-const (
-	errKeepVersionKind    Refusal = "keep_version applies to a deploy"
-	errKeepVersionExclude Refusal = "keep_version and version are exclusive"
-	errKeepVersionImage   Refusal = "keep_version applies to an image app"
-	errKeepDigestAlone    Refusal = "keep_digest applies with keep_version"
+var (
+	errKeepVersionKind    = reason.Fixed(reason.KeepVersionKind)
+	errKeepVersionExclude = reason.Fixed(reason.KeepVersionExclude)
+	errKeepVersionImage   = reason.Fixed(reason.KeepVersionImage)
+	errKeepDigestAlone    = reason.Fixed(reason.KeepDigestAlone)
 )
 
 // ShortDigest shortens an image digest, with or without its repository, to sha256: and its first 12 hex characters, for a text
@@ -1009,13 +1010,13 @@ func (c *Controller) resolveKeepVersion(ctx context.Context, req Request) (Reque
 	}
 	applied, err := c.Store.Applied(ctx, req.App)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Request{}, Refusal("app " + req.App + " is not deployed yet: give --version " + req.App + "=REF")
+		return Request{}, reason.KeepNotDeployed(req.App)
 	}
 	if err != nil {
 		return Request{}, errors.New("applied release unavailable")
 	}
 	if req.KeepDigest != "" && applied.Digest != req.KeepDigest {
-		return Request{}, Refusal("app " + req.App + " changed since its version was read: it runs " + ShortDigest(applied.Digest) + " now, not " + ShortDigest(req.KeepDigest) + "; deploy it again")
+		return Request{}, reason.KeepChanged(req.App, applied.Digest, req.KeepDigest)
 	}
 	req.Version = applied.Digest
 	req.recordTag = applied.Tag
@@ -1434,7 +1435,7 @@ func (c *Controller) effectiveNames(ctx context.Context, req Request, labels ...
 			}
 			if name == "" {
 				if msg := req.Manifest.ServiceNameError(c.Environment, req.App, role); msg != "" {
-					return nil, Refusal(msg)
+					return nil, reason.DockerNameTooLong(req.Manifest.UnitServiceName(c.Environment, req.App, role, want))
 				}
 				name = req.Manifest.UnitServiceName(c.Environment, req.App, role, unit)
 			}
@@ -1472,7 +1473,7 @@ func (c *Controller) checkNames(ctx context.Context, req Request) error {
 			if label, ok := labels[claim]; ok {
 				return composeClaimConflict(label)
 			}
-			return Refusal(fmt.Sprintf("name %s is taken by another project or environment on this server", claim.Name))
+			return reason.DockerNameTaken(claim.Name)
 		}
 	}
 	return nil

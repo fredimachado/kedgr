@@ -95,13 +95,7 @@ func (c *Controller) execute(ctx context.Context, op state.Operation, actor Acto
 		t.Manifest = &req.Manifest
 		resolved, err := c.resolveKeepVersion(ctx, req)
 		if err != nil {
-			// A public refusal says what to do, as a version that changed since the client read it. Anything else may carry
-			// internals.
-			outcome = failedAt(stepDeployVersion, "deployment preflight failed")
-			var refusal Refusal
-			if errors.As(err, &refusal) && PublicMessage(string(refusal)) {
-				outcome.Err = string(refusal)
-			}
+			outcome = failureAt(stepDeployVersion, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 			break
 		}
 		outcome, t = c.runDeploy(ctx, op, actor, resolved, false)
@@ -149,13 +143,9 @@ func (c *Controller) monitorHold() time.Duration {
 // far as a plan. A rollback runs no migration steps.
 func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Actor, req Request, rollback bool) (outcome state.Outcome, planned target) {
 	ctx = withHostScope(ctx)
-	outcome = failedAt(stepDeployStateful, "deployment preflight failed")
 	if err := c.refuseStatefulDrop(ctx, req); err != nil {
 		c.recordPreflight(ctx, op.ID, "stateful designation", err)
-		var refusal Refusal
-		if errors.As(err, &refusal) {
-			outcome.Err = string(refusal)
-		}
+		outcome = failureAt(stepDeployStateful, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		return // failed with no Release, which Finish accepts
 	}
 	if composeRequest(req) {
@@ -167,13 +157,6 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 	stopCheck()
 	if err != nil {
 		c.recordPreflight(ctx, op.ID, "deployment plan", err)
-		// Unmigrated planning refusals (network names, placement) stay on the
-		// transitional path until part 3 converts their producers.
-		var refusal Refusal
-		if errors.As(err, &refusal) && (networkNameMessage.MatchString(string(refusal)) || placementRefusal(refusal)) {
-			outcome = failedWithStepReason(stepDeployPlan, string(refusal))
-			return
-		}
 		outcome = failureAt(stepDeployPlan, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		return
 	}
@@ -181,11 +164,7 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 		claims, err := c.reserveNames(ctx, req)
 		if err != nil {
 			c.recordPreflight(ctx, op.ID, "name reservation", err)
-			var refusal Refusal
-			if errors.As(err, &refusal) && PublicMessage(string(refusal)) {
-				outcome.Err = string(refusal)
-			}
-			outcome = failedAt(stepDeployReservation, outcome.Err)
+			outcome = failureAt(stepDeployReservation, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 			return
 		}
 		defer func() {
@@ -199,7 +178,7 @@ func (c *Controller) runDeploy(ctx context.Context, op state.Operation, actor Ac
 		return c.runAdoption(ctx, op, req, rollback), planned
 	}
 
-	d := deployRun{opID: op.ID, rollback: rollback, outcome: state.Outcome{Err: outcome.Err}}
+	d := deployRun{opID: op.ID, rollback: rollback, outcome: state.Outcome{Err: "deployment preflight failed"}}
 	if !c.prepareDeployRoles(ctx, &d, req, p) {
 		return d.outcome, planned
 	}

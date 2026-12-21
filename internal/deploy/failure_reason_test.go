@@ -149,9 +149,9 @@ func TestFailedImageOperationHasReason(t *testing.T) {
 		wantReasonCode reason.Code
 		setup          func(*testing.T, *Controller, *failureReasonEngine, *Request)
 	}{
-		{"keep version resolution", "deployment preflight failed", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.KeepVersion = true }},
+		{"keep version resolution", "keep_version and version are exclusive", reason.KeepVersionExclude, reason.KeepVersionExclude, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.KeepVersion = true }},
 		{"rollback release", "rollback release unavailable", reason.RollbackNoEarlierRelease, reason.RollbackRelease, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { req.Kind = "rollback" }},
-		{"stateful designation", statefulDropBlocker("web"), "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"stateful designation", statefulDropBlocker("web"), reason.DeployStatefulStayCompose, reason.DeployStatefulStayCompose, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			old := failureProbeRequest()
 			app := old.Manifest.Apps["web"]
 			app.Kind = "compose"
@@ -160,7 +160,7 @@ func TestFailedImageOperationHasReason(t *testing.T) {
 			seedFailureProbe(t, c, old, nil)
 		}},
 		{"deployment plan", "deployment preflight failed", reason.DeployPreflightFailed, reason.DeployPlan, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) { f.failNetwork = 1 }},
-		{"name reservation", "deployment preflight failed", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"name reservation", "deployment preflight failed", reason.DeployPreflightFailed, reason.DeployReservation, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) {
 				return nil, errors.New("private reservation detail")
 			}
@@ -179,7 +179,7 @@ func TestFailedImageOperationHasReason(t *testing.T) {
 		{"image inspection after pull", "image inspection failed", reason.ImageInspectionFailed, reason.DeployImageInspect, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			f.imageErr = &engine.StatusError{Code: 404}
 		}},
-		{"role health specification", "role web/web has no health check; set health on the role or add a HEALTHCHECK to its image", "", "", func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
+		{"role health specification", "role web/web has no health check; set health on the role or add a HEALTHCHECK to its image", reason.RoleHealthMissing, reason.RoleHealthMissing, func(t *testing.T, c *Controller, f *failureReasonEngine, req *Request) {
 			app := req.Manifest.Apps["web"]
 			app.Roles["web"] = manifest.Role{}
 			req.Manifest.Apps["web"] = app
@@ -235,16 +235,31 @@ func TestFailedBoundOperationHasReason(t *testing.T) {
 				count := 2
 				req.Replicas = &count
 				want := "operation preflight failed"
+				wantCatCode := reason.OperationPreflightFailed
+				wantReasonCode := reason.RestartPrepare
+				if kind == "scale" {
+					wantReasonCode = reason.ScalePrepare
+				}
 				if kind == "deploy" || kind == "rollback" {
 					want = "bound service unavailable"
+					wantCatCode = reason.BoundServiceUnavailable
+					wantReasonCode = reason.DeployPlan
 					if fault == "ownership" {
 						want = "bound service ownership changed"
+						wantCatCode = reason.BoundServiceOwnershipChanged
+						wantReasonCode = reason.DeployBoundOwner
 					}
 					if fault == "mode" {
 						want = "prior service health cannot be verified"
+						wantCatCode = reason.PriorServiceHealthUnverified
+						wantReasonCode = reason.PriorServiceHealthUnverified
 					}
 				}
-				requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), want)
+				got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+				requireFailureReason(t, c, got, want)
+				if got.Public.Category().Code() != wantCatCode || got.Public.Reason().Code() != wantReasonCode {
+					t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), wantCatCode, wantReasonCode)
+				}
 			})
 		}
 	}
@@ -522,7 +537,11 @@ func TestFailedRemoteVolumeHasReason(t *testing.T) {
 	c.Hosts = failureVolumeHosts{hs}
 	req := failureProbeRequest()
 	req.Manifest = placedManifest(onServer("b"), true, "data:/data")
-	requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), string(errVolumeCreate))
+	got := finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req)
+	requireFailureReason(t, c, got, errVolumeCreate.Text())
+	if got.Public.Category().Code() != reason.VolumeCreateFailed || got.Public.Reason().Code() != reason.DeployVolumes {
+		t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.VolumeCreateFailed, reason.DeployVolumes)
+	}
 }
 
 type failureVolumeHosts struct{ Hosts }

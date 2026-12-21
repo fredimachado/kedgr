@@ -128,11 +128,6 @@ func (c *Controller) prepareRun(ctx context.Context, req Request) (runTarget, pr
 		}
 	}()
 	if _, failure, err := c.ensureImage(ctx, p, []manifest.Where{t.Manifest.RoleWhere(req.App, t.Role)}); err != nil {
-		// Transitional until slice 4 part 3 converts placement refusals to reason.Reason.
-		var r Refusal
-		if failure.Code() == reason.PlacementCheckFailed && errors.As(err, &r) && placementRefusal(r) && r != errPlacementCheck {
-			return runTarget{}, preparedPlan{}, reservation{}, r
-		}
 		return runTarget{}, preparedPlan{}, reservation{}, refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed))
 	}
 	transferred = true
@@ -162,11 +157,6 @@ func (c *Controller) runRun(ctx context.Context, op state.Operation, actor Actor
 	if err != nil {
 		if r, ok := reason.From(err); ok {
 			return failureAt(stepRunPrepare, r)
-		}
-		// Transitional until slice 4 part 3 converts placement refusals to reason.Reason.
-		var r Refusal
-		if errors.As(err, &r) && placementRefusal(r) {
-			return failedWithStepReason(stepRunPrepare, string(r))
 		}
 		return failedAt(stepRunPrepare, publicOr(err, errRunPrepare).Error())
 	}

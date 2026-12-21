@@ -12,7 +12,6 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
-	"kedgr/internal/reason"
 )
 
 // composeJobEngine is what a command of a Compose app needs of Docker: the containers of its project, and an exec that keeps
@@ -66,12 +65,8 @@ func (c *Controller) runImageCommand(ctx context.Context, kind, name, id string,
 	streamed := st != jobs.Streams{}
 	t, p, reserved, err := c.prepareRun(ctx, Request{DeployRequest: api.DeployRequest{App: job.App, Role: job.Role, Command: job.Command, Timeout: job.Timeout}})
 	if err != nil {
-		if r, ok := reason.From(err); ok {
-			return jobs.Outcome{Detail: r.Text()}, nil
-		}
-		var r Refusal
-		if errors.As(err, &r) {
-			return jobs.Outcome{Detail: string(r)}, nil
+		if text, ok := publicRefusalText(err); ok {
+			return jobs.Outcome{Detail: text}, nil
 		}
 		return jobs.Outcome{}, err
 	}
@@ -83,9 +78,8 @@ func (c *Controller) runImageCommand(ctx context.Context, kind, name, id string,
 	}()
 	h, _, err := c.oneOffHost(ctx, p, t.Role, t.Volumes)
 	if err != nil {
-		var r Refusal
-		if errors.As(err, &r) {
-			return jobs.Outcome{Detail: string(r)}, nil
+		if text, ok := publicRefusalText(err); ok {
+			return jobs.Outcome{Detail: text}, nil
 		}
 		return jobs.Outcome{}, err
 	}
@@ -245,9 +239,8 @@ func (c *Controller) runComposeCommand(ctx context.Context, m manifest.Manifest,
 // refusedRun is out with a refusal's text as its Detail, for a command that a refusal kept from running or ending, such as
 // its server's fault; any other error is returned as it is.
 func refusedRun(out jobs.Outcome, err error) (jobs.Outcome, error) {
-	var r Refusal
-	if errors.As(err, &r) {
-		out.Detail = string(r)
+	if text, ok := publicRefusalText(err); ok {
+		out.Detail = text
 		return out, nil
 	}
 	return out, err

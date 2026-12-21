@@ -84,20 +84,12 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 		resolved.Kind = "deploy"
 		if err = c.refuseStatefulDrop(ctx, resolved); err != nil {
 			c.recordPreflight(ctx, op.ID, "stateful designation", err)
-			var r Refusal
-			if errors.As(err, &r) {
-				return failedAt(stepRollbackStateful, string(r))
-			}
-			return failedAt(stepRollbackStateful, "deployment preflight failed")
+			return failureAt(stepRollbackStateful, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		}
 		// The rollback runs no command: the revert commands run from the migration's release, checked below.
 		if err = c.checkPlacement(ctx, resolved.Manifest, []string{resolved.App}, false); err != nil {
 			c.recordPreflight(ctx, op.ID, "placement", err)
-			var r Refusal
-			if errors.As(err, &r) && placementRefusal(r) {
-				return failedAt(stepRollbackPlacement, string(r))
-			}
-			return failedAt(stepRollbackPlacement, "deployment preflight failed")
+			return failureAt(stepRollbackPlacement, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		}
 		if err = c.checkRoleModes(ctx, resolved); err != nil {
 			c.recordPreflight(ctx, op.ID, "role mode", err)
@@ -109,11 +101,7 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 	}
 	if err = c.checkCommandPlacement(ctx, sr.Prepared.Request.Manifest, sr.Prepared.Request.App); err != nil {
 		c.recordPreflight(ctx, op.ID, "placement", err)
-		var r Refusal
-		if errors.As(err, &r) && placementRefusal(r) {
-			return failedAt(stepRollbackCommandPlacement, string(r))
-		}
-		return failedAt(stepRollbackCommandPlacement, "deployment preflight failed")
+		return failureAt(stepRollbackCommandPlacement, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 	}
 	if c.Reserve != nil {
 		claims, err := c.reserveNames(ctx, req)
@@ -129,11 +117,6 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 	// The revert image may have been pruned since the migration ran; check it before the service changes.
 	// The revert commands have no role: they run where the app's own placement says.
 	if _, failure, err := c.ensureImage(ctx, sr.Prepared, []manifest.Where{sr.Prepared.Request.Manifest.RoleWhere(sr.Prepared.Request.App, "")}); err != nil {
-		// Transitional until slice 4 part 3 converts placement refusals to reason.Reason.
-		var r Refusal
-		if failure.Code() == reason.PlacementCheckFailed && errors.As(err, &r) && placementRefusal(r) && r != errPlacementCheck {
-			return failedWithStepReason(stepRollbackImage, string(r))
-		}
 		return failureAt(stepRollbackImage, refusalOr(failure, reason.Fixed(reason.ImageInspectionFailed)))
 	}
 	out := state.Outcome{State: "succeeded"}

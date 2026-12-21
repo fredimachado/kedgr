@@ -28,7 +28,7 @@ func TestEnsureVolumesRefusesWhatItCannotMount(t *testing.T) {
 		want string
 	}{
 		{"an unlabelled volume", volumeHost{e, "b", map[string]string{"proj-test_data": "unlabelled"}}, unlabelled},
-		{"a failed create", failedCreate{volumeHost{e, "b", map[string]string{}}}, string(errVolumeCreate)},
+		{"a failed create", failedCreate{volumeHost{e, "b", map[string]string{}}}, errVolumeCreate.Text()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := c.ensureVolumes(context.Background(), tc.host, "b", m, "web", []string{"data"})

@@ -419,6 +419,20 @@ func refusalOr(err error, fallback reason.Reason) reason.Reason {
 	return reason.Fixed(reason.OperationFailed)
 }
 
+// publicRefusalText extracts the public text from a typed reason.Reason first,
+// then a transitional Refusal. Slice 5–6 adapters call it so typed placement
+// and server reasons pass through unchanged before those adapters are migrated.
+func publicRefusalText(err error) (string, bool) {
+	if r, ok := reason.From(err); ok {
+		return r.Text(), true
+	}
+	var r Refusal
+	if errors.As(err, &r) {
+		return string(r), true
+	}
+	return "", false
+}
+
 func failureAt(step failureStep, category reason.Reason) state.Outcome {
 	return failureOutcomeAt(step, category, state.Outcome{})
 }
@@ -451,15 +465,6 @@ func failureOutcomeAt(step failureStep, category reason.Reason, out state.Outcom
 
 func failedAt(step failureStep, category string) state.Outcome {
 	return failedOutcomeAt(step, category, state.Outcome{})
-}
-
-// failedWithStepReason records an unmigrated transitional refusal in Err while
-// keeping the bounded fixed step text in Reason until slice 4 part 3 converts
-// placement and network-name producers to typed reasons.
-func failedWithStepReason(step failureStep, category string) state.Outcome {
-	out := failedAt(step, "")
-	out.Err = category
-	return out
 }
 
 // Transitional string-based failure constructor kept only for unmigrated callers

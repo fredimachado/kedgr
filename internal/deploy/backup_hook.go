@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/backup"
 	"kedgr/internal/jobs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -63,9 +64,8 @@ func hookFailureText(err error, when string) string {
 		return when + "-deploy backup failed"
 	}
 	// A command whose server cannot be used, by its placement, never ran: the refusal says why.
-	var r Refusal
-	if errors.As(err, &r) && placementRefusal(r) {
-		return string(r)
+	if r, ok := reason.From(err); ok {
+		return r.Text()
 	}
 	return when + "-deploy command failed"
 }

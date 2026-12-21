@@ -20,6 +20,7 @@ import (
 	"kedgr/internal/backup"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -39,13 +40,13 @@ func TestDeployRefusesAServiceNameAnotherEnvironmentHolds(t *testing.T) {
 	e := &positiveEngine{}
 	c.Engine = e
 	c.Hosts = hostOf(e)
-	c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) { return nil, Refusal(want) }
+	c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) { return nil, ClaimConflict{Claim: claim} }
 	app := req.Manifest.Apps["api"]
 	one := 1
 	app.Roles["web"] = manifest.Role{Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}
 	req.Manifest.Apps["api"] = app
 	out, _ := c.runDeploy(ctx, state.Operation{}, Actor{ID: "test"}, req, false)
-	if out.Err != want || e.spec != nil {
+	if out.Err != want || out.Reason != want || out.Public.Category().Code() != reason.NameTaken || e.spec != nil {
 		t.Fatalf("run: %+v; service: %s", out, e.spec)
 	}
 }
@@ -107,7 +108,7 @@ func TestComposeRunReservesAgainBeforeUp(t *testing.T) {
 	runner := &fakeCompose{config: configOne, hashes: hashOne}
 	c, _ := composeController(t, runner, newComposeDocker())
 	c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) {
-		return nil, Refusal("name shared is taken by another project or environment on this server")
+		return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimComposeProject, Name: "shared"}}
 	}
 	outcome := c.runCompose(context.Background(), state.Operation{}, Actor{ID: "admin", Admin: true}, composeReq("run", composeFileOne, composeApp(false)), false)
 	if outcome.Err != "name shared is taken by another project or environment on this server" || runner.upRuns() != 0 {
@@ -239,7 +240,7 @@ func TestInvalidInterpolatedComposeNetworkNeverDisclosesSecret(t *testing.T) {
 func TestImageRunReservesAgainBeforeDockerChanges(t *testing.T) {
 	c, _ := composeController(t, &fakeCompose{}, newComposeDocker())
 	c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) {
-		return nil, Refusal("name shared is taken by another project or environment on this server")
+		return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimComposeProject, Name: "shared"}}
 	}
 	one := 1
 	req := Request{DeployRequest: api.DeployRequest{App: "api", Version: "sha256:" + strings.Repeat("a", 64), Manifest: manifest.Manifest{Project: "shop", Network: "overlay", Apps: map[string]manifest.App{"api": {Kind: "image", Image: "example/api", Roles: map[string]manifest.Role{"web": {Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}}}}}}}
@@ -278,7 +279,7 @@ func TestTwoRestoresIntoOneNameHaveOneWinner(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			if held {
-				return nil, Refusal("name restored-1 is taken by another project or environment on this server")
+				return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimVolume, Name: "restored-1"}}
 			}
 			held = true
 			return c.Store.AddClaimsNew(ctx, claims)
@@ -790,7 +791,7 @@ func TestSchemaRevertChecksRollbackNamesBeforeImageWork(t *testing.T) {
 	claim := state.Claim{Kind: state.ClaimService, Name: "proj-test-app-web"}
 	c.Foreign = func(context.Context) (Foreign, error) { return Foreign{Claims: map[state.Claim]bool{claim: true}}, nil }
 	c.Reserve = func(context.Context, []state.Claim) ([]state.Claim, error) {
-		return nil, Refusal("name proj-test-app-web is taken by another project or environment on this server")
+		return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimService, Name: "proj-test-app-web"}}
 	}
 	req := Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "app", RevertSchema: true, TargetRelease: rel.ID}}
 	if _, err := c.Plan(ctx, Actor{ID: "admin", Admin: true}, req); err == nil || !strings.Contains(err.Error(), "name proj-test-app-web is taken") {
@@ -811,7 +812,7 @@ func TestSchemaRevertChecksRollbackNamesBeforeImageWork(t *testing.T) {
 		if !slices.Contains(claims, networkClaim) {
 			return nil, errors.New("missing migration network")
 		}
-		return nil, Refusal("name overlay is taken by another project or environment on this server")
+		return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimNetwork, Name: "overlay"}}
 	}
 	if _, err := c.Plan(ctx, Actor{ID: "admin", Admin: true}, req); err == nil || !strings.Contains(err.Error(), "name overlay is taken") {
 		t.Fatalf("schema-only plan: %v", err)
@@ -971,7 +972,7 @@ func TestVolumeRemovalReservesAcrossRetries(t *testing.T) {
 			}
 			for _, claim := range claims {
 				if slices.Contains(held, claim) {
-					return nil, Refusal("name data is taken by another project or environment on this server")
+					return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimVolume, Name: "data"}}
 				}
 			}
 			return own.AddClaimsNew(ctx, claims)
@@ -1038,7 +1039,7 @@ func TestComposeDownInventoriesManagedNetworksWithoutFiles(t *testing.T) {
 	c.Hosts = hostOf(docker)
 	c.Reserve = func(_ context.Context, claims []state.Claim) ([]state.Claim, error) {
 		if slices.Contains(claims, state.Claim{Kind: state.ClaimNetwork, Name: "managed-net"}) {
-			return nil, Refusal("name managed-net is taken by another project or environment on this server")
+			return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimNetwork, Name: "managed-net"}}
 		}
 		return claims, nil
 	}
@@ -1124,7 +1125,7 @@ func TestOneOffCommandsReserveNamedMountsBeforeCreatingContainers(t *testing.T) 
 			if !slices.Contains(claims, state.Claim{Kind: state.ClaimVolume, Name: "proj-test_uploads"}) {
 				t.Errorf("claims: %v", claims)
 			}
-			return nil, Refusal("name proj-test_uploads is taken by another project or environment on this server")
+			return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimVolume, Name: "proj-test_uploads"}}
 		}
 		out, err := c.RunJob(context.Background(), imageJobManifest(), "report", webJob, 7)
 		if !called || err != nil || !strings.Contains(out.Detail, "name proj-test_uploads is taken") || f.callList() != "" {
@@ -1140,7 +1141,7 @@ func TestOneOffCommandsReserveNamedMountsBeforeCreatingContainers(t *testing.T) 
 		called := false
 		c.Reserve = func(_ context.Context, claims []state.Claim) ([]state.Claim, error) {
 			called = true
-			return nil, Refusal("name proj-test_uploads is taken by another project or environment on this server")
+			return nil, ClaimConflict{Claim: state.Claim{Kind: state.ClaimVolume, Name: "proj-test_uploads"}}
 		}
 		op, _, err := c.Admit(context.Background(), runAdmin, runRequest("oneoff", "true"))
 		if err != nil {

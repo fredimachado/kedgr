@@ -217,9 +217,8 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 				d.plan.AccessDigest = ip.AccessDigest
 			}
 		}
-		var refusal Refusal
-		if errors.As(err, &refusal) {
-			d.plan.Blockers = append(d.plan.Blockers, string(refusal))
+		if text, ok := publicRefusalText(err); ok {
+			d.plan.Blockers = append(d.plan.Blockers, text)
 		} else if err != nil {
 			return nil, err
 		}
