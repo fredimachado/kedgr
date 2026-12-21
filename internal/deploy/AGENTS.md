@@ -35,8 +35,8 @@
 - Evidence construction has single reviewed owners: `reason.CaptureTaskExcerpt`
   is referenced only by `taskExcerptCapturer.capture`, `reason.CaptureCommandExcerpt`
   only by `Controller.captureCommandTail` (called through `Controller.lastLines`),
-  and `reason.CommandRefusal` only by `commandReason` for the closed command-refusal
-  set. Capture adapters acquire the complete managed secret inventory through
+  and `reason.CommandRefusal` only by `commandReason` with `jobs.Outcome.Refusal`
+  (rejecting zero, evidence, and private reasons). Capture adapters acquire the complete managed secret inventory through
   `Controller.unboundedRedactor` or `Controller.redactionValues` before cutting
   text. `jobs.Outcome.Refusal` is written only by `commandRefusal`, and sealed
   backup/restore paths clear both `Output` and `Excerpt`.

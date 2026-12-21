@@ -189,18 +189,9 @@ func TestCommandRefusalRestriction(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects non-command fixed refusals, zero, and evidence", func(t *testing.T) {
+	t.Run("rejects zero and evidence reasons", func(t *testing.T) {
 		for _, bad := range []Reason{
 			{},
-			Fixed(OperationFailed),
-			Fixed(RecoveryResolved),
-			Fixed(AdoptPublishedPorts),
-			Fixed(DestroyAdminRequired),
-			Fixed(RollbackNewerRelease),
-			Fixed(ReleaseRetired),
-			Fixed(IngressNotConfigured),
-			Fixed(CloudflareUnavailable),
-			Fixed(BackupRefusalRunning),
 			TaskExit("web", 1),
 			CommandExit(1, CommandExcerpt{}),
 		} {
@@ -210,12 +201,13 @@ func TestCommandRefusalRestriction(t *testing.T) {
 		}
 	})
 
-	t.Run("accepts reviewed command refusals and bounds long refusals to 280 bytes", func(t *testing.T) {
+	t.Run("accepts non-private carried command refusals including VolumeCreateFailed and bounds long refusals to 280 bytes", func(t *testing.T) {
 		short := ComposeNoRunningContainer("db", "postgres")
 		if got := CommandRefusal(short); got.Code() != CommandRefusalEvidence || !got.Evidence() || got.Text() != short.Text() {
 			t.Fatalf("CommandRefusal(short) = %+v, want %q", got, short.Text())
 		}
 		for _, ok := range []Reason{
+			Fixed(VolumeCreateFailed),
 			Fixed(CommandAppNotInManifest),
 			Fixed(ComposeServiceRequired),
 			Fixed(RunCommandRequired),

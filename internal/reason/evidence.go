@@ -412,58 +412,13 @@ func CommandTimeout(limit time.Duration, lastLine CommandExcerpt) Reason {
 	}
 }
 
-// allowedCommandRefusalCodes is the closed set of non-private refusal codes that
-// command execution paths (RunCommand, runImageCommand, runComposeCommand and their
-// preparation helpers) can produce.
-var allowedCommandRefusalCodes = map[Code]bool{
-	CommandAppNotInManifest:         true,
-	ComposeNoContainer:              true,
-	ComposeServiceRequired:          true,
-	RunCommandRequired:              true,
-	RunTimeoutInvalid:               true,
-	AppNotDeployed:                  true,
-	RunImageAppOnly:                 true,
-	RunRoleRequired:                 true,
-	RunRoleUnknown:                  true,
-	RunPreflightFailed:              true,
-	WorkloadSecretAbsent:            true,
-	WorkloadSecretManagedCredential: true,
-	WorkloadSecretRegistryPassword:  true,
-	NameTaken:                       true,
-	NameTooLong:                     true,
-	ImageInspectionFailed:           true,
-	ImagePullFailed:                 true,
-	ImageProvenanceFailed:           true,
-	ImageResolutionDenied:           true,
-	ImageResolutionMissing:          true,
-	ImageResolutionTimeout:          true,
-	ImageResolutionFailed:           true,
-	RegistryCredentialUnavailable:   true,
-	PlacementCheckFailed:            true,
-	PlacementServerNotJoined:        true,
-	PlacementServerMissingLabel:     true,
-	PlacementServerDuplicateLabel:   true,
-	PlacementNoMatchingServer:       true,
-	PlacementDataRequiresServer:     true,
-	PlacementDataMove:               true,
-	PlacementUnlabelledMount:        true,
-	PlacementUnlabelledPlace:        true,
-	ServerUnreachable:               true,
-	ServerNodeRefused:               true,
-	ServerNodeMismatch:              true,
-	ServerNodeUnsupported:           true,
-	ServerNodeUnregistered:          true,
-	ServerNodeBehind:                true,
-	ServerArchUnknownCode:           true,
-	ServerArchMismatchCode:          true,
-}
-
-// CommandRefusal turns a reviewed pre-execution command refusal into a bounded
+// CommandRefusal turns a carried pre-execution command refusal into a bounded
 // command-failure explanation (at most 280 bytes of printable ASCII), preserving
 // the operation's command-failure category without string fields on Outcome.
-// Only the reviewed restore command path may call it in production.
+// Zero, evidence, and private reasons are rejected; ownership and jobs.Outcome.Refusal
+// provenance are enforced by the deploy guard.
 func CommandRefusal(r Reason) Reason {
-	if r.IsZero() || r.Evidence() || r.private || !allowedCommandRefusalCodes[r.code] {
+	if r.IsZero() || r.Evidence() || r.private {
 		return Reason{}
 	}
 	return Reason{

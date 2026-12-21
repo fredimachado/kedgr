@@ -295,3 +295,139 @@ func TestAnInterruptedRestoreIntoACommandSaysTheCommandMayHaveLoadedPartOfTheBac
 		t.Fatal("the lock is still held")
 	}
 }
+
+type failingVolumeRun struct {
+	holdingRun
+}
+
+func (r failingVolumeRun) CreateVolume(context.Context, string, map[string]string) error {
+	return errors.New("remote disk full")
+}
+
+type runCommandRestorer struct {
+	*fakeRestorer
+	c *Controller
+	m manifest.Manifest
+}
+
+func (r *runCommandRestorer) RestoreCommand(ctx context.Context, operationID, _ string, job manifest.Job) (jobs.Outcome, error) {
+	out, err := r.c.RunCommand(ctx, r.m, "restore", "main-db", operationID, job, jobs.Streams{Stdin: strings.NewReader("dump")})
+	if err != nil {
+		return out, err
+	}
+	if !out.Refusal.IsZero() || out.TimedOut || (out.Exit != nil && *out.Exit != 0) {
+		return out, &backup.CommandError{Outcome: out, Timeout: time.Hour}
+	}
+	return out, nil
+}
+
+func TestRestoreCommandBoundaryRefusals(t *testing.T) {
+	t.Run("remote volume creation failure through oneOffHost reaches restore reason", func(t *testing.T) {
+		m := runManifest("main")
+		role := m.Apps["web"].Roles["main"]
+		role.Placement, role.Volumes = onServer("b"), []string{"data:/data"}
+		m.Apps["web"].Roles["main"] = role
+		c, fa, _ := runFixture(t, m)
+		fb := newRunFake()
+		c.Engine = listedRun{fa, []engine.Node{
+			readyNode("n1", "host-a", map[string]string{"kedgr.server": "a"}),
+			readyNode("n2", "host-b", map[string]string{"kedgr.server": "b"}),
+		}}
+		c.Hosts = namedServers{
+			agent: "a",
+			hosts: map[string]Host{
+				"a": holdingRun{fa, ""},
+				"b": failingVolumeRun{holdingRun{fb, ""}},
+			},
+			nodes: map[string]string{"n1": "a", "n2": "b"},
+		}
+		c.Restorer = &runCommandRestorer{fakeRestorer: &fakeRestorer{}, c: c, m: m}
+
+		req := Request{DeployRequest: api.DeployRequest{
+			RequestID:  "restore-vol-create",
+			Kind:       "restore",
+			RestoreKey: dumpKey,
+			App:        "web",
+			Role:       "main",
+			Command:    []string{"pg_restore"},
+		}}
+		op, _, err := admit(t, c, context.Background(), restoreAdmin, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := waitOperation(t, c, op.ID)
+		const want = "volume create failed on the app's server"
+		if done.State != "failed" || done.Err != errRestoreCommandFailed.Text() || done.Reason != want {
+			t.Fatalf("restore on remote CreateVolume failure = {state:%q err:%q reason:%q}, want {failed %q %q}",
+				done.State, done.Err, done.Reason, errRestoreCommandFailed.Text(), want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		setup func(*manifest.Manifest)
+	}{
+		{
+			name: "missing workload secret in prepareRun shows run preflight failed",
+			setup: func(m *manifest.Manifest) {
+				app := m.Apps["web"]
+				app.Env.Secret = []manifest.SecretVar{{Var: "DB_URL", Secret: "MISSING_SECRET"}}
+				m.Apps["web"] = app
+			},
+		},
+		{
+			name: "missing registry credential in prepareRun shows run preflight failed",
+			setup: func(m *manifest.Manifest) {
+				m.Registries = map[string]manifest.Registry{
+					"docker.io": {Username: "robot", PasswordSecret: "MISSING_REG"},
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := runManifest("main")
+			tc.setup(&m)
+			c, _, _ := runFixture(t, m)
+			c.Restorer = &runCommandRestorer{fakeRestorer: &fakeRestorer{}, c: c, m: m}
+
+			req := Request{DeployRequest: api.DeployRequest{
+				RequestID:  "restore-prep-" + tc.name,
+				Kind:       "restore",
+				RestoreKey: dumpKey,
+				App:        "web",
+				Role:       "main",
+				Command:    []string{"pg_restore"},
+			}}
+			op, _, err := admit(t, c, context.Background(), restoreAdmin, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := waitOperation(t, c, op.ID)
+			const want = "run preflight failed"
+			if done.State != "failed" || done.Err != errRestoreCommandFailed.Text() || done.Reason != want {
+				t.Fatalf("restore on %s = {state:%q err:%q reason:%q}, want {failed %q %q}",
+					tc.name, done.State, done.Err, done.Reason, errRestoreCommandFailed.Text(), want)
+			}
+		})
+	}
+
+	t.Run("private reason placed in Outcome.Refusal is rejected", func(t *testing.T) {
+		r := &fakeRestorer{
+			execErr: &backup.CommandError{
+				Outcome: jobs.Outcome{Refusal: reason.Fixed(reason.ExecJournalFailed)},
+				Timeout: time.Hour,
+			},
+		}
+		c, _ := execRestoreController(t, r)
+		op, _, err := admit(t, c, context.Background(), restoreAdmin, execRestoreRequest("restore-private-refusal"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := waitOperation(t, c, op.ID)
+		const wantStep = "restore failed: restore command execution"
+		if done.State != "failed" || done.Err != errRestoreCommandFailed.Text() || done.Reason != wantStep {
+			t.Fatalf("private refusal in Outcome.Refusal = {state:%q err:%q reason:%q}, want {failed %q %q}",
+				done.State, done.Err, done.Reason, errRestoreCommandFailed.Text(), wantStep)
+		}
+	})
+}

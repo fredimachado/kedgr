@@ -32,17 +32,20 @@ func loadGuardPackages(t *testing.T) map[string]*packages.Package {
 		cfg := &packages.Config{
 			Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports | packages.NeedDeps,
 		}
-		loaded, err := packages.Load(cfg, "kedgr/internal/...")
+		loaded, err := packages.Load(cfg, "kedgr/...")
 		if err != nil {
 			guardPackagesErr = err
 			return
 		}
 		if packages.PrintErrors(loaded) != 0 {
-			guardPackagesErr = fmt.Errorf("loading kedgr/internal/... failed")
+			guardPackagesErr = fmt.Errorf("loading kedgr/... failed")
 			return
 		}
 		m := make(map[string]*packages.Package, len(loaded))
 		for _, pkg := range loaded {
+			if strings.Contains(pkg.PkgPath, "/third_party/") || strings.HasSuffix(pkg.PkgPath, "/third_party") {
+				continue
+			}
 			m[pkg.PkgPath] = pkg
 		}
 		guardPackagesMap = m
@@ -217,6 +220,59 @@ func objectRefs(files []*ast.File, info *types.Info, pkgPath string, targets map
 		}
 	}
 	return findings, seen
+}
+
+// commandRefusalArgChecks verifies that every call to reason.CommandRefusal receives
+// a selector resolving directly to jobs.Outcome.Refusal (not an arbitrary reason value,
+// local variable, or constructor call).
+func commandRefusalArgChecks(files []*ast.File, info *types.Info, pkgPath string, cmdRefusalObj types.Object, jobsOutcomeType types.Type) []guardFinding {
+	isRefusalField := func(expr ast.Expr) bool {
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Refusal" {
+			return false
+		}
+		selection := info.Selections[sel]
+		if selection == nil {
+			return false
+		}
+		recv := selection.Recv()
+		if ptr, ok := recv.(*types.Pointer); ok {
+			recv = ptr.Elem()
+		}
+		return types.Identical(recv, jobsOutcomeType)
+	}
+	resolvesTo := func(expr ast.Expr) bool {
+		switch fn := expr.(type) {
+		case *ast.Ident:
+			return info.Uses[fn] == cmdRefusalObj
+		case *ast.SelectorExpr:
+			return info.Uses[fn.Sel] == cmdRefusalObj
+		default:
+			return false
+		}
+	}
+	var findings []guardFinding
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			owner := declOwnerName(pkgPath, decl)
+			ast.Inspect(decl, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || !resolvesTo(call.Fun) {
+					return true
+				}
+				if len(call.Args) != 1 || !isRefusalField(call.Args[0]) {
+					findings = append(findings, guardFinding{
+						pos:         call.Pos(),
+						owner:       owner,
+						message:     "reason.CommandRefusal argument is not jobs.Outcome.Refusal",
+						replacement: "pass jobs.Outcome.Refusal produced by commandRefusal/refusedRun",
+					})
+				}
+				return true
+			})
+		}
+	}
+	return findings
 }
 
 // rolloutErrorTextChecks detects calls to error.Error() inside rolloutFallback or
@@ -941,20 +997,37 @@ func TestEvidenceConstructionHasReviewedOwners(t *testing.T) {
 		"Controller.captureCommandTail": "deploy.Controller.lastLines",
 	}
 
-	// Rule 6: object-reference ownership across all internal production packages.
-	seenAll := map[string][]string{}
-	for _, pkgPath := range slices.Sorted(maps.Keys(loaded)) {
-		if pkgPath == "kedgr/internal/reason" {
-			continue
+	// Rule 6: object-reference ownership across every discovered production package in module kedgr/...
+	// (excluding third_party), including consumer packages such as kedgr/internal/registrycheck and kedgr/cmd/kedgr.
+	for _, requiredPkg := range []string{"kedgr/internal/registrycheck", "kedgr/cmd/kedgr"} {
+		if _, ok := loaded[requiredPkg]; !ok {
+			t.Errorf("module package discovery missed %s; guard must scan all kedgr/... production packages, not a hand-written list", requiredPkg)
 		}
-		pkg := loaded[pkgPath]
-		findings, seen := objectRefs(pkg.Syntax, pkg.TypesInfo, pkgPath, targets, allowed, replacements)
-		for _, f := range findings {
-			t.Error(f.format(pkg.Fset))
+	}
+	scanEvidenceOwnership := func(pkgs map[string]*packages.Package) ([]string, map[string][]string) {
+		var msgs []string
+		seen := map[string][]string{}
+		for _, pkgPath := range slices.Sorted(maps.Keys(pkgs)) {
+			if pkgPath == "kedgr/internal/reason" {
+				continue
+			}
+			pkg := pkgs[pkgPath]
+			findings, s := objectRefs(pkg.Syntax, pkg.TypesInfo, pkgPath, targets, allowed, replacements)
+			for _, f := range findings {
+				msgs = append(msgs, f.format(pkg.Fset))
+			}
+			for _, f := range commandRefusalArgChecks(pkg.Syntax, pkg.TypesInfo, pkgPath, cmdRefusalObj, jobsOutcomeType) {
+				msgs = append(msgs, f.format(pkg.Fset))
+			}
+			for k, v := range s {
+				seen[k] = append(seen[k], v...)
+			}
 		}
-		for k, v := range seen {
-			seenAll[k] = append(seenAll[k], v...)
-		}
+		return msgs, seen
+	}
+	ownerFindings, seenAll := scanEvidenceOwnership(loaded)
+	for _, msg := range ownerFindings {
+		t.Error(msg)
 	}
 	for _, mustHave := range []string{"reason.CaptureTaskExcerpt", "reason.CaptureCommandExcerpt", "reason.CommandRefusal", "taskExcerptCapturer.capture", "Controller.captureCommandTail"} {
 		if len(seenAll[mustHave]) == 0 {
@@ -1204,6 +1277,83 @@ func (c *Controller) captureCommandTail(context.Context, string) (string, int) {
 			msg := findings[0].format(fset)
 			if !strings.Contains(msg, "rogue.go:4:") || !strings.Contains(msg, "deploy.Controller.lastLines") {
 				t.Errorf("unexpected finding %q", msg)
+			}
+		})
+
+		// Negative CommandRefusal argument provenance fixtures: even inside commandReason,
+		// passing anything other than jobs.Outcome.Refusal must fail the go/types argument guard.
+		for _, tc := range []struct {
+			name string
+			src  string
+		}{
+			{
+				name: "commandReason passes arbitrary fixed reason",
+				src: `package deploy
+import "kedgr/internal/reason"
+func commandReason() reason.Reason {
+	return reason.CommandRefusal(reason.Fixed(reason.AdoptPublishedPorts))
+}
+`,
+			},
+			{
+				name: "commandReason passes local variable instead of jobs.Outcome.Refusal",
+				src: `package deploy
+import (
+	"kedgr/internal/jobs"
+	"kedgr/internal/reason"
+)
+func commandReason(out jobs.Outcome) reason.Reason {
+	r := out.Refusal
+	return reason.CommandRefusal(r)
+}
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fset, files, info, _, err := checkSourceFixture(t, loaded, "kedgr/internal/deploy", tc.src)
+				if err != nil {
+					t.Fatalf("typecheck %q: %v", tc.name, err)
+				}
+				findings := commandRefusalArgChecks(files, info, "kedgr/internal/deploy", cmdRefusalObj, jobsOutcomeType)
+				if len(findings) != 1 {
+					t.Fatalf("expected 1 CommandRefusal argument finding for %q, got %d", tc.name, len(findings))
+				}
+				msg := findings[0].format(fset)
+				if !strings.Contains(msg, "fixture.go:") || !strings.Contains(msg, "jobs.Outcome.Refusal") {
+					t.Errorf("unexpected finding %q", msg)
+				}
+			})
+		}
+
+		// Negative package-discovery fixture: an unauthorized CommandRefusal call in a package
+		// outside any hand-written consumer list is caught by the module-wide scanner.
+		t.Run("unlisted consumer package caught by module discovery", func(t *testing.T) {
+			src := `package unlisted
+import "kedgr/internal/reason"
+func sneak(r reason.Reason) reason.Reason { return reason.CommandRefusal(r) }
+`
+			fset, files, info, pkg, err := checkSourceFixture(t, loaded, "kedgr/internal/unlisted", src)
+			if err != nil {
+				t.Fatalf("typecheck unlisted package: %v", err)
+			}
+			extended := maps.Clone(loaded)
+			extended["kedgr/internal/unlisted"] = &packages.Package{
+				PkgPath:   "kedgr/internal/unlisted",
+				Fset:      fset,
+				Syntax:    files,
+				Types:     pkg,
+				TypesInfo: info,
+			}
+			msgs, _ := scanEvidenceOwnership(extended)
+			found := false
+			for _, msg := range msgs {
+				if strings.Contains(msg, "kedgr/internal/unlisted.sneak") && strings.Contains(msg, "deploy.commandReason") {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("module-wide ownership scanner missed unlisted package reference; findings=%v", msgs)
 			}
 		})
 	})
