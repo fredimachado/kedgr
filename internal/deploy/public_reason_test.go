@@ -10,10 +10,19 @@ import (
 	"testing"
 
 	"kedgr/internal/api"
+	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
+
+type failingNetworkPlacementEngine struct {
+	*placementEngine
+}
+
+func (e failingNetworkPlacementEngine) InspectNetwork(context.Context, string) (engine.Network, error) {
+	return engine.Network{}, errors.New("network unavailable")
+}
 
 // runPublicReasonDeploy executes one admitted deploy synchronously on the
 // controller without real-time waits.
@@ -525,6 +534,26 @@ func TestDeploymentRefusalPrecedence(t *testing.T) {
 			App:       "web",
 			Version:   "sha256:" + strings.Repeat("b", 64),
 			Manifest:  m,
+		}}
+
+		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)
+		want := reason.ServerNotJoined("web", "e").Text()
+		if got.State != "failed" || got.Err != want || got.Reason != want {
+			t.Fatalf("got state=%q err=%q reason=%q, want %q", got.State, got.Err, got.Reason, want)
+		}
+		if got.Public.Category().Code() != reason.PlacementServerNotJoined || got.Public.Reason().Code() != reason.PlacementServerNotJoined {
+			t.Fatalf("Public = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.PlacementServerNotJoined, reason.PlacementServerNotJoined)
+		}
+	})
+
+	t.Run("placement beats ordinary preflight", func(t *testing.T) {
+		c, pe, _ := placementCluster(t)
+		c.Engine = failingNetworkPlacementEngine{pe}
+		req := Request{DeployRequest: api.DeployRequest{
+			RequestID: "prec-placement-preflight",
+			App:       "web",
+			Version:   "sha256:" + strings.Repeat("b", 64),
+			Manifest:  placedManifest(onServer("e"), true),
 		}}
 
 		got := runPublicReasonDeploy(t, c, Actor{ID: "admin", Admin: true}, req)

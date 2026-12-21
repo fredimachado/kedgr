@@ -101,6 +101,22 @@ expect_contains "api: the service runs DATABASE_URL with the value of API_DB" "$
 expect_not_contains "api: no variable is named after API_DB" "$api_env" "API_DB="
 expect_not_contains "api: does not have the value of WEB_DB" "$api_env" "postgres://web"
 
+# expect_no_service NAME SERVICE: a successful service listing does not contain SERVICE.
+expect_no_service() {
+  local listing code
+  listing=$(d service ls --format '{{.Name}}' 2>&1); code=$?
+  if [ "$code" -ne 0 ]; then
+    fail "$1" "docker service ls exited $code"
+    detail_block "$listing"
+    return
+  fi
+  if grep -qxF -- "$2" <<<"$listing"; then
+    fail "$1" "$2 exists"
+  else
+    pass "$1"
+  fi
+}
+
 # late maps DATABASE_URL to LATE_DB, which has no value. The deploy stops before it creates anything.
 out=$(adm deploy late --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 if [ "$code" -ne 0 ]; then
@@ -137,15 +153,12 @@ if [[ $late_id =~ ^[0-9a-f]{32}$ ]]; then
 else
   fail "the refused deploy identifies its operation" "$out"
 fi
-if d service inspect "$PROJECT-$ENVN-late-main" >/dev/null 2>&1; then
-  fail "no service was created for late" "$PROJECT-$ENVN-late-main exists"
-else
-  pass "no service was created for late"
-fi
+expect_no_service "no service was created for late" "$PROJECT-$ENVN-late-main"
 
 # A mapping whose unset secret name exceeds the explanation limit keeps the full error,
 # stores the bounded planning reason, finishes, and releases the deploy lock.
 long_name=$(printf 'A%.0s' $(seq 16384))
+expect_eq "long secret name is 16384 bytes" "16384" "${#long_name}"
 long_man=$RUN/long-secret-manifest
 mkdir -p "$long_man"
 {
@@ -162,15 +175,7 @@ if [ "$code" -ne 0 ]; then
 else
   fail "deploy of a 16384-byte unset secret name is refused" "exit 0"
 fi
-expect_contains "the long-secret refusal starts with secret AAAA" "$out" "secret AAAA"
-expect_contains "the long-secret refusal ends the secret name with is not set" "$out" "AAAA is not set"
-long_err=$(grep -m1 '^error: secret ' <<< "$out" || true)
-want_long_len=$(( ${#long_name} + 25 ))
-if [ "${#long_err}" -eq "$want_long_len" ] && [[ "$long_err" == "error: secret AAAA"*"AAAA is not set" ]]; then
-  pass "the long-secret refusal preserves the complete 16384-byte secret name"
-else
-  fail "the long-secret refusal preserves the complete 16384-byte secret name" "got length ${#long_err}, want $want_long_len"
-fi
+expect_line "the long-secret refusal preserves the complete 16384-byte secret name" "$out" "error: secret $long_name is not set"
 expect_line "the long-secret operation reason is the bounded deployment plan step" "$out" "reason: deploy failed before the rollout: deployment plan"
 expect_not_contains "the long-secret operation output holds no WEB_DB value" "$out" "postgres://web"
 expect_not_contains "the long-secret operation output holds no API_DB value" "$out" "postgres://api"
@@ -185,11 +190,7 @@ fi
 expect_not_contains "the long-secret history row holds no WEB_DB value" "$long_history" "postgres://web"
 expect_not_contains "the long-secret history row holds no API_DB value" "$long_history" "postgres://api"
 
-if d service inspect "$PROJECT-$ENVN-longsec-main" >/dev/null 2>&1; then
-  fail "no service was created for longsec" "$PROJECT-$ENVN-longsec-main exists"
-else
-  pass "no service was created for longsec"
-fi
+expect_no_service "no service was created for longsec" "$PROJECT-$ENVN-longsec-main"
 
 out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "a following valid deploy succeeds after the long-secret refusal" 0 "$code" "$out"
