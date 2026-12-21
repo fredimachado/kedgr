@@ -1026,3 +1026,66 @@ func TestCancelAcceptsAHandoffStart(t *testing.T) {
 		t.Fatalf("handoff start: %q, want it cancellable", reason)
 	}
 }
+
+type blockingResolveEngine struct {
+	*positiveEngine
+	resolving chan struct{}
+}
+
+func (e blockingResolveEngine) ResolveImage(ctx context.Context, _ string, _ *engine.RegistryAuth) (string, error) {
+	close(e.resolving)
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func TestCancelDuringImageResolutionAgreesAcrossStoreEventAndObserver(t *testing.T) {
+	s := openStore(t)
+	e := blockingResolveEngine{positiveEngine: &positiveEngine{}, resolving: make(chan struct{})}
+	obs := &recordingObserver{}
+	c := &Controller{Engine: e, Hosts: hostOf(e), Store: s, Environment: "test", Observer: obs}
+	op, _, err := admit(t, c, context.Background(), Actor{ID: "admin"}, Request{
+		DeployRequest: api.DeployRequest{
+			RequestID: "cancel-resolve",
+			App:       "web",
+			Version:   "v1",
+			Manifest:  dockerManifest(nil),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-e.resolving:
+	case <-time.After(testWait):
+		t.Fatal("image resolution never began")
+	}
+	plan, err := c.Cancel(context.Background(), cancelAdmin, op.ID, false)
+	if err != nil || !plan.Accepted {
+		t.Fatalf("cancel: plan=%+v err=%v", plan, err)
+	}
+	got := waitOperation(t, c, op.ID)
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requireCancelled(t, got, "failed")
+	if !got.Public.IsZero() {
+		t.Fatalf("cancelled operation kept typed metadata: %+v", got.Public)
+	}
+
+	events, err := s.EventsAfter(context.Background(), op.ID, 0, 100)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("events = %+v, %v", events, err)
+	}
+	var ev api.OutcomeEvent
+	if err := json.Unmarshal(events[len(events)-1].Data, &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.State != "failed" || ev.Reason != "cancelled by tok" {
+		t.Fatalf("terminal event = %+v, want failed / cancelled by tok", ev)
+	}
+
+	ended := obs.waitEnded(t, 1)
+	if ended[0].State != "failed" || ended[0].Err != "operation cancelled" || ended[0].Reason != "cancelled by tok" {
+		t.Fatalf("observer event = %+v, want failed / operation cancelled / cancelled by tok", ended[0])
+	}
+}

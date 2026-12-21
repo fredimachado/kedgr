@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/parser"
@@ -8,6 +9,8 @@ import (
 	"go/types"
 	"path/filepath"
 	"slices"
+	"sort"
+	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/packages"
@@ -86,58 +89,151 @@ func failureWrites(files []*ast.File, info *types.Info, outcome types.Type, cons
 	return found
 }
 
-// legacyFailureCalls counts calls to the transitional string constructors (failedAt, failedOutcomeAt)
-// per file, excluding the forwarding call inside failedAt itself.
-func legacyFailureCalls(fset *token.FileSet, files []*ast.File, info *types.Info, legacy ...types.Object) map[string]int {
-	counts := map[string]int{}
+type legacyCallSite struct {
+	file string
+	fn   string
+}
+
+func funcDeclName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return fn.Name.Name
+	}
+	expr := fn.Recv.List[0].Type
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	if idx, ok := expr.(*ast.IndexExpr); ok {
+		expr = idx.X
+	}
+	if idxList, ok := expr.(*ast.IndexListExpr); ok {
+		expr = idxList.X
+	}
+	if ident, ok := expr.(*ast.Ident); ok {
+		return ident.Name + "." + fn.Name.Name
+	}
+	return fn.Name.Name
+}
+
+// legacyFailureCalls counts direct calls to the transitional string constructors (failedAt,
+// failedOutcomeAt) per (file, enclosing function), excluding the definitions themselves, and
+// reports any non-call reference such as a function value or alias.
+func legacyFailureCalls(fset *token.FileSet, files []*ast.File, info *types.Info, legacy ...types.Object) (map[legacyCallSite]int, []token.Pos) {
+	counts := map[legacyCallSite]int{}
+	var nonCalls []token.Pos
 	for _, file := range files {
 		name := filepath.Base(fset.File(file.Pos()).Name())
 		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && slices.Contains(legacy, info.Defs[fn.Name]) {
-				continue
+			fnName := "<package>"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				if slices.Contains(legacy, info.Defs[fn.Name]) {
+					continue
+				}
+				fnName = funcDeclName(fn)
 			}
+			directCalls := map[*ast.Ident]bool{}
 			ast.Inspect(decl, func(node ast.Node) bool {
 				call, ok := node.(*ast.CallExpr)
 				if !ok {
 					return true
 				}
-				var obj types.Object
 				switch fun := call.Fun.(type) {
 				case *ast.Ident:
-					obj = info.Uses[fun]
+					directCalls[fun] = true
 				case *ast.SelectorExpr:
-					obj = info.Uses[fun.Sel]
+					directCalls[fun.Sel] = true
 				}
-				if obj != nil && slices.Contains(legacy, obj) {
-					counts[name]++
+				return true
+			})
+			ast.Inspect(decl, func(node ast.Node) bool {
+				ident, ok := node.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				obj := info.Uses[ident]
+				if obj == nil || !slices.Contains(legacy, obj) {
+					return true
+				}
+				if directCalls[ident] {
+					counts[legacyCallSite{file: name, fn: fnName}]++
+				} else {
+					nonCalls = append(nonCalls, ident.Pos())
 				}
 				return true
 			})
 		}
 	}
-	return counts
+	return counts, nonCalls
 }
 
-// legacyFailureCallBaseline freezes the remaining unmigrated callers of failedAt/failedOutcomeAt.
-// Subsequent slices shrink this table until slice 7 deletes the transitional constructors.
-var legacyFailureCallBaseline = map[string]int{
-	"adopt.go":           1,
-	"cancel.go":          1,
-	"compose.go":         3,
-	"compose_ingress.go": 1,
-	"controller.go":      3,
-	"destroy.go":         7,
-	"execute.go":         6,
-	"execute_phases.go":  44,
-	"handoff.go":         14,
-	"ingress_ops.go":     5,
-	"operations.go":      20,
-	"remove.go":          10,
-	"resolve.go":         1,
-	"restore.go":         12,
-	"run.go":             8,
-	"schema_revert.go":   14,
-	"units.go":           3,
+func checkLegacyFailureBaseline(fset *token.FileSet, got map[legacyCallSite]int, nonCalls []token.Pos, baseline map[legacyCallSite]int) []string {
+	var problems []string
+	for _, pos := range nonCalls {
+		problems = append(problems, fmt.Sprintf("%s: non-call reference to transitional failedAt/failedOutcomeAt; call failureAt/failureOutcomeAt directly", fset.Position(pos)))
+	}
+	sites := make([]legacyCallSite, 0, len(got))
+	for site := range got {
+		sites = append(sites, site)
+	}
+	sort.Slice(sites, func(i, j int) bool {
+		if sites[i].file != sites[j].file {
+			return sites[i].file < sites[j].file
+		}
+		return sites[i].fn < sites[j].fn
+	})
+	for _, site := range sites {
+		count := got[site]
+		want, ok := baseline[site]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("%s (%s): new caller of transitional failedAt/failedOutcomeAt (%d calls); use failureAt/failureOutcomeAt", site.file, site.fn, count))
+			continue
+		}
+		if count > want {
+			problems = append(problems, fmt.Sprintf("%s (%s): legacy failedAt/failedOutcomeAt call count grew from %d to %d; use failureAt/failureOutcomeAt", site.file, site.fn, want, count))
+		}
+	}
+	return problems
+}
+
+// legacyFailureCallBaseline freezes the remaining unmigrated callers of failedAt/failedOutcomeAt
+// by file and enclosing function. Subsequent slices shrink this table until slice 7 deletes the
+// transitional constructors.
+var legacyFailureCallBaseline = map[legacyCallSite]int{
+	{file: "adopt.go", fn: "applyAdoptionRefusal"}:                      1,
+	{file: "cancel.go", fn: "conclude"}:                                 1,
+	{file: "compose.go", fn: "Controller.runCompose"}:                   1,
+	{file: "compose.go", fn: "failedWith"}:                              2,
+	{file: "compose_ingress.go", fn: "Controller.finishComposePublish"}: 1,
+	{file: "controller.go", fn: "Controller.Recover"}:                   2,
+	{file: "controller.go", fn: "Controller.recoverBarrier"}:            1,
+	{file: "destroy.go", fn: "Controller.removeContainersAndImages"}:    4,
+	{file: "destroy.go", fn: "Controller.runDestroy"}:                   3,
+	{file: "execute.go", fn: "Controller.execute"}:                      3,
+	{file: "execute.go", fn: "Controller.runDeploy"}:                    3,
+	{file: "execute_phases.go", fn: "Controller.ensureDeployVolumes"}:   1,
+	{file: "execute_phases.go", fn: "Controller.finishDeployRelease"}:   3,
+	{file: "execute_phases.go", fn: "Controller.planRoleWork"}:          20,
+	{file: "execute_phases.go", fn: "Controller.prepareDeployRoles"}:    9,
+	{file: "execute_phases.go", fn: "Controller.rollDeployRoles"}:       1,
+	{file: "execute_phases.go", fn: "Controller.runAdoption"}:           6,
+	{file: "execute_phases.go", fn: "Controller.runDeployPre"}:          3,
+	{file: "execute_phases.go", fn: "Controller.unwindDeploy"}:          1,
+	{file: "handoff.go", fn: "Controller.runHandoffPull"}:               7,
+	{file: "handoff.go", fn: "Controller.runPark"}:                      7,
+	{file: "ingress_ops.go", fn: "Controller.runIngress"}:               4,
+	{file: "ingress_ops.go", fn: "Controller.runIngressRemoval"}:        1,
+	{file: "operations.go", fn: "Controller.rollRestartUnit"}:           3,
+	{file: "operations.go", fn: "Controller.runExec"}:                   8,
+	{file: "operations.go", fn: "Controller.runOperation"}:              9,
+	{file: "remove.go", fn: "Controller.removeApp"}:                     6,
+	{file: "remove.go", fn: "Controller.removeRetainedVolumes"}:         1,
+	{file: "remove.go", fn: "Controller.runRemove"}:                     1,
+	{file: "remove.go", fn: "removeFailure"}:                            2,
+	{file: "resolve.go", fn: "Controller.ResolveRecovery"}:              1,
+	{file: "restore.go", fn: "Controller.runRestore"}:                   7,
+	{file: "restore.go", fn: "Controller.runRestoreCommand"}:            5,
+	{file: "run.go", fn: "Controller.runRun"}:                           8,
+	{file: "schema_revert.go", fn: "Controller.runSchemaRevert"}:        14,
+	{file: "units.go", fn: "Controller.surplusUnits"}:                   3,
 }
 
 func TestControllerFailuresUseFailureConstructor(t *testing.T) {
@@ -155,21 +251,9 @@ func TestControllerFailuresUseFailureConstructor(t *testing.T) {
 		t.Errorf("%s: construct failed outcomes through failureAt or failureOutcomeAt so every operation kind records its failed step", pkg.Fset.Position(pos))
 	}
 
-	gotLegacy := legacyFailureCalls(pkg.Fset, pkg.Syntax, pkg.TypesInfo, scope.Lookup("failedAt"), scope.Lookup("failedOutcomeAt"))
-	for file, count := range gotLegacy {
-		want, ok := legacyFailureCallBaseline[file]
-		if !ok {
-			t.Errorf("%s: new caller of transitional failedAt/failedOutcomeAt (%d calls); use failureAt/failureOutcomeAt", file, count)
-			continue
-		}
-		if count > want {
-			t.Errorf("%s: legacy failedAt/failedOutcomeAt call count grew from %d to %d; use failureAt/failureOutcomeAt", file, want, count)
-		}
-	}
-	for file, want := range legacyFailureCallBaseline {
-		if got := gotLegacy[file]; got != want {
-			t.Errorf("%s: legacyFailureCallBaseline has %d, actual %d (update shrinking baseline)", file, want, got)
-		}
+	gotLegacy, nonCalls := legacyFailureCalls(pkg.Fset, pkg.Syntax, pkg.TypesInfo, scope.Lookup("failedAt"), scope.Lookup("failedOutcomeAt"))
+	for _, problem := range checkLegacyFailureBaseline(pkg.Fset, gotLegacy, nonCalls, legacyFailureCallBaseline) {
+		t.Error(problem)
 	}
 }
 
@@ -204,14 +288,10 @@ func TestFailureConstructorGuardDetectsBypasses(t *testing.T) {
 		})
 	}
 
-	t.Run("detects new legacy constructor caller", func(t *testing.T) {
+	checkFixture := func(t *testing.T, filename, src string, baseline map[legacyCallSite]int) []string {
+		t.Helper()
 		fset := token.NewFileSet()
-		src := `package fixture
-type Outcome struct{ State string }
-func failedAt(s string) Outcome { return Outcome{State: "failed"} }
-func caller() Outcome { return failedAt("x") }
-`
-		file, err := parser.ParseFile(fset, "new_caller.go", src, 0)
+		file, err := parser.ParseFile(fset, filename, src, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -220,9 +300,61 @@ func caller() Outcome { return failedAt("x") }
 		if err != nil {
 			t.Fatal(err)
 		}
-		counts := legacyFailureCalls(fset, []*ast.File{file}, info, pkg.Scope().Lookup("failedAt"))
-		if counts["new_caller.go"] != 1 {
-			t.Fatalf("legacyFailureCalls = %+v, want new_caller.go=1", counts)
+		counts, nonCalls := legacyFailureCalls(fset, []*ast.File{file}, info, pkg.Scope().Lookup("failedAt"))
+		return checkLegacyFailureBaseline(fset, counts, nonCalls, baseline)
+	}
+
+	t.Run("same-file substitution fails", func(t *testing.T) {
+		src := `package fixture
+type Outcome struct{ State string }
+func failedAt(s string) Outcome { return Outcome{State: "failed"} }
+func oldCaller() Outcome { return Outcome{State: "succeeded"} }
+func newCaller() Outcome { return failedAt("x") }
+`
+		baseline := map[legacyCallSite]int{{file: "sample.go", fn: "oldCaller"}: 1}
+		problems := checkFixture(t, "sample.go", src, baseline)
+		if len(problems) != 1 || !strings.Contains(problems[0], "newCaller") {
+			t.Fatalf("problems = %v, want 1 error naming newCaller", problems)
+		}
+	})
+
+	t.Run("function alias and value references fail", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"local alias", `f := failedAt; return f("x")`},
+			{"passed as argument", `use := func(fn func(string) Outcome) Outcome { return fn("x") }; return use(failedAt)`},
+			{"parenthesized call", `return (failedAt)("x")`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				src := `package fixture
+type Outcome struct{ State string }
+func failedAt(s string) Outcome { return Outcome{State: "failed"} }
+func oldCaller() Outcome { ` + tc.body + ` }
+`
+				baseline := map[legacyCallSite]int{{file: "sample.go", fn: "oldCaller"}: 1}
+				problems := checkFixture(t, "sample.go", src, baseline)
+				if len(problems) == 0 || !strings.Contains(problems[0], "non-call reference") {
+					t.Fatalf("problems = %v, want non-call reference error", problems)
+				}
+			})
+		}
+	})
+
+	t.Run("removed caller passes as baseline shrinks", func(t *testing.T) {
+		src := `package fixture
+type Outcome struct{ State string }
+func failedAt(s string) Outcome { return Outcome{State: "failed"} }
+func oldCaller() Outcome { return Outcome{State: "succeeded"} }
+func shrunkCaller() Outcome { return failedAt("x") }
+`
+		baseline := map[legacyCallSite]int{
+			{file: "sample.go", fn: "oldCaller"}:    1,
+			{file: "sample.go", fn: "shrunkCaller"}: 2,
+		}
+		if problems := checkFixture(t, "sample.go", src, baseline); len(problems) != 0 {
+			t.Fatalf("removed/shrunk callers failed: %v", problems)
 		}
 	})
 }

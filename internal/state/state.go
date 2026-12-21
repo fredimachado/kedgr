@@ -784,6 +784,19 @@ func resolveFinishReason(op Operation, o Outcome) (errText, reasonText string, m
 		if o.Public.Category().Code() == reason.RecoveryResolved {
 			return "", "", nil, errors.New("recovery resolution category requires ResolveRecovery")
 		}
+		// Transitional rule (removed with writable Outcome.Err/Outcome.Reason in slice 7):
+		// unmigrated producers such as cancel.go conclude can still overwrite Err or Reason
+		// after a typed record is constructed. When a non-empty string disagrees with the
+		// record's rendering, keep the strings and store NULL metadata so text and record
+		// never disagree.
+		if (o.Err != "" && o.Err != o.Public.Category().Text()) ||
+			(o.Reason != "" && o.Reason != o.Public.Reason().Text()) {
+			errText, reasonText = o.Err, o.Reason
+			if reasonText == "" && op.Reason != "" {
+				reasonText = op.Reason
+			}
+			return errText, reasonText, nil, nil
+		}
 		rec := reason.RecordOf(o.Public.Category(), o.Public.Reason())
 		if rec.Reason().IsZero() && op.Reason != "" {
 			if !op.Public.IsZero() && !op.Public.Reason().IsZero() {
