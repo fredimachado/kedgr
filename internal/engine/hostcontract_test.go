@@ -767,9 +767,9 @@ func containerSteps() []contractStep {
 			}
 			port := d.Ports["80/tcp"][0].HostPort
 			if ports, err := c.h.PublishedPorts(c.ctx); err != nil || !slices.ContainsFunc(ports, func(p engine.PublishedPort) bool {
-				return p.IP == "127.0.0.1" && fmt.Sprint(p.PublicPort) == port
+				return p.IP == "127.0.0.1" && fmt.Sprint(p.PublicPort) == port && p.Container == c.project+"-run" && p.Image == "alpine"
 			}) {
-				t.Errorf("PublishedPorts = %v, %v, without 127.0.0.1:%s", ports, err, port)
+				t.Errorf("PublishedPorts = %+v, %v, without 127.0.0.1:%s (%s alpine)", ports, err, port, c.project+"-run")
 			}
 		}},
 		{[]string{"Exec", "ExecDiscard", "ExecStream", "ExecExitCode", "ExecRunning"}, func(t *testing.T, c *contract) {

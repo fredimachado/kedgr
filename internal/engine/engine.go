@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/distribution/reference"
 	"io"
 	"kedgr/internal/api"
+	"kedgr/internal/dockername"
 	"kedgr/internal/logctx"
 	"kedgr/internal/metrics"
 	"kedgr/internal/nodeproto"
@@ -383,32 +385,67 @@ func (e *client) invalidateComposeRefusals(project string) {
 
 func (e *StatusError) Error() string { return fmt.Sprintf("Docker API status %d", e.Code) }
 
-// PublishedPort is a port that a running container publishes on the host: the host address it is bound to, the host port and
-// the protocol.
+// PublishedPort is a port that a running container publishes on the host: the host address it is bound to, the host port,
+// the protocol, and the validated container name and image repository when Docker supplies usable values.
 type PublishedPort struct {
 	IP         string
 	PublicPort uint16
 	Type       string
+	Container  string `json:"-"`
+	Image      string `json:"-"`
 }
 
 // PublishedPorts returns the ports that the running containers publish on the host. A port that a container exposes without
 // publishing has no PublicPort, and is left out.
 func (e *daemon) PublishedPorts(ctx context.Context) ([]PublishedPort, error) {
 	var containers []struct {
-		Ports []PublishedPort
+		Names   json.RawMessage
+		Image   json.RawMessage
+		ImageID json.RawMessage
+		Ports   []PublishedPort
 	}
 	if err := e.get(ctx, "/containers/json", &containers); err != nil {
 		return nil, err
 	}
 	var out []PublishedPort
 	for _, c := range containers {
+		name, image := portPublisher(c.Names, c.Image, c.ImageID)
 		for _, p := range c.Ports {
 			if p.PublicPort != 0 {
+				p.Container, p.Image = name, image
 				out = append(out, p)
 			}
 		}
 	}
 	return out, nil
+}
+
+// portPublisher extracts a validated canonical container name and familiar image repository from one Docker container list
+// entry. Each field is dropped independently when absent, mistyped, invalid or an image identifier; raw values and parser
+// errors are never returned.
+func portPublisher(names, image, imageID json.RawMessage) (string, string) {
+	var name, repository string
+	var candidates []string
+	if json.Unmarshal(names, &candidates) == nil {
+		candidate := canonicalName(candidates, "")
+		if dockername.Valid(candidate) {
+			name = candidate
+		}
+	}
+
+	var raw, id string
+	if json.Unmarshal(imageID, &id) != nil {
+		id = ""
+	}
+	if json.Unmarshal(image, &raw) == nil && raw != "" &&
+		!strings.HasPrefix(id, raw) &&
+		!strings.HasPrefix(strings.TrimPrefix(id, "sha256:"), raw) {
+		ref, err := reference.ParseAnyReference(raw)
+		if named, ok := ref.(reference.Named); err == nil && ok {
+			repository = reference.FamiliarName(named)
+		}
+	}
+	return name, repository
 }
 
 type container struct {
