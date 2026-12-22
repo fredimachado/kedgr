@@ -122,7 +122,7 @@ func (f *finalReasonEngine) ServiceTasks(context.Context, string) ([]engine.Serv
 	if err := json.Unmarshal(f.spec, &spec); err != nil {
 		return nil, err
 	}
-	return []engine.ServiceTask{{ServiceID: "id", ContainerID: "container", State: "running", DesiredState: "running", Slot: 1, Labels: spec.TaskTemplate.ContainerSpec.Labels}}, nil
+	return []engine.ServiceTask{{ServiceID: "id", ContainerID: "container", NodeID: "kedgrtestnode000000000000", State: "running", DesiredState: "running", Slot: 1, Labels: spec.TaskTemplate.ContainerSpec.Labels}}, nil
 }
 
 func (f *finalReasonEngine) TaskHealth(ctx context.Context, t engine.ServiceTask) (string, error) {

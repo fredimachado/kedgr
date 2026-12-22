@@ -698,3 +698,136 @@ func TestDeployAndRollbackNeverVerifyAPausedGeneration(t *testing.T) {
 		})
 	}
 }
+
+type onUnsubscribeRoleFake struct {
+	*replicatedMixedPollFake
+	onUnsub func()
+}
+
+func (f *onUnsubscribeRoleFake) Watch(match func(engine.Event) bool) (<-chan engine.Event, func()) {
+	ch, stop := f.replicatedMixedPollFake.Watch(match)
+	return ch, func() {
+		stop()
+		f.mu.Lock()
+		mutated := f.mutated
+		f.mu.Unlock()
+		if mutated && f.onUnsub != nil {
+			f.onUnsub()
+		}
+	}
+}
+
+func TestCreateAndUpdateSkipVerifiedWhenDeadlinePassed(t *testing.T) {
+	beforeSpec := convergeReplicatedSpec("svc", 1, "op-old")
+	desiredSpec := convergeReplicatedSpec("svc", 1, "op-new")
+
+	for _, kind := range []string{"create", "update"} {
+		t.Run(kind+"/expired verification deadline", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				base := &replicatedMixedPollFake{
+					eventedHealth: newEventedHealth(),
+					spec:          beforeSpec,
+					version:       1,
+					updateStatus:  engine.UpdateStatus{State: "completed"},
+					tasks: []engine.ServiceTask{
+						convergeTask("t-new", "svc-id", "op-new", "running", "running", 1, "n1"),
+					},
+					health: map[string]string{"c-t-new": "healthy"},
+				}
+				f := &onUnsubscribeRoleFake{
+					replicatedMixedPollFake: base,
+					onUnsub: func() {
+						// Advance past both the 10s startup cutoff and the 15s drain grace before MarkStep("verified").
+						timer := time.NewTimer(time.Minute)
+						<-timer.C
+					},
+				}
+				j := &confirmationJournal{}
+				intent := state.Intent{
+					Ordinal:    0,
+					Kind:       kind,
+					Role:       "web",
+					Name:       "svc",
+					ServiceID:  "svc-id",
+					Generation: "op-new",
+					Before:     beforeSpec,
+					Desired:    desiredSpec,
+				}
+				timing := rolloutTiming{
+					window: 10 * time.Second,
+					cutoff: start.Add(10 * time.Second),
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+
+				var err error
+				if kind == "create" {
+					intent.ServiceID = ""
+					intent.Before = nil
+					_, err = createRole(ctx, j, f, "op-new", intent, nil, 1, startBudget{limit: 3}, timing)
+				} else {
+					err = updateRole(ctx, j, f, "op-new", intent, nil, 1, startBudget{limit: 3}, timing)
+				}
+				if !errors.Is(err, errServiceHealthDeadline) {
+					t.Fatalf("%s with expired verifyCtx err = %v, want errServiceHealthDeadline", kind, err)
+				}
+				if j.verified.Load() || j.ready.Load() {
+					t.Fatalf("%s wrote verified=%v ready=%v after deadline passed", kind, j.verified.Load(), j.ready.Load())
+				}
+			})
+		})
+
+		t.Run(kind+"/cancelled parent context", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				base := &replicatedMixedPollFake{
+					eventedHealth: newEventedHealth(),
+					spec:          beforeSpec,
+					version:       1,
+					updateStatus:  engine.UpdateStatus{State: "completed"},
+					tasks: []engine.ServiceTask{
+						convergeTask("t-new", "svc-id", "op-new", "running", "running", 1, "n1"),
+					},
+					health: map[string]string{"c-t-new": "healthy"},
+				}
+				f := &onUnsubscribeRoleFake{
+					replicatedMixedPollFake: base,
+					onUnsub:                 cancel,
+				}
+				j := &confirmationJournal{}
+				intent := state.Intent{
+					Ordinal:    0,
+					Kind:       kind,
+					Role:       "web",
+					Name:       "svc",
+					ServiceID:  "svc-id",
+					Generation: "op-new",
+					Before:     beforeSpec,
+					Desired:    desiredSpec,
+				}
+				timing := rolloutTiming{
+					window: 10 * time.Second,
+					cutoff: start.Add(10 * time.Second),
+				}
+
+				var err error
+				if kind == "create" {
+					intent.ServiceID = ""
+					intent.Before = nil
+					_, err = createRole(ctx, j, f, "op-new", intent, nil, 1, startBudget{limit: 3}, timing)
+				} else {
+					err = updateRole(ctx, j, f, "op-new", intent, nil, 1, startBudget{limit: 3}, timing)
+				}
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("%s with cancelled parent ctx err = %v, want context.Canceled", kind, err)
+				}
+				if j.verified.Load() || j.ready.Load() {
+					t.Fatalf("%s wrote verified=%v ready=%v after parent cancellation", kind, j.verified.Load(), j.ready.Load())
+				}
+			})
+		})
+	}
+}

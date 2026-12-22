@@ -46,11 +46,15 @@ func (e *placementEngine) PullImage(ctx context.Context, ref string, auth *engin
 	return e.positiveEngine.PullImage(ctx, ref, auth)
 }
 
-// ServiceTasks runs each task on the agent's node n1, whose host reports its health.
+// ServiceTasks runs each task on the first node in the inventory (defaulting to n1), whose host reports its health.
 func (e *placementEngine) ServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
 	tasks, err := e.positiveEngine.ServiceTasks(ctx, id)
+	nodeID := "n1"
+	if len(e.nodes) > 0 && e.nodes[0].ID != "" {
+		nodeID = e.nodes[0].ID
+	}
 	for i := range tasks {
-		tasks[i].NodeID = "n1"
+		tasks[i].NodeID = nodeID
 	}
 	return tasks, err
 }

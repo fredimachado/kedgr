@@ -44,6 +44,22 @@ func (l *scopeList) count() int {
 type listedFinal struct {
 	*finalCheckEngine
 	*scopeList
+	listsBeforeRollout int
+}
+
+func (l *listedFinal) CreateService(ctx context.Context, spec json.RawMessage, auth *engine.RegistryAuth) (string, error) {
+	l.listsBeforeRollout = l.scopeList.count()
+	return l.finalCheckEngine.CreateService(ctx, spec, auth)
+}
+
+func (l *listedFinal) ServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
+	tasks, err := l.finalCheckEngine.ServiceTasks(ctx, id)
+	for i := range tasks {
+		if tasks[i].NodeID == "" {
+			tasks[i].NodeID = scopeNodeA
+		}
+	}
+	return tasks, err
 }
 
 // listedRevert is a revertFake in the scope nodes' cluster.
@@ -88,7 +104,7 @@ func (s *countedServers) count(server string) int {
 // commands, all placed by the app's labels on b, read the node list once and look b's Host up once.
 func TestADeployReadsTheClusterOnce(t *testing.T) {
 	c, s, f := finalFixture(t, "", 1)
-	e := &listedFinal{f, &scopeList{}}
+	e := &listedFinal{finalCheckEngine: f, scopeList: &scopeList{}}
 	hs := &countedServers{h: f, lookups: map[string]int{}}
 	c.Engine, c.Hosts = e, hs
 	m := budgetManifest()
@@ -103,8 +119,11 @@ func TestADeployReadsTheClusterOnce(t *testing.T) {
 	if op := finalDeploy(t, c, s, "scoped", "b", m); op.State != "succeeded" || op.SchemaBefore != "v1" || op.SchemaAfter != "v2" {
 		t.Fatalf("deploy %s %q, schema %q -> %q", op.State, op.Err, op.SchemaBefore, op.SchemaAfter)
 	}
-	if lists, lookups := e.count(), hs.count("b"); lists != 1 || lookups != 1 {
-		t.Fatalf("node lists %d, lookups of b %d, want 1 and 1", lists, lookups)
+	if e.listsBeforeRollout != 1 || hs.count("b") != 1 {
+		t.Fatalf("placement+migration node lists %d, lookups of b %d, want 1 and 1", e.listsBeforeRollout, hs.count("b"))
+	}
+	if rolloutLists := e.count() - e.listsBeforeRollout; rolloutLists != 1 {
+		t.Fatalf("rollout per-poll node lists %d, want 1", rolloutLists)
 	}
 }
 

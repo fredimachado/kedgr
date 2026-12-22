@@ -735,13 +735,12 @@ func createRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	if err != nil {
 		return "", withRole(err, i.Role)
 	}
-	deadline, err := newRolloutWatch(goal, budget, timing).wait(ctx, e)
+	watch := newRolloutWatch(goal, budget, timing)
+	deadline, err := watch.wait(ctx, e)
 	if err != nil {
 		return "", withRole(err, i.Role)
 	}
-	verifyCtx, stopVerification := withRolloutCutoff(ctx, deadline)
-	defer stopVerification()
-	if err = j.MarkStep(verifyCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...); err != nil {
+	if err = markRoleVerified(ctx, j, op, i, receipt, timing, watch, deadline); err != nil {
 		return "", err
 	}
 	return live.ID, nil
@@ -793,12 +792,25 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	if err != nil {
 		return withRole(err, i.Role)
 	}
-	deadline, err := newRolloutWatch(goal, budget, timing).wait(ctx, e)
+	watch := newRolloutWatch(goal, budget, timing)
+	deadline, err := watch.wait(ctx, e)
 	if err != nil {
 		return withRole(err, i.Role)
 	}
+	return markRoleVerified(ctx, j, op, i, receipt, timing, watch, deadline)
+}
+
+// markRoleVerified records the verified receipt and ready milestone only while both the caller's context and the
+// verification deadline remain live.
+func markRoleVerified(ctx context.Context, j journal, op string, i state.Intent, receipt json.RawMessage, timing rolloutTiming, watch *rolloutWatch, deadline time.Time) error {
 	verifyCtx, stopVerification := withRolloutCutoff(ctx, deadline)
 	defer stopVerification()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if verifyCtx.Err() != nil {
+		return withRole(watch.expired(), i.Role)
+	}
 	return j.MarkStep(verifyCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...)
 }
 

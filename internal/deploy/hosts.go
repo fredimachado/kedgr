@@ -760,14 +760,6 @@ func (h pollHealth) TaskHealth(ctx context.Context, t engine.ServiceTask) (strin
 	return host.InspectContainerHealth(ctx, t.ContainerID)
 }
 
-func (v rolloutView) needsNodeList(global bool) bool {
-	if global {
-		return true
-	}
-	_, ok := v.hosts.(lookupOver)
-	return ok
-}
-
 func (v rolloutView) pollHealth(ctx context.Context) ([]engine.Node, TaskHealthReader, error) {
 	if v.hosts == nil {
 		return nil, nil, errHostsUnavailable
@@ -783,13 +775,14 @@ func (v rolloutView) pollHealth(ctx context.Context) ([]engine.Node, TaskHealthR
 	if nodes == nil {
 		nodes = []engine.Node{}
 	}
-	over, ok := v.hosts.(lookupOver)
-	if !ok {
-		return nodes, v, nil
-	}
-	lookup, err := over.over(ctx, nodes)
-	if err != nil {
-		return nil, nil, err
+	var lookup serverLookup
+	if over, ok := v.hosts.(lookupOver); ok {
+		lookup, err = over.over(ctx, nodes)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		lookup = hostsLookup{hs: v.hosts, nodes: nodes}
 	}
 	names, err := lookup.names(ctx)
 	if err != nil {

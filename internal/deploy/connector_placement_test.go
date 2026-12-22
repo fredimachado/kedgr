@@ -925,6 +925,16 @@ func (twoNodeLoggedEngine) Nodes(context.Context) ([]engine.Node, error) {
 	}, nil
 }
 
+func (e twoNodeLoggedEngine) ServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
+	tasks, err := e.loggedEngine.ServiceTasks(ctx, id)
+	for i := range tasks {
+		if tasks[i].NodeID == "" {
+			tasks[i].NodeID = "n1"
+		}
+	}
+	return tasks, err
+}
+
 // Constraint order does not change placement; live constraint drift must still reconcile on repeat apply.
 func TestConnectorCurrentChecksLiveConstraints(t *testing.T) {
 	ctx := context.Background()
@@ -1014,4 +1024,16 @@ type labeledNodeLoggedEngine struct {
 
 func (e *labeledNodeLoggedEngine) Nodes(context.Context) ([]engine.Node, error) {
 	return append([]engine.Node(nil), e.nodes...), nil
+}
+
+func (e *labeledNodeLoggedEngine) ServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
+	tasks, err := e.loggedEngine.ServiceTasks(ctx, id)
+	if len(e.nodes) > 0 {
+		for i := range tasks {
+			if tasks[i].NodeID == "" {
+				tasks[i].NodeID = e.nodes[0].ID
+			}
+		}
+	}
+	return tasks, err
 }

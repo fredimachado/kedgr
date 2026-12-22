@@ -431,10 +431,8 @@ func inspectTasks(ctx context.Context, e convergenceReader, goal serviceGoal, sn
 	)
 	if global || (uptime == 0 && needsHealthProbe(snap.tasks, goal.candidate, global)) {
 		if provider, ok := e.(pollHealthProvider); ok {
-			if v, ok := e.(rolloutView); !ok || v.needsNodeList(global) {
-				nodes, health, err = provider.pollHealth(ctx)
-				hasInventory = nodes != nil
-			}
+			nodes, health, err = provider.pollHealth(ctx)
+			hasInventory = nodes != nil
 		} else if lister, ok := e.(nodeLister); ok {
 			nodes, err = lister.Nodes(ctx)
 			hasInventory = err == nil
