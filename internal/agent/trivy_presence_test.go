@@ -64,6 +64,7 @@ func TestTrivyTaskGapsRejectInconclusivePresence(t *testing.T) {
 		{"unregistered node", []engine.ServiceTask{running, outside}, nil, []trivy.Gap{{Workload: shopWorkload("web"), NodeID: "n2", Reason: "unregistered swarm node"}}},
 		{"starting on an unregistered node", []engine.ServiceTask{running, {ID: "next", ServiceID: "svc-web", NodeID: "n2", State: "starting"}}, nil, nil},
 		{"running and never assigned", []engine.ServiceTask{running, {ID: "old", ServiceID: "svc-web", State: "shutdown"}}, nil, nil},
+		{"running and rejected with a container", []engine.ServiceTask{running, {ID: "old", ServiceID: "svc-web", NodeID: "n2", ContainerID: "c1", State: "rejected"}}, nil, nil},
 		{"no tasks", nil, nil, nil},
 	} {
 		cl := &trivyTestCluster{
@@ -127,6 +128,11 @@ func TestCollectorRetirementRequiresProvenTaskAbsence(t *testing.T) {
 			{"remove", func(_ *testing.T, cl *trivyTestCluster) { cl.tasks["service1"] = row("remove") }, inventory},
 			{"starting", func(_ *testing.T, cl *trivyTestCluster) { cl.tasks["service1"] = row("starting") }, unconfirmed},
 			{"running", func(_ *testing.T, cl *trivyTestCluster) { cl.tasks["service1"] = row("running") }, unconfirmed},
+			{"rejected with a container", func(_ *testing.T, cl *trivyTestCluster) {
+				cl.tasks["service1"] = row("rejected")
+				cl.tasks["service1"][0].ContainerID = "container1"
+			}, unconfirmed},
+			{"rejected without a container", func(_ *testing.T, cl *trivyTestCluster) { cl.tasks["service1"] = row("rejected") }, ""},
 			{"stopped with an error", func(_ *testing.T, cl *trivyTestCluster) {
 				cl.tasks["service1"] = row("shutdown")
 				cl.taskErrs["service1"] = errors.New("private-canary")

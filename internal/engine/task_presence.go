@@ -56,6 +56,12 @@ func ObserveServiceTasks(ctx context.Context, serviceID string, source TaskSourc
 			if task.NodeID == "" && !neverAssigned {
 				return unknown
 			}
+			// A manager also marks a running task rejected when its node stops meeting a constraint, before the container
+			// stops, and the row never changes again. It is active, not unknown: unknown would hide a healthy service's
+			// other tasks for as long as Swarm keeps the row.
+			if task.State == "rejected" && task.ContainerID != "" {
+				active = append(active, task)
+			}
 		default:
 			// "orphaned" means the managers lost the node, and "remove" is a request; the container may still run.
 			return unknown

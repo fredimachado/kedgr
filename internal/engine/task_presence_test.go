@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -60,7 +61,7 @@ func TestObserveServiceTasksClassifiesActualState(t *testing.T) {
 	states := map[string]string{
 		"new": "seen: t1", "allocated": "seen: t1", "pending": "seen: t1", "assigned": "seen: t1", "accepted": "seen: t1",
 		"preparing": "seen: t1", "ready": "seen: t1", "starting": "seen: t1", "running": "seen: t1",
-		"complete": "absent", "shutdown": "absent", "failed": "absent", "rejected": "absent",
+		"complete": "absent", "shutdown": "absent", "failed": "absent", "rejected": "seen: t1",
 		"orphaned": taskInventoryUnknown, "remove": taskInventoryUnknown, "": taskInventoryUnknown,
 		"Shutdown": taskInventoryUnknown, "RUNNING": taskInventoryUnknown, "stopped": taskInventoryUnknown,
 	}
@@ -79,6 +80,35 @@ func TestObserveServiceTasksClassifiesActualState(t *testing.T) {
 	}
 }
 
+func TestObserveServiceTasksRejectedNeedsNoContainer(t *testing.T) {
+	for _, tc := range []struct{ node, container, want string }{
+		{"n1", "c1", "seen: t1"}, // the node no longer meets a constraint; the container may still run
+		{"n1", "", "absent"},     // the node refused the task before it had a container
+		{"", "c1", taskInventoryUnknown},
+		{"", "", taskInventoryUnknown},
+	} {
+		if got := observeTasks(t, ServiceTask{ID: "t1", ServiceID: "svc1", NodeID: tc.node, ContainerID: tc.container, State: "rejected", DesiredState: "shutdown"}); got != tc.want {
+			t.Errorf("rejected with node %q and container %q: %s, want %s", tc.node, tc.container, got, tc.want)
+		}
+	}
+}
+
+func TestObserveServiceTasksRetainsEveryActiveRow(t *testing.T) {
+	first := ServiceTask{ID: "run1", ServiceID: "svc1", NodeID: "n1", ContainerID: "c1", State: "running", DesiredState: "running", Slot: 1}
+	stopped := ServiceTask{ID: "old", ServiceID: "svc1", NodeID: "n1", ContainerID: "c0", State: "shutdown", DesiredState: "shutdown", Slot: 1}
+	rejected := ServiceTask{ID: "moved", ServiceID: "svc1", NodeID: "n3", ContainerID: "c3", State: "rejected", DesiredState: "shutdown", Slot: 2}
+	second := ServiceTask{ID: "run2", ServiceID: "svc1", NodeID: "n2", ContainerID: "c2", State: "starting", DesiredState: "running", Slot: 2}
+	reader := &removedTasks{t: t, tasks: []ServiceTask{first, stopped, rejected, second}}
+	got := observation.Fold(ObserveServiceTasks(t.Context(), "svc1", RemovedService(reader)),
+		func(tasks []ServiceTask) []ServiceTask { return tasks },
+		func() []ServiceTask { t.Error("active tasks reported absent"); return nil },
+		func(reason string) []ServiceTask { t.Errorf("active tasks unknown: %s", reason); return nil },
+	)
+	if want := []ServiceTask{first, rejected, second}; !reflect.DeepEqual(got, want) {
+		t.Errorf("active tasks = %+v, want %+v", got, want)
+	}
+}
+
 func TestObserveServiceTasksRequiresIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -92,7 +122,6 @@ func TestObserveServiceTasksRequiresIdentity(t *testing.T) {
 		{"running without a node", ServiceTask{ID: "t1", ServiceID: "svc1", State: "running"}, taskInventoryUnknown},
 		{"complete without a node", ServiceTask{ID: "t1", ServiceID: "svc1", State: "complete"}, taskInventoryUnknown},
 		{"failed without a node", ServiceTask{ID: "t1", ServiceID: "svc1", State: "failed"}, taskInventoryUnknown},
-		{"rejected without a node", ServiceTask{ID: "t1", ServiceID: "svc1", State: "rejected"}, taskInventoryUnknown},
 		{"shutdown with a container but no node", ServiceTask{ID: "t1", ServiceID: "svc1", ContainerID: "c1", State: "shutdown"}, taskInventoryUnknown},
 		{"never assigned", ServiceTask{ID: "t1", ServiceID: "svc1", State: "shutdown", DesiredState: "shutdown"}, "absent"},
 	} {
