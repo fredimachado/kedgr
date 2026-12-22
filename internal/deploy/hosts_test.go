@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/api"
@@ -139,14 +140,14 @@ func TestRolloutReadsTaskHealthOnTheTasksServer(t *testing.T) {
 	hosts := twoServers{a: &serverHost{name: "a"}, b: &serverHost{name: "b", health: "healthy"}}
 	cluster := nodeTasks{&runtimeEngine{op: "gen1"}}
 	view := rolloutView{Engine: cluster, hosts: hosts}
-	if err := healthyOnce(context.Background(), view, "id", "gen1", 1, 0); err != nil {
+	if err := convergenceError(newRolloutWatch(replicaGoal(t, "id", "gen1", 1), startBudget{uptime: 0}, rolloutTiming{}).Converge(context.Background(), replicaReader(view, "id", "gen1", 1)).state); err != nil {
 		t.Fatalf("a task on n2 that b reports healthy: %v", err)
 	}
 	if got := hosts.a.callList(); got != "" {
 		t.Fatalf("the agent's server was asked: %s", got)
 	}
 	hosts.b.health = "starting"
-	if err := healthyOnce(context.Background(), view, "id", "gen1", 1, 0); err == nil {
+	if err := convergenceError(newRolloutWatch(replicaGoal(t, "id", "gen1", 1), startBudget{uptime: 0}, rolloutTiming{}).Converge(context.Background(), replicaReader(view, "id", "gen1", 1)).state); err == nil {
 		t.Fatal("a task on n2 that b reports starting counted as healthy")
 	}
 }
@@ -192,11 +193,11 @@ func TestRolloutDoesNotReadAWorkerNamedLikeTheAgent(t *testing.T) {
 	hosts := EngineHosts(engine.Assemble(workerLabelledA{}, hs).Hosts())
 	ctx := context.Background()
 	// The agent's own node is read on the agent's host, so the fixture's health answer counts there.
-	if err := healthyOnce(ctx, rolloutView{Engine: tasksOn{&runtimeEngine{op: "gen1"}, "n1"}, hosts: hosts}, "id", "gen1", 1, 0); err != nil {
+	if err := convergenceError(newRolloutWatch(replicaGoal(t, "id", "gen1", 1), startBudget{uptime: 0}, rolloutTiming{}).Converge(ctx, replicaReader(rolloutView{Engine: tasksOn{&runtimeEngine{op: "gen1"}, "n1"}, hosts: hosts}, "id", "gen1", 1)).state); err != nil {
 		t.Fatalf("a task on the agent's node n1 that the agent reports healthy: %v", err)
 	}
 	asked := agent.callList()
-	if err := healthyOnce(ctx, rolloutView{Engine: tasksOn{&runtimeEngine{op: "gen1"}, "n2"}, hosts: hosts}, "id", "gen1", 1, 0); err == nil {
+	if err := convergenceError(newRolloutWatch(replicaGoal(t, "id", "gen1", 1), startBudget{uptime: 0}, rolloutTiming{}).Converge(ctx, replicaReader(rolloutView{Engine: tasksOn{&runtimeEngine{op: "gen1"}, "n2"}, hosts: hosts}, "id", "gen1", 1)).state); err == nil {
 		t.Fatal("a task on worker n2, labelled with the agent's name, counted as healthy")
 	}
 	if got := agent.callList(); got != asked {
@@ -284,26 +285,28 @@ func (c eventCluster) Watch(func(engine.Event) bool) (<-chan engine.Event, func(
 func (eventCluster) EventsLive() bool { return true }
 
 func TestRolloutViewPacesLikeACluster(t *testing.T) {
-	quiet := rolloutView{Engine: &runtimeEngine{}}
-	events, stop := quiet.Watch(func(engine.Event) bool { return true })
-	stop()
-	if quiet.EventsLive() || events != nil {
-		t.Fatalf("a cluster without events: live %t, channel %v", quiet.EventsLive(), events)
-	}
-	src := eventCluster{events: make(chan engine.Event, 1)}
-	src.events <- engine.Event{ID: "e1"}
-	heard := rolloutView{Engine: src}
-	events, stop = heard.Watch(func(engine.Event) bool { return true })
-	defer stop()
-	if !heard.EventsLive() {
-		t.Fatal("a cluster with events is not live")
-	}
-	select {
-	case ev := <-events:
-		if ev.ID != "e1" {
-			t.Fatalf("event %+v", ev)
+	synctest.Test(t, func(t *testing.T) {
+		quiet := rolloutView{Engine: &runtimeEngine{}}
+		events, stop := quiet.Watch(func(engine.Event) bool { return true })
+		stop()
+		if quiet.EventsLive() || events != nil {
+			t.Fatalf("a cluster without events: live %t, channel %v", quiet.EventsLive(), events)
 		}
-	case <-time.After(time.Minute): // failure-only watchdog: the event is already queued
-		t.Fatal("the cluster's event did not arrive")
-	}
+		src := eventCluster{events: make(chan engine.Event, 1)}
+		src.events <- engine.Event{ID: "e1"}
+		heard := rolloutView{Engine: src}
+		events, stop = heard.Watch(func(engine.Event) bool { return true })
+		defer stop()
+		if !heard.EventsLive() {
+			t.Fatal("a cluster with events is not live")
+		}
+		select {
+		case ev := <-events:
+			if ev.ID != "e1" {
+				t.Fatalf("event %+v", ev)
+			}
+		case <-time.After(time.Minute): // failure-only watchdog: the event is already queued
+			t.Fatal("the cluster's event did not arrive")
+		}
+	})
 }

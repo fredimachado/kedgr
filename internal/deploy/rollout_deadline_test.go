@@ -57,9 +57,10 @@ func TestStartupReadCannotOutliveTheCutoff(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				done, exited := make(chan error, 1), make(chan struct{})
 				reader := &cutoffReader{block: tc.block, late: tc.late}
+				workerGoal1 := replicaGoal(t, "s", "op", 1)
 				go func() {
 					defer close(exited)
-					_, err := waitHealthy(ctx, reader, "s", "op", 1, startBudget{limit: 1}, rolloutTiming{cutoff: cutoff, hold: rolloutMonitor})
+					_, err := newRolloutWatch(workerGoal1, startBudget{limit: 1}, rolloutTiming{cutoff: cutoff, hold: rolloutMonitor}).wait(ctx, replicaReader(reader, "s", "op", 1))
 					done <- err
 				}()
 				defer func() { cancel(); <-exited }()

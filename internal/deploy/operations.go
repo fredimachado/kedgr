@@ -545,40 +545,38 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 		out := c.runtimeRecovery(unitCtx, "update", reason.Fixed(reason.ServiceUpdateRecovery), err)
 		return &out
 	}
-	if step.countOnly {
-		if err := waitScaleSettled(unitCtx, c.rollout(), step.match, step.n, i.Uptime); err != nil {
-			if errors.Is(err, errSurplusRunning) {
-				out := c.runtimeRecovery(unitCtx, "drain", reason.Fixed(reason.ServiceDrainRecovery), err)
-				return &out
-			}
-			out := c.runtimeRecovery(unitCtx, "health", reason.Fixed(reason.ServiceHealthRecovery), err)
-			return &out
-		}
-	} else {
-		if _, err := waitHealthyTarget(unitCtx, c.rollout(), step.match, targetForSpec(c.rollout(), step.b.ServiceID, step.desired, step.n), startBudget{uptime: i.Uptime}, rolloutTiming{}); err != nil {
-			out := c.runtimeRecovery(unitCtx, "health", reason.Fixed(reason.ServiceHealthRecovery), err)
-			return &out
-		}
-		if !isGlobalSpec(step.desired) {
-			if err := waitDrain(unitCtx, c.rollout(), step.b.ServiceID, op.ID); err != nil {
-				out := c.runtimeRecovery(unitCtx, "drain", reason.Fixed(reason.ServiceDrainRecovery), err)
-				return &out
-			}
-		}
-		// Scaling to or from zero leaves Swarm with no tasks to replace and no update status to wait for.
-		// Global updates finish on per-node health and old-task drain, never waiting for UpdateStatus "completed" (F3).
-		if !isGlobalSpec(step.desired) && step.n > 0 && updateHasTasks(i.Before) {
-			if err := waitUpdate(unitCtx, c.engine(), step.b.Name, step.b.ServiceID); err != nil {
-				out := c.runtimeRecovery(unitCtx, "completion", reason.Fixed(reason.ServiceUpdateRecovery), err)
-				return &out
-			}
-		}
+	goal, err := rolloutGoal(step.match, step.desired, i.Before, step.countOnly)
+	if err == nil {
+		// The watch's drain cutoff must not shorten the runtime operation's single parent allowance.
+		watch := newRolloutWatch(goal, startBudget{uptime: i.Uptime}, rolloutTiming{drain: step.allowance})
+		_, err = watch.wait(unitCtx, c.rollout())
+	}
+	if err != nil {
+		phase, cat := runtimeConvergenceFailure(err)
+		out := c.runtimeRecovery(unitCtx, phase, cat, err)
+		return &out
 	}
 	if err := c.Store.MarkStep(unitCtx, op.ID, i.Ordinal, "verified", json.RawMessage(`{}`)); err != nil {
 		out := c.runtimeRecovery(unitCtx, "journal", reason.Fixed(reason.ServiceJournalRecovery), err)
 		return &out
 	}
 	return nil
+}
+
+func runtimeConvergenceFailure(result error) (phase string, publicCat reason.Reason) {
+	var journalErr intentJournalError
+	switch {
+	case errors.As(result, &journalErr):
+		return "journal", reason.Fixed(reason.ServiceJournalRecovery)
+	case errors.Is(result, errServiceInspectBeforeUpdate), errors.Is(result, errServiceChangedBeforeUpdate), errors.Is(result, errServiceUpdateUncertain):
+		return "update", reason.Fixed(reason.ServiceUpdateRecovery)
+	case errors.Is(result, errNativeUpdateIncomplete), errors.Is(result, errUpdateStatus), errors.Is(result, errUpdateDeadline), errors.Is(result, errUpdatedServiceInspect):
+		return "completion", reason.Fixed(reason.ServiceUpdateRecovery)
+	case errors.Is(result, errSurplusRunning), errors.Is(result, errServiceDrainDeadline):
+		return "drain", reason.Fixed(reason.ServiceDrainRecovery)
+	default:
+		return "health", reason.Fixed(reason.ServiceHealthRecovery)
+	}
 }
 
 type taskMatch struct {
@@ -646,6 +644,32 @@ func normalizedTaskTemplate(raw json.RawMessage) map[string]any {
 	return spec
 }
 
+func (c *Controller) boundGoal(ctx context.Context, b state.Binding, live engine.ServiceSnapshot, app manifest.App) (serviceGoal, startBudget, error) {
+	var v struct {
+		Name         string
+		TaskTemplate json.RawMessage
+	}
+	desired, err := startupTaskCount(live)
+	if json.Unmarshal(live.Spec, &v) != nil || v.Name != b.Name || err != nil {
+		return serviceGoal{}, startBudget{}, errors.New("invalid bound service")
+	}
+	uptime, err := appliedRoleUptime(app, b.Role, live.Spec)
+	if err != nil {
+		return serviceGoal{}, startBudget{}, err
+	}
+	var match candidate = stoppedService{id: b.ServiceID}
+	if isGlobalSpec(live.Spec) || desired != 0 {
+		match, err = c.boundTaskMatch(ctx, b, v.TaskTemplate)
+		if errors.Is(err, errGenerationUnavailable) {
+			return serviceGoal{}, startBudget{}, errors.New("service generation unavailable")
+		}
+		if err != nil {
+			return serviceGoal{}, startBudget{}, err
+		}
+	}
+	goal, err := newRolloutGoal(match, live.Spec, nil, false, false)
+	return goal, startBudget{uptime: uptime}, err
+}
 func (c *Controller) Wait(ctx context.Context, app, role string) error {
 	if _, ok := ctx.Deadline(); !ok {
 		return errors.New("wait requires a deadline")
@@ -674,30 +698,14 @@ func (c *Controller) Wait(ctx context.Context, app, role string) error {
 		if err != nil || live.ID != b.ServiceID {
 			return errors.New("bound service unavailable")
 		}
-		var v struct {
-			Name         string
-			TaskTemplate json.RawMessage
-		}
-		desired, err := startupTaskCount(live)
-		if json.Unmarshal(live.Spec, &v) != nil || v.Name != b.Name || err != nil {
-			return errors.New("invalid bound service")
-		}
-		uptime, err := appliedRoleUptime(m.Apps[app], b.Role, live.Spec)
+		goal, budget, err := c.boundGoal(ctx, b, live, m.Apps[app])
 		if err != nil {
 			return err
 		}
-		if !isGlobalSpec(live.Spec) && desired == 0 {
-			// A role stopped by scale --replicas 0 has no replicas to wait for; it is ready at once.
-			continue
-		}
-		match, err := c.boundTaskMatch(ctx, b, v.TaskTemplate)
-		if errors.Is(err, errGenerationUnavailable) {
-			return errors.New("service generation unavailable")
-		}
-		if err != nil {
-			return err
-		}
-		if _, err = waitHealthyTarget(ctx, c.rollout(), match, targetForSpec(c.rollout(), b.ServiceID, live.Spec, desired), startBudget{uptime: uptime}, rolloutTiming{}); err != nil {
+		if _, err = newRolloutWatch(goal, budget, rolloutTiming{}).wait(ctx, c.rollout()); err != nil {
+			if errors.Is(err, errNativeUpdateIncomplete) {
+				return reason.Fixed(reason.RolloutUpdateIncomplete)
+			}
 			return err
 		}
 	}

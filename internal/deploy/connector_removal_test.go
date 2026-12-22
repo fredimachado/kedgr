@@ -67,7 +67,7 @@ func (e *removedTaskEngine) RemovedServiceTasks(ctx context.Context, id string) 
 		return e.ServiceTasks(ctx, id)
 	}
 	tasks, err := e.tasks.RemovedServiceTasks(ctx, id)
-	if err == nil && tasksDrained(tasks, id, func(engine.ServiceTask) bool { return false }) {
+	if err == nil && len(tasks) == 1 && tasks[0].ServiceID == id && tasks[0].State == "shutdown" {
 		e.mu.Lock()
 		e.drained = true
 		e.mu.Unlock()

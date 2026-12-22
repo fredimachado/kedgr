@@ -133,7 +133,7 @@ func newParkFixture(t *testing.T) *parkFixture {
 	d := newDestroyFixture(t, false)
 	pd := &parkDocker{destroyDocker: d.docker}
 	f := &parkFixture{destroyFixture: d, docker: pd}
-	f.ctrl.Engine = soleNode(pd)
+	f.ctrl.Engine = handoffTaskInventory{soleNode(pd)}
 	f.ctrl.Hosts = hostOf(pd)
 	f.setConfig(parkConfig)
 	m := composeApp(true)

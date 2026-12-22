@@ -54,5 +54,17 @@
         "after": "\n\t@SCHEMA@: {},\n}\n\nconst schemaVersion"
       }
     ]
+  },
+  "101-migrate": {
+    "internal/cli/migrate_run.go": [
+      {
+        "before": "\"errors\"",
+        "after": "\"errors\"\n \"os\""
+      },
+      {
+        "before": "func (m *migrateRun) targetSeal(ctx context.Context, attempt string) ([]byte, error) {\n",
+        "after": "func (m *migrateRun) targetSeal(ctx context.Context, attempt string) ([]byte, error) {\nif os.Getenv(\"KEDGR_E2E_PRESEAL\") == \"1\" {return nil, errors.New(\"fixture pre-seal gate\")}\n"
+      }
+    ]
   }
 }

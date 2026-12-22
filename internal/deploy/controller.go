@@ -1088,7 +1088,7 @@ func (c *Controller) verifyRollout(ctx context.Context, intents []state.Intent, 
 		if live.ID != receipt.ID || !sameSpec(live.Spec, receipt.Spec) {
 			return errors.New("service changed after verification")
 		}
-		desired, err := snapshotDesiredTasks(live)
+		_, err = snapshotDesiredTasks(live)
 		if err != nil && !isGlobalSpec(live.Spec) {
 			return errors.New("invalid service mode")
 		}
@@ -1100,34 +1100,24 @@ func (c *Controller) verifyRollout(ctx context.Context, intents []state.Intent, 
 		if err != nil {
 			return err
 		}
-		target := replicatedTarget(desired)
-		if isGlobalSpec(live.Spec) {
+		goal, err := newRolloutGoal(taskMatch{serviceID: receipt.ID, generation: i.Generation}, receipt.Spec, i.Before, i.Kind == "update", false)
+		if err != nil {
+			return err
+		}
+		watch := newRolloutWatch(goal, startBudget{uptime: uptime}, rolloutTiming{})
+		if isGlobalSpec(receipt.Spec) {
 			budget, err := deployStartupBudget(app)
 			if err != nil {
 				return err
 			}
 			verifyCtx, stop := context.WithTimeout(ctx, budget)
-			_, err = waitHealthyTarget(verifyCtx, c.rollout(), taskMatch{serviceID: live.ID, generation: i.Generation}, targetForSpec(c.rollout(), receipt.ID, receipt.Spec, 0), startBudget{uptime: uptime}, rolloutTiming{})
+			err = watch.verify(verifyCtx, c.rollout())
 			stop()
-			if errors.Is(err, errServiceIdentityChanged) {
-				return finalRolloutFailure{kind: finalIdentityChanged}
-			}
-			if errors.Is(err, errVerifiedServiceChanged) {
-				return finalRolloutFailure{kind: finalSpecChanged}
-			}
 			if err != nil {
-				return finalRolloutFailure{kind: finalHealth}
+				return err
 			}
-			continue
-		}
-		if err = healthyOnceTarget(ctx, c.rollout(), live.ID, i.Generation, target, uptime); err != nil {
-			return finalRolloutFailure{kind: finalHealth}
-		}
-		if err = waitDrain(ctx, c.rollout(), live.ID, i.Generation); err != nil {
-			return finalRolloutFailure{kind: finalDrain}
-		}
-		if i.Kind == "update" && !isGlobalSpec(live.Spec) && updateHasTasks(i.Before) && live.UpdateStatus.State != "completed" {
-			return finalRolloutFailure{kind: finalUpdateIncomplete}
+		} else if err := watch.verify(ctx, c.rollout()); err != nil {
+			return err
 		}
 	}
 	return nil

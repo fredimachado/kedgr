@@ -740,6 +740,60 @@ func (v rolloutView) TaskHealth(ctx context.Context, t engine.ServiceTask) (stri
 	return h.InspectContainerHealth(ctx, t.ContainerID)
 }
 
+type pollHealth struct {
+	names  map[string]string
+	lookup serverLookup
+}
+
+func (h pollHealth) TaskHealth(ctx context.Context, t engine.ServiceTask) (string, error) {
+	if h.lookup == nil || t.NodeID == "" {
+		return "", &engine.UnknownNodeError{NodeID: t.NodeID}
+	}
+	server, ok := h.names[t.NodeID]
+	if !ok || server == "" {
+		return "", &engine.UnknownNodeError{NodeID: t.NodeID}
+	}
+	host, err := h.lookup.host(ctx, server)
+	if err != nil {
+		return "", err
+	}
+	return host.InspectContainerHealth(ctx, t.ContainerID)
+}
+
+func (v rolloutView) pollHealth(ctx context.Context) ([]engine.Node, TaskHealthReader, error) {
+	if v.hosts == nil {
+		return nil, nil, errHostsUnavailable
+	}
+	lister, hasNodes := v.Engine.(nodeLister)
+	if !hasNodes {
+		return nil, v, nil
+	}
+	nodes, err := lister.Nodes(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if nodes == nil {
+		nodes = []engine.Node{}
+	}
+	var lookup serverLookup
+	if over, ok := v.hosts.(lookupOver); ok {
+		lookup, err = over.over(ctx, nodes)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		lookup = hostsLookup{hs: v.hosts, nodes: nodes}
+	}
+	names, err := lookup.names(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if names == nil {
+		return nodes, v, nil
+	}
+	return nodes, pollHealth{names: names, lookup: lookup}, nil
+}
+
 // Watch and EventsLive forward to the cluster when it offers events. Otherwise Watch answers (nil, func(){}) and EventsLive
 // false, which paces exactly like a source without events.
 func (v rolloutView) Watch(match func(engine.Event) bool) (<-chan engine.Event, func()) {

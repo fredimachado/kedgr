@@ -128,3 +128,28 @@ func TestStartLoopFailures(t *testing.T) {
 		}
 	})
 }
+
+func TestStartLoopStopsOnRunningImageResetRefusal(t *testing.T) {
+	web := api.HandoffAppStatus{Name: "web", Release: 3, Target: 3, Done: true, Restarted: true}
+	f := newFakeMoveAgent(t, startingRow("arrived", "target", web))
+	f.refuseRunningReset = map[string]bool{"web": true}
+	calls := 0
+	_, err := startApps(context.Background(), f.agent(), moveAttempt, func() (string, error) { calls++; return "must-not-start", nil })
+	if !refusedWith(err, 409) || !strings.Contains(err.Error(), "the app is running") {
+		t.Errorf("startApps=%v, want 409 the app is running", err)
+	}
+	if got := f.requests(); !slices.Equal(got, []string{"GET handoff", "POST handoff/apps/web/reset"}) {
+		t.Errorf("requests=%v, want GET handoff then reset only", got)
+	}
+	if calls != 0 {
+		t.Errorf("newID calls=%d, want 0", calls)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.ops) != 0 {
+		t.Errorf("operations=%d, want 0", len(f.ops))
+	}
+	if len(f.row.Apps) != 1 || !f.row.Apps[0].Done || !f.row.Apps[0].Restarted {
+		t.Errorf("apps=%+v, want done/restarted web preserved", f.row.Apps)
+	}
+}

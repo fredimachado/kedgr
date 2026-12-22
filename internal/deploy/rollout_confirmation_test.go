@@ -123,7 +123,7 @@ func (j *confirmationJournal) MarkStep(_ context.Context, _ string, _ int, phase
 func TestRolloutRejectsAStoppedContainerAtConfirmation(t *testing.T) {
 	healthy, stopped := confirmationHealthVerdicts(t)
 	synctest.Test(t, func(t *testing.T) {
-		spec := json.RawMessage(`{"Name":"svc","TaskTemplate":{"ContainerSpec":{"Labels":{"kedgr.operation":"op"}}}}`)
+		spec := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Labels":{"kedgr.operation":"op"}}}}`)
 		f := &confirmationEngine{mutationFake: mutationFake{live: engine.ServiceSnapshot{ID: "id", Spec: spec}}, healthy: healthy, stopped: stopped, stoppedObserved: make(chan struct{}, 1)}
 		j := &confirmationJournal{}
 		ctx, cancel := context.WithCancel(context.Background())

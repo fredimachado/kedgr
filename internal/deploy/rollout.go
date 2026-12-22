@@ -187,10 +187,10 @@ func applyUpdateIntent(ctx context.Context, e serviceMutator, i state.Intent, au
 			return beforeServiceMutation{err}
 		}
 		if sameTaskTemplate(i.Before, i.Desired) {
-			switch live.UpdateStatus.State {
-			case "paused":
+			switch classifyNative(live.UpdateStatus) {
+			case nativePaused:
 				return beforeServiceMutation{errScaleUpdatePaused}
-			case "rollback_paused":
+			case nativeRollbackPaused:
 				return beforeServiceMutation{errScaleRollbackPaused}
 			}
 		}
@@ -238,7 +238,9 @@ func inspectSettledUpdateTarget(ctx context.Context, e serviceMutator, i state.I
 		if live.ID != i.ServiceID || !sameSpec(live.Spec, i.Before) {
 			return engine.ServiceSnapshot{}, errServiceChangedBeforeUpdate
 		}
-		if live.UpdateStatus.State != "updating" && live.UpdateStatus.State != "rollback_started" {
+		switch classifyNative(live.UpdateStatus) {
+		case nativeUpdating, nativeRollingBack:
+		default:
 			return live, nil
 		}
 		waiting = true
@@ -323,127 +325,8 @@ type serviceInspector interface {
 	InspectService(context.Context, string) (engine.ServiceSnapshot, error)
 }
 
-// rolloutTarget describes the desired task count and readiness keying for a rollout wait or health check.
-// For a replicated service, global is false and replicas is fixed. For a global service, global is true and
-// desired inspects the live service fresh on every poll to read Docker's ServiceStatus.DesiredTasks (plan R-C3);
-// zero or missing counts are unready observations until the rollout deadline.
-type rolloutTarget struct {
-	global   bool
-	replicas int
-	desired  func(context.Context) (int, error)
-}
-
-func replicatedTarget(replicas int) rolloutTarget {
-	return rolloutTarget{replicas: replicas}
-}
-
 var errServiceIdentityChanged = errors.New("service identity changed during rollout")
 var errVerifiedServiceChanged = errors.New("service changed after verification")
-
-func targetForSpec(e healthReader, id string, spec json.RawMessage, replicas int) rolloutTarget {
-	if !isGlobalSpec(spec) {
-		return replicatedTarget(replicas)
-	}
-	return rolloutTarget{
-		global: true,
-		desired: func(ctx context.Context) (int, error) {
-			inspector, ok := e.(serviceInspector)
-			if !ok {
-				return 0, errServiceStatusUnavailable
-			}
-			snap, err := inspector.InspectService(ctx, id)
-			if serviceMissing(err) {
-				return 0, errServiceIdentityChanged
-			}
-			if err != nil {
-				return 0, err
-			}
-			if snap.ID != id {
-				return 0, errServiceIdentityChanged
-			}
-			if !matchesStoredSpec(spec, snap.Spec) {
-				return 0, errVerifiedServiceChanged
-			}
-			return snapshotDesiredTasks(snap)
-		},
-	}
-}
-
-func (t rolloutTarget) count(ctx context.Context) (int, error) {
-	if !t.global {
-		return t.replicas, nil
-	}
-	return t.desired(ctx)
-}
-
-func healthyOnce(ctx context.Context, e healthReader, id, generation string, replicas int, uptime time.Duration) error {
-	return healthyOnceTarget(ctx, e, id, generation, replicatedTarget(replicas), uptime)
-}
-
-func healthyOnceTarget(ctx context.Context, e healthReader, id, generation string, target rolloutTarget, uptime time.Duration) error {
-	want, err := target.count(ctx)
-	if err != nil {
-		return err
-	}
-	tasks, err := e.ServiceTasks(ctx, id)
-	if err != nil || ctx.Err() != nil {
-		return errors.New("task inspection failed")
-	}
-	ready, _ := readyTasks(ctx, e, tasks, taskMatch{serviceID: id, generation: generation}, target.global, uptime, time.Now())
-	covered := ready >= want
-	if target.global {
-		match := taskMatch{serviceID: id, generation: generation}
-		covered = globalComplete(want, ready, tasksDrained(tasks, id, match.matches))
-	}
-	if !covered || ctx.Err() != nil {
-		return errors.New("service generation is not healthy")
-	}
-	return nil
-}
-
-func readyTasks(ctx context.Context, e healthReader, tasks []engine.ServiceTask, match taskMatch, global bool, uptime time.Duration, now time.Time) (int, time.Time) {
-	if !global {
-		slots, next := readySlots(ctx, e, tasks, match, uptime, now)
-		return len(slots), next
-	}
-	nodes := make(map[string]bool)
-	var next time.Time
-	for _, t := range tasks {
-		if !match.matches(t) {
-			continue
-		}
-		ready, eligible := taskReady(ctx, e, t, true, uptime, now)
-		if ctx.Err() != nil {
-			break
-		}
-		if ready {
-			nodes[t.NodeID] = true
-		} else if !eligible.IsZero() && (next.IsZero() || eligible.Before(next)) {
-			next = eligible
-		}
-	}
-	return len(nodes), next
-}
-
-func readySlots(ctx context.Context, e healthReader, tasks []engine.ServiceTask, match taskMatch, uptime time.Duration, now time.Time) (map[uint64]bool, time.Time) {
-	slots := make(map[uint64]bool)
-	var next time.Time
-	for _, t := range tasks {
-		if !match.matches(t) {
-			continue
-		}
-		ready, eligible := taskReady(ctx, e, t, false, uptime, now)
-		if ctx.Err() != nil {
-			break
-		}
-		if ready {
-			slots[t.Slot] = true
-		} else if !eligible.IsZero() && (next.IsZero() || eligible.Before(next)) {
-			next = eligible
-		}
-	}
-	return slots, next
-}
 
 // TaskHealthReader reads the health status of a running task's container on the task's server.
 type TaskHealthReader interface {
@@ -527,115 +410,6 @@ func rolloutStarts(i state.Intent, attempts int) startBudget {
 // startFailed reports a candidate task that ended on its own: Swarm's own stops end "shutdown".
 func startFailed(t engine.ServiceTask) bool {
 	return t.State == "failed" || t.State == "rejected" || t.State == "complete"
-}
-
-func waitHealthy(ctx context.Context, e healthReader, id, generation string, replicas int, budget startBudget, timing rolloutTiming) (time.Time, error) {
-	return waitHealthyTasks(ctx, e, taskMatch{serviceID: id, generation: generation}, replicas, budget, timing)
-}
-
-func waitHealthyTasks(ctx context.Context, e healthReader, match taskMatch, replicas int, budget startBudget, timing rolloutTiming) (time.Time, error) {
-	return waitHealthyTarget(ctx, e, match, replicatedTarget(replicas), budget, timing)
-}
-
-// waitHealthyTarget renews startup time on a new high count of healthy tasks (slots for replicated, nodes for global).
-// Global completion reads the desired count, candidate health and old-task drain in each poll; zero or missing counts
-// remain unready until the deadline. The hold ends only after a fresh complete poll begun at or after its
-// boundary. Losing coverage returns the wait to the last startup cutoff.
-func waitHealthyTarget(ctx context.Context, e healthReader, match taskMatch, target rolloutTarget, budget startBudget, timing rolloutTiming) (time.Time, error) {
-	pace := newPacer(e, serviceEvents(match.serviceID))
-	defer pace.close()
-	readCutoff := timing.cutoff
-	readCtx, stopRead := withRolloutCutoff(ctx, readCutoff)
-	defer func() { stopRead() }()
-	setReadCutoff := func(cutoff time.Time) {
-		if !cutoff.Equal(readCutoff) {
-			stopRead()
-			readCutoff = cutoff
-			readCtx, stopRead = withRolloutCutoff(ctx, cutoff)
-		}
-	}
-	expired := errServiceHealthDeadline
-	failed := map[string]bool{}
-	best := 0
-	var healthySince time.Time
-	for {
-		if readCtx.Err() != nil {
-			return time.Time{}, expired
-		}
-		pollStarted := time.Now()
-		tasks, err := e.ServiceTasks(readCtx, match.serviceID)
-		if readCtx.Err() != nil {
-			return time.Time{}, expired
-		}
-		var next time.Time
-		if err == nil {
-			newFailure := false
-			for _, t := range tasks {
-				if t.ID != "" && startFailed(t) && !failed[t.ID] && match.matches(t) {
-					failed[t.ID] = true
-					newFailure = true
-				}
-			}
-			if budget.limit > 0 && len(failed) >= budget.limit {
-				return time.Time{}, &errStartAttempts{Failed: len(failed), Limit: budget.limit}
-			}
-			if newFailure {
-				healthySince = time.Time{}
-				setReadCutoff(timing.cutoff)
-			}
-			if readCtx.Err() != nil {
-				return time.Time{}, expired
-			}
-			want, derr := target.count(readCtx)
-			if readCtx.Err() != nil {
-				return time.Time{}, expired
-			}
-			if terminalTargetError(derr) {
-				return time.Time{}, derr
-			}
-			if derr != nil {
-				healthySince = time.Time{}
-			} else {
-				ready, eligible := readyTasks(readCtx, e, tasks, match, target.global, budget.uptime, pollStarted)
-				if readCtx.Err() != nil {
-					return time.Time{}, expired
-				}
-				if timing.window > 0 && ready > best {
-					best = ready
-					timing.cutoff = time.Now().Add(timing.window)
-				}
-				covered := ready >= want
-				if target.global {
-					covered = globalComplete(want, ready, tasksDrained(tasks, match.serviceID, match.matches))
-				}
-				if covered {
-					if healthySince.IsZero() {
-						healthySince = time.Now()
-					}
-					if timing.hold == 0 || !pollStarted.Before(healthySince.Add(timing.hold)) {
-						deadline, _ := readCtx.Deadline()
-						return deadline, nil
-					}
-				} else {
-					healthySince = time.Time{}
-					next = eligible
-				}
-			}
-		} else {
-			healthySince = time.Time{}
-		}
-		cutoff := timing.cutoff
-		if !healthySince.IsZero() {
-			next = healthySince.Add(timing.hold)
-			if !cutoff.IsZero() {
-				cutoff = cutoff.Add(rolloutAllowance(timing.hold))
-			}
-		}
-		setReadCutoff(cutoff)
-		if !pace.waitUntil(readCtx, next) {
-			return time.Time{}, expired
-		}
-	}
 }
 
 // dropEngineDefaults removes from a decoded service spec the non-zero defaults Docker adds when it stores a service, on
@@ -729,13 +503,16 @@ func createRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 		return "", err
 	}
 	stopStartup()
-	deadline, err := waitHealthyTarget(ctx, e, taskMatch{serviceID: live.ID, generation: i.Generation}, targetForSpec(e, live.ID, i.Desired, replicas), budget, timing)
+	goal, err := rolloutGoal(taskMatch{serviceID: live.ID, generation: i.Generation}, i.Desired, nil, false)
 	if err != nil {
 		return "", withRole(err, i.Role)
 	}
-	verifyCtx, stopVerification := withRolloutCutoff(ctx, deadline)
-	defer stopVerification()
-	if err = j.MarkStep(verifyCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...); err != nil {
+	watch := newRolloutWatch(goal, budget, timing)
+	deadline, err := watch.wait(ctx, e)
+	if err != nil {
+		return "", withRole(err, i.Role)
+	}
+	if err = markRoleVerified(ctx, j, op, i, receipt, timing, watch, deadline); err != nil {
 		return "", err
 	}
 	return live.ID, nil
@@ -783,32 +560,30 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 		return err
 	}
 	stopStartup()
-	deadline, err := waitHealthyTarget(ctx, e, taskMatch{serviceID: live.ID, generation: i.Generation}, targetForSpec(e, live.ID, i.Desired, replicas), budget, timing)
+	goal, err := rolloutGoal(taskMatch{serviceID: live.ID, generation: i.Generation}, i.Desired, i.Before, false)
 	if err != nil {
 		return withRole(err, i.Role)
 	}
-	if isGlobalSpec(i.Desired) {
-		verifyCtx, stop := withRolloutCutoff(ctx, deadline)
-		defer stop()
-		return j.MarkStep(verifyCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...)
+	watch := newRolloutWatch(goal, budget, timing)
+	deadline, err := watch.wait(ctx, e)
+	if err != nil {
+		return withRole(err, i.Role)
 	}
-	// Add each duration separately so a long configured drain cannot overflow when the grace is added.
-	drainCtx, stopDrain := context.WithDeadline(ctx, time.Now().Add(timing.drain).Add(rolloutVerificationGrace))
-	defer stopDrain()
-	if !isGlobalSpec(i.Desired) && updateHasTasks(i.Before) {
-		if err = waitUpdate(drainCtx, e, i.Name, i.ServiceID); err != nil {
-			return err
-		}
-	}
-	if err = waitDrain(drainCtx, e, live.ID, i.Generation); err != nil {
-		return err
-	}
-	return j.MarkStep(drainCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...)
+	return markRoleVerified(ctx, j, op, i, receipt, timing, watch, deadline)
 }
 
-// globalComplete is the completion predicate for one fresh observation of a global service.
-func globalComplete(desired, healthy int, drained bool) bool {
-	return desired > 0 && healthy == desired && drained
+// markRoleVerified records the verified receipt and ready milestone only while both the caller's context and the
+// verification deadline remain live.
+func markRoleVerified(ctx context.Context, j journal, op string, i state.Intent, receipt json.RawMessage, timing rolloutTiming, watch *rolloutWatch, deadline time.Time) error {
+	verifyCtx, stopVerification := withRolloutCutoff(ctx, deadline)
+	defer stopVerification()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if verifyCtx.Err() != nil {
+		return withRole(watch.expired(), i.Role)
+	}
+	return j.MarkStep(verifyCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...)
 }
 
 // taskEnded reports whether a task's observed state is final, as Swarm's managers report it.
@@ -821,106 +596,8 @@ func taskEnded(state string) bool {
 	return false
 }
 
-func tasksDrained(tasks []engine.ServiceTask, id string, current func(engine.ServiceTask) bool) bool {
-	for _, t := range tasks {
-		if t.ServiceID != id || current(t) {
-			continue
-		}
-		if !taskEnded(t.State) {
-			return false
-		}
-	}
-	return true
-}
-
-// surplusDrained reports whether at most replicas tasks of service id have not ended.
-func surplusDrained(tasks []engine.ServiceTask, id string, replicas int) bool {
-	active := 0
-	for _, t := range tasks {
-		if t.ServiceID == id && !taskEnded(t.State) {
-			active++
-		}
-	}
-	return active <= replicas
-}
-
-// scaleSettled judges ONE task listing. ready reports whether at least replicas slots hold a task of match that is
-// ready by TaskReady; drained reports surplusDrained(tasks, match.serviceID, replicas); next is the earliest instant
-// an unready task matures, as readySlots returns it. It never calls ServiceTasks.
-func scaleSettled(ctx context.Context, e healthReader, tasks []engine.ServiceTask, match taskMatch, replicas int, uptime time.Duration, now time.Time) (ready, drained bool, next time.Time) {
-	slots, next := readySlots(ctx, e, tasks, match, uptime, now)
-	return len(slots) >= replicas, surplusDrained(tasks, match.serviceID, replicas), next
-}
-
-// errSurplusRunning reports that the last listing a scale wait read had its replicas healthy and still had surplus.
+// errSurplusRunning distinguishes count-only surplus expiry from replacement drain expiry.
 var errSurplusRunning = errors.New("service drain deadline exceeded")
-
-// waitScaleSettled polls until one listing is both ready and drained. Each poll makes one ServiceTasks call and
-// passes that slice to scaleSettled. A failed listing is not settled; the wait polls again. When ctx ends it returns
-// errSurplusRunning if the last listing it read was ready and not drained, and otherwise an error with the text
-// "service health deadline exceeded".
-func waitScaleSettled(ctx context.Context, e healthReader, match taskMatch, replicas int, uptime time.Duration) error {
-	pace := newPacer(e, serviceEvents(match.serviceID))
-	defer pace.close()
-	expired := errServiceHealthDeadline
-	lastReadyUndrained := false
-	finish := func() error {
-		if lastReadyUndrained {
-			return errSurplusRunning
-		}
-		return expired
-	}
-	for {
-		if ctx.Err() != nil {
-			return finish()
-		}
-		pollStarted := time.Now()
-		tasks, err := e.ServiceTasks(ctx, match.serviceID)
-		if ctx.Err() != nil {
-			return finish()
-		}
-		var next time.Time
-		if err == nil {
-			ready, drained, eligible := scaleSettled(ctx, e, tasks, match, replicas, uptime, pollStarted)
-			if ctx.Err() != nil {
-				return finish()
-			}
-			if ready && drained {
-				return nil
-			}
-			lastReadyUndrained = ready && !drained
-			if !ready {
-				next = eligible
-			}
-		} else {
-			lastReadyUndrained = false
-		}
-		if !pace.waitUntil(ctx, next) {
-			return finish()
-		}
-	}
-}
-
-func waitDrain(ctx context.Context, e healthReader, id, generation string) error {
-	pace := newPacer(e, serviceEvents(id))
-	defer pace.close()
-	for {
-		tasks, err := e.ServiceTasks(ctx, id)
-		if err != nil {
-			return errors.New("task inspection failed")
-		}
-		if ctx.Err() != nil {
-			return errServiceDrainDeadline
-		}
-		match := taskMatch{serviceID: id, generation: generation}
-		if tasksDrained(tasks, id, match.matches) {
-			return nil
-		}
-		if !pace.wait(ctx) {
-			return errServiceDrainDeadline
-		}
-	}
-}
 
 // emptyInherited reports whether an inherited container setting holds nothing: null, false, zero, an empty string, list or
 // object, or an object whose fields are all such. It is the rule sameSpec uses, because Docker stores the settings it does
@@ -998,29 +675,6 @@ func validateInheritedRuntime(raw json.RawMessage) error {
 	return nil
 }
 
-func waitUpdate(ctx context.Context, e serviceMutator, name, id string) error {
-	pace := newPacer(e, serviceEvents(id))
-	defer pace.close()
-	for {
-		live, err := e.InspectService(ctx, name)
-		if err != nil || live.ID != id {
-			return errUpdateStatus
-		}
-		if ctx.Err() != nil {
-			return errUpdateDeadline
-		}
-		switch live.UpdateStatus.State {
-		case "completed":
-			return nil
-		case "rollback_started", "rollback_paused", "rollback_completed", "paused":
-			return errNativeUpdateIncomplete
-		}
-		if !pace.wait(ctx) {
-			return errUpdateDeadline
-		}
-	}
-}
-
 // updateHasTasks reports whether the spec an update replaces ran any replicas. Swarm reports an update's status only
 // for running tasks it replaces, so an update of a service stopped at zero replicas never reports "completed": it has
 // no update to wait for. A spec that cannot be read keeps the wait, the safe default.
@@ -1033,71 +687,4 @@ func updateHasTasks(before json.RawMessage) bool {
 		return true
 	}
 	return n != 0
-}
-
-func healthyImageOnce(ctx context.Context, e healthReader, id, image string, replicas int) error {
-	return healthyImageOnceTarget(ctx, e, id, image, replicatedTarget(replicas))
-}
-
-func healthyImageOnceTarget(ctx context.Context, e healthReader, id, image string, target rolloutTarget) error {
-	want, err := target.count(ctx)
-	if err != nil {
-		return err
-	}
-	tasks, err := e.ServiceTasks(ctx, id)
-	if err != nil {
-		return errors.New("task inspection failed")
-	}
-	now := time.Now()
-	ready := 0
-	if target.global {
-		nodes := map[string]bool{}
-		for _, t := range tasks {
-			if t.ServiceID == id && t.Image == image {
-				if ok, _ := taskReady(ctx, e, t, true, 0, now); ok {
-					nodes[t.NodeID] = true
-				}
-			}
-		}
-		ready = len(nodes)
-	} else {
-		slots := map[uint64]bool{}
-		for _, t := range tasks {
-			if t.ServiceID == id && t.Image == image {
-				if ok, _ := taskReady(ctx, e, t, false, 0, now); ok {
-					slots[t.Slot] = true
-				}
-			}
-		}
-		ready = len(slots)
-	}
-	covered := ready >= want
-	if target.global {
-		covered = globalComplete(want, ready, tasksDrained(tasks, id, func(t engine.ServiceTask) bool { return t.Image == image }))
-	}
-	if !covered {
-		return errors.New("predecessor image is not healthy")
-	}
-	return nil
-}
-
-func waitImageHealthyTarget(ctx context.Context, e healthReader, id, image string, target rolloutTarget) error {
-	pace := newPacer(e, serviceEvents(id))
-	defer pace.close()
-	for {
-		err := healthyImageOnceTarget(ctx, e, id, image, target)
-		if err == nil {
-			return nil
-		}
-		if terminalTargetError(err) {
-			return err
-		}
-		if !pace.wait(ctx) {
-			return errors.New("predecessor health deadline exceeded")
-		}
-	}
-}
-
-func terminalTargetError(err error) bool {
-	return errors.Is(err, errUnsupportedServiceMode) || errors.Is(err, errServiceIdentityChanged) || errors.Is(err, errVerifiedServiceChanged)
 }

@@ -208,7 +208,7 @@ func TestCompensationAllowsAllTouchedCommandHealthRoles(t *testing.T) {
 			if err != nil || !sameSpec(live.Spec, before[b.Role]) {
 				t.Fatalf("%s predecessor spec not restored: %v", b.Role, err)
 			}
-			if err := healthyOnce(ctx, f, b.ServiceID, old.ID, *prior.Apps["web"].Roles[b.Role].Replicas, 0); err != nil {
+			if err := convergenceError(newRolloutWatch(replicaGoal(t, b.ServiceID, old.ID, *prior.Apps["web"].Roles[b.Role].Replicas), startBudget{uptime: 0}, rolloutTiming{}).Converge(ctx, replicaReader(f, b.ServiceID, old.ID, *prior.Apps["web"].Roles[b.Role].Replicas)).state); err != nil {
 				t.Fatalf("%s predecessor not healthy: %v", b.Role, err)
 			}
 		}

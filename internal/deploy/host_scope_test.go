@@ -44,6 +44,61 @@ func (l *scopeList) count() int {
 type listedFinal struct {
 	*finalCheckEngine
 	*scopeList
+	listsBeforeRollout int
+	serviceID          string
+	pollMu             sync.Mutex
+	polls              []scopePoll
+}
+
+type scopePoll struct {
+	final bool
+	nodes int
+}
+
+func (l *listedFinal) CreateService(ctx context.Context, spec json.RawMessage, auth *engine.RegistryAuth) (string, error) {
+	l.listsBeforeRollout = l.count()
+	id, err := l.finalCheckEngine.CreateService(ctx, spec, auth)
+	l.serviceID = id
+	return id, err
+}
+
+func (l *listedFinal) InspectService(ctx context.Context, ref string) (engine.ServiceSnapshot, error) {
+	if ref == l.serviceID && ref != "" {
+		final := false
+		if op, err := l.store.Active(ctx); err == nil {
+			if intents, err := l.store.Intents(ctx, op.ID); err == nil {
+				for _, i := range intents {
+					var receipt struct{ ID string }
+					if i.Phase == "verified" && json.Unmarshal(i.Receipt, &receipt) == nil && receipt.ID == ref {
+						final = true
+					}
+				}
+			}
+		}
+		l.pollMu.Lock()
+		l.polls = append(l.polls, scopePoll{final: final})
+		l.pollMu.Unlock()
+	}
+	return l.finalCheckEngine.InspectService(ctx, ref)
+}
+
+func (l *listedFinal) Nodes(ctx context.Context) ([]engine.Node, error) {
+	l.pollMu.Lock()
+	if len(l.polls) > 0 {
+		l.polls[len(l.polls)-1].nodes++
+	}
+	l.pollMu.Unlock()
+	return l.scopeList.Nodes(ctx)
+}
+
+func (l *listedFinal) ServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
+	tasks, err := l.finalCheckEngine.ServiceTasks(ctx, id)
+	for i := range tasks {
+		if tasks[i].NodeID == "" {
+			tasks[i].NodeID = scopeNodeA
+		}
+	}
+	return tasks, err
 }
 
 // listedRevert is a revertFake in the scope nodes' cluster.
@@ -84,11 +139,11 @@ func (s *countedServers) count(server string) int {
 	return s.lookups[server]
 }
 
-// One deploy is one view of the cluster (F5): its placement check, its migration's version, apply and final version
-// commands, all placed by the app's labels on b, read the node list once and look b's Host up once.
+// Placement and migration share one cluster view and one lookup of b's Host (F5). Each rollout poll and the
+// separate final receipt-ID poll consume exactly one fresh node view for their health probes.
 func TestADeployReadsTheClusterOnce(t *testing.T) {
 	c, s, f := finalFixture(t, "", 1)
-	e := &listedFinal{f, &scopeList{}}
+	e := &listedFinal{finalCheckEngine: f, scopeList: &scopeList{}}
 	hs := &countedServers{h: f, lookups: map[string]int{}}
 	c.Engine, c.Hosts = e, hs
 	m := budgetManifest()
@@ -103,8 +158,24 @@ func TestADeployReadsTheClusterOnce(t *testing.T) {
 	if op := finalDeploy(t, c, s, "scoped", "b", m); op.State != "succeeded" || op.SchemaBefore != "v1" || op.SchemaAfter != "v2" {
 		t.Fatalf("deploy %s %q, schema %q -> %q", op.State, op.Err, op.SchemaBefore, op.SchemaAfter)
 	}
-	if lists, lookups := e.count(), hs.count("b"); lists != 1 || lookups != 1 {
-		t.Fatalf("node lists %d, lookups of b %d, want 1 and 1", lists, lookups)
+	if e.listsBeforeRollout != 1 || hs.count("b") != 1 {
+		t.Fatalf("placement+migration node lists %d, lookups of b %d, want 1 and 1", e.listsBeforeRollout, hs.count("b"))
+	}
+	e.pollMu.Lock()
+	defer e.pollMu.Unlock()
+	rollout, final := 0, 0
+	for n, poll := range e.polls {
+		if poll.nodes != 1 {
+			t.Errorf("poll %d (final=%t) node lists %d, want 1", n+1, poll.final, poll.nodes)
+		}
+		if poll.final {
+			final++
+		} else {
+			rollout++
+		}
+	}
+	if rollout == 0 || final != 1 {
+		t.Fatalf("rollout polls %d, final polls %d, want at least 1 and exactly 1", rollout, final)
 	}
 }
 

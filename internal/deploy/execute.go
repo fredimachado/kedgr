@@ -544,79 +544,83 @@ func (c *Controller) restoreBeforeSpec(ctx context.Context, app string, i state.
 	return nil
 }
 
+func restoredGoal(i state.Intent) (serviceGoal, error) {
+	var before struct {
+		TaskTemplate struct {
+			ContainerSpec struct {
+				Image  string
+				Labels map[string]string
+			}
+		}
+	}
+	if json.Unmarshal(i.Before, &before) != nil {
+		return serviceGoal{}, errors.New("prior service health unavailable")
+	}
+	if !isGlobalSpec(i.Before) {
+		if _, err := replicatedDesiredTasks(i.Before); err != nil {
+			return serviceGoal{}, errors.New("prior service health unavailable")
+		}
+	}
+	generation := specGeneration(i.Before)
+	countOnly := !isGlobalSpec(i.Before) && sameTaskTemplate(i.Before, i.Desired)
+	if countOnly && generation == "" {
+		return serviceGoal{}, errors.New("prior service health unavailable")
+	}
+	var match candidate = taskMatch{serviceID: i.ServiceID, generation: generation}
+	if generation == "" {
+		image := before.TaskTemplate.ContainerSpec.Image
+		ref, err := reference.ParseNormalizedNamed(image)
+		if err != nil {
+			return serviceGoal{}, errors.New("prior image identity unavailable")
+		}
+		if _, ok := ref.(reference.Canonical); !ok {
+			return serviceGoal{}, errors.New("prior image is not pinned")
+		}
+		match = predecessorImage{id: i.ServiceID, image: image}
+	}
+	return rolloutGoal(match, i.Before, nil, countOnly)
+}
+
+func (c *Controller) restoredStartBudget(ctx context.Context, app string, i state.Intent) (startBudget, error) {
+	if !isGlobalSpec(i.Before) && sameTaskTemplate(i.Before, i.Desired) {
+		return startBudget{uptime: i.Uptime}, nil
+	}
+	if specGeneration(i.Before) == "" {
+		return startBudget{}, nil
+	}
+	rel, err := c.Store.Applied(ctx, app)
+	if err != nil {
+		return startBudget{}, errors.New("applied release unavailable")
+	}
+	var m manifest.Manifest
+	if json.Unmarshal(rel.Manifest, &m) != nil {
+		return startBudget{}, errors.New("applied manifest unavailable")
+	}
+	role, ok := m.Apps[app].Roles[i.Role]
+	if !ok {
+		return startBudget{}, errors.New("prior role unavailable")
+	}
+	uptime, err := retainedUptime(role.Health, i.Before)
+	if err != nil {
+		return startBudget{}, err
+	}
+	return startBudget{uptime: uptime}, nil
+}
+
 func (c *Controller) restoreUpdate(ctx context.Context, app string, i state.Intent) error {
 	if err := c.restoreBeforeSpec(ctx, app, i); err != nil {
 		return err
 	}
-	if !isGlobalSpec(i.Before) && sameTaskTemplate(i.Before, i.Desired) {
-		return c.waitCountRestored(ctx, i)
-	}
-	var before struct {
-		TaskTemplate struct {
-			ContainerSpec struct {
-				Labels map[string]string
-				Image  string
-			}
-		}
-	}
-	var desired int
-	if json.Unmarshal(i.Before, &before) != nil {
-		return errors.New("prior service health unavailable")
-	}
-	if !isGlobalSpec(i.Before) {
-		var err error
-		if desired, err = replicatedDesiredTasks(i.Before); err != nil {
-			return errors.New("prior service health unavailable")
-		}
-	}
-	generation := before.TaskTemplate.ContainerSpec.Labels["kedgr.operation"]
-	if generation == "" {
-		ref, err := reference.ParseNormalizedNamed(before.TaskTemplate.ContainerSpec.Image)
-		if err != nil {
-			return errors.New("prior image identity unavailable")
-		}
-		if _, ok := ref.(reference.Canonical); !ok {
-			return errors.New("prior image is not pinned")
-		}
-		err = waitImageHealthyTarget(ctx, c.rollout(), i.ServiceID, before.TaskTemplate.ContainerSpec.Image, targetForSpec(c.rollout(), i.ServiceID, i.Before, desired))
-		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return &compensationStepError{step: compensationStepHealth}
-		}
-		return err
-	}
-	rel, err := c.Store.Applied(ctx, app)
-	if err != nil {
-		return errors.New("applied release unavailable")
-	}
-	var m manifest.Manifest
-	if json.Unmarshal(rel.Manifest, &m) != nil {
-		return errors.New("applied manifest unavailable")
-	}
-	role, ok := m.Apps[app].Roles[i.Role]
-	if !ok {
-		return errors.New("prior role unavailable")
-	}
-	uptime, err := retainedUptime(role.Health, i.Before)
+	goal, err := restoredGoal(i)
 	if err != nil {
 		return err
 	}
-	// Restoring is not a rollout of a new version: it has no attempt limit.
-	_, err = waitHealthyTarget(ctx, c.rollout(), taskMatch{serviceID: i.ServiceID, generation: generation}, targetForSpec(c.rollout(), i.ServiceID, i.Before, desired), startBudget{uptime: uptime}, rolloutTiming{})
-	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return &compensationStepError{step: compensationStepHealth}
+	budget, err := c.restoredStartBudget(ctx, app, i)
+	if err != nil {
+		return err
 	}
-	return err
-}
-
-// waitCountRestored waits until the service has converged to the replica count of i.Before.
-func (c *Controller) waitCountRestored(ctx context.Context, i state.Intent) error {
-	count, err := replicatedDesiredTasks(i.Before)
-	generation := specGeneration(i.Before)
-	if err != nil || generation == "" {
-		return errors.New("prior service health unavailable")
-	}
-	match := taskMatch{serviceID: i.ServiceID, generation: generation}
-	err = waitScaleSettled(ctx, c.rollout(), match, count, i.Uptime)
+	// Observed goals have no forward drain cutoff; the bounded parent owns the entire restore deadline.
+	_, err = newRolloutWatch(goal, budget, rolloutTiming{}).wait(ctx, c.rollout())
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return &compensationStepError{step: compensationStepHealth}
 	}

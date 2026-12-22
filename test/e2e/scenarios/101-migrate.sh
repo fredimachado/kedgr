@@ -10,6 +10,7 @@ set -euo pipefail
 . "$RUN/digests.env"
 umask 077
 
+migrate_build_home=$HOME
 TWO_SERVERS_NAME="migrate"
 . "$(dirname "$0")/../two-servers.sh"
 # two-servers.sh already isolates HOME; run.sh looks for this line in every scenario that runs setup.
@@ -267,6 +268,18 @@ read_web "$cfg" move-secret.sha256 > "$private/served-secret.sha256"
 cmp -s "$private/expected-secret.sha256" "$private/served-secret.sha256" || die "A served another secret digest"
 pass "A serves both apps with their seeds and the secret"
 
+# The old-code proof can run only the new phase after the same isolated setup and seeded apps.
+# Normal 101 runs still execute every existing part, including the post-seal interruption below.
+if [ "${E2E_MIGRATE_PRESEAL_ONLY:-0}" = 1 ]; then
+  . "$(dirname "$0")/../rollout-pause.sh"
+  . "$(dirname "$0")/../migrate-preseal.sh"
+  prove_preseal_pause
+  migrate preseal-finish --host "ops@$server_b" --listen "$ip_b:7710"
+  [ "$code" -eq 0 ] || die "restored pre-seal migration did not finish"
+  pass "restored pre-seal migration finishes"
+  finish
+  exit 0
+fi
 # 2. notes:stable now names another image: a move must start notes from the digest A runs.
 notes_v2=$(push_notes "$WEB_V2_DIGEST")
 [ -n "$notes_v2" ] && [ "$notes_v2" != "$notes_v1" ] || die "could not push notes v2"
@@ -518,10 +531,13 @@ inside "$server_a" docker node update --label-rm tier "$node_a" >/dev/null </dev
 rm -f "$MAN/kedgr.$ENVN.yml"
 pass "an app with placement.labels B's node lacks stops the dry run and the move at decide, and dropping them unblocks the dry run"
 
-# 5. The move.
+# 5. Pre-seal refusal is a separate controlled fixture phase; step 9 remains the post-seal recovery test.
+. "$(dirname "$0")/../rollout-pause.sh"
+. "$(dirname "$0")/../migrate-preseal.sh"
+prove_preseal_pause
 migrate move --host "ops@$server_b" --listen "$ip_b:7710"
 [ "$code" -eq 0 ] || die "the move exited $code: $(jq -c '[.steps[] | select(.status == "failed")]' "$private/move.json")"
-grep -Fq "replaced a stopped copy of an earlier attempt" "$private/move.json" || die "B's install did not replace the earlier copy"
+grep -Fq "replaced a stopped copy of an earlier attempt" "$private/preseal.json" || die "B's install did not replace the earlier copy"
 [ "$(messages move | grep -Fx -- "$stateful_line")" = "$stateful_line" ] || die "the move does not print the stateful drift guidance"
 [ "$(entry_url)" = "http://$ip_b:7710" ] || die "the CLI configuration does not name B"
 cli doctor >/dev/null || die "the CLI cannot use B with its token"

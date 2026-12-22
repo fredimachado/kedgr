@@ -94,7 +94,22 @@ func (e *everyServerRoleEngine) ServiceTasks(ctx context.Context, id string) ([]
 		return nil, err
 	}
 	if !isGlobalSpec(snap.Spec) {
-		return e.loggedEngine.ServiceTasks(ctx, id)
+		tasks, err := e.loggedEngine.ServiceTasks(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		e.mu.Lock()
+		defaultNode := ""
+		if len(e.nodes) > 0 {
+			defaultNode = e.nodes[0].ID
+		}
+		e.mu.Unlock()
+		for i := range tasks {
+			if tasks[i].NodeID == "" {
+				tasks[i].NodeID = defaultNode
+			}
+		}
+		return tasks, nil
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()

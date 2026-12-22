@@ -283,7 +283,13 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 					d.outcome = failedAt(stepDeployPriorPin, reason.Fixed(reason.PriorImageNotPinned))
 					return false
 				}
-				if healthyImageOnceTarget(ctx, c.rollout(), live.ID, previous.TaskTemplate.ContainerSpec.Image, targetForSpec(c.rollout(), live.ID, live.Spec, priorDesired)) != nil {
+				goal, err := observedGoal(predecessorImage{id: live.ID, image: previous.TaskTemplate.ContainerSpec.Image}, live.Spec)
+				if err != nil {
+					d.outcome = failedAt(stepDeployPriorHealth, reason.Fixed(reason.PriorServiceHealthUnverified))
+					return false
+				}
+				observation := newRolloutWatch(goal, startBudget{}, rolloutTiming{}).Converge(ctx, c.rollout())
+				if _, ok := observation.state.(settled); !ok {
 					d.outcome = failedAt(stepDeployPriorHealth, reason.Fixed(reason.PriorServiceHealthUnverified))
 					return false
 				}
