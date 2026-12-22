@@ -34,6 +34,8 @@ type runtimeConvergeFake struct {
 	updateStatus  engine.UpdateStatus
 	tasks         []engine.ServiceTask
 	health        map[string]string
+	listingIDs    [][]string
+	healthReads   []string
 	healthErr     error
 	writes        int
 	mutated       bool
@@ -120,21 +122,30 @@ func (f *runtimeConvergeFake) ServiceTasks(ctx context.Context, id string) ([]en
 		out[i] = task
 	}
 	f.mu.Unlock()
+	var err error
 	if hook != nil {
-		return hook(ctx, mutated)
+		out, err = hook(ctx, mutated)
 	}
-	return out, nil
+	if err == nil {
+		ids := make([]string, len(out))
+		for i, task := range out {
+			ids[i] = task.ID
+		}
+		f.mu.Lock()
+		f.listingIDs = append(f.listingIDs, ids)
+		f.mu.Unlock()
+	}
+	return out, err
 }
 
-func (f *runtimeConvergeFake) TaskHealth(_ context.Context, t engine.ServiceTask) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.health[t.ContainerID], f.healthErr
+func (f *runtimeConvergeFake) TaskHealth(ctx context.Context, t engine.ServiceTask) (string, error) {
+	return f.InspectContainerHealth(ctx, t.ContainerID)
 }
 
 func (f *runtimeConvergeFake) InspectContainerHealth(ctx context.Context, id string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.healthReads = append(f.healthReads, id)
 	return f.health[id], f.healthErr
 }
 
@@ -686,10 +697,17 @@ func TestCountOnlyScaleConvergesAgainstRetainedGeneration(t *testing.T) {
 			from, to     int
 			updateStatus engine.UpdateStatus
 			afterTasks   func(gen string) []engine.ServiceTask
+			wantListed   []string
+			wantProbed   []string
+			wantState    string
+			keptUnready  bool
 		}{
 			{
-				name: "scale up 1 to 2 without native status",
-				from: 1, to: 2,
+				name:       "scale up 1 to 2 without native status",
+				wantListed: []string{"task-kept", "task-added"},
+				wantProbed: []string{"c-task-added", "c-task-kept"},
+				wantState:  "succeeded",
+				from:       1, to: 2,
 				updateStatus: engine.UpdateStatus{},
 				afterTasks: func(gen string) []engine.ServiceTask {
 					return []engine.ServiceTask{
@@ -699,8 +717,11 @@ func TestCountOnlyScaleConvergesAgainstRetainedGeneration(t *testing.T) {
 				},
 			},
 			{
-				name: "scale down 2 to 1 without native status",
-				from: 2, to: 1,
+				name:       "scale down 2 to 1 without native status",
+				wantListed: []string{"task-kept", "task-removed"},
+				wantProbed: []string{"c-task-kept"},
+				wantState:  "succeeded",
+				from:       2, to: 1,
 				updateStatus: engine.UpdateStatus{},
 				afterTasks: func(gen string) []engine.ServiceTask {
 					return []engine.ServiceTask{
@@ -710,8 +731,11 @@ func TestCountOnlyScaleConvergesAgainstRetainedGeneration(t *testing.T) {
 				},
 			},
 			{
-				name: "scale to zero without native status",
-				from: 2, to: 0,
+				name:       "scale to zero without native status",
+				wantListed: []string{"task-1", "task-2"},
+				wantProbed: []string{},
+				wantState:  "succeeded",
+				from:       2, to: 0,
 				updateStatus: engine.UpdateStatus{},
 				afterTasks: func(gen string) []engine.ServiceTask {
 					return []engine.ServiceTask{
@@ -721,13 +745,44 @@ func TestCountOnlyScaleConvergesAgainstRetainedGeneration(t *testing.T) {
 				},
 			},
 			{
-				name: "scale up accepts historical rollback_completed",
-				from: 1, to: 2,
+				name:       "scale up accepts historical rollback_completed",
+				wantListed: []string{"task-kept", "task-added"},
+				wantProbed: []string{"c-task-added", "c-task-kept"},
+				wantState:  "succeeded",
+				from:       1, to: 2,
 				updateStatus: engine.UpdateStatus{State: "rollback_completed"},
 				afterTasks: func(gen string) []engine.ServiceTask {
 					return []engine.ServiceTask{
 						convergeTask("task-kept", "svc-1", gen, "running", "running", 1, "n1"),
 						convergeTask("task-added", "svc-1", gen, "running", "running", 2, "n1"),
+					}
+				},
+			},
+			{
+				name: "healthy other generation cannot replace unready retained task",
+				from: 2, to: 1,
+				wantListed:  []string{"task-kept", "task-foreign"},
+				wantProbed:  []string{"c-task-kept"},
+				wantState:   "recovery_required",
+				keptUnready: true,
+				afterTasks: func(gen string) []engine.ServiceTask {
+					return []engine.ServiceTask{
+						convergeTask("task-kept", "svc-1", gen, "running", "running", 1, "n1"),
+						convergeTask("task-foreign", "svc-1", "another-generation", "running", "running", 2, "n1"),
+					}
+				},
+			},
+			{
+				name: "retired task cannot replace unready retained task",
+				from: 2, to: 1,
+				wantListed:  []string{"task-kept", "task-removed"},
+				wantProbed:  []string{"c-task-kept"},
+				wantState:   "recovery_required",
+				keptUnready: true,
+				afterTasks: func(gen string) []engine.ServiceTask {
+					return []engine.ServiceTask{
+						convergeTask("task-kept", "svc-1", gen, "running", "running", 1, "n1"),
+						convergeTask("task-removed", "svc-1", gen, "remove", "shutdown", 2, "n1"),
 					}
 				},
 			},
@@ -770,6 +825,11 @@ func TestCountOnlyScaleConvergesAgainstRetainedGeneration(t *testing.T) {
 						f.tasks = tc.afterTasks(prev.ID)
 						f.health["c-task-kept"] = "healthy"
 						f.health["c-task-added"] = "healthy"
+						f.health["c-task-foreign"] = "healthy"
+						f.health["c-task-removed"] = "healthy"
+						if tc.keptUnready {
+							f.health["c-task-kept"] = "starting"
+						}
 						return nil
 					}
 					c := &Controller{Store: s, Engine: f, Hosts: hostOf(f), Environment: "test"}
@@ -779,8 +839,11 @@ func TestCountOnlyScaleConvergesAgainstRetainedGeneration(t *testing.T) {
 						App:      "web",
 						Replicas: &to,
 					}})
-					if out.State != "succeeded" {
-						t.Fatalf("%s = state:%q cat:%q, want succeeded", tc.name, out.State, out.Public.Category().Text())
+					if out.State != tc.wantState {
+						t.Fatalf("%s = state:%q cat:%q, want %s", tc.name, out.State, out.Public.Category().Text(), tc.wantState)
+					}
+					if tc.keptUnready && out.Public.Category().Code() != reason.ServiceHealthRecovery {
+						t.Fatalf("unready retained task category = %q, want %q", out.Public.Category().Code(), reason.ServiceHealthRecovery)
 					}
 					if f.writes != 1 {
 						t.Fatalf("writes = %d, want 1", f.writes)
@@ -788,14 +851,19 @@ func TestCountOnlyScaleConvergesAgainstRetainedGeneration(t *testing.T) {
 					if !sameTaskTemplate(beforeSpec, f.spec) || specGeneration(f.spec) != prev.ID {
 						t.Fatal("count-only write replaced the retained task template or generation")
 					}
-					wantTasks := tc.afterTasks(prev.ID)
-					if len(f.tasks) != len(wantTasks) {
-						t.Fatalf("task identities changed: got %d tasks, want %d", len(f.tasks), len(wantTasks))
+					if len(f.listingIDs) == 0 {
+						t.Fatal("operation consumed no task listing")
 					}
-					for n, task := range f.tasks {
-						if task.ID != wantTasks[n].ID || task.Labels["kedgr.operation"] != prev.ID {
-							t.Fatalf("task %d = %s generation %s, want retained identity %s generation %s", n, task.ID, task.Labels["kedgr.operation"], wantTasks[n].ID, prev.ID)
+					for _, ids := range f.listingIDs {
+						if !slices.Equal(ids, tc.wantListed) {
+							t.Fatalf("consumed task listing = %v, want %v", ids, tc.wantListed)
 						}
+					}
+					probed := slices.Clone(f.healthReads)
+					slices.Sort(probed)
+					probed = slices.Compact(probed)
+					if !slices.Equal(probed, tc.wantProbed) {
+						t.Fatalf("health inspected containers = %v, want %v (exclude retired and other-generation tasks)", probed, tc.wantProbed)
 					}
 					var written struct {
 						Labels map[string]string
@@ -804,8 +872,12 @@ func TestCountOnlyScaleConvergesAgainstRetainedGeneration(t *testing.T) {
 						t.Fatalf("service label kedgr.operation = %q, want %q", written.Labels["kedgr.operation"], op.ID)
 					}
 					intents, err := s.Intents(ctx, op.ID)
-					if err != nil || len(intents) != 1 || intents[0].Phase != "verified" {
-						t.Fatalf("intents = %+v, err=%v; want verified", intents, err)
+					wantPhase := "verified"
+					if tc.keptUnready {
+						wantPhase = "issued"
+					}
+					if err != nil || len(intents) != 1 || intents[0].Phase != wantPhase {
+						t.Fatalf("intents = %+v, err=%v; want %s", intents, err, wantPhase)
 					}
 				})
 			})
