@@ -96,6 +96,41 @@ func TestIngressStatusGetsStatusEndpoint(t *testing.T) {
 	}
 }
 
+// A connector whose health could not be read is a problem line beside the rest of the status, and does not fail the command.
+func TestIngressStatusPrintsUncheckedConnector(t *testing.T) {
+	const problem = "role connector: the health of some connector replicas could not be checked"
+	const body = `{"configured":true,"tunnel":{"name":"tun","id":"id","status":"healthy","connections":2},"cloudflare":"available",` +
+		`"connector":[{"role":"connector","service":"svc","running":1,"desired":2}],` +
+		`"routes":[{"hostname":"api.example.com","app":"api","role":"web","target":"http://api:80","dns":"managed"}],` +
+		`"problems":["` + problem + `"],"access_session":"168h","global_session":"24h","global_session_shorter":true}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }))
+	defer server.Close()
+	cfg := ingressCLIConfig(t, server.URL)
+	var out, errs bytes.Buffer
+	if code := Run([]string{"ingress", "status", "-e", "dev", "--config", cfg}, &out, &errs); code != 0 {
+		t.Fatalf("exit %d: %s", code, errs.String())
+	}
+	for _, line := range []string{"problems: \n  - " + problem + "\n", "running: 1\n", "desired: 2\n", "hostname: api.example.com\n", "Global login lasts 24h."} {
+		if !strings.Contains(out.String(), line) {
+			t.Errorf("text lacks %q:\n%s", line, out.String())
+		}
+	}
+	out.Reset()
+	if code := Run([]string{"ingress", "status", "-e", "dev", "--config", cfg, "--json"}, &out, &errs); code != 0 {
+		t.Fatalf("json exit %d: %s", code, errs.String())
+	}
+	var got, want any
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("json %q: %v", out.String(), err)
+	}
+	if err := json.Unmarshal([]byte(body), &want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("json %s, want the agent's %s", out.String(), body)
+	}
+}
+
 func TestIngressRejectsUnknownSubcommand(t *testing.T) {
 	cfg := ingressCLIConfig(t, "http://127.0.0.1:9")
 	for _, args := range [][]string{{"ingress", "bogus"}, {"ingress"}, {"ingress", "apply", "status"}} {
