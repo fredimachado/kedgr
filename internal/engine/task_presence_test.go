@@ -62,7 +62,7 @@ func TestObserveServiceTasksClassifiesActualState(t *testing.T) {
 		"new": "seen: t1", "allocated": "seen: t1", "pending": "seen: t1", "assigned": "seen: t1", "accepted": "seen: t1",
 		"preparing": "seen: t1", "ready": "seen: t1", "starting": "seen: t1", "running": "seen: t1",
 		"complete": "absent", "shutdown": "absent", "failed": "absent", "rejected": "seen: t1",
-		"orphaned": taskInventoryUnknown, "remove": taskInventoryUnknown, "": taskInventoryUnknown,
+		"orphaned": "seen: t1", "remove": taskInventoryUnknown, "": taskInventoryUnknown,
 		"Shutdown": taskInventoryUnknown, "RUNNING": taskInventoryUnknown, "stopped": taskInventoryUnknown,
 	}
 	for state, want := range states {
@@ -123,6 +123,8 @@ func TestObserveServiceTasksRequiresIdentity(t *testing.T) {
 		{"complete without a node", ServiceTask{ID: "t1", ServiceID: "svc1", State: "complete"}, taskInventoryUnknown},
 		{"failed without a node", ServiceTask{ID: "t1", ServiceID: "svc1", State: "failed"}, taskInventoryUnknown},
 		{"shutdown with a container but no node", ServiceTask{ID: "t1", ServiceID: "svc1", ContainerID: "c1", State: "shutdown"}, taskInventoryUnknown},
+		{"orphaned without a node", ServiceTask{ID: "t1", ServiceID: "svc1", ContainerID: "c1", State: "orphaned"}, taskInventoryUnknown},
+		{"orphaned without a container", ServiceTask{ID: "t1", ServiceID: "svc1", NodeID: "n1", State: "orphaned"}, "seen: t1"},
 		{"never assigned", ServiceTask{ID: "t1", ServiceID: "svc1", State: "shutdown", DesiredState: "shutdown"}, "absent"},
 	} {
 		if got := observeTasks(t, tc.task); got != tc.want {
@@ -140,6 +142,7 @@ func TestObserveServiceTasksRequiresCompleteRead(t *testing.T) {
 	running := ServiceTask{ID: "run", ServiceID: "svc1", NodeID: "n1", State: "running"}
 	stopped := ServiceTask{ID: "old", ServiceID: "svc1", NodeID: "n1", State: "failed"}
 	orphaned := ServiceTask{ID: "lost", ServiceID: "svc1", NodeID: "n2", State: "orphaned"}
+	inconclusive := ServiceTask{ID: "odd", ServiceID: "svc1", NodeID: "n2", State: "remove"}
 	for _, tc := range []struct {
 		name  string
 		tasks []ServiceTask
@@ -150,9 +153,11 @@ func TestObserveServiceTasksRequiresCompleteRead(t *testing.T) {
 		{"empty list", []ServiceTask{}, nil, "absent"},
 		{"stopped tasks only", []ServiceTask{stopped, stopped}, nil, "absent"},
 		{"running and stopped", []ServiceTask{stopped, running}, nil, "seen: run"},
-		{"running then inconclusive", []ServiceTask{running, orphaned}, nil, taskInventoryUnknown},
-		{"inconclusive then running", []ServiceTask{orphaned, running}, nil, taskInventoryUnknown},
-		{"stopped and inconclusive", []ServiceTask{stopped, orphaned}, nil, taskInventoryUnknown},
+		{"running and orphaned", []ServiceTask{running, orphaned}, nil, "seen: run,lost"},
+		{"stopped and orphaned", []ServiceTask{stopped, orphaned}, nil, "seen: lost"},
+		{"running then inconclusive", []ServiceTask{running, inconclusive}, nil, taskInventoryUnknown},
+		{"inconclusive then running", []ServiceTask{inconclusive, running}, nil, taskInventoryUnknown},
+		{"stopped and inconclusive", []ServiceTask{stopped, inconclusive}, nil, taskInventoryUnknown},
 		{"stopped tasks with an error", []ServiceTask{stopped}, errors.New("cut"), taskInventoryUnknown},
 		{"running tasks with an error", []ServiceTask{running}, errors.New("cut"), taskInventoryUnknown},
 		{"no tasks with an error", nil, errors.New("cut"), taskInventoryUnknown},
@@ -233,7 +238,7 @@ func TestObserveServiceTasksDoesNotExposeDockerErrors(t *testing.T) {
 		{"request error", 0, "", errors.New(private)},
 		{"refusal", http.StatusInternalServerError, `{"message":"` + private + `"}`, nil},
 		{"malformed list", http.StatusOK, `["` + private + `"]`, nil},
-		{"task error and message", http.StatusOK, `[{"ID":"t1","ServiceID":"svc1","NodeID":"n1","Status":{"State":"orphaned","Err":"` + private + `","Message":"` + private + `"}}]`, nil},
+		{"task error and message", http.StatusOK, `[{"ID":"t1","ServiceID":"svc1","NodeID":"n1","Status":{"State":"remove","Err":"` + private + `","Message":"` + private + `"}}]`, nil},
 		{"unrecognized state", http.StatusOK, `[{"ID":"t1","ServiceID":"svc1","NodeID":"n1","Status":{"State":"` + private + `"}}]`, nil},
 	} {
 		for name, source := range sources {

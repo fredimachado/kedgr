@@ -54,13 +54,15 @@ func TestTrivyTaskGapsRejectInconclusivePresence(t *testing.T) {
 		err   error
 		want  []trivy.Gap
 	}{
-		{"orphaned", []engine.ServiceTask{orphaned}, nil, inventory},
+		{"orphaned", []engine.ServiceTask{orphaned}, nil, nil},
+		{"running and orphaned", []engine.ServiceTask{running, orphaned}, nil, nil},
+		{"orphaned without a node", []engine.ServiceTask{running, {ID: "lost", ServiceID: "svc-web", State: "orphaned"}}, nil, inventory},
 		{"remove", []engine.ServiceTask{{ID: "t1", ServiceID: "svc-web", NodeID: "n1", State: "remove"}}, nil, inventory},
 		{"missing ID", []engine.ServiceTask{{ServiceID: "svc-web", NodeID: "n1", State: "running"}}, nil, inventory},
 		{"missing state", []engine.ServiceTask{{ID: "t1", ServiceID: "svc-web", NodeID: "n1"}}, nil, inventory},
 		{"running without a node", []engine.ServiceTask{{ID: "t1", ServiceID: "svc-web", State: "running"}}, nil, inventory},
 		{"partial read", []engine.ServiceTask{running}, errors.New("private-canary"), inventory},
-		{"running and inconclusive", []engine.ServiceTask{running, orphaned}, nil, inventory},
+		{"running and inconclusive", []engine.ServiceTask{running, {ID: "odd", ServiceID: "svc-web", NodeID: "n2", State: "remove"}}, nil, inventory},
 		{"unregistered node", []engine.ServiceTask{running, outside}, nil, []trivy.Gap{{Workload: shopWorkload("web"), NodeID: "n2", Reason: "unregistered swarm node"}}},
 		{"starting on an unregistered node", []engine.ServiceTask{running, {ID: "next", ServiceID: "svc-web", NodeID: "n2", State: "starting"}}, nil, nil},
 		{"running and never assigned", []engine.ServiceTask{running, {ID: "old", ServiceID: "svc-web", State: "shutdown"}}, nil, nil},
@@ -89,7 +91,8 @@ func TestCollectorTaskUnknownReachesWorkloadCheck(t *testing.T) {
 			want        string
 		}{
 			{"complete", "shutdown", nil, "ok"},
-			{"orphaned", "orphaned", nil, "unknown"},
+			{"orphaned", "orphaned", nil, "ok"},
+			{"remove", "remove", nil, "unknown"},
 			{"complete again", "shutdown", nil, "ok"},
 			{"partial read", "shutdown", errors.New("private-canary"), "unknown"},
 			{"recovered", "shutdown", nil, "ok"},
@@ -113,6 +116,89 @@ func TestCollectorTaskUnknownReachesWorkloadCheck(t *testing.T) {
 	})
 }
 
+// Removing a lost server from Swarm leaves its tasks orphaned beside their healthy replacements for several deploys.
+func TestOrphanedTaskKeepsHealthyCoverage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, cl, local := trivyTaskCoverageHost(t, true)
+		cl.mu.Lock()
+		cl.nodes = cl.nodes[:1]
+		cl.tasks["svc-web"] = []engine.ServiceTask{
+			{ID: "new", ServiceID: "svc-web", NodeID: local.nodeID, State: "running", DesiredState: "running"},
+			{ID: "old", ServiceID: "svc-web", NodeID: "node2bbbbbbbbbbbbbbbbbbbb", State: "orphaned", DesiredState: "shutdown"},
+		}
+		cl.mu.Unlock()
+		assertTrivyTaskCoverage(t, h, cl, "ok")
+		step := func(name string, scan bool, state string, complete bool) {
+			t.Helper()
+			if scan {
+				if err := trivy.WaitUntil(context.Background(), h.trivyCol.local.Snapshot().Next); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+			}
+			h.trivyCol.collect(context.Background())
+			a, _ := findAssessment(h.trivyCol.snapshot(), shopWorkload("web"))
+			if got := workloadCheck(t, h, "web"); got.State != state || a.Complete != complete || a.TaskReason != "" {
+				t.Errorf("%s: %s %q, complete %t, reason %q; want %s, complete %t", name, got.State, got.Detail, a.Complete, a.TaskReason, state, complete)
+			}
+		}
+		step("clean", false, monitor.OK, true)
+		h.trivyScanner.(*trivyFakeScanner).setFindings(trivyImgA, []trivy.Finding{trivyCritFinding})
+		step("critical finding", true, monitor.Critical, true)
+		local.mu.Lock()
+		local.containers = slices.DeleteFunc(local.containers, func(c engine.InventoryContainer) bool { return c.ID == "web" })
+		local.mu.Unlock()
+		local.setRunning("web2", trivyImgB, swarmLabels(scope.ID{Project: "shop", Environment: "prod"}, "api", "web", "svc-web", "shop-prod-api-web", "task-web2"))
+		step("new image awaiting scan", false, monitor.Critical, false)
+		step("new image scanned clean", true, monitor.OK, true)
+	})
+}
+
+// An orphaned task alone proves nothing about its image. A container that a registered server lists as running and that was
+// scanned clean is evidence of its own, so the check may then be OK, as it is with an empty task list.
+func TestOnlyOrphanedTaskNeedsAScannedContainer(t *testing.T) {
+	for _, tc := range []struct {
+		running       bool
+		state, detail string
+	}{
+		{false, monitor.Unknown, "coverage incomplete; awaiting scan"},
+		{true, monitor.OK, "0 critical, 0 high"},
+	} {
+		t.Run(fmt.Sprintf("running_container_%t", tc.running), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, cl, _ := trivyTaskCoverageHost(t, tc.running)
+				cl.mu.Lock()
+				cl.tasks["svc-web"] = []engine.ServiceTask{{ID: "old", ServiceID: "svc-web", NodeID: "removed", State: "orphaned", DesiredState: "shutdown"}}
+				cl.mu.Unlock()
+				assertTrivyTaskCoverage(t, h, cl, tc.state)
+				if got := workloadCheck(t, h, "web"); got.State != tc.state || got.Detail != tc.detail {
+					t.Errorf("web check = %s %q, want %s %q", got.State, got.Detail, tc.state, tc.detail)
+				}
+			})
+		})
+	}
+}
+
+func TestOrphanedTaskDelaysRetirement(t *testing.T) {
+	for _, live := range []bool{true, false} {
+		t.Run(fmt.Sprintf("live_%t", live), func(t *testing.T) {
+			h, cl, _, w, _ := retirementTestHost(t, false)
+			if live {
+				cl.services["adopted-service"] = serviceSnap("service1", "adopted-service")
+			}
+			cl.tasks["service1"] = []engine.ServiceTask{{ID: "task1", ServiceID: "service1", NodeID: "removed", State: "orphaned", DesiredState: "remove"}}
+			for range 2 {
+				assertRetirement(t, h, w, false)
+				if a, _ := findAssessment(h.trivyCol.snapshot(), w); a.TaskReason != "retirement unconfirmed" {
+					t.Errorf("reason = %q, want retirement unconfirmed", a.TaskReason)
+				}
+			}
+			cl.tasks["service1"] = nil
+			assertRetirement(t, h, w, true)
+		})
+	}
+}
+
 func TestCollectorRetirementRequiresProvenTaskAbsence(t *testing.T) {
 	const inventory, unconfirmed = "task inventory unavailable", "retirement unconfirmed"
 	row := func(state string) []engine.ServiceTask {
@@ -124,7 +210,11 @@ func TestCollectorRetirementRequiresProvenTaskAbsence(t *testing.T) {
 			set    func(*testing.T, *trivyTestCluster)
 			reason string // empty when the workload retires
 		}{
-			{"orphaned", func(_ *testing.T, cl *trivyTestCluster) { cl.tasks["service1"] = row("orphaned") }, inventory},
+			{"orphaned", func(_ *testing.T, cl *trivyTestCluster) { cl.tasks["service1"] = row("orphaned") }, unconfirmed},
+			{"orphaned without a node", func(_ *testing.T, cl *trivyTestCluster) {
+				cl.tasks["service1"] = row("orphaned")
+				cl.tasks["service1"][0].NodeID = ""
+			}, inventory},
 			{"remove", func(_ *testing.T, cl *trivyTestCluster) { cl.tasks["service1"] = row("remove") }, inventory},
 			{"starting", func(_ *testing.T, cl *trivyTestCluster) { cl.tasks["service1"] = row("starting") }, unconfirmed},
 			{"running", func(_ *testing.T, cl *trivyTestCluster) { cl.tasks["service1"] = row("running") }, unconfirmed},
@@ -191,8 +281,9 @@ func TestRetirementRequiresEveryHistoricalOwner(t *testing.T) {
 		want          string
 	}{
 		{"both stopped", t.Context(), "shutdown", "failed", owners, true, "absent"},
-		{"first unknown", t.Context(), "orphaned", "shutdown", owners, true, "task inventory unavailable"},
-		{"second unknown", t.Context(), "shutdown", "orphaned", owners, true, "task inventory unavailable"},
+		{"first unknown", t.Context(), "remove", "shutdown", owners, true, "task inventory unavailable"},
+		{"second unknown", t.Context(), "shutdown", "remove", owners, true, "task inventory unavailable"},
+		{"orphaned", t.Context(), "shutdown", "orphaned", owners, true, "seen"},
 		{"first seen", t.Context(), "running", "shutdown", owners, true, "seen"},
 		{"second seen", t.Context(), "shutdown", "running", owners, true, "seen"},
 		{"no history", t.Context(), "shutdown", "shutdown", nil, true, "retirement unconfirmed"},

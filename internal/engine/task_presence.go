@@ -44,7 +44,9 @@ func ObserveServiceTasks(ctx context.Context, serviceID string, source TaskSourc
 		switch task.State {
 		case "new", "allocated", "pending", "assigned", "accepted", "preparing", "ready", "starting":
 			active = append(active, task)
-		case "running":
+		// "orphaned" means the managers removed or lost the node, so the container may still run there. Swarm keeps the row
+		// beside the healthy replacement for several deploys; unknown would hide the service's other tasks all that time.
+		case "running", "orphaned":
 			if task.NodeID == "" {
 				return unknown
 			}
@@ -63,7 +65,7 @@ func ObserveServiceTasks(ctx context.Context, serviceID string, source TaskSourc
 				active = append(active, task)
 			}
 		default:
-			// "orphaned" means the managers lost the node, and "remove" is a request; the container may still run.
+			// "remove" is a request, not an observed end; the container may still run.
 			return unknown
 		}
 	}

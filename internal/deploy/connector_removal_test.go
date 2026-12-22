@@ -20,7 +20,7 @@ import (
 
 func TestConnectorRemovalRecoversThroughUnfilteredTasks(t *testing.T) {
 	for _, badList := range []string{"HTTP failure", "null", "missing service ID", "truncated stream", "large unrelated history", "partial content",
-		"orphaned", "remove", "unknown state", "missing task ID", "missing terminal node"} {
+		"orphaned without a node", "remove", "unknown state", "missing task ID", "missing terminal node"} {
 		t.Run(badList, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f, base := newConnectorModeFixture(t)
@@ -122,11 +122,11 @@ func removedTaskManager(t *testing.T, e *removedTaskEngine) engine.Cluster {
 		if e.injected.CompareAndSwap(false, true) {
 			defer changed()
 			inconclusive := map[string]map[string]any{
-				"orphaned":              row("old-task", "n1", "orphaned"),
-				"remove":                row("old-task", "n1", "remove"),
-				"unknown state":         row("old-task", "n1", "future-state"),
-				"missing task ID":       row("", "n1", "shutdown"),
-				"missing terminal node": row("old-task", "", "shutdown"),
+				"orphaned without a node": row("old-task", "", "orphaned"),
+				"remove":                  row("old-task", "n1", "remove"),
+				"unknown state":           row("old-task", "n1", "future-state"),
+				"missing task ID":         row("", "n1", "shutdown"),
+				"missing terminal node":   row("old-task", "", "shutdown"),
 			}
 			if bad, ok := inconclusive[e.badList]; ok {
 				if err := json.NewEncoder(w).Encode([]any{bad}); err != nil {

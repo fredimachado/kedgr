@@ -141,8 +141,8 @@ func TestConnectorCapturedTasksHaveDrainEvidence(t *testing.T) {
 func TestConnectorUnknownDrainKeepsRemovalIntent(t *testing.T) {
 	const canary = "private-canary"
 	for name, first := range map[string]func(id string) ([]engine.ServiceTask, error){
-		"orphaned": func(id string) ([]engine.ServiceTask, error) {
-			return []engine.ServiceTask{{ID: "t1", ServiceID: id, NodeID: "n1", ContainerID: "c1", State: "orphaned", DesiredState: "remove", Labels: map[string]string{"note": canary}}}, nil
+		"remove": func(id string) ([]engine.ServiceTask, error) {
+			return []engine.ServiceTask{{ID: "t1", ServiceID: id, NodeID: "n1", ContainerID: "c1", State: "remove", DesiredState: "remove", Labels: map[string]string{"note": canary}}}, nil
 		},
 		"failed read": func(string) ([]engine.ServiceTask, error) { return nil, errors.New(canary) },
 	} {
@@ -211,7 +211,9 @@ func TestConnectorDrainWaitsOnlyForSeenTasks(t *testing.T) {
 		{"rejected without a container", task("rejected", ""), nil, false, 1, ""},
 		{"stopped", task("shutdown", "c1"), nil, false, 1, ""},
 		{"no tasks", nil, nil, false, 1, ""},
-		{"orphaned", task("orphaned", "c1"), nil, false, 1, inspectionFailed},
+		{"orphaned", task("orphaned", ""), nil, false, 2, ""},
+		{"orphaned at the deadline", task("orphaned", ""), nil, true, 1, errServiceDrainDeadline.Error()},
+		{"remove", task("remove", "c1"), nil, false, 1, inspectionFailed},
 		{"failed read", nil, errors.New("private-canary"), false, 1, inspectionFailed},
 		{"no tasks at the deadline", nil, nil, true, 1, errServiceDrainDeadline.Error()},
 		{"running at the deadline", task("running", "c1"), nil, true, 1, errServiceDrainDeadline.Error()},
@@ -249,6 +251,42 @@ func TestConnectorDrainWaitsOnlyForSeenTasks(t *testing.T) {
 		err := (&Controller{Engine: e, Hosts: hostOf(e)}).waitRemovedTasks(t.Context(), "s")
 		if err == nil || err.Error() != inspectionFailed {
 			t.Errorf("error = %v, want %q", err, inspectionFailed)
+		}
+	})
+}
+
+// No ingress fixture here: its Cloudflare socket would keep the bubble's clock from reaching the deadline.
+func TestConnectorOrphanedDrainKeepsBinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := openStore(t)
+		bound := state.Binding{App: manifest.ConnectorAppName, Role: "connector", Unit: 1, Name: "connector", ServiceID: "s"}
+		seedDeployed(t, s, manifest.ConnectorAppName, bound)
+		op, _, err := s.Admit(t.Context(), state.Admission{RequestID: "replace", ActorID: "admin", Kind: "ingress", App: manifest.ConnectorAppName, PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasks := []engine.ServiceTask{{ID: "t1", ServiceID: "s", NodeID: "removed", State: "orphaned", DesiredState: "remove"}}
+		e := &drainScript{diagFake: newDiagFake()}
+		e.list = func() ([]engine.ServiceTask, error) { return tasks, nil }
+		c := &Controller{Engine: e, Hosts: hostOf(e), Store: s}
+		start := time.Now()
+		err = c.replaceConnectorRole(t.Context(), op.ID, state.Intent{Role: bound.Role, Name: bound.Name, ServiceID: bound.ServiceID, Before: json.RawMessage(`{}`)})
+		if !errors.Is(err, errServiceDrainDeadline) || time.Since(start) != removeServiceWait || e.reads < 2 {
+			t.Errorf("error %v after %s and %d reads, want the drain deadline after %s", err, time.Since(start), e.reads, removeServiceWait)
+		}
+		if bindings, err := s.Bindings(t.Context(), manifest.ConnectorAppName); err != nil || len(bindings) != 1 || bindings[0].ServiceID != "s" {
+			t.Errorf("bindings = %v, %v, want the old one", bindings, err)
+		}
+		intents, err := s.Intents(t.Context(), op.ID)
+		if err != nil || len(intents) != 1 || intents[0].Phase != "intent" {
+			t.Fatalf("intents = %+v, %v, want one unfinished removal", intents, err)
+		}
+		tasks = nil
+		if err := c.finishConnectorReplacement(t.Context(), op.ID, intents[0]); err != nil {
+			t.Fatal(err)
+		}
+		if bindings, err := s.Bindings(t.Context(), manifest.ConnectorAppName); err != nil || len(bindings) != 0 {
+			t.Errorf("bindings after the drain = %v, %v, want none", bindings, err)
 		}
 	})
 }
