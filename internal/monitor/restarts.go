@@ -44,12 +44,14 @@ type roleRecord struct {
 	oom          bool                     // a replica in the last inventory was killed for memory
 	taskFailures int                      // failed tasks of the role inside the window, as the last observation counted them
 	unavailable  string                   // why the last inventory could not tell the app's replicas; empty when it could
+	resumed      time.Time                // the first usable read after a gap that left no observations; zero without one
 }
 
 // RestartWatch judges restart loops. It keeps restart counts of replicas for RestartWindow, from the app inventory it is
 // shown, and the failed Swarm tasks of each role. Swarm replaces a failed task with a new container whose restart count
 // starts at zero, so for a Swarm role the failed tasks are what shows a loop. Until one RestartWindow has passed since
-// the first inventory, a role with no issue found answers unknown so an agent restart cannot send a false recovery.
+// the first inventory, or since the first read after a gap that left the role no observations, a role with no issue found
+// answers unknown so an agent restart or an unread server cannot send a false recovery.
 type RestartWatch struct {
 	// Now is the clock. Nil means time.Now.
 	Now func() time.Time
@@ -58,6 +60,9 @@ type RestartWatch struct {
 	first time.Time              // when the first inventory was observed; zero before it
 	seen  time.Time              // when the last inventory was observed; zero before the first
 	roles map[string]*roleRecord // by RoleKey
+	// unread holds the apps the last inventory could not tell. It is kept apart from roles because a watch that started
+	// during the gap knows none of their roles.
+	unread map[api.AppRef]string
 }
 
 // NewRestartWatch returns an empty watch.
@@ -85,8 +90,9 @@ func (w *RestartWatch) Observe(now time.Time, apps []api.App, failures map[strin
 }
 
 // ObserveWithGaps is Observe for an inventory that could not tell the replicas of the apps in unread, each with a fixed
-// reason. What it says of those apps is ignored: the roles they had keep their observations, gain none, and are unknown with
-// the reason.
+// reason. What it says of those apps is ignored: the roles they had gain no observations and are unknown with the reason.
+// When such an app is read again, its roles keep only the observations still inside the window: older ones cannot tell when
+// the restarts of the gap happened.
 func (w *RestartWatch) ObserveWithGaps(now time.Time, apps []api.App, failures map[string]int, unread map[api.AppRef]string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -106,8 +112,15 @@ func (w *RestartWatch) ObserveWithGaps(now time.Time, apps []api.App, failures m
 			key := RoleKey(app.Ref, role.Name)
 			rec := &roleRecord{app: app.Ref, role: role.Name, replicas: map[string][]observation{}, taskFailures: failures[key]}
 			if old := w.roles[key]; old != nil {
+				rec.resumed = old.resumed
 				for id, obs := range old.replicas {
 					rec.replicas[id] = obs
+				}
+			}
+			if w.unread[app.Ref] != "" {
+				prune(rec, now)
+				if len(rec.replicas) == 0 {
+					rec.resumed = now
 				}
 			}
 			for _, rep := range role.Replicas {
@@ -128,7 +141,7 @@ func (w *RestartWatch) ObserveWithGaps(now time.Time, apps []api.App, failures m
 			fresh[key] = rec
 		}
 	}
-	w.roles = fresh
+	w.roles, w.unread = fresh, maps.Clone(unread)
 	if w.first.IsZero() {
 		w.first = now
 	}
@@ -201,6 +214,9 @@ func (w *RestartWatch) result(now time.Time, key string) Result {
 	}
 	if len(issues) > 0 {
 		return Result{State: Warning, Detail: strings.Join(issues, "; ")}
+	}
+	if now.Sub(rec.resumed) < RestartWindow {
+		return Result{State: Unknown, Detail: "watching restarts since the server was read again"}
 	}
 	if now.Sub(w.first) < RestartWindow {
 		return Result{State: Unknown, Detail: "watching restarts since agent start"}

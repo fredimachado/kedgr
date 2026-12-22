@@ -467,6 +467,83 @@ func TestRestartLoopOverTime(t *testing.T) {
 
 // While the server of a Compose project cannot be read, its restart checks stay, unknown, and what was counted before the gap
 // is what growth is measured from after it.
+// A role is judged OK only once the watch has looked at it for RestartWindow. After a gap that left it no counts inside the
+// window, or that hid it since the agent started, the watch looks at the role anew: restarts of the gap have no known time, and
+// no growth seen yet proves nothing. What the reads do show counts at once, and an app that was never unread is not held up.
+func TestRestartWatchWarmsUpAfterLongGap(t *testing.T) {
+	const reason, watching = "server not read", "watching restarts since the server was read again"
+	t0 := time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC)
+	shop, web := api.AppRef{Kind: "compose", Name: "shop"}, api.AppRef{Kind: "compose", Name: "web"}
+	unread := map[api.AppRef]string{shop: reason}
+	for _, tc := range []struct {
+		name  string
+		known bool // the watch saw the role before the gap
+	}{{"the watch knew the role", true}, {"the agent started during the gap", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var now time.Time
+			w := NewRestartWatch(func() time.Time { return now })
+			expect := func(ref api.AppRef, state, detail string) {
+				t.Helper()
+				if got := w.result(now, RoleKey(ref, "db")); got.State != state || got.Detail != detail {
+					t.Fatalf("minute %v: %s: %+v, want %s %q", now.Sub(t0).Minutes(), ref.Name, got, state, detail)
+				}
+			}
+			// read shows the watch shop with its restart count, or unread when it is negative, and web from minute 60.
+			read := func(minute, restarts int, oom bool) {
+				now = t0.Add(time.Duration(minute) * time.Minute)
+				var apps []api.App
+				if minute >= 60 {
+					apps = inventory(web, "db", "w1", 7, false)
+				}
+				if restarts < 0 {
+					w.ObserveWithGaps(now, apps, nil, unread)
+					return
+				}
+				w.Observe(now, append(apps, inventory(shop, "db", "c1", restarts, oom)...), nil)
+			}
+			if tc.known {
+				read(0, 0, false)
+				read(9, 0, false)
+			}
+			// The container restarts three times at the start of an hour nobody could look.
+			for m := 10; m < 70; m++ {
+				read(m, -1, false)
+				if m >= 60 {
+					expect(web, OK, "1 replicas, no restart loop") // new in a running agent
+				}
+			}
+			for m := 70; m < 80; m++ {
+				read(m, 3, false)
+				expect(shop, Unknown, watching)
+				expect(web, OK, "1 replicas, no restart loop")
+				// A rebuild shows the same read again.
+				read(m, 3, false)
+				expect(shop, Unknown, watching)
+			}
+			read(80, 3, false)
+			expect(shop, OK, "1 replicas, no restart loop")
+
+			// A second long gap starts it over, and a short one inside the new warm-up does not.
+			for m := 81; m < 100; m++ {
+				read(m, -1, false)
+			}
+			read(100, 3, true)
+			expect(shop, Warning, "a replica was OOM killed")
+			read(101, 3, false)
+			expect(shop, Unknown, watching)
+			for m := 102; m < 106; m++ {
+				read(m, -1, false)
+			}
+			read(106, 5, false)
+			expect(shop, Unknown, watching)
+			read(109, 5, false)
+			expect(shop, Unknown, watching)
+			read(110, 5, false)
+			expect(shop, OK, "1 replicas, no restart loop")
+		})
+	}
+}
+
 func TestRestartWatchKeepsUnreadProject(t *testing.T) {
 	const reason = "server not read"
 	t0 := time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC)
@@ -490,8 +567,9 @@ func TestRestartWatchKeepsUnreadProject(t *testing.T) {
 		state, detail string
 	}{
 		{"back inside the window", 15, 4, Warning, "a replica restarted 4 times in 10 minutes"},
-		{"back when the last count before the gap is the baseline", 23, 5, OK, "1 replicas, no restart loop"},
-		{"more restarts in a gap as long as the window", 23, 6, Warning, "a replica restarted 3 times in 10 minutes"},
+		{"back when the last count before the gap is the baseline", 22, 5, OK, "1 replicas, no restart loop"},
+		{"more restarts than that baseline allows", 22, 6, Warning, "a replica restarted 3 times in 10 minutes"},
+		{"back after the window", 23, 6, Unknown, "watching restarts since the server was read again"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := NewRestartWatch(func() time.Time { return now })

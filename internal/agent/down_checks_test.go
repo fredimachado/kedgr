@@ -458,6 +458,8 @@ const (
 	gapRunning    = "ok 1 of 1 replicas running"
 	gapNoLoop     = "ok 1 replicas, no restart loop"
 	gapWatching   = "unknown watching restarts since agent start"
+	gapRewatching = "unknown watching restarts since the server was read again"
+	gapLooping    = "warning a replica restarted 3 times in 10 minutes"
 	gapShort      = "unknown 0 of 1 replicas running, not yet confirmed"
 	gapShortFor2m = "critical 0 of 1 replicas running for 2m"
 )
@@ -578,11 +580,14 @@ func TestComposeInventoryGapKeepsIncidents(t *testing.T) {
 		name              string
 		fault             string
 		incident, restart bool // an incident is open before the gap; the agent restarts during it
+		loops             bool // the gap outlasts the restart window, and the restart loop goes on in it and after it
 	}{
-		{"healthy before the gap", "hello", false, false},
-		{"open incidents", "list", true, false},
-		{"healthy, and the agent restarts", "inspect", false, true},
-		{"open incidents, and the agent restarts", "hello", true, true},
+		{"healthy before the gap", "hello", false, false, false},
+		{"open incidents", "list", true, false, false},
+		{"healthy, and the agent restarts", "inspect", false, true, false},
+		{"open incidents, and the agent restarts", "hello", true, true, false},
+		{"a loop outlasts the gap", "list", true, false, true},
+		{"a loop outlasts the gap, and the agent restarts", "hello", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := openIngressStore(t)
@@ -672,11 +677,28 @@ func TestComposeInventoryGapKeepsIncidents(t *testing.T) {
 					advance(5 * time.Minute)
 					expectChecks(t, rows(), unread)
 				}
+				if tc.loops {
+					advance(15 * time.Minute)
+					expectChecks(t, rows(), unread)
+				}
 				expectAlerts("during the gap", open...)
 
-				// The server answers again. db runs, and side keeps its count, so the loop has ended too.
+				// The server answers again, and db runs.
 				g.setFault("")
 				g.setB("k1", &db)
+				if tc.loops {
+					looping := side
+					looping.restarts = 40
+					g.setB("k2", &looping)
+					advance(3 * time.Minute)
+					expectChecks(t, rows(), map[string]string{"restarts:demo-lab-db/side": gapRewatching})
+					looping.restarts = 43
+					g.setB("k2", &looping)
+					advance(3 * time.Minute)
+					expectChecks(t, rows(), map[string]string{"restarts:demo-lab-db/side": gapLooping})
+					expectAlerts("while the loop goes on", append([]string{"ok down:demo-lab-db/db"}, open...)...)
+				}
+				// side keeps its count from now on, so the loop has ended too.
 				advance(15 * time.Minute)
 				expectChecks(t, rows(), map[string]string{"down:demo-lab-db/db": gapRunning, "restarts:demo-lab-db/db": gapNoLoop,
 					"down:demo-lab-db/side": gapRunning, "restarts:demo-lab-db/side": gapNoLoop})
