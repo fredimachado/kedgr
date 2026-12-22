@@ -1495,6 +1495,9 @@ func (f *pollReader) Nodes(_ context.Context) ([]engine.Node, error) {
 	if p.nodesErr != nil {
 		return nil, p.nodesErr
 	}
+	if p.nodes == nil {
+		return nil, nil
+	}
 	out := make([]engine.Node, len(p.nodes))
 	for i, n := range p.nodes {
 		n.Labels = maps.Clone(n.Labels)
