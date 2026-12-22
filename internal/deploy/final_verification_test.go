@@ -73,7 +73,11 @@ func (f *finalCheckEngine) ServiceTasks(ctx context.Context, id string) ([]engin
 			return nil, errors.New("injected final task read failure")
 		}
 	}
-	return f.budgetEngine.ServiceTasks(ctx, id)
+	tasks, err := f.budgetEngine.ServiceTasks(ctx, id)
+	if err == nil && f.fault == "drain" && f.armed && f.reads == 1 {
+		tasks = append(tasks, engine.ServiceTask{ID: "final-predecessor", ServiceID: id, ContainerID: "c-final-predecessor", State: "running", DesiredState: "shutdown", Labels: map[string]string{"kedgr.operation": "older"}})
+	}
+	return tasks, err
 }
 
 func (f *finalCheckEngine) TaskHealth(ctx context.Context, t engine.ServiceTask) (string, error) {

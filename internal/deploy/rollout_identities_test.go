@@ -680,11 +680,8 @@ func TestFinalVerificationClassificationKeepsRecoveryBoundary(t *testing.T) {
 			setup: func(opID string) *verifyBoundaryFake {
 				f := &verifyBoundaryFake{diagFake: newDiagFake()}
 				f.diagnose = map[string]engine.ContainerDiagnosis{"c1": {State: "running", Running: true, Health: "healthy"}}
-				f.inspectFn = func(call int) (engine.ServiceSnapshot, error) {
-					if call == 1 {
-						return engine.ServiceSnapshot{ID: "svc-id", Version: 2, Spec: replicatedSpec, UpdateStatus: engine.UpdateStatus{State: "paused"}}, nil
-					}
-					return engine.ServiceSnapshot{ID: "svc-id", Version: 2, Spec: replicatedSpec, UpdateStatus: engine.UpdateStatus{State: "completed"}}, nil
+				f.inspectFn = func(int) (engine.ServiceSnapshot, error) {
+					return engine.ServiceSnapshot{ID: "svc-id", Version: 2, Spec: replicatedSpec, UpdateStatus: engine.UpdateStatus{State: "paused"}}, nil
 				}
 				f.tasksFn = func() ([]engine.ServiceTask, error) {
 					if f.updated.Load() {

@@ -274,6 +274,61 @@ func (w *rolloutWatch) wait(ctx context.Context, e convergenceReader) (time.Time
 	}
 }
 
+// verify allows established drain to finish, but never joins it to stale health or native status.
+func (w *rolloutWatch) verify(ctx context.Context, e convergenceReader) error {
+	pace := newPacer(e, serviceEvents(w.goal.candidate.service()))
+	defer pace.close()
+	_, global := w.goal.mode.(globalGoal)
+	for {
+		// Final verification owns no rollout drain allowance; every poll uses only the caller's deadline.
+		w.drainCutoff = time.Time{}
+		previous := w.lastMissing
+		observation := w.Converge(ctx, e)
+		switch r := observation.state.(type) {
+		case settled:
+			return nil
+		case progressing:
+			switch r.missing {
+			case missingCompletion:
+				return finalRolloutFailure{kind: finalUpdateIncomplete}
+			case missingHealth:
+				if !global {
+					return finalRolloutFailure{kind: finalHealth}
+				}
+			case missingObservation:
+				if !global && previous == missingDrain {
+					return finalRolloutFailure{kind: finalDrain}
+				}
+				if !global {
+					return finalRolloutFailure{kind: finalHealth}
+				}
+			}
+			if !pace.waitUntil(ctx, r.next) {
+				if r.missing == missingDrain {
+					return finalRolloutFailure{kind: finalDrain}
+				}
+				return finalRolloutFailure{kind: finalHealth}
+			}
+		default:
+			err := convergenceError(observation.state)
+			switch {
+			case errors.Is(err, errUnsupportedServiceMode):
+				return err
+			case errors.Is(err, errServiceIdentityChanged):
+				return finalRolloutFailure{kind: finalIdentityChanged}
+			case errors.Is(err, errVerifiedServiceChanged):
+				return finalRolloutFailure{kind: finalSpecChanged}
+			case errors.Is(err, errNativeUpdateIncomplete), errors.Is(err, errUpdateStatus), errors.Is(err, errUpdateDeadline):
+				return finalRolloutFailure{kind: finalUpdateIncomplete}
+			case errors.Is(err, errServiceDrainDeadline), errors.Is(err, errSurplusRunning):
+				return finalRolloutFailure{kind: finalDrain}
+			default:
+				return finalRolloutFailure{kind: finalHealth}
+			}
+		}
+	}
+}
+
 func (w *rolloutWatch) expired() error {
 	switch w.lastMissing {
 	case missingDrain:
