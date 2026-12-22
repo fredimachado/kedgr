@@ -536,7 +536,7 @@ func (c *Controller) recordRolloutFailure(ctx context.Context, opID string, work
 	defer cancel()
 	captured, ready := c.captureRollout(capCtx, opID, work)
 	if gaveUp != nil {
-		// Attempt exhaustion takes precedence over ready coverage in waitHealthy.
+		// Attempt exhaustion takes precedence over ready coverage in the convergence watch.
 		delete(ready, gaveUp.Role)
 	}
 	evidence := make([]Diagnostic, 0, len(captured))

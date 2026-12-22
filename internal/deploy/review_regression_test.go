@@ -60,7 +60,7 @@ func TestRolloutPollMustStartAfterHoldBoundary(t *testing.T) {
 		var release sync.Once
 		go func() {
 			defer close(exited)
-			_, err := waitHealthy(ctx, f, "s", "op", 2, startBudget{limit: 1}, rolloutTiming{hold: rolloutMonitor})
+			_, err := newRolloutWatch(replicaGoal(t, "s", "op", 2), startBudget{limit: 1}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(f, "s", "op", 2))
 			done <- err
 		}()
 		defer func() { cancel(); release.Do(func() { close(f.release) }); <-exited }()

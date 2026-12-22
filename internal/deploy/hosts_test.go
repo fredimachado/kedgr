@@ -140,14 +140,14 @@ func TestRolloutReadsTaskHealthOnTheTasksServer(t *testing.T) {
 	hosts := twoServers{a: &serverHost{name: "a"}, b: &serverHost{name: "b", health: "healthy"}}
 	cluster := nodeTasks{&runtimeEngine{op: "gen1"}}
 	view := rolloutView{Engine: cluster, hosts: hosts}
-	if err := healthyOnce(context.Background(), view, "id", "gen1", 1, 0); err != nil {
+	if err := convergenceError(newRolloutWatch(replicaGoal(t, "id", "gen1", 1), startBudget{uptime: 0}, rolloutTiming{}).Converge(context.Background(), replicaReader(view, "id", "gen1", 1)).state); err != nil {
 		t.Fatalf("a task on n2 that b reports healthy: %v", err)
 	}
 	if got := hosts.a.callList(); got != "" {
 		t.Fatalf("the agent's server was asked: %s", got)
 	}
 	hosts.b.health = "starting"
-	if err := healthyOnce(context.Background(), view, "id", "gen1", 1, 0); err == nil {
+	if err := convergenceError(newRolloutWatch(replicaGoal(t, "id", "gen1", 1), startBudget{uptime: 0}, rolloutTiming{}).Converge(context.Background(), replicaReader(view, "id", "gen1", 1)).state); err == nil {
 		t.Fatal("a task on n2 that b reports starting counted as healthy")
 	}
 }
@@ -193,11 +193,11 @@ func TestRolloutDoesNotReadAWorkerNamedLikeTheAgent(t *testing.T) {
 	hosts := EngineHosts(engine.Assemble(workerLabelledA{}, hs).Hosts())
 	ctx := context.Background()
 	// The agent's own node is read on the agent's host, so the fixture's health answer counts there.
-	if err := healthyOnce(ctx, rolloutView{Engine: tasksOn{&runtimeEngine{op: "gen1"}, "n1"}, hosts: hosts}, "id", "gen1", 1, 0); err != nil {
+	if err := convergenceError(newRolloutWatch(replicaGoal(t, "id", "gen1", 1), startBudget{uptime: 0}, rolloutTiming{}).Converge(ctx, replicaReader(rolloutView{Engine: tasksOn{&runtimeEngine{op: "gen1"}, "n1"}, hosts: hosts}, "id", "gen1", 1)).state); err != nil {
 		t.Fatalf("a task on the agent's node n1 that the agent reports healthy: %v", err)
 	}
 	asked := agent.callList()
-	if err := healthyOnce(ctx, rolloutView{Engine: tasksOn{&runtimeEngine{op: "gen1"}, "n2"}, hosts: hosts}, "id", "gen1", 1, 0); err == nil {
+	if err := convergenceError(newRolloutWatch(replicaGoal(t, "id", "gen1", 1), startBudget{uptime: 0}, rolloutTiming{}).Converge(ctx, replicaReader(rolloutView{Engine: tasksOn{&runtimeEngine{op: "gen1"}, "n2"}, hosts: hosts}, "id", "gen1", 1)).state); err == nil {
 		t.Fatal("a task on worker n2, labelled with the agent's name, counted as healthy")
 	}
 	if got := agent.callList(); got != asked {

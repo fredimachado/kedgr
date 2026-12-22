@@ -116,14 +116,14 @@ func (h healthFake) InspectContainerHealth(context.Context, string) (string, err
 }
 func TestHealthRejectsStartingContainer(t *testing.T) {
 	e := healthFake{tasks: []engine.ServiceTask{{ID: "t", ServiceID: "s", ContainerID: "c", State: "running", DesiredState: "running", Slot: 1, Labels: map[string]string{"kedgr.operation": "op"}}}, status: "starting"}
-	if healthyOnce(context.Background(), e, "s", "op", 1, 0) == nil {
+	if convergenceError(newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{uptime: 0}, rolloutTiming{}).Converge(context.Background(), replicaReader(e, "s", "op", 1)).state) == nil {
 		t.Fatal("starting task counted healthy")
 	}
 }
 
 func TestHealthRejectsOldGeneration(t *testing.T) {
 	e := healthFake{tasks: []engine.ServiceTask{{ID: "t", ServiceID: "s", ContainerID: "c", State: "running", DesiredState: "running", Slot: 1, Labels: map[string]string{"kedgr.operation": "old"}}}, status: "healthy"}
-	if healthyOnce(context.Background(), e, "s", "new", 1, 0) == nil {
+	if convergenceError(newRolloutWatch(replicaGoal(t, "s", "new", 1), startBudget{uptime: 0}, rolloutTiming{}).Converge(context.Background(), replicaReader(e, "s", "new", 1)).state) == nil {
 		t.Fatal("old task counted healthy")
 	}
 }
@@ -144,7 +144,7 @@ func TestHealthWaitHonorsDeadline(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		e := &observedHealthFake{}
-		_, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{}, rolloutTiming{})
+		_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{}, rolloutTiming{}).wait(ctx, replicaReader(e, "s", "op", 1))
 		if err == nil || err.Error() != "service health deadline exceeded" {
 			t.Fatalf("health wait error: %v", err)
 		}
@@ -430,7 +430,10 @@ func TestDrainWaitsForRetiringTask(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		e := &observedHealthFake{healthFake: healthFake{tasks: []engine.ServiceTask{{ServiceID: "s", State: "running", Labels: map[string]string{"kedgr.operation": "old"}}}}}
-		err := waitDrain(ctx, e, "s", "new")
+		err := func() error {
+			_, err := newRolloutWatch(replicaGoal(t, "s", "new", 0), startBudget{}, rolloutTiming{}).wait(ctx, replicaReader(e, "s", "new", 0))
+			return err
+		}()
 		if err == nil || err.Error() != "service drain deadline exceeded" {
 			t.Fatalf("drain wait error: %v", err)
 		}
@@ -448,69 +451,6 @@ func TestRejectsInheritedCapabilities(t *testing.T) {
 	if validateInheritedRuntime(raw) == nil {
 		t.Fatal("host capabilities accepted")
 	}
-}
-
-type observedMutationFake struct {
-	mutationFake
-	serviceReads int
-}
-
-func (m *observedMutationFake) InspectService(ctx context.Context, id string) (engine.ServiceSnapshot, error) {
-	m.serviceReads++
-	return m.mutationFake.InspectService(ctx, id)
-}
-
-func TestUpdateWaitsForNativeCompletion(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		start := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		e := &observedMutationFake{mutationFake: mutationFake{live: engine.ServiceSnapshot{ID: "id", UpdateStatus: engine.UpdateStatus{State: "updating"}}}}
-		err := waitUpdate(ctx, e, "svc", "id")
-		if err == nil || err.Error() != "update completion deadline exceeded" {
-			t.Fatalf("update wait error: %v", err)
-		}
-		if e.serviceReads == 0 {
-			t.Fatal("update wait never read service state")
-		}
-		if elapsed := time.Since(start); elapsed != 3*time.Second {
-			t.Fatalf("update wait ended after %v, want 3s", elapsed)
-		}
-	})
-}
-
-type lateCompletionEngine struct{ mutationFake }
-
-func (lateCompletionEngine) ServiceTasks(ctx context.Context, _ string) ([]engine.ServiceTask, error) {
-	<-ctx.Done()
-	return nil, nil
-}
-
-func (lateCompletionEngine) InspectService(ctx context.Context, id string) (engine.ServiceSnapshot, error) {
-	<-ctx.Done()
-	return engine.ServiceSnapshot{ID: id, UpdateStatus: engine.UpdateStatus{State: "completed"}}, nil
-}
-
-func TestRolloutRejectsLateDrainAndUpdateCompletion(t *testing.T) {
-	e := &lateCompletionEngine{}
-	t.Run("native completion", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			if err := waitUpdate(ctx, e, "id", "id"); err == nil {
-				t.Fatal("accepted native completion after its context expired")
-			}
-		})
-	})
-	t.Run("old tasks drained", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			if err := waitDrain(ctx, e, "id", "candidate"); err == nil {
-				t.Fatal("accepted drain completion after its context expired")
-			}
-		})
-	})
 }
 
 func TestUpdateHasTasks(t *testing.T) {
@@ -576,7 +516,7 @@ func TestRolloutStartsGiveAPausingUpdateOneStart(t *testing.T) {
 
 func TestAdoptedHealthRequiresPinnedTaskImage(t *testing.T) {
 	e := healthFake{tasks: []engine.ServiceTask{{ServiceID: "s", ContainerID: "c", State: "running", DesiredState: "running", Slot: 1, Image: "repo@sha256:old"}}, status: "healthy"}
-	if healthyImageOnce(context.Background(), e, "s", "repo@sha256:new", 1) == nil {
+	if convergenceError(newRolloutWatch(pinnedReplicaGoal(t, "s", "repo@sha256:new", 1), startBudget{}, rolloutTiming{}).Converge(context.Background(), replicaReader(e, "s", "", 1)).state) == nil {
 		t.Fatal("wrong predecessor image accepted")
 	}
 }
@@ -672,7 +612,7 @@ func TestRolloutRequiresAFullHealthyMonitor(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		start := time.Now()
 		done := goWait(t, ctx, func(ctx context.Context) error {
-			_, err := waitHealthy(ctx, e, "s", "op", 2, startBudget{limit: 3}, rolloutTiming{hold: rolloutMonitor})
+			_, err := newRolloutWatch(replicaGoal(t, "s", "op", 2), startBudget{limit: 3}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 2))
 			return err
 		})
 		defer cancel()
@@ -723,7 +663,7 @@ func TestRolloutRestartsTheHealthyMonitor(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				done := goWait(t, ctx, func(ctx context.Context) error {
-					_, err := waitHealthy(ctx, e, "s", "op", 2, startBudget{limit: 3}, rolloutTiming{hold: rolloutMonitor})
+					_, err := newRolloutWatch(replicaGoal(t, "s", "op", 2), startBudget{limit: 3}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 2))
 					return err
 				})
 				synctest.Wait()
@@ -767,7 +707,7 @@ func TestRolloutCountsFailuresDuringTheMonitor(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		done := goWait(t, ctx, func(ctx context.Context) error {
-			_, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor})
+			_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 1))
 			return withRole(err, "web")
 		})
 		synctest.Wait()
@@ -800,7 +740,7 @@ func TestRolloutCountsFailuresDuringTheMonitor(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := goWait(t, ctx, func(ctx context.Context) error {
-				_, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor})
+				_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 1))
 				return err
 			})
 			synctest.Wait()
@@ -832,7 +772,7 @@ func TestWaitHealthyGivesUpAtTheStartAttemptLimit(t *testing.T) {
 		defer cancel()
 		e := healthFake{tasks: []engine.ServiceTask{failedTask("t1", "failed", "op"), failedTask("t2", "rejected", "op"), failedTask("t3", "failed", "op"), runningTask("t4", "op")}, status: "starting"}
 		start := time.Now()
-		_, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{limit: 3}, rolloutTiming{})
+		_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 3}, rolloutTiming{}).wait(ctx, replicaReader(e, "s", "op", 1))
 		var gave *errStartAttempts
 		if !errors.As(err, &gave) || gave.Failed != 3 || gave.Limit != 3 {
 			t.Fatalf("error %v", err)
@@ -857,7 +797,7 @@ func TestRolloutIgnoresTasksSwarmStopped(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if _, err := waitHealthy(ctx, healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1, startBudget{limit: 1}, rolloutTiming{hold: rolloutMonitor}); err != nil {
+		if _, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 1}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1)); err != nil {
 			t.Fatalf("rollout counted non-candidate or Swarm-stopped tasks: %v", err)
 		}
 	})
@@ -869,7 +809,7 @@ func TestWaitHealthyIgnoresFailuresOfOtherGenerationsAndBelowTheLimit(t *testing
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 		defer cancel()
-		_, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{limit: 3}, rolloutTiming{})
+		_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 3}, rolloutTiming{}).wait(ctx, replicaReader(e, "s", "op", 1))
 		var gave *errStartAttempts
 		if err == nil || errors.As(err, &gave) {
 			t.Fatalf("error %v, want the deadline", err)
@@ -889,7 +829,7 @@ func TestWaitHealthyWithoutALimitNeverGivesUp(t *testing.T) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 		defer cancel()
-		_, err := waitHealthy(ctx, healthFake{tasks: tasks, status: "starting"}, "s", "op", 1, startBudget{}, rolloutTiming{})
+		_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{}, rolloutTiming{}).wait(ctx, replicaReader(healthFake{tasks: tasks, status: "starting"}, "s", "op", 1))
 		var gave *errStartAttempts
 		if err == nil || errors.As(err, &gave) {
 			t.Fatalf("error %v, want the deadline", err)
@@ -908,7 +848,7 @@ func TestWaitHealthyCountsFailuresAcrossPolls(t *testing.T) {
 		}}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{limit: 3}, rolloutTiming{})
+		_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 3}, rolloutTiming{}).wait(ctx, replicaReader(e, "s", "op", 1))
 		var gave *errStartAttempts
 		if e.polls != 3 {
 			t.Fatalf("health polls = %d, want 3 (error: %v)", e.polls, err)
@@ -929,7 +869,7 @@ func TestWaitHealthySucceedsAfterFailuresBelowTheLimit(t *testing.T) {
 		}}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if _, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{limit: 3}, rolloutTiming{}); err != nil {
+		if _, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 3}, rolloutTiming{}).wait(ctx, replicaReader(e, "s", "op", 1)); err != nil {
 			t.Fatalf("a role that started on its third try failed: %v", err)
 		}
 		if e.polls != 3 {

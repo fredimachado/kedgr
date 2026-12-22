@@ -124,7 +124,14 @@ func (c *Controller) waitRemovedTasks(ctx context.Context, id string) error {
 		if ctx.Err() != nil {
 			return errServiceDrainDeadline
 		}
-		if tasksDrained(tasks, id, func(engine.ServiceTask) bool { return false }) {
+		drained := true
+		for _, task := range tasks {
+			if task.ServiceID == id && !taskEnded(task.State) {
+				drained = false
+				break
+			}
+		}
+		if drained {
 			return nil
 		}
 		if !pace.wait(ctx) {

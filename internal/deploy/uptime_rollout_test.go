@@ -49,7 +49,7 @@ func TestUptimeRolloutCountsDistinctCleanExits(t *testing.T) {
 				}}}
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				_, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{limit: 2, uptime: time.Second}, rolloutTiming{hold: rolloutMonitor})
+				_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 2, uptime: time.Second}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 1))
 				var gaveUp *errStartAttempts
 				if !errors.As(err, &gaveUp) || gaveUp.Failed != 2 || gaveUp.Limit != 2 || e.polls != 4 {
 					t.Fatalf("error %v after %d polls, want two distinct failed starts at poll 4", err, e.polls)
@@ -79,7 +79,7 @@ func TestUptimeRolloutCanRecoverBelowLimit(t *testing.T) {
 		}}}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if _, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{limit: 2, uptime: threshold}, rolloutTiming{hold: hold}); err != nil {
+		if _, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 2, uptime: threshold}, rolloutTiming{hold: hold}).wait(ctx, replicaReader(e, "s", "op", 1)); err != nil {
 			t.Fatal(err)
 		}
 		if exitObserved.IsZero() || time.Since(exitObserved) != threshold+hold {
@@ -94,7 +94,7 @@ func TestCommandHealthCountsCleanExitsAsFailedStarts(t *testing.T) {
 			tasks := []engine.ServiceTask{runningTask("healthy", "op"), failedTask("one", "complete", "op"), failedTask("two", "complete", "op")}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			_, err := waitHealthy(ctx, healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor})
+			_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1))
 			var gaveUp *errStartAttempts
 			if !errors.As(err, &gaveUp) || gaveUp.Failed != 2 || gaveUp.Limit != 2 {
 				t.Fatalf("error %v, want *errStartAttempts with Failed=2 Limit=2", err)
@@ -106,7 +106,7 @@ func TestCommandHealthCountsCleanExitsAsFailedStarts(t *testing.T) {
 			tasks := []engine.ServiceTask{runningTask("healthy", "op"), failedTask("one", "failed", "op"), failedTask("two", "rejected", "op")}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			_, err := waitHealthy(ctx, healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor})
+			_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1))
 			var gaveUp *errStartAttempts
 			if !errors.As(err, &gaveUp) || gaveUp.Failed != 2 || gaveUp.Limit != 2 {
 				t.Fatalf("error %v, want *errStartAttempts with Failed=2 Limit=2", err)
@@ -118,7 +118,7 @@ func TestCommandHealthCountsCleanExitsAsFailedStarts(t *testing.T) {
 			tasks := []engine.ServiceTask{runningTask("healthy", "op"), failedTask("one", "complete", "op")}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			if _, err := waitHealthy(ctx, healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}); err != nil {
+			if _, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1)); err != nil {
 				t.Fatalf("single clean exit failed the rollout: %v", err)
 			}
 		})
@@ -138,12 +138,13 @@ func TestUptimeWaitRequiresEveryReplicaToReachThreshold(t *testing.T) {
 		unidentified.Slot, unidentified.ID = 7, ""
 		old := older
 		old.Slot, old.Labels = 7, map[string]string{"kedgr.operation": "previous"}
+		old.State = "shutdown"
 		probe := healthFake{tasks: []engine.ServiceTask{older, younger, unknown, unidentified, old}, status: "none"}
 		ctx, cancel := context.WithTimeout(context.Background(), threshold)
 		defer cancel()
 		done := make(chan error, 1)
 		go func() {
-			_, err := waitHealthy(ctx, probe, "s", "op", 2, startBudget{uptime: threshold}, rolloutTiming{})
+			_, err := newRolloutWatch(replicaGoal(t, "s", "op", 2), startBudget{uptime: threshold}, rolloutTiming{}).wait(ctx, replicaReader(probe, "s", "op", 2))
 			done <- err
 		}()
 		defer func() { cancel(); <-done }()
@@ -165,11 +166,12 @@ func TestUptimeWaitRequiresEveryReplicaToReachThreshold(t *testing.T) {
 		// The same tasks cannot satisfy a command role without healthy Docker evidence.
 		commandCtx, stop := context.WithTimeout(context.Background(), time.Second)
 		defer stop()
-		if _, err := waitHealthy(commandCtx, probe, "s", "op", 2, startBudget{}, rolloutTiming{}); err == nil {
+		if _, err := newRolloutWatch(replicaGoal(t, "s", "op", 2), startBudget{}, rolloutTiming{}).wait(commandCtx, replicaReader(probe, "s", "op", 2)); err == nil {
 			t.Fatal("command role accepted running age without Docker health")
 		}
 
 		// The full observer sees candidate coverage complete at 125ms, stays pending until the old task ends, and settles once it retires.
+		old.State = "running"
 		beforeSpec := convergeReplicatedSpec("svc", 2, "previous")
 		desiredSpec := convergeReplicatedSpec("svc", 2, "op")
 		goal, err := rolloutGoal(taskMatch{serviceID: "s", generation: "op"}, desiredSpec, beforeSpec, false)

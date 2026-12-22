@@ -107,7 +107,7 @@ func goWait(t *testing.T, ctx context.Context, wait func(context.Context) error)
 func runWait(t *testing.T, ctx context.Context, e *eventedHealth) chan error {
 	t.Helper()
 	return goWait(t, ctx, func(ctx context.Context) error {
-		_, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{}, rolloutTiming{})
+		_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{}, rolloutTiming{}).wait(ctx, replicaReader(e, "s", "op", 1))
 		return err
 	})
 }
@@ -384,7 +384,12 @@ func TestDrainAndUpdateWaitsAreWokenByEventsToo(t *testing.T) {
 		defer cancel()
 		e := newEventedHealth()
 		// The old task keeps "running" until the test flips healthy, which here stands for the old task having ended.
-		drain := goWait(t, ctx, func(ctx context.Context) error { return waitDrain(ctx, drainView{e}, "s", "new") })
+		drain := goWait(t, ctx, func(ctx context.Context) error {
+			return func() error {
+				_, err := newRolloutWatch(replicaGoal(t, "s", "new", 0), startBudget{}, rolloutTiming{}).wait(ctx, replicaReader(drainView{e}, "s", "new", 0))
+				return err
+			}()
+		})
 		synctest.Wait()
 		if got := e.polls.Load(); got != 1 {
 			t.Fatalf("initial polls = %d, want 1", got)
