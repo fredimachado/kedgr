@@ -84,24 +84,7 @@ update_completed() {
   [ "$st" = completed ]
 }
 
-# update_paused SVC: succeeds when the service's UpdateStatus.State is paused.
-update_paused() {
-  local state
-  state=$(D_TIMEOUT=10 d service inspect \
-    --format '{{.UpdateStatus.State}}' "$1") || return 1
-  [ "$state" = paused ]
-}
-
-# wait_until_paused SVC: bounds waiting for Swarm to reach paused across up to three wait_for windows (45 s).
-wait_until_paused() {
-  local attempt
-  for attempt in 1 2 3; do
-    if wait_for "part D: web UpdateStatus.State is paused" update_paused "$1"; then
-      return 0
-    fi
-  done
-  return 1
-}
+. "$(dirname "$0")/../rollout-pause.sh"
 
 # drift_entry APP: the doctor's drift:APP block, from its name line to the next blank line.
 drift_entry() { adm doctor 2>&1 | awk -v n="name: drift:$1" 'BEGIN { RS = "" } index($0, n) { print }'; }
@@ -278,7 +261,7 @@ partd_running_tasks_before_count=$(awk 'NF { c++ } END { print c + 0 }' <<<"$par
 expect_eq "part D: exactly 2 running web tasks before pause" "2" "$partd_running_tasks_before_count"
 [ "$partd_running_tasks_before_count" -eq 2 ] || finish
 
-out=$(D_TIMEOUT=30 d service update --detach --health-cmd false --update-order start-first --update-parallelism 1 --update-failure-action pause "$web_svc" 2>&1); code=$?
+out=$(pause_service_update "$web_svc" 2>&1); code=$?
 printf '%s\n' "$out" > "$LOG/114-partD-service-update.out"
 expect_code "part D: detached service update to failing health exits 0" 0 "$code" "$out"
 [ "$code" -eq 0 ] || finish
