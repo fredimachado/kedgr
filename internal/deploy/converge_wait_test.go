@@ -1180,9 +1180,12 @@ func TestConvergeWakesAndUnsubscribes(t *testing.T) {
 				health:  map[string]string{"c-t1": "healthy"},
 			}
 			r := newWatchPollReader("svc-1", unhealthy, healthy)
+			inPoll0 := make(chan struct{})
 			releasePoll0 := make(chan struct{})
-			r.onInspect = func(_ context.Context, call int) (bool, engine.ServiceSnapshot, error) {
-				if call == 1 {
+			var held atomic.Bool
+			r.onInspect = func(_ context.Context, idx int) (bool, engine.ServiceSnapshot, error) {
+				if idx == 0 && held.CompareAndSwap(false, true) {
+					close(inPoll0)
 					<-releasePoll0
 				}
 				return false, engine.ServiceSnapshot{}, nil
@@ -1200,7 +1203,8 @@ func TestConvergeWakesAndUnsubscribes(t *testing.T) {
 			}()
 			defer func() { cancel(); <-exited }()
 
-			// Wait until poll 0 is blocked in InspectService, then queue a burst of 5 matching events while unhealthy.
+			// Wait until poll 0 (idx == 0) is blocked in InspectService, then queue a burst of 5 matching events while unhealthy.
+			<-inPoll0
 			synctest.Wait()
 			beforeBurst, _, _, _ := r.pollCounts()
 			if beforeBurst != 1 {
@@ -1208,6 +1212,9 @@ func TestConvergeWakesAndUnsubscribes(t *testing.T) {
 			}
 			for range 5 {
 				r.send(healthStatus("svc-1"))
+			}
+			if queued := len(r.events); queued != 5 {
+				t.Fatalf("queued events before poll 0 returned = %d, want 5", queued)
 			}
 			close(releasePoll0)
 			synctest.Wait()
