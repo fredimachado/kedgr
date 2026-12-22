@@ -498,6 +498,9 @@ func decodeAccessApp(raw json.RawMessage) (AccessApp, error) {
 	if out.Policies == nil {
 		out.Unsupported = append(out.Unsupported, "policies")
 	}
+	if out.Destinations == nil {
+		out.Unsupported = append(out.Unsupported, "destinations")
+	}
 	if out.SessionDuration == "" {
 		out.Unsupported = append(out.Unsupported, "session duration")
 	} else if d, err := time.ParseDuration(out.SessionDuration); err != nil || d < 0 {
