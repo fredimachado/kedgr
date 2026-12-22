@@ -8,13 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -108,6 +111,217 @@ func TestConnectorReplacementRemovalRecovery(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestConnectorCapturedTasksHaveDrainEvidence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, base := newConnectorModeFixture(t)
+		f.applyIngress("initial", connectorModeManifest(t, false))
+		old := f.connectorService().ID
+		e := &connectorDrainEngine{connectorModeEngine: base}
+		f.ctrl.Engine = e
+		f.applyIngress("switch", connectorModeManifest(t, true))
+		if len(e.reads) != 2 {
+			t.Fatalf("drain reads = %+v, want a pending and an empty one", e.reads)
+		}
+		if pending := e.reads[0]; len(pending.tasks) == 0 || pending.drained {
+			t.Errorf("first read = %+v, want running tasks before the drain", pending)
+		}
+		for _, task := range e.reads[0].tasks {
+			if task.ID == "" || task.NodeID == "" || task.ServiceID != old || task.State != "running" {
+				t.Errorf("captured task = %+v, want an identified running task of %s", task, old)
+			}
+		}
+		if empty := e.reads[1]; len(empty.tasks) != 0 || !empty.drained {
+			t.Errorf("second read = %+v, want the confirmed drain", empty)
+		}
+	})
+}
+
+func TestConnectorUnknownDrainKeepsRemovalIntent(t *testing.T) {
+	const canary = "private-canary"
+	for name, first := range map[string]func(id string) ([]engine.ServiceTask, error){
+		"remove": func(id string) ([]engine.ServiceTask, error) {
+			return []engine.ServiceTask{{ID: "t1", ServiceID: id, NodeID: "n1", ContainerID: "c1", State: "remove", DesiredState: "remove", Labels: map[string]string{"note": canary}}}, nil
+		},
+		"failed read": func(string) ([]engine.ServiceTask, error) { return nil, errors.New(canary) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f, base := newConnectorModeFixture(t)
+				f.applyIngress("initial", connectorModeManifest(t, false))
+				before, err := f.store.Bindings(t.Context(), manifest.ConnectorAppName)
+				if err != nil || len(before) != 1 {
+					t.Fatalf("initial bindings = %v, %v", before, err)
+				}
+				e := &connectorDrainEngine{connectorModeEngine: base, first: first}
+				f.ctrl.Engine = e
+				desired := connectorModeManifest(t, true)
+				op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "unknown-drain", Kind: "ingress", Manifest: desired}})
+				if op.State != "recovery_required" || op.Public.Category().Code() != reason.ConnectorReplaceRecovery {
+					t.Fatalf("operation = %s %q, want recovery of the connector replacement", op.State, op.Public.Category().Code())
+				}
+				if category, _ := OperationMessages(op); category != "connector replacement recovery required" {
+					t.Errorf("public message = %q", category)
+				}
+				if history := fmt.Sprintf("%+v", op); strings.Contains(history, canary) {
+					t.Errorf("operation repeats private text: %s", history)
+				}
+				if len(e.reads) != 1 {
+					t.Errorf("drain reads = %d, want none after the unknown one", len(e.reads))
+				}
+				after, err := f.store.Bindings(t.Context(), manifest.ConnectorAppName)
+				if err != nil || !slices.Equal(after, before) {
+					t.Errorf("bindings = %v, %v, want %v", after, err, before)
+				}
+				if err := e.checkRemovalJournal(t.Context(), before[0].ServiceID, "intent"); err != nil {
+					t.Errorf("removal intent did not stay unfinished: %v", err)
+				}
+				if live, err := e.InspectService(t.Context(), before[0].Name); !serviceMissing(err) {
+					t.Errorf("connector after the unknown drain = %s, %v, want none", live.ID, err)
+				}
+
+				if err := f.ctrl.Recover(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				assertConnectorForgotten(t, f)
+				f.applyIngress("retry", desired)
+				assertConnectorMode(t, f, base, before[0].ServiceID, true)
+			})
+		})
+	}
+}
+
+func TestConnectorDrainWaitsOnlyForSeenTasks(t *testing.T) {
+	const inspectionFailed = "task inspection failed"
+	task := func(state, container string) []engine.ServiceTask {
+		return []engine.ServiceTask{{ID: "t1", ServiceID: "s", NodeID: "n1", ContainerID: container, State: state, DesiredState: "remove"}}
+	}
+	for _, tc := range []struct {
+		name   string
+		first  []engine.ServiceTask
+		err    error
+		expire bool // the context ends during the first read
+		reads  int
+		want   string // the error, or empty when drained
+	}{
+		{"running", task("running", "c1"), nil, false, 2, ""},
+		{"starting", task("starting", ""), nil, false, 2, ""},
+		{"rejected with a container", task("rejected", "c1"), nil, false, 2, ""},
+		{"rejected without a container", task("rejected", ""), nil, false, 1, ""},
+		{"stopped", task("shutdown", "c1"), nil, false, 1, ""},
+		{"no tasks", nil, nil, false, 1, ""},
+		{"orphaned", task("orphaned", ""), nil, false, 2, ""},
+		{"orphaned at the deadline", task("orphaned", ""), nil, true, 1, errServiceDrainDeadline.Error()},
+		{"remove", task("remove", "c1"), nil, false, 1, inspectionFailed},
+		{"failed read", nil, errors.New("private-canary"), false, 1, inspectionFailed},
+		{"no tasks at the deadline", nil, nil, true, 1, errServiceDrainDeadline.Error()},
+		{"running at the deadline", task("running", "c1"), nil, true, 1, errServiceDrainDeadline.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), removeServiceWait)
+				defer cancel()
+				e := &drainScript{diagFake: newDiagFake()}
+				e.list = func() ([]engine.ServiceTask, error) {
+					if e.reads > 1 {
+						return nil, nil
+					}
+					if tc.expire {
+						cancel()
+					}
+					return tc.first, tc.err
+				}
+				start := time.Now()
+				got := ""
+				if err := (&Controller{Engine: e, Hosts: hostOf(e)}).waitRemovedTasks(ctx, "s"); err != nil {
+					got = err.Error()
+				}
+				if got != tc.want || e.reads != tc.reads {
+					t.Errorf("error %q after %d reads, want %q after %d", got, e.reads, tc.want, tc.reads)
+				}
+				if waited := time.Since(start) > 0; waited != (tc.reads > 1) {
+					t.Errorf("waited %s for %d reads", time.Since(start), e.reads)
+				}
+			})
+		})
+	}
+	t.Run("missing reader", func(t *testing.T) {
+		e := newDiagFake()
+		err := (&Controller{Engine: e, Hosts: hostOf(e)}).waitRemovedTasks(t.Context(), "s")
+		if err == nil || err.Error() != inspectionFailed {
+			t.Errorf("error = %v, want %q", err, inspectionFailed)
+		}
+	})
+}
+
+// No ingress fixture here: its Cloudflare socket would keep the bubble's clock from reaching the deadline.
+func TestConnectorOrphanedDrainKeepsBinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := openStore(t)
+		bound := state.Binding{App: manifest.ConnectorAppName, Role: "connector", Unit: 1, Name: "connector", ServiceID: "s"}
+		seedDeployed(t, s, manifest.ConnectorAppName, bound)
+		op, _, err := s.Admit(t.Context(), state.Admission{RequestID: "replace", ActorID: "admin", Kind: "ingress", App: manifest.ConnectorAppName, PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasks := []engine.ServiceTask{{ID: "t1", ServiceID: "s", NodeID: "removed", State: "orphaned", DesiredState: "remove"}}
+		e := &drainScript{diagFake: newDiagFake()}
+		e.list = func() ([]engine.ServiceTask, error) { return tasks, nil }
+		c := &Controller{Engine: e, Hosts: hostOf(e), Store: s}
+		start := time.Now()
+		err = c.replaceConnectorRole(t.Context(), op.ID, state.Intent{Role: bound.Role, Name: bound.Name, ServiceID: bound.ServiceID, Before: json.RawMessage(`{}`)})
+		if !errors.Is(err, errServiceDrainDeadline) || time.Since(start) != removeServiceWait || e.reads < 2 {
+			t.Errorf("error %v after %s and %d reads, want the drain deadline after %s", err, time.Since(start), e.reads, removeServiceWait)
+		}
+		if bindings, err := s.Bindings(t.Context(), manifest.ConnectorAppName); err != nil || len(bindings) != 1 || bindings[0].ServiceID != "s" {
+			t.Errorf("bindings = %v, %v, want the old one", bindings, err)
+		}
+		intents, err := s.Intents(t.Context(), op.ID)
+		if err != nil || len(intents) != 1 || intents[0].Phase != "intent" {
+			t.Fatalf("intents = %+v, %v, want one unfinished removal", intents, err)
+		}
+		tasks = nil
+		if err := c.finishConnectorReplacement(t.Context(), op.ID, intents[0]); err != nil {
+			t.Fatal(err)
+		}
+		if bindings, err := s.Bindings(t.Context(), manifest.ConnectorAppName); err != nil || len(bindings) != 0 {
+			t.Errorf("bindings after the drain = %v, %v, want none", bindings, err)
+		}
+	})
+}
+
+type drainScript struct {
+	*diagFake
+	list  func() ([]engine.ServiceTask, error)
+	reads int
+}
+
+func (e *drainScript) RemovedServiceTasks(context.Context, string) ([]engine.ServiceTask, error) {
+	e.reads++
+	return e.list()
+}
+
+// connectorDrainEngine records the listings of the deleted service. first, when set, answers the first one.
+type connectorDrainEngine struct {
+	*connectorModeEngine
+	first func(id string) ([]engine.ServiceTask, error)
+	reads []drainRead
+}
+
+type drainRead struct {
+	tasks   []engine.ServiceTask
+	drained bool
+}
+
+func (e *connectorDrainEngine) RemovedServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
+	list := func() ([]engine.ServiceTask, error) { return e.connectorModeEngine.RemovedServiceTasks(ctx, id) }
+	if e.first != nil && len(e.reads) == 0 {
+		list = func() ([]engine.ServiceTask, error) { return e.first(id) }
+	}
+	tasks, err := list()
+	e.reads = append(e.reads, drainRead{tasks, e.drained})
+	return tasks, err
 }
 
 func connectorModePlan(t *testing.T, f *ingressFixture, req Request) []byte {
@@ -244,6 +458,15 @@ func (e *connectorModeEngine) DeleteService(ctx context.Context, id string) erro
 	tasks, err := e.loggedEngine.ServiceTasks(ctx, id)
 	if err != nil {
 		return err
+	}
+	// boundFake lists its task without the identities that every assigned Swarm task has.
+	for n := range tasks {
+		if tasks[n].ID == "" {
+			tasks[n].ID = fmt.Sprintf("%s-task-%d", id, n+1)
+		}
+		if tasks[n].NodeID == "" {
+			tasks[n].NodeID = fmt.Sprintf("n%d", n+1)
+		}
 	}
 	e.oldID, e.oldTasks, e.drainReads, e.drained = id, tasks, 0, false
 	return e.loggedEngine.DeleteService(ctx, id)

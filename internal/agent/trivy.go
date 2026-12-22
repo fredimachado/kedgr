@@ -728,8 +728,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	gaps := append(slices.Clone(before.Gaps), after.Gaps...)
 	gaps = append(gaps, changedTrivyOwnership(before, after)...)
 	gaps = append(gaps, trivyTaskGaps(colCtx, eng.Cluster(), owners, after.Servers)...)
-	retirementChecked, retirementGaps := c.retirementEvidence(colCtx, prev, owners, after)
-	gaps = append(gaps, retirementGaps...)
+	retirement := c.retirementEvidence(colCtx, prev, owners, after)
 	prevForMerge := prev
 	if !hasPrev {
 		prevForMerge = trivy.Checkpoint{}
@@ -741,11 +740,11 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	now := trivy.Now().UTC()
 	validNow := trivyValidationNow(now)
 	next, err := trivy.Merge(prevForMerge, trivy.Evidence{
+		Retirement:        retirement,
 		Servers:           observations,
 		Owners:            owners,
 		Gaps:              gaps,
 		OwnershipComplete: complete && colCtx.Err() == nil,
-		RetirementChecked: retirementChecked,
 	}, now)
 	if err != nil {
 		c.logWarn(ctx, "trivy merge failed")

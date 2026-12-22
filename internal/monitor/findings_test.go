@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"kedgr/internal/state"
 )
@@ -319,6 +320,34 @@ func TestFindingKeysSurviveDetailTruncation(t *testing.T) {
 	r.step(time.Minute)
 	if got := r.notifier.messages(); len(got) != 2 || got[1] != "🟠 new finding: demo/lab ports: port 0.0.0.0:20000" {
 		t.Fatalf("messages after a finding beyond the detail: %q", got[1:])
+	}
+}
+
+func TestNormalizeReservesDetailSuffix(t *testing.T) {
+	const suffix = "Not checked: container ports."
+	fill := maxDetail - len(" "+suffix)
+	for _, tc := range []struct{ name, detail, suffix, want string }{
+		{"no suffix", strings.Repeat("a", maxDetail+1), "", strings.Repeat("a", maxDetail-3) + "..."},
+		{"short", "port a.", suffix, "port a. " + suffix},
+		{"suffix alone", "", suffix, suffix},
+		{"at the limit", strings.Repeat("a", fill), suffix, strings.Repeat("a", fill) + " " + suffix},
+		{"over the limit", strings.Repeat("a", fill+1), suffix, strings.Repeat("a", fill-3) + "... " + suffix},
+		{"cut inside a character", strings.Repeat("a", fill-4) + "éé" + strings.Repeat("a", 9), suffix, strings.Repeat("a", fill-4) + "... " + suffix},
+		{"suffix over the limit", "port a.", strings.Repeat("s", maxDetail), "port a. " + strings.Repeat("s", maxDetail-11) + "..."},
+	} {
+		r := Result{State: Warning, Detail: tc.detail, Findings: []Finding{{Key: "a", Text: "port a"}}}
+		full := tc.detail
+		if tc.suffix != "" {
+			r.AppendDetailSuffix(tc.suffix)
+			full = strings.TrimPrefix(tc.detail+" "+tc.suffix, " ")
+		}
+		if r.Detail != full {
+			t.Errorf("%s: live detail = %q, want all of it", tc.name, r.Detail)
+		}
+		want := Result{State: Warning, Detail: tc.want, Findings: r.Findings}
+		if got := normalize(r); !reflect.DeepEqual(got, want) || len(got.Detail) > maxDetail || !utf8.ValidString(got.Detail) {
+			t.Errorf("%s: stored %+v, want %+v", tc.name, got, want)
+		}
 	}
 }
 

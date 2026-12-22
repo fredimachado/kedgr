@@ -19,7 +19,8 @@ import (
 )
 
 func TestConnectorRemovalRecoversThroughUnfilteredTasks(t *testing.T) {
-	for _, badList := range []string{"HTTP failure", "null", "missing service ID", "truncated stream", "large unrelated history"} {
+	for _, badList := range []string{"HTTP failure", "null", "missing service ID", "truncated stream", "large unrelated history", "partial content",
+		"orphaned without a node", "remove", "unknown state", "missing task ID", "missing terminal node"} {
 		t.Run(badList, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f, base := newConnectorModeFixture(t)
@@ -67,7 +68,7 @@ func (e *removedTaskEngine) RemovedServiceTasks(ctx context.Context, id string) 
 		return e.ServiceTasks(ctx, id)
 	}
 	tasks, err := e.tasks.RemovedServiceTasks(ctx, id)
-	if err == nil && len(tasks) == 1 && tasks[0].ServiceID == id && tasks[0].State == "shutdown" {
+	if err == nil && len(tasks) == 1 && tasks[0].ServiceID == id && tasks[0].ID != "" && tasks[0].NodeID != "" && tasks[0].State == "shutdown" {
 		e.mu.Lock()
 		e.drained = true
 		e.mu.Unlock()
@@ -104,8 +105,41 @@ func removedTaskManager(t *testing.T, e *removedTaskEngine) engine.Cluster {
 			return
 		}
 		e.unfiltered.Add(1)
+		e.mu.Lock()
+		old := e.oldID
+		e.mu.Unlock()
+		row := func(id, node, state string) map[string]any {
+			return map[string]any{"ID": id, "ServiceID": old, "NodeID": node, "DesiredState": "remove",
+				"Status": map[string]any{"State": state, "ContainerStatus": map[string]string{"ContainerID": "old-container"}}}
+		}
+		// The socket keeps the bubble's clock still, so only an event can end a wait for the next listing.
+		changed := func() {
+			select {
+			case e.events.events <- engine.Event{Type: "kedgr", Action: "resync"}:
+			default:
+			}
+		}
 		if e.injected.CompareAndSwap(false, true) {
+			defer changed()
+			inconclusive := map[string]map[string]any{
+				"orphaned without a node": row("old-task", "", "orphaned"),
+				"remove":                  row("old-task", "n1", "remove"),
+				"unknown state":           row("old-task", "n1", "future-state"),
+				"missing task ID":         row("", "n1", "shutdown"),
+				"missing terminal node":   row("old-task", "", "shutdown"),
+			}
+			if bad, ok := inconclusive[e.badList]; ok {
+				if err := json.NewEncoder(w).Encode([]any{bad}); err != nil {
+					return
+				}
+				return
+			}
 			switch e.badList {
+			case "partial content":
+				w.WriteHeader(http.StatusPartialContent)
+				if err := json.NewEncoder(w).Encode([]any{row("old-task", "n1", "shutdown")}); err != nil {
+					return
+				}
 			case "null":
 				if err := json.NewEncoder(w).Encode(nil); err != nil {
 					return
@@ -123,15 +157,12 @@ func removedTaskManager(t *testing.T, e *removedTaskEngine) engine.Cluster {
 			}
 			return
 		}
-		e.mu.Lock()
-		old := e.oldID
-		e.mu.Unlock()
 		state := "shutdown"
 		if !e.assigned.Load() {
 			state = "assigned"
 		}
 		body := []any{
-			map[string]any{"ID": "old-task", "ServiceID": old, "DesiredState": "remove", "Status": map[string]string{"State": state}},
+			row("old-task", "n1", state),
 			map[string]any{"ID": "other-task", "ServiceID": old + "suffix", "DesiredState": "running", "Status": map[string]string{"State": "assigned"}},
 		}
 		if e.badList == "large unrelated history" {
@@ -145,10 +176,7 @@ func removedTaskManager(t *testing.T, e *removedTaskEngine) engine.Cluster {
 		if state == "assigned" {
 			e.assigned.Store(true)
 			// The old task moves to terminal state after this delivered observation.
-			select {
-			case e.events.events <- engine.Event{Type: "kedgr", Action: "resync"}:
-			default:
-			}
+			changed()
 		}
 	})}
 	served := make(chan error, 1)

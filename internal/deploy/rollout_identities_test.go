@@ -327,7 +327,7 @@ func TestRolloutProducersReturnFailureIdentities(t *testing.T) {
 			defer cancel()
 			e := &removedTasksFake{
 				diagFake: newDiagFake(),
-				removed:  []engine.ServiceTask{{ID: "t1", ServiceID: "s", State: "running"}},
+				removed:  []engine.ServiceTask{{ID: "t1", ServiceID: "s", NodeID: "n1", State: "running"}},
 			}
 			c := &Controller{Engine: e, Hosts: hostOf(e)}
 			err := c.waitRemovedTasks(ctx, "s")

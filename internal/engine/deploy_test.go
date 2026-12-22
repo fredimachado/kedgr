@@ -519,6 +519,10 @@ func TestInventoryClientTimeoutBeforeHeadersVsBodyTimeout(t *testing.T) {
 			_, err := e.InventoryContainers(ctx)
 			return err
 		}},
+		{"service tasks", func(ctx context.Context, e *testDocker) error {
+			_, err := e.ServiceTasks(ctx, "svc1")
+			return err
+		}},
 	}
 	for _, tc := range calls {
 		t.Run(tc.name+"/before_headers", func(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/observation"
 	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
@@ -105,34 +106,36 @@ func (c *Controller) finishConnectorReplacement(ctx context.Context, opID string
 	return c.Store.MarkStep(ctx, opID, i.Ordinal, "finished", json.RawMessage(`{}`))
 }
 
-// A removed service can no longer be resolved by Docker's service filter. Require a successful complete inventory
-// without nonterminal tasks before clearing its binding; desired=remove alone does not mean a task has stopped.
+// waitRemovedTasks returns nil only when the deleted service is proven to have no task that may still run. Tasks that may
+// run are waited for; an inconclusive list ends the wait, so that recovery reads again while the binding still exists.
 func (c *Controller) waitRemovedTasks(ctx context.Context, id string) error {
-	reader, ok := c.engine().(interface {
-		RemovedServiceTasks(context.Context, string) ([]engine.ServiceTask, error)
-	})
+	type drainDecision uint8
+	const (
+		drainUnknown drainDecision = iota
+		drainPending
+		drainComplete
+	)
+	reader, ok := c.engine().(engine.RemovedTaskReader)
 	if !ok {
 		return errors.New("task inspection failed")
 	}
+	source := engine.RemovedService(reader)
 	pace := newPacer(c.engine(), serviceEvents(id))
 	defer pace.close()
 	for {
-		tasks, err := reader.RemovedServiceTasks(ctx, id)
-		if err != nil {
-			return errors.New("task inspection failed")
-		}
+		decision := observation.Fold(engine.ObserveServiceTasks(ctx, id, source),
+			func([]engine.ServiceTask) drainDecision { return drainPending },
+			func() drainDecision { return drainComplete },
+			func(string) drainDecision { return drainUnknown },
+		)
 		if ctx.Err() != nil {
 			return errServiceDrainDeadline
 		}
-		drained := true
-		for _, task := range tasks {
-			if task.ServiceID == id && !taskEnded(task.State) {
-				drained = false
-				break
-			}
-		}
-		if drained {
+		switch decision {
+		case drainComplete:
 			return nil
+		case drainUnknown:
+			return errors.New("task inspection failed")
 		}
 		if !pace.wait(ctx) {
 			return errServiceDrainDeadline

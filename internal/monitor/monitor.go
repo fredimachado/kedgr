@@ -55,6 +55,21 @@ type Result struct {
 	Findings []Finding
 	// FindingsIncomplete prevents missing evidence from establishing absence.
 	FindingsIncomplete bool
+	// detailSuffixBytes is the length of the end of Detail that the stored detail keeps when it is shortened.
+	detailSuffixBytes int
+}
+
+// AppendDetailSuffix adds a fixed diagnostic to the detail, which a stored detail keeps when the text before it is cut. The
+// caller must not build suffix from outside text. A suffix that leaves no room for that text is cut like the rest.
+func (r *Result) AppendDetailSuffix(suffix string) {
+	if r.Detail != "" {
+		suffix = " " + suffix
+	}
+	r.Detail += suffix
+	r.detailSuffixBytes = 0
+	if len(suffix) <= maxDetail-len("...") {
+		r.detailSuffixBytes = len(suffix)
+	}
 }
 
 // Check is one scheduled condition.
@@ -721,7 +736,11 @@ func normalize(r Result) Result {
 	default:
 		r = Result{State: Unknown, Detail: "invalid result"}
 	}
-	r.Detail = truncate(r.Detail, maxDetail)
+	if len(r.Detail) > maxDetail {
+		start := len(r.Detail) - r.detailSuffixBytes
+		r.Detail = truncate(r.Detail[:start], maxDetail-r.detailSuffixBytes) + r.Detail[start:]
+	}
+	r.detailSuffixBytes = 0
 	return r
 }
 

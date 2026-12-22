@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"kedgr/internal/observation"
 )
 
 func mergeWorkload(env, app, role string) Workload {
@@ -290,7 +292,7 @@ func TestMergeCriticalWinsAndFindingsChangeAtSameSeverity(t *testing.T) {
 	if !a3.Complete || a3.Severity() != "warning" || len(a3.Findings) != 1 || a3.Findings[0].Finding.Advisory != "CVE-2026-3002" {
 		t.Fatalf("a3 = %+v (sev=%q), want updated same-severity advisory CVE-2026-3002", a3, a3.Severity())
 	}
-	if Detail(a2.Findings, !a2.Complete) == Detail(a3.Findings, !a3.Complete) {
+	if Detail(a2.Findings) == Detail(a3.Findings) {
 		t.Fatal("same-severity advisory change did not update detail")
 	}
 }
@@ -1178,7 +1180,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 		},
 		Owners:            owners,
 		OwnershipComplete: true,
-		RetirementChecked: map[Workload]bool{w: true},
+		Retirement:        map[Workload]observation.Observation[struct{}]{w: observation.ProvenAbsent[struct{}]()},
 	}, now1)
 	if err != nil {
 		t.Fatalf("initial merge: %v", err)
@@ -1192,7 +1194,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 			},
 			Owners:            []Owner{},
 			OwnershipComplete: true,
-			RetirementChecked: map[Workload]bool{w: true},
+			Retirement:        map[Workload]observation.Observation[struct{}]{w: observation.ProvenAbsent[struct{}]()},
 		}, now2)
 		if err != nil {
 			t.Fatalf("Merge: %v", err)
@@ -1233,7 +1235,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 			},
 			Owners:            owners,
 			OwnershipComplete: true,
-			RetirementChecked: map[Workload]bool{w: true},
+			Retirement:        map[Workload]observation.Observation[struct{}]{w: observation.ProvenAbsent[struct{}]()},
 		}, now2)
 		if err != nil {
 			t.Fatalf("Merge: %v", err)
@@ -1252,7 +1254,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 			},
 			Owners:            []Owner{},
 			OwnershipComplete: true,
-			RetirementChecked: map[Workload]bool{w: true},
+			Retirement:        map[Workload]observation.Observation[struct{}]{w: observation.ProvenAbsent[struct{}]()},
 		}, now2)
 		if err != nil {
 			t.Fatalf("Merge: %v", err)
@@ -2756,7 +2758,7 @@ func TestMergeRunningUnownedPairBlocksRetirement(t *testing.T) {
 	w := mergeWorkload("prod", "web", "app")
 	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9001")}}})
 	cp := mergeReportCheckpoint(t, Checkpoint{}, r, now)
-	ev := Evidence{RetirementChecked: map[Workload]bool{w: true}, Servers: []Observation{{Server: "alpha", NodeID: "node-a", Report: r, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(1)})}}, Owners: []Owner{}, OwnershipComplete: true}
+	ev := Evidence{Retirement: map[Workload]observation.Observation[struct{}]{w: observation.ProvenAbsent[struct{}]()}, Servers: []Observation{{Server: "alpha", NodeID: "node-a", Report: r, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(1)})}}, Owners: []Owner{}, OwnershipComplete: true}
 	var err error
 	cp, err = Merge(cp, ev, now)
 	if err != nil {
@@ -2774,6 +2776,145 @@ func TestMergeRunningUnownedPairBlocksRetirement(t *testing.T) {
 	}
 	if hasAssessment(cp, w) {
 		t.Errorf("confirmed empty inventory did not retire workload: %+v", cp.Assessments)
+	}
+}
+
+func TestMergeRetirementObservation(t *testing.T) {
+	slot := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w, other := mergeWorkload("prod", "web", "app"), mergeWorkload("prod", "api", "app")
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9001")}}})
+	first := mergeReportCheckpoint(t, Checkpoint{}, r, now)
+	absent := observation.ProvenAbsent[struct{}]()
+	conditions := []struct {
+		name  string
+		block func(*Evidence)
+	}{
+		{"healthy evidence", nil},
+		{"unavailable inventory", func(ev *Evidence) { ev.Servers[0].Inventory = nil }},
+		{"observed running pair", func(ev *Evidence) {
+			ev.Servers[0].Inventory = makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(1)})
+		}},
+		{"coverage gap", func(ev *Evidence) { ev.Gaps = []Gap{{Workload: w, Reason: "service inspection failed"}} }},
+		{"incomplete ownership", func(ev *Evidence) { ev.OwnershipComplete = false }},
+		{"newer failed scan", func(ev *Evidence) {
+			ev.Servers[0].Report = makeReport("alpha", "node-a", slot.Add(2*time.Minute), slot.Add(3*time.Minute), slot.Add(24*time.Hour), Failed, "database", nil)
+		}},
+	}
+	for _, tc := range []struct {
+		name       string
+		retirement map[Workload]observation.Observation[struct{}]
+		reason     string
+	}{
+		{"absent", map[Workload]observation.Observation[struct{}]{w: absent}, ""},
+		{"seen", map[Workload]observation.Observation[struct{}]{w: observation.Seen(struct{}{})}, "retirement unconfirmed"},
+		{"unknown tasks", map[Workload]observation.Observation[struct{}]{w: observation.Unknown[struct{}]("task inventory unavailable")}, "task inventory unavailable"},
+		{"unknown with another reason", map[Workload]observation.Observation[struct{}]{w: observation.Unknown[struct{}]("private-canary")}, "retirement unconfirmed"},
+		{"missing entry", map[Workload]observation.Observation[struct{}]{other: absent}, "retirement unconfirmed"},
+		{"no map", nil, "retirement unconfirmed"},
+	} {
+		for _, condition := range conditions {
+			ev := Evidence{Retirement: tc.retirement, Servers: []Observation{{Server: "alpha", NodeID: "node-a", Report: r, Inventory: makeInventory("alpha", "node-a", now)}}, Owners: []Owner{}, OwnershipComplete: true}
+			if condition.block != nil {
+				condition.block(&ev)
+			}
+			cp, err := Merge(first, ev, now)
+			if err != nil {
+				t.Fatalf("%s, %s: %v", tc.name, condition.name, err)
+			}
+			if retired := !hasAssessment(cp, w); retired != (tc.name == "absent" && condition.block == nil) {
+				t.Errorf("%s, %s: retired = %t", tc.name, condition.name, retired)
+				continue
+			} else if retired {
+				continue
+			}
+			if a := findAssessment(t, cp, w); a.Complete || a.Severity() != "critical" || a.TaskReason != tc.reason {
+				t.Errorf("%s, %s: kept assessment %+v, want an open critical incident with reason %q", tc.name, condition.name, a, tc.reason)
+			}
+		}
+	}
+}
+
+func TestMergeTaskReasonComesFromApprovedGaps(t *testing.T) {
+	slot := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w, other := mergeWorkload("prod", "web", "app"), mergeWorkload("prod", "api", "app")
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w, other}, Findings: []Finding{}}})
+	ev := Evidence{
+		Servers:           []Observation{{Server: "alpha", NodeID: "node-a", Report: r, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(1)}, RunningPair{Workload: other, ImageID: imageID(1)})}},
+		Owners:            []Owner{imageOwner(w, "svc-web", "web"), imageOwner(other, "svc-api", "api")},
+		OwnershipComplete: true,
+	}
+	cp := Checkpoint{}
+	for _, tc := range []struct {
+		name string
+		gaps []Gap
+		want string
+	}{
+		{"task inventory", []Gap{{Workload: w, Reason: "task inventory unavailable"}}, "task inventory unavailable"},
+		{"unregistered node", []Gap{{Workload: w, NodeID: "node-b", Reason: "unregistered swarm node"}}, "unregistered swarm node"},
+		{"both", []Gap{{Workload: w, NodeID: "node-b", Reason: "unregistered swarm node"}, {Workload: w, Reason: "task inventory unavailable"}}, "task inventory unavailable"},
+		{"another reason", []Gap{{Workload: w, Reason: "private-canary"}}, ""},
+		{"complete", nil, ""},
+	} {
+		ev.Gaps = tc.gaps
+		var err error
+		if cp, err = Merge(cp, ev, now); err != nil {
+			t.Fatal(err)
+		}
+		if a := findAssessment(t, cp, w); a.TaskReason != tc.want || a.Complete != (tc.gaps == nil) {
+			t.Errorf("%s: complete %t, reason %q, want reason %q", tc.name, a.Complete, a.TaskReason, tc.want)
+		}
+		if a := findAssessment(t, cp, other); a.TaskReason != "" || !a.Complete {
+			t.Errorf("%s reached another workload: %+v", tc.name, a)
+		}
+	}
+}
+
+func TestTaskReasonIsNotCheckpointData(t *testing.T) {
+	slot := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{}}})
+	ev := Evidence{
+		Servers:           []Observation{{Server: "alpha", NodeID: "node-a", Report: r, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(1)})}},
+		Owners:            []Owner{imageOwner(w, "svc-web", "web")},
+		Gaps:              []Gap{{Workload: w, Reason: "task inventory unavailable"}},
+		OwnershipComplete: true,
+	}
+	cp, err := Merge(Checkpoint{}, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := findAssessment(t, cp, w); a.TaskReason != "task inventory unavailable" {
+		t.Fatalf("reason before encoding = %q", a.TaskReason)
+	}
+	plain := cloneAssessment(findAssessment(t, cp, w))
+	plain.TaskReason = ""
+	older := cp
+	older.Assessments = []Assessment{plain}
+	stored := encoded(t, older)
+	if got := encoded(t, cp); !bytes.Equal(got, stored) {
+		t.Fatalf("reason changed the stored checkpoint: %s", got)
+	}
+	restored, err := DecodeCheckpoint(stored, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := findAssessment(t, restored, w); a.TaskReason != "" || a.Complete || !bytes.Equal(encoded(t, restored), stored) {
+		t.Fatalf("restored assessment = %+v", a)
+	}
+	if fresh, err := Merge(restored, ev, now); err != nil || findAssessment(t, fresh, w).TaskReason != "task inventory unavailable" {
+		t.Fatalf("first fresh merge = %+v, %v", fresh.Assessments, err)
+	}
+	for _, member := range []string{"task_reason", "TaskReason"} {
+		forged := bytes.Replace(stored, []byte(`"complete":false`), []byte(`"complete":false,"`+member+`":"task inventory unavailable"`), 1)
+		if bytes.Equal(forged, stored) {
+			t.Fatal("fixture has no incomplete assessment")
+		}
+		if _, err := DecodeCheckpoint(forged, now); err == nil {
+			t.Errorf("checkpoint member %s accepted", member)
+		}
 	}
 }
 
@@ -2976,7 +3117,7 @@ func TestMergeDeduplicatedDetailPreservesImageCoverage(t *testing.T) {
 	if len(initial.Findings) != 2 || initial.Findings[0].ImageID != imageID(1) || initial.Findings[1].ImageID != imageID(2) {
 		t.Fatalf("projection collapsed image coverage: %+v", initial)
 	}
-	if detail := Detail(initial.Findings, false); !strings.HasPrefix(detail, "1 critical, 0 high") || strings.Count(detail, f.Advisory) != 1 || !strings.Contains(detail, "alpha, beta") {
+	if detail := Detail(initial.Findings); !strings.HasPrefix(detail, "1 critical, 0 high") || strings.Count(detail, f.Advisory) != 1 || !strings.Contains(detail, "alpha, beta") {
 		t.Fatalf("image-specific evidence rendered twice: %q", detail)
 	}
 	// Different fixes on one image are distinct assessment rows, including after decoding.

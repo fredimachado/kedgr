@@ -301,13 +301,13 @@ func (c *Cluster) kickTrivy() {
 func (c *Cluster) acceptPublicPorts(ctx context.Context) (api.AcceptedPublicPorts, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	reading := readPublicPorts(ctx, c.shared.Engine)
-	if len(reading.missing) > 0 {
+	ports, missing := readPublicPorts(ctx, c.shared.Engine).exposed()
+	if len(missing) > 0 || ctx.Err() != nil {
 		return api.AcceptedPublicPorts{}, api.NewError(503, "public_ports_unavailable", "cannot read all public ports; acceptance unchanged", ctx.Err())
 	}
-	result := api.AcceptedPublicPorts{Server: c.hostname, Accepted: make([]string, 0, len(reading.ports))}
-	keys := make([]string, 0, len(reading.ports))
-	for _, port := range reading.ports {
+	result := api.AcceptedPublicPorts{Server: c.hostname, Accepted: make([]string, 0, len(ports))}
+	keys := make([]string, 0, len(ports))
+	for _, port := range ports {
 		keys = append(keys, port.key())
 		result.Accepted = append(result.Accepted, portLine(port, agentPortOf(c.alertConfig.Listen)))
 	}

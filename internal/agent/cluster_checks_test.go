@@ -181,7 +181,7 @@ func TestAcceptPublicPortsReadsCurrentInventory(t *testing.T) {
 }
 
 func TestAcceptPublicPortsRefusesIncompleteInventory(t *testing.T) {
-	for _, source := range []string{"Docker", "malformed Docker", "host sockets", "state write"} {
+	for _, source := range []string{"Docker", "malformed Docker", "missing protocol", "malformed later row", "rows with an error", "late answer", "host sockets", "state write"} {
 		t.Run(source, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				setHostFiles(t, map[string]string{"proc/net/tcp": acceptedListener})
@@ -193,6 +193,14 @@ func TestAcceptPublicPortsRefusesIncompleteInventory(t *testing.T) {
 					f.daemon.err = fmt.Errorf("private Docker diagnostic")
 				case "malformed Docker":
 					f.daemon.ports = []engine.PublishedPort{{IP: "private-invalid-address", PublicPort: 5432, Type: "tcp"}}
+				case "missing protocol":
+					f.daemon.ports = []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 5432}}
+				case "malformed later row":
+					f.daemon.ports = []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp"}, {IP: "0.0.0.0", PublicPort: 5433, Type: "TCP"}}
+				case "rows with an error":
+					f.daemon.ports, f.daemon.err = []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp"}}, fmt.Errorf("private Docker diagnostic")
+				case "late answer":
+					f.daemon.ports, f.daemon.late = []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp"}}, true
 				case "host sockets":
 					setHostFiles(t, map[string]string{})
 				case "state write":
@@ -207,7 +215,7 @@ func TestAcceptPublicPortsRefusesIncompleteInventory(t *testing.T) {
 					t.Fatalf("%s: %d %s", source, w.Code, w.Body.String())
 				}
 				wantAcceptedBindings(t, f.h.cluster, "0.0.0.0:6501")
-
+				wantNoAcceptOperations(t, f)
 			})
 		})
 	}

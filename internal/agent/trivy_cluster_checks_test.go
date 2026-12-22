@@ -393,7 +393,7 @@ func TestCollectorInitialScheduleReadPreservesFailuresAndFindings(t *testing.T) 
 		cp := vulnerabilityFixture(trivyCritFinding)
 		cp.Coverage[0].Next = trivy.Now().Add(-2 * trivy.RunBudget)
 		col := &trivyCollector{current: cp, hasCurrent: true, initialScheduleRead: true}
-		if got := vulnerabilityResult(col.snapshot().Assessments[0]); got.State != monitor.Critical {
+		if got := vulnerabilityResults(col.snapshot().Assessments[:1]); got.State != monitor.Critical {
 			t.Fatalf("startup hid findings: %+v", got)
 		}
 		col.current.Coverage[0].Status, col.current.Coverage[0].Reason = trivy.Failed, "database"
@@ -401,7 +401,7 @@ func TestCollectorInitialScheduleReadPreservesFailuresAndFindings(t *testing.T) 
 		if got.Coverage[0].Status != trivy.Failed || !got.Coverage[0].Next.Equal(cp.Coverage[0].Next) {
 			t.Fatalf("startup hid established failure: %+v", got.Coverage[0])
 		}
-		if got := vulnerabilityResult(got.Assessments[0]); got.State != monitor.Critical {
+		if got := vulnerabilityResults(got.Assessments[:1]); got.State != monitor.Critical {
 			t.Fatalf("failure hid findings: %+v", got)
 		}
 	})
