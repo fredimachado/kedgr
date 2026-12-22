@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -18,7 +19,7 @@ type convergenceUse struct {
 
 // convergenceUses checks references, not calls: saving a method value or using a
 // method expression must obey the same ownership as calling it directly.
-func convergenceUses(files []*ast.File, info *types.Info) []convergenceUse {
+func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, []convergenceUse) {
 	const deploy = "kedgr/internal/deploy"
 	const engine = "kedgr/internal/engine"
 	objects := map[string]types.Object{}
@@ -58,14 +59,6 @@ func convergenceUses(files []*ast.File, info *types.Info) []convergenceUse {
 		}
 		return nil
 	}
-	allowed := func(owner types.Object, names ...string) bool {
-		for _, name := range names {
-			if obj := objects[deploy+"."+name]; obj != nil && obj == owner {
-				return true
-			}
-		}
-		return false
-	}
 	task := lookupType(engine, "ServiceTask")
 	native := lookupType(engine, "UpdateStatus")
 	evidence := lookupType(deploy, "taskEvidence")
@@ -75,9 +68,9 @@ func convergenceUses(files []*ast.File, info *types.Info) []convergenceUse {
 		names []string
 		kind  string
 	}{
-		{task, []string{"State", "DesiredState"}, "task state"},
-		{native, []string{"State"}, "native status"},
-		{evidence, []string{"ready", "older", "active"}, "completion evidence"},
+		{task, []string{"State", "DesiredState"}, engine + ".ServiceTask"},
+		{native, []string{"State"}, engine + ".UpdateStatus"},
+		{evidence, []string{"ready", "older", "active"}, deploy + ".taskEvidence"},
 	} {
 		if item.typ != nil {
 			for _, name := range item.names {
@@ -97,117 +90,231 @@ func convergenceUses(files []*ast.File, info *types.Info) []convergenceUse {
 		}
 	}
 
-	// Restrict both fact collectors and their consumers: a permitted helper
-	// must not become an alternate completion reader through a new caller.
-	helperOwners := map[string][]string{
-		"Controller.serviceReplicas": {"Controller.IngressStatus"},
-		"readRollout":                {"rolloutWatch.Converge"},
-		"activeTasks":                {},
-		"isActiveServiceTask":        {"activeTasks", "listedTasks"},
-		"taskEnded":                  {"isActiveServiceTask"},
-		"startFailed":                {"listedTasks"},
-		"needsHealthProbe":           {"inspectTasks"},
-		"inspectTasks":               {"rolloutWatch.Converge"},
-		"collectReadyTasks":          {"inspectTasks", "Controller.serviceReplicas"},
-		"listedTasks":                {"readRollout"},
-		"assessRollout":              {"rolloutWatch.Converge", "rolloutWatch.advance"},
-		"classifyNative":             {"applyUpdateIntent", "inspectSettledUpdateTarget", "assessRollout"},
-		"TaskReady":                  {"collectReadyTasks", "taskReady"},
-		"taskReady":                  {"Controller.captureRole", "Controller.execTarget"},
-		"Controller.imageWorkloads":  {"Controller.workloads"},
-		"Controller.workloads":       {"Controller.HandoffAppReset", "Controller.verifyAppDone", "Controller.confirmRunning", "Controller.VerifyWorkloads"},
-		"imageWorkloadError":         {"Controller.imageWorkloads"},
-		"rolloutWatch.accountStarts": {"rolloutWatch.Converge"},
-		"rolloutWatch.advance":       {"rolloutWatch.Converge"},
-		"rolloutWatch.confirmHold":   {"rolloutWatch.advance"},
-		"rolloutWatch.expired":       {"rolloutWatch.Converge", "rolloutWatch.wait", "markRoleVerified"},
-		"serviceEvents":              {"rolloutWatch.wait", "rolloutWatch.verify", "inspectSettledUpdateTarget", "Controller.restoreBeforeSpec", "Controller.finishConnectorReplacement"},
+	type edge struct {
+		to       types.Object
+		position token.Pos
 	}
-	referenceOwners := map[types.Object][]string{}
-	referenceSymbols := map[types.Object]string{}
-	for symbol, owners := range helperOwners {
-		if obj := objects[deploy+"."+symbol]; obj != nil {
-			referenceOwners[obj] = owners
-			referenceSymbols[obj] = symbol
-		}
-	}
-	var found []convergenceUse
+	decls := map[types.Object]*ast.FuncDecl{}
+	var order []types.Object
 	for _, file := range files {
 		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			var owner types.Object
-			if ok {
-				owner = info.Defs[fn.Name]
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				obj := info.Defs[fn.Name]
+				if obj != nil && obj.Pkg().Path() == deploy && nameOf(obj) != deploy+".Controller.waitRemovedTasks" {
+					decls[obj] = fn
+					order = append(order, obj)
+				}
 			}
-			// Deleted-service retirement is deliberately outside the live contract. No
-			// particular read, helper or state decision is required inside this function.
-			if allowed(owner, "Controller.waitRemovedTasks") {
-				continue
+		}
+	}
+	sinks := map[types.Object]bool{}
+	for _, name := range []string{"rolloutWatch.Converge", "rolloutWatch.wait", "rolloutWatch.verify"} {
+		if obj := objects[deploy+"."+name]; obj != nil {
+			sinks[obj] = true
+		}
+	}
+	graph := map[types.Object][]edge{}
+	members := map[types.Object]convergenceUse{}
+	var pacing []convergenceUse
+	// Event pacing remains a separate invariant: it is not a task-fact read,
+	// and pre-write/version and post-delete waits have distinct contracts.
+	paceOwners := map[types.Object]bool{}
+	for _, name := range []string{"rolloutWatch.wait", "rolloutWatch.verify", "inspectSettledUpdateTarget", "Controller.restoreBeforeSpec", "Controller.finishConnectorReplacement"} {
+		if obj := objects[deploy+"."+name]; obj != nil {
+			paceOwners[obj] = true
+		}
+	}
+	for _, owner := range order {
+		fn := decls[owner]
+		root := func(n ast.Node, symbol string) {
+			if _, ok := members[owner]; !ok {
+				members[owner] = convergenceUse{nameOf(owner), symbol, n.Pos()}
 			}
-			report := func(node ast.Node, symbol string) {
-				found = append(found, convergenceUse{nameOf(owner), symbol, node.Pos()})
-			}
-			ast.Inspect(decl, func(node ast.Node) bool {
-				if sel, ok := node.(*ast.SelectorExpr); ok {
-					selection := info.Selections[sel]
-					if selection == nil {
-						return true
-					}
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				if selection := info.Selections[sel]; selection != nil {
 					obj := selection.Obj()
-					isTaskReader := taskMethods[obj]
+					reader := taskMethods[obj]
 					if _, ok := selection.Recv().Underlying().(*types.Interface); ok && obj.Name() == "ServiceTasks" && task != nil {
 						if sig, ok := obj.Type().(*types.Signature); ok && sig.Results().Len() > 0 {
 							if result, ok := sig.Results().At(0).Type().(*types.Slice); ok && types.Identical(result.Elem(), task) {
-								isTaskReader = true
+								reader = true
 							}
 						}
 					}
-					if obj == objects[deploy+".rolloutWatch.Converge"] && !allowed(owner, "rolloutWatch.wait", "rolloutWatch.verify", "Controller.planRoleWork", "Controller.imageWorkloads") {
-						report(sel, "rolloutWatch.Converge")
+					if reader {
+						root(sel, "ServiceTasks")
 					}
-					if isTaskReader && !allowed(owner, "readRollout", "Controller.captureRole", "Controller.serviceReplicas", "Controller.execTarget", "Controller.planAdoption") {
-						report(sel, "ServiceTasks")
-					}
-					switch fields[obj] {
-					case "native status":
-						if !allowed(owner, "classifyNative") {
-							report(sel, "UpdateStatus.State")
-						}
-					case "task state":
-						if !allowed(owner, "TaskReady", "needsHealthProbe", "listedTasks", "isActiveServiceTask", "startFailed", "Controller.captureRole", "Controller.execTarget", "Controller.planAdoption", "taskExcerptCapturer.capture") {
-							report(sel, "ServiceTask."+obj.Name())
-						}
-					case "completion evidence":
-						if !allowed(owner, "listedTasks", "inspectTasks", "assessRollout", "rolloutWatch.Converge", "rolloutWatch.advance") {
-							report(sel, "taskEvidence."+obj.Name())
-						}
+					if kind := fields[obj]; kind != "" {
+						root(sel, kind+"."+obj.Name())
 					}
 				}
-				id, ok := node.(*ast.Ident)
-				if !ok {
-					return true
-				}
-				obj := info.Uses[id]
-				// Object identity prevents a same-named local or unrelated receiver from
-				// acquiring either a restriction or an exception.
-				if owners, restricted := referenceOwners[obj]; restricted && !allowed(owner, owners...) {
-					report(id, referenceSymbols[obj])
-				}
-
+			}
+			id, ok := n.(*ast.Ident)
+			if !ok {
 				return true
-			})
+			}
+			obj := info.Uses[id]
+			if obj == nil {
+				return true
+			}
+			if obj == objects[deploy+".TaskReady"] || obj == objects[deploy+".taskReady"] {
+				root(id, obj.Name())
+			}
+			if decls[obj] != nil {
+				graph[owner] = append(graph[owner], edge{obj, id.Pos()})
+			}
+			if obj == objects[deploy+".serviceEvents"] && !paceOwners[owner] {
+				pacing = append(pacing, convergenceUse{nameOf(owner), "serviceEvents ownership", id.Pos()})
+			}
+			return true
+		})
+	}
+	// Traverse references too, so saving a method for later cannot hide a path.
+	// A callee sink cuts propagation, but its own body is analysed normally.
+	for changed := true; changed; {
+		changed = false
+		for _, owner := range order {
+			if _, ok := members[owner]; ok {
+				continue
+			}
+			for _, edge := range graph[owner] {
+				if sinks[edge.to] {
+					continue
+				}
+				if child, ok := members[edge.to]; ok {
+					members[owner] = convergenceUse{nameOf(owner), nameOf(edge.to) + " -> " + child.symbol, edge.position}
+					changed = true
+					break
+				}
+			}
 		}
+	}
+	var result []convergenceUse
+	for _, use := range members {
+		result = append(result, use)
+	}
+	slices.SortFunc(result, func(a, b convergenceUse) int { return strings.Compare(a.function, b.function) })
+	return result, pacing
+}
+
+// reviewedConvergenceFunctions is an exact ratchet, not a set of permitted
+// callees. Every newly introduced wrapper is derived before review comparison.
+var reviewedConvergenceFunctions = []string{
+	// Native pre-write and operation dispatch.
+	"kedgr/internal/deploy.Controller.Admit",
+	// Handoff/workloads dispatch.
+	"kedgr/internal/deploy.Controller.HandoffPull",
+	"kedgr/internal/deploy.Controller.HandoffStart",
+	// Ingress status.
+	"kedgr/internal/deploy.Controller.IngressStatus",
+	// Exec.
+	"kedgr/internal/deploy.Controller.OpenSession",
+	// Handoff/workloads dispatch.
+	"kedgr/internal/deploy.Controller.Park",
+	// Adoption planning.
+	"kedgr/internal/deploy.Controller.Plan",
+	// Native pre-write and operation dispatch.
+	"kedgr/internal/deploy.Controller.Recover",
+	// Diagnostics.
+	"kedgr/internal/deploy.Controller.captureInterrupted",
+	"kedgr/internal/deploy.Controller.captureRole",
+	"kedgr/internal/deploy.Controller.captureRollout",
+	"kedgr/internal/deploy.Controller.captureTaskExcerpt",
+	"kedgr/internal/deploy.Controller.crossDeployBarrier",
+	// Exec.
+	"kedgr/internal/deploy.Controller.execTarget",
+	"kedgr/internal/deploy.Controller.execute",
+	"kedgr/internal/deploy.Controller.openExecSession",
+	// Adoption planning.
+	"kedgr/internal/deploy.Controller.plan",
+	"kedgr/internal/deploy.Controller.planAdoption",
+	"kedgr/internal/deploy.Controller.planIngress",
+	"kedgr/internal/deploy.Controller.planOperation",
+	"kedgr/internal/deploy.Controller.planSchemaRevert",
+	// Diagnostics.
+	"kedgr/internal/deploy.Controller.readyDeployRoles",
+	"kedgr/internal/deploy.Controller.recordRolloutFailure",
+	"kedgr/internal/deploy.Controller.rollDeployRoles",
+	// Native pre-write and operation dispatch.
+	"kedgr/internal/deploy.Controller.rollRestartUnit",
+	// Adoption planning.
+	"kedgr/internal/deploy.Controller.runAdoption",
+	// Native pre-write and operation dispatch.
+	"kedgr/internal/deploy.Controller.runDeploy",
+	// Exec.
+	"kedgr/internal/deploy.Controller.runExec",
+	// Native pre-write and operation dispatch.
+	"kedgr/internal/deploy.Controller.runIngress",
+	"kedgr/internal/deploy.Controller.runOperation",
+	"kedgr/internal/deploy.Controller.runSchemaRevert",
+	// Ingress status.
+	"kedgr/internal/deploy.Controller.serviceReplicas",
+	// Diagnostics.
+	"kedgr/internal/deploy.Controller.unwindDeploy",
+	"kedgr/internal/deploy.Controller.verifyDeployRoles",
+	// Observer internals.
+	"kedgr/internal/deploy.TaskReady",
+	"kedgr/internal/deploy.activeTasks",
+	// Native pre-write.
+	"kedgr/internal/deploy.applyIntent",
+	"kedgr/internal/deploy.applyUpdateIntent",
+	// Observer internals.
+	"kedgr/internal/deploy.assessRollout",
+	"kedgr/internal/deploy.classifyNative",
+	"kedgr/internal/deploy.collectReadyTasks",
+	// Native pre-write.
+	"kedgr/internal/deploy.inspectSettledUpdateTarget",
+	// Observer internals.
+	"kedgr/internal/deploy.inspectTasks",
+	"kedgr/internal/deploy.isActiveServiceTask",
+	"kedgr/internal/deploy.listedTasks",
+	"kedgr/internal/deploy.needsHealthProbe",
+	"kedgr/internal/deploy.readRollout",
+	"kedgr/internal/deploy.rolloutWatch.Converge",
+	"kedgr/internal/deploy.rolloutWatch.advance",
+	"kedgr/internal/deploy.startFailed",
+	// Diagnostics.
+	"kedgr/internal/deploy.taskExcerptCapturer.capture",
+	// Observer internals.
+	"kedgr/internal/deploy.taskReady",
+	// Native pre-write.
+	"kedgr/internal/deploy.updateRole",
+}
+
+func checkedConvergenceUses(files []*ast.File, info *types.Info, reviewed []string) []convergenceUse {
+	members, pacing := convergenceMembers(files, info)
+	remaining := map[string]bool{}
+	for _, name := range reviewed {
+		remaining[name] = true
+	}
+	found := pacing
+	for _, use := range members {
+		if !remaining[use.function] {
+			found = append(found, use)
+		}
+		delete(remaining, use.function)
+	}
+	for _, name := range slices.Sorted(maps.Keys(remaining)) {
+		found = append(found, convergenceUse{name, "stale reviewed member", files[0].Pos()})
 	}
 	return found
 }
+func convergenceUses(files []*ast.File, info *types.Info) []convergenceUse {
+	return checkedConvergenceUses(files, info, reviewedConvergenceFunctions)
+}
 
 func TestSwarmConvergenceOwnership(t *testing.T) {
+	if !slices.IsSorted(reviewedConvergenceFunctions) || len(slices.Compact(slices.Clone(reviewedConvergenceFunctions))) != len(reviewedConvergenceFunctions) {
+		t.Fatal("reviewed list must be sorted and unique")
+	}
 	pkg := loadGuardPackages(t)["kedgr/internal/deploy"]
 	if pkg == nil {
 		t.Fatal("shared loader missed kedgr/internal/deploy")
 	}
 	for _, use := range convergenceUses(pkg.Syntax, pkg.TypesInfo) {
-		t.Errorf("%s: %s references %s outside its live convergence owner", pkg.Fset.Position(use.position), use.function, use.symbol)
+		t.Errorf("%s: unreviewed or stale convergence member %s -> %s", pkg.Fset.Position(use.position), use.function, use.symbol)
 	}
 }
 
@@ -230,37 +337,43 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const diagnostic = `func(c *Controller)captureRole(e healthReader){e.ServiceTasks()};func(c *Controller)captureRollout(e healthReader){c.captureRole(e)};`
+	const status = `func(c *Controller)serviceReplicas(e healthReader)(int,int){return len(e.ServiceTasks()),1};`
 	for _, tc := range []struct {
-		name, source string
-		want         []string
+		name, source   string
+		reviewed, want []string
 	}{
-
-		{"service count loop", `func (c *Controller) serviceReplicas() (int,int) {return 0,1}; func (c *Controller) bypass() {for {running,desired:=c.serviceReplicas();if running==desired{return}}}`, []string{"Controller.serviceReplicas"}},
-		{"snapshot drain bypass", `func readRollout() []engine.ServiceTask {return nil}; func activeTasks([]engine.ServiceTask) int {return 0}; func bypass() {snap:=readRollout();_ = activeTasks(snap)}`, []string{"readRollout", "activeTasks"}},
-		{"permitted ingress status", `func (c *Controller) serviceReplicas() (int,int) {return 0,1};func (c *Controller) IngressStatus() {c.serviceReplicas()}`, nil},
-		{"service count method value", `func (c *Controller) serviceReplicas() (int,int) {return 0,1};func bypass(c *Controller) {f:=c.serviceReplicas;f()}`, []string{"Controller.serviceReplicas"}},
-		{"service count method expression", `func (c *Controller) serviceReplicas() (int,int) {return 0,1};func bypass(c *Controller) {f:=(*Controller).serviceReplicas;f(c)}`, []string{"Controller.serviceReplicas"}},
-		{"direct", `func bypass(e healthReader) {e.ServiceTasks()}`, []string{"ServiceTasks"}},
-		{"method value", `func bypass(e healthReader) {read := e.ServiceTasks; read()}`, []string{"ServiceTasks"}},
-		{"method expression", `func bypass(e healthReader) {read := healthReader.ServiceTasks; read(e)}`, []string{"ServiceTasks"}},
-		{"copied reader interface", `type copied interface {ServiceTasks() []engine.ServiceTask}; func bypass(e copied) {e.ServiceTasks()}`, []string{"ServiceTasks"}},
-		{"second waiting driver", `type rolloutWatch struct{}; func (*rolloutWatch) Converge() {}; func bypass(w *rolloutWatch) {for {w.Converge()}}`, []string{"rolloutWatch.Converge"}},
-		{"native status", `func bypass(s engine.UpdateStatus) { _ = s.State }`, []string{"UpdateStatus.State"}},
-		{"task state loop", `func bypass(tasks []engine.ServiceTask) bool {for _, t := range tasks {if t.State != "running" {return false}}; return true}`, []string{"ServiceTask.State"}},
-		{"ready count loop", `func bypass(facts []taskEvidence) bool {ready := 0; for _, f := range facts {ready += f.ready}; return ready == len(facts)}`, []string{"taskEvidence.ready"}},
-		{"diagnostics", `func (c *Controller) captureRole(e healthReader) {e.ServiceTasks()}`, nil},
-		{"unrelated same method", `type other struct{}; func (other) ServiceTasks() []engine.ServiceTask {return nil}; func bypass(e other) {e.ServiceTasks()}`, nil},
-		{"deleted service alternative", `func (c *Controller) waitRemovedTasks(tasks []engine.ServiceTask) bool {for _, t := range tasks {if t.State == "starting" {return false}}; return true}`, nil},
-		{"deleted service different API", `func (c *Controller) waitRemovedTasks(observe func() bool) bool {return observe()}`, nil},
-		{"old split waits and handoff", `func waitHealthyTarget(e healthReader) {e.ServiceTasks()}; func waitDrain(e healthReader) {e.ServiceTasks()}; func (c *Controller) imageWorkloads(e healthReader) {e.ServiceTasks()}`, []string{"ServiceTasks", "ServiceTasks", "ServiceTasks"}},
+		{"service count loop", status + `func(c *Controller)bypass(e healthReader){for{running,desired:=c.serviceReplicas(e);if running==desired{return}}}`, []string{"Controller.serviceReplicas"}, []string{"Controller.bypass"}},
+		{"new diagnostic loop", diagnostic + `func(c *Controller)poll(e healthReader){for{c.captureRollout(e)}}`, []string{"Controller.captureRole", "Controller.captureRollout"}, []string{"Controller.poll"}},
+		{"new free caller", diagnostic + `func poll(c *Controller,e healthReader){c.captureRollout(e)}`, []string{"Controller.captureRole", "Controller.captureRollout"}, []string{"poll"}},
+		{"new closure caller", diagnostic + `func poll(c *Controller,e healthReader){f:=func(){c.captureRollout(e)};f()}`, []string{"Controller.captureRole", "Controller.captureRollout"}, []string{"poll"}},
+		{"new diagnostic method value", diagnostic + `func poll(c *Controller,e healthReader){f:=c.captureRollout;f(e)}`, []string{"Controller.captureRole", "Controller.captureRollout"}, []string{"poll"}},
+		{"service count method value", status + `func bypass(c *Controller,e healthReader){f:=c.serviceReplicas;f(e)}`, []string{"Controller.serviceReplicas"}, []string{"bypass"}},
+		{"service count method expression", status + `func bypass(c *Controller,e healthReader){f:=(*Controller).serviceReplicas;f(c,e)}`, []string{"Controller.serviceReplicas"}, []string{"bypass"}},
+		{"snapshot drain bypass", `func readRollout(e healthReader)[]engine.ServiceTask{return e.ServiceTasks()};func activeTasks(ts []engine.ServiceTask)int{n:=0;for _,t:=range ts{if t.State=="running"{n++}};return n};func bypass(e healthReader){snap:=readRollout(e);_=activeTasks(snap)}`, []string{"activeTasks", "readRollout"}, []string{"bypass"}},
+		{"stale reviewed entry", `func stale(){}`, []string{"stale"}, []string{"stale"}},
+		{"permitted ingress status", status + `func(c *Controller)IngressStatus(e healthReader){c.serviceReplicas(e)}`, []string{"Controller.IngressStatus", "Controller.serviceReplicas"}, nil},
+		{"direct", `func bypass(e healthReader){e.ServiceTasks()}`, nil, []string{"bypass"}},
+		{"method value", `func bypass(e healthReader){f:=e.ServiceTasks;f()}`, nil, []string{"bypass"}},
+		{"method expression", `func bypass(e healthReader){f:=healthReader.ServiceTasks;f(e)}`, nil, []string{"bypass"}},
+		{"copied reader interface", `type copied interface{ServiceTasks()[]engine.ServiceTask};func bypass(e copied){e.ServiceTasks()}`, nil, []string{"bypass"}},
+		{"second waiting driver consumes sink", `type rolloutWatch struct{};func(*rolloutWatch)Converge(e healthReader){e.ServiceTasks()};func(w *rolloutWatch)wait(e healthReader){w.Converge(e)};func consumer(w *rolloutWatch,e healthReader){for{w.wait(e);w.Converge(e)}}`, []string{"rolloutWatch.Converge"}, nil},
+		{"native status", `func bypass(s engine.UpdateStatus){_=s.State}`, nil, []string{"bypass"}},
+		{"task state loop", `func bypass(ts []engine.ServiceTask)bool{for _,t:=range ts{if t.State!="running"{return false}};return true}`, nil, []string{"bypass"}},
+		{"ready count loop", `func bypass(fs []taskEvidence)bool{ready:=0;for _,f:=range fs{ready+=f.ready};return ready==len(fs)}`, nil, []string{"bypass"}},
+		{"diagnostics", `func(c *Controller)captureRole(e healthReader){e.ServiceTasks()}`, []string{"Controller.captureRole"}, nil},
+		{"unrelated same method", `type other struct{};func(other)ServiceTasks()[]engine.ServiceTask{return nil};func bypass(e other){e.ServiceTasks()}`, nil, nil},
+		{"deleted service alternative", `func(c *Controller)waitRemovedTasks(ts []engine.ServiceTask)bool{for _,t:=range ts{if t.State=="starting"{return false}};return true}`, nil, nil},
+		{"deleted service different API", `func(c *Controller)waitRemovedTasks(observe func()bool)bool{return observe()}`, nil, nil},
+		{"old split waits and handoff", `func waitHealthyTarget(e healthReader){e.ServiceTasks()};func waitDrain(e healthReader){e.ServiceTasks()};func(c *Controller)imageWorkloads(e healthReader){e.ServiceTasks()}`, nil, []string{"Controller.imageWorkloads", "waitDrain", "waitHealthyTarget"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			set := token.NewFileSet()
 			file, err := parser.ParseFile(set, "fixture.go", `package deploy
  import "kedgr/internal/engine"
- type healthReader interface {ServiceTasks() []engine.ServiceTask}
+ type healthReader interface{ServiceTasks()[]engine.ServiceTask}
  type Controller struct{}
- type taskEvidence struct {ready,older,active int}
+ type taskEvidence struct{ready,older,active int}
  `+tc.source, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -270,19 +383,24 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
 			if _, err := cfg.Check("kedgr/internal/deploy", set, []*ast.File{file}, info); err != nil {
 				t.Fatal(err)
 			}
-			uses := convergenceUses([]*ast.File{file}, info)
-			var symbols []string
-			for _, use := range uses {
-				symbols = append(symbols, use.symbol)
-				t.Logf("%s: %s references %s", set.Position(use.position), use.function, use.symbol)
+			var reviewed []string
+			for _, name := range tc.reviewed {
+				reviewed = append(reviewed, "kedgr/internal/deploy."+name)
 			}
-			if !slices.Equal(symbols, tc.want) {
-				t.Fatalf("findings=%v, want %v", symbols, tc.want)
-			}
+			uses := checkedConvergenceUses([]*ast.File{file}, info, reviewed)
+			var got []string
 			for _, use := range uses {
-				if !strings.HasPrefix(use.function, "kedgr/internal/deploy.") {
-					t.Fatalf("unscoped finding: %+v", use)
+				got = append(got, strings.TrimPrefix(use.function, "kedgr/internal/deploy."))
+				t.Logf("%s: %s -> %s", set.Position(use.position), use.function, use.symbol)
+				if use.symbol == "" {
+					t.Fatal("missing root path")
 				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("members=%v, want %v", got, tc.want)
+			}
+			if tc.name == "stale reviewed entry" && (len(uses) != 1 || uses[0].symbol != "stale reviewed member") {
+				t.Fatalf("stale finding=%+v", uses)
 			}
 		})
 	}
