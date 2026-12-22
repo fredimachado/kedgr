@@ -11,6 +11,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/observation"
 	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
@@ -145,7 +146,7 @@ var (
 
 // HandoffAppReset takes back the done mark of an app on an arrived target before its seal, when its workload no longer
 // runs: the move can then start it again (plan-39 R5-2). An app that runs is refused, so a reset never undoes a start
-// that holds.
+// that holds. So is an app that may still run: an image app with no binding needs proof that no service of it exists.
 func (c *Controller) HandoffAppReset(ctx context.Context, actor state.Actor, attempt, app string) error {
 	host, err := c.soleHost(ctx)
 	if err != nil {
@@ -166,7 +167,15 @@ func (c *Controller) HandoffAppReset(ctx context.Context, actor state.Actor, att
 	if i < 0 || !apps[i].Done {
 		return api.NewError(409, "conflict", errResetNotDone.Text(), nil)
 	}
-	switch err := c.workloads(ctx, host, apps[i], true); {
+	err = c.workloads(ctx, host, apps[i], true)
+	if errors.Is(err, errImageUnbound) {
+		err = observation.Fold(c.observeUnboundImageServices(ctx, app),
+			func(struct{}) error { return errImageUnsettled },
+			func() error { return errNotRunning },
+			func(string) error { return errImageUnsettled },
+		)
+	}
+	switch {
 	case err == nil, errors.Is(err, errImageUnsettled):
 		return api.NewError(409, "conflict", errAppRunning.Text(), nil)
 	case !errors.Is(err, errNotRunning):
@@ -279,7 +288,7 @@ func (c *Controller) confirmRunning(ctx context.Context, host Host, a state.Hand
 	if rel, err := c.Store.Applied(ctx, a.Name); err != nil || rel.Digest != a.Digest {
 		return refused
 	}
-	if err := c.workloads(ctx, host, a, true); errors.Is(err, errNotRunning) || errors.Is(err, errImageUnsettled) {
+	if err := c.workloads(ctx, host, a, true); errors.Is(err, errNotRunning) || errors.Is(err, errImageUnsettled) || errors.Is(err, errImageUnbound) {
 		return refused
 	} else if err != nil {
 		return err
@@ -302,7 +311,7 @@ func (c *Controller) VerifyWorkloads(ctx context.Context, a state.HandoffApp) er
 	if err != nil {
 		return err
 	}
-	if err := c.workloads(ctx, host, a, true); errors.Is(err, errImageUnsettled) {
+	if err := c.workloads(ctx, host, a, true); errors.Is(err, errImageUnsettled) || errors.Is(err, errImageUnbound) {
 		return errNotRunning
 	} else {
 		return err
@@ -336,6 +345,10 @@ func (c *Controller) workloads(ctx context.Context, host Host, a state.HandoffAp
 
 // errImageUnsettled keeps unconfirmed or running image workloads ineligible for a lost-workload reset.
 var errImageUnsettled = errors.New("image workload is unsettled")
+
+// errImageUnbound is an image app with no recorded binding. It does not count as running, but nothing says its workload is
+// gone either.
+var errImageUnbound = errors.New("image workload has no bindings")
 
 func imageWorkloadError(observation rolloutObservation) error {
 	switch r := observation.state.(type) {
@@ -372,7 +385,7 @@ func (c *Controller) imageWorkloads(ctx context.Context, name string, app manife
 		return err
 	}
 	if len(bindings) == 0 {
-		return errNotRunning
+		return errImageUnbound
 	}
 	e := c.engine()
 	if e == nil {
@@ -416,6 +429,30 @@ func (c *Controller) imageWorkloads(ctx context.Context, name string, app manife
 		return errNotRunning
 	}
 	return nil
+}
+
+// observeUnboundImageServices looks for a service of the image app name, which has no recorded binding, by the labels each
+// service Kedgr creates has. Only a complete list of readable services, none of them the app's, proves absence.
+func (c *Controller) observeUnboundImageServices(ctx context.Context, name string) observation.Observation[struct{}] {
+	unavailable := observation.Unknown[struct{}]("service inventory unavailable")
+	si, ok := c.engine().(serviceInventory)
+	if !ok {
+		return unavailable
+	}
+	services, err := si.InventoryServices(ctx)
+	if err != nil || services == nil || ctx.Err() != nil {
+		return unavailable
+	}
+	for _, svc := range services {
+		var spec *struct{ Labels map[string]string }
+		if svc.ID == "" || json.Unmarshal(svc.Spec, &spec) != nil || spec == nil {
+			return unavailable
+		}
+		if c.id().Owns(spec.Labels) && spec.Labels["kedgr.app"] == name {
+			return observation.Seen(struct{}{})
+		}
+	}
+	return observation.ProvenAbsent[struct{}]()
 }
 
 // composeWorkloads checks the containers of a Compose project's pinned services as they are now, and with ready that

@@ -816,10 +816,36 @@ func TestHandoffStartRoute(t *testing.T) {
 	}
 }
 
+// serviceListEngine is planEngine with the cluster's services, the one Docker read a reset of an unbound app makes. Any
+// other call panics.
+type serviceListEngine struct {
+	planEngine
+	services []engine.InventoryService
+	err      error
+	listed   func() // when set, runs after a listing is read
+	lists    int
+}
+
+func (e *serviceListEngine) InventoryServices(context.Context) ([]engine.InventoryService, error) {
+	e.lists++
+	if e.listed != nil {
+		e.listed()
+	}
+	return e.services, e.err
+}
+
+// labeledService is a service Kedgr created for app of project and environment.
+func labeledService(project, environment, app string) engine.InventoryService {
+	return engine.InventoryService{ID: "svc-" + project + "-" + environment + "-" + app,
+		Spec: json.RawMessage(`{"Name":"web","Labels":{"kedgr.project":"` + project + `","kedgr.environment":"` + environment + `","kedgr.app":"` + app + `","kedgr.role":"web"}}`)}
+}
+
 // POST handoff/apps/{app}/done and .../reset answer the controller's refusals with 409 and its fixed text; a reset of a
-// done app whose workload is gone succeeds, and only an admin token may ask (plan-39 R5-1, R5-2).
+// done app whose workload is proven gone succeeds, and only an admin token may ask (plan-39 R5-1, R5-2, #763).
 func TestHandoffDoneAndResetRoutes(t *testing.T) {
 	f := newApprovalFixture(t, false, nil)
+	docker := &serviceListEngine{}
+	f.ctrl.Engine, f.ctrl.Hosts = docker, hostOf(docker)
 	const attempt = "00112233445566ff"
 	recordAppRelease(t, f.s, "seed", "api", monitoredManifest(""))
 	rel, err := f.s.Applied(t.Context(), "api")
@@ -830,7 +856,7 @@ func TestHandoffDoneAndResetRoutes(t *testing.T) {
 	if err := f.s.SetHandoffForTest(t.Context(), row); err != nil {
 		t.Fatal(err)
 	}
-	app := state.HandoffApp{Name: "api", Release: rel.ID, Digest: rel.Digest, Since: time.Now()}
+	app := state.HandoffApp{Name: "api", Release: rel.ID, Digest: rel.Digest, Since: time.Now().Add(-time.Hour)}
 	if err := f.s.SetHandoffAppForTest(t.Context(), app); err != nil {
 		t.Fatal(err)
 	}
@@ -851,18 +877,101 @@ func TestHandoffDoneAndResetRoutes(t *testing.T) {
 			t.Fatalf("%s = %d %s, want %d %q", tc.name, w.Code, w.Body, tc.status, tc.text)
 		}
 	}
-	app.Done = true
-	if err := f.s.SetHandoffAppForTest(t.Context(), app); err != nil {
-		t.Fatal(err)
+	if docker.lists != 0 {
+		t.Fatalf("%d service listings before any app was done, want none", docker.lists)
 	}
-	// api has no service bound, so its workload is gone.
-	if w := f.call("POST", "/handoff/apps/api/reset", apAdminToken, attemptBody); w.Code != http.StatusNoContent {
-		t.Fatalf("reset = %d %s", w.Code, w.Body)
+
+	recorded := func(t *testing.T) state.HandoffApp {
+		t.Helper()
+		apps, err := f.s.HandoffApps(t.Context())
+		if err != nil || len(apps) != 1 {
+			t.Fatalf("apps %+v %v, want api", apps, err)
+		}
+		return apps[0]
 	}
-	apps, err := f.s.HandoffApps(t.Context())
-	if err != nil || len(apps) != 1 || apps[0].Done {
-		t.Fatalf("apps %+v %v, want api no longer done", apps, err)
+	// done marks api done again, as its own restart, and makes services and err the next answers of Docker.
+	done := func(t *testing.T, services []engine.InventoryService, err error) state.HandoffApp {
+		t.Helper()
+		app.Done, app.Restarted = true, true
+		if err := f.s.SetHandoffAppForTest(t.Context(), app); err != nil {
+			t.Fatal(err)
+		}
+		docker.services, docker.err, docker.listed, docker.lists = services, err, nil, 0
+		return recorded(t)
 	}
+	reset := func(ctx context.Context) *httptest.ResponseRecorder {
+		return f.callWithContext(ctx, "POST", "/handoff/apps/api/reset", apAdminToken, attemptBody)
+	}
+	// api has no service bound. Its missing bindings prove nothing: only a complete list without its service does.
+	for _, tc := range []struct {
+		name     string
+		services []engine.InventoryService
+		err      error
+	}{
+		{"its service still exists", []engine.InventoryService{labeledService("demo", "lab", "api")}, nil},
+		{"the service inventory fails", nil, errors.New("private service diagnostic")},
+	} {
+		t.Run("refused when "+tc.name, func(t *testing.T) {
+			before := done(t, tc.services, tc.err)
+			w := reset(t.Context())
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "the app is running") || strings.Contains(w.Body.String(), "private") {
+				t.Errorf("reset = %d %s, want 409 the app is running and no private text", w.Code, w.Body)
+			}
+			if docker.lists != 1 {
+				t.Errorf("%d service listings, want 1", docker.lists)
+			}
+			if after := recorded(t); !reflect.DeepEqual(after, before) {
+				t.Errorf("app %+v, want it unchanged: %+v", after, before)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name     string
+		services []engine.InventoryService
+	}{
+		{"no service", []engine.InventoryService{}},
+		{"another project's service", []engine.InventoryService{labeledService("other", "lab", "api")}},
+		{"another environment's service", []engine.InventoryService{labeledService("demo", "other", "api")}},
+		{"another app's service", []engine.InventoryService{labeledService("demo", "lab", "other")}},
+	} {
+		t.Run("allowed with "+tc.name, func(t *testing.T) {
+			before := done(t, tc.services, nil)
+			if _, found, err := f.s.LatestOperation(t.Context(), "api", "deploy", before.StartMark); err != nil || !found {
+				t.Fatalf("no operation after the first start mark (%v): the reset has nothing to advance past", err)
+			}
+			if w := reset(t.Context()); w.Code != http.StatusNoContent {
+				t.Fatalf("reset = %d %s, want 204", w.Code, w.Body)
+			}
+			after := recorded(t)
+			if after.Done || after.Restarted || !after.Since.After(before.Since) {
+				t.Errorf("app %+v, want neither done nor restarted, since a later time than %v", after, before.Since)
+			}
+			if op, found, err := f.s.LatestOperation(t.Context(), "api", "deploy", after.StartMark); err != nil || found {
+				t.Errorf("operation %+v %v is after the new start mark, want none", op, err)
+			}
+			if w := reset(t.Context()); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "the app is not marked done") {
+				t.Errorf("second reset = %d %s, want 409", w.Code, w.Body)
+			}
+			if docker.lists != 1 {
+				t.Errorf("%d service listings, want 1: the second reset needs none", docker.lists)
+			}
+		})
+	}
+	t.Run("interrupted before it is recorded, then retried", func(t *testing.T) {
+		before := done(t, []engine.InventoryService{}, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		docker.listed = cancel
+		if w := reset(ctx); w.Code == http.StatusNoContent {
+			t.Errorf("interrupted reset = %d, want a refusal", w.Code)
+		}
+		if after := recorded(t); !reflect.DeepEqual(after, before) {
+			t.Errorf("app %+v, want it unchanged: %+v", after, before)
+		}
+		docker.listed = nil
+		if w := reset(t.Context()); w.Code != http.StatusNoContent || recorded(t).Done {
+			t.Errorf("retry = %d %s, want 204 and the mark cleared", w.Code, w.Body)
+		}
+	})
 }
 
 // countingCompose records each Compose command and fails it, as if the project were gone.
