@@ -42,7 +42,7 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 		return obj.Pkg().Path() + "." + name
 	}
 	for _, obj := range info.Defs {
-		if obj != nil {
+		if obj != nil && obj.Pkg() != nil && (obj.Parent() == obj.Pkg().Scope() || isConvergenceMethod(obj)) {
 			objects[nameOf(obj)] = obj
 		}
 	}
@@ -70,7 +70,6 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 	}{
 		{task, []string{"State", "DesiredState"}, engine + ".ServiceTask"},
 		{native, []string{"State"}, engine + ".UpdateStatus"},
-		{evidence, []string{"ready", "older", "active"}, deploy + ".taskEvidence"},
 	} {
 		if item.typ != nil {
 			for _, name := range item.names {
@@ -80,6 +79,23 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 			}
 		}
 	}
+	// Evidence is entirely task-derived. Snapshot service/nodes/start time are
+	// inventory/spec/clock inputs; only tasks and facts carry raw task facts.
+	if evidence != nil {
+		if record, ok := evidence.Underlying().(*types.Struct); ok {
+			for i := 0; i < record.NumFields(); i++ {
+				fields[record.Field(i)] = deploy + ".taskEvidence"
+			}
+		}
+	}
+	if snapshot := lookupType(deploy, "rolloutSnapshot"); snapshot != nil {
+		for _, name := range []string{"tasks", "facts"} {
+			if field := resolveStructFieldObj(snapshot, name); field != nil {
+				fields[field] = deploy + ".rolloutSnapshot"
+			}
+		}
+	}
+
 	taskMethods := map[types.Object]bool{}
 	for _, typ := range []types.Type{lookupType(deploy, "healthReader"), lookupType(engine, "Cluster")} {
 		if typ == nil {
@@ -88,6 +104,21 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 		if method, _, _ := types.LookupFieldOrMethod(typ, true, nil, "ServiceTasks"); method != nil {
 			taskMethods[method] = true
 		}
+	}
+
+	isTaskReader := func(selection *types.Selection) bool {
+		obj := selection.Obj()
+		if taskMethods[obj] {
+			return true
+		}
+		if _, ok := selection.Recv().Underlying().(*types.Interface); ok && obj.Name() == "ServiceTasks" && task != nil {
+			if sig, ok := obj.Type().(*types.Signature); ok && sig.Results().Len() > 0 {
+				if result, ok := sig.Results().At(0).Type().(*types.Slice); ok && types.Identical(result.Elem(), task) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 
 	type edge struct {
@@ -107,6 +138,47 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 			}
 		}
 	}
+	// Class-hierarchy dispatch deliberately overapproximates interface calls.
+	// Only named package types (and their pointers), never external bodies,
+	// supply implementation edges. Origin keeps generic methods tied to decls.
+	var concrete []types.Type
+	for _, obj := range info.Defs {
+		if tn, ok := obj.(*types.TypeName); ok && tn.Pkg() != nil && tn.Pkg().Path() == deploy && tn.Parent() == tn.Pkg().Scope() {
+			if named, ok := types.Unalias(tn.Type()).(*types.Named); ok {
+				if _, iface := named.Underlying().(*types.Interface); !iface {
+					concrete = append(concrete, named, types.NewPointer(named))
+				}
+			}
+		}
+	}
+	dispatch := func(sel *types.Selection) []types.Object {
+		iface, ok := sel.Recv().Underlying().(*types.Interface)
+		if !ok {
+			return nil
+		}
+		method, ok := sel.Obj().(*types.Func)
+		if !ok {
+			return nil
+		}
+		seen := map[types.Object]bool{}
+		var targets []types.Object
+		for _, typ := range concrete {
+			if types.Implements(typ, iface) {
+				if member, _, _ := types.LookupFieldOrMethod(typ, false, method.Pkg(), method.Name()); member != nil {
+					if fn, ok := member.(*types.Func); ok {
+						origin := fn.Origin()
+						if decls[origin] != nil && !seen[origin] {
+							seen[origin] = true
+							targets = append(targets, origin)
+						}
+					}
+				}
+			}
+		}
+		slices.SortFunc(targets, func(a, b types.Object) int { return strings.Compare(nameOf(a), nameOf(b)) })
+		return targets
+	}
+
 	sinks := map[types.Object]bool{}
 	for _, name := range []string{"rolloutWatch.Converge", "rolloutWatch.wait", "rolloutWatch.verify"} {
 		if obj := objects[deploy+"."+name]; obj != nil {
@@ -135,14 +207,10 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 			if sel, ok := n.(*ast.SelectorExpr); ok {
 				if selection := info.Selections[sel]; selection != nil {
 					obj := selection.Obj()
-					reader := taskMethods[obj]
-					if _, ok := selection.Recv().Underlying().(*types.Interface); ok && obj.Name() == "ServiceTasks" && task != nil {
-						if sig, ok := obj.Type().(*types.Signature); ok && sig.Results().Len() > 0 {
-							if result, ok := sig.Results().At(0).Type().(*types.Slice); ok && types.Identical(result.Elem(), task) {
-								reader = true
-							}
-						}
+					for _, target := range dispatch(selection) {
+						graph[owner] = append(graph[owner], edge{target, sel.Pos()})
 					}
+					reader := isTaskReader(selection)
 					if reader {
 						root(sel, "ServiceTasks")
 					}
@@ -191,12 +259,80 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 			}
 		}
 	}
+	// A package alias is itself the finding. We do not follow function-typed
+	// variables/parameters/fields as a points-to analysis.
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for index, name := range vs.Names {
+					values := vs.Values
+					if len(vs.Values) == len(vs.Names) {
+						values = vs.Values[index : index+1]
+					}
+					var reason string
+					for _, value := range values {
+						ast.Inspect(value, func(n ast.Node) bool {
+							if reason != "" {
+								return false
+							}
+							if sel, ok := n.(*ast.SelectorExpr); ok {
+								if selection := info.Selections[sel]; selection != nil {
+									obj := selection.Obj()
+									if isTaskReader(selection) {
+										reason = "ServiceTasks initializer alias"
+									}
+									if kind := fields[obj]; kind != "" {
+										reason = kind + "." + obj.Name() + " initializer alias"
+									}
+									for _, target := range dispatch(selection) {
+										if member, ok := members[target]; ok {
+											reason = member.function + " -> " + member.symbol + " initializer alias"
+											break
+										}
+									}
+								}
+							}
+							if id, ok := n.(*ast.Ident); ok {
+								obj := info.Uses[id]
+								if obj != nil {
+									if obj == objects[deploy+".serviceEvents"] {
+										reason = "serviceEvents initializer alias"
+									}
+									if obj == objects[deploy+".TaskReady"] || obj == objects[deploy+".taskReady"] {
+										reason = obj.Name() + " initializer alias"
+									}
+									if member, ok := members[obj]; ok {
+										reason = member.function + " -> " + member.symbol + " initializer alias"
+									}
+								}
+							}
+							return true
+						})
+					}
+					if reason != "" {
+						pacing = append(pacing, convergenceUse{nameOf(info.Defs[name]), reason, name.Pos()})
+					}
+				}
+			}
+		}
+	}
+
 	var result []convergenceUse
 	for _, use := range members {
 		result = append(result, use)
 	}
 	slices.SortFunc(result, func(a, b convergenceUse) int { return strings.Compare(a.function, b.function) })
 	return result, pacing
+}
+
+func isConvergenceMethod(obj types.Object) bool {
+	fn, ok := obj.(*types.Func)
+	return ok && fn.Type().(*types.Signature).Recv() != nil
 }
 
 // reviewedConvergenceFunctions is an exact ratchet, not a set of permitted
@@ -329,6 +465,7 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
  type ServiceTask struct {State, DesiredState string}
  type UpdateStatus struct {State string}
  type Cluster interface {ServiceTasks() []ServiceTask}
+ type ReplicaReader interface{Replicas([]ServiceTask)int}
  `, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -343,6 +480,25 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
 		name, source   string
 		reviewed, want []string
 	}{
+
+		{"direct raw presence", `func readPresence(e taskEvidence)taskPresence{return e.presence}`, nil, []string{"readPresence"}},
+		{"raw active", `func readActive(e taskEvidence)int{return e.active}`, nil, []string{"readActive"}},
+		{"raw older", `func readOlder(e taskEvidence)int{return e.older}`, nil, []string{"readOlder"}},
+		{"raw failures", `func readFailures(e taskEvidence){_=e.failures}`, nil, []string{"readFailures"}},
+		{"raw maturity", `func readMaturity(e taskEvidence){_=e.next}`, nil, []string{"readMaturity"}},
+		{"raw snapshot tasks", `func readTasks(s rolloutSnapshot)int{return len(s.tasks)}`, nil, []string{"readTasks"}},
+		{"raw snapshot facts", `func readFacts(s rolloutSnapshot)taskEvidence{return s.facts}`, nil, []string{"readFacts"}},
+		{"observer result fields", `func consume(o rolloutObservation)int{return o.state+o.presence+o.active+o.desired}`, nil, nil},
+		{"snapshot metadata", `func consume(s rolloutSnapshot)int{return s.started+s.service+len(s.nodes)}`, nil, nil},
+		{"interface method value", status + `type replicaReader interface{serviceReplicas(healthReader)(int,int)};func allReady(r replicaReader,e healthReader){read:=r.serviceReplicas;read(e)}`, []string{"Controller.serviceReplicas"}, []string{"allReady"}},
+		{"interface method expression", status + `type replicaReader interface{serviceReplicas(healthReader)(int,int)};func allReady(r replicaReader,e healthReader){read:=replicaReader.serviceReplicas;read(r,e)}`, []string{"Controller.serviceReplicas"}, []string{"allReady"}},
+		{"foreign interface value receiver", `func(Controller)Replicas(ts []engine.ServiceTask)int{n:=0;for _,t:=range ts{if t.State=="running"{n++}};return n};func allReady(r engine.ReplicaReader,ts []engine.ServiceTask){r.Replicas(ts)}`, []string{"Controller.Replicas"}, []string{"allReady"}},
+		{"initializer raw root", `type inventory interface{ServiceTasks()[]engine.ServiceTask};var readTasks=inventory.ServiceTasks`, nil, []string{"readTasks"}},
+		{"ordinary initializer alias", `type other struct{};func(other)ServiceTasks()[]engine.ServiceTask{return nil};var otherTasks=other.ServiceTasks`, nil, nil},
+		{"raw presence", `func hasRunning(s rolloutSnapshot)bool{return s.facts.presence==presenceRunning}`, nil, []string{"hasRunning"}},
+		{"package task alias", `func activeTasks(ts []engine.ServiceTask)int{n:=0;for _,t:=range ts{if t.State=="running"{n++}};return n};var countActive=activeTasks;func poll(ts []engine.ServiceTask){_=countActive(ts)}`, []string{"activeTasks"}, []string{"countActive"}},
+		{"package event alias", `func serviceEvents(){};var eventsFor=serviceEvents;func poll(){eventsFor()}`, nil, []string{"eventsFor"}},
+		{"interface dispatch", status + `type replicaReader interface{serviceReplicas(healthReader)(int,int)};func allReady(r replicaReader,e healthReader){for{running,desired:=r.serviceReplicas(e);if running==desired{return}}}`, []string{"Controller.serviceReplicas"}, []string{"allReady"}},
 		{"service count loop", status + `func(c *Controller)bypass(e healthReader){for{running,desired:=c.serviceReplicas(e);if running==desired{return}}}`, []string{"Controller.serviceReplicas"}, []string{"Controller.bypass"}},
 		{"new diagnostic loop", diagnostic + `func(c *Controller)poll(e healthReader){for{c.captureRollout(e)}}`, []string{"Controller.captureRole", "Controller.captureRollout"}, []string{"Controller.poll"}},
 		{"new free caller", diagnostic + `func poll(c *Controller,e healthReader){c.captureRollout(e)}`, []string{"Controller.captureRole", "Controller.captureRollout"}, []string{"poll"}},
@@ -373,7 +529,11 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
  import "kedgr/internal/engine"
  type healthReader interface{ServiceTasks()[]engine.ServiceTask}
  type Controller struct{}
- type taskEvidence struct{ready,older,active int}
+ type taskEvidence struct{ready,older,active int;presence taskPresence;failures []string;next int}
+ type taskPresence int
+ const presenceRunning taskPresence=1
+ type rolloutSnapshot struct{tasks []engine.ServiceTask; facts taskEvidence; started,service int; nodes []int}
+ type rolloutObservation struct{state,presence,active,desired int}
  `+tc.source, 0)
 			if err != nil {
 				t.Fatal(err)
