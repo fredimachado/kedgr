@@ -167,7 +167,7 @@ func (c *Controller) HandoffAppReset(ctx context.Context, actor state.Actor, att
 		return api.NewError(409, "conflict", errResetNotDone.Text(), nil)
 	}
 	switch err := c.workloads(ctx, host, apps[i], true); {
-	case err == nil:
+	case err == nil, errors.Is(err, errImageUnsettled):
 		return api.NewError(409, "conflict", errAppRunning.Text(), nil)
 	case !errors.Is(err, errNotRunning):
 		return err
@@ -279,7 +279,7 @@ func (c *Controller) confirmRunning(ctx context.Context, host Host, a state.Hand
 	if rel, err := c.Store.Applied(ctx, a.Name); err != nil || rel.Digest != a.Digest {
 		return refused
 	}
-	if err := c.workloads(ctx, host, a, true); errors.Is(err, errNotRunning) {
+	if err := c.workloads(ctx, host, a, true); errors.Is(err, errNotRunning) || errors.Is(err, errImageUnsettled) {
 		return refused
 	} else if err != nil {
 		return err
@@ -302,7 +302,11 @@ func (c *Controller) VerifyWorkloads(ctx context.Context, a state.HandoffApp) er
 	if err != nil {
 		return err
 	}
-	return c.workloads(ctx, host, a, true)
+	if err := c.workloads(ctx, host, a, true); errors.Is(err, errImageUnsettled) {
+		return errNotRunning
+	} else {
+		return err
+	}
 }
 
 // workloads checks the recorded app a as VerifyWorkloads does, reading Docker on host, the Host soleHost returned. Without
@@ -330,7 +334,34 @@ func (c *Controller) workloads(ctx context.Context, host Host, a state.HandoffAp
 	return c.imageWorkloads(ctx, a.Name, app)
 }
 
-// imageWorkloads checks each role binding of an image app with one read of its tasks.
+// errImageUnsettled keeps unconfirmed or running image workloads ineligible for a lost-workload reset.
+var errImageUnsettled = errors.New("image workload is unsettled")
+
+func imageWorkloadError(observation rolloutObservation) error {
+	switch r := observation.state.(type) {
+	case settled:
+		return nil
+	case failed:
+		return errImageUnsettled
+	case progressing:
+		if r.missing == missingObservation {
+			return errImageUnsettled
+		}
+	case paused:
+	default:
+		return errImageUnsettled
+	}
+	switch observation.presence {
+	case presenceRunning:
+		return errImageUnsettled
+	case presenceAbsent:
+		return errNotRunning
+	default:
+		return errImageUnsettled
+	}
+}
+
+// imageWorkloads checks each binding once, preserving running or inconclusive evidence across missing bindings.
 func (c *Controller) imageWorkloads(ctx context.Context, name string, app manifest.App) error {
 	bindings, err := c.Store.Bindings(ctx, name)
 	if err != nil {
@@ -343,41 +374,42 @@ func (c *Controller) imageWorkloads(ctx context.Context, name string, app manife
 	if e == nil {
 		return errHostsUnavailable
 	}
+	var missing, unsettled, running bool
 	for _, b := range bindings {
 		live, err := e.InspectService(ctx, b.Name)
-		if err != nil || live.ID != b.ServiceID {
-			return errNotRunning
-		}
-		// The count must be there and valid, as runtimeSpec requires: a missing or null count is not 0 (review S5-F4).
-		var v struct {
-			TaskTemplate json.RawMessage
-		}
-		replicas, err := snapshotDesiredTasks(live)
-		if json.Unmarshal(live.Spec, &v) != nil || err != nil {
-			return errNotRunning
-		}
-		global := isGlobalSpec(live.Spec)
-		if !global && replicas == 0 {
+		if serviceMissing(err) {
+			missing = true
 			continue
 		}
-		if global && replicas == 0 {
-			return errNotRunning
+		if err != nil || live.ID != b.ServiceID {
+			unsettled = true
+			continue
 		}
-		uptime, err := appliedRoleUptime(app, b.Role, live.Spec)
+		desired, err := snapshotDesiredTasks(live)
+		if err != nil || (isGlobalSpec(live.Spec) && desired <= 0) {
+			unsettled = true
+			continue
+		}
+		goal, budget, err := c.boundGoal(ctx, b, live, app)
 		if err != nil {
-			return errNotRunning
+			unsettled = true
+			continue
 		}
-		match, err := c.boundTaskMatch(ctx, b, v.TaskTemplate)
-		if err != nil {
-			return errNotRunning
+		observation := newRolloutWatch(goal, budget, rolloutTiming{}).Converge(ctx, c.rollout())
+		switch err := imageWorkloadError(observation); {
+		case err == nil:
+			running = running || observation.presence == presenceRunning
+		case errors.Is(err, errImageUnsettled):
+			unsettled = true
+		case errors.Is(err, errNotRunning):
+			missing = true
 		}
-		tasks, err := e.ServiceTasks(ctx, b.ServiceID)
-		if err != nil {
-			return errNotRunning
-		}
-		if ready, _ := readyTasks(ctx, c.rollout(), tasks, match, global, uptime, time.Now()); ready < replicas {
-			return errNotRunning
-		}
+	}
+	if unsettled || (missing && running) {
+		return errImageUnsettled
+	}
+	if missing {
+		return errNotRunning
 	}
 	return nil
 }

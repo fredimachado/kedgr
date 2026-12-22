@@ -35,7 +35,8 @@ type fakeMoveAgent struct {
 
 	onRequest func(key string) // runs under mu as each request is recorded
 	// failStart makes the named app's handoff starts fail.
-	failStart map[string]bool
+	failStart          map[string]bool
+	refuseRunningReset map[string]bool
 	// drop makes the next request "METHOD path" fail without an answer, after the route ran when after is set.
 	drop      string
 	dropAfter bool
@@ -282,6 +283,10 @@ func (f *fakeMoveAgent) appRoute(w http.ResponseWriter, name, action, attempt, o
 		}
 		w.WriteHeader(http.StatusNoContent)
 	case "reset":
+		if f.refuseRunningReset[name] {
+			refuse(w, http.StatusConflict, "the app is running")
+			return
+		}
 		if f.row.Phase != "arrived" || f.row.Completed || !a.Done {
 			refuse(w, http.StatusConflict, "the app cannot be reset")
 			return

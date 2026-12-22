@@ -159,6 +159,9 @@ func TestVerifyWorkloadsNeedsAnExplicitReplicaCount(t *testing.T) {
 				spec["Mode"] = map[string]any{"Replicated": tc.replicated}
 				return true
 			})
+			if name == "explicit zero" {
+				f.ctrl.Engine = emptyHandoffInventory{f.ctrl.Engine}
+			}
 			if err := f.ctrl.VerifyWorkloads(ctx, state.HandoffApp{Name: "api"}); !errors.Is(err, tc.want) {
 				t.Fatalf("verify: %v, want %v", err, tc.want)
 			}
@@ -828,4 +831,28 @@ func TestRolloutCharacterizesRunningImageResetRefusal(t *testing.T) {
 			t.Fatalf("lock after refused reset = %v, want sql.ErrNoRows", err)
 		}
 	})
+}
+
+// handoffTaskInventory gives the shared bound fake the single-server task inventory its handoff fixture declares.
+type handoffTaskInventory struct{ Engine }
+
+func (e handoffTaskInventory) Nodes(ctx context.Context) ([]engine.Node, error) {
+	return e.Engine.(nodeLister).Nodes(ctx)
+}
+func (e handoffTaskInventory) ServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
+	live, err := e.InspectService(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if desired, err := snapshotDesiredTasks(live); err == nil && !isGlobalSpec(live.Spec) && desired == 0 {
+		return nil, nil
+	}
+	tasks, err := e.Engine.ServiceTasks(ctx, id)
+	for n := range tasks {
+		tasks[n].NodeID = fallbackNodeID
+	}
+	return tasks, err
+}
+func (e handoffTaskInventory) InventoryServices(ctx context.Context) ([]engine.InventoryService, error) {
+	return e.Engine.(serviceInventory).InventoryServices(ctx)
 }
