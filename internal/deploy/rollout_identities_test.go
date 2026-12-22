@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -653,4 +654,167 @@ func TestFinalVerificationClassificationKeepsRecoveryBoundary(t *testing.T) {
 			})
 		})
 	}
+}
+
+type replicatedUpdateFake struct {
+	*eventedHealth
+	*mutationFake
+	mu      sync.Mutex
+	tasks   []engine.ServiceTask
+	updates int
+}
+
+func (f *replicatedUpdateFake) InspectService(_ context.Context, ref string) (engine.ServiceSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ref != "svc" && ref != f.mutationFake.live.ID {
+		return engine.ServiceSnapshot{}, &engine.StatusError{Code: 404}
+	}
+	return f.mutationFake.live, f.inspectErr
+}
+
+func (f *replicatedUpdateFake) UpdateService(_ context.Context, id string, version uint64, spec json.RawMessage, _ *engine.RegistryAuth) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if id != f.mutationFake.live.ID || version != f.mutationFake.live.Version {
+		return engine.ErrServiceVersionConflict
+	}
+	f.updates++
+	f.mutationFake.live.Version++
+	f.mutationFake.live.Spec = append(json.RawMessage(nil), spec...)
+	f.mutationFake.live.UpdateStatus = engine.UpdateStatus{State: "completed"}
+	return nil
+}
+
+func (f *replicatedUpdateFake) ServiceTasks(_ context.Context, id string) ([]engine.ServiceTask, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if id != f.mutationFake.live.ID {
+		return nil, &engine.StatusError{Code: 404}
+	}
+	return append([]engine.ServiceTask(nil), f.tasks...), nil
+}
+
+func (f *replicatedUpdateFake) TaskHealth(_ context.Context, t engine.ServiceTask) (string, error) {
+	if t.ServiceID != "svc-id" || t.ContainerID == "" {
+		return "", errors.New("unexpected container health read")
+	}
+	return "healthy", nil
+}
+
+func TestRolloutCharacterizesCompleteReplicatedUpdate(t *testing.T) {
+	s := openDurableStore(t)
+	op, _, err := s.Admit(context.Background(), state.Admission{
+		RequestID:     "replicated-complete",
+		ActorID:       "admin",
+		Kind:          "deploy",
+		App:           "web",
+		PublicRequest: json.RawMessage(`{}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeSpec := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"img@sha256:` + strings.Repeat("a", 64) + `","Labels":{"kedgr.operation":"op-old"}}}}`)
+	desiredSpec := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"img@sha256:` + strings.Repeat("b", 64) + `","Labels":{"kedgr.operation":"` + op.ID + `"}}}}`)
+	intent := state.Intent{
+		Ordinal:    0,
+		Kind:       "update",
+		Role:       "web",
+		Name:       "svc",
+		ServiceID:  "svc-id",
+		Generation: op.ID,
+		Before:     beforeSpec,
+		Desired:    desiredSpec,
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		f := &replicatedUpdateFake{
+			eventedHealth: newEventedHealth(),
+			mutationFake:  &mutationFake{live: engine.ServiceSnapshot{ID: "svc-id", Version: 1, Spec: beforeSpec}},
+			tasks: []engine.ServiceTask{
+				{ID: "t-new", ServiceID: "svc-id", ContainerID: "c-new", State: "running", DesiredState: "running", Slot: 1, Labels: map[string]string{"kedgr.operation": op.ID}},
+				{ID: "t-old", ServiceID: "svc-id", ContainerID: "c-old", State: "running", DesiredState: "shutdown", Slot: 1, Labels: map[string]string{"kedgr.operation": "op-old"}},
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		done := make(chan error, 1)
+		exited := make(chan struct{})
+		go func() {
+			defer close(exited)
+			done <- updateRole(ctx, s, f, op.ID, intent, nil, 1, startBudget{limit: 3}, rolloutTiming{drain: time.Minute})
+		}()
+		defer func() {
+			cancel()
+			<-exited
+		}()
+
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("updateRole finished before predecessor retired: %v", err)
+		default:
+		}
+		intents, err := s.Intents(ctx, op.ID)
+		if err != nil || len(intents) != 1 || intents[0].Phase != "observed" {
+			t.Fatalf("pending intents = %+v, err=%v; want phase observed", intents, err)
+		}
+
+		f.mu.Lock()
+		f.tasks[1].State = "shutdown"
+		f.mu.Unlock()
+		f.send(healthStatus("svc-id"))
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("updateRole after predecessor retired: %v", err)
+			}
+		case <-time.After(2 * time.Minute):
+			t.Fatal("updateRole did not finish after predecessor retired")
+		}
+
+		if f.updates != 1 {
+			t.Fatalf("UpdateService calls = %d, want 1", f.updates)
+		}
+		intents, err = s.Intents(ctx, op.ID)
+		if err != nil || len(intents) != 1 || intents[0].Phase != "verified" {
+			t.Fatalf("final intents = %+v, err=%v; want verified", intents, err)
+		}
+		var receipt struct {
+			ID   string          `json:"id"`
+			Spec json.RawMessage `json:"spec"`
+		}
+		if err := json.Unmarshal(intents[0].Receipt, &receipt); err != nil {
+			t.Fatalf("unmarshal verified receipt: %v", err)
+		}
+		if receipt.ID != "svc-id" || !sameSpec(receipt.Spec, desiredSpec) {
+			t.Fatalf("receipt = {ID:%q Spec:%s}, want svc-id and desired spec", receipt.ID, receipt.Spec)
+		}
+
+		events, err := s.EventsAfter(ctx, op.ID, 0, 100)
+		if err != nil {
+			t.Fatalf("EventsAfter: %v", err)
+		}
+		var sawStarted, sawReady bool
+		for _, ev := range events {
+			if ev.Kind != "rollout" {
+				continue
+			}
+			var data struct {
+				Role   string `json:"role"`
+				Status string `json:"status"`
+			}
+			if json.Unmarshal(ev.Data, &data) == nil && data.Role == "web" {
+				if data.Status == "started" {
+					sawStarted = true
+				}
+				if data.Status == "ready" {
+					sawReady = true
+				}
+			}
+		}
+		if !sawStarted || !sawReady {
+			t.Fatalf("rollout milestones started=%v ready=%v, want both true (events=%+v)", sawStarted, sawReady, events)
+		}
+	})
 }

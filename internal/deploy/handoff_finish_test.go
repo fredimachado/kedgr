@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -11,6 +12,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
 
@@ -756,4 +758,74 @@ func TestHandoffProgressReadsTheGivenHost(t *testing.T) {
 	if running, reconcile := f.ctrl.HandoffProgress(context.Background(), noContainers{f.sole()}, f.recordedApp()); running || reconcile != "" {
 		t.Fatalf("on a Host with no container: running %t, reconcile %q, want neither", running, reconcile)
 	}
+}
+
+func TestRolloutCharacterizesRunningImageResetRefusal(t *testing.T) {
+	f := newParkFixture(t)
+	ctx := context.Background()
+	rel, err := f.store.Applied(ctx, "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := state.Handoff{
+		Phase:   state.HandoffArrived,
+		Side:    state.HandoffTarget,
+		Attempt: moveAttempt,
+		From:    "10.0.0.1:7443",
+		To:      "10.0.0.2:7443",
+		Since:   time.Now(),
+	}
+	if err := f.store.SetHandoffForTest(ctx, h); err != nil {
+		t.Fatal(err)
+	}
+	a := state.HandoffApp{
+		Name:      "api",
+		Release:   rel.ID,
+		Digest:    rel.Digest,
+		Done:      true,
+		Restarted: true,
+		Since:     time.Now(),
+	}
+	if err := f.store.SetHandoffAppForTest(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		bubbleCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+
+		err := f.ctrl.HandoffAppReset(bubbleCtx, state.Actor{ID: "admin"}, moveAttempt, "api")
+		if errAppRunning.Code() != reason.HandoffAppRunning {
+			t.Fatalf("errAppRunning code = %q, want %q", errAppRunning.Code(), reason.HandoffAppRunning)
+		}
+		wantConflict(t, "reset running image app", err, errAppRunning.Text())
+
+		apps, err := f.store.HandoffApps(bubbleCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx := slices.IndexFunc(apps, func(x state.HandoffApp) bool { return x.Name == "api" })
+		if idx < 0 || !apps[idx].Done || !apps[idx].Restarted {
+			t.Fatalf("handoff app after refused reset = %+v, want Done=true Restarted=true", apps)
+		}
+
+		_, err = f.ctrl.HandoffStart(bubbleCtx, Actor{ID: "admin", Admin: true}, Request{
+			DeployRequest: api.DeployRequest{
+				RequestID:     "start-after-running-reset-refusal",
+				App:           "api",
+				TargetRelease: rel.ID,
+			},
+		}, moveAttempt)
+		if err == nil {
+			_ = f.ctrl.Drain(bubbleCtx)
+		}
+		wantConflict(t, "start already-done image app", err, errStartApp.Text())
+
+		if latest, found, err := f.store.LatestOperation(bubbleCtx, "api", handoffStartKind, 0); err != nil || found {
+			t.Fatalf("LatestOperation(handoff_start) = %+v found=%v err=%v, want none", latest, found, err)
+		}
+		if _, err := f.store.Lock(bubbleCtx); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("lock after refused reset = %v, want sql.ErrNoRows", err)
+		}
+	})
 }

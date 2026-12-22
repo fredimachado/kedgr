@@ -84,6 +84,25 @@ update_completed() {
   [ "$st" = completed ]
 }
 
+# update_paused SVC: succeeds when the service's UpdateStatus.State is paused.
+update_paused() {
+  local state
+  state=$(D_TIMEOUT=10 d service inspect \
+    --format '{{.UpdateStatus.State}}' "$1") || return 1
+  [ "$state" = paused ]
+}
+
+# wait_until_paused SVC: bounds waiting for Swarm to reach paused across up to three wait_for windows (45 s).
+wait_until_paused() {
+  local attempt
+  for attempt in 1 2 3; do
+    if wait_for "part D: web UpdateStatus.State is paused" update_paused "$1"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 # drift_entry APP: the doctor's drift:APP block, from its name line to the next blank line.
 drift_entry() { adm doctor 2>&1 | awk -v n="name: drift:$1" 'BEGIN { RS = "" } index($0, n) { print }'; }
 
@@ -225,5 +244,105 @@ printf '%s\n' "$drift" > "$LOG/114-partC-drift.txt"
 printf '  info part C drift: %s\n' "$(printf '%s' "$drift" | tr '\n' ' ')"
 expect_contains "part C: drift matches release after restart" "$drift" "matches release"
 expect_not_contains "part C: drift does not mention FailureAction" "$drift" "FailureAction"
+
+# Part D: a paused start-first update that leaves the old healthy replicas running must not pass wait --healthy.
+partd_svc_id=$(D_TIMEOUT=10 d service inspect --format '{{.ID}}' "$web_svc") || die "part D: inspect web service ID"
+[ -n "$partd_svc_id" ] || die "part D: empty web service ID"
+partd_gen=$(D_TIMEOUT=10 d service inspect --format '{{index .Spec.TaskTemplate.ContainerSpec.Labels "kedgr.operation"}}' "$web_svc") || die "part D: inspect web generation"
+[ -n "$partd_gen" ] || die "part D: empty web generation"
+printf '  info part D baseline service=%s generation=%s\n' "$partd_svc_id" "$partd_gen"
+
+partd_old=$(D_TIMEOUT=10 running_ids "$web_svc") || die "part D: list running web containers before pause"
+[ -n "$partd_old" ] || die "part D: empty web container list before pause"
+partd_old_count=$(printf '%s\n' "$partd_old" | wc -l)
+expect_eq "part D: exactly 2 running web containers before pause" "2" "$partd_old_count"
+[ "$partd_old_count" -eq 2 ] || finish
+declare -A partd_old_state=()
+for id in $partd_old; do
+  st=$(D_TIMEOUT=10 state_of "$id") || die "part D: inspect old web container $id before pause"
+  [ -n "$st" ] || die "part D: empty state for old web container $id before pause"
+  partd_old_state[$id]=$st
+  printf '  info part D baseline %s: %s\n' "$id" "$st"
+  expect_contains "part D: baseline container $id is running and healthy" "$st" "true healthy "
+done
+
+out=$(adm wait web --healthy --timeout 30s 2>&1); code=$?
+printf '%s\n' "$out" > "$LOG/114-partD-baseline-wait.out"
+expect_code "part D: baseline wait web --healthy exits 0" 0 "$code" "$out"
+
+out=$(D_TIMEOUT=30 d service update --detach --health-cmd false --update-order start-first --update-parallelism 1 --update-failure-action pause "$web_svc" 2>&1); code=$?
+printf '%s\n' "$out" > "$LOG/114-partD-service-update.out"
+expect_code "part D: detached service update to failing health exits 0" 0 "$code" "$out"
+[ "$code" -eq 0 ] || finish
+
+if wait_until_paused "$web_svc"; then
+  pass "part D: web UpdateStatus.State is paused"
+else
+  got_upd=$(D_TIMEOUT=10 d service inspect --format '{{.UpdateStatus.State}} {{.UpdateStatus.Message}}' "$web_svc" 2>&1 || true)
+  die "part D: web UpdateStatus.State is paused" "got '$got_upd'"
+fi
+
+partd_svc_id_after=$(D_TIMEOUT=10 d service inspect --format '{{.ID}}' "$web_svc") || die "part D: inspect web service ID while paused"
+[ -n "$partd_svc_id_after" ] || die "part D: empty web service ID while paused"
+expect_eq "part D: service ID unchanged while paused" "$partd_svc_id" "$partd_svc_id_after"
+
+partd_gen_after=$(D_TIMEOUT=10 d service inspect --format '{{index .Spec.TaskTemplate.ContainerSpec.Labels "kedgr.operation"}}' "$web_svc") || die "part D: inspect web generation while paused"
+[ -n "$partd_gen_after" ] || die "part D: empty web generation while paused"
+expect_eq "part D: task-template generation unchanged while paused" "$partd_gen" "$partd_gen_after"
+
+partd_status=$(D_TIMEOUT=10 d service inspect --format '{{.UpdateStatus.State}} {{.UpdateStatus.Message}}' "$web_svc") || die "part D: inspect UpdateStatus while paused"
+printf '  info part D paused status: %s\n' "$partd_status"
+expect_contains "part D: UpdateStatus shows paused" "$partd_status" "paused"
+
+partd_running=$(D_TIMEOUT=10 running_ids "$web_svc") || die "part D: list running web containers while paused"
+[ -n "$partd_running" ] || die "part D: empty running web container list while paused"
+expect_eq "part D: retained running web container IDs unchanged while paused" "$partd_old" "$partd_running"
+for id in $partd_old; do
+  st_paused=$(D_TIMEOUT=10 state_of "$id") || die "part D: inspect retained web container $id while paused"
+  printf '  info part D paused %s: %s\n' "$id" "$st_paused"
+  expect_eq "part D: retained container $id state unchanged while paused" "${partd_old_state[$id]}" "$st_paused"
+  expect_contains "part D: retained container $id is running and healthy while paused" "$st_paused" "true healthy "
+done
+
+partd_ps=$(D_TIMEOUT=10 d service ps --no-trunc --format '{{.ID}} {{.DesiredState}} {{.CurrentState}} {{.Error}}' "$web_svc") || die "part D: list service tasks while paused"
+printf '%s\n' "$partd_ps" > "$LOG/114-partD-ps.txt"
+printf '  info part D tasks while paused:\n%s\n' "$partd_ps"
+running_tasks=$(awk '$2 == "Running" && $3 == "Running" { c++ } END { print c + 0 }' <<<"$partd_ps")
+expect_eq "part D: two tasks have desired=Running and observed=Running while paused" "2" "$running_tasks"
+failed_tasks=$(awk '$2 == "Shutdown" && ($3 == "Failed" || $3 == "Rejected") { c++ } END { print c + 0 }' <<<"$partd_ps")
+if [ "$failed_tasks" -ge 1 ]; then
+  pass "part D: failed candidate task is stopped while paused ($failed_tasks)"
+else
+  fail "part D: failed candidate task is stopped while paused" "got $failed_tasks failed tasks in: $partd_ps"
+fi
+
+out=$(adm wait web --healthy --timeout 30s 2>&1); code=$?
+printf '%s\n' "$out" > "$LOG/114-partD-paused-wait.out"
+printf '  info part D paused wait: exit=%d output=%s\n' "$code" "$(printf '%s' "$out" | tr '\n' ' ')"
+if [ "$code" -ne 0 ]; then
+  pass "part D: wait web --healthy refuses paused service (exit $code)"
+else
+  fail "part D: wait web --healthy refuses paused service" "exit 0, want nonzero"
+  detail_block "$out"
+fi
+expect_contains "part D: paused wait reports service update did not complete" "$out" "service update did not complete"
+expect_not_contains "part D: paused wait is not a generic timeout" "$out" "deadline exceeded"
+expect_not_contains "part D: paused wait is not a transport error" "$out" "connection refused"
+
+manifest true true | write_manifest
+out=$(adm deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+printf '%s\n' "$out" > "$LOG/114-partD-restore-deploy.out"
+expect_code "part D: restore deploy web v1 exits 0" 0 "$code" "$out"
+
+if D_TIMEOUT=10 wait_for "part D: web UpdateStatus.State is completed after restore" update_completed "$web_svc"; then
+  pass "part D: web UpdateStatus.State is completed after restore"
+else
+  got_upd=$(D_TIMEOUT=10 d service inspect --format '{{.UpdateStatus.State}}' "$web_svc" 2>&1 || true)
+  fail "part D: web UpdateStatus.State is completed after restore" "got '$got_upd'"
+fi
+
+out=$(adm wait web --healthy --timeout 30s 2>&1); code=$?
+printf '%s\n' "$out" > "$LOG/114-partD-restored-wait.out"
+expect_code "part D: wait web --healthy succeeds after restore" 0 "$code" "$out"
 
 finish
