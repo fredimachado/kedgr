@@ -58,20 +58,22 @@ func (w *Monitoring) vulnerabilityChecks(ctx context.Context) ([]monitor.Check, 
 				assessments = append(assessments, a)
 			}
 			result := vulnerabilityResults(assessments)
+			taskReason := ""
+			if i := slices.IndexFunc(assessments, func(a trivy.Assessment) bool { return a.TaskReason != "" }); i >= 0 {
+				taskReason = assessments[i].TaskReason
+			}
 			if result.State != monitor.Unknown {
 				if !complete && prior.State == monitor.Critical && result.State == monitor.Warning {
 					result.State = monitor.Critical
-					result.Detail = trivyCheckDetail("previous assessment incident still open; " + result.Detail)
+					result.Detail = trivyIncompleteDetail("previous assessment incident still open; "+result.Detail, taskReason, trivy.MaxDetailBytes)
 				}
 				return result
 			}
 			if prior.State == monitor.Warning || prior.State == monitor.Critical {
-				detail := prior.Detail
-				if !strings.Contains(detail, "coverage incomplete") {
-					const note = "; coverage incomplete"
-					detail = trivyBoundDetail(detail, trivy.MaxDetailBytes-len(note)) + note
-				}
-				return monitor.Result{State: prior.State, Detail: trivyCheckDetail(detail)}
+				return monitor.Result{State: prior.State, Detail: trivyIncompleteDetail(prior.Detail, taskReason, trivy.MaxDetailBytes)}
+			}
+			if taskReason != "" {
+				return result
 			}
 			return monitor.Result{State: monitor.Unknown, Detail: "coverage incomplete; awaiting scan"}
 		}))
@@ -100,7 +102,11 @@ func vulnerabilityResults(assessments []trivy.Assessment) monitor.Result {
 			current.State == monitor.Unknown && result.State == monitor.OK:
 			result.State = current.State
 		}
-		parts = append(parts, trivyBoundDetail(a.Workload.Kind+": "+current.Detail, limit))
+		detail := a.Workload.Kind + ": " + current.Detail
+		if a.TaskReason != "" {
+			detail = trivyIncompleteDetail(detail, a.TaskReason, limit)
+		}
+		parts = append(parts, trivyBoundDetail(detail, limit))
 	}
 	result.Detail = strings.Join(parts, "; ")
 	return result
@@ -146,7 +152,29 @@ func vulnerabilityResult(a trivy.Assessment) monitor.Result {
 		}
 		detail += "; " + trivy.Detail(a.Findings, true)
 	}
+	if a.TaskReason != "" {
+		detail = trivyIncompleteDetail(detail, a.TaskReason, trivy.MaxDetailBytes)
+	}
 	return monitor.Result{State: a.Severity(), Detail: trivyCheckDetail(detail)}
+}
+
+// trivyIncompleteDetail bounds detail to limit and keeps the coverage note and reason, which truncation would otherwise cut.
+// detail can be a stored one that already holds the note or an earlier reason.
+func trivyIncompleteDetail(detail, reason string, limit int) string {
+	const note = "coverage incomplete"
+	for _, earlier := range []string{trivy.TaskInventoryUnavailable, trivy.UnregisteredNode, trivy.RetirementUnconfirmed} {
+		detail = strings.ReplaceAll(detail, "; "+earlier, "")
+	}
+	detail = strings.TrimSuffix(detail, "; "+note)
+	suffix := ""
+	if reason != "" {
+		suffix = "; " + reason
+	}
+	if bounded := trivyBoundDetail(detail, limit-len(suffix)); strings.Contains(bounded, note) {
+		return bounded + suffix
+	}
+	suffix = "; " + note + suffix
+	return trivyBoundDetail(detail, limit-len(suffix)) + suffix
 }
 
 func trivyImagePrefix(id string) string {

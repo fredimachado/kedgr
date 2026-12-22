@@ -10,6 +10,7 @@ import (
 
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/observation"
 	"kedgr/internal/trivy"
 )
 
@@ -219,23 +220,18 @@ func trivyTaskGaps(ctx context.Context, cl engine.Cluster, owners []trivy.Owner,
 				gaps = append(gaps, trivy.Gap{Workload: owner.Workload, NodeID: nodeID, Reason: reason})
 			}
 		}
-		tasks, err := cl.ServiceTasks(ctx, id)
-		if err != nil {
-			addGap("", "task inventory unavailable")
-			continue
-		}
-		for _, task := range tasks {
-			if task.ServiceID != id || task.ID == "" || !knownTaskState(task.State) || (task.State == "running" && task.NodeID == "") {
-				addGap("", "task inventory unavailable")
-				continue
-			}
-			if task.State != "running" {
-				continue
-			}
-			if _, registered := servers[task.NodeID]; !registered {
-				addGap(task.NodeID, "unregistered swarm node")
-			}
-		}
+		observation.Fold(engine.ObserveServiceTasks(ctx, id, engine.LiveService(cl)),
+			func(tasks []engine.ServiceTask) struct{} {
+				for _, task := range tasks {
+					if _, registered := servers[task.NodeID]; task.State == "running" && !registered {
+						addGap(task.NodeID, trivy.UnregisteredNode)
+					}
+				}
+				return struct{}{}
+			},
+			func() struct{} { return struct{}{} },
+			func(reason string) struct{} { addGap("", reason); return struct{}{} },
+		)
 	}
 	slices.SortFunc(gaps, compareGap)
 	return slices.CompactFunc(gaps, func(a, b trivy.Gap) bool { return compareGap(a, b) == 0 })
@@ -370,11 +366,25 @@ func compareGap(a, b trivy.Gap) int {
 	)
 }
 
-// retirementEvidence proves absence independently of the scan ownership filter.
-// Historical owners are never added to a scanner's current authority.
-func (c *trivyCollector) retirementEvidence(ctx context.Context, previous trivy.Checkpoint, owners []trivy.Owner, read ownershipRead) (map[trivy.Workload]bool, []trivy.Gap) {
-	checked := map[trivy.Workload]bool{}
-	var gaps []trivy.Gap
+// observeHistoricalService reports the tasks that may still run for a former owner's recorded service. A deleted service
+// can leave running tasks, so its 404 only selects the reader that lists them.
+func observeHistoricalService(ctx context.Context, cl engine.Cluster, owner trivy.Owner) observation.Observation[[]engine.ServiceTask] {
+	live, err := cl.InspectService(ctx, owner.ServiceID)
+	var status *engine.StatusError
+	switch {
+	case err == nil && live.ID == owner.ServiceID:
+		return engine.ObserveServiceTasks(ctx, owner.ServiceID, engine.LiveService(cl))
+	case errors.As(err, &status) && status.Code == 404:
+		return engine.ObserveServiceTasks(ctx, owner.ServiceID, engine.RemovedService(cl))
+	}
+	return observation.Unknown[[]engine.ServiceTask](trivy.RetirementUnconfirmed)
+}
+
+// retirementEvidence observes, independently of the scan ownership filter, whether anything still runs for each previously
+// assessed workload that no longer has an owner. Historical owners are never added to a scanner's current authority.
+func (c *trivyCollector) retirementEvidence(ctx context.Context, previous trivy.Checkpoint, owners []trivy.Owner, read ownershipRead) map[trivy.Workload]observation.Observation[struct{}] {
+	type presence = observation.Observation[struct{}]
+	unconfirmed := observation.Unknown[struct{}](trivy.RetirementUnconfirmed)
 	type listing struct {
 		containers []engine.InventoryContainer
 		valid      bool
@@ -386,122 +396,84 @@ func (c *trivyCollector) retirementEvidence(ctx context.Context, previous trivy.
 	if budget <= 0 {
 		budget = trivyRemoteBudget
 	}
-	for _, a := range previous.Assessments {
-		owned := false
-		for _, o := range owners {
-			if trivyOwnerMatches(o.Workload, a.Workload) {
-				owned = true
-				break
+	observeService := func(owner trivy.Owner) presence {
+		return observation.Fold(observeHistoricalService(ctx, eng.Cluster(), owner),
+			func([]engine.ServiceTask) presence { return observation.Seen(struct{}{}) },
+			observation.ProvenAbsent[struct{}],
+			observation.Unknown[struct{}],
+		)
+	}
+	observeCompose := func(owner trivy.Owner, role string) presence {
+		if len(read.Servers) == 0 {
+			return unconfirmed
+		}
+		for nodeID, entry := range read.Servers {
+			if entry.Err != nil || entry.Ownership.Server == "" {
+				return unconfirmed
+			}
+			raw, ok := listings[nodeID]
+			if !ok {
+				reqCtx, cancel := context.WithTimeout(ctx, budget)
+				host, err := resolver.Host(reqCtx, entry.Ownership.Server)
+				if err == nil {
+					raw.containers, err = host.InventoryContainers(reqCtx)
+				}
+				raw.valid = err == nil && raw.containers != nil && reqCtx.Err() == nil
+				cancel()
+				listings[nodeID] = raw
+			}
+			if !raw.valid {
+				return unconfirmed
+			}
+			for _, container := range raw.containers {
+				if container.ID == "" || !knownContainerState(container.State) {
+					return unconfirmed
+				}
+				if container.Labels["com.docker.compose.project"] != owner.ComposeProject {
+					continue
+				}
+				switch found := container.Labels["com.docker.compose.service"]; {
+				case found == "":
+					return unconfirmed
+				case found == role && !terminalContainerState(container.State):
+					return observation.Seen(struct{}{})
+				}
 			}
 		}
-		if owned {
+		return observation.ProvenAbsent[struct{}]()
+	}
+
+	out := map[trivy.Workload]presence{}
+	for _, a := range previous.Assessments {
+		if slices.ContainsFunc(owners, func(o trivy.Owner) bool { return trivyOwnerMatches(o.Workload, a.Workload) }) {
 			continue
 		}
-		absent := read.Complete && len(a.LastOwners) > 0 && ctx.Err() == nil
-		for _, o := range a.LastOwners {
-			if !absent {
-				break
-			}
-			if o.Workload.Kind == "image" {
-				live, err := eng.Cluster().InspectService(ctx, o.ServiceID)
-				var status *engine.StatusError
-				deleted := errors.As(err, &status) && status.Code == 404
-				if (err != nil && !deleted) || (!deleted && live.ID != o.ServiceID) {
-					absent = false
-					break
-				}
-				var tasks []engine.ServiceTask
-				if deleted {
-					tasks, err = eng.Cluster().RemovedServiceTasks(ctx, o.ServiceID)
+		evidence := unconfirmed
+		if read.Complete && ctx.Err() == nil {
+			for _, o := range a.LastOwners {
+				if o.Workload.Kind == "image" {
+					evidence = observeService(o)
 				} else {
-					tasks, err = eng.Cluster().ServiceTasks(ctx, o.ServiceID)
+					evidence = observeCompose(o, a.Workload.Role)
 				}
-				if err != nil {
-					absent = false
-					break
-				}
-				for _, task := range tasks {
-					if task.ServiceID != o.ServiceID || task.ID == "" || task.NodeID == "" || !terminalTaskState(task.State) {
-						absent = false
-						break
-					}
-				}
-				continue
-			}
-			if len(read.Servers) == 0 {
-				absent = false
-			}
-			for nodeID, entry := range read.Servers {
-				if entry.Err != nil || entry.Ownership.Server == "" {
-					absent = false
-					break
-				}
-				raw, ok := listings[nodeID]
-				if !ok {
-					reqCtx, cancel := context.WithTimeout(ctx, budget)
-					host, err := resolver.Host(reqCtx, entry.Ownership.Server)
-					if err == nil {
-						raw.containers, err = host.InventoryContainers(reqCtx)
-					}
-					raw.valid = err == nil && raw.containers != nil && reqCtx.Err() == nil
-					cancel()
-					listings[nodeID] = raw
-				}
-				if !raw.valid {
-					absent = false
-					break
-				}
-				for _, container := range raw.containers {
-					if container.ID == "" || !knownContainerState(container.State) {
-						absent = false
-						break
-					}
-					if container.Labels["com.docker.compose.project"] != o.ComposeProject {
-						continue
-					}
-					role := container.Labels["com.docker.compose.service"]
-					if role == "" || (role == a.Workload.Role && !terminalContainerState(container.State)) {
-						absent = false
-						break
-					}
-				}
-				if !absent {
+				if !observation.Fold(evidence, func(struct{}) bool { return false }, func() bool { return true }, func(string) bool { return false }) {
 					break
 				}
 			}
 		}
-		if absent && ctx.Err() == nil {
-			checked[a.Workload] = true
-		} else {
-			gaps = append(gaps, trivy.Gap{Workload: a.Workload, Reason: "retirement unconfirmed"})
+		if ctx.Err() != nil {
+			evidence = unconfirmed
 		}
+		out[a.Workload] = evidence
 	}
-	return checked, gaps
+	return out
 }
 
-// State lists follow Docker v28.5.2's api/types/swarm/task.go (TaskState) and
-// api/types/container/state.go (ContainerState). Only terminal states prove
-// absence; unknown states prove neither presence nor absence.
-func knownTaskState(state string) bool {
-	switch state {
-	case "new", "allocated", "pending", "assigned", "accepted", "preparing", "ready", "starting",
-		"running", "complete", "shutdown", "failed", "rejected", "remove", "orphaned":
-		return true
-	}
-	return false
-}
-
+// The states follow Docker v28.5.2's api/types/container/state.go (ContainerState). Only terminal states prove absence;
+// unknown states prove neither presence nor absence.
 func knownContainerState(state string) bool {
 	switch state {
 	case "created", "running", "paused", "restarting", "removing", "exited", "dead":
-		return true
-	}
-	return false
-}
-
-func terminalTaskState(state string) bool {
-	switch state {
-	case "complete", "shutdown", "failed", "rejected", "remove", "orphaned":
 		return true
 	}
 	return false

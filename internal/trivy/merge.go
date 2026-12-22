@@ -13,6 +13,7 @@ import (
 
 	"kedgr/internal/dockername"
 	"kedgr/internal/manifest"
+	"kedgr/internal/observation"
 	"kedgr/internal/strictjson"
 )
 
@@ -31,6 +32,13 @@ const (
 	maxReasonBytes   = 128
 )
 
+// The task-evidence reasons a check may show. TaskInventoryUnavailable is the reason of engine.ObserveServiceTasks.
+const (
+	TaskInventoryUnavailable = "task inventory unavailable"
+	UnregisteredNode         = "unregistered swarm node"
+	RetirementUnconfirmed    = "retirement unconfirmed"
+)
+
 type RetainedIncident struct {
 	Severity string   `json:"severity"`
 	ImageIDs []string `json:"image_ids"`
@@ -44,6 +52,9 @@ type Assessment struct {
 	Retained   *RetainedIncident `json:"retained,omitempty"`
 	Complete   bool              `json:"complete"`
 	AssessedAt time.Time         `json:"assessed_at"`
+	// TaskReason is why the last merge could not confirm the workload's tasks: one of the task-evidence reasons, or empty.
+	// It is not stored, so a restored assessment has none until the next merge.
+	TaskReason string `json:"-"`
 }
 
 type Coverage struct {
@@ -89,7 +100,9 @@ type Gap struct {
 }
 
 type Evidence struct {
-	RetirementChecked map[Workload]bool
+	// Retirement reports whether anything of a workload that has no current owner may still run on behalf of its last
+	// owners. Only proven absence lets Merge drop the assessment, so a missing entry keeps it.
+	Retirement        map[Workload]observation.Observation[struct{}]
 	Servers           []Observation
 	Owners            []Owner
 	Gaps              []Gap
@@ -693,8 +706,22 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 		}
 	}
 
-	if !owned && !observed && ev.RetirementChecked[w] && runningCount == 0 && !hasGap && allServersHealthy && ev.OwnershipComplete && !anyInvUnavailable {
-		return Assessment{}, false
+	taskReason := workloadTaskReason(w, ev.Gaps)
+	if !owned && hasPrev {
+		absent := false
+		taskReason = observation.Fold(ev.Retirement[w],
+			func(struct{}) string { return RetirementUnconfirmed },
+			func() string { absent = true; return "" },
+			func(reason string) string {
+				if reason == TaskInventoryUnavailable {
+					return reason
+				}
+				return RetirementUnconfirmed
+			},
+		)
+		if absent && !observed && runningCount == 0 && !hasGap && allServersHealthy && ev.OwnershipComplete && !anyInvUnavailable {
+			return Assessment{}, false
+		}
 	}
 
 	findings := make([]Affected, 0, len(byKey))
@@ -734,6 +761,7 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 		Retained:   retained,
 		Complete:   complete,
 		AssessedAt: assessedAt,
+		TaskReason: taskReason,
 	}, true
 }
 
@@ -846,6 +874,18 @@ func workloadHasGap(w Workload, gaps []Gap) bool {
 		}
 	}
 	return false
+}
+
+// workloadTaskReason is the task-evidence reason among w's gaps. A gap's other reasons are not for display.
+func workloadTaskReason(w Workload, gaps []Gap) string {
+	for _, reason := range []string{TaskInventoryUnavailable, UnregisteredNode} {
+		for _, g := range gaps {
+			if g.Reason == reason && matchesWorkloadScope(g.Workload, w) {
+				return reason
+			}
+		}
+	}
+	return ""
 }
 
 func safeReason(reason, fallback string) string {
