@@ -1183,10 +1183,14 @@ func TestConvergeWakesAndUnsubscribes(t *testing.T) {
 			inPoll0 := make(chan struct{})
 			releasePoll0 := make(chan struct{})
 			var held atomic.Bool
-			r.onInspect = func(_ context.Context, idx int) (bool, engine.ServiceSnapshot, error) {
+			r.onInspect = func(ctx context.Context, idx int) (bool, engine.ServiceSnapshot, error) {
 				if idx == 0 && held.CompareAndSwap(false, true) {
 					close(inPoll0)
-					<-releasePoll0
+					select {
+					case <-releasePoll0:
+					case <-ctx.Done():
+						return true, engine.ServiceSnapshot{}, ctx.Err()
+					}
 				}
 				return false, engine.ServiceSnapshot{}, nil
 			}
