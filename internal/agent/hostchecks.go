@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/listenaddr"
 	"kedgr/internal/monitor"
+	"kedgr/internal/observation"
 )
 
 // hostFiles is the host's file system, which the host checks read: the socket tables of /proc, and the files that the update
@@ -146,12 +147,66 @@ func (p exposedPort) key() string {
 	return net.JoinHostPort(p.Address, strconv.Itoa(int(p.Port)))
 }
 
+// publicPortReading is one read of the two sources of public ports: the host's sockets and Docker's publications.
 type publicPortReading struct {
-	ports   []exposedPort
-	missing []string
+	listeners      []listener
+	socketsMissing bool
+	published      observation.Observation[[]engine.PublishedPort]
 }
 
-// exposures returns the public exposures: the public listeners and the TCP ports that containers publish on a public address.
+// dockerPortsSource names Docker's publications in the public_ports check when they are unknown.
+const dockerPortsSource = "container ports"
+
+// exposed combines the two sources. A source in missing could not be read and contributes no port, so ports is then not
+// proof that nothing else is exposed.
+func (r publicPortReading) exposed() (ports []exposedPort, missing []string) {
+	if r.socketsMissing {
+		missing = append(missing, "host sockets")
+	}
+	published := observation.Fold(r.published,
+		func(published []engine.PublishedPort) []engine.PublishedPort { return published },
+		func() []engine.PublishedPort { return nil },
+		func(string) []engine.PublishedPort { missing = append(missing, dockerPortsSource); return nil },
+	)
+	return exposures(r.listeners, published), missing
+}
+
+// observePublishedTCP reports the TCP ports that containers publish on a public address, each with its address in canonical
+// form. One publication without a usable protocol, address or port makes the whole list unknown: it may be a public port.
+func observePublishedTCP(ctx context.Context, e *engine.Engine) observation.Observation[[]engine.PublishedPort] {
+	unknown := observation.Unknown[[]engine.PublishedPort](dockerPortsSource)
+	host, err := agentHost(e)
+	if err != nil {
+		return unknown
+	}
+	published, err := host.PublishedPorts(ctx)
+	if err != nil || ctx.Err() != nil {
+		return unknown
+	}
+	var tcp []engine.PublishedPort
+	for _, p := range published {
+		switch p.Type {
+		case "udp", "sctp":
+		case "tcp":
+			ip := net.ParseIP(p.IP)
+			if ip == nil || p.PublicPort == 0 {
+				return unknown
+			}
+			if publicAddress(ip) {
+				p.IP = ip.String()
+				tcp = append(tcp, p)
+			}
+		default:
+			return unknown
+		}
+	}
+	if len(tcp) == 0 {
+		return observation.ProvenAbsent[[]engine.PublishedPort]()
+	}
+	return observation.Seen(tcp)
+}
+
+// exposures returns the public exposures: the public listeners and the ports of published, which observePublishedTCP returned.
 // A listener and a published port on the same address and port are one exposure, which is marked published. The result is
 // sorted by port, then address.
 func exposures(listeners []listener, published []engine.PublishedPort) []exposedPort {
@@ -171,17 +226,7 @@ func exposures(listeners []listener, published []engine.PublishedPort) []exposed
 	}
 	for i := range published {
 		p := &published[i]
-		if p.Type != "tcp" {
-			continue
-		}
-		addr := p.IP
-		if ip := net.ParseIP(p.IP); ip != nil {
-			if !publicAddress(ip) {
-				continue
-			}
-			addr = ip.String()
-		}
-		k := key{p.PublicPort, addr}
+		k := key{p.PublicPort, p.IP}
 		previous := seen[k]
 		if previous == nil || p.Image > previous.Image || p.Image == previous.Image && p.Container > previous.Container {
 			seen[k] = p
@@ -262,15 +307,12 @@ func publicPortsResult(ex []exposedPort, missing []string, agentPort uint16, acc
 	}
 	lines := append(warningLines, quietLines...)
 	lines = append(lines, acceptedLines...)
-	var parts []string
-	if len(lines) > 0 {
-		parts = append(parts, "listening on a public address: "+strings.Join(lines, ", ")+". A listening port is not proof that it is reachable, since a firewall may sit in front.")
-	}
-	if len(missing) > 0 {
-		parts = append(parts, "Not checked: "+strings.Join(missing, ", ")+".")
-	}
-	if len(parts) == 0 {
-		parts = append(parts, "no port listens on a public address")
+	detail := ""
+	switch {
+	case len(lines) > 0:
+		detail = "listening on a public address: " + strings.Join(lines, ", ") + ". A listening port is not proof that it is reachable, since a firewall may sit in front."
+	case len(missing) == 0:
+		detail = "no port listens on a public address"
 	}
 	state := monitor.OK
 	switch {
@@ -279,7 +321,11 @@ func publicPortsResult(ex []exposedPort, missing []string, agentPort uint16, acc
 	case len(missing) > 0:
 		state = monitor.Unknown
 	}
-	return monitor.Result{State: state, Detail: strings.Join(parts, " "), Findings: findings, FindingsIncomplete: len(missing) > 0}
+	result := monitor.Result{State: state, Detail: detail, Findings: findings, FindingsIncomplete: len(missing) > 0}
+	if len(missing) > 0 {
+		result.AppendDetailSuffix("Not checked: " + strings.Join(missing, ", ") + ".")
+	}
+	return result
 }
 
 // agentPortOf returns the port of the agent's listen address, or 0 when it has none.
@@ -308,35 +354,13 @@ func publicPorts(ctx context.Context, e *engine.Engine, listen string, accepted 
 			return monitor.Result{State: monitor.Unknown, Detail: "accepted public ports unavailable"}
 		}
 	}
-	reading := readPublicPorts(ctx, e)
-	return publicPortsResult(reading.ports, reading.missing, agentPortOf(listen), keys)
+	ports, missing := readPublicPorts(ctx, e).exposed()
+	return publicPortsResult(ports, missing, agentPortOf(listen), keys)
 }
 
 func readPublicPorts(ctx context.Context, e *engine.Engine) publicPortReading {
-	var missing []string
 	listeners, err := readListeners(hostFiles)
-	if err != nil {
-		missing = append(missing, "host sockets")
-	}
-	var published []engine.PublishedPort
-	if host, hostErr := agentHost(e); hostErr != nil {
-		missing = append(missing, "container ports")
-	} else {
-		published, err = host.PublishedPorts(ctx)
-		if err == nil {
-			for _, p := range published {
-				if p.Type == "tcp" && net.ParseIP(p.IP) == nil {
-					err = errors.New("invalid container port inventory")
-					break
-				}
-			}
-		}
-		if err != nil {
-			missing = append(missing, "container ports")
-			published = nil
-		}
-	}
-	return publicPortReading{ports: exposures(listeners, published), missing: missing}
+	return publicPortReading{listeners: listeners, socketsMissing: err != nil, published: observePublishedTCP(ctx, e)}
 }
 
 // rebootMechanism reports whether the host provides the reboot-required file. The update notifier writes it, so a host without

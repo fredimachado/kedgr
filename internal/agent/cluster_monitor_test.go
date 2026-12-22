@@ -309,12 +309,13 @@ func TestDeliveredPublicPortSurvivesDockerReadFailure(t *testing.T) {
 	published, _ := doctorDockerContainers(t, nil, `[{"Names":["/first-db"],"Image":"postgres:16","Ports":[{"IP":"0.0.0.0","PublicPort":5432,"Type":"tcp"}]}]`)
 	replacement, _ := doctorDockerContainers(t, nil, `[{"Names":["/replacement-db"],"Image":"test/postgres:17","Ports":[{"IP":"0.0.0.0","PublicPort":5432,"Type":"tcp"}]}]`)
 	failed, _ := doctorDockerContainers(t, nil, "not JSON")
+	noProtocol, _ := doctorDockerContainers(t, nil, `[{"Names":["/first-db"],"Image":"postgres:16","Ports":[{"IP":"0.0.0.0","PublicPort":5432}]}]`)
 	// The readings use real Docker clients, so they are taken before the bubble, whose clock cannot wait on a socket.
 	var results []monitor.Result
-	for _, e := range []*engine.Engine{published, replacement, failed, replacement} {
+	for _, e := range []*engine.Engine{published, replacement, failed, replacement, noProtocol, replacement} {
 		results = append(results, publicPorts(context.Background(), e, "", nil))
 	}
-	if !strings.Contains(results[0].Detail, "(published by container first-db from image postgres)") || !strings.Contains(results[1].Detail, "(published by container replacement-db from image test/postgres)") || strings.Contains(results[2].Detail, "published by") || !results[2].FindingsIncomplete || results[3].Detail != results[1].Detail {
+	if !strings.Contains(results[0].Detail, "(published by container first-db from image postgres)") || !strings.Contains(results[1].Detail, "(published by container replacement-db from image test/postgres)") || strings.Contains(results[2].Detail, "published by") || !results[2].FindingsIncomplete || results[3].Detail != results[1].Detail || results[4].Detail != results[2].Detail || !results[4].FindingsIncomplete || results[5].Detail != results[1].Detail {
 		t.Fatalf("readings do not lose the publication: %+v", results)
 	}
 	synctest.Test(t, func(t *testing.T) {
