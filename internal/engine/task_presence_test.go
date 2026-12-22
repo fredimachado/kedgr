@@ -266,13 +266,13 @@ func TestObserveServiceTasksDoesNotExposeDockerErrors(t *testing.T) {
 	}
 }
 
-// closingBody counts its closes.
+// closingBody counts its closes. Each one fails, which must not change what its reader reports.
 type closingBody struct {
 	io.Reader
 	closes *int
 }
 
-func (b closingBody) Close() error { *b.closes++; return nil }
+func (b closingBody) Close() error { *b.closes++; return errors.New("close failed") }
 
 func TestTaskListRequiresHTTP200(t *testing.T) {
 	const (

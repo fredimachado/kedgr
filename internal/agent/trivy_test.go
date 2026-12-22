@@ -3624,7 +3624,7 @@ func TestCollectorRemovedComposeOwnerWaitsForRemoteContainer(t *testing.T) {
 }
 
 func TestCollectorRetirementRequiresCompleteListings(t *testing.T) {
-	for _, name := range []string{"error", "nil", "missing_id", "missing_state", "missing_role", "unavailable_node", "empty"} {
+	for _, name := range []string{"error", "nil", "missing_id", "missing_state", "missing_role", "unavailable_node", "empty", "partial_answer", "complete_answer"} {
 		t.Run(name, func(t *testing.T) {
 			h, _, local, w, _ := retirementTestHost(t, true)
 			// Separate the valid scanner inventory from the independent raw listing.
@@ -3647,8 +3647,22 @@ func TestCollectorRetirementRequiresCompleteListings(t *testing.T) {
 				h.cluster.shared.Engine.Hosts().RegisterForTest(engine.Remote{NodeID: "missing-node", Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: []byte("test-token")}, func(context.Context) (net.Conn, error) { return nil, errors.New("private node diagnostic") })
 			case "empty":
 				local.containers = []engine.InventoryContainer{}
+			case "partial_answer", "complete_answer":
+				// The same empty array: only the status says whether it is the whole list.
+				status := http.StatusOK
+				if name == "partial_answer" {
+					status = http.StatusPartialContent
+				}
+				daemon, err := inventoryEngine(t, func(rw http.ResponseWriter, _ *http.Request) {
+					rw.WriteHeader(status)
+					_, _ = rw.Write([]byte(`[]`))
+				}).Hosts().Host(t.Context(), "test")
+				if err != nil {
+					t.Fatal(err)
+				}
+				local.containers, local.inventoryErr = daemon.InventoryContainers(t.Context())
 			}
-			assertRetirement(t, h, w, name == "empty")
+			assertRetirement(t, h, w, name == "empty" || name == "complete_answer")
 		})
 	}
 }

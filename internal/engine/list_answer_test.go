@@ -3,12 +3,17 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
+	"time"
 )
 
 // A Docker list is a JSON array. null is no list: it is a malformed answer, never an empty one, so a reader cannot take a
@@ -385,4 +390,97 @@ func TestPublishedPortsPublisher(t *testing.T) {
 			})
 		}
 	})
+}
+
+// The service and container inventories can prove that nothing is left, so only a complete list on HTTP 200 is one (#763).
+func TestProofInventoriesRequireHTTP200(t *testing.T) {
+	const clientTimeout = 5 * time.Second
+	inventories := []struct {
+		name, uri, populated string
+		read                 func(context.Context, *testDocker) (int, error)
+	}{
+		{"services", "/v1.44/services", `[{"ID":"svc1"}]`, func(ctx context.Context, d *testDocker) (int, error) {
+			x, err := d.InventoryServices(ctx)
+			return len(x), err
+		}},
+		{"containers", "/v1.44/containers/json?all=1", `[{"Id":"c1"}]`, func(ctx context.Context, d *testDocker) (int, error) {
+			x, err := d.InventoryContainers(ctx)
+			return len(x), err
+		}},
+	}
+	for _, inventory := range inventories {
+		// read answers one inventory request with status and body, and returns what the reader made of it.
+		read := func(t *testing.T, status int, body io.Reader) (int, error) {
+			t.Helper()
+			closes := 0
+			e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodGet || r.URL.RequestURI() != inventory.uri {
+					t.Errorf("request %s %s, want GET %s", r.Method, r.URL.RequestURI(), inventory.uri)
+				}
+				resp := response(status, "")
+				resp.Body = closingBody{body, &closes}
+				return resp, nil
+			})
+			e.http.Timeout = clientTimeout
+			n, err := inventory.read(t.Context(), e)
+			if closes == 0 {
+				t.Error("response body left open")
+			}
+			return n, err
+		}
+		for _, status := range []int{http.StatusOK, http.StatusAccepted, http.StatusPartialContent, http.StatusNotFound, http.StatusInternalServerError} {
+			for want, body := range []string{"[]", inventory.populated} {
+				t.Run(fmt.Sprintf("%s %d with %d rows", inventory.name, status, want), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						n, err := read(t, status, strings.NewReader(body))
+						if status == http.StatusOK {
+							if err != nil || n != want {
+								t.Errorf("complete list = %d rows, %v; want %d", n, err, want)
+							}
+							return
+						}
+						var refused *StatusError
+						var request *RequestError
+						if n != 0 || !errors.As(err, &refused) || refused.Code != status || !errors.As(err, &request) || request.RequestDeadline() != clientTimeout {
+							t.Errorf("%d rows, error = %#v; want none, status %d and the %v deadline", n, err, status, clientTimeout)
+						}
+					})
+				})
+			}
+		}
+		for name, tc := range map[string]struct {
+			body io.Reader
+			want string
+		}{
+			"null":            {strings.NewReader("null"), "invalid Docker response"},
+			"no body":         {strings.NewReader(""), "invalid Docker response"},
+			"cut list":        {strings.NewReader(strings.TrimSuffix(inventory.populated, "]")), "invalid Docker response"},
+			"trailing answer": {strings.NewReader("[] []"), "invalid Docker response"},
+			"failed read":     {io.MultiReader(strings.NewReader("[]"), iotest.ErrReader(io.ErrUnexpectedEOF)), "Docker response read failed"},
+		} {
+			t.Run(inventory.name+" "+name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					if _, err := read(t, http.StatusOK, tc.body); err == nil || err.Error() != tc.want {
+						t.Errorf("error = %v, want %q", err, tc.want)
+					}
+				})
+			})
+		}
+		t.Run(inventory.name+" transport failure", func(t *testing.T) {
+			e := fakeEngine(func(*http.Request) (*http.Response, error) { return nil, errors.New("refused") })
+			if _, err := inventory.read(t.Context(), e); !errors.Is(err, ErrTransport) {
+				t.Errorf("error = %v, want ErrTransport", err)
+			}
+		})
+		t.Run(inventory.name+" canceled", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+				cancel()
+				return nil, r.Context().Err()
+			})
+			if _, err := inventory.read(ctx, e); !errors.Is(err, context.Canceled) {
+				t.Errorf("error = %v, want context.Canceled", err)
+			}
+		})
+	}
 }
