@@ -19,7 +19,7 @@ type convergenceUse struct {
 
 // convergenceUses checks references, not calls: saving a method value or using a
 // method expression must obey the same ownership as calling it directly.
-func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, []convergenceUse) {
+func convergenceFacts(files []*ast.File, info *types.Info) ([]convergenceUse, []convergenceUse, []convergenceUse, []convergenceUse) {
 	const deploy = "kedgr/internal/deploy"
 	const engine = "kedgr/internal/engine"
 	objects := map[string]types.Object{}
@@ -187,6 +187,8 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 	}
 	graph := map[types.Object][]edge{}
 	members := map[types.Object]convergenceUse{}
+	directRoots := map[string]convergenceUse{}
+	sinkCallers := map[string]convergenceUse{}
 	var pacing []convergenceUse
 	// Event pacing remains a separate invariant: it is not a task-fact read,
 	// and pre-write/version and post-delete waits have distinct contracts.
@@ -199,6 +201,11 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 	for _, owner := range order {
 		fn := decls[owner]
 		root := func(n ast.Node, symbol string) {
+			use := convergenceUse{nameOf(owner), symbol, n.Pos()}
+			key := use.function + " -> " + symbol
+			if _, seen := directRoots[key]; !seen {
+				directRoots[key] = use
+			}
 			if _, ok := members[owner]; !ok {
 				members[owner] = convergenceUse{nameOf(owner), symbol, n.Pos()}
 			}
@@ -209,6 +216,9 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 					obj := selection.Obj()
 					for _, target := range dispatch(selection) {
 						graph[owner] = append(graph[owner], edge{target, sel.Pos()})
+						if sinks[target] {
+							sinkCallers[nameOf(owner)] = convergenceUse{nameOf(owner), "direct sink " + nameOf(target), sel.Pos()}
+						}
 					}
 					reader := isTaskReader(selection)
 					if reader {
@@ -229,6 +239,9 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 			}
 			if obj == objects[deploy+".TaskReady"] || obj == objects[deploy+".taskReady"] {
 				root(id, obj.Name())
+			}
+			if sinks[obj] {
+				sinkCallers[nameOf(owner)] = convergenceUse{nameOf(owner), "direct sink " + nameOf(obj), id.Pos()}
 			}
 			if decls[obj] != nil {
 				graph[owner] = append(graph[owner], edge{obj, id.Pos()})
@@ -327,7 +340,93 @@ func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, 
 		result = append(result, use)
 	}
 	slices.SortFunc(result, func(a, b convergenceUse) int { return strings.Compare(a.function, b.function) })
-	return result, pacing
+	var direct, callers []convergenceUse
+	for _, key := range slices.Sorted(maps.Keys(directRoots)) {
+		direct = append(direct, directRoots[key])
+	}
+	for _, key := range slices.Sorted(maps.Keys(sinkCallers)) {
+		callers = append(callers, sinkCallers[key])
+	}
+	return result, pacing, direct, callers
+}
+
+func convergenceMembers(files []*ast.File, info *types.Info) ([]convergenceUse, []convergenceUse) {
+	members, other, _, _ := convergenceFacts(files, info)
+	return members, other
+}
+
+// These exact ratchets protect changes inside already-reviewed R members and
+// preserve the distinction between consuming an observation and driving it.
+var reviewedDirectConvergenceRoots = []string{
+	// Diagnostics.
+	"kedgr/internal/deploy.Controller.captureRole -> ServiceTasks",
+	"kedgr/internal/deploy.Controller.captureRole -> kedgr/internal/engine.ServiceTask.State",
+	"kedgr/internal/deploy.Controller.captureRole -> taskReady",
+	// Exec.
+	"kedgr/internal/deploy.Controller.execTarget -> ServiceTasks",
+	"kedgr/internal/deploy.Controller.execTarget -> kedgr/internal/engine.ServiceTask.DesiredState",
+	"kedgr/internal/deploy.Controller.execTarget -> kedgr/internal/engine.ServiceTask.State",
+	"kedgr/internal/deploy.Controller.execTarget -> taskReady",
+	// Adoption planning.
+	"kedgr/internal/deploy.Controller.planAdoption -> ServiceTasks",
+	"kedgr/internal/deploy.Controller.planAdoption -> kedgr/internal/engine.ServiceTask.DesiredState",
+	"kedgr/internal/deploy.Controller.planAdoption -> kedgr/internal/engine.ServiceTask.State",
+	// Ingress status.
+	"kedgr/internal/deploy.Controller.serviceReplicas -> ServiceTasks",
+	// Observer internals.
+	"kedgr/internal/deploy.TaskReady -> kedgr/internal/engine.ServiceTask.DesiredState",
+	"kedgr/internal/deploy.TaskReady -> kedgr/internal/engine.ServiceTask.State",
+	"kedgr/internal/deploy.assessRollout -> kedgr/internal/deploy.rolloutSnapshot.facts",
+	"kedgr/internal/deploy.assessRollout -> kedgr/internal/deploy.taskEvidence.active",
+	"kedgr/internal/deploy.assessRollout -> kedgr/internal/deploy.taskEvidence.next",
+	"kedgr/internal/deploy.assessRollout -> kedgr/internal/deploy.taskEvidence.older",
+	"kedgr/internal/deploy.assessRollout -> kedgr/internal/deploy.taskEvidence.presence",
+	"kedgr/internal/deploy.assessRollout -> kedgr/internal/deploy.taskEvidence.ready",
+	"kedgr/internal/deploy.classifyNative -> kedgr/internal/engine.UpdateStatus.State",
+	"kedgr/internal/deploy.collectReadyTasks -> TaskReady",
+	"kedgr/internal/deploy.inspectTasks -> kedgr/internal/deploy.rolloutSnapshot.facts",
+	"kedgr/internal/deploy.inspectTasks -> kedgr/internal/deploy.rolloutSnapshot.tasks",
+	"kedgr/internal/deploy.inspectTasks -> kedgr/internal/deploy.taskEvidence.next",
+	"kedgr/internal/deploy.inspectTasks -> kedgr/internal/deploy.taskEvidence.presence",
+	"kedgr/internal/deploy.inspectTasks -> kedgr/internal/deploy.taskEvidence.ready",
+	"kedgr/internal/deploy.isActiveServiceTask -> kedgr/internal/engine.ServiceTask.State",
+	"kedgr/internal/deploy.listedTasks -> kedgr/internal/deploy.taskEvidence.active",
+	"kedgr/internal/deploy.listedTasks -> kedgr/internal/deploy.taskEvidence.failures",
+	"kedgr/internal/deploy.listedTasks -> kedgr/internal/deploy.taskEvidence.older",
+	"kedgr/internal/deploy.listedTasks -> kedgr/internal/deploy.taskEvidence.presence",
+	"kedgr/internal/deploy.listedTasks -> kedgr/internal/engine.ServiceTask.State",
+	"kedgr/internal/deploy.needsHealthProbe -> kedgr/internal/engine.ServiceTask.DesiredState",
+	"kedgr/internal/deploy.needsHealthProbe -> kedgr/internal/engine.ServiceTask.State",
+	"kedgr/internal/deploy.readRollout -> ServiceTasks",
+	"kedgr/internal/deploy.readRollout -> kedgr/internal/deploy.rolloutSnapshot.facts",
+	"kedgr/internal/deploy.readRollout -> kedgr/internal/deploy.rolloutSnapshot.tasks",
+	"kedgr/internal/deploy.rolloutWatch.Converge -> kedgr/internal/deploy.rolloutSnapshot.facts",
+	"kedgr/internal/deploy.rolloutWatch.Converge -> kedgr/internal/deploy.taskEvidence.active",
+	"kedgr/internal/deploy.rolloutWatch.Converge -> kedgr/internal/deploy.taskEvidence.failures",
+	"kedgr/internal/deploy.rolloutWatch.Converge -> kedgr/internal/deploy.taskEvidence.presence",
+	"kedgr/internal/deploy.rolloutWatch.advance -> kedgr/internal/deploy.rolloutSnapshot.facts",
+	"kedgr/internal/deploy.rolloutWatch.advance -> kedgr/internal/deploy.taskEvidence.ready",
+	"kedgr/internal/deploy.startFailed -> kedgr/internal/engine.ServiceTask.State",
+	// Diagnostics.
+	"kedgr/internal/deploy.taskExcerptCapturer.capture -> kedgr/internal/engine.ServiceTask.State",
+	// Observer internals.
+	"kedgr/internal/deploy.taskReady -> TaskReady",
+}
+var reviewedConvergenceSinkCallers = []string{
+	// Direct observation consumers.
+	"kedgr/internal/deploy.Controller.Wait",
+	"kedgr/internal/deploy.Controller.imageWorkloads",
+	"kedgr/internal/deploy.Controller.planRoleWork",
+	"kedgr/internal/deploy.Controller.restoreUpdate",
+	"kedgr/internal/deploy.Controller.rollRestartUnit",
+	"kedgr/internal/deploy.Controller.verifyRollout",
+	// Deploy drivers.
+	"kedgr/internal/deploy.createRole",
+	// Observer internals.
+	"kedgr/internal/deploy.rolloutWatch.verify",
+	"kedgr/internal/deploy.rolloutWatch.wait",
+	// Deploy drivers.
+	"kedgr/internal/deploy.updateRole",
 }
 
 func isConvergenceMethod(obj types.Object) bool {
@@ -421,6 +520,9 @@ var reviewedConvergenceFunctions = []string{
 
 func checkedConvergenceUses(files []*ast.File, info *types.Info, reviewed []string) []convergenceUse {
 	members, pacing := convergenceMembers(files, info)
+	return checkedConvergenceMembership(files, members, pacing, reviewed)
+}
+func checkedConvergenceMembership(files []*ast.File, members, pacing []convergenceUse, reviewed []string) []convergenceUse {
 	remaining := map[string]bool{}
 	for _, name := range reviewed {
 		remaining[name] = true
@@ -438,12 +540,14 @@ func checkedConvergenceUses(files []*ast.File, info *types.Info, reviewed []stri
 	return found
 }
 func convergenceUses(files []*ast.File, info *types.Info) []convergenceUse {
-	return checkedConvergenceUses(files, info, reviewedConvergenceFunctions)
+	return checkedCouncilConvergenceUses(files, info, reviewedConvergenceFunctions, reviewedDirectConvergenceRoots, reviewedConvergenceSinkCallers)
 }
 
 func TestSwarmConvergenceOwnership(t *testing.T) {
-	if !slices.IsSorted(reviewedConvergenceFunctions) || len(slices.Compact(slices.Clone(reviewedConvergenceFunctions))) != len(reviewedConvergenceFunctions) {
-		t.Fatal("reviewed list must be sorted and unique")
+	for _, list := range [][]string{reviewedConvergenceFunctions, reviewedDirectConvergenceRoots, reviewedConvergenceSinkCallers} {
+		if !slices.IsSorted(list) || len(slices.Compact(slices.Clone(list))) != len(list) {
+			t.Fatal("reviewed lists must be sorted and unique")
+		}
 	}
 	pkg := loadGuardPackages(t)["kedgr/internal/deploy"]
 	if pkg == nil {
@@ -474,6 +578,7 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testCouncilConvergenceContracts(t, enginePkg)
 	const diagnostic = `func(c *Controller)captureRole(e healthReader){e.ServiceTasks()};func(c *Controller)captureRollout(e healthReader){c.captureRole(e)};`
 	const status = `func(c *Controller)serviceReplicas(e healthReader)(int,int){return len(e.ServiceTasks()),1};`
 	for _, tc := range []struct {
@@ -513,7 +618,6 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
 		{"method value", `func bypass(e healthReader){f:=e.ServiceTasks;f()}`, nil, []string{"bypass"}},
 		{"method expression", `func bypass(e healthReader){f:=healthReader.ServiceTasks;f(e)}`, nil, []string{"bypass"}},
 		{"copied reader interface", `type copied interface{ServiceTasks()[]engine.ServiceTask};func bypass(e copied){e.ServiceTasks()}`, nil, []string{"bypass"}},
-		{"second waiting driver consumes sink", `type rolloutWatch struct{};func(*rolloutWatch)Converge(e healthReader){e.ServiceTasks()};func(w *rolloutWatch)wait(e healthReader){w.Converge(e)};func consumer(w *rolloutWatch,e healthReader){for{w.wait(e);w.Converge(e)}}`, []string{"rolloutWatch.Converge"}, nil},
 		{"native status", `func bypass(s engine.UpdateStatus){_=s.State}`, nil, []string{"bypass"}},
 		{"task state loop", `func bypass(ts []engine.ServiceTask)bool{for _,t:=range ts{if t.State!="running"{return false}};return true}`, nil, []string{"bypass"}},
 		{"ready count loop", `func bypass(fs []taskEvidence)bool{ready:=0;for _,f:=range fs{ready+=f.ready};return ready==len(fs)}`, nil, []string{"bypass"}},
@@ -561,6 +665,80 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
 			}
 			if tc.name == "stale reviewed entry" && (len(uses) != 1 || uses[0].symbol != "stale reviewed member") {
 				t.Fatalf("stale finding=%+v", uses)
+			}
+		})
+	}
+}
+
+func checkedCouncilConvergenceUses(files []*ast.File, info *types.Info, reviewed, roots, sinks []string) []convergenceUse {
+	members, other, direct, callers := convergenceFacts(files, info)
+	found := checkedConvergenceMembership(files, members, other, reviewed)
+	check := func(actual []convergenceUse, want []string, pairs bool, label string) {
+		remaining := map[string]bool{}
+		for _, key := range want {
+			remaining[key] = true
+		}
+		for _, use := range actual {
+			key := use.function
+			if pairs {
+				key += " -> " + use.symbol
+			}
+			if !remaining[key] {
+				found = append(found, convergenceUse{use.function, "unreviewed " + label + " " + use.symbol, use.position})
+			}
+			delete(remaining, key)
+		}
+		for _, key := range slices.Sorted(maps.Keys(remaining)) {
+			function, symbol, _ := strings.Cut(key, " -> ")
+			found = append(found, convergenceUse{function, "stale " + label + " " + symbol, files[0].Pos()})
+		}
+	}
+	check(direct, roots, true, "direct root")
+	check(callers, sinks, false, "sink caller")
+	return found
+}
+
+func testCouncilConvergenceContracts(t *testing.T, enginePkg *types.Package) {
+	const prefix = "kedgr/internal/deploy."
+	for _, tc := range []struct {
+		name, source                string
+		members, roots, sinks, want []string
+	}{
+		{"second waiting driver rejects new caller", `type rolloutWatch struct{};func(*rolloutWatch)Converge(e healthReader){e.ServiceTasks()};func(w *rolloutWatch)wait(e healthReader){w.Converge(e)};func consumer(w *rolloutWatch,e healthReader){for{w.wait(e);w.Converge(e)}}`, []string{"rolloutWatch.Converge"}, []string{"rolloutWatch.Converge -> ServiceTasks"}, []string{"rolloutWatch.wait"}, []string{"consumer"}},
+
+		{"member adds task loop", `func leaf(s engine.UpdateStatus){_=s.State};func member(e healthReader,s engine.UpdateStatus){leaf(s);for{e.ServiceTasks()}}`, []string{"leaf", "member"}, []string{"leaf -> kedgr/internal/engine.UpdateStatus.State"}, nil, []string{"member"}},
+		{"member adds native read", `func leaf(e healthReader){e.ServiceTasks()};func member(e healthReader,s engine.UpdateStatus){leaf(e);_=s.State}`, []string{"leaf", "member"}, []string{"leaf -> ServiceTasks"}, nil, []string{"member"}},
+		{"new Converge loop", `type rolloutWatch struct{};func(*rolloutWatch)Converge(){};func consumer(w *rolloutWatch){for{w.Converge()}}`, nil, nil, nil, []string{"consumer"}},
+		{"new wait caller", `type rolloutWatch struct{};func(*rolloutWatch)wait(){};func consumer(w *rolloutWatch){w.wait()}`, nil, nil, nil, []string{"consumer"}},
+		{"stale pair", `func member(s engine.UpdateStatus){_=s.State}`, []string{"member"}, []string{"member -> ServiceTasks", "member -> kedgr/internal/engine.UpdateStatus.State"}, nil, []string{"member"}},
+		{"stale sink caller", `func consumer(){}`, nil, nil, []string{"consumer"}, []string{"consumer"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := token.NewFileSet()
+			file, err := parser.ParseFile(set, "council.go", `package deploy;import "kedgr/internal/engine";type healthReader interface{ServiceTasks()[]engine.ServiceTask};`+tc.source, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
+			cfg := types.Config{Importer: convergenceFixtureImports{enginePkg}}
+			if _, err := cfg.Check("kedgr/internal/deploy", set, []*ast.File{file}, info); err != nil {
+				t.Fatal(err)
+			}
+			qualify := func(names []string) []string {
+				out := make([]string, len(names))
+				for i, name := range names {
+					out[i] = prefix + name
+				}
+				return out
+			}
+			uses := checkedCouncilConvergenceUses([]*ast.File{file}, info, qualify(tc.members), qualify(tc.roots), qualify(tc.sinks))
+			var got []string
+			for _, use := range uses {
+				got = append(got, strings.TrimPrefix(use.function, prefix))
+				t.Logf("%s: %s -> %s", set.Position(use.position), use.function, use.symbol)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("findings=%v, want %v", got, tc.want)
 			}
 		})
 	}
