@@ -40,6 +40,7 @@ const (
 	replRemovedTasks  = "Controller.waitRemovedTasks"
 	replObservedPorts = "agent.observePublishedTCP"
 	replUnboundImage  = "Controller.observeUnboundImageServices"
+	replReadInventory = "Monitoring.readInventory, whose inventoryRead keeps the coverage with its apps"
 )
 
 var observationRules = []observationRule{
@@ -56,6 +57,7 @@ var observationRules = []observationRule{
 	{definedIn: enginePath, typeName: "Cluster", name: "RemovedServiceTasks", inPackage: deployPath, inFile: "connector_replace.go", replacement: replRemovedTasks},
 	{definedIn: enginePath, typeName: "RemovedTaskReader", name: "RemovedServiceTasks", inPackage: deployPath, inFile: "connector_replace.go", replacement: replRemovedTasks},
 	{definedIn: enginePath, typeName: "Host", name: "PublishedPorts", inPackage: agentPath, replacement: replObservedPorts, owners: []string{agentPath + ".observePublishedTCP"}},
+	{definedIn: enginePath, name: "WithAppCoverage", inPackage: agentPath, inFile: "monitoring.go", replacement: replReadInventory, owners: []string{agentPath + ".Monitoring.readInventory"}},
 	{definedIn: enginePath, name: "ObserveServiceTasks", inPackage: deployPath, replacement: replRemovedTasks, owners: []string{deployPath + ".Controller.waitRemovedTasks"}},
 	{definedIn: enginePath, name: "LiveService", inPackage: deployPath, replacement: replRemovedTasks},
 	{definedIn: deployPath, typeName: "serviceInventory", name: "InventoryServices", inPackage: deployPath, inFile: "handoff_finish.go", replacement: replUnboundImage, owners: []string{deployPath + ".Controller.observeUnboundImageServices"}},
@@ -154,6 +156,7 @@ func TestObservationGuardRejectsBypasses(t *testing.T) {
 		absent       = observationPath + ".ProvenAbsent"
 		liveTasks    = enginePath + ".Cluster.ServiceTasks"
 		removedTasks = enginePath + ".Cluster.RemovedServiceTasks"
+		coverage     = enginePath + ".WithAppCoverage"
 	)
 
 	t.Run("absence outside internal", func(t *testing.T) {
@@ -210,6 +213,18 @@ func bypassBinders(cl engine.Cluster) any { return []any{engine.LiveService(cl),
 			"6 " + agentPath + ".Cluster.bypassPorts -> " + enginePath + ".Host.PublishedPorts",
 			"7 " + agentPath + ".bypassPortsValue -> " + enginePath + ".Host.PublishedPorts",
 			"8 " + agentPath + ".Cluster.retirementEvidence -> " + absent,
+		}},
+		{agentPath, `//line monitoring.go:1
+package agent
+import "kedgr/internal/engine"
+func (w *Monitoring) bypassCoverage() any { return engine.WithAppCoverage(nil) }
+func bypassCoverageValue() any { return engine.WithAppCoverage }
+func (c *Cluster) readInventory() any { return engine.WithAppCoverage(nil) }
+func bypassThrough() any { return engine.Through(nil) }
+`, []string{
+			"3 " + agentPath + ".Monitoring.bypassCoverage -> " + coverage,
+			"4 " + agentPath + ".bypassCoverageValue -> " + coverage,
+			"5 " + agentPath + ".Cluster.readInventory -> " + coverage,
 		}},
 		{deployPath, `//line connector_replace.go:1
 package deploy

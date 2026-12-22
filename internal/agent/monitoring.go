@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/monitor"
+	"kedgr/internal/observation"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 	"kedgr/internal/trivy"
@@ -423,7 +424,8 @@ func composeServiceNames(containers []engine.ComposeContainer) []string {
 
 // appChecks returns the restart check of every role of the apps Kedgr manages, and their down checks. Both are fed by the
 // one inventory read here. While the inventory, the task list or the operation state cannot be read, the checks of the last
-// good read keep running, and their results turn unknown as they age.
+// good read keep running, and their results turn unknown as they age. While only the server of a Compose app cannot be read,
+// the checks of that app stay, unknown, and the others are judged.
 func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) []monitor.Check {
 	now := w.clock()
 	if w.readDue(now) {
@@ -442,23 +444,80 @@ func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) []moni
 	// The watches are shown the read again at each rebuild, with the read's own time: what changes between reads is the
 	// manifest and which apps are quiet, and the age of the read is what makes the checks unknown once it is too old.
 	managed := managedRestartApps(w.read.apps, m, w.cfg.Environment)
-	w.watch.Observe(w.read.at, managed, w.read.failures)
-	w.down.Observe(w.read.at, downApps(managed, m, w.cfg.Environment), quiet)
-	var out []monitor.Check
-	for _, app := range managed {
-		for _, role := range app.Roles {
-			out = append(out, w.watch.Check(app.Ref, role.Name))
+	unread := w.unreadComposeProjects(m)
+	w.watch.ObserveWithGaps(w.read.at, managed, w.read.failures, unread)
+	w.down.ObserveWithGaps(w.read.at, downApps(managed, m, w.cfg.Environment), quiet, unread)
+	out := append(w.watch.Checks(), w.down.Checks()...)
+	if len(unread) > 0 {
+		stored, err := w.store.Checks(ctx)
+		if err != nil {
+			return w.previousAppChecks(ctx)
 		}
+		out = append(out, unreadAppChecks(stored, out, unread)...)
 	}
-	out = append(out, w.down.Checks()...)
 	w.lastApp = out
 	return out
 }
 
-// inventoryRead is one read of Docker for the restart and down checks: the apps, and the failed tasks of each role, at a time.
+// unreadComposeProjects returns the Compose projects of the manifest whose server the last inventory read could not read, each
+// with the reason. A Compose app runs on the one server its placement names, or on the agent's server without one.
+func (w *Monitoring) unreadComposeProjects(m *manifest.Manifest) map[api.AppRef]string {
+	unread := map[api.AppRef]string{}
+	if m == nil {
+		return unread
+	}
+	unavailable := func() string { return engine.ComposeInventoryUnavailable }
+	for name, app := range m.Apps {
+		if app.Kind != "compose" {
+			continue
+		}
+		server := w.engine.Hosts().AgentServer()
+		if on, ok := m.RoleWhere(name, "").(manifest.OnServer); ok {
+			server = on.Server
+		}
+		reason := observation.Fold(w.read.coverage[server], func(struct{}) string { return "" }, unavailable, func(string) string { return unavailable() })
+		if reason != "" {
+			unread[api.AppRef{Kind: "compose", Name: m.ComposeProject(w.cfg.Environment, name)}] = reason
+		}
+	}
+	return unread
+}
+
+// unreadAppChecks returns placeholders for the stored restart and down checks of the unread projects that live does not have.
+// After a restart of the agent the watches do not know the roles of a server that cannot be read, and a check left out would
+// lose its stored state and its open incident.
+func unreadAppChecks(stored []state.CheckState, live []monitor.Check, unread map[api.AppRef]string) []monitor.Check {
+	have := map[string]bool{}
+	for _, c := range live {
+		have[c.Name()] = true
+	}
+	var out []monitor.Check
+	for _, s := range stored {
+		if have[s.Name] {
+			continue
+		}
+		for ref, reason := range unread {
+			if strings.HasPrefix(s.Name, monitor.RestartCheckName(ref, "")) || strings.HasPrefix(s.Name, monitor.DownCheckName(ref, "")) {
+				out = append(out, unknownAppCheck(s.Name, reason))
+			}
+		}
+	}
+	return out
+}
+
+// unknownAppCheck keeps the stored check name in place with an unknown result.
+func unknownAppCheck(name, detail string) monitor.Check {
+	return monitor.NewFunc(name, time.Minute, 1, func(context.Context) monitor.Result {
+		return monitor.Result{State: monitor.Unknown, Detail: detail}
+	})
+}
+
+// inventoryRead is one read of Docker for the restart and down checks: the apps, which servers they were read from, and the
+// failed tasks of each role, at a time.
 type inventoryRead struct {
 	at       time.Time
 	apps     []api.App
+	coverage map[string]observation.Observation[struct{}] // by server name, as engine.WithAppCoverage records it
 	failures map[string]int
 }
 
@@ -479,7 +538,8 @@ func (w *Monitoring) readDue(now time.Time) bool {
 
 // readInventory reads the inventory and the task failures at now.
 func (w *Monitoring) readInventory(ctx context.Context, now time.Time) (*inventoryRead, error) {
-	apps, err := w.inventory(ctx)
+	coverage := map[string]observation.Observation[struct{}]{}
+	apps, err := w.inventory(ctx, engine.WithAppCoverage(coverage))
 	if err != nil {
 		return nil, err
 	}
@@ -487,7 +547,7 @@ func (w *Monitoring) readInventory(ctx context.Context, now time.Time) (*invento
 	if err != nil {
 		return nil, err
 	}
-	return &inventoryRead{at: now, apps: apps, failures: failures}, nil
+	return &inventoryRead{at: now, apps: apps, coverage: coverage, failures: failures}, nil
 }
 
 // previousAppChecks are the checks to keep while the inventory cannot be read: those of the last good read, or, after a
@@ -556,22 +616,20 @@ func (w *Monitoring) staleAppChecks(ctx context.Context) []monitor.Check {
 	var out []monitor.Check
 	for _, s := range stored {
 		if strings.HasPrefix(s.Name, "restarts:") || strings.HasPrefix(s.Name, "down:") {
-			out = append(out, monitor.NewFunc(s.Name, time.Minute, 1, func(context.Context) monitor.Result {
-				return monitor.Result{State: monitor.Unknown, Detail: "Docker inventory unavailable"}
-			}))
+			out = append(out, unknownAppCheck(s.Name, "Docker inventory unavailable"))
 		}
 	}
 	return out
 }
 
 // inventory returns the apps and their replicas, as the API shows them.
-func (w *Monitoring) inventory(ctx context.Context) ([]api.App, error) {
+func (w *Monitoring) inventory(ctx context.Context, opts ...engine.AppsOption) ([]api.App, error) {
 	if w.engine == nil {
 		return nil, errors.New("Docker unavailable") //nolint:staticcheck // Docker is a proper name and the public wording is shared.
 	}
 	ictx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return appInventory(ictx, w.engine, w.deploy)
+	return appInventory(ictx, w.engine, w.deploy, opts...)
 }
 
 // tunnelStatus returns the managed tunnel's status as Cloudflare reports it.

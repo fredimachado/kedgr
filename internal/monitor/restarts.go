@@ -3,6 +3,8 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,10 +37,13 @@ type observation struct {
 // roleRecord is what the watch keeps about one role: the observations of each replica inside the window, and what the
 // last inventory said about the role.
 type roleRecord struct {
+	app          api.AppRef
+	role         string
 	replicas     map[string][]observation // by container ID, or task ID when there is no container
 	current      int                      // replicas in the last inventory that report a restart count
 	oom          bool                     // a replica in the last inventory was killed for memory
 	taskFailures int                      // failed tasks of the role inside the window, as the last observation counted them
+	unavailable  string                   // why the last inventory could not tell the app's replicas; empty when it could
 }
 
 // RestartWatch judges restart loops. It keeps restart counts of replicas for RestartWindow, from the app inventory it is
@@ -76,13 +81,30 @@ func RestartCheckName(ref api.AppRef, role string) string {
 // Observe records the replicas of apps at now, and the failed tasks of each role. failures is keyed by RoleKey; a role
 // missing from it has none. The wiring calls it with each successful inventory.
 func (w *RestartWatch) Observe(now time.Time, apps []api.App, failures map[string]int) {
+	w.ObserveWithGaps(now, apps, failures, nil)
+}
+
+// ObserveWithGaps is Observe for an inventory that could not tell the replicas of the apps in unread, each with a fixed
+// reason. What it says of those apps is ignored: the roles they had keep their observations, gain none, and are unknown with
+// the reason.
+func (w *RestartWatch) ObserveWithGaps(now time.Time, apps []api.App, failures map[string]int, unread map[api.AppRef]string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	fresh := map[string]*roleRecord{}
+	for key, old := range w.roles {
+		if reason := unread[old.app]; reason != "" {
+			kept := *old
+			kept.unavailable = reason
+			fresh[key] = &kept
+		}
+	}
 	for _, app := range apps {
+		if unread[app.Ref] != "" {
+			continue
+		}
 		for _, role := range app.Roles {
 			key := RoleKey(app.Ref, role.Name)
-			rec := &roleRecord{replicas: map[string][]observation{}, taskFailures: failures[key]}
+			rec := &roleRecord{app: app.Ref, role: role.Name, replicas: map[string][]observation{}, taskFailures: failures[key]}
 			if old := w.roles[key]; old != nil {
 				for id, obs := range old.replicas {
 					rec.replicas[id] = obs
@@ -157,6 +179,9 @@ func (w *RestartWatch) result(now time.Time, key string) Result {
 	if rec == nil {
 		return Result{State: OK, Detail: "no replicas"}
 	}
+	if rec.unavailable != "" {
+		return Result{State: Unknown, Detail: rec.unavailable}
+	}
 	var issues []string
 	worst := 0
 	for _, obs := range rec.replicas {
@@ -181,6 +206,17 @@ func (w *RestartWatch) result(now time.Time, key string) Result {
 		return Result{State: Unknown, Detail: "watching restarts since agent start"}
 	}
 	return Result{State: OK, Detail: fmt.Sprintf("%d replicas, no restart loop", rec.current)}
+}
+
+// Checks returns the restart check of every role the watch holds, ordered by RoleKey.
+func (w *RestartWatch) Checks() []Check {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]Check, 0, len(w.roles))
+	for _, key := range slices.Sorted(maps.Keys(w.roles)) {
+		out = append(out, w.Check(w.roles[key].app, w.roles[key].role))
+	}
+	return out
 }
 
 // Check returns the restart check of one role of an app.

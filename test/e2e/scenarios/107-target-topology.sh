@@ -9,8 +9,10 @@
 #   and api2, and one connector on each API box;
 # - stopping api1 while api2's connector and target service stay reachable and waiting for the server:api1 critical
 #   webhook alert;
-# - starting api1 for the recovered alert, draining and activating api2, and confirming drain pg is refused with
-#   "pg is the agent's server".
+# - starting api1 for the recovered alert, draining and activating api2;
+# - stopping only the kedgr node on redis: the down and restart checks of the Redis app are unknown while its container
+#   runs, no alert names the app, the PostgreSQL checks are judged, and server:redis alerts and recovers;
+# - confirming drain pg is refused with "pg is the agent's server".
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -37,6 +39,7 @@ cf_account="acct-$nonce"
 cfd_owner="$FIXTURE_ID.$nonce"
 api_host="api-$nonce.example.com"
 cluster_hook_path="/hooks/$PROJECT/$ENVN/topology-cluster"
+env_hook_path="/hooks/$PROJECT/$ENVN/topology-env"
 
 ps_pids=()
 ps_stopfile=
@@ -492,6 +495,15 @@ wait_for "agent after cloudflare_api_url" curl_local -fsS -o /dev/null "http://$
   die "agent did not answer /healthz after cloudflare_api_url"
 cli secret set CF_API_TOKEN <"$private/cf-token" >/dev/null 2>&1 || die "cannot set CF_API_TOKEN"
 
+# The environment gets its own webhook, so an alert about one of its apps would reach the fake webhook.
+printf 'http://%s%s\n' "$HOOK_LISTEN" "$env_hook_path" | cli secret set ENV_HOOK >/dev/null 2>&1 || die "cannot set ENV_HOOK"
+cat >>"$mdir/kedgr.yml" <<YML
+alerts:
+  reminder: 0s
+  webhook:
+    url_secret: ENV_HOOK
+YML
+
 cd "$mdir" || die "cannot enter manifest directory"
 
 out=$(cli ingress apply --manifest-dir "$mdir" </dev/null 2>&1); code=$?
@@ -556,11 +568,12 @@ else
   fail "ingress target $target_url answers HTTP 200 from api2 connector while api1 is stopped" "probe failed"
 fi
 
+# cluster_alerts_matching STATE TEXT [CHECK]: whether the cluster webhook got an alert of CHECK, server:api1 by default.
 cluster_alerts_matching() {
-  local want_state=$1 want_text=$2
-  hook_requests | jq -e --arg path "$cluster_hook_path" --arg st "$want_state" --arg txt "$want_text" '
+  local want_state=$1 want_text=$2 want_name=${3:-server:api1}
+  hook_requests | jq -e --arg path "$cluster_hook_path" --arg st "$want_state" --arg txt "$want_text" --arg name "$want_name" '
     any(.[]; .method == "POST" and .path == $path and
-      ((.body | fromjson) | .kind == "check" and .name == "server:api1" and .state == $st and (.text | contains($txt))))' >/dev/null
+      ((.body | fromjson) | .kind == "check" and .name == $name and .state == $st and (.text | contains($txt))))' >/dev/null
 }
 if wait_long "server:api1 critical webhook alert" 8 cluster_alerts_matching critical "server:api1: server api1 is unreachable"; then
   pass "received server:api1 critical alert in fake webhook"
@@ -602,7 +615,93 @@ srv_json=$(cli server list --json </dev/null) || die "server list failed after a
 expect_eq "server list reports api2 active" active \
   "$(jq -r '.[] | select(.name == "api2") | .availability // empty' <<<"$srv_json")"
 
-# Step 9: kedgr server drain pg -> refused with "pg is the agent's server".
+# Step 9: stop only the kedgr node on redis. The agent cannot read that server, and Redis keeps running on it.
+ps_json=$(cli ps --json </dev/null) || die "ps --json failed before stopping the node on redis"
+# compose_check_name APP: PROJECT/SERVICE of the one service of the Compose app, as its checks are named.
+compose_check_name() {
+  jq -er --arg app "$1" '[.[] | select(.app_key == $app and .ref.kind == "compose") | .ref.name + "/" + .roles[].name] | if length == 1 then .[0] else error("want one service") end' <<<"$ps_json"
+}
+redis_name=$(compose_check_name redis) || die "ps shows no single Redis service"
+pg_name=$(compose_check_name postgres) || die "ps shows no single PostgreSQL service"
+unread_detail="Compose server inventory unavailable"
+# check_reads NAME STATE [DETAIL]: whether the environment's check NAME is stored with STATE, and with DETAIL when given.
+check_reads() {
+  local checks
+  checks=$(cli checks --json </dev/null) || return 1
+  jq -e --arg n "$1" --arg s "$2" --arg d "${3:-}" 'any(.[]; .name == $n and .state == $s and ($d == "" or .detail == $d))' <<<"$checks" >/dev/null
+}
+# check_judged NAME: whether the environment has the check NAME and the reason for it is not an unread server.
+check_judged() {
+  local checks
+  checks=$(cli checks --json </dev/null) || return 1
+  jq -e --arg n "$1" --arg d "$unread_detail" 'any(.[]; .name == $n and .detail != $d)' <<<"$checks" >/dev/null
+}
+# redis_unread: both Redis checks are there, and unknown because the server could not be read.
+redis_unread() { check_reads "down:$redis_name" unknown "$unread_detail" && check_reads "restarts:$redis_name" unknown "$unread_detail"; }
+# redis_misjudged: the checks could be read, and one of the Redis checks is missing or says anything else.
+redis_misjudged() { cli checks --json </dev/null >/dev/null && ! redis_unread; }
+# redis_app_alerts: how many alerts name a check of the Redis app.
+redis_app_alerts() {
+  local requests
+  requests=$(hook_requests) || return 1
+  jq --arg path "$env_hook_path" --arg n "$redis_name" '[.[] | select(.method == "POST" and .path == $path) | .body | fromjson | select(.kind == "check" and (.name == "down:" + $n or .name == "restarts:" + $n))] | length' <<<"$requests"
+}
+wait_long "healthy Redis down check" 20 check_reads "down:$redis_name" ok || die "the Redis down check did not become ok"
+wait_long "healthy PostgreSQL down check" 20 check_reads "down:$pg_name" ok || die "the PostgreSQL down check did not become ok"
+check_judged "restarts:$redis_name" || die "no judged Redis restart check before stopping the node"
+check_judged "restarts:$pg_name" || die "no judged PostgreSQL restart check before stopping the node"
+
+hook_reset || die "cannot reset fake webhook before stopping the node on redis"
+inside "$redis_box" systemctl stop kedgr-node.service </dev/null || die "cannot stop the kedgr node on redis"
+redis_running=$(complete_listing inside "$redis_box" docker ps -q --filter "label=com.docker.compose.project=${redis_name%/*}" --filter "status=running") ||
+  die "cannot list the containers on redis"
+expect_eq "Redis keeps running without the kedgr node" 1 "$(grep -c . <<<"$redis_running")"
+if wait_long "server:redis critical webhook alert" 8 cluster_alerts_matching critical "server:redis: server redis is unreachable" server:redis; then
+  pass "received server:redis critical alert in fake webhook"
+else
+  fail "received server:redis critical alert in fake webhook" "$(hook_requests)"
+fi
+# The inventory is read every three minutes while Docker's events flow.
+if wait_long "unknown Redis checks" 20 redis_unread; then
+  pass "the Redis down and restart checks are unknown while the server cannot be read"
+else
+  fail "the Redis down and restart checks are unknown while the server cannot be read" "$(cli checks --json </dev/null)"
+fi
+# A shortfall is critical after two minutes, and an inventory comes at least every three: 24 rounds of 15 s cover both.
+if wait_long "a judged Redis check" 24 redis_misjudged 2>/dev/null; then
+  fail "the Redis checks stay unknown past the two-minute confirmation" "$(cli checks --json </dev/null)"
+elif redis_unread; then
+  pass "the Redis checks stay unknown past the two-minute confirmation"
+else
+  fail "the Redis checks stay unknown past the two-minute confirmation" "the checks could not be read"
+fi
+if check_reads "down:$pg_name" ok && check_judged "restarts:$pg_name"; then
+  pass "the PostgreSQL checks are judged while the redis server cannot be read"
+else
+  fail "the PostgreSQL checks are judged while the redis server cannot be read" "$(cli checks --json </dev/null)"
+fi
+expect_eq "no alert names the Redis app while its server cannot be read" 0 "$(redis_app_alerts)"
+
+inside "$redis_box" systemctl start kedgr-node.service </dev/null || die "cannot start the kedgr node on redis"
+redis_node_current() {
+  local servers
+  servers=$(cli server list --json </dev/null) || return 1
+  jq -e 'any(.[]; .name == "redis" and .node == "current")' <<<"$servers" >/dev/null
+}
+wait_long "current kedgr node on redis" 4 redis_node_current || die "the kedgr node on redis did not come back"
+if wait_long "server:redis recovered webhook alert" 8 cluster_alerts_matching ok "server:redis recovered" server:redis; then
+  pass "received server:redis recovered alert in fake webhook"
+else
+  fail "received server:redis recovered alert in fake webhook" "$(hook_requests)"
+fi
+if wait_long "healthy Redis down check after the node is back" 20 check_reads "down:$redis_name" ok && check_judged "restarts:$redis_name"; then
+  pass "the Redis checks are judged again once the server can be read"
+else
+  fail "the Redis checks are judged again once the server can be read" "$(cli checks --json </dev/null)"
+fi
+expect_eq "no alert named the Redis app" 0 "$(redis_app_alerts)"
+
+# Step 10: kedgr server drain pg -> refused with "pg is the agent's server".
 out=$("$BIN" server drain pg -e "$ENVN" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
 printf '%s\n' "$out" >"$LOG/topology-drain-pg.out"
 expect_code "kedgr server drain pg is refused" 1 "$code" "$out"

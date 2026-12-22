@@ -465,6 +465,59 @@ func TestRestartLoopOverTime(t *testing.T) {
 	}
 }
 
+// While the server of a Compose project cannot be read, its restart checks stay, unknown, and what was counted before the gap
+// is what growth is measured from after it.
+func TestRestartWatchKeepsUnreadProject(t *testing.T) {
+	const reason = "server not read"
+	t0 := time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC)
+	at := func(m int) time.Time { return t0.Add(time.Duration(m) * time.Minute) }
+	ref := api.AppRef{Kind: "compose", Name: "shop"}
+	unread := map[api.AppRef]string{ref: reason}
+	var now time.Time
+	expect := func(t *testing.T, w *RestartWatch, state, detail string) {
+		t.Helper()
+		checks := w.Checks()
+		if len(checks) != 1 || checks[0].Name() != "restarts:shop/db" {
+			t.Fatalf("minute %v: checks %v, want restarts:shop/db", now.Sub(t0).Minutes(), checks)
+		}
+		if got := checks[0].Run(t.Context()); got.State != state || got.Detail != detail {
+			t.Fatalf("minute %v: %+v, want %s %q", now.Sub(t0).Minutes(), got, state, detail)
+		}
+	}
+	for _, tc := range []struct {
+		name          string
+		back, count   int
+		state, detail string
+	}{
+		{"back inside the window", 15, 4, Warning, "a replica restarted 4 times in 10 minutes"},
+		{"back when the last count before the gap is the baseline", 23, 5, OK, "1 replicas, no restart loop"},
+		{"more restarts in a gap as long as the window", 23, 6, Warning, "a replica restarted 3 times in 10 minutes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := NewRestartWatch(func() time.Time { return now })
+			for _, o := range []struct{ minute, count int }{{0, 0}, {10, 0}, {12, 3}} {
+				now = at(o.minute)
+				w.Observe(now, inventory(ref, "db", "c1", o.count, false), nil)
+			}
+			expect(t, w, Warning, "a replica restarted 3 times in 10 minutes")
+			for m := 13; m < tc.back; m++ {
+				now = at(m)
+				w.ObserveWithGaps(now, nil, nil, unread)
+				expect(t, w, Unknown, reason)
+			}
+			now = at(tc.back)
+			w.Observe(now, inventory(ref, "db", "c1", tc.count, false), nil)
+			expect(t, w, tc.state, tc.detail)
+			// A complete inventory without the service retires its check, as ever.
+			now = at(tc.back + 1)
+			w.Observe(now, []api.App{{Ref: ref}}, nil)
+			if checks := w.Checks(); len(checks) != 0 {
+				t.Fatalf("checks after the service is gone: %v", checks)
+			}
+		})
+	}
+}
+
 func TestSlowRestartsDoNotMakeALoop(t *testing.T) {
 	t0 := time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC)
 	ref := api.AppRef{Kind: "compose", Name: "shop"}
