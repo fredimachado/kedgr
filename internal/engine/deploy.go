@@ -556,14 +556,32 @@ func (e localDaemon) TagImage(ctx context.Context, source, repo, tag string) err
 	return e.jsonRequest(ctx, "POST", "/images/"+p+"/tag?"+q.Encode(), nil, nil, nil)
 }
 
+// taskListResponse requests a task list and accepts only HTTP 200. Any other 2xx, such as 206, does not promise the whole
+// list, so an empty one would not prove that no task exists.
+func (e *manager) taskListResponse(ctx context.Context, path string, limit requestDeadline) (*http.Response, time.Duration, error) {
+	resp, deadline, err := e.requestAt(ctx, dockerAPI, "GET", path, nil, nil, limit)
+	if err != nil {
+		return nil, deadline, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close() //nolint:errcheck // The HTTP status determines the refusal.
+		return nil, deadline, &RequestError{cause: &StatusError{Code: resp.StatusCode}, deadline: deadline}
+	}
+	return resp, deadline, nil
+}
+
 // ServiceTasks reads only the live service's tasks, so retained tasks elsewhere cannot exhaust the response limit.
 func (e *manager) ServiceTasks(ctx context.Context, serviceID string) ([]ServiceTask, error) {
 	if _, err := pathID(serviceID); err != nil {
 		return nil, err
 	}
 	filter, _ := json.Marshal(map[string][]string{"service": {serviceID}}) //nolint:errcheck // The service filter contains only string slices, which always marshal.
+	resp, deadline, err := e.taskListResponse(ctx, "/tasks?filters="+url.QueryEscape(string(filter)), clientDeadline)
+	if err != nil {
+		return nil, err
+	}
 	var all []dockerTask
-	if err := e.jsonRequest(ctx, "GET", "/tasks?filters="+url.QueryEscape(string(filter)), nil, nil, &all); err != nil {
+	if err := readDockerJSON(resp, deadline, &all); err != nil {
 		return nil, err
 	}
 	var out []ServiceTask
@@ -585,7 +603,7 @@ func (e *manager) RemovedServiceTasks(ctx context.Context, serviceID string) ([]
 	if _, err := pathID(serviceID); err != nil {
 		return nil, err
 	}
-	resp, err := e.request(ctx, "GET", "/tasks", nil, nil, streamDeadline)
+	resp, _, err := e.taskListResponse(ctx, "/tasks", streamDeadline)
 	if err != nil {
 		return nil, err
 	}

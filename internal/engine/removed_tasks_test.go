@@ -2,9 +2,11 @@ package engine
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 )
@@ -18,14 +20,18 @@ func TestRemovedServiceTasksStreamsCompleteArray(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, body string
-		invalid    bool
+		status     int
+		readErr    error // ends the body in place of io.EOF
+		refused    string
 	}{
-		{"large unrelated history", large, false},
-		{"cut after matching task", "[" + old, true},
-		{"cut after comma", "[" + old + ",", true},
-		{"non-array", old, true},
-		{"null", "null", true},
-		{"trailing value", "[" + old + "]{}", true},
+		{"large unrelated history", large, 200, nil, ""},
+		{"cut after matching task", "[" + old, 200, nil, "invalid Docker response"},
+		{"cut after comma", "[" + old + ",", 200, nil, "invalid Docker response"},
+		{"non-array", old, 200, nil, "invalid Docker response"},
+		{"null", "null", 200, nil, "invalid Docker response"},
+		{"trailing value", "[" + old + "]{}", 200, nil, "invalid Docker response"},
+		{"read failure after a complete array", "[" + old + "]", 200, io.ErrUnexpectedEOF, "invalid Docker response"},
+		{"partial content", "[" + old + "]", 206, nil, (&StatusError{Code: 206}).Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -33,13 +39,17 @@ func TestRemovedServiceTasksStreamsCompleteArray(t *testing.T) {
 					if r.URL.Path != "/v1.44/tasks" || r.URL.RawQuery != "" {
 						t.Errorf("removed task request: %s", r.URL)
 					}
-					return response(200, tc.body), nil
+					resp := response(tc.status, tc.body)
+					if tc.readErr != nil {
+						resp.Body = io.NopCloser(io.MultiReader(strings.NewReader(tc.body), iotest.ErrReader(tc.readErr)))
+					}
+					return resp, nil
 				})
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
 				tasks, err := e.RemovedServiceTasks(ctx, "svc-old")
-				if tc.invalid {
-					if err == nil || err.Error() != "invalid Docker response" || len(tasks) != 0 {
+				if tc.refused != "" {
+					if err == nil || err.Error() != tc.refused || len(tasks) != 0 {
 						t.Fatalf("incomplete/invalid list accepted: tasks=%v error=%v", tasks, err)
 					}
 					return
