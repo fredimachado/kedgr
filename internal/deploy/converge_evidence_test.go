@@ -87,12 +87,12 @@ func (f failingSecretInventory) HistoricalTemplates(context.Context) ([]string, 
 
 func TestConvergePreservesRedactedRolloutEvidence(t *testing.T) {
 	const (
-		plainSecret   = "CanaryPlain-9911"
-		escapedSecret = "CanEsc\t9922\\x"
-		quotedSecret  = `CanQ "9933" \z`
-		managerCanary = "ManagerStatusCanary-9944"
-		probeCanary   = "ProbeOnlyCanary-9955"
-		logCanary     = "LogOnlyCanary-9966"
+		plainSecret   = "CanaryPlain-KZXW"
+		escapedSecret = "CanEsc\tQZX-K\\x"
+		quotedSecret  = `CanQ "RWY-J" \z`
+		managerCanary = "ManagerStatusCanary-MNPQ"
+		probeCanary   = "ProbeOnlyCanary-PRST"
+		logCanary     = "LogOnlyCanary-VWXY"
 	)
 
 	jsonBytes, err := json.Marshal(escapedSecret)
@@ -114,9 +114,9 @@ func TestConvergePreservesRedactedRolloutEvidence(t *testing.T) {
 		quotedSecret,
 		goQuoted,
 		"CanEsc",
-		"9922",
+		"QZX-K",
 		"CanQ",
-		"9933",
+		"RWY-J",
 		managerCanary,
 	}
 	publicForbidden := append(append([]string(nil), secretForbidden...), probeCanary, logCanary, "LATE_DB")
@@ -137,10 +137,14 @@ func TestConvergePreservesRedactedRolloutEvidence(t *testing.T) {
 
 	assertNoForbidden := func(t *testing.T, surface, content string, forbidden []string) {
 		t.Helper()
+		var leaked []string
 		for _, tok := range forbidden {
 			if strings.Contains(content, tok) {
-				t.Fatalf("%s leaked canary %q: %q", surface, tok, content)
+				leaked = append(leaked, tok)
 			}
+		}
+		if len(leaked) > 0 {
+			t.Fatalf("%s leaked canaries %q: %q", surface, leaked, content)
 		}
 	}
 
