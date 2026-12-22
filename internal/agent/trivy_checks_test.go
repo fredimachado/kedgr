@@ -549,7 +549,7 @@ func TestVulnerabilityDetailNamesEveryRetainedAndPendingImage(t *testing.T) {
 			pending, replacement := images(101, tc.count)
 			a.Retained = &trivy.RetainedIncident{Severity: monitor.Critical, ImageIDs: retained}
 			a.PendingIDs, a.Complete, a.TaskReason = pending, false, trivy.TaskInventoryUnavailable
-			want := "previous image " + previous + " incident still open; replacement " + replacement + " awaiting scan; " + trivy.Detail(a.Findings, false) + note
+			want := "previous image " + previous + " incident still open; replacement " + replacement + " awaiting scan; " + trivy.Detail(a.Findings) + note
 			var first string
 			for pass := range 2 {
 				vulnerabilityStep(publish, cp)

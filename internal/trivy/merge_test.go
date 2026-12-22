@@ -292,7 +292,7 @@ func TestMergeCriticalWinsAndFindingsChangeAtSameSeverity(t *testing.T) {
 	if !a3.Complete || a3.Severity() != "warning" || len(a3.Findings) != 1 || a3.Findings[0].Finding.Advisory != "CVE-2026-3002" {
 		t.Fatalf("a3 = %+v (sev=%q), want updated same-severity advisory CVE-2026-3002", a3, a3.Severity())
 	}
-	if Detail(a2.Findings, !a2.Complete) == Detail(a3.Findings, !a3.Complete) {
+	if Detail(a2.Findings) == Detail(a3.Findings) {
 		t.Fatal("same-severity advisory change did not update detail")
 	}
 }
@@ -3117,7 +3117,7 @@ func TestMergeDeduplicatedDetailPreservesImageCoverage(t *testing.T) {
 	if len(initial.Findings) != 2 || initial.Findings[0].ImageID != imageID(1) || initial.Findings[1].ImageID != imageID(2) {
 		t.Fatalf("projection collapsed image coverage: %+v", initial)
 	}
-	if detail := Detail(initial.Findings, false); !strings.HasPrefix(detail, "1 critical, 0 high") || strings.Count(detail, f.Advisory) != 1 || !strings.Contains(detail, "alpha, beta") {
+	if detail := Detail(initial.Findings); !strings.HasPrefix(detail, "1 critical, 0 high") || strings.Count(detail, f.Advisory) != 1 || !strings.Contains(detail, "alpha, beta") {
 		t.Fatalf("image-specific evidence rendered twice: %q", detail)
 	}
 	// Different fixes on one image are distinct assessment rows, including after decoding.

@@ -198,9 +198,9 @@ func TestFindingDetailIsBoundedAndSafe(t *testing.T) {
 	duplicate.Finding.Fixed = "4"
 	equal := critical
 	equal.Servers = []string{"delta", "alpha"}
-	detail := Detail([]Affected{high, critical, duplicate, equal}, true)
-	if !strings.HasPrefix(detail, "2 critical, 1 high") || !strings.Contains(detail, "coverage incomplete") {
-		t.Fatalf("missing counts or coverage: %q", detail)
+	detail := Detail([]Affected{high, critical, duplicate, equal})
+	if !strings.HasPrefix(detail, "2 critical, 1 high") {
+		t.Fatalf("missing counts: %q", detail)
 	}
 	if !strings.Contains(detail, "Z-CRITICAL") || strings.Index(detail, "Z-CRITICAL") > strings.Index(detail, "A-HIGH") {
 		t.Fatalf("critical is not the first sample: %q", detail)
@@ -208,7 +208,7 @@ func TestFindingDetailIsBoundedAndSafe(t *testing.T) {
 	if strings.Count(detail, "Z-CRITICAL") != 2 || !strings.Contains(detail, "(fix 2) [alpha, beta, delta]") || !strings.Contains(detail, "(fix 4) [alpha, gamma]") {
 		t.Fatalf("missing distinct fixes or deduplicated servers: %q", detail)
 	}
-	if detail != Detail([]Affected{equal, duplicate, critical, high}, true) {
+	if detail != Detail([]Affected{equal, duplicate, critical, high}) {
 		t.Fatal("detail depends on input order")
 	}
 	many := []Affected{}
@@ -217,7 +217,7 @@ func TestFindingDetailIsBoundedAndSafe(t *testing.T) {
 		f.Finding.Advisory = "CVE-2026-" + string(rune('a'+n))
 		many = append(many, f)
 	}
-	if got := Detail(many, false); strings.Contains(got, "CVE-2026-d") || !strings.HasPrefix(got, "0 critical, 4 high") {
+	if got := Detail(many); strings.Contains(got, "CVE-2026-d") || !strings.HasPrefix(got, "0 critical, 4 high") {
 		t.Errorf("sample bound or count: %q", got)
 	}
 	long := critical
@@ -225,7 +225,7 @@ func TestFindingDetailIsBoundedAndSafe(t *testing.T) {
 	long.Finding.Installed = strings.Repeat("i", 128)
 	long.Finding.Fixed = strings.Repeat("f", 256)
 	long.Finding.Advisory = strings.Repeat("A", 128)
-	output := Detail([]Affected{long}, false)
+	output := Detail([]Affected{long})
 	if len(output) > 512 || !utf8.ValidString(output) {
 		t.Fatalf("unsafe detail: %d bytes, valid UTF-8=%v", len(output), utf8.ValidString(output))
 	}
@@ -234,7 +234,7 @@ func TestFindingDetailIsBoundedAndSafe(t *testing.T) {
 		boundary.Finding.Package = strings.Repeat("p", 256)
 		boundary.Finding.Installed = strings.Repeat("i", n)
 		boundary.Finding.Fixed = strings.Repeat("界", 85)
-		text := Detail([]Affected{boundary}, false)
+		text := Detail([]Affected{boundary})
 		if len(text) > 512 || !utf8.ValidString(text) {
 			t.Errorf("detail cut a rune at alignment %d: %q", n, text)
 		}
@@ -247,11 +247,11 @@ func TestFindingDetailIsBoundedAndSafe(t *testing.T) {
 		} else {
 			dirty.Servers = []string{"\nSENTINEL_SECRET"}
 		}
-		if got := Detail([]Affected{dirty}, false); strings.Contains(got, "SENTINEL_SECRET") || strings.ContainsAny(got, "\r\n\x1b") || !strings.Contains(got, "incomplete") {
+		if got := Detail([]Affected{dirty}); strings.Contains(got, "SENTINEL_SECRET") || strings.ContainsAny(got, "\r\n\x1b") || !strings.Contains(got, "incomplete") {
 			t.Errorf("unsafe %s detail: %q", field, got)
 		}
 	}
-	if got := Detail(nil, false); got != "0 critical, 0 high" {
+	if got := Detail(nil); got != "0 critical, 0 high" {
 		t.Errorf("clean detail = %q", got)
 	}
 }
@@ -410,12 +410,12 @@ func TestDetailDeduplicatesAcrossImageIDs(t *testing.T) {
 	rows := []Affected{{ImageID: imageID(1), Finding: f, Servers: []string{"beta", "alpha"}}, {ImageID: imageID(2), Finding: f, Servers: []string{"gamma", "beta"}}, {ImageID: imageID(3), Finding: f, Servers: []string{"alpha"}}}
 	rows[1].Finding.Fixed = "3,2"
 	before := encoded(t, rows)
-	got := Detail(rows, false)
+	got := Detail(rows)
 	if !strings.HasPrefix(got, "1 critical, 0 high") || strings.Count(got, f.Advisory) != 1 || !strings.Contains(got, "[alpha, beta, gamma]") {
 		t.Fatalf("cross-image finding counted or sampled repeatedly: %q", got)
 	}
 	slices.Reverse(rows)
-	if reversed := Detail(rows, false); reversed != got {
+	if reversed := Detail(rows); reversed != got {
 		t.Fatalf("reversed detail = %q, want %q", reversed, got)
 	}
 	slices.Reverse(rows)
@@ -439,12 +439,12 @@ func TestDetailKeepsDifferentFindingVersionsSeparate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rows := []Affected{{ImageID: imageID(1), Finding: base, Servers: []string{"alpha"}}, {ImageID: imageID(1), Finding: tc.changed, Servers: []string{"beta"}}}
-			got := Detail(rows, false)
+			got := Detail(rows)
 			if !strings.HasPrefix(got, "2 critical, 0 high") || !strings.Contains(got, tc.first) || !strings.Contains(got, tc.second) || strings.Index(got, tc.first) > strings.Index(got, tc.second) {
 				t.Fatalf("distinct %s findings lost or misordered: %q", tc.name, got)
 			}
 			slices.Reverse(rows)
-			if reversed := Detail(rows, false); reversed != got {
+			if reversed := Detail(rows); reversed != got {
 				t.Fatalf("%s order changed detail: %q != %q", tc.name, reversed, got)
 			}
 		})
@@ -455,12 +455,12 @@ func TestDetailEqualFindingUsesHighestSeverity(t *testing.T) {
 	f := Finding{Advisory: "CVE-2026-1602", Package: "lib", Installed: "1", Fixed: "2", Severity: "HIGH"}
 	rows := []Affected{{ImageID: imageID(1), Finding: f, Servers: []string{"alpha"}}, {ImageID: imageID(2), Finding: f, Servers: []string{"beta"}}}
 	rows[1].Finding.Severity = "CRITICAL"
-	got := Detail(rows, false)
+	got := Detail(rows)
 	if !strings.HasPrefix(got, "1 critical, 0 high") || strings.Count(got, f.Advisory) != 1 || !strings.Contains(got, "[alpha, beta]") {
 		t.Fatalf("equal finding did not keep highest severity: %q", got)
 	}
 	slices.Reverse(rows)
-	if reversed := Detail(rows, false); reversed != got {
+	if reversed := Detail(rows); reversed != got {
 		t.Fatalf("highest severity depends on arrival order: %q != %q", reversed, got)
 	}
 }

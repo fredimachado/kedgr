@@ -136,7 +136,7 @@ func vulnerabilityDetail(prefix string, assessments []trivy.Assessment) string {
 }
 
 func vulnerabilityText(a trivy.Assessment) string {
-	text := trivy.Detail(a.Findings, false)
+	text := trivy.Detail(a.Findings)
 	if a.Retained == nil {
 		return text
 	}

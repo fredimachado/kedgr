@@ -248,7 +248,7 @@ func combineFinding(a, b Finding) (Finding, error) {
 }
 
 // Detail formats validated contributions without exposing raw scanner fields.
-func Detail(findings []Affected, incomplete bool) string {
+func Detail(findings []Affected) string {
 	byKey := map[findingIdentity]Affected{}
 	for _, affected := range findings {
 		if !imageDigest.MatchString(affected.ImageID) || !validFinding(affected.Finding) {
@@ -296,9 +296,6 @@ func Detail(findings []Affected, incomplete bool) string {
 		return cmp.Or(compareFinding(a.Finding, b.Finding), cmp.Compare(a.Finding.Fixed, b.Finding.Fixed))
 	})
 	detail := fmt.Sprintf("%d critical, %d high", critical, high)
-	if incomplete {
-		detail += "; coverage incomplete"
-	}
 	for _, affected := range ordered[:min(len(ordered), MaxSampleFindings)] {
 		f := affected.Finding
 		fix := "no fix"
