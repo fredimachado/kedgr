@@ -678,20 +678,22 @@ compose_check_name() {
 redis_name=$(compose_check_name redis) || die "ps shows no single Redis service"
 pg_name=$(compose_check_name postgres) || die "ps shows no single PostgreSQL service"
 unread_detail="Compose server inventory unavailable"
-# check_reads NAME STATE [DETAIL]: whether the environment's check NAME is stored with STATE, and with DETAIL when given.
-check_reads() {
+# The down and the restart check of a service run and are stored one after the other, so both are read from one listing.
+# compose_judged NAME: whether the down check of NAME is ok, and its restart check is there and not unknown for an unread
+# server.
+compose_judged() {
   local checks
   checks=$(cli checks --json </dev/null) || return 1
-  jq -e --arg n "$1" --arg s "$2" --arg d "${3:-}" 'any(.[]; .name == $n and .state == $s and ($d == "" or .detail == $d))' <<<"$checks" >/dev/null
-}
-# check_judged NAME: whether the environment has the check NAME and the reason for it is not an unread server.
-check_judged() {
-  local checks
-  checks=$(cli checks --json </dev/null) || return 1
-  jq -e --arg n "$1" --arg d "$unread_detail" 'any(.[]; .name == $n and .detail != $d)' <<<"$checks" >/dev/null
+  jq -e --arg n "$1" --arg d "$unread_detail" 'any(.[]; .name == "down:" + $n and .state == "ok") and
+    any(.[]; .name == "restarts:" + $n and .detail != $d)' <<<"$checks" >/dev/null
 }
 # redis_unread: both Redis checks are there, and unknown because the server could not be read.
-redis_unread() { check_reads "down:$redis_name" unknown "$unread_detail" && check_reads "restarts:$redis_name" unknown "$unread_detail"; }
+redis_unread() {
+  local checks
+  checks=$(cli checks --json </dev/null) || return 1
+  jq -e --arg n "$redis_name" --arg d "$unread_detail" '[.[] | select(.name == ("down:" + $n, "restarts:" + $n)) | [.state, .detail]] ==
+    [["unknown", $d], ["unknown", $d]]' <<<"$checks" >/dev/null
+}
 # wake_monitor: has the monitor read the inventory at once, and again five seconds later, instead of at its three-minute
 # timer. The events of a container of any Compose project on the agent's server do that. This one names a project of its
 # own and no service, so the inventory lists no role for it and it gets no check, and it is gone once it has run.
@@ -716,10 +718,8 @@ redis_app_alerts() {
 }
 wake_monitor || die "cannot cause a container event on pg"
 # The checks of an app are not judged for two minutes after its deploy ends.
-wait_long "healthy Redis down check" 12 check_reads "down:$redis_name" ok || die "the Redis down check did not become ok"
-wait_long "healthy PostgreSQL down check" 12 check_reads "down:$pg_name" ok || die "the PostgreSQL down check did not become ok"
-check_judged "restarts:$redis_name" || die "no judged Redis restart check before stopping the node"
-check_judged "restarts:$pg_name" || die "no judged PostgreSQL restart check before stopping the node"
+wait_long "judged Redis checks" 12 compose_judged "$redis_name" || die "the Redis checks were not judged before stopping the node"
+wait_long "judged PostgreSQL checks" 12 compose_judged "$pg_name" || die "the PostgreSQL checks were not judged before stopping the node"
 
 hook_reset || die "cannot reset fake webhook before stopping the node on redis"
 inside "$redis_box" systemctl stop kedgr-node.service </dev/null || die "cannot stop the kedgr node on redis"
@@ -751,7 +751,7 @@ if redis_unread; then
 else
   fail "the Redis checks stay unknown past the two-minute confirmation" "$(cli checks --json </dev/null)"
 fi
-if check_reads "down:$pg_name" ok && check_judged "restarts:$pg_name"; then
+if compose_judged "$pg_name"; then
   pass "the PostgreSQL checks are judged while the redis server cannot be read"
 else
   fail "the PostgreSQL checks are judged while the redis server cannot be read" "$(cli checks --json </dev/null)"
@@ -766,7 +766,7 @@ else
   fail "received server:redis recovered alert in fake webhook" "$(hook_requests)"
 fi
 wake_monitor || die "cannot cause a container event on pg"
-if wait_long "healthy Redis down check after the node is back" 4 check_reads "down:$redis_name" ok && check_judged "restarts:$redis_name"; then
+if wait_long "judged Redis checks after the node is back" 4 compose_judged "$redis_name"; then
   pass "the Redis checks are judged again once the server can be read"
 else
   fail "the Redis checks are judged again once the server can be read" "$(cli checks --json </dev/null)"
