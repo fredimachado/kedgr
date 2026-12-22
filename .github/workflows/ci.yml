@@ -181,8 +181,9 @@ jobs:
         if: runner.os == 'Linux'
         # Explicit Bash enables pipefail, so a failed go list fails the step.
         shell: bash
+        # go list takes -race too: without it, a package whose files all need the race build tag is not listed.
         run: |
-          list=$(go list ./... | grep -vx 'kedgr/internal/deploy')
+          list=$(go list -race ./... | grep -vx 'kedgr/internal/deploy')
           mapfile -t packages <<< "$list"
           go test -race -count=1 -timeout 600s "${packages[@]}"
 
