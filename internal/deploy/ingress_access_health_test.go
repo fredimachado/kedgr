@@ -3,7 +3,10 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -89,6 +92,104 @@ func TestIngressStatusAccessSessions(t *testing.T) {
 			t.Errorf("public-only status made %d Access requests", n)
 		}
 	})
+}
+
+// TestAccessHealthKeepsConfirmedProblems leaves members out of Cloudflare's answers for two protected hostnames that also
+// have confirmed problems. Every confirmed problem is reported, by hostname, and nothing the missing members would only
+// suggest; the error says the check could not finish.
+func TestAccessHealthKeepsConfirmedProblems(t *testing.T) {
+	const apiHost, webHost = "api.example.com", "web.example.com"
+	type members = map[string]json.RawMessage
+	drop := func(member string) func(members) { return func(result members) { delete(result, member) } }
+	for _, tc := range []struct {
+		name          string
+		api, web      func(members) // change the result of the application's detail
+		policy        func(members)
+		config        func(members)
+		gone          []string // hostnames whose application is deleted
+		policyDeleted bool
+		want          []AccessHealth
+		wantErr       error
+	}{
+		{name: "complete answers"},
+		{name: "no policies and another destination", api: func(result members) {
+			delete(result, "policies")
+			result["destinations"] = json.RawMessage(`[{"type":"public","uri":"other.example.com"}]`)
+		}, want: []AccessHealth{{apiHost, accessProblemDestination}}, wantErr: errAccessHealthCF},
+		{name: "no destinations and another type", api: func(result members) {
+			delete(result, "destinations")
+			result["type"] = json.RawMessage(`"saas"`)
+		}, want: []AccessHealth{{apiHost, accessProblemDestination}}, wantErr: errAccessHealthCF},
+		{name: "no destinations and a detached policy", api: func(result members) {
+			delete(result, "destinations")
+			result["policies"] = json.RawMessage(`[]`)
+		}, want: []AccessHealth{{apiHost, accessProblemDetached}}, wantErr: errAccessHealthCF},
+		{name: "no policies and another audience", api: func(result members) {
+			delete(result, "policies")
+			result["aud"] = json.RawMessage(`"other"`)
+		}, want: []AccessHealth{{apiHost, accessProblemGuard}}, wantErr: errAccessHealthCF},
+		{name: "no configuration and a deleted policy", config: drop("config"), policyDeleted: true,
+			want: []AccessHealth{{apiHost, accessProblemPolicyGone}, {webHost, accessProblemPolicyGone}}, wantErr: errAccessHealthCF},
+		{name: "incomplete hostname before a confirmed one", api: drop("policies"), gone: []string{webHost},
+			want: []AccessHealth{{webHost, accessProblemNoApp}}, wantErr: errAccessHealthCF},
+		{name: "incomplete hostname after a confirmed one", web: drop("destinations"), gone: []string{apiHost},
+			want: []AccessHealth{{apiHost, accessProblemNoApp}}, wantErr: errAccessHealthCF},
+		{name: "incomplete policy detail", policy: drop("reusable"), gone: []string{webHost},
+			want: []AccessHealth{{webHost, accessProblemNoApp}}, wantErr: errAccessHealthPolicy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIngressFixture(t)
+			seedApps(t, f.store, "api", "web")
+			f.applyIngress("apply", protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com"]}}`, ""),
+				imageApp("api", "family", apiHost), imageApp("web", "family", webHost)))
+			apps, policyPath := liveApps(t, f), "/access/policies/"+livePolicy(t, f, "family").ID
+			edits := map[string]func(members){
+				"/access/apps/" + apps[apiHost].ID:                 tc.api,
+				"/access/apps/" + apps[webHost].ID:                 tc.web,
+				policyPath:                                         tc.policy,
+				"/cfd_tunnel/" + f.tunnel().ID + "/configurations": tc.config,
+			}
+			for _, host := range tc.gone {
+				if !f.cf.DeleteAccessApp(apps[host].ID) {
+					t.Fatalf("no application of %s", host)
+				}
+			}
+			if tc.policyDeleted {
+				f.cf.FailRequests("GET", "/accounts/"+ingressAccount+policyPath, http.StatusNotFound)
+			}
+			f.ctrl.CloudflareHTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				f.cf.Handler().ServeHTTP(rec, r)
+				resp := rec.Result()
+				_, path, _ := strings.Cut(r.URL.Path, "/accounts/"+ingressAccount)
+				if change := edits[path]; change != nil {
+					var answer, result members
+					if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+						return nil, err
+					}
+					if err := json.Unmarshal(answer["result"], &result); err != nil {
+						return nil, err
+					}
+					change(result)
+					var err error
+					if answer["result"], err = json.Marshal(result); err != nil {
+						return nil, err
+					}
+					body, err := json.Marshal(answer)
+					if err != nil {
+						return nil, err
+					}
+					resp.Body = io.NopCloser(strings.NewReader(string(body)))
+				}
+				return resp, nil
+			})}
+
+			rows, err := f.ctrl.AccessHealth(t.Context())
+			if !errors.Is(err, tc.wantErr) || !reflect.DeepEqual(rows, tc.want) {
+				t.Errorf("health %+v (%v), want %+v (%v)", rows, err, tc.want, tc.wantErr)
+			}
+		})
+	}
 }
 
 // TestFailedPublicToProtectedTransitionStaysCritical publishes a public hostname, then fails the deploy that protects it at

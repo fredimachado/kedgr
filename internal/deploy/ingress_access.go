@@ -1577,8 +1577,8 @@ func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 		for _, problem := range problems {
 			out = append(out, AccessHealth{app.Hostname, problem})
 		}
-		if incomplete && len(problems) == 0 {
-			unsure = errAccessHealthPolicy
+		if incomplete != nil {
+			unsure = incomplete
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
@@ -1678,25 +1678,35 @@ func accessFailureAttributes(err error) []slog.Attr {
 
 // accessProblems compares the recorded application of one protected hostname with Cloudflare: the application at the
 // recorded ID protects exactly that hostname, uses exactly the recorded policy, which exists, and the hostname's one
-// tunnel rule requires the team and that application's current audience. incomplete says the recorded policy's detail
-// came back with fields the decoder could not confirm, so it proves no protection even when nothing else is wrong.
-func accessProblems(app state.AccessApplication, evidence accessHealthEvidence) (out []string, incomplete bool) {
+// tunnel rule requires the team and that application's current audience. A nil list was missing or null in Cloudflare's
+// answer, so it confirms no problem, while an empty one does. incomplete says that a list was missing, or that the
+// recorded policy's detail has fields the decoder could not confirm: the hostname is not proven protected even when out
+// is empty.
+func accessProblems(app state.AccessApplication, evidence accessHealthEvidence) (out []string, incomplete error) {
 	live := evidence.apps[app.AppID]
 	if live == nil {
 		out = append(out, accessProblemNoApp)
 	} else {
 		dest := live.Destinations
-		if live.Type != "self_hosted" || len(dest) != 1 || dest[0].Type != "public" || dest[0].URI != app.Hostname || len(dest[0].Overrides) > 0 {
+		if dest == nil {
+			incomplete = errAccessHealthCF
+		}
+		if live.Type != "self_hosted" || dest != nil && (len(dest) != 1 || dest[0].Type != "public" || dest[0].URI != app.Hostname || len(dest[0].Overrides) > 0) {
 			out = append(out, accessProblemDestination)
 		}
-		if len(live.Policies) != 1 || live.Policies[0].ID != app.PolicyID {
+		if live.Policies == nil {
+			incomplete = errAccessHealthCF
+		} else if len(live.Policies) != 1 || live.Policies[0].ID != app.PolicyID {
 			out = append(out, accessProblemDetached)
 		}
 	}
 	if policy := evidence.policies[app.PolicyID]; policy == nil {
 		out = append(out, accessProblemPolicyGone)
-	} else {
-		incomplete = len(policy.Unsupported) > 0
+	} else if len(policy.Unsupported) > 0 {
+		incomplete = errAccessHealthPolicy
+	}
+	if evidence.cfg.Ingress == nil {
+		return out, errAccessHealthCF
 	}
 	rules := rulesFor(evidence.cfg.Ingress, app.Hostname)
 	var guard *cloudflare.AccessGuard
