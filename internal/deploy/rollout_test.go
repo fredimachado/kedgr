@@ -634,47 +634,32 @@ type rolloutObservationAt struct {
 	err   error
 }
 
-func observeRolloutAfter(t *testing.T, e *monitorHealth, done <-chan error, delay time.Duration) rolloutObservationAt {
-	t.Helper()
-	observed := make(chan rolloutObservationAt, 1)
-	time.AfterFunc(delay, func() {
-		state := rolloutObservationAt{at: time.Now(), polls: e.polls.Load()}
-		select {
-		case state.err = <-done:
-			state.ended = true
-		default:
-		}
-		observed <- state
-	})
+func observeRolloutAfter(e *monitorHealth, done <-chan error, at <-chan time.Time) rolloutObservationAt {
+	<-at
+	state := rolloutObservationAt{at: time.Now(), polls: e.polls.Load()}
 	select {
-	case state := <-observed:
-		return state
-	case <-time.After(testWait):
-		t.Fatal("rollout observation did not occur")
+	case state.err = <-done:
+		state.ended = true
+	default:
 	}
-	return rolloutObservationAt{}
+	return state
 }
 
-func triggerRolloutAfter(t *testing.T, e *monitorHealth, delay time.Duration, change func()) {
-	t.Helper()
-	triggered := make(chan struct{}, 1)
-	time.AfterFunc(delay, func() { change(); e.send(healthStatus("s")); triggered <- struct{}{} })
-	select {
-	case <-triggered:
-	case <-time.After(testWait):
-		t.Fatal("rollout event was not sent")
-	}
+func triggerRolloutAfter(e *monitorHealth, at <-chan time.Time, change func()) {
+	<-at
+	change()
+	e.send(healthStatus("s"))
 	synctest.Wait()
 }
 
-func rolloutMonitorResult(t *testing.T, done <-chan error) {
+func rolloutMonitorResult(t *testing.T, done <-chan error, watchdog <-chan time.Time) {
 	t.Helper()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(testWait):
+	case <-watchdog:
 		t.Fatal("rollout did not finish")
 	}
 }
@@ -692,15 +677,15 @@ func TestRolloutRequiresAFullHealthyMonitor(t *testing.T) {
 		})
 		defer cancel()
 		synctest.Wait()
-		triggerRolloutAfter(t, e, 4200*time.Millisecond, func() {})
-		before := observeRolloutAfter(t, e, done, 800*time.Millisecond-time.Millisecond)
+		triggerRolloutAfter(e, time.After(4200*time.Millisecond), func() {})
+		before := observeRolloutAfter(e, done, time.After(800*time.Millisecond-time.Millisecond))
 		if before.ended {
 			t.Fatalf("returned before the monitor interval ended: %v", before.err)
 		}
 		if elapsed := before.at.Sub(start); elapsed != rolloutMonitor-time.Millisecond {
 			t.Fatalf("observation at %v", elapsed)
 		}
-		rolloutMonitorResult(t, done)
+		rolloutMonitorResult(t, done, time.After(testWait))
 		if elapsed := time.Since(start); elapsed != rolloutMonitor {
 			t.Fatalf("hold ended after %v", elapsed)
 		}
@@ -742,7 +727,7 @@ func TestRolloutRestartsTheHealthyMonitor(t *testing.T) {
 					return err
 				})
 				synctest.Wait()
-				triggerRolloutAfter(t, e, 4*time.Second, func() {
+				triggerRolloutAfter(e, time.After(4*time.Second), func() {
 					switch cause {
 					case "missing slot":
 						e.tasks = []engine.ServiceTask{one}
@@ -756,14 +741,14 @@ func TestRolloutRestartsTheHealthyMonitor(t *testing.T) {
 				e.send(healthStatus("s"))
 				synctest.Wait()
 				start := time.Now()
-				before := observeRolloutAfter(t, e, done, rolloutMonitor-time.Millisecond)
+				before := observeRolloutAfter(e, done, time.After(rolloutMonitor-time.Millisecond))
 				if before.ended {
 					t.Fatalf("returned before replacement interval: %v", before.err)
 				}
 				if before.at.Sub(start) != rolloutMonitor-time.Millisecond {
 					t.Fatalf("replacement observation at %v", before.at.Sub(start))
 				}
-				rolloutMonitorResult(t, done)
+				rolloutMonitorResult(t, done, time.After(testWait))
 				if elapsed := time.Since(start); elapsed != rolloutMonitor {
 					t.Fatalf("replacement hold ended after %v", elapsed)
 				}
@@ -786,11 +771,11 @@ func TestRolloutCountsFailuresDuringTheMonitor(t *testing.T) {
 			return withRole(err, "web")
 		})
 		synctest.Wait()
-		triggerRolloutAfter(t, e, 2*time.Second, func() {
+		triggerRolloutAfter(e, time.After(2*time.Second), func() {
 			e.tasks = []engine.ServiceTask{running, failedTask("one", "failed", "op"), failedTask("old", "failed", "old")}
 		})
-		triggerRolloutAfter(t, e, 2*time.Second, func() {})
-		state := observeRolloutAfter(t, e, done, 2*time.Second)
+		triggerRolloutAfter(e, time.After(2*time.Second), func() {})
+		state := observeRolloutAfter(e, done, time.After(2*time.Second))
 		if state.ended {
 			t.Fatalf("returned before replacement interval: %v", state.err)
 		}
@@ -819,17 +804,17 @@ func TestRolloutCountsFailuresDuringTheMonitor(t *testing.T) {
 				return err
 			})
 			synctest.Wait()
-			triggerRolloutAfter(t, e, time.Second, func() { e.tasks = []engine.ServiceTask{running, failedTask("one", "failed", "op")} })
+			triggerRolloutAfter(e, time.After(time.Second), func() { e.tasks = []engine.ServiceTask{running, failedTask("one", "failed", "op")} })
 			start := time.Now()
-			triggerRolloutAfter(t, e, 3*time.Second, func() {})
-			before := observeRolloutAfter(t, e, done, 2*time.Second-time.Millisecond)
+			triggerRolloutAfter(e, time.After(3*time.Second), func() {})
+			before := observeRolloutAfter(e, done, time.After(2*time.Second-time.Millisecond))
 			if before.ended {
 				t.Fatalf("returned before replacement interval: %v", before.err)
 			}
 			if before.at.Sub(start) != rolloutMonitor-time.Millisecond {
 				t.Fatalf("replacement observation at %v", before.at.Sub(start))
 			}
-			rolloutMonitorResult(t, done)
+			rolloutMonitorResult(t, done, time.After(testWait))
 			if time.Since(start) != rolloutMonitor {
 				t.Fatalf("repeated failure changed the interval: %v", time.Since(start))
 			}
@@ -841,19 +826,21 @@ func TestRolloutCountsFailuresDuringTheMonitor(t *testing.T) {
 }
 
 func TestWaitHealthyGivesUpAtTheStartAttemptLimit(t *testing.T) {
-	// A long deadline: the wait must end because of the failures, not the clock.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	e := healthFake{tasks: []engine.ServiceTask{failedTask("t1", "failed", "op"), failedTask("t2", "rejected", "op"), failedTask("t3", "failed", "op"), runningTask("t4", "op")}, status: "starting"}
-	start := time.Now()
-	_, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{limit: 3}, rolloutTiming{})
-	var gave *errStartAttempts
-	if !errors.As(err, &gave) || gave.Failed != 3 || gave.Limit != 3 {
-		t.Fatalf("error %v", err)
-	}
-	if time.Since(start) > 20*time.Second {
-		t.Fatalf("took %v: waited for the deadline", time.Since(start))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// A long deadline: the wait must end because of the failures, not the clock.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		e := healthFake{tasks: []engine.ServiceTask{failedTask("t1", "failed", "op"), failedTask("t2", "rejected", "op"), failedTask("t3", "failed", "op"), runningTask("t4", "op")}, status: "starting"}
+		start := time.Now()
+		_, err := waitHealthy(ctx, e, "s", "op", 1, startBudget{limit: 3}, rolloutTiming{})
+		var gave *errStartAttempts
+		if !errors.As(err, &gave) || gave.Failed != 3 || gave.Limit != 3 {
+			t.Fatalf("error %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("took %v: waited instead of stopping on first poll", elapsed)
+		}
+	})
 }
 
 func TestRolloutIgnoresTasksSwarmStopped(t *testing.T) {
@@ -952,28 +939,40 @@ func TestWaitHealthySucceedsAfterFailuresBelowTheLimit(t *testing.T) {
 }
 
 func TestCreateRoleStopsAtTheStartAttemptLimit(t *testing.T) {
-	desired := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"x","Labels":{"kedgr.operation":"op"}}}}`)
-	m := &mutationFake{live: engine.ServiceSnapshot{ID: "id", Spec: desired}, tasks: onService("id", failedTask("t1", "failed", "op"), failedTask("t2", "failed", "op"))}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	_, err := createRole(ctx, &journalFake{}, m, "op", state.Intent{Kind: "create", Role: "web", Name: "svc", Generation: "op", Desired: desired}, nil, 1, startBudget{limit: 2}, rolloutTiming{})
-	var gave *errStartAttempts
-	if !errors.As(err, &gave) || gave.Role != "web" || gave.Failed != 2 || gave.Limit != 2 {
-		t.Fatalf("error %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		desired := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"x","Labels":{"kedgr.operation":"op"}}}}`)
+		m := &mutationFake{live: engine.ServiceSnapshot{ID: "id", Spec: desired}, tasks: onService("id", failedTask("t1", "failed", "op"), failedTask("t2", "failed", "op"))}
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		_, err := createRole(ctx, &journalFake{}, m, "op", state.Intent{Kind: "create", Role: "web", Name: "svc", Generation: "op", Desired: desired}, nil, 1, startBudget{limit: 2}, rolloutTiming{})
+		var gave *errStartAttempts
+		if !errors.As(err, &gave) || gave.Role != "web" || gave.Failed != 2 || gave.Limit != 2 {
+			t.Fatalf("error %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("took %v: waited instead of stopping at attempt limit", elapsed)
+		}
+	})
 }
 
 func TestUpdateRoleStopsAtTheStartAttemptLimit(t *testing.T) {
-	before := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"old","Labels":{"kedgr.operation":"old"}}}}`)
-	desired := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"new","Labels":{"kedgr.operation":"op"}}}}`)
-	m := &mutationFake{live: engine.ServiceSnapshot{ID: "id", Version: 9, Spec: before}, tasks: onService("id", failedTask("t1", "failed", "op"), runningTask("t0", "old"))}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	err := updateRole(ctx, &journalFake{}, m, "op", state.Intent{Kind: "update", Role: "web", Name: "svc", ServiceID: "id", Generation: "op", Before: before, Desired: desired}, nil, 1, startBudget{limit: 1}, rolloutTiming{})
-	var gave *errStartAttempts
-	if !errors.As(err, &gave) || gave.Role != "web" || gave.Failed != 1 {
-		t.Fatalf("error %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		before := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"old","Labels":{"kedgr.operation":"old"}}}}`)
+		desired := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"new","Labels":{"kedgr.operation":"op"}}}}`)
+		m := &mutationFake{live: engine.ServiceSnapshot{ID: "id", Version: 9, Spec: before}, tasks: onService("id", failedTask("t1", "failed", "op"), runningTask("t0", "old"))}
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		err := updateRole(ctx, &journalFake{}, m, "op", state.Intent{Kind: "update", Role: "web", Name: "svc", ServiceID: "id", Generation: "op", Before: before, Desired: desired}, nil, 1, startBudget{limit: 1}, rolloutTiming{})
+		var gave *errStartAttempts
+		if !errors.As(err, &gave) || gave.Role != "web" || gave.Failed != 1 {
+			t.Fatalf("error %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("took %v: waited instead of stopping at attempt limit", elapsed)
+		}
+	})
 }
 
 func TestServiceSpecPausesAStartFirstUpdateOnFailure(t *testing.T) {

@@ -110,7 +110,6 @@ internal/deploy/docker_spec_test.go	waitOperation	context.WithTimeout
 internal/deploy/drain_test.go	TestDrainOfAControllerThatAdmittedNothingReturnsAtOnce	context.WithTimeout
 internal/deploy/final_verification_test.go	finalDeploy	context.WithTimeout
 internal/deploy/final_verification_test.go	finalFixture	context.WithTimeout
-internal/deploy/global_completion_test.go	assertGlobalDeadline	time.After
 internal/deploy/handoff_pull_test.go	pullDocker.PullImage	time.After
 internal/deploy/history_retention_test.go	TestUncommittedOutcomeSendsNoTerminalEvent	context.WithTimeout
 internal/deploy/jobrun_stream_test.go	TestRunCommandOfAnImageAppStopsTheContainerOfAStreamedRunThatTimedOut	context.WithTimeout
@@ -131,15 +130,6 @@ internal/deploy/readiness_test.go	waitReadyResult	time.After
 internal/deploy/resolve_test.go	TestRecoverAndResolveWaitForEachOther	time.After
 internal/deploy/restore_conflict_test.go	failSecondRelease	context.WithTimeout
 internal/deploy/restore_test.go	waitForRestore	time.After
-internal/deploy/rollout_budget_test.go	waitFakeUntil	time.NewTimer
-internal/deploy/rollout_test.go	TestCreateRoleStopsAtTheStartAttemptLimit	context.WithTimeout
-internal/deploy/rollout_test.go	TestUpdateRoleStopsAtTheStartAttemptLimit	context.WithTimeout
-internal/deploy/rollout_test.go	TestWaitHealthyGivesUpAtTheStartAttemptLimit	context.WithTimeout
-internal/deploy/rollout_test.go	observeRolloutAfter	time.After
-internal/deploy/rollout_test.go	observeRolloutAfter	time.AfterFunc
-internal/deploy/rollout_test.go	rolloutMonitorResult	time.After
-internal/deploy/rollout_test.go	triggerRolloutAfter	time.After
-internal/deploy/rollout_test.go	triggerRolloutAfter	time.AfterFunc
 internal/deploy/scale_test.go	TestInterruptedScaleAttributesNoTaskFailure	time.After
 internal/deploy/scale_test.go	TestRecoverUndoesAnUnfinishedScaleWithoutReplacingTasks	time.After
 internal/deploy/scale_test.go	TestRecoverUndoesAnUnfinishedScaleWithoutReplacingTasks	time.After
@@ -150,7 +140,6 @@ internal/deploy/session_test.go	TestCloseSessionsWaitsForTheHandlersOfTheSession
 internal/deploy/session_test.go	TestCloseSessionsWhileASessionIsBeingOpenedLeavesNothingHalfClosed	time.After
 internal/deploy/session_test.go	TestCloseSessionsWhileASessionIsBeingOpenedLeavesNothingHalfClosed	time.After
 internal/deploy/session_test.go	TestCloseSessionsWhileASessionIsBeingOpenedLeavesNothingHalfClosed	time.After
-internal/deploy/slot_test.go	TestUpdateRoleSucceedsWhenTheSurvivingReplicaIsInSlotTwo	context.WithTimeout
 internal/engine/apps_stall_test.go	TestAppsLooksServersUpAtOnce	time.After
 internal/engine/attach_test.go	TestAttachStopsWhenTheContextEnds	time.After
 internal/engine/attach_test.go	attachCtx	context.WithTimeout

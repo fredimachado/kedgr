@@ -36,6 +36,7 @@ type budgetEngine struct {
 	healthyAt                                 time.Time
 	begin, finished                           time.Time
 	updates                                   int
+	waitUntil                                 func(context.Context, time.Time) error
 }
 
 type healthSample struct {
@@ -74,22 +75,19 @@ func (f *budgetEngine) UpdateService(_ context.Context, id string, _ uint64, spe
 	return errors.New("missing service")
 }
 
-func waitFakeUntil(ctx context.Context, target time.Time) error {
-	if d := time.Until(target); d > 0 {
-		timer := time.NewTimer(d)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+func (f *budgetEngine) waitFakeUntil(ctx context.Context, target time.Time) error {
+	if time.Until(target) <= 0 {
+		return nil
 	}
-	return nil
+	if f.waitUntil == nil {
+		return errors.New("budgetEngine.waitUntil requires an inline synctest callback")
+	}
+	return f.waitUntil(ctx, target)
 }
 
 func (f *budgetEngine) InspectService(ctx context.Context, ref string) (engine.ServiceSnapshot, error) {
 	if f.finalSlow && f.confirmed {
-		if err := waitFakeUntil(ctx, f.start.Add(36*time.Second)); err != nil {
+		if err := f.waitFakeUntil(ctx, f.start.Add(36*time.Second)); err != nil {
 			return engine.ServiceSnapshot{}, err
 		}
 		if f.finalAt.IsZero() {
@@ -139,7 +137,7 @@ func (f *budgetEngine) ServiceTasks(ctx context.Context, id string) ([]engine.Se
 			start = f.secondStarted
 		}
 		sample := samples[0]
-		if err := waitFakeUntil(ctx, start.Add(sample.after)); err != nil {
+		if err := f.waitFakeUntil(ctx, start.Add(sample.after)); err != nil {
 			f.healthStopped = time.Now()
 			return nil, err
 		}
@@ -176,7 +174,7 @@ func (f *budgetEngine) ServiceTasks(ctx context.Context, id string) ([]engine.Se
 			return nil, nil
 		}
 		if f.dropAfter > 0 && time.Since(f.start) >= f.secondReady+rolloutMonitor {
-			if err := waitFakeUntil(ctx, f.start.Add(f.dropAfter)); err != nil {
+			if err := f.waitFakeUntil(ctx, f.start.Add(f.dropAfter)); err != nil {
 				return nil, err
 			}
 			if f.lostAt.IsZero() {
@@ -184,7 +182,7 @@ func (f *budgetEngine) ServiceTasks(ctx context.Context, id string) ([]engine.Se
 			}
 			return nil, nil
 		}
-		if err := waitFakeUntil(ctx, f.start.Add(f.secondReady)); err != nil {
+		if err := f.waitFakeUntil(ctx, f.start.Add(f.secondReady)); err != nil {
 			if f.secondStopped.IsZero() {
 				f.secondStopped = time.Now()
 			}
@@ -226,7 +224,7 @@ func (f *budgetEngine) InspectContainerHealth(ctx context.Context, id string) (s
 		}
 	}
 	if f.confirmSlow && id == "c-new-2" && time.Since(f.start) >= f.secondReady+rolloutMonitor && !f.confirmed {
-		if err := waitFakeUntil(ctx, f.start.Add(22*time.Second)); err != nil {
+		if err := f.waitFakeUntil(ctx, f.start.Add(22*time.Second)); err != nil {
 			return "", err
 		}
 		f.confirmed = true
@@ -262,6 +260,18 @@ func budgetDeploy(t *testing.T, f *budgetEngine, s *state.Store, req Request) (s
 	}
 	c := &Controller{Store: s, Engine: f, Hosts: hostOf(f), Environment: "test"}
 	synctest.Test(t, func(t *testing.T) {
+		f.waitUntil = func(waitCtx context.Context, target time.Time) error {
+			if d := time.Until(target); d > 0 {
+				timer := time.NewTimer(d)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-waitCtx.Done():
+					return waitCtx.Err()
+				}
+			}
+			return nil
+		}
 		runCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		done := make(chan struct{})
 		f.begin = time.Now()
@@ -427,6 +437,17 @@ func TestCreateRoleWritesVerifiedWithRenewedDeadline(t *testing.T) {
 		defer cancel()
 		f := &budgetEngine{boundFake: &boundFake{}, samples: map[string][]healthSample{
 			"new-1": fourReplicaProgress(healthSample{after: 160 * time.Second, slots: 4}),
+		}, waitUntil: func(waitCtx context.Context, target time.Time) error {
+			if d := time.Until(target); d > 0 {
+				timer := time.NewTimer(d)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-waitCtx.Done():
+					return waitCtx.Err()
+				}
+			}
+			return nil
 		}}
 		j := &verifiedDeadlineJournal{}
 		spec := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":4}},"TaskTemplate":{"ContainerSpec":{"Labels":{"kedgr.operation":"op"}}}}`)

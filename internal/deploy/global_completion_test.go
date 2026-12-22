@@ -40,7 +40,7 @@ func TestGlobalCompletionUsesOnePoll(t *testing.T) {
 					synctest.Wait()
 					assertGlobalPending(t, done, "initial global state")
 					if strings.HasSuffix(scenario, "deadline") {
-						assertGlobalDeadline(t, done, path, start)
+						assertGlobalDeadline(t, done, path, start, time.After(2*time.Minute))
 						return
 					}
 					f.mu.Lock()
@@ -62,7 +62,7 @@ func TestGlobalCompletionUsesOnePoll(t *testing.T) {
 					synctest.Wait()
 					if scenario == "all nodes drained" {
 						assertGlobalPending(t, done, "zero matching nodes after old tasks drained")
-						assertGlobalDeadline(t, done, path, start)
+						assertGlobalDeadline(t, done, path, start, time.After(2*time.Minute))
 						return
 					}
 					if scenario == "growing target during drain" {
@@ -101,7 +101,7 @@ func assertGlobalPending(t *testing.T, done <-chan error, phase string) {
 	}
 }
 
-func assertGlobalDeadline(t *testing.T, done <-chan error, path string, start time.Time) {
+func assertGlobalDeadline(t *testing.T, done <-chan error, path string, start time.Time, watchdog <-chan time.Time) {
 	t.Helper()
 	select {
 	case err := <-done:
@@ -115,7 +115,7 @@ func assertGlobalDeadline(t *testing.T, done <-chan error, path string, start ti
 		if elapsed := time.Since(start); elapsed != time.Minute {
 			t.Fatalf("deadline after %s, want 1m", elapsed)
 		}
-	case <-time.After(2 * time.Minute):
+	case <-watchdog:
 		t.Fatal("global wait exceeded its rollout deadline")
 	}
 }

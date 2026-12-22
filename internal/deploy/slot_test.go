@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/engine"
@@ -49,16 +50,18 @@ func TestAdoptedHealthCountsAReplicaInAnySlot(t *testing.T) {
 // updateRole over a service that someone scaled and changed with docker service update right before: the hand update's new
 // task of slot 2 is the one that stays, the old slot 1 task is gone, and the deploy's own generation runs in slot 2 only.
 func TestUpdateRoleSucceedsWhenTheSurvivingReplicaIsInSlotTwo(t *testing.T) {
-	before := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"hand","Labels":{"kedgr.operation":"hand"}}}}`)
-	desired := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"new","Labels":{"kedgr.operation":"op"}}}}`)
-	retired := engine.ServiceTask{ID: "r", ServiceID: "id", State: "shutdown", DesiredState: "shutdown", Slot: 1, Labels: map[string]string{"kedgr.operation": "hand"}}
-	survivor := healthyTask("n", "op", 2)
-	survivor.ServiceID = "id"
-	m := &mutationFake{live: engine.ServiceSnapshot{ID: "id", Version: 9, Spec: before}, tasks: []engine.ServiceTask{retired, survivor}}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err := updateRole(ctx, &journalFake{}, m, "op", state.Intent{Kind: "update", Name: "svc", ServiceID: "id", Generation: "op", Before: before, Desired: desired}, nil, 1, startBudget{limit: 3}, rolloutTiming{})
-	if err != nil {
-		t.Fatalf("update over a service changed by hand: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		before := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"hand","Labels":{"kedgr.operation":"hand"}}}}`)
+		desired := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"new","Labels":{"kedgr.operation":"op"}}}}`)
+		retired := engine.ServiceTask{ID: "r", ServiceID: "id", State: "shutdown", DesiredState: "shutdown", Slot: 1, Labels: map[string]string{"kedgr.operation": "hand"}}
+		survivor := healthyTask("n", "op", 2)
+		survivor.ServiceID = "id"
+		m := &mutationFake{live: engine.ServiceSnapshot{ID: "id", Version: 9, Spec: before}, tasks: []engine.ServiceTask{retired, survivor}}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := updateRole(ctx, &journalFake{}, m, "op", state.Intent{Kind: "update", Name: "svc", ServiceID: "id", Generation: "op", Before: before, Desired: desired}, nil, 1, startBudget{limit: 3}, rolloutTiming{})
+		if err != nil {
+			t.Fatalf("update over a service changed by hand: %v", err)
+		}
+	})
 }

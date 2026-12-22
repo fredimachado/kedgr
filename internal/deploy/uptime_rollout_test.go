@@ -168,5 +168,53 @@ func TestUptimeWaitRequiresEveryReplicaToReachThreshold(t *testing.T) {
 		if _, err := waitHealthy(commandCtx, probe, "s", "op", 2, startBudget{}, rolloutTiming{}); err == nil {
 			t.Fatal("command role accepted running age without Docker health")
 		}
+
+		// The full observer sees candidate coverage complete at 125ms, stays pending until the old task ends, and settles once it retires.
+		beforeSpec := convergeReplicatedSpec("svc", 2, "previous")
+		desiredSpec := convergeReplicatedSpec("svc", 2, "op")
+		goal, err := rolloutGoal(taskMatch{serviceID: "s", generation: "op"}, desiredSpec, beforeSpec, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retiredOld := old
+		retiredOld.State = "shutdown"
+		retiredOld.DesiredState = "shutdown"
+		r := newWatchPollReader("s",
+			pollFixture{
+				service: engine.ServiceSnapshot{ID: "s", Spec: desiredSpec, UpdateStatus: engine.UpdateStatus{State: "completed"}},
+				tasks:   []engine.ServiceTask{older, younger, unknown, unidentified, old},
+			},
+			pollFixture{
+				service: engine.ServiceSnapshot{ID: "s", Spec: desiredSpec, UpdateStatus: engine.UpdateStatus{State: "completed"}},
+				tasks:   []engine.ServiceTask{older, younger, unknown, unidentified, retiredOld},
+			},
+		)
+		obsCtx, obsCancel := context.WithTimeout(context.Background(), threshold)
+		defer obsCancel()
+		w := newRolloutWatch(goal, startBudget{uptime: threshold}, rolloutTiming{})
+		obsDone := make(chan error, 1)
+		obsExited := make(chan struct{})
+		go func() {
+			defer close(obsExited)
+			_, err := w.wait(obsCtx, r)
+			obsDone <- err
+		}()
+		defer func() { obsCancel(); <-obsExited }()
+		synctest.Wait()
+		select {
+		case err := <-obsDone:
+			t.Fatalf("full observer settled while old task was still running: %v", err)
+		default:
+		}
+		r.setPoll(1)
+		r.send(healthStatus("s"))
+		select {
+		case err := <-obsDone:
+			if err != nil {
+				t.Fatalf("full observer after old task ended: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("full observer did not settle after old task ended")
+		}
 	})
 }
