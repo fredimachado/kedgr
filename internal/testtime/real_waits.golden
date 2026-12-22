@@ -113,7 +113,6 @@ internal/deploy/final_verification_test.go	finalFixture	context.WithTimeout
 internal/deploy/global_completion_test.go	assertGlobalDeadline	time.After
 internal/deploy/handoff_pull_test.go	pullDocker.PullImage	time.After
 internal/deploy/history_retention_test.go	TestUncommittedOutcomeSendsNoTerminalEvent	context.WithTimeout
-internal/deploy/hosts_test.go	TestRolloutViewPacesLikeACluster	time.After
 internal/deploy/jobrun_stream_test.go	TestRunCommandOfAnImageAppStopsTheContainerOfAStreamedRunThatTimedOut	context.WithTimeout
 internal/deploy/jobrun_test.go	TestRunJobOfAComposeAppNamesAnExecWhoseStartWasNotAnswered	context.WithTimeout
 internal/deploy/jobrun_test.go	TestRunJobOfAComposeAppNamesAnExecWhoseStartWasNotAnswered	time.After
@@ -127,15 +126,6 @@ internal/deploy/jobrun_test.go	runCancelledJob	time.After
 internal/deploy/operations_test.go	TestWaitRefusesMissingOrNegativeReplicas	context.WithTimeout
 internal/deploy/operations_test.go	TestWaitReturnsAtOnceForStoppedRole	context.WithTimeout
 internal/deploy/operations_test.go	TestWaitWithoutRoleChecksAllBindings	context.WithTimeout
-internal/deploy/pace_test.go	TestDrainAndUpdateWaitsAreWokenByEventsToo	context.WithTimeout
-internal/deploy/pace_test.go	TestHealthWaitEndsAtTheHealthStatusEventNotAtTheNextPoll	context.WithTimeout
-internal/deploy/pace_test.go	TestHealthWaitFallsBackOnASlowPollWhenNoEventComes	context.WithTimeout
-internal/deploy/pace_test.go	TestHealthWaitIsWokenByTheResyncAfterAGap	context.WithTimeout
-internal/deploy/pace_test.go	TestHealthWaitPollsFastForAWhileAfterAnEvent	context.WithTimeout
-internal/deploy/pace_test.go	TestHealthWaitPollsOnlyEveryHalfSecondWithoutAnEventFeed	context.WithTimeout
-internal/deploy/pace_test.go	waitForPolls	time.After
-internal/deploy/pace_test.go	waitForPolls	time.After
-internal/deploy/pace_test.go	within	time.After
 internal/deploy/readiness_deploy_test.go	watchedDeploy	time.After
 internal/deploy/readiness_test.go	waitReadyResult	time.After
 internal/deploy/resolve_test.go	TestRecoverAndResolveWaitForEachOther	time.After

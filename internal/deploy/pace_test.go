@@ -112,74 +112,89 @@ func runWait(t *testing.T, ctx context.Context, e *eventedHealth) chan error {
 	})
 }
 
-func within(t *testing.T, done chan error, d time.Duration, what string) error {
-	t.Helper()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(d):
-		t.Fatalf("%s: the wait did not end within %v", what, d)
-		return nil
-	}
-}
-
-func waitForPolls(t *testing.T, e *eventedHealth, n int32) {
-	t.Helper()
-	deadline := time.After(2 * time.Second)
-	for e.polls.Load() < n {
-		select {
-		case <-deadline:
-			t.Fatalf("polled %d times, want %d", e.polls.Load(), n)
-		case <-time.After(time.Millisecond):
-		}
-	}
-}
-
 func TestHealthWaitEndsAtTheHealthStatusEventNotAtTheNextPoll(t *testing.T) {
-	paceWith(t, time.Hour, time.Hour, 0)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	e := newEventedHealth()
-	done := runWait(t, ctx, e)
-	waitForPolls(t, e, 1)
-	start := time.Now()
-	e.healthy.Store(true)
-	e.send(healthStatus("s"))
-	if err := within(t, done, 2*time.Second, "health_status"); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("took %v after the event", took)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		paceWith(t, time.Hour, time.Hour, 0)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		e := newEventedHealth()
+		done := runWait(t, ctx, e)
+		synctest.Wait()
+		if got := e.polls.Load(); got != 1 {
+			t.Fatalf("initial polls = %d, want 1", got)
+		}
+		start := time.Now()
+		e.healthy.Store(true)
+		e.send(healthStatus("s"))
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("health_status: the wait did not end within 2s")
+		}
+		if took := time.Since(start); took != 0 {
+			t.Fatalf("took %v after the event, want 0s", took)
+		}
+	})
 }
 
 func TestHealthWaitFallsBackOnASlowPollWhenNoEventComes(t *testing.T) {
-	paceWith(t, time.Hour, 30*time.Millisecond, 0)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	e := newEventedHealth()
-	done := runWait(t, ctx, e)
-	waitForPolls(t, e, 1)
-	e.healthy.Store(true)
-	if err := within(t, done, 2*time.Second, "no event"); err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		paceWith(t, time.Hour, 30*time.Millisecond, 0)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		e := newEventedHealth()
+		done := runWait(t, ctx, e)
+		synctest.Wait()
+		if got := e.polls.Load(); got != 1 {
+			t.Fatalf("initial polls = %d, want 1", got)
+		}
+		start := time.Now()
+		e.healthy.Store(true)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("no event: the wait did not end within 2s")
+		}
+		if elapsed := time.Since(start); elapsed != 30*time.Millisecond {
+			t.Fatalf("slow poll fallback took %v, want 30ms", elapsed)
+		}
+	})
 }
 
 func TestHealthWaitPollsOnlyEveryHalfSecondWithoutAnEventFeed(t *testing.T) {
-	// A feed that is down, like an engine that has none, leaves the wait on the old pace: the slow poll is for a feed that
-	// can be trusted to wake it.
-	paceWith(t, 20*time.Millisecond, time.Hour, 0)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	e := newEventedHealth()
-	e.live.Store(false)
-	done := runWait(t, ctx, e)
-	waitForPolls(t, e, 1)
-	e.healthy.Store(true)
-	if err := within(t, done, 2*time.Second, "feed down"); err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// A feed that is down, like an engine that has none, leaves the wait on the old pace: the slow poll is for a feed that
+		// can be trusted to wake it.
+		paceWith(t, 20*time.Millisecond, time.Hour, 0)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		e := newEventedHealth()
+		e.live.Store(false)
+		done := runWait(t, ctx, e)
+		synctest.Wait()
+		if got := e.polls.Load(); got != 1 {
+			t.Fatalf("initial polls = %d, want 1", got)
+		}
+		start := time.Now()
+		e.healthy.Store(true)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("feed down: the wait did not end within 2s")
+		}
+		if elapsed := time.Since(start); elapsed != 20*time.Millisecond {
+			t.Fatalf("feed-down poll took %v, want 20ms", elapsed)
+		}
+	})
 }
 
 func TestHealthWaitSurvivesTheFeedDroppingMidWait(t *testing.T) {
@@ -223,27 +238,53 @@ func TestHealthWaitSurvivesTheFeedDroppingMidWait(t *testing.T) {
 			t.Fatalf("wait ended after feed drop: %v", err)
 		default:
 		}
+		afterDrop := time.Now()
 		e.healthy.Store(true)
-		if err := within(t, done, 2*time.Second, "feed dropped"); err != nil {
-			t.Fatalf("the outcome changed with the feed: %v", err)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("the outcome changed with the feed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("feed dropped: the wait did not end within 2s")
+		}
+		if elapsed := time.Since(afterDrop); elapsed != 20*time.Millisecond {
+			t.Fatalf("post-drop poll took %v, want 20ms", elapsed)
 		}
 	})
 }
 
 func TestHealthWaitPollsFastForAWhileAfterAnEvent(t *testing.T) {
-	// The health event can come before Swarm marks the task running, so the poll that the event starts may not be the last.
-	paceWith(t, 20*time.Millisecond, time.Hour, time.Hour)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	e := newEventedHealth()
-	done := runWait(t, ctx, e)
-	waitForPolls(t, e, 1)
-	e.send(healthStatus("s")) // the poll finds nothing healthy yet
-	waitForPolls(t, e, 2)
-	e.healthy.Store(true) // no further event
-	if err := within(t, done, 2*time.Second, "settle"); err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// The health event can come before Swarm marks the task running, so the poll that the event starts may not be the last.
+		paceWith(t, 20*time.Millisecond, time.Hour, time.Hour)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		e := newEventedHealth()
+		done := runWait(t, ctx, e)
+		synctest.Wait()
+		if got := e.polls.Load(); got != 1 {
+			t.Fatalf("initial polls = %d, want 1", got)
+		}
+		e.send(healthStatus("s")) // the poll finds nothing healthy yet
+		synctest.Wait()
+		if got := e.polls.Load(); got != 2 {
+			t.Fatalf("polls after event = %d, want 2", got)
+		}
+		start := time.Now()
+		e.healthy.Store(true) // no further event
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("settle: the wait did not end within 2s")
+		}
+		if elapsed := time.Since(start); elapsed != 20*time.Millisecond {
+			t.Fatalf("settle poll took %v, want 20ms", elapsed)
+		}
+	})
 }
 
 func TestHealthWaitIgnoresEventsOfOtherServices(t *testing.T) {
@@ -260,24 +301,43 @@ func TestHealthWaitIgnoresEventsOfOtherServices(t *testing.T) {
 			t.Fatalf("an event of another service caused a poll: %d polls", n)
 		}
 		cancel()
-		if err := within(t, done, time.Second, "cancel"); err == nil {
-			t.Fatal("a cancelled wait reported health")
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("a cancelled wait reported health")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("cancel: the wait did not end within 1s")
 		}
 	})
 }
 
 func TestHealthWaitIsWokenByTheResyncAfterAGap(t *testing.T) {
-	paceWith(t, time.Hour, time.Hour, 0)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	e := newEventedHealth()
-	done := runWait(t, ctx, e)
-	waitForPolls(t, e, 1)
-	e.healthy.Store(true)
-	e.send(engine.Event{Type: engine.ResyncType, Action: engine.ResyncAction})
-	if err := within(t, done, 2*time.Second, "resync"); err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		paceWith(t, time.Hour, time.Hour, 0)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		e := newEventedHealth()
+		done := runWait(t, ctx, e)
+		synctest.Wait()
+		if got := e.polls.Load(); got != 1 {
+			t.Fatalf("initial polls = %d, want 1", got)
+		}
+		start := time.Now()
+		e.healthy.Store(true)
+		e.send(engine.Event{Type: engine.ResyncType, Action: engine.ResyncAction})
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("resync: the wait did not end within 2s")
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("resync wake took %v, want 0s", elapsed)
+		}
+	})
 }
 
 func TestBurstOfEventsIsOnePoll(t *testing.T) {
@@ -300,27 +360,50 @@ func TestBurstOfEventsIsOnePoll(t *testing.T) {
 		if n := e.polls.Load(); n != 2 {
 			t.Fatalf("ten events caused %d polls, want 1", n-1)
 		}
+		start := time.Now()
 		e.healthy.Store(true)
 		e.send(healthStatus("s"))
-		if err := within(t, done, 2*time.Second, "burst"); err != nil {
-			t.Fatal(err)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("burst: the wait did not end within 2s")
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("burst wake took %v, want 0s", elapsed)
 		}
 	})
 }
 
 func TestDrainAndUpdateWaitsAreWokenByEventsToo(t *testing.T) {
-	paceWith(t, time.Hour, time.Hour, 0)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	e := newEventedHealth()
-	// The old task keeps "running" until the test flips healthy, which here stands for the old task having ended.
-	drain := goWait(t, ctx, func(ctx context.Context) error { return waitDrain(ctx, drainView{e}, "s", "new") })
-	waitForPolls(t, e, 1)
-	e.healthy.Store(true)
-	e.send(engine.Event{Type: "container", Action: "die", Attributes: map[string]string{"com.docker.swarm.service.id": "s"}})
-	if err := within(t, drain, 2*time.Second, "drain"); err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		paceWith(t, time.Hour, time.Hour, 0)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		e := newEventedHealth()
+		// The old task keeps "running" until the test flips healthy, which here stands for the old task having ended.
+		drain := goWait(t, ctx, func(ctx context.Context) error { return waitDrain(ctx, drainView{e}, "s", "new") })
+		synctest.Wait()
+		if got := e.polls.Load(); got != 1 {
+			t.Fatalf("initial polls = %d, want 1", got)
+		}
+		start := time.Now()
+		e.healthy.Store(true)
+		e.send(engine.Event{Type: "container", Action: "die", Attributes: map[string]string{"com.docker.swarm.service.id": "s"}})
+		select {
+		case err := <-drain:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("drain: the wait did not end within 2s")
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("drain wake took %v, want 0s", elapsed)
+		}
+	})
 }
 
 // drainView shows the health reader's one task as a task of an old generation, running until the test flips it.

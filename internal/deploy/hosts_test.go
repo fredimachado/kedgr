@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/api"
@@ -284,26 +285,28 @@ func (c eventCluster) Watch(func(engine.Event) bool) (<-chan engine.Event, func(
 func (eventCluster) EventsLive() bool { return true }
 
 func TestRolloutViewPacesLikeACluster(t *testing.T) {
-	quiet := rolloutView{Engine: &runtimeEngine{}}
-	events, stop := quiet.Watch(func(engine.Event) bool { return true })
-	stop()
-	if quiet.EventsLive() || events != nil {
-		t.Fatalf("a cluster without events: live %t, channel %v", quiet.EventsLive(), events)
-	}
-	src := eventCluster{events: make(chan engine.Event, 1)}
-	src.events <- engine.Event{ID: "e1"}
-	heard := rolloutView{Engine: src}
-	events, stop = heard.Watch(func(engine.Event) bool { return true })
-	defer stop()
-	if !heard.EventsLive() {
-		t.Fatal("a cluster with events is not live")
-	}
-	select {
-	case ev := <-events:
-		if ev.ID != "e1" {
-			t.Fatalf("event %+v", ev)
+	synctest.Test(t, func(t *testing.T) {
+		quiet := rolloutView{Engine: &runtimeEngine{}}
+		events, stop := quiet.Watch(func(engine.Event) bool { return true })
+		stop()
+		if quiet.EventsLive() || events != nil {
+			t.Fatalf("a cluster without events: live %t, channel %v", quiet.EventsLive(), events)
 		}
-	case <-time.After(time.Minute): // failure-only watchdog: the event is already queued
-		t.Fatal("the cluster's event did not arrive")
-	}
+		src := eventCluster{events: make(chan engine.Event, 1)}
+		src.events <- engine.Event{ID: "e1"}
+		heard := rolloutView{Engine: src}
+		events, stop = heard.Watch(func(engine.Event) bool { return true })
+		defer stop()
+		if !heard.EventsLive() {
+			t.Fatal("a cluster with events is not live")
+		}
+		select {
+		case ev := <-events:
+			if ev.ID != "e1" {
+				t.Fatalf("event %+v", ev)
+			}
+		case <-time.After(time.Minute): // failure-only watchdog: the event is already queued
+			t.Fatal("the cluster's event did not arrive")
+		}
+	})
 }
