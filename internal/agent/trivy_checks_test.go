@@ -515,6 +515,59 @@ func TestVulnerabilityDetailKeepsEachKindsReason(t *testing.T) {
 	})
 }
 
+func TestVulnerabilityDetailNamesEveryRetainedAndPendingImage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
+		cp := vulnerabilityFixture(trivy.Finding{})
+		w, publish := vulnerabilityMonitor(t, s, &cp, make(chan clusterDelivery, 16))
+		startVulnerabilityMonitor(t, w)
+		// images returns n image IDs from first on, and their prefixes as a detail lists them.
+		images := func(first, n int) ([]string, string) {
+			var ids, prefixes []string
+			for i := range n {
+				prefix := fmt.Sprintf("%012x", first+i)
+				ids, prefixes = append(ids, "sha256:"+prefix+strings.Repeat("0", 52)), append(prefixes, prefix)
+			}
+			return ids, strings.Join(prefixes, ", ")
+		}
+		const note = "; coverage incomplete; " + trivy.TaskInventoryUnavailable
+		long := trivyHighFinding
+		long.Package = strings.Repeat("é", 120)
+		for _, tc := range []struct {
+			name    string
+			count   int
+			finding trivy.Finding
+			cut     bool
+		}{
+			{"two of each", 2, trivy.Finding{}, false},
+			{"cut in the finding", 10, long, true},
+			{"cut in the images", 20, trivy.Finding{}, true},
+		} {
+			cp := vulnerabilityFixture(tc.finding)
+			a := &cp.Assessments[0]
+			retained, previous := images(1, tc.count)
+			pending, replacement := images(101, tc.count)
+			a.Retained = &trivy.RetainedIncident{Severity: monitor.Critical, ImageIDs: retained}
+			a.PendingIDs, a.Complete, a.TaskReason = pending, false, trivy.TaskInventoryUnavailable
+			want := "previous image " + previous + " incident still open; replacement " + replacement + " awaiting scan; " + trivy.Detail(a.Findings, false) + note
+			var first string
+			for pass := range 2 {
+				vulnerabilityStep(publish, cp)
+				row := vulnerabilityRow(t, s)
+				kept, whole := strings.CutSuffix(row.Detail, "..."+note)
+				if row.State != monitor.Critical || whole != tc.cut || !tc.cut && row.Detail != want || !strings.HasPrefix(want, strings.TrimSuffix(kept, note)) || len(row.Detail) > trivy.MaxDetailBytes || tc.cut && len(row.Detail) < trivy.MaxDetailBytes-1 || !utf8.ValidString(row.Detail) {
+					t.Errorf("%s, pass %d: %s %q (%d bytes), want critical with %q", tc.name, pass+1, row.State, row.Detail, len(row.Detail), want)
+				}
+				if pass == 0 {
+					first = row.Detail
+				} else if row.Detail != first {
+					t.Errorf("%s: detail changed on the same evidence: %q then %q", tc.name, first, row.Detail)
+				}
+			}
+		}
+	})
+}
+
 func TestVulnerabilityDetailKeepsNotesInsideFindings(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
