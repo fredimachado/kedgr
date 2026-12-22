@@ -188,12 +188,16 @@ func TestRestoreRequiresHealthyAndDrainedInOnePoll(t *testing.T) {
 					selector = "count-only"
 				}
 				c, f, i, _ := restoreConvergeFixture(t, selector)
+				var wantRefusal string
 				switch refusal {
 				case "missing image":
+					wantRefusal = "prior image identity unavailable"
 					i.Before = json.RawMessage(strings.ReplaceAll(string(i.Before), "example/web@"+digestOfLetter("a"), ""))
 				case "unpinned image":
+					wantRefusal = "prior image is not pinned"
 					i.Before = json.RawMessage(strings.ReplaceAll(string(i.Before), "example/web@"+digestOfLetter("a"), "example/web:latest"))
 				case "count missing generation":
+					wantRefusal = "prior service health unavailable"
 					i.Before = unlabelledReplicatedSpec(i.Name, 1)
 					i.Desired = unlabelledReplicatedSpec(i.Name, 2)
 				case "changed ownership":
@@ -205,8 +209,19 @@ func TestRestoreRequiresHealthyAndDrainedInOnePoll(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				err := c.restoreUpdate(ctx, "web", i)
-				if err == nil {
-					t.Fatal("unsafe predecessor accepted")
+				if refusal == "changed ownership" {
+					var step *compensationStepError
+					if !errors.As(err, &step) || step.step != compensationStepChanged {
+						t.Errorf("ownership refusal = %T %v, want compensationStepChanged", err, err)
+					}
+				} else if err == nil || err.Error() != wantRefusal {
+					t.Errorf("selector refusal = %v, want %q", err, wantRefusal)
+				}
+				if ctx.Err() != nil {
+					t.Errorf("refusal waited for context expiry: %v", ctx.Err())
+				}
+				if len(f.listingIDs) != 0 {
+					t.Errorf("refusal consumed %d task listings, want 0", len(f.listingIDs))
 				}
 				if f.writes != 0 {
 					t.Fatalf("refused restoration wrote %d times", f.writes)
@@ -376,6 +391,9 @@ func TestRestoreRejectsMalformedPredecessorLabels(t *testing.T) {
 		err := c.restoreUpdate(ctx, "web", i)
 		if err == nil || err.Error() != "prior service health unavailable" {
 			t.Fatalf("malformed predecessor labels = %v, want prior service health unavailable", err)
+		}
+		if ctx.Err() != nil || len(f.listingIDs) != 0 {
+			t.Fatalf("malformed predecessor waited or listed tasks: ctx=%v listings=%v", ctx.Err(), f.listingIDs)
 		}
 		if len(f.healthReads) != 0 || f.writes != 0 {
 			t.Fatalf("malformed predecessor used: probes=%v writes=%d", f.healthReads, f.writes)
