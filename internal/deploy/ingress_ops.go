@@ -991,15 +991,7 @@ func (c *Controller) serviceReplicas(ctx context.Context, b state.Binding) (int,
 		return 0, 0, errors.New("task inspection failed")
 	}
 	match := taskMatch{serviceID: live.ID, generation: generation}
-	var health TaskHealthReader = c.rollout()
-	if global || needsHealthProbe(tasks, match, global) {
-		var hErr error
-		_, health, hErr = c.rollout().pollHealth(ctx)
-		if hErr != nil {
-			return 0, desired, nil
-		}
-	}
-	running, _ := collectReadyTasks(ctx, health, tasks, match, global, 0, time.Now())
+	running, _ := collectReadyTasks(ctx, c.rollout(), tasks, match, global, 0, time.Now(), nil)
 	return running, desired, nil
 }
 

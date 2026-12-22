@@ -2524,3 +2524,182 @@ func TestConvergeKeepsDockerDetailsPrivate(t *testing.T) {
 		}
 	})
 }
+
+// noInventoryReader implements convergenceReader without nodeLister or pollHealthProvider, exercising the explicit
+// no-inventory test-engine path.
+type noInventoryReader struct {
+	service engine.ServiceSnapshot
+	tasks   []engine.ServiceTask
+	health  map[string]string
+}
+
+func (r *noInventoryReader) InspectService(_ context.Context, _ string) (engine.ServiceSnapshot, error) {
+	return r.service, nil
+}
+
+func (r *noInventoryReader) ServiceTasks(_ context.Context, _ string) ([]engine.ServiceTask, error) {
+	return slices.Clone(r.tasks), nil
+}
+
+func (r *noInventoryReader) TaskHealth(_ context.Context, t engine.ServiceTask) (string, error) {
+	return r.health[t.ContainerID], nil
+}
+
+func TestConvergeGlobalChecksNodeInventory(t *testing.T) {
+	glob := convergeGlobalSpec("connector", "op-new")
+	gMatch := taskMatch{serviceID: "svc-g", generation: "op-new"}
+	goal, err := observedGoal(gMatch, glob)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("unlisted mature candidate does not settle", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mature := convergeTask("t-mature", "svc-g", "op-new", "running", "running", 0, "n-unlisted")
+			mature.RunningSince = time.Now().Add(-time.Minute)
+			immature := convergeTask("t-immature", "svc-g", "op-new", "running", "running", 0, "n-unlisted-2")
+			immature.RunningSince = time.Now().Add(-5 * time.Second)
+
+			f := &pollReader{
+				expectedID: "svc-g",
+				polls: []pollFixture{{
+					service: engine.ServiceSnapshot{
+						ID:            "svc-g",
+						Spec:          glob,
+						ServiceStatus: &engine.ServiceStatus{DesiredTasks: 1},
+					},
+					tasks:  []engine.ServiceTask{mature, immature},
+					nodes:  []engine.Node{readyLabelled("n1", "a", nil)},
+					health: map[string]string{"c-t-mature": "healthy"},
+				}},
+			}
+			snap, err := readRollout(context.Background(), f, goal)
+			if err != nil {
+				t.Fatalf("readRollout: %v", err)
+			}
+			if err := inspectTasks(context.Background(), f, goal, &snap, 20*time.Second); err != nil {
+				t.Fatalf("inspectTasks: %v", err)
+			}
+			if snap.facts.ready != 0 || !snap.facts.next.IsZero() {
+				t.Fatalf("facts = ready:%d next:%v, want 0 and zero", snap.facts.ready, snap.facts.next)
+			}
+			assertConvergence(t, assessRollout(goal, snap), progressing{missing: missingHealth})
+		})
+	})
+
+	t.Run("successful empty inventory does not settle", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			nodes  []engine.Node
+			uptime time.Duration
+		}{
+			{"empty slice uptime", []engine.Node{}, 20 * time.Second},
+			{"nil slice uptime", nil, 20 * time.Second},
+			{"empty slice health", []engine.Node{}, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					mature := convergeTask("t1", "svc-g", "op-new", "running", "running", 0, "n1")
+					mature.RunningSince = time.Now().Add(-time.Minute)
+					f := &pollReader{
+						expectedID: "svc-g",
+						polls: []pollFixture{{
+							service: engine.ServiceSnapshot{
+								ID:            "svc-g",
+								Spec:          glob,
+								ServiceStatus: &engine.ServiceStatus{DesiredTasks: 1},
+							},
+							tasks:  []engine.ServiceTask{mature},
+							nodes:  tc.nodes,
+							health: map[string]string{"c-t1": "healthy"},
+						}},
+					}
+					snap, err := readRollout(context.Background(), f, goal)
+					if err != nil {
+						t.Fatalf("readRollout: %v", err)
+					}
+					if err := inspectTasks(context.Background(), f, goal, &snap, tc.uptime); err != nil {
+						t.Fatalf("inspectTasks: %v", err)
+					}
+					if snap.facts.ready != 0 || !snap.facts.next.IsZero() {
+						t.Fatalf("facts = ready:%d next:%v, want 0 and zero", snap.facts.ready, snap.facts.next)
+					}
+					assertConvergence(t, assessRollout(goal, snap), progressing{missing: missingHealth})
+				})
+			})
+		}
+
+		t.Run("rolloutView empty node inventory uptime", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mature := convergeTask("t1", "svc-g", "op-new", "running", "running", 0, "n1")
+				mature.RunningSince = time.Now().Add(-time.Minute)
+				agent := &countingAgentHost{health: map[string]string{"c-t1": "healthy"}}
+				cluster := &convergeTestCluster{
+					countedCluster: &countedCluster{nodes: nil},
+					service: engine.ServiceSnapshot{
+						ID:            "svc-g",
+						Spec:          glob,
+						ServiceStatus: &engine.ServiceStatus{DesiredTasks: 1},
+					},
+					tasks: []engine.ServiceTask{mature},
+				}
+				hs, err := engine.HostsOf("a", map[string]engine.Host{"a": agent})
+				if err != nil {
+					t.Fatal(err)
+				}
+				view := rolloutView{Engine: cluster, hosts: EngineHosts(engine.Assemble(cluster, hs).Hosts())}
+				snap, err := readRollout(context.Background(), view, goal)
+				if err != nil {
+					t.Fatalf("readRollout: %v", err)
+				}
+				if err := inspectTasks(context.Background(), view, goal, &snap, 20*time.Second); err != nil {
+					t.Fatalf("inspectTasks: %v", err)
+				}
+				if snap.facts.ready != 0 || !snap.facts.next.IsZero() {
+					t.Fatalf("facts = ready:%d next:%v, want 0 and zero", snap.facts.ready, snap.facts.next)
+				}
+				assertConvergence(t, assessRollout(goal, snap), progressing{missing: missingHealth})
+			})
+		})
+	})
+
+	t.Run("explicit no-inventory reader and scheduler desired count", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mature := convergeTask("t1", "svc-g", "op-new", "running", "running", 0, "n1")
+			mature.RunningSince = time.Now().Add(-time.Minute)
+			svc := engine.ServiceSnapshot{
+				ID:            "svc-g",
+				Spec:          glob,
+				ServiceStatus: &engine.ServiceStatus{DesiredTasks: 1},
+			}
+
+			r := &noInventoryReader{service: svc, tasks: []engine.ServiceTask{mature}}
+			snap, err := readRollout(context.Background(), r, goal)
+			if err != nil {
+				t.Fatalf("readRollout noInventoryReader: %v", err)
+			}
+			if err := inspectTasks(context.Background(), r, goal, &snap, 20*time.Second); err != nil {
+				t.Fatalf("inspectTasks noInventoryReader: %v", err)
+			}
+			assertConvergence(t, assessRollout(goal, snap), settled{})
+
+			// With a 2-node inventory and scheduler DesiredTasks=1, one mature task on a listed node still settles.
+			f := &pollReader{
+				expectedID: "svc-g",
+				polls: []pollFixture{{
+					service: svc,
+					tasks:   []engine.ServiceTask{mature},
+					nodes:   []engine.Node{readyLabelled("n1", "a", nil), readyLabelled("n2", "b", nil)},
+				}},
+			}
+			snap2, err := readRollout(context.Background(), f, goal)
+			if err != nil {
+				t.Fatalf("readRollout listed: %v", err)
+			}
+			if err := inspectTasks(context.Background(), f, goal, &snap2, 20*time.Second); err != nil {
+				t.Fatalf("inspectTasks listed: %v", err)
+			}
+			assertConvergence(t, assessRollout(goal, snap2), settled{})
+		})
+	})
+}

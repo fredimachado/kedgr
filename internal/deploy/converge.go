@@ -348,10 +348,12 @@ func needsHealthProbe(tasks []engine.ServiceTask, match candidate, global bool) 
 }
 
 // collectReadyTasks evaluates TaskReady over tasks for match, counting distinct nonzero slots for replicated services
-// and distinct nonempty node IDs for global services, probing each task ID at most once.
+// and distinct nonempty node IDs for global services, probing each task ID at most once. When global is true and
+// allowedNodes is non-nil, only tasks whose node ID is present in allowedNodes count toward readiness or uptime.
 func collectReadyTasks(
 	ctx context.Context, health TaskHealthReader, tasks []engine.ServiceTask,
 	match candidate, global bool, uptime time.Duration, now time.Time,
+	allowedNodes map[string]bool,
 ) (int, time.Time) {
 	var (
 		slots     map[uint64]bool
@@ -366,6 +368,9 @@ func collectReadyTasks(
 	}
 	for _, t := range tasks {
 		if !match.matches(t) {
+			continue
+		}
+		if global && allowedNodes != nil && !allowedNodes[t.NodeID] {
 			continue
 		}
 		if t.ID != "" {
@@ -419,15 +424,18 @@ func inspectTasks(ctx context.Context, e convergenceReader, goal serviceGoal, sn
 
 	_, global := goal.mode.(globalGoal)
 	var (
-		nodes  []engine.Node
-		health TaskHealthReader = e
-		err    error
+		nodes        []engine.Node
+		hasInventory bool
+		health       TaskHealthReader = e
+		err          error
 	)
 	if global || (uptime == 0 && needsHealthProbe(snap.tasks, goal.candidate, global)) {
 		if provider, ok := e.(pollHealthProvider); ok {
 			nodes, health, err = provider.pollHealth(ctx)
+			hasInventory = nodes != nil
 		} else if lister, ok := e.(nodeLister); ok {
 			nodes, err = lister.Nodes(ctx)
+			hasInventory = err == nil
 		}
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
@@ -438,11 +446,21 @@ func inspectTasks(ctx context.Context, e convergenceReader, goal serviceGoal, sn
 		snap.nodes = nodes
 	}
 
+	var allowedNodes map[string]bool
+	if global && hasInventory {
+		allowedNodes = make(map[string]bool, len(nodes))
+		for _, n := range nodes {
+			if n.ID != "" {
+				allowedNodes[n.ID] = true
+			}
+		}
+	}
+
 	now := snap.started
 	if now.IsZero() {
 		now = time.Now()
 	}
-	ready, next := collectReadyTasks(ctx, health, snap.tasks, goal.candidate, global, uptime, now)
+	ready, next := collectReadyTasks(ctx, health, snap.tasks, goal.candidate, global, uptime, now, allowedNodes)
 	if cerr := ctx.Err(); cerr != nil {
 		return cerr
 	}

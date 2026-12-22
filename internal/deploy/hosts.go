@@ -772,6 +772,9 @@ func (v rolloutView) pollHealth(ctx context.Context) ([]engine.Node, TaskHealthR
 	if err != nil {
 		return nil, nil, err
 	}
+	if nodes == nil {
+		nodes = []engine.Node{}
+	}
 	var lookup serverLookup
 	if over, ok := v.hosts.(lookupOver); ok {
 		lookup, err = over.over(ctx, nodes)
