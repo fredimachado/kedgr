@@ -611,8 +611,9 @@ func TestRolloutRequiresAFullHealthyMonitor(t *testing.T) {
 		e := &monitorHealth{eventedHealth: newEventedHealth(), tasks: []engine.ServiceTask{one, two}}
 		ctx, cancel := context.WithCancel(context.Background())
 		start := time.Now()
+		workerGoal1 := replicaGoal(t, "s", "op", 2)
 		done := goWait(t, ctx, func(ctx context.Context) error {
-			_, err := newRolloutWatch(replicaGoal(t, "s", "op", 2), startBudget{limit: 3}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 2))
+			_, err := newRolloutWatch(workerGoal1, startBudget{limit: 3}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 2))
 			return err
 		})
 		defer cancel()
@@ -662,8 +663,9 @@ func TestRolloutRestartsTheHealthyMonitor(t *testing.T) {
 				e := &monitorHealth{eventedHealth: newEventedHealth(), tasks: []engine.ServiceTask{one, two}}
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
+				workerGoal2 := replicaGoal(t, "s", "op", 2)
 				done := goWait(t, ctx, func(ctx context.Context) error {
-					_, err := newRolloutWatch(replicaGoal(t, "s", "op", 2), startBudget{limit: 3}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 2))
+					_, err := newRolloutWatch(workerGoal2, startBudget{limit: 3}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 2))
 					return err
 				})
 				synctest.Wait()
@@ -706,8 +708,9 @@ func TestRolloutCountsFailuresDuringTheMonitor(t *testing.T) {
 		e := &monitorHealth{eventedHealth: newEventedHealth(), tasks: []engine.ServiceTask{running}}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		workerGoal3 := replicaGoal(t, "s", "op", 1)
 		done := goWait(t, ctx, func(ctx context.Context) error {
-			_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 1))
+			_, err := newRolloutWatch(workerGoal3, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 1))
 			return withRole(err, "web")
 		})
 		synctest.Wait()
@@ -739,8 +742,9 @@ func TestRolloutCountsFailuresDuringTheMonitor(t *testing.T) {
 			e := &monitorHealth{eventedHealth: newEventedHealth(), tasks: []engine.ServiceTask{running}}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			workerGoal4 := replicaGoal(t, "s", "op", 1)
 			done := goWait(t, ctx, func(ctx context.Context) error {
-				_, err := newRolloutWatch(replicaGoal(t, "s", "op", 1), startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 1))
+				_, err := newRolloutWatch(workerGoal4, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(e, "s", "op", 1))
 				return err
 			})
 			synctest.Wait()

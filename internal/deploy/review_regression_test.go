@@ -58,9 +58,10 @@ func TestRolloutPollMustStartAfterHoldBoundary(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done, exited := make(chan error, 1), make(chan struct{})
 		var release sync.Once
+		workerGoal1 := replicaGoal(t, "s", "op", 2)
 		go func() {
 			defer close(exited)
-			_, err := newRolloutWatch(replicaGoal(t, "s", "op", 2), startBudget{limit: 1}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(f, "s", "op", 2))
+			_, err := newRolloutWatch(workerGoal1, startBudget{limit: 1}, rolloutTiming{hold: rolloutMonitor}).wait(ctx, replicaReader(f, "s", "op", 2))
 			done <- err
 		}()
 		defer func() { cancel(); release.Do(func() { close(f.release) }); <-exited }()

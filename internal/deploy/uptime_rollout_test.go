@@ -143,8 +143,9 @@ func TestUptimeWaitRequiresEveryReplicaToReachThreshold(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), threshold)
 		defer cancel()
 		done := make(chan error, 1)
+		workerGoal1 := replicaGoal(t, "s", "op", 2)
 		go func() {
-			_, err := newRolloutWatch(replicaGoal(t, "s", "op", 2), startBudget{uptime: threshold}, rolloutTiming{}).wait(ctx, replicaReader(probe, "s", "op", 2))
+			_, err := newRolloutWatch(workerGoal1, startBudget{uptime: threshold}, rolloutTiming{}).wait(ctx, replicaReader(probe, "s", "op", 2))
 			done <- err
 		}()
 		defer func() { cancel(); <-done }()

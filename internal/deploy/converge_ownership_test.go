@@ -96,6 +96,41 @@ func convergenceUses(files []*ast.File, info *types.Info) []convergenceUse {
 			taskMethods[method] = true
 		}
 	}
+
+	// Restrict both fact collectors and their consumers: a permitted helper
+	// must not become an alternate completion reader through a new caller.
+	helperOwners := map[string][]string{
+		"Controller.serviceReplicas": {"Controller.IngressStatus"},
+		"readRollout":                {"rolloutWatch.Converge"},
+		"activeTasks":                {},
+		"isActiveServiceTask":        {"activeTasks", "listedTasks"},
+		"taskEnded":                  {"isActiveServiceTask"},
+		"startFailed":                {"listedTasks"},
+		"needsHealthProbe":           {"inspectTasks"},
+		"inspectTasks":               {"rolloutWatch.Converge"},
+		"collectReadyTasks":          {"inspectTasks", "Controller.serviceReplicas"},
+		"listedTasks":                {"readRollout"},
+		"assessRollout":              {"rolloutWatch.Converge", "rolloutWatch.advance"},
+		"classifyNative":             {"applyUpdateIntent", "inspectSettledUpdateTarget", "assessRollout"},
+		"TaskReady":                  {"collectReadyTasks", "taskReady"},
+		"taskReady":                  {"Controller.captureRole", "Controller.execTarget"},
+		"Controller.imageWorkloads":  {"Controller.workloads"},
+		"Controller.workloads":       {"Controller.HandoffAppReset", "Controller.verifyAppDone", "Controller.confirmRunning", "Controller.VerifyWorkloads"},
+		"imageWorkloadError":         {"Controller.imageWorkloads"},
+		"rolloutWatch.accountStarts": {"rolloutWatch.Converge"},
+		"rolloutWatch.advance":       {"rolloutWatch.Converge"},
+		"rolloutWatch.confirmHold":   {"rolloutWatch.advance"},
+		"rolloutWatch.expired":       {"rolloutWatch.Converge", "rolloutWatch.wait", "markRoleVerified"},
+		"serviceEvents":              {"rolloutWatch.wait", "rolloutWatch.verify", "inspectSettledUpdateTarget", "Controller.restoreBeforeSpec", "Controller.finishConnectorReplacement"},
+	}
+	referenceOwners := map[types.Object][]string{}
+	referenceSymbols := map[types.Object]string{}
+	for symbol, owners := range helperOwners {
+		if obj := objects[deploy+"."+symbol]; obj != nil {
+			referenceOwners[obj] = owners
+			referenceSymbols[obj] = symbol
+		}
+	}
 	var found []convergenceUse
 	for _, file := range files {
 		for _, decl := range file.Decls {
@@ -155,23 +190,10 @@ func convergenceUses(files []*ast.File, info *types.Info) []convergenceUse {
 				obj := info.Uses[id]
 				// Object identity prevents a same-named local or unrelated receiver from
 				// acquiring either a restriction or an exception.
-				if obj != nil && obj == objects[deploy+".TaskReady"] && !allowed(owner, "collectReadyTasks", "taskReady") {
-					report(id, "TaskReady")
+				if owners, restricted := referenceOwners[obj]; restricted && !allowed(owner, owners...) {
+					report(id, referenceSymbols[obj])
 				}
-				if obj != nil && obj == objects[deploy+".taskReady"] && !allowed(owner, "Controller.captureRole", "Controller.execTarget") {
-					report(id, "taskReady")
-				}
-				if obj != nil && obj == objects[deploy+".serviceEvents"] && !allowed(owner, "rolloutWatch.wait", "rolloutWatch.verify", "inspectSettledUpdateTarget", "Controller.restoreBeforeSpec", "Controller.finishConnectorReplacement") {
-					report(id, "serviceEvents")
-				}
-				for symbol, owners := range map[string][]string{
-					"collectReadyTasks": {"inspectTasks", "Controller.serviceReplicas"}, "listedTasks": {"readRollout"},
-					"assessRollout": {"rolloutWatch.Converge", "rolloutWatch.advance", "rolloutWatch.confirmHold"},
-				} {
-					if obj != nil && obj == objects[deploy+"."+symbol] && !allowed(owner, owners...) {
-						report(id, symbol)
-					}
-				}
+
 				return true
 			})
 		}
@@ -212,6 +234,12 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
 		name, source string
 		want         []string
 	}{
+
+		{"service count loop", `func (c *Controller) serviceReplicas() (int,int) {return 0,1}; func (c *Controller) bypass() {for {running,desired:=c.serviceReplicas();if running==desired{return}}}`, []string{"Controller.serviceReplicas"}},
+		{"snapshot drain bypass", `func readRollout() []engine.ServiceTask {return nil}; func activeTasks([]engine.ServiceTask) int {return 0}; func bypass() {snap:=readRollout();_ = activeTasks(snap)}`, []string{"readRollout", "activeTasks"}},
+		{"permitted ingress status", `func (c *Controller) serviceReplicas() (int,int) {return 0,1};func (c *Controller) IngressStatus() {c.serviceReplicas()}`, nil},
+		{"service count method value", `func (c *Controller) serviceReplicas() (int,int) {return 0,1};func bypass(c *Controller) {f:=c.serviceReplicas;f()}`, []string{"Controller.serviceReplicas"}},
+		{"service count method expression", `func (c *Controller) serviceReplicas() (int,int) {return 0,1};func bypass(c *Controller) {f:=(*Controller).serviceReplicas;f(c)}`, []string{"Controller.serviceReplicas"}},
 		{"direct", `func bypass(e healthReader) {e.ServiceTasks()}`, []string{"ServiceTasks"}},
 		{"method value", `func bypass(e healthReader) {read := e.ServiceTasks; read()}`, []string{"ServiceTasks"}},
 		{"method expression", `func bypass(e healthReader) {read := healthReader.ServiceTasks; read(e)}`, []string{"ServiceTasks"}},

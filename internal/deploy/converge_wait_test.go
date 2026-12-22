@@ -1491,9 +1491,16 @@ func TestConvergePreservesFailureIdentities(t *testing.T) {
 				w := newRolloutWatch(fwdGoal, startBudget{}, rolloutTiming{})
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
+				start := time.Now()
 				_, err := w.wait(ctx, r)
 				if !errors.Is(err, errUpdateDeadline) || rolloutFallback(err).Code() != reason.RolloutUpdateDeadline {
 					t.Fatalf("native update expiry err = %v, want errUpdateDeadline", err)
+				}
+				if len(r.inspected) == 0 {
+					t.Error("native expiry never inspected service")
+				}
+				if elapsed := time.Since(start); elapsed != 2*time.Second {
+					t.Errorf("native expiry elapsed = %v, want 2s", elapsed)
 				}
 			})
 		})
