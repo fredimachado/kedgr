@@ -644,6 +644,32 @@ func normalizedTaskTemplate(raw json.RawMessage) map[string]any {
 	return spec
 }
 
+func (c *Controller) boundGoal(ctx context.Context, b state.Binding, live engine.ServiceSnapshot, app manifest.App) (serviceGoal, startBudget, error) {
+	var v struct {
+		Name         string
+		TaskTemplate json.RawMessage
+	}
+	desired, err := startupTaskCount(live)
+	if json.Unmarshal(live.Spec, &v) != nil || v.Name != b.Name || err != nil {
+		return serviceGoal{}, startBudget{}, errors.New("invalid bound service")
+	}
+	uptime, err := appliedRoleUptime(app, b.Role, live.Spec)
+	if err != nil {
+		return serviceGoal{}, startBudget{}, err
+	}
+	var match candidate = stoppedService{id: b.ServiceID}
+	if isGlobalSpec(live.Spec) || desired != 0 {
+		match, err = c.boundTaskMatch(ctx, b, v.TaskTemplate)
+		if errors.Is(err, errGenerationUnavailable) {
+			return serviceGoal{}, startBudget{}, errors.New("service generation unavailable")
+		}
+		if err != nil {
+			return serviceGoal{}, startBudget{}, err
+		}
+	}
+	goal, err := newRolloutGoal(match, live.Spec, nil, false, false)
+	return goal, startBudget{uptime: uptime}, err
+}
 func (c *Controller) Wait(ctx context.Context, app, role string) error {
 	if _, ok := ctx.Deadline(); !ok {
 		return errors.New("wait requires a deadline")
@@ -672,30 +698,14 @@ func (c *Controller) Wait(ctx context.Context, app, role string) error {
 		if err != nil || live.ID != b.ServiceID {
 			return errors.New("bound service unavailable")
 		}
-		var v struct {
-			Name         string
-			TaskTemplate json.RawMessage
-		}
-		desired, err := startupTaskCount(live)
-		if json.Unmarshal(live.Spec, &v) != nil || v.Name != b.Name || err != nil {
-			return errors.New("invalid bound service")
-		}
-		uptime, err := appliedRoleUptime(m.Apps[app], b.Role, live.Spec)
+		goal, budget, err := c.boundGoal(ctx, b, live, m.Apps[app])
 		if err != nil {
 			return err
 		}
-		if !isGlobalSpec(live.Spec) && desired == 0 {
-			// A role stopped by scale --replicas 0 has no replicas to wait for; it is ready at once.
-			continue
-		}
-		match, err := c.boundTaskMatch(ctx, b, v.TaskTemplate)
-		if errors.Is(err, errGenerationUnavailable) {
-			return errors.New("service generation unavailable")
-		}
-		if err != nil {
-			return err
-		}
-		if _, err = waitHealthyTarget(ctx, c.rollout(), match, targetForSpec(c.rollout(), b.ServiceID, live.Spec, desired), startBudget{uptime: uptime}, rolloutTiming{}); err != nil {
+		if _, err = newRolloutWatch(goal, budget, rolloutTiming{}).wait(ctx, c.rollout()); err != nil {
+			if errors.Is(err, errNativeUpdateIncomplete) {
+				return reason.Fixed(reason.RolloutUpdateIncomplete)
+			}
 			return err
 		}
 	}

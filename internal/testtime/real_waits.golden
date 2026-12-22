@@ -122,9 +122,6 @@ internal/deploy/jobrun_test.go	TestRunJobStopsTheContainerOfATimedOutRunAndKeeps
 internal/deploy/jobrun_test.go	runCancelledJob	time.After
 internal/deploy/jobrun_test.go	runCancelledJob	time.After
 internal/deploy/jobrun_test.go	runCancelledJob	time.After
-internal/deploy/operations_test.go	TestWaitRefusesMissingOrNegativeReplicas	context.WithTimeout
-internal/deploy/operations_test.go	TestWaitReturnsAtOnceForStoppedRole	context.WithTimeout
-internal/deploy/operations_test.go	TestWaitWithoutRoleChecksAllBindings	context.WithTimeout
 internal/deploy/readiness_deploy_test.go	watchedDeploy	time.After
 internal/deploy/readiness_test.go	waitReadyResult	time.After
 internal/deploy/resolve_test.go	TestRecoverAndResolveWaitForEachOther	time.After

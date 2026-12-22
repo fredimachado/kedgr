@@ -2390,7 +2390,7 @@ The first form compares the release with the one before it. The app's first-ever
 kedgr wait api --healthy -e prod --timeout 5m
 ```
 
-It blocks until the app (or one `--role`) is healthy, or the timeout passes. The default is 2 minutes, the most is 10. Exit `0` means healthy. A role scaled to 0 has nothing to wait for, so it counts as ready at once. CI uses it after a restart or a scale.
+It blocks until the app (or one `--role`) is healthy, or the timeout passes. The default is 2 minutes, the most is 10. Exit `0` means healthy. A role scaled to 0 counts as ready once no task remains active. A paused update or paused rollback is refused immediately with `service update did not complete`. CI uses it after a restart or a scale.
 
 #### Who did what
 
@@ -4845,7 +4845,7 @@ configured pair. File commands use the link unless `--manifest-dir` overrides it
 | `stats` | read | `--server <name>`, `--watch`, `--since <duration up to 1h>` | Server and container metrics (plus uptime, health and restarts per managed container in current text output). `--server` selects one server in a cluster; `--watch` takes precedence over `--since`. |
 | `df` | read | `--server <name>` | Disk space and Docker disk usage. `--server` selects one server in a cluster. |
 | `history <app>` | read | `--diff <release id> [<other release id>]` | Releases and failed deploys, with reasons and operation ids. With `--diff`, what a release changes compared with another. |
-| `wait <app>` | read | `--healthy`, `--role <name>`, `--timeout <duration up to 10m>` | Block until the app is healthy. Exit 0 when it is. |
+| `wait <app>` | read | `--healthy`, `--role <name>`, `--timeout <duration up to 10m>` | Block until the app is healthy and old tasks have retired. A stopped role is ready once no task remains active. A paused update or rollback is refused with `service update did not complete`. Exit 0 when ready. |
 | `doctor` | read | | The agent's own checks. Exit 1 when a critical one fails. |
 | `checks` | read | `--cluster`, `--json` | Stored checks for the selected environment. `--cluster` shows the server's stored checks and their hostname. |
 | `jobs` | read | | Every job, its schedule, next occurrence and last run. |

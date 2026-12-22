@@ -23,6 +23,10 @@ func (wireWaitEngine) InspectService(context.Context, string) (engine.ServiceSna
 	return engine.ServiceSnapshot{ID: "service1", Spec: json.RawMessage(`{"Name":"demo-api-web","TaskTemplate":{"ContainerSpec":{"Labels":{}}},"Mode":{"Replicated":{"Replicas":0}}}`)}, nil
 }
 
+func (wireWaitEngine) ServiceTasks(context.Context, string) ([]engine.ServiceTask, error) {
+	return nil, nil
+}
+
 func wireReadCheck(t *testing.T, name string, w *httptest.ResponseRecorder, ids ...string) {
 	t.Helper()
 	if w.Code != 200 {

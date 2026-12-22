@@ -1033,34 +1033,37 @@ func TestPruneRemovesOnlyJournaledStoppedHook(t *testing.T) {
 	}
 }
 func TestWaitWithoutRoleChecksAllBindings(t *testing.T) {
-	dir := t.TempDir()
-	os.Chmod(dir, 0700)
-	key := filepath.Join(dir, "key")
-	os.WriteFile(key, make([]byte, 32), 0600)
-	if err := state.CopyTestDatabase(dir); err != nil {
-		t.Fatal(err)
-	}
-	s, err := state.OpenForTest(dir, key, "stage")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.Close() })
-	ctx := context.Background()
-	op, _, err := s.Admit(ctx, state.Admission{RequestID: "a", ActorID: "a", Kind: "deploy", App: "app", PublicRequest: []byte(`{}`)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	bindings := []state.Binding{{App: "app", Role: "a", Name: "one", ServiceID: "id"}, {App: "app", Role: "b", Name: "two", ServiceID: "id2"}}
-	if err = s.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: "app", Manifest: []byte(`{"apps":{"app":{"kind":"image","roles":{"a":{},"b":{}}}}}`), Bindings: bindings}}); err != nil {
-		t.Fatal(err)
-	}
-	fake := &runtimeEngine{op: "generation", spec: []byte(`{"Name":"one","TaskTemplate":{"ContainerSpec":{"Labels":{"kedgr.operation":"generation"}}},"Mode":{"Replicated":{"Replicas":1}}}`)}
-	c := Controller{Store: s, Engine: fake, Hosts: hostOf(fake)}
-	deadline, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	defer cancel()
-	if err = c.Wait(deadline, "app", ""); err == nil || strings.Contains(err.Error(), "role required") {
-		t.Fatalf("did not inspect each role: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		os.Chmod(dir, 0700)
+		key := filepath.Join(dir, "key")
+		os.WriteFile(key, make([]byte, 32), 0600)
+		if err := state.CopyTestDatabase(dir); err != nil {
+			t.Fatal(err)
+		}
+		s, err := state.OpenForTest(dir, key, "stage")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		ctx := context.Background()
+		op, _, err := s.Admit(ctx, state.Admission{RequestID: "a", ActorID: "a", Kind: "deploy", App: "app", PublicRequest: []byte(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bindings := []state.Binding{{App: "app", Role: "a", Name: "one", ServiceID: "id"}, {App: "app", Role: "b", Name: "two", ServiceID: "id2"}}
+		if err = s.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: "app", Manifest: []byte(`{"apps":{"app":{"kind":"image","roles":{"a":{},"b":{}}}}}`), Bindings: bindings}}); err != nil {
+			t.Fatal(err)
+		}
+		fake := &runtimeEngine{op: "generation", spec: []byte(`{"Name":"one","TaskTemplate":{"ContainerSpec":{"Labels":{"kedgr.operation":"generation"}}},"Mode":{"Replicated":{"Replicas":1}}}`)}
+		c := Controller{Store: s, Engine: fake, Hosts: hostOf(fake)}
+		deadline, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		defer cancel()
+		if err = c.Wait(deadline, "app", ""); err == nil || strings.Contains(err.Error(), "role required") {
+			t.Fatalf("did not inspect each role: %v", err)
+		}
+
+	})
 }
 
 // waitFixture is a finished release whose one web role is bound to service "one" with ServiceID "id".
@@ -1081,17 +1084,24 @@ func waitFixture(t *testing.T) *state.Store {
 
 // A role stopped by scale --replicas 0 has no replicas and no kedgr.operation label, and is ready at once.
 func TestWaitReturnsAtOnceForStoppedRole(t *testing.T) {
-	engine1 := &runtimeEngine{spec: []byte(`{"Name":"one","TaskTemplate":{"ContainerSpec":{}},"Mode":{"Replicated":{"Replicas":0}}}`)}
-	c := Controller{Store: waitFixture(t), Engine: engine1, Hosts: hostOf(engine1)}
-	deadline, cancel := context.WithTimeout(context.Background(), testWait)
-	defer cancel()
-	started := time.Now()
-	if err := c.Wait(deadline, "app", ""); err != nil {
-		t.Fatalf("stopped role not ready: %v", err)
-	}
-	if elapsed := time.Since(started); elapsed > 10*time.Second {
-		t.Fatalf("stopped role waited %v", elapsed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		engine1 := &runtimeEngine{spec: []byte(`{"Name":"one","TaskTemplate":{"ContainerSpec":{}},"Mode":{"Replicated":{"Replicas":0}}}`)}
+		c := Controller{Store: waitFixture(t), Engine: engine1, Hosts: hostOf(engine1)}
+		deadline, cancel := context.WithTimeout(context.Background(), testWait)
+		defer cancel()
+		started := time.Now()
+		if err := c.Wait(deadline, "app", ""); err != nil {
+			t.Fatalf("stopped role not ready: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > 10*time.Second {
+			t.Fatalf("stopped role waited %v", elapsed)
+		}
+
+		if elapsed := time.Since(started); elapsed != 0 {
+			t.Fatalf("stopped role advanced virtual time by %s, want 0", elapsed)
+		}
+
+	})
 }
 
 func TestWaitRefusesMissingOrNegativeReplicas(t *testing.T) {
@@ -1100,17 +1110,18 @@ func TestWaitRefusesMissingOrNegativeReplicas(t *testing.T) {
 		"negative replicas": `{"Name":"one","TaskTemplate":{"ContainerSpec":{}},"Mode":{"Replicated":{"Replicas":-1}}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			engine2 := &runtimeEngine{spec: []byte(spec)}
-			c := Controller{Store: waitFixture(t), Engine: engine2, Hosts: hostOf(engine2)}
-			deadline, cancel := context.WithTimeout(context.Background(), testWait)
-			defer cancel()
-			if err := c.Wait(deadline, "app", ""); err == nil || err.Error() != "invalid bound service" {
-				t.Fatalf("got %v, want invalid bound service", err)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				engine2 := &runtimeEngine{spec: []byte(spec)}
+				c := Controller{Store: waitFixture(t), Engine: engine2, Hosts: hostOf(engine2)}
+				deadline, cancel := context.WithTimeout(context.Background(), testWait)
+				defer cancel()
+				if err := c.Wait(deadline, "app", ""); err == nil || err.Error() != "invalid bound service" {
+					t.Fatalf("got %v, want invalid bound service", err)
+				}
+			})
 		})
 	}
 }
-
 func pruneFixture(t *testing.T) (*state.Store, state.Operation) {
 	t.Helper()
 	s := openStore(t)
