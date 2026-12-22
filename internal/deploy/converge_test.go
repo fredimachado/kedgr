@@ -444,6 +444,10 @@ func TestConvergeReplicatedStates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	zeroMatchGoal, err := rolloutGoal(match, rep0, beforeRep2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	obsGoal, err := observedGoal(match, rep2)
 	if err != nil {
 		t.Fatal(err)
@@ -666,6 +670,20 @@ func TestConvergeReplicatedStates(t *testing.T) {
 			want: settled{},
 		},
 		{
+			name: "positive replicated target with more distinct ready slots than replicas settles",
+			goal: fwdGoal,
+			snap: rolloutSnapshot{
+				started: now,
+				service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep2, UpdateStatus: engine.UpdateStatus{State: "completed"}},
+				facts: withFacts([]engine.ServiceTask{
+					convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1"),
+					convergeTask("t2", "svc-1", "op-new", "running", "running", 2, "n1"),
+					convergeTask("t3", "svc-1", "op-new", "running", "running", 3, "n1"),
+				}, match, 3, time.Time{}),
+			},
+			want: settled{},
+		},
+		{
 			name: "zero target settles when no tasks are active",
 			goal: zeroGoal,
 			snap: rolloutSnapshot{
@@ -686,6 +704,18 @@ func TestConvergeReplicatedStates(t *testing.T) {
 				facts: withFacts([]engine.ServiceTask{
 					convergeTask("old-1", "svc-1", "op-old", "shutdown", "running", 1, "n1"),
 				}, stoppedService{id: "svc-1"}, 0, time.Time{}),
+			},
+			want: progressing{missing: missingDrain},
+		},
+		{
+			name: "zero target with taskMatch stays missingDrain while a matching task is active",
+			goal: zeroMatchGoal,
+			snap: rolloutSnapshot{
+				started: now,
+				service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep0},
+				facts: withFacts([]engine.ServiceTask{
+					convergeTask("cur-1", "svc-1", "op-new", "shutdown", "running", 1, "n1"),
+				}, match, 0, time.Time{}),
 			},
 			want: progressing{missing: missingDrain},
 		},

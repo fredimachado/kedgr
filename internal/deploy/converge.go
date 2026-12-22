@@ -130,29 +130,6 @@ const (
 	nativeUnknown
 )
 
-func specMode(spec json.RawMessage) (global bool, replicas int, err error) {
-	if len(bytes.TrimSpace(spec)) == 0 {
-		return false, 0, errUnsupportedServiceMode
-	}
-	var s serviceModeSpec
-	if err := json.Unmarshal(spec, &s); err != nil {
-		return false, 0, errUnsupportedServiceMode
-	}
-	switch {
-	case s.Mode.Replicated != nil && s.Mode.Global != nil:
-		return false, 0, errUnsupportedServiceMode
-	case s.Mode.Global != nil:
-		return true, 0, nil
-	case s.Mode.Replicated != nil:
-		if s.Mode.Replicated.Replicas == nil || *s.Mode.Replicated.Replicas < 0 {
-			return false, 0, errUnsupportedServiceMode
-		}
-		return false, *s.Mode.Replicated.Replicas, nil
-	default:
-		return false, 0, errUnsupportedServiceMode
-	}
-}
-
 func validCandidate(match candidate, mode completionMode) error {
 	if match == nil || match.service() == "" {
 		return errUnsupportedServiceMode
@@ -189,24 +166,22 @@ func validCandidate(match candidate, mode completionMode) error {
 }
 
 func validateGoal(goal serviceGoal) error {
-	global, replicas, err := specMode(goal.spec)
-	if err != nil {
-		return err
-	}
 	switch m := goal.mode.(type) {
 	case replicatedGoal:
-		if global || m.replicas < 0 || m.replicas != replicas {
+		replicas, err := replicatedDesiredTasks(goal.spec)
+		if err != nil || m.replicas < 0 || m.replicas != replicas {
 			return errUnsupportedServiceMode
 		}
 		if m.native && (!goal.forward || m.replicas == 0) {
 			return errUnsupportedServiceMode
 		}
 	case countGoal:
-		if global || goal.forward || m.replicas < 0 || m.replicas != replicas {
+		replicas, err := replicatedDesiredTasks(goal.spec)
+		if err != nil || goal.forward || m.replicas < 0 || m.replicas != replicas {
 			return errUnsupportedServiceMode
 		}
 	case globalGoal:
-		if !global {
+		if !isGlobalSpec(goal.spec) {
 			return errUnsupportedServiceMode
 		}
 	default:
@@ -216,39 +191,41 @@ func validateGoal(goal serviceGoal) error {
 }
 
 func rolloutGoal(match candidate, spec json.RawMessage, before json.RawMessage, countOnly bool) (serviceGoal, error) {
-	global, replicas, err := specMode(spec)
-	if err != nil {
-		return serviceGoal{}, err
-	}
 	hasBefore := len(bytes.TrimSpace(before)) > 0
+	copied := append(json.RawMessage(nil), spec...)
 	var goal serviceGoal
-	switch {
-	case countOnly:
-		if global {
+	if isGlobalSpec(spec) {
+		if countOnly {
 			return serviceGoal{}, errUnsupportedServiceMode
 		}
 		goal = serviceGoal{
 			candidate: match,
-			spec:      append(json.RawMessage(nil), spec...),
-			mode:      countGoal{replicas: replicas},
-			forward:   false,
-		}
-	case global:
-		goal = serviceGoal{
-			candidate: match,
-			spec:      append(json.RawMessage(nil), spec...),
+			spec:      copied,
 			mode:      globalGoal{},
 			forward:   hasBefore,
 		}
-	default:
-		goal = serviceGoal{
-			candidate: match,
-			spec:      append(json.RawMessage(nil), spec...),
-			mode: replicatedGoal{
-				replicas: replicas,
-				native:   hasBefore && replicas > 0 && updateHasTasks(before),
-			},
-			forward: hasBefore,
+	} else {
+		replicas, err := replicatedDesiredTasks(spec)
+		if err != nil {
+			return serviceGoal{}, errUnsupportedServiceMode
+		}
+		if countOnly {
+			goal = serviceGoal{
+				candidate: match,
+				spec:      copied,
+				mode:      countGoal{replicas: replicas},
+				forward:   false,
+			}
+		} else {
+			goal = serviceGoal{
+				candidate: match,
+				spec:      copied,
+				mode: replicatedGoal{
+					replicas: replicas,
+					native:   hasBefore && replicas > 0 && updateHasTasks(before),
+				},
+				forward: hasBefore,
+			}
 		}
 	}
 	if err := validateGoal(goal); err != nil {
@@ -258,24 +235,7 @@ func rolloutGoal(match candidate, spec json.RawMessage, before json.RawMessage, 
 }
 
 func observedGoal(match candidate, spec json.RawMessage) (serviceGoal, error) {
-	global, replicas, err := specMode(spec)
-	if err != nil {
-		return serviceGoal{}, err
-	}
-	var mode completionMode = replicatedGoal{replicas: replicas}
-	if global {
-		mode = globalGoal{}
-	}
-	goal := serviceGoal{
-		candidate: match,
-		spec:      append(json.RawMessage(nil), spec...),
-		mode:      mode,
-		forward:   false,
-	}
-	if err := validateGoal(goal); err != nil {
-		return serviceGoal{}, err
-	}
-	return goal, nil
+	return rolloutGoal(match, spec, nil, false)
 }
 
 func classifyNative(status engine.UpdateStatus) nativeState {
