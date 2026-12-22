@@ -786,6 +786,10 @@ func TestRestartGlobalServiceThroughOperationEntry(t *testing.T) {
 			UpdateStatus:  engine.UpdateStatus{}, // never reports "completed"
 			ServiceStatus: &engine.ServiceStatus{RunningTasks: 2, DesiredTasks: 2},
 		},
+		nodes: []engine.Node{
+			{ID: "n1", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "a"}},
+			{ID: "n2", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "b"}},
+		},
 		tasks: []engine.ServiceTask{
 			{ID: "old-1", ServiceID: "conn-global-id", NodeID: "n1", ContainerID: "c-old-1", State: "running", DesiredState: "running", Slot: 0, Labels: map[string]string{"kedgr.operation": "op-old"}},
 			{ID: "old-2", ServiceID: "conn-global-id", NodeID: "n2", ContainerID: "c-old-2", State: "running", DesiredState: "running", Slot: 0, Labels: map[string]string{"kedgr.operation": "op-old"}},

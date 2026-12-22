@@ -545,40 +545,38 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 		out := c.runtimeRecovery(unitCtx, "update", reason.Fixed(reason.ServiceUpdateRecovery), err)
 		return &out
 	}
-	if step.countOnly {
-		if err := waitScaleSettled(unitCtx, c.rollout(), step.match, step.n, i.Uptime); err != nil {
-			if errors.Is(err, errSurplusRunning) {
-				out := c.runtimeRecovery(unitCtx, "drain", reason.Fixed(reason.ServiceDrainRecovery), err)
-				return &out
-			}
-			out := c.runtimeRecovery(unitCtx, "health", reason.Fixed(reason.ServiceHealthRecovery), err)
-			return &out
-		}
-	} else {
-		if _, err := waitHealthyTarget(unitCtx, c.rollout(), step.match, targetForSpec(c.rollout(), step.b.ServiceID, step.desired, step.n), startBudget{uptime: i.Uptime}, rolloutTiming{}); err != nil {
-			out := c.runtimeRecovery(unitCtx, "health", reason.Fixed(reason.ServiceHealthRecovery), err)
-			return &out
-		}
-		if !isGlobalSpec(step.desired) {
-			if err := waitDrain(unitCtx, c.rollout(), step.b.ServiceID, op.ID); err != nil {
-				out := c.runtimeRecovery(unitCtx, "drain", reason.Fixed(reason.ServiceDrainRecovery), err)
-				return &out
-			}
-		}
-		// Scaling to or from zero leaves Swarm with no tasks to replace and no update status to wait for.
-		// Global updates finish on per-node health and old-task drain, never waiting for UpdateStatus "completed" (F3).
-		if !isGlobalSpec(step.desired) && step.n > 0 && updateHasTasks(i.Before) {
-			if err := waitUpdate(unitCtx, c.engine(), step.b.Name, step.b.ServiceID); err != nil {
-				out := c.runtimeRecovery(unitCtx, "completion", reason.Fixed(reason.ServiceUpdateRecovery), err)
-				return &out
-			}
-		}
+	goal, err := rolloutGoal(step.match, step.desired, i.Before, step.countOnly)
+	if err == nil {
+		// The watch's drain cutoff must not shorten the runtime operation's single parent allowance.
+		watch := newRolloutWatch(goal, startBudget{uptime: i.Uptime}, rolloutTiming{drain: step.allowance})
+		_, err = watch.wait(unitCtx, c.rollout())
+	}
+	if err != nil {
+		phase, cat := runtimeConvergenceFailure(err)
+		out := c.runtimeRecovery(unitCtx, phase, cat, err)
+		return &out
 	}
 	if err := c.Store.MarkStep(unitCtx, op.ID, i.Ordinal, "verified", json.RawMessage(`{}`)); err != nil {
 		out := c.runtimeRecovery(unitCtx, "journal", reason.Fixed(reason.ServiceJournalRecovery), err)
 		return &out
 	}
 	return nil
+}
+
+func runtimeConvergenceFailure(result error) (phase string, publicCat reason.Reason) {
+	var journalErr intentJournalError
+	switch {
+	case errors.As(result, &journalErr):
+		return "journal", reason.Fixed(reason.ServiceJournalRecovery)
+	case errors.Is(result, errServiceInspectBeforeUpdate), errors.Is(result, errServiceChangedBeforeUpdate), errors.Is(result, errServiceUpdateUncertain):
+		return "update", reason.Fixed(reason.ServiceUpdateRecovery)
+	case errors.Is(result, errNativeUpdateIncomplete), errors.Is(result, errUpdateStatus), errors.Is(result, errUpdateDeadline), errors.Is(result, errUpdatedServiceInspect):
+		return "completion", reason.Fixed(reason.ServiceUpdateRecovery)
+	case errors.Is(result, errSurplusRunning), errors.Is(result, errServiceDrainDeadline):
+		return "drain", reason.Fixed(reason.ServiceDrainRecovery)
+	default:
+		return "health", reason.Fixed(reason.ServiceHealthRecovery)
+	}
 }
 
 type taskMatch struct {

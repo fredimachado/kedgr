@@ -383,7 +383,109 @@ func TestGlobalPauseCannotVerifyHealthyTasks(t *testing.T) {
 			})
 		}
 	}
+
+	for _, stateName := range []string{"paused", "rollback_paused"} {
+		t.Run("restart/"+stateName, func(t *testing.T) {
+			s := openDurableStore(t)
+			ctx := context.Background()
+			rawManifest, err := json.Marshal(manifest.Manifest{
+				Project: "demo",
+				Apps: map[string]manifest.App{
+					"web": {
+						Kind:   "image",
+						Deploy: manifest.Deploy{DeployTimeout: "30s"},
+						Roles: map[string]manifest.Role{
+							"connector": {
+								Placement: &manifest.Placement{EveryServer: true},
+								Health:    &manifest.Health{Test: []string{"CMD", "true"}},
+							},
+						},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prev, _, err := s.Admit(ctx, state.Admission{RequestID: "prev-global-restart-" + stateName, ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Finish(ctx, prev.ID, state.Outcome{
+				State: "succeeded",
+				Release: &state.Release{
+					App:      "web",
+					Digest:   digestOfLetter("a"),
+					Manifest: rawManifest,
+					Bindings: []state.Binding{{App: "web", Role: "connector", Name: "connector", ServiceID: "svc-global", Unit: 1}},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			op, _, err := s.Admit(ctx, state.Admission{RequestID: "restart-global-" + stateName, ActorID: "admin", Kind: "restart", App: "web", PublicRequest: json.RawMessage(`{}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeRestart := json.RawMessage(`{"Name":"connector","Labels":{"kedgr.project":"demo","kedgr.environment":"test","kedgr.app":"web","kedgr.role":"connector","kedgr.operation":"` + prev.ID + `"},"Mode":{"Global":{}},"TaskTemplate":{"ContainerSpec":{"Image":"example/web@` + digestOfLetter("a") + `","Labels":{"kedgr.project":"demo","kedgr.environment":"test","kedgr.app":"web","kedgr.role":"connector","kedgr.operation":"` + prev.ID + `"}}}}`)
+
+			synctest.Test(t, func(t *testing.T) {
+				base := &globalRolloutFake{
+					eventedHealth: newEventedHealth(),
+					spec:          beforeRestart,
+					status:        &engine.ServiceStatus{DesiredTasks: 2},
+					tasks: []engine.ServiceTask{
+						globalTask("t1", "n1", op.ID),
+						globalTask("t2", "n2", op.ID),
+					},
+				}
+				f := &statusGlobalRolloutFake{
+					globalRolloutFake: base,
+					afterStatus:       engine.UpdateStatus{State: stateName},
+				}
+				docker := &loggedEngine{updatableFake: updatableFake{&boundFake{}}, calls: &callLog{}}
+				cluster := &globalRestartCluster{
+					Engine: docker,
+					f:      f,
+				}
+				c := &Controller{Store: s, Engine: cluster, Hosts: globalDeployHosts{host: docker}, Environment: "test"}
+				out := c.runOperation(t.Context(), op, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "web"}})
+				if out.State != "recovery_required" || out.Public.Category().Code() != reason.ServiceUpdateRecovery {
+					t.Fatalf("restart with %s = state:%q cat:%q (%q), want recovery_required / %q",
+						stateName, out.State, out.Public.Category().Code(), out.Public.Category().Text(), reason.ServiceUpdateRecovery)
+				}
+				intents, err := s.Intents(ctx, op.ID)
+				if err != nil || len(intents) != 1 || intents[0].Phase != "issued" {
+					t.Fatalf("restart with %s intents = %+v, err=%v; want 1 intent in phase issued", stateName, intents, err)
+				}
+				if err := c.finish(ctx, op, out, target{}); err != nil {
+					t.Fatal(err)
+				}
+				active, err := s.Active(ctx)
+				if err != nil || active.ID != op.ID || active.State != "recovery_required" {
+					t.Fatalf("lock after paused global restart = (%+v, %v), want active recovery_required op %q", active, err, op.ID)
+				}
+			})
+		})
+	}
 }
+
+type globalRestartCluster struct {
+	Engine
+	f *statusGlobalRolloutFake
+}
+
+func (e *globalRestartCluster) InspectService(ctx context.Context, ref string) (engine.ServiceSnapshot, error) {
+	return e.f.InspectService(ctx, ref)
+}
+func (e *globalRestartCluster) UpdateService(ctx context.Context, id string, version uint64, spec json.RawMessage, auth *engine.RegistryAuth) error {
+	return e.f.UpdateService(ctx, id, version, spec, auth)
+}
+func (e *globalRestartCluster) ServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
+	return e.f.ServiceTasks(ctx, id)
+}
+func (e *globalRestartCluster) Watch(match func(engine.Event) bool) (<-chan engine.Event, func()) {
+	return e.f.Watch(match)
+}
+func (e *globalRestartCluster) EventsLive() bool { return true }
 
 func TestForwardReplacementRejectsCompletedRollback(t *testing.T) {
 	t.Run("global replacement with rollback_completed", func(t *testing.T) {
