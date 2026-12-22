@@ -348,6 +348,7 @@ func imageWorkloadError(observation rolloutObservation) error {
 			return errImageUnsettled
 		}
 	case paused:
+		return errImageUnsettled
 	default:
 		return errImageUnsettled
 	}
@@ -355,7 +356,10 @@ func imageWorkloadError(observation rolloutObservation) error {
 	case presenceRunning:
 		return errImageUnsettled
 	case presenceAbsent:
-		return errNotRunning
+		if observation.desired > 0 && observation.active == 0 {
+			return errNotRunning
+		}
+		return errImageUnsettled
 	default:
 		return errImageUnsettled
 	}

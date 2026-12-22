@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -390,4 +391,52 @@ func (e emptyHandoffInventory) ServiceTasks(context.Context, string) ([]engine.S
 }
 func (e emptyHandoffInventory) Nodes(ctx context.Context) ([]engine.Node, error) {
 	return e.Engine.(nodeLister).Nodes(ctx)
+}
+
+func TestHandoffResetRequiresPositiveTargetAndNoActiveTasks(t *testing.T) {
+	for _, taskState := range []string{"starting", "assigned", "preparing", "ready", "pending", "paused zero"} {
+		t.Run(taskState, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				scenario := "healthy"
+				if taskState == "paused zero" {
+					scenario = "zero"
+				}
+				c, f, _ := newHandoffObservation(t, scenario, true, false)
+				if taskState == "paused zero" {
+					live := f.live["id"]
+					live.UpdateStatus.State = "paused"
+					f.live["id"] = live
+				} else {
+					f.tasks["id"][0].State = taskState
+				}
+				before, err := c.Store.AuditLog(t.Context(), 100)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app")
+				assertHandoffConflict(t, "reset", err, "the app is running")
+				assertHandoffMarks(t, c, true)
+				if !slices.Equal(f.refs, []string{"one", "id"}) || !slices.Equal(f.lists, []string{"id"}) {
+					t.Errorf("reads refs=%v listings=%v, want [one id] / [id]", f.refs, f.lists)
+				}
+				wantIDs := []string{"current"}
+				if taskState == "paused zero" {
+					wantIDs = nil
+				}
+				if len(f.delivered) != 1 || !slices.Equal(f.delivered[0], wantIDs) {
+					t.Errorf("delivered=%v, want one listing of %v", f.delivered, wantIDs)
+				}
+				if len(f.probes) != 0 {
+					t.Errorf("health probes=%v, want none", f.probes)
+				}
+				after, err := c.Store.AuditLog(t.Context(), 100)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(after, before) {
+					t.Errorf("audit changed: before=%+v after=%+v", before, after)
+				}
+			})
+		})
+	}
 }
