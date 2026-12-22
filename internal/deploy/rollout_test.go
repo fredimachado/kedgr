@@ -1149,8 +1149,8 @@ func TestSurplusDrained(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := surplusDrained(tt.tasks, "s", tt.replicas); got != tt.want {
-				t.Fatalf("surplusDrained() = %v, want %v", got, tt.want)
+			if got := activeTasks(tt.tasks, "s") <= tt.replicas; got != tt.want {
+				t.Fatalf("active task count within target = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -1257,13 +1257,15 @@ func TestScaleSettledReadsOneListing(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := &containerHealthFake{byContainer: tt.health}
-			ready, drained, next := scaleSettled(context.Background(), e, tt.tasks, match, tt.replicas, tt.uptime, now)
+			facts := listedTasks(tt.tasks, match)
+			facts.ready, facts.next = collectReadyTasks(context.Background(), e, tt.tasks, match, false, tt.uptime, now, nil)
+			ready, drained, next := facts.ready >= tt.replicas, facts.active <= tt.replicas, facts.next
 			if ready != tt.wantReady || drained != tt.wantDrained || !next.Equal(tt.wantNext) {
-				t.Fatalf("scaleSettled() = (ready=%v, drained=%v, next=%v), want (ready=%v, drained=%v, next=%v)",
+				t.Fatalf("listed evidence = (ready=%v, drained=%v, next=%v), want (ready=%v, drained=%v, next=%v)",
 					ready, drained, next, tt.wantReady, tt.wantDrained, tt.wantNext)
 			}
 			if e.taskReads != 0 {
-				t.Fatalf("scaleSettled called ServiceTasks %d time(s)", e.taskReads)
+				t.Fatalf("evidence check called ServiceTasks %d time(s)", e.taskReads)
 			}
 		})
 	}
@@ -1278,7 +1280,7 @@ func TestScaleWaitNamesWhatIsMissing(t *testing.T) {
 			one, two := runningTask("one", "op"), runningTask("two", "op")
 			two.Slot = 2
 			e := &observedHealthFake{healthFake: healthFake{tasks: []engine.ServiceTask{one, two}, status: "healthy"}}
-			err := waitScaleSettled(ctx, e, taskMatch{serviceID: "s", generation: "op"}, 1, 0)
+			err := waitCountObservation(ctx, e, taskMatch{serviceID: "s", generation: "op"}, 1, 0)
 			if !errors.Is(err, errSurplusRunning) {
 				t.Fatalf("scale wait error = %v, want errSurplusRunning", err)
 			}
@@ -1296,7 +1298,7 @@ func TestScaleWaitNamesWhatIsMissing(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			e := &observedHealthFake{healthFake: healthFake{tasks: []engine.ServiceTask{runningTask("one", "op")}, status: "starting"}}
-			err := waitScaleSettled(ctx, e, taskMatch{serviceID: "s", generation: "op"}, 1, 0)
+			err := waitCountObservation(ctx, e, taskMatch{serviceID: "s", generation: "op"}, 1, 0)
 			if err == nil || err.Error() != "service health deadline exceeded" {
 				t.Fatalf("scale wait error = %v, want service health deadline exceeded", err)
 			}
@@ -1342,4 +1344,26 @@ func TestSameTaskTemplate(t *testing.T) {
 	if got := specGeneration(json.RawMessage(`not json`)); got != "" {
 		t.Fatalf("specGeneration(invalid) = %q, want empty", got)
 	}
+}
+
+// countObservationReader supplies the explicit service spec missing from the old health-only fake.
+type countObservationReader struct {
+	healthReader
+	goal serviceGoal
+}
+
+func (r countObservationReader) InspectService(_ context.Context, id string) (engine.ServiceSnapshot, error) {
+	if id != r.goal.candidate.service() {
+		return engine.ServiceSnapshot{}, &engine.StatusError{Code: 404}
+	}
+	return engine.ServiceSnapshot{ID: id, Version: 1, Spec: r.goal.spec}, nil
+}
+
+func waitCountObservation(ctx context.Context, e healthReader, match taskMatch, replicas int, uptime time.Duration) error {
+	goal, err := rolloutGoal(match, convergeReplicatedSpec("svc", replicas, match.generation), nil, true)
+	if err != nil {
+		return err
+	}
+	_, err = newRolloutWatch(goal, startBudget{uptime: uptime}, rolloutTiming{}).wait(ctx, countObservationReader{healthReader: e, goal: goal})
+	return err
 }

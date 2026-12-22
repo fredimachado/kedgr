@@ -841,73 +841,8 @@ func tasksDrained(tasks []engine.ServiceTask, id string, current func(engine.Ser
 	return true
 }
 
-// surplusDrained reports whether at most replicas tasks of service id have not ended.
-func surplusDrained(tasks []engine.ServiceTask, id string, replicas int) bool {
-	active := 0
-	for _, t := range tasks {
-		if t.ServiceID == id && !taskEnded(t.State) {
-			active++
-		}
-	}
-	return active <= replicas
-}
-
-// scaleSettled judges ONE task listing. ready reports whether at least replicas slots hold a task of match that is
-// ready by TaskReady; drained reports surplusDrained(tasks, match.serviceID, replicas); next is the earliest instant
-// an unready task matures, as readySlots returns it. It never calls ServiceTasks.
-func scaleSettled(ctx context.Context, e healthReader, tasks []engine.ServiceTask, match taskMatch, replicas int, uptime time.Duration, now time.Time) (ready, drained bool, next time.Time) {
-	slots, next := readySlots(ctx, e, tasks, match, uptime, now)
-	return len(slots) >= replicas, surplusDrained(tasks, match.serviceID, replicas), next
-}
-
-// errSurplusRunning reports that the last listing a scale wait read had its replicas healthy and still had surplus.
+// errSurplusRunning distinguishes count-only surplus expiry from replacement drain expiry.
 var errSurplusRunning = errors.New("service drain deadline exceeded")
-
-// waitScaleSettled polls until one listing is both ready and drained. Each poll makes one ServiceTasks call and
-// passes that slice to scaleSettled. A failed listing is not settled; the wait polls again. When ctx ends it returns
-// errSurplusRunning if the last listing it read was ready and not drained, and otherwise an error with the text
-// "service health deadline exceeded".
-func waitScaleSettled(ctx context.Context, e healthReader, match taskMatch, replicas int, uptime time.Duration) error {
-	pace := newPacer(e, serviceEvents(match.serviceID))
-	defer pace.close()
-	expired := errServiceHealthDeadline
-	lastReadyUndrained := false
-	finish := func() error {
-		if lastReadyUndrained {
-			return errSurplusRunning
-		}
-		return expired
-	}
-	for {
-		if ctx.Err() != nil {
-			return finish()
-		}
-		pollStarted := time.Now()
-		tasks, err := e.ServiceTasks(ctx, match.serviceID)
-		if ctx.Err() != nil {
-			return finish()
-		}
-		var next time.Time
-		if err == nil {
-			ready, drained, eligible := scaleSettled(ctx, e, tasks, match, replicas, uptime, pollStarted)
-			if ctx.Err() != nil {
-				return finish()
-			}
-			if ready && drained {
-				return nil
-			}
-			lastReadyUndrained = ready && !drained
-			if !ready {
-				next = eligible
-			}
-		} else {
-			lastReadyUndrained = false
-		}
-		if !pace.waitUntil(ctx, next) {
-			return finish()
-		}
-	}
-}
 
 func waitDrain(ctx context.Context, e healthReader, id, generation string) error {
 	pace := newPacer(e, serviceEvents(id))
@@ -1087,23 +1022,6 @@ func healthyImageOnceTarget(ctx context.Context, e healthReader, id, image strin
 		return errors.New("predecessor image is not healthy")
 	}
 	return nil
-}
-
-func waitImageHealthyTarget(ctx context.Context, e healthReader, id, image string, target rolloutTarget) error {
-	pace := newPacer(e, serviceEvents(id))
-	defer pace.close()
-	for {
-		err := healthyImageOnceTarget(ctx, e, id, image, target)
-		if err == nil {
-			return nil
-		}
-		if terminalTargetError(err) {
-			return err
-		}
-		if !pace.wait(ctx) {
-			return errors.New("predecessor health deadline exceeded")
-		}
-	}
 }
 
 func terminalTargetError(err error) bool {

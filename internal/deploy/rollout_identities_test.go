@@ -236,13 +236,13 @@ func TestRolloutProducersReturnFailureIdentities(t *testing.T) {
 		})
 	})
 
-	t.Run("waitScaleSettled distinguishes errServiceHealthDeadline from errSurplusRunning", func(t *testing.T) {
+	t.Run("waitCountObservation distinguishes errServiceHealthDeadline from errSurplusRunning", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel1()
-			err := waitScaleSettled(ctx1, &observedHealthFake{}, taskMatch{serviceID: "s", generation: "op"}, 1, 0)
+			err := waitCountObservation(ctx1, &observedHealthFake{}, taskMatch{serviceID: "s", generation: "op"}, 1, 0)
 			if !errors.Is(err, errServiceHealthDeadline) || errors.Is(err, errSurplusRunning) {
-				t.Fatalf("waitScaleSettled unhealthy err = %v, want errServiceHealthDeadline", err)
+				t.Fatalf("waitCountObservation unhealthy err = %v, want errServiceHealthDeadline", err)
 			}
 
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
@@ -254,9 +254,9 @@ func TestRolloutProducersReturnFailureIdentities(t *testing.T) {
 					{ID: "t2", ServiceID: "s", ContainerID: "c2", State: "running", DesiredState: "shutdown", Slot: 2, Labels: map[string]string{"kedgr.operation": "op"}},
 				},
 			}}
-			err = waitScaleSettled(ctx2, surplus, taskMatch{serviceID: "s", generation: "op"}, 1, 0)
+			err = waitCountObservation(ctx2, surplus, taskMatch{serviceID: "s", generation: "op"}, 1, 0)
 			if !errors.Is(err, errSurplusRunning) || errors.Is(err, errServiceDrainDeadline) || errors.Is(err, errServiceHealthDeadline) {
-				t.Fatalf("waitScaleSettled surplus err = %v, want distinct errSurplusRunning", err)
+				t.Fatalf("waitCountObservation surplus err = %v, want distinct errSurplusRunning", err)
 			}
 		})
 	})
