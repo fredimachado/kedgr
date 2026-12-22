@@ -187,10 +187,10 @@ func applyUpdateIntent(ctx context.Context, e serviceMutator, i state.Intent, au
 			return beforeServiceMutation{err}
 		}
 		if sameTaskTemplate(i.Before, i.Desired) {
-			switch live.UpdateStatus.State {
-			case "paused":
+			switch classifyNative(live.UpdateStatus) {
+			case nativePaused:
 				return beforeServiceMutation{errScaleUpdatePaused}
-			case "rollback_paused":
+			case nativeRollbackPaused:
 				return beforeServiceMutation{errScaleRollbackPaused}
 			}
 		}
@@ -238,7 +238,9 @@ func inspectSettledUpdateTarget(ctx context.Context, e serviceMutator, i state.I
 		if live.ID != i.ServiceID || !sameSpec(live.Spec, i.Before) {
 			return engine.ServiceSnapshot{}, errServiceChangedBeforeUpdate
 		}
-		if live.UpdateStatus.State != "updating" && live.UpdateStatus.State != "rollback_started" {
+		switch classifyNative(live.UpdateStatus) {
+		case nativeUpdating, nativeRollingBack:
+		default:
 			return live, nil
 		}
 		waiting = true
@@ -729,7 +731,11 @@ func createRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 		return "", err
 	}
 	stopStartup()
-	deadline, err := waitHealthyTarget(ctx, e, taskMatch{serviceID: live.ID, generation: i.Generation}, targetForSpec(e, live.ID, i.Desired, replicas), budget, timing)
+	goal, err := rolloutGoal(taskMatch{serviceID: live.ID, generation: i.Generation}, i.Desired, nil, false)
+	if err != nil {
+		return "", withRole(err, i.Role)
+	}
+	deadline, err := newRolloutWatch(goal, budget, timing).wait(ctx, e)
 	if err != nil {
 		return "", withRole(err, i.Role)
 	}
@@ -783,27 +789,17 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 		return err
 	}
 	stopStartup()
-	deadline, err := waitHealthyTarget(ctx, e, taskMatch{serviceID: live.ID, generation: i.Generation}, targetForSpec(e, live.ID, i.Desired, replicas), budget, timing)
+	goal, err := rolloutGoal(taskMatch{serviceID: live.ID, generation: i.Generation}, i.Desired, i.Before, false)
 	if err != nil {
 		return withRole(err, i.Role)
 	}
-	if isGlobalSpec(i.Desired) {
-		verifyCtx, stop := withRolloutCutoff(ctx, deadline)
-		defer stop()
-		return j.MarkStep(verifyCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...)
+	deadline, err := newRolloutWatch(goal, budget, timing).wait(ctx, e)
+	if err != nil {
+		return withRole(err, i.Role)
 	}
-	// Add each duration separately so a long configured drain cannot overflow when the grace is added.
-	drainCtx, stopDrain := context.WithDeadline(ctx, time.Now().Add(timing.drain).Add(rolloutVerificationGrace))
-	defer stopDrain()
-	if !isGlobalSpec(i.Desired) && updateHasTasks(i.Before) {
-		if err = waitUpdate(drainCtx, e, i.Name, i.ServiceID); err != nil {
-			return err
-		}
-	}
-	if err = waitDrain(drainCtx, e, live.ID, i.Generation); err != nil {
-		return err
-	}
-	return j.MarkStep(drainCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...)
+	verifyCtx, stopVerification := withRolloutCutoff(ctx, deadline)
+	defer stopVerification()
+	return j.MarkStep(verifyCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...)
 }
 
 // globalComplete is the completion predicate for one fresh observation of a global service.

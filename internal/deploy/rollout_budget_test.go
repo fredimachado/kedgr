@@ -225,7 +225,7 @@ func (f *budgetEngine) InspectContainerHealth(ctx context.Context, id string) (s
 			}
 		}
 	}
-	if f.confirmSlow && id == "c-new-2" && time.Since(f.start) >= 19*time.Second && !f.confirmed {
+	if f.confirmSlow && id == "c-new-2" && time.Since(f.start) >= f.secondReady+rolloutMonitor && !f.confirmed {
 		if err := waitFakeUntil(ctx, f.start.Add(22*time.Second)); err != nil {
 			return "", err
 		}
@@ -429,7 +429,7 @@ func TestCreateRoleWritesVerifiedWithRenewedDeadline(t *testing.T) {
 			"new-1": fourReplicaProgress(healthSample{after: 160 * time.Second, slots: 4}),
 		}}
 		j := &verifiedDeadlineJournal{}
-		spec := json.RawMessage(`{"Name":"svc","TaskTemplate":{"ContainerSpec":{"Labels":{"kedgr.operation":"op"}}}}`)
+		spec := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":4}},"TaskTemplate":{"ContainerSpec":{"Labels":{"kedgr.operation":"op"}}}}`)
 		timing := rolloutTiming{window: time.Minute, cutoff: start.Add(time.Minute), hold: rolloutMonitor}
 		_, err := createRole(ctx, j, f, "op", state.Intent{Kind: "create", Role: "web", Name: "svc", Generation: "op", Desired: spec}, nil, 4, startBudget{}, timing)
 		synctest.Wait()

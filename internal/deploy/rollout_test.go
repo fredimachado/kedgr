@@ -204,7 +204,7 @@ func TestServiceSpecInheritsImageHealth(t *testing.T) {
 }
 
 func TestCreateRoleJournalsAndVerifiesHealthyGeneration(t *testing.T) {
-	desired := json.RawMessage(`{"Name":"svc","TaskTemplate":{"ContainerSpec":{"Image":"x","Labels":{"kedgr.operation":"op"}}}}`)
+	desired := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"x","Labels":{"kedgr.operation":"op"}}}}`)
 	m := &mutationFake{live: engine.ServiceSnapshot{ID: "id", Spec: desired}, tasks: []engine.ServiceTask{{ServiceID: "id", ContainerID: "container", State: "running", DesiredState: "running", Slot: 1, Labels: map[string]string{"kedgr.operation": "op"}}}}
 	j := &journalFake{}
 	id, err := createRole(context.Background(), j, m, "op", state.Intent{Kind: "create", Name: "svc", Generation: "op", Desired: desired}, nil, 1, startBudget{limit: 3}, rolloutTiming{})
@@ -238,8 +238,8 @@ func TestAdoptionRefusesAHostMount(t *testing.T) {
 }
 
 func TestUpdateRoleUsesCurrentVersion(t *testing.T) {
-	before := json.RawMessage(`{"Name":"svc","version":"old"}`)
-	desired := json.RawMessage(`{"Name":"svc","version":"new"}`)
+	before := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"old","Labels":{"kedgr.operation":"prev"}}}}`)
+	desired := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"new","Labels":{"kedgr.operation":"op"}}}}`)
 	m := &mutationFake{live: engine.ServiceSnapshot{ID: "id", Version: 9, Spec: before}, tasks: []engine.ServiceTask{{ServiceID: "id", ContainerID: "c", State: "running", DesiredState: "running", Slot: 1, Labels: map[string]string{"kedgr.operation": "op"}}}}
 	j := &journalFake{}
 	err := updateRole(context.Background(), j, m, "op", state.Intent{Kind: "update", Name: "svc", ServiceID: "id", Generation: "op", Before: before, Desired: desired}, nil, 1, startBudget{limit: 3}, rolloutTiming{})
@@ -952,7 +952,7 @@ func TestWaitHealthySucceedsAfterFailuresBelowTheLimit(t *testing.T) {
 }
 
 func TestCreateRoleStopsAtTheStartAttemptLimit(t *testing.T) {
-	desired := json.RawMessage(`{"Name":"svc","TaskTemplate":{"ContainerSpec":{"Image":"x","Labels":{"kedgr.operation":"op"}}}}`)
+	desired := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"x","Labels":{"kedgr.operation":"op"}}}}`)
 	m := &mutationFake{live: engine.ServiceSnapshot{ID: "id", Spec: desired}, tasks: onService("id", failedTask("t1", "failed", "op"), failedTask("t2", "failed", "op"))}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -964,8 +964,8 @@ func TestCreateRoleStopsAtTheStartAttemptLimit(t *testing.T) {
 }
 
 func TestUpdateRoleStopsAtTheStartAttemptLimit(t *testing.T) {
-	before := json.RawMessage(`{"Name":"svc","version":"old"}`)
-	desired := json.RawMessage(`{"Name":"svc","version":"new"}`)
+	before := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"old","Labels":{"kedgr.operation":"old"}}}}`)
+	desired := json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"new","Labels":{"kedgr.operation":"op"}}}}`)
 	m := &mutationFake{live: engine.ServiceSnapshot{ID: "id", Version: 9, Spec: before}, tasks: onService("id", failedTask("t1", "failed", "op"), runningTask("t0", "old"))}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
