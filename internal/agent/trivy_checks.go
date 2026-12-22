@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -57,58 +58,42 @@ func (w *Monitoring) vulnerabilityChecks(ctx context.Context) ([]monitor.Check, 
 				complete = complete && a.Complete
 				assessments = append(assessments, a)
 			}
+			slices.SortFunc(assessments, func(a, b trivy.Assessment) int { return strings.Compare(a.Workload.Kind, b.Workload.Kind) })
 			result := vulnerabilityResults(assessments)
-			taskReason := ""
-			if i := slices.IndexFunc(assessments, func(a trivy.Assessment) bool { return a.TaskReason != "" }); i >= 0 {
-				taskReason = assessments[i].TaskReason
-			}
 			if result.State != monitor.Unknown {
 				if !complete && prior.State == monitor.Critical && result.State == monitor.Warning {
-					result.State = monitor.Critical
-					result.Detail = trivyIncompleteDetail("previous assessment incident still open; "+result.Detail, taskReason, trivy.MaxDetailBytes)
+					return monitor.Result{State: monitor.Critical, Detail: vulnerabilityDetail("previous assessment incident still open; ", assessments)}
 				}
 				return result
 			}
 			if prior.State == monitor.Warning || prior.State == monitor.Critical {
-				return monitor.Result{State: prior.State, Detail: trivyIncompleteDetail(prior.Detail, taskReason, trivy.MaxDetailBytes)}
+				text := vulnerabilityNotesSuffix.ReplaceAllString(prior.Detail, "")
+				return monitor.Result{State: prior.State, Detail: joinVulnerabilityDetail("", []string{text}, vulnerabilityNotes(assessments))}
 			}
-			if taskReason != "" {
+			if slices.ContainsFunc(assessments, func(a trivy.Assessment) bool { return a.TaskReason != "" }) {
 				return result
 			}
-			return monitor.Result{State: monitor.Unknown, Detail: "coverage incomplete; awaiting scan"}
+			return monitor.Result{State: monitor.Unknown, Detail: vulnerabilityIncomplete + "; awaiting scan"}
 		}))
 	}
 	slices.SortFunc(out, func(a, b monitor.Check) int { return strings.Compare(a.Name(), b.Name()) })
 	return out, nil
 }
 
+// vulnerabilityResults combines the assessments of one workload, at most one per kind and in the order of their kinds.
 func vulnerabilityResults(assessments []trivy.Assessment) monitor.Result {
 	if len(assessments) == 0 {
 		return monitor.Result{State: monitor.Unknown}
 	}
-	if len(assessments) == 1 {
-		return vulnerabilityResult(assessments[0])
-	}
-	slices.SortFunc(assessments, func(a, b trivy.Assessment) int { return strings.Compare(a.Workload.Kind, b.Workload.Kind) })
-	result := monitor.Result{State: monitor.OK}
-	parts := make([]string, 0, len(assessments))
-	// Give each kind room so an earlier section cannot truncate the later finding.
-	limit := (trivy.MaxDetailBytes - 2*(len(assessments)-1)) / len(assessments)
+	result := monitor.Result{State: monitor.OK, Detail: vulnerabilityDetail("", assessments)}
 	for _, a := range assessments {
-		current := vulnerabilityResult(a)
-		switch {
-		case current.State == monitor.Critical,
-			current.State == monitor.Warning && result.State != monitor.Critical,
-			current.State == monitor.Unknown && result.State == monitor.OK:
-			result.State = current.State
+		switch state := a.Severity(); {
+		case state == monitor.Critical,
+			state == monitor.Warning && result.State != monitor.Critical,
+			state == monitor.Unknown && result.State == monitor.OK:
+			result.State = state
 		}
-		detail := a.Workload.Kind + ": " + current.Detail
-		if a.TaskReason != "" {
-			detail = trivyIncompleteDetail(detail, a.TaskReason, limit)
-		}
-		parts = append(parts, trivyBoundDetail(detail, limit))
 	}
-	result.Detail = strings.Join(parts, "; ")
 	return result
 }
 
@@ -135,46 +120,75 @@ func trivyCoverageComplete(cp trivy.Checkpoint) bool {
 	return true
 }
 
-func vulnerabilityResult(a trivy.Assessment) monitor.Result {
-	detail := trivy.Detail(a.Findings, !a.Complete)
-	if a.Retained != nil {
-		ids := make([]string, 0, len(a.Retained.ImageIDs))
-		for _, id := range a.Retained.ImageIDs {
-			ids = append(ids, trivyImagePrefix(id))
-		}
-		detail = "previous image " + strings.Join(ids, ", ") + " incident still open"
-		if len(a.PendingIDs) > 0 {
-			pending := make([]string, 0, len(a.PendingIDs))
-			for _, id := range a.PendingIDs {
-				pending = append(pending, trivyImagePrefix(id))
-			}
-			detail += "; replacement " + strings.Join(pending, ", ") + " awaiting scan"
-		}
-		detail += "; " + trivy.Detail(a.Findings, true)
+// A detail is the findings of each kind followed by generated notes. Findings can contain any text, including that of a
+// note, so the two stay apart until joinVulnerabilityDetail, and only the end of a stored detail is read back as notes.
+const vulnerabilityIncomplete = "coverage incomplete"
+
+var vulnerabilityNotesSuffix = regexp.MustCompile(`(; ((image|compose): )?` + vulnerabilityIncomplete +
+	`(; (` + trivy.TaskInventoryUnavailable + `|` + trivy.UnregisteredNode + `|` + trivy.RetirementUnconfirmed + `))?)+$`)
+
+func vulnerabilityDetail(prefix string, assessments []trivy.Assessment) string {
+	texts := make([]string, 0, len(assessments))
+	for _, a := range assessments {
+		texts = append(texts, vulnerabilityKind(a, assessments)+vulnerabilityText(a))
 	}
-	if a.TaskReason != "" {
-		detail = trivyIncompleteDetail(detail, a.TaskReason, trivy.MaxDetailBytes)
-	}
-	return monitor.Result{State: a.Severity(), Detail: trivyCheckDetail(detail)}
+	return joinVulnerabilityDetail(prefix, texts, vulnerabilityNotes(assessments))
 }
 
-// trivyIncompleteDetail bounds detail to limit and keeps the coverage note and reason, which truncation would otherwise cut.
-// detail can be a stored one that already holds the note or an earlier reason.
-func trivyIncompleteDetail(detail, reason string, limit int) string {
-	const note = "coverage incomplete"
-	for _, earlier := range []string{trivy.TaskInventoryUnavailable, trivy.UnregisteredNode, trivy.RetirementUnconfirmed} {
-		detail = strings.ReplaceAll(detail, "; "+earlier, "")
+func vulnerabilityText(a trivy.Assessment) string {
+	text := trivy.Detail(a.Findings, false)
+	if a.Retained == nil {
+		return text
 	}
-	detail = strings.TrimSuffix(detail, "; "+note)
-	suffix := ""
-	if reason != "" {
-		suffix = "; " + reason
+	retained := "previous image " + trivyImagePrefixes(a.Retained.ImageIDs) + " incident still open; "
+	if len(a.PendingIDs) > 0 {
+		retained += "replacement " + trivyImagePrefixes(a.PendingIDs) + " awaiting scan; "
 	}
-	if bounded := trivyBoundDetail(detail, limit-len(suffix)); strings.Contains(bounded, note) {
-		return bounded + suffix
+	return retained + text
+}
+
+// vulnerabilityNotes names each incomplete assessment and its reason. Without any assessment, coverage is incomplete.
+func vulnerabilityNotes(assessments []trivy.Assessment) string {
+	notes := ""
+	for _, a := range assessments {
+		if a.Complete && a.Retained == nil && a.TaskReason == "" {
+			continue
+		}
+		notes += "; " + vulnerabilityKind(a, assessments) + vulnerabilityIncomplete
+		if a.TaskReason != "" {
+			notes += "; " + a.TaskReason
+		}
 	}
-	suffix = "; " + note + suffix
-	return trivyBoundDetail(detail, limit-len(suffix)) + suffix
+	if len(assessments) == 0 {
+		return "; " + vulnerabilityIncomplete
+	}
+	return notes
+}
+
+// vulnerabilityKind labels a's part of a detail that covers several kinds.
+func vulnerabilityKind(a trivy.Assessment, assessments []trivy.Assessment) string {
+	if len(assessments) == 1 {
+		return ""
+	}
+	return a.Workload.Kind + ": "
+}
+
+// joinVulnerabilityDetail shortens only texts, each to an equal share, so that neither a note nor a later kind is cut off.
+func joinVulnerabilityDetail(prefix string, texts []string, notes string) string {
+	limit := (trivy.MaxDetailBytes - len(prefix) - len(notes) - 2*(len(texts)-1)) / len(texts)
+	bounded := make([]string, 0, len(texts))
+	for _, text := range texts {
+		bounded = append(bounded, trivyBoundDetail(text, limit))
+	}
+	return prefix + strings.Join(bounded, "; ") + notes
+}
+
+func trivyImagePrefixes(ids []string) string {
+	prefixes := make([]string, 0, len(ids))
+	for _, id := range ids {
+		prefixes = append(prefixes, trivyImagePrefix(id))
+	}
+	return strings.Join(prefixes, ", ")
 }
 
 func trivyImagePrefix(id string) string {
@@ -185,12 +199,9 @@ func trivyImagePrefix(id string) string {
 	return hex[:12]
 }
 
-func trivyCheckDetail(detail string) string {
-	return trivyBoundDetail(detail, trivy.MaxDetailBytes)
-}
-
+// trivyBoundDetail ends a shortened detail in "...", so the cut cannot leave text that reads as a generated note.
 func trivyBoundDetail(detail string, limit int) string {
-	detail = cleanText(detail, limit)
+	detail = cleanText(detail, len(detail))
 	if len(detail) <= limit {
 		return detail
 	}

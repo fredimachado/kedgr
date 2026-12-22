@@ -2797,6 +2797,9 @@ func TestMergeRetirementObservation(t *testing.T) {
 		}},
 		{"coverage gap", func(ev *Evidence) { ev.Gaps = []Gap{{Workload: w, Reason: "service inspection failed"}} }},
 		{"incomplete ownership", func(ev *Evidence) { ev.OwnershipComplete = false }},
+		{"newer failed scan", func(ev *Evidence) {
+			ev.Servers[0].Report = makeReport("alpha", "node-a", slot.Add(2*time.Minute), slot.Add(3*time.Minute), slot.Add(24*time.Hour), Failed, "database", nil)
+		}},
 	}
 	for _, tc := range []struct {
 		name       string

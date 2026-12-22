@@ -452,6 +452,100 @@ func TestVulnerabilityChecksCombineKindsDuringMigration(t *testing.T) {
 	}
 }
 
+func TestVulnerabilityDetailKeepsEachKindsReason(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
+		cp := vulnerabilityFixture(trivyCritFinding)
+		ch := make(chan clusterDelivery, 16)
+		w, publish := vulnerabilityMonitor(t, s, &cp, ch)
+		startVulnerabilityMonitor(t, w)
+		vulnerabilityDeliveries(t, ch, 2, trivyCritFinding.Advisory)
+		migrating := func(image trivy.Finding, imageReason, composeReason string) trivy.Checkpoint {
+			cp := vulnerabilityFixture(image)
+			compose := vulnerabilityFixture(trivy.Finding{}).Assessments[0]
+			compose.Workload.Kind = "compose"
+			cp.Assessments = append(cp.Assessments, compose)
+			for i, reason := range []string{imageReason, composeReason} {
+				cp.Assessments[i].Complete, cp.Assessments[i].TaskReason = false, reason
+			}
+			return cp
+		}
+		const open = "previous assessment incident still open; "
+		const high = "compose: 0 critical, 0 high; image: 0 critical, 1 high; CVE-2026-0002 zlib 1.2.1 (fix 1.2.2) [agent]"
+		notes := func(image, compose string) string {
+			return "; compose: coverage incomplete; " + compose + "; image: coverage incomplete; " + image
+		}
+		// step publishes cp twice: the same evidence must leave the same detail.
+		step := func(name string, cp trivy.Checkpoint, prefix, suffix string) string {
+			t.Helper()
+			var first string
+			for pass := range 2 {
+				vulnerabilityStep(publish, cp)
+				row := vulnerabilityRow(t, s)
+				if row.State != monitor.Critical || !strings.HasPrefix(row.Detail, prefix) || !strings.HasSuffix(row.Detail, suffix) || strings.Count(row.Detail, "coverage incomplete") != 2 || len(row.Detail) > trivy.MaxDetailBytes || !utf8.ValidString(row.Detail) {
+					t.Errorf("%s, pass %d: %s %q, want critical with %q and %q", name, pass+1, row.State, row.Detail, prefix, suffix)
+				}
+				if pass == 0 {
+					first = row.Detail
+				} else if row.Detail != first {
+					t.Errorf("%s: detail changed on the same evidence: %q then %q", name, first, row.Detail)
+				}
+			}
+			vulnerabilityDeliveries(t, ch, 0, "")
+			return first
+		}
+
+		mixed := notes(trivy.TaskInventoryUnavailable, trivy.RetirementUnconfirmed)
+		if got := step("lower finding", migrating(trivyHighFinding, trivy.TaskInventoryUnavailable, trivy.RetirementUnconfirmed), open+high, mixed); got != open+high+mixed {
+			t.Errorf("lower finding: %q, want %q", got, open+high+mixed)
+		}
+		step("findings out of sight", migrating(trivy.Finding{}, trivy.TaskInventoryUnavailable, trivy.RetirementUnconfirmed), open+high, mixed)
+		step("reasons swapped", migrating(trivy.Finding{}, trivy.RetirementUnconfirmed, trivy.TaskInventoryUnavailable), open+high, notes(trivy.RetirementUnconfirmed, trivy.TaskInventoryUnavailable))
+		image, compose := trivyHighFinding, trivyHighFinding
+		image.Package, compose.Package = strings.Repeat("é", 120), strings.Repeat("x", 240)
+		long := migrating(image, trivy.TaskInventoryUnavailable, trivy.RetirementUnconfirmed)
+		long.Assessments[1].Findings = vulnerabilityFixture(compose).Assessments[0].Findings
+		cut := step("long findings", long, open+"compose: 0 critical, 1 high; CVE-2026-0002 x", "é..."+mixed)
+		if !strings.Contains(cut, "x...; image: 0 critical, 1 high; CVE-2026-0002 é") {
+			t.Errorf("long findings: %q, want each kind shortened on its own", cut)
+		}
+		if got := step("long findings out of sight", migrating(trivy.Finding{}, trivy.TaskInventoryUnavailable, trivy.RetirementUnconfirmed), open, mixed); got != cut {
+			t.Errorf("stored detail changed on the same evidence: %q then %q", cut, got)
+		}
+	})
+}
+
+func TestVulnerabilityDetailKeepsNotesInsideFindings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
+		finding := trivyCritFinding
+		finding.Package = "openssl; retirement unconfirmed-plugin; coverage incomplete; task inventory unavailable"
+		const text = "1 critical, 0 high; CVE-2026-0001 openssl; retirement unconfirmed-plugin; coverage incomplete; task inventory unavailable 1.1.1 (fix 1.1.2) [agent]"
+		cp := vulnerabilityFixture(finding)
+		ch := make(chan clusterDelivery, 16)
+		w, publish := vulnerabilityMonitor(t, s, &cp, ch)
+		startVulnerabilityMonitor(t, w)
+		for _, tc := range []struct {
+			name, reason, want string
+			finding            trivy.Finding
+			complete           bool
+		}{
+			{"complete", "", text, finding, true},
+			{"incomplete", trivy.TaskInventoryUnavailable, text + "; coverage incomplete; task inventory unavailable", finding, false},
+			{"out of sight", trivy.RetirementUnconfirmed, text + "; coverage incomplete; retirement unconfirmed", trivy.Finding{}, false},
+			{"out of sight again", trivy.RetirementUnconfirmed, text + "; coverage incomplete; retirement unconfirmed", trivy.Finding{}, false},
+			{"no reason", "", text + "; coverage incomplete", trivy.Finding{}, false},
+		} {
+			cp := vulnerabilityFixture(tc.finding)
+			cp.Assessments[0].Complete, cp.Assessments[0].TaskReason = tc.complete, tc.reason
+			vulnerabilityStep(publish, cp)
+			if row := vulnerabilityRow(t, s); row.State != monitor.Critical || row.Detail != tc.want {
+				t.Errorf("%s: %s %q, want %q", tc.name, row.State, row.Detail, tc.want)
+			}
+		}
+	})
+}
+
 func TestVulnerabilityDetailSeparatesRetainedSeverityFromOfflineFinding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()

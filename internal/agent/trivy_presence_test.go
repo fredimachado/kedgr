@@ -214,6 +214,19 @@ func TestRetirementRequiresEveryHistoricalOwner(t *testing.T) {
 	}
 }
 
+func TestComposeRetirementIgnoresOtherContainers(t *testing.T) {
+	for name, labels := range map[string]map[string]string{
+		"another role of the project": {"com.docker.compose.project": "custom-project", "com.docker.compose.service": "worker"},
+		"the role of another project": {"com.docker.compose.project": "other-project", "com.docker.compose.service": "web"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _, local, w, _ := retirementTestHost(t, true)
+			local.containers = []engine.InventoryContainer{{ID: "container1", State: "running", ImageID: trivyImgB, Labels: labels}}
+			assertRetirement(t, h, w, true)
+		})
+	}
+}
+
 func TestBoundServiceWithoutCurrentTasksKeepsOwnership(t *testing.T) {
 	for _, scanned := range []bool{false, true} {
 		t.Run(fmt.Sprintf("running_pair_%t", scanned), func(t *testing.T) {
