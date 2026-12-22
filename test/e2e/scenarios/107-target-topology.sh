@@ -7,6 +7,8 @@
 # - full kedgr setup -e across all four servers with every step reporting ok;
 # - kedgr ingress apply (every_server + tier=api) and kedgr deploy placing postgres on pg, redis on redis, api on api1
 #   and api2, and one connector on each API box;
+# - stopping only the kedgr node on api1: ingress status still answers, counts one confirmed connector of two and names
+#   the role whose health it could not check;
 # - stopping api1 while api2's connector and target service stay reachable and waiting for the server:api1 critical
 #   webhook alert;
 # - starting api1 for the recovered alert, draining and activating api2;
@@ -538,7 +540,66 @@ expect_eq "fakecloudflare routes $api_host to $api_svc" "http://$api_svc:80" "$t
 expect_eq "fakecloudflare holds proxied CNAME for $api_host" 1 \
   "$(jq --arg host "$api_host" '[.records["example.com"][] | select(.type == "CNAME" and .name == $host and .proxied == true)] | length' <<<"$cf_state")"
 
-# Step 7: stop api1; verify api2's connector and target service still answer and wait for server:api1 critical alert.
+# cluster_alerts_matching STATE TEXT [CHECK]: whether the cluster webhook got an alert of CHECK, server:api1 by default.
+cluster_alerts_matching() {
+  local want_state=$1 want_text=$2 want_name=${3:-server:api1}
+  hook_requests | jq -e --arg path "$cluster_hook_path" --arg st "$want_state" --arg txt "$want_text" --arg name "$want_name" '
+    any(.[]; .method == "POST" and .path == $path and
+      ((.body | fromjson) | .kind == "check" and .name == $name and .state == $st and (.text | contains($txt))))' >/dev/null
+}
+# server_node_is NAME STATE: whether kedgr server list shows the kedgr node of the server NAME in STATE.
+server_node_is() {
+  local servers
+  servers=$(cli server list --json </dev/null) || return 1
+  jq -e --arg name "$1" --arg state "$2" 'any(.[]; .name == $name and .node == $state)' <<<"$servers" >/dev/null
+}
+
+# Step 7: stop only the kedgr node on api1. Its connector keeps running, and the agent cannot read its health.
+unchecked_line="role connector: the health of some connector replicas could not be checked"
+connectors_confirmed() {
+  local status
+  status=$(cli ingress status --json </dev/null) || return 1
+  jq -e '[.connector[] | [.running, .desired]] == [[2, 2]] and ((.problems // []) == [])' <<<"$status" >/dev/null
+}
+wait_for "two confirmed connectors" connectors_confirmed ||
+  die "ingress status does not confirm both connectors: $(cli ingress status --json </dev/null 2>&1)"
+status_before=$(cli ingress status --json </dev/null) || die "ingress status --json failed before stopping the node on api1"
+hook_reset || die "cannot reset fake webhook before stopping the node on api1"
+inside "$api1_box" systemctl stop kedgr-node.service </dev/null || die "cannot stop the kedgr node on api1"
+# Nothing here ends the scenario before the node runs again.
+wait_long "unreachable kedgr node on api1" 4 server_node_is api1 unreachable && node_down=yes || node_down=no
+status_text=$(cli ingress status </dev/null 2>&1); text_code=$?
+status_json=$(cli ingress status --json </dev/null); json_code=$?
+api1_connectors=$(complete_listing inside "$api1_box" docker ps -q --filter "label=com.docker.swarm.service.name=$PROJECT-$ENVN-ingress-connector" --filter "status=running")
+inside "$api1_box" systemctl start kedgr-node.service </dev/null || die "cannot start the kedgr node on api1"
+
+expect_eq "server list shows api1 as unreachable without its kedgr node" yes "$node_down"
+expect_eq "the connector on api1 keeps running without the kedgr node" 1 "$(grep -c . <<<"$api1_connectors")"
+expect_code "ingress status succeeds while api1 cannot be read" 0 "$text_code" "$status_text"
+expect_contains "ingress status names the role with an unchecked connector" "$status_text" "  - $unchecked_line"
+expect_code "ingress status --json succeeds while api1 cannot be read" 0 "$json_code" "$status_json"
+expect_eq "ingress status --json counts one confirmed connector and names the role once" "[[[1,2]],[\"$unchecked_line\"]]" \
+  "$(jq -c '[[.connector[] | [.running, .desired]], .problems]' <<<"$status_json")"
+expect_eq "ingress status keeps the tunnel and the routes" "$(jq -cS '[.tunnel, .cloudflare, .routes]' <<<"$status_before")" \
+  "$(jq -cS '[.tunnel, .cloudflare, .routes]' <<<"$status_json")"
+
+wait_long "current kedgr node on api1" 4 server_node_is api1 current || die "the kedgr node on api1 did not come back"
+if wait_for "two confirmed connectors after the node is back" connectors_confirmed; then
+  pass "ingress status confirms both connectors again and names no problem"
+else
+  fail "ingress status confirms both connectors again and names no problem" "$(cli ingress status --json </dev/null 2>&1)"
+fi
+# The interruption can be long enough for the server check to alert. The next steps wait for the same alerts, so these
+# must be over before the webhook is reset.
+api1_check_ok() {
+  local checks
+  checks=$(cli checks --cluster --json </dev/null) || return 1
+  jq -e 'any(.[]; .name == "server:api1" and .state == "ok")' <<<"$checks" >/dev/null || return 1
+  ! cluster_alerts_matching critical "server:api1" || cluster_alerts_matching ok "server:api1 recovered"
+}
+wait_long "ok server:api1 check" 8 api1_check_ok || die "the server:api1 check did not become ok after the node came back"
+
+# Step 8: stop api1; verify api2's connector and target service still answer and wait for server:api1 critical alert.
 hook_reset || die "cannot reset fake webhook before stopping api1"
 close_forward "$api1_box" || die "could not close forward for api1"
 bash "$fixture" stop "$api1_box" >/dev/null || die "could not stop fakeserver api1"
@@ -568,20 +629,13 @@ else
   fail "ingress target $target_url answers HTTP 200 from api2 connector while api1 is stopped" "probe failed"
 fi
 
-# cluster_alerts_matching STATE TEXT [CHECK]: whether the cluster webhook got an alert of CHECK, server:api1 by default.
-cluster_alerts_matching() {
-  local want_state=$1 want_text=$2 want_name=${3:-server:api1}
-  hook_requests | jq -e --arg path "$cluster_hook_path" --arg st "$want_state" --arg txt "$want_text" --arg name "$want_name" '
-    any(.[]; .method == "POST" and .path == $path and
-      ((.body | fromjson) | .kind == "check" and .name == $name and .state == $st and (.text | contains($txt))))' >/dev/null
-}
 if wait_long "server:api1 critical webhook alert" 8 cluster_alerts_matching critical "server:api1: server api1 is unreachable"; then
   pass "received server:api1 critical alert in fake webhook"
 else
   fail "received server:api1 critical alert in fake webhook" "$(hook_requests)"
 fi
 
-# Step 8: start api1 -> recovered alert; drain api2 -> waits for readiness, exit 0; activate api2 -> ok.
+# Step 9: start api1 -> recovered alert; drain api2 -> waits for readiness, exit 0; activate api2 -> ok.
 bash "$fixture" start "$api1_box" >/dev/null || die "could not start fakeserver api1"
 if ! inside "$api1_box" systemctl is-active --quiet docker </dev/null; then
   inside "$api1_box" systemctl start docker </dev/null || die "could not start docker on api1"
@@ -615,7 +669,7 @@ srv_json=$(cli server list --json </dev/null) || die "server list failed after a
 expect_eq "server list reports api2 active" active \
   "$(jq -r '.[] | select(.name == "api2") | .availability // empty' <<<"$srv_json")"
 
-# Step 9: stop only the kedgr node on redis. The agent cannot read that server, and Redis keeps running on it.
+# Step 10: stop only the kedgr node on redis. The agent cannot read that server, and Redis keeps running on it.
 ps_json=$(cli ps --json </dev/null) || die "ps --json failed before stopping the node on redis"
 # compose_check_name APP: PROJECT/SERVICE of the one service of the Compose app, as its checks are named.
 compose_check_name() {
@@ -705,12 +759,7 @@ fi
 expect_eq "no alert names the Redis app while its server cannot be read" 0 "$(redis_app_alerts)"
 
 inside "$redis_box" systemctl start kedgr-node.service </dev/null || die "cannot start the kedgr node on redis"
-redis_node_current() {
-  local servers
-  servers=$(cli server list --json </dev/null) || return 1
-  jq -e 'any(.[]; .name == "redis" and .node == "current")' <<<"$servers" >/dev/null
-}
-wait_long "current kedgr node on redis" 4 redis_node_current || die "the kedgr node on redis did not come back"
+wait_long "current kedgr node on redis" 4 server_node_is redis current || die "the kedgr node on redis did not come back"
 if wait_long "server:redis recovered webhook alert" 8 cluster_alerts_matching ok "server:redis recovered" server:redis; then
   pass "received server:redis recovered alert in fake webhook"
 else
@@ -724,7 +773,7 @@ else
 fi
 expect_eq "no alert named the Redis app" 0 "$(redis_app_alerts)"
 
-# Step 10: kedgr server drain pg -> refused with "pg is the agent's server".
+# Step 11: kedgr server drain pg -> refused with "pg is the agent's server".
 out=$("$BIN" server drain pg -e "$ENVN" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
 printf '%s\n' "$out" >"$LOG/topology-drain-pg.out"
 expect_code "kedgr server drain pg is refused" 1 "$code" "$out"
