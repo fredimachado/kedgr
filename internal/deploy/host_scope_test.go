@@ -48,7 +48,7 @@ type listedFinal struct {
 }
 
 func (l *listedFinal) CreateService(ctx context.Context, spec json.RawMessage, auth *engine.RegistryAuth) (string, error) {
-	l.listsBeforeRollout = l.scopeList.count()
+	l.listsBeforeRollout = l.count()
 	return l.finalCheckEngine.CreateService(ctx, spec, auth)
 }
 
