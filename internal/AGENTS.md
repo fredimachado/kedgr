@@ -41,6 +41,9 @@
   identifiers appear in state, status and diagnostics.
   `TestCloudflareInstallRejectsSecretInMetadataFields` checks the Cloudflare
   credential install.
+- Do not edit a finished message. Keep its parts apart, then join and shorten
+  them once, at the end. Finding or removing a note inside finished text also
+  matches the same words in outside data (#771).
 
 ## Input and output
 
@@ -106,3 +109,13 @@
 - A container counts as healthy only when one inspect shows
   `State.Running` and `State.Health.Status` "healthy". Docker keeps the last
   probe status on a stopped container.
+- Check a rule about what Swarm reports on a real daemon before it goes into
+  a plan or a test, because tests written from the same reading agree with a
+  wrong rule. State names mislead: on Engine 29.7.2 a `shutdown` task can have
+  no node, a `rejected` task can still have a running container, and an
+  `orphaned` task can stay listed beside its healthy replacement through
+  several deploys (#771).
+- When one unclear row makes a whole answer unknown, ask how long an ordinary
+  operation can leave that row there. Unknown is safe for a cleanup decision,
+  but it also hides everything else in the answer. Judge a row that can stay
+  for days by itself (#771).

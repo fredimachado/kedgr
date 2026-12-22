@@ -25,6 +25,15 @@
   CI runs `internal/deploy` as two halves, so its budget is per half. One half is
   `go test -race -count=1 -timeout 600s -run '^Test[A-I]' ./internal/deploy`;
   the other takes `-skip` in place of `-run`. Profile before raising that limit.
+- Give a local race check CI's `-timeout 600s` and list every package that
+  took more than 300 s. A longer local limit hides a failure that CI then
+  reports (#768).
+- Before asking for more race time, measure the package on the base and on
+  the branch. Many small tests can add up without a single slow one: #768
+  added about 25% to `internal/deploy`, and its slowest test took 18 s.
+- `internal/agent` is the next package near the race budget: it took between
+  224 s and 324 s in three CI runs on 2026-12-22. If it grows, profile it or
+  split it the way `internal/deploy` is split.
 - Register SQLite hooks once per process and remove fixture subscriptions
   during cleanup. The pinned driver installs every registered function on
   every new connection, so repeated registrations slow store opens.
@@ -148,6 +157,10 @@
   fail on Linux.
 - Run tests of Linux server shell fragments only on Linux. For example,
   macOS BSD `stat` lacks `-c`. See `TestProbeCopiesBoundedLocaltime`.
+- Let a guard test check references and declarations, as
+  `TestObservationProducerOwnership` does, and leave the rest to types and
+  behavior tests. A guard that tries to prove by analysis that nothing can
+  bypass it meets a new way around in every review round (#762).
 
 ## Shell and CI checks
 
