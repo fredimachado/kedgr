@@ -52,7 +52,7 @@ PY
   ids=$(preseal_ids) || die "cannot list replicas after retry"
   printf '  info pre-seal retry: exit=%s completed=%s done=%s starts-before=%s starts-after=%s\n' "$code" "$(jq .completed <<<"$state")" "$(jq -r '.apps[] | select(.name == "web") | .done' <<<"$state")" "$(jq length <<<"$before_audit")" "$(jq length <<<"$after_audit")"
   [ "$code" -eq 1 ] || die "paused done image migration retry exited $code, want refusal"
-  step_detail paused-retry complete | grep -Fx 'the app is running' >/dev/null || die "paused retry did not report exact refusal: $(step_detail paused-retry complete)"
+  step_detail paused-retry complete | grep -Fx 'agent returned HTTP 409: the app is running' >/dev/null || die "paused retry did not report exact refusal: $(step_detail paused-retry complete)"
   [ "$before_mark" = "$after_mark" ] || die "paused retry changed the done/restarted mark"
   [ "$ids" = "$preseal_before" ] || die "paused retry changed running container identities"
   [ "$before_audit" = "$after_audit" ] || die "paused retry admitted a new handoff start"
