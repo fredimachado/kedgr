@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"time"
@@ -272,6 +273,182 @@ func activeTasks(tasks []engine.ServiceTask, id string) int {
 		}
 	}
 	return active
+}
+
+type pollHealthProvider interface {
+	pollHealth(ctx context.Context) ([]engine.Node, TaskHealthReader, error)
+}
+
+func readRollout(ctx context.Context, e convergenceReader, goal serviceGoal) (rolloutSnapshot, error) {
+	snap := rolloutSnapshot{
+		started: time.Now(),
+		facts:   taskEvidence{presence: presenceUnknown},
+	}
+	if err := validateGoal(goal); err != nil {
+		return snap, err
+	}
+	if e == nil {
+		return snap, errServiceStatusUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return snap, err
+	}
+
+	id := goal.candidate.service()
+	live, err := e.InspectService(ctx, id)
+	if cerr := ctx.Err(); cerr != nil {
+		return snap, cerr
+	}
+	if serviceMissing(err) {
+		return snap, errServiceIdentityChanged
+	}
+	if err != nil {
+		return snap, errServiceStatusUnavailable
+	}
+	if live.ID == "" || live.ID != id {
+		return snap, errServiceIdentityChanged
+	}
+	if _, desiredErr := snapshotDesiredTasks(live); errors.Is(desiredErr, errUnsupportedServiceMode) {
+		return snap, errUnsupportedServiceMode
+	}
+	if !matchesStoredSpec(goal.spec, live.Spec) {
+		return snap, errVerifiedServiceChanged
+	}
+	snap.service = live
+
+	tasks, err := e.ServiceTasks(ctx, id)
+	if cerr := ctx.Err(); cerr != nil {
+		return snap, cerr
+	}
+	if err != nil {
+		return snap, errServiceStatusUnavailable
+	}
+	snap.tasks = tasks
+	snap.facts = listedTasks(tasks, goal.candidate)
+	return snap, nil
+}
+
+func needsHealthProbe(tasks []engine.ServiceTask, match candidate, global bool) bool {
+	for _, t := range tasks {
+		if !match.matches(t) {
+			continue
+		}
+		if t.DesiredState != "running" || t.State != "running" || t.ContainerID == "" {
+			continue
+		}
+		if global {
+			if t.NodeID != "" {
+				return true
+			}
+		} else if t.Slot != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// collectReadyTasks evaluates TaskReady over tasks for match, counting distinct nonzero slots for replicated services
+// and distinct nonempty node IDs for global services, probing each task ID at most once.
+func collectReadyTasks(
+	ctx context.Context, health TaskHealthReader, tasks []engine.ServiceTask,
+	match candidate, global bool, uptime time.Duration, now time.Time,
+) (int, time.Time) {
+	var (
+		slots     map[uint64]bool
+		nodes     map[string]bool
+		seenTasks map[string]bool
+		next      time.Time
+	)
+	if global {
+		nodes = make(map[string]bool)
+	} else {
+		slots = make(map[uint64]bool)
+	}
+	for _, t := range tasks {
+		if !match.matches(t) {
+			continue
+		}
+		if t.ID != "" {
+			if seenTasks[t.ID] {
+				continue
+			}
+			if seenTasks == nil {
+				seenTasks = make(map[string]bool)
+			}
+			seenTasks[t.ID] = true
+		}
+		ready, eligible, err := TaskReady(ctx, health, t, global, uptime, now)
+		if ctx.Err() != nil {
+			return 0, time.Time{}
+		}
+		if err != nil {
+			continue
+		}
+		if ready {
+			if global {
+				nodes[t.NodeID] = true
+			} else {
+				slots[t.Slot] = true
+			}
+		} else if !eligible.IsZero() && (next.IsZero() || eligible.Before(next)) {
+			next = eligible
+		}
+	}
+	if global {
+		return len(nodes), next
+	}
+	return len(slots), next
+}
+
+func inspectTasks(ctx context.Context, e convergenceReader, goal serviceGoal, snap *rolloutSnapshot, uptime time.Duration) error {
+	if snap == nil || e == nil {
+		return errServiceStatusUnavailable
+	}
+	if err := validateGoal(goal); err != nil {
+		return err
+	}
+	if uptime < 0 {
+		return errUnsupportedServiceMode
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if snap.facts.presence == presenceUnknown {
+		return errServiceStatusUnavailable
+	}
+
+	_, global := goal.mode.(globalGoal)
+	var (
+		nodes  []engine.Node
+		health TaskHealthReader = e
+		err    error
+	)
+	if global || (uptime == 0 && needsHealthProbe(snap.tasks, goal.candidate, global)) {
+		if provider, ok := e.(pollHealthProvider); ok {
+			nodes, health, err = provider.pollHealth(ctx)
+		} else if lister, ok := e.(nodeLister); ok {
+			nodes, err = lister.Nodes(ctx)
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if err != nil {
+			return errServiceStatusUnavailable
+		}
+		snap.nodes = nodes
+	}
+
+	now := snap.started
+	if now.IsZero() {
+		now = time.Now()
+	}
+	ready, next := collectReadyTasks(ctx, health, snap.tasks, goal.candidate, global, uptime, now)
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	snap.facts.ready = ready
+	snap.facts.next = next
+	return nil
 }
 
 func listedTasks(tasks []engine.ServiceTask, match candidate) taskEvidence {

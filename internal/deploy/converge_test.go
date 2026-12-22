@@ -1,16 +1,27 @@
 package deploy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/engine"
+	"kedgr/internal/nodeproto"
+	"kedgr/internal/reason"
 )
 
 // Compile-time check that rolloutEngine satisfies convergenceReader and closed variants stay wired.
@@ -1384,4 +1395,1132 @@ func TestConvergeReportsTaskPresence(t *testing.T) {
 	if pred.matches(wrongImg) {
 		t.Fatal("predecessorImage matched wrong image")
 	}
+
+	t.Run("unavailable listing reports presenceUnknown", func(t *testing.T) {
+		rep1 := convergeReplicatedSpec("svc", 1, "op-new")
+		goal, err := observedGoal(match, rep1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := &pollReader{
+			expectedID: "svc-1",
+			polls: []pollFixture{{
+				service:  engine.ServiceSnapshot{ID: "svc-1", Spec: rep1},
+				tasksErr: errors.New("manager task list timeout"),
+			}},
+		}
+		snap, err := readRollout(context.Background(), f, goal)
+		if !errors.Is(err, errServiceStatusUnavailable) {
+			t.Fatalf("readRollout err = %v, want errServiceStatusUnavailable", err)
+		}
+		if snap.facts.presence != presenceUnknown {
+			t.Fatalf("unavailable listing presence = %v, want presenceUnknown (%v)", snap.facts.presence, presenceUnknown)
+		}
+		assertConvergence(t, assessRollout(goal, snap), progressing{missing: missingObservation})
+	})
+}
+
+type pollFixture struct {
+	service engine.ServiceSnapshot
+	tasks   []engine.ServiceTask
+	nodes   []engine.Node
+	health  map[string]string
+
+	inspectErr error
+	tasksErr   error
+	nodesErr   error
+	healthErr  error
+}
+
+type pollReader struct {
+	expectedID string
+	polls      []pollFixture
+	index      int
+	inspected  []string
+	listed     []string
+	nodeReads  int
+	healthIDs  []string
+}
+
+func (f *pollReader) current() pollFixture {
+	if len(f.polls) == 0 {
+		return pollFixture{}
+	}
+	i := f.index
+	if i >= len(f.polls) {
+		i = len(f.polls) - 1
+	}
+	return f.polls[i]
+}
+
+func (f *pollReader) InspectService(_ context.Context, ref string) (engine.ServiceSnapshot, error) {
+	f.inspected = append(f.inspected, ref)
+	if f.expectedID != "" && ref != f.expectedID {
+		return engine.ServiceSnapshot{}, &engine.StatusError{Code: 404}
+	}
+	p := f.current()
+	if p.inspectErr != nil {
+		return engine.ServiceSnapshot{}, p.inspectErr
+	}
+	snap := p.service
+	snap.Spec = append(json.RawMessage(nil), p.service.Spec...)
+	if p.service.ServiceStatus != nil {
+		st := *p.service.ServiceStatus
+		snap.ServiceStatus = &st
+	}
+	return snap, nil
+}
+
+func (f *pollReader) ServiceTasks(_ context.Context, id string) ([]engine.ServiceTask, error) {
+	f.listed = append(f.listed, id)
+	if f.expectedID != "" && id != f.expectedID {
+		return nil, &engine.StatusError{Code: 404}
+	}
+	p := f.current()
+	if p.tasksErr != nil {
+		return nil, p.tasksErr
+	}
+	out := make([]engine.ServiceTask, len(p.tasks))
+	for i, task := range p.tasks {
+		task.Labels = maps.Clone(task.Labels)
+		task.Spec = append(json.RawMessage(nil), task.Spec...)
+		out[i] = task
+	}
+	return out, nil
+}
+
+func (f *pollReader) Nodes(_ context.Context) ([]engine.Node, error) {
+	f.nodeReads++
+	p := f.current()
+	if p.nodesErr != nil {
+		return nil, p.nodesErr
+	}
+	out := make([]engine.Node, len(p.nodes))
+	for i, n := range p.nodes {
+		n.Labels = maps.Clone(n.Labels)
+		out[i] = n
+	}
+	return out, nil
+}
+
+func (f *pollReader) TaskHealth(_ context.Context, t engine.ServiceTask) (string, error) {
+	f.healthIDs = append(f.healthIDs, t.ContainerID)
+	if f.expectedID != "" && t.ServiceID != f.expectedID {
+		return "", errors.New("unexpected foreign service health probe")
+	}
+	p := f.current()
+	if p.healthErr != nil {
+		return "", p.healthErr
+	}
+	return p.health[t.ContainerID], nil
+}
+
+var (
+	_ convergenceReader = (*pollReader)(nil)
+	_ nodeLister        = (*pollReader)(nil)
+)
+
+type latePollReader struct {
+	*pollReader
+	onInspect func()
+	onTasks   func()
+}
+
+func (l *latePollReader) InspectService(ctx context.Context, ref string) (engine.ServiceSnapshot, error) {
+	snap, err := l.pollReader.InspectService(ctx, ref)
+	if l.onInspect != nil {
+		l.onInspect()
+	}
+	return snap, err
+}
+
+func (l *latePollReader) ServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
+	tasks, err := l.pollReader.ServiceTasks(ctx, id)
+	if l.onTasks != nil {
+		l.onTasks()
+	}
+	return tasks, err
+}
+
+func TestConvergeReadsOneSnapshot(t *testing.T) {
+	rep2 := convergeReplicatedSpec("svc", 2, "op-new")
+	beforeRep2 := convergeReplicatedSpec("svc", 2, "op-old")
+	glob := convergeGlobalSpec("connector", "op-new")
+	beforeGlob := convergeGlobalSpec("connector", "op-old")
+	match := taskMatch{serviceID: "svc-1", generation: "op-new"}
+	gMatch := taskMatch{serviceID: "svc-g", generation: "op-new"}
+
+	t.Run("replicated poll inspects once lists once shares node read and deduplicates health probes", func(t *testing.T) {
+		goal, err := rolloutGoal(match, rep2, beforeRep2, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t1 := convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1")
+		t2 := convergeTask("t2", "svc-1", "op-new", "running", "running", 2, "n2")
+		foreign := convergeTask("t-foreign", "svc-other", "op-new", "running", "running", 3, "n1")
+		f := &pollReader{
+			expectedID: "svc-1",
+			polls: []pollFixture{{
+				service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep2, UpdateStatus: engine.UpdateStatus{State: "completed"}},
+				// Duplicate t1 row plus foreign task must not cause a repeat health read or probe foreign task.
+				tasks:  []engine.ServiceTask{t1, t1, t2, foreign},
+				nodes:  []engine.Node{readyLabelled("n1", "a", nil), readyLabelled("n2", "b", nil)},
+				health: map[string]string{"c-t1": "healthy", "c-t2": "healthy"},
+			}},
+		}
+		snap, err := readRollout(context.Background(), f, goal)
+		if err != nil {
+			t.Fatalf("readRollout: %v", err)
+		}
+		if snap.started.IsZero() {
+			t.Fatal("snap.started is zero")
+		}
+		if err := inspectTasks(context.Background(), f, goal, &snap, 0); err != nil {
+			t.Fatalf("inspectTasks: %v", err)
+		}
+		if !slices.Equal(f.inspected, []string{"svc-1"}) {
+			t.Fatalf("inspected = %v, want [svc-1]", f.inspected)
+		}
+		if !slices.Equal(f.listed, []string{"svc-1"}) {
+			t.Fatalf("listed = %v, want [svc-1]", f.listed)
+		}
+		if f.nodeReads != 1 {
+			t.Fatalf("nodeReads = %d, want 1", f.nodeReads)
+		}
+		if !slices.Equal(f.healthIDs, []string{"c-t1", "c-t2"}) {
+			t.Fatalf("healthIDs = %v, want [c-t1 c-t2]", f.healthIDs)
+		}
+		assertConvergence(t, assessRollout(goal, snap), settled{})
+	})
+
+	t.Run("global poll shares one node read across nodes", func(t *testing.T) {
+		goal, err := rolloutGoal(gMatch, glob, beforeGlob, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := &pollReader{
+			expectedID: "svc-g",
+			polls: []pollFixture{{
+				service: engine.ServiceSnapshot{ID: "svc-g", Spec: glob, ServiceStatus: &engine.ServiceStatus{DesiredTasks: 2}},
+				tasks: []engine.ServiceTask{
+					convergeTask("g1", "svc-g", "op-new", "running", "running", 0, "n1"),
+					convergeTask("g2", "svc-g", "op-new", "running", "running", 0, "n2"),
+				},
+				nodes:  []engine.Node{readyLabelled("n1", "a", nil), readyLabelled("n2", "b", nil)},
+				health: map[string]string{"c-g1": "healthy", "c-g2": "healthy"},
+			}},
+		}
+		snap, err := readRollout(context.Background(), f, goal)
+		if err != nil {
+			t.Fatalf("readRollout: %v", err)
+		}
+		if err := inspectTasks(context.Background(), f, goal, &snap, 0); err != nil {
+			t.Fatalf("inspectTasks: %v", err)
+		}
+		if !slices.Equal(f.inspected, []string{"svc-g"}) || !slices.Equal(f.listed, []string{"svc-g"}) || f.nodeReads != 1 {
+			t.Fatalf("inspected=%v listed=%v nodeReads=%d, want [svc-g]/[svc-g]/1", f.inspected, f.listed, f.nodeReads)
+		}
+		if len(snap.nodes) != 2 {
+			t.Fatalf("snap.nodes = %d, want 2", len(snap.nodes))
+		}
+		assertConvergence(t, assessRollout(goal, snap), settled{})
+	})
+
+	t.Run("wrong service ID 404 and changed spec fail in readRollout without listing or probing", func(t *testing.T) {
+		goal, err := rolloutGoal(match, rep2, beforeRep2, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cases := []struct {
+			name    string
+			fixture pollFixture
+			wantErr error
+		}{
+			{
+				name:    "different ID",
+				fixture: pollFixture{service: engine.ServiceSnapshot{ID: "svc-other", Spec: rep2}},
+				wantErr: errServiceIdentityChanged,
+			},
+			{
+				name:    "empty ID",
+				fixture: pollFixture{service: engine.ServiceSnapshot{ID: "", Spec: rep2}},
+				wantErr: errServiceIdentityChanged,
+			},
+			{
+				name:    "typed 404",
+				fixture: pollFixture{inspectErr: &engine.StatusError{Code: 404}},
+				wantErr: errServiceIdentityChanged,
+			},
+			{
+				name:    "changed spec",
+				fixture: pollFixture{service: engine.ServiceSnapshot{ID: "svc-1", Spec: convergeReplicatedSpec("svc", 2, "op-other")}},
+				wantErr: errVerifiedServiceChanged,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				f := &pollReader{expectedID: "svc-1", polls: []pollFixture{tc.fixture}}
+				_, err := readRollout(context.Background(), f, goal)
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("readRollout err = %v, want %v", err, tc.wantErr)
+				}
+				if len(f.listed) != 0 || f.nodeReads != 0 || len(f.healthIDs) != 0 {
+					t.Fatalf("unexpected calls after failed inspect: listed=%v nodeReads=%d health=%v", f.listed, f.nodeReads, f.healthIDs)
+				}
+			})
+		}
+	})
+
+	t.Run("foreign tasks cannot satisfy coverage", func(t *testing.T) {
+		goal, err := rolloutGoal(match, rep2, beforeRep2, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := &pollReader{
+			expectedID: "svc-1",
+			polls: []pollFixture{{
+				service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep2, UpdateStatus: engine.UpdateStatus{State: "completed"}},
+				tasks: []engine.ServiceTask{
+					convergeTask("f1", "svc-other", "op-new", "running", "running", 1, "n1"),
+					convergeTask("f2", "svc-1-extra", "op-new", "running", "running", 2, "n1"),
+				},
+				health: map[string]string{"c-f1": "healthy", "c-f2": "healthy"},
+			}},
+		}
+		snap, err := readRollout(context.Background(), f, goal)
+		if err != nil {
+			t.Fatalf("readRollout: %v", err)
+		}
+		if err := inspectTasks(context.Background(), f, goal, &snap, 0); err != nil {
+			t.Fatalf("inspectTasks: %v", err)
+		}
+		if len(f.healthIDs) != 0 || snap.facts.ready != 0 || snap.facts.presence != presenceAbsent {
+			t.Fatalf("foreign tasks leaked: health=%v ready=%d presence=%v", f.healthIDs, snap.facts.ready, snap.facts.presence)
+		}
+		assertConvergence(t, assessRollout(goal, snap), progressing{missing: missingHealth})
+	})
+
+	t.Run("late read after context deadline is rejected", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			goal, err := observedGoal(match, rep2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			base := &pollReader{
+				expectedID: "svc-1",
+				polls: []pollFixture{{
+					service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep2},
+					tasks:   []engine.ServiceTask{convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1")},
+				}},
+			}
+			lateInspect := &latePollReader{
+				pollReader: base,
+				onInspect: func() {
+					timer := time.NewTimer(2 * time.Second)
+					defer timer.Stop()
+					<-timer.C
+				},
+			}
+			if _, err := readRollout(ctx, lateInspect, goal); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("late inspect err = %v, want context.DeadlineExceeded", err)
+			}
+
+			ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+			defer cancel2()
+			lateTasks := &latePollReader{
+				pollReader: &pollReader{
+					expectedID: "svc-1",
+					polls: []pollFixture{{
+						service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep2},
+						tasks:   []engine.ServiceTask{convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1")},
+					}},
+				},
+				onTasks: func() {
+					timer := time.NewTimer(2 * time.Second)
+					defer timer.Stop()
+					<-timer.C
+				},
+			}
+			snap, err := readRollout(ctx2, lateTasks, goal)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("late tasks err = %v, want context.DeadlineExceeded", err)
+			}
+			if snap.facts.presence != presenceUnknown {
+				t.Fatalf("late tasks presence = %v, want presenceUnknown", snap.facts.presence)
+			}
+		})
+	})
+}
+
+func TestConvergeListsBeforeInspectingHealth(t *testing.T) {
+	rep1 := convergeReplicatedSpec("svc", 1, "op-new")
+	beforeRep1 := convergeReplicatedSpec("svc", 1, "op-old")
+	match := taskMatch{serviceID: "svc-1", generation: "op-new"}
+	goal, err := rolloutGoal(match, rep1, beforeRep1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &pollReader{
+		expectedID: "svc-1",
+		polls: []pollFixture{{
+			service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep1, UpdateStatus: engine.UpdateStatus{State: "completed"}},
+			tasks: []engine.ServiceTask{
+				convergeTask("fail-1", "svc-1", "op-new", "shutdown", "failed", 1, "n1"),
+				convergeTask("fail-1", "svc-1", "op-new", "shutdown", "failed", 1, "n1"),
+				convergeTask("fail-2", "svc-1", "op-new", "shutdown", "rejected", 1, "n1"),
+				convergeTask("old-1", "svc-1", "op-old", "shutdown", "running", 1, "n1"),
+				convergeTask("cand-1", "svc-1", "op-new", "running", "running", 1, "n1"),
+			},
+			nodes:  []engine.Node{readyLabelled("n1", "a", nil)},
+			health: map[string]string{"c-cand-1": "healthy", "c-old-1": "healthy"},
+		}},
+	}
+
+	snap, err := readRollout(context.Background(), f, goal)
+	if err != nil {
+		t.Fatalf("readRollout: %v", err)
+	}
+	if !slices.Equal(snap.facts.failures, []string{"fail-1", "fail-2"}) {
+		t.Fatalf("failures = %v, want [fail-1 fail-2]", snap.facts.failures)
+	}
+	if snap.facts.active != 2 || snap.facts.older != 1 || snap.facts.presence != presenceRunning || snap.facts.ready != 0 {
+		t.Fatalf("facts after readRollout = %+v, want active=2 older=1 presence=running ready=0", snap.facts)
+	}
+	if f.nodeReads != 0 || len(f.healthIDs) != 0 {
+		t.Fatalf("readRollout probed health or nodes: nodeReads=%d healthIDs=%v", f.nodeReads, f.healthIDs)
+	}
+
+	if err := inspectTasks(context.Background(), f, goal, &snap, 0); err != nil {
+		t.Fatalf("inspectTasks: %v", err)
+	}
+	if len(f.inspected) != 1 || len(f.listed) != 1 {
+		t.Fatalf("inspectTasks reread service or relisted tasks: inspected=%v listed=%v", f.inspected, f.listed)
+	}
+	if f.nodeReads != 1 || !slices.Equal(f.healthIDs, []string{"c-cand-1"}) {
+		t.Fatalf("inspectTasks probes: nodeReads=%d healthIDs=%v, want 1 and [c-cand-1]", f.nodeReads, f.healthIDs)
+	}
+	if snap.facts.ready != 1 || len(snap.nodes) != 1 {
+		t.Fatalf("facts after inspectTasks = ready:%d nodes:%d, want 1/1", snap.facts.ready, len(snap.nodes))
+	}
+}
+
+func newUnixDockerEngine(t *testing.T, handler http.Handler) *engine.Engine {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "kedgr-conv-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "docker.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: handler}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+		_ = os.RemoveAll(dir)
+	})
+	return engine.New(path, "a", nil)
+}
+
+func TestConvergeRejectsIncompleteEvidence(t *testing.T) {
+	rep1 := convergeReplicatedSpec("svc", 1, "op-new")
+	glob := convergeGlobalSpec("connector", "op-new")
+	match := taskMatch{serviceID: "svc-1", generation: "op-new"}
+	gMatch := taskMatch{serviceID: "svc-g", generation: "op-new"}
+
+	t.Run("invalid live service modes and counts", func(t *testing.T) {
+		goal, err := observedGoal(match, rep1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name    string
+			spec    json.RawMessage
+			wantErr error
+		}{
+			{"empty mode", json.RawMessage(`{"Name":"svc","Mode":{}}`), errUnsupportedServiceMode},
+			{"both replicated and global", json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":1},"Global":{}}}`), errUnsupportedServiceMode},
+			{"missing count", json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{}}}`), errVerifiedServiceChanged},
+			{"null count", json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":null}}}`), errVerifiedServiceChanged},
+			{"mistyped count", json.RawMessage(`{"Name":"svc","Mode":{"Replicated":{"Replicas":"one"}}}`), errVerifiedServiceChanged},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := &pollReader{expectedID: "svc-1", polls: []pollFixture{{service: engine.ServiceSnapshot{ID: "svc-1", Spec: tc.spec}}}}
+				if _, err := readRollout(context.Background(), f, goal); !errors.Is(err, tc.wantErr) {
+					t.Fatalf("readRollout err = %v, want %v", err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid response shapes through engine fixture", func(t *testing.T) {
+		var (
+			mu           sync.Mutex
+			serviceBody  string
+			servicesBody string
+			tasksBody    string
+			healthBody   string
+		)
+		eng := newUnixDockerEngine(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			sb, ssb, tb, hb := serviceBody, servicesBody, tasksBody, healthBody
+			mu.Unlock()
+			switch {
+			case strings.HasPrefix(r.URL.Path, "/v1.44/services/"):
+				_, _ = w.Write([]byte(sb))
+			case r.URL.Path == "/v1.44/services":
+				_, _ = w.Write([]byte(ssb))
+			case r.URL.Path == "/v1.44/tasks":
+				_, _ = w.Write([]byte(tb))
+			case strings.HasPrefix(r.URL.Path, "/v1.44/containers/") && strings.HasSuffix(r.URL.Path, "/json"):
+				_, _ = w.Write([]byte(hb))
+			case r.URL.Path == "/v1.44/nodes":
+				_, _ = w.Write([]byte(`[{"ID":"n1","Description":{"Hostname":"a"},"Spec":{"Role":"manager","Availability":"active"},"Status":{"State":"ready"}}]`))
+			case r.URL.Path == "/v1.44/info":
+				_, _ = w.Write([]byte(`{"Swarm":{"NodeID":"n1"}}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		view := rolloutView{Engine: eng.Cluster(), hosts: EngineHosts(eng.Hosts())}
+
+		repGoal, err := observedGoal(match, rep1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		globGoal, err := observedGoal(gMatch, glob)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Task list shape refusals: null, non-array, truncated, trailing value.
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"null tasks", `null`},
+			{"object tasks", `{}`},
+			{"truncated tasks", `[{"ID":"t1"`},
+			{"trailing value", `[][]`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mu.Lock()
+				serviceBody = fmt.Sprintf(`{"ID":"svc-1","Version":{"Index":1},"Spec":%s}`, rep1)
+				tasksBody = tc.body
+				mu.Unlock()
+				snap, err := readRollout(context.Background(), view, repGoal)
+				if !errors.Is(err, errServiceStatusUnavailable) {
+					t.Fatalf("readRollout(%s) err = %v, want errServiceStatusUnavailable", tc.name, err)
+				}
+				if snap.facts.presence != presenceUnknown {
+					t.Fatalf("presence = %v, want presenceUnknown", snap.facts.presence)
+				}
+			})
+		}
+
+		// Missing global ServiceStatus stays progressing missingObservation; ambiguous status fails readRollout with errServiceStatusUnavailable.
+		t.Run("missing global status", func(t *testing.T) {
+			mu.Lock()
+			serviceBody = fmt.Sprintf(`{"ID":"svc-g","Version":{"Index":1},"Spec":%s}`, glob)
+			servicesBody = `[{"ID":"svc-g"}]`
+			tasksBody = `[{"ID":"t1","ServiceID":"svc-g","NodeID":"n1","DesiredState":"running","Spec":{"ContainerSpec":{"Labels":{"kedgr.operation":"op-new"}}},"Status":{"State":"running","ContainerStatus":{"ContainerID":"c1"}}}]`
+			healthBody = `{"State":{"Running":true,"Health":{"Status":"healthy"}}}`
+			mu.Unlock()
+			snap, err := readRollout(context.Background(), view, globGoal)
+			if err != nil {
+				t.Fatalf("readRollout(missing global status): %v", err)
+			}
+			if err := inspectTasks(context.Background(), view, globGoal, &snap, 0); err != nil {
+				t.Fatalf("inspectTasks(missing global status): %v", err)
+			}
+			assertConvergence(t, assessRollout(globGoal, snap), progressing{missing: missingObservation})
+		})
+		t.Run("ambiguous global status", func(t *testing.T) {
+			mu.Lock()
+			serviceBody = fmt.Sprintf(`{"ID":"svc-g","Version":{"Index":1},"Spec":%s}`, glob)
+			servicesBody = `[{"ID":"svc-g","ServiceStatus":{"DesiredTasks":1}},{"ID":"svc-g-2","ServiceStatus":{"DesiredTasks":1}}]`
+			tasksBody = `[]`
+			mu.Unlock()
+			snap, err := readRollout(context.Background(), view, globGoal)
+			if !errors.Is(err, errServiceStatusUnavailable) {
+				t.Fatalf("readRollout(ambiguous global status) err = %v, want errServiceStatusUnavailable", err)
+			}
+			if snap.facts.presence != presenceUnknown {
+				t.Fatalf("presence = %v, want presenceUnknown", snap.facts.presence)
+			}
+		})
+
+		// Stopped container retaining healthy, absent healthcheck, unrecognized health value never produce ready task.
+		for _, tc := range []struct {
+			name   string
+			health string
+		}{
+			{"stopped container retaining healthy", `{"State":{"Running":false,"Health":{"Status":"healthy"}}}`},
+			{"absent healthcheck", `{"State":{"Running":true}}`},
+			{"unrecognized health value", `{"State":{"Running":true,"Health":{"Status":"maybe"}}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mu.Lock()
+				serviceBody = fmt.Sprintf(`{"ID":"svc-1","Version":{"Index":1},"Spec":%s}`, rep1)
+				tasksBody = `[{"ID":"t1","ServiceID":"svc-1","NodeID":"n1","Slot":1,"DesiredState":"running","Spec":{"ContainerSpec":{"Labels":{"kedgr.operation":"op-new"}}},"Status":{"State":"running","ContainerStatus":{"ContainerID":"c1"}}}]`
+				healthBody = tc.health
+				mu.Unlock()
+				snap, err := readRollout(context.Background(), view, repGoal)
+				if err != nil {
+					t.Fatalf("readRollout(%s): %v", tc.name, err)
+				}
+				if err := inspectTasks(context.Background(), view, repGoal, &snap, 0); err != nil {
+					t.Fatalf("inspectTasks(%s): %v", tc.name, err)
+				}
+				if snap.facts.ready != 0 {
+					t.Fatalf("ready = %d, want 0", snap.facts.ready)
+				}
+				assertConvergence(t, assessRollout(repGoal, snap), progressing{missing: missingHealth})
+			})
+		}
+	})
+
+	t.Run("unavailable host unknown state missing node slot container and invalid uptime", func(t *testing.T) {
+		repGoal, err := observedGoal(match, rep1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		globGoal, err := observedGoal(gMatch, glob)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Unavailable host (healthErr) yields ready=0 and progressing missingHealth.
+		fHostErr := &pollReader{
+			expectedID: "svc-1",
+			polls: []pollFixture{{
+				service:   engine.ServiceSnapshot{ID: "svc-1", Spec: rep1},
+				tasks:     []engine.ServiceTask{convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1")},
+				healthErr: errors.New("host unreachable"),
+			}},
+		}
+		snap, err := readRollout(context.Background(), fHostErr, repGoal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := inspectTasks(context.Background(), fHostErr, repGoal, &snap, 0); err != nil {
+			t.Fatalf("inspectTasks host err: %v", err)
+		}
+		assertConvergence(t, assessRollout(repGoal, snap), progressing{missing: missingHealth})
+
+		// Unavailable node list returns errServiceStatusUnavailable without settling.
+		fNodesErr := &pollReader{
+			expectedID: "svc-g",
+			polls: []pollFixture{{
+				service:  engine.ServiceSnapshot{ID: "svc-g", Spec: glob, ServiceStatus: &engine.ServiceStatus{DesiredTasks: 1}},
+				tasks:    []engine.ServiceTask{convergeTask("t1", "svc-g", "op-new", "running", "running", 0, "n1")},
+				nodesErr: errors.New("nodes unavailable"),
+			}},
+		}
+		gSnap, err := readRollout(context.Background(), fNodesErr, globGoal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := inspectTasks(context.Background(), fNodesErr, globGoal, &gSnap, 0); !errors.Is(err, errServiceStatusUnavailable) {
+			t.Fatalf("inspectTasks nodes err = %v, want errServiceStatusUnavailable", err)
+		}
+
+		// Missing slot, missing container, unknown state, missing node ID (global).
+		for _, tc := range []struct {
+			name string
+			goal serviceGoal
+			svc  engine.ServiceSnapshot
+			task engine.ServiceTask
+		}{
+			{
+				name: "missing slot",
+				goal: repGoal,
+				svc:  engine.ServiceSnapshot{ID: "svc-1", Spec: rep1},
+				task: convergeTask("t1", "svc-1", "op-new", "running", "running", 0, "n1"),
+			},
+			{
+				name: "missing container ID",
+				goal: repGoal,
+				svc:  engine.ServiceSnapshot{ID: "svc-1", Spec: rep1},
+				task: engine.ServiceTask{ID: "t1", ServiceID: "svc-1", NodeID: "n1", Slot: 1, DesiredState: "running", State: "running", Labels: map[string]string{"kedgr.operation": "op-new"}},
+			},
+			{
+				name: "unknown task state",
+				goal: repGoal,
+				svc:  engine.ServiceSnapshot{ID: "svc-1", Spec: rep1},
+				task: convergeTask("t1", "svc-1", "op-new", "running", "mystery", 1, "n1"),
+			},
+			{
+				name: "missing node ID on global task",
+				goal: globGoal,
+				svc:  engine.ServiceSnapshot{ID: "svc-g", Spec: glob, ServiceStatus: &engine.ServiceStatus{DesiredTasks: 1}},
+				task: convergeTask("t1", "svc-g", "op-new", "running", "running", 0, ""),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := &pollReader{
+					expectedID: tc.svc.ID,
+					polls: []pollFixture{{
+						service: tc.svc,
+						tasks:   []engine.ServiceTask{tc.task},
+						nodes:   []engine.Node{readyLabelled("n1", "a", nil)},
+						health:  map[string]string{tc.task.ContainerID: "healthy"},
+					}},
+				}
+				s, err := readRollout(context.Background(), f, tc.goal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := inspectTasks(context.Background(), f, tc.goal, &s, 0); err != nil {
+					t.Fatal(err)
+				}
+				if s.facts.ready != 0 {
+					t.Fatalf("ready = %d, want 0", s.facts.ready)
+				}
+			})
+		}
+
+		// Invalid uptime evidence: missing RunningSince, missing task ID, negative uptime, immature RunningSince.
+		synctest.Test(t, func(t *testing.T) {
+			noSince := convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1")
+			noID := convergeTask("", "svc-1", "op-new", "running", "running", 1, "n1")
+			noID.RunningSince = time.Now().Add(-time.Minute)
+			immature := convergeTask("t2", "svc-1", "op-new", "running", "running", 1, "n1")
+			immature.RunningSince = time.Now().Add(-5 * time.Second)
+
+			f := &pollReader{
+				expectedID: "svc-1",
+				polls: []pollFixture{{
+					service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep1},
+					tasks:   []engine.ServiceTask{noSince, noID, immature},
+				}},
+			}
+			s, err := readRollout(context.Background(), f, repGoal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := inspectTasks(context.Background(), f, repGoal, &s, -time.Second); !errors.Is(err, errUnsupportedServiceMode) {
+				t.Fatalf("negative uptime err = %v, want errUnsupportedServiceMode", err)
+			}
+			if err := inspectTasks(context.Background(), f, repGoal, &s, 20*time.Second); err != nil {
+				t.Fatalf("inspectTasks uptime: %v", err)
+			}
+			if s.facts.ready != 0 || !s.facts.next.Equal(immature.RunningSince.Add(20*time.Second)) {
+				t.Fatalf("uptime facts = ready:%d next:%v, want 0 and %v", s.facts.ready, s.facts.next, immature.RunningSince.Add(20*time.Second))
+			}
+			if len(f.healthIDs) != 0 || f.nodeReads != 0 {
+				t.Fatalf("uptime path unexpectedly probed health=%v or nodes=%d", f.healthIDs, f.nodeReads)
+			}
+		})
+	})
+}
+
+type healthPipeNode struct {
+	mu        sync.Mutex
+	hellos    int
+	health    map[string]string
+	inspected []string
+}
+
+func (n *healthPipeNode) servePipe(t *testing.T, nodeID string) func(context.Context) (net.Conn, error) {
+	t.Helper()
+	l := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == nodeproto.HelloPath {
+			n.mu.Lock()
+			n.hellos++
+			n.mu.Unlock()
+			fmt.Fprintf(w, `{"protocol":%d,"node_id":%q}`, nodeproto.Protocol, nodeID)
+			return
+		}
+		if _, rest, ok := strings.Cut(r.URL.Path, "/containers/"); ok {
+			cid := strings.TrimSuffix(rest, "/json")
+			n.mu.Lock()
+			n.inspected = append(n.inspected, cid)
+			st := n.health[cid]
+			n.mu.Unlock()
+			if st == "" {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprintf(w, `{"State":{"Running":true,"Health":{"Status":%q}}}`, st)
+			return
+		}
+		http.NotFound(w, r)
+	})}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = srv.Serve(l)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-served
+	})
+	return l.connect
+}
+
+func (n *healthPipeNode) helloCount() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.hellos
+}
+
+func (n *healthPipeNode) inspectedIDs() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.inspected)
+}
+
+type convergeTestCluster struct {
+	*countedCluster
+	mu      sync.Mutex
+	service engine.ServiceSnapshot
+	tasks   []engine.ServiceTask
+}
+
+func (c *convergeTestCluster) InspectService(_ context.Context, ref string) (engine.ServiceSnapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ref != c.service.ID {
+		return engine.ServiceSnapshot{}, &engine.StatusError{Code: 404}
+	}
+	snap := c.service
+	if c.service.ServiceStatus != nil {
+		st := *c.service.ServiceStatus
+		snap.ServiceStatus = &st
+	}
+	return snap, nil
+}
+
+func (c *convergeTestCluster) ServiceTasks(_ context.Context, id string) ([]engine.ServiceTask, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id != c.service.ID {
+		return nil, &engine.StatusError{Code: 404}
+	}
+	return slices.Clone(c.tasks), nil
+}
+
+type countingAgentHost struct {
+	engine.Host
+	mu        sync.Mutex
+	inspected []string
+	health    map[string]string
+}
+
+func (h *countingAgentHost) NodeID(context.Context) (string, error) { return "n1", nil }
+
+func (h *countingAgentHost) InspectContainerHealth(_ context.Context, id string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.inspected = append(h.inspected, id)
+	return h.health[id], nil
+}
+
+func (h *countingAgentHost) inspectedIDs() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.inspected)
+}
+
+func TestConvergeUsesTheTasksServer(t *testing.T) {
+	t.Run("one node list and one lookup per server per poll and fresh view on next poll", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			agent := &countingAgentHost{health: map[string]string{"c-a1": "healthy"}}
+			nodeB := &healthPipeNode{health: map[string]string{"c-b1": "healthy", "c-b2": "healthy"}}
+			nodeC := &healthPipeNode{health: map[string]string{"c-c1": "healthy"}}
+
+			cluster := &convergeTestCluster{
+				countedCluster: &countedCluster{nodes: []engine.Node{
+					readyLabelled("n1", "a", map[string]string{"kedgr.server": "a"}),
+					readyLabelled("n2", "b", map[string]string{"kedgr.server": "b"}),
+				}},
+			}
+			hs, err := engine.HostsOf("a", map[string]engine.Host{"a": agent})
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := netip.MustParseAddrPort("127.0.0.1:1")
+			hs.RegisterForTest(engine.Remote{NodeID: "n2", Address: addr, Token: []byte("tok-b")}, nodeB.servePipe(t, "n2"))
+			hs.RegisterForTest(engine.Remote{NodeID: "n3", Address: addr, Token: []byte("tok-c")}, nodeC.servePipe(t, "n3"))
+			assembled := engine.Assemble(cluster, hs)
+			view := rolloutView{Engine: cluster, hosts: EngineHosts(assembled.Hosts())}
+
+			rep3 := convergeReplicatedSpec("svc", 3, "op-new")
+			match := taskMatch{serviceID: "svc-1", generation: "op-new"}
+			goal, err := observedGoal(match, rep3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cluster.service = engine.ServiceSnapshot{ID: "svc-1", Spec: rep3}
+			cluster.tasks = []engine.ServiceTask{
+				convergeTask("a1", "svc-1", "op-new", "running", "running", 1, "n1"),
+				convergeTask("b1", "svc-1", "op-new", "running", "running", 2, "n2"),
+				convergeTask("b2", "svc-1", "op-new", "running", "running", 3, "n2"),
+			}
+
+			// Poll 1: 1 task on a, 2 tasks on b → 1 Nodes() call and 1 hello to b.
+			snap1, err := readRollout(context.Background(), view, goal)
+			if err != nil {
+				t.Fatalf("poll 1 readRollout: %v", err)
+			}
+			if cluster.listed() != 0 {
+				t.Fatalf("readRollout listed nodes %d times, want 0", cluster.listed())
+			}
+			if err := inspectTasks(context.Background(), view, goal, &snap1, 0); err != nil {
+				t.Fatalf("poll 1 inspectTasks: %v", err)
+			}
+			if cluster.listed() != 1 {
+				t.Fatalf("poll 1 node lists = %d, want 1", cluster.listed())
+			}
+			if nodeB.helloCount() != 1 {
+				t.Fatalf("poll 1 server b hellos = %d, want 1 across 2 tasks", nodeB.helloCount())
+			}
+			if !slices.Equal(agent.inspectedIDs(), []string{"c-a1"}) {
+				t.Fatalf("poll 1 agent inspected %v, want [c-a1]", agent.inspectedIDs())
+			}
+			if !slices.Equal(nodeB.inspectedIDs(), []string{"c-b1", "c-b2"}) {
+				t.Fatalf("poll 1 server b inspected %v, want [c-b1 c-b2]", nodeB.inspectedIDs())
+			}
+			assertConvergence(t, assessRollout(goal, snap1), settled{})
+
+			// Poll 2: node n3 joins the cluster and runs slot 3; fresh poll sees the changed node list.
+			cluster.countedCluster.mu.Lock()
+			cluster.nodes = append(cluster.nodes, readyLabelled("n3", "c", map[string]string{"kedgr.server": "c"}))
+			cluster.countedCluster.mu.Unlock()
+			cluster.mu.Lock()
+			cluster.tasks = []engine.ServiceTask{
+				convergeTask("a1", "svc-1", "op-new", "running", "running", 1, "n1"),
+				convergeTask("b1", "svc-1", "op-new", "running", "running", 2, "n2"),
+				convergeTask("c1", "svc-1", "op-new", "running", "running", 3, "n3"),
+			}
+			cluster.mu.Unlock()
+
+			snap2, err := readRollout(context.Background(), view, goal)
+			if err != nil {
+				t.Fatalf("poll 2 readRollout: %v", err)
+			}
+			if err := inspectTasks(context.Background(), view, goal, &snap2, 0); err != nil {
+				t.Fatalf("poll 2 inspectTasks: %v", err)
+			}
+			if cluster.listed() != 2 {
+				t.Fatalf("after poll 2 node lists = %d, want 2", cluster.listed())
+			}
+			if nodeC.helloCount() != 1 || !slices.Equal(nodeC.inspectedIDs(), []string{"c-c1"}) {
+				t.Fatalf("poll 2 server c hellos=%d inspected=%v, want 1 and [c-c1]", nodeC.helloCount(), nodeC.inspectedIDs())
+			}
+			assertConvergence(t, assessRollout(goal, snap2), settled{})
+		})
+	})
+
+	t.Run("worker named like the agent and unresolved node never reach the agent daemon", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			taskID string
+			nodeID string
+		}{
+			{"worker labelled with agent name", "spoof", "n2"},
+			{"unlisted worker node ID", "unknown", "n-missing"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					agent := &countingAgentHost{health: map[string]string{"c-spoof": "healthy", "c-unknown": "healthy"}}
+					cluster := &convergeTestCluster{
+						countedCluster: &countedCluster{nodes: []engine.Node{
+							readyLabelled("n1", "a", nil),
+							readyLabelled("n2", "w2", map[string]string{"kedgr.server": "a"}),
+						}},
+					}
+					hs, err := engine.HostsOf("a", map[string]engine.Host{"a": agent})
+					if err != nil {
+						t.Fatal(err)
+					}
+					assembled := engine.Assemble(cluster, hs)
+					view := rolloutView{Engine: cluster, hosts: EngineHosts(assembled.Hosts())}
+
+					rep1 := convergeReplicatedSpec("svc", 1, "op-new")
+					match := taskMatch{serviceID: "svc-1", generation: "op-new"}
+					goal, err := observedGoal(match, rep1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					cluster.mu.Lock()
+					cluster.service = engine.ServiceSnapshot{ID: "svc-1", Spec: rep1}
+					cluster.tasks = []engine.ServiceTask{
+						convergeTask(tc.taskID, "svc-1", "op-new", "running", "running", 1, tc.nodeID),
+					}
+					cluster.mu.Unlock()
+
+					snap, err := readRollout(context.Background(), view, goal)
+					if err != nil {
+						t.Fatalf("readRollout: %v", err)
+					}
+					if err := inspectTasks(context.Background(), view, goal, &snap, 0); err != nil {
+						t.Fatalf("inspectTasks: %v", err)
+					}
+					if snap.facts.ready != 0 {
+						t.Fatalf("%s counted ready=%d, want 0", tc.name, snap.facts.ready)
+					}
+					if got := agent.inspectedIDs(); len(got) != 0 {
+						t.Fatalf("agent daemon was asked about %s container: %v", tc.name, got)
+					}
+					assertConvergence(t, assessRollout(goal, snap), progressing{missing: missingHealth})
+				})
+			})
+		}
+	})
+}
+
+func TestConvergeKeepsDockerDetailsPrivate(t *testing.T) {
+	canaries := []string{
+		"PLAIN_SECRET_CANARY_987",
+		`"QUOTED_SECRET_CANARY_654"`,
+		`ESCAPED_SECRET\nCANARY_321`,
+	}
+	joined := strings.Join(canaries, " | ")
+	assertNoCanary := func(t *testing.T, label, text string) {
+		t.Helper()
+		for _, c := range canaries {
+			if strings.Contains(text, c) {
+				t.Fatalf("%s leaked canary %q in %q", label, c, text)
+			}
+		}
+	}
+
+	rep1 := convergeReplicatedSpec("svc", 1, "op-new")
+	beforeRep1 := convergeReplicatedSpec("svc", 1, "op-old")
+	match := taskMatch{serviceID: "svc-1", generation: "op-new"}
+	goal, err := rolloutGoal(match, rep1, beforeRep1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("manager inspect tasks and node errors stay private", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			fixture pollFixture
+			inStage string
+		}{
+			{
+				name:    "inspect error",
+				fixture: pollFixture{inspectErr: errors.New("docker daemon: " + joined)},
+				inStage: "read",
+			},
+			{
+				name:    "tasks error",
+				fixture: pollFixture{service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep1}, tasksErr: errors.New("tasks failed: " + joined)},
+				inStage: "read",
+			},
+			{
+				name: "nodes error",
+				fixture: pollFixture{
+					service:  engine.ServiceSnapshot{ID: "svc-1", Spec: rep1},
+					tasks:    []engine.ServiceTask{convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1")},
+					nodesErr: errors.New("nodes failed: " + joined),
+				},
+				inStage: "inspect",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := &pollReader{expectedID: "svc-1", polls: []pollFixture{tc.fixture}}
+				snap, err := readRollout(context.Background(), f, goal)
+				if tc.inStage == "inspect" {
+					if err != nil {
+						t.Fatalf("readRollout: %v", err)
+					}
+					err = inspectTasks(context.Background(), f, goal, &snap, 0)
+				}
+				if !errors.Is(err, errServiceStatusUnavailable) {
+					t.Fatalf("err = %v, want errServiceStatusUnavailable", err)
+				}
+				assertNoCanary(t, "error", err.Error())
+				pub := rolloutFallback(err)
+				if pub.Code() != reason.RolloutServiceStatusUnavailable {
+					t.Fatalf("rolloutFallback code = %q, want %q", pub.Code(), reason.RolloutServiceStatusUnavailable)
+				}
+				assertNoCanary(t, "public text", pub.Text())
+			})
+		}
+	})
+
+	t.Run("health error status message and task details stay private", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			state     string
+			healthErr error
+			wantErr   error
+			wantCode  reason.Code
+		}{
+			{
+				name:     "rollback_completed with canary message",
+				state:    "rollback_completed",
+				wantErr:  errNativeUpdateIncomplete,
+				wantCode: reason.RolloutUpdateIncomplete,
+			},
+			{
+				name:     "unknown update state with canary message",
+				state:    "bogus_state",
+				wantErr:  errUpdateStatus,
+				wantCode: reason.RolloutUpdateStatusUnavailable,
+			},
+			{
+				name:      "health error with canary never leaks",
+				state:     "completed",
+				healthErr: errors.New("health inspect: " + joined),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				task := convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1")
+				task.Err = "task err: " + joined
+				task.Message = "task msg: " + joined
+				f := &pollReader{
+					expectedID: "svc-1",
+					polls: []pollFixture{{
+						service: engine.ServiceSnapshot{
+							ID:           "svc-1",
+							Spec:         rep1,
+							UpdateStatus: engine.UpdateStatus{State: tc.state, Message: "status msg: " + joined},
+						},
+						tasks:     []engine.ServiceTask{task},
+						nodes:     []engine.Node{readyLabelled("n1", "a", nil)},
+						health:    map[string]string{"c-t1": "healthy"},
+						healthErr: tc.healthErr,
+					}},
+				}
+				snap, err := readRollout(context.Background(), f, goal)
+				if err != nil {
+					t.Fatalf("readRollout: %v", err)
+				}
+				if err := inspectTasks(context.Background(), f, goal, &snap, 0); err != nil {
+					t.Fatalf("inspectTasks: %v", err)
+				}
+				got := assessRollout(goal, snap)
+				if tc.wantErr != nil {
+					failedState, ok := got.(failed)
+					if !ok || !errors.Is(failedState.cause, tc.wantErr) {
+						t.Fatalf("assessRollout = %#v, want failed{%v}", got, tc.wantErr)
+					}
+					assertNoCanary(t, "failed cause", failedState.cause.Error())
+					pub := rolloutFallback(failedState.cause)
+					if pub.Code() != tc.wantCode {
+						t.Fatalf("rolloutFallback code = %q, want %q", pub.Code(), tc.wantCode)
+					}
+					assertNoCanary(t, "public text", pub.Text())
+				} else {
+					assertConvergence(t, got, progressing{missing: missingHealth})
+				}
+			})
+		}
+	})
 }
