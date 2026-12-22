@@ -270,6 +270,14 @@ out=$(adm wait web --healthy --timeout 30s 2>&1); code=$?
 printf '%s\n' "$out" > "$LOG/114-partD-baseline-wait.out"
 expect_code "part D: baseline wait web --healthy exits 0" 0 "$code" "$out"
 
+partd_ps_before=$(D_TIMEOUT=10 d service ps --no-trunc --format '{{.ID}} {{.DesiredState}} {{.CurrentState}}' "$web_svc") || die "part D: list service tasks before pause"
+[ -n "$partd_ps_before" ] || die "part D: empty service task list before pause"
+partd_tasks_before=$(awk '{ print $1 }' <<<"$partd_ps_before")
+partd_running_tasks_before=$(awk '$2 == "Running" && $3 == "Running" { print $1 }' <<<"$partd_ps_before")
+partd_running_tasks_before_count=$(awk 'NF { c++ } END { print c + 0 }' <<<"$partd_running_tasks_before")
+expect_eq "part D: exactly 2 running web tasks before pause" "2" "$partd_running_tasks_before_count"
+[ "$partd_running_tasks_before_count" -eq 2 ] || finish
+
 out=$(D_TIMEOUT=30 d service update --detach --health-cmd false --update-order start-first --update-parallelism 1 --update-failure-action pause "$web_svc" 2>&1); code=$?
 printf '%s\n' "$out" > "$LOG/114-partD-service-update.out"
 expect_code "part D: detached service update to failing health exits 0" 0 "$code" "$out"
@@ -296,8 +304,14 @@ expect_contains "part D: UpdateStatus shows paused" "$partd_status" "paused"
 
 partd_running=$(D_TIMEOUT=10 running_ids "$web_svc") || die "part D: list running web containers while paused"
 [ -n "$partd_running" ] || die "part D: empty running web container list while paused"
-expect_eq "part D: retained running web container IDs unchanged while paused" "$partd_old" "$partd_running"
+# Swarm's restart policy can transiently start a failing candidate container alongside the retained old replicas, so
+# verify exact membership of each recorded old ID before inspecting it rather than requiring an exact full-list match.
 for id in $partd_old; do
+  if ! grep -Fxq -- "$id" <<<"$partd_running"; then
+    fail "part D: retained container $id is still listed as running while paused" "absent from running listing"
+    continue
+  fi
+  pass "part D: retained container $id is still listed as running while paused"
   st_paused=$(D_TIMEOUT=10 state_of "$id") || die "part D: inspect retained web container $id while paused"
   printf '  info part D paused %s: %s\n' "$id" "$st_paused"
   expect_eq "part D: retained container $id state unchanged while paused" "${partd_old_state[$id]}" "$st_paused"
@@ -307,13 +321,27 @@ done
 partd_ps=$(D_TIMEOUT=10 d service ps --no-trunc --format '{{.ID}} {{.DesiredState}} {{.CurrentState}} {{.Error}}' "$web_svc") || die "part D: list service tasks while paused"
 printf '%s\n' "$partd_ps" > "$LOG/114-partD-ps.txt"
 printf '  info part D tasks while paused:\n%s\n' "$partd_ps"
-running_tasks=$(awk '$2 == "Running" && $3 == "Running" { c++ } END { print c + 0 }' <<<"$partd_ps")
-expect_eq "part D: two tasks have desired=Running and observed=Running while paused" "2" "$running_tasks"
-failed_tasks=$(awk '$2 == "Shutdown" && ($3 == "Failed" || $3 == "Rejected") { c++ } END { print c + 0 }' <<<"$partd_ps")
-if [ "$failed_tasks" -ge 1 ]; then
-  pass "part D: failed candidate task is stopped while paused ($failed_tasks)"
+retained_running_tasks=0
+for tid in $partd_running_tasks_before; do
+  if awk -v id="$tid" '$1 == id && $2 == "Running" && $3 == "Running" { found = 1 } END { exit !found }' <<<"$partd_ps"; then
+    retained_running_tasks=$((retained_running_tasks + 1))
+  fi
+done
+expect_eq "part D: both original web tasks remain desired=Running and observed=Running while paused" "2" "$retained_running_tasks"
+new_failed_tasks=0
+while read -r tid desired current _rest; do
+  [ -n "$tid" ] || continue
+  if grep -Fxq -- "$tid" <<<"$partd_tasks_before"; then
+    continue
+  fi
+  if [ "$desired" = Shutdown ] && { [ "$current" = Failed ] || [ "$current" = Rejected ]; }; then
+    new_failed_tasks=$((new_failed_tasks + 1))
+  fi
+done <<<"$partd_ps"
+if [ "$new_failed_tasks" -ge 1 ]; then
+  pass "part D: new failed candidate task is stopped while paused ($new_failed_tasks)"
 else
-  fail "part D: failed candidate task is stopped while paused" "got $failed_tasks failed tasks in: $partd_ps"
+  fail "part D: new failed candidate task is stopped while paused" "got $new_failed_tasks new failed tasks in: $partd_ps"
 fi
 
 out=$(adm wait web --healthy --timeout 30s 2>&1); code=$?
