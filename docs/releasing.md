@@ -59,6 +59,9 @@ starting the next. Run commands from the repository root.
    and `release: true`.
 4. Verify a downloaded binary with
    `gh attestation verify FILE -R fredimachado/kedgr --signer-workflow fredimachado/kedgr/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z`.
+5. For a stable release, check that the Publish the website job passed and that kedgr.com shows the new version once the Site
+   run in kedgr-web finishes. If the job failed, the release is still good: see the [Website token (maintainers)](../CONTRIBUTING.md#website-token-maintainers)
+   section of CONTRIBUTING.md.
 
 Never replace published files or delete a failed release tag; ship fixes
 under a new version. After a failed tag, compare generated notes with the
