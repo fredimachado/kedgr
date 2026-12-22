@@ -296,7 +296,7 @@ func (w *rolloutWatch) verify(ctx context.Context, e convergenceReader) error {
 					return finalRolloutFailure{kind: finalHealth}
 				}
 			case missingObservation:
-				if !global && previous == missingDrain {
+				if !global && previous == missingDrain && observation.presence == presenceUnknown {
 					return finalRolloutFailure{kind: finalDrain}
 				}
 				if !global {

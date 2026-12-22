@@ -192,7 +192,11 @@ func validateGoal(goal serviceGoal) error {
 }
 
 func rolloutGoal(match candidate, spec json.RawMessage, before json.RawMessage, countOnly bool) (serviceGoal, error) {
-	hasBefore := len(bytes.TrimSpace(before)) > 0
+	return newRolloutGoal(match, spec, before, len(bytes.TrimSpace(before)) > 0, countOnly)
+}
+
+// newRolloutGoal keeps forward intent independent of whether a historical receipt includes its preimage.
+func newRolloutGoal(match candidate, spec json.RawMessage, before json.RawMessage, forward, countOnly bool) (serviceGoal, error) {
 	copied := append(json.RawMessage(nil), spec...)
 	var goal serviceGoal
 	if isGlobalSpec(spec) {
@@ -203,7 +207,7 @@ func rolloutGoal(match candidate, spec json.RawMessage, before json.RawMessage, 
 			candidate: match,
 			spec:      copied,
 			mode:      globalGoal{},
-			forward:   hasBefore,
+			forward:   forward,
 		}
 	} else {
 		replicas, err := replicatedDesiredTasks(spec)
@@ -223,9 +227,9 @@ func rolloutGoal(match candidate, spec json.RawMessage, before json.RawMessage, 
 				spec:      copied,
 				mode: replicatedGoal{
 					replicas: replicas,
-					native:   hasBefore && replicas > 0 && updateHasTasks(before),
+					native:   forward && replicas > 0 && updateHasTasks(before),
 				},
-				forward: hasBefore,
+				forward: forward,
 			}
 		}
 	}

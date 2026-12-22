@@ -1100,19 +1100,9 @@ func (c *Controller) verifyRollout(ctx context.Context, intents []state.Intent, 
 		if err != nil {
 			return err
 		}
-		before := i.Before
-		if i.Kind == "create" {
-			before = nil
-		}
-		goal, err := rolloutGoal(taskMatch{serviceID: receipt.ID, generation: i.Generation}, receipt.Spec, before, false)
+		goal, err := newRolloutGoal(taskMatch{serviceID: receipt.ID, generation: i.Generation}, receipt.Spec, i.Before, i.Kind == "update", false)
 		if err != nil {
 			return err
-		}
-		// Older update receipts may omit the preimage; their intent kind still denotes a forward replacement.
-		goal.forward = i.Kind == "update"
-		if mode, ok := goal.mode.(replicatedGoal); ok {
-			mode.native = goal.forward && mode.replicas > 0 && updateHasTasks(i.Before)
-			goal.mode = mode
 		}
 		watch := newRolloutWatch(goal, startBudget{uptime: uptime}, rolloutTiming{})
 		if isGlobalSpec(receipt.Spec) {

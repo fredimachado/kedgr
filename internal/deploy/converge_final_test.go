@@ -385,6 +385,53 @@ func TestFinalVerificationRechecksHealthDuringDrain(t *testing.T) {
 		})
 	}
 }
+
+type finalInventoryFake struct {
+	*finalObservationFake
+	nodeReads []int
+}
+
+func (f *finalInventoryFake) Nodes(context.Context) ([]engine.Node, error) {
+	f.nodeReads = append(f.nodeReads, f.polls)
+	if f.fault == "nodes" && f.polls == 2 {
+		return nil, errors.New("candidate node inventory unavailable")
+	}
+	return []engine.Node{readyNode("n1", "test", map[string]string{"kedgr.server": "test"})}, nil
+}
+
+func TestFinalVerificationClassifiesCurrentDrainEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		fault     string
+		kind      finalFailureKind
+		code      reason.Code
+		nodes     []int
+		delivered [][]string
+	}{
+		{"read", finalDrain, reason.RolloutFinalDrainFailed, []int{1}, [][]string{{"candidate", "older"}}},
+		{"nodes", finalHealth, reason.RolloutFinalHealthFailed, []int{1, 2}, [][]string{{"candidate", "older"}, {"candidate"}}},
+	} {
+		t.Run(tc.fault, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, f, intents, d, _, _ := finalObservationFixture(t, finalObservationCase{fault: tc.fault, overlap: true}, false)
+				e := &finalInventoryFake{finalObservationFake: f}
+				c.Engine = e
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				err := c.verifyRollout(ctx, intents, d.prepared.Request.Manifest.Apps["web"])
+				assertFinalObservationError(t, err, tc.kind, tc.code)
+				if !slices.Equal(f.refs, []string{"svc", "svc-id", "svc-id"}) || !slices.Equal(f.listings, []string{"svc-id", "svc-id"}) {
+					t.Errorf("inspection refs=%v listings=%v, want [svc svc-id svc-id] / [svc-id svc-id]", f.refs, f.listings)
+				}
+				if !slices.Equal(e.nodeReads, tc.nodes) || !slices.Equal(f.probes, []string{"c-candidate"}) {
+					t.Errorf("node polls=%v health probes=%v, want %v / [c-candidate]", e.nodeReads, f.probes, tc.nodes)
+				}
+				if !slices.EqualFunc(f.delivered, tc.delivered, slices.Equal[[]string]) {
+					t.Errorf("delivered=%v, want %v", f.delivered, tc.delivered)
+				}
+			})
+		})
+	}
+}
 func TestFinalGlobalVerificationRejectsPause(t *testing.T) {
 	for _, status := range []string{"paused", "rollback_paused"} {
 		t.Run(status, func(t *testing.T) {
