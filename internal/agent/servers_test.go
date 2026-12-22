@@ -11,6 +11,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/scope"
+	"kedgr/internal/state"
 )
 
 // boundedRead refuses a read without the request's bounded context, as the real engine cannot send a request without one.
@@ -166,6 +167,79 @@ func TestServersRouteCountsOnlyThisEnvironmentsTasks(t *testing.T) {
 		}
 		if !rows[1].Agent || rows[0].Agent || rows[2].Agent || !reflect.DeepEqual(rows[0].Labels, map[string]string{"kedgr.server": "api2"}) {
 			t.Errorf("%s: rows %+v; want only box as the agent, and api2's label", ids[i], rows)
+		}
+	}
+}
+
+// unlabelledService is a service with no Kedgr labels, as an adopted service stays until its first deploy, restart or scale.
+func unlabelledService(serviceID, name string) engine.InventoryService {
+	spec, err := json.Marshal(map[string]any{"Name": name, "Labels": map[string]string{}})
+	if err != nil {
+		panic(err)
+	}
+	return engine.InventoryService{ID: serviceID, Spec: spec}
+}
+
+// bindService records b in the environment's store the way a successful deploy does, which is how an adoption records the
+// exact service ID it binds.
+func bindService(t *testing.T, s *state.Store, b state.Binding) {
+	t.Helper()
+	ctx := t.Context()
+	seed, _, err := s.Admit(ctx, state.Admission{RequestID: "seed-" + b.ServiceID, ActorID: "admin", Kind: "deploy", App: b.App, PublicRequest: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := &state.Release{App: b.App, Digest: "digest-" + b.App, Manifest: json.RawMessage(`{}`), Bindings: []state.Binding{b}}
+	if err = s.Finish(ctx, seed.ID, state.Outcome{State: "succeeded", Release: release}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServersRouteCountsAdoptedServiceByBinding(t *testing.T) {
+	demo := scope.ID{Project: "demo", Environment: "lab"}
+	running := func(id, node string) engine.ServiceTask {
+		return engine.ServiceTask{ID: id, NodeID: node, State: "running", DesiredState: "running"}
+	}
+	c := &serverCluster{
+		nodes: []engine.Node{
+			{ID: "n3", Hostname: "w3", Role: "worker"},
+			{ID: "n1", Hostname: "box", Role: "manager"},
+			{ID: "n2", Hostname: "w2", Role: "worker"},
+		},
+		services: []engine.InventoryService{
+			unlabelledService("s-adopted", "adopted"),
+			// Same name as demo's binding below, but a different service ID: it must not be claimed by name.
+			unlabelledService("s-lookalike", "demo-lab-api-web"),
+			ownedService(demo, "s-owned"),
+		},
+		tasks: map[string][]engine.ServiceTask{
+			"s-adopted":   {running("t1", "n2"), running("t2", "n2")},
+			"s-lookalike": {running("t3", "n3")},
+			"s-owned":     {running("t4", "n1")},
+		},
+	}
+	h, ids, readers := serversHost(t, c)
+	store := h.runtimes[demo].deployment.Store
+	bindService(t, store, state.Binding{App: "api", Role: "web", Unit: 1, Name: "demo-lab-api-web", ServiceID: "s-adopted"})
+	// s-owned is both labelled and bound, so its one running task counts once.
+	bindService(t, store, state.Binding{App: "api", Role: "worker", Unit: 1, Name: "demo-lab-api-worker", ServiceID: "s-owned"})
+	// The shop environment has no binding, so demo's adopted service counts for nothing there.
+	for i, want := range [][3]int{{1, 2, 0}, {0, 0, 0}} {
+		w := serve(h, "GET", ids[i].APIPath()+"servers", readers[i], "")
+		if w.Code != 200 {
+			t.Fatalf("%s: %d %s", ids[i], w.Code, w.Body.String())
+		}
+		rows := decodeServers(t, w.Body.String())
+		var names []string
+		tasks := [3]int{}
+		for j, row := range rows {
+			names = append(names, row.Name)
+			if j < 3 {
+				tasks[j] = row.Tasks
+			}
+		}
+		if !reflect.DeepEqual(names, []string{"box", "w2", "w3"}) || tasks != want {
+			t.Errorf("%s: servers %v with tasks %v; want [box w2 w3] with %v", ids[i], names, tasks, want)
 		}
 	}
 }

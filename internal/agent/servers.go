@@ -12,18 +12,44 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/nodeproto"
 	"kedgr/internal/scope"
+	"kedgr/internal/state"
 )
 
 // handleServers lists the servers of the agent's Swarm cluster, each under the name ServerNames gives its node, with the
-// running tasks of this environment on it. A Docker failure is 503 through dockerReadError.
+// running tasks of this environment on it. A Docker failure is 503 through dockerReadError, and a bindings read that fails
+// is 503 state_unavailable.
 func (rt *routeRuntime) handleServers(call routeCall) {
-	rows, err := clusterServers(call.readCtx, rt.e, rt.c.ID())
+	bound, err := boundServiceIDs(call.readCtx, storeOf(rt.d))
+	if err != nil {
+		writeError(call.w, 503, "state_unavailable", "state unavailable")
+		return
+	}
+	rows, err := clusterServers(call.readCtx, rt.e, rt.c.ID(), bound)
 	writeReadResult(call.w, rows, err)
 }
 
+// boundServiceIDs is the set of service IDs this environment's bindings record. An adoption records the exact ID of the
+// service it binds, which carries no Kedgr labels until its first deploy, restart or scale. A nil store has no bindings.
+func boundServiceIDs(ctx context.Context, store *state.Store) (map[string]bool, error) {
+	if store == nil {
+		return nil, nil
+	}
+	bindings, err := store.Bindings(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	ids := make(map[string]bool, len(bindings))
+	for _, b := range bindings {
+		if b.ServiceID != "" {
+			ids[b.ServiceID] = true
+		}
+	}
+	return ids, nil
+}
+
 // clusterServers reads the cluster's nodes, the agent's own node and this environment's services and tasks, and gives one
-// row per node, sorted by name.
-func clusterServers(ctx context.Context, e *engine.Engine, id scope.ID) ([]api.Server, error) {
+// row per node, sorted by name. bound is the set of service IDs bound to the environment.
+func clusterServers(ctx context.Context, e *engine.Engine, id scope.ID, bound map[string]bool) ([]api.Server, error) {
 	host, err := agentHost(e)
 	if err != nil {
 		return nil, err
@@ -37,7 +63,7 @@ func clusterServers(ctx context.Context, e *engine.Engine, id scope.ID) ([]api.S
 	if err != nil {
 		return nil, err
 	}
-	tasks, err := runningTasksByNode(ctx, cluster, id)
+	tasks, err := runningTasksByNode(ctx, cluster, id, bound)
 	if err != nil {
 		return nil, err
 	}
@@ -61,8 +87,10 @@ func clusterServers(ctx context.Context, e *engine.Engine, id scope.ID) ([]api.S
 	return rows, nil
 }
 
-// runningTasksByNode counts the running tasks of the services the environment id owns, by node ID.
-func runningTasksByNode(ctx context.Context, cluster engine.Cluster, id scope.ID) (map[string]int, error) {
+// runningTasksByNode counts the running tasks, by node ID, of the services the environment id owns: those whose labels
+// match it, and those whose ID is in bound. A service is visited once, so one that is both is counted once, and a service
+// is never claimed by its name.
+func runningTasksByNode(ctx context.Context, cluster engine.Cluster, id scope.ID, bound map[string]bool) (map[string]int, error) {
 	services, err := cluster.InventoryServices(ctx)
 	if err != nil {
 		return nil, err
@@ -73,7 +101,7 @@ func runningTasksByNode(ctx context.Context, cluster engine.Cluster, id scope.ID
 		if json.Unmarshal(s.Spec, &spec) != nil {
 			return nil, errors.New("service spec unreadable")
 		}
-		if !id.Owns(spec.Labels) {
+		if !bound[s.ID] && !id.Owns(spec.Labels) {
 			continue
 		}
 		tasks, err := cluster.ServiceTasks(ctx, s.ID)
