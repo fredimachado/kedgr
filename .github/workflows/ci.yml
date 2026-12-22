@@ -174,11 +174,17 @@ jobs:
 
       # The agent's concurrency (inspect pool, metrics collector, shared statfs calls) runs on Linux,
       # so the race detector runs there; the other platforms cover the CLI and portable code.
-      # On ubuntu-latest, each package, including internal/agent and internal/deploy, should finish
-      # in under 300 s (half the timeout). At 300 s or more, profile before raising the timeout (#289).
+      # On ubuntu-latest, each package, including internal/agent, and each half of internal/deploy should
+      # finish in under 300 s (half the timeout). At 300 s or more, profile before raising the timeout (#289).
+      # internal/deploy is left out here because the race-deploy job runs it.
       - name: Run tests with the race detector
         if: runner.os == 'Linux'
-        run: go test -race -count=1 -timeout 600s ./...
+        # Explicit Bash enables pipefail, so a failed go list fails the step.
+        shell: bash
+        run: |
+          list=$(go list ./... | grep -vx 'kedgr/internal/deploy')
+          mapfile -t packages <<< "$list"
+          go test -race -count=1 -timeout 600s "${packages[@]}"
 
       - name: Run e2e-tagged tests with the race detector
         if: runner.os == 'Linux'
@@ -209,6 +215,40 @@ jobs:
           name: test-events-${{ runner.os }}
           path: ${{ runner.temp }}/tests*.json
           retention-days: 3
+
+  # internal/deploy is the longest race run, so its tests run as two halves on their own runners.
+  # The same pattern goes to -run in one half and to -skip in the other, so every test runs exactly once.
+  race-deploy:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - half: 1/2
+            select: -run
+          - half: 2/2
+            select: -skip
+    name: ${{ format('Race internal/deploy ({0})', matrix.half) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Download Go modules
+        shell: bash
+        run: bash scripts/ci/retry-download.sh go mod download
+
+      - name: Run the internal/deploy tests with the race detector
+        env:
+          SELECT: ${{ matrix.select }}
+        run: go test -race -count=1 -timeout 600s "$SELECT" '^Test[A-I]' ./internal/deploy
 
   # #605: a Windows GC fault that Linux -race cannot see. Nightly/full only so
   # pull request CI time stays unchanged.
@@ -430,7 +470,7 @@ jobs:
 
   result:
     name: CI result
-    needs: [changes, lint, tests, race-windows, build, harness, e2e, host-contract, lint-actions]
+    needs: [changes, lint, tests, race-deploy, race-windows, build, harness, e2e, host-contract, lint-actions]
     if: always()
     runs-on: ubuntu-latest
     steps:

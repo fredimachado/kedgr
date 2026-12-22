@@ -22,7 +22,9 @@
 - Use `state.CopyTestDatabase` for an empty migrated store. Only schema,
   migration and opener tests opt into fresh databases through the `state.Open`
   guard. Keep each package's race run under 300 s, half the CI timeout.
-  Profile before raising that limit.
+  CI runs `internal/deploy` as two halves, so its budget is per half. One half is
+  `go test -race -count=1 -timeout 600s -run '^Test[A-I]' ./internal/deploy`;
+  the other takes `-skip` in place of `-run`. Profile before raising that limit.
 - Register SQLite hooks once per process and remove fixture subscriptions
   during cleanup. The pinned driver installs every registered function on
   every new connection, so repeated registrations slow store opens.
