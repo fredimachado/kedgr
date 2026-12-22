@@ -638,16 +638,32 @@ check_judged() {
 }
 # redis_unread: both Redis checks are there, and unknown because the server could not be read.
 redis_unread() { check_reads "down:$redis_name" unknown "$unread_detail" && check_reads "restarts:$redis_name" unknown "$unread_detail"; }
-# redis_misjudged: the checks could be read, and one of the Redis checks is missing or says anything else.
-redis_misjudged() { cli checks --json </dev/null >/dev/null && ! redis_unread; }
+# wake_monitor: has the monitor read the inventory at once, and again five seconds later, instead of at its three-minute
+# timer. The events of a container of any Compose project on the agent's server do that. This one names a project of its
+# own and no service, so the inventory lists no role for it and it gets no check, and it is gone once it has run.
+pg_image=$(complete_listing inside "$pg_box" docker ps --filter "label=com.docker.compose.project=${pg_name%/*}" --format '{{.Image}}') ||
+  die "cannot read the PostgreSQL image on pg"
+[ -n "$pg_image" ] && [ "$(wc -l <<<"$pg_image")" -eq 1 ] || die "expected one PostgreSQL container on pg, got: $pg_image"
+wake_monitor() {
+  inside "$pg_box" docker run --rm --pull never --network none --label "com.docker.compose.project=$PROJECT-$ENVN-wake-$nonce"     --entrypoint true "$pg_image" </dev/null >/dev/null
+}
+# failed_reads: how many inventory reads the agent has logged that could not read redis.
+failed_reads() {
+  local journal
+  journal=$(inside "$pg_box" journalctl -u kedgr.service -o cat --no-pager </dev/null) || return 1
+  awk '/server unavailable for apps.*redis/ { n++ } END { print n + 0 }' <<<"$journal"
+}
+failed_reads_reach() { [ "$(failed_reads)" -ge "$1" ]; }
 # redis_app_alerts: how many alerts name a check of the Redis app.
 redis_app_alerts() {
   local requests
   requests=$(hook_requests) || return 1
   jq --arg path "$env_hook_path" --arg n "$redis_name" '[.[] | select(.method == "POST" and .path == $path) | .body | fromjson | select(.kind == "check" and (.name == "down:" + $n or .name == "restarts:" + $n))] | length' <<<"$requests"
 }
-wait_long "healthy Redis down check" 20 check_reads "down:$redis_name" ok || die "the Redis down check did not become ok"
-wait_long "healthy PostgreSQL down check" 20 check_reads "down:$pg_name" ok || die "the PostgreSQL down check did not become ok"
+wake_monitor || die "cannot cause a container event on pg"
+# The checks of an app are not judged for two minutes after its deploy ends.
+wait_long "healthy Redis down check" 12 check_reads "down:$redis_name" ok || die "the Redis down check did not become ok"
+wait_long "healthy PostgreSQL down check" 12 check_reads "down:$pg_name" ok || die "the PostgreSQL down check did not become ok"
 check_judged "restarts:$redis_name" || die "no judged Redis restart check before stopping the node"
 check_judged "restarts:$pg_name" || die "no judged PostgreSQL restart check before stopping the node"
 
@@ -656,24 +672,30 @@ inside "$redis_box" systemctl stop kedgr-node.service </dev/null || die "cannot 
 redis_running=$(complete_listing inside "$redis_box" docker ps -q --filter "label=com.docker.compose.project=${redis_name%/*}" --filter "status=running") ||
   die "cannot list the containers on redis"
 expect_eq "Redis keeps running without the kedgr node" 1 "$(grep -c . <<<"$redis_running")"
+wake_monitor || die "cannot cause a container event on pg"
+if wait_long "unknown Redis checks" 4 redis_unread; then
+  pass "the Redis down and restart checks are unknown while the server cannot be read"
+else
+  fail "the Redis down and restart checks are unknown while the server cannot be read" "$(cli checks --json </dev/null)"
+fi
+unread_since=$SECONDS
 if wait_long "server:redis critical webhook alert" 8 cluster_alerts_matching critical "server:redis: server redis is unreachable" server:redis; then
   pass "received server:redis critical alert in fake webhook"
 else
   fail "received server:redis critical alert in fake webhook" "$(hook_requests)"
 fi
-# The inventory is read every three minutes while Docker's events flow.
-if wait_long "unknown Redis checks" 20 redis_unread; then
-  pass "the Redis down and restart checks are unknown while the server cannot be read"
-else
-  fail "the Redis down and restart checks are unknown while the server cannot be read" "$(cli checks --json </dev/null)"
-fi
-# A shortfall is critical after two minutes, and an inventory comes at least every three: 24 rounds of 15 s cover both.
-if wait_long "a judged Redis check" 24 redis_misjudged 2>/dev/null; then
-  fail "the Redis checks stay unknown past the two-minute confirmation" "$(cli checks --json </dev/null)"
-elif redis_unread; then
+# A shortfall is critical once it has lasted monitor.DownConfirm, two minutes. The alert above has used up a part of them.
+confirmation_over() { [ "$SECONDS" -gt $((unread_since + 120)) ]; }
+wait_long "end of the two-minute confirmation" 9 confirmation_over || die "the two-minute confirmation did not end"
+# Of the two reads an event causes, the second one comes after the checks have run on the first.
+reads=$(failed_reads) || die "cannot count the failed reads before the event"
+wake_monitor || die "cannot cause a container event on pg"
+wait_long "two inventory reads after the confirmation" 4 failed_reads_reach $((reads + 2)) ||
+  die "the agent logged no two inventory reads after the event"
+if redis_unread; then
   pass "the Redis checks stay unknown past the two-minute confirmation"
 else
-  fail "the Redis checks stay unknown past the two-minute confirmation" "the checks could not be read"
+  fail "the Redis checks stay unknown past the two-minute confirmation" "$(cli checks --json </dev/null)"
 fi
 if check_reads "down:$pg_name" ok && check_judged "restarts:$pg_name"; then
   pass "the PostgreSQL checks are judged while the redis server cannot be read"
@@ -694,7 +716,8 @@ if wait_long "server:redis recovered webhook alert" 8 cluster_alerts_matching ok
 else
   fail "received server:redis recovered alert in fake webhook" "$(hook_requests)"
 fi
-if wait_long "healthy Redis down check after the node is back" 20 check_reads "down:$redis_name" ok && check_judged "restarts:$redis_name"; then
+wake_monitor || die "cannot cause a container event on pg"
+if wait_long "healthy Redis down check after the node is back" 4 check_reads "down:$redis_name" ok && check_judged "restarts:$redis_name"; then
   pass "the Redis checks are judged again once the server can be read"
 else
   fail "the Redis checks are judged again once the server can be read" "$(cli checks --json </dev/null)"
