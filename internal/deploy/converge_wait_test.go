@@ -524,7 +524,7 @@ func TestConvergeHoldAndDrainShareNoGrace(t *testing.T) {
 		})
 	})
 
-	t.Run("replicated forward update enters fixed drain budget once and lost health cannot extend it", func(t *testing.T) {
+	t.Run("replicated forward update enters fixed drain budget once and lost health invalidates hold without extending drain", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
 			healthyDraining := pollFixture{
@@ -545,7 +545,15 @@ func TestConvergeHoldAndDrainShareNoGrace(t *testing.T) {
 				},
 				health: map[string]string{"c-t1": "healthy", "c-t2": "starting"},
 			}
-			r := newWatchPollReader("svc-1", healthyDraining, unhealthyDraining)
+			fullyComplete := pollFixture{
+				service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep2, UpdateStatus: engine.UpdateStatus{State: "completed"}},
+				tasks: []engine.ServiceTask{
+					convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1"),
+					convergeTask("t2", "svc-1", "op-new", "running", "running", 2, "n1"),
+				},
+				health: map[string]string{"c-t1": "healthy", "c-t2": "healthy"},
+			}
+			r := newWatchPollReader("svc-1", healthyDraining, unhealthyDraining, fullyComplete)
 			var dlMu sync.Mutex
 			var lastDeadline time.Time
 			r.onInspect = func(ctx context.Context, _ int) (bool, engine.ServiceSnapshot, error) {
@@ -588,24 +596,57 @@ func TestConvergeHoldAndDrainShareNoGrace(t *testing.T) {
 				t.Fatalf("drainCutoff observed in poll = %v, want %v", d, wantDrainCutoff)
 			}
 
-			// At t=10s lose health, then at t=15s regain health: drainCutoff MUST NOT move past t=40s.
+			// First health loss at t=10s: invalidates the completed hold without changing drainCutoff.
 			t2 := time.NewTimer(4 * time.Second)
 			<-t2.C
 			r.setPoll(1)
 			r.send(healthStatus("svc-1"))
 			synctest.Wait()
 
+			// At t=15s restore complete coverage WITH retirement and native completion: settlement must wait for a fresh
+			// 5s hold (until t=20s), not settle immediately on the invalidated hold.
 			t3 := time.NewTimer(5 * time.Second)
 			<-t3.C
-			r.setPoll(0)
+			r.setPoll(2)
 			r.send(healthStatus("svc-1"))
 			synctest.Wait()
-			t3b := time.NewTimer(6 * time.Second)
+			select {
+			case err := <-done:
+				t.Fatalf("settled immediately at t=15s after health loss without a fresh hold (err=%v)", err)
+			default:
+			}
+			t3b := time.NewTimer(3 * time.Second)
 			<-t3b.C
 			r.send(healthStatus("svc-1"))
 			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("settled at t=18s before fresh 5s hold elapsed (err=%v)", err)
+			default:
+			}
 			if d := getDeadline(); !d.Equal(wantDrainCutoff) {
-				t.Fatalf("regaining health extended drainCutoff to %v, want fixed %v", d, wantDrainCutoff)
+				t.Fatalf("restoring coverage changed drainCutoff to %v, want fixed %v", d, wantDrainCutoff)
+			}
+
+			// Second health loss at t=19s (before t=20s fresh hold completes), then regain healthy draining at t=22s and
+			// hold again past t=27s: original absolute drainCutoff (t=40s) MUST remain unchanged.
+			t4 := time.NewTimer(time.Second)
+			<-t4.C
+			r.setPoll(1)
+			r.send(healthStatus("svc-1"))
+			synctest.Wait()
+
+			t5 := time.NewTimer(3 * time.Second)
+			<-t5.C
+			r.setPoll(0)
+			r.send(healthStatus("svc-1"))
+			synctest.Wait()
+			t5b := time.NewTimer(6 * time.Second)
+			<-t5b.C
+			r.send(healthStatus("svc-1"))
+			synctest.Wait()
+			if d := getDeadline(); !d.Equal(wantDrainCutoff) {
+				t.Fatalf("second loss and recovery extended drainCutoff to %v, want fixed %v", d, wantDrainCutoff)
 			}
 
 			select {
@@ -619,6 +660,116 @@ func TestConvergeHoldAndDrainShareNoGrace(t *testing.T) {
 			case <-time.After(2 * time.Minute):
 				t.Fatal("watch did not expire at fixed drainCutoff")
 			}
+		})
+	})
+
+	t.Run("replicated forward update returns drain deadline capped by parent on immediate and delayed settlement", func(t *testing.T) {
+		fullyComplete := pollFixture{
+			service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep2, UpdateStatus: engine.UpdateStatus{State: "completed"}},
+			tasks: []engine.ServiceTask{
+				convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1"),
+				convergeTask("t2", "svc-1", "op-new", "running", "running", 2, "n1"),
+			},
+			health: map[string]string{"c-t1": "healthy", "c-t2": "healthy"},
+		}
+		healthyDraining := pollFixture{
+			service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep2, UpdateStatus: engine.UpdateStatus{State: "updating"}},
+			tasks: []engine.ServiceTask{
+				convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1"),
+				convergeTask("t2", "svc-1", "op-new", "running", "running", 2, "n1"),
+				convergeTask("old-1", "svc-1", "op-old", "shutdown", "running", 1, "n1"),
+			},
+			health: map[string]string{"c-t1": "healthy", "c-t2": "healthy"},
+		}
+
+		t.Run("immediate settlement on hold completion", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				r := newWatchPollReader("svc-1", fullyComplete)
+				w := newRolloutWatch(goal, startBudget{limit: 3}, rolloutTiming{
+					window: 120 * time.Second,
+					cutoff: start.Add(120 * time.Second),
+					hold:   5 * time.Second,
+					drain:  30 * time.Second,
+				})
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+
+				deadline, err := w.wait(ctx, r)
+				if err != nil {
+					t.Fatalf("wait: %v", err)
+				}
+				want := start.Add(5*time.Second + 30*time.Second + rolloutVerificationGrace)
+				if !deadline.Equal(want) {
+					t.Fatalf("settled deadline = %v, want fixed drain deadline %v", deadline, want)
+				}
+			})
+		})
+
+		t.Run("delayed drain after hold completion", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				r := newWatchPollReader("svc-1", healthyDraining, fullyComplete)
+				w := newRolloutWatch(goal, startBudget{limit: 3}, rolloutTiming{
+					window: 120 * time.Second,
+					cutoff: start.Add(120 * time.Second),
+					hold:   5 * time.Second,
+					drain:  30 * time.Second,
+				})
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+
+				type waitRes struct {
+					deadline time.Time
+					err      error
+				}
+				done := make(chan waitRes, 1)
+				exited := make(chan struct{})
+				go func() {
+					defer close(exited)
+					d, err := w.wait(ctx, r)
+					done <- waitRes{deadline: d, err: err}
+				}()
+				defer func() { cancel(); <-exited }()
+
+				// Hold finishes at t=5s while still draining; drain finishes at t=12s.
+				t1 := time.NewTimer(12 * time.Second)
+				<-t1.C
+				r.setPoll(1)
+				r.send(healthStatus("svc-1"))
+				res := <-done
+				if res.err != nil {
+					t.Fatalf("wait: %v", res.err)
+				}
+				want := start.Add(5*time.Second + 30*time.Second + rolloutVerificationGrace)
+				if !res.deadline.Equal(want) {
+					t.Fatalf("settled deadline = %v, want fixed drain deadline %v", res.deadline, want)
+				}
+			})
+		})
+
+		t.Run("earlier parent deadline caps drain budget", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				r := newWatchPollReader("svc-1", fullyComplete)
+				w := newRolloutWatch(goal, startBudget{limit: 3}, rolloutTiming{
+					window: 120 * time.Second,
+					cutoff: start.Add(120 * time.Second),
+					hold:   5 * time.Second,
+					drain:  30 * time.Second,
+				})
+				parentDeadline := start.Add(20 * time.Second)
+				ctx, cancel := context.WithDeadline(context.Background(), parentDeadline)
+				defer cancel()
+
+				deadline, err := w.wait(ctx, r)
+				if err != nil {
+					t.Fatalf("wait: %v", err)
+				}
+				if !deadline.Equal(parentDeadline) {
+					t.Fatalf("settled deadline = %v, want earlier parent deadline %v", deadline, parentDeadline)
+				}
+			})
 		})
 	})
 }
@@ -955,8 +1106,9 @@ func TestConvergeWakesAndUnsubscribes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("matching event bursts and resync wake immediately while unrelated events do not", func(t *testing.T) {
+	t.Run("genuine resync wakes immediately while unrelated events do not", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
 			unhealthy := pollFixture{
 				service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep1},
 				tasks:   []engine.ServiceTask{convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1")},
@@ -995,18 +1147,91 @@ func TestConvergeWakesAndUnsubscribes(t *testing.T) {
 				t.Fatalf("unrelated event triggered poll: before=%d after=%d", beforeUnrelated, afterUnrelated)
 			}
 
-			// Burst of matching events + resync coalesces into immediate wakeup and settles.
+			// Genuine hub resync is the only wake stimulus and must settle immediately.
 			r.setPoll(1)
-			r.send(healthStatus("svc-1"))
-			r.send(healthStatus("svc-1"))
-			r.send(engine.Event{Type: "resync"})
+			r.send(engine.Event{Type: engine.ResyncType, Action: engine.ResyncAction})
 			select {
 			case err := <-done:
 				if err != nil {
-					t.Fatalf("wait after matching burst: %v", err)
+					t.Fatalf("wait after resync: %v", err)
 				}
 			case <-time.After(100 * time.Millisecond):
-				t.Fatal("matching event did not wake watch immediately")
+				t.Fatal("resync event did not wake watch immediately")
+			}
+			if elapsed := time.Since(start); elapsed != 0 {
+				t.Fatalf("resync settled after %v, want immediate wake at 0s", elapsed)
+			}
+			if r.unsubCount.Load() != 1 || r.activeSubs.Load() != 0 {
+				t.Fatalf("cleanup unsub=%d active=%d, want 1/0", r.unsubCount.Load(), r.activeSubs.Load())
+			}
+		})
+	})
+
+	t.Run("matching event burst while unhealthy coalesces into one extra observation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			unhealthy := pollFixture{
+				service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep1},
+				tasks:   []engine.ServiceTask{convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1")},
+				health:  map[string]string{"c-t1": "starting"},
+			}
+			healthy := pollFixture{
+				service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep1},
+				tasks:   []engine.ServiceTask{convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1")},
+				health:  map[string]string{"c-t1": "healthy"},
+			}
+			r := newWatchPollReader("svc-1", unhealthy, healthy)
+			releasePoll0 := make(chan struct{})
+			r.onInspect = func(_ context.Context, call int) (bool, engine.ServiceSnapshot, error) {
+				if call == 1 {
+					<-releasePoll0
+				}
+				return false, engine.ServiceSnapshot{}, nil
+			}
+			w := newRolloutWatch(goal, startBudget{}, rolloutTiming{})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			done := make(chan error, 1)
+			exited := make(chan struct{})
+			go func() {
+				defer close(exited)
+				_, err := w.wait(ctx, r)
+				done <- err
+			}()
+			defer func() { cancel(); <-exited }()
+
+			// Wait until poll 0 is blocked in InspectService, then queue a burst of 5 matching events while unhealthy.
+			synctest.Wait()
+			beforeBurst, _, _, _ := r.pollCounts()
+			if beforeBurst != 1 {
+				t.Fatalf("beforeBurst = %d, want 1", beforeBurst)
+			}
+			for range 5 {
+				r.send(healthStatus("svc-1"))
+			}
+			close(releasePoll0)
+			synctest.Wait()
+
+			afterBurst, _, _, _ := r.pollCounts()
+			if afterBurst != beforeBurst+1 {
+				t.Fatalf("burst of 5 events caused %d extra polls (before=%d after=%d), want exactly 1", afterBurst-beforeBurst, beforeBurst, afterBurst)
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("watch ended while service remained unhealthy: %v", err)
+			default:
+			}
+
+			// Now let the service become healthy and settle cleanly on one matching event.
+			r.setPoll(1)
+			r.send(healthStatus("svc-1"))
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("wait after healthy event: %v", err)
+				}
+			case <-time.After(100 * time.Millisecond):
+				t.Fatal("healthy event did not wake watch immediately")
 			}
 			if r.unsubCount.Load() != 1 || r.activeSubs.Load() != 0 {
 				t.Fatalf("cleanup unsub=%d active=%d, want 1/0", r.unsubCount.Load(), r.activeSubs.Load())

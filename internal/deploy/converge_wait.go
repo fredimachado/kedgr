@@ -118,12 +118,28 @@ func (w *rolloutWatch) Converge(ctx context.Context, e convergenceReader) rollou
 		return rolloutObservation{state: failed{cause: w.expired()}, presence: snap.facts.presence}
 	}
 	if s, ok := state.(settled); ok {
-		s.deadline, _ = readCtx.Deadline()
+		if !w.drainCutoff.IsZero() {
+			s.deadline = effectiveDeadline(ctx, w.drainCutoff)
+		} else {
+			s.deadline, _ = readCtx.Deadline()
+		}
 		state = s
 	}
 	return rolloutObservation{
 		state:    state,
 		presence: snap.facts.presence,
+	}
+}
+
+func effectiveDeadline(ctx context.Context, cutoff time.Time) time.Time {
+	parent, hasParent := ctx.Deadline()
+	switch {
+	case cutoff.IsZero():
+		return parent
+	case !hasParent || cutoff.Before(parent):
+		return cutoff
+	default:
+		return parent
 	}
 }
 
@@ -146,6 +162,27 @@ func (w *rolloutWatch) accountStarts(failures []string) *errStartAttempts {
 		return &errStartAttempts{Failed: len(w.failedStarts), Limit: w.budget.limit}
 	}
 	return nil
+}
+
+// confirmHold tracks the healthy hold window and, once the hold completes on a replicated forward update, enters the
+// fixed drain budget exactly once. It returns (true, time.Time{}) when the hold is complete, or (false, holdEnd) while
+// waiting for a fresh poll started at or after holdEnd.
+func (w *rolloutWatch) confirmHold(snap rolloutSnapshot, now time.Time) (bool, time.Time) {
+	if w.timing.hold > 0 {
+		if w.healthySince.IsZero() {
+			w.healthySince = now
+			return false, w.healthySince.Add(w.timing.hold)
+		}
+		holdEnd := w.healthySince.Add(w.timing.hold)
+		if snap.started.Before(holdEnd) {
+			return false, holdEnd
+		}
+	}
+	_, isReplicated := w.goal.mode.(replicatedGoal)
+	if isReplicated && w.goal.forward && w.drainCutoff.IsZero() {
+		w.drainCutoff = now.Add(w.timing.drain).Add(rolloutVerificationGrace)
+	}
+	return true, time.Time{}
 }
 
 func (w *rolloutWatch) advance(snap rolloutSnapshot, now time.Time) convergence {
@@ -174,15 +211,8 @@ func (w *rolloutWatch) advance(snap rolloutSnapshot, now time.Time) convergence 
 		}
 		_, isReplicated := w.goal.mode.(replicatedGoal)
 		if isReplicated && w.goal.forward && (r.missing == missingDrain || r.missing == missingCompletion) {
-			if w.healthySince.IsZero() {
-				w.healthySince = now
-			}
-			holdEnd := w.healthySince.Add(w.timing.hold)
-			if w.timing.hold > 0 && snap.started.Before(holdEnd) {
-				return progressing{missing: r.missing, next: holdEnd}
-			}
-			if w.drainCutoff.IsZero() && w.timing.drain > 0 {
-				w.drainCutoff = now.Add(w.timing.drain).Add(rolloutVerificationGrace)
+			if done, next := w.confirmHold(snap, now); !done {
+				return progressing{missing: r.missing, next: next}
 			}
 			return r
 		}
@@ -195,19 +225,9 @@ func (w *rolloutWatch) advance(snap rolloutSnapshot, now time.Time) convergence 
 			w.best = snap.facts.ready
 			w.timing.cutoff = now.Add(w.timing.window)
 		}
-		if w.timing.hold == 0 {
-			w.lastMissing = 0
-			return r
-		}
-		if w.healthySince.IsZero() {
-			w.healthySince = now
+		if done, next := w.confirmHold(snap, now); !done {
 			w.lastMissing = missingHealth
-			return progressing{missing: missingHealth, next: w.healthySince.Add(w.timing.hold)}
-		}
-		holdEnd := w.healthySince.Add(w.timing.hold)
-		if snap.started.Before(holdEnd) {
-			w.lastMissing = missingHealth
-			return progressing{missing: missingHealth, next: holdEnd}
+			return progressing{missing: missingHealth, next: next}
 		}
 		w.lastMissing = 0
 		return r
