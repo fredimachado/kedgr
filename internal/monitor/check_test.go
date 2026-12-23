@@ -465,8 +465,66 @@ func TestRestartLoopOverTime(t *testing.T) {
 	}
 }
 
-// While the server of a Compose project cannot be read, its restart checks stay, unknown, and what was counted before the gap
-// is what growth is measured from after it.
+// A warm-up ends with a read, not with the clock: with Docker's events open the inventory is read every three minutes, and the
+// check that runs between two reads knows no more than the last one showed. A slow loop that only the read after the window
+// completes neither recovers nor warns again, and recovers once when it has ended.
+func TestRestartWarmUpEndsWithARead(t *testing.T) {
+	ref := api.AppRef{Kind: "compose", Name: "shop"}
+	const warned = "🟠 demo/lab restarts:shop/db: a replica restarted 3 times in 10 minutes"
+	for _, tc := range []struct {
+		name   string
+		resume func(r *rig, w *RestartWatch) *RestartWatch // the watch that goes on
+	}{
+		{"after a gap", func(r *rig, w *RestartWatch) *RestartWatch {
+			for range 15 {
+				w.ObserveWithGaps(r.now.Add(time.Minute), nil, nil, map[api.AppRef]string{ref: "server not read"})
+				r.step(time.Minute)
+			}
+			return w
+		}},
+		{"after an agent start", func(r *rig, _ *RestartWatch) *RestartWatch {
+			r.attach()
+			return NewRestartWatch(func() time.Time { return r.now })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, openStore(t))
+			w := NewRestartWatch(func() time.Time { return r.now })
+			r.checks = []Check{w.Check(ref, "db")}
+			w.Observe(r.now, inventory(ref, "db", "c1", 37, false), nil)
+			w.Observe(r.now.Add(time.Minute), inventory(ref, "db", "c1", 40, false), nil)
+			r.step(time.Minute)
+			expectMessages(t, r.notifier.messages(), warned)
+
+			w = tc.resume(r, w)
+			r.checks = []Check{w.Check(ref, "db")}
+			counts := []int{40, 40, 41, 42, 43}
+			for minute := 0; minute < 15; minute++ {
+				r.now = r.now.Add(time.Minute)
+				if minute%3 == 0 {
+					w.Observe(r.now, inventory(ref, "db", "c1", counts[minute/3], false), nil)
+				}
+				r.step(0)
+				want := Unknown
+				if minute >= 12 {
+					want = Warning
+				}
+				if got := r.stored("restarts:shop/db"); got.State != want {
+					t.Errorf("minute %d: %s %q, want %s", minute, got.State, got.Detail, want)
+				}
+				if got := r.notifier.messages(); len(got) != 1 {
+					t.Fatalf("minute %d: messages %q, want only the first warning", minute, got)
+				}
+			}
+			for range 5 {
+				w.Observe(r.now.Add(3*time.Minute), inventory(ref, "db", "c1", 43, false), nil)
+				r.step(3 * time.Minute)
+			}
+			expectMessages(t, r.notifier.messages(), warned, "✅ demo/lab restarts:shop/db recovered")
+		})
+	}
+}
+
 // A role is judged OK only once the watch has looked at it for RestartWindow. After a gap that left it no counts inside the
 // window, or that hid it since the agent started, the watch looks at the role anew: restarts of the gap have no known time, and
 // no growth seen yet proves nothing. What the reads do show counts at once, and an app that was never unread is not held up.
@@ -544,6 +602,8 @@ func TestRestartWatchWarmsUpAfterLongGap(t *testing.T) {
 	}
 }
 
+// While the server of a Compose project cannot be read, its restart checks stay, unknown, and what was counted before the gap
+// is what growth is measured from after it.
 func TestRestartWatchKeepsUnreadProject(t *testing.T) {
 	const reason = "server not read"
 	t0 := time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC)
