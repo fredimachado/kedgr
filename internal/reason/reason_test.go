@@ -497,7 +497,7 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"session.service_exec_only", "service is only for exec", "", true},
 	{"session.timeout_run_only", "timeout is only for run", "", true},
 
-	{"deploy.unit_removal_failed", "the release is applied, but a service left from a higher per_server could not be removed; deploy again", "", false},
+	{"deploy.unit_removal_failed", "the release is applied, but a service left from a higher per_server could not be removed; deploy again", "deploy again", true},
 
 	{"run.oneoff_containers_unavailable", "one-off containers unavailable", "", false},
 	{"run.secret_redaction_unavailable", "secret redaction unavailable", "", false},
