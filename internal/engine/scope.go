@@ -223,7 +223,7 @@ func (hs *Hosts) helloResult(ctx context.Context, nodeID string, d *daemon) (int
 // Servers names every server, sorted: those whose Host the lookup holds itself, and every node of the cluster, registered
 // or not, so a caller sees a node it cannot reach. The caller owns the slice.
 func (hs *Hosts) Servers(ctx context.Context) ([]string, error) {
-	names, err := hs.names(ctx)
+	names, err := hs.Resolver().all(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -247,22 +247,6 @@ func (hs *Hosts) localServers() []string {
 	return names
 }
 
-// names is ServerNames over one read of the cluster's nodes, by node ID; nil without a node list.
-func (hs *Hosts) names(ctx context.Context) (map[string]string, error) {
-	if hs.nodes == nil {
-		return nil, nil
-	}
-	agentNode, err := hs.agentNodeID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	nodes, err := hs.nodes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return ServerNames(agentNode, hs.agent, nodes), nil
-}
-
 // AgentServer names the server the agent runs on.
 func (hs *Hosts) AgentServer() string { return hs.agent }
 
@@ -282,7 +266,7 @@ func (hs *Hosts) NodeIDOf(ctx context.Context, server string) (string, error) {
 	if server == hs.agent {
 		return hs.agentNodeID(ctx)
 	}
-	names, err := hs.names(ctx)
+	names, err := hs.Resolver().all(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -301,16 +285,30 @@ func (hs *Hosts) ServerOf(ctx context.Context, nodeID string) (string, error) {
 	return hs.Resolver().serverOf(ctx, nodeID)
 }
 
-// Resolver finds servers for one request. It lists the cluster's nodes at most once, and only when it needs a node other
-// than the agent's, and looks each server's Host up at most once, keeping the Host or the failure: every reader in the
-// request shares one answer, and a registered server answers one hello per request. It is safe for concurrent use. A
-// lookup of one server never waits on another server's: only a second lookup of the same server waits for the first.
+// Resolver finds servers for one request. It reads the agent's node ID at most once, lists the cluster's nodes at most
+// once, and only when it needs a node other than the agent's, and looks each server's Host up at most once. It keeps each
+// answer or its failure: every reader in the request shares one answer, a read that stalls costs the request one timeout,
+// and a registered server answers one hello per request. It is safe for concurrent use. A lookup of one server never waits
+// on another server's: only a second lookup of the same server, or of the same shared read, waits for the first.
 type Resolver struct {
-	hs     *Hosts
-	mu     sync.Mutex // guards names, listed and found
-	names  map[string]string
-	listed bool
-	found  map[string]*resolved
+	hs        *Hosts
+	agentNode firstRead[string]
+	names     firstRead[map[string]string] // ServerNames over the one node list, by node ID
+	mu        sync.Mutex                   // guards found
+	found     map[string]*resolved
+}
+
+// firstRead keeps the outcome of the first read, a failure included, for every later caller.
+type firstRead[T any] struct {
+	once  sync.Once
+	value T
+	err   error
+}
+
+// get runs read for the first caller only.
+func (f *firstRead[T]) get(read func() (T, error)) (T, error) {
+	f.once.Do(func() { f.value, f.err = read() })
+	return f.value, f.err
 }
 
 // resolved is one server's lookup, a failure included: a server a request could not reach stays unreached for the rest
@@ -332,15 +330,12 @@ func (hs *Hosts) Resolver() *Resolver {
 // the servers whose Host it holds itself have a name, as in Resolver.
 func (hs *Hosts) ResolverOver(ctx context.Context, nodes []Node) (*Resolver, error) {
 	r := hs.Resolver()
-	r.listed = true
 	if hs.nodes == nil {
 		return r, nil
 	}
-	agentNode, err := hs.agentNodeID(ctx)
-	if err != nil {
+	if _, err := r.namesOver(ctx, func(context.Context) ([]Node, error) { return nodes, nil }); err != nil {
 		return nil, err
 	}
-	r.names = ServerNames(agentNode, hs.agent, nodes)
 	return r, nil
 }
 
@@ -391,20 +386,32 @@ func (r *Resolver) host(ctx context.Context, server string) (Host, int, error) {
 	return r.hs.nodeHost(ctx, server, names)
 }
 
-// all is ServerNames over the one node list, by node ID; nil without a node list. The list is a manager read, so it is
-// read under r.mu.
+// all is ServerNames over the one node list, by node ID; nil without a node list.
 func (r *Resolver) all(ctx context.Context) (map[string]string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.listed {
-		return r.names, nil
+	if r.hs.nodes == nil {
+		return nil, nil
 	}
-	names, err := r.hs.names(ctx)
-	if err != nil {
-		return nil, err
-	}
-	r.names, r.listed = names, true
-	return names, nil
+	return r.namesOver(ctx, r.hs.nodes)
+}
+
+// namesOver is the request's one ServerNames. The first call's list decides it.
+func (r *Resolver) namesOver(ctx context.Context, list func(context.Context) ([]Node, error)) (map[string]string, error) {
+	return r.names.get(func() (map[string]string, error) {
+		agentNode, err := r.agentNodeID(ctx)
+		if err != nil {
+			return nil, err
+		}
+		nodes, err := list(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return ServerNames(agentNode, r.hs.agent, nodes), nil
+	})
+}
+
+// agentNodeID is Hosts.agentNodeID for this request.
+func (r *Resolver) agentNodeID(ctx context.Context) (string, error) {
+	return r.agentNode.get(func() (string, error) { return r.hs.agentNodeID(ctx) })
 }
 
 // ServerOf is Hosts.ServerOf for this request, over its one node list.
@@ -416,7 +423,7 @@ func (r *Resolver) serverOf(ctx context.Context, nodeID string) (string, error) 
 	if nodeID == "" {
 		return "", &UnknownNodeError{}
 	}
-	agentNode, err := r.hs.agentNodeID(ctx)
+	agentNode, err := r.agentNodeID(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -454,7 +461,7 @@ func (r *Resolver) appServers(ctx context.Context) ([]string, error) {
 }
 
 // agentNodeID is the Swarm node ID of the agent's server. It is read from the agent's host the first time it is needed and
-// kept; a failed read is not kept.
+// kept; a failed read is not kept, because hs lives as long as the agent. A Resolver keeps it for its one request.
 func (hs *Hosts) agentNodeID(ctx context.Context) (string, error) {
 	hs.mu.Lock()
 	id := hs.agentNode

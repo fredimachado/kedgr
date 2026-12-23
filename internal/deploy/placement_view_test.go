@@ -31,6 +31,7 @@ type countedCluster struct {
 	nodes        []engine.Node
 	unregistered map[string]bool
 	down         map[string]bool
+	failNodes    func() error // when set, a node list ends with its error
 	mu           sync.Mutex
 	reads        int
 }
@@ -39,6 +40,9 @@ func (c *countedCluster) Nodes(context.Context) ([]engine.Node, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reads++
+	if c.failNodes != nil {
+		return nil, c.failNodes()
+	}
 	return c.nodes, nil
 }
 
