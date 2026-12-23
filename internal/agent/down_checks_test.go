@@ -573,6 +573,77 @@ func TestComposeChecksFollowTheirServer(t *testing.T) {
 const gapManifest = `{"project":"demo","network":"demo","servers":{"a":{"ssh":"ops@a.example.com","agent":true},"b":{"ssh":"ops@b.example.com"}},
 	"apps":{"db":{"kind":"compose","file":"db.yml","placement":{"server":"b"}}}}`
 
+// gapRun is the monitoring of demo/lab on the servers of a gapServers. Its store and the alerts it sent stay over a restart of the
+// agent. Use it in a synctest bubble.
+type gapRun struct {
+	t        *testing.T
+	store    *state.Store
+	engine   *engine.Engine
+	ctrl     *deploy.Controller
+	handler  http.Handler
+	recorder hostedAlertRecorder
+	stop     func() // ends the running monitor, and is replaced by start
+}
+
+// newGapRun starts the monitoring. The caller stops it.
+func newGapRun(t *testing.T, s *state.Store, g *gapServers) *gapRun {
+	ctrl := &deploy.Controller{Store: s, Environment: "lab"}
+	r := &gapRun{t: t, store: s, engine: g.engine, ctrl: ctrl, handler: NewDeploymentHandler(monitoringConfig(""), nil, nil, ctrl)}
+	r.start()
+	return r
+}
+
+func (r *gapRun) start() {
+	w := NewMonitoring(monitoringConfig(""), r.engine, r.ctrl, func(string) {})
+	w.mon.Checks = func(ctx context.Context) []monitor.Check {
+		m, err := runningManifest(ctx, r.store)
+		if err != nil {
+			r.t.Errorf("running manifest: %v", err)
+			return nil
+		}
+		return w.appChecks(ctx, &m)
+	}
+	w.mon.Notifier = func(context.Context) (monitor.Notifier, time.Duration, error) { return &r.recorder, 0, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.mon.Run(ctx)
+	}()
+	r.stop = func() { cancel(); <-done }
+}
+
+// expectAlerts compares every alert sent so far, in any order: "state name".
+func (r *gapRun) expectAlerts(when string, want ...string) {
+	r.t.Helper()
+	r.recorder.mu.Lock()
+	defer r.recorder.mu.Unlock()
+	var got []string
+	for _, a := range r.recorder.alerts {
+		got = append(got, a.State+" "+a.Name)
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		r.t.Fatalf("alerts %s: %q, want %q", when, got, want)
+	}
+}
+
+// rows is what the checks route answers: "state detail" by name.
+func (r *gapRun) rows() map[string]string {
+	r.t.Helper()
+	res := serveRequest(r.t, r.handler, http.MethodGet, "/v1/projects/demo/environments/lab/checks", monitoringToken("a"))
+	var list []struct{ Name, State, Detail string }
+	if err := json.Unmarshal(res.Body.Bytes(), &list); res.Code != http.StatusOK || err != nil {
+		r.t.Fatalf("checks: %d %s (%v)", res.Code, res.Body, err)
+	}
+	out := map[string]string{}
+	for _, c := range list {
+		out[c.Name] = c.State + " " + c.Detail
+	}
+	return out
+}
+
 // The alerts of a Compose app hold still while its server cannot be read: no failure and no recovery is sent, what the monitor
 // stored stays, also over a restart of the agent, and an incident that was open recovers once when the server answers.
 func TestComposeInventoryGapKeepsIncidents(t *testing.T) {
@@ -595,66 +666,16 @@ func TestComposeInventoryGapKeepsIncidents(t *testing.T) {
 				recordRelease(t, s, "gap", gapManifest)
 				db, side := gapContainer{"demo-lab-db", "db", "running", 0}, gapContainer{"demo-lab-db", "side", "running", 0}
 				g := newGapServers(t, nil, map[string]gapContainer{"k1": db, "k2": side})
-				ctrl := &deploy.Controller{Store: s, Environment: "lab"}
-				recorder := &hostedAlertRecorder{}
 				// The monitor may wake at the instant the wait ends: its work is let finish first.
 				advance := func(d time.Duration) {
 					<-time.After(d)
 					synctest.Wait()
 				}
-				start := func() (stop func()) {
-					w := NewMonitoring(monitoringConfig(""), g.engine, ctrl, func(string) {})
-					w.mon.Checks = func(ctx context.Context) []monitor.Check {
-						m, err := runningManifest(ctx, s)
-						if err != nil {
-							t.Errorf("running manifest: %v", err)
-							return nil
-						}
-						return w.appChecks(ctx, &m)
-					}
-					w.mon.Notifier = func(context.Context) (monitor.Notifier, time.Duration, error) { return recorder, 0, nil }
-					ctx, cancel := context.WithCancel(context.Background())
-					done := make(chan struct{})
-					go func() {
-						defer close(done)
-						w.mon.Run(ctx)
-					}()
-					return func() { cancel(); <-done }
-				}
-				expectAlerts := func(when string, want ...string) {
-					t.Helper()
-					recorder.mu.Lock()
-					defer recorder.mu.Unlock()
-					var got []string
-					for _, a := range recorder.alerts {
-						got = append(got, a.State+" "+a.Name)
-					}
-					slices.Sort(got)
-					slices.Sort(want)
-					if !slices.Equal(got, want) {
-						t.Fatalf("alerts %s: %q, want %q", when, got, want)
-					}
-				}
-				handler := NewDeploymentHandler(monitoringConfig(""), nil, nil, ctrl)
-				rows := func() map[string]string {
-					t.Helper()
-					r := serveRequest(t, handler, http.MethodGet, "/v1/projects/demo/environments/lab/checks", monitoringToken("a"))
-					var list []struct{ Name, State, Detail string }
-					if err := json.Unmarshal(r.Body.Bytes(), &list); r.Code != http.StatusOK || err != nil {
-						t.Fatalf("checks: %d %s (%v)", r.Code, r.Body, err)
-					}
-					out := map[string]string{}
-					for _, c := range list {
-						out[c.Name] = c.State + " " + c.Detail
-					}
-					return out
-				}
-
-				stop := start()
-				defer func() { stop() }()
+				r := newGapRun(t, s, g)
+				defer func() { r.stop() }()
 				// The deploy above keeps the app quiet for two minutes, and the restart checks warm up for ten.
 				advance(12 * time.Minute)
-				expectChecks(t, rows(), map[string]string{"down:demo-lab-db/db": gapRunning, "restarts:demo-lab-db/side": gapNoLoop})
+				expectChecks(t, r.rows(), map[string]string{"down:demo-lab-db/db": gapRunning, "restarts:demo-lab-db/side": gapNoLoop})
 				var open []string
 				if tc.incident {
 					stopped, looping := db, side
@@ -664,24 +685,24 @@ func TestComposeInventoryGapKeepsIncidents(t *testing.T) {
 					advance(5 * time.Minute)
 					open = []string{"critical down:demo-lab-db/db", "warning restarts:demo-lab-db/side"}
 				}
-				expectAlerts("before the gap", open...)
+				r.expectAlerts("before the gap", open...)
 
 				g.setFault(tc.fault)
 				unread := map[string]string{"down:demo-lab-db/db": gapUnread, "restarts:demo-lab-db/db": gapUnread,
 					"down:demo-lab-db/side": gapUnread, "restarts:demo-lab-db/side": gapUnread}
 				advance(5 * time.Minute)
-				expectChecks(t, rows(), unread)
+				expectChecks(t, r.rows(), unread)
 				if tc.restart {
-					stop()
-					stop = start()
+					r.stop()
+					r.start()
 					advance(5 * time.Minute)
-					expectChecks(t, rows(), unread)
+					expectChecks(t, r.rows(), unread)
 				}
 				if tc.loops {
 					advance(15 * time.Minute)
-					expectChecks(t, rows(), unread)
+					expectChecks(t, r.rows(), unread)
 				}
-				expectAlerts("during the gap", open...)
+				r.expectAlerts("during the gap", open...)
 
 				// The server answers again, and db runs.
 				g.setFault("")
@@ -691,22 +712,188 @@ func TestComposeInventoryGapKeepsIncidents(t *testing.T) {
 					looping.restarts = 40
 					g.setB("k2", &looping)
 					advance(3 * time.Minute)
-					expectChecks(t, rows(), map[string]string{"restarts:demo-lab-db/side": gapRewatching})
+					expectChecks(t, r.rows(), map[string]string{"restarts:demo-lab-db/side": gapRewatching})
 					looping.restarts = 43
 					g.setB("k2", &looping)
 					advance(3 * time.Minute)
-					expectChecks(t, rows(), map[string]string{"restarts:demo-lab-db/side": gapLooping})
-					expectAlerts("while the loop goes on", append([]string{"ok down:demo-lab-db/db"}, open...)...)
+					expectChecks(t, r.rows(), map[string]string{"restarts:demo-lab-db/side": gapLooping})
+					r.expectAlerts("while the loop goes on", append([]string{"ok down:demo-lab-db/db"}, open...)...)
 				}
 				// side keeps its count from now on, so the loop has ended too.
 				advance(15 * time.Minute)
-				expectChecks(t, rows(), map[string]string{"down:demo-lab-db/db": gapRunning, "restarts:demo-lab-db/db": gapNoLoop,
+				expectChecks(t, r.rows(), map[string]string{"down:demo-lab-db/db": gapRunning, "restarts:demo-lab-db/db": gapNoLoop,
 					"down:demo-lab-db/side": gapRunning, "restarts:demo-lab-db/side": gapNoLoop})
 				if tc.incident {
 					open = append(open, "ok down:demo-lab-db/db", "ok restarts:demo-lab-db/side")
 				}
-				expectAlerts("after the gap", open...)
+				r.expectAlerts("after the gap", open...)
 			})
 		})
+	}
+}
+
+const (
+	goneUnconfirmed = "unknown no replicas running, not yet confirmed"
+	goneFor2m       = "critical no replicas running for 2m"
+)
+
+// The open incident of a Compose service whose containers were removed survives a restart of the agent, also a second one while
+// the check is unknown: the alert is not sent again, and the service recovers once when it runs again.
+func TestVanishedComposeServiceKeepsItsIncidentOverARestart(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sibling  bool // the other service of the project still runs
+		restarts int
+	}{
+		{"no container of the project is left", false, 1},
+		{"the other service still runs", true, 1},
+		{"a second restart before it is confirmed", false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openIngressStore(t)
+			synctest.Test(t, func(t *testing.T) {
+				recordRelease(t, s, "gone", gapManifest)
+				db := gapContainer{"demo-lab-db", "db", "running", 0}
+				g := newGapServers(t, nil, map[string]gapContainer{"k1": db})
+				if tc.sibling {
+					g.setB("k2", &gapContainer{"demo-lab-db", "side", "running", 0})
+				}
+				// The monitor may wake at the instant the wait ends: its work is let finish first.
+				advance := func(d time.Duration) {
+					<-time.After(d)
+					synctest.Wait()
+				}
+				r := newGapRun(t, s, g)
+				defer func() { r.stop() }()
+				advance(5 * time.Minute)
+				g.setB("k1", nil)
+				advance(5 * time.Minute)
+				r.expectAlerts("before the restart", "critical down:demo-lab-db/db")
+
+				for range tc.restarts {
+					r.stop()
+					r.start()
+					advance(time.Minute)
+					expectChecks(t, r.rows(), map[string]string{"down:demo-lab-db/db": goneUnconfirmed})
+				}
+				advance(90 * time.Second)
+				expectChecks(t, r.rows(), map[string]string{"down:demo-lab-db/db": goneFor2m})
+				if tc.sibling {
+					expectChecks(t, r.rows(), map[string]string{"down:demo-lab-db/side": gapRunning})
+				}
+				r.expectAlerts("after the restart", "critical down:demo-lab-db/db")
+
+				g.setB("k1", &db)
+				advance(5 * time.Minute)
+				expectChecks(t, r.rows(), map[string]string{"down:demo-lab-db/db": gapRunning})
+				r.expectAlerts("once it runs again", "critical down:demo-lab-db/db", "ok down:demo-lab-db/db")
+			})
+		})
+	}
+}
+
+// Only an open incident of a project the manifest still has comes back after a restart of the agent, and a deploy that removes
+// the service ends it as it does for a service the agent saw running.
+func TestVanishedComposeServiceIsForgottenOverARestart(t *testing.T) {
+	const check = "down:demo-lab-db/db"
+	for _, tc := range []struct {
+		name     string
+		incident bool
+		stopped  func(t *testing.T, s *state.Store) // happens while the agent is stopped
+		started  func(t *testing.T, s *state.Store) // happens after it has started
+	}{
+		{"no open incident", false, nil, nil},
+		{"the project is gone from the manifest", true, func(t *testing.T, s *state.Store) { forgetApp(t, s, "db") }, nil},
+		{"a deploy removes the service after the start", true, nil, func(t *testing.T, s *state.Store) { admitAndFinish(t, s, "drop-db", "deploy", "db", "succeeded") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openIngressStore(t)
+			synctest.Test(t, func(t *testing.T) {
+				recordRelease(t, s, "gone", gapManifest)
+				g := newGapServers(t, nil, map[string]gapContainer{"k1": {"demo-lab-db", "db", "running", 0}, "k2": {"demo-lab-db", "side", "running", 0}})
+				// The monitor may wake at the instant the wait ends: its work is let finish first.
+				advance := func(d time.Duration) {
+					<-time.After(d)
+					synctest.Wait()
+				}
+				r := newGapRun(t, s, g)
+				defer func() { r.stop() }()
+				advance(5 * time.Minute)
+				var alerts []string
+				if tc.incident {
+					g.setB("k1", nil)
+					advance(5 * time.Minute)
+					alerts = []string{"critical " + check}
+				}
+				r.expectAlerts("before the restart", alerts...)
+
+				r.stop()
+				g.setB("k1", nil)
+				if tc.stopped != nil {
+					tc.stopped(t, s)
+					// The operation keeps the app quiet for two minutes, which would drop the role as well.
+					advance(5 * time.Minute)
+				}
+				r.start()
+				advance(time.Minute)
+				if tc.started != nil {
+					expectChecks(t, r.rows(), map[string]string{check: goneUnconfirmed})
+					tc.started(t, s)
+				}
+				for range 10 {
+					advance(time.Minute)
+					expectChecks(t, r.rows(), map[string]string{check: ""})
+				}
+				r.expectAlerts("after the restart", alerts...)
+			})
+		})
+	}
+}
+
+// The stored incidents are taken into the down watch once. A role that a deploy removed on purpose stays forgotten, also when its
+// stored check could not be deleted yet.
+func TestStoredIncidentIsResumedOnce(t *testing.T) {
+	s := openIngressStore(t)
+	synctest.Test(t, func(t *testing.T) {
+		g := newGapServers(t, nil, nil)
+		w := NewMonitoring(monitoringConfig(""), g.engine, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
+		m := &manifest.Manifest{Project: "shop", Apps: map[string]manifest.App{"db": {Kind: "compose"}}}
+		putDownIncident(t, s, "down:shop-lab-db/db")
+		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-db/db": goneUnconfirmed})
+		admitAndFinish(t, s, "drop-db", "deploy", "db", "succeeded")
+		for range 5 {
+			<-time.After(time.Minute)
+			expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-db/db": ""})
+		}
+	})
+}
+
+// The roles of an image app come from its bindings at every read, so one that is not there was removed on purpose.
+func TestStoredIncidentOfARemovedImageRoleIsNotResumed(t *testing.T) {
+	e, _ := downDocker(t)
+	s := openIngressStore(t)
+	recordBoundRelease(t, s, "rel-shop", `{"project":"shop","network":"shop","apps":{"api":{"kind":"image","image":"ghcr.io/acme/api","roles":{"web":{}}}}}`,
+		[]state.Binding{{App: "api", Role: "web", Name: "shop-api-web", ServiceID: "svc-1"}})
+	w := NewMonitoring(monitoringConfig(""), e, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
+	// The deploy that removed the role ended long ago, so the app is not quiet.
+	w.now = func() time.Time { return time.Now().Add(time.Hour) }
+	putDownIncident(t, s, "down:api/worker")
+	m := &manifest.Manifest{Project: "shop", Apps: map[string]manifest.App{"api": {Kind: "image"}}}
+	names := map[string]bool{}
+	for _, c := range w.appChecks(t.Context(), m) {
+		names[c.Name()] = true
+	}
+	if !names["down:api/web"] || names["down:api/worker"] {
+		t.Fatalf("checks %v, want the bound role and not the removed one", names)
+	}
+}
+
+// putDownIncident stores name as the monitor does for a confirmed failure whose alert was sent.
+func putDownIncident(t *testing.T, s *state.Store, name string) {
+	t.Helper()
+	since := time.Now()
+	if err := s.PutCheck(t.Context(), state.CheckState{Name: name, State: monitor.Critical, Detail: "0 of 1 replicas running for 2m", Since: since, NotifiedState: monitor.Critical, Notified: since,
+		Incident: state.CheckIncident{State: monitor.Critical, Started: since, Delivered: true}}); err != nil {
+		t.Fatal(err)
 	}
 }

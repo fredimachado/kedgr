@@ -341,3 +341,117 @@ func TestDownNotifiedFailureStaysCriticalAcrossAnAgentRestart(t *testing.T) {
 	}
 	expectMessages(t, r.notifier.messages(), "🔴 demo/lab down:e2e-db/side: exited with code 137 for 2m")
 }
+
+// After an agent restart the inventory does not name a Compose service whose containers are gone. Its open incident resumes the
+// role, whose wanted count nobody has read.
+func TestDownResumedRoleOfAVanishedComposeService(t *testing.T) {
+	const reason = "server not read"
+	ref := api.AppRef{Kind: "compose", Name: "shop-db"}
+	at := func(m int) time.Time { return downT0.Add(time.Duration(m) * time.Minute) }
+	gone := []api.App{{Ref: ref}}
+	resumed := func() (*DownWatch, *time.Time, Check) {
+		now := at(0)
+		w := NewDownWatch(func() time.Time { return now })
+		w.Resume(ref, "db")
+		return w, &now, w.Check(ref, "db")
+	}
+	t.Run("the containers stay gone", func(t *testing.T) {
+		w, now, check := resumed()
+		w.Observe(*now, gone, nil)
+		if got := w.Checks(); len(got) != 1 || got[0].Name() != "down:shop-db/db" {
+			t.Fatalf("checks after the first inventory: %v", got)
+		}
+		expectDown(t, check, Unknown, "no replicas running, not yet confirmed")
+		*now = at(2).Add(-time.Second)
+		w.Observe(*now, gone, nil)
+		expectDown(t, check, Unknown, "no replicas running, not yet confirmed")
+		*now = at(2)
+		w.Observe(*now, gone, nil)
+		expectDown(t, check, Critical, "no replicas running for 2m")
+	})
+	t.Run("the containers are back", func(t *testing.T) {
+		w, now, check := resumed()
+		w.Observe(*now, gone, nil)
+		expectDown(t, check, Unknown, "no replicas running, not yet confirmed")
+		*now = at(1)
+		w.Observe(*now, []api.App{downRole(ref, "db", nil, replica("c1", "running", "none"), replica("c2", "running", "none"))}, nil)
+		expectDown(t, check, OK, "2 of 2 replicas running")
+		// The count is known from here on.
+		*now = at(2)
+		w.Observe(*now, gone, nil)
+		expectDown(t, check, Unknown, "0 of 2 replicas running, not yet confirmed")
+	})
+	t.Run("the project cannot be read", func(t *testing.T) {
+		w, now, check := resumed()
+		for m := range 4 {
+			*now = at(m)
+			w.ObserveWithGaps(*now, gone, nil, map[api.AppRef]string{ref: reason})
+			expectDown(t, check, Unknown, reason)
+		}
+		*now = at(4)
+		w.Observe(*now, gone, nil)
+		expectDown(t, check, Unknown, "no replicas running, not yet confirmed")
+		*now = at(6)
+		w.Observe(*now, gone, nil)
+		expectDown(t, check, Critical, "no replicas running for 2m")
+	})
+	t.Run("an operation on the app", func(t *testing.T) {
+		w, now, check := resumed()
+		w.Observe(*now, gone, func(r api.AppRef) bool { return r == ref })
+		*now = at(3)
+		w.Observe(*now, gone, nil)
+		expectDown(t, check, OK, "no replicas")
+	})
+}
+
+func TestDownNotifiedFailureOfAVanishedServiceSurvivesAnAgentRestart(t *testing.T) {
+	r := newRig(t, openStore(t))
+	ref := api.AppRef{Kind: "compose", Name: "e2e-db"}
+	w := NewDownWatch(func() time.Time { return r.now })
+	running, gone := []api.App{downRole(ref, "side", nil, replica("c1", "running", "none"))}, []api.App{{Ref: ref}}
+	r.reminder = time.Hour
+	rebuild := func(apps []api.App) {
+		w.Observe(r.now, apps, nil)
+		r.checks = w.Checks()
+	}
+	rebuild(running)
+	r.step(0)
+	for range 5 {
+		rebuild(gone)
+		r.step(30 * time.Second)
+	}
+	alert := "🔴 demo/lab down:e2e-db/side: 0 of 1 replicas running for 2m"
+	expectMessages(t, r.notifier.messages(), alert)
+
+	r.attach()
+	w = NewDownWatch(func() time.Time { return r.now })
+	w.Resume(ref, "side")
+	rebuild(gone)
+	r.step(0)
+	if got := r.stored("down:e2e-db/side"); got.State != Unknown || got.Detail != "no replicas running, not yet confirmed" || !got.Incident.Delivered {
+		t.Fatalf("state after the restart: %+v, want unknown with the delivered incident", got)
+	}
+	for range 4 {
+		r.now = r.now.Add(30 * time.Second)
+		rebuild(gone)
+		r.step(0)
+	}
+	if got := r.stored("down:e2e-db/side"); got.State != Critical || got.Detail != "no replicas running for 2m" {
+		t.Fatalf("state after the restart and two minutes: %+v", got)
+	}
+	expectMessages(t, r.notifier.messages(), alert)
+
+	// The reminders go on from the alert sent before the restart.
+	r.now = r.now.Add(58 * time.Minute)
+	rebuild(gone)
+	r.step(0)
+	reminder := "🔁 demo/lab still failing: down:e2e-db/side: no replicas running for 60m"
+	expectMessages(t, r.notifier.messages(), alert, reminder)
+
+	for range 3 {
+		r.now = r.now.Add(30 * time.Second)
+		rebuild(running)
+		r.step(0)
+	}
+	expectMessages(t, r.notifier.messages(), alert, reminder, "✅ demo/lab down:e2e-db/side recovered")
+}

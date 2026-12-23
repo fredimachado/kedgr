@@ -23,7 +23,8 @@ const (
 type downRecord struct {
 	app       api.AppRef
 	role      string
-	want      int       // replicas the role should run
+	want      int       // replicas the role should run, unless uncounted
+	uncounted bool      // the role was resumed and no inventory has told since how many replicas it should run; it runs none
 	healthy   int       // replicas that run and are not unhealthy
 	unhealthy int       // replicas that run and are unhealthy
 	exited    bool      // the only replica is an exited container
@@ -35,9 +36,13 @@ type downRecord struct {
 	unavailable string
 }
 
+// short reports whether the role runs fewer replicas than it should.
+func (r *downRecord) short() bool { return r.uncounted || r.healthy < r.want }
+
 // DownWatch judges whether each role of an app runs the replicas it should, and each Compose service its containers. It
 // is fed the same inventory as the restart watch, and keeps the roles it has seen in the watch's memory, so that a
-// Compose service whose containers are gone counts as stopped.
+// Compose service whose containers are gone counts as stopped. After a restart of the agent, Resume gives it the roles that
+// only a stored incident still names.
 type DownWatch struct {
 	// Now is the clock. Nil means time.Now.
 	Now func() time.Time
@@ -50,6 +55,14 @@ type DownWatch struct {
 // NewDownWatch returns an empty watch.
 func NewDownWatch(now func() time.Time) *DownWatch {
 	return &DownWatch{Now: now, roles: map[string]*downRecord{}}
+}
+
+// Resume adds a role that had an open incident when the agent stopped. Call it before the first Observe. The role then counts
+// as one seen before, but how many replicas it should run is not known until an inventory shows them.
+func (w *DownWatch) Resume(ref api.AppRef, role string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.roles[RoleKey(ref, role)] = &downRecord{app: ref, role: role, uncounted: true}
 }
 
 // Observe records the roles of apps at now. quiet reports whether an app is not judged now, because an operation on it runs
@@ -115,7 +128,7 @@ func observeRole(now time.Time, app api.AppRef, role api.Role, prev *downRecord,
 		rec.want = len(replicas)
 	case prev != nil:
 		// A Swarm service that is gone keeps the count it had.
-		rec.want = prev.want
+		rec.want, rec.uncounted = prev.want, prev.uncounted
 	}
 	for _, r := range replicas {
 		switch {
@@ -130,7 +143,7 @@ func observeRole(now time.Time, app api.AppRef, role api.Role, prev *downRecord,
 	if rec.exited {
 		rec.exitCode = replicas[0].ExitCode
 	}
-	if rec.healthy < rec.want && !quiet {
+	if rec.short() && !quiet {
 		rec.since = now
 		if prev != nil && !prev.since.IsZero() {
 			rec.since = prev.since
@@ -158,7 +171,7 @@ func (w *DownWatch) result(now time.Time, key string) Result {
 	if rec.quiet {
 		return Result{State: Unknown, Detail: "operation on " + rec.app.Name + " running or just ended"}
 	}
-	if rec.healthy >= rec.want {
+	if !rec.short() {
 		if rec.want == 0 {
 			return Result{State: OK, Detail: "no replicas wanted"}
 		}
@@ -175,6 +188,8 @@ func (w *DownWatch) result(now time.Time, key string) Result {
 // shortfall says what was seen of a role that runs fewer replicas than it should.
 func shortfall(rec *downRecord) string {
 	switch {
+	case rec.uncounted:
+		return "no replicas running"
 	case rec.unhealthy > 0:
 		return fmt.Sprintf("%d of %d replicas healthy (%d unhealthy)", rec.healthy, rec.want, rec.unhealthy)
 	case rec.want == 1 && rec.exited && rec.exitCode != nil:
