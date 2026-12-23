@@ -11,6 +11,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/scope"
+	"kedgr/internal/state"
 )
 
 // boundedRead refuses a read without the request's bounded context, as the real engine cannot send a request without one.
@@ -167,5 +168,53 @@ func TestServersRouteCountsOnlyThisEnvironmentsTasks(t *testing.T) {
 		if !rows[1].Agent || rows[0].Agent || rows[2].Agent || !reflect.DeepEqual(rows[0].Labels, map[string]string{"kedgr.server": "api2"}) {
 			t.Errorf("%s: rows %+v; want only box as the agent, and api2's label", ids[i], rows)
 		}
+	}
+}
+
+// An adopted service has no Kedgr label until its first deploy, restart or scale. It counts by the exact service ID the
+// environment has bound, never by its name.
+func TestServersRouteCountsBoundServices(t *testing.T) {
+	demo := scope.ID{Project: "demo", Environment: "lab"}
+	for _, tc := range []struct {
+		name    string
+		labels  scope.ID
+		boundID string
+		want    [2]int // the tasks demo/lab and shop/lab see on box
+	}{
+		{"adopted without labels", scope.ID{}, "s-legacy", [2]int{1, 0}},
+		{"labelled and bound", demo, "s-legacy", [2]int{1, 0}},
+		{"another service under the bound name", scope.ID{}, "s-gone", [2]int{0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := ownedService(tc.labels, "legacy-web")
+			svc.ID = "s-legacy"
+			c := &serverCluster{
+				nodes:    []engine.Node{{ID: "n1", Hostname: "box", Role: "manager"}},
+				services: []engine.InventoryService{svc},
+				tasks:    map[string][]engine.ServiceTask{"s-legacy": {{ID: "t1", NodeID: "n1", State: "running", DesiredState: "running"}}},
+			}
+			h, ids, readers := serversHost(t, c)
+			recordBoundRelease(t, h.runtimes[demo].deployment.Store, "adopt", `{"project":"demo","network":"demo","apps":{"web":{"kind":"image","image":"ghcr.io/acme/web","roles":{"main":{"service":"legacy-web"}}}}}`,
+				[]state.Binding{{App: "web", Role: "main", Name: "legacy-web", ServiceID: tc.boundID}})
+			for i, id := range ids {
+				w := serve(h, "GET", id.APIPath()+"servers", readers[i], "")
+				if w.Code != 200 {
+					t.Fatalf("%s: %d %s", id, w.Code, w.Body.String())
+				}
+				if rows := decodeServers(t, w.Body.String()); len(rows) != 1 || rows[0].Tasks != tc.want[i] {
+					t.Errorf("%s: rows %+v; want box with %d tasks", id, rows, tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestServersRouteRefusesUnreadableBindings(t *testing.T) {
+	c := &serverCluster{nodes: []engine.Node{{ID: "n1", Hostname: "box", Role: "manager"}}}
+	h, ids, readers := serversHost(t, c)
+	h.runtimes[ids[0]].deployment.Store.Close()
+	w := serve(h, "GET", ids[0].APIPath()+"servers", readers[0], "")
+	if w.Code != 503 || strings.TrimSpace(w.Body.String()) != `{"code":"state_unavailable","message":"state unavailable"}` {
+		t.Errorf("unreadable bindings: %d %s; want 503 state_unavailable", w.Code, w.Body.String())
 	}
 }

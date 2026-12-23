@@ -2017,7 +2017,7 @@ The agent reads the registrations when it starts. A hello naming the agent's own
 
 #### What the agent reports
 
-- **`GET .../servers`** (`kedgr server list`) lists the nodes of the cluster, and each row has `node`, how that server's node answers. The values are a closed set:
+- **`GET .../servers`** (`kedgr server list`) lists the nodes of the cluster. `tasks` counts the running tasks of the services that carry the environment's labels or whose service ID it has recorded as its own, such as an adopted service that has no labels yet; unreadable state answers 503 `state_unavailable`. Each row also has `node`, how that server's node answers. The values are a closed set:
 
   | `node` | Meaning |
   | --- | --- |
