@@ -3,8 +3,10 @@ package agent
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -473,6 +475,120 @@ func TestStartupRecordsRecoveryRequiredAfterRestoreDeadline(t *testing.T) {
 		got, readErr := s.Operation(ctx, op.ID)
 		if startErr != nil || readErr != nil || got.State != "recovery_required" {
 			t.Fatalf("Start error = %v, operation state = %q (%v), want successful start with recovery_required", startErr, got.State, readErr)
+		}
+	})
+}
+
+// slowStopService is a service whose surplus task keeps running for grace after the replica count is restored.
+type slowStopService struct {
+	deployEngineHost
+	mu       sync.Mutex
+	live     engine.ServiceSnapshot
+	grace    time.Duration
+	restored time.Time
+	restores int
+}
+
+func (f *slowStopService) InspectService(_ context.Context, service string) (engine.ServiceSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if service != "svc" && service != f.live.ID {
+		return engine.ServiceSnapshot{}, &engine.StatusError{Code: http.StatusNotFound}
+	}
+	return f.live, nil
+}
+
+func (f *slowStopService) UpdateService(_ context.Context, id string, version uint64, spec json.RawMessage, _ *engine.RegistryAuth) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if id != f.live.ID {
+		return &engine.StatusError{Code: http.StatusNotFound}
+	}
+	if version != f.live.Version {
+		return engine.ErrServiceVersionConflict
+	}
+	f.live.Version++
+	f.live.Spec = spec
+	f.restored = time.Now()
+	f.restores++
+	return nil
+}
+
+func (f *slowStopService) ServiceTasks(_ context.Context, id string) ([]engine.ServiceTask, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if id != f.live.ID {
+		return nil, &engine.StatusError{Code: http.StatusNotFound}
+	}
+	task := func(id string, slot uint64) engine.ServiceTask {
+		return engine.ServiceTask{ID: id, ServiceID: "id", ContainerID: "c-" + id, Slot: slot, State: "running", DesiredState: "running", Labels: map[string]string{"kedgr.operation": "deploy1"}}
+	}
+	surplus := task("added", 2)
+	if !f.restored.IsZero() {
+		surplus.DesiredState = "remove"
+		if time.Since(f.restored) >= f.grace {
+			surplus.State = "shutdown"
+		}
+	}
+	return []engine.ServiceTask{task("kept", 1), surplus}, nil
+}
+
+func (f *slowStopService) InspectContainerHealth(context.Context, string) (string, error) {
+	return "healthy", nil
+}
+
+func TestInterruptedScaleRecoversWhileTheAgentRuns(t *testing.T) {
+	sh, cfg := runtimeConfig(t)
+	synctest.Test(t, func(t *testing.T) {
+		rt, err := OpenRuntime(sh, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+		ctx := t.Context()
+		s := rt.deployment.Store
+		const image = "docker.io/example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		prior, _, err := s.Admit(ctx, state.Admission{RequestID: "prior", ActorID: "a", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Finish(ctx, prior.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: "web", Digest: image, Manifest: json.RawMessage(`{}`)}}); err != nil {
+			t.Fatal(err)
+		}
+		op, _, err := s.Admit(ctx, state.Admission{RequestID: "interrupted", ActorID: "a", Kind: "scale", App: "web", PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec := func(replicas int) json.RawMessage {
+			return json.RawMessage(fmt.Sprintf(`{"Name":"svc","TaskTemplate":{"ContainerSpec":{"Image":"%s","Labels":{"kedgr.operation":"deploy1"}}},"Mode":{"Replicated":{"Replicas":%d}}}`, image, replicas))
+		}
+		if err := s.RecordIntent(ctx, op.ID, state.Intent{Ordinal: 1, Kind: "update", Role: "web", Name: "svc", ServiceID: "id", SeenVersion: 9, Generation: op.ID, Before: spec(1), Desired: spec(2)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkStep(ctx, op.ID, 1, "issued", json.RawMessage(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+		f := &slowStopService{deployEngineHost: bothOf(sh.Engine), live: engine.ServiceSnapshot{ID: "id", Version: 10, Spec: spec(2)}, grace: 45 * time.Second}
+		rt.deployment.Engine = f
+		rt.deployment.Hosts = hostOf(f)
+
+		if err := rt.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Operation(ctx, op.ID); err != nil || got.State != "recovery_required" {
+			t.Fatalf("after the startup recovery = %q (%v), want recovery_required while the surplus task stops", got.State, err)
+		}
+		<-time.After(time.Minute)
+		if got, err := s.Operation(ctx, op.ID); err != nil || got.State != "interrupted" {
+			t.Errorf("a minute later = %q (%v), want interrupted", got.State, err)
+		}
+		if lock, err := s.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("lock = %+v (%v), want none", lock, err)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.restores != 1 {
+			t.Errorf("restores = %d, want 1", f.restores)
 		}
 	})
 }
