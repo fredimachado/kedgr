@@ -12,6 +12,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/observation"
 	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
@@ -829,6 +830,94 @@ func TestRolloutCharacterizesRunningImageResetRefusal(t *testing.T) {
 		}
 		if _, err := f.store.Lock(bubbleCtx); !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("lock after refused reset = %v, want sql.ErrNoRows", err)
+		}
+	})
+}
+
+// unboundServices is an Engine that only lists the cluster's services.
+type unboundServices struct {
+	Engine
+	list func() ([]engine.InventoryService, error)
+}
+
+func (e unboundServices) InventoryServices(context.Context) ([]engine.InventoryService, error) {
+	return e.list()
+}
+
+// Only a complete list of readable services, none of them the app's, proves that an app with no binding has no service
+// (#763).
+func TestUnboundImageServiceEvidence(t *testing.T) {
+	const (
+		target  = `{"Name":"web","Labels":{"kedgr.project":"demo","kedgr.environment":"lab","kedgr.app":"api"},"Mode":{"Replicated":{"Replicas":1}}}`
+		scaled0 = `{"Name":"web","Labels":{"kedgr.project":"demo","kedgr.environment":"lab","kedgr.app":"api"},"Mode":{"Replicated":{"Replicas":0}}}`
+		foreign = `{"Name":"api","Labels":{"kedgr.project":"demo","kedgr.environment":"lab","kedgr.app":"other"}}`
+		// Docker keeps the name an adopted service had, with no label of Kedgr's.
+		unlabeled = `{"Name":"api"}`
+	)
+	service := func(id, spec string) engine.InventoryService {
+		return engine.InventoryService{ID: id, Spec: json.RawMessage(spec)}
+	}
+	listing := func(services ...engine.InventoryService) func() ([]engine.InventoryService, error) {
+		return func() ([]engine.InventoryService, error) { return services, nil }
+	}
+	previous := service("svc1", unlabeled)
+	previous.PreviousSpec = json.RawMessage(target)
+	observe := func(ctx context.Context, e Engine) string {
+		c := &Controller{Engine: e, Hosts: OneServer("test", nil), Project: "demo", Environment: "lab"}
+		return observation.Fold(c.observeUnboundImageServices(ctx, "api"),
+			func(struct{}) string { return "seen" },
+			func() string { return "absent" },
+			func(reason string) string { return "unknown: " + reason },
+		)
+	}
+	const unknown = "unknown: service inventory unavailable"
+	for _, tc := range []struct {
+		name string
+		list func() ([]engine.InventoryService, error)
+		want string
+	}{
+		{"empty list", listing([]engine.InventoryService{}...), "absent"},
+		{"unrelated services", listing(service("svc1", unlabeled), service("svc2", `{"Name":"b","Labels":null}`), service("svc3", foreign)), "absent"},
+		{"previous spec only", listing(previous), "absent"},
+		{"the app's service", listing(service("svc1", target)), "seen"},
+		{"scaled to zero", listing(service("svc1", scaled0)), "seen"},
+		{"in a later row", listing(service("svc1", unlabeled), service("svc2", foreign), service("svc3", target)), "seen"},
+		{"failed read", func() ([]engine.InventoryService, error) {
+			return []engine.InventoryService{}, errors.New("private service diagnostic")
+		}, unknown},
+		{"no list", func() ([]engine.InventoryService, error) { return nil, nil }, unknown},
+		{"no spec", listing(service("svc1", foreign), service("svc2", "")), unknown},
+		{"null spec", listing(service("svc1", "null")), unknown},
+		{"cut spec", listing(service("svc1", `{"Name":"web"`)), unknown},
+		{"mistyped labels", listing(service("svc1", `{"Name":"web","Labels":{"kedgr.app":1}}`)), unknown},
+		{"no service ID", listing(service("", foreign)), unknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := observe(t.Context(), unboundServices{list: tc.list}); got != tc.want {
+				t.Errorf("observation = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		e := unboundServices{list: func() ([]engine.InventoryService, error) {
+			cancel()
+			return []engine.InventoryService{}, nil
+		}}
+		if got := observe(ctx, e); got != unknown {
+			t.Errorf("observation = %q, want %q", got, unknown)
+		}
+	})
+	// An engine that cannot list services proves nothing, and an app with no binding still does not run.
+	t.Run("no service inventory", func(t *testing.T) {
+		c, f, a := newHandoffObservation(t, "unbound", true, false)
+		if got := observe(t.Context(), f); got != unknown {
+			t.Errorf("observation = %q, want %q", got, unknown)
+		}
+		assertHandoffConflict(t, "reset", c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app"), errAppRunning.Text())
+		assertHandoffMarks(t, c, true)
+		if err := c.VerifyWorkloads(t.Context(), a); !errors.Is(err, errNotRunning) {
+			t.Errorf("verify = %v, want %q", err, errNotRunning)
 		}
 	})
 }

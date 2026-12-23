@@ -79,6 +79,9 @@ func newHandoffObservation(t *testing.T, scenario string, done bool, second bool
 	if second {
 		bindings = append(bindings, state.Binding{App: "app", Role: "web", Name: "two", ServiceID: "id2", Unit: 2})
 	}
+	if scenario == "unbound" {
+		bindings = nil
+	}
 	op, _, err := s.Admit(ctx, state.Admission{RequestID: "handoff-seed", ActorID: "admin", Kind: "deploy", App: "app", PublicRequest: []byte(`{}`)})
 	if err != nil {
 		t.Fatal(err)

@@ -39,6 +39,7 @@ const (
 	replObservedTasks = "engine.ObserveServiceTasks"
 	replRemovedTasks  = "Controller.waitRemovedTasks"
 	replObservedPorts = "agent.observePublishedTCP"
+	replUnboundImage  = "Controller.observeUnboundImageServices"
 )
 
 var observationRules = []observationRule{
@@ -46,6 +47,7 @@ var observationRules = []observationRule{
 		enginePath + ".ObserveServiceTasks",
 		agentPath + ".observePublishedTCP",
 		agentPath + ".trivyCollector.retirementEvidence",
+		deployPath + ".Controller.observeUnboundImageServices",
 	}},
 	{definedIn: enginePath, typeName: "Cluster", name: "ServiceTasks", inPackage: agentPath, inFile: "trivy_owners.go", replacement: replObservedTasks},
 	{definedIn: enginePath, typeName: "Cluster", name: "RemovedServiceTasks", inPackage: agentPath, inFile: "trivy_owners.go", replacement: replObservedTasks},
@@ -56,6 +58,7 @@ var observationRules = []observationRule{
 	{definedIn: enginePath, typeName: "Host", name: "PublishedPorts", inPackage: agentPath, replacement: replObservedPorts, owners: []string{agentPath + ".observePublishedTCP"}},
 	{definedIn: enginePath, name: "ObserveServiceTasks", inPackage: deployPath, replacement: replRemovedTasks, owners: []string{deployPath + ".Controller.waitRemovedTasks"}},
 	{definedIn: enginePath, name: "LiveService", inPackage: deployPath, replacement: replRemovedTasks},
+	{definedIn: deployPath, typeName: "serviceInventory", name: "InventoryServices", inPackage: deployPath, inFile: "handoff_finish.go", replacement: replUnboundImage, owners: []string{deployPath + ".Controller.observeUnboundImageServices"}},
 }
 
 func (r observationRule) label() string {
@@ -226,6 +229,17 @@ func bypassUnrelated(l bypassLookalike) { l.ServiceTasks(); l.RemovedServiceTask
 			"6 " + deployPath + ".Controller.bypassEngine -> " + deployPath + ".Engine.ServiceTasks",
 			"7 " + deployPath + ".bypassObserve -> " + enginePath + ".ObserveServiceTasks",
 			"8 " + deployPath + "." + guardPackageLevel + " -> " + enginePath + ".LiveService",
+		}},
+		{deployPath, `//line handoff_finish.go:1
+package deploy
+import "context"
+func (c *Controller) bypassServices(ctx context.Context) { si, _ := c.engine().(serviceInventory); _, _ = si.InventoryServices(ctx) }
+func bypassServicesValue(si serviceInventory) any { return si.InventoryServices }
+type bypassLookalike interface { InventoryServices() }
+func bypassUnrelated(l bypassLookalike) { l.InventoryServices() }
+`, []string{
+			"3 " + deployPath + ".Controller.bypassServices -> " + deployPath + ".serviceInventory.InventoryServices",
+			"4 " + deployPath + ".bypassServicesValue -> " + deployPath + ".serviceInventory.InventoryServices",
 		}},
 	} {
 		t.Run(tc.path, func(t *testing.T) {

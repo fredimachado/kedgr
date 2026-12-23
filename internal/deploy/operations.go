@@ -725,7 +725,7 @@ func redactOutput(output []byte, secrets [][]byte) string {
 	return newSecretMatcher(secrets).redactOutput(output)
 }
 
-// serviceInventory is the cluster's list of services a prune reads.
+// serviceInventory is the cluster's list of services a prune and the reset of an unbound app read.
 type serviceInventory interface {
 	InventoryServices(context.Context) ([]engine.InventoryService, error)
 }

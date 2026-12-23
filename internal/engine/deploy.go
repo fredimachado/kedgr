@@ -556,9 +556,9 @@ func (e localDaemon) TagImage(ctx context.Context, source, repo, tag string) err
 	return e.jsonRequest(ctx, "POST", "/images/"+p+"/tag?"+q.Encode(), nil, nil, nil)
 }
 
-// taskListResponse requests a task list and accepts only HTTP 200. Any other 2xx, such as 206, does not promise the whole
-// list, so an empty one would not prove that no task exists.
-func (e *manager) taskListResponse(ctx context.Context, path string, limit requestDeadline) (*http.Response, time.Duration, error) {
+// listResponse requests a list that can prove absence and accepts only HTTP 200. Any other 2xx, such as 206, does not
+// promise the whole list, so an empty one would not prove that nothing exists.
+func (e *client) listResponse(ctx context.Context, path string, limit requestDeadline) (*http.Response, time.Duration, error) {
 	resp, deadline, err := e.requestAt(ctx, dockerAPI, "GET", path, nil, nil, limit)
 	if err != nil {
 		return nil, deadline, err
@@ -576,7 +576,7 @@ func (e *manager) ServiceTasks(ctx context.Context, serviceID string) ([]Service
 		return nil, err
 	}
 	filter, _ := json.Marshal(map[string][]string{"service": {serviceID}}) //nolint:errcheck // The service filter contains only string slices, which always marshal.
-	resp, deadline, err := e.taskListResponse(ctx, "/tasks?filters="+url.QueryEscape(string(filter)), clientDeadline)
+	resp, deadline, err := e.listResponse(ctx, "/tasks?filters="+url.QueryEscape(string(filter)), clientDeadline)
 	if err != nil {
 		return nil, err
 	}
@@ -603,7 +603,7 @@ func (e *manager) RemovedServiceTasks(ctx context.Context, serviceID string) ([]
 	if _, err := pathID(serviceID); err != nil {
 		return nil, err
 	}
-	resp, _, err := e.taskListResponse(ctx, "/tasks", streamDeadline)
+	resp, _, err := e.listResponse(ctx, "/tasks", streamDeadline)
 	if err != nil {
 		return nil, err
 	}
@@ -1224,12 +1224,20 @@ func (e *daemon) InventoryImages(ctx context.Context) ([]InventoryImage, error) 
 }
 func (e *daemon) InventoryContainers(ctx context.Context) ([]InventoryContainer, error) {
 	var x []InventoryContainer
-	err := e.jsonRequest(ctx, "GET", "/containers/json?all=1", nil, nil, &x)
+	resp, deadline, err := e.listResponse(ctx, "/containers/json?all=1", clientDeadline)
+	if err != nil {
+		return nil, err
+	}
+	err = readDockerJSON(resp, deadline, &x)
 	return x, err
 }
 func (e *manager) InventoryServices(ctx context.Context) ([]InventoryService, error) {
 	var x []InventoryService
-	err := e.jsonRequest(ctx, "GET", "/services", nil, nil, &x)
+	resp, deadline, err := e.listResponse(ctx, "/services", clientDeadline)
+	if err != nil {
+		return nil, err
+	}
+	err = readDockerJSON(resp, deadline, &x)
 	return x, err
 }
 func (e *daemon) RemoveImageRef(ctx context.Context, ref string) error {
