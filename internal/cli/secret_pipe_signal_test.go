@@ -29,7 +29,7 @@ func TestSecretPipeEOFStillUsesSignalExit(t *testing.T) {
 				exitProcess = func(code int) { codes = append(codes, code) }
 
 				if reader == "set" {
-					value, _, code := secretValue(ctx, commandFlags{}, io.Discard, nil, "")
+					value, _, code := secretValue(ctx, commandFlags{}, io.Discard, nil, nil, "")
 					if value != "" || code == 0 {
 						t.Error("secret set accepted input after cancellation")
 					}

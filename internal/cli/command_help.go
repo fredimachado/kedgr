@@ -300,8 +300,9 @@ session skips the browser. Configure later leaves the secret missing.
 With NAME, Configure later exits 1 without storing a value. Without NAME, the
 guide continues and exits 1 if traversal completes with unmet needs.
 A held request stops the guide with exit 3, even after Configure later.
-Without ingress.cloudflare.account_id, an entered token cannot be checked, so
-it is stored unchecked.
+An entered token is checked against ingress.cloudflare.account_id, or else the
+account of applied ingress. Without either, as before a first apply, it is
+stored unchecked.
 CI, --json, --dry-run, redirected output and nonterminal input suppress the
 Cloudflare choices and browser authorization. Named writes retain their hidden
 token prompt when stdin is a terminal. For unattended writes, pipe a one-line

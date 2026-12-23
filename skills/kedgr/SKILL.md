@@ -454,8 +454,9 @@ secret defaults to `CLOUDFLARE_API_TOKEN`. Without `account_id` the agent uses
 the account of the managed credential under that name, else of applied ingress,
 and refuses when it has neither or the two disagree. `ingress apply --dry-run`
 and `approvals` show the account and its source (`manifest`, `credential` or
-`applied_ingress`). Without `account_id`, a token entered by hand is stored
-unchecked, a replacement included, so set it before a first apply or a rotation.
+`applied_ingress`). Without `account_id`, a typed token is checked against the
+account of applied ingress. Before a first apply it is stored unchecked, so set
+`account_id` first.
 Omitting either field is not in a release yet (v3.3.1 answers
 `invalid Cloudflare ingress`), so keep both in a manifest for released
 versions.
@@ -488,7 +489,8 @@ or provisions, and held requests stop the guide. Sign-in uses the same preview,
 consent, candidate checks, installation and approval as `kedgr cloudflare connect`;
 a usable saved session skips the browser. Ask the person to choose and consent
 in their own terminal. Manual entry keeps the hidden prompt, and checks the
-token only when the manifest sets `account_id`.
+token against the manifest's `account_id`, or else the account of applied
+ingress.
 Configure later leaves the need unmet. The nameless guide continues and exits 1
 if traversal completes with unmet needs. A held request stops it with exit 3,
 even after an earlier Configure later choice. A named Configure later request
