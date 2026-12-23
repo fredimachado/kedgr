@@ -23,3 +23,21 @@ func TestEventReaderUsesRolloutAndStepContracts(t *testing.T) {
 		t.Fatalf("step: %q", out.String())
 	}
 }
+
+func TestPipedOutputPrintsTheTextOfEveryStep(t *testing.T) {
+	for _, cmd := range []string{"deploy", "rollback"} {
+		var out bytes.Buffer
+		r := watchRender{cmd: cmd, out: &out, errout: &out, progress: &progressLine{out: &out}, started: map[string]bool{}, ready: map[string]bool{}, finals: map[string]bool{}}
+		for i, step := range []string{"running schema version command", "migration apply failed; retrying (attempt 2 of 2)", "connector unchanged"} {
+			data, err := json.Marshal(map[string]string{"step": step})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.accept(agentclient.OperationEvent{ID: uint64(i + 1), Kind: "step", Data: data})
+		}
+		want := "  running schema version command\n  migration apply failed; retrying (attempt 2 of 2)\n  connector unchanged\n"
+		if out.String() != want {
+			t.Errorf("%s printed %q, want %q", cmd, out.String(), want)
+		}
+	}
+}

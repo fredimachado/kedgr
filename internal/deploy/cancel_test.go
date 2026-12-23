@@ -348,8 +348,12 @@ func TestCancelDuringPreHookCreateWithNoContainerReleasesTheLock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newPreHookCancelFake("create")
 		f.createError = &engine.StatusError{Code: http.StatusBadRequest}
-		got, lock, _ := cancelPreHookAtDockerCall(t, f, "intent")
+		got, lock, s := cancelPreHookAtDockerCall(t, f, "intent")
 		requirePreHookCancelled(t, f, got, lock)
+		// The step is finished without a container ID, which a prune has to get past.
+		if hooks, err := s.CompletedOneOffs(context.Background()); err != nil || len(hooks) != 0 {
+			t.Errorf("command containers %v, %v, want none", hooks, err)
+		}
 	})
 }
 

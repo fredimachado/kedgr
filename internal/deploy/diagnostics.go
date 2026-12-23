@@ -66,6 +66,10 @@ type oneOffFailure struct {
 	diagnostic Diagnostic
 	public     reason.Reason
 	timedOut   bool
+	// Where the command ran and what its step is, and whether diagnostic holds its log, an empty one too.
+	host    Host
+	ordinal int
+	logRead bool
 }
 
 func (f *oneOffFailure) Error() string { return f.err.Error() }
@@ -475,12 +479,13 @@ func (c *Controller) captureRole(ctx context.Context, opID string, intent state.
 }
 
 // captureOneOff collects evidence for a failed or timed-out one-off container on server's host: its state, exit code,
-// error and last lines of output. Any server but the agent's is read through remoteDiagnosis, as a task there is.
-func (c *Controller) captureOneOff(ctx context.Context, host Host, server, containerID, role string) Diagnostic {
+// error and last lines of output. Any server but the agent's is read through remoteDiagnosis, as a task there is. It also
+// says whether the output was read, which an empty one can be.
+func (c *Controller) captureOneOff(ctx context.Context, host Host, server, containerID, role string) (Diagnostic, bool) {
 	d := Diagnostic{Kind: "oneoff", Name: role, Container: containerID, Captured: time.Now().UTC()}
 	de, ok := host.(diagnosticEngine)
 	if !ok || containerID == "" {
-		return d
+		return d, false
 	}
 	if hs := c.hosts(); hs == nil || server != hs.AgentServer() {
 		de = remoteDiagnosis{de}
@@ -491,8 +496,9 @@ func (c *Controller) captureOneOff(ctx context.Context, host Host, server, conta
 	}
 	_, note := inspectInto(ctx, de, &d, redact)
 	addNote(&d, note)
-	addNote(&d, logsInto(ctx, de, &d, redact, redactable))
-	return d
+	unread := logsInto(ctx, de, &d, redact, redactable)
+	addNote(&d, unread)
+	return d, unread == ""
 }
 
 // capDiagnostics keeps the stored size of the diagnostics within diagnosticTotalBytes. It drops the logs of the oldest
@@ -517,8 +523,9 @@ func capDiagnostics(d []Diagnostic) []Diagnostic {
 }
 
 // storeDiagnostics keeps the evidence with the operation. A failure to store it must not hide the failure it explains.
-// Storing has its own short bound, apart from ctx: a capture that used up its budget still keeps what it read.
-func (c *Controller) storeDiagnostics(ctx context.Context, opID string, d []Diagnostic) {
+// Storing has its own short bound, apart from ctx: a capture that used up its budget still keeps what it read. It says
+// whether all of d is stored.
+func (c *Controller) storeDiagnostics(ctx context.Context, opID string, d []Diagnostic) bool {
 	if len(d) > 0 && c.Store != nil {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), diagnosticStoreTimeout)
 		defer cancel()
@@ -533,7 +540,7 @@ func (c *Controller) storeDiagnostics(ctx context.Context, opID string, d []Diag
 		}
 		err := c.Store.PutDiagnostics(ctx, opID, items)
 		if err == nil && unencodable == 0 {
-			return
+			return true
 		}
 		category := "state_write_failed"
 		switch {
@@ -545,6 +552,7 @@ func (c *Controller) storeDiagnostics(ctx context.Context, opID string, d []Diag
 		// The logger in ctx names the operation. The error's text stays out: it can hold a path.
 		logctx.From(ctx, c.Log).WarnContext(ctx, "diagnostics not stored", "error_category", category, "unencodable_items", unencodable)
 	}
+	return false
 }
 
 // recordRolloutFailure captures and stores the evidence of a failed rollout and returns the public reason. It runs before
@@ -848,10 +856,15 @@ func (c *Controller) recordOneOffFailure(ctx context.Context, opID string, err e
 	capCtx, cancel := captureContext(ctx)
 	defer cancel()
 	d := failureDiagnostics(err)
-	c.storeDiagnostics(capCtx, opID, d)
+	stored := c.storeDiagnostics(capCtx, opID, d)
 	var f *oneOffFailure
-	if errors.As(err, &f) && !f.public.IsZero() {
-		return f.public
+	if errors.As(err, &f) {
+		if stored && f.logRead && printsVersion(f.diagnostic.Name) {
+			c.keepEvidence(ctx, opID, f)
+		}
+		if !f.public.IsZero() {
+			return f.public
+		}
 	}
 	return failureReason(d, reason.Reason{})
 }

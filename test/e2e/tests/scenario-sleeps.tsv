@@ -1,6 +1,8 @@
 test/e2e/scenarios/03b-compose-log-limit.sh	16	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
 test/e2e/scenarios/03b-compose-log-limit.sh	19	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
-test/e2e/scenarios/04-identity-env.sh	116	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
+test/e2e/scenarios/04-identity-env.sh	119	      version: ["sh", "-c", "trap 'exit 1' TERM; sleep 600 & wait"]	Stand for a version command that never ends, so the deploy times out.
+test/e2e/scenarios/04-identity-env.sh	132	  sleep 0.5	Space attempts while waiting for recovery to end the deploy.
+test/e2e/scenarios/04-identity-env.sh	175	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
 test/e2e/scenarios/07-min-version.sh	36	    sleep 0.25	Poll for the previous agent process to exit.
 test/e2e/scenarios/08a-compose-exec.sh	19	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
 test/e2e/scenarios/08a-compose-exec.sh	52	  sleep 1	Poll until the compose service accepts exec.

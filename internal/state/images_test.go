@@ -61,6 +61,39 @@ func TestUpgradeVersionOne(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A cancel before the container exists finishes its step without an ID. A started step always has one.
+func TestCompletedOneOffsNeedAnIDOnlyForAStartedContainer(t *testing.T) {
+	for _, tc := range []struct {
+		phase, receipt string
+		bad            bool
+	}{
+		{"finished", `{"id":"","exit":-1}`, false},
+		{"started", `{}`, true},
+		{"start_pending", `{"id":""}`, true},
+		{"finished", `{"id":7}`, true},
+	} {
+		s, _, _ := testStore(t)
+		ctx := context.Background()
+		op, _, err := s.Admit(ctx, Admission{RequestID: "r", ActorID: "a", Kind: "deploy", PublicRequest: []byte(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.RecordIntent(ctx, op.ID, Intent{Ordinal: 10000, Kind: "oneoff", Role: "pre_hook", Name: "task", Desired: []byte(`{}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if err = s.MarkStep(ctx, op.ID, 10000, tc.phase, []byte(tc.receipt)); err != nil {
+			t.Fatal(err)
+		}
+		if err = s.Finish(ctx, op.ID, Outcome{State: "failed"}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.CompletedOneOffs(ctx)
+		if (err != nil) != tc.bad || len(got) != 0 {
+			t.Errorf("%s %s: one-offs %v, error %v, want an error: %v", tc.phase, tc.receipt, got, err, tc.bad)
+		}
+	}
+}
 func TestCompletedOneOffsExcludeRecovery(t *testing.T) {
 	s, _, _ := testStore(t)
 	ctx := context.Background()
@@ -330,6 +363,9 @@ func TestCompletedOneOffsIncludeMigrationsAndUnfinishedOnesOfFinishedOperations(
 		{10004, "pre_hook", "created", `{"id":"c-created"}`},
 		{10005, "pre_hook", "intent", `{}`},
 		{10006, "run", "finished", `{"id":"c-run","exit":0}`},
+		{30000, "revert_before", "finished", `{"id":"c-revert-before","exit":0,"version":"v2"}`},
+		{30001, "migration_revert", "finished", `{"id":"c-revert","exit":0}`},
+		{30002, "revert_after", "finished", `{"id":"c-revert-after","exit":0,"version":"v1"}`},
 	}
 	for _, step := range steps {
 		if err = s.RecordIntent(ctx, op.ID, Intent{Ordinal: step.ordinal, Kind: "oneoff", Role: step.role, Name: "task", Desired: []byte(`{}`)}); err != nil {
@@ -352,7 +388,7 @@ func TestCompletedOneOffsIncludeMigrationsAndUnfinishedOnesOfFinishedOperations(
 	for _, one := range got {
 		ids = append(ids, one.ID)
 	}
-	want := "c-pre,c-before,c-apply,c-after,c-created,c-run"
+	want := "c-pre,c-before,c-apply,c-after,c-created,c-run,c-revert-before,c-revert,c-revert-after"
 	if strings.Join(ids, ",") != want {
 		t.Fatalf("one-offs %v, want %s (a step that created no container has none)", ids, want)
 	}

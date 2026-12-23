@@ -80,7 +80,12 @@ func (f *hookEngine) InspectContainer(context.Context, string) (engine.Container
 func (f *hookEngine) StopContainer(context.Context, string, int) error { return nil }
 func hookFixture(t *testing.T) (*Controller, *hookEngine, string, preparedPlan) {
 	t.Helper()
-	dir := t.TempDir()
+	return hookFixtureIn(t, t.TempDir())
+}
+
+// hookFixtureIn is hookFixture with its state database in dir.
+func hookFixtureIn(t *testing.T, dir string) (*Controller, *hookEngine, string, preparedPlan) {
+	t.Helper()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -503,5 +508,69 @@ func TestOneOffContainersGetTheIdentityWithAnEmptyRole(t *testing.T) {
 	want := []string{"KEDGR_APP=app", "KEDGR_ENVIRONMENT=stage", "KEDGR_IMAGE_DIGEST=sha256:pinned", "KEDGR_PROJECT=proj", "KEDGR_ROLE=", "KEDGR_VERSION=", "TOKEN=secret"}
 	if !reflect.DeepEqual(spec.Env, want) {
 		t.Fatalf("one-off env %q, want %q", spec.Env, want)
+	}
+}
+
+func TestEveryCommandOfADeployAndARevertIsReported(t *testing.T) {
+	fastRetries(t)
+	c, f, id, p := hookFixture(t)
+	a := p.Request.Manifest.Apps["app"]
+	a.Hooks.PreDeploy = []manifest.Hook{{Run: []string{"warm"}}, {Run: []string{"seed"}}}
+	a.Migrations = &manifest.Migrations{Version: []string{"version"}, Apply: []string{"apply"}, Revert: []string{"down", "{target}"}, Retries: intPtr(1)}
+	a.Hooks.PostDeploy = []manifest.Hook{{Run: []string{"notify"}}}
+	p.Request.Manifest.Apps["app"] = a
+	f.exits = []int{0, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	f.logs = [][]byte{[]byte("v1\n"), []byte("v2\n"), []byte("v2\n"), []byte("v1\n")}
+	if _, _, err := c.runPre(context.Background(), id, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.runPost(context.Background(), id, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.runRevert(context.Background(), id, schemaRevert{Prepared: p, Target: "v1", Revert: []string{"down", "v1"}, Version: []string{"version"}, Timeout: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, step := range []string{
+		"running pre-deploy command 1",
+		"running pre-deploy command 2",
+		"running schema version command",
+		"running migration apply",
+		"migration apply failed; retrying (attempt 2 of 2)",
+		"running schema version command",
+		"running post-deploy command 1",
+		"running schema version command",
+		"running migration revert",
+		"running schema version command",
+	} {
+		want = append(want, `{"step":"`+step+`"}`)
+	}
+	if got := operationSteps(t, c.Store, id); !reflect.DeepEqual(got, want) {
+		t.Fatalf("steps:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// The person who starts a run knows what runs.
+func TestARunReportsNoStep(t *testing.T) {
+	c, f, id, p := hookFixture(t)
+	f.exits = []int{0}
+	if _, err := c.runOneOff(context.Background(), id, p, oneOff{Ordinal: runOrdinal, Kind: "run", Argv: []string{"true"}, Timeout: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	if got := operationSteps(t, c.Store, id); got != nil {
+		t.Fatalf("steps %v", got)
+	}
+}
+
+func TestAStepThatCannotBeReportedFailsNothing(t *testing.T) {
+	dir := t.TempDir()
+	c, f, id, p := hookFixtureIn(t, dir)
+	failureProbeSQL(t, dir, `CREATE TRIGGER refuse_step BEFORE INSERT ON events WHEN NEW.kind='step' BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	a := p.Request.Manifest.Apps["app"]
+	a.Hooks.PreDeploy = []manifest.Hook{{Run: []string{"warm"}}}
+	p.Request.Manifest.Apps["app"] = a
+	f.exits = []int{0}
+	if _, _, err := c.runPre(context.Background(), id, p); err != nil {
+		t.Fatal(err)
 	}
 }

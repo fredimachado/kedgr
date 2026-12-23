@@ -125,7 +125,7 @@ func (c *Controller) runPost(ctx context.Context, opID string, p preparedPlan) e
 func (c *Controller) runRetrying(parent context.Context, opID string, p preparedPlan, o oneOff, retries int) (string, error) {
 	first, kind := o.Ordinal, o.Kind
 	for attempt := 0; ; attempt++ {
-		o.Ordinal = first + attempt
+		o.Ordinal, o.retried = first+attempt, attempt > 0
 		v, err := c.runOneOff(parent, opID, p, o)
 		var failure *oneOffFailure
 		if err == nil || !errors.As(err, &failure) {
@@ -140,8 +140,7 @@ func (c *Controller) runRetrying(parent context.Context, opID string, p prepared
 		if errors.Is(err, ErrOneOffUncertain) || attempt >= retries {
 			return v, err
 		}
-		data, _ := json.Marshal(api.StepEvent{Step: fmt.Sprintf("%s failed; retrying (attempt %d of %d)", oneOffLabel(kind, commandIndex(kind, first)), attempt+2, retries+1)}) //nolint:errcheck // The retry notice contains only a string; the last attempt determines the result.
-		_ = c.Store.AppendEvent(parent, opID, state.Event{Kind: "step", Data: data})                                                                                            //nolint:errcheck // The last attempt determines the result; this event only announces a retry.
+		c.reportStep(parent, opID, fmt.Sprintf("%s failed; retrying (attempt %d of %d)", oneOffLabel(kind, commandIndex(kind, first)), attempt+2, retries+1))
 		// A cancel ends the wait too: the next attempt then stops at once with the *Cancelled.
 		waitCtx, stop := interruptible(parent)
 		select {
@@ -155,6 +154,12 @@ func (c *Controller) runRetrying(parent context.Context, opID string, p prepared
 	}
 }
 
+// reportStep tells whoever follows the operation what it does now. A step that cannot be recorded changes nothing.
+func (c *Controller) reportStep(ctx context.Context, opID, text string) {
+	data, _ := json.Marshal(api.StepEvent{Step: text})                        //nolint:errcheck // A string-only event always marshals.
+	_ = c.Store.AppendEvent(ctx, opID, state.Event{Kind: "step", Data: data}) //nolint:errcheck // The command determines the outcome; this event only reports progress.
+}
+
 // oneOff is one command run in a new container of the prepared image.
 type oneOff struct {
 	Ordinal int
@@ -165,6 +170,7 @@ type oneOff struct {
 	Role    string
 	Argv    []string
 	Version bool // the command prints a schema version, which is read from its output
+	retried bool // an earlier attempt failed, and the retry notice already named the command
 	Timeout time.Duration
 	// Resources are the limits of the container. Nil means none.
 	Resources *manifest.Resources
@@ -338,6 +344,10 @@ func (c *Controller) runOneOffUntilDone(parent context.Context, opID string, p p
 		deadline, _ := ctx.Deadline()
 		createCtx, endCreate = context.WithDeadline(parent, deadline)
 	}
+	// The person who starts a run knows what runs.
+	if kind != "run" && !o.retried {
+		c.reportStep(parent, opID, "running "+oneOffLabel(kind, commandIndex(kind, ordinal)))
+	}
 	id, err := e.CreateContainer(createCtx, name, spec)
 	endCreate()
 	if err != nil || id == "" {
@@ -376,7 +386,7 @@ func (c *Controller) runOneOffUntilDone(parent context.Context, opID string, p p
 	if exit != 0 {
 		// The evidence is read now: nothing removes the container, but the next steps of the operation may.
 		capCtx, cancelCapture := captureContext(parent)
-		d := c.captureOneOff(capCtx, o.host, o.server, id, kind)
+		d, logRead := c.captureOneOff(capCtx, o.host, o.server, id, kind)
 		cancelCapture()
 		d.Index = commandIndex(kind, ordinal)
 		if d.ExitCode == nil {
@@ -386,6 +396,9 @@ func (c *Controller) runOneOffUntilDone(parent context.Context, opID string, p p
 			err:        fmt.Errorf("%s failed with exit code %d", kind, exit),
 			diagnostic: d,
 			public:     oneOffReason(d, false),
+			host:       o.host,
+			ordinal:    ordinal,
+			logRead:    logRead,
 		}
 	}
 	if !version {
@@ -397,6 +410,7 @@ func (c *Controller) runOneOffUntilDone(parent context.Context, opID string, p p
 	}
 	v, err := safeVersion(output, p)
 	if err != nil {
+		// The container stays: nothing else holds what the command printed.
 		return "", err
 	}
 	// Journal the version so recovery keeps the schema state even if this process never returns it.
@@ -408,7 +422,70 @@ func (c *Controller) runOneOffUntilDone(parent context.Context, opID string, p p
 	if err = c.Store.MarkStep(ctx, opID, ordinal, "finished", receipt); err != nil {
 		return "", ErrOneOffUncertain
 	}
+	if outputKept(receipt) {
+		c.removeOneOff(parent, o.host, id)
+	}
 	return v, nil
+}
+
+// printsVersion says whether the journaled role is a schema version command, one with oneOff.Version set.
+func printsVersion(role string) bool {
+	switch role {
+	case "schema_before", "schema_after", "revert_before", "revert_after":
+		return true
+	}
+	return false
+}
+
+// outputKept says whether a step's journal receipt shows that nothing is lost with its container: it holds the version the
+// command printed, or says that the command's log is stored with the operation. Only a version command's receipt does.
+func outputKept(receipt json.RawMessage) bool {
+	var r struct {
+		Version  string `json:"version"`
+		Evidence bool   `json:"evidence_stored"`
+	}
+	return json.Unmarshal(receipt, &r) == nil && (r.Version != "" || r.Evidence)
+}
+
+// keepEvidence journals that a failed version command's log is stored, and removes its container once the command has
+// finished. One that may still run keeps its phase, so that recovery stops it first. A journal that cannot be written keeps
+// the container for a prune.
+func (c *Controller) keepEvidence(ctx context.Context, opID string, f *oneOffFailure) {
+	ctx, cancel := captureContext(ctx)
+	defer cancel()
+	steps, err := c.Store.Intents(ctx, opID)
+	if err != nil {
+		return
+	}
+	for _, step := range steps {
+		if step.Kind != "oneoff" || step.Ordinal != f.ordinal {
+			continue
+		}
+		var fields map[string]any
+		if json.Unmarshal(step.Receipt, &fields) != nil || fields == nil {
+			return
+		}
+		fields["evidence_stored"] = true
+		receipt, err := json.Marshal(fields)
+		if err != nil || c.Store.MarkStep(ctx, opID, f.ordinal, step.Phase, receipt) != nil {
+			return
+		}
+		if step.Phase == "finished" && outputKept(receipt) {
+			c.removeOneOff(ctx, f.host, f.diagnostic.Container)
+		}
+		return
+	}
+}
+
+// removeOneOff removes a command container that has nothing left to tell. A failure changes nothing: a prune still finds it.
+func (c *Controller) removeOneOff(ctx context.Context, host any, container string) {
+	e, ok := host.(hookPruner)
+	if !ok {
+		return
+	}
+	ctx, cancel := captureContext(ctx)
+	defer cancel()
+	_ = e.RemoveContainer(ctx, container) //nolint:errcheck // The container only stays until the next prune.
 }
 
 // terminal says how a one-off container serves a person: its standard input stays open and is attached, and a terminal is
@@ -464,7 +541,7 @@ func (p preparedPlan) oneOffSpec(argv []string, role string, limits *manifest.Re
 func (c *Controller) uncertainOneOff(parent, ctx context.Context, host Host, server string, cause error, id, kind string, ordinal int, timeout time.Duration) error {
 	capCtx, cancel := captureContext(parent)
 	defer cancel()
-	d := c.captureOneOff(capCtx, host, server, id, kind)
+	d, logRead := c.captureOneOff(capCtx, host, server, id, kind)
 	d.Index = commandIndex(kind, ordinal)
 	timedOut := errors.Is(cause, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 	if timedOut {
@@ -475,6 +552,9 @@ func (c *Controller) uncertainOneOff(parent, ctx context.Context, host Host, ser
 		diagnostic: d,
 		public:     oneOffReason(d, timedOut),
 		timedOut:   timedOut,
+		host:       host,
+		ordinal:    ordinal,
+		logRead:    logRead,
 	}
 }
 
@@ -567,7 +647,8 @@ func (c *Controller) oneOffServers(ctx context.Context) ([]oneOffEngine, error) 
 	return engines, nil
 }
 
-// recoverOneOff stops the step's container on one server, if that server holds it.
+// recoverOneOff stops the step's container on one server, if that server holds it, and then removes it when the journal
+// shows that its output is kept. After an agent that died mid-command it does not, and the container stays.
 func (c *Controller) recoverOneOff(ctx context.Context, e oneOffEngine, opID string, step state.Intent) error {
 	live, err := e.InspectContainer(ctx, step.Name)
 	if err != nil {
@@ -588,6 +669,9 @@ func (c *Controller) recoverOneOff(ctx context.Context, e oneOffEngine, opID str
 		if err != nil || live.Running {
 			return errors.New("one-off recovery stop unconfirmed")
 		}
+	}
+	if outputKept(step.Receipt) {
+		c.removeOneOff(ctx, e, live.ID)
 	}
 	return nil
 }

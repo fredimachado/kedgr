@@ -115,7 +115,7 @@ func TestHistoryProjectsEligibleOperationReceipts(t *testing.T) {
 		kind, role, name, phase, receipt string
 	}{
 		{"oneoff", "pre_hook", "hook-name", "finished", `{"id":"hook","private":"not projected"}`},
-		{"oneoff", "exec", "exec-name", "finished", `{"id":"exec"}`},
+		{"oneoff", "revert_before", "revert-name", "finished", `{"id":"revert"}`},
 		{"oneoff", "run", "empty", "created", `{}`},
 		{"compose_down", "", "demo-test-api", "issued", `{"targets":[{"Kind":"volume","Name":"db-data"}]}`},
 	} {
@@ -149,7 +149,7 @@ func TestHistoryProjectsEligibleOperationReceipts(t *testing.T) {
 		t.Fatalf("operation still has %d intents", n)
 	}
 	hooks, err := s.CompletedOneOffs(ctx)
-	if want := []CompletedOneOff{{OperationID: op.ID, ID: "hook", Name: "hook-name", Role: "pre_hook"}}; err != nil || !slices.Equal(hooks, want) {
+	if want := []CompletedOneOff{{OperationID: op.ID, ID: "hook", Name: "hook-name", Role: "pre_hook"}, {OperationID: op.ID, ID: "revert", Name: "revert-name", Role: "revert_before"}}; err != nil || !slices.Equal(hooks, want) {
 		t.Fatalf("historical hooks %v, error %v", hooks, err)
 	}
 	claims, err := s.HistoricalComposeTargets(ctx, "demo-test-api")
