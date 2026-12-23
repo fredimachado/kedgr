@@ -20,7 +20,7 @@ import (
 	"kedgr/internal/credstore"
 )
 
-func TestCloudflareConnectPrintsMissingManifestFields(t *testing.T) {
+func TestCloudflareConnectPreviewsOmittedManifestFields(t *testing.T) {
 	t.Setenv("KEDGR_ENV", "")
 	agent := newFakeCloudflareAgent(t, "shop", "prod")
 	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
@@ -60,14 +60,16 @@ apps:
 	t.Chdir(t.TempDir())
 	var out, errs bytes.Buffer
 	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run"}, &out, &errs)
-	if code != 1 {
-		t.Fatalf("expected exit 1 for missing manifest fields, got %d (out=%q err=%q)", code, out.String(), errs.String())
+	if code != 0 || errs.Len() != 0 {
+		t.Fatalf("expected a preview for omitted manifest fields, got exit %d (out=%q err=%q)", code, out.String(), errs.String())
 	}
-	combined := out.String() + "\n" + errs.String()
-	for _, want := range []string{"kedgr.prod.yml", "account_id: acct-shop", "api_token_secret: CLOUDFLARE_API_TOKEN", "After editing the manifest, run kedgr cloudflare connect again."} {
-		if !strings.Contains(combined, want) {
-			t.Errorf("missing %q in guidance output:\n%s", want, combined)
+	for _, want := range []string{"Account       Shop (acct-shop)", "Secret        CLOUDFLARE_API_TOKEN", "Action        Create a dedicated Cloudflare credential"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in the preview:\n%s", want, out.String())
 		}
+	}
+	if strings.Contains(out.String(), "After editing the manifest") {
+		t.Errorf("the preview asks for a manifest edit:\n%s", out.String())
 	}
 
 	// Source files must remain byte-identical.
@@ -83,11 +85,11 @@ apps:
 	// No token creation or agent mutations may occur.
 	for _, call := range fake.Calls()[beforeCalls:] {
 		if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
-			t.Fatalf("unexpected provider mutation %+v when manifest fields are missing", call)
+			t.Fatalf("unexpected provider mutation %+v in a dry run", call)
 		}
 	}
 	if agent.mutationCount() != 0 {
-		t.Fatalf("agent received %d mutations when manifest fields are missing", agent.mutationCount())
+		t.Fatalf("agent received %d mutations in a dry run", agent.mutationCount())
 	}
 }
 
@@ -798,7 +800,7 @@ apps:
 	}
 }
 
-func TestCloudflarePreparationReusesAccountEligibility(t *testing.T) {
+func TestConnectAccountEligibility(t *testing.T) {
 	t.Setenv("KEDGR_ENV", "")
 
 	t.Run("explicit --account-id conflicting with published hostname is refused", func(t *testing.T) {
@@ -842,11 +844,11 @@ apps:
 			t.Fatalf("resolveCloudflareTarget: %v", err)
 		}
 		if plan, err := planCloudflareConnection(context.Background(), target, flags); err == nil {
-			t.Fatalf("expected conflict error for --account-id acct-other, got snippet:\n%s", plan.snippet)
+			t.Fatalf("expected conflict error for --account-id acct-other, got account %q action %q", plan.Account.ID, plan.Action)
 		}
 	})
 
-	t.Run("tunnel-only preparation with dns false suggests single accessible account despite external hostname", func(t *testing.T) {
+	t.Run("tunnel-only connect with dns false selects single accessible account despite external hostname", func(t *testing.T) {
 		agent := newFakeCloudflareAgent(t, "shop", "prod")
 		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
 			"shop": {"prod": agent.server.URL},
@@ -888,8 +890,8 @@ apps:
 		if err != nil {
 			t.Fatalf("planCloudflareConnection: %v", err)
 		}
-		if !strings.Contains(plan.snippet, "account_id: acct-shop") {
-			t.Fatalf("expected concrete account_id: acct-shop for dns:false single account, got:\n%s", plan.snippet)
+		if plan.Account.ID != "acct-shop" || plan.Action != "create" {
+			t.Fatalf("account %q action %q, want a credential created in acct-shop", plan.Account.ID, plan.Action)
 		}
 	})
 
@@ -931,7 +933,7 @@ apps:
 			t.Fatalf("resolveCloudflareTarget: %v", err)
 		}
 		if plan, err := planCloudflareConnection(context.Background(), target, flags); err == nil || !strings.Contains(err.Error(), "not accessible") {
-			t.Fatalf("expected inaccessible account error for empty inventory + --account-id acct-shop, got err=%v snippet=%q", err, plan.snippet)
+			t.Fatalf("expected inaccessible account error for empty inventory + --account-id acct-shop, got err=%v account %q", err, plan.Account.ID)
 		}
 	})
 }
@@ -984,6 +986,11 @@ apps:
 		if len(fake.Calls()) != beforeCalls {
 			t.Fatalf("%v: contacted Cloudflare before rejecting invalid --account-id", args)
 		}
+	}
+
+	code, out, errs := runCLI("cloudflare", "connect", "--context", "shop/prod", "--config", cfg, "--dry-run", "--account-id", "acct-other")
+	if code != 1 || out != "" || !strings.Contains(errs, "--account-id acct-other conflicts with manifest account_id acct-shop") || len(fake.Calls()) != beforeCalls {
+		t.Fatalf("flag against the manifest account: exit=%d out=%q err=%q", code, out, errs)
 	}
 }
 

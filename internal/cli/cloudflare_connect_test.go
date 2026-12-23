@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1640,7 +1641,7 @@ apps:
           - app.example.com
         access: team
 `
-	const accessPrepManifest = `project: shop
+	const accessNoAccountManifest = `project: shop
 network: shop
 ingress:
   cloudflare:
@@ -1690,26 +1691,26 @@ apps:
 		}
 	})
 
-	t.Run("manifest with ingress.cloudflare.access and omitted account_id prints preparation snippet", func(t *testing.T) {
+	t.Run("manifest with ingress.cloudflare.access and omitted account_id previews the discovered account", func(t *testing.T) {
 		agent := newFakeConnectAgent(t, "shop", "prod")
-		cfg, fake, _ := connectFixture(t, agent, accessPrepManifest, func(f *cftest.OAuthFake) {
+		cfg, fake, _ := connectFixture(t, agent, accessNoAccountManifest, func(f *cftest.OAuthFake) {
 			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
 		})
 		beforeCalls := len(fake.Calls())
 		var out, errs bytes.Buffer
 		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
-		if code != 1 {
-			t.Fatalf("Access prep dry-run exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("Access dry-run without account_id exit=%d, want 0 (out=%q err=%q)", code, out.String(), errs.String())
 		}
 		var preview cloudflareConnectPreview
 		if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
-			t.Fatalf("decode prep JSON: %v\n%s", err, out.String())
+			t.Fatalf("decode preview JSON: %v\n%s", err, out.String())
 		}
-		if preview.PlannedAction != "prepare_manifest" || !strings.Contains(preview.ManifestSnippet, "account_id: acct-shop") {
-			t.Fatalf("expected manifest preparation snippet for Access manifest, got %+v", preview)
+		if preview.PlannedAction != "create" || preview.CloudflareAccount == nil || preview.CloudflareAccount.ID != "acct-shop" || !preview.AdditionalConsent {
+			t.Fatalf("expected an Access preview in acct-shop, got %+v", preview)
 		}
 		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
-			t.Fatalf("Access prep dry-run mutated provider or agent")
+			t.Fatalf("Access dry-run mutated provider or agent")
 		}
 	})
 
@@ -1847,4 +1848,118 @@ apps:
 			t.Fatalf("dry-run mutated provider or agent")
 		}
 	})
+}
+
+// TestConnectImageOnly runs cloudflare connect for a manifest whose Cloudflare block holds only the image.
+func TestConnectImageOnly(t *testing.T) {
+	const imageOnly = `project: shop
+network: shop
+ingress:
+  cloudflare:
+    image: cloudflare/cloudflared:2026.11.0
+apps:
+  web:
+    kind: image
+    image: ghcr.io/example/web
+    roles:
+      main:
+        port: 8080
+        hostnames:
+          - app.example.com
+`
+	customSecret := strings.Replace(imageOnly, "    image: cloudflare", "    api_token_secret: EDGE_TOKEN\n    image: cloudflare", 1)
+	protected := strings.Replace(imageOnly, "apps:\n", "    access:\n      login: [onetimepin]\n      policies:\n        team:\n          emails: [ops@example.com]\napps:\n", 1) + "        access: team\n"
+	noHostnames := strings.Replace(imageOnly, "        hostnames:\n          - app.example.com\n", "", 1)
+	// Each account holds one zone. Only example.com holds the manifest's hostname.
+	one := map[string]string{"acct-shop": "example.com"}
+	two := map[string]string{"acct-shop": "example.com", "acct-first": "example.com"}
+	oneEligible := map[string]string{"acct-shop": "example.com", "acct-bare": "other.test"}
+	for _, tc := range []struct {
+		name, manifest string
+		accounts       map[string]string
+		accountFlag    string
+		wantSecret     string
+		wantRefusal    string // empty means connected in acct-shop
+	}{
+		{"first installation", imageOnly, one, "", "CLOUDFLARE_API_TOKEN", ""},
+		{"the only eligible account", imageOnly, oneEligible, "", "CLOUDFLARE_API_TOKEN", ""},
+		{"compatible account flag", imageOnly, two, "acct-shop", "CLOUDFLARE_API_TOKEN", ""},
+		{"incompatible account flag", imageOnly, oneEligible, "acct-bare", "", "not acct-bare"},
+		{"two eligible accounts", imageOnly, two, "", "", "multiple Cloudflare accounts are eligible (acct-first, acct-shop): specify --account-id"},
+		{"no eligible account", imageOnly, map[string]string{"acct-bare": "other.test"}, "", "", "no accessible Cloudflare zone matches hostname app.example.com"},
+		{"empty account inventory", noHostnames, nil, "", "", "no accessible Cloudflare account is eligible for this environment"},
+		{"Access consent", protected, one, "", "CLOUDFLARE_API_TOKEN", ""},
+		{"custom secret name", customSecret, one, "", "EDGE_TOKEN", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KEDGR_ENV", "")
+			t.Setenv("CI", "")
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+			dir := writeManifestFixture(t, t.TempDir(), tc.manifest, nil)
+			if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
+				t.Fatal(err)
+			}
+			scopes, _ := cfoauth.ProfileScopes("dns")
+			ids := slices.Sorted(maps.Keys(tc.accounts))
+			fake, _ := setupCloudflareOAuthFixture(t, scopes, ids, func(f *cftest.OAuthFake) {
+				for _, id := range ids {
+					f.AddAccount(id, id).AddZone(tc.accounts[id])
+				}
+			})
+			t.Chdir(t.TempDir())
+			// Only a manifest with Access asks for more permissions, which needs a terminal and a browser.
+			var consents int
+			oldTTY, oldConfirm := cloudflareIsTTY, cloudflareConfirmFunc
+			t.Cleanup(func() { cloudflareIsTTY, cloudflareConfirmFunc = oldTTY, oldConfirm })
+			cloudflareIsTTY = func(any) bool { return true }
+			cloudflareConfirmFunc = func(context.Context, io.Writer, string, string) (bool, error) {
+				consents++
+				return true, nil
+			}
+			cloudflareBrowserOpener = func(_ context.Context, link string) error {
+				rt, err := cloudflareRuntimeProvider()
+				if err != nil {
+					return err
+				}
+				return completeFakeStartURL(link, fake, rt.ClientID, append(slices.Clone(scopes), cfoauth.ScopeAccessWrite, cfoauth.ScopeAccessAcctWrite), ids...)
+			}
+			args := []string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}
+			if tc.accountFlag != "" {
+				args = append(args, "--account-id", tc.accountFlag)
+			}
+			before := len(fake.Calls())
+			var out, errs bytes.Buffer
+			code := runCloudflareConnect(args, &out, &errs)
+
+			if got, err := os.ReadFile(filepath.Join(dir, "kedgr.yml")); err != nil || string(got) != tc.manifest {
+				t.Errorf("connect changed the manifest: %v\n%s", err, got)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+				t.Errorf("connect changed the manifest directory: %v %v", entries, err)
+			}
+			if tc.wantRefusal != "" {
+				if code != 1 || !strings.Contains(errs.String(), tc.wantRefusal) {
+					t.Errorf("exit %d, stderr %q, want %q", code, errs.String(), tc.wantRefusal)
+				}
+				assertNoCredentialIssued(t, agent, fake.Calls()[before:])
+				return
+			}
+			if code != 0 || !strings.Contains(out.String(), "Cloudflare connected.") {
+				t.Errorf("exit %d, want a connected credential\nstdout: %s\nstderr: %s", code, out.String(), errs.String())
+			}
+			if wantConsents := strings.Count(tc.manifest, "  access:\n"); consents != wantConsents {
+				t.Errorf("asked for consent %d times, want %d", consents, wantConsents)
+			}
+			if n := countFakeOp(fake.Calls()[before:], "tokens_create"); n != 1 {
+				t.Errorf("created %d tokens, want 1", n)
+			}
+			agent.mu.Lock()
+			defer agent.mu.Unlock()
+			if len(agent.secretPosts) != 1 || agent.secretPosts[0].Name == nil || *agent.secretPosts[0].Name != tc.wantSecret ||
+				agent.secretPosts[0].Cloudflare == nil || agent.secretPosts[0].Cloudflare.Candidate.AccountID != "acct-shop" {
+				t.Errorf("installation requests %+v, want one that stores %s in acct-shop", agent.secretPosts, tc.wantSecret)
+			}
+		})
+	}
 }

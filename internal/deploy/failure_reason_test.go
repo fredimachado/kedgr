@@ -606,7 +606,7 @@ func TestFailedDeployPhaseHasReason(t *testing.T) {
 // TestFixedActionableCodesMatchBasePublicMessage verifies systematically across every fixed
 // code in internal/reason that:
 //   - any non-operation-private actionable code satisfies the base 4671ff4c rule
-//     PublicMessage(text) && !publicFailureCategory(text);
+//     PublicMessage(text) && !publicFailureCategory(text), except codesAfterLegacyFreeze;
 //   - no category code satisfies PublicMessage(text) && !publicFailureCategory(text);
 //   - operation-private keep_version validation refusals (and KeepNotDeployed) do not replace
 //     DeployPreflightFailed / stepDeployVersion when resolveKeepVersion runs inside execute.
@@ -621,7 +621,7 @@ func TestFixedActionableCodesMatchBasePublicMessage(t *testing.T) {
 			if r.Actionable() {
 				if operationVisible {
 					opVisibleActionable++
-					if !baseActionable {
+					if !baseActionable && !codesAfterLegacyFreeze[code] {
 						t.Errorf("fixed code %s (%q) is actionable and operation-visible, but failed PublicMessage && !publicFailureCategory at base", code, r.Text())
 					}
 				}

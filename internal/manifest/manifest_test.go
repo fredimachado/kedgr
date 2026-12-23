@@ -341,6 +341,17 @@ func TestBackupScheduleIsValidated(t *testing.T) {
 	}
 }
 
+func TestPublishedHostnamesListsTheSortedDistinctHostnamesOfRolesAndComposeApps(t *testing.T) {
+	m := Manifest{Apps: map[string]App{
+		"api":  {Kind: "image", Roles: map[string]Role{"web": {Hostnames: []string{"b.example.com", "a.example.com"}}, "admin": {Hostnames: []string{"c.example.com"}}}},
+		"shop": {Kind: "compose", Hostnames: []ComposeHostname{{Hostname: "d.example.com"}, {Hostname: "a.example.com"}}},
+		"jobs": {Kind: "image", Roles: map[string]Role{"worker": {}}},
+	}}
+	if got := strings.Join(PublishedHostnames(&m), ","); got != "a.example.com,b.example.com,c.example.com,d.example.com" {
+		t.Fatalf("hostnames %q", got)
+	}
+}
+
 func TestImageReposListsTheSortedDistinctRepositoriesOfOneRegistry(t *testing.T) {
 	m := Manifest{Project: "demo", Apps: map[string]App{
 		"api":    {Kind: "image", Image: "ghcr.io/acme/api:1.2"},

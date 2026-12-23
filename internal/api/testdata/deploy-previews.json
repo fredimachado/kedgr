@@ -8,5 +8,5 @@
   "prune": "{\"app\":\"\",\"image\":\"\",\"roles\":null}\n",
   "remove": "{\"app\":\"api\",\"image\":\"\",\"roles\":[],\"remove\":{\"app\":\"api\",\"kind\":\"image\",\"services\":[\"demo-api-web\"]}}\n",
   "destroy": "{\"app\":\"\",\"image\":\"\",\"roles\":[],\"destroy\":{}}\n",
-  "ingress/apply": "{\"app\":\"ingress\",\"image\":\"docker.io/cloudflare/cloudflared@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"roles\":[\"connector\"],\"ingress\":{\"tunnel\":\"demo-lab\",\"create_tunnel\":true,\"dns\":true,\"connector\":{\"app\":\"ingress\",\"image\":\"docker.io/cloudflare/cloudflared@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"roles\":[\"connector\"],\"diff\":{\"new\":true}},\"changes\":[]}}\n"
+  "ingress/apply": "{\"app\":\"ingress\",\"image\":\"docker.io/cloudflare/cloudflared@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"roles\":[\"connector\"],\"ingress\":{\"tunnel\":\"demo-lab\",\"create_tunnel\":true,\"dns\":true,\"connector\":{\"app\":\"ingress\",\"image\":\"docker.io/cloudflare/cloudflared@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"roles\":[\"connector\"],\"diff\":{\"new\":true}},\"changes\":[],\"account_id\":\"acct\",\"account_source\":\"manifest\"}}\n"
 }

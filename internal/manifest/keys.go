@@ -46,7 +46,7 @@ var Sections = []Section{
 	{Name: "peers", Title: "peers", Prefix: "peers.", Code: true},
 	{Name: "alerts", Title: "alerts", Prefix: "alerts.", Code: true},
 	{Name: "telemetry", Title: "telemetry", Prefix: "telemetry.", Code: true},
-	{Name: "ingress", Title: "ingress", Prefix: "ingress.", Code: true, Note: "Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`. Access keys need 3.2.0-rc.2 or later. Omission of `access` means public; removing it can make a hostname public. See the managed-ingress guide for adoption, takeover and cleanup."},
+	{Name: "ingress", Title: "ingress", Prefix: "ingress.", Code: true, Note: "Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`. Access keys need 3.2.0-rc.2 or later. Omission of `access` means public; removing it can make a hostname public. `cloudflare.account_id` and `cloudflare.api_token_secret` are optional. Leaving either out is not in a release yet: `min_version` can name the release that ships it once it is out. See the managed-ingress guide for adoption, takeover and cleanup."},
 }
 
 // hookKeys are the keys of a list of hook steps, which pre_deploy and post_deploy share.
@@ -254,8 +254,8 @@ var Keys = slices.Concat(
 		{Path: "telemetry.headers_secret", Since: "0.1.0", Section: "telemetry", Type: "secret name", Description: "The secret that holds request headers in the `OTEL_EXPORTER_OTLP_HEADERS` form, `name=value,name=value`, for backends that need authorization."},
 
 		{Path: "ingress.cloudflare", Since: "0.1.0", Section: "ingress", Type: "map", Required: true, Description: "Managed ingress: Kedgr owns the tunnel, the connector that runs on the server, the hostname routes and the DNS records."},
-		{Path: "ingress.cloudflare.account_id", Since: "0.1.0", Section: "ingress", Type: "string", Required: true, Description: "The Cloudflare account that owns the tunnel."},
-		{Path: "ingress.cloudflare.api_token_secret", Since: "0.1.0", Section: "ingress", Type: "secret name", Required: true, Description: "The secret that holds the Cloudflare API token."},
+		{Path: "ingress.cloudflare.account_id", Since: "0.1.0", Section: "ingress", Type: "string", Description: "The Cloudflare account that owns the tunnel. Optional: without it, the agent uses the account of the managed credential stored under `api_token_secret`, or else of applied ingress."},
+		{Path: "ingress.cloudflare.api_token_secret", Since: "0.1.0", Section: "ingress", Type: "secret name", Default: (Cloudflare{}).TokenSecret(), Description: "The secret that holds the Cloudflare API token. Optional."},
 		{Path: "ingress.cloudflare.image", Since: "0.1.0", Section: "ingress", Type: "string", Required: true, Description: "The connector's image, with a tag or a digest."},
 		{Path: "ingress.cloudflare.replicas", Since: "0.1.0", Section: "ingress", Type: "integer", Default: "1", Description: "The number of connectors, at least 1."},
 		{Path: "ingress.cloudflare.tunnel", Since: "0.1.0", Section: "ingress", Type: "name", Default: "<project>-<environment>", Description: "The tunnel's name in Cloudflare."},

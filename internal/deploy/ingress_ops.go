@@ -76,19 +76,53 @@ func (c *Controller) managedCloudflareScopeFor(ctx context.Context, secretName s
 // ingressTarget is the configuration an ingress run acts on: the manifest's, or the stored one when the run removes
 // managed ingress.
 type ingressTarget struct {
-	removal    bool
-	account    string
-	secret     string
-	tunnelName string
-	dns        bool
-	managed    managedCloudflareScope
-	cf         *cloudflare.Client
-	tunnel     *cloudflare.Tunnel         // nil when the tunnel does not exist yet
-	access     *manifest.CloudflareAccess // nil when the manifest declares none, and when the run removes managed ingress
+	removal       bool
+	account       string
+	accountSource string // where account came from: manifest, credential or applied_ingress
+	secret        string
+	tunnelName    string
+	dns           bool
+	managed       managedCloudflareScope
+	cf            *cloudflare.Client
+	tunnel        *cloudflare.Tunnel         // nil when the tunnel does not exist yet
+	access        *manifest.CloudflareAccess // nil when the manifest declares none, and when the run removes managed ingress
 }
 
-// ingressTargetFor reads the Cloudflare side of an ingress run and checks it: the token works, and the tunnel with the
-// configured name, when it exists, is remotely managed. It changes nothing.
+// connectorManifest is m with the account and secret the run resolved, for planning the connector. m keeps its own
+// ingress block, so what a request stores or an approval replays still says what the operator wrote.
+func (t ingressTarget) connectorManifest(m manifest.Manifest) manifest.Manifest {
+	ingress := *m.Ingress
+	cf := *ingress.Cloudflare
+	cf.AccountID, cf.APITokenSecret = t.account, t.secret
+	ingress.Cloudflare = &cf
+	m.Ingress = &ingress
+	return m
+}
+
+// recordedAccount is the account of a manifest that names none: the managed credential's, or else that of applied
+// ingress. It also says which of the two it is. Records that disagree, and no record at all, are refused.
+func (c *Controller) recordedAccount(ctx context.Context, scope managedCloudflareScope) (account, source string, err error) {
+	st, err := c.Store.Ingress(ctx)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", "", errIngressState
+	}
+	applied := err == nil
+	if applied && st.AccountID == "" || scope.managed && scope.accountID == "" {
+		return "", "", errIngressState
+	}
+	switch {
+	case scope.managed && applied && scope.accountID != st.AccountID:
+		return "", "", errCloudflareAccountConflict
+	case scope.managed:
+		return scope.accountID, "credential", nil
+	case applied:
+		return st.AccountID, "applied_ingress", nil
+	}
+	return "", "", errCloudflareAccountUnknown
+}
+
+// ingressTargetFor resolves the account of an ingress run, then reads the Cloudflare side of the run and checks it: the
+// token works, and the tunnel with the configured name, when it exists, is remotely managed. It changes nothing.
 func (c *Controller) ingressTargetFor(ctx context.Context, m manifest.Manifest) (ingressTarget, error) {
 	if c.Store == nil {
 		return ingressTarget{}, errors.New("state unavailable")
@@ -103,16 +137,23 @@ func (c *Controller) ingressTargetFor(ctx context.Context, m manifest.Manifest) 
 			return t, errIngressPublish
 		}
 		t.removal = true
-		t.account, t.secret, t.tunnelName, t.dns = st.AccountID, st.APITokenSecret, st.TunnelName, st.DNS
+		t.account, t.accountSource = st.AccountID, "applied_ingress"
+		t.secret, t.tunnelName, t.dns = st.APITokenSecret, st.TunnelName, st.DNS
 	} else {
 		cfg := m.Ingress.Cloudflare
-		t.account, t.secret, t.tunnelName = cfg.AccountID, cfg.APITokenSecret, m.TunnelName(c.Environment)
+		t.account, t.accountSource = cfg.AccountID, "manifest"
+		t.secret, t.tunnelName = cfg.TokenSecret(), m.TunnelName(c.Environment)
 		t.dns = cfg.DNS == nil || *cfg.DNS
 		t.access = cfg.Access
 	}
 	scope, err := c.managedCloudflareScopeFor(ctx, t.secret)
 	if err != nil {
 		return t, errIngressState
+	}
+	if t.account == "" {
+		if t.account, t.accountSource, err = c.recordedAccount(ctx, scope); err != nil {
+			return t, err
+		}
 	}
 	if scope.managed && scope.accountID != t.account {
 		return t, errCloudflareReconnect
@@ -220,7 +261,7 @@ func connectorRequest(m manifest.Manifest, from Request, environment string, wit
 	}
 	synth := manifest.Manifest{Project: m.Project, Network: m.NetworkName(environment), Protected: m.Protected, Registries: m.Registries, Apps: map[string]manifest.App{manifest.ConnectorAppName: app}, Connector: true}
 	if c := m.Ingress.Cloudflare; c.Placement != nil {
-		// Carry only placement, the fields checkIngress requires, and a bare server entry when placement.server names
+		// Carry only placement, the account, secret and image, and a bare server entry when placement.server names
 		// one: a placement change rolls the connector while dns, tunnel and server-address changes do not. Leaving
 		// Ingress nil when unplaced keeps the synthesized manifest byte-identical to earlier releases.
 		pl := manifest.ConnectorPlacement{EveryServer: c.Placement.EveryServer}
@@ -234,7 +275,7 @@ func connectorRequest(m manifest.Manifest, from Request, environment string, wit
 		}
 		synth.Ingress = &manifest.Ingress{Cloudflare: &manifest.Cloudflare{
 			AccountID:      c.AccountID,
-			APITokenSecret: c.APITokenSecret,
+			APITokenSecret: c.TokenSecret(),
 			Image:          c.Image,
 			Placement:      &pl,
 		}}
@@ -426,9 +467,10 @@ func ownedBy(app string) func(state.IngressRoute) bool {
 	return func(r state.IngressRoute) bool { return r.App == app }
 }
 
-// publishSync reads the stored ingress configuration, checks the manifest's account against it, and then checks for a
-// connector release if the deploy adds or keeps routes. A deploy can remove an app's routes after the manifest drops
-// managed ingress, even without a running connector. It checks the Cloudflare token before returning the sync engine.
+// publishSync reads the stored ingress configuration, checks the account the manifest names, if any, against it, and then
+// checks for a connector release if the deploy adds or keeps routes. A deploy can remove an app's routes after the
+// manifest drops managed ingress, even without a running connector. It checks the Cloudflare token before returning the
+// sync engine.
 func (c *Controller) publishSync(ctx context.Context, m manifest.Manifest, opID string, adds bool) (*ingressSync, error) {
 	st, err := c.Store.Ingress(ctx)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -437,7 +479,7 @@ func (c *Controller) publishSync(ctx context.Context, m manifest.Manifest, opID 
 	if err != nil {
 		return nil, err
 	}
-	if m.Ingress != nil && m.Ingress.Cloudflare != nil && m.Ingress.Cloudflare.AccountID != st.AccountID {
+	if m.Ingress != nil && m.Ingress.Cloudflare != nil && m.Ingress.Cloudflare.AccountID != "" && m.Ingress.Cloudflare.AccountID != st.AccountID {
 		return nil, errIngressChanged
 	}
 	if adds {
@@ -567,6 +609,9 @@ func (c *Controller) planIngress(ctx context.Context, actor Actor, req Request) 
 	if err != nil {
 		return Plan{}, err
 	}
+	if !t.removal {
+		m = t.connectorManifest(m)
+	}
 	wants, err := c.wantsFor(ctx, m)
 	if err != nil {
 		return Plan{}, err
@@ -583,6 +628,7 @@ func (c *Controller) planIngress(ctx context.Context, actor Actor, req Request) 
 		return Plan{}, err
 	}
 	ip := work.Plan
+	ip.AccountID, ip.AccountSource = t.account, t.accountSource
 	ip.Notes = append(ip.Notes, notes...)
 	ip.CreateTunnel = !t.removal && t.tunnel == nil
 	p := Plan{App: manifest.ConnectorAppName, Roles: []string{}, Blockers: ip.Conflicts}
@@ -639,6 +685,7 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	if err != nil {
 		return fail(stepIngressLookup, err)
 	}
+	m = t.connectorManifest(m)
 	wants, err := c.wantsFor(ctx, m)
 	if err != nil {
 		return fail(stepIngressTargets, err)

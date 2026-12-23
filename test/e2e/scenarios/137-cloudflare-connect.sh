@@ -1,7 +1,8 @@
 #!/bin/bash
 # 137-cloudflare-connect exercises end-to-end Cloudflare connect across multiple
 # linked contexts and accounts, no-op repeat connects, manual-to-managed migration
-# preserving ingress identities, protected agent-token hold and approval,
+# preserving ingress identities, a held ingress apply whose account source the
+# migration changes, protected agent-token hold and approval,
 # interrupted creation/transfer --resume reconciliation with orphan safety, and
 # post-logout agent independence.
 set -uo pipefail
@@ -180,7 +181,7 @@ for sub in shop blog api prot reccut recrej reclost; do
 done
 
 agent_changed=1
-jq --arg url "http://$addr/client/v4" \
+jq --arg url "http://$addr/client/v4" --arg mp "$PROJECT" --arg me "$ENVN" \
   --arg sp "$shop_proj" --argjson se "$shop_entry" --arg sd "$work/state-shop" --arg sk "$work/key-shop" \
   --arg bp "$blog_proj" --argjson be "$blog_entry" --arg bd "$work/state-blog" --arg bk "$work/key-blog" \
   --arg ap "$api_proj" --argjson ae "$api_entry" --arg ad "$work/state-api" --arg ak "$work/key-api" \
@@ -189,6 +190,7 @@ jq --arg url "http://$addr/client/v4" \
   --argjson rrh "$rec_rej_human_entry" --argjson rra "$rec_rej_agent_entry" --arg rrd "$work/state-recrej" --arg rrk "$work/key-recrej" \
   --argjson rl "$rec_lost_entry" --arg rld "$work/state-reclost" --arg rlk "$work/key-reclost" '
   .cloudflare_api_url = $url |
+  .environments |= map(if .project == $mp and .environment == $me then .protected = true else . end) |
   .environments += [
     {project:$sp, environment:"prod", state_dir:$sd, key_file:$sk, tokens:[$se]},
     {project:$bp, environment:"prod", state_dir:$bd, key_file:$bk, tokens:[$be]},
@@ -259,6 +261,9 @@ YML
 }
 
 write_env_checkout "$work/shop" "$shop_proj" "$acct_main" "shop.example.com" || die "write shop checkout"
+# shop's Cloudflare block holds only the image: connect finds the account and uses the default secret name.
+sed -i '/^    \(account_id\|api_token_secret\|dns\|tunnel\):/d' "$work/shop/.kedgr/kedgr.yml" || die "reduce shop to an image-only block"
+shop_before=$(sha256sum "$work/shop/.kedgr/kedgr.yml") || die "hash shop manifest"
 write_env_checkout "$work/blog" "$blog_proj" "$acct_main" "blog.blog.test" || die "write blog checkout"
 write_env_checkout "$work/api" "$api_proj" "$acct_second" "api.other.test" || die "write api checkout"
 write_env_checkout "$work/prot" "$prot_proj" "$acct_second" "prot.other.test" || die "write prot checkout"
@@ -306,6 +311,13 @@ z_api=$(jq -er --arg a "$acct_second" '.zones[] | select(.account_id == $a and .
 [ "$z_shop" != "$z_blog" ] || die "shop and blog zones must be distinct"
 
 cd "$empty_dir" || die "enter empty directory"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$shop_proj/prod" --config "$cfg" --dry-run --json 2>"$work/preview.err"); code=$?
+expect_code "preview of an image-only block succeeds" 0 "$code" "$out$(cat "$work/preview.err")"
+if jq -e --arg a "$acct_main" '.planned_action == "create" and .cloudflare_account.id == $a and .target_secret == "CLOUDFLARE_API_TOKEN"' <<<"$out" >/dev/null; then
+  pass "preview plans a new credential in the discovered account under the default secret"
+else
+  fail "image-only preview" "$out"
+fi
 for ctx in "$shop_proj/prod" "$blog_proj/prod" "$api_proj/staging"; do
   out=$("$CF_CLI_BIN" cloudflare connect --context "$ctx" --config "$cfg" --confirm "$ctx" --json 2>"$work/conn.err"); code=$?
   expect_code "connect $ctx succeeds" 0 "$code" "$out$(cat "$work/conn.err")"
@@ -319,6 +331,11 @@ done
 st_shop=$("$CF_CLI_BIN" cloudflare status --context "$shop_proj/prod" --config "$cfg" --json) || die "status shop"
 st_blog=$("$CF_CLI_BIN" cloudflare status --context "$blog_proj/prod" --config "$cfg" --json) || die "status blog"
 st_api=$("$CF_CLI_BIN" cloudflare status --context "$api_proj/staging" --config "$cfg" --json) || die "status api"
+if jq -e --arg a "$acct_main" '.secret_name == "CLOUDFLARE_API_TOKEN" and .current.account_id == $a' <<<"$st_shop" >/dev/null; then
+  pass "image-only shop holds its credential in the discovered account under the default secret"
+else
+  fail "image-only shop status" "$st_shop"
+fi
 id_shop=$(jq -er '.current.id' <<<"$st_shop") || die "shop child ID"
 id_blog=$(jq -er '.current.id' <<<"$st_blog") || die "blog child ID"
 id_api=$(jq -er '.current.id' <<<"$st_api") || die "api child ID"
@@ -371,6 +388,8 @@ if jq -e '[.[] | select(.Operation == "tokens_create" or .Operation == "tokens_d
 else
   fail "repeat connections mutated tokens" "$calls"
 fi
+shop_after=$(sha256sum "$work/shop/.kedgr/kedgr.yml") || die "rehash shop manifest"
+expect_eq "connect leaves the image-only manifest byte-identical" "$shop_before" "$shop_after"
 
 # 5. Apply ingress on a preexisting manual environment, record tunnel/DNS/connector/app
 #    identities, migrate to a managed credential, and verify all identities match.
@@ -416,6 +435,24 @@ dns_id_before=$(jq -er '.records["migrate.example.com"][] | select(.name == "app
 conn_svc_before=$(d service inspect "$connector" --format '{{.ID}}') || die "connector service ID before"
 app_svc_before=$(d service inspect "$service" --format '{{.ID}}') || die "app service ID before"
 
+# An AI agent asks for an apply without account_id. The held plan names the applied account.
+printf 'ingress:\n  cloudflare:\n    account_id: null\n' >"$MAN/kedgr.$ENVN.yml" || die "omit the account in the overlay"
+make_ciadmin || die "make an agent admin token"
+out=$(cia ingress apply --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "agent-token ingress apply without account_id is held" 3 "$code" "$out"
+ingress_approval=$(sed -n 's/^held for approval: \([^ ]*\) .*/\1/p' <<<"$out" | sed -n '1p')
+[ -n "$ingress_approval" ] || die "the held apply names its approval" "$out"
+approvals=$(adm approvals --json) || die "list approvals as JSON"
+if jq -e --arg id "$ingress_approval" --arg a "$acct_main" '.[] | select(.id == $id) | .plan.ingress |
+  .account_id == $a and .account_source == "applied_ingress"' <<<"$approvals" >/dev/null; then
+  pass "JSON approvals name the applied account and its source"
+else
+  fail "JSON approvals account" "$approvals"
+fi
+out=$(adm approvals 2>&1); code=$?
+expect_code "approvals list the held ingress apply" 0 "$code" "$out"
+expect_contains "approvals name the applied account and its source" "$out" "  Cloudflare account $acct_main (applied_ingress)"
+
 curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before migration"
 out=$("$CF_CLI_BIN" cloudflare connect --context "$PROJECT/$ENVN" --config "$cfg" --confirm "$PROJECT/$ENVN" --json 2>"$work/mig.err"); code=$?
 expect_code "manual-to-managed migration succeeds" 0 "$code" "$out$(cat "$work/mig.err")"
@@ -438,6 +475,19 @@ expect_eq "tunnel name preserved across migration" "$tun_name_before" "$(jq -er 
 expect_eq "DNS record ID preserved across migration" "$dns_id_before" "$(jq -er '.records["migrate.example.com"][] | select(.name == "app.migrate.example.com") | .id' <<<"$fake_after")"
 expect_eq "connector service ID preserved across migration" "$conn_svc_before" "$(d service inspect "$connector" --format '{{.ID}}')"
 expect_eq "app service ID preserved across migration" "$app_svc_before" "$(d service inspect "$service" --format '{{.ID}}')"
+
+# The account now comes from the managed credential, so the held apply no longer matches its plan.
+out=$(adm approve "$ingress_approval" 2>&1); code=$?
+if [ "$code" -eq 0 ]; then fail "the ingress apply held before the migration is refused" "$out"; else pass "the ingress apply held before the migration is refused"; fi
+expect_contains "the refusal names the changed plan" "$out" "the plan changed since it was requested; ask for a new request"
+out=$(adm ingress apply --manifest-dir "$MAN" --dry-run --json 2>"$work/source.err"); code=$?
+expect_code "preview without account_id after migration" 0 "$code" "$out$(cat "$work/source.err")"
+if jq -e --arg a "$acct_main" '.ingress | .account_id == $a and .account_source == "credential"' <<<"$out" >/dev/null; then
+  pass "the preview after migration takes the account from the credential"
+else
+  fail "account source after migration" "$out"
+fi
+rm -f "$MAN/kedgr.$ENVN.yml" || die "restore the account in the manifest"
 
 # 6. Use a protected agent token for first connection: verify one held installation,
 #    approve it, and establish success through status with no second write.

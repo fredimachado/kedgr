@@ -365,6 +365,8 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"cloudflare.token_check_failed", "Cloudflare token check failed", "", false},
 	{"cloudflare.unavailable", "Cloudflare unavailable", "", false},
 	{"cloudflare.reconnect_required", "managed Cloudflare credential does not cover the required account or zones; run kedgr cloudflare connect", "run kedgr cloudflare connect", true},
+	{"cloudflare.account_unknown", "Cloudflare account unknown. Set ingress.cloudflare.account_id or run kedgr cloudflare connect.", "Set ingress.cloudflare.account_id or run kedgr cloudflare connect.", true},
+	{"cloudflare.account_conflict", "The managed Cloudflare credential and applied ingress use different accounts. Review kedgr cloudflare status and kedgr ingress status.", "Review kedgr cloudflare status and kedgr ingress status.", true},
 	{"tunnel.foreign_managed", "tunnel is managed by another hosted environment", "", true},
 	{"tunnel.not_remote_managed", "tunnel is not remotely managed", "", true},
 	{"ingress.hostname_conflict", "ingress hostname conflict", "", false},

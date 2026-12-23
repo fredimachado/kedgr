@@ -274,10 +274,9 @@ func printFlagSetHelp(fs *flag.FlagSet, out io.Writer, usage string) {
 }
 
 const setupCloudflareHelp = `
-With an otherwise valid manifest missing Cloudflare account_id or
-api_token_secret, setup prints the overlay file and a snippet, then stops
-before activation. Other failures, including missing or invalid connector
-images, keep ordinary validation guidance. Fix the manifest and retry.
+ingress.cloudflare.account_id and api_token_secret are optional; the secret
+defaults to CLOUDFLARE_API_TOKEN. A manifest that does not load, such as one
+without a connector image, stops setup before it connects to a server.
 After successful activation, an interactive Cloudflare secrets guide uses the
 newly activated server. It offers Sign in with Cloudflare, Enter an existing
 API token, or Configure later. Sign-in uses cloudflare connect's preview,
@@ -290,8 +289,9 @@ keeps setup successful and prints recovery instructions, retaining an explicit
 
 const secretCloudflareHelp = `
 Without NAME, secret set guides you through the manifest's missing secrets.
-For the missing ingress.cloudflare.api_token_secret, an interactive terminal
-offers Sign in with Cloudflare, Enter an existing API token, or Configure later.
+For the missing ingress token secret (ingress.cloudflare.api_token_secret,
+CLOUDFLARE_API_TOKEN by default), an interactive terminal offers Sign in with
+Cloudflare, Enter an existing API token, or Configure later.
 The same choices apply with NAME when it names that missing ingress secret.
 A manifest and verified agent inventory are required; registry flags, conflicts
 and incompatible declared-secret decisions keep their existing flow.
@@ -300,6 +300,8 @@ session skips the browser. Configure later leaves the secret missing.
 With NAME, Configure later exits 1 without storing a value. Without NAME, the
 guide continues and exits 1 if traversal completes with unmet needs.
 A held request stops the guide with exit 3, even after Configure later.
+Without ingress.cloudflare.account_id, an entered token cannot be checked, so
+it is stored unchecked.
 CI, --json, --dry-run, redirected output and nonterminal input suppress the
 Cloudflare choices and browser authorization. Named writes retain their hidden
 token prompt when stdin is a terminal. For unattended writes, pipe a one-line

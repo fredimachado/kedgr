@@ -70,7 +70,7 @@ func broken(name, want string, edits ...any) brokenCase { return brokenCase{name
 // mistakes still gives the first of them.
 func firstMessageCases() []brokenCase {
 	return []brokenCase{
-		broken("ingress without account", "invalid Cloudflare ingress", "ingress", `json:{"cloudflare":{"account_id":"","api_token_secret":"CF","image":"cloudflare/cloudflared:1"}}`),
+		broken("ingress bad secret name", "invalid Cloudflare ingress", "ingress", `json:{"cloudflare":{"account_id":"a","api_token_secret":"bad/name","image":"cloudflare/cloudflared:1"}}`),
 		broken("ingress without cloudflare", "invalid Cloudflare ingress", "ingress", "json:{}"),
 		broken("ingress token reserved", "TUNNEL_TOKEN is reserved for managed ingress", "ingress", `json:{"cloudflare":{"account_id":"a","api_token_secret":"TUNNEL_TOKEN","image":"cloudflare/cloudflared:1"}}`),
 		broken("ingress bad image", "invalid Cloudflare image", "ingress", `json:{"cloudflare":{"account_id":"a","api_token_secret":"CF","image":"###"}}`),

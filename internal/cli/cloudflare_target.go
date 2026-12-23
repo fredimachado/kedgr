@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
@@ -15,7 +16,6 @@ type cloudflareTarget struct {
 	agent     *agentclient.Target
 	loaded    *manifest.Loaded
 	status    api.CloudflareCredentialStatus
-	prep      *manifest.CloudflarePreparation
 }
 
 func resolveCloudflareTarget(ctx context.Context, command string, f cloudflareFlags) (cloudflareTarget, error) {
@@ -42,34 +42,24 @@ func resolveCloudflareTarget(ctx context.Context, command string, f cloudflareFl
 
 	var (
 		loaded     *manifest.Loaded
-		prep       *manifest.CloudflarePreparation
 		secretName string
 	)
 	if command == "cloudflare connect" && !f.resume {
 		l, loadErr := manifest.LoadDetailed(sel.selector.ManifestDir, sel.selector.Environment)
 		if loadErr != nil {
-			p, prepErr := manifest.PrepareCloudflare(sel.selector.ManifestDir, sel.selector.Environment)
-			if prepErr == nil && (p.MissingAccount || p.MissingSecret) {
-				if err := validateCloudflareManifestProject(sel, agentTarget, p.Project); err != nil {
-					return cloudflareTarget{}, err
-				}
-				prep = &p
-			} else {
-				return cloudflareTarget{}, localSourceError(sel, loadErr)
-			}
-		} else {
-			if err := validateCloudflareManifestProject(sel, agentTarget, l.Manifest.Project); err != nil {
-				return cloudflareTarget{}, err
-			}
-			if l.Manifest.Ingress == nil || l.Manifest.Ingress.Cloudflare == nil {
-				return cloudflareTarget{}, errors.New("manifest does not configure ingress.cloudflare")
-			}
-			loaded = l
-			secretName = l.Manifest.Ingress.Cloudflare.APITokenSecret
+			return cloudflareTarget{}, localSourceError(sel, loadErr)
 		}
+		if err := validateCloudflareManifestProject(sel, agentTarget, l.Manifest.Project); err != nil {
+			return cloudflareTarget{}, err
+		}
+		if l.Manifest.Ingress == nil || l.Manifest.Ingress.Cloudflare == nil {
+			return cloudflareTarget{}, errors.New("manifest does not configure ingress.cloudflare")
+		}
+		loaded = l
+		secretName = l.Manifest.Ingress.Cloudflare.APITokenSecret
 	}
 
-	target, err := checkCloudflareConnectionTarget(ctx, sel, agentTarget, loaded, prep, secretName, f.accountID)
+	target, err := checkCloudflareConnectionTarget(ctx, sel, agentTarget, loaded, secretName, f.accountID)
 	if err != nil {
 		return cloudflareTarget{}, err
 	}
@@ -104,7 +94,7 @@ func loadOptionalStatusManifest(sel commandSelection, target *agentclient.Target
 }
 
 // checkCloudflareConnectionTarget validates an already selected target without resolving it again.
-func checkCloudflareConnectionTarget(ctx context.Context, sel commandSelection, agentTarget *agentclient.Target, loaded *manifest.Loaded, prep *manifest.CloudflarePreparation, secretName, accountID string) (cloudflareTarget, error) {
+func checkCloudflareConnectionTarget(ctx context.Context, sel commandSelection, agentTarget *agentclient.Target, loaded *manifest.Loaded, secretName, accountID string) (cloudflareTarget, error) {
 	client := agentclient.NewHTTPClient()
 	if err := agentclient.CheckContext(ctx, client, agentTarget); err != nil {
 		return cloudflareTarget{}, fmt.Errorf("agent identity check failed for %s/%s: %w", agentTarget.Project, agentTarget.Env, sanitizeAgentError(agentTarget, err))
@@ -129,7 +119,7 @@ func checkCloudflareConnectionTarget(ctx context.Context, sel commandSelection, 
 		return cloudflareTarget{}, agentclient.ErrInvalidResponse
 	}
 
-	if err := checkCloudflareTargetConsistency(loaded, prep, status, accountID); err != nil {
+	if err := checkCloudflareTargetConsistency(loaded, status, accountID); err != nil {
 		return cloudflareTarget{}, err
 	}
 
@@ -138,7 +128,6 @@ func checkCloudflareConnectionTarget(ctx context.Context, sel commandSelection, 
 		agent:     agentTarget,
 		loaded:    loaded,
 		status:    status,
-		prep:      prep,
 	}, nil
 }
 
@@ -154,7 +143,7 @@ func validateCloudflareManifestProject(sel commandSelection, target *agentclient
 	return nil
 }
 
-func checkCloudflareTargetConsistency(loaded *manifest.Loaded, prep *manifest.CloudflarePreparation, status api.CloudflareCredentialStatus, flagAccountID string) error {
+func checkCloudflareTargetConsistency(loaded *manifest.Loaded, status api.CloudflareCredentialStatus, flagAccountID string) error {
 	var knownAccounts []string
 	addAccount := func(id string) {
 		if id == "" {
@@ -180,8 +169,6 @@ func checkCloudflareTargetConsistency(loaded *manifest.Loaded, prep *manifest.Cl
 	if loaded != nil && loaded.Manifest.Ingress != nil && loaded.Manifest.Ingress.Cloudflare != nil {
 		manifestAccount = loaded.Manifest.Ingress.Cloudflare.AccountID
 		manifestSecret = loaded.Manifest.Ingress.Cloudflare.APITokenSecret
-	} else if prep != nil {
-		manifestAccount = prep.AccountID
 	}
 
 	if flagAccountID != "" && manifestAccount != "" && flagAccountID != manifestAccount {
@@ -206,6 +193,9 @@ func checkCloudflareTargetConsistency(loaded *manifest.Loaded, prep *manifest.Cl
 			return fmt.Errorf("renaming the managed Cloudflare secret from %s to %s is not supported directly: disconnect the existing credential or update the manifest to use %s", status.SecretName, manifestSecret, status.SecretName)
 		}
 		return fmt.Errorf("changing the Cloudflare secret from %s to %s is not supported directly: update the manifest to use %s or remove applied ingress first", status.SecretName, manifestSecret, status.SecretName)
+	}
+	if loaded != nil && manifestAccount == "" && len(knownAccounts) > 1 {
+		return fmt.Errorf("the recorded Cloudflare credential and applied ingress use different accounts (%s): review kedgr cloudflare status and kedgr ingress status", strings.Join(knownAccounts, ", "))
 	}
 	return nil
 }

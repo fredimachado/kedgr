@@ -728,7 +728,6 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 		var problems manifest.Problems
 		if errors.As(err, &problems) {
 			printProblems(errout, problems, !f.asJSON)
-			printSetupCloudflareGuidance(f.dir, f.env, errout)
 			return setupFlags{}, setupFrom{}, 1
 		}
 		printRefusal(errout, err.Error(), !f.asJSON)

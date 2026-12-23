@@ -144,7 +144,7 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 	}
 	m := in.Loaded.Manifest
 	cf := m.Ingress.Cloudflare
-	target, err := checkCloudflareConnectionTarget(ctx, commandSelection{location: capture.location}, in.Target, in.Loaded, nil, cf.APITokenSecret, "")
+	target, err := checkCloudflareConnectionTarget(ctx, commandSelection{location: capture.location}, in.Target, in.Loaded, cf.APITokenSecret, "")
 	if err != nil {
 		return guideFailed, err
 	}

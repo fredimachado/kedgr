@@ -1,5 +1,5 @@
 #!/bin/bash
-# Cloudflare choices in the secret guide, plus C2's read-only setup guidance.
+# Cloudflare choices in the secret guide, plus setup's refusal of an invalid Cloudflare block before it starts work.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 export FS_HOME="$RUN/cloudflare-guided-home" FS_DOCKER_HOST="unix://$SOCK" DOCKER_CONFIG="$E2E_ROOT/docker-config"
@@ -74,17 +74,17 @@ servers:
 ingress:
   cloudflare:
     image: cloudflare/cloudflared:2026.11.0
-    api_token_secret: CLOUDFLARE_API_TOKEN
+    api_token_secret: bad/name
 YML
 cp "$work/manifest/kedgr.yml" "$work/base.before" || die "capture base manifest"
 cp "$work/manifest/kedgr.$ENVN.yml" "$work/overlay.before" || die "capture overlay manifest"
 "$CF_CLI_BIN" setup -e "$ENVN" --manifest-dir "$work/manifest" --config "$work/config.json" >"$work/out" 2>"$work/err" </dev/null
 code=$?
-expect_code "missing account stops setup" 1 "$code" "$(cat "$work/err")"
-for text in "under the ingress.cloudflare mapping in kedgr.$ENVN.yml" 'account_id: <YOUR_CLOUDFLARE_ACCOUNT_ID>' 'Replace <YOUR_CLOUDFLARE_ACCOUNT_ID>' 'kedgr cloudflare login' 'kedgr cloudflare accounts'; do
-  grep -Fq "$text" "$work/err" || die "missing setup guidance" "$text"
+expect_code "malformed token secret name stops setup" 1 "$code" "$(cat "$work/err")"
+for text in "kedgr.$ENVN.yml:7:" 'ingress.cloudflare.api_token_secret' 'invalid Cloudflare ingress'; do
+  grep -Fq "$text" "$work/err" || die "missing manifest problem" "$text"
 done
-pass "setup names the exact overlay and account placeholder"
+pass "setup names the overlay line and key of the problem"
 if [ -s "$work/out" ] || [ -e "$work/config.json" ] || [ -e "$work/ssh.log" ]; then die "setup started work before manifest validation"; fi
 calls=$(curl_local -f "http://$addr/_fake/calls") || die "read setup fake calls"
 jq -e 'length == 0' <<<"$calls" >/dev/null || die "setup contacted Cloudflare"
@@ -95,11 +95,11 @@ cmp -s "$work/overlay.before" "$work/manifest/kedgr.$ENVN.yml" || die "setup cha
 count=$(find "$work/manifest" -type f | wc -l) || die "list manifest sources"
 [ "$count" -eq 2 ] || die "setup wrote another source file"
 pass "setup leaves sources unchanged without Cloudflare or activation"
-# Apply the printed YAML field after replacing its explicitly marked placeholder.
-sed -n '/^    account_id: /p' "$work/err" | sed 's/<YOUR_CLOUDFLARE_ACCOUNT_ID>/acct-139/' >>"$work/manifest/kedgr.$ENVN.yml"
+# Restore the image-only block: neither the account nor the secret name is needed.
+sed '/api_token_secret:/d' "$work/overlay.before" >"$work/manifest/kedgr.$ENVN.yml" || die "repair the overlay"
 "$CF_CLI_BIN" config validate -e "$ENVN" --manifest-dir "$work/manifest" >"$work/validate.out" 2>"$work/validate.err"
 code=$?
-expect_code "applying setup snippet passes strict validation" 0 "$code" "$(cat "$work/validate.err")"
+expect_code "the image-only manifest passes strict validation" 0 "$code" "$(cat "$work/validate.err")"
 # C1 steps 1-5, 7 and 8. Each environment starts with its own empty encrypted state.
 umask 077
 cfg="$work/guide-config.json"
@@ -144,6 +144,10 @@ apps:
         port: 80
         hostnames: [web.example.com]
 YML
+  # Manual entry runs without an account, so Kedgr has nothing to check the token against.
+  if [ "$mode" = manual ]; then
+    sed -i '/^    account_id:/d' "$work/$en/kedgr.yml" || die "omit the account for manual entry"
+  fi
   if [ "$mode" = held ]; then
     printf '    env:\n      secret: [Z_AFTER]\n' >>"$work/$en/kedgr.yml" || die "add held guide follow-up"
   fi
@@ -222,6 +226,8 @@ jq -n --arg value "$KEDGR_CF139_MANUAL_VALUE" '[{wait_text:"Choose [1-3]:"},{typ
  {wait_text:"Value of CF_TOKEN (hidden"},{type:$value},{keys:["enter"]},
  {wait_text:"stored CF_TOKEN"},{expect_exit:0},{snapshot:"complete"}]' >"$work/manual.json" || die "prepare manual guide"
 guide manual manual "$work/manual.json" || die "manual credential guide failed"
+awk '/not checked: the manifest omits ingress\.cloudflare\.account_id\./ {note=NR} /stored CF_TOKEN/ {stored=NR} END {exit !(note && stored>note)}' "$LOG/tui-cloudflare-manual/complete.txt" || die "manual entry without an account lost its unchecked note"
+pass "manual entry without an account says the token was not checked, then stores it"
 cat >"$work/later.json" <<'JSON'
 [{"wait_text":"Choose [1-3]:"},{"type":"3"},{"keys":["enter"]},
  {"wait_text":"skipped CF_TOKEN"},{"expect_exit":1},{"snapshot":"complete"}]
@@ -283,10 +289,10 @@ printf '[Service]\nExecStartPre=+/usr/local/libexec/cf139-config\n' >/etc/system
 systemctl daemon-reload
 SH
 setup_cfg="$work/setup-config.json"
-# Step 6: rerun the exact manifest whose missing account field was repaired above.
+# Step 6: rerun the image-only manifest restored above.
 "$CF_CLI_BIN" setup -e "$ENVN" --listen "$ip:7710" --manifest-dir "$work/manifest" --config "$setup_cfg" >"$work/setup-bootstrap.out" 2>"$work/setup-bootstrap.err" </dev/null
 code=$?
-expect_code "repaired manifest activates normally" 0 "$code" "setup did not complete"
+expect_code "image-only manifest activates normally" 0 "$code" "setup did not complete"
 setup_admin() {
   local en=$1 screen=$2 var value
   var=$(jq -er --arg p "$PROJECT" --arg e "$en" '.projects[$p].environments[$e].token_env' "$setup_cfg") || return 1

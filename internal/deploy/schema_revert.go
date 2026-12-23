@@ -46,6 +46,9 @@ var (
 	errIngressNotApplied     = reason.Fixed(reason.IngressNotApplied)
 	errIngressChanged        = reason.Fixed(reason.IngressChanged)
 
+	errCloudflareAccountUnknown  = reason.Fixed(reason.CloudflareAccountUnknown)
+	errCloudflareAccountConflict = reason.Fixed(reason.CloudflareAccountConflict)
+
 	// A permission text names only Cloudflare's authorization refusal in that API family.
 	errAccessTeam                           = reason.Fixed(reason.AccessTeamRequired)
 	errAccessAppsPermission                 = reason.Fixed(reason.AccessAppsPermission)
