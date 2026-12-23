@@ -514,7 +514,10 @@ func TestHostedStartupAlertAndRecoveryUseTheSameCheck(t *testing.T) {
 			recorder := &hostedAlertRecorder{}
 			w := h.runtimes[a].monitoring
 			w.mon.Checks = func(ctx context.Context) []monitor.Check {
-				checks := w.builtins(ctx, false, nil)
+				checks, err := w.builtins(ctx, false, nil)
+				if err != nil {
+					t.Errorf("built-in checks: %v", err)
+				}
 				return slices.DeleteFunc(checks, func(c monitor.Check) bool { return !strings.HasPrefix(c.Name(), "hosted:") })
 			}
 			w.mon.Notifier = func(context.Context) (monitor.Notifier, time.Duration, error) { return recorder, 0, nil }

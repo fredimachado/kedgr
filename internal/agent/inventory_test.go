@@ -382,7 +382,7 @@ func TestPSAndAppMonitorShowOnlyOwnedAppsWithUnreadableSibling(t *testing.T) {
 		}
 	}
 	var names []string
-	for _, check := range r.monitoring.appChecks(ctx, nil) {
+	for _, check := range mustAppChecks(t, r.monitoring, nil) {
 		names = append(names, check.Name())
 	}
 	slices.Sort(names)

@@ -119,11 +119,11 @@ func appDrift(ctx context.Context, d *deploy.Controller, app api.App) (lines, sc
 	return report.Lines, report.Scaled
 }
 
-// driftChecks returns the drift check of every deployed app. While the apps cannot be listed, the running checks stay as they are.
-func (w *Monitoring) driftChecks(ctx context.Context) []monitor.Check {
+// driftChecks returns the drift check of every deployed app. An error means that the apps cannot be listed.
+func (w *Monitoring) driftChecks(ctx context.Context) ([]monitor.Check, error) {
 	apps, err := driftApps(ctx, w.store)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	out := make([]monitor.Check, 0, len(apps))
 	for _, app := range apps {
@@ -131,7 +131,7 @@ func (w *Monitoring) driftChecks(ctx context.Context) []monitor.Check {
 			return driftResult(ctx, w.store, w.deploy.Drift, app)
 		}))
 	}
-	return out
+	return out, nil
 }
 
 // driftDoctorChecks is the doctor's drift check of every deployed app. It compares now, so the doctor never shows an age. A
