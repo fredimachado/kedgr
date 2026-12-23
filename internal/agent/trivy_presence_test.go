@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/monitor"
 	"kedgr/internal/observation"
 	"kedgr/internal/scope"
+	"kedgr/internal/state"
 	"kedgr/internal/trivy"
 )
 
@@ -410,5 +411,52 @@ func TestTaskReasonSurvivesMonitorProjection(t *testing.T) {
 
 		step("complete", clean, monitor.OK, "", "0 critical, 0 high", 2, "recovered")
 		step("still complete", clean, monitor.OK, "", "0 critical, 0 high", 0, "")
+	})
+}
+
+// The first collection has no earlier assessment to take a former owner from, so it must record the one that left during it.
+func TestCollectorRetiresOwnerLostDuringFirstCollection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, cl, _, remote := trivyOwnershipExchangeHost(t, "", false)
+		// The fixture has collected already. Forget it, as a collector that has just been enabled.
+		h.trivyCol.mu.Lock()
+		h.trivyCol.current, h.trivyCol.hasCurrent = trivy.Checkpoint{}, false
+		h.trivyCol.mu.Unlock()
+
+		release, done := holdTrivyCollectionExchange(t, h, remote)
+		recordStoredReleases(t, h.runtimes[scope.ID{Project: "shop", Environment: "prod"}].deployment.Store, "r2",
+			`{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v2"}}}`,
+			[]state.Binding{{App: "api", Role: "control", Unit: 1, Name: "shop-prod-api-control", ServiceID: "svc-control"}})
+		cl.mu.Lock()
+		delete(cl.services, "shop-prod-api-worker")
+		cl.taskErrs = map[string]error{"svc-worker": errors.New("private-canary")}
+		cl.mu.Unlock()
+		release()
+		waitEvent(t, done, "first collection")
+		worker := shopWorkload("worker")
+		if a, ok := findAssessment(persistedTrivyCheckpoint(t, h), worker); !ok || a.Complete || a.Severity() != "unknown" {
+			t.Fatalf("workload that lost its owner = %+v, present %t; want an incomplete assessment", a, ok)
+		}
+		if owners := mergeOwners(h.trivyOwnership(context.Background()).Servers); slices.ContainsFunc(owners, func(o trivy.Owner) bool { return o.Workload == worker }) {
+			t.Errorf("former owner still current: %+v", owners)
+		}
+
+		remote.docker.mu.Lock()
+		remote.docker.containers = []engine.InventoryContainer{}
+		remote.docker.mu.Unlock()
+		h.trivyCol.collect(context.Background())
+		if a, ok := findAssessment(h.trivyCol.snapshot(), worker); !ok || a.TaskReason != "task inventory unavailable" {
+			t.Errorf("after a failed task listing = %+v, present %t; want it kept with task inventory unavailable", a, ok)
+		}
+		cl.mu.Lock()
+		cl.taskErrs = nil
+		cl.mu.Unlock()
+		h.trivyCol.collect(context.Background())
+		if a, ok := findAssessment(persistedTrivyCheckpoint(t, h), worker); ok {
+			t.Errorf("workload without tasks did not retire: %+v", a)
+		}
+		if a, ok := findAssessment(persistedTrivyCheckpoint(t, h), shopWorkload("control")); !ok || !a.Complete {
+			t.Errorf("control = %+v, present %t; want complete", a, ok)
+		}
 	})
 }
