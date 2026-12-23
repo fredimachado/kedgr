@@ -192,15 +192,6 @@ func (p *composePublish) tunnelOf() string {
 	return tunnel.ID
 }
 
-func (p *composePublish) routes(app string) []state.IngressRoute {
-	p.t.Helper()
-	routes, err := p.store.IngressRoutes(context.Background(), app)
-	if err != nil {
-		p.t.Fatal(err)
-	}
-	return routes
-}
-
 func verifyEvents(t *testing.T, s *state.Store, opID string) []api.VerifyEvent {
 	t.Helper()
 	events, err := s.EventsAfter(context.Background(), opID, 0, 1000)
