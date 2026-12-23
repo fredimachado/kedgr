@@ -567,8 +567,9 @@ func ambiguousClockCall(call *ast.CallExpr, resolvedAPI string, stack []ast.Node
 func isLocallyShadowed(file *ast.File, info *types.Info, stack []ast.Node, name string, pos token.Pos) bool {
 	if fileScope := info.Scopes[file]; fileScope != nil {
 		if scope := fileScope.Innermost(pos); scope != nil {
-			if _, obj := scope.LookupParent(name, pos); obj != nil {
-				if _, isPkg := obj.(*types.PkgName); !isPkg {
+			if declaring, obj := scope.LookupParent(name, pos); obj != nil {
+				// A dot-imported object is found in the file scope but belongs to its own package's scope.
+				if _, isPkg := obj.(*types.PkgName); !isPkg && obj.Parent() == declaring {
 					return true
 				}
 			}
