@@ -164,7 +164,7 @@ func (r Runner) Update(ctx context.Context) error {
 		"--disable-telemetry",
 		"--timeout", flagDur.String(),
 	}
-	_, err = r.invoke(invCtx, args)
+	_, err = r.invoke(invCtx, root, args)
 	if err == nil {
 		return nil
 	}
@@ -220,7 +220,7 @@ func (r Runner) Scan(ctx context.Context, id string) ([]Finding, error) {
 		"--timeout", flagDur.String(),
 		id,
 	}
-	out, err := r.invoke(invCtx, args)
+	out, err := r.invoke(invCtx, root, args)
 	if err != nil {
 		return nil, err
 	}
@@ -265,16 +265,12 @@ func (r Runner) CleanTemp() error {
 	return nil
 }
 
-func (r Runner) invoke(ctx context.Context, args []string) ([]byte, error) {
+func (r Runner) invoke(ctx context.Context, root string, args []string) ([]byte, error) {
 	if !scannerSupported && r.runProc == nil {
 		return nil, errLinuxOnly
 	}
 	if !validateChildArgs(args) {
 		return nil, ErrInvocation
-	}
-	root, err := r.cleanRoot()
-	if err != nil {
-		return nil, err
 	}
 	release, err := acquireRunGate(ctx, root, r.onGateWait)
 	if err != nil {
@@ -504,15 +500,30 @@ func probeWritableDir(dir string) error {
 	return nil
 }
 
+// cleanRoot returns the scanner directory with the symlinks among its parents resolved, because the child compares
+// its paths with the working directory the kernel reports. The directory itself is not resolved, so the callers can
+// refuse it when it is a symlink. Nothing is created: parents that do not exist yet stay as written.
 func (r Runner) cleanRoot() (string, error) {
-	if r.Dir == "" {
+	if !filepath.IsAbs(r.Dir) {
 		return "", ErrStorage
 	}
-	root := filepath.Clean(r.Dir)
-	if !validAbsPath(root) {
-		return "", ErrStorage
+	parent, rest := filepath.Split(filepath.Clean(r.Dir))
+	for {
+		parent = filepath.Clean(parent)
+		resolved, err := filepath.EvalSymlinks(parent)
+		if err == nil {
+			root := filepath.Join(resolved, rest)
+			if !validAbsPath(root) {
+				return "", ErrStorage
+			}
+			return root, nil
+		}
+		up := filepath.Dir(parent)
+		if !errors.Is(err, os.ErrNotExist) || up == parent {
+			return "", ErrStorage
+		}
+		parent, rest = up, filepath.Join(filepath.Base(parent), rest)
 	}
-	return root, nil
 }
 
 func (r Runner) dockerHost() (string, error) {
