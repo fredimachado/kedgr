@@ -95,3 +95,18 @@ both the secret and the embedded key using the procedure above. Never move a lea
 Before every release tag: the tag points only at a reviewed commit on `main` that contains the signing workflow and the
 embedded public key. GitHub runs the workflow file of the tagged commit, so a tag on an older commit would publish through
 that commit's unsigned workflow. The tag ruleset decides who can create the tag; the person creating it checks the commit.
+
+## Website token (maintainers)
+
+After publishing a stable release, the release workflow's website job starts the Site workflow of fredimachado/kedgr-web, which
+deploys kedgr.com with that release's version and docs. A prerelease skips it.
+
+Setting it up once:
+
+1. Create a fine-grained personal access token with access to only the `fredimachado/kedgr-web` repository and one
+   repository permission, Actions: Read and write.
+2. In the kedgr repository settings, under Environments, create the environment `website`: no required reviewers;
+   deployment branches and tags: selected tags only, matching `v*`; environment secret `KEDGR_WEB_TOKEN`: the token.
+
+When the token expired or is missing, the website job fails and the release stays published. Replace the secret and re-run that
+job, or run the Site workflow in kedgr-web by hand.

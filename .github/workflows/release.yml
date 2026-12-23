@@ -323,6 +323,28 @@ jobs:
           # gh release create fails when the release exists, so published assets are never replaced.
           gh release create "$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" "${prerelease[@]}"
 
+  # kedgr.com shows the latest stable release and its docs, so a stable release starts its deploy. It is a job of its own:
+  # a failure here cannot fail Publish, and it can be re-run alone. KEDGR_WEB_TOKEN is a secret of the website environment,
+  # which only a v* tag can use (CONTRIBUTING.md).
+  website:
+    name: Publish the website
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: website
+    permissions: {}
+    steps:
+      - name: Start the kedgr-web deploy
+        env:
+          GH_TOKEN: ${{ secrets.KEDGR_WEB_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The secret KEDGR_WEB_TOKEN of the website environment is missing, so kedgr.com was not updated. The release itself is published. See CONTRIBUTING.md."
+            exit 1
+          fi
+          gh workflow run site.yml --repo fredimachado/kedgr-web --ref main
+
   # A dry run signs and verifies like a release, with a key made in this job. It runs outside the release environment, so it
   # never sees RELEASE_SIGNING_KEY, and its key is never embedded, so a release CLI refuses what it signs. Nothing is published
   # or attested.
