@@ -446,7 +446,9 @@ jobs:
           go test -count=1 -v -run '^(TestInProcessHostContract|TestRemoteHostContract|TestRemoteHostOneProtocolBehind|TestContractOwnsOnlyItsRunsObjects)$' ./internal/engine
 
       # A container's logs and inspect output can hold secrets, so neither is printed. The daemon may be stalled, so each
-      # command has its own time limit and a failed one does not hide the next.
+      # command has its own time limit and a failed one does not hide the next. dockerd can be silent while it waits for
+      # containerd or systemd (PID 1), so one journalctl prints all three in one time order. Its matches are joined with
+      # "+" because --unit and a match such as _PID=1 select only the entries that have both.
       - name: Show the Docker daemon after a failed Host contract
         if: failure() && steps.contract.outcome == 'failure'
         # Explicit Bash enables pipefail, so a journalctl that fails or times out is reported behind the redactor.
@@ -454,7 +456,8 @@ jobs:
         run: |
           timeout --kill-after=1s 20s docker info || echo "docker info: exit $?"
           timeout --kill-after=1s 20s docker ps -a || echo "docker ps: exit $?"
-          timeout --kill-after=1s 20s sudo journalctl --unit=docker.service --since -5min --lines=2000 --no-pager 2>&1 |
+          timeout --kill-after=1s 20s sudo journalctl --since -5min --lines=10000 --output=short-precise --no-pager \
+            _SYSTEMD_UNIT=docker.service + _SYSTEMD_UNIT=containerd.service + _PID=1 2>&1 |
             bash test/e2e/redact-journal.sh || echo "journalctl: exit $?"
 
   lint-actions:
