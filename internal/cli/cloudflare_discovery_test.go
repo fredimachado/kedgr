@@ -52,6 +52,11 @@ func (s *discoveryMemory) expire(t *testing.T) {
 
 func discoveryCLI(t *testing.T, signedIn bool) (*cftest.OAuthFake, *discoveryMemory) {
 	t.Helper()
+	return discoveryCLIChange(t, signedIn, nil)
+}
+
+func discoveryCLIChange(t *testing.T, signedIn bool, change func(*http.Request, map[string]any)) (*cftest.OAuthFake, *discoveryMemory) {
+	t.Helper()
 	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
 	t.Setenv("KEDGR_ENV", "")
 	t.Chdir(t.TempDir())
@@ -60,7 +65,30 @@ func discoveryCLI(t *testing.T, signedIn bool) (*cftest.OAuthFake, *discoveryMem
 	fake.AddAccount("account-b", "Same name").AddZone("shop.example.com")
 	mux := http.NewServeMux()
 	fake.Register(mux)
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, r)
+		if change != nil && strings.HasPrefix(r.URL.Path, "/client/v4/") && rec.Code == 200 && json.Valid(rec.Body.Bytes()) {
+			var body map[string]any
+			if json.Unmarshal(rec.Body.Bytes(), &body) != nil {
+				t.Error("invalid fake response")
+				return
+			}
+			change(r, body)
+			w.WriteHeader(rec.Code)
+			if err := json.NewEncoder(w).Encode(body); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		for k, vs := range rec.Header() {
+			w.Header()[k] = vs
+		}
+		w.WriteHeader(rec.Code)
+		if _, err := w.Write(rec.Body.Bytes()); err != nil {
+			t.Error(err)
+		}
+	}))
 	t.Cleanup(srv.Close)
 	mem := &discoveryMemory{Memory: credtest.NewMemory()}
 	dir := t.TempDir()
@@ -374,5 +402,34 @@ func TestCloudflareDiscoveryRefusesPartialZones(t *testing.T) {
 				t.Fatalf("wrong malformed inventory target or status: %+v", last)
 			}
 		})
+	}
+}
+
+func TestCloudflareZonesRefusesRepeatedZoneID(t *testing.T) {
+	const repeatedZoneID = "00000000000000000000000000aabb01"
+	fake, _ := discoveryCLIChange(t, true, func(r *http.Request, body map[string]any) {
+		if r.URL.Path != "/client/v4/zones" {
+			return
+		}
+		rows, _ := body["result"].([]any)
+		for _, row := range rows {
+			row.(map[string]any)["id"] = repeatedZoneID
+		}
+	})
+	code, out, errs := runCLI("cloudflare", "zones", "--json")
+	if code != 1 || out != "" || !strings.Contains(errs, "zone discovery is unavailable") {
+		t.Fatalf("repeated zone ID accepted: %d %q %q", code, out, errs)
+	}
+	var sawA, sawB bool
+	for _, call := range fake.Calls() {
+		if call.Operation == "zones_list" && call.AccountID == "account-a" {
+			sawA = true
+		}
+		if call.Operation == "zones_list" && call.AccountID == "account-b" {
+			sawB = true
+		}
+	}
+	if !sawA || !sawB {
+		t.Fatalf("expected zones_list for both accounts; calls=%v", fake.Calls())
 	}
 }

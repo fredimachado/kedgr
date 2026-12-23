@@ -159,6 +159,26 @@ func (c *Client) AccountZones(ctx context.Context, accountID string) ([]AccountZ
 	})
 }
 
+// ZonesOfAccounts lists the zones of each account. A zone has one owner: the same ID under two accounts is refused.
+func (c *Client) ZonesOfAccounts(ctx context.Context, accounts []Account) ([]AccountZone, error) {
+	var all []AccountZone
+	seen := make(map[string]string, len(accounts))
+	for _, a := range accounts {
+		zones, err := c.AccountZones(ctx, a.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, z := range zones {
+			if prev, ok := seen[z.Zone.ID]; ok && prev != z.AccountID {
+				return nil, errDiscoveryResponse
+			}
+			seen[z.Zone.ID] = z.AccountID
+			all = append(all, z)
+		}
+	}
+	return all, nil
+}
+
 // Keep the grammar aligned with internal/manifest's hostnamePattern and 253-byte limit.
 var discoveryHostnamePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
 

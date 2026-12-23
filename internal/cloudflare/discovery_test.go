@@ -282,3 +282,55 @@ func TestCloudflareDiscoveryRejectsWrongAccount(t *testing.T) {
 		t.Fatal("invalid account made a request")
 	}
 }
+
+func zonesOfAccountsFixture(t *testing.T, change func(*http.Request, map[string]any)) (*cftest.OAuthFake, *cloudflare.Client) {
+	t.Helper()
+	f := cftest.NewOAuthFake()
+	f.AddAccount("account-a", "Account A").AddZone("example.com")
+	f.AddAccount("account-b", "Account B").AddZone("shop.example.com")
+	config := cftest.OAuthConfig{
+		ClientID:    "zones-of-accounts-client",
+		GrantID:     "grant",
+		RedirectURI: "http://127.0.0.1:8976/callback",
+		Scopes:      []string{"account-settings.read", "zone.read"},
+		Accounts:    []string{"account-a", "account-b"},
+	}
+	return f, authenticatedOAuthFake(t, f, config, change)
+}
+
+func TestZonesOfAccountsRefusesRepeatedZoneID(t *testing.T) {
+	const repeatedZoneID = "00000000000000000000000000aabb01"
+	_, c := zonesOfAccountsFixture(t, func(r *http.Request, body map[string]any) {
+		if r.URL.Path != "/client/v4/zones" {
+			return
+		}
+		rows, _ := body["result"].([]any)
+		for _, row := range rows {
+			row.(map[string]any)["id"] = repeatedZoneID
+		}
+	})
+	accounts := []cloudflare.Account{{ID: "account-a", Name: "Account A"}, {ID: "account-b", Name: "Account B"}}
+	got, err := c.ZonesOfAccounts(context.Background(), accounts)
+	if err == nil || got != nil {
+		t.Fatalf("repeated zone ID accepted: %v %v", got, err)
+	}
+}
+
+func TestZonesOfAccountsAllowsSameNameDifferentIDs(t *testing.T) {
+	f, c := zonesOfAccountsFixture(t, nil)
+	f.AddAccount("account-b", "Account B").AddZone("example.com")
+	accounts := []cloudflare.Account{{ID: "account-a", Name: "Account A"}, {ID: "account-b", Name: "Account B"}}
+	got, err := c.ZonesOfAccounts(context.Background(), accounts)
+	if err != nil {
+		t.Fatalf("ZonesOfAccounts: %v", err)
+	}
+	var exampleIDs []string
+	for _, z := range got {
+		if z.Zone.Name == "example.com" {
+			exampleIDs = append(exampleIDs, z.Zone.ID)
+		}
+	}
+	if len(exampleIDs) != 2 || exampleIDs[0] == exampleIDs[1] {
+		t.Fatalf("want two example.com zones with distinct IDs, got %v from %#v", exampleIDs, got)
+	}
+}
