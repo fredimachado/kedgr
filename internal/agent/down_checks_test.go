@@ -738,16 +738,20 @@ const (
 )
 
 // The open incident of a Compose service whose containers were removed survives a restart of the agent, also a second one while
-// the check is unknown: the alert is not sent again, and the service recovers once when it runs again.
+// the check is unknown: the alert is not sent again, and the service recovers once when it runs again. The deploy of
+// recordRelease is older than the alert, and no operation that happens later changes the containers of db.
 func TestVanishedComposeServiceKeepsItsIncidentOverARestart(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		sibling  bool // the other service of the project still runs
 		restarts int
+		stopped  func(t *testing.T, s *state.Store) // happens while the agent is stopped
 	}{
-		{"no container of the project is left", false, 1},
-		{"the other service still runs", true, 1},
-		{"a second restart before it is confirmed", false, 2},
+		{"no container of the project is left", false, 1, nil},
+		{"the other service still runs", true, 1, nil},
+		{"a second restart before it is confirmed", false, 2, nil},
+		{"a deploy of another app finishes while the agent is stopped", false, 1, func(t *testing.T, s *state.Store) { admitAndFinish(t, s, "deploy-api", "deploy", "api", "succeeded") }},
+		{"a restore of the app finishes while the agent is stopped", false, 1, func(t *testing.T, s *state.Store) { admitAndFinish(t, s, "restore-db", "restore", "db", "succeeded") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := openIngressStore(t)
@@ -772,6 +776,9 @@ func TestVanishedComposeServiceKeepsItsIncidentOverARestart(t *testing.T) {
 
 				for range tc.restarts {
 					r.stop()
+					if tc.stopped != nil {
+						tc.stopped(t, s)
+					}
 					r.start()
 					advance(time.Minute)
 					expectChecks(t, r.rows(), map[string]string{"down:demo-lab-db/db": goneUnconfirmed})
@@ -793,7 +800,7 @@ func TestVanishedComposeServiceKeepsItsIncidentOverARestart(t *testing.T) {
 }
 
 // Only an open incident of a project the manifest still has comes back after a restart of the agent, and a deploy that removes
-// the service ends it as it does for a service the agent saw running.
+// the service ends it as it does for a service the agent saw running, whether it happens before or after the start.
 func TestVanishedComposeServiceIsForgottenOverARestart(t *testing.T) {
 	const check = "down:demo-lab-db/db"
 	for _, tc := range []struct {
@@ -804,6 +811,7 @@ func TestVanishedComposeServiceIsForgottenOverARestart(t *testing.T) {
 	}{
 		{"no open incident", false, nil, nil},
 		{"the project is gone from the manifest", true, func(t *testing.T, s *state.Store) { forgetApp(t, s, "db") }, nil},
+		{"a deploy removes the service while the agent is stopped", true, func(t *testing.T, s *state.Store) { admitAndFinish(t, s, "drop-db", "deploy", "db", "succeeded") }, nil},
 		{"a deploy removes the service after the start", true, nil, func(t *testing.T, s *state.Store) { admitAndFinish(t, s, "drop-db", "deploy", "db", "succeeded") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

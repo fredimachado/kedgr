@@ -453,7 +453,11 @@ func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) []moni
 		if err != nil {
 			return w.previousAppChecks(ctx)
 		}
-		w.resumeDownIncidents(stored, m)
+		ended, err := w.store.LatestEvents(ctx, downQuietKinds, time.Time{})
+		if err != nil {
+			return w.previousAppChecks(ctx)
+		}
+		w.resumeDownIncidents(stored, ended, m)
 		w.downResumed = true
 	}
 	w.watch.ObserveWithGaps(w.read.at, managed, w.read.failures, unread)
@@ -474,8 +478,9 @@ func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) []moni
 // incident. After a restart of the agent no inventory names a service whose containers are gone, and its check would be deleted
 // with the incident. The roles of an image app come from its bindings at every read, so one that is missing was removed on
 // purpose. A project that has the name of an app of another kind, or of the ingress connector, which no manifest lists, is left
-// out, because the stored name does not tell whose it is.
-func (w *Monitoring) resumeDownIncidents(stored []state.CheckState, m *manifest.Manifest) {
+// out, because the stored name does not tell whose it is. ended has, by app, the last event of the operations of downQuietKinds.
+// An incident that started before it is left out too: the running watch forgets a vanished service while its app is quiet.
+func (w *Monitoring) resumeDownIncidents(stored []state.CheckState, ended map[string]time.Time, m *manifest.Manifest) {
 	if m == nil {
 		return
 	}
@@ -489,7 +494,7 @@ func (w *Monitoring) resumeDownIncidents(stored []state.CheckState, m *manifest.
 		}
 		for _, s := range stored {
 			// An incident stays open while its check is unknown, so the state does not tell.
-			if service, ok := strings.CutPrefix(s.Name, monitor.DownCheckName(ref, "")); ok && s.Incident.State != "" {
+			if service, ok := strings.CutPrefix(s.Name, monitor.DownCheckName(ref, "")); ok && s.Incident.State != "" && !s.Incident.Started.Before(ended[name]) {
 				w.down.Resume(ref, service)
 			}
 		}
