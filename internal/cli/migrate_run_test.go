@@ -743,6 +743,55 @@ func TestRestoreInterruptedIsResumedByAbort(t *testing.T) {
 	}
 }
 
+// A resume request that failed may never have reached the source, so neither the restore after a failed move nor --abort
+// says that the source is restoring, and the next --abort finishes the restore wherever the source stands (#465).
+func TestFailedResumeDoesNotSayTheSourceIsRestoring(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		abort bool
+		lost  bool   // the source gave the move up, and only its answer was lost
+		phase string // the source's after the failed run
+		stop  string
+	}{
+		{"a failed move, request never arrived", false, false, "parked", "pull"},
+		{"a failed move, answer lost", false, true, "restoring", "pull"},
+		{"an abort, request never arrived", true, false, "parked", "resume"},
+		{"an abort, answer lost", true, true, "restoring", "resume"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.drop, h.src.dropAfter = "POST handoff/resume", tc.lost
+			if tc.abort {
+				r := &h.src.row
+				r.Phase, r.Side, r.Attempt, r.From, r.To = "parked", "source", moveAttempt, h.src.addr(), h.dst.addr()
+				for i := range r.Apps {
+					r.Apps[i].Target = r.Apps[i].Release
+				}
+			} else {
+				h.dst.failPull = true
+			}
+			m := h.newRun(tc.abort, false)
+			if m.run(context.Background()) {
+				t.Fatal("the run succeeded")
+			}
+			if want := []string{"stopped at: resume; " + migrateResumeFailed}; !slices.Equal(m.lines, want) || m.stoppedAt != tc.stop {
+				t.Fatalf("lines = %q, want %q; stopped at %q", m.lines, want, m.stoppedAt)
+			}
+			if last := h.steps[len(h.steps)-1]; last.Step != "resume" || last.Status != setup.StatusFailed {
+				t.Fatalf("steps = %s", h.stepLine())
+			}
+			h.src.locked(func() {
+				if h.src.row.Phase != tc.phase {
+					t.Fatalf("source %+v, want %s", h.src.row, tc.phase)
+				}
+			})
+			if again := h.newRun(true, false); !again.run(context.Background()) || h.src.row.Phase != "" {
+				t.Fatalf("the next abort: %s %q, source %+v", h.stepLine(), again.lines, h.src.row)
+			}
+		})
+	}
+}
+
 // The source's own row settles an abort: after the fence, and on an arrived copy, it refuses with no request but GET
 // handoff and no session on the selected server (I9).
 func TestAbortRefused(t *testing.T) {

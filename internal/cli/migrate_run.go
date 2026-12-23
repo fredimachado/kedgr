@@ -39,6 +39,7 @@ const (
 	migrateRowZeroAgain  = "the earlier move is finished: run kedgr migrate again to start the new move"
 	migrateRestored      = "the move stopped; the environment runs on the old server again"
 	migrateRestoreFailed = "the source is restoring: run kedgr migrate --abort to finish"
+	migrateResumeFailed  = "the old server may not have received or accepted the request to give up the move: run kedgr migrate --abort"
 	migrateParkWait      = "restore: waiting for the park on the old server to end"
 	// migrateRecoveryUnconfirmed is a read in restore that failed before any resume was sent (review S8-F15).
 	migrateRecoveryUnconfirmed = "recovery could not confirm the source's state and sent nothing: run kedgr migrate --abort"
@@ -870,9 +871,21 @@ func (m *migrateRun) pauseFor(ctx context.Context) error {
 }
 
 // resumeAndRestore gives up a stopping or parked move on the source and starts its apps again, then discards what the
-// target imported, best effort.
-func (m *migrateRun) resumeAndRestore(ctx context.Context) bool {
-	return m.resumeSource(ctx) && m.restoreSource(ctx)
+// target imported, best effort. It returns the step that failed, or "".
+func (m *migrateRun) resumeAndRestore(ctx context.Context) (failed string) {
+	if !m.resumeSource(ctx) {
+		return "resume"
+	}
+	return m.restoreSource(ctx)
+}
+
+// restoreFailedLine says what is known of the source after failed, a step resumeAndRestore or restoreSource returned: a
+// resume request that failed may not have reached it.
+func restoreFailedLine(failed string) string {
+	if failed == "resume" {
+		return "stopped at: resume; " + migrateResumeFailed
+	}
+	return "stopped at: restore; " + migrateRestoreFailed
 }
 
 // resumeSource gives up the stopping or parked move in m.c on the source.
@@ -887,19 +900,20 @@ func (m *migrateRun) resumeSource(ctx context.Context) bool {
 }
 
 // restoreSource is the work after the source restores the move in m.c: it starts the apps again, then discards what the
-// target imported. The caller's step decided whether a resume came first (review BC-F5).
-func (m *migrateRun) restoreSource(ctx context.Context) bool {
+// target imported. The caller's step decided whether a resume came first (review BC-F5). It returns "restore" when it
+// failed, or "".
+func (m *migrateRun) restoreSource(ctx context.Context) (failed string) {
 	m.begin("restore")
 	attempt := m.c.Attempt
 	stateful, err := startApps(ctx, m.source, attempt, m.newID)
 	if err != nil {
 		m.report("restore", setup.StatusFailed, m.errText(err))
-		return false
+		return "restore"
 	}
 	m.stateful = stateful
 	m.report("restore", setup.StatusChanged, "started the apps on the old server again")
 	m.discardTarget(ctx, attempt)
-	return true
+	return ""
 }
 
 // discardTarget removes, best effort, what the target imported for attempt.
@@ -931,15 +945,15 @@ func (m *migrateRun) runAbort(ctx context.Context, step migrationStep, move sour
 		m.abortDiscardFor(ctx, move, parsed)
 		return true
 	case migrateResume, migrateRestore:
-		var restored bool
+		var failed string
 		if step == migrateResume {
-			restored = m.resumeAndRestore(ctx)
+			failed = m.resumeAndRestore(ctx)
 		} else {
-			restored = m.restoreSource(ctx)
+			failed = m.restoreSource(ctx)
 		}
-		if !restored {
-			m.stoppedAt = "restore"
-			m.lines = append(m.lines, "stopped at: restore; "+migrateRestoreFailed)
+		if failed != "" {
+			m.stoppedAt = failed
+			m.lines = append(m.lines, restoreFailedLine(failed))
 			return false
 		}
 		m.abortDiscardFor(ctx, move, parsed)

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -608,6 +609,21 @@ func TestMigrateCommandRefusesAWrongHostBeforeProvisioning(t *testing.T) {
 	}
 	if !probed || len(posts(src)) != 0 {
 		t.Fatalf("probed the source's network %v; source requests %q", probed, posts(src))
+	}
+}
+
+// --abort --json stops at resume when that request failed, with the message that does not say the source is restoring.
+func TestMigrateCommandReportsAFailedResume(t *testing.T) {
+	src, _, cfg := migrateCommandFixture(t, movingRow())
+	src.row.Phase, src.row.Side, src.row.Attempt, src.row.From, src.row.To = "parked", "source", moveAttempt, src.addr(), addrB
+	src.drop = "POST handoff/resume"
+	code, out, errs := runMigrateCmd("--abort", "-e", "dev", "--host", "op@c", "--config", cfg, "--manifest-dir", t.TempDir(), "--json")
+	var report migrateReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil || code != 1 {
+		t.Fatalf("exit %d, %v\nstdout %s\nstderr %s", code, err, out, errs)
+	}
+	if want := []string{"stopped at: resume; " + migrateResumeFailed}; report.StoppedAt != "resume" || !slices.Equal(report.Messages, want) {
+		t.Fatalf("stopped at %q, messages %q, want %q", report.StoppedAt, report.Messages, want)
 	}
 }
 

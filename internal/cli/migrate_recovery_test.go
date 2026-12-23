@@ -150,8 +150,9 @@ func TestRecoveryStepDecidesTheResume(t *testing.T) {
 	}
 }
 
-// Only the steps after a resume was sent, or after the source reported restoring, may print that the source is restoring.
-func TestOnlyAResumeOrARestoringSourceSaysRestoring(t *testing.T) {
+// Only a source that reported restoring may be said to be restoring: a resume whose request failed says only that the
+// source may not have received it (#465).
+func TestOnlyARestoringSourceSaysRestoring(t *testing.T) {
 	for step := recoveryWait + 1; step <= refuseNotThisRun; step++ {
 		t.Run(fmt.Sprint(step), func(t *testing.T) {
 			h := newMoveHarness(t)
@@ -159,11 +160,9 @@ func TestOnlyAResumeOrARestoringSourceSaysRestoring(t *testing.T) {
 			m := h.newRun(false, false)
 			m.stoppedAt = "park"
 			m.actOnRecovery(t.Context(), step, m.c)
-			restoring := false
-			for _, line := range m.lines {
-				restoring = restoring || line == "stopped at: restore; "+migrateRestoreFailed
-			}
-			if want := step == recoveryResume || step == recoveryRestoring; restoring != want {
+			restoring := slices.Contains(m.lines, "stopped at: restore; "+migrateRestoreFailed)
+			resume := slices.Contains(m.lines, "stopped at: resume; "+migrateResumeFailed)
+			if restoring != (step == recoveryRestoring) || resume != (step == recoveryResume) {
 				t.Fatalf("step %d printed %q", step, m.lines)
 			}
 		})

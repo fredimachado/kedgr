@@ -66,8 +66,8 @@ type recoveryStep int
 const (
 	// recoveryWait waits for a running park to end, then observes again.
 	recoveryWait recoveryStep = iota
-	// recoveryResume sends resume and restores. Only this step and recoveryRestoring may print that the source is
-	// restoring: a resume was sent, or the source reported restoring.
+	// recoveryResume sends resume and restores. Only this step, once the source accepted the resume, and
+	// recoveryRestoring may print that the source is restoring.
 	recoveryResume
 	// recoveryRestoring goes on with the restore the source reported.
 	recoveryRestoring
@@ -233,14 +233,14 @@ const migrateAbortMoveUnconfirmed = "the configured server's answer did not show
 // migrateParkedLeft follows a restore or an abort of a run that confirmed the selected server holds this move's stopped copy.
 const migrateParkedLeft = "the new server keeps this move's stopped copy and the environment's key for a retry; kedgr migrate --cleanup with the new server's --host or --server removes it"
 
-// restored says how the restore recoveryResume or recoveryRestoring ran ended.
-func (m *migrateRun) restored(ok bool) {
-	if ok {
+// restored says how the restore recoveryResume or recoveryRestoring ran ended: failed is the step that failed, or "".
+func (m *migrateRun) restored(failed string) {
+	if failed == "" {
 		m.lines = append(m.lines, migrateRestored)
 		m.parkedLeftLine()
 		m.statefulLine()
 	} else {
-		m.lines = append(m.lines, "stopped at: restore; "+migrateRestoreFailed)
+		m.lines = append(m.lines, restoreFailedLine(failed))
 	}
 }
 
