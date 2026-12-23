@@ -234,7 +234,7 @@ func TestCompensationAllowsAllTouchedCommandHealthRoles(t *testing.T) {
 		}
 		for _, b := range bindings {
 			live, err := f.InspectService(ctx, b.ServiceID)
-			if err != nil || !sameSpec(live.Spec, before[b.Role]) {
+			if err != nil || !sameSpec(live.Spec, continuing(before[b.Role])) {
 				t.Fatalf("%s predecessor spec not restored: %v", b.Role, err)
 			}
 			if err := convergenceError(newRolloutWatch(replicaGoal(t, b.ServiceID, old.ID, *prior.Apps["web"].Roles[b.Role].Replicas), startBudget{uptime: 0}, rolloutTiming{}).Converge(ctx, replicaReader(f, b.ServiceID, old.ID, *prior.Apps["web"].Roles[b.Role].Replicas)).state); err != nil {

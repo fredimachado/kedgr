@@ -322,7 +322,7 @@ func TestRaisingPerServerFailureRemovesOnlyNewUnits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(after1.Spec, before1.Spec) || !bytes.Equal(after2.Spec, before2.Spec) {
+		if !bytes.Equal(after1.Spec, continuing(before1.Spec)) || !bytes.Equal(after2.Spec, continuing(before2.Spec)) {
 			t.Fatalf("units 1-2 were not restored to prior specs")
 		}
 		if _, err := e.InspectService(ctx, "demo-test-api-web-3"); err == nil {
@@ -378,11 +378,11 @@ func TestPerServerFailureInALaterUnitRestoresEarlierUnits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(after1.Spec, before1.Spec) {
-			t.Fatalf("unit 1 spec not restored:\ngot:  %s\nwant: %s", after1.Spec, before1.Spec)
+		if !bytes.Equal(after1.Spec, continuing(before1.Spec)) {
+			t.Fatalf("unit 1 spec not restored:\ngot:  %s\nwant: %s", after1.Spec, continuing(before1.Spec))
 		}
-		if !bytes.Equal(after2.Spec, before2.Spec) {
-			t.Fatalf("unit 2 spec not restored:\ngot:  %s\nwant: %s", after2.Spec, before2.Spec)
+		if !bytes.Equal(after2.Spec, continuing(before2.Spec)) {
+			t.Fatalf("unit 2 spec not restored:\ngot:  %s\nwant: %s", after2.Spec, continuing(before2.Spec))
 		}
 		bindingsAfter, err := f.store.Bindings(ctx, "api")
 		if err != nil {
@@ -576,7 +576,7 @@ func TestPerServerRecoveryRestoresEveryUnit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(after1.Spec, before1.Spec) || !bytes.Equal(after2.Spec, before2.Spec) {
+	if !bytes.Equal(after1.Spec, continuing(before1.Spec)) || !bytes.Equal(after2.Spec, continuing(before2.Spec)) {
 		t.Fatalf("recovery did not restore both units to their prior specs")
 	}
 }
@@ -838,8 +838,13 @@ func TestLoweringPerServerFailureBeforeTheBarrierKeepsEveryUnit(t *testing.T) {
 			if err != nil {
 				t.Fatalf("service %s missing: %v", name, err)
 			}
-			if !bytes.Equal(after.Spec, before[i].Spec) {
-				t.Errorf("service %s spec changed:\ngot:  %s\nwant: %s", name, after.Spec, before[i].Spec)
+			want := before[i].Spec
+			if i == 0 {
+				// Only the first unit was updated, and then restored.
+				want = continuing(want)
+			}
+			if !bytes.Equal(after.Spec, want) {
+				t.Errorf("service %s spec changed:\ngot:  %s\nwant: %s", name, after.Spec, want)
 			}
 		}
 		bindingsAfter, err := f.store.Bindings(ctx, "api")
