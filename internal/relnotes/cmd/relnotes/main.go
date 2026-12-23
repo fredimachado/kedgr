@@ -61,7 +61,8 @@ func render(args []string, repo string, output func(string, ...string) (string, 
 		target = "refs/tags/" + current
 	}
 
-	tags, err := output("git", "tag", "--list", "v*")
+	tags, err := output("gh", "api", "--paginate", "--method", "GET", "repos/"+repo+"/releases",
+		"--jq", ".[] | select(.draft | not) | .tag_name")
 	if err != nil {
 		return "", err
 	}

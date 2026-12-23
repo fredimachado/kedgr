@@ -64,9 +64,8 @@ starting the next. Run commands from the repository root.
    section of CONTRIBUTING.md.
 
 Never replace published files or delete a failed release tag; ship fixes
-under a new version. After a failed tag, compare generated notes with the
-last published release because the failed tag can become the automatic base.
-Use `gh release edit` to correct notes.
+under a new version. Notes start from the previous published release, so a
+failed tag is skipped; use `gh release edit` only for other corrections.
 
 ## Cloudflare OAuth client identity
 

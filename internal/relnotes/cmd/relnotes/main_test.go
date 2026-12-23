@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -14,6 +15,9 @@ const (
 	headSHA    = "4444444444444444444444444444444444444444"
 	versionTag = "v0.10.0"
 )
+
+var releaseArgs = []string{"api", "--paginate", "--method", "GET", "repos/" + repo + "/releases",
+	"--jq", ".[] | select(.draft | not) | .tag_name"}
 
 type lookup struct {
 	body string
@@ -70,8 +74,6 @@ func fixtureOutput(t *testing.T, tags string, history map[string]string, prs map
 	return func(name string, args ...string) (string, error) {
 		if name == "git" {
 			switch args[0] {
-			case "tag":
-				return tags, nil
 			case "rev-parse":
 				return headSHA + "\n", nil
 			case "log":
@@ -86,6 +88,9 @@ func fixtureOutput(t *testing.T, tags string, history map[string]string, prs map
 			}
 		}
 		if name == "gh" {
+			if slices.Equal(args, releaseArgs) {
+				return tags, nil
+			}
 			number, ok := strings.CutPrefix(args[3], "repos/"+repo+"/pulls/")
 			if pr, found := prs[number]; ok && found {
 				return pr.body, pr.err
@@ -195,7 +200,7 @@ func TestRunDoesNotWritePartialNotes(t *testing.T) {
 			fixture := fixtureOutput(t, "v0.9.1\n"+versionTag+"\n", history, map[string]lookup{"11": {body: pr11}, "12": tc.pr})
 			var requests []string
 			output := func(name string, args ...string) (string, error) {
-				if name == "gh" {
+				if name == "gh" && !slices.Equal(args, releaseArgs) {
 					requests = append(requests, args[3])
 				}
 				return fixture(name, args...)
@@ -214,6 +219,44 @@ func TestRunDoesNotWritePartialNotes(t *testing.T) {
 				t.Errorf("PR lookups = %v, want %s", requests, want)
 			}
 		})
+	}
+}
+
+func TestRunSkipsUnpublishedReleaseTag(t *testing.T) {
+	// Published releases only: v3.1.0-rc.1 is a tag whose release run published nothing,
+	// so gh omits it. Notes for v3.1.0-rc.2 must start at v3.0.0.
+	const published = "v3.0.0\nv3.1.0-rc.2\n"
+	const current = "v3.1.0-rc.2"
+	history := map[string]string{
+		"refs/tags/v3.0.0..refs/tags/" + current: prSubject,
+	}
+	var stdout, stderr strings.Builder
+	if code := run([]string{current}, repo, nil, &stdout, &stderr, fixtureOutput(t, published, history, map[string]lookup{"11": {body: pr11}})); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	want := "https://github.com/" + repo + "/compare/v3.0.0..." + current
+	if !strings.Contains(stdout.String(), want) {
+		t.Errorf("missing compare link %s in:\n%s", want, stdout.String())
+	}
+}
+
+func TestRunReportsReleaseListError(t *testing.T) {
+	output := func(name string, args ...string) (string, error) {
+		if name == "gh" && slices.Equal(args, releaseArgs) {
+			return "", errors.New("API unavailable")
+		}
+		t.Fatalf("unexpected command %s %q", name, args)
+		return "", nil
+	}
+	var stdout, stderr strings.Builder
+	if code := run([]string{versionTag}, repo, nil, &stdout, &stderr, output); code == 0 {
+		t.Error("got exit 0, want a failure")
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want empty output", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "API unavailable") {
+		t.Errorf("stderr = %q, want diagnostic containing API unavailable", stderr.String())
 	}
 }
 
