@@ -575,6 +575,10 @@ func localTagState(ctx context.Context, h Host, tag handoffTag) (handoffTagState
 // override (ct.Image == pin while the Compose file spells the image differently), so the retry keeps their hash and does
 // not recreate them (plan-39 R5-1, n2). Any other existing container keeps its service out of the override so its plain
 // hash is preserved. A container gone by its inspect counts as none.
+//
+// Such a service is refused with errStartReplica when its reference does not lead to the pin and it has fewer containers
+// than its scale: up would create the missing ones from that reference (#589). A container in any state counts, for
+// Compose starts an existing one again, or fails, and creates none in its place.
 func (c *Controller) handoffOverride(ctx context.Context, project string, cfg composeConfigFile, req Request) (map[string]string, []handoffTag, error) {
 	h := c.agentHostOr()
 	ce, ok := h.(interface {
@@ -597,7 +601,9 @@ func (c *Controller) handoffOverride(ctx context.Context, project string, cfg co
 	}
 	hasPlain := map[string]bool{}
 	hasPinned := map[string]bool{}
+	replicas := map[string]int{}
 	for _, ct := range containers {
+		replicas[ct.Service]++
 		if ct.Image == req.handoffPins[ct.Service] {
 			hasPinned[ct.Service] = true
 		} else {
@@ -627,6 +633,16 @@ func (c *Controller) handoffOverride(ctx context.Context, project string, cfg co
 	var tags []handoffTag
 	seenTag := map[string]bool{}
 	tagStates := map[string]handoffTagState{}
+	// override gives a service whose reference does not lead to its pin the pin, unless a plain container keeps it out.
+	override := func(name string) error {
+		switch {
+		case !hasPlain[name]:
+			pins[name] = req.handoffPins[name]
+		case replicas[name] < cfg.Services[name].scale():
+			return errStartReplica
+		}
+		return nil
+	}
 	for _, name := range req.handoffServices {
 		pin := req.handoffPins[name]
 		mode := modes[name]
@@ -661,13 +677,13 @@ func (c *Controller) handoffOverride(ctx context.Context, project string, cfg co
 				}
 			case tagMatches:
 			case tagOccupied:
-				if !hasPlain[name] {
-					pins[name] = pin
+				if err := override(name); err != nil {
+					return nil, nil, err
 				}
 			}
 		case handoffImageOverride:
-			if !hasPlain[name] {
-				pins[name] = pin
+			if err := override(name); err != nil {
+				return nil, nil, err
 			}
 		}
 	}

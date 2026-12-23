@@ -1391,6 +1391,10 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	if err != nil {
 		c.recordComposeUpFailure(ctx, op.ID, req, checked.Site, err, stderr)
 		err = checked.Site.failure(err, errComposeUp)
+	} else if handoff && c.composeWorkloads(upCtx, checked.Site.host, project, req.handoffPins, false) != nil {
+		// Another operation can move a local tag between its check and up (#588). This comes before the guard, whose reason
+		// advises a deploy, which a move refuses.
+		err = errStartImages
 	} else if checked.Guarded {
 		// Read the expectations again: up may have pulled a newer image for the same reference.
 		after, e1 := checked.Site.host.(composeEngine).ComposeContainers(upCtx, project)
