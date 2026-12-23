@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // newRepo makes a repository in a temporary directory with one identity, so commits need no global config.
@@ -89,6 +91,96 @@ func TestMissingGitReportsNoCheckout(t *testing.T) {
 	if co.InWorkTree || co.Head != "" || co.Changed != nil {
 		t.Fatalf("without git: %+v", co)
 	}
+}
+
+// replaceSearch makes search the way gitcheck finds git, and returns the installed git for it to answer with.
+func replaceSearch(t *testing.T, search func(git string) (string, error)) {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := findGit
+	t.Cleanup(func() { findGit = original })
+	findGit = func() (string, error) { return search(git) }
+}
+
+func TestEachCallSearchesForGitOnce(t *testing.T) {
+	dir := newRepo(t)
+	// The attributes file makes CompareCaptured run every kind of command it has.
+	write(t, dir, ".gitattributes", "kedgr.yml -text\n")
+	write(t, dir, "kedgr.yml", "project: demo\n")
+	head := commit(t, dir)
+	searches := 0
+	replaceSearch(t, func(git string) (string, error) {
+		searches++
+		return git, nil
+	})
+	// A command that searches for git by name cannot start now.
+	t.Setenv("PATH", t.TempDir())
+
+	co, err := Inspect(context.Background(), dir, []string{"kedgr.yml"})
+	if err != nil || co.Head != head || len(co.Changed) != 0 || searches != 1 {
+		t.Errorf("Inspect: %+v, error %v, %d searches", co, err, searches)
+	}
+	searches = 0
+	id, err := Capture(context.Background(), dir)
+	if err != nil || id.Head != head || id.GitDir == "" || searches != 1 {
+		t.Errorf("Capture: %+v, error %v, %d searches", id, err, searches)
+	}
+	searches = 0
+	changed, err := CompareCaptured(context.Background(), dir, head, []CapturedFile{{Path: "kedgr.yml", Present: true, Bytes: []byte("project: demo\n")}})
+	if err != nil || len(changed) != 0 || searches != 1 {
+		t.Errorf("CompareCaptured: changed %v, error %v, %d searches", changed, err, searches)
+	}
+}
+
+// CompareCaptured is left out: on Windows it polls on a timer for Git's processes to exit, which a fake clock runs out
+// before real processes can.
+func TestSearchForGitIsOutsideTheDeadline(t *testing.T) {
+	dir := newRepo(t)
+	write(t, dir, "kedgr.yml", "project: demo\n")
+	head := commit(t, dir)
+	synctest.Test(t, func(t *testing.T) {
+		replaceSearch(t, func(git string) (string, error) {
+			<-time.After(2 * gitTimeout)
+			return git, nil
+		})
+		co, err := Inspect(context.Background(), dir, []string{"kedgr.yml"})
+		if err != nil || co.Head != head {
+			t.Errorf("Inspect: %+v, error %v", co, err)
+		}
+		id, err := Capture(context.Background(), dir)
+		if err != nil || id.Head != head || id.GitDir == "" {
+			t.Errorf("Capture: %+v, error %v", id, err)
+		}
+	})
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestSlowReadOfGitOutputSucceeds(t *testing.T) {
+	want := gitIn(t, newRepo(t), "--version")
+	git, err := findGit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		cmd := command(context.Background(), git, "--version")
+		cmd.Stdout = writerFunc(func(p []byte) (int, error) {
+			// The fake clock moves only after git has exited, when the wait for its output is running.
+			if out.Len() == 0 {
+				<-time.After(5 * time.Second)
+			}
+			return out.Write(p)
+		})
+		if err := cmd.Run(); err != nil || strings.TrimSpace(out.String()) != want {
+			t.Errorf("output %q, error %v, want %q", out.String(), err, want)
+		}
+	})
 }
 
 func TestCleanCheckoutReportsHeadAndNoChanges(t *testing.T) {
