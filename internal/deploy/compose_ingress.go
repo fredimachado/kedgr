@@ -73,18 +73,24 @@ func checkComposeHostnames(app manifest.App, cfg composeConfigFile, network stri
 		if svc.scale() < 1 {
 			return errComposeHostnameReplicas
 		}
-		joined := namedComposeNetworkMode(svc.NetworkMode) && svc.NetworkMode == network
-		for key := range svc.Networks {
-			n, found := cfg.Networks[key]
-			if found && n.Name == network {
-				joined = true
-			}
-		}
-		if !joined {
+		if !cfg.joins(svc, network) {
 			return errComposeHostnameNetwork
 		}
 	}
 	return nil
+}
+
+// joins reports whether svc attaches to the Docker network named network.
+func (cfg composeConfigFile) joins(svc composeConfigService, network string) bool {
+	if namedComposeNetworkMode(svc.NetworkMode) && svc.NetworkMode == network {
+		return true
+	}
+	for key := range svc.Networks {
+		if n, found := cfg.Networks[key]; found && n.Name == network {
+			return true
+		}
+	}
+	return false
 }
 
 // plannedComposeWants predicts names from the render and the already collected inventory, without a live lookup.

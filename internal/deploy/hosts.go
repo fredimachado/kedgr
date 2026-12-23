@@ -355,9 +355,9 @@ type pullTarget struct {
 // imageHosts are the servers that may run a task or a one-off placed by any of wheres, the agent's server first and the
 // others by name. Kedgr pulls an image on each, so it can prune it there (4c). A task runs on an eligible node:
 // matchingHosts of each. A one-off runs where roleHost puts it, as a plain container that Swarm's drain does not move: the
-// agent's server for Anywhere and the pinned server for OnServer, drained or not (r1 F1). For OnLabels roleHost picks an
-// eligible matching server, which matchingHosts holds. So an Anywhere release always has the agent's server, even when
-// no active server has a kedgr node.
+// agent's server for Anywhere and the pinned server for OnServer, whose image is here drained or not (r1 F1), though
+// canAttach refuses a new one-off there. For OnLabels roleHost picks an eligible matching server, which matchingHosts
+// holds. So an Anywhere release always has the agent's server, even when no active server has a kedgr node.
 func (c *Controller) imageHosts(ctx context.Context, wheres []manifest.Where) ([]pullTarget, error) {
 	all := map[string]nodeHost{}
 	for _, where := range wheres {

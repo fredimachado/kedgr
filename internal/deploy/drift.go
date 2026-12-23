@@ -274,7 +274,7 @@ func (c *Controller) composeDrift(ctx context.Context, release state.Release, m 
 	if err = c.composeReady(); err != nil {
 		return nil, err
 	}
-	req := Request{DeployRequest: api.DeployRequest{App: release.App, Manifest: m, ComposeFile: file}}
+	req := Request{DeployRequest: api.DeployRequest{App: release.App, Manifest: m, ComposeFile: file}, drift: true}
 	dir, err := c.newComposeDir(".drift-")
 	if err != nil {
 		return nil, err

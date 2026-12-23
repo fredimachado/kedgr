@@ -222,6 +222,8 @@ func isBackupServerReason(r reason.Reason) bool {
 		reason.ServerNodeUnsupported,
 		reason.ServerNodeUnregistered,
 		reason.ServerNodeBehind,
+		reason.ServerNodeDrained,
+		reason.ServerNodePaused,
 		reason.ServerArchUnknownCode,
 		reason.ServerArchMismatchCode,
 		reason.PlacementServerNotJoined,

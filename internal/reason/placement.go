@@ -9,12 +9,14 @@ import (
 
 const (
 	serverBehindAdvice         = "upgrade it with kedgr setup"
+	serverPausedAdvice         = "set it active again with Docker on a manager"
 	serverMissingLabelAdvice   = "set it up with kedgr setup"
 	serverDuplicateLabelAdvice = "remove the label there"
 	unlabelledVolumeAdvice     = `Give the app's volume a new name in the manifest and copy the data into it by hand; see "Copy an unlabelled volume into a Kedgr volume" in the user guide`
 	dockerNameTooLongAdvice    = "shorten the project, environment, app or role"
 	keepChangedAdvice          = "deploy it again"
 	adoptHealthAdvice          = "add one to the service"
+	noAttachment               = ", and Docker lets no container join the environment's network there"
 )
 
 func ServerUnavailable(server string) Reason {
@@ -39,6 +41,16 @@ func ServerUnregistered(server string) Reason {
 
 func ServerBehind(server string) Reason {
 	return serverFaultReason(ServerNodeBehind, server, " runs an older kedgr node that cannot run Compose; "+serverBehindAdvice, serverBehindAdvice)
+}
+
+// ServerDrained and ServerPaused say why a container that Swarm does not run cannot start on server.
+func ServerDrained(server string) Reason {
+	advice := "activate it with kedgr server activate " + server
+	return serverFaultReason(ServerNodeDrained, server, " is drained"+noAttachment+"; "+advice, advice)
+}
+
+func ServerPaused(server string) Reason {
+	return serverFaultReason(ServerNodePaused, server, " is paused"+noAttachment+". Kedgr does not pause servers, so "+serverPausedAdvice, serverPausedAdvice)
 }
 
 func ServerArchUnknown(server string) Reason {

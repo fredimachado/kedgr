@@ -192,12 +192,25 @@ follow_pid=
 
 # Step 9: with s1 drained, every replica runs on s2, and exec runs there. A job of an image app runs in a container of
 # its own on the agent's server, s1, attached to the environment's overlay; Docker refuses that attachment on a drained
-# node, so the job runs once s1 is active again. Swarm does not move the replicas back, so none runs on s1 then.
+# node, so the job and kedgr run say so and leave no container, and the job runs once s1 is active again. Swarm does not
+# move the replicas back, so none runs on s1 then.
 all_on_s2() { running | jq -e --arg s "$s2" 'length == 4 and all(.[]; .server == $s and .health == "healthy")' >/dev/null; }
 inside "$s1" docker node update --availability drain "$node1" >/dev/null </dev/null || die "cannot drain s1"
 wait_until "every replica on s2" all_on_s2 || fail "draining s1 moves every replica to s2" "$(running)"
 out=$(cli exec web -- wget -q -O - "http://127.0.0.1/?kedgr-103-exec" </dev/null 2>&1); code=$?
 expect_code "exec runs in a replica on s2" 0 "$code" "$out"
+drained="server $s1 is drained, and Docker lets no container join the environment's network there; activate it with kedgr server activate $s1"
+refused_drained() {
+  local what=$1
+  shift
+  out=$(cli "$@" </dev/null 2>&1); code=$?
+  expect_code "$what is refused while s1 is drained" 1 "$code" "$out"
+  if grep -Fq "$drained" <<<"$out"; then pass "$what says s1 is drained"; else fail "$what says s1 is drained" "$out"; fi
+}
+refused_drained "a job of web" job run probe
+refused_drained "kedgr run" run web -- true
+oneoffs=$(complete_listing inside "$s1" docker ps -a --format '{{.Names}}' --filter label=kedgr.oneoff) || die "cannot list s1's one-off containers"
+expect_eq "the refused commands left no container on s1" "" "$oneoffs"
 inside "$s1" docker node update --availability active "$node1" >/dev/null </dev/null || die "cannot reactivate s1"
 if all_on_s2; then pass "no replica runs on s1 before the job"; else fail "no replica runs on s1 before the job" "$(running)"; fi
 out=$(cli job run probe </dev/null 2>&1); code=$?

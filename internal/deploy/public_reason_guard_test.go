@@ -920,6 +920,8 @@ var reviewedReasonConstructors = map[string]bool{
 	"ServerUnsupported":               true,
 	"ServerUnregistered":              true,
 	"ServerBehind":                    true,
+	"ServerDrained":                   true,
+	"ServerPaused":                    true,
 	"ServerArchUnknown":               true,
 	"ServerArchMismatch":              true,
 	"ServerNotJoined":                 true,

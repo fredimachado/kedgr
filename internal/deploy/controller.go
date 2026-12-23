@@ -42,6 +42,8 @@ type Request struct {
 	// it, and it is not in the request hash.
 	recordTag string
 	rollback  bool
+	// drift marks a Compose plan that only compares, so a server that could start nothing now does not refuse it.
+	drift bool
 
 	// move binds a park admission to its move: the attempt and the addresses are in the request hash, so a park's request
 	// id resent for another move is another request. A pull holds its attempt, and a handoff start its kind and attempt,
@@ -481,6 +483,11 @@ func (c *Controller) plan(ctx context.Context, actor Actor, req Request) (result
 	check = "placement"
 	if err := c.checkPlacement(ctx, req.Manifest, []string{req.App}, !req.rollback); err != nil {
 		return Plan{}, err
+	}
+	if !req.rollback {
+		if err := c.checkOneOffs(ctx, req.Manifest, req.App); err != nil {
+			return Plan{}, err
+		}
 	}
 	check = "image selection"
 	if err := checkComposeRequest(req); err != nil {
