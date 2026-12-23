@@ -2,8 +2,10 @@
 # 142-stop-first-retry proves on a real Swarm that a failed start of a stop-first role with a Docker health check costs
 # one replica and not all of them. Part A: the first new container never becomes healthy and every later one does. The
 # release succeeds, and in each slot the old container stops before a new one starts. Part B: no new container becomes
-# healthy. The release gives up after the default 3 failed starts and rolls back, at least 2 of the 3 old containers
-# never stop, and the next good release succeeds. Swarm chooses the order of the slots, so no check expects one.
+# healthy. The release gives up after the default 3 failed starts and rolls back, and at least 2 of the 3 old containers
+# never stop. Part C: the first new container becomes healthy and every later one fails. The rollback puts the previous
+# version back in the completed slot, and at least 1 of the 2 other old containers never stops. The next good release
+# then succeeds. Swarm chooses the order of the slots, so no check expects one.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -52,6 +54,10 @@ YML
 
 # slots_health LIST: "SLOT HEALTH" of each line of running_containers, by slot, on one line.
 slots_health() { awk '{ print $2, $3 }' <<<"$1" | sort | paste -sd, -; }
+
+# kept_of BEFORE AFTER: how many lines of running_containers are in both. A container that stopped and started again has
+# another start time, so an equal line means that it never stopped.
+kept_of() { comm -12 <(printf '%s\n' "$1") <(printf '%s\n' "$2") | awk 'NF { n++ } END { print n + 0 }'; }
 
 all_healthy="1 healthy,2 healthy,3 healthy"
 
@@ -112,8 +118,7 @@ else
 fi
 after=$(running_containers) || die "part B: list containers after the rollback"
 printf '  info part B running after the rollback:\n%s\n' "$after"
-# A container that stopped and started again has another start time, so an equal line means that it never stopped.
-kept=$(comm -12 <(printf '%s\n' "$new") <(printf '%s\n' "$after") | awk 'NF { n++ } END { print n + 0 }')
+kept=$(kept_of "$new" "$after")
 if [ "$kept" -ge 2 ]; then
   pass "part B: at least 2 of the 3 old containers never stopped ($kept)"
 else
@@ -122,13 +127,61 @@ fi
 web_img=$(d service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' "$svc") || die "part B: inspect the service image"
 expect_contains "part B: service has the image of the release before" "$web_img" "$WEB_V2_DIGEST"
 
-manifest fourth none | write_manifest
+# Part C: the first new container becomes healthy, every later one fails. No release gets as far as number 9.
+manifest fourth "2 3 4 5 6 7 8 9" | write_manifest
+watch_containers "$LOG/142-partC.events"
 out=$(adm deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
-printf '%s\n' "$out" >"$LOG/142-partB-good.out"
-expect_code "part B: next good release exits 0" 0 "$code" "$out"
-last=$(running_containers) || die "part B: list containers after the good release"
-expect_eq "part B: next good release runs healthy in slots 1, 2 and 3" "$all_healthy" "$(slots_health "$last")"
-web_img=$(d service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' "$svc") || die "part B: inspect the service image after the good release"
-expect_contains "part B: service has the image of the good release" "$web_img" "$WEB_V1_DIGEST"
+printf '%s\n' "$out" >"$LOG/142-partC.out"
+expect_code "part C: failing release exits 1" 1 "$code" "$out"
+expect_contains "part C: failing release reports rolled_back" "$out" "state: rolled_back"
+expect_contains "part C: failing release gives up after the default 3 failed starts" "$out" "gave up after 3 failed starts"
+if wait_for "part C: only 3 healthy containers run" only_healthy_running; then
+  pass "part C: only 3 healthy containers run"
+else
+  fail "part C: only 3 healthy containers run" "$(running_containers 2>&1)"
+fi
+restored=$(running_containers) || die "part C: list containers after the rollback"
+printf '  info part C running after the rollback:\n%s\n' "$restored"
+expect_eq "part C: slots 1, 2 and 3 run healthy" "$all_healthy" "$(slots_health "$restored")"
+# The update replaces one slot at a time, so the first container that started took number 1.
+started=$(started_containers)
+printf '  info part C started, in order:\n%s\n' "$started"
+read -r done_id done_slot <<<"$started"
+[ -n "$done_id" ] && [ -n "$done_slot" ] || die "part C: first new container is known" "$(cat "$events" "$events.err")"
+if ! wait_for "part C: events show the first new container stopped" all_died "$done_id"; then
+  die "part C: events show the first new container stopped" "$(cat "$events" "$events.err")"
+fi
+stop_watcher
+healthy=$(event_line "$done_id" "health_status: healthy")
+died=$(event_line "$done_id" die)
+if [ -n "$healthy" ] && [ "$healthy" -lt "$died" ]; then
+  pass "part C: first new container was healthy before the rollback stopped it"
+else
+  fail "part C: first new container was healthy before the rollback stopped it" "healthy at event '$healthy', died at event '$died'"
+fi
+while read -r id slot _; do
+  img=$(d inspect --format '{{.Config.Image}}' "$id") || die "part C: inspect the container of slot $slot"
+  expect_contains "part C: slot $slot runs the previous version" "$img" "$WEB_V2_DIGEST"
+done <<<"$restored"
+others=$(awk -v slot="$done_slot" '$2 != slot' <<<"$after")
+expect_eq "part C: two old containers ran in the other slots" 2 "$(awk 'NF { n++ } END { print n + 0 }' <<<"$others")"
+kept=$(kept_of "$others" "$restored")
+if [ "$kept" -ge 1 ]; then
+  pass "part C: at least 1 of the 2 other old containers never stopped ($kept)"
+else
+  fail "part C: at least 1 of the 2 other old containers never stopped" "before: $after; after: $restored"
+fi
+web_img=$(d service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' "$svc") || die "part C: inspect the service image"
+expect_contains "part C: service has the image of the release before" "$web_img" "$WEB_V2_DIGEST"
+
+# A good release still works after both rollbacks.
+manifest fifth none | write_manifest
+out=$(adm deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+printf '%s\n' "$out" >"$LOG/142-good.out"
+expect_code "next good release exits 0" 0 "$code" "$out"
+last=$(running_containers) || die "list containers after the good release"
+expect_eq "next good release runs healthy in slots 1, 2 and 3" "$all_healthy" "$(slots_health "$last")"
+web_img=$(d service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' "$svc") || die "inspect the service image after the good release"
+expect_contains "service has the image of the good release" "$web_img" "$WEB_V1_DIGEST"
 
 finish

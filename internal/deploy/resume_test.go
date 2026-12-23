@@ -130,13 +130,15 @@ func TestReleaseGivesUpWhilePaused(t *testing.T) {
 		window      string
 		wantReason  string
 		wantSent    int
+		kept        []string // the tasks of the first release that never stop
 	}{
-		{"one attempt", "", []uint64{2}, -1, 1, "2m", "(gave up after 1 failed starts)", 2},
-		{"three attempts", "", []uint64{2}, -1, 3, "2m", "(gave up after 3 failed starts)", 2},
-		{"ten attempts", "", []uint64{2}, -1, 10, "2m", "(gave up after 10 failed starts)", 2},
-		{"attempts spent in two slots", "", []uint64{1, 2}, 0, 2, "2m", "(gave up after 2 failed starts)", 3},
-		{"the progress window ends first", "", []uint64{2}, -1, 10, "20s", "", 2},
-		{"stop-first, three attempts", manifest.StopFirst, []uint64{1}, -1, 3, "2m", "(gave up after 3 failed starts); role web used stop-first updates, so capacity may have been reduced", 2},
+		{"one attempt", "", []uint64{2}, -1, 1, "2m", "(gave up after 1 failed starts)", 2, []string{"task-2", "task-3"}},
+		{"three attempts", "", []uint64{2}, -1, 3, "2m", "(gave up after 3 failed starts)", 2, []string{"task-2", "task-3"}},
+		{"ten attempts", "", []uint64{2}, -1, 10, "2m", "(gave up after 10 failed starts)", 2, []string{"task-2", "task-3"}},
+		{"attempts spent in two slots", "", []uint64{1, 2}, 0, 2, "2m", "(gave up after 2 failed starts)", 3, []string{"task-3"}},
+		{"the progress window ends first", "", []uint64{2}, -1, 10, "20s", "", 2, []string{"task-2", "task-3"}},
+		{"stop-first, the first slot fails", manifest.StopFirst, []uint64{1}, -1, 3, "2m", "(gave up after 3 failed starts); role web used stop-first updates, so capacity may have been reduced", 2, []string{"task-2", "task-3"}},
+		{"stop-first, a slot fails after another completed", manifest.StopFirst, []uint64{2}, -1, 3, "2m", "(gave up after 3 failed starts); role web used stop-first updates, so capacity may have been reduced", 2, []string{"task-3"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := openDurableStore(t)
@@ -157,9 +159,9 @@ func TestReleaseGivesUpWhilePaused(t *testing.T) {
 				if got := f.running(); !maps.Equal(got, everySlot(first.ID)) {
 					t.Errorf("generation of each slot = %v, want the first release", got)
 				}
-				for _, id := range []string{"task-2", "task-3"} {
-					if !slices.ContainsFunc(f.tasks, func(task engine.ServiceTask) bool { return task.ID == id && task.State == "running" }) && tc.wantSent == 2 {
-						t.Errorf("%s stopped, want the old containers of the failed and later slots kept", id)
+				for _, id := range tc.kept {
+					if !slices.ContainsFunc(f.tasks, func(task engine.ServiceTask) bool { return task.ID == id && task.State == "running" }) {
+						t.Errorf("%s stopped, want %v kept", id, tc.kept)
 					}
 				}
 			})
