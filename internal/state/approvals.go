@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,9 @@ type Approval struct {
 	Status, DecidedBy          string
 	DecidedAt                  time.Time // zero while the approval is pending
 	Result                     string
+	// Decision is the SHA-256 of the plan before its secret values were hidden, or empty. CreateApproval stores it sealed, and
+	// only ApprovalDecision reads it back.
+	Decision []byte
 }
 
 var (
@@ -55,11 +59,12 @@ func scanApproval(row interface{ Scan(...any) error }) (Approval, error) {
 	return a, nil
 }
 
-// CreateApproval holds a request as a pending approval. a carries the actor, the route, the summary, the plan and the times;
-// request is the request body, which can hold a secret value and is stored sealed. It audits the request as the agent. It
-// returns ErrTooManyApprovals when the environment already holds MaxPendingApprovals pending approvals.
+// CreateApproval holds a request as a pending approval. a carries the actor, the route, the summary, the plan, the decision
+// and the times; request is the request body, which can hold a secret value. The decision and the request are stored sealed.
+// It audits the request as the agent. It returns ErrTooManyApprovals when the environment already holds MaxPendingApprovals
+// pending approvals.
 func (s *Store) CreateApproval(ctx context.Context, a Approval, request []byte) (Approval, error) {
-	if a.ActorID == "" || a.Method == "" || a.Path == "" || a.Summary == "" || !validJSON(a.Plan) || a.Created.IsZero() || !a.Expires.After(a.Created) {
+	if a.ActorID == "" || a.Method == "" || a.Path == "" || a.Summary == "" || !validJSON(a.Plan) || a.Created.IsZero() || !a.Expires.After(a.Created) || (len(a.Decision) != 0 && len(a.Decision) != sha256.Size) {
 		return Approval{}, errors.New("invalid approval")
 	}
 	id, err := randomID()
@@ -71,11 +76,17 @@ func (s *Store) CreateApproval(ctx context.Context, a Approval, request []byte) 
 		return Approval{}, err
 	}
 	defer tx.Rollback()
-	// The request is sealed inside the transaction: a key rotation commits and swaps keys while it holds the connection, so
-	// what is sealed here always uses the key the committed state names.
+	// The request and the decision are sealed inside the transaction: a key rotation commits and swaps keys while it holds the
+	// connection, so what is sealed here always uses the key the committed state names.
 	sealed, err := s.seal(approvalRecord(id), request)
 	if err != nil {
 		return Approval{}, err
+	}
+	var decision []byte
+	if len(a.Decision) != 0 {
+		if decision, err = s.seal(approvalDecisionRecord(id), a.Decision); err != nil {
+			return Approval{}, err
+		}
 	}
 	var pending int
 	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM approvals WHERE environment=? AND status='pending' AND expires>?`, s.env, toMilli(a.Created)).Scan(&pending); err != nil {
@@ -84,8 +95,8 @@ func (s *Store) CreateApproval(ctx context.Context, a Approval, request []byte) 
 	if pending >= MaxPendingApprovals {
 		return Approval{}, ErrTooManyApprovals
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO approvals(id,environment,actor_id,actor_name,remote,method,path,request_sealed,summary,plan,created,expires,status,decided_by,decided_at,result) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending','',0,'')`,
-		id, s.env, a.ActorID, a.ActorName, a.Remote, a.Method, a.Path, sealed, a.Summary, []byte(a.Plan), toMilli(a.Created), toMilli(a.Expires)); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO approvals(id,environment,actor_id,actor_name,remote,method,path,request_sealed,summary,plan,created,expires,status,decided_by,decided_at,result,decision_sealed) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending','',0,'',?)`,
+		id, s.env, a.ActorID, a.ActorName, a.Remote, a.Method, a.Path, sealed, a.Summary, []byte(a.Plan), toMilli(a.Created), toMilli(a.Expires), decision); err != nil {
 		return Approval{}, err
 	}
 	if err = auditTx(ctx, tx, s.env, "", Admission{ActorID: a.ActorID, ActorName: a.ActorName, Remote: a.Remote, Kind: "approval_request:" + a.Summary}, "held "+id); err != nil {
@@ -181,6 +192,15 @@ func (s *Store) ApprovalRequest(ctx context.Context, id string) ([]byte, error) 
 		return nil, err
 	}
 	return s.open(approvalRecord(id), sealed)
+}
+
+// ApprovalDecision returns the digest held with an approval, or nil when the agent that held it kept none.
+func (s *Store) ApprovalDecision(ctx context.Context, id string) ([]byte, error) {
+	var sealed []byte
+	if err := s.queryRow(ctx, `SELECT decision_sealed FROM approvals WHERE environment=? AND id=?`, s.env, id).Scan(&sealed); err != nil || sealed == nil {
+		return nil, err
+	}
+	return s.open(approvalDecisionRecord(id), sealed)
 }
 
 // DecideApproval moves a pending approval to approved, rejected or failed on behalf of decider, and audits it. result is the

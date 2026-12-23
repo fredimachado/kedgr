@@ -3,6 +3,7 @@ package state
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ var (
 	agentActor    = Actor{ID: "agent-id", Name: "claude", Remote: "10.0.0.5:1"}
 	approverActor = Actor{ID: "admin-id", Name: "alice", Remote: "10.0.0.9:2"}
 	approvalT0    = time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	// approvalDecision is the digest of a plan before redaction, as the approval gate makes it.
+	approvalDecision = bytes.Repeat([]byte{0xd1}, sha256.Size)
 )
 
 func newApproval(summary string) Approval {
@@ -68,6 +71,131 @@ func TestApprovalIsStoredWithItsRequestSealed(t *testing.T) {
 	}
 	if actions := auditActions(t, s); len(actions) != 1 || actions[0] != "claude approval_request:secret set DATABASE_URL" {
 		t.Fatalf("audit: %v", actions)
+	}
+}
+
+func TestApprovalDecisionIsStoredSealed(t *testing.T) {
+	s, dir, _ := testStore(t)
+	ctx := t.Context()
+	held := newApproval("ingress apply")
+	held.Decision = approvalDecision
+	a, err := s.CreateApproval(ctx, held, []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	none, err := s.CreateApproval(ctx, newApproval("no decision"), []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ApprovalDecision(ctx, a.ID); err != nil || !bytes.Equal(got, approvalDecision) {
+		t.Fatalf("decision %x, error %v, want %x", got, err, approvalDecision)
+	}
+	if got, err := s.ApprovalDecision(ctx, none.ID); err != nil || got != nil {
+		t.Fatalf("decision of an approval without one: %x, error %v", got, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "state.db")); err != nil || bytes.Contains(raw, approvalDecision) {
+		t.Fatalf("the decision is in the database file in the clear, error %v", err)
+	}
+	// The value is bound to its approval and its column.
+	for name, query := range map[string]string{
+		"another approval's decision": `UPDATE approvals SET decision_sealed=(SELECT decision_sealed FROM approvals WHERE id=?) WHERE id=?`,
+		"another approval's request":  `UPDATE approvals SET decision_sealed=(SELECT request_sealed FROM approvals WHERE id=?) WHERE id=?`,
+	} {
+		if _, err := s.db.ExecContext(ctx, query, a.ID, none.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.ApprovalDecision(ctx, none.ID); err == nil {
+			t.Errorf("%s opened as %x", name, got)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE approvals SET decision_sealed=request_sealed WHERE id=?`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ApprovalDecision(ctx, a.ID); err == nil {
+		t.Errorf("the request opened as the decision: %x", got)
+	}
+	held.Decision = approvalDecision[1:]
+	if _, err := s.CreateApproval(ctx, held, []byte(`{}`)); err == nil {
+		t.Error("a decision that is not a SHA-256 was accepted")
+	}
+}
+
+// checkDecisionColumn fails unless decision_sealed takes only NULL or a blob longer than a digest in the clear.
+func checkDecisionColumn(t *testing.T, s *Store, id string) {
+	t.Helper()
+	for name, value := range map[string]any{"empty": []byte{}, "text": strings.Repeat("x", 80), "integer": 1, "digest in the clear": approvalDecision} {
+		if _, err := s.db.ExecContext(t.Context(), `UPDATE approvals SET decision_sealed=? WHERE id=?`, value, id); err == nil || !strings.Contains(err.Error(), "constraint") {
+			t.Errorf("decision_sealed %s: error %v, want a constraint error", name, err)
+		}
+	}
+}
+
+func TestDecisionColumnRefusesWhatIsNotSealed(t *testing.T) {
+	s, _, _ := testStore(t)
+	a, err := s.CreateApproval(t.Context(), newApproval("x"), []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDecisionColumn(t, s, a.ID)
+}
+
+func TestSchema37KeepsAHeldApproval(t *testing.T) {
+	dir, keyFile := frozenState(t, "testdata/schema-v36.sql")
+	raw, err := os.ReadFile(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := newStateKey(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id, request = "held-by-v36", `{"message":"freeze"}`
+	sealed, err := sealWith(key, "test", approvalRecord(id), []byte(request))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ExecContext(t.Context(), `INSERT INTO approvals VALUES(?,'test','agent-id','claude','','POST','lock/acquire',?,'lock acquire',?,?,?,'pending','',0,'')`,
+		id, sealed, []byte(`{"action":"lock acquire"}`), toMilli(approvalT0), toMilli(approvalT0.Add(time.Hour)))
+	if closeErr := db.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range 2 {
+		s, err := Open(dir, keyFile, "test")
+		if err != nil {
+			t.Fatalf("open %d: %v", attempt+1, err)
+		}
+		t.Cleanup(func() { s.Close() })
+		if version, err := s.SchemaVersion(t.Context()); err != nil || version != schemaVersion || version < 37 {
+			t.Fatalf("open %d: schema %d, error %v, want %d (>=37)", attempt+1, version, err, schemaVersion)
+		}
+		if a, err := s.Approval(t.Context(), id); err != nil || a.Status != "pending" || string(a.Plan) != `{"action":"lock acquire"}` {
+			t.Fatalf("open %d: approval %+v, error %v", attempt+1, a, err)
+		}
+		if got, err := s.ApprovalRequest(t.Context(), id); err != nil || string(got) != request {
+			t.Fatalf("open %d: request %q, error %v", attempt+1, got, err)
+		}
+		if got, err := s.ApprovalDecision(t.Context(), id); err != nil || got != nil {
+			t.Fatalf("open %d: decision %x, error %v, want none", attempt+1, got, err)
+		}
+		checkDecisionColumn(t, s, id)
+		if attempt == 1 {
+			if _, err := s.DecideApproval(t.Context(), id, approverActor, "approved", "", approvalT0); err != nil {
+				t.Fatalf("approve after the upgrade: %v", err)
+			}
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

@@ -847,6 +847,105 @@ func TestAManagedSecretValueInAPlanIsStoredAndListedRedacted(t *testing.T) {
 	}
 }
 
+// A plan hides every stored secret behind the same text, so the approval must see a change that the plan cannot show.
+func TestApproveRefusesWhenAHiddenValueOfThePlanChanged(t *testing.T) {
+	const before, after = "canary-key-before", "canary-key-after"
+	release := func(key string) string {
+		return strings.Replace(apManifestSource, `"web":{}`, `"web":{"command":["serve","--key","`+key+`"]}`, 1)
+	}
+	for _, tc := range []struct {
+		name string
+		key  string // the key of the release recorded while the request is held
+		want int
+	}{
+		{"unchanged", before, http.StatusAccepted},
+		{"changed", after, http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newApprovalFixture(t, true, nil)
+			f.ctrl.Engine, f.ctrl.Hosts = gateEngine{}, hostOf(gateEngine{})
+			t.Cleanup(func() { drainApprovalController(t, f.ctrl) })
+			for name, value := range map[string]string{"KEY_BEFORE": before, "KEY_AFTER": after} {
+				if err := f.s.PutSecret(t.Context(), state.Actor{ID: "admin"}, state.SecretInfo{Name: name}, []byte(value)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recordAppRelease(t, f.s, "first", "api", release(before))
+			body := deployBody(t, false)
+			h := f.hold("POST", "/deploys", apAgentDeploy, body)
+			if !strings.Contains(string(h.Plan), "[redacted]") {
+				t.Fatalf("the held plan does not hide the key: %s", h.Plan)
+			}
+			recordAppRelease(t, f.s, "second", "api", release(tc.key))
+			if again := f.hold("POST", "/deploys", apAgentDeploy, strings.Replace(body, "req-1", "req-2", 1)); !sameJSON(t, h.Plan, again.Plan) {
+				t.Fatalf("the shown plans differ:\n%s\n%s", h.Plan, again.Plan)
+			}
+			w := f.call("POST", "/approvals/"+h.ID+"/approve", apAdminToken, "")
+			if w.Code != tc.want {
+				t.Fatalf("approve: %d %s, want %d", w.Code, w.Body.String(), tc.want)
+			}
+			if tc.want == http.StatusAccepted {
+				return
+			}
+			a, err := f.s.Approval(t.Context(), h.ID)
+			if err != nil || a.Status != "failed" || a.Result != "the plan changed since it was requested" || !strings.Contains(w.Body.String(), "the plan changed since it was requested; ask for a new request") {
+				t.Fatalf("approve: %s, stored approval %s %q, error %v", w.Body.String(), a.Status, a.Result, err)
+			}
+			if _, err := f.s.OperationForRequest(t.Context(), "req-1"); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("the refused request ran: %v", err)
+			}
+		})
+	}
+}
+
+func TestApproveWithAnAbsentOrDamagedDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name, change string
+		want         int
+		status       string
+	}{
+		// An agent from before the decision was kept held the request.
+		{"absent", `UPDATE approvals SET decision_sealed=NULL WHERE id=?`, http.StatusOK, "approved"},
+		{"damaged", `UPDATE approvals SET decision_sealed=CAST(substr(decision_sealed,1,length(decision_sealed)-4)||x'00000000' AS BLOB) WHERE id=?`, http.StatusServiceUnavailable, "pending"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newApprovalFixture(t, true, nil)
+			h := f.hold("POST", "/lock/acquire", apAgentDeploy, `{"message":"freeze"}`)
+			db, err := sql.Open("sqlite", filepath.Join(f.dir, "state.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = db.ExecContext(t.Context(), tc.change, h.ID)
+			if closeErr := db.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w := f.call("POST", "/approvals/"+h.ID+"/approve", apAdminToken, ""); w.Code != tc.want || f.status(h.ID) != tc.status {
+				t.Fatalf("approve: %d %s, status %s; want %d and %s", w.Code, w.Body.String(), f.status(h.ID), tc.want, tc.status)
+			}
+			if _, err := f.s.Lock(t.Context()); (err == nil) != (tc.want == http.StatusOK) {
+				t.Fatalf("lock after the approval: %v", err)
+			}
+		})
+	}
+}
+
+func TestAnApprovalHeldBeforeAKeyRotationIsApprovedAfterIt(t *testing.T) {
+	f := newApprovalFixtureWithOpener(t, true, nil, state.Open)
+	h := f.hold("POST", "/lock/acquire", apAgentDeploy, `{"message":"freeze"}`)
+	// The store still opens values of the previous key, so only a second rotation proves the first one sealed them again.
+	for range 2 {
+		if w := f.call("POST", "/key/rotate", apAdminToken, `{}`); w.Code != http.StatusOK {
+			t.Fatalf("rotate: %d %s", w.Code, w.Body.String())
+		}
+	}
+	if w := f.call("POST", "/approvals/"+h.ID+"/approve", apAdminToken, ""); w.Code != http.StatusOK || f.status(h.ID) != "approved" {
+		t.Fatalf("approve: %d %s, status %s", w.Code, w.Body.String(), f.status(h.ID))
+	}
+}
+
 func TestSecretAndLockDryRunsReturnARealPlan(t *testing.T) {
 	f := newApprovalFixtureWithOpener(t, false, nil, state.Open)
 	plan := func(path, token, body string) string {
@@ -1126,7 +1225,7 @@ func TestApprovalPlanRedactionIsStableAcrossActors(t *testing.T) {
 		if refused != nil {
 			t.Fatal("plan refused")
 		}
-		plans = append(plans, plan)
+		plans = append(plans, plan.shown)
 	}
 	if !bytes.Equal(plans[0], plans[1]) || bytes.Contains(plans[0], []byte(apAgentDeploy)) || !bytes.Contains(plans[0], []byte("[redacted]")) {
 		t.Fatal("redacted plan differs between requester and approver or exposes token")
@@ -1249,7 +1348,7 @@ func TestDeployPlanKeepsFixedKeysWhenSecretsMatch(t *testing.T) {
 		t.Fatal("first plan refused")
 	}
 	b, err := gate.plan(r, deploy.Actor{}, []string{"deploys"}, "POST", r.URL.Path, []byte(`{}`))
-	if err != nil || !bytes.Equal(a, b) {
+	if err != nil || !bytes.Equal(a.shown, b.shown) || a.decision != b.decision {
 		t.Fatal("plan not stable")
 	}
 	var plan struct {
@@ -1275,8 +1374,8 @@ func TestDeployPlanKeepsFixedKeysWhenSecretsMatch(t *testing.T) {
 			} `json:"services"`
 		} `json:"compose"`
 	}
-	if json.Unmarshal(a, &plan) != nil || plan.Image != "repo@sha256:abc" || plan.Tag != "v1" || plan.Ingress.Connector.Image != "other@sha256:abc" || plan.Ingress.Connector.Tag != "v2" || len(plan.Diff.Changes) != 1 || plan.Diff.Changes[0].Area != "env" || plan.Diff.Changes[0].Change != "[redacted] and [redacted]" || plan.Compose.Project != "[redacted]" || len(plan.Compose.Services) != 1 || plan.Compose.Services[0].Name != "[redacted]" || plan.Compose.Services[0].Action != "keep" {
-		t.Fatalf("invalid redacted deploy plan: %s", a)
+	if json.Unmarshal(a.shown, &plan) != nil || plan.Image != "repo@sha256:abc" || plan.Tag != "v1" || plan.Ingress.Connector.Image != "other@sha256:abc" || plan.Ingress.Connector.Tag != "v2" || len(plan.Diff.Changes) != 1 || plan.Diff.Changes[0].Area != "env" || plan.Diff.Changes[0].Change != "[redacted] and [redacted]" || plan.Compose.Project != "[redacted]" || len(plan.Compose.Services) != 1 || plan.Compose.Services[0].Name != "[redacted]" || plan.Compose.Services[0].Action != "keep" {
+		t.Fatalf("invalid redacted deploy plan: %s", a.shown)
 	}
 }
 

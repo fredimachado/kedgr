@@ -14,7 +14,7 @@ import (
 )
 
 // TestIngressApprovalPinsAccount checks that an approval runs an ingress apply only in the account, and from the source,
-// that the person saw.
+// that the person saw, also when both accounts are stored secrets and the plan shows them the same.
 func TestIngressApprovalPinsAccount(t *testing.T) {
 	m, err := manifest.DecodeJSON([]byte(`{"project":"demo","network":"overlay","ingress":{"cloudflare":{"api_token_secret":"CF_TOKEN","image":"cloudflare/cloudflared@sha256:` +
 		strings.Repeat("c", 64) + `"}},"apps":{"api":{"kind":"image","image":"ghcr.io/acme/api","roles":{"web":{"port":8080}}}}}`))
@@ -47,20 +47,25 @@ func TestIngressApprovalPinsAccount(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	otherAccount := func(t *testing.T, f *approvalFixture, _ string) {
+		t.Helper()
+		_, tunnel := serve(t, f, "other")
+		apply(t, f, "seed-other", "other", tunnel)
+	}
 	for _, tc := range []struct {
 		name               string
 		change             func(t *testing.T, f *approvalFixture, zone string)
 		wantID, wantSource string
 		want               int
+		shown              string // the account the held plan shows
 	}{
-		{"unchanged", func(*testing.T, *approvalFixture, string) {}, "acct", "applied_ingress", http.StatusAccepted},
+		{"unchanged", func(*testing.T, *approvalFixture, string) {}, "acct", "applied_ingress", http.StatusAccepted, "acct"},
+		{"unchanged, account hidden", func(*testing.T, *approvalFixture, string) {}, "acct", "applied_ingress", http.StatusAccepted, "[redacted]"},
 		{"source changed", func(t *testing.T, f *approvalFixture, zone string) {
 			installManagedCloudflareSecret(t, f.s, "CF_TOKEN", "acct", []string{zone}, ingressTestCFToken)
-		}, "acct", "credential", http.StatusConflict},
-		{"account changed", func(t *testing.T, f *approvalFixture, _ string) {
-			_, tunnel := serve(t, f, "other")
-			apply(t, f, "seed-other", "other", tunnel)
-		}, "other", "applied_ingress", http.StatusConflict},
+		}, "acct", "credential", http.StatusConflict, "acct"},
+		{"account changed", otherAccount, "other", "applied_ingress", http.StatusConflict, "acct"},
+		{"account changed, both hidden", otherAccount, "other", "applied_ingress", http.StatusConflict, "[redacted]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newApprovalFixture(t, true, nil)
@@ -71,13 +76,20 @@ func TestIngressApprovalPinsAccount(t *testing.T) {
 			if err := f.s.PutSecret(t.Context(), state.Actor{ID: "human", Name: "human"}, state.SecretInfo{Name: "CF_TOKEN"}, []byte(ingressTestCFToken)); err != nil {
 				t.Fatal(err)
 			}
+			if tc.shown == "[redacted]" {
+				for name, account := range map[string]string{"CF_ACCOUNT": "acct", "CF_OTHER_ACCOUNT": "other"} {
+					if err := f.s.PutSecret(t.Context(), state.Actor{ID: "human", Name: "human"}, state.SecretInfo{Name: name}, []byte(account)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			zone, tunnel := serve(t, f, "acct")
 			apply(t, f, "seed-acct", "acct", tunnel)
 
 			h := f.hold(http.MethodPost, "/ingress/apply", apAgentAdmin, request(false))
 			var before, after api.DeployPlan
-			if err := json.Unmarshal(h.Plan, &before); err != nil || before.Ingress == nil || before.Ingress.AccountID != "acct" || before.Ingress.AccountSource != "applied_ingress" {
-				t.Fatalf("held plan %s, want acct from applied_ingress", h.Plan)
+			if err := json.Unmarshal(h.Plan, &before); err != nil || before.Ingress == nil || before.Ingress.AccountID != tc.shown || before.Ingress.AccountSource != "applied_ingress" {
+				t.Fatalf("held plan %s, want %s from applied_ingress", h.Plan, tc.shown)
 			}
 			tc.change(t, f, zone)
 			dry := f.call(http.MethodPost, "/ingress/apply", apAdminToken, request(true))

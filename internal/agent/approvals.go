@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -144,39 +145,56 @@ func canonicalJSON(b []byte) (json.RawMessage, error) {
 	return json.Marshal(v)
 }
 
+// A gatePlan is the plan of a change as the gate keeps it. shown has every secret value hidden, so two plans that differ only
+// in one look the same. decision is the SHA-256 of the same plan with nothing hidden and tells them apart. It can reveal a
+// short secret to someone who guesses, so it is only ever stored sealed.
+type gatePlan struct {
+	shown    json.RawMessage
+	decision [sha256.Size]byte
+}
+
 // plan returns the plan of a change: what the route's own dry run answers for the request, or for a route that has no dry
 // run a short description of the action. When the route refuses the request, or cannot plan it, the refusal is returned as the
 // captured answer and no plan.
-func (g *approvalGate) plan(r *http.Request, actor deploy.Actor, rest []string, method, path string, body []byte) (json.RawMessage, *capture) {
+func (g *approvalGate) plan(r *http.Request, actor deploy.Actor, rest []string, method, path string, body []byte) (gatePlan, *capture) {
 	if !supportsDryRun(rest, method) {
 		b, _ := json.Marshal(describe(rest, method)) //nolint:errcheck // The description contains only strings.
-		return b, nil
+		return gatePlan{shown: b, decision: sha256.Sum256(b)}, nil
 	}
 	rec := newCapture()
 	rec.header.Set("Content-Type", "application/json")
 	g.serve(rec, asPlan(withBody(r, method, path, body)), actor, rest)
 	if rec.status() != http.StatusOK {
-		return nil, rec
+		return gatePlan{}, rec
 	}
 	// A plan can repeat what the request holds, such as an exec command line, so a managed secret value is replaced before the
 	// plan is stored, compared or shown. When the secrets cannot be read nothing that might hold one is kept.
 	redact, ok := g.d.Redactor(r.Context())
 	if !ok {
-		failure := newCapture()
-		writeError(failure, 503, "unavailable", "plan unavailable")
-		return nil, failure
+		return gatePlan{}, planUnavailable()
 	}
 	managedRedact := redact
 	tokens := regexp.MustCompile(g.c.ID().TokenExpression())
 	redact = func(s string) string { return managedRedact(tokens.ReplaceAllString(s, "[redacted]")) }
-	plan, err := redactApprovalPlan(rest, method, rec.body.Bytes(), redact)
+	shown, err := redactApprovalPlan(rest, method, rec.body.Bytes(), redact)
 	if err != nil {
-		failure := newCapture()
-		writeError(failure, 503, "unavailable", "plan unavailable")
-		return nil, failure
+		return gatePlan{}, planUnavailable()
 	}
-	return plan, nil
+	unredacted, err := redactApprovalPlan(rest, method, rec.body.Bytes(), unchanged)
+	if err != nil {
+		return gatePlan{}, planUnavailable()
+	}
+	return gatePlan{shown: shown, decision: sha256.Sum256(unredacted)}, nil
 }
+
+func planUnavailable() *capture {
+	failure := newCapture()
+	writeError(failure, 503, "unavailable", "plan unavailable")
+	return failure
+}
+
+// unchanged is the redactor that hides nothing.
+func unchanged(s string) string { return s }
 
 // redactApprovalPlan preserves validated generation decisions while hiding dynamic metadata.
 func redactApprovalPlan(rest []string, method string, plan []byte, redact func(string) string) (json.RawMessage, error) {
@@ -428,7 +446,7 @@ func (g *approvalGate) hold(w http.ResponseWriter, r *http.Request, actor deploy
 	now := g.c.now().UTC().Truncate(time.Millisecond)
 	held, err := g.d.Store.CreateApproval(ctx, state.Approval{
 		ActorID: actor.ID, ActorName: actor.Name, Remote: actor.Remote, Method: r.Method, Path: r.URL.Path,
-		Summary: summarize(rest, r.Method, body), Plan: plan, Created: now, Expires: now.Add(g.c.approvalTTL()),
+		Summary: summarize(rest, r.Method, body), Plan: plan.shown, Decision: plan.decision[:], Created: now, Expires: now.Add(g.c.approvalTTL()),
 	}, body)
 	switch {
 	case errors.Is(err, state.ErrTooManyApprovals):
@@ -636,6 +654,11 @@ func (g *approvalGate) approve(w http.ResponseWriter, r *http.Request, decider s
 		writeError(w, 503, "state_unavailable", "state unavailable")
 		return
 	}
+	decision, err := g.d.Store.ApprovalDecision(ctx, a.ID)
+	if err != nil {
+		writeError(w, 503, "state_unavailable", "state unavailable")
+		return
+	}
 	plan, refused := g.plan(r, actor, rest, a.Method, a.Path, body)
 	if refused != nil {
 		fail("the plan can no longer be computed ("+safeApprovalText(refused.message())+"); ask for a new request", "the plan can no longer be computed")
@@ -643,9 +666,10 @@ func (g *approvalGate) approve(w http.ResponseWriter, r *http.Request, decider s
 	}
 	stored, err := canonicalJSON(a.Plan)
 	if kind := routeKind(rest, a.Method); err == nil && (kind == "secret generate" || kind == "secret generate declared" || kind == "secret set" || kind == "secret delete") {
-		_, err = redactApprovalPlan(rest, a.Method, a.Plan, func(s string) string { return s })
+		_, err = redactApprovalPlan(rest, a.Method, a.Plan, unchanged)
 	}
-	if err != nil || !bytes.Equal(stored, plan) {
+	// An approval that an older agent held has no decision to compare.
+	if err != nil || !bytes.Equal(stored, plan.shown) || (decision != nil && !bytes.Equal(decision, plan.decision[:])) {
 		fail("the plan changed since it was requested; ask for a new request", "the plan changed since it was requested")
 		return
 	}
