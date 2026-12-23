@@ -15,6 +15,9 @@ type rolloutWatch struct {
 	healthySince time.Time
 	drainCutoff  time.Time
 	lastMissing  missingEvidence
+	// retryPaused makes a paused update wait for Swarm's own retries of its failed tasks instead of ending the wait.
+	retryPaused bool
+	failedSlots map[taskSlot]bool // kept across polls, because Swarm prunes its task history
 }
 
 func newRolloutWatch(goal serviceGoal, budget startBudget, timing rolloutTiming) *rolloutWatch {
@@ -23,6 +26,7 @@ func newRolloutWatch(goal serviceGoal, budget startBudget, timing rolloutTiming)
 		budget:       budget,
 		timing:       timing,
 		failedStarts: make(map[string]bool),
+		failedSlots:  make(map[taskSlot]bool),
 	}
 }
 
@@ -71,6 +75,12 @@ func (w *rolloutWatch) Converge(ctx context.Context, e convergenceReader) rollou
 			presence: snap.facts.presence,
 		}
 	}
+	_, global := w.goal.mode.(globalGoal)
+	for _, t := range snap.tasks {
+		if w.failedStarts[t.ID] {
+			w.failedSlots[slotOf(t, global)] = true
+		}
+	}
 	if hadHold && w.healthySince.IsZero() {
 		stopRead()
 		readCtx, stopRead = withRolloutCutoff(ctx, w.cutoff())
@@ -89,7 +99,12 @@ func (w *rolloutWatch) Converge(ctx context.Context, e convergenceReader) rollou
 		facts:   taskEvidence{presence: presenceUnknown},
 	})
 	switch r := early.(type) {
-	case paused, failed:
+	case paused:
+		if !w.awaitsRetry(r, snap.facts.presence) {
+			w.healthySince = time.Time{}
+			return rolloutObservation{state: r, presence: snap.facts.presence}
+		}
+	case failed:
 		w.healthySince = time.Time{}
 		return rolloutObservation{state: r, presence: snap.facts.presence}
 	case progressing:
@@ -197,17 +212,14 @@ func (w *rolloutWatch) advance(snap rolloutSnapshot, now time.Time) convergence 
 		return r
 	case paused:
 		w.healthySince = time.Time{}
-		return r
+		return w.observePause(r, snap, now)
 	case progressing:
 		w.lastMissing = r.missing
 		if r.missing == missingObservation {
 			w.healthySince = time.Time{}
 			return r
 		}
-		if w.drainCutoff.IsZero() && w.timing.window > 0 && snap.facts.ready > w.best {
-			w.best = snap.facts.ready
-			w.timing.cutoff = now.Add(w.timing.window)
-		}
+		w.renewWindow(snap.facts.ready, now)
 		if r.missing == missingHealth {
 			w.healthySince = time.Time{}
 			return r
@@ -224,10 +236,7 @@ func (w *rolloutWatch) advance(snap rolloutSnapshot, now time.Time) convergence 
 		}
 		return r
 	case settled:
-		if w.drainCutoff.IsZero() && w.timing.window > 0 && snap.facts.ready > w.best {
-			w.best = snap.facts.ready
-			w.timing.cutoff = now.Add(w.timing.window)
-		}
+		w.renewWindow(snap.facts.ready, now)
 		if done, next := w.confirmHold(snap, now); !done {
 			w.lastMissing = missingHealth
 			return progressing{missing: missingHealth, next: next}
@@ -238,6 +247,46 @@ func (w *rolloutWatch) advance(snap rolloutSnapshot, now time.Time) convergence 
 		w.healthySince = time.Time{}
 		w.lastMissing = missingObservation
 		return progressing{missing: missingObservation}
+	}
+}
+
+// awaitsRetry reports whether Swarm's own retries can still make it safe to continue a paused update. A pause without a
+// failed task in a known slot has another cause, which no retry removes.
+func (w *rolloutWatch) awaitsRetry(p paused, presence taskPresence) bool {
+	if !w.retryPaused || p.rollback {
+		return false
+	}
+	return presence == presenceUnknown || (len(w.failedSlots) > 0 && !w.failedSlots[taskSlot{}])
+}
+
+// observePause decides whether Swarm can continue a paused update. Swarm then stops the other tasks of a slot as soon as
+// a new task is assigned there, healthy or not, so every slot that failed and every slot in progress must be healthy first.
+func (w *rolloutWatch) observePause(p paused, snap rolloutSnapshot, now time.Time) convergence {
+	if !w.awaitsRetry(p, snap.facts.presence) {
+		return p
+	}
+	if snap.facts.presence == presenceUnknown || snap.service.Version == 0 {
+		w.lastMissing = missingObservation
+		return progressing{missing: missingObservation}
+	}
+	w.lastMissing = missingHealth
+	w.renewWindow(snap.facts.ready, now)
+	// One ready task for each active one also rules out a rejected task whose container may still run.
+	resumable := snap.facts.active-snap.facts.older == snap.facts.ready
+	for slot := range w.failedSlots {
+		resumable = resumable && snap.facts.slots[slot]
+	}
+	if !resumable {
+		return progressing{missing: missingHealth}
+	}
+	return resumeReady{version: snap.service.Version}
+}
+
+// renewWindow starts a new progress window when more slots are ready than ever before in this rollout.
+func (w *rolloutWatch) renewWindow(ready int, now time.Time) {
+	if w.drainCutoff.IsZero() && w.timing.window > 0 && ready > w.best {
+		w.best = ready
+		w.timing.cutoff = now.Add(w.timing.window)
 	}
 }
 
