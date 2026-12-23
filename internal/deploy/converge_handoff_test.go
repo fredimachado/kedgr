@@ -220,7 +220,7 @@ func assertHandoffRead(t *testing.T, f *handoffObservationFake, ids []string, li
 	}
 }
 func TestHandoffRejectsAnUnsettledImageService(t *testing.T) {
-	for _, scenario := range []string{"overlap", "paused", "surplus"} {
+	for _, scenario := range []string{"overlap", "paused", "surplus", "empty"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, f, a := newHandoffObservation(t, scenario, false, false)
@@ -320,7 +320,7 @@ func hostOfTaskForHandoff(t *testing.T, c *Controller) Host {
 	return h
 }
 func TestHandoffResetChecksEveryImageBinding(t *testing.T) {
-	for _, fault := range []string{"paused", "overlap", "listing", "inspect"} {
+	for _, fault := range []string{"healthy", "paused", "overlap", "listing", "inspect", "empty"} {
 		for _, reverse := range []bool{false, true} {
 			name := fault
 			if reverse {
@@ -329,9 +329,9 @@ func TestHandoffResetChecksEveryImageBinding(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					c, f, _ := newHandoffObservation(t, fault, true, true)
-					// Make one binding provably empty, retaining the other binding's running or unavailable evidence.
+					// Remove the service of one binding, and leave the other's healthy, running, unavailable or empty.
 					if reverse {
-						f.tasks["id2"] = nil
+						f.fault["id2"] = "missing"
 					} else {
 						f.live["id2"] = f.live["id"]
 						live := f.live["id2"]
@@ -343,11 +343,7 @@ func TestHandoffResetChecksEveryImageBinding(t *testing.T) {
 							f.tasks["id2"][n].ServiceID = "id2"
 						}
 						f.fault["id2"] = f.fault["id"]
-						delete(f.fault, "id")
-						f.tasks["id"] = nil
-						live = f.live["id"]
-						live.UpdateStatus = engine.UpdateStatus{}
-						f.live["id"] = live
+						f.fault["id"] = "missing"
 					}
 					err := c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app")
 					assertHandoffConflict(t, "reset", err, "the app is running")
@@ -373,7 +369,7 @@ func TestHandoffResetAllowsLostImageWorkload(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, _, _ := newHandoffObservation(t, scenario, true, false)
 				err := c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app")
-				if scenario == "zero" {
+				if scenario != "missing" {
 					assertHandoffConflict(t, "reset", err, "the app is running")
 					assertHandoffMarks(t, c, true)
 				} else {
@@ -387,6 +383,29 @@ func TestHandoffResetAllowsLostImageWorkload(t *testing.T) {
 	}
 }
 
+// A service that exists is never gone, even while it has no active task: Swarm always creates another one. A crash loop
+// has none between a failed task and its replacement (#767), for up to the restart delay when the task was rejected before
+// its container started (#807).
+func TestHandoffResetRefusesAnImageBetweenTasks(t *testing.T) {
+	for _, scenario := range []string{"healthy", "global"} {
+		for _, ended := range []string{"failed", "complete", "rejected"} {
+			t.Run(scenario+"/"+ended, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					c, f, _ := newHandoffObservation(t, scenario, true, false)
+					task := &f.tasks["id"][0]
+					task.State, task.DesiredState = ended, "shutdown"
+					if ended == "rejected" {
+						task.ContainerID = ""
+					}
+					assertHandoffConflict(t, "reset", c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app"), "the app is running")
+					assertHandoffMarks(t, c, true)
+					assertHandoffRead(t, f, []string{"current"}, true)
+				})
+			})
+		}
+	}
+}
+
 type emptyHandoffInventory struct{ Engine }
 
 func (e emptyHandoffInventory) ServiceTasks(context.Context, string) ([]engine.ServiceTask, error) {
@@ -396,7 +415,7 @@ func (e emptyHandoffInventory) Nodes(ctx context.Context) ([]engine.Node, error)
 	return e.Engine.(nodeLister).Nodes(ctx)
 }
 
-func TestHandoffResetRequiresPositiveTargetAndNoActiveTasks(t *testing.T) {
+func TestHandoffResetRefusesAStartingOrPausedImage(t *testing.T) {
 	for _, taskState := range []string{"starting", "assigned", "preparing", "ready", "pending", "paused zero"} {
 		t.Run(taskState, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

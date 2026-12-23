@@ -942,11 +942,10 @@ func (c *Controller) waitContainersGone(ctx context.Context, apps []state.Handof
 	}
 }
 
-// anyOwnedLive reports whether a container of the environment is in any state but a known stopped one. Exited, created and
-// dead containers run nothing; a restarting container runs again, a paused one resumes, and an unknown state proves nothing.
+// anyOwnedLive reports whether a container of the environment is in any state but a known stopped one.
 func (c *Controller) anyOwnedLive(containers []engine.InventoryContainer, claims []state.Claim) bool {
 	for _, ct := range containers {
-		if ct.State == "exited" || ct.State == "created" || ct.State == "dead" {
+		if idle(ct.State) {
 			continue
 		}
 		owned := c.id().Owns(ct.Labels) ||

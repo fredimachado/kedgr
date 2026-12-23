@@ -403,7 +403,6 @@ var reviewedDirectConvergenceRoots = []string{
 	"kedgr/internal/deploy.readRollout -> kedgr/internal/deploy.rolloutSnapshot.facts",
 	"kedgr/internal/deploy.readRollout -> kedgr/internal/deploy.rolloutSnapshot.tasks",
 	"kedgr/internal/deploy.rolloutWatch.Converge -> kedgr/internal/deploy.rolloutSnapshot.facts",
-	"kedgr/internal/deploy.rolloutWatch.Converge -> kedgr/internal/deploy.taskEvidence.active",
 	"kedgr/internal/deploy.rolloutWatch.Converge -> kedgr/internal/deploy.taskEvidence.failures",
 	"kedgr/internal/deploy.rolloutWatch.Converge -> kedgr/internal/deploy.taskEvidence.presence",
 	"kedgr/internal/deploy.rolloutWatch.advance -> kedgr/internal/deploy.rolloutSnapshot.facts",
@@ -602,7 +601,7 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
 		{"raw maturity", `func readMaturity(e taskEvidence){_=e.next}`, nil, []string{"readMaturity"}},
 		{"raw snapshot tasks", `func readTasks(s rolloutSnapshot)int{return len(s.tasks)}`, nil, []string{"readTasks"}},
 		{"raw snapshot facts", `func readFacts(s rolloutSnapshot)taskEvidence{return s.facts}`, nil, []string{"readFacts"}},
-		{"observer result fields", `func consume(o rolloutObservation)int{return o.state+o.presence+o.active+o.desired}`, nil, nil},
+		{"observer result fields", `func consume(o rolloutObservation)int{return o.state+o.presence}`, nil, nil},
 		{"snapshot metadata", `func consume(s rolloutSnapshot)int{return s.started+s.service+len(s.nodes)}`, nil, nil},
 		{"interface method value", status + `type replicaReader interface{serviceReplicas(healthReader)(int,int)};func allReady(r replicaReader,e healthReader){read:=r.serviceReplicas;read(e)}`, []string{"Controller.serviceReplicas"}, []string{"allReady"}},
 		{"interface method expression", status + `type replicaReader interface{serviceReplicas(healthReader)(int,int)};func allReady(r replicaReader,e healthReader){read:=replicaReader.serviceReplicas;read(r,e)}`, []string{"Controller.serviceReplicas"}, []string{"allReady"}},
@@ -646,7 +645,7 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
  type taskPresence int
  const presenceRunning taskPresence=1
  type rolloutSnapshot struct{tasks []engine.ServiceTask; facts taskEvidence; started,service int; nodes []int}
- type rolloutObservation struct{state,presence,active,desired int}
+ type rolloutObservation struct{state,presence int}
  `+tc.source, 0)
 			if err != nil {
 				t.Fatal(err)

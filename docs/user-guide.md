@@ -4452,6 +4452,8 @@ It moves an environment whose cluster has one server. In a cluster of several se
 
 **Until the move finishes**, the new server refuses deploys, rollbacks, restarts, scaling, removal, adoption and secret changes with `this environment is arriving from another server; finish it with kedgr migrate`. `exec`, `run`, jobs, backups and key rotation wait as well, so scheduled jobs and backups on the new server fail until the move finishes. The old server refuses changes once it has handed over (`the environment moved to another server`). If an app cannot start on the new server after the retire, fix the cause outside the environment (host resources, a port held by something else, DNS) and run `kedgr migrate` again.
 
+**If the run stops with `the app is running`**, an app that `migrate` already started is not healthy, but its service or containers still exist, or the agent could not read them, so the move does not start it a second time. Fix the cause and run `kedgr migrate` again, or first remove what the app left on the new server, and the next run starts the app again: all services of an image app with `docker service rm`, or the failing containers of a Compose app with `docker rm -f`.
+
 **If the old server is lost after the retire**, point the environment's entry at the new server and run `migrate` again, without `--host`. The entry must name the new server by the address the move recorded for it, the `--listen` you gave the move, as an IP address:
 
 ```bash

@@ -107,8 +107,6 @@ func (failed) convergence()      {}
 type rolloutObservation struct {
 	state    convergence
 	presence taskPresence
-	active   int
-	desired  int
 }
 
 type missingEvidence uint8

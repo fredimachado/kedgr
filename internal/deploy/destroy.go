@@ -131,9 +131,10 @@ func containerName(ctr engine.InventoryContainer) string {
 	return ctr.ID[:min(12, len(ctr.ID))]
 }
 
-// idle reports whether a container is stopped, so removing it interrupts nothing.
-func idle(ctr engine.InventoryContainer) bool {
-	return ctr.State == "exited" || ctr.State == "created" || ctr.State == "dead"
+// idle reports whether a container in state is stopped. A restarting container runs again, a paused one resumes, and an
+// unknown state proves nothing.
+func idle(state string) bool {
+	return state == "exited" || state == "created" || state == "dead"
 }
 
 // destroyable classifies a container of this environment that a destroy may remove: the probe helper, in any state; a
@@ -147,9 +148,9 @@ func (c *Controller) destroyable(ctr engine.InventoryContainer) (string, bool) {
 	case kind == "probe":
 		return "helper", true
 	case kind == "archive" || kind == "restore":
-		return "helper", idle(ctr)
+		return "helper", idle(ctr.State)
 	case ctr.Labels["kedgr.oneoff"] != "":
-		return "oneoff", idle(ctr)
+		return "oneoff", idle(ctr.State)
 	}
 	return "", false
 }
