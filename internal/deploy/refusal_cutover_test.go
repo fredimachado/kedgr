@@ -383,6 +383,8 @@ func TestFixedCategoryPrivacyMatchesLegacyOutwardProjection(t *testing.T) {
 var codesAfterLegacyFreeze = map[reason.Code]bool{
 	reason.CloudflareAccountUnknown:  true,
 	reason.CloudflareAccountConflict: true,
+	reason.HandoffReplicaOffPin:      true,
+	reason.HandoffImagesUnconfirmed:  true,
 }
 
 func TestCodesAfterLegacyFreezeStayOutOfLegacyVocabulary(t *testing.T) {

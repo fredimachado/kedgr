@@ -23,6 +23,12 @@ var (
 	errStartRelease = reason.Fixed(reason.HandoffStartReleaseMismatch)
 )
 
+// The failures of a handoff start whose containers would run, or may run, another image than their pins (#588, #589).
+var (
+	errStartReplica = reason.Fixed(reason.HandoffReplicaOffPin)
+	errStartImages  = reason.Fixed(reason.HandoffImagesUnconfirmed)
+)
+
 // handoffStartKind is the operation that starts a recorded app of a move again on an arrived target or a restoring source
 // (amendments A8-5, A8-13). It runs the rollback execution; the gate admits it while the ordinary kinds are refused.
 const handoffStartKind = "handoff_start"

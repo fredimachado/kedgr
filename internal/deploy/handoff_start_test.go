@@ -2,8 +2,11 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +16,9 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/state"
+
+	"github.com/distribution/reference"
 )
 
 const (
@@ -21,7 +27,9 @@ const (
 	// migrate, that had none. database pulls on every up unless told otherwise.
 	startConfig = `{"services":{"database":{"image":"ghcr.io/acme/db:1","pull_policy":"always"},"worker":{"image":"ghcr.io/acme/worker:1"},` +
 		`"migrate":{"image":"ghcr.io/acme/db:1"}},"volumes":{"data":{"name":"shop-test-db_data"}}}`
-	startHashes = "database hash-0000000000000001\nmigrate hash-0000000000000003\nworker hash-0000000000000002\n"
+	// startProject is the Compose project of the start fixture's app.
+	startProject = "shop-test-db"
+	startHashes  = "database hash-0000000000000001\nmigrate hash-0000000000000003\nworker hash-0000000000000002\n"
 )
 
 // startPins are the pins a park recorded for the project of startConfig: migrate had no container, so it has none.
@@ -36,6 +44,7 @@ type imageTag struct {
 // Config.Image from images.
 type startDocker struct {
 	*composeDocker
+	t            *testing.T
 	mu           sync.Mutex
 	local        map[string]bool
 	pulls        []string
@@ -45,11 +54,13 @@ type startDocker struct {
 	tagErr       error
 	registryDown bool
 	images       map[string]string // container ID -> Config.Image
+	listErr      error             // fails the container list
 }
 
-func newStartDocker(containers ...engine.ComposeContainer) *startDocker {
+func newStartDocker(t *testing.T, containers ...engine.ComposeContainer) *startDocker {
 	return &startDocker{
 		composeDocker: newComposeDocker(containers...),
+		t:             t,
 		local:         map[string]bool{},
 		tagged:        map[string]string{},
 		tagIDs:        map[string]string{},
@@ -73,6 +84,32 @@ func (d *startDocker) InspectImage(_ context.Context, ref string) (engine.Image,
 		return engine.Image{ID: id}, nil
 	}
 	return engine.Image{}, &engine.StatusError{Code: 404}
+}
+
+// checkProject fails the test, and the call, when a Compose run or a Docker read names another project than the fixture's.
+func (d *startDocker) checkProject(call, project string) error {
+	if project == startProject {
+		return nil
+	}
+	d.t.Errorf("%s of project %q, want %q", call, project, startProject)
+	return errors.New("no such project")
+}
+
+func (d *startDocker) ProjectVolumes(ctx context.Context, project string) ([]string, error) {
+	if err := d.checkProject("volume list", project); err != nil {
+		return nil, err
+	}
+	return d.composeDocker.ProjectVolumes(ctx, project)
+}
+
+func (d *startDocker) ComposeContainers(ctx context.Context, project string) ([]engine.ComposeContainer, error) {
+	if err := d.checkProject("container list", project); err != nil {
+		return nil, err
+	}
+	if d.listErr != nil {
+		return nil, d.listErr
+	}
+	return d.composeDocker.ComposeContainers(ctx, project)
 }
 
 func (d *startDocker) PullImage(_ context.Context, ref string, _ *engine.RegistryAuth) error {
@@ -130,6 +167,89 @@ func (d *startDocker) tagTarget(ref string) string {
 	return d.tagged[ref]
 }
 
+// startCompose is a fakeCompose whose handoff up leaves in docker the containers Compose's up --no-recreate --pull never
+// does.
+type startCompose struct {
+	*fakeCompose
+	docker *startDocker
+}
+
+func (r startCompose) Run(ctx context.Context, run engine.ComposeRun) ([]byte, []byte, error) {
+	if err := r.docker.checkProject("compose "+run.Args()[0], run.Project); err != nil {
+		return nil, nil, err
+	}
+	out, stderr, err := r.fakeCompose.Run(ctx, run)
+	if up, ok := run.Command.(engine.ComposeUp); ok && err == nil {
+		for _, name := range up.Services {
+			if err := r.start(ctx, run, name); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return out, stderr, err
+}
+
+// start starts every container of the service name and creates those its scale lacks, each from what the service's
+// reference, or its pins override, names now.
+func (r startCompose) start(ctx context.Context, run engine.ComposeRun, name string) error {
+	r.mu.Lock()
+	config, hashes, pins := r.config, r.hashes, r.pinsFile
+	r.mu.Unlock()
+	if r.hashesFor != nil {
+		hashes = r.hashesFor(run.Files)
+	}
+	var cfg composeConfigFile
+	if err := json.Unmarshal([]byte(config), &cfg); err != nil {
+		return err
+	}
+	have := 0
+	for i := range r.docker.containers {
+		if ct := &r.docker.containers[i]; ct.Service == name && !ct.OneOff {
+			ct.State = "running"
+			have++
+		}
+	}
+	ref := cfg.Services[name].Image
+	if len(run.Files) > 0 {
+		if _, after, ok := strings.Cut(pins, `"`+name+"\":\n    image: "); ok {
+			line, _, _ := strings.Cut(after, "\n")
+			var err error
+			if ref, err = strconv.Unquote(line); err != nil {
+				return err
+			}
+		}
+	}
+	for ; have < cfg.Services[name].scale(); have++ {
+		named, err := reference.ParseNormalizedNamed(ref)
+		if err != nil {
+			return err
+		}
+		held := reference.TagNameOnly(named).String()
+		if digested, ok := named.(reference.Canonical); ok {
+			held = named.Name() + "@" + digested.Digest().String()
+		}
+		img, err := r.docker.InspectImage(ctx, held)
+		if err != nil {
+			return err
+		}
+		content, err := r.docker.InspectImageContent(ctx, ref)
+		if err != nil {
+			return err
+		}
+		made := engine.ComposeContainer{ID: fmt.Sprintf("%s-made-%d", name, have+1), Service: name, State: "running", ImageID: img.ID, ImageLabel: content.ID}
+		for _, line := range strings.Split(hashes, "\n") {
+			if service, hash, ok := strings.Cut(line, " "); ok && service == name {
+				made.ConfigHash = hash
+			}
+		}
+		r.docker.containers = append(r.docker.containers, made)
+		r.docker.mu.Lock()
+		r.docker.images[made.ID] = ref
+		r.docker.mu.Unlock()
+	}
+	return nil
+}
+
 // startFixture is a Compose app deployed once, ready for a handoff start of that release.
 type startFixture struct {
 	t      *testing.T
@@ -139,18 +259,25 @@ type startFixture struct {
 	m      manifest.Manifest
 }
 
+// newStartFixture deploys the app and then has Docker hold containers. One that names no image runs its service's pin.
 func newStartFixture(t *testing.T, stateful bool, containers ...engine.ComposeContainer) *startFixture {
 	t.Helper()
 	runner := &fakeCompose{config: startConfig, hashes: startHashes, ps: []string{psRunning}}
-	docker := newStartDocker()
+	docker := newStartDocker(t)
 	c, _ := composeController(t, runner, docker.composeDocker)
 	c.Engine = soleNode(docker)
 	c.Hosts = hostOf(docker)
+	c.Compose = startCompose{runner, docker}
 	f := &startFixture{t: t, ctrl: c, runner: runner, docker: docker, m: composeApp(stateful)}
 	if op := f.run(composeReq("deploy", composeFileOne, f.m)); op != "" {
 		t.Fatalf("deploy: %s", op)
 	}
-	docker.containers = containers
+	docker.containers = slices.Clone(containers)
+	for i := range docker.containers {
+		if ct := &docker.containers[i]; ct.ImageID == "" {
+			ct.ImageID = "id-" + startPins[ct.Service]
+		}
+	}
 	runner.mu.Lock()
 	runner.runs = nil
 	runner.mu.Unlock()
@@ -265,10 +392,11 @@ func TestHandoffRollbackUsesPinsOverride(t *testing.T) {
 	want := pinsYAML(startPins)
 	configs := fb.composeRuns("config")
 	// configs[0] reads the plain staged config to classify images; the plan's config and config --hash follow with pins.yaml.
-	if len(configs) < 3 {
-		t.Fatalf("%d config runs, want initial plain config plus plan config and hashes", len(configs))
+	// The last reads the installed file's services for the check after up.
+	if len(configs) != 4 {
+		t.Fatalf("%d config runs, want initial plain config, plan config and hashes, and the check after up", len(configs))
 	}
-	for _, r := range append(configs[1:], fb.composeRuns("up")...) {
+	for _, r := range append(configs[1:3], fb.composeRuns("up")...) {
 		if len(r.Files) == 0 || baseName(r.Files[0]) != "pins.yaml" {
 			t.Fatalf("compose %v ran with files %v, want the pins file first", r.Args(), r.Files)
 		}
@@ -384,8 +512,8 @@ func TestRestoreKeepsAContainerWhoseTagMoved(t *testing.T) {
 // tag names now: a newer image was pulled under the tag between park and start without a redeploy (council-b F3,
 // orchestrator decision on the known gap of R5-1). In the partial park, park removed the worker and was interrupted while
 // the database container survived: the plan keeps the database, whose container runs its pin, and up recreates only the
-// worker from the override. The guard after up then judges the kept database and the new worker against their pins too,
-// so a worker that up made off its pin fails the start.
+// worker from the override. The checks after up then judge the kept database and the new worker against their pins too, so
+// a worker that up made off its pin fails the start.
 func TestStatefulStartJudgesKeptContainersAgainstTheirPins(t *testing.T) {
 	db := engine.ComposeContainer{ID: "database", Service: "database", State: "exited", ConfigHash: "hash-0000000000000001", ImageLabel: "pinned"}
 	worker := engine.ComposeContainer{ID: "worker-1", Service: "worker", State: "exited", ConfigHash: "hash-0000000000000002", ImageLabel: "pinned"}
@@ -402,7 +530,10 @@ func TestStatefulStartJudgesKeptContainersAgainstTheirPins(t *testing.T) {
 	upMakes := func(f *startFixture, image string) {
 		f.runner.onUp = func(context.Context) {
 			made := worker
-			made.ID, made.State, made.ImageLabel = "worker-2", "running", image
+			made.ID, made.State, made.ImageLabel, made.ImageID = "worker-2", "running", image, "id-"+workerPin
+			if image != "pinned" {
+				made.ImageID = "id-" + image
+			}
 			f.docker.containers = append(f.docker.containers, made)
 		}
 	}
@@ -424,8 +555,8 @@ func TestStatefulStartJudgesKeptContainersAgainstTheirPins(t *testing.T) {
 		f := newStartFixture(t, true, db)
 		movedTag(f)
 		upMakes(f, "moved")
-		if failed := f.start("restore", startPins); failed != "failed: "+errComposeGuard.Text() {
-			t.Fatalf("restore %q, want the guard after up to fail it", failed)
+		if failed := f.start("restore", startPins); failed != "failed: "+errStartImages.Text() {
+			t.Fatalf("restore %q, want the image check after up to fail it", failed)
 		}
 	})
 	t.Run("every container kept", func(t *testing.T) {
@@ -655,7 +786,7 @@ func TestHandoffTagsPinnedImageAndKeepsPlainHash(t *testing.T) {
 					return errors.New("image not present locally for --pull never")
 				}
 				f.docker.containers = append(f.docker.containers, engine.ComposeContainer{
-					ID: svc.id, Service: svc.name, State: "running", ConfigHash: hash, ImageLabel: imgLabel,
+					ID: svc.id, Service: svc.name, State: "running", ConfigHash: hash, ImageLabel: imgLabel, ImageID: "id-" + svc.pin,
 				})
 				f.docker.mu.Lock()
 				f.docker.images[svc.id] = imgRef
@@ -843,7 +974,7 @@ func TestHandoffRetryAfterPlainStartDoesNotRecreate(t *testing.T) {
 	}
 	f.runner.onUpRun = func(_ context.Context, r engine.ComposeRun) error {
 		f.docker.containers = append(f.docker.containers, engine.ComposeContainer{
-			ID: workerID, Service: "worker", State: "running", ConfigHash: plainHashes["worker"], ImageLabel: "pinned",
+			ID: workerID, Service: "worker", State: "running", ConfigHash: plainHashes["worker"], ImageLabel: "pinned", ImageID: "id-" + workerPin,
 		})
 		return nil
 	}
@@ -960,7 +1091,7 @@ func TestHandoffRetryOfDigestFileAfterEarlierOverride(t *testing.T) {
 	t.Run("retry after earlier override keeps container without recreate", func(t *testing.T) {
 		earlier := engine.ComposeContainer{
 			ID: "database", Service: "database", State: "running",
-			ConfigHash: "pinned-hash-0000000000000001", ImageLabel: "pinned",
+			ConfigHash: "pinned-hash-0000000000000001", ImageLabel: "pinned", ImageID: "id-" + pgPin,
 		}
 		f := newStartFixture(t, true, earlier)
 		f.runner.config = pgConfig
@@ -1010,4 +1141,200 @@ func TestHandoffRetryOfDigestFileAfterEarlierOverride(t *testing.T) {
 			t.Fatalf("tags = %+v, want none", got)
 		}
 	})
+}
+
+// otherDB is the image ID another project's tag holds.
+const otherDB = "id-other"
+
+// twoDatabases sets the fixture's database service to image with two replicas, and worker to its tag.
+func (f *startFixture) twoDatabases(image string) {
+	f.runner.config = `{"services":{"database":{"image":"` + image + `","deploy":{"replicas":2}},"worker":{"image":"ghcr.io/acme/worker:1"}}}`
+	f.runner.hashes = "database hash-0000000000000001\nworker hash-0000000000000002\n"
+	f.docker.local = map[string]bool{dbPin: true, workerPin: true}
+	f.docker.tagIDs["ghcr.io/acme/db:1"] = otherDB
+}
+
+// database is replica n of the database service, created from the reference image with the image ID imageID.
+func (f *startFixture) database(n int, containerState, image, imageID string) engine.ComposeContainer {
+	id := fmt.Sprintf("database-%d", n)
+	f.docker.images[id] = image
+	return engine.ComposeContainer{ID: id, Number: n, Service: "database", State: containerState, ConfigHash: "hash-0000000000000001", ImageLabel: "image", ImageID: imageID}
+}
+
+// onPins fails the test unless Docker holds want containers of database, every one on its pin.
+func (f *startFixture) onPins(want int) {
+	f.t.Helper()
+	have := 0
+	for _, ct := range f.docker.containers {
+		if ct.Service == "database" && !ct.OneOff {
+			have++
+			if ct.ImageID != "id-"+dbPin {
+				f.t.Fatalf("container %+v is off its pin", ct)
+			}
+		}
+	}
+	if have != want {
+		f.t.Fatalf("%d database containers, want %d", have, want)
+	}
+}
+
+// A container that survived with the Compose file's own reference keeps its service out of the override, so up would
+// create a missing replica from whatever that reference names. When it does not name the pin the start is refused before
+// it tags or runs anything, and once the service's containers are removed a retry starts them all from the pin, though
+// the tag still names the other image (#589).
+func TestHandoffRefusesAReplicaOffItsPin(t *testing.T) {
+	const otherDigest = "ghcr.io/acme/db@sha256:9999999999999999999999999999999999999999999999999999999999999999"
+	for _, tc := range []struct {
+		name, image string
+		stateful    bool
+		oneOff      bool
+	}{
+		{name: "the tag holds another image", image: "ghcr.io/acme/db:1"},
+		{name: "a stateful app", image: "ghcr.io/acme/db:1", stateful: true},
+		{name: "the file names another digest", image: otherDigest},
+		{name: "a one-off is no replica", image: "ghcr.io/acme/db:1", oneOff: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStartFixture(t, tc.stateful)
+			f.twoDatabases(tc.image)
+			f.docker.local[otherDigest] = true
+			f.docker.containers = []engine.ComposeContainer{f.database(1, "running", tc.image, "id-"+dbPin)}
+			if tc.oneOff {
+				job := f.database(2, "exited", tc.image, "id-"+dbPin)
+				job.OneOff = true
+				f.docker.containers = append(f.docker.containers, job)
+			}
+			before := slices.Clone(f.docker.containers)
+			if failed := f.start("refused", startPins); failed != "failed: "+errStartReplica.Text() {
+				t.Fatalf("handoff start %q, want it refused for the missing replica", failed)
+			}
+			if ups := f.composeRuns("up"); len(ups) != 0 {
+				t.Fatalf("up runs %+v, want none", ups)
+			}
+			if tags := f.docker.recordedTags(); len(tags) != 0 {
+				t.Fatalf("tags %+v, want none", tags)
+			}
+			if !slices.EqualFunc(f.docker.containers, before, func(a, b engine.ComposeContainer) bool { return a.ID == b.ID && a.State == b.State }) {
+				t.Fatalf("containers %+v, want %+v", f.docker.containers, before)
+			}
+
+			f.docker.containers = nil
+			if failed := f.start("retry", startPins); failed != "" {
+				t.Fatalf("retry once the containers are removed: %s", failed)
+			}
+			f.onPins(2)
+			if img, err := f.docker.InspectImage(t.Context(), "ghcr.io/acme/db:1"); err != nil || img.ID != otherDB {
+				t.Fatalf("the tag names %+v %v, want it left on %s", img, err, otherDB)
+			}
+		})
+	}
+}
+
+// With no replica missing, or with a survivor an earlier override made, nothing runs off the pin: Compose starts a
+// stopped container again, and the override gives the missing replica the pin.
+func TestHandoffStartsReplicasOnTheirPin(t *testing.T) {
+	const tag = "ghcr.io/acme/db:1"
+	for _, tc := range []struct {
+		name      string
+		survivors func(*startFixture) []engine.ComposeContainer
+		pins      map[string]string
+	}{
+		{"both there, one stopped", func(f *startFixture) []engine.ComposeContainer {
+			return []engine.ComposeContainer{f.database(1, "running", tag, "id-"+dbPin), f.database(2, "exited", tag, "id-"+dbPin)}
+		}, nil},
+		{"the survivor is the override's", func(f *startFixture) []engine.ComposeContainer {
+			return []engine.ComposeContainer{f.database(1, "running", dbPin, "id-"+dbPin)}
+		}, map[string]string{"database": dbPin}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStartFixture(t, false)
+			f.twoDatabases(tag)
+			f.docker.containers = tc.survivors(f)
+			if failed := f.start("start", startPins); failed != "" {
+				t.Fatalf("handoff start %s", failed)
+			}
+			f.onPins(2)
+			for _, ct := range f.docker.containers {
+				if ct.State != "running" {
+					t.Fatalf("container %+v, want it started", ct)
+				}
+			}
+			var want string
+			if tc.pins != nil {
+				want = pinsYAML(tc.pins)
+			}
+			if f.runner.pinsFile != want {
+				t.Fatalf("pins file %q, want %q", f.runner.pinsFile, want)
+			}
+		})
+	}
+}
+
+// A tag that another operation moves between Kedgr's tagging and up gives the new container another image. The start then
+// fails and leaves the containers, on an arrived target and a restoring source, and the app cannot be marked done with it.
+// Once the containers are removed a retry starts the app from its pins, though the tag stays moved (#588).
+func TestHandoffStartFailsWhenItsTagMoved(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		phase    state.HandoffPhase
+		side     state.HandoffSide
+		stateful bool
+	}{
+		{"arrived target", state.HandoffArrived, state.HandoffTarget, false},
+		{"restoring source", state.HandoffRestoring, state.HandoffSource, false},
+		{"a stateful app", state.HandoffArrived, state.HandoffTarget, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStartFixture(t, tc.stateful)
+			f.docker.local = map[string]bool{dbPin: true, workerPin: true}
+			a := f.recordMove(tc.phase, tc.side)
+			f.runner.onUp = func(context.Context) {
+				f.docker.mu.Lock()
+				defer f.docker.mu.Unlock()
+				delete(f.docker.tagged, "ghcr.io/acme/db:1")
+				f.docker.tagIDs["ghcr.io/acme/db:1"] = otherDB
+			}
+			op, err := f.handoffStart(moveAttempt, a.Release, "start-1")
+			if err != nil || op.State != "failed" || op.Err != errStartImages.Text() {
+				t.Fatalf("start %s %q %v, want it failed for its images", op.State, op.Err, err)
+			}
+			if len(f.docker.containers) != 2 || f.docker.containers[0].ImageID != otherDB {
+				t.Fatalf("containers %+v, want both left as up made them", f.docker.containers)
+			}
+			wantConflict(t, "done with the failed start", f.done(op.ID), errDoneOperation.Text())
+
+			f.docker.containers = nil
+			if op, err = f.handoffStart(moveAttempt, a.Release, "start-2"); err != nil || op.State != "succeeded" {
+				t.Fatalf("retry once the containers are removed: %s %q %v", op.State, op.Err, err)
+			}
+			f.onPins(1)
+			if err := f.done(op.ID); err != nil {
+				t.Fatalf("done: %v", err)
+			}
+		})
+	}
+}
+
+// A handoff start whose containers or pinned images cannot be read after up has not shown what it runs, so it fails.
+func TestHandoffStartFailsWhenItsImagesAreUnread(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault func(*startDocker)
+	}{
+		{"containers", func(d *startDocker) { d.listErr = errors.New("docker did not answer") }},
+		{"a pinned image", func(d *startDocker) {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			delete(d.local, dbPin)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStartFixture(t, false)
+			f.docker.local = map[string]bool{dbPin: true, workerPin: true}
+			f.runner.onUp = func(context.Context) { tc.fault(f.docker) }
+			if failed := f.start("start", startPins); failed != "failed: "+errStartImages.Text() {
+				t.Fatalf("handoff start %q, want it failed for its images", failed)
+			}
+		})
+	}
 }

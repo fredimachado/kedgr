@@ -430,6 +430,8 @@ const (
 	HandoffStartState             Code = "handoff.start_state"
 	HandoffStartAppNotWaiting     Code = "handoff.start_app_not_waiting"
 	HandoffStartReleaseMismatch   Code = "handoff.start_release_mismatch"
+	HandoffReplicaOffPin          Code = "handoff.replica_off_pin"
+	HandoffImagesUnconfirmed      Code = "handoff.images_unconfirmed"
 	HandoffDoneOperationMismatch  Code = "handoff.done_operation_mismatch"
 	HandoffResetNotDone           Code = "handoff.reset_not_done"
 	HandoffAppRunning             Code = "handoff.app_running"
@@ -1054,6 +1056,8 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: HandoffStartState, text: "the move is not starting its apps here", kind: actionable, operationPrivate: true},
 	{code: HandoffStartAppNotWaiting, text: "the app is not waiting to start", kind: actionable, operationPrivate: true},
 	{code: HandoffStartReleaseMismatch, text: "the release is not the app's recorded release", kind: actionable, operationPrivate: true},
+	{code: HandoffReplicaOffPin, text: "a service of the app lacks a container, and its image reference on this server does not name the image recorded for the move; remove the service's containers on this server, then run kedgr migrate again, with --abort when the old server is restoring", advice: "remove the service's containers on this server, then run kedgr migrate again, with --abort when the old server is restoring", kind: actionable},
+	{code: HandoffImagesUnconfirmed, text: "the app's containers could not be confirmed to run the images recorded for the move; remove the app's containers on this server, then run kedgr migrate again, with --abort when the old server is restoring", advice: "remove the app's containers on this server, then run kedgr migrate again, with --abort when the old server is restoring", kind: actionable},
 	{code: HandoffDoneOperationMismatch, text: "the operation did not start the app from its recorded release", kind: actionable, operationPrivate: true},
 	{code: HandoffResetNotDone, text: "the app is not marked done", kind: actionable, operationPrivate: true},
 	{code: HandoffAppRunning, text: "the app is running", kind: actionable, operationPrivate: true},

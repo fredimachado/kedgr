@@ -443,6 +443,8 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"handoff.start_state", "the move is not starting its apps here", "", true},
 	{"handoff.start_app_not_waiting", "the app is not waiting to start", "", true},
 	{"handoff.start_release_mismatch", "the release is not the app's recorded release", "", true},
+	{"handoff.replica_off_pin", "a service of the app lacks a container, and its image reference on this server does not name the image recorded for the move; remove the service's containers on this server, then run kedgr migrate again, with --abort when the old server is restoring", "remove the service's containers on this server, then run kedgr migrate again, with --abort when the old server is restoring", true},
+	{"handoff.images_unconfirmed", "the app's containers could not be confirmed to run the images recorded for the move; remove the app's containers on this server, then run kedgr migrate again, with --abort when the old server is restoring", "remove the app's containers on this server, then run kedgr migrate again, with --abort when the old server is restoring", true},
 	{"handoff.done_operation_mismatch", "the operation did not start the app from its recorded release", "", true},
 	{"handoff.reset_not_done", "the app is not marked done", "", true},
 	{"handoff.app_running", "the app is running", "", true},

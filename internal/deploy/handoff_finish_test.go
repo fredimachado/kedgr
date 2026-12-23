@@ -471,7 +471,7 @@ func TestDoneNeedsTheAppsOwnHandoffStart(t *testing.T) {
 	if err != nil || op.State != "succeeded" {
 		t.Fatalf("start %+v %v", op, err)
 	}
-	// up created no container in the fake, so nothing runs on the pins yet.
+	f.docker.containers = nil
 	wantConflict(t, "done with nothing on the pins", f.done(op.ID), errDoneOperation.Text())
 	f.runningOnPins()
 	f.docker.containers[0].ImageID = "id-moved-tag"
@@ -763,6 +763,7 @@ func TestReconciledDoneRecordsRestarted(t *testing.T) {
 	if err != nil || op.State != "succeeded" {
 		t.Fatalf("start %+v %v", op, err)
 	}
+	f.docker.containers = nil
 	if running, reconcile := f.ctrl.HandoffProgress(context.Background(), f.sole(), f.recordedApp()); running || reconcile != "" {
 		t.Fatalf("with the workload gone: running %t, reconcile %q, want neither", running, reconcile)
 	}
