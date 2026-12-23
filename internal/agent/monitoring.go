@@ -473,7 +473,8 @@ func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) []moni
 // resumeDownIncidents gives the down watch every Compose service of the manifest whose down check is stored with an open
 // incident. After a restart of the agent no inventory names a service whose containers are gone, and its check would be deleted
 // with the incident. The roles of an image app come from its bindings at every read, so one that is missing was removed on
-// purpose.
+// purpose. A project that has the name of an app of another kind, or of the ingress connector, which no manifest lists, is left
+// out, because the stored name does not tell whose it is.
 func (w *Monitoring) resumeDownIncidents(stored []state.CheckState, m *manifest.Manifest) {
 	if m == nil {
 		return
@@ -483,6 +484,9 @@ func (w *Monitoring) resumeDownIncidents(stored []state.CheckState, m *manifest.
 			continue
 		}
 		ref := api.AppRef{Kind: "compose", Name: m.ComposeProject(w.cfg.Environment, name)}
+		if other, ok := m.Apps[ref.Name]; ok && other.Kind != "compose" || ref.Name == manifest.ConnectorAppName {
+			continue
+		}
 		for _, s := range stored {
 			// An incident stays open while its check is unknown, so the state does not tell.
 			if service, ok := strings.CutPrefix(s.Name, monitor.DownCheckName(ref, "")); ok && s.Incident.State != "" {

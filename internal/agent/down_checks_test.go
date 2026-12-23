@@ -888,6 +888,30 @@ func TestStoredIncidentOfARemovedImageRoleIsNotResumed(t *testing.T) {
 	}
 }
 
+// A Compose project may have the name of an image app, and their checks then share names. A stored incident of the image app's role
+// is not taken for a Compose service, which would hide the check of the role. No manifest lists the ingress connector's app.
+func TestStoredIncidentOfAnImageRoleIsNotAComposeService(t *testing.T) {
+	for app, apps := range map[string]map[string]manifest.App{
+		"api":                     {"api": {Kind: "image"}, "legacy": {Kind: "compose", ProjectName: "api"}},
+		manifest.ConnectorAppName: {"legacy": {Kind: "compose", ProjectName: manifest.ConnectorAppName}},
+	} {
+		t.Run(app, func(t *testing.T) {
+			e, _ := downDocker(t)
+			s := openIngressStore(t)
+			recordBoundRelease(t, s, "rel-shop", `{"project":"shop","network":"shop","apps":{"`+app+`":{"kind":"image","image":"ghcr.io/acme/api","roles":{"worker":{}}}}}`,
+				[]state.Binding{{App: app, Role: "worker", Name: "shop-api-web", ServiceID: "svc-1"}})
+			w := NewMonitoring(monitoringConfig(""), e, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
+			// The deploy above ended long ago, so the app is not quiet.
+			later := func() time.Time { return time.Now().Add(time.Hour) }
+			w.now, w.down.Now = later, later
+			check := "down:" + app + "/worker"
+			putDownIncident(t, s, check)
+			// runAppChecks refuses a name that is there twice.
+			expectChecks(t, runAppChecks(t, w, &manifest.Manifest{Project: "shop", Apps: apps}), map[string]string{check: "unknown 1 of 2 replicas running, not yet confirmed"})
+		})
+	}
+}
+
 // putDownIncident stores name as the monitor does for a confirmed failure whose alert was sent.
 func putDownIncident(t *testing.T, s *state.Store, name string) {
 	t.Helper()
