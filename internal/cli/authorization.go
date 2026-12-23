@@ -63,8 +63,7 @@ func runAuthorization(ctx context.Context, client *http.Client, f commandFlags, 
 		printAgentRequestError(out, errout, *target, err, f.json)
 		return 1
 	case result.Status == http.StatusNotFound:
-		// An agent without the route; an agent from before projects arrives here as well.
-		printAgentRefusal(errout, agentclient.Message(http.StatusNotFound, nil)+": "+agentclient.OlderAgentMessage, !f.json, true)
+		printAgentWithoutRoute(errout, !f.json)
 		return 1
 	case result.Status != http.StatusOK:
 		printRefusal(errout, authorizationRefusal(result.Status, result.Data), !f.json)

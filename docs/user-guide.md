@@ -2382,6 +2382,14 @@ Each app keeps its newest `deploy.retain` release IDs (default 5) and its applie
 
 When a failed operation has no more detailed public cause, its reason names the step, for example `deploy failed before the rollout: image inspection`. For older failed records without a stored reason, history shows the public error category, or `operation failed` if that category cannot be shown. It cannot recover the step for those older records. Text and `--json` show the same reason.
 
+Some operations belong to no app: `prune`, `destroy`, `restore --into`, and the steps of `kedgr migrate` that stop an environment (`park`) and pull its images (`handoff_pull`). List them by leaving out the app:
+
+```bash
+kedgr history -e prod
+```
+
+The rows are newest first, at most 100, and have the fields of a failed deploy, with an empty `app`. Operations in every state are listed, also `succeeded` and `running`, because no release records them. Of the finished ones, the environment keeps the newest 5. A token with the `read` scope can list them. `--diff` needs an app.
+
 To see what a release changed, compare it with another:
 
 ```bash
@@ -4882,7 +4890,7 @@ configured pair. File commands use the link unless `--manifest-dir` overrides it
 | `logs <app>` | read | `--context`, `--follow`/`-f`, `--tail <n>`, `--since <duration or time>`, `--grep <regex>`, `--role <name>`, `--replica <id>` | Container logs, read from Docker. |
 | `stats` | read | `--server <name>`, `--watch`, `--since <duration up to 1h>` | Server and container metrics (plus uptime, health and restarts per managed container in current text output). `--server` selects one server in a cluster; `--watch` takes precedence over `--since`. |
 | `df` | read | `--server <name>` | Disk space and Docker disk usage. `--server` selects one server in a cluster. |
-| `history <app>` | read | `--diff <release id> [<other release id>]` | Releases and failed deploys, with reasons and operation ids. With `--diff`, what a release changes compared with another. |
+| `history [<app>]` | read | `--diff <release id> [<other release id>]` | Releases and failed deploys, with reasons and operation ids. With `--diff`, what a release changes compared with another. Without an app, the operations that belong to no app, such as `prune` and `destroy`, in every state. |
 | `wait <app>` | read | `--healthy`, `--role <name>`, `--timeout <duration up to 10m>` | Block until the app is healthy and old tasks have retired. A stopped role is ready once no task remains active. A paused update or rollback is refused with `service update did not complete`. Exit 0 when ready. |
 | `doctor` | read | | The agent's own checks. Exit 1 when a critical one fails. |
 | `checks` | read | `--cluster`, `--json` | Stored checks for the selected environment. `--cluster` shows the server's stored checks and their hostname. |
