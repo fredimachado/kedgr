@@ -57,6 +57,7 @@ func TestRefusedKnowsWhatWindowsSaysForAHeldFile(t *testing.T) {
 }
 
 func TestRenameKeepsTryingWhileTheFileIsHeld(t *testing.T) {
+	realStart := time.Now()
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
 		source := writeFixture(t, dir, "source", "new")
@@ -64,26 +65,13 @@ func TestRenameKeepsTryingWhileTheFileIsHeld(t *testing.T) {
 		hold(t, destination)
 
 		start := time.Now()
-		done := make(chan error, 1)
-		go func() { done <- Rename(source, destination) }()
-		synctest.Wait()
-		select {
-		case err := <-done:
-			t.Fatalf("Rename returned before any retry: %v", err)
-		default:
-		}
-		var err error
-		select {
-		case err = <-done:
-		case <-time.After(time.Minute):
-			t.Fatal("Rename did not finish")
-		}
+		err := Rename(source, destination)
 		var linkErr *os.LinkError
 		if !errors.As(err, &linkErr) || !refused(err) {
 			t.Fatalf("Rename = %T %v, want *os.LinkError wrapping a Windows refusal", err, err)
 		}
-		if elapsed := time.Since(start); elapsed != 2*time.Second {
-			t.Errorf("Rename elapsed = %s, want 2s", elapsed)
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Errorf("the bubble's clock moved %s while Rename retried, want 0s", elapsed)
 		}
 		if data, err := os.ReadFile(destination); err != nil || string(data) != "old" {
 			t.Errorf("destination = %q, %v, want old content", data, err)
@@ -92,39 +80,38 @@ func TestRenameKeepsTryingWhileTheFileIsHeld(t *testing.T) {
 			t.Errorf("source should still exist: %v", err)
 		}
 	})
+	checkKeptTrying(t, "Rename", realStart)
 }
 
 func TestRemoveAllKeepsTryingWhileAFileIsHeld(t *testing.T) {
+	realStart := time.Now()
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
 		held := writeFixture(t, dir, "held", "old")
 		hold(t, held)
 
 		start := time.Now()
-		done := make(chan error, 1)
-		go func() { done <- RemoveAll(dir) }()
-		synctest.Wait()
-		select {
-		case err := <-done:
-			t.Fatalf("RemoveAll returned before any retry: %v", err)
-		default:
-		}
-		var err error
-		select {
-		case err = <-done:
-		case <-time.After(time.Minute):
-			t.Fatal("RemoveAll did not finish")
-		}
+		err := RemoveAll(dir)
 		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 			t.Fatalf("RemoveAll = %v, want ERROR_SHARING_VIOLATION", err)
 		}
-		if elapsed := time.Since(start); elapsed != 2*time.Second {
-			t.Errorf("RemoveAll elapsed = %s, want 2s", elapsed)
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Errorf("the bubble's clock moved %s while RemoveAll retried, want 0s", elapsed)
 		}
 		if _, err := os.Stat(held); err != nil {
 			t.Errorf("held file should still exist: %v", err)
 		}
 	})
+	checkKeptTrying(t, "RemoveAll", realStart)
+}
+
+// The bubble's clock does not show the pauses, so read the real one outside it.
+// A call that gave up at the first refusal returns far sooner.
+func checkKeptTrying(t *testing.T, call string, start time.Time) {
+	t.Helper()
+	if elapsed := time.Since(start); elapsed < time.Second {
+		t.Errorf("%s took %s, want it to keep trying", call, elapsed)
+	}
 }
 
 func writeFixture(t *testing.T, dir, name, contents string) string {

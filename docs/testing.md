@@ -60,6 +60,10 @@
 
 ## Time and events
 
+- A pause that waits for another program takes real time, in a bubble too,
+  because that program does not run on the fake clock. `internal/fsretry`
+  pauses in a system call for this, so a test that holds a file past the retry
+  budget takes those 2 s for real.
 - Do not add real-time waits outside an inline `testing/synctest.Test`
   callback. Use events for success, `testing/synctest` for timeout behavior
   and `synctest.Wait()` to let work settle; even a 1 ms real timer races the

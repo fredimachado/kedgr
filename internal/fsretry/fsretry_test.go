@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"testing/synctest"
 	"time"
 )
 
@@ -32,31 +31,28 @@ func isHeld(err error) bool {
 	return errors.Is(err, errHeld)
 }
 
-func checkRetry(t *testing.T, refusals int, result error, isRefused func(error) bool, wantCalls int, wantElapsed time.Duration) {
+func checkRetry(t *testing.T, refusals int, result error, isRefused func(error) bool, wantCalls int, wantPaused time.Duration) {
 	t.Helper()
-	synctest.Test(t, func(t *testing.T) {
-		calls := 0
-		var lastErr error
-		op := func() error {
-			calls++
-			switch {
-			case calls > 10000:
-				lastErr = errRunaway
-			case calls <= refusals:
-				lastErr = fmt.Errorf("attempt %d: %w", calls, errHeld)
-			default:
-				lastErr = result
-			}
-			return lastErr
+	calls := 0
+	var lastErr error
+	op := func() error {
+		calls++
+		switch {
+		case calls > 10000:
+			lastErr = errRunaway
+		case calls <= refusals:
+			lastErr = fmt.Errorf("attempt %d: %w", calls, errHeld)
+		default:
+			lastErr = result
 		}
-		start := time.Now()
-		got := retry(op, isRefused)
-		elapsed := time.Since(start)
-		if got != lastErr || calls != wantCalls || elapsed != wantElapsed {
-			t.Errorf("retry = (%v, %d calls, %s), want (%v, %d calls, %s)",
-				got, calls, elapsed, lastErr, wantCalls, wantElapsed)
-		}
-	})
+		return lastErr
+	}
+	var paused time.Duration
+	got := retry(op, isRefused, func(d time.Duration) { paused += d })
+	if got != lastErr || calls != wantCalls || paused != wantPaused {
+		t.Errorf("retry = (%v, %d calls, %s paused), want (%v, %d calls, %s paused)",
+			got, calls, paused, lastErr, wantCalls, wantPaused)
+	}
 }
 
 func TestRemove(t *testing.T) {
