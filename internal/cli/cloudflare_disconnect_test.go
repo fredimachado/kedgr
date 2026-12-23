@@ -475,10 +475,11 @@ func TestCloudflareDisconnectResumeRetriesDroppedDetach(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("dropped detach exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
 		}
-		if len(agent.secretDeletes) != 1 || agent.secretDeletes[0].Cloudflare == nil {
-			t.Fatalf("expected 1 dropped detach attempt, got %+v", agent.secretDeletes)
+		deletes := agent.recordedSecretDeletes()
+		if len(deletes) != 1 || deletes[0].Cloudflare == nil {
+			t.Fatalf("expected 1 dropped detach attempt, got %+v", deletes)
 		}
-		firstAttemptID := agent.secretDeletes[0].Cloudflare.AttemptID
+		firstAttemptID := deletes[0].Cloudflare.AttemptID
 		if firstAttemptID == "" {
 			t.Fatalf("expected non-empty AttemptID on dropped detach")
 		}
@@ -537,10 +538,11 @@ func TestCloudflareDisconnectResumeRetriesDroppedDetach(t *testing.T) {
 		if code != exitHeld {
 			t.Fatalf("resume after dropped detach exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
 		}
-		if len(agent.secretDeletes) != 2 {
-			t.Fatalf("expected retried detach DELETE, got %d deletes", len(agent.secretDeletes))
+		deletes = agent.recordedSecretDeletes()
+		if len(deletes) != 2 {
+			t.Fatalf("expected retried detach DELETE, got %d deletes", len(deletes))
 		}
-		retryReq := agent.secretDeletes[1].Cloudflare
+		retryReq := deletes[1].Cloudflare
 		if retryReq == nil || retryReq.AttemptID != firstAttemptID || retryReq.ExpectedRevision == nil || *retryReq.ExpectedRevision != 1 {
 			t.Fatalf("retried detach did not preserve attempt/revision: %+v (want attempt=%s rev=1)", retryReq, firstAttemptID)
 		}
@@ -617,8 +619,8 @@ func TestCloudflareDisconnectResumeRetriesDroppedDetach(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("resume after revision drift exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
 		}
-		if len(agent.secretDeletes) != 1 {
-			t.Fatalf("expected no detach retry after revision drift, got %d deletes", len(agent.secretDeletes))
+		if deletes := agent.recordedSecretDeletes(); len(deletes) != 1 {
+			t.Fatalf("expected no detach retry after revision drift, got %d deletes", len(deletes))
 		}
 		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
 			t.Fatalf("revision drift deleted provider token %v", deletes)
@@ -651,8 +653,8 @@ func TestCloudflareDisconnectResumeRetriesDroppedDetach(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("resume with unresolved detach approval exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
 		}
-		if len(agent.secretDeletes) != 1 {
-			t.Fatalf("expected no detach retry with unresolved approval, got %d deletes", len(agent.secretDeletes))
+		if deletes := agent.recordedSecretDeletes(); len(deletes) != 1 {
+			t.Fatalf("expected no detach retry with unresolved approval, got %d deletes", len(deletes))
 		}
 		if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 0 {
 			t.Fatalf("unresolved approval deleted provider token %v", deletes)
