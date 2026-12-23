@@ -70,10 +70,14 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 		}
 	}
 	owner := map[string]string{"kedgr.project": project, "kedgr.environment": environment, "kedgr.app": b.App, "kedgr.role": b.Role}
-	stamped := []map[string]any{spec, container}
-	if kind == "scale" && labelledBy(container, owner) {
-		// A scale leaves a labelled task template as it is: Swarm replaces every task of a service whose template changes.
-		stamped = stamped[:1]
+	stamped := []map[string]any{spec}
+	// A scale leaves a labelled task template as it is: Swarm replaces every task of a service whose template changes.
+	if kind != "scale" || !labelledBy(container, owner) {
+		stamped = append(stamped, container)
+		// Replacing the tasks has no failed-start limit; "pause" would stall waiting for a drain a paused update never does.
+		if uc, ok := spec["UpdateConfig"].(map[string]any); ok {
+			uc["FailureAction"] = "continue"
+		}
 	}
 	for _, target := range stamped {
 		labels, ok := target["Labels"].(map[string]any)
@@ -109,10 +113,6 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 			}
 		}
 		task["ForceUpdate"] = current + 1
-		// A restart has no failed-start limit; "pause" would stall waiting for a drain a paused update never does.
-		if uc, ok := spec["UpdateConfig"].(map[string]any); ok {
-			uc["FailureAction"] = "continue"
-		}
 	case "scale":
 		if !hasReplicated {
 			return nil, 0, errors.New("service is not replicated")

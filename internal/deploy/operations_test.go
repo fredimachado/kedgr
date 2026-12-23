@@ -64,51 +64,47 @@ func TestRuntimeChangePreservesSpecAndSetsGeneration(t *testing.T) {
 	}
 }
 
-func TestRestartSpecNeverPausesOnFailure(t *testing.T) {
+func TestRuntimeSpecPausesOnFailureOnlyWhenItKeepsTheTasks(t *testing.T) {
 	binding := state.Binding{App: "app", Role: "web", Name: "app-web", ServiceID: "id"}
-	pausing := json.RawMessage(`{"Name":"app-web","Labels":{"kedgr.app":"app"},"TaskTemplate":{"ForceUpdate":1,"ContainerSpec":{"Image":"image@sha256:aa","Labels":{"kedgr.app":"app"}}},"Mode":{"Replicated":{"Replicas":2}},"UpdateConfig":{"Parallelism":1,"FailureAction":"pause","Order":"start-first","Monitor":5000000000}}`)
-	t.Run("restart forces continue and keeps other update config fields", func(t *testing.T) {
-		got, _, err := runtimeSpec(pausing, binding, "shop", "stage", "op", "restart", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var v struct{ UpdateConfig map[string]any }
-		if err := json.Unmarshal(got, &v); err != nil {
-			t.Fatal(err)
-		}
-		if v.UpdateConfig["FailureAction"] != "continue" || v.UpdateConfig["Parallelism"] != float64(1) || v.UpdateConfig["Order"] != "start-first" || v.UpdateConfig["Monitor"] != float64(5000000000) {
-			t.Fatalf("restart UpdateConfig = %v", v.UpdateConfig)
-		}
-	})
-	t.Run("scale leaves pause unchanged", func(t *testing.T) {
-		three := 3
-		got, _, err := runtimeSpec(pausing, binding, "shop", "stage", "op", "scale", &three)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var v struct{ UpdateConfig map[string]any }
-		if err := json.Unmarshal(got, &v); err != nil {
-			t.Fatal(err)
-		}
-		if v.UpdateConfig["FailureAction"] != "pause" {
-			t.Fatalf("scale UpdateConfig = %v, want FailureAction pause", v.UpdateConfig)
-		}
-	})
-	t.Run("restart adds no UpdateConfig when absent", func(t *testing.T) {
-		without := json.RawMessage(`{"Name":"app-web","Labels":{"kedgr.app":"app"},"TaskTemplate":{"ForceUpdate":1,"ContainerSpec":{"Image":"image@sha256:aa","Labels":{"kedgr.app":"app"}}},"Mode":{"Replicated":{"Replicas":2}}}`)
-		got, _, err := runtimeSpec(without, binding, "shop", "stage", "op", "restart", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var v map[string]any
-		if err := json.Unmarshal(got, &v); err != nil {
-			t.Fatal(err)
-		}
-		if _, ok := v["UpdateConfig"]; ok {
-			t.Fatalf("restart added UpdateConfig: %s", got)
-		}
-	})
+	const (
+		partly = `{"kedgr.app":"app"}`
+		all    = `{"kedgr.project":"shop","kedgr.environment":"stage","kedgr.app":"app","kedgr.role":"web","kedgr.operation":"old"}`
+	)
+	config := func(action string) string {
+		return `{"Parallelism":1,"FailureAction":"` + action + `","Order":"start-first","Monitor":5000000000}`
+	}
+	three := 3
+	for _, tc := range []struct {
+		name, kind, labels string
+		count              *int
+		config, want       string
+	}{
+		{"restart", "restart", all, nil, config("pause"), config("continue")},
+		{"restart without an update config", "restart", all, nil, "", ""},
+		{"scale that labels the tasks", "scale", partly, &three, config("pause"), config("continue")},
+		{"scale that labels the tasks, without an update config", "scale", partly, &three, "", ""},
+		{"scale of labelled tasks", "scale", all, &three, config("pause"), config("pause")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"Name":"app-web","Labels":{"kedgr.app":"app"},"TaskTemplate":{"ForceUpdate":1,"ContainerSpec":{"Image":"image@sha256:aa","Labels":` + tc.labels + `}},"Mode":{"Replicated":{"Replicas":2}}`
+			if tc.config != "" {
+				raw += `,"UpdateConfig":` + tc.config
+			}
+			got, _, err := runtimeSpec(json.RawMessage(raw+`}`), binding, "shop", "stage", "op", tc.kind, tc.count)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var v struct{ UpdateConfig json.RawMessage }
+			if err := json.Unmarshal(got, &v); err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" && v.UpdateConfig != nil || tc.want != "" && !sameSpec(v.UpdateConfig, json.RawMessage(tc.want)) {
+				t.Errorf("UpdateConfig = %s, want %s", v.UpdateConfig, tc.want)
+			}
+		})
+	}
 }
+
 func TestRuntimeRejectsForeignIdentityAndBadCount(t *testing.T) {
 	b := state.Binding{App: "app", Role: "web", Name: "name"}
 	own := json.RawMessage(`{"Name":"name","TaskTemplate":{"ContainerSpec":{}},"Mode":{"Replicated":{"Replicas":1}}}`)
