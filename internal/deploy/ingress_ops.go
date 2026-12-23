@@ -218,8 +218,8 @@ func everyRoute(state.IngressRoute) bool { return true }
 // applyRemovable decides which owned routes an ingress apply may remove. The manifest does not ask for the routes of an app
 // it no longer names, but when that app still has an applied release its services keep running, so its routes stay until
 // kedgr remove takes the app down. The notes name each such app that owns a route. An app with no applied release has
-// nothing left to serve, so its routes may go.
-func (c *Controller) applyRemovable(ctx context.Context, m manifest.Manifest) (func(state.IngressRoute) bool, []string, error) {
+// nothing left to serve, so its routes may go. The routes of a skipped app stay too, with a note even when it owns none.
+func (c *Controller) applyRemovable(ctx context.Context, m manifest.Manifest, skipped []skippedApp) (func(state.IngressRoute) bool, []string, error) {
 	if c.Store == nil {
 		return nil, nil, errors.New("state unavailable")
 	}
@@ -245,6 +245,10 @@ func (c *Controller) applyRemovable(ctx context.Context, m manifest.Manifest) (f
 		if owners[app] {
 			notes = append(notes, fmt.Sprintf("app %s is deployed but not in the manifest; run kedgr remove %s", app, app))
 		}
+	}
+	for _, s := range skipped {
+		kept[s.App] = true
+		notes = append(notes, s.note())
 	}
 	return func(r state.IngressRoute) bool { return !kept[r.App] }, notes, nil
 }
@@ -612,14 +616,14 @@ func (c *Controller) planIngress(ctx context.Context, actor Actor, req Request) 
 	if !t.removal {
 		m = t.connectorManifest(m)
 	}
-	wants, err := c.wantsFor(ctx, m)
+	wants, skipped, err := c.wantsFor(ctx, m)
 	if err != nil {
 		return Plan{}, err
 	}
 	ing := c.newIngressSync(t, "", tunnelIDOf(t.tunnel))
 	removable, notes := everyRoute, []string(nil)
 	if !t.removal {
-		if removable, notes, err = c.applyRemovable(ctx, m); err != nil {
+		if removable, notes, err = c.applyRemovable(ctx, m, skipped); err != nil {
 			return Plan{}, err
 		}
 	}
@@ -686,12 +690,12 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 		return fail(stepIngressLookup, err)
 	}
 	m = t.connectorManifest(m)
-	wants, err := c.wantsFor(ctx, m)
+	wants, skipped, err := c.wantsFor(ctx, m)
 	if err != nil {
 		return fail(stepIngressTargets, err)
 	}
 	ing := c.newIngressSync(t, op.ID, tunnelIDOf(t.tunnel))
-	removable, notes, err := c.applyRemovable(ctx, m)
+	removable, notes, err := c.applyRemovable(ctx, m, skipped)
 	if err != nil {
 		return fail(stepIngressRemovalPlan, err)
 	}

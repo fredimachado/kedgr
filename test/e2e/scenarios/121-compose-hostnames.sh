@@ -169,6 +169,18 @@ expect_published() {
     <<<"$status" >/dev/null || die 'exact managed status row' "$status"
 }
 
+# Everything an apply that skips alpha must keep: its rule, its DNS record and its stored route.
+alpha_routing() {
+  local state status
+  state=$(fake_state) || return 1
+  status=$(adm ingress status --json) || return 1
+  jq -ceS --arg host "$alpha_host" --argjson status "$status" '
+    {rules: [.configs[.tunnels[0].id].ingress[] | select(.hostname == $host)],
+     records: [.records["example.com"][] | select(.name == $host)],
+     routes: [$status.routes[] | select(.hostname == $host)]} |
+    select(all(.[]; length == 1))' <<<"$state"
+}
+
 history() { adm history "$1" --json | jq -ceS 'select(type == "array")'; }
 release_id() { history "$1" | jq -er '[.[] | select(.id != null)][0].id | select(. > 0)'; }
 project_containers() { listing d ps -a --filter "label=com.docker.compose.project=$1" --format '{{.ID}} {{.Names}} {{.State}}'; }
@@ -423,6 +435,30 @@ expect_published "$repair_host" "http://$custom:80"
 expect_absent "$beta_host"
 beta_url=$(read_route "$repair_host") || die 'read repaired URL'
 expect_body "$beta_url" beta
+
+# A stopped published container skips only its own app: the other app is applied, and a later apply takes the app back.
+skipped="app $alpha is skipped: service web has no running container on the shared network; its hostnames are not updated. Start it or deploy the app, then run kedgr ingress apply again"
+routing=$(alpha_routing) || die 'capture alpha routing'
+d stop "$alpha_project-web-1" >/dev/null || die 'stop the published alpha container'
+beta_name="$beta_host"
+manifest 1 | write_manifest || die 'write beta hostname change'
+out=$(adm ingress apply --dry-run --manifest-dir "$MAN" --json) || die 'preview ingress apply with alpha down' "$out"
+jq -e --arg note "$skipped" --arg host "$alpha_host" '.ingress.notes == [$note] and all(.ingress.changes[]; .hostname != $host)' <<<"$out" >/dev/null || die 'preview skips alpha' "$out"
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply ingress with alpha down' "$out"
+expect_contains 'apply names the skipped app and service' "$out" "$skipped"
+after=$(alpha_routing) || die 'read alpha routing after the skip'
+expect_eq 'the skipped app keeps its rule, record and route' "$routing" "$after"
+expect_published "$beta_host" "http://$custom:80"
+expect_absent "$repair_host"
+d start "$alpha_project-web-1" >/dev/null || die 'start the published alpha container'
+beta_name="$repair_host"
+manifest 1 | write_manifest || die 'restore beta hostname'
+out=$(adm ingress apply --dry-run --manifest-dir "$MAN" --json) || die 'preview ingress apply with alpha back' "$out"
+jq -e '.ingress | has("notes") | not' <<<"$out" >/dev/null || die 'preview skips no app' "$out"
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply ingress with alpha back' "$out"
+expect_not_contains 'apply skips no app' "$out" 'is skipped'
+expect_published "$alpha_host" "http://$alpha_project-web-1:80"
+expect_published "$repair_host" "http://$custom:80"
 
 # 9. Slice 2 supplies the service:port diff; Slice 4 removes the last hostname.
 port=81

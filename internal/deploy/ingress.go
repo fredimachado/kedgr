@@ -679,13 +679,40 @@ func (c *Controller) deployedApps(ctx context.Context, m manifest.Manifest) ([]s
 	return out, nil
 }
 
-// wantsFor lists the routes a manifest asks for: the hostnames of the deployed image and Compose apps.
-func (c *Controller) wantsFor(ctx context.Context, m manifest.Manifest) ([]RouteWant, error) {
+// skippedApp is a Compose app whose routes an ingress apply leaves as they are, because no container can take them now.
+type skippedApp struct{ App, Service string } // Service is empty when the applied release itself does not match
+
+func (s skippedApp) note() string {
+	if s.Service == "" {
+		return "app " + s.App + " is skipped: its applied release does not match the manifest; its hostnames are not updated. Deploy the app, then run kedgr ingress apply again"
+	}
+	return "app " + s.App + " is skipped: service " + s.Service + " has no running container on the shared network; its hostnames are not updated. Start it or deploy the app, then run kedgr ingress apply again"
+}
+
+// wantsFor lists the routes a manifest asks for: the hostnames of the deployed image and Compose apps. A Compose app
+// without a usable target for one of its hostnames is skipped as a whole, so none of its routes is judged on half of its
+// services. Any other failure, a failed lookup included, is an error.
+func (c *Controller) wantsFor(ctx context.Context, m manifest.Manifest) ([]RouteWant, []skippedApp, error) {
 	apps, err := c.deployedApps(ctx, m)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return c.routeWants(ctx, m, apps)
+	var out []RouteWant
+	var skipped []skippedApp
+	for _, app := range apps {
+		wants, err := c.routeWants(ctx, m, []string{app})
+		if errors.Is(err, errComposeHostnameTarget) {
+			var target composeTargetError
+			errors.As(err, &target)
+			skipped = append(skipped, skippedApp{App: app, Service: target.service})
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		out = append(out, wants...)
+	}
+	return sortedWants(out), skipped, nil
 }
 
 // pointsAt reports whether r is a proxied CNAME to the tunnel's address.

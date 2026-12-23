@@ -57,7 +57,7 @@ func TestOperationTerminalStepMatrix(t *testing.T) {
 					}
 				case "pipe":
 					first := "accepted\nstep\n"
-					if cmd == "remove" || cmd == "destroy" || cmd == "restore" {
+					if cmd == "remove" || cmd == "destroy" || cmd == "restore" || cmd == "ingress" {
 						first = "accepted\n  hello [redacted]\\x1b\n"
 					}
 					want := first + "  good [redacted]\\x1b\n  caution\n  unsure\n  plain\nsucceeded\nterminal\n" + child + "state: succeeded\n"

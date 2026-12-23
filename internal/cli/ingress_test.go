@@ -81,6 +81,33 @@ func TestIngressApplySendsManifestAndReplaceFlag(t *testing.T) {
 	}
 }
 
+func TestIngressApplyPrintsItsNotes(t *testing.T) {
+	const note = "app blog is skipped: service web has no running container on the shared network"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/projects/demo/environments/dev/ingress/apply":
+			w.WriteHeader(202)
+			fmt.Fprint(w, `{"operation_id":"op1","events_url":"/v1/projects/demo/environments/dev/operations/op1/events"}`)
+		case "/v1/projects/demo/environments/dev/operations/op1/events":
+			fmt.Fprint(w, "id: 1\nevent: accepted\ndata: {}\n\nid: 2\nevent: step\ndata: {\"step\":\""+note+"\"}\n\nid: 3\nevent: succeeded\ndata: {}\n\n")
+		case "/v1/projects/demo/environments/dev/operations/op1":
+			fmt.Fprint(w, `{"state":"succeeded"}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	cfg := ingressCLIConfig(t, server.URL)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "kedgr.yml"), []byte(ingressKedgrYML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errs bytes.Buffer
+	if code := Run([]string{"ingress", "apply", "-e", "dev", "--config", cfg, "--manifest-dir", dir}, &out, &errs); code != 0 || !strings.Contains(out.String(), note) {
+		t.Fatalf("exit %d: %s\noutput lacks %q:\n%s", code, errs.String(), note, out.String())
+	}
+}
+
 func TestIngressStatusGetsStatusEndpoint(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.Path != "/v1/projects/demo/environments/dev/ingress/status" {
