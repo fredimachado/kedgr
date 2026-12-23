@@ -69,8 +69,23 @@ const (
 	presenceRunning
 )
 
+// taskSlot is the place a task fills: a slot of a replicated service, or a server of a global one. Swarm puts the retry of
+// a failed task in the same place. The zero value is no place, so no ready task ever fills it.
+type taskSlot struct {
+	slot uint64
+	node string
+}
+
+func slotOf(t engine.ServiceTask, global bool) taskSlot {
+	if global {
+		return taskSlot{node: t.NodeID}
+	}
+	return taskSlot{slot: t.Slot}
+}
+
 type taskEvidence struct {
 	ready    int
+	slots    map[taskSlot]bool // where the ready tasks are
 	active   int
 	older    int
 	failures []string
@@ -99,10 +114,15 @@ type paused struct{ rollback bool }
 
 type failed struct{ cause error }
 
+// resumeReady is a paused update that Swarm can continue without stopping a task that still has no healthy replacement.
+// It holds for this service version only, and it is not completion: slots may still run the old version.
+type resumeReady struct{ version uint64 }
+
 func (settled) convergence()     {}
 func (progressing) convergence() {}
 func (paused) convergence()      {}
 func (failed) convergence()      {}
+func (resumeReady) convergence() {}
 
 type rolloutObservation struct {
 	state    convergence
@@ -371,25 +391,29 @@ func needsHealthProbe(tasks []engine.ServiceTask, match candidate, global bool) 
 	return false
 }
 
-// collectReadyTasks evaluates TaskReady over tasks for match, counting distinct nonzero slots for replicated services
-// and distinct nonempty node IDs for global services, probing each task ID at most once. When global is true and
-// allowedNodes is non-nil, only tasks whose node ID is present in allowedNodes count toward readiness or uptime.
+// collectReadyTasks counts the slots of readyTaskSlots.
 func collectReadyTasks(
 	ctx context.Context, health TaskHealthReader, tasks []engine.ServiceTask,
 	match candidate, global bool, uptime time.Duration, now time.Time,
 	allowedNodes map[string]bool,
 ) (int, time.Time) {
+	slots, next := readyTaskSlots(ctx, health, tasks, match, global, uptime, now, allowedNodes)
+	return len(slots), next
+}
+
+// readyTaskSlots evaluates TaskReady over tasks for match, collecting distinct nonzero slots for replicated services
+// and distinct nonempty node IDs for global services, probing each task ID at most once. When global is true and
+// allowedNodes is non-nil, only tasks whose node ID is present in allowedNodes count toward readiness or uptime.
+func readyTaskSlots(
+	ctx context.Context, health TaskHealthReader, tasks []engine.ServiceTask,
+	match candidate, global bool, uptime time.Duration, now time.Time,
+	allowedNodes map[string]bool,
+) (map[taskSlot]bool, time.Time) {
 	var (
-		slots     map[uint64]bool
-		nodes     map[string]bool
+		slots     = make(map[taskSlot]bool)
 		seenTasks map[string]bool
 		next      time.Time
 	)
-	if global {
-		nodes = make(map[string]bool)
-	} else {
-		slots = make(map[uint64]bool)
-	}
 	for _, t := range tasks {
 		if !match.matches(t) {
 			continue
@@ -408,25 +432,18 @@ func collectReadyTasks(
 		}
 		ready, eligible, err := TaskReady(ctx, health, t, global, uptime, now)
 		if ctx.Err() != nil {
-			return 0, time.Time{}
+			return nil, time.Time{}
 		}
 		if err != nil {
 			continue
 		}
 		if ready {
-			if global {
-				nodes[t.NodeID] = true
-			} else {
-				slots[t.Slot] = true
-			}
+			slots[slotOf(t, global)] = true
 		} else if !eligible.IsZero() && (next.IsZero() || eligible.Before(next)) {
 			next = eligible
 		}
 	}
-	if global {
-		return len(nodes), next
-	}
-	return len(slots), next
+	return slots, next
 }
 
 func inspectTasks(ctx context.Context, e convergenceReader, goal serviceGoal, snap *rolloutSnapshot, uptime time.Duration) error {
@@ -484,11 +501,12 @@ func inspectTasks(ctx context.Context, e convergenceReader, goal serviceGoal, sn
 	if now.IsZero() {
 		now = time.Now()
 	}
-	ready, next := collectReadyTasks(ctx, health, snap.tasks, goal.candidate, global, uptime, now, allowedNodes)
+	slots, next := readyTaskSlots(ctx, health, snap.tasks, goal.candidate, global, uptime, now, allowedNodes)
 	if cerr := ctx.Err(); cerr != nil {
 		return cerr
 	}
-	snap.facts.ready = ready
+	snap.facts.ready = len(slots)
+	snap.facts.slots = slots
 	snap.facts.next = next
 	return nil
 }
@@ -570,10 +588,13 @@ func assessRollout(goal serviceGoal, snap rolloutSnapshot) convergence {
 		if m.replicas > 0 && snap.facts.ready < m.replicas {
 			return progressing{missing: missingHealth, next: snap.facts.next}
 		}
-		if snap.facts.older > 0 || (m.replicas == 0 && snap.facts.active > 0) {
+		// A paused update that is sent again with nothing left to replace never gets a status. Swarm's two specs are then
+		// the same, which no other write of a release leaves behind: each release labels its tasks with its operation.
+		sentAgain := m.native && native == nativeAbsent && sameSpec(snap.service.Spec, snap.service.PreviousSpec)
+		if snap.facts.older > 0 || (m.replicas == 0 && snap.facts.active > 0) || (sentAgain && snap.facts.active > m.replicas) {
 			return progressing{missing: missingDrain}
 		}
-		if m.native && native != nativeCompleted {
+		if m.native && native != nativeCompleted && !sentAgain {
 			return progressing{missing: missingCompletion}
 		}
 		return settled{}

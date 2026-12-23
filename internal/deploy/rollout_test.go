@@ -512,46 +512,6 @@ func TestUpdateHasTasks(t *testing.T) {
 	}
 }
 
-func TestRolloutStartsGiveAPausingUpdateOneStart(t *testing.T) {
-	const (
-		twoReplicas  = `{"Mode":{"Replicated":{"Replicas":2}}}`
-		zeroReplicas = `{"Mode":{"Replicated":{"Replicas":0}}}`
-		globalMode   = `{"Mode":{"Global":{}}}`
-		pausing      = `{"UpdateConfig":{"FailureAction":"pause"}}`
-		continuing   = `{"UpdateConfig":{"FailureAction":"continue"}}`
-		noConfig     = `{"Name":"svc"}`
-	)
-	tests := []struct {
-		name            string
-		kind            string
-		before, desired string
-		wantLimit       int
-	}{
-		{"replicated update pausing", "update", twoReplicas, pausing, 1},
-		{"global update pausing", "update", globalMode, pausing, 1},
-		{"zero-replica update pausing", "update", zeroReplicas, pausing, 3},
-		{"create pausing", "create", "", pausing, 3},
-		{"replicated update continue", "update", twoReplicas, continuing, 3},
-		{"replicated update no UpdateConfig", "update", twoReplicas, noConfig, 3},
-		{"replicated update invalid JSON", "update", twoReplicas, `not json`, 3},
-	}
-	for i, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			uptime := time.Duration(i+1) * time.Second
-			intent := state.Intent{
-				Kind:    tt.kind,
-				Before:  json.RawMessage(tt.before),
-				Desired: json.RawMessage(tt.desired),
-				Uptime:  uptime,
-			}
-			got := rolloutStarts(intent, 3)
-			if got.limit != tt.wantLimit || got.uptime != uptime {
-				t.Fatalf("rolloutStarts() = %+v, want limit=%d uptime=%v", got, tt.wantLimit, uptime)
-			}
-		})
-	}
-}
-
 func TestAdoptedHealthRequiresPinnedTaskImage(t *testing.T) {
 	e := healthFake{tasks: []engine.ServiceTask{{ServiceID: "s", ContainerID: "c", State: "running", DesiredState: "running", Slot: 1, Image: "repo@sha256:old"}}, status: "healthy"}
 	if convergenceError(newRolloutWatch(pinnedReplicaGoal(t, "s", "repo@sha256:new", 1), startBudget{}, rolloutTiming{}).Converge(context.Background(), replicaReader(e, "s", "", 1)).state) == nil {

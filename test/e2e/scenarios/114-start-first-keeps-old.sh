@@ -1,8 +1,9 @@
 #!/bin/bash
-# 114-start-first-keeps-old proves on a real Swarm that a failing start-first release of an image role with a Docker
-# health check pauses Swarm so the old containers keep running (part A, non-zero exit), counts clean exits (part B,
-# exit 0) as failed starts at once, restores the previous version cleanly, and raises no drift after a restart (part C).
-# A restore and a restart leave the failure action on continue, and the next deploy sets it back to pause (parts A and C).
+# 114-start-first-keeps-old proves on a real Swarm that, with start_attempts: 1, a failing start-first release of an image
+# role with a Docker health check pauses Swarm so the old containers keep running (part A, non-zero exit), counts clean
+# exits (part B, exit 0) as failed starts at once, restores the previous version cleanly, and raises no drift after a
+# restart (part C). A restore and a restart leave the failure action on continue, and the next deploy sets it back to
+# pause (parts A and C).
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -24,6 +25,7 @@ apps:
     image: $REG/e2e/web
     deploy:
       deploy_timeout: 120s
+      start_attempts: 1
     roles:
       main:
         replicas: 2
@@ -39,6 +41,7 @@ apps:
     image: $REG/e2e/web
     deploy:
       deploy_timeout: 120s
+      start_attempts: 1
     roles:
       main:
         replicas: 1

@@ -608,7 +608,7 @@ func TestPredecessorObservationRejectsMixedTasks(t *testing.T) {
 }
 
 func TestOldReceiptRecoversThroughConverge(t *testing.T) {
-	for _, name := range []string{"original receipt", "zero predecessor rollback", "interrupted count scale"} {
+	for _, name := range []string{"original receipt", "resumed update", "zero predecessor rollback", "interrupted count scale"} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				tc := finalObservationCase{}
@@ -675,6 +675,9 @@ func TestOldReceiptRecoversThroughConverge(t *testing.T) {
 					return
 				}
 				c, f, intents, _, op, prev := finalObservationFixture(t, tc, true)
+				if name == "resumed update" {
+					f.live.UpdateStatus, f.live.PreviousSpec = engine.UpdateStatus{}, f.live.Spec
+				}
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 				defer cancel()
 				if name == "zero predecessor rollback" {
@@ -711,18 +714,18 @@ func TestOldReceiptRecoversThroughConverge(t *testing.T) {
 					}
 				}
 				settings, exists, err := c.Store.Settings(t.Context())
-				if err != nil || exists != (name == "original receipt") || (exists && (settings.OperationID != op.ID || settings.Commit != "candidate-settings")) {
+				if err != nil || exists != (name != "zero predecessor rollback") || (exists && (settings.OperationID != op.ID || settings.Commit != "candidate-settings")) {
 					t.Errorf("old receipt settings: exists=%v operation=%s commit=%s err=%v", exists, settings.OperationID, settings.Commit, err)
 				}
 				protected, err := c.Store.Protected(t.Context())
-				if err != nil || protected != (name == "original receipt") {
+				if err != nil || protected != (name != "zero predecessor rollback") {
 					t.Errorf("old receipt protection=%v err=%v, want preserved candidate protection only after successful verification", protected, err)
 				}
 				if f.mutations != 0 {
 					t.Errorf("barrier recovery mutated service %d times", f.mutations)
 				}
 				wantProbes := []string{}
-				if name == "original receipt" {
+				if name != "zero predecessor rollback" {
 					wantProbes = []string{"c-candidate"}
 				}
 				assertFinalObservationReads(t, f, false, wantProbes)

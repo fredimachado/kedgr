@@ -220,28 +220,49 @@ func applyUpdateIntent(ctx context.Context, e serviceMutator, i state.Intent, au
 		if inspectErr == nil && after.ID == i.ServiceID && matchesStoredSpec(i.Desired, after.Spec) {
 			return nil
 		}
-		conflict := errors.Is(err, engine.ErrServiceVersionConflict)
-		if conflict && inspectErr == nil {
+		if errors.Is(err, engine.ErrServiceVersionConflict) && inspectErr == nil {
 			if _, bounded := ctx.Deadline(); !bounded {
 				return beforeServiceMutation{err}
 			}
 			continue
 		}
-		var status *engine.StatusError
-		code := 0
-		if errors.As(err, &status) {
-			code = status.Code
-		}
-		logctx.From(ctx, nil).InfoContext(ctx, "service update outcome is uncertain", "role", i.Role,
-			"docker_status", code, "sent_version", live.Version, "observed_version", after.Version)
-		// A 5xx is no refusal: Docker also answers it when it stopped waiting for Swarm. Without the wait, a service that
-		// looks unwritten could still change after its operation has ended. No event says that Docker gave up, and the end
-		// of ctx does not stop Docker. A conflict is Swarm's own answer, so nothing is left to apply.
-		if !conflict && (code < 400 || code >= 500) {
-			time.Sleep(unansweredUpdateWait)
-		}
-		return errServiceUpdateUncertain
+		return uncertainUpdate(ctx, i.Role, err, live.Version, after.Version)
 	}
+}
+
+// uncertainUpdate ends an update that failed with err and that the service does not show.
+func uncertainUpdate(ctx context.Context, role string, err error, sent, observed uint64) error {
+	var status *engine.StatusError
+	code := 0
+	if errors.As(err, &status) {
+		code = status.Code
+	}
+	logctx.From(ctx, nil).InfoContext(ctx, "service update outcome is uncertain", "role", role,
+		"docker_status", code, "sent_version", sent, "observed_version", observed)
+	// A 5xx is no refusal: Docker also answers it when it stopped waiting for Swarm. Without the wait, a service that
+	// looks unwritten could still change after its operation has ended. No event says that Docker gave up, and the end
+	// of ctx does not stop Docker. A conflict is Swarm's own answer, so nothing is left to apply.
+	if !errors.Is(err, engine.ErrServiceVersionConflict) && (code < 400 || code >= 500) {
+		time.Sleep(unansweredUpdateWait)
+	}
+	return errServiceUpdateUncertain
+}
+
+// resumeUpdate sends the spec of a paused update again, which makes Swarm continue it. Swarm refuses the write unless the
+// service still has version, the one whose pause was judged. The spec must be the same to the last field: with another
+// ForceUpdate, Swarm also replaces the healthy new tasks.
+func resumeUpdate(ctx context.Context, e serviceMutator, i state.Intent, auth *engine.RegistryAuth, version uint64) error {
+	err := e.UpdateService(ctx, i.ServiceID, version, i.Desired, auth)
+	if err == nil {
+		return nil
+	}
+	// The service had this spec before the write too, so only its version shows a write. Once it has moved, by this write
+	// or another, nothing sent for the old version can still be applied. The next observation judges what is there.
+	after, inspectErr := e.InspectService(ctx, i.ServiceID)
+	if inspectErr == nil && (after.Version > version || errors.Is(err, engine.ErrServiceVersionConflict)) {
+		return nil
+	}
+	return uncertainUpdate(ctx, i.Role, err, version, after.Version)
 }
 
 // Swarm writes the service version when a native update settles. Use the version from the settled inspection.
@@ -423,15 +444,6 @@ func pausesOnFailure(spec json.RawMessage) bool {
 	return json.Unmarshal(spec, &s) == nil && s.UpdateConfig != nil && s.UpdateConfig.FailureAction == "pause"
 }
 
-// rolloutStarts is the failed-start budget of one role of a deploy.
-func rolloutStarts(i state.Intent, attempts int) startBudget {
-	limit := attempts
-	if i.Kind == "update" && updateHasTasks(i.Before) && pausesOnFailure(i.Desired) {
-		limit = 1
-	}
-	return startBudget{limit: limit, uptime: i.Uptime}
-}
-
 // startFailed reports a candidate task that ended on its own: Swarm's own stops end "shutdown".
 func startFailed(t engine.ServiceTask) bool {
 	return t.State == "failed" || t.State == "rejected" || t.State == "complete"
@@ -590,6 +602,9 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 		return withRole(err, i.Role)
 	}
 	watch := newRolloutWatch(goal, budget, timing)
+	if updateHasTasks(i.Before) && pausesOnFailure(i.Desired) {
+		watch.resume = func(ctx context.Context, version uint64) error { return resumeUpdate(ctx, e, i, auth, version) }
+	}
 	deadline, err := watch.wait(ctx, e)
 	if err != nil {
 		return withRole(err, i.Role)
