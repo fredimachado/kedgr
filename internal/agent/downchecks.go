@@ -11,6 +11,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/manifest"
 	"kedgr/internal/monitor"
+	"kedgr/internal/state"
 )
 
 // downQuietKinds are the operations that change the containers of an app. Its down checks are not judged while one of them
@@ -63,6 +64,34 @@ func (w *Monitoring) quietApps(ctx context.Context, m *manifest.Manifest, now ti
 		quiet[opAppRef(m, w.cfg.Environment, app)] = true
 	}
 	return func(ref api.AppRef) bool { return quiet[ref] }, nil
+}
+
+// waitingForStart is why the down checks of an app cannot tell its replicas before its turn in a move.
+const waitingForStart = "waiting for its start in kedgr migrate"
+
+// waitingApps returns the apps that a move has still to start, on the new server or again on the old one, each with the reason.
+// Such an app is bound to services, or has a Compose project, that do not exist before its turn, so the inventory says nothing
+// about it. It is not quiet: a quiet app's Compose service without containers is forgotten with its open incident, and a waiting
+// one can be done without an operation.
+func (w *Monitoring) waitingApps(ctx context.Context, m *manifest.Manifest) (map[api.AppRef]string, error) {
+	waiting := map[api.AppRef]string{}
+	h, ok, err := w.store.Handoff(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || h.Phase != state.HandoffArrived && h.Phase != state.HandoffRestoring {
+		return waiting, nil
+	}
+	apps, err := w.store.HandoffApps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range apps {
+		if !a.Done {
+			waiting[opAppRef(m, w.cfg.Environment, a.Name)] = waitingForStart
+		}
+	}
+	return waiting, nil
 }
 
 // opAppRef names the app of an operation the way the monitor names it: a Compose app by its project, any other by its name.

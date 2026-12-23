@@ -46,6 +46,88 @@ type downFake struct {
 	down    bool // the container list answers an error
 	events  chan string
 	filters chan map[string][]string
+	// services are the Swarm services that exist. tasksFail makes every read of the task list answer an error.
+	services  []downService
+	tasksFail bool
+}
+
+// downService is one Swarm service of a downFake: its spec wants desired replicas, and running of its tasks run.
+type downService struct {
+	name, id         string
+	desired, running int
+}
+
+func (s downService) json() string {
+	return fmt.Sprintf(`{"ID":%q,"Version":{"Index":1},"Spec":{"Name":%q,"Mode":{"Replicated":{"Replicas":%d}}}}`, s.id, s.name, s.desired)
+}
+
+// setServices replaces the services that exist. One left out is gone, as after docker service rm.
+func (d *downFake) setServices(services ...downService) {
+	d.mu.Lock()
+	d.services = services
+	d.mu.Unlock()
+}
+
+func (d *downFake) setTasksFail(v bool) {
+	d.mu.Lock()
+	d.tasksFail = v
+	d.mu.Unlock()
+}
+
+// serveTasks answers the task list. Docker finds the service a filter names before it lists its tasks, and answers 404 when
+// there is none (seen on Engine 29.7.2).
+func (d *downFake) serveTasks(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tasksFail {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	services := d.services
+	if raw := r.URL.Query().Get("filters"); raw != "" {
+		var filters map[string][]string
+		if err := json.Unmarshal([]byte(raw), &filters); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		services = nil
+		for _, id := range filters["service"] {
+			i := slices.IndexFunc(d.services, func(s downService) bool { return s.id == id })
+			if i < 0 {
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprintf(w, `{"message":"service %s not found"}`, id)
+				return
+			}
+			services = append(services, d.services[i])
+		}
+	}
+	tasks := []string{}
+	for _, s := range services {
+		for n := range s.running {
+			tasks = append(tasks, fmt.Sprintf(`{"ID":"%s-t%d","ServiceID":%q,"DesiredState":"running","Status":{"State":"running"}}`, s.id, n+1, s.id))
+		}
+	}
+	w.Write([]byte("[" + strings.Join(tasks, ",") + "]"))
+}
+
+// serveServices answers the list of services, or the one service path names.
+func (d *downFake) serveServices(w http.ResponseWriter, path string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	list := []string{}
+	for _, s := range d.services {
+		if path == "/v1.44/services/"+s.name {
+			w.Write([]byte(s.json()))
+			return
+		}
+		list = append(list, s.json())
+	}
+	if path != "/v1.44/services" {
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"message":"service not found"}`))
+		return
+	}
+	w.Write([]byte("[" + strings.Join(list, ",") + "]"))
 }
 
 func (d *downFake) setDown(v bool) {
@@ -76,7 +158,8 @@ func newDownFake(t *testing.T) *downFake {
 
 func newDownFakeWithService(t *testing.T, name, id string) *downFake {
 	t.Helper()
-	d := &downFake{events: make(chan string, 64), filters: make(chan map[string][]string, 1)}
+	d := &downFake{events: make(chan string, 64), filters: make(chan map[string][]string, 1),
+		services: []downService{{name: name, id: id, desired: 2, running: 1}}}
 	// The directory is short on purpose: a Unix socket path holds about 108 bytes.
 	dir, err := os.MkdirTemp("", "bd")
 	if err != nil {
@@ -89,7 +172,10 @@ func newDownFakeWithService(t *testing.T, name, id string) *downFake {
 		t.Skipf("no Unix sockets here: %v", err)
 	}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		service := fmt.Sprintf(`{"ID":%q,"Version":{"Index":1},"Spec":{"Name":%q,"Mode":{"Replicated":{"Replicas":2}}}}`, id, name)
+		if strings.HasPrefix(r.URL.Path, "/v1.44/services") {
+			d.serveServices(w, r.URL.Path)
+			return
+		}
 		switch r.URL.Path {
 		case "/version":
 			w.Write([]byte(`{"ApiVersion":"1.50","MinAPIVersion":"1.24"}`))
@@ -138,12 +224,8 @@ func newDownFakeWithService(t *testing.T, name, id string) *downFake {
 			oom := d.oom
 			d.mu.Unlock()
 			fmt.Fprintf(w, `{"RestartCount":0,"State":{"OOMKilled":%t,"Health":{"Status":"healthy"}}}`, oom)
-		case "/v1.44/services":
-			w.Write([]byte("[" + service + "]"))
-		case "/v1.44/services/" + name:
-			w.Write([]byte(service))
 		case "/v1.44/tasks":
-			fmt.Fprintf(w, `[{"ID":"t1","ServiceID":%q,"DesiredState":"running","Status":{"State":"running"}}]`, id)
+			d.serveTasks(w, r)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			w.Write([]byte(`{"message":"no such route"}`))
@@ -305,6 +387,307 @@ func TestDownQuietCoversAHandoffStart(t *testing.T) {
 	}
 }
 
+// twoAppRelease is a release of two image apps, each with the one role web, as their checks and bindings name them.
+const twoAppRelease = `{"project":"shop","network":"shop","apps":{"api":{"kind":"image","image":"ghcr.io/acme/api","roles":{"web":{}}},"site":{"kind":"image","image":"ghcr.io/acme/site","roles":{"web":{}}}}}`
+
+// twoApps is the monitoring of the image apps api and site, with the clock the test moves. Both are bound, api to svc-1 and
+// site to svc-2, by deploys that ended long ago.
+type twoApps struct {
+	t      *testing.T
+	docker *downFake
+	store  *state.Store
+	w      *Monitoring
+	now    time.Time
+}
+
+func newTwoApps(t *testing.T, s *state.Store, services ...downService) *twoApps {
+	t.Helper()
+	a := &twoApps{t: t, docker: newDownFake(t), store: s, now: time.Now().Add(time.Hour)}
+	a.docker.setServices(services...)
+	recordBoundRelease(t, s, "rel", twoAppRelease, []state.Binding{
+		{App: "api", Role: "web", Name: "shop-api-web", ServiceID: "svc-1"}, {App: "site", Role: "web", Name: "shop-site-web", ServiceID: "svc-2"}})
+	a.w = NewMonitoring(monitoringConfig(""), a.docker.eng, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
+	clock := func() time.Time { return a.now }
+	a.w.now, a.w.watch.Now, a.w.down.Now = clock, clock, clock
+	return a
+}
+
+// expect moves the clock on by after, reads the inventory and compares the checks that want names.
+func (a *twoApps) expect(after time.Duration, want map[string]string) {
+	a.t.Helper()
+	a.now = a.now.Add(after)
+	a.w.readNow.Store(true)
+	m := &manifest.Manifest{Project: "shop", Apps: map[string]manifest.App{"api": {Kind: "image"}, "site": {Kind: "image"}}}
+	expectChecks(a.t, runAppChecks(a.t, a.w, m), want)
+}
+
+// Docker answers 404 to the task list of a service that is gone. That says nothing about the other apps: they keep their
+// checks, at the start of the agent and later.
+func TestAMissingServiceLeavesTheOtherAppsJudged(t *testing.T) {
+	apiWeb := downService{"shop-api-web", "svc-1", 2, 2}
+	siteWeb := downService{"shop-site-web", "svc-2", 2, 2}
+	healthy := map[string]string{"down:site/web": "ok 2 of 2 replicas running", "restarts:site/web": "ok 0 replicas, no restart loop"}
+	t.Run("gone when the agent starts", func(t *testing.T) {
+		a := newTwoApps(t, openIngressStore(t), siteWeb)
+		a.expect(0, map[string]string{"down:site/web": "ok 2 of 2 replicas running", "restarts:site/web": "unknown watching restarts since agent start"})
+		a.expect(monitor.RestartWindow, healthy)
+	})
+	t.Run("deleted while the agent runs", func(t *testing.T) {
+		a := newTwoApps(t, openIngressStore(t), apiWeb, siteWeb)
+		a.expect(0, map[string]string{"down:api/web": "ok 2 of 2 replicas running"})
+		a.docker.setServices(siteWeb)
+		a.expect(monitor.RestartWindow, healthy)
+		a.expect(monitor.DownConfirm, map[string]string{"down:api/web": "critical 0 of 2 replicas running for 2m", "down:site/web": "ok 2 of 2 replicas running"})
+	})
+}
+
+// A service that was deleted while the agent was stopped is down, though nothing says how many replicas it had. A deploy that
+// binds a new one ends that.
+func TestAServiceGoneWhenTheAgentStartsIsDown(t *testing.T) {
+	siteWeb := downService{"shop-site-web", "svc-2", 2, 2}
+	const check, unconfirmed, critical = "down:api/web", "unknown no replicas running, not yet confirmed", "critical no replicas running for 2m"
+	start := func(t *testing.T) *twoApps {
+		t.Helper()
+		a := newTwoApps(t, openIngressStore(t), siteWeb)
+		a.expect(0, map[string]string{check: unconfirmed})
+		a.expect(monitor.DownConfirm, map[string]string{check: critical, "down:site/web": "ok 2 of 2 replicas running"})
+		return a
+	}
+	t.Run("until a deploy binds a new service", func(t *testing.T) {
+		a := start(t)
+		a.docker.setServices(downService{"shop-api-web", "svc-3", 2, 2}, siteWeb)
+		recordBoundRelease(t, a.store, "again", twoAppRelease, []state.Binding{
+			{App: "api", Role: "web", Name: "shop-api-web", ServiceID: "svc-3"}, {App: "site", Role: "web", Name: "shop-site-web", ServiceID: "svc-2"}})
+		a.expect(time.Minute, map[string]string{check: "ok 2 of 2 replicas running"})
+	})
+	t.Run("not while an operation on the app runs", func(t *testing.T) {
+		a := start(t)
+		if _, _, err := a.store.Admit(t.Context(), state.Admission{RequestID: "rm", ActorID: "ops", Kind: "remove", App: "api", PublicRequest: []byte(`{}`)}); err != nil {
+			t.Fatal(err)
+		}
+		a.expect(time.Minute, map[string]string{check: "unknown operation on api running or just ended"})
+		a.expect(monitor.DownConfirm, map[string]string{check: "unknown operation on api running or just ended"})
+	})
+	t.Run("every unit of a per_server role", func(t *testing.T) {
+		a := newTwoApps(t, openIngressStore(t), siteWeb)
+		recordBoundRelease(t, a.store, "units", twoAppRelease, []state.Binding{
+			{App: "api", Role: "web", Name: "shop-api-web", ServiceID: "svc-1", Unit: 1}, {App: "api", Role: "web", Name: "shop-api-web-2", ServiceID: "svc-4", Unit: 2},
+			{App: "site", Role: "web", Name: "shop-site-web", ServiceID: "svc-2"}})
+		a.expect(0, map[string]string{check: unconfirmed})
+		a.expect(monitor.DownConfirm, map[string]string{check: critical})
+	})
+}
+
+// Any other answer than 404 leaves the failed tasks unknown, so the read as a whole fails, as when Docker is unavailable.
+func TestAFailedTaskReadFailsTheInventoryRead(t *testing.T) {
+	// Without a service the list of the apps reads no tasks, so the error is the one of the bound services' own read.
+	a := newTwoApps(t, openIngressStore(t))
+	a.docker.setTasksFail(true)
+	putDownIncident(t, a.store, "down:site/web")
+	a.expect(0, map[string]string{"down:site/web": "unknown Docker inventory unavailable"})
+}
+
+// While a move starts its apps one after another, on the new server or again on the old one, an app whose turn has not come
+// has a binding and no service. It is not judged. An app that is done is, at once.
+func TestAppsWaitingInAMoveAreNotJudged(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		row  state.Handoff
+		kept bool // the agent ran before the move, and saw the app run
+	}{
+		{"arrived on the new server", state.Handoff{Phase: state.HandoffArrived, Side: state.HandoffTarget}, false},
+		{"restoring, and the agent started since", state.Handoff{Phase: state.HandoffRestoring, Side: state.HandoffSource}, false},
+		{"restoring, and the agent kept running", state.Handoff{Phase: state.HandoffRestoring, Side: state.HandoffSource}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			siteWeb := downService{"shop-site-web", "svc-2", 2, 1}
+			a := newTwoApps(t, openIngressStore(t), siteWeb)
+			waiting := "" // An agent that never saw the app has no check for it before its turn.
+			if tc.kept {
+				waiting = "unknown " + waitingForStart
+				a.docker.setServices(downService{"shop-api-web", "svc-1", 2, 2}, downService{"shop-site-web", "svc-2", 2, 2})
+				a.expect(0, map[string]string{"down:api/web": "ok 2 of 2 replicas running"})
+				a.docker.setServices(siteWeb)
+			}
+			setHandoffRow(t, a.store, tc.row)
+			mark := func(app string, done bool) {
+				t.Helper()
+				if err := a.store.SetHandoffAppForTest(t.Context(), state.HandoffApp{Name: app, Done: done, Since: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mark("site", true)
+			mark("api", false)
+			// The restart checks go on as for any role without replicas.
+			a.expect(time.Minute, map[string]string{"restarts:api/web": "unknown watching restarts since agent start"})
+			a.expect(0, map[string]string{"down:api/web": waiting, "down:site/web": "unknown 1 of 2 replicas running, not yet confirmed"})
+			a.expect(monitor.DownConfirm, map[string]string{"down:api/web": waiting, "down:site/web": "critical 1 of 2 replicas running for 2m"})
+
+			// Its turn came, and one replica did not start.
+			a.docker.setServices(downService{"shop-api-web", "svc-1", 2, 1}, siteWeb)
+			mark("api", true)
+			a.expect(time.Second, map[string]string{"down:api/web": "unknown 1 of 2 replicas running, not yet confirmed"})
+			a.expect(monitor.DownConfirm, map[string]string{"down:api/web": "critical 1 of 2 replicas running for 2m"})
+		})
+	}
+}
+
+// The state a new server gets has the open incidents of the old one. That of a role whose app waits stays, unknown, until the app
+// is done, and the running service then ends it.
+func TestAnImageIncidentWaitsForTheStartOfItsApp(t *testing.T) {
+	siteWeb := downService{"shop-site-web", "svc-2", 2, 2}
+	a := newTwoApps(t, openIngressStore(t), siteWeb)
+	putDownIncident(t, a.store, "down:api/web")
+	setHandoffRow(t, a.store, state.Handoff{Phase: state.HandoffArrived, Side: state.HandoffTarget})
+	mark := func(done bool) {
+		t.Helper()
+		if err := a.store.SetHandoffAppForTest(t.Context(), state.HandoffApp{Name: "api", Done: done, Since: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mark(false)
+	a.expect(0, map[string]string{"down:api/web": "unknown " + waitingForStart, "down:site/web": "ok 2 of 2 replicas running"})
+	a.expect(monitor.DownConfirm, map[string]string{"down:api/web": "unknown " + waitingForStart})
+	a.docker.setServices(downService{"shop-api-web", "svc-1", 2, 2}, siteWeb)
+	mark(true)
+	a.expect(time.Second, map[string]string{"down:api/web": "ok 2 of 2 replicas running"})
+}
+
+// The open incident of a Compose service without containers outlasts the wait of its app in a move. When the app is done without a
+// start, the service is down again without a second alert, and recovers once.
+func TestAComposeIncidentOutlastsTheWaitInAMove(t *testing.T) {
+	const check = "down:demo-lab-db/db"
+	for _, tc := range []struct {
+		name    string
+		row     state.Handoff
+		restart bool
+		short   string // what the check says of the service; an agent that restarted does not know the count
+	}{
+		{"arrived on the new server", state.Handoff{Phase: state.HandoffArrived, Side: state.HandoffTarget}, true, "no replicas running"},
+		{"restoring, and the agent restarted", state.Handoff{Phase: state.HandoffRestoring, Side: state.HandoffSource}, true, "no replicas running"},
+		{"restoring, and the agent kept running", state.Handoff{Phase: state.HandoffRestoring, Side: state.HandoffSource}, false, "0 of 1 replicas running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openIngressStore(t)
+			synctest.Test(t, func(t *testing.T) {
+				recordRelease(t, s, "gone", `{"project":"demo","network":"demo","apps":{"db":{"kind":"compose","file":"compose.yml"}}}`)
+				db := gapContainer{"demo-lab-db", "db", "running", 0}
+				// A move is for an environment on one server, so the app runs on the agent's.
+				g := newGapServers(t, map[string]gapContainer{"k1": db}, nil)
+				// The monitor may wake at the instant the wait ends: its work is let finish first.
+				advance := func(d time.Duration) {
+					<-time.After(d)
+					synctest.Wait()
+				}
+				r := newGapRun(t, s, g)
+				defer func() { r.stop() }()
+				advance(5 * time.Minute)
+				g.setA("k1", nil)
+				advance(5 * time.Minute)
+				r.expectAlerts("before the move", "critical "+check)
+
+				if tc.restart {
+					r.stop()
+				}
+				mark := func(done bool) {
+					t.Helper()
+					if err := s.SetHandoffAppForTest(t.Context(), state.HandoffApp{Name: "db", Compose: true, Done: done, Since: time.Now()}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				setHandoffRow(t, s, tc.row)
+				mark(false)
+				if tc.restart {
+					r.start()
+				}
+				advance(5 * time.Minute)
+				expectChecks(t, r.rows(), map[string]string{check: "unknown " + waitingForStart})
+				r.expectIncidents("while the app waits", check)
+
+				mark(true)
+				advance(time.Minute)
+				expectChecks(t, r.rows(), map[string]string{check: "unknown " + tc.short + ", not yet confirmed"})
+				// The two minutes count from the first read after that, which is at most a minute later.
+				advance(2 * time.Minute)
+				expectChecks(t, r.rows(), map[string]string{check: "critical " + tc.short + " for 2m"})
+				r.expectAlerts("once the app is done", "critical "+check)
+
+				g.setA("k1", &db)
+				advance(5 * time.Minute)
+				expectChecks(t, r.rows(), map[string]string{check: gapRunning})
+				r.expectAlerts("once it runs again", "critical "+check, "ok "+check)
+			})
+		})
+	}
+}
+
+// An app that waits on a server that cannot be read says that of the server.
+func TestAnUnreadServerIsNamedBeforeTheWait(t *testing.T) {
+	s := openIngressStore(t)
+	synctest.Test(t, func(t *testing.T) {
+		g := newGapServers(t, nil, map[string]gapContainer{"k1": {"demo-lab-db", "db", "running", 0}})
+		w := NewMonitoring(monitoringConfig(""), g.engine, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
+		m, err := manifest.DecodeRelease([]byte(gapManifest), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:demo-lab-db/db": gapRunning})
+		setHandoffRow(t, s, state.Handoff{Phase: state.HandoffRestoring, Side: state.HandoffSource})
+		if err := s.SetHandoffAppForTest(t.Context(), state.HandoffApp{Name: "db", Compose: true, Since: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:demo-lab-db/db": "unknown " + waitingForStart, "restarts:demo-lab-db/db": gapWatching})
+		g.setFault("list")
+		w.readNow.Store(true)
+		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:demo-lab-db/db": gapUnread, "restarts:demo-lab-db/db": gapUnread})
+	})
+}
+
+// A Compose app that waits is named by its project, no app waits in a move whose apps are all done, and a move that cannot be read
+// is an error, as operations that cannot be read are.
+func TestWaitingAppsFollowTheMove(t *testing.T) {
+	s, hide := openHideableStore(t)
+	w := NewMonitoring(monitoringConfig(""), nil, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
+	m := &manifest.Manifest{Project: "shop", Apps: map[string]manifest.App{"api": {Kind: "image"}, "db": {Kind: "compose"}}}
+	api1, db := api.AppRef{Kind: "image", Name: "api"}, api.AppRef{Kind: "compose", Name: "shop-lab-db"}
+	mark := func(app string, done bool) {
+		t.Helper()
+		if err := s.SetHandoffAppForTest(t.Context(), state.HandoffApp{Name: app, Compose: app == "db", Done: done, Since: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(when string, want ...api.AppRef) {
+		t.Helper()
+		waiting, err := w.waitingApps(t.Context(), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(waiting) != len(want) || slices.ContainsFunc(want, func(ref api.AppRef) bool { return waiting[ref] == "" }) {
+			t.Fatalf("%s: waiting %v, want %v", when, waiting, want)
+		}
+	}
+	expect("no move")
+	setHandoffRow(t, s, state.Handoff{Phase: state.HandoffArrived, Side: state.HandoffTarget})
+	mark("api", false)
+	mark("db", false)
+	expect("both wait", api1, db)
+	mark("api", true)
+	expect("db waits", db)
+	mark("db", true)
+	expect("every app is done")
+	setHandoffRow(t, s, state.Handoff{Phase: state.HandoffArrived, Side: state.HandoffTarget, Completion: []byte("sealed"),
+		CompletionAttempt: "00112233445566ff", CompletionFrom: "10.0.0.1:7443", CompletionTo: "10.0.0.2:7443"})
+	expect("the move is complete")
+
+	for _, table := range []string{"handoff", "handoff_apps"} {
+		show := hide(table)
+		if _, err := w.waitingApps(t.Context(), m); err == nil {
+			t.Fatalf("%s cannot be read, and waitingApps gave no error", table)
+		}
+		show()
+	}
+}
+
 // gapContainer is one Compose container of a gapServers server.
 type gapContainer struct {
 	project, service, state string
@@ -419,6 +802,16 @@ func (g *gapServers) setB(id string, c *gapContainer) {
 	delete(g.b, id)
 	if c != nil {
 		g.b[id] = *c
+	}
+}
+
+// setA is setB for the agent's server.
+func (g *gapServers) setA(id string, c *gapContainer) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.a, id)
+	if c != nil {
+		g.a[id] = *c
 	}
 }
 
