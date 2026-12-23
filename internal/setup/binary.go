@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -178,13 +179,49 @@ func (s *Session) source(arch string) (*binarySource, error) {
 		orUnknown(o.Build.OS), orUnknown(o.Build.Arch), arch)
 }
 
+// Exit codes of versionProbeScript that say nothing about the binary, both timeout's own.
+const (
+	versionProbeExpired   = 124 // the binary did not end in time
+	versionProbeUnlimited = 125 // timeout is missing or cannot set the limit
+)
+
+const versionProbeSeconds = 10
+
+// versionProbeScript runs the installed binary with args, which only print a version, and kills it when it does not end.
+// It tries timeout alone first, because the exit code of a missing timeout is also that of a binary that cannot run. After
+// timeout had to kill, its exit code is 137.
+func versionProbeScript(args string) string {
+	limited := fmt.Sprintf("timeout --kill-after=1s %ds ", versionProbeSeconds)
+	return "# read installed version\n" +
+		limited + "true || exit " + strconv.Itoa(versionProbeUnlimited) + "\n" +
+		limited + binPath + " " + args + " </dev/null 2>/dev/null\n" +
+		"code=$?\n" +
+		"[ \"$code\" -ne 137 ] || code=" + strconv.Itoa(versionProbeExpired) + "\n" +
+		"exit \"$code\"\n"
+}
+
+// runVersionProbe runs versionProbeScript. A nil error means that the binary ended by itself; its exit code is in the result.
+func runVersionProbe(ctx context.Context, r Runner, args string) (Result, error) {
+	res, err := r.Run(ctx, versionProbeScript(args), nil)
+	if err != nil {
+		return res, err
+	}
+	switch res.Code {
+	case versionProbeExpired:
+		return res, fmt.Errorf("the installed agent did not answer within %d seconds", versionProbeSeconds)
+	case versionProbeUnlimited:
+		return res, fmt.Errorf("the timeout command does not work on the server: %s", failureText(res))
+	}
+	return res, nil
+}
+
 // serverVersion returns the reported agent version, or an empty string when a completed probe reports none.
-// A runner error is not cached, so a later connection cannot replace a newer agent after a failed probe.
+// A failed probe is not cached and is not "no version", so setup cannot replace a newer agent that it could not ask.
 func (s *Session) serverVersion(ctx context.Context) (string, error) {
 	if s.serverVer != nil {
 		return *s.serverVer, nil
 	}
-	res, err := s.R.Run(ctx, binPath+" version 2>/dev/null", nil)
+	res, err := runVersionProbe(ctx, s.R, "version")
 	if err != nil {
 		return "", fmt.Errorf("reading the agent version: %w", err)
 	}

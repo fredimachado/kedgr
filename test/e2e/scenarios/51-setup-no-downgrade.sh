@@ -66,6 +66,15 @@ out=$("$CLI900" doctor -e "$ENVN" --config "$cfg" 2>&1); code=$?
 expect_code "doctor from the older CLI" 0 "$code" "$out"
 expect_contains "doctor says upgrade this CLI" "$out" "note: the agent runs v9.1.0, this CLI is v9.0.0; upgrade this CLI"
 expect_not_contains "doctor does not recommend setup" "$out" "kedgr setup upgrades the agent"
+unset out
+
+# An installed binary that hangs and ignores TERM ends at the limit. It is not "no version", which would let the older CLI replace it.
+d exec "$server" sh -c 'cd /usr/local/bin && mv kedgr kedgr.held && printf "#!/bin/sh\ntrap \"\" TERM\nexec tail -f /dev/null\n" >kedgr && chmod 755 kedgr' || exit 1
+out=$("$CLI900" setup -e "$ENVN" --project "$PROJECT" --host "ops@$server" --listen "$ip:7710" --manifest-dir "$RUN/no-downgrade-empty" --config "$cfg" --json 2>"$private/hung.stderr"); code=$?
+expect_code "setup stops at a hung agent binary" 1 "$code"
+hung=$(jq -r '.steps[-1] | "\(.step) \(.status): \(.detail)"' <<<"$out")
+expect_eq "check step says the agent did not answer" "check failed: reading the agent version: the installed agent did not answer within 10 seconds" "$hung"
+d exec "$server" sh -c 'cd /usr/local/bin && grep -q "tail -f /dev/null" kedgr && [ ! -e kedgr.new ] && mv -f kedgr.held kedgr' || fail "setup changes no binary" "the hung binary was replaced or a new one staged"
 unset out token
 unset "$token_env"
 finish

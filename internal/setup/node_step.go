@@ -148,12 +148,15 @@ func checkAgentProtocol(ctx context.Context, s *Session) error {
 	if !af.AgentConfig || !af.ServiceActive || af.SwarmState != "active" || !af.SwarmManager {
 		return nil
 	}
-	res, err := ar.Run(ctx, shellQuote(binPath)+" agent node-protocol", nil)
+	res, err := runVersionProbe(ctx, ar, "agent node-protocol")
 	var transport *SSHTransportError
 	if errors.As(err, &transport) {
 		return err
 	}
-	if err != nil || res.Code != 0 {
+	if err != nil {
+		return fmt.Errorf("reading the agent's node protocol: %w", err)
+	}
+	if res.Code != 0 {
 		return errors.New(olderProtocolRefusal)
 	}
 	proto, err := strconv.Atoi(strings.TrimSpace(string(res.Stdout)))

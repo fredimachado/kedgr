@@ -77,7 +77,7 @@ func inputStage(stdin io.Reader) string {
 	return stageParent
 }
 
-// stageFailed is the exit code of a run whose input could not be staged. The setup scripts use no 125, and 255 is ssh's own.
+// stageFailed is the exit code of a run whose input could not be staged. No script that takes input uses 125, and 255 is ssh's own.
 const stageFailed = 125
 
 // stagedCommand is the sh command line the login user's shell runs for a sudo script that takes standard input. sudo's
