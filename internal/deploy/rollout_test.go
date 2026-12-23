@@ -1131,7 +1131,7 @@ func TestSurplusDrained(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := activeTasks(tt.tasks, "s") <= tt.replicas; got != tt.want {
+			if got := listedTasks(tt.tasks, taskMatch{serviceID: "s"}, time.Now()).active <= tt.replicas; got != tt.want {
 				t.Fatalf("active task count within target = %v, want %v", got, tt.want)
 			}
 		})
@@ -1239,7 +1239,7 @@ func TestScaleSettledReadsOneListing(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := &containerHealthFake{byContainer: tt.health}
-			facts := listedTasks(tt.tasks, match)
+			facts := listedTasks(tt.tasks, match, now)
 			facts.ready, facts.next = collectReadyTasks(context.Background(), e, tt.tasks, match, false, tt.uptime, now, nil)
 			ready, drained, next := facts.ready >= tt.replicas, facts.active <= tt.replicas, facts.next
 			if ready != tt.wantReady || drained != tt.wantDrained || !next.Equal(tt.wantNext) {

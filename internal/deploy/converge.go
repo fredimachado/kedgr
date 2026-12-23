@@ -266,19 +266,37 @@ func classifyNative(status engine.UpdateStatus) nativeState {
 	}
 }
 
-// isActiveServiceTask is the shared exact-ID, nonterminal live-task filter used by activeTasks and listedTasks.
-func isActiveServiceTask(t engine.ServiceTask, id string) bool {
-	return id != "" && t.ServiceID == id && !taskEnded(t.State)
+// rejectedStopMargin is the time a manager has to reach the server of a task it rejected, before the grace period starts.
+// Measured on a real Swarm: the container is usually gone about 1.2 s after the grace period.
+const rejectedStopMargin = 5 * time.Second
+
+// isActiveServiceTask is the shared exact-ID filter of tasks whose container may still run.
+func isActiveServiceTask(t engine.ServiceTask, id string, now time.Time) bool {
+	if id == "" || t.ServiceID != id {
+		return false
+	}
+	return !taskEnded(t.State) || (t.State == "rejected" && t.ContainerID != "" && withinStopBound(t, now))
 }
 
-func activeTasks(tasks []engine.ServiceTask, id string) int {
-	active := 0
-	for _, t := range tasks {
-		if isActiveServiceTask(t, id) {
-			active++
-		}
+// withinStopBound reports whether the container of a rejected task may still be stopping. When a server stops meeting a
+// placement constraint, Swarm rejects the running task first and stops its container after that, and never writes the row
+// again. Only time ends the doubt: Docker kills the container when its grace period is over. A missing timestamp, or one
+// further ahead than the bound, proves nothing and must not hold up a drain.
+func withinStopBound(t engine.ServiceTask, now time.Time) bool {
+	bound := stopGracePeriod(t.Spec) + rejectedStopMargin
+	age := now.Sub(t.Timestamp)
+	return -bound <= age && age < bound
+}
+
+// stopGracePeriod is the grace period of a task's own spec, which is not the one of the service's current spec.
+func stopGracePeriod(taskSpec json.RawMessage) time.Duration {
+	var spec struct {
+		ContainerSpec struct{ StopGracePeriod *time.Duration }
 	}
-	return active
+	if json.Unmarshal(taskSpec, &spec) != nil || spec.ContainerSpec.StopGracePeriod == nil {
+		return 10 * time.Second // Swarm's default.
+	}
+	return *spec.ContainerSpec.StopGracePeriod
 }
 
 type pollHealthProvider interface {
@@ -330,7 +348,7 @@ func readRollout(ctx context.Context, e convergenceReader, goal serviceGoal) (ro
 		return snap, errServiceStatusUnavailable
 	}
 	snap.tasks = tasks
-	snap.facts = listedTasks(tasks, goal.candidate)
+	snap.facts = listedTasks(tasks, goal.candidate, snap.started)
 	return snap, nil
 }
 
@@ -475,7 +493,7 @@ func inspectTasks(ctx context.Context, e convergenceReader, goal serviceGoal, sn
 	return nil
 }
 
-func listedTasks(tasks []engine.ServiceTask, match candidate) taskEvidence {
+func listedTasks(tasks []engine.ServiceTask, match candidate, now time.Time) taskEvidence {
 	if match == nil || match.service() == "" {
 		return taskEvidence{presence: presenceUnknown}
 	}
@@ -497,7 +515,7 @@ func listedTasks(tasks []engine.ServiceTask, match candidate) taskEvidence {
 			seenFailed[t.ID] = true
 			facts.failures = append(facts.failures, t.ID)
 		}
-		if isActiveServiceTask(t, id) {
+		if isActiveServiceTask(t, id, now) {
 			facts.active++
 			if !matched {
 				facts.older++
