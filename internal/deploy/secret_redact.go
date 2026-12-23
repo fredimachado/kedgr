@@ -81,43 +81,35 @@ func buildSecretPattern(secret []byte) string {
 
 func writeRunePattern(b *strings.Builder, r rune, raw []byte) {
 	b.WriteString(`(?:`)
-	// Escape alternatives (all start with '\').
-	b.WriteString(`\\(?:`)
-	first := true
-	addAlt := func(alt string) {
-		if !first {
-			b.WriteByte('|')
-		}
-		first = false
-		b.WriteString(alt)
-	}
-	if short, ok := shortEscapeToken(r); ok {
-		addAlt(short)
-	}
-	if r <= 0xFFFF {
-		addAlt("u" + hexFold(fmt.Sprintf("%04x", r)))
-	} else {
-		r1, r2 := utf16.EncodeRune(r)
-		addAlt("u" + hexFold(fmt.Sprintf("%04x", r1)) + `\\u` + hexFold(fmt.Sprintf("%04x", r2)))
-	}
-	addAlt("U" + hexFold(fmt.Sprintf("%08x", r)))
+	forms := runeEscapes(r)
 	if len(raw) == 1 {
-		addAlt("x" + hexFold(fmt.Sprintf("%02x", raw[0])))
-		addAlt(fmt.Sprintf("%03o", raw[0]))
+		forms = append(forms, byteEscapes(raw[0])...)
 	}
-	b.WriteByte(')')
+	writeEscapePattern(b, forms)
 	if len(raw) > 1 {
 		b.WriteByte('|')
 		for _, by := range raw {
-			b.WriteString(`\\(?:x`)
-			b.WriteString(hexFold(fmt.Sprintf("%02x", by)))
-			b.WriteByte('|')
-			fmt.Fprintf(b, "%03o", by)
-			b.WriteByte(')')
+			writeEscapePattern(b, byteEscapes(by))
 		}
 	}
 	b.WriteByte('|')
 	b.WriteString(regexp.QuoteMeta(string(raw)))
+	b.WriteByte(')')
+}
+
+// writeEscapePattern matches any of forms, with hex digits in either case.
+func writeEscapePattern(b *strings.Builder, forms []string) {
+	b.WriteString(`\\(?:`)
+	for i, form := range forms {
+		if i > 0 {
+			b.WriteByte('|')
+		}
+		pattern := regexp.QuoteMeta(form[1:])
+		if len(form) > 2 { // the letter of a short escape such as \f is no hex digit
+			pattern = hexFold(pattern)
+		}
+		b.WriteString(pattern)
+	}
 	b.WriteByte(')')
 }
 
@@ -130,11 +122,7 @@ func buildInvalidUTF8EscapePattern(secret []byte) string {
 		r, size := utf8.DecodeRune(secret[i:])
 		if r == utf8.RuneError && size == 1 {
 			by := secret[i]
-			b.WriteString(`\\(?:x`)
-			b.WriteString(hexFold(fmt.Sprintf("%02x", by)))
-			b.WriteByte('|')
-			fmt.Fprintf(&b, "%03o", by)
-			b.WriteByte(')')
+			writeEscapePattern(&b, byteEscapes(by))
 			i++
 			continue
 		}
@@ -144,33 +132,30 @@ func buildInvalidUTF8EscapePattern(secret []byte) string {
 	return b.String()
 }
 
-func shortEscapeToken(r rune) (string, bool) {
-	switch r {
-	case '"':
-		return `"`, true
-	case '\\':
-		return `\\`, true
-	case '/':
-		return `/`, true
-	case '\'':
-		return `'`, true
-	case '\a':
-		return `a`, true
-	case '\b':
-		return `b`, true
-	case '\f':
-		return `f`, true
-	case '\n':
-		return `n`, true
-	case '\r':
-		return `r`, true
-	case '\t':
-		return `t`, true
-	case '\v':
-		return `v`, true
-	default:
-		return "", false
+// The short escape of shortEscapeRunes[i] is a backslash and shortEscapeTokens[i].
+const (
+	shortEscapeRunes  = "\"\\/'\a\b\f\n\r\t\v"
+	shortEscapeTokens = `"\/'abfnrtv`
+)
+
+// runeEscapes are the JSON and Go escapes of a whole rune, with hex digits in lower case. decodeEscape reads them back.
+func runeEscapes(r rune) []string {
+	var forms []string
+	if i := strings.IndexRune(shortEscapeRunes, r); i >= 0 {
+		forms = append(forms, `\`+shortEscapeTokens[i:i+1])
 	}
+	if r <= 0xFFFF {
+		forms = append(forms, fmt.Sprintf(`\u%04x`, r))
+	} else {
+		r1, r2 := utf16.EncodeRune(r)
+		forms = append(forms, fmt.Sprintf(`\u%04x\u%04x`, r1, r2))
+	}
+	return append(forms, fmt.Sprintf(`\U%08x`, r))
+}
+
+// byteEscapes are the Go escapes of one byte, as runeEscapes.
+func byteEscapes(b byte) []string {
+	return []string{fmt.Sprintf(`\x%02x`, b), fmt.Sprintf(`\%03o`, b)}
 }
 
 func hexFold(lowerHex string) string {
@@ -288,65 +273,110 @@ func matchRuneEscapedAt(data []byte, pos int, r rune, raw []byte) (int, bool) {
 }
 
 func matchEscapeSequence(data []byte, pos int, r rune, raw []byte) (int, bool) {
-	rem := data[pos:]
-	if len(rem) < 2 || rem[0] != '\\' {
-		return 0, false
-	}
-	switch rem[1] {
-	case '"', '\\', '/', '\'', 'a', 'b', 'f', 'n', 'r', 't', 'v':
-		if short, ok := shortEscapeToken(r); ok {
-			if (short == `\\` && rem[1] == '\\') || (len(short) == 1 && rem[1] == short[0]) {
-				return pos + 2, true
-			}
-		}
-	case 'u':
-		if r <= 0xFFFF {
-			if len(rem) >= 6 {
-				if v, err := strconv.ParseUint(string(rem[2:6]), 16, 16); err == nil && rune(v) == r {
-					return pos + 6, true
-				}
-			}
-		} else if len(rem) >= 12 && rem[6] == '\\' && rem[7] == 'u' {
-			r1, r2 := utf16.EncodeRune(r)
-			v1, err1 := strconv.ParseUint(string(rem[2:6]), 16, 16)
-			v2, err2 := strconv.ParseUint(string(rem[8:12]), 16, 16)
-			if err1 == nil && err2 == nil && rune(v1) == r1 && rune(v2) == r2 {
-				return pos + 12, true
-			}
-		}
-	case 'U':
-		if len(rem) >= 10 {
-			if v, err := strconv.ParseUint(string(rem[2:10]), 16, 32); err == nil && rune(v) == r {
-				return pos + 10, true
-			}
-		}
+	if v, isByte, size := decodeEscape(data[pos:]); size > 0 && !isByte {
+		return pos + size, v == r
 	}
 	// Byte-level Go escapes (\xNN or \NNN per UTF-8 byte).
-	cur := pos
 	for _, want := range raw {
-		next, ok := matchByteEscape(data, cur, want)
-		if !ok {
+		v, isByte, size := decodeEscape(data[pos:])
+		if !isByte || byte(v) != want {
 			return 0, false
 		}
-		cur = next
+		pos += size
 	}
-	return cur, true
+	return pos, true
 }
 
-func matchByteEscape(data []byte, pos int, want byte) (int, bool) {
-	rem := data[pos:]
-	if len(rem) < 4 || rem[0] != '\\' {
+// decodeEscape reads the JSON or Go escape at the start of data. It stands for the rune r or, when isByte is set, for the
+// one byte r. size is 0 when there is no escape.
+func decodeEscape(data []byte) (r rune, isByte bool, size int) {
+	if len(data) < 2 || data[0] != '\\' {
+		return 0, false, 0
+	}
+	switch c := data[1]; {
+	case c == 'u':
+		v, ok := escapeDigits(data, 2, 6, 16)
+		if !ok {
+			return 0, false, 0
+		}
+		if !utf16.IsSurrogate(v) {
+			return v, false, 6
+		}
+		if len(data) >= 8 && data[6] == '\\' && data[7] == 'u' {
+			if low, ok := escapeDigits(data, 8, 12, 16); ok {
+				if r := utf16.DecodeRune(v, low); r != utf8.RuneError {
+					return r, false, 12
+				}
+			}
+		}
+	case c == 'U':
+		if v, ok := escapeDigits(data, 2, 10, 16); ok && utf8.ValidRune(v) {
+			return v, false, 10
+		}
+	case c == 'x':
+		if v, ok := escapeDigits(data, 2, 4, 16); ok {
+			return v, true, 4
+		}
+	case c >= '0' && c <= '7':
+		if v, ok := escapeDigits(data, 1, 4, 8); ok && v <= 0xFF {
+			return v, true, 4
+		}
+	default:
+		if i := strings.IndexByte(shortEscapeTokens, c); i >= 0 {
+			return rune(shortEscapeRunes[i]), false, 2
+		}
+	}
+	return 0, false, 0
+}
+
+func escapeDigits(data []byte, start, end, base int) (rune, bool) {
+	if len(data) < end {
 		return 0, false
 	}
-	if rem[1] == 'x' {
-		v, err := strconv.ParseUint(string(rem[2:4]), 16, 8)
-		return pos + 4, err == nil && byte(v) == want
+	v, err := strconv.ParseUint(string(data[start:end]), base, 32)
+	return rune(v), err == nil
+}
+
+// decodeEscapes decodes the start of data until it has limit bytes. The first n of them end at data[ends[n]].
+func decodeEscapes(data []byte, limit int) (decoded []byte, ends []int) {
+	ends = []int{0}
+	for pos := 0; pos < len(data) && len(decoded) < limit; {
+		r, isByte, size := decodeEscape(data[pos:])
+		switch {
+		case size == 0:
+			decoded, size = append(decoded, data[pos]), 1
+		case isByte:
+			decoded = append(decoded, byte(r))
+		default:
+			decoded = utf8.AppendRune(decoded, r)
+		}
+		pos += size
+		for len(ends) <= len(decoded) {
+			ends = append(ends, pos)
+		}
 	}
-	if rem[1] >= '0' && rem[1] <= '7' && rem[2] >= '0' && rem[2] <= '7' && rem[3] >= '0' && rem[3] <= '7' {
-		v, err := strconv.ParseUint(string(rem[1:4]), 8, 8)
-		return pos + 4, err == nil && byte(v) == want
+	return decoded, ends
+}
+
+// isCutEscape reports whether a cut inside an escape of char, one rune or invalid byte, can leave rest. A cut before the
+// escape leaves nothing of what precedes it, so an empty rest always fits. The last byte of a rune can be escaped by itself.
+func isCutEscape(char, rest []byte) bool {
+	forms := byteEscapes(char[len(char)-1])
+	if utf8.Valid(char) {
+		r, _ := utf8.DecodeRune(char)
+		forms = append(forms, runeEscapes(r)...)
 	}
-	return 0, false
+	for _, form := range forms {
+		if len(rest) >= len(form) {
+			continue
+		}
+		r, isByte, size := decodeEscape([]byte(form))
+		gotR, gotIsByte, gotSize := decodeEscape(append([]byte(form[:len(form)-len(rest)]), rest...))
+		if gotR == r && gotIsByte == isByte && gotSize == size {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeSpans(spans []secretSpan) []secretSpan {
