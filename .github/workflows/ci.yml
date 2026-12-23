@@ -421,6 +421,7 @@ jobs:
       # node. Its registry steps push to a throwaway registry that this job starts, labels and removes. The suite labels
       # everything it creates with a random project of its own and removes only that.
       - name: Run the Host contract against Docker
+        id: contract
         env:
           KEDGR_DOCKER_SOCKET: /var/run/docker.sock
         run: |
@@ -442,6 +443,18 @@ jobs:
             sleep 0.1
           done
           go test -count=1 -v -run '^(TestInProcessHostContract|TestRemoteHostContract|TestRemoteHostOneProtocolBehind|TestContractOwnsOnlyItsRunsObjects)$' ./internal/engine
+
+      # A container's logs and inspect output can hold secrets, so neither is printed. The daemon may be stalled, so each
+      # command has its own time limit and a failed one does not hide the next.
+      - name: Show the Docker daemon after a failed Host contract
+        if: failure() && steps.contract.outcome == 'failure'
+        # Explicit Bash enables pipefail, so a journalctl that fails or times out is reported behind the redactor.
+        shell: bash
+        run: |
+          timeout --kill-after=1s 20s docker info || echo "docker info: exit $?"
+          timeout --kill-after=1s 20s docker ps -a || echo "docker ps: exit $?"
+          timeout --kill-after=1s 20s sudo journalctl --unit=docker.service --since -5min --lines=2000 --no-pager 2>&1 |
+            bash test/e2e/redact-journal.sh || echo "journalctl: exit $?"
 
   lint-actions:
     needs: changes
