@@ -240,6 +240,68 @@ func TestDownCheckKeepsTheCountOfAMissingSwarmService(t *testing.T) {
 	expectDown(t, check, Critical, "0 of 2 replicas running for 2m")
 }
 
+// A service deleted while the agent was stopped is gone at the watch's first inventory: the binding names the role, and nothing
+// tells how many replicas it should run.
+func TestDownRoleMissingAtTheFirstInventory(t *testing.T) {
+	ref := api.AppRef{Kind: "image", Name: "api"}
+	gone := []api.App{downRole(ref, "web", nil)}
+	at := func(m int) time.Time { return downT0.Add(time.Duration(m) * time.Minute) }
+	start := func(quiet func(api.AppRef) bool, first []api.App) (*DownWatch, *time.Time, Check) {
+		now := at(0)
+		w := NewDownWatch(func() time.Time { return now })
+		w.Observe(now, first, quiet)
+		return w, &now, w.Check(ref, "web")
+	}
+	t.Run("the service stays gone and comes back", func(t *testing.T) {
+		w, now, check := start(nil, gone)
+		expectDown(t, check, Unknown, "no replicas running, not yet confirmed")
+		*now = at(2)
+		w.Observe(*now, gone, nil)
+		expectDown(t, check, Critical, "no replicas running for 2m")
+		*now = at(3)
+		w.Observe(*now, []api.App{downRole(ref, "web", want(1), replica("t1", "running", "unknown"))}, nil)
+		expectDown(t, check, OK, "1 of 1 replicas running")
+		// The count is known from here on.
+		*now = at(4)
+		w.Observe(*now, gone, nil)
+		expectDown(t, check, Unknown, "0 of 1 replicas running, not yet confirmed")
+	})
+	t.Run("it comes back scaled to zero", func(t *testing.T) {
+		w, now, check := start(nil, gone)
+		*now = at(1)
+		w.Observe(*now, []api.App{downRole(ref, "web", want(0))}, nil)
+		expectDown(t, check, OK, "no replicas wanted")
+	})
+	t.Run("an operation on the app", func(t *testing.T) {
+		quiet := func(r api.AppRef) bool { return r == ref }
+		w, now, check := start(quiet, gone)
+		*now = at(5)
+		w.Observe(*now, gone, quiet)
+		expectDown(t, check, Unknown, "operation on api running or just ended")
+		// The two minutes count from the first inventory after it.
+		*now = at(6)
+		w.Observe(*now, gone, nil)
+		expectDown(t, check, Unknown, "no replicas running, not yet confirmed")
+		*now = at(8)
+		w.Observe(*now, gone, nil)
+		expectDown(t, check, Critical, "no replicas running for 2m")
+	})
+	t.Run("the app is removed", func(t *testing.T) {
+		w, now, check := start(nil, gone)
+		*now = at(2)
+		w.Observe(*now, nil, nil)
+		expectDown(t, check, OK, "no replicas")
+	})
+	t.Run("a global service whose count Docker did not give", func(t *testing.T) {
+		// The service is there, so it is not missing: it may match no server and want no task.
+		global := []api.App{{Ref: ref, Roles: []api.Role{{Name: "web", EveryServer: true}}}}
+		w, now, check := start(nil, global)
+		*now = at(2)
+		w.Observe(*now, global, nil)
+		expectDown(t, check, OK, "no replicas wanted")
+	})
+}
+
 func TestDownCheckIsUnknownWithoutARecentInventory(t *testing.T) {
 	ref := api.AppRef{Kind: "image", Name: "api"}
 	var now time.Time

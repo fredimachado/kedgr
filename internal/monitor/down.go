@@ -24,7 +24,7 @@ type downRecord struct {
 	app       api.AppRef
 	role      string
 	want      int       // replicas the role should run, unless uncounted
-	uncounted bool      // the role was resumed and no inventory has told since how many replicas it should run; it runs none
+	uncounted bool      // the role should run, and no inventory of this watch has told how many replicas; it runs none
 	healthy   int       // replicas that run and are not unhealthy
 	unhealthy int       // replicas that run and are unhealthy
 	exited    bool      // the only replica is an exited container
@@ -129,6 +129,10 @@ func observeRole(now time.Time, app api.AppRef, role api.Role, prev *downRecord,
 	case prev != nil:
 		// A Swarm service that is gone keeps the count it had.
 		rec.want, rec.uncounted = prev.want, prev.uncounted
+	case !role.EveryServer:
+		// Only a role whose bound services are all gone comes without a count. A global service that is there, and whose count
+		// Docker did not give, says that it runs on every server; it may want no task.
+		rec.uncounted = true
 	}
 	for _, r := range replicas {
 		switch {

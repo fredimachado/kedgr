@@ -441,6 +441,43 @@ func TestAMissingServiceLeavesTheOtherAppsJudged(t *testing.T) {
 	})
 }
 
+// A service that was deleted while the agent was stopped is down, though nothing says how many replicas it had. A deploy that
+// binds a new one ends that.
+func TestAServiceGoneWhenTheAgentStartsIsDown(t *testing.T) {
+	siteWeb := downService{"shop-site-web", "svc-2", 2, 2}
+	const check, unconfirmed, critical = "down:api/web", "unknown no replicas running, not yet confirmed", "critical no replicas running for 2m"
+	start := func(t *testing.T) *twoApps {
+		t.Helper()
+		a := newTwoApps(t, openIngressStore(t), siteWeb)
+		a.expect(0, map[string]string{check: unconfirmed})
+		a.expect(monitor.DownConfirm, map[string]string{check: critical, "down:site/web": "ok 2 of 2 replicas running"})
+		return a
+	}
+	t.Run("until a deploy binds a new service", func(t *testing.T) {
+		a := start(t)
+		a.docker.setServices(downService{"shop-api-web", "svc-3", 2, 2}, siteWeb)
+		recordBoundRelease(t, a.store, "again", twoAppRelease, []state.Binding{
+			{App: "api", Role: "web", Name: "shop-api-web", ServiceID: "svc-3"}, {App: "site", Role: "web", Name: "shop-site-web", ServiceID: "svc-2"}})
+		a.expect(time.Minute, map[string]string{check: "ok 2 of 2 replicas running"})
+	})
+	t.Run("not while an operation on the app runs", func(t *testing.T) {
+		a := start(t)
+		if _, _, err := a.store.Admit(t.Context(), state.Admission{RequestID: "rm", ActorID: "ops", Kind: "remove", App: "api", PublicRequest: []byte(`{}`)}); err != nil {
+			t.Fatal(err)
+		}
+		a.expect(time.Minute, map[string]string{check: "unknown operation on api running or just ended"})
+		a.expect(monitor.DownConfirm, map[string]string{check: "unknown operation on api running or just ended"})
+	})
+	t.Run("every unit of a per_server role", func(t *testing.T) {
+		a := newTwoApps(t, openIngressStore(t), siteWeb)
+		recordBoundRelease(t, a.store, "units", twoAppRelease, []state.Binding{
+			{App: "api", Role: "web", Name: "shop-api-web", ServiceID: "svc-1", Unit: 1}, {App: "api", Role: "web", Name: "shop-api-web-2", ServiceID: "svc-4", Unit: 2},
+			{App: "site", Role: "web", Name: "shop-site-web", ServiceID: "svc-2"}})
+		a.expect(0, map[string]string{check: unconfirmed})
+		a.expect(monitor.DownConfirm, map[string]string{check: critical})
+	})
+}
+
 // Any other answer than 404 leaves the failed tasks unknown, so the read as a whole fails, as when Docker is unavailable.
 func TestAFailedTaskReadFailsTheInventoryRead(t *testing.T) {
 	// Without a service the list of the apps reads no tasks, so the error is the one of the bound services' own read.
