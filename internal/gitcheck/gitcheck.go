@@ -43,11 +43,12 @@ func (id Identity) Same(other Identity) bool {
 
 // Capture reads checkout identity without inspecting file status. Call it before reading deploy inputs.
 func Capture(ctx context.Context, dir string) (Identity, error) {
-	if _, err := exec.LookPath("git"); err != nil {
+	git, err := findGit()
+	if err != nil {
 		return Identity{}, nil
 	}
 	id := Identity{GitAvailable: true}
-	co, err := Inspect(ctx, dir, nil)
+	co, err := inspectWith(ctx, git, dir, nil)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -57,7 +58,7 @@ func Capture(ctx context.Context, dir string) (Identity, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
-	gitDir, _, err := run(ctx, dir, "rev-parse", "--absolute-git-dir")
+	gitDir, _, err := run(ctx, git, dir, "rev-parse", "--absolute-git-dir")
 	if err != nil || strings.TrimSpace(gitDir) == "" {
 		return Identity{}, fmt.Errorf("checkout identity unavailable")
 	}
@@ -89,18 +90,39 @@ const gitTimeout = 20 * time.Second
 // compareTimeout bounds a comparison even when it needs many Git operations.
 const compareTimeout = 2 * time.Minute
 
+// waitDelay bounds the wait for a command's output to close, counted from git's exit or the end of its context. A loaded
+// machine can need several seconds to read the last of it.
+const waitDelay = 10 * time.Second
+
+// findGit searches PATH for git. A search can take seconds on a loaded machine, so each exported call searches once,
+// before its deadline starts, and hands the path to every command it runs.
+var findGit = func() (string, error) { return exec.LookPath("git") }
+
+// command prepares a run of git from the path findGit returned.
+func command(ctx context.Context, git string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, git, args...)
+	cmd.WaitDelay = waitDelay
+	return cmd
+}
+
 // notRepository is git's message for a directory outside any repository. Any other failure is an error.
 const notRepository = "not a git repository"
 
 // Inspect asks git about the files a deploy reads, in dir. Files that do not exist are ignored. It never fails because git
 // is missing or dir is not in a work tree; it reports InWorkTree false instead.
 func Inspect(ctx context.Context, dir string, files []string) (Checkout, error) {
-	if _, err := exec.LookPath("git"); err != nil {
+	git, err := findGit()
+	if err != nil {
 		return Checkout{}, nil
 	}
+	return inspectWith(ctx, git, dir, files)
+}
+
+// inspectWith is Inspect with git already found.
+func inspectWith(ctx context.Context, git, dir string, files []string) (Checkout, error) {
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
-	inside, stderr, err := run(ctx, dir, "rev-parse", "--is-inside-work-tree")
+	inside, stderr, err := run(ctx, git, dir, "rev-parse", "--is-inside-work-tree")
 	if err != nil {
 		if strings.Contains(stderr, notRepository) {
 			return Checkout{}, nil
@@ -112,14 +134,14 @@ func Inspect(ctx context.Context, dir string, files []string) (Checkout, error) 
 	}
 	co := Checkout{InWorkTree: true}
 	// A repository without a commit yet has no HEAD: git says so with no output and a failure, which is not an error here.
-	if head, _, err := run(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
+	if head, _, err := run(ctx, git, dir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
 		co.Head = strings.TrimSpace(head)
 	}
 	if len(files) == 0 {
 		return co, nil
 	}
 	// Porcelain paths are relative to the repository root, so the directory's place in it is taken off each one.
-	prefix, _, err := run(ctx, dir, "rev-parse", "--show-prefix")
+	prefix, _, err := run(ctx, git, dir, "rev-parse", "--show-prefix")
 	if err != nil {
 		return Checkout{}, err
 	}
@@ -127,7 +149,7 @@ func Inspect(ctx context.Context, dir string, files []string) (Checkout, error) 
 	for _, f := range files {
 		pathspecs = append(pathspecs, path.Clean(filepath.ToSlash(f)))
 	}
-	status, stderr, err := run(ctx, dir, append([]string{"--literal-pathspecs", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--"}, pathspecs...)...)
+	status, stderr, err := run(ctx, git, dir, append([]string{"--literal-pathspecs", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--"}, pathspecs...)...)
 	if err != nil {
 		return Checkout{}, fmt.Errorf("git status: %s", strings.TrimSpace(stderr))
 	}
@@ -146,19 +168,23 @@ var errJobDrain = errors.New("checkout process cleanup could not be confirmed")
 
 // CompareCaptured reports inputs whose captured contents do not match the given HEAD tree.
 func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile) (changed []string, err error) {
+	git, err := findGit()
+	if err != nil {
+		return nil, fmt.Errorf("checkout prefix unavailable: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, compareTimeout)
 	defer cancel()
-	prefix, _, err := run(ctx, dir, "rev-parse", "--show-prefix")
+	prefix, _, err := run(ctx, git, dir, "rev-parse", "--show-prefix")
 	if err != nil {
 		return nil, fmt.Errorf("checkout prefix unavailable: %w", err)
 	}
 	prefix = strings.TrimRight(prefix, "\r\n")
-	root, _, err := run(ctx, dir, "rev-parse", "--show-toplevel")
+	root, _, err := run(ctx, git, dir, "rev-parse", "--show-toplevel")
 	if err != nil || strings.TrimRight(root, "\r\n") == "" {
 		return nil, fmt.Errorf("checkout root unavailable")
 	}
 	root = strings.TrimRight(root, "\r\n")
-	gitDir, _, err := run(ctx, dir, "rev-parse", "--absolute-git-dir")
+	gitDir, _, err := run(ctx, git, dir, "rev-parse", "--absolute-git-dir")
 	if err != nil || strings.TrimRight(gitDir, "\r\n") == "" {
 		return nil, fmt.Errorf("checkout git directory unavailable")
 	}
@@ -188,14 +214,14 @@ func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile
 	}
 	env := append(environment(), "GIT_INDEX_FILE="+filepath.Join(temp, "index"), "KEDGR_GIT_SOURCE_ROOT="+root)
 	args := []string{"-C", view, "--git-dir=" + gitDir, "--work-tree=" + view, "-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false", "-c", "core.hooksPath=" + hooks}
-	conversionArgs, err := sourceConversionConfig(ctx, root)
+	conversionArgs, err := sourceConversionConfig(ctx, git, root)
 	if err != nil {
 		return nil, err
 	}
 	args = append(args, conversionArgs...)
 	readCtx, cancelRead := context.WithTimeout(ctx, gitTimeout)
-	cmd := exec.CommandContext(readCtx, "git", append(append([]string{}, args...), "read-tree", head)...)
-	cmd.Dir, cmd.Env, cmd.WaitDelay = view, env, time.Second
+	cmd := command(readCtx, git, append(append([]string{}, args...), "read-tree", head)...)
+	cmd.Dir, cmd.Env = view, env
 	diagnostics := &checkoutComparison{}
 	cmd.Stdout, cmd.Stderr = diagnostics, diagnostics
 	readErr := runConversion(readCtx, cmd)
@@ -213,7 +239,7 @@ func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile
 			return nil, fmt.Errorf("invalid checkout input path")
 		}
 		rootName := prefix + name
-		entry, _, err := run(ctx, root, "--literal-pathspecs", "ls-tree", "-z", head, "--", rootName)
+		entry, _, err := run(ctx, git, root, "--literal-pathspecs", "ls-tree", "-z", head, "--", rootName)
 		if err != nil {
 			return nil, fmt.Errorf("checkout tree unavailable: %w", err)
 		}
@@ -239,10 +265,10 @@ func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile
 			changed = append(changed, name)
 			continue
 		}
-		if err := checkoutAttributes(ctx, root, view, head, rootName, attributes); err != nil {
+		if err := checkoutAttributes(ctx, git, root, view, head, rootName, attributes); err != nil {
 			return nil, err
 		}
-		match, err := matchesCheckout(ctx, view, args, env, rootName, meta[2], f.Bytes)
+		match, err := matchesCheckout(ctx, git, view, args, env, rootName, meta[2], f.Bytes)
 		if err != nil {
 			return nil, fmt.Errorf("checkout input conversion unavailable: %w", err)
 		}
@@ -254,12 +280,12 @@ func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile
 }
 
 // sourceConversionConfig keeps relative Git conversion settings rooted at the source checkout.
-func sourceConversionConfig(ctx context.Context, root string) ([]string, error) {
+func sourceConversionConfig(ctx context.Context, git, root string) ([]string, error) {
 	config := func(args ...string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", root, "config", "--null"}, args...)...)
-		cmd.Env, cmd.WaitDelay = environment(), time.Second
+		cmd := command(ctx, git, append([]string{"-C", root, "config", "--null"}, args...)...)
+		cmd.Env = environment()
 		output := &attributeBuffer{}
 		diagnostics := &checkoutComparison{}
 		cmd.Stdout, cmd.Stderr = output, diagnostics
@@ -343,11 +369,11 @@ func configResult(ctx context.Context, err error, output *attributeBuffer, diagn
 
 // checkoutAttributes supplies the HEAD attribute files because older Git does not
 // consult the index for absent worktree attributes when running cat-file.
-func checkoutAttributes(ctx context.Context, root, view, head, name string, done map[string]bool) error {
+func checkoutAttributes(ctx context.Context, git, root, view, head, name string, done map[string]bool) error {
 	for dir := path.Dir(name); ; dir = path.Dir(dir) {
 		attr := path.Join(dir, ".gitattributes")
 		if !done[attr] {
-			entry, _, err := run(ctx, root, "--literal-pathspecs", "ls-tree", "-z", head, "--", attr)
+			entry, _, err := run(ctx, git, root, "--literal-pathspecs", "ls-tree", "-z", head, "--", attr)
 			if err != nil {
 				return fmt.Errorf("checkout attributes unavailable: %w", err)
 			}
@@ -365,8 +391,8 @@ func checkoutAttributes(ctx context.Context, root, view, head, name string, done
 					return fmt.Errorf("unsupported checkout attributes")
 				}
 				attrCtx, cancelAttr := context.WithTimeout(ctx, gitTimeout)
-				cmd := exec.CommandContext(attrCtx, "git", "-C", root, "cat-file", "blob", meta[2])
-				cmd.Env, cmd.WaitDelay = environment(), time.Second
+				cmd := command(attrCtx, git, "-C", root, "cat-file", "blob", meta[2])
+				cmd.Env = environment()
 				output := &attributeBuffer{}
 				diagnostics := &checkoutComparison{}
 				cmd.Stdout, cmd.Stderr = output, diagnostics
@@ -413,12 +439,11 @@ func (b *attributeBuffer) Write(p []byte) (int, error) {
 }
 
 // matchesCheckout compares streamed checkout output without retaining filter output.
-func matchesCheckout(ctx context.Context, view string, args, env []string, name, object string, captured []byte) (bool, error) {
+func matchesCheckout(ctx context.Context, git, view string, args, env []string, name, object string, captured []byte) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", append(append([]string{}, args...), "cat-file", "--filters", "--path="+name, object)...)
+	cmd := command(ctx, git, append(append([]string{}, args...), "cat-file", "--filters", "--path="+name, object)...)
 	cmd.Dir, cmd.Env = view, env
-	cmd.WaitDelay = time.Second
 	output := &checkoutComparison{expected: bytes.Clone(captured)}
 	diagnostics := &checkoutComparison{}
 	cmd.Stdout, cmd.Stderr = output, diagnostics
@@ -477,12 +502,11 @@ func changedPaths(status, prefix string) []string {
 // run runs git in dir and returns its standard output and error output. It runs with a minimal environment: the search path
 // and the home directory, and the variables that keep its output and its locking predictable. GIT_DIR and the like are left
 // out, so git finds the repository of dir and no other.
-func run(ctx context.Context, dir string, args ...string) (stdout, stderr string, err error) {
+func run(ctx context.Context, git, dir string, args ...string) (stdout, stderr string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd := command(ctx, git, append([]string{"-C", dir}, args...)...)
 	cmd.Env = environment()
-	cmd.WaitDelay = time.Second
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	err = cmd.Run()
