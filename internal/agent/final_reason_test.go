@@ -25,6 +25,7 @@ type finalReasonEngine struct {
 	spec      json.RawMessage
 	triggered bool
 	foreign   bool
+	steady    bool // no final inspection fails
 }
 
 func TestOperationReadPreservesMissingHealthcheckAdvice(t *testing.T) {
@@ -60,7 +61,7 @@ func (f *finalReasonEngine) InspectService(ctx context.Context, _ string) (engin
 	if f.spec == nil {
 		return engine.ServiceSnapshot{}, &engine.StatusError{Code: 404}
 	}
-	if !f.triggered {
+	if !f.triggered && !f.steady {
 		op, err := f.store.Active(ctx)
 		if err == nil {
 			intents, err := f.store.Intents(ctx, op.ID)

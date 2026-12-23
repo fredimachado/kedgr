@@ -708,6 +708,8 @@ Cloudflare data is reported as unavailable, without inventing a duration.
 
 The built-in `ingress_access` doctor and monitor check is critical for a
 missing matching application, required policy attachment or connector guard.
+A hostname that was never published, with no recorded route and no tunnel rule
+that may serve it, is not reported.
 Unavailable evidence is unknown; a running operation also makes it unknown,
 but a manual lock does not suspend evaluation. While the monitor holds an
 unresolved critical `ingress_access` finding, `doctor` reports an unknown

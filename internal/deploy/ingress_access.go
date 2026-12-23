@@ -1519,13 +1519,17 @@ type accessHealthEvidence struct {
 }
 
 // AccessHealth reports, sorted by hostname, every confirmed reason a hostname whose protection intent names an Access
-// policy is not protected. The intent decides, not the route, the release or the settings: a failed publication that
-// would have protected a public hostname is reported until a later run protects it, and an ingress apply that made it
-// public removes it from the check. A hostname without a recorded application is reported from state alone; the others
-// read the account's Zero Trust organization, each recorded application and policy by ID, and the tunnel configuration.
-// An error says the check could not finish, with fixed text; the rows confirmed before it are returned with it. An
-// environment without a protected hostname makes no request. While an operation holds the lock it may still be writing,
-// so nothing is judged; a manual lock, which can last for days, does not stop the check.
+// policy is not protected. The intent decides, not the release or the settings: a failed publication that would have
+// protected a public hostname is reported until a later run protects it, and an ingress apply that made it public removes
+// it from the check. A hostname that was never published has nothing to protect and is not reported: it has no route row,
+// and the tunnel configuration has no rule that may serve it. The missing row alone proves nothing, because a run can stop
+// between writing the rule and recording it, and an adopted tunnel can have the operator's own rule.
+//
+// A hostname with a route row but no recorded application is reported from state alone; the others read the account's Zero
+// Trust organization, each recorded application and policy by ID, and the tunnel configuration. An error says the check
+// could not finish, with fixed text; the rows confirmed before it are returned with it. An environment without a protected
+// hostname makes no request. While an operation holds the lock it may still be writing, so nothing is judged; a manual
+// lock, which can last for days, does not stop the check.
 func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 	if c.Store == nil {
 		return nil, errAccessHealthState
@@ -1551,9 +1555,35 @@ func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 	for _, a := range recorded {
 		apps[a.Hostname] = a
 	}
+	routes, err := c.Store.IngressRoutes(ctx, "")
+	if err != nil {
+		return nil, errAccessHealthState
+	}
+	routed := map[string]bool{}
+	for _, r := range routes {
+		routed[r.Hostname] = true
+	}
+	reads := &accessHealthReads{c: c, start: time.Now()}
+	var rules []cloudflare.Rule // nil when not needed, not readable or missing from the answer
+	var configErr error
+	if slices.ContainsFunc(intents, func(i state.AccessIntent) bool { return !routed[i.Hostname] }) {
+		var cfg cloudflare.TunnelConfig
+		cfg, configErr = reads.config(ctx)
+		rules = cfg.Ingress
+	}
 	var out []AccessHealth
 	var remote []state.AccessApplication
+	var unsure error
 	for _, i := range intents {
+		if !routed[i.Hostname] {
+			if rules == nil {
+				unsure = errAccessHealthCF
+				continue
+			}
+			if !mayServe(rules, i.Hostname) {
+				continue
+			}
+		}
 		app, ok := apps[i.Hostname]
 		switch {
 		case !ok:
@@ -1564,14 +1594,16 @@ func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 			remote = append(remote, app)
 		}
 	}
-	if len(remote) == 0 {
-		return out, nil
+	if configErr != nil {
+		return out, configErr
 	}
-	evidence, err := c.accessEvidence(ctx, remote)
+	if len(remote) == 0 {
+		return out, unsure
+	}
+	evidence, err := reads.evidence(ctx, remote)
 	if err != nil {
 		return out, err
 	}
-	var unsure error
 	for _, app := range remote {
 		problems, incomplete := accessProblems(app, evidence)
 		for _, problem := range problems {
@@ -1585,46 +1617,93 @@ func (c *Controller) AccessHealth(ctx context.Context) ([]AccessHealth, error) {
 	return out, unsure
 }
 
-// accessEvidence reads only what AccessHealth compares the recorded applications with: the organization's team name,
-// each distinct recorded application and policy by ID, and the tunnel's configuration. An HTTP 404 on a recorded
-// application or policy ID is stored as nil (confirmed absence); every other read failure aborts the evaluation.
-func (c *Controller) accessEvidence(ctx context.Context, remote []state.AccessApplication) (accessHealthEvidence, error) {
-	start := time.Now()
-	warn := func(step, read string, err error) {
-		attrs := []slog.Attr{slog.String("step", step), slog.Int64("elapsed_ms", time.Since(start).Milliseconds())}
-		if deadline, ok := ctx.Deadline(); ok {
-			attrs = append(attrs, slog.Int64("deadline_ms", time.Until(deadline).Milliseconds()))
+// mayServe reports whether one of rules could send a request for hostname to a service. It errs on the side of yes: every
+// rule of the hostname counts whatever it serves, and so does every wildcard.
+func mayServe(rules []cloudflare.Rule, hostname string) bool {
+	return slices.ContainsFunc(rules, func(r cloudflare.Rule) bool {
+		if r.Hostname == "" {
+			return !strings.HasPrefix(r.Service, "http_status:")
 		}
-		if read != "" {
-			attrs = append(attrs, slog.String("read", read))
-		}
-		switch step {
-		case "client":
-			attrs = append(attrs, slog.String("failure", "secret"))
-		case "team_name":
-			attrs = append(attrs, slog.String("failure", "response"))
-		default:
-			attrs = append(attrs, accessFailureAttributes(err)...)
-		}
-		logctx.From(ctx, c.Log).LogAttrs(ctx, slog.LevelWarn, "Access health check could not read Cloudflare", attrs...)
+		return strings.Contains(r.Hostname, "*") || strings.EqualFold(r.Hostname, hostname)
+	})
+}
+
+// accessHealthReads makes the Cloudflare reads of one AccessHealth evaluation and logs a failed one.
+type accessHealthReads struct {
+	c     *Controller
+	start time.Time
+	st    state.IngressState
+	cf    *cloudflare.Client       // nil until connect succeeds
+	cfg   *cloudflare.TunnelConfig // nil until config succeeds
+}
+
+func (r *accessHealthReads) warn(ctx context.Context, step, read string, err error) {
+	attrs := []slog.Attr{slog.String("step", step), slog.Int64("elapsed_ms", time.Since(r.start).Milliseconds())}
+	if deadline, ok := ctx.Deadline(); ok {
+		attrs = append(attrs, slog.Int64("deadline_ms", time.Until(deadline).Milliseconds()))
 	}
-	st, err := c.Store.Ingress(ctx)
+	if read != "" {
+		attrs = append(attrs, slog.String("read", read))
+	}
+	switch step {
+	case "client":
+		attrs = append(attrs, slog.String("failure", "secret"))
+	case "team_name":
+		attrs = append(attrs, slog.String("failure", "response"))
+	default:
+		attrs = append(attrs, accessFailureAttributes(err)...)
+	}
+	logctx.From(ctx, r.c.Log).LogAttrs(ctx, slog.LevelWarn, "Access health check could not read Cloudflare", attrs...)
+}
+
+func (r *accessHealthReads) connect(ctx context.Context) error {
+	if r.cf != nil {
+		return nil
+	}
+	var err error
+	if r.st, err = r.c.Store.Ingress(ctx); err != nil {
+		return errAccessHealthState
+	}
+	if r.cf, err = r.c.cloudflareClient(ctx, r.st.APITokenSecret); err != nil {
+		r.warn(ctx, "client", "", err)
+		return errAccessHealthCF
+	}
+	return nil
+}
+
+// config returns the tunnel's configuration, read from Cloudflare once.
+func (r *accessHealthReads) config(ctx context.Context) (cloudflare.TunnelConfig, error) {
+	if r.cfg != nil {
+		return *r.cfg, nil
+	}
+	if err := r.connect(ctx); err != nil {
+		return cloudflare.TunnelConfig{}, err
+	}
+	cfg, err := r.cf.GetConfig(ctx, r.st.AccountID, r.st.TunnelID)
 	if err != nil {
-		return accessHealthEvidence{}, errAccessHealthState
+		r.warn(ctx, "tunnel_config", "", err)
+		return cloudflare.TunnelConfig{}, errAccessHealthCF
 	}
-	cf, err := c.cloudflareClient(ctx, st.APITokenSecret)
-	if err != nil {
-		warn("client", "", err)
-		return accessHealthEvidence{}, errAccessHealthCF
+	r.cfg = &cfg
+	return cfg, nil
+}
+
+// evidence reads only what AccessHealth compares the recorded applications with: the organization's team name, each
+// distinct recorded application and policy by ID, and the tunnel's configuration. An HTTP 404 on a recorded application or
+// policy ID is stored as nil (confirmed absence); every other read failure aborts the evaluation.
+func (r *accessHealthReads) evidence(ctx context.Context, remote []state.AccessApplication) (accessHealthEvidence, error) {
+	if err := r.connect(ctx); err != nil {
+		return accessHealthEvidence{}, err
 	}
+	st, cf := r.st, r.cf
 	org, err := cf.Organization(ctx, st.AccountID)
 	if err != nil {
-		warn("inventory", "organization", err)
+		r.warn(ctx, "inventory", "organization", err)
 		return accessHealthEvidence{}, errAccessHealthCF
 	}
 	team, err := org.TeamName()
 	if err != nil {
-		warn("team_name", "", err)
+		r.warn(ctx, "team_name", "", err)
 		return accessHealthEvidence{}, errAccessHealthCF
 	}
 	evidence := accessHealthEvidence{
@@ -1641,7 +1720,7 @@ func (c *Controller) accessEvidence(ctx context.Context, remote []state.AccessAp
 			case notFound(err):
 				evidence.apps[app.AppID] = nil
 			default:
-				warn("inventory", "apps", err)
+				r.warn(ctx, "inventory", "apps", err)
 				return accessHealthEvidence{}, errAccessHealthCF
 			}
 		}
@@ -1653,17 +1732,14 @@ func (c *Controller) accessEvidence(ctx context.Context, remote []state.AccessAp
 			case notFound(err):
 				evidence.policies[app.PolicyID] = nil
 			default:
-				warn("inventory", "policies", err)
+				r.warn(ctx, "inventory", "policies", err)
 				return accessHealthEvidence{}, errAccessHealthCF
 			}
 		}
 	}
-	cfg, err := cf.GetConfig(ctx, st.AccountID, st.TunnelID)
-	if err != nil {
-		warn("tunnel_config", "", err)
-		return accessHealthEvidence{}, errAccessHealthCF
+	if evidence.cfg, err = r.config(ctx); err != nil {
+		return accessHealthEvidence{}, err
 	}
-	evidence.cfg = cfg
 	return evidence, nil
 }
 

@@ -3,11 +3,13 @@ package agent
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -54,6 +56,11 @@ const accessTestAccount = "acct"
 
 var accessTestScope = scope.ID{Project: "demo", Environment: "lab"}
 
+const (
+	accessHealthy     = "every published protected hostname has its Access application, policy and connector guard"
+	accessUnavailable = "Cloudflare Access unavailable"
+)
+
 // accessFixture is the lab environment of demo with managed ingress, an Access family policy and a protected application
 // and connector guard for each protected hostname, in a fake Cloudflare account the agent reaches in memory. The account
 // also holds an unmarked application of other.example.com, created first, which the environment does not manage.
@@ -62,6 +69,7 @@ var accessTestScope = scope.ID{Project: "demo", Environment: "lab"}
 type accessFixture struct {
 	t              *testing.T
 	s              *state.Store
+	dir            string // the state directory
 	cf             *cftest.Fake
 	api            *cloudflare.Client
 	ctrl           *deploy.Controller
@@ -85,7 +93,11 @@ type answerEdit struct{ path, member, value string }
 func newAccessFixture(t *testing.T, protected ...string) *accessFixture {
 	t.Helper()
 	ctx := context.Background()
-	f := &accessFixture{t: t, s: openIngressStore(t), cf: cftest.New(ingressTestCFToken, accessTestAccount), apps: map[string]cloudflare.AccessApp{}}
+	f := &accessFixture{t: t, cf: cftest.New(ingressTestCFToken, accessTestAccount), apps: map[string]cloudflare.AccessApp{}}
+	f.s = openIngressStoreWithOpener(t, func(dir, key, environment string) (*state.Store, error) {
+		f.dir = dir
+		return state.OpenForTest(dir, key, environment)
+	})
 	if err := f.s.PutSecret(ctx, state.Actor{ID: "admin"}, state.SecretInfo{Name: "CF_TOKEN"}, []byte(ingressTestCFToken)); err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +136,9 @@ func newAccessFixture(t *testing.T, protected ...string) *accessFixture {
 			return err
 		}
 		if err := f.s.SetAccessIntents(ctx, opID, intents); err != nil {
+			return err
+		}
+		if err := f.route(opID, "pub.example.com"); err != nil {
 			return err
 		}
 		if len(protected) == 0 {
@@ -232,14 +247,32 @@ func (f *accessFixture) app(host, name, policyID string) cloudflare.AccessApp {
 	return a
 }
 
-// protect creates host's application under the family policy and records it, as a publication does.
+// route records host's route, as the publication of its rule does.
+func (f *accessFixture) route(opID, host string) error {
+	return f.s.SetIngressRoute(context.Background(), opID, state.IngressRoute{Hostname: host, App: strings.TrimSuffix(host, ".example.com"), Role: "web", Service: "http://demo-lab-web:8080", RouteCreated: true})
+}
+
+// intend records that hosts are meant to be protected by the family policy, as a run does before it publishes them.
+func (f *accessFixture) intend(hosts ...string) {
+	f.t.Helper()
+	var intents []state.AccessIntent
+	for _, host := range hosts {
+		intents = append(intents, state.AccessIntent{Hostname: host, App: strings.TrimSuffix(host, ".example.com"), Role: "web", Policy: "family"})
+	}
+	f.locked(func(opID string) error { return f.s.SetAccessIntents(context.Background(), opID, intents) })
+}
+
+// protect creates host's application under the family policy and records it and the route, as a publication does.
 func (f *accessFixture) protect(host string) {
 	f.t.Helper()
 	a := f.app(host, cloudflare.AccessName(accessTestScope, "app", host), f.family.ID)
 	f.apps[host] = a
 	f.locked(func(opID string) error {
-		return f.s.SetAccessApplication(context.Background(), opID, state.AccessApplication{Hostname: host, App: strings.TrimSuffix(host, ".example.com"), Role: "web",
-			AccountID: accessTestAccount, AppID: a.ID, Policy: "family", PolicyID: f.family.ID, Audience: a.AUD, TeamName: "fixture", Session: "168h", Created: true})
+		if err := f.s.SetAccessApplication(context.Background(), opID, state.AccessApplication{Hostname: host, App: strings.TrimSuffix(host, ".example.com"), Role: "web",
+			AccountID: accessTestAccount, AppID: a.ID, Policy: "family", PolicyID: f.family.ID, Audience: a.AUD, TeamName: "fixture", Session: "168h", Created: true}); err != nil {
+			return err
+		}
+		return f.route(opID, host)
 	})
 }
 
@@ -331,7 +364,6 @@ func (f *accessFixture) storedAccess() (state.CheckState, bool) {
 }
 
 func TestDoctorAccessProtection(t *testing.T) {
-	const healthy = "every protected hostname has its Access application, policy and connector guard"
 	critical := func(detail string) api.Check {
 		return api.Check{Name: "ingress_access", Critical: true, Detail: detail}
 	}
@@ -342,7 +374,7 @@ func TestDoctorAccessProtection(t *testing.T) {
 		want  api.Check
 		check func(t *testing.T, f *accessFixture)
 	}{
-		{"healthy", func(*accessFixture) {}, api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: healthy}, nil},
+		{"healthy", func(*accessFixture) {}, api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: accessHealthy}, nil},
 		{"application deleted", func(f *accessFixture) { f.cf.DeleteAccessApp(f.apps["api.example.com"].ID) }, critical("api.example.com: no Access application"), func(t *testing.T, f *accessFixture) {
 			f.accessMu.Lock()
 			paths := slices.Clone(f.accessPaths)
@@ -395,7 +427,7 @@ func TestDoctorAccessProtection(t *testing.T) {
 			f.locked(func(opID string) error {
 				return f.s.SetAccessApplication(ctx, opID, row)
 			})
-		}, api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: healthy}, nil},
+		}, api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: accessHealthy}, nil},
 		{"guard of another team", func(f *accessFixture) {
 			f.setRules([]map[string]any{
 				{"hostname": "api.example.com", "service": "http://demo-lab-web:8080",
@@ -436,11 +468,32 @@ func TestDoctorAccessProtection(t *testing.T) {
 		{"tunnel configuration unavailable", func(f *accessFixture) {
 			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/cfd_tunnel/"+f.tunnel+"/configurations", http.StatusInternalServerError)
 		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}, nil},
+		{"route without its rule beside an unpublished hostname", func(f *accessFixture) {
+			f.intend("new.example.com")
+			f.setRules([]map[string]any{{"hostname": "web.example.com", "service": "http://demo-lab-web:8080",
+				"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "fixture", "audTag": []string{f.apps["web.example.com"].AUD}}}}})
+		}, critical("api.example.com: no connector guard"), nil},
+		{"rule without a guard or a route", func(f *accessFixture) {
+			f.locked(func(opID string) error { return f.s.DeleteIngressRoute(ctx, opID, "api.example.com") })
+			f.setRules([]map[string]any{{"hostname": "api.example.com", "service": "http://demo-lab-web:8080"},
+				{"hostname": "web.example.com", "service": "http://demo-lab-web:8080",
+					"originRequest": map[string]any{"access": map[string]any{"required": true, "teamName": "fixture", "audTag": []string{f.apps["web.example.com"].AUD}}}}})
+		}, critical("api.example.com: no connector guard"), nil},
+		{"unpublished hostname", func(f *accessFixture) { f.intend("new.example.com") },
+			api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: accessHealthy}, nil},
 		{"unpublished hostname while the API is unavailable", func(f *accessFixture) {
-			f.locked(func(opID string) error {
-				return f.s.SetAccessIntents(ctx, opID, []state.AccessIntent{{Hostname: "new.example.com", App: "new", Role: "web", Policy: "family"}})
-			})
+			f.intend("new.example.com")
 			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/", http.StatusInternalServerError)
+		}, api.Check{Name: "ingress_access", Detail: accessUnavailable}, nil},
+		{"application deleted beside an unproven hostname", func(f *accessFixture) {
+			f.intend("new.example.com")
+			f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
+			f.edit = f.configEdit("result.config.ingress", "")
+		}, critical("api.example.com: no Access application"), nil},
+		{"published hostname without an application while Cloudflare is unavailable", func(f *accessFixture) {
+			f.intend("new.example.com", "unpublished.example.com")
+			f.locked(func(opID string) error { return f.route(opID, "new.example.com") })
+			f.cf.FailRequests("GET", "/", http.StatusInternalServerError)
 		}, critical("new.example.com: no Access application"), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -576,6 +629,48 @@ func TestAccessHealthReadsRecordedObjectsOnly(t *testing.T) {
 		}
 	})
 
+	t.Run("unpublished host", func(t *testing.T) {
+		f := newAccessFixture(t)
+		f.intend("new.example.com", "new2.example.com")
+		recorded := recordRequests(f)
+
+		rows, err := f.ctrl.AccessHealth(t.Context())
+		assertRequests(t, recorded(), []string{"GET " + accountPrefix + "/cfd_tunnel/" + f.tunnel + "/configurations"})
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("health = %+v (%v), want healthy", rows, err)
+		}
+	})
+
+	t.Run("published and unpublished host", func(t *testing.T) {
+		f := newAccessFixture(t, "api.example.com")
+		f.intend("new.example.com")
+		recorded := recordRequests(f)
+
+		rows, err := f.ctrl.AccessHealth(t.Context())
+		want := []string{
+			"GET " + accountPrefix + "/access/organizations",
+			"GET " + accountPrefix + "/access/apps/" + f.apps["api.example.com"].ID,
+			"GET " + accountPrefix + "/access/policies/" + f.family.ID,
+			"GET " + accountPrefix + "/cfd_tunnel/" + f.tunnel + "/configurations",
+		}
+		assertRequests(t, recorded(), want)
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("health = %+v (%v), want healthy", rows, err)
+		}
+	})
+
+	t.Run("published host without an application", func(t *testing.T) {
+		f := newAccessFixture(t)
+		f.intend("pub.example.com")
+		recorded := recordRequests(f)
+
+		rows, err := f.ctrl.AccessHealth(t.Context())
+		assertRequests(t, recorded(), nil)
+		if want := []deploy.AccessHealth{{Hostname: "pub.example.com", Problem: "no Access application"}}; err != nil || !reflect.DeepEqual(rows, want) {
+			t.Fatalf("health = %+v (%v), want %+v", rows, err, want)
+		}
+	})
+
 	t.Run("shared missing policy", func(t *testing.T) {
 		ctx := t.Context()
 		f := newAccessFixture(t, "api.example.com", "web.example.com")
@@ -645,6 +740,174 @@ func TestAccessHealthReadsRecordedObjectsOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDoctorAccessWithoutARoute checks a hostname meant to be protected that has no route row. Only a tunnel configuration
+// that cannot serve it proves that nothing was published, and nothing else is judged while that is unknown.
+func TestDoctorAccessWithoutARoute(t *testing.T) {
+	const host, service = "new.example.com", "http://demo-lab-web:8080"
+	ok := api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: accessHealthy}
+	critical := api.Check{Name: "ingress_access", Critical: true, Detail: host + ": no Access application"}
+	unknown := api.Check{Name: "ingress_access", Detail: accessUnavailable}
+	rules := func(rules string) func(*accessFixture) {
+		return func(f *accessFixture) { f.cf.SetConfig(f.tunnel, json.RawMessage(`{"ingress":[`+rules+`]}`)) }
+	}
+	const refuse = `{"service":"http_status:404"}`
+	for _, tc := range []struct {
+		name  string
+		alter func(*accessFixture)
+		want  api.Check
+	}{
+		{"rules of other hostnames", func(*accessFixture) {}, ok},
+		{"catch-all with another status", rules(`{"service":"http_status:503"}`), ok},
+		{"rule of the hostname", rules(`{"hostname":"` + host + `","service":"` + service + `"},` + refuse), critical},
+		{"rule of the hostname in capitals", rules(`{"hostname":"NEW.example.com","service":"` + service + `"},` + refuse), critical},
+		{"rule of a path of the hostname", rules(`{"hostname":"` + host + `","path":"/admin","service":"` + service + `"},` + refuse), critical},
+		{"wildcard rule", rules(`{"hostname":"*.example.com","service":"` + service + `"},` + refuse), critical},
+		{"wildcard for every hostname", rules(`{"hostname":"*","service":"` + service + `"},` + refuse), critical},
+		{"catch-all that serves", rules(`{"service":"` + service + `"}`), critical},
+		{"path rule without a hostname", rules(`{"path":"/admin","service":"` + service + `"},` + refuse), critical},
+		{"configuration unavailable", func(f *accessFixture) {
+			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/cfd_tunnel/"+f.tunnel+"/configurations", http.StatusInternalServerError)
+		}, unknown},
+		{"rule list missing", func(f *accessFixture) { f.edit = f.configEdit("result.config.ingress", "") }, unknown},
+		{"configuration never written", func(f *accessFixture) { f.edit = f.configEdit("result.config", "null") }, unknown},
+		{"rule list missing and the recorded application gone", func(f *accessFixture) {
+			f.protect(host)
+			f.locked(func(opID string) error { return f.s.DeleteIngressRoute(context.Background(), opID, host) })
+			f.cf.DeleteAccessApp(f.apps[host].ID)
+			f.edit = f.configEdit("result.config.ingress", "")
+		}, unknown},
+		{"token secret gone", func(f *accessFixture) {
+			if err := f.s.DeleteSecret(context.Background(), state.Actor{ID: "admin"}, "CF_TOKEN"); err != nil {
+				t.Fatal(err)
+			}
+		}, unknown},
+		{"routes unreadable", func(f *accessFixture) {
+			db, err := sql.Open("sqlite", filepath.Join(f.dir, "state.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.ExecContext(context.Background(), "DROP TABLE ingress_routes"); err != nil {
+				t.Fatal(err)
+			}
+		}, api.Check{Name: "ingress_access", Detail: "state unavailable"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAccessFixture(t)
+			f.intend(host)
+			tc.alter(f)
+			if got, present := f.doctorCheck(); !present || got != tc.want {
+				t.Fatalf("ingress_access %+v (present %v), want %+v", got, present, tc.want)
+			}
+		})
+	}
+}
+
+// TestFailedFirstProtectedApplyDoesNotAlert fails the first ingress apply that protects two hostnames after it recorded
+// their intents. Nothing was published, so neither the doctor nor the monitor reports them, and the apply that succeeds
+// afterwards is healthy. A tunnel that was never configured has no rule list, which proves nothing: that check is unknown.
+func TestFailedFirstProtectedApplyDoesNotAlert(t *testing.T) {
+	const tunnels = "/accounts/" + accessTestAccount + "/cfd_tunnel/"
+	unpublished := api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: accessHealthy}
+	for _, tc := range []struct {
+		name     string
+		fail     func(f *accessFixture)
+		rollout  bool // whether the connector rollout succeeds
+		recorded int  // the applications the failed run recorded
+		want     api.Check
+	}{
+		{"tunnel token", func(f *accessFixture) {
+			f.cf.FailRequests("GET", tunnels+f.tunnel+"/token", http.StatusInternalServerError)
+		}, true, 0, unpublished},
+		{"connector rollout", func(*accessFixture) {}, false, 0, unpublished},
+		{"tunnel configuration", func(f *accessFixture) { f.cf.FailRequests("PUT", tunnels, http.StatusInternalServerError) }, true, 2, unpublished},
+		{"token of a new tunnel", func(f *accessFixture) {
+			f.cf.DeleteTunnel(f.tunnel)
+			f.cf.FailRequests("GET", tunnels, http.StatusInternalServerError)
+		}, true, 0, api.Check{Name: "ingress_access", Detail: accessUnavailable}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				f := newAccessFixture(t)
+				f.cf.AddZone("example.com")
+				m := accessApprovalManifest(t, `"a@example.com"`, "api.example.com")
+				for _, app := range []string{"api", "web"} {
+					recordAppRelease(t, f.s, "seed", app, `{"project":"demo","network":"overlay","apps":{"`+app+`":{"kind":"image","image":"ghcr.io/acme/`+app+`","roles":{"web":{"port":8080}}}}}`)
+				}
+				apply := func(id string, rollout bool) string {
+					docker := &finalReasonEngine{store: f.s, steady: rollout}
+					f.ctrl.Engine, f.ctrl.Hosts = docker, hostOf(docker)
+					op, _, err := f.ctrl.Admit(ctx, deploy.Actor{ID: "admin", Admin: true}, deploy.Request{DeployRequest: api.DeployRequest{RequestID: id, Kind: "ingress", Manifest: m}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = f.ctrl.Drain(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if op, err = f.s.Operation(ctx, op.ID); err != nil {
+						t.Fatal(err)
+					}
+					t.Logf("%s: %s %s", id, op.State, op.Err)
+					return op.State
+				}
+				tc.fail(f)
+				if got := apply("first", tc.rollout); got != "failed" {
+					t.Fatalf("first apply %s, want failed", got)
+				}
+				f.cf.ClearFailures()
+				intents, err := f.s.AccessIntents(ctx, "")
+				if err != nil || !slices.ContainsFunc(intents, func(i state.AccessIntent) bool { return i.Hostname == "api.example.com" && i.Policy == "family" }) {
+					t.Fatalf("intents after the failure %+v: %v", intents, err)
+				}
+				if apps, err := f.s.AccessApplications(ctx, ""); err != nil || len(apps) != tc.recorded {
+					t.Fatalf("applications after the failure %+v: %v, want %d", apps, err, tc.recorded)
+				}
+				if got, ok := f.doctorCheck(); !ok || got != tc.want {
+					t.Errorf("doctor after the failure %+v (present %v), want %+v", got, ok, tc.want)
+				}
+				if alerts := f.evaluate(); len(alerts) != 0 {
+					t.Errorf("alerts after the failure %+v", alerts)
+				}
+				if got := apply("second", true); got != "succeeded" {
+					t.Fatalf("second apply %s, want succeeded", got)
+				}
+				if got, ok := f.doctorCheck(); !ok || got != unpublished {
+					t.Errorf("doctor after the repair %+v (present %v)", got, ok)
+				}
+				if alerts := f.evaluate(); len(alerts) != 0 {
+					t.Errorf("alerts after the repair %+v", alerts)
+				}
+			})
+		})
+	}
+}
+
+// TestUnprovenPublicationKeepsTheIncident makes the tunnel configuration unavailable after a hostname without a route row
+// was found published. The unknown answer must not close the incident; the proof that nothing serves the hostname does.
+func TestUnprovenPublicationKeepsTheIncident(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAccessFixture(t)
+		f.intend("new.example.com")
+		f.setRules([]map[string]any{{"hostname": "new.example.com", "service": "http://demo-lab-web:8080"}})
+		if alerts := f.evaluate(); len(alerts) != 1 || alerts[0].State != monitor.Critical || alerts[0].Detail != "new.example.com: no Access application" {
+			t.Fatalf("alerts while the hostname is served %+v", alerts)
+		}
+		f.cf.FailRequests("GET", "/", http.StatusInternalServerError)
+		if alerts := f.evaluate(); len(alerts) != 0 {
+			t.Fatalf("alerts while Cloudflare is unavailable %+v", alerts)
+		}
+		if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.Incident.State != monitor.Critical {
+			t.Fatalf("stored state while Cloudflare is unavailable %+v (present %v)", stored, ok)
+		}
+		f.cf.ClearFailures()
+		f.setRules(nil)
+		if alerts := f.evaluate(); len(alerts) != 1 || alerts[0].State != monitor.OK {
+			t.Fatalf("alerts after the rule is gone %+v", alerts)
+		}
+	})
 }
 
 // TestFailedPublicToProtectedTransitionStaysCritical starts an agent on the state a failed protection of a public hostname
@@ -901,7 +1164,6 @@ func TestAccessHealthUnderLocks(t *testing.T) {
 
 func TestAccessDoctorKeepsMonitorFailure(t *testing.T) {
 	const (
-		healthy    = "every protected hostname has its Access application, policy and connector guard"
 		missing    = "api.example.com: no Access application"
 		unresolved = "Cloudflare Access unavailable. The monitor has an unresolved critical Access incident. Earlier details are unavailable."
 	)
@@ -1000,7 +1262,7 @@ func TestAccessDoctorKeepsMonitorFailure(t *testing.T) {
 			f.protect("api.example.com")
 			f.writeGuards()
 			got, ok := f.doctorCheck()
-			wantOK := api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: healthy}
+			wantOK := api.Check{Name: "ingress_access", OK: true, Critical: true, Detail: accessHealthy}
 			if !ok || got != wantOK {
 				t.Fatalf("doctor after repair before monitor %+v (present %v), want %+v", got, ok, wantOK)
 			}
