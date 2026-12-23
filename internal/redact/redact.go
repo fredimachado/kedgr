@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,7 +35,7 @@ type entry struct {
 // each merged span with the caller's marker in a single pass.
 //
 // BenchmarkSecretMatcher64KiB in internal/deploy (20 secrets of 32 bytes over 64 KiB JSON log with backslashes,
-// i9-12900K, windows/amd64): ~30.5 ms/op, 201771 B/op, 13 allocs/op.
+// i9-12900K, windows/amd64): ~0.51 ms/op, 227907 B/op, 3903 allocs/op.
 type Matcher struct {
 	entries []entry
 }
@@ -184,6 +185,10 @@ func (m *Matcher) Spans(data []byte) []Span {
 		return nil
 	}
 	hasBackslash := bytes.IndexByte(data, '\\') >= 0
+	var escaped [256]bool
+	if hasBackslash {
+		escaped = escapedBytes(data)
+	}
 	var spans []Span
 	for _, entry := range m.entries {
 		if len(entry.raw) > len(data) {
@@ -192,6 +197,9 @@ func (m *Matcher) Spans(data []byte) []Span {
 		spans = appendLiteralSpans(spans, data, entry.raw)
 		switch {
 		case !hasBackslash:
+		// Without an escape of one of its runes, a secret is there only literally. The regexps read an invalid byte as U+FFFD.
+		case !bytes.ContainsRune(entry.raw, utf8.RuneError) &&
+			!slices.ContainsFunc(entry.raw, func(b byte) bool { return escaped[b] }):
 		case entry.re != nil:
 			spans = appendPatternSpans(spans, data, entry.re, entry.raw)
 		case entry.escapedRe != nil:
@@ -201,6 +209,21 @@ func (m *Matcher) Spans(data []byte) []Span {
 		}
 	}
 	return mergeSpans(spans)
+}
+
+// escapedBytes is the set of the first bytes of what the escapes in data stand for.
+func escapedBytes(data []byte) (set [256]bool) {
+	for i, b := range data {
+		if b != '\\' {
+			continue
+		}
+		if r, isByte, size := decodeEscape(data[i:]); isByte {
+			set[byte(r)] = true
+		} else if size > 0 {
+			set[utf8.AppendRune(nil, r)[0]] = true
+		}
+	}
+	return set
 }
 
 func appendLiteralSpans(spans []Span, data, needle []byte) []Span {
@@ -365,22 +388,39 @@ func decodeEscapes(data []byte, limit int) (decoded []byte, ends []int) {
 // isCutEscape reports whether a cut inside an escape of char, one rune or invalid byte, can leave rest. A cut before the
 // escape leaves nothing of what precedes it, so an empty rest always fits. The last byte of a rune can be escaped by itself.
 func isCutEscape(char, rest []byte) bool {
-	forms := byteEscapes(char[len(char)-1])
-	if utf8.Valid(char) {
-		r, _ := utf8.DecodeRune(char)
-		forms = append(forms, runeEscapes(r)...)
-	}
-	for _, form := range forms {
-		if len(rest) >= len(form) {
-			continue
-		}
-		r, isByte, size := decodeEscape([]byte(form))
-		gotR, gotIsByte, gotSize := decodeEscape(append([]byte(form[:len(form)-len(rest)]), rest...))
-		if gotR == r && gotIsByte == isByte && gotSize == size {
+	for _, form := range charEscapes(char, char[len(char)-1]) {
+		if len(rest) < len(form) && sameEscape(form, form[:len(form)-len(rest)]+string(rest)) {
 			return true
 		}
 	}
 	return false
+}
+
+// isEscapeStart reports whether a cut inside an escape of char, one rune or byte, can leave start before it. The first byte
+// of a rune can be escaped by itself.
+func isEscapeStart(char, start []byte) bool {
+	for _, form := range charEscapes(char, char[0]) {
+		if len(start) < len(form) && sameEscape(form, string(start)+form[len(start):]) {
+			return true
+		}
+	}
+	return false
+}
+
+// charEscapes are the escapes of char, one rune or invalid byte, and of b, one of its bytes.
+func charEscapes(char []byte, b byte) []string {
+	forms := byteEscapes(b)
+	if utf8.Valid(char) {
+		r, _ := utf8.DecodeRune(char)
+		forms = append(forms, runeEscapes(r)...)
+	}
+	return forms
+}
+
+func sameEscape(a, b string) bool {
+	r, isByte, size := decodeEscape([]byte(a))
+	gotR, gotIsByte, gotSize := decodeEscape([]byte(b))
+	return gotR == r && gotIsByte == isByte && gotSize == size
 }
 
 func mergeSpans(spans []Span) []Span {
@@ -409,7 +449,19 @@ func mergeSpans(spans []Span) []Span {
 
 // Replace returns data with marker in place of each span.
 func (m *Matcher) Replace(data []byte, marker string) []byte {
+	return replaceSpans(data, m.Spans(data), marker)
+}
+
+// ReplaceCut is Replace for data whose end was cut off, so it can end inside a secret or inside an escape of one.
+func (m *Matcher) ReplaceCut(data []byte, marker string) []byte {
 	spans := m.Spans(data)
+	if start := m.cutEnd(data); start < len(data) {
+		spans = mergeSpans(append(spans, Span{Start: start, End: len(data)}))
+	}
+	return replaceSpans(data, spans, marker)
+}
+
+func replaceSpans(data []byte, spans []Span, marker string) []byte {
 	if len(spans) == 0 {
 		return data
 	}
@@ -463,6 +515,63 @@ func (m *Matcher) CutStart(data []byte) int {
 		}
 	}
 	return furthest
+}
+
+// cutEnd returns the start of the longest beginning of a secret that data ends with, literal or in any escaped form, or
+// len(data). It mirrors CutStart for data whose end was cut off.
+func (m *Matcher) cutEnd(data []byte) int {
+	start := len(data)
+	for _, e := range m.entries {
+		for i := max(0, len(data)-maxEscapeBytes*len(e.raw)); i < start; i++ {
+			if data[i] != e.raw[0] && data[i] != '\\' {
+				continue
+			}
+			if isSecretStart(data[i:], e.raw) && !endsBackslashEscape(data, i) || isLiteralStart(data[i:], e.raw) {
+				start = i
+			}
+		}
+	}
+	return start
+}
+
+func isLiteralStart(data, secret []byte) bool {
+	return len(data) < len(secret) && bytes.HasPrefix(secret, data)
+}
+
+// isSecretStart reports whether data, read with its escapes, is a proper beginning of secret. The last escape can be cut.
+func isSecretStart(data, secret []byte) bool {
+	for len(data) > 0 && len(secret) > 0 {
+		r, isByte, size := decodeEscape(data)
+		text := data[:1]
+		switch {
+		case size == 0:
+			if data[0] == '\\' && len(data) < maxEscapeBytes {
+				_, n := utf8.DecodeRune(secret)
+				if isEscapeStart(secret[:n], data) {
+					return true
+				}
+			}
+			size = 1
+		case isByte:
+			text = []byte{byte(r)}
+		default:
+			text = utf8.AppendRune(nil, r)
+		}
+		if !bytes.HasPrefix(secret, text) {
+			return false
+		}
+		data, secret = data[size:], secret[len(text):]
+	}
+	return len(secret) > 0
+}
+
+// endsBackslashEscape reports whether the backslash at data[i] begins no whole escape and comes after an odd number of
+// others. It then ends the escape of a backslash, as in a path cut after "C:\\", and not a cut escape of a secret.
+func endsBackslashEscape(data []byte, i int) bool {
+	if _, _, size := decodeEscape(data[i:]); data[i] != '\\' || size > 0 {
+		return false
+	}
+	return (i-len(bytes.TrimRight(data[:i], `\`)))%2 == 1
 }
 
 // suffixAfterCut returns the length of the longest proper suffix of value that decoded starts with and that comes

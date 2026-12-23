@@ -109,6 +109,7 @@ func serveLogs(w http.ResponseWriter, r *http.Request, e *engine.Engine, name st
 		writeError(w, 503, "logs_unavailable", "logs unavailable")
 		return
 	}
+	matcher := newLogMatcher(secrets)
 	opts := logs.Options{Tail: tail, Since: since}
 	if q.Get("follow") != "1" {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -118,7 +119,7 @@ func serveLogs(w http.ResponseWriter, r *http.Request, e *engine.Engine, name st
 			writeAPIError(w, logReadError(err))
 			return
 		}
-		rows = redactRecords(rows, secrets, re)
+		rows = redactLogs(rows, matcher, re)
 		if rows == nil {
 			rows = []logs.Record{}
 		}
@@ -147,7 +148,7 @@ func serveLogs(w http.ResponseWriter, r *http.Request, e *engine.Engine, name st
 	events := make(chan event)
 	go func() {
 		err := logs.Follow(ctx, src, ids, opts, func(record logs.Record) error {
-			filtered := redactRecords([]logs.Record{record}, secrets, re)
+			filtered := redactLogs([]logs.Record{record}, matcher, re)
 			if len(filtered) == 0 {
 				return nil
 			}
