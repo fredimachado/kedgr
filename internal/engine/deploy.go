@@ -201,8 +201,8 @@ func (e *client) requestAt(ctx context.Context, version, method, path string, bo
 		return nil, deadline, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		resp.Body.Close() //nolint:errcheck // The HTTP status determines the refusal.
-		return nil, deadline, &RequestError{cause: &StatusError{Code: resp.StatusCode}, deadline: deadline}
+		defer resp.Body.Close()
+		return nil, deadline, &RequestError{cause: e.statusError(resp), deadline: deadline}
 	}
 	return resp, deadline, nil
 }

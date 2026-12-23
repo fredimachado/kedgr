@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"kedgr/internal/nodeproto"
 )
 
 func TestUpdateServiceClassifiesSwarmVersionConflict(t *testing.T) {
@@ -42,6 +44,18 @@ func TestUpdateServiceClassifiesSwarmVersionConflict(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The local daemon has no scope rule: a 403 it sends is a plain refusal, even in the words of a kedgr node's.
+func TestLocalForbiddenIsNotAScopeRefusal(t *testing.T) {
+	e := fakeEngine(func(*http.Request) (*http.Response, error) {
+		return response(http.StatusForbidden, `{"fault":"`+string(nodeproto.FaultScope)+`"}`), nil
+	})
+	_, err := e.InspectContainerHealth(t.Context(), "c1")
+	var status *StatusError
+	if !errors.As(err, &status) || status.Code != http.StatusForbidden || status.NotKedgrs {
+		t.Fatalf("err = %v (%+v), want a plain 403", err, status)
 	}
 }
 

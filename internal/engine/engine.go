@@ -188,7 +188,7 @@ func (e *client) get(ctx context.Context, path string, out any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return &StatusError{Code: resp.StatusCode, NotKedgrs: e.token != nil && resp.StatusCode == http.StatusForbidden && scopeRefusal(resp.Body)}
+		return e.statusError(resp)
 	}
 	// The whole body is the answer: decodeAnswer refuses anything after its one value (r2 F8).
 	answer, err := io.ReadAll(resp.Body)
@@ -222,6 +222,12 @@ func decodeAnswer(b []byte, out any) error {
 type StatusError struct {
 	Code      int
 	NotKedgrs bool
+}
+
+// statusError is resp, an answer other than success, as a StatusError. Only a registered server's node has a scope rule,
+// so only a client with a node token reads the body for it. The caller closes the body.
+func (e *client) statusError(resp *http.Response) *StatusError {
+	return &StatusError{Code: resp.StatusCode, NotKedgrs: e.token != nil && resp.StatusCode == http.StatusForbidden && scopeRefusal(resp.Body)}
 }
 
 // maxRefusal bounds the refusal body read from a kedgr node.
