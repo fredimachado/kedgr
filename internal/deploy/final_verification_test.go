@@ -245,7 +245,7 @@ func TestFinalRolloutFailureUnwindsVerifiedRoles(t *testing.T) {
 						t.Fatalf("created service remains: %+v %v", live, err)
 					}
 				} else {
-					if err != nil || live.ID != before.ID || !sameSpec(live.Spec, before.Spec) {
+					if err != nil || live.ID != before.ID || !sameSpec(live.Spec, continuing(before.Spec)) {
 						t.Fatalf("previous service not restored: %+v %v", live, err)
 					}
 					applied, err := s.Applied(context.Background(), "web")
@@ -295,7 +295,7 @@ func TestFinalFailureCompensatesEveryVerifiedRole(t *testing.T) {
 		t.Fatalf("lock after compensation: %v", err)
 	}
 	live, err := f.boundFake.InspectService(context.Background(), "proj-test-web-a")
-	if err != nil || live.ID != before.ID || !sameSpec(live.Spec, before.Spec) {
+	if err != nil || live.ID != before.ID || !sameSpec(live.Spec, continuing(before.Spec)) {
 		t.Fatalf("update not restored: %+v %v", live, err)
 	}
 	if _, err := f.boundFake.InspectService(context.Background(), "proj-test-web-b"); err == nil {

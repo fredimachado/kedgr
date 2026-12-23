@@ -136,7 +136,7 @@ func requireUnreadyRolledBack(t *testing.T, m manifest.Manifest, answer func(ctx
 		t.Fatalf("applied %+v %v, want the previous release %+v", applied, err, previous)
 	}
 	live, err := f.boundFake.InspectService(ctx, "proj-test-web-web")
-	if err != nil || live.ID != before.ID || !sameSpec(live.Spec, before.Spec) {
+	if err != nil || live.ID != before.ID || !sameSpec(live.Spec, continuing(before.Spec)) {
 		t.Fatalf("previous service not restored: %+v %v", live, err)
 	}
 	if _, err := s.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {

@@ -489,7 +489,8 @@ type restoreTarget uint8
 const (
 	// targetUpdated is a service that holds the intent's desired spec.
 	targetUpdated restoreTarget = iota
-	// targetRestored is a service that holds the intent's before spec again, or that something else wrote since.
+	// targetRestored is a service that holds the intent's before spec again, exactly or as restoreSpec sends it, or that
+	// something else wrote since.
 	targetRestored
 	// targetUnwritten is a service Swarm never got the intent's write for.
 	targetUnwritten
@@ -504,11 +505,12 @@ func (c *Controller) inspectRestoreTarget(ctx context.Context, i state.Intent) (
 	if live.ID != i.ServiceID {
 		return live, targetUpdated, &compensationStepError{step: compensationStepChanged}
 	}
-	if sameSpec(live.Spec, i.Before) {
-		// Every write moves the service's version. SeenVersion 0 is unknown.
-		if i.SeenVersion != 0 && live.Version == i.SeenVersion {
-			return live, targetUnwritten, nil
-		}
+	exact := sameSpec(live.Spec, i.Before)
+	// Every write moves the service's version. SeenVersion 0 is unknown.
+	if exact && i.SeenVersion != 0 && live.Version == i.SeenVersion {
+		return live, targetUnwritten, nil
+	}
+	if exact || matchesStoredSpec(restoreSpec(i), live.Spec) {
 		return live, targetRestored, nil
 	}
 	if !matchesStoredSpec(i.Desired, live.Spec) {
@@ -517,49 +519,73 @@ func (c *Controller) inspectRestoreTarget(ctx context.Context, i state.Intent) (
 	return live, targetUpdated, nil
 }
 
-// restoreBeforeSpec puts the intent's before spec back on the service it updated. unwritten reports that there was no
-// update to undo, so the service's health is not this operation's to wait for.
-func (c *Controller) restoreBeforeSpec(ctx context.Context, app string, i state.Intent) (unwritten bool, err error) {
+// restoresCount reports whether undoing the update changes only the replica count, so that no task is replaced.
+func restoresCount(i state.Intent) bool {
+	return !isGlobalSpec(i.Before) && sameTaskTemplate(i.Before, i.Desired)
+}
+
+// restoreSpec is the spec a restore of the update sends: its before spec, which must not pause while it replaces tasks. A
+// paused restore would leave the slots Swarm has not reached on the version that failed.
+func restoreSpec(i state.Intent) json.RawMessage {
+	if restoresCount(i) || !pausesOnFailure(i.Before) {
+		return i.Before
+	}
+	var spec, update map[string]json.RawMessage
+	if json.Unmarshal(i.Before, &spec) != nil || json.Unmarshal(spec["UpdateConfig"], &update) != nil {
+		return i.Before
+	}
+	update["FailureAction"] = json.RawMessage(`"continue"`)
+	spec["UpdateConfig"], _ = json.Marshal(update) //nolint:errcheck // The values are decoded JSON.
+	out, _ := json.Marshal(spec)                   //nolint:errcheck // The values are decoded JSON.
+	return out
+}
+
+// restoreBeforeSpec puts the intent's before spec back on the service it updated, as restoreSpec sends it. restored is the
+// spec the service then has. unwritten reports that there was no update to undo, so the service's health is not this
+// operation's to wait for.
+func (c *Controller) restoreBeforeSpec(ctx context.Context, app string, i state.Intent) (restored json.RawMessage, unwritten bool, err error) {
 	// The pacer listens before the first inspection, so the write that moves the version after it wakes a retry at once.
 	pace := newPacer(c.engine(), serviceEvents(i.ServiceID))
 	defer pace.close()
 	live, target, err := c.inspectRestoreTarget(ctx, i)
 	if err != nil || target != targetUpdated {
-		return target == targetUnwritten, err
+		return live.Spec, target == targetUnwritten, err
 	}
 	auth, err := c.operationAuth(ctx, app, i.Before)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
+	spec := restoreSpec(i)
 	for {
 		deadline := compensationDeadline(ctx)
-		err = c.engine().UpdateService(ctx, live.ID, live.Version, i.Before, auth)
+		err = c.engine().UpdateService(ctx, live.ID, live.Version, spec, auth)
 		if err == nil {
 			break
 		}
-		// Swarm refuses an update out of sequence before writing the service: the failed rollout wrote it after the
-		// inspection. The retry does not wait for that rollout to settle, as the forward path does: one whose tasks keep
-		// failing may not settle within the compensation's budget, and the restore replaces it anyway. Without a deadline
-		// nothing would end the retries.
+		// Another write moved the version after the inspection. It can be the failed rollout's, or this restore itself, when
+		// Docker sent it twice (see applyUpdateIntent), so the service is read again before anything is sent. The retry does
+		// not wait for that rollout to settle, as the forward path does: one whose tasks keep failing may not settle within
+		// the compensation's budget, and the restore replaces it anyway. Without a deadline nothing would end the retries.
 		cutoff, bounded := ctx.Deadline()
 		if !errors.Is(err, engine.ErrServiceVersionConflict) || !bounded || !pace.wait(ctx) || !time.Now().Before(cutoff) {
-			return false, &compensationStepError{step: compensationStepUpdate, cause: err, deadline: deadline}
+			return nil, false, &compensationStepError{step: compensationStepUpdate, cause: err, deadline: deadline}
 		}
 		if live, target, err = c.inspectRestoreTarget(ctx, i); err != nil || target != targetUpdated {
-			return target == targetUnwritten, err
+			return live.Spec, target == targetUnwritten, err
 		}
 	}
 	live, err = c.inspectCompensationService(ctx, i.Name, compensationStepUnknown)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
-	if live.ID != i.ServiceID || !sameSpec(live.Spec, i.Before) {
-		return false, &compensationStepError{step: compensationStepUnknown}
+	if live.ID != i.ServiceID || !matchesStoredSpec(spec, live.Spec) {
+		return nil, false, &compensationStepError{step: compensationStepUnknown}
 	}
-	return false, nil
+	return live.Spec, false, nil
 }
 
-func restoredGoal(i state.Intent) (serviceGoal, error) {
+// restoredGoal is what a restore of the update waits for on the service, whose spec is now restored.
+func restoredGoal(i state.Intent, restored json.RawMessage) (serviceGoal, error) {
 	var before struct {
 		TaskTemplate struct {
 			ContainerSpec struct {
@@ -577,7 +603,7 @@ func restoredGoal(i state.Intent) (serviceGoal, error) {
 		}
 	}
 	generation := specGeneration(i.Before)
-	countOnly := !isGlobalSpec(i.Before) && sameTaskTemplate(i.Before, i.Desired)
+	countOnly := restoresCount(i)
 	if countOnly && generation == "" {
 		return serviceGoal{}, errors.New("prior service health unavailable")
 	}
@@ -593,11 +619,11 @@ func restoredGoal(i state.Intent) (serviceGoal, error) {
 		}
 		match = predecessorImage{id: i.ServiceID, image: image}
 	}
-	return rolloutGoal(match, i.Before, nil, countOnly)
+	return rolloutGoal(match, restored, nil, countOnly)
 }
 
 func (c *Controller) restoredStartBudget(ctx context.Context, app string, i state.Intent) (startBudget, error) {
-	if !isGlobalSpec(i.Before) && sameTaskTemplate(i.Before, i.Desired) {
+	if restoresCount(i) {
 		return startBudget{uptime: i.Uptime}, nil
 	}
 	if specGeneration(i.Before) == "" {
@@ -623,10 +649,11 @@ func (c *Controller) restoredStartBudget(ctx context.Context, app string, i stat
 }
 
 func (c *Controller) restoreUpdate(ctx context.Context, app string, i state.Intent) error {
-	if unwritten, err := c.restoreBeforeSpec(ctx, app, i); err != nil || unwritten {
+	restored, unwritten, err := c.restoreBeforeSpec(ctx, app, i)
+	if err != nil || unwritten {
 		return err
 	}
-	goal, err := restoredGoal(i)
+	goal, err := restoredGoal(i, restored)
 	if err != nil {
 		return err
 	}

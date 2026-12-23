@@ -572,8 +572,8 @@ func TestImageRoleEveryServerFailedUpdateRestores(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !isGlobalSpec(after.Spec) || !bytes.Equal(after.Spec, before.Spec) {
-			t.Fatalf("restored spec differs from before:\ngot:  %s\nwant: %s", after.Spec, before.Spec)
+		if !isGlobalSpec(after.Spec) || !bytes.Equal(after.Spec, continuing(before.Spec)) {
+			t.Fatalf("restored spec differs from before:\ngot:  %s\nwant: %s", after.Spec, continuing(before.Spec))
 		}
 	})
 }

@@ -2,6 +2,7 @@
 # 114-start-first-keeps-old proves on a real Swarm that a failing start-first release of an image role with a Docker
 # health check pauses Swarm so the old containers keep running (part A, non-zero exit), counts clean exits (part B,
 # exit 0) as failed starts at once, restores the previous version cleanly, and raises no drift after a restart (part C).
+# A restore and a restart leave the failure action on continue, and the next deploy sets it back to pause (parts A and C).
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -152,6 +153,8 @@ else
   got_upd=$(d service inspect --format '{{.UpdateStatus.State}}' "$web_svc" 2>&1 || true)
   fail "part A: web UpdateStatus.State is completed" "got '$got_upd'"
 fi
+action=$(d service inspect --format '{{.Spec.UpdateConfig.FailureAction}}' "$web_svc") || die "part A: inspect FailureAction after restore"
+expect_eq "part A: web UpdateConfig.FailureAction is continue after restore" "continue" "$action"
 
 # Part B: exit 0 counts as a failed start at once and restores the previous version cleanly.
 manifest true true | write_manifest
@@ -214,7 +217,17 @@ else
   fi
 fi
 
-# Part C: restart switches FailureAction to continue and raises no drift.
+# Part C: restart switches FailureAction to continue and raises no drift. The deploy first sets it back to pause, because
+# the restore in part A left continue.
+manifest true true | write_manifest
+out=$(adm deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+printf '%s\n' "$out" > "$LOG/114-partC-deploy.out"
+expect_code "part C: deploy web v1 before restart exits 0" 0 "$code" "$out"
+[ "$code" -eq 0 ] || finish
+
+action_before=$(d service inspect --format '{{.Spec.UpdateConfig.FailureAction}}' "$web_svc") || die "part C: inspect FailureAction before restart"
+expect_eq "part C: web UpdateConfig.FailureAction is pause after the next deploy" "pause" "$action_before"
+
 out=$(adm restart web 2>&1); code=$?
 printf '%s\n' "$out" > "$LOG/114-partC-restart.out"
 expect_code "part C: restart web exits 0" 0 "$code" "$out"
