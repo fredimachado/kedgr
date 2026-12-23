@@ -247,6 +247,8 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 				d.outcome = failedAt(stepDeployPriorHealthConfig, reason.Fixed(reason.PriorServiceHealthUnverified))
 				return false
 			}
+			// Restoring a service that ran no tasks starts none, but the candidate's tasks still have to stop.
+			restore := d.drain
 			if priorDesired > 0 {
 				if d.predecessor == nil {
 					release, err := c.Store.Applied(ctx, req.App)
@@ -262,16 +264,16 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 				if isGlobalSpec(spec) {
 					fromBudget = priorDesired
 				}
-				startup, err := replacementBudget(*d.predecessor, fromBudget, priorDesired, previous.parallelism())
+				restore, err = replacementBudget(*d.predecessor, d.drain, fromBudget, priorDesired, previous.parallelism())
 				if err != nil {
 					d.outcome = failedAt(stepDeployPriorBudget, reason.Fixed(reason.DeployPreflightFailed))
 					return false
 				}
-				recoveryAllowance, err = addStartupAllowance(recoveryAllowance, startup)
-				if err != nil {
-					d.outcome = failedAt(stepDeployRecoveryBudget, reason.Fixed(reason.DeployPreflightFailed))
-					return false
-				}
+			}
+			recoveryAllowance, err = addStartupAllowance(recoveryAllowance, restore)
+			if err != nil {
+				d.outcome = failedAt(stepDeployRecoveryBudget, reason.Fixed(reason.DeployPreflightFailed))
+				return false
 			}
 			if previous.TaskTemplate.ContainerSpec.Labels["kedgr.operation"] == "" {
 				ref, e := reference.ParseNormalizedNamed(previous.TaskTemplate.ContainerSpec.Image)

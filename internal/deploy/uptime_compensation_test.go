@@ -26,6 +26,9 @@ type uptimeRestoreEngine struct {
 	ready      map[string][]time.Duration
 	restored   []string
 	deadline   time.Time
+	// stopTime, when set, makes the candidate's tasks run unhealthy and then take this long to stop after the restore.
+	stopTime time.Duration
+	stopping []engine.ServiceTask
 }
 
 func (f *uptimeRestoreEngine) UpdateService(ctx context.Context, id string, _ uint64, spec json.RawMessage, _ *engine.RegistryAuth) error {
@@ -52,7 +55,7 @@ func (f *uptimeRestoreEngine) ServiceTasks(ctx context.Context, id string) ([]en
 		return nil, err
 	}
 	tasks, err := f.boundFake.ServiceTasks(ctx, id)
-	if err == nil && len(tasks) == 1 && id == "web" && strings.Contains(string(live.Spec), digestOfLetter("b")) {
+	if err == nil && len(tasks) == 1 && id == "web" && f.stopTime == 0 && strings.Contains(string(live.Spec), digestOfLetter("b")) {
 		tasks[0].ID = "candidate"
 		tasks[0].State, tasks[0].DesiredState = "failed", "shutdown"
 	}
@@ -67,6 +70,29 @@ func (f *uptimeRestoreEngine) ServiceTasks(ctx context.Context, id string) ([]en
 			task.Slot = uint64(i + 1)
 			tasks = append(tasks, task)
 		}
+	}
+	if err == nil && f.stopTime != 0 {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		restoredAt, restored := f.restoredAt[id]
+		if !restored {
+			for i := range tasks {
+				tasks[i].ContainerID = strings.Replace(tasks[i].ContainerID, "c-"+id, "c-candidate", 1)
+				tasks[i].ID = tasks[i].ContainerID
+			}
+			f.stopping = slices.Clone(tasks)
+			return tasks, nil
+		}
+		if spec.Mode.Replicated.Replicas == 0 {
+			tasks = nil
+		}
+		if time.Since(restoredAt) < f.stopTime {
+			for _, task := range f.stopping {
+				task.DesiredState = "shutdown"
+				tasks = append(tasks, task)
+			}
+		}
+		return tasks, nil
 	}
 	if f.uptime {
 		f.mu.Lock()
@@ -104,6 +130,9 @@ func (f *uptimeRestoreEngine) InspectContainerHealth(_ context.Context, containe
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	service, slot, _ := strings.Cut(strings.TrimPrefix(container, "c-"), "/")
+	if service == "candidate" {
+		return "starting", nil
+	}
 	n, timeToHealth := 1, 3*time.Minute
 	if slot != "" {
 		var err error
@@ -186,8 +215,8 @@ func TestCompensationAllowsAllTouchedCommandHealthRoles(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		op := runUptimeRequest(t, c, Request{DeployRequest: api.DeployRequest{RequestID: "command-health-candidate", App: "web", Version: digestOfLetter("b"), Manifest: candidate}})
-		// Two cleanup allowances and three startup windows: two for web and one for aux.
-		if want := 7 * time.Minute; f.deadline.Sub(f.restoredAt["web"]) != want {
+		// Two cleanup allowances and three startup windows, each with the candidate's 1s drain: two for web and one for aux.
+		if want := 7*time.Minute + 3*time.Second; f.deadline.Sub(f.restoredAt["web"]) != want {
 			t.Errorf("shared restore allowance %s, want %s", f.deadline.Sub(f.restoredAt["web"]), want)
 		}
 		if op.State != "rolled_back" {
@@ -220,6 +249,96 @@ func TestCompensationAllowsAllTouchedCommandHealthRoles(t *testing.T) {
 			t.Fatalf("lock: %v", err)
 		}
 	})
+}
+
+// drainedUpdate seeds web with a predecessor that runs replicas tasks and returns the deploy that replaces it.
+func drainedUpdate(t *testing.T, f *uptimeRestoreEngine, replicas int, drain string) (*Controller, Request) {
+	t.Helper()
+	s := openDurableStore(t)
+	// A manifest has at least one replica. Only a scale leaves a service with none.
+	declared := max(1, replicas)
+	withReplicas := func(app *manifest.App, n *int) {
+		role := app.Roles["web"]
+		role.Replicas = n
+		app.Roles["web"] = role
+	}
+	prior := webManifest("60s", func(app *manifest.App) { withReplicas(app, &declared) })
+	name := prior.ServiceName("test", "web", "web")
+	old := seedUptimeRelease(t, s, prior, boundBinding(name, "web"))
+	live := prior.Apps["web"].Roles["web"]
+	live.Replicas = &replicas
+	spec, err := serviceSpec("test", "proj", "web", "web", name, old.ID, "net", "docker.io/example/web@"+digestOfLetter("a"),
+		func(v string) string { return v }, nil, live, manifest.Anywhere{}, manifest.StartFirst, "1s", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.add("web", spec)
+	candidate := webManifest("10s", func(app *manifest.App) {
+		withReplicas(app, &declared)
+		app.Deploy.DrainTimeout = drain
+	})
+	c := &Controller{Store: s, Engine: f, Hosts: hostOf(f), Environment: "test", rolloutHold: zeroTestRolloutHold()}
+	return c, Request{DeployRequest: api.DeployRequest{RequestID: "candidate", App: "web", Version: digestOfLetter("b"), Manifest: candidate}}
+}
+
+func TestRestoreDeadlineIncludesTheCandidatesDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		replicas  int
+		stopTime  time.Duration
+		allowance time.Duration // 2m cleanup, then the 1m startup of the predecessor and the 10m drain for each batch
+		state     string
+	}{
+		{"one replica", 1, 9 * time.Minute, 13 * time.Minute, "rolled_back"},
+		{"two replicas one at a time", 2, 19 * time.Minute, 24 * time.Minute, "rolled_back"},
+		{"scaled to zero", 0, 9 * time.Minute, 12 * time.Minute, "rolled_back"},
+		{"candidate never stops", 1, 24 * time.Hour, 13 * time.Minute, "recovery_required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &uptimeRestoreEngine{
+				restoredAt: map[string]time.Time{},
+				ready:      map[string][]time.Duration{"web": {30 * time.Second, 60 * time.Second}},
+				stopTime:   tc.stopTime,
+			}
+			c, req := drainedUpdate(t, f, tc.replicas, "10m")
+			synctest.Test(t, func(t *testing.T) {
+				op := runUptimeRequest(t, c, req)
+				restoredAt, ok := f.restoredAt["web"]
+				if !ok {
+					t.Fatalf("the predecessor was never restored: state %s, error %q, reason %q", op.State, op.Err, op.Reason)
+				}
+				if got := f.deadline.Sub(restoredAt); got != tc.allowance {
+					t.Errorf("restore allowance %s, want %s", got, tc.allowance)
+				}
+				if got, want := time.Since(restoredAt), min(tc.stopTime, tc.allowance); got != want {
+					t.Errorf("restore ended after %s, want %s", got, want)
+				}
+				if op.State != tc.state {
+					t.Errorf("state %s, error %q, want %s", op.State, op.Err, tc.state)
+				}
+			})
+		})
+	}
+}
+
+func TestDeployRefusesADrainTooLongForTheRestoreDeadline(t *testing.T) {
+	f := &uptimeRestoreEngine{restoredAt: map[string]time.Time{}}
+	// Less than one startup window below the longest duration there is.
+	c, req := drainedUpdate(t, f, 1, "2562047h47m")
+	before, err := f.InspectService(t.Context(), "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		op := runUptimeRequest(t, c, req)
+		if op.State != "failed" || op.Reason != "deploy failed before the rollout: previous release startup budget" {
+			t.Errorf("state %s, error %q, reason %q", op.State, op.Err, op.Reason)
+		}
+	})
+	live, err := f.InspectService(t.Context(), "web")
+	if err != nil || !sameSpec(live.Spec, before.Spec) {
+		t.Fatalf("the refused deploy changed the service: %v", err)
+	}
 }
 
 func TestStopFirstRestoresLongUptimePredecessor(t *testing.T) {
@@ -285,8 +404,8 @@ func TestStopFirstRestoresLongUptimePredecessor(t *testing.T) {
 			if len(roles) > 1 && f.restoredAt["aux"].Sub(f.restoredAt["web"]) < 3*time.Minute {
 				t.Fatal("second restore did not wait for its predecessor")
 			}
-			if tc.auxReplicas == 3 && f.deadline.Sub(f.restoredAt["web"]) != 24*time.Minute {
-				t.Fatalf("shared restore allowance %s, want 24m", f.deadline.Sub(f.restoredAt["web"]))
+			if tc.auxReplicas == 3 && f.deadline.Sub(f.restoredAt["web"]) != 24*time.Minute+4*time.Second {
+				t.Fatalf("shared restore allowance %s, want 24m4s", f.deadline.Sub(f.restoredAt["web"]))
 			}
 			ctx := context.Background()
 			applied, err := s.Applied(ctx, "web")
