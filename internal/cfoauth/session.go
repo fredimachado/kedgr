@@ -394,19 +394,9 @@ func (m *Manager) Access(ctx context.Context) (Grant, error) {
 			return
 		}
 
-		renewed, refErr := m.client.Refresh(ctx, sess.Grant.RefreshToken)
+		renewed, refErr := m.refreshGrant(ctx, sess.Grant)
 		if refErr != nil {
-			done <- accessOutcome{err: classifyRefreshFailure(refErr)}
-			return
-		}
-		if renewed.RefreshToken == "" {
-			renewed.RefreshToken = sess.Grant.RefreshToken
-		}
-		if len(renewed.Scopes) == 0 {
-			renewed.Scopes = slices.Clone(sess.Grant.Scopes)
-		}
-		if missing := MissingScopes(renewed.Scopes, requiredScopes); len(missing) > 0 {
-			done <- accessOutcome{err: fmt.Errorf("%w: %s", ErrMissingRequiredScope, strings.Join(missing, ", "))}
+			done <- accessOutcome{err: refErr}
 			return
 		}
 
@@ -492,20 +482,29 @@ func (m *Manager) accessLocal(ctx context.Context) (Grant, error) {
 	if m.localGrant.RefreshToken == "" {
 		return Grant{}, ErrInvalidGrant
 	}
-	renewed, err := m.client.Refresh(ctx, m.localGrant.RefreshToken)
+	renewed, err := m.refreshGrant(ctx, m.localGrant)
+	if err != nil {
+		return Grant{}, err
+	}
+	m.localGrant = renewed
+	return renewed, nil
+}
+
+// refreshGrant trades old for a new grant. What the answer leaves out stays as in old; an answer without a required scope is refused.
+func (m *Manager) refreshGrant(ctx context.Context, old Grant) (Grant, error) {
+	renewed, err := m.client.Refresh(ctx, old.RefreshToken)
 	if err != nil {
 		return Grant{}, classifyRefreshFailure(err)
 	}
 	if renewed.RefreshToken == "" {
-		renewed.RefreshToken = m.localGrant.RefreshToken
+		renewed.RefreshToken = old.RefreshToken
 	}
-	if len(renewed.Scopes) == 0 {
-		renewed.Scopes = slices.Clone(m.localGrant.Scopes)
+	if renewed.Scopes == nil {
+		renewed.Scopes = slices.Clone(old.Scopes)
 	}
 	if missing := MissingScopes(renewed.Scopes, requiredScopes); len(missing) > 0 {
 		return Grant{}, fmt.Errorf("%w: %s", ErrMissingRequiredScope, strings.Join(missing, ", "))
 	}
-	m.localGrant = renewed
 	return renewed, nil
 }
 

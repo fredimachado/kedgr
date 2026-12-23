@@ -1073,4 +1073,113 @@ func TestCloudflareGrantedScopeDifference(t *testing.T) {
 			t.Fatalf("err = %v, want ErrMissingRequiredScope", err)
 		}
 	})
+
+	t.Run("empty-scope-fails-login", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/oauth2/auth":
+				cb, _ := url.Parse(r.URL.Query().Get("redirect_uri"))
+				q := cb.Query()
+				q.Set("code", "code-empty-scope")
+				q.Set("state", r.URL.Query().Get("state"))
+				cb.RawQuery = q.Encode()
+				http.Redirect(w, r, cb.String(), http.StatusFound)
+			case "/oauth2/token":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "empty-scope-access",
+					"refresh_token": "empty-scope-refresh",
+					"token_type":    "bearer",
+					"expires_in":    3600,
+					"scope":         "",
+				})
+			}
+		}))
+		defer srv.Close()
+
+		client, err := New("client-empty-scope", Endpoints{
+			AuthorizeURL: srv.URL + "/oauth2/auth",
+			TokenURL:     srv.URL + "/oauth2/token",
+			RevokeURL:    srv.URL + "/oauth2/revoke",
+			CallbackURL:  "http://127.0.0.1:0/oauth/callback",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Authorize(context.Background(), Authorization{
+			Scopes: []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess},
+			Start: func(startURL string) error {
+				go func() {
+					hc := noRedirectClient()
+					r1, _ := hc.Get(startURL)
+					r1.Body.Close()
+					r2, _ := hc.Get(r1.Header.Get("Location"))
+					r2.Body.Close()
+					r3, _ := hc.Get(r2.Header.Get("Location"))
+					r3.Body.Close()
+				}()
+				return nil
+			},
+		})
+		if !errors.Is(err, ErrMissingRequiredScope) {
+			t.Fatalf("err = %v, want ErrMissingRequiredScope", err)
+		}
+	})
+}
+
+func TestRefreshScopeOmittedVersusEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    map[string]any
+		wantNil bool
+	}{
+		{
+			name: "omitted",
+			body: map[string]any{
+				"access_token":  "a",
+				"token_type":    "bearer",
+				"expires_in":    3600,
+				"refresh_token": "r",
+			},
+			wantNil: true,
+		},
+		{
+			name: "empty",
+			body: map[string]any{
+				"access_token":  "a",
+				"token_type":    "bearer",
+				"expires_in":    3600,
+				"refresh_token": "r",
+				"scope":         "",
+			},
+			wantNil: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(tc.body)
+			}))
+			defer srv.Close()
+			client, err := New("client-scope-shape", Endpoints{
+				AuthorizeURL: srv.URL + "/oauth2/auth",
+				TokenURL:     srv.URL + "/oauth2/token",
+				RevokeURL:    srv.URL + "/oauth2/revoke",
+				CallbackURL:  "http://127.0.0.1:0/oauth/callback",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant, err := client.Refresh(context.Background(), "refresh-token-shape")
+			if err != nil {
+				t.Fatalf("Refresh: %v", err)
+			}
+			if (grant.Scopes == nil) != tc.wantNil {
+				t.Fatalf("Scopes == nil: %v, want %v (Scopes=%#v)", grant.Scopes == nil, tc.wantNil, grant.Scopes)
+			}
+			if !tc.wantNil && len(grant.Scopes) != 0 {
+				t.Fatalf("empty scope Scopes = %v, want non-nil empty", grant.Scopes)
+			}
+		})
+	}
 }
