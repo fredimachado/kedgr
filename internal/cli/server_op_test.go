@@ -1282,11 +1282,14 @@ func TestServerDrainWaitsForBoundServices(t *testing.T) {
 		labels  string
 		boundID string
 		want    string // the service the drain waits for; empty when it waits for none
+		refused error  // what the replacement's server answers instead of its health
 	}{
-		{"no labels", `{}`, "svc1", "shop/prod/legacy role web"},
-		{"valid labels decide", `{"kedgr.project":"shop","kedgr.environment":"prod","kedgr.app":"api","kedgr.role":"worker"}`, "svc1", "shop/prod/api role worker"},
-		{"incomplete labels", `{"kedgr.project":"shop","kedgr.environment":"prod"}`, "svc1", "shop/prod/legacy role web"},
-		{"another service under the bound name", `{}`, "svc-gone", ""},
+		{"no labels", `{}`, "svc1", "shop/prod/legacy role web", nil},
+		{"health refused by the node, which reads only labelled containers", `{}`, "svc1", "shop/prod/legacy role web",
+			&engine.StatusError{Code: http.StatusForbidden, NotKedgrs: true}},
+		{"valid labels decide", `{"kedgr.project":"shop","kedgr.environment":"prod","kedgr.app":"api","kedgr.role":"worker"}`, "svc1", "shop/prod/api role worker", nil},
+		{"incomplete labels", `{"kedgr.project":"shop","kedgr.environment":"prod"}`, "svc1", "shop/prod/legacy role web", nil},
+		{"another service under the bound name", `{}`, "svc-gone", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1297,6 +1300,7 @@ func TestServerDrainWaitsForBoundServices(t *testing.T) {
 				cluster.snaps["svc1"] = engine.ServiceSnapshot{ID: "svc1", Spec: spec}
 				cluster.tasks["svc1"] = []engine.ServiceTask{{ID: "t1", ServiceID: "svc1", NodeID: opAPI2NodeID, ContainerID: "c1", Slot: 1, DesiredState: "running", State: "running"}}
 				hosts.hosts["api1"].health["c2"] = "starting"
+				hosts.hosts["api1"].err = tc.refused
 				cluster.onDrain = func() {
 					cluster.mu.Lock()
 					defer cluster.mu.Unlock()
@@ -1329,7 +1333,7 @@ func TestServerDrainWaitsForBoundServices(t *testing.T) {
 				unready := "drained api2, but " + tc.want + " is not confirmed ready elsewhere after 10s\n"
 				drain("drain", unready)
 				drain("retry on the drained node", unready)
-				hosts.hosts["api1"].health["c2"] = "healthy"
+				hosts.hosts["api1"].health["c2"], hosts.hosts["api1"].err = "healthy", nil
 				before := cluster.taskPollSeen
 				drain("retry with a healthy replacement", "")
 				if polls := cluster.taskPollSeen - before; polls != 1 {
