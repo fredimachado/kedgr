@@ -254,8 +254,9 @@ type runtimeEngine struct {
 	store          *state.Store
 	op             string
 	spec           json.RawMessage
-	updates        int
+	updates        int // every update sent, refused ones too
 	fail           bool
+	answer         error // the answer to an update that was applied
 	version        uint64
 	writtenVersion uint64
 	updateStatus   engine.UpdateStatus
@@ -279,11 +280,11 @@ func (f *runtimeEngine) InspectService(ctx context.Context, _ string) (engine.Se
 	return live, nil
 }
 func (f *runtimeEngine) UpdateService(ctx context.Context, id string, v uint64, spec json.RawMessage, auth *engine.RegistryAuth) error {
+	f.updates++
 	intents, err := f.store.Intents(ctx, f.op)
 	if err != nil || len(intents) != 1 || string(intents[0].Before) != string(f.spec) {
 		return errors.New("update without durable preimage")
 	}
-	f.updates++
 	f.writtenVersion = v
 	if v != f.version {
 		return errors.New("stale service version")
@@ -298,7 +299,7 @@ func (f *runtimeEngine) UpdateService(ctx context.Context, id string, v uint64, 
 	} else if replacesTasks {
 		f.updateStatus.State = "completed"
 	}
-	return nil
+	return f.answer
 }
 func (f *runtimeEngine) CreateService(context.Context, json.RawMessage, *engine.RegistryAuth) (string, error) {
 	return "", errors.New("unexpected create")
@@ -496,6 +497,40 @@ func TestRuntimeRequiresRecoveryWhenSwarmDoesNotComplete(t *testing.T) {
 	}
 }
 
+// Docker can repeat an update by itself, so Swarm can answer that an update it applied is out of sequence.
+func TestRuntimeAcceptsAnUpdateAppliedBeforeItsConflict(t *testing.T) {
+	two := 2
+	for _, tc := range []struct {
+		name string
+		req  api.DeployRequest
+		// labels are the running task's: a scale changes only the count of a service whose tasks Kedgr labelled.
+		labels    string
+		countOnly bool
+	}{
+		{"restart", api.DeployRequest{Kind: "restart", App: "app"}, `{}`, false},
+		{"count-only scale", api.DeployRequest{Kind: "scale", App: "app", Replicas: &two},
+			`{"kedgr.project":"","kedgr.environment":"test","kedgr.app":"app","kedgr.role":"web","kedgr.operation":"previous"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, f := runtimeSwarmFixtureWithStore(t, openDurableStore(t))
+			before := json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":{"Image":"example/app:tag","Labels":` + tc.labels + `}},"Mode":{"Replicated":{"Replicas":1}}}`)
+			f.spec = before
+			op := admitSwarmRuntime(t, f, tc.req.Kind)
+			f.answer = outOfSequence()
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				out := c.runOperation(t.Context(), op, Actor{}, Request{DeployRequest: tc.req})
+				if elapsed := time.Since(start); out.State != "succeeded" || f.updates != 1 || elapsed != 0 {
+					t.Fatalf("outcome = %s: %s %q, writes %d, elapsed %v, want succeeded with one write at once", out.State, out.Public.Category().Text(), out.Public.Reason().Text(), f.updates, elapsed)
+				}
+				if sameTaskTemplate(before, f.spec) != tc.countOnly {
+					t.Fatalf("written spec %s, want the same task template: %v", f.spec, tc.countOnly)
+				}
+			})
+		})
+	}
+}
+
 // A runtime operation that fails before its write ends failed, as a deploy does: there is nothing to recover.
 func TestRuntimeFailsWithoutRecoveryBeforeItsWrite(t *testing.T) {
 	two := 2
@@ -562,7 +597,7 @@ func TestRuntimeFailsWithoutRecoveryBeforeItsWrite(t *testing.T) {
 // The mark decides between failed and recovery_required, so no error after a write that Swarm may have got carries it.
 func TestApplyIntentMarksOnlyErrorsWithNothingWritten(t *testing.T) {
 	broken := errors.New("broken")
-	conflict := engine.ErrServiceVersionConflict
+	conflict := outOfSequence()
 	for _, tc := range []struct {
 		name string
 		// record and mark fail that journal write with broken.
@@ -571,25 +606,34 @@ func TestApplyIntentMarksOnlyErrorsWithNothingWritten(t *testing.T) {
 		// native is the update status. writes are the answers to the updates, in order; the last one repeats.
 		native string
 		writes []error
-		// after is the answer to every inspection once a write was sent.
+		// after is the answer to every inspection once a write was sent. change alters the service such an inspection shows.
 		after     error
+		change    func(live *engine.ServiceSnapshot, desired json.RawMessage)
 		canceled  bool
 		unbounded bool
 		wantErr   error
 		wantMark  bool
 		wantSent  int
+		wantWait  time.Duration
 	}{
 		{name: "context ended", canceled: true, wantErr: context.Canceled, wantMark: true},
 		{name: "intent not recorded", record: true, wantErr: broken, wantMark: true},
 		{name: "unknown kind", kind: "other", wantMark: true},
-		{name: "previous update never settles", native: "updating", wantErr: errPreviousUpdateUnsettled, wantMark: true},
+		{name: "previous update never settles", native: "updating", wantErr: errPreviousUpdateUnsettled, wantMark: true, wantWait: time.Minute},
 		{name: "paused update", native: "paused", wantErr: errScaleUpdatePaused, wantMark: true},
 		{name: "paused rollback", native: "rollback_paused", wantErr: errScaleRollbackPaused, wantMark: true},
 		{name: "conflict without a deadline", unbounded: true, writes: []error{conflict}, wantErr: conflict, wantMark: true, wantSent: 1},
-		{name: "conflict, then unreadable", writes: []error{conflict}, after: broken, wantErr: errServiceInspectBeforeUpdate, wantMark: true, wantSent: 1},
-		{name: "conflict, then no answer", writes: []error{conflict, broken}, wantErr: errServiceUpdateUncertain, wantSent: 2},
-		{name: "no answer", writes: []error{broken}, wantErr: errServiceUpdateUncertain, wantSent: 1},
-		{name: "no answer, then unreadable", writes: []error{broken}, after: broken, wantErr: errServiceUpdateUncertain, wantSent: 1},
+		{name: "conflict, then unreadable", writes: []error{conflict}, after: broken, wantErr: errServiceUpdateUncertain, wantSent: 1},
+		{name: "conflict without a deadline, then unreadable", unbounded: true, writes: []error{conflict}, after: broken, wantErr: errServiceUpdateUncertain, wantSent: 1},
+		{name: "conflict, then a foreign spec", writes: []error{conflict}, change: func(live *engine.ServiceSnapshot, _ json.RawMessage) {
+			live.Spec = json.RawMessage(`{"Name":"svc","TaskTemplate":{"ContainerSpec":{"Image":"i"}},"Mode":{"Replicated":{"Replicas":3}}}`)
+		}, wantErr: errServiceChangedBeforeUpdate, wantMark: true, wantSent: 1},
+		{name: "conflict, then the desired spec on another service", writes: []error{conflict}, change: func(live *engine.ServiceSnapshot, desired json.RawMessage) {
+			live.ID, live.Spec = "other", desired
+		}, wantErr: errServiceChangedBeforeUpdate, wantMark: true, wantSent: 1},
+		{name: "conflict, then no answer", writes: []error{conflict, broken}, wantErr: errServiceUpdateUncertain, wantSent: 2, wantWait: unansweredUpdateWait},
+		{name: "no answer", writes: []error{broken}, wantErr: errServiceUpdateUncertain, wantSent: 1, wantWait: unansweredUpdateWait},
+		{name: "no answer, then unreadable", writes: []error{broken}, after: broken, wantErr: errServiceUpdateUncertain, wantSent: 1, wantWait: unansweredUpdateWait},
 		{name: "refused", writes: []error{&engine.StatusError{Code: 400}}, wantErr: errServiceUpdateUncertain, wantSent: 1},
 		{name: "written, then not journaled", writes: []error{nil}, mark: true, wantErr: broken, wantSent: 1},
 	} {
@@ -604,6 +648,9 @@ func TestApplyIntentMarksOnlyErrorsWithNothingWritten(t *testing.T) {
 					intent.Kind = tc.kind
 				}
 				e := &answeredUpdateFake{mutationFake: f.mutationFake, writes: tc.writes, after: tc.after}
+				if tc.change != nil {
+					e.change = func(live *engine.ServiceSnapshot) { tc.change(live, intent.Desired) }
+				}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				if !tc.unbounded {
@@ -614,10 +661,14 @@ func TestApplyIntentMarksOnlyErrorsWithNothingWritten(t *testing.T) {
 				if tc.canceled {
 					cancel()
 				}
+				start := time.Now()
 				err := applyIntent(ctx, brokenJournal{record: tc.record, mark: tc.mark, err: broken}, e, "op", intent, nil)
 				var before beforeServiceMutation
 				if err == nil || tc.wantErr != nil && !errors.Is(err, tc.wantErr) || errors.As(err, &before) != tc.wantMark || e.sent != tc.wantSent {
 					t.Fatalf("error = %v, marked %v, updates sent %d, want %v, marked %v, sent %d", err, errors.As(err, &before), e.sent, tc.wantErr, tc.wantMark, tc.wantSent)
+				}
+				if waited := time.Since(start); waited != tc.wantWait {
+					t.Errorf("waited %v, want %v", waited, tc.wantWait)
 				}
 			})
 		})
@@ -648,6 +699,7 @@ type answeredUpdateFake struct {
 	mutationFake
 	writes []error
 	after  error
+	change func(*engine.ServiceSnapshot)
 	sent   int
 }
 
@@ -655,7 +707,11 @@ func (f *answeredUpdateFake) InspectService(ctx context.Context, id string) (eng
 	if f.sent > 0 && f.after != nil {
 		return engine.ServiceSnapshot{}, f.after
 	}
-	return f.mutationFake.InspectService(ctx, id)
+	live, err := f.mutationFake.InspectService(ctx, id)
+	if f.sent > 0 && f.change != nil {
+		f.change(&live)
+	}
+	return live, err
 }
 
 func (f *answeredUpdateFake) UpdateService(ctx context.Context, id string, version uint64, spec json.RawMessage, auth *engine.RegistryAuth) error {

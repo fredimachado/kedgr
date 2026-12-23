@@ -25,7 +25,8 @@ import (
 const maxDockerResponse = 8 << 20
 const maxCommandOutput = 1 << 20
 
-// ErrServiceVersionConflict means Docker refused the update before writing the service.
+// ErrServiceVersionConflict means Swarm refused an update whose version is no longer the service's. The update can still
+// have been written: Docker may have sent it twice, and Swarm refused only the second one.
 var ErrServiceVersionConflict = errors.New("service update out of sequence")
 
 // ErrServiceStatusUnavailable means Docker did not return an unambiguous ServiceStatus for a global service.

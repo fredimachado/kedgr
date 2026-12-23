@@ -405,10 +405,12 @@ func TestDeployRetriesOnlyConfirmedStaleWrite(t *testing.T) {
 // appliedUpdateFake applies each update and then answers with err.
 type appliedUpdateFake struct {
 	mutationFake
-	err error
+	err  error
+	sent int
 }
 
 func (f *appliedUpdateFake) UpdateService(ctx context.Context, id string, version uint64, spec json.RawMessage, auth *engine.RegistryAuth) error {
+	f.sent++
 	if err := f.mutationFake.UpdateService(ctx, id, version, spec, auth); err != nil {
 		return err
 	}
@@ -416,16 +418,16 @@ func (f *appliedUpdateFake) UpdateService(ctx context.Context, id string, versio
 }
 
 func TestDeployAcceptsAnUpdateAppliedBeforeItsError(t *testing.T) {
-	for name, answer := range map[string]error{"server error": &engine.StatusError{Code: 500}, "no answer": errors.New("connection lost")} {
+	for name, answer := range map[string]error{"server error": &engine.StatusError{Code: 500}, "no answer": errors.New("connection lost"), "out of sequence": outOfSequence()} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				hand, intent := handUpdateFixture()
 				hand.live.UpdateStatus.State = "completed"
-				f := &appliedUpdateFake{hand.mutationFake, answer}
+				f := &appliedUpdateFake{mutationFake: hand.mutationFake, err: answer}
 				start := time.Now()
-				err := updateRole(t.Context(), &journalFake{}, f, "op", intent, nil, 1, startBudget{}, rolloutTiming{})
-				if elapsed := time.Since(start); err != nil || elapsed != 0 || f.updateVersion != 9 {
-					t.Fatalf("applied update: elapsed=%v version=%d error=%v, want immediate success at version 9", elapsed, f.updateVersion, err)
+				err := updateRole(t.Context(), &journalFake{}, f, "op", intent, nil, 1, startBudget{}, rolloutTiming{cutoff: start.Add(time.Minute)})
+				if elapsed := time.Since(start); err != nil || elapsed != 0 || f.updateVersion != 9 || f.sent != 1 {
+					t.Fatalf("applied update: elapsed=%v version=%d sent=%d error=%v, want immediate success with one update at version 9", elapsed, f.updateVersion, f.sent, err)
 				}
 			})
 		})

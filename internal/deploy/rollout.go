@@ -213,15 +213,19 @@ func applyUpdateIntent(ctx context.Context, e serviceMutator, i state.Intent, au
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, engine.ErrServiceVersionConflict) {
+		// A conflict does not prove that nothing was written: after a broken connection to the leader, Docker sends the
+		// update again by itself, and Swarm refuses the second one because the first moved the version
+		// (https://github.com/moby/swarmkit/blob/v2.1.1/protobuf/plugin/raftproxy/raftproxy.go).
+		after, inspectErr := e.InspectService(ctx, i.Name)
+		if inspectErr == nil && after.ID == i.ServiceID && matchesStoredSpec(i.Desired, after.Spec) {
+			return nil
+		}
+		conflict := errors.Is(err, engine.ErrServiceVersionConflict)
+		if conflict && inspectErr == nil {
 			if _, bounded := ctx.Deadline(); !bounded {
 				return beforeServiceMutation{err}
 			}
 			continue
-		}
-		after, inspectErr := e.InspectService(ctx, i.Name)
-		if inspectErr == nil && after.ID == i.ServiceID && matchesStoredSpec(i.Desired, after.Spec) {
-			return nil
 		}
 		var status *engine.StatusError
 		code := 0
@@ -232,8 +236,8 @@ func applyUpdateIntent(ctx context.Context, e serviceMutator, i state.Intent, au
 			"docker_status", code, "sent_version", live.Version, "observed_version", after.Version)
 		// A 5xx is no refusal: Docker also answers it when it stopped waiting for Swarm. Without the wait, a service that
 		// looks unwritten could still change after its operation has ended. No event says that Docker gave up, and the end
-		// of ctx does not stop Docker.
-		if code < 400 || code >= 500 {
+		// of ctx does not stop Docker. A conflict is Swarm's own answer, so nothing is left to apply.
+		if !conflict && (code < 400 || code >= 500) {
 			time.Sleep(unansweredUpdateWait)
 		}
 		return errServiceUpdateUncertain
