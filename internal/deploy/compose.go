@@ -450,6 +450,18 @@ type composeInputs struct {
 	// Only, when it is not nil, limits the plan's actions to these services: a handoff start's up names them with
 	// --no-deps and removes no orphan, so nothing else changes.
 	Only map[string]bool
+	// HoldsSecret reports whether part, cut at a colon from whole, a value of Config, holds a secret or a piece of one. A
+	// plan without Admin sets it; nil finds none.
+	HoldsSecret func(part, whole string) bool
+}
+
+// operand is what a blocker may name: part, or "" when HoldsSecret finds a secret in it. A secret is never cut out of the
+// middle, as what is left helps to guess it.
+func (in composeInputs) operand(part, whole string) string {
+	if in.HoldsSecret != nil && in.HoldsSecret(part, whole) {
+		return ""
+	}
+	return part
 }
 
 // acts reports whether the plan covers service name.
@@ -675,7 +687,7 @@ func checkedComposePlan(in composeInputs) (ComposePlan, []reason.Reason) {
 			}
 		}
 		for _, name := range sortedKeys(in.Config.Services) {
-			blockers = append(blockers, hostAccessBlockers(name, in.Config.Services[name], in.Config)...)
+			blockers = append(blockers, in.hostAccessBlockers(name)...)
 		}
 	}
 	if in.guarded() && !in.Adopt {
@@ -697,7 +709,8 @@ func checkedComposePlan(in composeInputs) (ComposePlan, []reason.Reason) {
 
 // hostAccessBlockers lists what one service reaches on the host: privileged mode, host namespaces, added capabilities,
 // host devices, relaxed security options, host bind mounts, env_file, and secrets or configs read from host files.
-func hostAccessBlockers(name string, svc composeConfigService, cfg composeConfigFile) []reason.Reason {
+func (in composeInputs) hostAccessBlockers(name string) []reason.Reason {
+	svc := in.Config.Services[name]
 	var out []reason.Reason
 	if svc.Privileged {
 		out = append(out, reason.ComposePrivileged(name))
@@ -722,12 +735,12 @@ func hostAccessBlockers(name string, svc composeConfigService, cfg composeConfig
 	// service of the project is allowed: a bare name in volumes_from, or service: for a namespace.
 	for _, mode := range []string{svc.NetworkMode, svc.Pid, svc.Ipc, svc.UsernsMode} {
 		if other, ok := sharedContainer(mode); ok {
-			out = append(out, sharesContainerBlocker(name, other))
+			out = append(out, sharesContainerBlocker(name, in.operand(other, mode)))
 		}
 	}
 	for _, ref := range svc.VolumesFrom {
 		if other, ok := sharedContainer(ref); ok {
-			out = append(out, sharesContainerBlocker(name, other))
+			out = append(out, sharesContainerBlocker(name, in.operand(other, ref)))
 		}
 	}
 	if len(svc.CapAdd) > 0 {
@@ -744,19 +757,20 @@ func hostAccessBlockers(name string, svc composeConfigService, cfg composeConfig
 	}
 	for _, m := range svc.Volumes {
 		if m.Type == "bind" {
-			out = append(out, reason.ComposeHostPath(name, m.Source))
+			// The short syntax ends a source at the first colon, a secret's own included, and the rest becomes the target.
+			out = append(out, reason.ComposeHostPath(name, in.operand(m.Source, m.Source+":"+m.Target)))
 		}
 	}
 	if nonEmptyJSON(svc.EnvFile) {
 		out = append(out, reason.ComposeEnvFile(name))
 	}
 	for _, ref := range svc.Secrets {
-		if cfg.Secrets[ref.Source].File != "" {
+		if in.Config.Secrets[ref.Source].File != "" {
 			out = append(out, reason.ComposeHostSecretFile(name, ref.Source))
 		}
 	}
 	for _, ref := range svc.Configs {
-		if cfg.Configs[ref.Source].File != "" {
+		if in.Config.Configs[ref.Source].File != "" {
 			out = append(out, reason.ComposeHostConfigFile(name, ref.Source))
 		}
 	}
@@ -1022,6 +1036,9 @@ func (c *Controller) composePlanIn(ctx context.Context, dir string, actor Actor,
 		HostVolumes:    hostVolumes,
 		Sources:        composeVolumeSources(req.ComposeFile, sortedKeys(cfg.Volumes)),
 		Expected:       expected,
+	}
+	if !in.Admin {
+		in.HoldsSecret = c.composeSecretFinder(ctx, req)
 	}
 	if services != nil {
 		in.Only = map[string]bool{}
