@@ -449,6 +449,148 @@ func TestCapturedFileOfASubmoduleCounts(t *testing.T) {
 	}
 }
 
+func TestCapturedLinksAreFollowed(t *testing.T) {
+	const committed, edited = "env: {}\n", "env: {} # edit\n"
+	outside := t.TempDir()
+	write(t, outside, "ignored.yml", committed)
+	for _, tc := range []struct {
+		name, input, link, target string
+		change                    func(t *testing.T, root string)
+		changed                   bool
+	}{
+		{name: "a file", input: "kedgr.yml", link: "deploy/kedgr.yml", target: "../shared/kedgr.yml"},
+		{name: "a file by its full path", input: "kedgr.yml", link: "deploy/kedgr.yml", target: "ROOT/shared/kedgr.yml", changed: true},
+		{name: "a folder", input: "sub/kedgr.yml", link: "deploy/sub", target: "../shared"},
+		{name: "an edited file", input: "kedgr.yml", link: "deploy/kedgr.yml", target: "../shared/kedgr.yml", changed: true, change: func(t *testing.T, root string) {
+			write(t, root, "shared/kedgr.yml", edited)
+		}},
+		{name: "a file with a hidden edit", input: "kedgr.yml", link: "deploy/kedgr.yml", target: "../shared/kedgr.yml", changed: true, change: func(t *testing.T, root string) {
+			gitIn(t, root, "update-index", "--assume-unchanged", "shared/kedgr.yml")
+			write(t, root, "shared/kedgr.yml", edited)
+		}},
+		{name: "an edited file of a folder", input: "sub/kedgr.yml", link: "deploy/sub", target: "../shared", changed: true, change: func(t *testing.T, root string) {
+			write(t, root, "shared/kedgr.yml", edited)
+		}},
+		{name: "an untracked file", input: "kedgr.yml", link: "deploy/kedgr.yml", target: "../shared/new.yml", changed: true, change: func(t *testing.T, root string) {
+			write(t, root, "shared/new.yml", committed)
+		}},
+		{name: "an ignored file", input: "kedgr.yml", link: "deploy/kedgr.yml", target: "../shared/ignored.yml", change: func(t *testing.T, root string) {
+			write(t, root, "shared/ignored.yml", committed)
+		}},
+		{name: "a file outside", input: "kedgr.yml", link: "deploy/kedgr.yml", target: filepath.Join(outside, "ignored.yml"), changed: true},
+		{name: "a missing file", input: "kedgr.yml", link: "deploy/kedgr.yml", target: "../shared/missing.yml", changed: true},
+		{name: "a file of a submodule", input: "kedgr.yml", link: "deploy/kedgr.yml", target: "../module/kedgr.yml", changed: true, change: func(t *testing.T, root string) {
+			gitIn(t, root, "update-index", "--add", "--cacheinfo", "160000,"+gitIn(t, root, "rev-parse", "HEAD")+",module")
+			write(t, root, "module/kedgr.yml", committed)
+		}},
+		{name: "an ignored link to a file outside", input: "kedgr.dev.yml", link: "deploy/kedgr.dev.yml", target: filepath.Join(outside, "ignored.yml")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newRepo(t)
+			gitIn(t, root, "config", "core.symlinks", "true")
+			write(t, root, ".gitignore", "ignored.yml\ndeploy/kedgr.dev.yml\n")
+			write(t, root, "shared/kedgr.yml", committed)
+			write(t, root, "deploy/other.yml", committed)
+			if err := os.Symlink(filepath.FromSlash(strings.Replace(tc.target, "ROOT", root, 1)), filepath.Join(root, filepath.FromSlash(tc.link))); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skip("symlinks need developer mode on Windows")
+				}
+				t.Fatal(err)
+			}
+			head := commit(t, root)
+			if tc.change != nil {
+				tc.change(t, root)
+			}
+			// The manifest directory can be reached through a link too, and is the current directory by default.
+			dir := filepath.Join(t.TempDir(), "manifest")
+			if err := os.Symlink(filepath.Join(root, "deploy"), dir); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(dir)
+			content, err := os.ReadFile(filepath.FromSlash(tc.input))
+			if err != nil {
+				content = []byte(committed) // The link leads nowhere now, but was read before.
+			}
+			var want []string
+			if tc.changed {
+				want = []string{tc.input}
+			}
+			changed, err := CompareCaptured(context.Background(), ".", head, []CapturedFile{{Path: tc.input, Present: true, Bytes: content}})
+			if err != nil || !reflect.DeepEqual(changed, want) {
+				t.Errorf("changed %v, error %v, want %v", changed, err, want)
+			}
+		})
+	}
+}
+
+func TestCapturedLinksAreFollowedAsHeadHasThem(t *testing.T) {
+	const committed = "env: {}\n"
+	type link struct{ name, target string }
+	for _, tc := range []struct {
+		name, input string
+		links       []link
+		hidden      string // This link is marked assume-unchanged.
+		moved       link   // This link gets another target after the commit.
+		changed     bool
+	}{
+		{name: "moved folder", input: "sub/kedgr.yml", links: []link{{"sub", "../one"}}, moved: link{"sub", "../two"}, changed: true},
+		{name: "moved folder with the same bytes", input: "sub/kedgr.yml", links: []link{{"sub", "../one"}}, moved: link{"sub", "../same"}},
+		{name: "moved and hidden file", input: "kedgr.yml", links: []link{{"kedgr.yml", "../one/kedgr.yml"}}, hidden: "kedgr.yml", moved: link{"kedgr.yml", "../two/kedgr.yml"}, changed: true},
+		{name: "middle of the path", input: "env/sub/deep/kedgr.yml", links: []link{{"env/sub", "../../one"}}},
+		{name: "moved in the middle of the path", input: "env/sub/deep/kedgr.yml", links: []link{{"env/sub", "../../one"}}, moved: link{"env/sub", "../../two"}, changed: true},
+		{name: "link to a link", input: "sub/kedgr.yml", links: []link{{"next", "../one"}, {"sub", "next"}}},
+		{name: "link to a moved link", input: "sub/kedgr.yml", links: []link{{"next", "../one"}, {"sub", "next"}}, moved: link{"next", "../two"}, changed: true},
+		{name: "parent folder inside the repository", input: "sub/kedgr.yml", links: []link{{"sub", "../two/../one/./deep/.."}}},
+		{name: "parent folder of a linked folder", input: "sub/kedgr.yml", links: []link{{"next", "../one/deep"}, {"sub", "next/.."}}},
+		{name: "parent folder of the repository", input: "sub/kedgr.yml", links: []link{{"sub", "../../one"}}, changed: true},
+		{name: "loop", input: "sub/kedgr.yml", links: []link{{"next", "sub"}, {"sub", "next"}}, changed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newRepo(t)
+			gitIn(t, root, "config", "core.symlinks", "true")
+			for folder, content := range map[string]string{"one": committed, "two": "env: {} # two\n", "same": committed} {
+				write(t, root, folder+"/kedgr.yml", content)
+				write(t, root, folder+"/deep/kedgr.yml", content)
+			}
+			write(t, root, "deploy/env/other.yml", committed)
+			dir := filepath.Join(root, "deploy")
+			create := func(l link) {
+				if err := os.Symlink(filepath.FromSlash(l.target), filepath.Join(dir, filepath.FromSlash(l.name))); err != nil {
+					if runtime.GOOS == "windows" {
+						t.Skip("symlinks need developer mode on Windows")
+					}
+					t.Fatal(err)
+				}
+			}
+			for _, l := range tc.links {
+				create(l)
+			}
+			head := commit(t, root)
+			if tc.hidden != "" {
+				gitIn(t, dir, "update-index", "--assume-unchanged", tc.hidden)
+			}
+			if tc.moved.name != "" {
+				if err := os.Remove(filepath.Join(dir, filepath.FromSlash(tc.moved.name))); err != nil {
+					t.Fatal(err)
+				}
+				create(tc.moved)
+			}
+			content, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(tc.input)))
+			if err != nil {
+				content = []byte(committed) // The path leads nowhere now, but was read before.
+			}
+			var want []string
+			if tc.changed {
+				want = []string{tc.input}
+			}
+			changed, err := CompareCaptured(context.Background(), dir, head, []CapturedFile{{Path: tc.input, Present: true, Bytes: content}})
+			if err != nil || !reflect.DeepEqual(changed, want) {
+				t.Errorf("changed %v, error %v, want %v", changed, err, want)
+			}
+		})
+	}
+}
+
 func TestIgnoreLookupThatDoesNotRunIsAnError(t *testing.T) {
 	dir := newRepo(t)
 	if _, err := ignoredFile(context.Background(), filepath.Join(dir, "no-git"), dir, "kedgr.yml"); err == nil || !strings.HasPrefix(err.Error(), "git ignore lookup failed ") {

@@ -347,6 +347,41 @@ func TestCapturedOverlayAbsence(t *testing.T) {
 	}
 }
 
+func TestCapturedLinkToAnotherFileIsModified(t *testing.T) {
+	dir, _ := checkoutRepo(t, map[string]string{"first.yml": imageManifest, "second.yml": imageManifest + "# second\n"})
+	git(t, dir, "config", "core.symlinks", "true")
+	link := filepath.Join(dir, "kedgr.yml")
+	if err := os.Symlink("first.yml", link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks need developer mode on Windows")
+		}
+		t.Fatal(err)
+	}
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "link")
+	for _, target := range []string{"first.yml", "second.yml"} {
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		before, err := gitcheck.Capture(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := manifest.LoadDetailed(dir, "dev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := api.DeployRequest{App: "api"}
+		co, err := PrepareCapturedDeployFiles(context.Background(), dir, "dev", loaded, []*api.DeployRequest{&req}, before)
+		if want := target != "first.yml"; err != nil || req.Modified != want || (len(co.Changed) != 0) != want {
+			t.Fatalf("link to %s: modified %v, changed %v, error %v, want modified %v", target, req.Modified, co.Changed, err, want)
+		}
+	}
+}
+
 func TestCapturedCRLFAndNoGit(t *testing.T) {
 	for _, noGit := range []bool{false, true} {
 		t.Run(fmt.Sprint(noGit), func(t *testing.T) {

@@ -177,6 +177,56 @@ func headCommit(ctx context.Context, git, dir string) (string, error) {
 	return "", fmt.Errorf("git HEAD lookup failed (git rev-parse --verify HEAD): %w", err)
 }
 
+// maxLinks is the number of links that Linux follows on the way to one file.
+const maxLinks = 40
+
+// headTarget follows the links on the way to rootName as HEAD has them and returns the path they lead to, with its entry in
+// the HEAD tree. The links on disk prove nothing: git status for a file below a linked folder does not report that the link
+// was changed. ok is false when they lead outside the repository, are absolute, or loop.
+func headTarget(ctx context.Context, git, root, head, rootName string) (target, entry string, ok bool, err error) {
+	links := 0
+	for rest := strings.Split(rootName, "/"); len(rest) > 0; {
+		name, next := rest[0], path.Join(target, rest[0])
+		rest = rest[1:]
+		if next == ".." {
+			return "", "", false, nil
+		}
+		if name == "" || name == "." || name == ".." {
+			target, entry = next, ""
+			continue
+		}
+		if entry, err = headEntry(ctx, git, root, head, next); err != nil {
+			return "", "", false, err
+		}
+		if !strings.HasPrefix(entry, linkMode) {
+			target = next
+			continue
+		}
+		link, _, err := run(ctx, git, root, "cat-file", "blob", head+":"+next)
+		if err != nil {
+			return "", "", false, fmt.Errorf("checkout link unavailable: %w", err)
+		}
+		// A colon or a backslash makes a path absolute on Windows, and no input path may have one.
+		if links++; links > maxLinks || path.IsAbs(link) || strings.ContainsAny(link, "\\:") {
+			return "", "", false, nil
+		}
+		rest = append(strings.Split(link, "/"), rest...)
+	}
+	return target, entry, true, nil
+}
+
+// linkMode starts the entry of a symbolic link in a tree.
+const linkMode = "120000 "
+
+// headEntry returns the entry of rootName in the HEAD tree, "" for none.
+func headEntry(ctx context.Context, git, root, head, rootName string) (string, error) {
+	entry, _, err := run(ctx, git, root, "--literal-pathspecs", "ls-tree", "-z", head, "--", rootName)
+	if err != nil {
+		return "", fmt.Errorf("checkout tree unavailable: %w", err)
+	}
+	return entry, nil
+}
+
 // ignoredFile reports whether git ignores name, a path from the repository's root. Git doesn't ignore a file that is in the
 // index. check-ignore refuses --literal-pathspecs, but it matches the ignore rules with the path as written. It only looks up
 // the index with name as a pattern, so a name with a wildcard can at worst be reported as not ignored. Git gives no answer for
@@ -281,9 +331,17 @@ func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile
 			return nil, fmt.Errorf("invalid checkout input path")
 		}
 		rootName := prefix + name
-		entry, _, err := run(ctx, git, root, "--literal-pathspecs", "ls-tree", "-z", head, "--", rootName)
+		entry, err := headEntry(ctx, git, root, head, rootName)
+		if err == nil && f.Present && (entry == "" || strings.HasPrefix(entry, linkMode)) {
+			// HEAD has a link here, or nothing because a folder on the way is one.
+			var ok bool
+			if rootName, entry, ok, err = headTarget(ctx, git, root, head, rootName); err == nil && !ok {
+				changed = append(changed, name)
+				continue
+			}
+		}
 		if err != nil {
-			return nil, fmt.Errorf("checkout tree unavailable: %w", err)
+			return nil, err
 		}
 		if entry == "" {
 			if f.Present {
