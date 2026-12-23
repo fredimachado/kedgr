@@ -1166,7 +1166,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 				if handled, code := guideNamedCloudflareCredential(ctx, f, target, stored, out, errout); handled {
 					return code
 				}
-				value, registry, code := secretValue(ctx, f, errout, stored, token)
+				value, registry, code := secretValue(ctx, f, errout, stored, appliedAccountOf(client, target), token)
 				if code != 0 {
 					return code
 				}

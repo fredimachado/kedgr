@@ -52,9 +52,19 @@ type cloudflarePermission struct {
 	Type string `json:"type"`
 }
 
+// appliedAccount asks the agent which Cloudflare account applied ingress uses. It is "" when ingress is not applied.
+type appliedAccount func(ctx context.Context) (string, error)
+
+func appliedAccountOf(client *http.Client, target *agentclient.Target) appliedAccount {
+	return func(ctx context.Context) (string, error) {
+		status, err := agentclient.CloudflareCredential(ctx, client, target, "")
+		return status.AppliedAccountID, err
+	}
+}
+
 // guideFor works out the guide from the secret's name, the --registry host and the manifest.
-// m is nil when no manifest was loaded.
-func guideFor(m *manifest.Manifest, env, name, registry string) secretGuide {
+// m is nil when no manifest was loaded. applied is what cloudflareCheck asks for the account of applied ingress.
+func guideFor(m *manifest.Manifest, env, name, registry string, applied appliedAccount) secretGuide {
 	token := "kedgr-" + env
 	if m != nil {
 		token = "kedgr-" + m.Project + "-" + env
@@ -75,7 +85,7 @@ func guideFor(m *manifest.Manifest, env, name, registry string) secretGuide {
 	case m != nil && m.Ingress != nil && m.Ingress.Cloudflare != nil && m.Ingress.Cloudflare.APITokenSecret == name:
 		c := m.Ingress.Cloudflare
 		g := cloudflareGuide(name, token, c.DNS == nil || *c.DNS, c.Access != nil)
-		g.check = cloudflareCheck(m, env)
+		g.check = cloudflareCheck(m, env, applied)
 		return g
 	}
 	return secretGuide{}
@@ -117,17 +127,26 @@ func registryCheck(m *manifest.Manifest, registry string) func(context.Context, 
 // cloudflareCheck returns the check for the managed ingress API token. Cloudflare must accept the token and let it read the
 // account's tunnels. When DNS is on, the token must also see the zone of every published hostname. When Access is
 // configured, with DNS on or off, the token must also read the account's Access configuration. Every request is a GET.
-// A manifest that omits the account names nothing to check the token against, so it makes no request.
-func cloudflareCheck(m *manifest.Manifest, env string) func(context.Context, string) checkResult {
+// When the manifest omits the account, the check asks applied for it. Without an account there is nothing to check the token
+// against, so Cloudflare gets no request.
+func cloudflareCheck(m *manifest.Manifest, env string, applied appliedAccount) func(context.Context, string) checkResult {
 	c := m.Ingress.Cloudflare
-	account := c.AccountID
 	tunnel := m.TunnelName(env)
 	dns := c.DNS == nil || *c.DNS
 	access := c.Access != nil
 	hosts := manifest.PublishedHostnames(m)
 	return func(ctx context.Context, value string) checkResult {
+		account := c.AccountID
 		if account == "" {
-			return checkResult{notes: []string{"not checked: the manifest omits ingress.cloudflare.account_id. For a first apply, set it or run kedgr cloudflare connect."}}
+			var err error
+			account, err = applied(ctx)
+			if err != nil {
+				// The error can carry the agent's own text, so it is not printed.
+				return checkResult{notes: []string{"not checked: the agent could not say which Cloudflare account applied ingress uses. Set ingress.cloudflare.account_id to check the token."}}
+			}
+			if account == "" {
+				return checkResult{notes: []string{"not checked: the manifest omits ingress.cloudflare.account_id. For a first apply, set it or run kedgr cloudflare connect."}}
+			}
 		}
 		base := os.Getenv(cloudflareURLEnv)
 		if base != "" {
@@ -366,9 +385,9 @@ func findStoredSecret(held []storedSecret, name string) *storedSecret {
 // set, when the secret is not stored yet; a stored secret keeps its registry. From a pipe it reads standard input to its
 // end, skips the guide, prompt and check, and asks the agent what it holds only when the manifest supplies a candidate
 // host. At a terminal it always asks the agent what it holds (stored; ok is false when the agent could not say, and has
-// printed why), says when the value replaces a stored one, prints the guide, asks, and reads the value hidden. code is
-// non-zero when there is no value to store.
-func secretValue(ctx context.Context, f commandFlags, errout io.Writer, stored func() ([]storedSecret, bool), token string) (value, registry string, code int) {
+// printed why), says when the value replaces a stored one, prints the guide, asks, and reads the value hidden. applied is
+// for guideFor. code is non-zero when there is no value to store.
+func secretValue(ctx context.Context, f commandFlags, errout io.Writer, stored func() ([]storedSecret, bool), applied appliedAccount, token string) (value, registry string, code int) {
 	inferred := inferredRegistry(f)
 	read, interactive := hiddenInput()
 	if !interactive {
@@ -431,7 +450,7 @@ func secretValue(ctx context.Context, f commandFlags, errout io.Writer, stored f
 			fmt.Fprintf(errout, "manifest not loaded: %v\n", err)
 		}
 	}
-	g := guideFor(m, f.env, name, registry)
+	g := guideFor(m, f.env, name, registry, applied)
 	value, result := askSecret(ctx, g, fmt.Sprintf("Value of %s (hidden): ", name), func() ([]byte, error) { return read(ctx) }, errout, !f.json, token)
 	if result == askEmpty {
 		fmt.Fprintln(errout, "no value entered")

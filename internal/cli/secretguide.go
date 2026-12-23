@@ -145,7 +145,7 @@ func guideSecrets(ctx context.Context, client *http.Client, target *agentclient.
 				continue
 			}
 		}
-		g := guideFor(m, env, n.Name, n.Registry)
+		g := guideFor(m, env, n.Name, n.Registry, appliedAccountOf(client, target))
 		for {
 			if ctx.Err() != nil {
 				return remaining, guideFailed

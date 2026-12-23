@@ -64,7 +64,7 @@ func TestR1InheritedRegistryDisplay(t *testing.T) {
 		var errs bytes.Buffer
 		value, registry, code := secretValue(context.Background(), commandFlags{pos: []string{"set", "PASS"}, dir: t.TempDir(), json: asJSON}, &errs, func() ([]storedSecret, bool) {
 			return []storedSecret{{Name: "PASS", Registry: "registry-fixture-token.example"}}, true
-		}, "fixture-token")
+		}, nil, "fixture-token")
 		if code != 0 || value != "value" || registry != "registry-fixture-token.example" || strings.Contains(errs.String(), "fixture-token") || strings.Count(errs.String(), "[redacted]") < 2 || !strings.Contains(errs.String(), "Value of PASS") {
 			t.Error("inherited registry display exposed token or changed submitted value")
 		}
@@ -231,7 +231,7 @@ func TestR1InheritedRegistryCheckerUnchanged(t *testing.T) {
 	fakeTerminal(t, "right")
 	dir := secretManifestDir(t, registryManifest(host, host+"/acme/api"))
 	var errs bytes.Buffer
-	value, registry, code := secretValue(context.Background(), commandFlags{pos: []string{"set", "REGISTRY_TOKEN"}, dir: dir, env: "dev"}, &errs, func() ([]storedSecret, bool) { return []storedSecret{{Name: "REGISTRY_TOKEN", Registry: host}}, true }, "127.0.0.1")
+	value, registry, code := secretValue(context.Background(), commandFlags{pos: []string{"set", "REGISTRY_TOKEN"}, dir: dir, env: "dev"}, &errs, func() ([]storedSecret, bool) { return []storedSecret{{Name: "REGISTRY_TOKEN", Registry: host}}, true }, nil, "127.0.0.1")
 	if code != 0 || value != "right" || registry != host || calls.Load() < 1 || strings.Contains(errs.String(), "127.0.0.1") || strings.Count(errs.String(), "[redacted]") < 2 {
 		t.Error("inherited checker target changed or bearer was exposed")
 	}

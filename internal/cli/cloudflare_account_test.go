@@ -3,9 +3,15 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"kedgr/internal/agentclient"
@@ -256,34 +262,199 @@ func TestConnectAccountChangedDuringAuthorization(t *testing.T) {
 	})
 }
 
+// ingressKedgrYMLWithoutAccount is ingressKedgrYML without its Cloudflare account.
+var ingressKedgrYMLWithoutAccount = strings.Replace(ingressKedgrYML, "    account_id: acct\n", "", 1)
+
 func TestManualCloudflareTokenWithoutAccount(t *testing.T) {
-	const note = "not checked: the manifest omits ingress.cloudflare.account_id. For a first apply, set it or run kedgr cloudflare connect."
-	_, requests := fakeCloudflare(t, "right-token", "example.com")
-	loaded, err := manifest.LoadDetailed(secretManifestDir(t, ingressKedgrYML), "dev")
+	var guides []string
+	for _, text := range []string{ingressKedgrYML, ingressKedgrYMLWithoutAccount} {
+		loaded, err := manifest.LoadDetailed(secretManifestDir(t, text), "dev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := loaded.Manifest.Ingress.Cloudflare.AccountID; (got == "") != (len(guides) == 1) {
+			t.Fatalf("manifest %d names account %q", len(guides), got)
+		}
+		guides = append(guides, guideText(guideFor(loaded.Manifest, "dev", "CF_TOKEN", "", nil)))
+	}
+	if guides[0] != guides[1] || !strings.Contains(guides[1], "/:account/api-tokens") {
+		t.Errorf("guide %q, want the same link and permissions as with an account %q", guides[1], guides[0])
+	}
+}
+
+const (
+	noAppliedAccountNote = "not checked: the manifest omits ingress.cloudflare.account_id. For a first apply, set it or run kedgr cloudflare connect."
+	unknownAppliedNote   = "not checked: the agent could not say which Cloudflare account applied ingress uses. Set ingress.cloudflare.account_id to check the token."
+	acceptedNote         = "checked: Cloudflare accepts the token, and it can read tunnels in account acct"
+)
+
+// appliedStatus is the agent's credential status for demo/dev with a manual token and account as that of applied ingress.
+func appliedStatus(t *testing.T, account string) string {
+	t.Helper()
+	data, err := json.Marshal(api.CloudflareCredentialStatus{Project: "demo", Environment: "dev", Mode: "manual", SecretName: "CF_TOKEN", AppliedAccountID: account})
 	if err != nil {
 		t.Fatal(err)
 	}
-	withAccount := guideText(guideFor(loaded.Manifest, "dev", "CF_TOKEN", ""))
-	loaded, err = manifest.LoadDetailed(secretManifestDir(t, strings.Replace(ingressKedgrYML, "    account_id: acct\n", "", 1)), "dev")
-	if err != nil {
-		t.Fatal(err)
+	return string(data)
+}
+
+// typedTokenAgent is the agent of demo/dev for a typed Cloudflare token.
+type typedTokenAgent struct {
+	held       string // answer to GET secrets
+	status     int    // of GET cloudflare/credential; 0 cuts the connection without an answer
+	credential string // body of that answer
+
+	reads          *atomic.Int32 // how many values were typed; nil for a pipe
+	statusRequests []string      // each credential status request as it was sent
+	stores         []string      // body of each POST secrets
+}
+
+func (a *typedTokenAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/cloudflare/credential"):
+		sent, _ := httputil.DumpRequest(r, true)
+		if a.reads == nil || a.reads.Load() == 0 {
+			sent = append([]byte("before a value was typed: "), sent...)
+		}
+		a.statusRequests = append(a.statusRequests, string(sent))
+		if a.status == 0 {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(a.status)
+		fmt.Fprint(w, a.credential)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/secrets"):
+		body, _ := io.ReadAll(r.Body)
+		a.stores = append(a.stores, string(body))
+		fmt.Fprint(w, `{"ok":true}`)
+	default:
+		fmt.Fprint(w, a.held)
 	}
-	if got := loaded.Manifest.Ingress.Cloudflare.AccountID; got != "" {
-		t.Fatalf("the manifest names account %q", got)
+}
+
+// setToken runs secret set with the manifest and args. The terminal answers each prompt with the next of typed; without
+// typed, standard input is what the test made it.
+func (a *typedTokenAgent) setToken(t *testing.T, manifestText string, typed []string, args ...string) (int, string, string) {
+	t.Helper()
+	if typed != nil {
+		a.reads = fakeTerminalLines(t, typed...)
 	}
-	g := guideFor(loaded.Manifest, "dev", "CF_TOKEN", "")
-	if got := guideText(g); got != withAccount || !strings.Contains(got, "/:account/api-tokens") {
-		t.Errorf("guide %q, want the same link and permissions as with an account %q", got, withAccount)
+	server := httptest.NewServer(a)
+	defer server.Close()
+	cfg := ingressCLIConfig(t, server.URL)
+	var out, errout bytes.Buffer
+	args = append([]string{"secret", "set", "-e", "dev", "--config", cfg, "--manifest-dir", secretManifestDir(t, manifestText)}, args...)
+	code := Run(args, &out, &errout)
+	for _, value := range typed {
+		assertNotPrinted(t, value, out.String(), errout.String())
+		for _, sent := range a.statusRequests {
+			if strings.Contains(sent, value) || strings.HasPrefix(sent, "before") {
+				t.Errorf("credential status request %q, want one after the prompt that does not carry the value", sent)
+			}
+		}
 	}
-	var errout bytes.Buffer
-	value, result := askSecret(context.Background(), g, "Value: ", func() ([]byte, error) { return []byte("typed-token"), nil }, &errout, false, "bearer")
-	if value != "typed-token" || result != askGot {
-		t.Errorf("value accepted %v result %v, want the typed value accepted", value != "", result)
+	return code, out.String(), errout.String()
+}
+
+// typedTokenCallers are the arguments of the two commands that ask for the ingress token.
+var typedTokenCallers = map[string][]string{"named": {"CF_TOKEN"}, "guide": nil}
+
+func TestTypedTokenRefusedForTheAppliedAccountIsNotStored(t *testing.T) {
+	fakeCloudflare(t, "right-token", "example.com")
+	a := &typedTokenAgent{held: `[{"name":"CF_TOKEN"}]`, status: http.StatusOK, credential: appliedStatus(t, "acct")}
+	code, _, errout := a.setToken(t, ingressKedgrYMLWithoutAccount, []string{"mistyped-token"}, "CF_TOKEN")
+	if code != 1 || !strings.Contains(errout, "not stored: Cloudflare does not accept this token") {
+		t.Errorf("exit %d stderr %q, want exit 1 with the refusal", code, errout)
 	}
-	if strings.Count(errout.String(), note) != 1 {
-		t.Errorf("stderr %q, want one note %q", errout.String(), note)
+	if len(a.stores) != 0 || len(a.statusRequests) != 1 {
+		t.Errorf("%d stores and %d status requests, want no store and one status request", len(a.stores), len(a.statusRequests))
 	}
-	if n := requests.Load(); n != 0 {
-		t.Errorf("Cloudflare received %d requests without an account, want none", n)
+}
+
+func TestTypedTokenAcceptedForTheAppliedAccountIsStored(t *testing.T) {
+	for caller, args := range typedTokenCallers {
+		t.Run(caller, func(t *testing.T) {
+			fakeCloudflare(t, "right-token", "example.com")
+			a := &typedTokenAgent{held: `[]`, status: http.StatusOK, credential: appliedStatus(t, "acct")}
+			code, _, errout := a.setToken(t, ingressKedgrYMLWithoutAccount, []string{"right-token"}, args...)
+			if code != 0 || !strings.Contains(errout, acceptedNote) || !strings.Contains(errout, "checked: the token sees the zone of api.example.com") {
+				t.Errorf("exit %d stderr %q, want exit 0 with the checks of account acct", code, errout)
+			}
+			if len(a.stores) != 1 || !strings.Contains(a.stores[0], `"value":"right-token"`) || len(a.statusRequests) != 1 {
+				t.Errorf("stores %q and %d status requests, want the value stored once and one status request", a.stores, len(a.statusRequests))
+			}
+		})
 	}
+}
+
+// Each value typed in the guide is a check of its own.
+func TestGuideAsksForTheAppliedAccountAgainAfterARefusal(t *testing.T) {
+	fakeCloudflare(t, "right-token", "example.com")
+	a := &typedTokenAgent{held: `[]`, status: http.StatusOK, credential: appliedStatus(t, "acct")}
+	code, _, errout := a.setToken(t, ingressKedgrYMLWithoutAccount, []string{"mistyped-token", "right-token"})
+	if code != 0 || !strings.Contains(errout, "not stored: Cloudflare does not accept this token") || !strings.Contains(errout, acceptedNote) {
+		t.Errorf("exit %d stderr %q, want a refusal and then the checks of account acct", code, errout)
+	}
+	if len(a.stores) != 1 || !strings.Contains(a.stores[0], `"value":"right-token"`) || len(a.statusRequests) != 2 {
+		t.Errorf("stores %q and %d status requests, want the second value stored and two status requests", a.stores, len(a.statusRequests))
+	}
+}
+
+func TestTypedTokenIsStoredWhenTheAppliedAccountIsNotKnown(t *testing.T) {
+	const marker = "agent-marker-51"
+	for _, tc := range []struct {
+		name, credential string
+		status           int
+		note             string
+	}{
+		{"no applied account", appliedStatus(t, ""), http.StatusOK, noAppliedAccountNote},
+		{"no such route", `{"code":"not_found","message":"` + marker + ` test-token"}`, http.StatusNotFound, unknownAppliedNote},
+		{"server error", `{"code":"operation_failed","message":"` + marker + ` test-token"}`, http.StatusInternalServerError, unknownAppliedNote},
+		{"status of another project", strings.Replace(appliedStatus(t, "acct"), `"demo"`, `"`+marker+`"`, 1), http.StatusOK, unknownAppliedNote},
+		{"not a status", marker + " test-token", http.StatusOK, unknownAppliedNote},
+		{"no answer", "", 0, unknownAppliedNote},
+	} {
+		for caller, args := range typedTokenCallers {
+			t.Run(tc.name+"/"+caller, func(t *testing.T) {
+				_, requests := fakeCloudflare(t, "right-token", "example.com")
+				a := &typedTokenAgent{held: `[]`, status: tc.status, credential: tc.credential}
+				code, out, errout := a.setToken(t, ingressKedgrYMLWithoutAccount, []string{"typed-value"}, args...)
+				if code != 0 || strings.Count(errout, "checked:") != 1 || strings.Count(errout, tc.note+"\n") != 1 {
+					t.Errorf("exit %d stderr %q, want exit 0 and only the note %q", code, errout, tc.note)
+				}
+				for _, private := range []string{marker, "test-token"} {
+					assertNotPrinted(t, private, out, errout)
+				}
+				if len(a.stores) != 1 || !strings.Contains(a.stores[0], `"value":"typed-value"`) || len(a.statusRequests) == 0 {
+					t.Errorf("stores %q and %d status requests, want the value stored after a status request", a.stores, len(a.statusRequests))
+				}
+				if n := requests.Load(); n != 0 {
+					t.Errorf("Cloudflare received %d requests, want none", n)
+				}
+			})
+		}
+	}
+}
+
+func TestAppliedAccountIsNotAskedForWithoutNeed(t *testing.T) {
+	// Applied ingress uses another account here, so using it would refuse the token that the manifest's account accepts.
+	other := appliedStatus(t, "acct-other")
+	for caller, args := range typedTokenCallers {
+		t.Run("account in the manifest/"+caller, func(t *testing.T) {
+			fakeCloudflare(t, "right-token", "example.com")
+			a := &typedTokenAgent{held: `[]`, status: http.StatusOK, credential: other}
+			code, _, errout := a.setToken(t, ingressKedgrYML, []string{"right-token"}, args...)
+			if code != 0 || !strings.Contains(errout, acceptedNote+"\n") || len(a.stores) != 1 || len(a.statusRequests) != 0 {
+				t.Errorf("exit %d stderr %q, %d stores, status requests %q: want the manifest's account checked and no status request", code, errout, len(a.stores), a.statusRequests)
+			}
+		})
+	}
+	t.Run("piped value", func(t *testing.T) {
+		_, requests := fakeCloudflare(t, "right-token", "example.com")
+		withStdin(t, "piped-value\n")
+		a := &typedTokenAgent{held: `[]`, status: http.StatusOK, credential: other}
+		code, _, errout := a.setToken(t, ingressKedgrYMLWithoutAccount, nil, "CF_TOKEN")
+		if code != 0 || errout != "" || len(a.stores) != 1 || len(a.statusRequests) != 0 || requests.Load() != 0 {
+			t.Errorf("exit %d stderr %q, %d stores, status requests %q, %d Cloudflare requests: want the value stored without a check", code, errout, len(a.stores), a.statusRequests, requests.Load())
+		}
+	})
 }

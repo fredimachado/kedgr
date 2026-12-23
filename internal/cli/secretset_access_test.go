@@ -111,7 +111,7 @@ func TestAccessTokenTemplatePermissions(t *testing.T) {
 			if tc.access {
 				m.Ingress.Cloudflare.Access = &manifest.CloudflareAccess{Login: []string{"onetimepin"}, Policies: map[string]manifest.AccessPolicy{"family": {Emails: []string{"a@example.com"}}}}
 			}
-			g := guideFor(m, "prod", "CF_TOKEN", "")
+			g := guideFor(m, "prod", "CF_TOKEN", "", nil)
 			text := guideText(g)
 			link := urlLine(t, text)
 			if !strings.HasPrefix(link, "https://dash.cloudflare.com/?to=/:account/api-tokens&permissionGroupKeys=%5B%7B") {

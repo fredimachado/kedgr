@@ -149,7 +149,7 @@ type permissionGroup struct {
 
 // TestGuideForGHCRLinksAClassicTokenThatOnlyReadsPackages checks the guide for the ghcr.io password.
 func TestGuideForGHCRLinksAClassicTokenThatOnlyReadsPackages(t *testing.T) {
-	g := guideFor(&manifest.Manifest{Project: "demo"}, "prod", "GHCR_TOKEN", "ghcr.io")
+	g := guideFor(&manifest.Manifest{Project: "demo"}, "prod", "GHCR_TOKEN", "ghcr.io", nil)
 	if len(g.intro) == 0 || !strings.Contains(g.intro[0], "GHCR_TOKEN") || !strings.Contains(g.intro[0], "ghcr.io") {
 		t.Fatalf("first line %q does not name the secret and ghcr.io", g.intro)
 	}
@@ -158,7 +158,7 @@ func TestGuideForGHCRLinksAClassicTokenThatOnlyReadsPackages(t *testing.T) {
 		t.Fatalf("link %s", u)
 	}
 
-	g = guideFor(nil, "prod", "GHCR_TOKEN", "ghcr.io")
+	g = guideFor(nil, "prod", "GHCR_TOKEN", "ghcr.io", nil)
 	if got := parseLink(t, urlLine(t, guideText(g))).Query().Get("description"); got != "kedgr-prod" {
 		t.Fatalf("without a manifest the description is %q, want kedgr-prod", got)
 	}
@@ -167,7 +167,7 @@ func TestGuideForGHCRLinksAClassicTokenThatOnlyReadsPackages(t *testing.T) {
 // TestGuideForCloudflareTokenLinksTheTemplateWithBothPermissions checks the guide for the managed ingress API token.
 func TestGuideForCloudflareTokenLinksTheTemplateWithBothPermissions(t *testing.T) {
 	on := true
-	g := guideFor(cloudflareManifest(&on), "prod", "CF_TOKEN", "")
+	g := guideFor(cloudflareManifest(&on), "prod", "CF_TOKEN", "", nil)
 	link := urlLine(t, guideText(g))
 	if !strings.HasPrefix(link, "https://dash.cloudflare.com/?to=/:account/api-tokens&permissionGroupKeys=") {
 		t.Fatalf("link %s is not Cloudflare's account token template", link)
@@ -184,7 +184,7 @@ func TestGuideForCloudflareTokenLinksTheTemplateWithBothPermissions(t *testing.T
 	}
 
 	off := false
-	g = guideFor(cloudflareManifest(&off), "prod", "CF_TOKEN", "")
+	g = guideFor(cloudflareManifest(&off), "prod", "CF_TOKEN", "", nil)
 	link = urlLine(t, guideText(g))
 	if want := []permissionGroup{{"c07321b023e944ff818fec44d8203567", "edit"}}; !slices.Equal(permissionGroups(t, link), want) {
 		t.Fatalf("with dns off the permission groups are %+v, want %+v", permissionGroups(t, link), want)
@@ -315,7 +315,7 @@ func TestGuideForOtherSecrets(t *testing.T) {
 	on := true
 	m := cloudflareManifest(&on)
 
-	other := guideFor(nil, "prod", "PRIVATE_TOKEN", "registry.example.com")
+	other := guideFor(nil, "prod", "PRIVATE_TOKEN", "registry.example.com", nil)
 	if len(other.intro) != 1 || !strings.Contains(other.intro[0], "registry.example.com") || strings.Contains(guideText(other), "https://") {
 		t.Fatalf("other registry gives %q, want one line naming the host and no link", other.intro)
 	}
@@ -326,11 +326,11 @@ func TestGuideForOtherSecrets(t *testing.T) {
 		{"DB_URL", nil},
 		{"DB_URL", m},
 	} {
-		if g := guideFor(tc.m, "prod", tc.name, ""); len(g.intro) != 0 {
+		if g := guideFor(tc.m, "prod", tc.name, "", nil); len(g.intro) != 0 {
 			t.Fatalf("%s gives %q, want no intro", tc.name, g.intro)
 		}
 	}
-	ghcr := guideText(guideFor(m, "prod", "CF_TOKEN", "ghcr.io"))
+	ghcr := guideText(guideFor(m, "prod", "CF_TOKEN", "ghcr.io", nil))
 	if !strings.Contains(ghcr, "https://github.com/settings/tokens/new") || strings.Contains(ghcr, "dash.cloudflare.com") {
 		t.Fatalf("the Cloudflare secret with --registry ghcr.io gives %q, want the GHCR guide", ghcr)
 	}
@@ -1458,14 +1458,14 @@ func TestCloudflareTokenChecksComposeHostnameZones(t *testing.T) {
 	if err := json.Unmarshal([]byte(data), &m); err != nil {
 		t.Fatal(err)
 	}
-	result := cloudflareCheck(&m, "dev")(context.Background(), "right-token")
+	result := cloudflareCheck(&m, "dev", nil)(context.Background(), "right-token")
 	if !strings.Contains(result.refusal, "the token sees no zone for shop.other.com in account acct") {
 		t.Errorf("Compose zone refusal missing: %+v", result)
 	}
 	off := false
 	m.Ingress.Cloudflare.DNS = &off
 	fake.FailRequests("GET", "/zones", http.StatusForbidden)
-	result = cloudflareCheck(&m, "dev")(context.Background(), "right-token")
+	result = cloudflareCheck(&m, "dev", nil)(context.Background(), "right-token")
 	if result.refusal != "" {
 		t.Errorf("DNS off still checks zones: %+v", result)
 	}

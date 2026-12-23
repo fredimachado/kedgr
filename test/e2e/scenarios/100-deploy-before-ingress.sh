@@ -1,6 +1,7 @@
 #!/bin/bash
 # A deploy before managed ingress runs with a warning. The first ingress apply needs a Cloudflare account, and publishes the
-# hostnames. A later apply without account_id uses the applied account and leaves the placed connector running.
+# hostnames. A later apply without account_id uses the applied account and leaves the placed connector running. A token typed
+# for that manifest is checked against the applied account before it replaces the stored one.
 set -euo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -28,6 +29,29 @@ warning='role main: hostnames not published: managed ingress is not applied; run
 
 die() { fail "$1" "${2:-}"; finish; }
 fake_state() { curl_local -f "http://$addr/_fake/state"; }
+
+# type_token NAME VALUE TEXT EXIT: types VALUE at the hidden prompt of secret set, waits for TEXT and the exit code EXIT, and
+# leaves the last screen in $screen. The driver replaces the value in what it writes and fails when the screen shows it.
+type_token() {
+  local dir="$LOG/tui-ingress-token-$1" out
+  export KEDGR_CF100_TYPED_TOKEN=$2
+  (umask 077; jq -n --arg value "$2" --arg text "$3" --argjson exit "$4" '[{wait_text:"Value of CF_API_TOKEN (hidden"},
+    {type:$value},{keys:["enter"]},{wait_text:$text,timeout:"60s"},{expect_exit:$exit},{snapshot:"complete"}]' >"$work/typed.json") ||
+    die 'prepare the typed token'
+  out=$("$TUI_BIN" --command "$BIN secret set CF_API_TOKEN -e $ENVN --config $RUN/admin.json --manifest-dir $MAN" \
+    --size 240x40 --script "$work/typed.json" --out "$dir" --timeout 90s --redact-env KEDGR_CF100_TYPED_TOKEN \
+    --env "KEDGR_CLOUDFLARE_API_URL=http://$addr/client/v4" 2>&1) || die "type the $1 token" "$out"
+  unset KEDGR_CF100_TYPED_TOKEN
+  screen=$(cat "$dir/complete.txt") || die "read the screen of the $1 token"
+}
+
+# cloudflare_answers SUMMARY: ingress status reads the hostname's record from Cloudflare with the stored token.
+cloudflare_answers() {
+  status=$(adm ingress status --json) || die "$1: read ingress status"
+  jq -e --arg host "$hostname" '(.cloudflare // "") != "unavailable" and any(.routes[]; .hostname == $host and .dns == "managed")' \
+    <<<"$status" >/dev/null || die "$1" "$status"
+  pass "$1"
+}
 
 # manifest INGRESS [no-account]: INGRESS is 1 for managed ingress with a hostname; no-account omits its account_id.
 manifest() {
@@ -132,7 +156,7 @@ cleanup() {
       cleanup_fail 'confirm ownership of the connector image tag'
     fi
   fi
-  rm -f "$token_file" "$work/connector.tar" "$work/stage/usr/local/bin/cloudflared" || cleanup_fail 'delete fixture files'
+  rm -f "$token_file" "$work/typed.json" "$work/connector.tar" "$work/stage/usr/local/bin/cloudflared" || cleanup_fail 'delete fixture files'
   if [ -d "$work/stage" ]; then
     rmdir "$work/stage/usr/local/bin" "$work/stage/usr/local" "$work/stage/usr" "$work/stage" ||
       cleanup_fail 'remove the image staging directories'
@@ -253,5 +277,21 @@ expect_contains 'the text preview names the source of the account' "$out" 'accou
 out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'ingress apply without the account exits 0' "$out"
 after=$(d service inspect "$connector" --format '{{.Version.Index}}') || die 'read the connector service version again'
 expect_eq 'removing account_id leaves the connector service untouched' "$before" "$after"
+
+# 8. A mistyped token is refused for the applied account, and the stored one stays.
+wrong=$(openssl rand -hex 32) || die 'create a token that Cloudflare refuses'
+type_token refused "$wrong" 'not stored: Cloudflare does not accept this token' 1
+expect_contains 'the prompt says that a token is stored' "$screen" 'CF_API_TOKEN is already stored. The new value replaces it.'
+expect_not_contains 'a mistyped token gets no unchecked note' "$screen" 'not checked:'
+cloudflare_answers 'the stored token still works after a mistyped one'
+
+# 9. A pipe makes no check, so it can store that token. A good token, typed, is checked and replaces it.
+out=$(printf '%s\n' "$wrong" | adm secret set CF_API_TOKEN --manifest-dir "$MAN" 2>&1) || die 'pipe the wrong token' "$out"
+expect_not_contains 'a piped token is not checked' "$out" 'checked:'
+status=$(adm ingress status --json) || die 'read ingress status with the wrong token'
+jq -e '.cloudflare == "unavailable"' <<<"$status" >/dev/null || die 'the wrong token cannot read Cloudflare' "$status"
+type_token accepted "$(cat "$token_file")" "checked: Cloudflare accepts the token, and it can read tunnels in account $account" 0
+expect_contains 'the check covers the zone of the hostname' "$screen" "checked: the token sees the zone of $hostname"
+cloudflare_answers 'the typed token replaces the stored one'
 
 finish
