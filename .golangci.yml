@@ -61,6 +61,12 @@ linters:
         - pattern: '^state\.Store\.FailRotationCommitForTest$'
           pkg: '^kedgr/internal/state$'
           msg: FailRotationCommitForTest makes every key rotation fail; only tests may call it.
+        - pattern: '^runtime\.GC$'
+          pkg: '^runtime$'
+          msg: A forced collection can wait very long under load; bound allocations with testalloc.Bytes.
+        - pattern: '^runtime\.MemStats\.TotalAlloc$'
+          pkg: '^runtime$'
+          msg: TotalAlloc counts the whole process; bound allocations with testalloc.Bytes.
     funlen:
       lines: 580
       statements: -1
@@ -82,6 +88,9 @@ linters:
       - linters: [forbidigo]
         text: 'FailRotationCommitForTest makes every key rotation fail; only tests may call it\.'
         path: '_test\.go$'
+      - linters: [forbidigo]
+        text: 'bound allocations with testalloc\.Bytes\.'
+        path-except: '_test\.go$'
       - linters: [errcheck]
         path: '_test\.go$'
       - linters: [errcheck]

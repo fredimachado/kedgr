@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+
+	"kedgr/internal/testalloc"
 )
 
 func TestFramesRoundTripForEveryKind(t *testing.T) {
@@ -331,14 +333,8 @@ func TestReadFrameAllocationTracksInput(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, wire := range [][]byte{full.Bytes(), full.Bytes()[:headerSize]} {
-			r := bytes.NewReader(wire)
-			runtime.GC()
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			_, _, _ = ReadFrame(r)
-			runtime.ReadMemStats(&after)
-			allocated := after.TotalAlloc - before.TotalAlloc
 			limit := uint64(8192 + 8*len(wire))
+			allocated := testalloc.Bytes(t, limit, func() { _, _, _ = ReadFrame(bytes.NewReader(wire)) })
 			if allocated > limit {
 				t.Errorf("input %d declared %d: allocated %d, limit %d", len(wire), size, allocated, limit)
 			}

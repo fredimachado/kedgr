@@ -11,9 +11,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"math/big"
-	"runtime"
 	"strings"
 	"testing"
+
+	"kedgr/internal/testalloc"
 )
 
 func TestWrapAndUnwrap(t *testing.T) {
@@ -409,19 +410,17 @@ func TestOverlongLineIsRefusedBeforeDecoding(t *testing.T) {
 	}
 	publicWire := bytes.Repeat([]byte{'A'}, 1<<20)
 	answerWire := append([]byte(answerPrefix), publicWire...)
+	const limit = 8 << 10
 	for name, refuse := range map[string]func() error{
 		"public line": func() error { _, err := ParsePublicLine(publicWire); return err },
 		"answer":      func() error { _, err := p.Unwrap(answerWire); return err },
 	} {
-		runtime.GC()
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		err := refuse()
-		runtime.ReadMemStats(&after)
+		var err error
+		allocated := testalloc.Bytes(t, limit, func() { err = refuse() })
 		if err == nil {
 			t.Errorf("%s: a megabyte accepted", name)
 		}
-		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 8<<10 {
+		if allocated > limit {
 			t.Errorf("%s: %d bytes allocated for a refused megabyte", name, allocated)
 		}
 	}

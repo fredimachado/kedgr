@@ -9,10 +9,11 @@ import (
 	"io"
 	"reflect"
 	"regexp"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"kedgr/internal/testalloc"
 )
 
 type fakeSource struct {
@@ -128,14 +129,10 @@ func TestLogFrameAllocationTracksInput(t *testing.T) {
 	for _, size := range []int{0, 64, 4096, MaxFrameBytes} {
 		wire := []byte(frame(1, strings.Repeat("x", size)))
 		for _, input := range [][]byte{wire, wire[:8]} {
-			r := bytes.NewReader(input)
-			runtime.GC()
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			_ = decode(r, false, Identity{}, Options{}, func(Record) error { return nil })
-			runtime.ReadMemStats(&after)
-			allocated := after.TotalAlloc - before.TotalAlloc
 			limit := uint64(16384 + 12*len(input))
+			allocated := testalloc.Bytes(t, limit, func() {
+				_ = decode(bytes.NewReader(input), false, Identity{}, Options{}, func(Record) error { return nil })
+			})
 			if allocated > limit {
 				t.Errorf("input %d declared %d: allocated %d, limit %d", len(input), size, allocated, limit)
 			}

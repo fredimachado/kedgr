@@ -1766,7 +1766,8 @@ func isTestInfraPkgPath(pp string) bool {
 		strings.HasSuffix(base, "/dialtest") ||
 		strings.HasSuffix(base, "/setuptest") ||
 		strings.HasSuffix(base, "/selfupdatetest") ||
-		strings.HasSuffix(base, "/swarmjointest")
+		strings.HasSuffix(base, "/swarmjointest") ||
+		strings.HasSuffix(base, "/testalloc")
 }
 
 func allInHelperTestPkgs(prodFuncs []string) bool {
@@ -1793,7 +1794,8 @@ func isHelperTestPkgKey(key string) bool {
 		strings.Contains(key, "/credtest.") ||
 		strings.Contains(key, "/dialtest.") ||
 		strings.Contains(key, "/selfupdatetest.") ||
-		strings.Contains(key, "/swarmjointest.")
+		strings.Contains(key, "/swarmjointest.") ||
+		strings.Contains(key, "/testalloc.")
 }
 
 func isModulePkg(pp string) bool {

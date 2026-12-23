@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +12,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/session"
 	"kedgr/internal/strictjson"
+	"kedgr/internal/testalloc"
 )
 
 func TestDeepBodiesUseLinearMemory(t *testing.T) {
@@ -22,27 +22,27 @@ func TestDeepBodiesUseLinearMemory(t *testing.T) {
 	body := []byte(`{"value":` + nested + `}`)
 	for _, tc := range []struct {
 		name  string
-		value any
+		value func() any
 		want  error
 	}{
-		{"string", &struct {
-			Value string `json:"value"`
-		}{}, strictjson.ErrInvalid},
-		{"any", &struct {
-			Value any `json:"value"`
-		}{}, nil},
+		{"string", func() any {
+			return &struct {
+				Value string `json:"value"`
+			}{}
+		}, strictjson.ErrInvalid},
+		{"any", func() any {
+			return &struct {
+				Value any `json:"value"`
+			}{}
+		}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runtime.GC()
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			err := strictjson.Unmarshal(body, tc.value)
-			runtime.ReadMemStats(&after)
+			var err error
+			limit := uint64(len(body)) * 64
+			allocated := testalloc.Bytes(t, limit, func() { err = strictjson.Unmarshal(body, tc.value()) })
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("error: %v, want %v", err, tc.want)
 			}
-			allocated := after.TotalAlloc - before.TotalAlloc
-			limit := uint64(len(body)) * 64
 			t.Logf("body=%d allocated=%d limit=%d", len(body), allocated, limit)
 			if allocated > limit {
 				t.Errorf("allocated %d bytes for %d-byte body; limit %d", allocated, len(body), limit)
@@ -77,26 +77,25 @@ func TestDeepSiblingObjectsUseLinearMemory(t *testing.T) {
 			var maxDepth, maxSize int
 			for depth := tc.start; depth <= tc.end; depth++ {
 				body := []byte(`{"value":` + strings.Repeat(`{"d":`, depth) + tc.value + strings.Repeat("}", depth) + `}`)
-				var got struct {
-					Value string `json:"value"`
-				}
-				runtime.GC()
-				var before, after runtime.MemStats
-				runtime.ReadMemStats(&before)
-				err := strictjson.Unmarshal(body, &got)
-				runtime.ReadMemStats(&after)
+				var err error
+				limit := uint64(len(body)) * 96
+				allocated := testalloc.Bytes(t, limit, func() {
+					var got struct {
+						Value string `json:"value"`
+					}
+					err = strictjson.Unmarshal(body, &got)
+				})
 				if !errors.Is(err, strictjson.ErrInvalid) {
 					t.Fatalf("depth %d: got %v", depth, err)
 				}
-				allocated := after.TotalAlloc - before.TotalAlloc
 				if depth == 8703 {
 					t.Logf("depth=%d body=%d allocated=%d", depth, len(body), allocated)
 				}
 				if allocated > maxAlloc {
 					maxAlloc, maxDepth, maxSize = allocated, depth, len(body)
 				}
-				if limit := uint64(len(body)) * 96; allocated > limit {
-					t.Errorf("depth=%d body=%d allocated=%d limit=%d", depth, len(body), allocated, limit)
+				if allocated > limit {
+					t.Fatalf("depth=%d body=%d allocated=%d limit=%d", depth, len(body), allocated, limit)
 				}
 			}
 			t.Logf("maximum depth=%d body=%d allocated=%d", maxDepth, maxSize, maxAlloc)

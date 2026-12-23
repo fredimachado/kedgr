@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"kedgr/internal/testalloc"
 )
 
 func pinnedReport(t *testing.T, name string) []byte {
@@ -328,7 +330,7 @@ func TestParseImageStreamsResults(t *testing.T) {
 	if bytes.Count(data, []byte("null")) != 1 || bytes.Count(data, []byte("{}")) != count-1 {
 		t.Fatal("fixture must have one malformed result followed by tiny results")
 	}
-	allocated := allocatedBytes(t, func() { got, err = ParseImage(data, imageID(1)) })
+	allocated := testalloc.Bytes(t, resultAllocationCeiling, func() { got, err = ParseImage(data, imageID(1)) })
 	t.Logf("bytes=%d results=%d allocated=%d ceiling=%d", len(data), count, allocated, resultAllocationCeiling)
 	if !errors.Is(err, errImageReport) || got != nil {
 		t.Fatalf("malformed first result: %+v, %v", got, err)
@@ -352,7 +354,7 @@ func TestParseImageBoundsVulnerabilityAllocation(t *testing.T) {
 	}
 	var got []Finding
 	var err error
-	allocated := allocatedBytes(t, func() { got, err = ParseImage(data, imageID(1)) })
+	allocated := testalloc.Bytes(t, vulnerabilityAllocationCeiling, func() { got, err = ParseImage(data, imageID(1)) })
 	t.Logf("bytes=%d vulnerabilities=%d allocated=%d ceiling=%d", len(data), count, allocated, vulnerabilityAllocationCeiling)
 	if !errors.Is(err, errImageReport) || got != nil {
 		t.Fatalf("excess vulnerability records: %+v, %v", got, err)
