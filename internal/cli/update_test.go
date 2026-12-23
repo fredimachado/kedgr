@@ -75,7 +75,8 @@ func TestUpdateUsage(t *testing.T) {
 		{[]string{"--version", "--"}, "usage: kedgr update [--check] [--version VERSION] [--json]"},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
-			updateFixture(t)
+			original := updateConfig
+			t.Cleanup(func() { updateConfig = original })
 			updateConfig = func() (selfupdate.Config, error) {
 				t.Error("updateConfig called for invalid usage")
 				return selfupdate.Config{}, nil

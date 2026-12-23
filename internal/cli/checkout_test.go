@@ -35,9 +35,8 @@ func checkoutRepo(t *testing.T, files map[string]string) (string, string) {
 	}
 	dir := t.TempDir()
 	gitRunIn(t, dir, "init", "-q")
-	gitRunIn(t, dir, "config", "user.email", "test@example.com")
-	gitRunIn(t, dir, "config", "user.name", "Test")
-	gitRunIn(t, dir, "config", "core.autocrlf", "false")
+	// Written as a file because each git config call starts a process, which is slow on Windows.
+	appendGitConfig(t, dir, "[user]\n\temail = test@example.com\n\tname = Test\n[core]\n\tautocrlf = false\n")
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
 			t.Fatal(err)
@@ -46,6 +45,20 @@ func checkoutRepo(t *testing.T, files map[string]string) (string, string) {
 	gitRunIn(t, dir, "add", "-A")
 	gitRunIn(t, dir, "commit", "-q", "-m", "manifest")
 	return dir, gitRunIn(t, dir, "rev-parse", "HEAD")
+}
+
+func appendGitConfig(t *testing.T, dir, settings string) {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(dir, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func gitRunIn(t *testing.T, dir string, args ...string) string {
