@@ -4,7 +4,8 @@
 # Postgres Compose app runs on db, a replicated image app runs on tier=api, and an image app with a named volume runs on
 # api (with Kedgr creating the volume labelled through the node). While db is drained, a deploy and a restart of Postgres
 # are refused and its container keeps running. Volume backups of both data apps upload to fakes3, and
-# restoring Postgres's backup lands on db with the seeded row intact. An unsatisfiable label placement, a data-moving
+# restoring Postgres's backup lands on db with the seeded row intact. A Postgres job whose command outlives its timeout on
+# db is refused another run until that command ends. An unsatisfiable label placement, a data-moving
 # placement change, and kedgr migrate are each refused with their exact diagnostics and leave services, releases and
 # volumes unchanged. Managed ingress connector placement is then exercised with fakecloudflare and fakecloudflared:
 # every_server with tier=api starts on s3 alone, grows to s2 and s3 once s2 gains tier=api, refuses kedgr scale ingress,
@@ -216,6 +217,11 @@ backups:
     app: cache
     volume: cachedata
     destination: offsite
+jobs:
+  outlive:
+    app: pg
+    timeout: 10s
+    command: ["sh", "-c", "[ -e /tmp/outlive.done ] && exit 0; mkfifo /tmp/outlive.fifo && cat /tmp/outlive.fifo && rm /tmp/outlive.fifo && touch /tmp/outlive.done"]
 YML
 }
 write_placement_manifest api api
@@ -321,6 +327,34 @@ expect_eq "pg's container is unchanged and running" "$pg_before" "$pg_after"
 inside "$s1" docker node update --availability active "$node2" >/dev/null </dev/null || die "cannot reactivate db"
 out=$(cli deploy pg --manifest-dir "$mdir" </dev/null 2>&1); code=$?
 expect_code "deploy pg once db is active again" 0 "$code" "$out"
+
+# Step 4c: a job of pg runs as an exec on s2, which Docker cannot stop: past its timeout the command goes on. s1's Docker does
+# not know that exec, so only an agent that asks s2 refuses the next run. The command blocks on a FIFO until it is fed, and
+# leaves a marker on its way out so the run after it ends at once.
+out=$(cli job run outlive </dev/null 2>&1); code=$?
+expect_code "the job on db runs into its timeout" 1 "$code" "$out"
+expect_contains "the run says it timed out" "$out" "timed out after 10s"
+out=$(cli exec pg -- test -p /tmp/outlive.fifo </dev/null 2>&1); code=$?
+expect_code "the timed-out job's command still runs on db" 0 "$code" "$out"
+out=$(cli job run outlive </dev/null 2>&1); code=$?
+expect_code "a run while the command still runs on db is refused" 1 "$code" "$out"
+expect_contains "the refusal says the job is running" "$out" "job is already running"
+# The write opens the FIFO, which waits for its reader; timeout bounds it if the command is gone.
+out=$(cli exec pg -- timeout 30 sh -c 'echo go > /tmp/outlive.fifo' </dev/null 2>&1); code=$?
+expect_code "feed the job's command so it ends" 0 "$code" "$out"
+# outlive_admitted runs the job once and keeps its answer. It fails, and wait_for retries, only on the CLI's exact refusal of a
+# job whose command still runs; any other answer ends the wait, and the first run admitted must succeed.
+outlive_admitted() {
+  local code
+  cli job run outlive </dev/null >"$LOG/placement-job-rerun.out" 2>&1; code=$?
+  echo "$code" >"$LOG/placement-job-rerun.code"
+  ! { [ "$code" -eq 1 ] && grep -qxF "agent returned HTTP 409: job is already running" "$LOG/placement-job-rerun.out"; }
+}
+if wait_for "a run after the command ended" outlive_admitted; then
+  expect_code "the first run admitted after the command ended succeeds" 0 "$(cat "$LOG/placement-job-rerun.code")" "$(cat "$LOG/placement-job-rerun.out")"
+else
+  fail "the job is admitted again once its command has ended" "$(cat "$LOG/placement-job-rerun.out")"
+fi
 
 # Step 5: deploy web (2 replicas on tier=api). Every running replica runs on api and is healthy.
 out=$(cli deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?

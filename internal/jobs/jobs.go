@@ -60,6 +60,9 @@ type Outcome struct {
 
 // LingeringExec is a Docker exec that may outlive the run that started it.
 type LingeringExec struct {
+	// Server names the server whose Docker runs the exec, as engine.Hosts finds it. Another server's Docker does not know the
+	// exec, and its answer reads as one that ended.
+	Server    string
 	Container string
 	ID        string
 }
@@ -98,8 +101,8 @@ type Scheduler struct {
 	// Manifest returns the running manifest. It returns sql.ErrNoRows when nothing is deployed, which means no jobs.
 	Manifest func(ctx context.Context) (manifest.Manifest, error)
 	Runner   Runner
-	// ExecRunning reports whether an exec that a run left behind (Outcome.Exec) still runs, and false for one Docker no longer
-	// holds. Nil means such an exec never keeps the job running.
+	// ExecRunning reports whether an exec that a run left behind (Outcome.Exec) still runs, and false for one that nobody can
+	// answer for any more: Docker no longer holds it, or its server is gone. Nil means such an exec never keeps the job running.
 	ExecRunning func(ctx context.Context, x LingeringExec) (bool, error)
 	// Now is the clock. Nil means time.Now.
 	Now func() time.Time
@@ -112,7 +115,7 @@ type Scheduler struct {
 	mu      sync.Mutex
 	running map[string]*activeRun // job name -> the run in progress, or the command it left running (guarded by mu)
 	base    context.Context       // Run's context, which on-demand runs outlive their request with
-	wg      sync.WaitGroup        // the runs in progress
+	wg      sync.WaitGroup        // the runs in progress, and the occurrences that wait for claimStillHeld's answer
 }
 
 // The details of an occurrence skipped because the job is running: its run is in progress or left its command running, or
@@ -190,6 +193,11 @@ func (s *Scheduler) step(ctx context.Context) {
 			continue
 		}
 		if sched, err := m.ParseSchedule(job.Schedule); err == nil && sched.Matches(cur) {
+			if s.lingers(name) {
+				// Its server can take execCheckLimit to say whether the command still runs. No other job waits for that.
+				s.wg.Go(func() { s.occur(ctx, m, name, job, cur) })
+				continue
+			}
 			s.occur(ctx, m, name, job, cur)
 		}
 	}

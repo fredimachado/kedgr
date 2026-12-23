@@ -371,7 +371,7 @@ func TestRunJobOfAComposeAppNamesTheExecItStoppedWaitingFor(t *testing.T) {
 	f.composeOf = []engine.ComposeContainer{{ID: "pg-1", Service: "postgres", State: "running", Number: 1}}
 	f.execID = "exec-9"
 	job := manifest.Job{App: "db", Command: []string{"x"}, Timeout: "1m"}
-	want := jobs.LingeringExec{Container: "pg-1", ID: "exec-9"}
+	want := jobs.LingeringExec{Server: "test", Container: "pg-1", ID: "exec-9"}
 
 	f.execErr = context.DeadlineExceeded
 	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
@@ -579,7 +579,7 @@ func TestRunJobOfAComposeAppNamesAnExecWhoseStartWasNotAnswered(t *testing.T) {
 	cancel(&jobs.Cancelled{By: "tok"})
 	select {
 	case got := <-done:
-		if !errors.Is(got.err, context.Canceled) || got.out.Exec == nil || *got.out.Exec != (jobs.LingeringExec{Container: "pg1", ID: "e1"}) {
+		if !errors.Is(got.err, context.Canceled) || got.out.Exec == nil || *got.out.Exec != (jobs.LingeringExec{Server: "test", Container: "pg1", ID: "e1"}) {
 			t.Fatalf("outcome %+v %v", got.out, got.err)
 		}
 	case <-time.After(testWait):

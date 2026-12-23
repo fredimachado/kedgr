@@ -216,7 +216,7 @@ func (c *Controller) runComposeCommand(ctx context.Context, m manifest.Manifest,
 	capCtx, cancel := captureContext(ctx)
 	defer cancel()
 	if err != nil && ctx.Err() != nil && execID != "" {
-		out.Exec = &jobs.LingeringExec{Container: id, ID: execID}
+		out.Exec = &jobs.LingeringExec{Server: composeTargetServer(site.server, c.hosts()), Container: id, ID: execID}
 	}
 	switch {
 	case err == nil:
