@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -164,4 +165,62 @@ func TestRemoteStreamsOutliveTheBoundOnceAnswered(t *testing.T) {
 			t.Errorf("log stream read %q, %v; want the line sent after the bound", b, err)
 		}
 	})
+}
+
+// logs.Tail and logs.Follow wait for their readers, so a canceled read of a daemon that stops answering ends at once, at each
+// request a log stream needs and in its body, for the agent's own daemon and for a registered server's.
+func TestCanceledLogReadsEndAtOnce(t *testing.T) {
+	hosts := map[string]func(dial dialFunc) *daemon{
+		"own":    func(dial dialFunc) *daemon { return newTestEngine(dial).daemon },
+		"remote": func(dial dialFunc) *daemon { return newRemoteHost(Remote{NodeID: "n2", Token: nodeToken}, dial) },
+	}
+	for name, host := range hosts {
+		for _, stage := range []string{"connect", "inspect", "headers", "body"} {
+			t.Run(name+"/"+stage, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					l := newPipeListener()
+					release := make(chan struct{})
+					if stage != "connect" {
+						serveOn(t, l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							inspect := r.URL.Path == "/v1.44/containers/c1/json"
+							if inspect && stage != "inspect" {
+								io.WriteString(w, `{"Id":"c1","Config":{"Tty":false}}`) //nolint:errcheck // The client's decode determines the result.
+								return
+							}
+							if stage == "body" {
+								w.(http.Flusher).Flush()
+							}
+							<-release
+						}))
+					}
+					t.Cleanup(func() { close(release) })
+					h := host(l.connect)
+					t.Cleanup(h.http.CloseIdleConnections)
+					ids := []logs.Identity{{ContainerID: "c1"}}
+					for call, read := range map[string]func(context.Context) error{
+						"Tail": func(ctx context.Context) error {
+							_, err := logs.Tail(ctx, h, ids, logs.Options{Tail: 1})
+							return err
+						},
+						"Follow": func(ctx context.Context) error {
+							return logs.Follow(ctx, h, ids, logs.Options{Tail: 1}, func(logs.Record) error { return nil })
+						},
+					} {
+						ctx, cancel := context.WithCancel(t.Context())
+						done := make(chan error, 1)
+						go func() { done <- read(ctx) }()
+						synctest.Wait()
+						canceled := time.Now()
+						cancel()
+						if err := <-done; !errors.Is(err, context.Canceled) {
+							t.Errorf("%s: %v, want the cancel", call, err)
+						}
+						if waited := time.Since(canceled); waited != 0 {
+							t.Errorf("%s ended %v after the cancel", call, waited)
+						}
+					}
+				})
+			})
+		}
+	}
 }
