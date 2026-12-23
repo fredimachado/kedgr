@@ -215,6 +215,7 @@ func newTestServerOpDeps(cluster *fakeServerOpCluster, hosts *fakeServerOpHosts,
 			}
 			return state.AppliedPlacementsReply{}, nil
 		},
+		hostedBindings: func(context.Context, string, scope.ID) ([]state.Binding, error) { return nil, nil },
 		journal: func(_ context.Context, line string) error {
 			*journals = append(*journals, line)
 			return nil
@@ -1267,4 +1268,92 @@ func TestServerDrainHealthUnansweredInspectDiagnostic(t *testing.T) {
 			t.Fatalf("drain with unanswered remote inspect: code=%d out=%q err=%q, want exit 1 %q", code, out.String(), errs.String(), want)
 		}
 	})
+}
+
+// An adopted service has no Kedgr label until its first deploy, restart or scale, so only the binding's service ID says
+// whose it is.
+func TestServerDrainWaitsForBoundServices(t *testing.T) {
+	envs := []agent.Hosted{
+		{Project: "shop", Environment: "prod", StateDir: "/var/lib/kedgr/shop-prod"},
+		{Project: "alpha", Environment: "prod", StateDir: "/var/lib/kedgr/alpha-prod"},
+	}
+	for _, tc := range []struct {
+		name    string
+		labels  string
+		boundID string
+		want    string // the service the drain waits for; empty when it waits for none
+	}{
+		{"no labels", `{}`, "svc1", "shop/prod/legacy role web"},
+		{"valid labels decide", `{"kedgr.project":"shop","kedgr.environment":"prod","kedgr.app":"api","kedgr.role":"worker"}`, "svc1", "shop/prod/api role worker"},
+		{"incomplete labels", `{"kedgr.project":"shop","kedgr.environment":"prod"}`, "svc1", "shop/prod/legacy role web"},
+		{"another service under the bound name", `{}`, "svc-gone", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cluster := newFakeServerOpCluster()
+				hosts := newFakeServerOpHosts()
+				spec := json.RawMessage(`{"Name":"legacy-web","Labels":` + tc.labels + `,"Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Healthcheck":{"Test":["CMD","true"]}},"Placement":{"Constraints":["node.labels.tier==api"]}}}`)
+				cluster.services = []engine.InventoryService{{ID: "svc1", Spec: spec}}
+				cluster.snaps["svc1"] = engine.ServiceSnapshot{ID: "svc1", Spec: spec}
+				cluster.tasks["svc1"] = []engine.ServiceTask{{ID: "t1", ServiceID: "svc1", NodeID: opAPI2NodeID, ContainerID: "c1", Slot: 1, DesiredState: "running", State: "running"}}
+				hosts.hosts["api1"].health["c2"] = "starting"
+				cluster.onDrain = func() {
+					cluster.mu.Lock()
+					defer cluster.mu.Unlock()
+					cluster.tasks["svc1"] = []engine.ServiceTask{{ID: "t2", ServiceID: "svc1", NodeID: opAPI1NodeID, ContainerID: "c2", Slot: 1, DesiredState: "running", State: "running"}}
+				}
+				var journals []string
+				deps := newTestServerOpDeps(cluster, hosts, envs, nil, &journals)
+				deps.hostedBindings = func(_ context.Context, stateDir string, _ scope.ID) ([]state.Binding, error) {
+					if stateDir == "/var/lib/kedgr/shop-prod" {
+						return []state.Binding{{App: "legacy", Role: "web", Name: "legacy-web", ServiceID: tc.boundID}}, nil
+					}
+					return []state.Binding{{App: "old", Role: "web", Name: "old-web", ServiceID: "svc-removed"}}, nil
+				}
+				drain := func(step, wantErr string) {
+					t.Helper()
+					wantCode, wantOut := 0, "drained api2; every moved task is ready elsewhere\n"
+					if wantErr != "" {
+						wantCode, wantOut = 1, ""
+					}
+					var out, errs bytes.Buffer
+					code := execServerOp(context.Background(), serverOpOptions{action: "drain", name: "api2", login: "ops", timeout: 10 * time.Second}, deps, &out, &errs)
+					if code != wantCode || out.String() != wantOut || errs.String() != wantErr {
+						t.Fatalf("%s: code=%d out=%q err=%q, want exit %d %q %q", step, code, out.String(), errs.String(), wantCode, wantOut, wantErr)
+					}
+				}
+				if tc.want == "" {
+					drain("drain", "")
+					return
+				}
+				unready := "drained api2, but " + tc.want + " is not confirmed ready elsewhere after 10s\n"
+				drain("drain", unready)
+				drain("retry on the drained node", unready)
+				hosts.hosts["api1"].health["c2"] = "healthy"
+				before := cluster.taskPollSeen
+				drain("retry with a healthy replacement", "")
+				if polls := cluster.taskPollSeen - before; polls != 1 {
+					t.Fatalf("a ready service was checked %d times, want once", polls)
+				}
+			})
+		})
+	}
+}
+
+func TestServerDrainRefusesUnreadableBindings(t *testing.T) {
+	envs := []agent.Hosted{{Project: "shop", Environment: "prod", StateDir: t.TempDir()}}
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dry run %t", dryRun), func(t *testing.T) {
+			cluster := newFakeServerOpCluster()
+			var journals []string
+			deps := newTestServerOpDeps(cluster, newFakeServerOpHosts(), envs, nil, &journals)
+			deps.hostedBindings = state.HostedBindings // the state directory holds no state.db
+			var out, errs bytes.Buffer
+			code := execServerOp(context.Background(), serverOpOptions{action: "drain", name: "api2", login: "ops", timeout: 10 * time.Second, dryRun: dryRun}, deps, &out, &errs)
+			want := "server-op: cannot read service bindings for shop/prod\n"
+			if code != 1 || out.Len() != 0 || errs.String() != want || len(cluster.updates) != 0 || len(journals) != 0 {
+				t.Fatalf("code=%d out=%q err=%q updates=%v journals=%v, want exit 1 %q and no update", code, out.String(), errs.String(), cluster.updates, journals, want)
+			}
+		})
+	}
 }

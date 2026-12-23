@@ -1,8 +1,9 @@
 #!/bin/bash
 # 106-server-ops exercises kedgr server drain, activate and remove across a three-server Swarm cluster:
 # s1 runs the agent (kedgr.server=s1), s2 is api1 (kedgr.server=api1), and s3 is api2 (kedgr.server=api2, tier=api).
-# It deploys a replicated image role (web) on tier=api and a volume-bearing image role (cache) pinned to api1, then
-# verifies:
+# It first adopts a service that has no Kedgr label, and verifies that server list counts its task and that drain waits
+# for its replacement. It then deploys a replicated image role (web) on tier=api and a volume-bearing image role (cache)
+# pinned to api1, and verifies:
 # - drain refused on api1 while cache holds pinned data there;
 # - drain on api2 moves web's tasks to api1 and prints the confirmed-health success text;
 # - activate restores api2 to active (and a second activate reports ok);
@@ -161,6 +162,63 @@ docker_versions_row() {
 wait_for "checks --cluster lists docker_versions with empty server" docker_versions_row ||
   die "checks --cluster did not list docker_versions with an empty server: $(cli checks --cluster --json </dev/null 2>&1)"
 pass "checks --cluster lists docker_versions with empty server"
+
+# Step 0: a service made by hand has no Kedgr label, and adoption leaves it so until its first deploy. The server list
+# counts it and a drain waits for it by the service ID the environment recorded.
+adopted_service="$PROJECT-$ENVN-handmade"
+inside "$s3" docker pull -q "$REG/e2e/web@$WEB_V1_DIGEST" >/dev/null </dev/null || die "cannot pull the image on s3"
+inside "$s1" docker service create --detach --name "$adopted_service" --network "$PROJECT-$ENVN" \
+  --constraint node.labels.tier==api --health-cmd true --health-interval 2s \
+  "$REG/e2e/web@$WEB_V1_DIGEST" >"$LOG/server-ops-adopted-create.out" 2>&1 </dev/null || die "cannot create the service to adopt"
+adopted_healthy_on() {
+  local ids
+  ids=$(complete_listing inside "$1" docker ps -q --filter health=healthy \
+    --filter "label=com.docker.swarm.service.name=$adopted_service") && [ -n "$ids" ]
+}
+wait_for "the service to adopt healthy on api2" adopted_healthy_on "$s3" || die "the service to adopt did not become healthy on api2"
+cp "$mdir/kedgr.yml" "$private/kedgr.yml.without-adopted" || die "cannot keep the manifest"
+cat >>"$mdir/kedgr.yml" <<YML
+  adopted:
+    kind: image
+    image: $REG/e2e/web
+    placement:
+      labels:
+        tier: api
+    roles:
+      main:
+        service: $adopted_service
+YML
+out=$(cli deploy adopted --adopt --version "$WEB_V1_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
+printf '%s\n' "$out" >"$LOG/server-ops-adopt.out"
+expect_code "adopt the service made by hand" 0 "$code" "$out"
+[ "$code" -eq 0 ] || finish
+adopted_spec=$(complete_listing inside "$s1" docker service inspect --format '{{json .Spec}}' "$adopted_service") ||
+  die "cannot inspect the adopted service"
+expect_eq "the adopted service has no Kedgr label" '[]' \
+  "$(jq -c '[.Labels, .TaskTemplate.ContainerSpec.Labels | (. // {}) | keys[] | select(startswith("kedgr."))]' <<<"$adopted_spec")"
+srv_json=$(cli server list --json </dev/null) || die "server list failed with an adopted service"
+expect_eq "server list counts the adopted task on api2" '{"api1":0,"api2":1}' \
+  "$(jq -c '[.[] | select(.name == "api1" or .name == "api2") | {(.name): .tasks}] | add | {api1, api2}' <<<"$srv_json")"
+
+# The replacement on api1 cannot be healthy within 1s: its first health probe runs 2s after its container started.
+inside "$s1" docker node update --label-add tier=api "$node2" >/dev/null </dev/null || die "cannot add tier=api to s2"
+out=$("$BIN" server drain api2 -e "$ENVN" --manifest-dir "$mdir" --timeout 1s </dev/null 2>&1); code=$?
+printf '%s\n' "$out" >"$LOG/server-ops-drain-adopted-short.out"
+expect_code "drain does not report success before the adopted service has a replacement" 1 "$code" "$out"
+expect_contains "the timeout names the adopted app and role" "$out" \
+  "drained api2, but $PROJECT/$ENVN/adopted role main is not confirmed ready elsewhere after 1s"
+out=$("$BIN" server drain api2 -e "$ENVN" --manifest-dir "$mdir" --timeout 2m </dev/null 2>&1); code=$?
+printf '%s\n' "$out" >"$LOG/server-ops-drain-adopted.out"
+expect_code "a second drain waits for the adopted service" 0 "$code" "$out"
+expect_contains "the second drain confirms the adopted service" "$out" "drained api2; every moved task is ready elsewhere"
+adopted_healthy_on "$s2"; code=$?
+expect_code "the adopted service is healthy on api1 when the drain succeeds" 0 "$code"
+
+# Leave the cluster and the manifest as the next steps expect them.
+out=$("$BIN" server activate api2 -e "$ENVN" --manifest-dir "$mdir" </dev/null 2>&1) || die "cannot activate api2 again: $out"
+out=$(cli remove adopted </dev/null 2>&1) || die "cannot remove the adopted app: $out"
+inside "$s1" docker node update --label-rm tier "$node2" >/dev/null </dev/null || die "cannot take tier off s2"
+cp "$private/kedgr.yml.without-adopted" "$mdir/kedgr.yml" || die "cannot restore the manifest"
 
 # Step 1: deploy web (both replicas land on api2) and cache (pinned to api1 with volume cachedata).
 out=$(cli deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?

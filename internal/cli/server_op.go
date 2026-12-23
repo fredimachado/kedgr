@@ -65,6 +65,7 @@ type serverOpDeps struct {
 	cluster           serverOpCluster
 	hosts             serverOpHosts
 	appliedPlacements func(ctx context.Context, stateDir string, id scope.ID) (state.AppliedPlacementsReply, error)
+	hostedBindings    func(ctx context.Context, stateDir string, id scope.ID) ([]state.Binding, error)
 	journal           func(ctx context.Context, line string) error
 	now               func() time.Time
 	sleep             func(ctx context.Context, d time.Duration) error
@@ -159,6 +160,7 @@ func runServerOp(args []string, out, errout io.Writer) (code int) {
 		cluster:           eng.Cluster(),
 		hosts:             eng.Hosts(),
 		appliedPlacements: readHostedAppliedPlacements,
+		hostedBindings:    state.HostedBindings,
 		journal:           writeServerJournal,
 		now:               time.Now,
 		sleep:             sleepWithTimer,
@@ -322,12 +324,21 @@ func execServerDrain(ctx context.Context, opts serverOpOptions, deps serverOpDep
 		return 1
 	}
 	roleUptimes := map[string]time.Duration{}
+	bound := map[string]movedService{} // by service ID
 	for _, env := range envs {
 		id := scope.ID{Project: env.Project, Environment: env.Environment}
 		reply, err := deps.appliedPlacements(ctx, env.StateDir, id)
 		if err != nil {
 			fmt.Fprintf(errout, "server-op: cannot read applied placements for %s/%s\n", env.Project, env.Environment)
 			return 1
+		}
+		bindings, err := deps.hostedBindings(ctx, env.StateDir, id)
+		if err != nil {
+			fmt.Fprintf(errout, "server-op: cannot read service bindings for %s/%s\n", env.Project, env.Environment)
+			return 1
+		}
+		for _, b := range bindings {
+			bound[b.ServiceID] = movedService{project: env.Project, env: env.Environment, app: b.App, role: b.Role, validIdentity: true}
 		}
 		for _, r := range reply.Retained {
 			if r.Server == opts.name {
@@ -358,7 +369,7 @@ func execServerDrain(ctx context.Context, opts serverOpOptions, deps serverOpDep
 		return 0
 	}
 	alreadyDrained := target.Availability == "drain"
-	moved, err := collectMovedServices(ctx, deps.cluster, target, alreadyDrained, roleUptimes)
+	moved, err := collectMovedServices(ctx, deps.cluster, target, alreadyDrained, bound, roleUptimes)
 	if err != nil {
 		if alreadyDrained {
 			fmt.Fprintf(errout, "drained %s, but moved tasks could not be confirmed ready elsewhere\n", opts.name)
@@ -516,7 +527,10 @@ func nodeSatisfiesConstraints(target engine.Node, constraints []string) bool {
 	return true
 }
 
-func collectMovedServices(ctx context.Context, cluster serverOpCluster, target engine.Node, alreadyDrained bool, roleUptimes map[string]time.Duration) ([]movedService, error) {
+// collectMovedServices lists the services the drain of target waits for: those with a Kedgr label, and those bound holds by
+// their exact service ID, since an adopted service has no labels until its first deploy, restart or scale. Valid labels name
+// the service; without them its binding does.
+func collectMovedServices(ctx context.Context, cluster serverOpCluster, target engine.Node, alreadyDrained bool, bound map[string]movedService, roleUptimes map[string]time.Duration) ([]movedService, error) {
 	services, err := cluster.InventoryServices(ctx)
 	if err != nil {
 		return nil, err
@@ -533,8 +547,19 @@ func collectMovedServices(ctx context.Context, cluster serverOpCluster, target e
 		if err := json.Unmarshal(svc.Spec, &meta); err != nil {
 			return nil, fmt.Errorf("cannot decode service labels for %s", svc.ID)
 		}
-		if !isKedgrLabelledService(meta.Labels) {
-			continue
+		ms := movedService{
+			project: meta.Labels[scope.LabelProject],
+			env:     meta.Labels[scope.LabelEnvironment],
+			app:     meta.Labels["kedgr.app"],
+			role:    meta.Labels["kedgr.role"],
+		}
+		ms.validIdentity = validMovedServiceIdentity(ms.project, ms.env, ms.app, ms.role)
+		if !ms.validIdentity {
+			b, ok := bound[svc.ID]
+			if !ok && !isKedgrLabelledService(meta.Labels) {
+				continue
+			}
+			ms = b
 		}
 		var parsed struct {
 			Mode struct {
@@ -549,11 +574,6 @@ func collectMovedServices(ctx context.Context, cluster serverOpCluster, target e
 		if err := json.Unmarshal(svc.Spec, &parsed); err != nil {
 			return nil, fmt.Errorf("cannot decode service placement for %s", svc.ID)
 		}
-		project := meta.Labels[scope.LabelProject]
-		env := meta.Labels[scope.LabelEnvironment]
-		app := meta.Labels["kedgr.app"]
-		role := meta.Labels["kedgr.role"]
-		validIdentity := validMovedServiceIdentity(project, env, app, role)
 		if alreadyDrained {
 			// On a node that is already drained, task history may have been pruned; check every Kedgr service whose
 			// placement constraints target satisfies (meaning it could have run there).
@@ -576,14 +596,9 @@ func collectMovedServices(ctx context.Context, cluster serverOpCluster, target e
 				continue
 			}
 		}
-		ms := movedService{
-			serviceID:     svc.ID,
-			validIdentity: validIdentity,
-			global:        parsed.Mode.Global != nil,
-		}
-		if validIdentity {
-			ms.project, ms.env, ms.app, ms.role = project, env, app, role
-			if configured := roleUptimes[project+"/"+env+"/"+app+"/"+role]; configured > 0 {
+		ms.serviceID, ms.global = svc.ID, parsed.Mode.Global != nil
+		if ms.validIdentity {
+			if configured := roleUptimes[ms.project+"/"+ms.env+"/"+ms.app+"/"+ms.role]; configured > 0 {
 				if retained, err := deploy.RetainedUptime(configured, svc.Spec); err == nil {
 					ms.uptime = retained
 				}
