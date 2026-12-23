@@ -19,6 +19,12 @@ var (
 	errComposeHostnameName     = reason.Fixed(reason.ComposeHostnameName)
 )
 
+// composeTargetError is errComposeHostnameTarget for the published service that has no usable container.
+type composeTargetError struct{ service string }
+
+func (composeTargetError) Error() string { return errComposeHostnameTarget.Text() }
+func (composeTargetError) Unwrap() error { return errComposeHostnameTarget }
+
 // ComposeTarget returns the record of a non-one-off container of service, preferring running containers.
 // Within that group the lowest replica number wins, then the first name. With all replicas stopped, a stopped one is
 // returned so its probe fails. ok is false when service has no such container.
@@ -137,7 +143,7 @@ func (c *Controller) liveComposeWants(ctx context.Context, m manifest.Manifest, 
 	for _, h := range hosts {
 		ctr, found := ComposeTarget(containers, h.Service)
 		if !found || ctr.State != "running" || !slices.Contains(ctr.Networks, network.ID) {
-			return nil, errComposeHostnameTarget
+			return nil, composeTargetError{h.Service}
 		}
 		if !validComposeHostnameName(ctr.Name, h.Service, ctr) {
 			return nil, errComposeHostnameName

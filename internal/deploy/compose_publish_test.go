@@ -427,14 +427,14 @@ func TestComposeBeforeIngressPublishesAtApply(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(release.Apps["db"].Hostnames, hosts) {
 				t.Fatalf("release hostnames %+v %v", release.Apps["db"].Hostnames, err)
 			}
-			wants, err := p.c.wantsFor(context.Background(), p.m)
+			wants, skipped, err := p.c.wantsFor(context.Background(), p.m)
 			wantRoutes := []RouteWant{
 				{Hostname: "a.example.com", App: "db", Role: "web", Service: "http://" + defaultWeb + ":80"},
 				{Hostname: "b.example.com", App: "db", Role: "admin", Service: "http://shop-test-db-admin-1:9090"},
 				{Hostname: "c.example.com", App: "db", Role: "web", Service: "http://" + defaultWeb + ":80"},
 			}
-			if err != nil || !reflect.DeepEqual(wants, wantRoutes) {
-				t.Fatalf("apply wants %+v %v, want %+v", wants, err, wantRoutes)
+			if err != nil || len(skipped) != 0 || !reflect.DeepEqual(wants, wantRoutes) {
+				t.Fatalf("apply wants %+v, skips %+v, %v, want %+v", wants, skipped, err, wantRoutes)
 			}
 			if op := p.runOn(Request{DeployRequest: api.DeployRequest{RequestID: "apply", Kind: "ingress", Manifest: p.m}}); op.State != "succeeded" {
 				t.Fatalf("apply %s: %s", op.State, op.Err)
