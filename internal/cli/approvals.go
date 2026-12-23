@@ -332,6 +332,18 @@ func pendingApproval(call func(method, endpoint, query string, body []byte) (age
 	return approvalRow{}, 1, false
 }
 
+// ingressAccountLine names the Cloudflare account that a decoded plan's ingress apply or removal acts on, and where the
+// account came from. It is empty for any other plan.
+func ingressAccountLine(plan map[string]any) string {
+	ingress, _ := plan[api.JSONField[api.DeployPlan]("Ingress")].(map[string]any)
+	id, _ := ingress[api.JSONField[api.IngressPlan]("AccountID")].(string)
+	source, _ := ingress[api.JSONField[api.IngressPlan]("AccountSource")].(string)
+	if id == "" {
+		return ""
+	}
+	return fmt.Sprintf("Cloudflare account %s (%s)", terminalSafe(id), terminalSafe(source))
+}
+
 // printApprovals prints the approvals as a table, or as indented JSON. all adds the status and decider columns.
 func printApprovals(out, errout io.Writer, data []byte, all, asJSON bool) int {
 	if asJSON {
@@ -388,12 +400,16 @@ func printApprovals(out, errout io.Writer, data []byte, all, asJSON bool) int {
 		// The Access decisions and notes follow the release diff: a request whose release does not change, such as an
 		// ingress apply or a hostname losing protection an ingress apply gave it, still warns here.
 		access := api.AccessLines(r.Plan)
-		if !ok && len(access) == 0 {
+		account := ingressAccountLine(plan)
+		if !ok && len(access) == 0 && account == "" {
 			continue
 		}
 		fmt.Fprintf(out, "\n%s: changes of %s\n", terminalSafe(r.ID), terminalSafe(app))
 		if ok {
 			printStyledDiff(out, "  ", diff, s)
+		}
+		if account != "" {
+			fmt.Fprintln(out, "  "+account)
 		}
 		for _, line := range access {
 			area, text, _ := strings.Cut(line, " ")

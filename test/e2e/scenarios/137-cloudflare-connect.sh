@@ -1,7 +1,8 @@
 #!/bin/bash
 # 137-cloudflare-connect exercises end-to-end Cloudflare connect across multiple
 # linked contexts and accounts, no-op repeat connects, manual-to-managed migration
-# preserving ingress identities, protected agent-token hold and approval,
+# preserving ingress identities, a held ingress apply whose account source the
+# migration changes, protected agent-token hold and approval,
 # interrupted creation/transfer --resume reconciliation with orphan safety, and
 # post-logout agent independence.
 set -uo pipefail
@@ -180,7 +181,7 @@ for sub in shop blog api prot reccut recrej reclost; do
 done
 
 agent_changed=1
-jq --arg url "http://$addr/client/v4" \
+jq --arg url "http://$addr/client/v4" --arg mp "$PROJECT" --arg me "$ENVN" \
   --arg sp "$shop_proj" --argjson se "$shop_entry" --arg sd "$work/state-shop" --arg sk "$work/key-shop" \
   --arg bp "$blog_proj" --argjson be "$blog_entry" --arg bd "$work/state-blog" --arg bk "$work/key-blog" \
   --arg ap "$api_proj" --argjson ae "$api_entry" --arg ad "$work/state-api" --arg ak "$work/key-api" \
@@ -189,6 +190,7 @@ jq --arg url "http://$addr/client/v4" \
   --argjson rrh "$rec_rej_human_entry" --argjson rra "$rec_rej_agent_entry" --arg rrd "$work/state-recrej" --arg rrk "$work/key-recrej" \
   --argjson rl "$rec_lost_entry" --arg rld "$work/state-reclost" --arg rlk "$work/key-reclost" '
   .cloudflare_api_url = $url |
+  .environments |= map(if .project == $mp and .environment == $me then .protected = true else . end) |
   .environments += [
     {project:$sp, environment:"prod", state_dir:$sd, key_file:$sk, tokens:[$se]},
     {project:$bp, environment:"prod", state_dir:$bd, key_file:$bk, tokens:[$be]},
@@ -416,6 +418,24 @@ dns_id_before=$(jq -er '.records["migrate.example.com"][] | select(.name == "app
 conn_svc_before=$(d service inspect "$connector" --format '{{.ID}}') || die "connector service ID before"
 app_svc_before=$(d service inspect "$service" --format '{{.ID}}') || die "app service ID before"
 
+# An AI agent asks for an apply without account_id. The held plan names the applied account.
+printf 'ingress:\n  cloudflare:\n    account_id: null\n' >"$MAN/kedgr.$ENVN.yml" || die "omit the account in the overlay"
+make_ciadmin || die "make an agent admin token"
+out=$(cia ingress apply --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "agent-token ingress apply without account_id is held" 3 "$code" "$out"
+ingress_approval=$(sed -n 's/^held for approval: \([^ ]*\) .*/\1/p' <<<"$out" | sed -n '1p')
+[ -n "$ingress_approval" ] || die "the held apply names its approval" "$out"
+approvals=$(adm approvals --json) || die "list approvals as JSON"
+if jq -e --arg id "$ingress_approval" --arg a "$acct_main" '.[] | select(.id == $id) | .plan.ingress |
+  .account_id == $a and .account_source == "applied_ingress"' <<<"$approvals" >/dev/null; then
+  pass "JSON approvals name the applied account and its source"
+else
+  fail "JSON approvals account" "$approvals"
+fi
+out=$(adm approvals 2>&1); code=$?
+expect_code "approvals list the held ingress apply" 0 "$code" "$out"
+expect_contains "approvals name the applied account and its source" "$out" "  Cloudflare account $acct_main (applied_ingress)"
+
 curl_local -f -X DELETE "http://$addr/_fake/calls" >/dev/null || die "reset calls before migration"
 out=$("$CF_CLI_BIN" cloudflare connect --context "$PROJECT/$ENVN" --config "$cfg" --confirm "$PROJECT/$ENVN" --json 2>"$work/mig.err"); code=$?
 expect_code "manual-to-managed migration succeeds" 0 "$code" "$out$(cat "$work/mig.err")"
@@ -438,6 +458,19 @@ expect_eq "tunnel name preserved across migration" "$tun_name_before" "$(jq -er 
 expect_eq "DNS record ID preserved across migration" "$dns_id_before" "$(jq -er '.records["migrate.example.com"][] | select(.name == "app.migrate.example.com") | .id' <<<"$fake_after")"
 expect_eq "connector service ID preserved across migration" "$conn_svc_before" "$(d service inspect "$connector" --format '{{.ID}}')"
 expect_eq "app service ID preserved across migration" "$app_svc_before" "$(d service inspect "$service" --format '{{.ID}}')"
+
+# The account now comes from the managed credential, so the held apply no longer matches its plan.
+out=$(adm approve "$ingress_approval" 2>&1); code=$?
+if [ "$code" -eq 0 ]; then fail "the ingress apply held before the migration is refused" "$out"; else pass "the ingress apply held before the migration is refused"; fi
+expect_contains "the refusal names the changed plan" "$out" "the plan changed since it was requested; ask for a new request"
+out=$(adm ingress apply --manifest-dir "$MAN" --dry-run --json 2>"$work/source.err"); code=$?
+expect_code "preview without account_id after migration" 0 "$code" "$out$(cat "$work/source.err")"
+if jq -e --arg a "$acct_main" '.ingress | .account_id == $a and .account_source == "credential"' <<<"$out" >/dev/null; then
+  pass "the preview after migration takes the account from the credential"
+else
+  fail "account source after migration" "$out"
+fi
+rm -f "$MAN/kedgr.$ENVN.yml" || die "restore the account in the manifest"
 
 # 6. Use a protected agent token for first connection: verify one held installation,
 #    approve it, and establish success through status with no second write.

@@ -15,6 +15,16 @@ import (
 	"kedgr/internal/manifest"
 )
 
+// withoutAccountID is manifestYAML without its ingress.cloudflare.account_id line.
+func withoutAccountID(t *testing.T, manifestYAML string) string {
+	t.Helper()
+	omitted := strings.Replace(manifestYAML, "    account_id: acct-shop\n", "", 1)
+	if omitted == manifestYAML {
+		t.Fatal("the manifest names no account to omit")
+	}
+	return omitted
+}
+
 // noAccountTarget checks shop/prod for a manifest that omits the Cloudflare account, as cloudflare connect does.
 func noAccountTarget(t *testing.T, cfg, manifestYAML string) (cloudflareTarget, error) {
 	t.Helper()
@@ -27,13 +37,11 @@ func noAccountTarget(t *testing.T, cfg, manifestYAML string) (cloudflareTarget, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := manifest.LoadDetailed(writeAccessManifestFixture(t, t.TempDir(), manifestYAML), "prod")
+	loaded, err := manifest.LoadDetailed(writeAccessManifestFixture(t, t.TempDir(), withoutAccountID(t, manifestYAML)), "prod")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cf := loaded.Manifest.Ingress.Cloudflare
-	cf.AccountID = ""
-	return checkCloudflareConnectionTarget(ctx, sel, agentTarget, loaded, nil, cf.APITokenSecret, "")
+	return checkCloudflareConnectionTarget(ctx, sel, agentTarget, loaded, nil, loaded.Manifest.Ingress.Cloudflare.APITokenSecret, "")
 }
 
 // twoAccountFixture signs in to two accounts that both hold the manifest's zone. acct-first sorts before acct-shop.
@@ -178,17 +186,18 @@ func TestConnectAppliedAccountChangedAfterConfirmation(t *testing.T) {
 	}
 }
 
-func TestConnectAccountChangedDuringAuthorization(t *testing.T) {
+// accountChangeFixture signs in to acct-shop. The authorization for more permissions then grants acct-first instead.
+func accountChangeFixture(t *testing.T, agent *fakeConnectAgent) (cfg string, fake *cftest.OAuthFake) {
+	t.Helper()
 	t.Setenv("KEDGR_ENV", "")
 	t.Setenv("CI", "")
-	agent := newFakeConnectAgent(t, "shop", "prod")
-	cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
-	dir := writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
+	cfg = writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+	dir := writeAccessManifestFixture(t, t.TempDir(), withoutAccountID(t, accessProtectedManifest))
 	if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": dir}); err != nil {
 		t.Fatal(err)
 	}
 	scopes, _ := cfoauth.ProfileScopes("dns")
-	fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+	fake, _ = setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
 		f.AddAccount("acct-shop", "Shop").AddZone("example.com")
 		f.AddAccount("acct-first", "First").AddZone("example.com")
 	})
@@ -205,24 +214,46 @@ func TestConnectAccountChangedDuringAuthorization(t *testing.T) {
 	t.Cleanup(func() { cloudflareIsTTY, cloudflareConfirmFunc = oldTTY, oldConfirm })
 	cloudflareIsTTY = func(any) bool { return true }
 	cloudflareConfirmFunc = func(context.Context, io.Writer, string, string) (bool, error) { return true, nil }
+	return cfg, fake
+}
 
-	target, err := noAccountTarget(t, cfg, accessProtectedManifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	flags := cloudflareFlags{confirm: "shop/prod"}
-	plan, err := planCloudflareConnection(ctx, target, flags)
-	if err != nil || plan.Account.ID != "acct-shop" || !plan.additionalConsent {
-		t.Fatalf("plan account %q consent %v error %v, want acct-shop and additional consent", plan.Account.ID, plan.additionalConsent, err)
-	}
-	before := len(fake.Calls())
-	var out, errs bytes.Buffer
-	outcome, err := connectCloudflare(ctx, target, plan, flags, &out, &errs)
-	if want := "Cloudflare account changed during authorization. Review and run kedgr cloudflare connect again."; err == nil || err.Error() != want || outcome.State != "refused" {
-		t.Errorf("outcome %+v error %v, want a refusal with %q", outcome, err, want)
-	}
-	assertNoCredentialIssued(t, agent, fake.Calls()[before:])
+func TestConnectAccountChangedDuringAuthorization(t *testing.T) {
+	const want = "Cloudflare account changed during authorization. Review and run kedgr cloudflare connect again."
+	t.Run("after planning", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake := accountChangeFixture(t, agent)
+		target, err := noAccountTarget(t, cfg, accessProtectedManifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		flags := cloudflareFlags{confirm: "shop/prod"}
+		plan, err := planCloudflareConnection(ctx, target, flags)
+		if err != nil || plan.Account.ID != "acct-shop" || !plan.additionalConsent {
+			t.Fatalf("plan account %q consent %v error %v, want acct-shop and additional consent", plan.Account.ID, plan.additionalConsent, err)
+		}
+		before := len(fake.Calls())
+		var out, errs bytes.Buffer
+		outcome, err := connectCloudflare(ctx, target, plan, flags, &out, &errs)
+		if err == nil || err.Error() != want || outcome.State != "refused" {
+			t.Errorf("outcome %+v error %v, want a refusal with %q", outcome, err, want)
+		}
+		assertNoCredentialIssued(t, agent, fake.Calls()[before:])
+	})
+
+	t.Run("complete command", func(t *testing.T) {
+		agent := newFakeConnectAgent(t, "shop", "prod")
+		cfg, fake := accountChangeFixture(t, agent)
+		before := len(fake.Calls())
+		var out, errs bytes.Buffer
+		if code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs); code == 0 || !strings.Contains(errs.String(), want) {
+			t.Errorf("exit %d, want a refusal with %q\nstdout: %s\nstderr: %s", code, want, out.String(), errs.String())
+		}
+		if !strings.Contains(out.String(), "Shop (acct-shop)") {
+			t.Errorf("the plan before the authorization does not name acct-shop: %s", out.String())
+		}
+		assertNoCredentialIssued(t, agent, fake.Calls()[before:])
+	})
 }
 
 func TestManualCloudflareTokenWithoutAccount(t *testing.T) {
@@ -233,7 +264,13 @@ func TestManualCloudflareTokenWithoutAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	withAccount := guideText(guideFor(loaded.Manifest, "dev", "CF_TOKEN", ""))
-	loaded.Manifest.Ingress.Cloudflare.AccountID = ""
+	loaded, err = manifest.LoadDetailed(secretManifestDir(t, strings.Replace(ingressKedgrYML, "    account_id: acct\n", "", 1)), "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded.Manifest.Ingress.Cloudflare.AccountID; got != "" {
+		t.Fatalf("the manifest names account %q", got)
+	}
 	g := guideFor(loaded.Manifest, "dev", "CF_TOKEN", "")
 	if got := guideText(g); got != withAccount || !strings.Contains(got, "/:account/api-tokens") {
 		t.Errorf("guide %q, want the same link and permissions as with an account %q", got, withAccount)

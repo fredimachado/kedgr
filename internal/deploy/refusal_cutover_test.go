@@ -378,10 +378,34 @@ func TestFixedCategoryPrivacyMatchesLegacyOutwardProjection(t *testing.T) {
 	}
 }
 
+// codesAfterLegacyFreeze names the operation-visible codes added after the legacy vocabulary was frozen. No legacy row holds
+// their texts, so the frozen rules must not know them.
+var codesAfterLegacyFreeze = map[reason.Code]bool{
+	reason.CloudflareAccountUnknown:  true,
+	reason.CloudflareAccountConflict: true,
+}
+
+func TestCodesAfterLegacyFreezeStayOutOfLegacyVocabulary(t *testing.T) {
+	for code := range codesAfterLegacyFreeze {
+		r := reason.Fixed(code)
+		if PublicMessage(r.Text()) {
+			t.Errorf("%s: PublicMessage accepts %q", code, r.Text())
+		}
+		if got := LegacyOperationError(r.Text()); got != "operation failed" {
+			t.Errorf("%s: LegacyOperationError(%q) = %q, want it masked", code, r.Text(), got)
+		}
+		category, explanation := OperationMessages(state.Operation{State: "failed", Public: reason.RecordOf(r, r)})
+		if category != r.Text() || explanation != r.Text() {
+			t.Errorf("%s: a typed record shows (%q, %q), want %q twice", code, category, explanation, r.Text())
+		}
+	}
+}
+
 // TestStoredOperationCategoryVisibilityMatchesBaseRule freezes the 1572f640 stored-operation
 // category rule (the 62-entry switch in safeOperationError plus PublicMessage) and asserts
 // that every fixed category shown by OperationMessages was accepted by that rule, while every
-// other fixed category masks to "operation failed" as a stored operation error.
+// other fixed category masks to "operation failed" as a stored operation error. It leaves out
+// codesAfterLegacyFreeze.
 func TestStoredOperationCategoryVisibilityMatchesBaseRule(t *testing.T) {
 	baseSafeOperationErrors := map[string]bool{
 		"pre-deploy command failed":                         true,
@@ -451,7 +475,7 @@ func TestStoredOperationCategoryVisibilityMatchesBaseRule(t *testing.T) {
 	maskedCount := 0
 	for _, code := range reason.FixedCodes() {
 		r := reason.Fixed(code)
-		if r.Step() || r.Evidence() || code == reason.OperationFailed {
+		if r.Step() || r.Evidence() || code == reason.OperationFailed || codesAfterLegacyFreeze[code] {
 			continue
 		}
 		exp := reason.Fixed(reason.DeployPlan)

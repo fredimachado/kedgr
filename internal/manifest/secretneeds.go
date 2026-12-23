@@ -49,7 +49,7 @@ func (m *Manifest) SecretNeeds() []SecretNeed {
 		add(m.Alerts.Heartbeat.URLSecret, "alerts heartbeat")
 	}
 	if m.Ingress != nil && m.Ingress.Cloudflare != nil {
-		add(m.Ingress.Cloudflare.APITokenSecret, "ingress cloudflare")
+		add(m.Ingress.Cloudflare.TokenSecret(), "ingress cloudflare")
 	}
 	needs := make([]SecretNeed, 0, len(by))
 	for name, who := range by {

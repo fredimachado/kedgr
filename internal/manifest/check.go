@@ -165,8 +165,7 @@ func (m *Manifest) checkIngress(p *Problems) {
 		bad bool
 		key string
 	}{
-		{c.AccountID == "", "account_id"},
-		{!envName.MatchString(c.APITokenSecret), "api_token_secret"},
+		{!envName.MatchString(c.TokenSecret()), "api_token_secret"},
 		{c.Image == "", "image"},
 		{c.Replicas != nil && *c.Replicas < 1, "replicas"},
 		{c.Tunnel != "" && !identifier.MatchString(c.Tunnel), "tunnel"},

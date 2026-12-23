@@ -1690,7 +1690,7 @@ apps:
 		}
 	})
 
-	t.Run("manifest with ingress.cloudflare.access and omitted account_id prints preparation snippet", func(t *testing.T) {
+	t.Run("manifest with ingress.cloudflare.access and omitted account_id previews the discovered account", func(t *testing.T) {
 		agent := newFakeConnectAgent(t, "shop", "prod")
 		cfg, fake, _ := connectFixture(t, agent, accessPrepManifest, func(f *cftest.OAuthFake) {
 			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
@@ -1698,18 +1698,18 @@ apps:
 		beforeCalls := len(fake.Calls())
 		var out, errs bytes.Buffer
 		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run", "--json"}, &out, &errs)
-		if code != 1 {
-			t.Fatalf("Access prep dry-run exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
+		if code != 0 || errs.Len() != 0 {
+			t.Fatalf("Access dry-run without account_id exit=%d, want 0 (out=%q err=%q)", code, out.String(), errs.String())
 		}
 		var preview cloudflareConnectPreview
 		if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
-			t.Fatalf("decode prep JSON: %v\n%s", err, out.String())
+			t.Fatalf("decode preview JSON: %v\n%s", err, out.String())
 		}
-		if preview.PlannedAction != "prepare_manifest" || !strings.Contains(preview.ManifestSnippet, "account_id: acct-shop") {
-			t.Fatalf("expected manifest preparation snippet for Access manifest, got %+v", preview)
+		if preview.PlannedAction != "create" || preview.CloudflareAccount == nil || preview.CloudflareAccount.ID != "acct-shop" || !preview.AdditionalConsent || preview.ManifestSnippet != "" {
+			t.Fatalf("expected an Access preview in acct-shop without a manifest snippet, got %+v", preview)
 		}
 		if countFakeOp(fake.Calls()[beforeCalls:], "tokens_create") != 0 || len(agent.secretPosts) != 0 {
-			t.Fatalf("Access prep dry-run mutated provider or agent")
+			t.Fatalf("Access dry-run mutated provider or agent")
 		}
 	})
 

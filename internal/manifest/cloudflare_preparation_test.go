@@ -49,8 +49,8 @@ func TestCloudflarePreparationPreservesValidation(t *testing.T) {
 	if err != nil || !prep.MissingAccount || !prep.MissingSecret {
 		t.Fatalf("omitted fields: %+v, %v", prep, err)
 	}
-	if _, err := LoadDetailed(dir, "prod"); err == nil {
-		t.Fatal("ordinary loader accepted omissions")
+	if _, err := LoadDetailed(dir, "prod"); err != nil {
+		t.Fatalf("ordinary loader refused omissions: %v", err)
 	}
 	for _, base := range []string{preparationBase + "unknown: true\n", strings.Replace(preparationBase, "port: 80", "port: -1", 1)} {
 		dir := preparationFiles(t, base, "{}\n")
@@ -92,12 +92,9 @@ apps:
 
 func TestCloudflarePreparationDistinguishesOmittedValues(t *testing.T) {
 	for name, overlay := range map[string]string{
-		"empty account":       "ingress:\n  cloudflare:\n    account_id: \"\"\n",
-		"empty secret":        "ingress:\n  cloudflare:\n    api_token_secret: \"\"\n",
 		"bad account shape":   "ingress:\n  cloudflare:\n    account_id: []\n",
 		"bad secret":          "ingress:\n  cloudflare:\n    api_token_secret: bad/name\n",
 		"reserved secret":     "ingress:\n  cloudflare:\n    api_token_secret: TUNNEL_TOKEN\n",
-		"null account":        "ingress:\n  cloudflare:\n    account_id: null\n",
 		"duplicate account":   "ingress:\n  cloudflare:\n    account_id: one\n    account_id: two\n",
 		"conflicting project": "project: other\n",
 	} {
@@ -113,20 +110,16 @@ func TestCloudflarePreparationDistinguishesOmittedValues(t *testing.T) {
 func TestCloudflarePreparationDeletedCredentialsMatchValidation(t *testing.T) {
 	base := strings.Replace(preparationBase, "    dns: true", "    account_id: acct\n    api_token_secret: CF_TOKEN\n    dns: true", 1)
 	dir := preparationFiles(t, base, "ingress:\n  cloudflare:\n    account_id: null\n    api_token_secret: null\n")
-	_, loadErr := LoadDetailed(dir, "prod")
-	var want Problems
-	if !errors.As(loadErr, &want) || len(want) != 2 {
-		t.Fatalf("ordinary validation = %#v, %v; want both credential problems", want, loadErr)
+	loaded, err := LoadDetailed(dir, "prod")
+	if err != nil {
+		t.Fatalf("ordinary validation refused deleted credentials: %v", err)
 	}
-	for i, problem := range want {
-		if problem.File != "kedgr.prod.yml" || problem.Line != i+3 {
-			t.Fatalf("ordinary validation location = %#v", problem)
-		}
+	prep, err := PrepareCloudflare(dir, "prod")
+	if err != nil {
+		t.Fatalf("preparation refused deleted credentials: %v", err)
 	}
-	_, prepErr := PrepareCloudflare(dir, "prod")
-	var got Problems
-	if !errors.As(prepErr, &got) || !reflect.DeepEqual(got, want) {
-		t.Fatalf("preparation problems = %#v, %v; want %#v", got, prepErr, want)
+	if got := loaded.Manifest.Ingress.Cloudflare.AccountID; got != "" || prep.AccountID != "" {
+		t.Fatalf("deleted account = %q loaded, %q prepared; want none", got, prep.AccountID)
 	}
 }
 

@@ -110,6 +110,10 @@ type IngressPlan struct {
 	Conflicts          []string        `json:"conflicts,omitempty"`
 	// Notes are things the run leaves alone on purpose. They do not stop it.
 	Notes []string `json:"notes,omitempty"`
+	// AccountID is the Cloudflare account an ingress apply or removal acts on, and AccountSource says where it came from:
+	// manifest, credential or applied_ingress. The plan of a deploy carries neither.
+	AccountID     string `json:"account_id,omitempty"`
+	AccountSource string `json:"account_source,omitempty"`
 	// AccessDigest fingerprints what the Access decisions rest on but do not show: the desired and live members of each
 	// policy, and the IDs of the applications the run updates, takes over or revokes. It is "sha256:" and the hex SHA-256
 	// of their canonical JSON, so an approval refuses a plan whose live members or targets changed. It holds no member or ID.

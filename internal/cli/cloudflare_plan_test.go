@@ -20,7 +20,7 @@ import (
 	"kedgr/internal/credstore"
 )
 
-func TestCloudflareConnectPrintsMissingManifestFields(t *testing.T) {
+func TestCloudflareConnectPreviewsOmittedManifestFields(t *testing.T) {
 	t.Setenv("KEDGR_ENV", "")
 	agent := newFakeCloudflareAgent(t, "shop", "prod")
 	cfg := writeCLIConfigEntries(t, map[string]map[string]string{
@@ -60,14 +60,16 @@ apps:
 	t.Chdir(t.TempDir())
 	var out, errs bytes.Buffer
 	code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--dry-run"}, &out, &errs)
-	if code != 1 {
-		t.Fatalf("expected exit 1 for missing manifest fields, got %d (out=%q err=%q)", code, out.String(), errs.String())
+	if code != 0 || errs.Len() != 0 {
+		t.Fatalf("expected a preview for omitted manifest fields, got exit %d (out=%q err=%q)", code, out.String(), errs.String())
 	}
-	combined := out.String() + "\n" + errs.String()
-	for _, want := range []string{"kedgr.prod.yml", "account_id: acct-shop", "api_token_secret: CLOUDFLARE_API_TOKEN", "After editing the manifest, run kedgr cloudflare connect again."} {
-		if !strings.Contains(combined, want) {
-			t.Errorf("missing %q in guidance output:\n%s", want, combined)
+	for _, want := range []string{"Account       Shop (acct-shop)", "Secret        CLOUDFLARE_API_TOKEN", "Action        Create a dedicated Cloudflare credential"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in the preview:\n%s", want, out.String())
 		}
+	}
+	if strings.Contains(out.String(), "After editing the manifest") {
+		t.Errorf("the preview asks for a manifest edit:\n%s", out.String())
 	}
 
 	// Source files must remain byte-identical.
@@ -83,11 +85,11 @@ apps:
 	// No token creation or agent mutations may occur.
 	for _, call := range fake.Calls()[beforeCalls:] {
 		if call.Operation == "tokens_create" || call.Operation == "tokens_delete" {
-			t.Fatalf("unexpected provider mutation %+v when manifest fields are missing", call)
+			t.Fatalf("unexpected provider mutation %+v in a dry run", call)
 		}
 	}
 	if agent.mutationCount() != 0 {
-		t.Fatalf("agent received %d mutations when manifest fields are missing", agent.mutationCount())
+		t.Fatalf("agent received %d mutations in a dry run", agent.mutationCount())
 	}
 }
 
@@ -846,7 +848,7 @@ apps:
 		}
 	})
 
-	t.Run("tunnel-only preparation with dns false suggests single accessible account despite external hostname", func(t *testing.T) {
+	t.Run("tunnel-only connect with dns false selects single accessible account despite external hostname", func(t *testing.T) {
 		agent := newFakeCloudflareAgent(t, "shop", "prod")
 		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
 			"shop": {"prod": agent.server.URL},
@@ -888,8 +890,8 @@ apps:
 		if err != nil {
 			t.Fatalf("planCloudflareConnection: %v", err)
 		}
-		if !strings.Contains(plan.snippet, "account_id: acct-shop") {
-			t.Fatalf("expected concrete account_id: acct-shop for dns:false single account, got:\n%s", plan.snippet)
+		if plan.Account.ID != "acct-shop" || plan.Action != "create" || plan.snippet != "" {
+			t.Fatalf("account %q action %q snippet %q, want a credential created in acct-shop", plan.Account.ID, plan.Action, plan.snippet)
 		}
 	})
 

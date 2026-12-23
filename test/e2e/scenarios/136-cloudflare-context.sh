@@ -1,6 +1,6 @@
 #!/bin/bash
-# Verify shared #655 context selection, profile-scoped links, missing-field
-# preparation snippets, refusal guards, and checkout-free remote status.
+# Verify shared #655 context selection, profile-scoped links, previews without
+# an account_id, refusal guards, and checkout-free remote status.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 umask 077
@@ -234,7 +234,7 @@ else
   fail "negative checks produced provider mutations" "$calls"
 fi
 
-# 6. Remove account_id in fixture: verify exact overlay filename and concrete YAML snippet,
+# 6. Remove account_id in fixture: verify that the preview finds the one account with the hostname's zone,
 #    unchanged source files, and zero child tokens created.
 cat <<YML >"$missing_dir/.kedgr/kedgr.yml"
 project: $PROJECT
@@ -259,28 +259,27 @@ printf '{}\n' >"$missing_dir/.kedgr/kedgr.$ENVN.yml"
 before_missing=$(sha256sum "$missing_dir/.kedgr/kedgr.yml" "$missing_dir/.kedgr/kedgr.$ENVN.yml") || die "hash missing fixture"
 
 out=$("$CF_CLI_BIN" cloudflare connect --context "$PROJECT/$ENVN" --config "$profile_a" --manifest-dir "$missing_dir/.kedgr" --dry-run 2>&1); code=$?
-expect_code "missing account_id prints guidance and stops" 1 "$code" "$out"
-expect_contains "guidance names exact overlay file" "$out" "kedgr.$ENVN.yml"
-expect_contains "guidance prints concrete discovered account_id" "$out" "account_id: $acct_shop"
+expect_code "preview without account_id succeeds" 0 "$code" "$out"
+expect_contains "preview names the discovered account" "$(grep '^Account ' <<<"$out")" "$acct_shop"
 after_missing=$(sha256sum "$missing_dir/.kedgr/kedgr.yml" "$missing_dir/.kedgr/kedgr.$ENVN.yml") || die "rehash missing fixture"
-expect_eq "missing-field guidance leaves manifest files byte-identical" "$before_missing" "$after_missing"
-calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after missing-field guidance"
+expect_eq "preview without account_id leaves manifest files byte-identical" "$before_missing" "$after_missing"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after the preview without account_id"
 if jq -e '[.[] | select(.Operation == "tokens_create" or .Operation == "tokens_delete")] | length == 0' <<<"$calls" >/dev/null; then
-  pass "missing-field guidance issues no child token"
+  pass "preview without account_id issues no child token"
 else
-  fail "missing-field guidance issued a token" "$calls"
+  fail "preview without account_id issued a token" "$calls"
 fi
 
-# 7. Apply the suggested edit, rerun ordinary validation, and repeat preview successfully.
+# 7. Name the account in the overlay, validate, and repeat the preview successfully.
 cat <<YML >"$missing_dir/.kedgr/kedgr.$ENVN.yml"
 ingress:
   cloudflare:
     account_id: $acct_shop
 YML
 out=$("$CF_CLI_BIN" config validate --context "$PROJECT/$ENVN" --config "$profile_a" --manifest-dir "$missing_dir/.kedgr" 2>&1); code=$?
-expect_code "ordinary validation succeeds after applying snippet" 0 "$code" "$out"
+expect_code "ordinary validation succeeds with an explicit account" 0 "$code" "$out"
 out=$("$CF_CLI_BIN" cloudflare connect --context "$PROJECT/$ENVN" --config "$profile_a" --manifest-dir "$missing_dir/.kedgr" --dry-run --json 2>"$work/fixed.err"); code=$?
-expect_code "preview succeeds after applying snippet" 0 "$code" "$out$(cat "$work/fixed.err")"
+expect_code "preview succeeds with an explicit account" 0 "$code" "$out$(cat "$work/fixed.err")"
 if jq -e --arg a "$acct_shop" '.cloudflare_account.id == $a and .hostnames == ["app.example.com"]' <<<"$out" >/dev/null; then
   pass "edited fixture resolves account and policy normally"
 else

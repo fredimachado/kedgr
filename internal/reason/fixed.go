@@ -349,6 +349,8 @@ const (
 	CloudflareTokenCheckFailed           Code = "cloudflare.token_check_failed"
 	CloudflareUnavailable                Code = "cloudflare.unavailable"
 	CloudflareReconnectRequired          Code = "cloudflare.reconnect_required"
+	CloudflareAccountUnknown             Code = "cloudflare.account_unknown"
+	CloudflareAccountConflict            Code = "cloudflare.account_conflict"
 	TunnelForeignManaged                 Code = "tunnel.foreign_managed"
 	TunnelNotRemoteManaged               Code = "tunnel.not_remote_managed"
 	IngressHostnameConflict              Code = "ingress.hostname_conflict"
@@ -973,6 +975,8 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: CloudflareTokenCheckFailed, text: "Cloudflare token check failed", kind: category},
 	{code: CloudflareUnavailable, text: "Cloudflare unavailable", kind: category},
 	{code: CloudflareReconnectRequired, text: "managed Cloudflare credential does not cover the required account or zones; run kedgr cloudflare connect", advice: "run kedgr cloudflare connect", kind: actionable},
+	{code: CloudflareAccountUnknown, text: "Cloudflare account unknown. Set ingress.cloudflare.account_id or run kedgr cloudflare connect.", advice: "Set ingress.cloudflare.account_id or run kedgr cloudflare connect.", kind: actionable},
+	{code: CloudflareAccountConflict, text: "The managed Cloudflare credential and applied ingress use different accounts. Review kedgr cloudflare status and kedgr ingress status.", advice: "Review kedgr cloudflare status and kedgr ingress status.", kind: actionable},
 	{code: TunnelForeignManaged, text: "tunnel is managed by another hosted environment", kind: actionable},
 	{code: TunnelNotRemoteManaged, text: "tunnel is not remotely managed", kind: actionable},
 	{code: IngressHostnameConflict, text: "ingress hostname conflict", kind: category},

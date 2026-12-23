@@ -254,8 +254,8 @@ var Keys = slices.Concat(
 		{Path: "telemetry.headers_secret", Since: "0.1.0", Section: "telemetry", Type: "secret name", Description: "The secret that holds request headers in the `OTEL_EXPORTER_OTLP_HEADERS` form, `name=value,name=value`, for backends that need authorization."},
 
 		{Path: "ingress.cloudflare", Since: "0.1.0", Section: "ingress", Type: "map", Required: true, Description: "Managed ingress: Kedgr owns the tunnel, the connector that runs on the server, the hostname routes and the DNS records."},
-		{Path: "ingress.cloudflare.account_id", Since: "0.1.0", Section: "ingress", Type: "string", Required: true, Description: "The Cloudflare account that owns the tunnel."},
-		{Path: "ingress.cloudflare.api_token_secret", Since: "0.1.0", Section: "ingress", Type: "secret name", Required: true, Description: "The secret that holds the Cloudflare API token."},
+		{Path: "ingress.cloudflare.account_id", Since: "0.1.0", Section: "ingress", Type: "string", Description: "The Cloudflare account that owns the tunnel."},
+		{Path: "ingress.cloudflare.api_token_secret", Since: "0.1.0", Section: "ingress", Type: "secret name", Default: (Cloudflare{}).TokenSecret(), Description: "The secret that holds the Cloudflare API token."},
 		{Path: "ingress.cloudflare.image", Since: "0.1.0", Section: "ingress", Type: "string", Required: true, Description: "The connector's image, with a tag or a digest."},
 		{Path: "ingress.cloudflare.replicas", Since: "0.1.0", Section: "ingress", Type: "integer", Default: "1", Description: "The number of connectors, at least 1."},
 		{Path: "ingress.cloudflare.tunnel", Since: "0.1.0", Section: "ingress", Type: "name", Default: "<project>-<environment>", Description: "The tunnel's name in Cloudflare."},

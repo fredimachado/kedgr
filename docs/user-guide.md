@@ -5229,8 +5229,8 @@ Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a polic
 | `cloudflare.access.policies.<name>.emails` | list | none | Bare email addresses, without display names, comments or whitespace. Domains ignore case; mailbox local parts retain case. No duplicate addresses. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
 | `cloudflare.access.policies.<name>.email_domains` | list | none | Email domains, without wildcards, URLs or an `@` prefix. Domains ignore case and must not repeat. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
 | `cloudflare` | map | required | Managed ingress: Kedgr owns the tunnel, the connector that runs on the server, the hostname routes and the DNS records. |
-| `cloudflare.account_id` | string | required | The Cloudflare account that owns the tunnel. |
-| `cloudflare.api_token_secret` | secret name | required | The secret that holds the Cloudflare API token. |
+| `cloudflare.account_id` | string | none | The Cloudflare account that owns the tunnel. |
+| `cloudflare.api_token_secret` | secret name | `CLOUDFLARE_API_TOKEN` | The secret that holds the Cloudflare API token. |
 | `cloudflare.image` | string | required | The connector's image, with a tag or a digest. |
 | `cloudflare.replicas` | integer | `1` | The number of connectors, at least 1. |
 | `cloudflare.tunnel` | name | `<project>-<environment>` | The tunnel's name in Cloudflare. |

@@ -94,14 +94,22 @@ type Ingress struct {
 }
 type Cloudflare struct {
 	Access         *CloudflareAccess `json:"access,omitempty" yaml:"access,omitempty"`
-	AccountID      string            `json:"account_id" yaml:"account_id"`
-	APITokenSecret string            `json:"api_token_secret" yaml:"api_token_secret"`
+	AccountID      string            `json:"account_id,omitempty" yaml:"account_id,omitempty"`
+	APITokenSecret string            `json:"api_token_secret,omitempty" yaml:"api_token_secret,omitempty"`
 	Image          string            `json:"image" yaml:"image"`
 	Replicas       *int              `json:"replicas,omitempty" yaml:"replicas,omitempty"`
 	Tunnel         string            `json:"tunnel,omitempty" yaml:"tunnel,omitempty"`
 	DNS            *bool             `json:"dns,omitempty" yaml:"dns,omitempty"`
 
 	Placement *ConnectorPlacement `json:"placement,omitempty" yaml:"placement,omitempty"`
+}
+
+// TokenSecret is the name of the secret that holds the API token: the manifest's, or CLOUDFLARE_API_TOKEN when it names none.
+func (c Cloudflare) TokenSecret() string {
+	if c.APITokenSecret == "" {
+		return "CLOUDFLARE_API_TOKEN"
+	}
+	return c.APITokenSecret
 }
 
 type CloudflareAccess struct {
@@ -986,6 +994,10 @@ func (m Manifest) Defaulted() Manifest {
 func (m *Manifest) defaults() {
 	m.defaultsAccess()
 	m.defaultsMonitoring()
+	if m.Ingress != nil && m.Ingress.Cloudflare != nil {
+		c := m.Ingress.Cloudflare
+		c.APITokenSecret = c.TokenSecret()
+	}
 	if sb := m.StateBackup; sb != nil {
 		if sb.Schedule == "" {
 			sb.Schedule = DefaultStateBackupSchedule

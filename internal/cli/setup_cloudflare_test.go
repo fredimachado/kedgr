@@ -13,7 +13,9 @@ import (
 	"kedgr/internal/manifest"
 )
 
-func setupCloudflareFixture(t *testing.T, fields, image string) string {
+// setupCloudflareFixture writes a manifest whose Cloudflare block holds image and fields. starts says whether setup gets
+// past the manifest and connects to the server.
+func setupCloudflareFixture(t *testing.T, fields, image string, starts bool) string {
 	t.Helper()
 	made := withSetupRunner(t, &setupServer{})
 	// Exercise the absent config directory macOS gets in an empty home.
@@ -30,8 +32,8 @@ func setupCloudflareFixture(t *testing.T, fields, image string) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if made[0] != nil {
-			t.Error("setup started SSH or activation")
+		if started := made[0] != nil; started != starts {
+			t.Errorf("setup started SSH or activation: %v, want %v", started, starts)
 		}
 		entries, err := os.ReadDir(configDir)
 		if (err != nil && !errors.Is(err, fs.ErrNotExist)) || len(entries) != 0 {
@@ -73,40 +75,21 @@ func setupCloudflareFixture(t *testing.T, fields, image string) string {
 	return dir
 }
 
-func TestSetupCloudflareMissingFieldsOnlyPrintGuidance(t *testing.T) {
-	for _, tc := range []struct {
-		name, fields    string
-		account, secret bool
-	}{
-		{"both", "", true, true},
-		{"account", "    api_token_secret: EXISTING_TOKEN\n", true, false},
-		{"secret", "    account_id: acct\n", false, true},
+func TestSetupCloudflareAcceptsOmittedFields(t *testing.T) {
+	for name, fields := range map[string]string{
+		"both":    "",
+		"account": "    api_token_secret: EXISTING_TOKEN\n",
+		"secret":  "    account_id: acct\n",
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := setupCloudflareFixture(t, tc.fields, "    image: cloudflare/cloudflared:2026.11.0\n")
+		t.Run(name, func(t *testing.T) {
+			dir := setupCloudflareFixture(t, fields, "    image: cloudflare/cloudflared:2026.11.0\n", true)
+			// The fixture's server is no Linux machine, so setup stops at its first check, after the manifest.
 			code, out, errout := runSetupCmd("-e", "prod", "--host", "ops@s1", "--manifest-dir", dir)
-			if code != 1 || out != "" {
-				t.Fatalf("exit %d, stdout %q", code, out)
+			if code != 1 || !strings.Contains(out, "failed at check") {
+				t.Fatalf("exit %d, stdout %q, stderr %q, want the server check to fail", code, out, errout)
 			}
-			want := "Cloudflare configuration is incomplete.\nAdd the following fields under the ingress.cloudflare mapping in kedgr.prod.yml.\n"
-			if tc.account {
-				want += "Replace <YOUR_CLOUDFLARE_ACCOUNT_ID> with your Cloudflare account ID.\n"
-			}
-			want += "\ningress:\n  cloudflare:\n"
-			if tc.account {
-				want += "    account_id: <YOUR_CLOUDFLARE_ACCOUNT_ID>\n"
-			}
-			if tc.secret {
-				want += "    api_token_secret: CLOUDFLARE_API_TOKEN\n"
-			}
-			if !strings.Contains(errout, want) {
-				t.Fatalf("missing exact file and snippet:\n%s", errout)
-			}
-			if strings.Contains(errout, "run connect again") || !strings.Contains(errout, "After editing the manifest, run kedgr setup again.") {
-				t.Fatalf("wrong setup follow-up: %s", errout)
-			}
-			if tc.account && (!strings.Contains(errout, "kedgr cloudflare login") || !strings.Contains(errout, "kedgr cloudflare accounts")) {
-				t.Fatalf("missing account discovery guidance: %s", errout)
+			if strings.Contains(errout, "Cloudflare configuration is incomplete") {
+				t.Fatalf("setup asks for optional fields:\n%s", errout)
 			}
 		})
 	}
@@ -114,26 +97,22 @@ func TestSetupCloudflareMissingFieldsOnlyPrintGuidance(t *testing.T) {
 
 func TestSetupCloudflareNoninteractiveCompatibility(t *testing.T) {
 	t.Run("activated paths", testSetupCloudflareReportNoninteractiveCompatibility)
-	var ordinaryGuidance string
 	for _, flags := range [][]string{nil, {"--json"}, {"--dry-run"}, {"--json", "--dry-run"}} {
 		t.Run(strings.Join(flags, " "), func(t *testing.T) {
-			for _, image := range []string{"    image: cloudflare/cloudflared:2026.11.0\n", "", "    image: cloudflare/cloudflared\n"} {
-				dir := setupCloudflareFixture(t, "    api_token_secret: EXISTING_TOKEN\n", image)
-				args := append([]string{"-e", "prod", "--host", "ops@s1", "--manifest-dir", dir}, flags...)
-				code, out, errout := runSetupCmd(args...)
-				if code != 1 || out != "" {
-					t.Fatalf("exit %d, stdout %q", code, out)
-				}
-				if image == "    image: cloudflare/cloudflared:2026.11.0\n" {
-					if !strings.Contains(errout, "account_id: <YOUR_CLOUDFLARE_ACCOUNT_ID>") {
-						t.Fatalf("missing guidance: %s", errout)
+			for _, tc := range []struct{ name, fields, image, want string }{
+				{"bad secret name", "    api_token_secret: bad/name\n", "    image: cloudflare/cloudflared:2026.11.0\n",
+					"ingress.cloudflare.api_token_secret: invalid Cloudflare ingress"},
+				{"missing image", "    account_id: acct\n", "", "ingress.cloudflare.image: invalid Cloudflare ingress"},
+				{"unpinned image", "", "    image: cloudflare/cloudflared\n",
+					"ingress.cloudflare.image: invalid Cloudflare image: a tag or digest is required"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					dir := setupCloudflareFixture(t, tc.fields, tc.image, false)
+					args := append([]string{"-e", "prod", "--host", "ops@s1", "--manifest-dir", dir}, flags...)
+					code, out, errout := runSetupCmd(args...)
+					if code != 1 || out != "" {
+						t.Fatalf("exit %d, stdout %q", code, out)
 					}
-					if ordinaryGuidance == "" {
-						ordinaryGuidance = errout
-					} else if errout != ordinaryGuidance {
-						t.Fatalf("noninteractive guidance differs: %q; want %q", errout, ordinaryGuidance)
-					}
-				} else {
 					_, err := manifest.Load(dir, "prod")
 					problems, ok := err.(manifest.Problems)
 					if !ok {
@@ -144,7 +123,10 @@ func TestSetupCloudflareNoninteractiveCompatibility(t *testing.T) {
 					if errout != want.String() {
 						t.Fatalf("ordinary validation changed: %q; want %q", errout, want.String())
 					}
-				}
+					if len(problems) != 1 || !strings.Contains(errout, tc.want) {
+						t.Fatalf("stderr %q, want only the problem %q", errout, tc.want)
+					}
+				})
 			}
 		})
 	}

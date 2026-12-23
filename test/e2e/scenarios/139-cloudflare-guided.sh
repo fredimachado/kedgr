@@ -1,5 +1,5 @@
 #!/bin/bash
-# Cloudflare choices in the secret guide, plus C2's read-only setup guidance.
+# Cloudflare choices in the secret guide, plus setup's refusal of an invalid Cloudflare block before it starts work.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 export FS_HOME="$RUN/cloudflare-guided-home" FS_DOCKER_HOST="unix://$SOCK" DOCKER_CONFIG="$E2E_ROOT/docker-config"
@@ -74,17 +74,17 @@ servers:
 ingress:
   cloudflare:
     image: cloudflare/cloudflared:2026.11.0
-    api_token_secret: CLOUDFLARE_API_TOKEN
+    api_token_secret: bad/name
 YML
 cp "$work/manifest/kedgr.yml" "$work/base.before" || die "capture base manifest"
 cp "$work/manifest/kedgr.$ENVN.yml" "$work/overlay.before" || die "capture overlay manifest"
 "$CF_CLI_BIN" setup -e "$ENVN" --manifest-dir "$work/manifest" --config "$work/config.json" >"$work/out" 2>"$work/err" </dev/null
 code=$?
-expect_code "missing account stops setup" 1 "$code" "$(cat "$work/err")"
-for text in "under the ingress.cloudflare mapping in kedgr.$ENVN.yml" 'account_id: <YOUR_CLOUDFLARE_ACCOUNT_ID>' 'Replace <YOUR_CLOUDFLARE_ACCOUNT_ID>' 'kedgr cloudflare login' 'kedgr cloudflare accounts'; do
-  grep -Fq "$text" "$work/err" || die "missing setup guidance" "$text"
+expect_code "malformed token secret name stops setup" 1 "$code" "$(cat "$work/err")"
+for text in "kedgr.$ENVN.yml:7:" 'ingress.cloudflare.api_token_secret' 'invalid Cloudflare ingress'; do
+  grep -Fq "$text" "$work/err" || die "missing manifest problem" "$text"
 done
-pass "setup names the exact overlay and account placeholder"
+pass "setup names the overlay line and key of the problem"
 if [ -s "$work/out" ] || [ -e "$work/config.json" ] || [ -e "$work/ssh.log" ]; then die "setup started work before manifest validation"; fi
 calls=$(curl_local -f "http://$addr/_fake/calls") || die "read setup fake calls"
 jq -e 'length == 0' <<<"$calls" >/dev/null || die "setup contacted Cloudflare"
@@ -95,11 +95,12 @@ cmp -s "$work/overlay.before" "$work/manifest/kedgr.$ENVN.yml" || die "setup cha
 count=$(find "$work/manifest" -type f | wc -l) || die "list manifest sources"
 [ "$count" -eq 2 ] || die "setup wrote another source file"
 pass "setup leaves sources unchanged without Cloudflare or activation"
-# Apply the printed YAML field after replacing its explicitly marked placeholder.
-sed -n '/^    account_id: /p' "$work/err" | sed 's/<YOUR_CLOUDFLARE_ACCOUNT_ID>/acct-139/' >>"$work/manifest/kedgr.$ENVN.yml"
+# Repair the secret name and name the account.
+sed 's|bad/name|CLOUDFLARE_API_TOKEN|' "$work/overlay.before" >"$work/manifest/kedgr.$ENVN.yml" || die "repair the overlay"
+printf '    account_id: acct-139\n' >>"$work/manifest/kedgr.$ENVN.yml" || die "name the account in the overlay"
 "$CF_CLI_BIN" config validate -e "$ENVN" --manifest-dir "$work/manifest" >"$work/validate.out" 2>"$work/validate.err"
 code=$?
-expect_code "applying setup snippet passes strict validation" 0 "$code" "$(cat "$work/validate.err")"
+expect_code "the repaired manifest passes strict validation" 0 "$code" "$(cat "$work/validate.err")"
 # C1 steps 1-5, 7 and 8. Each environment starts with its own empty encrypted state.
 umask 077
 cfg="$work/guide-config.json"
@@ -283,7 +284,7 @@ printf '[Service]\nExecStartPre=+/usr/local/libexec/cf139-config\n' >/etc/system
 systemctl daemon-reload
 SH
 setup_cfg="$work/setup-config.json"
-# Step 6: rerun the exact manifest whose missing account field was repaired above.
+# Step 6: rerun the exact manifest whose secret name was repaired above.
 "$CF_CLI_BIN" setup -e "$ENVN" --listen "$ip:7710" --manifest-dir "$work/manifest" --config "$setup_cfg" >"$work/setup-bootstrap.out" 2>"$work/setup-bootstrap.err" </dev/null
 code=$?
 expect_code "repaired manifest activates normally" 0 "$code" "setup did not complete"

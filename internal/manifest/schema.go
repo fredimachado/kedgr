@@ -226,6 +226,10 @@ func decorate(node map[string]any, path string) {
 	}
 	if k.Type == "secret name" {
 		node["pattern"] = envName.String()
+		if k.Default != "" {
+			// An empty name means the default.
+			node["pattern"] = "^$|" + envName.String()
+		}
 	}
 	switch path {
 	case "ingress.cloudflare.access.login":
@@ -242,8 +246,9 @@ func decorate(node map[string]any, path string) {
 	}
 }
 
-// literalDefault is the default as a JSON value, when it is one: a boolean, an integer or a duration that the key's type
-// allows, or one of the allowed values. A default that describes (the image's, no limit, <project>-<app>) is not one.
+// literalDefault is the default as a JSON value, when it is one: a boolean, an integer, a duration or a secret name that
+// the key's type allows, or one of the allowed values. A default that describes (the image's, no limit, <project>-<app>)
+// is not one.
 func (k Key) literalDefault() (any, bool) {
 	if k.Default == "" {
 		return nil, false
@@ -258,6 +263,8 @@ func (k Key) literalDefault() (any, bool) {
 	case "duration":
 		_, err := time.ParseDuration(k.Default)
 		return k.Default, err == nil
+	case "secret name":
+		return k.Default, envName.MatchString(k.Default)
 	}
 	return k.Default, slices.Contains(k.Enum, k.Default)
 }

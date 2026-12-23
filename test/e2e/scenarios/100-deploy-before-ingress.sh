@@ -1,5 +1,6 @@
 #!/bin/bash
-# A deploy before managed ingress runs with a warning. The first ingress apply publishes its hostnames.
+# A deploy before managed ingress runs with a warning. The first ingress apply needs a Cloudflare account, and publishes the
+# hostnames. A later apply without account_id uses the applied account and leaves the placed connector running.
 set -euo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -28,15 +29,16 @@ warning='role main: hostnames not published: managed ingress is not applied; run
 die() { fail "$1" "${2:-}"; finish; }
 fake_state() { curl_local -f "http://$addr/_fake/state"; }
 
+# manifest INGRESS [no-account]: INGRESS is 1 for managed ingress with a hostname; no-account omits its account_id.
 manifest() {
   printf 'project: %s\n' "$PROJECT"
   if [ "$1" = 1 ]; then
+    printf 'ingress:\n  cloudflare:\n'
+    if [ "${2:-}" != no-account ]; then printf '    account_id: %s\n' "$account"; fi
     cat <<YML
-ingress:
-  cloudflare:
-    account_id: $account
     api_token_secret: CF_API_TOKEN
     image: $pinned
+    placement: {every_server: true}
 YML
   fi
   cat <<YML
@@ -172,7 +174,7 @@ jq --arg url "http://$addr/client/v4" '.cloudflare_api_url = $url' "$RUN/agent.j
 chmod 600 "$RUN/agent.json.new"
 mv -f "$RUN/agent.json.new" "$RUN/agent.json"
 start_agent || die 'restart the agent with fake Cloudflare'
-manifest 1 | write_manifest
+manifest 1 no-account | write_manifest
 out=$(adm secret set CF_API_TOKEN --manifest-dir "$MAN" <"$token_file" 2>&1) || die 'store the fake Cloudflare token' "$out"
 token_set=1
 
@@ -207,8 +209,23 @@ out=$(adm deploy "$app" --version v1 --dry-run --manifest-dir "$MAN" 2>&1) || di
 expect_contains 'dry run shows the held hostname note' "$out" "$warning"
 expect_not_contains 'dry run shows no blockers' "$out" 'blockers'
 
-# 5. Apply publishes the hostname from the recorded release.
+# 5. Nothing names the Cloudflare account yet, so both the preview and the apply refuse, and Cloudflare stays untouched.
+unknown='Cloudflare account unknown. Set ingress.cloudflare.account_id or run kedgr cloudflare connect.'
 apply_attempted=1
+for flags in '--dry-run --json' ''; do
+  apply_code=0
+  # shellcheck disable=SC2086 # The flags are separate words, or none.
+  out=$(adm ingress apply --manifest-dir "$MAN" $flags 2>&1) || apply_code=$?
+  expect_code "ingress apply ${flags:-without flags} refuses an unknown account" 1 "$apply_code" "$out"
+  expect_contains "ingress apply ${flags:-without flags} names the missing account" "$out" "$unknown"
+done
+state=$(fake_state) || die 'read fake Cloudflare state after the refused applies'
+jq -e '.tunnels == [] and .config_puts == 0 and .record_writes == 0' <<<"$state" >/dev/null ||
+  die 'the refused applies leave the tunnel, config and DNS untouched' "$state"
+pass 'the refused applies publish nothing'
+
+# 6. Apply with the account publishes the hostname from the recorded release.
+manifest 1 | write_manifest
 out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'ingress apply exits 0' "$out"
 state=$(fake_state) || die 'read fake Cloudflare state after apply'
 jq -e --arg host "$hostname" --arg target "http://$service:80" '
@@ -220,5 +237,21 @@ status=$(adm ingress status --json) || die 'read ingress status after apply'
 jq -e --arg host "$hostname" 'any(.routes[]; .hostname == $host and .dns == "managed")' <<<"$status" >/dev/null ||
   die 'ingress status lists the hostname with managed DNS' "$status"
 pass 'first apply publishes the deployed hostname'
+
+# 7. An overlay removes the account. The apply uses the applied one, and the placed connector keeps running.
+before=$(d service inspect "$connector" --format '{{.Version.Index}}') || die 'read the connector service version'
+[ -n "$before" ] || die 'the connector service has a version'
+printf 'ingress:\n  cloudflare:\n    account_id: null\n' >"$MAN/kedgr.$ENVN.yml"
+out=$(adm ingress apply --manifest-dir "$MAN" --dry-run --json) || die 'preview without the account' "$out"
+jq -e --arg account "$account" '.ingress | .account_id == $account and .account_source == "applied_ingress" and
+  .connector_unchanged == true' <<<"$out" >/dev/null ||
+  die 'the preview uses the applied account and keeps the connector' "$out"
+pass 'the preview uses the applied account and keeps the connector'
+out=$(adm ingress apply --manifest-dir "$MAN" --dry-run 2>&1) || die 'preview without the account as text' "$out"
+expect_contains 'the text preview names the account' "$out" "account_id: $account"
+expect_contains 'the text preview names the source of the account' "$out" 'account_source: applied_ingress'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'ingress apply without the account exits 0' "$out"
+after=$(d service inspect "$connector" --format '{{.Version.Index}}') || die 'read the connector service version again'
+expect_eq 'removing account_id leaves the connector service untouched' "$before" "$after"
 
 finish
