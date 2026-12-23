@@ -37,10 +37,9 @@ Flags:
   --verbose               Print setup commands and exit statuses to stderr
   -h, --help              Show this help
 
-With an otherwise valid manifest missing Cloudflare account_id or
-api_token_secret, setup prints the overlay file and a snippet, then stops
-before activation. Other failures, including missing or invalid connector
-images, keep ordinary validation guidance. Fix the manifest and retry.
+ingress.cloudflare.account_id and api_token_secret are optional; the secret
+defaults to CLOUDFLARE_API_TOKEN. A manifest that does not load, such as one
+without a connector image, stops setup before it connects to a server.
 After successful activation, an interactive Cloudflare secrets guide uses the
 newly activated server. It offers Sign in with Cloudflare, Enter an existing
 API token, or Configure later. Sign-in uses cloudflare connect's preview,

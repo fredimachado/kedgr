@@ -95,7 +95,12 @@ conversation.
 - For managed per-environment Cloudflare credentials, run
   `kedgr cloudflare connect --context PROJECT/ENV --dry-run` first, then
   `kedgr cloudflare connect --context PROJECT/ENV --confirm PROJECT/ENV`
-  (or interactively). When the effective manifest (`ingress.cloudflare.access`
+  (or interactively). `connect` needs neither `ingress.cloudflare.account_id`
+  nor `api_token_secret` in the manifest. With no account in the manifest,
+  `--account-id` or the environment's records, it uses the only eligible account
+  without asking, and asks for `--account-id` when several are eligible. Before
+  an unattended `--confirm`, pin the account with `--account-id` or
+  `account_id`. When the effective manifest (`ingress.cloudflare.access`
   or protected hostnames) or outstanding agent state requires Cloudflare Access,
   managed credentials add both account-wide Access Edit groups (`access.write`
   and `access-acct.write`, never `zone-access.write`), even when `dns: false`.
@@ -440,11 +445,15 @@ install when `servers.<name>.address` is set. Use
 `kedgr setup -e ENV --server NAME` to pick one of several servers, and pass
 `--listen` if you use `--host` on a first install.
 
-For eligible missing Cloudflare manifest fields, setup prints the exact overlay
-file and a snippet, then stops before SSH or activation. An unknown account has
-a marked placeholder; the person can discover it with `kedgr cloudflare login`
-and `kedgr cloudflare accounts`. Fix the named overlay and retry. Missing or
-invalid connector images keep ordinary validation behavior.
+`ingress.cloudflare.account_id` and `api_token_secret` are optional, and the
+secret defaults to `CLOUDFLARE_API_TOKEN`. Without `account_id` the agent uses
+the account of the managed credential under that name, else of applied ingress,
+and refuses when it has neither or the two disagree. `ingress apply --dry-run`
+and `approvals` show the account and its source (`manifest`, `credential` or
+`applied_ingress`). Set `account_id` before a first apply with a token entered
+by hand, which is stored unchecked without it. Omitting either field is not in a
+release yet (v3.3.1 answers `invalid Cloudflare ingress`), so keep both in a
+manifest for released versions.
 
 After activation, setup's Cloudflare guide uses the newly activated server,
 its authenticated setup session and the captured manifest. It does not look up
@@ -466,7 +475,8 @@ SSH commands or session diagnostics.
 The nameless `kedgr secret set -e <env>` guide and named
 `kedgr secret set <ingress-secret> -e <env>` offer Sign in with Cloudflare,
 Enter an existing API token and Configure later only for the manifest's missing
-`ingress.cloudflare.api_token_secret`, verified by authenticated inventory.
+ingress token secret (`ingress.cloudflare.api_token_secret`, default
+`CLOUDFLARE_API_TOKEN`), verified by authenticated inventory.
 Registry flags or conflicts, incompatible declared-secret decisions, existing
 values and other names keep their existing flow. Failed inventory never prompts
 or provisions, and held requests stop the guide. Sign-in uses the same preview,

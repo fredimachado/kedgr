@@ -349,7 +349,7 @@ After a successful text-mode setup with a loaded manifest, terminal input and an
 
 #### Cloudflare during setup
 
-If managed Cloudflare ingress is missing eligible manifest fields, such as `account_id` or `api_token_secret`, setup names the exact overlay file and prints the missing fields and a YAML snippet. An unknown account uses a clearly marked placeholder; `kedgr cloudflare login` and `kedgr cloudflare accounts` can discover the account ID. Setup then returns its validation failure before SSH or activation. It does not sign in, open a credential store or change source files. Fix the named overlay and retry. A missing or invalid connector image keeps the ordinary validation error rather than this guidance.
+`ingress.cloudflare.account_id` and `api_token_secret` are optional, so setup accepts a manifest that omits them. [Step 7](#step-7-put-it-on-the-internet) says what the agent uses instead, and which releases accept the omission. A manifest that does not load, such as one without a connector image, stops setup before SSH.
 
 After successful activation, the [Cloudflare choices](#cloudflare-choices-in-the-secrets-guide) use the newly activated server and the manifest captured by setup. They do not select another saved server or look up another admin credential. The Cloudflare guide requires terminal input and output and runs outside CI, JSON and dry-run modes. `--remove` and failed activation never run it.
 
@@ -1599,7 +1599,7 @@ Secrets are limited to 64 KiB. For a Compose app, a value cannot contain a line 
 
 #### Cloudflare choices in the secrets guide
 
-Both `kedgr secret set -e <env>` and `kedgr secret set <ingress-secret> -e <env>` offer three choices for the secret named by `ingress.cloudflare.api_token_secret`:
+Both `kedgr secret set -e <env>` and `kedgr secret set <ingress-secret> -e <env>` offer three choices for the ingress token secret. `ingress.cloudflare.api_token_secret` names it, and it is `CLOUDFLARE_API_TOKEN` when the manifest omits that key:
 
 - **Sign in with Cloudflare** uses the same preview, consent, candidate checks, installation and agent approval as [managed Cloudflare connect](#managed-cloudflare-credentials). A usable [saved session](#signing-in-to-cloudflare) skips browser authorization.
 - **Enter an existing API token** keeps the existing token guidance, hidden prompt and Cloudflare checks.
@@ -1609,11 +1609,12 @@ The choices require terminal input and output, a loaded manifest and an authenti
 
 For reference, the nameless command's help describes the choices:
 
-<!-- kedgr-output: help-secret-set.golden lines=19-29 -->
+<!-- kedgr-output: help-secret-set.golden lines=19-32 -->
 ```text
 Without NAME, secret set guides you through the manifest's missing secrets.
-For the missing ingress.cloudflare.api_token_secret, an interactive terminal
-offers Sign in with Cloudflare, Enter an existing API token, or Configure later.
+For the missing ingress token secret (ingress.cloudflare.api_token_secret,
+CLOUDFLARE_API_TOKEN by default), an interactive terminal offers Sign in with
+Cloudflare, Enter an existing API token, or Configure later.
 The same choices apply with NAME when it names that missing ingress secret.
 A manifest and verified agent inventory are required; registry flags, conflicts
 and incompatible declared-secret decisions keep their existing flow.
@@ -1622,6 +1623,8 @@ session skips the browser. Configure later leaves the secret missing.
 With NAME, Configure later exits 1 without storing a value. Without NAME, the
 guide continues and exits 1 if traversal completes with unmet needs.
 A held request stops the guide with exit 3, even after Configure later.
+Without ingress.cloudflare.account_id, an entered token cannot be checked, so
+it is stored unchecked.
 ```
 
 A managed credential cannot be overwritten with ordinary `secret set NAME`. Use `kedgr cloudflare rotate` to replace it while keeping it managed. To manage it by hand instead, remove its ingress dependencies, disconnect it with `kedgr cloudflare disconnect`, then set the secret. Disconnect refuses while ingress still depends on it. See the [managed-to-manual limitation](#managed-cloudflare-credentials) before changing it.
@@ -1726,11 +1729,11 @@ The steps below describe named manual input, including Enter an existing API tok
 - **Agent.** First, Kedgr asks the agent which secrets it holds. If the agent cannot be reached (`agent connection failed at 192.168.50.5:7710: connection refused`) or refuses the agent token (for example `agent returned HTTP 401: unauthorized`), the command stops with exit code `1` before the prompt, so you never type a value for nothing.
 - **Replaces.** If NAME is already stored, Kedgr says so before the guide. For a registry password it prints `NAME is stored as the password for ghcr.io. The new value replaces it.` For any other secret it prints `NAME is already stored. The new value replaces it.` When `--registry` is omitted, a stored secret keeps its stored registry for the guide and the check; when NAME is not stored yet, Kedgr uses the manifest's registry instead.
 - **Manifest.** Kedgr reads the selected manifest to recognise the secret. `--manifest-dir DIR` reads another directory instead. With no manifest there, it still asks for the value. If `kedgr.yml` is there but does not load, Kedgr prints `manifest not loaded: <reason>`, still asks for the value, and skips the check, which needs the manifest.
-- **Guide.** For `--registry ghcr.io`, Kedgr says the secret is the password it uses to pull images from ghcr.io, and prints a link to GitHub's form for a classic token with only `read:packages` selected and the note `kedgr-<project>-<env>`. GitHub's container registry accepts only classic tokens, not fine-grained ones. For any other `--registry HOST` it prints one line saying what the secret is, with no link. For the secret that `ingress.cloudflare.api_token_secret` names, it prints a link to Cloudflare's token form with the permissions filled in ([step 7](#step-7-put-it-on-the-internet)).
+- **Guide.** For `--registry ghcr.io`, Kedgr says the secret is the password it uses to pull images from ghcr.io, and prints a link to GitHub's form for a classic token with only `read:packages` selected and the note `kedgr-<project>-<env>`. GitHub's container registry accepts only classic tokens, not fine-grained ones. For any other `--registry HOST` it prints one line saying what the secret is, with no link. For the secret that `ingress.cloudflare.api_token_secret` names (`CLOUDFLARE_API_TOKEN` by default), it prints a link to Cloudflare's token form with the permissions filled in ([step 7](#step-7-put-it-on-the-internet)).
 - **Hidden prompt.** It prints `Value of NAME (hidden):` and reads the value without showing it. The CLI restores the terminal before exiting on Ctrl-C, SIGTERM, or Unix SIGHUP. The exit codes are `130` for Ctrl-C, `143` for SIGTERM, and `129` for SIGHUP. The interrupted prompt stores nothing. An empty value is refused with `no value entered`.
 - **Check.** Before it stores the value, Kedgr tries the value against the service, from your machine:
   - A registry password, for a registry the manifest lists under `registries`: for each image app that pulls from that host, Kedgr asks the registry whether the credential can read that app's repository. A line such as `checked: ghcr.io lets this credential pull acme/todo-api` says what it found.
-  - The Cloudflare token: Kedgr checks that Cloudflare accepts it, that it can read tunnels in the account and, when DNS is on, that it sees the zone of each hostname in the manifest. The lines look like `checked: Cloudflare accepts the token, and it can read tunnels in account …` and `checked: the token sees the zone of todo.example.com`. The check only reads, so it cannot prove the edit rights. `ingress apply --dry-run` is still the next test.
+  - The Cloudflare token: Kedgr checks that Cloudflare accepts it, that it can read tunnels in the account and, when DNS is on, that it sees the zone of each hostname in the manifest. The lines look like `checked: Cloudflare accepts the token, and it can read tunnels in account …` and `checked: the token sees the zone of todo.example.com`. The check only reads, so it cannot prove the edit rights. `ingress apply --dry-run` is still the next test. A manifest without `account_id` names no account to check against, so Kedgr prints `not checked: the manifest omits ingress.cloudflare.account_id. For a first apply, set it or run kedgr cloudflare connect.` and stores the value.
   - If the service **refuses** the value, Kedgr prints `not stored: <reason>`, exits with status `1` and sends nothing to the agent.
   - If the service **cannot be reached** from this machine (a registry on a private network, or no internet), Kedgr prints a `not checked: …` line and stores the value anyway.
   - Other secrets, such as database passwords, are not checked.
@@ -1757,7 +1760,7 @@ On Windows the prompt needs a real console: PowerShell, Windows Terminal or cmd.
 | `POSTGRES_PASSWORD` | `api` and `postgres` `env.secret` | Deploying `api` and `postgres`. |
 | `REDIS_PASSWORD` | `api` and `redis` `env.secret` | Deploying `api` and `redis`. |
 | `S3_ACCESS_KEY`, `S3_SECRET_KEY` | `destinations.offsite` | A backup runs, including the pre-deploy backup hook ([step 10](#step-10-backups-and-restore)). |
-| `CLOUDFLARE_API_TOKEN` | `ingress.cloudflare.api_token_secret` | `ingress apply`, and deploying an app that has `hostnames` ([step 7](#step-7-put-it-on-the-internet)). |
+| `CLOUDFLARE_API_TOKEN` | `ingress.cloudflare.api_token_secret`, which defaults to this name | `ingress apply`, and deploying an app that has `hostnames` ([step 7](#step-7-put-it-on-the-internet)). |
 | `TELEGRAM_BOT_TOKEN` | `alerts.telegram.bot_token_secret` | Sending alerts to Telegram ([step 8](#step-8-keep-it-healthy)). |
 | `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_HEADERS` | `alerts.webhook.url_secret`, `alerts.webhook.headers_secret` | Sending alerts to a webhook. The headers are optional. |
 | `HEARTBEAT_URL` | `alerts.heartbeat.url_secret` | Pinging a dead man's switch service. |
@@ -2823,8 +2826,8 @@ apps:
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `account_id` | The Cloudflare account that owns the tunnel. | required |
-| `api_token_secret` | The name of the secret that holds the API token. | required |
+| `account_id` | The Cloudflare account that owns the tunnel. | the recorded account (see below) |
+| `api_token_secret` | The name of the secret that holds the API token. | `CLOUDFLARE_API_TOKEN` |
 | `image` | The connector image. It needs a tag or digest, and is pinned by digest at deploy like any image. | required |
 | `replicas` | How many connectors. Two let an update start the new one before the old one stops. | `1` |
 | `tunnel` | The tunnel's name in Cloudflare. | `<project>-<environment>` |
@@ -2835,6 +2838,19 @@ apps:
 
 **Placing the connector.** `ingress.cloudflare.placement` controls which servers run the connector: `server` pins it to one named server, `labels` matches servers carrying all of those node labels, and `every_server: true` (with optional `labels`, replacing `replicas` and refusing `server`) deploys the connector in Swarm global mode so one connector runs on each eligible matching server. `kedgr ps` shows the running and desired count across matching servers (for example `2/2 (one per server)`, Swarm's current desired count). Because Swarm cannot switch a service between global and replicated mode in place, switching `ingress.cloudflare.placement` between `every_server: true` and a fixed replica count replaces the connector (removes the old service, waits for its tasks to stop, and creates the new one), which briefly interrupts the tunnel; the plan and dry run report `connector replaced: switching between every_server and a fixed replica count restarts it, so the tunnel is briefly down`. While `every_server: true` is active, `kedgr scale ingress` is refused with `the connector runs on every matching server; change its placement instead`.
 
+**Leaving out the account and the secret name.** `account_id` and `api_token_secret` are optional. The secret name defaults to `CLOUDFLARE_API_TOKEN`, the name the commands below store.
+
+Without `account_id`, the agent takes the account of the [managed credential](#managed-cloudflare-credentials) stored under the secret name, or else the account of applied ingress. `ingress apply` and its dry run refuse when neither record exists, and when the two disagree:
+
+- `Cloudflare account unknown. Set ingress.cloudflare.account_id or run kedgr cloudflare connect.`
+- `The managed Cloudflare credential and applied ingress use different accounts. Review kedgr cloudflare status and kedgr ingress status.`
+
+`kedgr ingress apply --dry-run` shows the account as `account_id` and where it came from as `account_source`, which is `manifest`, `credential` or `applied_ingress`. For a held request, `kedgr approvals` prints `Cloudflare account <id> (<source>)`.
+
+Set `account_id` when you enter a token by hand for a first apply, because nothing has recorded an account yet. Kedgr also cannot check the token without it. When you type it at the hidden prompt, Kedgr prints `not checked: the manifest omits ingress.cloudflare.account_id. For a first apply, set it or run kedgr cloudflare connect.` and stores it.
+
+Leaving out either field is not in a release yet. Once it is, set [`min_version`](#the-top-of-kedgryml) to the first release that supports it. v3.3.1 refuses a manifest that omits either field: its `ingress apply` prints `invalid Cloudflare ingress`, and its `config validate` names the line and key, as in `kedgr.yml:3:3: ingress.cloudflare.account_id: invalid Cloudflare ingress`.
+
 Store the token, then apply:
 
 ```bash
@@ -2844,7 +2860,7 @@ kedgr ingress apply -e prod
 kedgr ingress status -e prod
 ```
 
-When you set the token, Kedgr prints a link to Cloudflare's form for an account-owned token, with both permissions filled in and the name `kedgr-<project>-<env>`, and reminds you to limit the token to the zones that hold your hostnames. The form needs the Super Administrator role on the account; without that role, create a user token by hand with the same two permissions. Before it stores the token, Kedgr checks that Cloudflare accepts it, that it can read tunnels in the account and, when `dns` is on, that it sees the zone of each hostname. That check and `ingress apply --dry-run` only read; missing edit rights can be refused on the first required write during execution. To replace the token later, see [rotating a secret](#rotating-a-secret).
+When you set the token, Kedgr prints a link to Cloudflare's form for an account-owned token, with both permissions filled in and the name `kedgr-<project>-<env>`, and reminds you to limit the token to the zones that hold your hostnames. The form needs the Super Administrator role on the account; without that role, create a user token by hand with the same two permissions. With `account_id` in the manifest, Kedgr checks before it stores the token that Cloudflare accepts it, that it can read tunnels in the account and, when `dns` is on, that it sees the zone of each hostname. That check and `ingress apply --dry-run` only read; missing edit rights can be refused on the first required write during execution. To replace the token later, see [rotating a secret](#rotating-a-secret).
 
 `ingress apply` creates or repairs the tunnel, deploys the connector, and reconciles routes and DNS records for deployed apps with the manifest. An app without an applied release contributes no routes. Run it once per environment, and again to change the connector's image, replicas or placement. It needs a `deploy` token. `ingress status` shows the tunnel's health as Cloudflare reports it, the connectors, and each hostname with its target and DNS record. For each connector role, `running` counts the replicas confirmed healthy. When a replica's health cannot be read, for example because its server is unreachable, the command still answers and `problems` lists `role <role>: the health of some connector replicas could not be checked`. Such a replica is not counted, but it may still be running.
 
@@ -3079,7 +3095,17 @@ kedgr cloudflare rotate --context shop/prod
 kedgr cloudflare disconnect --context shop/prod
 ```
 
-- **Connecting an environment (`cloudflare connect`).** `connect` reads the selected environment's effective manifest (via `--context PROJECT/ENV`, linked checkout, or `--manifest-dir`), verifies the agent target and admin token, resolves the account and exact DNS zones needed for published hostnames, and creates one per-environment account API token scoped only to `Cloudflare Tunnel Write` on the exact account plus `DNS Write` and `Zone Read` on the exact configured zone IDs when `dns: true`, and both account-wide Access Edit groups when Access is configured or outstanding (never wildcards, never `Account API Tokens Write`, and never `zone-access.write`). Run `--dry-run` first to preview the account, zone set, policy diff, and any manifest changes without creating tokens or modifying the agent; if `ingress.cloudflare.account_id` is omitted, Kedgr prints the exact manifest snippet and file to edit without writing it. When the manifest's required policy changes on an already managed environment (for example adding a zone, enabling `dns: true`, or adding/removing Access protection), `connect` previews the permission additions and removals, creates and verifies the replacement token in the same account, installs it in one agent request, and retires the previous token only after fresh agent checks succeed. Repeating `connect` when the managed credential already matches and passes checks is a no-op.
+`connect` needs neither `account_id` nor `api_token_secret`, so a first connection can start from this block ([step 7](#step-7-put-it-on-the-internet) says which releases accept it):
+
+```yaml
+ingress:
+  cloudflare:
+    image: cloudflare/cloudflared:2026.11.0
+```
+
+An account in the manifest, in `--account-id` or already recorded for the environment decides which account `connect` uses. With none of these, it takes the only eligible account without asking, and when several are eligible it stops with `multiple Cloudflare accounts are eligible (<ids>): specify --account-id`. `--confirm PROJECT/ENV` confirms the environment, not the account, so for an unattended `connect --confirm`, pass `--account-id` or set `account_id` to pin it.
+
+- **Connecting an environment (`cloudflare connect`).** `connect` reads the selected environment's effective manifest (via `--context PROJECT/ENV`, linked checkout, or `--manifest-dir`), verifies the agent target and admin token, resolves the account and exact DNS zones needed for published hostnames, and creates one per-environment account API token scoped only to `Cloudflare Tunnel Write` on the exact account plus `DNS Write` and `Zone Read` on the exact configured zone IDs when `dns: true`, and both account-wide Access Edit groups when Access is configured or outstanding (never wildcards, never `Account API Tokens Write`, and never `zone-access.write`). Run `--dry-run` first to preview the account, zone set and policy diff without creating tokens or modifying the agent. When the manifest's required policy changes on an already managed environment (for example adding a zone, enabling `dns: true`, or adding/removing Access protection), `connect` previews the permission additions and removals, creates and verifies the replacement token in the same account, installs it in one agent request, and retires the previous token only after fresh agent checks succeed. Repeating `connect` when the managed credential already matches and passes checks is a no-op.
 - **Cloudflare Access with managed credentials.**
   - **When Access permissions are added.** Kedgr derives the Access requirement from the effective manifest (an `ingress.cloudflare.access` block or any protected image or Compose hostname) or any outstanding protected state on the agent. Both account-wide groups (*Access: Apps and Policies Edit* and *Access: Organizations, Identity Providers, and Groups Edit*, using OAuth scopes `access.write` and `access-acct.write`, never `zone-access.write`) are added whether `dns` is `true` or `false`; with `dns: false`, no unnecessary zone grants are added.
   - **One-time incremental consent and noninteractive runs.** Standalone `kedgr cloudflare login` stays on `discovery`, `tunnel`, or `dns`. Because Cloudflare's OAuth permission-group catalog only lists groups the current grant can confer, Kedgr checks required OAuth scopes before fetching the catalog and resolving a policy. When a saved session lacks `access.write` or `access-acct.write` on an Access-enabled environment, interactive `kedgr cloudflare connect --context <project>/<env>` (and the interactive `secret set` / `setup` Cloudflare offer when a saved session is already present) shows the planned Cloudflare permissions and missing sign-in scopes, asks `Authorize additional Cloudflare permissions? [y/N]` before opening the browser, then discovers the catalog and resolves the full policy before showing the resolved preview and asking the creation, migration, or update confirmation (`Create and install this credential? [y/N]`, `Migrate <secret> to a managed Cloudflare credential? [y/N]`, or `Update the managed credential? [y/N]`). Rotating an Access-enabled environment from a session lacking Access scopes checks the recorded policy's scopes first, asks `Authorize additional Cloudflare permissions? [y/N]` before opening the browser, then resolves the recorded policy from the renewed catalog and asks `Create replacement credential and retire <current-id> for <project>/<env>? [y/N]`. Once granted, later equivalent connections return `noop` without reauthorizing. `kedgr cloudflare connect --dry-run` is a browser-free preview that succeeds and reports an incomplete plan (`incomplete: true`, `missing_scopes`, `additional_consent`, and Kedgr's requested permission names, with exact groups resolved after authorization) without opening a browser (`rotate` has no `--dry-run`). Noninteractive mutating runs (`--json`, `CI=true`, redirected output, or nonterminal stdin) that would need additional authorization never open a browser and refuse with fixed guidance telling you to run `kedgr cloudflare connect --context <project>/<env>` or `kedgr cloudflare rotate --context <project>/<env>` at an interactive terminal; `--confirm <project>/<env>` supplies target confirmation only and does not suppress browser authorization on an interactive terminal.
@@ -5217,7 +5243,7 @@ A probe has exactly one of `http`, `tcp` and `service`.
 
 #### `ingress`
 
-Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`. Access keys need 3.2.0-rc.2 or later. Omission of `access` means public; removing it can make a hostname public. See the managed-ingress guide for adoption, takeover and cleanup.
+Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`. Access keys need 3.2.0-rc.2 or later. Omission of `access` means public; removing it can make a hostname public. `cloudflare.account_id` and `cloudflare.api_token_secret` are optional. Leaving either out is not in a release yet: `min_version` can name the release that ships it once it is out. See the managed-ingress guide for adoption, takeover and cleanup.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -5229,8 +5255,8 @@ Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a polic
 | `cloudflare.access.policies.<name>.emails` | list | none | Bare email addresses, without display names, comments or whitespace. Domains ignore case; mailbox local parts retain case. No duplicate addresses. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
 | `cloudflare.access.policies.<name>.email_domains` | list | none | Email domains, without wildcards, URLs or an `@` prefix. Domains ignore case and must not repeat. Needs 3.2.0-rc.2 or later: set `min_version` to at least 3.2.0-rc.2. |
 | `cloudflare` | map | required | Managed ingress: Kedgr owns the tunnel, the connector that runs on the server, the hostname routes and the DNS records. |
-| `cloudflare.account_id` | string | none | The Cloudflare account that owns the tunnel. |
-| `cloudflare.api_token_secret` | secret name | `CLOUDFLARE_API_TOKEN` | The secret that holds the Cloudflare API token. |
+| `cloudflare.account_id` | string | none | The Cloudflare account that owns the tunnel. Optional: without it, the agent uses the account of the managed credential stored under `api_token_secret`, or else of applied ingress. |
+| `cloudflare.api_token_secret` | secret name | `CLOUDFLARE_API_TOKEN` | The secret that holds the Cloudflare API token. Optional. |
 | `cloudflare.image` | string | required | The connector's image, with a tag or a digest. |
 | `cloudflare.replicas` | integer | `1` | The number of connectors, at least 1. |
 | `cloudflare.tunnel` | name | `<project>-<environment>` | The tunnel's name in Cloudflare. |
