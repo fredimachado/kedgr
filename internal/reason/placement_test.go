@@ -24,7 +24,7 @@ func TestPlacementReasonOperands(t *testing.T) {
 				return "server " + s + " runs an older kedgr node that cannot run Compose; upgrade it with kedgr setup"
 			}},
 			{"adoption health unknown", AdoptionHealthUnknown, AdoptHealthUnknown, func(s string) string {
-				return "cannot tell whether the service is healthy on server " + s + ": it has no health check of its own; add one to the service, or adopt it while it runs on the agent's server"
+				return "cannot tell whether the service is healthy on server " + s + ": it has no health check of its own; add one to the service"
 			}},
 		}
 		for _, tc := range cases {

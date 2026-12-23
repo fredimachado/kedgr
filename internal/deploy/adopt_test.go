@@ -138,7 +138,7 @@ func TestAdoptionOfAServiceOnAnotherServer(t *testing.T) {
 	}{
 		{"with a health check", true, worker, nil, "", false},
 		{"without a health check", false, worker, nil,
-			"cannot tell whether the service is healthy on server b: it has no health check of its own; add one to the service, or adopt it while it runs on the agent's server", true},
+			"cannot tell whether the service is healthy on server b: it has no health check of its own; add one to the service", true},
 		{"server is unreachable", true, nil, &engine.ServerError{Server: "b", Fault: engine.ServerUnreachable}, "server b is unreachable", true},
 		{"server goes away during the read", true, healthHost{err: engine.ErrTransport}, nil, "server b is unreachable", true},
 		{"Docker there fails", true, healthHost{err: &engine.StatusError{Code: 500}}, nil, generic, false},

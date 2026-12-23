@@ -14,7 +14,7 @@ const (
 	unlabelledVolumeAdvice     = `Give the app's volume a new name in the manifest and copy the data into it by hand; see "Copy an unlabelled volume into a Kedgr volume" in the user guide`
 	dockerNameTooLongAdvice    = "shorten the project, environment, app or role"
 	keepChangedAdvice          = "deploy it again"
-	adoptHealthAdvice          = "add one to the service, or adopt it while it runs on the agent's server"
+	adoptHealthAdvice          = "add one to the service"
 )
 
 func ServerUnavailable(server string) Reason {

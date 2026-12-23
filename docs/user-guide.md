@@ -2241,7 +2241,7 @@ role web: env LEGACY_FLAG is not in the manifest; the first deploy drops it
 
 Read these lines before you deploy. To keep a setting, put it in the manifest (`user`, `entrypoint` and `placement` are role keys). Environment variables are listed by name, never by value. The same is true of every later deploy: a change made by hand to a running service, such as `docker service update --user`, does not survive the next deploy. Before the first deploy or restart labels an adopted Swarm service, its first `scale` replaces its replicas once to add Kedgr's labels; later scales keep running replicas.
 
-Kedgr cannot read the health of a container without its labels on a server other than the agent's. Until the labels are there, it uses Swarm's own state on those servers: a task that Swarm shows as running has passed the health check in the service's spec. A service without a health check of its own must therefore run on the agent's server until its first deploy.
+Kedgr cannot read the health of a container without its labels on a server other than the agent's. Until the labels are there, it uses Swarm's own state on those servers: a task that Swarm shows as running has passed the health check in the service's spec. A service that runs there therefore needs a health check in its own spec before it can be adopted.
 
 Both `--adopt --dry-run` and a failed `--adopt` operation print the reason when Kedgr refuses a Swarm service:
 
@@ -2253,7 +2253,7 @@ Both `--adopt --dry-run` and a failed `--adopt` operation print the reason when 
 - **Digest selector or running image** (`adoption selector must match the running digest`, `running image must be a pinned digest from the configured repository`, `roles run different image digests`): pass `--version sha256:<digest>` matching the running image's digest (even when Docker stored `<repo>:<tag>@sha256:<digest>`), and ensure every role runs the same pinned digest from the configured repository.
 - **Global service** (`cannot adopt a global service; adopt a replicated service`): adoption takes over replicated Swarm services only; adopt a replicated service or deploy the workload fresh with `every_server: true`.
 - **Scaled to zero** (`cannot adopt a service scaled to zero; scale it up before adopting`): scale the Swarm service up to at least one running, healthy replica before adopting.
-- **Health not known** (`cannot tell whether the service is healthy on server <server>: it has no health check of its own; add one to the service, or adopt it while it runs on the agent's server`): the service runs on a server other than the agent's and its spec has no health check. Declaring `health` on the role is not enough there, because the running service does not have that check yet. Add one with `docker service update --health-cmd`, or move the service to the agent's server first.
+- **Health not known** (`cannot tell whether the service is healthy on server <server>: it has no health check of its own; add one to the service`): the service runs on a server other than the agent's and its spec has no health check. Declaring `health` on the role is not enough there, because the running service does not have that check yet. Add one with `docker service update --health-cmd`.
 - **Unhealthy service** (`adoption service is not healthy`): confirm every replica is running and healthy before adopting.
 
 The spec's [adoption checklist](spec-v1.md#adopting-an-existing-deployment) lists the steps.
