@@ -797,7 +797,8 @@ func (e outageEngine) CreateService(ctx context.Context, spec json.RawMessage, a
 
 func (e outageEngine) UpdateService(ctx context.Context, id string, version uint64, spec json.RawMessage, auth *engine.RegistryAuth) error {
 	if e.down.Load() && specName(spec) == "demo-test-ingress-connector" {
-		return &engine.StatusError{Code: 500}
+		// A refusal: a 5xx makes the rollout wait, on the real clock here, until Swarm can no longer apply the write.
+		return &engine.StatusError{Code: 400}
 	}
 	return e.engineAndHost.UpdateService(ctx, id, version, spec, auth)
 }

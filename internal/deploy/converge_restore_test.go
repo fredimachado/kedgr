@@ -5,12 +5,15 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/reason"
 	"kedgr/internal/state"
@@ -399,4 +402,338 @@ func TestRestoreRejectsMalformedPredecessorLabels(t *testing.T) {
 			t.Fatalf("malformed predecessor used: probes=%v writes=%d", f.healthReads, f.writes)
 		}
 	})
+}
+
+// pausedRolesFixture is a running operation of an app whose services, one per role, are paused at version 7.
+func pausedRolesFixture(t *testing.T, kind string, roles ...string) (*Controller, *multiUnitGlobalFake, []state.Binding, state.Operation) {
+	t.Helper()
+	s := openDurableStore(t)
+	m := runtimeManifest(false)
+	var bindings []state.Binding
+	for _, role := range roles {
+		m.Apps["web"].Roles[role] = m.Apps["web"].Roles["web"]
+		bindings = append(bindings, state.Binding{App: "web", Role: role, Name: "demo-test-" + role, ServiceID: "svc-" + role, Unit: 1})
+	}
+	prev := seedRuntimeRelease(t, s, m, "web", bindings)
+	op, _, err := s.Admit(t.Context(), state.Admission{RequestID: "crashed-update", ActorID: "admin", Kind: kind, App: "web", PublicRequest: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stored diagnostics keep recovery from calling diagnostic-host APIs the fake does not have.
+	if err := s.PutDiagnostics(t.Context(), op.ID, []json.RawMessage{json.RawMessage(`{"kind":"task","name":"demo-test-web","role":"web","state":"failed","exit_code":1,"captured":"2026-12-22T00:00:00Z"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	var services []*runtimeConvergeFake
+	for _, b := range bindings {
+		f := newRuntimeConvergeFake(b.ServiceID, b.Name, labelledReplicatedSpec(b.Name, prev.ID, 1))
+		f.version = 7
+		f.updateStatus = engine.UpdateStatus{State: "paused"}
+		services = append(services, f)
+	}
+	eng := newMultiUnitGlobalFake(services...)
+	return &Controller{Store: s, Engine: eng, Hosts: hostOf(eng), Environment: "test"}, eng, bindings, op
+}
+
+// crashedDeployFixture is a deploy whose agent stopped after it journaled one update per role and sent none.
+func crashedDeployFixture(t *testing.T, roles ...string) (*Controller, *multiUnitGlobalFake, []state.Intent, state.Operation) {
+	t.Helper()
+	c, eng, bindings, op := pausedRolesFixture(t, "deploy", roles...)
+	var intents []state.Intent
+	for n, b := range bindings {
+		live := eng.services[b.ServiceID]
+		i := state.Intent{Ordinal: n, Kind: "update", Role: b.Role, Name: b.Name, ServiceID: b.ServiceID, SeenVersion: live.version, Generation: op.ID, Before: live.spec, Desired: labelledReplicatedSpec(b.Name, op.ID, 1)}
+		if err := c.Store.RecordIntent(t.Context(), op.ID, i); err != nil {
+			t.Fatal(err)
+		}
+		intents = append(intents, i)
+	}
+	return c, eng, intents, op
+}
+
+func setHealthyPredecessor(f *runtimeConvergeFake, i state.Intent) {
+	task := restorePredecessorTask(i)
+	task.ServiceID = i.ServiceID
+	f.tasks = []engine.ServiceTask{task}
+	f.health[task.ContainerID] = "healthy"
+	f.updateStatus = engine.UpdateStatus{State: "completed"}
+}
+
+func assertRecovered(t *testing.T, c *Controller, op state.Operation, wantState string) {
+	t.Helper()
+	stored, err := c.Store.Operation(t.Context(), op.ID)
+	if err != nil || stored.State != wantState {
+		t.Fatalf("recovered operation = %s %q, %v, want %s", stored.State, stored.Err, err, wantState)
+	}
+	wantReason, wantLock := reason.OperationInterruptedCleaned, error(sql.ErrNoRows)
+	if wantState == "recovery_required" {
+		wantReason, wantLock = reason.ServiceRecoveryRequired, nil
+	}
+	if got := stored.Public.Category().Code(); got != wantReason {
+		t.Errorf("reason = %s, want %s", got, wantReason)
+	}
+	if lock, err := c.Store.Lock(t.Context()); !errors.Is(err, wantLock) {
+		t.Errorf("lock = %+v, %v, want error %v", lock, err, wantLock)
+	}
+}
+
+func TestRecoverEndsAnUpdateSwarmNeverGot(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		change     func(*runtimeConvergeFake, state.Intent)
+		wantState  string
+		wantWrites int
+	}{
+		{name: "never written", wantState: "interrupted"},
+		{
+			name: "restored, then paused", wantState: "recovery_required",
+			change: func(f *runtimeConvergeFake, _ state.Intent) { f.version += 2 },
+		},
+		{
+			name: "healthy at a version Swarm moved", wantState: "interrupted",
+			change: func(f *runtimeConvergeFake, i state.Intent) {
+				f.version++
+				setHealthyPredecessor(f, i)
+			},
+		},
+		{
+			// Swarm moves the version with the spec, so only the spec check stands between this answer and a lost restore.
+			name: "desired spec at the recorded version", wantState: "recovery_required", wantWrites: 1,
+			change: func(f *runtimeConvergeFake, i state.Intent) { f.spec = i.Desired },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, eng, intents, op := crashedDeployFixture(t, "web")
+				if tc.change != nil {
+					tc.change(eng.services["svc-web"], intents[0])
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				if err := c.Recover(ctx); err != nil {
+					t.Fatal(err)
+				}
+				assertRecovered(t, c, op, tc.wantState)
+				if len(eng.order) != tc.wantWrites {
+					t.Errorf("writes = %v, want %d", eng.order, tc.wantWrites)
+				}
+			})
+		})
+	}
+}
+
+func TestRecoverRestoresTheWrittenRoleBesideAnUnwrittenOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, eng, intents, op := crashedDeployFixture(t, "web", "worker")
+		web := eng.services["svc-web"]
+		web.version++
+		web.spec = intents[0].Desired
+		setHealthyPredecessor(web, intents[0])
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if err := c.Recover(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !sameSpec(web.spec, intents[0].Before) || !slices.Equal(eng.order, []string{"svc-web"}) {
+			t.Errorf("writes = %v, web spec = %s, want only web restored", eng.order, web.spec)
+		}
+		assertRecovered(t, c, op, "interrupted")
+	})
+}
+
+func TestRecoverEndsARestartOrScaleSwarmNeverGot(t *testing.T) {
+	two := 2
+	for _, req := range []api.DeployRequest{
+		{Kind: "restart", App: "web"},
+		{Kind: "scale", App: "web", Role: "web", Replicas: &two},
+	} {
+		t.Run(req.Kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, eng, _, op := pausedRolesFixture(t, req.Kind, "web")
+				web := eng.services["svc-web"]
+				// A scale refuses a paused service before its write, so the pause starts with the lost update.
+				web.updateStatus = engine.UpdateStatus{State: "completed"}
+				var sent []uint64
+				web.onUpdate = func(_ context.Context, _ string, version uint64, _ json.RawMessage) error {
+					sent = append(sent, version)
+					web.mu.Lock()
+					defer web.mu.Unlock()
+					web.updateStatus = engine.UpdateStatus{State: "paused"}
+					return errors.New("agent stopped")
+				}
+				// Its outcome is dropped, as a crash drops it: the operation is still running in the store.
+				c.runOperation(t.Context(), op, Actor{ID: "admin", Admin: true}, Request{DeployRequest: req})
+				intents, err := c.Store.Intents(t.Context(), op.ID)
+				if err != nil || !slices.Equal(sent, []uint64{7}) || len(intents) != 1 || intents[0].SeenVersion != 7 {
+					t.Errorf("updates sent at versions %v, intents = %+v, %v, want one of each at the inspected version 7", sent, intents, err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				if err := c.Recover(ctx); err != nil {
+					t.Fatal(err)
+				}
+				assertRecovered(t, c, op, "interrupted")
+				if len(sent) != 1 {
+					t.Errorf("recovery wrote the service at versions %v", sent[1:])
+				}
+			})
+		})
+	}
+}
+
+func TestRestartOrScaleWithoutAnAnswerEndsOnceSwarmCannotApplyIt(t *testing.T) {
+	two := 2
+	for _, req := range []api.DeployRequest{
+		{Kind: "restart", App: "web"},
+		{Kind: "scale", App: "web", Role: "web", Replicas: &two},
+	} {
+		t.Run(req.Kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, eng, _, op := pausedRolesFixture(t, req.Kind, "web")
+				web := eng.services["svc-web"]
+				web.updateStatus = engine.UpdateStatus{State: "completed"}
+				before := web.spec
+				var sent, deadline time.Time
+				var pending json.RawMessage
+				// The answer is lost a second before the operation's own deadline, which then passes during the wait.
+				web.onUpdate = func(ctx context.Context, _ string, _ uint64, spec json.RawMessage) error {
+					deadline, _ = ctx.Deadline()
+					<-time.After(time.Until(deadline) - time.Second)
+					web.mu.Lock()
+					defer web.mu.Unlock()
+					sent, pending, web.onUpdate = time.Now(), spec, nil
+					web.updateStatus = engine.UpdateStatus{State: "paused"}
+					return errors.New("connection lost")
+				}
+				// Swarm applies the update at the last moment Docker lets it, 20 seconds later.
+				web.onInspect = func(ctx context.Context, _ bool, live engine.ServiceSnapshot) (engine.ServiceSnapshot, error) {
+					if pending == nil || time.Since(sent) < 20*time.Second {
+						return live, nil
+					}
+					web.mu.Lock()
+					web.version++
+					web.spec, pending = pending, nil
+					setHealthyPredecessor(web, state.Intent{ServiceID: web.id, Before: before})
+					web.mu.Unlock()
+					return web.InspectService(ctx, web.id)
+				}
+				out := c.runOperation(t.Context(), op, Actor{ID: "admin", Admin: true}, Request{DeployRequest: req})
+				if out.State != "recovery_required" || out.Public.Category().Code() != reason.ServiceUpdateRecovery || !time.Now().After(deadline) {
+					t.Errorf("outcome = %s %+v at %v, want recovery_required of an uncertain update after the deadline %v", out.State, out.Public, time.Now(), deadline)
+				}
+				if err := c.finish(t.Context(), op, out, target{}); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				if err := c.Recover(ctx); err != nil {
+					t.Fatal(err)
+				}
+				assertRecovered(t, c, op, "interrupted")
+				<-time.After(time.Minute)
+				if live, err := web.InspectService(t.Context(), web.id); err != nil || !sameSpec(live.Spec, before) || web.writes != 1 {
+					t.Errorf("after recovery: restores = %d, live = %s, %v, want the late update restored once", web.writes, live.Spec, err)
+				}
+			})
+		})
+	}
+}
+
+// failedUpdateEngine is a paused service whose next update fails with err. With lands, Swarm still applies that update at
+// the last moment Docker lets it, 20 seconds later.
+type failedUpdateEngine struct {
+	*diagFake
+	err     error
+	lands   bool
+	mu      sync.Mutex
+	version uint64
+	status  string
+	sent    time.Time
+	pending json.RawMessage
+	writes  int
+}
+
+func (e *failedUpdateEngine) InspectService(ctx context.Context, name string) (engine.ServiceSnapshot, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pending != nil && time.Since(e.sent) >= 20*time.Second {
+		if err := e.apply(ctx, e.pending); err != nil {
+			return engine.ServiceSnapshot{}, err
+		}
+		e.pending = nil
+	}
+	live, err := e.diagFake.InspectService(ctx, name)
+	live.Version = e.version
+	live.UpdateStatus = engine.UpdateStatus{State: e.status}
+	return live, err
+}
+
+func (e *failedUpdateEngine) UpdateService(ctx context.Context, _ string, version uint64, spec json.RawMessage, _ *engine.RegistryAuth) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if version != e.version {
+		return outOfSequence()
+	}
+	if e.sent.IsZero() {
+		e.sent = time.Now()
+		if e.lands {
+			e.pending = append(json.RawMessage(nil), spec...)
+		}
+		return e.err
+	}
+	return e.apply(ctx, spec)
+}
+
+func (e *failedUpdateEngine) apply(ctx context.Context, spec json.RawMessage) error {
+	e.writes++
+	e.version++
+	e.status = "completed"
+	return e.diagFake.UpdateService(ctx, "id", 0, spec, nil)
+}
+
+func TestFailedUpdateOfAPausedServiceEndsOnceSwarmCannotApplyIt(t *testing.T) {
+	refused, failed, lost := &engine.StatusError{Code: 400}, &engine.StatusError{Code: 500}, errors.New("connection lost")
+	for _, tc := range []struct {
+		name       string
+		err        error
+		lands      bool
+		wantWait   time.Duration
+		wantWrites int
+	}{
+		{name: "refused", err: refused},
+		{name: "server error", err: failed, wantWait: unansweredUpdateWait},
+		{name: "no answer", err: lost, wantWait: unansweredUpdateWait},
+		{name: "server error, written later", err: failed, lands: true, wantWait: unansweredUpdateWait, wantWrites: 2},
+		{name: "no answer, written later", err: lost, lands: true, wantWait: unansweredUpdateWait, wantWrites: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var e *failedUpdateEngine
+				op, s, _ := failSecondRelease(t, func(f *diagFake) Engine {
+					e = &failedUpdateEngine{diagFake: f, err: tc.err, lands: tc.lands, version: 5, status: "paused"}
+					return e
+				}, nil, time.Hour)
+				if op.State != "rolled_back" || op.Public.Reason().Code() != reason.RolloutServiceUpdateUncertain {
+					t.Errorf("operation = %s %q %+v, want rolled_back", op.State, op.Err, op.Public)
+				}
+				if waited := time.Since(e.sent); waited != tc.wantWait {
+					t.Errorf("operation ended %v after the update, want %v", waited, tc.wantWait)
+				}
+				<-time.After(time.Minute)
+				c := &Controller{Store: s, Engine: e, Hosts: hostOf(e), Environment: "test"}
+				if err := c.Recover(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				live, err := e.InspectService(t.Context(), "id")
+				if err != nil || !strings.Contains(string(live.Spec), digestOfLetter("a")) || e.writes != tc.wantWrites {
+					t.Errorf("after recovery: writes = %d, want %d, live = %s, %v, want the previous release", e.writes, tc.wantWrites, live.Spec, err)
+				}
+				if again, err := s.Operation(t.Context(), op.ID); err != nil || !reflect.DeepEqual(again, op) {
+					t.Errorf("recovery changed the ended operation: %+v, %v, want %+v", again, err, op)
+				}
+				if lock, err := s.Lock(t.Context()); !errors.Is(err, sql.ErrNoRows) {
+					t.Errorf("lock = %+v, %v, want none", lock, err)
+				}
+			})
+		})
+	}
 }

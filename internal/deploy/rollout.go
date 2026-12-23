@@ -135,6 +135,11 @@ type intentJournalError struct{ err error }
 func (e intentJournalError) Error() string { return e.err.Error() }
 func (e intentJournalError) Unwrap() error { return e.err }
 
+// unansweredUpdateWait is how long after an update without an answer Swarm can still apply it: Docker bounds its request to
+// Swarm by swarmRequestTimeout, 20 seconds, and does not end it when the client is gone
+// (https://github.com/moby/moby/blob/docker-v29.0.0/daemon/cluster/cluster.go#L69). The rest is margin.
+const unansweredUpdateWait = 25 * time.Second
+
 var (
 	errServiceInspectBeforeUpdate = errors.New("service inspection failed before update")
 	errServiceChangedBeforeUpdate = errors.New("service changed before update")
@@ -215,6 +220,12 @@ func applyUpdateIntent(ctx context.Context, e serviceMutator, i state.Intent, au
 		}
 		logctx.From(ctx, nil).InfoContext(ctx, "service update outcome is uncertain", "role", i.Role,
 			"docker_status", code, "sent_version", live.Version, "observed_version", after.Version)
+		// A 5xx is no refusal: Docker also answers it when it stopped waiting for Swarm. Without the wait, a service that
+		// looks unwritten could still change after its operation has ended. No event says that Docker gave up, and the end
+		// of ctx does not stop Docker.
+		if code < 400 || code >= 500 {
+			time.Sleep(unansweredUpdateWait)
+		}
 		return errServiceUpdateUncertain
 	}
 }

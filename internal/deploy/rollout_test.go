@@ -381,6 +381,9 @@ func TestDeployRetriesOnlyConfirmedStaleWrite(t *testing.T) {
 					t.Fatalf("writes before the hand update settled = %v, want [9]", f.writeVersions)
 				}
 				f.completeHandUpdate()
+				if !tc.retry {
+					<-time.After(unansweredUpdateWait)
+				}
 				synctest.Wait()
 				select {
 				case err := <-done:
@@ -393,6 +396,36 @@ func TestDeployRetriesOnlyConfirmedStaleWrite(t *testing.T) {
 					}
 				default:
 					t.Fatal("deploy still waiting after the Swarm completion event")
+				}
+			})
+		})
+	}
+}
+
+// appliedUpdateFake applies each update and then answers with err.
+type appliedUpdateFake struct {
+	mutationFake
+	err error
+}
+
+func (f *appliedUpdateFake) UpdateService(ctx context.Context, id string, version uint64, spec json.RawMessage, auth *engine.RegistryAuth) error {
+	if err := f.mutationFake.UpdateService(ctx, id, version, spec, auth); err != nil {
+		return err
+	}
+	return f.err
+}
+
+func TestDeployAcceptsAnUpdateAppliedBeforeItsError(t *testing.T) {
+	for name, answer := range map[string]error{"server error": &engine.StatusError{Code: 500}, "no answer": errors.New("connection lost")} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hand, intent := handUpdateFixture()
+				hand.live.UpdateStatus.State = "completed"
+				f := &appliedUpdateFake{hand.mutationFake, answer}
+				start := time.Now()
+				err := updateRole(t.Context(), &journalFake{}, f, "op", intent, nil, 1, startBudget{}, rolloutTiming{})
+				if elapsed := time.Since(start); err != nil || elapsed != 0 || f.updateVersion != 9 {
+					t.Fatalf("applied update: elapsed=%v version=%d error=%v, want immediate success at version 9", elapsed, f.updateVersion, err)
 				}
 			})
 		})
@@ -417,7 +450,10 @@ func TestDeployNamesUnconfirmedServiceUpdate(t *testing.T) {
 	f.live.UpdateStatus.State = "completed"
 	f.live.Version++
 	failing := &uncertainUpdateFake{f.mutationFake}
-	err := updateRole(t.Context(), &journalFake{}, failing, "op", intent, nil, 1, startBudget{}, rolloutTiming{})
+	var err error
+	synctest.Test(t, func(t *testing.T) {
+		err = updateRole(t.Context(), &journalFake{}, failing, "op", intent, nil, 1, startBudget{}, rolloutTiming{})
+	})
 	const want = "service update outcome is uncertain"
 	if got := rolloutFallback(err); got.Code() != reason.RolloutServiceUpdateUncertain || got.Text() != want {
 		t.Fatalf("reason=%+v err=%v, want %q", got, err, want)
