@@ -325,6 +325,45 @@ func TestCancelledHeadLookupIsAnError(t *testing.T) {
 	}
 }
 
+func TestCheckoutLineEndingsDoNotCount(t *testing.T) {
+	// The comparison reads git's output in chunks, and lines of three bytes make some chunks end between CR and LF.
+	lf := "project: demo\n" + strings.Repeat("#\n", 60_000)
+	crlf := strings.ReplaceAll(lf, "\n", "\r\n")
+	for _, tc := range []struct{ name, autocrlf, attributes, worktree string }{
+		{"LF committed under autocrlf=true", "true", "", lf},
+		{"CRLF committed under autocrlf=input", "input", "", crlf},
+		{"CRLF committed under eol=lf", "false", "* text=auto eol=lf\n", crlf},
+		{"a lone CR committed at the end", "false", "", lf + "#\r"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newRepo(t)
+			gitIn(t, dir, "config", "core.autocrlf", tc.autocrlf)
+			if tc.attributes != "" {
+				write(t, dir, ".gitattributes", tc.attributes)
+			}
+			write(t, dir, "kedgr.yml", tc.worktree)
+			head := commit(t, dir)
+			if co := inspect(t, dir, "kedgr.yml"); len(co.Changed) != 0 {
+				t.Fatalf("git status reports %v", co.Changed)
+			}
+			for _, captured := range []struct {
+				name, content string
+				changed       bool
+			}{
+				{"as committed", tc.worktree, false},
+				{"edited", tc.worktree + "protected: true\n", true},
+				{"a lone CR at the end", tc.worktree + "\r", true},
+				{"a lone CR for a line break", strings.Replace(lf, "\n", "\r", 1), true},
+			} {
+				changed, err := CompareCaptured(context.Background(), dir, head, []CapturedFile{{Path: "kedgr.yml", Present: true, Bytes: []byte(captured.content)}})
+				if err != nil || (len(changed) != 0) != captured.changed {
+					t.Errorf("%s: changed %v, error %v, want changed %v", captured.name, changed, err, captured.changed)
+				}
+			}
+		})
+	}
+}
+
 func TestIgnoredFilesDoNotCount(t *testing.T) {
 	dir := newRepo(t)
 	write(t, dir, ".gitignore", "kedgr.prod.yml\n")

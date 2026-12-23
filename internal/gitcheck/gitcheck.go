@@ -458,13 +458,15 @@ func (b *attributeBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// matchesCheckout compares streamed checkout output without retaining filter output.
+// matchesCheckout compares streamed checkout output without retaining filter output. CRLF and LF are equal: where git
+// converts line endings it calls a file clean with either of them, and a checkout writes only one. The inputs are YAML, whose
+// reader normalizes line breaks, so a difference in them alone never changes what is deployed.
 func matchesCheckout(ctx context.Context, git, view string, args, env []string, name, object string, captured []byte) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
 	cmd := command(ctx, git, append(append([]string{}, args...), "cat-file", "--filters", "--path="+name, object)...)
 	cmd.Dir, cmd.Env = view, env
-	output := &checkoutComparison{expected: bytes.Clone(captured)}
+	output := &lineBreaks{to: checkoutComparison{expected: crlfToLF(captured)}}
 	diagnostics := &checkoutComparison{}
 	cmd.Stdout, cmd.Stderr = output, diagnostics
 	if err := runConversion(ctx, cmd); err != nil {
@@ -473,7 +475,28 @@ func matchesCheckout(ctx context.Context, git, view string, args, env []string, 
 	if diagnostics.different {
 		return false, fmt.Errorf("checkout conversion reported diagnostics")
 	}
-	return !output.different && output.offset == len(captured), nil
+	if output.cr {
+		output.to.compare([]byte{'\r'})
+	}
+	return !output.to.different && output.to.offset == len(output.to.expected), nil
+}
+
+func crlfToLF(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")) }
+
+// lineBreaks passes a stream on with each CRLF as LF.
+type lineBreaks struct {
+	to checkoutComparison
+	cr bool // the last byte was a CR and is not passed on yet, because the next write can start with its LF
+}
+
+func (l *lineBreaks) Write(p []byte) (int, error) {
+	n := len(p)
+	if l.cr {
+		p = append([]byte{'\r'}, p...)
+	}
+	p, l.cr = bytes.CutSuffix(p, []byte{'\r'})
+	l.to.compare(crlfToLF(p))
+	return n, nil
 }
 
 type checkoutComparison struct {
@@ -483,9 +506,13 @@ type checkoutComparison struct {
 }
 
 func (c *checkoutComparison) Write(p []byte) (int, error) {
-	n := len(p)
+	c.compare(p)
+	return len(p), nil
+}
+
+func (c *checkoutComparison) compare(p []byte) {
 	remaining := len(c.expected) - c.offset
-	if n > remaining {
+	if len(p) > remaining {
 		c.different = true
 		p = p[:remaining]
 	}
@@ -493,7 +520,6 @@ func (c *checkoutComparison) Write(p []byte) (int, error) {
 		c.different = true
 	}
 	c.offset += len(p)
-	return n, nil
 }
 
 // changedPaths reads the NUL-separated entries of git status --porcelain=v1 -z. Each is "XY path", and a rename or a copy
