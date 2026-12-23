@@ -907,7 +907,7 @@ func TestBuildComposePlanActionsAndVolumes(t *testing.T) {
 	if len(plan.Blockers) != 0 {
 		t.Fatalf("blockers %v", plan.Blockers)
 	}
-	if got := firstDifference(plan); got != reason.ComposeAdoptionServiceChange("cache") {
+	if got := (composeInputs{}).firstDifference(plan); got != reason.ComposeAdoptionServiceChange("cache") {
 		t.Fatalf("first difference %v, want %v", got, reason.ComposeAdoptionServiceChange("cache"))
 	}
 }
@@ -1157,7 +1157,7 @@ func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
 		{deviceBlocker("_data"), reason.ComposeVolumeBindRoot},
 		{deviceBlocker(".data"), reason.ComposeVolumeBindRoot},
 		{deviceBlocker("-data"), reason.ComposeVolumeBindRoot},
-		{existingDeviceBlocker("shop-test-db_data"), reason.ComposeExistingVolumeBindRoot},
+		{existingDeviceBlocker("shop-test-db_data", ""), reason.ComposeExistingVolumeBindRoot},
 		{statefulBlocker("db", "database", "recreate"), reason.ComposeStatefulRecreate},
 		{statefulBlocker("db", "retired", "remove"), reason.ComposeStatefulRemove},
 	} {
@@ -1199,8 +1199,8 @@ func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
 	}
 	for _, invalid := range []reason.Reason{
 		deviceBlocker("bad key"),
-		existingDeviceBlocker("-bad"),
-		existingDeviceBlocker("bad name"),
+		existingDeviceBlocker("-bad", ""),
+		existingDeviceBlocker("bad name", ""),
 	} {
 		if invalid != reason.Fixed(reason.ComposePlanFailed) {
 			t.Errorf("invalid operand produced %+v, want ComposePlanFailed", invalid)
@@ -1221,7 +1221,7 @@ func TestComposeTextsAreTheOnlyDynamicPublicMessages(t *testing.T) {
 		deviceBlocker("data").Text() + " extra",
 		"volume -bad binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first",
 		"volume bad name binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first",
-		existingDeviceBlocker("shop-test-db_data").Text() + " extra",
+		existingDeviceBlocker("shop-test-db_data", "").Text() + " extra",
 	} {
 		if PublicMessage(text) {
 			t.Errorf("public: %q", text)

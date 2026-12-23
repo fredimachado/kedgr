@@ -450,18 +450,38 @@ type composeInputs struct {
 	// Only, when it is not nil, limits the plan's actions to these services: a handoff start's up names them with
 	// --no-deps and removes no orphan, so nothing else changes.
 	Only map[string]bool
-	// HoldsSecret reports whether part, cut at a colon from whole, a value of Config, holds a secret or a piece of one. A
-	// plan without Admin sets it; nil finds none.
-	HoldsSecret func(part, whole string) bool
+	// Secrets are what no plan or blocker may show, for an administrator either: both are stored. Only what is shown
+	// depends on them, never what the plan decides.
+	Secrets composeSecrets
 }
 
-// operand is what a blocker may name: part, or "" when HoldsSecret finds a secret in it. A secret is never cut out of the
-// middle, as what is left helps to guess it.
+// operand is what a blocker may name: part, cut at a colon from whole, a value of Config, or "" when it holds a secret. A
+// secret is never cut out of the middle, as what is left helps to guess it.
 func (in composeInputs) operand(part, whole string) string {
-	if in.HoldsSecret != nil && in.HoldsSecret(part, whole) {
+	if in.Secrets.in(part, whole) {
 		return ""
 	}
 	return part
+}
+
+// volumeName is what a plan or a blocker may name for the volume with Compose key key: name, or "" as operand gives it. The
+// name Compose makes itself holds no secret, whatever it contains.
+func (in composeInputs) volumeName(name, key string) string {
+	if name == composeDefaultVolume(in.Project, key) {
+		return name
+	}
+	return in.operand(name, name)
+}
+
+// composeDefaultVolume is the name Compose (v5.5.1) gives a volume whose definition sets none.
+func composeDefaultVolume(project, key string) string { return project + "_" + key }
+
+// port is what a blocker may name of a published port or range: published, or "" when it is a secret.
+func (in composeInputs) port(published string) string {
+	if in.Secrets.isPort(published) {
+		return ""
+	}
+	return published
 }
 
 // acts reports whether the plan covers service name.
@@ -495,8 +515,8 @@ func deviceBlocker(volume string) reason.Reason {
 	return reason.ComposeVolumeBindInRoot(volume)
 }
 
-func existingDeviceBlocker(volume string) reason.Reason {
-	return reason.ComposeExistingVolumeBindInRoot(volume)
+func existingDeviceBlocker(volume, key string) reason.Reason {
+	return reason.ComposeExistingVolumeBindInRoot(volume, key)
 }
 
 // insideComposeRoot reports whether path is relative, or is root itself or lies under it.
@@ -591,7 +611,7 @@ func checkedComposePlan(in composeInputs) (ComposePlan, []reason.Reason) {
 		}
 		for _, p := range svc.Ports {
 			if p.Published != "" && (p.HostIP == "" || p.HostIP == "0.0.0.0" || p.HostIP == "::") {
-				blockers = append(blockers, reason.ComposePort(name, p.Published))
+				blockers = append(blockers, reason.ComposePort(name, in.port(p.Published)))
 				break
 			}
 		}
@@ -647,11 +667,13 @@ func checkedComposePlan(in composeInputs) (ComposePlan, []reason.Reason) {
 		plan.Services = append(plan.Services, ComposeService{Name: name, Action: "remove"})
 	}
 	volumeBlocked := map[string]bool{}
+	declared := map[string]string{} // Compose key by Docker volume name
 	for _, key := range sortedKeys(in.Config.Volumes) {
 		v := in.Config.Volumes[key]
 		if v.external() {
 			continue
 		}
+		declared[v.Name] = key
 		// A bind device inside the Compose root is replaced by the next deploy. This applies to administrators and adoptions too.
 		if bindsInside(v.DriverOpts, in.Root) {
 			blockers = append(blockers, deviceBlocker(key))
@@ -666,7 +688,7 @@ func checkedComposePlan(in composeInputs) (ComposePlan, []reason.Reason) {
 			blockers = append(blockers, composeVolumeBlocker(key))
 			volumeBlocked[v.Name] = true
 		}
-		plan.Volumes = append(plan.Volumes, ComposeVolume{Name: v.Name, Action: action})
+		plan.Volumes = append(plan.Volumes, ComposeVolume{Name: reason.ComposeVolumeName(in.volumeName(v.Name, key), key), Action: action})
 	}
 	// An existing project volume whose bind device lies inside the Compose root loses its data when replaceProjectDir runs,
 	// even if the incoming file switched to another volume, dropped the declaration, or declared it without bind options.
@@ -674,8 +696,10 @@ func checkedComposePlan(in composeInputs) (ComposePlan, []reason.Reason) {
 		if volumeBlocked[name] {
 			continue
 		}
-		if bindsInside(in.ProjectVolumes[name].Options, in.Root) {
-			blockers = append(blockers, existingDeviceBlocker(name))
+		if live := in.ProjectVolumes[name]; bindsInside(live.Options, in.Root) {
+			// Docker's label still has the key of a volume the file no longer declares.
+			shown := in.volumeName(name, live.Labels[composeLabelPrefix+"volume"])
+			blockers = append(blockers, existingDeviceBlocker(shown, declared[name]))
 		}
 	}
 	// Settings that reach the host need an administrator's token, for a deploy and for an adoption alike.
@@ -805,16 +829,17 @@ func nonEmptyJSON(raw json.RawMessage) bool {
 	return t != "" && t != "null" && t != "[]" && t != "{}"
 }
 
-// firstDifference names the first service or volume an adoption would change, or returns zero when it would change none.
-func firstDifference(p ComposePlan) reason.Reason {
+// firstDifference names the first service or volume an adoption with plan p would change, or returns zero when it would
+// change none.
+func (in composeInputs) firstDifference(p ComposePlan) reason.Reason {
 	for _, s := range p.Services {
 		if s.Action != "keep" {
 			return reason.ComposeAdoptionServiceChange(s.Name)
 		}
 	}
-	for _, v := range p.Volumes {
-		if v.Action != "keep" {
-			return reason.ComposeAdoptionVolumeChange(v.Name)
+	for _, key := range sortedKeys(in.Config.Volumes) {
+		if v := in.Config.Volumes[key]; !v.external() && !in.VolumeExists[v.Name] {
+			return reason.ComposeAdoptionVolumeChange(in.volumeName(v.Name, key), key)
 		}
 	}
 	return reason.Reason{}
@@ -1036,9 +1061,7 @@ func (c *Controller) composePlanIn(ctx context.Context, dir string, actor Actor,
 		HostVolumes:    hostVolumes,
 		Sources:        composeVolumeSources(req.ComposeFile, sortedKeys(cfg.Volumes)),
 		Expected:       expected,
-	}
-	if !in.Admin {
-		in.HoldsSecret = c.composeSecretFinder(ctx, req)
+		Secrets:        c.composeSecretsOf(ctx, req),
 	}
 	if services != nil {
 		in.Only = map[string]bool{}
@@ -1047,7 +1070,7 @@ func (c *Controller) composePlanIn(ctx context.Context, dir string, actor Actor,
 		}
 	}
 	plan, blockers := checkedComposePlan(in)
-	return composeChecked{Plan: plan, Blockers: blockers, Guarded: in.guarded() && !in.Adopt, Config: cfg, Hashes: hashes, Containers: containers, Site: site}, nil
+	return composeChecked{Plan: plan, Blockers: blockers, Difference: in.firstDifference(plan), Secrets: in.Secrets, Guarded: in.guarded() && !in.Adopt, Config: cfg, Hashes: hashes, Containers: containers, Site: site}, nil
 }
 
 // planCompose plans a Compose deploy or adoption without changing anything. Blockers are part of the plan.
@@ -1278,7 +1301,6 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	if err != nil {
 		return failPreflight(stepComposePlan, err)
 	}
-	plan := checked.Plan
 	for _, b := range checked.Blockers {
 		_ = c.Store.AppendEvent(ctx, op.ID, state.Event{Kind: "blocked", Data: reasonEvent(b)}) //nolint:errcheck // The first blocker determines the refusal.
 	}
@@ -1286,8 +1308,8 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		return failPreflight(stepComposeBlockers, checked.Blockers[0])
 	}
 	if req.Adopt {
-		if diff := firstDifference(plan); !diff.IsZero() {
-			return failPreflight(stepComposeAdoption, diff)
+		if !checked.Difference.IsZero() {
+			return failPreflight(stepComposeAdoption, checked.Difference)
 		}
 	}
 	// The check step of a publishing deploy confirms, before the project changes, that its routes and records can be

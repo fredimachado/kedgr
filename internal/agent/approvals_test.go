@@ -1356,6 +1356,8 @@ type hostnameCompose struct {
 	generateComposeEngine
 	mu         sync.Mutex
 	containers []engine.ComposeContainer
+	config     string // answers `config`; "" is a web service with no container name
+	up         int
 }
 
 func (e *hostnameCompose) ComposeContainers(context.Context, string) ([]engine.ComposeContainer, error) {
@@ -1373,9 +1375,17 @@ func (e *hostnameCompose) reverse() {
 func (e *hostnameCompose) Run(_ context.Context, r engine.ComposeRun) ([]byte, []byte, error) {
 	switch strings.Join(r.Args(), " ") {
 	case "config --format json --no-env-resolution":
+		if e.config != "" {
+			return []byte(e.config), nil, nil
+		}
 		return []byte(`{"services":{"web":{"image":"alpine:3.20","networks":{"env":null}}},"networks":{"env":{"name":"overlay","external":true}}}`), nil, nil
 	case "config --hash *":
 		return []byte("web hash-web\n"), nil, nil
+	}
+	if r.Args()[0] == "up" {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.up++
 	}
 	return nil, nil, fmt.Errorf("unexpected Compose arguments: %v", r.Args())
 }
@@ -1460,6 +1470,60 @@ func TestComposeApprovalReplansIdentically(t *testing.T) {
 			}
 			if tc.want == http.StatusConflict && f.status(h.ID) != "failed" {
 				t.Fatalf("approval status %s, want failed", f.status(h.ID))
+			}
+		})
+	}
+}
+
+func (e *hostnameCompose) InspectVolume(_ context.Context, name string) (engine.VolumeInfo, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.volumes[name] {
+		return engine.VolumeInfo{}, &engine.StatusError{Code: http.StatusNotFound}
+	}
+	return engine.VolumeInfo{Driver: "local"}, nil
+}
+
+// TestComposeApprovalWithAHiddenVolumeName: the held plan names the volume by its key, the approval compares equal and
+// runs, and a volume that came to exist meanwhile still refuses it.
+func TestComposeApprovalWithAHiddenVolumeName(t *testing.T) {
+	const secret = "S3cr3t"
+	for _, tc := range []struct {
+		name    string
+		appears bool
+		want    int
+	}{{"unchanged", false, http.StatusAccepted}, {"the volume appeared", true, http.StatusConflict}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newApprovalFixtureWithOpener(t, true, nil, state.Open)
+			f.ctrl.StateDir = f.dir
+			compose := &hostnameCompose{config: `{"services":{"web":{"image":"alpine:3.20"}},"volumes":{"a":{"name":"a-` + secret + `"},"b":{"name":"b-` + secret + `"}}}`}
+			compose.volumes = map[string]bool{}
+			f.ctrl.Engine, f.ctrl.Compose, f.ctrl.Hosts = compose, compose, hostOf(compose)
+			t.Cleanup(func() { drainApprovalController(t, f.ctrl) })
+			ctx := context.Background()
+			if err := f.s.PutSecret(ctx, state.Actor{ID: "human", Name: "human"}, state.SecretInfo{Name: "TOKEN"}, []byte(secret)); err != nil {
+				t.Fatal(err)
+			}
+			h := f.hold(http.MethodPost, "/deploys", apAgentDeploy, `{"app":"db","request_id":"deploy-db","compose_file":"services:\n  web:\n    image: alpine:3.20\n","manifest":{"project":"demo","network":"overlay","apps":{"db":{"kind":"compose","file":"compose.yaml","env":{"secret":["TOKEN"]}}}}}`)
+			var plan api.DeployPlan
+			if err := json.Unmarshal(h.Plan, &plan); err != nil {
+				t.Fatal(err)
+			}
+			if want := []api.ComposeVolume{{Name: "a (name not shown)", Action: "create"}, {Name: "b (name not shown)", Action: "create"}}; plan.Compose == nil || !slices.Equal(plan.Compose.Volumes, want) {
+				t.Fatalf("held plan %s, want volumes %+v", h.Plan, want)
+			}
+			compose.mu.Lock()
+			compose.volumes["a-"+secret] = tc.appears
+			compose.mu.Unlock()
+			w := f.call(http.MethodPost, "/approvals/"+h.ID+"/approve", apAdminToken, "")
+			if w.Code != tc.want {
+				t.Fatalf("approval %d %s, want %d", w.Code, w.Body.String(), tc.want)
+			}
+			drainApprovalController(t, f.ctrl)
+			compose.mu.Lock()
+			defer compose.mu.Unlock()
+			if ran := compose.up > 0; ran != (tc.want == http.StatusAccepted) {
+				t.Fatalf("up ran %d times", compose.up)
 			}
 		})
 	}

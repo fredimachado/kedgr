@@ -296,6 +296,8 @@ var errComposeGuard = reason.Fixed(reason.ComposeStatefulGuard)
 type composeChecked struct {
 	Plan       ComposePlan
 	Blockers   []reason.Reason
+	Difference reason.Reason             // what an adoption would change first, zero for nothing
+	Secrets    composeSecrets            // what nothing shown of Config may hold
 	Guarded    bool                      // composeInputs.guarded() && !Adopt: up must not replace or remove a container
 	Config     composeConfigFile         // the staged file's configuration, to read the expectations again after up
 	Hashes     map[string]string         // service -> config hash the staged file asks for, references resolved by composeRefHashes when it could

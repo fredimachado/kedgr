@@ -4,7 +4,11 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
+	"sync"
 
+	"kedgr/internal/api"
+	"kedgr/internal/cloudflare"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/reason"
@@ -89,7 +93,7 @@ func (c *Controller) plannedComposeWants(_ context.Context, req Request, checked
 	if err := checkComposeHostnames(app, checked.Config, req.Manifest.NetworkName(c.Environment)); err != nil {
 		return nil, err
 	}
-	targets := map[string]string{}
+	targets := map[string]composeRouteTarget{}
 	for _, h := range app.Hostnames {
 		svc := checked.Config.Services[h.Service]
 		name := svc.ContainerName
@@ -113,7 +117,8 @@ func (c *Controller) plannedComposeWants(_ context.Context, req Request, checked
 		if !validComposeHostnameName(name, h.Service, selected) {
 			return nil, errComposeHostnameName
 		}
-		targets[h.Service] = name
+		// Compose made the name itself unless the file gives one.
+		targets[h.Service] = composeRouteTarget{name: name, hide: svc.ContainerName != "" && checked.Secrets.in(name, name)}
 	}
 	return composeRouteWants(req.App, app.Hostnames, targets), nil
 }
@@ -139,7 +144,8 @@ func (c *Controller) liveComposeWants(ctx context.Context, m manifest.Manifest, 
 	if err != nil || network.Name != networkName || !engine.ValidName(network.ID) {
 		return nil, errComposeNetwork
 	}
-	targets := map[string]string{}
+	project := m.ComposeProject(c.Environment, app)
+	targets := map[string]composeRouteTarget{}
 	for _, h := range hosts {
 		ctr, found := ComposeTarget(containers, h.Service)
 		if !found || ctr.State != "running" || !slices.Contains(ctr.Networks, network.ID) {
@@ -148,7 +154,7 @@ func (c *Controller) liveComposeWants(ctx context.Context, m manifest.Manifest, 
 		if !validComposeHostnameName(ctr.Name, h.Service, ctr) {
 			return nil, errComposeHostnameName
 		}
-		targets[h.Service] = ctr.Name
+		targets[h.Service] = composeRouteTarget{name: ctr.Name, custom: !defaultContainerName(project, h.Service, ctr.Name)}
 	}
 	return composeRouteWants(app, hosts, targets), nil
 }
@@ -157,10 +163,98 @@ func validComposeHostnameName(name, service string, ctr engine.ComposeContainer)
 	return engine.ValidName(name) && name != service && (ctr.ID == "" || name != ctr.ID[:min(len(ctr.ID), 12)])
 }
 
-func composeRouteWants(app string, hosts []manifest.ComposeHostname, targets map[string]string) []RouteWant {
+// composeRouteTarget is the container a service's hostnames route to. hide and custom are RouteWant's HideService and
+// CustomService.
+type composeRouteTarget struct {
+	name         string
+	hide, custom bool
+}
+
+// composeAppRequest is a request that names app of m, for what only depends on the two.
+func composeAppRequest(m manifest.Manifest, app string) Request {
+	return Request{DeployRequest: api.DeployRequest{App: app, Manifest: m}}
+}
+
+// defaultContainerName reports whether name is one Compose makes itself for a replica of service.
+func defaultContainerName(project, service, name string) bool {
+	number, ok := strings.CutPrefix(name, project+"-"+service+"-")
+	return ok && number != "" && strings.Trim(number, "0123456789") == ""
+}
+
+// hiddenContainerService is service, a route's "http://NAME:PORT", without the container's name.
+func hiddenContainerService(service string) string {
+	return "http://(container name not shown)" + service[strings.LastIndex(service, ":"):]
+}
+
+// routeView says what may be shown of the services routes have in state or in the tunnel. It lives for one status or one
+// plan, in which it reads the stored secrets once for all apps, and the applied release and variables of an app once, each
+// only when a route needs it.
+type routeView struct {
+	c      *Controller
+	stored func() ([][]byte, error)
+	apps   map[string]routeApp
+}
+
+// routeApp is what decides for the routes of one app.
+type routeApp struct {
+	compose, unread bool
+	project         string
+	secrets         func() composeSecrets
+}
+
+func (c *Controller) newRouteView(ctx context.Context) routeView {
+	return routeView{c: c, stored: sync.OnceValues(func() ([][]byte, error) { return c.redactionValues(ctx) }), apps: map[string]routeApp{}}
+}
+
+func (v routeView) app(ctx context.Context, name string) routeApp {
+	if a, ok := v.apps[name]; ok {
+		return a
+	}
+	m, compose, err := v.c.appliedCompose(ctx, name)
+	a := routeApp{compose: compose, unread: err != nil}
+	if compose {
+		a.project = m.ComposeProject(v.c.Environment, name)
+		a.secrets = sync.OnceValue(func() composeSecrets {
+			values, err := v.stored()
+			if err == nil {
+				values, err = v.c.withComposeAppSecrets(ctx, composeAppRequest(m, name), values)
+			}
+			return composeSecrets{values: values, unread: err != nil}
+		})
+	}
+	v.apps[name] = a
+	return a
+}
+
+// service is what may be shown of service, which a route of role of app has. Only a Compose app's file can put a secret in
+// it, as the name of a container.
+func (v routeView) service(ctx context.Context, app, role, service string) string {
+	name, ok := strings.CutPrefix(service, "http://")
+	name, _, hasPort := strings.Cut(name, ":")
+	if !ok || !hasPort {
+		return service
+	}
+	a := v.app(ctx, app)
+	if a.unread || a.compose && !defaultContainerName(a.project, role, name) && a.secrets().in(name, name) {
+		return hiddenContainerService(service)
+	}
+	return service
+}
+
+// services is servicesOf with what may be shown of each service of rules, which are for role of app.
+func (v routeView) services(ctx context.Context, app, role string, rules []cloudflare.Rule) string {
+	shown := make([]cloudflare.Rule, len(rules))
+	for i, r := range rules {
+		shown[i].Service = v.service(ctx, app, role, r.Service)
+	}
+	return servicesOf(shown)
+}
+
+func composeRouteWants(app string, hosts []manifest.ComposeHostname, targets map[string]composeRouteTarget) []RouteWant {
 	var wants []RouteWant
 	for _, h := range hosts {
-		w := RouteWant{Hostname: h.Hostname, App: app, Role: h.Service, Service: fmt.Sprintf("http://%s:%d", targets[h.Service], h.Port)}
+		target := targets[h.Service]
+		w := RouteWant{Hostname: h.Hostname, App: app, Role: h.Service, Service: fmt.Sprintf("http://%s:%d", target.name, h.Port), HideService: target.hide, CustomService: target.custom}
 		if h.Access != nil {
 			w.Access = *h.Access
 		}
@@ -176,7 +270,7 @@ func composeHostnameNotes(plan *Plan, wants []RouteWant) {
 		return
 	}
 	for _, w := range wants {
-		plan.Notes = append(plan.Notes, fmt.Sprintf("hostname %s: service %s, target %s", w.Hostname, w.Role, w.Service))
+		plan.Notes = append(plan.Notes, fmt.Sprintf("hostname %s: service %s, target %s", w.Hostname, w.Role, w.shownService()))
 	}
 }
 

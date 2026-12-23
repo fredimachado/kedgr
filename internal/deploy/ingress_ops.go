@@ -967,8 +967,9 @@ func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
 	for _, a := range apps {
 		bound[a.Hostname] = a
 	}
+	view := c.newRouteView(ctx)
 	for _, r := range routes {
-		row := RouteStatus{Hostname: r.Hostname, App: r.App, Role: r.Role, Target: r.Service}
+		row := RouteStatus{Hostname: r.Hostname, App: r.App, Role: r.Role, Target: view.service(ctx, r.App, r.Role, r.Service)}
 		switch {
 		case !st.DNS:
 			row.DNS = "off"
