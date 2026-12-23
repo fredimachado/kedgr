@@ -909,6 +909,7 @@ var reviewedReasonConstructors = map[string]bool{
 	"RegistryPassword":                true,
 	"RoleHealthcheck":                 true,
 	"AdoptionVolumeChange":            true,
+	"AdoptionHealthUnknown":           true,
 	"RunTimeout":                      true,
 	"ManifestVersionTooOld":           true,
 	"SecretGuardAppState":             true,

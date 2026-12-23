@@ -458,20 +458,22 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 			return Plan{}, nil, &preflightFailure{check: check, category: "task list unavailable", err: errors.New("adoption health unavailable")}
 		}
 		slots := map[uint64]bool{}
-		inspectFailed := false
+		var unread error // why the first replica that could not be read was not
 		for _, t := range tasks {
 			if t.ServiceID == live.ID && t.DesiredState == "running" && t.State == "running" && t.Slot > 0 && t.ContainerID != "" {
 				health, e := c.taskHealth(ctx, t)
 				if e != nil {
-					inspectFailed = true
+					if unread == nil {
+						unread = c.unreadAdoption(ctx, t, e)
+					}
 				} else if health == "healthy" {
 					slots[t.Slot] = true
 				}
 			}
 		}
 		if !slotsCover(slots, desiredCount) {
-			if inspectFailed {
-				return Plan{}, nil, &preflightFailure{check: check, category: "container health unavailable", err: errors.New("adoption service is not healthy")}
+			if unread != nil {
+				return Plan{}, nil, &preflightFailure{check: check, category: "container health unavailable", err: unread}
 			}
 			return Plan{}, nil, &preflightFailure{check: check, category: "service not healthy", err: errAdoptNotHealthy}
 		}

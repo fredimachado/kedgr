@@ -14,6 +14,7 @@ const (
 	unlabelledVolumeAdvice     = `Give the app's volume a new name in the manifest and copy the data into it by hand; see "Copy an unlabelled volume into a Kedgr volume" in the user guide`
 	dockerNameTooLongAdvice    = "shorten the project, environment, app or role"
 	keepChangedAdvice          = "deploy it again"
+	adoptHealthAdvice          = "add one to the service, or adopt it while it runs on the agent's server"
 )
 
 func ServerUnavailable(server string) Reason {
@@ -56,6 +57,20 @@ func serverFaultReason(code Code, server, suffix, advice string) Reason {
 		code:   code,
 		text:   "server " + server + suffix,
 		advice: advice,
+		kind:   actionable,
+	}
+}
+
+// AdoptionHealthUnknown is for a service that runs on another server than the agent's, whose health neither that server
+// nor Swarm reports.
+func AdoptionHealthUnknown(server string) Reason {
+	if !validResolvedServer(server) {
+		return Fixed(PlacementCheckFailed)
+	}
+	return Reason{
+		code:   AdoptHealthUnknown,
+		text:   "cannot tell whether the service is healthy on server " + server + ": it has no health check of its own; " + adoptHealthAdvice,
+		advice: adoptHealthAdvice,
 		kind:   actionable,
 	}
 }

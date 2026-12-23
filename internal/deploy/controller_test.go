@@ -686,6 +686,20 @@ func TestAdoptionPersistsBindingWithoutServiceWrite(t *testing.T) {
 }
 
 func TestDeployUpdatesUnlabeledAdoptedService(t *testing.T) {
+	t.Run("on the agent's server", func(t *testing.T) {
+		testDeployUpdatesUnlabeledAdoptedService(t, func(e *positiveEngine) (Engine, Hosts) { return e, hostOf(e) })
+	})
+	// The node there refuses to show the old replica, before the first deploy labels the service.
+	t.Run("on another server", func(t *testing.T) {
+		node := realNode(t)
+		testDeployUpdatesUnlabeledAdoptedService(t, func(e *positiveEngine) (Engine, Hosts) {
+			return workerTasks{e}, networkHosts{by: map[string]Host{"a": e, "b": workerHost{e, node}}}
+		})
+	})
+}
+
+func testDeployUpdatesUnlabeledAdoptedService(t *testing.T, cluster func(*positiveEngine) (Engine, Hosts)) {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -717,7 +731,8 @@ func TestDeployUpdatesUnlabeledAdoptedService(t *testing.T) {
 	delete(task["ContainerSpec"].(map[string]any), "Labels")
 	spec, _ = json.Marshal(body)
 	e := &positiveEngine{spec: spec}
-	c := Controller{rolloutHold: zeroTestRolloutHold(), Engine: e, Hosts: hostOf(e), Store: s, Environment: "test"}
+	eng, hosts := cluster(e)
+	c := Controller{rolloutHold: zeroTestRolloutHold(), Engine: eng, Hosts: hosts, Store: s, Environment: "test"}
 	m := manifest.Manifest{Project: "proj", Network: "overlay", Apps: map[string]manifest.App{"web": {Kind: "image", Image: "example/web", Deploy: manifest.Deploy{DeployTimeout: testDeployTimeout, DrainTimeout: "1s"}, Roles: map[string]manifest.Role{"web": role}}}}
 	for _, req := range []Request{{DeployRequest: api.DeployRequest{RequestID: "adopt", Adopt: true, App: "web", Manifest: m}}, {DeployRequest: api.DeployRequest{RequestID: "deploy", App: "web", Version: "sha256:" + strings.Repeat("b", 64), Manifest: m}}} {
 		op, _, err := admit(t, &c, context.Background(), Actor{ID: "admin", Admin: true}, req)

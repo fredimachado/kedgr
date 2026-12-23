@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -105,6 +106,64 @@ func (twoServers) ServerOf(_ context.Context, node string) (string, error) {
 		return "b", nil
 	}
 	return "a", nil
+}
+
+// healthHost answers every health read with health and err.
+type healthHost struct {
+	health string
+	err    error
+}
+
+func (h healthHost) InspectContainerHealth(context.Context, string) (string, error) {
+	return h.health, h.err
+}
+
+// A kedgr node shows no container without Kedgr's labels. Swarm runs a task only once its health check passed, so for a
+// running task with a check of its own that refusal reads as healthy. Nothing else does.
+func TestTaskHealthOnTakesSwarmsWordOnlyForAScopeRefusal(t *testing.T) {
+	const checked = `{"ContainerSpec":{"Healthcheck":{"Test":["CMD","true"]}}}`
+	scope := fmt.Errorf("read: %w", &engine.StatusError{Code: 403, NotKedgrs: true})
+	running := engine.ServiceTask{ContainerID: "c", State: "running", DesiredState: "running", Spec: json.RawMessage(checked)}
+	with := func(edit func(*engine.ServiceTask)) engine.ServiceTask {
+		task := running
+		edit(&task)
+		return task
+	}
+	spec := func(s string) engine.ServiceTask {
+		return with(func(t *engine.ServiceTask) { t.Spec = json.RawMessage(s) })
+	}
+	for _, tc := range []struct {
+		name string
+		host healthHost
+		task engine.ServiceTask
+		want string // the health; empty when the read's error stands
+	}{
+		{"refused, with a health check", healthHost{err: scope}, running, "healthy"},
+		{"refused, without a health check", healthHost{err: scope}, spec(`{"ContainerSpec":{}}`), ""},
+		{"refused, health check NONE", healthHost{err: scope}, spec(`{"ContainerSpec":{"Healthcheck":{"Test":["NONE"]}}}`), ""},
+		{"refused, empty test", healthHost{err: scope}, spec(`{"ContainerSpec":{"Healthcheck":{"Test":[]}}}`), ""},
+		{"refused, undecodable spec", healthHost{err: scope}, spec(`{"ContainerSpec":[]}`), ""},
+		{"refused, no spec", healthHost{err: scope}, spec(``), ""},
+		{"refused, starting", healthHost{err: scope}, with(func(t *engine.ServiceTask) { t.State = "starting" }), ""},
+		{"refused, being shut down", healthHost{err: scope}, with(func(t *engine.ServiceTask) { t.DesiredState = "shutdown" }), ""},
+		{"another 403", healthHost{err: &engine.StatusError{Code: 403}}, running, ""},
+		{"no such container", healthHost{err: &engine.StatusError{Code: 404}}, running, ""},
+		{"Docker failed", healthHost{err: &engine.StatusError{Code: 500}}, running, ""},
+		{"unreachable", healthHost{err: engine.ErrTransport}, running, ""},
+		{"read unhealthy", healthHost{health: "unhealthy"}, running, "unhealthy"},
+		{"read starting", healthHost{health: "starting"}, running, "starting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			health, err := TaskHealthOn(t.Context(), tc.host, tc.task)
+			wantErr := tc.host.err
+			if tc.want != "" {
+				wantErr = nil
+			}
+			if health != tc.want || !errors.Is(err, wantErr) {
+				t.Fatalf("health = %q, err = %v, want %q, %v", health, err, tc.want, wantErr)
+			}
+		})
+	}
 }
 
 // nodeTasks is a cluster whose tasks of the bound service all run on node n2.

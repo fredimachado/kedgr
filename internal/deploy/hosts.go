@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
@@ -737,7 +738,39 @@ func (v rolloutView) TaskHealth(ctx context.Context, t engine.ServiceTask) (stri
 	if err != nil {
 		return "", err
 	}
-	return h.InspectContainerHealth(ctx, t.ContainerID)
+	return TaskHealthOn(ctx, h, t)
+}
+
+// TaskHealthOn is the health of t's container on h, the host of its server. A kedgr node refuses to show a container
+// without Kedgr's labels, such as an adopted service's before its first deploy. Swarm sets a task to running only once
+// the health check in its spec has passed, so the health of such a task is then Swarm's word. A health check that only
+// the image has is not in the spec, and the refusal stands.
+func TaskHealthOn(ctx context.Context, h interface {
+	InspectContainerHealth(context.Context, string) (string, error)
+}, t engine.ServiceTask) (string, error) {
+	health, err := h.InspectContainerHealth(ctx, t.ContainerID)
+	if notKedgrs(err) && t.State == "running" && t.DesiredState == "running" && hasHealthCheck(t.Spec) {
+		return "healthy", nil
+	}
+	return health, err
+}
+
+// notKedgrs reports whether err is a kedgr node's refusal of an object that is not Kedgr's.
+func notKedgrs(err error) bool {
+	var status *engine.StatusError
+	return errors.As(err, &status) && status.NotKedgrs
+}
+
+// hasHealthCheck reports whether a task's spec has a health check. One that cannot be read has none.
+func hasHealthCheck(taskSpec json.RawMessage) bool {
+	var spec struct {
+		ContainerSpec struct{ Healthcheck struct{ Test []string } }
+	}
+	if json.Unmarshal(taskSpec, &spec) != nil {
+		return false
+	}
+	test := spec.ContainerSpec.Healthcheck.Test
+	return len(test) > 0 && test[0] != "NONE"
 }
 
 type pollHealth struct {
@@ -763,7 +796,7 @@ func (h pollHealth) TaskHealth(ctx context.Context, t engine.ServiceTask) (strin
 	if err != nil {
 		return "", err
 	}
-	return host.InspectContainerHealth(ctx, t.ContainerID)
+	return TaskHealthOn(ctx, host, t)
 }
 
 // connectorReader reads task health for one ingress status, and looks each server up once for all of it. It lists nodes

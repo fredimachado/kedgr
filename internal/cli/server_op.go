@@ -638,7 +638,7 @@ func (r serverOpHealthReader) TaskHealth(ctx context.Context, t engine.ServiceTa
 	if err != nil {
 		return "", err
 	}
-	health, err := h.InspectContainerHealth(ctx, t.ContainerID)
+	health, err := deploy.TaskHealthOn(ctx, h, t)
 	if err != nil && server != r.agentServer && errors.Is(err, engine.ErrTransport) {
 		return "", &engine.ServerError{Server: server, Fault: engine.ServerUnreachable}
 	}

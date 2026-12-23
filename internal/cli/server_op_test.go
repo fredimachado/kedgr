@@ -1277,25 +1277,29 @@ func TestServerDrainWaitsForBoundServices(t *testing.T) {
 		{Project: "shop", Environment: "prod", StateDir: "/var/lib/kedgr/shop-prod"},
 		{Project: "alpha", Environment: "prod", StateDir: "/var/lib/kedgr/alpha-prod"},
 	}
+	// A kedgr node shows only containers with Kedgr's labels.
+	refusal := &engine.StatusError{Code: http.StatusForbidden, NotKedgrs: true}
 	for _, tc := range []struct {
 		name    string
 		labels  string
+		check   string // the service's own health check
 		boundID string
-		want    string // the service the drain waits for; empty when it waits for none
+		want    string // the service the drain does not see ready; empty when there is none
 		refused error  // what the replacement's server answers instead of its health
 	}{
-		{"no labels", `{}`, "svc1", "shop/prod/legacy role web", nil},
-		{"health refused by the node, which reads only labelled containers", `{}`, "svc1", "shop/prod/legacy role web",
-			&engine.StatusError{Code: http.StatusForbidden, NotKedgrs: true}},
-		{"valid labels decide", `{"kedgr.project":"shop","kedgr.environment":"prod","kedgr.app":"api","kedgr.role":"worker"}`, "svc1", "shop/prod/api role worker", nil},
-		{"incomplete labels", `{"kedgr.project":"shop","kedgr.environment":"prod"}`, "svc1", "shop/prod/legacy role web", nil},
-		{"another service under the bound name", `{}`, "svc-gone", "", nil},
+		{"no labels", `{}`, `["CMD","true"]`, "svc1", "shop/prod/legacy role web", nil},
+		{"health refused by the node, so the check Swarm ran decides", `{}`, `["CMD","true"]`, "svc1", "", refusal},
+		{"health refused by the node, and no check for Swarm to run", `{}`, `[]`, "svc1", "shop/prod/legacy role web", refusal},
+		{"valid labels decide", `{"kedgr.project":"shop","kedgr.environment":"prod","kedgr.app":"api","kedgr.role":"worker"}`, `["CMD","true"]`, "svc1", "shop/prod/api role worker", nil},
+		{"incomplete labels", `{"kedgr.project":"shop","kedgr.environment":"prod"}`, `["CMD","true"]`, "svc1", "shop/prod/legacy role web", nil},
+		{"another service under the bound name", `{}`, `["CMD","true"]`, "svc-gone", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cluster := newFakeServerOpCluster()
 				hosts := newFakeServerOpHosts()
-				spec := json.RawMessage(`{"Name":"legacy-web","Labels":` + tc.labels + `,"Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Healthcheck":{"Test":["CMD","true"]}},"Placement":{"Constraints":["node.labels.tier==api"]}}}`)
+				task := json.RawMessage(`{"ContainerSpec":{"Healthcheck":{"Test":` + tc.check + `}},"Placement":{"Constraints":["node.labels.tier==api"]}}`)
+				spec := json.RawMessage(`{"Name":"legacy-web","Labels":` + tc.labels + `,"Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":` + string(task) + `}`)
 				cluster.services = []engine.InventoryService{{ID: "svc1", Spec: spec}}
 				cluster.snaps["svc1"] = engine.ServiceSnapshot{ID: "svc1", Spec: spec}
 				cluster.tasks["svc1"] = []engine.ServiceTask{{ID: "t1", ServiceID: "svc1", NodeID: opAPI2NodeID, ContainerID: "c1", Slot: 1, DesiredState: "running", State: "running"}}
@@ -1304,7 +1308,7 @@ func TestServerDrainWaitsForBoundServices(t *testing.T) {
 				cluster.onDrain = func() {
 					cluster.mu.Lock()
 					defer cluster.mu.Unlock()
-					cluster.tasks["svc1"] = []engine.ServiceTask{{ID: "t2", ServiceID: "svc1", NodeID: opAPI1NodeID, ContainerID: "c2", Slot: 1, DesiredState: "running", State: "running"}}
+					cluster.tasks["svc1"] = []engine.ServiceTask{{ID: "t2", ServiceID: "svc1", NodeID: opAPI1NodeID, ContainerID: "c2", Slot: 1, DesiredState: "running", State: "running", Spec: task}}
 				}
 				var journals []string
 				deps := newTestServerOpDeps(cluster, hosts, envs, nil, &journals)
