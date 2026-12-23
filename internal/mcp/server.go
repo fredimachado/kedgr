@@ -16,7 +16,9 @@ import (
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
+	"kedgr/internal/gitcheck"
 	"kedgr/internal/logs"
+	"kedgr/internal/manifest"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -612,13 +614,25 @@ func (t *tools) execute(ctx context.Context, _ *sdk.CallToolRequest, in executeI
 		req := api.DeployRequest{App: in.ResourceName, Version: in.Version, TargetRelease: in.To, Role: in.Role, RequestID: id, DryRun: in.DryRun}
 		change = changeRequest{path: in.Command, body: req, what: in.Command + " of " + in.ResourceName}
 		if in.Command == "deploy" {
-			if _, err := agentclient.PrepareDeploy(ctx, t.c.ManifestDir, t.c.Target.Env, &req); err != nil {
+			before, checkoutErr := gitcheck.Capture(ctx, t.c.ManifestDir)
+			loaded, err := manifest.LoadDetailed(t.c.ManifestDir, t.c.Target.Env)
+			if err != nil {
+				return nil, nil, t.fail("%s", err)
+			}
+			if err := agentclient.CheckDeployVersion(loaded.Manifest, &req); err != nil {
 				switch {
 				case errors.Is(err, agentclient.ErrVersionRequired):
 					err = errors.New("deploy requires version (the image tag or digest)")
 				case errors.Is(err, agentclient.ErrVersionNotAllowed):
 					err = errors.New("version does not apply to a compose app")
 				}
+				return nil, nil, t.fail("%s", err)
+			}
+			if checkoutErr != nil {
+				return nil, nil, t.fail("%s", checkoutErr)
+			}
+			// The agent refuses local changes in a protected environment.
+			if _, err := agentclient.PrepareCapturedDeployFiles(ctx, t.c.ManifestDir, t.c.Target.Env, loaded, []*api.DeployRequest{&req}, before); err != nil {
 				return nil, nil, t.fail("%s", err)
 			}
 			if err := agentclient.CheckManifestProject(t.c.ManifestDir, req.Manifest.Project, t.c.Target.Project); err != nil {

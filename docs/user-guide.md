@@ -2111,7 +2111,7 @@ kedgr deploy api -e prod \
 warning: the manifest has local changes: kedgr.prod.yml
 ```
 
-The release is recorded as not clean, and `history` shows it next to the commit: `commit: <sha> (modified)`. A **protected** environment refuses such a deploy before anything is sent, and names the files: `the manifest has local changes: commit them first: kedgr.prod.yml`. Commit the files and deploy again. Outside a git work tree, and where git is not installed, nothing changes.
+The release is recorded as not clean, and `history` shows it next to the commit: `commit: <sha> (modified)`. A **protected** environment refuses such a deploy before anything is sent, and names the files: `the manifest has local changes: commit them first: kedgr.prod.yml`. Commit the files and deploy again. `apply`, `ingress apply` and a deploy over `kedgr mcp` record local changes the same way, and a protected environment refuses them too. An edit counts even when `git status` hides it because the file is marked `assume-unchanged` or `skip-worktree`. A difference in line endings (CRLF or LF) that git does not report does not count. A committed symbolic link is followed as the commit has it, so a link that now leads to other content counts. A link that is absolute or leads outside the repository always counts, and so does a file in a submodule. Outside a git work tree, and where git is not installed, nothing changes.
 
 #### All the apps in one command
 

@@ -541,8 +541,13 @@ func checkDeployArgs(cmd string, f commandFlags) error {
 	return err
 }
 
-// captureDeployCheckout is the first checkout read of a single mutable-tag deploy and of a deploy of every app.
+// captureDeployCheckout is the first checkout read of a command that sends the manifest.
 var captureDeployCheckout = gitcheck.Capture
+
+// namesTag reports whether the one version of a deploy of one app is a mutable tag.
+func namesTag(f commandFlags) bool {
+	return len(f.versions) == 1 && !strings.Contains(f.versions[0], "@") && !bareSHA256(f.versions[0])
+}
 
 func deployDiffFlagError(f commandFlags) string {
 	if f.detailedExitCode && !f.dry {
@@ -672,7 +677,7 @@ func deploymentTarget(ctx context.Context, cmd string, f *commandFlags, errout i
 		}
 	}
 	// A mutable tag needs the identity from before target resolution or manifest loading reads the checkout.
-	if cmd == "deploy" && len(f.pos) == 1 && len(f.versions) == 1 && !strings.Contains(f.versions[0], "@") && !bareSHA256(f.versions[0]) {
+	if cmd == "deploy" && len(f.pos) == 1 && namesTag(*f) {
 		before, err = captureDeployCheckout(ctx, f.dir)
 		if err != nil {
 			fmt.Fprintln(errout, err)
@@ -927,6 +932,11 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			return runInteractive(ctx, target, session.Request{Kind: cmd, App: req.App, Role: req.Role, Service: req.Service, Command: req.Command, Timeout: req.Timeout}, os.Stdin, out, errout)
 		}
 		if cmd == "deploy" {
+			// The checkout is captured before the manifest is read, and a failure is reported after the usage and the project.
+			var checkoutErr error
+			if !namesTag(f) {
+				checkoutBefore, checkoutErr = captureDeployCheckout(ctx, f.dir)
+			}
 			loaded, e := loadDeployManifest(f.dir, f.env)
 			if e != nil {
 				fmt.Fprintln(errout, localSourceError(f.selection, e))
@@ -950,8 +960,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 					return runSingleTagDeploy(ctx, client, target, f, loaded, req, selected, checkoutBefore, out, errout)
 				}
 			}
-			co, e := agentclient.PrepareDeploy(ctx, f.dir, f.env, &req)
-			if e != nil {
+			if e := agentclient.CheckDeployVersion(m, &req); e != nil {
 				switch {
 				case errors.Is(e, agentclient.ErrVersionRequired):
 					printRefusal(errout, "deploy requires --version", !f.json)
@@ -963,8 +972,14 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 				fmt.Fprintln(errout, e)
 				return 1
 			}
-			if !manifestMatchesTarget(errout, f.dir, req.Manifest.Project, target.Project) {
-				return 2
+			if checkoutErr != nil {
+				fmt.Fprintln(errout, checkoutErr)
+				return 1
+			}
+			co, e := agentclient.PrepareCapturedDeployFiles(ctx, f.dir, f.env, loaded, []*api.DeployRequest{&req}, checkoutBefore)
+			if e != nil {
+				fmt.Fprintln(errout, e)
+				return 1
 			}
 			printCheckoutBanner(errout, f, target, co)
 			warnCheckout(errout, f.commit, co)
@@ -987,11 +1002,13 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 		}
 		body = req
 	case "apply":
-		m, e := manifest.Load(f.dir, f.env)
+		checkoutBefore, checkoutErr := captureDeployCheckout(ctx, f.dir)
+		loaded, e := loadDeployManifest(f.dir, f.env)
 		if e != nil {
 			fmt.Fprintln(errout, localSourceError(f.selection, e))
 			return 1
 		}
+		m := loaded.Manifest
 		if e := checkSelectedProject(f.selection, m.Project); e != nil {
 			fmt.Fprintln(errout, e)
 			return 1
@@ -1001,8 +1018,12 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 		}
 		// The request carries the checkout's commit and local-changes flag as a deploy does. The checkout is read before
 		// the version check, so a failed read contacts no agent.
+		if checkoutErr != nil {
+			fmt.Fprintln(errout, checkoutErr)
+			return 1
+		}
 		stamp := api.DeployRequest{Commit: f.commit}
-		co, e := agentclient.StampCheckout(ctx, f.dir, f.env, &stamp)
+		co, e := agentclient.PrepareCapturedDeployFiles(ctx, f.dir, f.env, loaded, []*api.DeployRequest{&stamp}, checkoutBefore)
 		if e != nil {
 			fmt.Fprintln(errout, e)
 			return 1
@@ -1019,7 +1040,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 		}
 		method = "POST"
 		endpoint = "apply"
-		body = api.ApplyRequest{Manifest: *m, Commit: stamp.Commit, Modified: stamp.Modified, DryRun: f.dry}
+		body = api.ApplyRequest{Manifest: stamp.Manifest, Commit: stamp.Commit, Modified: stamp.Modified, DryRun: f.dry}
 	case "restore":
 		// A restore fills a new volume, or feeds a command in a running container: exactly one of the two.
 		if len(f.pos) != 1 || f.pos[0] == "" || (f.into == "") == (f.exec == "") || f.exec != "" && len(f.command) == 0 {
@@ -1095,11 +1116,13 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 		if f.pos[0] == "status" {
 			endpoint = "ingress/status"
 		} else {
-			m, e := manifest.Load(f.dir, f.env)
+			checkoutBefore, checkoutErr := captureDeployCheckout(ctx, f.dir)
+			loaded, e := loadDeployManifest(f.dir, f.env)
 			if e != nil {
 				fmt.Fprintln(errout, e)
 				return 1
 			}
+			m := loaded.Manifest
 			if !manifestMatchesTarget(errout, f.dir, m.Project, target.Project) {
 				return 2
 			}
@@ -1107,8 +1130,12 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 				printRefusal(errout, terminalSafe(e.Error()), !f.json)
 				return 1
 			}
-			req := api.DeployRequest{Manifest: *m, RequestID: f.id, DryRun: f.dry, ReplaceExisting: f.replace, Commit: f.commit}
-			co, e := agentclient.StampCheckout(ctx, f.dir, f.env, &req)
+			if checkoutErr != nil {
+				fmt.Fprintln(errout, checkoutErr)
+				return 1
+			}
+			req := api.DeployRequest{RequestID: f.id, DryRun: f.dry, ReplaceExisting: f.replace, Commit: f.commit}
+			co, e := agentclient.PrepareCapturedDeployFiles(ctx, f.dir, f.env, loaded, []*api.DeployRequest{&req}, checkoutBefore)
 			if e != nil {
 				fmt.Fprintln(errout, e)
 				return 1

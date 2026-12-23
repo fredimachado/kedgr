@@ -9,7 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"kedgr/internal/api"
@@ -22,7 +22,7 @@ type UsageError string
 
 func (e UsageError) Error() string { return string(e) }
 
-// The usage errors of PrepareDeploy. Each caller words them for its own users (flags for the CLI, fields for MCP).
+// The usage errors of CheckDeployVersion. Each caller words them for its own users (flags for the CLI, fields for MCP).
 var (
 	ErrVersionRequired   = UsageError("an image app needs a version")
 	ErrVersionNotAllowed = UsageError("a compose app takes no version")
@@ -37,149 +37,15 @@ func CheckManifestProject(dir, have, want string) error {
 	return fmt.Errorf("the manifest in %s is for project %s, not %s", dir, have, want)
 }
 
-// PrepareDeploy fills in what a deploy request carries from the manifest directory: the merged manifest for env and, for a
-// Compose app, its Compose file. req.App and req.Version are set. It refuses an image app without a version (unless it keeps
-// the version it runs, req.KeepVersion, which the agent resolves), a Compose app with one, and an image that the manifest
-// does not allow for the app. Then it stamps the request from the checkout (see StampCheckout) and returns what git said.
-func PrepareDeploy(ctx context.Context, dir, env string, req *api.DeployRequest) (gitcheck.Checkout, error) {
-	m, err := manifest.Load(dir, env)
-	if err != nil {
-		return gitcheck.Checkout{}, err
-	}
+// CheckDeployVersion refuses a deploy of an image app without a version (unless it keeps the version it runs, req.KeepVersion,
+// which the agent resolves), of a Compose app with one, and of an image that the manifest does not allow for the app.
+func CheckDeployVersion(m *manifest.Manifest, req *api.DeployRequest) error {
 	if m.Apps[req.App].Kind == "compose" {
 		if req.Version != "" {
-			return gitcheck.Checkout{}, ErrVersionNotAllowed
+			return ErrVersionNotAllowed
 		}
-	} else if err := checkImageVersion(m, req); err != nil {
-		return gitcheck.Checkout{}, err
+		return nil
 	}
-	return PrepareDeployFiles(ctx, dir, env, m, []*api.DeployRequest{req})
-}
-
-// inspectDeployFiles permits a deterministic checkout switch during status in tests.
-var inspectDeployFiles = gitcheck.Inspect
-
-// PrepareDeployFiles freezes the manifest, selected Compose files and checkout facts for a batch.
-func PrepareDeployFiles(ctx context.Context, dir, env string, m *manifest.Manifest, reqs []*api.DeployRequest) (gitcheck.Checkout, error) {
-	files := append([]string{}, manifest.Files(env)...)
-	paths := make(map[*api.DeployRequest]string)
-	for _, req := range reqs {
-		req.Manifest = *m
-		if app := m.Apps[req.App]; app.Kind == "compose" {
-			file, err := ReadComposeFile(dir, app.File)
-			if err != nil {
-				return gitcheck.Checkout{}, err
-			}
-			req.ComposeFile = file
-			paths[req] = path.Clean(filepath.ToSlash(manifest.FilePath(app.File)))
-			files = append(files, manifest.FilePath(app.File))
-		}
-	}
-	co, err := inspectDeployFiles(ctx, dir, files)
-	if err != nil {
-		return co, err
-	}
-	for _, req := range reqs {
-		if req.Commit == "" {
-			req.Commit = co.Head
-		}
-		req.Modified = false
-		for _, changed := range co.Changed {
-			for _, file := range manifest.Files(env) {
-				if changed == filepath.ToSlash(file) {
-					req.Modified = true
-				}
-			}
-			if paths[req] != "" && changed == paths[req] {
-				req.Modified = true
-			}
-		}
-	}
-	return co, nil
-}
-
-// PrepareDeployFilesChecked completes a capture begun before manifest.Load. Callers must pass the
-// identity from before reading any manifest or Compose input; changed checkout identity refuses the request.
-// Discard the prepared requests if this returns an error.
-func PrepareDeployFilesChecked(ctx context.Context, dir, env string, m *manifest.Manifest, reqs []*api.DeployRequest, before gitcheck.Identity) (gitcheck.Checkout, error) {
-	co, err := PrepareDeployFiles(ctx, dir, env, m, reqs)
-	if err != nil {
-		return co, err
-	}
-	after, err := gitcheck.Capture(ctx, dir)
-	if err != nil {
-		return co, err
-	}
-	if !before.Same(after) || co.InWorkTree != before.InWorkTree || co.Head != before.Head {
-		return co, errors.New("checkout changed while reading deploy files; retry the deploy")
-	}
-	return co, nil
-}
-
-// PrepareCapturedDeployFiles checks the exact bytes loaded after before was captured.
-// loaded must be the result of manifest.LoadDetailed for dir and env. Discard requests on error.
-func PrepareCapturedDeployFiles(ctx context.Context, dir, env string, loaded *manifest.Loaded, reqs []*api.DeployRequest, before gitcheck.Identity) (gitcheck.Checkout, error) {
-	if loaded == nil || loaded.Manifest == nil {
-		return gitcheck.Checkout{}, errors.New("captured manifest unavailable")
-	}
-	files := make([]gitcheck.CapturedFile, 0, 2+len(reqs))
-	for _, name := range manifest.Files(env) {
-		f, ok := loaded.Files[name]
-		if !ok {
-			return gitcheck.Checkout{}, errors.New("captured manifest unavailable")
-		}
-		files = append(files, gitcheck.CapturedFile{Path: name, Present: f.Present, Bytes: f.Bytes})
-	}
-	co, err := PrepareDeployFilesChecked(ctx, dir, env, loaded.Manifest, reqs, before)
-	if err != nil {
-		return co, err
-	}
-	if !co.InWorkTree || co.Head == "" {
-		return co, nil
-	}
-	for _, req := range reqs {
-		if app := loaded.Manifest.Apps[req.App]; app.Kind == "compose" {
-			files = append(files, gitcheck.CapturedFile{Path: path.Clean(filepath.ToSlash(manifest.FilePath(app.File))), Present: true, Bytes: []byte(req.ComposeFile)})
-		}
-	}
-	changed, err := gitcheck.CompareCaptured(ctx, dir, co.Head, files)
-	if err != nil {
-		return co, err
-	}
-	after, err := gitcheck.Capture(ctx, dir)
-	if err != nil {
-		return co, err
-	}
-	if !before.Same(after) {
-		return co, errors.New("checkout changed while reading deploy files; retry the deploy")
-	}
-	all := make(map[string]bool)
-	for _, name := range co.Changed {
-		all[name] = true
-	}
-	for _, name := range changed {
-		all[name] = true
-	}
-	co.Changed = co.Changed[:0]
-	for name := range all {
-		co.Changed = append(co.Changed, name)
-	}
-	sort.Strings(co.Changed)
-	for _, req := range reqs {
-		for _, name := range manifest.Files(env) {
-			if all[name] {
-				req.Modified = true
-			}
-		}
-		if app := loaded.Manifest.Apps[req.App]; app.Kind == "compose" && all[path.Clean(filepath.ToSlash(manifest.FilePath(app.File)))] {
-			req.Modified = true
-		}
-	}
-	return co, nil
-}
-
-// checkImageVersion refuses an image app's deploy without a version, or with one its manifest does not allow.
-func checkImageVersion(m *manifest.Manifest, req *api.DeployRequest) error {
 	if req.Version == "" {
 		if req.KeepVersion {
 			// The agent resolves the version from the app's applied release.
@@ -191,19 +57,71 @@ func checkImageVersion(m *manifest.Manifest, req *api.DeployRequest) error {
 	return err
 }
 
-// StampCheckout asks git about the manifest files for env in dir, and about extra (the files of dir the request reads
-// besides them), and sets the request's commit and modified flag from the answer. The commit is HEAD unless the request
-// already names one. Outside a work tree, or with git missing, the request keeps no commit and is not modified.
-func StampCheckout(ctx context.Context, dir, env string, req *api.DeployRequest, extra ...string) (gitcheck.Checkout, error) {
-	files := append(manifest.Files(env), extra...)
-	co, err := gitcheck.Inspect(ctx, dir, files)
+// inspectDeployFiles permits a deterministic checkout switch during status in tests.
+var inspectDeployFiles = gitcheck.Inspect
+
+// PrepareCapturedDeployFiles gives each request the manifest that was loaded, the Compose file of its app, the commit (HEAD
+// unless the request names one) and whether any of those files has local changes. A request without an app carries the manifest
+// alone. It compares the bytes the requests carry with HEAD, because git status does not show every edit.
+//
+// before must be captured before loaded is read, and loaded must be the result of manifest.LoadDetailed for dir and env. A
+// checkout that is another one by the end refuses the requests. Discard them on error.
+func PrepareCapturedDeployFiles(ctx context.Context, dir, env string, loaded *manifest.Loaded, reqs []*api.DeployRequest, before gitcheck.Identity) (gitcheck.Checkout, error) {
+	if loaded == nil || loaded.Manifest == nil {
+		return gitcheck.Checkout{}, errors.New("captured manifest unavailable")
+	}
+	names := manifest.Files(env)
+	files := make([]gitcheck.CapturedFile, 0, len(names)+len(reqs))
+	for _, name := range names {
+		f, ok := loaded.Files[name]
+		if !ok {
+			return gitcheck.Checkout{}, errors.New("captured manifest unavailable")
+		}
+		files = append(files, gitcheck.CapturedFile{Path: name, Present: f.Present, Bytes: f.Bytes})
+	}
+	composeFiles := make(map[*api.DeployRequest]string)
+	for _, req := range reqs {
+		req.Manifest = *loaded.Manifest
+		if app := loaded.Manifest.Apps[req.App]; app.Kind == "compose" {
+			file, err := ReadComposeFile(dir, app.File)
+			if err != nil {
+				return gitcheck.Checkout{}, err
+			}
+			req.ComposeFile = file
+			name := path.Clean(filepath.ToSlash(manifest.FilePath(app.File)))
+			composeFiles[req] = name
+			names = append(names, name)
+			files = append(files, gitcheck.CapturedFile{Path: name, Present: true, Bytes: []byte(file)})
+		}
+	}
+	co, err := inspectDeployFiles(ctx, dir, names)
 	if err != nil {
 		return co, err
 	}
-	if req.Commit == "" {
-		req.Commit = co.Head
+	if co.InWorkTree && co.Head != "" {
+		changed, err := gitcheck.CompareCaptured(ctx, dir, co.Head, files)
+		if err != nil {
+			return co, err
+		}
+		co.Changed = append(co.Changed, changed...)
+		slices.Sort(co.Changed)
+		co.Changed = slices.Compact(co.Changed)
 	}
-	req.Modified = len(co.Changed) > 0
+	after, err := gitcheck.Capture(ctx, dir)
+	if err != nil {
+		return co, err
+	}
+	if !before.Same(after) || co.InWorkTree != before.InWorkTree || co.Head != before.Head {
+		return co, errors.New("checkout changed while reading deploy files; run the command again")
+	}
+	for _, req := range reqs {
+		if req.Commit == "" {
+			req.Commit = co.Head
+		}
+		req.Modified = slices.ContainsFunc(co.Changed, func(name string) bool {
+			return name == composeFiles[req] || slices.Contains(manifest.Files(env), name)
+		})
+	}
 	return co, nil
 }
 

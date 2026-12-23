@@ -2,8 +2,9 @@
 # 14-clean-checkout proves what a release records when the manifest directory is a git checkout. A deploy from a clean
 # checkout records HEAD without --commit. An edited overlay is a local change: the deploy warns with its name, and history
 # marks the release modified next to its commit. A --commit that is not HEAD is kept, with a warning. A protected
-# environment refuses a deploy from local changes before anything is sent, and accepts it once the files are committed. A
-# manifest directory outside a git work tree deploys as it always did: no commit, no warning, no refusal.
+# environment refuses a deploy from local changes, hidden from git status or not, before anything is sent, and accepts it
+# once the files are committed. A manifest directory outside a git work tree deploys as it always did: no commit, no
+# warning, no refusal.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -51,6 +52,17 @@ before=$(adm history web --json 2>&1)
 out=$(adm deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "a protected environment refuses local changes" 1 "$code" "$out"
 expect_contains "the refusal names the overlay" "$out" "the manifest has local changes: commit them first: kedgr.$ENVN.yml"
+# Hidden from git status, the same edit is still a local change.
+out=$(git -C "$MAN" update-index --assume-unchanged "kedgr.$ENVN.yml" 2>&1); code=$?
+expect_code "the overlay is marked assume-unchanged" 0 "$code" "$out"
+out=$(git -C "$MAN" status --porcelain -- "kedgr.$ENVN.yml" 2>&1); code=$?
+expect_code "git status for the overlay" 0 "$code" "$out"
+expect_eq "git status hides the edited overlay" "" "$out"
+out=$(adm deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "a protected environment refuses an edit that git status hides" 1 "$code" "$out"
+expect_contains "the refusal names the hidden edit" "$out" "the manifest has local changes: commit them first: kedgr.$ENVN.yml"
+out=$(git -C "$MAN" update-index --no-assume-unchanged "kedgr.$ENVN.yml" 2>&1); code=$?
+expect_code "the overlay is no longer marked assume-unchanged" 0 "$code" "$out"
 expect_eq "the refused deploy leaves no record" "$before" "$(adm history web --json 2>&1)"
 
 # Committed, the same overlay deploys to the protected environment, and the newest release records the new HEAD.
