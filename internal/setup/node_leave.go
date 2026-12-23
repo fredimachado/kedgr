@@ -299,7 +299,7 @@ func leaveNodeStep(ctx context.Context, s *Session) (string, string, error) {
 		s.Log.Would(script)
 		return StatusWouldChange, "would disable and stop kedgr-node", nil
 	}
-	if _, err := s.change(ctx, "stopping "+nodeUnitName, script); err != nil {
+	if _, err := s.changeMerged(ctx, "stopping "+nodeUnitName, script); err != nil {
 		return "", "", err
 	}
 	return StatusChanged, "disabled and stopped kedgr-node", nil

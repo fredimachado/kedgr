@@ -110,7 +110,7 @@ func serviceStep(ctx context.Context, s *Session) (string, string, error) {
 		}
 	}
 	if enable {
-		if _, err := s.change(ctx, "enabling kedgr.service", enableScript); err != nil {
+		if _, err := s.changeMerged(ctx, "enabling kedgr.service", enableScript); err != nil {
 			return "", "", err
 		}
 	}

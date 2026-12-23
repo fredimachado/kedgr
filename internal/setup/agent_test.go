@@ -115,7 +115,7 @@ func (f *agentFake) Run(ctx context.Context, script string, stdin io.Reader) (Re
 		return Result{Stdout: []byte(strings.Join(f.probe, "\n") + "\n")}, nil
 	case script == "cat "+configPath:
 		return Result{Stdout: []byte(f.config)}, nil
-	case script == binPath+" version 2>/dev/null":
+	case script == versionProbeScript("version"):
 		if f.versionErr != nil {
 			return Result{}, f.versionErr
 		}

@@ -148,12 +148,15 @@ func checkAgentProtocol(ctx context.Context, s *Session) error {
 	if !af.AgentConfig || !af.ServiceActive || af.SwarmState != "active" || !af.SwarmManager {
 		return nil
 	}
-	res, err := ar.Run(ctx, shellQuote(binPath)+" agent node-protocol", nil)
+	res, err := runVersionProbe(ctx, ar, "agent node-protocol")
 	var transport *SSHTransportError
 	if errors.As(err, &transport) {
 		return err
 	}
-	if err != nil || res.Code != 0 {
+	if err != nil {
+		return fmt.Errorf("reading the agent's node protocol: %w", err)
+	}
+	if res.Code != 0 {
 		return errors.New(olderProtocolRefusal)
 	}
 	proto, err := strconv.Atoi(strings.TrimSpace(string(res.Stdout)))
@@ -586,16 +589,16 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 
 	// 4. Enable, then start (when not active) or restart (when binary, node.json or unit changed).
 	if needEnable {
-		if _, err := s.change(ctx, "enabling "+nodeUnitName, "systemctl enable "+nodeUnitName+" 2>&1"); err != nil {
+		if _, err := s.changeMerged(ctx, "enabling "+nodeUnitName, "systemctl enable "+nodeUnitName+" 2>&1"); err != nil {
 			return "", "", err
 		}
 	}
 	if !box.active {
-		if _, err := s.change(ctx, "starting "+nodeUnitName, "systemctl start "+nodeUnitName+" 2>&1"); err != nil {
+		if _, err := s.changeMerged(ctx, "starting "+nodeUnitName, "systemctl start "+nodeUnitName+" 2>&1"); err != nil {
 			return "", "", err
 		}
 	} else if binaryChanged || nodeConfigChanged || unitChanged {
-		if _, err := s.change(ctx, "restarting "+nodeUnitName, "systemctl restart "+nodeUnitName+" 2>&1"); err != nil {
+		if _, err := s.changeMerged(ctx, "restarting "+nodeUnitName, "systemctl restart "+nodeUnitName+" 2>&1"); err != nil {
 			return "", "", err
 		}
 	}

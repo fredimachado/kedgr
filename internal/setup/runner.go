@@ -77,7 +77,7 @@ func inputStage(stdin io.Reader) string {
 	return stageParent
 }
 
-// stageFailed is the exit code of a run whose input could not be staged. The setup scripts use no 125, and 255 is ssh's own.
+// stageFailed is the exit code of a run whose input could not be staged. No script that takes input uses 125, and 255 is ssh's own.
 const stageFailed = 125
 
 // stagedCommand is the sh command line the login user's shell runs for a sudo script that takes standard input. sudo's
@@ -360,7 +360,7 @@ func Connect(ctx context.Context, r Runner) (Login, error) {
 		return Login{}, errors.New("the account must be root or able to run sudo without a password; " + loginGuide)
 	}
 	if res.Code != 0 {
-		return Login{}, fmt.Errorf("could not run commands on %s: %s", r.Target(), failureText(res))
+		return Login{}, fmt.Errorf("could not run commands on %s: %s", r.Target(), failureOutput(res))
 	}
 	lines := strings.Split(strings.TrimSuffix(string(res.Stdout), "\n"), "\n")
 	if len(lines) != 2 || lines[0] == "" || strings.Trim(lines[0], "0123456789") != "" || !ValidLogin(lines[1]) {
@@ -380,15 +380,22 @@ func Connect(ctx context.Context, r Runner) (Login, error) {
 	return login, nil
 }
 
-// failureText is the last line a failed script printed to stderr, or to stdout when stderr is empty, or its exit code.
+// failureText is the last line a failed script printed to stderr, or its exit code. It never shows stdout, which can hold a
+// part of a private file that the script was reading.
 func failureText(res Result) string {
 	if lines := nonEmptyLines(res.Stderr); len(lines) > 0 {
 		return clean(lines[len(lines)-1])
 	}
-	if lines := nonEmptyLines(res.Stdout); len(lines) > 0 {
-		return clean(lines[len(lines)-1])
-	}
 	return fmt.Sprintf("exit code %d", res.Code)
+}
+
+// failureOutput is failureText for a script that reports its failure on stdout: without stderr, it is the last line of stdout.
+// Only the callers in TestStdoutReporters use it, because their scripts print no file, key, token or configuration.
+func failureOutput(res Result) string {
+	if len(nonEmptyLines(res.Stderr)) > 0 {
+		return failureText(res)
+	}
+	return failureText(Result{Stderr: res.Stdout, Code: res.Code})
 }
 
 func nonEmptyLines(b []byte) []string {
