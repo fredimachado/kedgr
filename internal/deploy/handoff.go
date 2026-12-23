@@ -134,6 +134,7 @@ const (
 	reasonMixedImages      = "the containers of a Compose service run different images; deploy the app, then run kedgr migrate again"
 	reasonServiceName      = "a Compose service name must start with a letter or digit, hold only letters, digits, '.', '_' and '-', and be at most 128 characters long"
 	reasonImageMount       = "a Compose service mounts an image, which kedgr migrate cannot move yet"
+	reasonForeignFiles     = "its project directory on this server holds files Kedgr did not write; move them out, then run kedgr migrate again"
 )
 
 // HandoffApps is the app list a first park records, read live. A Compose app that cannot be moved refuses the park with its
@@ -244,6 +245,12 @@ func (c *Controller) HandoffStays(ctx context.Context, apps []state.HandoffApp, 
 // (amendment A7-n). A service with a container must also have a name of that grammar, since a start names it to up, and
 // must not mount an image, a second image no pin covers. Only the containers that survive their inspect count.
 func (c *Controller) composePins(ctx context.Context, app, project string) (pins map[string]string, reason string, err error) {
+	// A start after a park replaces the project's directory, which is refused then, so the park must not stop the app.
+	if foreign, err := engine.ForeignComposeFiles(c.composeDir(project)); err != nil {
+		return nil, "", errComposeFiles
+	} else if foreign {
+		return nil, reasonForeignFiles, nil
+	}
 	h := c.agentHostOr()
 	ce, ok := h.(interface {
 		ComposeContainers(context.Context, string) ([]engine.ComposeContainer, error)

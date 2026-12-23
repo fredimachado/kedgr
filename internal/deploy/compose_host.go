@@ -7,6 +7,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/nodeproto"
+	"kedgr/internal/reason"
 )
 
 // composeHost runs Compose commands on one server (4d). A registered server's engine.Host is one: it ships the run's
@@ -131,4 +132,18 @@ func (s composeSite) failure(err, fallback error) error {
 		return f
 	}
 	return fallback
+}
+
+// replaceFailure is failure for an up or install, whose stderr says when a node refused to replace the project's directory.
+func (s composeSite) replaceFailure(err error, stderr []byte, fallback error) error {
+	var exit *engine.ComposeExitError
+	if s.remote && errors.As(err, &exit) && exit.Code == 1 {
+		switch string(stderr) {
+		case nodeproto.ComposeForeignFiles:
+			return reason.ComposeForeignFiles(s.dir)
+		case nodeproto.ComposeDirUnread:
+			return errComposeFiles
+		}
+	}
+	return s.failure(err, fallback)
 }

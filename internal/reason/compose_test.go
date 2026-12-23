@@ -87,6 +87,18 @@ func TestComposeReasonOperands(t *testing.T) {
 		}
 	})
 
+	t.Run("foreign files name the project directory", func(t *testing.T) {
+		for dir, shown := range map[string]string{"/srv/compose/shop-test-db": "/srv/compose/shop-test-db", "/srv/café": "(path not shown)", "/" + strings.Repeat("d", 200): "(path not shown)"} {
+			r := ComposeForeignFiles(dir)
+			if want := "project directory " + shown + " holds files Kedgr did not write; move them out, then deploy again"; r.Code() != ComposeForeignDir || r.Text() != want || r.Advice() != "move them out, then deploy again" {
+				t.Fatalf("ComposeForeignFiles(%q) = %+v", dir, r)
+			}
+		}
+		if r := ComposeForeignFiles("/" + strings.Repeat("d", 199)); RecordOf(r, r).IsZero() {
+			t.Fatal("the longest shown path makes a reason that cannot be stored")
+		}
+	})
+
 	t.Run("host-access constructors and safeHostDisplay boundaries", func(t *testing.T) {
 		const suffix = "; deploy it with an admin token"
 		simple := []struct {

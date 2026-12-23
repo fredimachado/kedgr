@@ -943,6 +943,7 @@ var reviewedReasonConstructors = map[string]bool{
 	"ComposeBindInRoot":               true,
 	"ComposeVolumeBindInRoot":         true,
 	"ComposeExistingVolumeBindInRoot": true,
+	"ComposeForeignFiles":             true,
 	"ComposeVolumeConfigChanged":      true,
 	"ComposeHostAccessVolume":         true,
 	"ComposePrivileged":               true,

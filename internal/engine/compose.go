@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -311,6 +312,21 @@ func (c Compose) Version(ctx context.Context, home string) (string, error) {
 		return "", errors.New("unavailable")
 	}
 	return line, nil
+}
+
+// ForeignComposeFiles reports whether dir, a project's directory, holds an entry a deploy must not delete: one that is
+// not compose.yaml and whose name does not start with a dot. Dot entries are Kedgr's .env and commit marker, and what
+// Compose and its providers keep in their home, which Run makes dir. A dir that is absent or is itself not a directory,
+// such as a symlink, holds none.
+func ForeignComposeFiles(dir string) (bool, error) {
+	info, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && !info.IsDir() {
+		return false, nil
+	}
+	entries, err := os.ReadDir(dir)
+	return slices.ContainsFunc(entries, func(e fs.DirEntry) bool {
+		return e.Name() != "compose.yaml" && !strings.HasPrefix(e.Name(), ".")
+	}), err
 }
 
 // ComposeContainer is one container of a Compose project, as its labels describe it.

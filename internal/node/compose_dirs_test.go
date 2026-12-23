@@ -169,10 +169,10 @@ func TestComposeFailedUpKeepsThePreviousFiles(t *testing.T) {
 	if entries, _ := os.ReadDir(root); len(entries) != 1 || owned(h) != http.StatusForbidden { //nolint:errcheck // The listing is what the test reads.
 		t.Fatalf("a failed first up left %v, owned %d; want the call log only and no ownership", entries, owned(h))
 	}
-	if r := up("old.txt"); r.Exit != 0 {
+	if r := up(".old.txt"); r.Exit != 0 {
 		t.Fatalf("up: %+v", r)
 	}
-	if r := up("new.txt", "fail-up"); r.Exit != 4 {
+	if r := up(".new.txt", "fail-up"); r.Exit != 4 {
 		t.Fatalf("a failing up: %+v, want exit 4", r)
 	}
 	files := func() []string {
@@ -186,7 +186,7 @@ func TestComposeFailedUpKeepsThePreviousFiles(t *testing.T) {
 		}
 		return names
 	}
-	if got := files(); !slices.Equal(got, []string{".env", nodeproto.ComposeCommitMarker, "compose.yaml", "old.txt"}) || owned(h) != http.StatusOK {
+	if got := files(); !slices.Equal(got, []string{".env", nodeproto.ComposeCommitMarker, ".old.txt", "compose.yaml"}) || owned(h) != http.StatusOK {
 		t.Fatalf("after a failed up the project holds %q, owned %d; want the previous up's files, still Kedgr's", got, owned(h))
 	}
 	if entries, _ := os.ReadDir(root); len(entries) != 2 { //nolint:errcheck // The listing is what the test reads.
@@ -200,7 +200,7 @@ func TestComposeFailedUpKeepsThePreviousFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	fresh := composeHandler(t, docker, root)
-	if got := files(); !slices.Equal(got, []string{".env", nodeproto.ComposeCommitMarker, "compose.yaml", "old.txt"}) || owned(fresh) != http.StatusOK {
+	if got := files(); !slices.Equal(got, []string{".env", nodeproto.ComposeCommitMarker, ".old.txt", "compose.yaml"}) || owned(fresh) != http.StatusOK {
 		t.Fatalf("after an interrupted up the project holds %q, owned %d; want the previous files", got, owned(fresh))
 	}
 	// A node stopped between moving the project aside and installing the candidate.
@@ -208,14 +208,14 @@ func TestComposeFailedUpKeepsThePreviousFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	composeHandler(t, docker, root)
-	if got := files(); !slices.Equal(got, []string{".env", nodeproto.ComposeCommitMarker, "compose.yaml", "old.txt"}) {
+	if got := files(); !slices.Equal(got, []string{".env", nodeproto.ComposeCommitMarker, ".old.txt", "compose.yaml"}) {
 		t.Fatalf("after an up interrupted before its candidate the project holds %q, want the previous files", got)
 	}
 	// An up that succeeds keeps nothing of the directory it replaced.
-	if r := up("new.txt"); r.Exit != 0 {
+	if r := up(".new.txt"); r.Exit != 0 {
 		t.Fatalf("up: %+v", r)
 	}
-	if entries, _ := os.ReadDir(root); len(entries) != 2 || !slices.Equal(files(), []string{".env", nodeproto.ComposeCommitMarker, "compose.yaml", "new.txt"}) { //nolint:errcheck // The listing is what the test reads.
+	if entries, _ := os.ReadDir(root); len(entries) != 2 || !slices.Equal(files(), []string{".env", nodeproto.ComposeCommitMarker, ".new.txt", "compose.yaml"}) { //nolint:errcheck // The listing is what the test reads.
 		t.Errorf("after a successful up the root holds %v and the project %q, want the project with the new files and the call log", entries, files())
 	}
 }
@@ -284,8 +284,8 @@ func checkComposeInstallMakesTheProjectRestartable(t *testing.T, root string) {
 			t.Fatalf("install: %d %s", code, body)
 		}
 	}
-	install("old.txt")
-	install("new.txt")
+	install(".old.txt")
+	install(".new.txt")
 	// An install checks each candidate with config and starts nothing (4d review r2 F14).
 	if c := calls(t, root); len(c) != 2 || !isConfig(c[0]) || !isConfig(c[1]) {
 		t.Errorf("an install ran %q, want config twice", c)
@@ -298,7 +298,7 @@ func checkComposeInstallMakesTheProjectRestartable(t *testing.T, root string) {
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if !slices.Equal(names, []string{".env", nodeproto.ComposeCommitMarker, "compose.yaml", "new.txt"}) {
+	if !slices.Equal(names, []string{".env", nodeproto.ComposeCommitMarker, ".new.txt", "compose.yaml"}) {
 		t.Errorf("the project holds %q, want the second install's files", names)
 	}
 	if code := serve(h, http.MethodGet, "/v1.44/containers/"+container+"/json", authorized()).Code; code != http.StatusOK {
@@ -350,7 +350,7 @@ func seedProject(t *testing.T, root, dir string, committed bool, names ...string
 // or deleted it and stopped before the restore (r3 F17).
 func TestComposeCommitMarkerSettlesOwnership(t *testing.T) {
 	committedFiles := func(names ...string) []string {
-		return append([]string{".env", nodeproto.ComposeCommitMarker, "compose.yaml"}, names...)
+		return append(append([]string{".env", nodeproto.ComposeCommitMarker}, names...), "compose.yaml")
 	}
 	for _, tc := range []struct {
 		name  string
@@ -359,52 +359,52 @@ func TestComposeCommitMarkerSettlesOwnership(t *testing.T) {
 		owned int
 	}{
 		{"an interrupted first up", func(t *testing.T, root string) {
-			seedProject(t, root, "shop", false, "candidate.txt")
+			seedProject(t, root, "shop", false, ".candidate.txt")
 		}, nil, http.StatusForbidden},
 		{"a P.prev with no candidate and no marker", func(t *testing.T, root string) {
-			seedProject(t, root, "shop.prev", false, "old.txt")
+			seedProject(t, root, "shop.prev", false, ".old.txt")
 		}, nil, http.StatusForbidden},
 		{"a candidate over a committed P.prev", func(t *testing.T, root string) {
-			seedProject(t, root, "shop.prev", true, "old.txt")
+			seedProject(t, root, "shop.prev", true, ".old.txt")
 			seedProject(t, root, "shop", false, "candidate.txt")
-		}, committedFiles("old.txt"), http.StatusOK},
+		}, committedFiles(".old.txt"), http.StatusOK},
 		{"a commit before P.prev became P.trash", func(t *testing.T, root string) {
-			seedProject(t, root, "shop.prev", true, "old.txt")
-			seedProject(t, root, "shop", true, "new.txt")
-		}, committedFiles("new.txt"), http.StatusOK},
+			seedProject(t, root, "shop.prev", true, ".old.txt")
+			seedProject(t, root, "shop", true, ".new.txt")
+		}, committedFiles(".new.txt"), http.StatusOK},
 		{"a P.trash removal cut short", func(t *testing.T, root string) {
-			seedProject(t, root, "shop", true, "new.txt")
+			seedProject(t, root, "shop", true, ".new.txt")
 			// What a recursive removal of the old directory left: its marker and its .env are gone.
-			if err := writeDir(filepath.Join(root, "shop.trash"), []nodeproto.ComposeFile{{Name: "old.txt", Data: []byte("old")}}); err != nil {
+			if err := writeDir(filepath.Join(root, "shop.trash"), []nodeproto.ComposeFile{{Name: ".old.txt", Data: []byte("old")}}); err != nil {
 				t.Fatal(err)
 			}
-		}, committedFiles("new.txt"), http.StatusOK},
+		}, committedFiles(".new.txt"), http.StatusOK},
 		{"a removal of a forgotten project cut short", func(t *testing.T, root string) {
-			seedProject(t, root, "shop.trash", true, "old.txt")
+			seedProject(t, root, "shop.trash", true, ".old.txt")
 		}, nil, http.StatusForbidden},
 		{"a recovery stopped while deleting the candidate", func(t *testing.T, root string) {
-			seedProject(t, root, "shop.prev", true, "old.txt")
+			seedProject(t, root, "shop.prev", true, ".old.txt")
 			// What a recursive removal of the candidate left: one file, no compose.yaml and no marker.
 			if err := writeDir(filepath.Join(root, "shop"), []nodeproto.ComposeFile{{Name: "candidate.txt", Data: []byte("new")}}); err != nil {
 				t.Fatal(err)
 			}
-		}, committedFiles("old.txt"), http.StatusOK},
+		}, committedFiles(".old.txt"), http.StatusOK},
 		{"a recovery stopped after deleting the candidate, before the restore", func(t *testing.T, root string) {
-			seedProject(t, root, "shop.prev", true, "old.txt")
-		}, committedFiles("old.txt"), http.StatusOK},
+			seedProject(t, root, "shop.prev", true, ".old.txt")
+		}, committedFiles(".old.txt"), http.StatusOK},
 		{"a recovery stopped while removing a P.prev beside a committed P", func(t *testing.T, root string) {
-			seedProject(t, root, "shop", true, "new.txt")
+			seedProject(t, root, "shop", true, ".new.txt")
 			// The removal took the marker first: what is left is no project.
-			if err := writeDir(filepath.Join(root, "shop.prev"), []nodeproto.ComposeFile{{Name: "old.txt", Data: []byte("old")}}); err != nil {
+			if err := writeDir(filepath.Join(root, "shop.prev"), []nodeproto.ComposeFile{{Name: ".old.txt", Data: []byte("old")}}); err != nil {
 				t.Fatal(err)
 			}
-		}, committedFiles("new.txt"), http.StatusOK},
+		}, committedFiles(".new.txt"), http.StatusOK},
 		{"a recovery stopped with only P.prev's marker left beside a committed P", func(t *testing.T, root string) {
-			seedProject(t, root, "shop", true, "new.txt")
+			seedProject(t, root, "shop", true, ".new.txt")
 			if err := writeDir(filepath.Join(root, "shop.prev"), []nodeproto.ComposeFile{{Name: nodeproto.ComposeCommitMarker, Data: []byte("committed\n")}}); err != nil {
 				t.Fatal(err)
 			}
-		}, committedFiles("new.txt"), http.StatusOK},
+		}, committedFiles(".new.txt"), http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -504,13 +504,13 @@ func TestComposeInstallRefusesWhatComposeRejects(t *testing.T) {
 			if files, owned := projectState(t, h, root); files != nil || owned != http.StatusForbidden {
 				t.Fatalf("after a rejected first install the project holds %q, owned %d; want nothing", files, owned)
 			}
-			if r := install(composeFiles("old.txt")); r.Exit != 0 {
+			if r := install(composeFiles(".old.txt")); r.Exit != 0 {
 				t.Fatalf("install: %+v", r)
 			}
 			if r := install(tc.files); r.Exit != 15 {
 				t.Fatalf("an install Compose rejects: %+v, want exit 15", r)
 			}
-			want := []string{".env", nodeproto.ComposeCommitMarker, "compose.yaml", "old.txt"}
+			want := []string{".env", nodeproto.ComposeCommitMarker, ".old.txt", "compose.yaml"}
 			if files, owned := projectState(t, h, root); !slices.Equal(files, want) || owned != http.StatusOK {
 				t.Fatalf("after a rejected install the project holds %q, owned %d; want %q, still Kedgr's", files, owned, want)
 			}
@@ -537,7 +537,7 @@ func TestComposeRootWithAnEntryBlockingTheRestoreStopsTheNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	composeHandler(t, newFakeDocker(t), root)
-	seedProject(t, root, "shop.prev", true, "old.txt")
+	seedProject(t, root, "shop.prev", true, ".old.txt")
 	allow, err := nodeproto.NewAllowlist(nodeproto.Routes)
 	if err != nil {
 		t.Fatal(err)
@@ -569,7 +569,7 @@ func TestComposeInstallChecksTheFilesItKeeps(t *testing.T) {
 		code, result, _ := runCompose(t, h, nodeproto.ComposeRequest{Project: "shop", Command: nodeproto.ComposeCommand{Kind: "install"}, Files: files, Extra: extra})
 		return code, result
 	}
-	if code, r := install(composeFiles("old.txt"), nil); code != http.StatusOK || r.Exit != 0 {
+	if code, r := install(composeFiles(".old.txt"), nil); code != http.StatusOK || r.Exit != 0 {
 		t.Fatalf("install: %d %+v", code, r)
 	}
 	before := calls(t, root)
@@ -585,7 +585,7 @@ func TestComposeInstallChecksTheFilesItKeeps(t *testing.T) {
 	if code, r := install(missingEnv, nil); code != http.StatusOK || r.Exit == 0 {
 		t.Errorf("an install whose env_file is missing: %d %+v, want Compose's rejection", code, r)
 	}
-	want := []string{".env", nodeproto.ComposeCommitMarker, "compose.yaml", "old.txt"}
+	want := []string{".env", nodeproto.ComposeCommitMarker, ".old.txt", "compose.yaml"}
 	if files, owned := projectState(t, h, root); !slices.Equal(files, want) || owned != http.StatusOK {
 		t.Errorf("after the rejected installs the project holds %q, owned %d; want %q, still Kedgr's", files, owned, want)
 	}
