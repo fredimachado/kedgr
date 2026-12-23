@@ -23,6 +23,7 @@ agent_changed=
 fake_started=
 image_imported=
 token_set=
+wrong_token_set=
 deploy_attempted=
 apply_attempted=
 warning='role main: hostnames not published: managed ingress is not applied; run ingress apply'
@@ -94,6 +95,10 @@ connector_tasks_gone() {
 
 cleanup() {
   local code=$? out image
+  # Removing ingress needs a token that Cloudflare accepts.
+  if [ -n "$wrong_token_set" ]; then
+    out=$(adm secret set CF_API_TOKEN --manifest-dir "$MAN" <"$token_file" 2>&1) || cleanup_fail 'restore the good token' "$out"
+  fi
   if [ -n "$apply_attempted" ]; then
     if out=$(adm ingress status --json 2>&1) &&
        jq -e '(.configured | type == "boolean") and (.routes | type == "array")' <<<"$out" >/dev/null; then
@@ -286,6 +291,7 @@ expect_not_contains 'a mistyped token gets no unchecked note' "$screen" 'not che
 cloudflare_answers 'the stored token still works after a mistyped one'
 
 # 9. A pipe makes no check, so it can store that token. A good token, typed, is checked and replaces it.
+wrong_token_set=1
 out=$(printf '%s\n' "$wrong" | adm secret set CF_API_TOKEN --manifest-dir "$MAN" 2>&1) || die 'pipe the wrong token' "$out"
 expect_not_contains 'a piped token is not checked' "$out" 'checked:'
 status=$(adm ingress status --json) || die 'read ingress status with the wrong token'
@@ -293,5 +299,6 @@ jq -e '.cloudflare == "unavailable"' <<<"$status" >/dev/null || die 'the wrong t
 type_token accepted "$(cat "$token_file")" "checked: Cloudflare accepts the token, and it can read tunnels in account $account" 0
 expect_contains 'the check covers the zone of the hostname' "$screen" "checked: the token sees the zone of $hostname"
 cloudflare_answers 'the typed token replaces the stored one'
+wrong_token_set=
 
 finish
