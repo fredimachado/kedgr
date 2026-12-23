@@ -118,6 +118,8 @@ const (
 	missingDrain
 	missingCompletion
 	missingObservation
+	// missingUpdateStatus is only a watch's lastMissing: no inspect has succeeded since the last missingCompletion.
+	missingUpdateStatus
 )
 
 type nativeState uint8

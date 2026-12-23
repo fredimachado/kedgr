@@ -1505,14 +1505,14 @@ func TestConvergePreservesFailureIdentities(t *testing.T) {
 			})
 		})
 
-		// 6. Native status inspection failure and mismatched target at native-completion boundary return errUpdateStatus.
+		// 6. A missing or mismatched target at the native-completion boundary returns errUpdateStatus at once.
 		for _, tc := range []struct {
 			name   string
 			second pollFixture
 		}{
 			{
-				name:   "native status inspection failure",
-				second: pollFixture{inspectErr: errors.New("daemon unavailable")},
+				name:   "missing native target",
+				second: pollFixture{inspectErr: &engine.StatusError{Code: 404}},
 			},
 			{
 				name:   "mismatched native target",
@@ -1546,4 +1546,89 @@ func TestConvergePreservesFailureIdentities(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestConvergeRetriesFailedReadBeforeNativeCompletion(t *testing.T) {
+	rep1 := convergeReplicatedSpec("svc", 1, "op-new")
+	goal, err := rolloutGoal(taskMatch{serviceID: "svc-1", generation: "op-new"}, rep1, convergeReplicatedSpec("svc", 1, "op-old"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthy := func(updateState string) pollFixture {
+		return pollFixture{
+			service: engine.ServiceSnapshot{ID: "svc-1", Spec: rep1, UpdateStatus: engine.UpdateStatus{State: updateState}},
+			tasks:   []engine.ServiceTask{convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1")},
+			health:  map[string]string{"c-t1": "healthy"},
+		}
+	}
+	const (
+		hold  = 5 * time.Second
+		drain = 30 * time.Second
+	)
+
+	// A failed inspect has the same effect on the hold and the deadline as a failed task listing.
+	listingFails := healthy("updating")
+	listingFails.tasksErr = errors.New("daemon unavailable")
+	for _, tc := range []struct {
+		name   string
+		second pollFixture
+	}{
+		{"one failed inspect", pollFixture{inspectErr: errors.New("daemon unavailable")}},
+		{"one failed task listing", listingFails},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				r := newWatchPollReader("svc-1", healthy("updating"), tc.second, healthy("completed"))
+				r.autoAdvance = true
+				r.live.Store(false)
+				w := newRolloutWatch(goal, startBudget{}, rolloutTiming{cutoff: start.Add(30 * time.Second), hold: hold, drain: drain})
+				deadline, err := w.wait(context.Background(), r)
+				if err != nil {
+					t.Fatalf("wait: %v", err)
+				}
+				settledAt := start.Add(2*pollFast + hold)
+				if now := time.Now(); !now.Equal(settledAt) {
+					t.Fatalf("settled after %v, want a fresh hold ending after %v", now.Sub(start), settledAt.Sub(start))
+				}
+				if want := settledAt.Add(drain + rolloutVerificationGrace); !deadline.Equal(want) {
+					t.Fatalf("settled deadline = %v, want %v", deadline, want)
+				}
+			})
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		failsFrom time.Duration
+		limit     time.Duration
+		timing    rolloutTiming
+		expiresAt time.Duration
+	}{
+		{"inspect fails until the caller's deadline", pollFast, 10 * time.Second, rolloutTiming{}, 10 * time.Second},
+		{"inspect fails until the drain cutoff", hold + pollFast, time.Minute, rolloutTiming{hold: hold, drain: drain}, hold + drain + rolloutVerificationGrace},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				r := newWatchPollReader("svc-1", healthy("updating"))
+				r.live.Store(false)
+				r.onInspect = func(context.Context, int) (bool, engine.ServiceSnapshot, error) {
+					if time.Since(start) < tc.failsFrom {
+						return false, engine.ServiceSnapshot{}, nil
+					}
+					return true, engine.ServiceSnapshot{}, errors.New("daemon unavailable")
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), tc.limit)
+				defer cancel()
+				_, err := newRolloutWatch(goal, startBudget{}, tc.timing).wait(ctx, r)
+				if !errors.Is(err, errUpdateStatus) {
+					t.Fatalf("err = %v, want errUpdateStatus", err)
+				}
+				if elapsed := time.Since(start); elapsed != tc.expiresAt {
+					t.Fatalf("expired after %v, want %v", elapsed, tc.expiresAt)
+				}
+			})
+		})
+	}
 }

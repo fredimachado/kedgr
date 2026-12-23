@@ -44,8 +44,8 @@ func (w *rolloutWatch) Converge(ctx context.Context, e convergenceReader) (obser
 		return rolloutObservation{state: failed{cause: w.expired()}, presence: presenceUnknown}
 	}
 	if err != nil {
-		if w.requiresNativeCompletion() && w.lastMissing == missingCompletion && snap.service.ID == "" &&
-			(errors.Is(err, errServiceStatusUnavailable) || errors.Is(err, errServiceIdentityChanged)) {
+		completing := w.requiresNativeCompletion() && (w.lastMissing == missingCompletion || w.lastMissing == missingUpdateStatus)
+		if completing && errors.Is(err, errServiceIdentityChanged) {
 			w.healthySince = time.Time{}
 			return rolloutObservation{state: failed{cause: errUpdateStatus}, presence: presenceUnknown}
 		}
@@ -58,6 +58,9 @@ func (w *rolloutWatch) Converge(ctx context.Context, e convergenceReader) (obser
 		}
 		w.healthySince = time.Time{}
 		w.lastMissing = missingObservation
+		if completing {
+			w.lastMissing = missingUpdateStatus
+		}
 		return rolloutObservation{state: progressing{missing: missingObservation}, presence: presenceUnknown}
 	}
 
@@ -348,6 +351,8 @@ func (w *rolloutWatch) expired() error {
 			return errUpdateDeadline
 		}
 		return errServiceHealthDeadline
+	case missingUpdateStatus:
+		return errUpdateStatus
 	default:
 		return errServiceHealthDeadline
 	}
