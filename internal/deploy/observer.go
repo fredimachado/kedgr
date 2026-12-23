@@ -90,6 +90,22 @@ func (c *Controller) reportHistoryMaintenance(ctx context.Context, err error) er
 }
 
 func (c *Controller) runtimeRecovery(ctx context.Context, phase string, publicCat reason.Reason, cause error) state.Outcome {
+	c.logRuntimeFailure(ctx, "service operation requires recovery", phase, cause)
+	return recoveryOutcome(publicCat, state.Outcome{})
+}
+
+// runtimeUnwritten is the outcome of a restart or scale of a service that Swarm got no write for: there is nothing to
+// recover. cause is a beforeServiceMutation.
+func (c *Controller) runtimeUnwritten(ctx context.Context, kind string, cause error) state.Outcome {
+	c.logRuntimeFailure(ctx, "service operation failed before its write", "update", cause)
+	var out state.Outcome
+	if errors.Is(cause, errServiceInspectBeforeUpdate) || errors.Is(cause, errServiceChangedBeforeUpdate) {
+		out = withEvidence(out, rolloutFallback(cause))
+	}
+	return failedOutcomeAt(runtimeFailureStep(kind, stepRestartPrepare, stepScalePrepare), reason.Fixed(reason.OperationPreflightFailed), out)
+}
+
+func (c *Controller) logRuntimeFailure(ctx context.Context, message, phase string, cause error) {
 	var journalErr intentJournalError
 	if errors.As(cause, &journalErr) {
 		phase = "journal"
@@ -111,8 +127,7 @@ func (c *Controller) runtimeRecovery(ctx context.Context, phase string, publicCa
 	case errors.Is(cause, errServiceInspectBeforeUpdate), phase == "drain", phase == "completion":
 		category = "inspection_failed"
 	}
-	logctx.From(ctx, c.Log).InfoContext(ctx, "service operation requires recovery", "phase", phase, "error_category", category)
-	return recoveryOutcome(publicCat, state.Outcome{})
+	logctx.From(ctx, c.Log).InfoContext(ctx, message, "phase", phase, "error_category", category)
 }
 
 // reportEnd logs the committed end and tells the observer. op is the operation as it was before the end.

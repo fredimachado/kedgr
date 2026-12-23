@@ -531,6 +531,7 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 		Uptime:      step.uptime,
 	}
 	if err := applyIntent(unitCtx, c.Store, c.engine(), op.ID, i, step.auth); err != nil {
+		var before beforeServiceMutation
 		switch {
 		case errors.Is(err, errPreviousUpdateUnsettled):
 			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousUpdate, stepScalePreviousUpdate), errRuntimePreviousUpdateUnsettled)
@@ -540,6 +541,9 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 			return &out
 		case errors.Is(err, errScaleRollbackPaused):
 			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), errScaleRollbackPaused)
+			return &out
+		case errors.As(err, &before):
+			out := c.runtimeUnwritten(unitCtx, kind, err)
 			return &out
 		}
 		out := c.runtimeRecovery(unitCtx, "update", reason.Fixed(reason.ServiceUpdateRecovery), err)
