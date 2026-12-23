@@ -834,6 +834,37 @@ func TestRolloutCharacterizesRunningImageResetRefusal(t *testing.T) {
 	})
 }
 
+// An operator gets a done image app started again by removing its service: the reset then takes the mark back, and a
+// handoff start creates the service.
+func TestRemovedImageServiceStartsAgain(t *testing.T) {
+	f := newParkFixture(t)
+	ctx := t.Context()
+	rel, err := f.store.Applied(ctx, "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.SetHandoffForTest(ctx, state.Handoff{Phase: state.HandoffArrived, Side: state.HandoffTarget, Attempt: moveAttempt, From: "10.0.0.1:7443", To: "10.0.0.2:7443", Since: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.SetHandoffAppForTest(ctx, state.HandoffApp{Name: "api", Release: rel.ID, Digest: rel.Digest, Done: true, Restarted: true, Since: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	f.removeServices("api")
+	if err := f.ctrl.HandoffAppReset(ctx, state.Actor{ID: "admin"}, moveAttempt, "api"); err != nil {
+		t.Fatalf("reset with the service removed: %v", err)
+	}
+	op, err := f.ctrl.HandoffStart(ctx, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{RequestID: "start-again", App: "api", TargetRelease: rel.ID}}, moveAttempt)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if op = waitOperation(t, f.ctrl, op.ID); op.State != "succeeded" {
+		t.Fatalf("start = %+v, want it succeeded", op)
+	}
+	if err := f.ctrl.VerifyWorkloads(ctx, state.HandoffApp{Name: "api"}); err != nil {
+		t.Errorf("verify after the start: %v, want the app running", err)
+	}
+}
+
 // unboundServices is an Engine that only lists the cluster's services.
 type unboundServices struct {
 	Engine

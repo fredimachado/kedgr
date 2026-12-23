@@ -350,35 +350,12 @@ var errImageUnsettled = errors.New("image workload is unsettled")
 // gone either.
 var errImageUnbound = errors.New("image workload has no bindings")
 
-func imageWorkloadError(observation rolloutObservation) error {
-	switch r := observation.state.(type) {
-	case settled:
-		return nil
-	case failed:
-		return errImageUnsettled
-	case progressing:
-		if r.missing == missingObservation {
-			return errImageUnsettled
-		}
-	case paused:
-		return errImageUnsettled
-	default:
-		return errImageUnsettled
-	}
-	switch observation.presence {
-	case presenceRunning:
-		return errImageUnsettled
-	case presenceAbsent:
-		if observation.desired > 0 && observation.active == 0 {
-			return errNotRunning
-		}
-		return errImageUnsettled
-	default:
-		return errImageUnsettled
-	}
-}
-
 // imageWorkloads checks each binding once, preserving running or inconclusive evidence across missing bindings.
+//
+// Only a missing service is gone. One that exists is at most unsettled, even with no active task: Kedgr writes every service
+// with the restart policy "any" and no limit of attempts (serviceSpec), and Docker turns an unset condition into "any", so
+// Swarm always creates another task. A policy changed by hand can leave a service empty for good, and it is unsettled all
+// the same.
 func (c *Controller) imageWorkloads(ctx context.Context, name string, app manifest.App) error {
 	bindings, err := c.Store.Bindings(ctx, name)
 	if err != nil {
@@ -413,14 +390,10 @@ func (c *Controller) imageWorkloads(ctx context.Context, name string, app manife
 			continue
 		}
 		observation := newRolloutWatch(goal, budget, rolloutTiming{}).Converge(ctx, c.rollout())
-		switch err := imageWorkloadError(observation); {
-		case err == nil:
-			running = running || observation.presence == presenceRunning
-		case errors.Is(err, errImageUnsettled):
+		if _, ok := observation.state.(settled); !ok {
 			unsettled = true
-		case errors.Is(err, errNotRunning):
-			missing = true
 		}
+		running = running || observation.presence == presenceRunning
 	}
 	if unsettled || (missing && running) {
 		return errImageUnsettled

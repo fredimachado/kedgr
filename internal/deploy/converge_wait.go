@@ -31,7 +31,7 @@ func (w *rolloutWatch) requiresNativeCompletion() bool {
 	return ok && m.native
 }
 
-func (w *rolloutWatch) Converge(ctx context.Context, e convergenceReader) (observation rolloutObservation) {
+func (w *rolloutWatch) Converge(ctx context.Context, e convergenceReader) rolloutObservation {
 	readCtx, stopRead := withRolloutCutoff(ctx, w.cutoff())
 	defer func() { stopRead() }()
 
@@ -64,13 +64,6 @@ func (w *rolloutWatch) Converge(ctx context.Context, e convergenceReader) (obser
 		return rolloutObservation{state: progressing{missing: missingObservation}, presence: presenceUnknown}
 	}
 
-	// Preserve the current successful listing's activity and target, including early native-state returns.
-	defer func() {
-		observation.active = snap.facts.active
-		if desired, err := snapshotDesiredTasks(snap.service); err == nil {
-			observation.desired = desired
-		}
-	}()
 	hadHold := !w.healthySince.IsZero()
 	if exhausted := w.accountStarts(snap.facts.failures); exhausted != nil {
 		return rolloutObservation{
