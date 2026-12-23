@@ -8,6 +8,11 @@
   transferred over stdin ends with a completion marker, and the writer commits
   only after receiving the complete value. What the `cli_key` hand-over prints
   never reaches `failureText` or a step detail.
+- `failureText` shows a failed script's stderr or its exit code, never its
+  stdout, because a read that breaks off leaves a part of the file there. Only
+  a script that reports its failure on stdout and prints no file, key, token
+  or configuration may use `failureOutput` or `changeMerged`. Add its caller,
+  with the reason, to `stdoutReporters` in `failure_text_test.go`.
 - `stat -c %a` prints mode 0000 as `0` and 0077 as `77`, so a parser of octal
   modes accepts one to four digits.
 - When changing the agent restart policy, keep the activation guard in

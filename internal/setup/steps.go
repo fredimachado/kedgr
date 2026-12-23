@@ -353,12 +353,21 @@ func (s *Session) reprobe(ctx context.Context) error {
 
 // change runs a script that changes the server. what names it in the error when it fails.
 func (s *Session) change(ctx context.Context, what, script string) (Result, error) {
+	return s.runChange(ctx, what, script, failureText)
+}
+
+// changeMerged is change for a script that sends its errors to stdout with 2>&1 (failureOutput).
+func (s *Session) changeMerged(ctx context.Context, what, script string) (Result, error) {
+	return s.runChange(ctx, what, script, failureOutput)
+}
+
+func (s *Session) runChange(ctx context.Context, what, script string, failure func(Result) string) (Result, error) {
 	res, err := s.R.Run(ctx, script, nil)
 	if err != nil {
 		return res, fmt.Errorf("%s: %w", what, err)
 	}
 	if res.Code != 0 {
-		return res, fmt.Errorf("%s: %s", what, failureText(res))
+		return res, fmt.Errorf("%s: %s", what, failure(res))
 	}
 	return res, nil
 }
@@ -794,7 +803,7 @@ func networkStep(ctx context.Context, s *Session) (string, string, error) {
 		s.Log.Would(script)
 		return StatusWouldChange, create, nil
 	}
-	if _, err := s.change(ctx, "creating network "+name, script); err != nil {
+	if _, err := s.changeMerged(ctx, "creating network "+name, script); err != nil {
 		return "", "", err
 	}
 	if err := s.reprobe(ctx); err != nil {
