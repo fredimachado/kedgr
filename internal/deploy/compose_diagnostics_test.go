@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
 
@@ -98,6 +100,10 @@ func TestComposeDiagnosticTailLimits(t *testing.T) {
 		{"token prefix cut at raw edge", fillWindow(cutToken + " "), marker + " " + marker + last, []string{"!!"}, true},
 		{"token payload cut at raw edge", fillWindow(tokenHex + " "), marker + " " + marker + last, []string{"!!"}, true},
 		{"unrelated raw edge", fillWindow("wholly unrelated "), "holly unrelated " + marker + last, []string{"secret", "!!"}, true},
+		{"escaped suffix at raw edge", fillWindow(`ss\"word `), marker + " " + marker + last, []string{`pass"word`, "!!"}, true},
+		{"rest of an escape at raw edge", fillWindow(`3d\ude00word `), marker + " " + marker + last, []string{"pass😀word", "!!"}, true},
+		{"escape of no secret at raw edge", fillWindow(`\\"holly unrelated `), `\"holly unrelated ` + marker + last, []string{`pass"word`, "!!"}, true},
+		{"known left edge of an escaped suffix", `ss\"word end`, `ss\"word end`, []string{`pass"word`}, false},
 		{"known left edge", "ret end", "ret end", []string{"secret"}, false},
 		{"literal across byte cutoff", "z secret" + strings.Repeat("!", diagnosticLogBytes-2), "d]" + strings.Repeat("!", diagnosticLogBytes-2), []string{"secret"}, true},
 		{"raw limit exact", fillWindow("")[1:], marker + last, []string{"!!"}, false},
@@ -118,6 +124,50 @@ func TestComposeDiagnosticTailLimits(t *testing.T) {
 					d.Logs[:min(40, len(d.Logs))], len(d.Logs), d.Error, d.Truncated, tc.want[:min(40, len(tc.want))], len(tc.want), tc.truncated)
 			}
 		})
+	}
+}
+
+func TestComposeCutInsideAnEscapedSecret(t *testing.T) {
+	id := scope.ID{Project: "shop", Environment: "test"}
+	overlap := func(data string, secrets ...string) int {
+		values := make([][]byte, len(secrets))
+		for i, secret := range secrets {
+			values[i] = []byte(secret)
+		}
+		return composeCredentialEnds([]byte(data), values, newSecretMatcher(values), id, regexp.MustCompile(id.TokenExpression()), true)[0]
+	}
+	for r, forms := range map[string][]string{
+		`"`:    {`\"`, `\u0022`, `\U00000022`, `\x22`, `\042`},
+		`\`:    {`\\`, `\u005c`, `\x5C`, `\134`},
+		"\n":   {`\n`, `\u000a`, `\u000A`, `\x0a`, `\012`},
+		"\x01": {`\u0001`, `\U00000001`, `\x01`, `\001`},
+		"é":    {`\u00e9`, `\u00E9`, `\U000000e9`, `\xc3\xa9`, `\303\251`},
+		"😀":    {`\ud83d\ude00`, `\uD83D\uDE00`, `\U0001f600`, `\xf0\x9f\x98\x80`, `\360\237\230\200`},
+		"\xff": {`\xff`, `\xFF`, `\377`},
+	} {
+		for _, form := range forms {
+			for _, around := range []string{"%sword", "pass%sword", "pass%s", "a%[1]s%[1]sb%[1]s"} {
+				secret, escaped := fmt.Sprintf(around, r), fmt.Sprintf(around, form)
+				for cut := 1; cut < len(escaped); cut++ {
+					data := escaped[cut:] + " end"
+					if got, want := overlap(data, "", "?", secret), len(escaped)-cut; got != want {
+						t.Errorf("secret %q cut to %q: the first %d bytes are redacted, want %d", secret, data, got, want)
+					}
+				}
+				if got := overlap(" end", secret); got != 0 {
+					t.Errorf("secret %q before the cut: the first %d bytes are redacted, want none", secret, got)
+				}
+			}
+		}
+	}
+	for _, data := range []string{`\`, `\u`, `\ud83d`, "\xc3", `?\`, "z"} {
+		if got := overlap(data, "", "?", "\xffz?", `ab\u`); got > len(data) {
+			t.Errorf("%q: the first %d bytes are redacted", data, got)
+		}
+	}
+	// Only the shorter of the two suffixes that fit has the cut escape before it in the secret.
+	if got, want := overlap(`22z"z end`, `x-z"z`), len("22z"); got != want {
+		t.Errorf("shorter suffix: the first %d bytes are redacted, want %d", got, want)
 	}
 }
 

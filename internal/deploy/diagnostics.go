@@ -782,7 +782,8 @@ func composeCredentialEnds(data []byte, secrets [][]byte, matcher *secretMatcher
 		}
 		markComposeLiteralMatches(data, secret, ends)
 		if cut {
-			ends[0] = max(ends[0], composeLiteralSuffixOverlap(data, secret))
+			overlap, _ := composeLiteralSuffixOverlap(data, secret)
+			ends[0] = max(ends[0], overlap)
 		}
 	}
 	for offset := 0; offset < len(data); {
@@ -796,7 +797,7 @@ func composeCredentialEnds(data []byte, secrets [][]byte, matcher *secretMatcher
 		offset = start + 1
 	}
 	if cut {
-		ends[0] = max(ends[0], id.TokenSuffixOverlap(data))
+		ends[0] = max(ends[0], composeEscapedSuffixOverlap(data, secrets), id.TokenSuffixOverlap(data))
 	}
 	return ends
 }
@@ -820,11 +821,13 @@ func markComposeLiteralMatches(data, value []byte, ends []int) {
 	}
 }
 
-func composeLiteralSuffixOverlap(data, value []byte) int {
+// composeLiteralSuffixOverlap returns the length of the longest proper suffix of value that data starts with. For a suffix of
+// n bytes, shorter[n-1] is the length of the next shorter one.
+func composeLiteralSuffixOverlap(data, value []byte) (longest int, shorter []int) {
 	n := min(len(data), len(value)-1)
 	suffix := value[len(value)-n:]
-	if bytes.IndexByte(suffix, data[0]) < 0 {
-		return 0
+	if n == 0 || bytes.IndexByte(suffix, data[0]) < 0 {
+		return 0, nil
 	}
 	pattern := data[:n]
 	fallback := composePrefixTable(pattern)
@@ -832,7 +835,52 @@ func composeLiteralSuffixOverlap(data, value []byte) int {
 	for _, b := range suffix {
 		matched = composeMatchByte(pattern, fallback, matched, b)
 	}
-	return matched
+	return matched, fallback
+}
+
+// maxEscapeBytes is the length of the longest escape of one rune, a surrogate pair.
+const maxEscapeBytes = len(`\ud83d\ude00`)
+
+// composeEscapedSuffixOverlap returns the end of the longest rest of a secret that data starts with, in any escaped form. The
+// cut can fall inside an escape, so the rest of one can come before the first whole one.
+func composeEscapedSuffixOverlap(data []byte, secrets [][]byte) int {
+	size := 0
+	for _, secret := range secrets {
+		size = max(size, len(secret))
+	}
+	furthest := 0
+	for start := range min(len(data), maxEscapeBytes-1) + 1 {
+		decoded, ends := decodeEscapes(data[start:], size-1)
+		for _, secret := range secrets {
+			if len(secret) == 0 {
+				continue
+			}
+			if n, ok := composeSuffixAfterCut(data[:start], decoded, secret); ok {
+				furthest = max(furthest, start+ends[n])
+			}
+		}
+	}
+	return furthest
+}
+
+// composeSuffixAfterCut returns the length of the longest proper suffix of value that decoded starts with and that comes
+// after a rune whose cut escape is rest. That suffix can be empty.
+func composeSuffixAfterCut(rest, decoded, value []byte) (int, bool) {
+	n, shorter := composeLiteralSuffixOverlap(decoded, value)
+	var refused []byte
+	for {
+		before := value[:len(value)-n]
+		_, size := utf8.DecodeLastRune(before)
+		char := before[len(before)-size:]
+		// In a periodic value such as "aaaa" every suffix comes after the same rune. Checking it once keeps this linear.
+		if !bytes.Equal(char, refused) && isCutEscape(char, rest) {
+			return n, true
+		}
+		if n == 0 {
+			return 0, false
+		}
+		refused, n = char, shorter[n-1]
+	}
 }
 
 // The fallback table preserves overlapping matches without comparing the same run of bytes repeatedly.
