@@ -488,6 +488,13 @@ jq -e --arg acct "com.cloudflare.api.account.$acct_id" '
   and ([.checks[] | select(.kind=="access_apps" and .state=="ok")] | length) == 1
 ' <<<"$st4" >/dev/null || die "step 4 token policy or checks unexpected" "$st4"
 
+# The preview shown before the last answer names every grant of the new token.
+dns_zone=$(jq -er '.current.zone_ids | select(length == 1) | .[0]' <<<"$st4") || die "read step 4 zone ID"
+grants4=("Access: Apps and Policies Write (account)" "Access: Organizations, Identity Providers, and Groups Write (account)"
+  "Cloudflare Tunnel Write (account)" "DNS Write (example.com, $dns_zone)" "Zone Read (example.com, $dns_zone)")
+shown4=$(awk '$0=="Policy:" {on=1; next} $0=="" {on=0} on' "$LOG/tui-cf140-upgrade/preview.txt") || die "read step 4b preview"
+[ "$shown4" = "$(printf '  %s\n' "${grants4[@]}")" ] || die "step 4b preview did not name every grant of the new token" "$(cat "$LOG/tui-cf140-upgrade/preview.txt")"
+
 # Confirm old token was deleted ONLY AFTER agent-side persisted credential verification and
 # Access checks succeeded (1=CLI check, 2=agent pre-install check, 3=agent persisted readback,
 # 4+=agent pre-retirement status checks, all strictly between tokens_create and tokens_delete).
@@ -533,6 +540,16 @@ jq -e --arg acct "com.cloudflare.api.account.$acct_id" '
 browser_count3=$(wc -l <"$work/browser.events") || die "recount browser events after step 5"
 [ "$browser_count3" -eq 1 ] || die "step 5 unexpectedly reauthorized ($browser_count3 opens)"
 pass "step 5: DNS-disabled protected environment has both account Access rights and zero zone grants"
+
+# 5b. A second session store with only the DNS profile cannot tell whether step 4's equivalent credential needs updating.
+KEDGR_E2E_CLOUDFLARE_STATE_DIR="$work/narrow-oauth" "$CF_CLI_BIN" cloudflare login --permissions dns --no-browser >/dev/null 2>"$work/narrow-login.err" &
+narrow_pid=$!
+wait_for "narrow login link printed" grep -Eq '^http://127\.0\.0\.1:[0-9]+/oauth/start' "$work/narrow-login.err" || die "wait for narrow login link" "$(cat "$work/narrow-login.err")"
+/usr/bin/python3 "$work/browser.py" "$(grep -Eo '^http://127\.0\.0\.1:[0-9]+/oauth/start[^ ]*' "$work/narrow-login.err" | sed -n '1p')" || die "complete narrow OAuth login"
+wait "$narrow_pid" || die "narrow cloudflare login failed" "$(cat "$work/narrow-login.err")"
+narrow_json=$(KEDGR_E2E_CLOUDFLARE_STATE_DIR="$work/narrow-oauth" "$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --config "$cfg" --dry-run --json 2>"$work/narrow.err") || die "narrow-session preview failed" "$(cat "$work/narrow.err")"
+jq -e '.planned_action=="incomplete" and ((.added_permissions // []) | length)==0 and .unresolved_permissions==$ARGS.positional' --args "${grants4[@]}" <<<"$narrow_json" >/dev/null || die "narrow-session preview did not list the unresolved permissions" "$narrow_json"
+pass "step 5b: a narrower session lists the permissions still to be resolved apart from added ones"
 
 # ---------------------------------------------------------------------------
 # Step 6: Refuse identity-provider reads, app reads, and first real Access writes separately.

@@ -40,6 +40,7 @@ type cloudflarePlan struct {
 	authorizedAdditional  bool
 	accessPermissions     bool
 	unresolvedPermissions []string
+	grants                []string // every grant of the resolved Policy
 	existingMode          string
 	existingTokenID       string
 	expiryKnown           bool
@@ -60,17 +61,19 @@ type cloudflareConnectPreview struct {
 	AddedPermissions    []string                     `json:"added_permissions,omitempty"`
 	RemovedPermissions  []string                     `json:"removed_permissions,omitempty"`
 	RetainedPermissions []string                     `json:"retained_permissions,omitempty"`
-	PlannedAction       string                       `json:"planned_action"`
-	TargetSecret        string                       `json:"target_secret,omitempty"`
-	PlannedExpiry       *time.Time                   `json:"planned_expiry,omitempty"`
-	ExpiryState         string                       `json:"expiry_state,omitempty"`
-	CredentialRevision  int64                        `json:"credential_revision"`
-	CredentialMode      string                       `json:"credential_mode,omitempty"`
-	CloudflareAccess    bool                         `json:"cloudflare_access,omitempty"`
-	AdditionalConsent   bool                         `json:"additional_consent,omitempty"`
-	Incomplete          bool                         `json:"incomplete,omitempty"`
-	IncompleteReason    string                       `json:"incomplete_reason,omitempty"`
-	MissingScopes       []string                     `json:"missing_scopes,omitempty"`
+	// UnresolvedPermissions are Kedgr's names, not grants of a resolved policy.
+	UnresolvedPermissions []string   `json:"unresolved_permissions,omitempty"`
+	PlannedAction         string     `json:"planned_action"`
+	TargetSecret          string     `json:"target_secret,omitempty"`
+	PlannedExpiry         *time.Time `json:"planned_expiry,omitempty"`
+	ExpiryState           string     `json:"expiry_state,omitempty"`
+	CredentialRevision    int64      `json:"credential_revision"`
+	CredentialMode        string     `json:"credential_mode,omitempty"`
+	CloudflareAccess      bool       `json:"cloudflare_access,omitempty"`
+	AdditionalConsent     bool       `json:"additional_consent,omitempty"`
+	Incomplete            bool       `json:"incomplete,omitempty"`
+	IncompleteReason      string     `json:"incomplete_reason,omitempty"`
+	MissingScopes         []string   `json:"missing_scopes,omitempty"`
 }
 
 func manifestHasCloudflareAccess(m *manifest.Manifest) bool {
@@ -309,6 +312,7 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 	}
 
 	plannedGrants := formatPolicyGrants(policy, groupNames, zoneNames)
+	plan.grants, _ = splitFreshGrants(plannedGrants, nil)
 	switch {
 	case target.status.Previous != nil:
 		plan.Action = "resume_required"
@@ -799,23 +803,24 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 
 func writeCloudflareConnectJSON(out io.Writer, plan cloudflarePlan) error {
 	preview := cloudflareConnectPreview{
-		TargetProject:       plan.Project,
-		TargetEnvironment:   plan.Environment,
-		AgentURL:            plan.Agent,
-		Hostnames:           plan.Hosts,
-		AddedPermissions:    plan.Added,
-		RemovedPermissions:  plan.Removed,
-		RetainedPermissions: plan.Retained,
-		PlannedAction:       plan.Action,
-		TargetSecret:        plan.SecretName,
-		PlannedExpiry:       plan.ExpiresAt,
-		CredentialRevision:  plan.Revision,
-		CredentialMode:      plan.existingMode,
-		CloudflareAccess:    plan.Required.Access,
-		AdditionalConsent:   plan.additionalConsent,
-		Incomplete:          plan.incomplete,
-		IncompleteReason:    plan.incompleteReason,
-		MissingScopes:       plan.missingScopes,
+		TargetProject:         plan.Project,
+		TargetEnvironment:     plan.Environment,
+		AgentURL:              plan.Agent,
+		Hostnames:             plan.Hosts,
+		AddedPermissions:      plan.Added,
+		RemovedPermissions:    plan.Removed,
+		RetainedPermissions:   plan.Retained,
+		UnresolvedPermissions: plan.unresolvedPermissions,
+		PlannedAction:         plan.Action,
+		TargetSecret:          plan.SecretName,
+		PlannedExpiry:         plan.ExpiresAt,
+		CredentialRevision:    plan.Revision,
+		CredentialMode:        plan.existingMode,
+		CloudflareAccess:      plan.Required.Access,
+		AdditionalConsent:     plan.additionalConsent,
+		Incomplete:            plan.incomplete,
+		IncompleteReason:      plan.incompleteReason,
+		MissingScopes:         plan.missingScopes,
 	}
 	if !plan.incomplete {
 		switch {
@@ -910,6 +915,15 @@ func writeCloudflareConnectText(out io.Writer, plan cloudflarePlan, s cliStyle) 
 		fmt.Fprintln(out, "\n"+s.paint(toneBold, "Removed permissions:"))
 		for _, item := range plan.Removed {
 			fmt.Fprintln(out, "  "+s.paint(toneError, "- "+terminalSafe(item)))
+		}
+	}
+	// A replacement's headings above name only what changes, which can be
+	// nothing. Creation and migration name every grant there already. Only a
+	// resolved policy has grants.
+	if plan.Action == "replace" && len(plan.grants) > 0 {
+		fmt.Fprintln(out, "\n"+s.paint(toneBold, "Policy:"))
+		for _, item := range plan.grants {
+			fmt.Fprintf(out, "  %s\n", terminalSafe(item))
 		}
 	}
 	if len(plan.unresolvedPermissions) > 0 {
