@@ -128,8 +128,10 @@ type Client struct {
 // Grant holds private OAuth tokens and metadata returned by Cloudflare.
 type Grant struct {
 	AccessToken, RefreshToken string
-	Scopes                    []string
-	IssuedAt, ExpiresAt       time.Time
+	// Scopes is nil when the token answer omitted scope (unchanged per RFC 6749 §5.1);
+	// a non-nil empty slice means the answer named none.
+	Scopes              []string
+	IssuedAt, ExpiresAt time.Time
 }
 
 // String redacts OAuth credentials from fmt formatting.
@@ -502,6 +504,9 @@ func parsePositiveInt64(raw json.RawMessage) (int64, bool) {
 
 func parseScopeField(raw string) ([]string, bool) {
 	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return []string{}, true
+	}
 	out := make([]string, 0, len(fields))
 	for _, scope := range fields {
 		if !validScopeToken(scope) {

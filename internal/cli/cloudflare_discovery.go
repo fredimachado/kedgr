@@ -127,18 +127,18 @@ func runCloudflareDiscovery(command string, args []string, out, errout io.Writer
 	}
 	slices.SortFunc(accounts, func(a, b cloudflare.Account) int { return cmp.Compare(a.ID, b.ID) })
 	accountRows := make([]cloudflareDiscoveryAccount, 0, len(accounts))
-	zones := make([]cloudflareDiscoveryZone, 0)
 	for _, a := range accounts {
 		accountRows = append(accountRows, cloudflareDiscoveryAccount{ID: a.ID, Name: a.Name})
-		if command == "zones" {
-			found, err := c.AccountZones(ctx, a.ID)
-			if err != nil {
-				fmt.Fprintln(errout, "Cloudflare zone discovery is unavailable; try again later.")
-				return 1
-			}
-			for _, z := range found {
-				zones = append(zones, cloudflareDiscoveryZone{AccountID: z.AccountID, ID: z.Zone.ID, Name: z.Zone.Name, Status: z.Zone.Status})
-			}
+	}
+	zones := make([]cloudflareDiscoveryZone, 0)
+	if command == "zones" {
+		found, err := c.ZonesOfAccounts(ctx, accounts)
+		if err != nil {
+			fmt.Fprintln(errout, "Cloudflare zone discovery is unavailable; try again later.")
+			return 1
+		}
+		for _, z := range found {
+			zones = append(zones, cloudflareDiscoveryZone{AccountID: z.AccountID, ID: z.Zone.ID, Name: z.Zone.Name, Status: z.Zone.Status})
 		}
 	}
 	slices.SortFunc(zones, func(a, b cloudflareDiscoveryZone) int {

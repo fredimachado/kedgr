@@ -1693,3 +1693,138 @@ func (m *Manager) saveSessionLocked(ctx context.Context, s Session) error {
 		return m.writeVerifiedPayload(payload)
 	})
 }
+
+// refreshScopeRewrite controls how successful token responses present scope after login.
+type refreshScopeRewrite int
+
+const (
+	refreshScopeAsIssued refreshScopeRewrite = iota
+	refreshScopeOmitField
+	refreshScopeEmptyString
+)
+
+func newRefreshScopeServer(t *testing.T, rewrite *refreshScopeRewrite) (*cftest.OAuthFake, *httptest.Server) {
+	t.Helper()
+	fake := cftest.NewOAuthFake()
+	mux := http.NewServeMux()
+	fake.Register(mux)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, r)
+		if r.URL.Path == "/oauth2/token" && rec.Code == http.StatusOK && json.Valid(rec.Body.Bytes()) {
+			var body map[string]any
+			if json.Unmarshal(rec.Body.Bytes(), &body) == nil && body["access_token"] != nil {
+				switch *rewrite {
+				case refreshScopeOmitField:
+					delete(body, "scope")
+				case refreshScopeEmptyString:
+					body["scope"] = ""
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(rec.Code)
+				if err := json.NewEncoder(w).Encode(body); err != nil {
+					t.Error(err)
+				}
+				return
+			}
+		}
+		for k, vs := range rec.Header() {
+			w.Header()[k] = vs
+		}
+		w.WriteHeader(rec.Code)
+		if _, err := w.Write(rec.Body.Bytes()); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return fake, srv
+}
+
+func TestCloudflareRefreshScopeOmittedKeepsPriorScopes(t *testing.T) {
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+	for _, path := range []string{"persistent", "local"} {
+		t.Run(path, func(t *testing.T) {
+			rewrite := refreshScopeAsIssued
+			fake, srv := newRefreshScopeServer(t, &rewrite)
+			curTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+			nowFn := func() time.Time { return curTime }
+			client := newTestClient(t, srv.URL, "client-scope-omit-"+path)
+			client.now = nowFn
+			var store credstore.Store = credtest.NewMemory()
+			if path == "local" {
+				store = credstore.None()
+			}
+			mgr, err := NewManager(client, store, t.TempDir())
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			mgr.now = nowFn
+			loginThroughFake(t, mgr, fake, "client-scope-omit-"+path, "g-omit", scopes, 60)
+
+			rewrite = refreshScopeOmitField
+			curTime = curTime.Add(61 * time.Second)
+			got, err := mgr.Access(context.Background())
+			if err != nil {
+				t.Fatalf("Access after omitted scope: %v", err)
+			}
+			if !slices.Equal(got.Scopes, scopes) {
+				t.Fatalf("scopes = %v, want prior %v", got.Scopes, scopes)
+			}
+		})
+	}
+}
+
+func TestCloudflareRefreshEmptyScopeRefusesAndLeavesSession(t *testing.T) {
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+	for _, path := range []string{"persistent", "local"} {
+		t.Run(path, func(t *testing.T) {
+			rewrite := refreshScopeAsIssued
+			fake, srv := newRefreshScopeServer(t, &rewrite)
+			curTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+			nowFn := func() time.Time { return curTime }
+			client := newTestClient(t, srv.URL, "client-scope-empty-"+path)
+			client.now = nowFn
+			mem := credtest.NewMemory()
+			var store credstore.Store = mem
+			if path == "local" {
+				store = credstore.None()
+			}
+			mgr, err := NewManager(client, store, t.TempDir())
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			mgr.now = nowFn
+			loginThroughFake(t, mgr, fake, "client-scope-empty-"+path, "g-empty", scopes, 60)
+
+			var beforeRaw string
+			if path == "persistent" {
+				beforeRaw, err = mem.Get(sessionKey)
+				if err != nil || beforeRaw == "" {
+					t.Fatalf("read saved session: %v", err)
+				}
+			}
+			before, err := mgr.Inspect(context.Background())
+			if err != nil || !slices.Equal(before.Scopes, scopes) {
+				t.Fatalf("Inspect before: %+v err=%v", before, err)
+			}
+
+			rewrite = refreshScopeEmptyString
+			curTime = curTime.Add(61 * time.Second)
+			_, err = mgr.Access(context.Background())
+			if !errors.Is(err, ErrMissingRequiredScope) {
+				t.Fatalf("Access err = %v, want ErrMissingRequiredScope", err)
+			}
+
+			after, err := mgr.Inspect(context.Background())
+			if err != nil || !slices.Equal(after.Scopes, scopes) || after.ExpiresAt != before.ExpiresAt {
+				t.Fatalf("session changed after refusal: before=%+v after=%+v err=%v", before, after, err)
+			}
+			if path == "persistent" {
+				afterRaw, getErr := mem.Get(sessionKey)
+				if getErr != nil || afterRaw != beforeRaw {
+					t.Fatalf("stored session changed: before=%q after=%q err=%v", beforeRaw, afterRaw, getErr)
+				}
+			}
+		})
+	}
+}

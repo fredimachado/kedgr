@@ -196,7 +196,7 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 	if err != nil {
 		return cloudflarePlan{}, fmt.Errorf("Cloudflare account discovery failed: %w", err) //nolint:staticcheck // Cloudflare is a proper name.
 	}
-	allZones, err := discoverAllCloudflareZones(ctx, client, accounts)
+	allZones, err := client.ZonesOfAccounts(ctx, accounts)
 	if err != nil {
 		return cloudflarePlan{}, fmt.Errorf("Cloudflare zone discovery failed: %w", err) //nolint:staticcheck // Cloudflare is a proper name.
 	}
@@ -477,18 +477,6 @@ func cloudflareIncompleteSessionMessage(err error) string {
 	default:
 		return "Cloudflare session renewal is unavailable; try again later or run kedgr cloudflare login."
 	}
-}
-
-func discoverAllCloudflareZones(ctx context.Context, client *cloudflare.Client, accounts []cloudflare.Account) ([]cloudflare.AccountZone, error) {
-	var all []cloudflare.AccountZone
-	for _, a := range accounts {
-		zones, err := client.AccountZones(ctx, a.ID)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, zones...)
-	}
-	return all, nil
 }
 
 func resolveCloudflareAccountAndZones(discovery cloudflare.Discovery, fixedAccountID string, dnsEnabled bool, hosts []string) (cloudflare.Account, []string, error) {
