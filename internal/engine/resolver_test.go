@@ -35,3 +35,44 @@ func TestAResolverKeepsAFailedLookup(t *testing.T) {
 		t.Errorf("%d hellos, want 1", n)
 	}
 }
+
+// A Resolver keeps the failure of a read its lookups share: each lookup that needs the node list or the agent's node ID
+// gets the first read's error, never an unknown node or an empty list. The next request's Resolver reads again.
+func TestAResolverKeepsAFailedSharedRead(t *testing.T) {
+	for _, path := range []string{"/v1.44/nodes", "/v1.44/info"} {
+		t.Run(path, func(t *testing.T) {
+			d := appsCluster()
+			answer := d.bodies[path]
+			delete(d.bodies, path)
+			hs := d.engine().Hosts()
+			r := hs.Resolver()
+			_, first := r.ServerOf(t.Context(), "n2")
+			var status *StatusError
+			if !errors.As(first, &status) {
+				t.Fatalf("ServerOf: %v, want the failed read", first)
+			}
+			_, again := r.ServerOf(t.Context(), "n3")
+			_, host := r.Host(t.Context(), "api2")
+			names, list := r.Names(t.Context())
+			for what, err := range map[string]error{"second ServerOf": again, "Host": host, "Names": list} {
+				if err != first {
+					t.Errorf("%s: %v, want the first read's error", what, err)
+				}
+			}
+			if names != nil {
+				t.Errorf("names %v, want none", names)
+			}
+			if n := d.asked(path); n != 1 {
+				t.Errorf("%d reads of %s, want 1", n, path)
+			}
+
+			d.bodies[path] = answer
+			if server, err := hs.Resolver().ServerOf(t.Context(), "n2"); err != nil || server != "api2" {
+				t.Errorf("next request: %q, %v; want api2", server, err)
+			}
+			if n := d.asked(path); n != 2 {
+				t.Errorf("%d reads of %s after the next request, want 2", n, path)
+			}
+		})
+	}
+}

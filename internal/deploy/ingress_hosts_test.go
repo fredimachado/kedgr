@@ -321,6 +321,47 @@ func TestIngressStatusSharesStalledServerLookup(t *testing.T) {
 	})
 }
 
+// A manager that stalls on its node list costs the whole request one timeout, however many replicas run on other servers.
+// The agent's own replica needs no node list and still counts. The next request lists the nodes again.
+func TestIngressStatusSharesStalledNodeList(t *testing.T) {
+	s := openStore(t)
+	cluster := seedConnector(t, s, connectorUnit{"connector", 5, []engine.ServiceTask{
+		connectorTask(0, "b1", 1, "n2"), connectorTask(0, "b2", 2, "n2"), connectorTask(0, "b3", 3, "n2"), connectorTask(0, "b4", 4, "n2"),
+		connectorTask(0, "a1", 5, "n1"),
+	}})
+	synctest.Test(t, func(t *testing.T) {
+		b := &healthPipeNode{health: map[string]string{"c-b1": "healthy", "c-b2": "healthy", "c-b3": "healthy", "c-b4": "healthy"}}
+		c := connectorController(t, s, cluster, &countingAgentHost{health: map[string]string{"c-a1": "healthy"}}, b)
+		read := func(what string, running int, problems []string, lists int, took time.Duration) {
+			t.Helper()
+			start := time.Now()
+			status, err := c.IngressStatus(t.Context())
+			if err != nil {
+				t.Fatalf("%s: %v", what, err)
+			}
+			if got := time.Since(start); got != took {
+				t.Errorf("%s took %v, want %v", what, got, took)
+			}
+			if got := cluster.listed(); got != lists {
+				t.Errorf("%s: %d node lists so far, want %d", what, got, lists)
+			}
+			if want := []RoleStatus{{Role: "connector", Service: connectorService(0), Running: running, Desired: 5}}; !slices.Equal(status.Connector, want) {
+				t.Errorf("%s: connector %+v, want %+v", what, status.Connector, want)
+			}
+			if !slices.Equal(status.Problems, problems) {
+				t.Errorf("%s: problems %q, want %q", what, status.Problems, problems)
+			}
+		}
+		cluster.failNodes = func() error {
+			<-time.After(5 * time.Second) // the engine client's limit for one manager read
+			return context.DeadlineExceeded
+		}
+		read("stalled", 1, []string{uncheckedConnector("connector")}, 1, 5*time.Second)
+		cluster.failNodes = nil
+		read("recovered", 5, nil, 2, 0)
+	})
+}
+
 // A canceled request has no replica count: the health reads it cut short prove nothing.
 func TestServiceReplicasStopsWithItsRequest(t *testing.T) {
 	s := openStore(t)
