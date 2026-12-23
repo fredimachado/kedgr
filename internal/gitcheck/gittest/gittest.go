@@ -15,14 +15,28 @@ import (
 // and exit.
 func ReplaceHeadLookup(t testing.TB, lookup string) {
 	t.Helper()
+	// HEAD is the sixth argument of: git -C DIR rev-parse --verify --quiet HEAD.
+	replace(t, "6", "HEAD", lookup)
+}
+
+// ReplaceIgnoreLookup is ReplaceHeadLookup for the question whether git ignores a file. On Windows the replaced git cannot
+// run every command of a comparison with HEAD, because cmd.exe reads some of their arguments itself.
+func ReplaceIgnoreLookup(t testing.TB, lookup string) {
+	t.Helper()
+	// check-ignore is the third argument of: git -C DIR check-ignore --quiet -- FILE.
+	replace(t, "3", "check-ignore", lookup)
+}
+
+// replace runs lookup for the git commands whose argument at position is word.
+func replace(t testing.TB, position, word, lookup string) {
+	t.Helper()
 	git, err := exec.LookPath("git")
 	if err != nil {
 		t.Skip("git is not installed")
 	}
-	// HEAD is the sixth argument of: git -C DIR rev-parse --verify --quiet HEAD.
-	name, script := "git", "#!/bin/sh\nif [ \"$6\" != HEAD ]; then exec \""+git+"\" \"$@\"; fi\n"+lookup+"\n"
+	name, script := "git", "#!/bin/sh\nif [ \"$"+position+"\" != "+word+" ]; then exec \""+git+"\" \"$@\"; fi\n"+lookup+"\n"
 	if runtime.GOOS == "windows" {
-		name, script = "git.cmd", "@echo off\r\nif \"%6\"==\"HEAD\" goto lookup\r\n\""+git+"\" %*\r\nexit\r\n:lookup\r\n"+strings.ReplaceAll(lookup, "\n", "\r\n")+"\r\n"
+		name, script = "git.cmd", "@echo off\r\nif \"%"+position+"\"==\""+word+"\" goto lookup\r\n\""+git+"\" %*\r\nexit\r\n:lookup\r\n"+strings.ReplaceAll(lookup, "\n", "\r\n")+"\r\n"
 	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {

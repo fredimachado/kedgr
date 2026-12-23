@@ -289,7 +289,31 @@ func TestFailedHeadLookupIsAnError(t *testing.T) {
 	}
 }
 
-func TestCancelledHeadLookupIsAnError(t *testing.T) {
+func TestCancelledLookupIsAnError(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		replace    func(testing.TB, string)
+		run        func(ctx context.Context, git, dir string) error
+	}{
+		{"HEAD", "git HEAD lookup failed ", gittest.ReplaceHeadLookup, func(ctx context.Context, _, dir string) error {
+			co, err := Inspect(ctx, dir, nil)
+			if !reflect.DeepEqual(co, Checkout{}) {
+				t.Errorf("Inspect: %+v", co)
+			}
+			return err
+		}},
+		{"ignored", "git ignore lookup failed ", gittest.ReplaceIgnoreLookup, func(ctx context.Context, git, dir string) error {
+			_, err := ignoredFile(ctx, git, dir, "kedgr.prod.yml")
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { cancelLookup(t, tc.want, tc.replace, tc.run) })
+	}
+}
+
+// cancelLookup ends the context of run while the replaced git command is running, and requires an error that says so.
+func cancelLookup(t *testing.T, want string, replace func(testing.TB, string), run func(ctx context.Context, git, dir string) error) {
+	t.Helper()
 	dir := newRepo(t)
 	write(t, dir, "kedgr.yml", "project: demo\n")
 	commit(t, dir)
@@ -302,7 +326,11 @@ func TestCancelledHeadLookupIsAnError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gittest.ReplaceHeadLookup(t, fmt.Sprintf("\"%s\" \"-test.run=^TestCheckoutFilterHelper$\" -- %s >%s 2>&1\nexit 1", exe, listener.Addr(), os.DevNull))
+	replace(t, fmt.Sprintf("\"%s\" \"-test.run=^TestCheckoutFilterHelper$\" -- %s >%s 2>&1\nexit 1", exe, listener.Addr(), os.DevNull))
+	git, err := findGit()
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	accepted := make(chan error, 1)
@@ -315,9 +343,8 @@ func TestCancelledHeadLookupIsAnError(t *testing.T) {
 		}
 		accepted <- err
 	}()
-	co, err := Inspect(ctx, dir, nil)
-	if !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), "git HEAD lookup failed ") || !reflect.DeepEqual(co, Checkout{}) {
-		t.Errorf("Inspect: %+v, error %v", co, err)
+	if err := run(ctx, git, dir); !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("error %v, want %q and the cancellation", err, want)
 	}
 	listener.Close()
 	if err := <-accepted; err != nil {
@@ -373,6 +400,59 @@ func TestIgnoredFilesDoNotCount(t *testing.T) {
 	co := inspect(t, dir, "kedgr.yml", "kedgr.prod.yml")
 	if len(co.Changed) != 0 {
 		t.Fatalf("ignored overlay reported: %v", co.Changed)
+	}
+}
+
+func TestCapturedIgnoredFilesCountOnlyWhenTracked(t *testing.T) {
+	const overlay = "env: {}\n"
+	for _, tc := range []struct {
+		name, ignore, content string
+		stage, commit         bool
+		want                  []string
+	}{
+		{name: "ignored", ignore: "kedgr.prod.yml\n", content: overlay},
+		{name: "in an ignored directory", ignore: "deploy/\n", content: overlay},
+		{name: "untracked", ignore: "other\n", content: overlay, want: []string{"kedgr.prod.yml"}},
+		{name: "ignored and staged", ignore: "kedgr.prod.yml\n", content: overlay, stage: true, want: []string{"kedgr.prod.yml"}},
+		{name: "ignored, in HEAD and edited", ignore: "kedgr.prod.yml\n", content: overlay + "# edit\n", stage: true, commit: true, want: []string{"kedgr.prod.yml"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newRepo(t)
+			dir := filepath.Join(root, "deploy")
+			write(t, root, ".gitignore", tc.ignore)
+			head := commit(t, root)
+			write(t, dir, "kedgr.prod.yml", overlay)
+			if tc.stage {
+				gitIn(t, dir, "add", "-f", "kedgr.prod.yml")
+			}
+			if tc.commit {
+				head = commit(t, root)
+			}
+			changed, err := CompareCaptured(context.Background(), dir, head, []CapturedFile{{Path: "kedgr.prod.yml", Present: true, Bytes: []byte(tc.content)}})
+			if err != nil || !reflect.DeepEqual(changed, tc.want) {
+				t.Errorf("changed %v, error %v, want %v", changed, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCapturedFileOfASubmoduleCounts(t *testing.T) {
+	dir := newRepo(t)
+	write(t, dir, "kedgr.yml", "project: demo\n")
+	head := commit(t, dir)
+	// Git does not say whether a file of a submodule is ignored: check-ignore ends with status 128.
+	gitIn(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+head+",module")
+	write(t, dir, "module/compose.yaml", "services: {}\n")
+	changed, err := CompareCaptured(context.Background(), dir, head, []CapturedFile{{Path: "module/compose.yaml", Present: true, Bytes: []byte("services: {}\n")}})
+	if err != nil || !reflect.DeepEqual(changed, []string{"module/compose.yaml"}) {
+		t.Errorf("changed %v, error %v, want the file of the submodule", changed, err)
+	}
+}
+
+func TestIgnoreLookupThatDoesNotRunIsAnError(t *testing.T) {
+	dir := newRepo(t)
+	if _, err := ignoredFile(context.Background(), filepath.Join(dir, "no-git"), dir, "kedgr.yml"); err == nil || !strings.HasPrefix(err.Error(), "git ignore lookup failed ") {
+		t.Errorf("without git: error %v", err)
 	}
 }
 

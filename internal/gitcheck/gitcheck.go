@@ -177,6 +177,27 @@ func headCommit(ctx context.Context, git, dir string) (string, error) {
 	return "", fmt.Errorf("git HEAD lookup failed (git rev-parse --verify HEAD): %w", err)
 }
 
+// ignoredFile reports whether git ignores name, a path from the repository's root. Git doesn't ignore a file that is in the
+// index. check-ignore refuses --literal-pathspecs, but it matches the ignore rules with the path as written. It only looks up
+// the index with name as a pattern, so a name with a wildcard can at worst be reported as not ignored. Git gives no answer for
+// a file in a submodule or below a linked folder, and only a clear answer makes a file ignored.
+func ignoredFile(ctx context.Context, git, root, name string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	defer cancel()
+	_, _, err := run(ctx, git, root, "check-ignore", "--quiet", "--", name)
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return true, nil
+	case ctx.Err() != nil:
+		// As in headCommit, a killed process also ends with status 1 on Windows.
+		err = ctx.Err()
+	case errors.As(err, &exit):
+		return false, nil
+	}
+	return false, fmt.Errorf("git ignore lookup failed (git check-ignore %q): %w", name, err)
+}
+
 // CapturedFile is one input as read by the caller. Absent optional files have Present false.
 type CapturedFile struct {
 	Path    string
@@ -186,7 +207,8 @@ type CapturedFile struct {
 
 var errJobDrain = errors.New("checkout process cleanup could not be confirmed")
 
-// CompareCaptured reports inputs whose captured contents do not match the given HEAD tree.
+// CompareCaptured reports inputs whose captured contents do not match the given HEAD tree. An ignored file that is neither in
+// the tree nor in the index is not reported.
 func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile) (changed []string, err error) {
 	git, err := findGit()
 	if err != nil {
@@ -265,7 +287,13 @@ func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile
 		}
 		if entry == "" {
 			if f.Present {
-				changed = append(changed, name)
+				ignored, err := ignoredFile(ctx, git, root, rootName)
+				if err != nil {
+					return nil, err
+				}
+				if !ignored {
+					changed = append(changed, name)
+				}
 			}
 			continue
 		}
