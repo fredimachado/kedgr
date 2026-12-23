@@ -624,6 +624,22 @@ func TestDestroyDeletesACleanTunnel(t *testing.T) {
 	}
 }
 
+func TestDestroyDeletesTheTunnelAfterARecordFailedAndWasRetried(t *testing.T) {
+	f := newDestroyFixture(t, false)
+	m := withIngress(t, removeApps("api.example.com", "b.example.com", "c.example.com"))
+	f.failedPublish("dns-down", http.MethodPost, m)
+	if op := f.deploy("retry", "api", apiFirst, m); op.State != "succeeded" {
+		t.Fatalf("retry %s: %s", op.State, op.Err)
+	}
+	op := f.destroy("tunnel", func(r *Request) { r.Tunnel = true })
+	if op.State != "succeeded" {
+		t.Fatalf("destroy %s: %s", op.State, op.Err)
+	}
+	if f.tunnel() != nil {
+		t.Fatalf("the tunnel is still there: %v", steps(t, f.store, op.ID))
+	}
+}
+
 func TestDestroyKeepsATunnelThatIsNotClean(t *testing.T) {
 	cases := []struct {
 		name   string

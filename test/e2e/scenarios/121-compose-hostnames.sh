@@ -455,6 +455,11 @@ beta_name="$repair_host"
 manifest 1 | write_manifest || die 'restore beta hostname'
 out=$(adm ingress apply --dry-run --manifest-dir "$MAN" --json) || die 'preview ingress apply with alpha back' "$out"
 jq -e '.ingress | has("notes") | not' <<<"$out" >/dev/null || die 'preview skips no app' "$out"
+# The rule is written and its record fails. The rule stays Kedgr's, so removing beta deletes it in step 10.
+curl_local -fsS -X POST -H 'Content-Type: application/json' -d '{"method":"POST","prefix":"/zones/","status":503}' "http://$addr/_fake/fail" >/dev/null || die 'inject DNS create failure'
+if out=$(adm ingress apply --manifest-dir "$MAN" 2>&1); then die 'a failed DNS create must fail ingress apply' "$out"; fi
+expect_contains 'failed DNS create reports the publish failure' "$out" 'ingress publish failed'
+curl_local -fsS -X DELETE "http://$addr/_fake/fail" >/dev/null || die 'clear DNS create failure'
 out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply ingress with alpha back' "$out"
 expect_not_contains 'apply skips no app' "$out" 'is skipped'
 expect_published "$alpha_host" "http://$alpha_project-web-1:80"

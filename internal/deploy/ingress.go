@@ -457,9 +457,11 @@ func (s *ingressSync) dnsRemoval(ctx context.Context, row state.IngressRoute) (d
 }
 
 // apply writes the work of a plan. It prepares the Access objects of protected hostnames first, then writes the tunnel
-// configuration, with every guard in place, when it changed, then the DNS records and recorded routes of the wanted
-// hostnames, then the removals, and last the Access cleanup, so an application goes only after its rule and record are
-// settled. It writes nothing when the plan has conflicts, and no route or record when Access preparation fails.
+// configuration, with every guard in place, when it changed, then the DNS records of the wanted hostnames, then the
+// removals, and last the Access cleanup, so an application goes only after its rule and record are settled. It writes
+// nothing when the plan has conflicts, and no route or record when Access preparation fails. What a write made Kedgr's
+// is stored before the next write that can fail: a later run would take an unrecorded rule for somebody else's, and an
+// unrecorded adopted record for Kedgr's own.
 func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
 	plan, steps := work.Plan, work.DNS
 	if len(plan.Conflicts) > 0 {
@@ -472,16 +474,37 @@ func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
 	if err != nil {
 		return err
 	}
+	previous, err := s.c.Store.IngressRoutes(ctx, "")
+	if err != nil {
+		return errIngressState
+	}
+	before := map[string]state.IngressRoute{}
+	for _, r := range previous {
+		before[r.Hostname] = r
+	}
+	routeActions := map[string]string{}
+	for _, ch := range plan.Changes {
+		routeActions[ch.Hostname] = ch.Route
+	}
 	if err = s.putRoutes(ctx, cfg); err != nil {
 		return err
+	}
+	for _, st := range steps {
+		action := routeActions[st.Want.Hostname]
+		if st.remove || action != "add" && action != "change" {
+			continue
+		}
+		if err := s.storeRoute(ctx, before[st.Want.Hostname], action, st, false); err != nil {
+			return err
+		}
 	}
 	target := cloudflare.TunnelTarget(s.st.TunnelID)
 	for i := range steps {
 		st := &steps[i]
-		if st.remove || st.Action == "" || st.Action == "keep" {
+		if st.remove {
 			continue
 		}
-		if target == "" {
+		if target == "" && st.Action != "" && st.Action != "keep" {
 			return errIngressPublish
 		}
 		switch st.Action {
@@ -504,37 +527,8 @@ func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
 				return errIngressPublish
 			}
 		}
-	}
-	previous, err := s.c.Store.IngressRoutes(ctx, "")
-	if err != nil {
-		return errIngressState
-	}
-	before := map[string]state.IngressRoute{}
-	for _, r := range previous {
-		before[r.Hostname] = r
-	}
-	routeActions := map[string]string{}
-	for _, ch := range plan.Changes {
-		routeActions[ch.Hostname] = ch.Route
-	}
-	for _, st := range steps {
-		if st.remove {
-			continue
-		}
-		route := state.IngressRoute{Hostname: st.Want.Hostname, App: st.Want.App, Role: st.Want.Role, Service: st.Want.Service}
-		if st.Action != "" {
-			route.ZoneID = st.Zone.ID
-		}
-		if st.Record != nil {
-			route.DNSRecordID = st.Record.ID
-		}
-		action := routeActions[st.Want.Hostname]
-		if action == "change" && guardOnly(s.base, st.Want) {
-			action = "keep"
-		}
-		route.RouteCreated, route.DNSCreated, route.DNSPriorComment = ownership(before[st.Want.Hostname], action, st)
-		if err := s.c.Store.SetIngressRoute(ctx, s.opID, route); err != nil {
-			return errIngressState
+		if err := s.storeRoute(ctx, before[st.Want.Hostname], routeActions[st.Want.Hostname], *st, true); err != nil {
+			return err
 		}
 	}
 	for _, st := range steps {
@@ -562,6 +556,31 @@ func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
 		return err
 	}
 	return s.finishAccess(ctx, work.Access)
+}
+
+// storeRoute records the route of one wanted hostname. before is the row of an earlier run, if any; action is what the
+// plan does to the rule. Until the hostname's DNS step is done, its row keeps the DNS fields of before.
+func (s *ingressSync) storeRoute(ctx context.Context, before state.IngressRoute, action string, st dnsStep, dnsDone bool) error {
+	if action == "change" && guardOnly(s.base, st.Want) {
+		action = "keep"
+	}
+	routeCreated, dnsCreated, prior := ownership(before, action, st)
+	route := before
+	route.Hostname, route.App, route.Role, route.Service = st.Want.Hostname, st.Want.App, st.Want.Role, st.Want.Service
+	route.RouteCreated = routeCreated
+	if dnsDone {
+		route.ZoneID, route.DNSRecordID, route.DNSCreated, route.DNSPriorComment = "", "", dnsCreated, prior
+		if st.Action != "" {
+			route.ZoneID = st.Zone.ID
+		}
+		if st.Record != nil {
+			route.DNSRecordID = st.Record.ID
+		}
+	}
+	if err := s.c.Store.SetIngressRoute(ctx, s.opID, route); err != nil {
+		return errIngressState
+	}
+	return nil
 }
 
 // ownership decides what Kedgr created for one wanted hostname: the rule, the record, and the comment the record had

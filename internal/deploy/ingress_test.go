@@ -322,6 +322,16 @@ func (f *ingressFixture) tunnelConfig(id string) cloudflare.TunnelConfig {
 	return cfg
 }
 
+// routes returns the stored routes of app, or of every app when app is empty.
+func (f *ingressFixture) routes(app string) []state.IngressRoute {
+	f.t.Helper()
+	routes, err := f.store.IngressRoutes(context.Background(), app)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return routes
+}
+
 // connectorMissing reports whether the connector service is absent from the engine.
 func (f *ingressFixture) connectorMissing() bool {
 	_, err := f.docker.InspectService(context.Background(), "demo-test-ingress-connector")

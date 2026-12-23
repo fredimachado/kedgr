@@ -3,12 +3,14 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
 
 	"kedgr/internal/api"
 	"kedgr/internal/cloudflare"
+	"kedgr/internal/manifest"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
@@ -348,6 +350,165 @@ func TestIngressApplyStillRemovesRoutesOfAnAppWithNoRelease(t *testing.T) {
 	}
 	if got := describeRules(f.tunnelConfig(tunnelID)); !reflect.DeepEqual(got, []string{"||http_status:404"}) {
 		t.Fatalf("rules %v", got)
+	}
+}
+
+// failedPublish deploys api with m while every Cloudflare request of method to a zone fails, then lifts the fault.
+func (f *ingressFixture) failedPublish(requestID, method string, m manifest.Manifest) {
+	f.t.Helper()
+	f.cf.FailRequests(method, "/zones/", http.StatusInternalServerError)
+	if op := f.deploy(requestID, "api", apiFirst, m); op.State != "failed" || op.Err != errIngressPublish.Text() {
+		f.t.Fatalf("deploy with failing DNS writes %s: %s", op.State, op.Err)
+	}
+	f.cf.ClearFailures()
+}
+
+func TestARuleWhoseRecordFailedStaysKedgrsToRemove(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		retry bool
+	}{{"after a retry", true}, {"without a retry", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIngressFixture(t)
+			m := ingressManifest(t, "")
+			f.applyIngress("apply", m)
+			tunnelID := f.tunnel().ID
+			f.failedPublish("dns-down", http.MethodPost, m)
+			if got := describeRules(f.tunnelConfig(tunnelID)); !reflect.DeepEqual(got, []string{"api.example.com||" + apiTarget, "||http_status:404"}) {
+				t.Fatalf("rules after the failed record %v", got)
+			}
+			if tc.retry {
+				if op := f.deploy("retry", "api", apiFirst, m); op.State != "succeeded" {
+					t.Fatalf("retry %s: %s", op.State, op.Err)
+				}
+				if records := f.cf.Records(f.zone); len(records) != 1 || records[0].Comment != cloudflare.RecordComment(ingressID) {
+					t.Fatalf("the retry must create the record: %+v", records)
+				}
+			} else if st, err := f.ctrl.IngressStatus(context.Background()); err != nil || len(st.Routes) != 1 || st.Routes[0].DNS != "missing" {
+				t.Fatalf("status must show the route without its record: %+v %v", st.Routes, err)
+			}
+			if op := f.deploy("drop", "api", apiSecond, withIngress(t, apiApps(webRole(), ""))); op.State != "succeeded" {
+				t.Fatalf("drop %s: %s", op.State, op.Err)
+			}
+			if got := describeRules(f.tunnelConfig(tunnelID)); !reflect.DeepEqual(got, []string{"||http_status:404"}) {
+				t.Fatalf("Kedgr's rule survived the removal of its hostname: %v", got)
+			}
+			if records, routes := f.cf.Records(f.zone), f.routes(""); len(records) != 0 || len(routes) != 0 {
+				t.Fatalf("records %+v, routes %+v", records, routes)
+			}
+		})
+	}
+}
+
+func TestAComposeRuleWhoseRecordFailedStaysKedgrsToRemove(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		retry bool
+	}{{"after a retry", true}, {"without a retry", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newComposePublish(t, false, webHostname)
+			p.seedIngress(true)
+			p.cf.FailRequests(http.MethodPost, "/zones/", http.StatusInternalServerError)
+			if op := p.deploy("dns-down"); op.State != "failed" || op.Err != errIngressPublish.Text() {
+				t.Fatalf("deploy with failing DNS writes %s: %s", op.State, op.Err)
+			}
+			p.cf.ClearFailures()
+			p.published(publishHost + "|http://" + defaultWeb + ":80")
+			if tc.retry {
+				if op := p.deploy("retry"); op.State != "succeeded" {
+					t.Fatalf("retry %s: %s", op.State, op.Err)
+				}
+				p.managedRecord(publishHost)
+			}
+			p.withHosts()
+			if op := p.deploy("drop"); op.State != "succeeded" {
+				t.Fatalf("drop %s: %s", op.State, op.Err)
+			}
+			p.published()
+			if records, routes := p.cf.Records(p.zone), p.routes(""); len(records) != 0 || len(routes) != 0 {
+				t.Fatalf("records %+v, routes %+v", records, routes)
+			}
+		})
+	}
+}
+
+func TestAnAdoptedRecordIsReleasedAfterALaterRecordFailed(t *testing.T) {
+	f := newIngressFixture(t)
+	m := withIngress(t, apiApps(webRole("api.example.com", "b.example.com"), ""))
+	f.applyIngress("apply", m)
+	recordID := f.cf.AddRecord(f.zone, cloudflare.DNSRecord{Type: "CNAME", Name: "api.example.com", Content: cloudflare.TunnelTarget(f.tunnel().ID), Proxied: true, Comment: teamComment})
+	// api.example.com is adopted with a PUT, then the POST for b.example.com fails.
+	f.failedPublish("dns-down", http.MethodPost, m)
+	if records := f.cf.Records(f.zone); len(records) != 1 || records[0].Comment != cloudflare.RecordComment(ingressID) {
+		t.Fatalf("the first record must be adopted before the second fails: %+v", records)
+	}
+	if op := f.deploy("retry", "api", apiFirst, m); op.State != "succeeded" {
+		t.Fatalf("retry %s: %s", op.State, op.Err)
+	}
+	removeAppRoutes(t, f, "api")
+	if records := f.cf.Records(f.zone); len(records) != 1 || records[0].ID != recordID || records[0].Comment != teamComment {
+		t.Fatalf("the adopted record must stay with its old comment: %+v", records)
+	}
+}
+
+func TestAChangedRuleKeepsItsAdoptedRecordWhenAnotherRecordFails(t *testing.T) {
+	f, _, recordID := adoptedFixture(t)
+	// The port moves api.example.com's rule. The record of a.example.com, which comes first, then fails.
+	role := strings.Replace(webRole("a.example.com", "api.example.com"), "8080", "8081", 1)
+	m := withIngress(t, apiApps(role, ""))
+	f.failedPublish("dns-down", http.MethodPost, m)
+	if op := f.deploy("retry", "api", apiFirst, m); op.State != "succeeded" {
+		t.Fatalf("retry %s: %s", op.State, op.Err)
+	}
+	removeAppRoutes(t, f, "api")
+	if records := f.cf.Records(f.zone); len(records) != 1 || records[0].ID != recordID || records[0].Comment != teamComment {
+		t.Fatalf("the adopted record must stay with its old comment: %+v", records)
+	}
+}
+
+func TestAFailedTunnelConfigurationWriteStoresNoRoute(t *testing.T) {
+	f, _, _ := adoptedFixture(t)
+	before := f.routes("")
+	f.cf.FailRequests(http.MethodPut, "/accounts/", http.StatusInternalServerError)
+	role := strings.Replace(webRole("a.example.com", "api.example.com"), "8080", "8081", 1)
+	if op := f.deploy("config-down", "api", apiFirst, withIngress(t, apiApps(role, ""))); op.State != "failed" || op.Err != errIngressPublish.Text() {
+		t.Fatalf("deploy %s: %s", op.State, op.Err)
+	}
+	if after := f.routes(""); !reflect.DeepEqual(after, before) {
+		t.Fatalf("routes %+v, want them as they were: %+v", after, before)
+	}
+}
+
+func TestATakenOverRuleNamesItsNewAppWhenItsRecordFails(t *testing.T) {
+	f := newIngressFixture(t)
+	m := ingressManifest(t, "")
+	f.applyIngress("apply", m)
+	if op := f.deploy("deploy", "api", apiFirst, m); op.State != "succeeded" {
+		t.Fatalf("deploy %s: %s", op.State, op.Err)
+	}
+	// The record was edited to point elsewhere, so the takeover has to write it.
+	record := f.cf.Records(f.zone)[0]
+	record.Content = "elsewhere.example.net"
+	if _, err := f.api.UpdateDNSRecord(context.Background(), f.zone, record.ID, record); err != nil {
+		t.Fatal(err)
+	}
+	both := withIngress(t, `"apps":{"api":{"kind":"image","image":"ghcr.io/acme/api","roles":{"web":`+webRole()+`}},"admin":{"kind":"image","image":"ghcr.io/acme/admin","roles":{"web":`+webRole("api.example.com")+`}}}`)
+	f.cf.FailRequests(http.MethodPut, "/zones/", http.StatusInternalServerError)
+	if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "takeover", App: "admin", Version: apiFirst, Manifest: both, ReplaceExisting: true}}); op.State != "failed" || op.Err != errIngressPublish.Text() {
+		t.Fatalf("takeover %s: %s", op.State, op.Err)
+	}
+	f.cf.ClearFailures()
+	want := state.IngressRoute{Hostname: "api.example.com", App: "admin", Role: "web", Service: "http://demo-test-admin-web:8080", ZoneID: f.zone, DNSRecordID: record.ID, RouteCreated: true, DNSCreated: true}
+	if routes := f.routes(""); !reflect.DeepEqual(routes, []state.IngressRoute{want}) {
+		t.Fatalf("routes %+v, want %+v", routes, want)
+	}
+	// The next run needs no takeover: the rule is the app's own and only the record is left to write.
+	plan, err := f.ctrl.Plan(context.Background(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{App: "admin", Version: apiFirst, Manifest: both, DryRun: true}})
+	if err != nil || plan.Ingress == nil || len(plan.Blockers) != 0 {
+		t.Fatalf("plan %+v %v", plan, err)
+	}
+	if ch := plan.Ingress.Changes; len(ch) != 1 || ch[0].App != "admin" || ch[0].Route != "keep" || ch[0].DNS != "change" {
+		t.Fatalf("changes %+v", ch)
 	}
 }
 
