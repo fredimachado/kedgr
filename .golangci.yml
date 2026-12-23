@@ -67,6 +67,9 @@ linters:
         - pattern: '^runtime\.MemStats\.TotalAlloc$'
           pkg: '^runtime$'
           msg: TotalAlloc counts the whole process; bound allocations with testalloc.Bytes.
+        - pattern: '^monitor\.RepanicRuntimeErrorsForTest$'
+          pkg: '^kedgr/internal/monitor$'
+          msg: RepanicRuntimeErrorsForTest lets a failing check stop the process; only tests may call it.
     funlen:
       lines: 580
       statements: -1
@@ -91,6 +94,9 @@ linters:
       - linters: [forbidigo]
         text: 'bound allocations with testalloc\.Bytes\.'
         path-except: '_test\.go$'
+      - linters: [forbidigo]
+        text: 'RepanicRuntimeErrorsForTest lets a failing check stop the process; only tests may call it\.'
+        path: '_test\.go$'
       - linters: [errcheck]
         path: '_test\.go$'
       - linters: [errcheck]

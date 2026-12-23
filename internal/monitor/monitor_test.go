@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -986,6 +987,37 @@ func TestPanickingCheckReportsUnknown(t *testing.T) {
 		t.Fatalf("panic not reported as unknown: %+v", got)
 	}
 	expectMessages(t, r.notifier.messages())
+}
+
+// A runtime.Error leaves execute only when a test asks for it, and an ordinary panic never does. The fault here is an index
+// out of range, which the runtime raises without a hardware exception.
+func TestRuntimeErrorsInACheck(t *testing.T) {
+	fault := NewFunc("probe:fault", time.Second, 1, func(context.Context) Result {
+		var none []Result
+		return none[0]
+	})
+	broken := NewFunc("probe:broken", time.Second, 1, func(context.Context) Result { panic("broken check") })
+	run := func(c Check) (res Result, escaped any) {
+		defer func() { escaped = recover() }()
+		return (&Monitor{}).execute(context.Background(), c), nil
+	}
+	failed := Result{State: Unknown, Detail: "check failed"}
+	if res, escaped := run(fault); escaped != nil || !reflect.DeepEqual(res, failed) {
+		t.Fatalf("by default: result %+v, escaped %v", res, escaped)
+	}
+
+	defer RepanicRuntimeErrorsForTest(RepanicRuntimeErrorsForTest(true))
+	if _, escaped := run(fault); !isRuntimeError(escaped) {
+		t.Errorf("switched on: escaped %v, want the runtime error", escaped)
+	}
+	if res, escaped := run(broken); escaped != nil || !reflect.DeepEqual(res, failed) {
+		t.Errorf("an ordinary panic: result %+v, escaped %v", res, escaped)
+	}
+}
+
+func isRuntimeError(v any) bool {
+	_, ok := v.(runtime.Error)
+	return ok
 }
 
 func TestNilChecksKeepTheCurrentSet(t *testing.T) {

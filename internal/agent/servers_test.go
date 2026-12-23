@@ -62,6 +62,11 @@ type nodeDaemon struct {
 
 func (d nodeDaemon) NodeID(ctx context.Context) (string, error) { return d.node, boundedRead(ctx) }
 
+// PublishedPorts publishes nothing. The host checks read it from the agent's server whatever a test is about.
+func (d nodeDaemon) PublishedPorts(ctx context.Context) ([]engine.PublishedPort, error) {
+	return nil, boundedRead(ctx)
+}
+
 // ownedService is a service labelled as the environment id's, or as no environment's when id is empty.
 func ownedService(id scope.ID, serviceID string) engine.InventoryService {
 	labels := map[string]string{}
