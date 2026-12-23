@@ -385,6 +385,14 @@ var codesAfterLegacyFreeze = map[reason.Code]bool{
 	reason.CloudflareAccountConflict: true,
 }
 
+// actionableSinceLegacyFreeze names codes that live as categories in the frozen legacy
+// vocabulary, so old text-only rows may still hold their text as a category, while new
+// failures store the same wording as actionable advice. Remove an entry when the live
+// code no longer needs that exception from the base PublicMessage rule.
+var actionableSinceLegacyFreeze = map[reason.Code]bool{
+	reason.UnitRemovalFailed: true,
+}
+
 func TestCodesAfterLegacyFreezeStayOutOfLegacyVocabulary(t *testing.T) {
 	for code := range codesAfterLegacyFreeze {
 		r := reason.Fixed(code)

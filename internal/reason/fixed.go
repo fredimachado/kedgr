@@ -1108,7 +1108,7 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: SessionServiceExecOnly, text: "service is only for exec", kind: actionable, operationPrivate: true},
 	{code: SessionTimeoutRunOnly, text: "timeout is only for run", kind: actionable, operationPrivate: true},
 
-	{code: UnitRemovalFailed, text: "the release is applied, but a service left from a higher per_server could not be removed; deploy again", kind: category},
+	{code: UnitRemovalFailed, text: "the release is applied, but a service left from a higher per_server could not be removed; deploy again", advice: "deploy again", kind: actionable},
 
 	{code: OneOffContainersUnavailable, text: "one-off containers unavailable", kind: category, private: true},
 	{code: SecretRedactionUnavailable, text: "secret redaction unavailable", kind: category, private: true},

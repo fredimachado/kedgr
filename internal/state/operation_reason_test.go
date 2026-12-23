@@ -838,3 +838,79 @@ func TestResolveRecoveryPreservesTypedAndLegacyReasons(t *testing.T) {
 		}
 	})
 }
+
+// A text-only row from an older agent (NULL reason_meta) that stored the surplus-
+// removal wording as its error must still read as failed in the operation and in
+// history after the live code became actionable.
+func TestLegacyUnitRemovalFailedTextOnlyRowStillReadable(t *testing.T) {
+	unit := reason.Fixed(reason.UnitRemovalFailed)
+	if !unit.Actionable() {
+		t.Fatalf("live UnitRemovalFailed is not actionable")
+	}
+	s, _, _ := testStore(t)
+	ctx := t.Context()
+	op, _, err := s.Admit(ctx, Admission{RequestID: "legacy-unit-removal-text", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE operations SET state='failed', error=?, reason=?, reason_meta=NULL WHERE id=?`, unit.Text(), "", op.ID); err != nil {
+		t.Fatal(err)
+	}
+	read, err := s.Operation(ctx, op.ID)
+	if err != nil {
+		t.Fatalf("Operation rejected text-only unit-removal row: %v", err)
+	}
+	if read.State != "failed" || read.Err != unit.Text() || read.Reason != "" || !read.Public.IsZero() {
+		t.Fatalf("Operation = {state:%q err:%q reason:%q public:%+v}, want failed legacy text-only row", read.State, read.Err, read.Reason, read.Public)
+	}
+	history, err := s.DeployHistory(ctx, "web")
+	if err != nil {
+		t.Fatalf("DeployHistory rejected text-only unit-removal row: %v", err)
+	}
+	if len(history) != 1 || history[0].State != "failed" || history[0].Err != unit.Text() || history[0].Reason != "" || !history[0].Public.IsZero() {
+		t.Fatalf("DeployHistory = %+v, want one failed legacy text-only entry", history)
+	}
+}
+
+// Older agents stored UnitRemovalFailed as a category with the surplus-removal step
+// as the explanation and no advice field. That shape must keep decoding after the
+// code becomes actionable, so history can still read the failed operation.
+func TestOldUnitRemovalFailedCategoryWithStepStillDecodes(t *testing.T) {
+	unit := reason.Fixed(reason.UnitRemovalFailed)
+	step := reason.Fixed(reason.DeploySurplusRemoval)
+	meta := []byte(`{"version":1,"category_code":"deploy.unit_removal_failed","reason_code":"deploy.surplus_removal"}`)
+	got, err := decodeOperationReason(meta, unit.Text(), step.Text())
+	if err != nil {
+		t.Fatalf("decodeOperationReason rejected older unit-removal category with step explanation: %v", err)
+	}
+	if got.Category().Code() != reason.UnitRemovalFailed || got.Category().Text() != unit.Text() {
+		t.Fatalf("category = {code:%q text:%q}, want {%q, %q}", got.Category().Code(), got.Category().Text(), reason.UnitRemovalFailed, unit.Text())
+	}
+	if got.Reason().Code() != reason.DeploySurplusRemoval || got.Reason().Text() != step.Text() {
+		t.Fatalf("reason = {code:%q text:%q}, want {%q, %q}", got.Reason().Code(), got.Reason().Text(), reason.DeploySurplusRemoval, step.Text())
+	}
+
+	s, _, _ := testStore(t)
+	ctx := t.Context()
+	op, _, err := s.Admit(ctx, Admission{RequestID: "old-unit-removal", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE operations SET state='failed', error=?, reason=?, reason_meta=? WHERE id=?`, unit.Text(), step.Text(), meta, op.ID); err != nil {
+		t.Fatal(err)
+	}
+	read, err := s.Operation(ctx, op.ID)
+	if err != nil {
+		t.Fatalf("Operation rejected older unit-removal record: %v", err)
+	}
+	if read.State != "failed" || read.Err != unit.Text() || read.Reason != step.Text() || read.Public != got {
+		t.Fatalf("Operation = {state:%q err:%q reason:%q public:%+v}, want failed with decoded record", read.State, read.Err, read.Reason, read.Public)
+	}
+	history, err := s.DeployHistory(ctx, "web")
+	if err != nil {
+		t.Fatalf("DeployHistory rejected older unit-removal record: %v", err)
+	}
+	if len(history) != 1 || history[0].State != "failed" || history[0].Err != unit.Text() || history[0].Reason != step.Text() {
+		t.Fatalf("DeployHistory = %+v, want one failed entry with older category and step texts", history)
+	}
+}

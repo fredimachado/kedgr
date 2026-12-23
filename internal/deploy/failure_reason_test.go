@@ -606,7 +606,8 @@ func TestFailedDeployPhaseHasReason(t *testing.T) {
 // TestFixedActionableCodesMatchBasePublicMessage verifies systematically across every fixed
 // code in internal/reason that:
 //   - any non-operation-private actionable code satisfies the base 4671ff4c rule
-//     PublicMessage(text) && !publicFailureCategory(text), except codesAfterLegacyFreeze;
+//     PublicMessage(text) && !publicFailureCategory(text), except codesAfterLegacyFreeze
+//     and actionableSinceLegacyFreeze;
 //   - no category code satisfies PublicMessage(text) && !publicFailureCategory(text);
 //   - operation-private keep_version validation refusals (and KeepNotDeployed) do not replace
 //     DeployPreflightFailed / stepDeployVersion when resolveKeepVersion runs inside execute.
@@ -618,10 +619,16 @@ func TestFixedActionableCodesMatchBasePublicMessage(t *testing.T) {
 			r := reason.Fixed(code)
 			baseActionable := PublicMessage(r.Text()) && !publicFailureCategory(r.Text())
 			operationVisible := r.OperationCategoryText() == r.Text()
+			if actionableSinceLegacyFreeze[code] {
+				if !r.Actionable() || !operationVisible || baseActionable {
+					t.Errorf("actionableSinceLegacyFreeze entry %s (%q) is no longer needed: actionable=%v operation-visible=%v baseActionable=%v",
+						code, r.Text(), r.Actionable(), operationVisible, baseActionable)
+				}
+			}
 			if r.Actionable() {
 				if operationVisible {
 					opVisibleActionable++
-					if !baseActionable && !codesAfterLegacyFreeze[code] {
+					if !baseActionable && !codesAfterLegacyFreeze[code] && !actionableSinceLegacyFreeze[code] {
 						t.Errorf("fixed code %s (%q) is actionable and operation-visible, but failed PublicMessage && !publicFailureCategory at base", code, r.Text())
 					}
 				}
@@ -747,7 +754,18 @@ func TestFailedSurplusRemovalHasReason(t *testing.T) {
 	e.mu.Lock()
 	e.failDelete = map[string]error{"demo-test-api-web-2": errors.New("private deletion detail")}
 	e.mu.Unlock()
-	requireFailureReason(t, f.ctrl, f.deploy("probe", "api", "ghcr.io/acme/api@sha256:"+strings.Repeat("2", 64), fewer), errUnitRemove.Text())
+	got := f.deploy("probe", "api", "ghcr.io/acme/api@sha256:"+strings.Repeat("2", 64), fewer)
+	want := errUnitRemove.Text()
+	requireFailureReason(t, f.ctrl, got, want)
+	if got.Reason != want {
+		t.Fatalf("Reason = %q, want %q", got.Reason, want)
+	}
+	if got.Public.Category().Code() != reason.UnitRemovalFailed || got.Public.Reason().Code() != reason.UnitRemovalFailed {
+		t.Fatalf("Public codes = (%q, %q), want (%q, %q)", got.Public.Category().Code(), got.Public.Reason().Code(), reason.UnitRemovalFailed, reason.UnitRemovalFailed)
+	}
+	if got.Public.Reason().Advice() != "deploy again" {
+		t.Fatalf("Advice() = %q, want %q", got.Public.Reason().Advice(), "deploy again")
+	}
 }
 
 func TestFailedSchemaRevertHasReason(t *testing.T) {
