@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"kedgr/internal/api"
+	"kedgr/internal/gitcheck/gittest"
 )
 
 // digest is a version that a protected environment accepts.
@@ -209,6 +210,30 @@ func TestDeployAllOnAProtectedEnvironmentRefusesBeforeAnyRequest(t *testing.T) {
 	}
 	if len(agent.apps()) != 0 || len(agent.reads) != 0 {
 		t.Fatalf("requests sent: deploys %v, reads %v", agent.apps(), agent.reads)
+	}
+}
+
+func TestFailedHeadLookupStopsAProtectedDeployBeforeAnyRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"one app by digest", []string{"api", "--version", digest}},
+		{"one app by tag", []string{"api", "--version", "v1.0.2"}},
+		{"every app", []string{"--version", "api=" + digest}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := &fakeDeployAgent{}
+			dir, cfg, _ := checkoutFixture(t, allAppsManifest+"protected: true\n", agent)
+			// git status does not show this edit. Only the comparison with HEAD finds it.
+			gitRunIn(t, dir, "update-index", "--assume-unchanged", "kedgr.yml")
+			editFile(t, dir, "kedgr.yml")
+			gittest.ReplaceHeadLookup(t, "echo canary-secret>&2\nexit 128")
+			code, _, errs := deployApp(t, dir, cfg, tc.args...)
+			if code != 1 || errs != "git HEAD lookup failed (git rev-parse --verify HEAD): exit status 128\n" || agent.calls != 0 {
+				t.Fatalf("exit %d, stderr %q, %d requests", code, errs, agent.calls)
+			}
+		})
 	}
 }
 

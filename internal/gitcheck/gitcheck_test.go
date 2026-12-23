@@ -16,6 +16,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"kedgr/internal/gitcheck/gittest"
 )
 
 // newRepo makes a repository in a temporary directory with one identity, so commits need no global config.
@@ -257,6 +259,69 @@ func TestRepositoryWithoutCommitsReportsUntrackedFiles(t *testing.T) {
 	co := inspect(t, dir, "kedgr.yml")
 	if !co.InWorkTree || co.Head != "" || !reflect.DeepEqual(co.Changed, []string{"kedgr.yml"}) {
 		t.Fatalf("no commit yet: %+v", co)
+	}
+}
+
+func TestFailedHeadLookupIsAnError(t *testing.T) {
+	for _, tc := range []struct{ name, lookup, want string }{
+		{"another status", "exit 3", "exit status 3"},
+		{"another status with a message", "echo canary-secret>&2\nexit 128", "exit status 128"},
+		{"status 1 with a message", "echo canary-secret>&2\nexit 1", "exit status 1"},
+		{"status 1 with an answer", "echo canary-secret\nexit 1", "exit status 1"},
+		{"success without an answer", "echo canary-secret>&2\nexit 0", "no answer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newRepo(t)
+			write(t, dir, "kedgr.yml", "project: demo\n")
+			commit(t, dir)
+			gittest.ReplaceHeadLookup(t, tc.lookup)
+			// The whole text is compared, so nothing git printed can be in it.
+			want := "git HEAD lookup failed (git rev-parse --verify HEAD): " + tc.want
+			co, err := Inspect(context.Background(), dir, []string{"kedgr.yml"})
+			if err == nil || err.Error() != want || !reflect.DeepEqual(co, Checkout{}) {
+				t.Errorf("Inspect: %+v, error %v, want %s", co, err, want)
+			}
+			id, err := Capture(context.Background(), dir)
+			if err == nil || err.Error() != want || id != (Identity{}) {
+				t.Errorf("Capture: %+v, error %v, want %s", id, err, want)
+			}
+		})
+	}
+}
+
+func TestCancelledHeadLookupIsAnError(t *testing.T) {
+	dir := newRepo(t)
+	write(t, dir, "kedgr.yml", "project: demo\n")
+	commit(t, dir)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gittest.ReplaceHeadLookup(t, fmt.Sprintf("\"%s\" \"-test.run=^TestCheckoutFilterHelper$\" -- %s >%s 2>&1\nexit 1", exe, listener.Addr(), os.DevNull))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	accepted := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		// The lookup is running. It ends with status 1 whether it is killed (on Windows) or ends when the connection closes.
+		cancel()
+		if err == nil {
+			err = conn.Close()
+		}
+		accepted <- err
+	}()
+	co, err := Inspect(ctx, dir, nil)
+	if !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), "git HEAD lookup failed ") || !reflect.DeepEqual(co, Checkout{}) {
+		t.Errorf("Inspect: %+v, error %v", co, err)
+	}
+	listener.Close()
+	if err := <-accepted; err != nil {
+		t.Errorf("the lookup did not start: %v", err)
 	}
 }
 

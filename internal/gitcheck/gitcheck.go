@@ -133,9 +133,8 @@ func inspectWith(ctx context.Context, git, dir string, files []string) (Checkout
 		return Checkout{}, nil
 	}
 	co := Checkout{InWorkTree: true}
-	// A repository without a commit yet has no HEAD: git says so with no output and a failure, which is not an error here.
-	if head, _, err := run(ctx, git, dir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
-		co.Head = strings.TrimSpace(head)
+	if co.Head, err = headCommit(ctx, git, dir); err != nil {
+		return Checkout{}, err
 	}
 	if len(files) == 0 {
 		return co, nil
@@ -155,6 +154,27 @@ func inspectWith(ctx context.Context, git, dir string, files []string) (Checkout
 	}
 	co.Changed = changedPaths(status, strings.TrimRight(prefix, "\r\n"))
 	return co, nil
+}
+
+// headCommit returns the full commit HEAD names, or "" when the repository has no commit yet. Git reports that with exit
+// status 1 and no output. Any other failure is an error, so a deploy never skips the comparison with HEAD because of it.
+// The error names the command to run instead of repeating git's message, which can carry data.
+func headCommit(ctx context.Context, git, dir string) (string, error) {
+	out, stderr, err := run(ctx, git, dir, "rev-parse", "--verify", "--quiet", "HEAD")
+	head := strings.TrimSpace(out)
+	var exit *exec.ExitError
+	switch {
+	case err == nil && head != "":
+		return head, nil
+	case ctx.Err() != nil:
+		// This goes before the exit status, because on Windows a killed process also ends with status 1.
+		err = ctx.Err()
+	case err == nil:
+		err = errors.New("no answer")
+	case errors.As(err, &exit) && exit.ExitCode() == 1 && out == "" && stderr == "":
+		return "", nil
+	}
+	return "", fmt.Errorf("git HEAD lookup failed (git rev-parse --verify HEAD): %w", err)
 }
 
 // CapturedFile is one input as read by the caller. Absent optional files have Present false.
