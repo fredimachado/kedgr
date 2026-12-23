@@ -19,6 +19,13 @@ func ReplaceHeadLookup(t testing.TB, lookup string) {
 	replace(t, "6", "HEAD", lookup)
 }
 
+// ReplaceStatus is ReplaceHeadLookup for git status.
+func ReplaceStatus(t testing.TB, lookup string) {
+	t.Helper()
+	// status is the fourth argument of: git -C DIR --literal-pathspecs status --porcelain=v1 -z --untracked-files=all -- FILE.
+	replace(t, "4", "status", lookup)
+}
+
 // ReplaceIgnoreLookup is ReplaceHeadLookup for the question whether git ignores a file. On Windows the replaced git cannot
 // run every command of a comparison with HEAD, because cmd.exe reads some of their arguments itself.
 func ReplaceIgnoreLookup(t testing.TB, lookup string) {

@@ -56,7 +56,7 @@ func Capture(ctx context.Context, dir string) (Identity, error) {
 	if !id.InWorkTree {
 		return id, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	ctx, cancel := limit(ctx, gitTimeout)
 	defer cancel()
 	gitDir, _, err := run(ctx, git, dir, "rev-parse", "--absolute-git-dir")
 	if err != nil || strings.TrimSpace(gitDir) == "" {
@@ -84,8 +84,9 @@ func capturedFileInfo(path string) (os.FileInfo, error) {
 	return f.Stat()
 }
 
-// gitTimeout bounds an individual Git operation.
-const gitTimeout = 20 * time.Second
+// gitTimeout bounds an individual Git operation. It only stops a git that hangs: a slow disk on a loaded machine can keep a
+// good git status busy for longer than 20 s.
+const gitTimeout = 60 * time.Second
 
 // compareTimeout bounds a comparison even when it needs many Git operations.
 const compareTimeout = 2 * time.Minute
@@ -93,6 +94,50 @@ const compareTimeout = 2 * time.Minute
 // waitDelay bounds the wait for a command's output to close, counted from git's exit or the end of its context. A loaded
 // machine can need several seconds to read the last of it.
 const waitDelay = 10 * time.Second
+
+// limitError is why a context ended that one of the limits above ended.
+type limitError time.Duration
+
+func (l limitError) Error() string {
+	return fmt.Sprintf("git did not finish within %.0f s", time.Duration(l).Seconds())
+}
+
+func (limitError) Unwrap() error { return context.DeadlineExceeded }
+
+// limit bounds ctx by one of the limits above.
+func limit(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeoutCause(ctx, d, limitError(d))
+}
+
+// ended is why ctx ended: a limitError, or the caller's own cancel or deadline. It is nil while ctx lasts.
+func ended(ctx context.Context) error {
+	var l limitError
+	if errors.As(context.Cause(ctx), &l) {
+		return l
+	}
+	return ctx.Err()
+}
+
+var errNotStarted = errors.New("git could not be started")
+
+// gitFailure words err, the failure of cmd under ctx. message is what git itself said, for a command whose message may be
+// shown. Once ctx has ended, neither the message nor err says why the command failed: err can be the failed kill, or the
+// status 1 of a killed process on Windows, which some commands use as an answer. So err is dropped then, except errJobDrain.
+func gitFailure(ctx context.Context, cmd *exec.Cmd, message string, err error) error {
+	if end := ended(ctx); end != nil {
+		if errors.Is(err, errJobDrain) {
+			return errors.Join(end, errJobDrain)
+		}
+		return end
+	}
+	if message = strings.TrimSpace(message); message != "" {
+		return errors.New(message)
+	}
+	if cmd.Process == nil {
+		return errNotStarted
+	}
+	return err
+}
 
 // findGit searches PATH for git. A search can take seconds on a loaded machine, so each exported call searches once,
 // before its deadline starts, and hands the path to every command it runs.
@@ -120,7 +165,7 @@ func Inspect(ctx context.Context, dir string, files []string) (Checkout, error) 
 
 // inspectWith is Inspect with git already found.
 func inspectWith(ctx context.Context, git, dir string, files []string) (Checkout, error) {
-	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	ctx, cancel := limit(ctx, gitTimeout)
 	defer cancel()
 	inside, stderr, err := run(ctx, git, dir, "rev-parse", "--is-inside-work-tree")
 	if err != nil {
@@ -148,9 +193,9 @@ func inspectWith(ctx context.Context, git, dir string, files []string) (Checkout
 	for _, f := range files {
 		pathspecs = append(pathspecs, path.Clean(filepath.ToSlash(f)))
 	}
-	status, stderr, err := run(ctx, git, dir, append([]string{"--literal-pathspecs", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--"}, pathspecs...)...)
+	status, _, err := runCommand(ctx, git, dir, true, append([]string{"--literal-pathspecs", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--"}, pathspecs...)...)
 	if err != nil {
-		return Checkout{}, fmt.Errorf("git status: %s", strings.TrimSpace(stderr))
+		return Checkout{}, fmt.Errorf("git status: %w", err)
 	}
 	co.Changed = changedPaths(status, strings.TrimRight(prefix, "\r\n"))
 	return co, nil
@@ -166,9 +211,6 @@ func headCommit(ctx context.Context, git, dir string) (string, error) {
 	switch {
 	case err == nil && head != "":
 		return head, nil
-	case ctx.Err() != nil:
-		// This goes before the exit status, because on Windows a killed process also ends with status 1.
-		err = ctx.Err()
 	case err == nil:
 		err = errors.New("no answer")
 	case errors.As(err, &exit) && exit.ExitCode() == 1 && out == "" && stderr == "":
@@ -232,16 +274,11 @@ func headEntry(ctx context.Context, git, root, head, rootName string) (string, e
 // the index with name as a pattern, so a name with a wildcard can at worst be reported as not ignored. Git gives no answer for
 // a file in a submodule or below a linked folder, and only a clear answer makes a file ignored.
 func ignoredFile(ctx context.Context, git, root, name string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
-	defer cancel()
 	_, _, err := run(ctx, git, root, "check-ignore", "--quiet", "--", name)
 	var exit *exec.ExitError
 	switch {
 	case err == nil:
 		return true, nil
-	case ctx.Err() != nil:
-		// As in headCommit, a killed process also ends with status 1 on Windows.
-		err = ctx.Err()
 	case errors.As(err, &exit):
 		return false, nil
 	}
@@ -262,9 +299,9 @@ var errJobDrain = errors.New("checkout process cleanup could not be confirmed")
 func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile) (changed []string, err error) {
 	git, err := findGit()
 	if err != nil {
-		return nil, fmt.Errorf("checkout prefix unavailable: %w", err)
+		return nil, fmt.Errorf("checkout prefix unavailable: %w", errNotStarted)
 	}
-	ctx, cancel := context.WithTimeout(ctx, compareTimeout)
+	ctx, cancel := limit(ctx, compareTimeout)
 	defer cancel()
 	prefix, _, err := run(ctx, git, dir, "rev-parse", "--show-prefix")
 	if err != nil {
@@ -311,16 +348,17 @@ func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile
 		return nil, err
 	}
 	args = append(args, conversionArgs...)
-	readCtx, cancelRead := context.WithTimeout(ctx, gitTimeout)
+	readCtx, cancelRead := limit(ctx, gitTimeout)
 	cmd := command(readCtx, git, append(append([]string{}, args...), "read-tree", head)...)
 	cmd.Dir, cmd.Env = view, env
 	diagnostics := &checkoutComparison{}
 	cmd.Stdout, cmd.Stderr = diagnostics, diagnostics
-	readErr := runConversion(readCtx, cmd)
-	cancelRead()
-	if readErr != nil {
-		return nil, fmt.Errorf("checkout view unavailable: %w", readErr)
+	if err := runConversion(readCtx, cmd); err != nil {
+		err = gitFailure(readCtx, cmd, "", err)
+		cancelRead()
+		return nil, fmt.Errorf("checkout view unavailable: %w", err)
 	}
+	cancelRead()
 	if diagnostics.different {
 		return nil, fmt.Errorf("checkout view reported diagnostics")
 	}
@@ -388,7 +426,7 @@ func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile
 // sourceConversionConfig keeps relative Git conversion settings rooted at the source checkout.
 func sourceConversionConfig(ctx context.Context, git, root string) ([]string, error) {
 	config := func(args ...string) ([]byte, error) {
-		ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+		ctx, cancel := limit(ctx, gitTimeout)
 		defer cancel()
 		cmd := command(ctx, git, append([]string{"-C", root, "config", "--null"}, args...)...)
 		cmd.Env = environment()
@@ -458,8 +496,8 @@ func sourceConversionConfig(ctx context.Context, git, root string) ([]string, er
 
 // configResult distinguishes a missing setting from a cancelled Git lookup.
 func configResult(ctx context.Context, err error, output *attributeBuffer, diagnostics *checkoutComparison) error {
-	if ctx.Err() != nil {
-		return fmt.Errorf("checkout conversion configuration unavailable: %w", ctx.Err())
+	if end := ended(ctx); end != nil {
+		return fmt.Errorf("checkout conversion configuration unavailable: %w", end)
 	}
 	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 && output.Len() == 0 && !diagnostics.different {
 		return nil
@@ -496,17 +534,18 @@ func checkoutAttributes(ctx context.Context, git, root, view, head, name string,
 				if len(meta) != 3 || (meta[0] != "100644" && meta[0] != "100755") || meta[1] != "blob" {
 					return fmt.Errorf("unsupported checkout attributes")
 				}
-				attrCtx, cancelAttr := context.WithTimeout(ctx, gitTimeout)
+				attrCtx, cancelAttr := limit(ctx, gitTimeout)
 				cmd := command(attrCtx, git, "-C", root, "cat-file", "blob", meta[2])
 				cmd.Env = environment()
 				output := &attributeBuffer{}
 				diagnostics := &checkoutComparison{}
 				cmd.Stdout, cmd.Stderr = output, diagnostics
-				attrErr := cmd.Run()
-				cancelAttr()
-				if attrErr != nil {
-					return fmt.Errorf("checkout attributes unavailable: %w", attrErr)
+				if err := cmd.Run(); err != nil {
+					err = gitFailure(attrCtx, cmd, "", err)
+					cancelAttr()
+					return fmt.Errorf("checkout attributes unavailable: %w", err)
 				}
+				cancelAttr()
 				if output.tooLarge || diagnostics.different {
 					return fmt.Errorf("checkout attributes unavailable")
 				}
@@ -548,7 +587,7 @@ func (b *attributeBuffer) Write(p []byte) (int, error) {
 // converts line endings it calls a file clean with either of them, and a checkout writes only one. The inputs are YAML, whose
 // reader normalizes line breaks, so a difference in them alone never changes what is deployed.
 func matchesCheckout(ctx context.Context, git, view string, args, env []string, name, object string, captured []byte) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	ctx, cancel := limit(ctx, gitTimeout)
 	defer cancel()
 	cmd := command(ctx, git, append(append([]string{}, args...), "cat-file", "--filters", "--path="+name, object)...)
 	cmd.Dir, cmd.Env = view, env
@@ -556,7 +595,7 @@ func matchesCheckout(ctx context.Context, git, view string, args, env []string, 
 	diagnostics := &checkoutComparison{}
 	cmd.Stdout, cmd.Stderr = output, diagnostics
 	if err := runConversion(ctx, cmd); err != nil {
-		return false, err
+		return false, gitFailure(ctx, cmd, "", err)
 	}
 	if diagnostics.different {
 		return false, fmt.Errorf("checkout conversion reported diagnostics")
@@ -633,15 +672,26 @@ func changedPaths(status, prefix string) []string {
 
 // run runs git in dir and returns its standard output and error output. It runs with a minimal environment: the search path
 // and the home directory, and the variables that keep its output and its locking predictable. GIT_DIR and the like are left
-// out, so git finds the repository of dir and no other.
+// out, so git finds the repository of dir and no other. A failure is worded by gitFailure, without git's own message.
 func run(ctx context.Context, git, dir string, args ...string) (stdout, stderr string, err error) {
-	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	return runCommand(ctx, git, dir, false, args...)
+}
+
+// runCommand is run, whose failure has git's own message when showMessage is set.
+func runCommand(ctx context.Context, git, dir string, showMessage bool, args ...string) (stdout, stderr string, err error) {
+	ctx, cancel := limit(ctx, gitTimeout)
 	defer cancel()
 	cmd := command(ctx, git, append([]string{"-C", dir}, args...)...)
 	cmd.Env = environment()
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
-	err = cmd.Run()
+	if err = cmd.Run(); err != nil {
+		message := ""
+		if showMessage {
+			message = errOut.String()
+		}
+		err = gitFailure(ctx, cmd, message, err)
+	}
 	return out.String(), errOut.String(), err
 }
 

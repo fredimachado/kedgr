@@ -289,30 +289,109 @@ func TestFailedHeadLookupIsAnError(t *testing.T) {
 	}
 }
 
-func TestCancelledLookupIsAnError(t *testing.T) {
+// The error of a failed git status is what git said, else its exit status.
+func TestFailedStatusSaysWhy(t *testing.T) {
+	for _, tc := range []struct{ name, status, want string }{
+		{"with a message", "echo fatal: index file corrupt>&2\nexit 128", "fatal: index file corrupt"},
+		{"without a message", "exit 3", "exit status 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newRepo(t)
+			write(t, dir, "kedgr.yml", "project: demo\n")
+			commit(t, dir)
+			gittest.ReplaceStatus(t, tc.status)
+			co, err := Inspect(context.Background(), dir, []string{"kedgr.yml"})
+			if want := "git status: " + tc.want; err == nil || err.Error() != want || !reflect.DeepEqual(co, Checkout{}) {
+				t.Errorf("Inspect: %+v, error %v, want %s", co, err, want)
+			}
+		})
+	}
+}
+
+// A git that cannot start is named as such, without the path it was looked for at.
+func TestGitThatDoesNotStartIsAnError(t *testing.T) {
+	dir := newRepo(t)
+	replaceSearch(t, func(string) (string, error) { return filepath.Join(dir, "no-git"), nil })
+	if _, err := Inspect(context.Background(), dir, []string{"kedgr.yml"}); err == nil || err.Error() != "git could not be started" {
+		t.Errorf("Inspect: error %v", err)
+	}
+}
+
+// Only the package's own limit is reported as one: a caller's cancel or deadline keeps its own text.
+func TestLimitIsToldFromTheCallersEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		outer, cancel := limit(context.Background(), gitTimeout)
+		defer cancel()
+		inner, cancelInner := limit(outer, gitTimeout)
+		defer cancelInner()
+		if err := ended(inner); err != nil {
+			t.Errorf("before the limit: %v", err)
+		}
+		<-inner.Done()
+		if err := ended(inner); err == nil || err.Error() != "git did not finish within 60 s" || !errors.Is(err, context.DeadlineExceeded) || time.Since(started) != 60*time.Second {
+			t.Errorf("after %v: %v", time.Since(started), err)
+		}
+		caller, cancelCaller := context.WithTimeout(context.Background(), time.Second)
+		defer cancelCaller()
+		bounded, cancelBounded := limit(caller, gitTimeout)
+		defer cancelBounded()
+		<-bounded.Done()
+		if err := ended(bounded); err != context.DeadlineExceeded {
+			t.Errorf("after the caller's deadline: %v", err)
+		}
+	})
+}
+
+func TestStoppedCommandIsAnError(t *testing.T) {
 	for _, tc := range []struct {
 		name, want string
 		replace    func(testing.TB, string)
 		run        func(ctx context.Context, git, dir string) error
 	}{
-		{"HEAD", "git HEAD lookup failed ", gittest.ReplaceHeadLookup, func(ctx context.Context, _, dir string) error {
+		{"HEAD", "git HEAD lookup failed (git rev-parse --verify HEAD): ", gittest.ReplaceHeadLookup, func(ctx context.Context, _, dir string) error {
 			co, err := Inspect(ctx, dir, nil)
 			if !reflect.DeepEqual(co, Checkout{}) {
 				t.Errorf("Inspect: %+v", co)
 			}
 			return err
 		}},
-		{"ignored", "git ignore lookup failed ", gittest.ReplaceIgnoreLookup, func(ctx context.Context, git, dir string) error {
+		{"status", "git status: ", gittest.ReplaceStatus, func(ctx context.Context, _, dir string) error {
+			co, err := Inspect(ctx, dir, []string{"kedgr.yml"})
+			if !reflect.DeepEqual(co, Checkout{}) {
+				t.Errorf("Inspect: %+v", co)
+			}
+			return err
+		}},
+		{"ignored", "git ignore lookup failed (git check-ignore \"kedgr.prod.yml\"): ", gittest.ReplaceIgnoreLookup, func(ctx context.Context, git, dir string) error {
 			_, err := ignoredFile(ctx, git, dir, "kedgr.prod.yml")
 			return err
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) { cancelLookup(t, tc.want, tc.replace, tc.run) })
+		for _, end := range []struct {
+			name  string
+			cause error
+			is    error
+			text  string
+		}{
+			{"canceled", nil, context.Canceled, "context canceled"},
+			// A command's context names the signal that canceled it.
+			{"interrupted", errors.New("interrupt"), context.Canceled, "context canceled"},
+			{"over the limit", limitError(gitTimeout), context.DeadlineExceeded, "git did not finish within 60 s"},
+		} {
+			t.Run(tc.name+"/"+end.name, func(t *testing.T) {
+				err := stopCommand(t, end.cause, tc.replace, tc.run)
+				if want := tc.want + end.text; !errors.Is(err, end.is) || err.Error() != want {
+					t.Errorf("error %v, want %s", err, want)
+				}
+			})
+		}
 	}
 }
 
-// cancelLookup ends the context of run while the replaced git command is running, and requires an error that says so.
-func cancelLookup(t *testing.T, want string, replace func(testing.TB, string), run func(ctx context.Context, git, dir string) error) {
+// stopCommand ends the context of run with cause while the replaced git command, which has already printed a message, is
+// running, and returns run's error.
+func stopCommand(t *testing.T, cause error, replace func(testing.TB, string), run func(ctx context.Context, git, dir string) error) error {
 	t.Helper()
 	dir := newRepo(t)
 	write(t, dir, "kedgr.yml", "project: demo\n")
@@ -326,30 +405,29 @@ func cancelLookup(t *testing.T, want string, replace func(testing.TB, string), r
 	if err != nil {
 		t.Fatal(err)
 	}
-	replace(t, fmt.Sprintf("\"%s\" \"-test.run=^TestCheckoutFilterHelper$\" -- %s >%s 2>&1\nexit 1", exe, listener.Addr(), os.DevNull))
+	replace(t, fmt.Sprintf("echo canary-secret>&2\n\"%s\" \"-test.run=^TestCheckoutFilterHelper$\" -- %s >%s 2>&1\nexit 1", exe, listener.Addr(), os.DevNull))
 	git, err := findGit()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 	accepted := make(chan error, 1)
 	go func() {
 		conn, err := listener.Accept()
-		// The lookup is running. It ends with status 1 whether it is killed (on Windows) or ends when the connection closes.
-		cancel()
+		// The command is running. It ends with status 1 whether it is killed (on Windows) or ends when the connection closes.
+		cancel(cause)
 		if err == nil {
 			err = conn.Close()
 		}
 		accepted <- err
 	}()
-	if err := run(ctx, git, dir); !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), want) {
-		t.Errorf("error %v, want %q and the cancellation", err, want)
-	}
+	stopped := run(ctx, git, dir)
 	listener.Close()
 	if err := <-accepted; err != nil {
-		t.Errorf("the lookup did not start: %v", err)
+		t.Errorf("the command did not start: %v", err)
 	}
+	return stopped
 }
 
 func TestCheckoutLineEndingsDoNotCount(t *testing.T) {
@@ -593,7 +671,7 @@ func TestCapturedLinksAreFollowedAsHeadHasThem(t *testing.T) {
 
 func TestIgnoreLookupThatDoesNotRunIsAnError(t *testing.T) {
 	dir := newRepo(t)
-	if _, err := ignoredFile(context.Background(), filepath.Join(dir, "no-git"), dir, "kedgr.yml"); err == nil || !strings.HasPrefix(err.Error(), "git ignore lookup failed ") {
+	if _, err := ignoredFile(context.Background(), filepath.Join(dir, "no-git"), dir, "kedgr.yml"); err == nil || err.Error() != "git ignore lookup failed (git check-ignore \"kedgr.yml\"): git could not be started" {
 		t.Errorf("without git: error %v", err)
 	}
 }
@@ -683,11 +761,8 @@ func TestCancelledCheckoutReleasesView(t *testing.T) {
 	defer conn.Close()
 	cancel()
 	err = <-result
-	if err == nil || !strings.Contains(err.Error(), "checkout input conversion unavailable") || strings.Contains(err.Error(), "cleanup failed") {
+	if !errors.Is(err, context.Canceled) || err.Error() != "checkout input conversion unavailable: context canceled" {
 		t.Fatalf("cancellation: %v", err)
-	}
-	if runtime.GOOS == "windows" && !errors.Is(err, context.Canceled) {
-		t.Fatalf("lost cancellation: %v", err)
 	}
 	entries, err := os.ReadDir(tempRoot)
 	if err != nil || len(entries) != 0 {
