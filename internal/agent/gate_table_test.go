@@ -33,7 +33,8 @@ func (gateEngine) CreateService(context.Context, json.RawMessage, *engine.Regist
 	return "", errGateEngine
 }
 func (gateEngine) UpdateService(context.Context, string, uint64, json.RawMessage, *engine.RegistryAuth) error {
-	return errGateEngine
+	// A refusal: any other failure makes the operation wait, on the real clock here, until Swarm cannot apply the write.
+	return &engine.StatusError{Code: http.StatusBadRequest}
 }
 func (gateEngine) DeleteService(context.Context, string) error { return errGateEngine }
 func (gateEngine) InspectNetwork(_ context.Context, name string) (engine.Network, error) {

@@ -2639,7 +2639,7 @@ A run of a job is not an operation, and a job has one run at a time, so `kedgr j
 
 #### When a deploy fails
 
-A new version can fail for reasons only its own output explains: a missing setting, a migration that did not apply, a health check that never passed. With uptime health, Swarm can stop the previous task when the replacement starts, before the uptime threshold passes. When an update fails and Kedgr reports `rolled_back`, it has restored the previous release and verified its workers. Kedgr keeps the evidence before cleaning up.
+A new version can fail for reasons only its own output explains: a missing setting, a migration that did not apply, a health check that never passed. With uptime health, Swarm can stop the previous task when the replacement starts, before the uptime threshold passes. When an update fails and Kedgr reports `rolled_back`, it has restored the previous release and verified its workers. A service that never got the update was not changed, so Kedgr does not check its workers again. Kedgr keeps the evidence before cleaning up.
 
 1. The deploy command prints a one-line reason and where to look:
 

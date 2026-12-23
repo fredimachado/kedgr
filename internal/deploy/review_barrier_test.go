@@ -312,7 +312,10 @@ func (f *uncertainUpdateFake) UpdateService(ctx context.Context, id string, vers
 func TestUncertainUpdateIsTreatedAsTouched(t *testing.T) {
 	before, desired := json.RawMessage(`{"Name":"svc","version":"old"}`), json.RawMessage(`{"Name":"svc","version":"new"}`)
 	f := &uncertainUpdateFake{mutationFake{live: engine.ServiceSnapshot{ID: "id", Version: 9, Spec: before}}}
-	err := applyIntent(context.Background(), &journalFake{}, f, "op", state.Intent{Kind: "update", Name: "svc", ServiceID: "id", Before: before, Desired: desired}, nil)
+	var err error
+	synctest.Test(t, func(*testing.T) {
+		err = applyIntent(context.Background(), &journalFake{}, f, "op", state.Intent{Kind: "update", Name: "svc", ServiceID: "id", Before: before, Desired: desired}, nil)
+	})
 	var beforeMutation beforeServiceMutation
 	if err == nil || errors.As(err, &beforeMutation) || f.updateVersion == 0 {
 		t.Fatalf("error=%v update version=%d", err, f.updateVersion)

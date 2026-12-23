@@ -598,7 +598,10 @@ func TestRestartJournalAndRecoveryLock(t *testing.T) {
 			}
 			f := &runtimeEngine{store: s, op: op.ID, fail: fail, spec: json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":{"Image":"example/app:tag"}},"Mode":{"Replicated":{"Replicas":1}}}`)}
 			c := Controller{Store: s, Engine: f, Hosts: hostOf(f), Environment: "stage"}
-			out := c.runOperation(ctx, op, Actor{}, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "app"}})
+			var out state.Outcome
+			synctest.Test(t, func(*testing.T) {
+				out = c.runOperation(ctx, op, Actor{}, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "app"}})
+			})
 			want := "succeeded"
 			if fail {
 				want = "recovery_required"

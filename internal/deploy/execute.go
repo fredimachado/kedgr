@@ -484,37 +484,52 @@ func (c *Controller) removeCreated(ctx context.Context, i state.Intent) error {
 	return e
 }
 
-// inspectRestoreTarget reads the service an update intent changed. restored reports that it already holds the intent's
-// before spec; otherwise it holds the desired spec, or the error says it changed outside Kedgr.
-func (c *Controller) inspectRestoreTarget(ctx context.Context, i state.Intent) (live engine.ServiceSnapshot, restored bool, err error) {
-	live, err = c.inspectCompensationService(ctx, i.Name, compensationStepUnknown)
+type restoreTarget uint8
+
+const (
+	// targetUpdated is a service that holds the intent's desired spec.
+	targetUpdated restoreTarget = iota
+	// targetRestored is a service that holds the intent's before spec again, or that something else wrote since.
+	targetRestored
+	// targetUnwritten is a service Swarm never got the intent's write for.
+	targetUnwritten
+)
+
+// inspectRestoreTarget reads the service an update intent names. An error says that it changed outside Kedgr.
+func (c *Controller) inspectRestoreTarget(ctx context.Context, i state.Intent) (engine.ServiceSnapshot, restoreTarget, error) {
+	live, err := c.inspectCompensationService(ctx, i.Name, compensationStepUnknown)
 	if err != nil {
-		return live, false, err
+		return live, targetUpdated, err
 	}
 	if live.ID != i.ServiceID {
-		return live, false, &compensationStepError{step: compensationStepChanged}
+		return live, targetUpdated, &compensationStepError{step: compensationStepChanged}
 	}
 	if sameSpec(live.Spec, i.Before) {
-		return live, true, nil
+		// Every write moves the service's version. SeenVersion 0 is unknown.
+		if i.SeenVersion != 0 && live.Version == i.SeenVersion {
+			return live, targetUnwritten, nil
+		}
+		return live, targetRestored, nil
 	}
 	if !matchesStoredSpec(i.Desired, live.Spec) {
-		return live, false, &compensationStepError{step: compensationStepChanged}
+		return live, targetUpdated, &compensationStepError{step: compensationStepChanged}
 	}
-	return live, false, nil
+	return live, targetUpdated, nil
 }
 
-// restoreBeforeSpec puts the intent's before spec back on the service it updated.
-func (c *Controller) restoreBeforeSpec(ctx context.Context, app string, i state.Intent) error {
+// restoreBeforeSpec puts the intent's before spec back on the service it updated. unwritten reports that there was no
+// update to undo, so the service's health is not this operation's to wait for.
+func (c *Controller) restoreBeforeSpec(ctx context.Context, app string, i state.Intent) (unwritten bool, err error) {
 	// The pacer listens before the first inspection, so the write that moves the version after it wakes a retry at once.
 	pace := newPacer(c.engine(), serviceEvents(i.ServiceID))
 	defer pace.close()
-	live, restored, err := c.inspectRestoreTarget(ctx, i)
-	if err != nil || restored {
-		return err
+	live, target, err := c.inspectRestoreTarget(ctx, i)
+	if err != nil || target != targetUpdated {
+		return target == targetUnwritten, err
 	}
 	auth, err := c.operationAuth(ctx, app, i.Before)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for {
 		deadline := compensationDeadline(ctx)
@@ -528,20 +543,20 @@ func (c *Controller) restoreBeforeSpec(ctx context.Context, app string, i state.
 		// nothing would end the retries.
 		cutoff, bounded := ctx.Deadline()
 		if !errors.Is(err, engine.ErrServiceVersionConflict) || !bounded || !pace.wait(ctx) || !time.Now().Before(cutoff) {
-			return &compensationStepError{step: compensationStepUpdate, cause: err, deadline: deadline}
+			return false, &compensationStepError{step: compensationStepUpdate, cause: err, deadline: deadline}
 		}
-		if live, restored, err = c.inspectRestoreTarget(ctx, i); err != nil || restored {
-			return err
+		if live, target, err = c.inspectRestoreTarget(ctx, i); err != nil || target != targetUpdated {
+			return target == targetUnwritten, err
 		}
 	}
 	live, err = c.inspectCompensationService(ctx, i.Name, compensationStepUnknown)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if live.ID != i.ServiceID || !sameSpec(live.Spec, i.Before) {
-		return &compensationStepError{step: compensationStepUnknown}
+		return false, &compensationStepError{step: compensationStepUnknown}
 	}
-	return nil
+	return false, nil
 }
 
 func restoredGoal(i state.Intent) (serviceGoal, error) {
@@ -608,7 +623,7 @@ func (c *Controller) restoredStartBudget(ctx context.Context, app string, i stat
 }
 
 func (c *Controller) restoreUpdate(ctx context.Context, app string, i state.Intent) error {
-	if err := c.restoreBeforeSpec(ctx, app, i); err != nil {
+	if unwritten, err := c.restoreBeforeSpec(ctx, app, i); err != nil || unwritten {
 		return err
 	}
 	goal, err := restoredGoal(i)
