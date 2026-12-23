@@ -3325,6 +3325,8 @@ The built-in `ingress_access` check is critical in `doctor` and raises a
 monitor alert when an intended protected hostname lacks its matching Access
 application, required policy attachment or connector guard. API or state
 unavailability produces unknown where protection cannot be established.
+A hostname that was never published, for example because the first
+`kedgr ingress apply` failed, is not reported.
 While the monitor still holds an unresolved critical `ingress_access`
 finding, `doctor` keeps the check critical when it cannot read Cloudflare or
 an operation is running, names the current reason and the last confirmed

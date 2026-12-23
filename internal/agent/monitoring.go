@@ -721,7 +721,7 @@ func accessResult(rows []deploy.AccessHealth, err error) monitor.Result {
 		if err != nil {
 			return monitor.Result{State: monitor.Unknown, Detail: err.Error()}
 		}
-		return monitor.Result{State: monitor.OK, Detail: "every protected hostname has its Access application, policy and connector guard"}
+		return monitor.Result{State: monitor.OK, Detail: "every published protected hostname has its Access application, policy and connector guard"}
 	}
 	var hosts []string
 	problems := map[string][]string{}

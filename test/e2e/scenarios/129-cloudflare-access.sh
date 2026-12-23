@@ -671,7 +671,7 @@ doctor_access() {
   out=$(adm doctor --json 2>"$work/doctor.err") || code=$?
   printf '%s %s\n' "$code" "$(jq -c '[.checks[] | select(.name == "ingress_access")]' <<<"$out")"
 }
-healthy_access='[{"name":"ingress_access","ok":true,"critical":true,"detail":"every protected hostname has its Access application, policy and connector guard"}]'
+healthy_access='[{"name":"ingress_access","ok":true,"critical":true,"detail":"every published protected hostname has its Access application, policy and connector guard"}]'
 missing_sib="[{\"name\":\"ingress_access\",\"ok\":false,\"critical\":true,\"detail\":\"$sib_host: no Access application\"}]"
 # monitor_access STATE: the monitor's one stored ingress_access check is in STATE.
 monitor_access() { adm checks --json | jq -e --arg state "$1" '[.. | objects | select(.name? == "ingress_access")] | length == 1 and .[0].state == $state' >/dev/null; }
@@ -750,7 +750,7 @@ expect_eq 'the doctor passes after the protection' "$healthy_access" "$checks"
 expect_code 'the doctor exits 0 after the protection' 0 "$code" "$checks"
 restart_agent || die 'restart the agent after the protection'
 if wait_for 'the monitor finds the hostname protected' monitor_access ok; then pass 'the monitor finds the hostname protected'; else fail 'the monitor finds the hostname protected' "$(adm checks --json)"; fi
-recovered='["ok","every protected hostname has its Access application, policy and connector guard"]'
+recovered='["ok","every published protected hostname has its Access application, policy and connector guard"]'
 if wait_for 'the recovery alert' alerts_are "[$critical_sib,$recovered]"; then pass 'the webhook gets the recovery'; else fail 'the webhook gets the recovery' "$(access_alerts)"; fi
 
 # 5. Deleting the application in Cloudflare leaves the guard unchanged, and the doctor and the monitor report it again.
