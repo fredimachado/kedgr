@@ -544,3 +544,69 @@ func TestWorkerRechecksClaimAfterLoadHandoff(t *testing.T) {
 		}
 	})
 }
+
+// An owner that starts a scan between Load and Run and then crashes leaves a running record and its temporary files.
+func TestWorkerReclaimsCrashedScanAfterLoadHandoff(t *testing.T) {
+	for _, cleanFails := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cleaned", true: "cleanup_fails"}[cleanFails], func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				slot := nextWorkerSlot(t)
+				prior := seedCommittedSuccess(t, dir, slot)
+				tmp := filepath.Join(dir, "tmp")
+				cleans := 0
+				scanner := &cleaningFakeScanner{fakeScanner: newFakeScanner(), onClean: func() error {
+					cleans++
+					if cleanFails && cleans > 1 {
+						return trivy.ErrStorage
+					}
+					return trivy.Runner{Dir: dir}.CleanTemp()
+				}}
+				// trivy.Runner refuses an invocation while an earlier one's files remain.
+				scanner.setHooks(func(context.Context) error {
+					if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
+						return trivy.ErrStorage
+					}
+					return nil
+				}, nil)
+				w, _ := defaultWorkerFixture(dir, 2, time.UTC, scanner)
+				if err := w.Load(trivy.Now()); err != nil {
+					t.Fatal(err)
+				}
+
+				crashed := record{Version: 1, Claimed: slot, Report: prior.Report}
+				crashed.Report.Slot, crashed.Report.Finished, crashed.Report.Next, crashed.Report.Status = slot, time.Time{}, slot.Add(24*time.Hour), trivy.Running
+				if err := saveRecord(dir, crashed); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(tmp, "scan-crashed"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+
+				completed := make(chan struct{}, 1)
+				w.OnComplete = func() { completed <- struct{}{} }
+				ctx, cancel := context.WithCancel(context.Background())
+				done := startWorker(ctx, w)
+				defer func() { cancel(); awaitDone(t, done, time.Hour, "handoff worker exit") }()
+				synctest.Wait()
+				if cleans != 2 {
+					t.Errorf("cleanups = %d, want one by Load and one before recovering the crashed scan", cleans)
+				}
+				if cleanFails {
+					assertStorageFailure(t, w, prior.Report)
+					if got := persistedWorkerRecord(t, dir); !reflect.DeepEqual(got, crashed) {
+						t.Fatalf("failed cleanup still recovered the record: %+v", got)
+					}
+					return
+				}
+				if got := w.Snapshot(); got.Status != trivy.Failed || got.Reason != ReasonInterruptedRun {
+					t.Fatalf("crashed scan = %s/%s, want failed/interrupted run", got.Status, got.Reason)
+				}
+				awaitSignal(t, completed, 48*time.Hour, "next daily scan")
+				if got := persistedWorkerRecord(t, dir).Report; got.Status != trivy.Succeeded || !got.Slot.Equal(slot.Add(24*time.Hour)) {
+					t.Fatalf("scan after the crashed one = %s/%s at %s, want success at the next slot", got.Status, got.Reason, got.Slot)
+				}
+			})
+		})
+	}
+}

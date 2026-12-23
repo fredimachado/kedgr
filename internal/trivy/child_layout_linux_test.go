@@ -319,3 +319,37 @@ func TestScannerChildPreservesRunnerContract(t *testing.T) {
 		}
 	}
 }
+
+// The child reads its working directory from the kernel, which reports it without the alias.
+func TestScannerRunsUnderAliasedParent(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, alias := filepath.Join(dir, "real"), filepath.Join(dir, "alias")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(parent, alias); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(dir, "records.jsonl")
+	r := Runner{Dir: filepath.Join(alias, "scanner"), Socket: filepath.Join(dir, "docker.sock"), extraEnv: []string{
+		"KEDGR_TEST_TRIVY_BIN=" + writeFakeTrivyWrapper(t, dir), "KEDGR_TEST_RECORD_FILE=" + record}}
+	if err := r.Update(context.Background()); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if _, err := r.Scan(context.Background(), testImageID); err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	recs := readRecords(t, record)
+	if len(recs) != 2 {
+		t.Fatalf("executions=%d, want 2", len(recs))
+	}
+	root := filepath.Join(parent, "scanner")
+	for i, rec := range recs {
+		if filepath.Dir(rec.Cwd) != filepath.Join(root, "tmp") || rec.Home != filepath.Join(root, "home") {
+			t.Errorf("invocation %d ran in %s with home %s, want both under %s", i, rec.Cwd, rec.Home, root)
+		}
+	}
+}

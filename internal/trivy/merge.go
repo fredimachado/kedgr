@@ -102,9 +102,12 @@ type Gap struct {
 type Evidence struct {
 	// Retirement reports whether anything of a workload that has no current owner may still run on behalf of its last
 	// owners. Only proven absence lets Merge drop the assessment, so a missing entry keeps it.
-	Retirement        map[Workload]observation.Observation[struct{}]
-	Servers           []Observation
-	Owners            []Owner
+	Retirement map[Workload]observation.Observation[struct{}]
+	Servers    []Observation
+	Owners     []Owner
+	// DepartedOwners were current when the collection began and no longer when it ended. They give no authority to
+	// scan or assess: Merge only records them as the last owners of a workload that has no earlier ones.
+	DepartedOwners    []Owner
 	Gaps              []Gap
 	OwnershipComplete bool
 }
@@ -752,6 +755,9 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 	lastOwners := workloadOwners(w, ev.Owners)
 	if !owned {
 		lastOwners = slices.Clone(prev.LastOwners)
+		if len(lastOwners) == 0 {
+			lastOwners = workloadOwners(w, ev.DepartedOwners)
+		}
 	}
 	return Assessment{
 		LastOwners: lastOwners,

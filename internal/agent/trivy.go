@@ -743,6 +743,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		Retirement:        retirement,
 		Servers:           observations,
 		Owners:            owners,
+		DepartedOwners:    slices.DeleteFunc(mergeOwners(before.Servers), func(o trivy.Owner) bool { return slices.Contains(owners, o) }),
 		Gaps:              gaps,
 		OwnershipComplete: complete && colCtx.Err() == nil,
 	}, now)

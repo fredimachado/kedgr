@@ -2,6 +2,7 @@ package trivyscan
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"reflect"
@@ -310,6 +311,11 @@ func (w *Worker) loadOwned(daily schedule.Schedule, now time.Time, reclaim bool)
 			return
 		}
 		w.publishCommitted(rec)
+		if !reclaim && rec.Report.Status == trivy.Running {
+			// The owner that left this record can have crashed after Load cleaned, and its files would block every scan.
+			// The caller holds the scanner directory, so they belong to no live scan.
+			reclaimErr = w.cleanScannerTemp()
+		}
 		if reclaimErr == nil && rec.Report.Status == trivy.Running {
 			recovered := w.failedReport(daily, rec.Report.Slot, now, rec.Report, ReasonInterruptedRun)
 			if err := w.commit(record{Version: 1, Claimed: rec.Claimed, Report: recovered}); err != nil {
@@ -322,7 +328,9 @@ func (w *Worker) loadOwned(daily schedule.Schedule, now time.Time, reclaim bool)
 				revised, changed := rescheduleReport(rec.Report, daily, now)
 				if changed {
 					rec.Report = revised
-					if err := w.commit(rec); err != nil {
+					// A report saved without reportGrowthBytes to spare cannot carry the new schedule. It stays published
+					// as it is until the next scan, which follows daily and not the report.
+					if err := w.commit(rec); err != nil && !errors.Is(err, errInvalidRecord) {
 						w.publishStorageFailure(daily, time.Time{}, now)
 					}
 				}
@@ -442,6 +450,9 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 		}
 		if valErr := trivy.ValidateReport(succeededReport, finished); valErr != nil {
 			return finishFailure(ReasonInvalidReport, valErr)
+		}
+		if data, err := json.Marshal(succeededReport); err != nil || len(data) > trivy.MaxReportBytes-reportGrowthBytes {
+			return finishFailure(ReasonInvalidReport, trivy.ErrInvalidReport)
 		}
 		if err := slotCtx.Err(); err != nil {
 			return finishFailure(classifyContextError(err), err)
