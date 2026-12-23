@@ -482,7 +482,7 @@ func TestUpgradeVersionNineAddsTheOccurrenceOfBackups(t *testing.T) {
 }
 
 func TestBackupHistoryKeepsTheNewest500RunsOfEachBackup(t *testing.T) {
-	s, _, _ := testStore(t)
+	s := historyTestStore(t)
 	ctx := context.Background()
 	// The other backup's runs come first, so a global window would drop them while filling this one.
 	for n := 100; n < 103; n++ {
@@ -517,7 +517,7 @@ func TestBackupHistoryKeepsTheNewest500RunsOfEachBackup(t *testing.T) {
 }
 
 func TestBackupHistoryKeepsTheTwoNewestSuccessesAndARunningRunBeyondTheWindow(t *testing.T) {
-	s, _, _ := testStore(t)
+	s := historyTestStore(t)
 	ctx := context.Background()
 	running, err := s.StartBackup(ctx, backupRun("files", 0))
 	if err != nil {

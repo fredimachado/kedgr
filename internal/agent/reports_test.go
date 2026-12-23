@@ -402,6 +402,8 @@ func TestDeployReportsFollowTheManifestOfTheEvent(t *testing.T) {
 func TestDeployReportsLogATelegramFailureWithoutTheToken(t *testing.T) {
 	tg := newReportsTelegram(t)
 	tg.status.Store(http.StatusUnauthorized)
+	// An idle connection to the fake would keep the retry's fake clock from moving.
+	tg.srv.Config.SetKeepAlivesEnabled(false)
 	var output bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&output, nil)).With("project", "demo", "environment", "prod")
 	r := NewReports(monitoringConfig(tg.srv.URL), alertStore(t, ""), logger)
@@ -409,8 +411,10 @@ func TestDeployReportsLogATelegramFailureWithoutTheToken(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	ctx = logctx.With(ctx, logger.With("operation_id", event.OperationID, "operation_kind", event.Kind, "actor", event.Actor))
 	cancel()
-	r.OperationEnded(ctx, event)
-	r.Wait()
+	synctest.Test(t, func(*testing.T) {
+		r.OperationEnded(ctx, event)
+		r.Wait()
+	})
 	var record map[string]string
 	if err := json.Unmarshal(output.Bytes(), &record); err != nil || !strings.Contains(record["msg"], "deploy alert") || !strings.Contains(record["msg"], "telegram returned HTTP 401") {
 		t.Fatalf("expected one Telegram delivery failure, got %q: %v", output.String(), err)
@@ -430,8 +434,10 @@ func TestDeployReportsLogAMissingBotTokenSecret(t *testing.T) {
 	recordRelease(t, s, "alerts", monitoredManifest(`,"alerts":{"telegram":{"bot_token_secret":"TELEGRAM_BOT_TOKEN","chat_id":"-1001234567890"}}`))
 	var logged []string
 	r := NewReports(monitoringConfig(tg.srv.URL), s, testMessageLogger(func(s string) { logged = append(logged, s) }))
-	r.OperationEnded(context.Background(), failedDeploy())
-	r.Wait()
+	synctest.Test(t, func(*testing.T) {
+		r.OperationEnded(context.Background(), failedDeploy())
+		r.Wait()
+	})
 	if len(tg.texts()) != 0 || len(logged) != 1 || !strings.Contains(logged[0], "deploy alert not sent") {
 		t.Fatalf("messages %q, logged %q", tg.texts(), logged)
 	}

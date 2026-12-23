@@ -213,7 +213,7 @@ func TestAbandonRunningJobsFailsOnlyRunningRuns(t *testing.T) {
 }
 
 func TestJobRunValidationAndRetention(t *testing.T) {
-	s, _, _ := testStore(t)
+	s := historyTestStore(t)
 	ctx := context.Background()
 	for _, bad := range []JobRun{
 		{App: "api", Trigger: "manual", Started: minute(1)},
@@ -245,7 +245,7 @@ func TestJobRunValidationAndRetention(t *testing.T) {
 }
 
 func TestJobRunKeepsARunningRunBeyondTheWindow(t *testing.T) {
-	s, _, _ := testStore(t)
+	s := historyTestStore(t)
 	ctx := context.Background()
 	// A long run under a per-minute schedule gets a skipped row each minute, so the window passes it while it runs.
 	running, err := s.StartJobRun(ctx, JobRun{Job: "tick", App: "api", Trigger: "manual", Started: minute(0)})

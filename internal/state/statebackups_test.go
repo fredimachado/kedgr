@@ -199,7 +199,7 @@ func TestSchemaTenUpgradesToElevenWithTheStateBackupTable(t *testing.T) {
 }
 
 func TestStateBackupHistoryKeepsTheNewest500RunsAndTheNewestSuccessAndRunningRun(t *testing.T) {
-	s, _, _ := testStore(t)
+	s := historyTestStore(t)
 	ctx := context.Background()
 	start := func(n int) int64 {
 		t.Helper()

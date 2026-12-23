@@ -26,7 +26,20 @@ func testStoreEnv(t testing.TB, env string) (*Store, string, string) {
 	return testStoreWithSchema(t, env, false)
 }
 
+// historyTestStore is testStore without the disk flushes, for a test that writes hundreds of rows to pass a history limit.
+// Tests of locks, receipts, retries or recovery keep testStore.
+func historyTestStore(t testing.TB) *Store {
+	t.Helper()
+	s, _, _ := testStoreWithOpener(t, "test", false, OpenForTest)
+	return s
+}
+
 func testStoreWithSchema(t testing.TB, env string, fresh bool) (*Store, string, string) {
+	t.Helper()
+	return testStoreWithOpener(t, env, fresh, Open)
+}
+
+func testStoreWithOpener(t testing.TB, env string, fresh bool, open func(string, string, string) (*Store, error)) (*Store, string, string) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "private")
 	if err := os.Mkdir(dir, 0700); err != nil {
@@ -42,7 +55,7 @@ func testStoreWithSchema(t testing.TB, env string, fresh bool) (*Store, string, 
 	} else if err := CopyTestDatabase(dir); err != nil {
 		t.Fatal(err)
 	}
-	s, err := Open(dir, key, env)
+	s, err := open(dir, key, env)
 	if err != nil {
 		t.Fatal(err)
 	}

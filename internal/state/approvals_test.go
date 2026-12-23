@@ -174,7 +174,7 @@ func TestDecideApprovalRejectsAndFailsWithAReason(t *testing.T) {
 }
 
 func TestApprovalsKeepTheNewestFiveHundredDecided(t *testing.T) {
-	s, _, _ := testStore(t)
+	s := historyTestStore(t)
 	ctx := context.Background()
 	var first, last Approval
 	for i := 0; i < 505; i++ {

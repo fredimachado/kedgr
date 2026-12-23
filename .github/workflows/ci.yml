@@ -197,9 +197,12 @@ jobs:
           GOTRACEBACK: crash
         # Explicit Bash enables pipefail on Windows as well as macOS.
         # Keep Go's plain-text stderr outside the JSON decoder.
+        # On a normal Windows runner internal/deploy needs up to 383 s, mostly disk flushes and small files. A slow runner
+        # needed more than 600 s, so Go's default limit stopped tests that were not hung (#840). At 900 s Go still ends a hung test
+        # and prints its goroutines long before the job's own limit of six hours.
         shell: bash
         run: |
-          go test -json -count=1 ./... | tee "$RUNNER_TEMP/tests.json" | jq -j --unbuffered '.Output // empty'
+          go test -json -count=1 -timeout 900s ./... | tee "$RUNNER_TEMP/tests.json" | jq -j --unbuffered '.Output // empty'
 
       - name: Run e2e-tagged tests
         if: runner.os != 'Linux'
@@ -207,7 +210,7 @@ jobs:
           GOTRACEBACK: crash
         shell: bash
         run: |
-          go test -json -count=1 -tags kedgr_e2e ./internal/cfoauth/... ./internal/cli/... ./internal/credstore/credtest/... | tee "$RUNNER_TEMP/tests-e2e.json" | jq -j --unbuffered '.Output // empty'
+          go test -json -count=1 -timeout 900s -tags kedgr_e2e ./internal/cfoauth/... ./internal/cli/... ./internal/credstore/credtest/... | tee "$RUNNER_TEMP/tests-e2e.json" | jq -j --unbuffered '.Output // empty'
 
       - name: Upload failed test events
         if: failure() && runner.os != 'Linux'
