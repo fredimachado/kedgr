@@ -1867,91 +1867,95 @@ func TestCloudflareAccessScopesBeforePolicy(t *testing.T) {
 	})
 }
 
+// installCloudflareConsentBrowser completes each browser authorization with
+// exactly the scopes that were asked for.
+func installCloudflareConsentBrowser(t *testing.T, fake *cftest.OAuthFake, browserOpens *atomic.Int32) {
+	t.Helper()
+	origBrowser := cloudflareBrowserOpener
+	cloudflareBrowserOpener = func(_ context.Context, link string) error {
+		browserOpens.Add(1)
+		go func() {
+			hc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			r1, err := hc.Get(link)
+			if err != nil {
+				t.Errorf("start URL: %v", err)
+				return
+			}
+			r1.Body.Close()
+			authURL := r1.Header.Get("Location")
+			parsed, err := url.Parse(authURL)
+			if err != nil {
+				t.Errorf("parse auth URL: %v", err)
+				return
+			}
+			fake.Configure(cftest.OAuthConfig{
+				ClientID:    parsed.Query().Get("client_id"),
+				GrantID:     "grant-confirm-upgraded",
+				RedirectURI: parsed.Query().Get("redirect_uri"),
+				Scopes:      strings.Fields(parsed.Query().Get("scope")),
+				Accounts:    []string{"acct-shop"},
+				ExpiresIn:   3600,
+			})
+			r2, err := hc.Get(authURL)
+			if err != nil {
+				t.Errorf("authorize URL: %v", err)
+				return
+			}
+			r2.Body.Close()
+			r3, err := http.Get(r2.Header.Get("Location"))
+			if err != nil {
+				t.Errorf("callback URL: %v", err)
+				return
+			}
+			r3.Body.Close()
+		}()
+		return nil
+	}
+	t.Cleanup(func() { cloudflareBrowserOpener = origBrowser })
+}
+
+// snapshotBeforeCloudflareCreate records out when the first token create
+// request reaches the fake Cloudflare.
+func snapshotBeforeCloudflareCreate(t *testing.T, out *bytes.Buffer, snapshot *string) {
+	t.Helper()
+	origRT, err := cloudflareRuntimeProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens") && *snapshot == "" {
+			*snapshot = out.String()
+		}
+		var body bytes.Buffer
+		_, _ = body.ReadFrom(r.Body)
+		upstream := strings.TrimSuffix(origRT.APIBase, "/client/v4") + r.URL.RequestURI()
+		req, _ := http.NewRequestWithContext(r.Context(), r.Method, upstream, bytes.NewReader(body.Bytes()))
+		req.Header = r.Header.Clone()
+		resp, rErr := http.DefaultClient.Do(req)
+		if rErr != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(proxy.Close)
+	prevRT := cloudflareRuntimeProvider
+	cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+		rt := origRT
+		rt.APIBase = proxy.URL + "/client/v4"
+		return rt, nil
+	}
+	t.Cleanup(func() { cloudflareRuntimeProvider = prevRT })
+}
+
 func TestCloudflareAccessConfirmShowsResolvedPreviewBeforeIssuance(t *testing.T) {
 	t.Setenv("KEDGR_ENV", "")
 	t.Setenv("CI", "")
 
 	stdScopes, _ := cfoauth.ProfileScopes("dns")
-
-	installBrowser := func(t *testing.T, fake *cftest.OAuthFake, browserOpens *atomic.Int32) {
-		t.Helper()
-		origBrowser := cloudflareBrowserOpener
-		cloudflareBrowserOpener = func(_ context.Context, link string) error {
-			browserOpens.Add(1)
-			go func() {
-				hc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-				r1, err := hc.Get(link)
-				if err != nil {
-					t.Errorf("start URL: %v", err)
-					return
-				}
-				r1.Body.Close()
-				authURL := r1.Header.Get("Location")
-				parsed, err := url.Parse(authURL)
-				if err != nil {
-					t.Errorf("parse auth URL: %v", err)
-					return
-				}
-				fake.Configure(cftest.OAuthConfig{
-					ClientID:    parsed.Query().Get("client_id"),
-					GrantID:     "grant-confirm-upgraded",
-					RedirectURI: parsed.Query().Get("redirect_uri"),
-					Scopes:      strings.Fields(parsed.Query().Get("scope")),
-					Accounts:    []string{"acct-shop"},
-					ExpiresIn:   3600,
-				})
-				r2, err := hc.Get(authURL)
-				if err != nil {
-					t.Errorf("authorize URL: %v", err)
-					return
-				}
-				r2.Body.Close()
-				r3, err := http.Get(r2.Header.Get("Location"))
-				if err != nil {
-					t.Errorf("callback URL: %v", err)
-					return
-				}
-				r3.Body.Close()
-			}()
-			return nil
-		}
-		t.Cleanup(func() { cloudflareBrowserOpener = origBrowser })
-	}
-
-	wrapAPIBeforeCreate := func(t *testing.T, out *bytes.Buffer, snapshot *string) {
-		t.Helper()
-		origRT, err := cloudflareRuntimeProvider()
-		if err != nil {
-			t.Fatal(err)
-		}
-		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens") && *snapshot == "" {
-				*snapshot = out.String()
-			}
-			var body bytes.Buffer
-			_, _ = body.ReadFrom(r.Body)
-			upstream := strings.TrimSuffix(origRT.APIBase, "/client/v4") + r.URL.RequestURI()
-			req, _ := http.NewRequestWithContext(r.Context(), r.Method, upstream, bytes.NewReader(body.Bytes()))
-			req.Header = r.Header.Clone()
-			resp, rErr := http.DefaultClient.Do(req)
-			if rErr != nil {
-				w.WriteHeader(http.StatusBadGateway)
-				return
-			}
-			defer resp.Body.Close()
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(resp.StatusCode)
-			_, _ = io.Copy(w, resp.Body)
-		}))
-		t.Cleanup(proxy.Close)
-		prevRT := cloudflareRuntimeProvider
-		cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
-			rt := origRT
-			rt.APIBase = proxy.URL + "/client/v4"
-			return rt, nil
-		}
-		t.Cleanup(func() { cloudflareRuntimeProvider = prevRT })
-	}
 
 	t.Run("connect_with_confirm_displays_resolved_policy_before_token_create", func(t *testing.T) {
 		agent := newFakeConnectAgent(t, "shop", "prod")
@@ -1964,7 +1968,7 @@ func TestCloudflareAccessConfirmShowsResolvedPreviewBeforeIssuance(t *testing.T)
 			f.AddAccount("acct-shop", "Shop").AddZone("example.com")
 		})
 		var browserOpens atomic.Int32
-		installBrowser(t, fake, &browserOpens)
+		installCloudflareConsentBrowser(t, fake, &browserOpens)
 
 		prevTTY := cloudflareIsTTY
 		cloudflareIsTTY = func(any) bool { return true }
@@ -1980,7 +1984,7 @@ func TestCloudflareAccessConfirmShowsResolvedPreviewBeforeIssuance(t *testing.T)
 
 		var out, errs bytes.Buffer
 		var beforeCreate string
-		wrapAPIBeforeCreate(t, &out, &beforeCreate)
+		snapshotBeforeCloudflareCreate(t, &out, &beforeCreate)
 
 		code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
 		if code != 0 || errs.Len() != 0 {
@@ -2072,7 +2076,7 @@ func TestCloudflareAccessConfirmShowsResolvedPreviewBeforeIssuance(t *testing.T)
 		}
 
 		var browserOpens atomic.Int32
-		installBrowser(t, fake, &browserOpens)
+		installCloudflareConsentBrowser(t, fake, &browserOpens)
 
 		prevTTY := cloudflareIsTTY
 		cloudflareIsTTY = func(any) bool { return true }
@@ -2088,7 +2092,7 @@ func TestCloudflareAccessConfirmShowsResolvedPreviewBeforeIssuance(t *testing.T)
 
 		var out, errs bytes.Buffer
 		var beforeCreate string
-		wrapAPIBeforeCreate(t, &out, &beforeCreate)
+		snapshotBeforeCloudflareCreate(t, &out, &beforeCreate)
 
 		code := runCloudflareRotate([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs)
 		if code != 0 || errs.Len() != 0 {
@@ -2205,7 +2209,7 @@ func TestCloudflareEquivalentManagedAccessCredentialWithNarrowSession(t *testing
 
 	stdScopes, _ := cfoauth.ProfileScopes("dns")
 
-	setup := func(t *testing.T) (*fakeConnectAgent, string, *cftest.OAuthFake) {
+	setup := func(t *testing.T, scopes []string) (*fakeConnectAgent, string, *cftest.OAuthFake) {
 		t.Helper()
 		agent := newFakeConnectAgent(t, "shop", "prod")
 		dir := writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)
@@ -2214,7 +2218,7 @@ func TestCloudflareEquivalentManagedAccessCredentialWithNarrowSession(t *testing
 			t.Fatal(err)
 		}
 		var zoneID string
-		fake, _ := setupCloudflareOAuthFixture(t, stdScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		fake, _ := setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
 			zoneID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
 		})
 		accessPolicy, err := cloudflare.ResolvePolicy("acct-shop", cloudflare.Requirements{
@@ -2283,7 +2287,7 @@ func TestCloudflareEquivalentManagedAccessCredentialWithNarrowSession(t *testing
 	}
 
 	t.Run("dry_run_reports_unresolved_managed_action_without_claiming_update_or_additions", func(t *testing.T) {
-		_, cfg, fake := setup(t)
+		_, cfg, fake := setup(t, stdScopes)
 		beforeCalls := len(fake.Calls())
 
 		var out, errs bytes.Buffer
@@ -2339,7 +2343,7 @@ func TestCloudflareEquivalentManagedAccessCredentialWithNarrowSession(t *testing
 	})
 
 	t.Run("interactive_connect_authorizes_then_resolves_to_noop_without_creating_token", func(t *testing.T) {
-		agent, cfg, fake := setup(t)
+		agent, cfg, fake := setup(t, stdScopes)
 		var browserOpens atomic.Int32
 		origBrowser := cloudflareBrowserOpener
 		cloudflareBrowserOpener = func(_ context.Context, link string) error {
@@ -2411,4 +2415,94 @@ func TestCloudflareEquivalentManagedAccessCredentialWithNarrowSession(t *testing
 			t.Fatalf("equivalent managed Access connect unexpectedly mutated tokens or agent")
 		}
 	})
+
+	for _, tc := range []struct {
+		name              string
+		signedIn, confirm bool
+	}{
+		{name: "confirm", confirm: true},
+		{name: "prompt"},
+		{name: "prompt_without_extra_sign_in", signedIn: true},
+	} {
+		t.Run("expired_replacement_names_every_grant_before_token_create_"+tc.name, func(t *testing.T) {
+			scopes := stdScopes
+			if tc.signedIn {
+				scopes = requiredCloudflareOAuthScopes(true, true)
+			}
+			agent, cfg, fake := setup(t, scopes)
+			cur := agent.credential.Current
+			expired := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+			cur.ExpiresAt = &expired
+			if _, ok := fake.SeedAccountToken(cftest.SeedTokenFixture{AccountID: cur.AccountID, ID: cur.ID, Status: "active", ExpiresOn: expired.Format(time.RFC3339)}); !ok {
+				t.Fatal("failed to expire managed token")
+			}
+			var browserOpens atomic.Int32
+			installCloudflareConsentBrowser(t, fake, &browserOpens)
+
+			prevTTY := cloudflareIsTTY
+			cloudflareIsTTY = func(any) bool { return true }
+			t.Cleanup(func() { cloudflareIsTTY = prevTTY })
+
+			var out, errs bytes.Buffer
+			var beforeCreate string
+			snapshotBeforeCloudflareCreate(t, &out, &beforeCreate)
+
+			origConfirm := cloudflareConfirmFunc
+			var prompts []string
+			var atLastPrompt string
+			cloudflareConfirmFunc = func(_ context.Context, _ io.Writer, prompt, _ string) (bool, error) {
+				prompts = append(prompts, prompt)
+				atLastPrompt = out.String()
+				return true, nil
+			}
+			t.Cleanup(func() { cloudflareConfirmFunc = origConfirm })
+
+			args := []string{"--context", "shop/prod", "--config", cfg}
+			wantPrompts := []string{"Authorize additional Cloudflare permissions? [y/N] "}
+			switch {
+			case tc.signedIn:
+				wantPrompts = []string{"Replace managed Cloudflare credential " + cur.ID + " and retire it after verification? [y/N] "}
+			case tc.confirm:
+				args = append(args, "--confirm", "shop/prod")
+			default:
+				wantPrompts = append(wantPrompts, "Update the managed credential? [y/N] ")
+			}
+			zoneID := cur.ZoneIDs[0]
+			wantPolicy := "\nPolicy:\n" +
+				"  Access: Apps and Policies Write (account)\n" +
+				"  Access: Organizations, Identity Providers, and Groups Write (account)\n" +
+				"  Cloudflare Tunnel Write (account)\n" +
+				"  DNS Write (example.com, " + zoneID + ")\n" +
+				"  Zone Read (example.com, " + zoneID + ")\n\n"
+			if tc.signedIn {
+				if code := runCloudflareConnect(append(slices.Clone(args), "--dry-run"), &out, &errs); code != 0 || !strings.Contains(out.String(), wantPolicy) {
+					t.Errorf("dry-run exit=%d, must name every grant:\n%s", code, out.String())
+				}
+				out.Reset()
+			}
+			if code := runCloudflareConnect(args, &out, &errs); code != 0 || errs.Len() != 0 {
+				t.Fatalf("connect exit=%d err=%q out=%q", code, errs.String(), out.String())
+			}
+			if !slices.Equal(prompts, wantPrompts) {
+				t.Fatalf("prompts = %q, want %q", prompts, wantPrompts)
+			}
+
+			shown := []string{beforeCreate}
+			if !tc.confirm {
+				shown = append(shown, atLastPrompt)
+			}
+			for _, text := range shown {
+				resolved, found := text, true
+				if !tc.signedIn {
+					_, resolved, found = strings.Cut(text, "Resolved after authorization:\n")
+				}
+				if !found || !strings.Contains(resolved, wantPolicy) || !strings.Contains(resolved, "Replace the managed Cloudflare credential") {
+					t.Fatalf("resolved preview must name every grant%q:\n%s", wantPolicy, text)
+				}
+				if strings.Contains(resolved, "Add account-wide permissions:") || strings.Contains(resolved, "Added permissions:") {
+					t.Fatalf("unchanged grants shown as added:\n%s", resolved)
+				}
+			}
+		})
+	}
 }

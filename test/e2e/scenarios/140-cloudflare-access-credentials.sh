@@ -488,6 +488,13 @@ jq -e --arg acct "com.cloudflare.api.account.$acct_id" '
   and ([.checks[] | select(.kind=="access_apps" and .state=="ok")] | length) == 1
 ' <<<"$st4" >/dev/null || die "step 4 token policy or checks unexpected" "$st4"
 
+# The preview shown before the last answer names every grant of the new token.
+dns_zone=$(jq -er '.current.zone_ids | select(length == 1) | .[0]' <<<"$st4") || die "read step 4 zone ID"
+grants4=("Access: Apps and Policies Write (account)" "Access: Organizations, Identity Providers, and Groups Write (account)"
+  "Cloudflare Tunnel Write (account)" "DNS Write (example.com, $dns_zone)" "Zone Read (example.com, $dns_zone)")
+shown4=$(awk '$0=="Policy:" {on=1; next} $0=="" {on=0} on' "$LOG/tui-cf140-upgrade/preview.txt") || die "read step 4b preview"
+[ "$shown4" = "$(printf '  %s\n' "${grants4[@]}")" ] || die "step 4b preview did not name every grant of the new token" "$(cat "$LOG/tui-cf140-upgrade/preview.txt")"
+
 # Confirm old token was deleted ONLY AFTER agent-side persisted credential verification and
 # Access checks succeeded (1=CLI check, 2=agent pre-install check, 3=agent persisted readback,
 # 4+=agent pre-retirement status checks, all strictly between tokens_create and tokens_delete).

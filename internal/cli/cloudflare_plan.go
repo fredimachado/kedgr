@@ -40,6 +40,7 @@ type cloudflarePlan struct {
 	authorizedAdditional  bool
 	accessPermissions     bool
 	unresolvedPermissions []string
+	grants                []string // every grant of the resolved Policy
 	existingMode          string
 	existingTokenID       string
 	expiryKnown           bool
@@ -309,6 +310,7 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 	}
 
 	plannedGrants := formatPolicyGrants(policy, groupNames, zoneNames)
+	plan.grants, _ = splitFreshGrants(plannedGrants, nil)
 	switch {
 	case target.status.Previous != nil:
 		plan.Action = "resume_required"
@@ -910,6 +912,15 @@ func writeCloudflareConnectText(out io.Writer, plan cloudflarePlan, s cliStyle) 
 		fmt.Fprintln(out, "\n"+s.paint(toneBold, "Removed permissions:"))
 		for _, item := range plan.Removed {
 			fmt.Fprintln(out, "  "+s.paint(toneError, "- "+terminalSafe(item)))
+		}
+	}
+	// A replacement's headings above name only what changes, which can be
+	// nothing. Creation and migration name every grant there already. Only a
+	// resolved policy has grants.
+	if plan.Action == "replace" && len(plan.grants) > 0 {
+		fmt.Fprintln(out, "\n"+s.paint(toneBold, "Policy:"))
+		for _, item := range plan.grants {
+			fmt.Fprintf(out, "  %s\n", terminalSafe(item))
 		}
 	}
 	if len(plan.unresolvedPermissions) > 0 {
