@@ -19,6 +19,10 @@ import (
 const (
 	stateFileName  = "state.json"
 	maxRecordBytes = trivy.MaxReportBytes + 4096
+	// reportGrowthBytes is what a finished scan's report leaves free below trivy.MaxReportBytes. Later copies of the
+	// report carry the same images with more around them: a moved schedule, a failure reason, longer timestamps and a
+	// new server name. Past the limit every reader would refuse them.
+	reportGrowthBytes = 512
 )
 
 var (
@@ -118,6 +122,11 @@ func readRecord(dir string) (record, error) {
 
 func saveRecord(dir string, r record) error {
 	if dir == "" || r.Version != 1 {
+		return errInvalidRecord
+	}
+	// The reader bounds the report by itself, below the limit of the whole record.
+	report, err := json.Marshal(r.Report)
+	if err != nil || len(report) > trivy.MaxReportBytes {
 		return errInvalidRecord
 	}
 	r.Claimed = r.Claimed.UTC()
