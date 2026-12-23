@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image/color"
 	"net/http"
 	"strings"
@@ -225,6 +226,9 @@ func TestDashboardContextKeyReturnsToPicker(t *testing.T) {
 		{"interrupt after c", []string{"c", "ctrl+c"}, nil, dashboardResult{code: 130}, ""},
 		{"failure after c", []string{"c"}, errors.New("renderer broke with secret-token-value"), dashboardResult{code: 1}, "ui stopped: renderer broke with [redacted]\n"},
 		{"stopped by its context after c", []string{"c"}, context.Canceled, dashboardResult{code: 130}, ""},
+		{"killed read after c", []string{"c"}, fmt.Errorf("%w: %w", tea.ErrProgramKilled, errors.New("read input: device gone with secret-token-value")), dashboardResult{code: 1}, "ui stopped: read input: device gone with [redacted]\n"},
+		{"bare program killed", nil, tea.ErrProgramKilled, dashboardResult{code: 130}, ""},
+		{"killed wrapping canceled", nil, fmt.Errorf("%w: %w", tea.ErrProgramKilled, context.Canceled), dashboardResult{code: 130}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := loadedModel(t, 120, 40)

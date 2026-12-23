@@ -124,8 +124,11 @@ func chooseFilteredContext(ctx context.Context, path string, choices []targetCho
 	if model.dismissed {
 		return scope.ID{}, false, nil
 	}
+	if uiCancelled(err) {
+		return scope.ID{}, false, context.Canceled
+	}
 	if err != nil {
-		return scope.ID{}, false, err
+		return scope.ID{}, false, errors.New(uiStoppedText(err))
 	}
 	return selected, true, nil
 }
