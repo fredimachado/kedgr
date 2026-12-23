@@ -103,9 +103,9 @@ func (e *daemon) hello(ctx context.Context, nodeID string) (int, ServerFault, bo
 const remoteConnectTimeout = 5 * time.Second
 
 // remoteHeaderTimeout bounds the wait for a registered server's node to answer a request that nothing else bounds: a log
-// stream, whose context may last as long as the person reading it, and the handshake of an exec or attach stream, whose
-// context outlives the request that opened it. Once the node answers, the stream lasts as long as its context. Every other
-// remote request is bounded already: by the client's timeout, or by the deadline a stream request must carry.
+// stream or a live event feed, whose context may last as long as its reader, and the handshake of an exec or attach stream,
+// whose context outlives the request that opened it. Once the node answers, the stream lasts as long as its context. Every
+// other remote request is bounded already: by the client's timeout, or by the deadline a stream request must carry.
 const remoteHeaderTimeout = 30 * time.Second
 
 // errNoAnswer is a registered server's node that took a request and did not answer it within remoteHeaderTimeout.

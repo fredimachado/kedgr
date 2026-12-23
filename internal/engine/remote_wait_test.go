@@ -32,8 +32,8 @@ func withholdingNode(release <-chan struct{}, held chan<- string) http.Handler {
 }
 
 // A registered server's node that accepts a streamed or upgraded request and never answers it does not hold the agent: an
-// exec session's start, an attach and a log stream each fail with a fixed text once remoteHeaderTimeout has passed, even
-// on a context that is never cancelled.
+// exec session's start, an attach, a log stream and a live event feed each fail with a fixed text once remoteHeaderTimeout
+// has passed, even on a context that is never cancelled.
 func TestRemoteStreamsBoundTheWaitForAnAnswer(t *testing.T) {
 	for name, open := range map[string]func(ctx context.Context, h *daemon) error{
 		"exec start": func(ctx context.Context, h *daemon) error {
@@ -50,6 +50,10 @@ func TestRemoteStreamsBoundTheWaitForAnAnswer(t *testing.T) {
 		},
 		"log stream": func(ctx context.Context, h *daemon) error {
 			_, _, err := h.Open(ctx, "c1", logs.OpenOptions{Follow: true})
+			return err
+		},
+		"live events": func(ctx context.Context, h *daemon) error {
+			_, err := h.Events(ctx, time.Time{}, EventFilter{})
 			return err
 		},
 	} {
@@ -119,7 +123,7 @@ func TestRemoteStreamThatEndsAtOnceIsEmpty(t *testing.T) {
 }
 
 // The bound covers only the wait for the node's answer: an attach the node answers at once stays open past it, and a log
-// stream whose headers came at once keeps streaming.
+// stream or a live event feed whose headers came at once keeps streaming.
 func TestRemoteStreamsOutliveTheBoundOnceAnswered(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newPipeListener()
@@ -132,6 +136,12 @@ func TestRemoteStreamsOutliveTheBoundOnceAnswered(t *testing.T) {
 				w.(http.Flusher).Flush()
 				<-time.After(2 * remoteHeaderTimeout)
 				io.WriteString(w, "late line\n") //nolint:errcheck // The agent's read determines the result.
+				return
+			}
+			if r.URL.Path == "/v1.44/events" {
+				w.(http.Flusher).Flush()
+				<-time.After(2 * remoteHeaderTimeout)
+				io.WriteString(w, dieLine) //nolint:errcheck // The agent's read determines the result.
 				return
 			}
 			conn, rw, err := w.(http.Hijacker).Hijack()
@@ -163,6 +173,14 @@ func TestRemoteStreamsOutliveTheBoundOnceAnswered(t *testing.T) {
 		defer r.Close() //nolint:errcheck // The read determines the result.
 		if b, err := io.ReadAll(r); err != nil || string(b) != "late line\n" {
 			t.Errorf("log stream read %q, %v; want the line sent after the bound", b, err)
+		}
+		feed, err := h.Events(ctx, time.Time{}, EventFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer feed.Close() //nolint:errcheck // The read determines the result.
+		if ev, err := feed.Next(); err != nil || ev.Action != "die" || ev.ID != "c1" {
+			t.Errorf("event feed read %+v, %v; want the event sent after the bound", ev, err)
 		}
 	})
 }
