@@ -154,6 +154,20 @@ func TestCleanupRefusesAParkedCopyItsSourceStillHolds(t *testing.T) {
 			h.srcRow("source", phase, cleanupAttempt)
 		}, cleanupMoveOpen})
 	}
+	// A server that refuses the token did answer, so its 401 names the token and the entry's variable; any other refusal
+	// keeps the text of an answer that confirms nothing.
+	for _, status := range []int{401, 403, 409, 503} {
+		copyWant, sourceWant := cleanupCopyUnknown, cleanupSourceUnknown
+		if status == 401 {
+			const rest = " does not accept the token of the local CLI configuration: nothing was removed. For this command only, set CLEANUP_TOKEN " +
+				"to an admin token that both servers accept (the variable is read before the credential store), then run kedgr migrate --cleanup again"
+			copyWant, sourceWant = "this server"+rest, "the server this copy was moved from"+rest
+		}
+		refused := map[string]int{"GET handoff": status}
+		cases = append(cases,
+			tc{fmt.Sprintf("the new server answers %d", status), func(h *parkedCleanupHarness) { h.agent.refused = refused }, copyWant},
+			tc{fmt.Sprintf("the source answers %d", status), func(h *parkedCleanupHarness) { h.src.refused = refused }, sourceWant})
+	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			h := newParkedCleanupHarness(t, true)
@@ -254,6 +268,9 @@ func TestParseSourceMove(t *testing.T) {
 		return api.HandoffStatus{Side: side, Phase: phase, Attempt: attempt, From: "10.0.0.1:7710", To: "10.0.0.2:7710", Since: &since,
 			KeyID: key, Caller: admin}
 	}
+	noRow := func(a api.HandoffAppStatus, v api.HandoffVolumeStatus) api.HandoffStatus {
+		return api.HandoffStatus{KeyID: key, Caller: admin, Apps: []api.HandoffAppStatus{a}, Volumes: []api.HandoffVolumeStatus{v}}
+	}
 	receipt := func(st *api.HandoffStatus) { st.Receipt = "cmVjZWlwdA==" }
 	completed := func(st *api.HandoffStatus) { st.Completed = true }
 	with := func(st api.HandoffStatus, edits ...func(*api.HandoffStatus)) api.HandoffStatus {
@@ -269,6 +286,10 @@ func TestParseSourceMove(t *testing.T) {
 		gaveUp bool // of cleanupAttempt
 	}{
 		{"no row", api.HandoffStatus{KeyID: key, Caller: admin}, true, true},
+		// Every field the agent fills from what it reads live.
+		{"no row, with live apps and volumes", noRow(api.HandoffAppStatus{Name: "api", Release: 3, Compose: true, Stateful: true, Startable: true,
+			Reason: "x", Servers: []string{"one"}, Labels: []api.HandoffPlacementLabels{{Role: "web"}}},
+			api.HandoffVolumeStatus{Name: "data", Movable: true, Reason: "x"}), true, true},
 		// One accepted answer per pair the agent writes (internal/agent/handoff.go under the handoff table's CHECKs).
 		{"source stopping", row("source", "stopping", cleanupAttempt), true, false},
 		{"source parked", row("source", "parked", cleanupAttempt), true, false},
@@ -302,6 +323,16 @@ func TestParseSourceMove(t *testing.T) {
 		// only where the state can hold a completion: a moved or cleared source, or an arrived target (R472-F1).
 		{"a no-row answer with since", api.HandoffStatus{Since: &since, KeyID: key, Caller: admin}, false, false},
 		{"a completed no-row answer", api.HandoffStatus{Completed: true, KeyID: key, Caller: admin}, false, false},
+		// The agent fills these fields of an app and a volume only from a move it recorded.
+		{"a no-row answer with an app's target", noRow(api.HandoffAppStatus{Name: "api", Target: 4}, api.HandoffVolumeStatus{}), false, false},
+		{"a no-row answer with a pulled app", noRow(api.HandoffAppStatus{Name: "api", Pulled: true}, api.HandoffVolumeStatus{}), false, false},
+		{"a no-row answer with a done app", noRow(api.HandoffAppStatus{Name: "api", Done: true}, api.HandoffVolumeStatus{}), false, false},
+		{"a no-row answer with a running app", noRow(api.HandoffAppStatus{Name: "api", Running: true}, api.HandoffVolumeStatus{}), false, false},
+		{"a no-row answer with a restarted app", noRow(api.HandoffAppStatus{Name: "api", Restarted: true}, api.HandoffVolumeStatus{}), false, false},
+		{"a no-row answer with a start to reconcile", noRow(api.HandoffAppStatus{Name: "api", Reconcile: "op1"}, api.HandoffVolumeStatus{}), false, false},
+		{"a no-row answer with a volume's status", noRow(api.HandoffAppStatus{}, api.HandoffVolumeStatus{Name: "data", Status: "done"}), false, false},
+		{"a no-row answer with a volume's size", noRow(api.HandoffAppStatus{}, api.HandoffVolumeStatus{Name: "data", Size: 1}), false, false},
+		{"a no-row answer with a volume's digest", noRow(api.HandoffAppStatus{}, api.HandoffVolumeStatus{Name: "data", SHA256: "ab"}), false, false},
 		{"a no-row answer with a receipt", api.HandoffStatus{Receipt: "cmVjZWlwdA==", KeyID: key, Caller: admin}, false, false},
 		{"a receipt on a parked source", with(row("source", "parked", cleanupAttempt), receipt), false, false},
 		{"a receipt on a cleared source", with(row("source", "cleared", cleanupAttempt), receipt, completed), false, false},

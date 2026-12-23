@@ -215,12 +215,19 @@ func TestRestoreActsOnWhatTheSourceHolds(t *testing.T) {
 // Recovery says the environment runs on the old server again only when that server's answer shows no move. An answer
 // without a phase that the agent cannot write confirms nothing, and nothing is sent (#499).
 func TestRestoreReadsNoMoveOnlyFromAWholeAnswer(t *testing.T) {
-	h := newMoveHarness(t)
-	h.src.statusBody = `{"attempt":"` + moveAttempt + `","key_id":"c42f09266aabacab","caller":{"scope":"admin"}}`
-	m := h.newRun(false, false)
-	m.stoppedAt = "park"
-	m.restore(t.Context(), moveAttempt)
-	if want := []string{"stopped at: restore; " + migrateRecoveryUnconfirmed}; !slices.Equal(m.lines, want) || len(posts(h.src)) != 0 {
-		t.Fatalf("lines %q, want %q; requests %q", m.lines, want, posts(h.src))
+	for name, field := range map[string]string{
+		"an attempt":      `"attempt":"` + moveAttempt + `"`,
+		"an app's target": `"apps":[{"name":"api","release":3,"target":4}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.statusBody = `{` + field + `,"key_id":"c42f09266aabacab","caller":{"scope":"admin"}}`
+			m := h.newRun(false, false)
+			m.stoppedAt = "park"
+			m.restore(t.Context(), moveAttempt)
+			if want := []string{"stopped at: restore; " + migrateRecoveryUnconfirmed}; !slices.Equal(m.lines, want) || len(posts(h.src)) != 0 {
+				t.Fatalf("lines %q, want %q; requests %q", m.lines, want, posts(h.src))
+			}
+		})
 	}
 }

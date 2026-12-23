@@ -674,6 +674,7 @@ func TestMigrateRefusesAnAnswerTheAgentCannotWrite(t *testing.T) {
 		"an attempt and addresses without a phase": `{` + row + agent + `}`,
 		"a side without a phase":                   `{"side":"source",` + agent + `}`,
 		"completed without a phase":                `{"completed":true,` + agent + `}`,
+		"an app's target without a phase":          `{"apps":[{"name":"api","release":3,"target":4,"startable":true}],` + agent + `}`,
 		"no key ID":                                `{"caller":{"scope":"admin"}}`,
 		"an unknown phase":                         `{"phase":"paused","side":"source","since":"2026-12-09T10:00:00Z",` + row + agent + `}`,
 		"a sealed arrival without since":           `{"phase":"arrived","side":"target","completed":true,` + row + agent + `}`,
@@ -1551,7 +1552,7 @@ func TestRecoveryWithNoMoveSaysTheCopyStays(t *testing.T) {
 				s, err := server(c, keyFile)
 				// The source gives the move up elsewhere while this run installs: recovery finds no move.
 				return afterInstall{s, func() {
-					h.src.locked(func() { r := &h.src.row; r.Phase, r.Side, r.Attempt, r.From, r.To = "", "", "", "", "" })
+					h.src.locked(func() { h.src.row = movingRow() })
 				}}, err
 			}
 			if m.run(context.Background()) {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"kedgr/internal/agentclient"
@@ -28,7 +29,9 @@ const (
 	cleanupNeedsToken   = "cleanup needs this environment's token from the local CLI configuration to ask the move's agents: nothing was removed"
 	// The local CLI configuration is needed only to infer the project; --project or the manifest's project needs none.
 	cleanupNeedsProject = "cleanup needs the local CLI configuration to find this environment's project, and no location for it is known: give --project, or --config or KEDGR_CONFIG"
-	// A parked target copy is removed only once its source gave the move up (plan-472 A2).
+	// A parked target copy is removed only once its source gave the move up (plan-472 A2). cleanupTokenNotBoth is a 401 from
+	// either of its two servers: the first %s names the server, the second the variable the local entry names.
+	cleanupTokenNotBoth  = "%s does not accept the token of the local CLI configuration: nothing was removed. For this command only, set %s to an admin token that both servers accept (the variable is read before the credential store), then run kedgr migrate --cleanup again"
 	cleanupCopyUnknown   = "this server's agent did not confirm the stopped copy cleanup found, so nothing was removed: check that kedgr.service runs here and run kedgr migrate --cleanup again"
 	cleanupNotFromSource = "the local CLI configuration does not name the server this copy was moved from, by the address the move recorded, so cleanup cannot confirm the move was given up: nothing was removed. If the environment has moved on to another server since, run kedgr migrate --cleanup again with --config and a second configuration file whose entry names the server this copy came from"
 	cleanupSourceUnknown = "cleanup could not confirm with the server this copy was moved from that the move was given up: nothing was removed; run kedgr migrate --cleanup again once that server's agent answers"
@@ -58,16 +61,18 @@ type sourceMove struct {
 	side, phase, attempt string
 }
 
-// parseSourceMove accepts only an answer the agent can write (internal/agent/handoff.go:60-74 under the handoff table's
-// CHECKs, internal/state/schema.go:79-90). Every field of a row is checked, the required ones as well as the forbidden
-// ones; anything else, including {} and null, which decode to the zero value, is refused (plan-472 F1, R472-F1, R472-F7).
+// parseSourceMove accepts only an answer the agent can write (handleHandoffStatus in internal/agent/handoff.go, under the
+// CHECKs of the handoff table in internal/state/schema.go). Every field of a row is checked, the required ones as well as the forbidden
+// ones. Without a row, the fields the agent fills only from a move it recorded are forbidden too, in the answer and in each
+// app and volume (showsRecordedMove); what it reads live is not checked. Anything else, including {} and null, which decode
+// to the zero value, is refused (plan-472 F1, R472-F1, R472-F7).
 func parseSourceMove(st api.HandoffStatus) (sourceMove, bool) {
 	if !setup.ValidKeyID(st.KeyID) || st.Caller.Scope != "admin" || st.Caller.Agent {
 		return sourceMove{}, false
 	}
 	if st.Phase == "" { // no row: every row field is absent
 		return sourceMove{}, st.Side == "" && st.Attempt == "" && st.From == "" && st.To == "" && st.Since == nil && st.Receipt == "" &&
-			!st.Completed
+			!st.Completed && !showsRecordedMove(st)
 	}
 	// Which pairs carry a receipt, which may hold a completion, and which must (the schema's CHECKs on receipt, completion
 	// and phase 'cleared'). The agent sends a receipt on a moved source only, and always there; completed is true exactly
@@ -88,6 +93,16 @@ func parseSourceMove(st api.HandoffStatus) (sourceMove, bool) {
 		return sourceMove{}, false
 	}
 	return sourceMove{row: true, side: st.Side, phase: st.Phase, attempt: st.Attempt}, true
+}
+
+// showsRecordedMove reports whether an app or a volume of the answer carries a field that no agent since v2.2.0-rc.1, the
+// first with GET handoff, fills from what it reads live.
+func showsRecordedMove(st api.HandoffStatus) bool {
+	return slices.ContainsFunc(st.Apps, func(a api.HandoffAppStatus) bool {
+		return a.Target != 0 || a.Pulled || a.Done || a.Running || a.Restarted || a.Reconcile != ""
+	}) || slices.ContainsFunc(st.Volumes, func(v api.HandoffVolumeStatus) bool {
+		return v.Status != "" || v.Size != 0 || v.SHA256 != ""
+	})
 }
 
 // gaveUp reports whether the source can no longer use the parked copy of attempt: it holds no move, another attempt, or
@@ -328,7 +343,10 @@ func (c *cleanupRun) givenUp(ctx context.Context, found setup.CleanupCopy) error
 		return err
 	}
 	live, err := a.status(ctx, false)
-	if err != nil || live.Side != "target" || live.Phase != "parked" || live.Attempt != found.Probe.Handoff.Attempt {
+	if err != nil {
+		return c.parkedCopyError(err, "this server", cleanupCopyUnknown)
+	}
+	if live.Side != "target" || live.Phase != "parked" || live.Attempt != found.Probe.Handoff.Attempt {
 		return errors.New(cleanupCopyUnknown)
 	}
 	src, addr, err := c.source()
@@ -340,7 +358,7 @@ func (c *cleanupRun) givenUp(ctx context.Context, found setup.CleanupCopy) error
 	}
 	st, err := src.status(ctx, false)
 	if err != nil {
-		return errors.New(cleanupSourceUnknown)
+		return c.parkedCopyError(err, "the server this copy was moved from", cleanupSourceUnknown)
 	}
 	move, ok := parseSourceMove(st)
 	if !ok {
@@ -350,6 +368,15 @@ func (c *cleanupRun) givenUp(ctx context.Context, found setup.CleanupCopy) error
 		return errors.New(cleanupMoveOpen)
 	}
 	return nil
+}
+
+// parkedCopyError is the refusal for err, a failed request to one of a parked copy's two servers: unknown, unless that
+// server refused the token.
+func (c *cleanupRun) parkedCopyError(err error, server, unknown string) error {
+	if refusedWith(err, http.StatusUnauthorized) {
+		return fmt.Errorf(cleanupTokenNotBoth, server, c.tokenEnv)
+	}
+	return errors.New(unknown)
 }
 
 // oldServerError is err, a failed request to the old server's agent, with its own text when the agent refused the token.
