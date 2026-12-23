@@ -569,6 +569,7 @@ const (
 	ComposeBindRoot               Code = "compose.bind_in_root"
 	ComposeVolumeBindRoot         Code = "compose.volume_bind_in_root"
 	ComposeExistingVolumeBindRoot Code = "compose.existing_volume_bind_in_root"
+	ComposeForeignDir             Code = "compose.foreign_files"
 	ComposeVolumeConfig           Code = "compose.volume_config"
 	ComposeHostVolume             Code = "compose.host_volume"
 	ComposeHostPrivileged         Code = "compose.host_privileged"
@@ -1199,6 +1200,7 @@ var parameterisedByCode = map[Code]paramSpec{
 	ComposeBindRoot:               {kind: actionable, allowsAdvice: true},
 	ComposeVolumeBindRoot:         {kind: actionable, allowsAdvice: true},
 	ComposeExistingVolumeBindRoot: {kind: actionable, allowsAdvice: true},
+	ComposeForeignDir:             {kind: actionable, allowsAdvice: true},
 	ComposeVolumeConfig:           {kind: actionable, allowsAdvice: true},
 	ComposeHostVolume:             {kind: actionable, allowsAdvice: true},
 	ComposeHostPrivileged:         {kind: actionable, allowsAdvice: true},

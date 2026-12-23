@@ -450,6 +450,8 @@ type composeInputs struct {
 	// Only, when it is not nil, limits the plan's actions to these services: a handoff start's up names them with
 	// --no-deps and removes no orphan, so nothing else changes.
 	Only map[string]bool
+	// Foreign is why the project's directory on the agent's server must not be replaced, or zero.
+	Foreign reason.Reason
 	// Secrets are what no plan or blocker may show, for an administrator either: both are stored. Only what is shown
 	// depends on them, never what the plan decides.
 	Secrets composeSecrets
@@ -517,6 +519,19 @@ func deviceBlocker(volume string) reason.Reason {
 
 func existingDeviceBlocker(volume, key string) reason.Reason {
 	return reason.ComposeExistingVolumeBindInRoot(volume, key)
+}
+
+// foreignBlocker refuses to replace dir, a project's directory on the agent's server, when it holds files Kedgr did not
+// write or cannot be listed.
+func foreignBlocker(dir string) reason.Reason {
+	foreign, err := engine.ForeignComposeFiles(dir)
+	switch {
+	case err != nil:
+		return errComposeFiles
+	case foreign:
+		return reason.ComposeForeignFiles(dir)
+	}
+	return reason.Reason{}
 }
 
 // insideComposeRoot reports whether path is relative, or is root itself or lies under it.
@@ -701,6 +716,9 @@ func checkedComposePlan(in composeInputs) (ComposePlan, []reason.Reason) {
 			shown := in.volumeName(name, live.Labels[composeLabelPrefix+"volume"])
 			blockers = append(blockers, existingDeviceBlocker(shown, declared[name]))
 		}
+	}
+	if !in.Foreign.IsZero() {
+		blockers = append(blockers, in.Foreign)
 	}
 	// Settings that reach the host need an administrator's token, for a deploy and for an adoption alike.
 	if !in.Admin {
@@ -1062,6 +1080,7 @@ func (c *Controller) composePlanIn(ctx context.Context, dir string, actor Actor,
 		Sources:        composeVolumeSources(req.ComposeFile, sortedKeys(cfg.Volumes)),
 		Expected:       expected,
 		Secrets:        c.composeSecretsOf(ctx, req),
+		Foreign:        foreignBlocker(c.composeDir(project)),
 	}
 	if services != nil {
 		in.Only = map[string]bool{}
@@ -1372,8 +1391,8 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 		// On another server the node has no directory for the project yet, so a restart or down there would find nothing:
 		// install the adopted files there, as replaceProjectDir did here, and start nothing (4d review F7).
 		if checked.Site.remote {
-			if _, _, err := checked.Site.RunCompose(ctx, engine.ComposeRun{Project: project, Dir: dir, Command: engine.ComposeInstall{}}); err != nil {
-				return failedAt(stepComposeAdoptionInstall, refusalOr(checked.Site.failure(err, errComposeFiles), errComposeFailed))
+			if _, stderr, err := checked.Site.RunCompose(ctx, engine.ComposeRun{Project: project, Dir: dir, Command: engine.ComposeInstall{}}); err != nil {
+				return failedAt(stepComposeAdoptionInstall, refusalOr(checked.Site.replaceFailure(err, stderr, errComposeFiles), errComposeFailed))
 			}
 		}
 		return c.finishComposePublish(ctx, op.ID, req, ing, state.Outcome{State: "succeeded", Protected: req.Manifest.Protected, Release: release, Settings: settings})
@@ -1412,7 +1431,7 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	_, stderr, err := checked.Site.RunCompose(upCtx, engine.ComposeRun{Project: project, Dir: dir, Files: files, Command: up, DockerConfig: auth})
 	if err != nil {
 		c.recordComposeUpFailure(ctx, op.ID, req, checked.Site, err, stderr)
-		err = checked.Site.failure(err, errComposeUp)
+		err = checked.Site.replaceFailure(err, stderr, errComposeUp)
 	} else if handoff && c.composeWorkloads(upCtx, checked.Site.host, project, req.handoffPins, false) != nil {
 		// Another operation can move a local tag between its check and up (#588). This comes before the guard, whose reason
 		// advises a deploy, which a move refuses.

@@ -11,6 +11,7 @@ const (
 	composePortAdvice             = "bind it to a private address"
 	composeBindRootAdvice         = "use a named volume or a path outside it"
 	composeExistingBindRootAdvice = "move its data out of that directory and remove the volume first"
+	composeForeignFilesAdvice     = "move them out, then deploy again"
 	composeVolumeConfigAdvice     = "restore its driver, options and labels in the file, or give the volume a new name"
 	composeHostAccessAdvice       = "deploy it with an admin token"
 	composeStatefulAllowAdvice    = "deploy with --allow-recreate and an admin token"
@@ -108,6 +109,17 @@ func ComposeExistingVolumeBindInRoot(volume, key string) Reason {
 		code:   ComposeExistingVolumeBindRoot,
 		text:   "volume " + ComposeVolumeName(volume, key) + " binds a path inside the server's Compose directory, which the next deploy replaces; " + composeExistingBindRootAdvice,
 		advice: composeExistingBindRootAdvice,
+		kind:   actionable,
+	}
+}
+
+// ComposeForeignFiles names dir, a project directory whose path Kedgr built. The caller never gives the name of what is
+// in it: that is outside text.
+func ComposeForeignFiles(dir string) Reason {
+	return Reason{
+		code:   ComposeForeignDir,
+		text:   "project directory " + safeHostDisplay(dir) + " holds files Kedgr did not write; " + composeForeignFilesAdvice,
+		advice: composeForeignFilesAdvice,
 		kind:   actionable,
 	}
 }

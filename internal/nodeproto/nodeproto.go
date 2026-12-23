@@ -97,6 +97,13 @@ type ComposeResult struct {
 // ComposeNotDeployed is the stderr of a restart or ps of a project with no directory on the node.
 const ComposeNotDeployed = "project not deployed on this server"
 
+// The stderr of an up or install the node refuses before it changes anything, with exit status 1. An agent that does not
+// know them reports a failed up.
+const (
+	ComposeForeignFiles = "project directory holds files Kedgr did not write"
+	ComposeDirUnread    = "project directory cannot be listed"
+)
+
 // ComposeCommitMarker is the file a node writes in a project's directory once Compose up exits 0 there: only a directory
 // that holds it is a deployed project, whose objects are Kedgr's on that node (4d review r2 F4). No ComposeFile's name may
 // be it, or the name it is written under first, or start with either as its first component, in any case: a file system

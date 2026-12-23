@@ -1395,6 +1395,7 @@ Compose rules to remember:
 - A `build:` section is refused. Compose apps deploy images only.
 - Settings that reach into the host (for example, privileged mode, host namespaces, extra capabilities, devices, host bind mounts, `env_file`, secrets or configs read from host files, or sharing a container outside the project) need an `admin` token. The full list is in the [spec](spec-v1.md#compose-app-deploy).
 - A bind mount or a volume's bind `device` (for example `driver_opts` with `o: bind` and a relative path such as `./data`) must not point inside the server's Compose directory, which each deploy replaces. Use a named volume or a host path outside that directory.
+- Keep your own files out of the app's own directory inside that Compose directory. A deploy, adoption or rollback that finds any there is refused before it touches the containers, with `project directory … holds files Kedgr did not write; move them out, then deploy again`. A dry run checks only the agent's own server. Entries whose names start with a dot are not protected: the deploy replaces the directory and deletes them.
 - A Compose deploy has no automatic rollback and takes no `--version`. The next deploy brings the project to its file.
 - **Compose apps on another server.** When `placement.server` names a server other than the agent's, `kedgr node` runs every Compose command (`config`, `hash`, `up`, `restart`, `ps` and `down`) on that server:
   - Bind mounts, volume bind devices and `env_file` paths name paths on **that server**, not on the agent's server. Neither a bind mount nor a volume's bind `device` (such as `device: ./data` with `o: bind`) may point inside `/var/lib/kedgr-node/compose` on that server, which each deploy replaces.
@@ -4229,7 +4230,7 @@ kedgr remove redis -e prod
 `remove <app>` takes an app down and removes what Kedgr created for it. It needs an `admin` token, takes the deploy lock, and needs no manifest: it works from the app's recorded release. In order:
 
 1. **Routes and DNS records** for the app are removed. Ones Kedgr *adopted* are released, not deleted.
-2. **Services.** An image app's services are deleted one by one. A Compose app is brought down (`compose down --remove-orphans`) and its project directory deleted.
+2. **Services.** An image app's services are deleted one by one. A Compose app is brought down (`compose down --remove-orphans`) and its project directory deleted, with everything in it.
 3. **Volumes, only with `--volumes`.** An image app's named volumes, or a Compose app's non-external named volumes and attached anonymous volumes. A volume another container still uses is kept and reported.
 4. **State.** The app's bindings and release are forgotten.
 

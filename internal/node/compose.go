@@ -209,8 +209,9 @@ func dirsOf(root, project string) projectDirs {
 //
 // Before any request for P, and for every project before the node serves, recover puts P back in one of two states,
 // committed or absent: it removes P.stage, P.run, P.next and P.trash; a committed P makes P.prev stale, and it is
-// removed; otherwise the candidate P is removed and P.prev, committed, becomes P again. Every directory is mode 0700 and
-// every file mode 0600.
+// removed; otherwise the candidate P is removed and P.prev, committed, becomes P again. Without a committed P.prev, a P that
+// holds files Kedgr did not write, or cannot be listed, stays instead: it is still no project of Kedgr's, and an up refuses
+// it. Every directory is mode 0700 and every file mode 0600.
 //
 // runCompose recovers req's project, prepares its directories and runs it. An error is a file the node could not write
 // or remove, errComposeEntry, or errComposeRun.
@@ -301,8 +302,15 @@ func (n *node) runCompose(ctx context.Context, req composeRequest) (result nodep
 
 // up installs req's files as the candidate P and runs Compose up there; an install runs ComposeValidate there instead, which
 // starts nothing. The candidate commits when that run exits 0; any other ending removes it and puts P.prev back, or, for
-// a first up, leaves no directory.
+// a first up, leaves no directory. A P that holds files Kedgr did not write is refused before any of it.
 func (n *node) up(ctx context.Context, req composeRequest, d projectDirs, deployed bool) (result nodeproto.ComposeResult, err error) {
+	foreign, err := engine.ForeignComposeFiles(d.project)
+	switch {
+	case err != nil:
+		return nodeproto.ComposeResult{Exit: 1, Stderr: []byte(nodeproto.ComposeDirUnread)}, nil
+	case foreign:
+		return nodeproto.ComposeResult{Exit: 1, Stderr: []byte(nodeproto.ComposeForeignFiles)}, nil
+	}
 	defer removeTransient(d.next, &err)
 	if err := writeDir(d.next, req.Files); err != nil {
 		return nodeproto.ComposeResult{}, err
@@ -436,8 +444,9 @@ func committed(p string) (bool, error) {
 	return marker.Mode().IsRegular(), nil
 }
 
-// recoverProject puts the project of d back in one of its two settled states, committed or absent, as the comment on
-// runCompose says. Run again after a recovery cut short, it ends in the same state.
+// recoverProject puts the project of d back in one of its two settled states, committed or absent, or leaves an uncommitted
+// P that holds files Kedgr did not write, as the comment on runCompose says. Run again after a recovery cut short, it ends
+// in the same state.
 func recoverProject(d projectDirs) error {
 	for _, dir := range []string{d.stage, d.run, d.next, d.trash} {
 		if err := fsretry.RemoveAll(dir); err != nil {
@@ -457,14 +466,20 @@ func recoverProject(d projectDirs) error {
 		}
 		return fsretry.RemoveAll(d.prev)
 	}
-	if err := fsretry.RemoveAll(d.project); err != nil {
+	prev, err := committed(d.prev)
+	if err != nil && !errors.Is(err, errComposeEntry) {
 		return err
 	}
-	prev, err := committed(d.prev)
-	switch {
-	case errors.Is(err, errComposeEntry) || err == nil && !prev:
-		return fsretry.RemoveAll(d.prev)
-	case err != nil:
+	if !prev {
+		if err := fsretry.RemoveAll(d.prev); err != nil {
+			return err
+		}
+		// One that cannot be listed may hold anything, so it stays too, and an up refuses it.
+		if foreign, err := engine.ForeignComposeFiles(d.project); err != nil || foreign {
+			return nil
+		}
+	}
+	if err := fsretry.RemoveAll(d.project); err != nil || !prev {
 		return err
 	}
 	return fsretry.Rename(d.prev, d.project)

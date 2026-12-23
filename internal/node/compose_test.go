@@ -20,7 +20,7 @@ import (
 // TestNodeComposeHelperProcess is the fake Compose CLI the node's Compose tests run. It runs only with the sentinel
 // argument. It records each call in calls.log beside its working directory, inside the Compose root, and prints its
 // arguments, its working directory and the regular files there. It fails a down with status 3 when the directory holds
-// fail-down, an up with status 4 when it holds fail-up, and a config with status 15, as Compose rejects a project, when
+// .fail-down, an up with status 4 when it holds fail-up, and a config with status 15, as Compose rejects a project, when
 // the directory has no compose.yaml or its compose.yaml says "invalid". A config that resolves env files, one without
 // --no-env-resolution, fails with status 16 when compose.yaml names an env_file the directory does not hold.
 func TestNodeComposeHelperProcess(t *testing.T) {
@@ -57,7 +57,7 @@ func TestNodeComposeHelperProcess(t *testing.T) {
 		}
 		return nil
 	})
-	if _, err := os.Stat(filepath.Join(dir, "fail-down")); err == nil && slices.Contains(args, "down") {
+	if _, err := os.Stat(filepath.Join(dir, ".fail-down")); err == nil && slices.Contains(args, "down") {
 		os.Stderr.WriteString("down failed")
 		os.Exit(3)
 	}
@@ -356,7 +356,7 @@ func checkComposeDirsAndOwnership(t *testing.T, root string) {
 	if entries, _ := os.ReadDir(root); len(entries) != 1 { //nolint:errcheck // The listing is what the test reads.
 		t.Errorf("the root after hash holds %v, want the call log only", entries)
 	}
-	if c := call(run(nodeproto.ComposeCommand{Kind: "up", Mode: "replace"}, "s.txt", "fail-down")); !sameComposeDir(t, c.Dir, dir) || !slices.Equal(c.Files, []string{".env", "compose.yaml", "fail-down", "s.txt"}) {
+	if c := call(run(nodeproto.ComposeCommand{Kind: "up", Mode: "replace"}, ".s.txt", ".fail-down")); !sameComposeDir(t, c.Dir, dir) || !slices.Equal(c.Files, []string{".env", ".fail-down", ".s.txt", "compose.yaml"}) {
 		t.Errorf("up ran in %s with %q, want the project's directory with the request's files", c.Dir, c.Files)
 	}
 	if info, err := os.Stat(dir); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0700 {
@@ -379,7 +379,7 @@ func checkComposeDirsAndOwnership(t *testing.T, root string) {
 	if c := call(run(nodeproto.ComposeCommand{Kind: "up", Mode: "replace"})); !slices.Equal(c.Files, []string{".env", "compose.yaml"}) {
 		t.Errorf("the second up ran with %q, want its own files only", c.Files)
 	}
-	if exists(filepath.Join(dir, "fail-down")) {
+	if exists(filepath.Join(dir, ".fail-down")) {
 		t.Fatal("the second up kept the first up's file")
 	}
 	call(run(nodeproto.ComposeCommand{Kind: "down"}))

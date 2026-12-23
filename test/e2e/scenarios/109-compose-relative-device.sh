@@ -3,7 +3,8 @@
 # which every deploy replaces. The plan refuses it with the admin token too, the deploy creates no volume or container,
 # and switching to a plain named volume deploys cleanly. An existing project volume bound inside the Compose directory
 # also refuses a deploy whether the incoming Compose file switches to a new named volume or keeps the same name without
-# driver options, keeping data under the old device intact.
+# driver options, keeping data under the old device intact. A file Kedgr did not write in the project's directory refuses the
+# next deploy before it changes anything, until the file is moved out.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -108,6 +109,38 @@ fi
 running=$(d ps --filter status=running --filter "label=com.docker.compose.project=$project" --format '{{.Label "com.docker.compose.service"}}' 2>&1); code=$?
 expect_code "list running project containers after named deploy" 0 "$code" "$running"
 expect_eq "named deploy started the db container" "db" "$running"
+
+# A file in the project's directory that Kedgr did not write. The changed label would recreate the container.
+project_dir="$RUN/state/compose/$project"
+foreign_refusal="project directory $project_dir holds files Kedgr did not write; move them out, then deploy again"
+before=$(d ps -q --no-trunc --filter "label=com.docker.compose.project=$project" 2>&1); code=$?
+expect_code "list the db container before the foreign file" 0 "$code" "$before"
+if [[ ! $before =~ ^[0-9a-f]{64}$ ]]; then fail "exactly one db container runs" "got: $before"; exit 1; fi
+mkdir -p "$project_dir/data" && printf '%s\n' "keep-me" > "$project_dir/data/marker.txt" || exit 1
+sed -i 's/^    volumes: /    labels: {changed: "yes"}\n&/' "$MAN/compose.yml" || exit 1
+
+out=$(adm deploy db --manifest-dir "$MAN" --dry-run 2>&1); code=$?
+expect_code "dry run with a foreign file exits 0" 0 "$code" "$out"
+expect_contains "dry run prints the foreign file blocker" "$out" "$foreign_refusal"
+
+out=$(adm deploy db --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "deploy over a foreign file exits 1" 1 "$code" "$out"
+expect_contains "deploy prints the foreign file refusal" "$out" "$foreign_refusal"
+after=$(d ps -q --no-trunc --filter "label=com.docker.compose.project=$project" 2>&1); code=$?
+expect_code "list the db container after the refused deploy" 0 "$code" "$after"
+expect_eq "refused deploy kept the db container" "$before" "$after"
+expect_eq "refused deploy kept the foreign file" "keep-me" "$(cat "$project_dir/data/marker.txt" 2>&1)"
+
+mv "$project_dir/data" "$RUN/moved-data" || exit 1
+out=$(adm deploy db --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "deploy succeeds once the foreign file is moved out" 0 "$code" "$out"
+after=$(d ps -q --no-trunc --filter "label=com.docker.compose.project=$project" 2>&1); code=$?
+expect_code "list the db container after the deploy" 0 "$code" "$after"
+if [[ $after =~ ^[0-9a-f]{64}$ ]] && [ "$after" != "$before" ]; then
+  pass "the deploy recreated the db container"
+else
+  fail "the deploy recreated the db container" "before $before, after $after"
+fi
 
 # Legacy volume created the way a pre-fix release or hand creation (no Compose config-hash label) would have: a Docker
 # local bind volume whose device sits inside the run-unique legacy Compose directory and carries this run's ownership
