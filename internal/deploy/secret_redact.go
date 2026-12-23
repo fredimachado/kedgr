@@ -200,23 +200,15 @@ func (m *secretMatcher) findSpans(data []byte) []secretSpan {
 		if len(entry.raw) > len(data) {
 			continue
 		}
-		if !hasBackslash {
-			spans = appendLiteralSpans(spans, data, entry.raw)
-			continue
-		}
-		if entry.re != nil {
-			for _, loc := range entry.re.FindAllIndex(data, -1) {
-				spans = append(spans, secretSpan{start: loc[0], end: loc[1]})
-			}
-			continue
-		}
 		spans = appendLiteralSpans(spans, data, entry.raw)
-		if entry.escapedRe != nil {
-			for _, loc := range entry.escapedRe.FindAllIndex(data, -1) {
-				spans = append(spans, secretSpan{start: loc[0], end: loc[1]})
-			}
-		} else if entry.validUTF8 {
-			spans = appendLargeEscapedSpans(spans, data, entry.raw)
+		switch {
+		case !hasBackslash:
+		case entry.re != nil:
+			spans = appendPatternSpans(spans, data, entry.re, entry.raw)
+		case entry.escapedRe != nil:
+			spans = appendPatternSpans(spans, data, entry.escapedRe, entry.raw)
+		case entry.validUTF8:
+			spans = appendEscapedSpans(spans, data, entry.raw, 0, len(data))
 		}
 	}
 	return mergeSpans(spans)
@@ -235,23 +227,34 @@ func appendLiteralSpans(spans []secretSpan, data, needle []byte) []secretSpan {
 	return spans
 }
 
-// appendLargeEscapedSpans matches a valid UTF-8 secret larger than maxRegexSecretBytes
-// using the exact same per-rune escape grammar without building a huge RE2 automaton.
-func appendLargeEscapedSpans(spans []secretSpan, data, secret []byte) []secretSpan {
+// appendPatternSpans appends the matches of re, the pattern of secret, and the escaped occurrences that start inside one.
+// Those are matched by hand: the regexp engine costs up to the square of the secret's length at every start.
+func appendPatternSpans(spans []secretSpan, data []byte, re *regexp.Regexp, secret []byte) []secretSpan {
+	for _, loc := range re.FindAllIndex(data, -1) {
+		spans = append(spans, secretSpan{start: loc[0], end: loc[1]})
+		spans = appendEscapedSpans(spans, data, secret, loc[0]+1, loc[1])
+	}
+	return spans
+}
+
+// appendEscapedSpans appends the occurrences of secret that start in data[from:to]. It reads the same per-rune escape grammar
+// as the regexps, but reads an escape only as an escape, so it can miss an occurrence with a literal backslash.
+// appendLiteralSpans finds those that are literal throughout.
+func appendEscapedSpans(spans []secretSpan, data, secret []byte, from, to int) []secretSpan {
 	firstRune, firstSize := utf8.DecodeRune(secret)
 	firstByte := secret[0]
-	for i := 0; i < len(data); i++ {
+	for i := from; i < to; i++ {
 		if data[i] != firstByte && data[i] != '\\' {
 			continue
 		}
-		if end, ok := matchLargeSecretAt(data, i, secret, firstRune, firstSize); ok {
+		if end, ok := matchEscapedSecretAt(data, i, secret, firstRune, firstSize); ok {
 			spans = append(spans, secretSpan{start: i, end: end})
 		}
 	}
 	return spans
 }
 
-func matchLargeSecretAt(data []byte, pos int, secret []byte, firstRune rune, firstSize int) (int, bool) {
+func matchEscapedSecretAt(data []byte, pos int, secret []byte, firstRune rune, firstSize int) (int, bool) {
 	next, ok := matchRuneEscapedAt(data, pos, firstRune, secret[:firstSize])
 	if !ok {
 		return 0, false
