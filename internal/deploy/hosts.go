@@ -741,7 +741,7 @@ func (v rolloutView) TaskHealth(ctx context.Context, t engine.ServiceTask) (stri
 }
 
 type pollHealth struct {
-	names  map[string]string
+	names  map[string]string // nil when a resolverLookup names each task's server as it is needed
 	lookup serverLookup
 }
 
@@ -749,8 +749,14 @@ func (h pollHealth) TaskHealth(ctx context.Context, t engine.ServiceTask) (strin
 	if h.lookup == nil || t.NodeID == "" {
 		return "", &engine.UnknownNodeError{NodeID: t.NodeID}
 	}
-	server, ok := h.names[t.NodeID]
-	if !ok || server == "" {
+	server := h.names[t.NodeID]
+	if l, ok := h.lookup.(resolverLookup); ok && h.names == nil {
+		var err error
+		if server, err = l.r.ServerOf(ctx, t.NodeID); err != nil {
+			return "", err
+		}
+	}
+	if server == "" {
 		return "", &engine.UnknownNodeError{NodeID: t.NodeID}
 	}
 	host, err := h.lookup.host(ctx, server)
@@ -758,6 +764,15 @@ func (h pollHealth) TaskHealth(ctx context.Context, t engine.ServiceTask) (strin
 		return "", err
 	}
 	return host.InspectContainerHealth(ctx, t.ContainerID)
+}
+
+// connectorReader reads task health for one ingress status, and looks each server up once for all of it. It lists nodes
+// only for a task on another node than the agent's, so a local connector is read when the node list fails.
+func (v rolloutView) connectorReader() TaskHealthReader {
+	if hs, ok := v.hosts.(engineHosts); ok {
+		return pollHealth{lookup: resolverLookup{hs.Resolver()}}
+	}
+	return v
 }
 
 func (v rolloutView) pollHealth(ctx context.Context) ([]engine.Node, TaskHealthReader, error) {

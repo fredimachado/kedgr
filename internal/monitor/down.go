@@ -28,8 +28,11 @@ type downRecord struct {
 	unhealthy int       // replicas that run and are unhealthy
 	exited    bool      // the only replica is an exited container
 	exitCode  *int      // the exit code of that container, when the inventory gave one
-	since     time.Time // when the role was first seen short in a row; zero while it is not short, or while its app is quiet
+	since     time.Time // when the role was first seen short in a row; zero while it is not short, or its app is quiet or unavailable
 	quiet     bool      // an operation on the app runs or has just ended, so the role is not judged
+	// unavailable is why the last inventory could not tell the app's replicas; empty when it could. The rest of the record is
+	// then what the last inventory that could tell said.
+	unavailable string
 }
 
 // DownWatch judges whether each role of an app runs the replicas it should, and each Compose service its containers. It
@@ -56,12 +59,22 @@ func NewDownWatch(now func() time.Time) *DownWatch {
 // not quiet. A Compose service whose containers are gone is such a role, and so is a Compose project with none: the
 // caller adds an app with no roles for a project of the manifest that has no containers.
 func (w *DownWatch) Observe(now time.Time, apps []api.App, quiet func(api.AppRef) bool) {
+	w.ObserveWithGaps(now, apps, quiet, nil)
+}
+
+// ObserveWithGaps is Observe for an inventory that could not tell the replicas of the apps in unread, each with a fixed
+// reason. What it says of those apps is ignored: the roles they had are kept with the counts they had, are unknown with the
+// reason, and restart their clocks, so that the time nobody could look never confirms a shortfall.
+func (w *DownWatch) ObserveWithGaps(now time.Time, apps []api.App, quiet func(api.AppRef) bool, unread map[api.AppRef]string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	isQuiet := func(ref api.AppRef) bool { return quiet != nil && quiet(ref) }
 	fresh := map[string]*downRecord{}
 	observed := map[api.AppRef]bool{}
 	for _, app := range apps {
+		if unread[app.Ref] != "" {
+			continue
+		}
 		observed[app.Ref] = true
 		for _, role := range app.Roles {
 			key := RoleKey(app.Ref, role.Name)
@@ -69,6 +82,12 @@ func (w *DownWatch) Observe(now time.Time, apps []api.App, quiet func(api.AppRef
 		}
 	}
 	for key, old := range w.roles {
+		if reason := unread[old.app]; reason != "" {
+			kept := *old
+			kept.unavailable, kept.since = reason, time.Time{}
+			fresh[key] = &kept
+			continue
+		}
 		if _, ok := fresh[key]; ok || !observed[old.app] || isQuiet(old.app) {
 			continue
 		}
@@ -132,6 +151,9 @@ func (w *DownWatch) result(now time.Time, key string) Result {
 	rec := w.roles[key]
 	if rec == nil {
 		return Result{State: OK, Detail: "no replicas"}
+	}
+	if rec.unavailable != "" {
+		return Result{State: Unknown, Detail: rec.unavailable}
 	}
 	if rec.quiet {
 		return Result{State: Unknown, Detail: "operation on " + rec.app.Name + " running or just ended"}

@@ -68,6 +68,68 @@ func TestDownCheckRecoversWhenTheReplicasRun(t *testing.T) {
 	expectDown(t, check, OK, "2 of 2 replicas running")
 }
 
+// While the server of a Compose project cannot be read, its services are unknown and keep the counts they had. The time nobody
+// could look confirms nothing: a shortfall counts its two minutes from the first inventory that can tell again.
+func TestDownConfirmationRequiresReadableProject(t *testing.T) {
+	const reason = "server not read"
+	ref, other := api.AppRef{Kind: "compose", Name: "shop-db"}, api.AppRef{Kind: "compose", Name: "shop-web"}
+	unread := map[api.AppRef]string{ref: reason}
+	at := func(m int) time.Time { return downT0.Add(time.Duration(m) * time.Minute) }
+	healthy := []api.App{downRole(ref, "db", nil, replica("c1", "running", "none"), replica("c2", "running", "none"))}
+	empty := []api.App{{Ref: ref}}
+	for _, tc := range []struct {
+		name  string
+		first []api.App // what the inventories of minutes 0 and 1 say
+		then  []api.App
+		quiet func(api.AppRef) bool // during the gap
+	}{
+		{"healthy before the gap", healthy, healthy, nil},
+		{"short before the gap", healthy, empty, nil},
+		{"an operation during the gap", healthy, healthy, func(r api.AppRef) bool { return r == ref }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var now time.Time
+			w := NewDownWatch(func() time.Time { return now })
+			check := w.Check(ref, "db")
+			now = at(0)
+			w.Observe(now, tc.first, nil)
+			now = at(1)
+			w.Observe(now, tc.then, nil)
+			// The project is missing from what could be read, and the other project is judged as always.
+			for m := 2; m <= 6; m++ {
+				now = at(m)
+				w.ObserveWithGaps(now, []api.App{{Ref: ref}, downRole(other, "web", nil, replica("w1", "running", "none"))}, tc.quiet, unread)
+				expectDown(t, check, Unknown, reason)
+				expectDown(t, w.Check(other, "web"), OK, "1 of 1 replicas running")
+			}
+			if got := len(w.Checks()); got != 2 {
+				t.Fatalf("%d checks during the gap, want both services", got)
+			}
+			now = at(7)
+			w.Observe(now, empty, nil)
+			expectDown(t, check, Unknown, "0 of 2 replicas running, not yet confirmed")
+			now = at(8)
+			w.Observe(now, empty, nil)
+			expectDown(t, check, Unknown, "0 of 2 replicas running, not yet confirmed")
+			now = at(9)
+			w.Observe(now, empty, nil)
+			expectDown(t, check, Critical, "0 of 2 replicas running for 2m")
+		})
+	}
+	t.Run("a finished one-shot", func(t *testing.T) {
+		var now time.Time
+		w := NewDownWatch(func() time.Time { return now })
+		now = at(0)
+		w.Observe(now, []api.App{downRole(ref, "job", nil, exitedWith("c1", 0))}, nil)
+		now = at(5)
+		w.ObserveWithGaps(now, empty, nil, unread)
+		expectDown(t, w.Check(ref, "job"), Unknown, reason)
+		now = at(6)
+		w.Observe(now, empty, nil)
+		expectDown(t, w.Check(ref, "job"), OK, "no replicas wanted")
+	})
+}
+
 func TestDownCheckIsOKForAScaleToZero(t *testing.T) {
 	ref := api.AppRef{Kind: "image", Name: "api"}
 	var now time.Time

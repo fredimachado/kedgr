@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/observation"
 	"kedgr/internal/reason"
 	"kedgr/internal/state"
 )
@@ -843,6 +844,12 @@ type IngressStatus = api.IngressStatus
 // no applied release, so no connector runs for the tunnel.
 const problemConnectorNotDeployed = "connector not deployed; run ingress apply"
 
+// problemConnectorUnchecked is the problem status reports for a role whose running count may be too low because the health
+// of a replica could not be read.
+func problemConnectorUnchecked(role string) string {
+	return "role " + role + ": the health of some connector replicas could not be checked"
+}
+
 // IngressStatus reports the tunnel as Cloudflare sees it, the connector's replicas and every stored route. A Cloudflare
 // failure is reported in the result, not returned as an error.
 func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
@@ -883,12 +890,18 @@ func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
 		if err != nil {
 			return IngressStatus{}, err
 		}
+		health := c.rollout().connectorReader()
 		for _, b := range bindings {
-			running, desired, err := c.serviceReplicas(ctx, b)
+			row, coverage, err := c.serviceReplicas(ctx, b, health)
 			if err != nil {
 				return IngressStatus{}, err
 			}
-			out.Connector = append(out.Connector, RoleStatus{Role: b.Role, Service: b.Name, Running: running, Desired: desired})
+			out.Connector = append(out.Connector, row)
+			checked := observation.Fold(coverage, func(struct{}) bool { return true }, func() bool { return false }, func(string) bool { return false })
+			// A role with several units has a service, and so a row, for each.
+			if problem := problemConnectorUnchecked(b.Role); !checked && !slices.Contains(out.Problems, problem) {
+				out.Problems = append(out.Problems, problem)
+			}
 		}
 	}
 	routes, err := c.Store.IngressRoutes(ctx, "")
@@ -965,15 +978,16 @@ func (c *Controller) recordState(ctx context.Context, cf *cloudflare.Client, r s
 	return "missing"
 }
 
-// serviceReplicas returns how many replicas of a bound service run healthy on its current generation, and how many it
-// should run.
-func (c *Controller) serviceReplicas(ctx context.Context, b state.Binding) (int, int, error) {
+// serviceReplicas returns how many replicas of a bound service are confirmed healthy on its current generation, and how
+// many it should run. The observation is seen when the health of every running replica could be read.
+func (c *Controller) serviceReplicas(ctx context.Context, b state.Binding, reader TaskHealthReader) (RoleStatus, observation.Observation[struct{}], error) {
+	var unread observation.Observation[struct{}]
 	if c.engine() == nil {
-		return 0, 0, errors.New("Docker unavailable") //nolint:staticcheck // Docker is a proper name.
+		return RoleStatus{}, unread, errors.New("Docker unavailable") //nolint:staticcheck // Docker is a proper name.
 	}
 	live, err := c.engine().InspectService(ctx, b.Name)
 	if err != nil || live.ID != b.ServiceID {
-		return 0, 0, errors.New("bound service unavailable")
+		return RoleStatus{}, unread, errors.New("bound service unavailable")
 	}
 	var spec struct {
 		TaskTemplate struct {
@@ -983,16 +997,35 @@ func (c *Controller) serviceReplicas(ctx context.Context, b state.Binding) (int,
 	global := isGlobalSpec(live.Spec)
 	desired, err := snapshotDesiredTasks(live)
 	if json.Unmarshal(live.Spec, &spec) != nil || err != nil {
-		return 0, 0, errors.New("invalid bound service")
+		return RoleStatus{}, unread, errors.New("invalid bound service")
 	}
 	generation := spec.TaskTemplate.ContainerSpec.Labels["kedgr.operation"]
 	tasks, err := c.engine().ServiceTasks(ctx, live.ID)
 	if err != nil {
-		return 0, 0, errors.New("task inspection failed")
+		return RoleStatus{}, unread, errors.New("task inspection failed")
 	}
 	match := taskMatch{serviceID: live.ID, generation: generation}
-	running, _ := collectReadyTasks(ctx, c.rollout(), tasks, match, global, 0, time.Now(), nil)
-	return running, desired, nil
+	health := &connectorHealth{TaskHealthReader: reader, coverage: observation.Seen(struct{}{})}
+	running, _ := collectReadyTasks(ctx, health, tasks, match, global, 0, time.Now(), nil)
+	if err := ctx.Err(); err != nil {
+		return RoleStatus{}, unread, err
+	}
+	return RoleStatus{Role: b.Role, Service: b.Name, Running: running, Desired: desired}, health.coverage, nil
+}
+
+// connectorHealth reads the health of one connector service's tasks and keeps whether every read succeeded: a replica
+// whose health could not be read is not counted, and that alone does not say it is down.
+type connectorHealth struct {
+	TaskHealthReader
+	coverage observation.Observation[struct{}]
+}
+
+func (h *connectorHealth) TaskHealth(ctx context.Context, t engine.ServiceTask) (string, error) {
+	health, err := h.TaskHealthReader.TaskHealth(ctx, t)
+	if err != nil {
+		h.coverage = observation.Unknown[struct{}]("connector health unavailable")
+	}
+	return health, err
 }
 
 // TunnelHealth reports whether managed ingress is configured and, if it is, the tunnel's status as Cloudflare reports

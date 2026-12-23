@@ -14,6 +14,7 @@ import (
 	"kedgr/internal/logctx"
 	"kedgr/internal/metrics"
 	"kedgr/internal/nodeproto"
+	"kedgr/internal/observation"
 	"kedgr/internal/strictjson"
 	"net"
 	"net/http"
@@ -505,11 +506,22 @@ type inspect struct {
 // AppsOption changes how Apps reads.
 type AppsOption struct {
 	resolver *Resolver
+	coverage map[string]observation.Observation[struct{}]
 }
 
 // Through has Apps look its servers up through r, so the rest of the caller's request reuses those lookups: a server
 // Apps reached, or failed to reach, answers the same way afterwards.
 func Through(r *Resolver) AppsOption { return AppsOption{resolver: r} }
+
+// ComposeInventoryUnavailable is why the Compose apps of a server that Apps could not read cannot be judged.
+const ComposeInventoryUnavailable = "Compose server inventory unavailable"
+
+// WithAppCoverage has Apps record in coverage, an empty map the caller makes for this one call, which servers it read: Seen
+// for a server whose inventory and details were all read, an empty inventory included, and Unknown for one that failed. A
+// server Apps did not try has no entry, whose zero Observation is unknown too. When Apps fails, coverage stays empty.
+func WithAppCoverage(coverage map[string]observation.Observation[struct{}]) AppsOption {
+	return AppsOption{coverage: coverage}
+}
 
 // Apps lists the Swarm services and Compose projects of the cluster, each replica with its container's details as the host
 // that runs it reports them. It reads the agent's own server and every server registered with a kedgr node. A task with no
@@ -524,13 +536,18 @@ func Through(r *Resolver) AppsOption { return AppsOption{resolver: r} }
 // its hello, its inventory or its details, leaves its Swarm replicas without details and its Compose replicas out of the
 // answer, and gets one log line. The agent's own server failing is Apps' error.
 //
-// Apps looks its servers up through a Resolver of its own, or through the caller's with Through.
+// Apps looks its servers up through a Resolver of its own, or through the caller's with Through. WithAppCoverage tells the
+// caller which servers the answer leaves out.
 func (e *Engine) Apps(ctx context.Context, opts ...AppsOption) ([]api.App, error) {
 	hs := e.Hosts()
 	nodes := hs.Resolver()
+	coverage := map[string]observation.Observation[struct{}]{}
 	for _, o := range opts {
 		if o.resolver != nil {
 			nodes = o.resolver
+		}
+		if o.coverage != nil {
+			coverage = o.coverage
 		}
 	}
 	failed := map[string]bool{}
@@ -615,10 +632,13 @@ func (e *Engine) Apps(ctx context.Context, opts ...AppsOption) ([]api.App, error
 	for i := range swarm {
 		apps["swarm:"+swarm[i].Ref.Name] = &swarm[i]
 	}
+	// No error is returned after this point, so coverage is written only for an answer the caller gets.
 	for _, server := range servers {
 		if failed[server] {
+			coverage[server] = observation.Unknown[struct{}](ComposeInventoryUnavailable)
 			continue
 		}
+		coverage[server] = observation.Seen(struct{}{})
 		for _, c := range inventories[server].Compose {
 			addComposeApp(apps, c)
 		}

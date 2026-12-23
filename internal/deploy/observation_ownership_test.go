@@ -40,6 +40,8 @@ const (
 	replRemovedTasks  = "Controller.waitRemovedTasks"
 	replObservedPorts = "agent.observePublishedTCP"
 	replUnboundImage  = "Controller.observeUnboundImageServices"
+	replReadInventory = "Monitoring.readInventory, whose inventoryRead keeps the coverage with its apps"
+	replConnectorRead = "connectorHealth, which keeps whether every read succeeded"
 )
 
 var observationRules = []observationRule{
@@ -56,6 +58,8 @@ var observationRules = []observationRule{
 	{definedIn: enginePath, typeName: "Cluster", name: "RemovedServiceTasks", inPackage: deployPath, inFile: "connector_replace.go", replacement: replRemovedTasks},
 	{definedIn: enginePath, typeName: "RemovedTaskReader", name: "RemovedServiceTasks", inPackage: deployPath, inFile: "connector_replace.go", replacement: replRemovedTasks},
 	{definedIn: enginePath, typeName: "Host", name: "PublishedPorts", inPackage: agentPath, replacement: replObservedPorts, owners: []string{agentPath + ".observePublishedTCP"}},
+	{definedIn: enginePath, name: "WithAppCoverage", inPackage: agentPath, inFile: "monitoring.go", replacement: replReadInventory, owners: []string{agentPath + ".Monitoring.readInventory"}},
+	{definedIn: deployPath, typeName: "TaskHealthReader", name: "TaskHealth", inPackage: deployPath, inFile: "ingress_ops.go", replacement: replConnectorRead, owners: []string{deployPath + ".connectorHealth.TaskHealth"}},
 	{definedIn: enginePath, name: "ObserveServiceTasks", inPackage: deployPath, replacement: replRemovedTasks, owners: []string{deployPath + ".Controller.waitRemovedTasks"}},
 	{definedIn: enginePath, name: "LiveService", inPackage: deployPath, replacement: replRemovedTasks},
 	{definedIn: deployPath, typeName: "serviceInventory", name: "InventoryServices", inPackage: deployPath, inFile: "handoff_finish.go", replacement: replUnboundImage, owners: []string{deployPath + ".Controller.observeUnboundImageServices"}},
@@ -154,6 +158,8 @@ func TestObservationGuardRejectsBypasses(t *testing.T) {
 		absent       = observationPath + ".ProvenAbsent"
 		liveTasks    = enginePath + ".Cluster.ServiceTasks"
 		removedTasks = enginePath + ".Cluster.RemovedServiceTasks"
+		coverage     = enginePath + ".WithAppCoverage"
+		taskHealth   = deployPath + ".TaskHealthReader.TaskHealth"
 	)
 
 	t.Run("absence outside internal", func(t *testing.T) {
@@ -211,6 +217,18 @@ func bypassBinders(cl engine.Cluster) any { return []any{engine.LiveService(cl),
 			"7 " + agentPath + ".bypassPortsValue -> " + enginePath + ".Host.PublishedPorts",
 			"8 " + agentPath + ".Cluster.retirementEvidence -> " + absent,
 		}},
+		{agentPath, `//line monitoring.go:1
+package agent
+import "kedgr/internal/engine"
+func (w *Monitoring) bypassCoverage() any { return engine.WithAppCoverage(nil) }
+func bypassCoverageValue() any { return engine.WithAppCoverage }
+func (c *Cluster) readInventory() any { return engine.WithAppCoverage(nil) }
+func bypassThrough() any { return engine.Through(nil) }
+`, []string{
+			"3 " + agentPath + ".Monitoring.bypassCoverage -> " + coverage,
+			"4 " + agentPath + ".bypassCoverageValue -> " + coverage,
+			"5 " + agentPath + ".Cluster.readInventory -> " + coverage,
+		}},
 		{deployPath, `//line connector_replace.go:1
 package deploy
 import ("context"; "kedgr/internal/engine")
@@ -240,6 +258,19 @@ func bypassUnrelated(l bypassLookalike) { l.InventoryServices() }
 `, []string{
 			"3 " + deployPath + ".Controller.bypassServices -> " + deployPath + ".serviceInventory.InventoryServices",
 			"4 " + deployPath + ".bypassServicesValue -> " + deployPath + ".serviceInventory.InventoryServices",
+		}},
+		{deployPath, `//line ingress_ops.go:1
+package deploy
+import ("context"; "kedgr/internal/engine")
+func bypassHealth(ctx context.Context, r TaskHealthReader, t engine.ServiceTask) { _, _ = r.TaskHealth(ctx, t) }
+func (c *Controller) bypassHealthValue(r TaskHealthReader) any { return r.TaskHealth }
+func (h *connectorHealth) bypassPromoted() any { return h.TaskHealthReader.TaskHealth }
+type bypassLookalike interface { TaskHealth() }
+func bypassUnrelated(l bypassLookalike, h *connectorHealth) any { l.TaskHealth(); return h.TaskHealth }
+`, []string{
+			"3 " + deployPath + ".bypassHealth -> " + taskHealth,
+			"4 " + deployPath + ".Controller.bypassHealthValue -> " + taskHealth,
+			"5 " + deployPath + ".connectorHealth.bypassPromoted -> " + taskHealth,
 		}},
 	} {
 		t.Run(tc.path, func(t *testing.T) {

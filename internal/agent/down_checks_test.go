@@ -12,12 +12,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/api"
 	"kedgr/internal/deploy"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/monitor"
+	"kedgr/internal/nodeproto"
 	"kedgr/internal/state"
 )
 
@@ -297,5 +300,413 @@ func TestDownQuietCoversAHandoffStart(t *testing.T) {
 	}
 	if !quiet(api.AppRef{Kind: "compose", Name: "shop-lab-db"}) {
 		t.Fatal("a running handoff start leaves its app judged")
+	}
+}
+
+// gapContainer is one Compose container of a gapServers server.
+type gapContainer struct {
+	project, service, state string
+	restarts                int
+}
+
+// gapServers is a cluster of the agent's server a and the registered server b, with the Compose containers the test sets.
+type gapServers struct {
+	engine *engine.Engine
+	mu     sync.Mutex
+	a, b   map[string]gapContainer // by container ID
+	fault  string                  // what b fails: "", "hello" (it never answers), "list" or "inspect"
+	reads  int                     // inventories of a, one per read of the apps
+}
+
+// gapCluster is stallCluster without an event feed.
+type gapCluster struct{ stallCluster }
+
+func (gapCluster) EventsLive() bool { return false }
+
+// gapLocal is the agent's server a.
+type gapLocal struct {
+	stallLocal
+	g *gapServers
+}
+
+func (l gapLocal) ReplicaInventory(context.Context) (engine.HostReplicas, error) {
+	l.g.mu.Lock()
+	defer l.g.mu.Unlock()
+	l.g.reads++
+	inv := engine.HostReplicas{TaskContainers: map[string]string{}}
+	for id, c := range l.g.a {
+		inv.Compose = append(inv.Compose, api.App{Ref: api.AppRef{Kind: "compose", Name: c.project},
+			Roles: []api.Role{{Name: c.service, Replicas: []api.Replica{{ContainerID: id, State: c.state, Health: "unknown"}}}}})
+	}
+	return inv, nil
+}
+
+func (l gapLocal) FillReplicaDetails(_ context.Context, replicas []*api.Replica) error {
+	l.g.mu.Lock()
+	defer l.g.mu.Unlock()
+	for _, r := range replicas {
+		restarts := l.g.a[r.ContainerID].restarts
+		r.Health, r.RestartCount = "none", &restarts
+	}
+	return nil
+}
+
+// newGapServers starts the servers. Call it in a synctest bubble.
+func newGapServers(t *testing.T, a, b map[string]gapContainer) *gapServers {
+	t.Helper()
+	g := &gapServers{a: a, b: b}
+	l := newPipeListener()
+	srv := &http.Server{Handler: http.HandlerFunc(g.serveB)}
+	srv.SetKeepAlivesEnabled(false)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		srv.Serve(l) //nolint:errcheck // Close ends Serve; the test reads the checks.
+	}()
+	t.Cleanup(func() {
+		srv.Close() //nolint:errcheck // Closing the listener and its connections is all the test needs.
+		<-served
+	})
+	hs, err := engine.HostsOf("a", map[string]engine.Host{"a": gapLocal{g: g}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.RegisterForTest(engine.Remote{NodeID: "n2", Token: []byte("node-token")}, l.dial)
+	g.engine = engine.Assemble(gapCluster{}, hs)
+	return g
+}
+
+// serveB is the kedgr node of b.
+func (g *gapServers) serveB(w http.ResponseWriter, r *http.Request) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	switch {
+	case r.URL.Path == nodeproto.HelloPath:
+		if g.fault == "hello" {
+			g.mu.Unlock()
+			<-r.Context().Done()
+			g.mu.Lock()
+			return
+		}
+		fmt.Fprintf(w, `{"protocol":%d,"node_id":"n2"}`, nodeproto.Protocol)
+	case r.URL.Path == "/v1.44/containers/json" && g.fault != "list":
+		list := []map[string]any{}
+		for id, c := range g.b {
+			list = append(list, map[string]any{"Id": id, "Image": "img", "State": c.state,
+				"Labels": map[string]string{"com.docker.compose.project": c.project, "com.docker.compose.service": c.service}})
+		}
+		json.NewEncoder(w).Encode(list) //nolint:errcheck // The agent's decode determines the result.
+	case strings.HasPrefix(r.URL.Path, "/v1.44/containers/") && g.fault != "list" && g.fault != "inspect":
+		id := strings.Split(r.URL.Path, "/")[3]
+		fmt.Fprintf(w, `{"Id":%q,"RestartCount":%d,"State":{}}`, id, g.b[id].restarts)
+	default:
+		http.Error(w, "{}", http.StatusInternalServerError)
+	}
+}
+
+func (g *gapServers) setFault(fault string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.fault = fault
+}
+
+// setB replaces the container id of b, or removes it when c is nil.
+func (g *gapServers) setB(id string, c *gapContainer) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.b, id)
+	if c != nil {
+		g.b[id] = *c
+	}
+}
+
+func (g *gapServers) readCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.reads
+}
+
+// runAppChecks rebuilds the app checks of w for m, as the monitor does, and runs each: "state detail" by name.
+func runAppChecks(t *testing.T, w *Monitoring, m *manifest.Manifest) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, c := range w.appChecks(t.Context(), m) {
+		if _, twice := out[c.Name()]; twice {
+			t.Errorf("check %s is there twice", c.Name())
+		}
+		r := c.Run(t.Context())
+		out[c.Name()] = r.State + " " + r.Detail
+	}
+	return out
+}
+
+// expectChecks compares the results of the app checks that want names, and requires those it gives as "" to be missing.
+func expectChecks(t *testing.T, got, want map[string]string) {
+	t.Helper()
+	for name, result := range want {
+		if got[name] != result {
+			t.Errorf("%s: %q, want %q", name, got[name], result)
+		}
+	}
+	if t.Failed() {
+		t.FailNow()
+	}
+}
+
+const (
+	gapUnread     = "unknown Compose server inventory unavailable"
+	gapRunning    = "ok 1 of 1 replicas running"
+	gapNoLoop     = "ok 1 replicas, no restart loop"
+	gapWatching   = "unknown watching restarts since agent start"
+	gapRewatching = "unknown watching restarts since the server was read again"
+	gapLooping    = "warning a replica restarted 3 times in 10 minutes"
+	gapShort      = "unknown 0 of 1 replicas running, not yet confirmed"
+	gapShortFor2m = "critical 0 of 1 replicas running for 2m"
+)
+
+// A registered server that cannot be read, at its hello, its inventory or its inspects, leaves the down and restart checks of
+// its Compose app unknown for as long as it lasts. Its containers may still run. The apps of the other server are judged, and
+// each rebuild reads the inventory once.
+func TestComposeChecksSurviveUnreadableServer(t *testing.T) {
+	a, b := "a", "b"
+	m := &manifest.Manifest{Project: "shop", Apps: map[string]manifest.App{
+		"db":  {Kind: "compose", Placement: &manifest.Placement{Server: &b}},
+		"web": {Kind: "compose", Placement: &manifest.Placement{Server: &a}},
+	}}
+	for _, fault := range []string{"hello", "list", "inspect"} {
+		t.Run(fault, func(t *testing.T) {
+			s := openIngressStore(t)
+			synctest.Test(t, func(t *testing.T) {
+				g := newGapServers(t, map[string]gapContainer{"w1": {"shop-lab-web", "web", "running", 0}}, map[string]gapContainer{"k1": {"shop-lab-db", "db", "running", 0}})
+				w := NewMonitoring(monitoringConfig(""), g.engine, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
+				healthy := map[string]string{"down:shop-lab-db/db": gapRunning, "restarts:shop-lab-db/db": gapNoLoop,
+					"down:shop-lab-web/web": gapRunning, "restarts:shop-lab-web/web": gapNoLoop}
+				for range 10 {
+					runAppChecks(t, w, m)
+					<-time.After(time.Minute)
+				}
+				expectChecks(t, runAppChecks(t, w, m), healthy)
+
+				g.setFault(fault)
+				for range 5 {
+					<-time.After(time.Minute)
+					before := g.readCount()
+					expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-db/db": gapUnread, "restarts:shop-lab-db/db": gapUnread,
+						"down:shop-lab-web/web": gapRunning, "restarts:shop-lab-web/web": gapNoLoop})
+					if n := g.readCount() - before; n != 1 {
+						t.Fatalf("one rebuild read the inventory %d times", n)
+					}
+				}
+
+				g.setFault("")
+				<-time.After(time.Minute)
+				expectChecks(t, runAppChecks(t, w, m), healthy)
+			})
+		})
+	}
+}
+
+// Only the server a Compose app's placement names, or the agent's server without one, decides whether its checks can be judged.
+func TestComposeChecksFollowTheirServer(t *testing.T) {
+	a, b := "a", "b"
+	on := func(server string) *manifest.Placement { return &manifest.Placement{Server: &server} }
+	apps := func() map[string]manifest.App {
+		return map[string]manifest.App{
+			"web":    {Kind: "compose", Placement: on(a)},
+			"cache":  {Kind: "compose"},
+			"db":     {Kind: "compose", Placement: on(b)},
+			"legacy": {Kind: "compose", Placement: on(b), ProjectName: "old"},
+		}
+	}
+	s := openIngressStore(t)
+	synctest.Test(t, func(t *testing.T) {
+		g := newGapServers(t,
+			map[string]gapContainer{"w1": {"shop-lab-web", "web", "running", 0}, "c1": {"shop-lab-cache", "cache", "running", 0}},
+			map[string]gapContainer{"k1": {"shop-lab-db", "db", "running", 0}, "k2": {"old", "app", "running", 0}})
+		w := NewMonitoring(monitoringConfig(""), g.engine, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
+		m := &manifest.Manifest{Project: "shop", Apps: apps()}
+		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-web/web": gapRunning, "down:shop-lab-cache/cache": gapRunning,
+			"down:shop-lab-db/db": gapRunning, "down:old/app": gapRunning})
+
+		g.setFault("list")
+		<-time.After(time.Minute)
+		gap := map[string]string{"down:shop-lab-web/web": gapRunning, "down:shop-lab-cache/cache": gapRunning,
+			"restarts:shop-lab-web/web": gapWatching, "restarts:shop-lab-cache/cache": gapWatching,
+			"down:shop-lab-db/db": gapUnread, "restarts:shop-lab-db/db": gapUnread, "down:old/app": gapUnread, "restarts:old/app": gapUnread}
+		expectChecks(t, runAppChecks(t, w, m), gap)
+
+		// A rebuild before the next read is due judges the same read again.
+		<-time.After(30 * time.Second)
+		before := g.readCount()
+		expectChecks(t, runAppChecks(t, w, m), gap)
+		if n := g.readCount(); n != before {
+			t.Fatalf("a rebuild read the inventory again after 30 s")
+		}
+
+		// After an agent restart only the stored names tell the checks of an unread project, and its name must match whole.
+		for _, name := range []string{"down:shop-lab-db/stored", "restarts:shop-lab-db/stored", "down:shop-lab-db2/x", "restarts:old/app", "down:old/app"} {
+			if err := s.PutCheck(t.Context(), state.CheckState{Name: name, State: monitor.Critical, Since: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-db/stored": gapUnread, "restarts:shop-lab-db/stored": gapUnread,
+			"down:shop-lab-db2/x": "", "down:old/app": gapUnread})
+
+		// An app the manifest no longer has is not checked, though its server cannot be read.
+		delete(m.Apps, "legacy")
+		<-time.After(time.Minute)
+		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:old/app": "", "restarts:old/app": "", "down:shop-lab-db/db": gapUnread})
+
+		// b answers, and holds nothing: the app is stopped, and critical after two minutes of complete reads.
+		g.setFault("")
+		g.setB("k1", nil)
+		<-time.After(time.Minute)
+		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-db/db": gapShort, "restarts:shop-lab-db/db": ""})
+		<-time.After(time.Minute)
+		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-db/db": gapShort})
+		<-time.After(time.Minute)
+		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-db/db": gapShortFor2m, "down:shop-lab-web/web": gapRunning})
+	})
+}
+
+// gapManifest places the Compose app db on the registered server b.
+const gapManifest = `{"project":"demo","network":"demo","servers":{"a":{"ssh":"ops@a.example.com","agent":true},"b":{"ssh":"ops@b.example.com"}},
+	"apps":{"db":{"kind":"compose","file":"db.yml","placement":{"server":"b"}}}}`
+
+// The alerts of a Compose app hold still while its server cannot be read: no failure and no recovery is sent, what the monitor
+// stored stays, also over a restart of the agent, and an incident that was open recovers once when the server answers.
+func TestComposeInventoryGapKeepsIncidents(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		fault             string
+		incident, restart bool // an incident is open before the gap; the agent restarts during it
+		loops             bool // the gap outlasts the restart window, and the restart loop goes on in it and after it
+	}{
+		{"healthy before the gap", "hello", false, false, false},
+		{"open incidents", "list", true, false, false},
+		{"healthy, and the agent restarts", "inspect", false, true, false},
+		{"open incidents, and the agent restarts", "hello", true, true, false},
+		{"a loop outlasts the gap", "list", true, false, true},
+		{"a loop outlasts the gap, and the agent restarts", "hello", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openIngressStore(t)
+			synctest.Test(t, func(t *testing.T) {
+				recordRelease(t, s, "gap", gapManifest)
+				db, side := gapContainer{"demo-lab-db", "db", "running", 0}, gapContainer{"demo-lab-db", "side", "running", 0}
+				g := newGapServers(t, nil, map[string]gapContainer{"k1": db, "k2": side})
+				ctrl := &deploy.Controller{Store: s, Environment: "lab"}
+				recorder := &hostedAlertRecorder{}
+				// The monitor may wake at the instant the wait ends: its work is let finish first.
+				advance := func(d time.Duration) {
+					<-time.After(d)
+					synctest.Wait()
+				}
+				start := func() (stop func()) {
+					w := NewMonitoring(monitoringConfig(""), g.engine, ctrl, func(string) {})
+					w.mon.Checks = func(ctx context.Context) []monitor.Check {
+						m, err := runningManifest(ctx, s)
+						if err != nil {
+							t.Errorf("running manifest: %v", err)
+							return nil
+						}
+						return w.appChecks(ctx, &m)
+					}
+					w.mon.Notifier = func(context.Context) (monitor.Notifier, time.Duration, error) { return recorder, 0, nil }
+					ctx, cancel := context.WithCancel(context.Background())
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						w.mon.Run(ctx)
+					}()
+					return func() { cancel(); <-done }
+				}
+				expectAlerts := func(when string, want ...string) {
+					t.Helper()
+					recorder.mu.Lock()
+					defer recorder.mu.Unlock()
+					var got []string
+					for _, a := range recorder.alerts {
+						got = append(got, a.State+" "+a.Name)
+					}
+					slices.Sort(got)
+					slices.Sort(want)
+					if !slices.Equal(got, want) {
+						t.Fatalf("alerts %s: %q, want %q", when, got, want)
+					}
+				}
+				handler := NewDeploymentHandler(monitoringConfig(""), nil, nil, ctrl)
+				rows := func() map[string]string {
+					t.Helper()
+					r := serveRequest(t, handler, http.MethodGet, "/v1/projects/demo/environments/lab/checks", monitoringToken("a"))
+					var list []struct{ Name, State, Detail string }
+					if err := json.Unmarshal(r.Body.Bytes(), &list); r.Code != http.StatusOK || err != nil {
+						t.Fatalf("checks: %d %s (%v)", r.Code, r.Body, err)
+					}
+					out := map[string]string{}
+					for _, c := range list {
+						out[c.Name] = c.State + " " + c.Detail
+					}
+					return out
+				}
+
+				stop := start()
+				defer func() { stop() }()
+				// The deploy above keeps the app quiet for two minutes, and the restart checks warm up for ten.
+				advance(12 * time.Minute)
+				expectChecks(t, rows(), map[string]string{"down:demo-lab-db/db": gapRunning, "restarts:demo-lab-db/side": gapNoLoop})
+				var open []string
+				if tc.incident {
+					stopped, looping := db, side
+					stopped.state, looping.restarts = "exited", 3
+					g.setB("k1", &stopped)
+					g.setB("k2", &looping)
+					advance(5 * time.Minute)
+					open = []string{"critical down:demo-lab-db/db", "warning restarts:demo-lab-db/side"}
+				}
+				expectAlerts("before the gap", open...)
+
+				g.setFault(tc.fault)
+				unread := map[string]string{"down:demo-lab-db/db": gapUnread, "restarts:demo-lab-db/db": gapUnread,
+					"down:demo-lab-db/side": gapUnread, "restarts:demo-lab-db/side": gapUnread}
+				advance(5 * time.Minute)
+				expectChecks(t, rows(), unread)
+				if tc.restart {
+					stop()
+					stop = start()
+					advance(5 * time.Minute)
+					expectChecks(t, rows(), unread)
+				}
+				if tc.loops {
+					advance(15 * time.Minute)
+					expectChecks(t, rows(), unread)
+				}
+				expectAlerts("during the gap", open...)
+
+				// The server answers again, and db runs.
+				g.setFault("")
+				g.setB("k1", &db)
+				if tc.loops {
+					looping := side
+					looping.restarts = 40
+					g.setB("k2", &looping)
+					advance(3 * time.Minute)
+					expectChecks(t, rows(), map[string]string{"restarts:demo-lab-db/side": gapRewatching})
+					looping.restarts = 43
+					g.setB("k2", &looping)
+					advance(3 * time.Minute)
+					expectChecks(t, rows(), map[string]string{"restarts:demo-lab-db/side": gapLooping})
+					expectAlerts("while the loop goes on", append([]string{"ok down:demo-lab-db/db"}, open...)...)
+				}
+				// side keeps its count from now on, so the loop has ended too.
+				advance(15 * time.Minute)
+				expectChecks(t, rows(), map[string]string{"down:demo-lab-db/db": gapRunning, "restarts:demo-lab-db/db": gapNoLoop,
+					"down:demo-lab-db/side": gapRunning, "restarts:demo-lab-db/side": gapNoLoop})
+				if tc.incident {
+					open = append(open, "ok down:demo-lab-db/db", "ok restarts:demo-lab-db/side")
+				}
+				expectAlerts("after the gap", open...)
+			})
+		})
 	}
 }

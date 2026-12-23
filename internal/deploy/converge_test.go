@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -2130,6 +2131,7 @@ func TestConvergeRejectsIncompleteEvidence(t *testing.T) {
 
 type healthPipeNode struct {
 	mu        sync.Mutex
+	stalled   atomic.Bool // a hello is read and never answered
 	hellos    int
 	health    map[string]string
 	inspected []string
@@ -2143,6 +2145,10 @@ func (n *healthPipeNode) servePipe(t *testing.T, nodeID string) func(context.Con
 			n.mu.Lock()
 			n.hellos++
 			n.mu.Unlock()
+			if n.stalled.Load() {
+				<-r.Context().Done()
+				return
+			}
 			fmt.Fprintf(w, `{"protocol":%d,"node_id":%q}`, nodeproto.Protocol, nodeID)
 			return
 		}
