@@ -30,8 +30,8 @@ var (
 	ErrJobRunning = errors.New("job is already running")
 	// ErrUnknownJob means the running manifest has no job with that name.
 	ErrUnknownJob = errors.New("unknown job")
-	// ErrCommandLeftRunning means only a command that a timed-out or canceled run left running holds the job, or Docker
-	// cannot say whether it has ended. Nothing bounds that command, so a caller that needs the job does not wait for it.
+	// ErrCommandLeftRunning means only a command that an earlier run left running holds the job, or Docker cannot say whether it
+	// has ended. Nothing bounds that command, so a caller that needs the job does not wait for it.
 	ErrCommandLeftRunning = errors.New(unsureDetail)
 )
 
@@ -48,9 +48,9 @@ type Outcome struct {
 	// Output is the last lines of a failed or timed-out run, with every managed secret value replaced. It is empty for a run
 	// that succeeded and for one with no output to read.
 	Output string
-	// Exec is the exec of a Compose app's command that the run stopped waiting for, at its time limit or a cancel. Docker
-	// cannot stop an exec, so the command may still run. It is nil when the command ended, and for an image app's command,
-	// whose container is stopped.
+	// Exec is the exec of a Compose app's command whose end the run did not see: it reached its time limit, was cancelled or
+	// failed, such as by a broken connection. Docker cannot stop an exec, so the command may still run. It is nil when the run
+	// has the command's exit code, and for an image app's command, whose container is stopped.
 	Exec *LingeringExec
 	// Refusal is the typed public refusal that kept the command from running or ending, carried in process alongside Detail.
 	Refusal reason.Reason
@@ -222,10 +222,10 @@ func (s *Scheduler) claim(ctx context.Context, name string) (bool, string) {
 }
 
 // claimStillHeld reports whether the job is marked running, with the reason worded for the run record. A run that ended at its
-// time limit or by a cancel can leave its command running, because Docker cannot stop an exec; the mark it leaves is asked about
-// once here, and dropped when Docker says the exec has ended. While Docker cannot say, the mark stays, and the failure is logged
-// once until Docker answers again. The marks live in memory only: after an agent restart a command left running no longer holds
-// its job.
+// time limit, by a cancel or by an error can leave its command running, because Docker cannot stop an exec; the mark it leaves is
+// asked about once here, and dropped when Docker says the exec has ended. While Docker cannot say, the mark stays, and the
+// failure is logged once until Docker answers again. The marks live in memory only: after an agent restart a command left
+// running no longer holds its job.
 func (s *Scheduler) claimStillHeld(ctx context.Context, name string) (bool, string) {
 	s.mu.Lock()
 	a := s.running[name]
@@ -467,8 +467,8 @@ const holdPoll = 50 * time.Millisecond
 
 // RunHeld runs the job once for a volume backup, and keeps it marked running until the returned release is called. It first
 // waits for an active run of the job to finish, so the backup never cuts one short; that run ends by its time limit. A job
-// that only a command left running by a timed-out or canceled run holds is refused at once with ErrCommandLeftRunning:
-// nothing bounds that command, and the backup would otherwise stay running, with its volume claimed, until it ends. While
+// that only a command left running by an earlier run holds is refused at once with ErrCommandLeftRunning: nothing bounds that
+// command, and the backup would otherwise stay running, with its volume claimed, until it ends. While
 // the job is held, an occurrence that arrives is recorded as skipped, as for any run in progress. The run is recorded with
 // trigger "backup"; a command that fails is a finished run with status failed, not an error. The release is safe to call
 // more than once. A canceled ctx ends the wait, or the run, and no release is returned with an error.

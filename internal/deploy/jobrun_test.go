@@ -389,6 +389,13 @@ func TestRunJobOfAComposeAppNamesTheExecItStoppedWaitingFor(t *testing.T) {
 		t.Fatalf("cancelled: outcome %+v %v", out, err)
 	}
 
+	broken := errors.New("connection reset")
+	f.execErr = broken
+	out, err = c.RunJob(context.Background(), composeJobManifest(), "dump", job, 19)
+	if !errors.Is(err, broken) || out.TimedOut || out.Exec == nil || *out.Exec != want {
+		t.Fatalf("broken connection: outcome %+v %v", out, err)
+	}
+
 	f.execErr = nil
 	for _, exit := range []int{0, 3} {
 		f.execExit = exit

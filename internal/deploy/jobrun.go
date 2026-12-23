@@ -187,8 +187,9 @@ func (c *Controller) jobOutput(ctx context.Context, host Host, container string,
 
 // runComposeCommand runs the command as an exec in the running container of the job's service, on the app's server
 // (dockerSite). Docker cannot stop an exec, so a command that runs past its time limit is recorded as timed out and may go
-// on, as may one whose run is cancelled: the outcome's Exec names it. A command that is streamed ends with its stream. A
-// lookup, list or exec that gets no answer from the app's server records that server's text.
+// on, as may one whose run is cancelled or loses its connection to Docker. The outcome's Exec names the exec after any error,
+// also one from before the command started or after it ended: Docker says so when it is asked. A command that is streamed ends
+// with its stream. A lookup, list or exec that gets no answer from the app's server records that server's text.
 func (c *Controller) runComposeCommand(ctx context.Context, m manifest.Manifest, job manifest.Job, st jobs.Streams) (jobs.Outcome, error) {
 	site, err := c.dockerSite(ctx, m, job.App)
 	if err != nil {
@@ -215,7 +216,7 @@ func (c *Controller) runComposeCommand(ctx context.Context, m manifest.Manifest,
 	exit, tail, execID, err := e.ExecStream(ctx, id, job.Command, st.Stdin, st.Stdout, diagnosticLogBytes)
 	capCtx, cancel := captureContext(ctx)
 	defer cancel()
-	if err != nil && ctx.Err() != nil && execID != "" {
+	if err != nil && execID != "" {
 		out.Exec = &jobs.LingeringExec{Server: composeTargetServer(site.server, c.hosts()), Container: id, ID: execID}
 	}
 	switch {

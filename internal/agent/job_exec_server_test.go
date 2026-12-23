@@ -81,6 +81,7 @@ type jobHost struct {
 	nodeDaemon
 	execs *jobExecs
 	quick bool // a command ends well at once
+	cut   <-chan struct{}
 }
 
 func (h jobHost) ComposeContainers(_ context.Context, project string) ([]engine.ComposeContainer, error) {
@@ -96,8 +97,12 @@ func (h jobHost) ExecStream(ctx context.Context, _ string, _ []string, _ io.Read
 		h.execs.end()
 		return 0, "", id, nil
 	}
-	<-ctx.Done()
-	return 0, "", id, ctx.Err()
+	select {
+	case <-ctx.Done():
+		return 0, "", id, ctx.Err()
+	case <-h.cut:
+		return 0, "", id, io.ErrUnexpectedEOF
+	}
 }
 
 func (h jobHost) ExecRunning(_ context.Context, id string) (bool, error) {
@@ -137,10 +142,12 @@ type jobServers struct {
 	a, b    *jobExecs
 	logs    bytes.Buffer // read it after close
 	silent  silentNodes
+	cut     chan struct{} // closing it breaks the output stream of every command, and leaves the command running
 	stop    func()
 
-	mu    sync.Mutex
-	fault string // how b fails: "" not at all, "down", "silent", "too old" or "broken exec"
+	mu sync.Mutex
+	// fault is how b fails: "" not at all, "down", "silent", "too old", "broken exec", "start refused" or "exit code unread".
+	fault string
 }
 
 func (s *jobServers) setFault(fault string) {
@@ -157,13 +164,13 @@ func (s *jobServers) failing() string {
 
 func startJobServers(t *testing.T, store *state.Store, quick bool) *jobServers {
 	t.Helper()
-	s := &jobServers{store: store, cluster: &jobCluster{}, a: newJobExecs("a"), b: newJobExecs("b")}
+	s := &jobServers{store: store, cluster: &jobCluster{}, a: newJobExecs("a"), b: newJobExecs("b"), cut: make(chan struct{})}
 	s.cluster.set(jobNode("n1", "a"), jobNode("n2", "b"))
 	l := newPipeListener()
 	srv := &http.Server{Handler: http.HandlerFunc(s.serveB)}
 	served := make(chan struct{})
 	go func() { defer close(served); srv.Serve(l) }() //nolint:errcheck // Serve ends with the listener's close.
-	hs, err := engine.HostsOf("a", map[string]engine.Host{"a": jobHost{nodeDaemon{node: "n1"}, s.a, quick}})
+	hs, err := engine.HostsOf("a", map[string]engine.Host{"a": jobHost{nodeDaemon{node: "n1"}, s.a, quick, s.cut}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,8 +216,22 @@ func (s *jobServers) serveB(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprintf(w, `{"Id":%q}`, s.b.start())
 	case strings.HasPrefix(path, "/exec/") && strings.HasSuffix(path, "/start"):
+		switch fault {
+		case "start refused":
+			s.b.end()
+			http.Error(w, `{"message":"boom"}`, http.StatusInternalServerError)
+			return
+		case "exit code unread":
+			s.b.end()
+			s.setFault("broken exec")
+			return
+		}
 		w.(http.Flusher).Flush()
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-s.cut:
+			panic(http.ErrAbortHandler)
+		}
 	case strings.HasPrefix(path, "/exec/") && fault == "broken exec":
 		http.Error(w, `{"message":"boom"}`, http.StatusInternalServerError)
 	case strings.HasPrefix(path, "/exec/"):
@@ -243,6 +264,7 @@ func (s *jobServers) expect(t *testing.T, job string, want ...string) {
 
 const (
 	jobTimedOut = "failed: timed out after 5s"
+	jobFailed   = "failed: run failed"
 	jobSkipped  = "skipped: previous run still running"
 	jobUnsure   = "skipped: previous run may still be running"
 )
@@ -297,6 +319,60 @@ func TestAJobWaitsForItsLeftCommandOnTheServerItRunsOn(t *testing.T) {
 				s.expect(t, tc.job, tc.ended, jobSkipped, jobTimedOut)
 				if started, _ := own.counts(); started != 2 {
 					t.Fatalf("server %s started %d commands", own.server, started)
+				}
+			})
+		})
+	}
+}
+
+// A run whose connection to Docker breaks ends, and its command goes on, on either server: the command holds the job until
+// Docker says it has ended.
+func TestAJobWaitsForACommandWhoseConnectionBroke(t *testing.T) {
+	for _, job := range []string{"dump", "tidy"} {
+		t.Run(job, func(t *testing.T) {
+			store := openExecJobsStore(t)
+			synctest.Test(t, func(t *testing.T) {
+				s := startJobServers(t, store, false)
+				defer s.stop()
+				own := s.a
+				if job == "dump" {
+					own = s.b
+				}
+				<-time.After(2 * time.Second)
+				close(s.cut)
+				<-time.After(28 * time.Second)
+				s.expect(t, job, jobFailed)
+				<-time.After(time.Minute)
+				s.expect(t, job, jobFailed, jobSkipped)
+				if started, asked := own.counts(); started != 1 || asked != 1 {
+					t.Fatalf("server %s started %d commands and was asked %d times", own.server, started, asked)
+				}
+				own.end()
+				<-time.After(time.Minute)
+				s.expect(t, job, jobFailed, jobSkipped, jobFailed)
+			})
+		})
+	}
+}
+
+// A run that fails around a command that never started, or that has ended, skips nothing: Docker says so when it is asked.
+func TestAFailedRunWithoutALeftCommandHoldsNoJob(t *testing.T) {
+	for _, fault := range []string{"start refused", "exit code unread"} {
+		t.Run(fault, func(t *testing.T) {
+			store := openExecJobsStore(t)
+			synctest.Test(t, func(t *testing.T) {
+				s := startJobServers(t, store, true)
+				defer s.stop()
+				<-time.After(30 * time.Second)
+				s.b.end()
+				s.setFault(fault)
+				<-time.After(time.Minute)
+				s.expect(t, "dump", jobTimedOut, jobFailed)
+				s.setFault("")
+				<-time.After(time.Minute)
+				s.expect(t, "dump", jobTimedOut, jobFailed, jobTimedOut)
+				if started, asked := s.b.counts(); started != 3 || asked != 2 {
+					t.Fatalf("b started %d commands and was asked %d times", started, asked)
 				}
 			})
 		})
