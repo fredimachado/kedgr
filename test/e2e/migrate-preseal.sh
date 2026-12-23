@@ -11,12 +11,27 @@ preseal_audit() {
   doc=$(curl_local --fail --header @- "http://$ip_b:7710/v1/projects/$PROJECT/environments/$ENVN/audit" < <(printf 'Authorization: Bearer %s\n' "$admin_token")) || return 1
   jq -ce '[.[] | select(.action == "handoff_start" and .outcome == "accepted") | .operation_id] | sort | unique' <<<"$doc"
 }
-# preseal_mismatch_detail BEFORE AFTER: both healthy ID lists and every running container's id and Status.
+# preseal_mismatch_detail BEFORE AFTER: both healthy ID lists, every running container's id and Status, then what can say
+# why one left: the service's tasks, each BEFORE container's state and health results, and the update status. The server
+# is removed right after. A health check's output can hold anything its command prints, so it is not read.
 preseal_mismatch_detail() {
-  local running
-  running=$(complete_listing preseal_docker ps --no-trunc --filter "label=com.docker.swarm.service.name=$NETWORK-web-main" --format '{{.ID}} {{.Status}}' | sort) ||
+  local running id out svc="$NETWORK-web-main"
+  # Not preseal_docker: timeout runs programs, not shell functions.
+  local limited=(timeout --kill-after=1s "${D_TIMEOUT:-30}s" bash "$fixture" exec "$server_b" docker)
+  running=$(complete_listing "${limited[@]}" ps --no-trunc --filter "label=com.docker.swarm.service.name=$svc" --format '{{.ID}} {{.Status}}' | sort) ||
     running='(could not list running containers)'
   printf 'healthy before:\n%s\nhealthy after:\n%s\nrunning:\n%s' "$1" "$2" "$running"
+  out=$("${limited[@]}" service ps --no-trunc --format '{{.ID}} desired={{.DesiredState}} current={{.CurrentState}} error={{.Error}}' "$svc" </dev/null 2>&1) ||
+    out="(could not read: exit $?) $out"
+  printf '\nservice tasks:\n%s' "$out"
+  for id in $1; do
+    out=$("${limited[@]}" inspect --format '{{.Name}} state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}{{with .State.Health}} health={{.Status}}{{range .Log}}{{"\n"}}  check exit={{.ExitCode}} start={{.Start}} end={{.End}}{{end}}{{end}}' "$id" </dev/null 2>&1) ||
+      out="(could not read: exit $?) $out"
+    printf '\n%s: %s' "$id" "$out"
+  done
+  out=$("${limited[@]}" service inspect --format '{{json .UpdateStatus}}' "$svc" </dev/null 2>&1) ||
+    out="(could not read: exit $?) $out"
+  printf '\nupdate status: %s' "$out"
 }
 prove_preseal_pause() {
   local fixture_bin="$private/kedgr-preseal" before_mark after_mark before_audit after_audit state ids id
