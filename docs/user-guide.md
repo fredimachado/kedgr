@@ -3035,7 +3035,7 @@ Policies still used by retained or external applications survive, as do
 routes for deployed apps omitted from the manifest and other environments'
 resources. Failed cleanup remains recorded for retry even after routes are gone.
 
-Set `tunnel` to its name and run `kedgr ingress apply --dry-run`. Routes and records that already match the manifest are adopted as they are. Only a **remotely managed** tunnel (created in the dashboard and run with a token) can be adopted. A connector you started by hand keeps working beside Kedgr's. Remove it once `ingress status` shows `running` equal to `desired` for Kedgr's connector and no problem about replicas that could not be checked, so traffic never drops.
+Set `tunnel` to its name and run `kedgr ingress apply --dry-run`. Routes and records that already match the manifest are adopted as they are. Only a **remotely managed** tunnel (created in the dashboard and run with a token) can be adopted. A connector you started by hand keeps working beside Kedgr's. Remove it once `ingress status` shows at least one running replica of Kedgr's connector, `running` equal to `desired` and no problem about replicas that could not be checked, so traffic never drops.
 
 To avoid granting DNS edit, create one wildcard record by hand that points at the tunnel, set `dns: false`, and Kedgr manages routes only.
 

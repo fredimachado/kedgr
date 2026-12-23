@@ -723,7 +723,7 @@ printing its query.
 
 - Set `tunnel` to the existing tunnel's name. `ingress apply --dry-run` then shows what would change; existing routes and records that already match the manifest are adopted as they are.
 - Only a remotely managed tunnel can be adopted: one created in the dashboard and run with a token. A tunnel configured by a file on the server has to be migrated in Cloudflare first.
-- A connector started by hand keeps working next to Kedgr's. Remove it once `ingress status` shows `running` equal to `desired` for Kedgr's connector and no problem about replicas that could not be checked, so traffic never drops.
+- A connector started by hand keeps working next to Kedgr's. Remove it once `ingress status` shows at least one running replica of Kedgr's connector, `running` equal to `desired` and no problem about replicas that could not be checked, so traffic never drops.
 
 ### Limits
 
