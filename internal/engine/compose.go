@@ -585,11 +585,7 @@ func (e *daemon) VolumeExists(ctx context.Context, name string) (bool, error) {
 	case resp.StatusCode == http.StatusNotFound:
 		return false, nil
 	}
-	status := &StatusError{Code: resp.StatusCode}
-	if e.token != nil && resp.StatusCode == http.StatusForbidden {
-		// A kedgr node refuses a volume that is not Kedgr's with its scope fault: the volume exists, and it is not absent.
-		status.NotKedgrs = scopeRefusal(resp.Body)
-	}
+	status := e.statusError(resp)
 	// The fault is read once the status and body are processed: a check cancelled meanwhile is cancelled, whatever came.
 	return false, &VolumeError{Fault: answeredFault(ctx), err: &RequestError{cause: status, deadline: deadline}}
 }

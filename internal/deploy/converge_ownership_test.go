@@ -374,6 +374,8 @@ var reviewedDirectConvergenceRoots = []string{
 	// Ingress status.
 	"kedgr/internal/deploy.Controller.serviceReplicas -> ServiceTasks",
 	// Observer internals.
+	"kedgr/internal/deploy.TaskHealthOn -> kedgr/internal/engine.ServiceTask.DesiredState",
+	"kedgr/internal/deploy.TaskHealthOn -> kedgr/internal/engine.ServiceTask.State",
 	"kedgr/internal/deploy.TaskReady -> kedgr/internal/engine.ServiceTask.DesiredState",
 	"kedgr/internal/deploy.TaskReady -> kedgr/internal/engine.ServiceTask.State",
 	"kedgr/internal/deploy.assessRollout -> kedgr/internal/deploy.rolloutSnapshot.facts",
@@ -486,10 +488,13 @@ var reviewedConvergenceFunctions = []string{
 	"kedgr/internal/deploy.Controller.runSchemaRevert",
 	// Ingress status.
 	"kedgr/internal/deploy.Controller.serviceReplicas",
+	// Observer internals.
+	"kedgr/internal/deploy.Controller.taskHealth",
 	// Diagnostics.
 	"kedgr/internal/deploy.Controller.unwindDeploy",
 	"kedgr/internal/deploy.Controller.verifyDeployRoles",
 	// Observer internals.
+	"kedgr/internal/deploy.TaskHealthOn",
 	"kedgr/internal/deploy.TaskReady",
 	"kedgr/internal/deploy.activeTasks",
 	// Native pre-write.
@@ -499,6 +504,8 @@ var reviewedConvergenceFunctions = []string{
 	"kedgr/internal/deploy.assessRollout",
 	"kedgr/internal/deploy.classifyNative",
 	"kedgr/internal/deploy.collectReadyTasks",
+	// Ingress status.
+	"kedgr/internal/deploy.connectorHealth.TaskHealth",
 	// Native pre-write.
 	"kedgr/internal/deploy.inspectSettledUpdateTarget",
 	// Observer internals.
@@ -506,7 +513,9 @@ var reviewedConvergenceFunctions = []string{
 	"kedgr/internal/deploy.isActiveServiceTask",
 	"kedgr/internal/deploy.listedTasks",
 	"kedgr/internal/deploy.needsHealthProbe",
+	"kedgr/internal/deploy.pollHealth.TaskHealth",
 	"kedgr/internal/deploy.readRollout",
+	"kedgr/internal/deploy.rolloutView.TaskHealth",
 	"kedgr/internal/deploy.rolloutWatch.Converge",
 	"kedgr/internal/deploy.rolloutWatch.advance",
 	"kedgr/internal/deploy.startFailed",

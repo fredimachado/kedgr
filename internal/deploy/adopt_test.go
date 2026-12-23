@@ -66,6 +66,121 @@ func TestAdoptionRequiresHealthyContainerAndRunningTask(t *testing.T) {
 	}
 }
 
+// workerTasks is an engine whose tasks run on server b and carry the service's task template, as Docker's tasks do.
+type workerTasks struct{ *positiveEngine }
+
+func (e workerTasks) ServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
+	tasks, err := e.positiveEngine.ServiceTasks(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	live, err := e.InspectService(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	var spec struct{ TaskTemplate json.RawMessage }
+	if err := json.Unmarshal(live.Spec, &spec); err != nil {
+		return nil, err
+	}
+	for i := range tasks {
+		tasks[i].NodeID, tasks[i].Spec = netNodeB, spec.TaskTemplate
+	}
+	return tasks, nil
+}
+
+// Nodes lets a rollout wait read task health as it does on a real cluster, over one node list.
+func (workerTasks) Nodes(context.Context) ([]engine.Node, error) {
+	return []engine.Node{
+		readyNode(netNodeA, "host-a", map[string]string{"kedgr.server": "a"}),
+		readyNode(netNodeB, "host-b", map[string]string{"kedgr.server": "b"}),
+	}, nil
+}
+
+// workerHost is server b, which reads health through health.
+type workerHost struct {
+	Host
+	health interface {
+		InspectContainerHealth(context.Context, string) (string, error)
+	}
+}
+
+func (h workerHost) InspectContainerHealth(ctx context.Context, id string) (string, error) {
+	return h.health.InspectContainerHealth(ctx, id)
+}
+
+// handmade is the live spec of a service made by hand for role: it has no Kedgr labels, and a health check only when
+// checked.
+func handmade(t *testing.T, role manifest.Role, checked bool) json.RawMessage {
+	t.Helper()
+	return changedByHand(t, role, func(spec, container, _ map[string]any) {
+		delete(spec, "Labels")
+		delete(container, "Labels")
+		if !checked {
+			delete(container, "Healthcheck")
+		}
+	})
+}
+
+// A service whose replica runs on another server than the agent's. The real node there refuses to show an unlabelled
+// container, and the agent's real client reads that refusal.
+func TestAdoptionOfAServiceOnAnotherServer(t *testing.T) {
+	const generic = "adoption service is not healthy"
+	worker := realNode(t)
+	for _, tc := range []struct {
+		name    string
+		checked bool
+		health  interface {
+			InspectContainerHealth(context.Context, string) (string, error)
+		}
+		fault error
+		want  string // the refusal; empty when it is adopted
+		typed bool   // the refusal has a public reason
+	}{
+		{"with a health check", true, worker, nil, "", false},
+		{"without a health check", false, worker, nil,
+			"cannot tell whether the service is healthy on server b: it has no health check of its own; add one to the service", true},
+		{"server is unreachable", true, nil, &engine.ServerError{Server: "b", Fault: engine.ServerUnreachable}, "server b is unreachable", true},
+		{"server goes away during the read", true, healthHost{err: engine.ErrTransport}, nil, "server b is unreachable", true},
+		{"Docker there fails", true, healthHost{err: &engine.StatusError{Code: 500}}, nil, generic, false},
+		{"unhealthy there", true, healthHost{health: "unhealthy"}, nil, generic, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			role := adoptionRole()
+			e := workerTasks{&positiveEngine{spec: handmade(t, role, tc.checked)}}
+			hosts := networkHosts{by: map[string]Host{"a": e, "b": workerHost{e, tc.health}}, fault: map[string]error{"b": tc.fault}}
+			c := Controller{Engine: e, Hosts: hosts, Environment: "test"}
+			_, _, err := c.planAdoption(t.Context(), adoptionRequest(role))
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("adoption: %v", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("adoption: got %v, want %q", err, tc.want)
+			}
+			if r, ok := reason.From(err); ok != tc.typed || ok && r.Text() != tc.want {
+				t.Fatalf("reason = %q, %t, want typed %t", r.Text(), ok, tc.typed)
+			}
+		})
+	}
+}
+
+// A replica on the agent's server covers the service's only slot, so a second one that cannot be read does not matter.
+func TestAdoptionNeedsEachSlotReadOnce(t *testing.T) {
+	role := adoptionRole()
+	here, there := runningTask("worker", "prior"), runningTask("worker", "prior")
+	here.ServiceID, there.ServiceID, there.NodeID = "id", "id", netNodeB
+	e := &diagFake{
+		positiveEngine: &positiveEngine{spec: handmade(t, role, false)},
+		tasksFor:       func(_, _ string) []engine.ServiceTask { return []engine.ServiceTask{there, here} },
+	}
+	c := Controller{Engine: e, Hosts: networkHosts{by: map[string]Host{"a": e, "b": workerHost{e, realNode(t)}}}, Environment: "test"}
+	if _, _, err := c.planAdoption(t.Context(), adoptionRequest(role)); err != nil {
+		t.Fatalf("adoption: %v", err)
+	}
+}
+
 func TestAdoptionPlanNamesInheritedFields(t *testing.T) {
 	role := adoptionRole()
 	live := changedByHand(t, role, func(_, container, task map[string]any) {

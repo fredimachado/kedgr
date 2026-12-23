@@ -38,6 +38,8 @@ type retainedHost struct {
 	postDownVolErr      error
 	postDownVolFn       func(ctx context.Context, project string) ([]string, error)
 	downRan             bool
+	// node, when set, answers VolumeLabels in the fake's place.
+	node volumeLabelEngine
 }
 
 func (h *retainedHost) CreateVolume(ctx context.Context, name string, labels map[string]string) error {
@@ -53,7 +55,10 @@ func (h *retainedHost) CreateVolume(ctx context.Context, name string, labels map
 	return nil
 }
 
-func (h *retainedHost) VolumeLabels(_ context.Context, name string) (map[string]string, bool, error) {
+func (h *retainedHost) VolumeLabels(ctx context.Context, name string) (map[string]string, bool, error) {
+	if h.node != nil {
+		return h.node.VolumeLabels(ctx, name)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.volumes[name] == "unlabelled" {
@@ -1465,6 +1470,45 @@ func TestRetainedComposeCleanupDeletesOnlyPlannedVolumesNotExtraProjectVolume(t 
 	}
 	if got, err := c.Store.RetainedData(ctx, "db"); err != nil || len(got) != 0 {
 		t.Fatalf("RetainedData after cleanup = %+v, err=%v, want empty", got, err)
+	}
+}
+
+// A retained volume that lost Kedgr's labels, on a server whose kedgr node therefore refuses to show it, is kept and named
+// as not Kedgr's, by the plan and the run. The refusal is the real node's, read by the agent's real client.
+func TestRetainedVolumeTheNodeRefusesIsKept(t *testing.T) {
+	ctx := context.Background()
+	c, _, hs := newRetainedCluster(t)
+	hs.projectVolumes = map[string]map[string][]string{"b": {"shop-test-db": {"shop-test-db_a"}}}
+	seedComposeRelease(t, c.Store, placedCompose(onServer("b")))
+	if rm := runRemoveReq(t, c, "keep", "db", false); rm.State != "succeeded" {
+		t.Fatalf("keep-remove db: state=%s err=%q", rm.State, rm.Err)
+	}
+	if _, err := hs.Host(ctx, "b"); err != nil {
+		t.Fatal(err)
+	}
+	host := hs.byServer["b"]
+	host.node = realNode(t)
+
+	const kept = "volume shop-test-db_a on b is kept: Kedgr does not own it; remove it by hand if it is no longer needed"
+	plan, err := c.Plan(ctx, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "remove", App: "db", Volumes: true, DryRun: true}})
+	if err != nil {
+		t.Fatalf("Plan(remove --volumes): %v", err)
+	}
+	if plan.Remove == nil || len(plan.Remove.Volumes) != 0 || !slices.Equal(plan.Remove.KeptVolumes, []string{kept}) {
+		t.Fatalf("plan.Remove = %+v, want only the kept volume", plan.Remove)
+	}
+	op := runRemoveReq(t, c, "volumes", "db", true)
+	if op.State != "succeeded" {
+		t.Fatalf("remove --volumes: state=%s err=%q", op.State, op.Err)
+	}
+	if got := steps(t, c.Store, op.ID); !hasStep(got, kept) {
+		t.Fatalf("steps %q missing %q", got, kept)
+	}
+	if len(host.removed) != 0 {
+		t.Fatalf("removed volumes %v, want none", host.removed)
+	}
+	if got, err := c.Store.RetainedData(ctx, "db"); err != nil || len(got) != 1 {
+		t.Fatalf("RetainedData = %+v, err=%v, want the kept volume's row", got, err)
 	}
 }
 

@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/distribution/reference"
+	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/reason"
 )
@@ -30,6 +32,26 @@ var (
 	errAdoptNotHealthy        = reason.Fixed(reason.AdoptNotHealthy)
 	errAdoptSelector          = reason.Fixed(reason.AdoptSelector)
 )
+
+// unreadAdoption is the refusal of an adopted service whose task t gave err instead of its health.
+func (c *Controller) unreadAdoption(ctx context.Context, t engine.ServiceTask, err error) error {
+	var fault *engine.ServerError
+	if errors.As(err, &fault) {
+		return serverRefusal(err)
+	}
+	refused := notKedgrs(err)
+	if refused || errors.Is(err, engine.ErrTransport) {
+		server, lookup := c.hosts().ServerOf(ctx, t.NodeID)
+		switch {
+		case lookup != nil || server == c.hosts().AgentServer():
+		case refused:
+			return reason.AdoptionHealthUnknown(server)
+		default:
+			return serverRefusal(&engine.ServerError{Server: server, Fault: engine.ServerUnreachable})
+		}
+	}
+	return errors.New("adoption service is not healthy")
+}
 
 // sameDigestImage reports whether a and b name the same repository and digest, ignoring any tag carried alongside the digest.
 func sameDigestImage(a, b reference.Canonical) bool {

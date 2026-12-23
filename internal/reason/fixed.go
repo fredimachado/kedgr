@@ -533,6 +533,7 @@ const (
 	WorkloadSecretRegistryPassword  Code = "workload.secret_registry_password"
 	RoleHealthMissing               Code = "deploy.role_health_missing"
 	AdoptVolumeChange               Code = "adoption.volume_change"
+	AdoptHealthUnknown              Code = "adoption.health_unknown"
 	RunTimedOut                     Code = "run.timeout"
 	RolloutTaskExited               Code = "rollout.task_exited"
 
@@ -1159,6 +1160,7 @@ var parameterisedByCode = map[Code]paramSpec{
 	WorkloadSecretRegistryPassword:  {kind: actionable},
 	RoleHealthMissing:               {kind: actionable, allowsAdvice: true},
 	AdoptVolumeChange:               {kind: actionable, allowsAdvice: true},
+	AdoptHealthUnknown:              {kind: actionable, allowsAdvice: true},
 	RunTimedOut:                     {kind: actionable},
 	RolloutTaskExited:               {kind: evidence},
 
