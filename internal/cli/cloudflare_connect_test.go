@@ -1869,6 +1869,7 @@ apps:
 `
 	customSecret := strings.Replace(imageOnly, "    image: cloudflare", "    api_token_secret: EDGE_TOKEN\n    image: cloudflare", 1)
 	protected := strings.Replace(imageOnly, "apps:\n", "    access:\n      login: [onetimepin]\n      policies:\n        team:\n          emails: [ops@example.com]\napps:\n", 1) + "        access: team\n"
+	noHostnames := strings.Replace(imageOnly, "        hostnames:\n          - app.example.com\n", "", 1)
 	// Each account holds one zone. Only example.com holds the manifest's hostname.
 	one := map[string]string{"acct-shop": "example.com"}
 	two := map[string]string{"acct-shop": "example.com", "acct-first": "example.com"}
@@ -1886,6 +1887,7 @@ apps:
 		{"incompatible account flag", imageOnly, oneEligible, "acct-bare", "", "not acct-bare"},
 		{"two eligible accounts", imageOnly, two, "", "", "multiple Cloudflare accounts are eligible (acct-first, acct-shop): specify --account-id"},
 		{"no eligible account", imageOnly, map[string]string{"acct-bare": "other.test"}, "", "", "no accessible Cloudflare zone matches hostname app.example.com"},
+		{"empty account inventory", noHostnames, nil, "", "", "no accessible Cloudflare account is eligible for this environment"},
 		{"Access consent", protected, one, "", "CLOUDFLARE_API_TOKEN", ""},
 		{"custom secret name", customSecret, one, "", "EDGE_TOKEN", ""},
 	} {

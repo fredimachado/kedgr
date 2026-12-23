@@ -145,7 +145,10 @@ func TestSetupOptionalCloudflareFields(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f.from.manifest = m
+		f.from, err = setupSettings(f.guide.dir, "prod", "", "", false, m)
+		if err != nil {
+			t.Fatal(err)
+		}
 		t.Cleanup(func() {
 			if got, err := os.ReadFile(path); err != nil || string(got) != imageOnly {
 				t.Errorf("setup changed the manifest: %v\n%s", err, got)
