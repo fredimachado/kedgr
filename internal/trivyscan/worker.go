@@ -310,6 +310,11 @@ func (w *Worker) loadOwned(daily schedule.Schedule, now time.Time, reclaim bool)
 			return
 		}
 		w.publishCommitted(rec)
+		if !reclaim && rec.Report.Status == trivy.Running {
+			// The owner that left this record can have crashed after Load cleaned, and its files would block every scan.
+			// The caller holds the scanner directory, so they belong to no live scan.
+			reclaimErr = w.cleanScannerTemp()
+		}
 		if reclaimErr == nil && rec.Report.Status == trivy.Running {
 			recovered := w.failedReport(daily, rec.Report.Slot, now, rec.Report, ReasonInterruptedRun)
 			if err := w.commit(record{Version: 1, Claimed: rec.Claimed, Report: recovered}); err != nil {
