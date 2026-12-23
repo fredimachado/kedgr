@@ -18,6 +18,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
 	"kedgr/internal/reason"
 	"kedgr/internal/state"
@@ -1390,6 +1391,89 @@ func TestRolloutFailureKeepsHistoryWithoutBlamingRecoveredRole(t *testing.T) {
 				}
 				if r.Text() != tc.want {
 					t.Fatalf("reason %q, want %q", r.Text(), tc.want)
+				}
+			})
+		})
+	}
+}
+
+// The store has one connection, so a write that holds it past diagnosticStoreTimeout loses the evidence.
+func TestLostDiagnosticsAreLogged(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		busy        time.Duration
+		unencodable bool
+		category    string
+		stored      int
+	}{
+		{name: "stored", stored: 1},
+		{name: "store busy", busy: diagnosticStoreTimeout + time.Second, category: "deadline_exceeded"},
+		{name: "unencodable item", unencodable: true, category: "encoding_failed", stored: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := openStore(t)
+				ctx := context.Background()
+				op, _, err := s.Admit(ctx, state.Admission{RequestID: "deploy", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: []byte(`{}`)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				actor := state.Actor{ID: "admin"}
+				if err = s.CreateToken(ctx, actor, state.Token{Name: "ci", Digest: strings.Repeat("a", 64), Scope: "admin", Created: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+				// A revoke's guard runs inside its transaction, so it holds the connection.
+				held, released := make(chan struct{}), make(chan error, 1)
+				keep := errors.New("keep the token")
+				go func() {
+					released <- s.RevokeToken(ctx, actor, "ci", func([]state.Token) error {
+						close(held)
+						<-time.After(tc.busy)
+						return keep
+					})
+				}()
+				<-held
+				var log lockedBuffer
+				c := &Controller{Store: s, Environment: "test", Log: slog.New(slog.NewJSONHandler(&log, nil))}
+				d := []Diagnostic{{Kind: "oneoff", Name: "pre_hook", Error: "canary-error", Logs: "canary-logs", Captured: time.Now().UTC()}}
+				if tc.unencodable {
+					// encoding/json refuses a year past 9999.
+					d = append(d, Diagnostic{Kind: "oneoff", Name: "canary-name", Captured: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)})
+				}
+
+				c.storeDiagnostics(logctx.With(ctx, c.OperationLogger(op)), op.ID, d)
+
+				if err := <-released; !errors.Is(err, keep) {
+					t.Fatalf("revoke: %v", err)
+				}
+				if got := storedDiagnostics(t, s, op.ID); len(got) != tc.stored {
+					t.Fatalf("stored %d diagnostics, want %d", len(got), tc.stored)
+				}
+				out := strings.TrimSpace(log.String())
+				if tc.category == "" {
+					if out != "" {
+						t.Fatalf("log %q, want none", out)
+					}
+					return
+				}
+				var line struct {
+					Level       string `json:"level"`
+					OperationID string `json:"operation_id"`
+					Category    string `json:"error_category"`
+					Unencodable int    `json:"unencodable_items"`
+				}
+				if strings.Count(out, "\n") != 0 || json.Unmarshal([]byte(out), &line) != nil {
+					t.Fatalf("log %q, want one line", out)
+				}
+				wantUnencodable := 0
+				if tc.unencodable {
+					wantUnencodable = 1
+				}
+				if line.Level != "WARN" || line.OperationID != op.ID || line.Category != tc.category || line.Unencodable != wantUnencodable {
+					t.Errorf("log line %+v", line)
+				}
+				if strings.Contains(out, "canary") {
+					t.Errorf("log carries evidence: %s", out)
 				}
 			})
 		})
