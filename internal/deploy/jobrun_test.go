@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/engine"
@@ -202,18 +203,20 @@ func TestRunJobKeepsTheRedactedTailOfAFailedRunAndRemovesTheContainer(t *testing
 }
 
 func TestRunJobStopsTheContainerOfATimedOutRunAndKeepsItsOutput(t *testing.T) {
-	c, f := jobFixture(t)
-	f.block = true
-	f.tail = "still working token=s3cret\n"
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	out, err := c.RunJob(ctx, imageJobManifest(), "report", webJob, 9)
-	if err != nil || !out.TimedOut || out.Exit != nil || out.Output != "still working token=[redacted]\n" || out.Container == "" {
-		t.Fatalf("outcome %+v %v", out, err)
-	}
-	if got := f.callList(); got != "create,start,wait,stop,tail,remove" {
-		t.Fatalf("calls %s", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		c, f := jobFixture(t)
+		f.block = true
+		f.tail = "still working token=s3cret\n"
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		out, err := c.RunJob(ctx, imageJobManifest(), "report", webJob, 9)
+		if err != nil || !out.TimedOut || out.Exit != nil || out.Output != "still working token=[redacted]\n" || out.Container == "" {
+			t.Fatalf("outcome %+v %v", out, err)
+		}
+		if got := f.callList(); got != "create,start,wait,stop,tail,remove" {
+			t.Fatalf("calls %s", got)
+		}
+	})
 }
 
 func runCancelledJob(t *testing.T, c *Controller, f *jobFake, id int64, cause error) (jobs.Outcome, error) {

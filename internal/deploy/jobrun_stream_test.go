@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/engine"
@@ -73,18 +74,20 @@ func TestRunCommandOfAnImageAppKeepsTheRedactedTailOfAFailedStreamedRun(t *testi
 }
 
 func TestRunCommandOfAnImageAppStopsTheContainerOfAStreamedRunThatTimedOut(t *testing.T) {
-	c, f := jobFixture(t)
-	f.block = true
-	f.execTail = "still dumping token=s3cret\n"
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	res, err := c.RunCommand(ctx, imageJobManifest(), "backup", "main-db", "23", dumpJob, jobs.Streams{Stdout: &bytes.Buffer{}})
-	if err != nil || !res.TimedOut || res.Exit != nil || res.Output != "still dumping token=[redacted]\n" {
-		t.Fatalf("outcome %+v %v", res, err)
-	}
-	if got := f.callList(); got != "create,attach,start,stop,remove" {
-		t.Fatalf("calls %s", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		c, f := jobFixture(t)
+		f.block = true
+		f.execTail = "still dumping token=s3cret\n"
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		res, err := c.RunCommand(ctx, imageJobManifest(), "backup", "main-db", "23", dumpJob, jobs.Streams{Stdout: &bytes.Buffer{}})
+		if err != nil || !res.TimedOut || res.Exit != nil || res.Output != "still dumping token=[redacted]\n" {
+			t.Fatalf("outcome %+v %v", res, err)
+		}
+		if got := f.callList(); got != "create,attach,start,stop,remove" {
+			t.Fatalf("calls %s", got)
+		}
+	})
 }
 
 func TestRunCommandGivesAnImageAppsCommandItsInput(t *testing.T) {
