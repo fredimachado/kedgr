@@ -492,7 +492,7 @@ func (c *Controller) prepareRestartUnit(ctx context.Context, m manifest.Manifest
 	if isGlobalSpec(live.Spec) {
 		toBudget = max(1, n)
 	}
-	budget, err := replacementBudget(m.Apps[req.App], replaced, toBudget, replacement.parallelism())
+	budget, err := replacementBudget(m.Apps[req.App], 0, replaced, toBudget, replacement.parallelism())
 	if err != nil {
 		return restartStep{}, err
 	}
