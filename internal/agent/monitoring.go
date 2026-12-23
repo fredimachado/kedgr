@@ -202,7 +202,11 @@ func (w *Monitoring) checks(ctx context.Context) []monitor.Check {
 		return nil
 	}
 	out = append(out, w.credentialChecks(mp, ingress)...)
-	out = append(out, w.driftChecks(ctx)...)
+	driftChecks, driftErr := w.driftChecks(ctx)
+	if driftErr != nil {
+		return nil
+	}
+	out = append(out, driftChecks...)
 	tokenChecks, tokenErr := w.tokenChecks(ctx)
 	if tokenErr != nil {
 		return nil

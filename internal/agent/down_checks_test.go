@@ -1031,6 +1031,55 @@ func TestUnreadableStoredChecksKeepTheirIncidentsOverARestart(t *testing.T) {
 	})
 }
 
+// A rebuild that cannot list the deployed apps does not know which drift checks exist. It keeps the stored ones with their open
+// incidents.
+func TestUnreadableAppsKeepTheDriftIncident(t *testing.T) {
+	const check = "drift:db"
+	s, hide := openHideableStore(t)
+	synctest.Test(t, func(t *testing.T) {
+		recordRelease(t, s, "gap", gapManifest)
+		r := newGapRun(t, s, newGapServers(t, nil, nil))
+		defer func() { r.stop() }()
+		r.stop()
+		since := time.Now()
+		if err := s.PutCheck(t.Context(), state.CheckState{Name: check, State: monitor.Warning, Detail: "db/db: image differs", Since: since, NotifiedState: monitor.Warning, Notified: since,
+			Incident: state.CheckIncident{State: monitor.Warning, Started: since, Delivered: true}}); err != nil {
+			t.Fatal(err)
+		}
+		var rebuilds atomic.Int32
+		r.prepare = func(w *Monitoring) {
+			var show func()
+			w.mon.Checks = func(ctx context.Context) []monitor.Check {
+				rebuilds.Add(1)
+				checks := w.checks(ctx)
+				if show != nil {
+					show()
+					show = nil
+				}
+				return checks
+			}
+			// checks asks for these after it read the running manifest, and before it lists the apps for the drift checks.
+			w.cfg.startupChecks = func() []api.Check {
+				if rebuilds.Load() == 1 {
+					show = hide("applied")
+				}
+				return nil
+			}
+		}
+		r.start()
+		synctest.Wait()
+		r.expectIncidents("after the failed rebuild", check)
+		<-time.After(10 * time.Second)
+		synctest.Wait()
+		if got := rebuilds.Load(); got != 2 {
+			t.Fatalf("%d rebuilds after ten seconds, want 2", got)
+		}
+		// Docker does not answer the comparison here, and an incident stays open while its check is unknown.
+		r.expectIncidents("after the next rebuild", check)
+		r.expectAlerts("after the next rebuild")
+	})
+}
+
 // putDownIncident stores name as the monitor does for a confirmed failure whose alert was sent.
 func putDownIncident(t *testing.T, s *state.Store, name string) {
 	t.Helper()
