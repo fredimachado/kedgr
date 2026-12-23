@@ -100,7 +100,7 @@ func (w *watchRender) accept(ev agentclient.OperationEvent) {
 	if ev.Kind == "verify" && step != "" {
 		w.checks = append(w.checks, safeData)
 	}
-	if step != "" && ((w.interactive && (ev.Kind == "step" || ev.Kind == "verify")) || (!w.interactive && showsText(w.cmd, ev.Kind))) {
+	if step != "" {
 		if !w.asJSON {
 			line := safeSecretText(step, w.redact...)
 			if w.interactive && ev.Kind == "verify" {
@@ -110,7 +110,7 @@ func (w *watchRender) accept(ev agentclient.OperationEvent) {
 			}
 			w.progress.Message(func() { fmt.Fprintln(w.out, "  "+line) })
 		}
-	} else if !w.interactive && !w.asJSON && !showsText(w.cmd, ev.Kind) {
+	} else if !w.interactive && !w.asJSON && ev.Kind != "step" && ev.Kind != "verify" {
 		w.progress.Message(func() { fmt.Fprintln(w.out, safeSecretText(ev.Kind, w.redact...)) })
 	}
 }

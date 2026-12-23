@@ -56,13 +56,9 @@ func TestOperationTerminalStepMatrix(t *testing.T) {
 						t.Errorf("human transcript = %q, want %q", got, want)
 					}
 				case "pipe":
-					first := "accepted\nstep\n"
-					if cmd == "remove" || cmd == "destroy" || cmd == "restore" || cmd == "ingress" {
-						first = "accepted\n  hello [redacted]\\x1b\n"
-					}
-					want := first + "  good [redacted]\\x1b\n  caution\n  unsure\n  plain\nsucceeded\nterminal\n" + child + "state: succeeded\n"
+					want := "accepted\n  hello [redacted]\\x1b\n  good [redacted]\\x1b\n  caution\n  unsure\n  plain\nsucceeded\nterminal\n" + child + "state: succeeded\n"
 					if got != want {
-						t.Errorf("legacy pipe = %q, want %q", got, want)
+						t.Errorf("pipe transcript = %q, want %q", got, want)
 					}
 				default:
 					var result struct {

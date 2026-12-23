@@ -2,8 +2,10 @@
 # 04-identity-env proves the KEDGR_* variables on the real Swarm. A container of an image app carries its environment,
 # project, app, role, tag and digest, so the app can tag what it reports. A digest deploy has an empty tag, a rollback gives
 # the tag and digest of the release it returns to, and a deploy that keeps the version gives the service the same environment
-# twice. A pre_deploy run hook's container has the app's identity and an empty role. The manifest refuses a KEDGR_ name. A
-# Compose app gets the environment, project and app in its .env file, which its Compose file passes on.
+# twice. A pre_deploy run hook's container has the app's identity and an empty role. That deploy also migrates: it names
+# each command it runs and leaves no schema version container, and neither does recovery after a version command that timed
+# out. The manifest refuses a KEDGR_ name. A Compose app gets the environment, project and app in its .env file, which its
+# Compose file passes on.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -42,7 +44,25 @@ hook_manifest() {
     hooks:
       pre_deploy:
         - run: ["sh", "-c", "env | grep ^KEDGR_"]
+    migrations:
+      version: ["echo", "v1"]
+      apply: ["true"]
 YML
+}
+
+# command_containers KIND: the command containers of that kind in this environment, running or not.
+command_containers() {
+  d ps -a -q --filter "label=kedgr.project=$PROJECT" --filter "label=kedgr.environment=$ENVN" --filter "label=kedgr.oneoff=$1"
+}
+
+# expect_no_version_container NAME: a successful listing holds no schema version container.
+expect_no_version_container() {
+  local kind left code
+  for kind in schema_before schema_after; do
+    left=$(command_containers "$kind" 2>&1); code=$?
+    expect_code "$1: list the $kind containers" 0 "$code" "$left"
+    expect_eq "$1: no $kind container" "" "$left"
+  done
 }
 
 # A tag deploy: the containers carry the tag and the digest that runs.
@@ -81,6 +101,45 @@ fi
 expect_line "the hook container has KEDGR_APP" "$hook_logs" "KEDGR_APP=web"
 expect_line "the hook container has an empty KEDGR_ROLE" "$hook_logs" "KEDGR_ROLE="
 expect_line "the hook container has KEDGR_VERSION" "$hook_logs" "KEDGR_VERSION=v1"
+for step in "pre-deploy command 1" "schema version command" "migration apply"; do
+  expect_line "the deploy names the $step" "$out" "  running $step"
+done
+expect_no_version_container "after the deploy"
+if [ -n "$(command_containers migration_apply)" ]; then
+  pass "the migration apply container stays"
+else
+  fail "the migration apply container stays" "none listed"
+fi
+
+# A version command that never ends, as when the image ignores the argument and starts its server.
+{
+  base_manifest
+  cat <<'YML'
+    migrations:
+      version: ["sh", "-c", "trap 'exit 1' TERM; sleep 600 & wait"]
+      apply: ["true"]
+      timeout: 8s
+YML
+} | write_manifest
+out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "deploy with a version command that never ends" 1 "$code" "$out"
+expect_line "the deploy names the command that never ends" "$out" "  running schema version command"
+expect_contains "the deploy says it timed out" "$out" "schema version command timed out"
+# The running agent retries recovery, which stops the container, removes it and ends the deploy.
+recovered() { adm history web --json 2>/dev/null | jq -e 'any(.[]; .state == "interrupted")' >/dev/null; }
+for _ in $(seq 1 120); do
+  recovered && break
+  sleep 0.5
+done
+if recovered; then
+  pass "recovery ends the deploy as interrupted"
+else
+  fail "recovery ends the deploy as interrupted" "$(adm history web --json 2>&1)"
+fi
+expect_no_version_container "after recovery"
+hook_manifest | write_manifest
+out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "the next deploy gets the lock" 0 "$code" "$out"
 
 # The manifest refuses a KEDGR_ name in env.plain.
 reserved=$RUN/reserved-manifest

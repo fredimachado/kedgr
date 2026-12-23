@@ -2569,6 +2569,8 @@ Kedgr does not know your migration tool. You give it three commands, which run i
 
 During a deploy: the pre-deploy hooks run, then `version` (the state before), then `apply`, then `version` (the state after). If `apply` fails, the deploy stops and the old version keeps running. If `apply` works but the new version fails its health check, the image rolls back and the schema stays where it is. `timeout` (default `5m`) limits each command. `retries` re-runs a failed `apply` only. Retry only a migration that is safe to run again.
 
+The deploy says which command it is running, such as `running schema version command` or `running migration apply`. Each command is a second copy of your app with its production settings. Kedgr removes the `version` container once it has stored the version, or the log of its failure; after a timeout, the agent's recovery stops and removes it within seconds. The `apply`, `revert` and hook containers stay until [`kedgr prune`](#prune). So does a `version` container that exited 0 without printing a valid version: read what it printed with `docker logs` on the server, where `docker ps -a --filter label=kedgr.oneoff` lists it. A `version` container whose log Kedgr could not store stays too.
+
 To undo a schema on purpose, with an `admin` token:
 
 ```bash

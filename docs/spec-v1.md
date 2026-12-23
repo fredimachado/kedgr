@@ -900,6 +900,8 @@ An app that applies migrations when it starts can leave the schema ahead of the 
 5. If `apply` fails, the deploy stops and the old version keeps running. The state after is still recorded, because a failed `apply` may have applied some of its migrations.
 6. If it succeeds but the new version fails its health check, the image rolls back and the schema stays where it is.
 
+A deploy, a rollback and a schema revert report a step as each command container starts, such as `running schema version command` or `running pre-deploy command 2`. The container of a `version` command is removed once the operation keeps its version, or the log of its failure. One that timed out is removed by recovery, which the running agent retries, after it has stopped it. The containers of hooks, `apply` and `revert` stay until `prune`. So does that of a `version` command that exits 0 without printing a valid version, so that `docker logs` shows what it printed. So does one whose log the operation does not keep: it could not be read or stored, the agent stopped during the command, or it failed after a failed `apply` or `revert`.
+
 **Reverting the schema on purpose.** `kedgr rollback <app> --revert-schema` runs `revert` with `{target}` set to the state recorded before the failed deploy. Every migration that deploy applied is undone, and nothing else.
 
 - It runs from the newer image, because that image holds the revert code for the migrations it added.

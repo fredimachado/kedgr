@@ -119,11 +119,11 @@ type CompletedOneOff struct{ OperationID, ID, Name, Role string }
 
 const completedOneOffsQuery = `SELECT i.operation_id,i.ordinal,i.name,i.role,i.phase,i.receipt FROM intents i
 	JOIN operations o ON o.id=i.operation_id WHERE o.environment=? AND o.state IN ('succeeded','failed','rolled_back','interrupted')
-	AND i.kind='oneoff' AND (i.phase<>'finished' OR i.role IN ('pre_hook','post_hook','schema_before','migration_apply','schema_after','run'))`
+	AND i.kind='oneoff'`
 
-// CompletedOneOffs lists the one-off containers of finished operations that Kedgr may prune: the hooks and migration
-// commands that finished, and any one-off that created a container but never finished, such as one that timed out. Their
-// output lives on in the operation's diagnostics. A step that never created a container has none to list.
+// CompletedOneOffs lists the one-off containers of finished operations that Kedgr may prune: every command that created one,
+// finished or not, such as one that timed out. A step that never created a container has none to list. A listed container may
+// already be gone.
 func (s *Store) CompletedOneOffs(ctx context.Context) ([]CompletedOneOff, error) {
 	rows, err := s.query(ctx, completedOneOffsQuery+` ORDER BY i.operation_id,i.ordinal`, s.env)
 	if err != nil {
@@ -172,7 +172,8 @@ func (s *Store) readCompletedOneOffs(rows *sql.Rows) ([]CompletedOneOff, error) 
 		var receipt struct {
 			ID string `json:"id"`
 		}
-		if json.Unmarshal(plain, &receipt) != nil || receipt.ID == "" && phase != "intent" && phase != "created" {
+		// A cancel before the container exists finishes its step without an ID.
+		if json.Unmarshal(plain, &receipt) != nil || receipt.ID == "" && phase != "intent" && phase != "created" && phase != "finished" {
 			return nil, errors.New("invalid one-off receipt")
 		}
 		if receipt.ID == "" {

@@ -28,9 +28,11 @@ import urllib.parse
 from contextlib import contextmanager
 
 
-# Replayed through the pre-S3 CLI, with only the operation ID and start time variable.
-LEGACY_DEPLOY = (b'accepted\nstep\nsucceeded\nterminal\napp: web\ncommit: s8-fixture\n'
-                 b'id: <id>\nkind: deploy\nstarted: <started>\nstate: succeeded\n')
+# The piped output of the retried deploy, with only the operation ID and start time variable.
+DEPLOY = (b'accepted\n  running pre-deploy command 1\n  pre-deploy command 1 failed; retrying (attempt 2 of 2)\n'
+          b'succeeded\nterminal\napp: web\ncommit: s8-fixture\nid: <id>\nkind: deploy\nstarted: <started>\nstate: succeeded\n')
+# The pre-S3 CLI names a step event instead of printing its text.
+LEGACY_DEPLOY = re.sub(rb'(?m)^  .*$', b'step', DEPLOY)
 
 
 def stable_transcript(data):
@@ -39,8 +41,8 @@ def stable_transcript(data):
                   b'started: <started>', data)
 
 
-def check_transcript(data):
-    return stable_transcript(data) == LEGACY_DEPLOY
+def check_transcript(data, expected=DEPLOY):
+    return stable_transcript(data) == expected
 
 
 def check_operation_id(data, path):
@@ -135,15 +137,16 @@ if len(sys.argv) > 1 and sys.argv[1] == '--owned-operation':
 
 
 if len(sys.argv) > 1 and sys.argv[1] == '--transcript-selftest':
-    sample = LEGACY_DEPLOY.replace(b'<id>', b'a' * 32).replace(b'<started>', b'2026-01-01T00:00:00Z')
-    assert check_transcript(sample), 'legacy fixture rejected'
-    for original, changed in ((b'step\n', b'changed\n'), (b'step\n', b''),
-                              (b'step\n', b'step\nstep\n'),
+    sample = DEPLOY.replace(b'<id>', b'a' * 32).replace(b'<started>', b'2026-01-01T00:00:00Z')
+    assert check_transcript(sample), 'pinned fixture rejected'
+    step = b'  running pre-deploy command 1\n'
+    for original, changed in ((step, b'changed\n'), (step, b''),
+                              (step, step + step),
                               (b'kind: deploy\n', b'kind: rollback\n'),
                               (b'kind: deploy\n', b''),
                               (b'kind: deploy\n', b'kind: deploy\nkind: deploy\n')):
         assert not check_transcript(sample.replace(original, changed, 1)), 'transcript drift accepted'
-    print('legacy transcript: changed, missing and duplicate events and fields rejected')
+    print('pinned transcript: changed, missing and duplicate events and fields rejected')
     sys.exit(0)
 
 
@@ -491,7 +494,9 @@ if len(sys.argv) > 1 and sys.argv[1] == '--retry-captures':
                 if not first and (b'following deploy (' in captured[1] if stderr_tty else b'accepted\n' in captured[0]):
                     os.write(control, b'\n')
                     first = True
-                if first and not second and (retry in captured[0] if stdout_tty else b'\nstep\n' in captured[0]):
+                # The pre-S3 CLI only names a step event, so its second one is the retry notice.
+                retried = captured[0].splitlines().count(b'step') >= 2 if binary else retry in captured[0]
+                if first and not second and retried:
                     os.write(control, b'\n')
                     second = True
             code = child.wait(timeout=10)
@@ -526,16 +531,16 @@ if len(sys.argv) > 1 and sys.argv[1] == '--retry-captures':
     mixed_out, mixed_err = capture(False, True)
     assert b'\x1b' not in piped_out + piped_err + mixed_out, 'escape on a pipe'
     assert b'following deploy (' in mixed_err and mixed_err.endswith(b'\r\x1b[2K'), 'mixed stderr progress wrong'
-    assert b'\nstep\n' in piped_out and b'\nstep\n' in mixed_out, 'legacy step event missing'
+    assert retry in piped_out and retry in mixed_out, 'piped retry line missing'
     assert b'state: succeeded\n' in piped_out and b'state: succeeded\n' in mixed_out, 'plain deploy result missing'
-    assert check_transcript(piped_out), 'both-pipe transcript differs from pinned legacy'
-    assert check_transcript(mixed_out), 'mixed transcript differs from pinned legacy'
+    assert check_transcript(piped_out), 'both-pipe transcript differs from the pinned one'
+    assert check_transcript(mixed_out), 'mixed transcript differs from the pinned one'
     legacy_binary = os.environ.get('S8_LEGACY_CLI')
     if legacy_binary:
         assert os.path.isfile(legacy_binary) and os.access(legacy_binary, os.X_OK), 'S8_LEGACY_CLI is not executable'
         legacy_out, legacy_err = capture(False, False, legacy_binary)
         assert b'\x1b' not in legacy_out + legacy_err, 'escape in legacy pipes'
-        assert check_transcript(legacy_out), 'old CLI transcript differs from pinned legacy'
+        assert check_transcript(legacy_out, LEGACY_DEPLOY), 'old CLI transcript differs from pinned legacy'
     print('retry descriptors: split terminals, pipes and mixed streams')
     sys.exit(0)
 
