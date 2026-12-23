@@ -807,6 +807,7 @@ func (c *capturedManifest) load(env string) (*Loaded, error) {
 	merged, files, where, warnings, refused := c.merged, c.files, c.where, c.warnings, c.refused
 	var err error
 	var value any
+	timestampsAsText(merged)
 	if err = merged.Decode(&value); err != nil {
 		return nil, err
 	}
@@ -878,6 +879,17 @@ func (c *capturedManifest) load(env string) (*Loaded, error) {
 	warnings = append(warnings, m.Warnings()...)
 	where.place(warnings)
 	return &Loaded{Manifest: m, Files: files, Warnings: warnings, where: where}, nil
+}
+
+// timestampsAsText makes every scalar under n that YAML reads as a time a string, so the field gets the text as written
+// and not another form of the time. No field of a manifest is a time.
+func timestampsAsText(n *yaml.Node) {
+	if n.Tag == "!!timestamp" {
+		n.Tag = "!!str"
+	}
+	for _, c := range n.Content {
+		timestampsAsText(c)
+	}
 }
 
 // DecodeJSON decodes and validates a manifest sent to the agent. It never sets the connector flag.
