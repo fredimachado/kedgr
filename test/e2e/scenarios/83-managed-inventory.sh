@@ -41,10 +41,7 @@ cleanup_inventory() {
 trap cleanup_inventory EXIT
 
 for name in "$foreign" "$similar" "$PROJECT-$ENVN-web-main" "$PROJECT-$ENVN-web-worker"; do
-  if d service inspect "$name" >/dev/null 2>&1; then
-    fail "service fixture name is free" "$name exists"
-    exit 1
-  fi
+  expect_absent "service fixture name is free" service "$name" || exit 1
 done
 for name in "$foreign_project" "$managed_project"; do
   existing=$(d ps -aq --filter "label=com.docker.compose.project=$name") || exit 1
@@ -54,16 +51,10 @@ for name in "$foreign_project" "$managed_project"; do
   fi
 done
 for name in "$managed_project-db-1" "$foreign_project-foreign-1"; do
-  if d container inspect "$name" >/dev/null 2>&1; then
-    fail "Compose fixture container name is free" "$name exists"
-    exit 1
-  fi
+  expect_absent "Compose fixture container name is free" container "$name" || exit 1
 done
 for name in "${managed_project}_default" "${foreign_project}_default"; do
-  if d network inspect "$name" >/dev/null 2>&1; then
-    fail "Compose fixture network name is free" "$name exists"
-    exit 1
-  fi
+  expect_absent "Compose fixture network name is free" network "$name" || exit 1
 done
 
 cat <<YML | write_manifest

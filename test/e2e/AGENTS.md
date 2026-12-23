@@ -54,8 +54,9 @@
   A failing scenario that stopped the agent leaves it stopped, so a new process
   cannot overwrite `agent.pid` before teardown.
 - In a scenario, prove absence from a successful listing (captured, exit
-  checked, exact match), prove a refusal by its diagnostic text, and record the
-  "before" value as exactly one ID before comparing it with "after".
+  checked, exact match) with `expect_absent`, prove a refusal by its diagnostic
+  text, and record the "before" value as exactly one ID before comparing it with
+  "after".
   For packet-capture absence, require final tcpdump statistics showing no
   kernel drops and equal captured and received counts; a partial capture can
   hide traffic.

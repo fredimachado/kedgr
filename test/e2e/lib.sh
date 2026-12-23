@@ -915,6 +915,41 @@ fail() {
   capture_diagnostics "$2"
 }
 
+# expect_absent LABEL KIND NAME: prove NAME is absent from a successful Docker listing of KIND
+# (service, container with -a, network, volume, or image as repository@digest). Fail when the
+# listing fails (showing Docker's error) or a line equals NAME exactly; pass otherwise.
+expect_absent() {
+  local label=$1 kind=$2 name=$3 listing errors
+  local -a cmd
+  errors=$(mktemp "$E2E_ROOT/absent-listing.XXXXXX") || {
+    fail "$label" "cannot create a temp file for the listing"
+    return 1
+  }
+  case $kind in
+    service) cmd=(service ls --format '{{.Name}}') ;;
+    container) cmd=(container ls -a --format '{{.Names}}') ;;
+    network) cmd=(network ls --format '{{.Name}}') ;;
+    volume) cmd=(volume ls --format '{{.Name}}') ;;
+    image) cmd=(image ls --digests --no-trunc --format '{{.Repository}}@{{.Digest}}') ;;
+    *)
+      rm -f "$errors"
+      fail "$label" "unknown Docker kind $kind"
+      return 1
+      ;;
+  esac
+  if ! listing=$(d "${cmd[@]}" 2>"$errors") || [ -s "$errors" ]; then
+    fail "$label" "$(cat "$errors")"
+    rm -f "$errors"
+    return 1
+  fi
+  rm -f "$errors"
+  if grep -Fxq -- "$name" <<<"$listing"; then
+    fail "$label" "$name exists"
+    return 1
+  fi
+  pass "$label"
+}
+
 # detail_block TEXT: shows the start of TEXT under a failure, so the FAIL line stays on one line.
 detail_block() { capture_diagnostics "$1"; printf '%s\n' "$1" | sed -n '1,20p' | cut -c1-300 | sed 's/^/       | /'; }
 

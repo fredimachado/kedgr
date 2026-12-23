@@ -84,11 +84,7 @@ expect_contains "it names the secret the templates read, and both apps" "$out" "
 out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 if [ "$code" -ne 0 ]; then pass "a deploy that needs TPL_PASS is refused while it is not stored (exit $code)"; else fail "a deploy that needs TPL_PASS is refused while it is not stored" "exit 0"; fi
 expect_contains "the refusal names the secret" "$out" "secret TPL_PASS is not set"
-if d service inspect "$PROJECT-$ENVN-web-main" >/dev/null 2>&1; then
-  fail "no service was created" "$PROJECT-$ENVN-web-main exists"
-else
-  pass "no service was created"
-fi
+expect_absent "no service was created" service "$PROJECT-$ENVN-web-main"
 
 out=$(printf 'tpl-pass-9f3a' | adm secret set TPL_PASS 2>&1); code=$?
 expect_code "secret TPL_PASS is set" 0 "$code" "$out"
