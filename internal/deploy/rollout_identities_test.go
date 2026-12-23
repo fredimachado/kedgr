@@ -432,6 +432,32 @@ func TestRolloutProducersReturnFailureIdentities(t *testing.T) {
 			}
 			assertFallback(t, err, reason.RolloutUpdateStatusUnavailable, "update status unavailable")
 
+			// One failed inspect between "updating" and "completed" does not fail the update.
+			var recoveredInspects atomic.Int32
+			fRecovered := &identityRolloutFake{
+				mutationFake: &mutationFake{
+					live:  engine.ServiceSnapshot{ID: "id", Version: 1, Spec: beforeSpec},
+					tasks: []engine.ServiceTask{convergeTask("t-new", "id", "op", "running", "running", 1, "n1")},
+				},
+				inspectAfterMutate: func() (engine.ServiceSnapshot, error) {
+					live := engine.ServiceSnapshot{ID: "id", Version: 2, Spec: desiredSpec, UpdateStatus: engine.UpdateStatus{State: "updating"}}
+					switch recoveredInspects.Add(1) {
+					case 1, 2:
+					case 3:
+						return engine.ServiceSnapshot{}, errors.New("boom")
+					default:
+						live.UpdateStatus.State = "completed"
+					}
+					return live, nil
+				},
+				taskHealth: healthyOnly,
+			}
+			ctxRecovered, cancelRecovered := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelRecovered()
+			if err := updateRole(ctxRecovered, &journalFake{}, fRecovered, "op", intent, nil, 1, startBudget{}, rolloutTiming{}); err != nil {
+				t.Fatalf("updateRole with one failed inspect = %v, want success", err)
+			}
+
 			fDeadline := &identityRolloutFake{
 				mutationFake: &mutationFake{
 					live:  engine.ServiceSnapshot{ID: "id", Version: 1, Spec: beforeSpec},
