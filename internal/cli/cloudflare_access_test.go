@@ -176,6 +176,9 @@ func TestCloudflareProtectedPolicyUsesBothAccountGroups(t *testing.T) {
 	if preview.CredentialPolicy == nil {
 		t.Fatalf("missing credential_policy in preview: %+v", preview)
 	}
+	if strings.Contains(out.String(), "unresolved_permissions") {
+		t.Fatalf("complete preview must omit unresolved_permissions:\n%s", out.String())
+	}
 	if len(preview.CredentialPolicy.Policies) != 1 {
 		t.Fatalf("DNS-off protected policy must have only the account policy (no zone grants), got %+v", preview.CredentialPolicy.Policies)
 	}
@@ -2330,6 +2333,23 @@ func TestCloudflareEquivalentManagedAccessCredentialWithNarrowSession(t *testing
 		}
 		if preview.PlannedAction != "incomplete" || !preview.Incomplete || !preview.AdditionalConsent || !preview.CloudflareAccess {
 			t.Fatalf("expected unresolved incomplete managed preview, got %+v", preview)
+		}
+		var unresolved struct {
+			Permissions []string `json:"unresolved_permissions"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &unresolved); err != nil {
+			t.Fatal(err)
+		}
+		zoneID := preview.MatchedZones[0].ID
+		wantUnresolved := []string{
+			"Access: Apps and Policies Write (account)",
+			"Access: Organizations, Identity Providers, and Groups Write (account)",
+			"Cloudflare Tunnel Write (account)",
+			"DNS Write (example.com, " + zoneID + ")",
+			"Zone Read (example.com, " + zoneID + ")",
+		}
+		if !slices.Equal(unresolved.Permissions, wantUnresolved) {
+			t.Fatalf("unresolved_permissions = %q, want %q\n%s", unresolved.Permissions, wantUnresolved, out.String())
 		}
 		if len(preview.AddedPermissions) != 0 || preview.CredentialPolicy != nil {
 			t.Fatalf("equivalent managed Access dry-run must not report additions or invented policy: %+v", preview)
