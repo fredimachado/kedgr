@@ -74,10 +74,12 @@ type gatedUpdateFake struct {
 	role  string
 
 	mutated     chan struct{}
+	earlyHold   chan struct{}
 	verifyHold  chan struct{}
 	allowVerify chan struct{}
 	hold        atomic.Bool
 	held        atomic.Bool
+	updated     atomic.Bool
 
 	mutateErr atomic.Value // string
 }
@@ -108,6 +110,7 @@ func (f *gatedUpdateFake) UpdateService(ctx context.Context, id string, version 
 	if !started || ready {
 		f.mutateErr.Store("at mutate: started/ready mismatch")
 	}
+	f.updated.Store(true)
 	select {
 	case f.mutated <- struct{}{}:
 	default:
@@ -121,6 +124,12 @@ func (f *gatedUpdateFake) TaskHealth(ctx context.Context, t engine.ServiceTask) 
 
 func (f *gatedUpdateFake) InspectContainerHealth(ctx context.Context, id string) (string, error) {
 	if f.hold.Load() && f.held.CompareAndSwap(false, true) {
+		if !f.updated.Load() {
+			select {
+			case f.earlyHold <- struct{}{}:
+			default:
+			}
+		}
 		select {
 		case f.verifyHold <- struct{}{}:
 		default:
@@ -137,6 +146,7 @@ func TestRolloutEventsStartedBeforeUpdateAndReadyAfterVerify(t *testing.T) {
 		store:          s,
 		role:           "api",
 		mutated:        make(chan struct{}, 1),
+		earlyHold:      make(chan struct{}, 1),
 		verifyHold:     make(chan struct{}, 1),
 		allowVerify:    make(chan struct{}),
 	}
@@ -191,7 +201,7 @@ func TestRolloutEventsStartedBeforeUpdateAndReadyAfterVerify(t *testing.T) {
 
 	select {
 	case <-f.mutated:
-	case <-f.verifyHold:
+	case <-f.earlyHold:
 		releaseJoin("verify hold before update mutation")
 		return
 	case err := <-drained:
