@@ -114,11 +114,6 @@ func registryCheck(m *manifest.Manifest, registry string) func(context.Context, 
 	}
 }
 
-// publishedHostnames returns the sorted, distinct hostnames that the manifest's apps publish.
-func publishedHostnames(m *manifest.Manifest) []string {
-	return manifest.PublishedHostnames(m)
-}
-
 // cloudflareCheck returns the check for the managed ingress API token. Cloudflare must accept the token and let it read the
 // account's tunnels. When DNS is on, the token must also see the zone of every published hostname. When Access is
 // configured, with DNS on or off, the token must also read the account's Access configuration. Every request is a GET.
@@ -129,7 +124,7 @@ func cloudflareCheck(m *manifest.Manifest, env string) func(context.Context, str
 	tunnel := m.TunnelName(env)
 	dns := c.DNS == nil || *c.DNS
 	access := c.Access != nil
-	hosts := publishedHostnames(m)
+	hosts := manifest.PublishedHostnames(m)
 	return func(ctx context.Context, value string) checkResult {
 		if account == "" {
 			return checkResult{notes: []string{"not checked: the manifest omits ingress.cloudflare.account_id. For a first apply, set it or run kedgr cloudflare connect."}}

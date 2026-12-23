@@ -1157,6 +1157,21 @@ func (m *Manifest) ImageRepos(registry string) []string {
 	return slices.Compact(repos)
 }
 
+// PublishedHostnames returns the sorted, distinct hostnames that the manifest's apps publish.
+func PublishedHostnames(m *Manifest) []string {
+	var hosts []string
+	for _, app := range m.Apps {
+		for _, h := range app.Hostnames {
+			hosts = append(hosts, h.Hostname)
+		}
+		for _, role := range app.Roles {
+			hosts = append(hosts, role.Hostnames...)
+		}
+	}
+	slices.Sort(hosts)
+	return slices.Compact(hosts)
+}
+
 // ConnectorApp returns the image app that runs the managed ingress connector, and the version to deploy:
 // the connector image's digest when it is pinned by digest, otherwise its tag.
 func (m *Manifest) ConnectorApp() (App, string, error) {

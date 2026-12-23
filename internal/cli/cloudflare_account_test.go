@@ -41,7 +41,7 @@ func noAccountTarget(t *testing.T, cfg, manifestYAML string) (cloudflareTarget, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return checkCloudflareConnectionTarget(ctx, sel, agentTarget, loaded, nil, loaded.Manifest.Ingress.Cloudflare.APITokenSecret, "")
+	return checkCloudflareConnectionTarget(ctx, sel, agentTarget, loaded, loaded.Manifest.Ingress.Cloudflare.APITokenSecret, "")
 }
 
 // twoAccountFixture signs in to two accounts that both hold the manifest's zone. acct-first sorts before acct-shop.
@@ -127,19 +127,19 @@ func TestConnectRecordedAccountsDisagree(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := api.CloudflareCredentialStatus{Mode: tc.mode, SecretName: "CF_TOKEN", AppliedAccountID: "acct-shop", Current: tc.current, Previous: tc.previous}
-			err := checkCloudflareTargetConsistency(loaded, nil, status, "")
+			err := checkCloudflareTargetConsistency(loaded, status, "")
 			if err == nil || !strings.Contains(err.Error(), "acct-first") || !strings.Contains(err.Error(), "acct-shop") {
 				t.Fatalf("error %v, want a refusal that names both recorded accounts", err)
 			}
-			if err := checkCloudflareTargetConsistency(nil, nil, status, ""); err != nil {
+			if err := checkCloudflareTargetConsistency(nil, status, ""); err != nil {
 				t.Fatalf("a command without a manifest was refused: %v", err)
 			}
-			err = checkCloudflareTargetConsistency(loaded, nil, status, "acct-shop")
+			err = checkCloudflareTargetConsistency(loaded, status, "acct-shop")
 			if err == nil || err.Error() != "--account-id acct-shop conflicts with installed credential account acct-first" {
 				t.Fatalf("error %v, want the existing --account-id conflict", err)
 			}
 			status.AppliedAccountID = "acct-first"
-			if err := checkCloudflareTargetConsistency(loaded, nil, status, ""); err != nil {
+			if err := checkCloudflareTargetConsistency(loaded, status, ""); err != nil {
 				t.Fatalf("agreeing records were refused: %v", err)
 			}
 		})

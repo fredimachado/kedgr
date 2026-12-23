@@ -800,7 +800,7 @@ apps:
 	}
 }
 
-func TestCloudflarePreparationReusesAccountEligibility(t *testing.T) {
+func TestConnectAccountEligibility(t *testing.T) {
 	t.Setenv("KEDGR_ENV", "")
 
 	t.Run("explicit --account-id conflicting with published hostname is refused", func(t *testing.T) {
@@ -844,7 +844,7 @@ apps:
 			t.Fatalf("resolveCloudflareTarget: %v", err)
 		}
 		if plan, err := planCloudflareConnection(context.Background(), target, flags); err == nil {
-			t.Fatalf("expected conflict error for --account-id acct-other, got snippet:\n%s", plan.snippet)
+			t.Fatalf("expected conflict error for --account-id acct-other, got account %q action %q", plan.Account.ID, plan.Action)
 		}
 	})
 
@@ -890,8 +890,8 @@ apps:
 		if err != nil {
 			t.Fatalf("planCloudflareConnection: %v", err)
 		}
-		if plan.Account.ID != "acct-shop" || plan.Action != "create" || plan.snippet != "" {
-			t.Fatalf("account %q action %q snippet %q, want a credential created in acct-shop", plan.Account.ID, plan.Action, plan.snippet)
+		if plan.Account.ID != "acct-shop" || plan.Action != "create" {
+			t.Fatalf("account %q action %q, want a credential created in acct-shop", plan.Account.ID, plan.Action)
 		}
 	})
 
@@ -933,7 +933,7 @@ apps:
 			t.Fatalf("resolveCloudflareTarget: %v", err)
 		}
 		if plan, err := planCloudflareConnection(context.Background(), target, flags); err == nil || !strings.Contains(err.Error(), "not accessible") {
-			t.Fatalf("expected inaccessible account error for empty inventory + --account-id acct-shop, got err=%v snippet=%q", err, plan.snippet)
+			t.Fatalf("expected inaccessible account error for empty inventory + --account-id acct-shop, got err=%v account %q", err, plan.Account.ID)
 		}
 	})
 }
@@ -986,6 +986,11 @@ apps:
 		if len(fake.Calls()) != beforeCalls {
 			t.Fatalf("%v: contacted Cloudflare before rejecting invalid --account-id", args)
 		}
+	}
+
+	code, out, errs := runCLI("cloudflare", "connect", "--context", "shop/prod", "--config", cfg, "--dry-run", "--account-id", "acct-other")
+	if code != 1 || out != "" || !strings.Contains(errs, "--account-id acct-other conflicts with manifest account_id acct-shop") || len(fake.Calls()) != beforeCalls {
+		t.Fatalf("flag against the manifest account: exit=%d out=%q err=%q", code, out, errs)
 	}
 }
 

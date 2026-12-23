@@ -117,9 +117,6 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	if target.agent == nil {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), errors.New("agent target required")
 	}
-	if plan.preparation != nil {
-		return cloudflareOutcome{State: "incomplete", Action: "prepare_manifest"}, nil
-	}
 	if plan.incomplete && plan.additionalConsent {
 		if f.session == nil {
 			mgr, err := f.sessionManager()

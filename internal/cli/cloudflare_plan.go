@@ -40,8 +40,6 @@ type cloudflarePlan struct {
 	authorizedAdditional  bool
 	accessPermissions     bool
 	unresolvedPermissions []string
-	preparation           *manifest.CloudflarePreparation
-	snippet               string
 	existingMode          string
 	existingTokenID       string
 	expiryKnown           bool
@@ -73,8 +71,6 @@ type cloudflareConnectPreview struct {
 	Incomplete          bool                         `json:"incomplete,omitempty"`
 	IncompleteReason    string                       `json:"incomplete_reason,omitempty"`
 	MissingScopes       []string                     `json:"missing_scopes,omitempty"`
-	ManifestOverlay     string                       `json:"manifest_overlay,omitempty"`
-	ManifestSnippet     string                       `json:"manifest_snippet,omitempty"`
 }
 
 func manifestHasCloudflareAccess(m *manifest.Manifest) bool {
@@ -136,13 +132,10 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 		plan.existingTokenID = target.status.Current.ID
 	}
 
-	if target.prep != nil {
-		return planCloudflarePreparation(ctx, target, f, plan)
-	}
 	if target.loaded == nil || target.loaded.Manifest.Ingress == nil || target.loaded.Manifest.Ingress.Cloudflare == nil {
 		return cloudflarePlan{}, errors.New("manifest does not configure ingress.cloudflare")
 	}
-	if err := checkCloudflareTargetConsistency(target.loaded, nil, target.status, f.accountID); err != nil {
+	if err := checkCloudflareTargetConsistency(target.loaded, target.status, f.accountID); err != nil {
 		return cloudflarePlan{}, err
 	}
 
@@ -337,72 +330,6 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 		plan.expiryKnown = true
 		plan.Added, plan.Retained = splitFreshGrants(plannedGrants, cleanupOnlySet)
 	}
-	return plan, nil
-}
-
-var errCloudflareAccountAmbiguous = errors.New("multiple Cloudflare accounts are eligible")
-
-func planCloudflarePreparation(ctx context.Context, target cloudflareTarget, f cloudflareFlags, plan cloudflarePlan) (cloudflarePlan, error) {
-	prep := *target.prep
-	plan.Hosts = slices.Clone(prep.Hosts)
-	if prep.MissingSecret {
-		plan.SecretName = "CLOUDFLARE_API_TOKEN"
-	} else {
-		plan.SecretName = target.status.SecretName
-	}
-	plan.Action = "prepare_manifest"
-	plan.preparation = &prep
-
-	fixedAccountID := prep.AccountID
-	if fixedAccountID == "" && f.accountID != "" {
-		fixedAccountID = f.accountID
-	}
-	if fixedAccountID == "" {
-		if target.status.Current != nil {
-			fixedAccountID = target.status.Current.AccountID
-		} else if target.status.Previous != nil {
-			fixedAccountID = target.status.Previous.AccountID
-		}
-	}
-
-	suggestedAccountID := fixedAccountID
-	rt, rtErr := cloudflareRuntimeProvider()
-	mgr, mgrErr := f.sessionManager()
-	if rtErr == nil && mgrErr == nil {
-		if grant, err := mgr.Access(ctx); err == nil {
-			c := cloudflareAPIClient(rt, grant.AccessToken)
-			if accounts, err := c.Accounts(ctx); err == nil {
-				var allZones []cloudflare.AccountZone
-				zonesOK := true
-				if prep.DNS && len(prep.Hosts) > 0 {
-					var zErr error
-					allZones, zErr = discoverAllCloudflareZones(ctx, c, accounts)
-					if zErr != nil {
-						zonesOK = false
-					}
-				}
-				if zonesOK {
-					discovery := cloudflare.Discovery{Accounts: accounts, Zones: allZones}
-					acct, _, eligErr := resolveCloudflareAccountAndZones(discovery, fixedAccountID, prep.DNS, prep.Hosts)
-					switch {
-					case eligErr == nil:
-						suggestedAccountID = acct.ID
-						plan.Account = acct
-					case errors.Is(eligErr, errCloudflareAccountAmbiguous):
-						suggestedAccountID = ""
-					default:
-						return cloudflarePlan{}, eligErr
-					}
-				}
-			}
-		}
-	}
-
-	snippet, err := cloudflareManifestSnippet(prep, suggestedAccountID)
-	if err != nil {
-		return cloudflarePlan{}, err
-	}
-	plan.snippet = snippet + "After editing the manifest, run kedgr cloudflare connect again.\n"
 	return plan, nil
 }
 
@@ -632,7 +559,7 @@ func resolveCloudflareAccountAndZones(discovery cloudflare.Discovery, fixedAccou
 		}
 		return chosen, zoneIDs, nil
 	default:
-		return cloudflare.Account{}, nil, fmt.Errorf("%w (%s): specify --account-id", errCloudflareAccountAmbiguous, strings.Join(eligibleIDs, ", "))
+		return cloudflare.Account{}, nil, fmt.Errorf("multiple Cloudflare accounts are eligible (%s): specify --account-id", strings.Join(eligibleIDs, ", "))
 	}
 }
 
@@ -844,7 +771,7 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 		return 1
 	}
 
-	if opts.dryRun || plan.preparation != nil || (plan.incomplete && !plan.additionalConsent) {
+	if opts.dryRun || (plan.incomplete && !plan.additionalConsent) {
 		if opts.asJSON {
 			if err := writeCloudflareConnectJSON(out, plan); err != nil {
 				fmt.Fprintln(errout, err)
@@ -853,7 +780,7 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 		} else {
 			writeCloudflareConnectText(out, plan, styleFor(out, true))
 		}
-		if plan.preparation != nil || (plan.incomplete && !plan.additionalConsent) {
+		if plan.incomplete && !plan.additionalConsent {
 			return 1
 		}
 		return 0
@@ -902,7 +829,7 @@ func writeCloudflareConnectJSON(out io.Writer, plan cloudflarePlan) error {
 		IncompleteReason:    plan.incompleteReason,
 		MissingScopes:       plan.missingScopes,
 	}
-	if plan.preparation == nil && !plan.incomplete {
+	if !plan.incomplete {
 		switch {
 		case plan.ExpiresAt != nil:
 			preview.ExpiryState = "scheduled"
@@ -929,10 +856,6 @@ func writeCloudflareConnectJSON(out io.Writer, plan cloudflarePlan) error {
 	if len(plan.Policy.Policies) > 0 {
 		p := plan.Policy
 		preview.CredentialPolicy = &p
-	}
-	if plan.preparation != nil {
-		preview.ManifestOverlay = plan.preparation.Overlay
-		preview.ManifestSnippet = plan.snippet
 	}
 	b, err := json.MarshalIndent(preview, "", "  ")
 	if err != nil {
@@ -968,10 +891,6 @@ func writeCloudflareConnectText(out io.Writer, plan cloudflarePlan, s cliStyle) 
 	}
 	if plan.SecretName != "" {
 		fmt.Fprintf(out, "%s%s\n", s.paint(toneMuted, "Secret        "), terminalSafe(plan.SecretName))
-	}
-	if plan.preparation != nil {
-		fmt.Fprintf(out, "\n%s", plan.snippet)
-		return
 	}
 	if plan.incomplete && !plan.additionalConsent {
 		fmt.Fprintln(out, "\n"+s.paint(toneWarning, "Preview incomplete: "+terminalSafe(plan.incompleteReason)))
@@ -1043,8 +962,6 @@ func cloudflareActionDescription(action string) string {
 		return "Unable to verify current credential at Cloudflare; no replacement planned"
 	case "resume_required":
 		return "Finish pending previous credential retirement with --resume"
-	case "prepare_manifest":
-		return "Update manifest before connecting"
 	default:
 		return action
 	}
