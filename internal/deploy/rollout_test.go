@@ -946,22 +946,6 @@ func TestServiceSpecPausesAStartFirstUpdateOnFailure(t *testing.T) {
 	}
 }
 
-func TestServiceSpecKeepsContinueForAnUptimeRole(t *testing.T) {
-	one := 1
-	s := "5s"
-	b, err := serviceSpec("env", "proj", "app", "web", (&manifest.Manifest{Project: "proj"}).ServiceName("env", "app", "web"), "op", "network", "image", func(v string) string { return (&manifest.Manifest{Project: "proj"}).VolumeName("env", v) }, nil, manifest.Role{Replicas: &one, Health: &manifest.Health{Uptime: &s}}, manifest.Anywhere{}, "start-first", "10s", nil, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var v struct{ UpdateConfig map[string]any }
-	if err = json.Unmarshal(b, &v); err != nil {
-		t.Fatal(err)
-	}
-	if v.UpdateConfig["FailureAction"] != "continue" {
-		t.Fatalf("update config %v, want FailureAction continue", v.UpdateConfig)
-	}
-}
-
 // dockerStoredContainer is the shape docker service create leaves in a ContainerSpec: settings Kedgr does not use are
 // present, with empty values.
 const dockerStoredContainer = `{"Image":"old","Init":false,"Hosts":[],"DNSConfig":{},"Isolation":"default","Privileges":null,"Sysctls":{},"Secrets":[],"Configs":[]}`

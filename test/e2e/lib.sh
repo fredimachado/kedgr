@@ -584,6 +584,55 @@ tg_reset() { curl_local -X POST "http://$TG_LISTEN/_fake/reset" >/dev/null; }
 # service_spec NAME: the Swarm service spec as JSON, for example service_spec "$PROJECT-$ENVN-web-main".
 service_spec() { d service inspect --format '{{json .Spec}}' "$1"; }
 
+# The container helpers below, up to started_containers, read the service that the scenario names in $svc.
+
+# running_containers: "ID SLOT HEALTH STARTED" of each running container of the service, or a failure.
+running_containers() {
+  local ids
+  ids=$(d ps -q --no-trunc --filter "label=com.docker.swarm.service.name=$svc") || return 1
+  [ -n "$ids" ] || return 0
+  # shellcheck disable=SC2086
+  d inspect --format '{{.Id}} {{index .Config.Labels "com.docker.swarm.task.name"}} {{.State.Health.Status}} {{.State.StartedAt}}' $ids |
+    awk '{ n = split($2, name, "."); print $1, name[n - 1], $3, $4 }' | sort
+}
+
+# only_healthy_running: succeeds when exactly 3 containers run and all are healthy.
+only_healthy_running() {
+  local list
+  list=$(running_containers) || return 1
+  [ "$(awk '$3 == "healthy" { n++ } END { print NR, n + 0 }' <<<"$list")" = "3 3" ]
+}
+
+# watch_containers FILE: streams "ID TASK ACTION" of the service's containers to FILE, from before the next deploy, until
+# stop_watcher. It runs docker without d, whose subshell would be the process that stop_watcher kills.
+watch_containers() {
+  local since
+  since=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
+  events=$1
+  DOCKER_CONFIG=$E2E_ROOT/docker-config "$DOCKER_BIN" --host "unix://$SOCK" events --since "$since" --filter type=container --filter "label=com.docker.swarm.service.name=$svc" \
+    --format '{{.Actor.ID}} {{index .Actor.Attributes "com.docker.swarm.task.name"}} {{.Action}}' >"$events" 2>"$events.err" </dev/null &
+  watcher=$!
+}
+
+stop_watcher() {
+  [ -n "${watcher:-}" ] || return 0
+  kill "$watcher" 2>/dev/null
+  wait "$watcher" 2>/dev/null
+  watcher=
+}
+
+# event_line ID ACTION: the number of the first line with that action of the container, or nothing.
+event_line() { awk -v id="$1" -v action="$2" '$1 == id { line = $0; sub(/^[^ ]+ [^ ]+ /, "", line); if (line == action && !found) found = NR } END { if (found) print found }' "$events"; }
+
+# all_died IDS: succeeds when the watcher has read the die event of each container.
+all_died() {
+  local id
+  for id in $1; do [ -n "$(event_line "$id" die)" ] || return 1; done
+}
+
+# started_containers: "ID SLOT" of each container of the service that started since the watcher began, in order.
+started_containers() { awk '$3 == "start" && NF == 3 { n = split($2, name, "."); print $1, name[n - 1] }' "$events"; }
+
 # write_manifest: writes $MAN/kedgr.yml from stdin and removes stale overlays (kedgr.<env>.yml).
 write_manifest() {
   mkdir -p "$MAN"

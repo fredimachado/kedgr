@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"kedgr/internal/manifest"
 )
@@ -56,7 +57,7 @@ func TestRoleDriftIsEmptyForTheSpecTheReleaseProduces(t *testing.T) {
 	}
 }
 
-func TestRoleDriftSetsAsideTheUpdateFailureAction(t *testing.T) {
+func TestRoleDriftOfTheUpdateConfig(t *testing.T) {
 	want := driftDesired(t, driftRole())
 	t.Run("failure action ignored", func(t *testing.T) {
 		live := edited(t, want, func(spec, _ map[string]any) {
@@ -70,6 +71,21 @@ func TestRoleDriftSetsAsideTheUpdateFailureAction(t *testing.T) {
 		lines, scaled := roleDrift("api/web", live, want, false)
 		if len(lines) != 0 || scaled != "" {
 			t.Fatalf("lines %q scaled %q", lines, scaled)
+		}
+	})
+	withDelay := func(d time.Duration) json.RawMessage {
+		return edited(t, want, func(spec, _ map[string]any) { spec["UpdateConfig"].(map[string]any)["Delay"] = d })
+	}
+	t.Run("a service released before Kedgr sent a delay", func(t *testing.T) {
+		if lines, _ := roleDrift("api/web", want, withDelay(time.Second), false); len(lines) != 0 {
+			t.Fatalf("lines %q, want none", lines)
+		}
+	})
+	t.Run("a delay set by hand", func(t *testing.T) {
+		for _, release := range []json.RawMessage{want, withDelay(time.Second)} {
+			if lines, _ := roleDrift("api/web", withDelay(time.Minute), release, false); len(lines) != 1 || !strings.Contains(lines[0], "UpdateConfig.Delay") {
+				t.Errorf("lines %q, want one UpdateConfig.Delay line", lines)
+			}
 		}
 	})
 	t.Run("other update config fields stay compared", func(t *testing.T) {

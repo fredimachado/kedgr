@@ -410,7 +410,7 @@ func TestTypedEvidenceKeepsExistingSummaries(t *testing.T) {
 			{intent: state.Intent{Kind: "update", Role: "web"}},
 			{intent: state.Intent{Kind: "update", Role: "worker"}},
 		})
-		wantBoth := "role web: task exited with code 1; role web was stopped first, so it was down until the previous version came back; role worker was stopped first, so it was down until the previous version came back"
+		wantBoth := "role web: task exited with code 1; role web used stop-first updates, so capacity may have been reduced; role worker used stop-first updates, so capacity may have been reduced"
 		if both.Code() != reason.RolloutStoppedFirst || both.Text() != wantBoth {
 			t.Fatalf("both = (%q, %q), want (%q, %q)", both.Code(), both.Text(), reason.RolloutStoppedFirst, wantBoth)
 		}
@@ -436,7 +436,7 @@ func TestTypedEvidenceKeepsExistingSummaries(t *testing.T) {
 				reason.RolloutCombinedEvidence, len(wantTruncated), wantTruncated)
 		}
 		withSuffix := addStoppedFirst(longBase, stopFirst, []roleWork{{intent: state.Intent{Kind: "update", Role: "web"}}})
-		const suffix = "; role web was stopped first, so it was down until the previous version came back"
+		const suffix = "; role web used stop-first updates, so capacity may have been reduced"
 		if len(withSuffix.Text()) > reason.MaxExplanationBytes || !strings.HasSuffix(withSuffix.Text(), suffix) {
 			t.Fatalf("withSuffix len=%d text=%q, want <=%d with suffix %q", len(withSuffix.Text()), withSuffix.Text(), reason.MaxExplanationBytes, suffix)
 		}

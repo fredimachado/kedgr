@@ -77,13 +77,13 @@ func TestRolloutReasonConstructors(t *testing.T) {
 		t.Fatalf("WithStoppedFirst(invalid role) = %+v, want %+v", got, base)
 	}
 	got := WithStoppedFirst(base, []string{"web", "web", "worker"})
-	want := "rollout failed; role web was stopped first, so it was down until the previous version came back; role worker was stopped first, so it was down until the previous version came back"
+	want := "rollout failed; role web used stop-first updates, so capacity may have been reduced; role worker used stop-first updates, so capacity may have been reduced"
 	if got.Code() != RolloutStoppedFirst || got.Text() != want || !got.Evidence() || !got.FitsExplanation() {
 		t.Fatalf("WithStoppedFirst = %+v, want %q", got, want)
 	}
 	longCause := MissingSecret(strings.Repeat("X", 280))
 	cut := WithStoppedFirst(longCause, []string{"web"})
-	if len(cut.Text()) > MaxExplanationBytes || !strings.HasSuffix(cut.Text(), "role web was stopped first, so it was down until the previous version came back") || !cut.FitsExplanation() {
+	if len(cut.Text()) > MaxExplanationBytes || !strings.HasSuffix(cut.Text(), "role web used stop-first updates, so capacity may have been reduced") || !cut.FitsExplanation() {
 		t.Fatalf("WithStoppedFirst truncation = len %d %q", len(cut.Text()), cut.Text())
 	}
 }

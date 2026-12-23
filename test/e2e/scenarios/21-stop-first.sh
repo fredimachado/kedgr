@@ -4,7 +4,7 @@
 # once. The dry run says so and why, the service's update and rollback configs carry "stop-first", and the containers' times
 # show the handover. A read-only mount keeps the start-first default. `config validate` warns about deploy.order start-first
 # over a read-write volume and still passes, and the setting is sent. A deploy whose health check fails ends rolled back to
-# the previous version, and its reason says the role was down in between.
+# the previous version, and its reason names the update order.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -94,13 +94,14 @@ else
   fail "the v1 container stopped before the v2 container started" "v1 finished '$v1_finished', v2 started '$v2_started'"
 fi
 
-# 5. A deploy whose health check fails is rolled back: the previous version runs again, and the reason says the role was
-# down until it came back.
+# 5. A deploy whose health check fails is rolled back after the default 3 failed starts: the previous version runs again,
+# and the reason names the update order.
 manifest false "$vol:/data" "" | write_manifest
 out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "a deploy whose health check fails exits 1" 1 "$code" "$out"
-expect_contains "the failed deploy says the role was stopped first and down until the previous version came back" "$out" \
-  "role main was stopped first, so it was down until the previous version came back"
+expect_contains "the failed deploy gives up after 3 failed starts" "$out" "gave up after 3 failed starts"
+expect_contains "the failed deploy says that stop-first updates may have reduced capacity" "$out" \
+  "role main used stop-first updates, so capacity may have been reduced"
 spec=$(service_spec "$svc")
 expect_contains "the previous version runs again" "$spec" "$WEB_V2_DIGEST"
 expect_not_contains "the failed version is not left in the service" "$spec" "$WEB_V1_DIGEST"

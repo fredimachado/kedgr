@@ -19,13 +19,21 @@ import (
 	"kedgr/internal/state"
 )
 
-// pausedReleaseFixture has release "first" healthy in three slots: task-1, task-2 and task-3.
-func pausedReleaseFixture(t *testing.T, s *state.Store) (*Controller, *rollingSwarm, state.Operation) {
+// orderedWeb is the web role with an update order, or the default start-first when order is empty.
+func orderedWeb(order string, replicas, attempts int) func(*manifest.App) {
+	return func(a *manifest.App) {
+		withReplicasAndStarts(replicas, attempts)(a)
+		a.Deploy.Order = order
+	}
+}
+
+// pausedReleaseFixture has release "first" healthy in each slot: task-1, task-2 and so on.
+func pausedReleaseFixture(t *testing.T, s *state.Store, order string, replicas int) (*Controller, *rollingSwarm, state.Operation) {
 	t.Helper()
 	f := &rollingSwarm{diagFake: newDiagFake()}
 	c, _ := diagControllerWithStore(f.diagFake, s)
 	c.Engine, c.Hosts = f, hostOf(f)
-	first := deployWeb(t, c, s, "first", "a", webManifest("1m", withReplicasAndStarts(3, 3)))
+	first := deployWeb(t, c, s, "first", "a", webManifest("1m", orderedWeb(order, replicas, 3)))
 	if first.State != "succeeded" {
 		t.Fatalf("first deploy = %s %q", first.State, first.Err)
 	}
@@ -55,6 +63,7 @@ func everySlot(generation string) map[uint64]string {
 func TestReleaseSucceedsAfterPausedRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
+		order       string
 		fail        []uint64
 		failRetries int
 		loseOld     bool
@@ -65,17 +74,19 @@ func TestReleaseSucceedsAfterPausedRetry(t *testing.T) {
 		{name: "third start of the second slot", fail: []uint64{2}, failRetries: 1, starts: 5, resumes: 1},
 		{name: "a slot fails after another recovered", fail: []uint64{1, 3}, starts: 5, resumes: 2},
 		{name: "nothing left to replace", fail: []uint64{3}, loseOld: true, starts: 4, resumes: 1},
+		{name: "stop-first, second start of the first slot", order: manifest.StopFirst, fail: []uint64{1}, starts: 4, resumes: 1},
+		{name: "stop-first, third start of the last slot", order: manifest.StopFirst, fail: []uint64{3}, failRetries: 1, starts: 5, resumes: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := openDurableStore(t)
 			synctest.Test(t, func(t *testing.T) {
-				c, f, _ := pausedReleaseFixture(t, s)
+				c, f, _ := pausedReleaseFixture(t, s, tc.order, 3)
 				before, err := f.InspectService(t.Context(), "id")
 				if err != nil {
 					t.Fatal(err)
 				}
 				f.fail, f.failRetries, f.loseOld = tc.fail, tc.failRetries, tc.loseOld
-				second := releaseSecond(t, c, webManifest("1m", withReplicasAndStarts(3, 3)))
+				second := releaseSecond(t, c, webManifest("1m", orderedWeb(tc.order, 3, 3)))
 				if second.State != "succeeded" {
 					t.Fatalf("second deploy = %s %q %q", second.State, second.Err, second.Reason)
 				}
@@ -112,6 +123,7 @@ func TestReleaseSucceedsAfterPausedRetry(t *testing.T) {
 func TestReleaseGivesUpWhilePaused(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
+		order       string
 		fail        []uint64
 		failRetries int
 		limit       int
@@ -119,19 +131,20 @@ func TestReleaseGivesUpWhilePaused(t *testing.T) {
 		wantReason  string
 		wantSent    int
 	}{
-		{"one attempt", []uint64{2}, -1, 1, "2m", "(gave up after 1 failed starts)", 2},
-		{"three attempts", []uint64{2}, -1, 3, "2m", "(gave up after 3 failed starts)", 2},
-		{"ten attempts", []uint64{2}, -1, 10, "2m", "(gave up after 10 failed starts)", 2},
-		{"attempts spent in two slots", []uint64{1, 2}, 0, 2, "2m", "(gave up after 2 failed starts)", 3},
-		{"the progress window ends first", []uint64{2}, -1, 10, "20s", "", 2},
+		{"one attempt", "", []uint64{2}, -1, 1, "2m", "(gave up after 1 failed starts)", 2},
+		{"three attempts", "", []uint64{2}, -1, 3, "2m", "(gave up after 3 failed starts)", 2},
+		{"ten attempts", "", []uint64{2}, -1, 10, "2m", "(gave up after 10 failed starts)", 2},
+		{"attempts spent in two slots", "", []uint64{1, 2}, 0, 2, "2m", "(gave up after 2 failed starts)", 3},
+		{"the progress window ends first", "", []uint64{2}, -1, 10, "20s", "", 2},
+		{"stop-first, three attempts", manifest.StopFirst, []uint64{1}, -1, 3, "2m", "(gave up after 3 failed starts); role web used stop-first updates, so capacity may have been reduced", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := openDurableStore(t)
 			synctest.Test(t, func(t *testing.T) {
-				c, f, first := pausedReleaseFixture(t, s)
+				c, f, first := pausedReleaseFixture(t, s, tc.order, 3)
 				f.fail, f.failRetries = tc.fail, tc.failRetries
 				start := time.Now()
-				second := releaseSecond(t, c, webManifest(tc.window, withReplicasAndStarts(3, tc.limit)))
+				second := releaseSecond(t, c, webManifest(tc.window, orderedWeb(tc.order, 3, tc.limit)))
 				if second.State != "rolled_back" || !strings.HasSuffix(second.Reason, tc.wantReason) || (tc.wantReason == "" && strings.Contains(second.Reason, "gave up")) {
 					t.Errorf("second deploy = %s %q %q, want rolled_back %q", second.State, second.Err, second.Reason, tc.wantReason)
 				}
@@ -154,10 +167,57 @@ func TestReleaseGivesUpWhilePaused(t *testing.T) {
 	}
 }
 
+func TestOneStopFirstReplicaNeverRunsTwice(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failRetries int
+		want        string
+		sent        []string // the order and failure action of each update
+	}{
+		{"the second start is healthy", 0, "succeeded", []string{"stop-first pause", "stop-first pause"}},
+		{"no start is healthy", -1, "rolled_back", []string{"stop-first pause", "stop-first continue"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openDurableStore(t)
+			synctest.Test(t, func(t *testing.T) {
+				c, f, first := pausedReleaseFixture(t, s, manifest.StopFirst, 1)
+				f.fail, f.failRetries = []uint64{1}, tc.failRetries
+				f.refuse = func(spec json.RawMessage) error {
+					if specGeneration(spec) == first.ID && slices.ContainsFunc(f.tasks, func(task engine.ServiceTask) bool { return !taskEnded(task.State) }) {
+						t.Errorf("the restore was sent while a container ran: %+v", f.tasks)
+					}
+					return nil
+				}
+				second := releaseSecond(t, c, webManifest("1m", orderedWeb(manifest.StopFirst, 1, 3)))
+				if second.State != tc.want {
+					t.Errorf("second deploy = %s %q %q, want %s", second.State, second.Err, second.Reason, tc.want)
+				}
+				generation := second.ID
+				if tc.want == "rolled_back" {
+					generation = first.ID
+				}
+				if got, want := f.running(), map[uint64]string{1: generation}; !maps.Equal(got, want) {
+					t.Errorf("generation of each slot = %v, want %v", got, want)
+				}
+				if f.overlapped {
+					t.Error("two containers ran at the same time")
+				}
+				var sent []string
+				for _, spec := range f.sent {
+					sent = append(sent, specUpdateOrder(spec)+" "+specFailureAction(spec))
+				}
+				if !slices.Equal(sent, tc.sent) {
+					t.Errorf("updates sent = %v, want %v", sent, tc.sent)
+				}
+			})
+		})
+	}
+}
+
 func TestLostResumeRestoresThePreviousRelease(t *testing.T) {
 	s := openDurableStore(t)
 	synctest.Test(t, func(t *testing.T) {
-		c, f, first := pausedReleaseFixture(t, s)
+		c, f, first := pausedReleaseFixture(t, s, "", 3)
 		f.fail = []uint64{2}
 		f.refuse = func(spec json.RawMessage) error {
 			if len(f.sent) == 1 && string(spec) == string(f.sent[0]) {
@@ -214,7 +274,7 @@ func TestOnlyAPausingUpdateOfRunningTasksResumes(t *testing.T) {
 func TestRestoreNeverResumes(t *testing.T) {
 	s := openDurableStore(t)
 	synctest.Test(t, func(t *testing.T) {
-		c, f, _ := pausedReleaseFixture(t, s)
+		c, f, _ := pausedReleaseFixture(t, s, "", 3)
 		f.fail, f.alwaysPause = []uint64{2, 1}, true
 		second := releaseSecond(t, c, webManifest("1m", withReplicasAndStarts(3, 1)))
 		if second.State != "recovery_required" || len(f.sent) != 2 {

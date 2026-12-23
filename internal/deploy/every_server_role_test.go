@@ -404,7 +404,10 @@ func TestImageRoleEveryServerHonoursOrderAndUptime(t *testing.T) {
 				Global     *struct{}
 				Replicated *struct{ Replicas int }
 			}
-			UpdateConfig   struct{ Order string }
+			UpdateConfig struct {
+				Order, FailureAction string
+				Delay                time.Duration
+			}
 			RollbackConfig struct{ Order string }
 		}
 		if err := json.Unmarshal(live.Spec, &spec); err != nil {
@@ -412,6 +415,9 @@ func TestImageRoleEveryServerHonoursOrderAndUptime(t *testing.T) {
 		}
 		if spec.Mode.Global == nil || spec.Mode.Replicated != nil {
 			t.Errorf("mode = %+v, want Global only", spec.Mode)
+		}
+		if spec.UpdateConfig.FailureAction != "pause" || spec.UpdateConfig.Delay != time.Second {
+			t.Errorf("update config = %+v, want pause with a delay of 1s", spec.UpdateConfig)
 		}
 		if spec.UpdateConfig.Order != manifest.StopFirst || spec.RollbackConfig.Order != manifest.StopFirst {
 			t.Errorf("orders = update:%q rollback:%q, want %q", spec.UpdateConfig.Order, spec.RollbackConfig.Order, manifest.StopFirst)

@@ -183,7 +183,8 @@ const imagePath = "TaskTemplate.ContainerSpec.Image"
 // roleDrift lists, one line each, how the live spec of a role differs from the spec its release produces: a field that has
 // another value, one only the live service has and one only the release has. scaled says that kedgr scale set the live replica
 // count; a count that differs then comes back as scaledLine and is not a difference. The name, the Kedgr labels, what Docker
-// adds on its own, the force-update counter and UpdateConfig.FailureAction are set aside. A variable is named, and its value is never shown.
+// adds on its own, the force-update counter, UpdateConfig.FailureAction and a missing UpdateConfig.Delay are set aside. A
+// variable is named, and its value is never shown.
 func roleDrift(label string, live, desired json.RawMessage, scaled bool) (lines []string, scaledLine string) {
 	l, ok1 := comparableSpec(live)
 	d, ok2 := comparableSpec(desired)
@@ -205,6 +206,10 @@ func roleDrift(label string, live, desired json.RawMessage, scaled bool) (lines 
 		h, hasLive := have[p]
 		w, hasWant := want[p]
 		if hasLive && hasWant && (valueJSON(h.value) == valueJSON(w.value) || p == imagePath && samePinnedImage(h.value, w.value)) {
+			continue
+		}
+		// A service last deployed before Kedgr sent a delay has none until its next deploy.
+		if p == "UpdateConfig.Delay" && !hasLive {
 			continue
 		}
 		path := h.path

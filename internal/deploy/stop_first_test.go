@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -22,29 +23,53 @@ func writableWeb(app *manifest.App) {
 	app.Roles["web"] = r
 }
 
-func TestServiceSpecSendsTheUpdateOrderToUpdateAndRollback(t *testing.T) {
-	one := 1
-	r := manifest.Role{Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}
+func TestServiceSpecUpdateFollowsOrderAndHealth(t *testing.T) {
+	uptime := "5s"
+	explicit := &manifest.Health{Test: []string{"CMD", "true"}}
 	for _, tc := range []struct {
-		order, wantFailure string
+		name, order   string
+		health        *manifest.Health // nil inherits the image's check
+		wantAction    string
+		wantDelay     any
+		wantTestFirst string
 	}{
-		{"start-first", "pause"},
-		{"stop-first", "continue"},
+		{"start-first, own check", "start-first", explicit, "pause", nil, "CMD"},
+		{"start-first, check of the image", "start-first", nil, "pause", nil, "CMD-SHELL"},
+		{"start-first, uptime", "start-first", &manifest.Health{Uptime: &uptime}, "continue", nil, "NONE"},
+		{"stop-first, own check", "stop-first", explicit, "pause", float64(time.Second), "CMD"},
+		{"stop-first, check of the image", "stop-first", nil, "pause", float64(time.Second), "CMD-SHELL"},
+		{"stop-first, uptime", "stop-first", &manifest.Health{Uptime: &uptime}, "continue", nil, "NONE"},
 	} {
-		b, err := serviceSpec("env", "proj", "app", "web", (&manifest.Manifest{Project: "proj"}).ServiceName("env", "app", "web"), "op", "network", "image", func(v string) string { return (&manifest.Manifest{Project: "proj"}).VolumeName("env", v) }, nil, r, manifest.Anywhere{}, tc.order, "10s", nil, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		var v struct{ UpdateConfig, RollbackConfig map[string]any }
-		if err = json.Unmarshal(b, &v); err != nil {
-			t.Fatal(err)
-		}
-		if v.UpdateConfig["Order"] != tc.order || v.RollbackConfig["Order"] != tc.order {
-			t.Fatalf("order %s: update %v, rollback %v", tc.order, v.UpdateConfig["Order"], v.RollbackConfig["Order"])
-		}
-		if v.UpdateConfig["FailureAction"] != tc.wantFailure || v.RollbackConfig["FailureAction"] != "rollback" {
-			t.Fatalf("order %s: failure actions %v %v", tc.order, v.UpdateConfig, v.RollbackConfig)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			m := &manifest.Manifest{Project: "proj"}
+			b, err := serviceSpec("env", "proj", "app", "web", m.ServiceName("env", "app", "web"), "op", "network", "image", func(v string) string { return m.VolumeName("env", v) }, nil, manifest.Role{Health: tc.health}, manifest.Anywhere{}, tc.order, "10s", json.RawMessage(`{"Test":["CMD-SHELL","true"]}`), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var v struct {
+				UpdateConfig, RollbackConfig map[string]any
+				TaskTemplate                 struct {
+					ContainerSpec struct{ Healthcheck struct{ Test []string } }
+				}
+			}
+			if err = json.Unmarshal(b, &v); err != nil {
+				t.Fatal(err)
+			}
+			if got := v.TaskTemplate.ContainerSpec.Healthcheck.Test; got[0] != tc.wantTestFirst {
+				t.Fatalf("health check = %v, want %s", got, tc.wantTestFirst)
+			}
+			want := map[string]any{"Parallelism": 1.0, "MaxFailureRatio": 0.0, "Monitor": float64(5 * time.Second), "Order": tc.order, "FailureAction": "rollback"}
+			if !maps.Equal(v.RollbackConfig, want) {
+				t.Errorf("rollback config = %v, want %v", v.RollbackConfig, want)
+			}
+			want["FailureAction"] = tc.wantAction
+			if tc.wantDelay != nil {
+				want["Delay"] = tc.wantDelay
+			}
+			if !maps.Equal(v.UpdateConfig, want) {
+				t.Errorf("update config = %v, want %v", v.UpdateConfig, want)
+			}
+		})
 	}
 }
 
@@ -77,7 +102,7 @@ func TestDryRunPlanSaysWhichRolesStopFirst(t *testing.T) {
 	}
 }
 
-func TestFailedStopFirstRolloutSaysTheRoleWasDown(t *testing.T) {
+func TestFailedStopFirstRolloutSaysCapacityMayHaveBeenReduced(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		observed := make(chan struct{}, 1)
 		f := newDiagFake()
@@ -105,7 +130,7 @@ func TestFailedStopFirstRolloutSaysTheRoleWasDown(t *testing.T) {
 			writableWeb(a)
 			withStartAttempts(1)(a)
 		}), observed)
-		want := "role web: container never became healthy (last check: exit 1) (gave up after 1 failed starts); role web was stopped first, so it was down until the previous version came back"
+		want := "role web: container never became healthy (last check: exit 1) (gave up after 1 failed starts); role web used stop-first updates, so capacity may have been reduced"
 		if op.State != "rolled_back" || op.Err != "rollout failed and was cleaned up" || op.Reason != want {
 			t.Fatalf("operation %s %q reason %q", op.State, op.Err, op.Reason)
 		}
@@ -145,12 +170,12 @@ func TestStoppedFirstNoteCoversOnlyUpdatedRoles(t *testing.T) {
 	app := manifest.App{Kind: "image", Deploy: manifest.Deploy{Order: "stop-first"}, Roles: map[string]manifest.Role{"web": {}, "worker": {}}}
 	work := []roleWork{{intent: state.Intent{Role: "web", Kind: "update"}}, {intent: state.Intent{Role: "worker", Kind: "create"}}}
 	base := reason.Fixed(reason.RolloutFailed)
-	if got := addStoppedFirst(base, app, work); got.Code() != reason.RolloutStoppedFirst || got.Text() != "rollout failed; role web was stopped first, so it was down until the previous version came back" {
+	if got := addStoppedFirst(base, app, work); got.Code() != reason.RolloutStoppedFirst || got.Text() != "rollout failed; role web used stop-first updates, so capacity may have been reduced" {
 		t.Fatalf("reason %+v", got)
 	}
 	created := []roleWork{{intent: state.Intent{Role: "worker", Kind: "create"}}}
 	if got := addStoppedFirst(base, app, created); got != base {
-		t.Fatalf("a created role was never down before: %+v", got)
+		t.Fatalf("a created role replaced nothing: %+v", got)
 	}
 }
 
@@ -158,7 +183,7 @@ func TestStoppedFirstNoteKeepsTheReasonWithinItsLimit(t *testing.T) {
 	app := manifest.App{Kind: "image", Deploy: manifest.Deploy{Order: "stop-first"}, Roles: map[string]manifest.Role{"web": {}}}
 	long := reason.MissingSecret(strings.Repeat("X", 280))
 	got := addStoppedFirst(long, app, []roleWork{{intent: state.Intent{Role: "web", Kind: "update"}}})
-	if len(got.Text()) > maxReasonBytes || !strings.HasSuffix(got.Text(), "so it was down until the previous version came back") {
+	if len(got.Text()) > maxReasonBytes || !strings.HasSuffix(got.Text(), "so capacity may have been reduced") {
 		t.Fatalf("len %d: %q", len(got.Text()), got.Text())
 	}
 }
