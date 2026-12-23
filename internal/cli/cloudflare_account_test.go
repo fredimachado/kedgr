@@ -11,6 +11,7 @@ import (
 	"net/http/httputil"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -304,9 +305,18 @@ type typedTokenAgent struct {
 	status     int    // of GET cloudflare/credential; 0 cuts the connection without an answer
 	credential string // body of that answer
 
-	reads          *atomic.Int32 // how many values were typed; nil for a pipe
-	statusRequests []string      // each credential status request as it was sent
-	stores         []string      // body of each POST secrets
+	reads *atomic.Int32 // how many values were typed; nil for a pipe
+
+	mu             sync.Mutex
+	statusRequests []string // each credential status request as it was sent
+	stores         []string // body of each POST secrets
+}
+
+// recorded returns copies of the credential status requests and secret store bodies.
+func (a *typedTokenAgent) recorded() (statusRequests, stores []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.statusRequests), slices.Clone(a.stores)
 }
 
 func (a *typedTokenAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -316,7 +326,9 @@ func (a *typedTokenAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if a.reads == nil || a.reads.Load() == 0 {
 			sent = append([]byte("before a value was typed: "), sent...)
 		}
+		a.mu.Lock()
 		a.statusRequests = append(a.statusRequests, string(sent))
+		a.mu.Unlock()
 		if a.status == 0 {
 			panic(http.ErrAbortHandler)
 		}
@@ -324,7 +336,9 @@ func (a *typedTokenAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, a.credential)
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/secrets"):
 		body, _ := io.ReadAll(r.Body)
+		a.mu.Lock()
 		a.stores = append(a.stores, string(body))
+		a.mu.Unlock()
 		fmt.Fprint(w, `{"ok":true}`)
 	default:
 		fmt.Fprint(w, a.held)
@@ -344,9 +358,10 @@ func (a *typedTokenAgent) setToken(t *testing.T, manifestText string, typed []st
 	var out, errout bytes.Buffer
 	args = append([]string{"secret", "set", "-e", "dev", "--config", cfg, "--manifest-dir", secretManifestDir(t, manifestText)}, args...)
 	code := Run(args, &out, &errout)
+	statusRequests, _ := a.recorded()
 	for _, value := range typed {
 		assertNotPrinted(t, value, out.String(), errout.String())
-		for _, sent := range a.statusRequests {
+		for _, sent := range statusRequests {
 			if strings.Contains(sent, value) || strings.HasPrefix(sent, "before") {
 				t.Errorf("credential status request %q, want one after the prompt that does not carry the value", sent)
 			}
@@ -365,8 +380,9 @@ func TestTypedTokenRefusedForTheAppliedAccountIsNotStored(t *testing.T) {
 	if code != 1 || !strings.Contains(errout, "not stored: Cloudflare does not accept this token") {
 		t.Errorf("exit %d stderr %q, want exit 1 with the refusal", code, errout)
 	}
-	if len(a.stores) != 0 || len(a.statusRequests) != 1 {
-		t.Errorf("%d stores and %d status requests, want no store and one status request", len(a.stores), len(a.statusRequests))
+	statusRequests, stores := a.recorded()
+	if len(stores) != 0 || len(statusRequests) != 1 {
+		t.Errorf("%d stores and %d status requests, want no store and one status request", len(stores), len(statusRequests))
 	}
 }
 
@@ -379,8 +395,9 @@ func TestTypedTokenAcceptedForTheAppliedAccountIsStored(t *testing.T) {
 			if code != 0 || !strings.Contains(errout, acceptedNote) || !strings.Contains(errout, "checked: the token sees the zone of api.example.com") {
 				t.Errorf("exit %d stderr %q, want exit 0 with the checks of account acct", code, errout)
 			}
-			if len(a.stores) != 1 || !strings.Contains(a.stores[0], `"value":"right-token"`) || len(a.statusRequests) != 1 {
-				t.Errorf("stores %q and %d status requests, want the value stored once and one status request", a.stores, len(a.statusRequests))
+			statusRequests, stores := a.recorded()
+			if len(stores) != 1 || !strings.Contains(stores[0], `"value":"right-token"`) || len(statusRequests) != 1 {
+				t.Errorf("stores %q and %d status requests, want the value stored once and one status request", stores, len(statusRequests))
 			}
 		})
 	}
@@ -394,8 +411,9 @@ func TestGuideAsksForTheAppliedAccountAgainAfterARefusal(t *testing.T) {
 	if code != 0 || !strings.Contains(errout, "not stored: Cloudflare does not accept this token") || !strings.Contains(errout, acceptedNote) {
 		t.Errorf("exit %d stderr %q, want a refusal and then the checks of account acct", code, errout)
 	}
-	if len(a.stores) != 1 || !strings.Contains(a.stores[0], `"value":"right-token"`) || len(a.statusRequests) != 2 {
-		t.Errorf("stores %q and %d status requests, want the second value stored and two status requests", a.stores, len(a.statusRequests))
+	statusRequests, stores := a.recorded()
+	if len(stores) != 1 || !strings.Contains(stores[0], `"value":"right-token"`) || len(statusRequests) != 2 {
+		t.Errorf("stores %q and %d status requests, want the second value stored and two status requests", stores, len(statusRequests))
 	}
 }
 
@@ -424,8 +442,9 @@ func TestTypedTokenIsStoredWhenTheAppliedAccountIsNotKnown(t *testing.T) {
 				for _, private := range []string{marker, "test-token"} {
 					assertNotPrinted(t, private, out, errout)
 				}
-				if len(a.stores) != 1 || !strings.Contains(a.stores[0], `"value":"typed-value"`) || len(a.statusRequests) == 0 {
-					t.Errorf("stores %q and %d status requests, want the value stored after a status request", a.stores, len(a.statusRequests))
+				statusRequests, stores := a.recorded()
+				if len(stores) != 1 || !strings.Contains(stores[0], `"value":"typed-value"`) || len(statusRequests) == 0 {
+					t.Errorf("stores %q and %d status requests, want the value stored after a status request", stores, len(statusRequests))
 				}
 				if n := requests.Load(); n != 0 {
 					t.Errorf("Cloudflare received %d requests, want none", n)
@@ -443,8 +462,9 @@ func TestAppliedAccountIsNotAskedForWithoutNeed(t *testing.T) {
 			fakeCloudflare(t, "right-token", "example.com")
 			a := &typedTokenAgent{held: `[]`, status: http.StatusOK, credential: other}
 			code, _, errout := a.setToken(t, ingressKedgrYML, []string{"right-token"}, args...)
-			if code != 0 || !strings.Contains(errout, acceptedNote+"\n") || len(a.stores) != 1 || len(a.statusRequests) != 0 {
-				t.Errorf("exit %d stderr %q, %d stores, status requests %q: want the manifest's account checked and no status request", code, errout, len(a.stores), a.statusRequests)
+			statusRequests, stores := a.recorded()
+			if code != 0 || !strings.Contains(errout, acceptedNote+"\n") || len(stores) != 1 || len(statusRequests) != 0 {
+				t.Errorf("exit %d stderr %q, %d stores, status requests %q: want the manifest's account checked and no status request", code, errout, len(stores), statusRequests)
 			}
 		})
 	}
@@ -453,8 +473,9 @@ func TestAppliedAccountIsNotAskedForWithoutNeed(t *testing.T) {
 		withStdin(t, "piped-value\n")
 		a := &typedTokenAgent{held: `[]`, status: http.StatusOK, credential: other}
 		code, _, errout := a.setToken(t, ingressKedgrYMLWithoutAccount, nil, "CF_TOKEN")
-		if code != 0 || errout != "" || len(a.stores) != 1 || len(a.statusRequests) != 0 || requests.Load() != 0 {
-			t.Errorf("exit %d stderr %q, %d stores, status requests %q, %d Cloudflare requests: want the value stored without a check", code, errout, len(a.stores), a.statusRequests, requests.Load())
+		statusRequests, stores := a.recorded()
+		if code != 0 || errout != "" || len(stores) != 1 || len(statusRequests) != 0 || requests.Load() != 0 {
+			t.Errorf("exit %d stderr %q, %d stores, status requests %q, %d Cloudflare requests: want the value stored without a check", code, errout, len(stores), statusRequests, requests.Load())
 		}
 	})
 }

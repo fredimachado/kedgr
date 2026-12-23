@@ -55,6 +55,13 @@ type fakeConnectAgent struct {
 	server           *httptest.Server
 }
 
+// recordedSecretDeletes returns a copy of each secret DELETE body the fake recorded.
+func (fa *fakeConnectAgent) recordedSecretDeletes() []api.SecretRequest {
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
+	return slices.Clone(fa.secretDeletes)
+}
+
 func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 	t.Helper()
 	fa := &fakeConnectAgent{
