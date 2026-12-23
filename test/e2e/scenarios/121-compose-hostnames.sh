@@ -445,6 +445,7 @@ manifest 1 | write_manifest || die 'write beta hostname change'
 out=$(adm ingress apply --dry-run --manifest-dir "$MAN" --json) || die 'preview ingress apply with alpha down' "$out"
 jq -e --arg note "$skipped" --arg host "$alpha_host" '.ingress.notes == [$note] and all(.ingress.changes[]; .hostname != $host)' <<<"$out" >/dev/null || die 'preview skips alpha' "$out"
 out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply ingress with alpha down' "$out"
+expect_contains 'apply names the skipped app and service' "$out" "$skipped"
 after=$(alpha_routing) || die 'read alpha routing after the skip'
 expect_eq 'the skipped app keeps its rule, record and route' "$routing" "$after"
 expect_published "$beta_host" "http://$custom:80"
@@ -455,6 +456,7 @@ manifest 1 | write_manifest || die 'restore beta hostname'
 out=$(adm ingress apply --dry-run --manifest-dir "$MAN" --json) || die 'preview ingress apply with alpha back' "$out"
 jq -e '.ingress | has("notes") | not' <<<"$out" >/dev/null || die 'preview skips no app' "$out"
 out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply ingress with alpha back' "$out"
+expect_not_contains 'apply skips no app' "$out" 'is skipped'
 expect_published "$alpha_host" "http://$alpha_project-web-1:80"
 expect_published "$repair_host" "http://$custom:80"
 

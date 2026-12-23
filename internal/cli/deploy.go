@@ -1628,10 +1628,12 @@ func printResponseShape(out, errout io.Writer, b []byte, asJSON bool, shape text
 }
 
 // reportsSteps says whether the command's operation reports what it did as steps.
-func reportsSteps(cmd string) bool { return cmd == "remove" || cmd == "destroy" || cmd == "restore" }
+func reportsSteps(cmd string) bool {
+	return cmd == "remove" || cmd == "destroy" || cmd == "restore" || cmd == "ingress"
+}
 
 // showsText says whether an event of kind carries a line of text that the command prints instead of the event's name: the
-// steps of a removal, a destroy or a restore, and the results of the checks at the end of any operation.
+// steps of a removal, a destroy, a restore or an ingress apply, and the results of the checks at the end of any operation.
 func showsText(cmd, kind string) bool {
 	return kind == "verify" || reportsSteps(cmd) && kind == "step"
 }
