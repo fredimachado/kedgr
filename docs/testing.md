@@ -34,6 +34,15 @@
 - `internal/agent` is the next package near the race budget: it took between
   224 s and 324 s in three CI runs on 2026-12-22. If it grows, profile it or
   split it the way `internal/deploy` is split.
+- The Windows and macOS test steps in CI use `-timeout 900s`, at least twice
+  what the slowest package needs on a normal Windows runner:
+  `internal/deploy`, 360 s and 383 s in two runs on 2026-12-23 (#840). When a
+  package there passes 450 s, make its tests faster before raising the limit.
+- On a Windows runner a disk flush takes 20 to 35 ms and a new process about
+  60 ms, so count flushes and processes before blaming one test. A test in
+  `internal/state` that writes hundreds of rows to pass a history limit uses
+  `historyTestStore`, which skips the flushes. Tests of locks, receipts,
+  retries or recovery keep a store opened with `state.Open`.
 - Register SQLite hooks once per process and remove fixture subscriptions
   during cleanup. The pinned driver installs every registered function on
   every new connection, so repeated registrations slow store opens.
