@@ -359,6 +359,7 @@ const (
 	TunnelTokenUnavailable               Code = "tunnel.token_unavailable"
 	TunnelTokenRemovalFailed             Code = "tunnel.token_removal_failed"
 	ConnectorRemovalFailed               Code = "connector.removal_failed"
+	ConnectorUnconfirmed                 Code = "connector.unconfirmed"
 	IngressStateRecordingFailed          Code = "ingress.state_recording_failed"
 	IngressNotApplied                    Code = "ingress.not_applied"
 	IngressChanged                       Code = "ingress.changed"
@@ -992,6 +993,7 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: TunnelTokenUnavailable, text: "tunnel token unavailable", kind: category},
 	{code: TunnelTokenRemovalFailed, text: "tunnel token removal failed", kind: category},
 	{code: ConnectorRemovalFailed, text: "connector removal failed", kind: category},
+	{code: ConnectorUnconfirmed, text: "ingress removal stopped before any change: Docker did not confirm the connector's services", kind: actionable},
 	{code: IngressStateRecordingFailed, text: "ingress state recording failed", kind: category},
 	{code: IngressNotApplied, text: "managed ingress is not applied; run ingress apply", advice: "run ingress apply", kind: actionable},
 	{code: IngressChanged, text: "managed ingress changed; run ingress apply", advice: "run ingress apply", kind: actionable},

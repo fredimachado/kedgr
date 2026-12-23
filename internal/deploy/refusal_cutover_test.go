@@ -385,6 +385,7 @@ var codesAfterLegacyFreeze = map[reason.Code]bool{
 	reason.CloudflareAccountConflict: true,
 	reason.HandoffReplicaOffPin:      true,
 	reason.HandoffImagesUnconfirmed:  true,
+	reason.ConnectorUnconfirmed:      true,
 }
 
 // actionableSinceLegacyFreeze names codes that live as categories in the frozen legacy

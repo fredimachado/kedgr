@@ -754,12 +754,12 @@ func (c *Controller) ensureHandoffImages(ctx context.Context, req Request) error
 	return nil
 }
 
-// The fixed reasons HandoffCheck gives for an app a handoff start could not start again. The connector has its own: kedgr
-// deploy does not release it, and a clean ingress apply that changes nothing else keeps its release.
+// The fixed reasons HandoffCheck gives for an app a handoff start could not start again. The connector has its own, because
+// kedgr ingress apply releases it and kedgr deploy does not.
 const (
 	HandoffNotStartable          = "the recorded release cannot be started again"
 	HandoffLocalChanges          = "the recorded release has local changes and the environment is protected: deploy the app from a clean checkout first"
-	HandoffConnectorLocalChanges = "the recorded ingress connector release has local changes and the environment is protected"
+	HandoffConnectorLocalChanges = "the recorded ingress connector release has local changes and the environment is protected: run kedgr ingress apply from a clean checkout first"
 )
 
 // HandoffAppCheck is what HandoffCheck reads once from an app's handoff target release: why it cannot be started again

@@ -375,6 +375,7 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"tunnel.token_unavailable", "tunnel token unavailable", "", false},
 	{"tunnel.token_removal_failed", "tunnel token removal failed", "", false},
 	{"connector.removal_failed", "connector removal failed", "", false},
+	{"connector.unconfirmed", "ingress removal stopped before any change: Docker did not confirm the connector's services", "", true},
 	{"ingress.state_recording_failed", "ingress state recording failed", "", false},
 	{"ingress.not_applied", "managed ingress is not applied; run ingress apply", "run ingress apply", true},
 	{"ingress.changed", "managed ingress changed; run ingress apply", "run ingress apply", true},

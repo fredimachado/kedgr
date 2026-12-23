@@ -157,11 +157,19 @@ func (c *Controller) destroyable(ctr engine.InventoryContainer) (string, bool) {
 
 // destroyFor reads what destroying the environment would do. Anything that refuses it is a blocker of its plan, and a
 // destroy with a blocker changes nothing. It changes nothing itself.
-func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (*destruction, error) {
+func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (d *destruction, err error) {
 	if err := c.destroyCheck(actor, req); err != nil {
 		return nil, err
 	}
-	d := &destruction{}
+	// What stops the connector's deletion, such as a Docker that does not answer, can also stop the reads after it. The
+	// refusal then takes the place of their error, because without a plan nothing else would show it.
+	connectorRefused := false
+	defer func() {
+		if err != nil && connectorRefused {
+			err = errConnectorUnconfirmed
+		}
+	}()
+	d = &destruction{}
 	applied, err := c.Store.AppliedApps(ctx)
 	if err != nil {
 		return nil, err
@@ -199,11 +207,12 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 	if hasIngress {
 		d.plan.RemoveConnector = true
 		d.tunnel = &stored
-		bindings, err := c.Store.Bindings(ctx, manifest.ConnectorAppName)
+		conn, err := c.readConnector(ctx)
 		if err != nil {
-			return nil, err
+			connectorRefused = true
+			d.addBlocker(errConnectorUnconfirmed)
 		}
-		for _, b := range bindings {
+		for _, b := range conn.bindings {
 			gone.services[b.ServiceID] = true
 			d.services = append(d.services, b.Name)
 		}

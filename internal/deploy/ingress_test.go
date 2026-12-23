@@ -749,20 +749,17 @@ func TestRemoveConnectorRefusesAnotherProject(t *testing.T) {
 	f := newIngressFixture(t)
 	seedDeployed(t, f.store, "api", apiBinding())
 	f.applyIngress("apply", ingressManifest(t, ""))
-	svc := f.connectorService()
-	var spec map[string]any
-	if err := json.Unmarshal(svc.Spec, &spec); err != nil {
-		t.Fatal(err)
-	}
-	spec["Labels"].(map[string]any)["kedgr.project"] = "other"
-	raw, err := json.Marshal(spec)
+	ctx := context.Background()
+	conn, err := f.ctrl.readConnector(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.docker.UpdateService(context.Background(), svc.ID, 0, raw, nil); err != nil {
-		t.Fatal(err)
+	f.labelConnector("kedgr.project", "other")
+	if _, err := f.ctrl.readConnector(ctx); err == nil {
+		t.Fatal("foreign connector was read as removable")
 	}
-	if err := f.ctrl.removeConnector(context.Background()); err == nil || f.connectorMissing() {
+	// The service changed after the first read, so the deletion must check it again.
+	if err := f.ctrl.removeConnector(ctx, conn); err == nil || f.connectorMissing() {
 		t.Fatalf("foreign connector was removed: %v", err)
 	}
 }
@@ -1371,7 +1368,11 @@ func TestRemoveConnectorReleasesClaimAfterConfirmedAbsence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := f.ctrl.removeConnector(ctx); err != nil {
+			conn, err := f.ctrl.readConnector(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.ctrl.removeConnector(ctx, conn); err != nil {
 				t.Fatal(err)
 			}
 			claims, err := f.store.Claims(ctx)

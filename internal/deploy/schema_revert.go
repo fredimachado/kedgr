@@ -42,6 +42,7 @@ var (
 	errTunnelToken           = reason.Fixed(reason.TunnelTokenUnavailable)
 	errTunnelTokenRemoval    = reason.Fixed(reason.TunnelTokenRemovalFailed)
 	errConnectorRemoval      = reason.Fixed(reason.ConnectorRemovalFailed)
+	errConnectorUnconfirmed  = reason.Fixed(reason.ConnectorUnconfirmed)
 	errIngressState          = reason.Fixed(reason.IngressStateRecordingFailed)
 	errIngressNotApplied     = reason.Fixed(reason.IngressNotApplied)
 	errIngressChanged        = reason.Fixed(reason.IngressChanged)
