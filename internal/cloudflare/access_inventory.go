@@ -46,12 +46,8 @@ func AccessDenied(err error) bool {
 func (c *Client) AccessInventory(ctx context.Context, account string) (AccessInventory, error) {
 	var inv AccessInventory
 	var err error
-	if inv.Organization, err = c.Organization(ctx, account); err != nil {
-		var api *APIError
-		if errors.As(err, &api) && api.Status == http.StatusNotFound {
-			return AccessInventory{}, &accessReadError{ErrAccessOrganizationMissing, err}
-		}
-		return AccessInventory{}, accessReadFailure(err, ErrAccessOrganizationsRefused)
+	if inv.Organization, err = c.AccessOrganization(ctx, account); err != nil {
+		return AccessInventory{}, err
 	}
 	if inv.Providers, err = c.IdentityProviders(ctx, account); err != nil {
 		return AccessInventory{}, accessReadFailure(err, ErrAccessOrganizationsRefused)
@@ -63,6 +59,19 @@ func (c *Client) AccessInventory(ctx context.Context, account string) (AccessInv
 		return AccessInventory{}, accessReadFailure(err, ErrAccessAppsRefused)
 	}
 	return inv, nil
+}
+
+// AccessOrganization reads only the account's Zero Trust organization, with the errors AccessInventory returns for it.
+func (c *Client) AccessOrganization(ctx context.Context, account string) (Organization, error) {
+	org, err := c.Organization(ctx, account)
+	if err == nil {
+		return org, nil
+	}
+	var api *APIError
+	if errors.As(err, &api) && api.Status == http.StatusNotFound {
+		return Organization{}, &accessReadError{ErrAccessOrganizationMissing, err}
+	}
+	return Organization{}, accessReadFailure(err, ErrAccessOrganizationsRefused)
 }
 
 func accessReadFailure(err, refused error) error {

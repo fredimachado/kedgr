@@ -65,6 +65,10 @@ func cloudflareFailureOutcome(prev cloudflareOutcome, action, state, recovery st
 	}
 }
 
+func incompleteCloudflareOutcome(target cloudflareTarget, plan cloudflarePlan) cloudflareOutcome {
+	return cloudflareFailureOutcome(cloudflareOutcome{}, "incomplete", "incomplete", plan.incompleteRecovery, cloudflareOutcome{Installed: target.status.Current != nil})
+}
+
 func authorizeAndResolveCloudflarePlan(ctx context.Context, target cloudflareTarget, plan cloudflarePlan, f cloudflareFlags, out, errout io.Writer) (cloudflarePlan, cloudflareOutcome, error) {
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
 	if f.confirm != "" && f.confirm != wantConfirm {
@@ -98,16 +102,16 @@ func authorizeAndResolveCloudflarePlan(ctx context.Context, target cloudflareTar
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
 	}
+	if plan.Account.ID != "" && resolved.Account.ID != plan.Account.ID {
+		return resolved, cloudflareFailureOutcome(cloudflareOutcome{}, resolved.Action, "refused", "", cloudflareOutcome{}),
+			errors.New("Cloudflare account changed during authorization. Review and run kedgr cloudflare connect again.") //nolint:staticcheck // Cloudflare is a proper name, and the message is two sentences.
+	}
 	if resolved.incomplete {
 		if len(resolved.missingScopes) > 0 {
 			return resolved, cloudflareFailureOutcome(cloudflareOutcome{}, resolved.Action, "refused", "authorize the missing Cloudflare scopes ("+strings.Join(resolved.missingScopes, ", ")+") and retry", cloudflareOutcome{}),
 				fmt.Errorf("Cloudflare session is still missing required permissions (%s)", strings.Join(resolved.missingScopes, ", ")) //nolint:staticcheck // Cloudflare is a proper name.
 		}
-		return resolved, cloudflareFailureOutcome(cloudflareOutcome{}, "incomplete", "incomplete", "", cloudflareOutcome{}), errors.New(resolved.incompleteReason)
-	}
-	if plan.Account.ID != "" && resolved.Account.ID != plan.Account.ID {
-		return resolved, cloudflareFailureOutcome(cloudflareOutcome{}, resolved.Action, "refused", "", cloudflareOutcome{}),
-			errors.New("Cloudflare account changed during authorization. Review and run kedgr cloudflare connect again.") //nolint:staticcheck // Cloudflare is a proper name, and the message is two sentences.
+		return resolved, incompleteCloudflareOutcome(target, resolved), errors.New(resolved.incompleteReason)
 	}
 	resolved.authorizedAdditional = true
 	return resolved, cloudflareOutcome{}, nil
@@ -133,7 +137,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		}
 	}
 	if plan.incomplete {
-		return cloudflareFailureOutcome(cloudflareOutcome{}, "incomplete", "incomplete", "", cloudflareOutcome{}), errors.New(plan.incompleteReason)
+		return incompleteCloudflareOutcome(target, plan), errors.New(plan.incompleteReason)
 	}
 
 	switch plan.Action {
@@ -772,10 +776,26 @@ func validateInstallChecksOK(tokenID, accountID string, zoneIDs []string, wantAc
 	return true
 }
 
+const cloudflareAccessOrganizationMissing = "Cloudflare Zero Trust organization not found for this account"
+
+func cloudflareAccessOrganizationRecovery(cmd, contextRef, accountID string) string {
+	return fmt.Sprintf("set up a Cloudflare Zero Trust organization for account %s, then re-run kedgr cloudflare %s --context %s", accountID, cmd, contextRef)
+}
+
+// missingCloudflareAccessOrganization reads the organization before a token exists. It reports only Cloudflare's answer
+// that there is none. A read that fails in any other way proves nothing, so the check of the new token decides.
+func missingCloudflareAccessOrganization(ctx context.Context, client *cloudflare.Client, cmd string, target cloudflareTarget, accountID string) (recovery string, err error) {
+	if _, err := client.AccessOrganization(ctx, accountID); !errors.Is(err, cloudflare.ErrAccessOrganizationMissing) {
+		return "", nil
+	}
+	recovery = cloudflareAccessOrganizationRecovery(cmd, target.agent.Project+"/"+target.agent.Env, accountID)
+	return recovery, errors.New(cloudflareAccessOrganizationMissing + "; " + recovery)
+}
+
 func cloudflareCandidateCheckErrorMessage(err error) string {
 	switch {
 	case errors.Is(err, cloudflare.ErrAccessOrganizationMissing):
-		return "new Cloudflare credential check failed: Cloudflare Zero Trust organization not found for this account"
+		return "new Cloudflare credential check failed: " + cloudflareAccessOrganizationMissing
 	case errors.Is(err, cloudflare.ErrAccessOrganizationsRefused):
 		return "new Cloudflare credential check failed: Cloudflare refused Access organization or identity provider reads"
 	case errors.Is(err, cloudflare.ErrAccessAppsRefused):

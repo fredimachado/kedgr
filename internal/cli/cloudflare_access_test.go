@@ -435,9 +435,17 @@ func TestCloudflareAccessInventoryFailurePreventsInstall(t *testing.T) {
 		wantErrPart string
 	}{
 		{
+			// The operator's session cannot read the organization, so only the candidate finds it missing.
 			name: "missing Zero Trust organization",
 			fault: func(f *cftest.OAuthFake) {
 				f.AddAccount("acct-shop", "Shop").SetOrganization("", "")
+				f.SetFault(cftest.OAuthFault{
+					Operation: "access_organizations",
+					AccountID: "acct-shop",
+					Phase:     "before",
+					Mode:      "status",
+					Status:    http.StatusForbidden,
+				})
 			},
 			wantErrPart: "Zero Trust organization",
 		},
