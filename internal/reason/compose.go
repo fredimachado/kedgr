@@ -159,6 +159,8 @@ func ComposeEnvFile(service string) Reason {
 	return composeServiceHostAccess(ComposeHostEnvFile, service, "reads an env_file from the host")
 }
 
+// ComposeHostPath names a host path. The caller gives "" for a path that may hold a secret, and the text says it is not
+// shown.
 func ComposeHostPath(service, path string) Reason {
 	if !validComposeServiceName(service) {
 		return Fixed(ComposePlanFailed)
@@ -171,6 +173,7 @@ func ComposeHostPath(service, path string) Reason {
 	}
 }
 
+// ComposeSharesContainer names a container as ComposeHostPath names a path.
 func ComposeSharesContainer(service, container string) Reason {
 	if !validComposeServiceName(service) {
 		return Fixed(ComposePlanFailed)

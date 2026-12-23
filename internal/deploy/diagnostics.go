@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -575,11 +576,10 @@ func (c *Controller) recordRolloutFailure(ctx context.Context, opID string, work
 }
 
 // recordComposeUpFailure stores what a failed up, upErr, left to show. On the agent's server that is the tail of its
-// stderr, with every secret value the agent knows redacted: the stored secrets, each sensitive variable as it is and as
-// .env spells it, and the registry auth. On another server Compose reads files the agent never sees, such as one an
-// extends.file names, and the configuration it prints no longer names them, so nothing the agent holds can account for
-// what stderr may echo: the diagnostic is always the fixed errLogsUnavailable, with up's exit status when it has one
-// (4d review F1).
+// stderr, with every secret value the agent knows redacted (composeSecretValues). On another server Compose reads files
+// the agent never sees, such as one an extends.file names, and the configuration it prints no longer names them, so
+// nothing the agent holds can account for what stderr may echo: the diagnostic is always the fixed errLogsUnavailable,
+// with up's exit status when it has one (4d review F1).
 func (c *Controller) recordComposeUpFailure(ctx context.Context, opID string, req Request, site composeSite, upErr error, stderr []byte) {
 	if site.remote {
 		capCtx, cancel := captureContext(ctx)
@@ -599,31 +599,103 @@ func (c *Controller) recordComposeUpFailure(ctx context.Context, opID string, re
 	capCtx, cancel := captureContext(ctx)
 	defer cancel()
 	d := Diagnostic{Kind: "compose", Name: "up", Captured: time.Now().UTC()}
-	values, inventoryErr := c.redactionValues(capCtx)
-	vars, envErr := c.resolveEnv(capCtx, req.Manifest.Apps[req.App].Env)
-	if inventoryErr != nil || envErr != nil {
+	values, err := c.composeSecretValues(capCtx, req)
+	if err != nil {
 		d.Error = errLogsUnavailable
 	} else {
-		for _, v := range vars {
-			if v.Sensitive {
-				values = append(values, []byte(v.Value))
-				// .env double-quotes a value with a single quote and escapes \, " and $ in it (composeEnvValue).
-				if escaped := composeEnvEscaper.Replace(v.Value); escaped != v.Value {
-					values = append(values, []byte(escaped))
-				}
-			}
-		}
-		// The registry auth up ran with is base64 of user:password, which the password alone does not match (R-S2).
-		for _, host := range sortedKeys(req.Manifest.Registries) {
-			reg := req.Manifest.Registries[host]
-			if _, value, err := c.Store.Secret(capCtx, reg.PasswordSecret); err == nil {
-				values = append(values, []byte(base64.StdEncoding.EncodeToString([]byte(reg.Username+":"+string(value)))))
-			}
-		}
 		id := scope.ID{Project: req.Manifest.Project, Environment: c.Environment}
 		d.Logs, d.Truncated = composeDiagnosticTail(stderr, values, id)
 	}
 	c.storeDiagnostics(capCtx, opID, capDiagnostics([]Diagnostic{d}))
+}
+
+// composeSecretValues are the secret values Compose may show about req's app: the stored secrets, each sensitive variable
+// as it is and as .env spells it, and the registry auth. It fails when any of the secrets cannot be read.
+func (c *Controller) composeSecretValues(ctx context.Context, req Request) ([][]byte, error) {
+	values, err := c.redactionValues(ctx)
+	if err != nil {
+		return nil, err
+	}
+	vars, err := c.resolveEnv(ctx, req.Manifest.Apps[req.App].Env)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range vars {
+		if v.Sensitive {
+			values = append(values, []byte(v.Value))
+			// .env double-quotes a value with a single quote and escapes \, " and $ in it (composeEnvValue).
+			if escaped := composeEnvEscaper.Replace(v.Value); escaped != v.Value {
+				values = append(values, []byte(escaped))
+			}
+		}
+	}
+	// The registry auth up runs with is base64 of user:password, which the password alone does not match (R-S2).
+	for _, host := range sortedKeys(req.Manifest.Registries) {
+		reg := req.Manifest.Registries[host]
+		if _, value, err := c.Store.Secret(ctx, reg.PasswordSecret); err == nil {
+			values = append(values, []byte(base64.StdEncoding.EncodeToString([]byte(reg.Username+":"+string(value)))))
+		}
+	}
+	return values, nil
+}
+
+// composeSecretFinder returns holdsComposeSecret for the secrets of req's app. When they cannot be read, every value counts
+// as holding one.
+func (c *Controller) composeSecretFinder(ctx context.Context, req Request) func(part, whole string) bool {
+	secrets, err := c.composeSecretValues(ctx, req)
+	if err != nil {
+		return func(string, string) bool { return true }
+	}
+	return func(part, whole string) bool { return holdsComposeSecret(part, whole, secrets) }
+}
+
+// holdsComposeSecret reports whether part, cut at a colon from whole, a value `compose config` printed, holds one of
+// secrets as it is or as Compose (v5.5.1) leaves it in a path. Compose prints each $ as $$, replaces a leading ~ with the
+// home directory, and joins a relative path to the project directory, which cleans it and lets a leading .. climb out of
+// what precedes it. A secret with a colon may itself have been cut, so it is looked for in whole.
+func holdsComposeSecret(part, whole string, secrets [][]byte) bool {
+	part, whole = strings.ReplaceAll(part, "$$", "$"), strings.ReplaceAll(whole, "$$", "$")
+	for _, secret := range secrets {
+		value := string(secret)
+		for _, form := range []string{value, cleanedComposePath(value)} {
+			if form != "" && (strings.Contains(part, form) || strings.Contains(form, ":") && strings.Contains(whole, form)) {
+				return true
+			}
+		}
+		for _, mount := range composeMountForms(value) {
+			if strings.HasSuffix(whole, mount) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// cleanedComposePath is what is sure to be left of value, a path or the end of one, once Compose has joined and cleaned it.
+func cleanedComposePath(value string) string {
+	return strings.Trim(path.Clean("/"+strings.TrimPrefix(value, "~")), "/")
+}
+
+// composeMountForms are the ways "source:target" can end when value ends a mount in the short syntax. Compose (v5.5.1)
+// takes the mode after a second colon away, unknown words included, always cleans the target, and cleans a relative
+// source. The source alone is no form: a URL's scheme would then hide every path that ends in the same word.
+func composeMountForms(value string) []string {
+	parts := strings.Split(value, ":")
+	if len(parts) > 2 {
+		parts = parts[:len(parts)-1]
+	}
+	last := len(parts) - 1
+	if last == 0 {
+		return nil
+	}
+	source, target := strings.Join(parts[:last], ":"), path.Clean(parts[last])
+	var forms []string
+	for _, source := range []string{source, cleanedComposePath(source)} {
+		if source != "" {
+			forms = append(forms, source+":"+target)
+		}
+	}
+	return forms
 }
 
 func composeDiagnosticTail(stderr []byte, secrets [][]byte, id scope.ID) (logs string, truncated bool) {
