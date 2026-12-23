@@ -32,8 +32,9 @@ func intentRecord(opID string, ordinal int, part string) string {
 func diagnosticRecord(opID string, seq int) string {
 	return "diagnostic:" + opID + ":" + strconv.Itoa(seq)
 }
-func approvalRecord(id string) string     { return "approval:" + id + ":request" }
-func jobOutputRecord(runID string) string { return "job_output:" + runID }
+func approvalRecord(id string) string         { return "approval:" + id + ":request" }
+func approvalDecisionRecord(id string) string { return "approval:" + id + ":decision" }
+func jobOutputRecord(runID string) string     { return "job_output:" + runID }
 
 // serverTokenRecord is the record of a registered server's token. A server belongs to no environment, so its token is
 // sealed for the empty one.
@@ -66,6 +67,7 @@ var sealedColumns = []sealedColumn{
 	}},
 	{"job_runs", "output_sealed", `SELECT rowid,environment,CAST(id AS TEXT),'',output_sealed FROM job_runs WHERE output_sealed IS NOT NULL`, func(id, _ string) (string, error) { return jobOutputRecord(id), nil }},
 	{"approvals", "request_sealed", `SELECT rowid,environment,id,'',request_sealed FROM approvals`, func(id, _ string) (string, error) { return approvalRecord(id), nil }},
+	{"approvals", "decision_sealed", `SELECT rowid,environment,id,'',decision_sealed FROM approvals WHERE decision_sealed IS NOT NULL`, func(id, _ string) (string, error) { return approvalDecisionRecord(id), nil }},
 	{"backup_keys", "sealed", `SELECT rowid,environment,key_id,'',sealed FROM backup_keys`, func(id, _ string) (string, error) { return backupKeyRecord(id), nil }},
 	{"servers", "token_sealed", `SELECT rowid,'',node_id,'',token_sealed FROM servers`, func(nodeID, _ string) (string, error) { return serverTokenRecord(nodeID), nil }},
 }

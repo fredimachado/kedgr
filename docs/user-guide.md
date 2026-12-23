@@ -4026,7 +4026,7 @@ The plan is the same object that `--dry-run` of the same request prints. Read it
 - A request nobody approves **expires after 15 minutes**. `approve` then refuses with `approval expired`. Change the lifetime with `approval_ttl` in the agent's configuration, for example `"approval_ttl": "30m"` (at least `1m`).
 - At most 100 requests wait at once. The next is refused with `429`. The newest 500 decided approvals are kept.
 - If the agent's token was removed or lost its scope since the request, `approve` runs nothing and marks it `failed`.
-- A secret's value is **never** in a plan. Every managed secret value in a request is replaced by `[redacted]` before it is stored or shown. The request itself, which can hold a value, is stored sealed.
+- A secret's value is **never** in a plan. Every managed secret value in a request is replaced by `[redacted]` before it is stored or shown. The request itself, which can hold a value, is stored sealed. `approve` also refuses when only a replaced value changed since the request, so two plans that look the same can still differ.
 
 The audit log records `approval_request:<summary>` (by the agent), then `approval_approve` or `approval_reject` (by you) or `approval_expired` (by `kedgr`).
 

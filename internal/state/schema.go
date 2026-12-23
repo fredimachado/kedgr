@@ -34,7 +34,7 @@ const bootstrapSchema = `
  CREATE TABLE IF NOT EXISTS state_backups (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, trigger TEXT NOT NULL, scheduled INTEGER NOT NULL DEFAULT 0, started INTEGER NOT NULL, finished INTEGER NOT NULL, status TEXT NOT NULL, object_key TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, detail TEXT NOT NULL);
  CREATE UNIQUE INDEX IF NOT EXISTS state_backups_occurrence ON state_backups(environment, scheduled) WHERE scheduled <> 0;
  CREATE TABLE IF NOT EXISTS environment_settings (environment TEXT PRIMARY KEY, project TEXT NOT NULL, manifest BLOB NOT NULL, apps BLOB NOT NULL, commit_sha TEXT NOT NULL, modified INTEGER NOT NULL DEFAULT 0, operation_id TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, environment TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, remote TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, request_sealed BLOB NOT NULL, summary TEXT NOT NULL, plan BLOB NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, status TEXT NOT NULL, decided_by TEXT NOT NULL, decided_at INTEGER NOT NULL, result TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, environment TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, remote TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, request_sealed BLOB NOT NULL, summary TEXT NOT NULL, plan BLOB NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, status TEXT NOT NULL, decided_by TEXT NOT NULL, decided_at INTEGER NOT NULL, result TEXT NOT NULL, ` + decisionColumn + `);
  CREATE INDEX IF NOT EXISTS approvals_environment ON approvals(environment, status, created);
  CREATE TABLE IF NOT EXISTS tokens (environment TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, agent INTEGER NOT NULL, created INTEGER NOT NULL, expires INTEGER, PRIMARY KEY(environment,name));
  CREATE TABLE IF NOT EXISTS token_use (environment TEXT NOT NULL, digest TEXT NOT NULL, last_used INTEGER NOT NULL, PRIMARY KEY(environment,digest));
@@ -151,6 +151,10 @@ const acceptedPublicPortsTable = `(exposure TEXT PRIMARY KEY NOT NULL CHECK (len
 // The active secret value stays encrypted in secrets; metadata blobs hold only non-secret canonical JSON.
 const cloudflareCredentialsTable = `(env TEXT PRIMARY KEY NOT NULL, secret_name TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), attempt_id TEXT NOT NULL, current_metadata BLOB, previous_metadata BLOB)`
 
+// decisionColumn holds the sealed digest of an approval's plan before redaction, or NULL when the agent that held the
+// approval kept none. A SHA-256 is 32 bytes and a sealed one is longer, so a digest in the clear is refused.
+const decisionColumn = `decision_sealed BLOB CHECK (decision_sealed IS NULL OR (typeof(decision_sealed)='blob' AND length(decision_sealed)>32))`
+
 type schemaStep struct {
 	apply        func(*sql.Tx) error
 	existingOnly bool
@@ -183,6 +187,7 @@ var schemaSteps = [...]schemaStep{
 	34: {apply: schema34, existingOnly: true},
 	35: {}, // The cloudflare_credentials table is created by the unconditional bootstrap DDL.
 	36: {apply: schema36, existingOnly: true},
+	37: {apply: schema37, existingOnly: true},
 }
 
 const schemaVersion = len(schemaSteps) - 1
@@ -436,6 +441,17 @@ func schema36(tx *sql.Tx) error {
 	err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('operations') WHERE name='reason_meta'`).Scan(&has)
 	if err == nil && has == 0 {
 		_, err = tx.Exec(`ALTER TABLE operations ADD COLUMN reason_meta BLOB CHECK (reason_meta IS NULL OR (typeof(reason_meta) = 'blob' AND length(reason_meta) BETWEEN 1 AND 16384))`)
+	}
+	return err
+}
+
+// schema37 adds the sealed decision of a held approval. An approval held before it keeps NULL; an approvals table the
+// bootstrap DDL just created already has the column.
+func schema37(tx *sql.Tx) error {
+	var has int
+	err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('approvals') WHERE name='decision_sealed'`).Scan(&has)
+	if err == nil && has == 0 {
+		_, err = tx.Exec(`ALTER TABLE approvals ADD COLUMN ` + decisionColumn)
 	}
 	return err
 }
