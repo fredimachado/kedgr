@@ -248,6 +248,22 @@ func blockerDisplayTexts(blockers []planBlocker) []string {
 	return out
 }
 
+// compactBlockers drops a blocker that shows the same text as the one before it. A run of equal texts keeps its first
+// typed blocker, because blockedOutcome records the typed cause.
+func compactBlockers(blockers []planBlocker) []planBlocker {
+	out := blockers[:0]
+	for _, b := range blockers {
+		if n := len(out); n > 0 && out[n-1].text() == b.text() {
+			if out[n-1].typed.IsZero() {
+				out[n-1] = b
+			}
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
 // removal is everything a removal needs to know, read once: the plan, and what the run acts on.
 type removal struct {
 	plan            RemovePlan
@@ -283,7 +299,7 @@ func (r *removal) addPreviewConflicts(conflicts []string) {
 }
 
 func (r *removal) compactBlockers() {
-	r.blockers = slices.Compact(r.blockers)
+	r.blockers = compactBlockers(r.blockers)
 	r.plan.Blockers = blockerDisplayTexts(r.blockers)
 }
 

@@ -531,6 +531,101 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 	})
 }
 
+func TestCompactEqualTextTypedAndPreviewBlockers(t *testing.T) {
+	typed := reason.Fixed(reason.BoundServiceOwnershipChanged)
+	same := typed.Text()
+	other := "route api.example.com belongs to app other"
+	wantTyped := []planBlocker{{typed: typed}}
+	wantTexts := []string{same}
+
+	t.Run("remove typed then preview keeps typed once", func(t *testing.T) {
+		rm := &removal{plan: RemovePlan{App: "api"}}
+		rm.addBlocker(typed)
+		rm.addPreviewConflicts([]string{same})
+		rm.compactBlockers()
+		if !slices.Equal(rm.blockers, wantTyped) {
+			t.Fatalf("removal.blockers = %v, want %v", rm.blockers, wantTyped)
+		}
+		if !slices.Equal(rm.plan.Blockers, wantTexts) {
+			t.Fatalf("removal.plan.Blockers = %q, want %q", rm.plan.Blockers, wantTexts)
+		}
+	})
+
+	t.Run("remove preview then typed keeps typed once", func(t *testing.T) {
+		rm := &removal{plan: RemovePlan{App: "api"}}
+		rm.addPreviewConflicts([]string{same})
+		rm.addBlocker(typed)
+		rm.compactBlockers()
+		if !slices.Equal(rm.blockers, wantTyped) {
+			t.Fatalf("removal.blockers = %v, want %v", rm.blockers, wantTyped)
+		}
+		if !slices.Equal(rm.plan.Blockers, wantTexts) {
+			t.Fatalf("removal.plan.Blockers = %q, want %q", rm.plan.Blockers, wantTexts)
+		}
+	})
+
+	t.Run("destroy typed then preview keeps typed once", func(t *testing.T) {
+		d := &destruction{}
+		d.addBlocker(typed)
+		d.addPreviewConflicts([]string{same})
+		d.compactBlockers()
+		if !slices.Equal(d.blockers, wantTyped) {
+			t.Fatalf("destruction.blockers = %v, want %v", d.blockers, wantTyped)
+		}
+		if !slices.Equal(d.plan.Blockers, wantTexts) {
+			t.Fatalf("destruction.plan.Blockers = %q, want %q", d.plan.Blockers, wantTexts)
+		}
+	})
+
+	t.Run("destroy preview then typed keeps typed once", func(t *testing.T) {
+		d := &destruction{}
+		d.addPreviewConflicts([]string{same})
+		d.addBlocker(typed)
+		d.compactBlockers()
+		if !slices.Equal(d.blockers, wantTyped) {
+			t.Fatalf("destruction.blockers = %v, want %v", d.blockers, wantTyped)
+		}
+		if !slices.Equal(d.plan.Blockers, wantTexts) {
+			t.Fatalf("destruction.plan.Blockers = %q, want %q", d.plan.Blockers, wantTexts)
+		}
+	})
+
+	t.Run("remove non-adjacent equal texts both stay", func(t *testing.T) {
+		rm := &removal{plan: RemovePlan{App: "api"}}
+		rm.addBlocker(typed)
+		rm.addPreviewConflicts([]string{other, same})
+		rm.compactBlockers()
+		wantSeq := []planBlocker{{typed: typed}, {preview: other}, {preview: same}}
+		wantPlan := []string{same, other, same}
+		if !slices.Equal(rm.blockers, wantSeq) {
+			t.Fatalf("removal.blockers = %v, want %v", rm.blockers, wantSeq)
+		}
+		if !slices.Equal(rm.plan.Blockers, wantPlan) {
+			t.Fatalf("removal.plan.Blockers = %q, want %q", rm.plan.Blockers, wantPlan)
+		}
+	})
+
+	t.Run("destroy equal text across apps becomes one typed", func(t *testing.T) {
+		// Last blocker of one nested removal and first of the next share display text.
+		first := &removal{plan: RemovePlan{App: "a"}}
+		first.addPreviewConflicts([]string{same})
+		first.compactBlockers()
+		second := &removal{plan: RemovePlan{App: "b"}}
+		second.addBlocker(typed)
+		second.compactBlockers()
+		d := &destruction{}
+		d.blockers = append(d.blockers, first.blockers...)
+		d.blockers = append(d.blockers, second.blockers...)
+		d.compactBlockers()
+		if !slices.Equal(d.blockers, wantTyped) {
+			t.Fatalf("destruction.blockers = %v, want %v", d.blockers, wantTyped)
+		}
+		if !slices.Equal(d.plan.Blockers, wantTexts) {
+			t.Fatalf("destruction.plan.Blockers = %q, want %q", d.plan.Blockers, wantTexts)
+		}
+	})
+}
+
 func TestRemovalAndDestroyDoNotReparseBlockerText(t *testing.T) {
 	t.Run("preview ingress conflicts stay in preview and never become terminal reason on remove or destroy", func(t *testing.T) {
 		s := openStore(t)

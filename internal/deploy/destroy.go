@@ -74,7 +74,7 @@ func (d *destruction) addPreviewConflicts(conflicts []string) {
 }
 
 func (d *destruction) compactBlockers() {
-	d.blockers = slices.Compact(d.blockers)
+	d.blockers = compactBlockers(d.blockers)
 	d.plan.Blockers = blockerDisplayTexts(d.blockers)
 }
 
