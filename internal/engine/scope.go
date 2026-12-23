@@ -137,9 +137,6 @@ type Hosts struct {
 	remotes map[string]*daemon
 	// nodes lists the cluster's nodes, which ServerOf names. Assemble sets it; without it only the agent's node has a server.
 	nodes func(context.Context) ([]Node, error)
-	// agentNode caches the Swarm node ID of the agent's server, as its host reports it, once it has been read.
-	mu        sync.Mutex
-	agentNode string
 }
 
 // UnknownNodeError is the answer for a Swarm node ID that the cluster does not list, or for no node ID at all. A caller treats
@@ -179,7 +176,7 @@ func (hs *Hosts) Host(ctx context.Context, server string) (Host, error) {
 }
 
 // nodeHost is Host for a server that is a node of names, ServerNames by node ID, and the protocol its node's hello named.
-func (hs *Hosts) nodeHost(ctx context.Context, server string, names map[string]string) (Host, int, error) {
+func (r *Resolver) nodeHost(ctx context.Context, server string, names map[string]string) (Host, int, error) {
 	nodeID, ok := "", false
 	for id, name := range names {
 		if name == server {
@@ -190,11 +187,11 @@ func (hs *Hosts) nodeHost(ctx context.Context, server string, names map[string]s
 	if !ok {
 		return nil, 0, &UnknownServerError{Server: server}
 	}
-	remote := hs.remotes[nodeID]
+	remote := r.hs.remotes[nodeID]
 	if remote == nil {
 		return nil, 0, &ServerError{Server: server, Fault: ServerUnregistered}
 	}
-	protocol, fault := hs.hello(ctx, nodeID, remote)
+	protocol, fault := r.hello(ctx, nodeID, remote)
 	if fault != 0 {
 		return nil, 0, &ServerError{Server: server, Fault: fault}
 	}
@@ -204,13 +201,13 @@ func (hs *Hosts) nodeHost(ctx context.Context, server string, names map[string]s
 // hello asks the node of the server registered as nodeID, through d, for its hello. The agent reads its own server itself,
 // so a registration of the agent's own node is refused as a node answering as another, whatever a node there answers; an
 // agent that cannot read its own node cannot tell, and treats the server as unreachable.
-func (hs *Hosts) hello(ctx context.Context, nodeID string, d *daemon) (int, ServerFault) {
-	protocol, fault, _ := hs.helloResult(ctx, nodeID, d)
+func (r *Resolver) hello(ctx context.Context, nodeID string, d *daemon) (int, ServerFault) {
+	protocol, fault, _ := r.helloResult(ctx, nodeID, d)
 	return protocol, fault
 }
 
-func (hs *Hosts) helloResult(ctx context.Context, nodeID string, d *daemon) (int, ServerFault, bool) {
-	own, err := hs.agentNodeID(ctx)
+func (r *Resolver) helloResult(ctx context.Context, nodeID string, d *daemon) (int, ServerFault, bool) {
+	own, err := r.agentNodeID(ctx)
 	switch {
 	case err != nil:
 		return 0, ServerUnreachable, false
@@ -263,10 +260,11 @@ func (hs *Hosts) RegisteredNodeIDs() []string {
 // NodeIDOf returns the Swarm node ID of the named server: the agent's own node for AgentServer, else the node
 // ServerNames maps to server, or *UnknownServerError when no node has that name.
 func (hs *Hosts) NodeIDOf(ctx context.Context, server string) (string, error) {
+	r := hs.Resolver()
 	if server == hs.agent {
-		return hs.agentNodeID(ctx)
+		return r.agentNodeID(ctx)
 	}
-	names, err := hs.Resolver().all(ctx)
+	names, err := r.all(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -383,7 +381,7 @@ func (r *Resolver) host(ctx context.Context, server string) (Host, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	return r.hs.nodeHost(ctx, server, names)
+	return r.nodeHost(ctx, server, names)
 }
 
 // all is ServerNames over the one node list, by node ID; nil without a node list.
@@ -409,9 +407,10 @@ func (r *Resolver) namesOver(ctx context.Context, list func(context.Context) ([]
 	})
 }
 
-// agentNodeID is Hosts.agentNodeID for this request.
+// agentNodeID is the Swarm node ID of the agent's server, as its host reports it. No answer outlives the request: a server
+// that leaves the swarm and joins it again has another ID.
 func (r *Resolver) agentNodeID(ctx context.Context) (string, error) {
-	return r.agentNode.get(func() (string, error) { return r.hs.agentNodeID(ctx) })
+	return r.agentNode.get(func() (string, error) { return r.hs.byName[r.hs.agent].NodeID(ctx) })
 }
 
 // ServerOf is Hosts.ServerOf for this request, over its one node list.
@@ -458,23 +457,4 @@ func (r *Resolver) appServers(ctx context.Context) ([]string, error) {
 	}
 	sort.Strings(servers)
 	return servers, nil
-}
-
-// agentNodeID is the Swarm node ID of the agent's server. It is read from the agent's host the first time it is needed and
-// kept; a failed read is not kept, because hs lives as long as the agent. A Resolver keeps it for its one request.
-func (hs *Hosts) agentNodeID(ctx context.Context) (string, error) {
-	hs.mu.Lock()
-	id := hs.agentNode
-	hs.mu.Unlock()
-	if id != "" {
-		return id, nil
-	}
-	id, err := hs.byName[hs.agent].NodeID(ctx)
-	if err != nil {
-		return "", err
-	}
-	hs.mu.Lock()
-	hs.agentNode = id
-	hs.mu.Unlock()
-	return id, nil
 }
