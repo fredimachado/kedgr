@@ -52,10 +52,24 @@ func git(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(out.String())
 }
 
+// prepare fills in the requests from dir as a command does.
+func prepare(t *testing.T, dir string, reqs ...*api.DeployRequest) (gitcheck.Checkout, error) {
+	t.Helper()
+	before, err := gitcheck.Capture(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := manifest.LoadDetailed(dir, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return PrepareCapturedDeployFiles(context.Background(), dir, "dev", loaded, reqs, before)
+}
+
 func TestPrepareDeployRecordsHeadOfACleanCheckout(t *testing.T) {
 	dir, head := checkoutRepo(t, map[string]string{"kedgr.yml": imageManifest})
 	req := api.DeployRequest{App: "api", Version: "1.0"}
-	co, err := PrepareDeploy(context.Background(), dir, "dev", &req)
+	co, err := prepare(t, dir, &req)
 	if err != nil || req.Commit != head || req.Modified || !co.InWorkTree || len(co.Changed) != 0 {
 		t.Fatalf("clean checkout: %v %+v %+v", err, req, co)
 	}
@@ -63,24 +77,20 @@ func TestPrepareDeployRecordsHeadOfACleanCheckout(t *testing.T) {
 
 func TestDeployPreparationHonorsCanceledContext(t *testing.T) {
 	dir, _ := checkoutRepo(t, map[string]string{"kedgr.yml": imageManifest})
-	for _, tc := range []struct {
-		name    string
-		prepare func(context.Context, string, string, *api.DeployRequest) (gitcheck.Checkout, error)
-	}{
-		{"PrepareDeploy", PrepareDeploy},
-		{"StampCheckout", func(ctx context.Context, dir, env string, req *api.DeployRequest) (gitcheck.Checkout, error) {
-			return StampCheckout(ctx, dir, env, req)
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			req := api.DeployRequest{App: "api", Version: "1.0", Modified: true}
-			_, err := tc.prepare(ctx, dir, "dev", &req)
-			if !errors.Is(err, context.Canceled) || req.Commit != "" || !req.Modified {
-				t.Fatalf("canceled preparation: error=%v, commit=%q, modified=%v; want context.Canceled and no checkout stamp", err, req.Commit, req.Modified)
-			}
-		})
+	before, err := gitcheck.Capture(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := manifest.LoadDetailed(dir, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := api.DeployRequest{App: "api", Version: "1.0", Modified: true}
+	_, err = PrepareCapturedDeployFiles(ctx, dir, "dev", loaded, []*api.DeployRequest{&req}, before)
+	if !errors.Is(err, context.Canceled) || req.Commit != "" || !req.Modified {
+		t.Fatalf("canceled preparation: error=%v, commit=%q, modified=%v; want context.Canceled and no checkout stamp", err, req.Commit, req.Modified)
 	}
 }
 
@@ -90,7 +100,7 @@ func TestPrepareDeployMarksAnEditedManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := api.DeployRequest{App: "api", Version: "1.0"}
-	co, err := PrepareDeploy(context.Background(), dir, "dev", &req)
+	co, err := prepare(t, dir, &req)
 	if err != nil || req.Commit != head || !req.Modified || !reflect.DeepEqual(co.Changed, []string{"kedgr.yml"}) {
 		t.Fatalf("edited manifest: %v %+v %+v", err, req, co)
 	}
@@ -99,7 +109,7 @@ func TestPrepareDeployMarksAnEditedManifest(t *testing.T) {
 func TestPrepareDeployKeepsAGivenCommit(t *testing.T) {
 	dir, head := checkoutRepo(t, map[string]string{"kedgr.yml": imageManifest})
 	req := api.DeployRequest{App: "api", Version: "1.0", Commit: "deadbeef"}
-	if _, err := PrepareDeploy(context.Background(), dir, "dev", &req); err != nil || req.Commit != "deadbeef" || req.Modified {
+	if _, err := prepare(t, dir, &req); err != nil || req.Commit != "deadbeef" || req.Modified {
 		t.Fatalf("given commit: %v %+v (HEAD is %s)", err, req, head)
 	}
 }
@@ -110,7 +120,7 @@ func TestPrepareDeployChecksTheOverlayAndTheComposeFileOfTheApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := api.DeployRequest{App: "db"}
-	co, err := PrepareDeploy(context.Background(), dir, "dev", &req)
+	co, err := prepare(t, dir, &req)
 	if err != nil || !req.Modified || !reflect.DeepEqual(co.Changed, []string{"kedgr.dev.yml"}) {
 		t.Fatalf("untracked overlay: %v %+v %+v", err, req, co)
 	}
@@ -118,7 +128,7 @@ func TestPrepareDeployChecksTheOverlayAndTheComposeFileOfTheApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	req = api.DeployRequest{App: "db"}
-	co, err = PrepareDeploy(context.Background(), dir, "dev", &req)
+	co, err = prepare(t, dir, &req)
 	if err != nil || !reflect.DeepEqual(co.Changed, []string{"compose.yaml", "kedgr.dev.yml"}) || req.ComposeFile != "services: {x: {}}\n" {
 		t.Fatalf("compose file: %v %+v %+v", err, req, co)
 	}
@@ -127,36 +137,26 @@ func TestPrepareDeployChecksTheOverlayAndTheComposeFileOfTheApp(t *testing.T) {
 func TestPrepareDeployOutsideAWorkTreeChangesNothing(t *testing.T) {
 	dir := writeComposeProject(t, imageManifest, "")
 	req := api.DeployRequest{App: "api", Version: "1.0"}
-	co, err := PrepareDeploy(context.Background(), dir, "dev", &req)
+	co, err := prepare(t, dir, &req)
 	if err != nil || req.Commit != "" || req.Modified || co.InWorkTree {
 		t.Fatalf("outside a work tree: %v %+v %+v", err, req, co)
 	}
 }
 
-func TestPrepareDeployFilesAttributesComposeChanges(t *testing.T) {
+func TestPrepareDeployAttributesComposeChanges(t *testing.T) {
 	dir, _ := checkoutRepo(t, map[string]string{"kedgr.yml": strings.Replace(composeManifest, "compose.yaml", "./compose.yaml", 1), "compose.yaml": "services: {}\n"})
-	m, err := manifest.Load(dir, "dev")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.Apps["api"] = manifest.App{Kind: "image", Image: "example/api"}
 	if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte("services: {x: {}}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	image := api.DeployRequest{App: "api"}
+	image := api.DeployRequest{App: "other"}
 	compose := api.DeployRequest{App: "db"}
-	co, err := PrepareDeployFiles(context.Background(), dir, "dev", m, []*api.DeployRequest{&image, &compose})
+	co, err := prepare(t, dir, &image, &compose)
 	if err != nil || image.Modified || !compose.Modified || compose.ComposeFile != "services: {x: {}}\n" || len(co.Changed) != 1 {
 		t.Fatalf("preparation: %+v %+v %+v %v", image, compose, co, err)
 	}
-	strict := api.DeployRequest{App: "db"}
-	co, err = PrepareDeploy(context.Background(), dir, "dev", &strict)
-	if err != nil || !strict.Modified || strict.ComposeFile != "services: {x: {}}\n" || len(co.Changed) != 1 {
-		t.Fatalf("strict preparation: %+v %+v %v", strict, co, err)
-	}
 }
 
-func TestPrepareDeployFilesCheckedKeepsStableCheckoutFacts(t *testing.T) {
+func TestPrepareDeployKeepsStableCheckoutFacts(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		unborn, noGit bool
@@ -175,12 +175,12 @@ func TestPrepareDeployFilesCheckedKeepsStableCheckoutFacts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m, err := manifest.Load(dir, "dev")
+			m, err := manifest.LoadDetailed(dir, "dev")
 			if err != nil {
 				t.Fatal(err)
 			}
 			req := api.DeployRequest{App: "api", Version: "v1", Commit: "explicit"}
-			co, err := PrepareDeployFilesChecked(context.Background(), dir, "dev", m, []*api.DeployRequest{&req}, before)
+			co, err := PrepareCapturedDeployFiles(context.Background(), dir, "dev", m, []*api.DeployRequest{&req}, before)
 			if err != nil || co.Head != head || req.Commit != "explicit" || co.InWorkTree == tc.noGit {
 				t.Fatalf("checkout %+v request %+v err %v", co, req, err)
 			}
@@ -188,14 +188,14 @@ func TestPrepareDeployFilesCheckedKeepsStableCheckoutFacts(t *testing.T) {
 	}
 }
 
-func TestPrepareDeployFilesCheckedRejectsWorktreeReplacement(t *testing.T) {
+func TestPrepareDeployRejectsWorktreeReplacement(t *testing.T) {
 	parent := t.TempDir()
 	dir, head := checkoutRepo(t, map[string]string{"kedgr.yml": imageManifest})
 	before, err := gitcheck.Capture(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := manifest.Load(dir, "dev")
+	m, err := manifest.LoadDetailed(dir, "dev")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,12 +208,12 @@ func TestPrepareDeployFilesCheckedRejectsWorktreeReplacement(t *testing.T) {
 		t.Fatal("replacement checkout has wrong revision")
 	}
 	req := api.DeployRequest{App: "api", Version: "v1"}
-	if _, err := PrepareDeployFilesChecked(context.Background(), dir, "dev", m, []*api.DeployRequest{&req}, before); err == nil || !strings.Contains(err.Error(), "checkout changed") {
+	if _, err := PrepareCapturedDeployFiles(context.Background(), dir, "dev", m, []*api.DeployRequest{&req}, before); err == nil || err.Error() != "checkout changed while reading deploy files; run the command again" {
 		t.Fatalf("replacement not refused: %v", err)
 	}
 }
 
-func TestPrepareDeployFilesCheckedRejectsCheckoutAppearing(t *testing.T) {
+func TestPrepareDeployRejectsCheckoutAppearing(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git unavailable")
 	}
@@ -225,18 +225,18 @@ func TestPrepareDeployFilesCheckedRejectsCheckoutAppearing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := manifest.Load(dir, "dev")
+	m, err := manifest.LoadDetailed(dir, "dev")
 	if err != nil {
 		t.Fatal(err)
 	}
 	git(t, dir, "init", "-q")
 	req := api.DeployRequest{App: "api", Version: "v1"}
-	if _, err := PrepareDeployFilesChecked(context.Background(), dir, "dev", m, []*api.DeployRequest{&req}, before); err == nil || !strings.Contains(err.Error(), "checkout changed") {
+	if _, err := PrepareCapturedDeployFiles(context.Background(), dir, "dev", m, []*api.DeployRequest{&req}, before); err == nil || err.Error() != "checkout changed while reading deploy files; run the command again" {
 		t.Fatalf("new checkout not refused: %v", err)
 	}
 }
 
-func TestPrepareDeployFilesCheckedRejectsSwitchDuringStatus(t *testing.T) {
+func TestPrepareDeployRejectsSwitchDuringStatus(t *testing.T) {
 	dir, headA := checkoutRepo(t, map[string]string{"kedgr.yml": imageManifest})
 	if err := os.WriteFile(filepath.Join(dir, "kedgr.yml"), []byte(imageManifest+"# second commit\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -249,7 +249,7 @@ func TestPrepareDeployFilesCheckedRejectsSwitchDuringStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := manifest.Load(dir, "dev")
+	m, err := manifest.LoadDetailed(dir, "dev")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func TestPrepareDeployFilesCheckedRejectsSwitchDuringStatus(t *testing.T) {
 	}
 	defer func() { inspectDeployFiles = previous }()
 	req := api.DeployRequest{App: "api", Version: "v1"}
-	if _, err := PrepareDeployFilesChecked(context.Background(), dir, "dev", m, []*api.DeployRequest{&req}, before); err == nil || !strings.Contains(err.Error(), "checkout changed") {
+	if _, err := PrepareCapturedDeployFiles(context.Background(), dir, "dev", m, []*api.DeployRequest{&req}, before); err == nil || err.Error() != "checkout changed while reading deploy files; run the command again" {
 		t.Fatalf("checkout switch was not refused: %v", err)
 	}
 }
@@ -344,6 +344,41 @@ func TestCapturedOverlayAbsence(t *testing.T) {
 				t.Fatalf("%+v %+v %v", req, co, err)
 			}
 		})
+	}
+}
+
+func TestCapturedLinkToAnotherFileIsModified(t *testing.T) {
+	dir, _ := checkoutRepo(t, map[string]string{"first.yml": imageManifest, "second.yml": imageManifest + "# second\n"})
+	git(t, dir, "config", "core.symlinks", "true")
+	link := filepath.Join(dir, "kedgr.yml")
+	if err := os.Symlink("first.yml", link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks need developer mode on Windows")
+		}
+		t.Fatal(err)
+	}
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "link")
+	for _, target := range []string{"first.yml", "second.yml"} {
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		before, err := gitcheck.Capture(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := manifest.LoadDetailed(dir, "dev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := api.DeployRequest{App: "api"}
+		co, err := PrepareCapturedDeployFiles(context.Background(), dir, "dev", loaded, []*api.DeployRequest{&req}, before)
+		if want := target != "first.yml"; err != nil || req.Modified != want || (len(co.Changed) != 0) != want {
+			t.Fatalf("link to %s: modified %v, changed %v, error %v, want modified %v", target, req.Modified, co.Changed, err, want)
+		}
 	}
 }
 

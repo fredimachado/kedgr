@@ -177,6 +177,77 @@ func headCommit(ctx context.Context, git, dir string) (string, error) {
 	return "", fmt.Errorf("git HEAD lookup failed (git rev-parse --verify HEAD): %w", err)
 }
 
+// maxLinks is the number of links that Linux follows on the way to one file.
+const maxLinks = 40
+
+// headTarget follows the links on the way to rootName as HEAD has them and returns the path they lead to, with its entry in
+// the HEAD tree. The links on disk prove nothing: git status for a file below a linked folder does not report that the link
+// was changed. ok is false when they lead outside the repository, are absolute, or loop.
+func headTarget(ctx context.Context, git, root, head, rootName string) (target, entry string, ok bool, err error) {
+	links := 0
+	for rest := strings.Split(rootName, "/"); len(rest) > 0; {
+		name, next := rest[0], path.Join(target, rest[0])
+		rest = rest[1:]
+		if next == ".." {
+			return "", "", false, nil
+		}
+		if name == "" || name == "." || name == ".." {
+			target, entry = next, ""
+			continue
+		}
+		if entry, err = headEntry(ctx, git, root, head, next); err != nil {
+			return "", "", false, err
+		}
+		if !strings.HasPrefix(entry, linkMode) {
+			target = next
+			continue
+		}
+		link, _, err := run(ctx, git, root, "cat-file", "blob", head+":"+next)
+		if err != nil {
+			return "", "", false, fmt.Errorf("checkout link unavailable: %w", err)
+		}
+		// A colon or a backslash makes a path absolute on Windows, and no input path may have one.
+		if links++; links > maxLinks || path.IsAbs(link) || strings.ContainsAny(link, "\\:") {
+			return "", "", false, nil
+		}
+		rest = append(strings.Split(link, "/"), rest...)
+	}
+	return target, entry, true, nil
+}
+
+// linkMode starts the entry of a symbolic link in a tree.
+const linkMode = "120000 "
+
+// headEntry returns the entry of rootName in the HEAD tree, "" for none.
+func headEntry(ctx context.Context, git, root, head, rootName string) (string, error) {
+	entry, _, err := run(ctx, git, root, "--literal-pathspecs", "ls-tree", "-z", head, "--", rootName)
+	if err != nil {
+		return "", fmt.Errorf("checkout tree unavailable: %w", err)
+	}
+	return entry, nil
+}
+
+// ignoredFile reports whether git ignores name, a path from the repository's root. Git doesn't ignore a file that is in the
+// index. check-ignore refuses --literal-pathspecs, but it matches the ignore rules with the path as written. It only looks up
+// the index with name as a pattern, so a name with a wildcard can at worst be reported as not ignored. Git gives no answer for
+// a file in a submodule or below a linked folder, and only a clear answer makes a file ignored.
+func ignoredFile(ctx context.Context, git, root, name string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	defer cancel()
+	_, _, err := run(ctx, git, root, "check-ignore", "--quiet", "--", name)
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return true, nil
+	case ctx.Err() != nil:
+		// As in headCommit, a killed process also ends with status 1 on Windows.
+		err = ctx.Err()
+	case errors.As(err, &exit):
+		return false, nil
+	}
+	return false, fmt.Errorf("git ignore lookup failed (git check-ignore %q): %w", name, err)
+}
+
 // CapturedFile is one input as read by the caller. Absent optional files have Present false.
 type CapturedFile struct {
 	Path    string
@@ -186,7 +257,8 @@ type CapturedFile struct {
 
 var errJobDrain = errors.New("checkout process cleanup could not be confirmed")
 
-// CompareCaptured reports inputs whose captured contents do not match the given HEAD tree.
+// CompareCaptured reports inputs whose captured contents do not match the given HEAD tree. An ignored file that is neither in
+// the tree nor in the index is not reported.
 func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile) (changed []string, err error) {
 	git, err := findGit()
 	if err != nil {
@@ -259,13 +331,27 @@ func CompareCaptured(ctx context.Context, dir, head string, files []CapturedFile
 			return nil, fmt.Errorf("invalid checkout input path")
 		}
 		rootName := prefix + name
-		entry, _, err := run(ctx, git, root, "--literal-pathspecs", "ls-tree", "-z", head, "--", rootName)
+		entry, err := headEntry(ctx, git, root, head, rootName)
+		if err == nil && f.Present && (entry == "" || strings.HasPrefix(entry, linkMode)) {
+			// HEAD has a link here, or nothing because a folder on the way is one.
+			var ok bool
+			if rootName, entry, ok, err = headTarget(ctx, git, root, head, rootName); err == nil && !ok {
+				changed = append(changed, name)
+				continue
+			}
+		}
 		if err != nil {
-			return nil, fmt.Errorf("checkout tree unavailable: %w", err)
+			return nil, err
 		}
 		if entry == "" {
 			if f.Present {
-				changed = append(changed, name)
+				ignored, err := ignoredFile(ctx, git, root, rootName)
+				if err != nil {
+					return nil, err
+				}
+				if !ignored {
+					changed = append(changed, name)
+				}
 			}
 			continue
 		}
@@ -458,13 +544,15 @@ func (b *attributeBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// matchesCheckout compares streamed checkout output without retaining filter output.
+// matchesCheckout compares streamed checkout output without retaining filter output. CRLF and LF are equal: where git
+// converts line endings it calls a file clean with either of them, and a checkout writes only one. The inputs are YAML, whose
+// reader normalizes line breaks, so a difference in them alone never changes what is deployed.
 func matchesCheckout(ctx context.Context, git, view string, args, env []string, name, object string, captured []byte) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
 	cmd := command(ctx, git, append(append([]string{}, args...), "cat-file", "--filters", "--path="+name, object)...)
 	cmd.Dir, cmd.Env = view, env
-	output := &checkoutComparison{expected: bytes.Clone(captured)}
+	output := &lineBreaks{to: checkoutComparison{expected: crlfToLF(captured)}}
 	diagnostics := &checkoutComparison{}
 	cmd.Stdout, cmd.Stderr = output, diagnostics
 	if err := runConversion(ctx, cmd); err != nil {
@@ -473,7 +561,28 @@ func matchesCheckout(ctx context.Context, git, view string, args, env []string, 
 	if diagnostics.different {
 		return false, fmt.Errorf("checkout conversion reported diagnostics")
 	}
-	return !output.different && output.offset == len(captured), nil
+	if output.cr {
+		output.to.compare([]byte{'\r'})
+	}
+	return !output.to.different && output.to.offset == len(output.to.expected), nil
+}
+
+func crlfToLF(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")) }
+
+// lineBreaks passes a stream on with each CRLF as LF.
+type lineBreaks struct {
+	to checkoutComparison
+	cr bool // the last byte was a CR and is not passed on yet, because the next write can start with its LF
+}
+
+func (l *lineBreaks) Write(p []byte) (int, error) {
+	n := len(p)
+	if l.cr {
+		p = append([]byte{'\r'}, p...)
+	}
+	p, l.cr = bytes.CutSuffix(p, []byte{'\r'})
+	l.to.compare(crlfToLF(p))
+	return n, nil
 }
 
 type checkoutComparison struct {
@@ -483,9 +592,13 @@ type checkoutComparison struct {
 }
 
 func (c *checkoutComparison) Write(p []byte) (int, error) {
-	n := len(p)
+	c.compare(p)
+	return len(p), nil
+}
+
+func (c *checkoutComparison) compare(p []byte) {
 	remaining := len(c.expected) - c.offset
-	if n > remaining {
+	if len(p) > remaining {
 		c.different = true
 		p = p[:remaining]
 	}
@@ -493,7 +606,6 @@ func (c *checkoutComparison) Write(p []byte) (int, error) {
 		c.different = true
 	}
 	c.offset += len(p)
-	return n, nil
 }
 
 // changedPaths reads the NUL-separated entries of git status --porcelain=v1 -z. Each is "XY path", and a rename or a copy

@@ -319,29 +319,42 @@ func TestConfigPathFailsWithoutAnyLocation(t *testing.T) {
 	}
 }
 
-func TestPrepareDeployFillsTheRequestFromTheManifestDirectory(t *testing.T) {
+func TestPreparedRequestCarriesTheFilesOfTheManifestDirectory(t *testing.T) {
 	image := writeComposeProject(t, imageManifest, "")
 	req := api.DeployRequest{App: "api", Version: "1.0"}
-	if _, err := PrepareDeploy(context.Background(), image, "dev", &req); err != nil || req.Manifest.Project != "demo" || req.ComposeFile != "" {
+	if _, err := prepare(t, image, &req); err != nil || req.Manifest.Project != "demo" || req.ComposeFile != "" {
 		t.Fatalf("image: %v %+v", err, req)
 	}
 	compose := writeComposeProject(t, composeManifest, "services: {}\n")
 	req = api.DeployRequest{App: "db"}
-	if _, err := PrepareDeploy(context.Background(), compose, "dev", &req); err != nil || req.ComposeFile != "services: {}\n" {
+	if _, err := prepare(t, compose, &req); err != nil || req.ComposeFile != "services: {}\n" {
 		t.Fatalf("compose: %v %+v", err, req)
 	}
+	req = api.DeployRequest{}
+	if _, err := prepare(t, compose, &req); err != nil || req.Manifest.Project != "demo" || req.ComposeFile != "" {
+		t.Fatalf("manifest alone: %v %+v", err, req)
+	}
+}
+
+func TestCheckDeployVersion(t *testing.T) {
+	m := &manifest.Manifest{Apps: map[string]manifest.App{"api": {Kind: "image", Image: "alpine"}, "db": {Kind: "compose"}}}
+	for _, tc := range []struct {
+		req  api.DeployRequest
+		want error
+	}{
+		{api.DeployRequest{App: "api", Version: "1.0"}, nil},
+		{api.DeployRequest{App: "api", KeepVersion: true}, nil},
+		{api.DeployRequest{App: "api"}, ErrVersionRequired},
+		{api.DeployRequest{App: "db"}, nil},
+		{api.DeployRequest{App: "db", Version: "1"}, ErrVersionNotAllowed},
+	} {
+		if err := CheckDeployVersion(m, &tc.req); !errors.Is(err, tc.want) {
+			t.Errorf("%s version %q: %v, want %v", tc.req.App, tc.req.Version, err, tc.want)
+		}
+	}
 	var usage UsageError
-	req = api.DeployRequest{App: "api"}
-	if _, err := PrepareDeploy(context.Background(), image, "dev", &req); !errors.Is(err, ErrVersionRequired) {
-		t.Fatalf("image without version: %v", err)
-	}
-	req = api.DeployRequest{App: "db", Version: "1"}
-	if _, err := PrepareDeploy(context.Background(), compose, "dev", &req); !errors.Is(err, ErrVersionNotAllowed) {
-		t.Fatalf("compose with version: %v", err)
-	}
-	req = api.DeployRequest{App: "api", Version: "1"}
-	if _, err := PrepareDeploy(context.Background(), t.TempDir(), "dev", &req); err == nil || errors.As(err, &usage) {
-		t.Fatalf("missing manifest: %v", err)
+	if err := CheckDeployVersion(m, &api.DeployRequest{App: "api", Version: "other/image:1"}); err == nil || errors.As(err, &usage) {
+		t.Errorf("another image: %v", err)
 	}
 }
 
@@ -434,14 +447,6 @@ func mustParse(t *testing.T, raw string) *url.URL {
 		t.Fatal(err)
 	}
 	return u
-}
-
-func TestPrepareDeployAcceptsAnImageAppThatKeepsItsVersion(t *testing.T) {
-	image := writeComposeProject(t, imageManifest, "")
-	req := api.DeployRequest{App: "api", KeepVersion: true}
-	if _, err := PrepareDeploy(context.Background(), image, "dev", &req); err != nil || req.Manifest.Project != "demo" || req.Version != "" {
-		t.Fatalf("keep version: %v %+v", err, req)
-	}
 }
 
 // preProjectsAgent is an agent of a release before projects: it serves /v1/environments/dev/ for the token "tok" and answers 404

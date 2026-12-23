@@ -162,8 +162,8 @@ func TestDeployContextCoversSingleTagDigestAndBatch(t *testing.T) {
 		apps   string
 	}{
 		{"mutable tag", []string{"deploy", "api", "--version", "v1"}, []string{capture, load}, "api"},
-		{"digest", []string{"deploy", "api", "--version", digest}, []string{load}, "api"},
-		{"compose", []string{"deploy", "web"}, []string{load}, "web"},
+		{"digest", []string{"deploy", "api", "--version", digest}, []string{capture, load}, "api"},
+		{"compose", []string{"deploy", "web"}, []string{capture, load}, "web"},
 		{"batch", []string{"deploy", "--version", "api=" + digest}, []string{capture, load}, "api,web"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
