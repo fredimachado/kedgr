@@ -496,41 +496,174 @@ func TestRuntimeRequiresRecoveryWhenSwarmDoesNotComplete(t *testing.T) {
 	}
 }
 
-func TestRuntimeRecoveryLogsPreWriteInspection(t *testing.T) {
+// A runtime operation that fails before its write ends failed, as a deploy does: there is nothing to recover.
+func TestRuntimeFailsWithoutRecoveryBeforeItsWrite(t *testing.T) {
+	two := 2
+	private := errors.New("private Docker detail")
 	for _, tc := range []struct {
-		category string
-		inspect  func(*engine.ServiceSnapshot) error
+		name, category, reason string
+		// inspect is the answer to the inspection before the write. cancel ends the operation's context.
+		inspect func(live *engine.ServiceSnapshot, cancel context.CancelFunc) error
 	}{
-		{"inspection_failed", func(*engine.ServiceSnapshot) error { return errors.New("private Docker detail") }},
-		{"service_changed", func(live *engine.ServiceSnapshot) error { live.ID = "other"; return nil }},
+		{"unreadable service", "inspection_failed", "service inspection failed before update",
+			func(*engine.ServiceSnapshot, context.CancelFunc) error { return private }},
+		{"another service", "service_changed", "service changed before update",
+			func(live *engine.ServiceSnapshot, _ context.CancelFunc) error { live.ID = "other"; return nil }},
+		{"context ended", "canceled", " failed: service preparation",
+			func(_ *engine.ServiceSnapshot, cancel context.CancelFunc) error { cancel(); return private }},
 	} {
-		t.Run(tc.category, func(t *testing.T) {
-			c, f := runtimeSwarmFixtureWithStore(t, openDurableStore(t))
-			op := admitSwarmRuntime(t, f, "restart")
-			var output bytes.Buffer
-			c.Log = slog.New(slog.NewJSONHandler(&output, nil))
-			synctest.Test(t, func(t *testing.T) {
+		for _, req := range []api.DeployRequest{
+			{Kind: "restart", App: "app"},
+			{Kind: "scale", App: "app", Replicas: &two},
+		} {
+			t.Run(tc.name+"/"+req.Kind, func(t *testing.T) {
+				c, f := runtimeSwarmFixtureWithStore(t, openDurableStore(t))
+				op := admitSwarmRuntime(t, f, req.Kind)
+				var output bytes.Buffer
+				c.Log = slog.New(slog.NewJSONHandler(&output, nil))
+				ctx, cancel := context.WithCancel(logctx.With(t.Context(), c.OperationLogger(op)))
+				defer cancel()
 				inspections := 0
-				f.inspect = func(ctx context.Context, live engine.ServiceSnapshot) (engine.ServiceSnapshot, error) {
+				f.inspect = func(_ context.Context, live engine.ServiceSnapshot) (engine.ServiceSnapshot, error) {
 					inspections++
 					if inspections == 1 {
 						return live, nil
 					}
-					if err := ctx.Err(); err != nil {
-						t.Fatalf("pre-write inspect context: %v", err)
-					}
-					err := tc.inspect(&live)
+					err := tc.inspect(&live, cancel)
 					return live, err
 				}
-				ctx := logctx.With(t.Context(), c.OperationLogger(op))
-				out := c.runOperation(ctx, op, Actor{}, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "app"}})
-				if out.State != "recovery_required" || out.Public.Category().Text() != "service update requires recovery" || f.updates != 0 || inspections != 2 {
-					t.Fatalf("restart = %s: %s, writes %d, inspections %d", out.State, out.Public.Category().Text(), f.updates, inspections)
+				out := c.runOperation(ctx, op, Actor{}, Request{DeployRequest: req})
+				if out.State != "failed" || f.updates != 0 || inspections != 2 {
+					t.Errorf("outcome = %s: %s, writes %d, inspections %d, want failed with no write", out.State, out.Public.Category().Text(), f.updates, inspections)
+				}
+				want := tc.reason
+				if strings.HasPrefix(want, " ") {
+					want = req.Kind + want
+				}
+				if got := out.Public.Reason().Text(); got != want {
+					t.Errorf("reason = %q, want %q", got, want)
+				}
+				intents, err := f.store.Intents(t.Context(), op.ID)
+				if err != nil || len(intents) != 1 || intents[0].Phase != "intent" {
+					t.Errorf("intents = %+v, error %v, want one intent in phase intent", intents, err)
+				}
+				if err := c.finish(t.Context(), op, out, target{}); err != nil {
+					t.Fatal(err)
+				}
+				if lock, err := c.Store.Lock(t.Context()); !errors.Is(err, sql.ErrNoRows) {
+					t.Errorf("environment lock = %+v, error %v, want no lock", lock, err)
+				}
+				assertRuntimeRecoveryLog(t, &output, op.ID, tc.category)
+			})
+		}
+	}
+}
+
+// The mark decides between failed and recovery_required, so no error after a write that Swarm may have got carries it.
+func TestApplyIntentMarksOnlyErrorsWithNothingWritten(t *testing.T) {
+	broken := errors.New("broken")
+	conflict := engine.ErrServiceVersionConflict
+	for _, tc := range []struct {
+		name string
+		// record and mark fail that journal write with broken.
+		record, mark bool
+		kind         string
+		// native is the update status. writes are the answers to the updates, in order; the last one repeats.
+		native string
+		writes []error
+		// after is the answer to every inspection once a write was sent.
+		after     error
+		canceled  bool
+		unbounded bool
+		wantErr   error
+		wantMark  bool
+		wantSent  int
+	}{
+		{name: "context ended", canceled: true, wantErr: context.Canceled, wantMark: true},
+		{name: "intent not recorded", record: true, wantErr: broken, wantMark: true},
+		{name: "unknown kind", kind: "other", wantMark: true},
+		{name: "previous update never settles", native: "updating", wantErr: errPreviousUpdateUnsettled, wantMark: true},
+		{name: "paused update", native: "paused", wantErr: errScaleUpdatePaused, wantMark: true},
+		{name: "paused rollback", native: "rollback_paused", wantErr: errScaleRollbackPaused, wantMark: true},
+		{name: "conflict without a deadline", unbounded: true, writes: []error{conflict}, wantErr: conflict, wantMark: true, wantSent: 1},
+		{name: "conflict, then unreadable", writes: []error{conflict}, after: broken, wantErr: errServiceInspectBeforeUpdate, wantMark: true, wantSent: 1},
+		{name: "conflict, then no answer", writes: []error{conflict, broken}, wantErr: errServiceUpdateUncertain, wantSent: 2},
+		{name: "no answer", writes: []error{broken}, wantErr: errServiceUpdateUncertain, wantSent: 1},
+		{name: "no answer, then unreadable", writes: []error{broken}, after: broken, wantErr: errServiceUpdateUncertain, wantSent: 1},
+		{name: "refused", writes: []error{&engine.StatusError{Code: 400}}, wantErr: errServiceUpdateUncertain, wantSent: 1},
+		{name: "written, then not journaled", writes: []error{nil}, mark: true, wantErr: broken, wantSent: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f, intent := handUpdateFixture()
+				intent.Before = json.RawMessage(`{"Name":"svc","TaskTemplate":{"ContainerSpec":{"Image":"i"}},"Mode":{"Replicated":{"Replicas":2}}}`)
+				intent.Desired = json.RawMessage(`{"Name":"svc","TaskTemplate":{"ContainerSpec":{"Image":"i"}},"Mode":{"Replicated":{"Replicas":1}}}`)
+				f.live.Spec = intent.Before
+				f.live.UpdateStatus.State = tc.native
+				if tc.kind != "" {
+					intent.Kind = tc.kind
+				}
+				e := &answeredUpdateFake{mutationFake: f.mutationFake, writes: tc.writes, after: tc.after}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if !tc.unbounded {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, time.Minute)
+					defer stop()
+				}
+				if tc.canceled {
+					cancel()
+				}
+				err := applyIntent(ctx, brokenJournal{record: tc.record, mark: tc.mark, err: broken}, e, "op", intent, nil)
+				var before beforeServiceMutation
+				if err == nil || tc.wantErr != nil && !errors.Is(err, tc.wantErr) || errors.As(err, &before) != tc.wantMark || e.sent != tc.wantSent {
+					t.Fatalf("error = %v, marked %v, updates sent %d, want %v, marked %v, sent %d", err, errors.As(err, &before), e.sent, tc.wantErr, tc.wantMark, tc.wantSent)
 				}
 			})
-			assertRuntimeRecoveryLog(t, &output, op.ID, tc.category)
 		})
 	}
+}
+
+type brokenJournal struct {
+	record, mark bool
+	err          error
+}
+
+func (j brokenJournal) RecordIntent(context.Context, string, state.Intent) error {
+	if j.record {
+		return j.err
+	}
+	return nil
+}
+
+func (j brokenJournal) MarkStep(context.Context, string, int, string, json.RawMessage, ...state.Event) error {
+	if j.mark {
+		return j.err
+	}
+	return nil
+}
+
+// answeredUpdateFake answers each update with the next of writes and applies only one answered with nil.
+type answeredUpdateFake struct {
+	mutationFake
+	writes []error
+	after  error
+	sent   int
+}
+
+func (f *answeredUpdateFake) InspectService(ctx context.Context, id string) (engine.ServiceSnapshot, error) {
+	if f.sent > 0 && f.after != nil {
+		return engine.ServiceSnapshot{}, f.after
+	}
+	return f.mutationFake.InspectService(ctx, id)
+}
+
+func (f *answeredUpdateFake) UpdateService(ctx context.Context, id string, version uint64, spec json.RawMessage, auth *engine.RegistryAuth) error {
+	f.sent++
+	if err := f.writes[min(f.sent, len(f.writes))-1]; err != nil {
+		return err
+	}
+	return f.mutationFake.UpdateService(ctx, id, version, spec, auth)
 }
 
 func TestRuntimeRecoveryLogsUpdatePhase(t *testing.T) {

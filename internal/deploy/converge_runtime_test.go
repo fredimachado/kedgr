@@ -3,6 +3,7 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -1238,6 +1239,84 @@ func TestRestartObservesEachGlobalUnitSeparately(t *testing.T) {
 		})
 	})
 
+	t.Run("unit 2 that fails before its write leaves unit 1 restarted and nothing to recover", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			unit2    func(ctx context.Context, live engine.ServiceSnapshot) (engine.ServiceSnapshot, error)
+			category reason.Code
+		}{
+			{"unreadable", func(_ context.Context, live engine.ServiceSnapshot) (engine.ServiceSnapshot, error) {
+				return live, errors.New("private Docker detail")
+			}, reason.OperationPreflightFailed},
+			{"unsettled update", func(_ context.Context, live engine.ServiceSnapshot) (engine.ServiceSnapshot, error) {
+				live.UpdateStatus.State = "updating"
+				return live, nil
+			}, reason.PreviousUpdateUnsettled},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := openDurableStore(t)
+				prev := seedRuntimeRelease(t, s, runtimeManifest(true), "web", []state.Binding{
+					{App: "web", Role: "web", Name: "demo-test-web-1", ServiceID: "svc-u1", Unit: 1},
+					{App: "web", Role: "web", Name: "demo-test-web-2", ServiceID: "svc-u2", Unit: 2},
+				})
+				op, _, err := s.Admit(t.Context(), state.Admission{RequestID: "multi-before-write", ActorID: "admin", Kind: "restart", App: "web", PublicRequest: json.RawMessage(`{}`)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				synctest.Test(t, func(t *testing.T) {
+					ctx := t.Context()
+					unit := func(id, name string) *runtimeConvergeFake {
+						u := newRuntimeConvergeFake(id, name, labelledGlobalSpec(name, "web", prev.ID))
+						u.serviceStatus = &engine.ServiceStatus{DesiredTasks: 1}
+						return u
+					}
+					u1, u2 := unit("svc-u1", "demo-test-web-1"), unit("svc-u2", "demo-test-web-2")
+					u1.onUpdate = func(_ context.Context, _ string, _ uint64, spec json.RawMessage) error {
+						u1.mu.Lock()
+						defer u1.mu.Unlock()
+						u1.version++
+						u1.spec = append(json.RawMessage(nil), spec...)
+						u1.mutated = true
+						u1.tasks = []engine.ServiceTask{convergeTask("t-u1", "svc-u1", op.ID, "running", "running", 0, "n1")}
+						u1.health["c-t-u1"] = "healthy"
+						return nil
+					}
+					inspections := 0
+					u2.onInspect = func(ctx context.Context, _ bool, live engine.ServiceSnapshot) (engine.ServiceSnapshot, error) {
+						if inspections++; inspections == 1 {
+							return live, nil
+						}
+						return tc.unit2(ctx, live)
+					}
+					eng := newMultiUnitGlobalFake(u1, u2)
+					c := &Controller{Store: s, Engine: eng, Hosts: hostOf(eng), Environment: "test"}
+					out := c.runOperation(ctx, op, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "web"}})
+					if out.State != "failed" || out.Public.Category().Code() != tc.category {
+						t.Errorf("outcome = %s / %s, want failed / %s", out.State, out.Public.Category().Code(), tc.category)
+					}
+					if err := c.finish(ctx, op, out, target{}); err != nil {
+						t.Fatal(err)
+					}
+					intents, err := s.Intents(ctx, op.ID)
+					if err != nil || len(intents) != 2 || intents[0].Phase != "verified" || intents[1].Phase != "intent" {
+						t.Errorf("intents = %+v, %v, want unit 1 verified and unit 2 in phase intent", intents, err)
+					}
+					recoverCtx, stop := context.WithTimeout(ctx, time.Minute)
+					defer stop()
+					if err := c.Recover(recoverCtx); err != nil {
+						t.Errorf("Recover = %v, want nothing to recover", err)
+					}
+					if !slices.Equal(eng.order, []string{"svc-u1"}) || specGeneration(u1.spec) != op.ID {
+						t.Errorf("updates = %v, unit 1 generation = %q, want unit 1 restarted once and kept", eng.order, specGeneration(u1.spec))
+					}
+					if lock, err := s.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {
+						t.Errorf("lock = %+v, %v, want none", lock, err)
+					}
+				})
+			})
+		}
+	})
+
 	t.Run("healthy unit 1 cannot satisfy paused unit 2 and unit 3 is never mutated", func(t *testing.T) {
 		s := openDurableStore(t)
 		ctx := context.Background()
@@ -1464,24 +1543,6 @@ func TestRuntimeConvergenceKeepsTypedRecoveryCategories(t *testing.T) {
 				wantLogCat: "deadline_exceeded",
 			},
 			{
-				name: "update pre-write inspection",
-				kind: "restart",
-				setup: func(f *runtimeConvergeFake, _, _ string) {
-					var inspections int
-					f.onInspect = func(_ context.Context, _ bool, live engine.ServiceSnapshot) (engine.ServiceSnapshot, error) {
-						inspections++
-						if inspections > 1 {
-							return engine.ServiceSnapshot{}, errors.New(rawManagerText)
-						}
-						return live, nil
-					}
-				},
-				wantCode:   reason.ServiceUpdateRecovery,
-				wantText:   "service update requires recovery",
-				wantPhase:  "update",
-				wantLogCat: "inspection_failed",
-			},
-			{
 				name: "update uncertain",
 				kind: "restart",
 				setup: func(f *runtimeConvergeFake, _, _ string) {
@@ -1550,7 +1611,7 @@ func TestRuntimeConvergenceKeepsTypedRecoveryCategories(t *testing.T) {
 						tc.setup(f, op.ID, prev.ID)
 						return nil
 					}
-					if tc.name == "update uncertain" || tc.name == "update pre-write inspection" {
+					if tc.name == "update uncertain" {
 						tc.setup(f, op.ID, prev.ID)
 					}
 					c := &Controller{

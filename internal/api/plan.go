@@ -44,7 +44,8 @@ type DeployPlan struct {
 	Exec *ExecPlan `json:"exec,omitempty"`
 	// Changes lists what the next deploy will change on an adopted service, one line per difference.
 	Changes []string `json:"changes,omitempty"`
-	// Notes explains why a role will stop before its replacement starts or why its hostnames will stay unpublished.
+	// Notes explains why a role will stop before its replacement starts, why its hostnames will stay unpublished or what a
+	// scale waits for.
 	Notes []string `json:"notes,omitempty"`
 	// Diff says what a deploy or rollback of the app changes compared with the release the app runs now. A plan of either has it;
 	// an adoption has Changes instead.

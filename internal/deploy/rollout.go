@@ -185,19 +185,29 @@ func applyIntent(ctx context.Context, j journal, e serviceMutator, op string, i 
 	return nil
 }
 
+// pausedScale refuses an update that keeps the task template of a service whose last update or rollback is paused. It is
+// the zero Refusal for any other update.
+func pausedScale(before, desired json.RawMessage, last nativeState) Refusal {
+	if !sameTaskTemplate(before, desired) {
+		return Refusal{}
+	}
+	switch last {
+	case nativePaused:
+		return errScaleUpdatePaused
+	case nativeRollbackPaused:
+		return errScaleRollbackPaused
+	}
+	return Refusal{}
+}
+
 func applyUpdateIntent(ctx context.Context, e serviceMutator, i state.Intent, auth *engine.RegistryAuth) error {
 	for {
 		live, err := inspectSettledUpdateTarget(ctx, e, i)
 		if err != nil {
 			return beforeServiceMutation{err}
 		}
-		if sameTaskTemplate(i.Before, i.Desired) {
-			switch classifyNative(live.UpdateStatus) {
-			case nativePaused:
-				return beforeServiceMutation{errScaleUpdatePaused}
-			case nativeRollbackPaused:
-				return beforeServiceMutation{errScaleRollbackPaused}
-			}
+		if refusal := pausedScale(i.Before, i.Desired, classifyNative(live.UpdateStatus)); !refusal.IsZero() {
+			return beforeServiceMutation{refusal}
 		}
 		err = e.UpdateService(ctx, live.ID, live.Version, i.Desired, auth)
 		if err == nil {

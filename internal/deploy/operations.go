@@ -301,11 +301,21 @@ func (c *Controller) planOperation(ctx context.Context, actor Actor, req Request
 		}
 		return Plan{}, nil
 	case "restart", "scale":
-		b, _, _, _, err := c.inspectOperation(ctx, req, "plan")
+		b, live, desired, _, err := c.inspectOperation(ctx, req, "plan")
 		if err != nil {
 			return Plan{}, err
 		}
-		return Plan{App: req.App, Roles: []string{b.Role}}, nil
+		plan := Plan{App: req.App, Roles: []string{b.Role}}
+		if req.Kind == "scale" {
+			last := classifyNative(live.UpdateStatus)
+			if refusal := pausedScale(live.Spec, desired, last); !refusal.IsZero() {
+				return Plan{}, refusal
+			}
+			if last == nativeUpdating || last == nativeRollingBack {
+				plan.Notes = []string{"role " + b.Role + ": the service's last update is still in progress; the scale waits for it to end"}
+			}
+		}
+		return plan, nil
 	default:
 		return Plan{}, errors.New("operation unavailable")
 	}
@@ -531,6 +541,7 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 		Uptime:      step.uptime,
 	}
 	if err := applyIntent(unitCtx, c.Store, c.engine(), op.ID, i, step.auth); err != nil {
+		var before beforeServiceMutation
 		switch {
 		case errors.Is(err, errPreviousUpdateUnsettled):
 			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousUpdate, stepScalePreviousUpdate), errRuntimePreviousUpdateUnsettled)
@@ -540,6 +551,9 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 			return &out
 		case errors.Is(err, errScaleRollbackPaused):
 			out := failedAt(runtimeFailureStep(kind, stepRestartPreviousState, stepScalePreviousState), errScaleRollbackPaused)
+			return &out
+		case errors.As(err, &before):
+			out := c.runtimeUnwritten(unitCtx, kind, err)
 			return &out
 		}
 		out := c.runtimeRecovery(unitCtx, "update", reason.Fixed(reason.ServiceUpdateRecovery), err)

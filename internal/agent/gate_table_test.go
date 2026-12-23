@@ -19,7 +19,11 @@ import (
 	"kedgr/internal/state"
 )
 
-type gateEngine struct{ service bool }
+type gateEngine struct {
+	service bool
+	// update is the state of the service's last update.
+	update string
+}
 
 var errGateEngine = errors.New("unexpected engine call")
 
@@ -27,7 +31,7 @@ func (e gateEngine) InspectService(_ context.Context, name string) (engine.Servi
 	if !e.service || name != "demo-api-web" {
 		return engine.ServiceSnapshot{}, &engine.StatusError{Code: 404}
 	}
-	return engine.ServiceSnapshot{ID: "service1", Version: 1, Spec: json.RawMessage(`{"Name":"demo-api-web","TaskTemplate":{"ContainerSpec":{"Image":"ghcr.io/acme/api:v1","Labels":{"kedgr.operation":"g1"}}},"Mode":{"Replicated":{"Replicas":1}}}`)}, nil
+	return engine.ServiceSnapshot{ID: "service1", Version: 1, UpdateStatus: engine.UpdateStatus{State: e.update}, Spec: json.RawMessage(`{"Name":"demo-api-web","TaskTemplate":{"ContainerSpec":{"Image":"ghcr.io/acme/api:v1","Labels":{"kedgr.operation":"g1"}}},"Mode":{"Replicated":{"Replicas":1}}}`)}, nil
 }
 func (gateEngine) CreateService(context.Context, json.RawMessage, *engine.RegistryAuth) (string, error) {
 	return "", errGateEngine
