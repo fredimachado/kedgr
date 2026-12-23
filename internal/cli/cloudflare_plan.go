@@ -218,6 +218,8 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 			fixedAccountID = target.status.Current.AccountID
 		} else if target.status.Previous != nil {
 			fixedAccountID = target.status.Previous.AccountID
+		} else {
+			fixedAccountID = target.status.AppliedAccountID
 		}
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
@@ -206,6 +207,9 @@ func checkCloudflareTargetConsistency(loaded *manifest.Loaded, prep *manifest.Cl
 			return fmt.Errorf("renaming the managed Cloudflare secret from %s to %s is not supported directly: disconnect the existing credential or update the manifest to use %s", status.SecretName, manifestSecret, status.SecretName)
 		}
 		return fmt.Errorf("changing the Cloudflare secret from %s to %s is not supported directly: update the manifest to use %s or remove applied ingress first", status.SecretName, manifestSecret, status.SecretName)
+	}
+	if loaded != nil && manifestAccount == "" && len(knownAccounts) > 1 {
+		return fmt.Errorf("the recorded Cloudflare credential and applied ingress use different accounts (%s): review kedgr cloudflare status and kedgr ingress status", strings.Join(knownAccounts, ", "))
 	}
 	return nil
 }

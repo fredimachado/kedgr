@@ -105,6 +105,10 @@ func authorizeAndResolveCloudflarePlan(ctx context.Context, target cloudflareTar
 		}
 		return resolved, cloudflareFailureOutcome(cloudflareOutcome{}, "incomplete", "incomplete", "", cloudflareOutcome{}), errors.New(resolved.incompleteReason)
 	}
+	if plan.Account.ID != "" && resolved.Account.ID != plan.Account.ID {
+		return resolved, cloudflareFailureOutcome(cloudflareOutcome{}, resolved.Action, "refused", "", cloudflareOutcome{}),
+			errors.New("Cloudflare account changed during authorization. Review and run kedgr cloudflare connect again.") //nolint:staticcheck // Cloudflare is a proper name, and the message is two sentences.
+	}
 	resolved.authorizedAdditional = true
 	return resolved, cloudflareOutcome{}, nil
 }
@@ -247,6 +251,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		!sameSortedStrings(freshStatus.Dependencies, target.status.Dependencies) ||
 		!sameSortedStrings(freshStatus.RequiredZoneIDs, target.status.RequiredZoneIDs) ||
 		freshStatus.AccessOutstanding != target.status.AccessOutstanding ||
+		freshStatus.AppliedAccountID != target.status.AppliedAccountID ||
 		freshStatus.Previous != nil
 	if plan.Action == "replace" {
 		if freshStatus.Mode != "managed" || freshStatus.Current == nil || freshStatus.Current.ID != target.status.Current.ID {
