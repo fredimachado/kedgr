@@ -3,11 +3,13 @@ package cli
 import (
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
 	"kedgr/internal/scope"
 	"kedgr/internal/setup"
@@ -164,6 +166,48 @@ func TestCleanupRefusesAParkedCopyItsSourceStillHolds(t *testing.T) {
 			if len(h.srv.Mutations) != 0 || len(h.srv.Containers) != 1 {
 				t.Fatalf("mutations %q, containers %+v", h.srv.Mutations, h.srv.Containers)
 			}
+		})
+	}
+}
+
+// Once the environment moved on from its first server to a third one, the default configuration names that third server and
+// cannot confirm the copy a given-up move left on the second. The refusal names the way that does: a second configuration
+// file, given with --config, whose entry names the first server (#495).
+func TestCleanupConfirmsAParkedCopyThroughASecondConfiguration(t *testing.T) {
+	if !strings.Contains(cleanupNotFromSource, "--config") {
+		t.Errorf("the refusal names no way forward: %q", cleanupNotFromSource)
+	}
+	for _, last := range []bool{false, true} {
+		t.Run(fmt.Sprintf("last=%v", last), func(t *testing.T) {
+			h := newParkedCleanupHarness(t, last)
+			h.srcRow("source", "moved", otherAttempt)
+			h.src.locked(func() { h.src.row.To, h.src.row.Completed = addrC, true })
+			h.entry("http://" + addrC)
+			t.Setenv(agentclient.ConfigEnv, h.config)
+			second := filepath.Join(t.TempDir(), "first-server.json")
+
+			h.config = "" // no --config: the default file
+			if code, r := h.run(); code != 1 || failure(r) != "check: "+cleanupNotFromSource {
+				t.Fatalf("exit %d, failure %q", code, failure(r))
+			}
+			h.noPosts()
+			if len(h.srv.Mutations) != 0 || len(h.src.requests()) != 0 {
+				t.Fatalf("mutations %q, first server's requests %q", h.srv.Mutations, h.src.requests())
+			}
+
+			h.config = second
+			h.entry("http://" + h.src.addr())
+			if code, r := h.run(); code != 0 {
+				t.Fatalf("exit %d: %s", code, failure(r))
+			}
+			if got := h.src.requests(); !slices.Equal(got, []string{"GET handoff"}) {
+				t.Fatalf("first server's requests %q", got)
+			}
+			if got := posts(h.agent); !slices.Equal(got, []string{"POST handoff/discard"}) {
+				t.Fatalf("second server's requests %q", got)
+			}
+			h.claimCleared()
+			h.serverConverged(last)
 		})
 	}
 }

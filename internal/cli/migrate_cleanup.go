@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -21,12 +22,15 @@ const (
 	cleanupKeptUnknown = "could not confirm which volumes the purge kept, so cleanup stopped before removing the environment's state: run kedgr migrate --cleanup again"
 	// A kept volume's name is recorded, and a resumed cleanup has no token to redact it with (review S9-F6 r2).
 	cleanupKeptNamesToken = "the old server's agent named a kept volume that contains this environment's token, so cleanup stopped before removing the environment's state: check the server's volumes by hand"
-	cleanupNeedsToken     = "cleanup needs this environment's token from the local CLI configuration to ask the move's agents: nothing was removed"
+	// cleanupTokenRefused is the old server's 401; %s is the variable the local entry names. Its state is frozen since the
+	// retire, so a token made on the new server later is unknown there (#460).
+	cleanupTokenRefused = "the old server does not accept the token of the local CLI configuration: it knows only tokens from before the move. For this command only, set %s to an admin token from before the move (the variable is read before the credential store), then run kedgr migrate --cleanup again"
+	cleanupNeedsToken   = "cleanup needs this environment's token from the local CLI configuration to ask the move's agents: nothing was removed"
 	// The local CLI configuration is needed only to infer the project; --project or the manifest's project needs none.
 	cleanupNeedsProject = "cleanup needs the local CLI configuration to find this environment's project, and no location for it is known: give --project, or --config or KEDGR_CONFIG"
 	// A parked target copy is removed only once its source gave the move up (plan-472 A2).
 	cleanupCopyUnknown   = "this server's agent did not confirm the stopped copy cleanup found, so nothing was removed: check that kedgr.service runs here and run kedgr migrate --cleanup again"
-	cleanupNotFromSource = "the local CLI configuration does not name the server this copy was moved from, by the address the move recorded, so cleanup cannot confirm the move was given up: nothing was removed"
+	cleanupNotFromSource = "the local CLI configuration does not name the server this copy was moved from, by the address the move recorded, so cleanup cannot confirm the move was given up: nothing was removed. If the environment has moved on to another server since, run kedgr migrate --cleanup again with --config and a second configuration file whose entry names the server this copy came from"
 	cleanupSourceUnknown = "cleanup could not confirm with the server this copy was moved from that the move was given up: nothing was removed; run kedgr migrate --cleanup again once that server's agent answers"
 	cleanupMoveOpen      = "the server this copy was moved from still holds the move: finish it with kedgr migrate, or give it up with kedgr migrate --abort, before cleanup removes this copy"
 )
@@ -114,6 +118,8 @@ type cleanupRun struct {
 	// source is the configured agent the local CLI entry names, and its ADDRESS:PORT ("" for a host name).
 	source func() (handoffAgent, string, error)
 	show   func(setup.StepResult)
+	// tokenEnv is the variable the local entry names for its token, set once agent resolved the entry.
+	tokenEnv string
 	// What the run found and left to say.
 	failed string
 	lines  []string
@@ -265,7 +271,7 @@ func (c *cleanupRun) purgeStep(found setup.CleanupCopy, purge bool, moved *setup
 				return "", "", err
 			}
 			if err := a.purge(ctx, found.Probe.Handoff.Attempt); err != nil {
-				return "", "", err
+				return "", "", c.oldServerError(err)
 			}
 			// Record the volumes the purge kept before removing the state that names them.
 			if moved.Kept, err = c.keptVolumes(ctx, found); err != nil {
@@ -346,6 +352,14 @@ func (c *cleanupRun) givenUp(ctx context.Context, found setup.CleanupCopy) error
 	return nil
 }
 
+// oldServerError is err, a failed request to the old server's agent, with its own text when the agent refused the token.
+func (c *cleanupRun) oldServerError(err error) error {
+	if refusedWith(err, http.StatusUnauthorized) {
+		return fmt.Errorf(cleanupTokenRefused, c.tokenEnv)
+	}
+	return err
+}
+
 // completed refuses a moved copy whose agent does not hold the new server's completion of the move the state names. The
 // state helper's line carries no completion, so the agent is asked (GET handoff), which changes nothing.
 func (c *cleanupRun) completed(ctx context.Context, found setup.CleanupCopy) error {
@@ -355,7 +369,7 @@ func (c *cleanupRun) completed(ctx context.Context, found setup.CleanupCopy) err
 	}
 	st, err := a.status(ctx, false)
 	if err != nil {
-		return err
+		return c.oldServerError(err)
 	}
 	if st.Side != "source" || st.Phase != "moved" || st.Attempt != found.Probe.Handoff.Attempt || !st.Completed {
 		return setup.ErrMoveNotFinished
@@ -373,6 +387,9 @@ func (c *cleanupRun) keptVolumes(ctx context.Context, found setup.CleanupCopy) (
 	}
 	// The status decodes into a fresh value, so a list left out or sent as null leaves Volumes nil, and [] makes it empty.
 	st, err := a.status(ctx, false)
+	if refusedWith(err, http.StatusUnauthorized) {
+		return nil, c.oldServerError(err)
+	}
 	if err != nil || st.Volumes == nil || st.Side != "source" || st.Phase != "cleared" || st.Attempt != found.Probe.Handoff.Attempt {
 		return nil, errors.New(cleanupKeptUnknown)
 	}
@@ -437,8 +454,8 @@ func (a handoffAgent) purge(ctx context.Context, attempt string) error {
 
 // runCleanup is kedgr migrate --cleanup. The environment is resolved without credentials, and the local entry's token only
 // when the run asks an agent (review S9-F3): the agent of the server being cleaned and, for a parked copy, also the agent
-// of its source, which the entry names. The move carried the tokens, so the entry's token is valid on both. The
-// configuration's location is resolved only then, or to infer the project: a server cleanup can finish over SSH alone
+// of its source, which the entry names. The move carried the tokens, so the entry's token is valid on both unless it was
+// made on the new server after the move, which an old server refuses (cleanupTokenRefused). The configuration's location is resolved only then, or to infer the project: a server cleanup can finish over SSH alone
 // needs none, and a missing location counts as no entry (review S9-F3 r2).
 func runCleanup(ctx context.Context, cmd migrateCommand, sel agentclient.Selector, out, errout io.Writer) int {
 	f := cmd.f
@@ -530,19 +547,21 @@ func newCleanupRun(cmd migrateCommand, id scope.ID, entry func() (migrateSourceE
 		s.Log = setupCommandLog(errout, cmd.f.asJSON)
 		s.R = setup.Recording(runner, s.Log)
 	}
-	agent := func(listen string) (handoffAgent, error) {
+	c := &cleanupRun{id: id, s: s, show: show}
+	c.agent = func(listen string) (handoffAgent, error) {
 		e, err := entry()
 		if err != nil {
 			return handoffAgent{}, err
 		}
+		c.tokenEnv = e.entry.TokenEnv
 		return cleanupAgent(id, e.target.Token, listen), nil
 	}
-	source := func() (handoffAgent, string, error) {
+	c.source = func() (handoffAgent, string, error) {
 		e, err := entry()
 		if err != nil {
 			return handoffAgent{}, "", err
 		}
 		return handoffAgent{c: agentclient.NewHTTPClient(), t: e.target}, e.addr, nil
 	}
-	return &cleanupRun{id: id, s: s, show: show, agent: agent, source: source}, nil
+	return c, nil
 }
