@@ -495,7 +495,6 @@ var reviewedConvergenceFunctions = []string{
 	// Observer internals.
 	"kedgr/internal/deploy.TaskHealthOn",
 	"kedgr/internal/deploy.TaskReady",
-	"kedgr/internal/deploy.activeTasks",
 	// Native pre-write.
 	"kedgr/internal/deploy.applyIntent",
 	"kedgr/internal/deploy.applyUpdateIntent",

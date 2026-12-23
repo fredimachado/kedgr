@@ -374,7 +374,7 @@ func TestConvergeDistinguishesForwardAndRestoredGoals(t *testing.T) {
 					convergeTask("t1", "svc-1", "op-new", "running", "running", 0, "n1"),
 					convergeTask("t2", "svc-1", "op-new", "running", "running", 0, "n2"),
 				}
-				facts := listedTasks(tasks, match)
+				facts := listedTasks(tasks, match, now)
 				facts.ready = 2
 				return rolloutSnapshot{
 					started: now,
@@ -398,7 +398,7 @@ func TestConvergeDistinguishesForwardAndRestoredGoals(t *testing.T) {
 					convergeTask("t1", "svc-1", "op-new", "running", "running", 1, "n1"),
 					convergeTask("t2", "svc-1", "op-new", "running", "running", 2, "n1"),
 				}
-				facts := listedTasks(tasks, match)
+				facts := listedTasks(tasks, match, now)
 				facts.ready = 2
 				return rolloutSnapshot{
 					started: now,
@@ -470,7 +470,7 @@ func TestConvergeReplicatedStates(t *testing.T) {
 		convergeTask("t2", "svc-1", "op-new", "running", "running", 2, "n1"),
 	}
 	withFacts := func(tasks []engine.ServiceTask, m candidate, ready int, next time.Time) taskEvidence {
-		f := listedTasks(tasks, m)
+		f := listedTasks(tasks, m, now)
 		f.ready = ready
 		f.next = next
 		return f
@@ -776,7 +776,7 @@ func TestConvergeGlobalStates(t *testing.T) {
 		convergeTask("t2", "svc-g", "op-new", "running", "running", 0, "n2"),
 	}
 	withFacts := func(tasks []engine.ServiceTask, ready int, next time.Time) taskEvidence {
-		f := listedTasks(tasks, match)
+		f := listedTasks(tasks, match, now)
 		f.ready = ready
 		f.next = next
 		return f
@@ -1041,7 +1041,7 @@ func TestConvergeCountOnlyStates(t *testing.T) {
 	}
 
 	withFacts := func(tasks []engine.ServiceTask, ready int, next time.Time) taskEvidence {
-		f := listedTasks(tasks, match)
+		f := listedTasks(tasks, match, now)
 		f.ready = ready
 		f.next = next
 		return f
@@ -1198,33 +1198,35 @@ func TestConvergeLiveTaskRetirement(t *testing.T) {
 		svcID      string
 		desired    string
 		state      string
+		container  string
 		wantActive bool
 	}{
-		{"assigned", "svc-1", "running", "assigned", true},
-		{"running", "svc-1", "running", "running", true},
-		{"desired-remove while running", "svc-1", "remove", "running", true},
-		{"desired-shutdown while running", "svc-1", "shutdown", "running", true},
-		{"shutdown", "svc-1", "shutdown", "shutdown", false},
-		{"complete", "svc-1", "shutdown", "complete", false},
-		{"failed", "svc-1", "shutdown", "failed", false},
-		{"rejected", "svc-1", "shutdown", "rejected", false},
-		{"orphaned", "svc-1", "shutdown", "orphaned", false},
-		{"remove", "svc-1", "remove", "remove", false},
-		{"unknown state is nonterminal", "svc-1", "running", "unknown", true},
-		{"different service with matching ID prefix", "svc-1-extra", "running", "running", false},
+		{"assigned", "svc-1", "running", "assigned", "c1", true},
+		{"running", "svc-1", "running", "running", "c1", true},
+		{"desired-remove while running", "svc-1", "remove", "running", "c1", true},
+		{"desired-shutdown while running", "svc-1", "shutdown", "running", "c1", true},
+		{"shutdown", "svc-1", "shutdown", "shutdown", "c1", false},
+		{"complete", "svc-1", "shutdown", "complete", "c1", false},
+		{"failed", "svc-1", "shutdown", "failed", "c1", false},
+		{"rejected without a container", "svc-1", "shutdown", "rejected", "", false},
+		{"rejected with a container", "svc-1", "shutdown", "rejected", "c1", true},
+		{"orphaned", "svc-1", "shutdown", "orphaned", "c1", false},
+		{"remove", "svc-1", "remove", "remove", "c1", false},
+		{"unknown state is nonterminal", "svc-1", "running", "unknown", "c1", true},
+		{"different service with matching ID prefix", "svc-1-extra", "running", "running", "c1", false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			extraOld := convergeTask("extra", tc.svcID, "op-old", tc.desired, tc.state, 2, "n2")
 			extraSame := convergeTask("surplus", tc.svcID, "op-new", tc.desired, tc.state, 2, "n2")
+			for _, extra := range []*engine.ServiceTask{&extraOld, &extraSame} {
+				extra.Timestamp, extra.ContainerID = now, tc.container
+			}
 
 			wantExtra := 0
 			if tc.wantActive {
 				wantExtra = 1
-			}
-			if got := activeTasks([]engine.ServiceTask{extraOld}, "svc-1"); got != wantExtra {
-				t.Fatalf("activeTasks = %d, want %d", got, wantExtra)
 			}
 
 			// Replicated older-task drain check.
@@ -1232,10 +1234,10 @@ func TestConvergeLiveTaskRetirement(t *testing.T) {
 				convergeTask("cur", "svc-1", "op-new", "running", "running", 1, "n1"),
 				extraOld,
 			}
-			repFacts := listedTasks(repTasks, match)
+			repFacts := listedTasks(repTasks, match, now)
 			repFacts.ready = 1
-			if repFacts.older != wantExtra {
-				t.Fatalf("replicated older = %d, want %d", repFacts.older, wantExtra)
+			if repFacts.older != wantExtra || repFacts.active != 1+wantExtra {
+				t.Fatalf("replicated older = %d, active = %d, want %d and %d", repFacts.older, repFacts.active, wantExtra, 1+wantExtra)
 			}
 			wantState := convergence(settled{})
 			if tc.wantActive {
@@ -1253,7 +1255,7 @@ func TestConvergeLiveTaskRetirement(t *testing.T) {
 				convergeTask("cur", "svc-1", "op-new", "running", "running", 1, "n1"),
 				extraSame,
 			}
-			surplusFacts := listedTasks(surplusTasks, match)
+			surplusFacts := listedTasks(surplusTasks, match, now)
 			surplusFacts.ready = 1
 			if surplusFacts.active != 1+wantExtra {
 				t.Fatalf("count-only active = %d, want %d", surplusFacts.active, 1+wantExtra)
@@ -1270,7 +1272,7 @@ func TestConvergeLiveTaskRetirement(t *testing.T) {
 				convergeTask("cur-g", "svc-1", "op-new", "running", "running", 0, "n1"),
 				extraOld,
 			}
-			globFacts := listedTasks(globTasks, match)
+			globFacts := listedTasks(globTasks, match, now)
 			globFacts.ready = 1
 			if globFacts.older != wantExtra {
 				t.Fatalf("global older = %d, want %d", globFacts.older, wantExtra)
@@ -1358,7 +1360,7 @@ func TestConvergeReportsTaskPresence(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			facts := listedTasks(tc.tasks, match)
+			facts := listedTasks(tc.tasks, match, time.Now())
 			if facts.presence != tc.wantPresence {
 				t.Fatalf("presence = %v, want %v", facts.presence, tc.wantPresence)
 			}
@@ -1374,7 +1376,7 @@ func TestConvergeReportsTaskPresence(t *testing.T) {
 	// Verify presence in rolloutObservation stays independent of convergence pause/readiness.
 	obs := rolloutObservation{
 		state:    paused{rollback: false},
-		presence: listedTasks([]engine.ServiceTask{convergeTask("old-1", "svc-1", "op-old", "running", "running", 1, "n1")}, match).presence,
+		presence: listedTasks([]engine.ServiceTask{convergeTask("old-1", "svc-1", "op-old", "running", "running", 1, "n1")}, match, time.Now()).presence,
 	}
 	if obs.presence != presenceRunning {
 		t.Fatalf("observation presence = %v, want presenceRunning", obs.presence)

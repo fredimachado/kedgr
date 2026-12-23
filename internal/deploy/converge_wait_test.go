@@ -2,9 +2,11 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1631,4 +1633,169 @@ func TestConvergeRetriesFailedReadBeforeNativeCompletion(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Swarm rejects a running task whose server stops meeting a placement constraint before it stops the container, and never
+// writes the row again.
+func TestConvergeWaitsOutARejectedTask(t *testing.T) {
+	const bound = 15 * time.Second // Swarm's default grace period of 10 s, and 5 s for the manager
+	const grace = `"StopGracePeriod":%d,"Labels"`
+	match := taskMatch{serviceID: "svc-1", generation: "op-new"}
+	withGrace := func(spec json.RawMessage) json.RawMessage {
+		return json.RawMessage(strings.Replace(string(spec), `"Labels"`, fmt.Sprintf(grace, 40*time.Second), 1))
+	}
+	build := func(spec, before json.RawMessage, countOnly bool) serviceGoal {
+		t.Helper()
+		goal, err := rolloutGoal(match, withGrace(spec), before, countOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return goal
+	}
+	type rollout struct {
+		name       string
+		goal       serviceGoal
+		generation string
+		slot       uint64
+		status     *engine.ServiceStatus
+		healthy    bool
+		expired    error
+	}
+	replicated := rollout{
+		name: "replicated", goal: build(convergeReplicatedSpec("svc", 1, "op-new"), convergeReplicatedSpec("svc", 1, "op-old"), false),
+		generation: "op-old", slot: 1, healthy: true, expired: errServiceDrainDeadline,
+	}
+	rollouts := []rollout{
+		replicated,
+		{
+			name: "global", goal: build(convergeGlobalSpec("svc", "op-new"), convergeGlobalSpec("svc", "op-old"), false),
+			generation: "op-old", status: &engine.ServiceStatus{DesiredTasks: 1}, healthy: true, expired: errServiceDrainDeadline,
+		},
+		{
+			name: "count-only surplus", goal: build(convergeReplicatedSpec("svc", 1, "op-new"), nil, true),
+			generation: "op-new", slot: 2, healthy: true, expired: errSurplusRunning,
+		},
+		{
+			name: "zero replicas", goal: build(convergeReplicatedSpec("svc", 0, "op-new"), nil, false),
+			generation: "op-new", slot: 1, expired: errServiceDrainDeadline,
+		},
+	}
+	// watch runs one wait beside a rejected row whose timestamp is age before the first poll. No event arrives.
+	watch := func(ctx context.Context, ro rollout, live bool, age time.Duration, change func(*engine.ServiceTask)) (time.Duration, *watchPollReader, error) {
+		start := time.Now()
+		rejected := convergeTask("rejected", "svc-1", ro.generation, "shutdown", "rejected", ro.slot, "n1")
+		rejected.Timestamp = start.Add(-age)
+		if change != nil {
+			change(&rejected)
+		}
+		poll := pollFixture{
+			service: engine.ServiceSnapshot{ID: "svc-1", Spec: ro.goal.spec, ServiceStatus: ro.status, UpdateStatus: engine.UpdateStatus{State: "completed"}},
+			tasks:   []engine.ServiceTask{rejected},
+			nodes:   []engine.Node{{ID: "n1"}, {ID: "n2"}},
+			health:  map[string]string{"c-new": "healthy"},
+		}
+		if ro.healthy {
+			slot := uint64(1)
+			if ro.status != nil {
+				slot = 0
+			}
+			poll.tasks = append(poll.tasks, convergeTask("new", "svc-1", "op-new", "running", "running", slot, "n2"))
+		}
+		r := newWatchPollReader("svc-1", poll)
+		r.live.Store(live)
+		_, err := newRolloutWatch(ro.goal, startBudget{}, rolloutTiming{drain: time.Hour}).wait(ctx, r)
+		return time.Since(start), r, err
+	}
+	// The wait ends at the first poll at or after want, and a wait of zero reads Docker once.
+	assertSettled := func(t *testing.T, elapsed time.Duration, r *watchPollReader, err error, want, poll time.Duration) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("wait error = %v", err)
+		}
+		if elapsed < want || elapsed >= want+poll {
+			t.Fatalf("settled after %v, want %v or the next poll", elapsed, want)
+		}
+		if inspected, listed, _, _ := r.pollCounts(); want == 0 && (inspected != 1 || listed != 1) {
+			t.Fatalf("reads = %d inspections, %d listings, want one of each", inspected, listed)
+		}
+	}
+
+	noContainer := func(task *engine.ServiceTask) { task.ContainerID = "" }
+	for _, ro := range rollouts {
+		for _, tc := range []struct {
+			name   string
+			age    time.Duration
+			change func(*engine.ServiceTask)
+			want   time.Duration
+		}{
+			{"container may run", 0, nil, bound},
+			{"no container", 0, noContainer, 0},
+			{"row older than the bound", bound, nil, 0},
+		} {
+			t.Run(ro.name+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+					defer cancel()
+					elapsed, r, err := watch(ctx, ro, true, tc.age, tc.change)
+					assertSettled(t, elapsed, r, err, tc.want, pollSlow)
+				})
+			})
+		}
+		t.Run(ro.name+"/deadline inside the bound", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), bound-time.Second)
+				defer cancel()
+				elapsed, _, err := watch(ctx, ro, true, 0, nil)
+				if !errors.Is(err, ro.expired) || elapsed != bound-time.Second {
+					t.Fatalf("wait = %v after %v, want %v after %v", err, elapsed, ro.expired, bound-time.Second)
+				}
+			})
+		})
+	}
+
+	spec := func(raw string) func(*engine.ServiceTask) {
+		return func(task *engine.ServiceTask) { task.Spec = json.RawMessage(raw) }
+	}
+	for _, tc := range []struct {
+		name   string
+		age    time.Duration
+		change func(*engine.ServiceTask)
+		want   time.Duration
+	}{
+		{"own grace period", 0, spec(`{"ContainerSpec":{"StopGracePeriod":20000000000}}`), 25 * time.Second},
+		{"zero grace period", 0, spec(`{"ContainerSpec":{"StopGracePeriod":0}}`), 5 * time.Second},
+		{"null grace period", 0, spec(`{"ContainerSpec":{"StopGracePeriod":null}}`), bound},
+		{"unreadable grace period", 0, spec(`{"ContainerSpec":{"StopGracePeriod":"20s"}}`), bound},
+		{"part of the bound is over", bound - time.Second, nil, time.Second},
+		{"missing timestamp", 0, func(task *engine.ServiceTask) { task.Timestamp = time.Time{} }, 0},
+		{"timestamp a little ahead", -2 * time.Second, nil, bound + 2*time.Second},
+		{"timestamp as far ahead as the bound", -bound, nil, 2 * bound},
+		{"timestamp further ahead than the bound", -bound - time.Second, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				elapsed, r, err := watch(ctx, replicated, false, tc.age, tc.change)
+				assertSettled(t, elapsed, r, err, tc.want, pollFast)
+			})
+		})
+	}
+
+	t.Run("a rejected candidate is a failed start at once", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			rejected := convergeTask("new", "svc-1", "op-new", "shutdown", "rejected", 1, "n1")
+			rejected.Timestamp = start
+			r := newWatchPollReader("svc-1", pollFixture{
+				service: engine.ServiceSnapshot{ID: "svc-1", Spec: replicated.goal.spec, UpdateStatus: engine.UpdateStatus{State: "updating"}},
+				tasks:   []engine.ServiceTask{rejected},
+			})
+			_, err := newRolloutWatch(replicated.goal, startBudget{limit: 1}, rolloutTiming{}).wait(t.Context(), r)
+			var gave *errStartAttempts
+			if !errors.As(err, &gave) || time.Since(start) != 0 {
+				t.Fatalf("wait = %v after %v, want used-up start attempts at once", err, time.Since(start))
+			}
+		})
+	})
 }
