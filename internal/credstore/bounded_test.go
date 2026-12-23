@@ -30,24 +30,32 @@ func TestBoundedGivesUpWhenTheContextEnds(t *testing.T) {
 }
 
 func TestBoundedGivesUpAfterTheWait(t *testing.T) {
-	block := make(chan struct{})
-	started := make(chan struct{})
-	m := credtest.NewMemory()
-	m.Block = block
-	// OnCall runs after inflight is counted, so Wait in cleanup cannot return before the blocked call exists.
-	m.OnCall = func() { close(started) }
-	s := credstore.Bounded(context.Background(), m, time.Millisecond)
-	key := credstore.Key{URL: "http://10.0.0.5:7710", Project: "todo", Environment: "dev", Variable: "KEDGR_TODO_DEV_TOKEN"}
-	errc := make(chan error, 1)
-	go func() { errc <- s.Set(key, "secret") }()
-	<-started
-	err := <-errc
-	if !errors.Is(err, credstore.ErrGivenUp) || !errors.Is(err, credstore.ErrUnavailable) {
-		t.Fatalf("Set: %v", err)
-	}
-	t.Cleanup(func() {
-		close(block)
-		m.Wait()
+	synctest.Test(t, func(t *testing.T) {
+		const wait = 30 * time.Millisecond
+		block := make(chan struct{})
+		started := make(chan struct{})
+		m := credtest.NewMemory()
+		m.Block = block
+		// OnCall runs after inflight is counted, so Wait cannot return before the blocked call exists.
+		m.OnCall = func() { close(started) }
+		s := credstore.Bounded(context.Background(), m, wait)
+		key := credstore.Key{URL: "http://10.0.0.5:7710", Project: "todo", Environment: "dev", Variable: "KEDGR_TODO_DEV_TOKEN"}
+		errc := make(chan error, 1)
+		begin := time.Now()
+		go func() { errc <- s.Set(key, "secret") }()
+		<-started
+		// Release before assertions so a failing check reports itself instead of a bubble deadlock.
+		defer func() {
+			close(block)
+			m.Wait()
+		}()
+		err := <-errc
+		if !errors.Is(err, credstore.ErrGivenUp) || !errors.Is(err, credstore.ErrUnavailable) {
+			t.Fatalf("Set: %v", err)
+		}
+		if elapsed := time.Since(begin); elapsed != wait {
+			t.Fatalf("Set gave up after %v, want %v", elapsed, wait)
+		}
 	})
 }
 

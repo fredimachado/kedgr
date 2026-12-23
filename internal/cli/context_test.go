@@ -472,7 +472,7 @@ func TestARemoteCommandDoesNotHangOnAStoreThatNeverAnswers(t *testing.T) {
 		blockTokenStore(t, s)
 		code, _, err := runCLI("ps", "-e", "dev", "--config", cfg)
 		synctest.Wait()
-		if code != 1 || !strings.Contains(err, "this machine has no credential store") || s.Calls() <= 1 {
+		if code != 1 || !strings.Contains(err, "the test store did not answer; it may be locked") || s.Calls() <= 1 {
 			t.Fatalf("%d %q calls %d", code, err, s.Calls())
 		}
 	})

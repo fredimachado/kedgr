@@ -44,6 +44,7 @@ func TestFindTokenWithNeitherSaysWhy(t *testing.T) {
 		{nil, "no token for todo/dev: its token variable is empty (kedgr context list names it)"},
 		{credtest.NewMemory(), "no token for todo/dev: its token variable is empty and the test store has none saved for it; run kedgr setup --new-token, or set the variable (kedgr context list names it)"},
 		{credstore.None(), "no token for todo/dev: its token variable is empty and this machine has no credential store; set the variable (kedgr context list names it)"},
+		{errStore{name: "test store", err: credstore.ErrGivenUp}, "no token for todo/dev: its token variable is empty and the test store did not answer; it may be locked: unlock it, or set the variable (kedgr context list names it)"},
 	} {
 		_, _, err := FindToken(func(string) string { return "" }, tc.s, "todo", "dev", e)
 		if err == nil || err.Error() != tc.want {
@@ -51,6 +52,17 @@ func TestFindTokenWithNeitherSaysWhy(t *testing.T) {
 		}
 	}
 }
+
+// errStore answers every call with err. Name is fixed so FindToken's text can name the store.
+type errStore struct {
+	name string
+	err  error
+}
+
+func (s errStore) Name() string                       { return s.name }
+func (s errStore) Get(credstore.Key) (string, error)  { return "", s.err }
+func (s errStore) Set(credstore.Key, string) error    { return s.err }
+func (s errStore) Delete(credstore.Key) (bool, error) { return false, s.err }
 
 func TestFindTokenRefusesAControlCharacter(t *testing.T) {
 	e := Environment{URL: "http://host", TokenEnv: "TOK"}

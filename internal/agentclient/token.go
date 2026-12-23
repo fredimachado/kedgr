@@ -83,5 +83,9 @@ func FindToken(getenv func(string) string, store credstore.Store, project, env s
 	if errors.Is(err, credstore.ErrNotFound) {
 		return "", "", &MissingTokenError{fmt.Sprintf("%s and the %s has none saved for it; run kedgr setup --new-token, or set the variable (kedgr context list names it)", prefix, store.Name())}
 	}
+	// ErrGivenUp wraps ErrUnavailable, so it must be named before the absent-store message.
+	if errors.Is(err, credstore.ErrGivenUp) {
+		return "", "", &MissingTokenError{fmt.Sprintf("%s and the %s did not answer; it may be locked: unlock it, or set the variable (kedgr context list names it)", prefix, store.Name())}
+	}
 	return "", "", &MissingTokenError{prefix + " and this machine has no credential store; set the variable (kedgr context list names it)"}
 }
