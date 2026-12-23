@@ -312,17 +312,22 @@ func (c *Controller) storeTunnelToken(ctx context.Context, opID, token string) (
 }
 
 // connectorCurrent reports whether the running connector already matches what this apply would deploy, so the rollout
-// can be skipped. It requires the same pinned image as the connector's applied release, the same manifest that release
-// stored (connector app, registries, network, project and protection), the tunnel token unchanged in this run, and for
-// every bound role: the live service is still the bound one, matches the role's placement and replicas, and was started
-// with the stored tunnel token. Health is not checked here; status and doctor report it. Anything that cannot be read
-// counts as not current, so the rollout runs. It changes nothing.
+// can be skipped. It requires the same pinned image as the connector's applied release, no local changes in that release
+// unless this apply has some too, the same manifest that release stored (connector app, registries, network, project and
+// protection), the tunnel token unchanged in this run, and for every bound role: the live service is still the bound one,
+// matches the role's placement and replicas, and was started with the stored tunnel token. Health is not checked here;
+// status and doctor report it. Anything that cannot be read counts as not current, so the rollout runs. It changes nothing.
 func (c *Controller) connectorCurrent(ctx context.Context, creq Request, image string, tokenChanged bool) bool {
 	if tokenChanged || c.engine() == nil {
 		return false
 	}
 	rel, err := c.Store.Applied(ctx, manifest.ConnectorAppName)
 	if err != nil || rel.Digest != image {
+		return false
+	}
+	// Only a rollout records a release, so a clean apply replaces a modified one, which a protected environment could not
+	// start again. The other way round nothing is lost: the clean release still describes what runs.
+	if rel.Modified && !creq.Modified {
 		return false
 	}
 	prev, err := manifest.DecodeRelease(rel.Manifest, true)

@@ -577,7 +577,7 @@ func TestHandoffStatusListsVolumesThatStay(t *testing.T) {
 // clean deploy has protected the environment: a handoff start is a rollback to it, which Admit refuses through the
 // local-changes rule. GET handoff says so before any park, with its fixed reason, so migrate refuses before it stops
 // anything, and no move is recorded (council PB-F1). The ingress connector is recorded too, but kedgr deploy does not release
-// it, so its reason names only the cause.
+// it, so its reason names kedgr ingress apply.
 func TestHandoffStatusRefusesALocalChangesReleaseOnAProtectedEnvironment(t *testing.T) {
 	f := newApprovalFixture(t, false, nil)
 	mie := moveInventoryEngine{}
@@ -611,7 +611,7 @@ func TestHandoffStatusRefusesALocalChangesReleaseOnAProtectedEnvironment(t *test
 	want := []api.HandoffAppStatus{
 		{Name: "api", Release: got.Apps[0].Release, Reason: "the recorded release has local changes and the environment is protected: deploy the app from a clean checkout first"},
 		{Name: "worker", Release: got.Apps[1].Release, Startable: true},
-		{Name: manifest.ConnectorAppName, Release: got.Apps[2].Release, Reason: "the recorded ingress connector release has local changes and the environment is protected"},
+		{Name: manifest.ConnectorAppName, Release: got.Apps[2].Release, Reason: "the recorded ingress connector release has local changes and the environment is protected: run kedgr ingress apply from a clean checkout first"},
 	}
 	if got.Phase != "" || !reflect.DeepEqual(got.Apps, want) {
 		t.Fatalf("protected: phase %q, apps\n got %+v\nwant %+v", got.Phase, got.Apps, want)
