@@ -199,10 +199,23 @@ type HistoryOperation struct {
 }
 
 func (s *Store) DeployHistory(ctx context.Context, app string) ([]HistoryOperation, error) {
+	return s.historyOperations(ctx, `app=? AND state IN ('failed','rolled_back','interrupted')`, -1, app)
+}
+
+// EnvironmentHistory lists the newest 100 operations that belong to no app, in every state, newest first. Nothing else
+// records that one of them succeeded, as a release does for an app.
+func (s *Store) EnvironmentHistory(ctx context.Context) ([]HistoryOperation, error) {
+	return s.historyOperations(ctx, `app=''`, 100)
+}
+
+// historyOperations reads the environment's operations that match filter, newest first, without those history maintenance
+// retired. A negative limit reads them all.
+func (s *Store) historyOperations(ctx context.Context, filter string, limit int, args ...any) ([]HistoryOperation, error) {
+	args = append(append([]any{s.env}, args...), limit)
 	rows, err := s.query(ctx, `SELECT id,kind,app,commit_sha,state,started,error,schema_before,schema_after,reason,modified,public_request,reason_meta FROM operations o
-		WHERE environment=? AND app=? AND state IN ('failed','rolled_back','interrupted')
+		WHERE environment=? AND `+filter+`
 		AND NOT EXISTS(SELECT 1 FROM audit WHERE environment=o.environment AND operation_id=o.id AND retired_request_id IS NOT NULL)
-		ORDER BY started DESC,rowid DESC`, s.env, app)
+		ORDER BY started DESC,rowid DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}

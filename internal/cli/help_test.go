@@ -468,7 +468,7 @@ func TestChangeHelpShowsAlternateUsage(t *testing.T) {
 		command string
 		want    []string
 	}{
-		{"history", []string{"history APP [flags]", "history APP --diff RELEASE [BASE]"}},
+		{"history", []string{"history [APP] [flags]", "history APP --diff RELEASE [BASE]"}},
 		{"restore", []string{"restore KEY --into VOLUME [--dry-run] | restore KEY --exec APP", "[--timeout 1h] [--dry-run] -- COMMAND..."}},
 	} {
 		code, out, errs := runCLI("help", tc.command)

@@ -169,4 +169,10 @@ expect_code "prune succeeds with a retained image" 0 "$code" "$out"
 out=$(d image inspect --format '{{index .RepoDigests 0}}' "$image" 2>&1); code=$?
 expect_code "prune keeps the retained image" 0 "$code" "$out"
 
+# The two prunes belong to no app, so only the history without an app can show that they ran.
+out=$(adm history --json 2>&1); code=$?
+expect_code "read the history of no app" 0 "$code" "$out"
+rows=$(jq -c '[.[] | [.kind, .app, .state]]' <<<"$out")
+expect_eq "it lists both prunes and no operation of web" '[["prune","","succeeded"],["prune","","succeeded"]]' "$rows"
+
 finish

@@ -380,7 +380,7 @@ func changeHelpUsage(command string) string {
 	case "versions", "promote", "rollback", "restart", "scale", "remove", "wait", "stateful clear":
 		args = " APP"
 	case "history":
-		return "history APP [flags] | " + strings.TrimPrefix(historyDiffUsage, "usage: ")
+		return "history [APP] [flags] | " + strings.TrimPrefix(historyDiffUsage, "usage: ")
 	case "exec", "run":
 		return command + " APP [flags] -- COMMAND..."
 	case "restore":

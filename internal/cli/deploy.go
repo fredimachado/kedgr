@@ -1054,6 +1054,10 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			endpoint = "history/" + url.PathEscape(f.pos[0]) + "/diff"
 			break
 		}
+		if cmd == "history" && len(f.pos) == 0 && !slices.Contains(f.given, "--diff") {
+			endpoint = "history"
+			break
+		}
 		if len(f.pos) != 1 {
 			return refuseUsage(errout, "command requires an app", usageLine(), !f.json)
 		}
@@ -1356,6 +1360,11 @@ func sendCommand(ctx context.Context, client *http.Client, base *url.URL, prefix
 		}
 	}
 	status, data, older := result.Status, result.Data, result.Older
+	// An agent without the route answers 404, which would read as a missing environment.
+	if endpoint == "history" && status == http.StatusNotFound {
+		printAgentWithoutRoute(errout, !f.json)
+		return 1
+	}
 	var promotionMarkers []cliTone
 	if f.redactToken != "" && (status == http.StatusOK || status == http.StatusAccepted) {
 		safe, err := safePromotionResponse(data, token, f.redactToken)

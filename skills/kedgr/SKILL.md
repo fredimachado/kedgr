@@ -602,7 +602,8 @@ An expected HTTPS Access team redirect is reported as protected without
 following it or printing its query; it does not prove JWT enforcement.
 
 1. `kedgr history APP -e ENV` lists releases and failed deploys with their
-   reasons and operation ids.
+   reasons and operation ids. Without `APP` it lists `prune`, `destroy` and the
+   other operations that belong to no app, in every state.
 2. `kedgr diagnostics OPERATION_ID -e ENV` prints the evidence of a failed
    operation. It needs a `deploy` token.
 3. `kedgr logs APP -e ENV --since 10m --tail 500` shows what the containers

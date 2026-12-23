@@ -134,6 +134,7 @@ func declaredRoutes() []envRoute {
 		jsonRoute[api.DryRunRequest](envRoute{pattern: "stateful/{app}/clear", method: "POST", scope: "admin", kind: "stateful clear", gateDryRun: true, summary: summarizeTarget}, (*routeRuntime).handleStatefulClear),
 		// A cancel needs only the operation in the path.
 		jsonRoute[api.DryRunRequest](envRoute{pattern: "operations/{id}/cancel", method: "POST", scope: "deploy", kind: "cancel", gateDryRun: true, summary: summarizeTarget, optionalBody: true}, (*routeRuntime).handleCancel),
+		{pattern: "history", method: "GET", scope: "read", handle: (*routeRuntime).handleEnvironmentHistory},
 		{pattern: "history/{app}", method: "GET", scope: "read", handle: (*routeRuntime).handleHistory},
 		{pattern: "history/{app}/diff", method: "GET", scope: "read", handle: (*routeRuntime).handleHistoryDiff},
 		{pattern: "wait/{app}", method: "GET", scope: "read", handle: (*routeRuntime).handleWait},

@@ -35,6 +35,12 @@ func printAgentRefusal(errout io.Writer, safeMessage string, human, older bool) 
 	printRefusal(errout, safeMessage, human)
 }
 
+// printAgentWithoutRoute reports a 404 of a route that answers no 404 itself: the agent is older than the route. An agent
+// from before projects arrives here as well.
+func printAgentWithoutRoute(errout io.Writer, human bool) {
+	printAgentRefusal(errout, agentclient.Message(http.StatusNotFound, nil)+": "+agentclient.OlderAgentMessage, human, true)
+}
+
 type cliStyle struct{ color bool }
 type cliTone uint8
 

@@ -808,6 +808,26 @@ func (rt *routeRuntime) handleHistory(call routeCall) {
 	json.NewEncoder(w).Encode(out) //nolint:errcheck // This final HTTP response has no remaining error-reporting channel.
 }
 
+// handleEnvironmentHistory lists the operations that belong to no app.
+func (rt *routeRuntime) handleEnvironmentHistory(call routeCall) {
+	w := call.w
+	// Route matching drops a trailing slash, so "history/", the path of an app with an empty name, arrives here too.
+	if call.r.URL.Path != "history" {
+		writeError(w, 404, "not_found", "not found")
+		return
+	}
+	operations, err := rt.d.Store.EnvironmentHistory(call.r.Context())
+	if err != nil {
+		operationError(w, err)
+		return
+	}
+	out := make([]api.HistoryEntry, 0, len(operations))
+	for _, op := range operations {
+		out = append(out, historyEntry(op))
+	}
+	json.NewEncoder(w).Encode(out) //nolint:errcheck // This final HTTP response has no remaining error-reporting channel.
+}
+
 func (rt *routeRuntime) handleAudit(call routeCall) {
 	w, ctx := call.w, call.r.Context()
 	d := rt.d
