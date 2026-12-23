@@ -261,6 +261,9 @@ YML
 }
 
 write_env_checkout "$work/shop" "$shop_proj" "$acct_main" "shop.example.com" || die "write shop checkout"
+# shop's Cloudflare block holds only the image: connect finds the account and uses the default secret name.
+sed -i '/^    \(account_id\|api_token_secret\|dns\|tunnel\):/d' "$work/shop/.kedgr/kedgr.yml" || die "reduce shop to an image-only block"
+shop_before=$(sha256sum "$work/shop/.kedgr/kedgr.yml") || die "hash shop manifest"
 write_env_checkout "$work/blog" "$blog_proj" "$acct_main" "blog.blog.test" || die "write blog checkout"
 write_env_checkout "$work/api" "$api_proj" "$acct_second" "api.other.test" || die "write api checkout"
 write_env_checkout "$work/prot" "$prot_proj" "$acct_second" "prot.other.test" || die "write prot checkout"
@@ -308,6 +311,13 @@ z_api=$(jq -er --arg a "$acct_second" '.zones[] | select(.account_id == $a and .
 [ "$z_shop" != "$z_blog" ] || die "shop and blog zones must be distinct"
 
 cd "$empty_dir" || die "enter empty directory"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$shop_proj/prod" --config "$cfg" --dry-run --json 2>"$work/preview.err"); code=$?
+expect_code "preview of an image-only block succeeds" 0 "$code" "$out$(cat "$work/preview.err")"
+if jq -e --arg a "$acct_main" '.planned_action == "create" and .cloudflare_account.id == $a and .target_secret == "CLOUDFLARE_API_TOKEN"' <<<"$out" >/dev/null; then
+  pass "preview plans a new credential in the discovered account under the default secret"
+else
+  fail "image-only preview" "$out"
+fi
 for ctx in "$shop_proj/prod" "$blog_proj/prod" "$api_proj/staging"; do
   out=$("$CF_CLI_BIN" cloudflare connect --context "$ctx" --config "$cfg" --confirm "$ctx" --json 2>"$work/conn.err"); code=$?
   expect_code "connect $ctx succeeds" 0 "$code" "$out$(cat "$work/conn.err")"
@@ -321,6 +331,11 @@ done
 st_shop=$("$CF_CLI_BIN" cloudflare status --context "$shop_proj/prod" --config "$cfg" --json) || die "status shop"
 st_blog=$("$CF_CLI_BIN" cloudflare status --context "$blog_proj/prod" --config "$cfg" --json) || die "status blog"
 st_api=$("$CF_CLI_BIN" cloudflare status --context "$api_proj/staging" --config "$cfg" --json) || die "status api"
+if jq -e --arg a "$acct_main" '.secret_name == "CLOUDFLARE_API_TOKEN" and .current.account_id == $a' <<<"$st_shop" >/dev/null; then
+  pass "image-only shop holds its credential in the discovered account under the default secret"
+else
+  fail "image-only shop status" "$st_shop"
+fi
 id_shop=$(jq -er '.current.id' <<<"$st_shop") || die "shop child ID"
 id_blog=$(jq -er '.current.id' <<<"$st_blog") || die "blog child ID"
 id_api=$(jq -er '.current.id' <<<"$st_api") || die "api child ID"
@@ -373,6 +388,8 @@ if jq -e '[.[] | select(.Operation == "tokens_create" or .Operation == "tokens_d
 else
   fail "repeat connections mutated tokens" "$calls"
 fi
+shop_after=$(sha256sum "$work/shop/.kedgr/kedgr.yml") || die "rehash shop manifest"
+expect_eq "connect leaves the image-only manifest byte-identical" "$shop_before" "$shop_after"
 
 # 5. Apply ingress on a preexisting manual environment, record tunnel/DNS/connector/app
 #    identities, migrate to a managed credential, and verify all identities match.

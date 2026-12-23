@@ -234,16 +234,13 @@ else
   fail "negative checks produced provider mutations" "$calls"
 fi
 
-# 6. Remove account_id in fixture: verify that the preview finds the one account with the hostname's zone,
-#    unchanged source files, and zero child tokens created.
+# 6. An image-only Cloudflare block: the preview finds the one account with the hostname's zone, leaves the source
+#    files unchanged and creates no child token.
 cat <<YML >"$missing_dir/.kedgr/kedgr.yml"
 project: $PROJECT
 network: $NETWORK
 ingress:
   cloudflare:
-    api_token_secret: CF_TOKEN
-    dns: true
-    tunnel: $PROJECT-$ENVN-missing
     image: cloudflare/cloudflared:2026.11.0
 apps:
   web:
@@ -258,32 +255,40 @@ YML
 printf '{}\n' >"$missing_dir/.kedgr/kedgr.$ENVN.yml"
 before_missing=$(sha256sum "$missing_dir/.kedgr/kedgr.yml" "$missing_dir/.kedgr/kedgr.$ENVN.yml") || die "hash missing fixture"
 
-out=$("$CF_CLI_BIN" cloudflare connect --context "$PROJECT/$ENVN" --config "$profile_a" --manifest-dir "$missing_dir/.kedgr" --dry-run 2>&1); code=$?
-expect_code "preview without account_id succeeds" 0 "$code" "$out"
-expect_contains "preview names the discovered account" "$(grep '^Account ' <<<"$out")" "$acct_shop"
-after_missing=$(sha256sum "$missing_dir/.kedgr/kedgr.yml" "$missing_dir/.kedgr/kedgr.$ENVN.yml") || die "rehash missing fixture"
-expect_eq "preview without account_id leaves manifest files byte-identical" "$before_missing" "$after_missing"
-calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after the preview without account_id"
-if jq -e '[.[] | select(.Operation == "tokens_create" or .Operation == "tokens_delete")] | length == 0' <<<"$calls" >/dev/null; then
-  pass "preview without account_id issues no child token"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$PROJECT/$ENVN" --config "$profile_a" --manifest-dir "$missing_dir/.kedgr" --dry-run --json 2>"$work/missing.err"); code=$?
+expect_code "preview of an image-only block succeeds" 0 "$code" "$out$(cat "$work/missing.err")"
+if jq -e --arg a "$acct_shop" '.cloudflare_account.id == $a and .target_secret == "CLOUDFLARE_API_TOKEN"' <<<"$out" >/dev/null; then
+  pass "preview names the discovered account and the default secret"
 else
-  fail "preview without account_id issued a token" "$calls"
+  fail "image-only preview" "$out"
 fi
+after_missing=$(sha256sum "$missing_dir/.kedgr/kedgr.yml" "$missing_dir/.kedgr/kedgr.$ENVN.yml") || die "rehash missing fixture"
+expect_eq "preview of an image-only block leaves manifest files byte-identical" "$before_missing" "$after_missing"
 
-# 7. Name the account in the overlay, validate, and repeat the preview successfully.
+# 7. With DNS off no hostname narrows the accounts, so the preview asks for --account-id.
 cat <<YML >"$missing_dir/.kedgr/kedgr.$ENVN.yml"
 ingress:
   cloudflare:
-    account_id: $acct_shop
+    dns: false
 YML
-out=$("$CF_CLI_BIN" config validate --context "$PROJECT/$ENVN" --config "$profile_a" --manifest-dir "$missing_dir/.kedgr" 2>&1); code=$?
-expect_code "ordinary validation succeeds with an explicit account" 0 "$code" "$out"
-out=$("$CF_CLI_BIN" cloudflare connect --context "$PROJECT/$ENVN" --config "$profile_a" --manifest-dir "$missing_dir/.kedgr" --dry-run --json 2>"$work/fixed.err"); code=$?
-expect_code "preview succeeds with an explicit account" 0 "$code" "$out$(cat "$work/fixed.err")"
+before_missing=$(sha256sum "$missing_dir/.kedgr/kedgr.yml" "$missing_dir/.kedgr/kedgr.$ENVN.yml") || die "hash ambiguous fixture"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$PROJECT/$ENVN" --config "$profile_a" --manifest-dir "$missing_dir/.kedgr" --dry-run --json 2>&1); code=$?
+expect_code "two eligible accounts are refused" 1 "$code" "$out"
+expect_contains "two eligible accounts ask for --account-id" "$out" "multiple Cloudflare accounts are eligible ($acct_del, $acct_shop): specify --account-id"
+out=$("$CF_CLI_BIN" cloudflare connect --context "$PROJECT/$ENVN" --config "$profile_a" --manifest-dir "$missing_dir/.kedgr" --account-id "$acct_shop" --dry-run --json 2>"$work/fixed.err"); code=$?
+expect_code "preview succeeds with --account-id" 0 "$code" "$out$(cat "$work/fixed.err")"
 if jq -e --arg a "$acct_shop" '.cloudflare_account.id == $a and .hostnames == ["app.example.com"]' <<<"$out" >/dev/null; then
-  pass "edited fixture resolves account and policy normally"
+  pass "--account-id selects the account"
 else
-  fail "edited fixture preview" "$out"
+  fail "preview with --account-id" "$out"
+fi
+after_missing=$(sha256sum "$missing_dir/.kedgr/kedgr.yml" "$missing_dir/.kedgr/kedgr.$ENVN.yml") || die "rehash ambiguous fixture"
+expect_eq "account selection leaves manifest files byte-identical" "$before_missing" "$after_missing"
+calls=$(curl_local -f "http://$addr/_fake/calls") || die "read calls after the previews without account_id"
+if jq -e '[.[] | select(.Operation == "tokens_create" or .Operation == "tokens_delete")] | length == 0' <<<"$calls" >/dev/null; then
+  pass "previews without account_id issue no child token"
+else
+  fail "previews without account_id issued a token" "$calls"
 fi
 
 # 8. Remove checkout entirely and run remote environment status.
