@@ -2,7 +2,8 @@
 # 105-placement runs one environment across three servers joined in one Swarm: s1 runs the agent (which labels its own
 # node kedgr.server=s1), s2 is labelled kedgr.server=db, and s3 is labelled kedgr.server=api and tier=api. A stateful
 # Postgres Compose app runs on db, a replicated image app runs on tier=api, and an image app with a named volume runs on
-# api (with Kedgr creating the volume labelled through the node). Volume backups of both data apps upload to fakes3, and
+# api (with Kedgr creating the volume labelled through the node). While db is drained, a deploy and a restart of Postgres
+# are refused and its container keeps running. Volume backups of both data apps upload to fakes3, and
 # restoring Postgres's backup lands on db with the seeded row intact. An unsatisfiable label placement, a data-moving
 # placement change, and kedgr migrate are each refused with their exact diagnostics and leave services, releases and
 # volumes unchanged. Managed ingress connector placement is then exercised with fakecloudflare and fakecloudflared:
@@ -296,6 +297,30 @@ expect_code "seed table t in pg through exec" 0 "$code" "$out"
 out=$(cli exec pg -- psql -U postgres -tAc 'select x from t' </dev/null 2>&1); code=$?
 expect_code "read row back from pg" 0 "$code" "$out"
 if grep -Fxq 42 <<<"$out"; then pass "pg holds row 42"; else fail "pg holds row 42" "$out"; fi
+
+# Step 4b: while db is drained, Docker lets no container join the environment's network there, so a deploy and a restart of
+# pg are refused before they touch its container, which keeps running. kedgr server drain refuses a server that holds an
+# app's data, so Docker drains it here. Once db is active again the deploy succeeds.
+pg_running() { complete_listing inside "$s2" docker ps -q --no-trunc --filter "label=com.docker.compose.project=$pg_project"; }
+pg_before=$(pg_running) || die "cannot list s2 containers"
+[[ "$pg_before" =~ ^[0-9a-f]{64}$ ]] || die "want one pg container on s2, got '$pg_before'"
+inside "$s1" docker node update --availability drain "$node2" >/dev/null </dev/null || die "cannot drain db"
+for attempt in "deploy pg --manifest-dir $mdir" "deploy pg --dry-run --manifest-dir $mdir" "restart pg"; do
+  # shellcheck disable=SC2086 # the words of the command; the manifest directory has no space.
+  out=$(cli $attempt </dev/null 2>&1); code=$?
+  what=${attempt% --manifest-dir*}
+  expect_code "$what is refused while db is drained" 1 "$code" "$out"
+  if grep -Fq "server db is drained, and Docker lets no container join the environment's network there; activate it with kedgr server activate db" <<<"$out"; then
+    pass "$what says db is drained"
+  else
+    fail "$what says db is drained" "$out"
+  fi
+done
+pg_after=$(pg_running) || die "cannot list s2 containers"
+expect_eq "pg's container is unchanged and running" "$pg_before" "$pg_after"
+inside "$s1" docker node update --availability active "$node2" >/dev/null </dev/null || die "cannot reactivate db"
+out=$(cli deploy pg --manifest-dir "$mdir" </dev/null 2>&1); code=$?
+expect_code "deploy pg once db is active again" 0 "$code" "$out"
 
 # Step 5: deploy web (2 replicas on tier=api). Every running replica runs on api and is healthy.
 out=$(cli deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?

@@ -23,6 +23,12 @@ func TestPlacementReasonOperands(t *testing.T) {
 			{"behind", ServerBehind, ServerNodeBehind, func(s string) string {
 				return "server " + s + " runs an older kedgr node that cannot run Compose; upgrade it with kedgr setup"
 			}},
+			{"drained", ServerDrained, ServerNodeDrained, func(s string) string {
+				return "server " + s + " is drained, and Docker lets no container join the environment's network there; activate it with kedgr server activate " + s
+			}},
+			{"paused", ServerPaused, ServerNodePaused, func(s string) string {
+				return "server " + s + " is paused, and Docker lets no container join the environment's network there. Kedgr does not pause servers, so set it active again with Docker on a manager"
+			}},
 			{"adoption health unknown", AdoptionHealthUnknown, AdoptHealthUnknown, func(s string) string {
 				return "cannot tell whether the service is healthy on server " + s + ": it has no health check of its own; add one to the service"
 			}},

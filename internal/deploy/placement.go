@@ -191,15 +191,87 @@ func (c *Controller) checkPlacement(ctx context.Context, m manifest.Manifest, ap
 }
 
 // checkCommandPlacement checks that app's commands with no role, such as a schema revert's, have a Host where the
-// app's own placement in m says.
+// app's own placement in m says, and can join the environment's network there.
 func (c *Controller) checkCommandPlacement(ctx context.Context, m manifest.Manifest, app string) error {
 	if c.hosts() == nil {
 		return nil
 	}
 	return c.withView(ctx, func(pc placementView) error {
-		_, _, err := pc.roleHost(ctx, app, "", m.RoleWhere(app, ""))
-		return err
+		_, server, err := pc.roleHost(ctx, app, "", m.RoleWhere(app, ""))
+		if err != nil {
+			return err
+		}
+		return pc.canAttach(server)
 	})
+}
+
+// canAttach refuses a container on the environment's network on server while Swarm has its node drained or paused: Docker
+// then attaches no container of its own to an overlay. A server the view does not list is not refused.
+func (pc placementView) canAttach(server string) error {
+	switch pc.node[server].Availability {
+	case "drain":
+		return reason.ServerDrained(server)
+	case "pause":
+		return reason.ServerPaused(server)
+	}
+	return nil
+}
+
+// canAttach is the view's canAttach for work under ctx. A node list that cannot be read refuses nothing.
+func (c *Controller) canAttach(ctx context.Context, server string) (refusal error) {
+	//nolint:errcheck // Docker's own refusal is the fallback when the list cannot be read.
+	_ = c.withView(ctx, func(pc placementView) error {
+		refusal = pc.canAttach(server)
+		return nil
+	})
+	return refusal
+}
+
+// checkOneOffs refuses a deploy of an image app with a command that could not join the environment's network on the
+// server it runs on, before the deploy changes anything: the app's command hooks and migrations, and the command of
+// its backup hooks. A command whose server cannot be told is left to checkPlacement or to the hook.
+func (c *Controller) checkOneOffs(ctx context.Context, m manifest.Manifest, app string) error {
+	check := func(m manifest.Manifest, app, role string) error {
+		if _, server, err := c.roleHost(ctx, m, app, role); err == nil {
+			return c.canAttach(ctx, server)
+		}
+		return nil
+	}
+	if appCommands(m.Apps[app]) {
+		if err := check(m, app, ""); err != nil {
+			return err
+		}
+	}
+	hooks := m.Apps[app].Hooks
+	for i, h := range slices.Concat(hooks.PreDeploy, hooks.PostDeploy) {
+		b := m.Backups[h.Backup]
+		if len(b.Command) == 0 {
+			continue
+		}
+		// As runBackupHook: only a post-deploy backup of the app itself runs from this deploy's release, any other from the
+		// applied one. An app that is not deployed has no kind here, and its backup is skipped.
+		target := m
+		if i < len(hooks.PreDeploy) || b.App != app {
+			var err error
+			if target, _, err = c.appliedCompose(ctx, b.App); err != nil {
+				continue
+			}
+		}
+		a := target.Apps[b.App]
+		if a.Kind != "image" {
+			continue
+		}
+		role := b.Role
+		if role == "" && len(a.Roles) == 1 {
+			for name := range a.Roles {
+				role = name
+			}
+		}
+		if err := check(target, b.App, role); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Controller) checkPlacementIn(ctx context.Context, pc placementView, m manifest.Manifest, apps []string, commands bool) error {

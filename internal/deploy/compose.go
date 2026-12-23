@@ -910,6 +910,18 @@ func (c *Controller) composePlanIn(ctx context.Context, dir string, actor Actor,
 	if err := checkComposeHostnames(app, cfg, req.Manifest.NetworkName(c.Environment)); err != nil {
 		return composeChecked{}, err
 	}
+	check = "placement"
+	if !adopt && !req.drift {
+		for name, svc := range cfg.Services {
+			if services != nil && !slices.Contains(services, name) || !cfg.joins(svc, req.Manifest.NetworkName(c.Environment)) {
+				continue
+			}
+			if err := c.canAttach(ctx, composeTargetServer(site.server, c.hosts())); err != nil {
+				return composeChecked{}, err
+			}
+			break
+		}
+	}
 	check = "compose name reservation"
 	names, err := composeConfigNames(project, cfg, false)
 	if err != nil {
@@ -1156,8 +1168,9 @@ func (c *Controller) planComposeOperation(ctx context.Context, req Request, m ma
 }
 
 // composeOperationSite is the site a restart of a Compose app runs on, after the checks its plan and its operation
-// share: the request, Compose, the app's server and what that server's node can run (composeOn), and the project's
-// deployed files. A dry run and the restart therefore refuse with the same text (4d review F9).
+// share: the request, Compose, the app's server and what that server's node can run (composeOn), the project's deployed
+// files, and whether its containers can join the environment's network again. A dry run and the restart therefore refuse
+// with the same text (4d review F9).
 func (c *Controller) composeOperationSite(ctx context.Context, req Request, m manifest.Manifest) (composeSite, error) {
 	if req.Kind == "scale" {
 		return composeSite{}, errScaleCompose
@@ -1175,7 +1188,23 @@ func (c *Controller) composeOperationSite(ctx context.Context, req Request, m ma
 	if _, err := os.Stat(c.composeDir(m.ComposeProject(c.Environment, req.App))); err != nil {
 		return composeSite{}, errComposeNoFiles
 	}
+	if err := c.canAttach(ctx, composeTargetServer(site.server, c.hosts())); err != nil && c.composeAttached(ctx, m, req.App) {
+		return composeSite{}, err
+	}
 	return site, nil
+}
+
+// composeAttached reports whether a container a restart of app starts again is on the environment's network. It reports
+// none after a failed read, which refuses no restart.
+func (c *Controller) composeAttached(ctx context.Context, m manifest.Manifest, app string) bool {
+	network, err := c.engine().InspectNetwork(ctx, m.NetworkName(c.Environment))
+	if err != nil || network.ID == "" {
+		return false
+	}
+	containers, err := c.AppComposeContainers(ctx, m, app)
+	return err == nil && slices.ContainsFunc(containers, func(ctr engine.ComposeContainer) bool {
+		return !ctr.OneOff && slices.Contains(ctr.Networks, network.ID)
+	})
 }
 
 // runComposeRestart restarts the containers of a deployed Compose app. It recreates nothing.

@@ -65,6 +65,12 @@ func TestEveryBackupRefusalMapsToBackupCategory(t *testing.T) {
 	if pr, ok := PublicReason(namedSrv); !ok || pr.Code() != reason.ServerUnreachable {
 		t.Fatalf("PublicReason(archiverRefusal server) = (%+v, %v)", pr, ok)
 	}
+	// A command backup or restore on a drained or paused server keeps the text that says so.
+	for _, r := range []reason.Reason{reason.ServerDrained("b"), reason.ServerPaused("b")} {
+		if pr, ok := PublicReason(r); !ok || pr != r {
+			t.Fatalf("PublicReason(%q) = (%+v, %v)", r.Text(), pr, ok)
+		}
+	}
 	if pr, ok := PublicReason(&engine.ServerError{Server: "bad server", Fault: engine.ServerUnreachable}); ok {
 		t.Fatalf("PublicReason accepted invalid server name: %+v", pr)
 	}

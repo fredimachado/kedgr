@@ -546,6 +546,8 @@ const (
 	ServerNodeUnsupported         Code = "server.unsupported"
 	ServerNodeUnregistered        Code = "server.unregistered"
 	ServerNodeBehind              Code = "server.behind"
+	ServerNodeDrained             Code = "server.drained"
+	ServerNodePaused              Code = "server.paused"
 	ServerArchUnknownCode         Code = "server.arch_unknown"
 	ServerArchMismatchCode        Code = "server.arch_mismatch"
 	PlacementServerNotJoined      Code = "placement.server_not_joined"
@@ -1177,6 +1179,8 @@ var parameterisedByCode = map[Code]paramSpec{
 	ServerNodeUnsupported:         {kind: actionable},
 	ServerNodeUnregistered:        {kind: actionable},
 	ServerNodeBehind:              {kind: actionable, allowsAdvice: true},
+	ServerNodeDrained:             {kind: actionable, allowsAdvice: true},
+	ServerNodePaused:              {kind: actionable, allowsAdvice: true},
 	ServerArchUnknownCode:         {kind: actionable},
 	ServerArchMismatchCode:        {kind: actionable},
 	PlacementServerNotJoined:      {kind: actionable},
