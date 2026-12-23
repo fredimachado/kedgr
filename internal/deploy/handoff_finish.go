@@ -144,9 +144,10 @@ var (
 	errAppRunning   = reason.Fixed(reason.HandoffAppRunning)
 )
 
-// HandoffAppReset takes back the done mark of an app on an arrived target before its seal, when its workload no longer
-// runs: the move can then start it again (plan-39 R5-2). An app that runs is refused, so a reset never undoes a start
-// that holds. So is an app that may still run: an image app with no binding needs proof that no service of it exists.
+// HandoffAppReset takes back the done mark of an app on an arrived target before its seal, when its workload is
+// proven gone: the move can then start it again (plan-39 R5-2). An app that runs is refused, so a reset never undoes a
+// start that holds. So is an app that is there but not ready, or that could not be read: an image app with no binding needs
+// proof that no service of it exists.
 func (c *Controller) HandoffAppReset(ctx context.Context, actor state.Actor, attempt, app string) error {
 	host, err := c.soleHost(ctx)
 	if err != nil {
@@ -170,13 +171,13 @@ func (c *Controller) HandoffAppReset(ctx context.Context, actor state.Actor, att
 	err = c.workloads(ctx, host, apps[i], true)
 	if errors.Is(err, errImageUnbound) {
 		err = observation.Fold(c.observeUnboundImageServices(ctx, app),
-			func(struct{}) error { return errImageUnsettled },
+			func(struct{}) error { return errUnsettled },
 			func() error { return errNotRunning },
-			func(string) error { return errImageUnsettled },
+			func(string) error { return errUnsettled },
 		)
 	}
 	switch {
-	case err == nil, errors.Is(err, errImageUnsettled):
+	case err == nil, errors.Is(err, errUnsettled):
 		return api.NewError(409, "conflict", errAppRunning.Text(), nil)
 	case !errors.Is(err, errNotRunning):
 		return err
@@ -199,7 +200,7 @@ func (c *Controller) verifyAppDone(ctx context.Context, host Host, a state.Hando
 	if rel, err := c.Store.Applied(ctx, a.Name); err != nil || rel.Digest != a.Digest {
 		return refused
 	}
-	if err := c.workloads(ctx, host, a, false); errors.Is(err, errNotRunning) {
+	if err := c.workloads(ctx, host, a, false); errors.Is(err, errNotRunning) || errors.Is(err, errUnsettled) {
 		return refused
 	} else if err != nil {
 		return err
@@ -288,7 +289,7 @@ func (c *Controller) confirmRunning(ctx context.Context, host Host, a state.Hand
 	if rel, err := c.Store.Applied(ctx, a.Name); err != nil || rel.Digest != a.Digest {
 		return refused
 	}
-	if err := c.workloads(ctx, host, a, true); errors.Is(err, errNotRunning) || errors.Is(err, errImageUnsettled) || errors.Is(err, errImageUnbound) {
+	if err := c.workloads(ctx, host, a, true); errors.Is(err, errNotRunning) || errors.Is(err, errUnsettled) || errors.Is(err, errImageUnbound) {
 		return refused
 	} else if err != nil {
 		return err
@@ -311,7 +312,7 @@ func (c *Controller) VerifyWorkloads(ctx context.Context, a state.HandoffApp) er
 	if err != nil {
 		return err
 	}
-	if err := c.workloads(ctx, host, a, true); errors.Is(err, errImageUnsettled) || errors.Is(err, errImageUnbound) {
+	if err := c.workloads(ctx, host, a, true); errors.Is(err, errUnsettled) || errors.Is(err, errImageUnbound) {
 		return errNotRunning
 	} else {
 		return err
@@ -343,8 +344,9 @@ func (c *Controller) workloads(ctx context.Context, host Host, a state.HandoffAp
 	return c.imageWorkloads(ctx, a.Name, app)
 }
 
-// errImageUnsettled keeps unconfirmed or running image workloads ineligible for a lost-workload reset.
-var errImageUnsettled = errors.New("image workload is unsettled")
+// errUnsettled is a workload that does not count as running but is not proven gone either: it is there and not ready, or it
+// could not be read. Only a reset tells it from errNotRunning.
+var errUnsettled = errors.New("workload is unsettled")
 
 // errImageUnbound is an image app with no recorded binding. It does not count as running, but nothing says its workload is
 // gone either.
@@ -396,7 +398,7 @@ func (c *Controller) imageWorkloads(ctx context.Context, name string, app manife
 		running = running || observation.presence == presenceRunning
 	}
 	if unsettled || (missing && running) {
-		return errImageUnsettled
+		return errUnsettled
 	}
 	if missing {
 		return errNotRunning
@@ -431,6 +433,10 @@ func (c *Controller) observeUnboundImageServices(ctx context.Context, name strin
 // composeWorkloads checks the containers of a Compose project's pinned services as they are now, and with ready that
 // they are ready: compose ps must show exactly the containers counted against each pin, and each must be ready. With
 // no pin there is nothing a move started, so nothing to check. h is the move's Host, the agent's server's (soleHost).
+//
+// errNotRunning says the app is gone: a complete read shows fewer containers for one pinned service than its scale, counting
+// each that may still run or that finished with exit code 0. The other services may run: up creates only what is missing.
+// Every other app that is not as it should be is errUnsettled.
 func (c *Controller) composeWorkloads(ctx context.Context, h Host, project string, pins map[string]string, ready bool) error {
 	if len(pins) == 0 {
 		return nil
@@ -443,52 +449,50 @@ func (c *Controller) composeWorkloads(ctx context.Context, h Host, project strin
 	}
 	out, _, err := c.Compose.Run(ctx, engine.ComposeRun{Project: project, Dir: c.composeDir(project), Command: engine.ComposeConfig{}})
 	if err != nil {
-		return errNotRunning
+		return errUnsettled
 	}
 	var cfg composeConfigFile
 	if json.Unmarshal(out, &cfg) != nil || len(cfg.Services) == 0 {
-		return errNotRunning
+		return errUnsettled
 	}
 	containers, err := ce.ComposeContainers(ctx, project)
 	if err != nil {
-		return errNotRunning
+		return errUnsettled
 	}
 	names := sortedKeys(pins)
+	onPins := true
 	counted := make(map[string][]string, len(names)) // the containers of each pinned service checked against its pin
 	for _, name := range names {
 		svc, configured := cfg.Services[name]
 		if !configured {
-			return errNotRunning
+			return errUnsettled
 		}
 		img, err := h.InspectImage(ctx, pins[name])
-		if err != nil || img.ID == "" {
-			return errNotRunning
-		}
-		count := 0
+		onPins = onPins && err == nil && img.ID != ""
 		for _, ct := range containers {
 			if ct.Service != name || ct.OneOff {
 				continue
 			}
-			if ct.ImageID != img.ID {
-				return errNotRunning
-			}
-			count++
+			onPins = onPins && ct.ImageID == img.ID
 			counted[name] = append(counted[name], ct.ID)
 		}
-		if count < svc.scale() {
+		if len(counted[name]) < svc.scale() {
 			return errNotRunning
 		}
 	}
 	if !ready {
-		return nil
+		if onPins {
+			return nil
+		}
+		return errUnsettled
 	}
 	ps, _, err := c.Compose.Run(ctx, engine.ComposeRun{Project: project, Dir: c.composeDir(project), Command: engine.ComposePS{}})
 	if err != nil {
-		return errNotRunning
+		return errUnsettled
 	}
 	services, err := parseComposePS(ps)
 	if err != nil {
-		return errNotRunning
+		return errUnsettled
 	}
 	for name := range services {
 		if !slices.Contains(names, name) {
@@ -506,12 +510,25 @@ func (c *Controller) composeWorkloads(ctx context.Context, h Host, project strin
 		ids := slices.Clone(counted[name])
 		slices.Sort(ids)
 		if !slices.Equal(shown, ids) {
-			return errNotRunning
+			return errUnsettled
 		}
 	}
 	// A restart counts only from now: this is a read of what runs, not of a deploy that just started it.
-	if ready, _, failure := composeVerdict(c.observeCompose(ctx, h, services, time.Now())); !ready || !failure.IsZero() {
-		return errNotRunning
+	observed := c.observeCompose(ctx, h, services, time.Now())
+	for _, name := range names {
+		there := 0
+		for _, o := range observed[name] {
+			r := o.replica
+			if !idle(r.State) || r.FinishedOneShot() || r.State == "exited" && r.ExitCode == nil {
+				there++
+			}
+		}
+		if there < cfg.Services[name].scale() {
+			return errNotRunning
+		}
+	}
+	if ready, _, failure := composeVerdict(observed); !onPins || !ready || !failure.IsZero() {
+		return errUnsettled
 	}
 	return nil
 }

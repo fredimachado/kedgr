@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -558,7 +560,7 @@ func TestConfirmRunningAppWithoutRollback(t *testing.T) {
 
 // A reset takes back the done mark of an arrived target's app only when its workload is lost: it is refused while the app
 // runs, and once the workload is gone it succeeds. The start that marked it done is then no longer its restart (plan-39
-// R5-2).
+// R5-2), and the retry of the move starts the app again.
 func TestResetLostDoneWorkload(t *testing.T) {
 	f := newStartFixture(t, false)
 	f.docker.local = map[string]bool{dbPin: true, workerPin: true}
@@ -576,10 +578,14 @@ func TestResetLostDoneWorkload(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantConflict(t, "reset a running app", reset(), errAppRunning.Text())
-	f.docker.containers = nil
-	f.runner.mu.Lock()
-	f.runner.ps = []string{""}
-	f.runner.mu.Unlock()
+	started := f.docker.containers
+	lose := func() {
+		f.docker.containers = nil
+		f.runner.mu.Lock()
+		f.runner.ps = []string{""}
+		f.runner.mu.Unlock()
+	}
+	lose()
 	if err := reset(); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
@@ -590,6 +596,156 @@ func TestResetLostDoneWorkload(t *testing.T) {
 	wantConflict(t, "done with the start before the reset", f.done(op.ID), errDoneOperation.Text())
 	if running, reconcile := f.ctrl.HandoffProgress(context.Background(), f.sole(), f.recordedApp()); !running || reconcile != "" {
 		t.Fatalf("after the reset: running %t, reconcile %q, want the old start not offered", running, reconcile)
+	}
+
+	// The retry finds no container, so it starts the app, and only up brings the containers back.
+	lose()
+	if running, reconcile := f.ctrl.HandoffProgress(context.Background(), f.sole(), f.recordedApp()); running || reconcile != "" {
+		t.Fatalf("before the retry: running %t, reconcile %q, want neither", running, reconcile)
+	}
+	f.runner.onUp = func(context.Context) { // the fake holds its lock
+		f.docker.containers, f.runner.ps = started, []string{psRunning + "\n" + psJobDone}
+	}
+	again, err := f.handoffStart(moveAttempt, f.ctrl.HandoffTarget(context.Background(), f.sole(), f.recordedApp()), "start-2")
+	if err != nil || again.State != "succeeded" {
+		t.Fatalf("start after the reset: %+v %v", again, err)
+	}
+	wantConflict(t, "done with the start before the reset, after the retry", f.done(op.ID), errDoneOperation.Text())
+	if err := f.done(again.ID); err != nil {
+		t.Fatalf("done with the retry's start: %v", err)
+	}
+	if got := f.recordedApp(); !got.Done || !got.Restarted {
+		t.Fatalf("app %+v, want it done and restarted", got)
+	}
+}
+
+// resetDocker is a start fixture's Docker whose container list and inspects a test can set.
+type resetDocker struct {
+	*startDocker
+	listErr    error
+	inspectErr error
+	live       map[string]engine.ContainerSnapshot
+}
+
+func (d *resetDocker) ComposeContainers(ctx context.Context, project string) ([]engine.ComposeContainer, error) {
+	if d.listErr != nil {
+		return nil, d.listErr
+	}
+	return d.startDocker.ComposeContainers(ctx, project)
+}
+
+func (d *resetDocker) InspectContainer(ctx context.Context, id string) (engine.ContainerSnapshot, error) {
+	if live, ok := d.live[id]; ok {
+		return live, d.inspectErr
+	}
+	return d.startDocker.InspectContainer(ctx, id)
+}
+
+// A reset takes back the done mark of a Compose app only when a pinned service is proven to have fewer containers than its
+// scale, counting each that may still run or that finished with exit code 0. An app that is there but not ready, or that
+// could not be read, is refused and keeps its mark (#806). None of them counts as running.
+func TestResetComposeAppOnlyWhenGone(t *testing.T) {
+	const gone, refused = true, false
+	unreadable := errors.New("Docker unavailable")
+	// database puts the container of the service database in state, as the list, ps and an inspect show it.
+	database := func(state, health string, exit int) func(*startFixture, *resetDocker) {
+		return func(f *startFixture, d *resetDocker) {
+			f.docker.containers[0].State = state
+			f.runner.ps = []string{fmt.Sprintf(`{"ID":"database","Service":"database","State":%q,"Health":%q,"ExitCode":%d}`, state, health, exit) + "\n" + psJobDone}
+			live := runningComposeSnapshot("database")
+			live.State, live.Health, live.ExitCode = state, health, &exit
+			live.Running = state == "running" || state == "restarting" || state == "paused"
+			d.live = map[string]engine.ContainerSnapshot{"database": live}
+		}
+	}
+	// removed keeps only the containers at the indexes in keep, with ps lines to match.
+	removed := func(keep ...int) func(*startFixture, *resetDocker) {
+		return func(f *startFixture, _ *resetDocker) {
+			lines := []string{psRunning, psJobDone}
+			var containers []engine.ComposeContainer
+			var ps []string
+			for _, i := range keep {
+				containers, ps = append(containers, f.docker.containers[i]), append(ps, lines[i])
+			}
+			f.docker.containers, f.runner.ps = containers, []string{strings.Join(ps, "\n")}
+		}
+	}
+	for name, tc := range map[string]struct {
+		change func(*startFixture, *resetDocker)
+		want   bool
+	}{
+		"unhealthy":  {database("running", "unhealthy", 0), refused},
+		"starting":   {database("running", "starting", 0), refused},
+		"restarting": {database("restarting", "", 1), refused},
+		"paused":     {database("paused", "", 0), refused},
+		"removing":   {database("removing", "", 0), refused},
+		"another image": {func(f *startFixture, _ *resetDocker) {
+			f.docker.containers[0].ImageID = "id-moved-tag"
+		}, refused},
+		"unreadable image": {func(f *startFixture, _ *resetDocker) { f.docker.local = map[string]bool{} }, refused},
+		"unreadable config": {func(f *startFixture, d *resetDocker) {
+			removed()(f, d)
+			f.runner.config = "{"
+		}, refused},
+		"unreadable list": {func(_ *startFixture, d *resetDocker) { d.listErr = unreadable }, refused},
+		"unreadable ps": {func(f *startFixture, d *resetDocker) {
+			database("exited", "", 1)(f, d)
+			f.runner.ps = []string{"{"}
+		}, refused},
+		"unreadable inspect": {func(_ *startFixture, d *resetDocker) {
+			d.live, d.inspectErr = map[string]engine.ContainerSnapshot{"database": {}}, unreadable
+		}, refused},
+		"unreadable exit code": {func(f *startFixture, d *resetDocker) {
+			database("exited", "", 1)(f, d)
+			f.runner.ps = []string{`{"ID":"database","Service":"database","State":"exited"}` + "\n" + psJobDone}
+			d.live, d.inspectErr = map[string]engine.ContainerSnapshot{"database": {}}, unreadable
+		}, refused},
+
+		"no container":        {removed(), gone},
+		"one service removed": {removed(0), gone},
+		"one removed, one on another image": {func(f *startFixture, d *resetDocker) {
+			removed(0)(f, d)
+			f.docker.containers[0].ImageID = "id-moved-tag"
+		}, gone},
+		"removed with its image": {func(f *startFixture, d *resetDocker) {
+			removed()(f, d)
+			f.docker.local = map[string]bool{}
+		}, gone},
+		"one replica of two": {func(f *startFixture, _ *resetDocker) {
+			f.runner.config = strings.Replace(startConfig, `"pull_policy":"always"`, `"scale":2`, 1)
+		}, gone},
+		"only a one-off container": {func(f *startFixture, _ *resetDocker) { f.docker.containers[0].OneOff = true }, gone},
+		"exited with 1":            {database("exited", "", 1), gone},
+		"created":                  {database("created", "", 0), gone},
+		"dead":                     {database("dead", "", 0), gone},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newStartFixture(t, false)
+			d := &resetDocker{startDocker: f.docker}
+			f.ctrl.Engine, f.ctrl.Hosts = soleNode(d), hostOf(d)
+			f.recordMove(state.HandoffArrived, state.HandoffTarget)
+			f.runningOnPins()
+			if err := f.done(""); err != nil {
+				t.Fatal(err)
+			}
+			tc.change(f, d)
+			if err := f.ctrl.VerifyWorkloads(ctx, startedDB); !errors.Is(err, errNotRunning) {
+				t.Errorf("verify: %v, want %q", err, errNotRunning)
+			}
+			_, err := f.ctrl.SealHandoff(ctx, moveAttempt)
+			wantConflict(t, "seal", err, errNotRunning.Text())
+			err = f.ctrl.HandoffAppReset(ctx, state.Actor{ID: "admin"}, moveAttempt, "db")
+			if tc.want == gone && err != nil {
+				t.Errorf("reset: %v, want the mark taken back", err)
+			}
+			if tc.want == refused {
+				wantConflict(t, "reset", err, errAppRunning.Text())
+			}
+			if done := f.recordedApp().Done; done == tc.want {
+				t.Errorf("done %t after the reset", done)
+			}
+		})
 	}
 }
 
@@ -852,6 +1008,17 @@ func TestRemovedImageServiceStartsAgain(t *testing.T) {
 	f.removeServices("api")
 	if err := f.ctrl.HandoffAppReset(ctx, state.Actor{ID: "admin"}, moveAttempt, "api"); err != nil {
 		t.Fatalf("reset with the service removed: %v", err)
+	}
+	apps, err := f.store.HandoffApps(ctx)
+	if err != nil || len(apps) != 1 {
+		t.Fatalf("recorded apps %+v %v", apps, err)
+	}
+	host, err := f.ctrl.SoleHost(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if running, reconcile := f.ctrl.HandoffProgress(ctx, host, apps[0]); running || reconcile != "" {
+		t.Fatalf("before the retry: running %t, reconcile %q, want neither", running, reconcile)
 	}
 	op, err := f.ctrl.HandoffStart(ctx, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{RequestID: "start-again", App: "api", TargetRelease: rel.ID}}, moveAttempt)
 	if err != nil {
