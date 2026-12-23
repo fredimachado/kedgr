@@ -4486,6 +4486,29 @@ What the run does depends on the copy the new server holds:
 
 **If the old server comes back** after the new server finished the move alone, its stopped copy still waits for the new server's seal, and `--cleanup` refuses it until it has one. Point the entry back at the old server with `context add` and its old URL, and run `migrate` with the same `--host` (or `--server`) and `--listen` you used for the move. It delivers the seal the new server stored, without starting anything, and points the entry at the new server again. Deliver the seal before you start another move from the new server: that move discards the stored seal, and an old server still waiting for it keeps its stopped copy, which `--cleanup` refuses and you must remove by hand. Then run `migrate --cleanup` against the old server.
 
+**If the new server is lost for good after the retire**, the old server cannot take the environment back. It still holds the stopped copy and the volumes, but no Kedgr command starts them again:
+
+- `migrate` goes only to the server the move recorded. Another one is refused with `the environment moved to <address>: select that server to finish the move`. A replacement at the same address is refused with `the selected server does not hold this move's copy`.
+- `migrate --abort` is refused with `the environment already moved to <address>: run kedgr migrate again to finish`.
+- The old server refuses deploys, volume backups and state snapshots, and `kedgr setup --remove` refuses the copy.
+- `migrate --cleanup` refuses the copy while the old server has no record that the move finished. **Once it has that record, cleanup works, even with the new server gone, and removes the volumes the move copied. Do not run it before you have your data back.**
+
+The way back is to [rebuild the environment](#step-15-rebuild-a-server) from object storage, on a server that does not hold it yet. The old server does not qualify: `state-restore` refuses a state directory that is not empty. Use the newest state snapshot:
+
+- **The move had not finished.** The newest snapshot and volume backups are from before the move, because neither server makes one while a move is under way. The snapshot knows nothing of the move, so the rebuilt agent accepts deploys.
+- **The move had finished.** The new server's own snapshots and backups are in the same bucket, if any ran before it was lost. A rebuilt agent accepts deploys from one of those too.
+
+What changed after the last backup is not in it. The old server's volumes hold the data as it was when the move stopped the apps, but `kedgr restore` reads only backups in object storage. To use those volumes, copy the data off the old server yourself, as root, with Docker. If the move had not finished, you also remove that copy by hand once you no longer need it.
+
+So before you start a move, take a state snapshot and a backup of each volume you cannot lose, check that each one succeeded, and check that you have the saved key and the storage credentials:
+
+```bash
+kedgr state-backup -e prod
+kedgr backup run main-db -e prod
+```
+
+Without a state snapshot there is nothing to rebuild from. You would set the environment up as a new one, enter its secrets again and deploy each app again.
+
 Do not restore either server from a VM snapshot taken while a move was under way.
 
 **The next deploy** of a Compose app keeps its containers unchanged when the move started each service under its own image reference (either already tagged at that digest or tagged from the pulled digest when the tag was absent locally). Only a service that fell back to a pins override — because the local tag already pointed to another image, the repository differed, the reference could not be retagged, or the environment was moved before this release — shows drift until the next deploy recreates it once; for a stateful Compose app that deploy needs `--allow-recreate` from an admin, once.
