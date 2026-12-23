@@ -145,11 +145,12 @@ func canonicalJSON(b []byte) (json.RawMessage, error) {
 	return json.Marshal(v)
 }
 
-// A gatePlan is the plan of a change as the gate keeps it. shown has every secret value hidden, so two plans that differ only
-// in one look the same. decision is the SHA-256 of the same plan with nothing hidden and tells them apart. It can reveal a
-// short secret to someone who guesses, so it is only ever stored sealed.
+// A gatePlan is the plan of a change as the gate keeps it. shown and summary have every secret value hidden, so two plans that
+// differ only in one look the same. decision is the SHA-256 of the same plan with nothing hidden and tells them apart. It can
+// reveal a short secret to someone who guesses, so it is only ever stored sealed.
 type gatePlan struct {
 	shown    json.RawMessage
+	summary  string
 	decision [sha256.Size]byte
 }
 
@@ -157,25 +158,29 @@ type gatePlan struct {
 // run a short description of the action. When the route refuses the request, or cannot plan it, the refusal is returned as the
 // captured answer and no plan.
 func (g *approvalGate) plan(r *http.Request, actor deploy.Actor, rest []string, method, path string, body []byte) (gatePlan, *capture) {
-	if !supportsDryRun(rest, method) {
-		b, _ := json.Marshal(describe(rest, method)) //nolint:errcheck // The description contains only strings.
-		return gatePlan{shown: b, decision: sha256.Sum256(b)}, nil
-	}
+	dryRun := supportsDryRun(rest, method)
 	rec := newCapture()
-	rec.header.Set("Content-Type", "application/json")
-	g.serve(rec, asPlan(withBody(r, method, path, body)), actor, rest)
-	if rec.status() != http.StatusOK {
-		return gatePlan{}, rec
+	if dryRun {
+		rec.header.Set("Content-Type", "application/json")
+		g.serve(rec, asPlan(withBody(r, method, path, body)), actor, rest)
+		if rec.status() != http.StatusOK {
+			return gatePlan{}, rec
+		}
 	}
-	// A plan can repeat what the request holds, such as an exec command line, so a managed secret value is replaced before the
-	// plan is stored, compared or shown. When the secrets cannot be read nothing that might hold one is kept.
-	redact, ok := g.d.Redactor(r.Context())
+	// A plan or a summary can repeat what the request holds, such as an exec command line, so a managed secret value is replaced
+	// before either is stored, compared or shown. When the secrets cannot be read nothing that might hold one is kept.
+	managedRedact, ok := g.d.Redactor(r.Context())
 	if !ok {
 		return gatePlan{}, planUnavailable()
 	}
-	managedRedact := redact
 	tokens := regexp.MustCompile(g.c.ID().TokenExpression())
-	redact = func(s string) string { return managedRedact(tokens.ReplaceAllString(s, "[redacted]")) }
+	redact := func(s string) string { return managedRedact(tokens.ReplaceAllString(s, "[redacted]")) }
+	summary := summarize(rest, method, body, redact)
+	if !dryRun {
+		shown, _ := json.Marshal(describe(shownRest(rest, method, redact), method)) //nolint:errcheck // The description contains only strings.
+		unredacted, _ := json.Marshal(describe(rest, method))                       //nolint:errcheck // The description contains only strings.
+		return gatePlan{shown: shown, summary: summary, decision: sha256.Sum256(unredacted)}, nil
+	}
 	shown, err := redactApprovalPlan(rest, method, rec.body.Bytes(), redact)
 	if err != nil {
 		return gatePlan{}, planUnavailable()
@@ -184,7 +189,7 @@ func (g *approvalGate) plan(r *http.Request, actor deploy.Actor, rest []string, 
 	if err != nil {
 		return gatePlan{}, planUnavailable()
 	}
-	return gatePlan{shown: shown, decision: sha256.Sum256(unredacted)}, nil
+	return gatePlan{shown: shown, summary: summary, decision: sha256.Sum256(unredacted)}, nil
 }
 
 func planUnavailable() *capture {
@@ -446,7 +451,7 @@ func (g *approvalGate) hold(w http.ResponseWriter, r *http.Request, actor deploy
 	now := g.c.now().UTC().Truncate(time.Millisecond)
 	held, err := g.d.Store.CreateApproval(ctx, state.Approval{
 		ActorID: actor.ID, ActorName: actor.Name, Remote: actor.Remote, Method: r.Method, Path: r.URL.Path,
-		Summary: summarize(rest, r.Method, body), Plan: plan.shown, Decision: plan.decision[:], Created: now, Expires: now.Add(g.c.approvalTTL()),
+		Summary: plan.summary, Plan: plan.shown, Decision: plan.decision[:], Created: now, Expires: now.Add(g.c.approvalTTL()),
 	}, body)
 	switch {
 	case errors.Is(err, state.ErrTooManyApprovals):

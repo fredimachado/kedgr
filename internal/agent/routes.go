@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/jobs"
 	"kedgr/internal/logctx"
+	"kedgr/internal/manifest"
 	"kedgr/internal/metrics"
 	"kedgr/internal/session"
 	"kedgr/internal/state"
@@ -258,8 +260,29 @@ type summaryBody struct {
 	SecretCount                                              int
 }
 
-// summarize is the one line that says what a held request does. It carries no secret value.
-func summarize(rest []string, method string, body []byte) string {
+// shownRest is rest as a held change may show it, with redact applied to every parameter of the route. A route with
+// describeTarget looks its target up only when it runs, so a target that no manifest could declare is not shown at all.
+func shownRest(rest []string, method string, redact func(string) string) []string {
+	row := findEnvRoute(rest, method, true)
+	if row == nil {
+		return rest
+	}
+	shown := slices.Clone(rest)
+	for i, segment := range strings.Split(row.pattern, "/") {
+		switch {
+		case !strings.HasPrefix(segment, "{"):
+		case row.describeTarget && !manifest.ValidIdentifier(rest[i]):
+			shown[i] = "[invalid name]"
+		default:
+			shown[i] = redact(rest[i])
+		}
+	}
+	return shown
+}
+
+// summarize is the one line that says what a held request does. redact hides the secret values in every text the line takes
+// from the request, before the line cuts it: what is left of a cut value no longer matches.
+func summarize(rest []string, method string, body []byte, redact func(string) string) string {
 	row := findEnvRoute(rest, method, true)
 	if row == nil {
 		return "change"
@@ -300,7 +323,13 @@ func summarize(rest []string, method string, body []byte) string {
 		_ = json.Unmarshal(body, &r) //nolint:errcheck // The route validates the body; this decode only builds a summary.
 		b.SecretCount = len(r.Secrets)
 	}
-	return row.summary(row.kind, rest, b)
+	fields := reflect.ValueOf(&b).Elem()
+	for i := range fields.NumField() {
+		if field := fields.Field(i); field.Kind() == reflect.String {
+			field.SetString(redact(field.String()))
+		}
+	}
+	return row.summary(row.kind, shownRest(rest, method, redact), b)
 }
 
 func summarizeKind(kind string, _ []string, _ summaryBody) string {
