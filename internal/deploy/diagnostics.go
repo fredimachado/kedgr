@@ -15,6 +15,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
 	"kedgr/internal/reason"
 	"kedgr/internal/scope"
@@ -520,12 +521,27 @@ func (c *Controller) storeDiagnostics(ctx context.Context, opID string, d []Diag
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), diagnosticStoreTimeout)
 		defer cancel()
 		items := make([]json.RawMessage, 0, len(d))
+		unencodable := 0
 		for _, item := range d {
 			if b, err := json.Marshal(item); err == nil {
 				items = append(items, b)
+			} else {
+				unencodable++
 			}
 		}
-		_ = c.Store.PutDiagnostics(ctx, opID, items) //nolint:errcheck // Diagnostics are best effort and must not hide the rollout failure.
+		err := c.Store.PutDiagnostics(ctx, opID, items)
+		if err == nil && unencodable == 0 {
+			return
+		}
+		category := "state_write_failed"
+		switch {
+		case err == nil:
+			category = "encoding_failed"
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			category = "deadline_exceeded"
+		}
+		// The logger in ctx names the operation. The error's text stays out: it can hold a path.
+		logctx.From(ctx, c.Log).WarnContext(ctx, "diagnostics not stored", "error_category", category, "unencodable_items", unencodable)
 	}
 }
 
