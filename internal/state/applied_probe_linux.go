@@ -16,7 +16,16 @@ import (
 // away and was cleared, or a target copy still arriving, has none: neither runs anything here.
 func HasAppliedApps(ctx context.Context, stateDir string, id scope.ID) (bool, error) {
 	var applied bool
-	err := readHostedState(ctx, stateDir, id, func(tx *sql.Tx) error {
+	err := readPresentState(ctx, stateDir, id, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM applied WHERE environment = ?)`, id.Environment).Scan(&applied)
+	})
+	return applied, err
+}
+
+// readPresentState is readHostedState for what the environment runs here. It does not call read on a copy that moved away and
+// was cleared, or on a target copy still arriving: neither runs anything here.
+func readPresentState(ctx context.Context, stateDir string, id scope.ID, read func(*sql.Tx) error) error {
+	return readHostedState(ctx, stateDir, id, func(tx *sql.Tx) error {
 		h, ok, err := probeHandoffRow(ctx, tx, id.Environment)
 		if err != nil {
 			return err
@@ -24,9 +33,8 @@ func HasAppliedApps(ctx context.Context, stateDir string, id scope.ID) (bool, er
 		if ok && (h.Phase == HandoffCleared || h.Phase == HandoffParked && h.Side == HandoffTarget) {
 			return nil
 		}
-		return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM applied WHERE environment = ?)`, id.Environment).Scan(&applied)
+		return read(tx)
 	})
-	return applied, err
 }
 
 // readHostedState runs read in a read-only transaction on the state in stateDir, once its owner is id.

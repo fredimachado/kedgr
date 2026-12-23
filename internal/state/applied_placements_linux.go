@@ -38,14 +38,7 @@ func hasRetainedDataTable(ctx context.Context, tx *sql.Tx) (bool, error) {
 // owning Store. A copy that moved away and was cleared, or a target copy still arriving, has none.
 func AppliedPlacements(ctx context.Context, stateDir string, id scope.ID) (AppliedPlacementsReply, error) {
 	reply := AppliedPlacementsReply{Apps: []AppliedPlacement{}}
-	err := readHostedState(ctx, stateDir, id, func(tx *sql.Tx) error {
-		h, ok, err := probeHandoffRow(ctx, tx, id.Environment)
-		if err != nil {
-			return err
-		}
-		if ok && (h.Phase == HandoffCleared || h.Phase == HandoffParked && h.Side == HandoffTarget) {
-			return nil
-		}
+	err := readPresentState(ctx, stateDir, id, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT a.app, r.manifest FROM applied a JOIN releases r ON r.id = a.release_id WHERE a.environment = ? ORDER BY a.app`, id.Environment)
 		if err != nil {
 			return err
