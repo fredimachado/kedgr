@@ -75,7 +75,19 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		fmt.Fprintln(out, "Use kedgr help <command> for command help and kedgr docs for manifest keys.")
 		return 0
 	}
-	if !slices.Contains(builtinCommands, cmd) && !strings.HasPrefix(cmd, "-") {
+	if strings.HasPrefix(cmd, "-") {
+		// The name alone is shown: what is attached to it may be a secret.
+		name := cmd
+		if i := strings.IndexAny(name, "= \t\r\n"); i >= 0 {
+			name = name[:i]
+		}
+		example := "kedgr COMMAND " + terminalSafe(name)
+		if name == "--context" {
+			example = "kedgr ps --context PROJECT/ENVIRONMENT"
+		}
+		return refuseUsage(errout, terminalSafe(name)+" goes after the command: "+example, topLevelUsage(), false)
+	}
+	if !slices.Contains(builtinCommands, cmd) {
 		// An alias is expanded before any flag is checked. expandAlias returns no error only for an alias, so the expanded
 		// line starts with a built-in command and is not expanded again.
 		expanded, aliasDir, aliasSel, isAlias, err := expandAlias(cmd, args)
