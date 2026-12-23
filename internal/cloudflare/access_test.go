@@ -164,6 +164,41 @@ func TestAccessClientWireContracts(t *testing.T) {
 	if escaped.Load() != nil {
 		t.Fatalf("invalid item target reached HTTP: %s", escaped.Load())
 	}
+	onePolicy := []cloudflare.AccessPolicyLink{{ID: accessID, Precedence: 1}}
+	oneDestination := []cloudflare.AccessDestination{{Type: "public", URI: "a.example.com"}}
+	const policiesJSON = `,"policies":[{"id":"` + accessID + `","precedence":1}]`
+	const destinationsJSON = `,"destinations":[{"type":"public","uri":"a.example.com"}]`
+	for _, tc := range []struct {
+		name, old, new string
+		policies       []cloudflare.AccessPolicyLink
+		destinations   []cloudflare.AccessDestination
+		unsupported    []string
+	}{
+		{"populated lists", "", "", onePolicy, oneDestination, nil},
+		{"policies absent", policiesJSON, "", nil, oneDestination, []string{"policies"}},
+		{"policies null", policiesJSON, `,"policies":null`, nil, oneDestination, []string{"policies"}},
+		{"policies empty", policiesJSON, `,"policies":[]`, []cloudflare.AccessPolicyLink{}, oneDestination, nil},
+		{"destinations absent", destinationsJSON, "", onePolicy, nil, []string{"destinations"}},
+		{"destinations null", destinationsJSON, `,"destinations":null`, onePolicy, nil, []string{"destinations"}},
+		{"destinations empty", destinationsJSON, `,"destinations":[]`, onePolicy, []cloudflare.AccessDestination{}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(appJSON, tc.old) {
+				t.Fatalf("the application has no %s", tc.old)
+			}
+			c := accessServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"success":true,"result":%s}`, strings.Replace(appJSON, tc.old, tc.new, 1))
+			})
+			got, err := c.AccessApp(ctx, account, accessID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// DeepEqual tells a nil list from an empty one.
+			if !reflect.DeepEqual(got.Policies, tc.policies) || !reflect.DeepEqual(got.Destinations, tc.destinations) || !reflect.DeepEqual(got.Unsupported, tc.unsupported) {
+				t.Errorf("policies %#v, destinations %#v, unsupported %q", got.Policies, got.Destinations, got.Unsupported)
+			}
+		})
+	}
 }
 
 func TestAccessClientRequiresCompleteInventory(t *testing.T) {

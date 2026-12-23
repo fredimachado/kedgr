@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -56,8 +57,8 @@ var accessTestScope = scope.ID{Project: "demo", Environment: "lab"}
 // accessFixture is the lab environment of demo with managed ingress, an Access family policy and a protected application
 // and connector guard for each protected hostname, in a fake Cloudflare account the agent reaches in memory. The account
 // also holds an unmarked application of other.example.com, created first, which the environment does not manage.
-// accessRequests counts the agent's Access requests; block, when set, runs before each of them. incomplete, when
-// set, is a policy whose detail Cloudflare answers without its reusable flag.
+// accessRequests counts the agent's Access requests; block, when set, runs before each of them. edit, when set,
+// changes one of Cloudflare's successful answers.
 type accessFixture struct {
 	t              *testing.T
 	s              *state.Store
@@ -72,9 +73,14 @@ type accessFixture struct {
 	accessMu       sync.Mutex
 	accessPaths    []string
 	block          func(*http.Request) error
-	incomplete     string
+	edit           answerEdit
 	requests       int
 }
+
+// answerEdit changes one member of the answer to a GET of the path ending in path, as an incomplete Cloudflare answer
+// would. member is the member's path from the top of the answer, such as "result.policies", and value its new JSON, or
+// empty to leave the member out.
+type answerEdit struct{ path, member, value string }
 
 func newAccessFixture(t *testing.T, protected ...string) *accessFixture {
 	t.Helper()
@@ -132,27 +138,57 @@ func newAccessFixture(t *testing.T, protected ...string) *accessFixture {
 	return f
 }
 
-// answer drops the reusable flag from the detail of the incomplete policy, as an incomplete Cloudflare answer would.
+// answer applies the fixture's edit to the answer it names and leaves every other answer alone.
 func (f *accessFixture) answer(r *http.Request, body []byte) []byte {
-	if f.incomplete == "" || r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/access/policies/"+f.incomplete) {
+	if f.edit.path == "" || r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, f.edit.path) {
 		return body
 	}
-	var answer map[string]json.RawMessage
-	var result map[string]json.RawMessage
-	if json.Unmarshal(body, &answer) != nil || json.Unmarshal(answer["result"], &result) != nil || result["reusable"] == nil {
-		f.t.Errorf("policy detail %s", body)
-		return body
-	}
-	delete(result, "reusable")
-	var err error
-	if answer["result"], err = json.Marshal(result); err != nil {
-		f.t.Error(err)
-	}
-	out, err := json.Marshal(answer)
+	out, err := editMember(body, strings.Split(f.edit.member, "."), f.edit.value)
 	if err != nil {
-		f.t.Error(err)
+		f.t.Errorf("edit %+v of %s: %v", f.edit, body, err)
+		return body
 	}
 	return out
+}
+
+// editMember sets the member at path in the object raw to value, or removes it when value is empty. A member that is not
+// there is an error, because then the edit would test nothing.
+func editMember(raw json.RawMessage, path []string, value string) (json.RawMessage, error) {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return nil, err
+	}
+	member, ok := object[path[0]]
+	if !ok {
+		return nil, errors.New("no member " + path[0])
+	}
+	switch {
+	case len(path) > 1:
+		inner, err := editMember(member, path[1:], value)
+		if err != nil {
+			return nil, err
+		}
+		object[path[0]] = inner
+	case value == "":
+		delete(object, path[0])
+	default:
+		object[path[0]] = json.RawMessage(value)
+	}
+	return json.Marshal(object)
+}
+
+// withoutReusable leaves the reusable flag out of the family policy's detail.
+func (f *accessFixture) withoutReusable() answerEdit {
+	return answerEdit{path: "/access/policies/" + f.family.ID, member: "result.reusable"}
+}
+
+// appEdit changes a member of the detail of host's application, and configEdit one of the tunnel configuration's answer.
+func (f *accessFixture) appEdit(host, member, value string) answerEdit {
+	return answerEdit{"/access/apps/" + f.apps[host].ID, member, value}
+}
+
+func (f *accessFixture) configEdit(member, value string) answerEdit {
+	return answerEdit{"/cfd_tunnel/" + f.tunnel + "/configurations", member, value}
 }
 
 // locked runs fn under an operation's environment lock, as the deploy that records Access state does.
@@ -396,7 +432,7 @@ func TestDoctorAccessProtection(t *testing.T) {
 		{"Access API unavailable", func(f *accessFixture) {
 			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/access/apps", http.StatusInternalServerError)
 		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}, nil},
-		{"policy detail incomplete", func(f *accessFixture) { f.incomplete = f.family.ID }, api.Check{Name: "ingress_access", Detail: "incomplete Access policy detail"}, nil},
+		{"policy detail incomplete", func(f *accessFixture) { f.edit = f.withoutReusable() }, api.Check{Name: "ingress_access", Detail: "incomplete Access policy detail"}, nil},
 		{"tunnel configuration unavailable", func(f *accessFixture) {
 			f.cf.FailRequests("GET", "/accounts/"+accessTestAccount+"/cfd_tunnel/"+f.tunnel+"/configurations", http.StatusInternalServerError)
 		}, api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}, nil},
@@ -416,6 +452,49 @@ func TestDoctorAccessProtection(t *testing.T) {
 			}
 			if tc.check != nil {
 				tc.check(t, f)
+			}
+		})
+	}
+}
+
+// TestDoctorAccessIncompleteDetails leaves a list out of an otherwise successful Cloudflare answer. That proves nothing
+// about the hostname, so the check is unknown; the same list answered empty is a confirmed problem.
+func TestDoctorAccessIncompleteDetails(t *testing.T) {
+	const host = "api.example.com"
+	unknown := api.Check{Name: "ingress_access", Detail: "Cloudflare Access unavailable"}
+	critical := func(problem string) api.Check {
+		return api.Check{Name: "ingress_access", Critical: true, Detail: host + ": " + problem}
+	}
+	app := func(member, value string) func(*accessFixture) answerEdit {
+		return func(f *accessFixture) answerEdit { return f.appEdit(host, member, value) }
+	}
+	config := func(member, value string) func(*accessFixture) answerEdit {
+		return func(f *accessFixture) answerEdit { return f.configEdit(member, value) }
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*accessFixture) answerEdit
+		want api.Check
+	}{
+		{"policies absent", app("result.policies", ""), unknown},
+		{"policies null", app("result.policies", "null"), unknown},
+		{"policies empty", app("result.policies", "[]"), critical("Access policy not attached")},
+		{"destinations absent", app("result.destinations", ""), unknown},
+		{"destinations null", app("result.destinations", "null"), unknown},
+		{"destinations empty", app("result.destinations", "[]"), critical("Access application does not protect it")},
+		{"configuration result empty", config("result", "{}"), unknown},
+		{"config absent", config("result.config", ""), unknown},
+		{"config null", config("result.config", "null"), unknown},
+		{"ingress absent", config("result.config.ingress", ""), unknown},
+		{"ingress null", config("result.config.ingress", "null"), unknown},
+		{"ingress empty", config("result.config.ingress", "[]"), critical("no connector guard")},
+		{"rule without a guard", config("result.config.ingress", `[{"hostname":"`+host+`","service":"http://demo-lab-web:8080"},{"service":"http_status:404"}]`), critical("no connector guard")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAccessFixture(t, host)
+			f.edit = tc.edit(f)
+			if got, ok := f.doctorCheck(); !ok || got != tc.want {
+				t.Fatalf("ingress_access %+v (present %v), want %+v", got, ok, tc.want)
 			}
 		})
 	}
@@ -641,6 +720,15 @@ func TestAccessMonitorAlertsAndRecovers(t *testing.T) {
 			t.Fatalf("alerts while protected %+v", alerts)
 		}
 
+		f.edit = f.appEdit("api.example.com", "result.policies", "")
+		if alerts := f.evaluate(); len(alerts) != 0 {
+			t.Fatalf("alerts while an application detail is incomplete %+v", alerts)
+		}
+		if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.Incident.State != "" {
+			t.Fatalf("stored state while an application detail is incomplete %+v (present %v)", stored, ok)
+		}
+		f.edit = answerEdit{}
+
 		f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
 		alerts := f.evaluate()
 		if len(alerts) != 1 || alerts[0].Kind != "check" || alerts[0].Name != "ingress_access" || alerts[0].State != monitor.Critical ||
@@ -674,7 +762,7 @@ func TestAccessMonitorAlertsAndRecovers(t *testing.T) {
 		}
 
 		f.cf.ClearFailures()
-		f.incomplete = f.family.ID
+		f.edit = f.withoutReusable()
 		f.protect("api.example.com")
 		f.writeGuards()
 		if alerts := f.evaluate(); len(alerts) != 0 {
@@ -685,7 +773,18 @@ func TestAccessMonitorAlertsAndRecovers(t *testing.T) {
 			t.Fatalf("stored state while the policy detail is incomplete %+v", stored)
 		}
 
-		f.incomplete = ""
+		for _, edit := range []answerEdit{f.appEdit("api.example.com", "result.destinations", ""), f.configEdit("result", "{}")} {
+			f.edit = edit
+			if alerts := f.evaluate(); len(alerts) != 0 {
+				t.Fatalf("alerts with the answer edit %+v: %+v", edit, alerts)
+			}
+			if stored, ok := f.storedAccess(); !ok || stored.State != monitor.Unknown || stored.Detail != "Cloudflare Access unavailable" ||
+				stored.Incident.State != monitor.Critical || stored.NotifiedState != monitor.Critical {
+				t.Fatalf("stored state with the answer edit %+v: %+v", edit, stored)
+			}
+		}
+
+		f.edit = answerEdit{}
 		alerts = f.evaluate()
 		if len(alerts) != 1 || alerts[0].Name != "ingress_access" || alerts[0].State != monitor.OK {
 			t.Fatalf("alerts after the repair %+v", alerts)
@@ -842,6 +941,31 @@ func TestAccessDoctorKeepsMonitorFailure(t *testing.T) {
 			want := api.Check{Name: "ingress_access", Critical: true, Detail: unresolved}
 			if !ok || got != want {
 				t.Fatalf("doctor ingress_access %+v (present %v), want %+v", got, ok, want)
+			}
+		})
+	})
+	t.Run("incomplete detail after a repair", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAccessFixture(t, "api.example.com", "web.example.com")
+			f.cf.DeleteAccessApp(f.apps["api.example.com"].ID)
+			if alerts := f.evaluate(); len(alerts) != 1 || alerts[0].State != monitor.Critical {
+				t.Fatalf("initial critical alerts %+v", alerts)
+			}
+			f.protect("api.example.com")
+			f.writeGuards()
+			f.edit = f.configEdit("result.config.ingress", "")
+			got, ok := f.doctorCheck()
+			want := api.Check{Name: "ingress_access", Critical: true, Detail: "Cloudflare Access unavailable. Last confirmed Access failure: " + missing}
+			if !ok || got != want {
+				t.Fatalf("doctor before the monitor %+v (present %v), want %+v", got, ok, want)
+			}
+			if alerts := f.evaluate(); len(alerts) != 0 {
+				t.Fatalf("alerts while the configuration is incomplete %+v, want none", alerts)
+			}
+			got, ok = f.doctorCheck()
+			want.Detail = unresolved
+			if !ok || got != want {
+				t.Fatalf("doctor after the monitor %+v (present %v), want %+v", got, ok, want)
 			}
 		})
 	})
