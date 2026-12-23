@@ -694,8 +694,8 @@ redis_unread() {
   jq -e --arg n "$redis_name" --arg d "$unread_detail" '[.[] | select(.name == ("down:" + $n, "restarts:" + $n)) | [.state, .detail]] ==
     [["unknown", $d], ["unknown", $d]]' <<<"$checks" >/dev/null
 }
-# wake_monitor: has the monitor read the inventory at once, and again five seconds later, instead of at its three-minute
-# timer. The events of a container of any Compose project on the agent's server do that. This one names a project of its
+# wake_monitor: has the monitor read the inventory at once instead of at its three-minute timer. Count on one fresh read:
+# the run of the checks five seconds later can judge the same read again. The events of a container of any Compose project on the agent's server do that. This one names a project of its
 # own and no service, so the inventory lists no role for it and it gets no check, and it is gone once it has run.
 pg_image=$(complete_listing inside "$pg_box" docker ps --filter "label=com.docker.compose.project=${pg_name%/*}" --format '{{.Image}}') ||
   die "cannot read the PostgreSQL image on pg"
@@ -710,6 +710,13 @@ failed_reads() {
   awk '/server unavailable for apps.*redis/ { n++ } END { print n + 0 }' <<<"$journal"
 }
 failed_reads_reach() { [ "$(failed_reads)" -ge "$1" ]; }
+# fresh_failed_read: wakes the monitor and waits until it has read the inventory again without redis.
+fresh_failed_read() {
+  local reads
+  reads=$(failed_reads) || return 1
+  wake_monitor || return 1
+  wait_long "a fresh inventory read" 4 failed_reads_reach $((reads + 1))
+}
 # redis_app_alerts: how many alerts name a check of the Redis app.
 redis_app_alerts() {
   local requests
@@ -722,6 +729,7 @@ wait_long "judged Redis checks" 12 compose_judged "$redis_name" || die "the Redi
 wait_long "judged PostgreSQL checks" 12 compose_judged "$pg_name" || die "the PostgreSQL checks were not judged before stopping the node"
 
 hook_reset || die "cannot reset fake webhook before stopping the node on redis"
+# A die from here on leaves the node stopped: the cleanup removes the servers.
 inside "$redis_box" systemctl stop kedgr-node.service </dev/null || die "cannot stop the kedgr node on redis"
 redis_running=$(complete_listing inside "$redis_box" docker ps -q --filter "label=com.docker.compose.project=${redis_name%/*}" --filter "status=running") ||
   die "cannot list the containers on redis"
@@ -741,11 +749,10 @@ fi
 # A shortfall is critical once it has lasted monitor.DownConfirm, two minutes. The alert above has used up a part of them.
 confirmation_over() { [ "$SECONDS" -gt $((unread_since + 120)) ]; }
 wait_long "end of the two-minute confirmation" 9 confirmation_over || die "the two-minute confirmation did not end"
-# Of the two reads an event causes, the second one comes after the checks have run on the first.
-reads=$(failed_reads) || die "cannot count the failed reads before the event"
-wake_monitor || die "cannot cause a container event on pg"
-wait_long "two inventory reads after the confirmation" 4 failed_reads_reach $((reads + 2)) ||
-  die "the agent logged no two inventory reads after the event"
+# One read after the confirmation is enough for the checks to go wrong, but its log line comes before they run on it, and
+# nothing shows that they have run while they stay the same. They have by the next early read, five seconds later or more.
+fresh_failed_read || die "the agent logged no inventory read after the confirmation"
+fresh_failed_read || die "the agent logged no second inventory read after the confirmation"
 if redis_unread; then
   pass "the Redis checks stay unknown past the two-minute confirmation"
 else
