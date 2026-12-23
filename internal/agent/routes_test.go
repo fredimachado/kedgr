@@ -133,7 +133,7 @@ func TestRouteLookupCompatibility(t *testing.T) {
 		{path: "cloudflare/credential", method: "GET", scope: "admin", wantMethod: "GET"},
 		{path: "cloudflare/credential", method: "POST", scope: "admin", wantMethod: "GET"},
 		{path: "operations//cancel", method: "POST", scope: "deploy", wantMethod: "POST", kind: "cancel", summary: "cancel ", dryRun: true},
-		{path: "jobs/line\nbreak/run", method: "POST", scope: "deploy", wantMethod: "POST", kind: "job run", summary: "job run line?break", target: "line\nbreak"},
+		{path: "jobs/line\nbreak/run", method: "POST", scope: "deploy", wantMethod: "POST", kind: "job run", summary: "job run [invalid name]", target: "line\nbreak"},
 		{path: "history", method: "GET", scope: "read", wantMethod: "GET"},
 		{path: "authorization", method: "POST", scope: "read", wantMethod: "POST"},
 		{path: "requests/example", method: "GET", scope: "deploy", wantMethod: "GET"},
@@ -161,7 +161,7 @@ func TestRouteLookupCompatibility(t *testing.T) {
 			if wantSummary == "" {
 				wantSummary = "change"
 			}
-			if summary := summarize(rest, tc.method, []byte(`{"name":"NAME","secrets":[{}]}`)); summary != wantSummary {
+			if summary := summarize(rest, tc.method, []byte(`{"name":"NAME","secrets":[{}]}`), unchanged); summary != wantSummary {
 				t.Errorf("summarize = %q, want %q", summary, wantSummary)
 			}
 		})

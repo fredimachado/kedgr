@@ -285,6 +285,32 @@ func gateRowsWithOpener(t *testing.T, protected bool, open func(string, string, 
 
 }
 
+// heldSummaries are the summaries of the samples of gateRows, by kind. {id} is the operation of the path.
+var heldSummaries = map[string]string{
+	"deploy":                   "deploy api sha256:aaaaaaaaaaaa",
+	"rollback":                 "rollback api",
+	"restart":                  "restart api/web",
+	"scale":                    "scale api/web to 2",
+	"exec":                     "exec api/web",
+	"run":                      "run api",
+	"prune":                    "prune",
+	"remove":                   "remove api",
+	"destroy":                  "destroy the environment",
+	"restore":                  "restore demo/lab/api/uploads/uploads/20261116T120000Z-1.tar.gz into restored-1",
+	"ingress apply":            "ingress apply",
+	"lock acquire":             "lock acquire",
+	"lock release":             "lock release",
+	"secret set":               "secret set NEW",
+	"secret import":            "secret import 1 secret",
+	"secret generate":          "secret generate GEN",
+	"secret generate declared": "generate the declared secrets",
+	"apply":                    "apply the environment settings",
+	"secret delete":            "secret delete KEEP",
+	"cancel":                   "cancel {id}",
+	"recovery resolve":         "recovery resolve {id}",
+	"stateful clear":           "stateful clear db",
+}
+
 func TestPlanningChangesNothingWhateverTheBody(t *testing.T) {
 	rows := gateRowsWithOpener(t, true, state.Open)
 	for _, kind := range dryRunKinds {
@@ -296,13 +322,14 @@ func TestPlanningChangesNothingWhateverTheBody(t *testing.T) {
 			f := row.fixture(t)
 			f.observeTerminal()
 			row.setup(f)
-			path := row.path
+			path, wantSummary := row.path, heldSummaries[kind]
 			if strings.Contains(path, "{id}") {
 				op, err := f.s.Active(context.Background())
 				if err != nil {
 					t.Fatal(err)
 				}
 				path = strings.ReplaceAll(path, "{id}", op.ID)
+				wantSummary = strings.ReplaceAll(wantSummary, "{id}", op.ID)
 			}
 			before, audit0 := row.watched(f), f.audit()
 			check := func(body string) {
@@ -328,6 +355,9 @@ func TestPlanningChangesNothingWhateverTheBody(t *testing.T) {
 			var h held
 			if w.Code != http.StatusAccepted || w.Header().Get("Kedgr-Approval") != "pending" || json.Unmarshal(w.Body.Bytes(), &h) != nil || h.ID == "" || !json.Valid(h.Plan) || sameJSON(t, h.Plan, mustDescribe(t, path, row.method)) {
 				t.Fatalf("sample plan: %d %s", w.Code, w.Body.String())
+			}
+			if a, err := f.s.Approval(t.Context(), h.ID); err != nil || a.Summary != wantSummary {
+				t.Fatalf("summary %q, want %q, error %v", a.Summary, wantSummary, err)
 			}
 			check(row.sample)
 			w = f.call("POST", "/approvals/"+h.ID+"/approve", apAdminToken, "")
