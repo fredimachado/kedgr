@@ -15,8 +15,8 @@ import (
 // carries whether a running park was seen before it.
 type recoveryObservation interface{ recoveryObservation() }
 
-// readFailed is a read of the source's row, or of its deploy lock and the operation holding it, that failed. parkSeen
-// says a park was seen running on an earlier round.
+// readFailed is a read of the source's row, or of its deploy lock and the operation holding it, that failed, or an answer
+// without a phase that parseSourceMove refused. parkSeen says a park was seen running on an earlier round.
 type readFailed struct{ parkSeen bool }
 
 // budgetEnded is the recovery budget ending while recovery waited for a running park. A wait follows only a park seen
@@ -144,6 +144,9 @@ func (m *migrateRun) observeSource(ctx context.Context, attempt string, parkSeen
 	case err != nil:
 		return readFailed{parkSeen: parkSeen}, c
 	case c.Phase == "":
+		if _, parsed := parseSourceMove(c); !parsed {
+			return readFailed{parkSeen: parkSeen}, c
+		}
 		return noMove{}, c
 	case c.Side != "source":
 		return otherRow{}, c

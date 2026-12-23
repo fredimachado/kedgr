@@ -664,6 +664,43 @@ func TestMigrateSourceRefusals(t *testing.T) {
 	}
 }
 
+// An answer the agent cannot write shows no move and no other row, so a run or a dry run stops at source: it opens no
+// session on the selected server, and the copy an earlier attempt left there keeps what it imported (#499).
+func TestMigrateRefusesAnAnswerTheAgentCannotWrite(t *testing.T) {
+	const agent = `"key_id":"c42f09266aabacab","caller":{"scope":"admin"}`
+	const row = `"attempt":"` + moveAttempt + `","from":"10.0.0.1:7710","to":"10.0.0.2:7710",`
+	// Each body is malformed on purpose, so it is sent as raw bytes.
+	for name, body := range map[string]string{
+		"an attempt and addresses without a phase": `{` + row + agent + `}`,
+		"a side without a phase":                   `{"side":"source",` + agent + `}`,
+		"completed without a phase":                `{"completed":true,` + agent + `}`,
+		"no key ID":                                `{"caller":{"scope":"admin"}}`,
+		"an unknown phase":                         `{"phase":"paused","side":"source","since":"2026-12-09T10:00:00Z",` + row + agent + `}`,
+		"a sealed arrival without since":           `{"phase":"arrived","side":"target","completed":true,` + row + agent + `}`,
+	} {
+		for _, dry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s dry=%v", name, dry), func(t *testing.T) {
+				h := newMoveHarness(t)
+				h.src.statusBody = body
+				h.dst.absent = false
+				h.dst.row = api.HandoffStatus{Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
+					Volumes: []api.HandoffVolumeStatus{{Name: "shop-dev-data", Movable: true, Status: "done"}}}
+				m := h.newRun(false, dry)
+				if m.run(context.Background()) {
+					t.Fatal("the run succeeded")
+				}
+				if want := []setup.StepResult{{Step: "source", Status: setup.StatusFailed, Detail: migrateSourceUnread}}; !slices.Equal(h.steps, want) ||
+					m.stoppedAt != "source" {
+					t.Fatalf("steps = %+v, stopped at %q", h.steps, m.stoppedAt)
+				}
+				if h.servers != 0 || len(posts(h.src))+len(posts(h.dst)) != 0 || h.dst.row.Volumes[0].Status != "done" {
+					t.Fatalf("sessions %d, requests %q %q, target %+v", h.servers, posts(h.src), posts(h.dst), h.dst.row)
+				}
+			})
+		}
+	}
+}
+
 // The selected server's agent address must be one a move can record.
 func TestMigrateRefusesAnUnusableSelectedAddress(t *testing.T) {
 	h := newMoveHarness(t)

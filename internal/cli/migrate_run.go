@@ -26,6 +26,7 @@ const maxMovedState = 512 << 20
 const (
 	migrateAgentTooOld  = "the agent on the current server is too old to move environments: upgrade it with kedgr setup"
 	migrateNeedsAdmin   = "kedgr migrate needs the environment's admin token, not an agent token"
+	migrateSourceUnread = "the configured server's answer did not show whether it holds a move, so nothing was changed: check that the CLI configuration names this environment's agent, then run kedgr migrate again"
 	migrateNeedsIP      = "migrate needs the CLI entry to name its agent by IP address"
 	migrateNoKeyCopy    = "this machine has no saved copy of the environment's key: run kedgr migrate where kedgr setup saved it"
 	migrateBadSelected  = "the selected server's agent address cannot be used for a move"
@@ -194,6 +195,11 @@ func (m *migrateRun) run(ctx context.Context) bool {
 	case c.Caller.Scope != "admin" || c.Caller.Agent:
 		return m.fail("source", migrateNeedsAdmin)
 	}
+	// The answer is parsed once, as a whole. An abort goes on without one it can read, and then discards nothing.
+	move, parsed := parseSourceMove(c)
+	if !parsed && !m.abort {
+		return m.fail("source", migrateSourceUnread)
+	}
 	m.c = c
 	v := migrationView{Configured: c, ConfiguredAddr: m.srcAddr, Abort: m.abort}
 	if v.isSource("stopping") {
@@ -202,7 +208,7 @@ func (m *migrateRun) run(ctx context.Context) bool {
 		}
 	}
 	step, reason, decided := sourceMigrationRows(v)
-	newMove := c.Phase == "" || c.Phase == "arrived" && c.Side == "target" && c.Completed
+	newMove := !move.row || c.Phase == "arrived" && c.Side == "target" && c.Completed
 	if !decided && newMove && m.srcAddr == "" {
 		step, reason, decided = migrateRefuse, migrateNeedsIP, true
 	}
@@ -224,7 +230,7 @@ func (m *migrateRun) run(ctx context.Context) bool {
 		return m.fail("destination", m.errText(err))
 	}
 	if m.abort {
-		return m.runAbort(ctx, step)
+		return m.runAbort(ctx, step, move, parsed)
 	}
 	keyFile, ok := m.keyStep()
 	if !ok {
@@ -915,10 +921,9 @@ func (m *migrateRun) discardTarget(ctx context.Context, attempt string) {
 }
 
 // runAbort is kedgr migrate --abort, which the configured agent's row decides alone (the abort table). The selected server
-// is reached only to discard, best effort, a copy it holds of a move from the configured agent.
-func (m *migrateRun) runAbort(ctx context.Context, step migrationStep) bool {
-	// The configured agent's answer, parsed once: the discard is tied to the move it names (R472-F2, R472-F6).
-	move, parsed := parseSourceMove(m.c)
+// is reached only to discard, best effort, a copy it holds of a move from the configured agent. move and parsed are that
+// agent's answer as parseSourceMove read it: the discard is tied to the move it names (R472-F2, R472-F6).
+func (m *migrateRun) runAbort(ctx context.Context, step migrationStep, move sourceMove, parsed bool) bool {
 	switch step {
 	case migrateAbortDiscard:
 		m.begin("restore")
