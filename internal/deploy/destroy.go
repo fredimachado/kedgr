@@ -207,6 +207,9 @@ func (c *Controller) destroyFor(ctx context.Context, actor Actor, req Request) (
 			gone.services[b.ServiceID] = true
 			d.services = append(d.services, b.Name)
 		}
+		if _, err := c.readConnector(ctx); err != nil {
+			d.addBlocker(errConnectorUnconfirmed)
+		}
 		t, err := c.ingressTargetFor(ctx, manifest.Manifest{})
 		if err == nil {
 			var work ingressWork

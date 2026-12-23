@@ -637,6 +637,9 @@ func (c *Controller) planIngress(ctx context.Context, actor Actor, req Request) 
 	ip.CreateTunnel = !t.removal && t.tunnel == nil
 	p := Plan{App: manifest.ConnectorAppName, Roles: []string{}, Blockers: ip.Conflicts}
 	if t.removal {
+		if _, err := c.readConnector(ctx); err != nil {
+			return Plan{}, errConnectorUnconfirmed
+		}
 		ip.RemoveConnector = true
 	} else {
 		creq, err := connectorRequest(m, req, c.Environment, c.tokenStored(ctx))
@@ -792,7 +795,8 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 }
 
 // runIngressRemoval removes the routes and records Kedgr created, deletes the connector and forgets the stored
-// ingress. It never deletes the tunnel.
+// ingress. It never deletes the tunnel. A connector that could not be deleted refuses the removal before anything changes
+// in Cloudflare.
 func (c *Controller) runIngressRemoval(ctx context.Context, op state.Operation, req Request) (outcome state.Outcome) {
 	ctx, pending, owner := removalContext(ctx)
 	defer c.finishRemoval(ctx, pending, owner, &outcome)
@@ -808,10 +812,14 @@ func (c *Controller) runIngressRemoval(ctx context.Context, op state.Operation, 
 	if err != nil {
 		return fail(stepIngressPlan, err)
 	}
+	conn, err := c.readConnector(ctx)
+	if err != nil {
+		return fail(stepIngressRemoveConnector, errConnectorUnconfirmed)
+	}
 	if err = ing.apply(ctx, work); err != nil {
 		return fail(stepIngressRemovePublish, err)
 	}
-	if err = c.removeConnector(ctx); err != nil {
+	if err = c.removeConnector(ctx, conn); err != nil {
 		return fail(stepIngressRemoveConnector, errConnectorRemoval)
 	}
 	if err = c.Store.ForgetApp(ctx, op.ID, manifest.ConnectorAppName); err != nil {
@@ -827,52 +835,76 @@ func (c *Controller) runIngressRemoval(ctx context.Context, op state.Operation, 
 	return state.Outcome{State: "succeeded"}
 }
 
-// removeConnector deletes the services bound to the connector app. Each must still carry Kedgr's labels for this
-// environment. A service that is already gone counts as removed.
-func (c *Controller) removeConnector(ctx context.Context) error {
+// boundConnector is the connector as a removal reads it: its bindings and the project its services must belong to.
+type boundConnector struct {
+	project  string
+	bindings []state.Binding
+}
+
+// readConnector returns what removeConnector deletes, and fails when a bound service could not be deleted now. It changes
+// nothing, so a removal can ask before it touches Cloudflare. Without a bound service it does not need Docker.
+func (c *Controller) readConnector(ctx context.Context) (boundConnector, error) {
 	bindings, err := c.Store.Bindings(ctx, manifest.ConnectorAppName)
+	if err != nil || len(bindings) == 0 {
+		return boundConnector{}, err
+	}
+	if c.engine() == nil {
+		return boundConnector{}, errors.New("Docker unavailable") //nolint:staticcheck // Docker is a proper name.
+	}
+	rel, err := c.Store.Applied(ctx, manifest.ConnectorAppName)
 	if err != nil {
-		return err
+		return boundConnector{}, err
 	}
-	if len(bindings) > 0 && c.engine() == nil {
-		return errors.New("Docker unavailable") //nolint:staticcheck // Docker is a proper name.
-	}
-	var project string
-	if len(bindings) > 0 {
-		rel, err := c.Store.Applied(ctx, manifest.ConnectorAppName)
-		if err != nil {
-			return err
-		}
-		m, err := manifest.DecodeRelease(rel.Manifest, true)
-		if err != nil {
-			return err
-		}
-		project = m.Project
+	m, err := manifest.DecodeRelease(rel.Manifest, true)
+	if err != nil {
+		return boundConnector{}, err
 	}
 	for _, b := range bindings {
-		live, err := c.engine().InspectService(ctx, b.Name)
-		if serviceMissing(err) {
-			c.settle(ctx, []state.Claim{{Kind: state.ClaimService, Name: b.Name}})
-			continue
+		if _, _, err := c.removableConnectorService(ctx, m.Project, b.Name); err != nil {
+			return boundConnector{}, err
 		}
+	}
+	return boundConnector{project: m.Project, bindings: bindings}, nil
+}
+
+// removableConnectorService reads a service bound to the connector app. The service must still carry Kedgr's labels for this
+// environment. found is false when it is already gone, which counts as removed.
+func (c *Controller) removableConnectorService(ctx context.Context, project, name string) (live engine.ServiceSnapshot, found bool, err error) {
+	live, err = c.engine().InspectService(ctx, name)
+	if serviceMissing(err) {
+		return engine.ServiceSnapshot{}, false, nil
+	}
+	if err != nil {
+		return engine.ServiceSnapshot{}, false, err
+	}
+	var owner struct{ Labels map[string]string }
+	if json.Unmarshal(live.Spec, &owner) != nil || owner.Labels["kedgr.environment"] != c.Environment || owner.Labels["kedgr.app"] != manifest.ConnectorAppName {
+		return engine.ServiceSnapshot{}, false, errors.New("connector service ownership changed")
+	}
+	if existing, ok := owner.Labels["kedgr.project"]; ok && existing != project {
+		return engine.ServiceSnapshot{}, false, errors.New("connector service ownership changed")
+	}
+	return live, true, nil
+}
+
+// removeConnector deletes the services of conn, checking each again first because Docker may have changed since
+// readConnector.
+func (c *Controller) removeConnector(ctx context.Context, conn boundConnector) error {
+	for _, b := range conn.bindings {
+		live, found, err := c.removableConnectorService(ctx, conn.project, b.Name)
 		if err != nil {
 			return err
 		}
-		var owner struct{ Labels map[string]string }
-		if json.Unmarshal(live.Spec, &owner) != nil || owner.Labels["kedgr.environment"] != c.Environment || owner.Labels["kedgr.app"] != manifest.ConnectorAppName {
-			return errors.New("connector service ownership changed")
-		}
-		if existing, ok := owner.Labels["kedgr.project"]; ok && existing != project {
-			return errors.New("connector service ownership changed")
-		}
-		if err = c.deleteBoundService(ctx, state.Intent{Name: b.Name, ServiceID: live.ID}); err != nil {
-			return err
-		}
-		if _, err = c.engine().InspectService(ctx, b.Name); !serviceMissing(err) {
-			if err != nil {
+		if found {
+			if err = c.deleteBoundService(ctx, state.Intent{Name: b.Name, ServiceID: live.ID}); err != nil {
 				return err
 			}
-			return errors.New("connector service still present")
+			if _, err = c.engine().InspectService(ctx, b.Name); !serviceMissing(err) {
+				if err != nil {
+					return err
+				}
+				return errors.New("connector service still present")
+			}
 		}
 		c.settle(ctx, []state.Claim{{Kind: state.ClaimService, Name: b.Name}})
 	}
@@ -917,19 +949,7 @@ func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
 	}
 	out.Configured = true
 	out.Tunnel = &TunnelStatus{Name: st.TunnelName, ID: st.TunnelID}
-	cf, clientErr := c.cloudflareClient(ctx, st.APITokenSecret)
-	reachable := clientErr == nil
-	if reachable {
-		tunnel, err := cf.GetTunnel(ctx, st.AccountID, st.TunnelID)
-		reachable = err == nil
-		if reachable {
-			out.Tunnel.Status, out.Tunnel.Connections = tunnel.Status, len(tunnel.Connections)
-		}
-	}
-	out.Cloudflare = "unavailable"
-	if reachable {
-		out.Cloudflare = "available"
-	}
+	// Docker is asked before Cloudflare, so a slow Cloudflare cannot use up the deadline and hide that Docker is missing.
 	_, err = c.Store.Applied(ctx, manifest.ConnectorAppName)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -954,6 +974,19 @@ func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
 				out.Problems = append(out.Problems, problem)
 			}
 		}
+	}
+	cf, clientErr := c.cloudflareClient(ctx, st.APITokenSecret)
+	reachable := clientErr == nil
+	if reachable {
+		tunnel, err := cf.GetTunnel(ctx, st.AccountID, st.TunnelID)
+		reachable = err == nil
+		if reachable {
+			out.Tunnel.Status, out.Tunnel.Connections = tunnel.Status, len(tunnel.Connections)
+		}
+	}
+	out.Cloudflare = "unavailable"
+	if reachable {
+		out.Cloudflare = "available"
 	}
 	routes, err := c.Store.IngressRoutes(ctx, "")
 	if err != nil {

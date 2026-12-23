@@ -3042,7 +3042,7 @@ The name `ingress` is reserved: you cannot name an app that.
 - **Remove a hostname** from the manifest, and its owned route and DNS record are removed at the next `ingress apply` or deploy of that app. Adopted rules stay and adopted records regain their prior comments.
 - **`remove` and `destroy` reconcile image and Compose routes.** They delete owned routes and DNS records before stopping the app, and release adopted ones. Unrelated manual rules and records stay. A matching manual rule or record is adopted only when its hostname is declared in the manifest; a conflicting one needs an explicit takeover.
 - **An app dropped from the manifest keeps its routes** while it is still deployed. The plan says `app <name> is deployed but not in the manifest; run kedgr remove <name>`, and `doctor` lists it as `orphan_apps`.
-- **Remove the `ingress` block** and Kedgr removes its routes and records and stops the connector. The tunnel stays; only `kedgr destroy --tunnel` deletes it (step 14).
+- **Remove the `ingress` block** and `ingress apply` removes its routes and records and then deletes the connector. If Docker is unavailable, or the connector's service no longer carries Kedgr's labels, the run and the dry run fail with `ingress removal stopped before any change: Docker did not confirm the connector's services`, and the routes and records stay. A connector service that is already gone does not stop the removal. The tunnel stays; only `kedgr destroy --tunnel` deletes it (step 14).
 - Edit managed hostnames in the manifest, **not** in the dashboard. A dashboard edit to a managed route is overwritten at the next apply, and the dry run shows it first.
 
 #### Adopting a tunnel you already have
@@ -4245,7 +4245,7 @@ kedgr destroy --project todo -e prod --confirm todo/prod --allow-recreate --dry-
 kedgr destroy --project todo -e prod --confirm todo/prod --allow-recreate
 ```
 
-`destroy` removes everything Kedgr created in the environment, as one operation under the lock (an `admin` token). `--confirm` must name the project and the environment, as `project/environment`, or the CLI refuses before it sends anything. `--allow-recreate` is required when a `stateful` app such as `postgres` is among them; without it the dry run shows a blocker and the real destroy removes nothing. In order: every app (as `remove` does, with the same `--volumes` and `--allow-recreate` rules; if any cannot be removed the whole destroy is refused up front and removes nothing); managed ingress (routes, DNS records, the connector); helper containers (not helper images: those belong to the agent); stopped one-off containers; and images this environment pulled that nothing else on the agent retains.
+`destroy` removes everything Kedgr created in the environment, as one operation under the lock (an `admin` token). `--confirm` must name the project and the environment, as `project/environment`, or the CLI refuses before it sends anything. `--allow-recreate` is required when a `stateful` app such as `postgres` is among them; without it the dry run shows a blocker and the real destroy removes nothing. In order: every app (as `remove` does, with the same `--volumes` and `--allow-recreate` rules; if any app, or the connector, cannot be removed the whole destroy is refused up front and removes nothing); managed ingress (routes, DNS records, the connector); helper containers (not helper images: those belong to the agent); stopped one-off containers; and images this environment pulled that nothing else on the agent retains.
 
 | Flag | Meaning |
 | --- | --- |
