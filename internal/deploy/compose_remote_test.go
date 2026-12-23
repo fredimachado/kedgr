@@ -746,7 +746,7 @@ func TestRemoteComposeExistingBindVolumeBlocksSwitchToNewVolume(t *testing.T) {
 	}
 	hs.by["b"] = b
 	admin := Actor{ID: "admin", Admin: true}
-	want := existingDeviceBlocker("shop-test-db_data").Text()
+	want := existingDeviceBlocker("shop-test-db_data", "").Text()
 	plan, err := c.Plan(context.Background(), admin, composeReq("switch-vol", composeFileOne, m))
 	if err != nil {
 		t.Fatal(err)

@@ -15,7 +15,7 @@ func TestCloudflareAccessManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	image := appRouteWants(m, "test", "api", nil)
-	compose := composeRouteWants("compose", m.Apps["compose"].Hostnames, map[string]string{"web": "compose-web-1"})
+	compose := composeRouteWants("compose", m.Apps["compose"].Hostnames, map[string]composeRouteTarget{"web": {name: "compose-web-1"}})
 	for _, tc := range []struct {
 		wants  []RouteWant
 		policy string

@@ -20,6 +20,19 @@ import (
 type RouteWant struct {
 	Hostname, App, Role, Service string // Service e.g. "http://myapp-api-web:8080"
 	Access                       string
+	// HideService says the container name in Service may hold a secret, so only shownService may be shown.
+	HideService bool
+	// CustomService says a live container has a name Compose did not make itself. A routeView decides whether it may be
+	// shown; until then it is hidden.
+	CustomService bool
+}
+
+// shownService is what a plan may show of Service.
+func (w RouteWant) shownService() string {
+	if w.HideService || w.CustomService {
+		return hiddenContainerService(w.Service)
+	}
+	return w.Service
 }
 
 // accessFamily is the Cloudflare permission group an Access request needs.
@@ -134,7 +147,7 @@ func mergeRoutes(cfg cloudflare.TunnelConfig, wants []RouteWant, owned map[strin
 		owner, isOwned := owned[w.Hostname]
 		single := len(existing) == 1
 		exact := single && existing[0].Path == "" && existing[0].Service == w.Service
-		ch := IngressChange{Hostname: w.Hostname, App: w.App, Role: w.Role, Target: w.Service}
+		ch := IngressChange{Hostname: w.Hostname, App: w.App, Role: w.Role, Target: w.shownService()}
 		rule := cloudflare.Rule{Hostname: w.Hostname, Service: w.Service}
 		switch {
 		case isOwned && owner.App != w.App && !replace && !exact:
@@ -274,6 +287,7 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 	}
 	kept := []IngressChange{}
 	shown := map[string]bool{}
+	view := s.c.newRouteView(ctx)
 	for _, ch := range changes {
 		if dnsConflict[ch.Hostname] {
 			continue
@@ -281,10 +295,22 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 		ch.DNS = actions[ch.Hostname]
 		// mergeRoutes compares targets only. A kept rule whose guard needs a write changes, though its service does not.
 		var rule cloudflare.Rule
-		if existing := rulesFor(cfg.Ingress, ch.Hostname); len(existing) > 0 {
+		existing := rulesFor(cfg.Ingress, ch.Hostname)
+		if len(existing) > 0 {
 			rule = existing[0]
 		}
-		if w, ok := wantOf[ch.Hostname]; ok && ch.Route == "keep" && work.Access.guardWrite(w, rule) {
+		if ch.Previous != "" {
+			app, role := ch.App, ch.Role
+			if row, ok := owned[ch.Hostname]; ok {
+				app, role = row.App, row.Role
+			}
+			ch.Previous = view.services(ctx, app, role, existing)
+		}
+		w, isWanted := wantOf[ch.Hostname]
+		if w.CustomService {
+			ch.Target = view.service(ctx, w.App, w.Role, w.Service)
+		}
+		if isWanted && ch.Route == "keep" && work.Access.guardWrite(w, rule) {
 			ch.Route, ch.Previous = "change", ch.Target
 		}
 		ch.Access = work.Access.decision(ch.Hostname)

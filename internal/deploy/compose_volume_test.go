@@ -484,7 +484,7 @@ func TestComposePlanRefusesUndeclaredExistingProjectBindVolume(t *testing.T) {
 		root = "/srv/compose"
 		want = "volume shop-test-db_data binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first"
 	)
-	if got := existingDeviceBlocker("shop-test-db_data"); got.Text() != want || got.Code() != reason.ComposeExistingVolumeBindRoot || !PublicMessage(got.Text()) {
+	if got := existingDeviceBlocker("shop-test-db_data", ""); got.Text() != want || got.Code() != reason.ComposeExistingVolumeBindRoot || !PublicMessage(got.Text()) {
 		t.Fatalf("existingDeviceBlocker = %q (code %q, public %t), want %q (public)", got.Text(), got.Code(), PublicMessage(got.Text()), want)
 	}
 	for _, tc := range []struct {

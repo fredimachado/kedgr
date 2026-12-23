@@ -16,6 +16,8 @@ const (
 	composeStatefulAllowAdvice    = "deploy with --allow-recreate and an admin token"
 	composeAdoptAlignAdvice       = "align the manifest first"
 	hiddenHostPath                = "(path not shown)"
+	hiddenComposeName             = "(name not shown)"
+	hiddenComposePort             = "(not shown)"
 )
 
 // ComposeBuildText formats the Compose build blocker sentence without validating
@@ -43,8 +45,14 @@ func ComposePortText(service, port string) string {
 	return "service " + service + " publishes port " + port + " on all interfaces; " + composePortAdvice
 }
 
+// ComposePort names a published port. The caller gives "" for a port that is a secret, and the text says it is not shown.
 func ComposePort(service, port string) Reason {
-	if !validComposeServiceName(service) || !validPortOrRange(port) {
+	if port == "" {
+		port = hiddenComposePort
+	} else if !validPortOrRange(port) {
+		return Fixed(ComposePlanFailed)
+	}
+	if !validComposeServiceName(service) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
@@ -79,13 +87,26 @@ func ComposeVolumeBindInRoot(volumeKey string) Reason {
 	}
 }
 
-func ComposeExistingVolumeBindInRoot(volume string) Reason {
-	if !dockername.Valid(volume) {
+// ComposeVolumeName is how a plan and a reason name a volume: by its Docker name, or by its Compose key when name is "",
+// which the caller gives for a name that may hold a secret. key is "" for a volume the Compose file does not declare.
+func ComposeVolumeName(name, key string) string {
+	switch {
+	case name != "":
+		return name
+	case key == "":
+		return hiddenComposeName
+	}
+	return key + " " + hiddenComposeName
+}
+
+// ComposeExistingVolumeBindInRoot names the volume as ComposeVolumeName does.
+func ComposeExistingVolumeBindInRoot(volume, key string) Reason {
+	if volume != "" && !dockername.Valid(volume) || key != "" && !validComposeKey(key) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
 		code:   ComposeExistingVolumeBindRoot,
-		text:   "volume " + volume + " binds a path inside the server's Compose directory, which the next deploy replaces; " + composeExistingBindRootAdvice,
+		text:   "volume " + ComposeVolumeName(volume, key) + " binds a path inside the server's Compose directory, which the next deploy replaces; " + composeExistingBindRootAdvice,
 		advice: composeExistingBindRootAdvice,
 		kind:   actionable,
 	}
@@ -297,13 +318,14 @@ func ComposeAdoptionServiceChange(service string) Reason {
 	}
 }
 
-func ComposeAdoptionVolumeChange(volume string) Reason {
-	if !dockername.Valid(volume) {
+// ComposeAdoptionVolumeChange names the volume as ComposeVolumeName does.
+func ComposeAdoptionVolumeChange(volume, key string) Reason {
+	if volume != "" && !dockername.Valid(volume) || !validComposeKey(key) {
 		return Fixed(ComposePlanFailed)
 	}
 	return Reason{
 		code:   ComposeAdoptVolumeChange,
-		text:   "adoption would change volume " + volume + "; " + composeAdoptAlignAdvice,
+		text:   "adoption would change volume " + ComposeVolumeName(volume, key) + "; " + composeAdoptAlignAdvice,
 		advice: composeAdoptAlignAdvice,
 		kind:   actionable,
 	}

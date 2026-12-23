@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"kedgr/internal/manifest"
+	"kedgr/internal/state"
 )
 
 // composeOperandFixture is a controller whose Compose app gives its variable TOKEN the stored secret value. Its Compose
@@ -21,23 +22,40 @@ import (
 // doubled, as `compose config` prints it (v5.5.1).
 func composeOperandFixture(t *testing.T, value, service string) (*Controller, manifest.Manifest) {
 	t.Helper()
+	return composeSecretFixture(t, value, `{"services":{"web":`+service+`}}`, newComposeDocker())
+}
+
+// composeSecretFixture is composeOperandFixture for a whole configuration on docker.
+func composeSecretFixture(t *testing.T, value, config string, docker *composeDocker) (*Controller, manifest.Manifest) {
+	t.Helper()
+	runner := &fakeCompose{hashes: "web hash-0000000000000001\n", configIn: filledConfig(t, config)}
+	c, s := composeController(t, runner, docker)
+	m := composeApp(false)
+	giveToken(t, s, m, value)
+	return c, m
+}
+
+// filledConfig answers a fakeCompose's `config` with config, ${TOKEN} filled in as composeOperandFixture says.
+func filledConfig(t *testing.T, config string) func(dir string) string {
 	line := regexp.MustCompile(`(?m)^TOKEN='(.*)'$`)
-	runner := &fakeCompose{hashes: "web hash-0000000000000001\n", configIn: func(dir string) string {
+	return func(dir string) string {
 		env, err := os.ReadFile(filepath.Join(dir, ".env"))
 		found := line.FindSubmatch(env)
 		if err != nil || found == nil {
 			t.Errorf("no TOKEN in the staged .env: %v", err)
 			return "{}"
 		}
-		return `{"services":{"web":` + strings.ReplaceAll(service, "${TOKEN}", strings.ReplaceAll(string(found[1]), "$", "$$")) + `}}`
-	}}
-	c, s := composeController(t, runner, newComposeDocker())
+		return strings.ReplaceAll(config, "${TOKEN}", strings.ReplaceAll(string(found[1]), "$", "$$"))
+	}
+}
+
+// giveToken stores value as the secret TOKEN and gives it to the app db of m as a variable.
+func giveToken(t *testing.T, s *state.Store, m manifest.Manifest, value string) {
+	t.Helper()
 	putSecret(t, s, "TOKEN", value)
-	m := composeApp(false)
 	app := m.Apps["db"]
 	app.Env = manifest.Env{Secret: []manifest.SecretVar{{Var: "TOKEN", Secret: "TOKEN"}}}
 	m.Apps["db"] = app
-	return c, m
 }
 
 // TestComposeBlockersHideInterpolatedSecrets: a host path or a container name that holds a secret of the app is replaced

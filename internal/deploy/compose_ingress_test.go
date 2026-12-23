@@ -382,7 +382,7 @@ func TestLiveComposeWantsUseThePlacedProject(t *testing.T) {
 			if server == "b" {
 				target = "remote-custom"
 			}
-			want := []RouteWant{{Hostname: "web.example.com", App: "db", Role: "web", Service: "http://" + target + ":80"}}
+			want := []RouteWant{{Hostname: "web.example.com", App: "db", Role: "web", Service: "http://" + target + ":80", CustomService: true}}
 			if err != nil || !reflect.DeepEqual(got, want) || !slices.Equal(queries, []string{server + " placed-project"}) {
 				t.Errorf("live wants %+v, %v, queries %v; want %+v on %s", got, err, queries, want, server)
 			}

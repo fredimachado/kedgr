@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -612,14 +613,21 @@ func (c *Controller) recordComposeUpFailure(ctx context.Context, opID string, re
 // composeSecretValues are the secret values Compose may show about req's app: the stored secrets, each sensitive variable
 // as it is and as .env spells it, and the registry auth. It fails when any of the secrets cannot be read.
 func (c *Controller) composeSecretValues(ctx context.Context, req Request) ([][]byte, error) {
-	values, err := c.redactionValues(ctx)
+	stored, err := c.redactionValues(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return c.withComposeAppSecrets(ctx, req, stored)
+}
+
+// withComposeAppSecrets is composeSecretValues for a caller that already has stored, the redactionValues. Only what it adds
+// depends on the app.
+func (c *Controller) withComposeAppSecrets(ctx context.Context, req Request, stored [][]byte) ([][]byte, error) {
 	vars, err := c.resolveEnv(ctx, req.Manifest.Apps[req.App].Env)
 	if err != nil {
 		return nil, err
 	}
+	values := slices.Clone(stored)
 	for _, v := range vars {
 		if v.Sensitive {
 			values = append(values, []byte(v.Value))
@@ -639,14 +647,38 @@ func (c *Controller) composeSecretValues(ctx context.Context, req Request) ([][]
 	return values, nil
 }
 
-// composeSecretFinder returns holdsComposeSecret for the secrets of req's app. When they cannot be read, every value counts
-// as holding one.
-func (c *Controller) composeSecretFinder(ctx context.Context, req Request) func(part, whole string) bool {
-	secrets, err := c.composeSecretValues(ctx, req)
-	if err != nil {
-		return func(string, string) bool { return true }
+// composeSecrets finds an app's secrets in the values Compose filled in. The zero value finds none.
+type composeSecrets struct {
+	values [][]byte
+	unread bool // the secrets could not be read, so every value counts as holding one
+}
+
+func (c *Controller) composeSecretsOf(ctx context.Context, req Request) composeSecrets {
+	values, err := c.composeSecretValues(ctx, req)
+	return composeSecrets{values: values, unread: err != nil}
+}
+
+// in reports whether part, cut at a colon from whole, holds a secret or a piece of one.
+func (s composeSecrets) in(part, whole string) bool {
+	return s.unread || holdsComposeSecret(part, whole, s.values)
+}
+
+// isPort reports whether published, a port or a range, or one end of it is a secret. A port that only contains one is
+// not: a secret 80 must not hide 8080. Compose (v5.5.1) drops a leading zero in the short syntax and keeps it in the long one.
+func (s composeSecrets) isPort(published string) bool {
+	if s.unread {
+		return true
 	}
-	return func(part, whole string) bool { return holdsComposeSecret(part, whole, secrets) }
+	low, high, _ := strings.Cut(published, "-")
+	for _, secret := range s.values {
+		value := strings.TrimLeft(string(secret), "0")
+		for _, port := range []string{published, low, high} {
+			if value != "" && strings.TrimLeft(port, "0") == value {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // holdsComposeSecret reports whether part, cut at a colon from whole, a value `compose config` printed, holds one of

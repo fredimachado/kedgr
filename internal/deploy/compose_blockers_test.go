@@ -197,7 +197,7 @@ func TestComposeBlockersKeepTypedFirstCause(t *testing.T) {
 		}
 
 		wantPlan := reason.Fixed(reason.ComposePlanFailed)
-		if r := firstDifference(ComposePlan{Services: []api.ComposeService{{Name: "-worker", Action: "recreate"}}}); r != wantPlan {
+		if r := (composeInputs{}).firstDifference(ComposePlan{Services: []api.ComposeService{{Name: "-worker", Action: "recreate"}}}); r != wantPlan {
 			t.Fatalf("firstDifference(-worker) = %+v, want %+v", r, wantPlan)
 		}
 		if r := noRunningContainer("db", "-worker"); r != reason.Fixed(reason.OperationFailed) {

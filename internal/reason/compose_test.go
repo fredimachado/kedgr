@@ -33,7 +33,10 @@ func TestComposeReasonOperands(t *testing.T) {
 				t.Fatalf("ComposePort(%q, 8080) = %+v, want ComposePlanFailed", badSvc, r)
 			}
 		}
-		for _, badPort := range []string{"", "http", "80:80", "123456", "8000-123456", "8000-", "-8000", "80\n", "8000-8001-8002"} {
+		if r := ComposePort("database", ""); r.Code() != ComposePublicPort || r.Text() != "service database publishes port (not shown) on all interfaces; bind it to a private address" {
+			t.Fatalf("ComposePort of a hidden port = %+v", r)
+		}
+		for _, badPort := range []string{"http", "80:80", "123456", "8000-123456", "8000-", "-8000", "80\n", "8000-8001-8002"} {
 			if r := ComposePort("database", badPort); r != Fixed(ComposePlanFailed) {
 				t.Fatalf("ComposePort(database, %q) = %+v, want ComposePlanFailed", badPort, r)
 			}
@@ -69,11 +72,16 @@ func TestComposeReasonOperands(t *testing.T) {
 		}
 
 		// Existing Docker volumes follow dockername.Valid (cannot start with -, ., or _).
-		if r := ComposeExistingVolumeBindInRoot("shop-test-db_data"); r.Code() != ComposeExistingVolumeBindRoot || r.Text() != "volume shop-test-db_data binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first" {
+		if r := ComposeExistingVolumeBindInRoot("shop-test-db_data", ""); r.Code() != ComposeExistingVolumeBindRoot || r.Text() != "volume shop-test-db_data binds a path inside the server's Compose directory, which the next deploy replaces; move its data out of that directory and remove the volume first" {
 			t.Fatalf("ComposeExistingVolumeBindInRoot = %+v", r)
 		}
-		for _, badVol := range []string{"", "-bad", ".bad", "_bad", "bad name", strings.Repeat("v", 129)} {
-			if r := ComposeExistingVolumeBindInRoot(badVol); r != Fixed(ComposePlanFailed) {
+		for key, shown := range map[string]string{"": "(name not shown)", "data": "data (name not shown)"} {
+			if r := ComposeExistingVolumeBindInRoot("", key); r.Code() != ComposeExistingVolumeBindRoot || !strings.HasPrefix(r.Text(), "volume "+shown+" binds ") {
+				t.Fatalf("ComposeExistingVolumeBindInRoot of a hidden name with key %q = %+v", key, r)
+			}
+		}
+		for _, badVol := range []string{"-bad", ".bad", "_bad", "bad name", strings.Repeat("v", 129)} {
+			if r := ComposeExistingVolumeBindInRoot(badVol, ""); r != Fixed(ComposePlanFailed) {
 				t.Fatalf("ComposeExistingVolumeBindInRoot(%q) = %+v", badVol, r)
 			}
 		}
@@ -293,11 +301,17 @@ func TestComposeReasonOperands(t *testing.T) {
 			}
 		}
 
-		if r := ComposeAdoptionVolumeChange("shop-test-db_data"); r.Code() != ComposeAdoptVolumeChange || r.Text() != "adoption would change volume shop-test-db_data; align the manifest first" || r.Advice() != "align the manifest first" {
+		if r := ComposeAdoptionVolumeChange("shop-test-db_data", "data"); r.Code() != ComposeAdoptVolumeChange || r.Text() != "adoption would change volume shop-test-db_data; align the manifest first" || r.Advice() != "align the manifest first" {
 			t.Fatalf("ComposeAdoptionVolumeChange = %+v", r)
 		}
-		for _, badVol := range []string{"", "-bad", "bad name", strings.Repeat("v", 129)} {
-			if bad := ComposeAdoptionVolumeChange(badVol); bad != Fixed(ComposePlanFailed) {
+		if r := ComposeAdoptionVolumeChange("", "data"); r.Code() != ComposeAdoptVolumeChange || r.Text() != "adoption would change volume data (name not shown); align the manifest first" {
+			t.Fatalf("ComposeAdoptionVolumeChange of a hidden name = %+v", r)
+		}
+		if r := ComposeAdoptionVolumeChange("", ""); r != Fixed(ComposePlanFailed) {
+			t.Fatalf("ComposeAdoptionVolumeChange without a name or a key = %+v", r)
+		}
+		for _, badVol := range []string{"-bad", "bad name", strings.Repeat("v", 129)} {
+			if bad := ComposeAdoptionVolumeChange(badVol, "data"); bad != Fixed(ComposePlanFailed) {
 				t.Fatalf("ComposeAdoptionVolumeChange(%q) = %+v", badVol, bad)
 			}
 		}

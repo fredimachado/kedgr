@@ -531,12 +531,37 @@ func (c *Controller) removalCompose(ctx context.Context, actor Actor, req Reques
 			return site.failure(err, errComposePlan)
 		}
 	}
+	// Compose removes the volumes by project, so these names are only shown.
+	volumes = c.shownProjectVolumes(ctx, site.host, composeAppRequest(r.m, req.App), r.plan.Project, volumes)
 	if req.Volumes {
 		r.plan.Volumes = volumes
 	} else {
 		r.plan.KeptVolumes = volumes
 	}
 	return nil
+}
+
+// shownProjectVolumes is what a plan may show of names, the volumes Docker holds for the project of req's app. A name that
+// holds a secret is shown by its Compose key, which Docker's label gives, or as not shown when Docker does not say.
+func (c *Controller) shownProjectVolumes(ctx context.Context, host Host, req Request, project string, names []string) []string {
+	if len(names) == 0 {
+		return names
+	}
+	in := composeInputs{Project: project, Secrets: c.composeSecretsOf(ctx, req)}
+	inspector, _ := host.(interface {
+		InspectVolume(context.Context, string) (engine.VolumeInfo, error)
+	})
+	out := make([]string, len(names))
+	for i, name := range names {
+		key := ""
+		if in.operand(name, name) == "" && inspector != nil {
+			if info, err := inspector.InspectVolume(ctx, name); err == nil && composeResourceKey.MatchString(info.Labels[composeLabelPrefix+"volume"]) {
+				key = info.Labels[composeLabelPrefix+"volume"]
+			}
+		}
+		out[i] = reason.ComposeVolumeName(in.volumeName(name, key), key)
+	}
+	return out
 }
 
 // declaredVolumes lists the named volumes an image app's roles mount, once each, in name order. Only these belong to the
