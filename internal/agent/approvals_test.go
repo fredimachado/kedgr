@@ -631,6 +631,26 @@ func TestApproveRefusesWhenThePlanChangedSinceTheRequest(t *testing.T) {
 	}
 }
 
+func TestScaleHeldDuringAnUpdateIsApprovedAfterIt(t *testing.T) {
+	row := gateRows(t, true)["scale"]
+	f := row.fixture(t)
+	row.setup(f)
+	updating := func(status string) {
+		e := gateEngine{service: true, update: status}
+		f.ctrl.Engine, f.ctrl.Hosts = e, hostOf(e)
+	}
+	updating("updating")
+	dry := f.call(row.method, row.path, apAgentAdmin, strings.Replace(row.sample, `{`, `{"dry_run":true,`, 1))
+	if dry.Code != http.StatusOK || !strings.Contains(dry.Body.String(), "the scale waits for it to end") {
+		t.Fatalf("dry run: %d %s", dry.Code, dry.Body.String())
+	}
+	h := f.hold(row.method, row.path, apAgentAdmin, row.sample)
+	updating("completed")
+	if w := f.call("POST", "/approvals/"+h.ID+"/approve", apAdminToken, ""); w.Code != http.StatusAccepted {
+		t.Fatalf("approve: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestApproveRefusesWhenTheRequestingTokenIsGone(t *testing.T) {
 	f := newApprovalFixtureWithOpener(t, true, nil, state.Open)
 	h := f.hold("POST", "/lock/acquire", apAgentDeploy, `{"message":"x"}`)

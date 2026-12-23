@@ -188,6 +188,19 @@ func redactApprovalPlan(rest []string, method string, plan []byte, redact func(s
 		}
 		return redactDeployPlan(plan, redact)
 	}
+	if kind == "scale" {
+		// The notes of a scale tell of an update that ends by itself, so an approval that compares them would fail.
+		var p api.DeployPlan
+		if json.Unmarshal(plan, &p) != nil {
+			return nil, errors.New("invalid scale plan")
+		}
+		p.Notes = nil
+		stable, err := json.Marshal(p)
+		if err != nil {
+			return nil, err
+		}
+		return redactPlan(stable, redact)
+	}
 	if kind == "secret set" || kind == "secret delete" {
 		cfKey := api.JSONField[api.SecretPlan]("Cloudflare")
 		var fields map[string]json.RawMessage

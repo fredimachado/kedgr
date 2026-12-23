@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -852,6 +853,55 @@ func TestScaleRefusesAPausedUpdate(t *testing.T) {
 					t.Fatalf("lock = %+v, err = %v, want no lock", lock, err)
 				}
 			})
+		})
+	}
+}
+
+func TestScaleDryRunReportsTheLastUpdate(t *testing.T) {
+	const waits = "role web: the service's last update is still in progress; the scale waits for it to end"
+	for _, tc := range []struct {
+		name, kind, status string
+		unlabelled         bool
+		wantErr            string
+		wantNotes          []string
+	}{
+		{name: "paused", kind: "scale", status: "paused", wantErr: errScaleUpdatePaused.Text()},
+		{name: "rollback paused", kind: "scale", status: "rollback_paused", wantErr: errScaleRollbackPaused.Text()},
+		{name: "updating", kind: "scale", status: "updating", wantNotes: []string{waits}},
+		{name: "rolling back", kind: "scale", status: "rollback_started", wantNotes: []string{waits}},
+		{name: "settled", kind: "scale", status: "completed"},
+		{name: "never updated", kind: "scale"},
+		{name: "paused, and the scale replaces the tasks", kind: "scale", status: "paused", unlabelled: true},
+		{name: "restart of a paused service", kind: "restart", status: "paused"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			c, f := pausedUpdateFixture(t, tc.status)
+			if tc.unlabelled {
+				f.spec = json.RawMessage(strings.ReplaceAll(string(f.spec), `"kedgr.app"`, `"other"`))
+			}
+			req := Request{DeployRequest: api.DeployRequest{Kind: tc.kind, App: "web", RequestID: "dry-run", DryRun: true}}
+			if tc.kind == "scale" {
+				three := 3
+				req.Replicas = &three
+			}
+			plan, err := c.Plan(ctx, Actor{Admin: true}, req)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("Plan = %+v, %v, want %q", plan, err, tc.wantErr)
+				}
+			} else if err != nil || !slices.Equal(plan.Roles, []string{"web"}) || !slices.Equal(plan.Notes, tc.wantNotes) {
+				t.Fatalf("Plan = %+v, %v, want role web and notes %q", plan, err, tc.wantNotes)
+			}
+			if op, err := c.Store.OperationForRequest(ctx, req.RequestID); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("operation = %+v, err = %v, want none", op, err)
+			}
+			if lock, err := c.Store.Lock(ctx); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("lock = %+v, err = %v, want no lock", lock, err)
+			}
+			if got := f.recordedWrites(); len(got) != 0 {
+				t.Fatalf("writes = %v, want none", got)
+			}
 		})
 	}
 }
