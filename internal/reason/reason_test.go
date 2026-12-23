@@ -448,6 +448,7 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"handoff.done_operation_mismatch", "the operation did not start the app from its recorded release", "", true},
 	{"handoff.reset_not_done", "the app is not marked done", "", true},
 	{"handoff.app_running", "the app is running", "", true},
+	{"handoff.app_not_ready", "the app isn't ready on the new server, or its state couldn't be read; fix the cause, or remove all services of an image app or all containers of a Compose app there, keep the volumes, then run kedgr migrate again", "fix the cause, or remove all services of an image app or all containers of a Compose app there, keep the volumes, then run kedgr migrate again", true},
 	{"handoff.seal_state", "the move is not waiting for its seal here", "", true},
 	{"handoff.seal_not_done", "an app of the environment has not started yet", "", true},
 	{"handoff.seal_changed", "the environment changed while it was checked: run kedgr migrate again", "run kedgr migrate again", true},

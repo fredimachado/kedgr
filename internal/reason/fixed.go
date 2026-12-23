@@ -435,6 +435,7 @@ const (
 	HandoffDoneOperationMismatch  Code = "handoff.done_operation_mismatch"
 	HandoffResetNotDone           Code = "handoff.reset_not_done"
 	HandoffAppRunning             Code = "handoff.app_running"
+	HandoffAppNotReady            Code = "handoff.app_not_ready"
 	HandoffSealState              Code = "handoff.seal_state"
 	HandoffSealNotDone            Code = "handoff.seal_not_done"
 	HandoffSealChanged            Code = "handoff.seal_changed"
@@ -1061,6 +1062,7 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: HandoffDoneOperationMismatch, text: "the operation did not start the app from its recorded release", kind: actionable, operationPrivate: true},
 	{code: HandoffResetNotDone, text: "the app is not marked done", kind: actionable, operationPrivate: true},
 	{code: HandoffAppRunning, text: "the app is running", kind: actionable, operationPrivate: true},
+	{code: HandoffAppNotReady, text: "the app isn't ready on the new server, or its state couldn't be read; fix the cause, or remove all services of an image app or all containers of a Compose app there, keep the volumes, then run kedgr migrate again", advice: "fix the cause, or remove all services of an image app or all containers of a Compose app there, keep the volumes, then run kedgr migrate again", kind: actionable, operationPrivate: true},
 	{code: HandoffSealState, text: "the move is not waiting for its seal here", kind: actionable, operationPrivate: true},
 	{code: HandoffSealNotDone, text: "an app of the environment has not started yet", kind: actionable, operationPrivate: true},
 	{code: HandoffSealChanged, text: "the environment changed while it was checked: run kedgr migrate again", advice: "run kedgr migrate again", kind: actionable, operationPrivate: true},

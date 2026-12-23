@@ -300,7 +300,7 @@ func TestHandoffCannotResetUnsettledRunningImage(t *testing.T) {
 					t.Errorf("progress running=%t reconcile=%q, want false / empty", running, reconcile)
 				}
 				assertHandoffConflict(t, "confirm", c.confirmRunning(t.Context(), hostOfTaskForHandoff(t, c), a), "an app of the environment is not running on this server")
-				assertHandoffConflict(t, "reset", c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app"), "the app is running")
+				assertHandoffConflict(t, "reset", c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app"), errAppNotReady.Text())
 				assertHandoffMarks(t, c, true)
 				f.observing = false
 				_, err := c.SealHandoff(t.Context(), moveAttempt)
@@ -346,7 +346,7 @@ func TestHandoffResetChecksEveryImageBinding(t *testing.T) {
 						f.fault["id"] = "missing"
 					}
 					err := c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app")
-					assertHandoffConflict(t, "reset", err, "the app is running")
+					assertHandoffConflict(t, "reset", err, errAppNotReady.Text())
 					assertHandoffMarks(t, c, true)
 					names := []string{"two"}
 					if reverse {
@@ -369,14 +369,19 @@ func TestHandoffResetAllowsLostImageWorkload(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, _, _ := newHandoffObservation(t, scenario, true, false)
 				err := c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app")
-				if scenario != "missing" {
-					assertHandoffConflict(t, "reset", err, "the app is running")
-					assertHandoffMarks(t, c, true)
-				} else {
+				switch scenario {
+				case "missing":
 					if err != nil {
 						t.Errorf("lost reset=%v, want nil", err)
 					}
 					assertHandoffMarks(t, c, false)
+				case "zero":
+					// Desired 0 settles as ready, so the refusal is the running one.
+					assertHandoffConflict(t, "reset", err, errAppRunning.Text())
+					assertHandoffMarks(t, c, true)
+				default:
+					assertHandoffConflict(t, "reset", err, errAppNotReady.Text())
+					assertHandoffMarks(t, c, true)
 				}
 			})
 		})
@@ -397,7 +402,7 @@ func TestHandoffResetRefusesAnImageBetweenTasks(t *testing.T) {
 					if ended == "rejected" {
 						task.ContainerID = ""
 					}
-					assertHandoffConflict(t, "reset", c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app"), "the app is running")
+					assertHandoffConflict(t, "reset", c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app"), errAppNotReady.Text())
 					assertHandoffMarks(t, c, true)
 					assertHandoffRead(t, f, []string{"current"}, true)
 				})
@@ -436,7 +441,7 @@ func TestHandoffResetRefusesAStartingOrPausedImage(t *testing.T) {
 					t.Fatal(err)
 				}
 				err = c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app")
-				assertHandoffConflict(t, "reset", err, "the app is running")
+				assertHandoffConflict(t, "reset", err, errAppNotReady.Text())
 				assertHandoffMarks(t, c, true)
 				if !slices.Equal(f.refs, []string{"one", "id"}) || !slices.Equal(f.lists, []string{"id"}) {
 					t.Errorf("reads refs=%v listings=%v, want [one id] / [id]", f.refs, f.lists)

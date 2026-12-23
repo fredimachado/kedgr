@@ -740,7 +740,7 @@ func TestResetComposeAppOnlyWhenGone(t *testing.T) {
 				t.Errorf("reset: %v, want the mark taken back", err)
 			}
 			if tc.want == refused {
-				wantConflict(t, "reset", err, errAppRunning.Text())
+				wantConflict(t, "reset", err, errAppNotReady.Text())
 			}
 			if done := f.recordedApp().Done; done == tc.want {
 				t.Errorf("done %t after the reset", done)
@@ -1113,7 +1113,10 @@ func TestUnboundImageServiceEvidence(t *testing.T) {
 		if got := observe(t.Context(), f); got != unknown {
 			t.Errorf("observation = %q, want %q", got, unknown)
 		}
-		assertHandoffConflict(t, "reset", c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app"), errAppRunning.Text())
+		if errAppNotReady.Code() != reason.HandoffAppNotReady {
+			t.Fatalf("errAppNotReady code = %q, want %q", errAppNotReady.Code(), reason.HandoffAppNotReady)
+		}
+		assertHandoffConflict(t, "reset", c.HandoffAppReset(t.Context(), state.Actor{ID: "admin"}, moveAttempt, "app"), errAppNotReady.Text())
 		assertHandoffMarks(t, c, true)
 		if err := c.VerifyWorkloads(t.Context(), a); !errors.Is(err, errNotRunning) {
 			t.Errorf("verify = %v, want %q", err, errNotRunning)

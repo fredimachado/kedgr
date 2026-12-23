@@ -148,12 +148,13 @@ func (c *Controller) HandoffAppDone(ctx context.Context, actor state.Actor, atte
 var (
 	errResetNotDone = reason.Fixed(reason.HandoffResetNotDone)
 	errAppRunning   = reason.Fixed(reason.HandoffAppRunning)
+	errAppNotReady  = reason.Fixed(reason.HandoffAppNotReady)
 )
 
 // HandoffAppReset takes back the done mark of an app on an arrived target before its seal, when its workload is
 // proven gone: the move can then start it again (plan-39 R5-2). An app that runs is refused, so a reset never undoes a
-// start that holds. So is an app that is there but not ready, or that could not be read: an image app with no binding needs
-// proof that no service of it exists.
+// start that holds. An app that is there but not ready, or that could not be read, is refused with its own text: an image
+// app with no binding needs proof that no service of it exists.
 func (c *Controller) HandoffAppReset(ctx context.Context, actor state.Actor, attempt, app string) error {
 	host, err := c.soleHost(ctx)
 	if err != nil {
@@ -183,8 +184,10 @@ func (c *Controller) HandoffAppReset(ctx context.Context, actor state.Actor, att
 		)
 	}
 	switch {
-	case err == nil, errors.Is(err, errUnsettled):
+	case err == nil:
 		return api.NewError(409, "conflict", errAppRunning.Text(), nil)
+	case errors.Is(err, errUnsettled):
+		return api.NewError(409, "conflict", errAppNotReady.Text(), nil)
 	case !errors.Is(err, errNotRunning):
 		return err
 	}

@@ -914,8 +914,9 @@ func TestHandoffDoneAndResetRoutes(t *testing.T) {
 		t.Run("refused when "+tc.name, func(t *testing.T) {
 			before := done(t, tc.services, tc.err)
 			w := reset(t.Context())
-			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "the app is running") || strings.Contains(w.Body.String(), "private") {
-				t.Errorf("reset = %d %s, want 409 the app is running and no private text", w.Code, w.Body)
+			want := "the app isn't ready on the new server, or its state couldn't be read; fix the cause, or remove all services of an image app or all containers of a Compose app there, keep the volumes, then run kedgr migrate again"
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), want) || strings.Contains(w.Body.String(), "the app is running") || strings.Contains(w.Body.String(), "private") {
+				t.Errorf("reset = %d %s, want 409 %q and no private text", w.Code, w.Body, want)
 			}
 			if docker.lists != 1 {
 				t.Errorf("%d service listings, want 1", docker.lists)
