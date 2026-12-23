@@ -13,12 +13,9 @@ printf 'FROM %s/e2e/web@%s\nLABEL kedgr-e2e-version=v1-projects\nSTOPSIGNAL SIGT
 d build -t "$REG/e2e/web:v1" -f "$RUN/Dockerfile-v1" "$RUN" >/dev/null || exit 1
 d push "$REG/e2e/web:v1" >/dev/null || exit 1
 WEB_V1_DIGEST=$(d image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$REG/e2e/web:v1" | sed -n "s#^$REG/e2e/web@##p" | sed -n '1p')
+[ -n "$WEB_V1_DIGEST" ] || exit 1
 d rmi "$REG/e2e/web:v1" >/dev/null || exit 1
-if d image inspect "$REG/e2e/web@$WEB_V1_DIGEST" >/dev/null 2>&1; then
-  fail 'v1 starts absent from Docker' 'v1 is already present'
-else
-  pass 'v1 starts absent from Docker'
-fi
+expect_absent 'v1 starts absent from Docker' image "$REG/e2e/web@$WEB_V1_DIGEST"
 # Give v3 a distinct digest, so neither current nor previous service spec holds v1.
 printf 'FROM %s/e2e/web@%s\nLABEL kedgr-e2e-version=v3\nSTOPSIGNAL SIGTERM\n' "$REG" "$WEB_V2_DIGEST" > "$RUN/Dockerfile-v3"
 d build -t "$REG/e2e/web:v3" -f "$RUN/Dockerfile-v3" "$RUN" >/dev/null || exit 1
