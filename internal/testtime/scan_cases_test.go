@@ -665,6 +665,17 @@ func f() { _ = UnknownMap{time.After(0): 1} }
 		}
 	})
 
+	t.Run("ambiguous_clock_binding_skipped_key_dot_import", func(t *testing.T) {
+		src := `package p
+import . "time"
+func f() { _ = UnknownMap{After(0): 1} }
+`
+		got, err := fileWaits("internal/p/ambig_dot_test.go", []byte(src))
+		if err == nil || len(got) != 0 {
+			t.Fatalf("got (%v, %v), want error and no sites", got, err)
+		}
+	})
+
 	t.Run("ambiguous_clock_binding_duplicate_import", func(t *testing.T) {
 		src := `package p
 import (

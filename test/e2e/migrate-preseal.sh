@@ -1,13 +1,22 @@
 #!/bin/bash
 # Source from 101 after two-servers; all files and the gate binary belong to that fixture's private directory.
 preseal_docker() { inside "$server_b" docker "$@" </dev/null; }
-preseal_ids() { complete_listing preseal_docker ps -q --no-trunc --filter "label=com.docker.swarm.service.name=$NETWORK-web-main" | sort; }
+# A paused start-first update keeps starting containers that never become healthy; only the
+# healthy originals stay stable, so identity checks compare that set alone.
+preseal_ids() { complete_listing preseal_docker ps -q --no-trunc --filter "label=com.docker.swarm.service.name=$NETWORK-web-main" --filter health=healthy | sort; }
 preseal_retained() { local ids; ids=$(preseal_ids) || return 1; [ "$ids" = "$preseal_before" ]; }
 preseal_restored() { local st; st=$(preseal_docker service inspect --format '{{.UpdateStatus.State}}' "$NETWORK-web-main") || return 1; [ "$st" = rollback_completed ]; }
 preseal_audit() {
   local doc
   doc=$(curl_local --fail --header @- "http://$ip_b:7710/v1/projects/$PROJECT/environments/$ENVN/audit" < <(printf 'Authorization: Bearer %s\n' "$admin_token")) || return 1
   jq -ce '[.[] | select(.action == "handoff_start" and .outcome == "accepted") | .operation_id] | sort | unique' <<<"$doc"
+}
+# preseal_mismatch_detail BEFORE AFTER: both healthy ID lists and every running container's id and Status.
+preseal_mismatch_detail() {
+  local running
+  running=$(complete_listing preseal_docker ps --no-trunc --filter "label=com.docker.swarm.service.name=$NETWORK-web-main" --format '{{.ID}} {{.Status}}' | sort) ||
+    running='(could not list running containers)'
+  printf 'healthy before:\n%s\nhealthy after:\n%s\nrunning:\n%s' "$1" "$2" "$running"
 }
 prove_preseal_pause() {
   local fixture_bin="$private/kedgr-preseal" before_mark after_mark before_audit after_audit state ids id
@@ -49,15 +58,15 @@ PY
   state=$(handoff "$ip_b") || die "cannot read target after retry"
   after_mark=$(jq -cS '.apps[] | select(.name == "web") | {done,restarted,release,target}' <<<"$state") || die "cannot read mark after retry"
   after_audit=$(preseal_audit) || die "cannot read accepted starts after retry"
-  ids=$(preseal_ids) || die "cannot list replicas after retry"
+  ids=$(preseal_ids) || die "cannot list healthy replicas after retry"
   printf '  info pre-seal retry: exit=%s completed=%s done=%s starts-before=%s starts-after=%s\n' "$code" "$(jq .completed <<<"$state")" "$(jq -r '.apps[] | select(.name == "web") | .done' <<<"$state")" "$(jq length <<<"$before_audit")" "$(jq length <<<"$after_audit")"
   [ "$code" -eq 1 ] || die "paused done image migration retry exited $code, want refusal"
   step_detail paused-retry complete | grep -Fx 'agent returned HTTP 409: the app is running' >/dev/null || die "paused retry did not report exact refusal: $(step_detail paused-retry complete)"
   [ "$before_mark" = "$after_mark" ] || die "paused retry changed the done/restarted mark"
-  [ "$ids" = "$preseal_before" ] || die "paused retry changed running container identities"
+  [ "$ids" = "$preseal_before" ] || die "paused retry changed running container identities"$'\n'"$(preseal_mismatch_detail "$preseal_before" "$ids")"
   [ "$before_audit" = "$after_audit" ] || die "paused retry admitted a new handoff start"
   jq -e '.phase == "arrived" and (.completed | not)' <<<"$state" >/dev/null || die "paused retry sealed the target"
-  pass "paused done image retry refuses: the app is running; marks, running IDs and accepted starts unchanged"
+  pass "paused done image retry refuses: the app is running; marks, healthy IDs and accepted starts unchanged"
   preseal_docker service rollback --detach "$NETWORK-web-main" >"$LOG/preseal-rollback.out" 2>&1 || die "cannot restore healthy service spec"
   wait_for "target native rollback completes" preseal_restored || die "target service did not restore"
   pass "pre-seal paused service restored for migration retry"

@@ -830,12 +830,15 @@ func containerSteps() []contractStep {
 // cut the follow of a quiet container. The raw request checks the daemon itself; both log when the answer came.
 func (c *contract) followSilent(t *testing.T) {
 	t.Helper()
-	id, err := c.h.CreateContainer(c.ctx, c.project+"-silent", c.spec(t, []string{"sleep", "600"}, nil))
+	spec := c.spec(t, []string{"sleep", "600"}, nil)
+	asked := time.Now()
+	id, err := c.h.CreateContainer(c.ctx, c.project+"-silent", spec)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("CreateContainer (silent) after %v: %v", time.Since(asked), err)
 	}
+	asked = time.Now()
 	if err = c.h.StartContainer(c.ctx, id); err != nil {
-		t.Fatal(err)
+		t.Fatalf("StartContainer (silent) after %v: %v", time.Since(asked), err)
 	}
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
@@ -843,7 +846,7 @@ func (c *contract) followSilent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	asked := time.Now()
+	asked = time.Now()
 	resp, err := c.docker.c.Do(req)
 	if err != nil {
 		t.Fatalf("raw follow of a silent container: %v", err)

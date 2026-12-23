@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -642,6 +643,33 @@ func fakeCloudflare(t *testing.T, token string, zones ...string) (*cftest.Fake, 
 	return fake, &requests
 }
 
+// recordDefaultTransport records each request made through Go's default transport, which the Cloudflare and registry
+// checks use, and how it ended. That transport takes no proxy and refuses dialtest.Refused inside this process. The
+// returned function lists the records; they hold no header, so no credential.
+func recordDefaultTransport(t *testing.T) func() []string {
+	t.Helper()
+	var mu sync.Mutex
+	var asked []string
+	next, old := dialtest.Client().Transport, http.DefaultTransport
+	http.DefaultTransport = progressRoundTrip(func(r *http.Request) (*http.Response, error) {
+		resp, err := next.RoundTrip(r)
+		answer := fmt.Sprint(err)
+		if err == nil {
+			answer = resp.Status
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, r.Method+" "+r.URL.Redacted()+": "+answer)
+		return resp, err
+	})
+	t.Cleanup(func() { http.DefaultTransport = old })
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(asked)
+	}
+}
+
 // fakeRegistry starts a registry that lets user u with password right pull acme/api and refuses everyone else. It returns
 // the registry's host as a manifest names it, and a counter of the requests the registry received.
 func fakeRegistry(t *testing.T) (string, *atomic.Int32) {
@@ -814,16 +842,17 @@ func TestSecretSetStoresACloudflareTokenWhenCloudflareRateLimitsIt(t *testing.T)
 // TestSecretSetStoresACloudflareTokenWhenCloudflareCannotBeReached checks that an unreachable Cloudflare stores the value
 // and says it was not checked.
 func TestSecretSetStoresACloudflareTokenWhenCloudflareCannotBeReached(t *testing.T) {
-	t.Setenv("KEDGR_CLOUDFLARE_API_URL", "http://127.0.0.1:1/client/v4")
+	t.Setenv("KEDGR_CLOUDFLARE_API_URL", "https://"+dialtest.Refused+"/client/v4")
+	asked := recordDefaultTransport(t)
 	var bodies []string
 	server := recordingAgent(&bodies)
 	defer server.Close()
 	code, _, errout := secretSetAtTerminal(t, "right-token", server.URL, secretManifestDir(t, ingressKedgrYML), "CF_TOKEN")
 	if code != 0 || len(secretChanges(bodies)) != 1 {
-		t.Fatalf("exit %d, %d requests: stderr %q", code, len(bodies), errout)
+		t.Fatalf("exit %d, %d requests: stderr %q, asked %q", code, len(bodies), errout, asked())
 	}
-	if !strings.Contains(errout, "not checked: Cloudflare could not be asked from this machine") {
-		t.Fatalf("stderr %q lacks the not-checked note", errout)
+	if !strings.Contains(errout, "not checked: Cloudflare could not be asked from this machine") || len(asked()) == 0 {
+		t.Fatalf("stderr %q, asked %q: want the not-checked note after asking Cloudflare", errout, asked())
 	}
 }
 
@@ -923,16 +952,17 @@ func TestSecretSetWithARegistryTheManifestDoesNotNameIsNotChecked(t *testing.T) 
 // TestSecretSetStoresARegistryPasswordWhenTheRegistryCannotBeReached checks that an unreachable registry stores the value
 // and says it was not checked.
 func TestSecretSetStoresARegistryPasswordWhenTheRegistryCannotBeReached(t *testing.T) {
+	asked := recordDefaultTransport(t)
 	var bodies []string
 	server := recordingAgent(&bodies)
 	defer server.Close()
-	dir := secretManifestDir(t, registryManifest("127.0.0.1:1", "127.0.0.1:1/acme/api"))
-	code, _, errout := secretSetAtTerminal(t, "right", server.URL, dir, "REGISTRY_TOKEN", "--registry", "127.0.0.1:1")
+	dir := secretManifestDir(t, registryManifest(dialtest.Refused, dialtest.Refused+"/acme/api"))
+	code, _, errout := secretSetAtTerminal(t, "right", server.URL, dir, "REGISTRY_TOKEN", "--registry", dialtest.Refused)
 	if code != 0 || len(secretChanges(bodies)) != 1 {
-		t.Fatalf("exit %d, %d requests: stderr %q", code, len(bodies), errout)
+		t.Fatalf("exit %d, %d requests: stderr %q, asked %q", code, len(bodies), errout, asked())
 	}
-	if want := "not checked: 127.0.0.1:1 could not be asked about acme/api from this machine"; !strings.Contains(errout, want) {
-		t.Fatalf("stderr %q lacks %q", errout, want)
+	if want := "not checked: " + dialtest.Refused + " could not be asked about acme/api from this machine"; !strings.Contains(errout, want) || len(asked()) == 0 {
+		t.Fatalf("stderr %q, asked %q: want %q after asking the registry", errout, asked(), want)
 	}
 }
 

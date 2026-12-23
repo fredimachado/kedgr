@@ -28,9 +28,12 @@ def early_readers(source):
         if re.search(r"(?<!\|)\|&?\s*$", pending):
             pending += " "
             continue
-        for match in re.finditer(r"(?<!\|)\|&?\s*(head\b|grep\b(?P<args>.*?)(?=\||;|&&|$))", pending):
+        for match in re.finditer(r"(?<!\|)\|&?\s*(head\b|grep\b)", pending):
+            # Read apart from the reader's match, so that a long span cannot hide the next reader. A quoted span is
+            # taken whole: a "|" in one does not end grep's options.
+            args = re.match(r'''(?:'[^']*'|"(?:\\.|[^"\\])*"|.)*?(?=\||;|&&|$)''', pending[match.end():])[0]
             if match[1] == "head" or re.search(
-                r"(?<![\w-])-(?:[A-Za-z]*[qm]|-(?:quiet|silent|max-count)\b)", match["args"]
+                r"(?<![\w-])-(?:[A-Za-z]*[qm]|-(?:quiet|silent|max-count)\b)", args
             ):
                 yield start
         pending = ""
@@ -49,6 +52,10 @@ assert list(early_readers('pattern="error|head -1"')) == [1]
 assert list(early_readers('grep -E "error|head" file')) == [1]
 assert list(early_readers("cat <<'TEXT'\nexample | head -1\nTEXT")) == [2]
 assert list(early_readers("printf x | \\\n  grep -Eq x\nprintf x | grep --max-count=1 x")) == [1, 3]
+assert list(early_readers("seq 1000000 | grep -E -e '^(1|2)$' -q")) == [1]
+assert list(early_readers('seq 1000000 | grep -E "^(1|2);$" -q')) == [1]
+assert not list(early_readers("seq 1000000 | grep -E -e '^(1|2)$' >/dev/null"))
+assert list(early_readers('a="$(x | grep a)"; y | head -1 "f"')) == [1]
 
 
 def has_named_volume(source):
