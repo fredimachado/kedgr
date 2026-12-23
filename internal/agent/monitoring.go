@@ -456,10 +456,15 @@ func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) ([]mon
 	if err != nil {
 		return w.previousAppChecks(ctx)
 	}
+	downUnread, err := w.waitingApps(ctx, m)
+	if err != nil {
+		return w.previousAppChecks(ctx)
+	}
 	// The watches are shown the read again at each rebuild, with the read's own time: what changes between reads is the
 	// manifest and which apps are quiet, and the age of the read is what makes the checks unknown once it is too old.
 	managed := managedRestartApps(w.read.apps, m, w.cfg.Environment)
 	unread := w.unreadComposeProjects(m)
+	maps.Copy(downUnread, unread) // Of an app that is both, the server's reason is given.
 	if !w.downResumed {
 		stored, err := w.store.Checks(ctx)
 		if err != nil {
@@ -473,14 +478,14 @@ func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) ([]mon
 		w.downResumed = true
 	}
 	w.watch.ObserveWithGaps(w.read.at, managed, w.read.failures, unread)
-	w.down.ObserveWithGaps(w.read.at, downApps(managed, m, w.cfg.Environment), quiet, unread)
+	w.down.ObserveWithGaps(w.read.at, downApps(managed, m, w.cfg.Environment), quiet, downUnread)
 	out := append(w.watch.Checks(), w.down.Checks()...)
-	if len(unread) > 0 {
+	if len(downUnread) > 0 {
 		stored, err := w.store.Checks(ctx)
 		if err != nil {
 			return w.previousAppChecks(ctx)
 		}
-		out = append(out, unreadAppChecks(stored, out, unread)...)
+		out = append(out, unreadAppChecks(stored, out, unread, downUnread)...)
 	}
 	w.lastApp = out
 	return out, nil
@@ -537,10 +542,17 @@ func (w *Monitoring) unreadComposeProjects(m *manifest.Manifest) map[api.AppRef]
 	return unread
 }
 
-// unreadAppChecks returns placeholders for the stored restart and down checks of the unread projects that live does not have.
-// After a restart of the agent the watches do not know the roles of a server that cannot be read, and a check left out would
-// lose its stored state and its open incident.
-func unreadAppChecks(stored []state.CheckState, live []monitor.Check, unread map[api.AppRef]string) []monitor.Check {
+// unreadAppChecks returns placeholders for the stored checks that live does not have: the restart checks of the apps in unread and
+// the down checks of those in downUnread. After a restart of the agent the watches do not know the roles of an app that cannot be
+// read, and a check left out would lose its stored state and its open incident.
+func unreadAppChecks(stored []state.CheckState, live []monitor.Check, unread, downUnread map[api.AppRef]string) []monitor.Check {
+	reasons := map[string]string{} // by the start of the names of an app's checks
+	for ref, reason := range unread {
+		reasons[monitor.RestartCheckName(ref, "")] = reason
+	}
+	for ref, reason := range downUnread {
+		reasons[monitor.DownCheckName(ref, "")] = reason
+	}
 	have := map[string]bool{}
 	for _, c := range live {
 		have[c.Name()] = true
@@ -550,8 +562,8 @@ func unreadAppChecks(stored []state.CheckState, live []monitor.Check, unread map
 		if have[s.Name] {
 			continue
 		}
-		for ref, reason := range unread {
-			if strings.HasPrefix(s.Name, monitor.RestartCheckName(ref, "")) || strings.HasPrefix(s.Name, monitor.DownCheckName(ref, "")) {
+		for prefix, reason := range reasons {
+			if strings.HasPrefix(s.Name, prefix) {
 				out = append(out, unknownAppCheck(s.Name, reason))
 			}
 		}
@@ -652,6 +664,10 @@ func (w *Monitoring) taskFailures(ctx context.Context, now time.Time) (map[strin
 	out := make(map[string]int, len(bindings))
 	for _, b := range bindings {
 		tasks, err := w.engine.Cluster().ServiceTasks(tctx, b.ServiceID)
+		if notFound(err) {
+			// Docker lists no tasks of a service that is gone. Its down check reports that; the other roles are judged.
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
