@@ -98,7 +98,6 @@ internal/deploy/cancel_test.go	TestCancelWhilePullingStopsAndChangesNothing	time
 internal/deploy/cancel_test.go	TestCancelWhileWaitingForHealthRestoresThePreviousVersion	time.After
 internal/deploy/cancel_test.go	receive	time.After
 internal/deploy/cancel_test.go	waitPreHookInterrupted	time.After
-internal/deploy/compose_replace_windows_test.go	checkHeldComposeReplacement	time.After
 internal/deploy/compose_wait_test.go	observeComposeAfter	time.After
 internal/deploy/compose_wait_test.go	observeComposeAfter	time.AfterFunc
 internal/deploy/controller_test.go	admit	context.WithTimeout

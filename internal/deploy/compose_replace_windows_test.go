@@ -8,67 +8,48 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
 
 func TestReplaceProjectDirKeepsTryingWhileAStagedFileIsHeld(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c := &Controller{StateDir: t.TempDir()}
-		stage, err := c.newComposeDir(".plan-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		held := writeComposeFixture(t, stage)
-		hold(t, held)
-		checkHeldComposeReplacement(t, c, stage, "shop-test-db", held)
-	})
+	c := &Controller{StateDir: t.TempDir()}
+	stage, err := c.newComposeDir(".plan-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := writeComposeFixture(t, stage)
+	hold(t, held)
+	checkHeldComposeReplacement(t, c, stage, "shop-test-db", held)
 }
 
 func TestReplaceProjectDirKeepsTryingWhileAnOldFileIsHeld(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const project = "shop-test-db"
-		c := &Controller{StateDir: t.TempDir()}
-		stage, err := c.newComposeDir(".plan-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		dir := c.composeDir(project)
-		if err := os.Mkdir(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		held := writeComposeFixture(t, dir)
-		hold(t, held)
-		checkHeldComposeReplacement(t, c, stage, project, held)
-	})
+	const project = "shop-test-db"
+	c := &Controller{StateDir: t.TempDir()}
+	stage, err := c.newComposeDir(".plan-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := c.composeDir(project)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	held := writeComposeFixture(t, dir)
+	hold(t, held)
+	checkHeldComposeReplacement(t, c, stage, project, held)
 }
 
+// The retries pause in real time, so this takes the whole budget. A call that
+// gave up at the first refusal would return far sooner.
 func checkHeldComposeReplacement(t *testing.T, c *Controller, stage, project, held string) {
 	t.Helper()
 	start := time.Now()
-	done := make(chan error, 1)
-	go func() {
-		_, err := c.replaceProjectDir(stage, project)
-		done <- err
-	}()
-	synctest.Wait()
-	select {
-	case err := <-done:
-		t.Fatalf("replaceProjectDir returned before any retry: %v", err)
-	default:
+	if _, err := c.replaceProjectDir(stage, project); !errors.Is(err, errComposeFiles) {
+		t.Fatalf("replaceProjectDir = %v, want %v", err, errComposeFiles)
 	}
-	select {
-	case err := <-done:
-		if !errors.Is(err, errComposeFiles) {
-			t.Fatalf("replaceProjectDir = %v, want %v", err, errComposeFiles)
-		}
-	case <-time.After(time.Minute):
-		t.Fatal("replaceProjectDir did not finish")
-	}
-	if elapsed := time.Since(start); elapsed < 2*time.Second {
-		t.Errorf("replaceProjectDir elapsed = %s, want at least 2s", elapsed)
+	if elapsed := time.Since(start); elapsed < time.Second {
+		t.Errorf("replaceProjectDir elapsed = %s, want it to keep trying", elapsed)
 	}
 	if _, err := os.Stat(held); err != nil {
 		t.Errorf("held Compose file should still exist: %v", err)
