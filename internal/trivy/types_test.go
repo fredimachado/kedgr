@@ -6,11 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 	_ "time/tzdata"
+
+	"kedgr/internal/testalloc"
 )
 
 var testNow = time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
@@ -559,17 +560,6 @@ func TestReportRejectsInvalidUTF8Finding(t *testing.T) {
 	}
 }
 
-// allocatedBytes reports the bytes allocated while decode runs, including memory already reclaimed.
-func allocatedBytes(t *testing.T, decode func()) uint64 {
-	t.Helper()
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	decode()
-	runtime.ReadMemStats(&after)
-	return after.TotalAlloc - before.TotalAlloc
-}
-
 // jsonArray writes a JSON array of n copies of elem.
 func jsonArray(elem string, n int) string {
 	if n == 0 {
@@ -715,9 +705,12 @@ func TestTrivyRecordAllocationBounds(t *testing.T) {
 				if err := json.Unmarshal(encoded(t, tc.seed()), tc.seed()); err != nil {
 					t.Fatalf("warm valid decode: %v", err)
 				}
-				got := tc.seed()
+				var got any
 				var err error
-				allocated := allocatedBytes(t, func() { err = json.Unmarshal(tc.data, got) })
+				allocated := testalloc.Bytes(t, recordAllocationCeiling, func() {
+					got = tc.seed()
+					err = json.Unmarshal(tc.data, got)
+				})
 				t.Logf("bytes=%d records=%d allocated=%d", len(tc.data), count, allocated)
 				if !errors.Is(err, tc.want) {
 					t.Fatalf("got %v, want %v", err, tc.want)
@@ -732,7 +725,7 @@ func TestTrivyRecordAllocationBounds(t *testing.T) {
 					return
 				}
 				var decoded Report
-				allocated = allocatedBytes(t, func() { decoded, err = DecodeReport(tc.data, testNow) })
+				allocated = testalloc.Bytes(t, recordAllocationCeiling, func() { decoded, err = DecodeReport(tc.data, testNow) })
 				t.Logf("DecodeReport allocated=%d", allocated)
 				if !errors.Is(err, errReport) || !reflect.DeepEqual(decoded, Report{}) {
 					t.Fatalf("DecodeReport = %+v, %v", decoded, err)

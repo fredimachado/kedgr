@@ -122,6 +122,11 @@
   a slow subprocess on a loaded runner must not turn it into a test timeout.
 - A UI test waits for the commands it started to finish, because a quiet
   grace period can end while a command is still in flight.
+- Bound what a call allocates with `testalloc.Bytes`. `MemStats.TotalAlloc`
+  counts the whole process, so a single measurement also counts other
+  goroutines (#753), and a forced `runtime.GC()` can wait for a very long
+  time on a loaded machine without changing the total (#658). Blocking lint
+  refuses both in tests.
 
 ## Cleanup
 

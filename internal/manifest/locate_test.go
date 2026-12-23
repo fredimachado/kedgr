@@ -8,12 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
+
+	"kedgr/internal/testalloc"
 )
 
 // positionBase is a valid manifest. The comments say the line each interesting key is on.
@@ -368,18 +369,17 @@ func TestShapeWalkAllocationTracksInput(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			runtime.GC()
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			var w shapeWalk
-			w.walk(node, reflect.TypeOf(Manifest{}), "", "", "")
-			found := w.found()
-			runtime.ReadMemStats(&after)
+			var found Problems
+			limit := uint64(32<<10 + 64*b.Len())
+			allocated := testalloc.Bytes(t, limit, func() {
+				var w shapeWalk
+				w.walk(node, reflect.TypeOf(Manifest{}), "", "", "")
+				found = w.found()
+			})
 			if len(found) != n {
 				t.Fatalf("%s %d: %d problems", shape, n, len(found))
 			}
-			allocated := after.TotalAlloc - before.TotalAlloc
-			if limit := uint64(32<<10 + 64*b.Len()); allocated > limit {
+			if allocated > limit {
 				t.Errorf("%s %d: walk of %d input bytes allocated %d, limit %d", shape, n, b.Len(), allocated, limit)
 			}
 		}

@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"kedgr/internal/nodeproto"
+	"kedgr/internal/testalloc"
 	"kedgr/internal/trivy"
 )
 
@@ -176,16 +176,6 @@ func trivyResponseRecords(t *testing.T, now time.Time, dimension, element string
 	return data
 }
 
-func allocatedBytes(t *testing.T, decode func()) uint64 {
-	t.Helper()
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	decode()
-	runtime.ReadMemStats(&after)
-	return after.TotalAlloc - before.TotalAlloc
-}
-
 func TestTrivyResponseBoundsEachRawPart(t *testing.T) {
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 	wire := sampleEngineTrivyResponse("api2", "n2", now)
@@ -224,7 +214,7 @@ func TestTrivyResponseBoundsWireRecords(t *testing.T) {
 					var report trivy.Report
 					var inventory trivy.InventorySnapshot
 					var err error
-					allocated := allocatedBytes(t, func() { report, inventory, err = decodeTrivyResponse(data, "api2", "n2", now) })
+					allocated := testalloc.Bytes(t, ceiling, func() { report, inventory, err = decodeTrivyResponse(data, "api2", "n2", now) })
 					t.Logf("bytes=%d records=%d allocated=%d ceiling=%d", len(data), count, allocated, ceiling)
 					if !errors.Is(err, errInvalidTrivyResponse) || !reflect.DeepEqual(report, trivy.Report{}) ||
 						!reflect.DeepEqual(inventory, trivy.InventorySnapshot{}) {

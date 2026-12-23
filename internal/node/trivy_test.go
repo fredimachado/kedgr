@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +20,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/nodeproto"
 	"kedgr/internal/strictjson"
+	"kedgr/internal/testalloc"
 	"kedgr/internal/trivy"
 	"kedgr/internal/trivyscan"
 )
@@ -742,17 +742,6 @@ func trivyJSON(t *testing.T, value any) []byte {
 	return data
 }
 
-// allocatedBytes reports the bytes allocated while decode runs, including memory already reclaimed.
-func allocatedBytes(t *testing.T, decode func()) uint64 {
-	t.Helper()
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	decode()
-	runtime.ReadMemStats(&after)
-	return after.TotalAlloc - before.TotalAlloc
-}
-
 func ownershipRequestAtCount(count int) nodeproto.TrivyRequest {
 	req := sampleOwnershipRequest(testTrivyServer, testTrivyNodeID)
 	owner := req.Owners[0]
@@ -787,7 +776,7 @@ func TestTrivyOwnershipRejectsExcessBeforeConversion(t *testing.T) {
 			}
 			var got trivy.Ownership
 			var err error
-			allocated := allocatedBytes(t, func() { got, err = decodeTrivyOwnership(data) })
+			allocated := testalloc.Bytes(t, ceiling, func() { got, err = decodeTrivyOwnership(data) })
 			t.Logf("bytes=%d owners=%d allocated=%d ceiling=%d", len(data), count, allocated, ceiling)
 			if allocated > ceiling {
 				t.Errorf("allocated %d bytes refusing owners before conversion; ceiling %d", allocated, ceiling)
