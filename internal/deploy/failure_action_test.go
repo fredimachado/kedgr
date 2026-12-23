@@ -20,16 +20,28 @@ import (
 
 // rollingSwarm replaces the tasks of its service as Swarm's updater does, one slot after another and start-first. A failed
 // start ends the update as paused, unless the spec Swarm received says "continue": then the slot gets another task and the
-// update goes on (https://github.com/moby/swarmkit/blob/v2.1.1/manager/orchestrator/update/updater.go#L203-L250).
+// update goes on (https://github.com/moby/swarmkit/blob/v2.1.1/manager/orchestrator/update/updater.go#L203-L250). The slot
+// of a paused update gets another task too, 5 s after each failure, and its old task keeps running. Any update of the
+// service then ends that pause, and stops the old task whether or not the new one is healthy. All of this was measured on
+// Docker Engine 29.7.2. Its times need a synctest bubble.
 type rollingSwarm struct {
 	*diagFake
 	rmu     sync.Mutex
 	version uint64
 	status  string
+	prev    json.RawMessage
 	tasks   []engine.ServiceTask
 	started int
-	fail    []uint64          // for each coming update, the slot whose first start fails, or 0
-	sent    []json.RawMessage // the spec of each update, as sent
+	fail    []uint64                         // for each coming update, the slot whose first start fails, or 0
+	sent    []json.RawMessage                // the spec of each update, as sent
+	refuse  func(spec json.RawMessage) error // refuses an update that it returns an error for
+
+	failRetries    int  // how many retries of a paused slot fail, or -1 for all of them
+	loseOld        bool // a failed start costs the slot its old task, as a clean exit can
+	alwaysPause    bool // a failed start pauses the update whatever its spec says
+	retrySlot      uint64
+	retryAt        time.Time
+	stoppedTooSoon bool // an old task was stopped while its replacement was not healthy
 }
 
 func (f *rollingSwarm) startLocked(slot uint64, spec json.RawMessage, stateName string) {
@@ -42,36 +54,89 @@ func (f *rollingSwarm) startLocked(slot uint64, spec json.RawMessage, stateName 
 	f.tasks = append(f.tasks, task)
 }
 
+// slotLocked splits the active tasks of a slot into the ones of the template and the others.
+func (f *rollingSwarm) slotLocked(slot uint64, tpl json.RawMessage) (current, old []*engine.ServiceTask) {
+	for i := range f.tasks {
+		task := &f.tasks[i]
+		switch {
+		case task.Slot != slot || taskEnded(task.State):
+		case matchesStoredSpec(asService(task.Spec), asService(tpl)):
+			current = append(current, task)
+		default:
+			old = append(old, task)
+		}
+	}
+	return current, old
+}
+
+// rollLocked returns the update status it leaves, which is none when there was nothing to replace.
 func (f *rollingSwarm) rollLocked(spec json.RawMessage, failing uint64) string {
 	replicas, tpl, _, _ := specReplicasAndTemplate(spec)
-	var action struct {
-		UpdateConfig struct{ FailureAction string }
-	}
-	_ = json.Unmarshal(spec, &action)
+	status := ""
 	for slot := uint64(1); slot <= uint64(replicas); slot++ {
-		old := slices.IndexFunc(f.tasks, func(t engine.ServiceTask) bool { return t.Slot == slot && t.State == "running" })
-		if old >= 0 && sameSpec(f.tasks[old].Spec, tpl) {
+		current, old := f.slotLocked(slot, tpl)
+		if len(current) > 0 && len(old) == 0 {
 			continue
 		}
-		if slot == failing {
+		status = "completed"
+		if len(current) == 0 && slot == failing {
 			f.startLocked(slot, spec, "failed")
-			if action.UpdateConfig.FailureAction != "continue" {
+			_, old = f.slotLocked(slot, tpl)
+			if f.loseOld {
+				stopTasks(old)
+			}
+			if f.alwaysPause || specFailureAction(spec) != "continue" {
+				f.retrySlot, f.retryAt = slot, time.Now().Add(5*time.Second)
 				return "paused"
 			}
 		}
-		f.startLocked(slot, spec, "running")
-		if old >= 0 {
-			f.tasks[old].State, f.tasks[old].DesiredState = "shutdown", "shutdown"
+		if len(current) == 0 {
+			f.startLocked(slot, spec, "running")
+			_, old = f.slotLocked(slot, tpl)
+		} else if current[0].State != "running" {
+			f.stoppedTooSoon = true
 		}
+		stopTasks(old)
 	}
-	return "completed"
+	return status
+}
+
+func asService(tpl json.RawMessage) json.RawMessage {
+	return json.RawMessage(`{"TaskTemplate":` + string(tpl) + `}`)
+}
+
+func stopTasks(tasks []*engine.ServiceTask) {
+	for _, task := range tasks {
+		task.State, task.DesiredState = "shutdown", "shutdown"
+	}
+}
+
+// retryLocked does what Swarm did in the slot of a paused update since the last call.
+func (f *rollingSwarm) retryLocked() {
+	now := time.Now()
+	for f.status == "paused" && f.retrySlot != 0 && !now.Before(f.retryAt) {
+		spec := f.sent[len(f.sent)-1]
+		_, tpl, _, _ := specReplicasAndTemplate(spec)
+		if current, _ := f.slotLocked(f.retrySlot, tpl); len(current) > 0 {
+			current[0].State, f.retrySlot = "running", 0
+			return
+		}
+		if f.failRetries != 0 {
+			f.failRetries--
+			f.startLocked(f.retrySlot, spec, "failed")
+			f.retryAt = f.retryAt.Add(5 * time.Second)
+			continue
+		}
+		f.startLocked(f.retrySlot, spec, "starting")
+		f.retryAt = f.retryAt.Add(3 * time.Second)
+	}
 }
 
 func (f *rollingSwarm) InspectService(ctx context.Context, name string) (engine.ServiceSnapshot, error) {
 	f.rmu.Lock()
 	defer f.rmu.Unlock()
 	live, err := f.diagFake.InspectService(ctx, name)
-	live.Version, live.UpdateStatus = f.version, engine.UpdateStatus{State: f.status}
+	live.Version, live.PreviousSpec, live.UpdateStatus = f.version, f.prev, engine.UpdateStatus{State: f.status}
 	return live, err
 }
 
@@ -89,7 +154,20 @@ func (f *rollingSwarm) UpdateService(ctx context.Context, id string, version uin
 	if version != f.version {
 		return outOfSequence()
 	}
+	if f.refuse != nil {
+		if err := f.refuse(spec); err != nil {
+			return err
+		}
+	}
+	live, err := f.diagFake.InspectService(ctx, id)
+	if err != nil {
+		return err
+	}
+	f.retryLocked()
+	// Swarm prunes its task history, so a failure can be gone after any update.
+	f.tasks = slices.DeleteFunc(f.tasks, func(task engine.ServiceTask) bool { return taskEnded(task.State) })
 	f.version++
+	f.prev = live.Spec
 	f.sent = append(f.sent, slices.Clone(spec))
 	var failing uint64
 	if len(f.fail) > 0 {
@@ -102,6 +180,7 @@ func (f *rollingSwarm) UpdateService(ctx context.Context, id string, version uin
 func (f *rollingSwarm) ServiceTasks(context.Context, string) ([]engine.ServiceTask, error) {
 	f.rmu.Lock()
 	defer f.rmu.Unlock()
+	f.retryLocked()
 	out := slices.Clone(f.tasks)
 	for i := range out {
 		out[i].Labels = maps.Clone(out[i].Labels)
@@ -122,14 +201,11 @@ func (f *rollingSwarm) running() map[uint64]string {
 	return out
 }
 
-func failureAction(t *testing.T, spec json.RawMessage) string {
-	t.Helper()
+func specFailureAction(spec json.RawMessage) string {
 	var v struct {
 		UpdateConfig struct{ FailureAction string }
 	}
-	if err := json.Unmarshal(spec, &v); err != nil {
-		t.Fatal(err)
-	}
+	_ = json.Unmarshal(spec, &v)
 	return v.UpdateConfig.FailureAction
 }
 
@@ -163,6 +239,15 @@ func TestFirstScaleOfAPausingAdoptedServiceFinishesAfterAFailedStart(t *testing.
 	})
 }
 
+func withReplicasAndStarts(replicas, attempts int) func(*manifest.App) {
+	return func(a *manifest.App) {
+		role := a.Roles["web"]
+		role.Replicas = &replicas
+		a.Roles["web"] = role
+		a.Deploy.StartAttempts = &attempts
+	}
+}
+
 // continuing is spec with the failure action a restore that replaces tasks sends.
 func continuing(spec json.RawMessage) json.RawMessage {
 	return json.RawMessage(strings.Replace(string(spec), `"FailureAction":"pause"`, `"FailureAction":"continue"`, 1))
@@ -173,12 +258,7 @@ func TestRestoreFinishesAfterAFailedStart(t *testing.T) {
 		f := &rollingSwarm{diagFake: newDiagFake()}
 		c, s := diagControllerWithStore(f.diagFake, openDurableStore(t))
 		c.Engine, c.Hosts = f, hostOf(f)
-		m := webManifest("1m", func(a *manifest.App) {
-			four := 4
-			role := a.Roles["web"]
-			role.Replicas = &four
-			a.Roles["web"] = role
-		})
+		m := webManifest("1m", withReplicasAndStarts(4, 1))
 		first := deployWeb(t, c, s, "first", "a", m)
 		if first.State != "succeeded" {
 			t.Fatalf("first deploy = %s %q", first.State, first.Err)
@@ -197,7 +277,7 @@ func TestRestoreFinishesAfterAFailedStart(t *testing.T) {
 			t.Errorf("generation of each slot = %v, want %v", got, want)
 		}
 		intents, err := s.Intents(t.Context(), second.ID)
-		if err != nil || len(intents) != 1 || string(intents[0].Before) != string(before.Spec) || failureAction(t, before.Spec) != "pause" {
+		if err != nil || len(intents) != 1 || string(intents[0].Before) != string(before.Spec) || specFailureAction(before.Spec) != "pause" {
 			t.Errorf("journaled intents = %+v, %v, want the exact pausing spec before the update", intents, err)
 		}
 		live, err := f.InspectService(t.Context(), "id")
@@ -212,7 +292,7 @@ func TestRestoreFinishesAfterAFailedStart(t *testing.T) {
 		}
 		var actions []string
 		for _, spec := range f.sent {
-			actions = append(actions, failureAction(t, spec))
+			actions = append(actions, specFailureAction(spec))
 		}
 		if want := []string{"pause", "continue", "pause"}; !slices.Equal(actions, want) {
 			t.Errorf("failure actions sent = %v, want %v", actions, want)

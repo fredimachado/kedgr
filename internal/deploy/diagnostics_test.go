@@ -801,38 +801,6 @@ func TestCreatedRoleGivesUpAfterItsStartAttempts(t *testing.T) {
 	}
 }
 
-func TestUpdatedRoleGivesUpAfterFirstFailedStartAndKeepsThePreviousVersion(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newDiagFake()
-		f.tasksFor = func(generation, image string) []engine.ServiceTask {
-			if strings.Contains(image, strings.Repeat("b", 64)) {
-				return failedTasks(generation, 1)
-			}
-			return []engine.ServiceTask{{ID: "good", ContainerID: "c-good", State: "running", DesiredState: "running", Slot: 1, Labels: map[string]string{"kedgr.operation": generation}, Image: image}}
-		}
-		f.diagnose = exitedContainers(1, "starting")
-		f.tails = map[string]string{"c1": "boom\n"}
-		c, s := diagController(t, f)
-		if op := deployWeb(t, c, s, "first", "a", webManifest(testDeployTimeout, nil)); op.State != "succeeded" {
-			t.Fatalf("first deploy %s %s", op.State, op.Err)
-		}
-		start := time.Now()
-		op := deployWeb(t, c, s, "second", "b", webManifest("1m", withStartAttempts(3)))
-		if time.Since(start) > 20*time.Second {
-			t.Fatalf("took %v: waited for the deploy timeout", time.Since(start))
-		}
-		if op.State != "rolled_back" || op.Reason != "role web: task exited with code 1 (gave up after 1 failed starts)" {
-			t.Fatalf("operation %s %q reason %q", op.State, op.Err, op.Reason)
-		}
-		f.mu.Lock()
-		live := string(f.spec)
-		f.mu.Unlock()
-		if !strings.Contains(live, strings.Repeat("a", 64)) || strings.Contains(live, strings.Repeat("b", 64)) {
-			t.Fatalf("the previous version was not restored: %s", live)
-		}
-	})
-}
-
 func TestRoleThatStartsOnItsLastAttemptSucceeds(t *testing.T) {
 	for _, tc := range []struct {
 		attempts int
@@ -1129,9 +1097,6 @@ func assertFailedCompensation(t *testing.T, restore bool, inspect string, fail f
 	second := Request{DeployRequest: api.DeployRequest{RequestID: "second", App: "web", Version: "sha256:" + strings.Repeat("b", 64), Manifest: webManifest("1m", withStartAttempts(2))}}
 	op := admitAndDrain(t, c, second)
 	wantReason := "role web: task exited with code 1 (gave up after 2 failed starts)"
-	if restore {
-		wantReason = "role web: task exited with code 1 (gave up after 1 failed starts)"
-	}
 	if op.State != "recovery_required" || op.Reason != wantReason {
 		t.Fatalf("operation: %+v", op)
 	}

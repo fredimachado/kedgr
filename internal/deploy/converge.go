@@ -588,10 +588,13 @@ func assessRollout(goal serviceGoal, snap rolloutSnapshot) convergence {
 		if m.replicas > 0 && snap.facts.ready < m.replicas {
 			return progressing{missing: missingHealth, next: snap.facts.next}
 		}
-		if snap.facts.older > 0 || (m.replicas == 0 && snap.facts.active > 0) {
+		// A paused update that is sent again with nothing left to replace never gets a status. Swarm's two specs are then
+		// the same, which no other write of a release leaves behind: each release labels its tasks with its operation.
+		sentAgain := m.native && native == nativeAbsent && sameSpec(snap.service.Spec, snap.service.PreviousSpec)
+		if snap.facts.older > 0 || (m.replicas == 0 && snap.facts.active > 0) || (sentAgain && snap.facts.active > m.replicas) {
 			return progressing{missing: missingDrain}
 		}
-		if m.native && native != nativeCompleted {
+		if m.native && native != nativeCompleted && !sentAgain {
 			return progressing{missing: missingCompletion}
 		}
 		return settled{}

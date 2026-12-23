@@ -51,7 +51,7 @@ func replicatedRetryGoal(t *testing.T, replicas int) serviceGoal {
 
 func retryWatch(goal serviceGoal, limit int, timing rolloutTiming) *rolloutWatch {
 	w := newRolloutWatch(goal, startBudget{limit: limit}, timing)
-	w.retryPaused = true
+	w.resume = func(context.Context, uint64) error { return nil }
 	return w
 }
 

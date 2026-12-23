@@ -15,8 +15,10 @@ type rolloutWatch struct {
 	healthySince time.Time
 	drainCutoff  time.Time
 	lastMissing  missingEvidence
-	// retryPaused makes a paused update wait for Swarm's own retries of its failed tasks instead of ending the wait.
-	retryPaused bool
+	// resume makes Swarm continue the update paused at version. With it, a paused update waits for Swarm's own retries of
+	// its failed tasks; without it, a pause ends the wait.
+	resume      func(ctx context.Context, version uint64) error
+	resumed     uint64            // the last version given to resume
 	failedSlots map[taskSlot]bool // kept across polls, because Swarm prunes its task history
 }
 
@@ -253,7 +255,7 @@ func (w *rolloutWatch) advance(snap rolloutSnapshot, now time.Time) convergence 
 // awaitsRetry reports whether Swarm's own retries can still make it safe to continue a paused update. A pause without a
 // failed task in a known slot has another cause, which no retry removes.
 func (w *rolloutWatch) awaitsRetry(p paused, presence taskPresence) bool {
-	if !w.retryPaused || p.rollback {
+	if w.resume == nil || p.rollback {
 		return false
 	}
 	return presence == presenceUnknown || (len(w.failedSlots) > 0 && !w.failedSlots[taskSlot{}])
@@ -310,18 +312,32 @@ func (w *rolloutWatch) wait(ctx context.Context, e convergenceReader) (time.Time
 
 	for {
 		observation := w.Converge(ctx, e)
+		var next time.Time
 		switch r := observation.state.(type) {
 		case settled:
 			return r.deadline, nil
-		case progressing:
-			waitCtx, cancel := withRolloutCutoff(ctx, w.cutoff())
-			woke := pace.waitUntil(waitCtx, r.next)
-			cancel()
-			if !woke {
-				return time.Time{}, w.expired()
+		case resumeReady:
+			// Every write moves the version, so the same version is the same pause, read before the write shows.
+			if r.version > w.resumed {
+				w.resumed = r.version
+				writeCtx, cancel := withRolloutCutoff(ctx, w.cutoff())
+				err := w.resume(writeCtx, r.version)
+				cancel()
+				if err != nil {
+					return time.Time{}, err
+				}
+				continue
 			}
+		case progressing:
+			next = r.next
 		default:
 			return time.Time{}, convergenceError(observation.state)
+		}
+		waitCtx, cancel := withRolloutCutoff(ctx, w.cutoff())
+		woke := pace.waitUntil(waitCtx, next)
+		cancel()
+		if !woke {
+			return time.Time{}, w.expired()
 		}
 	}
 }

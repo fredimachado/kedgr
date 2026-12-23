@@ -6,7 +6,7 @@
 # Step 2 proves start-first health-before-die and sequential unit order across v2, v1 and restart without replacing services.
 # Step 3 raises to per_server: 3 (dry-run note, then deploy) keeping svc1/svc2 IDs.
 # Step 4 lowers to per_server: 1 and checks service remove events and die-after-healthy order.
-# Step 5 proves a failing health check pauses at the first failed start, keeps each server's unit-1 container running, leaves unit 2 untouched, and keeps both units healthy on v1.
+# Step 5 proves a failing health check with start_attempts: 1 pauses at the first failed start, keeps each server's unit-1 container running, leaves unit 2 untouched, and keeps both units healthy on v1.
 # Step 6 proves kedgr scale is refused with the new text and leaves both service versions unchanged.
 # Step 7 proves web-web answers over HTTP and tasks.web-web resolves to the exact four container addresses on the overlay.
 # Step 8 removes web and proves complete listing shows no service named $svc1*.
@@ -185,7 +185,7 @@ write_per_server_manifest() {
     health_test='["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]'
   fi
   if [ -n "$timeout" ]; then
-    deploy_block=$(printf '    deploy:\n      deploy_timeout: %s' "$timeout")$'\n'
+    deploy_block=$(printf '    deploy:\n      deploy_timeout: %s\n      start_attempts: 1' "$timeout")$'\n'
   fi
   cat >"$mdir/kedgr.yml" <<YML
 project: $PROJECT
