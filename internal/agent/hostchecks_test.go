@@ -271,11 +271,21 @@ const procNetTCP6 = `  sl  local_address                         remote_address 
 // with setHostFiles.
 func TestMain(m *testing.M) {
 	hostFiles = fstest.MapFS{}
+	monitor.RepanicRuntimeErrorsForTest(true)
 	// Empty configs must refuse outside API calls without a DNS lookup, including inside synctest bubbles.
 	cloudflare.DefaultBaseURL = "https://" + dialtest.Refused
 	monitor.DefaultTelegramURL = "https://" + dialtest.Refused
 	http.DefaultTransport = dialtest.Client().Transport
 	os.Exit(m.Run())
+}
+
+// A check that faults on a broken fake must stop this package's tests: TestMain turns the monitor's recovery of it off.
+func TestAFaultInACheckStopsTheTests(t *testing.T) {
+	was := monitor.RepanicRuntimeErrorsForTest(true)
+	monitor.RepanicRuntimeErrorsForTest(was)
+	if !was {
+		t.Error("the monitor recovers runtime errors in this package's tests")
+	}
 }
 
 // setHostFiles makes the host's files these for the rest of the test. The names are those the host checks read, relative to

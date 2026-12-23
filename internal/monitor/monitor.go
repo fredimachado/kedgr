@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -423,6 +424,9 @@ func (m *Monitor) execute(ctx context.Context, c Check) (res Result) {
 	defer cancel()
 	defer func() {
 		if r := recover(); r != nil {
+			if _, fault := r.(runtime.Error); fault && repanicRuntimeErrors.Load() {
+				panic(r)
+			}
 			m.logRebuild(c.Name() + " check failed unexpectedly")
 			res = Result{State: Unknown, Detail: "check failed"}
 		}

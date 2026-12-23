@@ -51,6 +51,9 @@
 - Build fake agent rows through one helper that fills every field the writer
   always sets, because impossible rows cannot prove a consumer handles real
   answers. Send deliberately malformed answers as raw bytes and label them.
+- A fake that embeds a nil interface must implement every method the tested
+  code calls, because a recovered nil dereference passes the test and on
+  Windows can corrupt the test binary's memory (golang/go#81238).
 - Key a fake's inventory and mutations by the target the call names, or
   assert its recorded call targets, so a call aimed at the wrong host or
   Compose project fails the test.
