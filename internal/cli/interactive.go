@@ -3,9 +3,12 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"time"
 
 	"github.com/charmbracelet/x/term"
 
@@ -16,8 +19,15 @@ import (
 // exitProcess ends the process. It is a variable so a test can stand in for it.
 var exitProcess = os.Exit
 
+// openSession is a variable so a test can stand in a connection.
+var openSession = agentclient.OpenSession
+
 // stdinChunk is how much of standard input one Stdin frame carries.
 const stdinChunk = 32 << 10
+
+// sessionLastFrameWait is how long the CLI reads on after a failed write, because the agent's last frame may already be on
+// its way. The wait is fixed: a terminal in raw mode has no working Ctrl-C until the session ends.
+const sessionLastFrameWait = 10 * time.Second
 
 // terminalSize is the size of the terminal on fd, or nil when it has none the agent would accept.
 func terminalSize(fd uintptr) *session.Size {
@@ -39,7 +49,7 @@ func runInteractive(ctx context.Context, t *agentclient.Target, req session.Requ
 		req.TTY = true
 		req.Size = terminalSize(screen.Fd())
 	}
-	conn, br, err := agentclient.OpenSession(ctx, t, req)
+	conn, br, err := openSession(ctx, t, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			fmt.Fprintln(errout, "interrupted")
@@ -55,7 +65,7 @@ func runInteractive(ctx context.Context, t *agentclient.Target, req session.Requ
 		}
 	})
 	defer stop()
-	w := session.NewWriter(sessionWriteCloser{Writer: conn, Closer: conn})
+	w := session.NewWriter(&sessionWriter{conn: conn})
 	if req.TTY {
 		state, err := term.MakeRaw(in.Fd())
 		if err != nil {
@@ -117,15 +127,24 @@ func sendSessionResize(w *session.Writer, size *session.Size) bool {
 	return w.Frame(session.Resize, size.Encode()) == nil
 }
 
-type sessionWriteCloser struct {
-	io.Writer
-	io.Closer
+// errSessionWrite refuses every write after a failed one, which may have cut a frame short.
+var errSessionWrite = errors.New("an earlier write to the session failed")
+
+// sessionWriter takes the CLI's frames to the agent. A failed write does not end the session, because the agent's last
+// frame may already be on its way: the reader ends it, within sessionLastFrameWait. session.Writer serializes the calls.
+type sessionWriter struct {
+	conn   net.Conn
+	failed bool
 }
 
-func (c sessionWriteCloser) Write(p []byte) (int, error) {
-	n, err := c.Writer.Write(p)
+func (w *sessionWriter) Write(p []byte) (int, error) {
+	if w.failed {
+		return 0, errSessionWrite
+	}
+	n, err := w.conn.Write(p)
 	if err != nil {
-		c.Close() //nolint:errcheck // Closing wakes the reader, which reports the failed session.
+		w.failed = true
+		_ = w.conn.SetReadDeadline(time.Now().Add(sessionLastFrameWait)) //nolint:errcheck // A closed connection already unblocks the reader.
 	}
 	return n, err
 }
@@ -138,7 +157,7 @@ func forwardSessionStdin(stdin io.Reader, w *session.Writer) {
 			return
 		}
 		if err != nil {
-			w.Frame(session.CloseStdin, nil) //nolint:errcheck // The connection writer closes on failure and the reader reports it.
+			w.Frame(session.CloseStdin, nil) //nolint:errcheck // The reader ends a session whose write failed.
 			return
 		}
 	}

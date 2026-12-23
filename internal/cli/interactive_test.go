@@ -1,17 +1,23 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
+	"time"
 
+	"kedgr/internal/agentclient"
 	"kedgr/internal/session"
 )
 
@@ -49,21 +55,22 @@ func (w *failFirstSessionWrite) Write(p []byte) (int, error) {
 	return w.Buffer.Write(p)
 }
 
-type countingSessionFailure struct{ writes int }
+// failingSessionConn refuses every write and counts what reached it.
+type failingSessionConn struct {
+	net.Conn
+	writes, closes int
+}
 
-func (w *countingSessionFailure) Write([]byte) (int, error) {
-	w.writes++
+func (c *failingSessionConn) Write([]byte) (int, error) {
+	c.writes++
 	return 0, errors.New("write failed")
 }
 
-type recordingSessionClose struct {
-	closed bool
-	closes int
-}
+func (c *failingSessionConn) Close() error                    { c.closes++; return nil }
+func (c *failingSessionConn) SetReadDeadline(time.Time) error { return nil }
 
-func (c *recordingSessionClose) Close() error { c.closed = true; c.closes++; return nil }
-
-func TestInteractiveClosesSessionWhenInputEndFails(t *testing.T) {
+// A failed write may have cut a frame short, so nothing more goes to the agent. The connection stays open for the reader.
+func TestInteractiveWritesNothingAfterAFailedWrite(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		input io.Reader
@@ -72,22 +79,97 @@ func TestInteractiveClosesSessionWhenInputEndFails(t *testing.T) {
 		{"final-data", iotest.DataErrReader(strings.NewReader("last bytes"))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			conn := &recordingSessionClose{}
-			w := &countingSessionFailure{}
-			forwardSessionStdin(tc.input, session.NewWriter(sessionWriteCloser{Writer: w, Closer: conn}))
-			if !conn.closed || w.writes != 1 {
-				t.Fatalf("failed input: closed=%v writes=%d", conn.closed, w.writes)
+			conn := &failingSessionConn{}
+			w := session.NewWriter(&sessionWriter{conn: conn})
+			forwardSessionStdin(tc.input, w)
+			if sendSessionResize(w, &session.Size{Rows: 24, Cols: 80}) || conn.writes != 1 || conn.closes != 0 {
+				t.Fatalf("after a failed write: writes=%d closes=%d, want 1 and 0", conn.writes, conn.closes)
 			}
 		})
 	}
 }
 
-func TestInteractiveClosesSessionWhenResizeFails(t *testing.T) {
-	conn := &recordingSessionClose{}
-	w := session.NewWriter(sessionWriteCloser{Writer: confirmationWriter{errors.New("write failed")}, Closer: conn})
-	if sendSessionResize(w, &session.Size{Rows: 24, Cols: 80}) || conn.closes != 1 {
-		t.Fatalf("failed resize: closes=%d, want 1", conn.closes)
+// runSessionOn runs an interactive session with some input over conn in place of a dialed connection.
+func runSessionOn(t *testing.T, conn net.Conn) (code int, out, errout string) {
+	t.Helper()
+	saved := openSession
+	openSession = func(context.Context, *agentclient.Target, session.Request) (net.Conn, *bufio.Reader, error) {
+		return conn, bufio.NewReader(conn), nil
 	}
+	t.Cleanup(func() { openSession = saved })
+	var stdout, stderr bytes.Buffer
+	code = runInteractive(context.Background(), nil, session.Request{}, strings.NewReader("typed\n"), &stdout, &stderr)
+	return code, stdout.String(), stderr.String()
+}
+
+// The agent's last frame can already be on its way when a write fails, so the reader still ends the session.
+func TestInteractiveReadsWhatTheAgentSentAfterAFailedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		frames []func(io.Writer)
+		code   int
+		errout string
+	}{
+		{"exit", []func(io.Writer){frame(session.Stdout, "last output\n"), frame(session.Exit, `{"code":7}`)}, 7, ""},
+		{"failure", []func(io.Writer){frame(session.Stdout, "last output\n"), frame(session.Failure, "the agent is stopping")}, 1, "the agent is stopping\n"},
+		{"no last frame", []func(io.Writer){frame(session.Stdout, "last output\n")}, 1, "the session ended unexpectedly\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reply bytes.Buffer
+			play(tc.frames...)(&reply)
+			synctest.Test(t, func(t *testing.T) {
+				conn := &writeFailThenReadConn{writeFailed: make(chan struct{}), waitSettled: synctest.Wait, reply: bytes.NewReader(reply.Bytes())}
+				code, out, errout := runSessionOn(t, conn)
+				if code != tc.code || out != "last output\n" || errout != tc.errout {
+					t.Fatalf("exit %d out %q err %q", code, out, errout)
+				}
+			})
+		})
+	}
+}
+
+func TestInteractiveEndsOnASilentAgentAfterAFailedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer server.Close()
+		start := time.Now()
+		code, out, errout := runSessionOn(t, &writeFailConn{Conn: client})
+		if code != 1 || out != "" || errout != "the session ended unexpectedly\n" {
+			t.Fatalf("exit %d out %q err %q", code, out, errout)
+		}
+		if elapsed := time.Since(start); elapsed != sessionLastFrameWait {
+			t.Fatalf("the session ended after %v, want %v", elapsed, sessionLastFrameWait)
+		}
+	})
+}
+
+// The bound counts from the failed write, so an agent that keeps sending cannot hold the session.
+func TestInteractiveEndsOnAnActiveAgentAfterAFailedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer server.Close()
+		sent := make(chan struct{})
+		defer func() { <-sent }()
+		go func() {
+			defer close(sent)
+			// Six frames, three of them inside the bound, then an Exit that only an unbounded session reads.
+			for range 6 {
+				<-time.After(sessionLastFrameWait * 3 / 10)
+				if session.WriteFrame(server, session.Stdout, []byte(".")) != nil {
+					return
+				}
+			}
+			frame(session.Exit, `{"code":0}`)(server)
+		}()
+		start := time.Now()
+		code, out, errout := runSessionOn(t, &writeFailConn{Conn: client})
+		if code != 1 || out != "..." || errout != "the session ended unexpectedly\n" {
+			t.Fatalf("exit %d out %q err %q", code, out, errout)
+		}
+		if elapsed := time.Since(start); elapsed != sessionLastFrameWait {
+			t.Fatalf("the session ended after %v, want %v", elapsed, sessionLastFrameWait)
+		}
+	})
 }
 
 // sessionAgent is an agent that serves one interactive session: it records the request and
