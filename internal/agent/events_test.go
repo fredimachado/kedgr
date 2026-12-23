@@ -94,7 +94,7 @@ func TestInventoryIsReadWhenDueNotAtEveryRebuild(t *testing.T) {
 		t.Helper()
 		now = now.Add(after)
 		var names []string
-		for _, c := range w.appChecks(context.Background(), m) {
+		for _, c := range mustAppChecks(t, w, m) {
 			names = append(names, c.Name())
 		}
 		slices.Sort(names)
@@ -144,13 +144,13 @@ func TestAFailedReadIsTriedAgainAtTheNextRebuild(t *testing.T) {
 	w.now = func() time.Time { return now }
 	m := &manifest.Manifest{Project: "shop", Apps: map[string]manifest.App{"api": {Kind: "image"}, "db": {Kind: "compose"}}}
 	runHub(t, d)
-	w.appChecks(context.Background(), m)
+	mustAppChecks(t, w, m)
 	d.setDown(true)
 	now = now.Add(monitor.InventoryEvery)
-	w.appChecks(context.Background(), m)
+	mustAppChecks(t, w, m)
 	failed := d.containerReads()
 	now = now.Add(time.Second)
-	w.appChecks(context.Background(), m)
+	mustAppChecks(t, w, m)
 	if d.containerReads() != failed+1 {
 		t.Fatalf("the read that failed was not tried again at the next rebuild: %d reads, %d before", d.containerReads(), failed)
 	}

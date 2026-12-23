@@ -197,7 +197,10 @@ func (w *Monitoring) checks(ctx context.Context) []monitor.Check {
 		ingress = &st
 	}
 	w.maintainHelper(ctx, mp)
-	out := w.builtins(ctx, ingressErr == nil, mp)
+	out, builtinErr := w.builtins(ctx, ingressErr == nil, mp)
+	if builtinErr != nil {
+		return nil
+	}
 	out = append(out, w.credentialChecks(mp, ingress)...)
 	out = append(out, w.driftChecks(ctx)...)
 	tokenChecks, tokenErr := w.tokenChecks(ctx)
@@ -241,9 +244,13 @@ func hasServiceProbe(probes map[string]manifest.Probe) bool {
 }
 
 // builtins returns the environment's app, startup and managed tunnel checks, and the Access check while a hostname is meant
-// to be protected.
-func (w *Monitoring) builtins(ctx context.Context, managed bool, m *manifest.Manifest) []monitor.Check {
-	out := append([]monitor.Check{}, w.appChecks(ctx, m)...)
+// to be protected. It returns the error of appChecks.
+func (w *Monitoring) builtins(ctx context.Context, managed bool, m *manifest.Manifest) ([]monitor.Check, error) {
+	app, err := w.appChecks(ctx, m)
+	if err != nil {
+		return nil, err
+	}
+	out := append([]monitor.Check{}, app...)
 	if w.cfg.startupChecks != nil {
 		for _, check := range w.cfg.startupChecks() {
 			result := monitor.Result{State: monitor.OK, Detail: check.Detail}
@@ -261,7 +268,7 @@ func (w *Monitoring) builtins(ctx context.Context, managed bool, m *manifest.Man
 	if w.deploy != nil && accessExpected(ctx, w.store) {
 		out = append(out, monitor.NewFunc(accessCheckName, accessCheckInterval, 1, w.accessStatus))
 	}
-	return out
+	return out, nil
 }
 
 // manifestChecks returns the probes, the peer checks, and the alert configuration of the running manifest.
@@ -428,8 +435,9 @@ func composeServiceNames(containers []engine.ComposeContainer) []string {
 // appChecks returns the restart check of every role of the apps Kedgr manages, and their down checks. Both are fed by the
 // one inventory read here. While the inventory, the task list or the operation state cannot be read, the checks of the last
 // good read keep running, and their results turn unknown as they age. While only the server of a Compose app cannot be read,
-// the checks of that app stay, unknown, and the others are judged.
-func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) []monitor.Check {
+// the checks of that app stay, unknown, and the others are judged. An error means that neither a good read of this run nor the
+// stored checks can say which app checks exist: a list without them would delete the stored ones with their open incidents.
+func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) ([]monitor.Check, error) {
 	now := w.clock()
 	if w.readDue(now) {
 		read, err := w.readInventory(ctx, now)
@@ -471,7 +479,7 @@ func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) []moni
 		out = append(out, unreadAppChecks(stored, out, unread)...)
 	}
 	w.lastApp = out
-	return out
+	return out, nil
 }
 
 // resumeDownIncidents gives the down watch every Compose service of the manifest whose down check is stored with an open
@@ -594,9 +602,9 @@ func (w *Monitoring) readInventory(ctx context.Context, now time.Time) (*invento
 
 // previousAppChecks are the checks to keep while the inventory cannot be read: those of the last good read, or, after a
 // restart of the agent, placeholders for the stored restart and down checks that report unknown.
-func (w *Monitoring) previousAppChecks(ctx context.Context) []monitor.Check {
+func (w *Monitoring) previousAppChecks(ctx context.Context) ([]monitor.Check, error) {
 	if len(w.lastApp) > 0 {
-		return w.lastApp
+		return w.lastApp, nil
 	}
 	return w.staleAppChecks(ctx)
 }
@@ -650,10 +658,10 @@ func (w *Monitoring) taskFailures(ctx context.Context, now time.Time) (map[strin
 
 // staleAppChecks keeps the stored restart and down checks of an earlier run in place, unknown, when no inventory has been
 // read since the agent started. Their stored states survive, so a restart does not send their alerts again.
-func (w *Monitoring) staleAppChecks(ctx context.Context) []monitor.Check {
+func (w *Monitoring) staleAppChecks(ctx context.Context) ([]monitor.Check, error) {
 	stored, err := w.store.Checks(ctx)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var out []monitor.Check
 	for _, s := range stored {
@@ -661,7 +669,7 @@ func (w *Monitoring) staleAppChecks(ctx context.Context) []monitor.Check {
 			out = append(out, unknownAppCheck(s.Name, "Docker inventory unavailable"))
 		}
 	}
-	return out
+	return out, nil
 }
 
 // inventory returns the apps and their replicas, as the API shows them.

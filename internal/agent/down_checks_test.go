@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -164,7 +166,7 @@ func TestDownAndRestartChecksShareOneInventoryRead(t *testing.T) {
 	w := NewMonitoring(monitoringConfig(""), e, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
 
 	names := map[string]bool{}
-	for _, c := range w.appChecks(context.Background(), m) {
+	for _, c := range mustAppChecks(t, w, m) {
 		names[c.Name()] = true
 	}
 	for _, want := range []string{"down:api/web", "down:shop-lab-db/db", "restarts:api/web", "restarts:shop-lab-db/db"} {
@@ -179,7 +181,7 @@ func TestDownAndRestartChecksShareOneInventoryRead(t *testing.T) {
 		t.Fatalf("the container list was read %d times for one rebuild, want 1", got)
 	}
 	// Without a manifest no Compose project is managed, so its services get no check.
-	for _, c := range w.appChecks(context.Background(), nil) {
+	for _, c := range mustAppChecks(t, w, nil) {
 		if strings.HasPrefix(c.Name(), "down:shop-lab-db/") {
 			t.Fatalf("unmanaged Compose service checked: %s", c.Name())
 		}
@@ -426,11 +428,21 @@ func (g *gapServers) readCount() int {
 	return g.reads
 }
 
+// mustAppChecks returns the app checks of w for m, which the store or an earlier read must be able to tell.
+func mustAppChecks(t *testing.T, w *Monitoring, m *manifest.Manifest) []monitor.Check {
+	t.Helper()
+	checks, err := w.appChecks(t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return checks
+}
+
 // runAppChecks rebuilds the app checks of w for m, as the monitor does, and runs each: "state detail" by name.
 func runAppChecks(t *testing.T, w *Monitoring, m *manifest.Manifest) map[string]string {
 	t.Helper()
 	out := map[string]string{}
-	for _, c := range w.appChecks(t.Context(), m) {
+	for _, c := range mustAppChecks(t, w, m) {
 		if _, twice := out[c.Name()]; twice {
 			t.Errorf("check %s is there twice", c.Name())
 		}
@@ -582,7 +594,8 @@ type gapRun struct {
 	ctrl     *deploy.Controller
 	handler  http.Handler
 	recorder hostedAlertRecorder
-	stop     func() // ends the running monitor, and is replaced by start
+	prepare  func(*Monitoring) // if set, start calls it before the monitor runs
+	stop     func()            // ends the running monitor, and is replaced by start
 }
 
 // newGapRun starts the monitoring. The caller stops it.
@@ -595,15 +608,11 @@ func newGapRun(t *testing.T, s *state.Store, g *gapServers) *gapRun {
 
 func (r *gapRun) start() {
 	w := NewMonitoring(monitoringConfig(""), r.engine, r.ctrl, func(string) {})
-	w.mon.Checks = func(ctx context.Context) []monitor.Check {
-		m, err := runningManifest(ctx, r.store)
-		if err != nil {
-			r.t.Errorf("running manifest: %v", err)
-			return nil
-		}
-		return w.appChecks(ctx, &m)
-	}
+	w.helper = newHelperManager(w.cfg.ID(), nil, nil) // The fake servers have no probe helper.
 	w.mon.Notifier = func(context.Context) (monitor.Notifier, time.Duration, error) { return &r.recorder, 0, nil }
+	if r.prepare != nil {
+		r.prepare(w)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -888,7 +897,7 @@ func TestStoredIncidentOfARemovedImageRoleIsNotResumed(t *testing.T) {
 	putDownIncident(t, s, "down:api/worker")
 	m := &manifest.Manifest{Project: "shop", Apps: map[string]manifest.App{"api": {Kind: "image"}}}
 	names := map[string]bool{}
-	for _, c := range w.appChecks(t.Context(), m) {
+	for _, c := range mustAppChecks(t, w, m) {
 		names[c.Name()] = true
 	}
 	if !names["down:api/web"] || names["down:api/worker"] {
@@ -918,6 +927,108 @@ func TestStoredIncidentOfAnImageRoleIsNotAComposeService(t *testing.T) {
 			expectChecks(t, runAppChecks(t, w, &manifest.Manifest{Project: "shop", Apps: apps}), map[string]string{check: "unknown 1 of 2 replicas running, not yet confirmed"})
 		})
 	}
+}
+
+// openHideableStore is openIngressStore with a function that makes one table of the store unreadable, and returns the one that
+// makes it readable again.
+func openHideableStore(t *testing.T) (*state.Store, func(table string) (show func())) {
+	t.Helper()
+	var dir string
+	s := openIngressStoreWithOpener(t, func(stateDir, keyFile, environment string) (*state.Store, error) {
+		dir = stateDir
+		return state.OpenForTest(stateDir, keyFile, environment)
+	})
+	rename := func(from, to string) {
+		db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer db.Close()
+		if _, err = db.Exec("ALTER TABLE " + from + " RENAME TO " + to); err != nil {
+			t.Error(err)
+		}
+	}
+	return s, func(table string) func() {
+		rename(table, table+"_hidden")
+		return func() { rename(table+"_hidden", table) }
+	}
+}
+
+// expectIncidents requires that exactly the checks of want are stored with an open incident.
+func (r *gapRun) expectIncidents(when string, want ...string) {
+	r.t.Helper()
+	stored, err := r.store.Checks(context.Background())
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var got []string
+	for _, c := range stored {
+		if c.Incident.State != "" {
+			got = append(got, c.Name)
+		}
+	}
+	if !slices.Equal(got, want) {
+		r.t.Fatalf("open incidents %s: %q, want %q", when, got, want)
+	}
+}
+
+// A rebuild after a restart of the agent that cannot read the stored checks does not know which app checks exist. It keeps them
+// with their open incidents, and they recover once the store answers and the services are well again.
+func TestUnreadableStoredChecksKeepTheirIncidentsOverARestart(t *testing.T) {
+	s, hide := openHideableStore(t)
+	synctest.Test(t, func(t *testing.T) {
+		recordRelease(t, s, "gap", gapManifest)
+		db, side := gapContainer{"demo-lab-db", "db", "running", 0}, gapContainer{"demo-lab-db", "side", "running", 0}
+		g := newGapServers(t, nil, map[string]gapContainer{"k1": db, "k2": side})
+		// The monitor may wake at the instant the wait ends: its work is let finish first.
+		advance := func(d time.Duration) {
+			<-time.After(d)
+			synctest.Wait()
+		}
+		r := newGapRun(t, s, g)
+		defer func() { r.stop() }()
+		// The deploy above keeps the app quiet for two minutes, and the restart checks warm up for ten.
+		advance(12 * time.Minute)
+		stopped, looping := db, side
+		stopped.state, looping.restarts = "exited", 3
+		g.setB("k1", &stopped)
+		g.setB("k2", &looping)
+		advance(5 * time.Minute)
+		incidents := []string{"down:demo-lab-db/db", "restarts:demo-lab-db/side"}
+		open := []string{"critical down:demo-lab-db/db", "warning restarts:demo-lab-db/side"}
+		r.expectIncidents("before the restart", incidents...)
+		r.expectAlerts("before the restart", open...)
+
+		r.stop()
+		var rebuilds atomic.Int32
+		r.prepare = func(w *Monitoring) {
+			w.mon.Checks = func(ctx context.Context) []monitor.Check {
+				if rebuilds.Add(1) == 1 {
+					// Only the reads of this list fail: the rebuild's own read comes after it.
+					defer hide("checks")()
+				}
+				return w.checks(ctx)
+			}
+		}
+		r.start()
+		synctest.Wait()
+		if got := rebuilds.Load(); got != 1 {
+			t.Fatalf("%d rebuilds at the start, want 1", got)
+		}
+		r.expectIncidents("after the failed rebuild", incidents...)
+		r.expectAlerts("after the failed rebuild", open...)
+
+		// The next rebuild is soon, not after the whole interval.
+		advance(10 * time.Second)
+		if got := rebuilds.Load(); got != 2 {
+			t.Fatalf("%d rebuilds after ten seconds, want 2", got)
+		}
+		g.setB("k1", &db)
+		advance(15 * time.Minute)
+		r.expectIncidents("once the services are well")
+		r.expectAlerts("once the services are well", append(open, "ok down:demo-lab-db/db", "ok restarts:demo-lab-db/side")...)
+	})
 }
 
 // putDownIncident stores name as the monitor does for a confirmed failure whose alert was sent.
