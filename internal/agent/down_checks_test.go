@@ -483,13 +483,13 @@ func TestComposeChecksSurviveUnreadableServer(t *testing.T) {
 					"down:shop-lab-web/web": gapRunning, "restarts:shop-lab-web/web": gapNoLoop}
 				for range 10 {
 					runAppChecks(t, w, m)
-					time.Sleep(time.Minute)
+					<-time.After(time.Minute)
 				}
 				expectChecks(t, runAppChecks(t, w, m), healthy)
 
 				g.setFault(fault)
 				for range 5 {
-					time.Sleep(time.Minute)
+					<-time.After(time.Minute)
 					before := g.readCount()
 					expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-db/db": gapUnread, "restarts:shop-lab-db/db": gapUnread,
 						"down:shop-lab-web/web": gapRunning, "restarts:shop-lab-web/web": gapNoLoop})
@@ -499,7 +499,7 @@ func TestComposeChecksSurviveUnreadableServer(t *testing.T) {
 				}
 
 				g.setFault("")
-				time.Sleep(time.Minute)
+				<-time.After(time.Minute)
 				expectChecks(t, runAppChecks(t, w, m), healthy)
 			})
 		})
@@ -529,14 +529,14 @@ func TestComposeChecksFollowTheirServer(t *testing.T) {
 			"down:shop-lab-db/db": gapRunning, "down:old/app": gapRunning})
 
 		g.setFault("list")
-		time.Sleep(time.Minute)
+		<-time.After(time.Minute)
 		gap := map[string]string{"down:shop-lab-web/web": gapRunning, "down:shop-lab-cache/cache": gapRunning,
 			"restarts:shop-lab-web/web": gapWatching, "restarts:shop-lab-cache/cache": gapWatching,
 			"down:shop-lab-db/db": gapUnread, "restarts:shop-lab-db/db": gapUnread, "down:old/app": gapUnread, "restarts:old/app": gapUnread}
 		expectChecks(t, runAppChecks(t, w, m), gap)
 
 		// A rebuild before the next read is due judges the same read again.
-		time.Sleep(30 * time.Second)
+		<-time.After(30 * time.Second)
 		before := g.readCount()
 		expectChecks(t, runAppChecks(t, w, m), gap)
 		if n := g.readCount(); n != before {
@@ -554,17 +554,17 @@ func TestComposeChecksFollowTheirServer(t *testing.T) {
 
 		// An app the manifest no longer has is not checked, though its server cannot be read.
 		delete(m.Apps, "legacy")
-		time.Sleep(time.Minute)
+		<-time.After(time.Minute)
 		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:old/app": "", "restarts:old/app": "", "down:shop-lab-db/db": gapUnread})
 
 		// b answers, and holds nothing: the app is stopped, and critical after two minutes of complete reads.
 		g.setFault("")
 		g.setB("k1", nil)
-		time.Sleep(time.Minute)
+		<-time.After(time.Minute)
 		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-db/db": gapShort, "restarts:shop-lab-db/db": ""})
-		time.Sleep(time.Minute)
+		<-time.After(time.Minute)
 		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-db/db": gapShort})
-		time.Sleep(time.Minute)
+		<-time.After(time.Minute)
 		expectChecks(t, runAppChecks(t, w, m), map[string]string{"down:shop-lab-db/db": gapShortFor2m, "down:shop-lab-web/web": gapRunning})
 	})
 }
@@ -597,9 +597,9 @@ func TestComposeInventoryGapKeepsIncidents(t *testing.T) {
 				g := newGapServers(t, nil, map[string]gapContainer{"k1": db, "k2": side})
 				ctrl := &deploy.Controller{Store: s, Environment: "lab"}
 				recorder := &hostedAlertRecorder{}
-				// The monitor may wake at the instant the sleep ends: its work is let finish first.
+				// The monitor may wake at the instant the wait ends: its work is let finish first.
 				advance := func(d time.Duration) {
-					time.Sleep(d)
+					<-time.After(d)
 					synctest.Wait()
 				}
 				start := func() (stop func()) {
