@@ -48,6 +48,9 @@ type Monitoring struct {
 	composeContainers func(ctx context.Context, m manifest.Manifest, app string) ([]engine.ComposeContainer, error)
 	// lastApp holds the restart and down checks of the last successful inventory, kept while Docker cannot be asked.
 	lastApp []monitor.Check
+	// downResumed is whether the down watch was given the stored incidents. That happens once per agent start: later, a role the
+	// watch no longer has was removed on purpose, and its stored check may still be there.
+	downResumed bool
 	// read is the last inventory read, which the restart and down watches are shown again at each rebuild until the next read
 	// is due. Only the monitor's goroutine uses it. readNow asks for the next rebuild to read the inventory: an event set it,
 	// or the last read failed.
@@ -445,6 +448,14 @@ func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) []moni
 	// manifest and which apps are quiet, and the age of the read is what makes the checks unknown once it is too old.
 	managed := managedRestartApps(w.read.apps, m, w.cfg.Environment)
 	unread := w.unreadComposeProjects(m)
+	if !w.downResumed {
+		stored, err := w.store.Checks(ctx)
+		if err != nil {
+			return w.previousAppChecks(ctx)
+		}
+		w.resumeDownIncidents(stored, m)
+		w.downResumed = true
+	}
 	w.watch.ObserveWithGaps(w.read.at, managed, w.read.failures, unread)
 	w.down.ObserveWithGaps(w.read.at, downApps(managed, m, w.cfg.Environment), quiet, unread)
 	out := append(w.watch.Checks(), w.down.Checks()...)
@@ -457,6 +468,32 @@ func (w *Monitoring) appChecks(ctx context.Context, m *manifest.Manifest) []moni
 	}
 	w.lastApp = out
 	return out
+}
+
+// resumeDownIncidents gives the down watch every Compose service of the manifest whose down check is stored with an open
+// incident. After a restart of the agent no inventory names a service whose containers are gone, and its check would be deleted
+// with the incident. The roles of an image app come from its bindings at every read, so one that is missing was removed on
+// purpose. A project that has the name of an app of another kind, or of the ingress connector, which no manifest lists, is left
+// out, because the stored name does not tell whose it is.
+func (w *Monitoring) resumeDownIncidents(stored []state.CheckState, m *manifest.Manifest) {
+	if m == nil {
+		return
+	}
+	for name, app := range m.Apps {
+		if app.Kind != "compose" {
+			continue
+		}
+		ref := api.AppRef{Kind: "compose", Name: m.ComposeProject(w.cfg.Environment, name)}
+		if other, ok := m.Apps[ref.Name]; ok && other.Kind != "compose" || ref.Name == manifest.ConnectorAppName {
+			continue
+		}
+		for _, s := range stored {
+			// An incident stays open while its check is unknown, so the state does not tell.
+			if service, ok := strings.CutPrefix(s.Name, monitor.DownCheckName(ref, "")); ok && s.Incident.State != "" {
+				w.down.Resume(ref, service)
+			}
+		}
+	}
 }
 
 // unreadComposeProjects returns the Compose projects of the manifest whose server the last inventory read could not read, each
