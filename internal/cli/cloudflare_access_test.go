@@ -858,6 +858,84 @@ func TestCloudflareAccessIncrementalConsentRequiresInteractiveTerminal(t *testin
 	}
 }
 
+// managedAccessFixture is shop/prod with an installed Access-capable credential, signed in with scopes. It has no
+// checkout and no project link.
+func managedAccessFixture(t *testing.T, scopes []string) (agent *fakeConnectAgent, cfg string, fake *cftest.OAuthFake, tokenID string) {
+	t.Helper()
+	agent = newFakeConnectAgent(t, "shop", "prod")
+	cfg = writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+	t.Chdir(t.TempDir()) // No checkout and no project link.
+
+	var zoneID string
+	fake, _ = setupCloudflareOAuthFixture(t, scopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
+		zoneID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+	})
+	accessPolicy, err := cloudflare.ResolvePolicy("acct-shop", cloudflare.Requirements{
+		DNS:     true,
+		Access:  true,
+		ZoneIDs: []string{zoneID},
+	}, cftestDefaultAccessGroups())
+	if err != nil {
+		t.Fatalf("ResolvePolicy: %v", err)
+	}
+	tokenID = "00000000000000000000000000000091"
+	if _, ok := fake.SeedAccountToken(cftest.SeedTokenFixture{
+		AccountID:     "acct-shop",
+		ID:            tokenID,
+		Name:          "kedgr-shop-prod-orig",
+		Status:        "active",
+		ProvisionerID: "000000000000000000000000000000a1",
+		Policies: []cftest.TokenPolicy{
+			{
+				Effect:    "allow",
+				Resources: map[string]string{"com.cloudflare.api.account.acct-shop": "*"},
+				PermissionGroups: []cftest.PermissionGroup{
+					{ID: cftest.TunnelWriteGroupID},
+					{ID: cftest.AccessAccountWriteGroupID},
+					{ID: cftest.AccessOrganizationsWriteGroupID},
+				},
+			},
+			{
+				Effect:    "allow",
+				Resources: map[string]string{"com.cloudflare.api.account.zone." + zoneID: "*"},
+				PermissionGroups: []cftest.PermissionGroup{
+					{ID: cftest.DNSWriteGroupID},
+					{ID: cftest.ZoneReadGroupID},
+				},
+			},
+		},
+	}); !ok {
+		t.Fatal("failed to seed existing Access token")
+	}
+
+	agent.credential.Mode = "managed"
+	agent.credential.SecretName = "CF_TOKEN"
+	agent.credential.AppliedAccountID = "acct-shop"
+	agent.credential.Revision = 2
+	agent.credential.AttemptID = "att-orig-access-1"
+	agent.credential.RequiredZoneIDs = []string{zoneID}
+	agent.credential.AccessOutstanding = true
+	agent.credential.Dependencies = []string{"access", "ingress"}
+	agent.credential.Current = &api.CloudflareTokenMetadata{
+		ID:                tokenID,
+		Name:              "kedgr-shop-prod-orig",
+		AccountID:         "acct-shop",
+		ClientID:          "000000000000000000000000000000a1",
+		ZoneIDs:           []string{zoneID},
+		AccessPermissions: true,
+		Policy:            accessPolicy,
+		CreatedAt:         time.Now().UTC().Add(-time.Hour),
+	}
+	agent.credential.Checks = []cloudflare.CapabilityCheck{
+		{Kind: "verify", ResourceID: tokenID, State: "ok"},
+		{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+		{Kind: "zone", ResourceID: zoneID, State: "ok"},
+		{Kind: "access_organizations", ResourceID: "acct-shop", State: "ok"},
+		{Kind: "access_apps", ResourceID: "acct-shop", State: "ok"},
+	}
+	return agent, cfg, fake, tokenID
+}
+
 func TestCloudflareRotateAccessFromStandardSessionWithoutCheckout(t *testing.T) {
 	t.Setenv("KEDGR_ENV", "")
 	standardScopes := []string{
@@ -867,77 +945,7 @@ func TestCloudflareRotateAccessFromStandardSessionWithoutCheckout(t *testing.T) 
 
 	setup := func(t *testing.T) (*fakeConnectAgent, string, *cftest.OAuthFake, string, chan string, *atomic.Int32) {
 		t.Helper()
-		agent := newFakeConnectAgent(t, "shop", "prod")
-		cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
-		t.Chdir(t.TempDir()) // No checkout and no project link.
-
-		var zoneID string
-		fake, _ := setupCloudflareOAuthFixture(t, standardScopes, []string{"acct-shop"}, func(f *cftest.OAuthFake) {
-			zoneID = f.AddAccount("acct-shop", "Shop").AddZone("example.com")
-		})
-		accessPolicy, err := cloudflare.ResolvePolicy("acct-shop", cloudflare.Requirements{
-			DNS:     true,
-			Access:  true,
-			ZoneIDs: []string{zoneID},
-		}, cftestDefaultAccessGroups())
-		if err != nil {
-			t.Fatalf("ResolvePolicy: %v", err)
-		}
-		const oldTokenID = "00000000000000000000000000000091"
-		if _, ok := fake.SeedAccountToken(cftest.SeedTokenFixture{
-			AccountID:     "acct-shop",
-			ID:            oldTokenID,
-			Name:          "kedgr-shop-prod-orig",
-			Status:        "active",
-			ProvisionerID: "000000000000000000000000000000a1",
-			Policies: []cftest.TokenPolicy{
-				{
-					Effect:    "allow",
-					Resources: map[string]string{"com.cloudflare.api.account.acct-shop": "*"},
-					PermissionGroups: []cftest.PermissionGroup{
-						{ID: cftest.TunnelWriteGroupID},
-						{ID: cftest.AccessAccountWriteGroupID},
-						{ID: cftest.AccessOrganizationsWriteGroupID},
-					},
-				},
-				{
-					Effect:    "allow",
-					Resources: map[string]string{"com.cloudflare.api.account.zone." + zoneID: "*"},
-					PermissionGroups: []cftest.PermissionGroup{
-						{ID: cftest.DNSWriteGroupID},
-						{ID: cftest.ZoneReadGroupID},
-					},
-				},
-			},
-		}); !ok {
-			t.Fatal("failed to seed existing Access token")
-		}
-
-		agent.credential.Mode = "managed"
-		agent.credential.SecretName = "CF_TOKEN"
-		agent.credential.AppliedAccountID = "acct-shop"
-		agent.credential.Revision = 2
-		agent.credential.AttemptID = "att-orig-access-1"
-		agent.credential.RequiredZoneIDs = []string{zoneID}
-		agent.credential.AccessOutstanding = true
-		agent.credential.Dependencies = []string{"access", "ingress"}
-		agent.credential.Current = &api.CloudflareTokenMetadata{
-			ID:                oldTokenID,
-			Name:              "kedgr-shop-prod-orig",
-			AccountID:         "acct-shop",
-			ClientID:          "000000000000000000000000000000a1",
-			ZoneIDs:           []string{zoneID},
-			AccessPermissions: true,
-			Policy:            accessPolicy,
-			CreatedAt:         time.Now().UTC().Add(-time.Hour),
-		}
-		agent.credential.Checks = []cloudflare.CapabilityCheck{
-			{Kind: "verify", ResourceID: oldTokenID, State: "ok"},
-			{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
-			{Kind: "zone", ResourceID: zoneID, State: "ok"},
-			{Kind: "access_organizations", ResourceID: "acct-shop", State: "ok"},
-			{Kind: "access_apps", ResourceID: "acct-shop", State: "ok"},
-		}
+		agent, cfg, fake, oldTokenID := managedAccessFixture(t, standardScopes)
 
 		var browserOpens atomic.Int32
 		authURLCh := make(chan string, 4)

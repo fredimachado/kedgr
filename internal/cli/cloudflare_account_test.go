@@ -263,6 +263,57 @@ func TestConnectAccountChangedDuringAuthorization(t *testing.T) {
 	})
 }
 
+// A recorded account is not chosen again after the authorization, so an identity without it cannot read what the
+// new credential needs.
+func TestRecordedAccountNotGrantedDuringAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(args []string, out, errout io.Writer) int
+		want string
+	}{
+		{"connect", runCloudflareConnect, "Cloudflare account acct-shop is not accessible to the current Cloudflare session"},
+		{"rotate", runCloudflareRotate, "Cloudflare permission-group lookup failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KEDGR_ENV", "")
+			t.Setenv("CI", "")
+			scopes, _ := cfoauth.ProfileScopes("dns")
+			agent, cfg, fake, installed := managedAccessFixture(t, scopes)
+			fake.AddAccount("acct-first", "First").AddZone("example.com")
+			if err := agentclient.WriteProjectLinks(cfg, agentclient.ProjectLinks{"shop": writeAccessManifestFixture(t, t.TempDir(), accessProtectedManifest)}); err != nil {
+				t.Fatal(err)
+			}
+			browsers := 0
+			upgraded := append(slices.Clone(scopes), cfoauth.ScopeAccessWrite, cfoauth.ScopeAccessAcctWrite)
+			cloudflareBrowserOpener = func(_ context.Context, link string) error {
+				browsers++
+				rt, err := cloudflareRuntimeProvider()
+				if err != nil {
+					return err
+				}
+				return completeFakeStartURL(link, fake, rt.ClientID, upgraded, "acct-first")
+			}
+			oldTTY, oldConfirm := cloudflareIsTTY, cloudflareConfirmFunc
+			t.Cleanup(func() { cloudflareIsTTY, cloudflareConfirmFunc = oldTTY, oldConfirm })
+			cloudflareIsTTY = func(any) bool { return true }
+			cloudflareConfirmFunc = func(context.Context, io.Writer, string, string) (bool, error) { return true, nil }
+
+			before := len(fake.Calls())
+			var out, errs bytes.Buffer
+			if code := tc.run([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs); code != 1 || !strings.Contains(errs.String(), tc.want) {
+				t.Errorf("exit %d, want 1 with %q\nstdout: %s\nstderr: %s", code, tc.want, out.String(), errs.String())
+			}
+			if browsers != 1 {
+				t.Errorf("opened the browser %d times, want once", browsers)
+			}
+			assertNoCredentialIssued(t, agent, fake.Calls()[before:])
+			if deleted := deletedTokenIDs(fake.Calls()[before:]); len(deleted) != 0 || agent.credential.Current.ID != installed {
+				t.Errorf("deleted tokens %v and left %s installed, want no deletion and %s", deleted, agent.credential.Current.ID, installed)
+			}
+		})
+	}
+}
+
 // ingressKedgrYMLWithoutAccount is ingressKedgrYML without its Cloudflare account.
 var ingressKedgrYMLWithoutAccount = strings.Replace(ingressKedgrYML, "    account_id: acct\n", "", 1)
 
