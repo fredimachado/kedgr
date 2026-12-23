@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
-	"sort"
 	"strings"
 
 	"kedgr/internal/api"
@@ -14,6 +13,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/logs"
 	"kedgr/internal/manifest"
+	"kedgr/internal/redact"
 )
 
 // managedLogServices reads the services of the cluster, and managedLogContainers each container on the server that runs it.
@@ -162,53 +162,33 @@ func managedLogSecrets(ctx context.Context, d *deploy.Controller, services manag
 			}
 		}
 	}
-	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
 	return values, nil
 }
-func redactRecords(rows []logs.Record, secrets []string, re *regexp.Regexp) []logs.Record {
+
+const logSecretMarker = "[REDACTED]"
+
+// newLogMatcher builds the matcher for the secrets of one request, whose lines all go through it.
+func newLogMatcher(secrets []string) *redact.Matcher {
+	values := make([][]byte, len(secrets))
+	for i, s := range secrets {
+		values[i] = []byte(s)
+	}
+	return redact.New(values)
+}
+
+// redactLogs hides the secrets in rows and keeps those whose redacted message matches re, so a filter cannot find a secret.
+func redactLogs(rows []logs.Record, matcher *redact.Matcher, re *regexp.Regexp) []logs.Record {
 	out := make([]logs.Record, 0, len(rows))
 	for _, r := range rows {
-		if r.Truncated && len(secrets) > 0 {
+		if r.Truncated {
 			prefix := strings.TrimSuffix(r.Message, logs.TruncationMarker)
-			r.Message = redactCutPrefix(prefix, secrets) + logs.TruncationMarker
+			r.Message = string(matcher.ReplaceCut([]byte(prefix), logSecretMarker)) + logs.TruncationMarker
 		} else {
-			for _, s := range secrets {
-				if s != "" {
-					r.Message = strings.ReplaceAll(r.Message, s, "[REDACTED]")
-				}
-			}
+			r.Message = string(matcher.Replace([]byte(r.Message), logSecretMarker))
 		}
 		if re == nil || re.MatchString(r.Message) {
 			out = append(out, r)
 		}
 	}
 	return out
-}
-
-func redactCutPrefix(prefix string, secrets []string) string {
-	var out strings.Builder
-	coveredUntil := 0
-	for i := 0; i < len(prefix); i++ {
-		end := coveredUntil
-		for _, secret := range secrets {
-			if secret == "" {
-				continue
-			}
-			remaining := prefix[i:]
-			if strings.HasPrefix(remaining, secret) {
-				end = max(end, i+len(secret))
-			} else if len(remaining) < len(secret) && strings.HasPrefix(secret, remaining) {
-				end = len(prefix)
-			}
-		}
-		if end > i {
-			if i >= coveredUntil {
-				out.WriteString("[REDACTED]")
-			}
-			coveredUntil = end
-		} else {
-			out.WriteByte(prefix[i])
-		}
-	}
-	return out.String()
 }

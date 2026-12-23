@@ -1259,7 +1259,7 @@ env:
 
 - A reference is `${NAME}`, where NAME is the name of a secret of the environment, written as a secret name is (letters, digits and `_`, not starting with a digit). `$$` writes one `$`. Any other `$` is an error. There are no defaults, no nesting and no references to other variables.
 - The agent fills the template in when it deploys. The manifest and the release keep the template, and never the result.
-- The filled value is a secret. `config show` prints the template, which holds no secret value. Plans, diagnostics, `exec` output and logs show the filled value as `[redacted]`, as they show any secret's value, and the secret inside it is redacted too.
+- The filled value is a secret. `config show` prints the template, which holds no secret value. Plans, diagnostics and `exec` output show the filled value as `[redacted]` and logs show it as `[REDACTED]`, as they show any secret's value, and the secret inside it is redacted too.
 - `config validate` refuses a malformed reference and names its file and line. `secret list --manifest-dir` lists a secret that only a template reads when it is not stored, and a deploy stops before it changes anything when one is missing: `secret POSTGRES_PASSWORD is not set`.
 - A variable is in one of `plain`, `secret` and `template`.
 - A reference cannot ask for URL encoding. A value from `kedgr secret generate`, which is hex unless you ask for another format, needs none. A password with `@`, `/` or `:` in it does, so do not use one in a URL template.
@@ -1775,7 +1775,7 @@ The name `TUNNEL_TOKEN` is reserved for managed ingress. You cannot use it for y
 
 - For `api`, Kedgr passes plain and secret values as container environment variables, so `POSTGRES_PASSWORD` is an environment variable of the `web` containers.
 - For `postgres` and `redis`, Kedgr writes them into the project's `.env` file (readable only by the agent). The Compose file reads them as `${POSTGRES_PASSWORD}` and passes them on in `environment:`.
-- Secret values are replaced by `[redacted]` in logs the agent returns, in deploy records, in diagnostics and in plans.
+- Secret values are replaced by `[REDACTED]` in logs the agent returns, and by `[redacted]` in deploy records, in diagnostics and in plans.
 
 #### Rotating a secret
 
@@ -2349,7 +2349,7 @@ Each line is the time in UTC, the source and the message. The source is the role
 | `--role <name>` | Show logs for one image app role, Compose service, or Swarm service. |
 | `--replica <id>` | Only one replica. Use the task id or the container id that `describe` shows, or a prefix of at least 6 characters of either, such as the 12 characters a log line shows. A prefix that matches more than one replica is refused: give more characters. |
 
-Kedgr reads logs straight from Docker and stores none. Anything that looks like a managed secret value is shown as `[redacted]`. For history and search, send logs to a log backend from your apps.
+Kedgr reads logs straight from Docker and stores none. A managed secret value is shown as `[REDACTED]`, also when the app wrote it with JSON or Go escapes. For history and search, send logs to a log backend from your apps.
 
 #### Server and Docker numbers
 

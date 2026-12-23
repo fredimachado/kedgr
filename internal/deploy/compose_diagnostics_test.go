@@ -134,7 +134,7 @@ func TestComposeCutInsideAnEscapedSecret(t *testing.T) {
 		for i, secret := range secrets {
 			values[i] = []byte(secret)
 		}
-		return composeCredentialEnds([]byte(data), values, newSecretMatcher(values), id, regexp.MustCompile(id.TokenExpression()), true)[0]
+		return composeCredentialEnds([]byte(data), newSecretMatcher(values), id, regexp.MustCompile(id.TokenExpression()), true)[0]
 	}
 	for r, forms := range map[string][]string{
 		`"`:    {`\"`, `\u0022`, `\U00000022`, `\x22`, `\042`},
