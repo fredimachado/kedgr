@@ -274,7 +274,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	case hasMissingOrg:
 		res.Management = "access_organization_missing"
 		res.status.ActionRequired = ""
-		res.Recovery = append(res.Recovery, fmt.Sprintf("set up a Cloudflare Zero Trust organization for account %s, then re-run kedgr cloudflare status --context %s", cur.AccountID, targetRef))
+		res.Recovery = append(res.Recovery, cloudflareAccessOrganizationRecovery("status", targetRef, cur.AccountID))
 	case hasUnavailable:
 		res.Management = "unavailable_readback"
 		res.status.ActionRequired = ""

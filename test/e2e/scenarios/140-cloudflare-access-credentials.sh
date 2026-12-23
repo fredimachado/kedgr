@@ -582,6 +582,21 @@ YML
 "$CF_CLI_BIN" context link --manifest-dir "$inv_dir/.kedgr" --config "$cfg" >/dev/null || die "link inv project"
 "$BIN" secret set CF_TOKEN --project "$inv_proj" -e "$inv_env" --config "$cfg" <"$manual_file" >/dev/null || die "seed manual secret for step 6"
 
+# 6. A missing Zero Trust organization stops the preview and the migration before a token is created.
+creates_before=$(curl_local -fsS "http://$addr/_fake/calls" | jq '[.[] | select(.Operation=="tokens_create")] | length') || die "count tokens before the missing organization"
+for args in --dry-run "--confirm $inv_proj/$inv_env"; do
+  # The fake answers one organization read per fault.
+  curl_local -fsS -X POST -H 'Content-Type: application/json'     --data-binary "$(jq -nc --arg a "$acct_id" '{operation:"access_organizations",account_id:$a,phase:"before",mode:"status",status:404}')"     "http://$addr/_fake/faults" >/dev/null || die "inject missing organization"
+  code=0
+  # shellcheck disable=SC2086 # The confirmation is a flag and its value.
+  outorg=$("$CF_CLI_BIN" cloudflare connect --context "$inv_proj/$inv_env" --config "$cfg" $args 2>&1) || code=$?
+  [ "$code" -eq 1 ] || die "missing organization should exit 1 with $args, got $code" "$outorg"
+  grep -Fq "Cloudflare Zero Trust organization not found for this account; set up a Cloudflare Zero Trust organization for account $acct_id, then re-run kedgr cloudflare connect --context $inv_proj/$inv_env" <<<"$outorg" || die "missing organization has no next step with $args" "$outorg"
+done
+creates_after=$(curl_local -fsS "http://$addr/_fake/calls" | jq '[.[] | select(.Operation=="tokens_create")] | length') || die "count tokens after the missing organization"
+[ "$creates_after" = "$creates_before" ] || die "missing organization created a token" "$creates_before -> $creates_after"
+pass "step 6: a missing Zero Trust organization stops connect before a token is created"
+
 # 6a. Refused identity-provider reads stop migration and keep manual secret intact.
 curl_local -fsS -X POST -H 'Content-Type: application/json' \
   --data-binary "$(jq -nc --arg a "$acct_id" '{operation:"access_identity_providers",account_id:$a,phase:"before",mode:"status",status:403}')" \

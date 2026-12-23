@@ -35,6 +35,7 @@ type cloudflarePlan struct {
 
 	incomplete            bool
 	incompleteReason      string
+	incompleteRecovery    string
 	missingScopes         []string
 	additionalConsent     bool
 	authorizedAdditional  bool
@@ -333,6 +334,12 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 		plan.Action = "create"
 		plan.expiryKnown = true
 		plan.Added, plan.Retained = splitFreshGrants(plannedGrants, cleanupOnlySet)
+	}
+	if plan.accessPermissions && slices.Contains([]string{"create", "migrate", "replace"}, plan.Action) {
+		if recovery, missing := missingCloudflareAccessOrganization(ctx, client, "connect", target, account.ID); missing != nil {
+			plan = incompleteCloudflarePlan(plan, account.ID, missing.Error(), nil)
+			plan.incompleteRecovery = recovery
+		}
 	}
 	return plan, nil
 }
@@ -763,7 +770,7 @@ func runCloudflareConnect(args []string, out, errout io.Writer) (code int) {
 		return 1
 	}
 
-	if opts.dryRun || (plan.incomplete && !plan.additionalConsent) {
+	if opts.dryRun {
 		if opts.asJSON {
 			if err := writeCloudflareConnectJSON(out, plan); err != nil {
 				fmt.Fprintln(errout, err)

@@ -371,6 +371,12 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", recovery, cloudflareOutcome{}), scopeErr
 	}
 
+	if plan.accessPermissions {
+		if recovery, missing := missingCloudflareAccessOrganization(ctx, opClient, "rotate", target, cur.AccountID); missing != nil {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", recovery, cloudflareOutcome{Installed: true}), missing
+		}
+	}
+
 	// Step 4: Show intended replacement and confirm.
 	groupNames := make(map[string]string, len(groups))
 	for _, g := range groups {
