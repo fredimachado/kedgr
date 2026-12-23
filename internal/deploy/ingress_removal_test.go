@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -12,6 +14,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/manifest"
 	"kedgr/internal/state"
 )
 
@@ -120,18 +123,70 @@ func TestIngressRemovalChangesNothingWhenTheConnectorCannotBeDeleted(t *testing.
 // A destroy removes the apps and their routes before managed ingress, so it must know about the connector up front.
 func TestDestroyIsRefusedWholeWhenTheConnectorCannotBeDeleted(t *testing.T) {
 	f := newDestroyFixture(t, true)
+	rel, err := f.store.Applied(context.Background(), manifest.ConnectorAppName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The connector runs an image Kedgr pulled, so the plan lists that image only while it counts the connector as going.
+	f.docker.images = []engine.InventoryImage{{ID: "id-acquired", RepoDigests: []string{acquiredRef, rel.Digest}}}
+	want := f.plan(nil)
+	if !slices.Equal(want.Images, []string{acquiredRef}) {
+		t.Fatalf("images of the plan before the fault %v, want %s", want.Images, acquiredRef)
+	}
+	want.Blockers = []string{connectorUnconfirmed}
 	f.labelConnector("kedgr.environment", "other")
 	f.calls.reset()
-	req := Request{DeployRequest: api.DeployRequest{Kind: "destroy", Confirm: f.ctrl.id().String(), AllowRecreate: true, DryRun: true}}
-	p, err := f.ctrl.Plan(context.Background(), Actor{ID: "admin", Admin: true}, req)
-	if err != nil || !slices.Equal(p.Destroy.Blockers, []string{connectorUnconfirmed}) {
-		t.Errorf("destroy plan %+v, %v; want the blocker %q", p.Destroy, err, connectorUnconfirmed)
+	if got := f.plan(nil); !reflect.DeepEqual(got, want) {
+		t.Errorf("destroy plan %+v, want %+v", got, want)
 	}
 	if op := f.destroy("destroy", nil); op.State != "failed" || op.Err != connectorUnconfirmed {
 		t.Errorf("destroy %s: %q, want it refused with %q", op.State, op.Err, connectorUnconfirmed)
 	}
 	if calls := f.calls.all(); len(calls) != 0 {
 		t.Fatalf("a refused destroy wrote: %v", calls)
+	}
+}
+
+// With only the connector deployed, no app's removal reads Docker first. The refusal must name the connector even when the
+// rest of the plan cannot be read.
+func TestDestroyNamesTheConnectorWhenThePlanCannotBeRead(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault func(t *testing.T, f *ingressFixture, dir string)
+	}{
+		{"Docker fails every call", func(t *testing.T, f *ingressFixture, _ string) {
+			silent := engine.New(filepath.Join(t.TempDir(), "docker.sock"), "test", nil)
+			f.ctrl.Engine, f.ctrl.Hosts = silent.Cluster(), EngineHosts(silent.Hosts())
+		}},
+		{"bindings unreadable", func(t *testing.T, _ *ingressFixture, dir string) {
+			failureProbeSQL(t, dir, `ALTER TABLE bindings RENAME TO bindings_hidden`)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			f := newIngressFixtureWithStore(t, openStoreAt(t, dir))
+			f.applyIngress("apply", ingressManifest(t, ""))
+			tc.fault(t, f, dir)
+			f.calls.reset()
+
+			req := Request{DeployRequest: api.DeployRequest{Kind: "destroy", Confirm: f.ctrl.id().String(), DryRun: true}}
+			p, err := f.ctrl.Plan(t.Context(), Actor{ID: "admin", Admin: true}, req)
+			refused := err != nil && err.Error() == connectorUnconfirmed ||
+				err == nil && slices.Equal(p.Destroy.Blockers, []string{connectorUnconfirmed})
+			if !refused {
+				t.Errorf("dry run: %v, plan %+v; want it refused with %q", err, p.Destroy, connectorUnconfirmed)
+			}
+			req.RequestID, req.DryRun = "destroy", false
+			if op := f.run(req); op.State != "failed" || op.Err != connectorUnconfirmed {
+				t.Errorf("destroy %s: %q, want it refused with %q", op.State, op.Err, connectorUnconfirmed)
+			}
+			if calls := f.calls.all(); len(calls) != 0 || f.connectorMissing() {
+				t.Errorf("a refused destroy wrote %v; connector missing %v", calls, f.connectorMissing())
+			}
+			if _, err := f.store.Ingress(t.Context()); err != nil {
+				t.Errorf("stored ingress after a refused destroy: %v", err)
+			}
+		})
 	}
 }
 

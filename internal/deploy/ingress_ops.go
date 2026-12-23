@@ -847,29 +847,32 @@ type boundConnector struct {
 }
 
 // readConnector returns what removeConnector deletes, and fails when a bound service could not be deleted now. It changes
-// nothing, so a removal can ask before it touches Cloudflare. Without a bound service it does not need Docker.
+// nothing, so a removal can ask before it touches Cloudflare. Without a bound service it does not need Docker. The bindings
+// it could read come with an error too, for a plan that lists them.
 func (c *Controller) readConnector(ctx context.Context) (boundConnector, error) {
 	bindings, err := c.Store.Bindings(ctx, manifest.ConnectorAppName)
+	conn := boundConnector{bindings: bindings}
 	if err != nil || len(bindings) == 0 {
-		return boundConnector{}, err
+		return conn, err
 	}
 	if c.engine() == nil {
-		return boundConnector{}, errors.New("Docker unavailable") //nolint:staticcheck // Docker is a proper name.
+		return conn, errors.New("Docker unavailable") //nolint:staticcheck // Docker is a proper name.
 	}
 	rel, err := c.Store.Applied(ctx, manifest.ConnectorAppName)
 	if err != nil {
-		return boundConnector{}, err
+		return conn, err
 	}
 	m, err := manifest.DecodeRelease(rel.Manifest, true)
 	if err != nil {
-		return boundConnector{}, err
+		return conn, err
 	}
+	conn.project = m.Project
 	for _, b := range bindings {
-		if _, _, err := c.removableConnectorService(ctx, m.Project, b.Name); err != nil {
-			return boundConnector{}, err
+		if _, _, err := c.removableConnectorService(ctx, conn.project, b.Name); err != nil {
+			return conn, err
 		}
 	}
-	return boundConnector{project: m.Project, bindings: bindings}, nil
+	return conn, nil
 }
 
 // removableConnectorService reads a service bound to the connector app. The service must still carry Kedgr's labels for this
