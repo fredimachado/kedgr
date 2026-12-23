@@ -4136,6 +4136,8 @@ The status line shows the connection (`agent unreachable — retrying in 4s` whe
 | `q` | Quit with exit `0` |
 | `ctrl+c` | Interrupt and exit `130` |
 
+If reading or resizing the terminal fails, the UI prints `ui stopped:` with the reason and exits `1`. A cancelled context still exits `130` with no message.
+
 #### Actions
 
 The views only read. A change goes through one overlay, and **nothing is sent until you confirm in it**:

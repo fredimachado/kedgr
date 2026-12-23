@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"time"
 
 	"kedgr/internal/agentclient"
@@ -161,14 +162,23 @@ func (model *Model) exitResult(err error, stderr io.Writer) dashboardResult {
 	if model.interrupted {
 		return dashboardResult{code: 130}
 	}
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, tea.ErrProgramKilled) {
-		fmt.Fprintln(stderr, "ui stopped:", model.c.target.Redact(err.Error()))
-		return dashboardResult{code: 1}
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, tea.ErrProgramKilled) {
+	if uiCancelled(err) {
 		return dashboardResult{code: 130}
 	}
+	if err != nil {
+		fmt.Fprintln(stderr, "ui stopped:", model.c.target.Redact(uiStoppedText(err)))
+		return dashboardResult{code: 1}
+	}
 	return dashboardResult{pickAgain: model.pickAgain}
+}
+
+// uiCancelled reports whether a program ended because it was cancelled. The library also wraps a terminal failure in ErrProgramKilled, so only the bare error is a cancellation.
+func uiCancelled(err error) bool {
+	return errors.Is(err, context.Canceled) || err == tea.ErrProgramKilled
+}
+
+func uiStoppedText(err error) string {
+	return strings.TrimPrefix(err.Error(), tea.ErrProgramKilled.Error()+": ")
 }
 
 // isTerminal reports whether a stream is a terminal.

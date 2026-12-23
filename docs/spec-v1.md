@@ -1333,7 +1333,10 @@ The status line shows the connection (a spinner while a request is under way; `a
 | `a`, `x` | Approve, reject the selected pending request on the Approvals tab |
 | `r` | Refresh now |
 | `?` | Help |
-| `q`, `ctrl+c` | Quit |
+| `q` | Quit with exit `0` |
+| `ctrl+c` | Interrupt and exit `130` |
+
+A terminal read or resize failure prints `ui stopped:` with the reason and exits `1`. A cancelled context exits `130` silently.
 
 The views read the agent API: the apps every 3 seconds, the lock and the number of pending approvals every 5, the approvals every 5 while their tab is open, the history of an app when its detail opens and every 10 seconds after, `servers` every 5 seconds and `df` every 30 seconds on the Server tab (scoped with `?server=` when a server is selected), and two event streams (`logs?follow=1` and `stats?watch=1`, with `?server=` for the selected server) that run only while their tab is open. The views only read: a change is made only through an action, below.
 

@@ -746,3 +746,49 @@ func TestRunDashboardReportsHowItEnded(t *testing.T) {
 		})
 	}
 }
+
+// failInputReader ends the program the way a broken terminal does: the first Read fails.
+type failInputReader struct{ err error }
+
+func (r failInputReader) Read([]byte) (int, error) { return 0, r.err }
+
+// TestUIPickerReportsTerminalReadFailure drives the real context picker through runWithUI with a failing input reader.
+func TestUIPickerReportsTerminalReadFailure(t *testing.T) {
+	path := switchFixture(t)
+	var out, errs bytes.Buffer
+	dashboards := 0
+	dashboard := func(context.Context, *agentclient.Target, io.Reader, io.Writer, io.Writer) dashboardResult {
+		dashboards++
+		return dashboardResult{}
+	}
+	code := runWithUI(t.Context(), []string{"--config", path}, failInputReader{errors.New("read input: device gone")}, &out, &errs, func(any) bool { return true }, chooseFilteredContext, dashboard)
+	if code != 1 || errs.String() != "ui stopped: read input: device gone\n" || dashboards != 0 {
+		t.Fatalf("code %d dashboards %d stderr %q", code, dashboards, errs.String())
+	}
+}
+
+// TestRunDashboardReportsTerminalReadFailure drives the real event loop with a failing input reader.
+// A pending return to the picker must not win over the failure.
+func TestRunDashboardReportsTerminalReadFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		pickAgain bool
+	}{
+		{"idle", false},
+		{"returning to picker", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newTestModel(t, 120, 40)
+			m.pickAgain = tc.pickAgain
+			var errs bytes.Buffer
+			inputErr := errors.New("read input: device gone with secret-token-value")
+			_, err := tea.NewProgram(m, tea.WithContext(t.Context()), tea.WithoutSignalHandler(), tea.WithInput(failInputReader{inputErr}), tea.WithOutput(io.Discard)).Run()
+			m.shutdown()
+			got := m.exitResult(err, &errs)
+			wantPrint := "ui stopped: read input: device gone with [redacted]\n"
+			if got != (dashboardResult{code: 1}) || errs.String() != wantPrint {
+				t.Fatalf("got %+v, stderr %q", got, errs.String())
+			}
+		})
+	}
+}
