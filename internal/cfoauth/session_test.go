@@ -898,20 +898,169 @@ func TestLockSessionCancellationReleasesWaiter(t *testing.T) {
 	}
 }
 
-func TestLoginRefusesToOverwriteUnreadableSession(t *testing.T) {
+func TestLoginRefusesUnreadableSessionBeforeAuthorize(t *testing.T) {
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	const clientID = "client-precheck"
+
+	seedPayload := func(t *testing.T, raw string) (*Manager, *credtest.Memory, string) {
+		t.Helper()
+		_, srv := newTestFakeServer(t)
+		store := credtest.NewMemory()
+		if err := store.Set(sessionKey, raw); err != nil {
+			t.Fatal(err)
+		}
+		client := newTestClient(t, srv.URL, clientID)
+		mgr, err := NewManager(client, store, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mgr, store, raw
+	}
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "unreadable-text", raw: `{"v":999,"corrupt":true}`},
+		{
+			name: "other-client",
+			raw: func() string {
+				payload, err := encodeSession(Session{
+					Version:  sessionVersion,
+					ClientID: "client-other",
+					Grant: Grant{
+						AccessToken:  "access-other",
+						RefreshToken: "refresh-other",
+						Scopes:       scopes,
+						IssuedAt:     now,
+						ExpiresAt:    now.Add(time.Hour),
+					},
+				}, ServiceName("prod", "client-other"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return payload
+			}(),
+		},
+		{
+			name: "other-version",
+			raw: fmt.Sprintf(
+				`{"v":2,"c":%q,"a":"access-v2","r":"refresh-v2","s":["account-settings.read","zone.read","offline_access"],"i":%d,"e":%d}`,
+				clientID, now.Unix(), now.Add(time.Hour).Unix(),
+			),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, store, raw := seedPayload(t, tc.raw)
+			started := false
+			_, err := mgr.Login(context.Background(), Authorization{
+				Scopes: scopes,
+				Start: func(string) error {
+					started = true
+					return errors.New("Authorize Start must not run for an unreadable saved session")
+				},
+			})
+			if started {
+				t.Fatal("Authorize Start was called")
+			}
+			if !errors.Is(err, ErrCorruptSession) {
+				t.Fatalf("err = %v, want ErrCorruptSession", err)
+			}
+			got, getErr := store.Get(sessionKey)
+			if getErr != nil || got != raw {
+				t.Fatalf("stored session changed: got %q err %v", got, getErr)
+			}
+		})
+	}
+}
+
+func TestLoginAllowsExpiredSavedSession(t *testing.T) {
 	fake, srv := newTestFakeServer(t)
 	store := credtest.NewMemory()
 	dir := t.TempDir()
-	const corrupt = `{"v":999,"corrupt":true}`
-	if err := store.Set(sessionKey, corrupt); err != nil {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	const clientID = "client-expired-login"
+	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+
+	raw, err := encodeSession(Session{
+		Version:  sessionVersion,
+		ClientID: clientID,
+		Grant: Grant{
+			AccessToken: "old-access",
+			Scopes:      scopes,
+			IssuedAt:    now.Add(-2 * time.Hour),
+			ExpiresAt:   now.Add(-1 * time.Hour),
+		},
+	}, ServiceName("prod", clientID))
+	if err != nil {
 		t.Fatal(err)
 	}
-	client := newTestClient(t, srv.URL, "client-corrupt")
+	if err := store.Set(sessionKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, decErr := decodeSession(raw, clientID); decErr != nil {
+		t.Fatalf("expired session must decode: %v", decErr)
+	}
+
+	client := newTestClient(t, srv.URL, clientID)
+	client.now = func() time.Time { return now }
 	mgr, err := NewManager(client, store, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	mgr.now = func() time.Time { return now }
+
+	inspected, err := mgr.Inspect(context.Background())
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if inspected.State != StateExpired {
+		t.Fatalf("Inspect state = %q, want %q", inspected.State, StateExpired)
+	}
+
+	info := loginThroughFake(t, mgr, fake, clientID, "g-expired-login", scopes, 3600)
+	if info.State != StateSignedIn || !info.Persistent {
+		t.Fatalf("info = %+v, want signed_in persistent", info)
+	}
+	got, getErr := store.Get(sessionKey)
+	if getErr != nil || got == raw {
+		t.Fatalf("login did not replace expired session: err=%v same=%v", getErr, got == raw)
+	}
+}
+
+func TestLoginRefusesToOverwriteUnreadableSession(t *testing.T) {
+	fake, srv := newTestFakeServer(t)
+	store := credtest.NewMemory()
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	const clientID = "client-corrupt"
 	scopes := []string{ScopeAccountSettingsRead, ScopeZoneRead, ScopeOfflineAccess}
+	readable, err := encodeSession(Session{
+		Version:  sessionVersion,
+		ClientID: clientID,
+		Grant: Grant{
+			AccessToken:  "access-before",
+			RefreshToken: "refresh-before",
+			Scopes:       scopes,
+			IssuedAt:     now,
+			ExpiresAt:    now.Add(time.Hour),
+		},
+	}, ServiceName("prod", clientID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(sessionKey, readable); err != nil {
+		t.Fatal(err)
+	}
+	client := newTestClient(t, srv.URL, clientID)
+	mgr, err := NewManager(client, store, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const corrupt = `{"v":999,"corrupt":true}`
 	simErr := make(chan error, 1)
 	started := false
 	ctx, cancel := context.WithCancel(context.Background())
@@ -920,10 +1069,13 @@ func TestLoginRefusesToOverwriteUnreadableSession(t *testing.T) {
 		Scopes: scopes,
 		Start: func(startURL string) error {
 			started = true
+			if setErr := store.Set(sessionKey, corrupt); setErr != nil {
+				return setErr
+			}
 			go func() {
 				parsed, _ := url.Parse(startURL)
 				fake.Configure(cftest.OAuthConfig{
-					ClientID:    "client-corrupt",
+					ClientID:    clientID,
 					GrantID:     "g-corrupt",
 					RedirectURI: "http://" + parsed.Host + "/oauth/callback",
 					Scopes:      scopes,
@@ -956,10 +1108,11 @@ func TestLoginRefusesToOverwriteUnreadableSession(t *testing.T) {
 			return nil
 		},
 	})
-	if started {
-		if e := <-simErr; e != nil {
-			t.Fatalf("sim: %v", e)
-		}
+	if !started {
+		t.Fatal("Authorize Start was not called")
+	}
+	if e := <-simErr; e != nil {
+		t.Fatalf("sim: %v", e)
 	}
 	if !errors.Is(err, ErrCorruptSession) {
 		t.Fatalf("err = %v, want ErrCorruptSession", err)
