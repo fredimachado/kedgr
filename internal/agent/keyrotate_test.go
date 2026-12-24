@@ -163,6 +163,35 @@ func TestRotateKeyWithAFailedCommitAnswersKeyRotationIncomplete(t *testing.T) {
 	}
 }
 
+// After such a commit the store seals nothing until the agent restarts. Every request that stores a secret is refused with
+// what the operator must do, and nothing is stored or held.
+func TestAFailedRotationCommitRefusesToStoreSecrets(t *testing.T) {
+	f := newApprovalFixtureWithOpener(t, true, nil, state.Open)
+	f.s.FailRotationCommitForTest(errors.New("the answer to the commit was lost"))
+	if w := f.call("POST", "/key/rotate", apAdminToken, `{}`); w.Code != http.StatusInternalServerError {
+		t.Fatalf("rotate with a failed commit: %d %s", w.Code, w.Body.String())
+	}
+	for path, body := range map[string]string{
+		"/secrets":          `{"name":"A","value":"v"}`,
+		"/secrets/import":   `{"secrets":[{"name":"A","value":"v"}]}`,
+		"/secrets/generate": `{"name":"A"}`,
+	} {
+		w := f.call("POST", path, apAdminToken, body)
+		if w.Code != http.StatusInternalServerError || strings.TrimSpace(w.Body.String()) != keyRotationIncomplete {
+			t.Errorf("%s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	if w := f.call("POST", "/secrets", apAgentAdmin, `{"name":"A","value":"v"}`); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("a request to hold: %d %s", w.Code, w.Body.String())
+	}
+	if got, err := f.s.Secrets(t.Context()); err != nil || len(got) != 0 {
+		t.Errorf("a refused secret was stored: %+v %v", got, err)
+	}
+	if got, err := f.s.Approvals(t.Context(), "", f.now); err != nil || len(got) != 0 {
+		t.Errorf("a refused request was held: %+v %v", got, err)
+	}
+}
+
 func TestDoctorReportsTheActiveKeyIDAcrossRotation(t *testing.T) {
 	f := newApprovalFixtureWithOpener(t, false, nil, state.Open)
 	doctor := func() string {

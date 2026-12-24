@@ -31,7 +31,8 @@ func deriveBackupKey(raw []byte) ([32]byte, error) {
 
 func backupKeyRecord(id string) string { return "backup_key:" + id }
 
-// CurrentBackupKey is the backup key derived from the state key the store seals with now, and that key's ID.
+// CurrentBackupKey is the backup key derived from the state key the store seals with now, and that key's ID. After a rotation
+// whose commit reported an error it is still right: if the commit applied, it retired this same backup key.
 func (s *Store) CurrentBackupKey() (id string, secret [32]byte, err error) {
 	k := s.ring().current
 	secret, err = deriveBackupKey(k.raw)

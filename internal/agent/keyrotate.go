@@ -27,7 +27,7 @@ func (rt *routeRuntime) serveKeyRotate(call routeCall, read readRouteBody[api.Dr
 		writeError(w, 409, "conflict", "the state key cannot be rotated while an operation runs or the deploy lock is held")
 		return
 	case errors.Is(err, state.ErrKeyFiles):
-		writeError(w, 500, "key_rotation_incomplete", state.ErrKeyFiles.Error())
+		operationError(w, err)
 		return
 	case err != nil:
 		writeError(w, 500, "key_rotation_failed", "key rotation failed")

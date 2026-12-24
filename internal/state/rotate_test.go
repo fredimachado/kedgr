@@ -603,6 +603,111 @@ func TestRotateKeyOverAMissingKeyFileFailsIntoAStateOpenSettles(t *testing.T) {
 	}
 }
 
+// A commit that reports an error does not say which key the state is sealed with. Until Open settles it, the store reads
+// everything and seals nothing, whether or not the commit applied, so no value depends on a key that a later
+// ForgetPreviousKey deletes.
+func TestAFailedRotationCommitStopsSealingUntilTheStoreIsOpenedAgain(t *testing.T) {
+	lost := errors.New("the answer to the commit was lost")
+	for _, tc := range []struct {
+		name string
+		fail func(*Store)
+	}{
+		{"the commit applied", func(s *Store) { s.FailRotationCommitForTest(lost) }},
+		{"the commit did not apply", func(s *Store) { s.commitRotation = func(*sql.Tx) error { return lost } }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir, keyFile, _ := templateStore(t)
+			ctx := context.Background()
+			opID := fillState(t, s)
+			// An earlier rotation leaves a previous key for ForgetPreviousKey to delete.
+			if _, err := s.RotateKey(ctx, rotator, false); err != nil {
+				t.Fatal(err)
+			}
+			before := s.KeyID()
+			tc.fail(s)
+			if _, err := s.RotateKey(ctx, rotator, false); !errors.Is(err, ErrKeyFiles) {
+				t.Fatalf("rotate with a failing commit: %v, want ErrKeyFiles", err)
+			}
+
+			readsEverything(t, s, opID)
+			if err := s.PutSecret(ctx, rotator, SecretInfo{Name: "NEW"}, []byte("new-value")); !errors.Is(err, ErrKeyFiles) {
+				t.Errorf("a new secret: %v, want ErrKeyFiles", err)
+			}
+			if _, _, err := s.Secret(ctx, "NEW"); !errors.Is(err, sql.ErrNoRows) {
+				t.Errorf("the refused secret was stored: %v", err)
+			}
+			snapshot := filepath.Join(t.TempDir(), "state.db")
+			if _, err := s.Snapshot(ctx, snapshot); !errors.Is(err, ErrKeyFiles) {
+				t.Errorf("a snapshot: %v, want ErrKeyFiles", err)
+			}
+			if _, err := os.Stat(snapshot); !os.IsNotExist(err) {
+				t.Errorf("the refused snapshot left a file: %v", err)
+			}
+			if s.HasPreviousKey() {
+				t.Error("the store promises to drop a previous key at the next snapshot, which it refuses")
+			}
+			if _, err := s.BeginPark(ctx, rotator, "192.0.2.1:7443", "192.0.2.2:7443", nil, nil); !errors.Is(err, ErrKeyFiles) {
+				t.Errorf("the start of a move: %v, want ErrKeyFiles", err)
+			}
+			if _, ok, err := s.Handoff(ctx); ok || err != nil {
+				t.Errorf("the refused move was recorded: %v %v", ok, err)
+			}
+			// A snapshot that was taken before the rotation can finish after it.
+			files := keyDir(t, keyFile)
+			if err := s.ForgetPreviousKey(ctx, before); err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(keyDir(t, keyFile), files) {
+				t.Error("ForgetPreviousKey changed the key files")
+			}
+			readsEverything(t, s, opID)
+			backupID, backupKey, err := s.CurrentBackupKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = s.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			reopened, err := Open(dir, keyFile, "prod")
+			if err != nil {
+				t.Fatalf("open after the failed commit: %v", err)
+			}
+			t.Cleanup(func() { reopened.Close() })
+			readsEverything(t, reopened, opID)
+			if err = reopened.PutSecret(ctx, rotator, SecretInfo{Name: "NEW"}, []byte("new-value")); err != nil {
+				t.Fatalf("a new secret after open: %v", err)
+			}
+			id, err := reopened.Snapshot(ctx, snapshot)
+			if err != nil {
+				t.Fatalf("a snapshot after open: %v", err)
+			}
+			if err = reopened.ForgetPreviousKey(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+			if err = reopened.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			alone, err := Open(dir, keyFile, "prod")
+			if err != nil {
+				t.Fatalf("open with the current key alone: %v", err)
+			}
+			defer alone.Close()
+			if alone.HasPreviousKey() {
+				t.Error("the previous key was not forgotten")
+			}
+			readsEverything(t, alone, opID)
+			if _, v, err := alone.Secret(ctx, "NEW"); err != nil || string(v) != "new-value" {
+				t.Errorf("the new secret: %q %v", v, err)
+			}
+			if got, err := alone.BackupKey(ctx, backupID); err != nil || got != backupKey {
+				t.Errorf("the key of a workload backup made before the store was opened again: %v", err)
+			}
+		})
+	}
+}
+
 // A <key>.next beside a key file that cannot be read still marks an unsettled rotation: the refusal names the key files, not a
 // read failure.
 func TestRotateKeyIsRefusedWithAnUnreadableKeyFileBesideANextKey(t *testing.T) {

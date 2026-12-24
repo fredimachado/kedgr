@@ -61,10 +61,13 @@ func newStateKey(raw []byte) (stateKey, error) {
 }
 
 // keyring is the keys a store opens values with: the current one, which seals, and the others it still reads, which are the
-// previous key between a rotation and the next state snapshot.
+// previous key between a rotation and the next state snapshot. In an unsettled ring the commit of a rotation reported an error,
+// so the state may be sealed with current or with one of the others: both open values, and nothing is sealed until Open settles
+// which it is.
 type keyring struct {
-	current stateKey
-	others  []stateKey
+	current   stateKey
+	others    []stateKey
+	unsettled bool
 }
 
 func (r keyring) find(id keyID) (stateKey, bool) {
@@ -136,17 +139,31 @@ func (s *Store) ring() keyring {
 	return s.keys
 }
 
+// settledKey is the key the state is sealed with, or ErrKeyFiles while the ring is unsettled.
+func (s *Store) settledKey() (stateKey, error) {
+	r := s.ring()
+	if r.unsettled {
+		return stateKey{}, ErrKeyFiles
+	}
+	return r.current, nil
+}
+
 func (s *Store) seal(record string, p []byte) ([]byte, error) { return s.sealFor(s.env, record, p) }
 func (s *Store) open(record string, b []byte) ([]byte, error) { return s.openFor(s.env, record, b) }
 
 // sealFor and openFor name the environment of the value, which is the store's own except while a rotation reseals a row that
 // belongs to another one.
 func (s *Store) sealFor(env, record string, p []byte) ([]byte, error) {
-	return sealWith(s.ring().current, env, record, p)
+	k, err := s.settledKey()
+	if err != nil {
+		return nil, err
+	}
+	return sealWith(k, env, record, p)
 }
 func (s *Store) openFor(env, record string, b []byte) ([]byte, error) {
 	return openWith(s.ring(), env, record, b)
 }
 
-// KeyID is the ID of the key the store seals with now: 16 hex characters that name the key and never reveal it.
+// KeyID is the ID of the key the store seals with now: 16 hex characters that name the key and never reveal it. After a rotation
+// whose commit reported an error it is the key from before that rotation.
 func (s *Store) KeyID() string { return s.ring().current.id.String() }

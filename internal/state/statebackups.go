@@ -164,14 +164,18 @@ func (s *Store) StateBackupHistory(ctx context.Context) (StateBackupHistory, err
 // Snapshot writes a consistent copy of the database to path, which must not exist yet. The copy holds every secret still sealed
 // and never the key, which is not in the database. It is taken while the agent keeps running. It returns the ID of the key
 // the copy is sealed with, which is the key a restore needs. A rotation cannot run between the copy and that answer: both
-// happen while this call holds the store's only connection.
+// happen while this call holds the store's only connection. It refuses with ErrKeyFiles after a rotation whose commit reported
+// an error, because the copy could need either key.
 func (s *Store) Snapshot(ctx context.Context, path string) (keyID string, err error) {
 	conn, err := s.conn(ctx)
 	if err != nil {
 		return "", err
 	}
 	defer conn.Close()
-	keyID = s.KeyID()
+	key, err := s.settledKey()
+	if err != nil {
+		return "", err
+	}
 	// The file is created here, private, because VACUUM INTO accepts only a path that is missing or an empty file.
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -185,7 +189,7 @@ func (s *Store) Snapshot(ctx context.Context, path string) (keyID string, err er
 		os.Remove(path) //nolint:errcheck // The VACUUM error determines the result; removal cleans the failed snapshot.
 		return "", err
 	}
-	return keyID, nil
+	return key.id.String(), nil
 }
 
 // SchemaVersion returns the database's schema version, which the snapshot records.
