@@ -1099,6 +1099,27 @@ func TestAComposeJobStaysRunningWhenDockerCannotSayWhetherItsCommandEnded(t *tes
 	}
 }
 
+// A server that never answers holds whoever asks for the job for execCheckLimit, and no longer.
+func TestTheQuestionAboutACommandLeftRunningIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, started := lingeringRig(t, &fakeExecs{})
+		r.sched.ExecRunning = func(ctx context.Context, _ LingeringExec) (bool, error) {
+			<-ctx.Done()
+			return false, ctx.Err()
+		}
+		if run, err := r.sched.RunAndWait(t.Context(), "dump", "manual"); err != nil || run.Status != "failed" {
+			t.Fatalf("run %+v %v", run, err)
+		}
+		begin := time.Now()
+		if _, err := r.sched.Start(t.Context(), "dump", "manual"); !errors.Is(err, ErrJobRunning) {
+			t.Fatalf("manual run while the server is silent: %v", err)
+		}
+		if waited := time.Since(begin); waited != execCheckLimit || started() != 1 {
+			t.Fatalf("waited %v, %d runs started", waited, started())
+		}
+	})
+}
+
 func TestAManualComposeRunThatTimesOutKeepsTheJobRunning(t *testing.T) {
 	ctx := context.Background()
 	execs := &fakeExecs{running: true}

@@ -26,10 +26,7 @@ func NewJobs(c Config, e *engine.Engine, d *deploy.Controller, log *slog.Logger)
 	if e == nil || d == nil || d.Store == nil {
 		return nil
 	}
-	host, err := agentHost(e)
-	if err != nil {
-		return nil
-	}
+	hs := e.Hosts()
 	store := d.Store
 	return &jobs.Scheduler{
 		Env:   c.Environment,
@@ -40,10 +37,31 @@ func NewJobs(c Config, e *engine.Engine, d *deploy.Controller, log *slog.Logger)
 		},
 		Runner: jobs.RunnerFunc(d.RunJob),
 		ExecRunning: func(ctx context.Context, x jobs.LingeringExec) (bool, error) {
+			server := x.Server
+			if server == "" {
+				server = hs.AgentServer()
+			}
+			host, err := hs.Host(ctx, server)
+			if serverGone(err) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
 			return host.ExecRunning(ctx, x.ID)
 		},
 		Log: log,
 	}
+}
+
+// serverGone reports whether err, a failed host lookup, says that no node of the cluster has the server's name, or that the
+// one that has it is not registered. Nobody can ever answer for an exec there, and waiting for an answer would hold its job
+// until the agent restarts, so the exec counts as ended, as one that Docker no longer holds does. Any other fault, such as a
+// server that is unreachable or runs an unsupported node, can pass. A server that is only renamed counts as gone too.
+func serverGone(err error) bool {
+	var unknown *engine.UnknownServerError
+	var fault *engine.ServerError
+	return errors.As(err, &unknown) || errors.As(err, &fault) && fault.Fault == engine.ServerUnregistered
 }
 
 // appJobs returns the jobs of the running manifest that belong to an app of the inventory, or nil when there are
