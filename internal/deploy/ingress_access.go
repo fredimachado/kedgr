@@ -1343,15 +1343,32 @@ func (s *ingressSync) putRoutes(ctx context.Context, cfg cloudflare.TunnelConfig
 	return nil
 }
 
-// recordSession stores the application session of the pass's Access block with the environment's ingress, so a later
-// rollback keeps it (D7). A rollback, and a pass without an Access block, leave the stored session as it is.
+// recordSession stores the application session with the environment's ingress, where ingress status reads it and a later
+// rollback finds it (D7). It is the only place that decides the value: the session of the pass's Access block, stored once
+// the applications have it. A pass without the block keeps the value while the environment records any application, of
+// this app or another, and empties it after the last. It asks the application rows, not the intents: an intent is stored
+// before its application exists, and turns public before that application goes. A rollback leaves the value as it is.
+// When prepareAccess fails half way, some applications may already have the new session while the old one stays stored;
+// the next successful run settles both.
 func (s *ingressSync) recordSession(ctx context.Context) error {
-	if s.access == nil || s.rollback || s.st.TunnelID == "" {
+	if s.rollback || s.st.TunnelID == "" {
 		return nil
 	}
-	session := accessSession(s.access)
+	session := ""
+	if s.access != nil {
+		session = accessSession(s.access)
+	}
 	if session == s.st.AccessSession {
 		return nil
+	}
+	if s.access == nil {
+		apps, err := s.c.Store.AccessApplications(ctx, "")
+		if err != nil {
+			return errIngressState
+		}
+		if len(apps) > 0 {
+			return nil
+		}
 	}
 	st := s.st
 	st.AccessSession = session

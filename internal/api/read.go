@@ -117,9 +117,10 @@ type IngressStatus struct {
 	Connector  []RoleStatus  `json:"connector"`
 	Routes     []RouteStatus `json:"routes"`
 	Problems   []string      `json:"problems,omitempty"`
-	// While a hostname is meant to be protected, AccessSession is the configured application session and GlobalSession
-	// the account's global session as Cloudflare reports it, or "unavailable" when it cannot be read.
-	// GlobalSessionShorter says the global session ends first. All three are empty otherwise.
+	// While a hostname is meant to be protected, AccessSession is the session Kedgr last gave the Access applications,
+	// empty before the first one, and GlobalSession the account's global session as Cloudflare reports it, or
+	// "unavailable" when it cannot be read. GlobalSessionShorter says the global session ends first. All three are empty
+	// otherwise.
 	AccessSession        string `json:"access_session,omitempty"`
 	GlobalSession        string `json:"global_session,omitempty"`
 	GlobalSessionShorter bool   `json:"global_session_shorter,omitempty"`

@@ -746,10 +746,12 @@ func (c *Controller) runIngress(ctx context.Context, op state.Operation, actor A
 	if err := c.checkForeignTunnel(ctx, t.account, tunnel.ID); err != nil {
 		return fail(stepIngressOwnership, err)
 	}
-	st := state.IngressState{AccountID: t.account, APITokenSecret: t.secret, TunnelID: tunnel.ID, TunnelName: t.tunnelName, DNS: t.dns}
-	if t.access != nil {
-		st.AccessSession = accessSession(t.access)
+	// The applications still have the session of an earlier run; recordSession replaces it once they have the new one.
+	previous, err := c.Store.Ingress(ctx)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fail(stepIngressRecording, errIngressState)
 	}
+	st := state.IngressState{AccountID: t.account, APITokenSecret: t.secret, TunnelID: tunnel.ID, TunnelName: t.tunnelName, DNS: t.dns, AccessSession: previous.AccessSession}
 	if err = record(ctx, op.ID, st); err != nil {
 		return fail(stepIngressRecording, errIngressState)
 	}

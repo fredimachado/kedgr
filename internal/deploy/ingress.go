@@ -512,18 +512,21 @@ func (s *ingressSync) dnsRemoval(ctx context.Context, row state.IngressRoute) (d
 	return step, nil
 }
 
-// apply writes the work of a plan. It prepares the Access objects of protected hostnames first, then writes the tunnel
-// configuration, with every guard in place, when it changed, then the DNS records of the wanted hostnames, then the
-// removals, and last the Access cleanup, so an application goes only after its rule and record are settled. It writes
-// nothing when the plan has conflicts, and no route or record when Access preparation fails. What a write made Kedgr's
-// is stored before the next write that can fail: a later run would take an unrecorded rule for somebody else's, and an
-// unrecorded adopted record for Kedgr's own.
+// apply writes the work of a plan. It prepares the Access objects of protected hostnames first and stores their session,
+// then writes the tunnel configuration, with every guard in place, when it changed, then the DNS records of the wanted
+// hostnames, then the removals, and last the Access cleanup, so an application goes only after its rule and record are
+// settled. It writes nothing when the plan has conflicts, and no route or record when Access preparation fails. What a
+// write made Kedgr's is stored before the next write that can fail: a later run would take an unrecorded rule for
+// somebody else's, and an unrecorded adopted record for Kedgr's own.
 func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
 	plan, steps := work.Plan, work.DNS
 	if len(plan.Conflicts) > 0 {
 		return errIngressConflict
 	}
 	if err := s.prepareAccess(ctx, &work.Access); err != nil {
+		return err
+	}
+	if err := s.recordSession(ctx); err != nil {
 		return err
 	}
 	cfg, err := work.Access.guardedConfig(work.Config)
@@ -608,10 +611,11 @@ func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
 			return errIngressState
 		}
 	}
-	if err := s.recordSession(ctx); err != nil {
+	if err := s.finishAccess(ctx, work.Access); err != nil {
 		return err
 	}
-	return s.finishAccess(ctx, work.Access)
+	// The cleanup may have ended the last application that had the session.
+	return s.recordSession(ctx)
 }
 
 // storeRoute records the route of one wanted hostname. before is the row of an earlier run, if any; action is what the

@@ -2974,6 +2974,9 @@ opening another protected app and can be shorter; Kedgr never changes it.
 Its top-level `access_session` and `global_session` describe the application
 and global sessions; `global_session_shorter` appears only when true.
 All three are empty and omitted from JSON with no protected intent.
+`access_session` is the session Kedgr last gave the Access applications. A run
+that fails before it updates them leaves the value as it was, or omitted when
+there was none.
 A route includes `access` and `access_session` only when it has a recorded
 Access application; public routes omit both.
 Text output notes when the global login is shorter. Unavailable Cloudflare

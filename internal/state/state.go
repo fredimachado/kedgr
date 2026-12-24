@@ -176,8 +176,8 @@ type Audit struct {
 type IngressState struct {
 	AccountID, APITokenSecret, TunnelID, TunnelName string
 	DNS                                             bool
-	// AccessSession is the application session of the applied ingress.cloudflare.access, such as "168h". It is empty
-	// when Access is not configured.
+	// AccessSession is the application session of the last ingress.cloudflare.access whose applications Kedgr prepared,
+	// such as "168h". It is empty before the first, and once a run without that block finds no application left.
 	AccessSession string
 	Updated       time.Time
 }
