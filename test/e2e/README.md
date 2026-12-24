@@ -30,9 +30,9 @@ selected=$(bash test/e2e/shard.sh 1 2 smoke) &&
 ```
 
 Use a count of 7 and omit the scope to select a full shard.
-`durations.txt` uses Actions run 46096508758 as its original baseline. Scenarios 71 and 75–78 use main run 46209424070
-at `7ae1558`. The measurements include fixture setup and run from each scenario's start to the next scenario's start.
-For the last scenario in a shard, the original baseline ends at the summary and the later run ends at its PASS line.
+`durations.txt` was last refreshed as a whole from Actions run 51498218409 at `4bab22bd`, except scenarios 55, 57, 60
+and 61, which keep their earlier values. The measurements include fixture setup and run from each scenario's start to
+the next scenario's start. The last scenario in a shard ends at its PASS line.
 When a main-run measurement is unavailable, use a timed harness run including fixture setup, then replace it with a later
 main-run measurement. The shard script retains a median fallback and assigns the longest scenarios to the lightest shard,
 then runs each shard in name order.
