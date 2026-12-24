@@ -152,6 +152,76 @@ type aliasIntent struct {
 	projectGiven, configGiven, dirGiven bool
 }
 
+// programCommands are the public built-ins that programs run, where no one reads a warning about a hidden alias.
+var programCommands = []string{"agent", "node", "mcp"}
+
+// warnHiddenAlias says that the built-in command of the typed line runs although the manifest has an alias of its name, as
+// one written for a CLI without that command does. The command still runs, and a manifest that cannot be read says nothing
+// here: a command that needs it reports it.
+func warnHiddenAlias(errout io.Writer, args []string) {
+	if len(args) == 0 || !slices.Contains(publicCommands, args[0]) || slices.Contains(programCommands, args[0]) {
+		return
+	}
+	cmd := args[0]
+	line, err := readAliasLine(args[1:])
+	// An empty --manifest-dir turns discovery off.
+	if err == nil && line.dir != "" && manifest.HasAlias(line.dir, line.env, cmd) {
+		fmt.Fprintf(errout, "warning: the built-in command %s hides the manifest's alias %s: rename the alias\n", cmd, cmd)
+	}
+}
+
+// aliasLine is what the words after a command's name say about finding its alias, read before any command parses them. rest
+// is every other word, and flags and manifestDir are the selector words as given.
+type aliasLine struct {
+	dir, env, project, config string
+	fromVariable              bool // env is $KEDGR_ENV
+	projectGiven, configGiven bool
+	flags, manifestDir, rest  []string
+}
+
+func readAliasLine(args []string) (aliasLine, error) {
+	l := aliasLine{dir: manifest.DefaultDir()}
+	envGiven := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			l.rest = append(l.rest, args[i:]...)
+			break
+		}
+		switch a {
+		case "-e", "--project", "--config", "--manifest-dir":
+			if i+1 == len(args) {
+				return aliasLine{}, fmt.Errorf("missing value for %s", a)
+			}
+			i++
+			if refusal := agentclient.FlagValueRefusal(a, args[i]); refusal != "" {
+				return aliasLine{}, errors.New(refusal)
+			}
+			switch a {
+			case "-e":
+				l.env = args[i]
+				envGiven = true
+				l.flags = append(l.flags, a, args[i])
+			case "--config":
+				l.config = args[i]
+				l.configGiven = true
+				l.flags = append(l.flags, a, args[i])
+			case "--project":
+				l.project = args[i]
+				l.projectGiven = true
+				l.flags = append(l.flags, a, args[i])
+			case "--manifest-dir":
+				l.dir = args[i]
+				l.manifestDir = []string{a, args[i]}
+			}
+		default:
+			l.rest = append(l.rest, a)
+		}
+	}
+	l.env, l.fromVariable = agentclient.EnvironmentName(l.env, envGiven)
+	return l, nil
+}
+
 // expandAlias returns the command line the alias cmd of the manifest stands for. The person's -e, --config and --manifest-dir
 // go right after the alias's first word, and every other argument the person gave goes at the end. ok reports whether cmd is
 // an alias of the manifest. When it is not, err says why cmd is unknown. When it is, but the manifest's aliases cannot run,
@@ -159,51 +229,18 @@ type aliasIntent struct {
 // --manifest-dir, and the command still has to find its project in that directory, not in the one it runs in. intent holds the
 // selectors extracted from the invocation for the dispatcher to check after the real parsers run.
 func expandAlias(cmd string, args []string) (expanded []string, dir string, intent *aliasIntent, ok bool, err error) {
-	dir, env, project, config := manifest.DefaultDir(), "", "", ""
-	var envGiven, projectGiven, configGiven bool
-	var flags, manifestDir, rest []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			rest = append(rest, args[i:]...)
-			break
-		}
-		switch a {
-		case "-e", "--project", "--config", "--manifest-dir":
-			if i+1 == len(args) {
-				return nil, "", nil, false, fmt.Errorf("missing value for %s", a)
-			}
-			i++
-			if refusal := agentclient.FlagValueRefusal(a, args[i]); refusal != "" {
-				return nil, "", nil, false, errors.New(refusal)
-			}
-			switch a {
-			case "-e":
-				env = args[i]
-				envGiven = true
-				flags = append(flags, a, args[i])
-			case "--config":
-				config = args[i]
-				configGiven = true
-				flags = append(flags, a, args[i])
-			case "--project":
-				project = args[i]
-				projectGiven = true
-				flags = append(flags, a, args[i])
-			case "--manifest-dir":
-				dir = args[i]
-				manifestDir = []string{a, args[i]}
-			}
-		default:
-			rest = append(rest, a)
-		}
+	l, err := readAliasLine(args)
+	if err != nil {
+		return nil, "", nil, false, err
 	}
+	dir, env, project, config := l.dir, l.env, l.project, l.config
+	projectGiven, configGiven := l.projectGiven, l.configGiven
+	flags, manifestDir, rest := l.flags, l.manifestDir, l.rest
 	if configGiven {
 		if _, err := agentclient.ConfigLocation(config, true); err != nil {
 			return nil, "", nil, false, err
 		}
 	}
-	env, fromVariable := agentclient.EnvironmentName(env, envGiven)
 	unknown := fmt.Errorf("unknown command %s", cmd)
 	if env == "" {
 		// Aliases live in the manifest, and an overlay is per environment, so -e is needed to read them. Without -e the CLI cannot
@@ -213,7 +250,7 @@ func expandAlias(cmd string, args []string) (expanded []string, dir string, inte
 		}
 		return nil, "", nil, false, unknown
 	}
-	if fromVariable && !scope.ValidEnvironment(env) {
+	if l.fromVariable && !scope.ValidEnvironment(env) {
 		return nil, "", nil, false, fmt.Errorf("KEDGR_ENV is not a valid environment")
 	}
 	m, err := manifest.Load(dir, env)

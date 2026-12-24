@@ -41,7 +41,11 @@ import (
 	"time"
 )
 
-func Run(args []string, out, errout io.Writer) int { return runIn(args, out, errout, ".", nil) }
+func Run(args []string, out, errout io.Writer) int {
+	// Only the typed line: an alias expands, and help reaches its command, through runIn.
+	warnHiddenAlias(errout, args)
+	return runIn(args, out, errout, ".", nil)
+}
 
 func topLevelUsage() string {
 	return fmt.Sprintf("usage: kedgr <%s>", strings.Join(publicCommands, "|"))
