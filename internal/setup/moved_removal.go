@@ -50,6 +50,25 @@ func (s *Session) movedCopy(ctx context.Context, id scope.ID, stateDir string, k
 	return p, fmt.Errorf("%s on this server has not moved: use kedgr setup --remove", id)
 }
 
+// refuseParkedCopy refuses kedgr setup --remove of the stopped copy a move left on its new server: only cleanup asks the
+// old server whether the move was given up, and removes the volumes the move imported (#496). An agent without the
+// handoff-state helper is older than kedgr migrate, so it holds no such copy.
+func (s *Session) refuseParkedCopy(ctx context.Context, id scope.ID, stateDir string) error {
+	p, err := s.handoffState(ctx, stateDir)
+	var transport *SSHTransportError
+	switch {
+	case errors.Is(err, ErrHelperTooOld):
+		return nil
+	case errors.As(err, &transport):
+		return err
+	case err != nil:
+		return fmt.Errorf("could not read whether %s is the stopped copy of a move to this server: nothing was changed", id)
+	case ParkedTargetCopy.holds(p):
+		return fmt.Errorf("%s is the stopped copy of a move to this server: finish the move with kedgr migrate or, if the move was given up, remove this copy with kedgr migrate --cleanup", id)
+	}
+	return nil
+}
+
 // recheckParkedCopy runs on every resume of a parked copy's removal, before and after the configuration swap: while
 // state.db is at the recorded path it must still be the parked target copy of the recorded attempt, since a new move
 // may have installed its own copy there since. A state already removed passes, so a cut removal still finishes.
