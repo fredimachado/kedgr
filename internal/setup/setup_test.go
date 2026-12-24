@@ -431,6 +431,7 @@ func TestStepFailures(t *testing.T) {
 		{"worker", probeWith(map[string]string{"swarm": "active false", "network": "", "ingress_subnets": ""}), nil, "swarm", "this server is a worker in another Swarm"},
 		{"locked swarm", probeWith(map[string]string{"swarm": "locked false", "network": "", "ingress_subnets": ""}), nil, "swarm", "the Swarm state is locked"},
 		{"pending swarm", probeWith(map[string]string{"swarm": "pending false", "network": "", "ingress_subnets": ""}), nil, "swarm", "the Swarm state is pending"},
+		{"failed swarm", probeWith(map[string]string{"swarm": "error false", "network": "", "ingress_subnets": ""}), nil, "swarm", "the Swarm state is error; see \"The server's address changed\" in the user guide"},
 		{"bridge network", probeWith(map[string]string{"network": "bridge local false p5net"}), nil, "network", "network p5net exists but is not an attachable overlay"},
 		{"overlay not attachable", probeWith(map[string]string{"network": "overlay swarm false p5net"}), nil, "network", "network p5net exists but is not an attachable overlay"},
 		{"network error", probeWith(map[string]string{"network": "", "network_error": "Error response from daemon: multiple matches"}), nil, "network", "could not inspect network p5net: Error response from daemon: multiple matches"},

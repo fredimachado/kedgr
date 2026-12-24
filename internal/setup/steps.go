@@ -63,6 +63,9 @@ type Options struct {
 	// SwarmIP is the manifest's address when the server also sets a different kedgr_address: what Swarm advertises and
 	// listens on. Nil means Swarm uses the address it used before the key existed.
 	SwarmIP net.IP
+	// AllowListenMove lets --listen move an installed agent whose address the server no longer has. Only an ordinary setup
+	// sets it: a move between servers never changes where the destination's agent listens.
+	AllowListenMove bool
 	// Server is the manifest's servers key of the server being set up when the target came from the manifest's servers,
 	// and empty otherwise. The config step writes it to agent.json's server.
 	Server string
@@ -210,6 +213,8 @@ type Session struct {
 	serverVer        *string // the version the agent binary on the server reports; "" when it says none
 	// listenFromManifest is set when resolveListen took DefaultListenIP because there was no --listen and no agent config.
 	listenFromManifest bool
+	// moveListen is set when resolveListen accepted --listen in place of an installed address the server no longer has.
+	moveListen bool
 
 	agentR               Runner      // second Runner to the agent's server, opened by nodeCheckStep or nodeClusterStep
 	agentLogin           Login       // SSH login established on the agent's server
@@ -467,11 +472,17 @@ func checkStep(ctx context.Context, s *Session) (string, string, error) {
 func (s *Session) checkNodeTargets(ctx context.Context) error {
 	var remaining map[string]struct{}
 	explicit := s.Opts.Trivy.Enable || s.Opts.Trivy.Disable
-	if explicit && s.existing != nil && !s.clusterAdded {
+	// An agent without a cluster section has no registrations.
+	if (s.moveListen || explicit && s.existing != nil) && !s.clusterAdded {
 		var err error
 		remaining, err = readRegisteredNodeIDs(ctx, s.R)
-		if err != nil {
+		switch {
+		case s.moveListen && err != nil:
+			return preserveTransport(err, "setup could not verify that no other server is registered, so it did not move the agent: give the server its old address back and upgrade the agent, or see \"The server's address changed\" in the user guide")
+		case err != nil:
 			return err
+		case s.moveListen && len(remaining) != 0:
+			return errors.New("setup cannot move an agent with other registered servers")
 		}
 	}
 	custom := s.Opts.Binary.load != nil
@@ -753,6 +764,8 @@ func swarmStep(ctx context.Context, s *Session) (string, string, error) {
 			return "", "", errors.New("Swarm did not turn on as a manager") //nolint:staticcheck // Docker and Swarm are proper names in setup output.
 		}
 		return StatusChanged, "turned on Swarm advertising " + ip, nil
+	case "error":
+		return "", "", errors.New("the Swarm state is error; see \"The server's address changed\" in the user guide")
 	case "":
 		return "", "", errors.New("could not read the Swarm state")
 	}

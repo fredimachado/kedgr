@@ -1,5 +1,6 @@
 #!/bin/bash
-# Unhost one of two projects over SSH, including rollback, archive and purge, then retire the agent with the other one.
+# Move an agent whose address is gone, then unhost one of its two projects over SSH, including rollback, archive and purge,
+# and retire the agent with the other one.
 set -euo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -93,6 +94,94 @@ cp -- "$peer_operator_key" "$private/saved-peer-key"
 label="both hosted pairs answer with their own credentials"
 check agent_info "$PROJECT"
 check agent_info "$peer"
+pass "$label"
+
+# The server loses the address its agent listens on. SSH, the Swarm and the registry tunnel stay on the first address.
+lost=$(bash "$fixture" second-address "$server")
+label="the agent and both local entries are on a second address"
+check test -n "$lost"
+check test "$lost" != "$ip"
+swarm_before=$(inside docker info --format '{{.Swarm.Cluster.ID}} {{.Swarm.NodeID}}')
+check test -n "${swarm_before// /}"
+inside cat /etc/kedgr/agent.json > "$private/first-agent"
+jq --arg listen "$lost:7710" '.listen = $listen' "$private/first-agent" |
+  inside sh -ec 'cat > /etc/kedgr/agent.json; chown kedgr:kedgr /etc/kedgr/agent.json; chmod 0600 /etc/kedgr/agent.json'
+jq --arg url "http://$lost:7710" '.projects[].environments[].url = $url' "$cfg" > "$private/lost-cli"
+cp -- "$private/lost-cli" "$cfg"
+inside systemctl restart kedgr
+check wait_for "the agent on its second address" curl_local -f "http://$lost:7710/healthz"
+check agent_info "$PROJECT"
+check agent_info "$peer"
+pass "$label"
+
+label="the agent cannot bind an address the server lost"
+address=$(inside ip -o -4 addr show to "$lost/32")
+device=$(awk '{ print $2 }' <<<"$address")
+check test -n "$device"
+inside ip addr del "$lost/24" dev "$device"
+inside systemctl restart kedgr
+bind_failed() {
+  local journal
+  journal=$(inside journalctl -u kedgr -o cat --no-pager) || return 1
+  grep -Fq "cannot listen on $lost:7710: this server does not have that address" <<<"$journal"
+}
+check wait_for "the bind failure" bind_failed
+pass "$label"
+
+inside cat /etc/kedgr/agent.json > "$private/lost-agent"
+nothing_moved() {
+  cmp -s "$cfg" "$private/lost-cli" && inside cat /etc/kedgr/agent.json | cmp -s "$private/lost-agent" -
+}
+readdress() {
+  local project=$1 dir=$2
+  shift 2
+  cli "$project" setup --host "ops@$server" --manifest-dir "$dir" --binary "$BIN" --no-install-docker --json "$@"
+}
+code=0
+readdress "$PROJECT" "$private/target" > "$private/no-listen.json" || code=$?
+label="setup without --listen names the command that moves the agent"
+check test "$code" -eq 1
+check jq -e --arg old "$lost:7710" 'any(.steps[]; .step == "check" and .status == "failed" and
+  (.detail | startswith("the agent listens on " + $old + ", an address this server no longer has: ")) and
+  (.detail | contains("kedgr setup -e ENV --host USER@SERVER --listen NEW:PORT")))' "$private/no-listen.json"
+check nothing_moved
+pass "$label"
+
+if ! readdress "$PROJECT" "$private/target" --listen "$ip:7710" --dry-run > "$private/move-preview.json"; then
+  fail "preview the move of the agent" "$(jq -r '.steps[]? | select(.status == "failed") | .detail' "$private/move-preview.json")"
+  finish
+  exit 1
+fi
+label="the preview of the move changes nothing"
+check jq -e --arg new "listen $ip:7710" 'any(.steps[]; .step == "config" and .status == "would_change" and (.detail | contains($new)))' "$private/move-preview.json"
+check nothing_moved
+pass "$label"
+
+if ! readdress "$PROJECT" "$private/target" --listen "$ip:7710" > "$private/move.json"; then
+  fail "move the agent" "$(jq -r '.steps[]? | select(.status == "failed") | .detail' "$private/move.json")"
+  finish
+  exit 1
+fi
+label="setup --listen moves the agent and only the selected local entry"
+check jq -e '.ok and (.token // "") == ""' "$private/move.json"
+check agent_info "$PROJECT"
+check jq -e --arg p "$PROJECT" --arg peer "$peer" --arg e "$ENVN" --arg new "http://$ip:7710" --arg old "http://$lost:7710" \
+  '.projects[$p].environments[$e].url == $new and .projects[$peer].environments[$e].url == $old' "$cfg"
+moved=$(inside cat /etc/kedgr/agent.json | jq -S .)
+check test "$moved" = "$(jq -S . "$private/first-agent")"
+pass "$label"
+
+if ! readdress "$peer" "$private/peer" > "$private/move-peer.json"; then
+  fail "settle the second environment" "$(jq -r '.steps[]? | select(.status == "failed") | .detail' "$private/move-peer.json")"
+  finish
+  exit 1
+fi
+label="the second environment follows without --listen, and the Swarm stays"
+check jq -e '.ok and (.token // "") == "" and any(.steps[]; .step == "config" and .status == "ok")' "$private/move-peer.json"
+check agent_info "$PROJECT"
+check agent_info "$peer"
+swarm_after=$(inside docker info --format '{{.Swarm.Cluster.ID}} {{.Swarm.NodeID}}')
+check test "$swarm_after" = "$swarm_before"
 pass "$label"
 
 export REMOVAL_DROP="$private/removal-drop"

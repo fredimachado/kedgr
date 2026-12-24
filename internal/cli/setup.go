@@ -348,6 +348,7 @@ func runSetupTarget(ctx context.Context, f setupFlags, from setupFrom, target se
 		opts.ClusterAlertsGiven, opts.ClusterAlerts = f.clusterAlertsGiven, f.clusterAlerts
 		opts.Trivy = f.trivy
 		opts.ListenIP, opts.ListenPort, opts.DefaultListenIP = f.listenIP, f.listenPort, target.defaultListenIP
+		opts.AllowListenMove = true
 		opts.Server = target.server
 		opts.Labels = target.labels
 		opts.Binary, opts.KeyFile, opts.NewToken, opts.NoInstallDocker = f.binary, f.keyFile, f.newToken, f.noInstall

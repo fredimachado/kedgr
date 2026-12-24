@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -26,6 +27,8 @@ import (
 	"kedgr/internal/agent"
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
+	"kedgr/internal/credstore"
+	"kedgr/internal/credstore/credtest"
 	"kedgr/internal/dialtest"
 	"kedgr/internal/keywrap"
 	"kedgr/internal/manifest"
@@ -864,6 +867,101 @@ func TestSetupListenIsOptionalWhenTheServerHasAConfiguration(t *testing.T) {
 	if code != 1 || !strings.Contains(out, "the agent listens on 172.31.250.10:7710; setup does not move it") {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
+}
+
+// The first run moves the agent for the whole server. The other environment's entry and token follow in its own run, which
+// needs no --listen.
+func TestSetupMovesAnAgentWhoseAddressIsGone(t *testing.T) {
+	const oldURL, newURL = "http://172.31.250.10:7710", "http://172.31.250.11:7710"
+	server := installedServer(t, "ops@s1")
+	server.probe = strings.Replace(server.probe, "addr=172.31.250.10/24", "addr=172.31.250.11/24", 1)
+	var file agent.File
+	if err := json.Unmarshal([]byte(server.config), &file); err != nil {
+		t.Fatal(err)
+	}
+	peer := file.Environments[0]
+	peer.Project, peer.Network, peer.Protected = "demo", "demo", true
+	peer.StateDir, peer.KeyFile = "/var/lib/kedgr/environments/demo/p5/state", "/var/lib/kedgr/environments/demo/p5/key"
+	file.Environments = append(file.Environments, peer)
+
+	store := credtest.NewMemory()
+	savedStore := agentclient.TokenStore
+	agentclient.TokenStore = store
+	t.Cleanup(func() { agentclient.TokenStore = savedStore })
+	dirs := map[string]string{"shop": projectDir(t), "demo": t.TempDir()}
+	writeManifest(t, dirs["demo"], "demo")
+	entry := func(project, url string) agentclient.Environment {
+		return agentclient.Environment{URL: url, TokenEnv: setup.DefaultTokenEnv(project, "p5")}
+	}
+	t.Setenv(setup.DefaultTokenEnv("demo", "p5"), "")
+	var local agentclient.Config
+	for i, project := range []string{"shop", "demo"} {
+		token := "bty." + project + ".p5.saved"
+		file.Environments[i].Tokens = []agent.Token{{Name: "admin", Digest: agent.Digest(token), Scope: "admin"}}
+		if _, err := local.Put(project, "p5", entry(project, oldURL)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Set(agentclient.StoreKey(project, "p5", entry(project, oldURL)), token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := filepath.Join(t.TempDir(), "cli.json")
+	if err := agentclient.WriteConfig(cfg, local); err != nil {
+		t.Fatal(err)
+	}
+	installed, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.config = string(installed)
+	withSetupRunner(t, server)
+
+	at := func(project, url string) {
+		t.Helper()
+		c, err := agentclient.ReadConfig(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.Projects[project].Environments["p5"]; got != entry(project, url) {
+			t.Errorf("%s entry = %+v, want the agent at %s", project, got, url)
+		}
+		for _, u := range []string{oldURL, newURL} {
+			token, err := store.Get(agentclient.StoreKey(project, "p5", entry(project, u)))
+			if u == url && (err != nil || token != "bty."+project+".p5.saved") {
+				t.Errorf("%s: no saved token for %s: %v", project, u, err)
+			}
+			if u != url && !errors.Is(err, credstore.ErrNotFound) {
+				t.Errorf("%s: saved token for %s: %v, want ErrNotFound", project, u, err)
+			}
+		}
+	}
+	setupOf := func(project string, more ...string) {
+		t.Helper()
+		code, out, errout := runSetupCmd(append([]string{"-e", "p5", "--host", "ops@s1", "--config", cfg, "--manifest-dir", dirs[project]}, more...)...)
+		if code != 0 {
+			t.Fatalf("setup of %s: exit %d: %s\n%s", project, code, errout, out)
+		}
+	}
+
+	setupOf("shop", "--listen", "172.31.250.11:7710")
+	var moved agent.File
+	if err := json.Unmarshal([]byte(server.config), &moved); err != nil {
+		t.Fatal(err)
+	}
+	file.Listen = "172.31.250.11:7710"
+	if !reflect.DeepEqual(moved, file) {
+		t.Errorf("agent configuration = %+v\nwant %+v", moved, file)
+	}
+	at("shop", newURL)
+	at("demo", oldURL)
+
+	server.stagedConfig = ""
+	setupOf("demo")
+	if server.stagedConfig != "" {
+		t.Errorf("the second environment's run changed the agent: %s", server.stagedConfig)
+	}
+	at("shop", newURL)
+	at("demo", newURL)
 }
 
 func TestSetupDefaultsListenFromTheManifestAddress(t *testing.T) {

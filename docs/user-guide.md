@@ -278,7 +278,7 @@ kedgr setup -e prod --host ops@192.168.50.5 --listen 192.168.50.5:7710
 
 Setup writes the CLI configuration for you and creates its folder when it is missing, so there is nothing to prepare on your laptop. To run setup on the server instead of over SSH, see [Run setup on the server itself](#run-setup-on-the-server-itself).
 
-`--listen` is needed on the **first** run only. After that the server's own agent configuration has the address, and a run with a **different** `--listen` is refused (`the agent listens on …; setup does not move it`). On a first install the agent listens on `--listen` if given, else the server's `kedgr_address`, else its `address`, on port `7710`. A first run can leave `--listen` out only when setup picks the server from the manifest's `servers` and that entry has `address` (see [Setup is safe to run again](#setup-is-safe-to-run-again)).
+`--listen` is needed on the **first** run only. After that the server's own agent configuration has the address, and a run with a **different** `--listen` is refused (`the agent listens on …; setup does not move it`), unless the server no longer has the agent's address: see [The server's address changed](#the-servers-address-changed). On a first install the agent listens on `--listen` if given, else the server's `kedgr_address`, else its `address`, on port `7710`. A first run can leave `--listen` out only when setup picks the server from the manifest's `servers` and that entry has `address` (see [Setup is safe to run again](#setup-is-safe-to-run-again)).
 
 The steps run in this order. Each one checks first and only acts when something is missing, and a failed step stops the run:
 
@@ -666,7 +666,7 @@ servers:
     address: 192.168.50.5
 ```
 
-From the project directory, with one server, run `kedgr setup -e prod` to set up, repair or upgrade the agent on it. With a cluster of several servers (where exactly one sets `agent: true` and every entry sets `address`), `kedgr setup -e prod` sets up the agent's server first and then joins and sets up the remaining servers in name order. On a first install the agent listens on `--listen` if given, else the server's `kedgr_address`, else its `address`, on port `7710`. In a cluster of several servers, `--server NAME` sets up one server of the cluster (the agent's server or a worker/extra manager). `--host` matching exactly one listed server's `ssh` uses that server's name and address defaults, just like `--server`. Matching is byte for byte, without alias, DNS or user normalization. If several entries have that `ssh`, setup refuses and asks for `--server`. An unmatched `--host` sets up any destination and needs `--listen` on a first install. The SSH destination can also be an alias from your SSH config. A later run refuses when the agent listens on another address than the manifest's.
+From the project directory, with one server, run `kedgr setup -e prod` to set up, repair or upgrade the agent on it. With a cluster of several servers (where exactly one sets `agent: true` and every entry sets `address`), `kedgr setup -e prod` sets up the agent's server first and then joins and sets up the remaining servers in name order. On a first install the agent listens on `--listen` if given, else the server's `kedgr_address`, else its `address`, on port `7710`. In a cluster of several servers, `--server NAME` sets up one server of the cluster (the agent's server or a worker/extra manager). `--host` matching exactly one listed server's `ssh` uses that server's name and address defaults, just like `--server`. Matching is byte for byte, without alias, DNS or user normalization. If several entries have that `ssh`, setup refuses and asks for `--server`. An unmatched `--host` sets up any destination and needs `--listen` on a first install. The SSH destination can also be an alias from your SSH config. A later run refuses when the agent listens on another address than the manifest's. Only `--listen` moves an agent, and only when the server lost the agent's address: see [The server's address changed](#the-servers-address-changed).
 
 The overlay merges `servers` by name. Define the entries in the overlay when each environment uses different servers. If the base manifest has a shared entry, the overlay can change its `ssh` value or remove the entry with `pg: null` under `servers`. `kedgr apply` and deploys store it with the environment settings; `apply` shows a change as `servers: + pg` or `servers: ~ pg`.
 
@@ -693,7 +693,7 @@ What you give up:
 | `--host <user>@<server>` | Set up a remote server over SSH. An exact match to one listed server's `ssh` uses that server's name and address defaults. |
 | `--server <name>` | Set up one server of that name from the manifest's `servers` (the agent's server, or a worker/extra manager in a cluster). |
 | `--local` | Set up the server the command runs on (see [Run setup on the server itself](#run-setup-on-the-server-itself)). Use at most one of `--host`, `--server` and `--local`. |
-| `--listen <address>:<port>` | The private address the agent's API listens on. Required on the first run unless setup picks the server from the manifest and that entry has `address` (an unmatched `--host` and `--local` still need it). A later run keeps the agent's own address, and a different one is refused. It must be one specific address of the server, not `0.0.0.0` or `::`. |
+| `--listen <address>:<port>` | The private address the agent's API listens on. Required on the first run unless setup picks the server from the manifest and that entry has `address` (an unmatched `--host` and `--local` still need it). A later run keeps the agent's own address. A different one is refused, unless the server no longer has the agent's address: then it moves the agent (see [The server's address changed](#the-servers-address-changed)). It must be one specific address of the server, not `0.0.0.0` or `::`. |
 | `--config <file>` | The CLI configuration file to update. Without it, `cli_config` uses `KEDGR_CONFIG`, or else the default file. Setup creates the file and its folder when they are missing. |
 | `--manifest-dir <dir>` | Read from this directory. By default, look for the base manifest in the current directory, then in its `.kedgr` subdirectory. |
 | `--project <name>` | The project, required when the directory has no manifest. |
@@ -834,7 +834,7 @@ kedgr setup -e prod --project shop --host ops@192.168.50.5
 kedgr setup -e prod --host ops@192.168.50.5
 ```
 
-`--listen` is only needed on the first run for that server. When setup picks the server from the manifest and that entry has `address`, it defaults to the server's `kedgr_address` when set, else its `address`, on port `7710`; an unmatched `--host` and `--local` still need `--listen`. Later runs keep the agent's address.
+`--listen` is only needed on the first run for that server. When setup picks the server from the manifest and that entry has `address`, it defaults to the server's `kedgr_address` when set, else its `address`, on port `7710`; an unmatched `--host` and `--local` still need `--listen`. Later runs keep the agent's address. To move an agent whose address the server lost, see [The server's address changed](#the-servers-address-changed).
 
 **Network.** With a manifest, the network comes from it when set, otherwise from the environment's default `<project>-<environment>`. Without a manifest, `--network` is optional and defaults the same way. Two hosted environments cannot share one network name. The todo example leaves `network` unset, so `todo/dev` uses `todo-dev` and `todo/prod` uses `todo-prod`. A Compose app joins that network with `name: ${KEDGR_NETWORK}`; Kedgr writes the value into the Compose project's `.env`. To add another environment such as `stage` on the same agent:
 
@@ -1082,13 +1082,56 @@ level=ERROR msg="cannot listen on 192.168.50.5:7710: this server does not have t
 
 Systemd retries the agent every five seconds. Docker's Swarm manager also binds to the old address. If the manager cannot start after a reboot, the single-server Swarm cannot start services, so the apps' containers stay stopped.
 
-Restore the server's old address with a static address or a DHCP reservation. Then restart Docker and the agent.
+**Give the old address back.** This is the simplest way, and nothing is lost. Restore the address with a static address or a DHCP reservation. Then restart Docker and the agent.
 
 ```bash
 sudo systemctl restart docker kedgr
 ```
 
-Kedgr cannot move an existing agent to a new address yet.
+**Or move the agent to the new address.** `kedgr setup --listen NEW:PORT` moves an installed agent when the server no longer has the address the agent listens on. Without `--listen`, setup stops at `check` and names this command:
+
+`the agent listens on <listen>, an address this server no longer has: give the address back, or move the agent with kedgr setup -e ENV --host USER@SERVER --listen NEW:PORT; see "The server's address changed" in the user guide`
+
+First make sure that the old address is really gone and does not come back. Setup goes by the addresses the server lists. If that list is incomplete, setup can move an agent whose address is still there. When the server lists no addresses at all, setup refuses.
+
+Setup refuses the move while other servers are registered with the agent (`setup cannot move an agent with other registered servers`). Give the old address back in that case. It also refuses when it cannot read the registered servers, which happens with an older agent that does not know the question. Give the old address back, [upgrade the agent](#setup-is-safe-to-run-again), then move it.
+
+In the steps below, `192.168.50.15` is the new address.
+
+1. In the manifest of **every** environment this agent hosts, in every project, correct the server's `ssh`, `address` and `kedgr_address`. Setup refuses a manifest that disagrees with `--listen`.
+2. Restart Docker on the server. A Swarm that is bound to the old address keeps running until the next restart and fails then, so find out now. The restart also stops and starts the containers.
+
+   ```bash
+   sudo systemctl restart docker
+   sudo docker info --format '{{.Swarm.LocalNodeState}}'
+   ```
+
+3. **Only if** the last command prints `error` and this is the Swarm's only server, take the server out of its Swarm. Setup creates a new Swarm in the next step. When it prints `active`, skip this step.
+
+   > **This deletes every service, network and Swarm secret on the server**, those you made without Kedgr too. Volumes stay, and so does Kedgr's state with its releases and secrets. Back up what you cannot recreate first.
+
+   ```bash
+   sudo docker swarm leave --force
+   ```
+
+   Setup never runs this command. When the Swarm is in this state, its `swarm` step fails with `the Swarm state is error; see "The server's address changed" in the user guide`. If you made the Swarm or a shared network by hand with your own options, such as `--default-addr-pool`, make it again the same way before the next step.
+4. Run setup with the new address for **one** environment. `--dry-run` shows the change first.
+
+   ```bash
+   kedgr setup -e prod --host ops@192.168.50.15 --listen 192.168.50.15:7710
+   ```
+
+   Setup restarts the agent on the new address, writes that address to this environment's entry in your CLI configuration, and moves the admin token saved on your machine with it. If the agent does not come up on the new address, setup puts the old configuration back and leaves your CLI configuration and the saved token alone. The agent stays down, because its old address is gone. Correct what the message names and run the same command again.
+5. Run setup, now **without** `--listen`, for **every** other environment of this server, before you deploy anything. Each run creates that environment's network when it is missing and corrects its CLI entry.
+
+   ```bash
+   kedgr setup -e staging --host ops@192.168.50.15
+   ```
+
+6. If you left the Swarm in step 3, deploy every app of every environment again. A `stateful` Compose app needs `--allow-recreate` and an `admin` token, because its container still points at the deleted network.
+7. If you left the Swarm in step 3, run `kedgr ingress apply -e <env>` for each environment with managed ingress.
+
+On another machine or a CI job, correct the entry as step 4 of [Move the agent API to kedgr_address](#move-the-agent-api-to-kedgr_address) says. Change firewall rules, port forwards and monitors that name the old address.
 
 ---
 
@@ -4615,7 +4658,7 @@ List every server under `servers` in the environment overlay (for example `kedgr
 
 - Exactly one entry must set `agent: true` (`servers: exactly one server sets agent: true in a cluster of several servers`). That server runs the agent and is always a Swarm manager (`manager: true` cannot be combined with `agent: true`).
 - Every entry must set `address` to its private or VPN IP address (`servers.<name>.address: required in a cluster of several servers`). Docker Swarm keeps using `address`.
-- Optional `kedgr_address` is the private or VPN IP Kedgr's own API uses on that server when it differs from `address`. On a joining server, `kedgr node` listens on `<kedgr_address>:7711` and is registered there. On the agent's server, a first install listens on `<kedgr_address>:7710`. Setup does not move an agent that already listens elsewhere; see [Move the agent API to kedgr_address](#move-the-agent-api-to-kedgr_address).
+- Optional `kedgr_address` is the private or VPN IP Kedgr's own API uses on that server when it differs from `address`. On a joining server, `kedgr node` listens on `<kedgr_address>:7711` and is registered there. On the agent's server, a first install listens on `<kedgr_address>:7710`. Setup does not move an agent whose address the server still has; see [Move the agent API to kedgr_address](#move-the-agent-api-to-kedgr_address).
 - Set `manager: true` on any extra server that should join as a Swarm manager instead of a worker. Prefer an odd number of managers (1, 3 or 5); the `swarm_managers` check warns with `an even number of managers does not add fault tolerance` when the count is even, and goes critical if any manager is unreachable.
 - Set `labels` on any server you want to target with `placement.labels` (keys starting with `kedgr.` are reserved; setup always manages `kedgr.server=<name>`).
 
@@ -4677,7 +4720,7 @@ For jumbo frames, create the attachable overlay by hand before setup with `--opt
 
 One agent has one listen address. It may host several environments and projects. Moving that listen address covers every hosted environment.
 
-Setup does not move an agent that already listens elsewhere. When the manifest sets `kedgr_address` and the agent still listens on another address, `check` fails with:
+Setup does not move an agent whose address the server still has. If the server lost that address, see [The server's address changed](#the-servers-address-changed) instead. When the manifest sets `kedgr_address` and the agent still listens on another address, `check` fails with:
 
 `the agent listens on <listen>, not on the manifest's kedgr_address <ip>: setup does not move the agent; see "Move the agent API to kedgr_address" in the user guide`
 
@@ -5087,7 +5130,7 @@ Flags that belong to one command only: `--detailed-exitcode` (`deploy`), `--reve
 
 | Command | Flags | What it does |
 | --- | --- | --- |
-| `setup` | `-e`, `--project`, `--host`, `--server`, `--local`, `--listen` (first run; optional when setup picks the server from the manifest and it has `address`), `--config`, `--manifest-dir`, `--network`, `--protected`, `--no-install-docker`, `--dry-run`, `--json`, `--verbose`, `--binary PATH` (repeatable), `--key-file`, `--new-token`, `--show-token`, `--cluster-alerts FILE\|none`, `--enable-trivy`, `--trivy-hour H` (with `--enable-trivy`), `--disable-trivy`, `--cluster-secret NAME`, `--remove`, `--purge` (with `--remove`), `--retire-agent` (with `--remove --purge`) | Prepare a server, install or upgrade the agent, manage hosted environments, and configure server alerts over SSH or on the server. Exit 0 when setup succeeds, 1 when a step fails or the manifest could not be loaded before setup starts, 2 for invalid command-line usage, and 130 when interrupted with Ctrl-C. Run one setup at a time against a server. |
+| `setup` | `-e`, `--project`, `--host`, `--server`, `--local`, `--listen` (first run; optional when setup picks the server from the manifest and it has `address`; later only to move an agent whose address the server lost), `--config`, `--manifest-dir`, `--network`, `--protected`, `--no-install-docker`, `--dry-run`, `--json`, `--verbose`, `--binary PATH` (repeatable), `--key-file`, `--new-token`, `--show-token`, `--cluster-alerts FILE\|none`, `--enable-trivy`, `--trivy-hour H` (with `--enable-trivy`), `--disable-trivy`, `--cluster-secret NAME`, `--remove`, `--purge` (with `--remove`), `--retire-agent` (with `--remove --purge`) | Prepare a server, install or upgrade the agent, manage hosted environments, and configure server alerts over SSH or on the server. Exit 0 when setup succeeds, 1 when a step fails or the manifest could not be loaded before setup starts, 2 for invalid command-line usage, and 130 when interrupted with Ctrl-C. Run one setup at a time against a server. |
 | `server drain`, `activate`, `remove` | `-e`, `--project`, `--manifest-dir`, `--timeout` (`drain` only, default `10m`), `--dry-run`, `--json` | Drain, activate or remove a cluster server over SSH to the manifest's `agent: true` server ([Drain, activate and remove a server](#drain-activate-and-remove-a-server)). |
 | `migrate` | `-e`, `--project`, `--host`, `--server`, `--listen`, `--manifest-dir`, `--binary`, `--no-install-docker`, `--config`, `--dry-run`, `--abort`, `--cleanup`, `--json`, `--verbose` | Move a hosted environment to another server over SSH and through both agents ([Move an environment to another server](#move-an-environment-to-another-server)). `--abort` starts the old server again before the retire; `--cleanup` removes the old server's copy once the move has finished, or the new server's stopped copy once the move was given up. Exit 0 when the move, abort or cleanup succeeds or finds nothing to do, 1 when a step fails, 2 for invalid command-line usage. |
 | `context add` | `--project`, `-e`, `--url`, `--token-env`, `--host`, `--save-token`, `--config` | Add or replace one environment of one project in the CLI configuration. Prints `added`, `updated`, or `already`. With `--host LABEL`, sets the display label. With `--save-token`, reads the token and saves it in the credential store. Needs no agent. |
@@ -5146,8 +5189,8 @@ The manifest is `kedgr.yml` plus `kedgr.<env>.yml`. Unknown keys are errors. "Re
 | `network` | name | `<project>-<environment>` | Override the environment network to adopt an existing overlay network. `kedgr setup` creates it when it does not exist. |
 | `servers` | map | none | Servers by name. Define them in the environment overlay when environments use different servers. Needs 0.7.0 or later: set `min_version` to at least 0.7.0. |
 | `servers.<name>.ssh` | string | required | The SSH destination `kedgr setup` connects to, such as `ops@10.0.0.5` or an alias from your SSH config. Setup uses it when the manifest names only this server, when this entry sets `agent: true`, or with `--server <name>`. Needs 0.7.0 or later: set `min_version` to at least 0.7.0. |
-| `servers.<name>.address` | string | none | The server's private or VPN IP address. Required on every server in a cluster of several servers. When setup uses this server from the manifest (including an exact `--host` match to its `ssh`), a first install listens on `<address>:7710` unless `kedgr_address` or `--listen` says otherwise; an unmatched `--host` and `--local` still need `--listen`. A later run refuses when the agent listens on another address. Needs 0.8.0 or later: set `min_version` to at least 0.8.0. |
-| `servers.<name>.kedgr_address` | string | none | The private or VPN IP address Kedgr's own API uses on this server when it differs from `address`. `kedgr node` listens on `<kedgr_address>:7711` and is registered there; on the agent's server a first install listens on `<kedgr_address>:7710`. Needs `address`, which Docker Swarm keeps using. Setup does not move an agent that already listens elsewhere. Needs 3.0.0-rc.2 or later: set `min_version` to at least 3.0.0-rc.2. |
+| `servers.<name>.address` | string | none | The server's private or VPN IP address. Required on every server in a cluster of several servers. When setup uses this server from the manifest (including an exact `--host` match to its `ssh`), a first install listens on `<address>:7710` unless `kedgr_address` or `--listen` says otherwise; an unmatched `--host` and `--local` still need `--listen`. A later run refuses when the agent listens on another address; when the server lost that address, `--listen` moves the agent. Needs 0.8.0 or later: set `min_version` to at least 0.8.0. |
+| `servers.<name>.kedgr_address` | string | none | The private or VPN IP address Kedgr's own API uses on this server when it differs from `address`. `kedgr node` listens on `<kedgr_address>:7711` and is registered there; on the agent's server a first install listens on `<kedgr_address>:7710`. Needs `address`, which Docker Swarm keeps using. Setup does not move an agent whose address the server still has. Needs 3.0.0-rc.2 or later: set `min_version` to at least 3.0.0-rc.2. |
 | `servers.<name>.agent` | boolean | `false` | This server runs the control agent and is a manager. Required on exactly one server in a cluster of several servers (implied with one server). Needs 3.0.0-rc.1 or later: set `min_version` to at least 3.0.0-rc.1. |
 | `servers.<name>.manager` | boolean | `false` | Join this server as an extra Swarm manager. Setup warns about an even number of managers. Needs 3.0.0-rc.1 or later: set `min_version` to at least 3.0.0-rc.1. |
 | `servers.<name>.labels` | map | none | Node labels setup applies at join and keeps in line on every run. Keys starting with `kedgr.` are reserved. Needs 3.0.0-rc.1 or later: set `min_version` to at least 3.0.0-rc.1. |

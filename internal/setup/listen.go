@@ -30,7 +30,8 @@ func ParseListen(s string) (net.IP, int, error) {
 
 // checkListenPort reads the server's TCP tables before setup changes the server.
 func (s *Session) checkListenPort(ctx context.Context, f *Facts) error {
-	if s.existing != nil && f.ServiceActive {
+	// The installed agent itself holds the port, unless it is about to move to another address.
+	if s.existing != nil && f.ServiceActive && !s.moveListen {
 		return nil
 	}
 	endpoint := s.Opts.listen()
