@@ -241,7 +241,7 @@ func TestAFailedRestoreIsReportedWithAPublicReason(t *testing.T) {
 		"key":                  {backup.ErrBackupKey, "backup key unavailable"},
 		"cut":                  {fmt.Errorf("volume restore stream failed: %w", io.ErrUnexpectedEOF), "restore failed"},
 		"server unreachable":   {&engine.ServerError{Server: "b", Fault: engine.ServerUnreachable}, "server b is unreachable"},
-		"server refusal kept":  {reason.ServerArchMismatch("b"), "server b runs a different CPU architecture; backups there are not supported yet"},
+		"server refusal kept":  {reason.ServerArchMismatch("b"), "server b runs a different CPU architecture; update Kedgr there with kedgr setup --server b, then try again"},
 		"invalid server error": {&engine.ServerError{Server: "bad server", Fault: engine.ServerUnreachable}, "restore failed"},
 		"unvalidated refusal":  {errors.New("secret-bearing detail"), "restore failed"},
 		"unavailable refusal":  {errRestoreUnavailable, "restore failed"},
@@ -253,7 +253,7 @@ func TestAFailedRestoreIsReportedWithAPublicReason(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		done := waitOperation(t, c, op.ID)
-		if done.State != "failed" || done.Err != tc.want || !PublicMessage(done.Err) {
+		if done.State != "failed" || done.Err != tc.want || done.Public.Category().OperationCategoryText() != tc.want {
 			t.Errorf("%s: %+v", name, done)
 		}
 	}

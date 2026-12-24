@@ -27,6 +27,14 @@ const (
 	ComposePath = "/kedgr-node/v1/compose" // protocol 2
 )
 
+// InstalledBinary is the kedgr executable setup installs on every server, a build for that server's CPU architecture.
+// HelperBinary is the executable of the agent's helper image. A node allows one bind mount: the first, read-only, over the
+// second.
+const (
+	InstalledBinary = "/usr/local/bin/kedgr"
+	HelperBinary    = "/kedgr"
+)
+
 // ComposeRoot is where a node keeps Compose projects. ComposeDir(P) holds project P's files while P is deployed there, and
 // its existence is the record that P is Kedgr's on this node (plan section 2.8). ComposeStageDir(P) is where config and
 // hash run. A project name never holds "." or "/", so neither directory is another project's.
@@ -141,7 +149,7 @@ type Fault string
 const (
 	FaultToken   Fault = "token"   // 401: missing or wrong node token
 	FaultRoute   Fault = "route"   // 403: not a request any Host method sends
-	FaultScope   Fault = "scope"   // 403: the object is not Kedgr's, or the create would mount what is not Kedgr's
+	FaultScope   Fault = "scope"   // 403: the object is not Kedgr's, or the create would mount what a node does not allow
 	FaultBody    Fault = "body"    // 400: a body the node must read was invalid or too large
 	FaultCompose Fault = "compose" // 503: the node cannot run Compose
 	FaultDocker  Fault = "docker"  // 502: Docker failed the inspect that shows whom an object belongs to, or answered one the node cannot read

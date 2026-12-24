@@ -4,7 +4,8 @@
 # Postgres Compose app runs on db, a replicated image app runs on tier=api, and an image app with a named volume runs on
 # api (with Kedgr creating the volume labelled through the node). While db is drained, a deploy and a restart of Postgres
 # are refused and its container keeps running. Volume backups of both data apps upload to fakes3, and
-# restoring Postgres's backup lands on db with the seeded row intact. A Postgres job whose command outlives its timeout on
+# restoring Postgres's backup lands on db with the seeded row intact. An agent of another CPU architecture than db's backs
+# up and restores that volume through db's own kedgr binary. A Postgres job whose command outlives its timeout on
 # db is refused another run until that command ends. An unsatisfiable label placement, a data-moving
 # placement change, and kedgr migrate are each refused with their exact diagnostics and leave services, releases and
 # volumes unchanged. Managed ingress connector placement is then exercised with fakecloudflare and fakecloudflared:
@@ -408,6 +409,69 @@ verify_cmd='cp -a /src/. /tmp/pgdata && chmod 700 /tmp/pgdata && rm -f /tmp/pgda
 got_row=$(inside "$s2" docker run --rm --name "$verify_name" --network none --user postgres -v "$scratch:/src:ro" --entrypoint sh "$pg_tag" -ec "$verify_cmd" </dev/null 2>&1); code=$?
 expect_code "verify restored Postgres volume on s2" 0 "$code" "$got_row"
 expect_eq "restored Postgres volume holds row 42" 42 "$(printf '%s' "$got_row" | tr -d '\r\n')"
+
+# Step 8b: back up and restore pgdata on db by an agent that takes itself for another CPU architecture. That fixture build's
+# volume-archive and volume-extract exit 86, as an agent's binary cannot run on such a server, and it is what the helper image
+# on s2 holds. Only s2's own /usr/local/bin/kedgr, mounted over it, can do the work, so a run that succeeds used the mount.
+build_other_arch_agent() {
+  local build_home
+  build_home=$(getent passwd "$(id -u)" | cut -d: -f6) || return 1
+  [ -n "$build_home" ] || return 1
+  mkdir "$private/other-arch" || return 1
+  python3 - "$SRC" "$private/other-arch" "$REPO/test/e2e/tests/scenario-overlays.json" <<'PY' || return 1
+import json
+from pathlib import Path
+import sys
+
+src, dest, catalog = map(Path, sys.argv[1:])
+replace = {}
+for name, changes in json.loads(catalog.read_text(encoding="utf-8"))["105-placement"].items():
+    source = src / name
+    text = source.read_text(encoding="utf-8")
+    for change in changes:
+        assert text.count(change["before"]) == 1, change["before"]
+        text = text.replace(change["before"], change["after"], 1)
+    target = dest / source.name
+    target.write_text(text, encoding="utf-8")
+    replace[str(source)] = str(target)
+(dest / "overlay.json").write_text(json.dumps({"Replace": replace}), encoding="utf-8")
+PY
+  (cd "$SRC" && HOME="$build_home" CGO_ENABLED=0 "$GO" build -buildvcs=false -overlay "$private/other-arch/overlay.json" \
+    -o "$private/other-arch/kedgr" ./cmd/kedgr)
+}
+# run_agent_build FILE: replaces s1's kedgr with FILE and restarts the agent on it.
+run_agent_build() {
+  inside "$s1" systemctl stop kedgr </dev/null || die "cannot stop the agent to replace its binary"
+  inside "$s1" sh -ec 'cat > /usr/local/bin/kedgr.e2e; chmod 755 /usr/local/bin/kedgr.e2e; mv -f /usr/local/bin/kedgr.e2e /usr/local/bin/kedgr' <"$1" ||
+    die "cannot replace the agent's binary"
+  inside "$s1" systemctl start kedgr </dev/null || die "cannot start the agent on the replaced binary"
+  wait_for "the agent on the replaced binary" curl_local -fsS -o /dev/null "http://$ip1:7710/healthz" ||
+    die "the agent on the replaced binary did not answer /healthz"
+}
+build_other_arch_agent || die "cannot build the agent of another CPU architecture"
+run_agent_build "$private/other-arch/kedgr"
+inside "$s1" /usr/local/bin/kedgr volume-archive </dev/null >/dev/null 2>&1; code=$?
+expect_eq "the agent's own build cannot archive" 86 "$code"
+out=$(cli backup run pgdata </dev/null 2>&1); code=$?
+printf '%s\n' "$out" >"$LOG/placement-backup-other-arch.out"
+expect_code "backup run on a server of another architecture" 0 "$code" "$out"
+other_key=$(key_of "$out")
+[ -n "$other_key" ] || die "the backup by another architecture printed no key"
+other_sha=$(sha256sum "$private/other-arch/kedgr") || die "cannot hash the fixture build"
+s2_images=$(complete_listing inside "$s2" docker image ls --format '{{.Repository}}:{{.Tag}}') || die "cannot list s2 images"
+if grep -Fxq -- "kedgr-helper:${other_sha:0:12}" <<<"$s2_images"; then
+  pass "the helper image on db holds the agent's build"
+else
+  fail "the helper image on db holds the agent's build" "$s2_images"
+fi
+other_scratch="$scratch-other"
+out=$(cli restore "$other_key" --into "$other_scratch" </dev/null 2>&1); code=$?
+printf '%s\n' "$out" >"$LOG/placement-restore-other-arch.out"
+expect_code "restore on a server of another architecture" 0 "$code" "$out"
+got_row=$(inside "$s2" docker run --rm --name "$verify_name" --network none --user postgres -v "$other_scratch:/src:ro" --entrypoint sh "$pg_tag" -ec "$verify_cmd" </dev/null 2>&1); code=$?
+expect_code "verify the volume restored on another architecture" 0 "$code" "$got_row"
+expect_eq "the volume restored on another architecture holds row 42" 42 "$(printf '%s' "$got_row" | tr -d '\r\n')"
+run_agent_build "$BIN"
 
 # Helper: single Swarm service spec version index on s1 (asserts exactly one integer line).
 service_version() {
