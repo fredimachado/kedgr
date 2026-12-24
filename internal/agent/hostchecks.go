@@ -22,12 +22,13 @@ import (
 	"kedgr/internal/observation"
 )
 
-// hostFiles is the host's file system, which the host checks read: the socket tables of /proc, and the files that the update
-// notifier writes when a reboot is pending. Tests point it at fixtures.
+// hostFiles is the host's file system, which the host checks read: the socket tables and kernel counters of /proc, the sensors
+// of /sys, and the files that the update notifier writes when a reboot is pending. Tests point it at fixtures.
 var hostFiles fs.FS = os.DirFS("/")
 
 const (
-	// hostCheckInterval is how often the monitor runs the host checks. hostDoctorTimeout bounds the doctor's answer about them.
+	// hostCheckInterval is how often the monitor runs the host checks, except those of hostFaults. hostDoctorTimeout bounds the
+	// doctor's answer about them all.
 	hostCheckInterval = 10 * time.Minute
 	hostDoctorTimeout = 5 * time.Second
 	// updateNotifierDir is the package directory that writes the reboot-required file. A host without it does not provide the
@@ -396,9 +397,9 @@ func packageNames(b []byte) []string {
 	return slices.Compact(pkgs)
 }
 
-// hostChecks returns the monitor's host checks: the public ports, and the reboot check when the host provides the mechanism.
-// Neither is critical; both warn and change nothing on the host.
-func hostChecks(e *engine.Engine, listen string, accepted acceptedPortsReader) []monitor.Check {
+// hostChecks returns the monitor's host checks: the public ports, the reboot check when the host provides the mechanism, and
+// the checks of faults. None is critical; they warn and change nothing on the host.
+func hostChecks(e *engine.Engine, listen string, accepted acceptedPortsReader, faults *hostFaults) []monitor.Check {
 	out := []monitor.Check{monitor.NewFunc("public_ports", hostCheckInterval, 1, func(ctx context.Context) monitor.Result {
 		return publicPorts(ctx, e, listen, accepted)
 	})}
@@ -407,12 +408,12 @@ func hostChecks(e *engine.Engine, listen string, accepted acceptedPortsReader) [
 			return rebootResult(hostFiles)
 		}))
 	}
-	return out
+	return append(out, faults.checks(hostFiles)...)
 }
 
 // hostDoctorChecks is the doctor's view of hostChecks: the same results, each as a check that is never critical, so the
 // doctor still exits 0 with them.
-func hostDoctorChecks(parent context.Context, e *engine.Engine, listen string, accepted acceptedPortsReader) []api.Check {
+func hostDoctorChecks(parent context.Context, e *engine.Engine, listen string, accepted acceptedPortsReader, faults *hostFaults) []api.Check {
 	ctx, cancel := context.WithTimeout(parent, hostDoctorTimeout)
 	defer cancel()
 	ports := publicPorts(ctx, e, listen, accepted)
@@ -420,6 +421,10 @@ func hostDoctorChecks(parent context.Context, e *engine.Engine, listen string, a
 	if rebootMechanism(hostFiles) {
 		reboot := rebootResult(hostFiles)
 		out = append(out, api.Check{Name: "reboot_required", OK: reboot.State == monitor.OK, Detail: reboot.Detail})
+	}
+	for _, check := range faults.checks(hostFiles) {
+		result := check.Run(ctx)
+		out = append(out, api.Check{Name: check.Name(), OK: result.State == monitor.OK, Detail: result.Detail})
 	}
 	return out
 }

@@ -93,7 +93,8 @@ node_id=$(inside "$api1_box" docker info --format '{{.Swarm.NodeID}}' </dev/null
 swarm_ip=$(inside "$pg_box" docker node inspect --format '{{.Status.Addr}}' "$node_id" </dev/null) || die "cannot inspect api1 Swarm address"
 [ "$swarm_ip" = "$ip_api1" ] || die "Swarm advertises $swarm_ip instead of $ip_api1"
 cli doctor --json </dev/null >"$LOG/kedgr-address-doctor-baseline.json" 2>"$LOG/kedgr-address-doctor-baseline.stderr" || die "baseline doctor failed"
-baseline_not_ok=$(jq -ce '[.checks[] | select(.ok == false) | .name] | sort' "$LOG/kedgr-address-doctor-baseline.json") || die "cannot read baseline check names"
+# oom_kills follows the whole host, so another run can turn it to a warning between the two readings.
+baseline_not_ok=$(jq -ce '[.checks[] | select(.ok == false and .name != "oom_kills") | .name] | sort' "$LOG/kedgr-address-doctor-baseline.json") || die "cannot read baseline check names"
 pass "step 2: setup pg/api1 ok; node.json and only 7711 socket=$node_listen; api1 Swarm Status.Addr=$swarm_ip node=$node_id"
 pass "step 2: baseline not-ok checks=$baseline_not_ok"
 
@@ -113,7 +114,7 @@ pass "step 3: deploy state: succeeded; one healthy web replica on api1 container
 cli doctor --json </dev/null >"$LOG/kedgr-address-doctor-deployed.json" 2>"$LOG/kedgr-address-doctor-deployed.stderr" || die "doctor after deploy failed"
 servers_detail=$(jq -er '[.checks[] | select(.name == "servers")] | select(length == 1) | .[0] | select(.ok) | .detail' "$LOG/kedgr-address-doctor-deployed.json") || die "servers check is not ok"
 [ "$servers_detail" = 'api1 current, pg agent' ] || die "unexpected servers check: $servers_detail"
-not_ok=$(jq -ce '[.checks[] | select(.ok == false) | .name] | sort' "$LOG/kedgr-address-doctor-deployed.json") || die "cannot read deployed check names"
+not_ok=$(jq -ce '[.checks[] | select(.ok == false and .name != "oom_kills") | .name] | sort' "$LOG/kedgr-address-doctor-deployed.json") || die "cannot read deployed check names"
 [ "$not_ok" = "$baseline_not_ok" ] || die "not-ok checks changed: before=$baseline_not_ok after=$not_ok"
 pass "step 4: doctor exit 0; servers ok: $servers_detail; not-ok checks unchanged=$not_ok"
 

@@ -293,7 +293,7 @@ has_own_probe() {
   cli "$1" checks --json | jq -e --arg own "probe:scope-$2" --arg other "probe:scope-$3" '
     any(.[]; .name == $own and .state == "ok") and
     all(.[]; .name != $other and (has("server") | not) and
-      (.name | test("^(disk:|memory$|docker_disk$|public_ports$|reboot_required$)") | not))' >/dev/null
+      (.name | test("^(disk:|memory$|docker_disk$|public_ports$|reboot_required$|oom_kills$|undervoltage$)") | not))' >/dev/null
 }
 for pair in "$PROJECT:$first_chat:$second_chat" "$peer:$second_chat:$first_chat"; do
   IFS=: read -r project own other <<< "$pair"
