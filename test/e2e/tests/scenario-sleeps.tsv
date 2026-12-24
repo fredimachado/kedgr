@@ -46,13 +46,13 @@ test/e2e/scenarios/27-app-down.sh	87	    entrypoint: ["sleep", "3600"]	Keep the 
 test/e2e/scenarios/27-app-down.sh	108	  sleep 1	Poll until the compose job exits.
 test/e2e/scenarios/27-app-down.sh	129	sleep 30	Observe the stopped app for an unwanted duplicate alert.
 test/e2e/scenarios/27-app-down.sh	168	sleep 10	Allow the post-deploy monitor state to settle.
-test/e2e/scenarios/28-alert-webhook.sh	77	    sleep 0.5	Poll for the heartbeat state.
-test/e2e/scenarios/28-alert-webhook.sh	87	    sleep 0.25	Poll for webhook posts.
-test/e2e/scenarios/28-alert-webhook.sh	235	sleep 28	Observe heartbeat GET frequency over a fixed interval.
-test/e2e/scenarios/28-alert-webhook.sh	259	sleep 30	Observe the unknown heartbeat for unwanted alerts.
-test/e2e/scenarios/28-alert-webhook.sh	268	sleep 3	Allow the agent to stop before clearing webhook posts.
-test/e2e/scenarios/28-alert-webhook.sh	270	sleep 25	Wait for missing heartbeat pings after the agent stops.
-test/e2e/scenarios/28-alert-webhook.sh	293	  sleep 0.25	Poll for the failed deploy notification.
+test/e2e/scenarios/28-alert-webhook.sh	78	    sleep 0.5	Poll for the heartbeat state.
+test/e2e/scenarios/28-alert-webhook.sh	88	    sleep 0.25	Poll for webhook posts.
+test/e2e/scenarios/28-alert-webhook.sh	236	sleep 28	Observe heartbeat GET frequency over a fixed interval.
+test/e2e/scenarios/28-alert-webhook.sh	260	sleep 30	Observe the unknown heartbeat for unwanted alerts.
+test/e2e/scenarios/28-alert-webhook.sh	269	sleep 3	Allow the agent to stop before clearing webhook posts.
+test/e2e/scenarios/28-alert-webhook.sh	271	sleep 25	Wait for missing heartbeat pings after the agent stops.
+test/e2e/scenarios/28-alert-webhook.sh	294	  sleep 0.25	Poll for the failed deploy notification.
 test/e2e/scenarios/29-host-checks.sh	50	  --entrypoint sleep "$REG/e2e/web@$WEB_V1_DIGEST" 3600 2>&1); code=$?	Keep the public-port fixture container running.
 test/e2e/scenarios/29-host-checks.sh	87	    sleep 3	Poll for the host check to appear.
 test/e2e/scenarios/30-drift.sh	18	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.

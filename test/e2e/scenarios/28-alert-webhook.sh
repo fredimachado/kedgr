@@ -6,6 +6,7 @@
 # `alerts test` reports each channel and sends to both. A probe that fails is one POST and one Telegram message. A deploy that
 # fails is one POST with kind deploy and one message; `alerts.deploys: all` also sends the success. A webhook that is down
 # costs a deploy nothing and Telegram its message nothing; the agent logs the failure without the URL.
+# A recovery the webhook refused, followed by a new failure of the same check, is delivered first and the failure second.
 #
 # The heartbeat (alerts.heartbeat, every 10 s) is a GET to the fake webhook about every interval, and `checks` and `doctor` show
 # when the last one was accepted. While the endpoint is down the check is unknown and nobody is alerted. Stopping the agent
@@ -395,5 +396,42 @@ summaries=$(printf '%s' "$requests" | jq -c --arg text "✅ $peer/$ENVN probe:in
 count=$(printf '%s' "$summaries" | jq 'length')
 expect_eq "the recovered check delivers one incident summary" 1 "$count"
 printf '%s\n' "$summaries" | jq -r '.[]'
+
+# A recovery that the only channel refused goes out before the alert of a newer failure of the same check.
+start_incident_target() {
+  spawn "$RUN/tg.pid" "$LOG/telegram.log" "$TG_BIN" -listen "$TG_LISTEN" -token-file "$RUN/tg-token" -messages "$RUN/tg-messages.json" &&
+    wait_for "faketelegram" curl_local -f -o /dev/null "http://$TG_LISTEN/_fake/messages"
+}
+incident_states() { posts check probe:incident | jq -r 'map(.state) | join(" ")'; }
+hook_reset || { fail "clear the fake webhook" "reset failed"; finish; }
+start_agent || { fail "restart the agent for the refused recovery" "agent unavailable"; finish; }
+wait_for "incident probe is healthy" incident_probe_state ok ||
+  { fail "the incident probe starts healthy again" "healthy state not observed"; finish; }
+stop_proc "$RUN/tg.pid" "$TG_BIN"
+wait_posts check 1 30 probe:incident >/dev/null || { fail "list the delivered failure" "listing failed"; finish; }
+expect_eq "the accepting webhook gets one critical alert" critical "$(incident_states)"
+curl_local -fsS -X POST -d '{"status":503}' "http://$HOOK_LISTEN/_fake/fail" >/dev/null ||
+  { fail "make the fake webhook refuse the recovery" "control request failed"; finish; }
+start_incident_target || { fail "restart the incident probe target" "start failed"; finish; }
+wait_for "incident probe recovers" incident_probe_state ok ||
+  { fail "the check recovers while the webhook refuses" "recovery not observed"; finish; }
+wait_posts check 2 30 probe:incident >/dev/null || { fail "list the refused recovery" "listing failed"; finish; }
+expect_eq "the webhook is asked to take the recovery it refuses" "critical ok" "$(incident_states)"
+recovered_since=$(posts check probe:incident | jq -r '.[1].since')
+stop_proc "$RUN/tg.pid" "$TG_BIN"
+wait_for "incident probe fails again" incident_probe_state critical ||
+  { fail "the check fails again before the recovery is delivered" "failure not observed"; finish; }
+hook_reset || { fail "restore the fake webhook" "reset failed"; finish; }
+wait_posts check 2 60 probe:incident >/dev/null || { fail "list the retried alerts" "listing failed"; finish; }
+finish_senders || { fail "the agent drains the retried alerts" "shutdown failed"; finish; }
+requests=$(posts check probe:incident) || { fail "read the retried alerts" "listing failed"; finish; }
+expect_eq "the refused recovery goes out before the new failure, each once" "ok critical" "$(incident_states)"
+expect_eq "the first retried alert is the recovery" "✅ $peer/$ENVN probe:incident recovered" "$(printf '%s' "$requests" | jq -r '.[0].text')"
+expect_eq "the recovery gives the time the check recovered" "$recovered_since" "$(printf '%s' "$requests" | jq -r '.[0].since')"
+case $(printf '%s' "$requests" | jq -r '.[1].text') in
+  "🔴 $peer/$ENVN probe:incident: "*) pass "the second retried alert is the new failure" ;;
+  *) fail "the second retried alert is the new failure" "got $(printf '%s' "$requests" | jq -r '.[1].text')" ;;
+esac
+start_incident_target || fail "the incident probe target restarts" "it did not answer"
 
 finish
