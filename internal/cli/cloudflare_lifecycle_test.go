@@ -1399,7 +1399,7 @@ func TestCloudflareStatusPendingApprovalGuidanceByAction(t *testing.T) {
 	})
 }
 
-func TestCloudflareStatusWithUnreadableApprovals(t *testing.T) {
+func TestCloudflareStatusWithLocalAttempts(t *testing.T) {
 	const (
 		account    = "acct-shop"
 		approvalID = "0123456789abcdef0123456789abcdef"
@@ -1436,6 +1436,7 @@ func TestCloudflareStatusWithUnreadableApprovals(t *testing.T) {
 	detachHeld := cloudflareAttempt{Action: "disconnect", Phase: cloudflareAttemptPhaseDetachHeld, TokenID: "tok-1", PreviousTokenID: "tok-1", ApprovalID: approvalID}
 	retireHeld := cloudflareAttempt{Action: "rotate", Phase: cloudflareAttemptPhaseRetireHeld, TokenID: "tok-2", PreviousTokenID: "tok-1", RetireApprovalID: approvalID}
 	disconnectRetireHeld := cloudflareAttempt{Action: "disconnect", Phase: cloudflareAttemptPhaseRetireHeld, TokenID: "tok-1", PreviousTokenID: "tok-1", RetireApprovalID: approvalID}
+	uncertain := cloudflareAttempt{Action: "connect", Phase: cloudflareAttemptPhaseUncertain}
 	laterHeld := cloudflareAttempt{Action: "rotate", Phase: cloudflareAttemptPhaseHeld, TokenID: "tok-3", ExpectedRevision: 2, ApprovalID: otherID}
 
 	unchecked := func(id, command string) string {
@@ -1454,22 +1455,31 @@ func TestCloudflareStatusWithUnreadableApprovals(t *testing.T) {
 		management string
 		approval   string // the ID that status could not check
 		recovery   []string
+		readable   bool // the agent's approvals can be read, and none is pending
 	}{
-		{"held detach done", detached, []cloudflareAttempt{detachHeld}, "detached_awaiting_retirement", "", []string{retireDetached}},
-		{"held detach not done", managed("tok-1", ""), []cloudflareAttempt{detachHeld}, "approval_unchecked", approvalID, []string{unchecked(approvalID, "disconnect")}},
-		{"held retirement done", managed("tok-2", ""), []cloudflareAttempt{retireHeld}, "managed", "", nil},
-		{"held retirement not done", managed("tok-2", "tok-1"), []cloudflareAttempt{retireHeld}, "active_replacement_awaiting_retirement", approvalID, []string{retirePrevious, unchecked(approvalID, "rotate")}},
-		{"held retirement of a detached token not done", detached, []cloudflareAttempt{disconnectRetireHeld}, "detached_awaiting_retirement", approvalID, []string{retireDetached, unchecked(approvalID, "disconnect")}},
-		{"held install done", managed("tok-2", ""), []cloudflareAttempt{held}, "managed", "", nil},
-		{"held install done with a refused check", refused, []cloudflareAttempt{held}, "credential_refused", "", []string{"kedgr cloudflare rotate --context shop/prod"}},
-		{"held install not done", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{held}, "approval_unchecked", approvalID, []string{unchecked(approvalID, "connect")}},
-		{"held install over a manual token not done", api.CloudflareCredentialStatus{Mode: "manual", SecretName: "CF_TOKEN"}, []cloudflareAttempt{held}, "approval_unchecked", approvalID, []string{unchecked(approvalID, "connect")}},
-		{"first of two held attempts done", managed("tok-2", ""), []cloudflareAttempt{held, laterHeld}, "approval_unchecked", otherID, []string{unchecked(otherID, "rotate")}},
-		{"no attempt", api.CloudflareCredentialStatus{Mode: "missing"}, nil, "missing", "", []string{"kedgr cloudflare connect --context shop/prod"}},
+		{"held detach done", detached, []cloudflareAttempt{detachHeld}, "detached_awaiting_retirement", "", []string{retireDetached}, false},
+		{"held detach not done", managed("tok-1", ""), []cloudflareAttempt{detachHeld}, "approval_unchecked", approvalID, []string{unchecked(approvalID, "disconnect")}, false},
+		{"held retirement done", managed("tok-2", ""), []cloudflareAttempt{retireHeld}, "managed", "", nil, false},
+		{"held retirement not done", managed("tok-2", "tok-1"), []cloudflareAttempt{retireHeld}, "active_replacement_awaiting_retirement", approvalID, []string{retirePrevious, unchecked(approvalID, "rotate")}, false},
+		{"held retirement of a detached token not done", detached, []cloudflareAttempt{disconnectRetireHeld}, "detached_awaiting_retirement", approvalID, []string{retireDetached, unchecked(approvalID, "disconnect")}, false},
+		{"held install done", managed("tok-2", ""), []cloudflareAttempt{held}, "managed", "", nil, false},
+		{"held install done with a refused check", refused, []cloudflareAttempt{held}, "credential_refused", "", []string{"kedgr cloudflare rotate --context shop/prod"}, false},
+		{"held install not done", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{held}, "approval_unchecked", approvalID, []string{unchecked(approvalID, "connect")}, false},
+		{"held install over a manual token not done", api.CloudflareCredentialStatus{Mode: "manual", SecretName: "CF_TOKEN"}, []cloudflareAttempt{held}, "approval_unchecked", approvalID, []string{unchecked(approvalID, "connect")}, false},
+		{"first of two held attempts done", managed("tok-2", ""), []cloudflareAttempt{held, laterHeld}, "approval_unchecked", otherID, []string{unchecked(otherID, "rotate")}, false},
+		{"no attempt", api.CloudflareCredentialStatus{Mode: "missing"}, nil, "missing", "", []string{"kedgr cloudflare connect --context shop/prod"}, false},
+		{"finished disconnect retirement, no credential left, approvals unreadable", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{disconnectRetireHeld}, "unfinished_attempt", "", []string{"kedgr cloudflare disconnect --context shop/prod --resume"}, false},
+		{"finished rotation retirement, no credential left, approvals unreadable", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{retireHeld}, "unfinished_attempt", "", []string{"kedgr cloudflare rotate --context shop/prod --resume"}, false},
+		{"unfinished connect, no credential left, approvals unreadable", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{uncertain}, "unfinished_attempt", "", []string{"kedgr cloudflare connect --context shop/prod --resume"}, false},
+		{"disconnect after a connect, no credential left, approvals unreadable", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{uncertain, disconnectRetireHeld}, "unfinished_attempt", "", []string{"kedgr cloudflare disconnect --context shop/prod --resume"}, false},
+		{"finished disconnect retirement, no credential left, approvals readable", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{disconnectRetireHeld}, "unfinished_attempt", "", []string{"kedgr cloudflare disconnect --context shop/prod --resume"}, true},
+		{"finished rotation retirement, no credential left, approvals readable", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{retireHeld}, "unfinished_attempt", "", []string{"kedgr cloudflare rotate --context shop/prod --resume"}, true},
+		{"unfinished connect, no credential left, approvals readable", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{uncertain}, "unfinished_attempt", "", []string{"kedgr cloudflare connect --context shop/prod --resume"}, true},
+		{"disconnect after a connect, no credential left, approvals readable", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{uncertain, disconnectRetireHeld}, "unfinished_attempt", "", []string{"kedgr cloudflare disconnect --context shop/prod --resume"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agent := newFakeConnectAgent(t, "shop", "prod")
-			agent.approvalsErr = true
+			agent.approvalsErr = !tc.readable
 			agent.credential = tc.status
 			agent.credential.Project, agent.credential.Environment = "shop", "prod"
 			t.Setenv("KEDGR_ENV", "")

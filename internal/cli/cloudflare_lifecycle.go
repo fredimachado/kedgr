@@ -112,7 +112,7 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 	case "manual":
 		populateManualEnvironmentStatus(ctx, agentHTTP, target.agent, &res, st, targetRef, pendingApproval)
 	default:
-		populateMissingEnvironmentStatus(&res, st, targetRef, pendingApproval, len(attempts))
+		populateMissingEnvironmentStatus(&res, st, targetRef, pendingApproval, attempts)
 	}
 
 	return res, nil
@@ -657,16 +657,24 @@ func populateManualEnvironmentStatus(ctx context.Context, agentHTTP *http.Client
 	}
 }
 
-func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef string, pending pendingCloudflareApproval, attemptCount int) {
+func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef string, pending pendingCloudflareApproval, attempts []cloudflareAttempt) {
 	res.Authentication = "none"
 	res.AccountID = st.AppliedAccountID
 	switch {
 	case pending.id != "":
 		res.Management = pending.management()
 		res.Recovery = append(res.Recovery, pendingApprovalRecoveryStep(pending, targetRef))
-	case attemptCount > 0:
+	case len(attempts) > 0:
 		res.Management = "unfinished_attempt"
-		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef+" --resume")
+		cmd := "connect"
+		// connect --resume refuses a disconnect or rotation attempt, so the first of those decides the command.
+		for _, a := range attempts {
+			if c := resumeCmdForAttempt(a); c != "connect" {
+				cmd = c
+				break
+			}
+		}
+		res.Recovery = append(res.Recovery, "kedgr cloudflare "+cmd+" --context "+targetRef+" --resume")
 	case st.SecretName != "" && slices.Contains(st.Dependencies, "ingress"):
 		res.Management = "credential_missing_on_agent"
 		res.Recovery = append(res.Recovery, fmt.Sprintf("restore missing manual secret on agent: kedgr secret set %s --context %s (or connect with kedgr cloudflare connect --context %s)", st.SecretName, targetRef, targetRef))
