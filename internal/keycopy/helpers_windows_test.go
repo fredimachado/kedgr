@@ -43,3 +43,9 @@ func assertPrivatePath(t *testing.T, path string, dir bool) {
 		t.Fatal("incorrect DACL entry")
 	}
 }
+
+// share lets every user read and change path.
+func share(t *testing.T, path string, _ bool) {
+	t.Helper()
+	setDACL(t, path, "")
+}

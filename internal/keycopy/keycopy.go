@@ -19,6 +19,9 @@ import (
 // ErrMoved means the checked key folder no longer names the published copy.
 var ErrMoved = errors.New("the key folder changed while the copy was written")
 
+// ErrNotPrivate means a folder of the copy is open to others, is a link or is no folder. Save then wrote no key.
+var ErrNotPrivate = errors.New("is not a private folder of yours")
+
 // Test hooks are set only by tests that do not run concurrently.
 var afterPin func()
 var afterVerifyKedgr func()
@@ -57,7 +60,7 @@ func cannotWrite(path string, err error) error {
 	}
 	return fmt.Errorf("cannot write the key copy in %s: %w", path, err)
 }
-func notPrivate(path string) error { return fmt.Errorf("%s is not a private folder of yours", path) }
+func notPrivate(path string) error { return fmt.Errorf("%s %w", path, ErrNotPrivate) }
 func notUsable(path string) error {
 	return fmt.Errorf("%s is there and is not a private file of yours", path)
 }
@@ -71,12 +74,55 @@ func appendComponent(path, name string) string {
 	return path + string(os.PathSeparator) + name
 }
 
-// Save stores key below home without replacing existing copies.
-func Save(home string, id scope.ID, key []byte) (string, bool, error) {
+// nameOf checks the input of a copy below home and names its file.
+func nameOf(home string, id scope.ID, key []byte) (string, error) {
 	if !filepath.IsAbs(home) || !scope.ValidProject(id.Project) || !scope.ValidEnvironment(id.Environment) || len(key) != 32 {
-		return "", false, errors.New("invalid key copy input")
+		return "", errors.New("invalid key copy input")
 	}
 	keyID, err := state.KeyIDOfBytes(key)
+	if err != nil {
+		return "", err
+	}
+	return FileName(id, keyID), nil
+}
+
+// Kept reports the path of an existing copy of key whose own folder and file are private.
+// Unlike Save it accepts a .kedgr folder that is not private, and it only reads.
+func Kept(home string, id scope.ID, key []byte) (path string, ok bool) {
+	name, err := nameOf(home, id, key)
+	if err != nil {
+		return "", false
+	}
+	h, err := os.Open(home)
+	if err != nil {
+		return "", false
+	}
+	defer h.Close()
+	b, err := openDir(h, ".kedgr")
+	if err != nil {
+		return "", false
+	}
+	defer b.Close()
+	k, err := openDir(b, "keys")
+	if err != nil {
+		return "", false
+	}
+	defer k.Close()
+	if checkPrivate(k, true) != nil {
+		return "", false
+	}
+	folder := appendComponent(appendComponent(home, ".kedgr"), "keys")
+	f, err := readCopy(k, folder, name, key)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	return appendComponent(folder, name), true
+}
+
+// Save stores key below home without replacing existing copies.
+func Save(home string, id scope.ID, key []byte) (string, bool, error) {
+	name, err := nameOf(home, id, key)
 	if err != nil {
 		return "", false, err
 	}
@@ -100,7 +146,6 @@ func Save(home string, id scope.ID, key []byte) (string, bool, error) {
 	if afterPin != nil {
 		afterPin()
 	}
-	name := FileName(id, keyID)
 	path := appendComponent(kp, name)
 	created, file, err := save(k, kp, name, key)
 	if err != nil {

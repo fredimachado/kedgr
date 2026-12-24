@@ -6,11 +6,13 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"kedgr/internal/fsretry"
 	"kedgr/internal/keywrap"
 )
 
@@ -63,6 +65,75 @@ func TestKeyCopySavesAndRetries(t *testing.T) {
 		}
 		first = info
 	}
+}
+
+// moveKeysToSharedHome moves the private keys folder of home below a .kedgr folder that is not private.
+func moveKeysToSharedHome(t *testing.T, home string) string {
+	t.Helper()
+	shared := t.TempDir()
+	kedgr := filepath.Join(shared, ".kedgr")
+	if err := os.Mkdir(kedgr, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(kedgr, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsretry.Rename(filepath.Join(home, ".kedgr", "keys"), filepath.Join(kedgr, "keys")); err != nil {
+		t.Fatal(err)
+	}
+	return shared
+}
+
+func TestKeyCopyBelowASharedFolder(t *testing.T) {
+	wrap, err := keywrap.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := bytes.Repeat([]byte{43}, 32)
+	r := &copyRunner{answer: func(ctx context.Context, in []byte) (Result, error) {
+		out, err := keywrap.Wrap(in, key)
+		return Result{Stdout: out}, err
+	}}
+	run := func(home string) (*Session, string, string) {
+		t.Helper()
+		s := &Session{R: r, Opts: Options{Project: "shop", Env: "p5", KeyHome: home, NewWrapKey: func() (*keywrap.Private, error) { return wrap, nil }}}
+		status, detail, err := keyCopyStep(context.Background(), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, status, detail
+	}
+	home := t.TempDir()
+	run(home)
+	s, status, detail := run(home)
+	if status != StatusOK || detail != "the copy of the encryption key is in "+s.KeyCopyPath {
+		t.Fatalf("private copy: %s %q", status, detail)
+	}
+
+	name := filepath.Base(s.KeyCopyPath)
+	home = moveKeysToSharedHome(t, home)
+	path := filepath.Join(home, ".kedgr", "keys", name)
+	reason := filepath.Join(home, ".kedgr") + " is not a private folder of yours"
+	s, status, detail = run(home)
+	if status != StatusOK || s.KeyCopyPath != path || detail != "the copy of the encryption key is in "+path+", but "+reason {
+		t.Errorf("kept copy: %s %q, path %q", status, detail, s.KeyCopyPath)
+	}
+
+	refused := func(what string) {
+		t.Helper()
+		s, status, detail := run(home)
+		if status != StatusSkipped || s.KeyCopyPath != "" || detail != "not saved: "+reason+"; run setup again once that is fixed" {
+			t.Errorf("%s: %s %q, path %q", what, status, detail, s.KeyCopyPath)
+		}
+	}
+	if err := os.WriteFile(path, bytes.Repeat([]byte{44}, 32), 0600); err != nil {
+		t.Fatal(err)
+	}
+	refused("other bytes")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	refused("no copy")
 }
 
 func TestKeyCopySkipsUnsafeCases(t *testing.T) {

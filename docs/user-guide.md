@@ -496,6 +496,13 @@ The previous binary stays beside the new one as `kedgr.old`, or `kedgr.exe.old` 
 
    If `cli_key` says `not saved`, do what the first next step says: fix the reason, then run the same `kedgr setup` command again, from this same directory and with the same environment; leave out `--new-token` if that run used it, because this run already added that admin token. If it says a folder is not private, look at it first with `ls -ld ~/.kedgr ~/.kedgr/keys` (Windows: `icacls`). Only when it is a real directory that you own, and not a link, make it private on POSIX with `chmod 700 <that directory>`, or move that owned folder aside and let setup create a new one. On macOS an extra access entry shows as `+` in `ls -le`.
 
+   If `cli_key` says `the copy of the encryption key is in <path>, but <folder> is not a private folder of yours`, the copy is already saved and you do not need to run setup again. The `keys` folder and the file are private, but the `.kedgr` folder around them is not. Until you repair it, other users may be able to move the `keys` folder away, and setup saves no new copy there. Do not move or delete `.kedgr` or `keys`: your saved copies are in them. Change only the permissions of `.kedgr`. On Linux and macOS, run `chmod 700 ~/.kedgr`. On macOS, also run `chmod -N ~/.kedgr` when `ls -lde ~/.kedgr` lists an extra access entry. On Windows, run both commands in PowerShell. The first removes every entry someone added, and the second stops inheritance and gives only you full control:
+
+   ```powershell
+   icacls "$env:USERPROFILE\.kedgr" /reset
+   icacls "$env:USERPROFILE\.kedgr" /inheritance:r /grant:r "$(whoami):(OI)(CI)F"
+   ```
+
    If `cli_key` says the server did not hand over the key, no copy was saved. A server running an older `--binary` cannot hand it over. Upgrading that agent is an ordinary upgrade that you plan on its own, and only when no hosted environment on the server has an unresolved key rotation failure. If one is known, diagnose and fix it before any restart.
 
    If the copy leaks, or someone who had it leaves, replace the key with [`kedgr key rotate`](#rotate-the-encryption-key).

@@ -32,3 +32,15 @@ func assertPrivatePath(t *testing.T, path string, dir bool) {
 		t.Fatalf("unexpected ACL: %v", err)
 	}
 }
+
+// share lets every user read and change path.
+func share(t *testing.T, path string, dir bool) {
+	t.Helper()
+	mode := os.FileMode(0666)
+	if dir {
+		mode = 0777
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
