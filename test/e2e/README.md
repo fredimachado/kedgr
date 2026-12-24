@@ -75,6 +75,9 @@ A run that shares the daemon with others sets its own: `AGENT_LISTEN=127.0.0.1:1
 `AGENT2_LISTEN=127.0.0.1:1954<SLOT>`, `TG_LISTEN=127.0.0.1:1891<SLOT>`, `OTLP_LISTEN=127.0.0.1:1892<SLOT>`,
 `HOOK_LISTEN=127.0.0.1:1895<SLOT>`, `S3_LISTEN=127.0.0.1:1897<SLOT>` and `REG=127.0.0.1:1503<SLOT>`.
 
+The agent and the fakes do not start on an address that something already listens on. The start fails and names the process
+when your user can read it. The harness leaves that process running: stop it yourself, or use other addresses.
+
 The fake webhook (`test/fakewebhook`) takes the agent's webhook alerts and heartbeat pings. It records each request's method,
 path, headers and body to `run/hook-requests.jsonl`; `hook_requests` and `hook_reset` in `lib.sh` read and clear the record,
 `/_fake/fail` makes it answer an error status, and `stop_hook` and `start_hook` take it down and bring it back.

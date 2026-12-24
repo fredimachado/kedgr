@@ -66,8 +66,13 @@ ensure_network() {
 
 # Lowest free address from .10 upward, so the first server is always .10. Addresses given as arguments count as used.
 alloc_ip() {
-  local prefix="${SUBNET%.*}" used n a
+  local prefix="${SUBNET%.*}" used ids n a
   used="$(d network inspect -f '{{range .Containers}}{{.IPv4Address}} {{end}}' "$NETWORK" 2>/dev/null || true)"
+  # That lists running containers only; a stopped one still keeps its static address. A container may be removed
+  # between the two calls, and inspect then fails but prints the others.
+  ids="$(d ps -aq --filter "network=$NETWORK" 2>/dev/null || true)"
+  # shellcheck disable=SC2086
+  [[ -z "$ids" ]] || for a in $(d container inspect -f "{{with index .NetworkSettings.Networks \"$NETWORK\"}}{{with .IPAMConfig}}{{.IPv4Address}}{{end}}{{end}}" $ids 2>/dev/null || true); do used+=" $a/"; done
   for a in "$@"; do used+=" $a/"; done
   for n in $(seq 10 250); do
     [[ " $used " == *" $prefix.$n/"* ]] || { echo "$prefix.$n"; return; }

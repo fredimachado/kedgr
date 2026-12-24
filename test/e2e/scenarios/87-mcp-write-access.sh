@@ -242,7 +242,7 @@ if curl_local --max-time 2 -f -o /dev/null "http://$AGENT2_LISTEN/healthz" 2>/de
 fi
 # The released agent deletes orphaned session and one-off containers for its pair during startup.
 v080_inventory "before start" || finish
-spawn "$v080_pidfile" "$LOG/agent080.log" "$v080/kedgr" agent --config "$v080/agent.json"
+spawn "$v080_pidfile" "$LOG/agent080.log" "$v080/kedgr" agent --config "$v080/agent.json" || { fail "start the v0.8.0 agent" "it was not spawned"; finish; }
 v080_child=$!
 if ! wait_for "v0.8.0 agent" curl_local --max-time 2 -f -o /dev/null "http://$AGENT2_LISTEN/healthz" ||
    ! owned "$v080_pidfile" "$v080/kedgr"; then
