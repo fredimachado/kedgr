@@ -322,10 +322,16 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		printRefusal(errout, serverUsage, !jsonOutput)
 		return 2
 	}
-	invalidReadPositionals := (cmd == "ps" && len(positional) != 0) || (cmd == "logs" && len(positional) != 1)
-	if len(contexts) != 0 && invalidReadPositionals {
+	invalidReadPositionals := (cmd == "ps" && len(positional) != 0) || ((cmd == "logs" || cmd == "describe") && len(positional) != 1)
+	refuseReadPositionals := func() int {
+		if cmd == "describe" {
+			return refuseUsage(errout, "describe requires an app", readUsage(cmd), !jsonOutput)
+		}
 		printRefusal(errout, readUsage(cmd), !jsonOutput)
 		return 2
+	}
+	if len(contexts) != 0 && invalidReadPositionals {
+		return refuseReadPositionals()
 	}
 	if cmd == "agent" {
 		if runtime.GOOS != "linux" {
@@ -470,8 +476,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 			return refuseUsage(errout, "valid --project required", readUsage(cmd), !jsonOutput)
 		}
 		if invalidReadPositionals {
-			printRefusal(errout, readUsage(cmd), !jsonOutput)
-			return 2
+			return refuseReadPositionals()
 		}
 		if code := checkAliasIntent(errout, intent, env, project, config, dir, projectGiven, configGiven, false); code != 0 {
 			return code
@@ -503,9 +508,6 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 	case "ps":
 		endpoint = "apps"
 	case "describe":
-		if len(positional) != 1 {
-			return refuseUsage(errout, "describe requires an app", readUsage(cmd), !jsonOutput)
-		}
 		endpoint = "apps/" + url.PathEscape(positional[0])
 	case "stats":
 		endpoint = "stats"
