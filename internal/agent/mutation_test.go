@@ -65,6 +65,11 @@ func TestOperationErrorShowsOnlyRefusals(t *testing.T) {
 			t.Fatalf("%s: got %d %s, want %d %s", tc.name, w.Code, w.Body.String(), tc.status, tc.code)
 		}
 	}
+	// Released CLIs and agents compare this text, so it stays as it is.
+	managed := httptest.NewRecorder()
+	operationError(managed, state.CloudflareSecretError{Name: "CF"})
+	assertErrorResponse(t, managed, http.StatusConflict, "conflict", "secret is a managed Cloudflare credential")
+
 	// Plain lookalike spelling a public reason stays generic.
 	lookalike := httptest.NewRecorder()
 	operationError(lookalike, errors.New("image resolution failed: registry refused the credentials"))

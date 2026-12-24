@@ -42,7 +42,7 @@ var cloudflareGuideReadChoice = readTerminalConfirmation
 
 // guideNamedCloudflareCredential leaves ordinary named writes on secretValue's path.
 func guideNamedCloudflareCredential(ctx context.Context, f commandFlags, target *agentclient.Target, stored func() ([]storedSecret, bool), out, errout io.Writer) (bool, int) {
-	if f.json || f.dry || slices.Contains(f.given, "--registry") || !cloudflareGuideInteractive(out) {
+	if f.json || f.dry || slices.Contains(f.given, "--registry") || !cloudflareGuideInteractive(out, errout) {
 		return false, 0
 	}
 	loaded, err := manifest.LoadDetailed(f.dir, f.env)
@@ -98,8 +98,14 @@ func guideNamedCloudflareCredential(ctx context.Context, f commandFlags, target 
 	return true, 0
 }
 
-func cloudflareGuideInteractive(out io.Writer) bool {
+// cloudflareCanAsk reports whether a person can answer a question written to out.
+func cloudflareCanAsk(out io.Writer) bool {
 	return !isCIEnv() && cloudflareIsTTY(os.Stdin) && cloudflareIsTTY(out)
+}
+
+// cloudflareGuideInteractive wants errout at a terminal too: the guide writes its menu and the link to open there.
+func cloudflareGuideInteractive(out, errout io.Writer) bool {
+	return cloudflareCanAsk(out) && cloudflareIsTTY(errout)
 }
 
 func cloudflareGuideRecovery(recovery string, location agentclient.ChoiceValue) string {
@@ -127,7 +133,7 @@ func literalInDoubleQuotes(s string) bool {
 }
 
 func chooseCloudflareCredential(ctx context.Context, in cloudflareGuideInput) (cloudflareChoice, error) {
-	if !cloudflareGuideInteractive(in.Out) {
+	if !cloudflareGuideInteractive(in.Out, in.Errout) {
 		return cloudflareLater, errors.New("choosing a Cloudflare credential requires terminal input and output")
 	}
 	writeCloudflareCredentialMenu(in.Errout, styleFor(in.Errout, true))
@@ -150,7 +156,7 @@ func chooseCloudflareCredential(ctx context.Context, in cloudflareGuideInput) (c
 }
 
 func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput) (guideResult, error) {
-	if !cloudflareGuideInteractive(in.Out) {
+	if !cloudflareGuideInteractive(in.Out, in.Errout) {
 		return guideFailed, errors.New("signing in with Cloudflare requires terminal input and output")
 	}
 	if in.Target == nil || in.Loaded == nil || in.Loaded.Manifest == nil || in.Loaded.Manifest.Project != in.Target.Project || in.Env != in.Target.Env || in.Loaded.Manifest.Ingress == nil || in.Loaded.Manifest.Ingress.Cloudflare == nil {
@@ -205,7 +211,7 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 			}})
 			if loginErr != nil {
 				if info.State != cfoauth.StateSessionOnly || (!errors.Is(loginErr, cfoauth.ErrStoreUnavailable) && !errors.Is(loginErr, cfoauth.ErrSessionTooLarge)) {
-					message := cloudflareLoginErrorMessage(loginErr)
+					message := cloudflareLoginErrorMessage(ctx, loginErr)
 					if message == "" {
 						message = "Cloudflare login failed; try again or run kedgr cloudflare login."
 					}

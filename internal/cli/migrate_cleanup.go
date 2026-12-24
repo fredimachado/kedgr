@@ -22,7 +22,7 @@ import (
 // The fixed texts of kedgr migrate --cleanup (plan-39 slice 9, C39-15).
 const (
 	cleanupKeptVolume  = "kept: this volume was replaced after the move"
-	cleanupKeptUnknown = "could not confirm which volumes the purge kept, so cleanup stopped before removing the environment's state: run kedgr migrate --cleanup again"
+	cleanupKeptUnknown = "could not confirm which volumes the purge kept, so cleanup stopped before removing the environment's state: check that kedgr.service runs on the old server and run kedgr migrate --cleanup again"
 	// A kept volume's name is recorded, and a resumed cleanup has no token to redact it with (review S9-F6 r2).
 	cleanupKeptNamesToken = "the old server's agent named a kept volume that contains this environment's token, so cleanup stopped before removing the environment's state: check the server's volumes by hand"
 	// cleanupTokenRefused is the old server's 401; %s is the variable the local entry names. Its state is frozen since the

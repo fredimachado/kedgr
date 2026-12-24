@@ -809,7 +809,7 @@ func cloudflareCandidateCheckErrorMessage(err error) string {
 }
 
 func cloudflareCanIncrementalAuthorize(f cloudflareFlags, out io.Writer) bool {
-	return !f.asJSON && !f.dryRun && cloudflareGuideInteractive(out)
+	return !f.asJSON && !f.dryRun && cloudflareCanAsk(out)
 }
 
 func cloudflareMissingBaseScopeGuidance(needsDNS bool, missing []string) (recovery string, err error) {
@@ -874,7 +874,7 @@ func authorizeAdditionalCloudflareScopes(ctx context.Context, mgr *cfoauth.Manag
 	})
 	if loginErr != nil {
 		if info.State != cfoauth.StateSessionOnly || (!errors.Is(loginErr, cfoauth.ErrStoreUnavailable) && !errors.Is(loginErr, cfoauth.ErrSessionTooLarge)) {
-			if msg := cloudflareLoginErrorMessage(loginErr); msg != "" {
+			if msg := cloudflareLoginErrorMessage(ctx, loginErr); msg != "" {
 				return errors.New(msg)
 			}
 			return errors.New("additional Cloudflare authorization failed; try again or run kedgr cloudflare login")

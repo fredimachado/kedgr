@@ -137,12 +137,16 @@ func cloudflareFlagSet(subcommand string, f *cloudflareFlags, errout io.Writer) 
 	return fset
 }
 
-func cloudflareLoginErrorMessage(err error) string {
+// cloudflareLoginErrorMessage is the text for a failed sign-in of the command that runs under ctx, or "" for a failure
+// without one of its own.
+func cloudflareLoginErrorMessage(ctx context.Context, err error) string {
 	switch {
+	case isInterrupt(ctx):
+		return "interrupted"
 	case errors.Is(err, cfoauth.ErrCorruptSession):
 		return "saved Cloudflare session is unreadable; run kedgr cloudflare logout before signing in again"
 	case errors.Is(err, cfoauth.ErrSessionChanged):
-		return "a newer Cloudflare session was saved while signing in; run kedgr cloudflare status"
+		return "the saved Cloudflare session changed while signing in; run the command again"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "Cloudflare login timed out"
 	case errors.Is(err, cfoauth.ErrAccessDenied):
@@ -223,7 +227,7 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 	var persistWarning string
 	if err != nil {
 		if isInterrupt(ctx) {
-			fmt.Fprintln(errout, "interrupted")
+			fmt.Fprintln(errout, cloudflareLoginErrorMessage(ctx, err))
 			return 130
 		}
 		switch {
@@ -232,7 +236,7 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 		case errors.Is(err, cfoauth.ErrStoreUnavailable) && info.State == cfoauth.StateSessionOnly:
 			persistWarning = "Credential store is unavailable; keeping session-only authentication."
 		default:
-			message := cloudflareLoginErrorMessage(err)
+			message := cloudflareLoginErrorMessage(ctx, err)
 			if message == "" {
 				message = err.Error()
 			}

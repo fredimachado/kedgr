@@ -1450,8 +1450,8 @@ func sendCommand(ctx context.Context, client *http.Client, base *url.URL, prefix
 		printAgentRefusal(errout, safeSecretText(agentclient.Message(status, data), values...), !f.json, older)
 		if cmd == "secret" && len(f.pos) == 2 && f.pos[0] == "set" && status == http.StatusConflict {
 			var refusal api.Error
-			if json.Unmarshal(data, &refusal) == nil && refusal.Code == "conflict" {
-				fmt.Fprintln(errout, "If this is a managed Cloudflare credential, use kedgr cloudflare rotate to replace it.")
+			if json.Unmarshal(data, &refusal) == nil && refusal.Message == api.MessageManagedCloudflareSecret {
+				fmt.Fprintln(errout, "Use kedgr cloudflare rotate to replace it.")
 				fmt.Fprintln(errout, "To use a token of your own instead, use kedgr cloudflare use-manual: ingress stays up.")
 			}
 		}

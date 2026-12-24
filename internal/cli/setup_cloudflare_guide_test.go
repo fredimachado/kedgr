@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
+	"kedgr/internal/cloudflare/cftest"
 	"kedgr/internal/manifest"
 	"kedgr/internal/setup"
 )
@@ -85,6 +87,28 @@ func (f *setupCloudflareReportFixture) run() (int, string, string) {
 	var out, errs bytes.Buffer
 	code := writeSetupReport(context.Background(), f.flags, f.from, f.report, f.session, &out, &errs)
 	return code, out.String(), errs.String()
+}
+
+// Setup succeeds without a configuration location (cli_config is skipped). It cannot offer the sign-in then, and asks for
+// the token at the hidden prompt.
+func TestSetupCloudflareWithoutAConfigLocationAsksAtThePrompt(t *testing.T) {
+	f := newSetupCloudflareReportFixture(t, false)
+	manual := cftest.New("manual-token", "acct-shop")
+	manual.AddZone("example.com")
+	srv := httptest.NewServer(manual.Handler())
+	t.Cleanup(srv.Close)
+	t.Setenv(cloudflareURLEnv, srv.URL+"/client/v4")
+	reads := fakeTerminalLines(t, "manual-token")
+	f.flags.config = ""
+	for _, name := range []string{agentclient.ConfigEnv, "APPDATA", "XDG_CONFIG_HOME", "HOME"} {
+		t.Setenv(name, "")
+	}
+	code, out, errs := f.run()
+	f.guide.agent.mu.Lock()
+	defer f.guide.agent.mu.Unlock()
+	if code != 0 || reads.Load() != 1 || len(f.guide.agent.secretPosts) != 1 || !strings.Contains(out, "stored CF_TOKEN") || strings.Contains(out+errs, "Sign in with Cloudflare") {
+		t.Fatalf("exit %d reads %d posts %d: %s%s", code, reads.Load(), len(f.guide.agent.secretPosts), out, errs)
+	}
 }
 
 func TestSetupCloudflareUsesActivatedTarget(t *testing.T) {
@@ -161,17 +185,20 @@ func TestSetupCloudflareLaterAndHeldNextSteps(t *testing.T) {
 }
 
 func testSetupCloudflareReportNoninteractiveCompatibility(t *testing.T) {
-	for _, mode := range []string{"ci", "scripted", "redirected", "json", "dry-run", "remove", "failed-activation"} {
+	for _, mode := range []string{"ci", "scripted", "redirected", "redirected-errors", "json", "dry-run", "remove", "failed-activation"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSetupCloudflareReportFixture(t, false)
 			reads := fakeTerminalLines(t, "must-not-be-read")
+			var out, errs bytes.Buffer
 			switch mode {
+			case "redirected-errors":
+				cloudflareIsTTY = func(v any) bool { return v != &errs }
 			case "ci":
 				t.Setenv("CI", "true")
 			case "scripted":
 				hiddenInput = func() (func(context.Context) ([]byte, error), bool) { return nil, false }
 			case "redirected":
-				cloudflareIsTTY = func(v any) bool { return v == os.Stdin }
+				cloudflareIsTTY = func(v any) bool { return v != &out }
 			case "json":
 				f.flags.asJSON = true
 			case "dry-run":
@@ -188,13 +215,13 @@ func testSetupCloudflareReportNoninteractiveCompatibility(t *testing.T) {
 			var runtimeCalls atomic.Int32
 			cloudflareRuntimeProvider = func() (cloudflareRuntime, error) { runtimeCalls.Add(1); return provider() }
 			before := len(f.guide.fake.Calls())
-			code, out, errs := f.run()
+			code := writeSetupReport(context.Background(), f.flags, f.from, f.report, f.session, &out, &errs)
 			want := 0
 			if mode == "failed-activation" {
 				want = 1
 			}
-			if code != want || reads.Load() != 0 || runtimeCalls.Load() != 0 || f.guide.browsers.Load() != 0 || len(f.guide.fake.Calls()) != before || strings.Contains(out+errs, "Sign in with Cloudflare") {
-				t.Fatalf("automation prompted or authorized: %d reads %d runtime %d: %s%s", code, reads.Load(), runtimeCalls.Load(), out, errs)
+			if code != want || reads.Load() != 0 || runtimeCalls.Load() != 0 || f.guide.browsers.Load() != 0 || len(f.guide.fake.Calls()) != before || strings.Contains(out.String()+errs.String(), "Sign in with Cloudflare") {
+				t.Fatalf("automation prompted or authorized: %d reads %d runtime %d: %s%s", code, reads.Load(), runtimeCalls.Load(), out.String(), errs.String())
 			}
 		})
 	}
