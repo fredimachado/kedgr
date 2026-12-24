@@ -1134,12 +1134,19 @@ func TestFenceRoutes(t *testing.T) {
 	}
 
 	setRow(target)
-	// What an install that replaced a parked copy of an earlier attempt keeps beside state.db (handoff-swap), and the part
-	// a cut copy leaves: only an activation removes them (council PB-F4).
+	// What an install that replaced a parked copy of an earlier attempt keeps beside state.db (handoff-swap), the part a cut
+	// copy leaves, and a next-* upload an abandoned attempt left: only an activation removes them (council PB-F4).
 	discarded := []string{"state.db.discarded-00112233445566aa", "state.db.discarded-00112233445566bb.part"}
-	for _, name := range discarded {
+	nextBase := "state.db.next-00112233445566cc"
+	next := []string{nextBase, nextBase + "-wal", nextBase + "-shm", nextBase + "-journal"}
+	for _, name := range append(discarded, next...) {
 		if err := os.WriteFile(filepath.Join(f.dir, name), []byte("an earlier attempt's state"), 0600); err != nil {
 			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"state.db", "state.db-wal", "key"} {
+		if _, err := os.Lstat(filepath.Join(f.dir, name)); err != nil {
+			t.Fatalf("before activation %s: %v", name, err)
 		}
 	}
 	inventory := sealedBody(f.call("GET", "/handoff/inventory", apAdminToken, ""))
@@ -1149,7 +1156,7 @@ func TestFenceRoutes(t *testing.T) {
 	if w := f.call("POST", "/handoff/activate", apAdminToken, fenceBody("receipt", inventory)); w.Code != http.StatusConflict {
 		t.Fatalf("activate with the target's own inventory = %d %s", w.Code, w.Body)
 	}
-	for _, name := range discarded {
+	for _, name := range append(discarded, next...) {
 		if _, err := os.Lstat(filepath.Join(f.dir, name)); err != nil {
 			t.Fatalf("a refused activation removed %s: %v", name, err)
 		}
@@ -1179,8 +1186,12 @@ func TestFenceRoutes(t *testing.T) {
 	for _, e := range entries {
 		left = append(left, e.Name())
 	}
-	if !slices.Contains(left, "state.db") || !slices.Contains(left, "key") || slices.ContainsFunc(left, func(n string) bool { return strings.HasPrefix(n, "state.db.discarded-") }) {
-		t.Fatalf("state directory after the activation: %q, want state.db and key kept and no discarded copy", left)
+	keptLive := slices.Contains(left, "state.db") && slices.Contains(left, "state.db-wal") && slices.Contains(left, "key")
+	removed := !slices.ContainsFunc(left, func(n string) bool {
+		return strings.HasPrefix(n, "state.db.discarded-") || strings.HasPrefix(n, "state.db.next-")
+	})
+	if !keptLive || !removed {
+		t.Fatalf("state directory after the activation: %q, want state.db, state.db-wal and key kept and no discarded or next copy", left)
 	}
 }
 
