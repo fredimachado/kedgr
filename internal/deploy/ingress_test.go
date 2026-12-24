@@ -355,11 +355,19 @@ func rulesOf(rs ...cloudflare.Rule) cloudflare.TunnelConfig {
 	return cloudflare.TunnelConfig{Ingress: rs}
 }
 
-func TestMergeRoutesPlacesKedgrFirstAndKeepsTheRest(t *testing.T) {
+func TestMergeRoutesPlacesRulesAndKeepsTheRest(t *testing.T) {
 	apiWant := []RouteWant{{Hostname: "api.example.com", App: "api", Role: "web", Service: apiTarget}}
 	apiOwned := map[string]state.IngressRoute{"api.example.com": {Hostname: "api.example.com", App: "api", Role: "web", Service: apiTarget, RouteCreated: true, DNSCreated: true}}
 	removable := map[string]bool{"api.example.com": true}
 	origin := cloudflare.Rule{Hostname: "other.example.com", Service: "http://other:80", Extra: map[string]json.RawMessage{"originRequest": json.RawMessage(`{"connectTimeout":"5s"}`)}}
+	peer, last := rule("peer.example.com", "http://peer:80"), rule("", "http_status:404")
+	pathOnly := cloudflare.Rule{Path: "^/status", Service: "http://status:80"}
+	const apiRule, peerRule = "api.example.com||" + apiTarget, "peer.example.com||http://peer:80"
+	// covered is an owned, unchanged rule behind first, which could take its requests.
+	covered := func(first cloudflare.Rule) cloudflare.TunnelConfig {
+		return rulesOf(peer, first, rule("api.example.com", apiTarget), last)
+	}
+	keep, change := map[string]string{"api.example.com": "keep"}, map[string]string{"api.example.com": "change"}
 	cases := []struct {
 		name      string
 		cfg       cloudflare.TunnelConfig
@@ -464,6 +472,87 @@ func TestMergeRoutesPlacesKedgrFirstAndKeepsTheRest(t *testing.T) {
 			want:    []string{"api.example.com||" + apiTarget, "||http_status:404"},
 			routes:  map[string]string{"api.example.com": "change"},
 		},
+		{
+			name:   "a kept rule stays between the others",
+			cfg:    rulesOf(peer, rule("api.example.com", apiTarget), origin, last),
+			wants:  apiWant,
+			owned:  apiOwned,
+			want:   []string{peerRule, apiRule, "other.example.com||http://other:80", "||http_status:404"},
+			routes: keep,
+		},
+		{
+			name:   "an adopted rule stays at its place",
+			cfg:    rulesOf(peer, rule("api.example.com", apiTarget), last),
+			wants:  apiWant,
+			want:   []string{peerRule, apiRule, "||http_status:404"},
+			routes: map[string]string{"api.example.com": "adopt"},
+		},
+		{
+			name:   "a changed rule stays at its place",
+			cfg:    rulesOf(peer, rule("api.example.com", "http://edited:80"), origin, last),
+			wants:  apiWant,
+			owned:  apiOwned,
+			want:   []string{peerRule, apiRule, "other.example.com||http://other:80", "||http_status:404"},
+			routes: change,
+		},
+		{
+			name:   "a rule behind a wildcard that covers it goes to the front",
+			cfg:    covered(rule("*.example.com", "http://any:80")),
+			wants:  apiWant,
+			owned:  apiOwned,
+			want:   []string{apiRule, peerRule, "*.example.com||http://any:80", "||http_status:404"},
+			routes: keep,
+		},
+		{
+			name:   "a rule behind a path-only rule goes to the front",
+			cfg:    covered(pathOnly),
+			wants:  apiWant,
+			owned:  apiOwned,
+			want:   []string{apiRule, peerRule, "|^/status|http://status:80", "||http_status:404"},
+			routes: keep,
+		},
+		{
+			name:   "a rule behind a wildcard that does not cover it stays",
+			cfg:    covered(rule("*.api.example.com", "http://any:80")),
+			wants:  apiWant,
+			owned:  apiOwned,
+			want:   []string{peerRule, "*.api.example.com||http://any:80", apiRule, "||http_status:404"},
+			routes: keep,
+		},
+		{
+			name:   "a rule ahead of a wildcard that covers it stays",
+			cfg:    rulesOf(peer, rule("api.example.com", apiTarget), rule("*.example.com", "http://any:80"), last),
+			wants:  apiWant,
+			owned:  apiOwned,
+			want:   []string{peerRule, apiRule, "*.example.com||http://any:80", "||http_status:404"},
+			routes: keep,
+		},
+		{
+			name: "new rules go to the front in hostname order and kept ones stay",
+			cfg:  rulesOf(peer, rule("api.example.com", apiTarget), last),
+			wants: []RouteWant{{Hostname: "web.example.com", App: "api", Role: "web", Service: apiTarget}, apiWant[0],
+				{Hostname: "admin.example.com", App: "api", Role: "web", Service: apiTarget}},
+			owned:  apiOwned,
+			want:   []string{"admin.example.com||" + apiTarget, "web.example.com||" + apiTarget, peerRule, apiRule, "||http_status:404"},
+			routes: map[string]string{"admin.example.com": "add", "api.example.com": "keep", "web.example.com": "add"},
+		},
+		{
+			name:      "a removed rule leaves the others in order",
+			cfg:       rulesOf(peer, rule("api.example.com", apiTarget), origin, last),
+			owned:     apiOwned,
+			removable: removable,
+			want:      []string{peerRule, "other.example.com||http://other:80", "||http_status:404"},
+			routes:    map[string]string{"api.example.com": "remove"},
+		},
+		{
+			name: "replace puts one rule at the place of the first of several",
+			cfg: rulesOf(peer, cloudflare.Rule{Hostname: "api.example.com", Path: "^/v1", Service: "http://v1:80"}, origin,
+				rule("api.example.com", "http://old:80"), last),
+			wants:   apiWant,
+			replace: true,
+			want:    []string{peerRule, apiRule, "other.example.com||http://other:80", "||http_status:404"},
+			routes:  change,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -474,6 +563,9 @@ func TestMergeRoutesPlacesKedgrFirstAndKeepsTheRest(t *testing.T) {
 			if len(conflicts) != tc.conflicts {
 				t.Fatalf("conflicts %v", conflicts)
 			}
+			if again, _, _ := mergeRoutes(merged, tc.wants, tc.owned, tc.removable, tc.replace); !reflect.DeepEqual(again, merged) {
+				t.Fatalf("a second merge gives %v, want %v", describeRules(again), describeRules(merged))
+			}
 			got := map[string]string{}
 			for _, ch := range changes {
 				got[ch.Hostname] = ch.Route
@@ -482,6 +574,88 @@ func TestMergeRoutesPlacesKedgrFirstAndKeepsTheRest(t *testing.T) {
 				t.Fatalf("changes %v, want %v", got, tc.routes)
 			}
 		})
+	}
+}
+
+func TestMayTakeRequestsOf(t *testing.T) {
+	const host = "api.example.com"
+	for pattern, want := range map[string]bool{
+		"":                   true, // a rule with only a path
+		"*":                  true,
+		"*.example.com":      true,
+		"*.com":              true, // a wildcard matches any number of labels
+		"*.Example.com":      true,
+		"API.example.com":    true,
+		"*.bücher.example":   true, // compared in its ASCII form by cloudflared, so Kedgr does not judge it
+		"*.api.example.com":  false,
+		"*.ple.com":          false,
+		"*.example.org":      false,
+		"example.com":        false,
+		"other.example.com":  false,
+		"xapi.example.com":   false,
+		"api.example.com.au": false,
+	} {
+		if got := mayTakeRequestsOf(pattern, host); got != want {
+			t.Errorf("a rule for %q may take requests of %s: %v, want %v", pattern, host, got, want)
+		}
+	}
+}
+
+// TestMergeRoutesKeepsWhoServesEachRequest merges every list of up to four rules from a small set and compares who serves
+// each request before and after.
+func TestMergeRoutesKeepsWhoServesEachRequest(t *testing.T) {
+	const a, b = "a.example.com", "b.example.com"
+	wants := []RouteWant{{Hostname: b, App: "b", Role: "web", Service: "http://b:80"}, {Hostname: a, App: "a", Role: "web", Service: "http://a:80"}}
+	pool := []cloudflare.Rule{rule(a, "http://a:80"), rule(b, "http://old:80"), {Hostname: a, Path: "/x", Service: "http://path:80"},
+		rule("*.example.com", "http://any:80"), {Path: "/x", Service: "http://status:80"}, rule("*.example.org", "http://org:80"), rule("c.example.com", "http://c:80")}
+	// served is the service of the first rule that matches, by cloudflared's rules (Matches and matchHost in its ingress package).
+	served := func(cfg cloudflare.TunnelConfig, host, path string) string {
+		for _, r := range cfg.Ingress {
+			suffix, wildcard := strings.CutPrefix(r.Hostname, "*.")
+			hostMatch := r.Hostname == "" || r.Hostname == host || wildcard && strings.HasSuffix(host, "."+suffix)
+			if hostMatch && strings.HasPrefix(path, r.Path) {
+				return r.Service
+			}
+		}
+		return ""
+	}
+	foreign := func(cfg cloudflare.TunnelConfig) []string {
+		return slices.DeleteFunc(describeRules(cfg), func(r string) bool { return strings.HasPrefix(r, a) || strings.HasPrefix(r, b) })
+	}
+	check := func(rules []cloudflare.Rule) {
+		before := rulesOf(append(slices.Clone(rules), rule("", "http_status:404"))...)
+		after, _, conflicts := mergeRoutes(before, wants, nil, nil, true)
+		if len(conflicts) != 0 {
+			t.Fatalf("%v: conflicts %v", describeRules(before), conflicts)
+		}
+		for _, path := range []string{"/", "/x"} {
+			for host, want := range map[string]string{a: "http://a:80", b: "http://b:80", "c.example.com": served(before, "c.example.com", path),
+				"d.example.com": served(before, "d.example.com", path), "e.example.org": served(before, "e.example.org", path)} {
+				if got := served(after, host, path); got != want {
+					t.Fatalf("%v became %v: %s%s goes to %s, want %s", describeRules(before), describeRules(after), host, path, got, want)
+				}
+			}
+		}
+		if got, want := foreign(after), foreign(before); !slices.Equal(got, want) {
+			t.Fatalf("%v: other rules became %v, want %v", describeRules(before), got, want)
+		}
+		if again, _, _ := mergeRoutes(after, wants, nil, nil, true); !reflect.DeepEqual(again, after) {
+			t.Fatalf("%v: a second merge gives %v, want %v", describeRules(before), describeRules(again), describeRules(after))
+		}
+	}
+	lists := [][]cloudflare.Rule{nil}
+	for range 4 {
+		var longer [][]cloudflare.Rule
+		for _, list := range lists {
+			check(list)
+			for _, r := range pool {
+				longer = append(longer, append(slices.Clone(list), r))
+			}
+		}
+		lists = longer
+	}
+	for _, list := range lists {
+		check(list)
 	}
 }
 

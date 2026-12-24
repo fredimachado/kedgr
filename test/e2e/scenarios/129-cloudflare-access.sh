@@ -490,7 +490,8 @@ pass 'the family policy has the declared members'
 jq -e '[.records["example.com"][] | select(.type == "CNAME" and .proxied == true)] | length == 3' <<<"$state" >/dev/null || die 'three proxied CNAME records' "$state"
 pass 'three proxied CNAME records'
 
-# 3. A protected hostname deployed after ingress apply gets its application before its rule and DNS; a repeat writes nothing.
+# 3. A protected hostname deployed after ingress apply gets its application before its rule and DNS; a repeat writes nothing,
+# and neither does an unchanged deploy of another app, whose rule is behind the late one.
 late_hosts="$late_host"
 manifest | write_manifest || die 'add the late app'
 n=$(fake_state | jq '.writes | length') || die 'count writes'
@@ -502,8 +503,9 @@ protected "$state" "$late_host" 168h || die 'the late hostname is guarded' "$sta
 pass 'the late deploy creates its application before its rule and DNS'
 n=$(jq '.writes | length' <<<"$state")
 out=$(adm deploy "$late" --version v1 --manifest-dir "$MAN" 2>&1) || die 'repeat the late deploy' "$out"
+out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || die 'repeat the image deploy' "$out"
 state=$(fake_state) || die 'read fake state after the repeat'
-expect_eq 'a repeated deploy writes nothing to Cloudflare' '[]' "$(jq -c --argjson n "$n" '[.writes[$n:][].kind]' <<<"$state")"
+expect_eq 'repeated deploys of two apps write nothing to Cloudflare' '[]' "$(jq -c --argjson n "$n" '[.writes[$n:][].kind]' <<<"$state")"
 
 # 4. A refused application creation keeps the new release and changes no rule or DNS record; a retry publishes.
 late_hosts="$late_host, $late_host2"
@@ -529,15 +531,14 @@ protected "$state" "$late_host2" 168h || die 'the second late hostname is guarde
 pass 'the redeploy publishes the second hostname'
 
 # revoked STATE N [USERS]: the writes after the first N update the family policy and then revoke every application using it,
-# USERS (default 4) of them. A deploy moves its own rules to the front of the tunnel configuration, so a configuration PUT
-# may follow.
+# USERS (default 4) of them. No rule changes, so the tunnel configuration is not written.
 revoked() {
   jq -e --argjson n "$2" --argjson count "${3:-4}" --arg policy "$family_id" '
     [.access_apps[] | select(.policies[0].id == $policy) | .id] as $users |
     .writes[$n:] as $w | ($users | length) == $count and
     ($w[0] | .kind == "policy_update" and .target == $policy) and
-    all($w[1:][]; .kind == "revoke_tokens" or .kind == "config_put") and
-    ([$w[1:][] | select(.kind == "revoke_tokens") | .target] | sort) == ($users | sort)' <<<"$1" >/dev/null
+    all($w[1:][]; .kind == "revoke_tokens") and
+    ([$w[1:][] | .target] | sort) == ($users | sort)' <<<"$1" >/dev/null
 }
 # 5. Removing a member previews without writes, then a deploy revokes every application using the policy. An ingress
 # apply that removes a domain does the same.

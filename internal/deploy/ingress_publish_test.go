@@ -626,6 +626,28 @@ func TestDeployCannotTakeAnotherAppsRoute(t *testing.T) {
 	}
 }
 
+func TestRedeployingUnchangedAppsInTurnWritesNothing(t *testing.T) {
+	f := newIngressFixture(t)
+	m := withIngress(t, `"apps":{"admin":{"kind":"image","image":"ghcr.io/acme/admin","roles":{"web":`+webRole("admin.example.com")+`}},`+
+		`"api":{"kind":"image","image":"ghcr.io/acme/api","roles":{"web":`+webRole("api.example.com")+`}}}`)
+	f.applyIngress("apply", m)
+	deploy := func(requestID, app string) {
+		t.Helper()
+		if op := f.deploy(requestID, app, apiFirst, m); op.State != "succeeded" {
+			t.Fatalf("%s %s: %s", requestID, op.State, op.Err)
+		}
+	}
+	deploy("first-api", "api")
+	deploy("first-admin", "admin")
+	n := writeCount(f)
+	for _, app := range []string{"api", "admin"} {
+		deploy("again-"+app, app)
+		if got := writeLog(f, n); len(got) != 0 {
+			t.Fatalf("redeploying %s wrote %q", app, got)
+		}
+	}
+}
+
 // failedConnectorApply runs an ingress apply while the connector cannot start. The tunnel, its stored token and the
 // ingress state remain, but the connector has no applied release. It returns the switch that lets later runs start it.
 func failedConnectorApply(t *testing.T, f *ingressFixture) *atomic.Bool {

@@ -288,9 +288,8 @@ func TestIngressApplyKeepsAccessOfASkippedApp(t *testing.T) {
 		t.Fatalf("policy %+v, want %+v", got, policy)
 	}
 	apiApp := liveApps(t, f.ingressFixture)[apiHost]
-	// The configuration PUT only moves the applied app's rule ahead of the kept ones.
-	if got := writeLog(f.ingressFixture, n); !slices.Equal(got, []string{"app_update:" + apiApp.ID, "config_put:" + f.tunnel}) {
-		t.Fatalf("writes %q, want api's application and the rule order", got)
+	if got := writeLog(f.ingressFixture, n); !slices.Equal(got, []string{"app_update:" + apiApp.ID}) {
+		t.Fatalf("writes %q, want only api's application", got)
 	}
 	n = writeCount(f.ingressFixture)
 	f.apply("repeat", false)
