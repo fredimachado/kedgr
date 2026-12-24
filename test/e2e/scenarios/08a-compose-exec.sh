@@ -103,6 +103,11 @@ jobs:
     service: postgres
     timeout: 5m
     command: ["sh", "-c", "[ -e /tmp/hang.done ] && exit 0; mkfifo /tmp/hang.fifo && cat /tmp/hang.fifo && rm /tmp/hang.fifo && touch /tmp/hang.done"]
+  loud:
+    app: db
+    service: postgres
+    timeout: 5s
+    command: ["sh", "-c", "trap '' PIPE; until [ -e /tmp/loud.stop ]; do echo out; echo err >&2; echo line >> /tmp/loud.log; sleep 1; done"]
 destinations:
   offsite:
     type: s3
@@ -160,18 +165,41 @@ expect_contains "the backup says the previous run may still be running" "$out" "
 # The write opens the FIFO, which waits for its reader; timeout bounds it if the command is gone.
 out=$(adm exec db --service postgres -- timeout 30 sh -c 'echo go > /tmp/hang.fifo' 2>&1); code=$?
 expect_code "feed the job's command so it ends" 0 "$code" "$out"
-# hang_admitted runs the job once and keeps its answer. It fails, and wait_for retries, only on the CLI's exact refusal of a job
-# whose command still runs; any other answer ends the wait, and the first run admitted must succeed.
-hang_admitted() {
+# job_admitted JOB runs the job once and keeps its answer. It fails, and wait_for retries, only on the CLI's exact refusal of a
+# job whose command still runs; any other answer ends the wait, and the first run admitted must succeed.
+job_admitted() {
   local code
-  adm job run hang > "$LOG/08a-rerun.out" 2>&1; code=$?
+  adm job run "$1" > "$LOG/08a-rerun.out" 2>&1; code=$?
   echo "$code" > "$LOG/08a-rerun.code"
   ! { [ "$code" -eq 1 ] && grep -qxF "agent returned HTTP 409: job is already running" "$LOG/08a-rerun.out"; }
 }
-if wait_for "a run after the command ended" hang_admitted; then
+if wait_for "a run after the command ended" job_admitted hang; then
   expect_code "the first run admitted after the command ended succeeds" 0 "$(cat "$LOG/08a-rerun.code")" "$(cat "$LOG/08a-rerun.out")"
 else
   fail "the job is admitted again once its command has ended" "$(cat "$LOG/08a-rerun.out")"
+fi
+
+# Docker calls an exec ended when a write to its closed output connection fails. The job loud writes to both streams every
+# second, past its time limit and without dying of SIGPIPE, so its job stays held only if the agent keeps that connection.
+out=$(adm job run loud 2>&1); code=$?
+expect_code "a Compose job that never ends fails at its time limit" 1 "$code" "$out"
+expect_contains "the run says it timed out" "$out" "timed out after 5s"
+out=$(adm exec db --service postgres -- cp /tmp/loud.log /tmp/loud.mark 2>&1); code=$?
+expect_code "mark how much the command wrote during its run" 0 "$code" "$out"
+if wait_for "the command's later output" adm exec db --service postgres -- sh -c '[ "$(wc -l < /tmp/loud.log)" -ge "$(($(wc -l < /tmp/loud.mark) + 3))" ]'; then
+  pass "the command goes on writing after its run ended"
+else
+  fail "the command goes on writing after its run ended" "$(adm exec db --service postgres -- wc -l /tmp/loud.log /tmp/loud.mark 2>&1)"
+fi
+out=$(adm job run loud 2>&1); code=$?
+expect_code "a run while the writing command still runs is refused" 1 "$code" "$out"
+expect_contains "the refusal says the writing job is running" "$out" "job is already running"
+out=$(adm exec db --service postgres -- touch /tmp/loud.stop 2>&1); code=$?
+expect_code "tell the writing command to end" 0 "$code" "$out"
+if wait_for "a run after the writing command ended" job_admitted loud; then
+  expect_code "the first run admitted after the writing command ended succeeds" 0 "$(cat "$LOG/08a-rerun.code")" "$(cat "$LOG/08a-rerun.out")"
+else
+  fail "the job is admitted again once its writing command has ended" "$(cat "$LOG/08a-rerun.out")"
 fi
 
 finish

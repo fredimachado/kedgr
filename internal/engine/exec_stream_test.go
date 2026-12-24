@@ -128,3 +128,63 @@ func TestExecStreamNamesAnExecWhoseStartWasNotAnswered(t *testing.T) {
 		})
 	}
 }
+
+// afterCancelRuns is how often a test repeats a run whose context ends, because a missing check loses to the cancel's own
+// goroutines in some runs. A correct run never fails.
+const afterCancelRuns = 200
+
+func TestExecStreamDoesNotStartAnExecOnceTheContextEnded(t *testing.T) {
+	for range afterCancelRuns {
+		ctx, cancel := context.WithCancel(execCtx(t))
+		started := false
+		e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/v1.44/containers/c1/exec" {
+				cancel()
+				return response(201, `{"Id":"e1"}`), nil
+			}
+			// As http.Transport does, a request whose context has ended is not sent.
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			started = true
+			return response(200, ""), nil
+		})
+		_, _, execID, err := e.ExecStream(ctx, "c1", []string{"true"}, nil, nil, 10)
+		var requestErr *RequestError
+		if started || execID != "e1" || !errors.As(err, &requestErr) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("started %t, id %q, %v; want no start, the exec's id and the cancel", started, execID, err)
+		}
+	}
+}
+
+func TestExecStreamKeepsLaterOutputOutOfTheTail(t *testing.T) {
+	for range afterCancelRuns {
+		ctx, cancel := context.WithCancel(execCtx(t))
+		returned, read := make(chan struct{}), make(chan struct{})
+		body := io.MultiReader(strings.NewReader(frame(1, "early\n")),
+			atRead(cancel), strings.NewReader(frame(2, strings.Repeat("late\n", 100))),
+			atRead(func() { close(read); <-returned }))
+		e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/v1.44/containers/c1/exec" {
+				return response(201, `{"Id":"e1"}`), nil
+			}
+			resp := response(200, "")
+			resp.Body = io.NopCloser(body)
+			return resp, nil
+		})
+		_, tail, _, err := e.ExecStream(ctx, "c1", []string{"true"}, nil, nil, 10)
+		<-read // The late output was taken too.
+		close(returned)
+		if tail != "early\n" || !errors.Is(err, context.Canceled) {
+			t.Fatalf("tail %q, %v; want only the output from before the cancel", tail, err)
+		}
+	}
+}
+
+// atRead is an empty reader that calls itself when a reader reaches it.
+type atRead func()
+
+func (f atRead) Read([]byte) (int, error) {
+	f()
+	return 0, io.EOF
+}
