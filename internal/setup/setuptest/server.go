@@ -334,6 +334,15 @@ func (s *Server) answer(script string, stdin io.Reader) (setup.Result, error) {
 		return out("")
 	case first == "# recheck decommission":
 		return out(s.recheck(script))
+	case first == "# inspect agent service":
+		return out(map[bool]string{true: "stopped\n", false: "running\n"}[!s.Active && !s.Enabled])
+	case strings.HasSuffix(script, " agent server-ids"):
+		if s.Config == nil {
+			s.t.Fatal("server-ids was asked without a live agent.json")
+		}
+		return out("[]\n")
+	case strings.HasPrefix(script, "timeout 30 docker ") && strings.Contains(script, " info --format "):
+		return out("inactive \n") // a server whose Swarm is off
 	case first == "# stop agent service":
 		if !s.Active && !s.Enabled {
 			return out("clean\n")

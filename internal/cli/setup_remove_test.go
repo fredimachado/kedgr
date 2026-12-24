@@ -13,8 +13,10 @@ import (
 
 	"kedgr/internal/agent"
 	"kedgr/internal/agentclient"
+	"kedgr/internal/api"
 	"kedgr/internal/credstore/credtest"
 	"kedgr/internal/setup"
+	"kedgr/internal/setup/setuptest"
 	"kedgr/internal/state"
 )
 
@@ -385,4 +387,180 @@ func TestRemovalConfigWriteReportsSSHFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSetupRetireAgentFlags(t *testing.T) {
+	const needs = "--retire-agent requires --remove and --purge"
+	for name, tc := range map[string]struct {
+		args []string
+		want string // the usage refusal; "" when ordinary removal runs
+	}{
+		"alone":                        {[]string{"--retire-agent"}, needs},
+		"without purge":                {[]string{"--remove", "--retire-agent"}, needs},
+		"without remove":               {[]string{"--purge", "--retire-agent"}, "--purge requires --remove"},
+		"purge given as false":         {[]string{"--remove", "--purge=false", "--retire-agent"}, needs},
+		"remove given as false":        {[]string{"--remove=false", "--retire-agent"}, needs},
+		"false without its flags":      {[]string{"--retire-agent=false"}, needs},
+		"with leave":                   {[]string{"--leave", "--retire-agent"}, needs},
+		"with an install option":       {[]string{"--remove", "--purge", "--retire-agent", "--listen", "10.0.0.5:7710"}, "--listen cannot be used with --remove"},
+		"with leave and both flags":    {[]string{"--remove", "--purge", "--retire-agent", "--leave"}, "--leave cannot be used with --remove"},
+		"false is an ordinary removal": {[]string{"--remove", "--purge", "--retire-agent=false"}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, cfg := newSetupRemovalFixture(t)
+			calls, _ := useSetupRemovalFixture(t, r)
+			args := append([]string{"--project", "alpha", "-e", "dev", "--host", "ops@fixture", "--manifest-dir", t.TempDir(), "--config", cfg, "--dry-run"}, tc.args...)
+			code, out, diag := runSetupCmd(args...)
+			if tc.want != "" {
+				if code != 2 || out != "" || !strings.Contains(diag, tc.want) || len(*calls) != 0 {
+					t.Fatalf("exit %d stdout %q stderr %q destinations %v", code, out, diag, *calls)
+				}
+				return
+			}
+			if code != 0 || !strings.Contains(out, "would restart kedgr.service with the reduced configuration") || strings.Contains(out, "Retiring the agent") {
+				t.Fatalf("exit %d stdout %q stderr %q", code, out, diag)
+			}
+		})
+	}
+}
+
+// newRetireHarness is a server reached as ops@old that hosts only shop/dev, which never moved, and a local entry for it.
+func newRetireHarness(t *testing.T) *cleanupHarness {
+	t.Helper()
+	a := newFakeMoveAgent(t, api.HandoffStatus{})
+	srv := cleanupServer(t, a.addr(), true, state.Handoff{})
+	srv.Handoff.HasRow = false
+	h := cleanupHarnessOn(t, srv, a, "http://"+a.addr())
+	seedCleanupDirectories(h)
+	return h
+}
+
+func (h *cleanupHarness) retire(extra ...string) (int, string, string) {
+	h.t.Helper()
+	return runSetupCmd(append([]string{"--remove", "--purge", "--retire-agent", "-e", "dev", "--project", "shop", "--host", "ops@old",
+		"--manifest-dir", h.dir, "--config", h.config}, extra...)...)
+}
+
+// The text output of a retirement names what stays; only a finished one gives the commands that remove it. JSON has the
+// steps alone.
+func TestSetupRetireAgentReport(t *testing.T) {
+	commands := []string{"sudo rm -- /etc/systemd/system/kedgr.service\n", "sudo systemctl daemon-reload\n",
+		"sudo rm -- /usr/local/bin/kedgr /usr/local/bin/kedgr.setup-probe\n", "sudo mv -nT -- /etc/kedgr /etc/kedgr.retired\n",
+		"sudo mv -nT -- /var/lib/kedgr /var/lib/kedgr.retired\n"}
+	const keeps = "These stay on the server: "
+	kept := []string{"kedgr.service and any drop-ins", "the binaries in /usr/local/bin", "/etc/kedgr with the retired agent.json", "/var/lib/kedgr",
+		"the kedgr user and group", "Docker, the Swarm, and all volumes, networks and images", "Cloudflare", "deletes the state directory with everything in it"}
+	for _, tc := range []struct {
+		name            string
+		args            []string
+		lose, code      int
+		keeps, commands bool
+	}{
+		{name: "preview", args: []string{"--dry-run"}, keeps: true},
+		{name: "success", keeps: true, commands: true},
+		{name: "failure", lose: 2, code: 1},
+		{name: "preview as JSON", args: []string{"--dry-run", "--json"}},
+		{name: "success as JSON", args: []string{"--json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRetireHarness(t)
+			h.srv.LoseAt = tc.lose
+			before, err := os.ReadFile(h.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, out, diag := h.retire(tc.args...)
+			if code != tc.code {
+				t.Fatalf("exit %d stdout %q stderr %q", code, out, diag)
+			}
+			for _, text := range kept {
+				if tc.keeps && !strings.Contains(out, text) {
+					t.Errorf("the output does not name %q: %q", text, out)
+				}
+			}
+			for _, command := range commands {
+				if want := map[bool]int{true: 1}[tc.commands]; strings.Count(out, "\n  "+command) != want {
+					t.Errorf("the output has %d of %q, want %d: %q", strings.Count(out, "\n  "+command), command, want, out)
+				}
+			}
+			if want := map[bool]int{true: 1}[tc.keeps]; strings.Count(out, keeps) != want || !tc.keeps && strings.Contains(out, "Retiring the agent") {
+				t.Errorf("want %d of %q: %q", want, keeps, out)
+			}
+			if strings.Contains(out, "next steps:") || strings.Contains(out, "next_steps") {
+				t.Errorf("a retirement gave install advice: %q", out)
+			}
+			if slices.Contains(tc.args, "--json") {
+				report := removalReport(t, out)
+				var steps []string
+				for _, s := range report.Steps {
+					steps = append(steps, s.Step)
+				}
+				if want := "connect check service config state directories cli_config finish"; !report.OK || strings.Join(steps, " ") != want {
+					t.Errorf("steps %q, want %q", steps, want)
+				}
+			}
+			switch {
+			case slices.Contains(tc.args, "--dry-run"):
+				h.srv.Locked(func(s *setuptest.Server) {
+					if len(s.Mutations) != 0 {
+						t.Errorf("a preview changed the server: %q", s.Mutations)
+					}
+				})
+			case tc.code == 0:
+				h.serverConverged(true)
+				h.srv.Locked(func(s *setuptest.Server) {
+					if want := "decommission record,service,retire,state,directories,clear decommission record"; strings.Join(s.Mutations, ",") != want {
+						t.Errorf("mutations %q, want %q", s.Mutations, want)
+					}
+				})
+			}
+			after, err := os.ReadFile(h.config)
+			if err != nil || !bytes.Equal(before, after) || agentclient.TokenStore.(*credtest.Memory).Calls() != 0 {
+				t.Errorf("the unverified local entry or the token store changed: %q, %v", after, err)
+			}
+		})
+	}
+}
+
+// kedgr migrate --cleanup and kedgr setup --retire-agent each refuse a retirement the other began, change nothing, and
+// leave it to the command that owns it.
+func TestRetirementAndCleanupKeepTheirOwnRecords(t *testing.T) {
+	t.Run("setup's record", func(t *testing.T) {
+		h := newRetireHarness(t)
+		h.srv.LoseAt = 2
+		if code, out, _ := h.retire(); code != 1 {
+			t.Fatalf("the cut retirement exited %d: %s", code, out)
+		}
+		before := h.serverSnapshot()
+		const want = "records: kedgr setup --remove --purge --retire-agent started retiring this server's agent with shop/dev: finish it with that command"
+		if code, r := h.run(); code != 1 || failure(r) != want {
+			t.Fatalf("cleanup exited %d: %q", code, failure(r))
+		}
+		if after := h.serverSnapshot(); after != before || len(h.agent.requests()) != 0 {
+			t.Fatalf("the refused cleanup changed the server:\n%s\n%s\nagent requests %q", before, after, h.agent.requests())
+		}
+		if code, out, _ := h.retire(); code != 0 {
+			t.Fatalf("the retry exited %d: %s", code, out)
+		}
+		h.serverConverged(true)
+	})
+	t.Run("cleanup's record", func(t *testing.T) {
+		h := newCleanupHarness(t, true)
+		h.srv.LoseAt = 2
+		if code, _ := h.run(); code != 1 {
+			t.Fatalf("the cut cleanup exited %d", code)
+		}
+		before := h.serverSnapshot()
+		const want = "kedgr migrate --cleanup started removing shop/dev from this server: finish it with kedgr migrate --cleanup"
+		if code, out, _ := h.retire(); code != 1 || !strings.Contains(out, want) {
+			t.Fatalf("setup exited %d: %s", code, out)
+		}
+		if after := h.serverSnapshot(); after != before {
+			t.Fatalf("the refused retirement changed the server:\n%s\n%s", before, after)
+		}
+		if code, r := h.run(); code != 0 {
+			t.Fatalf("the retry failed: %s", failure(r))
+		}
+		h.converged(true)
+	})
 }

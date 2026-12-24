@@ -95,7 +95,7 @@ func decodeRemovalRecord(raw []byte, rec *removal) error {
 			return invalid
 		}
 		moved := MovedCopy{Kind: CopyKind(*extra.Kind), Attempt: *extra.Attempt, Listen: *extra.Listen, Kept: *extra.Kept}
-		if !moved.valid() {
+		if !moved.valid() || moved.Kind == HostedCopy {
 			return invalid
 		}
 		t := reflect.TypeOf(extra)
@@ -151,6 +151,9 @@ func encodeRemovalRecord(rec removal) ([]byte, error) {
 	case ordinaryRemoval:
 		return raw, nil
 	case cleanupRemoval:
+		if o.moved.Kind == HostedCopy {
+			break
+		}
 		kind := string(o.moved.Kind)
 		added, err := json.Marshal(cleanupFields{Kind: &kind, Attempt: &o.moved.Attempt, Listen: &o.moved.Listen, Kept: &o.moved.Kept})
 		if err != nil {
@@ -168,7 +171,7 @@ func encodeRemovalRecord(rec removal) ([]byte, error) {
 		}
 		return json.Marshal(fields)
 	}
-	return nil, errors.New("a removal record needs its origin")
+	return nil, errors.New("a removal record needs the origin of a removal")
 }
 
 func writeRemovalRecord(ctx context.Context, r Runner, rec removal) error {

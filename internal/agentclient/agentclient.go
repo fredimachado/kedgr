@@ -173,7 +173,7 @@ var FlagNames = strings.Fields(`
 	disable-trivy dry-run e enable-trivy endpoint exec expires f follow format from grep h healthy help host i
 	interactive into json key-file leave listen local lock-wait m manifest-dir mark-retired message name network
 	new-token no-browser no-install-docker object origin out overlay permissions project protected purge region
-	registry remove replace replace-existing replica replicas request-id resume revert-schema revoke role run
+	registry remove replace replace-existing replica replicas request-id resume retire-agent revert-schema revoke role run
 	save-token scope server service show-token since tail timeout to token-env tree trivy-hour tunnel url user
 	verbose version volumes watch
 `)

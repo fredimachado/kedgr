@@ -37,7 +37,7 @@ const setupUsage = "usage: kedgr setup -e ENV [--host USER@SERVER | --server NAM
 	"       kedgr setup --cluster-secret NAME -e ENV [--host USER@SERVER | --server NAME | --local]\n" +
 	"                    [--project NAME] [--manifest-dir DIR] [--dry-run] [--json] [--verbose]\n" +
 	"       kedgr setup --remove -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME]\n" +
-	"                    [--manifest-dir DIR] [--config PATH] [--purge] [--dry-run] [--json] [--verbose]\n" +
+	"                    [--manifest-dir DIR] [--config PATH] [--purge [--retire-agent]] [--dry-run] [--json] [--verbose]\n" +
 	"       kedgr setup --leave -e ENV (--server NAME | --host USER@SERVER) [--project NAME] [--manifest-dir DIR]\n" +
 	"                    [--dry-run] [--json] [--verbose]"
 
@@ -295,6 +295,8 @@ func runSetupTarget(ctx context.Context, f setupFlags, from setupFrom, target se
 	var steps []setup.Step
 	opts := setup.Options{Local: target.local, Env: f.env, Project: from.project, CLIConfig: f.config, CLIConfigGiven: f.configGiven, SwarmIP: target.swarmIP}
 	switch {
+	case f.retireAgent:
+		steps = setup.DecommissionSteps(setup.MovedCopy{Kind: setup.HostedCopy})
 	case f.remove:
 		steps = setup.RemovalSteps(f.purge)
 	case f.leave:
@@ -431,6 +433,19 @@ func setupCommandLog(errout io.Writer, json bool) *setup.CommandLog {
 	})
 }
 
+const retirementKeeps = `
+Retiring the agent deletes the state directory with everything in it. It is also Kedgr's only record of a managed Cloudflare credential (kedgr cloudflare disconnect retires that first), a kept tunnel and kept volumes.
+These stay on the server: kedgr.service and any drop-ins, the binaries in /usr/local/bin, /etc/kedgr with the retired agent.json, what is left in /var/lib/kedgr, the kedgr user and group, Docker, the Swarm, and all volumes, networks and images.
+`
+const retirementCommands = `
+To take Kedgr's files out of use, review them, check that /etc/kedgr.retired and /var/lib/kedgr.retired do not exist, then run on the server:
+  sudo rm -- /etc/systemd/system/kedgr.service
+  sudo systemctl daemon-reload
+  sudo rm -- /usr/local/bin/kedgr /usr/local/bin/kedgr.setup-probe
+  sudo mv -nT -- /etc/kedgr /etc/kedgr.retired
+  sudo mv -nT -- /var/lib/kedgr /var/lib/kedgr.retired
+`
+
 func writeSetupReport(ctx context.Context, f setupFlags, from setupFrom, report setupReport, session *setup.Session, out, errout io.Writer) int {
 	// A failed run also shows an uncertain token because the server may have kept its configuration.
 	if !f.remove && session != nil && session.Token != "" && (session.TokenLive && (!session.TokenStored || f.showToken) || !report.OK && session.TokenUncertain) {
@@ -455,6 +470,12 @@ func writeSetupReport(ctx context.Context, f setupFlags, from setupFrom, report 
 		fmt.Fprintln(out, setupSummary(report, styleFor(out, true)))
 		if report.Token != "" {
 			fmt.Fprintf(out, "\nadmin token for %s (%s): %s\n", terminalSafe(from.project+"/"+f.env), styleFor(out, true).paint(toneWarning, "shown once, store it now"), report.Token)
+		}
+		if f.retireAgent && report.OK {
+			fmt.Fprint(out, retirementKeeps)
+			if !f.dry {
+				fmt.Fprint(out, retirementCommands)
+			}
 		}
 		if !f.remove && session != nil && report.OK && !f.dry && ctx.Err() == nil && from.manifest != nil && (!cloudflareIngress || cloudflareGuideInteractive(out)) && session.AdminToken() != "" {
 			if read, ok := hiddenInput(); ok {
@@ -513,7 +534,7 @@ func writeSetupReport(ctx context.Context, f setupFlags, from setupFrom, report 
 type setupFlags struct {
 	env, host, dir, keyFile, config                             string
 	local, newToken, showToken, noInstall, dry, asJSON, verbose bool
-	remove, purge, leave                                        bool
+	remove, purge, retireAgent, leave                           bool
 	envFromVariable, keyFileGiven, dirGiven, configGiven        bool
 	hostGiven, serverGiven                                      bool
 	listenIP, defaultListenIP, swarmIP                          net.IP
@@ -556,6 +577,7 @@ func setupFlagSet(opts *setupCLIFlags, errout io.Writer) *flag.FlagSet {
 	fset.StringVar(&opts.env, "e", "", "")
 	fset.BoolVar(&opts.remove, "remove", false, "")
 	fset.BoolVar(&opts.purge, "purge", false, "")
+	fset.BoolVar(&opts.retireAgent, "retire-agent", false, "")
 	fset.BoolVar(&opts.leave, "leave", false, "")
 	fset.StringVar(&opts.project, "project", "", "")
 	fset.StringVar(&opts.host, "host", "", "")
@@ -590,7 +612,7 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 	if err := parseFlagSet(fset, args); err != nil {
 		return setupFlags{}, setupFrom{}, 2
 	}
-	var envGiven, hostGiven, serverGiven, purgeGiven, configGiven bool
+	var envGiven, hostGiven, serverGiven, purgeGiven, retireGiven, configGiven bool
 	var installOnly, agentOnly string
 	fset.Visit(func(present *flag.Flag) {
 		switch present.Name {
@@ -606,6 +628,8 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 			serverGiven = true
 		case "purge":
 			purgeGiven = true
+		case "retire-agent":
+			retireGiven = true
 		case "config":
 			configGiven = true
 		case "cluster-alerts":
@@ -645,6 +669,8 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 		return usage("setup takes no arguments")
 	case purgeGiven && !f.remove:
 		return usage("--purge requires --remove")
+	case retireGiven && (!f.remove || !f.purge):
+		return usage("--retire-agent requires --remove and --purge")
 	case f.remove && installOnly != "":
 		return usage("--%s cannot be used with --remove", installOnly)
 	case f.remove && f.clusterAlertsGiven:

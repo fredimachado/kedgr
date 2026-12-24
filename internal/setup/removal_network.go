@@ -69,18 +69,21 @@ func dockerCLI(socket string, seconds int) string {
 	return fmt.Sprintf("timeout %d docker --host %s ", seconds, shellQuote("unix://"+socket))
 }
 
-func inspectRemovalNetwork(ctx context.Context, r Runner, docker, name string, expected *string) (removalNetwork, error) {
-	read := func(command string) (string, error) {
-		res, err := r.Run(ctx, docker+command, nil)
-		var transport *SSHTransportError
-		if errors.As(err, &transport) {
-			return "", err
-		}
-		if err != nil || res.Code != 0 || len(res.Stderr) != 0 || len(res.Stdout) >= maxCaptured {
-			return "", errors.New("invalid Docker response")
-		}
-		return string(res.Stdout), nil
+// readRemovalDocker returns the output of one Docker command, and an error for any answer that is not whole and clean.
+func readRemovalDocker(ctx context.Context, r Runner, docker, command string) (string, error) {
+	res, err := r.Run(ctx, docker+command, nil)
+	var transport *SSHTransportError
+	if errors.As(err, &transport) {
+		return "", err
 	}
+	if err != nil || res.Code != 0 || len(res.Stderr) != 0 || len(res.Stdout) >= maxCaptured {
+		return "", errors.New("invalid Docker response")
+	}
+	return string(res.Stdout), nil
+}
+
+func inspectRemovalNetwork(ctx context.Context, r Runner, docker, name string, expected *string) (removalNetwork, error) {
+	read := func(command string) (string, error) { return readRemovalDocker(ctx, r, docker, command) }
 	list, err := read("network ls --no-trunc --filter " + shellQuote("name=^"+name+"$") + " --format '{{.ID}} {{.Name}}'")
 	var transport *SSHTransportError
 	if errors.As(err, &transport) {

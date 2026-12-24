@@ -9,6 +9,7 @@ import (
 	"kedgr/internal/agent"
 	"kedgr/internal/agentclient"
 	"kedgr/internal/scope"
+	"kedgr/internal/state"
 )
 
 // RemovalSteps verifies, unhosts and cleans up the selected environment.
@@ -78,22 +79,10 @@ func prepareRemoval(ctx context.Context, s *Session, purge bool) (string, string
 	// resumed after its entry left the configuration does not read it.
 	want, cleanup := s.origin.(cleanupRemoval)
 	apps := ""
+	var probe *state.HandoffProbe
 	if h := s.hosted(); h != nil {
-		if apps, err = appliedApps(ctx, s.R, id, h.StateDir); err != nil {
+		if apps, probe, err = checkRemovalApps(ctx, s, id, *h, cleanup); err != nil {
 			return "", "", err
-		}
-		// has-applied-apps answers moving while the move is open; cleanup's own text says to finish it first (review S7-F5).
-		if apps == appsMoving && cleanup {
-			return "", "", ErrMoveNotFinished
-		}
-		if apps == appsMoving {
-			return "", "", movingRefusal(id)
-		}
-		// A target's stopped copy answers empty. Cleanup is what removes one, and checks it below.
-		if apps == appsEmpty && !cleanup {
-			if err := s.refuseParkedCopy(ctx, id, h.StateDir); err != nil {
-				return "", "", err
-			}
 		}
 	}
 	pending, err := readRemovalRecord(ctx, s.R, id)
@@ -167,6 +156,13 @@ func prepareRemoval(ctx context.Context, s *Session, purge bool) (string, string
 		}
 	}
 	candidate, target, err := withoutHosted(s.existingRaw, id)
+	if errors.Is(err, errLastHosted) && !cleanup {
+		next := "To retire the agent, use --remove --purge --retire-agent."
+		if probe != nil && movedAway(*probe) {
+			next = "It has moved to another server: use kedgr migrate --cleanup"
+		}
+		err = fmt.Errorf("%w. %s", err, next)
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -207,10 +203,8 @@ func prepareRemoval(ctx context.Context, s *Session, purge bool) (string, string
 	if pending != nil && rec.NetworkID != pending.NetworkID {
 		return "", "", retireRemovalRecord(id, "the configured Docker network changed since this removal started")
 	}
-	if local, err := agentclient.ConfigPath(s.Opts.CLIConfig, s.Opts.CLIConfigGiven); err == nil {
-		if _, err := ReadCLIConfig(local); err != nil {
-			return "", "", err
-		}
+	if err := checkRemovalCLIConfig(s); err != nil {
+		return "", "", err
 	}
 	if (pending == nil || refreshRecord) && !s.DryRun {
 		if err := writeRemovalRecord(ctx, s.R, rec); err != nil {
@@ -221,6 +215,35 @@ func prepareRemoval(ctx context.Context, s *Session, purge bool) (string, string
 	// Activation can restart the original configuration during rollback.
 	s.hostedCount = len(cfg.Environments)
 	return StatusOK, id.String() + " has no applied apps", nil
+}
+
+// checkRemovalApps reads the applied-apps answer and refuses a copy only a move may remove. The probe is nil when it was
+// not needed, or when the server's kedgr is too old to have it.
+func checkRemovalApps(ctx context.Context, s *Session, id scope.ID, h agent.Hosted, cleanup bool) (string, *state.HandoffProbe, error) {
+	apps, err := appliedApps(ctx, s.R, id, h.StateDir)
+	switch {
+	case err != nil:
+		return "", nil, err
+	// has-applied-apps answers moving while the move is open; cleanup's own text says to finish it first (review S7-F5).
+	case apps == appsMoving && cleanup:
+		return "", nil, ErrMoveNotFinished
+	case apps == appsMoving:
+		return "", nil, movingRefusal(id)
+	case apps != appsEmpty || cleanup:
+		return apps, nil, nil
+	}
+	// A target's stopped copy answers empty. Cleanup is what removes one, and checks it itself.
+	probe, err := s.refuseParkedCopy(ctx, id, h.StateDir)
+	return apps, probe, err
+}
+
+func checkRemovalCLIConfig(s *Session) error {
+	local, err := agentclient.ConfigPath(s.Opts.CLIConfig, s.Opts.CLIConfigGiven)
+	if err != nil {
+		return nil
+	}
+	_, err = ReadCLIConfig(local)
+	return err
 }
 
 func sameRemovalTarget(a, b removal) bool {

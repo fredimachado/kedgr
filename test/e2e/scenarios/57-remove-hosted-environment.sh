@@ -1,5 +1,5 @@
 #!/bin/bash
-# Unhost one of two projects over SSH, including rollback, archive and purge.
+# Unhost one of two projects over SSH, including rollback, archive and purge, then retire the agent with the other one.
 set -euo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -88,6 +88,8 @@ setup_pair "$PROJECT" "$private/target"
 operator_key=$(jq -er '.key_copy' "$private/setup.json")
 cp -- "$operator_key" "$private/saved-key"
 setup_pair "$peer" "$private/peer"
+peer_operator_key=$(jq -er '.key_copy' "$private/setup.json")
+cp -- "$peer_operator_key" "$private/saved-peer-key"
 label="both hosted pairs answer with their own credentials"
 check agent_info "$PROJECT"
 check agent_info "$peer"
@@ -286,6 +288,117 @@ check inside test ! -e "$record"
 check inside test ! -e "$env_dir"
 check inside test ! -e "$project_dir"
 check inside test -d /root/removal-archive
+check agent_info "$peer"
+pass "$label"
+
+# The peer is now the last environment. Only --retire-agent removes it, with the agent.
+remove_peer() { cli "$peer" setup --remove --purge --host "ops@$server" --manifest-dir "$private/peer" "$@"; }
+peer_record="/etc/kedgr/decommission-$peer.$ENVN.json"
+invocation() { inside systemctl show -p InvocationID --value kedgr; }
+code=0
+remove_peer --retire-agent --json > "$private/retire-applied.json" || code=$?
+label="retirement refuses an environment with applied apps"
+check test "$code" -eq 1
+check jq -e --arg want "kedgr destroy --project $peer -e $ENVN --confirm $peer/$ENVN --allow-recreate" \
+  'any(.steps[]; .step == "check" and .status == "failed" and (.detail | contains($want)))' "$private/retire-applied.json"
+check inside test ! -e "$peer_record"
+check agent_info "$peer"
+pass "$label"
+
+cli "$peer" destroy --confirm "$peer/$ENVN" --allow-recreate >/dev/null
+inside rm -- "$peer_state/peer-marker"
+service_invocation=$(invocation)
+check test -n "$service_invocation"
+code=0
+remove_peer --json > "$private/last.json" || code=$?
+label="removal of the last environment names --retire-agent and changes nothing"
+check test "$code" -eq 1
+check jq -e 'any(.steps[]; .step == "check" and .status == "failed" and
+  (.detail | endswith("cannot be removed. To retire the agent, use --remove --purge --retire-agent.")))' "$private/last.json"
+check test "$(invocation)" = "$service_invocation"
+check agent_info "$peer"
+pass "$label"
+
+remove_peer --retire-agent --dry-run > "$private/retire-preview"
+label="retirement preview changes nothing and gives no commands"
+check grep -Fq "These stay on the server: " "$private/retire-preview"
+code=0
+grep -Fq "sudo " "$private/retire-preview" || code=$?
+check test "$code" -eq 1
+check inside test ! -e "$peer_record"
+check test "$(invocation)" = "$service_invocation"
+check agent_info "$peer"
+pass "$label"
+
+export RETIRE_CUT="$private/retire-cut"
+cat > "$FS_HOME/bin/ssh" <<'SH'
+#!/bin/sh
+case "$*" in
+  *'# retire agent config'*)
+    if [ ! -f "$RETIRE_CUT" ]; then
+      /usr/bin/ssh -F "$FS_HOME/.ssh/config" "$@" || exit
+      touch "$RETIRE_CUT"
+      exit 255
+    fi;;
+esac
+exec /usr/bin/ssh -F "$FS_HOME/.ssh/config" "$@"
+SH
+chmod 700 "$FS_HOME/bin/ssh"
+code=0
+remove_peer --retire-agent --json > "$private/retire-cut.json" || code=$?
+label="a retirement cut after the configuration moved keeps its record and the state"
+check test -f "$RETIRE_CUT"
+check test "$code" -eq 1
+check jq -e --arg target "ops@$server" 'any(.steps[]; .step == "config" and .status == "failed" and (.detail | contains("SSH connection to " + $target + " failed")))' "$private/retire-cut.json"
+code=0
+inside systemctl is-active --quiet kedgr || code=$?
+check test "$code" -ne 0
+enabled=$(inside systemctl is-enabled kedgr || true)
+check test "$enabled" = disabled
+check inside test ! -e /etc/kedgr/agent.json
+retired=$(inside find /etc/kedgr -mindepth 1 -maxdepth 1 -name 'agent.json.retired-*' -print)
+check test -n "$retired"
+check test "$(printf '%s\n' "$retired" | wc -l)" -eq 1
+check inside test -f "$peer_record"
+check inside test -f "$peer_state/state.db"
+check inside test -f "$peer_key"
+check jq -e --arg p "$peer" --arg e "$ENVN" '.projects[$p].environments[$e]' "$cfg"
+pass "$label"
+
+code=0
+cli "$peer" migrate --cleanup --host "ops@$server" --manifest-dir "$private/peer" --json > "$private/retire-cleanup.json" || code=$?
+label="migrate --cleanup refuses the record setup wrote"
+check test "$code" -eq 1
+check jq -e 'any(.steps[]; .step == "records" and .status == "failed" and (.detail | contains("kedgr setup --remove --purge --retire-agent started retiring")))' "$private/retire-cleanup.json"
+check inside test -f "$peer_record"
+pass "$label"
+
+if ! remove_peer --retire-agent > "$private/retired"; then
+  fail "the same retirement finishes" "$(tail -n 1 "$private/retired")"; finish; exit 1
+fi
+label="the same command finishes the retirement"
+check inside test ! -e "$peer_state"
+check inside test ! -e "$peer_key"
+check inside test ! -e "/var/lib/kedgr/environments/$peer"
+check inside test ! -e "$peer_record"
+check inside test -f "$retired"
+check jq -e --arg p "$peer" '(.projects // {}) | has($p) | not' "$cfg"
+check cmp -s "$peer_operator_key" "$private/saved-peer-key"
+pass "$label"
+label="what the retirement keeps is where its commands look for it"
+check grep -Fxq "  sudo mv -nT -- /var/lib/kedgr /var/lib/kedgr.retired" "$private/retired"
+for path in /etc/systemd/system/kedgr.service /usr/local/bin/kedgr /usr/local/bin/kedgr.setup-probe /etc/kedgr /var/lib/kedgr; do
+  check inside test -e "$path"
+done
+check inside getent passwd kedgr
+check inside getent group kedgr
+check test "$(inside docker network inspect --format '{{.Id}}' "$peer_network")" = "$peer_net_id"
+check test "$(inside docker container inspect --format '{{.State.Running}}' "$cid")" = true
+check test "$(inside docker info --format '{{.Swarm.LocalNodeState}}')" = active
+pass "$label"
+
+setup_pair "$peer" "$private/peer"
+label="ordinary setup installs the agent again on the retired server"
 check agent_info "$peer"
 pass "$label"
 finish

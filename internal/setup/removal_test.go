@@ -481,7 +481,8 @@ func lastHosted() []byte {
 // and so is one whose agent is too old to hold such a copy (#496).
 func TestRemovalRefusesAParkedTargetCopy(t *testing.T) {
 	const parked = "alpha/dev is the stopped copy of a move to this server: finish the move with kedgr migrate or, if the move was given up, remove this copy with kedgr migrate --cleanup"
-	const lastEnvironment = "alpha/dev is the last hosted environment and cannot be removed"
+	const last = "alpha/dev is the last hosted environment and cannot be removed"
+	const lastEnvironment = last + ". To retire the agent, use --remove --purge --retire-agent."
 	const unread = "could not read whether alpha/dev is the stopped copy of a move to this server: nothing was changed"
 	for _, tc := range []struct {
 		name  string
@@ -495,6 +496,8 @@ func TestRemovalRefusesAParkedTargetCopy(t *testing.T) {
 		{name: "parked target, last environment", phase: state.HandoffParked, side: state.HandoffTarget, last: true, want: parked},
 		{name: "active target", phase: state.HandoffArrived, side: state.HandoffTarget},
 		{name: "cleared source", phase: state.HandoffCleared, side: state.HandoffSource},
+		{name: "cleared source, last environment", phase: state.HandoffCleared, side: state.HandoffSource, last: true, want: last + ". It has moved to another server: use kedgr migrate --cleanup"},
+		{name: "active target, last environment", phase: state.HandoffArrived, side: state.HandoffTarget, last: true, want: lastEnvironment},
 		{name: "no move"},
 		{name: "no move, last environment", last: true, want: lastEnvironment},
 		{name: "helper too old", code: 2},

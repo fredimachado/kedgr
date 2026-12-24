@@ -50,7 +50,7 @@ func TestUsageStyleAfterModeResolution(t *testing.T) {
 			"       kedgr setup --cluster-secret NAME -e ENV [--host USER@SERVER | --server NAME | --local]\n" +
 			"                    [--project NAME] [--manifest-dir DIR] [--dry-run] [--json] [--verbose]\n" +
 			"       kedgr setup --remove -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME]\n" +
-			"                    [--manifest-dir DIR] [--config PATH] [--purge] [--dry-run] [--json] [--verbose]\n" +
+			"                    [--manifest-dir DIR] [--config PATH] [--purge [--retire-agent]] [--dry-run] [--json] [--verbose]\n" +
 			"       kedgr setup --leave -e ENV (--server NAME | --host USER@SERVER) [--project NAME] [--manifest-dir DIR]\n" +
 			"                    [--dry-run] [--json] [--verbose]\n"
 		if code != 2 || errs.String() != want {
