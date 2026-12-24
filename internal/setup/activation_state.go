@@ -109,7 +109,9 @@ func stateWork(dirs []string, script, failure string) string {
 }
 
 // A successful arm hands recovery to the guard. Until then, the installed
-// binary and configuration can still start the previous service.
+// binary and configuration can still start the previous service. A signal
+// turns off the next one, which would end the exit trap before it starts the
+// service.
 func swapPreparationScript(staged Staged) string {
 	backupFailed := fmt.Sprintf("echo '%s'; exit %d", backupFailedMarker, swapBackupFailed)
 	probeFailed := fmt.Sprintf("echo '%s'; exit %d", probeFailedMarker, swapProbeFailed)
@@ -120,7 +122,7 @@ func swapPreparationScript(staged Staged) string {
     fi
   }
   trap restart_previous EXIT
-  trap 'exit 1' HUP INT TERM
+  trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM
   systemctl stop kedgr >/dev/null 2>&1 || { echo 'could not stop the previous agent' >&2; ` + backupFailed + `; }
 ` + stateWork(staged.PreviousStateDirs, captureState, backupFailed) + `fi
 (

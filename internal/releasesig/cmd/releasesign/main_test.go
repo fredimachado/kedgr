@@ -200,7 +200,7 @@ func TestUsage(t *testing.T) {
 	for _, args := range [][]string{nil, {"sign"}, {"sign", "v1", "a"}, {"verify", "v1", "a"}, {"verify", "--public-key-file"}, {"keygen", "x"}, {"embedded-keys", "extra"}, {"other"}} {
 		code, stdout, stderr := invoke(t, nil, args...)
 		if code != 2 || stdout != "" || !strings.HasPrefix(stderr, "usage: releasesign ") {
-			t.Errorf("%q = %d %q %q", args, code, stdout, stderr)
+			t.Errorf("%q = %d, %d bytes on stdout, stderr %q", args, code, len(stdout), stderr)
 		}
 	}
 }
