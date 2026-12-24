@@ -36,5 +36,6 @@ test/e2e/scenarios/115-encrypted-network.sh	message too long	The ping command pr
 test/e2e/scenarios/121-compose-hostnames.sh	: route remove, DNS remove	The preview joins "route " and "DNS " with an action.
 test/e2e/scenarios/125-context-link.sh	did not find expected node content	The YAML library's text for a broken manifest.
 test/e2e/scenarios/131-cloudflare-login.sh	Session saved in test file store.	The credential store of the kedgr_e2e build names itself.
+test/e2e/scenarios/139-cloudflare-guided.sh	setup of	The result line joins the action "setup" and " of " with the project's name.
 test/e2e/scenarios/139-cloudflare-guided.sh	Accepted publickey	The SSH server of the fixture logs it for a login.
 test/e2e/scenarios/139-cloudflare-guided.sh	Starting session	The SSH server of the fixture logs it for a session.

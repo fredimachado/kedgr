@@ -228,7 +228,7 @@ func (r *checkReader) test(expr syntax.TestExpr, res result) {
 		case syntax.TsMatch, syntax.TsMatchShort:
 			r.add(e.Pos(), wordText(e.Y.(*syntax.Word)), res)
 		case syntax.TsReMatch:
-			r.regex(e.Pos(), wordText(e.Y.(*syntax.Word)), res)
+			r.regex(e.Pos(), wordText(e.Y.(*syntax.Word)), true, res)
 		}
 	}
 }
@@ -247,69 +247,69 @@ func (r *checkReader) call(cmd *syntax.CallExpr, res result) {
 			return
 		}
 		r.add(cmd.Args[0].Pos(), words[a.arg], a.result)
-	} else if i := slices.Index(words, "grep"); i >= 0 {
+	} else if i := slices.Index(words, "grep"); i >= 0 && i < len(words)-1 {
 		r.grep(cmd.Args[0].Pos(), words[i+1:], res)
 	}
 }
 
-// grep reads the patterns in the arguments of a grep. Patterns from a file are unknown.
+// grep reads the patterns in the arguments of a grep. After -f it takes the name of the file, which has no words.
 func (r *checkReader) grep(pos syntax.Pos, args []string, match result) {
 	var patterns []string
-	flags, given := "", false
-	for len(args) > 0 && args[0] != "--" && strings.HasPrefix(args[0], "-") {
-		flag := args[0][len(args[0])-1:]
-		flags += args[0][1:]
+	flags := ""
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		arg := args[0]
 		args = args[1:]
-		if (flag == "e" || flag == "f") && len(args) > 0 {
-			if flag == "e" {
-				patterns = append(patterns, args[0])
-			}
-			given, args = true, args[1:]
+		if arg == "--" {
+			break
+		}
+		flags += arg[1:]
+		if strings.ContainsAny(arg[len(arg)-1:], "ef") && len(args) > 0 {
+			patterns, args = append(patterns, args[0]), args[1:]
 		}
 	}
-	if len(args) > 0 && args[0] == "--" {
-		args = args[1:]
-	}
-	if !given && len(args) > 0 {
+	if len(patterns) == 0 && len(args) > 0 {
 		patterns = args[:1]
 	}
-	if strings.Trim(strings.ReplaceAll(flags, "m1", ""), "EFacefinoqrvx") != "" || !given && len(patterns) == 0 {
+	if strings.Trim(strings.ReplaceAll(flags, "m1", ""), "EFacefinoqrvx") != "" || len(patterns) == 0 {
 		r.unreadable(pos, "the guard cannot read the arguments of this grep")
 	}
+	if len(patterns) > 1 {
+		match = match.left(false)
+	}
 	for _, pattern := range patterns {
-		switch {
-		case strings.Contains(flags, "F"):
+		if strings.Contains(flags, "F") {
 			r.add(pos, pattern, match)
-		case strings.Contains(flags, "E"):
-			r.regex(pos, pattern, match)
-		default:
-			r.regex(pos, basicOperator.ReplaceAllLiteralString(pattern, hole), match)
+		} else {
+			r.regex(pos, pattern, strings.Contains(flags, "E"), match)
 		}
 	}
 }
 
-var basicOperator = regexp.MustCompile(`\\[(){}|+?]`)
+// regexOperator finds escapes, signs that can be operators, and bracket lists, in which a sign is none.
+var regexOperator = regexp.MustCompile(`\\.|\[\^?\]?(\[:\w+:\]|[^\]])*\]|[(){}|+?]`)
 
-// regex takes the fixed parts of an extended expression. A basic one can go through it once its operators are holes: a
-// plain parenthesis or sign in it only cuts its text.
-func (r *checkReader) regex(pos syntax.Pos, expr string, match result) {
-	whole, err := regexsyntax.Parse(expr, regexsyntax.Perl)
+// regex takes the fixed parts of a regular expression. Groups and alternatives become holes before Go reads it, because
+// its parser moves the common start of two alternatives out of them.
+func (r *checkReader) regex(pos syntax.Pos, expr string, extended bool, match result) {
+	expr = regexOperator.ReplaceAllStringFunc(expr, func(s string) string {
+		sign := strings.TrimPrefix(s, `\`)
+		basic := !extended && strings.Contains("(){}|+?", sign)
+		if basic && s == sign {
+			return `\` + s
+		}
+		if basic || extended && strings.Contains("()|", s) {
+			// The expression can match without one of its parts, as the left side of || can fail.
+			match = match.left(false)
+			return hole
+		}
+		return s
+	})
+	re, err := regexsyntax.Parse(expr, regexsyntax.Perl)
 	if err != nil {
 		r.unreadable(pos, err.Error())
 		return
 	}
-	// The parser moves the common start of two alternatives out of them, so alternatives that can stand alone are read
-	// alone.
-	var texts []string
-	for alternative := range strings.SplitSeq(expr, "|") {
-		re, err := regexsyntax.Parse(alternative, regexsyntax.Perl)
-		if err != nil {
-			texts = []string{regexText(whole)}
-			break
-		}
-		texts = append(texts, regexText(re))
-	}
-	r.add(pos, strings.Join(texts, hole), match)
+	r.add(pos, regexText(re), match)
 }
 
 func regexText(re *regexsyntax.Regexp) string {
@@ -318,15 +318,14 @@ func regexText(re *regexsyntax.Regexp) string {
 		return string(re.Rune)
 	case regexsyntax.OpBeginLine, regexsyntax.OpEndLine, regexsyntax.OpBeginText, regexsyntax.OpEndText:
 		return ""
+	case regexsyntax.OpConcat:
+		text := ""
+		for _, sub := range re.Sub {
+			text += regexText(sub)
+		}
+		return text
 	}
-	var parts []string
-	for _, sub := range re.Sub {
-		parts = append(parts, regexText(sub))
-	}
-	if re.Op == regexsyntax.OpConcat {
-		return strings.Join(parts, "")
-	}
-	return hole + strings.Join(parts, hole) + hole
+	return hole
 }
 
 var (
