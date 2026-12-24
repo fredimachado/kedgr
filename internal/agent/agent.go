@@ -489,9 +489,6 @@ func (rt *routeRuntime) withServers(ctx context.Context, s metrics.Sample) metri
 	if len(rt.remote) == 0 || rt.e == nil || rt.e.Hosts() == nil {
 		return s
 	}
-	// The watch stream's own context lasts as long as its reader.
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	names := rt.e.Hosts().Resolver()
 	for _, nodeID := range slices.Sorted(maps.Keys(rt.remote)) {
 		remote, ok := rt.remote[nodeID].Latest()

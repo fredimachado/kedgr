@@ -48,7 +48,7 @@ func (hs *Hosts) TrivyReport(ctx context.Context, nodeID string, ownership trivy
 	if remote == nil {
 		return trivy.Report{}, trivy.InventorySnapshot{}, &ServerError{Server: ownership.Server, Fault: ServerUnregistered}
 	}
-	protocol, fault, noAnswer := hs.Resolver().helloResult(ctx, nodeID, remote)
+	protocol, fault, noAnswer := hs.helloResult(ctx, nodeID, remote)
 	if fault != 0 {
 		var err error = &ServerError{Server: ownership.Server, Fault: fault}
 		if noAnswer && !errors.Is(ctx.Err(), context.Canceled) {

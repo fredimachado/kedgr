@@ -63,9 +63,7 @@ func (c *Cluster) clusterMultiServerChecks(ctx context.Context) ([]monitor.Check
 		return out, true
 	}
 	if cl := c.shared.Engine.Cluster(); cl != nil {
-		if host, err := agentHost(c.shared.Engine); err == nil {
-			out = append(out, dockerVersionsCheckOf(cl, host, hs.AgentServer()))
-		}
+		out = append(out, dockerVersionsCheckOf(cl, hs))
 	}
 	dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

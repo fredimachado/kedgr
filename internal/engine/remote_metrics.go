@@ -40,7 +40,7 @@ type remoteMetrics struct {
 }
 
 func (m remoteMetrics) Containers(ctx context.Context) ([]metrics.ContainerRef, error) {
-	if _, fault := m.hs.Resolver().hello(ctx, m.nodeID, m.d); fault != 0 {
+	if _, fault := m.hs.hello(ctx, m.nodeID, m.d); fault != 0 {
 		return nil, errServerUnavailable
 	}
 	return m.d.Containers(ctx)
@@ -56,7 +56,7 @@ func (m remoteMetrics) Stats(ctx context.Context, id string) (metrics.RawContain
 type remoteHostReader struct{ remoteMetrics }
 
 func (r remoteHostReader) Read(ctx context.Context) metrics.Host {
-	if _, fault := r.hs.Resolver().hello(ctx, r.nodeID, r.d); fault != 0 {
+	if _, fault := r.hs.hello(ctx, r.nodeID, r.d); fault != 0 {
 		return metrics.Host{}
 	}
 	resp, _, err := r.d.sendRequest(ctx, nodeproto.HostPath[1:], http.MethodGet, "", nil, nil, clientDeadline)
