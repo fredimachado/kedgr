@@ -335,6 +335,16 @@ migrate abort-b --abort --host "ops@$server_b"
   die "--abort did not discard what B imported: exit $code, $(step_status abort-b discard): $(step_detail abort-b discard)"
 messages abort-b | grep -Fx >/dev/null -- "$parked_line" || die "--abort does not say B keeps its stopped copy: $(messages abort-b)"
 has_entry "$server_b" "/var/lib/kedgr/environments/$PROJECT" "$ENVN" || die "--abort removed B's stopped copy"
+# setup --remove does not ask A, so it leaves B's copy to the cleanup, although it is B's last environment.
+for preview in --dry-run ''; do
+  if out=$("$BIN" setup --remove -e "$ENVN" --host "ops@$server_b" --config "$cfg" ${preview:+"$preview"} </dev/null 2>&1); then
+    die "setup --remove ${preview:-without --dry-run} accepted B's stopped copy"
+  fi
+  grep -Fq "is the stopped copy of a move to this server: finish the move with kedgr migrate or, if the move was given up, remove this copy with kedgr migrate --cleanup" <<<"$out" ||
+    die "setup --remove ${preview:-without --dry-run} on B's stopped copy: $out"
+  has_entry "$server_b" "/var/lib/kedgr/environments/$PROJECT" "$ENVN" || die "the refused setup --remove removed B's stopped copy"
+done
+pass "setup --remove sends B's stopped copy to kedgr migrate --cleanup"
 keep_volume="$PROJECT-$ENVN-keep"
 # B is a fresh fixture server, so the name cannot already exist there; the owner label proves it is this run's.
 inside "$server_b" docker volume create --label "kedgr.e2e.owner=$nonce" "$keep_volume" >/dev/null </dev/null

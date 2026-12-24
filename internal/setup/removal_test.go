@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"kedgr/internal/state"
 )
 
 const removalTestPaths = "12 34\n12 35\n12 36\nabsent\n/peer/state\x00/peer/key\x00/peer/key.next\x00/peer/key.prev\x00/\n"
@@ -33,7 +36,8 @@ type removalRunner struct {
 	stateClean, networkGone     bool
 	appliedAnswer               string // has-applied-apps' answer; empty means "empty\n"
 	appliedRuns                 int
-	handoffLine                 []byte // kedgr agent handoff-state's line; nil fails the helper
+	handoffLine                 []byte // kedgr agent handoff-state's line, of no move by default; nil fails the helper with handoffCode
+	handoffCode                 int    // 0 means 1
 	handoffRuns                 int
 }
 
@@ -46,7 +50,7 @@ func newRemovalRunner(t *testing.T) (*removalRunner, Options) {
 	if err := os.WriteFile(cli, []byte(`{"projects":{"alpha":{"environments":{"dev":{"url":"http://127.0.0.1:7710","token_env":"FIXTURE_TOKEN"}}}}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	r := &removalRunner{t: t, live: []byte(config), paths: removalTestPaths}
+	r := &removalRunner{t: t, live: []byte(config), paths: removalTestPaths, handoffLine: handoffLineOf(t, "", "")}
 	return r, Options{Project: "alpha", Env: "dev", CLIConfig: cli, Now: func() time.Time {
 		return time.Date(2026, 11, 28, 12, 0, 0, 0, time.FixedZone("AEST", 10*60*60))
 	}}
@@ -105,7 +109,7 @@ func (r *removalRunner) Run(_ context.Context, script string, stdin io.Reader) (
 		}
 		r.handoffRuns++
 		if r.handoffLine == nil {
-			return Result{Code: 1}, nil
+			return Result{Code: max(r.handoffCode, 1)}, nil
 		}
 		return Result{Stdout: r.handoffLine}, nil
 	case strings.HasPrefix(script, "# hosted path probe\n"):
@@ -466,6 +470,60 @@ func TestRemovalRejectsTruncatedRecordPayload(t *testing.T) {
 	}
 }
 
+// lastHosted is an agent.json whose only environment is the one the removal tests remove.
+func lastHosted() []byte {
+	return []byte(`{"listen":"127.0.0.1:7710","cluster":{"state_dir":"/var/lib/kedgr/cluster/state","key_file":"/var/lib/kedgr/cluster/key"},"environments":[` +
+		removalHostedJSON("alpha", "dev", "/custom/target", "1") + "]}\n")
+}
+
+// The stopped copy a move left on its new server is kedgr migrate --cleanup's to remove, which asks the old server first:
+// setup --remove refuses it before anything changes, also as the last environment. Any other state is removed as before,
+// and so is one whose agent is too old to hold such a copy (#496).
+func TestRemovalRefusesAParkedTargetCopy(t *testing.T) {
+	const parked = "alpha/dev is the stopped copy of a move to this server: finish the move with kedgr migrate or, if the move was given up, remove this copy with kedgr migrate --cleanup"
+	const lastEnvironment = "alpha/dev is the last hosted environment and cannot be removed"
+	const unread = "could not read whether alpha/dev is the stopped copy of a move to this server: nothing was changed"
+	for _, tc := range []struct {
+		name  string
+		phase state.HandoffPhase
+		side  state.HandoffSide
+		code  int // the helper's exit code instead of a line
+		last  bool
+		want  string // the refusal; empty when the environment is removed
+	}{
+		{name: "parked target", phase: state.HandoffParked, side: state.HandoffTarget, want: parked},
+		{name: "parked target, last environment", phase: state.HandoffParked, side: state.HandoffTarget, last: true, want: parked},
+		{name: "active target", phase: state.HandoffArrived, side: state.HandoffTarget},
+		{name: "cleared source", phase: state.HandoffCleared, side: state.HandoffSource},
+		{name: "no move"},
+		{name: "no move, last environment", last: true, want: lastEnvironment},
+		{name: "helper too old", code: 2},
+		{name: "helper too old, last environment", code: 2, last: true, want: lastEnvironment},
+		{name: "helper fails", code: 1, want: unread},
+	} {
+		for _, preview := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, preview %t", tc.name, preview), func(t *testing.T) {
+				r, opts := newRemovalRunner(t)
+				r.handoffLine = handoffLineOf(t, tc.phase, tc.side)
+				if tc.code != 0 {
+					r.handoffLine, r.handoffCode = nil, tc.code
+				}
+				if tc.last {
+					r.live = lastHosted()
+				}
+				if _, failure := runRemoval(r, opts, false, preview); failure != tc.want {
+					t.Fatalf("removal = %q, want %q", failure, tc.want)
+				}
+				if tc.want != "" || preview {
+					r.checkMutations("")
+				} else {
+					r.checkMutations("record:pending,stage,probe,swap,restart,record:confirmed")
+				}
+			})
+		}
+	}
+}
+
 // A copy being moved away, or already moved, is removed by the move, never by setup --remove: both a last and a non-last
 // environment get the move's text, which does not name destroy, before anything changes. Applied apps keep their text. A
 // removal resumed after its entry left the configuration reads no answer and finishes (plan-39 N39-9).
@@ -475,8 +533,7 @@ func TestRemovalRefusesMovingCopyWithMigrateText(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r, opts := newRemovalRunner(t)
 			if last {
-				r.live = []byte(`{"listen":"127.0.0.1:7710","cluster":{"state_dir":"/var/lib/kedgr/cluster/state","key_file":"/var/lib/kedgr/cluster/key"},"environments":[` +
-					removalHostedJSON("alpha", "dev", "/custom/target", "1") + "]}\n")
+				r.live = lastHosted()
 			}
 			r.appliedAnswer = "moving\n"
 			if _, failure := runRemoval(r, opts, false, false); failure != want || strings.Contains(failure, "destroy") || r.appliedRuns != 1 {

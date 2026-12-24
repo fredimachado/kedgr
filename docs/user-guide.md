@@ -845,7 +845,7 @@ kedgr setup --remove --project todo -e prod --host ops@192.168.50.5 --dry-run
 kedgr setup --remove --project todo -e prod --host ops@192.168.50.5
 ```
 
-Use `--config` consistently if you keep your CLI configuration in a separate file. The usual manifest and destination options also work with removal. The server's `agent.json` supplies the actual state path, key path and network. Setup refuses removal of the last hosted environment, and of a copy that moved to another server: `kedgr migrate --cleanup` removes that one, and retires the agent when it was the last environment. It also removes the stopped copy a given-up move left on the new server.
+Use `--config` consistently if you keep your CLI configuration in a separate file. The usual manifest and destination options also work with removal. The server's `agent.json` supplies the actual state path, key path and network. Setup refuses removal of the last hosted environment. It also refuses either copy a [move](#move-an-environment-to-another-server) leaves: the old server's copy, and the new server's stopped copy of a move that has not finished or was given up. Finish an open move with `kedgr migrate` first. Once the move has finished or was given up, `kedgr migrate --cleanup` removes the copy that is left, and retires the agent when it was the last environment.
 
 Setup removes the selected entry from `agent.json` and briefly restarts the shared agent. If the restart fails, setup invokes the activation guard to restore the previous configuration and stops before cleanup. After confirmation, setup archives the state to `<state_dir>.removed-<UTC timestamp>` and prints the exact path. It removes the server key and its rotation files. Keep the matching saved key if you may need to recover encrypted values from the archive. Use `--purge` to delete this removal's state. With `--purge`, setup also removes the environment's now-empty directory under `/var/lib/kedgr/environments/<project>` and the project's directory when it is empty. Previous archives and saved key copies on your machine survive either choice.
 
@@ -4535,7 +4535,7 @@ kedgr context add --project todo -e prod --url "http://192.168.50.5:7710" --toke
 kedgr migrate --cleanup -e prod --host ops@192.168.50.6 --config first-server.json
 ```
 
-Cleanup of this copy removes no container. It removes only the volumes that move imported, then the state and key, and retires the agent when that was the server's last environment. `kedgr setup --remove` refuses a moved copy and names `kedgr migrate --cleanup`.
+Cleanup of this copy removes no container. It removes only the volumes that move imported, then the state and key, and retires the agent when that was the server's last environment. `kedgr setup --remove` refuses this copy, as it refuses the old server's, and names `kedgr migrate --cleanup`. If the old server is gone for good, cleanup cannot confirm that the move was given up and refuses as well, so you remove the copy by hand.
 
 ### Add a second server
 

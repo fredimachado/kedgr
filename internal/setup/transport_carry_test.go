@@ -129,7 +129,7 @@ func TestJournalSSHFailurePreservesDecision(t *testing.T) {
 }
 func TestRemovalReportsSSHFailure(t *testing.T) {
 	for _, tc := range []struct{ match, step string }{
-		{"# inspect removal configuration", "check"}, {"cat /etc/kedgr/agent.json", "check"}, {"# read removal record", "check"}, {"# read removal guard state", "check"}, {"# inspect removal paths", "check"}, {"# check applied apps", "check"}, {"# verify removal Docker service", "check"}, {"network ls", "check"}, {"network inspect", "check"}, {"container ls -aq", "check"}, {"service ls -q", "check"}, {"service inspect", "check"}, {"# write removal record", "check"}, {"cat > /etc/kedgr/agent.json.new", "config"}, {"# remove state and keys", "state"}, {"network rm", "network"}, {"# clear removal record", "cli_config"},
+		{"# inspect removal configuration", "check"}, {"cat /etc/kedgr/agent.json", "check"}, {"# read removal record", "check"}, {"# read removal guard state", "check"}, {"# inspect removal paths", "check"}, {"# check applied apps", "check"}, {"# read handoff state", "check"}, {"# verify removal Docker service", "check"}, {"network ls", "check"}, {"network inspect", "check"}, {"container ls -aq", "check"}, {"service ls -q", "check"}, {"service inspect", "check"}, {"# write removal record", "check"}, {"cat > /etc/kedgr/agent.json.new", "config"}, {"# remove state and keys", "state"}, {"network rm", "network"}, {"# clear removal record", "cli_config"},
 	} {
 		t.Run(tc.match, func(t *testing.T) {
 			base, opts := newRemovalRunner(t)

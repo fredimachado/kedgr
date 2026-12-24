@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/agentclient"
 	"kedgr/internal/credstore/credtest"
 	"kedgr/internal/setup"
+	"kedgr/internal/state"
 )
 
 const fixtureRemovalNetworkID = "wcxk9hlk7pka26iwkly94laa0"
@@ -79,6 +80,9 @@ func (r *setupRemovalFixture) Run(_ context.Context, script string, stdin io.Rea
 			return answer("applied\n")
 		}
 		return answer("empty\n")
+	case strings.HasPrefix(script, "# read handoff state\n"):
+		line, err := setup.EncodeHandoffState(state.HandoffProbe{KeyID: "c42f09266aabacab"})
+		return setup.Result{Stdout: line}, err
 	case strings.HasPrefix(script, "# verify removal Docker service\n"):
 		if !r.dockerActive {
 			return setup.Result{Code: 3}, nil

@@ -117,6 +117,7 @@ func TestMovedRemovalRequiresClearedCopy(t *testing.T) {
 	})
 	t.Run("unreadable state", func(t *testing.T) {
 		r, opts := newRemovalRunner(t)
+		r.handoffLine = nil
 		if got, ok := runRemovalSteps(r, opts, MovedRemovalSteps(testMoved)); ok || stepOf(t, got, "check").Detail != errHandoffState.Error() {
 			t.Fatalf("moved removal = %s", statuses(got))
 		}
@@ -325,6 +326,11 @@ func TestMovedRemovalOfAParkedTargetCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	steps := MovedRemovalSteps(testParked)
+	var preview []StepResult
+	if !Run(context.Background(), &Session{R: r, Opts: opts, DryRun: true}, steps, func(res StepResult) { preview = append(preview, res) }) {
+		t.Fatalf("preview: %s", statuses(preview))
+	}
+	r.checkMutations("")
 	cut := slices.IndexFunc(steps, func(s Step) bool { return s.Name == "check" })
 	if got, ok := runRemovalSteps(r, opts, steps[:cut+1]); !ok {
 		t.Fatalf("check: %s", statuses(got))

@@ -89,6 +89,12 @@ func prepareRemoval(ctx context.Context, s *Session, purge bool) (string, string
 		if apps == appsMoving {
 			return "", "", movingRefusal(id)
 		}
+		// A target's stopped copy answers empty. Cleanup is what removes one, and checks it below.
+		if apps == appsEmpty && !cleanup {
+			if err := s.refuseParkedCopy(ctx, id, h.StateDir); err != nil {
+				return "", "", err
+			}
+		}
 	}
 	pending, err := readRemovalRecord(ctx, s.R, id)
 	if err != nil {
