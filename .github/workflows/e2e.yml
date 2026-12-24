@@ -77,6 +77,17 @@ jobs:
           test "${#scenarios[@]}" -gt 0
           bash test/e2e/run.sh "${scenarios[@]}"
 
+      # test/e2e/history.py finds these by name. The attempt keeps a rerun apart from the first run.
+      # A failed upload must not turn a passing part red; history.py then shows the part as missing.
+      - name: Keep the scenario results
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-results-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ~/berthy-e2e/harness/runs/results.jsonl
+          retention-days: 90
+
       - name: Collect in-progress agent logs and Docker journal
         if: failure() || cancelled()
         run: |

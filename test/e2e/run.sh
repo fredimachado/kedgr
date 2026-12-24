@@ -9,6 +9,9 @@
 # given, prints a summary, and exits 1 when any scenario fails or Docker stops answering.
 #
 # The logs of each scenario are kept under $E2E_ROOT/runs/<scenario>, because setup clears $E2E_ROOT/logs for the next one.
+#
+# $E2E_ROOT/runs/results.jsonl holds one line per planned scenario, which CI uploads and history.py reads: scenario, outcome
+# (pass, fail, setup_failed or not_run) and, unless not_run, the seconds of setup and scenario.
 set -uo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 . "$DIR/lib.sh"
@@ -54,6 +57,24 @@ for file in "$DIR"/scenarios/*.sh; do
   fi
 done
 
+outcomes=()
+seconds=()
+for name in "${names[@]}"; do
+  outcomes+=(not_run)
+done
+
+# The file is replaced whole, so a run that is cancelled or killed leaves true lines.
+write_results() {
+  local index line file=$E2E_ROOT/runs/results.jsonl
+  mkdir -p "$E2E_ROOT/runs"
+  for index in "${!names[@]}"; do
+    line="{\"scenario\":\"${names[index]}\",\"outcome\":\"${outcomes[index]}\""
+    [ -z "${seconds[index]-}" ] || line+=",\"seconds\":${seconds[index]}"
+    printf '%s}\n' "$line"
+  done >"$file.tmp" && mv -f "$file.tmp" "$file"
+}
+write_results
+
 if [ "$build" -eq 1 ]; then
   if ! bash "$DIR/build.sh"; then
     echo "build failed; no scenario ran" >&2
@@ -96,22 +117,30 @@ for index in "${!names[@]}"; do
     break
   fi
   echo "== $name"
+  # Timed from here to the end of the log copy, as durations.txt counts a scenario.
+  started=$(date +%s)
   if bash "$DIR/setup.sh"; then
     bash "$DIR/scenarios/$name.sh"
     rc=$?
+    outcome=fail
   else
     echo "  setup failed; the scenario did not run"
     rc=1
+    outcome=setup_failed
   fi
   rm -rf "$E2E_ROOT/runs/$name"
   mkdir -p "$E2E_ROOT/runs/$name"
   cp -a "$LOG/." "$E2E_ROOT/runs/$name/" 2>/dev/null
   if [ "$rc" -eq 0 ]; then
     results+=("PASS  $name")
+    outcome=pass
   else
     results+=("FAIL  $name")
     failed=$((failed + 1))
   fi
+  outcomes[index]=$outcome
+  seconds[index]=$(($(date +%s) - started))
+  write_results
   echo
 done
 
