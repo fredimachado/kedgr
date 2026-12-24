@@ -1352,3 +1352,70 @@ func TestWorkerOnlySetupRefusesAgentOnlyFlags(t *testing.T) {
 		}
 	})
 }
+
+func TestNodeDryRunNamesTheConfigLength(t *testing.T) {
+	const upload = "mktemp /etc/kedgr/node.json.XXXXXX"
+	for _, tc := range []struct{ name, stat, digest string }{
+		{"registered", "root:root 644", testNodeDigest},
+		{"to register", "root:kedgr 640", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := writeClusterManifest(t, twoServerNodeOverlay)
+			const joinNodeID = "nodeapi100000000000000001"
+			fake := newJoinClusterFake(t, joinNodeID)
+			mgr := &nodeFakeHost{
+				joinFakeHost:   &joinFakeHost{base: installedManagerBox(t, "ops@pg", "172.31.250.10"), isManager: true, fake: fake, nodeID: "nodepg0000000000000000001"},
+				serverDigest:   tc.digest,
+				registerDigest: testNodeNewDigest,
+			}
+			box := makeExistingNodeBox(t, fake, joinNodeID, "")
+			box.nodeConfigStat = tc.stat
+			rec := withRecordedRunners(t, map[string]setup.Runner{"ops@pg": mgr, "ops@api1": box})
+			t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
+			withSetupServers(t, func(context.Context, string, string, string, string) ([]api.Server, error) {
+				return []api.Server{{Name: "api1", Role: "worker", State: "ready", Availability: "active", Node: "current"}}, nil
+			})
+
+			args := []string{"-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json", "--verbose"}
+			code, out, errs := runSetupCtx(t.Context(), append(args, "--dry-run")...)
+			if code != 0 {
+				t.Fatalf("dry run exit %d, stderr %q\n%s", code, errs, out)
+			}
+			for _, secret := range []string{testNodeAdminTok, testNodeDigest, testNodeNewDigest, `"token_digest"`} {
+				if strings.Contains(out+errs, secret) {
+					t.Errorf("the dry run shows %q", secret)
+				}
+			}
+			var listed []string
+			for _, st := range decodeSetupReports(t, out)[0].Steps {
+				if st.Step != "node" || st.Commands == nil {
+					continue
+				}
+				for _, sc := range *st.Commands {
+					if strings.Contains(sc, upload) {
+						listed = append(listed, sc)
+					}
+				}
+			}
+			if len(listed) != 1 {
+				t.Fatalf("dry run lists %d node.json uploads, want 1:\n%s", len(listed), out)
+			}
+
+			if code, out, errs := runSetupCtx(t.Context(), args...); code != 0 {
+				t.Fatalf("real run exit %d, stderr %q\n%s", code, errs, out)
+			}
+			api1 := rec["ops@api1"]
+			i := scriptIndex(api1.scripts, upload)
+			if i < 0 {
+				t.Fatal("the real run sent no node.json upload")
+			}
+			if listed[0] != api1.scripts[i] {
+				t.Errorf("dry run lists\n%s\nthe real run sends\n%s", listed[0], api1.scripts[i])
+			}
+			want := fmt.Sprintf("-eq %d ]", len(api1.stdins[i]))
+			if !strings.Contains(listed[0], want) {
+				t.Errorf("dry run does not check %s:\n%s", want, listed[0])
+			}
+		})
+	}
+}

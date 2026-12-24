@@ -21,6 +21,10 @@
   removal by ID drops other tags on it, including images another run needs.
 - The harness builds the working tree. To check committed work while someone
   else edits the checkout, run it from a clean clone of HEAD.
+- Write the harness's Python, heredocs in scenarios included, for Python 3.8,
+  which the WSL fixture has: `str.removesuffix` and other newer features fail
+  there. Neither `scenarios.py` nor CI, which runs a newer Python, catches
+  them (#904).
 - When a command reads or refuses new input, or its output changes, search
   `test/e2e/scenarios/` for its callers and old matched text, update their
   fixtures and assertions, and run them; structural checks cannot prove the
@@ -42,6 +46,11 @@
   before the action it watches, and reads attributes such as the image from
   the event itself. A watcher started in the background can miss a one-shot
   event, and a live `docker inspect` fails once the container is gone.
+  In `--format`, read a container's ID as `{{.Actor.ID}}`, because Docker 29
+  has no `{{.ID}}` for events (#899).
+- A fixture that needs a memory kill starts many small processes, as scenario
+  29 does, because one large allocation can swap for minutes before the
+  kernel kills it (#913).
 - `docker events --since` replays only the daemon's last 256 events, and
   health-check exec events can fill that within a minute. To prove an event
   did not happen, start a streaming watcher with `--since` before the action,

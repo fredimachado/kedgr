@@ -282,10 +282,8 @@ func nodeConfigWriteScript(expectedBytes int) string {
 		"tmp=$(mktemp " + nodeConfigPath + ".XXXXXX)\n" +
 		"trap 'rm -f \"$tmp\"' EXIT\n" +
 		"cat > \"$tmp\"\n"
-	if expectedBytes != 0 {
-		script += fmt.Sprintf("[ \"$(wc -c < \"$tmp\")\" -eq %d ]\n", expectedBytes)
-	}
 	return script +
+		stdinLengthCheck(`"$tmp"`, expectedBytes) +
 		"chown root:kedgr \"$tmp\"\n" +
 		"chmod 0640 \"$tmp\"\n" +
 		"mv -f \"$tmp\" " + nodeConfigPath + "\n"
@@ -548,7 +546,20 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 	}
 
 	if s.DryRun {
-		return nodeStepDryRun(s, binaryChanged, needRegister, nodeConfigChanged, unitChanged, needEnable, box.active, box.stale)
+		var configBytes int
+		if nodeConfigChanged {
+			digest := regDigest
+			if needRegister {
+				// Registration makes the digest. Only its length counts here, and every digest has the same.
+				digest = nodeproto.TokenDigest(nil)
+			}
+			cfgBytes, err := buildNodeConfig(wantAddr, digest, box.cfg, wantServer, wantTrivy)
+			if err != nil {
+				return "", "", err
+			}
+			configBytes = len(cfgBytes)
+		}
+		return nodeStepDryRun(s, configBytes, binaryChanged, needRegister, nodeConfigChanged, unitChanged, needEnable, box.active, box.stale)
 	}
 
 	token, err := s.nodeAdminToken()
@@ -681,12 +692,12 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 	}
 }
 
-func nodeStepDryRun(s *Session, binaryChanged, needRegister, nodeConfigChanged, unitChanged, needEnable, active, stale bool) (string, string, error) {
+func nodeStepDryRun(s *Session, configBytes int, binaryChanged, needRegister, nodeConfigChanged, unitChanged, needEnable, active, stale bool) (string, string, error) {
 	if binaryChanged {
 		s.Log.Would(nodeActivateScript())
 	}
 	if nodeConfigChanged {
-		s.Log.Would(nodeConfigWriteScript(0))
+		s.Log.Would(nodeConfigWriteScript(configBytes))
 	}
 	if unitChanged {
 		s.Log.Would(nodeUnitWriteScript(len(nodeUnitContent())))

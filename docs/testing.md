@@ -183,6 +183,9 @@
   recorded and released the lock.
 - Decode JSON logs into a struct or `map[string]any` because slog attributes
   can be numbers or booleans.
+- A test normalizer erases only the one value that may differ, matched by the
+  text around it, as `normalizeUploadLengths` does. One that replaces every
+  number also hides a wrong number (#921).
 - Resolve `t.TempDir()` with `filepath.EvalSymlinks` once, in the fixture,
   before comparing it with a path the code reports. It lies under a symlink
   on macOS and has an 8.3 short name on the Windows CI runner, so the test
