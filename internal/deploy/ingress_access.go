@@ -1343,22 +1343,61 @@ func (s *ingressSync) putRoutes(ctx context.Context, cfg cloudflare.TunnelConfig
 	return nil
 }
 
-// recordSession stores the application session of the pass's Access block with the environment's ingress, so a later
-// rollback keeps it (D7). A rollback, and a pass without an Access block, leave the stored session as it is.
+// appliedSession decides the environment's application session from the stored one, the recorded applications of every
+// app and the pass's Access block, nil when it has none. The block's session counts only once an application has it: the
+// pass may cover a public app alone. Sessions compare as durations, because the agent takes a manifest as a client spells
+// it and the row of a hostname outside the pass keeps its own spelling. Without an application the block's session stands.
+func appliedSession(stored string, apps []state.AccessApplication, access *manifest.CloudflareAccess) string {
+	if len(apps) == 0 {
+		if access == nil {
+			return ""
+		}
+		return accessSession(access)
+	}
+	if access == nil {
+		return stored
+	}
+	want, err := time.ParseDuration(accessSession(access))
+	if err != nil {
+		return stored
+	}
+	for _, a := range apps {
+		if have, err := time.ParseDuration(a.Session); err == nil && have == want {
+			return a.Session
+		}
+	}
+	return stored
+}
+
+// recordSession stores what appliedSession decides with the environment's ingress, where ingress status reads it and a
+// later rollback finds it (D7). It reads the ingress row and the application rows itself, because a removal's s.st does
+// not carry the stored session. It asks the application rows, not the intents: an intent is stored before its application
+// exists, and turns public before that application goes. A rollback leaves the value as it is. When prepareAccess fails
+// half way, some applications may already have the new session while the old one stays stored; the next successful run
+// settles both.
 func (s *ingressSync) recordSession(ctx context.Context) error {
-	if s.access == nil || s.rollback || s.st.TunnelID == "" {
+	if s.rollback {
 		return nil
 	}
-	session := accessSession(s.access)
-	if session == s.st.AccessSession {
+	st, err := s.c.Store.Ingress(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
-	st := s.st
-	st.AccessSession = session
-	if err := s.c.Store.SetIngress(ctx, s.opID, st); err != nil {
+	if err != nil {
 		return errIngressState
 	}
-	s.st = st
+	apps, err := s.c.Store.AccessApplications(ctx, "")
+	if err != nil {
+		return errIngressState
+	}
+	session := appliedSession(st.AccessSession, apps, s.access)
+	if session != st.AccessSession {
+		st.AccessSession = session
+		if err := s.c.Store.SetIngress(ctx, s.opID, st); err != nil {
+			return errIngressState
+		}
+	}
+	s.st.AccessSession = session
 	return nil
 }
 
@@ -1378,12 +1417,13 @@ func (s *ingressSync) accessRemoval(ctx context.Context, app string) (bool, erro
 }
 
 // finishAccess ends what the pass stops using, once its rules and DNS records are settled: it deletes the applications it
-// planned to delete and releases the others, then deletes or releases the policies no retained binding uses, then
-// forgets the dropped hostnames' intents. Each row goes once its object is deleted or released, so a failure leaves the
+// planned to delete and releases the others, stores the session that leaves, then deletes or releases the policies no
+// retained binding uses, then forgets the dropped hostnames' intents. Each row goes once its object is deleted or released, so a failure leaves the
 // rest recorded and the next run plans it again. A deletion Cloudflare answers with not found is done; any other failure,
 // a refused one included, stops with a fixed refusal and never counts as absence.
 func (s *ingressSync) finishAccess(ctx context.Context, work accessWork) error {
 	account := s.st.AccountID
+	ended := false
 	for _, step := range work.Apps {
 		if step.Action != accessDelete && step.Action != accessRelease {
 			continue
@@ -1395,6 +1435,13 @@ func (s *ingressSync) finishAccess(ctx context.Context, work accessWork) error {
 		}
 		if err := s.c.Store.DeleteAccessApplication(ctx, s.opID, step.Want.Hostname); err != nil {
 			return errIngressState
+		}
+		ended = true
+	}
+	// A policy or intent cleanup that fails below must not leave the session of an application that is gone.
+	if ended {
+		if err := s.recordSession(ctx); err != nil {
+			return err
 		}
 	}
 	for _, step := range work.Policies {

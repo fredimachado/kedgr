@@ -453,6 +453,7 @@ jq -e --argjson n "$n" --arg path "/accounts/$account/access/policies" --arg idp
   .config_puts == 0 and .record_writes == 0 and .access_policies == {} and .access_apps == {}' <<<"$state" >/dev/null ||
   die 'the refused policy POST leaves the tunnel configuration, DNS and applications unchanged' "$state"
 pass 'the refused policy POST leaves the tunnel configuration, DNS and applications unchanged'
+expect_eq 'ingress status reports no session before an application has it' null "$(adm ingress status --json | jq -c .access_session)"
 clear_faults || die 'clear the refused policy creation'
 n=$(jq '.writes | length' <<<"$state") || die 'count writes'
 

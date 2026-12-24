@@ -701,6 +701,9 @@ or `rotate` (standalone `cloudflare login` does not request Access scopes).
 Its top-level `access_session` and `global_session` describe the application
 and global sessions; `global_session_shorter` appears only when true.
 All three are empty and omitted from JSON with no protected intent.
+`access_session` is one value for the whole environment. While an Access
+application is recorded, a run changes it only to a session that one of the
+applications has. Otherwise it stays as it was, or omitted when there was none.
 A route includes `access` and `access_session` only when it has a recorded
 Access application; public routes omit both. Text output notes a shorter global
 login, which can require another login when opening a different app. Unavailable

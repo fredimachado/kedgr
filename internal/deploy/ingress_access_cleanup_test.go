@@ -254,13 +254,14 @@ func TestAccessCleanupRetriesWithoutRoutes(t *testing.T) {
 		name, prefix string
 		failed       func(app, policy string) []string // what the failed run writes after the DNS record
 		retry        func(app, policy string) []string
+		session      string // the session after the failed run: empty once no application has one
 	}{
 		{"application deletion", "/accounts/" + ingressAccount + "/access/apps",
 			func(string, string) []string { return []string{"injected_failure:HTTP 500"} },
-			func(app, policy string) []string { return []string{"app_delete:" + app, "policy_delete:" + policy} }},
+			func(app, policy string) []string { return []string{"app_delete:" + app, "policy_delete:" + policy} }, "168h"},
 		{"policy deletion", "/accounts/" + ingressAccount + "/access/policies",
 			func(app, _ string) []string { return []string{"app_delete:" + app, "injected_failure:HTTP 500"} },
-			func(_, policy string) []string { return []string{"policy_delete:" + policy} }},
+			func(_, policy string) []string { return []string{"policy_delete:" + policy} }, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newIngressFixture(t)
@@ -288,6 +289,7 @@ func TestAccessCleanupRetriesWithoutRoutes(t *testing.T) {
 			if _, _, intents := accessRows(t, f.store); len(intents) != 1 || intents[0].Policy != "family" {
 				t.Errorf("intents %+v, want the protected one kept for the retry", intents)
 			}
+			checkSession(t, f, "after the failed removal", tc.session)
 			f.cf.ClearFailures()
 			f.restart()
 			n = writeCount(f)
@@ -692,7 +694,7 @@ func TestAccessIngressRemovalFinishesAccessFirst(t *testing.T) {
 	f := newIngressFixture(t)
 	seedApps(t, f.store, "api")
 	f.applyIngress("protect", protectedManifest(t, accessDecl(`{"family":{"emails":["a@example.com"]}}`, ""), imageApp("api", "family", accessHost)))
-	app := liveApps(t, f)[accessHost]
+	policy := livePolicy(t, f, "family")
 	f.cf.FailRequests("DELETE", "/accounts/"+ingressAccount+"/access/apps", http.StatusInternalServerError)
 	if op := applyAccess(f, "remove", plainManifest(t), false); op.State != "failed" || op.Err != errAccessUpdate.Text() {
 		t.Fatalf("removal %s: %s", op.State, op.Err)
@@ -706,12 +708,22 @@ func TestAccessIngressRemovalFinishesAccessFirst(t *testing.T) {
 	if _, _, err := f.store.Secret(t.Context(), manifest.TunnelTokenSecret); err != nil {
 		t.Errorf("the tunnel token after the failure: %v", err)
 	}
+	checkSession(t, f, "after the failed application deletion", "168h")
+	f.cf.ClearFailures()
+	f.cf.FailRequests("DELETE", "/accounts/"+ingressAccount+"/access/policies", http.StatusInternalServerError)
+	if op := applyAccess(f, "remove-policy", plainManifest(t), false); op.State != "failed" || op.Err != errAccessUpdate.Text() {
+		t.Fatalf("second removal %s: %s", op.State, op.Err)
+	}
+	if got := liveAppIDs(t, f); len(got) != 0 {
+		t.Errorf("applications after the failed policy deletion: %q", got)
+	}
+	checkSession(t, f, "after the failed policy deletion", "")
 	f.cf.ClearFailures()
 	n := writeCount(f)
 	if op := applyAccess(f, "remove-again", plainManifest(t), false); op.State != "succeeded" {
 		t.Fatalf("retry %s: %s", op.State, op.Err)
 	}
-	if got := kindsOf(writeLog(f, n), "app_delete", "policy_delete"); len(got) != 2 || got[0] != "app_delete:"+app.ID {
+	if got := kindsOf(writeLog(f, n), "app_delete", "policy_delete"); !slices.Equal(got, []string{"policy_delete:" + policy.ID}) {
 		t.Errorf("retry deleted %q", got)
 	}
 	if _, err := f.store.Ingress(t.Context()); !errors.Is(err, sql.ErrNoRows) {

@@ -631,7 +631,8 @@ func TestAccessLateFailureKeepsReleaseAndFlags(t *testing.T) {
 		if _, stored, err := f.store.Settings(t.Context()); err != nil || stored {
 			t.Errorf("connector release stored settings %v: %v", stored, err)
 		}
-		if st, err := f.store.Ingress(t.Context()); err != nil || st.TunnelID == "" || st.AccessSession != "168h" {
+		// No application exists yet, so no session is stored.
+		if st, err := f.store.Ingress(t.Context()); err != nil || st.TunnelID == "" || st.AccessSession != "" {
 			t.Errorf("ingress state %+v: %v", st, err)
 		}
 		if intents, err := f.store.AccessIntents(t.Context(), ""); err != nil || len(intents) != 1 || intents[0].Policy != "family" {
