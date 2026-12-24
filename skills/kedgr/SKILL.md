@@ -356,7 +356,10 @@ What trips people up:
   `kedgr deploy APP -e ENV`. `kedgr apply -e ENV` changes environment
   settings only.
 - Kedgr does not publish a role's `port` on the host. For public traffic,
-  an image role uses `hostnames` and `port`. A Compose app uses app-level
+  an image role uses `hostnames` and `port`. To reach an image role on a
+  private address of the server, deploy a Compose app that joins the shared
+  network and forwards to `<app>-<role>:PORT`; see 'Reach an image app on
+  your own network' in the user guide. A Compose app uses app-level
   `hostnames` entries with `hostname`, `service` and the container `port`;
   do not add a manual Cloudflare rule for a declared Compose hostname. The
   Compose keys need Kedgr v3.2.0-rc.1 or later on the CLI and agent. See
