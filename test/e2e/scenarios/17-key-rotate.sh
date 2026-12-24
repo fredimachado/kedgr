@@ -79,6 +79,12 @@ expect_code "audit answers" 0 "$code" "$out"
 expect_contains "the audit records key_rotate" "$out" "action: key_rotate"
 out=$(adm doctor 2>&1); code=$?
 expect_contains "the doctor says the previous key is kept" "$out" "previous key kept until the next state snapshot succeeds"
+# `key id` names the key in the file as the doctor names the key the agent uses.
+report=$(adm doctor --json 2>/dev/null)
+doctor_key=$(jq -r '.key_id // empty' <<<"$report")
+out=$("$BIN" key id "$key" 2>&1); code=$?
+expect_code "key id reads the key file" 0 "$code" "$out"
+expect_eq "key id prints the key_id of the doctor" "${doctor_key:-the doctor gave no key_id}" "$out"
 
 # 5. A deploy after the rotation still gives the container its secret.
 out=$(adm deploy web --version v2 --manifest-dir "$MAN" 2>&1); code=$?

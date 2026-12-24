@@ -42,6 +42,10 @@ func hasHelpSubcommand(cmd, sub string) bool {
 		if sub == configSchemaSubcommand {
 			return true
 		}
+	case "key":
+		if sub == keyIDSubcommand {
+			return true
+		}
 	}
 	key := cmd + " " + sub
 	return slices.ContainsFunc(changeHelpKeys(cmd, []string{sub}), func(candidate string) bool {
@@ -365,6 +369,9 @@ func printChangeHelp(cmd string, f commandFlags, out, errout io.Writer) int {
 	}
 	if cmd == "config" && len(f.pos) == 0 {
 		return runConfigSchema([]string{"--help"}, out, errout)
+	}
+	if cmd == "key" && len(f.pos) == 0 {
+		return runKeyID([]string{"--help"}, out, errout)
 	}
 	if cmd == "secret" && (len(f.pos) == 0 || f.pos[0] == "set") {
 		fmt.Fprintln(out, secretCloudflareHelp)

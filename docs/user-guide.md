@@ -3896,6 +3896,12 @@ If the key file was replaced or deleted under a running agent anyway, do not res
 
 The rotation is refused with a conflict while an operation runs or the deploy lock is held. `--dry-run` checks the same and says how many values would be sealed again, and changes nothing. Once the rotation has written the key in use to `<key>`, a crash leaves a state that one of the two keys opens completely, and the agent settles the key files when it starts again. A crash before that leaves the key files as they were, plus any displaced copy: a key file that was replaced or deleted still keeps the agent from starting, as it would have before the rotation. `kedgr setup --key-file` never replaces the key of a server: rotate through the agent.
 
+`kedgr key id FILE` prints the ID of the key a file holds, and nothing else. A file name proves nothing about what is in the file, so if an agent does not start because its key file was replaced or deleted, run it on a copy before you put that copy back as `<key>`, owned by `kedgr` with mode `0600`. The copy you want prints the `key_id` that `kedgr doctor` last showed, or the new ID that the last `key rotate` printed. The command reads only that file, and needs no agent, manifest or configuration. On Linux and macOS it reads a file only when you own it and its mode is `0600`, as the agent does, so not even root can read the server's key files with it: run it there as the `kedgr` user, for example on the key file or on a `<key>.displaced` file:
+
+```bash
+ssh 'ops@192.168.50.5' 'sudo -u kedgr kedgr key id /var/lib/kedgr/environments/todo/prod/key'
+```
+
 A snapshot taken before the rotation needs the old key. `state-restore` names the key it needs before it downloads anything: `the snapshot needs key 91c0aa11bb22cc33; kedgr.todo.prod.3f2a9c01e4b7d210.key is key 3f2a9c01e4b7d210`.
 
 ---
@@ -5034,6 +5040,7 @@ Flags that belong to one command only: `--detailed-exitcode` (`deploy`), `--reve
 | `docs` | an optional section name | Print the manifest reference, or one section of it, such as `docs backups`. |
 | `skill print`, `skill install` | `--dir DIR` or `--user` for install | Print the version-stamped Kedgr skill or install it under `.agents/skills` by default. |
 | `agent token` | `--project`, `-e`, `--agent`, `--name`, `--scope read\|deploy\|admin`, `--config` | Make a token offline and print it once, with its digest and the object for the `tokens` list of `agent.json`, and a `context add` line for another machine. No agent, no network. To make a token on a running agent, use `token create`. |
+| `key id FILE` | none | Print the ID of the key that a key file holds, and nothing else, for example to check a copy before you [put it back](#rotate-the-encryption-key). It reads only that file. |
 | `state-restore` | `--project`, `--manifest-dir`, `--endpoint`, `--bucket`, `--region`, `--object`, `--out`, `--key-file` | Rebuild the agent's state from a snapshot. `--project` may be omitted when the manifest or the bucket names one project for the snapshot's environment. Credentials from `KEDGR_S3_ACCESS_KEY` and `KEDGR_S3_SECRET_KEY`. |
 | `agent` | `--config <file>` | Run the agent (Linux only). `kedgr.service` runs this. |
 | `ui` | `-e`, `--project`, `--config` | The terminal UI. Without `-e`, opens one eligible context or offers a picker. |

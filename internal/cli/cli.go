@@ -118,6 +118,10 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		// Local too, and the same for every environment, so it takes no -e.
 		return runConfigSchema(args[1:], out, errout)
 	}
+	if cmd == "key" && len(args) > 0 && args[0] == keyIDSubcommand {
+		// Local too: it reads one file on this machine, so it takes no -e.
+		return runKeyID(args[1:], out, errout)
+	}
 	if cmd == "probe-helper" {
 		// Not in the usage: only the overlay helper container runs it.
 		return runProbeHelper(errout)

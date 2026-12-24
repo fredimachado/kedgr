@@ -42,7 +42,7 @@ usage: kedgr <command> [arguments]
   backup         Run or list volume backups
   restore        Restore a backup into a volume or a command
   state-backup   Snapshot the agent's state
-  key            Rotate the agent's state encryption key
+  key            Rotate the state encryption key or print a key file's ID
   approvals      List held changes
   approve        Approve a held change and follow it
   reject         Refuse a held change
