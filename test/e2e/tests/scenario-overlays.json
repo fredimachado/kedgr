@@ -1,4 +1,18 @@
 {
+  "105-placement": {
+    "internal/agent/backups.go": [
+      {
+        "before": "\treturn runtime.GOARCH\n",
+        "after": "\treturn \"fixture-\" + runtime.GOARCH\n"
+      }
+    ],
+    "internal/cli/cli.go": [
+      {
+        "before": "\tswitch cmd {\n\tcase \"volume-archive\":\n",
+        "after": "\tif cmd == \"volume-archive\" || cmd == \"volume-extract\" {\n\t\treturn 86\n\t}\n\tswitch cmd {\n\tcase \"volume-archive\":\n"
+      }
+    ]
+  },
   "117-trivy-cluster": {
     "internal/monitor/monitor.go": [
       {

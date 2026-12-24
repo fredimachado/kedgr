@@ -99,7 +99,8 @@ type fakeArchiveEngine struct {
 	arch        string   // the CPU architecture the server's Docker reports; the agent's own when empty
 	noArch      bool     // the server's Docker answers /version without an architecture
 	versionErr  error    // what a /version read of the server's Docker fails with, if set
-	archSeq     []string // the architectures successive /version reads report, each then kept as arch
+	createErr   error    // what every container create fails with, if set
+	binaries    []string // per created container, the server's file it mounts over the image's /kedgr, or ""
 	// createdVolumes counts CreateVolume calls, which a removal afterwards does not undo.
 	createdVolumes int
 
@@ -124,14 +125,28 @@ func newFakeArchiveEngine() *fakeArchiveEngine {
 func (f *fakeArchiveEngine) CreateContainer(_ context.Context, _ string, spec json.RawMessage) (string, error) {
 	var s struct {
 		Entrypoint []string
-		HostConfig struct{ Mounts []struct{ Source string } }
+		HostConfig struct {
+			Mounts []struct{ Type, Source, Target string }
+		}
 	}
-	if err := json.Unmarshal(spec, &s); err != nil || len(s.HostConfig.Mounts) != 1 {
+	if err := json.Unmarshal(spec, &s); err != nil || len(s.HostConfig.Mounts) == 0 || len(s.HostConfig.Mounts) > 2 {
 		return "", fmt.Errorf("unexpected spec %s", spec)
+	}
+	binary := ""
+	if len(s.HostConfig.Mounts) == 2 {
+		m := s.HostConfig.Mounts[1]
+		if m.Type != "bind" || m.Target != "/kedgr" {
+			return "", fmt.Errorf("unexpected spec %s", spec)
+		}
+		binary = m.Source
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.createErr != nil {
+		return "", f.createErr
+	}
 	f.n++
+	f.binaries = append(f.binaries, binary)
 	id := fmt.Sprintf("c%d", f.n)
 	f.containers[id] = fakeArchiveContainer{volume: s.HostConfig.Mounts[0].Source, restore: s.Entrypoint[1] == "volume-extract"}
 	return id, nil

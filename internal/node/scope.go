@@ -201,16 +201,18 @@ func (n *node) inspect(ctx context.Context, escapedPath string, v any) error {
 }
 
 // checkCreate reads a create body of at most maxCreateBody bytes and checks it. A container create carries Kedgr's scope
-// labels, no binds and no volumes-from, and mounts only Kedgr's existing volumes. A volume create carries Kedgr's scope
-// labels and no cluster volume spec, and a name it gives is absent or Kedgr's volume: Docker answers a create of an
-// existing name with that volume, unchanged. Only the checked fields are decoded; the request it answers carries the same bytes.
+// labels, no binds and no volumes-from, and mounts only Kedgr's existing volumes and, at most once, this server's own
+// kedgr read-only over the helper image's: an agent of another CPU architecture has no build that runs here. A volume
+// create carries Kedgr's scope labels and no cluster volume spec, and a name it gives is absent or Kedgr's volume: Docker
+// answers a create of an existing name with that volume, unchanged. Only the checked fields are decoded; the request it
+// answers carries the same bytes.
 //
-// The node decodes the body as Docker does, with one difference on the strict side. Docker decodes these bodies with
-// encoding/json too, into container.CreateRequest (an embedded *Config holding Labels, and a *HostConfig) and
-// volume.CreateOptions. So a repeated object merges into the same map or struct, a repeated list or value is replaced by
-// the last one, and keys match field names without regard to case, in both. The difference: Docker's HostConfig is a
-// pointer, so a later "HostConfig": null drops the binds, volumes-from and mounts an earlier object set, while the node's
-// struct keeps them and checks them. The node can refuse a create Docker would run without them, never the reverse.
+// The node decodes the checked fields as Docker does. Docker decodes these bodies with encoding/json too, into
+// container.CreateRequest (an embedded *Config holding Labels, and a *HostConfig) and volume.CreateOptions. So a repeated
+// object merges into the same map or struct, a repeated value is replaced by the last one, the elements of a repeated list
+// are decoded over those of the earlier one, and keys match field names without regard to case, in both. A null drops what
+// an earlier map, list or pointer held and leaves a string, a bool or a struct as it was, so each field here is a pointer
+// exactly where Docker's is.
 func (n *node) checkCreate(r *http.Request, s nodeproto.Scope) (*http.Request, error) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxCreateBody+1))
 	if err != nil || len(body) > maxCreateBody {
@@ -241,19 +243,34 @@ func (n *node) checkCreate(r *http.Request, s nodeproto.Scope) (*http.Request, e
 	}
 	var c struct {
 		Labels     map[string]string
-		HostConfig struct {
+		HostConfig *struct {
 			Binds       []string
 			VolumesFrom []string
-			Mounts      []struct{ Type, Source string }
+			Mounts      []struct {
+				Type, Source, Target string
+				ReadOnly             bool
+				BindOptions          *struct{}
+			}
 		}
 	}
 	if !decodeOne(bytes.NewReader(body), &c) {
 		return nil, errBody
 	}
-	if !nodeproto.Kedgrs(c.Labels) || len(c.HostConfig.Binds) > 0 || len(c.HostConfig.VolumesFrom) > 0 {
+	if !nodeproto.Kedgrs(c.Labels) {
 		return nil, errNotKedgrs
 	}
+	if c.HostConfig == nil {
+		return withBody(r, body), nil
+	}
+	if len(c.HostConfig.Binds) > 0 || len(c.HostConfig.VolumesFrom) > 0 {
+		return nil, errNotKedgrs
+	}
+	binary := false
 	for _, m := range c.HostConfig.Mounts {
+		if !binary && m.Type == "bind" && m.Source == nodeproto.InstalledBinary && m.Target == nodeproto.HelperBinary && m.ReadOnly && m.BindOptions == nil {
+			binary = true
+			continue
+		}
 		if m.Type != "volume" || !dockername.Valid(m.Source) {
 			return nil, errNotKedgrs
 		}

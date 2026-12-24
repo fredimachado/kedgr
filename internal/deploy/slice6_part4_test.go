@@ -79,7 +79,7 @@ func TestBackupAndRestoreKeepTypedServerFaults(t *testing.T) {
 			wantText string
 		}{
 			{"arch unknown", reason.ServerArchUnknown("b"), reason.ServerArchUnknownCode, "server b did not report its CPU architecture"},
-			{"arch mismatch", reason.ServerArchMismatch("b"), reason.ServerArchMismatchCode, "server b runs a different CPU architecture; backups there are not supported yet"},
+			{"arch mismatch", reason.ServerArchMismatch("b"), reason.ServerArchMismatchCode, "server b runs a different CPU architecture; update Kedgr there with kedgr setup --server b, then try again"},
 			{"server unreachable", &engine.ServerError{Server: "b", Fault: engine.ServerUnreachable}, reason.ServerUnreachable, "server b is unreachable"},
 			{"server refused", &engine.ServerError{Server: "b", Fault: engine.ServerRefused}, reason.ServerNodeRefused, "server b refused the agent's node token"},
 			{"invalid server name", &engine.ServerError{Server: "bad server", Fault: engine.ServerUnreachable}, reason.RestoreFailed, "restore failed"},
@@ -87,7 +87,7 @@ func TestBackupAndRestoreKeepTypedServerFaults(t *testing.T) {
 			{"decrypt wrapped", fmt.Errorf("open: %w", backup.ErrDecrypt), reason.RestoreDecryptFailed, "backup could not be decrypted"},
 			{"unknown helper error", errors.New("helper exited 1: /var/secret"), reason.RestoreFailed, "restore failed"},
 			{"plain arch lookalike", errors.New("server b did not report its CPU architecture"), reason.RestoreFailed, "restore failed"},
-			{"bare Refusal arch lookalike", backup.Refusal("server b runs a different CPU architecture; backups there are not supported yet"), reason.RestoreFailed, "restore failed"},
+			{"bare Refusal arch lookalike", backup.Refusal("server b runs a different CPU architecture; update Kedgr there with kedgr setup --server b, then try again"), reason.RestoreFailed, "restore failed"},
 			{"bare Refusal server lookalike", backup.Refusal("server b is unreachable"), reason.RestoreFailed, "restore failed"},
 			{"plain checksum lookalike", errors.New("backup checksum mismatch"), reason.RestoreFailed, "restore failed"},
 			{"plain decrypt lookalike", errors.New("backup could not be decrypted"), reason.RestoreFailed, "restore failed"},
@@ -127,7 +127,7 @@ func TestBackupAndRestoreKeepTypedServerFaults(t *testing.T) {
 		// generic RestoreUnavailable turns into RestoreFailed during execution.
 		firstArch := restoreRefusal(reason.ServerArchMismatch("b"), reason.Fixed(reason.RestoreUnavailable))
 		secondArch := restoreRefusal(firstArch, fallback)
-		if secondArch.Code() != reason.ServerArchMismatchCode || secondArch.Text() != "server b runs a different CPU architecture; backups there are not supported yet" {
+		if secondArch.Code() != reason.ServerArchMismatchCode || secondArch.Text() != "server b runs a different CPU architecture; update Kedgr there with kedgr setup --server b, then try again" {
 			t.Fatalf("repeated arch refusal = (%q, %q)", secondArch.Code(), secondArch.Text())
 		}
 		firstUnavail := restoreRefusal(errors.New("storage timeout"), reason.Fixed(reason.RestoreUnavailable))
@@ -148,7 +148,7 @@ func TestBackupAndRestoreKeepTypedServerFaults(t *testing.T) {
 			t.Fatalf("admit: %v", err)
 		}
 		done := waitOperation(t, c, op.ID)
-		if done.State != "failed" || done.Err != "server b runs a different CPU architecture; backups there are not supported yet" || done.Public.Category().Code() != reason.ServerArchMismatchCode {
+		if done.State != "failed" || done.Err != "server b runs a different CPU architecture; update Kedgr there with kedgr setup --server b, then try again" || done.Public.Category().Code() != reason.ServerArchMismatchCode {
 			t.Fatalf("repeated check op = state:%q err:%q public:%+v", done.State, done.Err, done.Public)
 		}
 	})

@@ -1187,7 +1187,7 @@ var parameterisedByCode = map[Code]paramSpec{
 	ServerNodeDrained:             {kind: actionable, allowsAdvice: true},
 	ServerNodePaused:              {kind: actionable, allowsAdvice: true},
 	ServerArchUnknownCode:         {kind: actionable},
-	ServerArchMismatchCode:        {kind: actionable},
+	ServerArchMismatchCode:        {kind: actionable, allowsAdvice: true},
 	PlacementServerNotJoined:      {kind: actionable},
 	PlacementServerMissingLabel:   {kind: actionable, allowsAdvice: true},
 	PlacementServerDuplicateLabel: {kind: actionable, allowsAdvice: true},

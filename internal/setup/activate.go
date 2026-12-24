@@ -11,12 +11,13 @@ import (
 	"time"
 
 	"kedgr/internal/agent"
+	"kedgr/internal/nodeproto"
 	"kedgr/internal/scope"
 )
 
 // Where the agent lives on the server.
 const (
-	binPath        = "/usr/local/bin/kedgr"
+	binPath        = nodeproto.InstalledBinary
 	guardProbePath = binPath + ".setup-probe"
 	agentConfigDir = "/etc/kedgr"
 	configPath     = "/etc/kedgr/agent.json"

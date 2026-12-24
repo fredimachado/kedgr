@@ -20,6 +20,7 @@ import (
 
 	"kedgr/internal/engine"
 	"kedgr/internal/logctx"
+	"kedgr/internal/nodeproto"
 	"kedgr/internal/scope"
 	"kedgr/internal/volarchive"
 )
@@ -57,7 +58,10 @@ var _ ArchiverEngine = engine.Host(nil)
 type Archiver struct {
 	Engine ArchiverEngine
 	// Image returns the helper image: the agent's static binary as a one-file image.
-	Image        func(ctx context.Context) (string, error)
+	Image func(ctx context.Context) (string, error)
+	// Binary is the path, on Engine's server, of the kedgr executable a run uses instead of the image's: a server of another
+	// CPU architecture cannot run the agent's. Empty means the image's.
+	Binary       string
 	Project, Env string
 	// Log receives failure and cleanup notices. It may be nil.
 	Log *slog.Logger
@@ -213,7 +217,7 @@ func (a *Archiver) create(ctx context.Context, kind, volume string) (string, err
 		return "", fmt.Errorf("helper image unavailable: %w", err)
 	}
 	id := scope.ID{Project: a.Project, Environment: a.Env}
-	spec, err := helperSpec(kind, id, image, volume)
+	spec, err := helperSpec(kind, id, image, volume, a.Binary)
 	if err != nil {
 		return "", err
 	}
@@ -292,8 +296,10 @@ func (a *Archiver) removeVolume(ctx context.Context, volume string) bool {
 
 // helperSpec is the helper container of a run. Both kinds run as root without network and with a read-only root, drop every
 // capability and add back only what the work needs: reading any file of the volume, or creating, owning and moding files
-// in it. The volume is mounted without copying the image's content into it.
-func helperSpec(kind string, id scope.ID, image, volume string) (json.RawMessage, error) {
+// in it. The volume is mounted without copying the image's content into it. A binary that is not empty is the path of the
+// server's kedgr, which runs instead of the image's. It is a mount and never one of Binds, for which Docker creates a
+// missing source as a directory.
+func helperSpec(kind string, id scope.ID, image, volume, binary string) (json.RawMessage, error) {
 	labels := id.Labels()
 	labels["kedgr.helper"] = kind
 	mount := map[string]any{
@@ -302,6 +308,10 @@ func helperSpec(kind string, id scope.ID, image, volume string) (json.RawMessage
 		"Target":        volarchive.SourceDir,
 		"ReadOnly":      true,
 		"VolumeOptions": map[string]any{"NoCopy": true},
+	}
+	mounts := []any{mount}
+	if binary != "" {
+		mounts = append(mounts, map[string]any{"Type": "bind", "Source": binary, "Target": nodeproto.HelperBinary, "ReadOnly": true})
 	}
 	spec := map[string]any{
 		"Image":        image,
@@ -318,7 +328,7 @@ func helperSpec(kind string, id scope.ID, image, volume string) (json.RawMessage
 		"CapAdd":         []string{"DAC_READ_SEARCH"},
 		"SecurityOpt":    []string{"no-new-privileges"},
 		"Memory":         helperMemory,
-		"Mounts":         []any{mount},
+		"Mounts":         mounts,
 		// The helper's standard output is the archive itself; Docker must keep no copy of it.
 		"LogConfig": map[string]any{"Type": "none"},
 	}

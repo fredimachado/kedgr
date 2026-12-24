@@ -58,8 +58,10 @@ func ServerArchUnknown(server string) Reason {
 	return serverFaultReason(ServerArchUnknownCode, server, " did not report its CPU architecture", "")
 }
 
+// ServerArchMismatch is for a server whose kedgr node is too old to let a backup or a restore run that server's own binary.
 func ServerArchMismatch(server string) Reason {
-	return serverFaultReason(ServerArchMismatchCode, server, " runs a different CPU architecture; backups there are not supported yet", "")
+	advice := "update Kedgr there with kedgr setup --server " + server + ", then try again"
+	return serverFaultReason(ServerArchMismatchCode, server, " runs a different CPU architecture; "+advice, advice)
 }
 
 func serverFaultReason(code Code, server, suffix, advice string) Reason {

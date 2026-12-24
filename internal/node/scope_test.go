@@ -234,6 +234,56 @@ func TestNodeRefusesAClusterVolumeCreate(t *testing.T) {
 	}
 }
 
+// TestNodeAllowsOnlyTheInstalledBinarysBind checks the one bind mount a create may carry: the server's own kedgr, read-only,
+// over the helper image's executable. A create that differs from it in any one way is refused before Docker sees it.
+func TestNodeAllowsOnlyTheInstalledBinarysBind(t *testing.T) {
+	d := scopedDocker(t)
+	h := newTestHandler(t, d.dial, fakeHost{})
+	const create = "/v1.44/containers/create"
+	body := func(hostConfig string) []byte {
+		return []byte(`{"Image":"kedgr-helper:0123456789ab","Labels":{"kedgr.project":"shop","kedgr.environment":"prod"},"HostConfig":` + hostConfig + `}`)
+	}
+	const (
+		volume = `{"Type":"volume","Source":"data","Target":"/source","ReadOnly":true}`
+		binary = `{"Type":"bind","Source":"/usr/local/bin/kedgr","Target":"/kedgr","ReadOnly":true}`
+	)
+	accepted := body(`{"Mounts":[` + volume + `,` + binary + `]}`)
+	expect(t, h, d, "POST", create, accepted, http.StatusOK, "", "GET /v1.44/volumes/data", "POST "+create)
+	if got := d.requests(); len(got) != 2 || !bytes.Equal(got[1].Body, accepted) {
+		t.Errorf("Docker received %+v", got)
+	}
+	// Docker mounts nothing: the null drops the whole earlier HostConfig.
+	expect(t, h, d, "POST", create, body(`{"Mounts":[{"Type":"bind","Source":"/","Target":"/host"}]},"HostConfig":null`), http.StatusOK, "", "POST "+create)
+
+	for name, hostConfig := range map[string]string{
+		"another source":                     `{"Mounts":[{"Type":"bind","Source":"/etc/shadow","Target":"/kedgr","ReadOnly":true}]}`,
+		"no source":                          `{"Mounts":[{"Type":"bind","Target":"/kedgr","ReadOnly":true}]}`,
+		"a source that cleans to the binary": `{"Mounts":[{"Type":"bind","Source":"/usr/local/bin/../bin/kedgr","Target":"/kedgr","ReadOnly":true}]}`,
+		"a source with a trailing slash":     `{"Mounts":[{"Type":"bind","Source":"/usr/local/bin/kedgr/","Target":"/kedgr","ReadOnly":true}]}`,
+		"another target":                     `{"Mounts":[{"Type":"bind","Source":"/usr/local/bin/kedgr","Target":"/source","ReadOnly":true}]}`,
+		"no target":                          `{"Mounts":[{"Type":"bind","Source":"/usr/local/bin/kedgr","ReadOnly":true}]}`,
+		"a target that cleans to /kedgr":     `{"Mounts":[{"Type":"bind","Source":"/usr/local/bin/kedgr","Target":"//kedgr","ReadOnly":true}]}`,
+		"writable":                           `{"Mounts":[{"Type":"bind","Source":"/usr/local/bin/kedgr","Target":"/kedgr","ReadOnly":false}]}`,
+		"no ReadOnly":                        `{"Mounts":[{"Type":"bind","Source":"/usr/local/bin/kedgr","Target":"/kedgr"}]}`,
+		"a later key makes it writable":      `{"Mounts":[{"Type":"bind","Source":"/usr/local/bin/kedgr","Target":"/kedgr","ReadOnly":true,"readonly":false}]}`,
+		"bind options":                       `{"Mounts":[{"Type":"bind","Source":"/usr/local/bin/kedgr","Target":"/kedgr","ReadOnly":true,"BindOptions":{"Propagation":"shared"}}]}`,
+		"empty bind options":                 `{"Mounts":[{"Type":"bind","Source":"/usr/local/bin/kedgr","Target":"/kedgr","ReadOnly":true,"BindOptions":{}}]}`,
+		// Docker decodes the second list over the first one's elements, so the options stay.
+		"bind options of an earlier list": `{"Mounts":[{"BindOptions":{"Propagation":"shared"}}],"Mounts":[` + binary + `]}`,
+		// Docker drops the first HostConfig at the null, so the last mount is writable.
+		"read-only before a null HostConfig": `{"Mounts":[` + binary + `]},"HostConfig":null,"HostConfig":{"Mounts":[{"Type":"bind","Source":"/usr/local/bin/kedgr","Target":"/kedgr"}]}`,
+		"a second one":                       `{"Mounts":[` + binary + `,` + binary + `]}`,
+		"another bind after it":              `{"Mounts":[` + binary + `,{"Type":"bind","Source":"/","Target":"/host","ReadOnly":true}]}`,
+		"the type in another case":           `{"Mounts":[{"Type":"Bind","Source":"/usr/local/bin/kedgr","Target":"/kedgr","ReadOnly":true}]}`,
+		"no type":                            `{"Mounts":[{"Source":"/usr/local/bin/kedgr","Target":"/kedgr","ReadOnly":true}]}`,
+		"in Binds":                           `{"Binds":["/usr/local/bin/kedgr:/kedgr:ro"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			expect(t, h, d, "POST", create, body(hostConfig), http.StatusForbidden, nodeproto.FaultScope)
+		})
+	}
+}
+
 func TestNodeForwardsTheCheckedID(t *testing.T) {
 	d := scopedDocker(t)
 	h := newTestHandler(t, d.dial, fakeHost{})

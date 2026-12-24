@@ -29,6 +29,9 @@ func TestPlacementReasonOperands(t *testing.T) {
 			{"paused", ServerPaused, ServerNodePaused, func(s string) string {
 				return "server " + s + " is paused, and Docker lets no container join the environment's network there. Kedgr does not pause servers, so set it active again with Docker on a manager"
 			}},
+			{"architecture mismatch", ServerArchMismatch, ServerArchMismatchCode, func(s string) string {
+				return "server " + s + " runs a different CPU architecture; update Kedgr there with kedgr setup --server " + s + ", then try again"
+			}},
 			{"adoption health unknown", AdoptionHealthUnknown, AdoptHealthUnknown, func(s string) string {
 				return "cannot tell whether the service is healthy on server " + s + ": it has no health check of its own; add one to the service"
 			}},

@@ -55,7 +55,7 @@ func TestEveryBackupRefusalMapsToBackupCategory(t *testing.T) {
 
 	// archiverRefusal preserves backup-prefixed Error() while keeping underlying typed server/arch reason.
 	namedArch := archiverRefusal("uploads", reason.ServerArchMismatch("b"))
-	if namedArch.Error() != "backup uploads: server b runs a different CPU architecture; backups there are not supported yet" {
+	if namedArch.Error() != "backup uploads: server b runs a different CPU architecture; update Kedgr there with kedgr setup --server b, then try again" {
 		t.Fatalf("archiverRefusal arch text = %q", namedArch.Error())
 	}
 	if pr, ok := PublicReason(namedArch); !ok || pr.Code() != reason.ServerArchMismatchCode {

@@ -384,6 +384,38 @@ func TestArchiveStreamsTheVolumeThroughAHardenedContainer(t *testing.T) {
 	}
 }
 
+// A run on a server of another CPU architecture mounts that server's own binary, read-only, over the image's, and changes
+// nothing else in the spec. Without Binary the spec is the exact bytes a node of an earlier release accepts.
+func TestHelperRunsTheServersBinaryOnlyWhenTold(t *testing.T) {
+	const (
+		archive = `{"AttachStderr":true,"AttachStdout":true,"Entrypoint":["/kedgr","volume-archive"],"HostConfig":{"CapAdd":["DAC_READ_SEARCH"],"CapDrop":["ALL"],` +
+			`"LogConfig":{"Type":"none"},"Memory":268435456,"Mounts":[{"ReadOnly":true,"Source":"data","Target":"/source","Type":"volume","VolumeOptions":{"NoCopy":true}}],` +
+			`"NetworkMode":"none","ReadonlyRootfs":true,"SecurityOpt":["no-new-privileges"]},"Image":"kedgr-helper:0123456789ab",` +
+			`"Labels":{"kedgr.environment":"prod","kedgr.helper":"archive","kedgr.project":""},"User":"0:0"}`
+		restore = `{"AttachStderr":true,"AttachStdin":true,"AttachStdout":true,"Entrypoint":["/kedgr","volume-extract"],"HostConfig":{"CapAdd":["CHOWN","FOWNER","DAC_OVERRIDE","FSETID"],"CapDrop":["ALL"],` +
+			`"LogConfig":{"Type":"none"},"Memory":268435456,"Mounts":[{"ReadOnly":false,"Source":"data","Target":"/target","Type":"volume","VolumeOptions":{"NoCopy":true}}],` +
+			`"NetworkMode":"none","ReadonlyRootfs":true,"SecurityOpt":["no-new-privileges"]},"Image":"kedgr-helper:0123456789ab",` +
+			`"Labels":{"kedgr.environment":"prod","kedgr.helper":"restore","kedgr.project":""},"OpenStdin":true,"StdinOnce":true,"User":"0:0"}`
+		bind = `,{"ReadOnly":true,"Source":"/usr/local/bin/kedgr","Target":"/kedgr","Type":"bind"}`
+	)
+	for kind, without := range map[string]string{"archive": archive, "restore": restore} {
+		for binary, want := range map[string]string{
+			"":                     without,
+			"/usr/local/bin/kedgr": strings.Replace(without, `}],"NetworkMode"`, `}`+bind+`],"NetworkMode"`, 1),
+		} {
+			f := newFakeDocker()
+			a, _ := newArchiver(f)
+			a.Binary = binary
+			if _, err := a.create(context.Background(), kind, "data"); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(f.onlyContainer(t).spec); got != want {
+				t.Errorf("%s with binary %q\n got %s\nwant %s", kind, binary, got, want)
+			}
+		}
+	}
+}
+
 func TestArchiveOfAMissingVolumeCreatesNothing(t *testing.T) {
 	// Docker would create a volume that a container mounts and does not find, and the backup would be of nothing.
 	f := newFakeDocker()
