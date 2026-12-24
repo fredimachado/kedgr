@@ -59,6 +59,9 @@ func (call routeCall) stateActor() state.Actor {
 }
 
 func recordRouteAudit(ctx context.Context, store *state.Store, actor state.Actor, action, outcome, route string) {
+	// The change may already have happened; keep a bounded window after the client has gone.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCloseTime)
+	defer cancel()
 	if err := store.RecordAudit(ctx, actor, action, outcome); err != nil {
 		logctx.From(ctx, nil).WarnContext(ctx, "audit record failed", "route", route)
 	}

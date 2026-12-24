@@ -166,7 +166,7 @@ func newDeploymentHandler(c Config, e *engine.Engine, col *metrics.Collector, d 
 // serveOrdinary resolves a route again when the approval gate plans or replays a request.
 func (rt *routeRuntime) serveOrdinary(w http.ResponseWriter, r *http.Request, actor deploy.Actor, rest []string) {
 	row := findEnvRoute(rest, r.Method, false)
-	if row == nil || row.method != r.Method || row.lane != ordinaryRoute {
+	if row == nil || row.method != r.Method || row.lane != ordinaryRoute || row.kind == "" {
 		writeError(w, 501, "unavailable", "operation unavailable")
 		return
 	}
