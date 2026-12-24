@@ -1,13 +1,10 @@
 package scenariotext
 
 import (
-	"errors"
 	"fmt"
 	"go/ast"
-	"go/constant"
 	"go/parser"
 	"go/token"
-	"go/types"
 	"io/fs"
 	"maps"
 	"regexp"
@@ -19,46 +16,32 @@ import (
 const modulePrefix = "kedgr/"
 
 // literalReader reads the string literals of a command and of the packages of this module that it imports, so fixtures
-// and other commands do not count. It is also the importer of its own type checks, which fold constants across
-// packages. Other modules stay unresolved, and the type errors from that are ignored.
+// and other commands do not count.
 type literalReader struct {
-	root     fs.FS
-	fset     *token.FileSet
-	packages map[string]*types.Package
-	lines    map[string]bool
-	err      error
+	root  fs.FS
+	fset  *token.FileSet
+	read  map[string]bool
+	lines map[string]bool
 }
 
 // productionLiterals returns the lines of text in the code behind a command, sorted. A format verb and an operand that
-// is not constant are holes.
+// is no string constant of its package are holes.
 func productionLiterals(root fs.FS, command string) ([]string, error) {
-	r := &literalReader{root: root, fset: token.NewFileSet(), packages: map[string]*types.Package{}, lines: map[string]bool{}}
-	if _, err := r.Import(modulePrefix + command); err != nil {
+	r := &literalReader{root: root, fset: token.NewFileSet(), read: map[string]bool{}, lines: map[string]bool{}}
+	if err := r.readPackage(command); err != nil {
 		return nil, err
 	}
-	return slices.Sorted(maps.Keys(r.lines)), r.err
+	return slices.Sorted(maps.Keys(r.lines)), nil
 }
 
-func (r *literalReader) Import(importPath string) (*types.Package, error) {
-	dir, ok := strings.CutPrefix(importPath, modulePrefix)
-	if !ok {
-		return nil, errors.New("not in this module")
+func (r *literalReader) readPackage(dir string) error {
+	if r.read[dir] {
+		return nil
 	}
-	if pkg := r.packages[importPath]; pkg != nil {
-		return pkg, nil
-	}
-	pkg, err := r.read(importPath, dir)
-	if err != nil {
-		// The type check that asked for the package ignores the error.
-		r.err = errors.Join(r.err, err)
-	}
-	return pkg, err
-}
-
-func (r *literalReader) read(importPath, dir string) (*types.Package, error) {
+	r.read[dir] = true
 	names, err := fs.Glob(r.root, dir+"/*.go")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var files []*ast.File
 	for _, name := range names {
@@ -67,7 +50,7 @@ func (r *literalReader) read(importPath, dir string) (*types.Package, error) {
 		}
 		src, err := fs.ReadFile(r.root, name)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		// The files of every platform count, so the result is the same on each one. Only the end-to-end tests build
 		// the files with this tag.
@@ -76,17 +59,14 @@ func (r *literalReader) read(importPath, dir string) (*types.Package, error) {
 		}
 		file, err := parser.ParseFile(r.fset, name, src, parser.SkipObjectResolution)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		files = append(files, file)
 	}
 	if len(files) == 0 {
-		return nil, fmt.Errorf("%s has no Go files", dir)
+		return fmt.Errorf("%s has no Go files", dir)
 	}
-	info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}
-	conf := types.Config{Importer: r, Error: func(error) {}}
-	pkg, _ := conf.Check(importPath, r.fset, files, info) //nolint:errcheck // Packages of other modules are missing.
-	r.packages[importPath] = pkg
+	constants := packageConstants(files)
 	var visit func(ast.Node) bool
 	visit = func(n ast.Node) bool {
 		if _, ok := n.(*ast.ImportSpec); ok {
@@ -96,7 +76,7 @@ func (r *literalReader) read(importPath, dir string) (*types.Package, error) {
 		if !ok {
 			return true
 		}
-		text, others, found := foldString(info, expr)
+		text, others, found := foldString(constants, expr)
 		if !found {
 			return true
 		}
@@ -108,30 +88,60 @@ func (r *literalReader) read(importPath, dir string) (*types.Package, error) {
 	}
 	for _, file := range files {
 		ast.Inspect(file, visit)
+		for _, spec := range file.Imports {
+			path, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				return err
+			}
+			if imported, ok := strings.CutPrefix(path, modulePrefix); ok {
+				if err := r.readPackage(imported); err != nil {
+					return err
+				}
+			}
+		}
 	}
-	return pkg, nil
+	return nil
 }
 
-// foldString returns the text of a constant string, or of a concatenation with a constant part. The other operands of
-// the concatenation are holes in the text; they can hold literals of their own, such as the arguments of a call.
-func foldString(info *types.Info, expr ast.Expr) (text string, others []ast.Expr, found bool) {
-	if v := info.Types[expr].Value; v != nil && v.Kind() == constant.String {
-		return constant.StringVal(v), nil, true
+// packageConstants returns the values of the constants that a package declares outside its functions.
+func packageConstants(files []*ast.File) map[string]ast.Expr {
+	constants := map[string]ast.Expr{}
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			if gen, ok := decl.(*ast.GenDecl); ok && gen.Tok == token.CONST {
+				for _, spec := range gen.Specs {
+					value := spec.(*ast.ValueSpec)
+					for i, expr := range value.Values {
+						constants[value.Names[i].Name] = expr
+					}
+				}
+			}
+		}
 	}
+	return constants
+}
+
+// foldString returns the text of a string literal or constant, or of a concatenation with one. The other operands of the
+// concatenation are holes in the text; they can hold literals of their own, such as the arguments of a call.
+func foldString(constants map[string]ast.Expr, expr ast.Expr) (text string, others []ast.Expr, found bool) {
 	switch e := expr.(type) {
 	case *ast.BasicLit:
 		if e.Kind == token.STRING {
 			text, err := strconv.Unquote(e.Value)
 			return text, nil, err == nil
 		}
+	case *ast.Ident:
+		if value := constants[e.Name]; value != nil {
+			return foldString(constants, value)
+		}
 	case *ast.ParenExpr:
-		return foldString(info, e.X)
+		return foldString(constants, e.X)
 	case *ast.BinaryExpr:
 		if e.Op != token.ADD {
 			return "", nil, false
 		}
 		for _, operand := range []ast.Expr{e.X, e.Y} {
-			part, more, ok := foldString(info, operand)
+			part, more, ok := foldString(constants, operand)
 			if !ok {
 				part, more = hole, []ast.Expr{operand}
 			}

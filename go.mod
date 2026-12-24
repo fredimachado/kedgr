@@ -33,6 +33,7 @@ require (
 	golang.org/x/tools v0.48.0
 	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.52.0
+	mvdan.cc/sh/v3 v3.13.1
 )
 
 require (

@@ -29,8 +29,8 @@
   `grep`, `expect_*` or `[[ ]]` looks for a message that no Kedgr source
   holds, because a check that a text is absent then passes for ever. Correct
   the text, or list it in `tests/scenario-text.tsv` with the reason when it
-  comes from elsewhere. The guard does not read variables, `jq`, `awk` or
-  terminal driver steps.
+  comes from elsewhere. The guard does not read variables, `[ ]`, `jq`, `awk`
+  or terminal driver steps.
 - A change to source that a fixture overlay rewrites runs the full e2e suite
   before merge, using the `full-e2e` label for CI. Search `test/e2e` for
   `read_text` and check replacement anchors, because smoke CI skips affected

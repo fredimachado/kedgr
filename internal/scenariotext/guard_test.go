@@ -15,6 +15,7 @@ import (
 
 const (
 	scenarioFiles = "test/e2e/scenarios/*.sh"
+	scenarioLib   = "test/e2e/lib.sh"
 	exceptionFile = "test/e2e/tests/scenario-text.tsv"
 )
 
@@ -24,7 +25,7 @@ type scenarioText struct {
 }
 
 // textLines holds the lines each text is on.
-type textLines map[scenarioText][]int
+type textLines map[scenarioText][]uint
 
 func readScenarios(root fs.FS) (textLines, error) {
 	names, err := fs.Glob(root, scenarioFiles)
@@ -32,14 +33,14 @@ func readScenarios(root fs.FS) (textLines, error) {
 		return nil, err
 	}
 	texts := textLines{}
-	for _, name := range names {
+	for _, name := range append(names, scenarioLib) {
 		src, err := fs.ReadFile(root, name)
 		if err != nil {
 			return nil, err
 		}
-		checks, err := scenarioChecks(string(src))
+		checks, err := scenarioChecks(name, string(src))
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
+			return nil, err
 		}
 		for _, check := range checks {
 			key := scenarioText{name, check.text}
@@ -52,7 +53,7 @@ func readScenarios(root fs.FS) (textLines, error) {
 // parseExceptions reads rows of a scenario, a text and the reason why no Kedgr source holds the text, divided by tabs.
 func parseExceptions(data string) (textLines, error) {
 	exceptions := textLines{}
-	number := 0
+	number := uint(0)
 	for row := range strings.Lines(data) {
 		number++
 		fields := strings.Split(strings.TrimRight(row, "\r\n"), "\t")
@@ -63,7 +64,7 @@ func parseExceptions(data string) (textLines, error) {
 		if exceptions[key] != nil {
 			return nil, fmt.Errorf("%s:%d: %q of %s is listed twice", exceptionFile, number, key.text, key.scenario)
 		}
-		exceptions[key] = []int{number}
+		exceptions[key] = []uint{number}
 	}
 	return exceptions, nil
 }
