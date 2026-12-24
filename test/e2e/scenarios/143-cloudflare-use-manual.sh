@@ -259,7 +259,10 @@ run_step "list the held replacement" 0 on_env human approvals --all --json
 expect_contains "the plan names the managed token" "$out" "$old_id"
 now=$(cf_status) || die "status while held"
 expect_eq "the held request changed nothing" "managed $old_id" "$(jq -r '"\(.mode) \(.current.id)"' <<<"$now")"
-expect_eq "the held request checked no token" 0 "$(count_calls dns_records)"
+expect_eq "the held request read no DNS records" 0 "$(count_calls dns_records)"
+# Reading the status makes the agent verify the managed token, so only another token's verification counts.
+verified=$(curl_local -f "http://$addr/_fake/calls" | jq --arg old "$old_id" '[.[] | select(.Operation == "tokens_verify" and .TokenID != $old)] | length')
+expect_eq "the held request verified no supplied token" 0 "$verified"
 run_step "approve the replacement" 0 on_env human approve "$held_id"
 
 now=$(cf_status) || die "status after the replacement"

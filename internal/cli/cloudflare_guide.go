@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"unicode"
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/cfoauth"
@@ -102,10 +103,27 @@ func cloudflareGuideInteractive(out io.Writer) bool {
 }
 
 func cloudflareGuideRecovery(recovery string, location agentclient.ChoiceValue) string {
+	return strings.ReplaceAll(recovery, " --resume", " --resume"+givenConfig(location))
+}
+
+// givenConfig is what a printed command needs to select the configuration the operator gave with --config. The operator
+// can paste the command into any shell, so a path that some shell would change is not printed.
+func givenConfig(location agentclient.ChoiceValue) string {
 	if location.From != "--config" {
-		return recovery
+		return ""
 	}
-	return strings.ReplaceAll(recovery, " --resume", " --resume --config "+shellWord(location.Value))
+	if !literalInDoubleQuotes(location.Value) {
+		return ` --config "<the file you gave with --config>"`
+	}
+	return ` --config "` + location.Value + `"`
+}
+
+// literalInDoubleQuotes reports whether cmd.exe, PowerShell and a POSIX shell all read s in double quotes as s. A POSIX
+// shell turns two backslashes into one, and lets one at the end escape the closing quote.
+func literalInDoubleQuotes(s string) bool {
+	return !strings.Contains(s, `\\`) && !strings.HasSuffix(s, `\`) && !strings.ContainsFunc(s, func(r rune) bool {
+		return !unicode.IsLetter(r) && (r < '0' || r > '9') && !strings.ContainsRune(` _./~:-'(),+=@\`, r)
+	})
 }
 
 func chooseCloudflareCredential(ctx context.Context, in cloudflareGuideInput) (cloudflareChoice, error) {

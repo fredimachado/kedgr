@@ -111,6 +111,7 @@ func TestCheckManualCredentialIdentity(t *testing.T) {
 	ctx := context.Background()
 	reads := cloudflare.CredentialReads{AccountID: "acct"}
 	refusedUser := cannedAnswer{http.StatusUnauthorized, `{"success":false,"errors":[{"code":1000,"message":"body-sentinel"}]}`}
+	malformed := cannedAnswer{http.StatusBadRequest, `{"success":false,"errors":[{"code":6003,"message":"body-sentinel"}]}`}
 	const good = `{"id":"` + cftest.ManualTokenID + `","status":"active"}`
 	const tunnels = "/accounts/acct/cfd_tunnel"
 
@@ -142,6 +143,9 @@ func TestCheckManualCredentialIdentity(t *testing.T) {
 		{name: "omitted result", canned: map[string]cannedAnswer{userVerify: {http.StatusOK, `{"success":true}`}}, want: cloudflare.ErrInvalidProviderData, paths: []string{userVerify}},
 		{name: "not JSON", canned: map[string]cannedAnswer{userVerify: {http.StatusOK, `body-sentinel`}}, want: cloudflare.ErrInvalidProviderData, paths: []string{userVerify}},
 		{name: "rejected by both endpoints", canned: map[string]cannedAnswer{userVerify: refusedUser, accountVerify: refusedUser}, want: cloudflare.ErrAuthRejected, paths: []string{userVerify, accountVerify}},
+		{name: "malformed token", canned: map[string]cannedAnswer{userVerify: malformed, accountVerify: malformed}, want: cloudflare.ErrAuthRejected, paths: []string{userVerify, accountVerify}},
+		{name: "malformed token without an envelope", canned: map[string]cannedAnswer{userVerify: {http.StatusBadRequest, `body-sentinel`}}, want: cloudflare.ErrAuthRejected, paths: []string{userVerify}},
+		{name: "redirect", canned: map[string]cannedAnswer{userVerify: {http.StatusFound, `body-sentinel`}}, want: cloudflare.ErrInvalidProviderData, paths: []string{userVerify}},
 		{name: "failed envelope from both endpoints", canned: map[string]cannedAnswer{userVerify: {http.StatusOK, `{"success":false,"result":` + good + `}`}, accountVerify: {http.StatusOK, `{"success":false,"result":` + good + `}`}}, want: cloudflare.ErrInvalidProviderData, paths: []string{userVerify, accountVerify}},
 		{name: "rate limited", canned: map[string]cannedAnswer{userVerify: {http.StatusTooManyRequests, ``}}, want: cloudflare.ErrProviderUnavailable, paths: []string{userVerify}},
 		{name: "server error", canned: map[string]cannedAnswer{userVerify: {http.StatusBadGateway, `body-sentinel`}}, want: cloudflare.ErrProviderUnavailable, paths: []string{userVerify}},
@@ -158,6 +162,9 @@ func TestCheckManualCredentialIdentity(t *testing.T) {
 			}
 			if tc.want != nil {
 				requireCredentialError(t, err, tc.want)
+				if refused := errors.Is(tc.want, cloudflare.ErrAuthRejected) || errors.Is(tc.want, cloudflare.ErrTokenInactive); errors.Is(err, cloudflare.ErrAuthRejected) != refused {
+					t.Fatalf("rejected token %t, want %t: %v", !refused, refused, err)
+				}
 			}
 			if got := e.paths(t); !slices.Equal(got, tc.paths) {
 				t.Fatalf("requests %v, want %v", got, tc.paths)

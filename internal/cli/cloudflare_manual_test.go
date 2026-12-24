@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
 	"kedgr/internal/cloudflare/cftest"
 )
@@ -48,7 +51,7 @@ func newManualFixture(t *testing.T, stdin string) *manualFixture {
 // run runs a cloudflare subcommand on shop/prod and fails when the supplied value is printed or saved on this machine.
 func (f *manualFixture) run(sub string, args ...string) (int, string, string) {
 	f.t.Helper()
-	code, out, errs := runCLI(append([]string{"cloudflare", sub, "--context", "shop/prod", "--config", f.cfg}, args...)...)
+	code, out, errs := runCLI(append([]string{"cloudflare", sub, "--context", "shop/prod"}, args...)...)
 	assertNotPrinted(f.t, manualValue, out, errs)
 	rt, err := cloudflareRuntimeProvider()
 	if err != nil {
@@ -105,7 +108,8 @@ func TestCloudflareUseManual(t *testing.T) {
 			"kedgr-shop-prod-old ("+f.id+")", "DNS Write and Zone Read on zones "+f.zone,
 			"CF_TOKEN is an ordinary secret: secret commands can change it and apps that name it can read it.",
 			"The agent checked the supplied token, stored it under CF_TOKEN and uses it from now on. Published resources were unchanged.\n",
-			"The previous managed token still exists at Cloudflare. To retire it, run:\n  "+manualResume+"\n")
+			"  Kedgr leaves the managed token at Cloudflare until "+manualResume+" retires it.\n",
+			"Kedgr did not delete the previous managed token at Cloudflare. To retire it, run:\n  "+manualResume+"\n")
 		if strings.Count(out, cloudflareManualLimit) != 2 {
 			t.Errorf("the limit of the check is not stated before and after: %s", out)
 		}
@@ -203,7 +207,10 @@ func TestCloudflareUseManual(t *testing.T) {
 			"another target":   {args: []string{"--confirm", "shop/lab"}, want: "--confirm does not match selected target shop/prod"},
 			"deploy token":     {prepare: func(f *manualFixture) { f.agent.scope = "deploy" }, want: "requires an admin token"},
 			"manual already":   {prepare: func(f *manualFixture) { f.agent.credential.Mode, f.agent.credential.Current = "manual", nil }, want: "replace it with kedgr secret set CF_TOKEN"},
-			"no credential":    {prepare: func(f *manualFixture) { f.agent.credential.Mode, f.agent.credential.Current = "missing", nil }, want: "no managed Cloudflare credential to replace"},
+			"no credential":    {prepare: func(f *manualFixture) { f.agent.credential.Mode, f.agent.credential.Current = "missing", nil }, want: "store a manual token with kedgr secret set CF_TOKEN --project shop -e prod"},
+			"no credential and no name": {prepare: func(f *manualFixture) {
+				f.agent.credential.Mode, f.agent.credential.Current, f.agent.credential.SecretName = "missing", nil, ""
+			}, want: "store a manual token under the name in ingress.cloudflare.api_token_secret with kedgr secret set --project shop -e prod"},
 			"detached": {prepare: func(f *manualFixture) {
 				f.agent.storeManual(api.SecretRequest{Cloudflare: &api.CloudflareSecretChange{AttemptID: "33333333333333333333333333333333"}})
 			}, want: "run " + manualResume},
@@ -242,6 +249,7 @@ func TestCloudflareUseManual(t *testing.T) {
 	t.Run("refused values are not sent", func(t *testing.T) {
 		for name, value := range map[string]string{
 			"empty": "", "two lines": manualValue + "\n" + manualValue, "space": manualValue + " x", "control": manualValue + "\x1b",
+			"quote": `alpha"bravo`, "slash": "alpha/bravo", "invalid UTF-8": manualValue + "\xff",
 			"account": "acct-shop", "secret name": "CF_TOKEN",
 		} {
 			f := newManualFixture(t, value)
@@ -361,6 +369,15 @@ func TestCloudflareUseManualRecovery(t *testing.T) {
 		}},
 		{name: "another secret", stored: true, code: 1, state: "uncertain", want: "does not confirm", alter: func(c *api.CloudflareCredentialStatus) { c.SecretName = "OTHER_TOKEN" }},
 		{name: "nothing stored, answer lost", code: 1, state: "uncertain", want: "does not confirm"},
+		{name: "stored, receipt with a service error", stored: true, state: "manual", answer: func(_ *manualFixture, _ api.SecretRequest, r api.SecretSetResult) (int, []byte) {
+			r.ServicesError = "services could not be read"
+			raw, _ := json.Marshal(r)
+			return 200, raw
+		}},
+		{name: "receipt with a service error, nothing stored", code: 1, state: "uncertain", want: "does not confirm", answer: func(f *manualFixture, req api.SecretRequest, _ api.SecretSetResult) (int, []byte) {
+			raw, _ := json.Marshal(api.SecretSetResult{OK: true, ServicesError: "services could not be read", Cloudflare: &api.CloudflareReceipt{Revision: 2, AttemptID: req.Cloudflare.AttemptID, TokenID: f.id}})
+			return 200, raw
+		}},
 		{name: "receipt without a commit", code: 1, state: "uncertain", want: "does not confirm", answer: func(_ *manualFixture, req api.SecretRequest, _ api.SecretSetResult) (int, []byte) {
 			raw, _ := json.Marshal(api.SecretSetResult{OK: true, Cloudflare: &api.CloudflareReceipt{Revision: 1, AttemptID: req.Cloudflare.AttemptID, TokenID: "tok-other"}})
 			return 200, raw
@@ -430,6 +447,27 @@ func TestCloudflareUseManualRecovery(t *testing.T) {
 		})
 	}
 
+	t.Run("an echo of the token is redacted in every escaped form", func(t *testing.T) {
+		for _, echo := range []string{"alpha_bravo", `alpha\u005fbravo`, `alpha\u005Fbravo`, `alpha\x5fbravo`, `\u0061lpha_brav\u006f`} {
+			for _, args := range [][]string{nil, {"--json"}} {
+				f := newManualFixture(t, "alpha_bravo")
+				f.agent.installHook = func(api.SecretRequest, []byte) (int, []byte) {
+					return fail(400, "bad_request", "invalid value "+echo+" of test-admin-token-shop-prod")
+				}
+				code, out, errs := f.run("use-manual", append(args, "--confirm", "shop/prod")...)
+				if text := out + errs; code != 1 || strings.Contains(text, "lpha") || strings.Contains(text, "brav") || !strings.Contains(errs, "invalid value [redacted] of [redacted]") {
+					t.Errorf("%s %v: exit %d: %s", echo, args, code, text)
+				}
+			}
+		}
+		// A supplied token holds no slash, but the other secrets can.
+		for _, echo := range []string{"alpha/bravo", `alpha\/bravo`, "alpha%2Fbravo", `alpha\u002fbravo`} {
+			if got := redactCloudflareText("invalid value "+echo, "", "alpha/bravo"); got != "invalid value [redacted]" {
+				t.Errorf("%s: %s", echo, got)
+			}
+		}
+	})
+
 	t.Run("held plan must be this decision", func(t *testing.T) {
 		for name, spoil := range map[string]func(p *api.SecretPlan){
 			"name":      func(p *api.SecretPlan) { p.Name = "OTHER_TOKEN" },
@@ -442,10 +480,20 @@ func TestCloudflareUseManualRecovery(t *testing.T) {
 			"token": func(p *api.SecretPlan) {
 				p.Cloudflare.Current = &api.CloudflareTokenMetadata{ID: "tok-other", AccountID: "acct-shop"}
 			},
-			"no token":     func(p *api.SecretPlan) { p.Cloudflare.Current = nil },
-			"candidate":    func(p *api.SecretPlan) { p.Cloudflare.Candidate = p.Cloudflare.Current },
-			"dependencies": func(p *api.SecretPlan) { p.Cloudflare.Dependencies = nil },
-			"zones":        func(p *api.SecretPlan) { p.Cloudflare.RequiredZoneIDs = []string{"zone-other"} },
+			"only the token's ID": func(p *api.SecretPlan) {
+				p.Cloudflare.Current = &api.CloudflareTokenMetadata{ID: p.Cloudflare.Current.ID, AccountID: p.Cloudflare.Current.AccountID}
+			},
+			"token name": func(p *api.SecretPlan) {
+				renamed := *p.Cloudflare.Current
+				renamed.Name = "kedgr-other"
+				p.Cloudflare.Current = &renamed
+			},
+			"services":      func(p *api.SecretPlan) { p.Services = &[]string{"shop-prod-web"} },
+			"service error": func(p *api.SecretPlan) { p.ServicesError = "services could not be read" },
+			"no token":      func(p *api.SecretPlan) { p.Cloudflare.Current = nil },
+			"candidate":     func(p *api.SecretPlan) { p.Cloudflare.Candidate = p.Cloudflare.Current },
+			"dependencies":  func(p *api.SecretPlan) { p.Cloudflare.Dependencies = nil },
+			"zones":         func(p *api.SecretPlan) { p.Cloudflare.RequiredZoneIDs = []string{"zone-other"} },
 		} {
 			f := newManualFixture(t, manualValue)
 			f.agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
@@ -490,6 +538,210 @@ func TestCloudflareUseManualRecovery(t *testing.T) {
 		}
 		requireTexts(t, errs, "interrupted\n", "Recovery: run kedgr cloudflare status --context shop/prod")
 	})
+}
+
+// Two configurations name shop/prod at two agents. KEDGR_CONFIG selects the first and the operator gives the second.
+func TestCloudflareUseManualNamesItsConfig(t *testing.T) {
+	setup := func(t *testing.T) (first, second *manualFixture, args []string) {
+		t.Helper()
+		first = newManualFixture(t, manualValue)
+		copied := *first
+		second = &copied
+		second.agent = newFakeConnectAgent(t, "shop", "prod")
+		second.agent.credential = first.status()
+		first.agent.storeManual(api.SecretRequest{Cloudflare: &api.CloudflareSecretChange{AttemptID: strings.Repeat("3", 32)}})
+		data, err := os.ReadFile(writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": second.agent.server.URL}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		second.cfg = filepath.Join(t.TempDir(), "other config.json") // The space needs quotes in a shell.
+		if err := os.WriteFile(second.cfg, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return first, second, []string{"--config", second.cfg, "--confirm", "shop/prod"}
+	}
+	// requireConfig fails when a printed kedgr command does not name the second configuration.
+	requireConfig := func(t *testing.T, f *manualFixture, text string) {
+		t.Helper()
+		commands := strings.Count(text, "kedgr cloudflare ") + strings.Count(text, "kedgr secret ")
+		if named := strings.Count(text, ` --config "`+f.cfg+`"`); commands == 0 || named != commands {
+			t.Errorf("%d of %d commands name the configuration:\n%s", named, commands, text)
+		}
+	}
+
+	t.Run("the printed retirement reaches the same agent", func(t *testing.T) {
+		first, second, args := setup(t)
+		code, out, errs := second.run("use-manual", args...)
+		if code != 0 {
+			t.Fatalf("exit %d: %s%s", code, out, errs)
+		}
+		requireConfig(t, second, out)
+		_, command, _ := strings.Cut(out, "To retire it, run:\n  kedgr ")
+		var words []string
+		for i, part := range strings.Split(strings.TrimSpace(command), `"`) {
+			if i%2 == 1 {
+				words = append(words, part)
+			} else {
+				words = append(words, strings.Fields(part)...)
+			}
+		}
+		if code, out, errs := runCLI(words...); code != 0 {
+			t.Fatalf("%q: exit %d: %s%s", words, code, out, errs)
+		}
+		if first.status().Mode != "pending" || second.status().Mode != "manual" {
+			t.Fatalf("after the printed command the first agent is %s and the second %s", first.status().Mode, second.status().Mode)
+		}
+	})
+
+	for name, tc := range map[string]struct {
+		prepare func(f *manualFixture)
+		answer  func(f *manualFixture, req api.SecretRequest) (int, []byte)
+		code    int
+	}{
+		"held": {code: exitHeld, answer: func(f *manualFixture, req api.SecretRequest) (int, []byte) {
+			return http.StatusAccepted, f.heldReply(req, nil)
+		}},
+		"lost answer": {code: 1, answer: func(*manualFixture, api.SecretRequest) (int, []byte) { panic(http.ErrAbortHandler) }},
+		"readback failed": {code: 1, answer: func(*manualFixture, api.SecretRequest) (int, []byte) {
+			return 502, []byte(`{"code":"cloudflare_readback_failed","message":"stored, but"}`)
+		}},
+		"manual already": {code: 1, prepare: func(f *manualFixture) { f.agent.credential.Mode, f.agent.credential.Current = "manual", nil }},
+		"no credential":  {code: 1, prepare: func(f *manualFixture) { f.agent.credential.Mode, f.agent.credential.Current = "missing", nil }},
+		"detached": {code: 1, prepare: func(f *manualFixture) {
+			f.agent.storeManual(api.SecretRequest{Cloudflare: &api.CloudflareSecretChange{AttemptID: strings.Repeat("3", 32)}})
+		}},
+		"rotation unretired": {code: 1, prepare: func(f *manualFixture) {
+			older := *f.agent.credential.Current
+			older.ID = "tok-older"
+			f.agent.credential.Previous = &older
+		}},
+		"unfinished attempt": {code: 1, prepare: func(f *manualFixture) { f.saveAttempt() }},
+		"changed after the preview": {code: 1, prepare: func(f *manualFixture) {
+			reads := 0
+			f.agent.onRequest = func(_, path string) {
+				if strings.HasSuffix(path, "/cloudflare/credential") {
+					if reads++; reads == 2 {
+						f.agent.mu.Lock()
+						f.agent.credential.Revision++
+						f.agent.mu.Unlock()
+					}
+				}
+			}
+		}},
+	} {
+		for _, asJSON := range []bool{false, true} {
+			t.Run(name+map[bool]string{true: " JSON"}[asJSON], func(t *testing.T) {
+				_, f, args := setup(t)
+				if tc.prepare != nil {
+					tc.prepare(f)
+				}
+				if tc.answer != nil {
+					f.agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) { return tc.answer(f, req) }
+				}
+				if asJSON {
+					args = append(args, "--json")
+				}
+				code, out, errs := f.run("use-manual", args...)
+				if code != tc.code {
+					t.Fatalf("exit %d: %s%s", code, out, errs)
+				}
+				if asJSON {
+					var doc cloudflareConnectOutcomeJSON
+					if err := json.Unmarshal([]byte(out), &doc); err != nil {
+						t.Fatal(err)
+					}
+					out = doc.RecoveryGuidance
+				}
+				requireConfig(t, f, out+"\n"+errs)
+			})
+		}
+	}
+}
+
+func TestGivenConfigIsLiteralInEveryShell(t *testing.T) {
+	if got := givenConfig(agentclient.ChoiceValue{Value: "config.json", From: "KEDGR_CONFIG"}); got != "" {
+		t.Fatalf("a configuration the operator did not give is named: %q", got)
+	}
+	given := func(path string) string {
+		return givenConfig(agentclient.ChoiceValue{Value: path, From: "--config"})
+	}
+	for _, path := range []string{
+		"$HOME/config.json", "D:\\work\\a`xc\\config.json", `configs\$slot.json`, `a"b.json`, "%APPDATA%/config.json", "a!b.json",
+		`\\server\share\config.json`, `configs\`, "a\nb.json", "a\tb.json", "a&b.json", "a;b.json", "a*b.json", "\u201ca\u201d.json", "a\xff.json",
+	} {
+		if got, want := given(path), ` --config "<the file you gave with --config>"`; got != want {
+			t.Errorf("%q: got %s, want %s", path, got, want)
+		}
+	}
+	paths := []string{
+		"config.json", "other dir/config.json", "O'Brien/config.json", "~/config.json", `C:\Users\O'Brien\new config.json`,
+		"\u00e9t\u00e9/\u8a2d\u5b9a.json", `aZ09 _./~:-'(),+=@\x`,
+	}
+	for _, path := range paths {
+		if got, want := given(path), ` --config "`+path+`"`; got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	for _, path := range paths {
+		cmd := exec.CommandContext(t.Context(), sh)
+		cmd.Stdin = strings.NewReader(`printf '%s\n'` + given(path) + "\n")
+		out, err := cmd.CombinedOutput()
+		if err != nil || string(out) != "--config\n"+path+"\n" {
+			t.Errorf("sh reads %q as %q: %v", path, out, err)
+		}
+	}
+}
+
+// Without applied ingress the managed credential holds the only record of the account.
+func TestCloudflareUseManualNamesTheAccount(t *testing.T) {
+	const hint = "Set ingress.cloudflare.account_id to acct-shop in the manifest before the next ingress apply, because Kedgr no longer records it."
+	for _, applied := range []bool{false, true} {
+		for _, result := range []string{"stored", "held", "readback failed"} {
+			t.Run(fmt.Sprintf("applied %t, %s", applied, result), func(t *testing.T) {
+				run := func(args ...string) (string, string) {
+					f := newManualFixture(t, manualValue)
+					if !applied {
+						f.agent.credential.AppliedAccountID, f.agent.credential.Dependencies, f.agent.credential.RequiredZoneIDs = "", nil, nil
+					}
+					wantCode := 0
+					switch result {
+					case "held":
+						wantCode = exitHeld
+						f.agent.installHook = func(req api.SecretRequest, _ []byte) (int, []byte) {
+							return http.StatusAccepted, f.heldReply(req, nil)
+						}
+					case "readback failed":
+						wantCode = 1
+						f.agent.installHook = func(api.SecretRequest, []byte) (int, []byte) {
+							return http.StatusBadGateway, []byte(`{"code":"cloudflare_readback_failed","message":"stored, but"}`)
+						}
+					}
+					code, out, errs := f.run("use-manual", append(args, "--confirm", "shop/prod")...)
+					if code != wantCode {
+						t.Fatalf("exit %d: %s%s", code, out, errs)
+					}
+					return out, errs
+				}
+				want := map[bool]int{false: 1}[applied]
+				out, _ := run()
+				if got := strings.Count(out, hint); got != 2*want {
+					t.Errorf("the text names the account %d times, want %d: %s", got, 2*want, out)
+				}
+				out, preview := run("--json")
+				var doc cloudflareConnectOutcomeJSON
+				if err := json.Unmarshal([]byte(out), &doc); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Count(preview, hint) != want || strings.Count(doc.RecoveryGuidance, hint) != want {
+					t.Errorf("want the account named %d times in the preview and in the document:\n%s\n%s", want, preview, doc.RecoveryGuidance)
+				}
+			})
+		}
+	}
 }
 
 func TestCloudflareManualPendingRetirement(t *testing.T) {

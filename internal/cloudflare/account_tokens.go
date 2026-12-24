@@ -369,7 +369,12 @@ func (c *Client) CheckManualCredential(ctx context.Context, reads CredentialRead
 
 	var res rawCloudflareResult
 	if err := c.verifyTokenResult(callCtx, reads.AccountID, &res); err != nil {
-		return classifyAPIError(err)
+		err = classifyAPIError(err)
+		if Refused(err) && !errors.Is(err, ErrAuthRejected) && !errors.Is(err, ErrPermissionRefused) && !errors.Is(err, ErrInvalidProviderData) {
+			// Cloudflare answers a malformed token, which a person can mistype, with HTTP 400.
+			return fmt.Errorf("%w: %w", ErrAuthRejected, err)
+		}
+		return err
 	}
 	fields, err := decodeStrictObject(res.raw)
 	if err != nil {

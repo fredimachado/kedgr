@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -87,7 +88,7 @@ func runCloudflareManual(args []string, out, errout io.Writer) (code int) {
 			return 1
 		}
 	} else {
-		writeCloudflareManualOutcomeText(out, plan, outcome)
+		writeCloudflareManualOutcomeText(out, target, outcome)
 	}
 	if err != nil {
 		fmt.Fprintln(errout, terminalSafe(err.Error()))
@@ -111,6 +112,10 @@ func replaceCloudflareWithManual(ctx context.Context, target cloudflareTarget, f
 	plan := baseRotatePlan(target)
 	plan.Action = cloudflareManualAction
 	ref := target.agent.Project + "/" + target.agent.Env
+	config := givenConfig(target.selection.location)
+	selected := " --context " + ref + config
+	retire := cloudflareManualRetireCommand(target)
+	ordinary := " --project " + target.agent.Project + " -e " + target.agent.Env + config
 	installed := cloudflareOutcome{Installed: true}
 	if f.confirm != "" && f.confirm != ref {
 		return plan, fail("refused", "", cloudflareOutcome{Installed: target.status.Current != nil}), fmt.Errorf("--confirm does not match selected target %s", ref)
@@ -120,17 +125,21 @@ func replaceCloudflareWithManual(ctx context.Context, target cloudflareTarget, f
 	switch {
 	case before.Mode == "manual":
 		return plan, fail("refused", "", cloudflareOutcome{}),
-			fmt.Errorf("%s already uses a manual Cloudflare token: replace it with kedgr secret set %s", ref, before.SecretName)
+			fmt.Errorf("%s already uses a manual Cloudflare token: replace it with kedgr secret set %s%s", ref, before.SecretName, ordinary)
 	case before.Mode == "missing":
+		store := "with kedgr secret set " + before.SecretName
+		if before.SecretName == "" {
+			store = "under the name in ingress.cloudflare.api_token_secret with kedgr secret set"
+		}
 		return plan, fail("refused", "", cloudflareOutcome{}),
-			fmt.Errorf("%s has no managed Cloudflare credential to replace: store a manual token with kedgr secret set", ref)
+			fmt.Errorf("%s has no managed Cloudflare credential to replace: store a manual token %s%s", ref, store, ordinary)
 	case before.Mode == "pending":
-		return plan, fail("retirement_pending", "run kedgr cloudflare disconnect --context "+ref+" --resume", cloudflareOutcome{RetirementPending: true}),
+		return plan, fail("retirement_pending", "run "+retire, cloudflareOutcome{RetirementPending: true}),
 			errors.New("the managed Cloudflare credential is already detached and awaits retirement")
 	case before.Mode != "managed":
 		return plan, fail("failed", "", cloudflareOutcome{}), errors.New("unsupported Cloudflare credential mode")
 	case before.Previous != nil:
-		return plan, fail("retirement_pending", "run kedgr cloudflare rotate --context "+ref+" --resume", cloudflareOutcome{Installed: true, RetirementPending: true}),
+		return plan, fail("retirement_pending", "run kedgr cloudflare rotate"+selected+" --resume", cloudflareOutcome{Installed: true, RetirementPending: true}),
 			errors.New("a previous Cloudflare credential retirement is pending; finish it before using a manual token")
 	case before.Current == nil || before.SecretName == "":
 		return plan, fail("failed", "", cloudflareOutcome{}), errors.New("agent reported managed Cloudflare credential without current metadata")
@@ -148,7 +157,7 @@ func replaceCloudflareWithManual(ctx context.Context, target cloudflareTarget, f
 		return plan, fail("failed", "", installed), err
 	}
 	if len(attempts) > 0 {
-		return plan, fail("unfinished_attempt", "run "+attemptResumeCommand(attempts[0], ref), installed),
+		return plan, fail("unfinished_attempt", "run "+attemptResumeCommand(attempts[0], ref+config), installed),
 			errors.New("an unfinished Cloudflare credential attempt exists for this environment; finish it first")
 	}
 
@@ -163,7 +172,7 @@ func replaceCloudflareWithManual(ctx context.Context, target cloudflareTarget, f
 	if f.asJSON {
 		screen = errout
 	}
-	printCloudflareManualPreview(screen, ref, before)
+	printCloudflareManualPreview(screen, ref, retire, before)
 
 	read, interactive := hiddenInput()
 	if f.confirm == "" {
@@ -224,7 +233,7 @@ func replaceCloudflareWithManual(ctx context.Context, target cloudflareTarget, f
 		!sameSortedStrings(fresh.Dependencies, before.Dependencies) || !sameSortedStrings(fresh.RequiredZoneIDs, before.RequiredZoneIDs) ||
 		fresh.AccessOutstanding != before.AccessOutstanding {
 		return plan, fail("refused", "", cloudflareOutcome{Installed: fresh.Current != nil}),
-			errors.New("environment credential state or requirements changed after the preview; review and run kedgr cloudflare use-manual again")
+			fmt.Errorf("environment credential state or requirements changed after the preview; review and run kedgr cloudflare use-manual%s again", selected)
 	}
 	if outcome, err := refusePendingBeforeManual(ctx, agentHTTP, target, ref, secrets); err != nil {
 		return plan, outcome, err
@@ -242,10 +251,15 @@ func replaceCloudflareWithManual(ctx context.Context, target cloudflareTarget, f
 	if err != nil {
 		return plan, fail("failed", "", installed), errors.New("encode Cloudflare replacement request")
 	}
-	retire := "kedgr cloudflare disconnect --context " + ref + " --resume"
+	remaining := cloudflareManualLimit
+	unconfirmed := "run kedgr cloudflare status" + selected + " and check that ingress still works before " + retire
+	if hint := cloudflareManualAccountHint(before); hint != "" {
+		remaining += " " + hint
+		unconfirmed += ". " + hint
+	}
 	done := cloudflareOutcome{
 		State: "manual", Action: cloudflareManualAction, Installed: true, Confirmed: true, RetirementPending: true,
-		Recovery: "run " + retire + " to retire the previous managed token at Cloudflare. " + cloudflareManualLimit,
+		Recovery: "run " + retire + " to retire the previous managed token at Cloudflare. " + remaining,
 	}
 
 	res, sendErr := askAgent(ctx, agentHTTP, agentURL(target.agent.Base, target.agent.Prefix, "secrets"), target.agent.Token, http.MethodPost, payload)
@@ -261,11 +275,11 @@ func replaceCloudflareWithManual(ctx context.Context, target cloudflareTarget, f
 			if held, ok := decodeCloudflareManualHeld(res.Data, before, attemptID, secrets); ok {
 				return plan, cloudflareOutcome{
 					State: "held", Action: cloudflareManualAction, Installed: true, ApprovalID: held.ID,
-					Recovery: fmt.Sprintf("approve %s, check kedgr cloudflare status --context %s, then run %s to retire the previous managed token. %s", held.ID, ref, retire, cloudflareManualLimit),
+					Recovery: fmt.Sprintf("approve %s, check kedgr cloudflare status%s, then run %s to retire the previous managed token. %s", held.ID, selected, retire, remaining),
 				}, nil
 			}
 		case refusal.Code == "cloudflare_readback_failed":
-			return plan, fail("verification_failed", "run kedgr cloudflare status --context "+ref+" and check that ingress still works before "+retire, cloudflareOutcome{Installed: true, RetirementPending: true}),
+			return plan, fail("verification_failed", unconfirmed, cloudflareOutcome{Installed: true, RetirementPending: true}),
 				errors.New("the agent stored the supplied Cloudflare token but could not confirm it")
 		case definiteCloudflareManualRefusal(res.Status, refusal.Code):
 			err := errors.New(redactCloudflareText(agentclient.Message(res.Status, res.Data), secrets...))
@@ -283,7 +297,7 @@ func replaceCloudflareWithManual(ctx context.Context, target cloudflareTarget, f
 		return plan, done, nil
 	}
 	return plan, fail("uncertain",
-			"run kedgr cloudflare status --context "+ref+": Management detached_awaiting_retirement means the token was stored, a pending approval means it waits, and managed means nothing changed",
+			"run kedgr cloudflare status"+selected+": Management detached_awaiting_retirement means the token was stored, a pending approval means it waits, and managed means nothing changed",
 			installed),
 		errors.New("the agent's answer was lost or invalid, and its status does not confirm the replacement")
 }
@@ -328,16 +342,21 @@ func decodeCloudflareManualHeld(data []byte, before api.CloudflareCredentialStat
 	if strictjson.Unmarshal(data, &held) != nil || !validSafeApprovalID(held.ID, secrets) || held.Expires.IsZero() || len(held.Plan) == 0 {
 		return api.ApprovalHeld{}, false
 	}
-	var p api.SecretPlan
-	if strictjson.Unmarshal(held.Plan, &p) != nil || p.Cloudflare == nil || p.Cloudflare.Current == nil || before.Current == nil {
-		return api.ApprovalHeld{}, false
-	}
-	cf := p.Cloudflare
-	if p.Action != "secret set" || !p.Exists || p.Name != before.SecretName || p.Registry != nil ||
-		cf.Action != cloudflareManualAction || cf.ExpectedRevision != before.Revision || cf.AttemptID != attemptID ||
-		cf.AccountID != before.Current.AccountID || cf.Current.ID != before.Current.ID || cf.Current.AccountID != before.Current.AccountID ||
-		cf.Previous != nil || cf.Candidate != nil || cf.PolicyDiff != nil || cf.ExpiresAt != nil || cf.RetireID != "" || cf.MarkRetired != nil ||
-		!sameSortedStrings(cf.Dependencies, before.Dependencies) || !sameSortedStrings(cf.RequiredZoneIDs, before.RequiredZoneIDs) {
+	var plan api.SecretPlan
+	if strictjson.Unmarshal(held.Plan, &plan) != nil || !reflect.DeepEqual(plan, api.SecretPlan{
+		Action: "secret set",
+		Exists: true,
+		Name:   before.SecretName,
+		Cloudflare: &api.CloudflareSecretPlan{
+			Action:           cloudflareManualAction,
+			ExpectedRevision: before.Revision,
+			AccountID:        before.Current.AccountID,
+			AttemptID:        attemptID,
+			Current:          before.Current,
+			Dependencies:     before.Dependencies,
+			RequiredZoneIDs:  before.RequiredZoneIDs,
+		},
+	}) {
 		return api.ApprovalHeld{}, false
 	}
 	return held, true
@@ -345,9 +364,10 @@ func decodeCloudflareManualHeld(data []byte, before api.CloudflareCredentialStat
 
 func validCloudflareManualReceipt(data []byte, before api.CloudflareCredentialStatus, attemptID string) bool {
 	var res api.SecretSetResult
-	return strictjson.Unmarshal(data, &res) == nil && res.OK && res.Registry == "" && res.Services == nil &&
-		res.Cloudflare != nil && before.Current != nil && len(res.Cloudflare.Checks) == 0 &&
-		res.Cloudflare.Revision == before.Revision+1 && res.Cloudflare.AttemptID == attemptID && res.Cloudflare.TokenID == before.Current.ID
+	return strictjson.Unmarshal(data, &res) == nil && reflect.DeepEqual(res, api.SecretSetResult{
+		OK:         true,
+		Cloudflare: &api.CloudflareReceipt{Revision: before.Revision + 1, AttemptID: attemptID, TokenID: before.Current.ID},
+	})
 }
 
 // statusConfirmsManualReplacement reports whether after shows exactly the change this attempt asked for.
@@ -357,7 +377,20 @@ func statusConfirmsManualReplacement(before, after api.CloudflareCredentialStatu
 		after.Previous != nil && before.Current != nil && after.Previous.ID == before.Current.ID
 }
 
-func printCloudflareManualPreview(out io.Writer, ref string, st api.CloudflareCredentialStatus) {
+func cloudflareManualRetireCommand(target cloudflareTarget) string {
+	return "kedgr cloudflare disconnect --context " + target.agent.Project + "/" + target.agent.Env + givenConfig(target.selection.location) + " --resume"
+}
+
+// cloudflareManualAccountHint says what the next ingress apply needs when nothing is applied: the managed credential
+// is then the only record of the account, and the replacement ends it.
+func cloudflareManualAccountHint(before api.CloudflareCredentialStatus) string {
+	if before.AppliedAccountID != "" || before.Current == nil {
+		return ""
+	}
+	return "Set ingress.cloudflare.account_id to " + before.Current.AccountID + " in the manifest before the next ingress apply, because Kedgr no longer records it."
+}
+
+func printCloudflareManualPreview(out io.Writer, ref, retire string, st api.CloudflareCredentialStatus) {
 	fmt.Fprintf(out, "Replace the managed Cloudflare credential of %s with a token you supply:\n", ref)
 	fmt.Fprintf(out, "  Account:      %s\n", terminalSafe(st.Current.AccountID))
 	fmt.Fprintf(out, "  Secret:       %s\n", terminalSafe(st.SecretName))
@@ -372,17 +405,23 @@ func printCloudflareManualPreview(out io.Writer, ref string, st api.CloudflareCr
 	fmt.Fprintf(out, "  Token needs:  %s\n", needs)
 	fmt.Fprintln(out, "  Limit:        "+cloudflareManualLimit)
 	fmt.Fprintf(out, "  Afterwards:   %s is an ordinary secret: secret commands can change it and apps that name it can read it.\n", terminalSafe(st.SecretName))
-	fmt.Fprintf(out, "                The managed token stays valid at Cloudflare until kedgr cloudflare disconnect --context %s --resume retires it.\n", ref)
+	fmt.Fprintf(out, "                Kedgr leaves the managed token at Cloudflare until %s retires it.\n", terminalSafe(retire))
+	if hint := cloudflareManualAccountHint(st); hint != "" {
+		fmt.Fprintf(out, "                %s\n", terminalSafe(hint))
+	}
 }
 
-func writeCloudflareManualOutcomeText(out io.Writer, plan cloudflarePlan, outcome cloudflareOutcome) {
+func writeCloudflareManualOutcomeText(out io.Writer, target cloudflareTarget, outcome cloudflareOutcome) {
 	switch outcome.State {
 	case "manual":
 		s := styleFor(out, true)
-		fmt.Fprintln(out, s.paint(toneOK, fmt.Sprintf("The agent checked the supplied token, stored it under %s and uses it from now on. Published resources were unchanged.", terminalSafe(plan.SecretName))))
+		fmt.Fprintln(out, s.paint(toneOK, fmt.Sprintf("The agent checked the supplied token, stored it under %s and uses it from now on. Published resources were unchanged.", terminalSafe(target.status.SecretName))))
 		fmt.Fprintln(out, cloudflareManualLimit)
-		fmt.Fprintln(out, "The previous managed token still exists at Cloudflare. To retire it, run:")
-		fmt.Fprintf(out, "  kedgr cloudflare disconnect --context %s/%s --resume\n", plan.Project, plan.Environment)
+		if hint := cloudflareManualAccountHint(target.status); hint != "" {
+			fmt.Fprintln(out, terminalSafe(hint))
+		}
+		fmt.Fprintln(out, "Kedgr did not delete the previous managed token at Cloudflare. To retire it, run:")
+		fmt.Fprintf(out, "  %s\n", terminalSafe(cloudflareManualRetireCommand(target)))
 	case "held":
 		fmt.Fprintf(out, "held for approval: %s\n", terminalSafe(outcome.ApprovalID))
 		fmt.Fprintln(out, "Nothing has changed yet: the managed Cloudflare credential stays in use, and the agent checks the supplied token when the request is approved.")

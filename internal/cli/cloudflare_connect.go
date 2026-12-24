@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare"
+	"kedgr/internal/redact"
 	"kedgr/internal/strictjson"
 )
 
@@ -896,18 +897,13 @@ func sameSortedStrings(a, b []string) bool {
 	return slices.Equal(ca, cb)
 }
 
+// redactCloudflareText replaces each secret in text, also where it is escaped as in JSON or Go, or encoded for a URL.
 func redactCloudflareText(text string, secrets ...string) string {
-	expanded := make([]string, 0, len(secrets)*3)
+	forms := make([][]byte, 0, len(secrets)*2)
 	for _, s := range secrets {
-		if s == "" {
-			continue
-		}
-		expanded = append(expanded, s, wireSecret(s))
-		if q := url.QueryEscape(s); q != s {
-			expanded = append(expanded, q)
-		}
+		forms = append(forms, []byte(s), []byte(url.QueryEscape(s)))
 	}
-	return safeSecretText(text, expanded...)
+	return terminalSafe(string(redact.New(forms).Replace([]byte(text), "[redacted]")))
 }
 
 func writeCloudflareConnectOutcomeJSON(out io.Writer, plan cloudflarePlan, outcome cloudflareOutcome) error {

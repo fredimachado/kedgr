@@ -226,6 +226,34 @@ func TestCloudflareManualRequest(t *testing.T) {
 		}
 	})
 
+	t.Run("only bearer token characters", func(t *testing.T) {
+		e := newManualCFEnv(t, true)
+		before := e.tuple()
+		calls := len(e.fake.Calls())
+		for name, value := range map[string]string{
+			"invalid UTF-8": suppliedToken + "\xff", "replacement character": suppliedToken + "\ufffd", "quote": suppliedToken + `\"x`,
+			"backslash": suppliedToken + `\\x`, "not ASCII": suppliedToken + "\u00e9", "comma": suppliedToken + ",x",
+			"slash": suppliedToken + `\/x`, "plus": suppliedToken + "+x", "equals sign": suppliedToken + "=",
+		} {
+			for _, dryRun := range []string{"true", "false"} {
+				body := `{"name":"CF_TOKEN","value":"` + value + `","dry_run":` + dryRun + `,"cloudflare":{"action":"replace_manual","expected_revision":1,"attempt_id":"att-1"}}`
+				w := e.f.call("POST", "/secrets", apAgentAdmin, body)
+				if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "may hold only letters, digits and the characters - . _ ~\"") {
+					t.Errorf("%s, dry_run=%s: %d %s, want 400", name, dryRun, w.Code, w.Body.String())
+				}
+			}
+		}
+		if list := e.f.call("GET", "/approvals", apAdminToken, ""); strings.Contains(list.Body.String(), "replace_manual") {
+			t.Errorf("a refused value was held: %s", list.Body.String())
+		}
+		if got := e.tuple(); got != before || len(e.fake.Calls()) != calls {
+			t.Fatalf("a refused value changed %+v to %+v, or asked Cloudflare", before, got)
+		}
+		if err := CheckManualCloudflareToken("aZ09-._~", "CF_TOKEN", "att-1", api.CloudflareTokenMetadata{}, nil); err != nil {
+			t.Errorf("allowed characters: %v", err)
+		}
+	})
+
 	t.Run("each conflict names its condition", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
@@ -371,6 +399,11 @@ func TestCloudflareManualReplacementChecks(t *testing.T) {
 				e.fake.SetFault(cftest.OAuthFault{Operation: "tokens_verify", Phase: "before", Mode: "status", Status: http.StatusUnauthorized})
 			}
 		}},
+		{name: "malformed token", status: 400, code: "cloudflare_token_rejected", want: "rejected", prepare: func(e *manualCFEnv) {
+			for range 2 {
+				e.fake.SetFault(cftest.OAuthFault{Operation: "tokens_verify", Phase: "before", Mode: "status", Status: http.StatusBadRequest})
+			}
+		}},
 		{name: "retiring token", retiring: true, status: 400, code: "cloudflare_token_retiring", want: "create a separate token"},
 		{name: "retiring bytes under another ID", retiring: true, status: 400, code: "cloudflare_token_retiring", want: "create a separate token", prepare: func(e *manualCFEnv) {
 			e.seedSupplied(cftest.TunnelWriteGroupID, cftest.AccessOrganizationsWriteGroupID, cftest.AccessAccountWriteGroupID)
@@ -423,6 +456,16 @@ func TestCloudflareManualReplacementChecks(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("an install keeps its answer to HTTP 400", func(t *testing.T) {
+		e := newCFTestEnv(t, false)
+		issued, meta := e.issueChild("kedgr-managed-1", e.policy, nil)
+		for range 2 {
+			e.fake.SetFault(cftest.OAuthFault{Operation: "tokens_verify", Phase: "before", Mode: "status", Status: http.StatusBadRequest})
+		}
+		requireRefusal(t, e.f.call("POST", "/secrets", apAdminToken, e.installBody("CF_TOKEN", issued.Value, 0, "att-install", meta, false)),
+			http.StatusServiceUnavailable, "cloudflare_unavailable", "could not verify")
+	})
 
 	// The triggers damage the committed row, which only a readback after the commit can see.
 	for name, damage := range map[string]string{

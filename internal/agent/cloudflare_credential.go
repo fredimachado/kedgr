@@ -8,10 +8,10 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"kedgr/internal/api"
@@ -557,13 +557,17 @@ func (rt *routeRuntime) handleCloudflareDetach(
 	})
 }
 
-// CheckManualCloudflareToken refuses a supplied token that cannot be sent as a
-// bearer token, or that repeats what a plan, an audit entry or a status shows
-// of the replacement. Its errors are fixed texts that never hold the value.
+// manualTokenSyntax allows only the characters that neither JSON nor a URL
+// needs to escape. A peer can still escape them, so redaction must not rely on
+// it. Cloudflare's own tokens hold letters, digits and underscores.
+var manualTokenSyntax = regexp.MustCompile(`^[A-Za-z0-9._~-]+$`)
+
+// CheckManualCloudflareToken refuses a supplied token that holds any other
+// character, or that repeats what a plan, an audit entry or a status shows of
+// the replacement. Its errors are fixed texts that never hold the value.
 func CheckManualCloudflareToken(value, secretName, attemptID string, current api.CloudflareTokenMetadata, requiredZones []string) error {
-	if value == "" || len(value) > api.MaxSecretValue || !utf8.ValidString(value) ||
-		strings.ContainsFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
-		return errors.New("the supplied Cloudflare token must be one line without spaces or control characters")
+	if len(value) > api.MaxSecretValue || !manualTokenSyntax.MatchString(value) {
+		return errors.New("the supplied Cloudflare token may hold only letters, digits and the characters - . _ ~")
 	}
 	if cloudflareInstallOverlapsSecret(value, secretName, attemptID, current) ||
 		slices.ContainsFunc(requiredZones, func(z string) bool { return strings.Contains(z, value) || strings.Contains(value, z) }) {
