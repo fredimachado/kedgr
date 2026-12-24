@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"kedgr/internal/fsretry"
@@ -111,14 +112,22 @@ func ValidTokenEnv(s string) bool { return tokenEnvName.MatchString(s) }
 func ValidHostLabel(s string) bool { return hostLabel.MatchString(s) }
 
 // writeFileAtomic replaces path with data: a temporary file in the same directory, then a rename. A new file is private, 0600;
-// an existing one keeps its mode.
+// an existing one keeps its mode. A symlink is resolved first so the rename writes the target and never replaces the link.
+// The directory comes from filepath.Split so ".." is not cleaned before the system opens the path.
 func writeFileAtomic(path string, data []byte) error {
+	path, err := resolveAtomicPath(path)
+	if err != nil {
+		return err
+	}
 	mode := fs.FileMode(0o600)
 	if st, err := os.Stat(path); err == nil {
 		mode = st.Mode().Perm()
 	}
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	dir, base := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	tmp, err := os.CreateTemp(dir, "."+base+".*")
 	if err != nil {
 		return err
 	}
@@ -144,4 +153,59 @@ func writeFileAtomic(path string, data []byte) error {
 	}
 	ok = true
 	return nil
+}
+
+// resolveAtomicPath follows path while its last element is a symlink. It never cleans or resolves the directories in
+// front of it: the system does that when it opens the path, the same way as when the file is read.
+func resolveAtomicPath(path string) (string, error) {
+	const maxLinks = 40
+	for range maxLinks {
+		info, err := os.Lstat(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return path, nil
+		case err != nil:
+			return "", err
+		case info.Mode()&fs.ModeSymlink == 0:
+			return path, nil
+		}
+		link, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(link) {
+			path = link
+			continue
+		}
+		if runtime.GOOS == "windows" && link != "" && (link[0] == '\\' || link[0] == '/') {
+			// \x\y is rooted on the drive of the link path; filepath.IsAbs is false for those.
+			path = filepath.VolumeName(path) + link
+			continue
+		}
+		dir, _ := filepath.Split(path) // keeps its separator; Split does not clean
+		if runtime.GOOS == "windows" && linkHasDotDot(link) {
+			// Windows removes ".." as text when it opens a path, so match that before following links.
+			eval := dir
+			if eval == "" {
+				eval = "."
+			}
+			eval = filepath.Clean(eval)
+			resolved, err := filepath.EvalSymlinks(eval)
+			if err != nil {
+				return "", err
+			}
+			dir = resolved + string(os.PathSeparator)
+		}
+		path = dir + link
+	}
+	return "", fmt.Errorf("%s has too many links", path)
+}
+
+func linkHasDotDot(link string) bool {
+	for _, e := range strings.Split(filepath.ToSlash(link), "/") {
+		if e == ".." {
+			return true
+		}
+	}
+	return false
 }

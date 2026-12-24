@@ -2,8 +2,10 @@ package agentclient
 
 import (
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -161,6 +163,495 @@ func TestReadConfigOfAMissingFileIsEmpty(t *testing.T) {
 	c, err := ReadConfig(filepath.Join(t.TempDir(), "missing.json"))
 	if err != nil || len(c.Projects) != 0 {
 		t.Fatalf("ReadConfig of a missing file: %+v %v", c, err)
+	}
+}
+
+// symlinkOrSkip creates a symlink; on Windows it skips when creating one is not permitted.
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks need developer mode on Windows")
+		}
+		t.Fatal(err)
+	}
+}
+
+func shopConfig() Config {
+	return Config{Projects: map[string]Project{"shop": {Environments: map[string]Environment{
+		"prod": {URL: "http://10.0.0.5:7710", TokenEnv: "SHOP_TOKEN"},
+	}}}}
+}
+
+func TestWriteConfigFollowsASymlink(t *testing.T) {
+	root := t.TempDir()
+	other := filepath.Join(root, "managed")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(other, "config.json")
+	if err := os.WriteFile(target, []byte(`{"projects":{}}`+"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "config.json")
+	symlinkOrSkip(t, target, link)
+	next := shopConfig()
+	if err := WriteConfig(link, next); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		t.Fatalf("link after write: mode=%v err=%v", info, err)
+	}
+	if got, err := os.Readlink(link); err != nil || got != target {
+		t.Fatalf("Readlink = %q, %v; want %q", got, err, target)
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fileModeIs(st, 0o640) {
+		t.Errorf("target mode = %v, want 0640", st.Mode())
+	}
+	got, err := ReadConfig(link)
+	if err != nil || got.Projects["shop"].Environments["prod"] != next.Projects["shop"].Environments["prod"] {
+		t.Fatalf("read through link: %+v %v", got, err)
+	}
+}
+
+func TestWriteConfigFollowsADanglingSymlink(t *testing.T) {
+	root := t.TempDir()
+	other := filepath.Join(root, "managed")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(other, "config.json")
+	link := filepath.Join(root, "config.json")
+	symlinkOrSkip(t, target, link)
+	c := shopConfig()
+	if err := WriteConfig(link, c); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		t.Fatalf("link after write: mode=%v err=%v", info, err)
+	}
+	got, err := ReadConfig(target)
+	if err != nil || got.Projects["shop"].Environments["prod"] != c.Projects["shop"].Environments["prod"] {
+		t.Fatalf("target: %+v %v", got, err)
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fileModeIs(st, 0o600) {
+		t.Errorf("new target mode = %v, want 0600", st.Mode())
+	}
+}
+
+func TestWriteConfigRefusesADanglingSymlinkWhoseDirectoryIsMissing(t *testing.T) {
+	root := t.TempDir()
+	missingDir := filepath.Join(root, "nosuch")
+	target := filepath.Join(missingDir, "config.json")
+	link := filepath.Join(root, "config.json")
+	symlinkOrSkip(t, target, link)
+	if err := WriteConfig(link, shopConfig()); err == nil {
+		t.Fatal("WriteConfig succeeded")
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		t.Fatalf("link after write: mode=%v err=%v", info, err)
+	}
+	if _, err := os.Lstat(missingDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing directory path exists after write: %v", err)
+	}
+	if _, err := os.Stat(target); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("target exists after write: %v", err)
+	}
+}
+
+func TestWriteConfigFollowsAChainOfSymlinks(t *testing.T) {
+	root := t.TempDir()
+	other := filepath.Join(root, "managed")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(other, "config.json")
+	if err := os.WriteFile(target, []byte(`{"projects":{}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mid := filepath.Join(root, "mid.json")
+	link := filepath.Join(root, "config.json")
+	symlinkOrSkip(t, target, mid)
+	symlinkOrSkip(t, mid, link)
+	c := shopConfig()
+	if err := WriteConfig(link, c); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{link, mid} {
+		if info, err := os.Lstat(path); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+			t.Fatalf("%s after write: mode=%v err=%v", path, info, err)
+		}
+	}
+	got, err := ReadConfig(target)
+	if err != nil || got.Projects["shop"].Environments["prod"] != c.Projects["shop"].Environments["prod"] {
+		t.Fatalf("target: %+v %v", got, err)
+	}
+}
+
+func TestWriteConfigFollowsARelativeSymlink(t *testing.T) {
+	root := t.TempDir()
+	other := filepath.Join(root, "managed")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(other, "config.json")
+	if err := os.WriteFile(target, []byte(`{"projects":{}}`+"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "config.json")
+	symlinkOrSkip(t, filepath.Join("managed", "config.json"), link)
+	c := shopConfig()
+	if err := WriteConfig(link, c); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		t.Fatalf("link after write: mode=%v err=%v", info, err)
+	}
+	got, err := ReadConfig(target)
+	if err != nil || got.Projects["shop"].Environments["prod"] != c.Projects["shop"].Environments["prod"] {
+		t.Fatalf("target: %+v %v", got, err)
+	}
+}
+
+// writeMarkerConfig writes a one-project config used to tell which file ReadConfig opened.
+func writeMarkerConfig(t *testing.T, path, project string) {
+	t.Helper()
+	c := Config{Projects: map[string]Project{project: {Environments: map[string]Environment{
+		"dev": {URL: "http://10.0.0.5:7710", TokenEnv: "TOK"},
+	}}}}
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// dotDotTree builds root/deep/actual and a portal symlink when portalTarget is set.
+func dotDotTree(t *testing.T, portalTarget string) (root, deep string) {
+	t.Helper()
+	root = t.TempDir()
+	deep = filepath.Join(root, "deep")
+	if err := os.MkdirAll(filepath.Join(deep, "actual"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if portalTarget != "" {
+		symlinkOrSkip(t, portalTarget, filepath.Join(root, "portal"))
+	}
+	return root, deep
+}
+
+func TestWriteConfigMatchesWhatReadConfigOpens(t *testing.T) {
+	// WriteConfig(path) replaces exactly the file ReadConfig(path) opens; every other candidate is unchanged.
+	sep := string(os.PathSeparator)
+	for _, tc := range []struct {
+		name string
+		abs  bool
+		kind string // caller | linkText | belowLinkedDir | callerAndLinkText
+	}{
+		{"caller/relative", false, "caller"},
+		{"caller/absolute", true, "caller"},
+		{"linkText/relative", false, "linkText"},
+		{"linkText/absolute", true, "linkText"},
+		{"belowLinkedDir/relative", false, "belowLinkedDir"},
+		{"belowLinkedDir/absolute", true, "belowLinkedDir"},
+		{"callerAndLinkText/relative", false, "callerAndLinkText"},
+		{"callerAndLinkText/absolute", true, "callerAndLinkText"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, deep := dotDotTree(t, filepath.Join("deep", "actual"))
+			portal := filepath.Join(root, "portal")
+			deepManaged := filepath.Join(deep, "managed.json")
+			rootManaged := filepath.Join(root, "managed.json")
+			deepConfig := filepath.Join(deep, "config.json")
+			rootConfig := filepath.Join(root, "config.json")
+			writeMarkerConfig(t, deepManaged, "deepman")
+			writeMarkerConfig(t, rootManaged, "rootman")
+			writeMarkerConfig(t, deepConfig, "deepcfg")
+			writeMarkerConfig(t, rootConfig, "rootcfg")
+
+			var path string
+			candidates := []string{deepManaged, rootManaged, deepConfig, rootConfig}
+			switch tc.kind {
+			case "caller":
+				path = "portal" + sep + ".." + sep + "config.json"
+			case "linkText":
+				target := "portal" + sep + ".." + sep + "managed.json"
+				if tc.abs {
+					target = portal + sep + ".." + sep + "managed.json"
+				}
+				if err := os.Remove(rootConfig); err != nil {
+					t.Fatal(err)
+				}
+				symlinkOrSkip(t, target, rootConfig)
+				if stored, err := os.Readlink(rootConfig); err != nil {
+					t.Fatal(err)
+				} else if tc.abs && !strings.Contains(filepath.ToSlash(stored), "portal/..") {
+					t.Skip("OS stored a cleaned symlink target; unclean absolute link text is unavailable")
+				}
+				path = rootConfig
+				candidates = []string{deepManaged, rootManaged, deepConfig}
+			case "belowLinkedDir":
+				if err := os.Remove(deepConfig); err != nil {
+					t.Fatal(err)
+				}
+				writeMarkerConfig(t, deepConfig, "deepcfg")
+				link := filepath.Join(portal, "link.json")
+				symlinkOrSkip(t, ".."+sep+"config.json", link)
+				path = link
+				candidates = []string{deepManaged, rootManaged, deepConfig, rootConfig}
+			case "callerAndLinkText":
+				// Caller path cleans portal\.. as text to root\config.json; EvalSymlinks(dir) would follow portal to deep.
+				if err := os.Remove(rootConfig); err != nil {
+					t.Fatal(err)
+				}
+				symlinkOrSkip(t, "portal"+sep+".."+sep+"managed.json", rootConfig)
+				path = "portal" + sep + ".." + sep + "config.json"
+				candidates = []string{deepManaged, rootManaged, deepConfig}
+			}
+			if tc.abs && tc.kind != "linkText" {
+				if tc.kind == "caller" || tc.kind == "callerAndLinkText" {
+					path = root + sep + path
+				} else {
+					path = filepath.Join(portal, "link.json")
+				}
+			}
+			if !tc.abs && (tc.kind == "caller" || tc.kind == "callerAndLinkText") {
+				t.Chdir(root)
+			}
+			if !tc.abs && tc.kind == "belowLinkedDir" {
+				t.Chdir(root)
+				path = "portal" + sep + "link.json"
+			}
+
+			opened, err := ReadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var openedProject string
+			for name := range opened.Projects {
+				openedProject = name
+			}
+			if openedProject == "" {
+				t.Fatalf("ReadConfig(%q) opened an empty config", path)
+			}
+			before := map[string][]byte{}
+			for _, c := range candidates {
+				body, err := os.ReadFile(c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before[c] = body
+			}
+			next := shopConfig()
+			if err := WriteConfig(path, next); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ReadConfig(path)
+			if err != nil || got.Projects["shop"].Environments["prod"] != next.Projects["shop"].Environments["prod"] {
+				t.Fatalf("ReadConfig after write: %+v %v", got, err)
+			}
+			matched := false
+			for _, c := range candidates {
+				body, err := os.ReadFile(c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				marker, err := ParseConfig(before[c])
+				if err != nil {
+					t.Fatal(err)
+				}
+				var markerProject string
+				for name := range marker.Projects {
+					markerProject = name
+				}
+				if markerProject == openedProject {
+					matched = true
+					after, err := ParseConfig(body)
+					if err != nil || after.Projects["shop"].Environments["prod"] != next.Projects["shop"].Environments["prod"] {
+						t.Fatalf("opened file %s after write: %+v %v", c, after, err)
+					}
+					continue
+				}
+				if string(body) != string(before[c]) {
+					t.Fatalf("unrelated file %s changed", c)
+				}
+			}
+			if !matched {
+				t.Fatalf("could not match opened project %q", openedProject)
+			}
+			for _, dir := range []string{root, deep} {
+				entries, err := os.ReadDir(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, e := range entries {
+					if strings.HasPrefix(e.Name(), ".") && strings.Contains(e.Name(), ".json.") {
+						t.Fatalf("temporary file left in %s: %s", dir, e.Name())
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestWriteConfigUnderADirectoryJunction(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("directory junctions are a Windows feature")
+	}
+	for _, tc := range []struct {
+		name string
+		link string // empty: plain config.json; else symlink target text
+	}{
+		{"plain", ""},
+		{"link", "managed.json"},
+		{"link with ..", `..\other\x.json`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			// Target one level deeper so .. from the junction and from the real dir are different places.
+			realDir := filepath.Join(root, "nest", "real")
+			if err := os.MkdirAll(realDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			managed := filepath.Join(realDir, "managed.json")
+			if err := os.WriteFile(managed, []byte(`{"projects":{}}`+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			viaClean := filepath.Join(root, "other", "x.json")
+			viaFollow := filepath.Join(root, "nest", "other", "x.json")
+			if err := os.MkdirAll(filepath.Dir(viaClean), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(viaFollow), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeMarkerConfig(t, viaClean, "viaclean")
+			writeMarkerConfig(t, viaFollow, "viafollow")
+			junc := filepath.Join(root, "junc")
+			out, err := exec.Command("cmd", "/c", "mklink", "/J", junc, realDir).CombinedOutput()
+			if err != nil {
+				t.Fatalf("mklink /J: %v (%s)", err, out)
+			}
+			t.Cleanup(func() { _ = os.Remove(junc) })
+
+			cfg := filepath.Join(junc, "config.json")
+			if tc.link == "" {
+				if err := os.WriteFile(cfg, []byte(`{"projects":{}}`+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				symlinkOrSkip(t, tc.link, cfg)
+			}
+			beforeManaged, err := os.ReadFile(managed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeFollow, err := os.ReadFile(viaFollow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := WriteConfig(cfg, shopConfig()); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ReadConfig(cfg)
+			if err != nil || got.Projects["shop"].Environments["prod"].TokenEnv != "SHOP_TOKEN" {
+				t.Fatalf("ReadConfig: %+v %v", got, err)
+			}
+			if tc.link != `..\other\x.json` {
+				return
+			}
+			// ReadConfig opens viaClean (Windows cleans .. as text); viaFollow is the wrong resolution.
+			afterFollow, err := os.ReadFile(viaFollow)
+			if err != nil || string(afterFollow) != string(beforeFollow) {
+				t.Fatalf("viaFollow changed: %q %v", afterFollow, err)
+			}
+			afterManaged, err := os.ReadFile(managed)
+			if err != nil || string(afterManaged) != string(beforeManaged) {
+				t.Fatalf("managed changed: %q %v", afterManaged, err)
+			}
+			if info, err := os.Lstat(cfg); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+				t.Fatalf("link after write: mode=%v err=%v", info, err)
+			}
+			opened, err := ReadConfig(viaClean)
+			if err != nil || opened.Projects["shop"].Environments["prod"].TokenEnv != "SHOP_TOKEN" {
+				t.Fatalf("viaClean after write: %+v %v", opened, err)
+			}
+		})
+	}
+}
+
+func TestWriteConfigRefusesADanglingPortalDotDot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows removes .. as text before following links; dangling portal is a Unix case")
+	}
+	root, deep := dotDotTree(t, "missing")
+	t.Chdir(root)
+	path := "portal" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "config.json"
+	if err := WriteConfig(path, shopConfig()); err == nil {
+		t.Fatal("WriteConfig succeeded")
+	}
+	for dir, want := range map[string]map[string]bool{
+		root:                          {"portal": true, "deep": true},
+		deep:                          {"actual": true},
+		filepath.Join(deep, "actual"): {},
+	} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != len(want) {
+			t.Fatalf("%s entries %v, want %d names", dir, namesOf(entries), len(want))
+		}
+		for _, e := range entries {
+			if !want[e.Name()] || strings.HasPrefix(e.Name(), ".") {
+				t.Fatalf("%s has unexpected entry %q", dir, e.Name())
+			}
+		}
+	}
+}
+
+func TestWriteConfigRefusesASymlinkLoop(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, "a.json")
+	b := filepath.Join(root, "b.json")
+	symlinkOrSkip(t, b, a)
+	symlinkOrSkip(t, a, b)
+	if err := WriteConfig(a, shopConfig()); err == nil || !strings.Contains(err.Error(), "too many links") {
+		t.Fatalf("WriteConfig = %v, want too many links", err)
+	}
+	for _, path := range []string{a, b} {
+		if info, err := os.Lstat(path); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+			t.Fatalf("%s after write: mode=%v err=%v", path, info, err)
+		}
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("directory after write: %v", namesOf(entries))
 	}
 }
 
