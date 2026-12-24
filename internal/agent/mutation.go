@@ -348,7 +348,7 @@ func (rt *routeRuntime) changeSecret(call routeCall, read readRouteBody[api.Secr
 		if cred, credErr := d.Store.CloudflareCredential(ctx); credErr != nil {
 			operationError(w, credErr)
 			return
-		} else if cred.SecretName == req.Name && (cred.Current != nil || cred.Previous != nil) {
+		} else if cred.SecretName == req.Name && cred.Current != nil {
 			operationError(w, state.CloudflareSecretError{Name: req.Name})
 			return
 		}

@@ -85,7 +85,7 @@ func TestCloudflareGuideRecoveryUsesExplicitConfig(t *testing.T) {
 				}
 				command := "kedgr cloudflare connect --context shop/prod --resume"
 				if entry != "setup-implicit" {
-					command += " --config " + shellWord(custom)
+					command += " --config " + shellDoubleQuote(custom)
 				}
 				seen := 0
 				for _, line := range strings.Split(out+errs, "\n") {
@@ -101,7 +101,7 @@ func TestCloudflareGuideRecoveryUsesExplicitConfig(t *testing.T) {
 					t.Fatal("guide printed no recovery command")
 				}
 				// Follow the printed command, preserving the quoted config path as one argument.
-				words := strings.Fields(strings.ReplaceAll(command, shellWord(custom), "CONFIG_PATH"))
+				words := strings.Fields(strings.ReplaceAll(command, shellDoubleQuote(custom), "CONFIG_PATH"))
 				for i := range words {
 					if words[i] == "CONFIG_PATH" {
 						words[i] = custom

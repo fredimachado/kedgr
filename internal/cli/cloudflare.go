@@ -26,7 +26,7 @@ const (
 	cloudflareLogoutSyntax   = "kedgr cloudflare logout [--revoke] [--json]"
 	cloudflareAccountsSyntax = "kedgr cloudflare accounts [--json]"
 	cloudflareZonesSyntax    = "kedgr cloudflare zones [--account-id ID] [--json]"
-	cloudflareUsage          = "usage: " + cloudflareLoginSyntax + "\n       " + cloudflareStatusSyntax + "\n       " + cloudflareLogoutSyntax + "\n       " + cloudflareAccountsSyntax + "\n       " + cloudflareZonesSyntax + "\n       " + cloudflareConnectSyntax + "\n       " + cloudflareRotateSyntax + "\n       " + cloudflareDisconnectSyntax
+	cloudflareUsage          = "usage: " + cloudflareLoginSyntax + "\n       " + cloudflareStatusSyntax + "\n       " + cloudflareLogoutSyntax + "\n       " + cloudflareAccountsSyntax + "\n       " + cloudflareZonesSyntax + "\n       " + cloudflareConnectSyntax + "\n       " + cloudflareRotateSyntax + "\n       " + cloudflareDisconnectSyntax + "\n       " + cloudflareManualSyntax
 )
 
 type cloudflareFlags struct {
@@ -73,6 +73,7 @@ var cloudflareCommands = map[string]func([]string, io.Writer, io.Writer) int{
 	"connect":    runCloudflareConnect,
 	"rotate":     runCloudflareRotate,
 	"disconnect": runCloudflareDisconnect,
+	"use-manual": runCloudflareManual,
 }
 
 func runCloudflare(args []string, out, errout io.Writer) int {
@@ -127,6 +128,10 @@ func cloudflareFlagSet(subcommand string, f *cloudflareFlags, errout io.Writer) 
 		fset.StringVar(&f.confirm, "confirm", "", "")
 		fset.BoolVar(&f.resume, "resume", false, "")
 		fset.StringVar(&f.markRetired, "mark-retired", "", "")
+		fset.BoolVar(&f.asJSON, "json", false, "")
+	case "use-manual":
+		bindSelectionFlags(fset, &f.selection, false)
+		fset.StringVar(&f.confirm, "confirm", "", "")
 		fset.BoolVar(&f.asJSON, "json", false, "")
 	}
 	return fset

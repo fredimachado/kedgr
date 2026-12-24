@@ -45,6 +45,7 @@ type fakeConnectAgent struct {
 	installBody      []byte
 	installErr       bool
 	installHook      func(req api.SecretRequest, raw []byte) (status int, body []byte)
+	manualSecret     bool // a replace_manual was stored, so clearing Previous leaves mode manual
 	detachErr        bool
 	detachHook       func(secretName string, req api.SecretRequest, raw []byte) (status int, body []byte)
 	onRequest        func(method, path string)
@@ -60,6 +61,18 @@ func (fa *fakeConnectAgent) recordedSecretDeletes() []api.SecretRequest {
 	fa.mu.Lock()
 	defer fa.mu.Unlock()
 	return slices.Clone(fa.secretDeletes)
+}
+
+// storeManual records a replace_manual as the agent commits it and returns its receipt.
+func (fa *fakeConnectAgent) storeManual(req api.SecretRequest) api.SecretSetResult {
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
+	c := &fa.credential
+	c.Previous, c.Current, c.Checks = c.Current, nil, nil
+	c.Mode, c.ActionRequired, c.AttemptID = "pending", "retire_previous", req.Cloudflare.AttemptID
+	c.Revision++
+	fa.manualSecret = true
+	return api.SecretSetResult{OK: true, Cloudflare: &api.CloudflareReceipt{Revision: c.Revision, AttemptID: c.AttemptID, TokenID: c.Previous.ID}}
 }
 
 func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
@@ -225,6 +238,9 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 				fa.credential.ActionRequired = ""
 				if fa.credential.Current == nil {
 					fa.credential.Mode = "missing"
+					if fa.manualSecret {
+						fa.credential.Mode = "manual"
+					}
 				}
 				fa.mu.Unlock()
 				_ = json.NewEncoder(w).Encode(api.SecretSetResult{
@@ -234,6 +250,10 @@ func newFakeConnectAgent(t *testing.T, project, env string) *fakeConnectAgent {
 						TokenID:  req.Cloudflare.RetireID,
 					},
 				})
+				return
+			}
+			if req.Cloudflare != nil && req.Cloudflare.Action == "replace_manual" {
+				_ = json.NewEncoder(w).Encode(fa.storeManual(req))
 				return
 			}
 			if req.Cloudflare != nil && req.Cloudflare.Candidate != nil && req.Name != nil {

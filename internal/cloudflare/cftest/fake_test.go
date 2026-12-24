@@ -3,8 +3,10 @@ package cftest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -209,4 +211,43 @@ func verifyResult(t *testing.T, url string) map[string]any {
 		t.Fatalf("%s: HTTP %d, success %v", url, resp.StatusCode, env.Success)
 	}
 	return env.Result
+}
+
+func TestManualFakeCredentialEvidence(t *testing.T) {
+	ctx := context.Background()
+	f := New(testToken, "acct")
+	c := newClient(t, f)
+	for _, path := range []string{"/user/tokens/verify", "/accounts/acct/tokens/verify"} {
+		if result := verifyResult(t, c.BaseURL+path); result["id"] != ManualTokenID || result["status"] != "active" {
+			t.Errorf("%s: result %v, want the active token %s", path, result, ManualTokenID)
+		}
+	}
+
+	var want []cloudflare.AccountZone
+	for i := range 120 {
+		name := fmt.Sprintf("zone%03d.example", i)
+		want = append(want, cloudflare.AccountZone{AccountID: "acct", Zone: cloudflare.Zone{ID: f.AddZone(name), Name: name, Status: "active"}})
+	}
+	// AccountZones refuses a list whose owner, counts or page numbers do not add up.
+	zones, err := c.AccountZones(ctx, "acct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(zones, want) {
+		t.Fatalf("got %d zones, want the account's %d in order", len(zones), len(want))
+	}
+
+	if _, err := c.AccountZones(ctx, "other"); err == nil {
+		t.Error("another account's zones were listed")
+	}
+	if _, err := c.DNSRecords(ctx, "f0000000000000000000000000000000", "example.com"); err == nil {
+		t.Error("an unknown zone's records were listed")
+	}
+	wrong := &cloudflare.Client{BaseURL: c.BaseURL, Token: "wrong-token-value"}
+	if _, err := wrong.TokenStatus(ctx, "acct"); err == nil {
+		t.Error("a wrong bearer was verified")
+	}
+	if _, err := wrong.AccountZones(ctx, "acct"); err == nil {
+		t.Error("a wrong bearer listed zones")
+	}
 }

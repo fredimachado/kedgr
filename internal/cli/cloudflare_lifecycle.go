@@ -674,6 +674,9 @@ type pendingCloudflareApproval struct {
 }
 
 func pendingApprovalRecoveryStep(pending pendingCloudflareApproval, targetRef string) string {
+	if pending.action == cloudflareManualAction {
+		return fmt.Sprintf("approve %s, check kedgr cloudflare status --context %s, then run kedgr cloudflare disconnect --context %s --resume", pending.id, targetRef, targetRef)
+	}
 	cmd := pending.resumeCmd
 	if cmd == "" {
 		cmd = "connect"
@@ -824,11 +827,18 @@ func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironme
 		fmt.Fprintf(out, "Local auth     %s\n", formatLocalCloudflareAuth(res.localAuth))
 	}
 	fmt.Fprintf(out, "Management     %s\n", res.Management)
+	detached := ""
+	if st.Mode == "pending" {
+		detached = " (of the detached token)"
+	}
 	if st.SecretName != "" {
-		fmt.Fprintf(out, "Secret         %s\n", st.SecretName)
+		fmt.Fprintf(out, "Secret         %s%s\n", st.SecretName, detached)
 	}
 	if res.AccountID != "" {
-		fmt.Fprintf(out, "Account        %s\n", res.AccountID)
+		fmt.Fprintf(out, "Account        %s%s\n", res.AccountID, detached)
+	}
+	if st.Mode == "pending" && st.AppliedAccountID != "" {
+		fmt.Fprintf(out, "Ingress uses   account %s\n", st.AppliedAccountID)
 	}
 	if res.Name != "" {
 		if st.Current != nil {

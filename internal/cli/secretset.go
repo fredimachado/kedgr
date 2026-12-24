@@ -381,6 +381,39 @@ func findStoredSecret(held []storedSecret, name string) *storedSecret {
 	return nil
 }
 
+// readPipedSecret reads a one-line value from standard input to its end. code is non-zero when there is none, and the
+// reason has been printed unless the command was interrupted.
+func readPipedSecret(ctx context.Context, errout io.Writer) (value string, code int) {
+	stop := exitOnPipeSignal(ctx)
+	// Read value + CRLF + one byte so a maximum-size PowerShell pipe (CRLF) is not cut short, and an oversize
+	// payload is still detected after oneLine strips the terminator.
+	data, e := io.ReadAll(io.LimitReader(os.Stdin, api.MaxSecretValue+3))
+	stop()
+	if ctx.Err() != nil {
+		return "", 1
+	}
+	if e != nil || len(data) == api.MaxSecretValue+3 {
+		// A full buffer is too large even after stripping at most a CRLF; refuse before oneLine so a cut CR is
+		// not reported as a one-line rule failure.
+		fmt.Fprintln(errout, "secret input unavailable or too large")
+		return "", 1
+	}
+	line, ok := oneLine(data)
+	if !ok {
+		fmt.Fprintln(errout, "the secret must be one line: a piped value may end with one LF or CRLF")
+		return "", 1
+	}
+	if len(line) > api.MaxSecretValue {
+		fmt.Fprintln(errout, "secret input unavailable or too large")
+		return "", 1
+	}
+	if len(line) == 0 {
+		fmt.Fprintln(errout, "no value entered")
+		return "", 1
+	}
+	return string(line), 0
+}
+
 // secretValue returns the value `secret set` stores and the registry it is for. When --registry is omitted and the
 // manifest names the secret as one registry's password_secret (with no app reader), that host applies only on the first
 // set, when the secret is not stored yet; a stored secret keeps its registry. From a pipe it reads standard input to its
@@ -392,32 +425,9 @@ func secretValue(ctx context.Context, f commandFlags, errout io.Writer, stored f
 	inferred := inferredRegistry(f)
 	read, interactive := hiddenInput()
 	if !interactive {
-		stop := exitOnPipeSignal(ctx)
-		// Read value + CRLF + one byte so a maximum-size PowerShell pipe (CRLF) is not cut short, and an oversize
-		// payload is still detected after oneLine strips the terminator.
-		data, e := io.ReadAll(io.LimitReader(os.Stdin, api.MaxSecretValue+3))
-		stop()
-		if ctx.Err() != nil {
-			return "", "", 1
-		}
-		if e != nil || len(data) == api.MaxSecretValue+3 {
-			// A full buffer is too large even after stripping at most a CRLF; refuse before oneLine so a cut CR is
-			// not reported as a one-line rule failure.
-			fmt.Fprintln(errout, "secret input unavailable or too large")
-			return "", "", 1
-		}
-		value, ok := oneLine(data)
-		if !ok {
-			fmt.Fprintln(errout, "the secret must be one line: a piped value may end with one LF or CRLF")
-			return "", "", 1
-		}
-		if len(value) > api.MaxSecretValue {
-			fmt.Fprintln(errout, "secret input unavailable or too large")
-			return "", "", 1
-		}
-		if len(value) == 0 {
-			fmt.Fprintln(errout, "no value entered")
-			return "", "", 1
+		value, code := readPipedSecret(ctx, errout)
+		if code != 0 {
+			return "", "", code
 		}
 		var prior *storedSecret
 		if inferred != "" {
@@ -427,7 +437,7 @@ func secretValue(ctx context.Context, f commandFlags, errout io.Writer, stored f
 			}
 			prior = findStoredSecret(held, f.pos[1])
 		}
-		return string(value), secretRegistry(f.registry, inferred, prior, false), 0
+		return value, secretRegistry(f.registry, inferred, prior, false), 0
 	}
 	name := f.pos[1]
 	held, ok := stored()

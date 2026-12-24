@@ -244,11 +244,29 @@ type TokenStatus struct {
 // TokenStatus asks Cloudflare about the token. It tries the user endpoint first and falls back to the account
 // endpoint when the token is account-owned.
 func (c *Client) TokenStatus(ctx context.Context, accountID string) (TokenStatus, error) {
-	st, err := c.tokenStatus(ctx, "/user/tokens/verify")
-	if err != nil && userEndpointRefused(err) {
-		st, err = c.tokenStatus(ctx, "/accounts/"+url.PathEscape(accountID)+"/tokens/verify")
+	var out struct {
+		Status    string `json:"status"`
+		ExpiresOn string `json:"expires_on"`
 	}
-	return st, err
+	if err := c.verifyTokenResult(ctx, accountID, &out); err != nil {
+		return TokenStatus{}, err
+	}
+	st := TokenStatus{Status: out.Status}
+	// An expiry Kedgr cannot read is no expiry: a wrong claim is worse than none, and the check must not fail over it.
+	if t, err := time.Parse(time.RFC3339, out.ExpiresOn); err == nil {
+		st.Expires = t
+	}
+	return st, nil
+}
+
+// verifyTokenResult decodes into result what Cloudflare says about the client's token: the user endpoint's answer, or
+// the account endpoint's when the user endpoint refuses, as it does for an account-owned token.
+func (c *Client) verifyTokenResult(ctx context.Context, accountID string, result any) error {
+	err := c.call(ctx, http.MethodGet, "/user/tokens/verify", nil, nil, result)
+	if err != nil && userEndpointRefused(err) {
+		err = c.call(ctx, http.MethodGet, accountPath(accountID)+"/tokens/verify", nil, nil, result)
+	}
+	return err
 }
 
 // VerifyToken checks that the token is active. It tries the user endpoint first and falls back to
@@ -270,22 +288,6 @@ func userEndpointRefused(err error) bool {
 		return false
 	}
 	return api.failed || api.Status == http.StatusUnauthorized || api.Status == http.StatusForbidden || api.Status == http.StatusNotFound
-}
-
-func (c *Client) tokenStatus(ctx context.Context, path string) (TokenStatus, error) {
-	var out struct {
-		Status    string `json:"status"`
-		ExpiresOn string `json:"expires_on"`
-	}
-	if err := c.call(ctx, http.MethodGet, path, nil, nil, &out); err != nil {
-		return TokenStatus{}, err
-	}
-	st := TokenStatus{Status: out.Status}
-	// An expiry Kedgr cannot read is no expiry: a wrong claim is worse than none, and the check must not fail over it.
-	if t, err := time.Parse(time.RFC3339, out.ExpiresOn); err == nil {
-		st.Expires = t
-	}
-	return st, nil
 }
 
 // Refused reports whether Cloudflare answered and refused the token or the request. Only an answer counts: an inactive

@@ -933,7 +933,7 @@ func (f *OAuthFake) oauthZones(w http.ResponseWriter, r *http.Request, access oa
 			if !operator && !f.permitted(child, account, id, ZoneReadGroupID) {
 				continue
 			}
-			list = append(list, map[string]any{"id": id, "name": z.Name, "status": z.Status, "account": map[string]string{"id": account, "name": a.name}})
+			list = append(list, zoneRow(z, account, a.name))
 		}
 		a.resources.mu.Unlock()
 	}

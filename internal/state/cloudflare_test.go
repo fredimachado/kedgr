@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1131,4 +1133,331 @@ func TestInstallCloudflareCredentialRefusesAccessStateTransactionally(t *testing
 			t.Fatalf("committed replay after Access added: %v", err)
 		}
 	})
+}
+
+const cfName = "CLOUDFLARE_API_TOKEN"
+
+// managedIngressStore is a store whose applied ingress uses the managed credential tok-managed, at revision 1, with the
+// value "managed-value". Its records are in zone-1 and zone-2, and it holds an Access application and policy.
+func managedIngressStore(t *testing.T) (*Store, string, string) {
+	t.Helper()
+	ctx := t.Context()
+	s, dir, key := testStoreEnv(t, "prod")
+	exp := time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)
+	managed := cfToken("tok-managed", "acct-1", []string{"zone-1", "zone-2", "zone-unused"}, &exp)
+	managed.AccessPermissions = true
+	if err := s.InstallCloudflareCredential(ctx, Actor{ID: "admin"}, CloudflareChange{SecretName: cfName, AttemptID: "att-install", Candidate: managed}, []byte("managed-value")); err != nil {
+		t.Fatal(err)
+	}
+	inIngressOp(t, s, "seed", func(opID string) error {
+		return errors.Join(
+			s.SetIngress(ctx, opID, IngressState{AccountID: "acct-1", APITokenSecret: cfName, TunnelID: "t-1", TunnelName: "demo-prod", DNS: true}),
+			s.SetIngressRoute(ctx, opID, IngressRoute{Hostname: "a.example.com", App: "api", Role: "web", Service: "http://svc:80", ZoneID: "zone-1", DNSRecordID: "dns-1", RouteCreated: true, DNSCreated: true}),
+			s.SetIngressRoute(ctx, opID, IngressRoute{Hostname: "b.example.org", App: "api", Role: "web", Service: "http://svc:80", ZoneID: "zone-2", DNSRecordID: "dns-2"}),
+			s.SetAccessPolicy(ctx, opID, AccessPolicy{AccountID: "acct-1", Name: "team", PolicyID: "pol-1", Created: true}),
+			s.PutOperationSecret(ctx, opID, manifest.TunnelTokenSecret, []byte("connector-token")),
+		)
+	})
+	return s, dir, key
+}
+
+func inIngressOp(t *testing.T, s *Store, requestID string, change func(opID string) error) {
+	t.Helper()
+	op := openIngressOp(t, s, requestID)
+	if err := change(op.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(t.Context(), op.ID, Outcome{State: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// manualChange is a valid replacement of managedIngressStore's credential.
+func manualChange() CloudflareManualChange {
+	return CloudflareManualChange{SecretName: cfName, ExpectedRevision: 1, AttemptID: "att-manual",
+		Reads: cloudflare.CredentialReads{AccountID: "acct-1", ZoneIDs: []string{"zone-1", "zone-2"}, Access: true}}
+}
+
+// credentialTuple is everything a replacement may change, and what it must leave alone.
+type credentialTuple struct {
+	Credential CloudflareCredential
+	Value      string
+	Audit      int
+	Ingress    IngressState
+	Routes     []IngressRoute
+	Connector  string
+}
+
+func readCredentialTuple(t *testing.T, s *Store) credentialTuple {
+	t.Helper()
+	ctx := t.Context()
+	var got credentialTuple
+	var err error
+	if got.Credential, err = s.CloudflareCredential(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Some refusals damage or remove the stored value first; its absence is part of the tuple.
+	_, value, err := s.CloudflareSecret(ctx, cfName)
+	if got.Value = string(value); err != nil {
+		got.Value = "error: " + err.Error()
+	}
+	audit, err := s.AuditLog(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.Audit = len(audit)
+	if got.Ingress, err = s.Ingress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got.Routes, err = s.IngressRoutes(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, connector, err := s.Secret(ctx, manifest.TunnelTokenSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.Connector = string(connector)
+	return got
+}
+
+func TestReplaceCloudflareCredentialWithManual(t *testing.T) {
+	ctx := t.Context()
+	actor := Actor{ID: "admin", Name: "Alice", Remote: "127.0.0.1:1"}
+	const manual = "manual-value-sentinel"
+
+	t.Run("replaces the value and keeps the managed token for retirement", func(t *testing.T) {
+		s, dir, key := managedIngressStore(t)
+		before := readCredentialTuple(t, s)
+		if err := s.ReplaceCloudflareCredentialWithManual(ctx, actor, manualChange(), []byte(manual)); err != nil {
+			t.Fatal(err)
+		}
+		want := before
+		want.Credential = CloudflareCredential{SecretName: cfName, Revision: 2, AttemptID: "att-manual", Previous: before.Credential.Current}
+		want.Value = manual
+		want.Audit++
+		after := readCredentialTuple(t, s)
+		if !reflect.DeepEqual(after, want) {
+			t.Fatalf("after the replacement:\ngot  %+v\nwant %+v", after, want)
+		}
+		if _, v, err := s.Secret(ctx, cfName); err != nil || string(v) != manual {
+			t.Fatalf("ordinary read = %q %v, want the supplied value", v, err)
+		}
+		audit, err := s.AuditLog(ctx, 1)
+		if err != nil || audit[0].Action != "secret_set:"+cfName || audit[0].ActorID != "admin" || strings.Contains(fmt.Sprintf("%+v", audit), manual) {
+			t.Fatalf("audit %+v %v", audit, err)
+		}
+
+		// The same request again is stale, not a second success.
+		if err := s.ReplaceCloudflareCredentialWithManual(ctx, actor, manualChange(), []byte(manual)); !errors.Is(err, ErrConflict) {
+			t.Fatalf("the same request again = %v, want ErrConflict", err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s = openStoreEnv(t, dir, key, "prod")
+		if got := readCredentialTuple(t, s); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after a second request and a reopen:\ngot  %+v\nwant %+v", got, want)
+		}
+
+		// Retiring the managed token leaves the supplied value and the ingress alone.
+		if err := s.FinishCloudflareRetirement(ctx, actor, 2, "tok-managed"); err != nil {
+			t.Fatal(err)
+		}
+		want.Credential = CloudflareCredential{Revision: 3, AttemptID: "att-manual"}
+		want.Audit++
+		if got := readCredentialTuple(t, s); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after the retirement:\ngot  %+v\nwant %+v", got, want)
+		}
+	})
+
+	for name, trigger := range map[string]string{
+		"value write fails":    `CREATE TRIGGER fail BEFORE UPDATE ON secrets BEGIN SELECT RAISE(ABORT, 'injected'); END`,
+		"audit write fails":    `CREATE TRIGGER fail BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'injected'); END`,
+		"metadata write fails": `CREATE TRIGGER fail BEFORE UPDATE ON cloudflare_credentials BEGIN SELECT RAISE(ABORT, 'injected'); END`,
+		// The metadata write must name the revision this request read.
+		"revision moves before the metadata write": `CREATE TRIGGER fail AFTER UPDATE ON secrets BEGIN UPDATE cloudflare_credentials SET revision=revision+1; END`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _, _ := managedIngressStore(t)
+			before := readCredentialTuple(t, s)
+			if _, err := s.db.ExecContext(ctx, trigger); err != nil {
+				t.Fatal(err)
+			}
+			err := s.ReplaceCloudflareCredentialWithManual(ctx, actor, manualChange(), []byte(manual))
+			if err == nil || strings.Contains(err.Error(), manual) {
+				t.Fatalf("got %v, want a failure without the value", err)
+			}
+			if _, err := s.db.ExecContext(ctx, `DROP TRIGGER fail`); err != nil {
+				t.Fatal(err)
+			}
+			if got := readCredentialTuple(t, s); !reflect.DeepEqual(got, before) {
+				t.Fatalf("a failed replacement changed state:\ngot  %+v\nwant %+v", got, before)
+			}
+		})
+	}
+}
+
+func TestManualReplacementRefusals(t *testing.T) {
+	ctx := t.Context()
+	actor := Actor{ID: "admin", Name: "Alice", Remote: "127.0.0.1:1"}
+	const manual = "manual-value-sentinel"
+	exec := func(t *testing.T, s *Store, query string) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		actor *Actor
+		edit  func(*CloudflareManualChange)
+		value string // manual when empty; "-" for no bytes
+		seed  func(t *testing.T, s *Store)
+		want  error // nil for a refusal of the request's own fields
+	}{
+		{name: "no actor", actor: &Actor{}},
+		{name: "no name", edit: func(c *CloudflareManualChange) { c.SecretName = "" }},
+		{name: "reserved name", edit: func(c *CloudflareManualChange) { c.SecretName = manifest.TunnelTokenSecret }},
+		{name: "revision zero", edit: func(c *CloudflareManualChange) { c.ExpectedRevision = 0 }},
+		{name: "no attempt", edit: func(c *CloudflareManualChange) { c.AttemptID = "" }},
+		{name: "no account", edit: func(c *CloudflareManualChange) { c.Reads.AccountID = "" }},
+		{name: "unusable zone", edit: func(c *CloudflareManualChange) { c.Reads.ZoneIDs = append(c.Reads.ZoneIDs, "") }},
+		{name: "empty value", value: "-"},
+
+		{name: "stale revision", edit: func(c *CloudflareManualChange) { c.ExpectedRevision = 2 }, want: ErrConflict},
+		{name: "another name", edit: func(c *CloudflareManualChange) { c.SecretName = "OTHER" }, want: ErrConflict},
+		{name: "another account", edit: func(c *CloudflareManualChange) { c.Reads.AccountID = "acct-2" }, want: ErrConflict},
+		{name: "never managed", seed: func(t *testing.T, s *Store) { exec(t, s, `DELETE FROM cloudflare_credentials`) }, want: ErrConflict},
+		{name: "no managed current", seed: func(t *testing.T, s *Store) {
+			exec(t, s, `UPDATE cloudflare_credentials SET current_metadata=NULL`)
+		}, want: ErrConflict},
+		{name: "retirement pending", seed: func(t *testing.T, s *Store) {
+			next := cfToken("tok-next", "acct-1", []string{"zone-1", "zone-2"}, nil)
+			next.AccessPermissions = true
+			if err := s.InstallCloudflareCredential(ctx, actor, CloudflareChange{SecretName: cfName, ExpectedRevision: 1, AttemptID: "att-next", Candidate: next}, []byte("next-value")); err != nil {
+				t.Fatal(err)
+			}
+		}, edit: func(c *CloudflareManualChange) { c.ExpectedRevision = 2 }, want: ErrConflict},
+
+		{name: "the managed token's own bytes", value: "managed-value", want: cloudflare.ErrRetiringToken},
+		{name: "stored value missing", seed: func(t *testing.T, s *Store) { exec(t, s, `DELETE FROM secrets WHERE name='`+cfName+`'`) }, want: ErrConflict},
+		{name: "stored value unreadable", seed: func(t *testing.T, s *Store) {
+			exec(t, s, `UPDATE secrets SET sealed=x'00' WHERE name='`+cfName+`'`)
+		}, want: ErrConflict},
+		{name: "registry password", seed: func(t *testing.T, s *Store) {
+			exec(t, s, `UPDATE secrets SET registry='ghcr.io' WHERE name='`+cfName+`'`)
+		}, want: ErrConflict},
+
+		{name: "locked", seed: func(t *testing.T, s *Store) {
+			if err := s.AcquireManual(ctx, actor, "Alice", "maintenance"); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ErrConflict},
+		{name: "moving to another server", seed: func(t *testing.T, s *Store) {
+			if err := s.Claim(ctx, "alpha"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.BeginPark(ctx, mover, moveFrom, moveTo, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ErrMoving},
+
+		{name: "ingress moved to another account", seed: func(t *testing.T, s *Store) { exec(t, s, `UPDATE ingress SET account_id='acct-2'`) }, want: ErrConflict},
+		{name: "ingress uses another secret", seed: func(t *testing.T, s *Store) { exec(t, s, `UPDATE ingress SET api_token_secret='OTHER'`) }, want: ErrConflict},
+		{name: "a recorded zone was not read", edit: func(c *CloudflareManualChange) { c.Reads.ZoneIDs = []string{"zone-1"} }, want: ErrConflict},
+		{name: "a zone was recorded since the check", seed: func(t *testing.T, s *Store) {
+			inIngressOp(t, s, "new-zone", func(opID string) error {
+				return s.SetIngressRoute(ctx, opID, IngressRoute{Hostname: "c.example.net", App: "api", Role: "web", Service: "http://svc:80", ZoneID: "zone-3", DNSRecordID: "dns-3"})
+			})
+		}, want: ErrConflict},
+		{name: "outstanding Access was not read", edit: func(c *CloudflareManualChange) { c.Reads.Access = false }, want: ErrCloudflareAccessPermissionsMissing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := managedIngressStore(t)
+			if tc.seed != nil {
+				tc.seed(t, s)
+			}
+			change, by, value := manualChange(), actor, []byte(manual)
+			if tc.edit != nil {
+				tc.edit(&change)
+			}
+			if tc.actor != nil {
+				by = *tc.actor
+			}
+			if tc.value != "" {
+				value = []byte(strings.TrimPrefix(tc.value, "-"))
+			}
+			before := readCredentialTuple(t, s)
+			err := s.ReplaceCloudflareCredentialWithManual(ctx, by, change, value)
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) || tc.want == nil && errors.Is(err, ErrConflict) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if len(value) > 0 && strings.Contains(err.Error(), string(value)) {
+				t.Fatalf("error text holds the value: %q", err.Error())
+			}
+			if got := readCredentialTuple(t, s); !reflect.DeepEqual(got, before) {
+				t.Fatalf("a refused replacement changed state:\ngot  %+v\nwant %+v", got, before)
+			}
+		})
+	}
+}
+
+func TestCloudflarePreviousDoesNotReserveSecret(t *testing.T) {
+	ctx := t.Context()
+	actor := Actor{ID: "admin", Name: "Alice", Remote: "127.0.0.1:1"}
+	s, _, _ := managedIngressStore(t)
+	mutations := []struct {
+		name string
+		run  func(value string) error
+	}{
+		{"set", func(v string) error { return s.PutSecret(ctx, actor, SecretInfo{Name: cfName}, []byte(v)) }},
+		{"import", func(v string) error {
+			_, _, err := s.PutSecrets(ctx, actor, []SecretWrite{{Name: cfName, Value: []byte(v)}})
+			return err
+		}},
+		{"generate", func(v string) error {
+			_, err := s.GenerateSecret(ctx, actor, cfName, true, []byte(v))
+			return err
+		}},
+		{"classify", func(string) error {
+			_, _, err := s.ClassifySecrets(ctx, []string{cfName})
+			return err
+		}},
+	}
+	for _, m := range mutations {
+		if err := m.run("refused"); !errors.As(err, new(CloudflareSecretError)) {
+			t.Fatalf("%s of an active managed credential = %v, want CloudflareSecretError", m.name, err)
+		}
+	}
+	if err := s.DeleteSecret(ctx, actor, cfName); !errors.As(err, new(CloudflareSecretError)) {
+		t.Fatalf("delete of an active managed credential = %v, want CloudflareSecretError", err)
+	}
+
+	if err := s.ReplaceCloudflareCredentialWithManual(ctx, actor, manualChange(), []byte("manual-value")); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := s.CloudflareCredential(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range mutations {
+		if err := m.run("by-" + m.name); err != nil {
+			t.Fatalf("%s while a retirement is pending: %v", m.name, err)
+		}
+		if m.name == "classify" {
+			continue
+		}
+		if _, v, err := s.Secret(ctx, cfName); err != nil || string(v) != "by-"+m.name {
+			t.Fatalf("value after %s: %q %v", m.name, v, err)
+		}
+	}
+	if err := s.DeleteSecret(ctx, actor, cfName); err != nil {
+		t.Fatalf("delete while a retirement is pending: %v", err)
+	}
+	if got, err := s.CloudflareCredential(ctx); err != nil || !reflect.DeepEqual(got, pending) {
+		t.Fatalf("ordinary changes touched the pending retirement: %+v %v, want %+v", got, err, pending)
+	}
 }

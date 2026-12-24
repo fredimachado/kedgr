@@ -35,6 +35,8 @@ var (
 	ErrCreationRefused = errors.New("cloudflare account token creation refused")
 	// ErrCreationUncertain means account-token creation may have committed before a failure occurred.
 	ErrCreationUncertain = errors.New("cloudflare account token creation outcome is uncertain")
+	// ErrRetiringToken means the token supplied as a replacement is the managed token it would retire.
+	ErrRetiringToken = errors.New("supplied cloudflare token is the managed token to be retired")
 )
 
 // TokenSpec describes an account API token to create.
@@ -89,6 +91,14 @@ type CapabilityCheck struct {
 	Kind       string `json:"kind"`
 	ResourceID string `json:"resource_id,omitempty"`
 	State      string `json:"state"`
+}
+
+// CredentialReads is what a credential must be able to read: its account's tunnels, each zone, and the account's Access
+// configuration when Access is set.
+type CredentialReads struct {
+	AccountID string
+	ZoneIDs   []string
+	Access    bool
 }
 
 type rawCloudflareResult struct {
@@ -323,25 +333,83 @@ func (c *Client) CheckCredentialWithAccess(ctx context.Context, policy Credentia
 		return nil, errors.New("invalid cloudflare account ID")
 	}
 	canon := policy.canonical()
-	var zoneIDs []string
+	reads := CredentialReads{AccountID: accountID, Access: checkAccess}
 	for _, pol := range canon.Policies {
 		if !validResourceKey(accountID, pol.Resource) {
 			return nil, errors.New("invalid cloudflare policy resource")
 		}
 		if zoneID, ok := strings.CutPrefix(pol.Resource, zoneResourcePrefix); ok {
-			zoneIDs = append(zoneIDs, zoneID)
+			reads.ZoneIDs = append(reads.ZoneIDs, zoneID)
 		}
 	}
-	slices.Sort(zoneIDs)
-	zoneIDs = slices.Compact(zoneIDs)
+
+	callCtx, cancel := withDefaultTimeout(ctx, accountTokenTimeout)
+	defer cancel()
+	return c.checkCredentialReads(callCtx, reads, tunnel, false)
+}
+
+// CheckManualCredential checks a token the operator supplied to replace the managed token retiringID: it must be active,
+// must not be that token, and must complete every read in reads. It sends GET requests only, so success says nothing
+// about the token's write permissions. Errors never hold the token or its ID.
+func (c *Client) CheckManualCredential(ctx context.Context, reads CredentialReads, tunnel, retiringID string) error {
+	if !validResourceID(reads.AccountID) {
+		return errors.New("invalid cloudflare account ID")
+	}
+	if !validResourceID(retiringID) {
+		return errors.New("invalid cloudflare token ID")
+	}
+	for _, zoneID := range reads.ZoneIDs {
+		if !validResourceID(zoneID) {
+			return errors.New("invalid cloudflare zone ID")
+		}
+	}
 
 	callCtx, cancel := withDefaultTimeout(ctx, accountTokenTimeout)
 	defer cancel()
 
+	var res rawCloudflareResult
+	if err := c.verifyTokenResult(callCtx, reads.AccountID, &res); err != nil {
+		err = classifyAPIError(err)
+		if Refused(err) && !errors.Is(err, ErrAuthRejected) && !errors.Is(err, ErrPermissionRefused) && !errors.Is(err, ErrInvalidProviderData) {
+			// Cloudflare answers a malformed token, which a person can mistype, with HTTP 400.
+			return fmt.Errorf("%w: %w", ErrAuthRejected, err)
+		}
+		return err
+	}
+	fields, err := decodeStrictObject(res.raw)
+	if err != nil {
+		return ErrInvalidProviderData
+	}
+	id, err := decodeRequiredString(fields, "id")
+	if err != nil || !validResourceID(id) {
+		return ErrInvalidProviderData
+	}
+	status, err := decodeTokenStatus(fields)
+	if err != nil {
+		return ErrInvalidProviderData
+	}
+	if id == retiringID {
+		return ErrRetiringToken
+	}
+	if status != "active" {
+		return fmt.Errorf("%w: %w", ErrAuthRejected, ErrTokenInactive)
+	}
+	_, err = c.checkCredentialReads(callCtx, reads, tunnel, true)
+	return err
+}
+
+// checkCredentialReads makes every read in reads, whose IDs the caller has validated, and returns one check per
+// capability with the first failure. A visible zone passes; with checkDNSRecords its records must be readable too.
+func (c *Client) checkCredentialReads(ctx context.Context, reads CredentialReads, tunnel string, checkDNSRecords bool) ([]CapabilityCheck, error) {
+	accountID := reads.AccountID
+	zoneIDs := slices.Clone(reads.ZoneIDs)
+	slices.Sort(zoneIDs)
+	zoneIDs = slices.Compact(zoneIDs)
+
 	checks := make([]CapabilityCheck, 0, 1+len(zoneIDs))
 	var firstErr error
 
-	if tunnelErr := c.checkTunnelRead(callCtx, accountID, tunnel); tunnelErr == nil {
+	if tunnelErr := c.checkTunnelRead(ctx, accountID, tunnel); tunnelErr == nil {
 		checks = append(checks, CapabilityCheck{Kind: "tunnel", ResourceID: accountID, State: "ok"})
 	} else {
 		classified := classifyAPIError(tunnelErr)
@@ -350,7 +418,7 @@ func (c *Client) CheckCredentialWithAccess(ctx context.Context, policy Credentia
 	}
 
 	if len(zoneIDs) > 0 {
-		zones, zonesErr := c.AccountZones(callCtx, accountID)
+		zones, zonesErr := c.AccountZones(ctx, accountID)
 		if zonesErr != nil {
 			classified := classifyAPIError(zonesErr)
 			state := capabilityStateForError(classified)
@@ -361,27 +429,34 @@ func (c *Client) CheckCredentialWithAccess(ctx context.Context, policy Credentia
 				firstErr = classified
 			}
 		} else {
-			visible := make(map[string]bool, len(zones))
+			visible := make(map[string]string, len(zones)) // zone ID to name
 			for _, z := range zones {
 				if z.AccountID == accountID {
-					visible[z.Zone.ID] = true
+					visible[z.Zone.ID] = z.Zone.Name
 				}
 			}
 			for _, zoneID := range zoneIDs {
-				if visible[zoneID] {
+				name, ok := visible[zoneID]
+				var zoneErr error
+				if !ok {
+					zoneErr = ErrPermissionRefused
+				} else if checkDNSRecords {
+					zoneErr = c.checkDNSRead(ctx, zoneID, name)
+				}
+				if zoneErr == nil {
 					checks = append(checks, CapabilityCheck{Kind: "zone", ResourceID: zoneID, State: "ok"})
 					continue
 				}
-				checks = append(checks, CapabilityCheck{Kind: "zone", ResourceID: zoneID, State: "refused"})
+				checks = append(checks, CapabilityCheck{Kind: "zone", ResourceID: zoneID, State: capabilityStateForError(zoneErr)})
 				if firstErr == nil {
-					firstErr = ErrPermissionRefused
+					firstErr = zoneErr
 				}
 			}
 		}
 	}
 
-	if checkAccess {
-		_, accessErr := c.AccessInventory(callCtx, accountID)
+	if reads.Access {
+		_, accessErr := c.AccessInventory(ctx, accountID)
 		switch {
 		case accessErr == nil:
 			checks = append(checks,
@@ -445,6 +520,18 @@ func (c *Client) checkTunnelRead(ctx context.Context, accountID, tunnel string) 
 	}
 	var tunnels []Tunnel
 	if err := json.Unmarshal(res.raw, &tunnels); err != nil {
+		return ErrInvalidProviderData
+	}
+	return nil
+}
+
+// checkDNSRead reads the records at the zone's own name. An empty list proves the read; a missing one does not.
+func (c *Client) checkDNSRead(ctx context.Context, zoneID, name string) error {
+	records, err := c.DNSRecords(ctx, zoneID, name)
+	if err != nil {
+		return classifyAPIError(err)
+	}
+	if records == nil {
 		return ErrInvalidProviderData
 	}
 	return nil

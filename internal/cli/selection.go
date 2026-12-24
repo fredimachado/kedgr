@@ -40,7 +40,7 @@ func resolveSelection(command string, in selectionInput) (commandSelection, erro
 		}
 		if !slices.Contains([]string{
 			"context current", "config validate", "deploy", "apply", "ps", "logs", "server list",
-			"cloudflare connect", "cloudflare status", "cloudflare rotate", "cloudflare disconnect",
+			"cloudflare connect", "cloudflare status", "cloudflare rotate", "cloudflare disconnect", "cloudflare use-manual",
 		}, command) {
 			return s, agentclient.UsageError("--context is not a selector for this command")
 		}

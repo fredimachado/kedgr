@@ -1444,7 +1444,7 @@ func sendCommand(ctx context.Context, client *http.Client, base *url.URL, prefix
 			var refusal api.Error
 			if json.Unmarshal(data, &refusal) == nil && refusal.Code == "conflict" {
 				fmt.Fprintln(errout, "If this is a managed Cloudflare credential, use kedgr cloudflare rotate to replace it.")
-				fmt.Fprintln(errout, "To manage it by hand instead, first remove its ingress dependencies, then use kedgr cloudflare disconnect (it refuses while ingress still depends on it), and then set the secret.")
+				fmt.Fprintln(errout, "To use a token of your own instead, use kedgr cloudflare use-manual: ingress stays up.")
 			}
 		}
 		if status == http.StatusConflict && cmd == "deploy" {
