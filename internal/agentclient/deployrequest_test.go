@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"kedgr/internal/api"
+	"kedgr/internal/dirtest"
 	"kedgr/internal/fsretry"
 	"kedgr/internal/gitcheck"
 	"kedgr/internal/gitcheck/gittest"
@@ -61,6 +62,53 @@ func TestPrepareDeployRecordsHeadOfACleanCheckout(t *testing.T) {
 	co, err := prepare(t, dir, &req)
 	if err != nil || req.Commit != head || req.Modified || !co.InWorkTree || len(co.Changed) != 0 {
 		t.Fatalf("clean checkout: %v %+v %+v", err, req, co)
+	}
+}
+
+// Git names the folders a junction leads to, so the files of a deploy read through one must still match HEAD.
+func TestPrepareDeployThroughADirectoryJunction(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// target is what the junction leads to and dir the project folder through it, both from the folder that holds the repository.
+		target, dir func(repo string) string
+	}{
+		{"above the repository", filepath.Dir, filepath.Base},
+		{"the repository", func(repo string) string { return repo }, func(string) string { return "" }},
+	} {
+		for _, app := range []struct{ name, manifest, version string }{
+			{"api", imageManifest, "1.0"},
+			{"db", composeManifest, ""},
+		} {
+			t.Run(tc.name+"/"+app.name, func(t *testing.T) {
+				repo, head := checkoutRepo(t, map[string]string{"kedgr.yml": app.manifest, "compose.yaml": "services: {}\n"})
+				junc := filepath.Join(t.TempDir(), "junc")
+				dirtest.Junction(t, junc, tc.target(repo))
+				dir := filepath.Join(junc, tc.dir(repo))
+
+				req := api.DeployRequest{App: app.name, Version: app.version}
+				co, err := prepare(t, dir, &req)
+				if err != nil || req.Commit != head || req.Modified || !co.InWorkTree || len(co.Changed) != 0 {
+					t.Fatalf("clean checkout: %v, commit %q, modified %v, %+v", err, req.Commit, req.Modified, co)
+				}
+				changed := "kedgr.yml"
+				if app.version == "" {
+					changed = "compose.yaml"
+				}
+				file, err := os.OpenFile(filepath.Join(repo, changed), os.O_APPEND|os.O_WRONLY, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = file.WriteString("# edit\n")
+				if err := errors.Join(err, file.Close()); err != nil {
+					t.Fatal(err)
+				}
+				req = api.DeployRequest{App: app.name, Version: app.version}
+				co, err = prepare(t, dir, &req)
+				if err != nil || !req.Modified || !reflect.DeepEqual(co.Changed, []string{changed}) {
+					t.Fatalf("edited %s: %v, modified %v, %+v", changed, err, req.Modified, co)
+				}
+			})
+		}
 	}
 }
 

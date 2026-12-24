@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/gitcheck"
 	"kedgr/internal/manifest"
+	"kedgr/internal/realpath"
 )
 
 // UsageError is a deploy request that the caller got wrong, as opposed to a manifest or file that cannot be used.
@@ -133,7 +134,7 @@ func ReadComposeFile(dir, file string) (string, error) {
 	if err != nil {
 		return "", outside
 	}
-	if resolved, e := filepath.EvalSymlinks(root); e == nil {
+	if resolved, e := realpath.Resolve(root); e == nil {
 		root = resolved
 	}
 	inside := func(p string) bool {
@@ -144,7 +145,7 @@ func ReadComposeFile(dir, file string) (string, error) {
 	if !inside(path) {
 		return "", outside
 	}
-	resolved, err := filepath.EvalSymlinks(path)
+	resolved, err := realpath.Resolve(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", errors.New("compose file not found")
 	}

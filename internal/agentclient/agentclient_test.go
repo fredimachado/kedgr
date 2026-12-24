@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"kedgr/internal/api"
+	"kedgr/internal/dirtest"
 	"kedgr/internal/manifest"
 )
 
@@ -402,6 +403,53 @@ func TestReadComposeFileStaysInsideAndWithinLimit(t *testing.T) {
 	binary := writeComposeProject(t, composeManifest, "services:\x00\n")
 	if _, err := ReadComposeFile(binary, "compose.yaml"); err == nil {
 		t.Fatal("NUL in compose file accepted")
+	}
+}
+
+func TestReadComposeFileThroughDirectoryJunctions(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "dev", "app")
+	for dir, content := range map[string]string{
+		project:                          "services: {}\n",
+		filepath.Join(project, "deploy"): "services: {a: {}}\n",
+		filepath.Join(root, "outside"):   "services: {b: {}}\n",
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirtest.Junction(t, filepath.Join(root, "projects"), filepath.Join(root, "dev"))
+	dirtest.Junction(t, filepath.Join(root, "current"), project)
+	dirtest.Junction(t, filepath.Join(project, "inner"), filepath.Join(project, "deploy"))
+	dirtest.Junction(t, filepath.Join(project, "leads-out"), filepath.Join(root, "outside"))
+
+	for _, tc := range []struct{ name, dir string }{
+		{"no junction", project},
+		{"below a junction", filepath.Join(root, "projects", "app")},
+		{"a junction", filepath.Join(root, "current")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for file, want := range map[string]string{"compose.yaml": "services: {}\n", "inner/compose.yaml": "services: {a: {}}\n"} {
+				if got, err := ReadComposeFile(tc.dir, file); err != nil || got != want {
+					t.Errorf("ReadComposeFile(%s) = %q, %v, want %q", file, got, err, want)
+				}
+			}
+			for file, want := range map[string]string{
+				"leads-out/compose.yaml": "compose file must be inside the manifest directory",
+				"missing.yaml":           "compose file not found",
+				"inner/missing.yaml":     "compose file not found",
+			} {
+				if got, err := ReadComposeFile(tc.dir, file); err == nil || err.Error() != want {
+					t.Errorf("ReadComposeFile(%s) = %q, %v, want %q", file, got, err, want)
+				}
+			}
+		})
 	}
 }
 

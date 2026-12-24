@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"kedgr/internal/fsretry"
+	"kedgr/internal/realpath"
 	"kedgr/internal/releasesig"
 	"kedgr/internal/version"
 )
@@ -62,7 +63,7 @@ type Result struct {
 	Status   Status
 	Current  string // Config.Current
 	Version  string // the release resolved: latest, or the pinned one
-	Path     string // the binary that was or would be replaced, symlinks resolved; "" when Status is not updated
+	Path     string // the binary that was or would be replaced, links resolved; "" when Status is not updated
 	Previous string // where the previous binary was kept; "" when Status is not updated
 }
 
@@ -253,7 +254,7 @@ func refuseAgent(markers []string) error {
 }
 
 func resolveTarget(executable string) (target string, mode fs.FileMode, old string, err error) {
-	target, err = filepath.EvalSymlinks(executable)
+	target, err = realpath.Resolve(executable)
 	if err != nil {
 		return "", 0, "", &Refusal{Text: fmt.Sprintf("cannot update %s: it is not a regular file", executable)}
 	}

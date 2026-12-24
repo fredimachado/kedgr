@@ -5,11 +5,12 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"kedgr/internal/dirtest"
 )
 
 func TestPutAddsAnEntryAndKeepsTheOthers(t *testing.T) {
@@ -517,60 +518,48 @@ func TestWriteConfigMatchesWhatReadConfigOpens(t *testing.T) {
 }
 
 func TestWriteConfigUnderADirectoryJunction(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("directory junctions are a Windows feature")
-	}
 	for _, tc := range []struct {
-		name string
-		link string // empty: plain config.json; else symlink target text
+		name  string
+		below string // the folder between the junction and config.json
+		link  string // empty: plain config.json; else symlink target text
+		opens string // the marker that reading config.json opens; empty: config.json itself
 	}{
-		{"plain", ""},
-		{"link", "managed.json"},
-		{"link with ..", `..\other\x.json`},
+		{name: "plain"},
+		{name: "link", link: "managed.json", opens: "nest/real/managed.json"},
+		{name: "link with ..", link: `..\other\x.json`, opens: "other/x.json"},
+		{name: "link with .. in a folder below the junction", below: "kedgr", link: `..\managed.json`, opens: "nest/real/managed.json"},
+		// Windows takes ".." from the path as written, so this leads beside the junction, not beside the folder it leads to.
+		{name: "link with .. above the junction", below: "kedgr", link: `..\..\other\x.json`, opens: "other/x.json"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			// Target one level deeper so .. from the junction and from the real dir are different places.
 			realDir := filepath.Join(root, "nest", "real")
-			if err := os.MkdirAll(realDir, 0o700); err != nil {
+			if err := os.MkdirAll(filepath.Join(realDir, tc.below), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			managed := filepath.Join(realDir, "managed.json")
-			if err := os.WriteFile(managed, []byte(`{"projects":{}}`+"\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			viaClean := filepath.Join(root, "other", "x.json")
-			viaFollow := filepath.Join(root, "nest", "other", "x.json")
-			if err := os.MkdirAll(filepath.Dir(viaClean), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(filepath.Dir(viaFollow), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			writeMarkerConfig(t, viaClean, "viaclean")
-			writeMarkerConfig(t, viaFollow, "viafollow")
-			junc := filepath.Join(root, "junc")
-			out, err := exec.Command("cmd", "/c", "mklink", "/J", junc, realDir).CombinedOutput()
-			if err != nil {
-				t.Fatalf("mklink /J: %v (%s)", err, out)
-			}
-			t.Cleanup(func() { _ = os.Remove(junc) })
-
-			cfg := filepath.Join(junc, "config.json")
-			if tc.link == "" {
-				if err := os.WriteFile(cfg, []byte(`{"projects":{}}`+"\n"), 0o600); err != nil {
+			markers := []string{"nest/real/managed.json", "other/x.json", "nest/other/x.json"}
+			before := map[string]string{}
+			for _, name := range markers {
+				path := filepath.Join(root, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 					t.Fatal(err)
 				}
+				writeMarkerConfig(t, path, strings.ReplaceAll(strings.TrimSuffix(name, ".json"), "/", "-"))
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before[name] = string(data)
+			}
+			junc := filepath.Join(root, "junc")
+			dirtest.Junction(t, junc, realDir)
+
+			cfg := filepath.Join(junc, tc.below, "config.json")
+			if tc.link == "" {
+				writeMarkerConfig(t, cfg, "plain")
 			} else {
 				symlinkOrSkip(t, tc.link, cfg)
-			}
-			beforeManaged, err := os.ReadFile(managed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			beforeFollow, err := os.ReadFile(viaFollow)
-			if err != nil {
-				t.Fatal(err)
 			}
 			if err := WriteConfig(cfg, shopConfig()); err != nil {
 				t.Fatal(err)
@@ -579,24 +568,20 @@ func TestWriteConfigUnderADirectoryJunction(t *testing.T) {
 			if err != nil || got.Projects["shop"].Environments["prod"].TokenEnv != "SHOP_TOKEN" {
 				t.Fatalf("ReadConfig: %+v %v", got, err)
 			}
-			if tc.link != `..\other\x.json` {
+			for _, name := range markers {
+				data, err := os.ReadFile(filepath.Join(root, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if wrote := string(data) != before[name]; wrote != (name == tc.opens) {
+					t.Errorf("%s written = %v, want %v", name, wrote, name == tc.opens)
+				}
+			}
+			if tc.link == "" {
 				return
-			}
-			// ReadConfig opens viaClean (Windows cleans .. as text); viaFollow is the wrong resolution.
-			afterFollow, err := os.ReadFile(viaFollow)
-			if err != nil || string(afterFollow) != string(beforeFollow) {
-				t.Fatalf("viaFollow changed: %q %v", afterFollow, err)
-			}
-			afterManaged, err := os.ReadFile(managed)
-			if err != nil || string(afterManaged) != string(beforeManaged) {
-				t.Fatalf("managed changed: %q %v", afterManaged, err)
 			}
 			if info, err := os.Lstat(cfg); err != nil || info.Mode()&fs.ModeSymlink == 0 {
 				t.Fatalf("link after write: mode=%v err=%v", info, err)
-			}
-			opened, err := ReadConfig(viaClean)
-			if err != nil || opened.Projects["shop"].Environments["prod"].TokenEnv != "SHOP_TOKEN" {
-				t.Fatalf("viaClean after write: %+v %v", opened, err)
 			}
 		})
 	}
