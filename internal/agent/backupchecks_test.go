@@ -152,6 +152,29 @@ func TestBackupResultWarnsUntilTheNextUnchangedSuccess(t *testing.T) {
 	}
 }
 
+func TestBackupResultWarnsForVanishedFilesButNotForSpecialOnes(t *testing.T) {
+	const vanished = "1 file vanished while archiving; 2 special files skipped"
+	const special = "2 special files skipped"
+	for _, c := range []struct {
+		name       string
+		detail     string
+		size       int64
+		wantState  string
+		wantDetail string
+	}{
+		{"vanished", vanished, 100, monitor.Warning, vanished},
+		{"special only", special, 100, monitor.OK, "last success 1m ago, 100 B"},
+		{"special and a dropped size", special, 40, monitor.Warning, "size dropped to 40% of the previous backup"},
+	} {
+		newest, previous := success(at(10, 0, 0), c.size), success(at(9, 0, 0), 100)
+		newest.Detail = c.detail
+		got := backupResult(manifest.Backup{}, time.UTC, state.BackupHistory{Last: &newest, Successes: []state.BackupRun{newest, previous}}, at(0, 0, 0), at(10, 1, 0))
+		if got.State != c.wantState || got.Detail != c.wantDetail {
+			t.Errorf("%s: %+v, want %s with %q", c.name, got, c.wantState, c.wantDetail)
+		}
+	}
+}
+
 func TestBackupResultOkSaysHowOldAndHowBig(t *testing.T) {
 	s := success(at(10, 0, 0), 1536)
 	got := backupResult(manifest.Backup{Schedule: "0 * * * *"}, time.UTC, state.BackupHistory{Last: &s, Successes: []state.BackupRun{s}}, at(0, 0, 0), at(10, 5, 30))

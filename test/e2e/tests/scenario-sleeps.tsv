@@ -57,12 +57,13 @@ test/e2e/scenarios/29-host-checks.sh	50	  --entrypoint sleep "$REG/e2e/web@$WEB_
 test/e2e/scenarios/29-host-checks.sh	87	    sleep 3	Poll for the host check to appear.
 test/e2e/scenarios/30-drift.sh	18	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
 test/e2e/scenarios/30-drift.sh	70	  sleep 1	Poll for the replica drift warning.
-test/e2e/scenarios/32-command-backup.sh	84	    command: ["sh", "-c", "echo data; sleep 12; echo late"]	Keep the backup container alive to inspect its log driver and label.
-test/e2e/scenarios/32-command-backup.sh	89	    command: ["sh", "-c", "echo started; sleep 60"]	Keep the command running past the asserted three-second timeout.
-test/e2e/scenarios/32-command-backup.sh	129	  sleep 1	Poll until Postgres accepts connections.
-test/e2e/scenarios/32-command-backup.sh	171	  sleep 3	Poll for the broken backup check.
-test/e2e/scenarios/32-command-backup.sh	242	  sleep 0.5	Poll for a backup container.
-test/e2e/scenarios/32-command-backup.sh	305	    sleep 0.25	Poll until S3 reports a blocked UploadPart.
+test/e2e/scenarios/32-command-backup.sh	85	    command: ["sh", "-c", "echo data; sleep 12; echo late"]	Keep the backup container alive to inspect its log driver and label.
+test/e2e/scenarios/32-command-backup.sh	90	    command: ["sh", "-c", "echo started; sleep 60"]	Keep the command running past the asserted three-second timeout.
+test/e2e/scenarios/32-command-backup.sh	130	  sleep 1	Poll until Postgres accepts connections.
+test/e2e/scenarios/32-command-backup.sh	172	  sleep 3	Poll for the broken backup check.
+test/e2e/scenarios/32-command-backup.sh	243	  sleep 0.5	Poll for a backup container.
+test/e2e/scenarios/32-command-backup.sh	308	    sleep 0.25	Poll until S3 reports a blocked UploadPart.
+test/e2e/scenarios/32-command-backup.sh	369	  sleep 3	Poll for the volume backup's check.
 test/e2e/scenarios/33-cancel.sh	48	    command: ["sh", "-c", "echo working; sleep 60"]	Keep the job running until it is cancelled.
 test/e2e/scenarios/33-cancel.sh	63	    sleep 0.5	Space attempts in the condition polling helper.
 test/e2e/scenarios/33-cancel.sh	81	manifest true 1s '["sleep","60"]' "" | write_manifest	Keep the pre-deploy hook running for cancellation.

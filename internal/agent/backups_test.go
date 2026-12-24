@@ -520,13 +520,14 @@ func TestBackupRoutesNeedTheScopesOfTheTokenTable(t *testing.T) {
 	}
 }
 
-func TestBackupRunStatusAllowsOnlyChangedFilesDetailOnSuccess(t *testing.T) {
-	for _, detail := range []string{"1 file changed while archiving", "2 files changed while archiving"} {
+func TestBackupRunStatusAllowsOnlyFixedDetailsOnSuccess(t *testing.T) {
+	for _, detail := range []string{"1 file changed while archiving", "2 files changed while archiving", "1 file vanished while archiving", "1 special file skipped",
+		"2 files changed while archiving; 1 file vanished while archiving; 3 special files skipped"} {
 		if got := backupRunStatus(state.BackupRun{Status: "succeeded", Detail: detail}); got.Detail != detail {
 			t.Errorf("successful run detail = %q, want %q", got.Detail, detail)
 		}
 	}
-	for _, detail := range []string{"", "private helper output", "0 files changed while archiving", "02 files changed while archiving", "+2 files changed while archiving", "2 files changed while archiving\n", "prefix 2 files changed while archiving", "2 files changed while archiving: private"} {
+	for _, detail := range []string{"", "private helper output", "0 files changed while archiving", "02 files changed while archiving", "+2 files changed while archiving", "2 files changed while archiving\n", "prefix 2 files changed while archiving", "2 files changed while archiving: private", "1 special file skipped; private"} {
 		if got := backupRunStatus(state.BackupRun{Status: "succeeded", Detail: detail}); got.Detail != "" {
 			t.Errorf("unsafe successful run detail = %q, want empty", got.Detail)
 		}

@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"kedgr/internal/fsretry"
 )
 
 // fixtureTime is a modification time with a fraction of a second, so the archive must keep more than whole seconds.
@@ -176,7 +178,7 @@ func TestWriteArchivesTheTreeWithItsMetadata(t *testing.T) {
 	if data["dir/nested/deep/file.txt"] != "deep content" {
 		t.Errorf("content %q", data["dir/nested/deep/file.txt"])
 	}
-	want := Stats{Files: 6, Dirs: 6, Symlinks: 3, Hardlinks: 1, Skipped: 2,
+	want := Stats{Files: 6, Dirs: 6, Symlinks: 3, Hardlinks: 1, Special: 2,
 		Bytes: int64(len("deep content") + len("secret") + len("#!/bin/sh\n") + len("suid") + len("linked"))}
 	if st != want {
 		t.Errorf("stats %+v, want %+v", st, want)
@@ -234,7 +236,10 @@ func TestExtractRecreatesWhatWriteArchived(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantStats := wst
-	wantStats.Skipped = 0
+	wantStats.Special = 0
+	if wst.Special != 2 || wst.Vanished != 0 {
+		t.Errorf("special = %d, vanished = %d, want the fifo and the socket as special", wst.Special, wst.Vanished)
+	}
 	if est != wantStats {
 		t.Errorf("extract stats %+v, write stats %+v", est, wst)
 	}
@@ -352,5 +357,29 @@ func TestExtractFailsWhenTheOwnerCannotBeSet(t *testing.T) {
 	failing := func(*os.Root, string, int, int) error { return os.ErrPermission }
 	if _, err := extract(bytes.NewReader(data), t.TempDir(), failing); err == nil {
 		t.Fatal("a restore that cannot keep ownership reported success")
+	}
+}
+
+func TestWriteCountsAFIFOAndALostFileApart(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a", "b"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := syscall.Mkfifo(filepath.Join(root, "pipe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	st, err := write(&buf, root, nil, func() {
+		if err := fsretry.RemoveAll(filepath.Join(root, "b")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Vanished != 1 || st.Special != 1 || st.Files != 1 {
+		t.Errorf("vanished = %d, special = %d, files = %d, want 1, 1, 1", st.Vanished, st.Special, st.Files)
 	}
 }

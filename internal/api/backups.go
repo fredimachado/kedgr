@@ -7,16 +7,18 @@ import (
 
 // BackupEntry is one backup in object storage, as `backup list` shows it. Key names the archive and is what restore takes.
 type BackupEntry struct {
-	Key          string    `json:"key"`
-	Format       string    `json:"format"` // what the archive is: a volume's archive or a command's output
-	Backup       string    `json:"backup"`
-	App          string    `json:"app"`
-	Volume       string    `json:"volume,omitempty"` // empty for a command backup
-	Size         int64     `json:"size"`
-	SHA256       string    `json:"sha256"`
-	Finished     time.Time `json:"finished"`
-	KeyID        string    `json:"key_id,omitempty"` // the key a sealed backup needs: the ID of the state key it derives from
-	ChangedFiles int       `json:"changed_files,omitempty"`
+	Key           string    `json:"key"`
+	Format        string    `json:"format"` // what the archive is: a volume's archive or a command's output
+	Backup        string    `json:"backup"`
+	App           string    `json:"app"`
+	Volume        string    `json:"volume,omitempty"` // empty for a command backup
+	Size          int64     `json:"size"`
+	SHA256        string    `json:"sha256"`
+	Finished      time.Time `json:"finished"`
+	KeyID         string    `json:"key_id,omitempty"` // the key a sealed backup needs: the ID of the state key it derives from
+	ChangedFiles  int       `json:"changed_files,omitempty"`
+	VanishedFiles int       `json:"vanished_files,omitempty"`
+	SpecialFiles  int       `json:"special_files,omitempty"`
 }
 
 // BackupRun is one run of a backup as the API shows it, whatever its outcome.

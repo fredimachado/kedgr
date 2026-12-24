@@ -28,21 +28,23 @@ type Stats struct {
 	Dirs      int   `json:"dirs"` // the root is not counted
 	Symlinks  int   `json:"symlinks"`
 	Hardlinks int   `json:"hardlinks"`
-	Skipped   int   `json:"skipped"` // sockets, devices, FIFOs and files that vanished while the tree was read
-	Changed   int   `json:"changed"` // regular files padded or cut to their header size
-	Bytes     int64 `json:"bytes"`   // content bytes of regular files
+	Vanished  int   `json:"vanished"` // entries removed or replaced while the tree was read; a directory counts once
+	Special   int   `json:"special"`  // sockets, devices and FIFOs
+	Changed   int   `json:"changed"`  // regular files padded or cut to their header size
+	Bytes     int64 `json:"bytes"`    // content bytes of regular files
 }
 
 // rootName is the entry of the root directory itself.
 const rootName = "."
 
 // Write streams a gzip-compressed PAX tar of the tree under root to w. See the package comment for what it keeps. Sockets,
-// devices and FIFOs are skipped and counted. Entries come in lexical order, a directory before what it holds.
+// devices and FIFOs are skipped, and counted apart from the entries that vanished. Entries come in lexical order, a
+// directory before what it holds.
 func Write(w io.Writer, root string) (Stats, error) {
-	return write(w, root, nil)
+	return write(w, root, nil, nil)
 }
 
-func write(w io.Writer, root string, beforeRead func()) (Stats, error) {
+func write(w io.Writer, root string, beforeOpen func(name string), beforeRead func()) (Stats, error) {
 	var st Stats
 	r, err := os.OpenRoot(root)
 	if err != nil {
@@ -51,7 +53,7 @@ func write(w io.Writer, root string, beforeRead func()) (Stats, error) {
 	defer r.Close()
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
-	wr := &writer{tw: tw, root: r, st: &st, firstLink: map[inodeKey]string{}, beforeRead: beforeRead}
+	wr := &writer{tw: tw, root: r, st: &st, firstLink: map[inodeKey]string{}, beforeOpen: beforeOpen, beforeRead: beforeRead}
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return wr.gone(walkErr)
@@ -62,7 +64,11 @@ func write(w io.Writer, root string, beforeRead func()) (Stats, error) {
 		}
 		info, err := d.Info()
 		if err != nil {
-			return wr.gone(err)
+			if err = wr.gone(err); err == nil && d.IsDir() {
+				// WalkDir would read the directory next, fail and count the same loss again.
+				return filepath.SkipDir
+			}
+			return err
 		}
 		return wr.entry(path.Clean(filepath.ToSlash(rel)), p, info)
 	})
@@ -81,14 +87,16 @@ type writer struct {
 	st   *Stats
 	// firstLink maps an inode with more than one name to the first name that was archived.
 	firstLink map[inodeKey]string
+	// beforeOpen lets tests remove or replace a file after the walk has looked at it.
+	beforeOpen func(name string)
 	// beforeRead lets tests edit a file after its header fixes its size.
 	beforeRead func()
 }
 
-// gone absorbs the error of an entry that vanished while the tree was walked, and counts it as skipped.
+// gone absorbs the error of an entry that vanished while the tree was walked, and counts it.
 func (w *writer) gone(err error) error {
 	if errors.Is(err, fs.ErrNotExist) {
-		w.st.Skipped++
+		w.st.Vanished++
 		return nil
 	}
 	return err
@@ -124,7 +132,7 @@ func (w *writer) entry(name, abs string, info fs.FileInfo) error {
 	case mode.IsRegular():
 		return w.regular(name, info)
 	}
-	w.st.Skipped++
+	w.st.Special++
 	return nil
 }
 
@@ -139,6 +147,9 @@ func (w *writer) regular(name string, info fs.FileInfo) error {
 		w.st.Hardlinks++
 		return w.header(h)
 	}
+	if w.beforeOpen != nil {
+		w.beforeOpen(name)
+	}
 	f, err := w.root.OpenFile(name, os.O_RDONLY, 0)
 	if err != nil {
 		return w.gone(err)
@@ -150,7 +161,7 @@ func (w *writer) regular(name string, info fs.FileInfo) error {
 	}
 	if !fi.Mode().IsRegular() || !os.SameFile(info, fi) {
 		// Replaced by something else between the walk and the open.
-		w.st.Skipped++
+		w.st.Vanished++
 		return nil
 	}
 	h, err := tar.FileInfoHeader(fi, "")

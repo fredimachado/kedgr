@@ -75,51 +75,51 @@ func (a *Archiver) Archive(ctx context.Context, volume string, w io.Writer) (int
 	return n, err
 }
 
-func (a *Archiver) archive(ctx context.Context, volume string, w io.Writer) (int64, int, error) {
+func (a *Archiver) archive(ctx context.Context, volume string, w io.Writer) (int64, LeftOut, error) {
 	ctx, cancel := context.WithTimeout(ctx, maxRun)
 	defer cancel()
 	exists, err := a.Engine.VolumeExists(ctx, volume)
 	if err != nil {
-		return 0, 0, fmt.Errorf("volume lookup failed: %w", err)
+		return 0, LeftOut{}, fmt.Errorf("volume lookup failed: %w", err)
 	}
 	if !exists {
-		return 0, 0, fmt.Errorf("volume %s not found", volume)
+		return 0, LeftOut{}, fmt.Errorf("volume %s not found", volume)
 	}
 	id, err := a.create(ctx, "archive", volume)
 	if err != nil {
-		return 0, 0, err
+		return 0, LeftOut{}, err
 	}
 	defer a.removeContainer(ctx, id)
 	out, _, stderr, err := a.Engine.Attach(ctx, id, false)
 	if err != nil {
-		return 0, 0, fmt.Errorf("helper attach failed: %w", err)
+		return 0, LeftOut{}, fmt.Errorf("helper attach failed: %w", err)
 	}
 	defer out.Close()
 	if err = a.Engine.StartContainer(ctx, id); err != nil {
-		return 0, 0, fmt.Errorf("helper start failed: %w", err)
+		return 0, LeftOut{}, fmt.Errorf("helper start failed: %w", err)
 	}
 	n, err := io.Copy(w, out)
 	if err != nil {
 		a.log(ctx, "volume archive stream failed")
-		return n, 0, fmt.Errorf("volume archive stream failed: %w", err)
+		return n, LeftOut{}, fmt.Errorf("volume archive stream failed: %w", err)
 	}
 	code, err := a.Engine.WaitContainer(ctx, id)
 	if err != nil {
-		return n, 0, fmt.Errorf("helper wait failed: %w", err)
+		return n, LeftOut{}, fmt.Errorf("helper wait failed: %w", err)
 	}
 	if code != 0 {
 		a.log(ctx, "volume archive failed (helper exit %d)", code)
-		return n, 0, fmt.Errorf("volume archive failed (helper exit %d)", code)
+		return n, LeftOut{}, fmt.Errorf("volume archive failed (helper exit %d)", code)
 	}
 	var summary struct {
 		volarchive.Stats
 		Changed *int `json:"changed"`
 	}
-	if stderr == nil || stderr.Truncated() || json.Unmarshal([]byte(stderr.String()), &summary) != nil || summary.Changed == nil || *summary.Changed < 0 {
+	if stderr == nil || stderr.Truncated() || json.Unmarshal([]byte(stderr.String()), &summary) != nil || summary.Changed == nil || *summary.Changed < 0 || summary.Vanished < 0 || summary.Special < 0 {
 		a.log(ctx, "volume archive summary unavailable")
-		return n, 0, nil
+		return n, LeftOut{}, nil
 	}
-	return n, *summary.Changed, nil
+	return n, LeftOut{Changed: *summary.Changed, Vanished: summary.Vanished, Special: summary.Special}, nil
 }
 
 // ErrRestoreVolumeRemoved marks a failed restore whose newly created volume was confirmed gone.
