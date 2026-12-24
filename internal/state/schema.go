@@ -192,7 +192,8 @@ var schemaSteps = [...]schemaStep{
 
 const schemaVersion = len(schemaSteps) - 1
 
-func (s *Store) initializeSchema(keys keyFiles, fresh bool, version int) (bool, error) {
+// initializeSchema brings the database from version to schemaVersion. Version 0 is the empty file createDatabase made.
+func (s *Store) initializeSchema(keys keyFiles, version int) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -205,7 +206,7 @@ func (s *Store) initializeSchema(keys keyFiles, fresh bool, version int) (bool, 
 	var check []byte
 	rotationCommitted := false
 	err = tx.QueryRow(`SELECT value FROM metadata WHERE name='key_check'`).Scan(&check)
-	if errors.Is(err, sql.ErrNoRows) && fresh {
+	if errors.Is(err, sql.ErrNoRows) && version == 0 {
 		s.keys = keyring{current: keys.main}
 		check, err = s.seal(keyCheckName, []byte(keyCheckPlain))
 		if err == nil {

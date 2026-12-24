@@ -227,8 +227,7 @@ func open(stateDir, keyFile, environment, synchronous string, guardFresh bool) (
 			return nil, err
 		}
 	}
-	fresh, err := prepareDatabase(stateDir)
-	if err != nil {
+	if err := prepareDatabase(stateDir, environment, synchronous, keys); err != nil {
 		owner.Close() //nolint:errcheck // The database preparation error determines the result.
 		return nil, err
 	}
@@ -243,19 +242,20 @@ func open(stateDir, keyFile, environment, synchronous string, guardFresh bool) (
 		s.Close() //nolint:errcheck // The initialization error determines the result; close releases the store.
 		return nil, err
 	}
-	// Switching to WAL can flush a fresh database. The DSN sets synchronous
-	// first, and WAL persists after the connection closes.
-	if _, err = db.Exec(`PRAGMA journal_mode=WAL;`); err != nil {
-		return fail(err)
-	}
+	// Switching to WAL writes to the file, so a database that is refused must be refused before it.
 	var version int
 	if err = db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return fail(err)
 	}
-	if !fresh && (version < 1 || version > schemaVersion) {
+	if version < 1 || version > schemaVersion {
 		return fail(errors.New("unsupported or uninitialized state schema"))
 	}
-	rotationCommitted, err := s.initializeSchema(keys, fresh, version)
+	// Switching to WAL can flush a new database. The DSN sets synchronous
+	// first, and WAL persists after the connection closes.
+	if _, err = db.Exec(`PRAGMA journal_mode=WAL;`); err != nil {
+		return fail(err)
+	}
+	rotationCommitted, err := s.initializeSchema(keys, version)
 	if err != nil {
 		return fail(err)
 	}

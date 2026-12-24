@@ -52,3 +52,21 @@ func TestReadServersGivesEachRegisteredServer(t *testing.T) {
 		t.Fatalf("ReadServers = %+v, %v, want the registered server", remotes, err)
 	}
 }
+
+// The agent reads its servers before it opens the cluster store, so a first start that was killed while it created the
+// store must leave one that answers no servers, or no later start reaches the open.
+func TestReadServersAfterAnInterruptedFirstOpen(t *testing.T) {
+	for step, name := range map[int]string{1: "file created", 2: "schema committed", 3: "renamed"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			c := ClusterConfig{StateDir: filepath.Join(dir, "cluster"), KeyFile: filepath.Join(dir, "cluster.key")}
+			if err := os.WriteFile(c.KeyFile, make([]byte, 32), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			state.InterruptFirstOpenForTest(t, c.StateDir, c.KeyFile, ClusterEnvironment, step)
+			if remotes, err := ReadServers(t.Context(), c); err != nil || remotes != nil {
+				t.Fatalf("ReadServers = %+v, %v, want none", remotes, err)
+			}
+		})
+	}
+}

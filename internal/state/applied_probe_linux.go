@@ -76,7 +76,7 @@ func probeHandoffRow(ctx context.Context, tx *sql.Tx, env string) (Handoff, bool
 //
 // done closes the database and removes any copy.
 func openReadOnly(ctx context.Context, path string) (db *sql.DB, done func(), err error) {
-	if err := checkPrivateFile(path, false); err != nil {
+	if err := checkPrivateFile(path); err != nil {
 		return nil, nil, err
 	}
 	if err := checkSQLiteHeader(path); err != nil {
@@ -91,7 +91,7 @@ func openReadOnly(ctx context.Context, path string) (db *sql.DB, done func(), er
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := checkPrivateFile(path+suffix, false); err != nil {
+		if err := checkPrivateFile(path + suffix); err != nil {
 			return nil, nil, err
 		}
 		present[suffix] = true

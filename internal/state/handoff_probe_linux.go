@@ -118,7 +118,7 @@ func SwapCopy(ctx context.Context, dir, next, discarded string) error {
 		return err
 	}
 	for _, p := range []string{path, next} {
-		if err := checkPrivateFile(p, false); err != nil {
+		if err := checkPrivateFile(p); err != nil {
 			return err
 		}
 	}
@@ -182,7 +182,7 @@ func PublishCopy(dir, part string) error {
 		return err
 	}
 	defer owner.Close()
-	if err := checkPrivateFile(part, false); err != nil {
+	if err := checkPrivateFile(part); err != nil {
 		return err
 	}
 	if err := noSidecars(part); err != nil {
