@@ -611,11 +611,7 @@ func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
 			return errIngressState
 		}
 	}
-	if err := s.finishAccess(ctx, work.Access); err != nil {
-		return err
-	}
-	// The cleanup may have ended the last application that had the session.
-	return s.recordSession(ctx)
+	return s.finishAccess(ctx, work.Access)
 }
 
 // storeRoute records the route of one wanted hostname. before is the row of an earlier run, if any; action is what the

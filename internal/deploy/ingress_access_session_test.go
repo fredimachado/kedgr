@@ -142,6 +142,91 @@ func TestAccessSessionFollowsApplicationsPastADNSFailure(t *testing.T) {
 	}
 }
 
+// TestAccessSessionIgnoresAPublicAppsManifest deploys a public app whose manifest names another session. No application
+// gets it, so the stored session stays the one web's application has, until a deploy of web changes it.
+func TestAccessSessionIgnoresAPublicAppsManifest(t *testing.T) {
+	f := newIngressFixture(t)
+	protectedReleases(t, f)
+	public := protectedManifest(t, accessDecl(sessionPolicies, "1h"), imageApp("api", "", accessHost))
+	f.cf.FailRequests("POST", "/zones/", http.StatusInternalServerError)
+	if op := f.deploy("api-1", "api", apiFirst, public); op.State != "failed" || op.Err != errIngressPublish.Text() {
+		t.Fatalf("deploy %s: %s", op.State, op.Err)
+	}
+	f.cf.ClearFailures()
+	checkSession(t, f, "after the public deploy failed at DNS", "24h")
+	f.deployed("api-2", "api", apiSecond, public)
+	checkSession(t, f, "after the public deploy", "24h")
+	rollbackSession(t, f, "web", accessSibling, "24h")
+	f.deployed("web-3", "web", apiFirst, protectedManifest(t, accessDecl(sessionPolicies, "1h"), imageApp("web", "family", accessSibling)))
+	checkSession(t, f, "after the deploy of the protected app", "1h")
+}
+
+// TestRollbackKeepsTheStoredSession rolls web back to a release whose manifest names the session api's application still
+// has. The rollback gives web the stored session, so that one stays stored.
+func TestRollbackKeepsTheStoredSession(t *testing.T) {
+	f := newIngressFixture(t)
+	protectedReleases(t, f)
+	f.deployed("api", "api", apiFirst, protectedManifest(t, accessDecl(sessionPolicies, "24h"), imageApp("api", "family", accessHost)))
+	f.deployed("web-3", "web", apiFirst, protectedManifest(t, accessDecl(sessionPolicies, "1h"), imageApp("web", "family", accessSibling)))
+	checkSession(t, f, "after the deploy with a new session", "1h")
+	rollbackSession(t, f, "web", accessSibling, "1h")
+	checkSession(t, f, "after the rollback", "1h")
+}
+
+// TestAccessSessionSpelling asks for a session of the same length in other words. The application is left alone and only
+// the row of a hostname the pass publishes takes the new spelling, so the stored session is one an application row has.
+func TestAccessSessionSpelling(t *testing.T) {
+	// Decoding a manifest settles the spelling, but the agent takes the one a client sends.
+	respelled := func(app string) manifest.Manifest {
+		m := protectedManifest(t, accessDecl(sessionPolicies, ""), app)
+		session := "1440m"
+		m.Ingress.Cloudflare.Access.Session = &session
+		return m
+	}
+	f := newIngressFixture(t)
+	protectedReleases(t, f)
+	f.deployed("api", "api", apiFirst, respelled(imageApp("api", "", accessHost)))
+	checkSession(t, f, "after the public deploy", "24h")
+	n := writeCount(f)
+	f.deployed("web-3", "web", apiFirst, respelled(imageApp("web", "family", accessSibling)))
+	if got := kindsOf(writeLog(f, n), "app_create", "app_update"); len(got) != 0 {
+		t.Errorf("the same session in other words wrote %q", got)
+	}
+	checkSession(t, f, "after the deploy of the protected app", "1440m")
+}
+
+func TestAppliedSession(t *testing.T) {
+	block := func(session string) *manifest.CloudflareAccess { return &manifest.CloudflareAccess{Session: &session} }
+	for _, tc := range []struct {
+		name   string
+		stored string
+		rows   []string // the sessions of the recorded applications
+		access *manifest.CloudflareAccess
+		want   string
+	}{
+		{"an application has the block's session", "24h", []string{"1h"}, block("1h"), "1h"},
+		{"one of several has it", "24h", []string{"24h", "1h"}, block("1h"), "1h"},
+		{"an application has the default session", "24h", []string{"168h"}, &manifest.CloudflareAccess{}, "168h"},
+		{"no application has it", "24h", []string{"24h"}, block("1h"), "24h"},
+		{"no application has it and none is stored", "", []string{"24h"}, block("1h"), ""},
+		{"an application has it in other words", "1h", []string{"24h"}, block("1440m"), "24h"},
+		{"zero", "24h", []string{"0s"}, block("0s"), "0s"},
+		{"no block", "24h", []string{"24h", "1h"}, nil, "24h"},
+		{"no application", "24h", nil, block("1h"), "1h"},
+		{"no application and no block", "24h", nil, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var apps []state.AccessApplication
+			for _, s := range tc.rows {
+				apps = append(apps, state.AccessApplication{Session: s})
+			}
+			if got := appliedSession(tc.stored, apps, tc.access); got != tc.want {
+				t.Errorf("session %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestAccessSessionStaysWhenApplyFailsBeforeAccess changes the session in an ingress apply that cannot read the tunnel
 // token: the application keeps the old session, and so does the environment.
 func TestAccessSessionStaysWhenApplyFailsBeforeAccess(t *testing.T) {
@@ -158,7 +243,7 @@ func TestAccessSessionStaysWhenApplyFailsBeforeAccess(t *testing.T) {
 }
 
 // TestUnchangedDeployLeavesTheIngressRow counts the updates of the stored ingress: a deploy that changes no session makes
-// none, with the Access block and without it.
+// none, with the Access block and without it. Removing managed ingress makes one, once the last application is gone.
 func TestUnchangedDeployLeavesTheIngressRow(t *testing.T) {
 	dir := t.TempDir()
 	f := newIngressFixtureWithStore(t, openStoreAt(t, dir))
@@ -205,5 +290,9 @@ func TestUnchangedDeployLeavesTheIngressRow(t *testing.T) {
 	f.deployed("web-4", "web", apiSecond, protectedManifest(t, accessDecl(sessionPolicies, "1h"), web))
 	if got := updates(); !slices.Equal(got, []string{"1h"}) {
 		t.Errorf("updates of a changed session %q, want one", got)
+	}
+	f.applyIngress("remove", plainManifest(t))
+	if got := updates(); !slices.Equal(got, []string{"1h", ""}) {
+		t.Errorf("updates after the removal %q, want one more", got)
 	}
 }
