@@ -133,6 +133,9 @@ func TestReferenceTextOfAnUnknownSectionListsTheSections(t *testing.T) {
 	if err == nil {
 		t.Fatal("an unknown section is accepted")
 	}
+	if !strings.Contains(err.Error(), `unknown section or key "nope"`) {
+		t.Errorf("error %q lacks the unknown-section wording", err)
+	}
 	for _, s := range Sections {
 		if !strings.Contains(err.Error(), s.Name) {
 			t.Errorf("the error %q does not list the section %s", err, s.Name)

@@ -9,20 +9,20 @@ import (
 	"kedgr/internal/manifest"
 )
 
-// runDocs prints the manifest reference, or one section of it. It is local: it reads the reference built into this binary,
-// so it needs no agent, no manifest and no CLI configuration.
+// runDocs prints the manifest reference, one section, or one key. It is local: it reads the reference built into this
+// binary, so it needs no agent, no manifest and no CLI configuration.
 func runDocs(args []string, out, errout io.Writer) int {
-	if code, ok := manualHelp(args, out, errout, "docs", " [SECTION]", nil, nil); ok {
+	if code, ok := manualHelp(args, out, errout, "docs", " [SECTION|KEY]", nil, nil); ok {
 		return code
 	}
-	const docsUsage = "usage: kedgr docs [SECTION]"
+	const docsUsage = "usage: kedgr docs [SECTION|KEY]"
 	var section string
 	for _, a := range args {
 		switch {
 		case strings.HasPrefix(a, "-"):
 			return refuseUsage(errout, fmt.Sprintf("unknown flag %s", a), docsUsage, false)
 		case section != "":
-			return refuseUsage(errout, "docs takes at most one section", docsUsage, false)
+			return refuseUsage(errout, "docs takes at most one section or key", docsUsage, false)
 		default:
 			section = a
 		}

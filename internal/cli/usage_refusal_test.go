@@ -205,13 +205,13 @@ func TestUsageRefusalsPrintTheUsageLine(t *testing.T) {
 			name:    "manual help unknown flag",
 			args:    []string{"docs", "--help", "--bogus"},
 			refusal: "unknown flag --bogus",
-			usage:   "usage: kedgr docs [SECTION]",
+			usage:   "usage: kedgr docs [SECTION|KEY]",
 		},
 		{
 			name:    "docs unknown flag",
 			args:    []string{"docs", "--bogus"},
 			refusal: "unknown flag --bogus",
-			usage:   "usage: kedgr docs [SECTION]",
+			usage:   "usage: kedgr docs [SECTION|KEY]",
 		},
 		{
 			name:    "config schema refused flag",
