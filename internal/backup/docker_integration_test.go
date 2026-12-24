@@ -94,7 +94,7 @@ func buildHelperImage(t *testing.T, ctx context.Context, e engine.Host) string {
 		t.Fatalf("find go: %v", err)
 	}
 	bin := filepath.Join(t.TempDir(), "kedgr")
-	cmd := exec.Command(goBin, "build", "-o", bin, "kedgr/cmd/kedgr")
+	cmd := exec.Command(goBin, "build", "-buildvcs=false", "-o", bin, "kedgr/cmd/kedgr")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)

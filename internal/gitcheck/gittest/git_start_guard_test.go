@@ -106,10 +106,11 @@ type noImports struct{}
 
 func (noImports) Import(string) (*types.Package, error) { return nil, errors.New("not loaded") }
 
-// isTestCode reports whether only tests use the file: a test file, one that imports testing, or one in test/ or in a helper
-// package such as cftest.
+// isTestCode reports whether only tests use the file: a test file, one that imports testing, or one in test/, in
+// scripts/vault/, whose Go code only tests the scripts there, or in a helper package such as cftest.
 func isTestCode(name string, file *ast.File) bool {
-	return strings.HasSuffix(name, "_test.go") || imports(file, "testing") || strings.HasPrefix(name, "test/") || strings.HasSuffix(path.Dir(name), "test")
+	return strings.HasSuffix(name, "_test.go") || imports(file, "testing") || strings.HasPrefix(name, "test/") ||
+		strings.HasPrefix(name, "scripts/vault/") || strings.HasSuffix(path.Dir(name), "test")
 }
 
 func imports(file *ast.File, name string) bool {
@@ -180,6 +181,21 @@ func TestGitStartsOnlyInGittest(t *testing.T) {
 	}
 	if inHelper != 1 {
 		t.Errorf("found %d starts of git in %s, want the one in Command", inHelper, helper)
+	}
+}
+
+func TestIsTestCode(t *testing.T) {
+	for name, want := range map[string]bool{
+		"internal/cli/deploy_test.go":          true,
+		"internal/cloudflare/cftest/server.go": true,
+		"test/faketrivy/main.go":               true,
+		"scripts/vault/internal/fake/jq.go":    true,
+		"internal/gitcheck/gitcheck.go":        false,
+		"scripts/lowvaluetests/main.go":        false,
+	} {
+		if got := isTestCode(name, &ast.File{}); got != want {
+			t.Errorf("%s: test code %v, want %v", name, got, want)
+		}
 	}
 }
 

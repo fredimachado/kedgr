@@ -318,7 +318,7 @@ func buildFake(t *testing.T) string {
 	if runtime.GOOS == "windows" {
 		out += ".exe"
 	}
-	cmd := exec.Command("go", "build", "-race=false", "-o", out, ".")
+	cmd := exec.Command("go", "build", "-race=false", "-buildvcs=false", "-o", out, ".")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if body, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build faketrivy: %v\n%s", err, body)

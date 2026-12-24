@@ -188,6 +188,8 @@ func TestChangeCommandsRefuseFlagsTheyDoNotUse(t *testing.T) {
 // TestChangeCommandsStillAcceptTheFlagsTheyUse gives every change command each flag it reads: none may be refused as a
 // flag of the command. The agent fails every request, so the commands end with their own errors.
 func TestChangeCommandsStillAcceptTheFlagsTheyUse(t *testing.T) {
+	// deploy asks git about the current folder, which must not be in the developer's checkout.
+	t.Chdir(t.TempDir())
 	var calls atomic.Int32
 	server := countingAgent(&calls)
 	defer server.Close()

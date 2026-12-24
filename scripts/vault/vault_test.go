@@ -68,7 +68,7 @@ func buildFake() error {
 		return fmt.Errorf("find go: %w", err)
 	}
 	// Keep the fake plain even if the parent's GOFLAGS includes -race.
-	cmd := exec.Command(goBin, "build", "-race=false", "-o", fakeBWPath(), "./internal/fake/cmd/fakecli")
+	cmd := exec.Command(goBin, "build", "-race=false", "-buildvcs=false", "-o", fakeBWPath(), "./internal/fake/cmd/fakecli")
 	cmd.Env = scrubVaultEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("build fake CLI: %w\n%s", err, out)

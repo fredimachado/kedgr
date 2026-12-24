@@ -168,6 +168,8 @@ func TestReadOnlyCommandsPrintNoBanner(t *testing.T) {
 
 // TestEveryOtherChangeCommandPrintsOne: every covered change command outside the approved read-only set prints one banner.
 func TestEveryOtherChangeCommandPrintsOne(t *testing.T) {
+	// deploy asks git about the current folder, which must not be in the developer's checkout.
+	t.Chdir(t.TempDir())
 	var calls atomic.Int32
 	server := countingAgent(&calls)
 	defer server.Close()

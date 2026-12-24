@@ -48,8 +48,10 @@
   every new connection, so repeated registrations slow store opens.
 - Start `git` in a Go test only through `gittest`, which drops inherited
   `GIT_*` variables and the contributor's Git settings, so a run from a hook or
-  `git rebase -x` changes only the fixture (`TestGitStartsOnlyInGittest`). The
-  e2e scenarios run `git` in the shell: clear `GIT_*` before you start them.
+  `git rebase -x` changes only the fixture (`TestGitStartsOnlyInGittest`).
+  Build fixture programs with `-buildvcs=false`, because `go build` runs `git`
+  too. The e2e scenarios run `git` in the shell: clear `GIT_*` before you start
+  them.
 - Default agent tests' `CloudflareAPIURL` and other outside API bases to
   `https://` plus `dialtest.Refused`, using `dialtest.Dial`, unless the test
   explicitly supplies a local fake, so a doctor check cannot reach a real API.
