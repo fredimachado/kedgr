@@ -61,8 +61,13 @@ func TestInheritedRepositoryStaysUnchanged(t *testing.T) {
 	defer func() {
 		if after := contents(t, other); !maps.Equal(before, after) {
 			for path, content := range after {
-				if before[path] != content {
-					t.Errorf("%s changed from %q to %q", path, before[path], content)
+				if old, ok := before[path]; !ok || old != content {
+					t.Errorf("%s changed from %q to %q", path, old, content)
+				}
+			}
+			for path := range before {
+				if _, ok := after[path]; !ok {
+					t.Errorf("%s is gone", path)
 				}
 			}
 			t.Error("a helper changed the repository that GIT_DIR names")
@@ -75,6 +80,33 @@ func TestInheritedRepositoryStaysUnchanged(t *testing.T) {
 	commitAll(t, dir)
 	if got := Run(t, dir, "show", "HEAD:kedgr.yml"); got != "project: demo" {
 		t.Errorf("the helper committed %q", got)
+	}
+}
+
+// git 2.25 starts gc --auto after every commit, whatever gc.auto says, so only the setting shows that it ends at once.
+func TestCommitLeavesNoGitRunning(t *testing.T) {
+	dir := t.TempDir()
+	Init(t, dir)
+	for name, want := range map[string]string{"maintenance.auto": "false", "gc.auto": "0"} {
+		out, err := Command(t, dir, "config", "--get", name).Output()
+		if got := strings.TrimSpace(string(out)); got != want {
+			t.Errorf("%s = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	writeFile(t, filepath.Join(dir, "kedgr.yml"), "project: demo\n")
+	Run(t, dir, "add", "-A")
+	trace := filepath.Join(t.TempDir(), "trace")
+	cmd := Command(t, dir, "commit", "-q", "-m", "change")
+	cmd.Env = append(cmd.Env, "GIT_TRACE="+trace)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data); !strings.Contains(got, "built-in: git commit") || strings.Contains(got, "maintenance run") {
+		t.Errorf("want a commit that starts no maintenance, traced:\n%s", got)
 	}
 }
 
