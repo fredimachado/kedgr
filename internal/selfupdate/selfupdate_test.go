@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"kedgr/internal/dirtest"
 	"kedgr/internal/releasesig"
 	"kedgr/internal/selfupdate/selfupdatetest"
 )
@@ -871,6 +872,42 @@ func TestSymlinkKeepsTheLink(t *testing.T) {
 	}
 	if _, err := os.Lstat(linkPath + ".old"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("unexpected %s.old beside symlink: %v", linkPath, err)
+	}
+}
+
+// Package managers reach the installed version through such a junction.
+func TestUpdateBelowADirectoryJunctionReplacesTheRealFile(t *testing.T) {
+	served := testBinaryBytes(t)
+	prev := []byte("previous binary behind a junction")
+	dir := testTempDir(t)
+	realDir := filepath.Join(dir, "real")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := installTestTarget(t, realDir, targetName(), prev, 0o755)
+	junc := filepath.Join(dir, "current")
+	dirtest.Junction(t, junc, realDir)
+
+	site := selfupdatetest.NewSite(t)
+	site.Latest = "v2.1.0"
+	site.Publish("v2.1.0", AssetName(runtime.GOOS, runtime.GOARCH), served)
+	t.Setenv("KEDGR_SELFUPDATE_HELPER", "v2.1.0")
+
+	res, err := Run(context.Background(), baseConfig(site, filepath.Join(junc, targetName()), "v2.0.0"), Request{})
+	if err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	if res.Status != StatusUpdated || res.Path != target || res.Previous != target+".old" {
+		t.Fatalf("Result = %+v, want Path=%s", res, target)
+	}
+	if info, err := os.Lstat(junc); err != nil || info.Mode()&fs.ModeIrregular == 0 {
+		t.Fatalf("junction after the update: %v, %v", info, err)
+	}
+	if got := fileSHA256(t, target); got != bytesSHA256(served) {
+		t.Fatalf("target hash = %s, want %s", got, bytesSHA256(served))
+	}
+	if got, err := os.ReadFile(target + ".old"); err != nil || !bytes.Equal(got, prev) {
+		t.Fatalf(".old = (%q, %v), want %q", got, err, prev)
 	}
 }
 

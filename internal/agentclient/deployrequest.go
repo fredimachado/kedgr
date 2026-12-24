@@ -15,6 +15,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/gitcheck"
 	"kedgr/internal/manifest"
+	"kedgr/internal/realpath"
 )
 
 // UsageError is a deploy request that the caller got wrong, as opposed to a manifest or file that cannot be used.
@@ -133,22 +134,17 @@ func ReadComposeFile(dir, file string) (string, error) {
 	if err != nil {
 		return "", outside
 	}
-	if resolved, e := filepath.EvalSymlinks(root); e == nil {
-		root = resolved
-	}
-	inside := func(p string) bool {
-		rel, e := filepath.Rel(root, p)
-		return e == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
-	}
+	// root stays as given: below a junction, a link with ".." leads elsewhere from the folder the junction leads to.
 	path := filepath.Join(root, manifest.FilePath(file))
-	if !inside(path) {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", outside
 	}
-	resolved, err := filepath.EvalSymlinks(path)
+	resolved, err := realpath.Resolve(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", errors.New("compose file not found")
 	}
-	if err != nil || !inside(resolved) {
+	if err != nil || !below(resolved, root) {
 		return "", outside
 	}
 	info, err := os.Stat(resolved)
@@ -168,4 +164,26 @@ func ReadComposeFile(dir, file string) (string, error) {
 		return "", manifest.ErrComposeFile
 	}
 	return string(b), nil
+}
+
+// below reports whether file, a path with no links left in it, is in the folder dir or in a folder of it. It asks which
+// folders these are and does not compare their names: one folder can be named in several ways, and filepath.Rel takes the
+// names of some two folders for one.
+func below(file, dir string) bool {
+	want, err := os.Stat(dir)
+	if err != nil {
+		return false
+	}
+	for parent := filepath.Dir(file); ; parent = filepath.Dir(parent) {
+		info, err := os.Stat(parent)
+		if err != nil {
+			return false
+		}
+		if os.SameFile(want, info) {
+			return true
+		}
+		if parent == filepath.Dir(parent) {
+			return false
+		}
+	}
 }

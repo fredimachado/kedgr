@@ -1,4 +1,3 @@
-// Package dirtest makes a directory unreadable for a test, on every OS the tests run on.
 package dirtest
 
 import (
