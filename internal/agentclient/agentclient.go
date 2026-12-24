@@ -166,6 +166,29 @@ func RefuseUsage(errout io.Writer, message, usage string) int {
 	return 2
 }
 
+// FlagNames are the names of every flag of every Kedgr command. TestFlagNamesListEveryFlag keeps the list complete.
+var FlagNames = strings.Fields(`
+	abort account-id adopt agent all allow-recreate backup binary bucket bytes check cleanup cluster
+	cluster-alerts cluster-secret commit config confirm context delete-token detailed-exitcode diff dir
+	disable-trivy dry-run e enable-trivy endpoint exec expires f follow format from grep h healthy help host i
+	interactive into json key-file leave listen local lock-wait m manifest-dir mark-retired message name network
+	new-token no-browser no-install-docker object origin out overlay permissions project protected purge region
+	registry remove replace replace-existing replica replicas request-id resume revert-schema revoke role run
+	save-token scope server service show-token since tail timeout to token-env tree trivy-hour tunnel url user
+	verbose version volumes watch
+`)
+
+// FlagValueRefusal is the refusal of a value that is itself a Kedgr flag, or "" for any other value. Taken as the value,
+// that flag would be lost without a word once name is given again. Only a known flag is named: any other word may be a
+// secret.
+func FlagValueRefusal(name, value string) string {
+	word, dashed := strings.CutPrefix(value, "-")
+	if !dashed || !slices.Contains(FlagNames, strings.TrimPrefix(word, "-")) {
+		return ""
+	}
+	return fmt.Sprintf("%s requires a value, but the next word is the flag %s", name, value)
+}
+
 // EnvironmentName is the environment a command means. given says whether -e was on the command line: when it was, flag is
 // the answer, an empty one included, so -e "$EMPTY" never falls through to the variable. When it was not, the answer is
 // $KEDGR_ENV, and fromVariable reports that the variable gave it.

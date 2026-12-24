@@ -77,10 +77,11 @@ func runSkillInstall(args []string, out, errout io.Writer) int {
 	})
 	user := fs.Bool("user", false, "")
 	helpArgs := flagSetHelpArgs(fs, args)
+	parse := parseFlagSet
 	if helpArgs != nil {
-		args = helpArgs
+		args, parse = helpArgs, (*flag.FlagSet).Parse // Help wins, as in flagSetHelp.
 	}
-	if err := fs.Parse(args); err != nil {
+	if err := parse(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 0 || (*user && dirGiven) || dir == "" {

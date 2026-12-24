@@ -7,6 +7,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"kedgr/internal/agentclient"
 )
 
 const commandHelpUsage = "usage: kedgr help <command> [subcommand]"
@@ -193,25 +195,59 @@ func (flags localFlags) help(args []string, out, errout io.Writer, command strin
 	return manualHelp(args, out, errout, command, " [flags]", switches, values)
 }
 
-func (flags localFlags) parse(args []string) (string, bool) {
+func (flags localFlags) index(name string) int {
+	return slices.IndexFunc(flags, func(option localFlag) bool { return option.name == name })
+}
+
+// parse sets the flags in args. When it stops, arg is the word it could not use, or refusal says which flag stands where a
+// value belongs.
+func (flags localFlags) parse(args []string) (arg, refusal string, ok bool) {
 	for i := 0; i < len(args); i++ {
 		name := args[i]
-		index := slices.IndexFunc(flags, func(option localFlag) bool { return option.name == name })
+		index := flags.index(name)
 		if index == -1 {
-			return name, false
+			return name, "", false
 		}
 		option := flags[index]
 		var value string
 		if option.takesValue {
 			i++
 			if i == len(args) {
-				return name, false
+				return name, "", false
 			}
 			value = args[i]
+			if refusal := agentclient.FlagValueRefusal(name, value); refusal != "" {
+				return "", refusal, false
+			}
 		}
 		option.set(value)
 	}
-	return "", true
+	return "", "", true
+}
+
+// parseFlagSet is fs.Parse for a command line. It refuses a value that is a Kedgr flag, in the way fs reports its own errors.
+func parseFlagSet(fs *flag.FlagSet, args []string) error {
+	for i := 0; i < len(args) && args[i] != "--" && args[i] != "-" && strings.HasPrefix(args[i], "-"); i++ {
+		if !takesNextWord(fs, args[i]) || i+1 == len(args) {
+			continue
+		}
+		i++
+		if refusal := agentclient.FlagValueRefusal(args[i-1], args[i]); refusal != "" {
+			fmt.Fprintln(fs.Output(), refusal)
+			if fs.Usage != nil {
+				fs.Usage()
+			}
+			return agentclient.UsageError(refusal)
+		}
+	}
+	return fs.Parse(args)
+}
+
+// takesNextWord reports whether arg is a flag of fs whose value is the next word.
+func takesNextWord(fs *flag.FlagSet, arg string) bool {
+	name, _, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+	f := fs.Lookup(name)
+	return f != nil && !inline && flagTakesValue(f)
 }
 
 // flagSetHelp follows flag.FlagSet's token boundaries, including its first positional argument and inline values.
@@ -250,8 +286,7 @@ func flagSetHelpArgs(fs *flag.FlagSet, args []string) []string {
 			continue
 		}
 		start := i
-		name, _, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
-		if f := fs.Lookup(name); f != nil && !inline && flagTakesValue(f) && i+1 < len(args) {
+		if takesNextWord(fs, arg) && i+1 < len(args) {
 			i++
 		}
 		if helpArgs != nil {

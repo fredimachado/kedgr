@@ -117,7 +117,7 @@ func parseMigrate(args []string, errout io.Writer) (migrateCommand, int) {
 	var c migrateCommand
 	f := &c.f
 	fset := migrateFlagSet(f, errout)
-	if err := fset.Parse(args); err != nil {
+	if err := parseFlagSet(fset, args); err != nil {
 		return c, 2
 	}
 	var envGiven, hostGiven, serverGiven bool

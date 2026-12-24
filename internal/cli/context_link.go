@@ -23,7 +23,7 @@ func runContextLink(args []string, out, errout io.Writer) int {
 	if code, ok := flagSetHelp(fset, args, out, "usage: "+contextLinkSyntax); ok {
 		return code
 	}
-	if err := fset.Parse(args); err != nil {
+	if err := parseFlagSet(fset, args); err != nil {
 		return 2
 	}
 	if fset.NArg() != 0 || opts.dir == "" {
@@ -82,7 +82,7 @@ func runContextUnlink(args []string, out, errout io.Writer) int {
 	if code, ok := flagSetHelp(fset, args, out, "usage: "+contextUnlinkSyntax); ok {
 		return code
 	}
-	if err := fset.Parse(args); err != nil {
+	if err := parseFlagSet(fset, args); err != nil {
 		return 2
 	}
 	if fset.NArg() != 0 || !scope.ValidProject(opts.project) {

@@ -587,7 +587,7 @@ func setupFlagSet(opts *setupCLIFlags, errout io.Writer) *flag.FlagSet {
 
 func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *setupCLIFlags) (setupFlags, setupFrom, int) {
 	f := &opts.setupFlags
-	if err := fset.Parse(args); err != nil {
+	if err := parseFlagSet(fset, args); err != nil {
 		return setupFlags{}, setupFrom{}, 2
 	}
 	var envGiven, hostGiven, serverGiven, purgeGiven, configGiven bool

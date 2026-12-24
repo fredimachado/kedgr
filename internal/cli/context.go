@@ -121,7 +121,7 @@ func runContextCurrent(args []string, out, errout io.Writer) int {
 	if code, ok := flagSetHelp(fset, args, out, "usage: "+contextCurrentSyntax); ok {
 		return code
 	}
-	if fset.Parse(args) != nil {
+	if parseFlagSet(fset, args) != nil {
 		return 2
 	}
 	in := selectionInput{contexts: opts.contexts, project: opts.project, env: opts.env, config: opts.config, dir: opts.dir}
@@ -179,7 +179,7 @@ func runContextAdd(args []string, out, errout io.Writer) int {
 	if code, ok := flagSetHelp(fset, args, out, "usage: "+contextAddSyntax); ok {
 		return code
 	}
-	if err := fset.Parse(args); err != nil {
+	if err := parseFlagSet(fset, args); err != nil {
 		return 2
 	}
 	usage := func(format string, a ...any) int {
@@ -335,7 +335,7 @@ func runContextList(args []string, out, errout io.Writer) (code int) {
 	if code, ok := flagSetHelp(fset, args, out, "usage: "+contextListSyntax); ok {
 		return code
 	}
-	if err := fset.Parse(args); err != nil {
+	if err := parseFlagSet(fset, args); err != nil {
 		return 2
 	}
 	if fset.NArg() != 0 {
@@ -516,7 +516,7 @@ func runContextRemove(args []string, out, errout io.Writer) (code int) {
 	if code, ok := flagSetHelp(fset, args, out, "usage: "+contextRemoveSyntax); ok {
 		return code
 	}
-	if err := fset.Parse(args); err != nil {
+	if err := parseFlagSet(fset, args); err != nil {
 		return 2
 	}
 	usage := func(format string, a ...any) int {

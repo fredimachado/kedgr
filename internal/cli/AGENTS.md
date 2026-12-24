@@ -6,6 +6,11 @@
 - A CLI command that does not run a command refuses arguments after `--` with
   its usage line and exit 2, before any request. A flag the operator typed is
   never silently dropped.
+- A flag that takes a value refuses another Kedgr flag as that value, of any
+  command, because the flag would be lost if the first one is given again.
+  Every parser asks `agentclient.FlagValueRefusal`; a command built on `flag`
+  parses with `parseFlagSet`, not `fs.Parse`. Add a new flag's name to
+  `agentclient.FlagNames`.
 - Validate positional arguments and usage before resolving the target, config
   or credentials, so a usage mistake always gets the usage line and exit 2.
 - An offline Compose check reads literal input and defers any prediction that

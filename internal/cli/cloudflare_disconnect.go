@@ -31,7 +31,7 @@ func runCloudflareDisconnect(args []string, out, errout io.Writer) (code int) {
 	if helpCode, ok := flagSetHelp(fset, args, out, usageLine); ok {
 		return helpCode
 	}
-	if fset.Parse(args) != nil {
+	if parseFlagSet(fset, args) != nil {
 		return 2
 	}
 	recordSelectionVisits(fset, &opts.selection)

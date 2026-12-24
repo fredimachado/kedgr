@@ -185,6 +185,9 @@ type commandFlags struct {
 	pos, command, given, versions []string
 	contexts                      []string
 	help                          bool
+	// swallowed is the refusal of the first value that is a flag. It is not an error of the parse, because
+	// help wins over it.
+	swallowed string
 	// selection is the shared resolver's result for deploy and apply with --context, kept so a local source failure names
 	// its directory and whether it is linked; it is the zero value for every other invocation.
 	selection commandSelection
@@ -257,6 +260,9 @@ func parseDeploymentArgs(cmd string, args []string) (commandFlags, error) {
 			}
 			i++
 			v := args[i]
+			if f.swallowed == "" {
+				f.swallowed = agentclient.FlagValueRefusal(a, v)
+			}
 			if a == "--context" && v == "--" {
 				return f, agentclient.UsageError("--context requires PROJECT/ENV")
 			}
@@ -715,6 +721,9 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 		return refuseUsage(errout, fmt.Sprintf("%s accepts no arguments after --", cmd), changeUsage(cmd, nil, false), false)
 	}
 	f, err := parseDeploymentArgs(cmd, args)
+	if f.swallowed != "" && !f.help {
+		return refuseUsage(errout, f.swallowed, changeUsage(cmd, f.pos, len(f.contexts) != 0), !f.json)
+	}
 	if err != nil {
 		return refuseUsage(errout, err.Error(), changeUsage(cmd, f.pos, len(f.contexts) != 0), false)
 	}

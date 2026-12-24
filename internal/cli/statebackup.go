@@ -54,7 +54,7 @@ func runStateRestore(args []string, out, errout io.Writer) (code int) {
 	if code, ok := flagSetHelp(fs, args, out, stateRestoreUsage); ok {
 		return code
 	}
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagSet(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 0 || opts.endpoint == "" || opts.bucket == "" || opts.object == "" || opts.dir == "" || opts.keyFile == "" {

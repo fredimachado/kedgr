@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"strings"
@@ -48,8 +49,8 @@ func runConfigSchema(args []string, out, errout io.Writer) int {
 	if code, ok := flags.help(args, out, errout, "config schema"); ok {
 		return code
 	}
-	if arg, ok := flags.parse(args); !ok {
-		msg := "config schema takes no argument"
+	if arg, refusal, ok := flags.parse(args); !ok {
+		msg := cmp.Or(refusal, "config schema takes no argument")
 		if strings.HasPrefix(arg, "-") {
 			msg = fmt.Sprintf("%s is not a flag of config schema", arg)
 		}

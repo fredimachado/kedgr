@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
 	"kedgr/internal/manifest"
 	"kedgr/internal/scope"
@@ -189,9 +190,17 @@ func printServerMutationHelp(out io.Writer, action string) {
 	fmt.Fprintf(out, "usage: kedgr server %s NAME -e ENV [--project P] [--manifest-dir DIR] [--dry-run] [--json]\n", action)
 }
 
-func runServerMutation(args []string, out, errout io.Writer) (code int) {
+// serverMutationFlags are the flags of server drain, activate and remove. The value says whether the flag takes one.
+var serverMutationFlags = map[string]bool{
+	"-e": true, "--project": true, "--manifest-dir": true, "--timeout": true, "--dry-run": false, "--json": false,
+}
+
+// runServerMutation runs server drain, activate or remove. intent is non-nil for an expanded alias: the parsed selectors must
+// match it.
+func runServerMutation(args []string, out, errout io.Writer, intent *aliasIntent) (code int) {
 	var env, project, dir, timeoutRaw string
-	var dryRun, asJSON, help, envGiven, timeoutGiven, projectGiven bool
+	var swallowed string
+	var dryRun, asJSON, help, envGiven, timeoutGiven, projectGiven, dirGiven bool
 	var positional []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -203,35 +212,42 @@ func runServerMutation(args []string, out, errout io.Writer) (code int) {
 			help = true
 			continue
 		}
-		switch arg {
-		case "-e", "--project", "--manifest-dir", "--timeout":
-			if i+1 == len(args) {
-				return refuseUsage(errout, "missing flag value", serverUsage, false)
-			}
-			i++
-			if args[i] == "--" {
-				printRefusal(errout, serverUsage, !asJSON)
-				return 2
-			}
-			switch arg {
-			case "-e":
-				env, envGiven = args[i], true
-			case "--project":
-				project, projectGiven = args[i], true
-			case "--manifest-dir":
-				dir = args[i]
-			case "--timeout":
-				timeoutRaw, timeoutGiven = args[i], true
-			}
-		case "--dry-run":
-			dryRun = true
-		case "--json":
-			asJSON = true
-		default:
+		takesValue, known := serverMutationFlags[arg]
+		if !known {
 			if strings.HasPrefix(arg, "-") {
 				return refuseUsage(errout, fmt.Sprintf("unknown flag %s", arg), serverUsage, false)
 			}
 			positional = append(positional, arg)
+			continue
+		}
+		var value string
+		if takesValue {
+			if i+1 == len(args) {
+				return refuseUsage(errout, "missing flag value", serverUsage, false)
+			}
+			i++
+			value = args[i]
+			if value == "--" {
+				printRefusal(errout, serverUsage, !asJSON)
+				return 2
+			}
+			if swallowed == "" {
+				swallowed = agentclient.FlagValueRefusal(arg, value)
+			}
+		}
+		switch arg {
+		case "-e":
+			env, envGiven = value, true
+		case "--project":
+			project, projectGiven = value, true
+		case "--manifest-dir":
+			dir, dirGiven = value, true
+		case "--timeout":
+			timeoutRaw, timeoutGiven = value, true
+		case "--dry-run":
+			dryRun = true
+		case "--json":
+			asJSON = true
 		}
 	}
 	if help {
@@ -245,6 +261,9 @@ func runServerMutation(args []string, out, errout io.Writer) (code int) {
 			printServerMutationHelp(out, action)
 		}
 		return 0
+	}
+	if swallowed != "" {
+		return refuseUsage(errout, swallowed, serverUsage, !asJSON)
 	}
 	if len(positional) != 2 || !isServerMutationAction(positional[0]) || !serverOpName.MatchString(positional[1]) {
 		printRefusal(errout, serverUsage, !asJSON)
@@ -274,6 +293,9 @@ func runServerMutation(args []string, out, errout io.Writer) (code int) {
 	if projectGiven && !scope.ValidProject(project) {
 		printRefusal(errout, serverUsage, !asJSON)
 		return 2
+	}
+	if code := checkAliasIntent(errout, intent, env, project, "", dir, projectGiven, false, dirGiven); code != 0 {
+		return code
 	}
 	if dir == "" {
 		dir = "."

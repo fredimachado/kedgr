@@ -174,6 +174,9 @@ func expandAlias(cmd string, args []string) (expanded []string, dir string, inte
 				return nil, "", nil, false, fmt.Errorf("missing value for %s", a)
 			}
 			i++
+			if refusal := agentclient.FlagValueRefusal(a, args[i]); refusal != "" {
+				return nil, "", nil, false, errors.New(refusal)
+			}
 			switch a {
 			case "-e":
 				env = args[i]
@@ -278,10 +281,14 @@ func checkAliasIntent(errout io.Writer, intent *aliasIntent, env, project, confi
 	return 1
 }
 
-// acceptsFlag reports whether the command line takes flag. It asks the list that already refuses the flags a change command does
-// not read: changeFlags, under the key of the line's command and subcommand. A command outside that list, such as a read
-// command, takes none of these flags.
+// acceptsFlag reports whether the command line takes flag. It asks the list that already refuses the flags a command does not
+// read: changeFlags, under the key of the line's command and subcommand, or serverMutationFlags. Any other command, such as
+// a read command, takes none of these flags.
 func acceptsFlag(line []string, flag string) bool {
+	if sub, _ := serverSubcommand(line[1:]); line[0] == "server" && isServerMutationAction(sub) {
+		_, known := serverMutationFlags[flag]
+		return known
+	}
 	f, err := parseDeploymentArgs(line[0], line[1:])
 	if err != nil {
 		return false

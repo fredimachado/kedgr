@@ -68,11 +68,11 @@ func runUpdate(args []string, out, errout io.Writer) (code int) {
 		fmt.Fprintln(errout, updateUsage)
 		return 2
 	}
-	if arg, ok := flags.parse(args); !ok {
-		if strings.HasPrefix(arg, "-") && !slices.ContainsFunc(flags, func(option localFlag) bool { return option.name == arg }) {
-			return refuseUsage(errout, fmt.Sprintf("unknown flag %s", arg), updateUsage, false)
+	if arg, refusal, ok := flags.parse(args); !ok {
+		if strings.HasPrefix(arg, "-") && flags.index(arg) == -1 {
+			refusal = fmt.Sprintf("unknown flag %s", arg)
 		}
-		return refuseUsage(errout, "", updateUsage, false)
+		return refuseUsage(errout, refusal, updateUsage, false)
 	}
 	for i := 0; i < len(args); i++ {
 		if args[i] != "--version" {
