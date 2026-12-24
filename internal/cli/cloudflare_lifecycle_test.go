@@ -1398,3 +1398,142 @@ func TestCloudflareStatusPendingApprovalGuidanceByAction(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudflareStatusWithUnreadableApprovals(t *testing.T) {
+	const (
+		account    = "acct-shop"
+		approvalID = "0123456789abcdef0123456789abcdef"
+		otherID    = "fedcba9876543210fedcba9876543210"
+		attemptID  = "11111111111111111111111111111111"
+	)
+	token := func(id string) *api.CloudflareTokenMetadata {
+		return &api.CloudflareTokenMetadata{
+			ID: id, Name: "kedgr-" + id, AccountID: account, ClientID: "c1",
+			Policy: cloudflare.CredentialPolicy{AccountID: account, Policies: []cloudflare.Policy{
+				{Resource: "com.cloudflare.api.account." + account, GroupIDs: []string{cftest.TunnelWriteGroupID}},
+			}},
+			CreatedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
+		}
+	}
+	managed := func(current, previous string) api.CloudflareCredentialStatus {
+		st := api.CloudflareCredentialStatus{
+			Mode: "managed", SecretName: "CF_TOKEN", Revision: 2, AttemptID: attemptID, Current: token(current),
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: current, State: "ok"},
+				{Kind: "tunnel", ResourceID: account, State: "ok"},
+			},
+		}
+		if previous != "" {
+			st.Previous = token(previous)
+		}
+		return st
+	}
+	detached := api.CloudflareCredentialStatus{Mode: "pending", SecretName: "CF_TOKEN", Revision: 2, AttemptID: attemptID, Previous: token("tok-1")}
+	refused := managed("tok-2", "")
+	refused.Checks[1].State = "refused"
+
+	held := cloudflareAttempt{Action: "connect", Phase: cloudflareAttemptPhaseHeld, TokenID: "tok-2", ExpectedRevision: 1, ApprovalID: approvalID}
+	detachHeld := cloudflareAttempt{Action: "disconnect", Phase: cloudflareAttemptPhaseDetachHeld, TokenID: "tok-1", PreviousTokenID: "tok-1", ApprovalID: approvalID}
+	retireHeld := cloudflareAttempt{Action: "rotate", Phase: cloudflareAttemptPhaseRetireHeld, TokenID: "tok-2", PreviousTokenID: "tok-1", RetireApprovalID: approvalID}
+	disconnectRetireHeld := cloudflareAttempt{Action: "disconnect", Phase: cloudflareAttemptPhaseRetireHeld, TokenID: "tok-1", PreviousTokenID: "tok-1", RetireApprovalID: approvalID}
+	laterHeld := cloudflareAttempt{Action: "rotate", Phase: cloudflareAttemptPhaseHeld, TokenID: "tok-3", ExpectedRevision: 2, ApprovalID: otherID}
+
+	unchecked := func(id, command string) string {
+		return "the agent's approvals could not be read, so retry kedgr cloudflare status --context shop/prod, and if the request still waits, approve " +
+			id + " and run kedgr cloudflare " + command + " --context shop/prod --resume"
+	}
+	const (
+		retireDetached = "retire detached Cloudflare credential tok-1 (kedgr cloudflare disconnect --context shop/prod --resume)"
+		retirePrevious = "retire previous Cloudflare credential tok-1 (kedgr cloudflare rotate --context shop/prod --resume)"
+	)
+
+	for _, tc := range []struct {
+		name       string
+		status     api.CloudflareCredentialStatus
+		attempts   []cloudflareAttempt
+		management string
+		approval   string // the ID that status could not check
+		recovery   []string
+	}{
+		{"held detach done", detached, []cloudflareAttempt{detachHeld}, "detached_awaiting_retirement", "", []string{retireDetached}},
+		{"held detach not done", managed("tok-1", ""), []cloudflareAttempt{detachHeld}, "approval_unchecked", approvalID, []string{unchecked(approvalID, "disconnect")}},
+		{"held retirement done", managed("tok-2", ""), []cloudflareAttempt{retireHeld}, "managed", "", nil},
+		{"held retirement not done", managed("tok-2", "tok-1"), []cloudflareAttempt{retireHeld}, "active_replacement_awaiting_retirement", approvalID, []string{retirePrevious, unchecked(approvalID, "rotate")}},
+		{"held retirement of a detached token not done", detached, []cloudflareAttempt{disconnectRetireHeld}, "detached_awaiting_retirement", approvalID, []string{retireDetached, unchecked(approvalID, "disconnect")}},
+		{"held install done", managed("tok-2", ""), []cloudflareAttempt{held}, "managed", "", nil},
+		{"held install done with a refused check", refused, []cloudflareAttempt{held}, "credential_refused", "", []string{"kedgr cloudflare rotate --context shop/prod"}},
+		{"held install not done", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{held}, "approval_unchecked", approvalID, []string{unchecked(approvalID, "connect")}},
+		{"held install over a manual token not done", api.CloudflareCredentialStatus{Mode: "manual", SecretName: "CF_TOKEN"}, []cloudflareAttempt{held}, "approval_unchecked", approvalID, []string{unchecked(approvalID, "connect")}},
+		{"first of two held attempts done", managed("tok-2", ""), []cloudflareAttempt{held, laterHeld}, "approval_unchecked", otherID, []string{unchecked(otherID, "rotate")}},
+		{"no attempt", api.CloudflareCredentialStatus{Mode: "missing"}, nil, "missing", "", []string{"kedgr cloudflare connect --context shop/prod"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			agent.approvalsErr = true
+			agent.credential = tc.status
+			agent.credential.Project, agent.credential.Environment = "shop", "prod"
+			t.Setenv("KEDGR_ENV", "")
+			cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+			t.Setenv("KEDGR_CONFIG", cfg)
+			_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+			t.Chdir(t.TempDir())
+
+			target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+				selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rt, err := cloudflareRuntimeProvider()
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+			for i, a := range tc.attempts {
+				a.ID = attemptID
+				if i > 0 {
+					a.ID = "22222222222222222222222222222222"
+				}
+				a.TargetKey, a.Project, a.Environment, a.SecretName, a.AccountID = key, "shop", "prod", "CF_TOKEN", account
+				a.StartedAt = time.Date(2026, 12, 1, 10, i, 0, 0, time.UTC)
+				if err := writeCloudflareAttempt(cloudflareAttemptDir(rt.StateDir, key), a); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			code, text, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg)
+			if code != 0 || errs != "" {
+				t.Fatalf("status exit=%d err=%q", code, errs)
+			}
+			wantLine := ""
+			if tc.approval != "" {
+				wantLine = "Approval       " + tc.approval + " (could not be checked)"
+			}
+			gotLine := ""
+			for line := range strings.Lines(text) {
+				if strings.HasPrefix(line, "Approval ") {
+					gotLine = strings.TrimRight(line, "\n")
+				}
+			}
+			if gotLine != wantLine || !strings.Contains(text, "Management     "+tc.management+"\n") {
+				t.Fatalf("want management %s and approval line %q:\n%s", tc.management, wantLine, text)
+			}
+			if len(tc.recovery) > 0 && !strings.Contains(text, "Recovery       "+strings.Join(tc.recovery, "; ")+"\n") {
+				t.Fatalf("want recovery %q:\n%s", tc.recovery, text)
+			}
+
+			code, out, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
+			if code != 0 || errs != "" {
+				t.Fatalf("status --json exit=%d err=%q", code, errs)
+			}
+			var doc cloudflareEnvironmentStatusJSON
+			if err := json.Unmarshal([]byte(out), &doc); err != nil {
+				t.Fatalf("decode JSON: %v\n%s", err, out)
+			}
+			if doc.Management != tc.management || doc.PendingApprovalID != "" || !slices.Equal(doc.RecoverySteps, tc.recovery) {
+				t.Fatalf("management=%q pending_approval_id=%q recovery=%q, want %q, none and %q",
+					doc.Management, doc.PendingApprovalID, doc.RecoverySteps, tc.management, tc.recovery)
+			}
+		})
+	}
+}
