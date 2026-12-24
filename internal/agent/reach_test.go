@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"kedgr/internal/deploy"
+	"kedgr/internal/engine"
 	"kedgr/internal/monitor"
 )
 
@@ -135,6 +136,89 @@ func TestACheckRenewsTheLeaseOfTheHelper(t *testing.T) {
 	}
 	if r.docker.createCount() != 1 {
 		t.Fatalf("%d helpers created, want 1", r.docker.createCount())
+	}
+}
+
+// faultyDocker answers an inspect of the container, or of the image, with a server error.
+type faultyDocker struct {
+	*hfDocker
+	container, image bool
+}
+
+func (f faultyDocker) InspectContainerDetail(ctx context.Context, ref string) (engine.ContainerDetail, error) {
+	if f.container {
+		return engine.ContainerDetail{}, &engine.StatusError{Code: http.StatusInternalServerError}
+	}
+	return f.hfDocker.InspectContainerDetail(ctx, ref)
+}
+
+func (f faultyDocker) InspectImage(ctx context.Context, ref string) (engine.Image, error) {
+	if f.image {
+		return engine.Image{}, &engine.StatusError{Code: http.StatusInternalServerError}
+	}
+	return f.hfDocker.InspectImage(ctx, ref)
+}
+
+// Running tells whether the next check keeps the helper that runs, as the check itself then shows, and only reads. What
+// Docker cannot tell counts as running.
+func TestRunningTellsWhetherTheNextCheckKeepsTheHelper(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// change alters the state after a check started the helper.
+		change func(t *testing.T, r *reachHelper)
+		want   bool
+		fails  bool // the next check fails, so it shows nothing about the helper
+	}{
+		{"a helper that runs", func(*testing.T, *reachHelper) {}, true, false},
+		{"its lease has ended", func(_ *testing.T, r *reachHelper) { r.clock.t = r.clock.t.Add(2 * helperLease) }, true, false},
+		{"no helper", func(t *testing.T, r *reachHelper) {
+			if err := r.removeForHandoff(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}, false, false},
+		{"a stopped helper", func(t *testing.T, r *reachHelper) { r.docker.only(t).running = false }, false, false},
+		{"a restarted agent, without the token", func(t *testing.T, r *reachHelper) { r.token, r.id, r.port = "", "", "" }, false, false},
+		{"a helper that did not answer", func(t *testing.T, r *reachHelper) { _ = r.lost(ctx, "not answering") }, false, false},
+		{"another agent binary, whose image is not there", func(t *testing.T, r *reachHelper) {
+			exe := writeAgentBinary(t, "two")
+			r.exe = func() (string, error) { return exe, nil }
+		}, false, false},
+		{"a replaced network", func(_ *testing.T, r *reachHelper) {
+			r.docker.networks["lab-net"] = engine.Network{ID: "net-2", Name: "lab-net", Attachable: true}
+		}, false, false},
+		{"a network Docker does not show", func(_ *testing.T, r *reachHelper) { delete(r.docker.networks, "lab-net") }, true, true},
+		{"an unreadable container", func(_ *testing.T, r *reachHelper) { r.host = faultyDocker{hfDocker: r.docker, container: true} }, true, true},
+		{"an unreadable image", func(_ *testing.T, r *reachHelper) { r.host = faultyDocker{hfDocker: r.docker, image: true} }, true, true},
+		{"no Docker", func(_ *testing.T, r *reachHelper) { r.host = nil }, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newReachHelper(t)
+			if err := r.Reach(ctx, "lab-net", "demo-api-web", 8080); err != nil {
+				t.Fatal(err)
+			}
+			tc.change(t, r)
+			r.docker.calls = nil
+			token, lease := r.token, r.leaseUntil
+			if got := (&Monitoring{helper: r.helperManager}).Running(ctx, "lab-net"); got != tc.want {
+				t.Errorf("Running %t, want %t", got, tc.want)
+			}
+			for _, call := range r.docker.calls {
+				if call != "InspectNetwork" && call != "InspectImage" && call != "InspectContainerDetail" {
+					t.Errorf("Running called %s", call)
+				}
+			}
+			if r.token != token || r.leaseUntil != lease {
+				t.Error("Running changed the token or the lease")
+			}
+			err := r.Reach(ctx, "lab-net", "demo-api-web", 8080)
+			if (err != nil) != tc.fails {
+				t.Fatalf("the next check: %v", err)
+			}
+			if kept := r.docker.createCount() == 0; !tc.fails && kept != tc.want {
+				t.Errorf("the next check kept the helper: %t, Running said %t", kept, tc.want)
+			}
+		})
 	}
 }
 

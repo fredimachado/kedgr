@@ -249,6 +249,25 @@ func (m *helperManager) Get(ctx context.Context, network, host string, port int,
 	return errors.New(detail)
 }
 
+// Running reports whether ensureNow would keep the helper on network, and implements deploy.Reacher. What cannot be told, as
+// when Docker does not answer, counts as running: the check itself then says what is wrong.
+func (m *helperManager) Running(ctx context.Context, network string) bool {
+	bin, err := m.preflight()
+	if err != nil {
+		return true
+	}
+	netID, err := m.networkID(ctx, network)
+	if err != nil {
+		return true
+	}
+	img, err := m.host.InspectImage(ctx, helperRepo+":"+bin.tag())
+	if err != nil {
+		return !notFound(err) // an image imported now is not the one a helper runs from
+	}
+	current, found, err := m.lookup(ctx)
+	return err != nil || found && m.keeps(current, img.ID, network, netID)
+}
+
 // lease makes sure the helper runs on network and holds the lease on it. It does not wait for the monitor's minute between
 // two runs, and it leaves that minute alone.
 func (m *helperManager) lease(ctx context.Context, network string) error {
@@ -332,7 +351,7 @@ func (m *helperManager) ensureNow(ctx context.Context, network string) error {
 		return err
 	}
 	if found {
-		if reason := m.mismatch(current, img.ID, network, netID); reason == "" && m.holds(current.ID) {
+		if m.keeps(current, img.ID, network, netID) {
 			port, _ := publishedPort(current)
 			m.mu.Lock()
 			m.port = port
@@ -608,6 +627,11 @@ func (m *helperManager) mismatch(c engine.ContainerDetail, imageID, network, net
 		return "port not published on 127.0.0.1"
 	}
 	return ""
+}
+
+// keeps reports whether helper container c stays as it is: it matches, and this process holds its token.
+func (m *helperManager) keeps(c engine.ContainerDetail, imageID, network, networkID string) bool {
+	return m.mismatch(c, imageID, network, networkID) == "" && m.holds(c.ID)
 }
 
 // holds reports whether this process created container id and still holds its token.

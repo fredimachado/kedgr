@@ -82,9 +82,9 @@ wait_until() {
   echo "$what did not happen" >&2
   return 1
 }
-# manifest [ENTRYPOINT]: web with four replicas on whichever servers Swarm picks, and an on-demand job.
+# manifest [LINES]: web with four replicas on whichever servers Swarm picks, LINES added to its role, and an on-demand job.
 manifest() {
-  local entrypoint=${1:-}
+  local lines=${1:-}
   cat > "$mdir/kedgr.yml" <<YML
 project: $PROJECT
 apps:
@@ -96,7 +96,7 @@ apps:
     roles:
       main:
         replicas: 4
-$entrypoint
+$lines
         health:
           test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
           interval: 2s
@@ -211,6 +211,22 @@ refused_drained "a job of web" job run probe
 refused_drained "kedgr run" run web -- true
 oneoffs=$(complete_listing inside "$s1" docker ps -a --format '{{.Names}}' --filter label=kedgr.oneoff) || die "cannot list s1's one-off containers"
 expect_eq "the refused commands left no container on s1" "" "$oneoffs"
+# A readiness check needs the overlay helper on s1, which Docker attaches to no overlay now. With none running, a deploy
+# with readiness is refused before it changes a service. A restarted agent has no token of an earlier helper.
+inside "$s1" sh -c 'for c in $(docker ps -aq --filter label=kedgr.helper); do docker rm -f "$c" || exit 1; done' >/dev/null </dev/null ||
+  die "cannot remove s1's helper"
+inside "$s1" systemctl restart kedgr </dev/null || die "cannot restart the agent"
+wait_for "the agent" curl_local -fsS -o /dev/null "http://$ip1:7710/healthz" || die "the agent did not answer /healthz"
+web_service() { inside "$s1" docker service inspect --format '{{.ID}} {{.Version.Index}}' "$PROJECT-$ENVN-web-main" </dev/null; }
+service_before=$(web_service) || die "cannot inspect web's service"
+[ -n "$service_before" ] || die "web's service has no ID"
+manifest "        port: 80
+        readiness:
+          path: /"
+refused_drained "a deploy with readiness" deploy web --version "$WEB_V2_DIGEST"
+manifest
+service_after=$(web_service) || die "cannot inspect web's service"
+expect_eq "the refused deploy changed no service" "$service_before" "$service_after"
 inside "$s1" docker node update --availability active "$node1" >/dev/null </dev/null || die "cannot reactivate s1"
 if all_on_s2; then pass "no replica runs on s1 before the job"; else fail "no replica runs on s1 before the job" "$(running)"; fi
 out=$(cli job run probe </dev/null 2>&1); code=$?

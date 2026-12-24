@@ -116,6 +116,11 @@ func (w *Monitoring) Get(ctx context.Context, network, host string, port int, pa
 	return w.helper.Get(ctx, network, host, port, path, status)
 }
 
+// Running reports whether the overlay helper runs already, for a deploy whose readiness check could not start one.
+func (w *Monitoring) Running(ctx context.Context, network string) bool {
+	return w.helper.Running(ctx, network)
+}
+
 // Run runs the monitor until ctx ends, and follows Docker's events to wake it early. It does nothing on a nil Monitoring.
 func (w *Monitoring) Run(ctx context.Context) {
 	if w == nil {

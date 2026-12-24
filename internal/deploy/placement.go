@@ -274,6 +274,24 @@ func (c *Controller) checkOneOffs(ctx context.Context, m manifest.Manifest, app 
 	return nil
 }
 
+// checkReadinessHelper refuses a deploy or a rollback of an image app when a role that readyDeployRoles waits for needs a
+// new helper container on the agent's server and Docker would attach none there. A helper that joined the network before
+// the drain keeps answering. Without a Reacher the drain is not what stops the check, so nothing is refused.
+func (c *Controller) checkReadinessHelper(ctx context.Context, m manifest.Manifest, app string) error {
+	waits := false
+	for _, r := range m.Apps[app].Roles {
+		waits = waits || r.Readiness != nil && (r.Replicas == nil || *r.Replicas > 0)
+	}
+	if !waits || c.Reacher == nil || c.hosts() == nil {
+		return nil
+	}
+	refusal := c.canAttach(ctx, c.hosts().AgentServer())
+	if refusal == nil || c.Reacher.Running(ctx, m.NetworkName(c.Environment)) {
+		return nil
+	}
+	return refusal
+}
+
 func (c *Controller) checkPlacementIn(ctx context.Context, pc placementView, m manifest.Manifest, apps []string, commands bool) error {
 	for _, app := range apps {
 		a, ok := m.Apps[app]

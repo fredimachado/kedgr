@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -240,6 +241,111 @@ func TestADeployWithCommandsNeedsTheirServerActive(t *testing.T) {
 			t.Errorf("rollback plan: %v", err)
 		}
 	})
+}
+
+// A readiness check asks through a helper container on the agent's server a, which must run already when a is drained or
+// paused. A deploy and a rollback without one are refused, in the dry run and before any change. The web role itself runs
+// on the other servers.
+func TestAReadinessCheckNeedsAHelperOrTheAgentsServerActive(t *testing.T) {
+	ctx, admin := context.Background(), Actor{ID: "admin", Admin: true}
+	for _, readiness := range []bool{true, false} {
+		for _, running := range []bool{false, true} {
+			for _, kind := range []string{"deploy", "rollback"} {
+				for _, tc := range availabilities {
+					t.Run(fmt.Sprintf("readiness %t/helper %t/%s/%s", readiness, running, kind, tc.name), func(t *testing.T) {
+						m := placedManifest(nil, true)
+						if readiness {
+							role := m.Apps["web"].Roles["web"]
+							role.Port, role.Readiness = 8080, &manifest.Readiness{Path: "/healthz"}
+							m.Apps["web"].Roles["web"] = role
+						}
+						c, e, _ := placementCluster(t)
+						nodes := &attachNodes{nodes: e.nodes}
+						c.Engine = attachPlacement{e, nodes}
+						r := &fakeReacher{running: running}
+						c.Reacher = r
+						req := Request{DeployRequest: api.DeployRequest{RequestID: "op", App: "web", Version: digestOfLetter("b"), Manifest: m}}
+						if kind == "rollback" {
+							req = Request{DeployRequest: api.DeployRequest{RequestID: "op", App: "web", Kind: "rollback"}}
+						}
+						seedManifestRelease(t, c.Store, "first", digestOfLetter("a"), m)
+						seedManifestRelease(t, c.Store, "second", digestOfLetter("c"), m)
+						before, err := c.Store.Applied(ctx, "web")
+						if err != nil {
+							t.Fatal(err)
+						}
+						tc.set(nodes, 0)
+
+						refusal := wantText(tc.want, "a")
+						want := refusal
+						if !readiness || running {
+							want = ""
+						}
+						if nodes.err != nil {
+							want = errPlacementCheck.Text() // the placement check itself needs the list, as before
+						}
+						dry := req
+						dry.DryRun = true
+						if _, err := c.Plan(ctx, admin, dry); errText(err) != want {
+							t.Errorf("dry run: %v, want %q", err, want)
+						}
+						if tc.name == "node missing" {
+							want = errPlacementCheck.Text() // the image pull needs the agent's node in the list, as before
+						}
+						got := runBound(t, c.Store, c, req)
+						if got.Err != want || (got.State == "succeeded") != (want == "") {
+							t.Errorf("%s %q, want %q", got.State, got.Err, want)
+						}
+						if want != "" {
+							if changes := e.changes(); len(changes) != 0 {
+								t.Errorf("the refused operation made changes: %q", changes)
+							}
+							if after, err := c.Store.Applied(ctx, "web"); err != nil || after.ID != before.ID {
+								t.Errorf("applied release %d, was %d: %v", after.ID, before.ID, err)
+							}
+						}
+						// The helper is asked about only when its answer decides.
+						var asked []string
+						if readiness && refusal != "" {
+							asked = []string{"overlay"}
+						}
+						if !slices.Equal(slices.Compact(r.networks), asked) {
+							t.Errorf("asked for a helper on %q, want %q", r.networks, asked)
+						}
+						lockFree(t, c.Store)
+					})
+				}
+			}
+		}
+	}
+}
+
+// The check refuses for a role that readyDeployRoles waits for, and for nothing else. A manifest cannot ask for 0 replicas,
+// so the condition is asked directly. An agent without a Reacher has no helper that an active server would bring back.
+func TestOnlyARoleThatWaitsForReadinessNeedsTheHelper(t *testing.T) {
+	zero, two := 0, 2
+	ready := &manifest.Readiness{Path: "/healthz"}
+	for _, tc := range []struct {
+		name    string
+		roles   map[string]manifest.Role
+		reacher Reacher
+		want    string
+	}{
+		{"replicas left out", map[string]manifest.Role{"web": {Readiness: ready}}, &fakeReacher{}, drainedText("a")},
+		{"two replicas", map[string]manifest.Role{"web": {Readiness: ready, Replicas: &two}}, &fakeReacher{}, drainedText("a")},
+		{"0 replicas", map[string]manifest.Role{"web": {Readiness: ready, Replicas: &zero}}, &fakeReacher{}, ""},
+		{"0 replicas beside a role without readiness", map[string]manifest.Role{"web": {Readiness: ready, Replicas: &zero}, "worker": {Replicas: &two}}, &fakeReacher{}, ""},
+		{"0 replicas beside a role that waits", map[string]manifest.Role{"web": {Readiness: ready, Replicas: &zero}, "worker": {Readiness: ready}}, &fakeReacher{}, drainedText("a")},
+		{"no Reacher", map[string]manifest.Role{"web": {Readiness: ready}}, nil, ""},
+	} {
+		c, e, _ := placementCluster(t)
+		c.Reacher = tc.reacher
+		e.nodes[0].Availability = "drain"
+		m := manifest.Manifest{Apps: map[string]manifest.App{"web": {Kind: "image", Roles: tc.roles}}}
+		if err := c.checkReadinessHelper(context.Background(), m, "web"); errText(err) != tc.want {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+		}
+	}
 }
 
 // A post-deploy backup of another app runs its command from that app's applied release, on that release's server.

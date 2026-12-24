@@ -495,6 +495,9 @@ func (c *Controller) plan(ctx context.Context, actor Actor, req Request) (result
 			return Plan{}, err
 		}
 	}
+	if err := c.checkReadinessHelper(ctx, req.Manifest, req.App); err != nil {
+		return Plan{}, err
+	}
 	check = "image selection"
 	if err := checkComposeRequest(req); err != nil {
 		return Plan{}, err

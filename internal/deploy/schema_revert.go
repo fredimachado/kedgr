@@ -165,6 +165,12 @@ func (c *Controller) checkRevertRelease(ctx context.Context, req Request) (failu
 	if err := c.checkPlacement(ctx, req.Manifest, []string{req.App}, false); err != nil {
 		return stepRollbackPlacement, "placement", err
 	}
+	// An adoption starts no service, so it waits for no readiness.
+	if !req.Adopt {
+		if err := c.checkReadinessHelper(ctx, req.Manifest, req.App); err != nil {
+			return stepRollbackPlacement, "placement", err
+		}
+	}
 	if err := c.checkRoleModes(ctx, req); err != nil {
 		return stepRollbackMode, "role mode", err
 	}

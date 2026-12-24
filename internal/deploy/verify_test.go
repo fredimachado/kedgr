@@ -20,12 +20,22 @@ import (
 	"kedgr/internal/state"
 )
 
-// fakeReacher answers every Reach with err and every Get with get (nil: ready), and records what it was asked.
+// fakeReacher answers every Reach with err, every Get with get (nil: ready) and every Running with running, and records what
+// it was asked, the networks of Running apart.
 type fakeReacher struct {
-	mu    sync.Mutex
-	err   error
-	get   func(ctx context.Context, path string, status int) error
-	calls []string
+	mu       sync.Mutex
+	err      error
+	get      func(ctx context.Context, path string, status int) error
+	calls    []string
+	running  bool
+	networks []string
+}
+
+func (r *fakeReacher) Running(_ context.Context, network string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.networks = append(r.networks, network)
+	return r.running
 }
 
 func (r *fakeReacher) Get(ctx context.Context, network, host string, port int, path string, status int) error {
