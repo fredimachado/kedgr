@@ -490,7 +490,7 @@ func TestClusterMonitorRefreshesTheAgentsNode(t *testing.T) {
 			hellos = nil
 			mu.Unlock()
 			start := time.Now()
-			time.Sleep(time.Minute)
+			<-time.After(time.Minute)
 			synctest.Wait()
 			mu.Lock()
 			defer mu.Unlock()
@@ -521,7 +521,7 @@ func TestClusterMonitorRefreshesTheAgentsNode(t *testing.T) {
 		c := openClusterRouteHost(t, sh, f).cluster
 		c.Start(t.Context())
 		// The rejoin comes between two runs of the checks.
-		time.Sleep(time.Second)
+		<-time.After(time.Second)
 		synctest.Wait()
 		own("n1")
 
