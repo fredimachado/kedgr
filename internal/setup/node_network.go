@@ -14,6 +14,9 @@ import (
 const (
 	overlayCheckInterval = time.Second
 	overlayCheckTimeout  = 30 * time.Second
+	// overlayCheckLock makes dials on the agent's server take turns: setup runs that join different servers all dial
+	// from there under one container name, and a dial first removes the container of that name.
+	overlayCheckLock = "/run/kedgr-overlay-check.lock"
 )
 
 // nodeNetworkStep proves that one TCP connection crosses the shared overlay network between this server and the agent's
@@ -68,7 +71,10 @@ func nodeNetworkStep(ctx context.Context, s *Session) (status, detail string, er
 		return "", "", errors.New("could not read the traffic check's address on this server")
 	}
 
-	dialScript := shellQuote(binPath) + " agent overlay-check dial " + shellQuote(s.Opts.Network) + " " + shellQuote(addr.String())
+	// The shell holds the lock, not `flock FILE COMMAND`, which exits 69 instead of 127 for a missing binary. The dial
+	// inherits the descriptor, so the lock lasts until the dial ends even when the SSH connection drops first.
+	dialScript := "exec 9>" + overlayCheckLock + "\nflock 9 || exit 3\n" +
+		shellQuote(binPath) + " agent overlay-check dial " + shellQuote(s.Opts.Network) + " " + shellQuote(addr.String())
 	dialCtx, cancelDial := context.WithTimeout(ctx, overlayCheckTimeout)
 	defer cancelDial()
 	deadline, _ := dialCtx.Deadline()

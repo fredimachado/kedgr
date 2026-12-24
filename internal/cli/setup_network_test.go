@@ -150,7 +150,7 @@ func newNetworkCheckCluster(t *testing.T, member bool) (dir string, mgr, box *ne
 }
 
 func TestJoinChecksTrafficRightAfterTheJoin(t *testing.T) {
-	dir, _, _, _, events := newNetworkCheckCluster(t, false)
+	dir, _, _, rec, events := newNetworkCheckCluster(t, false)
 	code, out, errout := runSetupCmd("-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
 	if code != 0 || errout != "" {
 		t.Fatalf("exit %d, stderr %q\nstdout:\n%s", code, errout, out)
@@ -173,6 +173,21 @@ func TestJoinChecksTrafficRightAfterTheJoin(t *testing.T) {
 	}
 	if strings.Join(*events, " -> ") != strings.Join(wantOrder, " -> ") {
 		t.Fatalf("event order = %v\nwant          %v", *events, wantOrder)
+	}
+	// Every dial takes the lock on the agent's server first, and nothing else takes it.
+	const lock = "/run/kedgr-overlay-check.lock"
+	wantDial := "exec 9>" + lock + "\nflock 9 || exit 3\n'/usr/local/bin/kedgr' agent overlay-check dial 'p5net' '10.0.1.9'"
+	for host, r := range rec {
+		for _, sc := range r.scripts {
+			switch {
+			case strings.Contains(sc, " agent overlay-check dial "):
+				if sc != wantDial {
+					t.Errorf("%s dial script = %q, want %q", host, sc, wantDial)
+				}
+			case strings.Contains(sc, lock):
+				t.Errorf("%s takes the dial's lock outside the dial: %q", host, sc)
+			}
+		}
 	}
 }
 
