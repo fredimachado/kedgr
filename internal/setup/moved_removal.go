@@ -35,6 +35,9 @@ func MovedRemovalSteps(moved MovedCopy) []Step {
 // moved removal of a copy that a finished move has not cleared is refused (plan-39 §10 A9-4, N39-1), and a cleanup of
 // any other kind refuses any state but that copy.
 func (s *Session) movedCopy(ctx context.Context, id scope.ID, stateDir string, kind CopyKind) (state.HandoffProbe, error) {
+	if kind == HostedCopy {
+		return s.hostedCopy(ctx, id, stateDir)
+	}
 	p, err := s.handoffState(ctx, stateDir)
 	switch {
 	case err != nil:
@@ -50,23 +53,25 @@ func (s *Session) movedCopy(ctx context.Context, id scope.ID, stateDir string, k
 	return p, fmt.Errorf("%s on this server has not moved: use kedgr setup --remove", id)
 }
 
+var errCopyUnread = errors.New("the stopped copy of a move to this server: nothing was changed")
+
 // refuseParkedCopy refuses kedgr setup --remove of the stopped copy a move left on its new server: only cleanup asks the
 // old server whether the move was given up, and removes the volumes the move imported (#496). An agent without the
-// handoff-state helper is older than kedgr migrate, so it holds no such copy.
-func (s *Session) refuseParkedCopy(ctx context.Context, id scope.ID, stateDir string) error {
+// handoff-state helper is older than kedgr migrate, so it holds no such copy, and the probe is nil.
+func (s *Session) refuseParkedCopy(ctx context.Context, id scope.ID, stateDir string) (*state.HandoffProbe, error) {
 	p, err := s.handoffState(ctx, stateDir)
 	var transport *SSHTransportError
 	switch {
 	case errors.Is(err, ErrHelperTooOld):
-		return nil
+		return nil, nil
 	case errors.As(err, &transport):
-		return err
+		return nil, err
 	case err != nil:
-		return fmt.Errorf("could not read whether %s is the stopped copy of a move to this server: nothing was changed", id)
+		return nil, fmt.Errorf("could not read whether %s is %w", id, errCopyUnread)
 	case ParkedTargetCopy.holds(p):
-		return fmt.Errorf("%s is the stopped copy of a move to this server: finish the move with kedgr migrate or, if the move was given up, remove this copy with kedgr migrate --cleanup", id)
+		return nil, fmt.Errorf("%s is the stopped copy of a move to this server: finish the move with kedgr migrate or, if the move was given up, remove this copy with kedgr migrate --cleanup", id)
 	}
-	return nil
+	return &p, nil
 }
 
 // recheckParkedCopy runs on every resume of a parked copy's removal, before and after the configuration swap: while

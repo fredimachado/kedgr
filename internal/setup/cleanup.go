@@ -59,7 +59,7 @@ done
 	return "", errors.New("could not read the cleanup records")
 }
 
-// CopyKind is which copy of a moved environment kedgr migrate --cleanup removes. Both cleanup records name it.
+// CopyKind is which copy of an environment a cleanup record names, and so which command began the cleanup.
 type CopyKind string
 
 const (
@@ -67,6 +67,8 @@ const (
 	ClearedCopy CopyKind = "moved"
 	// ParkedTargetCopy is the new server's stopped copy of a move its source gave up.
 	ParkedTargetCopy CopyKind = "parked-target"
+	// HostedCopy is a last environment kedgr setup --retire-agent retires with the agent. No removal record names it.
+	HostedCopy CopyKind = "hosted"
 )
 
 // holds reports whether p, what the state says of the move, is a copy of kind k.
@@ -76,6 +78,9 @@ func (k CopyKind) holds(p state.HandoffProbe) bool {
 		return p.HasRow && p.Handoff.Side == state.HandoffSource && p.Handoff.Phase == state.HandoffCleared
 	case ParkedTargetCopy:
 		return p.HasRow && p.Handoff.Side == state.HandoffTarget && p.Handoff.Phase == state.HandoffParked
+	case HostedCopy:
+		// The probe does not say whether an arrival is completed. That the environment has no applied apps stands in for it.
+		return !p.HasRow || p.Handoff.Side == state.HandoffTarget && p.Handoff.Phase == state.HandoffArrived
 	}
 	return false
 }
@@ -94,7 +99,13 @@ type MovedCopy struct {
 
 func (m MovedCopy) valid() bool {
 	listen, err := NormalListen(m.Listen)
-	if !ValidMoveAttempt(m.Attempt) || err != nil || listen != m.Listen || !api.ValidAgentAddr(listen) || m.Kept == nil {
+	if err != nil || listen != m.Listen || !api.ValidAgentAddr(listen) || m.Kept == nil {
+		return false
+	}
+	if m.Kind == HostedCopy {
+		return m.Attempt == "" && len(m.Kept) == 0
+	}
+	if !ValidMoveAttempt(m.Attempt) {
 		return false
 	}
 	switch m.Kind {
@@ -148,6 +159,27 @@ func CleanupRemovalPending(id scope.ID) error {
 	return fmt.Errorf("kedgr migrate --cleanup started removing %s from this server: finish it with kedgr migrate --cleanup", id)
 }
 
+// retirementPending refuses a cleanup of an environment whose agent kedgr setup --retire-agent started retiring.
+func retirementPending(id scope.ID) error {
+	return fmt.Errorf("kedgr setup --remove --purge --retire-agent started retiring this server's agent with %s: finish it with that command", id)
+}
+
+// refusePendingRemoval refuses to retire an agent while a removal of its environment is recorded, or both records are.
+func refusePendingRemoval(ctx context.Context, s *Session, id scope.ID) error {
+	pending, err := PendingCleanup(ctx, s)
+	if err != nil || pending != CleanupRemoval {
+		return err
+	}
+	rec, err := readRemovalRecord(ctx, s.R, id)
+	if err != nil || rec == nil {
+		return err
+	}
+	if _, cleanup := rec.Origin.(cleanupRemoval); cleanup {
+		return CleanupRemovalPending(id)
+	}
+	return OrdinaryRemovalPending(id)
+}
+
 // CleanupRecord is the cleanup record a server holds for an environment, parsed once where it is read: NoCleanupRecord,
 // OrdinaryRemovalRecord, MovedRemovalRecord or DecommissionRecord. Code switches on the type.
 type CleanupRecord interface{ cleanupRecord() }
@@ -171,7 +203,8 @@ func (MovedRemovalRecord) cleanupRecord()    {}
 func (DecommissionRecord) cleanupRecord()    {}
 
 // ReadCleanupRecord reads, without changing anything, which cleanup record the server holds for the session's
-// environment (PendingCleanup) and parses it. A record that does not parse is refused with fixed text.
+// environment (PendingCleanup) and parses it for kedgr migrate --cleanup. A record that does not parse is refused with
+// fixed text, and so is a retirement kedgr setup started, which only setup finishes.
 func ReadCleanupRecord(ctx context.Context, s *Session) (CleanupRecord, error) {
 	kind, err := PendingCleanup(ctx, s)
 	if err != nil {
@@ -183,6 +216,9 @@ func ReadCleanupRecord(ctx context.Context, s *Session) (CleanupRecord, error) {
 		rec, err := readDecommissionRecord(ctx, s.R, id)
 		if err != nil || rec == nil {
 			return nil, errors.New("could not read the cleanup records")
+		}
+		if rec.Kind == HostedCopy {
+			return nil, retirementPending(id)
 		}
 		return DecommissionRecord{Moved: rec.moved()}, nil
 	case CleanupRemoval:
@@ -209,7 +245,7 @@ func checkMovedCopy(moved MovedCopy, attempt, listen string) error {
 	if err != nil {
 		return err
 	}
-	if moved.Attempt != attempt || moved.Listen != addr || !moved.valid() {
+	if moved.Kind == HostedCopy || moved.Attempt != attempt || moved.Listen != addr || !moved.valid() {
 		return errNotCheckedCopy
 	}
 	return nil

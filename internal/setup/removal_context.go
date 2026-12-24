@@ -13,15 +13,9 @@ import (
 )
 
 func removeCLIConfigStep(ctx context.Context, s *Session) (string, string, error) {
-	if err := cleanupReady(s); err != nil {
-		return "", "", err
-	}
-	status, detail, err := removeLocalContext(ctx, s)
+	status, detail, err := removeCLIEntry(ctx, s)
 	if err != nil {
-		if s.DryRun {
-			return "", "", err
-		}
-		return "", "", fmt.Errorf("server cleanup finished, but the local CLI configuration could not be updated. Retry this removal: %w", err)
+		return "", "", err
 	}
 	if !s.DryRun {
 		if err := clearRemovalRecord(ctx, s); err != nil {
@@ -29,6 +23,18 @@ func removeCLIConfigStep(ctx context.Context, s *Session) (string, string, error
 		}
 	}
 	return status, detail, nil
+}
+
+// removeCLIEntry removes the local CLI entry once the server is clean, and leaves the server's record.
+func removeCLIEntry(ctx context.Context, s *Session) (string, string, error) {
+	if err := cleanupReady(s); err != nil {
+		return "", "", err
+	}
+	status, detail, err := removeLocalContext(ctx, s)
+	if err != nil && !s.DryRun {
+		err = fmt.Errorf("server cleanup finished, but the local CLI configuration could not be updated. Retry this removal: %w", err)
+	}
+	return status, detail, err
 }
 
 func removeLocalContext(ctx context.Context, s *Session) (string, string, error) {

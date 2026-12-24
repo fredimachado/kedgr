@@ -28,10 +28,14 @@ func environmentDirs(id scope.ID, stateDir, keyFile string) []string {
 }
 
 var errRemoveEnvironmentDirsCleanup = errors.New("could not remove the environment's empty directories: run kedgr migrate --cleanup again")
+var errRemoveEnvironmentDirsRetire = errors.New("could not remove the environment's empty directories: retry kedgr setup --remove --purge --retire-agent")
 var errRemoveEnvironmentDirsPurge = errors.New("could not remove the environment's empty directories: retry kedgr setup --remove --purge")
 
 // removeEnvironmentDirsFailure names the retry for the command that owns this removal.
 func removeEnvironmentDirsFailure(s *Session) error {
+	if s.decommission != nil && s.decommission.Kind == HostedCopy {
+		return errRemoveEnvironmentDirsRetire
+	}
 	if s.removal != nil {
 		if _, cleanup := s.removal.Origin.(cleanupRemoval); cleanup {
 			return errRemoveEnvironmentDirsCleanup

@@ -705,9 +705,10 @@ What you give up:
 | `--trivy-hour H` | Set the local hour (`0`–`23`) for daily Trivy scans. Requires `--enable-trivy`. |
 | `--disable-trivy` | Disable daily Trivy vulnerability scans while leaving the installed binary and cache inert. Omitting both `--enable-trivy` and `--disable-trivy` preserves the saved setting. Every registered node must be covered by the selected manifest. |
 | `--cluster-secret NAME` | Write one server alert credential on an installed agent. This maintenance command uses the setup host selector and briefly stops and starts `kedgr.service`. |
-| `--remove` | Remove one hosted environment after destroying its applied apps. The server must still host another environment. |
+| `--remove` | Remove one hosted environment after destroying its applied apps. The server must still host another environment, unless you add `--purge --retire-agent`. |
 | `--leave` | Drain and remove a non-agent server from the cluster. Select it with `--server NAME` or a `--host` matching exactly one listed server's `ssh`. Unmatched hosts and the agent's own server are refused; multiple SSH matches require `--server`. |
 | `--purge` | Delete the removed environment's state instead of archiving it. Requires `--remove`. |
+| `--retire-agent` | Retire the agent with the server's last environment. Requires `--remove` and `--purge`. |
 | `--dry-run` | Check and report what would change, without changing anything. |
 | `--json` | Report as JSON. |
 | `--verbose` | Print each command setup sends, and its exit status, on standard error. With `--dry-run`, also the commands a real run would send. Standard output does not change. |
@@ -853,7 +854,7 @@ kedgr setup --remove --project todo -e prod --host ops@192.168.50.5 --dry-run
 kedgr setup --remove --project todo -e prod --host ops@192.168.50.5
 ```
 
-Use `--config` consistently if you keep your CLI configuration in a separate file. The usual manifest and destination options also work with removal. The server's `agent.json` supplies the actual state path, key path and network. Setup refuses removal of the last hosted environment. It also refuses either copy a [move](#move-an-environment-to-another-server) leaves: the old server's copy, and the new server's stopped copy of a move that has not finished or was given up. Finish an open move with `kedgr migrate` first. Once the move has finished or was given up, `kedgr migrate --cleanup` removes the copy that is left, and retires the agent when it was the last environment.
+Use `--config` consistently if you keep your CLI configuration in a separate file. The usual manifest and destination options also work with removal. The server's `agent.json` supplies the actual state path, key path and network. Setup refuses removal of the last hosted environment unless you retire the agent with it, as described below. It also refuses either copy a [move](#move-an-environment-to-another-server) leaves: the old server's copy, and the new server's stopped copy of a move that has not finished or was given up. Finish an open move with `kedgr migrate` first. Once the move has finished or was given up, `kedgr migrate --cleanup` removes the copy that is left, and retires the agent when it was the last environment.
 
 Setup removes the selected entry from `agent.json` and briefly restarts the shared agent. If the restart fails, setup invokes the activation guard to restore the previous configuration and stops before cleanup. After confirmation, setup archives the state to `<state_dir>.removed-<UTC timestamp>` and prints the exact path. It removes the server key and its rotation files. Keep the matching saved key if you may need to recover encrypted values from the archive. Use `--purge` to delete this removal's state. With `--purge`, setup also removes the environment's now-empty directory under `/var/lib/kedgr/environments/<project>` and the project's directory when it is empty. Previous archives and saved key copies on your machine survive either choice.
 
@@ -864,6 +865,24 @@ If the live configuration changes before removal was activated and the pair is s
 If the configuration changes after activation, setup names the pending record under `/etc/kedgr` and stops. Keep that record. Retry with the verified post-removal configuration if it is safe to restore, or use the recorded identities to finish cleanup manually before deleting the record.
 
 To delete an OS-stored token too, run `kedgr context remove --project todo -e prod --delete-token` **after destroy and before setup removal**, while the context still identifies the stored credential. Include the same `--config` flag if you used one. Setup removal can finish when the local entry is already gone.
+
+**Retire the agent with its last environment.** To stop using Kedgr on a server, or to start it fresh, destroy the apps of its last environment and run `kedgr setup --remove --purge --retire-agent --project todo -e prod --host ops@192.168.50.5`. `--dry-run` previews it. Before the real run:
+
+- **Move your own files out of the state directory.** Setup deletes that directory with everything in it, such as a backup you put there.
+- **Run `kedgr cloudflare disconnect`** if the environment has a managed Cloudflare credential. The state is Kedgr's only record of that credential, of a kept tunnel and of the volumes `destroy` kept. Retiring deletes the record and leaves those resources in place.
+- **If the environment came here by a [move](#move-an-environment-to-another-server), run `kedgr migrate --cleanup` on the old server first.** That cleanup reads the local entry, and may need the state, that retiring removes. The `check` step reminds you.
+
+Setup stops and disables `kedgr.service`, moves `/etc/kedgr/agent.json` aside as `agent.json.retired-<time>`, deletes the environment's state, key and empty directories, and removes the local context it can verify. Saved keys and tokens on your machine stay. It refuses, before it changes anything, while the server hosts another environment, an app is still applied, a move is unfinished, or the cluster has another server. Take each other server out with `kedgr setup --leave`, or with `kedgr server remove` when it is down. If a run is interrupted, run the same command again before you set the server up again. `kedgr migrate --cleanup` does not finish it, and this command does not finish a cleanup.
+
+These stay on the server: the `kedgr.service` unit and any drop-ins, the binaries, `/etc/kedgr`, the rest of `/var/lib/kedgr`, the `kedgr` user and group, Docker, the Swarm, and all volumes, networks and images. You can run `kedgr setup` there again as it is. To take Kedgr's own files out of use, review them, check that `/etc/kedgr.retired` and `/var/lib/kedgr.retired` do not exist, then run on the server once the retirement has finished. The two moved folders still hold credentials, so keep them private.
+
+```bash
+sudo rm -- /etc/systemd/system/kedgr.service
+sudo systemctl daemon-reload
+sudo rm -- /usr/local/bin/kedgr /usr/local/bin/kedgr.setup-probe
+sudo mv -nT -- /etc/kedgr /etc/kedgr.retired
+sudo mv -nT -- /var/lib/kedgr /var/lib/kedgr.retired
+```
 
 #### Alerts about the server
 
@@ -5066,7 +5085,7 @@ Flags that belong to one command only: `--detailed-exitcode` (`deploy`), `--reve
 
 | Command | Flags | What it does |
 | --- | --- | --- |
-| `setup` | `-e`, `--project`, `--host`, `--server`, `--local`, `--listen` (first run; optional when setup picks the server from the manifest and it has `address`), `--config`, `--manifest-dir`, `--network`, `--protected`, `--no-install-docker`, `--dry-run`, `--json`, `--verbose`, `--binary PATH` (repeatable), `--key-file`, `--new-token`, `--show-token`, `--cluster-alerts FILE\|none`, `--enable-trivy`, `--trivy-hour H` (with `--enable-trivy`), `--disable-trivy`, `--cluster-secret NAME`, `--remove`, `--purge` (with `--remove`) | Prepare a server, install or upgrade the agent, manage hosted environments, and configure server alerts over SSH or on the server. Exit 0 when setup succeeds, 1 when a step fails or the manifest could not be loaded before setup starts, 2 for invalid command-line usage, and 130 when interrupted with Ctrl-C. Run one setup at a time against a server. |
+| `setup` | `-e`, `--project`, `--host`, `--server`, `--local`, `--listen` (first run; optional when setup picks the server from the manifest and it has `address`), `--config`, `--manifest-dir`, `--network`, `--protected`, `--no-install-docker`, `--dry-run`, `--json`, `--verbose`, `--binary PATH` (repeatable), `--key-file`, `--new-token`, `--show-token`, `--cluster-alerts FILE\|none`, `--enable-trivy`, `--trivy-hour H` (with `--enable-trivy`), `--disable-trivy`, `--cluster-secret NAME`, `--remove`, `--purge` (with `--remove`), `--retire-agent` (with `--remove --purge`) | Prepare a server, install or upgrade the agent, manage hosted environments, and configure server alerts over SSH or on the server. Exit 0 when setup succeeds, 1 when a step fails or the manifest could not be loaded before setup starts, 2 for invalid command-line usage, and 130 when interrupted with Ctrl-C. Run one setup at a time against a server. |
 | `server drain`, `activate`, `remove` | `-e`, `--project`, `--manifest-dir`, `--timeout` (`drain` only, default `10m`), `--dry-run`, `--json` | Drain, activate or remove a cluster server over SSH to the manifest's `agent: true` server ([Drain, activate and remove a server](#drain-activate-and-remove-a-server)). |
 | `migrate` | `-e`, `--project`, `--host`, `--server`, `--listen`, `--manifest-dir`, `--binary`, `--no-install-docker`, `--config`, `--dry-run`, `--abort`, `--cleanup`, `--json`, `--verbose` | Move a hosted environment to another server over SSH and through both agents ([Move an environment to another server](#move-an-environment-to-another-server)). `--abort` starts the old server again before the retire; `--cleanup` removes the old server's copy once the move has finished, or the new server's stopped copy once the move was given up. Exit 0 when the move, abort or cleanup succeeds or finds nothing to do, 1 when a step fails, 2 for invalid command-line usage. |
 | `context add` | `--project`, `-e`, `--url`, `--token-env`, `--host`, `--save-token`, `--config` | Add or replace one environment of one project in the CLI configuration. Prints `added`, `updated`, or `already`. With `--host LABEL`, sets the display label. With `--save-token`, reads the token and saves it in the credential store. Needs no agent. |

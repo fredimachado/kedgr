@@ -74,4 +74,15 @@ func TestRemovalStepsPurgeCleansEmptyEnvironmentDirs(t *testing.T) {
 			t.Fatalf("error %v, want %q", err, want)
 		}
 	})
+
+	t.Run("retirement failure names --retire-agent", func(t *testing.T) {
+		rec := decommission{ID: id, StateDir: env + "/state", KeyFile: env + "/key", Kind: HostedCopy}
+		purge := rec.purge()
+		s := &Session{decommission: &rec, removal: &purge, R: funcRunner{run: func(string, io.Reader) Result { return Result{Code: 1} }}}
+		_, _, err := removeEnvironmentDirsStep(context.Background(), s)
+		const want = "could not remove the environment's empty directories: retry kedgr setup --remove --purge --retire-agent"
+		if err == nil || err.Error() != want {
+			t.Fatalf("error %v, want %q", err, want)
+		}
+	})
 }

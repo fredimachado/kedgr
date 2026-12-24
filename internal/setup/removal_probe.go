@@ -10,6 +10,8 @@ import (
 	"kedgr/internal/strictjson"
 )
 
+var errLastHosted = errors.New("the last hosted environment and cannot be removed")
+
 func withoutHosted(raw []byte, id scope.ID) ([]byte, agent.Hosted, error) {
 	var original agent.File
 	if err := strictjson.Unmarshal(raw, &original); err != nil {
@@ -23,7 +25,7 @@ func withoutHosted(raw []byte, id scope.ID) ([]byte, agent.Hosted, error) {
 			continue
 		}
 		if len(original.Environments) == 1 {
-			return nil, agent.Hosted{}, fmt.Errorf("%s is the last hosted environment and cannot be removed", id)
+			return nil, agent.Hosted{}, fmt.Errorf("%s is %w", id, errLastHosted)
 		}
 		ranges, err := environmentRanges(raw)
 		if err != nil || len(ranges) != len(original.Environments) {

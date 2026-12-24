@@ -7,15 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
+	"kedgr/internal/agent"
 	"kedgr/internal/scope"
+	"kedgr/internal/state"
 	"kedgr/internal/strictjson"
 )
 
-// decommission is the record of a server's agent being retired with the last environment it hosted, a copy a move left
-// behind (plan-39 slice 7, C39-15, N39-8, §10 A9-3): one a finished move cleared, or the stopped copy of a move given up.
+// decommission is the record of a server's agent being retired with the last environment it hosted (plan-39 slice 7,
+// C39-15, N39-8, §10 A9-3): a copy a finished move cleared, the stopped copy of a move given up, or a HostedCopy.
 // Root writes it once, at check, before anything changes. rc.1 wrote it without Kind.
 type decommission struct {
 	ID                         scope.ID
@@ -36,7 +39,7 @@ func decommissionRecordPath(id scope.ID) string {
 	return agentConfigDir + "/decommission-" + id.Slug() + ".json"
 }
 
-// moved is what the cleanup that wrote the record checked.
+// moved is what the command that wrote the record checked.
 func (d decommission) moved() MovedCopy {
 	return MovedCopy{Kind: d.Kind, Attempt: d.Attempt, Listen: d.Listen, Kept: d.Kept}
 }
@@ -48,22 +51,25 @@ func (d decommission) purge() removal {
 		Origin: cleanupRemoval{moved: d.moved()}}
 }
 
-// DecommissionSteps retire the agent of the server being cleaned, whose last environment is a copy a move left
-// there: they record what they will remove, stop and disable the agent, move agent.json aside, remove the state, keys and
-// empty directories, and delete the record.
+// DecommissionSteps retire the agent of a server with its last environment: they record what they will remove, stop and
+// disable the agent, move agent.json aside, remove the state, keys and empty directories, and delete the record.
 // A re-run resumes from the record. Steps that change recorded files first recheck their identities.
 //
-// moved is what the cleanup checked, which the record keeps (review S9-F2, S9-F4).
+// moved is what the cleanup checked, which the record keeps (review S9-F2, S9-F4). For kedgr setup --retire-agent it is only
+// the kind HostedCopy: the check step makes the copy to record, and a last step removes the local CLI entry.
 func DecommissionSteps(moved MovedCopy) []Step {
-	return []Step{
+	steps := []Step{
 		{"connect", connectStep},
 		{"check", func(ctx context.Context, s *Session) (string, string, error) { return checkDecommission(ctx, s, moved) }},
 		{"service", decommissionServiceStep},
 		{"config", retireConfigStep},
 		{"state", decommissionStateStep},
 		{"directories", removeEnvironmentDirsStep},
-		{"finish", finishDecommission},
 	}
+	if moved.Kind == HostedCopy {
+		steps = append(steps, Step{"cli_config", retireCLIConfigStep})
+	}
+	return append(steps, Step{"finish", finishDecommission})
 }
 
 func checkDecommission(ctx context.Context, s *Session, moved MovedCopy) (string, string, error) {
@@ -71,9 +77,26 @@ func checkDecommission(ctx context.Context, s *Session, moved MovedCopy) (string
 	if !scope.ValidProject(id.Project) || !scope.ValidEnvironment(id.Environment) || id.CheckLength() != nil {
 		return "", "", errors.New("cleanup requires a valid project and environment")
 	}
+	hosted := moved.Kind == HostedCopy
+	if hosted {
+		if err := refusePendingRemoval(ctx, s, id); err != nil {
+			return "", "", err
+		}
+	}
 	if rec, err := readDecommissionRecord(ctx, s.R, id); err != nil {
 		return "", "", err
 	} else if rec != nil {
+		// A record says which command began the retirement, and only that command finishes it.
+		switch {
+		case hosted && rec.Kind != HostedCopy:
+			return "", "", CleanupRemovalPending(id)
+		case !hosted && rec.Kind == HostedCopy:
+			return "", "", retirementPending(id)
+		case hosted:
+			if err := recheckRetirementCluster(ctx, s); err != nil {
+				return "", "", err
+			}
+		}
 		s.decommission = rec
 		purge := rec.purge()
 		s.removal = &purge
@@ -87,6 +110,9 @@ func checkDecommission(ctx context.Context, s *Session, moved MovedCopy) (string
 	if h == nil {
 		return "", "", fmt.Errorf("%s is not hosted on this server", id)
 	}
+	if len(cfg.Environments) != 1 && hosted {
+		return "", "", fmt.Errorf("this server hosts other environments, so its agent stays: omit --retire-agent to remove only %s", id)
+	}
 	if len(cfg.Environments) != 1 {
 		return "", "", errors.New("this server hosts other environments, so its agent stays: remove only this copy")
 	}
@@ -97,7 +123,12 @@ func checkDecommission(ctx context.Context, s *Session, moved MovedCopy) (string
 	if err != nil {
 		return "", "", err
 	}
-	if err := checkMovedCopy(moved, p.Handoff.Attempt, cfg.Listen); err != nil {
+	if hosted {
+		moved, err = admitHosted(ctx, s, cfg)
+	} else {
+		err = checkMovedCopy(moved, p.Handoff.Attempt, cfg.Listen)
+	}
+	if err != nil {
 		return "", "", err
 	}
 	now := s.Opts.now()
@@ -119,6 +150,14 @@ func checkDecommission(ctx context.Context, s *Session, moved MovedCopy) (string
 	if moved.Kind == ParkedTargetCopy {
 		return StatusOK, id.String() + " is a stopped copy of a move given up and is the last environment on this server", nil
 	}
+	if hosted {
+		detail := id.String() + " has no applied apps and is the last environment on this server"
+		if p.HasRow {
+			// The old server's cleanup reads the local entry and may read this state, which retiring removes.
+			detail += ". Run kedgr migrate --cleanup on the old server first."
+		}
+		return StatusOK, detail, nil
+	}
 	return StatusOK, id.String() + " has moved and is the last environment on this server", nil
 }
 
@@ -130,8 +169,8 @@ func errDecommissionMismatch(id scope.ID) error {
 // recheckDecommission runs before each destructive step. Every recorded path that still exists must hold what the record
 // says: exactly one of agent.json and the retired copy exists, and it hashes to ConfigSHA; the state directory, key and
 // rotation files have their recorded identities, and a key or rotation file that was absent at check must still be
-// absent; a state.db is the recorded kind of copy, of the recorded attempt and key. A state, key or rotation path that is gone
-// counts as done (plan-39 N39-8, R5-8, §10 A9-3).
+// absent; a state.db is the recorded kind of copy, of the recorded attempt and key, and a HostedCopy still has no applied
+// apps. A state, key or rotation path that is gone counts as done (plan-39 N39-8, R5-8, §10 A9-3).
 func (s *Session) recheckDecommission(ctx context.Context) error {
 	return s.recheckDecommissionAt(ctx, configPath)
 }
@@ -203,27 +242,37 @@ digest() {
 		return errDecommissionMismatch(d.ID)
 	}
 	if stateDB == "yes" {
-		p, err := s.handoffState(ctx, d.StateDir)
+		var p state.HandoffProbe
+		if d.Kind == HostedCopy {
+			p, err = s.hostedCopy(ctx, d.ID, d.StateDir)
+			if errors.Is(err, errCopyUnread) { // the agent may be stopped by now
+				err = errHandoffState
+			}
+		} else {
+			p, err = s.handoffState(ctx, d.StateDir)
+		}
 		if err != nil {
 			return err
 		}
-		if !d.Kind.holds(p) || p.Handoff.Attempt != d.Attempt || p.KeyID != d.KeyID {
+		if !d.Kind.holds(p) || d.Kind != HostedCopy && p.Handoff.Attempt != d.Attempt || p.KeyID != d.KeyID {
 			return errDecommissionMismatch(d.ID)
 		}
 	}
 	return nil
 }
 
-// stopServiceScript stops and disables the agent, and prints clean when it already was. Only an explicit "disabled"
-// counts as disabled: an answer it cannot read, or another state such as enabled-runtime, fails the check (review S7-F1).
-const stopServiceScript = "# stop agent service\nset -eu\n" + `
+const serviceFunctions = `
 inactive() {
   case "$(systemctl show -p ActiveState --value kedgr.service)" in inactive|failed) return 0;; *) return 1;; esac
 }
 disabled() {
   [ "$(systemctl is-enabled kedgr.service 2>/dev/null || true)" = disabled ]
 }
-if inactive && disabled; then printf 'clean\n'; exit 0; fi
+`
+
+// stopServiceScript stops and disables the agent, and prints clean when it already was. Only an explicit "disabled"
+// counts as disabled: an answer it cannot read, or another state such as enabled-runtime, fails the check (review S7-F1).
+const stopServiceScript = "# stop agent service\nset -eu\n" + serviceFunctions + `if inactive && disabled; then printf 'clean\n'; exit 0; fi
 systemctl stop kedgr.service
 systemctl disable kedgr.service >/dev/null 2>&1
 inactive
@@ -405,4 +454,103 @@ func writeDecommissionRecord(ctx context.Context, r Runner, rec decommission) er
 		return errors.New("could not write the decommission record")
 	}
 	return nil
+}
+
+// movedAway reports a source whose environment runs on another server: only kedgr migrate --cleanup removes that copy.
+func movedAway(p state.HandoffProbe) bool {
+	return p.HasRow && p.Handoff.Side == state.HandoffSource &&
+		(p.Handoff.Phase == state.HandoffMoved || p.Handoff.Phase == state.HandoffCleared)
+}
+
+// hostedCopy returns the probe of an environment that may be retired with its agent: no applied apps and no open move.
+func (s *Session) hostedCopy(ctx context.Context, id scope.ID, stateDir string) (state.HandoffProbe, error) {
+	apps, p, err := checkRemovalApps(ctx, s, id, agent.Hosted{StateDir: stateDir}, false)
+	switch {
+	case err != nil:
+	case apps != appsEmpty:
+		err = appliedRefusal(id)
+	case p == nil:
+		err = ErrHelperTooOld
+	case !ValidKeyID(p.KeyID):
+		err = errHandoffState
+	case movedAway(*p):
+		err = fmt.Errorf("%s has moved to another server: use kedgr migrate --cleanup", id)
+	case !HostedCopy.holds(*p):
+		err = fmt.Errorf("%s has an unfinished move: finish it with kedgr migrate first", id)
+	default:
+		return *p, nil
+	}
+	return state.HandoffProbe{}, err
+}
+
+// admitHosted checks what a retirement needs besides an empty environment, and returns the copy to record.
+func admitHosted(ctx context.Context, s *Session, cfg *agent.File) (MovedCopy, error) {
+	if err := checkRetirementCluster(ctx, s.R, cfg.DockerSocket, s.Opts.Env); err != nil {
+		return MovedCopy{}, err
+	}
+	if err := checkRemovalCLIConfig(s); err != nil {
+		return MovedCopy{}, err
+	}
+	listen, err := NormalListen(cfg.Listen)
+	return MovedCopy{Kind: HostedCopy, Listen: listen, Kept: []string{}}, err
+}
+
+// recheckRetirementCluster repeats the cluster check of a resumed retirement until the agent is stopped and disabled.
+// After that the server is down, and a Docker that does not answer must not keep the retirement from finishing.
+func recheckRetirementCluster(ctx context.Context, s *Session) error {
+	out, err := runCleanupScript(ctx, s.R, "# inspect agent service\nset -eu\n"+serviceFunctions+
+		"if inactive && disabled; then printf 'stopped\\n'; else printf 'running\\n'; fi\n")
+	if err != nil || out == "stopped" {
+		return err
+	}
+	// Without agent.json the server-ids helper has no answer, and the recheck before each step decides.
+	if present, err := loadCleanupConfig(ctx, s); err != nil || !present {
+		return err
+	}
+	return checkRetirementCluster(ctx, s.R, s.existing.DockerSocket, s.Opts.Env)
+}
+
+// checkRetirementCluster refuses unless no server is registered and the Swarm is off or holds only this node.
+func checkRetirementCluster(ctx context.Context, r Runner, socket, env string) error {
+	const unread = "could not verify that this is the cluster's only server. Check Docker on the server, and upgrade an older agent with kedgr setup"
+	others := fmt.Errorf("this cluster has other servers, so its agent stays: take each one out with kedgr setup --leave -e %s --server NAME first, or with kedgr server remove NAME -e %s when it is down", env, env)
+	registered, err := readRegisteredNodeIDs(ctx, r)
+	if err != nil {
+		return preserveTransport(err, unread)
+	}
+	if len(registered) != 0 {
+		return others
+	}
+	if socket == "" {
+		socket = dockerSocket
+	}
+	if ready, err := removalDockerReady(ctx, r, socket); err != nil || !ready {
+		return preserveTransport(err, unread)
+	}
+	info, err := readRemovalDocker(ctx, r, dockerCLI(socket, 30), "info --format '{{.Swarm.LocalNodeState}} {{.Swarm.NodeID}}'")
+	if info == "inactive \n" { // no node ID
+		return nil
+	}
+	own, active := strings.CutPrefix(info, "active ")
+	own, whole := strings.CutSuffix(own, "\n")
+	if !active || !whole || !state.ValidNodeID(own) {
+		return preserveTransport(err, unread)
+	}
+	list, err := readRemovalDocker(ctx, r, dockerCLI(socket, 30), "node ls --format '{{.ID}}'")
+	nodes, valid := removalDockerLines(list, state.ValidNodeID)
+	if !valid || !slices.Contains(nodes, own) {
+		return preserveTransport(err, unread)
+	}
+	if len(nodes) != 1 {
+		return others
+	}
+	return nil
+}
+
+func retireCLIConfigStep(ctx context.Context, s *Session) (string, string, error) {
+	var err error
+	if s.Opts.ListenIP, s.Opts.ListenPort, err = ParseListen(s.decommission.Listen); err != nil {
+		return "", "", err
+	}
+	return removeCLIEntry(ctx, s)
 }

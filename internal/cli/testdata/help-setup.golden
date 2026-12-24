@@ -5,7 +5,7 @@ usage: kedgr setup -e ENV [--host USER@SERVER | --server NAME | --local] [--proj
        kedgr setup --cluster-secret NAME -e ENV [--host USER@SERVER | --server NAME | --local]
                     [--project NAME] [--manifest-dir DIR] [--dry-run] [--json] [--verbose]
        kedgr setup --remove -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME]
-                    [--manifest-dir DIR] [--config PATH] [--purge] [--dry-run] [--json] [--verbose]
+                    [--manifest-dir DIR] [--config PATH] [--purge [--retire-agent]] [--dry-run] [--json] [--verbose]
        kedgr setup --leave -e ENV (--server NAME | --host USER@SERVER) [--project NAME] [--manifest-dir DIR]
                     [--dry-run] [--json] [--verbose]
 Flags:
@@ -31,6 +31,7 @@ Flags:
   --protected             Mark the environment protected when there is no manifest
   --purge                 With --remove, delete the environment's state
   --remove                Remove one hosted environment after destroying its apps
+  --retire-agent          With --remove --purge, retire the agent with its last environment
   --server VALUE          Select the server to set up from the manifest
   --show-token            Print the new admin token even when saved
   --trivy-hour VALUE      Local hour (0-23) for daily Trivy scans (with --enable-trivy)

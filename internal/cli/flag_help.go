@@ -73,6 +73,7 @@ var flagHelp = map[string]string{
 	"--replicas":          "Set the replica count (0 stops the role)",
 	"--request-id":        "Use this request ID to retry without repeating the change",
 	"--resume":            "Reconcile an existing Cloudflare credential operation",
+	"--retire-agent":      "With --remove --purge, retire the agent with its last environment",
 	"--revert-schema":     "Also revert the database schema (admin)",
 	"--revoke":            "Also ask Cloudflare to revoke the current refresh grant",
 	"--role":              "Select one role of an image app",
