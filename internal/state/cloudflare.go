@@ -61,6 +61,16 @@ type CloudflareChange struct {
 	Candidate        CloudflareToken
 }
 
+// CloudflareManualChange describes one revision-checked replacement of the
+// managed credential with a token the operator supplied. Reads is what the
+// supplied token was verified to read.
+type CloudflareManualChange struct {
+	SecretName       string
+	ExpectedRevision int64
+	AttemptID        string
+	Reads            cloudflare.CredentialReads
+}
+
 // CloudflareSecretError says that a secret name is managed as an environment
 // Cloudflare credential and cannot be read or modified through ordinary secret
 // paths.
@@ -318,11 +328,14 @@ func (s *Store) CloudflareCredential(ctx context.Context) (CloudflareCredential,
 	return cred, s.closed(err)
 }
 
+// checkNotCloudflareManaged refuses the name of the active managed credential.
+// A previous token that still waits for retirement does not reserve the name:
+// the secret then holds an ordinary value, or none.
 func (s *Store) checkNotCloudflareManaged(ctx context.Context, q rowQuerier, name string) error {
 	var managed bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
 		SELECT 1 FROM cloudflare_credentials
-		WHERE env=? AND secret_name=? AND (current_metadata IS NOT NULL OR previous_metadata IS NOT NULL)
+		WHERE env=? AND secret_name=? AND current_metadata IS NOT NULL
 	)`, s.env, name).Scan(&managed)
 	if err != nil {
 		return err
@@ -384,19 +397,12 @@ func (s *Store) InstallCloudflareCredential(ctx context.Context, actor Actor, ch
 		existing.SecretName == change.SecretName &&
 		existing.Current != nil &&
 		cloudflareTokensEqual(*existing.Current, candidate) {
-		var registry string
-		var sealed []byte
-		err = tx.QueryRowContext(ctx, `SELECT registry, sealed FROM secrets WHERE environment=? AND name=?`, s.env, change.SecretName).Scan(&registry, &sealed)
-		if err == nil && registry == "" {
-			plain, openErr := s.open(secretRecord(change.SecretName, ""), sealed)
-			if openErr == nil {
-				eq := subtle.ConstantTimeCompare(plain, value) == 1
-				clear(plain)
-				if eq {
-					return nil
-				}
-			}
-		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		matches, err := s.cloudflareValueMatchesTx(ctx, tx, change.SecretName, value)
+		if matches {
+			return nil
+		}
+		// Without a readable stored value this is no replay, and the revision check below refuses it.
+		if err != nil && !errors.Is(err, ErrConflict) {
 			return err
 		}
 	}
@@ -430,7 +436,9 @@ func (s *Store) InstallCloudflareCredential(ctx context.Context, actor Actor, ch
 		}
 	}
 
-	if err = s.checkCloudflareInstallDependenciesTx(ctx, tx, change.SecretName, candidate); err != nil {
+	if err = s.checkCloudflareCredentialDependenciesTx(ctx, tx, change.SecretName, cloudflare.CredentialReads{
+		AccountID: candidate.AccountID, ZoneIDs: candidate.ZoneIDs, Access: candidate.AccessPermissions,
+	}); err != nil {
 		return err
 	}
 
@@ -461,12 +469,134 @@ func (s *Store) InstallCloudflareCredential(ctx context.Context, actor Actor, ch
 	return tx.Commit()
 }
 
-func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sql.Tx, secretName string, candidate CloudflareToken) error {
+// ReplaceCloudflareCredentialWithManual atomically stores value, a verified
+// token the operator supplied, as the ordinary secret that held the managed
+// credential, and moves Current into Previous for retirement. Ingress stays as
+// it is. Every refusal and failure leaves the managed credential in place.
+func (s *Store) ReplaceCloudflareCredentialWithManual(ctx context.Context, actor Actor, change CloudflareManualChange, value []byte) error {
+	if actor.ID == "" {
+		return errors.New("actor required")
+	}
+	if !validCloudflareText(change.SecretName, maxCloudflareTextBytes) {
+		return errors.New("invalid secret name")
+	}
+	if change.SecretName == manifest.TunnelTokenSecret {
+		return errors.New(manifest.TunnelTokenSecret + " is reserved for managed ingress")
+	}
+	if change.ExpectedRevision <= 0 {
+		return errors.New("invalid expected revision")
+	}
+	if !validCloudflareText(change.AttemptID, maxCloudflareTextBytes) {
+		return errors.New("attempt ID required")
+	}
+	if !cloudflare.ValidResourceID(change.Reads.AccountID) {
+		return errors.New("invalid cloudflare account ID")
+	}
+	for _, zoneID := range change.Reads.ZoneIDs {
+		if !cloudflare.ValidResourceID(zoneID) {
+			return errors.New("invalid cloudflare zone ID")
+		}
+	}
+	if len(value) == 0 {
+		return errors.New("empty secret value")
+	}
+
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = s.checkNoLock(ctx, tx); err != nil {
+		return err
+	}
+
+	existing, hasRow, err := s.cloudflareCredentialRow(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !hasRow {
+		return fmt.Errorf("%w: no managed Cloudflare credential", ErrConflict)
+	}
+	if existing.Revision != change.ExpectedRevision {
+		return fmt.Errorf("%w: stale Cloudflare credential revision", ErrConflict)
+	}
+	if existing.Previous != nil {
+		return fmt.Errorf("%w: previous Cloudflare credential retirement is pending", ErrConflict)
+	}
+	if existing.Current == nil {
+		return fmt.Errorf("%w: no active managed Cloudflare credential", ErrConflict)
+	}
+	if existing.SecretName != change.SecretName {
+		return fmt.Errorf("%w: Cloudflare credential secret name mismatch", ErrConflict)
+	}
+	if existing.Current.AccountID != change.Reads.AccountID {
+		return fmt.Errorf("%w: Cloudflare credential account mismatch", ErrConflict)
+	}
+	retiring, err := s.cloudflareValueMatchesTx(ctx, tx, change.SecretName, value)
+	if err != nil {
+		return err
+	}
+	if retiring {
+		return fmt.Errorf("%w: %w", ErrConflict, cloudflare.ErrRetiringToken)
+	}
+	if err = s.checkCloudflareCredentialDependenciesTx(ctx, tx, change.SecretName, change.Reads); err != nil {
+		return err
+	}
+
+	previousBlob, err := encodeCloudflareToken(*existing.Current)
+	if err != nil {
+		return err
+	}
+	if err = s.putSecretTx(ctx, tx, actor, SecretInfo{Name: change.SecretName}, value, "secret_set:"+change.SecretName); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE cloudflare_credentials
+		SET revision=?, attempt_id=?, current_metadata=NULL, previous_metadata=?
+		WHERE env=? AND revision=?`,
+		existing.Revision+1, change.AttemptID, previousBlob, s.env, existing.Revision)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected() //nolint:errcheck // The SQLite driver returns a stored row count with no error.
+	if n != 1 {
+		return ErrConflict
+	}
+	return tx.Commit()
+}
+
+// cloudflareValueMatchesTx reports whether the stored credential value is value.
+// A missing or unreadable value, or a registry password, is ErrConflict: it
+// cannot be compared, so it is never a mismatch.
+func (s *Store) cloudflareValueMatchesTx(ctx context.Context, tx *sql.Tx, name string, value []byte) (bool, error) {
+	var registry string
+	var sealed []byte
+	err := tx.QueryRowContext(ctx, `SELECT registry, sealed FROM secrets WHERE environment=? AND name=?`, s.env, name).Scan(&registry, &sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("%w: the managed Cloudflare credential has no stored value", ErrConflict)
+	}
+	if err != nil {
+		return false, err
+	}
+	if registry != "" {
+		return false, fmt.Errorf("%w: the managed Cloudflare credential is stored as a registry password", ErrConflict)
+	}
+	plain, err := s.open(secretRecord(name, ""), sealed)
+	if err != nil {
+		return false, fmt.Errorf("%w: the managed Cloudflare credential cannot be read", ErrConflict)
+	}
+	defer clear(plain)
+	return subtle.ConstantTimeCompare(plain, value) == 1, nil
+}
+
+// checkCloudflareCredentialDependenciesTx refuses a credential that does not
+// cover what the environment uses now: the applied account and secret name,
+// every recorded DNS zone, and Access while any Access state is outstanding.
+func (s *Store) checkCloudflareCredentialDependenciesTx(ctx context.Context, tx *sql.Tx, secretName string, reads cloudflare.CredentialReads) error {
 	accessCounts, err := accessOutstandingCountsTx(ctx, tx, s.env)
 	if err != nil {
 		return err
 	}
-	if accessCounts.any() && !candidate.AccessPermissions {
+	if accessCounts.any() && !reads.Access {
 		return fmt.Errorf("%w: %w (%s)", ErrConflict, ErrCloudflareAccessPermissionsMissing, accessCounts.summary())
 	}
 	var accountID, apiTokenSecret string
@@ -475,7 +605,7 @@ func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sq
 		return err
 	}
 	if err == nil {
-		if accountID != candidate.AccountID {
+		if accountID != reads.AccountID {
 			return fmt.Errorf("%w: applied ingress uses a different Cloudflare account", ErrConflict)
 		}
 		if apiTokenSecret != secretName {
@@ -492,7 +622,7 @@ func (s *Store) checkCloudflareInstallDependenciesTx(ctx context.Context, tx *sq
 		if err := rows.Scan(&zoneID); err != nil {
 			return err
 		}
-		if !slices.Contains(candidate.ZoneIDs, zoneID) {
+		if !slices.Contains(reads.ZoneIDs, zoneID) {
 			return fmt.Errorf("%w: candidate omits required DNS zone %s", ErrConflict, zoneID)
 		}
 	}

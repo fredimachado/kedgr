@@ -24,6 +24,9 @@ const (
 	openedAt = "2026-11-15T00:00:00Z"
 )
 
+// ManualTokenID is the ID the verify endpoints report for Fake.Token. No issued token has it.
+const ManualTokenID = "20000000000000000000000000000001"
+
 // Fake is an in-memory Cloudflare account. Serve it with Handler, seed it with the Add and Set methods,
 // and inspect it with the getters. It is safe for concurrent use.
 type Fake struct {
@@ -418,10 +421,10 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// writeVerify answers a token verification: the token is active, and it names its expiry when one is set. The caller
-// must hold f.mu.
+// writeVerify answers a token verification: the token's ID, that it is active, and its expiry when one is set. The
+// caller must hold f.mu.
 func (f *Fake) writeVerify(w http.ResponseWriter) {
-	result := map[string]string{"status": "active"}
+	result := map[string]string{"id": ManualTokenID, "status": "active"}
 	if !f.tokenExpires.IsZero() {
 		result["expires_on"] = f.tokenExpires.UTC().Format(time.RFC3339)
 	}
@@ -602,16 +605,20 @@ func (f *Fake) zoneList(w http.ResponseWriter, r *http.Request) {
 		writeNotFound(w)
 		return
 	}
-	list := []cloudflare.Zone{}
+	list := []map[string]any{}
 	for _, id := range f.zoneOrder {
 		z := f.zones[id]
 		if q.Has("name") && z.Name != q.Get("name") {
 			continue
 		}
-		list = append(list, z)
+		list = append(list, zoneRow(z, f.AccountID, ""))
 	}
-	list = page(list, q)
-	writeList(w, list, len(list))
+	oauthList(w, r, list)
+}
+
+// zoneRow is a zone as the zone list shows it, with the account that owns it.
+func zoneRow(z cloudflare.Zone, accountID, accountName string) map[string]any {
+	return map[string]any{"id": z.ID, "name": z.Name, "status": z.Status, "account": map[string]string{"id": accountID, "name": accountName}}
 }
 
 // page returns the part of list that the page and per_page query parameters select. Without them it returns all of list.
