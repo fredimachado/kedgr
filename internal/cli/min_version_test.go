@@ -151,6 +151,17 @@ func TestDeployHintsAnOlderAgentThatRefusesTheRequestAsInvalid(t *testing.T) {
 	}
 }
 
+// An agent that does not know current_replicas refuses the whole request, so the CLI must not send it again without it.
+func TestScaleWithAnExpectedCountStopsAtAnOlderAgent(t *testing.T) {
+	stampCLI(t, "v3.4.0")
+	a := &minVersionAgent{agentVersion: "v3.3.1", postStatus: http.StatusBadRequest, postBody: `{"code":"bad_request","message":"invalid request"}`}
+	_, cfg := minVersionFixture(t, minVersionManifest, a)
+	code, _, errs := runCLI("scale", "web", "-e", "dev", "--config", cfg, "--current-replicas", "2", "--replicas", "3")
+	if want := "agent returned HTTP 400: invalid request\n" + olderAgentHint + "\n"; code != 1 || !strings.HasSuffix(errs, want) || a.postCount() != 1 {
+		t.Fatalf("exit %d, %d posts, stderr %q", code, a.postCount(), errs)
+	}
+}
+
 func TestDeployGivesNoHintForAnAgentOfThisRelease(t *testing.T) {
 	stampCLI(t, "v0.9.0")
 	a := &minVersionAgent{agentVersion: "v0.9.0", postStatus: http.StatusBadRequest, postBody: `{"code":"bad_request","message":"invalid request"}`}

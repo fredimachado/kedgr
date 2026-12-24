@@ -120,7 +120,7 @@ var changeFlags = map[string][]string{
 	"apply":                    withRemoteFlags("--context", "--dry-run", "--manifest-dir", "--commit"),
 	"rollback":                 withRemoteFlags("--lock-wait", "--dry-run", "--request-id", "--to", "--revert-schema", "--adopt", "--replace-existing", "--allow-recreate"),
 	"restart":                  withRemoteFlags("--lock-wait", "--dry-run", "--request-id", "--role"),
-	"scale":                    withRemoteFlags("--lock-wait", "--dry-run", "--request-id", "--role", "--replicas", "--manifest-dir"),
+	"scale":                    withRemoteFlags("--lock-wait", "--dry-run", "--request-id", "--role", "--replicas", "--current-replicas", "--manifest-dir"),
 	"exec":                     withRemoteFlags("--dry-run", "--request-id", "--role", "--service", "--interactive"),
 	"run":                      withRemoteFlags("--dry-run", "--request-id", "--role", "--timeout", "--interactive"),
 	"prune":                    withRemoteFlags("--dry-run", "--request-id"),
@@ -173,6 +173,7 @@ type commandFlags struct {
 	json, dry, adopt, healthy, revert, replace, allowRecreate, volumes, tunnel, all, interactive, agent, origin                                      bool
 	// replaceGenerated is --replace of secret generate: it replaces a stored secret. It is not replace, which is --replace-existing.
 	replaceGenerated bool
+	currentReplicas  *int
 	deployDiff       bool
 	detailedExitCode bool
 	shownDeployDiff  *deploy.Diff
@@ -320,6 +321,12 @@ func parseDeploymentArgs(cmd string, args []string) (commandFlags, error) {
 				f.to = v
 			case "--replicas":
 				f.replicas = v
+			case "--current-replicas":
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 0 || n > 1000 {
+					return f, errors.New("--current-replicas requires a count from 0 to 1000")
+				}
+				f.currentReplicas = &n
 			case "--scope":
 				f.scope = v
 			case "--expires":
@@ -339,7 +346,7 @@ func deploymentFlagTakesValue(cmd, flag string) bool {
 	switch flag {
 	case "--diff":
 		return cmd != "deploy"
-	case "--context", "--from", "-e", "--project", "--config", "--confirm", "--backup", "--into", "--exec", "--manifest-dir", "--version", "--commit", "--request-id", "--role", "--service", "--timeout", "--lock-wait", "--registry", messageShortFlag, "--message", "--to", "--replicas", "--bytes", "--format", "--scope", "--expires", "--run":
+	case "--context", "--from", "-e", "--project", "--config", "--confirm", "--backup", "--into", "--exec", "--manifest-dir", "--version", "--commit", "--request-id", "--role", "--service", "--timeout", "--lock-wait", "--registry", messageShortFlag, "--message", "--to", "--replicas", "--current-replicas", "--bytes", "--format", "--scope", "--expires", "--run":
 		return true
 	}
 	return false
@@ -924,6 +931,7 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 			}
 			req.Replicas = &v
 		}
+		req.CurrentReplicas = f.currentReplicas
 		if cmd == "scale" && req.Replicas == nil {
 			return refuseUsage(errout, "scale requires --replicas", usageLine(), !f.json)
 		}

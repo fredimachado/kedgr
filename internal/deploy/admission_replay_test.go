@@ -13,6 +13,7 @@ func TestAdmissionReplaysFrozenHash(t *testing.T) {
 		t.Run(tc.kind, func(t *testing.T) {
 			req := admissionSample()
 			req.Kind, req.RequestID, req.DryRun = tc.kind, tc.id, false
+			req.CurrentReplicas = nil // a request without it keeps the hash it had before the field existed
 			s := openDurableStore(t)
 			op := seedAdmissionBytes(t, s, req, []byte(tc.preimage))
 			c := Controller{Store: s}

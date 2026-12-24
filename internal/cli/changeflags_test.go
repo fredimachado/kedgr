@@ -107,7 +107,7 @@ var changeFlagArgs = [][]string{
 	{"--allow-recreate"}, {"--volumes"}, {"--tunnel"}, {"--all"}, {"--revert-schema"},
 	{"--confirm", "demo/dev"}, {"--backup", "main-db"}, {"--into", "volume"}, {"--exec", "db"}, {"--manifest-dir", "dir"},
 	{"--from", "stage"}, {"--version", "v1"}, {"--commit", "abc123"}, {"--request-id", "r1"}, {"--role", "web"}, {"--service", "postgres"}, {"--timeout", "1m"},
-	{"--registry", "ghcr.io"}, {"-m", "reason"}, {"--message", "reason"}, {"--to", "2"}, {"--replicas", "2"},
+	{"--registry", "ghcr.io"}, {"-m", "reason"}, {"--message", "reason"}, {"--to", "2"}, {"--replicas", "2"}, {"--current-replicas", "1"},
 	{"--replace"}, {"--bytes", "32"}, {"--format", "hex"}, {"--origin"}, {"--diff", "2"}, {"--run", "3"},
 }
 

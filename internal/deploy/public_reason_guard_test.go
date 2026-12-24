@@ -936,6 +936,7 @@ var reviewedReasonConstructors = map[string]bool{
 	"NetworkNameConflict":             true,
 	"KeepNotDeployed":                 true,
 	"KeepChanged":                     true,
+	"ReplicasChanged":                 true,
 	"StatefulStayCompose":             true,
 	"StatefulKeepProject":             true,
 	"RetainedVolumeUnreachable":       true,

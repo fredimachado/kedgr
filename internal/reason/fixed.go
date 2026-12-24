@@ -565,6 +565,7 @@ const (
 	NetworkNameShared             Code = "network.name_conflict"
 	DeployKeepNotDeployed         Code = "deploy.keep_not_deployed"
 	DeployKeepChanged             Code = "deploy.keep_changed"
+	ScaleReplicasChanged          Code = "scale.replicas_changed"
 	DeployStatefulStayCompose     Code = "deploy.stateful_stay_compose"
 	DeployStatefulKeepProject     Code = "deploy.stateful_keep_project"
 
@@ -1200,6 +1201,7 @@ var parameterisedByCode = map[Code]paramSpec{
 	NetworkNameShared:             {kind: actionable},
 	DeployKeepNotDeployed:         {kind: actionable},
 	DeployKeepChanged:             {kind: actionable, allowsAdvice: true},
+	ScaleReplicasChanged:          {kind: actionable},
 	DeployStatefulStayCompose:     {kind: actionable},
 	DeployStatefulKeepProject:     {kind: actionable},
 

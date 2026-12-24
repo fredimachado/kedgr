@@ -169,7 +169,7 @@ func RefuseUsage(errout io.Writer, message, usage string) int {
 // FlagNames are the names of every flag of every Kedgr command. TestFlagNamesListEveryFlag keeps the list complete.
 var FlagNames = strings.Fields(`
 	abort account-id adopt agent all allow-recreate backup binary bucket bytes check cleanup cluster
-	cluster-alerts cluster-secret commit config confirm context delete-token detailed-exitcode diff dir
+	cluster-alerts cluster-secret commit config confirm context current-replicas delete-token detailed-exitcode diff dir
 	disable-trivy dry-run e enable-trivy endpoint exec expires f follow format from grep h healthy help host i
 	interactive into json key-file leave listen local lock-wait m manifest-dir mark-retired message name network
 	new-token no-browser no-install-docker object origin out overlay permissions project protected purge region

@@ -309,6 +309,49 @@ func TestScaleRefusesNegativeReplicasBeforeAnyRequest(t *testing.T) {
 	}
 }
 
+func TestScaleSendsTheExpectedCount(t *testing.T) {
+	bodies := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		bodies <- string(raw)
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer server.Close()
+	cfg := ingressCLIConfig(t, server.URL)
+	for flags, want := range map[string]string{
+		"--current-replicas 2 --replicas 3":    `"replicas":3,"current_replicas":2}`,
+		"--replicas 3 --current-replicas 0":    `"replicas":3,"current_replicas":0}`,
+		"--replicas 3 --current-replicas 1000": `"replicas":3,"current_replicas":1000}`,
+		"--replicas 3":                         `"replicas":3}`,
+	} {
+		args := append([]string{"scale", "api", "-e", "dev", "--config", cfg, "--dry-run"}, strings.Fields(flags)...)
+		code, _, errs := runCLI(args...)
+		if code != 0 {
+			t.Fatalf("%s: exit %d: %s", flags, code, errs)
+		}
+		if got := <-bodies; !strings.HasSuffix(got, want) {
+			t.Errorf("%s: body %s, want the end %s", flags, got, want)
+		}
+	}
+}
+
+func TestScaleRefusesABadExpectedCountBeforeAnyRequest(t *testing.T) {
+	var calls atomic.Int32
+	server := countingAgent(&calls)
+	defer server.Close()
+	cfg := ingressCLIConfig(t, server.URL)
+	const want = "--current-replicas requires a count from 0 to 1000\nusage: kedgr scale APP [flags]\n"
+	for _, value := range []string{"", "-1", "1001", "x", "2.5"} {
+		code, out, errs := runCLI("scale", "api", "-e", "dev", "--config", cfg, "--replicas", "3", "--current-replicas", value)
+		if code != 2 || out != "" || errs != want {
+			t.Errorf("--current-replicas %q: exit %d, stdout %q, stderr %q, want exit 2 and %q", value, code, out, errs, want)
+		}
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("the agent was called %d times", n)
+	}
+}
+
 // refusingAgent answers every request with status 400 and body, and returns a CLI config that points at it.
 func refusingAgent(t *testing.T, body string) string {
 	t.Helper()

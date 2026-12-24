@@ -254,7 +254,7 @@ type summaryBody struct {
 	App, Version, KeepDigest, Role, Name, Key, Into, Service string
 	CloudflareAction                                         string
 	KeepVersion, Volumes                                     bool
-	Replicas                                                 *int
+	Replicas, CurrentReplicas                                *int
 	TargetRelease                                            int64
 	HasCommand                                               bool
 	SecretCount                                              int
@@ -294,7 +294,7 @@ func summarize(rest []string, method string, body []byte, redact func(string) st
 		_ = json.Unmarshal(body, &r) //nolint:errcheck // The route validates the body; this decode only builds a summary.
 		b.App, b.Version, b.KeepDigest, b.Role = r.App, r.Version, r.KeepDigest, r.Role
 		b.KeepVersion, b.Volumes, b.Replicas, b.TargetRelease = r.KeepVersion, r.Volumes, r.Replicas, r.TargetRelease
-		b.Service = r.Service
+		b.Service, b.CurrentReplicas = r.Service, r.CurrentReplicas
 	case reflect.TypeFor[api.RestoreRequest]():
 		var r api.RestoreRequest
 		_ = json.Unmarshal(body, &r) //nolint:errcheck // The route validates the body; this decode only builds a summary.
@@ -380,10 +380,14 @@ func summarizeRollback(_ string, _ []string, b summaryBody) string {
 }
 
 func summarizeScale(_ string, _ []string, b summaryBody) string {
-	if b.Replicas != nil {
-		return "scale " + b.appWithRole() + " to " + strconv.Itoa(*b.Replicas)
+	summary := "scale " + b.appWithRole()
+	if b.CurrentReplicas != nil {
+		summary += " from " + strconv.Itoa(*b.CurrentReplicas)
 	}
-	return "scale " + b.appWithRole()
+	if b.Replicas != nil {
+		summary += " to " + strconv.Itoa(*b.Replicas)
+	}
+	return summary
 }
 
 func summarizeExec(_ string, _ []string, b summaryBody) string {

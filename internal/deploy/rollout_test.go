@@ -59,7 +59,7 @@ func (m *mutationFake) DeleteService(context.Context, string) error { return nil
 func TestJournalFailurePreventsCreate(t *testing.T) {
 	j := &journalFake{fail: true}
 	m := &mutationFake{}
-	err := applyIntent(context.Background(), j, m, "op", state.Intent{Kind: "create", Name: "svc", Desired: json.RawMessage(`{"Name":"svc"}`)}, nil)
+	err := applyIntent(context.Background(), j, m, "op", state.Intent{Kind: "create", Name: "svc", Desired: json.RawMessage(`{"Name":"svc"}`)}, nil, nil)
 	if err == nil || m.creates != 0 {
 		t.Fatalf("journal error %v, creates %d", err, m.creates)
 	}
@@ -68,7 +68,7 @@ func TestJournalFailurePreventsCreate(t *testing.T) {
 func TestUpdateRejectsForeignDriftAfterJournal(t *testing.T) {
 	j := &journalFake{}
 	m := &mutationFake{live: engine.ServiceSnapshot{ID: "id", Version: 4, Spec: json.RawMessage(`{"Name":"changed"}`)}}
-	err := applyIntent(context.Background(), j, m, "op", state.Intent{Kind: "update", Name: "svc", ServiceID: "id", Before: json.RawMessage(`{"Name":"svc"}`), Desired: json.RawMessage(`{"Name":"new"}`)}, nil)
+	err := applyIntent(context.Background(), j, m, "op", state.Intent{Kind: "update", Name: "svc", ServiceID: "id", Before: json.RawMessage(`{"Name":"svc"}`), Desired: json.RawMessage(`{"Name":"new"}`)}, nil, nil)
 	if err == nil || len(j.saved) != 1 {
 		t.Fatalf("drift error %v, intents %d", err, len(j.saved))
 	}

@@ -186,6 +186,23 @@ func (c *Controller) operationBinding(ctx context.Context, app, role string) (st
 	}
 	return bindings[0], nil
 }
+
+// checkReplicas refuses a scale of role that expects current replicas when spec, the live service's, is configured for
+// another count. How many tasks run does not matter. A nil current checks nothing.
+func checkReplicas(spec json.RawMessage, role string, current *int) error {
+	if current == nil {
+		return nil
+	}
+	have, err := replicatedDesiredTasks(spec)
+	if err != nil {
+		return err
+	}
+	if have != *current {
+		return reason.ReplicasChanged(role, have, *current)
+	}
+	return nil
+}
+
 func (c *Controller) inspectOperation(ctx context.Context, req Request, operation string) (state.Binding, engine.ServiceSnapshot, json.RawMessage, int, error) {
 	b, err := c.operationBinding(ctx, req.App, req.Role)
 	if err != nil {
@@ -208,6 +225,9 @@ func (c *Controller) inspectOperation(ctx context.Context, req Request, operatio
 	}
 	desired, n, err := runtimeSpec(live.Spec, b, m.Project, c.Environment, operation, req.Kind, req.Replicas)
 	if err != nil {
+		return b, live, nil, 0, err
+	}
+	if err = checkReplicas(live.Spec, b.Role, req.CurrentReplicas); err != nil {
 		return b, live, nil, 0, err
 	}
 	if isGlobalSpec(live.Spec) {
@@ -437,7 +457,7 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 	for _, b := range bindings {
 		step, err := c.prepareRestartUnit(ctx, m, req, b, op.ID)
 		if err != nil {
-			return failedAt(runtimeFailureStep(req.Kind, stepRestartPrepare, stepScalePrepare), reason.Fixed(reason.OperationPreflightFailed))
+			return failedAt(runtimeFailureStep(req.Kind, stepRestartPrepare, stepScalePrepare), runtimePreflightCategory(err))
 		}
 		steps = append(steps, step)
 	}
@@ -459,6 +479,7 @@ type restartStep struct {
 	countOnly bool
 	match     taskMatch
 	allowance time.Duration
+	current   *int // the configured count a scale expects; nil expects none
 }
 
 func (c *Controller) prepareRestartUnit(ctx context.Context, m manifest.Manifest, req Request, b state.Binding, opID string) (restartStep, error) {
@@ -471,6 +492,9 @@ func (c *Controller) prepareRestartUnit(ctx context.Context, m manifest.Manifest
 	}
 	desired, n, err := runtimeSpec(live.Spec, b, m.Project, c.Environment, opID, req.Kind, req.Replicas)
 	if err != nil {
+		return restartStep{}, err
+	}
+	if err = checkReplicas(live.Spec, b.Role, req.CurrentReplicas); err != nil {
 		return restartStep{}, err
 	}
 	if isGlobalSpec(live.Spec) {
@@ -523,6 +547,7 @@ func (c *Controller) prepareRestartUnit(ctx context.Context, m manifest.Manifest
 		countOnly: countOnly,
 		match:     match,
 		allowance: allowance,
+		current:   req.CurrentReplicas,
 	}, nil
 }
 
@@ -543,7 +568,7 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 		Desired:     step.desired,
 		Uptime:      step.uptime,
 	}
-	if err := applyIntent(unitCtx, c.Store, c.engine(), op.ID, i, step.auth); err != nil {
+	if err := applyIntent(unitCtx, c.Store, c.engine(), op.ID, i, step.auth, step.current); err != nil {
 		var before beforeServiceMutation
 		switch {
 		case errors.Is(err, errPreviousUpdateUnsettled):
