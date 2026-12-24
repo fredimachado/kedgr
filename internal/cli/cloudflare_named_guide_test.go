@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,7 +13,7 @@ import (
 )
 
 func TestCloudflareNamedSecretInputCompatibility(t *testing.T) {
-	for _, mode := range []string{"lf", "crlf", "script", "multiline", "hidden-other-name", "existing", "redirected-output", "ci", "json", "dry-run", "registry", "no-manifest", "managed", "inventory-failure", "inventory-incomplete", "later", "manual-choice", "sign-in"} {
+	for _, mode := range []string{"lf", "crlf", "script", "multiline", "hidden-other-name", "existing", "redirected-output", "ci", "json", "dry-run", "registry", "no-manifest", "managed", "registry-password", "other-conflict", "redirected-errors", "inventory-failure", "inventory-incomplete", "later", "manual-choice", "sign-in"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newCloudflareGuideFixture(t, false)
 			manual := cftest.New("manual-token", "acct-shop")
@@ -28,6 +27,7 @@ func TestCloudflareNamedSecretInputCompatibility(t *testing.T) {
 			var pipe string
 			wantCode, wantPosts, wantReads, wantInventory := 0, int32(1), int32(1), int32(1)
 			wantChoice := false
+			var out, errs bytes.Buffer
 			switch mode {
 			case "lf":
 				pipe = "manual-token\n"
@@ -40,10 +40,12 @@ func TestCloudflareNamedSecretInputCompatibility(t *testing.T) {
 				wantCode, wantPosts = 1, 0
 			case "hidden-other-name":
 				name = "OTHER_TOKEN"
-			case "existing", "managed":
+			case "existing", "managed", "registry-password", "other-conflict":
 				f.inventory = `[{"name":"CF_TOKEN"}]`
 			case "redirected-output":
-				cloudflareIsTTY = func(v any) bool { return v == os.Stdin }
+				cloudflareIsTTY = func(v any) bool { return v != &out }
+			case "redirected-errors":
+				cloudflareIsTTY = func(v any) bool { return v != &errs }
 			case "ci":
 				t.Setenv("CI", "true")
 			case "json":
@@ -73,7 +75,12 @@ func TestCloudflareNamedSecretInputCompatibility(t *testing.T) {
 				wantChoice = true
 				wantPosts = 0
 			}
-			if mode == "managed" {
+			refusal := map[string]string{
+				"managed":           "secret is a managed Cloudflare credential",
+				"registry-password": "secret is a registry password",
+				"other-conflict":    "environment or request conflict",
+			}[mode]
+			if refusal != "" {
 				wantCode = 1
 			}
 			reads := fakeTerminalLines(t, lines...)
@@ -93,8 +100,8 @@ func TestCloudflareNamedSecretInputCompatibility(t *testing.T) {
 				if req.Name == nil || *req.Name != name || req.Value == nil || *req.Value != "manual-token" {
 					invalid.Store(true)
 				}
-				if mode == "managed" {
-					return 409, `{"code":"conflict","message":"secret is a managed Cloudflare credential"}`
+				if refusal != "" {
+					return 409, `{"code":"conflict","message":"` + refusal + `"}`
 				}
 				if mode == "registry" {
 					if req.Registry == nil || *req.Registry != "registry.example.com" {
@@ -113,7 +120,6 @@ func TestCloudflareNamedSecretInputCompatibility(t *testing.T) {
 			provider := cloudflareRuntimeProvider
 			cloudflareRuntimeProvider = func() (cloudflareRuntime, error) { runtimeCalls.Add(1); return provider() }
 			before := len(f.fake.Calls())
-			var out, errs bytes.Buffer
 			args := append([]string{"secret", "set", name, "-e", "prod", "--project", "shop", "--config", f.cfg, "--manifest-dir", f.dir}, flags...)
 			code := Run(args, &out, &errs)
 			text := out.String() + errs.String()
@@ -135,14 +141,16 @@ func TestCloudflareNamedSecretInputCompatibility(t *testing.T) {
 			} else if f.browsers.Load() != 0 || len(f.fake.Calls()) != before || runtimeCalls.Load() != 0 {
 				t.Fatal("legacy or deferred input accessed OAuth")
 			}
-			if mode == "managed" {
+			if refusal != "" {
+				if !strings.Contains(text, refusal) {
+					t.Fatalf("refusal %q not shown: %s", refusal, text)
+				}
 				for _, hint := range []string{
-					"secret is a managed Cloudflare credential",
-					"If this is a managed Cloudflare credential, use kedgr cloudflare rotate to replace it.",
+					"Use kedgr cloudflare rotate to replace it.",
 					"To use a token of your own instead, use kedgr cloudflare use-manual: ingress stays up.",
 				} {
-					if !strings.Contains(text, hint) {
-						t.Fatalf("managed-name guidance lost %q: %s", hint, text)
+					if strings.Contains(text, hint) != (mode == "managed") {
+						t.Fatalf("hint %q present = %v after %q: %s", hint, mode != "managed", refusal, text)
 					}
 				}
 			}

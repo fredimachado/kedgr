@@ -14,10 +14,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
 	"kedgr/internal/cfoauth"
 	"kedgr/internal/cloudflare/cftest"
@@ -124,9 +126,14 @@ func newCloudflareGuideFixture(t *testing.T, saved bool) *cloudflareGuideFixture
 
 func (f *cloudflareGuideFixture) run(flags ...string) (int, string, string) {
 	var out, errs bytes.Buffer
-	args := append([]string{"secret", "set", "-e", "prod", "--config", f.cfg, "--manifest-dir", f.dir}, flags...)
-	code := Run(args, &out, &errs)
+	code := f.runTo(&out, &errs, flags...)
 	return code, out.String(), errs.String()
+}
+
+// runTo is run with the caller's streams, so that a test can tell cloudflareIsTTY which of them is redirected.
+func (f *cloudflareGuideFixture) runTo(out, errs io.Writer, flags ...string) int {
+	args := append([]string{"secret", "set", "-e", "prod", "--config", f.cfg, "--manifest-dir", f.dir}, flags...)
+	return Run(args, out, errs)
 }
 
 func TestCloudflareGuideOffersThreeChoices(t *testing.T) {
@@ -195,12 +202,27 @@ func TestCloudflareGuideLoginFailures(t *testing.T) {
 		{"denied", "Cloudflare authorization was denied"},
 		{"timeout", "Cloudflare login timed out"},
 		{"callback-busy", "Cloudflare login callback port is already in use"},
+		{"session-changed", "the saved Cloudflare session changed while signing in; run the command again"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := func(t *testing.T) {
 				f := newCloudflareGuideFixture(t, false)
 				fakeTerminalLines(t, "1")
 				switch tc.name {
+				case "session-changed":
+					// Another process signs in while this sign-in waits for the browser.
+					complete := cloudflareBrowserOpener
+					cloudflareBrowserOpener = func(ctx context.Context, link string) error {
+						other, err := cloudflareSessionProvider()
+						if err != nil {
+							return err
+						}
+						scopes, _ := cfoauth.ProfileScopes("dns")
+						if _, err := other.Login(ctx, cfoauth.Authorization{Scopes: scopes, Start: func(l string) error { return complete(ctx, l) }}); err != nil {
+							t.Error("the other sign-in failed:", err)
+						}
+						return complete(ctx, link)
+					}
 				case "denied":
 					cloudflareBrowserOpener = func(_ context.Context, link string) error {
 						f.browsers.Add(1)
@@ -250,11 +272,8 @@ func TestCloudflareGuideLoginFailures(t *testing.T) {
 				f.agent.mu.Lock()
 				posts := len(f.agent.secretPosts)
 				f.agent.mu.Unlock()
-				wantBrowsers := int32(0)
-				if tc.name == "denied" {
-					wantBrowsers = 1
-				}
-				if posts != 0 || f.browsers.Load() != wantBrowsers || len(f.fake.Calls()) != 0 {
+				wantBrowsers := int32(map[string]int{"denied": 1, "session-changed": 2}[tc.name])
+				if posts != 0 || f.browsers.Load() != wantBrowsers || countFakeOp(f.fake.Calls(), "tokens_create") != 0 || (tc.name != "session-changed" && len(f.fake.Calls()) != 0) {
 					t.Fatal("failed login provisioned or made unexpected OAuth calls")
 				}
 			}
@@ -264,6 +283,31 @@ func TestCloudflareGuideLoginFailures(t *testing.T) {
 				run(t)
 			}
 		})
+	}
+}
+
+// Ctrl-C during the sign-in is named as it is by kedgr cloudflare login. The guide is called directly because a test
+// cannot send the signal that cancels a command's own context on every platform.
+func TestCloudflareGuideSignInInterrupted(t *testing.T) {
+	f := newCloudflareGuideFixture(t, false)
+	fakeTerminalLines(t, "1")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	cloudflareBrowserOpener = func(context.Context, string) error {
+		cancel(commandSignal{syscall.SIGINT})
+		return nil
+	}
+	base, err := url.Parse(cliConfigAgentURL(t, f.cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := scope.ID{Project: "shop", Environment: "prod"}
+	target := &agentclient.Target{Project: id.Project, Env: id.Environment, Base: base, Prefix: id.APIPath(), Token: "test-admin-token-shop-prod"}
+	flags := commandFlags{dir: f.dir, env: "prod", config: f.cfg, given: []string{"--config"}, pos: []string{"set", "CF_TOKEN"}}
+	var out, errs bytes.Buffer
+	handled, code := guideNamedCloudflareCredential(ctx, flags, target, func() ([]storedSecret, bool) { return nil, true }, &out, &errs)
+	if !handled || code != 1 || !strings.HasSuffix(errs.String(), "Choose [1-3]: interrupted\n") {
+		t.Fatalf("interrupted sign-in: handled %v exit %d, %s%s", handled, code, out.String(), errs.String())
 	}
 }
 
@@ -419,27 +463,31 @@ func TestConnectWithoutGuideSessionGetsOwnManager(t *testing.T) {
 }
 
 func TestCloudflareGuideNoBrowserInAutomation(t *testing.T) {
-	for _, mode := range []string{"ci", "stdin", "stdout", "json", "dry-run"} {
+	for _, mode := range []string{"ci", "stdin", "stdout", "stderr", "json", "dry-run"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newCloudflareGuideFixture(t, false)
 			reads := fakeTerminalLines(t, "")
 			var flags []string
+			var outBuf, errBuf bytes.Buffer
 			switch mode {
+			case "stderr":
+				cloudflareIsTTY = func(v any) bool { return v != &errBuf }
 			case "ci":
 				t.Setenv("CI", "true")
 			case "stdin":
 				cloudflareIsTTY = func(v any) bool { return v != os.Stdin }
 				hiddenInput = func() (func(context.Context) ([]byte, error), bool) { return nil, false }
 			case "stdout":
-				cloudflareIsTTY = func(v any) bool { return v == os.Stdin }
+				cloudflareIsTTY = func(v any) bool { return v != &outBuf }
 			case "json":
 				flags = []string{"--json"}
 			case "dry-run":
 				flags = []string{"--dry-run"}
 			}
-			_, out, errs := f.run(flags...)
+			f.runTo(&outBuf, &errBuf, flags...)
+			out, errs := outBuf.String(), errBuf.String()
 			wantReads := int32(0)
-			if mode == "ci" || mode == "stdout" {
+			if mode == "ci" || mode == "stdout" || mode == "stderr" {
 				wantReads = 1
 				if !strings.Contains(errs, "Value of CF_TOKEN (hidden, Enter skips):") || !strings.Contains(out, "skipped CF_TOKEN") {
 					t.Fatalf("legacy hidden prompt was skipped: %s%s", out, errs)

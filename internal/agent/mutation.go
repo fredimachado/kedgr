@@ -1005,7 +1005,7 @@ func operationError(w http.ResponseWriter, err error) {
 	}
 	var cfSecret state.CloudflareSecretError
 	if errors.As(err, &cfSecret) {
-		writeError(w, 409, "conflict", "secret is a managed Cloudflare credential")
+		writeError(w, 409, "conflict", api.MessageManagedCloudflareSecret)
 		return
 	}
 	var regSecret state.RegistrySecretError

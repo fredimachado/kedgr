@@ -565,7 +565,7 @@ func TestCleanupNamesKeptVolumes(t *testing.T) {
 			purged := h.agent.onPurge
 			h.agent.onPurge = func() { purged(); h.agent.down = true }
 			code, r := h.run()
-			if code != 1 || failure(r) != "purge: could not confirm which volumes the purge kept, so cleanup stopped before removing the environment's state: run kedgr migrate --cleanup again" {
+			if code != 1 || failure(r) != "purge: could not confirm which volumes the purge kept, so cleanup stopped before removing the environment's state: check that kedgr.service runs on the old server and run kedgr migrate --cleanup again" {
 				t.Fatalf("exit %d, failure %q", code, failure(r))
 			}
 			if m := h.serverSnapshot(); !strings.Contains(m, "mutations []") {

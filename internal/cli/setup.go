@@ -478,30 +478,30 @@ func writeSetupReport(ctx context.Context, f setupFlags, from setupFrom, report 
 				fmt.Fprint(out, retirementCommands)
 			}
 		}
-		if !f.remove && session != nil && report.OK && !f.dry && ctx.Err() == nil && from.manifest != nil && (!cloudflareIngress || cloudflareGuideInteractive(out)) && session.AdminToken() != "" {
+		if !f.remove && session != nil && report.OK && !f.dry && ctx.Err() == nil && from.manifest != nil && (!cloudflareIngress || cloudflareGuideInteractive(out, errout)) && session.AdminToken() != "" {
 			if read, ok := hiddenInput(); ok {
 				id := scope.ID{Project: from.project, Environment: f.env}
 				base, _ := url.Parse(session.AgentURL()) //nolint:errcheck // AgentURL builds an HTTP URL from a parsed IP and numeric port.
 				target := &agentclient.Target{Project: id.Project, Env: id.Environment, Base: base, Prefix: id.APIPath(), Token: session.AdminToken()}
-				location, err := agentclient.ConfigLocation(f.config, f.configGiven)
-				if err != nil {
-					fmt.Fprintln(errout, "CLI configuration location is unavailable")
-				} else {
-					var outcome cloudflareOutcome
-					guideCtx := context.WithValue(ctx, cloudflareGuideContextKey{}, cloudflareGuideContext{loaded: &manifest.Loaded{Manifest: from.manifest}, location: location, outcome: &outcome})
-					fmt.Fprintln(out, "\nsecrets:")
-					unmet, result := guideSecrets(guideCtx, agentclient.NewHTTPClient(), target, from.manifest, f.dir, f.env, func() ([]byte, error) { return read(ctx) }, out, errout)
-					secretStep.guided = result == guideDone
-					for _, need := range unmet {
-						if outcome.Recovery != "" && cloudflareIngress && need.Name == from.manifest.Ingress.Cloudflare.APITokenSecret {
-							continue
-						}
-						secretStep.unmet = append(secretStep.unmet, need.Name)
+				var outcome cloudflareOutcome
+				guideCtx := ctx
+				// Without a configuration location the guide offers no sign-in: it asks at the hidden prompt for the Cloudflare token
+				// as for any other missing value.
+				if location, err := agentclient.ConfigLocation(f.config, f.configGiven); err == nil {
+					guideCtx = context.WithValue(ctx, cloudflareGuideContextKey{}, cloudflareGuideContext{loaded: &manifest.Loaded{Manifest: from.manifest}, location: location, outcome: &outcome})
+				}
+				fmt.Fprintln(out, "\nsecrets:")
+				unmet, result := guideSecrets(guideCtx, agentclient.NewHTTPClient(), target, from.manifest, f.dir, f.env, func() ([]byte, error) { return read(ctx) }, out, errout)
+				secretStep.guided = result == guideDone
+				for _, need := range unmet {
+					if outcome.Recovery != "" && cloudflareIngress && need.Name == from.manifest.Ingress.Cloudflare.APITokenSecret {
+						continue
 					}
-					secretStep.recovery = outcome.Recovery
-					if outcome.State == "held" || outcome.State == "uncertain" {
-						fmt.Fprintf(out, "Setup succeeded; Cloudflare credential installation is %s.\n", outcome.State)
-					}
+					secretStep.unmet = append(secretStep.unmet, need.Name)
+				}
+				secretStep.recovery = outcome.Recovery
+				if outcome.State == "held" || outcome.State == "uncertain" {
+					fmt.Fprintf(out, "Setup succeeded; Cloudflare credential installation is %s.\n", outcome.State)
 				}
 			}
 		}

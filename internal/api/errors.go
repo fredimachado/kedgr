@@ -14,6 +14,10 @@ const (
 	CodeEnvironmentMoving ErrorCode = "environment_moving"
 )
 
+// MessageManagedCloudflareSecret is the agent's refusal of an ordinary write to a managed Cloudflare credential. Its code
+// is the general "conflict", so the CLI knows the refusal by this text, which released agents send too.
+const MessageManagedCloudflareSecret = "secret is a managed Cloudflare credential"
+
 // Error carries a public HTTP response and a cause that stays out of JSON.
 type Error struct {
 	Code    ErrorCode `json:"code"`

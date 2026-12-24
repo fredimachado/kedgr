@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
@@ -174,10 +175,12 @@ func TestSetupOptionalCloudflareFields(t *testing.T) {
 
 	t.Run("redirected output", func(t *testing.T) {
 		f := activated(t)
-		cloudflareIsTTY = func(v any) bool { return v == os.Stdin }
+		var outBuf, errBuf bytes.Buffer
+		cloudflareIsTTY = func(v any) bool { return v != &outBuf }
 		reads := fakeTerminalLines(t, "must-not-be-read")
 		before := len(f.guide.fake.Calls())
-		code, out, errs := f.run()
+		code := writeSetupReport(context.Background(), f.flags, f.from, f.report, f.session, &outBuf, &errBuf)
+		out, errs := outBuf.String(), errBuf.String()
 		if code != 0 || reads.Load() != 0 || len(f.guide.fake.Calls()) != before || strings.Contains(out+errs, "Sign in with Cloudflare") {
 			t.Fatalf("exit %d reads %d, want no prompt and no Cloudflare call: %s%s", code, reads.Load(), out, errs)
 		}
