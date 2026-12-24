@@ -50,6 +50,22 @@ Keep `$E2E_ROOT` on WSL's native filesystem so private file permissions and FIFO
 The normal harness also needs its configured Go and Docker binaries, `rsync`, `jq`, `curl`, `openssl`, and the
 `127.0.0.1:15001/berthy-phase2/web:v1` and `:v2` source images on the isolated daemon.
 
+## Scenario history
+
+`run.sh` writes one line per planned scenario to `$E2E_ROOT/runs/results.jsonl`, with its outcome (`pass`, `fail`,
+`setup_failed` or `not_run`) and the seconds of its setup and run. Every CI end-to-end job uploads that file as
+`e2e-results-<part>-<attempt>`, kept for 90 days.
+
+`history.py` reads those files through `gh` and prints one scenario's results, newest first, then the first failure of
+the current streak and the last pass:
+
+    python3 test/e2e/history.py 92-resend-lost-answer --limit 20
+
+A scenario number such as `92` works when only one scenario has it. `--branch` reads another branch than `main`, and
+`--json` prints JSON. It reads the runs of `ci.yml`, so it leaves out the full suite of a release. Besides the recorded
+outcomes it shows `missing` (a job has no results, for example because it was cancelled before the harness started),
+`expired` and `not_selected` (no job planned the scenario, as in most smoke runs). None of these counts as a pass.
+
 ## Layout
 
 `129-cloudflare-access` exercises Access publication, failure, repair,
@@ -67,6 +83,7 @@ connector image; `test/fakecloudflared` does not proxy or validate tokens.
 - `manifest/`: `kedgr.yml`, the manifest that scenarios deploy from.
 - `logs/`: the agent and fake logs of the current scenario. `setup.sh` clears them for each scenario.
 - `runs/<scenario>/`: a copy of those logs, kept by `run.sh` after each scenario.
+- `runs/results.jsonl`: the outcome of each planned scenario (see [scenario history](#scenario-history)).
 - `docker-config/`: an empty Docker CLI config, so the Windows credential helper is never asked.
 
 Loopback ports: agent `127.0.0.1:19501`, second agent `127.0.0.1:19502`, fake Telegram `127.0.0.1:18901`, fake OTLP
