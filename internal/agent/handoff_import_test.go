@@ -509,15 +509,25 @@ func newTargetHost(t *testing.T) *targetHost {
 func TestHostCloseAtHandoverForgetsTheClaim(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		th := newTargetHost(t)
+		closeHost := sync.OnceFunc(th.host.Close)
+		defer closeHost()
 		closed := make(chan struct{})
 		c := startImportHooked(t, th.r.Handler, th.token, movedVolume, `{"attempt":"`+th.attempt+`"}`, true, func() {
 			go func() {
-				th.host.Close()
+				closeHost()
 				close(closed)
 			}()
 			// Hold the handover until the shutdown has done all it can without this handler.
 			synctest.Wait()
 		})
+		// A refused import never reaches the hijack, so no answer would come down the pipe.
+		select {
+		case <-c.w.took:
+		case <-c.served:
+		}
+		if !c.w.hijacked.Load() {
+			t.Fatalf("import refused before the handover: %d %s", c.w.Code, c.w.Body)
+		}
 		resp, err := http.ReadResponse(c.in, nil)
 		if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
 			t.Fatalf("answer %v, %v, want 503", resp, err)
