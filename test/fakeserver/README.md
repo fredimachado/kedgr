@@ -35,7 +35,7 @@ official script" step runs for real. Docker and Swarm run nested inside it.
 
 `start` is idempotent. Without `IP` the lowest free address from `.10` of the
 subnet is used (`172.31.250.0/24`, gateway `.1`, network `berthy-fakeservers`);
-a restarted server keeps its address. When another run on the same network
+a restarted server keeps its address, so a stopped server's address is not free. When another run on the same network
 takes that address first, `start` tries the next free one, up to five
 addresses; an `IP` given on the command line is never replaced. Override with
 `FS_SUBNET`, `FS_GATEWAY`, `FS_NETWORK`, `FS_IMAGE`.

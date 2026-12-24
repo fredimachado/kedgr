@@ -66,7 +66,33 @@ check_case() {
   printf 'PASS %s\n' "$mode"
 }
 
+# A stopped server is not among the network's containers, but it keeps its static address for when it starts again.
+# The subshell keeps this Docker wrapper from replacing the one above.
+# shellcheck disable=SC2317,SC2329
+check_stopped_address() (
+  d() {
+    case "$1 $2" in
+      'network inspect') printf '172.31.250.10/24 ' ;;
+      'ps -aq') [[ "$*" != *"--filter network=$NETWORK" ]] || printf 'up-id\nstopped-id\n' ;;
+      'container inspect')
+        # As in Docker, a stopped container has a configured address and no current one.
+        if [[ "$*" == *.IPAMConfig*.IPv4Address* ]]; then
+          printf '172.31.250.10\n172.31.250.11\n'
+        else
+          printf '172.31.250.10\n\n'
+        fi
+        ;;
+      *) printf 'unexpected Docker call: %s\n' "$*" >&2; return 99 ;;
+    esac
+  }
+  local ip
+  ip=$(alloc_ip 172.31.250.12) || return 1
+  [ "$ip" = 172.31.250.13 ] || { printf 'stopped-address: chose %s, want 172.31.250.13\n' "$ip" >&2; return 1; }
+  printf 'PASS stopped-address\n'
+)
+
 failed=0
+check_stopped_address || failed=1
 for mode in fresh existing race-valid; do
   check_case "$mode" 172.31.251.0/24 0 || failed=1
 done
