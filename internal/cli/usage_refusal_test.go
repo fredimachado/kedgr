@@ -270,6 +270,11 @@ func TestAMissingAppIsRefusedBeforeTheConfigurationIsRead(t *testing.T) {
 		{[]string{"describe", "api", "web", "-e", "dev"}, []string{"describe requires an app\n", "usage: kedgr describe APP [flags]\n"}},
 		{[]string{"logs", "-e", "dev"}, []string{"usage: kedgr logs APP [flags]\n"}},
 		{[]string{"logs", "-e", "dev", "--config", missing}, []string{"usage: kedgr logs APP [flags]\n"}},
+		// An empty shell variable gives an empty word.
+		{[]string{"describe", "", "-e", "dev"}, []string{"describe requires an app\n", "usage: kedgr describe APP [flags]\n"}},
+		{[]string{"describe", "", "-e", "dev", "--json"}, []string{"describe requires an app\n", "usage: kedgr describe APP [flags]\n"}},
+		{[]string{"logs", "", "-e", "dev"}, []string{"usage: kedgr logs APP [flags]\n"}},
+		{[]string{"logs", "", "-e", "dev", "--json"}, []string{"usage: kedgr logs APP [flags]\n"}},
 	} {
 		code, out, errs := runCLI(tc.args...)
 		if code != 2 || out != "" || errs != strings.Join(tc.want, "") {

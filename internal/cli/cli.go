@@ -118,8 +118,9 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		// Local too, and the same for every environment, so it takes no -e.
 		return runConfigSchema(args[1:], out, errout)
 	}
-	if cmd == "key" && len(args) > 0 && args[0] == keyIDSubcommand {
-		// Local too: it reads one file on this machine, so it takes no -e.
+	if cmd == "key" && intent == nil && len(args) > 0 && args[0] == keyIDSubcommand {
+		// Local too: it reads one file on this machine, so it takes no -e. An alias for `key` with `id` typed after it goes on
+		// to the agent commands, which refuse it.
 		return runKeyID(args[1:], out, errout)
 	}
 	if cmd == "probe-helper" {
@@ -326,7 +327,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		printRefusal(errout, serverUsage, !jsonOutput)
 		return 2
 	}
-	invalidReadPositionals := (cmd == "ps" && len(positional) != 0) || ((cmd == "logs" || cmd == "describe") && len(positional) != 1)
+	invalidReadPositionals := (cmd == "ps" && len(positional) != 0) || ((cmd == "logs" || cmd == "describe") && (len(positional) != 1 || positional[0] == ""))
 	refuseReadPositionals := func() int {
 		if cmd == "describe" {
 			return refuseUsage(errout, "describe requires an app", readUsage(cmd), !jsonOutput)

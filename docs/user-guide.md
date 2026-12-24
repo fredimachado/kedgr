@@ -1129,7 +1129,7 @@ aliases:
 - The words are separated by spaces. Quotes are not interpreted, so a value with a quote is refused.
 - An alias cannot select a target through `--context`. Words after `--` in an expanded alias reach the remote command unchanged, including literal `--context` text.
 - `-e` and `--config` cannot be in an alias. You give the environment on the command line or with `$KEDGR_ENV`.
-- An alias cannot take the name of a built-in command, such as `deploy`, `ps` or `update`. Its first word must be a command that talks to the agent, not another alias, `mcp`, `ui` or `setup`. If a manifest already has an alias named `update`, `kedgr update` runs the built-in command instead, and every alias in that manifest is refused with `alias update shadows the built-in command update` until that alias is renamed.
+- An alias cannot take the name of a built-in command, such as `deploy`, `ps` or `update`. Its first word must be a command that talks to the agent, not another alias, `mcp`, `ui` or `setup`, and it cannot stand for `key id`, which reads a file on your machine. If a manifest already has an alias named `update`, `kedgr update` runs the built-in command instead, and every alias in that manifest is refused with `alias update shadows the built-in command update` until that alias is renamed.
 - `kedgr config validate` checks the aliases and names the one that is wrong. A manifest holds at most 64.
 - An overlay's alias replaces the base alias of the same name.
 
