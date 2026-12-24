@@ -176,3 +176,47 @@ func TestContextLinkUsagePrecedesDiscovery(t *testing.T) {
 	// Valid syntax reaches the inaccessible links location, so this fixture detects premature access.
 	linkCLI(t, 1, "unlink", "--project", "demo")
 }
+
+// Link reads the manifest without loading it, and takes an unquoted date as the text written, as a load does.
+func TestContextLinkTakesAnUnquotedDateAsWritten(t *testing.T) {
+	for _, tc := range []struct{ name, project, body string }{
+		{"project", "2026-01-01", "project: 2026-01-01\n"},
+		{"server and placement labels", "demo", `project: demo
+servers:
+  edge:
+    labels:
+      since: 2026-01-01
+apps:
+  api:
+    placement:
+      labels:
+        since: 2026-01-01
+    roles:
+      web:
+        placement:
+          labels:
+            since: 2026-01-01T10:20:30Z
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := filepath.Join(t.TempDir(), "config.json")
+			t.Setenv("KEDGR_CONFIG", cfg)
+			linkFile(t, filepath.Join(dir, "kedgr.yml"), tc.body)
+			linkCLI(t, 0, "link", "--manifest-dir", dir)
+			links, err := agentclient.ReadProjectLinks(cfg)
+			if err != nil || links[tc.project] != dir {
+				t.Fatalf("links %v, %v; want %s", links, err, tc.project)
+			}
+		})
+	}
+}
+
+func TestContextLinkRefusesADateAsAKey(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("KEDGR_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	linkFile(t, filepath.Join(dir, "kedgr.yml"), "project: demo\nservers:\n  2026-01-01:\n    ssh: op@edge\n")
+	if out := linkCLI(t, 1, "link", "--manifest-dir", dir); !strings.Contains(out, `invalid or duplicate key "2026-01-01"`) {
+		t.Fatal(out)
+	}
+}
