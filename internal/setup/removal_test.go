@@ -174,7 +174,7 @@ func (r *removalRunner) Run(_ context.Context, script string, stdin io.Reader) (
 		}
 		r.record = b
 		return Result{}, nil
-	case script == configWriteScript():
+	case strings.Contains(script, "cat > "+configPath+".new\n"):
 		r.mutations = append(r.mutations, "stage")
 		r.new = payload()
 		if r.stageErr {

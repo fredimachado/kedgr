@@ -707,10 +707,13 @@ func (s *Session) keepOtherEntries(want []byte) ([]byte, error) {
 
 // configWriteScript writes the configuration that arrives on the script's standard input to agent.json.new: owned by kedgr and
 // private, for the service step to put in place.
-func configWriteScript() string {
+// A short write is removed: the file is written in place, and Activate promotes agent.json.new when the run staged it.
+func configWriteScript(expectedBytes int) string {
+	newFile := shellQuote(configPath + ".new")
 	return "set -e\numask 077\n" +
 		"install -d -o root -g kedgr -m 0750 " + agentConfigDir + "\n" +
 		"cat > " + configPath + ".new\n" +
+		fmt.Sprintf("[ \"$(wc -c < %s)\" -eq %d ] || { rm -f %s; exit 1; }\n", newFile, expectedBytes, newFile) +
 		"chown kedgr:kedgr " + configPath + ".new\n" +
 		"chmod 0600 " + configPath + ".new\n"
 }
@@ -848,7 +851,7 @@ func configStep(ctx context.Context, s *Session) (string, string, error) {
 }
 
 func (s *Session) stageConfig(ctx context.Context, want []byte) error {
-	script := configWriteScript()
+	script := configWriteScript(len(want))
 	if s.DryRun {
 		s.Log.Would(script)
 	} else {

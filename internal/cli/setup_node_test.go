@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -404,6 +406,62 @@ func TestNodeStepFirstInstall(t *testing.T) {
 		if !strings.Contains(unitRaw, wantLine) {
 			t.Errorf("kedgr-node.service missing %q:\n%s", wantLine, unitRaw)
 		}
+	}
+}
+
+// nodeUnitUploadLengthEq is the expected-byte count after wc -c in the kedgr-node unit install script.
+var nodeUnitUploadLengthEq = regexp.MustCompile(`\$\(wc -c <[^)]+\)" -eq (\d+)`)
+
+func TestNodeInstallUploadLengthsMatchStdin(t *testing.T) {
+	dir := writeClusterManifest(t, twoServerNodeOverlay)
+	const joinNodeID = "nodeapi100000000000000001"
+	fake := newJoinClusterFake(t, joinNodeID)
+	mgr := &nodeFakeHost{
+		joinFakeHost:   &joinFakeHost{base: installedManagerBox(t, "ops@pg", "172.31.250.10"), isManager: true, fake: fake, nodeID: "nodepg0000000000000000001"},
+		registerDigest: testNodeNewDigest,
+	}
+	box := &nodeFakeHost{
+		joinFakeHost: &joinFakeHost{base: inactiveFreshBox(t, "ops@api1", "172.31.250.11"), isManager: false, fake: fake, nodeID: joinNodeID},
+	}
+	rec := withRecordedRunners(t, map[string]setup.Runner{"ops@pg": mgr, "ops@api1": box})
+	t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
+	withSetupServers(t, func(_ context.Context, _, _, _, token string) ([]api.Server, error) {
+		if token != testNodeAdminTok {
+			return nil, fmt.Errorf("unexpected token %q", token)
+		}
+		box.mu.Lock()
+		active := box.nodeActive
+		box.mu.Unlock()
+		state := "unreachable"
+		if active {
+			state = "current"
+		}
+		return []api.Server{{Name: "api1", Role: "worker", State: "ready", Availability: "active", Node: state}}, nil
+	})
+
+	code, out, errout := runSetupCtx(t.Context(), "-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
+	if code != 0 || errout != "" {
+		t.Fatalf("exit %d, stderr %q\nstdout:\n%s", code, errout, out)
+	}
+
+	found := false
+	api1 := rec["ops@api1"]
+	for i, sc := range api1.scripts {
+		if !strings.Contains(sc, "mktemp /etc/systemd/system/kedgr-node.service.XXXXXX") || len(api1.stdins[i]) == 0 {
+			continue
+		}
+		found = true
+		m := nodeUnitUploadLengthEq.FindStringSubmatch(sc)
+		if m == nil {
+			t.Fatalf("node unit script has no length check:\n%s", sc)
+		}
+		n, err := strconv.Atoi(m[1])
+		if err != nil || n != len(api1.stdins[i]) {
+			t.Fatalf("node unit length check -eq %s, stdin has %d bytes", m[1], len(api1.stdins[i]))
+		}
+	}
+	if !found {
+		t.Fatal("no kedgr-node.service upload with stdin was sent")
 	}
 }
 

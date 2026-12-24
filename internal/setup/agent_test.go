@@ -889,7 +889,7 @@ type configWriteFailureRunner struct {
 }
 
 func (r configWriteFailureRunner) Run(ctx context.Context, script string, stdin io.Reader) (Result, error) {
-	if script == configWriteScript() {
+	if strings.Contains(script, "cat > "+configPath+".new\n") {
 		return r.result, r.err
 	}
 	return r.Runner.Run(ctx, script, stdin)
@@ -1183,7 +1183,7 @@ func TestSetupRefusesCapitalizedEnvironmentsWithoutWriting(t *testing.T) {
 	if ok || r.Step != "check" || r.Status != StatusFailed || !strings.Contains(r.Detail, configPath) {
 		t.Fatalf("got %+v", r)
 	}
-	if f.ran(configPath+".new") || f.ran(configWriteScript()) {
+	if f.ran(configPath+".new") || f.ran("cat > "+configPath+".new") {
 		t.Fatal("a configuration write was sent")
 	}
 	for _, sc := range f.scripts() {

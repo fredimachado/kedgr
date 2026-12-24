@@ -273,11 +273,12 @@ func nodeConfigWriteScript(expectedBytes int) string {
 		"mv -f \"$tmp\" " + nodeConfigPath + "\n"
 }
 
-func nodeUnitWriteScript() string {
+func nodeUnitWriteScript(expectedBytes int) string {
 	return "set -e\numask 022\n" +
 		"tmp=$(mktemp " + nodeUnitPath + ".XXXXXX)\n" +
 		"trap 'rm -f \"$tmp\"' EXIT\n" +
 		"cat > \"$tmp\"\n" +
+		stdinLengthCheck(`"$tmp"`, expectedBytes) +
 		"chmod 0644 \"$tmp\"\n" +
 		"mv -f \"$tmp\" " + nodeUnitPath + "\n" +
 		"systemctl daemon-reload\n"
@@ -578,7 +579,7 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 		}
 	}
 	if unitChanged {
-		res, err := s.R.Run(ctx, nodeUnitWriteScript(), bytes.NewReader(unit))
+		res, err := s.R.Run(ctx, nodeUnitWriteScript(len(unit)), bytes.NewReader(unit))
 		if err != nil {
 			return "", "", fmt.Errorf("installing %s: %w", nodeUnitPath, err)
 		}
@@ -669,7 +670,7 @@ func nodeStepDryRun(s *Session, binaryChanged, needRegister, nodeConfigChanged, 
 		s.Log.Would(nodeConfigWriteScript(0))
 	}
 	if unitChanged {
-		s.Log.Would(nodeUnitWriteScript())
+		s.Log.Would(nodeUnitWriteScript(len(nodeUnitContent())))
 	}
 	if needEnable {
 		s.Log.Would("systemctl enable " + nodeUnitName + " 2>&1")

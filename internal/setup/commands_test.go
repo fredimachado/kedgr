@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"io"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -158,6 +159,18 @@ func withoutProbeScripts(scripts []string) []string {
 	return out
 }
 
+// agentConfigNewLengthEq matches only the completeness check for agent.json.new. Dry and real runs may disagree on that
+// number alone: the dry run's configuration has no admin token entry yet, so it is shorter. Other -eq values stay exact.
+var agentConfigNewLengthEq = regexp.MustCompile(`(\[ "\$\(wc -c < '/etc/kedgr/agent\.json\.new'\)" -eq )\d+`)
+
+func normalizeUploadLengths(scripts []string) []string {
+	out := make([]string, len(scripts))
+	for i, sc := range scripts {
+		out[i] = agentConfigNewLengthEq.ReplaceAllString(sc, `${1}N`)
+	}
+	return out
+}
+
 func sortedCopy(s []string) []string {
 	out := slices.Clone(s)
 	slices.Sort(out)
@@ -231,8 +244,9 @@ func TestDryRunListsWhatARealRunSendsInEachStep(t *testing.T) {
 			for _, r := range live {
 				realAll = append(realAll, *r.Commands...)
 			}
-			for _, c := range realAll {
-				if !slices.Contains(dryAll, c) {
+			dryNorm := normalizeUploadLengths(dryAll)
+			for _, c := range normalizeUploadLengths(realAll) {
+				if !slices.Contains(dryNorm, c) {
 					t.Errorf("a real run sends a script the dry run does not list:\n%s", c)
 				}
 			}
@@ -249,7 +263,9 @@ func TestDryRunListsWhatARealRunSendsInEachStep(t *testing.T) {
 						t.Errorf("%s: the dry run says would_change, the real run says %s", d.Step, r.Status)
 					}
 				}
-				if !slices.Equal(sortedCopy(withoutProbeScripts(*d.Commands)), sortedCopy(withoutProbeScripts(*r.Commands))) {
+				dryCmds := normalizeUploadLengths(withoutProbeScripts(*d.Commands))
+				realCmds := normalizeUploadLengths(withoutProbeScripts(*r.Commands))
+				if !slices.Equal(sortedCopy(dryCmds), sortedCopy(realCmds)) {
 					t.Errorf("%s: the dry run lists\n%q\nthe real run sends\n%q", d.Step, *d.Commands, *r.Commands)
 				}
 			}
