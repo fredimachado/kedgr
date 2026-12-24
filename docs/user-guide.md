@@ -1547,6 +1547,43 @@ Three details matter:
 >
 > The agent fills in `${POSTGRES_PASSWORD}` when it deploys. See [Environment](#step-2-write-the-manifest) above.
 
+#### Reach an image app on your own network
+
+Kedgr does not publish an image role's `port` on the server. To open an app from other machines on your home or office network, for example to test it before it goes public, add a small Compose app that forwards one private address to it. For the `api` app of this guide, that is `api-lan.yml` beside the manifest:
+
+```yaml
+services:
+  proxy:
+    image: caddy:2-alpine
+    command: caddy reverse-proxy --from :8080 --to api-web:8080
+    ports:
+      - "192.168.50.5:8080:8080"
+    networks: [env]
+    restart: unless-stopped
+
+networks:
+  env:
+    external: true
+    name: ${KEDGR_NETWORK}
+```
+
+Add the app to the overlay of the environment, here `kedgr.dev.yml`, because only one environment on a server can use the port:
+
+```yaml
+apps:
+  api-lan:
+    kind: compose
+    file: api-lan.yml
+```
+
+Deploy it with `kedgr deploy api-lan -e dev`, then open `http://192.168.50.5:8080`.
+
+- `--to` takes the role's name on the shared network, `<app>-<role>`, and the port the app listens on in its container. The first `8080` under `ports` is the port you open.
+- The address must belong to the server that the Compose app runs on, which is the agent's server unless `placement.server` names another. The role itself can run on any server of the Swarm.
+- The proxy keeps working when you deploy, scale or restart the app. While the app has no running replica, it answers `502`.
+- This is plain HTTP, and anyone who can reach the address can open the app. For public traffic, use `hostnames` ([step 7](#step-7-put-it-on-the-internet)).
+- `kedgr remove api-lan -e dev` closes the address again.
+
 #### Data that does not move
 
 An app's existing volumes stay on their server. In a cluster of two or more servers, a deploy checks where a Compose app's applied release ran and asks every server whether each image role's volumes exist before changing anything. Removing an app without `--volumes` also records which server kept its volumes, so a later deploy to another server stays refused even if that server has since left Swarm, until `kedgr remove <app> --volumes` confirms the volumes are gone or the app is deployed back on that server. A placement change that would move a data-bearing app to another server is refused with:
