@@ -68,6 +68,8 @@ type nodeFakeHost struct {
 	stoppedNode      bool
 	startedNode      bool
 	restartedNode    bool
+	nodeStale        bool // a file kedgr-node runs from changed after it started
+	dropRestart      bool // the connection drops at the next restart
 	failRollbackErr  error
 	failRollbackCode int
 	failStopErr      error
@@ -155,6 +157,9 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 		} else {
 			b.WriteString("node_enabled=disabled\n")
 		}
+		if h.nodeStale {
+			b.WriteString("node_stale=yes\n")
+		}
 		if h.nodeConfigExists || h.nodeConfig != "" {
 			b.WriteString("node_config=yes\n")
 			b.WriteString("node_config_stat=" + h.nodeConfigStat + "\n")
@@ -183,6 +188,7 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 			h.hasPrevBinary = true
 			prev = "yes"
 		}
+		h.nodeStale = true
 		h.mu.Unlock()
 		return setup.Result{Stdout: []byte("prev_bin=" + prev + "\n")}, nil
 
@@ -204,6 +210,7 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 				h.restartOldBinary = append(h.restartOldBinary, true)
 				h.restartedNode = true
 				h.nodeActive = true
+				h.nodeStale = false
 			}
 		}
 		h.mu.Unlock()
@@ -223,6 +230,7 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 		h.nodeConfigExists = true
 		h.nodeConfigWrites++
 		h.nodeConfigStat = "root:kedgr 640"
+		h.nodeStale = true
 		h.mu.Unlock()
 		return setup.Result{}, nil
 
@@ -230,6 +238,7 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 		h.nodeUnitBody = string(in)
 		sum := sha256.Sum256(in)
 		h.nodeUnitSHA = hex.EncodeToString(sum[:])
+		h.nodeStale = true
 		h.mu.Unlock()
 		return setup.Result{}, nil
 
@@ -241,10 +250,17 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 	case strings.Contains(script, "systemctl start kedgr-node"):
 		h.startedNode = true
 		h.nodeActive = true
+		h.nodeStale = false
 		h.mu.Unlock()
 		return setup.Result{}, nil
 
 	case strings.Contains(script, "systemctl restart kedgr-node"):
+		if h.dropRestart {
+			h.dropRestart = false
+			h.mu.Unlock()
+			return setup.Result{}, errors.New("ssh disconnected")
+		}
+		h.nodeStale = false
 		h.restartConfigs = append(h.restartConfigs, h.nodeConfig)
 		h.restartOldBinary = append(h.restartOldBinary, false)
 		h.restartedNode = true
@@ -367,7 +383,7 @@ func TestNodeStepFirstInstall(t *testing.T) {
 
 	scripts := rec["ops@api1"].scripts
 	actIdx := scriptIndex(scripts, "mv -f /usr/local/bin/kedgr.new /usr/local/bin/kedgr")
-	startIdx := scriptIndex(scripts, "systemctl start kedgr-node")
+	startIdx := scriptIndex(scripts, nodeStartCommand)
 	enableIdx := scriptIndex(scripts, "systemctl enable kedgr-node")
 	if actIdx < 0 || startIdx < 0 || enableIdx < 0 {
 		t.Fatalf("missing required scripts: act=%d enable=%d start=%d", actIdx, enableIdx, startIdx)

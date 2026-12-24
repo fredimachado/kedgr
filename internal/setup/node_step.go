@@ -53,12 +53,21 @@ elif [ ! -e "$c" ]; then
 else
   echo "node_config=unknown"
 fi
+# An empty timestamp is checked first: date -d "" answers midnight today. Change time, because a rename keeps the old mtime.
+started=$(LC_ALL=C TZ=UTC systemctl show -p ExecMainStartTimestamp ` + nodeUnitName + ` 2>/dev/null)
+started=${started#*=}
+if [ -n "$started" ] && started=$(date -d "$started" +%s 2>/dev/null); then
+  for f in ` + binPath + ` "$c" "$u"; do
+    [ "$(stat -c %Z "$f" 2>/dev/null || echo 0)" -gt "$started" ] && echo node_stale=yes && break
+  done
+fi
 exit 0
 `
 
 type nodeBoxState struct {
 	unitSHA    string
 	active     bool
+	stale      bool // active, and a file it runs from changed after it started
 	enabled    bool
 	hasConfig  bool
 	configStat string
@@ -94,8 +103,12 @@ func probeNodeBox(ctx context.Context, r Runner) (nodeBoxState, error) {
 			st.hasConfig = value == "yes"
 		case "node_config_stat":
 			st.configStat = strings.TrimSpace(v)
+		case "node_stale":
+			st.stale = strings.TrimSpace(v) == "yes"
 		}
 	}
+	// A stopped unit keeps the timestamp of its last start.
+	st.stale = st.stale && st.active
 	if !configKnown {
 		return nodeBoxState{}, errors.New("could not read the state of kedgr-node")
 	}
@@ -245,6 +258,11 @@ func nodeActivateScript() string {
 		"fi\n" +
 		"mv -f " + binPath + ".new " + binPath + "\n" +
 		"echo \"prev_bin=$prev_bin\"\n"
+}
+
+// nodeServiceCommand reloads first: a run that stopped after replacing the unit left systemd with the old one.
+func nodeServiceCommand(verb string) string {
+	return "systemctl daemon-reload && systemctl " + verb + " " + nodeUnitName + " 2>&1"
 }
 
 func nodeRollbackScript(configBytes int) string {
@@ -499,7 +517,7 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 		return "", "", errors.New("cannot upgrade kedgr-node without a complete, nonempty copy of the existing node.json")
 	}
 
-	if !binaryChanged && !needRegister && !nodeConfigChanged && !unitChanged && !needEnable && box.active {
+	if !binaryChanged && !needRegister && !nodeConfigChanged && !unitChanged && !needEnable && box.active && !box.stale {
 		if s.DryRun {
 			return StatusOK, "kedgr-node is current", nil
 		}
@@ -530,7 +548,7 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 	}
 
 	if s.DryRun {
-		return nodeStepDryRun(s, binaryChanged, needRegister, nodeConfigChanged, unitChanged, needEnable, box.active)
+		return nodeStepDryRun(s, binaryChanged, needRegister, nodeConfigChanged, unitChanged, needEnable, box.active, box.stale)
 	}
 
 	token, err := s.nodeAdminToken()
@@ -588,18 +606,19 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 		}
 	}
 
-	// 4. Enable, then start (when not active) or restart (when binary, node.json or unit changed).
+	// 4. Enable, then start (when not active) or restart (when the binary, node.json or unit changed, in this run or
+	// since the process started).
 	if needEnable {
 		if _, err := s.changeMerged(ctx, "enabling "+nodeUnitName, "systemctl enable "+nodeUnitName+" 2>&1"); err != nil {
 			return "", "", err
 		}
 	}
 	if !box.active {
-		if _, err := s.changeMerged(ctx, "starting "+nodeUnitName, "systemctl start "+nodeUnitName+" 2>&1"); err != nil {
+		if _, err := s.changeMerged(ctx, "starting "+nodeUnitName, nodeServiceCommand("start")); err != nil {
 			return "", "", err
 		}
-	} else if binaryChanged || nodeConfigChanged || unitChanged {
-		if _, err := s.changeMerged(ctx, "restarting "+nodeUnitName, "systemctl restart "+nodeUnitName+" 2>&1"); err != nil {
+	} else if binaryChanged || nodeConfigChanged || unitChanged || box.stale {
+		if _, err := s.changeMerged(ctx, "restarting "+nodeUnitName, nodeServiceCommand("restart")); err != nil {
 			return "", "", err
 		}
 	}
@@ -662,7 +681,7 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 	}
 }
 
-func nodeStepDryRun(s *Session, binaryChanged, needRegister, nodeConfigChanged, unitChanged, needEnable, active bool) (string, string, error) {
+func nodeStepDryRun(s *Session, binaryChanged, needRegister, nodeConfigChanged, unitChanged, needEnable, active, stale bool) (string, string, error) {
 	if binaryChanged {
 		s.Log.Would(nodeActivateScript())
 	}
@@ -676,15 +695,17 @@ func nodeStepDryRun(s *Session, binaryChanged, needRegister, nodeConfigChanged, 
 		s.Log.Would("systemctl enable " + nodeUnitName + " 2>&1")
 	}
 	if !active {
-		s.Log.Would("systemctl start " + nodeUnitName + " 2>&1")
-	} else if binaryChanged || nodeConfigChanged || unitChanged {
-		s.Log.Would("systemctl restart " + nodeUnitName + " 2>&1")
+		s.Log.Would(nodeServiceCommand("start"))
+	} else if binaryChanged || nodeConfigChanged || unitChanged || stale {
+		s.Log.Would(nodeServiceCommand("restart"))
 	}
 	switch {
 	case needRegister:
 		return StatusWouldChange, "would register and start kedgr-node", nil
 	case binaryChanged:
 		return StatusWouldChange, "would upgrade kedgr-node", nil
+	case stale:
+		return StatusWouldChange, "would restart kedgr-node", nil
 	default:
 		return StatusWouldChange, "would update kedgr-node", nil
 	}

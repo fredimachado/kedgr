@@ -5,6 +5,7 @@
 # - leak search across CLI output, background ps -eo args, journalctl, /var/log/sudo-io and /var/log/auth.log for
 #   join tokens, SWMTKN-1- and node tokens, plus proving a fifth throwaway server cannot join with the rotated token;
 # - full kedgr setup -e across all four servers with every step reporting ok;
+# - kedgr setup restarting api1's kedgr node once after node.json changed under the running process;
 # - kedgr ingress apply (every_server + tier=api) and kedgr deploy placing postgres on pg, redis on redis, api on api1
 #   and api2, and one connector on each API box;
 # - stopping only the kedgr node on api1: ingress status still answers, counts one confirmed connector of two and names
@@ -470,6 +471,16 @@ expect_eq "setup -e covers pg, api1, api2, redis in order" '["pg","api1","api2",
   "$(jq -sc '[.[].server]' "$private/setup-all.json")"
 expect_eq "setup -e every server and every step reports ok" true \
   "$(jq -s 'length == 4 and all(.[]; .ok and (.steps | length > 0) and all(.steps[]; .status == "ok"))' "$private/setup-all.json")"
+
+# Step 5b: a node file changed after kedgr-node started (an earlier run stopped before its restart): one restart.
+inside "$api1_box" touch /etc/kedgr/node.json </dev/null || die "cannot touch node.json on api1"
+for want in "changed restarted kedgr-node" "ok kedgr-node is current"; do
+  "$BIN" setup -e "$ENVN" --server api1 --binary "$BIN" --no-install-docker \
+    --manifest-dir "$mdir" --config "$cfg" --json </dev/null >"$private/setup-api1-stale.json" 2>"$private/setup-api1-stale.stderr" ||
+    { jq -r '.steps[]? | select(.status == "failed") | "\(.step): \(.detail)"' "$private/setup-api1-stale.json" >&2; die "setup --server api1 failed after touching node.json"; }
+  expect_eq "setup --server api1 after touching node.json: node step $want" "$want" \
+    "$(jq -r '.steps[] | select(.step == "node") | "\(.status) \(.detail)"' "$private/setup-api1-stale.json")"
+done
 
 # Step 6: start fakecloudflare on pg, apply managed ingress, then run kedgr deploy (all apps in depends_on order).
 (umask 077; openssl rand -hex 32 >"$private/cf-token") || die "cannot generate fakecloudflare token"
