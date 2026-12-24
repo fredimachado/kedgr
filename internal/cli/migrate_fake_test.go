@@ -60,6 +60,7 @@ type fakeMoveAgent struct {
 	onPurge    func()            // runs, under the lock, when a purge clears the move
 	volumesAs  string            // GET handoff leaves "volumes" out when "absent", or answers it null when "null"
 	statusBody string            // GET handoff answers 200 with this raw body instead of the row
+	refused    map[string]int    // each request "METHOD path" named here is refused with its status and changes nothing
 	discardAs  int               // POST handoff/discard answers this status with a page and changes nothing
 	pullError  string
 	// downAfterDrop makes every request after the dropped one fail without an answer, as an agent that went away.
@@ -177,6 +178,10 @@ func (f *fakeMoveAgent) serve(w http.ResponseWriter, r *http.Request, key string
 	}
 	if len(body) != 0 && json.Unmarshal(body, &attempt) != nil {
 		refuse(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	if status := f.refused[key]; status != 0 {
+		refuse(w, status, "refused")
 		return
 	}
 	if f.absent {

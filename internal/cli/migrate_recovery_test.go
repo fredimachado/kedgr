@@ -150,8 +150,9 @@ func TestRecoveryStepDecidesTheResume(t *testing.T) {
 	}
 }
 
-// Only the steps after a resume was sent, or after the source reported restoring, may print that the source is restoring.
-func TestOnlyAResumeOrARestoringSourceSaysRestoring(t *testing.T) {
+// Only a source that reported restoring may be said to be restoring: a resume whose request failed says only that the
+// source may not have received it (#465).
+func TestOnlyARestoringSourceSaysRestoring(t *testing.T) {
 	for step := recoveryWait + 1; step <= refuseNotThisRun; step++ {
 		t.Run(fmt.Sprint(step), func(t *testing.T) {
 			h := newMoveHarness(t)
@@ -159,11 +160,9 @@ func TestOnlyAResumeOrARestoringSourceSaysRestoring(t *testing.T) {
 			m := h.newRun(false, false)
 			m.stoppedAt = "park"
 			m.actOnRecovery(t.Context(), step, m.c)
-			restoring := false
-			for _, line := range m.lines {
-				restoring = restoring || line == "stopped at: restore; "+migrateRestoreFailed
-			}
-			if want := step == recoveryResume || step == recoveryRestoring; restoring != want {
+			restoring := slices.Contains(m.lines, "stopped at: restore; "+migrateRestoreFailed)
+			resume := slices.Contains(m.lines, "stopped at: resume; "+migrateResumeFailed)
+			if restoring != (step == recoveryRestoring) || resume != (step == recoveryResume) {
 				t.Fatalf("step %d printed %q", step, m.lines)
 			}
 		})
@@ -208,6 +207,26 @@ func TestRestoreActsOnWhatTheSourceHolds(t *testing.T) {
 			}
 			if tc.requests != nil && !slices.Equal(calls, tc.requests) {
 				t.Fatalf("requests %q, want %q", calls, tc.requests)
+			}
+		})
+	}
+}
+
+// Recovery says the environment runs on the old server again only when that server's answer shows no move. An answer
+// without a phase that the agent cannot write confirms nothing, and nothing is sent (#499).
+func TestRestoreReadsNoMoveOnlyFromAWholeAnswer(t *testing.T) {
+	for name, field := range map[string]string{
+		"an attempt":      `"attempt":"` + moveAttempt + `"`,
+		"an app's target": `"apps":[{"name":"api","release":3,"target":4}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.statusBody = `{` + field + `,"key_id":"c42f09266aabacab","caller":{"scope":"admin"}}`
+			m := h.newRun(false, false)
+			m.stoppedAt = "park"
+			m.restore(t.Context(), moveAttempt)
+			if want := []string{"stopped at: restore; " + migrateRecoveryUnconfirmed}; !slices.Equal(m.lines, want) || len(posts(h.src)) != 0 {
+				t.Fatalf("lines %q, want %q; requests %q", m.lines, want, posts(h.src))
 			}
 		})
 	}

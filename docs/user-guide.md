@@ -4488,6 +4488,29 @@ What the run does depends on the copy the new server holds:
 
 **If the old server comes back** after the new server finished the move alone, its stopped copy still waits for the new server's seal, and `--cleanup` refuses it until it has one. Point the entry back at the old server with `context add` and its old URL, and run `migrate` with the same `--host` (or `--server`) and `--listen` you used for the move. It delivers the seal the new server stored, without starting anything, and points the entry at the new server again. Deliver the seal before you start another move from the new server: that move discards the stored seal, and an old server still waiting for it keeps its stopped copy, which `--cleanup` refuses and you must remove by hand. Then run `migrate --cleanup` against the old server.
 
+**If the new server is lost for good after the retire**, the old server cannot take the environment back. It still holds the stopped copy and the volumes, but no Kedgr command starts them again:
+
+- `migrate` goes only to the server the move recorded. Another one is refused with `the environment moved to <address>: select that server to finish the move`. A replacement at the same address is refused with `the selected server does not hold this move's copy`.
+- `migrate --abort` is refused with `the environment already moved to <address>: run kedgr migrate again to finish`.
+- The old server refuses deploys, volume backups and state snapshots, and `kedgr setup --remove` refuses the copy.
+- `migrate --cleanup` refuses the copy while the old server has no record that the move finished. **Once it has that record, cleanup works, even with the new server gone, and removes the volumes the move copied. Do not run it before you have your data back.**
+
+The way back is to [rebuild the environment](#step-15-rebuild-a-server) from object storage, on a server that does not hold it yet. The old server does not qualify: `state-restore` refuses a state directory that is not empty. Use the newest state snapshot:
+
+- **The move had not finished.** The newest snapshot and volume backups are from before the move, because neither server makes one while a move is under way. The snapshot knows nothing of the move, so the rebuilt agent accepts deploys.
+- **The move had finished.** The new server's own snapshots and backups are in the same bucket, if any ran before it was lost. A rebuilt agent accepts deploys from one of those too.
+
+What changed after the last backup is not in it. The old server's volumes hold the data as it was when the move stopped the apps, but `kedgr restore` reads only backups in object storage. To use those volumes, copy the data off the old server yourself, as root, with Docker. If the move had not finished, you also remove that copy by hand once you no longer need it.
+
+So before you start a move, take a state snapshot and a backup of each volume you cannot lose, check that each one succeeded, and check that you have the saved key and the storage credentials:
+
+```bash
+kedgr state-backup -e prod
+kedgr backup run main-db -e prod
+```
+
+Without a state snapshot there is nothing to rebuild from. You would set the environment up as a new one, enter its secrets again and deploy each app again.
+
 Do not restore either server from a VM snapshot taken while a move was under way.
 
 **The next deploy** of a Compose app keeps its containers unchanged when the move started each service under its own image reference (either already tagged at that digest or tagged from the pulled digest when the tag was absent locally). Only a service that fell back to a pins override — because the local tag already pointed to another image, the repository differed, the reference could not be retagged, or the environment was moved before this release — shows drift until the next deploy recreates it once; for a stateful Compose app that deploy needs `--allow-recreate` from an admin, once.
@@ -4501,7 +4524,16 @@ kedgr migrate --cleanup -e prod --host ops@192.168.50.5
 
 It refuses a copy whose move has not finished, and a server your CLI configuration still points at. It first removes the environment's stopped one-off containers. These are the hook, migration and command containers whose labels name this project and environment (`kedgr.project`, `kedgr.environment`) and mark them as one-off (`kedgr.oneoff`). A one-off container that is still running is kept and named. `--dry-run` names the containers it would remove. Cleanup removes only the volumes whose identity matches what the move recorded. A volume replaced since is kept and named with `kept: this volume was replaced after the move`. Then it removes the environment's state, key and now-empty directory under `/var/lib/kedgr/environments/<project>`. It removes the project's directory if it is also empty, with no other environments left in it. When that was the server's last environment, it stops and disables `kedgr.service` and moves `/etc/kedgr/agent.json` aside as `agent.json.retired-<time>`. The images the environment used, any container without the required labels, and the network of an environment whose agent is retired all stay on the old server. When other environments stay, cleanup removes the network if nothing uses it. An interrupted cleanup resumes from its record on the server when run again.
 
-Run the same command against the new server to remove the stopped copy a move left there when it was given up. Cleanup asks the server your CLI configuration points at, which must be the old server the copy came from, whether it gave the move up, and refuses while it still holds that move: `the server this copy was moved from still holds the move: finish it with kedgr migrate, or give it up with kedgr migrate --abort, before cleanup removes this copy`. It removes no container. It removes only the volumes that move imported, then the state and key, and retires the agent when that was the server's last environment. `kedgr setup --remove` refuses a moved copy and names `kedgr migrate --cleanup`.
+Cleanup asks the old server's agent with the token your CLI configuration finds for the environment. The old server knows only the tokens from before the move, so it refuses a token you made on the new server since, and cleanup stops with `the old server does not accept the token of the local CLI configuration`. For that one command, set the variable the entry names (`--token-env`) to an `admin` token from before the move. The CLI reads the variable before the credential store.
+
+Run the same command against the new server to remove the stopped copy a move left there when it was given up. Cleanup asks the server your CLI configuration points at, which must be the old server the copy came from, whether it gave the move up, and refuses while it still holds that move: `the server this copy was moved from still holds the move: finish it with kedgr migrate, or give it up with kedgr migrate --abort, before cleanup removes this copy`. Cleanup asks both servers with the same token. If one of them refuses it, cleanup removes nothing and stops with `this server does not accept the token of the local CLI configuration`, or with the same text for `the server this copy was moved from`. For that one command, set the variable the entry names to an `admin` token that both servers accept. If the environment has moved on to a third server since, your configuration names that one, and cleanup refuses with `the local CLI configuration does not name the server this copy was moved from`. Write a second configuration file whose entry names the server the copy came from, by the IP address and port of that move, and pass it with `--config`. That server's agent must still answer, and the variable must hold such a token:
+
+```bash
+kedgr context add --project todo -e prod --url "http://192.168.50.5:7710" --token-env KEDGR_TODO_PROD_TOKEN --config first-server.json
+kedgr migrate --cleanup -e prod --host ops@192.168.50.6 --config first-server.json
+```
+
+Cleanup of this copy removes no container. It removes only the volumes that move imported, then the state and key, and retires the agent when that was the server's last environment. `kedgr setup --remove` refuses a moved copy and names `kedgr migrate --cleanup`.
 
 ### Add a second server
 

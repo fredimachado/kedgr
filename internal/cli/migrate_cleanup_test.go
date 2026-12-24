@@ -699,6 +699,77 @@ func TestCleanupRefusesAVolumeWithoutAnOutcome(t *testing.T) {
 	})
 }
 
+// tokenRefusedText is what cleanup says when the old server refuses the token, with the harness entry's variable.
+const tokenRefusedText = "the old server does not accept the token of the local CLI configuration: it knows only tokens from before the move. " +
+	"For this command only, set CLEANUP_TOKEN to an admin token from before the move (the variable is read before the credential store), " +
+	"then run kedgr migrate --cleanup again"
+
+// Each request cleanup makes to the old server's agent names the token as the cause when the agent answers 401, and only
+// then: any other refusal keeps its own text (#460).
+func TestCleanupNamesARefusedToken(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		step  string
+		edit  func(h *cleanupHarness, status int)
+		other string // the text of another refusal; %d is its status
+	}{
+		{"the completion", "check", func(h *cleanupHarness, status int) {
+			h.agent.refused = map[string]int{"GET handoff": status}
+		}, "agent returned HTTP %d: refused"},
+		{"the purge", "purge", func(h *cleanupHarness, status int) {
+			h.agent.refused = map[string]int{"POST handoff/purge": status}
+		}, "agent returned HTTP %d: refused"},
+		{"the kept volumes after the purge", "purge", func(h *cleanupHarness, status int) {
+			purged := h.agent.onPurge
+			h.agent.onPurge = func() { purged(); h.agent.refused = map[string]int{"GET handoff": status} }
+		}, cleanupKeptUnknown},
+		{"the kept volumes of a cleared copy", "check", func(h *cleanupHarness, status int) {
+			h.srv.Locked(func(s *setuptest.Server) { s.Handoff.Handoff.Phase = state.HandoffCleared })
+			h.agent.refused = map[string]int{"GET handoff": status}
+		}, cleanupKeptUnknown},
+	} {
+		for _, status := range []int{401, 403, 409, 503} {
+			t.Run(fmt.Sprintf("%s %d", tc.name, status), func(t *testing.T) {
+				h := newCleanupHarness(t, false)
+				h.agent.locked(func() { tc.edit(h, status) })
+				want := strings.ReplaceAll(tc.other, "%d", fmt.Sprint(status))
+				if status == 401 {
+					want = tokenRefusedText
+				}
+				code, r := h.run()
+				if code != 1 || r.StoppedAt != tc.step || failure(r) != tc.step+": "+want {
+					t.Fatalf("exit %d, stopped at %q, failure %q, want %q", code, r.StoppedAt, failure(r), want)
+				}
+				if m := h.serverSnapshot(); !strings.Contains(m, "mutations []") || !strings.Contains(m, "db true") {
+					t.Fatalf("the refused run changed the server: %s", m)
+				}
+			})
+		}
+	}
+}
+
+// After a token change on the new server the credential store holds a token the old server never knew. The way the refusal
+// names works: the entry's variable, set to a token from before the move, is read before the store (#460).
+func TestCleanupTakesAnOlderTokenFromTheVariable(t *testing.T) {
+	h := newCleanupHarness(t, false)
+	t.Setenv("CLEANUP_TOKEN", "")
+	entry := agentclient.Environment{URL: "http://10.0.0.9:7710", TokenEnv: "CLEANUP_TOKEN"}
+	if err := agentclient.TokenStore.Set(agentclient.StoreKey("shop", "dev", entry), "rotated-token"); err != nil {
+		t.Fatal(err)
+	}
+	if code, r := h.run(); code != 1 || failure(r) != "check: "+tokenRefusedText {
+		t.Fatalf("exit %d, failure %q", code, failure(r))
+	}
+	if len(h.srv.Mutations) != 0 || len(posts(h.agent)) != 0 {
+		t.Fatalf("mutations %q, agent requests %q", h.srv.Mutations, h.agent.requests())
+	}
+	t.Setenv("CLEANUP_TOKEN", "secret-token")
+	if code, r := h.run(); code != 0 {
+		t.Fatalf("exit %d: %s", code, failure(r))
+	}
+	h.converged(false)
+}
+
 // noEntry leaves the local CLI configuration without shop/dev, or without any file, and the token variable unset.
 func (h *cleanupHarness) noEntry(file bool) {
 	h.t.Helper()

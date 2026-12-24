@@ -664,6 +664,44 @@ func TestMigrateSourceRefusals(t *testing.T) {
 	}
 }
 
+// An answer the agent cannot write shows no move and no other row, so a run or a dry run stops at source: it opens no
+// session on the selected server, and the copy an earlier attempt left there keeps what it imported (#499).
+func TestMigrateRefusesAnAnswerTheAgentCannotWrite(t *testing.T) {
+	const agent = `"key_id":"c42f09266aabacab","caller":{"scope":"admin"}`
+	const row = `"attempt":"` + moveAttempt + `","from":"10.0.0.1:7710","to":"10.0.0.2:7710",`
+	// Each body is malformed on purpose, so it is sent as raw bytes.
+	for name, body := range map[string]string{
+		"an attempt and addresses without a phase": `{` + row + agent + `}`,
+		"a side without a phase":                   `{"side":"source",` + agent + `}`,
+		"completed without a phase":                `{"completed":true,` + agent + `}`,
+		"an app's target without a phase":          `{"apps":[{"name":"api","release":3,"target":4,"startable":true}],` + agent + `}`,
+		"no key ID":                                `{"caller":{"scope":"admin"}}`,
+		"an unknown phase":                         `{"phase":"paused","side":"source","since":"2026-12-09T10:00:00Z",` + row + agent + `}`,
+		"a sealed arrival without since":           `{"phase":"arrived","side":"target","completed":true,` + row + agent + `}`,
+	} {
+		for _, dry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s dry=%v", name, dry), func(t *testing.T) {
+				h := newMoveHarness(t)
+				h.src.statusBody = body
+				h.dst.absent = false
+				h.dst.row = api.HandoffStatus{Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
+					Volumes: []api.HandoffVolumeStatus{{Name: "shop-dev-data", Movable: true, Status: "done"}}}
+				m := h.newRun(false, dry)
+				if m.run(context.Background()) {
+					t.Fatal("the run succeeded")
+				}
+				if want := []setup.StepResult{{Step: "source", Status: setup.StatusFailed, Detail: migrateSourceUnread}}; !slices.Equal(h.steps, want) ||
+					m.stoppedAt != "source" {
+					t.Fatalf("steps = %+v, stopped at %q", h.steps, m.stoppedAt)
+				}
+				if h.servers != 0 || len(posts(h.src))+len(posts(h.dst)) != 0 || h.dst.row.Volumes[0].Status != "done" {
+					t.Fatalf("sessions %d, requests %q %q, target %+v", h.servers, posts(h.src), posts(h.dst), h.dst.row)
+				}
+			})
+		}
+	}
+}
+
 // The selected server's agent address must be one a move can record.
 func TestMigrateRefusesAnUnusableSelectedAddress(t *testing.T) {
 	h := newMoveHarness(t)
@@ -703,6 +741,55 @@ func TestRestoreInterruptedIsResumedByAbort(t *testing.T) {
 	}
 	if h.src.row.Phase != "" || h.servers != 2 { // the abort reaches the selected server only to discard a copy
 		t.Fatalf("source row %+v, sessions %d", h.src.row, h.servers)
+	}
+}
+
+// A resume request that failed may never have reached the source, so neither the restore after a failed move nor --abort
+// says that the source is restoring, and the next --abort finishes the restore wherever the source stands (#465).
+func TestFailedResumeDoesNotSayTheSourceIsRestoring(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		abort bool
+		lost  bool   // the source gave the move up, and only its answer was lost
+		phase string // the source's after the failed run
+		stop  string
+	}{
+		{"a failed move, request never arrived", false, false, "parked", "pull"},
+		{"a failed move, answer lost", false, true, "restoring", "pull"},
+		{"an abort, request never arrived", true, false, "parked", "resume"},
+		{"an abort, answer lost", true, true, "restoring", "resume"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMoveHarness(t)
+			h.src.drop, h.src.dropAfter = "POST handoff/resume", tc.lost
+			if tc.abort {
+				r := &h.src.row
+				r.Phase, r.Side, r.Attempt, r.From, r.To = "parked", "source", moveAttempt, h.src.addr(), h.dst.addr()
+				for i := range r.Apps {
+					r.Apps[i].Target = r.Apps[i].Release
+				}
+			} else {
+				h.dst.failPull = true
+			}
+			m := h.newRun(tc.abort, false)
+			if m.run(context.Background()) {
+				t.Fatal("the run succeeded")
+			}
+			if want := []string{"stopped at: resume; " + migrateResumeFailed}; !slices.Equal(m.lines, want) || m.stoppedAt != tc.stop {
+				t.Fatalf("lines = %q, want %q; stopped at %q", m.lines, want, m.stoppedAt)
+			}
+			if last := h.steps[len(h.steps)-1]; last.Step != "resume" || last.Status != setup.StatusFailed {
+				t.Fatalf("steps = %s", h.stepLine())
+			}
+			h.src.locked(func() {
+				if h.src.row.Phase != tc.phase {
+					t.Fatalf("source %+v, want %s", h.src.row, tc.phase)
+				}
+			})
+			if again := h.newRun(true, false); !again.run(context.Background()) || h.src.row.Phase != "" {
+				t.Fatalf("the next abort: %s %q, source %+v", h.stepLine(), again.lines, h.src.row)
+			}
+		})
 	}
 }
 
@@ -1465,7 +1552,7 @@ func TestRecoveryWithNoMoveSaysTheCopyStays(t *testing.T) {
 				s, err := server(c, keyFile)
 				// The source gives the move up elsewhere while this run installs: recovery finds no move.
 				return afterInstall{s, func() {
-					h.src.locked(func() { r := &h.src.row; r.Phase, r.Side, r.Attempt, r.From, r.To = "", "", "", "", "" })
+					h.src.locked(func() { h.src.row = movingRow() })
 				}}, err
 			}
 			if m.run(context.Background()) {
