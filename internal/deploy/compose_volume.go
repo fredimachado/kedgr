@@ -68,8 +68,8 @@ func settleInterpolated(want, live map[string]string, interpolated map[string]bo
 
 // composeVolumeSources reads from the source Compose file, for each volume key in keys, which labels and driver options
 // it interpolates. A volume the file does not show plainly is Unread: a file that does not parse as one YAML mapping, a
-// volume defined elsewhere (include), a YAML merge key (<<) in the volumes, a volume or its labels or options, a value
-// that is not a scalar, and a list label whose name is interpolated or holds a $ beside an interpolated value.
+// volume defined elsewhere (include), a YAML merge key (<<) in the volumes, a volume or its labels or options, a field
+// name or value that is not a scalar, such as a name written as a YAML alias, and a list label whose name is interpolated.
 func composeVolumeSources(file string, keys []string) map[string]composeVolumeSource {
 	entries := sourceVolumeEntries(file)
 	out := make(map[string]composeVolumeSource, len(keys))
@@ -134,10 +134,12 @@ func readVolumeSource(entry *yaml.Node) composeVolumeSource {
 	}
 	var src composeVolumeSource
 	for i := 0; i+1 < len(entry.Content); i += 2 {
-		var ok bool
-		switch k := entry.Content[i]; k.Value {
-		case "<<":
+		k := entry.Content[i]
+		if k.Kind != yaml.ScalarNode || k.Value == "<<" {
 			return composeVolumeSource{Unread: true}
+		}
+		var ok bool
+		switch k.Value {
 		case "labels":
 			src.Labels, ok = interpolatedKeys(resolveAlias(entry.Content[i+1]), true)
 		case "driver_opts":
@@ -154,7 +156,8 @@ func readVolumeSource(entry *yaml.Node) composeVolumeSource {
 
 // interpolatedKeys returns the keys of a labels or driver_opts node whose value the file interpolates. Compose does not
 // interpolate a mapping key, so it is the key as written. A list label ("name=value", labels only) is interpolated as a
-// whole, so its name is taken unescaped, and the node is unreadable when that name is interpolated itself.
+// whole, so its name is taken unescaped, and the node is unreadable when that name is interpolated itself. Compose keeps
+// the last list entry for a name, so that entry decides.
 func interpolatedKeys(n *yaml.Node, list bool) (map[string]bool, bool) {
 	out := map[string]bool{}
 	switch {
@@ -179,8 +182,11 @@ func interpolatedKeys(n *yaml.Node, list bool) (map[string]bool, bool) {
 			if interpolates(name) {
 				return nil, false
 			}
+			name = strings.ReplaceAll(name, "$$", "$")
 			if interpolates(value) {
-				out[strings.ReplaceAll(name, "$$", "$")] = true
+				out[name] = true
+			} else {
+				delete(out, name)
 			}
 		}
 	default:

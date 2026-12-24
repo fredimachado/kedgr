@@ -487,6 +487,24 @@ func TestRotateKeyIsRefusedWhenTheKeyFileIsNotARegularFile(t *testing.T) {
 	}
 }
 
+// A rotation cannot keep a copy of a key file it cannot open, so the dry run is refused as the rotation is, and nothing changes.
+func TestRotateKeyIsRefusedWhenTheKeyFileCannotBeOpened(t *testing.T) {
+	s, _, keyFile, _ := templateStore(t)
+	before := s.KeyID()
+	writeKey(t, keyFile, bytes.Repeat([]byte{9}, 32))
+	files, audit := keyDir(t, keyFile), auditActions(t, s)
+	allow := denyRead(t, keyFile)
+	for _, dryRun := range []bool{true, false} {
+		if _, err := s.RotateKey(context.Background(), rotator, dryRun); !errors.Is(err, ErrKeyFiles) {
+			t.Errorf("rotate (dry run %v) over a key file that cannot be opened: %v, want ErrKeyFiles", dryRun, err)
+		}
+	}
+	allow()
+	if s.KeyID() != before || !maps.Equal(keyDir(t, keyFile), files) || !slices.Equal(auditActions(t, s), audit) {
+		t.Fatal("the refused rotation changed the key, the key files or the audit log")
+	}
+}
+
 // keyDirNames returns the names in the key file's directory, sorted.
 func keyDirNames(t *testing.T, keyFile string) []string {
 	t.Helper()

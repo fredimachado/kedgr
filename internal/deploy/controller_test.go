@@ -120,12 +120,19 @@ func (e *positiveEngine) DeleteService(context.Context, string) error {
 func (e *positiveEngine) ServiceTasks(context.Context, string) ([]engine.ServiceTask, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	var s struct {
-		Labels       map[string]string
-		TaskTemplate struct{ ContainerSpec struct{ Image string } }
-	}
+	var s struct{ Labels map[string]string }
 	_ = json.Unmarshal(e.spec, &s)
-	return []engine.ServiceTask{{ServiceID: "id", ContainerID: "c", State: "running", DesiredState: "running", Slot: 1, Labels: s.Labels, Image: s.TaskTemplate.ContainerSpec.Image}}, nil
+	return []engine.ServiceTask{ofService(engine.ServiceTask{ServiceID: "id", ContainerID: "c", State: "running", DesiredState: "running", Slot: 1, Labels: s.Labels}, e.spec)}, nil
+}
+
+// ofService is task with the image and the task template of the service spec, as Docker's tasks carry them.
+func ofService(task engine.ServiceTask, spec json.RawMessage) engine.ServiceTask {
+	var s struct{ TaskTemplate json.RawMessage }
+	var template struct{ ContainerSpec struct{ Image string } }
+	_ = json.Unmarshal(spec, &s)
+	_ = json.Unmarshal(s.TaskTemplate, &template)
+	task.Image, task.Spec = template.ContainerSpec.Image, s.TaskTemplate
+	return task
 }
 func (e *positiveEngine) TaskHealth(ctx context.Context, t engine.ServiceTask) (string, error) {
 	return e.InspectContainerHealth(ctx, t.ContainerID)
@@ -1013,7 +1020,7 @@ func (f *boundFake) ServiceTasks(_ context.Context, id string) ([]engine.Service
 		if err := json.Unmarshal(s.Spec, &task); err != nil {
 			return nil, err
 		}
-		return []engine.ServiceTask{{ServiceID: id, ContainerID: "c-" + id, State: "running", DesiredState: "running", Slot: 1, Labels: task.TaskTemplate.ContainerSpec.Labels}}, nil
+		return []engine.ServiceTask{ofService(engine.ServiceTask{ServiceID: id, ContainerID: "c-" + id, State: "running", DesiredState: "running", Slot: 1, Labels: task.TaskTemplate.ContainerSpec.Labels}, s.Spec)}, nil
 	}
 	return nil, nil
 }

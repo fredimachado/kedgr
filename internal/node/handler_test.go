@@ -420,6 +420,8 @@ func TestNodeMatchesEscapedSegments(t *testing.T) {
 		{"GET", "/v1.40/containers/json", nil},
 		{"GET", "/v1.44/version", nil},
 		{"POST", "/v1.44/images/create?fromSrc=http://x", nil},
+		{"GET", "/v1.44/containers/json?\xff=1", nil},
+		{"GET", "/v1.44/containers/json?%FF=1", nil},
 		{"GET", "/v1.44/containers/web.1.abc/json", http.Header{"Upgrade": {"tcp"}, "Connection": {"Upgrade"}}},
 		{"GET", "/v1.44/containers/web.1.abc/json", http.Header{"Upgrade": {"tcp"}}},
 		{"GET", "/v1.44/containers/web.1.abc/json", http.Header{"Connection": {"keep-alive, upgrade"}}},

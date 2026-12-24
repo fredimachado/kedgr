@@ -358,6 +358,47 @@ func TestComposeVolumeInterpolatedValuesCompareEqual(t *testing.T) {
 	}
 }
 
+// TestComposeVolumeReadsAliasedAndRepeatedLabelsAsComposeDoes: Compose resolves a YAML alias used as a field name, and
+// keeps the last of a list's entries for one label.
+func TestComposeVolumeReadsAliasedAndRepeatedLabelsAsComposeDoes(t *testing.T) {
+	for _, tc := range []struct {
+		name, file string
+		rendered   func(dir string) string // the label note in Compose's output when it runs in dir
+		live       func(home string) string
+		refused    bool
+	}{
+		{"an aliased field name, unchanged", "x-key: &field labels\nvolumes:\n  data:\n    *field : {note: \"${PWD}\"}\n",
+			func(dir string) string { return dir }, func(home string) string { return home }, false},
+		{"a later literal entry, changed", "volumes:\n  data:\n    labels: [\"note=${PWD}\", \"note=daily\"]\n",
+			func(string) string { return "daily" }, func(string) string { return "weekly" }, true},
+		{"a later interpolated entry, unchanged", "volumes:\n  data:\n    labels: [\"note=daily\", \"note=${PWD}\"]\n",
+			func(dir string) string { return dir }, func(home string) string { return home }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeCompose{hashes: hashOne, configIn: func(dir string) string {
+				note, _ := json.Marshal(tc.rendered(dir)) //nolint:errcheck // A string always marshals as JSON.
+				return `{"services":{"database":{"image":"alpine:3.20","volumes":[{"type":"volume","source":"data","target":"/data"}]}},"volumes":{"data":{"name":"shop-test-db_data","labels":{"note":` + string(note) + `}}}}`
+			}}
+			docker := newComposeDocker()
+			c, _ := composeController(t, runner, docker)
+			docker.volumeInfo = map[string]engine.VolumeInfo{"shop-test-db_data": {Driver: "local",
+				Labels: composeOwned(map[string]string{"note": tc.live(c.composeDir("shop-test-db"))})}}
+			file := "services:\n  database:\n    image: alpine:3.20\n    volumes:\n      - data:/data\n" + tc.file
+			p, err := c.Plan(context.Background(), Actor{ID: "ci"}, composeReq("volume", file, composeApp(false)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want []string
+			if tc.refused {
+				want = []string{composeVolumeBlocker("data").Text()}
+			}
+			if !slices.Equal(p.Compose.Blockers, want) {
+				t.Fatalf("blockers %q, want %q", p.Compose.Blockers, want)
+			}
+		})
+	}
+}
+
 // A volume a move imported carries the move's own label next to the labels copied from the source. Compose never wrote it,
 // so it is not a change of the file's labels: a later deploy of the same file goes ahead.
 func TestComposeDivergenceIgnoresHandoffLabel(t *testing.T) {

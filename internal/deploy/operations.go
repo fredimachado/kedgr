@@ -624,12 +624,17 @@ func (c *Controller) boundTaskMatch(ctx context.Context, b state.Binding, raw js
 		return taskMatch{}, errGenerationUnavailable
 	}
 	image, err := reference.ParseNormalizedNamed(release.Digest)
-	if _, pinned := image.(reference.Canonical); err != nil || !pinned {
+	pinned, ok := image.(reference.Canonical)
+	if err != nil || !ok {
 		return taskMatch{}, errors.New("applied image is not pinned")
 	}
-	match.image = image.String()
-	match.template = normalizedTaskTemplate(raw)
-	return match, nil
+	return templateTaskMatch(b.ServiceID, pinned, raw), nil
+}
+
+// templateTaskMatch matches the current tasks of a service without a generation label: its own, that run image with the
+// service's task template raw.
+func templateTaskMatch(serviceID string, image reference.Canonical, raw json.RawMessage) taskMatch {
+	return taskMatch{serviceID: serviceID, image: image.String(), template: normalizedTaskTemplate(raw)}
 }
 
 func (m taskMatch) matches(t engine.ServiceTask) bool {
@@ -639,8 +644,8 @@ func (m taskMatch) matches(t engine.ServiceTask) bool {
 	if m.image == "" {
 		return t.Labels["kedgr.operation"] == m.generation
 	}
-	image, err := reference.ParseNormalizedNamed(t.Image)
-	return err == nil && image.String() == m.image && m.template != nil && reflect.DeepEqual(m.template, normalizedTaskTemplate(t.Spec))
+	// A release holds its image without the tag, which a service adopted with a tag and a digest keeps.
+	return samePinnedImage(m.image, t.Image) && m.template != nil && reflect.DeepEqual(m.template, normalizedTaskTemplate(t.Spec))
 }
 
 func normalizedTaskTemplate(raw json.RawMessage) map[string]any {
@@ -655,6 +660,9 @@ func normalizedTaskTemplate(raw json.RawMessage) map[string]any {
 	if spec["Runtime"] == "container" {
 		delete(spec, "Runtime")
 	}
+	// Swarm keeps a running task when only the placement changed and its node still meets the constraints. The task then
+	// keeps the placement it started with: https://github.com/moby/swarmkit/blob/5418507a43a2/manager/orchestrator/task.go#L74-L150
+	delete(spec, "Placement")
 	return spec
 }
 

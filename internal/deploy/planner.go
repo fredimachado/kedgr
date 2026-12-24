@@ -457,10 +457,15 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 		if e != nil {
 			return Plan{}, nil, &preflightFailure{check: check, category: "task list unavailable", err: errors.New("adoption health unavailable")}
 		}
+		var service struct{ TaskTemplate json.RawMessage }
+		if json.Unmarshal(live.Spec, &service) != nil {
+			return Plan{}, nil, errors.New("incompatible adoption service")
+		}
+		match := templateTaskMatch(live.ID, canonical, service.TaskTemplate)
 		slots := map[uint64]bool{}
 		var unread error // why the first replica that could not be read was not
 		for _, t := range tasks {
-			if t.ServiceID == live.ID && t.DesiredState == "running" && t.State == "running" && t.Slot > 0 && t.ContainerID != "" {
+			if match.matches(t) && t.DesiredState == "running" && t.State == "running" && t.Slot > 0 && t.ContainerID != "" {
 				health, e := c.taskHealth(ctx, t)
 				if e != nil {
 					if unread == nil {
