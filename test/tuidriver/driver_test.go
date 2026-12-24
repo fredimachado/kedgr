@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -728,4 +729,168 @@ func TestExpectExitWaitsForPumpFlushBeforeSnapshot(t *testing.T) {
 			t.Fatalf("final.txt lacks bracketed exit output:\n%s", got)
 		}
 	})
+}
+
+// The last step has looked for failures before the results are collected, so one recorded in between must still fail the run.
+func TestRunReportsAFailureRecordedAfterTheLastStep(t *testing.T) {
+	const token = "bty.prod.0123456789abcdef-late"
+	t.Setenv("KEDGR_FAKE_TOKEN", token)
+	const ready = `[{"wait_text": "READY"}]`
+	pumpFailure := func(s *session) { s.setPumpErr(errors.New("pump failed late")) }
+	for _, tc := range []struct {
+		name, script string
+		late         func(*session)
+		code, steps  int
+		want         string // in the error of the last result
+	}{
+		{"nothing", ready, func(*session) {}, 0, 1, ""},
+		{"pump failure", ready, pumpFailure, 1, 2, "pump failed late"},
+		{"secret", ready, func(s *session) { s.scan([]byte(token)) }, 1, 2, "secret value appeared"},
+		{"a step already failed", `[{"snapshot": ".hidden"}]`, pumpFailure, 1, 1, "invalid snapshot name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, out := fakeConfig(t, tc.script)
+			c.command = `sh -c 'echo READY; read x'`
+			c.beforeEnd = tc.late
+			var stderr bytes.Buffer
+			if code := run(c, &stderr); code != tc.code || !strings.Contains(stderr.String(), tc.want) {
+				t.Fatalf("exit %d, want %d with %q: %s", code, tc.code, tc.want, stderr.String())
+			}
+			var results struct {
+				OK    bool         `json:"ok"`
+				Steps []stepResult `json:"steps"`
+			}
+			if err := json.Unmarshal([]byte(read(t, filepath.Join(out, "steps.json"))), &results); err != nil {
+				t.Fatal(err)
+			}
+			if results.OK != (tc.code == 0) || len(results.Steps) != tc.steps {
+				t.Fatalf("results %+v", results)
+			}
+			if last := results.Steps[tc.steps-1]; last.OK != (tc.code == 0) || !strings.Contains(last.Error, tc.want) {
+				t.Fatalf("last result %+v", last)
+			}
+		})
+	}
+}
+
+// CI keeps the files of a failed run, and a screen can hold a secret in a form that redacting the written file does not find.
+func TestDriveFailureLeavesTheScreenOutAfterASecretWasShown(t *testing.T) {
+	const secret = "late&secret"
+	t.Setenv("LATE_SECRET", secret)
+	// What the pump does with output that arrives after the last step.
+	late := func(s *session) {
+		s.scan([]byte(secret))
+		s.apply([]byte(secret))
+	}
+	for _, tc := range []struct {
+		name, size, command, script string
+		late                        func(*session)
+	}{
+		{"failing step", "100x30", `sh -c 'printf "late&secret"; read x'`, `[{"wait_text": "never shown"}]`, nil},
+		{"after the last step", "100x30", `sh -c 'echo READY; read x'`, `[{"wait_text": "READY"}]`, late},
+		{"cut at the edge", "20x5", `sh -c 'printf "............late&secret"; read x'`, `[{"wait_text": "never shown"}]`, nil},
+		{"two styles", "100x30", `sh -c 'printf "late&\033[1msecret"; read x'`, `[{"wait_text": "secret"}, {"snapshot": ".hidden"}]`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, out := fakeConfig(t, tc.script)
+			c.size, c.command, c.beforeEnd = tc.size, tc.command, tc.late
+			c.redactEnv = []string{"LATE_SECRET"}
+			var stderr bytes.Buffer
+			if code := run(c, &stderr); code != 1 {
+				t.Fatalf("exit %d: %s", code, stderr.String())
+			}
+			entries, err := os.ReadDir(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			said := false
+			for _, e := range entries {
+				body := read(t, filepath.Join(out, e.Name()))
+				// No part of the value either: not escaped, and not cut where the screen wraps or the style changes.
+				if strings.Contains(body, "late&") {
+					t.Errorf("%s holds the secret:\n%s", e.Name(), body)
+				}
+				if strings.HasSuffix(e.Name(), ".html") {
+					t.Errorf("%s was written", e.Name())
+				}
+				said = said || strings.Contains(body, "the screen is left out because a secret was shown")
+			}
+			if !said {
+				t.Error("no file says why the screen is left out")
+			}
+			if strings.Contains(stderr.String(), "late&") {
+				t.Errorf("stderr holds the secret: %s", stderr.String())
+			}
+		})
+	}
+}
+
+func TestExpectExitWatchesThePumpWhileTheProgramRuns(t *testing.T) {
+	zero := 0
+	expect := step{ExpectExit: &zero, Timeout: "10s"}
+
+	t.Run("pump stopped at the limit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			gr := newGatedReader([]byte(ansi.SetModeSynchronizedOutput + strings.Repeat(" ", 64)))
+			defer gr.closeAll()
+			s := &session{rd: &redactor{}, exited: make(chan struct{}), pumpDone: make(chan struct{}), framer: syncFramer{maxBytes: 64}}
+			go s.pumpFrom(gr)
+			start := time.Now()
+			result := make(chan error, 1)
+			go func() { result <- (&runner{s: s}).do(context.Background(), expect) }()
+			synctest.Wait()
+			close(gr.release[0])
+			err := <-result
+			if waited := time.Since(start); err == nil || !strings.Contains(err.Error(), "exceeded 64 bytes") || waited != 0 {
+				t.Fatalf("expect_exit after %s = %v, want the limit's error at once", waited, err)
+			}
+		})
+	})
+
+	t.Run("pump ended without an error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := &session{rd: &redactor{}, exited: make(chan struct{}), pumpDone: make(chan struct{})}
+			result := make(chan error, 1)
+			go func() { result <- (&runner{s: s}).do(context.Background(), expect) }()
+			close(s.pumpDone)
+			synctest.Wait()
+			select {
+			case err := <-result:
+				t.Fatalf("expect_exit returned before the program exited: %v", err)
+			default:
+			}
+			close(s.exited)
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+
+func TestSyncFramerLimitDoesNotDependOnReadBoundaries(t *testing.T) {
+	const limit = 64
+	for _, size := range []int{limit, limit + 1, limit + len(ansi.ResetModeSynchronizedOutput)} {
+		t.Run(fmt.Sprintf("frame of %d bytes", size), func(t *testing.T) {
+			pad := strings.Repeat("x", size-len(ansi.SetModeSynchronizedOutput)-len(ansi.ResetModeSynchronizedOutput))
+			frame := []byte(ansi.SetModeSynchronizedOutput + pad + ansi.ResetModeSynchronizedOutput)
+			// A split at 0 is the whole frame in one read.
+			for split := range frame {
+				f := syncFramer{maxBytes: limit}
+				var applied []byte
+				var err error
+				for _, chunk := range [][]byte{frame[:split], frame[split:]} {
+					if err = f.feed(chunk, func(b []byte) { applied = append(applied, b...) }); err != nil {
+						break
+					}
+				}
+				if size <= limit {
+					if err != nil || !bytes.Equal(applied, frame) {
+						t.Fatalf("split at %d: error %v, applied %q", split, err, applied)
+					}
+				} else if err == nil || err.Error() != "synchronized output frame exceeded 64 bytes" || len(applied) != 0 {
+					t.Fatalf("split at %d: error %v, applied %d bytes", split, err, len(applied))
+				}
+			}
+		})
+	}
 }
