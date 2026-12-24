@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,23 +80,6 @@ func (h *hookReceiver) received() []hookCall {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]hookCall(nil), h.calls...)
-}
-
-func waitAlert(t *testing.T, tg *reportsTelegram, hook *hookReceiver, text, kind, name string) {
-	t.Helper()
-	watchdog := time.NewTimer(30 * time.Second)
-	defer watchdog.Stop()
-	gotTelegram, gotHook := false, false
-	for !gotTelegram || !gotHook {
-		select {
-		case message := <-tg.received:
-			gotTelegram = gotTelegram || strings.Contains(message, text)
-		case call := <-hook.recorded:
-			gotHook = gotHook || call.body["kind"] == kind && call.body["name"] == name
-		case <-watchdog.C:
-			t.Fatalf("alert not delivered: telegram=%v webhook=%v", gotTelegram, gotHook)
-		}
-	}
 }
 
 const alertsBlock = `"telegram":{"bot_token_secret":"TELEGRAM_BOT_TOKEN","chat_id":"-1001234567890"},"webhook":{"url_secret":"ALERT_WEBHOOK_URL","headers_secret":"ALERT_WEBHOOK_HEADERS"}`
@@ -346,49 +330,52 @@ func TestWebhookFailuresAreLoggedWithoutTheURLOrTheHeaders(t *testing.T) {
 func TestAFailingProbeIsOnePostAndOneTelegramMessage(t *testing.T) {
 	tg, hook := newReportsTelegram(t), newHookReceiver(t)
 	probes := `,"probes":{"site":{"http":"http://` + dialtest.Refused + `/health","failures":1}}`
-	s, updates := newObservedCheckStore(t, "probe:site")
-	configureBothChannels(t, s, hook.url(), probes, "")
+	s := bothChannelsStore(t, hook.url(), probes, "")
 	var mu sync.Mutex
 	var logged []string
-	cfg := monitoringConfig(tg.srv.URL)
-	cfg.dial = dialtest.Dial
-	w := NewMonitoring(cfg, nil, &deploy.Controller{Store: s, Environment: "lab"}, func(line string) {
-		mu.Lock()
-		defer mu.Unlock()
-		logged = append(logged, line)
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); w.Run(ctx) }()
-	defer func() { cancel(); <-done }()
-	waitAlert(t, tg, hook, "probe:site", "check", "probe:site")
-	watchdog := time.NewTimer(30 * time.Second)
-	defer watchdog.Stop()
-	delivered := false
-	for !delivered {
-		select {
-		case update := <-updates:
-			if update.NotifiedState != monitor.Critical {
-				continue
-			}
-			checks, err := s.Checks(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, check := range checks {
-				if check.Name == "probe:site" && check.NotifiedState == monitor.Critical {
-					delivered = true
-				}
-			}
-			if !delivered {
-				t.Fatalf("probe notification not recorded: %+v", checks)
-			}
-		case <-watchdog.C:
-			t.Fatal("probe evaluation did not finish delivery")
+	synctest.Test(t, func(t *testing.T) {
+		// Both fakes answer over pipes, so their traffic runs inside the bubble.
+		channels := map[string]*pipeListener{}
+		for _, fake := range []*httptest.Server{tg.srv, hook.srv} {
+			l := newPipeListener()
+			server := &http.Server{Handler: fake.Config.Handler}
+			served := make(chan struct{})
+			go func() { defer close(served); _ = server.Serve(l) }()
+			defer func() { _ = server.Close(); <-served }()
+			channels[fake.Listener.Addr().String()] = l
 		}
-	}
-	cancel()
-	<-done
+		var probed atomic.Int32
+		cfg := monitoringConfig(tg.srv.URL)
+		cfg.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if l := channels[address]; l != nil {
+				return l.dial(ctx)
+			}
+			if address == dialtest.Refused {
+				probed.Add(1)
+			}
+			return dialtest.Dial(ctx, network, address)
+		}
+		w := NewMonitoring(cfg, nil, &deploy.Controller{Store: s, Environment: "lab"}, func(line string) {
+			mu.Lock()
+			defer mu.Unlock()
+			logged = append(logged, line)
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); w.Run(ctx) }()
+		defer func() { cancel(); <-done }()
+		synctest.Wait()
+		if len(tg.texts()) == 0 || len(hook.received()) == 0 {
+			t.Fatalf("first evaluation: telegram %q, webhook %d calls", tg.texts(), len(hook.received()))
+		}
+		first := probed.Load()
+		// Past the probe's interval, the monitor evaluates the still failing probe again.
+		<-time.After(time.Minute)
+		synctest.Wait()
+		if probed.Load() == first {
+			t.Fatalf("the probe was not evaluated again after its first alert: %d runs", first)
+		}
+	})
 	var texts []string
 	for _, text := range tg.texts() {
 		if strings.Contains(text, "probe:site") {
@@ -417,6 +404,12 @@ func TestAFailingProbeIsOnePostAndOneTelegramMessage(t *testing.T) {
 		if strings.Contains(line, "s3cr3t") {
 			t.Fatalf("a log line leaks the URL: %q", line)
 		}
+	}
+	checks, err := s.Checks(context.Background())
+	if err != nil || !slices.ContainsFunc(checks, func(c state.CheckState) bool {
+		return c.Name == "probe:site" && c.NotifiedState == monitor.Critical
+	}) {
+		t.Fatalf("probe notification not recorded: %+v, %v", checks, err)
 	}
 }
 
