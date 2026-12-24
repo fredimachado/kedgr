@@ -52,6 +52,7 @@ const (
 	refuseTargetRuns     = "the target already runs this environment"
 	refuseTargetMoving   = "the target is moving this environment to another server"
 	refuseTargetMovedOut = "the target holds a copy that moved away earlier: remove it with kedgr migrate --cleanup first"
+	refuseTargetOtherKey = "the new server holds a stopped copy of an earlier attempt, encrypted with a different key: remove it with kedgr migrate --cleanup first"
 	refuseArrivingHere   = "the configured server holds a copy that has not taken over yet: finish the move from the old server"
 	alreadyMovedText     = "the environment is already on the new server"
 )
@@ -130,7 +131,8 @@ func (v migrationView) sameMove() bool {
 	return t != nil && t.Attempt == c.Attempt && t.From == c.From && t.To == c.To
 }
 
-// selectedMigrationRows are rows 1, 4, 5 and 6, which step 3b decides once the selected server is known.
+// selectedMigrationRows are rows 1, 4, 5 and 6, and the one refusal of Table 2 that cannot wait for it (otherKey), which
+// step 3b decides once the selected server is known, before anything changes on it.
 func selectedMigrationRows(v migrationView) (step migrationStep, reason string, decided bool) {
 	c := v.Configured
 	if arrived, sealed := v.arrived(); arrived && sealed && v.Selected == v.ConfiguredAddr && v.ConfiguredAddr == c.To {
@@ -143,8 +145,20 @@ func selectedMigrationRows(v migrationView) (step migrationStep, reason string, 
 		return migrateRefuse, "the environment moved to " + c.To + ": select that server to finish the move", true
 	case v.isSource(state.HandoffMoved) && !v.sameMove():
 		return migrateRefuse, refuseNotThisMove, true
+	case v.otherKey():
+		return migrateRefuse, refuseTargetOtherKey, true
 	}
 	return "", "", false
+}
+
+// otherKey reports a new move whose selected server holds a parked copy sealed with another key than the configured
+// agent's, as after a rotation: the install's key step would refuse it after the park, since setup never replaces a key. A
+// move under way needs no check, because the agent refuses a rotation until it ends. Both IDs are checked where they enter
+// (parseSourceMove, and setup's handoff state decoder for a copy with a move).
+func (v migrationView) otherKey() bool {
+	p := v.Target.Probe
+	return !v.isSource(state.HandoffStopping, state.HandoffParked, state.HandoffMoved) &&
+		p.Handoff.Side == state.HandoffTarget && p.Handoff.Phase == state.HandoffParked && p.KeyID != v.Configured.KeyID
 }
 
 // nextMigrationStep decides where a run starts: Table 1, then the pre-park Table 2, or Table 3 or 4 when a move is under

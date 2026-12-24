@@ -17,11 +17,14 @@ const (
 
 	moveAttempt  = "0123456789abcdef"
 	otherAttempt = "fedcba9876543210"
+
+	// moveKeyID is the state key of a move's two copies.
+	moveKeyID = "c42f09266aabacab"
 )
 
 // sourceRow is the configured agent's GET handoff for a move from A to `to` in phase.
 func sourceRow(phase, to string) api.HandoffStatus {
-	return api.HandoffStatus{Phase: phase, Side: "source", Attempt: moveAttempt, From: addrA, To: to,
+	return api.HandoffStatus{Phase: phase, Side: "source", Attempt: moveAttempt, From: addrA, To: to, KeyID: moveKeyID,
 		Apps: []api.HandoffAppStatus{{Name: "web", Release: 3, Target: 3, Done: false}}}
 }
 
@@ -36,7 +39,7 @@ func targetRow(phase, attempt string) *api.HandoffStatus {
 func targetCopy(phase, side, attempt string, importing, done int) setup.TargetCopy {
 	return setup.TargetCopy{Hosted: true, OnlyHosted: true, ServiceActive: true, HasState: true,
 		Probe: state.HandoffProbe{HasRow: true, Handoff: state.Handoff{Phase: state.HandoffPhase(phase), Side: state.HandoffSide(side), Attempt: attempt},
-			Importing: importing, Done: done}}
+			Importing: importing, Done: done, KeyID: moveKeyID}}
 }
 
 func TestNextMigrationStep(t *testing.T) {
@@ -55,6 +58,17 @@ func TestNextMigrationStep(t *testing.T) {
 	moved := sourceRow("moved", addrB)
 	movedCompleted := moved
 	movedCompleted.Completed = true
+	// A state sealed with oldKey, on the target, and a configured agent that has rotated to newKey since.
+	const oldKey, newKey = "1111111111111111", "2222222222222222"
+	sealedWith := func(c setup.TargetCopy, key string) setup.TargetCopy {
+		c.Probe.KeyID = key
+		return c
+	}
+	rotated := api.HandoffStatus{KeyID: newKey}
+	rotatedSealedHere, rotatedParked := sealedHere, sourceRow("parked", addrB)
+	rotatedSealedHere.KeyID, rotatedParked.KeyID = newKey, newKey
+	earlier := targetCopy("parked", "target", otherAttempt, 0, 0)
+	const otherKey = "the new server holds a stopped copy of an earlier attempt, encrypted with a different key: remove it with kedgr migrate --cleanup first"
 	for name, tc := range map[string]struct {
 		v      migrationView
 		step   migrationStep
@@ -96,9 +110,9 @@ func TestNextMigrationStep(t *testing.T) {
 		// Table 2.
 		"new move: nothing on the target": {migrationView{Configured: api.HandoffStatus{}, ConfiguredAddr: addrA, Selected: addrB, Target: empty}, migratePark, ""},
 		"new move after a finished one":   {migrationView{Configured: sealedHere, ConfiguredAddr: addrA, Selected: addrB, Target: empty}, migratePark, ""},
-		"new move: a claimed copy of an earlier attempt": {migrationView{ConfiguredAddr: addrA, Selected: addrB,
+		"new move: a claimed copy of an earlier attempt": {migrationView{Configured: api.HandoffStatus{KeyID: moveKeyID}, ConfiguredAddr: addrA, Selected: addrB,
 			Target: targetCopy("parked", "target", otherAttempt, 1, 0)}, migrateDiscardPark, ""},
-		"new move: an unclaimed copy of an earlier attempt": {migrationView{ConfiguredAddr: addrA, Selected: addrB,
+		"new move: an unclaimed copy of an earlier attempt": {migrationView{Configured: api.HandoffStatus{KeyID: moveKeyID}, ConfiguredAddr: addrA, Selected: addrB,
 			Target: targetCopy("parked", "target", otherAttempt, 0, 0)}, migratePark, ""},
 		"new move: the target runs the environment": {migrationView{ConfiguredAddr: addrA, Selected: addrB, Target: arrivedB}, migrateRefuse,
 			"the target already runs this environment"},
@@ -119,6 +133,22 @@ func TestNextMigrationStep(t *testing.T) {
 		"new move to the configured server itself": {migrationView{ConfiguredAddr: addrA, Selected: addrA, Target: setup.TargetCopy{Hosted: true, HasState: true}},
 			migrateRefuse, "the target already runs this environment"},
 
+		// A copy the key step would refuse after the park.
+		"new move: an earlier attempt's copy under another key": {migrationView{Configured: rotated, ConfiguredAddr: addrA, Selected: addrB,
+			Target: sealedWith(earlier, oldKey)}, migrateRefuse, otherKey},
+		"new move: a claimed copy under another key": {migrationView{Configured: rotated, ConfiguredAddr: addrA, Selected: addrB,
+			Target: sealedWith(targetCopy("parked", "target", otherAttempt, 1, 1), oldKey)}, migrateRefuse, otherKey},
+		"new move after a finished one: a copy under another key": {migrationView{Configured: rotatedSealedHere, ConfiguredAddr: addrA, Selected: addrB,
+			Target: sealedWith(earlier, oldKey)}, migrateRefuse, otherKey},
+		"new move: a copy under the same key": {migrationView{Configured: rotated, ConfiguredAddr: addrA, Selected: addrB,
+			Target: sealedWith(earlier, newKey)}, migratePark, ""},
+		"new move: a claimed copy under the same key": {migrationView{Configured: rotated, ConfiguredAddr: addrA, Selected: addrB,
+			Target: sealedWith(targetCopy("parked", "target", otherAttempt, 1, 1), newKey)}, migrateDiscardPark, ""},
+		"new move: the target parked it for another server under another key": {migrationView{Configured: rotated, ConfiguredAddr: addrA, Selected: addrB,
+			Target: sealedWith(targetCopy("parked", "source", otherAttempt, 0, 0), oldKey)}, migrateRefuse, "the target is moving this environment to another server"},
+		"new move: no row on the target, another key": {migrationView{Configured: rotated, ConfiguredAddr: addrA, Selected: addrB,
+			Target: sealedWith(empty, oldKey)}, migratePark, ""},
+
 		// Table 3.
 		"stopping, no park running":     {migrationView{Configured: sourceRow("stopping", addrB), ConfiguredAddr: addrA, Selected: addrB, Target: empty}, migratePark, ""},
 		"parked, nothing on the target": {migrationView{Configured: sourceRow("parked", addrB), ConfiguredAddr: addrA, Selected: addrB, Target: empty}, migrateState, ""},
@@ -126,6 +156,9 @@ func TestNextMigrationStep(t *testing.T) {
 			Target: targetCopy("parked", "target", otherAttempt, 0, 2)}, migrateDiscardState, ""},
 		"parked, an unclaimed copy of another attempt": {migrationView{Configured: sourceRow("parked", addrB), ConfiguredAddr: addrA, Selected: addrB,
 			Target: targetCopy("parked", "target", otherAttempt, 0, 0)}, migrateState, ""},
+		// The key of a move under way cannot be rotated, so only a new move compares keys.
+		"parked, a copy of another attempt under another key": {migrationView{Configured: rotatedParked, ConfiguredAddr: addrA, Selected: addrB,
+			Target: sealedWith(earlier, oldKey)}, migrateState, ""},
 		"parked, this attempt not hosted": {migrationView{Configured: sourceRow("parked", addrB), ConfiguredAddr: addrA, Selected: addrB,
 			Target: func() setup.TargetCopy { c := parkedB; c.Hosted = false; return c }()}, migrateState, ""},
 		"parked, this attempt's service inactive": {migrationView{Configured: sourceRow("parked", addrB), ConfiguredAddr: addrA, Selected: addrB,
