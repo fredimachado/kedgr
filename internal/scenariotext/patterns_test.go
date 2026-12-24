@@ -252,7 +252,7 @@ func (r *checkReader) call(cmd *syntax.CallExpr, res result) {
 	}
 }
 
-// grep reads the patterns in the arguments of a grep. After -f it takes the name of the file, which has no words.
+// grep reads the patterns in the arguments of a grep. The patterns of a file are unknown.
 func (r *checkReader) grep(pos syntax.Pos, args []string, match result) {
 	var patterns []string
 	flags := ""
@@ -263,14 +263,17 @@ func (r *checkReader) grep(pos syntax.Pos, args []string, match result) {
 			break
 		}
 		flags += arg[1:]
-		if strings.ContainsAny(arg[len(arg)-1:], "ef") && len(args) > 0 {
+		if last := arg[len(arg)-1]; (last == 'e' || last == 'f') && len(args) > 0 {
+			if last == 'f' {
+				args[0] = hole
+			}
 			patterns, args = append(patterns, args[0]), args[1:]
 		}
 	}
 	if len(patterns) == 0 && len(args) > 0 {
 		patterns = args[:1]
 	}
-	if strings.Trim(strings.ReplaceAll(flags, "m1", ""), "EFacefinoqrvx") != "" || len(patterns) == 0 {
+	if strings.Trim(strings.ReplaceAll(flags, "m1", ""), "EFacefilnoqrvx") != "" || len(patterns) == 0 {
 		r.unreadable(pos, "the guard cannot read the arguments of this grep")
 	}
 	if len(patterns) > 1 {
