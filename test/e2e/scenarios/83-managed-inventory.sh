@@ -107,7 +107,7 @@ for name in "$foreign" "$similar"; do
   expect_code "create unmanaged service $name" 0 "$code" "$out"
   [ "$code" -eq 0 ] || exit 1
 done
-out=$(d compose -p "$foreign_project" -f "$RUN/inventory-foreign-compose.yml" up -d 2>&1); code=$?
+out=$(DOCKER_HOST="unix://$SOCK" DOCKER_CONFIG="$E2E_ROOT/docker-config" "$COMPOSE_BIN" -p "$foreign_project" -f "$RUN/inventory-foreign-compose.yml" up -d 2>&1); code=$?
 expect_code "create unmanaged Compose project" 0 "$code" "$out"
 [ "$code" -eq 0 ] || exit 1
 

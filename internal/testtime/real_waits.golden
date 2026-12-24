@@ -1,8 +1,6 @@
 internal/agent/access_preflight_test.go	TestAccessCredentialsNeverEscape	context.WithTimeout
 internal/agent/agent_test.go	TestStatsWatchStreamsInitialSample	time.After
 internal/agent/agent_test.go	TestStatsWatchStreamsInitialSample	time.After
-internal/agent/alerts_test.go	TestAFailingProbeIsOnePostAndOneTelegramMessage	time.NewTimer
-internal/agent/alerts_test.go	waitAlert	time.NewTimer
 internal/agent/approvals_test.go	TestApprovedOperationReportsItsOperationAndRunsAsTheAgent	context.WithTimeout
 internal/agent/approvals_test.go	approvalFixture.waitTerminal	context.WithTimeout
 internal/agent/approvals_test.go	drainApprovalController	context.WithTimeout
@@ -187,7 +185,6 @@ internal/node/upgrade_test.go	TestNodeBridgesAnUpgradedStream	time.After
 internal/node/upgrade_test.go	TestNodeBridgesAnUpgradedStream	time.After
 internal/node/upgrade_test.go	TestNodeClosesAMismatchedUpgrade	time.After
 internal/probehelper/probehelper_test.go	TestServeAnswersUntilItsContextEnds	context.WithTimeout
-internal/probehelper/probehelper_test.go	TestServeAnswersUntilItsContextEnds	time.After
 internal/probehelper/probehelper_test.go	TestServeAnswersUntilItsContextEnds	time.After
 internal/probehelper/probehelper_test.go	TestServeReportsShutdownFailure	time.After
 internal/probehelper/probehelper_test.go	TestServeReportsShutdownFailure	time.After
