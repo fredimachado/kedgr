@@ -566,7 +566,7 @@ Omitting either field is not in a release yet: `min_version` can name the releas
 
 - **One tunnel per environment.** Every published app in the environment shares it.
 - **A hostname belongs to one role.** The same hostname on two roles fails validation.
-- **The target is worked out for you.** A hostname routes to `http://<project>-<environment>-<app>-<role>:<port>`, the role's service name on the shared network. Swarm balances connections, not requests, across the role's healthy replicas; a client that keeps its connection open, as the connector does, keeps reaching one replica.
+- **The target is worked out for you.** A hostname routes to `http://<project>-<environment>-<app>-<role>:<port>`, the role's service name on the shared network. Swarm balances connections, not requests, across the role's healthy replicas. The connector keeps its connections open and reuses them, so requests that come one after another keep reaching one replica. Requests that overlap open more connections, which reach the other replicas. Light traffic can therefore stay on one replica however many the role has, while concurrent traffic is spread over them.
 - **The domain must already be in the Cloudflare account.** Kedgr finds the zone from the hostname and does not add domains.
 
 ### What Kedgr manages
