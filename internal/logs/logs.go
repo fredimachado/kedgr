@@ -41,6 +41,9 @@ type Row[Timestamp time.Time | string] struct {
 	Stream    string    `json:"stream"`
 	Message   string    `json:"message"`
 	Truncated bool      `json:"-"`
+	// First marks the first line read of each stream. A tail counts the pieces Docker splits a long line into, so that line
+	// can be the rest of a longer one, and nothing in it says so.
+	First bool `json:"-"`
 }
 type OpenOptions struct {
 	Tail   int
@@ -187,6 +190,7 @@ type pendingLine struct {
 
 func decode(r io.Reader, tty bool, id Identity, opts Options, emit func(Record) error) error {
 	pending := map[byte]*pendingLine{1: {}, 2: {}}
+	started := map[byte]bool{}
 	consume := func(stream byte, data []byte) error {
 		p := pending[stream]
 		for len(data) > 0 {
@@ -203,6 +207,8 @@ func decode(r io.Reader, tty bool, id Identity, opts Options, emit func(Record) 
 			line := string(p.prefix)
 			truncated := p.truncated
 			*p = pendingLine{}
+			first := !started[stream]
+			started[stream] = true
 			data = data[i+1:]
 			at := strings.IndexByte(line, ' ')
 			if at < 0 {
@@ -213,6 +219,12 @@ func decode(r io.Reader, tty bool, id Identity, opts Options, emit func(Record) 
 				return fmt.Errorf("invalid log timestamp: %w", err)
 			}
 			msg := line[at+1:]
+			if tty {
+				// The raw stream repeats the line's timestamp before each piece Docker split the line into. The application cannot
+				// have written it, because Docker takes the time, to the nanosecond, after the line. A piece has no fixed length:
+				// json-file writes the three bytes of U+FFFD for each byte of a character that it cut.
+				msg = strings.ReplaceAll(msg, line[:at+1], "")
+			}
 			if truncated {
 				msg += TruncationMarker
 			}
@@ -223,7 +235,7 @@ func decode(r io.Reader, tty bool, id Identity, opts Options, emit func(Record) 
 			if stream == 2 {
 				name = "stderr"
 			}
-			if err := emit(Record{Identity: id, Timestamp: ts, Stream: name, Message: msg, Truncated: truncated}); err != nil {
+			if err := emit(Record{Identity: id, Timestamp: ts, Stream: name, Message: msg, Truncated: truncated, First: first}); err != nil {
 				return err
 			}
 		}

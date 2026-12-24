@@ -2482,7 +2482,7 @@ Each line is the time in UTC, the source and the message. The source is the role
 | `--role <name>` | Show logs for one image app role, Compose service, or Swarm service. |
 | `--replica <id>` | Only one replica. Use the task id or the container id that `describe` shows, or a prefix of at least 6 characters of either, such as the 12 characters a log line shows. A prefix that matches more than one replica is refused: give more characters. |
 
-Kedgr reads logs straight from Docker and stores none. A managed secret value is shown as `[REDACTED]`, also when the app wrote it with JSON or Go escapes. For history and search, send logs to a log backend from your apps.
+Kedgr reads logs straight from Docker and stores none. A managed secret value is shown as `[REDACTED]`, also when the app wrote it with JSON or Go escapes. The first line read of a container's stdout or stderr can be the rest of a longer line, so its start is shown as `[REDACTED]` too when it matches at least the last 8 bytes of a secret. For history and search, send logs to a log backend from your apps.
 
 #### Server and Docker numbers
 

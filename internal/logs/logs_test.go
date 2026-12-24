@@ -9,6 +9,7 @@ import (
 	"io"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -162,8 +163,8 @@ func FuzzMultiplexedLogs(f *testing.F) {
 		var got []Record
 		err := decode(strings.NewReader(combined), false, id, Options{}, func(r Record) error { got = append(got, r); return nil })
 		want := []Record{
-			{Identity: id, Timestamp: time.Date(2026, 1, 1, 0, 0, 2, 0, time.UTC), Stream: "stderr", Message: "other"},
-			{Identity: id, Timestamp: time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC), Stream: "stdout", Message: message},
+			{Identity: id, Timestamp: time.Date(2026, 1, 1, 0, 0, 2, 0, time.UTC), Stream: "stderr", Message: "other", First: true},
+			{Identity: id, Timestamp: time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC), Stream: "stdout", Message: message, First: true},
 		}
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("records: %+v, error: %v", got, err)
@@ -191,7 +192,7 @@ func TestLongLineKeepsPrefixAndNextRecord(t *testing.T) {
 	line := strings.Repeat("abc", 100*1024)
 	id := Identity{Role: "web", Replica: "2", ContainerID: "a"}
 	want := []Record{
-		{Identity: id, Timestamp: time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC), Stream: "stdout", Message: "before"},
+		{Identity: id, Timestamp: time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC), Stream: "stdout", Message: "before", First: true},
 		{Identity: id, Timestamp: time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC), Stream: "stdout", Message: line[:MaxLineBytes-len(stamp)] + " \u2026[truncated]", Truncated: true},
 		{Identity: id, Timestamp: time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC), Stream: "stdout", Message: "after"},
 	}
@@ -222,6 +223,69 @@ func TestLongLineKeepsPrefixAndNextRecord(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// ttyLine is the raw stream of one line, without its newline, as Docker sends it for a container with a TTY.
+func ttyLine(stamp, line string) string {
+	var wire strings.Builder
+	for ; len(line) >= 16384; line = line[16384:] {
+		wire.WriteString(stamp + line[:16384])
+	}
+	return wire.String() + stamp + line + "\n"
+}
+
+func TestTTYLineIsJoinedFromItsPieces(t *testing.T) {
+	stamp := "2026-12-24T19:20:39.595712637Z "
+	filler := strings.Repeat("abcdefg", 6000)
+	for _, tc := range []struct{ name, line string }{
+		{"three pieces", filler[:40000] + "\r"},
+		{"one full piece", filler[:16384]},
+		{"two full pieces", filler[:32768]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := ttyLine(stamp, tc.line) + stamp + "next\n"
+			insideSecondStamp := len(stamp) + 16384 + 10
+			for _, chunks := range [][]int{{len(wire)}, {min(insideSecondStamp, len(wire)), len(wire)}, {7, min(insideSecondStamp+1, len(wire)), len(wire)}} {
+				var readers []io.Reader
+				from := 0
+				for _, to := range chunks {
+					readers = append(readers, strings.NewReader(wire[from:to]))
+					from = to
+				}
+				var got []string
+				err := decode(io.MultiReader(readers...), true, Identity{}, Options{}, func(r Record) error { got = append(got, r.Message); return nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(got, []string{tc.line, "next"}) {
+					t.Errorf("chunks ending at %v: %d records of %d bytes; want the line of %d bytes, then next", chunks, len(got), len(strings.Join(got, "")), len(tc.line))
+				}
+			}
+		})
+	}
+}
+
+func TestFirstLineOfEachStreamIsMarked(t *testing.T) {
+	stamp := "2026-01-01T00:00:01Z "
+	line := func(stream byte, message string) string { return frame(stream, stamp+message+"\n") }
+	f := fakeSource{data: map[string]string{
+		"a": line(1, "a-out first") + line(1, "a-out") + line(2, "a-err first") + line(2, "a-err") + line(1, "a-out"),
+		"b": line(2, "b-err first") + line(2, "b-err") + frame(3, "log reader failed\n"),
+	}}
+	got, err := Tail(context.Background(), f, []Identity{{ContainerID: "a"}, {ContainerID: "b"}}, Options{})
+	if err != nil || len(got) != 8 {
+		t.Fatalf("%d records, error %v; want 8", len(got), err)
+	}
+	for _, r := range got {
+		if r.First != strings.HasSuffix(r.Message, " first") {
+			t.Errorf("%s %q: First = %t", r.ContainerID, r.Message, r.First)
+		}
+	}
+	// The line after one that the filter drops is whole.
+	got, err = Tail(context.Background(), f, []Identity{{ContainerID: "a"}}, Options{Grep: regexp.MustCompile("^a-out$")})
+	if err != nil || len(got) != 2 || got[0].First || got[1].First {
+		t.Errorf("filtered: %+v, %v; want two unmarked records", got, err)
 	}
 }
 

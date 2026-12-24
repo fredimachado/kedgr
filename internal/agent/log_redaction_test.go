@@ -75,6 +75,38 @@ func TestLogsHideASecretCutAtAnyPosition(t *testing.T) {
 	}
 }
 
+func TestLogsHideTheRestOfASecretInAFirstLine(t *testing.T) {
+	const secret = "LEFT-half-12345678"
+	for _, tc := range []struct {
+		name    string
+		secrets []string
+		row     logs.Record
+		want    string
+	}{
+		{"rest of a secret", []string{secret}, logs.Record{Message: "half-12345678 end", First: true}, "[REDACTED] end"},
+		{"last 8 characters", []string{secret}, logs.Record{Message: "12345678 end", First: true}, "[REDACTED] end"},
+		{"last 7 characters", []string{secret}, logs.Record{Message: "2345678 end", First: true}, "2345678 end"},
+		{"later line", []string{secret}, logs.Record{Message: "half-12345678 end"}, "half-12345678 end"},
+		{"escaped rest", []string{`LEFT-ha"lf-12345`}, logs.Record{Message: `\"lf-12345 end`, First: true}, "[REDACTED] end"},
+		{"rest and a whole secret", []string{secret}, logs.Record{Message: "half-12345678 " + secret, First: true}, "[REDACTED] [REDACTED]"},
+		{"rest that overlaps another secret", []string{secret, "5678-another"}, logs.Record{Message: "half-12345678-another end", First: true}, "[REDACTED] end"},
+		{"rest and cut end", []string{secret}, logs.Record{Message: "half-12345678 LEFT-ha" + logs.TruncationMarker, First: true, Truncated: true},
+			"[REDACTED] [REDACTED]" + logs.TruncationMarker},
+		{"rest that overlaps a cut end", []string{secret, "5678-another"}, logs.Record{Message: "half-12345678-ano" + logs.TruncationMarker, First: true, Truncated: true},
+			"[REDACTED]" + logs.TruncationMarker},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactRecords([]logs.Record{tc.row}, tc.secrets, nil)
+			if len(got) != 1 || got[0].Message != tc.want {
+				t.Fatalf("records %+v, want message %q", got, tc.want)
+			}
+		})
+	}
+	if got := redactRecords([]logs.Record{{Message: "half-12345678 end", First: true}}, []string{secret}, regexp.MustCompile("half|5678")); len(got) != 0 {
+		t.Errorf("grep matched the rest of a secret: %+v", got)
+	}
+}
+
 func TestLogGrepSeesOnlyRedactedText(t *testing.T) {
 	secrets := []string{`pass"word`}
 	rows := []logs.Record{
