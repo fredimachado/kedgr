@@ -1088,7 +1088,7 @@ func TestRemoteComposeReadinessSurvivesUnansweredInspectTimeout(t *testing.T) {
 			server:      "b",
 		}
 		deadline := upStarted.Add(30 * time.Second)
-		if err := c.waitComposeOn(t.Context(), site, "proj-prod-db", "/compose", nil, upStarted, deadline, 30*time.Second); err != nil {
+		if err := c.waitComposeOn(t.Context(), site, "proj-prod-db", "/compose", nil, upStarted, deadline, 30*time.Second, nil); err != nil {
 			t.Fatalf("waitComposeOn failed after first unanswered inspect timeout: %v (inspects=%d)", err, inspects.Load())
 		}
 		if inspects.Load() < 2 {

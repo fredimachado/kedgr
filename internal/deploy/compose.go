@@ -1437,6 +1437,11 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	if err = c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "issued", json.RawMessage(`{}`)); err != nil {
 		return failedAt(stepComposeRunReceipt, errComposeJournal)
 	}
+	starting := "pulling images and starting services"
+	if handoff {
+		starting = "starting services"
+	}
+	c.reportStep(ctx, op.ID, starting)
 	// Kedgr judges readiness itself: Compose's --wait fails a project whose service has exited, even with code 0, so a
 	// one-shot service could never be deployed. The budget counts from before up, as Compose's wait timeout did.
 	upStarted := time.Now()
@@ -1491,7 +1496,8 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 			only = req.handoffServices
 		}
 		runStep = stepComposeReadiness
-		err = c.waitComposeOn(upCtx, checked.Site, project, dir, only, upStarted, deadline, budget)
+		c.reportStep(upCtx, op.ID, "waiting for services to be ready")
+		err = c.waitComposeOn(upCtx, checked.Site, project, dir, only, upStarted, deadline, budget, c.composeMilestones(op.ID))
 	}
 	if err != nil {
 		if err := c.Store.MarkStep(ctx, op.ID, composeRunOrdinal, "finished", json.RawMessage(`{"ok":false}`)); err != nil {
@@ -1701,24 +1707,65 @@ func composeVerdict(services map[string][]composeObservation) (ready bool, pendi
 	sort.Strings(names)
 	incomplete := false
 	for _, name := range names {
-		for _, obs := range services[name] {
-			r := obs.replica
-			switch {
-			case !obs.failure.IsZero():
-				return false, "", obs.failure
-			case obs.incomplete:
-				incomplete = true
-			case r.FinishedOneShot():
-			case r.State == "running" && (r.Health == "none" || r.Health == "healthy"):
-			case pending == "":
-				pending = name
-			}
+		serviceReady, serviceIncomplete, failure := composeServiceVerdict(services[name])
+		switch {
+		case !failure.IsZero():
+			return false, "", failure
+		case serviceIncomplete:
+			incomplete = true
+		case !serviceReady && pending == "":
+			pending = name
 		}
 	}
 	if incomplete {
 		return false, "", reason.Reason{}
 	}
 	return pending == "", pending, reason.Reason{}
+}
+
+// composeServiceVerdict judges the containers of one service. The service is ready when each of them runs, healthy or
+// without a health check, or is a finished one-shot.
+func composeServiceVerdict(containers []composeObservation) (ready, incomplete bool, failure reason.Reason) {
+	ready = true
+	for _, obs := range containers {
+		r := obs.replica
+		switch {
+		case !obs.failure.IsZero():
+			return false, false, obs.failure
+		case obs.incomplete:
+			ready, incomplete = false, true
+		case r.FinishedOneShot():
+		case r.State == "running" && (r.Health == "none" || r.Health == "healthy"):
+		default:
+			ready = false
+		}
+	}
+	return ready, incomplete, reason.Reason{}
+}
+
+// composeMilestones returns a report for waitComposeOn that tells whoever follows the operation, once each, that a
+// service has started and that it is ready. A milestone that cannot be recorded is not sent again and changes nothing.
+func (c *Controller) composeMilestones(opID string) func(context.Context, map[string][]composeObservation) {
+	sent := map[string]bool{}
+	send := func(ctx context.Context, service, status string) {
+		milestone := rolloutMilestone(service, status)
+		if key := string(milestone.Data); !sent[key] {
+			sent[key] = true
+			_ = c.Store.AppendEvent(ctx, opID, milestone) //nolint:errcheck // The wait determines the outcome; this event only reports progress.
+		}
+	}
+	return func(ctx context.Context, services map[string][]composeObservation) {
+		names := sortedKeys(services)
+		// Every start comes first, so a follower that counts ready of started knows the total before the first ready.
+		for _, name := range names {
+			send(ctx, name, "started")
+		}
+		for _, name := range names {
+			if ready, _, failure := composeServiceVerdict(services[name]); ready && failure.IsZero() {
+				send(ctx, name, "ready")
+			}
+		}
+	}
 }
 
 // waitCompose requires a fresh ready poll started after the hold, within the deploy deadline. Docker events can wake a poll
@@ -1730,12 +1777,13 @@ func (c *Controller) waitCompose(ctx context.Context, project, dir string, upSta
 // waitComposeServices is waitCompose for the services in only, or every service when only is nil: a container of any other
 // service is set aside before it is inspected or judged, and its events wake no poll (review S4-F10).
 func (c *Controller) waitComposeServices(ctx context.Context, project, dir string, only []string, upStarted, deadline time.Time, budget time.Duration) error {
-	return c.waitComposeOn(ctx, c.agentSite(project), project, dir, only, upStarted, deadline, budget)
+	return c.waitComposeOn(ctx, c.agentSite(project), project, dir, only, upStarted, deadline, budget, nil)
 }
 
 // waitComposeOn is waitComposeServices on site, the app's server: ps runs there and its containers are inspected there.
-// A ps that got no answer from a registered server fails the wait with the server's text.
-func (c *Controller) waitComposeOn(ctx context.Context, site composeSite, project, dir string, only []string, upStarted, deadline time.Time, budget time.Duration) error {
+// A ps that got no answer from a registered server fails the wait with the server's text. report, when it is not nil, gets
+// what each poll observed.
+func (c *Controller) waitComposeOn(ctx context.Context, site composeSite, project, dir string, only []string, upStarted, deadline time.Time, budget time.Duration, report func(context.Context, map[string][]composeObservation)) error {
 	pace := newPacer(c.engine(), waitEvents(project, only))
 	defer pace.close()
 	wctx, cancel := context.WithDeadline(ctx, deadline)
@@ -1771,6 +1819,11 @@ func (c *Controller) waitComposeOn(ctx context.Context, site composeSite, projec
 				}
 			}
 			observed := c.observeCompose(wctx, site.host, services, upStarted)
+			// Read before the report, whose writes must not move the hold or the deadline check.
+			observedAt := time.Now()
+			if report != nil {
+				report(wctx, observed)
+			}
 			if f := observedFault(site, observed); f != nil {
 				return f
 			}
@@ -1778,7 +1831,6 @@ func (c *Controller) waitComposeOn(ctx context.Context, site composeSite, projec
 			if !failure.IsZero() {
 				return failure
 			}
-			observedAt := time.Now()
 			if !observedAt.Before(deadline) {
 				break
 			}

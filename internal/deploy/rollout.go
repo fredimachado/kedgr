@@ -18,7 +18,7 @@ type journal interface {
 	MarkStep(context.Context, string, int, string, json.RawMessage, ...state.Event) error
 }
 
-// rolloutMilestone is a role started/ready event persisted inside a journal transaction.
+// rolloutMilestone is a started/ready event of a role, persisted inside a journal transaction, or of a Compose service.
 func rolloutMilestone(role, status string) state.Event {
 	data, err := json.Marshal(api.RolloutEvent{Role: role, Status: status})
 	if err != nil {
