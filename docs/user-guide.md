@@ -1644,7 +1644,7 @@ A stop-first role runs one replica short while each replica is replaced, and a r
 
 #### Look up a key, and check it in your editor
 
-`kedgr docs` prints every manifest key with its type, default and meaning, and `kedgr docs backups` prints one section. It needs no agent and no manifest. Section names are listed when you give one that does not exist.
+`kedgr docs` prints every manifest key with its type, default and meaning. A section's name, such as `apps`, prints the section; a path as you write it in the manifest, such as `apps.web.roles.api.replicas` or `apps.web.kind`, prints that key. It needs no agent and no manifest. An unknown name suggests nearby keys when the last part matches, or lists the sections.
 
 `kedgr config schema` prints a JSON Schema (draft-07) of the manifest, and `kedgr config schema --overlay` one for an overlay such as `kedgr.prod.yml`, where no key is required and every key may be `null` to remove it. An editor with a YAML language server can use it to complete keys and flag a typo:
 
@@ -5198,7 +5198,7 @@ Flags that belong to one command only: `--detailed-exitcode` (`deploy`), `--reve
 
 ### Manifest keys
 
-The manifest is `kedgr.yml` plus `kedgr.<env>.yml`. Unknown keys are errors. "Required" means the manifest is refused without the key, once the section that holds it is there. The tables below are generated from one definition, `internal/manifest/keys.go`: do not edit them here. `kedgr docs [section]` prints the same reference in a terminal, and `kedgr config schema` prints a JSON Schema of the manifest for your editor (see [Look up a key](#look-up-a-key-and-check-it-in-your-editor)).
+The manifest is `kedgr.yml` plus `kedgr.<env>.yml`. Unknown keys are errors. "Required" means the manifest is refused without the key, once the section that holds it is there. The tables below are generated from one definition, `internal/manifest/keys.go`: do not edit them here. `kedgr docs [section|key]` prints the same reference in a terminal, and `kedgr config schema` prints a JSON Schema of the manifest for your editor (see [Look up a key](#look-up-a-key-and-check-it-in-your-editor)).
 
 <!-- BEGIN GENERATED: manifest reference. Edit internal/manifest/keys.go and run: go generate ./internal/manifest -->
 

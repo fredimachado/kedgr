@@ -197,8 +197,9 @@ func sectionText(s Section) string {
 	return b.String()
 }
 
-// ReferenceText is the reference for a terminal, with no Markdown: the section named, or the whole manifest when section is
-// empty. An unknown section is an error that lists the valid names.
+// ReferenceText is the reference for a terminal, with no Markdown: the section named, one key path, or the whole
+// manifest when section is empty. A section name wins over a key path. An unknown name is an error that suggests keys
+// or lists the sections.
 func ReferenceText(section string) (string, error) {
 	if section != "" {
 		for _, s := range Sections {
@@ -206,9 +207,9 @@ func ReferenceText(section string) (string, error) {
 				return sectionText(s), nil
 			}
 		}
-		return "", fmt.Errorf("unknown section %q; the sections are %s", section, strings.Join(SectionNames(), ", "))
+		return KeyText(section)
 	}
-	intro := referenceIntro + " Sections: " + strings.Join(SectionNames(), ", ") + ". Run kedgr docs <section> for one."
+	intro := referenceIntro + " Sections: " + strings.Join(SectionNames(), ", ") + ". Run kedgr docs <section> for one section, or kedgr docs <key> for one key."
 	parts := []string{strings.Join(wrap(intro, "", textWidth), "\n") + "\n"}
 	for _, s := range Sections {
 		parts = append(parts, sectionText(s))

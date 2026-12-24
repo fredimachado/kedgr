@@ -34,6 +34,7 @@ refuses a manifest with an unknown key.
 | --- | --- |
 | Every manifest key, with type, default and meaning | `kedgr docs` |
 | One section of that | `kedgr docs roles` (sections: `top`, `registries`, `secrets`, `apps`, `roles`, `hooks`, `jobs`, `backups`, `destinations`, `state_backup`, `probes`, `peers`, `alerts`, `telemetry`, `ingress`) |
+| One key, as written in the manifest | `kedgr docs apps.web.roles.api.replicas` or `kedgr docs apps.web.kind` |
 | The manifest as a JSON Schema | `kedgr config schema`, or `kedgr config schema --overlay` for an overlay |
 | Whether the manifest is valid | `kedgr config validate -e ENV` |
 | The merged manifest, and which file set each value | `kedgr config show -e ENV --origin` |
@@ -49,8 +50,8 @@ manifest; `kedgr cloudflare login`, `accounts`, `zones`, `logout`, and bare
 `status` run locally with no project checkout or agent). To list accessible
 Cloudflare accounts or zones (`kedgr cloudflare accounts`,
 `kedgr cloudflare zones`), you need a saved Cloudflare session from
-`kedgr cloudflare login`. Run `kedgr docs <section>` before you write that
-section of a manifest.
+`kedgr cloudflare login`. Run `kedgr docs <section>` or `kedgr docs <key>` before
+you write that part of a manifest.
 
 Run `kedgr help` to list commands and `kedgr help <command>` to see a
 command's usage and flags. A command also shows its help with `-h` or

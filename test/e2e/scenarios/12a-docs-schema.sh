@@ -51,6 +51,15 @@ out=$("$BIN" docs nope 2>&1); code=$?
 expect_code "docs refuses an unknown section" 2 "$code" "$out"
 expect_contains "the error lists the sections" "$out" "backups"
 
+out=$("$BIN" docs apps.web.roles.api.replicas 2>&1); code=$?
+expect_code "docs prints one key" 0 "$code" "$out"
+expect_contains "docs key names the path" "$out" "apps.<name>.roles.<role>.replicas"
+expect_contains "docs key names the type" "$out" "integer"
+
+out=$("$BIN" docs apps.web.nope 2>&1); code=$?
+expect_code "docs refuses an unknown key" 2 "$code" "$out"
+expect_contains "docs unknown key wording" "$out" 'unknown section or key "apps.web.nope"'
+
 # --- the schema.
 "$BIN" config schema > schema.json 2> schema.err; code=$?
 expect_code "config schema needs no -e" 0 "$code" "$(cat schema.err)"

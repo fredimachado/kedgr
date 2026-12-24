@@ -88,6 +88,56 @@ func TestDocsRefusesWhatItDoesNotTake(t *testing.T) {
 		if code != 2 || out != "" || errs == "" {
 			t.Errorf("%v: exit %d, stdout %q, stderr %q", args, code, out, errs)
 		}
+		if len(args) == 3 && args[1] == "apps" && !strings.Contains(errs, "usage: kedgr docs [SECTION|KEY]") {
+			t.Errorf("%v: stderr lacks the usage line: %q", args, errs)
+		}
+	}
+}
+
+func TestDocsPrintsOneKey(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("KEDGR_CONFIG", t.TempDir()+"/missing.json")
+	code, out, errs := runCLI("docs", "apps.web.roles.api.replicas")
+	if code != 0 || errs != "" {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	for _, want := range []string{"apps.<name>.roles.<role>.replicas", "integer", "Default", "1", "replicas"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("kedgr docs key lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestDocsRefusesAnUnknownKey(t *testing.T) {
+	code, out, errs := runCLI("docs", "apps.web.nope")
+	if code != 2 || out != "" {
+		t.Fatalf("exit %d, stdout %q stderr %q", code, out, errs)
+	}
+	if !strings.Contains(errs, `unknown section or key "apps.web.nope"`) {
+		t.Errorf("stderr %q", errs)
+	}
+	if !strings.Contains(errs, "usage: kedgr docs [SECTION|KEY]") {
+		t.Errorf("stderr lacks the usage line: %q", errs)
+	}
+}
+
+func TestDocsSectionUnchangedWithKeyLookup(t *testing.T) {
+	code, out, errs := runCLI("docs", "apps")
+	if code != 0 || errs != "" {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	if !strings.Contains(out, "deploy.retain") || !strings.Contains(out, "env.secret") {
+		t.Errorf("docs apps lost the section layout:\n%s", out)
+	}
+}
+
+func TestDocsHelpMentionsKey(t *testing.T) {
+	code, out, errs := runCLI("docs", "--help")
+	if code != 0 || errs != "" {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	if !strings.Contains(out, "usage: kedgr docs [SECTION|KEY]") {
+		t.Errorf("help lacks key usage:\n%s", out)
 	}
 }
 
