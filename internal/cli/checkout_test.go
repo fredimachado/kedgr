@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -30,13 +29,8 @@ const digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 // The config of the tests lives outside it, so it stays clean. The test is skipped when git is not installed.
 func checkoutRepo(t *testing.T, files map[string]string) (string, string) {
 	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
-	}
 	dir := t.TempDir()
-	gitRunIn(t, dir, "init", "-q")
-	// Written as a file because each git config call starts a process, which is slow on Windows.
-	appendGitConfig(t, dir, "[user]\n\temail = test@example.com\n\tname = Test\n[core]\n\tautocrlf = false\n")
+	gittest.Init(t, dir)
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
 			t.Fatal(err)
@@ -47,29 +41,9 @@ func checkoutRepo(t *testing.T, files map[string]string) (string, string) {
 	return dir, gitRunIn(t, dir, "rev-parse", "HEAD")
 }
 
-func appendGitConfig(t *testing.T, dir, settings string) {
-	t.Helper()
-	f, err := os.OpenFile(filepath.Join(dir, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString(settings); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func gitRunIn(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out.String())
-	}
-	return strings.TrimSpace(out.String())
+	return gittest.Run(t, dir, args...)
 }
 
 // checkoutFixture is deployAllFixture for a git checkout whose manifest is committed. It returns the checkout's HEAD too.

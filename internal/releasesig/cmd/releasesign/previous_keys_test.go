@@ -7,9 +7,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
+	"kedgr/internal/gitcheck/gittest"
 	"kedgr/internal/releasesig"
 )
 
@@ -72,18 +74,13 @@ func TestPreviousReleaseKeys(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				dir := t.TempDir()
-				env := previousKeysEnv(t)
+				env := slices.DeleteFunc(gittest.Env(t), func(entry string) bool { return strings.HasPrefix(entry, "RELEASESIGN=") })
 				if !tc.noTool {
 					env = append(env, "RELEASESIGN="+tool, "RELEASESIGN_TEST_HELPER=1")
 				}
 				git := func(args ...string) {
 					t.Helper()
-					cmd := exec.Command("git", args...)
-					cmd.Dir = dir
-					cmd.Env = env
-					if out, err := cmd.CombinedOutput(); err != nil {
-						t.Fatalf("git %v: %v\n%s", args, err, out)
-					}
+					gittest.Run(t, dir, args...)
 				}
 				git("init")
 				for _, rev := range tc.revisions {
@@ -146,39 +143,17 @@ func TestPreviousReleaseKeys(t *testing.T) {
 	runFixtures(t)
 	t.Run("inherited repository", func(t *testing.T) {
 		other := t.TempDir()
-		home := t.TempDir()
-		cleanEnv := []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "HOME=" + home, "XDG_CONFIG_HOME=" + home}
-		init := exec.Command("git", "init", other)
-		init.Env = cleanEnv
-		if out, err := init.CombinedOutput(); err != nil {
-			t.Fatalf("git init: %v\n%s", err, out)
-		}
+		gittest.Run(t, other, "init")
 		t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
 		t.Setenv("GIT_WORK_TREE", other)
 		runFixtures(t)
-		head := exec.Command("git", "-C", other, "rev-parse", "--verify", "--quiet", "HEAD")
-		head.Env = cleanEnv
-		out, err := head.CombinedOutput()
+		out, err := gittest.Command(t, other, "rev-parse", "--verify", "--quiet", "HEAD").CombinedOutput()
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) || exit.ExitCode() != 1 || len(out) != 0 {
 			t.Errorf("inherited repository HEAD = %q, %v; want no commit", out, err)
 		}
-		tags := exec.Command("git", "-C", other, "tag")
-		tags.Env = cleanEnv
-		if out, err := tags.CombinedOutput(); err != nil || len(out) != 0 {
-			t.Errorf("inherited repository tags = %q, %v; want none", out, err)
+		if tags := gittest.Run(t, other, "tag"); tags != "" {
+			t.Errorf("inherited repository tags = %q; want none", tags)
 		}
 	})
-}
-
-func previousKeysEnv(t *testing.T) []string {
-	t.Helper()
-	home := t.TempDir()
-	var env []string
-	for _, value := range os.Environ() {
-		if !strings.HasPrefix(value, "GIT_") && !strings.HasPrefix(value, "RELEASESIGN=") {
-			env = append(env, value)
-		}
-	}
-	return append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "HOME="+home, "XDG_CONFIG_HOME="+home)
 }

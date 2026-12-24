@@ -16,6 +16,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/fsretry"
 	"kedgr/internal/gitcheck"
+	"kedgr/internal/gitcheck/gittest"
 	"kedgr/internal/manifest"
 )
 
@@ -23,14 +24,8 @@ import (
 // when git is not installed.
 func checkoutRepo(t *testing.T, files map[string]string) (string, string) {
 	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
-	}
 	dir := t.TempDir()
-	git(t, dir, "init", "-q")
-	git(t, dir, "config", "user.email", "test@example.com")
-	git(t, dir, "config", "user.name", "Test")
-	git(t, dir, "config", "core.autocrlf", "false")
+	gittest.Init(t, dir)
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
 			t.Fatal(err)
@@ -43,13 +38,7 @@ func checkoutRepo(t *testing.T, files map[string]string) (string, string) {
 
 func git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out.String())
-	}
-	return strings.TrimSpace(out.String())
+	return gittest.Run(t, dir, args...)
 }
 
 // prepare fills in the requests from dir as a command does.
