@@ -5,11 +5,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +26,7 @@ import (
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
 	"kedgr/internal/monitor"
+	"kedgr/internal/schedule"
 	"kedgr/internal/state"
 )
 
@@ -195,10 +198,12 @@ func TestJobCheckWarnsForFirstUnhandledSlot(t *testing.T) {
 	for _, tc := range []struct {
 		name, cron        string
 		handled, boundary time.Time
-		detail            string
+		detail, later     string
 	}{
-		{"daily", "30 2 * * *", time.Date(2026, 11, 15, 2, 30, 0, 0, time.UTC), at(3, 30, 0), "2026-11-16T02:30:00Z"},
-		{"ten minutes", "*/10 * * * *", at(10, 0, 0), at(10, 20, 0), "2026-11-16T10:10:00Z"},
+		{"daily", "30 2 * * *", time.Date(2026, 11, 15, 2, 30, 0, 0, time.UTC), at(3, 30, 0),
+			"missed scheduled run at 2026-11-16T02:30:00Z", "missed scheduled run at 2026-11-16T02:30:00Z"},
+		{"ten minutes", "*/10 * * * *", at(10, 0, 0), at(10, 20, 0),
+			"missed scheduled run at 2026-11-16T10:10:00Z", "missed 12 scheduled runs, the latest at 2026-11-16T12:00:00Z (first at 2026-11-16T10:10:00Z)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := openIngressStore(t)
@@ -227,9 +232,12 @@ func TestJobCheckWarnsForFirstUnhandledSlot(t *testing.T) {
 			if got := check.Run(ctx); got.State != monitor.OK {
 				t.Errorf("at boundary: %+v", got)
 			}
-			for _, delta := range []time.Duration{time.Second, 2 * time.Hour} {
-				now = tc.boundary.Add(delta)
-				if got := check.Run(ctx); got.State != monitor.Warning || got.Detail != "missed scheduled run at "+tc.detail {
+			for _, after := range []struct {
+				delta  time.Duration
+				detail string
+			}{{time.Second, tc.detail}, {2 * time.Hour, tc.later}} {
+				now = tc.boundary.Add(after.delta)
+				if got := check.Run(ctx); got.State != monitor.Warning || got.Detail != after.detail {
 					t.Errorf("after boundary: %+v", got)
 				}
 			}
@@ -450,6 +458,138 @@ func TestJobCheckKeepsLastGoodRebuildOnInvalidSchedule(t *testing.T) {
 	if got := recovered.Run(ctx); got.State != monitor.Warning || got.Detail != "missed scheduled run at 2026-11-16T13:00:00Z" {
 		t.Errorf("recovered check: %+v", got)
 	}
+}
+
+func TestJobCheckCountsMissedRuns(t *testing.T) {
+	lisbon, err := time.LoadLocation("Europe/Lisbon")
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := func(month time.Month, day, hour, minute, second int) time.Time {
+		return time.Date(2026, month, day, hour, minute, second, 0, time.UTC)
+	}
+	hundredth := at(0, 0, 0).Add(100 * time.Hour)
+	for _, tc := range []struct {
+		name, cron     string
+		zone           *time.Location
+		firstSeen, now time.Time
+		detail         string
+	}{
+		{"one", "0 * * * *", nil, at(10, 0, 0), at(13, 0, 0),
+			"missed scheduled run at 2026-11-16T11:00:00Z"},
+		{"two", "0 * * * *", nil, at(10, 0, 0), at(14, 0, 0),
+			"missed 2 scheduled runs, the latest at 2026-11-16T12:00:00Z (first at 2026-11-16T11:00:00Z)"},
+		{"several", "0 * * * *", nil, at(10, 0, 0), at(14, 0, 1),
+			"missed 3 scheduled runs, the latest at 2026-11-16T13:00:00Z (first at 2026-11-16T11:00:00Z)"},
+		{"exactly 100", "0 * * * *", nil, at(0, 0, 0), hundredth.Add(time.Hour + time.Second),
+			"missed 100 scheduled runs, the latest at 2026-11-20T04:00:00Z (first at 2026-11-16T01:00:00Z)"},
+		{"101", "0 * * * *", nil, at(0, 0, 0), hundredth.Add(2*time.Hour + time.Second),
+			"missed more than 100 scheduled runs since 2026-11-16T01:00:00Z"},
+		{"far more", "* * * * *", nil, at(0, 0, 0), at(0, 0, 0).AddDate(1, 0, 0),
+			"missed more than 100 scheduled runs since 2026-11-16T00:01:00Z"},
+		// Lisbon has no 01:30 on 29 March, when the clocks go forward.
+		{"clocks forward", "30 1 * * *", lisbon, day(3, 26, 12, 0, 0), day(3, 31, 1, 30, 1),
+			"missed 4 scheduled runs, the latest at 2026-03-31T00:30:00Z (first at 2026-03-27T01:30:00Z)"},
+		// Lisbon reads 01:00 twice on 25 October, when the clocks go back, and runs at the first.
+		{"clocks back", "0 * * * *", lisbon, day(10, 24, 22, 30, 0), day(10, 25, 3, 0, 1),
+			"missed 3 scheduled runs, the latest at 2026-10-25T02:00:00Z (first at 2026-10-24T23:00:00Z)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sched, err := schedule.ParseIn(tc.cron, tc.zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := jobCheck(openIngressStore(t), "tick", sched, tc.firstSeen, func() time.Time { return tc.now })
+			if got := check.Run(context.Background()); got.State != monitor.Warning || got.Detail != tc.detail {
+				t.Errorf("got %+v, want warning %q", got, tc.detail)
+			}
+		})
+	}
+}
+
+func TestJobCheckCountsMissedRunsFromTheLastHandledOne(t *testing.T) {
+	s := openIngressStore(t)
+	ctx := context.Background()
+	sched, err := schedule.Parse("0 * * * *")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := at(14, 0, 1)
+	check := jobCheck(s, "tick", sched, at(10, 0, 0), func() time.Time { return now })
+	assert := func(want, detail string) {
+		t.Helper()
+		if got := check.Run(ctx); got.State != want || got.Detail != detail {
+			t.Errorf("got %+v, want %s %q", got, want, detail)
+		}
+	}
+	assert(monitor.Warning, "missed 3 scheduled runs, the latest at 2026-11-16T13:00:00Z (first at 2026-11-16T11:00:00Z)")
+	id, err := s.StartJobRun(ctx, state.JobRun{Job: "tick", App: "api", Trigger: "schedule", Scheduled: at(13, 0, 0), Started: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishJobRun(ctx, id, "succeeded", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	assert(monitor.OK, "last run succeeded")
+	now = at(16, 0, 1)
+	assert(monitor.Warning, "missed 2 scheduled runs, the latest at 2026-11-16T15:00:00Z (first at 2026-11-16T14:00:00Z)")
+}
+
+// A job that stays missed changes its detail as the count grows, which is neither a new incident nor a new alert.
+func TestJobCheckGrowingCountKeepsOneIncident(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := openIngressStore(t)
+		sched, err := schedule.Parse("0 * * * *")
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now().UTC()
+		check := jobCheck(s, "tick", sched, start, time.Now)
+		recorder := &hostedAlertRecorder{}
+		m := &monitor.Monitor{
+			Store:  s,
+			Checks: func(context.Context) []monitor.Check { return []monitor.Check{check} },
+			Notifier: func(context.Context) (monitor.Notifier, time.Duration, error) {
+				return recorder, 3 * time.Hour, nil
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); m.Run(ctx) }()
+		defer func() { cancel(); <-done }()
+		// read returns the stored check and the alerts sent by the time elapsed after start.
+		read := func(elapsed time.Duration) (state.CheckState, []monitor.Alert) {
+			t.Helper()
+			<-time.After(time.Until(start.Add(elapsed)))
+			synctest.Wait()
+			checks, err := s.Checks(ctx)
+			if err != nil || len(checks) != 1 {
+				t.Fatalf("checks: %+v %v", checks, err)
+			}
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+			return checks[0], slices.Clone(recorder.alerts)
+		}
+		stamp := func(hours int) string { return start.Add(time.Duration(hours) * time.Hour).Format(time.RFC3339) }
+
+		first, alerts := read(2*time.Hour + time.Minute)
+		if want := "missed scheduled run at " + stamp(1); first.Detail != want || len(alerts) != 1 || alerts[0].Detail != want {
+			t.Fatalf("first miss: %+v, alerts %+v", first, alerts)
+		}
+		grown, alerts := read(5 * time.Hour)
+		want := fmt.Sprintf("missed 3 scheduled runs, the latest at %s (first at %s)", stamp(3), stamp(1))
+		if grown.Detail != want || len(alerts) != 1 {
+			t.Fatalf("before the reminder: %+v, alerts %+v", grown, alerts)
+		}
+		if grown.State != first.State || !grown.Since.Equal(first.Since) || grown.Incident != first.Incident || !grown.Notified.Equal(first.Notified) {
+			t.Errorf("a grown count moved the incident:\n%+v\n%+v", first, grown)
+		}
+		_, alerts = read(5*time.Hour + time.Minute)
+		want = fmt.Sprintf("missed 4 scheduled runs, the latest at %s (first at %s)", stamp(4), stamp(1))
+		if len(alerts) != 2 || alerts[1].Detail != want || !alerts[1].Since.Equal(first.Since) {
+			t.Errorf("reminder: %+v", alerts)
+		}
+	})
 }
 
 func jobsHandler(t *testing.T, s *state.Store, exec jobs.Runner) http.Handler {
