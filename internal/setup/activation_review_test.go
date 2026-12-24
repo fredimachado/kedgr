@@ -154,3 +154,20 @@ func TestWaitDoesNotSleepAfterDeadline(t *testing.T) {
 		t.Fatalf("wait must fail without sleeping after the probe runs out of time: error=%v, calls=%q", err, calls)
 	}
 }
+
+// Ctrl-C signals the whole process group, and the runner then sends the shell its own signal. The second one, here at the
+// start of the exit trap, must not keep the stopped agent from starting again.
+func TestSecondSignalDoesNotStopThePreviousAgentsRestart(t *testing.T) {
+	dir, tools := shellFixture(t)
+	shellTool(t, tools, "systemctl", `echo "$*" >> "$CALLS"; [ "$1" != stop ] || kill -INT "$PPID"`)
+	const trap = "restart_previous() {\n"
+	script := "prev_bin=yes\n" + strings.ReplaceAll(swapPreparationScript(Staged{}), binPath, filepath.Join(dir, "kedgr"))
+	if !strings.Contains(script, trap) {
+		t.Fatal("the swap has no restart_previous function")
+	}
+	err := runShell(t, strings.Replace(script, trap, trap+"kill -TERM $$\n", 1), "", tools, dir)
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+	if err == nil || string(calls) != "stop kedgr\nstart kedgr\n" {
+		t.Fatalf("interrupted swap: error=%v, calls=%q, want a failed swap and a started agent", err, calls)
+	}
+}

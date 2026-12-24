@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"kedgr/internal/sshhost"
@@ -43,6 +44,11 @@ type Result struct {
 const maxCaptured = 1 << 20
 
 const pipeGrace = 5 * time.Second
+
+// localGrace is how long an interrupted script on this server may clean up before it is killed. The shell runs its trap only
+// after the current command ends, which can be a stop of kedgr.service: the unit sets no TimeoutStopSec, so systemd's default
+// lets that take 90 seconds. The rest is for starting the agent again.
+const localGrace = 2 * time.Minute
 
 // shellQuote quotes s as one word for sh: in single quotes, where each embedded single quote ends the quoting, is escaped
 // with a backslash and starts it again. Inside single quotes nothing is special, so $, backticks, backslashes and newlines
@@ -235,6 +241,7 @@ func (r *SSH) run(ctx context.Context, sudo bool, script string, stdin io.Reader
 
 // Local runs scripts on this server: sh -c directly when it runs as root, sudo -n sh -c otherwise.
 type Local struct {
+	grace     time.Duration // localGrace, or shorter in a test
 	sudo      bool
 	connected bool
 	login     Login
@@ -247,7 +254,7 @@ func newLocal(goos string) (*Local, error) {
 	if goos != "linux" {
 		return nil, errors.New("--local sets up the server the command runs on, which must run Linux")
 	}
-	return &Local{}, nil
+	return &Local{grace: localGrace}, nil
 }
 
 func (r *Local) Target() string { return "this server" }
@@ -256,12 +263,12 @@ func (r *Local) SetSudo(v bool) { r.sudo = v }
 
 func (r *Local) Run(ctx context.Context, script string, stdin io.Reader) (Result, error) {
 	name, args := localArgs(r.sudo, inputStage(stdin), script)
-	return runProcess(ctx, name, args, stdin)
+	return runProcessWithGrace(ctx, r.grace, name, args, stdin)
 }
 
 func (r *Local) runLogin(ctx context.Context, script string) (Result, error) {
 	name, args := localArgs(false, "", script)
-	return runProcess(ctx, name, args, nil)
+	return runProcessWithGrace(ctx, r.grace, name, args, nil)
 }
 
 func (r *Local) connectedLogin() (Login, bool) { return r.login, r.connected }
@@ -269,14 +276,40 @@ func (r *Local) connectedLogin() (Login, bool) { return r.login, r.connected }
 func (r *Local) setConnectedLogin(l Login) { r.login, r.connected = l, true }
 
 // runProcess runs name with args and captures the tail of both output streams. A non-zero exit is a Result; a process that
-// could not start is an error.
+// could not start is an error. A canceled ctx kills it at once.
 func runProcess(ctx context.Context, name string, args []string, stdin io.Reader) (Result, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+	return runProcessWithGrace(ctx, 0, name, args, stdin)
+}
+
+// runProcessWithGrace is runProcess, but a canceled ctx first sends SIGTERM, so that a script's traps run, and kills the
+// process only when it is still running after grace. The grace is not cmd.WaitDelay, because that also bounds the wait for a
+// background child that holds the pipes after the process has ended.
+func runProcessWithGrace(ctx context.Context, grace time.Duration, name string, args []string, stdin io.Reader) (Result, error) {
+	killCtx, kill := context.WithCancel(context.WithoutCancel(ctx))
+	defer kill()
+	cmd := exec.CommandContext(killCtx, name, args...)
 	cmd.WaitDelay = pipeGrace
 	cmd.Stdin = stdin
 	stdout, stderr := &tailBuffer{max: maxCaptured}, &tailBuffer{max: maxCaptured}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
-	err := cmd.Run()
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	err := cmd.Start()
+	if err == nil {
+		stop := context.AfterFunc(ctx, func() {
+			if grace > 0 {
+				cmd.Process.Signal(syscall.SIGTERM) //nolint:errcheck // The process has ended, or it is sudo's, which only root may signal.
+				select {
+				case <-time.After(grace):
+				case <-killCtx.Done():
+				}
+			}
+			kill()
+		})
+		err = cmd.Wait()
+		stop()
+	}
 	res := Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
 	var exit *exec.ExitError
 	switch {
