@@ -113,7 +113,7 @@ func (rt *routeRuntime) serveSession(call routeCall, read readRouteBody[session.
 		outcome += " (cleanup failed)"
 	}
 	// The session is over and the client has been told; a failure to record its end has nobody left to be reported to.
-	recordRouteAudit(context.WithoutCancel(ctx), d.Store, sa, action, "ended: "+outcome, "session")
+	recordRouteAudit(ctx, d.Store, sa, action, "ended: "+outcome, "session")
 	end()
 }
 
