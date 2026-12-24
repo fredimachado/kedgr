@@ -166,12 +166,17 @@ func TestEveryTextOfASummaryBodyIsAStringField(t *testing.T) {
 }
 
 func TestNoHeldChangeShowsACredentialWhateverPlaceHoldsIt(t *testing.T) {
+	// The output holds random hex IDs, and one can share 8 hex digits with a secret by chance. So this secret has the letters
+	// g to v for the digits of its digests.
+	long := "v0" + strings.Map(func(digit rune) rune {
+		return 'g' + rune(strings.IndexRune("0123456789abcdef", digit))
+	}, Digest("canary one")+Digest("canary two"))
 	credentials := []struct{ name, text, secret string }{
 		{"bearer token", apAgentAdmin, apAgentAdmin},
 		{"bearer token in a sentence", "Bearer " + apAgentDeploy, apAgentDeploy},
 		{"short secret", "k7q9", "k7q9"},
 		{"long secret", "zebra-7-quartz-violin-42", "zebra-7-quartz-violin-42"},
-		{"secret longer than every cut", "v0" + Digest("canary one") + Digest("canary two"), "v0" + Digest("canary one") + Digest("canary two")},
+		{"secret longer than every cut", long, long},
 		{"secret with spaces", "correct horse 9 battery", "correct horse 9 battery"},
 		{"secret with percents", "p%41ss%20w0rd-9", "p%41ss%20w0rd-9"},
 	}
