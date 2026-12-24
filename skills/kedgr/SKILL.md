@@ -443,7 +443,10 @@ guide's section "Log in with a key, and sudo without a password" shows how.
 `dev` and `prod` can share a server and agent port. Setup adds each hosted
 environment with its own state, key, admin token and network.
 `--listen` is needed only on the first run for that server. A later run with
-a different address is refused.
+a different address is refused, unless the server no longer has the address
+the agent listens on. Then `--listen NEW:PORT` moves the agent. Follow the user
+guide's section "The server's address changed" and show the person its plan
+first: it can include deleting the Swarm with all its services.
 
 With one server in the manifest (see `kedgr docs top`), `kedgr setup -e ENV`
 uses its `servers.<name>.ssh` and defaults to `<address>:7710` on first

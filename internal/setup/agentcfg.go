@@ -76,8 +76,9 @@ func (s *Session) loadConfig(ctx context.Context, allowClusterUpgrade bool) (*ag
 }
 
 // resolveListen settles the address the agent listens on: --listen on a first run, the configuration's afterwards, or the
-// manifest's Kedgr address:7710 when neither is set. A different --listen than the configuration's is refused, because setup
-// does not move the agent. A manifest Kedgr address that is not the configuration's IP is refused too.
+// manifest's Kedgr address:7710 when neither is set. A different --listen than the configuration's, or a manifest Kedgr
+// address that is not the configuration's IP, is refused. The one exception is an agent whose address the server no longer
+// has: --listen moves it, and the manifest must agree. An empty address list does not prove that the address is gone.
 func (s *Session) resolveListen(ctx context.Context, f *Facts) error {
 	cfg, err := s.loadConfig(ctx, true)
 	if err != nil {
@@ -87,6 +88,21 @@ func (s *Session) resolveListen(ctx context.Context, f *Facts) error {
 		ip, port, err := ParseListen(cfg.Listen)
 		if err != nil {
 			return fmt.Errorf("%s: %v", configPath, err)
+		}
+		gone := s.Opts.AllowListenMove && f != nil && len(f.Addrs) != 0 && !addressAssigned(f, ip)
+		portOnly := s.Opts.ListenIP != nil && s.Opts.ListenIP.Equal(ip) && s.Opts.ListenPort != port
+		if gone && !portOnly {
+			const move = "run setup again with --listen NEW:PORT to move the agent; see \"The server's address changed\" in the user guide"
+			named := s.Opts.ListenIP != nil && !s.Opts.ListenIP.Equal(ip)
+			fromManifest := s.Opts.DefaultListenIP
+			if fromManifest != nil && (fromManifest.Equal(ip) || named && !fromManifest.Equal(s.Opts.ListenIP)) {
+				return fmt.Errorf("the agent listens on %s, an address this server no longer has, and the manifest gives %s for it: correct the server's address in the manifest, then "+move, cfg.Listen, fromManifest)
+			}
+			if !named {
+				return fmt.Errorf("the agent listens on %s, an address this server no longer has: give the address back, or "+move, cfg.Listen)
+			}
+			s.moveListen = true
+			return nil
 		}
 		if s.Opts.ListenIP != nil && (!s.Opts.ListenIP.Equal(ip) || s.Opts.ListenPort != port) {
 			return fmt.Errorf("the agent listens on %s; setup does not move it", cfg.Listen)
@@ -550,7 +566,7 @@ func (s *Session) desiredFile(f *Facts) (agent.File, error) {
 		file.Environments = slices.Clone(s.existing.Environments)
 	}
 	file.Cluster = s.clusterConfig()
-	if file.Listen == "" {
+	if file.Listen == "" || s.moveListen {
 		file.Listen = s.Opts.listen()
 	}
 	if file.DockerSocket == "" {
