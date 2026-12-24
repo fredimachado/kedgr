@@ -544,7 +544,14 @@ func (s *Scheduler) execute(ctx context.Context, m manifest.Manifest, name strin
 			s.logf(fctx, "jobs: cannot record the container of %s", name)
 		}
 	}
-	if err := s.Store.FinishJobRunWithOutput(fctx, run.ID, status, out.Exit, detail, output); err != nil {
+	err = s.Store.FinishJobRunWithOutput(fctx, run.ID, status, out.Exit, detail, output)
+	if errors.Is(err, state.ErrKeyFiles) {
+		// The store cannot seal the output until the agent restarts. The result needs no seal and is still recorded.
+		s.logf(fctx, "jobs: cannot keep the output of %s: the state key files are not settled", name)
+		output = ""
+		err = s.Store.FinishJobRun(fctx, run.ID, status, out.Exit, detail)
+	}
+	if err != nil {
 		s.logf(fctx, "jobs: cannot record the result of %s", name)
 	}
 	s.audit(fctx, name, status)

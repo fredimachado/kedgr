@@ -327,6 +327,10 @@ func (s *Store) BeginPark(ctx context.Context, actor Actor, from, to string, tok
 		if err := matchApplied(ctx, tx, s.env, apps); err != nil {
 			return false, err
 		}
+		// A move needs a snapshot, and giving it up journals the starts of the apps it stopped. Neither can be sealed for now.
+		if _, err := s.settledKey(); err != nil {
+			return false, err
+		}
 		attempt, err := newAttempt()
 		if err != nil {
 			return false, err

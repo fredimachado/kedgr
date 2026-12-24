@@ -9,6 +9,7 @@ import (
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/state"
 )
 
 func TestFailedRunHasReason(t *testing.T) {
@@ -45,7 +46,7 @@ func (f failureExecHost) Exec(context.Context, string, []string) (engine.ExecRes
 }
 
 func TestFailedExecHasReason(t *testing.T) {
-	for _, fault := range []string{"target", "intent", "start receipt", "nonzero"} {
+	for _, fault := range []string{"target", "intent", "start receipt", "state key not settled", "nonzero"} {
 		t.Run(fault, func(t *testing.T) {
 			dir := t.TempDir()
 			c, _, host := execComposeControllerWithStore(t, openStoreAt(t, dir), engine.ComposeContainer{ID: "db", Service: "postgres", State: "running", Number: 1})
@@ -62,6 +63,12 @@ func TestFailedExecHasReason(t *testing.T) {
 				want = "exec journal failed"
 			case "start receipt":
 				failureProbeSQL(t, dir, `CREATE TRIGGER refuse_exec BEFORE UPDATE OF phase ON intents WHEN NEW.kind='exec' AND NEW.phase='start_pending' BEGIN SELECT RAISE(ABORT, 'private receipt detail'); END`)
+				want = "exec journal failed"
+			case "state key not settled":
+				c.Store.FailRotationCommitForTest(errors.New("private commit detail"))
+				if _, err := c.Store.RotateKey(t.Context(), state.Actor{ID: "admin"}, false); !errors.Is(err, state.ErrKeyFiles) {
+					t.Fatalf("rotate with a failed commit: %v", err)
+				}
 				want = "exec journal failed"
 			}
 			requireFailureReason(t, c, finishFailureProbe(t, c, Actor{ID: "admin", Admin: true}, req), want)

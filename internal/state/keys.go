@@ -168,12 +168,16 @@ func syncDir(dir string) error {
 	return nil
 }
 
-// HasPreviousKey reports whether the store still holds the key from before the last rotation.
-func (s *Store) HasPreviousKey() bool { return len(s.ring().others) > 0 }
+// HasPreviousKey reports whether the store still holds the key from before the last rotation, which the next state snapshot
+// releases. It is false in an unsettled ring, where no key is known to be the previous one and snapshots are refused.
+func (s *Store) HasPreviousKey() bool {
+	r := s.ring()
+	return !r.unsettled && len(r.others) > 0
+}
 
 // ForgetPreviousKey drops the key from before the last rotation and deletes its file, once a state snapshot sealed with the
 // current key, whose ID is snapshotKeyID, has been stored: from then on the copy of the previous key is not needed to restore.
-// A snapshot of another key, or no previous key, changes nothing.
+// A snapshot of another key, no previous key, or an unsettled ring, which may need every key it holds, changes nothing.
 func (s *Store) ForgetPreviousKey(ctx context.Context, snapshotKeyID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -182,7 +186,7 @@ func (s *Store) ForgetPreviousKey(ctx context.Context, snapshotKeyID string) err
 	defer s.rotate.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if snapshotKeyID != s.keys.current.id.String() {
+	if s.keys.unsettled || snapshotKeyID != s.keys.current.id.String() {
 		return nil
 	}
 	if err := os.Remove(s.keyFile + KeyPrevSuffix); err != nil && !os.IsNotExist(err) {

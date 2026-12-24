@@ -589,6 +589,33 @@ func TestSchedulerStoreFailureNoticesOmitDriverText(t *testing.T) {
 	}
 }
 
+// While a failed key rotation keeps the store from sealing, a failed job is still recorded as failed. Only its output is lost,
+// and the run does not claim to have kept it.
+func TestAFailedRunIsRecordedWithoutItsOutputWhenTheStoreCannotSeal(t *testing.T) {
+	r := newRig(t, map[string]manifest.Job{"tick": tickJob()})
+	var output bytes.Buffer
+	r.sched.Log = slog.New(slog.NewJSONHandler(&output, nil))
+	r.exec.fn = func(context.Context, string, []string) (engine.ExecResult, error) {
+		return engine.ExecResult{ExitCode: 3, Output: []byte("boom")}, nil
+	}
+	r.store.FailRotationCommitForTest(errors.New("private commit detail"))
+	if _, err := r.store.RotateKey(t.Context(), state.Actor{ID: "admin"}, false); !errors.Is(err, state.ErrKeyFiles) {
+		t.Fatalf("rotate with a failed commit: %v", err)
+	}
+	run, err := r.sched.RunAndWait(t.Context(), "tick", "manual")
+	if err != nil || run.Status != "failed" || run.HasOutput {
+		t.Errorf("run: %+v, %v; want it failed without output", run, err)
+	}
+	runs, err := r.store.JobRuns(t.Context(), "tick", 1)
+	if err != nil || len(runs) != 1 || runs[0].Status != "failed" || runs[0].Detail != "exit status 3" || runs[0].HasOutput {
+		t.Errorf("recorded: %+v, %v; want it failed without output", runs, err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(output.Bytes(), &record); err != nil || record["msg"] != "jobs: cannot keep the output of tick: the state key files are not settled" {
+		t.Errorf("want one notice about the lost output, got %s (%v)", output.String(), err)
+	}
+}
+
 func TestStartRunsOnDemand(t *testing.T) {
 	ctx := context.Background()
 	onDemand := tickJob()
