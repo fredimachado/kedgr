@@ -199,3 +199,12 @@ func TestNodeUnitWriteScriptRefusesShortUpload(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeConfigWriteScriptChecksEveryLength(t *testing.T) {
+	for _, n := range []int{0, 17} {
+		script := nodeConfigWriteScript(n)
+		if got, ok := expectedUploadBytes(script); !ok || got != n {
+			t.Errorf("nodeConfigWriteScript(%d) checks %d, %v:\n%s", n, got, ok, script)
+		}
+	}
+}
