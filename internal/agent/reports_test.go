@@ -41,12 +41,11 @@ type reportsTelegram struct {
 	status   atomic.Int32
 	mu       sync.Mutex
 	messages []string
-	received chan string
 }
 
 func newReportsTelegram(t *testing.T) *reportsTelegram {
 	t.Helper()
-	f := &reportsTelegram{received: make(chan string, 64)}
+	f := &reportsTelegram{}
 	f.status.Store(http.StatusOK)
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
@@ -61,10 +60,6 @@ func newReportsTelegram(t *testing.T) *reportsTelegram {
 		message := r.PostForm.Get("text")
 		f.messages = append(f.messages, message)
 		f.mu.Unlock()
-		select {
-		case f.received <- message:
-		default:
-		}
 		_, _ = w.Write([]byte(`{"ok":true,"result":{}}`))
 	}))
 	t.Cleanup(f.srv.Close)

@@ -38,17 +38,16 @@ type hookCall struct {
 // hookReceiver is an HTTP endpoint for the webhook channel. status is the HTTP status it answers with. While block is not
 // nil, a request waits until it is closed.
 type hookReceiver struct {
-	srv      *httptest.Server
-	status   atomic.Int32
-	block    chan struct{}
-	mu       sync.Mutex
-	calls    []hookCall
-	recorded chan hookCall
+	srv    *httptest.Server
+	status atomic.Int32
+	block  chan struct{}
+	mu     sync.Mutex
+	calls  []hookCall
 }
 
 func newHookReceiver(t *testing.T) *hookReceiver {
 	t.Helper()
-	h := &hookReceiver{recorded: make(chan hookCall, 64)}
+	h := &hookReceiver{}
 	h.status.Store(http.StatusOK)
 	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -58,10 +57,6 @@ func newHookReceiver(t *testing.T) *hookReceiver {
 		h.calls = append(h.calls, call)
 		block := h.block
 		h.mu.Unlock()
-		select {
-		case h.recorded <- call:
-		default:
-		}
 		if block != nil {
 			select {
 			case <-block:
