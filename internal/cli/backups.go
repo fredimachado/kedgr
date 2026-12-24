@@ -47,13 +47,20 @@ func printBackups(out, errout io.Writer, body []byte, asJSON bool) int {
 	}
 	s := styleFor(out, true)
 	var table cliTable
-	table.header(s, "BACKUP", "APP", "VOLUME", "SIZE", "FINISHED", "SHA256", "CHANGED", "KEY")
+	table.header(s, "BACKUP", "APP", "VOLUME", "SIZE", "FINISHED", "SHA256", "CHANGED", "SKIPPED", "KEY")
 	for _, r := range rows {
 		changed := ""
 		if r.ChangedFiles > 0 {
 			changed = s.paint(toneWarning, strconv.Itoa(r.ChangedFiles))
 		}
-		table.row(terminalSafe(r.Backup), terminalSafe(r.App), volumeOrCommand(r.Volume), api.HumanSize(r.Size), s.paint(toneMuted, r.Finished.UTC().Format(time.RFC3339)), s.paint(toneMuted, terminalSafe(r.SHA256)), changed, terminalSafe(r.Key))
+		skipped := ""
+		if n := r.VanishedFiles + r.SpecialFiles; n > 0 {
+			skipped = strconv.Itoa(n)
+			if r.VanishedFiles > 0 {
+				skipped = s.paint(toneWarning, skipped)
+			}
+		}
+		table.row(terminalSafe(r.Backup), terminalSafe(r.App), volumeOrCommand(r.Volume), api.HumanSize(r.Size), s.paint(toneMuted, r.Finished.UTC().Format(time.RFC3339)), s.paint(toneMuted, terminalSafe(r.SHA256)), changed, skipped, terminalSafe(r.Key))
 	}
 	if err := table.write(out, s); err != nil {
 		fmt.Fprintln(errout, err)

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"kedgr/internal/fsretry"
 )
 
 // skipOnWindows skips a test that needs Unix modes, ownership or links.
@@ -268,7 +270,7 @@ func TestWriteCountsFilesThatChangeSize(t *testing.T) {
 				t.Fatal(err)
 			}
 			var buf bytes.Buffer
-			st, err := write(&buf, root, func() {
+			st, err := write(&buf, root, nil, func() {
 				if c.content == original {
 					return
 				}
@@ -288,6 +290,77 @@ func TestWriteCountsFilesThatChangeSize(t *testing.T) {
 			}
 			if st.Changed != c.changed {
 				t.Errorf("Changed = %d, want %d", st.Changed, c.changed)
+			}
+		})
+	}
+}
+
+func TestWriteCountsWhatItLosesAsVanished(t *testing.T) {
+	remove := func(t *testing.T, p string) {
+		t.Helper()
+		if err := fsretry.RemoveAll(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The walk visits "a", then "b". It has listed "b" by the time it reads "a".
+	for _, c := range []struct {
+		name  string
+		lost  string
+		hooks func(t *testing.T, root string) (beforeOpen func(string), beforeRead func())
+	}{
+		{"file removed before its open", "b", func(t *testing.T, root string) (func(string), func()) {
+			return func(name string) {
+				if name == "b" {
+					remove(t, filepath.Join(root, "b"))
+				}
+			}, nil
+		}},
+		{"file removed after it was listed", "b", func(t *testing.T, root string) (func(string), func()) {
+			return nil, func() { remove(t, filepath.Join(root, "b")) }
+		}},
+		{"file that another one replaced", "b", func(t *testing.T, root string) (func(string), func()) {
+			other := filepath.Join(t.TempDir(), "other")
+			if err := os.WriteFile(other, []byte("other"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return func(name string) {
+				if name == "b" {
+					if err := fsretry.Rename(other, filepath.Join(root, "b")); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}, nil
+		}},
+		{"directory removed after it was listed", "sub/c", func(t *testing.T, root string) (func(string), func()) {
+			return nil, func() { remove(t, filepath.Join(root, "sub")) }
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			for _, name := range []string{"a", c.lost} {
+				p := filepath.Join(root, filepath.FromSlash(name))
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(name), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			beforeOpen, beforeRead := c.hooks(t, root)
+			var buf bytes.Buffer
+			st, err := write(&buf, root, beforeOpen, beforeRead)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Vanished != 1 || st.Special != 0 || st.Files != 1 {
+				t.Errorf("vanished = %d, special = %d, files = %d, want 1, 0, 1", st.Vanished, st.Special, st.Files)
+			}
+			dst, err := extractArchive(t, buf.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(filepath.Join(dst, filepath.FromSlash(c.lost))); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("%s is in the archive: %v", c.lost, err)
 			}
 		})
 	}

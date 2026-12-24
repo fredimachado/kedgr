@@ -6,7 +6,8 @@
 # database through pg_restore and the data matches, after the object's SHA-256 was checked; a tampered object is refused and the
 # command never starts. An image app's command runs in a container of its own that Docker does not log, and one past its
 # timeout leaves no container. A volume archive helper likewise uses log driver none (caught mid-upload via a fake-S3 hold).
-# Volume backup and restore failures log safe categories with the scope of the caller.
+# Volume backup and restore failures log safe categories with the scope of the caller. A FIFO in the volume is named as a
+# skipped special file by the run and the listing, and leaves the backup's check ok.
 # `restore --into` refuses a command backup, and `config validate` refuses a backup with both `volume` and `command`, or with
 # neither. The database service runs postgres:17-alpine, which the fixture has.
 set -uo pipefail
@@ -254,6 +255,8 @@ expect_eq "its container is removed" "" "$(backup_containers)"
 # the fake reports a blocked UploadPart, then inspect the helper while the pipe is backed up.
 out=$(adm run web -- dd if=/dev/urandom of=/data/big bs=1M count=70 status=none 2>&1); code=$?
 expect_code "write a volume larger than one upload part" 0 "$code" "$out"
+out=$(adm run web -- mkfifo /data/pipe 2>&1); code=$?
+expect_code "make a FIFO in the volume" 0 "$code" "$out"
 hold_armed=
 volpid=
 release_vol_hold() {
@@ -315,6 +318,7 @@ if [ "$hold_code" = 204 ]; then
         expect_code "the volume backup finished" 0 "$code" "$(cat "$RUN/vol-data.out")"
         expect_contains "the volume backup succeeded" "$(cat "$RUN/vol-data.out")" "status: succeeded"
         expect_not_contains "the unchanged volume run reports no changed files" "$(cat "$RUN/vol-data.out")" "changed while archiving"
+        expect_contains "the run names the skipped FIFO" "$(cat "$RUN/vol-data.out")" "detail: 1 special file skipped"
         volume_key=$(sed -n 's/^key: //p' "$RUN/vol-data.out")
         listed=$(adm backup list --backup vol-data --json 2>&1); code=$?
         expect_code "list the unchanged volume backup" 0 "$code" "$listed"
@@ -323,6 +327,11 @@ if [ "$hold_code" = 204 ]; then
           pass "the unchanged volume has no changed-files count in the listing"
         else
           fail "the unchanged volume has no changed-files count in the listing" "key '$volume_key': $listed"
+        fi
+        if [ "$code" = 0 ] && [ -n "$volume_key" ] && jq -e --arg key "$volume_key"           'map(select(.key == $key)) | length == 1 and .[0].special_files == 1 and (.[0].vanished_files // 0) == 0' <<<"$listed" >/dev/null; then
+          pass "the listing counts one special file and no vanished file"
+        else
+          fail "the listing counts one special file and no vanished file" "key '$volume_key': $listed"
         fi
         expect_eq "no archive helper is left" "" "$(archive_helpers)"
       else
@@ -351,6 +360,19 @@ fi
 unblock_vol_hold || true
 wait_vol_backup || true
 trap - EXIT
+
+# The check is unknown until its first evaluation after the run.
+row=""
+for _ in $(seq 1 40); do
+  row=$(adm checks 2>&1 | grep -F 'backup:vol-data')
+  [[ -n $row && $row != *"not run yet"* ]] && break
+  sleep 3
+done
+if [[ $row =~ backup:vol-data[[:space:]]+ok[[:space:]] ]]; then
+  pass "a skipped special file leaves the backup's check ok"
+else
+  fail "a skipped special file leaves the backup's check ok" "$row"
+fi
 
 # An UploadPart refusal breaks the already-streaming archive of the large volume above.
 refuse_archive_upload() {

@@ -317,19 +317,27 @@ func TestRunUploadsTheArchiveThenItsSidecarAndRecordsTheRun(t *testing.T) {
 }
 
 func TestRunRecordsTheArchiveSummary(t *testing.T) {
+	// The summary of a helper from before vanished and special files were counted apart.
 	const changed = `{"changed":2,"skipped":8}`
 	for _, c := range []struct {
-		name, stderr, detail, count string
-		wantNotice                  bool
+		name, stderr, detail string
+		counts               [3]int // the sidecar's changed, vanished and special files
+		wantNotice           bool
 	}{
-		{"changed", changed + "\n", "2 files changed while archiving", "2", false},
-		{"singular", `{"changed":1}` + "\n", "1 file changed while archiving", "1", false},
-		{"zero", `{"changed":0}` + "\n", "", "0", false},
-		{"missing count", "{}\n", "", "0", true},
-		{"null count", `{"changed":null}` + "\n", "", "0", true},
-		{"missing", "", "", "0", true},
-		{"malformed", "private-helper-output", "", "0", true},
-		{"oversized", changed + "\n" + strings.Repeat(" ", 4096) + "private-helper-output", "", "0", true},
+		{"changed", changed + "\n", "2 files changed while archiving", [3]int{2, 0, 0}, false},
+		{"singular", `{"changed":1}` + "\n", "1 file changed while archiving", [3]int{1, 0, 0}, false},
+		{"zero", `{"changed":0,"vanished":0,"special":0}` + "\n", "", [3]int{}, false},
+		{"vanished", `{"changed":0,"vanished":1}` + "\n", "1 file vanished while archiving", [3]int{0, 1, 0}, false},
+		{"special", `{"changed":0,"special":3}` + "\n", "3 special files skipped", [3]int{0, 0, 3}, false},
+		{"all", `{"changed":2,"vanished":4,"special":1}` + "\n", "2 files changed while archiving; 4 files vanished while archiving; 1 special file skipped", [3]int{2, 4, 1}, false},
+		{"missing count", "{}\n", "", [3]int{}, true},
+		{"null count", `{"changed":null}` + "\n", "", [3]int{}, true},
+		{"negative changed", `{"changed":-1,"vanished":1}` + "\n", "", [3]int{}, true},
+		{"negative vanished", `{"changed":1,"vanished":-1}` + "\n", "", [3]int{}, true},
+		{"negative special", `{"changed":1,"special":-1}` + "\n", "", [3]int{}, true},
+		{"missing", "", "", [3]int{}, true},
+		{"malformed", "private-helper-output", "", [3]int{}, true},
+		{"oversized", changed + "\n" + strings.Repeat(" ", 4096) + "private-helper-output", "", [3]int{}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			g := newRig(t)
@@ -348,10 +356,15 @@ func TestRunRecordsTheArchiveSummary(t *testing.T) {
 				t.Errorf("archive bytes = %q", got)
 			}
 			var sidecar struct {
-				ChangedFiles json.RawMessage `json:"changed_files"`
+				Changed  *int `json:"changed_files"`
+				Vanished *int `json:"vanished_files"`
+				Special  *int `json:"special_files"`
 			}
-			if err := json.Unmarshal(g.objs.objects[sidecarKeyOf(res.Key)], &sidecar); err != nil || string(sidecar.ChangedFiles) != c.count {
-				t.Errorf("sidecar changed_files = %q, want %s (decode: %v)", sidecar.ChangedFiles, c.count, err)
+			if err := json.Unmarshal(g.objs.objects[sidecarKeyOf(res.Key)], &sidecar); err != nil || sidecar.Changed == nil || sidecar.Vanished == nil || sidecar.Special == nil {
+				t.Fatalf("sidecar counts: %+v (decode: %v)", sidecar, err)
+			}
+			if got := [3]int{*sidecar.Changed, *sidecar.Vanished, *sidecar.Special}; got != c.counts {
+				t.Errorf("sidecar counts = %v, want %v", got, c.counts)
 			}
 			if c.wantNotice {
 				var notice struct {
@@ -766,6 +779,45 @@ func TestListShowsOnlyBackupsWithASidecarNewestFirst(t *testing.T) {
 	}
 	if _, err = g.runner.List(context.Background(), g.m, "nope"); !errors.Is(err, ErrUnknownBackup) {
 		t.Fatalf("unknown filter: %v", err)
+	}
+}
+
+func TestListReadsWhatTheSidecarSaysWasLeftOut(t *testing.T) {
+	g := newRig(t)
+	g.archive("one")
+	g.docker.stderr = `{"changed":1,"vanished":2,"special":3}`
+	res := g.run("uploads")
+
+	// An earlier release wrote a sidecar without the last two counts.
+	var old map[string]any
+	if err := json.Unmarshal(g.objs.objects[sidecarKeyOf(res.Key)], &old); err != nil {
+		t.Fatal(err)
+	}
+	delete(old, "vanished_files")
+	delete(old, "special_files")
+	body, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.objs.put("demo/prod/files/uploads/uploads/20260101T000000Z-7.json", body)
+	old["finished"] = "2026-01-01T00:00:00Z"
+	delete(old, "changed_files")
+	if body, err = json.Marshal(old); err != nil {
+		t.Fatal(err)
+	}
+	g.objs.put("demo/prod/files/uploads/uploads/20250101T000000Z-6.json", body)
+
+	list, err := g.runner.List(context.Background(), g.m, "")
+	if err != nil || len(list) != 3 {
+		t.Fatalf("list: %+v %v", list, err)
+	}
+	var got [][3]int
+	for _, e := range list {
+		got = append(got, [3]int{e.ChangedFiles, e.VanishedFiles, e.SpecialFiles})
+	}
+	// The two sidecars with the same finish time sort by key, the newer run's first.
+	if want := [][3]int{{1, 2, 3}, {1, 0, 0}, {0, 0, 0}}; !slices.Equal(got, want) {
+		t.Errorf("counts = %v, want %v", got, want)
 	}
 }
 

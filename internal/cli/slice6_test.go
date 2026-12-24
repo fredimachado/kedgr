@@ -49,7 +49,7 @@ func TestCLITableColumnsAndPlainBytes(t *testing.T) {
 		{"tokens", "NAME\tSCOPE\tAGENT\tORIGIN\tCREATED\tEXPIRES\tLAST USED\n界\tadmin\tno\t\t-\t2000-01-02 (expired)\tnever\né\tadmin\tno\t\t-\tnever\tnever\n", func(o, e io.Writer) int {
 			return printTokens(o, e, []byte(`[{"name":"界","scope":"admin","expires":"2000-01-02T00:00:00Z"},{"name":"é","scope":"admin"}]`))
 		}},
-		{"backups", "BACKUP\tAPP\tVOLUME\tSIZE\tFINISHED\tSHA256\tCHANGED\tKEY\n界\tapp\tcommand\t0 B\t2026-01-01T00:00:00Z\tdigest\t\t\né\tapp\tcommand\t0 B\t2026-01-01T00:00:00Z\t\t\t\nthird\tapp\tcommand\t0 B\t2026-01-01T00:00:00Z\t\t\tlast\n", func(o, e io.Writer) int {
+		{"backups", "BACKUP\tAPP\tVOLUME\tSIZE\tFINISHED\tSHA256\tCHANGED\tSKIPPED\tKEY\n界\tapp\tcommand\t0 B\t2026-01-01T00:00:00Z\tdigest\t\t\t\né\tapp\tcommand\t0 B\t2026-01-01T00:00:00Z\t\t\t\t\nthird\tapp\tcommand\t0 B\t2026-01-01T00:00:00Z\t\t\t\tlast\n", func(o, e io.Writer) int {
 			return printBackups(o, e, []byte(`[{"backup":"界","app":"app","finished":"2026-01-01T00:00:00Z","sha256":"digest"},{"backup":"é","app":"app","finished":"2026-01-01T00:00:00Z"},{"backup":"third","app":"app","finished":"2026-01-01T00:00:00Z","key":"last"}]`), false)
 		}},
 		{"context", "demo\tlab\thttps://example.invalid\tSLICE6_MISSING\tno\tunknown\ndemo\tprod\thttps://example.invalid\t\tno\tunknown\n", func(o, e io.Writer) int { return runContextList([]string{"--config", cfg}, o, e) }},

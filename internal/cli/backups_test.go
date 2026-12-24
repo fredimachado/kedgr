@@ -16,7 +16,7 @@ import (
 const backupSum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 const backupEntries = `[
- {"key":"api/uploads/uploads/20261116T100000Z-2.tar.gz","backup":"uploads","app":"api","volume":"uploads","size":1536,"sha256":"` + backupSum + `","finished":"2026-11-16T10:00:03Z","changed_files":2},
+ {"key":"api/uploads/uploads/20261116T100000Z-2.tar.gz","backup":"uploads","app":"api","volume":"uploads","size":1536,"sha256":"` + backupSum + `","finished":"2026-11-16T10:00:03Z","changed_files":2,"vanished_files":1,"special_files":2},
  {"key":"api/uploads/uploads/20261115T100000Z-1.tar.gz","backup":"uploads","app":"api","volume":"uploads","size":12,"sha256":"` + backupSum + `","finished":"2026-11-15T10:00:01Z"}]`
 
 func TestBackupListPrintsATableOrJSON(t *testing.T) {
@@ -47,8 +47,14 @@ func TestBackupListPrintsATableOrJSON(t *testing.T) {
 	if !strings.Contains(lines[2], "12 B") {
 		t.Errorf("row: %q", lines[2])
 	}
-	if !strings.Contains(lines[0], "CHANGED") || !strings.Contains(lines[1], backupSum+"  2") || strings.Contains(lines[2], backupSum+"  0") {
-		t.Errorf("changed counts in table:\n%s", out.String())
+	if got := strings.Fields(lines[0]); strings.Join(got[6:], " ") != "CHANGED SKIPPED KEY" {
+		t.Errorf("columns: %q", lines[0])
+	}
+	if got := strings.Fields(lines[1]); len(got) != 10 || got[7] != "2" || got[8] != "3" {
+		t.Errorf("changed and skipped counts: %q", lines[1])
+	}
+	if got := strings.Fields(lines[2]); len(got) != 8 {
+		t.Errorf("a backup with nothing to report: %q", lines[2])
 	}
 	out.Reset()
 	if code := Run([]string{"backup", "list", "-e", "dev", "--config", cfg, "--backup", "uploads", "--json"}, &out, &errout); code != 0 || !strings.Contains(out.String(), `"key": "api/uploads/uploads/20261116T100000Z-2.tar.gz"`) || !strings.Contains(out.String(), `"size": 1536`) || !strings.Contains(out.String(), `"changed_files": 2`) || strings.Count(out.String(), `"changed_files"`) != 1 {
@@ -61,6 +67,33 @@ func TestBackupListPrintsATableOrJSON(t *testing.T) {
 	out.Reset()
 	if code := Run([]string{"backup", "list", "-e", "dev", "--config", cfg}, &out, &errout); code != 0 || strings.TrimSpace(out.String()) != "no backups" {
 		t.Fatalf("empty: %d %q", code, out.String())
+	}
+}
+
+func TestBackupListPaintsSkippedAsAWarningOnlyForVanishedFiles(t *testing.T) {
+	oldWidth, oldVT := progressWidth, progressVT
+	t.Cleanup(func() { progressWidth, progressVT = oldWidth, oldVT })
+	progressWidth = func(io.Writer) (int, error) { return 200, nil }
+	progressVT = func(io.Writer, string) bool { return true }
+	t.Setenv("NO_COLOR", "")
+	warning := cliStyle{color: true}.paint(toneWarning, "7")
+	for _, c := range []struct {
+		name, counts string
+		painted      bool
+	}{
+		{"vanished", `"vanished_files":7`, true},
+		{"vanished and special", `"vanished_files":1,"special_files":6`, true},
+		{"special only", `"special_files":7`, false},
+	} {
+		var out, errout bytes.Buffer
+		body := `[{"key":"k","backup":"uploads","app":"api","volume":"uploads","finished":"2026-11-16T10:00:03Z",` + c.counts + `}]`
+		if code := printBackups(&out, &errout, []byte(body), false); code != 0 {
+			t.Fatalf("%s: exit %d: %s", c.name, code, errout.String())
+		}
+		_, row, _ := strings.Cut(out.String(), "\n")
+		if got := strings.Contains(row, warning); got != c.painted || !strings.Contains(row, "7") {
+			t.Errorf("%s: painted = %v, want %v: %q", c.name, got, c.painted, row)
+		}
 	}
 }
 
