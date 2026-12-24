@@ -1,5 +1,6 @@
 #!/bin/bash
 # A change whose answer is lost is sent again with the same request id, and kedgr follow finds the operation it admitted.
+# kedgr follow also joins, by operation id, a deploy whose watch Ctrl-C ended.
 # A loopback proxy forwards every request to the agent and, while its drop counter is above 0, reads the agent's answer to a
 # non-dry admission and closes the connection without relaying it: the agent admitted the change, and the CLI never hears so.
 set -uo pipefail
@@ -348,4 +349,97 @@ expect_contains 'E: follow guidance' "$log" "$GUIDANCE"
 out=$("$BIN" follow "$id" -e "$DEST" --config "$RUN/admin.json" --json 2>"$RUN/92-stderr"); code=$?
 expect_code 'E: follow the request id' 0 "$code" "$out$(cat "$RUN/92-stderr")"
 followed E "$RUN/state2/state.db" "$DEST" "$out"
+
+# Case F: Ctrl-C ends the watch of a running deploy, and a second process with a read token follows it by its operation id to
+# the end. The pre_deploy command holds the deploy until the scenario writes to its FIFO; whichever side comes first makes it.
+read_token=$(api_token follow-read --scope read) || { fail 'F: create a read token' 'token create failed'; finish; }
+case $read_token in
+  bty."$PROJECT"."$ENVN".*) export KEDGR_FOLLOWREAD_TOKEN=$read_token ;;
+  *) fail 'F: create a read token' 'no token in the answer'; finish ;;
+esac
+drops a 0
+jq --arg project "$PROJECT" --arg env "$ENVN" --arg url "http://127.0.0.1:$port" \
+  '.projects[$project].environments[$env] = {url: $url, token_env: "KEDGR_FOLLOWREAD_TOKEN"}' "$RUN/admin.json" > "$RUN/92-follow.json" ||
+  { fail 'F: write the follower config' 'jq failed'; finish; }
+{ base_manifest; cat <<'YML'
+    hooks:
+      pre_deploy:
+        - run: ["sh", "-c", "mkfifo /tmp/go 2>/dev/null; read -r go < /tmp/go"]
+YML
+} | write_manifest
+before=$(ops "$STATE" "$ENVN")
+record_deploy "$PROJECT" "$ENVN" web --version v1 --manifest-dir "$MAN" || { fail 'F: journal deploy names' 'record_deploy failed'; finish; }
+python3 - "$BIN" "$PROJECT" "$ENVN" "$RUN/admin.json" "$RUN/92-follow.json" "$MAN" "$DOCKER_BIN" "$SOCK" "$E2E_ROOT/docker-config" "$RUN/92-follow.id" <<'PY'
+import os, re, shlex, signal, subprocess, sys, threading, time
+binary, project, env, admin, reader, manifest, docker, sock, docker_config, id_file = sys.argv[1:]
+watchdog = 300
+docker_env = {**os.environ, 'DOCKER_CONFIG': docker_config}
+daemon = [docker, '--host', 'unix://' + sock]
+children = []
+
+def start(args, **kwargs):
+    child = subprocess.Popen(args, stdout=subprocess.PIPE, text=True, **kwargs)
+    children.append(child)
+    return child
+
+def read_until(child, wanted, what):
+    # A failure-only bound: killing the child ends the read.
+    timer = threading.Timer(watchdog, child.kill)
+    timer.start()
+    seen = ''
+    try:
+        for line in child.stdout:
+            seen += line
+            if wanted(line.strip()): return seen
+    finally:
+        timer.cancel()
+    raise AssertionError(f'{what}: the process ended after printing {seen!r}')
+
+def release(hook):
+    subprocess.run([*daemon, 'exec', hook, 'sh', '-c', 'mkfifo /tmp/go 2>/dev/null; echo go > /tmp/go'],
+                   env=docker_env, check=True, timeout=watchdog)
+
+hook, released = '', False
+try:
+    events = start([*daemon, 'events', '--since', str(int(time.time()) - 1), '--filter', 'event=start',
+                    '--filter', f'label=kedgr.environment={env}', '--filter', f'label=kedgr.project={project}',
+                    '--filter', 'label=kedgr.oneoff=pre_hook', '--format', '{{.ID}}'], env=docker_env)
+    first = start([binary, 'deploy', '-e', env, '--config', admin, 'web', '--version', 'v1', '--manifest-dir', manifest],
+                  stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    hook = read_until(events, bool, 'the pre_deploy container').strip()
+    # The watcher prints the operation's first event once it follows.
+    read_until(first, lambda line: line == 'accepted', 'the first watcher')
+    first.send_signal(signal.SIGINT)
+    _, errors = first.communicate(timeout=watchdog)
+    assert first.returncode == 130, f'the interrupted deploy exited {first.returncode}: {errors}'
+    found = re.search(r'^watch interrupted; operation ([0-9a-f]{32}) may continue$', errors, re.M)
+    assert found, f'no operation id in: {errors}'
+    operation = found[1]
+    hint = f'follow: kedgr follow {operation} -e {env} --project {project} --config {shlex.quote(admin)}'
+    assert hint in errors.splitlines(), f'no line {hint!r} in: {errors}'
+    follower = start([binary, 'follow', operation, '-e', env, '--config', reader], stderr=subprocess.PIPE)
+    head = read_until(follower, lambda line: line == 'accepted', 'the follower')
+    assert follower.poll() is None, 'the follower ended while the deploy was held'
+    release(hook)
+    released = True
+    out, errors = follower.communicate(timeout=watchdog)
+    out = head + out
+    assert follower.returncode == 0, f'the follower exited {follower.returncode}: {out}{errors}'
+    assert f'id: {operation}' in out and 'state: succeeded' in out, f'the follower printed: {out}'
+    with open(id_file, 'w') as f: f.write(operation)
+finally:
+    try:
+        # A deploy still held would keep the environment's lock.
+        if hook and not released: release(hook)
+    finally:
+        for child in children:
+            if child.poll() is None: child.kill()
+            child.wait()
+PY
+code=$?
+expect_code 'F: a read token follows the interrupted deploy to success' 0 "$code"
+expect_eq 'F: one operation in all' "$((before + 1))" "$(ops "$STATE" "$ENVN")"
+expect_eq 'F: the followed operation succeeded' succeeded \
+  "$(query "$STATE" 'SELECT state FROM operations WHERE environment=? AND id=?' "$ENVN" "$(cat "$RUN/92-follow.id" 2>/dev/null)")"
+expect_eq 'F: follow sends no POST' 0 "$(grep -c . "$RUN/92-a.posts")"
 finish

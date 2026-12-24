@@ -65,7 +65,7 @@ var commandSummaries = map[string]string{
 	"wait":          "Wait for an app to become healthy",
 	"history":       "Show an app's releases and failed deploys",
 	"diagnostics":   "Show evidence of a failed operation",
-	"follow":        "Follow an admitted operation by request ID",
+	"follow":        "Follow an admitted operation",
 	"audit":         "Show recent changes and their outcomes",
 	"lock":          "Inspect or manage the deploy lock",
 	"recovery":      "Resolve an operation stuck in recovery",

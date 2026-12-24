@@ -17,6 +17,7 @@ type watchRender struct {
 	cmd, env, project, config, id      string
 	redact                             []string
 	asJSON, interactive, terminalShown bool
+	noOutput                           bool
 	finals, started, ready             map[string]bool
 	checks                             []json.RawMessage
 }
@@ -144,7 +145,8 @@ func (w *watchRender) finish(state string, data []byte, output *watchOutput) int
 		doc = safeJSONValue(doc, w.redact...)
 	}
 	data, _ = json.Marshal(doc) //nolint:errcheck // Redaction preserves the JSON types decoded from the validated status.
-	if output == nil && watchHasOutput(w.cmd) {
+	// An exec or run whose output could not be had has failed; one whose output was left alone ends as its state says.
+	if output == nil && watchHasOutput(w.cmd) && !w.noOutput {
 		w.printResult(data)
 		return 1
 	}

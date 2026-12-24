@@ -429,7 +429,7 @@ func changeHelpUsage(command string) string {
 	case "diagnostics", "cancel", "recovery resolve":
 		args = " OPERATION_ID"
 	case "follow":
-		args = " REQUEST_ID"
+		args = " OPERATION_ID|REQUEST_ID"
 	case "approve", "reject":
 		args = " ID"
 	case "job run", "job logs", "job cancel", "backup run", "token create", "token revoke", "secret set", "secret generate", "secret delete", "secret rm":

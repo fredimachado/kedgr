@@ -16,6 +16,8 @@ const exitOutcomeUnknown = 4
 type operationWatchOptions struct {
 	config      string
 	extraTokens []string
+	// noOutput never asks for the output of an exec or run, which needs the admin scope.
+	noOutput bool
 }
 
 func watchLabel(cmd string) string {
@@ -35,9 +37,10 @@ func watchHasOutput(cmd string) bool {
 
 func watchOperation(ctx context.Context, c *http.Client, target *agentclient.Target, id string, out, errout io.Writer, asJSON bool, cmd string, options ...operationWatchOptions) int {
 	var config string
+	var noOutput bool
 	redact := []string{target.Token}
 	for _, opt := range options {
-		config = opt.config
+		config, noOutput = opt.config, opt.noOutput
 		redact = append(redact, opt.extraTokens...)
 	}
 	interactive := !asJSON && stderrTerminal(out)
@@ -49,7 +52,7 @@ func watchOperation(ctx context.Context, c *http.Client, target *agentclient.Tar
 	render := watchRender{
 		out: out, errout: errout, progress: progress,
 		cmd: cmd, env: target.Env, project: target.Project, config: config, id: id,
-		redact: redact, asJSON: asJSON, interactive: interactive,
+		redact: redact, asJSON: asJSON, interactive: interactive, noOutput: noOutput,
 		finals: make(map[string]bool), started: make(map[string]bool), ready: make(map[string]bool),
 	}
 	interrupted := func() int {
@@ -101,7 +104,11 @@ func watchOperation(ctx context.Context, c *http.Client, target *agentclient.Tar
 			}
 			progress.Close()
 			var output *watchOutput
-			if watchHasOutput(cmd) {
+			switch {
+			case !watchHasOutput(cmd):
+			case noOutput:
+				fmt.Fprintln(errout, "output not shown: following by operation ID does not fetch a command's output")
+			default:
 				var err error
 				output, err = reader.output(ctx, state)
 				if err != nil {

@@ -171,6 +171,7 @@ func TestWatchOperationTerminationStatus(t *testing.T) {
 		cases = append(cases, testCase{"HUP", commandSignal{syscall.SIGHUP}, 129, false})
 	}
 	const wantHints = "watch interrupted; operation op may continue\n" +
+		"follow: kedgr follow op -e dev --project demo --config 'selected config.json'\n" +
 		"inspect: kedgr diagnostics op -e dev --project demo --config 'selected config.json'\n" +
 		"cancel: kedgr cancel op -e dev --project demo --config 'selected config.json'\n"
 	for _, tc := range cases {
@@ -635,6 +636,7 @@ func TestDeployOperationRedactsBothTokensInStreamError(t *testing.T) {
 	var out, errs bytes.Buffer
 	code := watchOperation(context.Background(), server.Client(), watchTestTarget(base, "dest-secret", "/v1/"), "op-real", &out, &errs, false, "deploy", operationWatchOptions{extraTokens: []string{"source-secret"}})
 	want := "agent returned HTTP 404: [redacted] [redacted]\nwatch lost; operation op-real may continue\n" +
+		"follow: kedgr follow op-real -e dev --project demo\n" +
 		"inspect: kedgr diagnostics op-real -e dev --project demo\ncancel: kedgr cancel op-real -e dev --project demo\n"
 	if code != 4 || errs.String() != want || out.Len() != 0 {
 		t.Fatalf("exit=%d out=%q err=%q", code, out.String(), errs.String())
@@ -685,7 +687,7 @@ func TestDeployInterruptIncludesExplicitConfig(t *testing.T) {
 			base, _ := url.Parse("http://agent.invalid")
 			var out, errs bytes.Buffer
 			got := sendCommand(ctx, client, base, "/v1/", "token", "POST", "deploys", nil, commandFlags{config: tc.config, env: "dev", project: "demo"}, "deploy", &out, &errs)
-			wantCount := 2
+			wantCount := 3
 			if tc.config == "" {
 				wantCount = 0
 			}
@@ -728,7 +730,7 @@ func TestApproveInterruptIncludesConfig(t *testing.T) {
 	base, _ := url.Parse("http://agent.invalid")
 	var out, errs bytes.Buffer
 	got := runApprove(ctx, call, client, commandFlags{pos: []string{"ap1"}, config: "/tmp/private config.json", env: "dev", project: "demo"}, base, "/v1/", "token", &out, &errs)
-	if got != 130 || strings.Count(errs.String(), `--config '/tmp/private config.json'`) != 2 {
+	if got != 130 || strings.Count(errs.String(), `--config '/tmp/private config.json'`) != 3 {
 		t.Fatalf("exit=%d diagnostic=%q", got, errs.String())
 	}
 }
@@ -829,10 +831,10 @@ func TestDeployInterruptQuotesOperationID(t *testing.T) {
 		t.Fatalf("exit=%d requests=%q", got, requests)
 	}
 	lines := strings.Split(errs.String(), "\n")
-	if len(lines) < 3 || !strings.Contains(lines[0], "operation "+id+" may continue") {
+	if len(lines) < 4 || !strings.Contains(lines[0], "operation "+id+" may continue") {
 		t.Fatalf("diagnostic %q", errs.String())
 	}
-	for _, prefix := range []struct{ line, command string }{{lines[1], "inspect: kedgr diagnostics "}, {lines[2], "cancel: kedgr cancel "}} {
+	for _, prefix := range []struct{ line, command string }{{lines[1], "follow: kedgr follow "}, {lines[2], "inspect: kedgr diagnostics "}, {lines[3], "cancel: kedgr cancel "}} {
 		if !strings.HasPrefix(prefix.line, prefix.command) {
 			t.Fatalf("command %q", prefix.line)
 		}

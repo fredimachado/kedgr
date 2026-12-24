@@ -2040,7 +2040,7 @@ started: 2026-11-16T10:21:07Z
 state: succeeded
 ```
 
-`--json` prints the recorded result as one object. Exit `0` means `succeeded`. A recorded `failed`, `rolled_back`, `recovery_required`, or `interrupted` state exits `1`. If the CLI loses the watch before it learns the result, it exits `4`. A local Ctrl-C exits `130`. For exit `4` or an interrupted watch, the CLI gives the operation ID and scoped `diagnostics` and `cancel` commands because the deploy may continue. A rollback script must check the exit code explicitly and confirm the recorded result before rolling back. Shell `||` runs for every nonzero exit, including `4` and `130`.
+`--json` prints the recorded result as one object. Exit `0` means `succeeded`. A recorded `failed`, `rolled_back`, `recovery_required`, or `interrupted` state exits `1`. If the CLI loses the watch before it learns the result, it exits `4`. A local Ctrl-C exits `130`. For exit `4` or an interrupted watch, the CLI gives the operation ID and scoped `follow`, `diagnostics` and `cancel` commands because the deploy may continue. `kedgr follow <operation id> -e <env>` watches it to its end from any terminal, with a token of `read` scope or more, and exits `0` for `succeeded` and `1` for any other final state. It admits nothing, and it never shows the output of an `exec` or `run`. A rollback script must check the exit code explicitly and confirm the recorded result before rolling back. Shell `||` runs for every nonzero exit, including `4` and `130`.
 
 #### What a Compose deploy does
 
@@ -5104,7 +5104,7 @@ Every one of these also reads `-e` and `--config`. All accept `--json` except `s
 | `restart <app>` | deploy | `--dry-run`, `--lock-wait <duration>`, `--request-id`, `--role` | Restart an app's tasks or containers. |
 | `scale <app>` | deploy | `--dry-run`, `--lock-wait <duration>`, `--request-id`, `--role`, `--replicas` (required) | Change the replica count of an image app. `--manifest-dir` is used for project selection when `--project` is omitted. |
 | `diagnostics <operation id>` | deploy | none | The reason and any evidence of a failed operation. |
-| `follow <request id>` | deploy | none | Find the operation this token admitted under a request id and follow it to its end, as the command that sent it would have. It admits nothing again. |
+| `follow <operation id\|request id>` | read by operation id, deploy by request id | none | Follow an operation to its end. By operation id, any operation of the environment, without the output of an `exec` or `run`. By request id, the operation this token admitted under it, as the command that sent it would have. It admits nothing. |
 | `lock acquire` | deploy | `--dry-run`, `-m`/`--message` (required) | Freeze deploys. |
 | `lock release` | deploy | `--dry-run` | Let deploys run again. It refuses `-m`. It ends a manual lock; with an `admin` token it also ends an idle run lock. |
 | `ingress apply` | deploy | `--dry-run`, `--lock-wait <duration>`, `--request-id`, `--manifest-dir`, `--commit`, `--replace-existing` | Create or repair the tunnel and connector, and sync routes and DNS. |

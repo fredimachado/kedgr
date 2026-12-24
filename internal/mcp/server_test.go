@@ -774,6 +774,7 @@ func TestExecuteReportsUnknownOutcome(t *testing.T) {
 					t.Fatalf("admissions=%d reads=%d elapsed=%v", *admissions, reads, time.Since(start))
 				}
 				for _, line := range []string{tc.message, "watch lost; operation op2 may continue",
+					"follow: kedgr follow op2 -e dev --project demo --config 'private config.json'",
 					"inspect: kedgr diagnostics op2 -e dev --project demo --config 'private config.json'",
 					"cancel: kedgr cancel op2 -e dev --project demo --config 'private config.json'"} {
 					if !strings.Contains(out, line) {

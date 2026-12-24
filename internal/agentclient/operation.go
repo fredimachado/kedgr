@@ -138,5 +138,6 @@ func OperationWatchHint(reason, id, env, project, config string) string {
 		suffix += " --config " + operationHintArg(config, true)
 	}
 	argID := operationHintArg(id, false)
-	return fmt.Sprintf("watch %s; operation %s may continue\ninspect: kedgr diagnostics %s%s\ncancel: kedgr cancel %s%s\n", reason, id, argID, suffix, argID, suffix)
+	return fmt.Sprintf("watch %s; operation %s may continue\nfollow: kedgr follow %s%s\ninspect: kedgr diagnostics %s%s\ncancel: kedgr cancel %s%s\n",
+		reason, id, argID, suffix, argID, suffix, argID, suffix)
 }
