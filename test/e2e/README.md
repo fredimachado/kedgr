@@ -15,7 +15,8 @@ From inside WSL:
     bash /mnt/d/code/berthy/test/e2e/run.sh 00-smoke
 
 CI runs the smoke scenarios in `smoke.txt` in two shards for relevant changes on ready (non-draft) pull requests and
-on every push to `main`. The full suite runs in seven shards nightly at 03:00 UTC on `main` and before a release.
+on every push to `main`. A pull request also runs the scenarios it adds or changes with them, or the full suite when
+it changes more than six. The full suite runs in seven shards nightly at 03:00 UTC on `main` and before a release.
 Add the `full-e2e` label to a ready pull request to run the full suite, even for changes outside the usual e2e paths.
 Dispatch `ci.yml` with scope `full` (the default) or `smoke` for an on-demand run. Nightly and dispatched runs run every CI job.
 See the [release procedure](../../docs/releasing.md#verify-and-tag) for the checks on dry runs and tags.

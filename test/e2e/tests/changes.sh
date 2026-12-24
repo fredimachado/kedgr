@@ -44,4 +44,53 @@ diff_command=$(tr -d '\r' < "$DIR/../../.github/workflows/ci.yml" | sed -n 's/^[
 [ -n "$diff_command" ] || { echo 'Workflow diff command not found' >&2; exit 1; }
 paths=$(cd "$repo" && BASE=$base HEAD=$head bash -c "$diff_command")
 check 'go=true e2e=false harness=false actions=false' "$paths"
+
+# A pull request also runs the scenarios it adds or changes.
+fixture=$(mktemp -d)
+trap 'rm -rf "$repo" "$fixture"' EXIT
+mkdir "$fixture/scenarios"
+cp "$DIR/changed-scenarios.sh" "$fixture/changed-scenarios.sh"
+touch "$fixture/scenarios/"{1-a,2b-b,3-c,4-d,5-e,6-f,7-g}.sh
+changed() { printf 'test/e2e/scenarios/%s.sh\n' "$@"; }
+selects() {
+  local scope=$1 paths=$2 expected actual
+  expected=$(printf 'scope=%s\nscenarios=%s' "$3" "$4")
+  actual=$(printf '%s\n' "$paths" | bash "$fixture/changed-scenarios.sh" "$scope")
+  if [ "$actual" != "$expected" ]; then
+    printf 'for %s scope and %s: expected %s, got %s\n' "$scope" "$paths" "$expected" "$actual" >&2
+    exit 1
+  fi
+}
+selects smoke $'README.md\ntest/e2e/lib.sh\ntest/e2e/scenarios/48-progress.py' smoke ''
+selects smoke '' smoke ''
+selects smoke "$(printf 'internal/x.go\n'; changed 2b-b)" smoke 2b-b
+# 9-gone has no file, as a deleted or renamed scenario does not, and does not count towards the six.
+selects smoke "$(changed 9-gone)" smoke ''
+selects smoke "$(changed 1-a 2b-b 3-c 4-d 5-e 6-f 9-gone)" smoke '1-a 2b-b 3-c 4-d 5-e 6-f'
+selects smoke "$(changed 1-a 2b-b 3-c 4-d 5-e 6-f 7-g)" full ''
+selects full "$(changed 1-a)" full ''
+
+# Names come from the pull request and reach a shell, so any other shape fails the job.
+refuses() {
+  if actual=$(printf '%s\n' "$1" | bash "$fixture/changed-scenarios.sh" smoke 2> "$fixture/error") ||
+    [ -n "$actual" ] || ! grep -Fq 'invalid scenario name' "$fixture/error"; then
+    printf 'for %s: expected a refusal, got %s\n' "$1" "$actual" >&2
+    cat "$fixture/error" >&2
+    exit 1
+  fi
+}
+# shellcheck disable=SC2016 # The names are literal text.
+for name in 1-A a-b 1_a '1-a b' '1-a;id' '1-$(id)'; do
+  touch "$fixture/scenarios/$name.sh"
+  refuses "$(changed 2b-b "$name")"
+done
+# git quotes a path that holds unusual bytes.
+refuses '"test/e2e/scenarios/1-\303\251.sh"'
+
+# The name rule accepts every scenario in the repository.
+for file in "$DIR"/scenarios/*.sh; do basename "$file" .sh; done > "$fixture/names"
+mapfile -t names < "$fixture/names"
+all=$(changed "${names[@]}" | bash "$DIR/changed-scenarios.sh" smoke)
+[ "$all" = $'scope=full\nscenarios=' ] || { echo "Unexpected selection for every scenario: $all" >&2; exit 1; }
+
 echo 'Change classification passed.'

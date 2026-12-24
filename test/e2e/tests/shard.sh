@@ -42,4 +42,23 @@ for invalid in '' $'a\na\n' $'unknown\n'; do
   fi
 done
 
+printf 'b\n' > "$fixture/smoke.txt"
+# Named scenarios join the smoke list, one already in it counts once, and the shards balance them with the rest.
+test "$(bash "$fixture/shard.sh" 1 2 smoke a b)" = a
+test "$(bash "$fixture/shard.sh" 2 2 smoke a b)" = b
+test "$(bash "$fixture/shard.sh" 1 1 smoke c c)" = "$(printf 'b\nc')"
+refuse() {
+  local status=$1 message=$2
+  shift 2
+  local actual_status=0
+  bash "$fixture/shard.sh" "$@" > "$actual" 2> "$fixture/error" || actual_status=$?
+  if [ "$actual_status" != "$status" ] || [ -s "$actual" ] || ! grep -Fq "$message" "$fixture/error"; then
+    echo "shard.sh $*: expected status $status and '$message', got status $actual_status" >&2
+    cat "$actual" "$fixture/error" >&2
+    exit 1
+  fi
+}
+refuse 1 'unknown scenario names: z' 1 2 smoke a z
+refuse 2 'usage:' 1 2 full a
+
 echo 'Every scenario appears in exactly one shard for counts 1 through 8.'
