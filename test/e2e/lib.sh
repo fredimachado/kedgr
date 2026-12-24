@@ -279,15 +279,17 @@ stop_proc() {
 }
 
 # free_listen ADDR WHAT: fails when something listens on ADDR, naming the process when it is readable. A process left
-# from an earlier run answers like a new one, so waiting for an answer cannot tell them apart.
+# from an earlier run answers like a new one, so waiting for an answer cannot tell them apart. Only the pid and the
+# executable are printed: the arguments of another process may hold a secret, and CI logs are public.
 free_listen() {
-  local listing by='a process this user cannot read'
+  local listing pid by='a process this user cannot read'
   listing=$(ss -Hltnp "sport = :${1##*:}") || { echo "$2: cannot list the listeners to check $1" >&2; return 1; }
   # A wildcard listener holds the port on every address.
   listing=$(awk -v a="$1" -v p="${1##*:}" '$4 == a || $4 == "0.0.0.0:" p || $4 == "*:" p || $4 == "[::]:" p' <<<"$listing")
   [ -n "$listing" ] || return 0
   if [[ $listing =~ pid=([0-9]+) ]]; then
-    by="pid ${BASH_REMATCH[1]} ($(tr '\0' ' ' 2>/dev/null < "/proc/${BASH_REMATCH[1]}/cmdline"))"
+    pid=${BASH_REMATCH[1]}
+    by="pid $pid ($(readlink "/proc/$pid/exe" 2>/dev/null || cat "/proc/$pid/comm" 2>/dev/null))"
   fi
   echo "$2: $1 is already in use by $by" >&2
   return 1
@@ -301,7 +303,9 @@ spawn() {
   shift 2
   case "${2:-} ${3:-}" in
     '-listen '*) addr=$3 ;;
-    'agent --config') addr=$(jq -r '.listen // empty' "$4" 2>/dev/null) ;;
+    'agent --config')
+      addr=$(jq -r '.listen // empty' "$4") && [ -n "$addr" ] ||
+        { echo "${1##*/}: cannot read listen from $4" >&2; return 1; } ;;
   esac
   [ -z "$addr" ] || free_listen "$addr" "${1##*/}" || return 1
   setsid sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$pidfile" "$@" >>"$logfile" 2>&1 </dev/null &

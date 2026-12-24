@@ -44,20 +44,18 @@ PY
 # On SIGTERM its command line empties at once, while another thread still holds the socket, as in a process that is exiting.
 cat >"$tmp/linger" <<'PY'
 #!/usr/bin/python3
-import ctypes, os, signal, socket, threading, time
+import ctypes, os, signal, socket, sys, threading
 
 listener = socket.create_server(("127.0.0.1", 0))
-leaving = threading.Event()
 
 
 def linger():
-    leaving.wait()
-    time.sleep(1)
+    with open(sys.argv[1]) as release:
+        release.readline()
     os._exit(0)
 
 
 def leave(*_):
-    leaving.set()
     ctypes.CDLL(None).pthread_exit(None)
 
 
@@ -80,7 +78,11 @@ listen_as() {
   read -r port <&"$out" || die "$1 did not listen"
   exec {out}<&-
 }
-listening() { [ -n "$(ss -Hltn "sport = :$1")" ]; }
+# unheld PORT: the listeners were listed and none is on PORT.
+unheld() {
+  local listing
+  listing=$(ss -Hltn "sport = :$1") && [ -z "$listing" ]
+}
 # free_port: sets port to one that was just listened on and is free again.
 free_port() {
   listen_as "$S3_BIN" -listen 127.0.0.1:0
@@ -91,12 +93,13 @@ free_port() {
 # nothing and leaves that process serving.
 held() {
   local what=$1 variable=$2 start=$3 host=$4 output
-  listen_as "$S3_BIN" -listen "$host:0"
+  listen_as "$S3_BIN" -listen "$host:0" --token=FAKE_CANARY
   declare -g "$variable=127.0.0.1:$port"
   printf '{"listen":"127.0.0.1:%s"}\n' "$port" >"$RUN/agent.json"
   if output=$("$start" 2>&1); then die "$start started on a port that $host holds"; fi
-  grep -Fq "$what: 127.0.0.1:$port is already in use by pid $pid (/usr/bin/python3 $S3_BIN -listen $host:0" <<<"$output" ||
+  grep -Fxq "$what: 127.0.0.1:$port is already in use by pid $pid ($(readlink "/proc/$pid/exe"))" <<<"$output" ||
     die "$start said: $output"
+  [[ $output != *FAKE_CANARY* ]] || die "$start printed an argument of the holder: $output"
   [ ! -e "$RUN/s3.pid" ] && [ ! -e "$RUN/agent.pid" ] || die "$start recorded a process it did not start"
   curl_local -f -o /dev/null "http://127.0.0.1:$port/" || die "$start stopped the process that holds the port"
   kill "$pid" && wait "$pid" 2>/dev/null
@@ -106,6 +109,17 @@ held fakes3 S3_LISTEN start_s3 127.0.0.1
 held fakes3 S3_LISTEN start_s3 0.0.0.0
 held kedgr AGENT_LISTEN start_agent 127.0.0.1
 
+listen_as "$S3_BIN" -listen 127.0.0.1:0
+AGENT_LISTEN=127.0.0.1:$port
+for config in '{}' '{"listen":""}' 'not json' ''; do
+  printf '%s' "$config" >"$RUN/agent.json"
+  if output=$(start_agent 2>&1); then die "start_agent started with the configuration '$config'"; fi
+  grep -Fxq "kedgr: cannot read listen from $RUN/agent.json" <<<"$output" || die "start_agent said: $output"
+  [ ! -e "$RUN/agent.pid" ] || die 'start_agent recorded a process it did not start'
+done
+kill "$pid" && wait "$pid" 2>/dev/null
+echo 'PASS start_agent refuses a configuration with no readable listen address'
+
 # A free port starts, and starts again after a stop: a closed connection is not a listener.
 free_port
 # shellcheck disable=SC2034 # start_s3 reads it
@@ -113,14 +127,28 @@ S3_LISTEN=127.0.0.1:$port
 for round in first second; do
   start_s3 || die "the $round start on a free port failed"
   stop_s3 || die "the $round stop failed"
-  ! listening "$port" || die "the port is still held after the $round stop"
+  unheld "$port" || die "the port is still held after the $round stop"
 done
 echo 'PASS a free port starts and restarts'
 
-listen_as "$tmp/linger"
+mkfifo "$tmp/release" || die 'cannot make the release FIFO'
+exec {release}<>"$tmp/release"
+listen_as "$tmp/linger" "$tmp/release"
 printf '%s\n' "$pid" >"$RUN/linger.pid"
+# stop_proc sleeps between its checks. The process is released at the second sleep that finds its command line already
+# empty, which a stop that trusts the command line never reaches.
+empty=0
+# shellcheck disable=SC2329 # await_end calls it
+sleep() {
+  if [ -z "$(tr -d '\0' <"/proc/$pid/cmdline")" ]; then
+    empty=$((empty + 1))
+    [ "$empty" -ne 2 ] || echo >&"$release"
+  fi
+  command sleep "$@"
+}
 stop_proc "$RUN/linger.pid" "$tmp/linger" || die 'stop_proc failed'
-! listening "$port" || die 'stop_proc returned while the process still listened'
+unset -f sleep
+unheld "$port" || die 'stop_proc returned while the process still listened'
 echo 'PASS stop_proc returns once the process has ended'
 
 # A scenario may run another build as the fixture's agent.
@@ -129,5 +157,5 @@ AGENT_LISTEN=127.0.0.1:$port
 printf '{"listen":"%s"}\n' "$AGENT_LISTEN" >"$RUN/agent.json"
 BIN=$tmp/other/agent start_agent || die 'the other build did not start'
 stop_agent || die 'stop_agent failed'
-! listening "$port" || die 'stop_agent left the other build running'
+unheld "$port" || die 'stop_agent left the other build running'
 echo 'PASS stop_agent stops an agent of another build'

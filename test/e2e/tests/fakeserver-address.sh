@@ -74,13 +74,17 @@ check_stopped_address() (
     case "$1 $2" in
       'network inspect') printf '172.31.250.10/24 ' ;;
       'ps -aq') [[ "$*" != *"--filter network=$NETWORK" ]] || printf 'up-id\nstopped-id\n' ;;
+      'ps -q') [[ "$*" != *"--filter network=$NETWORK" ]] || printf 'up-id\n' ;;
       'container inspect')
-        # As in Docker, a stopped container has a configured address and no current one.
-        if [[ "$*" == *.IPAMConfig*.IPv4Address* ]]; then
-          printf '172.31.250.10\n172.31.250.11\n'
-        else
-          printf '172.31.250.10\n\n'
-        fi
+        local id
+        for id in "${@:5}"; do
+          case $id in
+            up-id) printf '172.31.250.10\n' ;;
+            # As in Docker, a stopped container has a configured address and no current one.
+            stopped-id) if [[ $4 == *.IPAMConfig*.IPv4Address* ]]; then printf '172.31.250.11\n'; else printf '\n'; fi ;;
+            *) return 1 ;;
+          esac
+        done
         ;;
       *) printf 'unexpected Docker call: %s\n' "$*" >&2; return 99 ;;
     esac
