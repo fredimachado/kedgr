@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -72,31 +71,8 @@ func lockOwner(path string) (*os.File, error) {
 	return f, nil
 }
 
-func prepareDatabase(dir string) (bool, error) {
-	for _, name := range []string{"state.db-wal", "state.db-shm", "state.db-journal"} {
-		if err := checkPrivateFile(filepath.Join(dir, name), true); err != nil {
-			return false, err
-		}
-	}
-	path := filepath.Join(dir, "state.db")
-	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
-	if err == nil {
-		unix.Close(fd) //nolint:errcheck // Exclusive creation determines freshness; the empty file has no writes to flush.
-		return true, nil
-	}
-	if !errors.Is(err, unix.EEXIST) {
-		return false, err
-	}
-	if err = checkPrivateFile(path, false); err != nil {
-		return false, err
-	}
-	return false, nil
-}
-func checkPrivateFile(path string, optional bool) error {
+func checkPrivateFile(path string) error {
 	info, err := os.Lstat(path)
-	if optional && os.IsNotExist(err) {
-		return nil
-	}
 	if err != nil {
 		return err
 	}

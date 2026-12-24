@@ -5575,7 +5575,7 @@ See [step 12](#step-12-the-terminal-ui).
 | `/usr/local/bin/kedgr` | The binary. |
 | `/etc/kedgr/agent.json` | The agent's configuration. Owner `kedgr:kedgr`, mode `0600`. `/etc/kedgr` is `root:kedgr`, mode `0750`. |
 | `/etc/systemd/system/kedgr.service` | The service. It runs `kedgr agent --config /etc/kedgr/agent.json` as the `kedgr` user in the `docker` group, with `StateDirectoryMode=0700`. |
-| `/var/lib/kedgr/environments/<project>/<environment>/state/` | One hosted environment's state: `state.db` (SQLite), and `compose/<app>/` with each Compose app's stored files and `.env`. |
+| `/var/lib/kedgr/environments/<project>/<environment>/state/` | One hosted environment's state: `state.db` (SQLite), and `compose/<app>/` with each Compose app's stored files and `.env`. `state.db.creating` exists only while the agent's first start builds the database; the next start replaces one that an interrupted start left. The agent does not start with a new database when `state.db` is missing but `state.db-wal`, `state.db-shm` or `state.db-journal` is there. |
 | `state.db.prev`, `state.db-wal.prev`, and `state.db.prev.manifest` in each previous state directory | Setup keeps one generation of the database and its WAL when present, along with a manifest of what existed. Owner `kedgr`, mode `0600`. The copies can hold encrypted secrets. |
 | `/var/lib/kedgr/environments/<project>/<environment>/key` | That environment's encryption key. `kedgr:kedgr`, mode `0600`. Never uploaded. |
 | `/var/lib/kedgr/environments/<project>/<environment>/key.prev` | The key from before the last rotation, kept until the next state snapshot succeeds. `key.next` exists only while a rotation runs. |

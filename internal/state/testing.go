@@ -42,6 +42,29 @@ func checkFreshTestDatabase(dir string) error {
 	return nil
 }
 
+// InterruptFirstOpenForTest leaves dir as an agent killed during its first open leaves it, after the numbered step of
+// createDatabase: 1 the unfinished file exists, 2 its schema is committed, 3 it is renamed to state.db. The test must own
+// dir, and may open it again afterwards. It is for tests only.
+func InterruptFirstOpenForTest(t testing.TB, dir, keyFile, environment string, step int) {
+	t.Helper()
+	AllowFreshDatabase(t, dir)
+	killed := errors.New("killed")
+	createStep = func(done int) error {
+		if done == step {
+			return killed
+		}
+		return nil
+	}
+	defer func() { createStep = nil }()
+	s, err := Open(dir, keyFile, environment)
+	if err == nil {
+		s.Close() //nolint:errcheck // The test fails; close only releases the store.
+	}
+	if !errors.Is(err, killed) {
+		t.Fatalf("the first open ended with %v, want it stopped after step %d", err, step)
+	}
+}
+
 // FailRotationCommitForTest makes the store's key rotations report err after their transaction committed, as a commit whose
 // answer was lost would. It is for tests only.
 func (s *Store) FailRotationCommitForTest(err error) {

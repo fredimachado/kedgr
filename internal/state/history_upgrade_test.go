@@ -28,7 +28,7 @@ func frozenState(t *testing.T, schemaFile string) (dir, keyFile string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prepareDatabase(dir); err != nil {
+	if err := writeTestDatabase(filepath.Join(dir, "state.db"), nil); err != nil {
 		t.Fatal(err)
 	}
 	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))

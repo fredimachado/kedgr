@@ -7,7 +7,6 @@ import (
 	"golang.org/x/sys/windows"
 	"io"
 	"os"
-	"path/filepath"
 )
 
 func checkDir(path string) error {
@@ -55,35 +54,13 @@ func lockOwner(path string) (*os.File, error) {
 	return f, nil
 }
 
-func prepareDatabase(dir string) (bool, error) {
-	for _, name := range []string{"state.db-wal", "state.db-shm", "state.db-journal"} {
-		p := filepath.Join(dir, name)
-		info, err := os.Lstat(p)
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		if !info.Mode().IsRegular() {
-			return false, errors.New("unsafe state file")
-		}
-	}
-	p := filepath.Join(dir, "state.db")
-	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-	if err == nil {
-		f.Close() //nolint:errcheck // Exclusive creation determines freshness; the empty file has no writes to flush.
-		return true, nil
-	}
-	if !os.IsExist(err) {
-		return false, err
-	}
-	info, err := os.Lstat(p)
+func checkPrivateFile(path string) error {
+	info, err := os.Lstat(path)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if !info.Mode().IsRegular() {
-		return false, errors.New("unsafe state file")
+		return errors.New("unsafe state file")
 	}
-	return false, nil
+	return nil
 }

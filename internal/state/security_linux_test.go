@@ -43,6 +43,48 @@ func TestDatabaseRejectsRedirects(t *testing.T) {
 		})
 	}
 }
+
+// An unfinished database is removed, never opened, so an unsafe one is replaced without following or writing through it.
+func TestOpenReplacesAnUnsafeUnfinishedDatabase(t *testing.T) {
+	for name, plant := range map[string]func(target, creating string) error{
+		"symlink":   os.Symlink,
+		"hard link": os.Link,
+		"open mode": func(_, creating string) error {
+			if err := os.WriteFile(creating, []byte("planted"), 0600); err != nil {
+				return err
+			}
+			return os.Chmod(creating, 0666)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, key := emptyState(t)
+			target := filepath.Join(t.TempDir(), "target")
+			if err := os.WriteFile(target, []byte("untouched"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := plant(target, filepath.Join(dir, "state.db.creating")); err != nil {
+				t.Fatal(err)
+			}
+			AllowFreshDatabase(t, dir)
+			s, err := Open(dir, key, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if b, err := os.ReadFile(target); err != nil || string(b) != "untouched" {
+				t.Errorf("target = %q, %v", b, err)
+			}
+			if err := checkPrivateFile(filepath.Join(dir, "state.db")); err != nil {
+				t.Errorf("state.db: %v", err)
+			}
+			if files := stateFiles(t, dir); len(files) != 1 {
+				t.Errorf("the state directory holds %d files, want only state.db", len(files))
+			}
+		})
+	}
+}
 func TestDatabaseRejectsHardLink(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private")
 	if err := os.Mkdir(dir, 0700); err != nil {
