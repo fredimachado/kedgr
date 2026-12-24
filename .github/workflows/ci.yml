@@ -33,7 +33,8 @@ jobs:
       e2e: ${{ steps.classify.outputs.e2e }}
       harness: ${{ steps.classify.outputs.harness }}
       actions: ${{ steps.classify.outputs.actions }}
-      scope: ${{ github.event_name == 'schedule' && 'full' || github.event_name == 'workflow_dispatch' && inputs.scope || contains(github.event.pull_request.labels.*.name, 'full-e2e') && 'full' || 'smoke' }}
+      scope: ${{ steps.classify.outputs.scope }}
+      scenarios: ${{ steps.classify.outputs.scenarios }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,13 +92,16 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          SCOPE: ${{ github.event_name == 'schedule' && 'full' || github.event_name == 'workflow_dispatch' && inputs.scope || contains(github.event.pull_request.labels.*.name, 'full-e2e') && 'full' || 'smoke' }}
         run: |
           if [ "$EVENT_NAME" = pull_request ]; then
             git diff --no-renames --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/changed-files"
             flags=$(bash test/e2e/changes.sh < "$RUNNER_TEMP/changed-files")
           else
+            : > "$RUNNER_TEMP/changed-files"
             flags='go=true e2e=true harness=true actions=true'
           fi
+          bash test/e2e/changed-scenarios.sh "$SCOPE" < "$RUNNER_TEMP/changed-files" >> "$GITHUB_OUTPUT"
           for flag in $flags; do echo "$flag" >> "$GITHUB_OUTPUT"; done
 
   lint:
@@ -350,7 +354,7 @@ jobs:
         run: bash scripts/ci/install-shellcheck.sh
 
       - name: Check shell scripts
-        run: shellcheck scripts/ci/*.sh test/ci/*.sh test/phase1/*.sh test/e2e/shard.sh test/e2e/tests/shard.sh test/e2e/ci-prepare.sh test/e2e/tests/ci-prepare.sh test/e2e/ci-images.sh test/e2e/tests/ci-images.sh test/e2e/changes.sh test/e2e/tests/changes.sh test/e2e/redact-journal.sh test/e2e/tests/swarm-probe.sh test/e2e/tests/volume-fixtures.sh test/e2e/tests/expect-absent.sh test/e2e/tests/migrate-preseal.sh test/e2e/tests/fakeserver-address.sh test/e2e/tests/fakeserver-start.sh test/e2e/tests/free-listen.sh test/e2e/tests/run-results.sh scripts/vault/kedgr-vault.sh scripts/release/previous-release-keys.sh
+        run: shellcheck scripts/ci/*.sh test/ci/*.sh test/phase1/*.sh test/e2e/shard.sh test/e2e/tests/shard.sh test/e2e/ci-prepare.sh test/e2e/tests/ci-prepare.sh test/e2e/ci-images.sh test/e2e/tests/ci-images.sh test/e2e/changes.sh test/e2e/changed-scenarios.sh test/e2e/tests/changes.sh test/e2e/redact-journal.sh test/e2e/tests/swarm-probe.sh test/e2e/tests/volume-fixtures.sh test/e2e/tests/expect-absent.sh test/e2e/tests/migrate-preseal.sh test/e2e/tests/fakeserver-address.sh test/e2e/tests/fakeserver-start.sh test/e2e/tests/free-listen.sh test/e2e/tests/run-results.sh scripts/vault/kedgr-vault.sh scripts/release/previous-release-keys.sh
 
       - name: Check download retries
         run: bash test/ci/retry-download.sh
@@ -407,6 +411,7 @@ jobs:
     uses: ./.github/workflows/e2e.yml # zizmor: ignore[self-repository] -- Pinned actionlint 1.7.12 does not support $/ syntax.
     with:
       scope: ${{ needs.changes.outputs.scope }}
+      scenarios: ${{ needs.changes.outputs.scenarios }}
 
   host-contract:
     needs: changes

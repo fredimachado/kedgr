@@ -8,6 +8,11 @@ on:
         type: string
         default: full
         required: false
+      scenarios:
+        description: Scenarios to run with the smoke list, separated by spaces
+        type: string
+        default: ''
+        required: false
 
 permissions:
   contents: read
@@ -18,6 +23,7 @@ jobs:
       PROJECT: shop
       ENVN: stage
       E2E_SCOPE: ${{ inputs.scope }}
+      E2E_SCENARIOS: ${{ inputs.scenarios }}
     name: ${{ format('End-to-end ({0}/{1})', matrix.shard, strategy.job-total) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -56,7 +62,8 @@ jobs:
             echo "SOCK=/var/run/docker.sock"
             echo "COMPOSE_BIN=$(docker info --format '{{range .ClientInfo.Plugins}}{{if eq .Name "compose"}}{{.Path}}{{end}}{{end}}')"
           } >> "$GITHUB_ENV"
-          selected=$(bash test/e2e/shard.sh "$SHARD" "$SHARDS" "$E2E_SCOPE")
+          read -ra added <<< "$E2E_SCENARIOS"
+          selected=$(bash test/e2e/shard.sh "$SHARD" "$SHARDS" "$E2E_SCOPE" "${added[@]}")
           test -n "$selected"
           mapfile -t scenarios <<< "$selected"
           test "${#scenarios[@]}" -gt 0
@@ -71,7 +78,8 @@ jobs:
         run: |
           shard_started=$(date +%s)
           echo "E2E_SHARD_STARTED=$shard_started" >> "$GITHUB_ENV"
-          selected=$(bash test/e2e/shard.sh "$SHARD" "$SHARDS" "$E2E_SCOPE")
+          read -ra added <<< "$E2E_SCENARIOS"
+          selected=$(bash test/e2e/shard.sh "$SHARD" "$SHARDS" "$E2E_SCOPE" "${added[@]}")
           test -n "$selected"
           mapfile -t scenarios <<< "$selected"
           test "${#scenarios[@]}" -gt 0

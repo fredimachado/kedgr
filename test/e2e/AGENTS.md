@@ -104,8 +104,10 @@
 - A change to an interactive prompt or menu, or to when or where a command
   prompts, runs every scenario that drives it through `test/tuidriver`, or
   adds the `full-e2e` label to the ready pull request. Without that label, CI
-  on a ready pull request runs only the smoke scenarios, so a broken prompt
-  step can first fail in the nightly run (#915 broke scenario 129 on main).
+  on a ready pull request runs only the smoke scenarios and up to six that it
+  adds or changes (more run the full suite), so a broken prompt step in one it
+  does not touch can first fail in the nightly run (#915 broke scenario 129 on
+  main).
   The driver drops an inherited `CI` from the program it starts, so a step
   behaves the same locally and in CI. A step that needs CI behaviour sets it
   with `--env CI=true`.
