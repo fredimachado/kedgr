@@ -35,6 +35,7 @@ type cloudflareEnvironmentResult struct {
 	providerVerification  string
 	metadataDiscrepancies []string
 	pendingApprovalID     string
+	uncheckedApprovalID   string
 	recordedSummary       string
 	agentHealth           string
 }
@@ -90,8 +91,12 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 		}
 	}
 	agentHTTP := agentclient.NewHTTPClient()
-	pendingApproval := findPendingCloudflareApproval(ctx, agentHTTP, target.agent, attempts, st)
-	res.pendingApprovalID = pendingApproval.id
+	pendingApproval := findPendingCloudflareApproval(ctx, agentHTTP, target, attempts, st)
+	if pendingApproval.unchecked {
+		res.uncheckedApprovalID = pendingApproval.id
+	} else {
+		res.pendingApprovalID = pendingApproval.id
+	}
 
 	localAuth, err := inspectLocalCloudflareAuth(ctx, st.Mode == "managed" && st.Current != nil)
 	if err != nil {
@@ -107,7 +112,7 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 	case "manual":
 		populateManualEnvironmentStatus(ctx, agentHTTP, target.agent, &res, st, targetRef, pendingApproval)
 	default:
-		populateMissingEnvironmentStatus(&res, st, targetRef, pendingApproval, len(attempts))
+		populateMissingEnvironmentStatus(&res, st, targetRef, pendingApproval, attempts)
 	}
 
 	return res, nil
@@ -260,7 +265,7 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 		res.status.ActionRequired = "retire_previous"
 		res.Recovery = append(res.Recovery, fmt.Sprintf("retire previous Cloudflare credential %s (kedgr cloudflare rotate --context %s --resume)", st.Previous.ID, targetRef))
 	case pending.id != "":
-		res.Management = "pending_approval"
+		res.Management = pending.management()
 		res.status.ActionRequired = ""
 		res.Recovery = append(res.Recovery, pendingApprovalRecoveryStep(pending, targetRef))
 	case hasMissingSecret:
@@ -295,6 +300,10 @@ func populateManagedEnvironmentStatus(ctx context.Context, localAuth localCloudf
 	default:
 		res.Management = "managed"
 		res.status.ActionRequired = ""
+	}
+	// The replacement states outrank a pending approval, but an unchecked ID is reported nowhere else.
+	if st.Previous != nil && pending.unchecked {
+		res.Recovery = append(res.Recovery, pendingApprovalRecoveryStep(pending, targetRef))
 	}
 }
 
@@ -641,23 +650,31 @@ func populateManualEnvironmentStatus(ctx context.Context, agentHTTP *http.Client
 	res.Unchecked = []string{"manual_token_permissions"}
 	res.agentHealth = probeManualAgentHealth(ctx, agentHTTP, target, st.SecretName)
 	if pending.id != "" {
-		res.Management = "pending_approval"
+		res.Management = pending.management()
 		res.Recovery = append(res.Recovery, pendingApprovalRecoveryStep(pending, targetRef))
 	} else {
 		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef)
 	}
 }
 
-func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef string, pending pendingCloudflareApproval, attemptCount int) {
+func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, targetRef string, pending pendingCloudflareApproval, attempts []cloudflareAttempt) {
 	res.Authentication = "none"
 	res.AccountID = st.AppliedAccountID
 	switch {
 	case pending.id != "":
-		res.Management = "pending_approval"
+		res.Management = pending.management()
 		res.Recovery = append(res.Recovery, pendingApprovalRecoveryStep(pending, targetRef))
-	case attemptCount > 0:
+	case len(attempts) > 0:
 		res.Management = "unfinished_attempt"
-		res.Recovery = append(res.Recovery, "kedgr cloudflare connect --context "+targetRef+" --resume")
+		cmd := "connect"
+		// connect --resume refuses a disconnect or rotation attempt, so the first of those decides the command.
+		for _, a := range attempts {
+			if c := resumeCmdForAttempt(a); c != "connect" {
+				cmd = c
+				break
+			}
+		}
+		res.Recovery = append(res.Recovery, "kedgr cloudflare "+cmd+" --context "+targetRef+" --resume")
 	case st.SecretName != "" && slices.Contains(st.Dependencies, "ingress"):
 		res.Management = "credential_missing_on_agent"
 		res.Recovery = append(res.Recovery, fmt.Sprintf("restore missing manual secret on agent: kedgr secret set %s --context %s (or connect with kedgr cloudflare connect --context %s)", st.SecretName, targetRef, targetRef))
@@ -671,6 +688,15 @@ type pendingCloudflareApproval struct {
 	id        string
 	action    string
 	resumeCmd string
+	// unchecked means the agent's approvals could not be read, so only a local attempt says that id was held.
+	unchecked bool
+}
+
+func (p pendingCloudflareApproval) management() string {
+	if p.unchecked {
+		return "approval_unchecked"
+	}
+	return "pending_approval"
 }
 
 func pendingApprovalRecoveryStep(pending pendingCloudflareApproval, targetRef string) string {
@@ -681,7 +707,11 @@ func pendingApprovalRecoveryStep(pending pendingCloudflareApproval, targetRef st
 	if cmd == "" {
 		cmd = "connect"
 	}
-	return fmt.Sprintf("approve %s and run kedgr cloudflare %s --context %s --resume", pending.id, cmd, targetRef)
+	step := fmt.Sprintf("approve %s and run kedgr cloudflare %s --context %s --resume", pending.id, cmd, targetRef)
+	if pending.unchecked {
+		return fmt.Sprintf("the agent's approvals could not be read, so retry kedgr cloudflare status --context %s, and if the request still waits, %s", targetRef, step)
+	}
+	return step
 }
 
 func resumeCmdForAttempt(a cloudflareAttempt) string {
@@ -695,19 +725,36 @@ func resumeCmdForAttempt(a cloudflareAttempt) string {
 	}
 }
 
-func findPendingCloudflareApproval(ctx context.Context, agentHTTP *http.Client, target *agentclient.Target, attempts []cloudflareAttempt, st api.CloudflareCredentialStatus) pendingCloudflareApproval {
-	secrets := []string{target.Token}
-	rows, err := fetchCloudflareApprovals(ctx, agentHTTP, target)
+// heldCloudflareStepDone reports whether the agent's credential status already shows the step that a held attempt
+// asked approval for. Verification checks do not count: a failed check does not make the approval wait again.
+func heldCloudflareStepDone(st api.CloudflareCredentialStatus, target cloudflareTarget, a cloudflareAttempt) bool {
+	switch a.Phase {
+	case cloudflareAttemptPhaseHeld:
+		return statusMatchesCloudflareInstall(st, target, a, a.TokenID)
+	case cloudflareAttemptPhaseDetachHeld:
+		return st.Previous != nil && checkAttemptRetirementBinding(st, &a) == nil
+	case cloudflareAttemptPhaseRetireHeld:
+		return st.Previous == nil || st.Previous.ID != a.PreviousTokenID
+	}
+	return false
+}
+
+func findPendingCloudflareApproval(ctx context.Context, agentHTTP *http.Client, target cloudflareTarget, attempts []cloudflareAttempt, st api.CloudflareCredentialStatus) pendingCloudflareApproval {
+	secrets := []string{target.agent.Token}
+	rows, err := fetchCloudflareApprovals(ctx, agentHTTP, target.agent)
 	if err != nil {
 		for _, a := range attempts {
+			if heldCloudflareStepDone(st, target, a) {
+				continue
+			}
 			switch a.Phase {
 			case cloudflareAttemptPhaseHeld, cloudflareAttemptPhaseDetachHeld:
 				if validSafeApprovalID(a.ApprovalID, secrets) {
-					return pendingCloudflareApproval{id: a.ApprovalID, action: a.Action, resumeCmd: resumeCmdForAttempt(a)}
+					return pendingCloudflareApproval{id: a.ApprovalID, action: a.Action, resumeCmd: resumeCmdForAttempt(a), unchecked: true}
 				}
 			case cloudflareAttemptPhaseRetireHeld:
 				if validSafeApprovalID(a.RetireApprovalID, secrets) {
-					return pendingCloudflareApproval{id: a.RetireApprovalID, action: "finish_retirement", resumeCmd: resumeCmdForAttempt(a)}
+					return pendingCloudflareApproval{id: a.RetireApprovalID, action: "finish_retirement", resumeCmd: resumeCmdForAttempt(a), unchecked: true}
 				}
 			}
 		}
@@ -859,6 +906,9 @@ func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironme
 	}
 	if res.pendingApprovalID != "" {
 		fmt.Fprintf(out, "Approval       %s (pending)\n", res.pendingApprovalID)
+	}
+	if res.uncheckedApprovalID != "" {
+		fmt.Fprintf(out, "Approval       %s (could not be checked)\n", res.uncheckedApprovalID)
 	}
 	if st.KeptTunnel != nil {
 		fmt.Fprintf(out, "Kept tunnel    %s (%s)\n", st.KeptTunnel.Name, st.KeptTunnel.ID)
