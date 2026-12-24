@@ -1,0 +1,176 @@
+package scenariotext
+
+import (
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"testing/fstest"
+)
+
+func TestProduced(t *testing.T) {
+	const h = hole
+	cases := []struct {
+		name, text string
+		literals   []string
+		want       bool
+	}{
+		{"the literal itself", "app is not deployed", []string{"app is not deployed"}, true},
+		{"part of a literal", "is not deployed", []string{"the app is not deployed yet"}, true},
+		{"nothing to compare with", "app is not deployed", nil, false},
+		{"a changed word", "app is not deployed", []string{"app is not running"}, false},
+		{"a changed word in the middle", "the server gave up the move", []string{"the server took up the move"}, false},
+		{"values in the verbs", "app web keeps its data on server api", []string{"app " + h + " keeps its data on server " + h}, true},
+		{"the text starts in a value", "api2 is not drained", []string{"server " + h + " is not drained; drain it first"}, true},
+		{"the text ends inside a part", "app web keeps its", []string{"app " + h + " keeps its data on server " + h}, true},
+		{"parts in another order", "scaled down to two by the agent again", []string{"the agent again" + h + "scaled down to "}, false},
+		{"a message inside another one", "error: ingress hostname conflict", []string{"ingress hostname conflict"}, true},
+		{"only verbs", "app is not deployed", []string{h + ": " + h, h, ""}, false},
+		{"one shared word", "would recreate db", []string{"use --allow-recreate", " would "}, false},
+		{"less than half", "the volume is not empty and stays", []string{"the volume"}, false},
+		{"two literals do not add up", "volume restore failed", []string{"volume " + h, h + " failed"}, false},
+		{"the rest of a long text changed", "Docker does not run there, so its volumes stay unread", []string{"Docker does not run there, so " + h, "its volumes were unread"}, false},
+		{"the rest of a long text is another message", "Docker does not run there, so its volumes stay unread", []string{"Docker does not run there, so " + h, "its volumes stay unread"}, true},
+		{"letters outside ASCII", "läuft nicht mehr", []string{"der Agent läuft nicht mehr"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := produced(tc.text, tc.literals); got != tc.want {
+				t.Fatalf("produced(%q, %q) = %t, want %t", tc.text, tc.literals, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestScenarioChecks(t *testing.T) {
+	cases := []struct {
+		name, src string
+		want      []string
+	}{
+		{"assertions", `expect_contains "label" "$out" "one two three"; expect_not_contains 'label' "$out" 'gone away'; expect_line "l" "$out" "four five six"`, []string{"one two three", "gone away", "four five six"}},
+		{"two words only when absent", `expect_contains "label" "$out" "one two"`, nil},
+		{"cut at a variable", `expect_contains "l" "$out" "app $app was not deployed ${x:-"a b"} to $(name "of it") at any time"`, []string{"was not deployed", "at any time"}},
+		{"single words, fields and JSON", `expect_not_contains "l" "$o" gone; expect_not_contains "l" "$o" "state: failed"; expect_contains "l" "$o" '{"a": "one two three"}'`, nil},
+		{"columns", "expect_contains l \"$o\" \"NAME  one two three\tfour five six\"", []string{"one two three", "four five six"}},
+		{"line breaks", "expect_contains l \"$o\" $'one two three\\nfour five six'", []string{"one two three", "four five six"}},
+		{"fixed grep", `x | grep -Fxq -e 'one [two] three' - && y`, []string{"one [two] three"}},
+		{"grep behind another command", `wait_for up grep -Fq -- "one two three" "$log"`, []string{"one two three"}},
+		{"basic expression", `grep '^one (two) three \(four\|five\) six$' f`, []string{"one (two) three four six", "one (two) three five six"}},
+		{"extended expression", `grep -Eq '^one two\. three +[0-9]+ four five six|seven eight nine$' f`, []string{"one two. three", "four five six", "seven eight nine"}},
+		{"patterns from a file", `grep -F -f - -- "one two three"`, nil},
+		{"absent with !", `! grep -q 'gone away' f`, []string{"gone away"}},
+		{"absent when a match dies", "if grep -q 'gone away' f\nthen\n  die 'x'\nfi\ngrep -q 'far away' f && fail x", []string{"gone away", "far away"}},
+		{"present when no match dies", "if ! grep -q 'right here' f; then die x; fi\ngrep -q 'right here' f || die x", nil},
+		{"shell patterns", `[[ $o != *"gone away"* && -n $o ]] || die x; if [[ $o == *"far away"* || $o == x ]]; then fail x; fi; [[ $o == *'one two three'* ]]`, []string{"gone away", "far away", "one two three"}},
+		{"inside a substitution", `out=$(case $x in a) x ;; esac; adm logs | grep -F "one two three")`, []string{"one two three"}},
+		{"not in comments, here-documents or labels", "# grep 'one two three'\ncat <<YML <<-'END'\ngrep 'one two three'\nYML\n\tit's\n\tEND\nexpect_eq 'one two three' 1 1 # it's\ngrep -F 'four five six' <<<\"$o\"", []string{"four five six"}},
+		{"arithmetic", `n=$((1 << (2 + 3))); ((n++)); grep -F 'one two three' f`, []string{"one two three"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, src := range []string{tc.src, strings.ReplaceAll(tc.src, "\n", "\r\n")} {
+				checks, err := scenarioChecks(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, check := range checks {
+					got = append(got, check.text)
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("texts of %q:\n got %q\nwant %q", src, got, tc.want)
+				}
+			}
+		})
+	}
+	checks, err := scenarioChecks("x='a\nb'\ncat <<E\n\nE\nexpect_line a \\\n  b 'one two three'\n")
+	if err != nil || len(checks) != 1 || checks[0].line != 6 {
+		t.Errorf("checks = %v, %v; want one on line 6", checks, err)
+	}
+	for _, src := range []string{"echo 'x", `echo "x`, "echo $(x", "echo ${x", "cat <<E\nx\n", "echo `x", "echo $((1", "echo $'x"} {
+		if _, err := scenarioChecks(src); err == nil {
+			t.Errorf("%q was read without an error", src)
+		}
+	}
+}
+
+func TestProductionLiterals(t *testing.T) {
+	file := func(src string) *fstest.MapFile { return &fstest.MapFile{Data: []byte(src)} }
+	root := fstest.MapFS{
+		"cmd/kedgr/main.go": file("package main\r\n\r\nimport (\r\n\t\"fmt\"\r\n\t\"kedgr/internal/a\"\r\n)\r\n" +
+			"const local = \"the \" + a.Name\r\n" +
+			"func main() {\r\n\tfmt.Printf(\"%-10s has 100%% of %[1]q\\n\", local+\" agent\")\r\n" +
+			"\tfmt.Println(\"app \" + fmt.Sprint(\"inner text\") + \" is gone\", `raw one\r\nraw two`)\r\n}\r\n"),
+		"cmd/kedgr/main_test.go":      file(`package main; const _ = "from a test"`),
+		"internal/a/a_linux.go":       file("//go:build linux\n\npackage a; const Name = \"Linux name\""),
+		"internal/a/a_windows.go":     file("//go:build windows\n\npackage a; func f() string { return \"Windows text\" }"),
+		"internal/a/fixture.go":       file("//go:build kedgr_e2e\n\npackage a; const _ = \"fixture text\""),
+		"internal/unused/unused.go":   file(`package unused; const _ = "from a package that is not imported"`),
+		"cmd/other/main.go":           file(`package main; const _ = "from another command"`),
+		"internal/a/testdata/data.go": file(`package data; const _ = "from test data"`),
+	}
+	got, err := productionLiterals(root, "cmd/kedgr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"Linux name", "Windows text", "app " + hole + " is gone", "inner text", "raw one", "raw two",
+		"the Linux name", "the Linux name agent", hole + " has 100% of " + hole,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("literals:\n got %q\nwant %q", got, want)
+	}
+
+	root["internal/a/broken.go"] = file("package a; func {")
+	if _, err := productionLiterals(root, "cmd/kedgr"); err == nil {
+		t.Error("a package that cannot be parsed was read without an error")
+	}
+	if _, err := productionLiterals(root, "cmd/missing"); err == nil {
+		t.Error("a missing command was read without an error")
+	}
+}
+
+func TestTextProblems(t *testing.T) {
+	stale := scenarioText{"test/e2e/scenarios/a.sh", "the old words"}
+	current := scenarioText{"test/e2e/scenarios/a.sh", "the new words"}
+	texts := textLines{stale: {3, 9}, current: {5}}
+	literals := []string{"the new words"}
+	exceptions := func(rows string) textLines {
+		t.Helper()
+		parsed, err := parseExceptions(rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parsed
+	}
+	const listed = "test/e2e/scenarios/a.sh\tthe old words\tDocker prints it.\r\n"
+	cases := []struct {
+		name, rows string
+		want       []string
+	}{
+		{"listed", listed, nil},
+		{"unlisted", "", []string{`a.sh:3: no Kedgr source holds the text "the old words"`, `a.sh:9: no Kedgr source holds the text "the old words"`}},
+		{"listed but produced", listed + "test/e2e/scenarios/a.sh\tthe new words\tx\n", []string{`scenario-text.tsv:2: a Kedgr source holds the text "the new words"`}},
+		{"listed but gone", listed + "test/e2e/scenarios/b.sh\tthe old words\tx\n", []string{`scenario-text.tsv:2: test/e2e/scenarios/b.sh no longer looks for the text "the old words"`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := textProblems(texts, exceptions(tc.rows), literals)
+			if !slices.EqualFunc(got, tc.want, strings.Contains) {
+				t.Errorf("problems:\n got %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+	for _, rows := range []string{"a\tb\n", "a\tb\t\n", "a\tb\tc\td\n", "\n", "a\tb\tc\na\tb\td\n"} {
+		if _, err := parseExceptions(rows); err == nil {
+			t.Errorf("exceptions %q were read without an error", rows)
+		}
+	}
+	many := textLines{}
+	for line := range 1000 {
+		many[scenarioText{"a.sh", strings.Repeat("x", line)}] = []int{line}
+	}
+	if enoughRead(many, nil) == nil || enoughRead(nil, make([]string, 100000)) == nil {
+		t.Error("an empty side passes")
+	}
+}

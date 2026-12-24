@@ -385,6 +385,10 @@ jobs:
           bash test/e2e/tests/run-results.sh
           python3 test/e2e/tests/history.py
 
+      # The Go test jobs skip a change that touches only scenarios.
+      - name: Check scenario texts
+        run: go test -count=1 ./internal/scenariotext
+
       - name: Check repository agent ignore
         run: |
           actual=$(git check-ignore -v --no-index .agent/corrections.md)

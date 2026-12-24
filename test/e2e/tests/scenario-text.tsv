@@ -1,0 +1,33 @@
+test/e2e/scenarios/08c-interactive.sh	started: sh -c exit 9	The audit record joins "started: " and the scenario's own command.
+test/e2e/scenarios/08c-interactive.sh	session exec web	The audit record joins "session ", the kind and the app's name.
+test/e2e/scenarios/08c-interactive.sh	session run web	The audit record joins "session ", the kind and the app's name.
+test/e2e/scenarios/08c-interactive.sh	exec web	The approval list would show the command and the app's name.
+test/e2e/scenarios/11-deploy-reports.sh	: web v2 deployed by admin in	The message joins "deployed" and "by ... in ..." with names around them.
+test/e2e/scenarios/14-clean-checkout.sh	commit: deadbeef (modified)	A field whose value is the scenario's commit and " (modified)".
+test/e2e/scenarios/16-spec-from-release.sh	role main: hostname "handmade" is not in the manifest; the first deploy drops it	The code fills in the field's name and value after "role main: ".
+test/e2e/scenarios/16-spec-from-release.sh	role main: placement	The code fills in the field's name after "role main: ".
+test/e2e/scenarios/19-tokens.sh	token deployer (deploy), shown once, store it now: bty.	The code fills in the token's name and scope.
+test/e2e/scenarios/19-tokens.sh	revoked token deployer	The code fills in the verb and the token's name.
+test/e2e/scenarios/21-stop-first.sh	role main: stop-first, because it mounts volume	The note joins the role, the update order and the reason.
+test/e2e/scenarios/22-env-template.sh	missing: TPL_PASS (needed by app shop, app web)	The code fills in the apps that need the secret.
+test/e2e/scenarios/24-deploy-diff.sh	- NOTE: before -> value	A variable of the scenario's own manifest.
+test/e2e/scenarios/24-deploy-diff.sh	+ NOTE: after -> value	A variable of the scenario's own manifest.
+test/e2e/scenarios/32-command-backup.sh	dump went wrong: no such table	The scenario's own backup command prints it.
+test/e2e/scenarios/32-command-backup.sh	dump went wrong	The scenario's own backup command prints it.
+test/e2e/scenarios/32-command-backup.sh	db service postgres	The target joins the app's name, " service " and the service's name.
+test/e2e/scenarios/49-approval-gate.sh	cancelled by ci-admin (approved by admin)	The reason joins "cancelled by " with an actor that ends in "(approved by ...)".
+test/e2e/scenarios/58-uptime-health.sh	uptime exec ok	The scenario's own worker program prints it.
+test/e2e/scenarios/58-uptime-health.sh	role worker:	The reason of a task failure starts with "role " and the role's name.
+test/e2e/scenarios/59-deploy-field-diff.sh	deploy stopped at worker; not run: zstack	The code joins "deploy stopped at " and "; not run: " with the apps' names.
+test/e2e/scenarios/90-encrypted-backup.sh	~ vol encrypt false -> true	A line of the release diff: a name, a manifest key and two values.
+test/e2e/scenarios/90-encrypted-backup.sh	~ cmd encrypt false -> true	A line of the release diff: a name, a manifest key and two values.
+test/e2e/scenarios/93-stateful-protection.sh	recreate reader	A line of the Compose plan: an action and the service's name.
+test/e2e/scenarios/93-stateful-protection.sh	would recreate reader	The refusal joins " would ", an action and the service's name.
+test/e2e/scenarios/93-stateful-protection.sh	would recreate db	The refusal joins " would ", an action and the service's name.
+test/e2e/scenarios/107-target-topology.sh	A valid join token is necessary to join this cluster	Docker refuses a wrong join token with it.
+test/e2e/scenarios/115-encrypted-network.sh	message too long	The ping command prints it for a packet above the MTU.
+test/e2e/scenarios/121-compose-hostnames.sh	: route remove, DNS remove	The preview joins "route " and "DNS " with an action.
+test/e2e/scenarios/125-context-link.sh	did not find expected node content	The YAML library's text for a broken manifest.
+test/e2e/scenarios/131-cloudflare-login.sh	Session saved in test file store.	The credential store of the kedgr_e2e build names itself.
+test/e2e/scenarios/139-cloudflare-guided.sh	Accepted publickey	The SSH server of the fixture logs it for a login.
+test/e2e/scenarios/139-cloudflare-guided.sh	Starting session	The SSH server of the fixture logs it for a session.
