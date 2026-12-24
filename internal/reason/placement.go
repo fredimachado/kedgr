@@ -1,6 +1,7 @@
 package reason
 
 import (
+	"strconv"
 	"strings"
 
 	"kedgr/internal/dockername"
@@ -250,6 +251,18 @@ func KeepChanged(app, current, requested string) Reason {
 		text:   "app " + app + " changed since its version was read: it runs " + curShort + " now, not " + reqShort + "; " + keepChangedAdvice,
 		advice: keepChangedAdvice,
 		kind:   actionable,
+	}
+}
+
+// ReplicasChanged refuses a scale of role that expected want configured replicas and found have.
+func ReplicasChanged(role string, have, want int) Reason {
+	if !validIdentifier(role) || have < 0 || want < 0 {
+		return Fixed(OperationFailed)
+	}
+	return Reason{
+		code: ScaleReplicasChanged,
+		text: "role " + role + " has " + strconv.Itoa(have) + " replicas, not " + strconv.Itoa(want) + "; nothing was changed",
+		kind: actionable,
 	}
 }
 

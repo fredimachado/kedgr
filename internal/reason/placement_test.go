@@ -160,6 +160,17 @@ func TestPlacementReasonOperands(t *testing.T) {
 		}
 	})
 
+	t.Run("changed replica count", func(t *testing.T) {
+		if r := ReplicasChanged("web", 6, 2); r.Code() != ScaleReplicasChanged || r.Text() != "role web has 6 replicas, not 2; nothing was changed" || !r.Actionable() {
+			t.Fatalf("ReplicasChanged = %+v", r)
+		}
+		for _, bad := range []Reason{ReplicasChanged("WEB", 6, 2), ReplicasChanged("web", -1, 2), ReplicasChanged("web", 6, -1)} {
+			if bad != Fixed(OperationFailed) {
+				t.Fatalf("ReplicasChanged accepted a bad value: %+v", bad)
+			}
+		}
+	})
+
 	t.Run("docker name, network name, and keep-version constructors", func(t *testing.T) {
 		if r := DockerNameTaken("proj-prod-web-main"); r.Code() != NameTaken || r.Text() != "name proj-prod-web-main is taken by another project or environment on this server" {
 			t.Fatalf("DockerNameTaken = %+v", r)

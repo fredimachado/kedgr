@@ -3,7 +3,8 @@
 # Scaling up 2 -> 3 keeps both original tasks (same task ID, slot, container ID, and template
 # kedgr.operation label) with no ended-container event for either. Scaling down 3 -> 1 leaves
 # one of the two originals running with no ended-container event for the survivor. Scaling
-# back up 1 -> 2 keeps that survivor unchanged.
+# back up 1 -> 2 keeps that survivor unchanged. `--current-replicas` lets a scale through while it
+# names the configured count, and refuses it afterwards without writing the service.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 
@@ -40,6 +41,9 @@ template_generation() {
   spec=$(service_spec "$svc") || return 1
   jq -er '.TaskTemplate.ContainerSpec.Labels["kedgr.operation"] | select(type == "string" and length > 0)' <<<"$spec"
 }
+
+# service_state: "VERSION REPLICAS" of the service.
+service_state() { d service inspect --format '{{.Version.Index}} {{.Spec.Mode.Replicated.Replicas}}' "$svc"; }
 
 # ended_events SINCE UNTIL: "ACTION CONTAINER_ID" for each container of the service that was
 # killed, died, stopped or destroyed.
@@ -195,5 +199,22 @@ expect_eq "scale 1->2 keeps template kedgr.operation unchanged" "$gen_v1" "$gen_
 events_s2=$(ended_events "$since" "$until" 2>&1); ev_code=$?
 expect_code "list ended events during scale 1->2" 0 "$ev_code" "$events_s2"
 assert_no_ended_event "scale 1->2 emits no ended event for the survivor" "$ev_code" "$events_s2" "$survivor_cid"
+
+# 5. A scale that expects the configured count works. The same expectation is then out of date: the
+# next scale is refused and the service keeps its version.
+out=$(adm scale web --role main --current-replicas 2 --replicas 3 2>&1); code=$?
+expect_code "scale 2->3 that expects 2 exits 0" 0 "$code" "$out"
+
+before=$(service_state 2>&1); code=$?
+expect_code "read the service before the refused scale" 0 "$code" "$before"
+expect_eq "the service is configured for 3 replicas" "3" "${before#* }"
+
+out=$(adm scale web --role main --current-replicas 2 --replicas 1 2>&1); code=$?
+expect_code "scale 3->1 that expects 2 exits 1" 1 "$code" "$out"
+expect_contains "the refusal names both counts" "$out" "role main has 3 replicas, not 2; nothing was changed"
+
+after=$(service_state 2>&1); code=$?
+expect_code "read the service after the refused scale" 0 "$code" "$after"
+expect_eq "the refused scale leaves the service version and count" "$before" "$after"
 
 finish

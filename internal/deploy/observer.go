@@ -102,7 +102,16 @@ func (c *Controller) runtimeUnwritten(ctx context.Context, kind string, cause er
 	if errors.Is(cause, errServiceInspectBeforeUpdate) || errors.Is(cause, errServiceChangedBeforeUpdate) {
 		out = withEvidence(out, rolloutFallback(cause))
 	}
-	return failedOutcomeAt(runtimeFailureStep(kind, stepRestartPrepare, stepScalePrepare), reason.Fixed(reason.OperationPreflightFailed), out)
+	return failedOutcomeAt(runtimeFailureStep(kind, stepRestartPrepare, stepScalePrepare), runtimePreflightCategory(cause), out)
+}
+
+// runtimePreflightCategory is what a restart or scale that wrote nothing tells of cause: only a changed replica count is
+// named.
+func runtimePreflightCategory(cause error) reason.Reason {
+	if r, ok := reason.From(cause); ok && r.Code() == reason.ScaleReplicasChanged {
+		return r
+	}
+	return reason.Fixed(reason.OperationPreflightFailed)
 }
 
 func (c *Controller) logRuntimeFailure(ctx context.Context, message, phase string, cause error) {

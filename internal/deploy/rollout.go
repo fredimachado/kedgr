@@ -153,7 +153,9 @@ var (
 	errUpdateStatus               = errors.New("update status unavailable")
 )
 
-func applyIntent(ctx context.Context, j journal, e serviceMutator, op string, i state.Intent, auth *engine.RegistryAuth) error {
+// applyIntent records i and writes it. current is the configured replica count an update expects of every read of the
+// service before its write; nil expects none.
+func applyIntent(ctx context.Context, j journal, e serviceMutator, op string, i state.Intent, auth *engine.RegistryAuth, current *int) error {
 	if err := ctx.Err(); err != nil {
 		return beforeServiceMutation{err}
 	}
@@ -173,7 +175,7 @@ func applyIntent(ctx context.Context, j journal, e serviceMutator, op string, i 
 			}
 		}
 	case "update":
-		if err := applyUpdateIntent(ctx, e, i, auth); err != nil {
+		if err := applyUpdateIntent(ctx, e, i, auth, current); err != nil {
 			return err
 		}
 	default:
@@ -200,9 +202,9 @@ func pausedScale(before, desired json.RawMessage, last nativeState) Refusal {
 	return Refusal{}
 }
 
-func applyUpdateIntent(ctx context.Context, e serviceMutator, i state.Intent, auth *engine.RegistryAuth) error {
+func applyUpdateIntent(ctx context.Context, e serviceMutator, i state.Intent, auth *engine.RegistryAuth, current *int) error {
 	for {
-		live, err := inspectSettledUpdateTarget(ctx, e, i)
+		live, err := inspectSettledUpdateTarget(ctx, e, i, current)
 		if err != nil {
 			return beforeServiceMutation{err}
 		}
@@ -266,7 +268,7 @@ func resumeUpdate(ctx context.Context, e serviceMutator, i state.Intent, auth *e
 }
 
 // Swarm writes the service version when a native update settles. Use the version from the settled inspection.
-func inspectSettledUpdateTarget(ctx context.Context, e serviceMutator, i state.Intent) (engine.ServiceSnapshot, error) {
+func inspectSettledUpdateTarget(ctx context.Context, e serviceMutator, i state.Intent, current *int) (engine.ServiceSnapshot, error) {
 	pace := newPacer(e, serviceEvents(i.ServiceID))
 	defer pace.close()
 	waiting := false
@@ -281,7 +283,13 @@ func inspectSettledUpdateTarget(ctx context.Context, e serviceMutator, i state.I
 		if err != nil {
 			return engine.ServiceSnapshot{}, errServiceInspectBeforeUpdate
 		}
-		if live.ID != i.ServiceID || !sameSpec(live.Spec, i.Before) {
+		if live.ID != i.ServiceID {
+			return engine.ServiceSnapshot{}, errServiceChangedBeforeUpdate
+		}
+		if err := checkReplicas(live.Spec, i.Role, current); err != nil {
+			return engine.ServiceSnapshot{}, err
+		}
+		if !sameSpec(live.Spec, i.Before) {
 			return engine.ServiceSnapshot{}, errServiceChangedBeforeUpdate
 		}
 		switch classifyNative(live.UpdateStatus) {
@@ -565,7 +573,7 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 		started := rolloutMilestone(i.Role, "started")
 		i.Event = &started
 	}
-	if err := applyIntent(startupCtx, j, e, op, i, auth); err != nil {
+	if err := applyIntent(startupCtx, j, e, op, i, auth, nil); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			var before beforeServiceMutation
 			if errors.As(err, &before) {

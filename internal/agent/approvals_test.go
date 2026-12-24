@@ -651,6 +651,68 @@ func TestScaleHeldDuringAnUpdateIsApprovedAfterIt(t *testing.T) {
 	}
 }
 
+// countedEngine is gateEngine whose service is configured for replicas.
+type countedEngine struct {
+	gateEngine
+	replicas int
+}
+
+func (e countedEngine) InspectService(ctx context.Context, name string) (engine.ServiceSnapshot, error) {
+	live, err := e.gateEngine.InspectService(ctx, name)
+	live.Spec = json.RawMessage(strings.Replace(string(live.Spec), `"Replicas":1`, fmt.Sprintf(`"Replicas":%d`, e.replicas), 1))
+	return live, err
+}
+
+func TestHeldScaleKeepsItsExpectedCount(t *testing.T) {
+	const refusal = "role web has 6 replicas, not 2; nothing was changed"
+	body := `{"app":"api","role":"web","replicas":3,"current_replicas":2,"request_id":"r"}`
+	fixture := func(t *testing.T) (*approvalFixture, func(int)) {
+		row := gateRows(t, true)["scale"]
+		f := row.fixture(t)
+		row.setup(f)
+		configured := func(replicas int) {
+			e := countedEngine{gateEngine{service: true}, replicas}
+			f.ctrl.Engine, f.ctrl.Hosts = e, hostOf(e)
+		}
+		configured(2)
+		return f, configured
+	}
+	t.Run("unchanged", func(t *testing.T) {
+		f, _ := fixture(t)
+		h := f.hold("POST", "/scale", apAgentDeploy, body)
+		if a, err := f.s.Approval(t.Context(), h.ID); err != nil || a.Summary != "scale api/web from 2 to 3" {
+			t.Fatalf("approval = %+v, %v", a, err)
+		}
+		if w := f.call("POST", "/approvals/"+h.ID+"/approve", apAdminToken, ""); w.Code != http.StatusAccepted {
+			t.Fatalf("approve: %d %s", w.Code, w.Body.String())
+		}
+	})
+	t.Run("changed before the approval", func(t *testing.T) {
+		f, configured := fixture(t)
+		h := f.hold("POST", "/scale", apAgentDeploy, body)
+		configured(6)
+		w := f.call("POST", "/approvals/"+h.ID+"/approve", apAdminToken, "")
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), refusal) {
+			t.Fatalf("approve: %d %s", w.Code, w.Body.String())
+		}
+		if got := f.status(h.ID); got != "failed" {
+			t.Fatalf("approval status = %s, want failed", got)
+		}
+		f.noOperation()
+		if _, err := f.s.OperationForRequest(t.Context(), "r"); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("operation of the held request: %v, want none", err)
+		}
+	})
+	t.Run("changed before the request", func(t *testing.T) {
+		f, configured := fixture(t)
+		configured(6)
+		w := f.call("POST", "/scale", apAgentDeploy, body)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), refusal) {
+			t.Fatalf("scale: %d %s", w.Code, w.Body.String())
+		}
+	})
+}
+
 func TestApproveRefusesWhenTheRequestingTokenIsGone(t *testing.T) {
 	f := newApprovalFixtureWithOpener(t, true, nil, state.Open)
 	h := f.hold("POST", "/lock/acquire", apAgentDeploy, `{"message":"x"}`)
@@ -763,6 +825,8 @@ func TestEverySummaryIsOneShortPrintableLine(t *testing.T) {
 		{[]string{"restart"}, `{"app":"api"}`, "restart api"},
 		{[]string{"scale"}, `{"app":"api","role":"web","replicas":3}`, "scale api/web to 3"},
 		{[]string{"scale"}, `{"app":"api","role":"web","replicas":0}`, "scale api/web to 0"},
+		{[]string{"scale"}, `{"app":"api","role":"web","replicas":3,"current_replicas":2}`, "scale api/web from 2 to 3"},
+		{[]string{"scale"}, `{"app":"api","replicas":3,"current_replicas":0}`, "scale api from 0 to 3"},
 		{[]string{"exec"}, `{"app":"api","command":["rm","-rf","/"]}`, "exec api"},
 		{[]string{"exec"}, `{"app":"db","service":"postgres","command":["psql"]}`, "exec db/postgres"},
 		{[]string{"run"}, `{"app":"api","role":"web","command":["rake"]}`, "run api/web"},

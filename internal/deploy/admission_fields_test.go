@@ -15,11 +15,11 @@ import (
 )
 
 func admissionSample() Request {
-	applied, replicas := int64(12), 3
+	applied, replicas, current := int64(12), 3, 2
 	return Request{DeployRequest: api.DeployRequest{
 		App: "web", Version: "digest", VersionTag: "tag", ExpectedApplied: &applied,
 		Commit: "commit", Modified: true, RequestID: "request", Manifest: manifest.Manifest{Project: "shop"},
-		DryRun: true, Adopt: true, Kind: "deploy", TargetRelease: 5, Role: "web", Replicas: &replicas,
+		DryRun: true, Adopt: true, Kind: "deploy", TargetRelease: 5, Role: "web", Replicas: &replicas, CurrentReplicas: &current,
 		RevertSchema: true, Command: []string{"echo"}, Service: "service", Timeout: "30m",
 		ReplaceExisting: true, ComposeFile: "compose", AllowRecreate: true, Volumes: true,
 		Confirm: "test", Tunnel: true, RestoreKey: "key", RestoreInto: "volume", KeepVersion: true, KeepDigest: "digest",
@@ -33,7 +33,7 @@ var publicAdmissionFields = map[string]bool{
 	"ReplaceExisting": true, "AllowRecreate": true, "Volumes": true, "Tunnel": true,
 	"RestoreKey": true, "RestoreInto": true, "KeepVersion": true, "KeepDigest": true,
 	"RequestID": false, "Manifest": false, "DryRun": false, "Kind": false, "Role": false,
-	"Replicas": false, "Command": false, "Service": false, "Timeout": false, "ComposeFile": false, "Confirm": false,
+	"Replicas": false, "CurrentReplicas": false, "Command": false, "Service": false, "Timeout": false, "ComposeFile": false, "Confirm": false,
 }
 
 func admissionFields(t *testing.T) []reflect.StructField {

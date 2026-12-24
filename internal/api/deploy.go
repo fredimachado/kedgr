@@ -20,8 +20,10 @@ type DeployRequest struct {
 	TargetRelease int64             `json:"target_release,omitempty"`
 	Role          string            `json:"role,omitempty"`
 	Replicas      *int              `json:"replicas,omitempty"`
-	RevertSchema  bool              `json:"revert_schema,omitempty"`
-	Command       []string          `json:"command,omitempty"`
+	// CurrentReplicas makes a scale refuse unless the role is configured for this many replicas. Nil: no check.
+	CurrentReplicas *int     `json:"current_replicas,omitempty"`
+	RevertSchema    bool     `json:"revert_schema,omitempty"`
+	Command         []string `json:"command,omitempty"`
 	// Service names the Compose service an exec runs in. It may be left out when the app has one service.
 	Service string `json:"service,omitempty"`
 	// Timeout is the time limit of a run, such as "30m". Empty means the default.

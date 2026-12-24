@@ -324,6 +324,9 @@ func (c *Controller) Plan(ctx context.Context, actor Actor, req Request) (Plan, 
 	if err := c.validatePin(req); err != nil {
 		return Plan{}, err
 	}
+	if err := checkCurrentReplicas(req); err != nil {
+		return Plan{}, err
+	}
 	if err := c.checkExpectedApplied(ctx, req); err != nil {
 		return Plan{}, err
 	}
@@ -367,6 +370,14 @@ func (c *Controller) validatePin(req Request) error {
 		if _, err := reference.WithTag(reference.TrimNamed(ref), req.VersionTag); err != nil {
 			return errors.New("invalid image tag")
 		}
+	}
+	return nil
+}
+
+// checkCurrentReplicas refuses an expected count that no scale would check, so a client never takes it for checked.
+func checkCurrentReplicas(req Request) error {
+	if n := req.CurrentReplicas; n != nil && (req.Kind != "scale" || *n < 0 || *n > 1000) {
+		return api.OperationFailure("current_replicas applies to scale and is 0 to 1000", nil)
 	}
 	return nil
 }
@@ -635,6 +646,9 @@ func (c *Controller) Admit(ctx context.Context, actor Actor, req Request) (state
 		return state.Operation{}, false, err
 	}
 	if err := c.validatePin(req); err != nil {
+		return state.Operation{}, false, err
+	}
+	if err := checkCurrentReplicas(req); err != nil {
 		return state.Operation{}, false, err
 	}
 	if req.KeepVersion || req.KeepDigest != "" {

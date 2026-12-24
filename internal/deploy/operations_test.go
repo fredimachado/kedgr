@@ -658,7 +658,7 @@ func TestApplyIntentMarksOnlyErrorsWithNothingWritten(t *testing.T) {
 					cancel()
 				}
 				start := time.Now()
-				err := applyIntent(ctx, brokenJournal{record: tc.record, mark: tc.mark, err: broken}, e, "op", intent, nil)
+				err := applyIntent(ctx, brokenJournal{record: tc.record, mark: tc.mark, err: broken}, e, "op", intent, nil, nil)
 				var before beforeServiceMutation
 				if err == nil || tc.wantErr != nil && !errors.Is(err, tc.wantErr) || errors.As(err, &before) != tc.wantMark || e.sent != tc.wantSent {
 					t.Fatalf("error = %v, marked %v, updates sent %d, want %v, marked %v, sent %d", err, errors.As(err, &before), e.sent, tc.wantErr, tc.wantMark, tc.wantSent)

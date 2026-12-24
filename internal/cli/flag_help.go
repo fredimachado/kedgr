@@ -24,6 +24,7 @@ var flagHelp = map[string]string{
 	"--commit":            "Git commit to record for the change",
 	"--config":            "Use this CLI configuration file",
 	"--confirm":           "Confirm the target as PROJECT/ENVIRONMENT",
+	"--current-replicas":  "Scale only if the role is configured for this many replicas",
 	"--delete-token":      "Delete the stored token before removing the context",
 	"--detailed-exitcode": "With --dry-run, exit 5 for changes, 0 for none, or 1 on failure",
 	"--diff":              "Compare the applied and planned fields",
