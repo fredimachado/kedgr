@@ -443,6 +443,7 @@ const (
 	HandoffAppNotRunning          Code = "handoff.app_not_running"
 	HandoffPurgeState             Code = "handoff.purge_state"
 	HandoffPurgeVolumeFailed      Code = "handoff.purge_volume_failed"
+	HandoffPurgeInterrupted       Code = "handoff.purge_interrupted"
 	MigrateOneServerOnly          Code = "handoff.one_server_only"
 
 	PreviousUpdateUnsettled   Code = "runtime.previous_update_unsettled"
@@ -1074,6 +1075,7 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: HandoffAppNotRunning, text: "an app of the environment is not running on this server", kind: actionable, operationPrivate: true},
 	{code: HandoffPurgeState, text: "the move holds no completion here", kind: actionable, operationPrivate: true},
 	{code: HandoffPurgeVolumeFailed, text: "a volume of the moved copy could not be removed: run kedgr migrate --cleanup again", advice: "run kedgr migrate --cleanup again", kind: actionable, operationPrivate: true},
+	{code: HandoffPurgeInterrupted, text: "the purge of the moved volumes was interrupted: run kedgr migrate --cleanup again", advice: "run kedgr migrate --cleanup again", kind: actionable},
 	{code: MigrateOneServerOnly, text: "kedgr migrate moves an environment whose cluster has one server", kind: actionable},
 
 	{code: PreviousUpdateUnsettled, text: "deadline exceeded before the previous service update settled", kind: category},

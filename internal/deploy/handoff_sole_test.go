@@ -133,6 +133,10 @@ func TestMigrateRefusesAClusterOfSeveralServers(t *testing.T) {
 			{"verify", func() error { return f.ctrl.VerifyWorkloads(ctx, apps[0]) }},
 			{"volume intact", func() error { _, err := f.ctrl.HandoffVolumeIntact(ctx, vols[0]); return err }},
 			{"purge", func() error { return f.ctrl.PurgeHandoff(ctx, parkActor, attempt) }},
+			{"purge operation", func() error {
+				_, err := f.ctrl.HandoffPurge(ctx, admin, Request{DeployRequest: api.DeployRequest{RequestID: "purge"}}, attempt)
+				return err
+			}},
 			{"sole host", func() error { _, err := f.ctrl.SoleHost(ctx); return err }},
 		} {
 			refused(t, step.name, step.call())

@@ -385,6 +385,9 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 	if req.Kind == handoffPullKind {
 		return c.runHandoffPull(ctx, req)
 	}
+	if req.Kind == handoffPurgeKind {
+		return c.runHandoffPurge(ctx, actor, req)
+	}
 	if req.Kind == "prune" {
 		if !actor.Admin {
 			return failedAt(stepPruneAuthorization, errSessionAdmin)

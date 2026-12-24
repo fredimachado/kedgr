@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -15,6 +16,7 @@ import (
 	"kedgr/internal/scope"
 	"kedgr/internal/setup"
 	"kedgr/internal/state"
+	"kedgr/internal/strictjson"
 )
 
 // The fixed texts of kedgr migrate --cleanup (plan-39 slice 9, C39-15).
@@ -475,8 +477,27 @@ func cleanupAgent(id scope.ID, token, listen string) handoffAgent {
 	return handoffAgent{c: agentclient.NewHTTPClient(), t: t}
 }
 
+// operationID is the form of the IDs an agent's store gives its operations.
+var operationID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// purge asks the agent to remove the volumes the move copied, and returns once they are gone. The agent answers 204 for a
+// purge that has ended, and 202 with its operation for one that goes on. An agent without the operation sends only 204.
 func (a handoffAgent) purge(ctx context.Context, attempt string) error {
-	return a.call(ctx, http.MethodPost, "handoff/purge", "", api.HandoffAttempt{Attempt: attempt}, nil)
+	r, err := a.do(ctx, http.MethodPost, "handoff/purge", "", api.HandoffAttempt{Attempt: attempt})
+	if err != nil {
+		return err
+	}
+	switch r.Status {
+	case http.StatusNoContent:
+		return nil
+	case http.StatusAccepted:
+		var accepted api.OperationAccepted
+		if strictjson.Unmarshal(r.Data, &accepted) == nil && operationID.MatchString(accepted.OperationID) &&
+			agentclient.ValidOperationEventsURL(a.t, accepted) {
+			return a.wait(ctx, accepted.OperationID)
+		}
+	}
+	return errPurgeUnconfirmed
 }
 
 // runCleanup is kedgr migrate --cleanup. The environment is resolved without credentials, and the local entry's token only

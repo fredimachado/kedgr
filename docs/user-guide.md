@@ -2395,7 +2395,7 @@ Each app keeps its newest `deploy.retain` release IDs (default 5) and its applie
 
 When a failed operation has no more detailed public cause, its reason names the step, for example `deploy failed before the rollout: image inspection`. For older failed records without a stored reason, history shows the public error category, or `operation failed` if that category cannot be shown. It cannot recover the step for those older records. Text and `--json` show the same reason.
 
-Some operations belong to no app: `prune`, `destroy`, `restore --into`, and the steps of `kedgr migrate` that stop an environment (`park`) and pull its images (`handoff_pull`). List them by leaving out the app:
+Some operations belong to no app: `prune`, `destroy`, `restore --into`, and the steps of `kedgr migrate` that stop an environment (`park`), pull its images (`handoff_pull`) and, with `--cleanup`, remove the volumes it moved (`handoff_purge`). List them by leaving out the app:
 
 ```bash
 kedgr history -e prod
@@ -4572,6 +4572,8 @@ kedgr migrate --cleanup -e prod --host ops@192.168.50.5
 ```
 
 It refuses a copy whose move has not finished, and a server your CLI configuration still points at. It first removes the environment's stopped one-off containers. These are the hook, migration and command containers whose labels name this project and environment (`kedgr.project`, `kedgr.environment`) and mark them as one-off (`kedgr.oneoff`). A one-off container that is still running is kept and named. `--dry-run` names the containers it would remove. Cleanup removes only the volumes whose identity matches what the move recorded. A volume replaced since is kept and named with `kept: this volume was replaced after the move`. Then it removes the environment's state, key and now-empty directory under `/var/lib/kedgr/environments/<project>`. It removes the project's directory if it is also empty, with no other environments left in it. When that was the server's last environment, it stops and disables `kedgr.service` and moves `/etc/kedgr/agent.json` aside as `agent.json.retired-<time>`. The images the environment used, any container without the required labels, and the network of an environment whose agent is retired all stay on the old server. When other environments stay, cleanup removes the network if nothing uses it. An interrupted cleanup resumes from its record on the server when run again.
+
+A purge of large volumes goes on when the command is interrupted or loses its connection. Run the same command again when it has finished. Until then the command stops with `an earlier purge of the moved volumes is still running: run kedgr migrate --cleanup again when it has finished`. A `kedgr` older than the old server's agent does not wait for a purge that takes more than 10 seconds: it stops without removing the state, and the same command finishes the cleanup once the purge has ended.
 
 Cleanup asks the old server's agent with the token your CLI configuration finds for the environment. The old server knows only the tokens from before the move, so it refuses a token you made on the new server since, and cleanup stops with `the old server does not accept the token of the local CLI configuration`. For that one command, set the variable the entry names (`--token-env`) to an `admin` token from before the move. The CLI reads the variable before the credential store.
 

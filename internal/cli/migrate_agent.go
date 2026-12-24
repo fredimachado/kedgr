@@ -38,6 +38,9 @@ var errAgentUnreachable = errors.New("the agent could not be reached")
 // show that the volumes the move imported are gone (R472-F3).
 var errDiscardUnconfirmed = errors.New("the agent did not confirm that it removed the volumes this move imported")
 
+// errPurgeUnconfirmed is a purge answered with a success that shows neither its end nor its operation.
+var errPurgeUnconfirmed = errors.New("the agent did not confirm that it removed the volumes the move copied: run kedgr migrate --cleanup again")
+
 // refusedWith reports whether err is the agent's refusal with status.
 func refusedWith(err error, status int) bool {
 	var refusal *handoffRefusal
@@ -221,12 +224,16 @@ var errOperationFailed = errors.New("the operation did not succeed")
 
 // operationFailure is the error of an operation that ended other than succeeded: its public error, projected by the agent
 // from the operation's typed reason record (or the frozen legacy reader for older rows), with the token redacted, or
-// errOperationFailed (review S8-F5).
+// errOperationFailed (review S8-F5). A purge's error hides its category, so its reason, which says what to do, comes first.
 func (a handoffAgent) operationFailure(op api.Operation) error {
-	if op.Error == "" {
+	text := op.Error
+	if op.Kind == "handoff_purge" && agentclient.PrintableMessage(op.Reason) {
+		text = op.Reason
+	}
+	if text == "" {
 		return errOperationFailed
 	}
-	return errors.New(safeSecretText(op.Error, a.t.Token))
+	return errors.New(safeSecretText(text, a.t.Token))
 }
 
 // wait reads the operation until it ends, and fails unless it succeeded.

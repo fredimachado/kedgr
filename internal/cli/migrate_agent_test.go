@@ -254,6 +254,24 @@ func droppedConnection(*http.Request) (*http.Response, error) {
 	return nil, errors.New("connection reset by peer")
 }
 
+// A purge goes on without its client: one dropped connection while its operation is read does not fail it.
+func TestHandoffPurgeRetriesATransientRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base, _ := url.Parse("http://agent.invalid")
+		target := &agentclient.Target{Project: "shop", Env: "dev", Base: base, Prefix: "/v1/projects/shop/environments/dev/", Token: "secret-token"}
+		accepted := func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			jsonReply(http.StatusAccepted, purgeAccepted)(w, nil)
+			return w.Result(), nil
+		}
+		tr := &handoffTransport{replies: []func(*http.Request) (*http.Response, error){accepted, operationReply("running"), droppedConnection, operationReply("succeeded")}}
+		a := handoffAgent{c: &http.Client{Transport: tr}, t: target}
+		if err := a.purge(t.Context(), moveAttempt); err != nil || tr.reads != 4 {
+			t.Fatalf("purge: %v after %d requests, want nil after 4", err, tr.reads)
+		}
+	})
+}
+
 // One dropped connection while wait reads a handoff operation is retried with the operation read's own backoff, so the run
 // sees the operation end instead of an unreachable agent (council PB-F3). A cancelled run still ends the read at once with
 // its cause, not as an unreachable agent.

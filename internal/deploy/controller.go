@@ -90,7 +90,7 @@ func (req Request) ForMove(attempt, from, to string) Request {
 }
 
 // requestSum is the hash that makes a resent request the same request: everything but its id and dry run, with the
-// connector app of an ingress admission and the move of a park, a pull or a handoff start.
+// connector app of an ingress admission and the move of a park, a pull, a purge or a handoff start.
 func requestSum(req Request) ([32]byte, error) {
 	// An ingress admission records the connector app before hashing the request.
 	hashReq := req
@@ -593,7 +593,7 @@ func (c *Controller) Admit(ctx context.Context, actor Actor, req Request) (state
 	if req.AllowRecreate && !actor.Admin {
 		return state.Operation{}, false, errAllowRecreateAdmin
 	}
-	if (req.Kind == "park" || req.Kind == handoffPullKind || req.handoffServices != nil) && !actor.Admin {
+	if (req.Kind == "park" || req.Kind == handoffPullKind || req.Kind == handoffPurgeKind || req.handoffServices != nil) && !actor.Admin {
 		return state.Operation{}, false, errors.New("administrator required")
 	}
 	sum, err := requestSum(req)
@@ -821,6 +821,10 @@ func (c *Controller) Recover(ctx context.Context) error {
 	if op.Kind == handoffPullKind && op.State == "running" {
 		// A pull changes nothing but the images Docker holds: the move's next run pulls again what is not marked pulled.
 		return c.finishRecovery(ctx, op, failedAt(stepPullInterrupted, errPullInterrupted))
+	}
+	if op.Kind == handoffPurgeKind && op.State == "running" {
+		// A purge records each volume's outcome as it happens: the next cleanup goes on with the volumes that have none.
+		return c.finishRecovery(ctx, op, failedAt(stepOperationResolution, errPurgeInterrupted))
 	}
 	before, after := recordedSchema(op, intents)
 	var ev reason.Reason

@@ -223,13 +223,15 @@ func (c *Controller) HandoffInventory(ctx context.Context) ([]state.HandoffApp, 
 // a park recorded. They stay on the source whatever the phase, so its status keeps showing them after the park. A volume
 // the park recorded is never listed here. On a restoring source a handoff start applies a new release with the recorded
 // digest, so that release is read too: the status must still answer after a start whose response was lost (review S5-F1).
+// Docker keeps the read of a volume waiting while it deletes that volume, so a read that fails during a purge is
+// ErrPurgeRunning.
 func (c *Controller) HandoffStays(ctx context.Context, apps []state.HandoffApp, recorded []state.HandoffVolume) ([]UnmovableVolume, error) {
 	if _, err := c.soleHost(ctx); err != nil {
 		return nil, err
 	}
 	_, stays, err := c.handoffVolumes(ctx, apps, true)
 	if err != nil {
-		return nil, err
+		return nil, c.orPurgeRunning(ctx, err)
 	}
 	return slices.DeleteFunc(stays, func(v UnmovableVolume) bool {
 		return slices.ContainsFunc(recorded, func(r state.HandoffVolume) bool { return r.Name == v.Name })

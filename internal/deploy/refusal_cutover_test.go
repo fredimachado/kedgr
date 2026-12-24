@@ -413,6 +413,7 @@ var codesAfterLegacyFreeze = map[reason.Code]bool{
 	reason.CloudflareAccountConflict: true,
 	reason.HandoffReplicaOffPin:      true,
 	reason.HandoffImagesUnconfirmed:  true,
+	reason.HandoffPurgeInterrupted:   true,
 	reason.ConnectorUnconfirmed:      true,
 }
 

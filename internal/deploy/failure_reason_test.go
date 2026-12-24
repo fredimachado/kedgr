@@ -438,7 +438,7 @@ func TestFailedComposeOperationHasReason(t *testing.T) {
 
 var testedNonDeployOperationKinds = []string{
 	"restart", "scale", "remove", "destroy", "restore", "exec", "run",
-	"prune", "ingress", "rollback", "park", handoffPullKind, handoffStartKind,
+	"prune", "ingress", "rollback", "park", handoffPullKind, handoffPurgeKind, handoffStartKind,
 }
 
 func TestFailedOperationKindHasReason(t *testing.T) {
@@ -466,6 +466,8 @@ func TestFailedOperationKindHasReason(t *testing.T) {
 				want = errParkState.Text()
 			case handoffPullKind:
 				want = errPullState.Text()
+			case handoffPurgeKind:
+				want = errRemoveState.Text()
 			case handoffStartKind:
 				req = req.forHandoff(nil)
 				req.Kind = "rollback"

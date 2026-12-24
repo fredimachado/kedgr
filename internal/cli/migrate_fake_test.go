@@ -43,25 +43,28 @@ type fakeMoveAgent struct {
 	srv       *httptest.Server
 
 	// The move routes.
-	absent     bool              // the agent does not host the environment: every request is refused 404
-	images     api.HandoffImages // GET handoff/images
-	parkStops  []string          // the apps a park stops; nil stops every app
-	failPark   bool              // a park stops parkStops, then fails and leaves the row stopping
-	holdPark   bool              // a park stops the apps and keeps running, holding the deploy lock, until releasePark
-	parkLock   string            // the park operation that holds the deploy lock
-	state      []byte            // GET handoff/state
-	completion []byte            // the target's stored seal
-	failSeal   int               // the next seals refused while the workloads run
-	stateKey   string            // the key ID GET handoff/state names; the row's when empty
-	parkTo     string            // a park records this destination instead of the one asked for
-	parkFrom   string            // a park records this origin instead of the one asked for
-	failPull   bool              // a pull's operation fails, with pullError as its public error
-	foreign    map[string]bool   // a purge keeps these volumes, replaced after the move, and records them foreign
-	onPurge    func()            // runs, under the lock, when a purge clears the move
-	volumesAs  string            // GET handoff leaves "volumes" out when "absent", or answers it null when "null"
-	statusBody string            // GET handoff answers 200 with this raw body instead of the row
-	refused    map[string]int    // each request "METHOD path" named here is refused with its status and changes nothing
-	discardAs  int               // POST handoff/discard answers this status with a page and changes nothing
+	absent     bool                      // the agent does not host the environment: every request is refused 404
+	images     api.HandoffImages         // GET handoff/images
+	parkStops  []string                  // the apps a park stops; nil stops every app
+	failPark   bool                      // a park stops parkStops, then fails and leaves the row stopping
+	holdPark   bool                      // a park stops the apps and keeps running, holding the deploy lock, until releasePark
+	parkLock   string                    // the park operation that holds the deploy lock
+	state      []byte                    // GET handoff/state
+	completion []byte                    // the target's stored seal
+	failSeal   int                       // the next seals refused while the workloads run
+	stateKey   string                    // the key ID GET handoff/state names; the row's when empty
+	parkTo     string                    // a park records this destination instead of the one asked for
+	parkFrom   string                    // a park records this origin instead of the one asked for
+	failPull   bool                      // a pull's operation fails, with pullError as its public error
+	foreign    map[string]bool           // a purge keeps these volumes, replaced after the move, and records them foreign
+	onPurge    func()                    // runs, under the lock, when a purge clears the move
+	purgeReads int                       // a purge answers 202 and ends at this read of purgeOperation; 0 answers 204 at once, as an older agent does
+	purgeEnd   *api.Operation            // with purgeReads, how the purge ends instead of clearing the move
+	purgeRaw   func(http.ResponseWriter) // POST handoff/purge answers so and changes nothing
+	volumesAs  string                    // GET handoff leaves "volumes" out when "absent", or answers it null when "null"
+	statusBody string                    // GET handoff answers 200 with this raw body instead of the row
+	refused    map[string]int            // each request "METHOD path" named here is refused with its status and changes nothing
+	discardAs  int                       // POST handoff/discard answers this status with a page and changes nothing
 	pullError  string
 	// downAfterDrop makes every request after the dropped one fail without an answer, as an agent that went away.
 	downAfterDrop, down bool
@@ -215,6 +218,9 @@ func (f *fakeMoveAgent) serve(w http.ResponseWriter, r *http.Request, key string
 		}
 		json.NewEncoder(w).Encode(out) //nolint:errcheck // The client reports a broken answer.
 	case r.Method == "GET" && len(parts) == 2 && parts[0] == "operations":
+		if parts[1] == purgeOperation {
+			f.readPurge()
+		}
 		op, ok := f.ops[parts[1]]
 		if !ok {
 			refuse(w, http.StatusNotFound, "no such operation")
@@ -426,6 +432,10 @@ func (f *fakeMoveAgent) moveRoute(w http.ResponseWriter, key, attempt, requestID
 			w.WriteHeader(http.StatusNoContent)
 		}
 	case "POST handoff/purge":
+		if f.purgeRaw != nil {
+			f.purgeRaw(w)
+			return true
+		}
 		f.purge(w, attempt)
 	case "POST handoff/resume":
 		if op, held := f.ops[f.parkLock]; held && op.State == "running" {
@@ -500,23 +510,56 @@ func (f *fakeMoveAgent) purge(w http.ResponseWriter, attempt string) {
 		refuse(w, http.StatusConflict, "the move holds no completion here")
 		return
 	}
+	if row.Phase == "moved" && f.purgeReads > 0 {
+		f.ops[purgeOperation] = api.Operation{ID: purgeOperation, Kind: "handoff_purge", State: "running"}
+		w.WriteHeader(http.StatusAccepted)
+		encode(w, purgeAccepted)
+		return
+	}
 	if row.Phase == "moved" {
-		for i := range row.Volumes {
-			v := &row.Volumes[i]
-			switch {
-			case !v.Movable:
-			case f.foreign[v.Name]:
-				v.Status = "foreign"
-			default:
-				v.Status = "purged"
-			}
-		}
-		row.Phase = "cleared"
-		if f.onPurge != nil {
-			f.onPurge()
-		}
+		f.clearPurged()
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (f *fakeMoveAgent) clearPurged() {
+	for i := range f.row.Volumes {
+		v := &f.row.Volumes[i]
+		switch {
+		case !v.Movable:
+		case f.foreign[v.Name]:
+			v.Status = "foreign"
+		default:
+			v.Status = "purged"
+		}
+	}
+	f.row.Phase = "cleared"
+	if f.onPurge != nil {
+		f.onPurge()
+	}
+}
+
+// purgeOperation is the operation of a purge that answers 202, and purgeAccepted that answer.
+const purgeOperation = "00112233445566778899aabbccddeeff"
+
+var purgeAccepted = api.OperationAccepted{OperationID: purgeOperation, EventsURL: "/v1/projects/shop/environments/dev/operations/" + purgeOperation + "/events"}
+
+// readPurge counts a read of the running purge and ends it at the last one: until then the move is not cleared.
+func (f *fakeMoveAgent) readPurge() {
+	op := f.ops[purgeOperation]
+	if op.State != "running" {
+		return
+	}
+	if f.purgeReads--; f.purgeReads > 0 {
+		return
+	}
+	if f.purgeEnd != nil {
+		f.ops[purgeOperation] = *f.purgeEnd
+		return
+	}
+	f.clearPurged()
+	op.State = "succeeded"
+	f.ops[purgeOperation] = op
 }
 
 // discard is the target's discard, as the agent's handleDiscard: each claim of an importing or imported volume is cleared,
