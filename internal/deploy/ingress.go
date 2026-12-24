@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"kedgr/internal/api"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
+	"unicode"
 
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/manifest"
@@ -122,10 +124,12 @@ type ingressSync struct {
 	rollback bool
 }
 
-// mergeRoutes builds the tunnel's new rule list. Kedgr's rules come first (sorted by hostname), every rule Kedgr does
-// not own keeps its relative order, and the final catch-all stays last. owned maps hostnames Kedgr owns to their state
-// rows; removable is the set of owned hostnames this run may remove. When there are conflicts the configuration is
-// returned unchanged, so the caller writes nothing.
+// mergeRoutes builds the tunnel's new rule list. A wanted hostname that has a rule keeps its place, so a run that changes
+// nothing returns the list as it was. Rules for new hostnames go to the front, sorted by hostname, and so does a rule
+// behind one that may take its requests, because the first match wins. Every other rule keeps its relative order, and the
+// final catch-all stays last. owned maps hostnames Kedgr owns to their state rows; removable is the set of owned
+// hostnames this run may remove. When there are conflicts the configuration is returned unchanged, so the caller writes
+// nothing.
 func mergeRoutes(cfg cloudflare.TunnelConfig, wants []RouteWant, owned map[string]state.IngressRoute, removable map[string]bool, replace bool) (cloudflare.TunnelConfig, []IngressChange, []string) {
 	rules := cfg.Ingress
 	catchAll := cloudflare.Rule{Service: "http_status:404"}
@@ -140,8 +144,7 @@ func mergeRoutes(cfg cloudflare.TunnelConfig, wants []RouteWant, owned map[strin
 	}
 	var changes []IngressChange
 	var conflicts []string
-	var kedgr []cloudflare.Rule
-	resolved := map[string]bool{}
+	kedgr := map[string]cloudflare.Rule{}
 	for _, w := range sorted {
 		existing := rulesFor(rules, w.Hostname)
 		owner, isOwned := owned[w.Hostname]
@@ -172,8 +175,7 @@ func mergeRoutes(cfg cloudflare.TunnelConfig, wants []RouteWant, owned map[strin
 		if ch.Route == "change" && single {
 			rule.Extra = existing[0].Extra
 		}
-		kedgr = append(kedgr, rule)
-		resolved[w.Hostname] = true
+		kedgr[w.Hostname] = rule
 		changes = append(changes, ch)
 	}
 	removed := map[string]bool{}
@@ -195,15 +197,43 @@ func mergeRoutes(cfg cloudflare.TunnelConfig, wants []RouteWant, owned map[strin
 	if len(conflicts) > 0 {
 		return cfg, changes, conflicts
 	}
-	out := kedgr
+	var stay []cloudflare.Rule
+	placed := map[string]bool{}
 	for _, r := range rules {
-		if r.Hostname != "" && (resolved[r.Hostname] || removed[r.Hostname]) {
+		if r.Hostname != "" && removed[r.Hostname] {
 			continue
 		}
-		out = append(out, r)
+		if own, ok := kedgr[r.Hostname]; ok {
+			// Once the hostname's rule is in stay, this also drops its other rules.
+			if slices.ContainsFunc(stay, func(s cloudflare.Rule) bool { return mayTakeRequestsOf(s.Hostname, r.Hostname) }) {
+				continue
+			}
+			placed[r.Hostname] = true
+			r = own
+		}
+		stay = append(stay, r)
 	}
-	out = append(out, catchAll)
+	var out []cloudflare.Rule
+	for _, h := range sortedKeys(kedgr) {
+		if !placed[h] {
+			out = append(out, kedgr[h])
+		}
+	}
+	out = append(append(out, stay...), catchAll)
 	return cloudflare.TunnelConfig{Ingress: out, Extra: cfg.Extra}, changes, conflicts
+}
+
+// mayTakeRequestsOf reports whether a rule for pattern, whatever its path, can match a request for hostname, a hostname
+// from a manifest. In cloudflared (Matches in ingress/rule.go, matchHost in ingress/ingress.go) a rule without a hostname
+// matches every host, and "*." matches any number of labels, but not the bare domain. cloudflared also compares the
+// lower-case ASCII form of a pattern. This errs on the side of yes: case is ignored, and a pattern with other characters
+// may match anything.
+func mayTakeRequestsOf(pattern, hostname string) bool {
+	pattern = strings.ToLower(pattern)
+	if suffix, ok := strings.CutPrefix(pattern, "*"); ok && strings.HasSuffix(hostname, suffix) {
+		return true
+	}
+	return pattern == "" || pattern == hostname || strings.ContainsFunc(pattern, func(r rune) bool { return r > unicode.MaxASCII })
 }
 
 // plan reads Cloudflare and state and returns what an apply would do. It changes nothing. removable decides which owned
