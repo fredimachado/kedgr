@@ -165,8 +165,20 @@ func (c *Controller) liveComposeWants(ctx context.Context, m manifest.Manifest, 
 	return composeRouteWants(app, hosts, targets), nil
 }
 
+// validComposeHostnameName refuses a name that the connector may not look up as this container. A lookup ignores case. The
+// service name is an alias that other projects can share, a local host name is the connector itself, and an IPv4 address,
+// also a short one such as 127.1 or 2130706433, is no name at all. Docker drops the final dot of a lookup but keeps it in
+// the container's name, so a name that ends in a dot is never found, and WEB.<network>. finds the alias web instead.
 func validComposeHostnameName(name, service string, ctr engine.ComposeContainer) bool {
-	return engine.ValidName(name) && name != service && (ctr.ID == "" || name != ctr.ID[:min(len(ctr.ID), 12)])
+	if !engine.ValidName(name) || strings.HasSuffix(name, ".") || ctr.ID != "" && name == ctr.ID[:min(len(ctr.ID), 12)] {
+		return false
+	}
+	switch host := strings.ToLower(name); host {
+	case strings.ToLower(service), "localhost", "ip6-localhost", "ip6-loopback":
+		return false
+	default:
+		return strings.Trim(host, "0123456789.") != ""
+	}
 }
 
 // composeRouteTarget is the container a service's hostnames route to. hide and custom are RouteWant's HideService and

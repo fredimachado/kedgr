@@ -437,6 +437,65 @@ func TestLiveComposeWantsRefuseUnusableTargets(t *testing.T) {
 		t.Errorf("empty declarations read inventory: %+v %v", got, err)
 	}
 }
+
+// A route's target is looked up from the connector, where Docker's DNS ignores case and drops a final dot, and where the
+// refused names can mean another project's service, the connector itself or nothing.
+func TestComposeHostnameTargetNames(t *testing.T) {
+	for _, tc := range []struct {
+		service, name string
+		ok            bool
+	}{
+		{"web", "web", false},
+		{"web", "WEB", false},
+		{"web", "Web", false},
+		{"web", "web.", false},
+		{"web", "WEB.kedgr.", false},
+		{"web", "plain.", false},
+		{"Web", "web", false},
+		{"web", "127.0.0.1", false},
+		{"web", "10.0.0.7", false},
+		{"web", "127.1", false},
+		{"web", "2130706433", false},
+		{"web", "localhost", false},
+		{"web", "LocalHost", false},
+		{"web", "ip6-localhost", false},
+		{"web", "IP6-Loopback", false},
+		{"web", "web-1", true},
+		{"web", "web.internal", true},
+		{"web", "web.kedgr", true},
+		{"web", "10-web", true},
+		{"web", "localhost-web", true},
+		{"Web", "shop-web", true},
+	} {
+		t.Run(tc.service+" as "+tc.name, func(t *testing.T) {
+			m := hostnameManifest()
+			a := m.Apps["db"]
+			a.Hostnames = []manifest.ComposeHostname{{Hostname: "web.example.com", Service: tc.service, Port: 80}}
+			m.Apps["db"] = a
+			container := servingWeb(tc.name)
+			container.ID, container.Service = strings.Repeat("a", 64), tc.service
+			c, _ := composeController(t, &fakeCompose{}, newComposeDocker(container))
+			raw := strings.Replace(hostnameConfig, `"web":{`, `"`+tc.service+`":{"container_name":"`+tc.name+`",`, 1)
+			checked := composeChecked{Config: hostnameConfigOf(t, raw), Plan: ComposePlan{Project: "shop-test-db", Services: []ComposeService{{Name: tc.service, Action: "create"}}}}
+
+			planned, plannedErr := c.plannedComposeWants(context.Background(), composeReq("names", hostnameComposeFile, m), checked)
+			live, liveErr := c.liveComposeWants(context.Background(), m, "db", a.Hostnames)
+			for _, got := range []struct {
+				path  string
+				wants []RouteWant
+				err   error
+			}{{"planned", planned, plannedErr}, {"live", live, liveErr}} {
+				if !tc.ok {
+					if !errors.Is(got.err, errComposeHostnameName) || len(got.wants) != 0 {
+						t.Errorf("%s: wants %+v, %v; want refusal %q", got.path, got.wants, got.err, errComposeHostnameName)
+					}
+				} else if got.err != nil || len(got.wants) != 1 || got.wants[0].Service != "http://"+tc.name+":80" {
+					t.Errorf("%s: wants %+v, %v; want a route to %s", got.path, got.wants, got.err, tc.name)
+				}
+			}
+		})
+	}
+}
 func TestComposeHostnameRefusalsArePublic(t *testing.T) {
 	for _, r := range []reason.Reason{errComposeHostnameService, errComposeHostnameReplicas, errComposeHostnameNetwork, errComposeHostnameTarget, errComposeHostnameName} {
 		if !PublicMessage(r.Text()) {
