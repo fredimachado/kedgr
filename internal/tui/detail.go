@@ -182,6 +182,9 @@ func replicaLine(st styles, r api.Replica, now time.Time, w int) string {
 			parts = append(parts, st.muted.Render(rc))
 		}
 	}
+	if n := r.TaskRestarts; n != nil && n.Count > 0 {
+		parts = append(parts, st.warn.Render("task restarts "+n.String()))
+	}
 	if r.OOMKilled != nil && *r.OOMKilled {
 		parts = append(parts, st.err.Bold(true).Render("OOM killed"))
 	}

@@ -91,7 +91,7 @@ func TestContainerReplicaCells(t *testing.T) {
 			want: ContainerCells{Uptime: "6d", Health: "no check", Restarts: "0", Restarted: false},
 		},
 		{
-			name: "swarm replica count 0",
+			name: "swarm replica from an older agent, count 0",
 			cr: ContainerReplica{Replica: Replica{
 				TaskID:       "T1",
 				State:        "running",
@@ -102,7 +102,7 @@ func TestContainerReplicaCells(t *testing.T) {
 			want: ContainerCells{Uptime: "3h", Health: "healthy", Restarts: "-", Restarted: false},
 		},
 		{
-			name: "swarm replica count 4",
+			name: "swarm replica from an older agent, count 4",
 			cr: ContainerReplica{Replica: Replica{
 				TaskID:       "T2",
 				State:        "running",
@@ -111,6 +111,26 @@ func TestContainerReplicaCells(t *testing.T) {
 				StartedAt:    timep(now.Add(-3 * time.Hour)),
 			}},
 			want: ContainerCells{Uptime: "3h", Health: "healthy", Restarts: "-", Restarted: false},
+		},
+		{
+			name: "swarm replica with no task restart",
+			cr:   ContainerReplica{Replica: Replica{TaskID: "T3", RestartCount: intp(7), TaskRestarts: &TaskRestarts{}}},
+			want: ContainerCells{Uptime: "-", Health: "-", Restarts: "0", Restarted: false},
+		},
+		{
+			name: "swarm replica with 3 task restarts",
+			cr:   ContainerReplica{Replica: Replica{TaskID: "T4", RestartCount: intp(0), TaskRestarts: &TaskRestarts{Count: 3}}},
+			want: ContainerCells{Uptime: "-", Health: "-", Restarts: "3", Restarted: true},
+		},
+		{
+			name: "swarm replica at the history ceiling",
+			cr:   ContainerReplica{Replica: Replica{TaskID: "T5", TaskRestarts: &TaskRestarts{Count: 4, AtLeast: true}}},
+			want: ContainerCells{Uptime: "-", Health: "-", Restarts: "4+", Restarted: true},
+		},
+		{
+			name: "unmanaged swarm replica with task restarts",
+			cr:   ContainerReplica{Unmanaged: true, Replica: Replica{TaskID: "T6", TaskRestarts: &TaskRestarts{Count: 2}}},
+			want: NoContainerCells(),
 		},
 		{
 			name: "unknown health nil count no start",

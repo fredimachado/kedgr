@@ -492,12 +492,44 @@ type service struct {
 }
 type task struct {
 	ID, ServiceID, NodeID, DesiredState string
-	Spec                                struct{ ContainerSpec struct{ Image string } }
-	Status                              struct {
+	Slot                                uint64
+	// Spec holds the service's environment values: compare it in memory, never log or return it.
+	Spec   json.RawMessage
+	Status struct {
 		State           string
 		ContainerStatus struct{ ContainerID string }
 	}
 }
+
+// taskGroup names the tasks that replace each other: those of one slot of a service, or of one node for a global service,
+// whose tasks have no slot. Only tasks of one spec group together, so a deploy or a restart starts the count again.
+type taskGroup struct {
+	service string
+	slot    uint64
+	node    string
+	spec    string
+}
+
+func groupOf(t task) taskGroup {
+	g := taskGroup{service: t.ServiceID, slot: t.Slot, spec: string(t.Spec)}
+	if t.Slot == 0 {
+		g.node = t.NodeID
+	}
+	return g
+}
+
+// endedByThemselves counts, per group, the tasks that ended without Swarm stopping them.
+func endedByThemselves(tasks []task) map[taskGroup]int {
+	ended := map[taskGroup]int{}
+	for _, t := range tasks {
+		switch t.Status.State {
+		case "failed", "rejected", "complete":
+			ended[groupOf(t)]++
+		}
+	}
+	return ended
+}
+
 type inspect struct {
 	ID           string `json:"Id"`
 	RestartCount int
@@ -661,8 +693,12 @@ func (e *Engine) Apps(ctx context.Context, opts ...AppsOption) ([]api.App, error
 // remoteAppsTimeout bounds Apps' reads on the registered servers for a caller whose context has no deadline.
 const remoteAppsTimeout = 5 * time.Second
 
-// remoteContext is the context of Apps' reads on the registered servers: a child of ctx that ends at half of what is left
-// of ctx's deadline, or after remoteAppsTimeout without one. The caller keeps the other half for its reads after Apps.
+// historyLimitTimeout bounds the read of the task history limit, which the answer can do without.
+const historyLimitTimeout = time.Second
+
+// remoteContext is the context of Apps' reads on the registered servers, and of its other reads that must leave the caller
+// time: a child of ctx that ends at half of what is left of ctx's deadline, or after remoteAppsTimeout without one. The
+// caller keeps the other half for its reads after Apps.
 func remoteContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if deadline, ok := ctx.Deadline(); ok {
 		return context.WithTimeout(ctx, time.Until(deadline)/2)
@@ -792,6 +828,8 @@ func (e *manager) SwarmApps(ctx context.Context) ([]api.App, map[string]string, 
 	}
 	apps := make([]api.App, 0, len(ss))
 	nodes := map[string]string{}
+	ended := endedByThemselves(tasks)
+	var restarted []*api.TaskRestarts
 	for _, s := range ss {
 		a := api.App{Ref: api.AppRef{Kind: "swarm", Name: s.Spec.Name}, ServiceID: s.ID, Roles: []api.Role{{Name: s.Spec.Name, Replicas: []api.Replica{}}}}
 		if s.Spec.Mode.Replicated != nil {
@@ -806,7 +844,14 @@ func (e *manager) SwarmApps(ctx context.Context) ([]api.App, map[string]string, 
 				continue
 			}
 			nodes[t.ID] = t.NodeID
-			r := api.Replica{TaskID: t.ID, ContainerID: t.Status.ContainerStatus.ContainerID, Image: t.Spec.ContainerSpec.Image, State: t.Status.State, Health: "unknown"}
+			var spec struct{ ContainerSpec struct{ Image string } }
+			if len(t.Spec) > 0 && json.Unmarshal(t.Spec, &spec) != nil {
+				return nil, nil, errors.New("invalid Docker response")
+			}
+			r := api.Replica{TaskID: t.ID, ContainerID: t.Status.ContainerStatus.ContainerID, Image: spec.ContainerSpec.Image, State: t.Status.State, Health: "unknown", TaskRestarts: &api.TaskRestarts{Count: ended[groupOf(t)]}}
+			if r.TaskRestarts.Count > 0 {
+				restarted = append(restarted, r.TaskRestarts)
+			}
 			if r.State == "running" {
 				a.Roles[0].Running++
 			}
@@ -814,7 +859,35 @@ func (e *manager) SwarmApps(ctx context.Context) ([]api.App, map[string]string, 
 		}
 		apps = append(apps, a)
 	}
+	if len(restarted) > 0 {
+		limit, known := e.taskHistoryLimit(ctx)
+		for _, n := range restarted {
+			// The listed task takes one of the places Swarm keeps for its slot.
+			n.AtLeast = !known || int64(n.Count) >= limit-1
+		}
+	}
 	return apps, nodes, nil
+}
+
+// taskHistoryLimit is how many tasks Swarm keeps for each slot. known is false when /info does not say in time.
+func (e *manager) taskHistoryLimit(ctx context.Context) (limit int64, known bool) {
+	var info struct {
+		Swarm struct {
+			Cluster struct {
+				Spec struct {
+					Orchestration struct{ TaskHistoryRetentionLimit *int64 }
+				}
+			}
+		}
+	}
+	half, cancel := remoteContext(ctx)
+	defer cancel()
+	limited, stop := context.WithTimeout(half, historyLimitTimeout)
+	defer stop()
+	if err := e.get(limited, "/info", &info); err != nil || info.Swarm.Cluster.Spec.Orchestration.TaskHistoryRetentionLimit == nil {
+		return 0, false
+	}
+	return *info.Swarm.Cluster.Spec.Orchestration.TaskHistoryRetentionLimit, true
 }
 
 // ReplicaInventory lists the daemon's containers once: its Compose apps, and the container of each Swarm task it runs.

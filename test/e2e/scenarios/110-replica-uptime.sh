@@ -1,6 +1,7 @@
 #!/bin/bash
 # 110-replica-uptime checks per-container uptime, health and restarts across the agent API, CLI (ps, describe, stats)
-# and TUI (Apps tab and Server tab) for both Swarm and Compose replicas.
+# and TUI (Apps tab and Server tab) for both Swarm and Compose replicas. A killed Swarm replica counts in the task
+# restarts of its slot until the app is restarted.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -256,7 +257,7 @@ stats_split() {
   raw=$(cat "$stats_out_file")
   stats_block_matches "$A" "1" "healthy" 0 <<<"$raw" || return 1
   stats_block_matches "$B" "0" "unhealthy" 0 <<<"$raw" || return 1
-  if ! stats_block_matches "$web_id1" "-" "healthy" 0 <<<"$raw" && ! stats_block_matches "$web_id2" "-" "healthy" 0 <<<"$raw"; then
+  if ! stats_block_matches "$web_id1" "0" "healthy" 0 <<<"$raw" && ! stats_block_matches "$web_id2" "0" "healthy" 0 <<<"$raw"; then
     return 1
   fi
   obs_stats_out=$raw
@@ -273,10 +274,10 @@ if wait_for "stats reports split Compose containers and web" stats_split || wait
   else
     fail "stats shows container B unhealthy with 0 restarts and uptime" "$obs_stats_out"
   fi
-  if stats_block_matches "$web_id1" "-" "healthy" 1 <<<"$obs_stats_out" || stats_block_matches "$web_id2" "-" "healthy" 1 <<<"$obs_stats_out"; then
-    pass "stats shows a Swarm web container healthy with restarts -"
+  if stats_block_matches "$web_id1" "0" "healthy" 1 <<<"$obs_stats_out" || stats_block_matches "$web_id2" "0" "healthy" 1 <<<"$obs_stats_out"; then
+    pass "stats shows a Swarm web container healthy with restarts 0"
   else
-    fail "stats shows a Swarm web container healthy with restarts -" "$obs_stats_out"
+    fail "stats shows a Swarm web container healthy with restarts 0" "$obs_stats_out"
   fi
   expect_eq "stats stderr is empty" "" "$obs_stats_err"
 else
@@ -337,7 +338,62 @@ c_side_ok=$(grep -Ec 'side/looper +[0-9]+[smhd] +● healthy +1 ' <<<"$server_sn
 expect_eq "Server tab shows one healthy side/looper row with 1 restart" "1" "$c_side_ok"
 c_side_bad=$(grep -Ec 'side/looper +[0-9]+[smhd] +✖ unhealthy +0 ' <<<"$server_snap" || true)
 expect_eq "Server tab shows one unhealthy side/looper row with 0 restarts" "1" "$c_side_bad"
-c_web=$(grep -Ec 'web/main +[0-9]+[smhd] +● healthy +- ' <<<"$server_snap" || true)
-expect_eq "Server tab shows two healthy web/main rows with restarts -" "2" "$c_web"
+c_web=$(grep -Ec 'web/main +[0-9]+[smhd] +● healthy +0 ' <<<"$server_snap" || true)
+expect_eq "Server tab shows two healthy web/main rows with restarts 0" "2" "$c_web"
+
+# 8. A killed Swarm replica: the new task of its slot counts 1, the other slot 0.
+out=$(d kill "$web_id1" 2>&1); code=$?
+expect_code "kill one web container" 0 "$code" "$out"
+
+new_id=
+web_replaced() {
+  local raw
+  raw=$(adm ps --all --json 2>/dev/null) || return 1
+  new_id=$(jq -er --arg dead "$web_id1" --arg kept "$web_id2" '
+    [.[] | select(.app_key == "web") | .roles[].replicas[]] as $r |
+    select(
+      ($r | length == 2) and
+      ($r | all(.health == "healthy" and (.container_id | type == "string" and length > 0) and .container_id != $dead)) and
+      ($r | any(.container_id == $kept and .task_restarts.count == 0))
+    ) |
+    $r[] | select(.container_id != $kept and .task_restarts.count == 1) | .container_id
+  ' <<<"$raw")
+}
+if wait_for "the killed web slot counts 1 task restart" web_replaced || wait_for "the killed web slot counts 1 task restart" web_replaced; then
+  pass "ps --json shows task_restarts 1 for the killed slot and 0 for the other"
+else
+  fail "ps --json shows task_restarts 1 for the killed slot and 0 for the other" "$(adm ps --all --json 2>&1)"
+  finish
+fi
+
+stats_counts() {
+  local raw
+  raw=$(adm stats 2>/dev/null) || return 1
+  stats_block_matches "$new_id" "1" "healthy" 0 <<<"$raw" && stats_block_matches "$web_id2" "0" "healthy" 0 <<<"$raw"
+}
+if wait_for "stats shows the task restart" stats_counts || wait_for "stats shows the task restart" stats_counts || wait_for "stats shows the task restart" stats_counts; then
+  pass "stats shows restarts 1 for the replaced web container and 0 for the other"
+else
+  fail "stats shows restarts 1 for the replaced web container and 0 for the other" "$(adm stats 2>&1)"
+fi
+
+# A restart starts the count again, while Swarm still lists the failed task.
+out=$(adm restart web 2>&1); code=$?
+expect_code "restart web after the kill" 0 "$code" "$out"
+
+web_counts_reset() {
+  local raw
+  raw=$(adm ps --all --json 2>/dev/null) || return 1
+  jq -e --arg a "$new_id" --arg b "$web_id2" '
+    [.[] | select(.app_key == "web") | .roles[].replicas[]] as $r |
+    ($r | length == 2) and
+    ($r | all(.container_id != $a and .container_id != $b and .task_restarts.count == 0))
+  ' <<<"$raw" >/dev/null
+}
+if wait_for "web task restarts are 0 after a restart" web_counts_reset || wait_for "web task restarts are 0 after a restart" web_counts_reset; then
+  pass "kedgr restart shows task_restarts 0 again"
+else
+  fail "kedgr restart shows task_restarts 0 again" "$(adm ps --all --json 2>&1)"
+fi
 
 finish

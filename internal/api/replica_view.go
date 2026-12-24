@@ -46,7 +46,7 @@ func (r Replica) Uptime(now time.Time) (d time.Duration, ok bool) {
 type ContainerCells struct {
 	Uptime    string // HumanAge of the uptime, or "-"
 	Health    string // "healthy", "starting", "unhealthy", "no check" or "-"
-	Restarts  string // Docker's restart count, or "-"
+	Restarts  string // Docker's restart count, the TaskRestarts of a Swarm replica, or "-"
 	Restarted bool   // the count is above 0
 }
 
@@ -81,7 +81,12 @@ func (c ContainerReplica) Cells(now time.Time) ContainerCells {
 	case c.Replica.Health == HealthNone:
 		cells.Health = "no check"
 	}
-	if c.Replica.TaskID == "" && c.Replica.RestartCount != nil {
+	// A Swarm replica's container is new after each failure, so Docker's count of it stays 0.
+	switch swarm := c.Replica.TaskID != ""; {
+	case swarm && c.Replica.TaskRestarts != nil:
+		cells.Restarts = c.Replica.TaskRestarts.String()
+		cells.Restarted = c.Replica.TaskRestarts.Count > 0
+	case !swarm && c.Replica.RestartCount != nil:
 		cells.Restarts = strconv.Itoa(*c.Replica.RestartCount)
 		cells.Restarted = *c.Replica.RestartCount > 0
 	}
