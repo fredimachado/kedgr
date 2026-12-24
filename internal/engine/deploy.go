@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"kedgr/internal/api"
@@ -186,6 +187,7 @@ type requestDeadline string
 const (
 	clientDeadline          requestDeadline = ""
 	streamDeadline          requestDeadline = "Docker stream requires a deadline"
+	answerDeadline          requestDeadline = "Docker exec requires a deadline" // ctx ends the wait for the answer, not its body
 	serviceMutationDeadline requestDeadline = "Docker service mutation requires a deadline"
 	registryDeadline        requestDeadline = "Docker registry request requires a deadline"
 	volumeMutationDeadline  requestDeadline = "Docker volume removal requires a deadline"
@@ -234,7 +236,22 @@ func unanswered(ctx context.Context, sent error, deadline time.Duration) error {
 // send sends a request and returns Docker's response, the time available to it, and either net/http's own error for a
 // request that got no response head, sent, or err for a request it could not send.
 func (e *client) send(ctx context.Context, version, method, path string, body []byte, auth *RegistryAuth, limit requestDeadline) (resp *http.Response, deadline time.Duration, sent, err error) {
-	req, err := http.NewRequestWithContext(ctx, method, "http://docker/"+version+path, bytes.NewReader(body))
+	reqCtx := ctx
+	if limit == answerDeadline {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
+		stop := context.AfterFunc(ctx, cancel)
+		if ctx.Err() != nil {
+			cancel() // AfterFunc cancels in a goroutine of its own, which the request can overtake.
+		}
+		defer func() {
+			// ctx still ends the reading of a refusal.
+			if resp != nil && resp.StatusCode < 300 {
+				stop()
+			}
+		}()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, method, "http://docker/"+version+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("invalid Docker request")
 	}
@@ -984,8 +1001,12 @@ func (e *daemon) ExecDiscard(ctx context.Context, id string, command []string) (
 // prints. A stdout that fails ends the run with its error, and so does a stdin that cannot be read. A stdin that
 // the command stopped taking is an error only when the command exited 0, since a non-zero exit code says more. ctx must have a
 // deadline. execID names the exec once it was created, also with an error: a start that failed may have reached Docker, and
-// Docker cannot stop an exec, so one whose wait ended early, such as at ctx's deadline, may still run.
+// Docker cannot stop an exec, so one whose wait ended early, such as at ctx's deadline, may still run. ExecRunning can tell
+// for one with neither stdin nor stdout, such as a job's (see execTail).
 func (e *daemon) ExecStream(ctx context.Context, id string, command []string, stdin io.Reader, stdout io.Writer, tailMax int) (exit int, tail string, execID string, err error) {
+	if stdin == nil && stdout == nil {
+		return e.execTail(ctx, id, command, tailMax)
+	}
 	buf := NewTailBuffer(tailMax)
 	if stdout == nil {
 		stdout = buf
@@ -1011,6 +1032,42 @@ func (e *daemon) ExecStream(ctx context.Context, id string, command []string, st
 		return code, buf.String(), execID, inErr
 	}
 	return code, buf.String(), execID, nil
+}
+
+// execTail is ExecStream without stdin and stdout. When ctx ends it returns at once, and the output is read on until the
+// command ends: once a write to an exec's closed output connection fails, Docker calls the exec ended, also while its command
+// runs. Nothing waits for that read, which the agent's exit ends too.
+func (e *daemon) execTail(ctx context.Context, id string, command []string, tailMax int) (exit int, tail string, execID string, err error) {
+	execID, body, err := e.startExec(ctx, id, command, answerDeadline)
+	if err != nil {
+		return 0, "", execID, err
+	}
+	var mu sync.Mutex // guards buf, which a write can still hold when ctx ends
+	buf := NewTailBuffer(tailMax)
+	ended := make(chan error, 1)
+	go func() {
+		err := dockerStream(body, writerFunc(func(p []byte) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if ctx.Err() != nil {
+				return len(p), nil
+			}
+			return buf.Write(p)
+		}), -1)
+		body.Close() //nolint:errcheck // The output read and exec exit status determine the result.
+		ended <- err
+	}()
+	select {
+	case err = <-ended:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	if err == nil {
+		exit, err = e.ExecExitCode(ctx, execID)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return exit, buf.String(), execID, err
 }
 
 // AttachStream attaches to a created container, calls start to start it, and streams like ExecStream: stdin is sent and
@@ -1133,21 +1190,31 @@ func (t *TailBuffer) String() string {
 // exec creates an exec in a container, starts it, hands the output stream to consume, and returns the exec's id and exit code.
 // The id is returned once the exec was created, also with an error: a start that failed may have reached Docker.
 func (e *daemon) exec(ctx context.Context, id string, command []string, consume func(io.Reader) error) (string, int, error) {
-	execID, err := e.createExec(ctx, id, command, false, false)
-	if err != nil {
-		return "", 0, err
-	}
-	resp, err := e.request(ctx, "POST", "/exec/"+execID+"/start", []byte(`{"Detach":false,"Tty":false}`), nil, streamDeadline)
+	execID, body, err := e.startExec(ctx, id, command, streamDeadline)
 	if err != nil {
 		return execID, 0, err
 	}
-	err = consume(resp.Body)
-	resp.Body.Close() //nolint:errcheck // The output read and exec exit status determine the result.
+	err = consume(body)
+	body.Close() //nolint:errcheck // The output read and exec exit status determine the result.
 	if err != nil {
 		return execID, 0, err
 	}
 	code, err := e.ExecExitCode(ctx, execID)
 	return execID, code, err
+}
+
+// startExec creates an exec without input in a container, starts it, and returns its id, as exec does, and its output stream.
+// limit says whether ctx ends that stream.
+func (e *daemon) startExec(ctx context.Context, id string, command []string, limit requestDeadline) (string, io.ReadCloser, error) {
+	execID, err := e.createExec(ctx, id, command, false, false)
+	if err != nil {
+		return "", nil, err
+	}
+	resp, err := e.request(ctx, "POST", "/exec/"+execID+"/start", []byte(`{"Detach":false,"Tty":false}`), nil, limit)
+	if err != nil {
+		return execID, nil, err
+	}
+	return execID, resp.Body, nil
 }
 
 // createExec creates an exec in a container and returns its id, ready to be put in a path. It always attaches stdout and
