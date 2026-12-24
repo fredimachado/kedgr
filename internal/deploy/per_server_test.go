@@ -1730,6 +1730,7 @@ func (r *perUnitReacher) Reach(_ context.Context, network, host string, port int
 }
 
 func (r *perUnitReacher) Get(context.Context, string, string, int, string, int) error { return nil }
+func (r *perUnitReacher) Running(context.Context, string) bool                        { return true }
 
 func TestVerifyDeployProbesEveryUnitAfterFirstUnitFailure(t *testing.T) {
 	f, _ := newEveryServerFixture(t, twoTierAPINodes())

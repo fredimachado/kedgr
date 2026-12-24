@@ -2235,7 +2235,7 @@ A role that is not ready fails the deploy before the switch, and the previous ve
 
 - `role web: not ready: HTTP 503, want 200`: the role answered with another status.
 - `role web: not ready: port 8080 did not answer HTTP`: nothing answered on the port.
-- `role web: readiness could not be checked on the network`: the helper could not run. A check that cannot run never counts as ready.
+- `role web: readiness could not be checked on the network`: the helper could not run. A check that cannot run never counts as ready. When the agent's server is drained or paused and no helper runs there yet, the deploy or rollback is refused before any change instead, and the refusal names the server.
 
 The plan and the dry run list the check, such as `role web: readiness GET /healthz wants 200 within 30s`. Plans and events show the path, so it must not hold a secret. See [Manifest keys](#manifest-keys) for the release status of `readiness`.
 

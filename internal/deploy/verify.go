@@ -24,6 +24,9 @@ type Reacher interface {
 	// Get asks GET path of host:port and wants status. nil: it answered status. A *WrongStatus: it answered another status.
 	// Any other error: nothing answered.
 	Get(ctx context.Context, network, host string, port int, path string, status int) error
+	// Running reports whether the next check on network would use a helper that runs already, so Docker attaches no new
+	// container. It is also true when Docker cannot tell. It changes nothing.
+	Running(ctx context.Context, network string) bool
 }
 
 // WrongStatus is a Get whose role answered with another status than the one it wants.
