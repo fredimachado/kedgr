@@ -317,8 +317,8 @@ step2_text=$("$CF_CLI_BIN" cloudflare connect --context "$dns_proj/$dns_env" --c
 for want in \
   "Cloudflare credentials need updating." \
   "Add account-wide permissions" \
-  "+ Access Apps and Policies Edit" \
-  "+ Access Organizations, Identity Providers, and Groups Edit" \
+  "+ Access Apps and Policies Write" \
+  "+ Access Organizations, Identity Providers, and Groups Write" \
   "Additional Cloudflare consent is required." \
   "resolved after authorization"; do
   grep -Fq "$want" <<<"$step2_text" || die "step 2 text preview missing $want" "$step2_text"
@@ -376,8 +376,8 @@ YML
 before_fresh_calls=$(curl_local -fsS "http://$addr/_fake/calls" | jq 'length') || die "read fake calls before step 2b"
 step2b_text=$("$CF_CLI_BIN" cloudflare connect --context "$nodns_proj/$nodns_env" --config "$cfg" --dry-run 2>"$work/step2b.err") || die "step 2b fresh Access text preview failed" "$(cat "$work/step2b.err")"
 for want in \
-  "Access Apps and Policies Edit" \
-  "Access Organizations, Identity Providers, and Groups Edit" \
+  "Access Apps and Policies Write" \
+  "Access Organizations, Identity Providers, and Groups Write" \
   "Cloudflare Tunnel Write" \
   "access.write" \
   "access-acct.write" \

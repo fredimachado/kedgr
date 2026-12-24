@@ -180,7 +180,7 @@ func TestGuideForCloudflareTokenLinksTheTemplateWithBothPermissions(t *testing.T
 	if name := parseLink(t, link).Query().Get("name"); name != "kedgr-demo-prod" {
 		t.Fatalf("token name %q, want kedgr-demo-prod", name)
 	}
-	if !strings.Contains(guideText(g), "Limit it to the zones") {
+	if !strings.Contains(guideText(g), zoneAdvice) {
 		t.Fatalf("guide %q does not say to limit the zones", guideText(g))
 	}
 
@@ -190,7 +190,7 @@ func TestGuideForCloudflareTokenLinksTheTemplateWithBothPermissions(t *testing.T
 	if want := []permissionGroup{{"c07321b023e944ff818fec44d8203567", "edit"}}; !slices.Equal(permissionGroups(t, link), want) {
 		t.Fatalf("with dns off the permission groups are %+v, want %+v", permissionGroups(t, link), want)
 	}
-	if strings.Contains(guideText(g), "Limit it to the zones") {
+	if strings.Contains(guideText(g), "zones") {
 		t.Fatalf("guide %q says to limit the zones although DNS is off", guideText(g))
 	}
 }
@@ -765,7 +765,7 @@ func TestSecretSetRefusesACloudflareTokenThatSeesNoZoneOfAHostname(t *testing.T)
 	server := countingSecretAgent(&calls)
 	defer server.Close()
 	code, out, errout := secretSetAtTerminal(t, "right-token", server.URL, secretManifestDir(t, ingressKedgrYML), "CF_TOKEN")
-	if code != 1 || !strings.Contains(errout, "not stored: the token sees no zone for api.example.com in account acct") || calls.Load() != 0 {
+	if code != 1 || !strings.Contains(errout, "not stored: the token sees no zone for api.example.com in account acct: it needs Zone > DNS > Write on that zone") || calls.Load() != 0 {
 		t.Fatalf("exit %d stderr %q (agent calls %d), want exit 1 with the refusal and no call", code, errout, calls.Load())
 	}
 	assertNotPrinted(t, "right-token", out, errout)
@@ -794,7 +794,7 @@ func TestSecretSetRefusesACloudflareTokenThatCannotReadTunnels(t *testing.T) {
 	server := countingSecretAgent(&calls)
 	defer server.Close()
 	code, out, errout := secretSetAtTerminal(t, "right-token", server.URL, secretManifestDir(t, ingressKedgrYML), "CF_TOKEN")
-	if code != 1 || !strings.Contains(errout, "not stored: the token cannot read tunnels in account acct") || calls.Load() != 0 {
+	if code != 1 || !strings.Contains(errout, "not stored: the token cannot read tunnels in account acct: it needs Account > Cloudflare Tunnel > Write") || calls.Load() != 0 {
 		t.Fatalf("exit %d stderr %q (agent calls %d), want exit 1 with the refusal and no call", code, errout, calls.Load())
 	}
 	assertNotPrinted(t, "right-token", out, errout)

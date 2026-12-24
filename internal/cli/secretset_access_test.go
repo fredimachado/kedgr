@@ -90,6 +90,9 @@ func seedAccess(t *testing.T, cf *cloudflare.Client) (policy, app string) {
 	return p.ID, a.ID
 }
 
+// zoneAdvice limits DNS to zones without narrowing the account permissions: a policy has one resource scope.
+const zoneAdvice = "Keep the account permissions in a policy for the whole account, and put DNS in a second policy limited to the zones with your hostnames."
+
 func TestAccessTokenTemplatePermissions(t *testing.T) {
 	tunnel := permissionGroup{"c07321b023e944ff818fec44d8203567", "edit"}
 	dnsEdit := permissionGroup{"dns", "edit"}
@@ -123,13 +126,16 @@ func TestAccessTokenTemplatePermissions(t *testing.T) {
 			if name := parseLink(t, link).Query().Get("name"); name != "kedgr-demo-prod" {
 				t.Fatalf("token name %q, want kedgr-demo-prod", name)
 			}
-			for _, phrase := range []string{"Access: Apps and Policies > Edit", "Access: Organizations, Identity Providers, and Groups > Edit", "one-time PIN"} {
+			for _, phrase := range []string{"Access: Apps and Policies > Write", "Access: Organizations, Identity Providers, and Groups > Write", "one-time PIN"} {
 				if strings.Contains(text, phrase) != tc.access {
 					t.Errorf("guide mentions %q = %v, want %v:\n%s", phrase, !tc.access, tc.access, text)
 				}
 			}
-			if strings.Contains(text, "Limit it to the zones") != tc.dns {
+			if strings.Contains(text, "\n"+zoneAdvice) != tc.dns || strings.Contains(text, "zones") != tc.dns {
 				t.Errorf("zone advice with DNS %v:\n%s", tc.dns, text)
+			}
+			if strings.Contains(text, "Edit") {
+				t.Errorf("guide names a permission Edit:\n%s", text)
 			}
 		})
 	}
@@ -218,8 +224,8 @@ func TestAccessSecretPreflightReadsOnly(t *testing.T) {
 			}
 		}
 	})
-	appsRefusal := "not stored: the token cannot read Cloudflare Access applications and policies in account acct: it needs Account > Access: Apps and Policies > Edit"
-	orgRefusal := "not stored: the token cannot read the Cloudflare Zero Trust organization and identity providers in account acct: it needs Account > Access: Organizations, Identity Providers, and Groups > Edit"
+	appsRefusal := "not stored: the token cannot read Cloudflare Access applications and policies in account acct: it needs Account > Access: Apps and Policies > Write"
+	orgRefusal := "not stored: the token cannot read the Cloudflare Zero Trust organization and identity providers in account acct: it needs Account > Access: Organizations, Identity Providers, and Groups > Write"
 	for _, tc := range []struct {
 		name, path string
 		status     int

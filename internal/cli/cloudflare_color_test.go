@@ -36,7 +36,7 @@ Secret        CF_API_TOKEN
 Cloudflare credentials need updating.
 
 Add account-wide permissions:
-  + Access Apps and Policies Edit
+  + Access Apps and Policies Write
 
 Added permissions:
   + DNS Write (example.com, zone)
@@ -71,7 +71,7 @@ func TestCloudflareConnectTextColor(t *testing.T) {
 		"\x1b[1mRetained for cleanup:\x1b[0m",
 		"\x1b[1mRemoved permissions:\x1b[0m",
 		"\x1b[1mPermissions to verify after authorization:\x1b[0m",
-		"  \x1b[32m+ Access Apps and Policies Edit\x1b[0m",
+		"  \x1b[32m+ Access Apps and Policies Write\x1b[0m",
 		"  \x1b[32m+ DNS Write (example.com, zone)\x1b[0m",
 		"  \x1b[33m~ Zone Read (old.example, old)\x1b[0m",
 		"  \x1b[31m- Old permission (account)\x1b[0m",

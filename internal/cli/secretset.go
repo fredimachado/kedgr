@@ -172,7 +172,7 @@ func cloudflareCheck(m *manifest.Manifest, env string, applied appliedAccount) f
 		}
 		if _, err := cf.FindTunnel(ctx, account, tunnel); err != nil {
 			if cloudflare.Refused(err) {
-				return refuse("the token cannot read tunnels in account " + account + ": it needs Account > Cloudflare Tunnel > Edit")
+				return refuse("the token cannot read tunnels in account " + account + ": it needs Account > Cloudflare Tunnel > Write")
 			}
 			return unreachable()
 		}
@@ -183,7 +183,7 @@ func cloudflareCheck(m *manifest.Manifest, env string, applied appliedAccount) f
 			}
 			if _, err := cf.FindZone(ctx, account, host); err != nil {
 				if cloudflare.Refused(err) {
-					return refuse("the token sees no zone for " + host + " in account " + account + ": it needs Zone > DNS > Edit on that zone")
+					return refuse("the token sees no zone for " + host + " in account " + account + ": it needs Zone > DNS > Write on that zone")
 				}
 				return unreachable()
 			}
@@ -192,7 +192,7 @@ func cloudflareCheck(m *manifest.Manifest, env string, applied appliedAccount) f
 		if !access {
 			return checkResult{notes: notes}
 		}
-		// Reads cannot show Edit permission; the agent maps a refused first Access write to the permission it lacks.
+		// Reads cannot show Write permission; the agent maps a refused first Access write to the permission it lacks.
 		_, err := cf.AccessInventory(ctx, account)
 		switch {
 		case err == nil:
@@ -200,9 +200,9 @@ func cloudflareCheck(m *manifest.Manifest, env string, applied appliedAccount) f
 		case errors.Is(err, cloudflare.ErrAccessOrganizationMissing):
 			notes = append(notes, "not ready: account "+account+" has no Cloudflare Zero Trust team name; set up Zero Trust before publishing a protected hostname")
 		case errors.Is(err, cloudflare.ErrAccessOrganizationsRefused):
-			return refuse("the token cannot read the Cloudflare Zero Trust organization and identity providers in account " + account + ": it needs Account > Access: Organizations, Identity Providers, and Groups > Edit")
+			return refuse("the token cannot read the Cloudflare Zero Trust organization and identity providers in account " + account + ": it needs Account > Access: Organizations, Identity Providers, and Groups > Write")
 		case errors.Is(err, cloudflare.ErrAccessAppsRefused):
-			return refuse("the token cannot read Cloudflare Access applications and policies in account " + account + ": it needs Account > Access: Apps and Policies > Edit")
+			return refuse("the token cannot read Cloudflare Access applications and policies in account " + account + ": it needs Account > Access: Apps and Policies > Write")
 		default:
 			return unreachable()
 		}
@@ -222,12 +222,12 @@ func cloudflareGuide(name, token string, dns, access bool) secretGuide {
 			perms = append(perms, cloudflarePermission{Key: p.TemplateKey, Type: p.TemplateType})
 		}
 	}
-	labels := []string{"Account > Cloudflare Tunnel > Edit"}
+	labels := []string{"Account > Cloudflare Tunnel > Write"}
 	if dns {
-		labels = append(labels, "Zone > DNS > Edit")
+		labels = append(labels, "Zone > DNS > Write")
 	}
 	if access {
-		labels = append(labels, "Account > Access: Apps and Policies > Edit", "Account > Access: Organizations, Identity Providers, and Groups > Edit")
+		labels = append(labels, "Account > Access: Apps and Policies > Write", "Account > Access: Organizations, Identity Providers, and Groups > Write")
 	}
 	keys, _ := json.Marshal(perms) //nolint:errcheck // Each permission has only the string fields Key and Type.
 	link := cloudflareTokenTemplate + url.QueryEscape(string(keys)) + "&name=" + url.QueryEscape(token)
@@ -241,12 +241,13 @@ func cloudflareGuide(name, token string, dns, access bool) secretGuide {
 		"  " + link,
 	}
 	if dns {
-		intro = append(intro, "Limit it to the zones that hold your hostnames.")
+		// The link fills in one policy, and a policy has one resource scope: limiting it to zones narrows the account permissions too.
+		intro = append(intro, "Keep the account permissions in a policy for the whole account, and put DNS in a second policy limited to the zones with your hostnames.")
 	}
 	if access {
 		intro = append(intro,
 			"Access: Apps and Policies lets Kedgr manage the Access applications and allow policies of protected hostnames.",
-			"Access: Organizations, Identity Providers, and Groups lets it read the Zero Trust team name and add the one-time PIN login when the account has none; adding a login method needs Edit.")
+			"Access: Organizations, Identity Providers, and Groups lets it read the Zero Trust team name and add the one-time PIN login when the account has none; adding a login method needs Write.")
 	}
 	return secretGuide{intro: intro}
 }

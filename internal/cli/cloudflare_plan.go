@@ -980,9 +980,9 @@ func splitAddedAccessPermissions(added []string) (accessLabels, other []string) 
 	for _, item := range added {
 		switch item {
 		case "Access: Apps and Policies Write (account)":
-			accessLabels = append(accessLabels, "Access Apps and Policies Edit")
+			accessLabels = append(accessLabels, "Access Apps and Policies Write")
 		case "Access: Organizations, Identity Providers, and Groups Write (account)":
-			accessLabels = append(accessLabels, "Access Organizations, Identity Providers, and Groups Edit")
+			accessLabels = append(accessLabels, "Access Organizations, Identity Providers, and Groups Write")
 		default:
 			other = append(other, item)
 		}
