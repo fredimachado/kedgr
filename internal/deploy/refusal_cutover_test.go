@@ -274,7 +274,8 @@ func (f *runWaitErrFake) DiagnoseContainer(context.Context, string) (engine.Cont
 }
 
 func (f *runWaitErrFake) LogTail(context.Context, string, int, int) (string, bool, error) {
-	return string(f.logs), false, nil
+	f.log("tail")
+	return string(f.logs), false, f.logsErr
 }
 
 func TestOneOffTimeoutUsesTypedFlag(t *testing.T) {
@@ -305,6 +306,33 @@ func TestOneOffTimeoutUsesTypedFlag(t *testing.T) {
 			}
 			if got.Err != "one-off outcome uncertain" {
 				t.Fatalf("err = %q, want %q", got.Err, "one-off outcome uncertain")
+			}
+		})
+	})
+
+	// The capture notes precede the timeout in the diagnostic's error, so its text does not start with the timeout.
+	t.Run("timeout_with_a_failed_log_read_reports_limit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fake := &runWaitErrFake{
+				runFake: newRunFake(),
+				waitErr: context.DeadlineExceeded,
+				logsErr: errors.New("docker disconnected"),
+			}
+			c, _, _ := runFixtureWithStore(t, runManifest("main"), openDurableStore(t))
+			c.Engine = fake
+			c.Hosts = hostOf(fake)
+			req := runRequest("r-timeout-no-log", "sleep", "30")
+			req.Timeout = "5s"
+			op, _, err := admit(t, c, context.Background(), runAdmin, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := waitOperation(t, c, op.ID)
+			if calls := fake.callList(); !strings.Contains(calls, "tail") {
+				t.Fatalf("calls %s, want a log read", calls)
+			}
+			if got.State != "failed" || got.Err != "run timed out after 5s" {
+				t.Fatalf("outcome = (%s, %q), want (failed, %q)", got.State, got.Err, "run timed out after 5s")
 			}
 		})
 	})
