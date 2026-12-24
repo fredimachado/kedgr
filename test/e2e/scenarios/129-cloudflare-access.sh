@@ -48,7 +48,6 @@ tag="$repo:fake"
 scope="kedgr:$PROJECT/$ENVN"
 guide_script="$work/guide.sh"
 guide_steps="$work/guide.json"
-guide_err="$work/guide.err"
 guide_out="$LOG/tui-access-$nonce"
 refusal='Cloudflare Access needs Apps and Policies Edit permission'
 app_a='' app_b='' policy='' adopt_app='' adopt_policy=''
@@ -221,7 +220,7 @@ cleanup() {
       else cleanup_fail 'wait for connector task containers'; fi
     else cleanup_fail 'confirm connector image ownership'; fi
   fi
-  rm -f "$token_file" "$auth_file" "$cf_pid" "$guide_script" "$guide_steps" "$guide_err" "$work/listing.err" "$work/doctor.err" \
+  rm -f "$token_file" "$auth_file" "$cf_pid" "$guide_script" "$guide_steps" "$work/listing.err" "$work/doctor.err" \
     "$work/connector.tar" "$work/stage/usr/local/bin/cloudflared" "$work/kedgr.yml" || cleanup_fail 'remove private fixture files'
   if [ -d "$work/stage" ]; then
     rmdir "$work/stage/usr/local/bin" "$work/stage/usr/local" "$work/stage/usr" "$work/stage" || cleanup_fail 'remove staging directories'
@@ -316,29 +315,32 @@ KEDGR_ACCESS_GUIDE_TOKEN=$(cat "$token_file") || die 'read fake token'
 export KEDGR_ACCESS_GUIDE_TOKEN
 cat >"$guide_script" <<SH || die 'write guide command'
 export KEDGR_CLOUDFLARE_API_URL='http://$addr/client/v4'
-exec '$BIN' secret set CF_API_TOKEN -e '$ENVN' --config '$RUN/admin.json' --manifest-dir '$MAN' 2> >(tee '$guide_err' >&2)
+exec '$BIN' secret set CF_API_TOKEN -e '$ENVN' --config '$RUN/admin.json' --manifest-dir '$MAN'
 SH
 cat >"$guide_steps" <<JSON || die 'write guide steps'
 [
  {"wait_text":"Enter an existing API token", "timeout":"30s"},
  {"type":"2"}, {"keys":["enter"]},
  {"wait_text":"Value of CF_API_TOKEN (hidden", "timeout":"30s"},
+ {"snapshot":"guide"},
  {"type":"$KEDGR_ACCESS_GUIDE_TOKEN"}, {"keys":["enter"]},
  {"wait_text":"checked: the token can read Cloudflare Access", "timeout":"30s"},
  {"snapshot":"checked"}, {"expect_exit":0}
 ]
 JSON
-out=$("$TUI_BIN" --command "bash $guide_script" --size 200x40 --script "$guide_steps" --out "$guide_out" --timeout 90s --redact-env KEDGR_ADMIN_TOKEN 2>&1); code=$?
+out=$("$TUI_BIN" --command "bash $guide_script" --size 1000x40 --script "$guide_steps" --out "$guide_out" --timeout 90s --redact-env KEDGR_ADMIN_TOKEN 2>&1); code=$?
 rm -f "$guide_steps" || die 'remove guide steps'
 token_set=1
 expect_code 'guided token entry' 0 "$code" "$out"
-if grep -rqF -e "$KEDGR_ACCESS_GUIDE_TOKEN" "$guide_out" "$guide_err"; then
+if grep -rqF -e "$KEDGR_ACCESS_GUIDE_TOKEN" "$guide_out"; then
   fail 'guide artifacts contain no token' 'the token appeared in a driver artifact or the guide output'
 else
   pass 'guide artifacts contain no token'
 fi
 unset KEDGR_ACCESS_GUIDE_TOKEN
-link=$(grep -E '^  https://dash\.cloudflare\.com/' "$guide_err") || die 'guide prints the token link' "$(cat "$guide_err")"
+guide="$guide_out/guide.txt"
+guide_text=$(cat "$guide") || die 'read guide snapshot' "$guide"
+link=$(grep -E '^  https://dash\.cloudflare\.com/' "$guide") || die 'guide prints the token link' "$guide_text"
 keys=$(sed -En 's/.*[?&]permissionGroupKeys=([^&]*).*/\1/p' <<<"$link") || die 'read permission keys'
 keys=${keys//+/ }
 keys=$(printf '%b' "${keys//%/\\x}") || die 'decode permission keys'
@@ -348,9 +350,8 @@ pass 'link asks for tunnel, DNS and both Access permissions'
 secrets=$(adm secret list --json) || die 'list secrets after the guide'
 jq -e 'any(.[]; .name == "CF_API_TOKEN")' <<<"$secrets" >/dev/null || die 'the guide stores the checked token' "$secrets"
 pass 'the guide stores the checked token'
-guide=$(cat "$guide_err") || die 'read guide output'
-expect_contains 'guide explains Access applications' "$guide" 'Access: Apps and Policies lets Kedgr manage'
-expect_contains 'guide explains the Access organization' "$guide" 'Access: Organizations, Identity Providers, and Groups lets it read the Zero Trust team name'
+expect_contains 'guide explains Access applications' "$guide_text" 'Access: Apps and Policies lets Kedgr manage'
+expect_contains 'guide explains the Access organization' "$guide_text" 'Access: Organizations, Identity Providers, and Groups lets it read the Zero Trust team name'
 state=$(fake_state) || die 'read initial fake state'
 jq -e --arg account "$account" '.account_id == $account and .access_apps == {} and .access_policies == {} and .identity_providers == {} and .writes == []' <<<"$state" >/dev/null || die 'reserve empty owned fixture'
 
