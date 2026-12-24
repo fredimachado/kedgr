@@ -56,8 +56,8 @@ func runAgentToken(args []string, out, errout io.Writer) int {
 	if code, ok := flags.help(args, out, errout, "agent "+agentTokenSubcommand); ok {
 		return code
 	}
-	if _, ok := flags.parse(args); !ok {
-		return refuseUsage(errout, "", agentTokenUsage, false)
+	if _, refusal, ok := flags.parse(args); !ok {
+		return refuseUsage(errout, refusal, agentTokenUsage, false)
 	}
 	if !scope.ValidProject(opts.project) {
 		return refuseUsage(errout, "invalid project", agentTokenUsage, false)

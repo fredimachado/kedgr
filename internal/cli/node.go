@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"kedgr/internal/agentclient"
 	"kedgr/internal/engine"
 	"kedgr/internal/metrics"
 	"kedgr/internal/node"
@@ -25,8 +26,8 @@ const nodeUsage = "usage: kedgr node --config PATH"
 
 // nodeArgs checks the whole kedgr node line: help flags, and at most one --config PATH, which is required without help.
 // -- ends the arguments wherever it stands, so it is never the path and never allowed; a repeated --config would drop one
-// of the paths the operator typed. A help flag never excuses the rest of the line.
-func nodeArgs(args []string) (config string, help, ok bool) {
+// of the paths the operator typed. A help flag never excuses the rest of the line. refusal is "" for a line that can run.
+func nodeArgs(args []string) (config string, help bool, refusal string) {
 	for i := 0; i < len(args); i++ {
 		switch {
 		case isHelpFlag(args[i]):
@@ -34,20 +35,25 @@ func nodeArgs(args []string) (config string, help, ok bool) {
 		case args[i] == "--config" && config == "" && i+1 < len(args) && args[i+1] != "" && args[i+1] != "--":
 			i++
 			config = args[i]
+			if refusal := agentclient.FlagValueRefusal("--config", config, func(word string) bool { return word == "--config" }); refusal != "" {
+				return "", false, refusal
+			}
 		default:
-			return "", false, false
+			return "", false, nodeUsage
 		}
 	}
-	return config, help, help || config != ""
+	if !help && config == "" {
+		return "", false, nodeUsage
+	}
+	return config, help, ""
 }
 
 // runNode is kedgr node --config PATH: it serves this server's Docker to the control agent, filtered by the node
 // protocol's allowlist, on the address node.json names. It checks its arguments before it reads any file.
 func runNode(args []string, out, errout io.Writer) (code int) {
-	config, help, ok := nodeArgs(args)
-	if !ok {
-		fmt.Fprintln(errout, nodeUsage)
-		return 2
+	config, help, refusal := nodeArgs(args)
+	if refusal != "" {
+		return refuseUsage(errout, refusal, nodeUsage, false)
 	}
 	if help {
 		// The synopsis is the usage line's: --config is required, not one of optional [flags].

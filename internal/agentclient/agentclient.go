@@ -166,6 +166,19 @@ func RefuseUsage(errout io.Writer, message, usage string) int {
 	return 2
 }
 
+// IsHelpFlag reports whether arg asks for a command's help.
+func IsHelpFlag(arg string) bool { return arg == "--help" || arg == "-h" }
+
+// FlagValueRefusal is the refusal of a value that is itself a flag the command knows, or "" for any other value. Taken as
+// the value, that flag would be lost without a word once name is given again. Only a known flag is named: any other word
+// may be a secret.
+func FlagValueRefusal(name, value string, known func(string) bool) string {
+	if !IsHelpFlag(value) && !known(value) {
+		return ""
+	}
+	return fmt.Sprintf("%s requires a value, but the next word is the flag %s", name, value)
+}
+
 // EnvironmentName is the environment a command means. given says whether -e was on the command line: when it was, flag is
 // the answer, an empty one included, so -e "$EMPTY" never falls through to the variable. When it was not, the answer is
 // $KEDGR_ENV, and fromVariable reports that the variable gave it.

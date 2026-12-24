@@ -41,7 +41,7 @@ func runSetupProbe(args []string, stdin io.Reader, out, errout io.Writer) int {
 	} else {
 		flags.StringVar(&scopeName, "scope", "", "")
 	}
-	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+	if err := parseFlagSet(flags, args[1:]); err != nil || flags.NArg() != 0 {
 		fmt.Fprintln(errout, "setup-probe: invalid arguments")
 		return 2
 	}

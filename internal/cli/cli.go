@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -233,6 +234,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 	var follow, cluster, all bool
 	var positional []string
 	var help bool
+	var swallowed string
 	for i := 0; i < len(args); i++ {
 		name := args[i]
 		if isHelpFlag(name) && slices.Contains(publicCommands, cmd) {
@@ -265,10 +267,12 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 			}
 			i++
 			value = args[i]
+			if swallowed == "" {
+				swallowed = agentclient.FlagValueRefusal(name, value, func(word string) bool { return isReadFlag(cmd, word) })
+			}
 			if value == "--" || (cmd == "checks" && strings.HasPrefix(value, "-")) {
 				// -- ends the arguments wherever it stands, so it is never a flag's value.
-				printRefusal(errout, readUsage(cmd), !jsonOutput)
-				return 2
+				return refuseUsage(errout, cmp.Or(swallowed, readUsage(cmd)), readUsage(cmd), !jsonOutput)
 			}
 		}
 		switch name {
@@ -314,6 +318,9 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 	if help {
 		printReadHelp(out, cmd)
 		return 0
+	}
+	if swallowed != "" {
+		return refuseUsage(errout, swallowed, readUsage(cmd), !jsonOutput)
 	}
 	accept := cmd == "checks" && slices.Equal(positional, []string{"accept", "public_ports"})
 	if cmd == "checks" && ((len(positional) != 0 && !accept) || (accept && cluster)) {

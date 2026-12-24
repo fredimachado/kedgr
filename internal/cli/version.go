@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,8 +24,8 @@ func runVersion(args []string, out, errout io.Writer) int {
 	if code, ok := flags.help(args, out, errout, "version"); ok {
 		return code
 	}
-	if arg, ok := flags.parse(args); !ok {
-		msg := "version takes no argument"
+	if arg, refusal, ok := flags.parse(args); !ok {
+		msg := cmp.Or(refusal, "version takes no argument")
 		if strings.HasPrefix(arg, "-") {
 			msg = fmt.Sprintf("unknown flag %s", arg)
 		}

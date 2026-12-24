@@ -65,7 +65,7 @@ func runCloudflareDiscovery(command string, args []string, out, errout io.Writer
 	if helpCode, ok := flagSetHelp(fs, args, out, usageLine); ok {
 		return helpCode
 	}
-	if fs.Parse(args) != nil {
+	if parseFlagSet(fs, args) != nil {
 		return 2
 	}
 	invalidAccount := false

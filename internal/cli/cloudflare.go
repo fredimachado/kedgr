@@ -160,7 +160,7 @@ func runCloudflareLogin(args []string, out, errout io.Writer) (code int) {
 	if helpCode, ok := flagSetHelp(fset, args, out, usageLine); ok {
 		return helpCode
 	}
-	if fset.Parse(args) != nil {
+	if parseFlagSet(fset, args) != nil {
 		return 2
 	}
 	if fset.NArg() != 0 {
@@ -306,8 +306,7 @@ func flagSetHasDashDash(fs *flag.FlagSet, args []string) bool {
 		if arg == "-" || !strings.HasPrefix(arg, "-") {
 			return false
 		}
-		name, _, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
-		if f := fs.Lookup(name); f != nil && !inline && flagTakesValue(f) && i+1 < len(args) {
+		if takesNextWord(fs, arg) && i+1 < len(args) {
 			i++
 		}
 	}

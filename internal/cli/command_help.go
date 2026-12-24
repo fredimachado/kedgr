@@ -7,11 +7,13 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"kedgr/internal/agentclient"
 )
 
 const commandHelpUsage = "usage: kedgr help <command> [subcommand]"
 
-func isHelpFlag(arg string) bool { return arg == "--help" || arg == "-h" }
+func isHelpFlag(arg string) bool { return agentclient.IsHelpFlag(arg) }
 
 func runNamedHelp(args []string, out, errout io.Writer, dir string) int {
 	if len(args) > 2 || !slices.Contains(publicCommands, args[0]) ||
@@ -106,6 +108,12 @@ func (f readFlag) appliesTo(cmd string) bool {
 	return f.commands == nil || slices.Contains(f.commands, cmd)
 }
 
+// isReadFlag reports whether word is a flag that cmd applies, as its help lists them.
+func isReadFlag(cmd, word string) bool {
+	option, known := readFlags[word]
+	return known && option.appliesTo(cmd)
+}
+
 // readUsage is the usage line of a command the read parser serves, as its help prints it and as a usage mistake refuses with.
 // server keeps serverUsage for refusals so its full subcommand syntax stays pinned; printReadHelp prints server list help.
 func readUsage(cmd string) string {
@@ -193,25 +201,64 @@ func (flags localFlags) help(args []string, out, errout io.Writer, command strin
 	return manualHelp(args, out, errout, command, " [flags]", switches, values)
 }
 
-func (flags localFlags) parse(args []string) (string, bool) {
+func (flags localFlags) index(name string) int {
+	return slices.IndexFunc(flags, func(option localFlag) bool { return option.name == name })
+}
+
+// parse sets the flags in args. When it stops, arg is the word it could not use, or refusal says which flag stands where a
+// value belongs.
+func (flags localFlags) parse(args []string) (arg, refusal string, ok bool) {
 	for i := 0; i < len(args); i++ {
 		name := args[i]
-		index := slices.IndexFunc(flags, func(option localFlag) bool { return option.name == name })
+		index := flags.index(name)
 		if index == -1 {
-			return name, false
+			return name, "", false
 		}
 		option := flags[index]
 		var value string
 		if option.takesValue {
 			i++
 			if i == len(args) {
-				return name, false
+				return name, "", false
 			}
 			value = args[i]
+			if refusal := agentclient.FlagValueRefusal(name, value, func(word string) bool { return flags.index(word) != -1 }); refusal != "" {
+				return "", refusal, false
+			}
 		}
 		option.set(value)
 	}
-	return "", true
+	return "", "", true
+}
+
+// parseFlagSet is fs.Parse for a command line. It refuses a value that is another flag of fs, in the way fs reports its own
+// errors.
+func parseFlagSet(fs *flag.FlagSet, args []string) error {
+	known := func(word string) bool {
+		name, dashed := strings.CutPrefix(word, "-")
+		return dashed && fs.Lookup(strings.TrimPrefix(name, "-")) != nil
+	}
+	for i := 0; i < len(args) && args[i] != "--" && args[i] != "-" && strings.HasPrefix(args[i], "-"); i++ {
+		if !takesNextWord(fs, args[i]) || i+1 == len(args) {
+			continue
+		}
+		i++
+		if refusal := agentclient.FlagValueRefusal(args[i-1], args[i], known); refusal != "" {
+			fmt.Fprintln(fs.Output(), refusal)
+			if fs.Usage != nil {
+				fs.Usage()
+			}
+			return agentclient.UsageError(refusal)
+		}
+	}
+	return fs.Parse(args)
+}
+
+// takesNextWord reports whether arg is a flag of fs whose value is the next word.
+func takesNextWord(fs *flag.FlagSet, arg string) bool {
+	name, _, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+	f := fs.Lookup(name)
+	return f != nil && !inline && flagTakesValue(f)
 }
 
 // flagSetHelp follows flag.FlagSet's token boundaries, including its first positional argument and inline values.
@@ -250,8 +297,7 @@ func flagSetHelpArgs(fs *flag.FlagSet, args []string) []string {
 			continue
 		}
 		start := i
-		name, _, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
-		if f := fs.Lookup(name); f != nil && !inline && flagTakesValue(f) && i+1 < len(args) {
+		if takesNextWord(fs, arg) && i+1 < len(args) {
 			i++
 		}
 		if helpArgs != nil {
@@ -379,6 +425,18 @@ func printChangeHelp(cmd string, f commandFlags, out, errout io.Writer) int {
 	return 0
 }
 
+// changeCommandKeys are the keys of changeFlags a command line can mean: one when it names a subcommand, and otherwise every
+// key of the command.
+func changeCommandKeys(cmd string, pos []string) []string {
+	if key, ok := changeKey(cmd, pos); ok {
+		return []string{key}
+	}
+	if keys := changeHelpKeys(cmd, pos); len(keys) != 0 {
+		return keys
+	}
+	return changeHelpKeys(cmd, nil)
+}
+
 func changeHelpUsage(command string) string {
 	args := ""
 	switch command {
@@ -413,13 +471,7 @@ func changeUsage(cmd string, pos []string, withContext bool) string {
 	if withContext && (cmd == "deploy" || cmd == "apply") {
 		return selectorUsage(cmd)
 	}
-	if key, ok := changeKey(cmd, pos); ok {
-		return "usage: kedgr " + changeHelpUsage(key)
-	}
-	keys := changeHelpKeys(cmd, pos)
-	if len(keys) == 0 {
-		keys = changeHelpKeys(cmd, nil)
-	}
+	keys := changeCommandKeys(cmd, pos)
 	if len(keys) == 0 {
 		return "usage: kedgr " + cmd + " [flags]"
 	}

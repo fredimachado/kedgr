@@ -161,7 +161,7 @@ type aliasIntent struct {
 func expandAlias(cmd string, args []string) (expanded []string, dir string, intent *aliasIntent, ok bool, err error) {
 	dir, env, project, config := manifest.DefaultDir(), "", "", ""
 	var envGiven, projectGiven, configGiven bool
-	var flags, manifestDir, rest []string
+	var flags, dirs, rest []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -189,7 +189,7 @@ func expandAlias(cmd string, args []string) (expanded []string, dir string, inte
 				flags = append(flags, a, args[i])
 			case "--manifest-dir":
 				dir = args[i]
-				manifestDir = []string{a, args[i]}
+				dirs = append(dirs, dir)
 			}
 		default:
 			rest = append(rest, a)
@@ -235,11 +235,17 @@ func expandAlias(cmd string, args []string) (expanded []string, dir string, inte
 	line := func(pairs []string) []string {
 		return append(prefix(pairs), rest...)
 	}
-	// --manifest-dir is read for the lookup above. It goes on to the expanded line only when that command takes it.
+	flagsAndDirs := slices.Clone(flags)
+	for _, d := range dirs {
+		flagsAndDirs = append(flagsAndDirs, "--manifest-dir", d)
+	}
+	// --manifest-dir is read for the lookup above. It goes on to the expanded line when that command takes it, or when its
+	// value is a flag of that command: the command's own parser then refuses the line, and the flag is not lost here.
 	trusted := prefix(flags)
 	expanded = line(flags)
-	if withDir := line(append(slices.Clone(flags), manifestDir...)); len(manifestDir) > 0 && acceptsFlag(withDir, "--manifest-dir") {
-		trusted = prefix(append(slices.Clone(flags), manifestDir...))
+	withDir := line(flagsAndDirs)
+	if len(dirs) > 0 && (acceptsFlag(withDir, "--manifest-dir") || slices.ContainsFunc(dirs, func(d string) bool { return isHelpFlag(d) || lineKnowsFlag(withDir, d) })) {
+		trusted = prefix(flagsAndDirs)
 		expanded = withDir
 	}
 	intent = &aliasIntent{
@@ -276,6 +282,19 @@ func checkAliasIntent(errout io.Writer, intent *aliasIntent, env, project, confi
 		return 0
 	}
 	return 1
+}
+
+// lineKnowsFlag reports whether word is a flag of the command the line runs.
+func lineKnowsFlag(line []string, word string) bool {
+	cmd, args := line[0], line[1:]
+	if isDeploymentCommand(cmd) {
+		f, _ := parseDeploymentArgs(cmd, args) //nolint:errcheck // The command's own parse reports the error.
+		return isChangeFlag(cmd, f.pos, word)
+	}
+	if sub, _ := serverSubcommand(args); cmd == "server" && isServerMutationAction(sub) {
+		return isServerMutationFlag(word)
+	}
+	return isReadFlag(cmd, word)
 }
 
 // acceptsFlag reports whether the command line takes flag. It asks the list that already refuses the flags a change command does

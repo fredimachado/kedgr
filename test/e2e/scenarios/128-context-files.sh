@@ -310,7 +310,7 @@ done
 # Usage mistakes stop with exit 2 before configuration, credentials or a request, and leave the link alone.
 deploy_usage='usage: kedgr deploy [APP] --context PROJECT/ENV [flags]'
 apply_usage='usage: kedgr apply --context PROJECT/ENV'
-for refusal in combined repeated extra-app apply-positional single-tail batch-tail apply-tail batch-adopt; do
+for refusal in combined repeated extra-app apply-positional single-tail batch-tail apply-tail batch-adopt flag-value; do
   case $refusal in
     combined) args=(deploy sample --context "$PROJECT/$ENVN" -e "$ENVN"); want="--context cannot be repeated or combined with --project or -e" ;;
     repeated) args=(apply --context "$PROJECT/$ENVN" --project "$PROJECT"); want="--context cannot be repeated or combined with --project or -e" ;;
@@ -320,6 +320,7 @@ for refusal in combined repeated extra-app apply-positional single-tail batch-ta
     batch-tail) args=(deploy --context "$PROJECT/$ENVN" -- --dry-run); want=$deploy_usage ;;
     apply-tail) args=(apply --context "$PROJECT/$ENVN" -- --dry-run); want=$apply_usage ;;
     batch-adopt) args=(deploy --adopt --context "$PROJECT/$ENVN"); want="--adopt needs an app: kedgr deploy APP --adopt" ;;
+    flag-value) args=(deploy sample --context "$PROJECT/$ENVN" --commit --dry-run --commit abc); want="--commit requires a value, but the next word is the flag --dry-run" ;;
   esac
   hook_reset || die "reset before usage refusal"
   empty_recorder

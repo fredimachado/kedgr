@@ -532,11 +532,11 @@ func TestHelpSpellingInFlagValue(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"deploy", "--request-id", "--help"}, "invalid --request-id"},
-		{[]string{"deploy", "--request-id", "-h"}, "invalid --request-id"},
-		{[]string{"setup", "-e", "--help"}, "setup needs -e ENV"},
-		{[]string{"mcp", "-e", "--help"}, "valid -e environment required"},
-		{[]string{"ps", "-e", "--help"}, "valid -e environment required"},
+		{[]string{"deploy", "--request-id", "--help"}, "--request-id requires a value, but the next word is the flag --help"},
+		{[]string{"deploy", "--request-id", "-h"}, "--request-id requires a value, but the next word is the flag -h"},
+		{[]string{"setup", "-e", "--help"}, "-e requires a value, but the next word is the flag --help"},
+		{[]string{"mcp", "-e", "--help"}, "-e requires a value, but the next word is the flag --help"},
+		{[]string{"ps", "-e", "--help"}, "-e requires a value, but the next word is the flag --help"},
 	} {
 		code, out, errs := runCLI(tc.args...)
 		if code != 2 || out != "" || !strings.Contains(errs, tc.want) {
