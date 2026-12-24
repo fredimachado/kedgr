@@ -2,8 +2,8 @@
 # 05b-aliases proves manifest aliases on the real agent. The CLI expands an alias before it checks flags, so the agent gets an
 # ordinary request: an exec alias runs in the container, a history alias lists the release, and extra arguments reach the
 # command. The agent accepts the aliases key of the manifest it is sent. An alias that sets -e or takes a built-in name fails
-# config validate by name, and an unknown name is an unknown command. The alias lookup reads kedgr.yml from the working
-# directory, so the scenario runs from the manifest directory, as a person in a checkout does.
+# config validate by name, as does an app named ingress, and an unknown name is an unknown command. The alias lookup reads
+# kedgr.yml from the working directory, so the scenario runs from the manifest directory, as a person in a checkout does.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -57,6 +57,12 @@ expect_contains "config validate names the alias that sets -e" "$out" "alias bad
 out=$("$BIN" config validate -e "$ENVN" --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "config validate refuses an alias that shadows deploy" 1 "$code" "$out"
 expect_contains "config validate names the alias that shadows deploy" "$out" "alias deploy"
+
+# The app name ingress is reserved for the managed ingress connector, also in a manifest without managed ingress.
+base_manifest | sed 's/^  web:$/  ingress:/' | write_manifest
+out=$("$BIN" config validate -e "$ENVN" --manifest-dir "$MAN" 2>&1); code=$?
+expect_code "config validate refuses an app named ingress" 1 "$code" "$out"
+expect_contains "config validate says to rename the app" "$out" "app name ingress is reserved for the managed ingress connector; rename the app"
 
 # Without -e the CLI cannot tell a typo from an alias, so the message says both. The manifest is in the working directory.
 {

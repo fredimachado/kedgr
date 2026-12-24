@@ -313,7 +313,7 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 			resultErr = preflightCheck(check, resultErr)
 		}
 	}()
-	if err := req.Manifest.Validate(); err != nil {
+	if err := validateManifest(req); err != nil {
 		return Plan{}, nil, err
 	}
 	app, ok := req.Manifest.Apps[req.App]

@@ -12,6 +12,7 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/reason"
+	"kedgr/internal/state"
 )
 
 // changedByHand is the service of role as adoptedService makes it, edited as a person would with docker service update.
@@ -897,5 +898,56 @@ func TestAdoptionVolumeMismatchOperationKeepsRefusal(t *testing.T) {
 	}
 	if direct.Public.Category().Code() != reason.AdoptVolumeChange || direct.Public.Reason().Code() != reason.AdoptVolumeChange {
 		t.Fatalf("runAdoption direct Public = (%q, %q), want %q", direct.Public.Category().Code(), direct.Public.Reason().Code(), reason.AdoptVolumeChange)
+	}
+}
+
+// A rollback that adopts returns to a stored release, so an app named ingress beside the adopted one does not refuse it.
+func TestRollbackAdoptsAStoredReleaseBesideAUsersOwnIngressApp(t *testing.T) {
+	f := newIngressFixture(t)
+	ctx := t.Context()
+	m := adoptableIngressApp(t, f)
+	m.Ingress = nil
+	role := m.Apps["api"].Roles["web"]
+	role.Hostnames = nil
+	m.Apps["api"].Roles["web"] = role
+	adopt := func(id string) state.Release {
+		t.Helper()
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: id, Adopt: true, App: "api", Manifest: m}}); op.State != "succeeded" {
+			t.Fatalf("adoption %s: %s", op.State, op.Err)
+		}
+		rel, err := f.store.Applied(ctx, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rel
+	}
+
+	legacy := adopt("adopt-1")
+	m.Apps["ingress"] = manifest.App{Kind: "image", Image: "ghcr.io/acme/proxy", Roles: map[string]manifest.Role{"web": {}}}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(m.Apps, "ingress")
+	legacy.Manifest = raw
+	op, _, err := f.store.Admit(ctx, state.Admission{RequestID: "legacy", ActorID: "admin", Kind: "deploy", App: "api", PublicRequest: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.store.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &legacy}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := f.store.Applied(ctx, "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adopt("adopt-2")
+
+	back := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "back", Kind: "rollback", App: "api", Adopt: true, TargetRelease: target.ID}})
+	if back.State != "succeeded" {
+		t.Fatalf("rollback %s: %s", back.State, back.Err)
+	}
+	if applied, err := f.store.Applied(ctx, "api"); err != nil || applied.OperationID != back.ID || !strings.Contains(string(applied.Manifest), "ghcr.io/acme/proxy") {
+		t.Fatalf("applied %q %s: %v", applied.OperationID, applied.Manifest, err)
 	}
 }

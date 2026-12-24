@@ -1260,6 +1260,25 @@ func TestLegacyAmbiguousDeployApprovalIsRefusedBeforeReplan(t *testing.T) {
 	f.noOperation()
 }
 
+// A deploy held by a release that accepted an app named ingress is planned again when it is approved, as a new submission.
+func TestApproveRefusesAHeldDeployWithAnAppNamedIngress(t *testing.T) {
+	f := newApprovalFixture(t, true, nil)
+	body := deployBody(t, false)
+	old, err := f.s.Approval(t.Context(), f.hold("POST", "/deploys", apAgentDeploy, body).ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := f.s.CreateApproval(t.Context(), old, []byte(strings.Replace(body, `"apps":{`, `"apps":{"ingress":{"kind":"image","image":"ghcr.io/acme/proxy","roles":{"web":{}}},`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := f.call("POST", "/approvals/"+legacy.ID+"/approve", apAdminToken, "")
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "the plan can no longer be computed") || f.status(legacy.ID) != "failed" {
+		t.Fatalf("status=%d body=%s state=%s", w.Code, w.Body.String(), f.status(legacy.ID))
+	}
+	f.noOperation()
+}
+
 func TestTheGateAsksForThePlanOutOfBandAndNeverRewritesTheBody(t *testing.T) {
 	f := newApprovalFixtureWithOpener(t, true, nil, state.Open)
 	gate := &approvalGate{c: f.cfg, d: f.ctrl, tokens: newTokenSource(f.cfg, f.s)}

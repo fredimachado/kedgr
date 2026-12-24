@@ -31,7 +31,7 @@ func (m *Manifest) Check() Problems {
 }
 
 // ValidateStored is Validate for a manifest Kedgr stored with a release, such as the one a rollback returns to. It skips
-// the submitted-only multi-server rules (see check).
+// the submitted-only rules (see check).
 func (m *Manifest) ValidateStored() error {
 	if p := m.check(false); len(p) > 0 {
 		return p
@@ -39,9 +39,9 @@ func (m *Manifest) ValidateStored() error {
 	return nil
 }
 
-// check is Check. submitted is false for a manifest Kedgr stored with a release, which skips the multi-server rules
-// introduced after earlier releases accepted several servers without agent, address or data placement, so those releases
-// stay readable.
+// check is Check. submitted is false for a manifest Kedgr stored with a release, which skips the rules introduced after
+// earlier releases accepted several servers without agent, address or data placement, or an app named like the connector
+// without managed ingress, so those releases stay readable.
 func (m *Manifest) check(submitted bool) Problems {
 	var p Problems
 	m.checkIngress(&p)
@@ -102,7 +102,7 @@ func (m *Manifest) check(submitted bool) Problems {
 	hostnames := map[string]bool{}
 	dependsOK := true
 	for _, name := range sortedKeys(m.Apps) {
-		dependsOK = m.checkApp(&p, name, m.Apps[name], hostnames) && dependsOK
+		dependsOK = m.checkApp(&p, name, m.Apps[name], hostnames, submitted) && dependsOK
 	}
 	if dependsOK {
 		m.checkDependsCycle(&p)
@@ -111,7 +111,7 @@ func (m *Manifest) check(submitted bool) Problems {
 		m.checkDataServers(&p)
 		m.checkVolumeServers(&p)
 	}
-	m.checkJobs(&p)
+	m.checkJobs(&p, submitted)
 	m.checkDestinations(&p)
 	m.checkBackups(&p)
 	if sb := m.StateBackup; sb != nil {
@@ -210,14 +210,14 @@ func (m *Manifest) checkRegistries(p *Problems) {
 
 // checkApp checks one app and its roles, hooks and migrations. It returns false when the app's depends_on is wrong, since
 // a cycle is only looked for among dependencies that are all apps of the manifest.
-func (m *Manifest) checkApp(p *Problems, name string, a App, hostnames map[string]bool) bool {
+func (m *Manifest) checkApp(p *Problems, name string, a App, hostnames map[string]bool, submitted bool) bool {
 	path := join("apps", name)
 	if !ValidAppName(name) {
 		p.add(path, "invalid app %q", name)
 		return true
 	}
-	if m.Ingress != nil && !m.Connector && name == ConnectorAppName {
-		p.add(path, "app name %s is reserved for the managed ingress connector", ConnectorAppName)
+	if (submitted || m.Ingress != nil) && !m.Connector && name == ConnectorAppName {
+		p.add(path, "app name %s is reserved for the managed ingress connector; rename the app", ConnectorAppName)
 	}
 	if a.ProjectName != "" && !identifier.MatchString(a.ProjectName) {
 		p.add(path+".project_name", "app %s: invalid project name", name)
@@ -236,7 +236,7 @@ func (m *Manifest) checkApp(p *Problems, name string, a App, hostnames map[strin
 	} else if a.Kind == "compose" && !composeFileOK(a.File) {
 		p.add(path+".file", "app %s: invalid compose file", name)
 	}
-	m.checkAppPlacement(p, name, path+".placement", a)
+	m.checkAppPlacement(p, path+".placement", a)
 	dependsOK := m.checkDependsOn(p, name, a)
 	m.checkEnv(p, name, a)
 	if !duration(a.Deploy.DeployTimeout, false) {
@@ -400,9 +400,7 @@ func (m *Manifest) checkRole(p *Problems, name string, a App, rn string, r Role,
 	}
 	where := fmt.Sprintf("app %s role %s", name, rn)
 	m.checkRolePlacement(p, path+".placement", a, r)
-	if r.Placement != nil && r.Placement.EveryServer && a.Kind == "image" && m.connectorNamed(name) {
-		p.add(path+".placement.every_server", "%s.placement.every_server: %s", path, everyServerOnConnectorName)
-	} else if a.everyServer(r) && !m.connectorNamed(name) {
+	if a.everyServer(r) {
 		if r.Replicas != nil {
 			p.add(path+".replicas", "%s.replicas: every_server replaces replicas", path)
 		}
@@ -558,7 +556,7 @@ func checkMigrations(p *Problems, name string, x Migrations) {
 	}
 }
 
-func (m *Manifest) checkJobs(p *Problems) {
+func (m *Manifest) checkJobs(p *Problems, submitted bool) {
 	for _, name := range sortedKeys(m.Jobs) {
 		j := m.Jobs[name]
 		path := join("jobs", name)
@@ -579,16 +577,16 @@ func (m *Manifest) checkJobs(p *Problems) {
 			}
 		}
 		if len(*p) == before {
-			m.checkJob(p, name, j)
+			m.checkJob(p, name, j, submitted)
 		}
 	}
 }
 
 // checkJob checks a job's schedule, timeout and target. An image app's job names a role, which may be left out when
 // the app has one role. A Compose job names a service, which the manifest cannot check, so only its shape is checked.
-func (m *Manifest) checkJob(p *Problems, name string, j Job) {
+func (m *Manifest) checkJob(p *Problems, name string, j Job, submitted bool) {
 	path := join("jobs", name)
-	if m.Ingress != nil && j.App == ConnectorAppName {
+	if (submitted || m.Ingress != nil) && j.App == ConnectorAppName {
 		p.add(path+".app", "job %s: app %s is reserved for the managed ingress connector", name, ConnectorAppName)
 		return
 	}

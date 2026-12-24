@@ -531,7 +531,7 @@ func TestConnectorRoleWhereAndStoredRelease(t *testing.T) {
 	}
 }
 
-// A user-defined image app named "ingress" (valid when the manifest has no managed ingress block) keeps its own
+// A user-defined image app named "ingress" (stored before the name was reserved) keeps its own
 // placement even when Connector is set from the app name during rollback, diff, or drift (F1).
 func TestUserIngressAppKeepsPlacementWithoutIngressBlock(t *testing.T) {
 	raw := `{"project":"demo","network":"demo","servers":{"edge":{"ssh":"ops@10.0.0.1"}},"apps":{"ingress":{"kind":"image","image":"ghcr.io/acme/ingress","placement":{"server":"edge"},"roles":{"web":{"replicas":1}}}}}`
@@ -622,23 +622,6 @@ func TestRoleEveryServerRefusals(t *testing.T) {
 	want := Problem{Path: "apps.api.roles.web.volumes", Message: "apps.api.roles.web.volumes: " + noVolumes}
 	if !errors.As(err, &ps) || len(ps) != 1 || ps[0] != want {
 		t.Errorf("single-server volume with every_server: %v, want only %#v", err, want)
-	}
-}
-
-func TestEveryServerIsRefusedForAnAppNamedIngress(t *testing.T) {
-	const nameRefusal = "every_server is not available for an app named ingress; rename the app"
-	userIngress := func(app, role string) string {
-		return "apps:\n  ingress:\n    kind: image\n    image: ghcr.io/acme/ingress\n" + indent(app, "    ") +
-			"    roles:\n      web:\n" + indent(role, "        ") + "        command: [\"serve\"]\n"
-	}
-	checkShapes(t, []placementShape{
-		{name: "user ingress app without every_server", body: userIngress("placement:\n  labels:\n    tier: edge", "")},
-		{"user ingress app level", userIngress("placement:\n  every_server: true", ""), "apps.ingress.placement.every_server", nameRefusal},
-		{"user ingress role level", userIngress("", "placement:\n  every_server: true"), "apps.ingress.roles.web.placement.every_server", nameRefusal},
-	})
-	m := mustPlacement(t, connector("placement:\n  every_server: true\n  labels:\n    tier: edge"))
-	if got, want := m.ConnectorWhere(), (EveryServer{Labels: labelsOf(map[string]string{"tier": "edge"})}); !SameWhere(got, want) {
-		t.Errorf("ConnectorWhere() = %#v, want %#v", got, want)
 	}
 }
 

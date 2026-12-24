@@ -825,7 +825,7 @@ func TestRestartGlobalServiceThroughOperationEntry(t *testing.T) {
 	}
 }
 
-// A user-defined image app named "ingress" (with no managed ingress block) keeps its server pin across release diff
+// A user-defined image app named "ingress" (deployed before the name was reserved) keeps its server pin across release diff
 // and rollback even though rollbackRequest and releaseSide mark m.Connector from the app name (F1).
 func TestUserIngressAppKeepsPinOnRollbackAndDiff(t *testing.T) {
 	ctx := context.Background()
@@ -837,11 +837,7 @@ func TestUserIngressAppKeepsPinOnRollbackAndDiff(t *testing.T) {
 	userIngressManifest := func(server string) manifest.Manifest {
 		t.Helper()
 		raw := `{"project":"demo","network":"overlay","servers":{"a":{"ssh":"ops@10.0.0.1","address":"10.0.0.1","agent":true},"b":{"ssh":"ops@10.0.0.2","address":"10.0.0.2"}},"apps":{"ingress":{"kind":"image","image":"ghcr.io/acme/proxy","placement":{"server":"` + server + `"},"roles":{"web":{"replicas":1,"health":{"test":["CMD","true"]}}}}}}`
-		m, err := manifest.DecodeJSON([]byte(raw))
-		if err != nil {
-			t.Fatalf("decode user ingress manifest (%s): %v", server, err)
-		}
-		return *m
+		return userIngressRelease(t, raw)
 	}
 
 	m1 := userIngressManifest("a")

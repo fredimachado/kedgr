@@ -41,9 +41,6 @@ const composeOnOneServer = "a Compose app runs on one server; use placement.serv
 // dataOnSeveralServers is the refusal of data that a cluster of several servers does not pin to one of them.
 const dataOnSeveralServers = "an app with data must name its server in a cluster of several servers"
 
-// everyServerOnConnectorName is the refusal of every_server in a user app that has the managed connector's name.
-const everyServerOnConnectorName = "every_server is not available for an app named " + ConnectorAppName + "; rename the app"
-
 // ownPlacement is the block that places role r of image app a: the role's own, else the app's.
 func (a App) ownPlacement(r Role) *Placement {
 	if r.Placement != nil {
@@ -85,23 +82,11 @@ func (a App) roleUnits(r Role) int {
 	return 1
 }
 
-// connectorNamed reports whether name is the managed connector's app name in a user manifest with no managed
-// ingress. With an ingress block the name itself is already refused.
-func (m *Manifest) connectorNamed(name string) bool {
-	return !m.Connector && m.Ingress == nil && name == ConnectorAppName
-}
-
 // checkAppPlacement checks the placement of app a at path, which a Compose app gives only as a server.
-func (m *Manifest) checkAppPlacement(p *Problems, name, path string, a App) {
-	if a.Placement != nil && a.Placement.EveryServer {
-		switch {
-		case a.Kind == "compose":
-			p.add(path+".every_server", "%s.every_server: %s", path, composeOnOneServer)
-			return
-		case m.connectorNamed(name):
-			p.add(path+".every_server", "%s.every_server: %s", path, everyServerOnConnectorName)
-			return
-		}
+func (m *Manifest) checkAppPlacement(p *Problems, path string, a App) {
+	if a.Kind == "compose" && a.Placement != nil && a.Placement.EveryServer {
+		p.add(path+".every_server", "%s.every_server: %s", path, composeOnOneServer)
+		return
 	}
 	if a.Kind == "compose" && a.Placement != nil && a.Placement.Labels != nil {
 		p.add(path+".labels", "%s.labels: %s", path, composeOnOneServer)
