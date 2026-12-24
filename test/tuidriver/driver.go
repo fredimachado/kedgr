@@ -770,8 +770,17 @@ func run(c config, stderr io.Writer) int {
 		if err != nil {
 			res.Error = rd.apply(err.Error())
 			name := fmt.Sprintf("FAILED-%d", i)
-			_ = r.write(name+".txt", res.Step+": "+res.Error+"\n\n"+strings.Join(s.text(), "\n")+"\n")
-			_ = r.write(name+".html", s.html(name))
+			// Redaction misses a value that the screen wraps, styles or escapes, so a screen that may hold one is not written. The copy
+			// comes before the check: the pump looks for secrets before it draws, so hasLeaked then covers all that is in the copy.
+			g := s.grab()
+			screen := strings.Join(plainText(g), "\n")
+			// The text is checked too: the pump does not see a value that the program styles in parts.
+			if s.hasLeaked() || rd.contains(screen) {
+				screen = "the screen is left out because a secret was shown"
+			} else {
+				_ = r.write(name+".html", renderHTML(g, name))
+			}
+			_ = r.write(name+".txt", res.Step+": "+res.Error+"\n\n"+screen+"\n")
 			fmt.Fprintf(stderr, "tuidriver: step %d (%s) failed: %s\n", i, res.Step, res.Error)
 			code = 1
 		}

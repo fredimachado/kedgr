@@ -773,6 +773,58 @@ func TestRunReportsAFailureRecordedAfterTheLastStep(t *testing.T) {
 	}
 }
 
+// CI keeps the files of a failed run, and a screen can hold a secret in a form that redacting the written file does not find.
+func TestDriveFailureLeavesTheScreenOutAfterASecretWasShown(t *testing.T) {
+	const secret = "late&secret"
+	t.Setenv("LATE_SECRET", secret)
+	// What the pump does with output that arrives after the last step.
+	late := func(s *session) {
+		s.scan([]byte(secret))
+		s.apply([]byte(secret))
+	}
+	for _, tc := range []struct {
+		name, size, command, script string
+		late                        func(*session)
+	}{
+		{"failing step", "100x30", `sh -c 'printf "late&secret"; read x'`, `[{"wait_text": "never shown"}]`, nil},
+		{"after the last step", "100x30", `sh -c 'echo READY; read x'`, `[{"wait_text": "READY"}]`, late},
+		{"cut at the edge", "20x5", `sh -c 'printf "............late&secret"; read x'`, `[{"wait_text": "never shown"}]`, nil},
+		{"two styles", "100x30", `sh -c 'printf "late&\033[1msecret"; read x'`, `[{"wait_text": "secret"}, {"snapshot": ".hidden"}]`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, out := fakeConfig(t, tc.script)
+			c.size, c.command, c.beforeEnd = tc.size, tc.command, tc.late
+			c.redactEnv = []string{"LATE_SECRET"}
+			var stderr bytes.Buffer
+			if code := run(c, &stderr); code != 1 {
+				t.Fatalf("exit %d: %s", code, stderr.String())
+			}
+			entries, err := os.ReadDir(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			said := false
+			for _, e := range entries {
+				body := read(t, filepath.Join(out, e.Name()))
+				// No part of the value either: not escaped, and not cut where the screen wraps or the style changes.
+				if strings.Contains(body, "late&") {
+					t.Errorf("%s holds the secret:\n%s", e.Name(), body)
+				}
+				if strings.HasSuffix(e.Name(), ".html") {
+					t.Errorf("%s was written", e.Name())
+				}
+				said = said || strings.Contains(body, "the screen is left out because a secret was shown")
+			}
+			if !said {
+				t.Error("no file says why the screen is left out")
+			}
+			if strings.Contains(stderr.String(), "late&") {
+				t.Errorf("stderr holds the secret: %s", stderr.String())
+			}
+		})
+	}
+}
+
 func TestExpectExitWatchesThePumpWhileTheProgramRuns(t *testing.T) {
 	zero := 0
 	expect := step{ExpectExit: &zero, Timeout: "10s"}
