@@ -143,7 +143,7 @@ label="setup without --listen names the command that moves the agent"
 check test "$code" -eq 1
 check jq -e --arg old "$lost:7710" 'any(.steps[]; .step == "check" and .status == "failed" and
   (.detail | startswith("the agent listens on " + $old + ", an address this server no longer has: ")) and
-  (.detail | contains("kedgr setup -e ENV --host USER@SERVER --listen NEW:PORT")))' "$private/no-listen.json"
+  (.detail | contains("run setup again with --listen NEW:PORT to move the agent")))' "$private/no-listen.json"
 check nothing_moved
 pass "$label"
 

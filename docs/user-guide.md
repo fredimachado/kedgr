@@ -1088,9 +1088,9 @@ Systemd retries the agent every five seconds. Docker's Swarm manager also binds 
 sudo systemctl restart docker kedgr
 ```
 
-**Or move the agent to the new address.** `kedgr setup --listen NEW:PORT` moves an installed agent when the server no longer has the address the agent listens on. Without `--listen`, setup stops at `check` and names this command:
+**Or move the agent to the new address.** `kedgr setup --listen NEW:PORT` moves an installed agent when the server no longer has the address the agent listens on. Without `--listen`, setup stops at `check`:
 
-`the agent listens on <listen>, an address this server no longer has: give the address back, or move the agent with kedgr setup -e ENV --host USER@SERVER --listen NEW:PORT; see "The server's address changed" in the user guide`
+`the agent listens on <listen>, an address this server no longer has: give the address back, or run setup again with --listen NEW:PORT to move the agent; see "The server's address changed" in the user guide`
 
 First make sure that the old address is really gone and does not come back. Setup goes by the addresses the server lists. If that list is incomplete, setup can move an agent whose address is still there. When the server lists no addresses at all, setup refuses.
 
@@ -1098,40 +1098,59 @@ Setup refuses the move while other servers are registered with the agent (`setup
 
 In the steps below, `192.168.50.15` is the new address.
 
-1. In the manifest of **every** environment this agent hosts, in every project, correct the server's `ssh`, `address` and `kedgr_address`. Setup refuses a manifest that disagrees with `--listen`.
-2. Restart Docker on the server. A Swarm that is bound to the old address keeps running until the next restart and fails then, so find out now. The restart also stops and starts the containers.
+1. In the manifest of **every** environment this agent hosts, in every project, correct the server's `ssh`, `address` and `kedgr_address`. Setup then finds the server there, and refuses a manifest that disagrees with `--listen`. `--host` works too when it is exactly the manifest's `ssh`. Any other `--host` skips the manifest's labels and this check, so use it only when the manifest has no `servers` entry.
+2. Change the firewall rules, port forwards and monitors that name the old address, so that your machine and CI reach the new one.
+3. Restart Docker on the server. A Swarm that is bound to the old address runs until the next restart and fails then, so find out now. The restart also stops and starts the containers.
 
    ```bash
+   sudo docker node inspect self --format '{{json .Spec.Labels}}'
    sudo systemctl restart docker
-   sudo docker info --format '{{.Swarm.LocalNodeState}}'
+   sudo docker info --format '{{.Swarm.LocalNodeState}} {{.Swarm.Error}}'
    ```
 
-3. **Only if** the last command prints `error` and this is the Swarm's only server, take the server out of its Swarm. Setup creates a new Swarm in the next step. When it prints `active`, skip this step.
+   The first command prints the node's labels, unless the Swarm has already failed. Note the ones that are not in the manifest. The last command decides:
 
-   > **This deletes every service, network and Swarm secret on the server**, those you made without Kedgr too. Volumes stay, and so does Kedgr's state with its releases and secrets. Back up what you cannot recreate first.
+   - `active`: go to step 5.
+   - `error`, with the old address and `cannot assign requested address`: go to step 4.
+   - Anything else is another problem. Solve it first.
+4. **Only for that error**, and only when this is the Swarm's only server, take the server out of its Swarm. Preview the move first:
+
+   ```bash
+   kedgr setup -e prod --listen 192.168.50.15:7710 --dry-run
+   ```
+
+   `check` must pass. `swarm` then fails with `the Swarm state is error; see "The server's address changed" in the user guide`, which is expected here. **If `check` fails, stop and do not leave the Swarm**: setup would not move this agent. Correct what `check` names, or give the old address back.
+
+   > **The next command deletes every service, network and Swarm secret on the server**, those you made without Kedgr too. Volumes stay, and so does Kedgr's state with its releases and secrets. Back up what you cannot recreate first.
 
    ```bash
    sudo docker swarm leave --force
    ```
 
-   Setup never runs this command. When the Swarm is in this state, its `swarm` step fails with `the Swarm state is error; see "The server's address changed" in the user guide`. If you made the Swarm or a shared network by hand with your own options, such as `--default-addr-pool`, make it again the same way before the next step.
-4. Run setup with the new address for **one** environment. `--dry-run` shows the change first.
+   Setup creates a new Swarm in the next step. If you made the old one or a shared network by hand with your own options, such as `--default-addr-pool`, make it again the same way first.
+5. Move the agent with **one** environment:
 
    ```bash
-   kedgr setup -e prod --host ops@192.168.50.15 --listen 192.168.50.15:7710
+   kedgr setup -e prod --listen 192.168.50.15:7710
    ```
 
-   Setup restarts the agent on the new address, writes that address to this environment's entry in your CLI configuration, and moves the admin token saved on your machine with it. If the agent does not come up on the new address, setup puts the old configuration back and leaves your CLI configuration and the saved token alone. The agent stays down, because its old address is gone. Correct what the message names and run the same command again.
-5. Run setup, now **without** `--listen`, for **every** other environment of this server, before you deploy anything. Each run creates that environment's network when it is missing and corrects its CLI entry.
+   If the agent does not come up on the new address, setup puts the old configuration back and leaves your CLI configuration and the saved token alone. The agent stays down, because its old address is gone. Correct what the message names and run the same command again.
+6. Run setup, now **without** `--listen`, for **every** other environment of this server, before you deploy anything. Each run creates that environment's network when it is missing.
 
    ```bash
-   kedgr setup -e staging --host ops@192.168.50.15
+   kedgr setup -e staging
    ```
 
-6. If you left the Swarm in step 3, deploy every app of every environment again. A `stateful` Compose app needs `--allow-recreate` and an `admin` token, because its container still points at the deleted network.
-7. If you left the Swarm in step 3, run `kedgr ingress apply -e <env>` for each environment with managed ingress.
+   Each run in steps 5 and 6 also corrects that environment's CLI entry and moves its saved admin token. Read its `cli_config` and `cli_token` lines: a token does not move when the credential store cannot be read or the agent's configuration does not list it, and step 3 of [Move the agent API to kedgr_address](#move-the-agent-api-to-kedgr_address) says what to do then. Check with `kedgr doctor -e <env>` that your machine reaches the agent.
+7. If you left the Swarm in step 4, put back the labels you noted, for example `tier=api`:
 
-On another machine or a CI job, correct the entry as step 4 of [Move the agent API to kedgr_address](#move-the-agent-api-to-kedgr_address) says. Change firewall rules, port forwards and monitors that name the old address.
+   ```bash
+   sudo docker node update --label-add tier=api "$(sudo docker info --format '{{.Swarm.NodeID}}')"
+   ```
+
+   Then deploy every app of every environment again. A `stateful` Compose app needs `--allow-recreate` and an `admin` token, because its container still points at the deleted network. Last, run `kedgr ingress apply -e <env>` for each environment with managed ingress.
+
+On another machine or a CI job, correct the entry as step 4 of [Move the agent API to kedgr_address](#move-the-agent-api-to-kedgr_address) says.
 
 ---
 
@@ -5570,7 +5589,7 @@ Besides these, Kedgr creates Docker objects: Swarm services named `<project>-<en
 
 - **One agent per cluster, and data stays on its server.** One control agent on the `agent: true` manager handles the whole Swarm cluster, with `kedgr node` on each other server (see [Add a second server](#add-a-second-server)). Data-bearing apps do not move automatically between servers (back up, remove with `--volumes`, redeploy and restore), `kedgr migrate` moves single-server environments only, and volume backups on a remote server require the same CPU architecture as the agent's server.
 - **No upgrade in place from a release before projects.** Move the old configuration, state and key aside, then run setup again ([A server set up before projects](#a-server-set-up-before-projects)).
-- **The agent needs at least one hosted environment.** After `destroy`, [use setup to remove a hosted environment](#more-than-one-project-or-environment-on-a-server) when the server still hosts another pair. Removing the final pair requires decommissioning the server separately.
+- **The agent needs at least one hosted environment.** After `destroy`, [use setup to remove a hosted environment](#more-than-one-project-or-environment-on-a-server) when the server still hosts another pair. For the final pair, add `--purge --retire-agent`, which retires the agent with it.
 - **Host ports are shared** by everything on a server. Two hosted environments cannot both publish the same host port.
 - **No finer grant than `admin` for host access through Compose.** A deploy that reaches the host with an `admin` token is root-equivalent on its server (see [Token scopes](#token-scopes)); on a protected environment, a token marked `agent` still waits for a person's approval and cannot approve its own deploy.
 - **Plain HTTP over a private network.** The agent has no TLS. It relies on the private network for encryption and authenticates every request with a token. Do not expose its port to the internet.

@@ -92,7 +92,7 @@ func (s *Session) resolveListen(ctx context.Context, f *Facts) error {
 		gone := s.Opts.AllowListenMove && f != nil && len(f.Addrs) != 0 && !addressAssigned(f, ip)
 		portOnly := s.Opts.ListenIP != nil && s.Opts.ListenIP.Equal(ip) && s.Opts.ListenPort != port
 		if gone && !portOnly {
-			const move = "move the agent with kedgr setup -e ENV --host USER@SERVER --listen NEW:PORT; see \"The server's address changed\" in the user guide"
+			const move = "run setup again with --listen NEW:PORT to move the agent; see \"The server's address changed\" in the user guide"
 			named := s.Opts.ListenIP != nil && !s.Opts.ListenIP.Equal(ip)
 			fromManifest := s.Opts.DefaultListenIP
 			if fromManifest != nil && (fromManifest.Equal(ip) || named && !fromManifest.Equal(s.Opts.ListenIP)) {

@@ -15,7 +15,7 @@ import (
 
 const (
 	recoveredIP     = "172.31.250.11"
-	recoveryCommand = "kedgr setup -e ENV --host USER@SERVER --listen NEW:PORT"
+	recoveryCommand = "run setup again with --listen NEW:PORT to move the agent"
 	recoveryGuide   = "; see \"The server's address changed\" in the user guide"
 	oldAddressGone  = "the agent listens on " + listenIP + ":7710, an address this server no longer has"
 )
@@ -101,9 +101,9 @@ func TestListenRecovery(t *testing.T) {
 func TestListenRecoveryRefusals(t *testing.T) {
 	exe := elfFile(t, emX86)
 	notMoved := "the agent listens on " + listenIP + ":7710; setup does not move it"
-	missing := oldAddressGone + ": give the address back, or move the agent with " + recoveryCommand + recoveryGuide
+	missing := oldAddressGone + ": give the address back, or " + recoveryCommand + recoveryGuide
 	conflict := func(ip string) string {
-		return oldAddressGone + ", and the manifest gives " + ip + " for it: correct the server's address in the manifest, then move the agent with " + recoveryCommand + recoveryGuide
+		return oldAddressGone + ", and the manifest gives " + ip + " for it: correct the server's address in the manifest, then " + recoveryCommand + recoveryGuide
 	}
 	noListen := func(manifestIP string) func(*Options) {
 		return func(o *Options) {
@@ -163,14 +163,47 @@ func TestListenRecoveryRefusals(t *testing.T) {
 	}
 }
 
+const (
+	othersRegistered     = "setup cannot move an agent with other registered servers"
+	registrationsUnknown = "setup could not verify that no other server is registered, so it did not move the agent: give the server its old address back and upgrade the agent, or see \"The server's address changed\" in the user guide"
+)
+
+func oneRegistration() *Result {
+	return &Result{Stdout: []byte("[\"abcdefghijklmnopqrstuvwxy\"]\n")}
+}
+
+func unreadableRegistrations() *Result {
+	return &Result{Code: 1, Stderr: []byte("private diagnostic\n")}
+}
+
+// The guide has the operator delete a failed Swarm only after this preview passes check.
+func TestListenRecoveryPreviewOnAFailedSwarm(t *testing.T) {
+	exe := elfFile(t, emX86)
+	for _, tc := range []struct {
+		name, want, detail string
+		ids                *Result
+	}{
+		{"the move is allowed", "connect=ok check=ok docker=ok swarm=failed", "the Swarm state is error; see \"The server's address changed\" in the user guide", nil},
+		{"another server is registered", "connect=ok check=failed", othersRegistered, oneRegistration()},
+		{"the registrations are unreadable", "connect=ok check=failed", registrationsUnknown, unreadableRegistrations()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := readdressedAgent(t, exe, recoveredIP)
+			f.probe = with(f.probe, "swarm=error false", "network=", "network_options=", "ingress_subnets=")
+			f.registeredIDs = tc.ids
+			got, ok := runSteps(agentSession(t, f, exe, true, moveTo(recoveredIP, 7710)))
+			if ok || statuses(got) != tc.want || lastResult(got).Detail != tc.detail {
+				t.Errorf("got %+v\nwant %s: %s", got, tc.want, tc.detail)
+			}
+			if len(f.changes) != 0 {
+				t.Errorf("the preview changed the server: %q", f.changes)
+			}
+		})
+	}
+}
+
 func TestListenRecoveryRegistrations(t *testing.T) {
 	exe := elfFile(t, emX86)
-	const (
-		others = "setup cannot move an agent with other registered servers"
-		unread = "setup could not verify that no other server is registered, so it did not move the agent: give the server its old address back and upgrade the agent, or see \"The server's address changed\" in the user guide"
-	)
-	registered := &Result{Stdout: []byte("[\"abcdefghijklmnopqrstuvwxy\"]\n")}
-	broken := &Result{Code: 1, Stderr: []byte("private diagnostic\n")}
 	for _, tc := range []struct {
 		name      string
 		ids       *Result
@@ -180,11 +213,11 @@ func TestListenRecoveryRegistrations(t *testing.T) {
 		want      string // "" when the agent moves
 	}{
 		{name: "none"},
-		{name: "one", ids: registered, want: others},
-		{name: "one, dry run", ids: registered, dry: true, want: others},
-		{name: "one, with a Trivy flag", ids: registered, trivy: TrivyChoice{Disable: true}, want: others},
-		{name: "unreadable", ids: broken, want: unread},
-		{name: "an agent without a cluster section has none", ids: broken, noCluster: true},
+		{name: "one", ids: oneRegistration(), want: othersRegistered},
+		{name: "one, dry run", ids: oneRegistration(), dry: true, want: othersRegistered},
+		{name: "one, with a Trivy flag", ids: oneRegistration(), trivy: TrivyChoice{Disable: true}, want: othersRegistered},
+		{name: "unreadable", ids: unreadableRegistrations(), want: registrationsUnknown},
+		{name: "an agent without a cluster section has none", ids: unreadableRegistrations(), noCluster: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := readdressedAgent(t, exe, recoveredIP)
