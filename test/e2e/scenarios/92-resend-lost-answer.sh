@@ -379,7 +379,8 @@ jq --arg project "$PROJECT" --arg env "$ENVN" --arg url "http://127.0.0.1:$port"
         - run: ["sh", "-c", "mkfifo /tmp/go 2>/dev/null; read -r go < /tmp/go"]
 YML
 } | write_manifest
-before=$(ops "$STATE" "$ENVN")
+# A successful deploy trims the app's older operations, so their count says nothing. Each admission's audit row stays.
+before=$(query "$STATE" 'SELECT coalesce(max(id),0) FROM audit')
 record_deploy "$PROJECT" "$ENVN" web --version v1 --manifest-dir "$MAN" || { fail 'F: journal deploy names' 'record_deploy failed'; finish; }
 python3 - "$BIN" "$PROJECT" "$ENVN" "$RUN/admin.json" "$RUN/92-follow.json" "$MAN" "$DOCKER_BIN" "$SOCK" "$E2E_ROOT/docker-config" "$RUN/92-follow.id" <<'PY'
 import os, re, shlex, signal, subprocess, sys, threading, time
@@ -446,7 +447,7 @@ finally:
 PY
 code=$?
 expect_code 'F: a read token follows the interrupted deploy to success' 0 "$code"
-expect_eq 'F: one operation in all' "$((before + 1))" "$(ops "$STATE" "$ENVN")"
+expect_eq 'F: one operation admitted' 1 "$(query "$STATE" "SELECT count(*) FROM audit WHERE environment=? AND outcome='accepted' AND id>?" "$ENVN" "$before")"
 expect_eq 'F: the followed operation succeeded' succeeded \
   "$(query "$STATE" 'SELECT state FROM operations WHERE environment=? AND id=?' "$ENVN" "$(cat "$RUN/92-follow.id" 2>/dev/null)")"
 expect_eq 'F: follow sends no POST' 0 "$(grep -c . "$RUN/92-a.posts")"
