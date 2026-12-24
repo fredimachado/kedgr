@@ -73,8 +73,16 @@ func keyCopyStep(ctx context.Context, s *Session) (string, string, error) {
 	if err != nil || res.Code != 0 {
 		return notSaved("the server did not hand over the key")
 	}
-	path, created, err := keycopy.Save(s.Opts.KeyHome, scope.ID{Project: s.Opts.Project, Environment: s.Opts.Env}, key)
+	id := scope.ID{Project: s.Opts.Project, Environment: s.Opts.Env}
+	path, created, err := keycopy.Save(s.Opts.KeyHome, id, key)
 	if err != nil {
+		// Any other failure can come after Save published the file, and then Kept would find a copy that may not last.
+		if errors.Is(err, keycopy.ErrNotPrivate) {
+			if kept, ok := keycopy.Kept(s.Opts.KeyHome, id, key); ok {
+				s.KeyCopyPath = kept
+				return StatusOK, "the copy of the encryption key is in " + kept + ", but " + err.Error(), nil
+			}
+		}
 		return notSaved(err.Error())
 	}
 	s.KeyCopyPath = path

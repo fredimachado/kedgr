@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"kedgr/internal/fsretry"
 	"kedgr/internal/keywrap"
 	"kedgr/internal/scope"
 	"kedgr/internal/setup"
@@ -192,6 +193,49 @@ func TestSetupRepairsRefusedCopy(t *testing.T) {
 	repaired := run()
 	if repaired.KeyCopy == "" || repaired.Steps[15].Status != "changed" {
 		t.Fatal("repair did not save")
+	}
+}
+
+func TestSetupKeepsACopyBelowASharedFolder(t *testing.T) {
+	home := t.TempDir()
+	oldHome := KeyHome
+	KeyHome = func() (string, error) { return home, nil }
+	t.Cleanup(func() { KeyHome = oldHome })
+	server := installedServer(t, "ops@s1")
+	server.key = bytes.Repeat([]byte{0x28}, 32)
+	server.probe = strings.Replace(server.probe, "key_sha="+strings.Repeat("b", 64), "key_sha="+sha(server.key), 1)
+	withSetupRunner(t, server)
+	args := []string{"-e", "p5", "--host", "ops@s1", "--manifest-dir", projectDir(t), "--config", filepath.Join(t.TempDir(), "cli.json"), "--json"}
+	code, out, _ := runSetupCmd(args...)
+	var rep setupReport
+	if code != 0 || json.Unmarshal([]byte(out), &rep) != nil || rep.KeyCopy == "" {
+		t.Fatalf("first copy failed: code %d", code)
+	}
+
+	private := filepath.Join(home, ".kedgr")
+	home = t.TempDir()
+	shared := filepath.Join(home, ".kedgr")
+	if err := os.Mkdir(shared, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsretry.Rename(filepath.Join(private, "keys"), filepath.Join(shared, "keys")); err != nil {
+		t.Fatal(err)
+	}
+	saved := filepath.Join(shared, "keys", filepath.Base(rep.KeyCopy))
+	code, out, _ = runSetupCmd(append(args, "--key-file", saved)...)
+	rep = setupReport{}
+	if code != 0 || json.Unmarshal([]byte(out), &rep) != nil || !rep.OK {
+		t.Fatalf("setup failed: code %d", code)
+	}
+	step := rep.Steps[len(rep.Steps)-1]
+	if step.Step != "cli_key" || step.Status != "ok" || step.Detail != "the copy of the encryption key is in "+saved+", but "+shared+" is not a private folder of yours" || rep.KeyCopy != saved {
+		t.Errorf("step %+v, key copy %q", step, rep.KeyCopy)
+	}
+	if steps := strings.Join(rep.NextSteps, "\n"); strings.Contains(steps, "saved no copy") || !strings.Contains(steps, saved) {
+		t.Errorf("next steps: %s", steps)
 	}
 }
 

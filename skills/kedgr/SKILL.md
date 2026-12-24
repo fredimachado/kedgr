@@ -520,8 +520,9 @@ What a first run leaves behind, and what you do about each:
   rerun the setup command that succeeded for the same environment and server,
   adding `--new-token`.
 - **The encryption key.** If `cli_key` says `saved a copy of the encryption key in`
-  or `the copy of the encryption key is in`, report that path and ask the
-  person to keep a second copy in a password manager. Do not open the copy.
+  or `the copy of the encryption key is in`, report that path, and the problem
+  after `but` when the step names one. Ask the person to keep a second copy in
+  a password manager. Do not open the copy.
   Otherwise, relay the step's recovery instruction, including any next steps
   it points to.
 - **A context in the CLI configuration**, written by the `cli_config` step.
