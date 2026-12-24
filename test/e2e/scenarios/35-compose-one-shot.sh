@@ -4,6 +4,7 @@
 # would under compose up --wait. A one-shot that exits with code 3 fails the deploy and the message names the service and
 # the code. A service whose health check always fails fails it too, as unhealthy or, if Docker has not judged it in time, as
 # not ready. A migrate one-shot that web depends on with service_completed_successfully deploys, because Compose waits for it.
+# A deploy that changes web's image records its steps and each service's started and ready in the operation's event stream.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -22,13 +23,15 @@ apps:
       deploy_timeout: 15s
 YML
 
-# write_compose JOB_ENTRYPOINT WEB_TEST: a long-running web with a health check and a standalone job.
+# write_compose JOB_ENTRYPOINT WEB_TEST [WEB_DIGEST]: a long-running web with a health check and a standalone job.
+# sleep as PID 1 ignores SIGTERM. With init, replacing web does not spend 10s of the 15s deploy_timeout on stopping it.
 write_compose() {
   cat > "$MAN/compose.yml" <<YML
 services:
   web:
-    image: $REG/e2e/web@$WEB_V1_DIGEST
+    image: $REG/e2e/web@${3:-$WEB_V1_DIGEST}
     entrypoint: ["sleep", "3600"]
+    init: true
     healthcheck:
       test: $2
       interval: 1s
@@ -53,6 +56,48 @@ out=$(adm deploy db --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "deploy a project with a finished one-shot" 0 "$code" "$out"
 expect_eq "the one-shot finished with code 0" "exited 0" "$(container_state job)"
 expect_eq "the long-running service runs" "running 0" "$(container_state web)"
+
+# The same project with a new image for web: the operation's event stream says what the deploy does.
+write_compose '["true"]' '["CMD", "true"]' "$WEB_V2_DIGEST"
+request="compose-progress-$(openssl rand -hex 16)"
+out=$(adm deploy db --manifest-dir "$MAN" --request-id "$request" 2>&1); code=$?
+expect_code "deploy a changed image" 0 "$code" "$out"
+expect_contains "the output says that images are pulled" "$out" "  pulling images and starting services"
+expect_contains "the output says that the deploy waits" "$out" "  waiting for services to be ready"
+expect_contains "web runs the new image" "$(d inspect --format '{{.Config.Image}}' "$(d ps -q --filter label=com.docker.compose.project="$proj" --filter label=com.docker.compose.service=web)")" "$WEB_V2_DIGEST"
+id=$(python3 - "$RUN/state/state.db" "$ENVN" "$request" <<'PY'
+import sqlite3, sys
+with sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True) as db:
+    row = db.execute('SELECT id FROM operations WHERE environment=? AND request_id=?', sys.argv[2:]).fetchone()
+    print(row[0] if row else '')
+PY
+); code=$?
+events="$LOG/compose-progress-events.sse"
+if [ "$code" != 0 ] || [ -z "$id" ]; then
+  fail "find the operation of the changed image" "lookup exit $code, id '$id'"
+elif ! curl --noproxy '*' --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $KEDGR_ADMIN_TOKEN" \
+  "http://$AGENT_LISTEN/v1/projects/$PROJECT/environments/$ENVN/operations/$id/events?progress=1" > "$events"; then
+  fail "download the operation's event stream" "curl failed for operation $id"
+elif python3 - "$events" <<'PY'
+import json, sys
+stream = []
+for record in open(sys.argv[1]).read().split('\n\n'):
+    fields = dict(line.split(': ', 1) for line in record.splitlines() if ': ' in line)
+    kind = fields.get('event')
+    data = json.loads(fields.get('data', '{}'))
+    if kind == 'step':
+        stream.append(data['step'])
+    elif kind == 'rollout':
+        stream.append(data['role'] + ' ' + data['status'])
+    elif kind:
+        stream.append(kind)
+print(stream)
+# Which service is ready first depends on the health check, so the two ready events have no order.
+sys.exit(0 if stream[:5] == ['accepted', 'pulling images and starting services', 'waiting for services to be ready', 'job started', 'web started']
+         and sorted(stream[5:7]) == ['job ready', 'web ready'] and stream[7:] == ['succeeded', 'terminal'] else 1)
+PY
+then pass "the event stream has the steps and each service's started and ready"
+else fail "the event stream has the steps and each service's started and ready" "$(cat "$events")"; fi
 
 # b. The one-shot now fails with code 3.
 write_compose '["sh", "-c", "exit 3"]' '["CMD", "true"]'
