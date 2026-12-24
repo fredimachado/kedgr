@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -110,12 +109,12 @@ func runInteractive(ctx context.Context, t *agentclient.Target, req session.Requ
 				return 1
 			}
 		case session.Exit:
-			var status session.ExitStatus
-			if json.Unmarshal(payload, &status) != nil || status.Code < 0 {
+			code, ok := session.DecodeExitStatus(payload)
+			if !ok || code < 0 {
 				fmt.Fprintln(errout, "the session ended unexpectedly")
 				return 1
 			}
-			return status.Code
+			return code
 		case session.Failure:
 			fmt.Fprintln(errout, string(payload))
 			return 1

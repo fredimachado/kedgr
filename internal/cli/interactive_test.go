@@ -239,6 +239,34 @@ func play(steps ...func(io.Writer)) func(io.Writer) {
 	}
 }
 
+func TestInteractiveExitNeedsAnExplicitCode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		code    int
+		errout  string
+	}{
+		{"missing", `{}`, 1, "the session ended unexpectedly\n"},
+		{"null", `{"code":null}`, 1, "the session ended unexpectedly\n"},
+		{"negative", `{"code":-1}`, 1, "the session ended unexpectedly\n"},
+		{"zero", `{"code":0}`, 0, ""},
+		{"three", `{"code":3}`, 3, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			go func() {
+				defer server.Close()
+				frame(session.Exit, tc.payload)(server)
+			}()
+			code, out, errout := runSessionOn(t, client)
+			if code != tc.code || out != "" || errout != tc.errout {
+				t.Fatalf("exit %d out %q err %q", code, out, errout)
+			}
+		})
+	}
+}
+
 func TestExecInteractiveSendsASessionRequestAndExitsWithTheCommandsCode(t *testing.T) {
 	a := newSessionAgent(t, play(frame(session.Stdout, "hello\n"), frame(session.Stderr, "warn\n"), frame(session.Exit, `{"code":7}`)))
 	cfg := ingressCLIConfig(t, a.URL)
