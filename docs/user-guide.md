@@ -2257,7 +2257,7 @@ Both `--adopt --dry-run` and a failed `--adopt` operation print the reason when 
 - **Global service** (`cannot adopt a global service; adopt a replicated service`): adoption takes over replicated Swarm services only; adopt a replicated service or deploy the workload fresh with `every_server: true`.
 - **Scaled to zero** (`cannot adopt a service scaled to zero; scale it up before adopting`): scale the Swarm service up to at least one running, healthy replica before adopting.
 - **Health not known** (`cannot tell whether the service is healthy on server <server>: it has no health check of its own; add one to the service`): the service runs on a server other than the agent's and its spec has no health check. Declaring `health` on the role is not enough there, because the running service does not have that check yet. Add one with `docker service update --health-cmd`.
-- **Unhealthy service** (`adoption service is not healthy`): confirm every replica is running and healthy before adopting.
+- **Unhealthy service** (`adoption service is not healthy`): confirm every replica is running and healthy before adopting. A replica that still runs an older version of the service, as during an unfinished or paused update, does not count: let the update finish first.
 
 The spec's [adoption checklist](spec-v1.md#adopting-an-existing-deployment) lists the steps.
 

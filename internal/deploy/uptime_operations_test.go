@@ -65,7 +65,7 @@ func (f *uptimeRuntimeEngine) ServiceTasks(context.Context, string) ([]engine.Se
 		}
 		return tasks, nil
 	}
-	task := runningTask("task", f.generation())
+	task := ofService(runningTask("task", f.generation()), f.spec)
 	task.ServiceID, task.ContainerID, task.RunningSince = "id", "container", f.updated
 	return []engine.ServiceTask{task}, nil
 }
@@ -447,14 +447,18 @@ func TestWaitUsesAppliedRoleUptime(t *testing.T) {
 
 func TestAdoptedWaitAndExecSelectCurrentTasks(t *testing.T) {
 	image := "docker.io/example/web@" + digestOfLetter("a")
+	tagged := "docker.io/example/web:v1@" + digestOfLetter("a")
 	otherImage := "docker.io/example/web@" + digestOfLetter("b")
 	for _, tc := range []struct {
 		name, liveImage, staleImage, staleEnv, generation string
+		placement                                         string // the service's, which its tasks started without
 		adopt                                             bool
 		replicas                                          int
 		wantWait, wantExec, wantContainer                 string
 	}{
 		{name: "ready", adopt: true, liveImage: image, replicas: 1, wantContainer: "c-current"},
+		{name: "tag beside the digest", adopt: true, liveImage: tagged, replicas: 1, wantContainer: "c-current"},
+		{name: "constraint added", adopt: true, liveImage: image, placement: `{"Constraints":["node.role==manager"]}`, replicas: 1, wantContainer: "c-current"},
 		{name: "ordinary deploy", liveImage: image, replicas: 1, wantWait: "service generation unavailable", wantExec: "generation unavailable"},
 		{name: "different task image", adopt: true, liveImage: image, staleImage: otherImage, staleEnv: "MODE=new", replicas: 2, wantWait: "service health deadline exceeded", wantContainer: "c-current"},
 		{name: "different release image", adopt: true, liveImage: otherImage, replicas: 1, wantWait: "service health deadline exceeded", wantExec: "healthy local container unavailable"},
@@ -480,6 +484,9 @@ func TestAdoptedWaitAndExecSelectCurrentTasks(t *testing.T) {
 			current.Image, current.Slot = tc.liveImage, 2
 			current.Spec = taskSpec(tc.liveImage, "MODE=new", tc.generation)
 			template := `{"Runtime":"container",` + string(current.Spec[1:])
+			if tc.placement != "" {
+				template = `{"Placement":` + tc.placement + `,` + template[1:]
+			}
 			spec := json.RawMessage(`{"Name":"existing","TaskTemplate":` + template + `,"Mode":{"Replicated":{"Replicas":` + strconv.Itoa(tc.replicas) + `}}}`)
 			tasks := onService("id", current)
 			if tc.staleImage != "" {

@@ -101,6 +101,10 @@ out=$(adm deploy legacy --adopt --version "$WEB_V1_DIGEST" --manifest-dir "$MAN"
 expect_code "adopt the service" 0 "$code" "$out"
 lspec=$(service_spec "$legacy")
 expect_contains "adoption leaves the user in place" "$lspec" '"User":"0:0"'
+out=$(adm wait legacy --timeout 30s 2>&1); code=$?
+expect_code "wait finds the adopted replica by its tag and digest" 0 "$code" "$out"
+out=$(adm exec legacy -- true 2>&1); code=$?
+expect_code "exec runs in the adopted replica before the first deploy" 0 "$code" "$out"
 out=$(adm deploy legacy --version v2 --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "the first deploy of the adopted service" 0 "$code" "$out"
 lspec=$(service_spec "$legacy")

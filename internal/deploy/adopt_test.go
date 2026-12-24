@@ -45,11 +45,12 @@ func planChanges(t *testing.T, live json.RawMessage, role manifest.Role) ([]stri
 
 func TestAdoptionRequiresHealthyContainerAndRunningTask(t *testing.T) {
 	role := adoptionRole()
-	task := runningTask("worker", "prior")
+	live := adoptedService(t, role, "json-file")
+	task := ofService(runningTask("worker", "prior"), live)
 	task.ServiceID = "id"
 	task.State = "starting"
 	e := &diagFake{
-		positiveEngine: &positiveEngine{spec: adoptedService(t, role, "json-file")},
+		positiveEngine: &positiveEngine{spec: live},
 		tasksFor: func(_, _ string) []engine.ServiceTask {
 			return []engine.ServiceTask{task}
 		},
@@ -66,7 +67,81 @@ func TestAdoptionRequiresHealthyContainerAndRunningTask(t *testing.T) {
 	}
 }
 
-// workerTasks is an engine whose tasks run on server b and carry the service's task template, as Docker's tasks do.
+// During an unfinished update Swarm keeps healthy tasks of the older template beside the new ones. Only a task of the
+// service's current template fills a replica, and what cannot be read of an older one is not why the service is refused.
+func TestAdoptionCountsOnlyTasksOfTheCurrentSpec(t *testing.T) {
+	role := adoptionRole()
+	digest := "@sha256:" + strings.Repeat("a", 64)
+	live := changedByHand(t, role, func(_, container, task map[string]any) {
+		task["Runtime"] = "container"
+		container["Image"] = "example/web:v1" + digest
+	})
+	template := func(edit func(container map[string]any)) json.RawMessage {
+		return changedByHand(t, role, func(_, container, _ map[string]any) {
+			container["Image"] = "example/web:v1" + digest
+			edit(container)
+		})
+	}
+	current := template(func(map[string]any) {})
+	oldEnv := template(func(c map[string]any) { c["Env"] = []any{"MODE=old"} })
+	oldImage := template(func(c map[string]any) { c["Image"] = "example/web:v1@sha256:" + strings.Repeat("b", 64) })
+	const unhealthy = "adoption service is not healthy"
+	for _, tc := range []struct {
+		name    string
+		old     json.RawMessage
+		oldErr  error
+		current string // the current task's health
+	}{
+		{"older template", oldEnv, nil, "unhealthy"},
+		{"older image", oldImage, nil, "unhealthy"},
+		{"older template without readable health", oldEnv, errors.New("container inspect failed"), "unhealthy"},
+		{"current task healthy", oldEnv, nil, "healthy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			older, newer := ofService(runningTask("old", ""), tc.old), ofService(runningTask("new", ""), current)
+			older.ServiceID, newer.ServiceID, older.NodeID = "id", "id", netNodeB
+			e := &diagFake{
+				positiveEngine: &positiveEngine{spec: live},
+				tasksFor:       func(_, _ string) []engine.ServiceTask { return []engine.ServiceTask{older, newer} },
+				diagnose:       map[string]engine.ContainerDiagnosis{newer.ContainerID: {Health: tc.current}},
+			}
+			hosts := networkHosts{by: map[string]Host{"a": e, "b": workerHost{e, healthHost{health: "healthy", err: tc.oldErr}}}}
+			c := Controller{Engine: e, Hosts: hosts, Environment: "test"}
+			_, _, err := c.planAdoption(t.Context(), adoptionRequest(role))
+			if tc.current == "healthy" {
+				if err != nil {
+					t.Fatalf("adoption: %v", err)
+				}
+				return
+			}
+			var failure *preflightFailure
+			if !errors.As(err, &failure) || err.Error() != unhealthy || failure.category != "service not healthy" {
+				t.Fatalf("adoption: got %#v, want %q in category %q", failure, unhealthy, "service not healthy")
+			}
+		})
+	}
+}
+
+// Swarm keeps a running task when only the service's placement changes and its server still meets the constraints, so the
+// task's template goes on without the change. Such a service is healthy, with no update in progress.
+func TestAdoptionCountsATaskKeptOverAPlacementChange(t *testing.T) {
+	role := adoptionRole()
+	live := changedByHand(t, role, func(_, _, task map[string]any) {
+		task["Placement"] = map[string]any{"Constraints": []any{"node.role==manager"}, "MaxReplicas": 1}
+	})
+	kept := ofService(runningTask("kept", ""), adoptedService(t, role, "json-file"))
+	kept.ServiceID = "id"
+	e := &diagFake{
+		positiveEngine: &positiveEngine{spec: live},
+		tasksFor:       func(_, _ string) []engine.ServiceTask { return []engine.ServiceTask{kept} },
+	}
+	c := Controller{Engine: e, Hosts: hostOf(e), Environment: "test"}
+	if _, _, err := c.planAdoption(t.Context(), adoptionRequest(role)); err != nil {
+		t.Fatalf("adoption: %v", err)
+	}
+}
+
+// workerTasks is an engine whose tasks run on server b.
 type workerTasks struct{ *positiveEngine }
 
 func (e workerTasks) ServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
@@ -74,16 +149,8 @@ func (e workerTasks) ServiceTasks(ctx context.Context, id string) ([]engine.Serv
 	if err != nil {
 		return nil, err
 	}
-	live, err := e.InspectService(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	var spec struct{ TaskTemplate json.RawMessage }
-	if err := json.Unmarshal(live.Spec, &spec); err != nil {
-		return nil, err
-	}
 	for i := range tasks {
-		tasks[i].NodeID, tasks[i].Spec = netNodeB, spec.TaskTemplate
+		tasks[i].NodeID = netNodeB
 	}
 	return tasks, nil
 }
@@ -169,10 +236,13 @@ func TestAdoptionOfAServiceOnAnotherServer(t *testing.T) {
 // A replica on the agent's server covers the service's only slot, so a second one that cannot be read does not matter.
 func TestAdoptionNeedsEachSlotReadOnce(t *testing.T) {
 	role := adoptionRole()
-	here, there := runningTask("worker", "prior"), runningTask("worker", "prior")
-	here.ServiceID, there.ServiceID, there.NodeID = "id", "id", netNodeB
+	live := handmade(t, role, false)
+	here := ofService(runningTask("worker", ""), live)
+	here.ServiceID = "id"
+	there := here
+	there.NodeID = netNodeB
 	e := &diagFake{
-		positiveEngine: &positiveEngine{spec: handmade(t, role, false)},
+		positiveEngine: &positiveEngine{spec: live},
 		tasksFor:       func(_, _ string) []engine.ServiceTask { return []engine.ServiceTask{there, here} },
 	}
 	c := Controller{Engine: e, Hosts: networkHosts{by: map[string]Host{"a": e, "b": workerHost{e, realNode(t)}}}, Environment: "test"}
@@ -382,7 +452,7 @@ func (m multiServiceEngine) InspectService(_ context.Context, name string) (engi
 }
 
 func (m multiServiceEngine) ServiceTasks(_ context.Context, id string) ([]engine.ServiceTask, error) {
-	return []engine.ServiceTask{{ServiceID: id, ContainerID: "c-" + id, State: "running", DesiredState: "running", Slot: 1}}, nil
+	return []engine.ServiceTask{ofService(engine.ServiceTask{ServiceID: id, ContainerID: "c-" + id, State: "running", DesiredState: "running", Slot: 1}, m.specs[strings.TrimPrefix(id, "id-")])}, nil
 }
 
 type inspectErrorEngine struct {

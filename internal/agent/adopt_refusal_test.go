@@ -29,7 +29,15 @@ func (e adoptPlanEngine) InspectService(_ context.Context, _ string) (engine.Ser
 }
 
 func (e adoptPlanEngine) ServiceTasks(_ context.Context, _ string) ([]engine.ServiceTask, error) {
-	return []engine.ServiceTask{{ID: "t1", ServiceID: "svc-id-1", ContainerID: "c1", State: "running", DesiredState: "running", Slot: 1}}, nil
+	var spec struct{ TaskTemplate json.RawMessage }
+	if err := json.Unmarshal(e.spec, &spec); err != nil {
+		return nil, err
+	}
+	var template struct{ ContainerSpec struct{ Image string } }
+	if err := json.Unmarshal(spec.TaskTemplate, &template); err != nil {
+		return nil, err
+	}
+	return []engine.ServiceTask{{ID: "t1", ServiceID: "svc-id-1", ContainerID: "c1", State: "running", DesiredState: "running", Slot: 1, Image: template.ContainerSpec.Image, Spec: spec.TaskTemplate}}, nil
 }
 
 func (e adoptPlanEngine) InspectContainerHealth(_ context.Context, _ string) (string, error) {
