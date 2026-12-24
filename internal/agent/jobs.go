@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -139,15 +140,41 @@ func jobCheck(store *state.Store, name string, sched schedule.Schedule, firstSee
 		if !occurrence.IsZero() && sched.Next(occurrence.Add(-time.Minute)).Equal(occurrence) {
 			baseline = occurrence
 		}
-		slot := sched.Next(baseline)
-		if !slot.IsZero() && now().After(occurrenceDeadline(sched, slot)) {
-			return monitor.Result{State: monitor.Warning, Detail: "missed scheduled run at " + slot.UTC().Format(time.RFC3339)}
+		if detail := missedRuns(sched, baseline, now()); detail != "" {
+			return monitor.Result{State: monitor.Warning, Detail: detail}
 		}
 		if !ok {
 			return monitor.Result{State: monitor.Unknown, Detail: "not run yet"}
 		}
 		return monitor.Result{State: monitor.OK, Detail: "last run succeeded"}
 	})
+}
+
+// maxMissedRuns bounds the walk over a job's missed runs, which every run of its check repeats.
+const maxMissedRuns = 100
+
+// missedRuns describes the scheduled runs after baseline that are past their deadline at now, or returns "" when there are
+// none.
+func missedRuns(sched schedule.Schedule, baseline, now time.Time) string {
+	var first, latest time.Time
+	n := 0
+	for slot := sched.Next(baseline); !slot.IsZero() && now.After(occurrenceDeadline(sched, slot)); slot = sched.Next(slot) {
+		if n == maxMissedRuns {
+			return fmt.Sprintf("missed more than %d scheduled runs since %s", maxMissedRuns, first.UTC().Format(time.RFC3339))
+		}
+		if n == 0 {
+			first = slot
+		}
+		latest = slot
+		n++
+	}
+	switch n {
+	case 0:
+		return ""
+	case 1:
+		return "missed scheduled run at " + first.UTC().Format(time.RFC3339)
+	}
+	return fmt.Sprintf("missed %d scheduled runs, the latest at %s (first at %s)", n, latest.UTC().Format(time.RFC3339), first.UTC().Format(time.RFC3339))
 }
 
 func (rt *routeRuntime) handleJobs(call routeCall) {
