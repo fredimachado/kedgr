@@ -226,6 +226,7 @@ def watched_deploy():
     suffix = f'{operation} -e {environment} --project {project} --config {shlex.quote(str(config))}'
     expected = [
         f'watch interrupted; operation {operation} may continue',
+        f'follow: kedgr follow {suffix}',
         f'inspect: kedgr diagnostics {suffix}',
         f'cancel: kedgr cancel {suffix}',
     ]

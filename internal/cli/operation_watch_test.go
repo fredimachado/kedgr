@@ -147,6 +147,7 @@ func TestWatchLosesUnreachableOperation(t *testing.T) {
 			t.Fatalf("exit=%d elapsed=%v reads=%d stdout=%q stderr=%q", code, ended.Sub(first), attempts, out.String(), errs.String())
 		}
 		want := "operation status unavailable\nwatch lost; operation op may continue\n" +
+			"follow: kedgr follow op -e dev --project demo --config 'private config.json'\n" +
 			"inspect: kedgr diagnostics op -e dev --project demo --config 'private config.json'\n" +
 			"cancel: kedgr cancel op -e dev --project demo --config 'private config.json'\n"
 		if errs.String() != want {
@@ -185,6 +186,7 @@ func TestWatchStopsOnRefusedRead(t *testing.T) {
 					wantCalls = 1
 				}
 				want := tc.want + "\nwatch lost; operation op may continue\n" +
+					"follow: kedgr follow op -e dev --project demo\n" +
 					"inspect: kedgr diagnostics op -e dev --project demo\n" +
 					"cancel: kedgr cancel op -e dev --project demo\n"
 				if got != 4 || calls != wantCalls || out.Len() != 0 || errs.String() != want {

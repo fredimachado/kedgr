@@ -12,10 +12,12 @@ import (
 	"kedgr/internal/api"
 )
 
-// runFollow finds the operation this token admitted under a request id and follows it to its end, as the command that sent it
-// would have. It is how a change whose answer was lost is recovered: nothing is admitted again.
+// runFollow follows an admitted operation to its end; nothing is admitted again. An ID of an operation's form that the agent
+// knows is followed by any token with the read scope, without a command's output, which may be another token's. Any other ID
+// is a request ID: the operation this token admitted under it is followed as the command that sent it would have, which is
+// how a change whose answer was lost is recovered.
 func runFollow(ctx context.Context, client *http.Client, target *agentclient.Target, f commandFlags, out, errout io.Writer) int {
-	const followUsage = "usage: follow REQUEST_ID -e ENV [--json]"
+	const followUsage = "usage: follow OPERATION_ID|REQUEST_ID -e ENV [--json]"
 	if len(f.pos) != 1 {
 		return refuseUsage(errout, followUsage, "", !f.json)
 	}
@@ -23,7 +25,26 @@ func runFollow(ctx context.Context, client *http.Client, target *agentclient.Tar
 	if !api.ValidRequestID(id) {
 		return refuseUsage(errout, "invalid request id", followUsage, !f.json)
 	}
-	result, err := agentclient.DoResult(ctx, client, target.Base, target.Prefix, target.Token, "GET", "requests/"+url.PathEscape(id), "", nil)
+	get := func(path string) (agentclient.Result, error) {
+		return agentclient.DoResult(ctx, client, target.Base, target.Prefix, target.Token, "GET", path, "", nil)
+	}
+	var result, unknown agentclient.Result
+	var err error
+	// A request ID can have the same form, so an operation the agent does not know is looked up as one.
+	byOperation := operationID.MatchString(id)
+	if byOperation {
+		result, err = get("operations/" + id)
+		if err == nil && result.Status == http.StatusNotFound {
+			unknown, byOperation = result, false
+		}
+	}
+	if !byOperation {
+		result, err = get("requests/" + url.PathEscape(id))
+		// Request IDs need the deploy scope. A read token that named an unknown ID is told that, not that its scope is short.
+		if err == nil && result.Status == http.StatusForbidden && unknown.Status != 0 {
+			result = unknown
+		}
+	}
 	if err != nil {
 		printAgentRequestError(out, errout, *target, err, f.json, f.redactToken)
 		return 1
@@ -37,5 +58,5 @@ func runFollow(ctx context.Context, client *http.Client, target *agentclient.Tar
 		fmt.Fprintln(errout, "invalid agent response")
 		return 1
 	}
-	return watchOperation(ctx, client, target, op.ID, out, errout, f.json, op.Kind, operationWatchOptions{config: f.config, extraTokens: []string{f.redactToken}})
+	return watchOperation(ctx, client, target, op.ID, out, errout, f.json, op.Kind, operationWatchOptions{config: f.config, extraTokens: []string{f.redactToken}, noOutput: byOperation})
 }

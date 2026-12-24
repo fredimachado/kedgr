@@ -173,7 +173,7 @@ run to compare the proposed deployment with the last applied release.
 | `1` | Failed, refused, or reply lost | Read the message. For a failed deploy with an operation ID, use `kedgr diagnostics OPERATION_ID -e ENV`. |
 | `2` | The command line is wrong | Fix the usage the CLI reports. |
 | `3` | Held for approval | Stop. Give the person the approval id and tell them to run `kedgr approve <id> -e ENV`. Do not retry and do not look for another way to make the change. |
-| `4` | The outcome is unknown | The operation may still be running. Do not run it again. Check with `kedgr history <app> -e ENV` and `kedgr describe <app> -e ENV`. |
+| `4` | The outcome is unknown | The operation may still be running. Do not run it again. Watch it to its end with `kedgr follow OPERATION_ID -e ENV`, or check with `kedgr history <app> -e ENV` and `kedgr describe <app> -e ENV`. |
 | `5` | A `--dry-run --detailed-exitcode` preview found changes | Deploy if that is what was asked. |
 | `130` | Interrupted locally | The operation may continue on the agent. Treat it like `4`. |
 

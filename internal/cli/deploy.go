@@ -1598,7 +1598,7 @@ func argumentsAfterDashDashRefusal(cmd string, f commandFlags) string {
 		}
 		return "usage: apply -e ENV [--manifest-dir DIR] [--dry-run] [--json]"
 	case "follow":
-		return "usage: follow REQUEST_ID -e ENV [--json]"
+		return "usage: follow OPERATION_ID|REQUEST_ID -e ENV [--json]"
 	case "diagnostics":
 		return "usage: diagnostics OPERATION_ID -e ENV [--json]"
 	case "ingress":
