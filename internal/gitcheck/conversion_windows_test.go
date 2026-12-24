@@ -10,12 +10,13 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+
+	"kedgr/internal/gitcheck/gittest"
 )
 
 func TestConversionJobNested(t *testing.T) {
 	if len(os.Args) > 1 && os.Args[len(os.Args)-1] == "nested-job" {
-		cmd := exec.CommandContext(context.Background(), "git", "--version")
-		if err := runConversion(context.Background(), cmd); err != nil {
+		if err := runConversion(context.Background(), gittest.Command(t, t.TempDir(), "--version")); err != nil {
 			t.Fatal(err)
 		}
 		return

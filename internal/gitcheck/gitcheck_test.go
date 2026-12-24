@@ -23,26 +23,14 @@ import (
 // newRepo makes a repository in a temporary directory with one identity, so commits need no global config.
 func newRepo(t *testing.T) string {
 	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
-	}
 	dir := t.TempDir()
-	gitIn(t, dir, "init", "-q")
-	gitIn(t, dir, "config", "user.email", "test@example.com")
-	gitIn(t, dir, "config", "user.name", "Test")
-	gitIn(t, dir, "config", "core.autocrlf", "false")
+	gittest.Init(t, dir)
 	return dir
 }
 
 func gitIn(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out.String())
-	}
-	return strings.TrimSpace(out.String())
+	return gittest.Run(t, dir, args...)
 }
 
 // write puts content into dir/name, creating its directories.
@@ -80,6 +68,32 @@ func TestOutsideAWorkTreeReportsNoCheckout(t *testing.T) {
 	co := inspect(t, dir, "kedgr.yml")
 	if co.InWorkTree || co.Head != "" || co.Changed != nil {
 		t.Fatalf("outside a work tree: %+v", co)
+	}
+}
+
+func TestInspectSeesOnlyTheTestRepository(t *testing.T) {
+	other := newRepo(t)
+	write(t, other, "kedgr.yml", "project: other\n")
+	commit(t, other)
+	home := t.TempDir()
+	write(t, home, "ignored", "*.prod.yml\n")
+	write(t, home, ".gitconfig", "[core]\n\texcludesFile = "+filepath.ToSlash(filepath.Join(home, "ignored"))+"\n")
+	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME"} {
+		t.Setenv(name, home)
+	}
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+
+	dir := newRepo(t)
+	write(t, dir, "kedgr.yml", "project: demo\n")
+	head := commit(t, dir)
+	write(t, dir, "kedgr.prod.yml", "project: demo\n")
+	co := inspect(t, dir, "kedgr.yml", "kedgr.prod.yml")
+	if co.Head != head {
+		t.Errorf("HEAD %s, want %s of the test's repository", co.Head, head)
+	}
+	if want := []string{"kedgr.prod.yml"}; !reflect.DeepEqual(co.Changed, want) {
+		t.Errorf("changed %v, want %v; the developer's ignore rules must not apply", co.Changed, want)
 	}
 }
 
@@ -784,8 +798,7 @@ func TestCheckoutFilterHelper(t *testing.T) {
 
 func TestConfigResultCancellationAndNoMatch(t *testing.T) {
 	dir := newRepo(t)
-	cmd := exec.Command("git", "-C", dir, "config", "--get", "kedgr-nonexistent.value")
-	noMatch := cmd.Run()
+	noMatch := gittest.Command(t, dir, "config", "--get", "kedgr-nonexistent.value").Run()
 	if exit, ok := noMatch.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
 		t.Fatalf("expected absent config: %v", noMatch)
 	}

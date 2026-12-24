@@ -22,7 +22,7 @@ func buildKedgr(t *testing.T) string {
 		t.Fatalf("find go: %v", err)
 	}
 	bin := filepath.Join(t.TempDir(), "kedgr")
-	cmd := exec.Command(goBin, "build", "-o", bin, "kedgr/cmd/kedgr")
+	cmd := exec.Command(goBin, "build", "-buildvcs=false", "-o", bin, "kedgr/cmd/kedgr")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}

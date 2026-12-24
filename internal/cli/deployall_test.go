@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"testing"
 
 	"kedgr/internal/api"
+	"kedgr/internal/gitcheck/gittest"
 	"kedgr/internal/manifest"
 )
 
@@ -657,19 +657,9 @@ func TestDeployAllLegacyGuardIncludesLaterComposeChanges(t *testing.T) {
 	if err := os.WriteFile(file, []byte("services: {}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %s: %v", args, out, err)
-		}
-	}
-	git("init", "-q")
-	git("config", "core.autocrlf", "false")
-	git("add", "kedgr.yml", "compose.yml")
-	git("commit", "-qm", "fixture")
+	gittest.Init(t, dir)
+	gitRunIn(t, dir, "add", "kedgr.yml", "compose.yml")
+	gitRunIn(t, dir, "commit", "-qm", "fixture")
 	if err := os.WriteFile(file, []byte("services: {}\n# changed\n"), 0600); err != nil {
 		t.Fatal(err)
 	}

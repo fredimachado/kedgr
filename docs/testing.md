@@ -46,9 +46,12 @@
 - Register SQLite hooks once per process and remove fixture subscriptions
   during cleanup. The pinned driver installs every registered function on
   every new connection, so repeated registrations slow store opens.
-- Clear inherited `GIT_*` variables before running tests from a Git hook or
-  rebase exec command, because a test's Git helper can otherwise change the
-  contributor's repository instead of its fixture.
+- Start `git` in a Go test only through `gittest`, which drops inherited
+  `GIT_*` variables and the contributor's Git settings, so a run from a hook or
+  `git rebase -x` changes only the fixture (`TestGitStartsOnlyInGittest`).
+  Build fixture programs with `-buildvcs=false`, because `go build` runs `git`
+  too. The e2e scenarios run `git` in the shell: clear `GIT_*` before you start
+  them.
 - Default agent tests' `CloudflareAPIURL` and other outside API bases to
   `https://` plus `dialtest.Refused`, using `dialtest.Dial`, unless the test
   explicitly supplies a local fake, so a doctor check cannot reach a real API.

@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -27,6 +26,7 @@ import (
 	"kedgr/internal/agentclient"
 	"kedgr/internal/api"
 	"kedgr/internal/dialtest"
+	"kedgr/internal/gitcheck/gittest"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -810,21 +810,11 @@ func TestExecuteStopsWaitingAfterTheBound(t *testing.T) {
 }
 
 func TestExecuteDeployFlagsAnEditHiddenFromGitStatus(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
-	}
 	dir := manifestDir(t)
-	git := func(args ...string) string {
-		out, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...).CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-	git("init", "-q")
-	git("add", "-A")
-	git("commit", "-q", "-m", "manifest")
-	head := git("rev-parse", "HEAD")
+	gittest.Init(t, dir)
+	gittest.Run(t, dir, "add", "-A")
+	gittest.Run(t, dir, "commit", "-q", "-m", "manifest")
+	head := gittest.Run(t, dir, "rev-parse", "HEAD")
 	agent, u := newFakeAgent(t)
 	agent.on("POST", "deploys", 200, `{"app":"api"}`)
 	cs := connect(t, testConfig(u, dir))
@@ -836,7 +826,7 @@ func TestExecuteDeployFlagsAnEditHiddenFromGitStatus(t *testing.T) {
 	if sent := deploy(); sent["commit"] != head || sent["modified"] != nil {
 		t.Fatalf("clean checkout: %v, want commit %s and no flag", sent, head)
 	}
-	git("update-index", "--assume-unchanged", "kedgr.yml")
+	gittest.Run(t, dir, "update-index", "--assume-unchanged", "kedgr.yml")
 	if err := os.WriteFile(filepath.Join(dir, "kedgr.yml"), []byte(imageManifest+"# local edit\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
