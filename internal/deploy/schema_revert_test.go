@@ -468,40 +468,129 @@ func (p *prunedMigrationImage) PullImage(_ context.Context, ref string, _ *engin
 	return nil
 }
 
-// A schema revert that rolls the image back checks the rollback target's placement before it reserves names or pulls
-// the migration's image, so a target the cluster cannot place is refused with its text, and nothing is pulled or
-// recorded as acquired.
+// A schema revert that rolls the image back checks the rollback target's placement, and the helper its readiness needs,
+// before it reserves names or pulls the migration's image, so a refused target pulls nothing and records nothing as
+// acquired.
 func TestSchemaRevertChecksTheTargetPlacementFirst(t *testing.T) {
-	const refuse = "app app: server b has not joined the cluster"
-	s := openStore(t)
-	m := revertManifest()
-	m.Servers = map[string]manifest.Server{"b": {SSH: "ops@b"}}
-	app := m.Apps["app"]
+	ctx := context.Background()
+	onB := revertManifest()
+	onB.Servers = map[string]manifest.Server{"b": {SSH: "ops@b"}}
+	app := onB.Apps["app"]
 	app.Placement = onServer("b")
-	m.Apps["app"] = app
-	raw, err := json.Marshal(m)
+	onB.Apps["app"] = app
+	ready := revertManifest()
+	role := ready.Apps["app"].Roles["web"]
+	role.Port, role.Readiness = 8080, &manifest.Readiness{Path: "/healthz"}
+	ready.Apps["app"].Roles["web"] = role
+	joined := newAttachNodes().nodes
+	drained := newAttachNodes().nodes
+	drained[0].Availability = "drain"
+	for _, tc := range []struct {
+		name           string
+		target, source manifest.Manifest
+		nodes          []engine.Node
+		want           string
+	}{
+		{"a server that has not joined", onB, revertManifest(), joined[:1], "app app: server b has not joined the cluster"},
+		// The revert commands run on b, so only the target's readiness needs the agent's drained server a.
+		{"readiness without a helper", ready, onB, drained, drainedText("a")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openStore(t)
+			seedSchemaRevert(t, s, tc.target, tc.source)
+			op := admitRevert(t, s)
+			f := &prunedMigrationImage{revertFake: newRevertFake(s, op.ID, []int{0, 0, 0}, "v2", "v1")}
+			reserved := 0
+			c := &Controller{
+				Engine: struct {
+					*prunedMigrationImage
+					*attachNodes
+				}{f, &attachNodes{nodes: tc.nodes}},
+				Hosts:   namedServers{agent: "a", hosts: map[string]Host{"a": f, "b": f}, nodes: map[string]string{netNodeA: "a", netNodeB: "b"}},
+				Reacher: &fakeReacher{}, Store: s, Environment: "test", rolloutHold: zeroTestRolloutHold(),
+				Reserve: func(_ context.Context, claims []state.Claim) ([]state.Claim, error) { reserved++; return claims, nil },
+			}
+			admin, req := Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "app", RevertSchema: true, DryRun: true}}
+			if _, err := c.Plan(ctx, admin, req); errText(err) != tc.want {
+				t.Errorf("dry run: %v, want %q", err, tc.want)
+			}
+			req.DryRun = false
+			c.execute(ctx, op, admin, req)
+			got, err := s.Operation(ctx, op.ID)
+			if err != nil || got.State != "failed" || got.Err != tc.want || got.Public.Category().PublicText() != tc.want {
+				t.Errorf("operation %+v: %v, want failed with %q", got, err, tc.want)
+			}
+			if reserved != 0 || len(f.pulls) != 0 {
+				t.Errorf("the refused revert reserved names %d times and pulled %q", reserved, f.pulls)
+			}
+			for _, node := range []string{netNodeA, netNodeB} {
+				if acquired, err := s.AcquiredImages(ctx, node); err != nil || len(acquired) != 0 {
+					t.Errorf("acquired images %+v: %v", acquired, err)
+				}
+			}
+			if len(f.specs) != 0 {
+				t.Errorf("the refused revert ran a one-off: %q", f.specs)
+			}
+		})
+	}
+}
+
+// revertOnB is a revert fake in the cluster of attachNodes, whose service runs its task on b.
+type revertOnB struct {
+	*revertFake
+	*attachNodes
+}
+
+func (e revertOnB) ServiceTasks(ctx context.Context, id string) ([]engine.ServiceTask, error) {
+	tasks, err := e.revertFake.ServiceTasks(ctx, id)
+	for i := range tasks {
+		tasks[i].NodeID = netNodeB
+	}
+	return tasks, err
+}
+
+// An adoption starts no service and waits for no readiness, so an adopting revert goes on with the agent's server a drained
+// and no helper, in the dry run and in the operation. Its commands run on b.
+func TestAdoptingSchemaRevertNeedsNoHelper(t *testing.T) {
+	ctx, admin := t.Context(), Actor{ID: "admin", Admin: true}
+	s := openStore(t)
+	target, source := revertManifest(), revertManifest()
+	role := target.Apps["app"].Roles["web"]
+	role.Service, role.Port, role.Readiness = "existing", 8080, &manifest.Readiness{Path: "/healthz"}
+	target.Apps["app"].Roles["web"] = role
+	source.Servers = map[string]manifest.Server{"b": {SSH: "ops@b"}}
+	app := source.Apps["app"]
+	app.Placement = onServer("b")
+	source.Apps["app"] = app
+	seedSchemaRevert(t, s, target, source)
+	op := admitRevert(t, s)
+	f, nodes := newRevertFake(s, op.ID, []int{0, 0, 0}, "v2", "v1"), newAttachNodes()
+	nodes.nodes[0].Availability = "drain"
+	live, err := json.Marshal(map[string]any{
+		"Name": "existing",
+		"Mode": map[string]any{"Replicated": map[string]any{"Replicas": 1}},
+		"TaskTemplate": map[string]any{
+			"ContainerSpec": map[string]any{"Image": oldImage, "Healthcheck": map[string]any{"Test": []any{"CMD", "true"}}},
+			"Networks":      []any{map[string]any{"Target": "net"}},
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedDeploy(t, s, "old", "", state.Outcome{State: "succeeded", Release: &state.Release{App: "app", Digest: oldImage, Manifest: raw}})
-	seedDeploy(t, s, "new", newImage, state.Outcome{State: "succeeded", SchemaBefore: "v1", SchemaAfter: "v2", Release: releaseOf(newImage)})
-	op := admitRevert(t, s)
-	f := &prunedMigrationImage{revertFake: newRevertFake(s, op.ID, []int{0, 0, 0}, "v2", "v1")}
-	c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test", rolloutHold: zeroTestRolloutHold()}
-	c.execute(context.Background(), op, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "app", RevertSchema: true}})
-	got, err := s.Operation(context.Background(), op.ID)
-	if err != nil || got.State != "failed" || got.Err != refuse || !PublicMessage(refuse) {
-		t.Fatalf("operation %+v: %v, want failed with %q", got, err, refuse)
+	f.spec = live
+	c := &Controller{
+		Engine:  revertOnB{f, nodes},
+		Hosts:   namedServers{agent: "a", hosts: map[string]Host{"a": f, "b": f}, nodes: map[string]string{netNodeA: "a", netNodeB: "b"}},
+		Reacher: &fakeReacher{}, Store: s, Environment: "test", rolloutHold: zeroTestRolloutHold(),
 	}
-	if len(f.pulls) != 0 {
-		t.Fatalf("the refused revert pulled %q", f.pulls)
+	req := Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "app", RevertSchema: true, Adopt: true, DryRun: true}}
+	if _, err := c.Plan(ctx, admin, req); err != nil {
+		t.Errorf("dry run: %v", err)
 	}
-	acquired, err := s.AcquiredImages(context.Background(), fallbackNodeID)
-	if err != nil || len(acquired) != 0 {
-		t.Fatalf("acquired images %+v: %v", acquired, err)
-	}
-	if len(f.specs) != 0 {
-		t.Fatalf("the refused revert ran a one-off: %q", f.specs)
+	req.DryRun = false
+	c.execute(ctx, op, admin, req)
+	if got, err := s.Operation(ctx, op.ID); err != nil || got.State != "succeeded" {
+		t.Errorf("revert %s %q: %v", got.State, got.Err, err)
 	}
 }
 
