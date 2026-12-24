@@ -315,7 +315,6 @@ func TestWordsAfterDashDashAreNotCheckedAsFlagValues(t *testing.T) {
 
 func TestHelpWinsOverASwallowedFlag(t *testing.T) {
 	_, reached := flagValueFixture(t)
-	t.Chdir(writeDevOnlyHoldAlias(t, "restart api"))
 	for _, args := range [][]string{
 		{"agent", "token", "--scope", "--agent", "--help"},
 		{"deploy", "api", "-e", "--dry-run", "--help"},
@@ -324,7 +323,6 @@ func TestHelpWinsOverASwallowedFlag(t *testing.T) {
 		{"mcp", "-e", "--project", "--help"},
 		{"setup", "-e", "--dry-run", "--help"},
 		{"skill", "install", "--dir", "--user", "--help"},
-		{"hold", "-e", "dev", "--manifest-dir", "--dry-run", "--manifest-dir", ".", "--help"},
 	} {
 		code, out, errs := runCLI(args...)
 		if code != 0 || !strings.HasPrefix(out, "usage: ") || errs != "" || reached.Load() != 0 {
@@ -358,6 +356,20 @@ func TestAliasRefusesASwallowedFlag(t *testing.T) {
 			code, out, errs := runCLI(args...)
 			if code != 2 || out != "" || !strings.HasPrefix(errs, tc.want+"usage: kedgr ") || reached.Load() != 0 {
 				t.Errorf("%q: exit %d, stdout %q, stderr %q, reached %d", args, code, out, errs, reached.Load())
+			}
+		})
+	}
+}
+
+// The --help after an alias may belong to the command its text runs after --, so it excuses no swallowed flag.
+func TestAliasRefusesASwallowedFlagBeforeHelp(t *testing.T) {
+	for _, definition := range []string{"restart api", "exec api --role web -- bin/console"} {
+		t.Run(definition, func(t *testing.T) {
+			_, reached := flagValueFixture(t)
+			t.Chdir(writeDevOnlyHoldAlias(t, definition))
+			code, out, errs := runCLI("hold", "-e", "dev", "--manifest-dir", "--dry-run", "--manifest-dir", ".", "--help")
+			if code != 2 || out != "" || !strings.HasPrefix(errs, flagValueText("--manifest-dir", "--dry-run")+"usage: kedgr ") || reached.Load() != 0 {
+				t.Errorf("exit %d, stdout %q, stderr %q, reached %d", code, out, errs, reached.Load())
 			}
 		})
 	}

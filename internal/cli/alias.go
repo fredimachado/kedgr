@@ -162,8 +162,6 @@ func expandAlias(cmd string, args []string) (expanded []string, dir string, inte
 	dir, env, project, config := manifest.DefaultDir(), "", "", ""
 	var envGiven, projectGiven, configGiven bool
 	var flags, manifestDir, rest []string
-	var swallowed string
-	var help bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -176,8 +174,8 @@ func expandAlias(cmd string, args []string) (expanded []string, dir string, inte
 				return nil, "", nil, false, fmt.Errorf("missing value for %s", a)
 			}
 			i++
-			if swallowed == "" {
-				swallowed = agentclient.FlagValueRefusal(a, args[i])
+			if refusal := agentclient.FlagValueRefusal(a, args[i]); refusal != "" {
+				return nil, "", nil, false, errors.New(refusal)
 			}
 			switch a {
 			case "-e":
@@ -197,12 +195,8 @@ func expandAlias(cmd string, args []string) (expanded []string, dir string, inte
 				manifestDir = []string{a, args[i]}
 			}
 		default:
-			help = help || isHelpFlag(a)
 			rest = append(rest, a)
 		}
-	}
-	if swallowed != "" && !help {
-		return nil, "", nil, false, errors.New(swallowed)
 	}
 	if configGiven {
 		if _, err := agentclient.ConfigLocation(config, true); err != nil {
