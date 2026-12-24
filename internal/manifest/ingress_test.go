@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,14 +31,47 @@ func TestTunnelTokenIsReservedInEverySecretSlot(t *testing.T) {
 	}
 }
 
-func TestIngressAppNameIsReservedOnlyWithIngress(t *testing.T) {
-	withIngress := `{"project":"demo","network":"demo","ingress":{"cloudflare":{"account_id":"acct","api_token_secret":"CF_TOKEN","image":"cloudflare/cloudflared:2026.11.0"}},"apps":{"ingress":{"kind":"image","image":"ghcr.io/acme/edge","roles":{"web":{}}}}}`
-	if _, err := DecodeJSON([]byte(withIngress)); err == nil || !strings.Contains(err.Error(), "app name ingress is reserved for the managed ingress connector") {
-		t.Fatalf("reserved app name accepted: %v", err)
-	}
-	withoutIngress := `{"project":"demo","network":"demo","apps":{"ingress":{"kind":"image","image":"ghcr.io/acme/edge","roles":{"web":{}}}}}`
-	if _, err := DecodeJSON([]byte(withoutIngress)); err != nil {
-		t.Fatalf("app name refused without ingress: %v", err)
+// A submitted manifest may not name an app ingress, or a job on it. A release stored before the name was reserved stays
+// readable, unless its manifest also has managed ingress, which always reserved the name.
+func TestIngressAppNameIsReserved(t *testing.T) {
+	const (
+		block   = `"ingress":{"cloudflare":{"account_id":"acct","api_token_secret":"CF_TOKEN","image":"cloudflare/cloudflared:2026.11.0"}},`
+		app     = `"apps":{"ingress":{"kind":"image","image":"ghcr.io/acme/edge","roles":{"web":{}}}}`
+		job     = `,"jobs":{"x":{"app":"ingress","command":["true"]}}`
+		appText = "app name ingress is reserved for the managed ingress connector; rename the app"
+		jobText = "job x: app ingress is reserved for the managed ingress connector"
+	)
+	for _, tc := range []struct {
+		name, body        string
+		submitted, stored []string
+	}{
+		{"app", app, []string{appText}, nil},
+		{"app and job", app + job, []string{appText, jobText}, nil},
+		{"app beside managed ingress", block + app, []string{appText}, []string{appText}},
+		{"app and job beside managed ingress", block + app + job, []string{appText, jobText}, []string{appText, jobText}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(`{"project":"demo","network":"demo",` + tc.body + `}`)
+			messages := func(err error) []string {
+				var ps Problems
+				if err != nil && !errors.As(err, &ps) {
+					t.Fatal(err)
+				}
+				var out []string
+				for _, p := range ps {
+					out = append(out, p.Message)
+				}
+				return out
+			}
+			_, err := DecodeJSON(data)
+			if got := messages(err); !slices.Equal(got, tc.submitted) {
+				t.Errorf("submitted: %q, want %q", got, tc.submitted)
+			}
+			_, err = DecodeRelease(data, false)
+			if got := messages(err); !slices.Equal(got, tc.stored) {
+				t.Errorf("stored: %q, want %q", got, tc.stored)
+			}
+		})
 	}
 }
 
@@ -93,14 +127,15 @@ func TestConnectorAppNeedsTheConnectorFlag(t *testing.T) {
 	cp := *m
 	cp.Ingress = nil
 	cp.Apps = map[string]App{ConnectorAppName: app, "api": m.Apps["api"]}
-	if err = cp.Validate(); err == nil || !strings.Contains(err.Error(), reservedMessage) {
+	if err = cp.ValidateStored(); err == nil || !strings.Contains(err.Error(), reservedMessage) {
 		t.Fatalf("connector app without the flag: %v", err)
 	}
 }
 
 func TestUserManifestCannotRequestTunnelToken(t *testing.T) {
 	input := `{"project":"demo","network":"demo","apps":{"ingress":{"kind":"image","image":"ghcr.io/acme/edge","roles":{"web":{}},"env":{"secret":["TUNNEL_TOKEN"]}}}}`
-	if _, err := DecodeJSON([]byte(input)); err == nil || !strings.Contains(err.Error(), reservedMessage) {
+	var ps Problems
+	if _, err := DecodeJSON([]byte(input)); !errors.As(err, &ps) || !slices.ContainsFunc(ps, func(p Problem) bool { return strings.Contains(p.Message, reservedMessage) }) {
 		t.Fatalf("user manifest without ingress asked for the tunnel token: %v", err)
 	}
 }

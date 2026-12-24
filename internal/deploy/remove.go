@@ -304,26 +304,47 @@ func (r *removal) compactBlockers() {
 }
 
 // removeCheck is what a removal decides from state alone: the caller is an administrator, the app is not the connector,
-// and the app is deployed, or was and is already removed.
+// and the app is deployed, or was and is already removed. An app that has the connector's name needs a release that proves
+// it is the user's own: anything else about it is refused as the connector.
 func (c *Controller) removeCheck(ctx context.Context, actor Actor, req Request) (state.Release, bool, error) {
 	switch {
 	case !actor.Admin:
 		return state.Release{}, false, errRemoveAdmin
 	case req.App == "":
 		return state.Release{}, false, errRemoveApp
-	case req.App == manifest.ConnectorAppName:
-		return state.Release{}, false, errRemoveConnector
 	case c.Store == nil:
 		return state.Release{}, false, errors.New("state unavailable")
 	}
-	rel, err := c.Store.Applied(ctx, req.App)
+	rel, gone, err := c.releaseToRemove(ctx, req.App)
+	if req.App == manifest.ConnectorAppName && (err != nil || !usersOwnRelease(rel)) {
+		return state.Release{}, false, errRemoveConnector
+	}
+	return rel, gone, err
+}
+
+// usersOwnRelease reports whether rel is proved to be a user's release and not the managed connector's. Every connector
+// release reads the tunnel token, which a user's manifest may not, so it never decodes as one. Neither does a manifest that
+// has both managed ingress and an app with the connector's name.
+func usersOwnRelease(rel state.Release) bool {
+	m, err := manifest.DecodeRelease(rel.Manifest, false)
+	if err != nil {
+		return false
+	}
+	_, ok := m.Apps[rel.App]
+	return ok
+}
+
+// releaseToRemove returns the applied release of app. When app was deployed but has none, it returns the newest release in
+// its history and true.
+func (c *Controller) releaseToRemove(ctx context.Context, app string) (state.Release, bool, error) {
+	rel, err := c.Store.Applied(ctx, app)
 	if err == nil {
 		return rel, false, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return state.Release{}, false, err
 	}
-	history, err := c.Store.History(ctx, req.App)
+	history, err := c.Store.History(ctx, app)
 	if err != nil {
 		return state.Release{}, false, err
 	}

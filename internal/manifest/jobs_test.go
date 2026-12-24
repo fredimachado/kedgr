@@ -64,10 +64,6 @@ func TestJobCannotTargetConnectorAppWhenIngressIsManaged(t *testing.T) {
 	if _, err := DecodeJSON([]byte(managed)); err == nil || !strings.Contains(err.Error(), "job x: app ingress is reserved for the managed ingress connector") {
 		t.Fatalf("job on the connector accepted with managed ingress: %v", err)
 	}
-	plain := `{"project":"demo","network":"demo","apps":{"ingress":{"kind":"image","image":"ghcr.io/acme/ingress","roles":{"main":{}}}},"jobs":{"x":{"app":"ingress","command":["true"]}}}`
-	if _, err := DecodeJSON([]byte(plain)); err != nil {
-		t.Fatalf("app named ingress refused without managed ingress: %v", err)
-	}
 }
 
 func TestJobTimeoutDefaultsToOneHour(t *testing.T) {

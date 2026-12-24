@@ -420,6 +420,162 @@ func TestRemoveRefusesTheConnectorApp(t *testing.T) {
 	}
 }
 
+// userIngressRelease is what a release of a user's own app named ingress stored before the name was reserved. Connector lets
+// a test deploy it like the connector's own manifest, past the refusal of a submitted one; no stored release keeps the flag.
+func userIngressRelease(t *testing.T, raw string) manifest.Manifest {
+	t.Helper()
+	m, err := manifest.DecodeRelease([]byte(raw), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *m
+}
+
+func TestRemoveTakesDownAUsersOwnAppNamedIngress(t *testing.T) {
+	f := newIngressFixture(t)
+	ctx := t.Context()
+	docker := &volumeDocker{loggedEngine: f.docker, volumes: map[string]string{"demo-test_data": ""}}
+	f.ctrl.Engine, f.ctrl.Hosts = docker, hostOf(docker)
+	m := userIngressRelease(t, `{"project":"demo","network":"overlay","apps":{"ingress":{"kind":"image","image":"ghcr.io/acme/proxy","roles":{"web":{"health":{"test":["CMD","true"]}},"worker":{"health":{"test":["CMD","true"]},"volumes":["data:/data"]}}}}}`)
+	if op := f.deploy("deploy", "ingress", "ghcr.io/acme/proxy@sha256:"+strings.Repeat("1", 64), m); op.State != "succeeded" {
+		t.Fatalf("deploy %s: %s", op.State, op.Err)
+	}
+	remove := func(id string, volumes bool) state.Operation {
+		t.Helper()
+		return f.run(Request{DeployRequest: api.DeployRequest{RequestID: id, Kind: "remove", App: "ingress", Volumes: volumes}})
+	}
+
+	plan, err := f.ctrl.Plan(ctx, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "remove", App: "ingress", DryRun: true}})
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	services := []string{"demo-test-ingress-web", "demo-test-ingress-worker"}
+	if got := slices.Sorted(slices.Values(plan.Remove.Services)); !slices.Equal(got, services) || !slices.Equal(plan.Remove.KeptVolumes, []string{"demo-test_data"}) || len(plan.Remove.Blockers) != 0 {
+		t.Fatalf("plan %+v", plan.Remove)
+	}
+
+	if op := remove("remove", false); op.State != "succeeded" {
+		t.Fatalf("remove %s: %s", op.State, op.Err)
+	}
+	for _, name := range services {
+		if _, err := docker.InspectService(ctx, name); !serviceMissing(err) {
+			t.Fatalf("service %s is left: %v", name, err)
+		}
+	}
+	if _, err := f.store.Applied(ctx, "ingress"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("ingress is still applied: %v", err)
+	}
+	if b, err := f.store.Bindings(ctx, "ingress"); err != nil || len(b) != 0 {
+		t.Fatalf("bindings %+v %v", b, err)
+	}
+	if h, err := f.store.History(ctx, "ingress"); err != nil || len(h) != 1 {
+		t.Fatalf("history is kept: %+v %v", h, err)
+	}
+
+	again := remove("again", false)
+	if again.State != "succeeded" || !hasStep(steps(t, f.store, again.ID), "app ingress is already removed") {
+		t.Fatalf("again %s: %s %v", again.State, again.Err, steps(t, f.store, again.ID))
+	}
+	if len(docker.removed) != 0 {
+		t.Fatalf("volumes are deleted only on request: %v", docker.removed)
+	}
+	if op := remove("volumes", true); op.State != "succeeded" || !slices.Equal(docker.removed, []string{"demo-test_data"}) {
+		t.Fatalf("remove the kept volume %s: %s, removed %v", op.State, op.Err, docker.removed)
+	}
+}
+
+func TestRemoveBringsDownAUsersOwnComposeAppNamedIngress(t *testing.T) {
+	runner := &fakeCompose{config: configOne, hashes: hashOne}
+	docker := newComposeDocker(keptComposeContainer("c1", "database", "hash-0000000000000001"))
+	runner.onDown = func(engine.ComposeRun) { docker.containers = nil }
+	c, s := composeControllerWithStore(t, runner, docker, openStore(t))
+	recordRelease(t, s, "ingress", `{"project":"shop","network":"overlay","apps":{"ingress":{"kind":"compose","file":"compose.yaml"}}}`)
+
+	op, _, err := admit(t, c, t.Context(), Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{RequestID: "remove", Kind: "remove", App: "ingress"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op = waitOperation(t, c, op.ID); op.State != "succeeded" {
+		t.Fatalf("remove %s: %s", op.State, op.Err)
+	}
+	if runs := downRuns(runner); len(runs) != 1 || runs[0].Project != "shop-test-ingress" {
+		t.Fatalf("down runs %+v", runs)
+	}
+	if _, err := s.Applied(t.Context(), "ingress"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("ingress is still applied: %v", err)
+	}
+}
+
+// recordRelease records raw as the applied release of app.
+func recordRelease(t *testing.T, s *state.Store, app, raw string) {
+	t.Helper()
+	op, _, err := s.Admit(t.Context(), state.Admission{RequestID: "record-" + app, ActorID: "admin", Kind: "deploy", App: app, PublicRequest: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Finish(t.Context(), op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: app, Digest: "digest-" + app, Manifest: json.RawMessage(raw)}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A release is the user's own only when its stored manifest proves it. Anything else keeps the refusal, because removing the
+// connector takes every public hostname down.
+func TestRemoveRefusesWhatMayBeTheConnector(t *testing.T) {
+	const (
+		user  = `"apps":{"ingress":{"kind":"image","image":"ghcr.io/acme/proxy","roles":{"web":{}}}}`
+		block = `"ingress":{"cloudflare":{"account_id":"acct","api_token_secret":"CF_TOKEN","image":"cloudflare/cloudflared:2026.11.0"}}`
+	)
+	apply := func(t *testing.T, f *ingressFixture, id string, m manifest.Manifest) {
+		t.Helper()
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: id, Kind: "ingress", Manifest: m}}); op.State != "succeeded" {
+			t.Fatalf("%s %s: %s", id, op.State, op.Err)
+		}
+	}
+	stored := func(raw string) func(*testing.T, *ingressFixture) {
+		return func(t *testing.T, f *ingressFixture) { recordRelease(t, f.store, "ingress", raw) }
+	}
+	for name, setup := range map[string]func(*testing.T, *ingressFixture){
+		"applied connector": func(t *testing.T, f *ingressFixture) { apply(t, f, "apply", ingressManifest(t, "")) },
+		"applied connector with a placement": func(t *testing.T, f *ingressFixture) {
+			creq, err := connectorRequest(ingressManifest(t, `,"placement":{"every_server":true}`), Request{}, ingressEnv, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(creq.Manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recordRelease(t, f.store, "ingress", string(raw))
+		},
+		"connector applied over a user's own app": func(t *testing.T, f *ingressFixture) {
+			recordRelease(t, f.store, "ingress", `{"project":"demo","network":"overlay",`+user+`}`)
+			apply(t, f, "apply", ingressManifest(t, ""))
+		},
+		"connector removed earlier": func(t *testing.T, f *ingressFixture) {
+			apply(t, f, "apply", ingressManifest(t, ""))
+			apply(t, f, "take down", plainManifest(t))
+		},
+		"never deployed":                func(*testing.T, *ingressFixture) {},
+		"unreadable manifest":           stored(`{"project":"demo","network":"overlay","unknown":true,` + user + `}`),
+		"manifest without the app":      stored(`{"project":"demo","network":"overlay",` + apiApp(false) + `}`),
+		"manifest with managed ingress": stored(`{"project":"demo","network":"overlay",` + block + `,` + user + `}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newIngressFixture(t)
+			setup(t, f)
+			admin := Actor{ID: "admin", Admin: true}
+			req := Request{DeployRequest: api.DeployRequest{RequestID: "remove", Kind: "remove", App: "ingress"}}
+			if _, _, err := admit(t, f.ctrl, t.Context(), admin, req); !errors.Is(err, errRemoveConnector) {
+				t.Fatalf("admit: %v", err)
+			}
+			req.DryRun = true
+			if _, err := f.ctrl.Plan(t.Context(), admin, req); !errors.Is(err, errRemoveConnector) {
+				t.Fatalf("plan: %v", err)
+			}
+		})
+	}
+}
+
 func TestRemoveNeedsAnAdministrator(t *testing.T) {
 	f := newRemoveFixture(t)
 	ctx := context.Background()

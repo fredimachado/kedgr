@@ -81,7 +81,7 @@ func firstMessageCases() []brokenCase {
 		broken("registry without username", `invalid registry "ghcr.io"`, "registries", `json:{"ghcr.io":{"username":"","password_secret":"P"}}`),
 		broken("registry token reserved", "registry ghcr.io: TUNNEL_TOKEN is reserved for managed ingress", "registries", `json:{"ghcr.io":{"username":"u","password_secret":"TUNNEL_TOKEN"}}`),
 		broken("bad app name", `invalid app "Bad"`, "apps", `json:{"Bad":{"kind":"compose","file":"c.yml"}}`, "jobs", nil, "backups", nil),
-		broken("app named ingress", "app name ingress is reserved for the managed ingress connector", "ingress", validIngress, "apps.ingress", `json:{"kind":"compose","file":"c.yml"}`),
+		broken("app named ingress", "app name ingress is reserved for the managed ingress connector; rename the app", "apps.ingress", `json:{"kind":"compose","file":"c.yml"}`),
 		broken("bad project name", "app api: invalid project name", "apps.api.project_name", "Bad Name"),
 		broken("bad kind", "app api: invalid kind", "apps.api.kind", "vm"),
 		broken("image with a tag", "app api: image must be a repository and roles required", "apps.api.image", "ghcr.io/acme/api:1"),
