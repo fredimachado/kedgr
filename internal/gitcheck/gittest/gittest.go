@@ -42,7 +42,13 @@ func Env(t testing.TB) []string {
 	for _, name := range homeVariables {
 		env = append(env, name+"="+home)
 	}
-	return append(env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+filepath.Join(home, ".gitconfig"))
+	// A commit otherwise leaves a git running in the background, which changes .git and the temporary folder under a test
+	// (#888). Older gits only know gc.auto. A file, because git 2.25 does not know GIT_CONFIG_COUNT.
+	config := filepath.Join(home, ".gitconfig")
+	if err := os.WriteFile(config, []byte("[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return append(env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+config)
 }
 
 // Command prepares git in dir with Env. Every git that a test starts comes from here; TestGitStartsOnlyInGittest checks it.
