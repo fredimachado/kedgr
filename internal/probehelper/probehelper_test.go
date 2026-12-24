@@ -311,14 +311,11 @@ func TestServeAnswersUntilItsContextEnds(t *testing.T) {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
 	cancel()
-	select {
-	case err = <-done:
-		joined = true
-		if err != nil {
-			t.Fatalf("Serve after shutdown: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Serve did not return after its context ended")
+	// A Serve that ignores its context hangs here until the go test timeout, which names this test.
+	err = <-done
+	joined = true
+	if err != nil {
+		t.Fatalf("Serve after shutdown: %v", err)
 	}
 }
 
