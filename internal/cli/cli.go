@@ -118,6 +118,11 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		// Local too, and the same for every environment, so it takes no -e.
 		return runConfigSchema(args[1:], out, errout)
 	}
+	if cmd == "key" && intent == nil && len(args) > 0 && args[0] == keyIDSubcommand {
+		// Local too: it reads one file on this machine, so it takes no -e. An alias for `key` with `id` typed after it goes on
+		// to the agent commands, which refuse it.
+		return runKeyID(args[1:], out, errout)
+	}
 	if cmd == "probe-helper" {
 		// Not in the usage: only the overlay helper container runs it.
 		return runProbeHelper(errout)
@@ -322,10 +327,16 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		printRefusal(errout, serverUsage, !jsonOutput)
 		return 2
 	}
-	invalidReadPositionals := (cmd == "ps" && len(positional) != 0) || (cmd == "logs" && len(positional) != 1)
-	if len(contexts) != 0 && invalidReadPositionals {
+	invalidReadPositionals := (cmd == "ps" && len(positional) != 0) || ((cmd == "logs" || cmd == "describe") && (len(positional) != 1 || positional[0] == ""))
+	refuseReadPositionals := func() int {
+		if cmd == "describe" {
+			return refuseUsage(errout, "describe requires an app", readUsage(cmd), !jsonOutput)
+		}
 		printRefusal(errout, readUsage(cmd), !jsonOutput)
 		return 2
+	}
+	if len(contexts) != 0 && invalidReadPositionals {
+		return refuseReadPositionals()
 	}
 	if cmd == "agent" {
 		if runtime.GOOS != "linux" {
@@ -470,8 +481,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 			return refuseUsage(errout, "valid --project required", readUsage(cmd), !jsonOutput)
 		}
 		if invalidReadPositionals {
-			printRefusal(errout, readUsage(cmd), !jsonOutput)
-			return 2
+			return refuseReadPositionals()
 		}
 		if code := checkAliasIntent(errout, intent, env, project, config, dir, projectGiven, configGiven, false); code != 0 {
 			return code
@@ -503,9 +513,6 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 	case "ps":
 		endpoint = "apps"
 	case "describe":
-		if len(positional) != 1 {
-			return refuseUsage(errout, "describe requires an app", readUsage(cmd), !jsonOutput)
-		}
 		endpoint = "apps/" + url.PathEscape(positional[0])
 	case "stats":
 		endpoint = "stats"

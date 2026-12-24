@@ -254,6 +254,35 @@ func TestUsageRefusalsPrintTheUsageLine(t *testing.T) {
 	}
 }
 
+func TestAMissingAppIsRefusedBeforeTheConfigurationIsRead(t *testing.T) {
+	t.Setenv("KEDGR_TOKEN_STORE", "none")
+	t.Setenv(agentclient.EnvironmentEnv, "")
+	t.Chdir(t.TempDir())
+	missing := filepath.Join(t.TempDir(), "missing.json")
+	t.Setenv(agentclient.ConfigEnv, missing)
+
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"describe", "-e", "dev"}, []string{"describe requires an app\n", "usage: kedgr describe APP [flags]\n"}},
+		{[]string{"describe", "-e", "dev", "--config", missing}, []string{"describe requires an app\n", "usage: kedgr describe APP [flags]\n"}},
+		{[]string{"describe", "api", "web", "-e", "dev"}, []string{"describe requires an app\n", "usage: kedgr describe APP [flags]\n"}},
+		{[]string{"logs", "-e", "dev"}, []string{"usage: kedgr logs APP [flags]\n"}},
+		{[]string{"logs", "-e", "dev", "--config", missing}, []string{"usage: kedgr logs APP [flags]\n"}},
+		// An empty shell variable gives an empty word.
+		{[]string{"describe", "", "-e", "dev"}, []string{"describe requires an app\n", "usage: kedgr describe APP [flags]\n"}},
+		{[]string{"describe", "", "-e", "dev", "--json"}, []string{"describe requires an app\n", "usage: kedgr describe APP [flags]\n"}},
+		{[]string{"logs", "", "-e", "dev"}, []string{"usage: kedgr logs APP [flags]\n"}},
+		{[]string{"logs", "", "-e", "dev", "--json"}, []string{"usage: kedgr logs APP [flags]\n"}},
+	} {
+		code, out, errs := runCLI(tc.args...)
+		if code != 2 || out != "" || errs != strings.Join(tc.want, "") {
+			t.Errorf("%v: exit %d, stdout %q, stderr %q, want exit 2 and %q", tc.args, code, out, errs, strings.Join(tc.want, ""))
+		}
+	}
+}
+
 func TestAliasEmptyConfigRefusedBeforeBrokenManifest(t *testing.T) {
 	t.Setenv("KEDGR_TOKEN_STORE", "none")
 	t.Setenv("KEDGR_TEST_TOKEN", "test-token")

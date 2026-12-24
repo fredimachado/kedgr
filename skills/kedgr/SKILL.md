@@ -104,7 +104,7 @@ conversation.
   an unattended `--confirm`, pin the account with `--account-id` or
   `account_id`. When the effective manifest (`ingress.cloudflare.access`
   or protected hostnames) or outstanding agent state requires Cloudflare Access,
-  managed credentials add both account-wide Access Edit groups (`access.write`
+  managed credentials add both account-wide Access Write groups (`access.write`
   and `access-acct.write`, never `zone-access.write`), even when `dns: false`.
   Standalone `kedgr cloudflare login` never requests Access scopes; when missing,
   interactive `kedgr cloudflare connect --context PROJECT/ENV` (when changing or
@@ -272,10 +272,10 @@ to `168h`, accepts `0s` through `720h` and does not change the global session.
 Use the guide's complete Access examples and `kedgr docs ingress`.
 Zero Trust must already have a team domain. Both manual tokens entered with
 `secret set` and managed credentials from `kedgr cloudflare connect` need both
-account-wide Access Edit permission groups even with `dns: false` (standalone
+account-wide Access Write permission groups even with `dns: false` (standalone
 `kedgr cloudflare login` does not request Access scopes; interactive `connect`
 and `rotate` request them incrementally once when needed). GET preflight checks
-readability; only a required write can expose missing Edit rights.
+readability; only a required write can expose missing Write rights.
 
 Kedgr reads `./kedgr.yml`, else `./.kedgr/kedgr.yml`, plus
 `kedgr.<env>.yml` beside it. `--manifest-dir DIR` names another directory.

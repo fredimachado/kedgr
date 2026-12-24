@@ -1,9 +1,11 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
+	"kedgr/internal/api"
 	"kedgr/internal/logs"
 
 	tea "charm.land/bubbletea/v2"
@@ -162,5 +164,37 @@ func TestWrapJSONLine(t *testing.T) {
 	// Very narrow: no endless loop, no zero-width chunks.
 	if got := wrapJSONLine(st, `"k": "`+strings.Repeat("b", 30)+`"`, 6); len(got) == 0 {
 		t.Error("narrow wrap lost the line")
+	}
+}
+
+func longTagApp() (api.App, string) {
+	tag := strings.Repeat("0123456789abcdef", 4)
+	replica := api.Replica{ContainerID: "9f8e7d6c5b4a39281706", Image: "registry.example/api:" + tag, State: "running", Health: "healthy"}
+	return api.App{Ref: api.AppRef{Kind: "image", Name: "api"}, Roles: []api.Role{{Name: "web", Running: 1, Replicas: []api.Replica{replica}}}}, tag
+}
+
+func TestAppDetailShowsAWholeLongImageTag(t *testing.T) {
+	app, tag := longTagApp()
+	m := newTestModel(t, 60, 30)
+	send(m, appsMsg{apps: []api.App{app}})
+	keys(m, "enter")
+	out := plain(m)
+	borderIntact(t, "detail with a long tag", out, 60, 30)
+	// The pieces of the tag, joined, are the tag.
+	squashed := strings.NewReplacer("│", "", " ", "", "\n", "").Replace(out)
+	for _, want := range []string{tag, "9f8e7d6c5b4a"} {
+		if !strings.Contains(squashed, want) {
+			t.Errorf("%s is not whole on screen:\n%s", want, out)
+		}
+	}
+}
+
+func TestReplicaLineStylesEachPieceOfALongField(t *testing.T) {
+	app, tag := longTagApp()
+	st := newStyles(newPalette(true))
+	got := strings.Split(replicaLine(st, app.Roles[0].Replicas[0], testNow, 40), "\n ")
+	want := []string{"  " + st.muted.Render(tag[:38]), "  " + st.muted.Render(tag[38:]), "  " + st.faint.Render("9f8e7d6c5b4a")}
+	if len(got) != 4 || !slices.Equal(got[1:], want) {
+		t.Errorf("replica lines %q, want the state line and then %q", got, want)
 	}
 }

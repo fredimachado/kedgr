@@ -61,6 +61,7 @@ func TestCheckAliasesRefusesWhatCannotRun(t *testing.T) {
 		{"first word is docs", map[string]string{"d": "docs"}, "d"},
 		{"first word is another alias", map[string]string{"a": "logs api", "b": "a api"}, "b"},
 		{"first word is unknown", map[string]string{"x": "nosuch api"}, "x"},
+		{"runs the local key id", map[string]string{"inspect": "key id ./saved.key"}, "alias inspect: its first word must be a command that talks to an agent"},
 		{"sets -e", map[string]string{"console": "exec api -e prod -- bin/console"}, "console"},
 		{"sets --config", map[string]string{"console": "exec api --config c.json -- bin/console"}, "console"},
 		{"sets --environment", map[string]string{"console": "exec --environment prod api"}, "console"},
@@ -80,6 +81,7 @@ func TestCheckAliasesAcceptsWhatTheGuideShows(t *testing.T) {
 		"console": "exec api --role web -- bin/console",
 		"weblogs": "logs api --role web --follow",
 		"hist":    "history api",
+		"rotate":  "key rotate",
 	} {
 		if err := checkAliases(map[string]string{name: value}); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -279,6 +281,43 @@ func TestAliasRunsThroughTheAgent(t *testing.T) {
 	}
 	if got[2].method != "GET" || got[2].path != "/v1/projects/demo/environments/dev/apps/api/logs" || query.Get("role") != "web" || query.Get("follow") != "1" || query.Get("tail") != "5" {
 		t.Errorf("logs request: %s %s?%s", got[2].method, got[2].path, got[2].query)
+	}
+}
+
+// TestAliasCannotReadALocalKeyFile covers both ways a manifest could reach `key id`: in the alias, or typed after one.
+func TestAliasCannotReadALocalKeyFile(t *testing.T) {
+	srv, requests := aliasAgent(t)
+	t.Setenv("KEDGR_CONFIG", ingressCLIConfig(t, srv.URL))
+	t.Setenv(agentclient.EnvironmentEnv, "dev")
+	run := func(alias string, args ...string) (int, string, string) {
+		dir := writeAliasDir(t, aliasManifest+alias+"\n")
+		if err := os.WriteFile(filepath.Join(dir, "saved.key"), bytes.Repeat([]byte{7}, 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		return runCLI(args...)
+	}
+	code, out, errs := run("  inspect: key id ./saved.key", "inspect")
+	if code != 1 || out != "" || errs != "alias inspect: its first word must be a command that talks to an agent\n" {
+		t.Errorf("key id in an alias: exit %d, stdout %q, stderr %q", code, out, errs)
+	}
+	code, out, errs = run("  k: key", "k", "id", "./saved.key")
+	if code != 2 || out != "" || !strings.Contains(errs, "usage: key rotate") {
+		t.Errorf("id typed after an alias for key: exit %d, stdout %q, stderr %q", code, out, errs)
+	}
+	if got := requests(); len(got) != 0 {
+		t.Fatalf("requests %+v", got)
+	}
+	run("  rot: key rotate", "rot", "--dry-run")
+	run("  k: key", "k", "rotate", "--dry-run")
+	got := requests()
+	if len(got) != 2 {
+		t.Fatalf("an alias for key rotate: requests %+v", got)
+	}
+	for _, r := range got {
+		if r.method != http.MethodPost || r.path != "/v1/projects/demo/environments/dev/key/rotate" {
+			t.Errorf("an alias for key rotate: %s %s", r.method, r.path)
+		}
 	}
 }
 

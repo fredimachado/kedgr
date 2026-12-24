@@ -295,8 +295,8 @@ func TestCloudflareAccessIncrementalConsentOnce(t *testing.T) {
 	for _, want := range []string{
 		"Cloudflare credentials need updating.",
 		"Add account-wide permissions:",
-		"+ Access Apps and Policies Edit",
-		"+ Access Organizations, Identity Providers, and Groups Edit",
+		"+ Access Apps and Policies Write",
+		"+ Access Organizations, Identity Providers, and Groups Write",
 		"Additional Cloudflare consent is required.",
 	} {
 		if !strings.Contains(previewText, want) {
@@ -1680,8 +1680,8 @@ func TestCloudflareAccessScopesBeforePolicy(t *testing.T) {
 		}
 		text := out.String()
 		for _, want := range []string{
-			"Access Apps and Policies Edit",
-			"Access Organizations, Identity Providers, and Groups Edit",
+			"Access Apps and Policies Write",
+			"Access Organizations, Identity Providers, and Groups Write",
 			"Cloudflare Tunnel Write",
 			"DNS Write",
 			"Zone Read",
@@ -2017,7 +2017,7 @@ func TestCloudflareAccessConfirmShowsResolvedPreviewBeforeIssuance(t *testing.T)
 		if authIdx < 0 || resolvedIdx < 0 || resolvedIdx <= authIdx {
 			t.Fatalf("expected resolved policy preview after incremental authorization and before POST /tokens:\n%s", beforeCreate)
 		}
-		if !strings.Contains(beforeCreate[authIdx:], "No scheduled expiry") || !strings.Contains(beforeCreate[authIdx:], "Access Apps and Policies Edit") {
+		if !strings.Contains(beforeCreate[authIdx:], "No scheduled expiry") || !strings.Contains(beforeCreate[authIdx:], "Access Apps and Policies Write") {
 			t.Fatalf("resolved preview before POST /tokens missing expiry or Access permissions:\n%s", beforeCreate[authIdx:])
 		}
 	})

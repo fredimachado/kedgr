@@ -198,18 +198,25 @@ func replicaLine(st styles, r api.Replica, now time.Time, w int) string {
 	var lines []string
 	cur, curW := "", 0
 	for _, p := range parts {
-		pw := lipgloss.Width(p)
-		if cur == "" {
-			cur, curW = p, pw
-			continue
+		// A field wider than a continuation line is wrapped on lines of its own, each piece in the field's style: the viewport
+		// would cut its end.
+		pieces := []string{p}
+		if w > 0 && lipgloss.Width(p) > w-2 {
+			pieces = strings.Split(lipgloss.Wrap(p, w-2, ""), "\n")
 		}
-		if w > 0 && curW+sepW+pw > w {
-			lines = append(lines, cur)
-			cur, curW = "  "+p, 2+pw
-			continue
+		for _, piece := range pieces {
+			pw := lipgloss.Width(piece)
+			switch {
+			case cur == "":
+				cur, curW = piece, pw
+			case len(pieces) > 1 || (w > 0 && curW+sepW+pw > w):
+				lines = append(lines, cur)
+				cur, curW = "  "+piece, 2+pw
+			default:
+				cur += sep + piece
+				curW += sepW + pw
+			}
 		}
-		cur += sep + p
-		curW += sepW + pw
 	}
 	if cur != "" {
 		lines = append(lines, cur)
