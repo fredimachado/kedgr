@@ -194,9 +194,9 @@ func resolveAtomicPath(path string) (string, error) {
 			resolved, err := filepath.EvalSymlinks(eval)
 			if err != nil {
 				// EvalSymlinks fails on a junction in eval. Resolving the folder another way would be wrong, because Windows
-				// takes ".." from the path as written and not from the folder a junction leads to. So ask for the file
-				// that the whole link opens. A target that is not there keeps the first error.
-				if opened, openErr := realpath.Resolve(path); openErr == nil {
+				// takes ".." from the path as written and not from the folder a junction leads to. So ask Windows for the
+				// file that the whole link opens. A target that is not there keeps the first error.
+				if opened, openErr := realpath.Opened(path); openErr == nil {
 					return opened, nil
 				}
 				return "", err

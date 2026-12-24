@@ -17,7 +17,7 @@ func resolve(path string) (string, error) {
 	if err == nil && !endsInJunction(resolved) {
 		return resolved, nil
 	}
-	return finalPath(path)
+	return opened(path)
 }
 
 func endsInJunction(path string) bool {
@@ -25,8 +25,7 @@ func endsInJunction(path string) bool {
 	return err == nil && info.Mode()&fs.ModeIrregular != 0
 }
 
-// finalPath is the path of what Windows opens for path.
-func finalPath(path string) (string, error) {
+func opened(path string) (string, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return "", &fs.PathError{Op: "open", Path: path, Err: err}

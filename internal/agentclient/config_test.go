@@ -587,6 +587,73 @@ func TestWriteConfigUnderADirectoryJunction(t *testing.T) {
 	}
 }
 
+// Windows removes ".." as text before it follows links. filepath.EvalSymlinks does not, and can name another file than
+// the one that is read.
+func TestWriteConfigWritesTheFileThatWindowsOpens(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		from string // the folder the command runs in, below root; empty: path is below root
+		path string
+	}{
+		{name: "a .. behind a folder link in the path", path: "portal/../junc/kedgr/config.json"},
+		{name: "a relative path in a folder link that leads below the junction", from: "here/portal", path: "config.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			// opened is the file that reading either path opens. Each decoy is where one of the paths leads when links
+			// are followed before "..".
+			const opened = "real/managed.json"
+			markers := []string{opened, "deep/junc/kedgr/config.json", "here/managed.json"}
+			for _, name := range append([]string{"real/kedgr/x", "deep/actual/x"}, markers...) {
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := map[string]string{}
+			for _, name := range markers {
+				path := filepath.Join(root, name)
+				writeMarkerConfig(t, path, strings.ReplaceAll(strings.TrimSuffix(name, ".json"), "/", "-"))
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before[name] = string(data)
+			}
+			junc := filepath.Join(root, "junc")
+			dirtest.Junction(t, junc, filepath.Join(root, "real"))
+			link := filepath.Join(root, "real", "kedgr", "config.json")
+			symlinkOrSkip(t, filepath.FromSlash("../managed.json"), link)
+			symlinkOrSkip(t, filepath.Join(root, "deep", "actual"), filepath.Join(root, "portal"))
+			symlinkOrSkip(t, filepath.Join(junc, "kedgr"), filepath.Join(root, "here", "portal"))
+
+			path := filepath.FromSlash(tc.path)
+			if tc.from != "" {
+				t.Chdir(filepath.Join(root, tc.from))
+			} else {
+				path = root + string(os.PathSeparator) + path // Join would remove the ".."
+			}
+			if got, err := ReadConfig(path); err != nil || got.Projects["real-managed"].Environments == nil {
+				t.Fatalf("Windows opens another file: %+v %v", got, err)
+			}
+			if err := WriteConfig(path, shopConfig()); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range markers {
+				data, err := os.ReadFile(filepath.Join(root, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if wrote := string(data) != before[name]; wrote != (name == opened) {
+					t.Errorf("%s written = %v, want %v", name, wrote, name == opened)
+				}
+			}
+			if info, err := os.Lstat(link); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+				t.Fatalf("link after write: mode=%v err=%v", info, err)
+			}
+		})
+	}
+}
+
 func TestWriteConfigRefusesADanglingPortalDotDot(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows removes .. as text before following links; dangling portal is a Unix case")

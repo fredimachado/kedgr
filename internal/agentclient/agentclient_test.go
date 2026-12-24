@@ -428,11 +428,13 @@ func TestReadComposeFileThroughDirectoryJunctions(t *testing.T) {
 	dirtest.Junction(t, filepath.Join(root, "current"), project)
 	dirtest.Junction(t, filepath.Join(project, "inner"), filepath.Join(project, "deploy"))
 	dirtest.Junction(t, filepath.Join(project, "leads-out"), filepath.Join(root, "outside"))
+	dirtest.Junction(t, filepath.Join(project, "back"), project)
 
 	for _, tc := range []struct{ name, dir string }{
 		{"no junction", project},
 		{"below a junction", filepath.Join(root, "projects", "app")},
 		{"a junction", filepath.Join(root, "current")},
+		{"a path with a volume prefix", `\\?\` + project},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for file, want := range map[string]string{"compose.yaml": "services: {}\n", "inner/compose.yaml": "services: {a: {}}\n"} {
@@ -442,6 +444,7 @@ func TestReadComposeFileThroughDirectoryJunctions(t *testing.T) {
 			}
 			for file, want := range map[string]string{
 				"leads-out/compose.yaml": "compose file must be inside the manifest directory",
+				"back":                   "compose file must be inside the manifest directory",
 				"missing.yaml":           "compose file not found",
 				"inner/missing.yaml":     "compose file not found",
 			} {
@@ -450,6 +453,95 @@ func TestReadComposeFileThroughDirectoryJunctions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReadComposeFileThroughSymlinks(t *testing.T) {
+	root := t.TempDir()
+	project := filepath.Join(root, "app")
+	writeFiles(t, root, map[string]string{
+		"app/deploy/compose.yaml": "services: {a: {}}\n",
+		"outside/compose.yaml":    "services: {b: {}}\n",
+	})
+	for link, target := range map[string]string{
+		"linked":        "app",
+		"app/file.yaml": "deploy/compose.yaml",
+		"app/folder":    "deploy",
+		"app/out.yaml":  "../outside/compose.yaml",
+		"app/out":       "../outside",
+	} {
+		symlinkOrSkip(t, filepath.FromSlash(target), filepath.Join(root, link))
+	}
+	for _, dir := range []string{project, filepath.Join(root, "linked")} {
+		for _, file := range []string{"deploy/compose.yaml", "file.yaml", "folder/compose.yaml"} {
+			if got, err := ReadComposeFile(dir, file); err != nil || got != "services: {a: {}}\n" {
+				t.Errorf("ReadComposeFile(%s, %s) = %q, %v", filepath.Base(dir), file, got, err)
+			}
+		}
+		for _, file := range []string{"out.yaml", "out/compose.yaml", "../outside/missing.yaml"} {
+			if got, err := ReadComposeFile(dir, file); err == nil || err.Error() != "compose file must be inside the manifest directory" {
+				t.Errorf("ReadComposeFile(%s, %s) = %q, %v, want a refusal", filepath.Base(dir), file, got, err)
+			}
+		}
+	}
+}
+
+// Windows takes ".." in a link below a junction from the path as written, so that is the file to judge and to read.
+func TestReadComposeFileFollowsALinkFromThePathAsWritten(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"work/real/compose.yaml":  "services: {written: {}}\n",
+		"store/real/compose.yaml": "services: {target: {}}\n",
+	})
+	current := filepath.Join(root, "work", "current")
+	dirtest.Junction(t, current, filepath.Join(root, "store", "real"))
+	symlinkOrSkip(t, `..\real\compose.yaml`, filepath.Join(root, "store", "real", "link.yaml"))
+	if got, err := os.ReadFile(filepath.Join(current, "link.yaml")); err != nil || string(got) != "services: {written: {}}\n" {
+		t.Fatalf("Windows opens %q, %v", got, err)
+	}
+	if got, err := ReadComposeFile(current, "link.yaml"); err == nil || err.Error() != "compose file must be inside the manifest directory" {
+		t.Errorf("ReadComposeFile = %q, %v, want a refusal", got, err)
+	}
+}
+
+// filepath.Rel takes the Kelvin sign for a k, and NTFS keeps two such folders apart.
+func TestReadComposeFileTellsFoldersApartThatFoldTheSame(t *testing.T) {
+	const kelvin = "\u212Aing"
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"King/compose.yaml":      "services: {a: {}}\n",
+		kelvin + "/compose.yaml": "services: {b: {}}\n",
+	})
+	project := filepath.Join(root, "King")
+	dirtest.Junction(t, filepath.Join(project, "inner"), filepath.Join(root, kelvin))
+	if got, err := ReadComposeFile(project, "compose.yaml"); err != nil || got != "services: {a: {}}\n" {
+		t.Fatalf("the two folders are one: %q, %v", got, err)
+	}
+	for _, file := range []string{"inner/compose.yaml", "../" + kelvin + "/compose.yaml"} {
+		if got, err := ReadComposeFile(project, file); err == nil || err.Error() != "compose file must be inside the manifest directory" {
+			t.Errorf("ReadComposeFile(%q) = %q, %v, want a refusal", file, got, err)
+		}
+	}
+}
+
+func TestAFolderThatCannotBeReadOnTheWayCountsAsOutside(t *testing.T) {
+	root := t.TempDir()
+	if below(filepath.Join(root, "gone", "compose.yaml"), root) {
+		t.Error("below = true")
+	}
+}
+
+// writeFiles writes each file at its slash path below root, making the folders it needs.
+func writeFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
