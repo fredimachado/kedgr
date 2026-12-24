@@ -66,6 +66,13 @@
 - A fake that embeds a nil interface must implement every method the tested
   code calls, because a recovered nil dereference passes the test and on
   Windows can corrupt the test binary's memory (golang/go#81238).
+- To make a server fail, keep its listener open and let its handler fail,
+  for example with `panic(http.ErrAbortHandler)`, then assert that the request
+  arrived. Another server can get the port of a closed one, and the test then
+  passes on that server's 404.
+- A helper process that stands in for a program fails only in the way the
+  test is about. One that must exit 3 first prints a valid report, because
+  without it the test can pass through the "no valid output" branch.
 - Key a fake's inventory and mutations by the target the call names, or
   assert its recorded call targets, so a call aimed at the wrong host or
   Compose project fails the test.
@@ -176,6 +183,10 @@
   recorded and released the lock.
 - Decode JSON logs into a struct or `map[string]any` because slog attributes
   can be numbers or booleans.
+- Resolve `t.TempDir()` with `filepath.EvalSymlinks` once, in the fixture,
+  before comparing it with a path the code reports. It lies under a symlink
+  on macOS and has an 8.3 short name on the Windows CI runner, so the test
+  would fail only there.
 - Check user input such as time zone spelling against the canonical name.
   Opening a file can succeed with the wrong case on Windows or macOS and
   fail on Linux.

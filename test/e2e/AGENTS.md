@@ -25,6 +25,12 @@
   `test/e2e/scenarios/` for its callers and old matched text, update their
   fixtures and assertions, and run them; structural checks cannot prove the
   scenarios still exercise the command correctly.
+- `TestScenarioText` in `internal/scenariotext` fails when a scenario's
+  `grep`, `expect_*` or `[[ ]]` looks for a message that no Kedgr source
+  holds, because a check that a text is absent then passes for ever. Correct
+  the text, or list it in `tests/scenario-text.tsv` with the reason when it
+  comes from elsewhere. The guard does not read variables, `[ ]`, `jq`, `awk`
+  or terminal driver steps.
 - A change to source that a fixture overlay rewrites runs the full e2e suite
   before merge, using the `full-e2e` label for CI. Search `test/e2e` for
   `read_text` and check replacement anchors, because smoke CI skips affected
@@ -41,6 +47,9 @@
   did not happen, start a streaming watcher with `--since` before the action,
   start a marker container after it, wait for the marker in the watcher's
   output, then read the absence from that output. Scenario 112 does this.
+- Compare what Kedgr reads about a service with the raw API
+  (`curl --unix-socket`), not with `docker service inspect`, which fills in
+  defaults that the API does not return.
 - Never inspect a container Swarm replaced to prove it stopped. Docker may
   already have removed it, and the inspect fails with "no such object".
   Prove the old container is no longer running by its exact absence from a

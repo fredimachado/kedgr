@@ -8,9 +8,12 @@
   directories, check the opened handle and never replace an existing file.
 - A repair copies a secret file aside with `O_EXCL` and syncs the copy before
   replacing the original atomically. The original stays in place until replacement.
-- Agent connection diagnostics use fixed text for transport and parser
-  failures. Validate a URL segment against its domain grammar before including
-  it in a public message. Malformed input gets a fixed message.
+- Connection diagnostics use fixed text for transport and parser failures,
+  in the agent and in CLI requests to a release site or mirror. Never show
+  any part of an HTTP client error except the context's own, because
+  `*url.Error` holds the URL with its query and its cause can quote the
+  server's answer. Validate a URL segment against its domain grammar before
+  including it in a public message. Malformed input gets a fixed message.
 - At a deadline, name a cause only when a completed attempt supports it;
   otherwise report that the check could not run, because preparation can
   consume the budget before any probe finishes.
@@ -55,6 +58,9 @@
   request only on the exact success status the agent sends. Any other 2xx
   stops the run with a fixed reason and keeps the record, because it does not
   prove the resources were removed.
+- A dry run or a check goes as far as the real run can without changing
+  anything, including its questions to the remote side. One that stops
+  earlier reports success for a run that must fail.
 - Give fixed UI guidance. Avoid generated shell commands because shells
   quote differently, trailing text breaks a copy, and a generated command can
   replace a working entry.
