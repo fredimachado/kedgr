@@ -17,6 +17,12 @@ type convergenceUse struct {
 	position token.Pos
 }
 
+// pair is the identity both reviewed lists compare. A function alone would let
+// a listed caller gain a second root or observer method unreviewed.
+func (use convergenceUse) pair() string {
+	return use.function + " -> " + use.symbol
+}
+
 // convergenceUses checks references, not calls: saving a method value or using a
 // method expression must obey the same ownership as calling it directly.
 func convergenceFacts(files []*ast.File, info *types.Info) ([]convergenceUse, []convergenceUse, []convergenceUse, []convergenceUse) {
@@ -202,12 +208,17 @@ func convergenceFacts(files []*ast.File, info *types.Info) ([]convergenceUse, []
 		fn := decls[owner]
 		root := func(n ast.Node, symbol string) {
 			use := convergenceUse{nameOf(owner), symbol, n.Pos()}
-			key := use.function + " -> " + symbol
-			if _, seen := directRoots[key]; !seen {
-				directRoots[key] = use
+			if _, seen := directRoots[use.pair()]; !seen {
+				directRoots[use.pair()] = use
 			}
 			if _, ok := members[owner]; !ok {
 				members[owner] = convergenceUse{nameOf(owner), symbol, n.Pos()}
+			}
+		}
+		recordSink := func(target types.Object, position token.Pos) {
+			if sinks[target] {
+				use := convergenceUse{nameOf(owner), nameOf(target), position}
+				sinkCallers[use.pair()] = use
 			}
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -216,9 +227,7 @@ func convergenceFacts(files []*ast.File, info *types.Info) ([]convergenceUse, []
 					obj := selection.Obj()
 					for _, target := range dispatch(selection) {
 						graph[owner] = append(graph[owner], edge{target, sel.Pos()})
-						if sinks[target] {
-							sinkCallers[nameOf(owner)] = convergenceUse{nameOf(owner), "direct sink " + nameOf(target), sel.Pos()}
-						}
+						recordSink(target, sel.Pos())
 					}
 					reader := isTaskReader(selection)
 					if reader {
@@ -240,9 +249,7 @@ func convergenceFacts(files []*ast.File, info *types.Info) ([]convergenceUse, []
 			if obj == objects[deploy+".TaskReady"] || obj == objects[deploy+".taskReady"] {
 				root(id, obj.Name())
 			}
-			if sinks[obj] {
-				sinkCallers[nameOf(owner)] = convergenceUse{nameOf(owner), "direct sink " + nameOf(obj), id.Pos()}
-			}
+			recordSink(obj, id.Pos())
 			if decls[obj] != nil {
 				graph[owner] = append(graph[owner], edge{obj, id.Pos()})
 			}
@@ -423,19 +430,19 @@ var reviewedDirectConvergenceRoots = []string{
 }
 var reviewedConvergenceSinkCallers = []string{
 	// Direct observation consumers.
-	"kedgr/internal/deploy.Controller.Wait",
-	"kedgr/internal/deploy.Controller.imageWorkloads",
-	"kedgr/internal/deploy.Controller.planRoleWork",
-	"kedgr/internal/deploy.Controller.restoreUpdate",
-	"kedgr/internal/deploy.Controller.rollRestartUnit",
-	"kedgr/internal/deploy.Controller.verifyRollout",
+	"kedgr/internal/deploy.Controller.Wait -> kedgr/internal/deploy.rolloutWatch.wait",
+	"kedgr/internal/deploy.Controller.imageWorkloads -> kedgr/internal/deploy.rolloutWatch.Converge",
+	"kedgr/internal/deploy.Controller.planRoleWork -> kedgr/internal/deploy.rolloutWatch.Converge",
+	"kedgr/internal/deploy.Controller.restoreUpdate -> kedgr/internal/deploy.rolloutWatch.wait",
+	"kedgr/internal/deploy.Controller.rollRestartUnit -> kedgr/internal/deploy.rolloutWatch.wait",
+	"kedgr/internal/deploy.Controller.verifyRollout -> kedgr/internal/deploy.rolloutWatch.verify",
 	// Deploy drivers.
-	"kedgr/internal/deploy.createRole",
+	"kedgr/internal/deploy.createRole -> kedgr/internal/deploy.rolloutWatch.wait",
 	// Observer internals.
-	"kedgr/internal/deploy.rolloutWatch.verify",
-	"kedgr/internal/deploy.rolloutWatch.wait",
+	"kedgr/internal/deploy.rolloutWatch.verify -> kedgr/internal/deploy.rolloutWatch.Converge",
+	"kedgr/internal/deploy.rolloutWatch.wait -> kedgr/internal/deploy.rolloutWatch.Converge",
 	// Deploy drivers.
-	"kedgr/internal/deploy.updateRole",
+	"kedgr/internal/deploy.updateRole -> kedgr/internal/deploy.rolloutWatch.wait",
 }
 
 func isConvergenceMethod(obj types.Object) bool {
@@ -691,28 +698,24 @@ func TestSwarmConvergenceGuardDetectsBypasses(t *testing.T) {
 func checkedCouncilConvergenceUses(files []*ast.File, info *types.Info, reviewed, roots, sinks []string) []convergenceUse {
 	members, other, direct, callers := convergenceFacts(files, info)
 	found := checkedConvergenceMembership(files, members, other, reviewed)
-	check := func(actual []convergenceUse, want []string, pairs bool, label string) {
+	check := func(actual []convergenceUse, want []string, label string) {
 		remaining := map[string]bool{}
 		for _, key := range want {
 			remaining[key] = true
 		}
 		for _, use := range actual {
-			key := use.function
-			if pairs {
-				key += " -> " + use.symbol
-			}
-			if !remaining[key] {
+			if !remaining[use.pair()] {
 				found = append(found, convergenceUse{use.function, "unreviewed " + label + " " + use.symbol, use.position})
 			}
-			delete(remaining, key)
+			delete(remaining, use.pair())
 		}
 		for _, key := range slices.Sorted(maps.Keys(remaining)) {
 			function, symbol, _ := strings.Cut(key, " -> ")
 			found = append(found, convergenceUse{function, "stale " + label + " " + symbol, files[0].Pos()})
 		}
 	}
-	check(direct, roots, true, "direct root")
-	check(callers, sinks, false, "sink caller")
+	check(direct, roots, "direct root")
+	check(callers, sinks, "sink caller")
 	return found
 }
 
@@ -722,14 +725,16 @@ func testCouncilConvergenceContracts(t *testing.T, enginePkg *types.Package) {
 		name, source                string
 		members, roots, sinks, want []string
 	}{
-		{"second waiting driver rejects new caller", `type rolloutWatch struct{};func(*rolloutWatch)Converge(e healthReader){e.ServiceTasks()};func(w *rolloutWatch)wait(e healthReader){w.Converge(e)};func consumer(w *rolloutWatch,e healthReader){for{w.wait(e);w.Converge(e)}}`, []string{"rolloutWatch.Converge"}, []string{"rolloutWatch.Converge -> ServiceTasks"}, []string{"rolloutWatch.wait"}, []string{"consumer"}},
+		{"second waiting driver rejects new caller", `type rolloutWatch struct{};func(*rolloutWatch)Converge(e healthReader){e.ServiceTasks()};func(w *rolloutWatch)wait(e healthReader){w.Converge(e)};func consumer(w *rolloutWatch,e healthReader){for{w.wait(e);w.Converge(e)}}`, []string{"rolloutWatch.Converge"}, []string{"rolloutWatch.Converge -> ServiceTasks"}, []string{"rolloutWatch.wait -> kedgr/internal/deploy.rolloutWatch.Converge"}, []string{"consumer", "consumer"}},
 
 		{"member adds task loop", `func leaf(s engine.UpdateStatus){_=s.State};func member(e healthReader,s engine.UpdateStatus){leaf(s);for{e.ServiceTasks()}}`, []string{"leaf", "member"}, []string{"leaf -> kedgr/internal/engine.UpdateStatus.State"}, nil, []string{"member"}},
 		{"member adds native read", `func leaf(e healthReader){e.ServiceTasks()};func member(e healthReader,s engine.UpdateStatus){leaf(e);_=s.State}`, []string{"leaf", "member"}, []string{"leaf -> ServiceTasks"}, nil, []string{"member"}},
 		{"new Converge loop", `type rolloutWatch struct{};func(*rolloutWatch)Converge(){};func consumer(w *rolloutWatch){for{w.Converge()}}`, nil, nil, nil, []string{"consumer"}},
 		{"new wait caller", `type rolloutWatch struct{};func(*rolloutWatch)wait(){};func consumer(w *rolloutWatch){w.wait()}`, nil, nil, nil, []string{"consumer"}},
+		{"reviewed wait caller adds Converge loop", `type rolloutWatch struct{};func(*rolloutWatch)Converge(){};func(*rolloutWatch)wait(){};func updateRole(w *rolloutWatch){w.wait();for{w.Converge()}}`, nil, nil, []string{"updateRole -> kedgr/internal/deploy.rolloutWatch.wait"}, []string{"updateRole"}},
+		{"reviewed wait caller adds Converge loop through interface", `type rolloutWatch struct{};func(*rolloutWatch)Converge(){};func(*rolloutWatch)wait(){};type observer interface{Converge()};func updateRole(w *rolloutWatch,o observer){w.wait();for{o.Converge()}}`, nil, nil, []string{"updateRole -> kedgr/internal/deploy.rolloutWatch.wait"}, []string{"updateRole"}},
 		{"stale pair", `func member(s engine.UpdateStatus){_=s.State}`, []string{"member"}, []string{"member -> ServiceTasks", "member -> kedgr/internal/engine.UpdateStatus.State"}, nil, []string{"member"}},
-		{"stale sink caller", `func consumer(){}`, nil, nil, []string{"consumer"}, []string{"consumer"}},
+		{"stale sink caller", `func consumer(){}`, nil, nil, []string{"consumer -> kedgr/internal/deploy.rolloutWatch.wait"}, []string{"consumer"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			set := token.NewFileSet()
