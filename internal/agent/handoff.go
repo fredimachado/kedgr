@@ -347,9 +347,9 @@ func (rt *routeRuntime) handleRetire(call routeCall, read readRouteBody[api.Hand
 }
 
 // handleActivate lets a parked target take over with the source's receipt. The row becomes arrived, which is not closed,
-// so the service workers run again. Then the copies of earlier attempts an install kept aside are removed; a failure there
-// is logged and does not fail the activation, and a retried activate, which changes nothing, removes them again
-// (council PB-F4).
+// so the service workers run again. Then the discarded copies an install kept aside and next-* uploads of abandoned
+// attempts are removed; a failure there is logged and does not fail the activation, and a retried activate, which changes
+// nothing, removes them again (council PB-F4).
 func (rt *routeRuntime) handleActivate(call routeCall, read readRouteBody[api.HandoffActivate]) {
 	w, ctx, d := call.w, call.r.Context(), rt.d
 	body, err := read()

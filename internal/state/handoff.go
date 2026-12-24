@@ -755,9 +755,13 @@ func (s *Store) ActivateHandoff(ctx context.Context, actor Actor, attempt string
 // (SwapCopy): state.db.discarded-<earlier attempt>, and the .part a cut copy leaves.
 const discardedCopyPrefix = "state.db.discarded-"
 
-// RemoveDiscardedCopies removes, from the state directory, the copies of earlier attempts that a move's install kept aside,
-// then syncs the directory when it removed one. The caller runs it once this copy has taken over (ActivateHandoff): no
-// recovery reads them, since a retried install finds this attempt's copy in place and never swaps again (council PB-F4).
+// nextCopyPrefix names a replacement upload that never swapped in: state.db.next-<attempt>, with its SQLite sidecars.
+// A later attempt removes only its own next file, so leftovers from abandoned attempts stay until activation.
+const nextCopyPrefix = "state.db.next-"
+
+// RemoveDiscardedCopies removes, from the state directory, the discarded copies a move's install kept aside and the next-*
+// uploads of abandoned attempts, then syncs the directory when it removed one. The caller runs it once this copy has taken
+// over (ActivateHandoff): no recovery reads them, and an arrived target never swaps a leftover next file in (council PB-F4).
 // One already gone counts as removed.
 func (s *Store) RemoveDiscardedCopies() error {
 	entries, err := os.ReadDir(s.dir)
@@ -766,10 +770,11 @@ func (s *Store) RemoveDiscardedCopies() error {
 	}
 	removed := false
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), discardedCopyPrefix) {
+		name := e.Name()
+		if !strings.HasPrefix(name, discardedCopyPrefix) && !strings.HasPrefix(name, nextCopyPrefix) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(s.dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(filepath.Join(s.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		removed = true
