@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"kedgr/internal/fsretry"
 )
 
 func emptyState(t *testing.T) (dir, key string) {
@@ -149,7 +151,7 @@ func TestOpenDiscardsAnUnfinishedDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	creating := filepath.Join(dir, "state.db.creating")
-	if err := os.Rename(filepath.Join(dir, "state.db"), creating); err != nil {
+	if err := fsretry.Rename(filepath.Join(dir, "state.db"), creating); err != nil {
 		t.Fatal(err)
 	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
