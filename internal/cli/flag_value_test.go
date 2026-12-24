@@ -60,6 +60,7 @@ func TestSwallowedFlagIsRefused(t *testing.T) {
 		{"change with a parse error", []string{"restart", "api"}, []string{"-e", "dev"}, "--lock-wait", "--dry-run", "5m", "usage: kedgr restart APP [flags]"},
 		{"change with context", []string{"deploy", "api"}, []string{"--context", "demo/dev"}, "--commit", "--dry-run", "abc", deployContextUsage},
 		{"change with a short flag", []string{"exec", "api"}, []string{"-e", "dev", "--", "true"}, "--role", "-i", "web", "usage: kedgr exec APP [flags] -- COMMAND..."},
+		{"change with a flag of another form", []string{"secret", "set"}, nil, "-e", "--dry-run", "dev", "usage: kedgr secret set [flags]"},
 		{"local config", []string{"config", "validate"}, []string{"--manifest-dir", dir}, "-e", "--json", "dev", "usage: kedgr config validate [flags]"},
 		{"read", []string{"ps"}, nil, "-e", "--json", "dev", "usage: kedgr ps [flags]"},
 		{"checks", []string{"checks", "accept", "public_ports"}, nil, "-e", "--json", "dev", "usage: kedgr checks "},
@@ -236,6 +237,7 @@ func TestAliasRefusesASwallowedFlag(t *testing.T) {
 		{"deploy api --version v1", "--manifest-dir", "--dry-run", ".", flagValueText("--manifest-dir", "--dry-run")},
 		{"restart api", "--manifest-dir", "--dry-run", ".", flagValueText("--manifest-dir", "--dry-run")},
 		{"server drain s1", "--manifest-dir", "--dry-run", ".", flagValueText("--manifest-dir", "--dry-run")},
+		{"secret import", "--manifest-dir", "--replace", ".", flagValueText("--manifest-dir", "--replace")},
 		// These read commands take no --manifest-dir of their own, and say so.
 		{"logs api", "--manifest-dir", "--follow", ".", "unknown flag --manifest-dir\n"},
 	} {
@@ -249,6 +251,28 @@ func TestAliasRefusesASwallowedFlag(t *testing.T) {
 			code, out, errs := runCLI(args...)
 			if code != 2 || out != "" || !strings.HasPrefix(errs, tc.want+"usage: kedgr ") || reached.Load() != 0 {
 				t.Errorf("%q: exit %d, stdout %q, stderr %q, reached %d", args, code, out, errs, reached.Load())
+			}
+		})
+	}
+}
+
+// The directory given to an alias of server drain, activate or remove is the one it reads, not the working directory's.
+func TestAliasPassesTheManifestDirToServerCommands(t *testing.T) {
+	for _, action := range []string{"drain", "activate", "remove"} {
+		t.Run(action, func(t *testing.T) {
+			flagValueFixture(t)
+			var hosts []string
+			newSetupRunner = func(host string, _ bool) (setup.Runner, error) {
+				hosts = append(hosts, host)
+				return nil, errors.New("no server in this test")
+			}
+			manifestFor := func(host string) string {
+				return writeAliasDir(t, aliasManifest+"  hold: server "+action+" s1\nservers:\n  s1:\n    ssh: "+host+"\n    address: 10.0.0.1\n")
+			}
+			t.Chdir(manifestFor("ops@working"))
+			code, out, errs := runCLI("hold", "-e", "dev", "--manifest-dir", manifestFor("ops@given"))
+			if code != 1 || out != "" || errs != "no server in this test\n" || !slices.Equal(hosts, []string{"ops@given"}) {
+				t.Errorf("exit %d, stdout %q, stderr %q, connected to %q", code, out, errs, hosts)
 			}
 		})
 	}

@@ -288,8 +288,7 @@ func checkAliasIntent(errout io.Writer, intent *aliasIntent, env, project, confi
 func lineKnowsFlag(line []string, word string) bool {
 	cmd, args := line[0], line[1:]
 	if isDeploymentCommand(cmd) {
-		f, _ := parseDeploymentArgs(cmd, args) //nolint:errcheck // The command's own parse reports the error.
-		return isChangeFlag(cmd, f.pos, word)
+		return isChangeFlag(cmd, word)
 	}
 	if sub, _ := serverSubcommand(args); cmd == "server" && isServerMutationAction(sub) {
 		return isServerMutationFlag(word)
@@ -298,9 +297,12 @@ func lineKnowsFlag(line []string, word string) bool {
 }
 
 // acceptsFlag reports whether the command line takes flag. It asks the list that already refuses the flags a change command does
-// not read: changeFlags, under the key of the line's command and subcommand. A command outside that list, such as a read
-// command, takes none of these flags.
+// not read: changeFlags, under the key of the line's command and subcommand. lineKnowsFlag is wider there: it knows
+// --manifest-dir for secret import because secret set takes it. Any other command has one list, so the two agree.
 func acceptsFlag(line []string, flag string) bool {
+	if !isDeploymentCommand(line[0]) {
+		return lineKnowsFlag(line, flag)
+	}
 	f, err := parseDeploymentArgs(line[0], line[1:])
 	if err != nil {
 		return false

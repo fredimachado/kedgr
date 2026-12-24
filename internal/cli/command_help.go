@@ -425,18 +425,6 @@ func printChangeHelp(cmd string, f commandFlags, out, errout io.Writer) int {
 	return 0
 }
 
-// changeCommandKeys are the keys of changeFlags a command line can mean: one when it names a subcommand, and otherwise every
-// key of the command.
-func changeCommandKeys(cmd string, pos []string) []string {
-	if key, ok := changeKey(cmd, pos); ok {
-		return []string{key}
-	}
-	if keys := changeHelpKeys(cmd, pos); len(keys) != 0 {
-		return keys
-	}
-	return changeHelpKeys(cmd, nil)
-}
-
 func changeHelpUsage(command string) string {
 	args := ""
 	switch command {
@@ -471,7 +459,13 @@ func changeUsage(cmd string, pos []string, withContext bool) string {
 	if withContext && (cmd == "deploy" || cmd == "apply") {
 		return selectorUsage(cmd)
 	}
-	keys := changeCommandKeys(cmd, pos)
+	if key, ok := changeKey(cmd, pos); ok {
+		return "usage: kedgr " + changeHelpUsage(key)
+	}
+	keys := changeHelpKeys(cmd, pos)
+	if len(keys) == 0 {
+		keys = changeHelpKeys(cmd, nil)
+	}
 	if len(keys) == 0 {
 		return "usage: kedgr " + cmd + " [flags]"
 	}

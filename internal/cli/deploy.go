@@ -183,10 +183,11 @@ type commandFlags struct {
 	// flag name was seen, including when parsing stops with a later missing-value error.
 	dirSet                        bool
 	pos, command, given, versions []string
-	// values are the flags that took a value, each with that value, in the order given.
-	values   [][2]string
-	contexts []string
-	help     bool
+	contexts                      []string
+	help                          bool
+	// swallowed is the refusal of the first value that is a flag of the command. It is not an error of the parse, because
+	// help wins over it.
+	swallowed string
 	// selection is the shared resolver's result for deploy and apply with --context, kept so a local source failure names
 	// its directory and whether it is linked; it is the zero value for every other invocation.
 	selection commandSelection
@@ -259,7 +260,9 @@ func parseDeploymentArgs(cmd string, args []string) (commandFlags, error) {
 			}
 			i++
 			v := args[i]
-			f.values = append(f.values, [2]string{a, v})
+			if f.swallowed == "" {
+				f.swallowed = agentclient.FlagValueRefusal(a, v, func(word string) bool { return isChangeFlag(cmd, word) })
+			}
 			if a == "--context" && v == "--" {
 				return f, agentclient.UsageError("--context requires PROJECT/ENV")
 			}
@@ -468,22 +471,12 @@ func refusedFlag(cmd string, f commandFlags) (flag, key string) {
 	return "", key
 }
 
-// isChangeFlag reports whether word is a flag of the command and subcommand that pos names.
-func isChangeFlag(cmd string, pos []string, word string) bool {
-	return slices.ContainsFunc(changeCommandKeys(cmd, pos), func(key string) bool {
+// isChangeFlag reports whether word is a flag of any form of cmd, such as secret set and secret import. The forms count
+// together because an operator can type a flag that only another form reads, and it must not be lost either.
+func isChangeFlag(cmd, word string) bool {
+	return slices.ContainsFunc(changeHelpKeys(cmd, nil), func(key string) bool {
 		return slices.Contains(changeFlags[key], canonicalFlag(word))
 	})
-}
-
-// flagValueRefusal refuses the first value that is another flag of the command. It needs the whole line, because the
-// positional arguments decide which flags the command has.
-func flagValueRefusal(cmd string, f commandFlags) string {
-	for _, given := range f.values {
-		if refusal := agentclient.FlagValueRefusal(given[0], given[1], func(word string) bool { return isChangeFlag(cmd, f.pos, word) }); refusal != "" {
-			return refusal
-		}
-	}
-	return ""
 }
 
 func contextChangeKey(cmd string, f commandFlags) (string, error) {
@@ -736,8 +729,8 @@ func runDeployment(cmd string, args []string, out, errout io.Writer, dir string,
 		return refuseUsage(errout, fmt.Sprintf("%s accepts no arguments after --", cmd), changeUsage(cmd, nil, false), false)
 	}
 	f, err := parseDeploymentArgs(cmd, args)
-	if refusal := flagValueRefusal(cmd, f); refusal != "" && !f.help {
-		return refuseUsage(errout, refusal, changeUsage(cmd, f.pos, len(f.contexts) != 0), !f.json)
+	if f.swallowed != "" && !f.help {
+		return refuseUsage(errout, f.swallowed, changeUsage(cmd, f.pos, len(f.contexts) != 0), !f.json)
 	}
 	if err != nil {
 		return refuseUsage(errout, err.Error(), changeUsage(cmd, f.pos, len(f.contexts) != 0), false)
