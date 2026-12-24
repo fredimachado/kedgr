@@ -661,6 +661,29 @@ func TestTimedOutOneOffKeepsItsOutputAndIsNotStopped(t *testing.T) {
 	}
 }
 
+// A capture note precedes the timeout in the diagnostic's error, so the reason cannot come from the start of that text.
+func TestTimedOutOneOffWithAFailedLogReadReportsTheTimeout(t *testing.T) {
+	f := newDiagFake()
+	f.waitErr = context.DeadlineExceeded
+	f.tailError = func(context.Context) error { return errors.New("docker disconnected") }
+	c, s := diagControllerWithStore(f, openDurableStore(t))
+	op, _, err := s.Admit(context.Background(), state.Admission{RequestID: "r", ActorID: "a", Kind: "deploy", App: "web", PublicRequest: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := preparedPlan{Image: "registry/app@sha256:pinned", NetworkID: "overlay", Request: Request{DeployRequest: api.DeployRequest{App: "web", Manifest: webManifest(testDeployTimeout, nil)}}}
+	name := fmt.Sprintf("kedgr-migration_apply-.test-%s-10001", op.ID)
+	f.diagnose = map[string]engine.ContainerDiagnosis{name: {State: "running"}}
+	_, err = c.runOneOff(context.Background(), op.ID, p, oneOff{Ordinal: 10001, Kind: "migration_apply", Argv: []string{"apply"}, Timeout: 5 * time.Minute})
+	d := failureDiagnostics(err)
+	if !errors.Is(err, ErrOneOffUncertain) || len(d) != 1 || d[0].Error != "logs unavailable; timed out after 5m0s" {
+		t.Fatalf("error %v diagnostics %+v", err, d)
+	}
+	if got := c.recordOneOffFailure(context.Background(), op.ID, err).Text(); got != "migration apply timed out" {
+		t.Fatalf("reason %q", got)
+	}
+}
+
 func TestRecoveryCapturesEvidenceBeforeCompensating(t *testing.T) {
 	f := newDiagFake()
 	f.tasksFor = func(generation, _ string) []engine.ServiceTask { return failedTasks(generation, 2) }
